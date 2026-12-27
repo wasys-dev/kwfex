@@ -224,6 +224,8 @@ static uint64_t cir_sidecar_diag[32];
 static uint64_t cir_rebind_diag[2];
 static uint32_t cir_rebind_requested;
 static struct kw_cpu *cir_rebind_cpu;
+static uint64_t cir_ghost_diag[7];
+static uint32_t cir_ghost_requested;
 static uint64_t cir_trace_count_out;
 static struct WafexCirTraceEvent cir_trace_linear[WAFEX_CIR_TRACE_CAP];
 #endif
@@ -1412,6 +1414,7 @@ static int initialize_mode0_cache(void) {
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
         if (cir_rebind_requested &&
             !WafexCirSidecarSetStrictRebindEnabled(&cir_sidecar, 1u)) return 0;
+        if (!WafexCirSidecarSetGhostEnabled(&cir_sidecar, cir_ghost_requested)) return 0;
         _Static_assert(sizeof(snapshot_hooks) >= WAFEX_SNAPSHOT_DISPATCH_CIR_SIDECAR_SIZE,
                        "Experimental cold IR requires matching dispatch hooks");
         snapshot_hooks.cir_sidecar = &cir_sidecar;
@@ -2039,6 +2042,27 @@ uintptr_t kwfex_abi10_cir_rebind_stats(void) {
     cir_rebind_diag[0] = cir_sidecar.strict_rebind_enabled;
     cir_rebind_diag[1] = cir_sidecar.stats.strict_rebind_successes;
     return (uintptr_t)cir_rebind_diag;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_ghost_set_enabled")))
+uint32_t kwfex_abi10_cir_ghost_set_enabled(uint32_t enabled) {
+    if (enabled > 1u || active_call) return 0u;
+    if (initialized && !WafexCirSidecarSetGhostEnabled(&cir_sidecar, enabled))
+        return 0u;
+    cir_ghost_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_ghost_stats")))
+uintptr_t kwfex_abi10_cir_ghost_stats(void) {
+    cir_ghost_diag[0] = initialized ? cir_sidecar.ghost_enabled : cir_ghost_requested;
+    cir_ghost_diag[1] = cir_sidecar.ghost_count;
+    cir_ghost_diag[2] = cir_sidecar.stats.ghost_evictions_saved;
+    cir_ghost_diag[3] = cir_sidecar.stats.ghost_inherit_events;
+    cir_ghost_diag[4] = cir_sidecar.stats.ghost_hits_inherited;
+    cir_ghost_diag[5] = cir_sidecar.stats.ghost_slot_replacements;
+    cir_ghost_diag[6] = cir_sidecar.stats.ghost_clears;
+    return (uintptr_t)cir_ghost_diag;
 }
 
 __attribute__((export_name("kwfex_abi10_cir_stage_draft")))

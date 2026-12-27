@@ -469,6 +469,8 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_abi10_cir_preexec_auth_reject_stats
   --export-if-defined=kwfex_abi10_cir_rebind_set_enabled
   --export-if-defined=kwfex_abi10_cir_rebind_stats
+  --export-if-defined=kwfex_abi10_cir_ghost_set_enabled
+  --export-if-defined=kwfex_abi10_cir_ghost_stats
   --export-if-defined=kwfex_abi10_backend_init_failure_stage
   --export-if-defined=kwfex_abi10_backend_shutdown --export-if-defined=kwfex_slot_stats
   --export-if-defined=kwfex_slot_active --export-if-defined=kwfex_slot_capacity
