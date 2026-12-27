@@ -106,6 +106,31 @@ function runStress(is64, ops = 100000, poolCount = 256) {
   return { mode: is64 ? 'table64' : 'table32', ops, elapsedMs, installs: st.installs, releases: st.releases, doubleFrees, slotActiveEnd: host.live.size };
 }
 
+function checkModuleCacheCapEdges(is64) {
+  for (const cap of [0.5, 0.99, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 2.7]) {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(mem.buffer).set(MIN_BLOCK, 0);
+    const tbl = makeTable(is64, 8);
+    const slotFns = [2, 3, 4].map((v) => (is64 ? BigInt(v) : v));
+    const host = createSlotHost({
+      table: tbl,
+      memory: mem,
+      slotFns,
+      instantiateMemoryBlock: (compiled) => new WebAssembly.Instance(compiled),
+      moduleCache: true,
+      moduleCacheMax: cap,
+    });
+    const k = is64 ? 2n : 2;
+    assert.equal(host.imports.kw_host_jit_compile(0, MIN_BLOCK.length, k, 0), 0, `compile failed for cap=${cap}`);
+    host.imports.kw_host_jit_free(k);
+    host.assertShutdown();
+    host.dispose();
+  }
+}
+
+checkModuleCacheCapEdges(false);
+checkModuleCacheCapEdges(true);
+
 const r32 = runStress(false, 100000, 256);
 const r64 = runStress(true, 100000, 256);
 console.log('SLOT_HOST_FREELIST_100K_PASS', JSON.stringify({ table32: r32, table64: r64 }));
