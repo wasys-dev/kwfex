@@ -200,3 +200,74 @@ int main(void) {
     puts("PASS [H3_W386_KWFEX_CIR_SEAM_STANDALONE] auth=rx_nw_write_alias inval=flush_release_cw_pgd_disable wrap=64");
     return 0;
 }
+
+// Minimal no-op link stubs for unused host/wafex-dispatcher symbols when
+// testing abi10_cpu_backend.c CIR deferred-publish seam standalone.
+void kw_flush_tlb_all(struct kw_cpu *cpu) { (void)cpu; }
+int kwfex_compile_snapshot_2page(uint64_t pc, const void *b0, unsigned l0,
+                                 uint64_t b1_pc, const void *b1, unsigned l1,
+                                 unsigned *ic, void *out, unsigned cap,
+                                 unsigned lim, uint32_t flags) {
+    (void)pc; (void)b0; (void)l0; (void)b1_pc; (void)b1; (void)l1;
+    (void)ic; (void)out; (void)cap; (void)lim; (void)flags;
+    return 0;
+}
+uint64_t kwfex_get_requested_branch_page(void) { return 0ULL; }
+void WafexBindExternalMemory(struct WafexRun *run, void *frame_address) { (void)run; (void)frame_address; }
+enum WafexStop WafexDispatchSnapshots(struct WafexRun *run) { (void)run; return (enum WafexStop)0; }
+enum WafexStop WafexDispatchPersistentInstance(
+    struct WafexSnapshotDispatchInstance *inst, struct WafexRun *run,
+    const struct WafexPersistentDispatchHooks *hooks,
+    const struct WafexSnapshotDispatchHooks *snap) {
+    (void)inst; (void)run; (void)hooks; (void)snap; return (enum WafexStop)0;
+}
+int WafexPersistentDispatchReleaseAll(const struct WafexPersistentDispatchHooks *hooks) {
+    (void)hooks; return 0;
+}
+uint32_t WafexExtCacheInvalidatePhysRange(struct WafexExtCache *cache,
+                                          uint64_t s, uint64_t e) {
+    (void)cache; (void)s; (void)e; return 0u;
+}
+uint32_t WafexExtCacheChainClearAll(struct WafexExtCache *cache) { (void)cache; return 0u; }
+int WafexExternalCodeCacheAdapterInit(
+    struct WafexExternalCodeCacheAdapter *a, struct WafexExtCache *c,
+    WafexExternalCodeCacheCompileSnapshotFn comp, void *comp_opaque,
+    WafexExternalCodeCacheDescribeBlockFn d, void *o,
+    const struct WafexExternalCodeCacheZ1Bindings *b) {
+    (void)a; (void)c; (void)comp; (void)comp_opaque; (void)d; (void)o; (void)b; return 1;
+}
+int WafexExternalCodeCacheAdapterPopulateHooks(
+    struct WafexExternalCodeCacheAdapter *a, struct WafexPersistentDispatchHooks *h) {
+    (void)a; (void)h; return 1;
+}
+int WafexExternalCodeCacheAdapterSetPersistentReuse(
+    struct WafexExternalCodeCacheAdapter *a, uint32_t e) { (void)a; (void)e; return 1; }
+int WafexExternalCodeCacheAdapterSetDirectChaining(
+    struct WafexExternalCodeCacheAdapter *a, uint32_t e) { (void)a; (void)e; return 1; }
+int WafexExternalCodeCacheAdapterSetInlineEpochFlags(
+    struct WafexExternalCodeCacheAdapter *a, uint64_t *f) { (void)a; (void)f; return 1; }
+const uint64_t *WafexExternalCodeCacheAdapterTailEpochPtr(
+    const struct WafexExternalCodeCacheAdapter *a) { (void)a; return NULL; }
+int WafexExternalCodeCacheAdapterPrepareBlock(
+    struct WafexExternalCodeCacheAdapter *a, uint64_t pc, unsigned l,
+    uint32_t flags, uint32_t extra) {
+    (void)a; (void)pc; (void)l; (void)flags; (void)extra; return 0;
+}
+int WafexExternalCodeCacheAdapterInstallBlock(
+    void *o, uint64_t pc, const unsigned char *b, unsigned l,
+    unsigned ic, unsigned slot_hint, uint64_t *h, uint64_t *g,
+    WafexSnapshotBlock *blk, unsigned *out_ic, unsigned *out_slot) {
+    (void)o; (void)pc; (void)b; (void)l; (void)ic; (void)slot_hint;
+    (void)h; (void)g; (void)blk; (void)out_ic; (void)out_slot; return 0;
+}
+int WafexExternalCodeCacheAdapterSyncInvalidation(
+    void *o, uint64_t *gen, uint32_t *flags) {
+    (void)o; (void)gen; (void)flags; return 0;
+}
+int WafexExternalCodeCacheAdapterLookupBlockWithSnapshotHook(
+    void *o, uint64_t pc, const unsigned char *b, unsigned l, unsigned lim,
+    uint64_t *h, uint64_t *g, WafexSnapshotBlock *blk,
+    unsigned *out_ic, unsigned *out_slot) {
+    (void)o; (void)pc; (void)b; (void)l; (void)lim;
+    (void)h; (void)g; (void)blk; (void)out_ic; (void)out_slot; return 0;
+}

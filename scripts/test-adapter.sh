@@ -31,10 +31,10 @@ grep -qF SLOT_HOST_FREELIST_100K_PASS "$out/slot-host.txt"
 
 # Standalone opt-in CIR deferred-publish seam contract test (runs on GCC & Clang with zero WAFEX_DIR;
 # production adapter stays WAFEX_EXPERIMENTAL_CIR_SIDECAR=0).
-"${compiler[@]}" -std=gnu11 -O2 -I"$src" -Iinclude -Itest/wafex/cir_stub -DKWFEX_SLOT_POOL=256 \
-  -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 -ffunction-sections -fdata-sections -c "$src/slot_manager.c" -o "$obj/slot_manager.o"
-"${compiler[@]}" -std=gnu11 -O2 -I"$src" -Iinclude -Itest/wafex/cir_stub -DKWFEX_SLOT_POOL=256 \
-  -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 -ffunction-sections -fdata-sections -c test/wafex/test_optin_cir_seam_standalone.c -o "$obj/test_optin_cir_seam_standalone.o"
+"${compiler[@]}" -std=gnu11 -O2 -Itest/wafex/cir_stub -I"$src" -Iinclude -DKWFEX_SLOT_POOL=256 \
+  -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 -Wno-attributes -Wno-unused-function -ffunction-sections -fdata-sections -c "$src/slot_manager.c" -o "$obj/slot_manager.o"
+"${compiler[@]}" -std=gnu11 -O2 -Itest/wafex/cir_stub -I"$src" -Iinclude -DKWFEX_SLOT_POOL=256 \
+  -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 -Wno-attributes -Wno-unused-function -ffunction-sections -fdata-sections -c test/wafex/test_optin_cir_seam_standalone.c -o "$obj/test_optin_cir_seam_standalone.o"
 "${CC:-cc}" -Wl,--gc-sections "$obj/test_optin_cir_seam_standalone.o" "$obj/slot_manager.o" "$obj/invalidation.o" "$obj/glue.o" -o "$out/bin/test_optin_cir_seam_standalone"
 "$out/bin/test_optin_cir_seam_standalone" | tee "$out/test_optin_cir_seam_standalone.txt"
 grep -qF 'PASS [H3_W386_KWFEX_CIR_SEAM_STANDALONE]' "$out/test_optin_cir_seam_standalone.txt"

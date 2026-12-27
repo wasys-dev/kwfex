@@ -1349,7 +1349,9 @@ static int initialize_mode0_cache(void) {
         cir_auth.sync_and_get_epoch = abi10_cir_sync_and_get_epoch;
         cir_auth.authorize_exec_block = abi10_cir_authorize_exec_block;
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
+#ifdef WAFEX_SNAPSHOT_DISPATCH_REBIND_COUNTER_SIZE
         snapshot_hooks.cir_sidecar = &cir_sidecar;
+#endif
     }
 #endif
     persistent_hooks.sync_invalidation = mode0_sync_invalidation;
@@ -1372,7 +1374,9 @@ static int initialize_mode0_cache(void) {
     persistent_hooks.get_requested_branch_page = mode0_get_requested_branch_page;
     persistent_hooks.compile_snapshot_2page = mode0_compile_snapshot_2page;
     persistent_hooks.prepare_block_2page = mode0_prepare_block_2page;
-#if defined(WAFEX_PERSISTENT_DISPATCH_HOOKS_RECORD_2PAGE_SIZE) && \
+#if defined(WAFEX_PERSISTENT_DISPATCH_HOOKS_RECORD_CONSUMED_SIZE) && \
+    defined(KWFEX_EXT_CACHE_HAS_DEFER_COMPILE_HASH) && \
+    defined(WAFEX_PERSISTENT_DISPATCH_HOOKS_RECORD_2PAGE_SIZE) && \
     defined(WAFEX_EXT_CACHE_SOURCE_HASH_2PAGE)
     persistent_hooks.record_consumed_source_2page = mode0_record_consumed_source_2page;
 #endif
