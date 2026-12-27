@@ -12,6 +12,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "external_mm.h"
@@ -118,11 +119,12 @@ int main(void) {
     assert(kwfex_glue_install_module(wasm, sizeof(wasm), &h, &fn, &ts) == SLOT_HOST_FAIL);
     assert(h == 0 && fn == NULL && ts == 0);
 
-    // Fill pool (KWFEX_SLOT_POOL == 256 in standalone test build) and verify SLOT_FULL clears all 3.
+    // Fill pool up to runtime slot capacity and verify SLOT_FULL clears all 3 outputs.
     g_compile_rc = 0;
     const uint32_t cap = kwfex_glue_slot_capacity();
-    uint64_t handles[256];
-    assert(cap == 256u);
+    assert(cap > 0u);
+    uint64_t *handles = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    assert(handles != NULL);
     for (uint32_t i = 0; i < cap; ++i) {
       WafexSnapshotBlock f = NULL;
       uint64_t slot = 0;
@@ -141,6 +143,7 @@ int main(void) {
     assert(kwfex_glue_release_all() == SLOT_OK);
     assert(kwfex_glue_slot_active() == 0u);
     assert(g_free_calls == cap);
+    free(handles);
   }
 
   printf("H3_W431_BACKEND_SOUNDNESS_PASS\n");

@@ -547,8 +547,10 @@ static int shim_trig_reduce(double x, double *out_r) {
     static const double INV_PI2 = 0.63661977236758134308;
 
     double ax = x < 0.0 ? -x : x;
-    if (ax <= 1.0e7) {
-        // Cody-Waite 4-term reduction: accurate to < 2 ULP for |x| <= 1e7.
+    if (ax < 4194304.0) {
+        // Cody-Waite 4-term reduction: PI2_1 has 22 trailing zero bits, so
+        // fn * PI2_1 stays exact only while fn * PI2_1 < 2^23 (ax < 2^22 gives
+        // clean headroom; larger |x| uses Payne-Hanek below to avoid 2^-30 error).
         double fn = shim_rint_nearest(ax * INV_PI2);
         int q = (int)((int64_t)fn & 3);
         double r = (((ax - fn * PI2_1) - fn * PI2_2) - fn * PI2_3) - fn * PI2_4;

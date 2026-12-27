@@ -2312,6 +2312,91 @@ static void test_h3_w370_drain_preserve_as_max_events_zero(void) {
     assert(cur.last_seq == saved_seq + 1ULL);
 }
 
+static uint64_t h3_w406_mock_va_to_pfn(void *opaque, uint64_t va, int *out_valid) {
+    (void)opaque;
+    uint64_t page = va & KWFEX_MM_PAGE_MASK;
+    if (page == 0x400000ULL) { *out_valid = 1; return 0x400ULL; }
+    if (page == 0x500000ULL) { *out_valid = 1; return 0x500ULL; }
+    *out_valid = 0;
+    return 0ULL;
+}
+
+static void test_h3_w406_clone_pidfd_and_fork_redirect(void) {
+    const uint64_t CLONE_PIDFD = 0x00001000ULL;
+    int need_flush = 0;
+    struct kwfex_mm_tracker t;
+    struct kwfex_inv_cursor cur;
+    struct kwfex_inv_event ev;
+    int ov = 0;
+
+    /* clone(CLONE_PIDFD) targeting an exec page must fail closed (kWrite). */
+    kwfex_mm_init(&t);
+    kwfex_mm_on_set_pgd(&t, 0xA00000ULL);
+    assert(kwfex_mm_record_exec(&t, 0x400000ULL, 0x400ULL, 0, &need_flush) == 0);
+    uint64_t coarse_before = kwfex_mm_epoch(&t).coarse_code_gen;
+    kwfex_mm_cursor_sync(&t, &cur);
+    struct kwfex_syscall_record sc = {
+        .nr = 56ULL, .arg0 = CLONE_PIDFD | 17ULL, .arg2 = 0x400000ULL,
+        .return_rip = 0x400100ULL, .saved_rsp = 0x500000ULL,
+    };
+    assert(kwfex_mm_on_syscall_return_x86(&t, &sc, 42, 0x400100ULL, 0x500000ULL,
+                                          h3_w406_mock_va_to_pfn, NULL) == 1);
+    assert(kwfex_mm_drain_events(&t, &cur, &ev, 1u, &ov) == 1u);
+    assert(ov == 0 && ev.kind == KWFEX_INV_KERNEL_WRITE);
+    assert(kwfex_mm_epoch(&t).coarse_code_gen > coarse_before);
+    assert(kwfex_mm_is_mt_pending_write_pfn(&t, 0x400ULL) == 1);
+
+    /* clone(CLONE_PIDFD) targeting a valid non-exec page records its PFN and unbinds cleanly. */
+    kwfex_mm_init(&t);
+    kwfex_mm_on_set_pgd(&t, 0xA00000ULL);
+    assert(kwfex_mm_record_exec(&t, 0x400000ULL, 0x400ULL, 0, &need_flush) == 0);
+    coarse_before = kwfex_mm_epoch(&t).coarse_code_gen;
+    kwfex_mm_cursor_sync(&t, &cur);
+    sc.arg2 = 0x500000ULL;
+    assert(kwfex_mm_on_syscall_return_x86(&t, &sc, 42, 0x400100ULL, 0x500000ULL,
+                                          h3_w406_mock_va_to_pfn, NULL) == 0);
+    assert(kwfex_mm_drain_events(&t, &cur, &ev, 1u, &ov) == 1u);
+    assert(ov == 0 && ev.kind == KWFEX_INV_UNBIND_ALL_MAPPINGS);
+    assert(kwfex_mm_epoch(&t).coarse_code_gen == coarse_before);
+    assert(kwfex_mm_is_mt_pending_write_pfn(&t, 0x500ULL) == 1);
+
+    /* Signal redirect / child-runs-first on fork(57), clone(56), clone3(435) must fail closed. */
+    const uint64_t nrs[3] = {57ULL, 56ULL, 435ULL};
+    for (unsigned i = 0; i < 3u; ++i) {
+        kwfex_mm_init(&t);
+        kwfex_mm_on_set_pgd(&t, 0xA00000ULL);
+        assert(kwfex_mm_record_exec(&t, 0x400000ULL, 0x400ULL, 0, &need_flush) == 0);
+        coarse_before = kwfex_mm_epoch(&t).coarse_code_gen;
+        kwfex_mm_cursor_sync(&t, &cur);
+        if (nrs[i] == 435ULL)
+            t.pending_clone3_entry_ok = 1u;
+        struct kwfex_syscall_record rsc = {
+            .nr = nrs[i], .arg0 = (nrs[i] == 56ULL) ? 17ULL : 0ULL,
+            .return_rip = 0x400100ULL, .saved_rsp = 0x500000ULL,
+        };
+        assert(kwfex_mm_on_syscall_return_x86(&t, &rsc, 42, 0x400900ULL, 0x400000ULL,
+                                              h3_w406_mock_va_to_pfn, NULL) == 1);
+        assert(kwfex_mm_drain_events(&t, &cur, &ev, 1u, &ov) == 1u);
+        assert(ov == 0 && ev.kind == KWFEX_INV_KERNEL_WRITE);
+        assert(kwfex_mm_epoch(&t).coarse_code_gen > coarse_before);
+    }
+
+    /* Non-redirected fork(57) still unbinds cleanly. */
+    kwfex_mm_init(&t);
+    kwfex_mm_on_set_pgd(&t, 0xA00000ULL);
+    assert(kwfex_mm_record_exec(&t, 0x400000ULL, 0x400ULL, 0, &need_flush) == 0);
+    coarse_before = kwfex_mm_epoch(&t).coarse_code_gen;
+    kwfex_mm_cursor_sync(&t, &cur);
+    struct kwfex_syscall_record fsc = {
+        .nr = 57ULL, .return_rip = 0x400100ULL, .saved_rsp = 0x500000ULL,
+    };
+    assert(kwfex_mm_on_syscall_return_x86(&t, &fsc, 42, 0x400100ULL, 0x500000ULL,
+                                          h3_w406_mock_va_to_pfn, NULL) == 0);
+    assert(kwfex_mm_drain_events(&t, &cur, &ev, 1u, &ov) == 1u);
+    assert(ov == 0 && ev.kind == KWFEX_INV_UNBIND_ALL_MAPPINGS);
+    assert(kwfex_mm_epoch(&t).coarse_code_gen == coarse_before);
+}
+
 int main(void) {
     test_fork_cow();
     test_mprotect_rw_rx_rw();
@@ -2361,6 +2446,7 @@ int main(void) {
     test_h3_w370_mt_aba_preserves_pending_writes();
     test_h3_w370_mt_abca_preserves_unmapped_va();
     test_h3_w370_drain_preserve_as_max_events_zero();
-    puts("PASS: mm_invalidation (48/48 scenarios)");
+    test_h3_w406_clone_pidfd_and_fork_redirect();
+    puts("PASS: mm_invalidation (49/49 scenarios)");
     return 0;
 }
