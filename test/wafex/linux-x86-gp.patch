@@ -1,0 +1,21 @@
+Subject: [experimental] wasm: deliver x86 general protection faults as SIGSEGV
+
+Optional event extension for a matched CPU and Linux test image. No change
+to existing events or the register layout. Do not send to an older kernel.
+
+diff --git a/arch/wasm/include/asm/kw_x86_emu.h b/arch/wasm/include/asm/kw_x86_emu.h
+--- a/arch/wasm/include/asm/kw_x86_emu.h
++++ b/arch/wasm/include/asm/kw_x86_emu.h
+@@ -85,2 +85,3 @@ enum kw_x86_event_kind {
+ 	KW_X86_EV_INTERRUPT = 6,
++	KW_X86_EV_GENERAL_PROTECTION = 7,
+ };
+diff --git a/arch/wasm/kernel/traps_x86.c b/arch/wasm/kernel/traps_x86.c
+--- a/arch/wasm/kernel/traps_x86.c
++++ b/arch/wasm/kernel/traps_x86.c
+@@ -136,2 +136,5 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
++		case KW_X86_EV_GENERAL_PROTECTION:
++			do_user_trap(regs, SIGSEGV, SI_KERNEL, 0);
++			break;
+ 		case KW_EV_BUDGET:
+ 		case KW_EV_INTERRUPT:

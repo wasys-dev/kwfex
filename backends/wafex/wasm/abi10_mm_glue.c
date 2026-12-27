@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: MIT
+// Track B hybrid ABI 10 glue implementation. See abi10_mm_glue.h.
+#include "abi10_mm_glue.h"
+
+// v1.9 provides a zero-argument, wrap-safe translation-cache flush for MM
+// transitions that do not have a Wafex dispatcher frame yet.
+extern void WafexFlushExternalMemoryTlb(void);
+
+static kwfex_abi10_memory_flush_fn abi10_memory_flush;
+static void *abi10_memory_flush_ud;
+
+static void *cc_abi10_memset(void *p, int c, unsigned long n) {
+    unsigned char *q = (unsigned char *)p;
+    for (unsigned long i = 0; i < n; ++i) q[i] = (unsigned char)c;
+    return p;
+}
+#define cc_memset cc_abi10_memset
+
+struct kwfex_abi10_cpu_state {
+    void *cpu;
+    void *frame;
+    uint64_t phys_base;
+    int used;
+    struct kwfex_mm_tracker tracker;
+    struct kwfex_inv_cursor cursor;
+    // C2 W139: per-CPU contiguous non-exec flush_tlb_range coalescer (0 B new .data/.bss).
+    int pending_flush_valid;
+    uint64_t pending_flush_start;
+    uint64_t pending_flush_end;
+    uint64_t flush_range_coalesced_merges;
+};
+
+static struct kwfex_abi10_cpu_state abi10_cpus[KWFEX_ABI10_MAX_CPUS];
+static struct kwfex_abi10_isa_ops abi10_isa;
+static struct kwfex_abi10_slot_ops abi10_slots;
+static uint32_t abi10_cpu_count;
+static uint32_t abi10_pending_flush_count;
+static uint64_t abi10_mm_event_counts[4];
+static uint64_t abi10_inv_reason_counts[KWFEX_INV_REASON_COUNT];
+
+static struct kwfex_abi10_cpu_state *abi10_lookup(void *cpu) {
+    // C2 W161: single-vCPU Track B hot path hits slot 0 directly.
+    if (__builtin_expect(abi10_cpus[0].used && abi10_cpus[0].cpu == cpu, 1))
+        return &abi10_cpus[0];
+    for (uint32_t i = 1; i < KWFEX_ABI10_MAX_CPUS; ++i)
+        if (abi10_cpus[i].used && abi10_cpus[i].cpu == cpu)
+            return &abi10_cpus[i];
+    return (struct kwfex_abi10_cpu_state *)0;
+}
+
+uint32_t kwfex_abi10_init(void) {
+    cc_memset(abi10_cpus, 0, sizeof(abi10_cpus));
+    abi10_cpu_count = 0;
+    abi10_pending_flush_count = 0;
+    abi10_isa = (struct kwfex_abi10_isa_ops){0};
+    abi10_slots = (struct kwfex_abi10_slot_ops){0};
+    abi10_memory_flush = 0;
+    abi10_memory_flush_ud = 0;
+    cc_memset(abi10_mm_event_counts, 0, sizeof(abi10_mm_event_counts));
+    cc_memset(abi10_inv_reason_counts, 0, sizeof(abi10_inv_reason_counts));
+    return KWFEX_ABI10_MAX_CPUS;
+}
+
+int kwfex_abi10_register_cpu(void *cpu, uint64_t phys_base) {
+    if (!cpu)
+        return -1;
+    struct kwfex_abi10_cpu_state *existing = abi10_lookup(cpu);
+    if (existing) {
+        existing->phys_base = phys_base;
+        return (int)(existing - abi10_cpus);
+    }
+    for (uint32_t i = 0; i < KWFEX_ABI10_MAX_CPUS; ++i) {
+        if (abi10_cpus[i].used)
+            continue;
+        struct kwfex_abi10_cpu_state *s = &abi10_cpus[i];
+        cc_memset(s, 0, sizeof(*s));
+        s->cpu = cpu;
+        s->phys_base = phys_base;
+        s->used = 1;
+        kwfex_mm_init(&s->tracker);
+        kwfex_mm_cursor_sync(&s->tracker, &s->cursor);
+        ++abi10_cpu_count;
+        return (int)i;
+    }
+    return -1;
+}
+
+int kwfex_abi10_set_phys_base(void *cpu, uint64_t phys_base) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s)
+        return -1;
+    s->phys_base = phys_base;
+    return 0;
+}
+
+void kwfex_abi10_set_isa_ops(const struct kwfex_abi10_isa_ops *ops) {
+    if (ops)
+        abi10_isa = *ops;
+}
+
+void kwfex_abi10_set_slot_ops(const struct kwfex_abi10_slot_ops *ops) {
+    if (ops)
+        abi10_slots = *ops;
+}
+
+void kwfex_abi10_set_memory_flush_hook(kwfex_abi10_memory_flush_fn fn,
+                                       void *user_data) {
+    abi10_memory_flush = fn;
+    abi10_memory_flush_ud = user_data;
+}
+
+void kwfex_abi10_set_frame(void *cpu, void *frame) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (s)
+        s->frame = frame;
+}
+
+static int abi10_flush_helper_cache_state(struct kwfex_abi10_cpu_state *s) {
+    if (s && s->frame && abi10_memory_flush) {
+        abi10_memory_flush(abi10_memory_flush_ud, s->frame);
+        return 1;
+    }
+    return 0;
+}
+
+static void abi10_flush_pending_range(struct kwfex_abi10_cpu_state *s) {
+    if (!s || !s->pending_flush_valid)
+        return;
+    uint64_t st = s->pending_flush_start;
+    uint64_t en = s->pending_flush_end;
+    s->pending_flush_valid = 0;
+    s->pending_flush_start = 0;
+    s->pending_flush_end = 0;
+    if (abi10_pending_flush_count) --abi10_pending_flush_count;
+    kwfex_mm_on_flush_tlb_range(&s->tracker, st, en);
+    if (!abi10_flush_helper_cache_state(s))
+        WafexFlushExternalMemoryTlb();
+}
+
+// C2 W156: clear a queued non-exec FLUSH_RANGE strictly when the caller is
+// guaranteed to emit a subsuming full invalidation (AS_SWITCH, FLUSH_ALL, or
+// UNBIND_ALL_MAPPINGS) and flush the helper cache immediately afterward.
+static void abi10_discard_pending_range_for_full_flush(
+    struct kwfex_abi10_cpu_state *s) {
+    if (!s || !s->pending_flush_valid)
+        return;
+    s->pending_flush_valid = 0;
+    s->pending_flush_start = 0;
+    s->pending_flush_end = 0;
+    if (abi10_pending_flush_count) --abi10_pending_flush_count;
+}
+
+void kwfex_abi10_set_pgd(void *cpu, uint64_t pgd) {
+    ++abi10_mm_event_counts[0];
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (abi10_isa.set_pgd)
+        abi10_isa.set_pgd(abi10_isa.user_data ? abi10_isa.user_data : cpu, pgd);
+    if (s) {
+        const int will_switch = (!s->tracker.initialized ||
+                                 s->tracker.active_pgd != pgd ||
+                                 s->tracker.active_as_id == 0);
+        if (will_switch)
+            abi10_discard_pending_range_for_full_flush(s);
+        else
+            abi10_flush_pending_range(s);
+        kwfex_mm_on_set_pgd(&s->tracker, pgd);
+        kwfex_mm_consume_data_cache_flush(&s->tracker);
+    }
+    // WafexFlushExternalMemoryCache bumps the O(1) Epoch (clearing on 2^32 wrap)
+    // and refreshes Frame; fall back to the 512 KiB TLB fill only when no frame
+    // or hook is bound (C1 W110/W111).
+    if (!abi10_flush_helper_cache_state(s))
+        WafexFlushExternalMemoryTlb();
+}
+
+static uint32_t abi10_untagged_flush_depth;
+
+void kwfex_abi10_set_untagged_flush(int active) {
+    if (active) {
+        if (abi10_untagged_flush_depth < UINT32_MAX)
+            ++abi10_untagged_flush_depth;
+    } else if (abi10_untagged_flush_depth) {
+        --abi10_untagged_flush_depth;
+    }
+}
+
+static int abi10_is_proven_pure_unbind(const struct kwfex_mm_tracker *t) {
+    if (abi10_untagged_flush_depth != 0u)
+        return 0;
+    return kwfex_mm_is_proven_pure_unbind_syscall(t);
+}
+
+static void abi10_unbind_all_mappings_state(void *cpu,
+                                            struct kwfex_abi10_cpu_state *s) {
+    ++abi10_mm_event_counts[1];
+    if (abi10_isa.flush_tlb_all)
+        abi10_isa.flush_tlb_all(abi10_isa.user_data ? abi10_isa.user_data : cpu);
+    if (s) {
+        abi10_discard_pending_range_for_full_flush(s);
+        if (!s->tracker.pgd_has_unsafe_pending_write &&
+            !s->tracker.mt_pending_write_overflowed) {
+            ++abi10_inv_reason_counts[KWFEX_INV_REASON_PURE_UNBIND_PGD];
+            kwfex_mm_on_unbind_all_mappings(&s->tracker);
+        } else {
+            ++abi10_inv_reason_counts[KWFEX_INV_REASON_UNSAFE_PENDING_WR];
+            kwfex_mm_on_flush_tlb_all_reason(
+                &s->tracker, KWFEX_INV_REASON_UNSAFE_PENDING_WR);
+        }
+    }
+    if (!abi10_flush_helper_cache_state(s))
+        WafexFlushExternalMemoryTlb();
+}
+
+void kwfex_abi10_unbind_all_mappings(void *cpu) {
+    abi10_unbind_all_mappings_state(cpu, abi10_lookup(cpu));
+}
+
+void kwfex_abi10_flush_tlb_all(void *cpu) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (s && abi10_is_proven_pure_unbind(&s->tracker)) {
+        abi10_unbind_all_mappings_state(cpu, s);
+        return;
+    }
+    ++abi10_mm_event_counts[1];
+    if (abi10_isa.flush_tlb_all)
+        abi10_isa.flush_tlb_all(abi10_isa.user_data ? abi10_isa.user_data : cpu);
+    if (s) {
+        enum kwfex_inv_reason r = kwfex_mm_classify_full_flush_reason(
+            &s->tracker, abi10_untagged_flush_depth != 0u);
+        ++abi10_inv_reason_counts[r];
+        abi10_discard_pending_range_for_full_flush(s);
+        kwfex_mm_on_flush_tlb_all_reason(&s->tracker, r);
+    } else {
+        ++abi10_inv_reason_counts[KWFEX_INV_REASON_UNKNOWN_FULL];
+    }
+    if (!abi10_flush_helper_cache_state(s))
+        WafexFlushExternalMemoryTlb();
+}
+
+void kwfex_abi10_flush_tlb_range(void *cpu, uint64_t start, uint64_t end) {
+    ++abi10_mm_event_counts[2];
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (abi10_isa.flush_tlb_range)
+        abi10_isa.flush_tlb_range(abi10_isa.user_data ? abi10_isa.user_data : cpu,
+                                  start, end);
+    if (!s) {
+        WafexFlushExternalMemoryTlb();
+        return;
+    }
+    uint64_t aligned_start = start & KWFEX_MM_PAGE_MASK;
+    uint64_t aligned_end = (end + (KWFEX_MM_PAGE_SIZE - 1ULL)) & KWFEX_MM_PAGE_MASK;
+    // C2 W164: wrap/empty ranges ALWAYS upgrade to KWFEX_INV_FLUSH_ALL inside
+    // kwfex_mm_on_flush_tlb_range(); discard any subsumed pending non-exec range
+    // to eliminate a redundant FLUSH_RANGE event & duplicate helper flush.
+    if (end <= start || aligned_end <= aligned_start) {
+        ++abi10_inv_reason_counts[KWFEX_INV_REASON_RANGE_UPGRADE];
+        abi10_discard_pending_range_for_full_flush(s);
+        kwfex_mm_on_flush_tlb_range(&s->tracker, start, end);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+        return;
+    }
+    if (kwfex_mm_exec_va_may_overlap(&s->tracker, aligned_start, aligned_end) != 0) {
+        abi10_flush_pending_range(s);
+        kwfex_mm_on_flush_tlb_range(&s->tracker, start, end);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+        return;
+    }
+    const uint64_t max_bytes = 64ULL * KWFEX_MM_PAGE_SIZE;
+    if (s->pending_flush_valid) {
+        // C2 W160: coalesce any overlapping, contained, duplicate, or adjacent
+        // non-exec range strictly within the 64-page cap (overflow-safe union).
+        if (aligned_start <= s->pending_flush_end &&
+            aligned_end >= s->pending_flush_start) {
+            uint64_t new_start = aligned_start < s->pending_flush_start
+                ? aligned_start : s->pending_flush_start;
+            uint64_t new_end = aligned_end > s->pending_flush_end
+                ? aligned_end : s->pending_flush_end;
+            if (new_end > new_start && (new_end - new_start) <= max_bytes) {
+                s->pending_flush_start = new_start;
+                s->pending_flush_end = new_end;
+                ++s->flush_range_coalesced_merges;
+                return;
+            }
+        }
+        // C2 W166: swap pending range in place without toggling valid/count.
+        uint64_t prev_st = s->pending_flush_start;
+        uint64_t prev_en = s->pending_flush_end;
+        s->pending_flush_start = aligned_start;
+        s->pending_flush_end = aligned_end;
+        kwfex_mm_on_flush_tlb_range(&s->tracker, prev_st, prev_en);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+        return;
+    }
+    s->pending_flush_valid = 1;
+    s->pending_flush_start = aligned_start;
+    s->pending_flush_end = aligned_end;
+    ++abi10_pending_flush_count;
+}
+
+uint64_t kwfex_abi10_coalesced_range_merges(void *cpu) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    return s ? s->flush_range_coalesced_merges : 0u;
+}
+
+int kwfex_abi10_flush_pending_range(void *cpu) {
+    if (__builtin_expect(abi10_pending_flush_count == 0u, 1))
+        return 0;
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s || !s->pending_flush_valid)
+        return 0;
+    abi10_flush_pending_range(s);
+    return 1;
+}
+
+void kwfex_abi10_host_reset(void *cpu) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (abi10_isa.host_reset)
+        abi10_isa.host_reset(abi10_isa.user_data ? abi10_isa.user_data : cpu);
+    ++abi10_inv_reason_counts[KWFEX_INV_REASON_UNKNOWN_FULL];
+    if (s) {
+        abi10_discard_pending_range_for_full_flush(s);
+        kwfex_mm_host_reset(&s->tracker);
+        kwfex_mm_cursor_sync(&s->tracker, &s->cursor);
+    }
+    (void)abi10_flush_helper_cache_state(s);
+    if (s)
+        s->frame = 0;
+    WafexFlushExternalMemoryTlb();
+    if (abi10_slots.release_all) {
+        if (abi10_slots.release_all() != 0)
+            __builtin_trap(); // Slot teardown must balance; else unsound.
+    }
+}
+
+// Physical-PFN invalidation hook (wafex/C1 side). Never a virtual address:
+// kw_x64_code_written announces kernel stores by PHYSICAL page so that every
+// virtual alias of the written frames invalidates.
+static kwfex_abi10_phys_invalidate_fn g_phys_invalidate;
+static void *g_phys_invalidate_ud;
+
+void kwfex_abi10_set_phys_invalidate_hook(kwfex_abi10_phys_invalidate_fn fn,
+                                          void *user_data) {
+    g_phys_invalidate = fn;
+    g_phys_invalidate_ud = user_data;
+}
+
+void kwfex_abi10_code_written(void *cpu, uint64_t host, uint64_t len) {
+    ++abi10_mm_event_counts[3];
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s || len == 0)
+        return;
+    // Host linear address -> exact guest physical page range [first, last).
+    // phys_base is registered from cpu->phys_base; no GPL struct is
+    // read here. NEVER pass these as a virtual FLUSH_RANGE: two different
+    // virtual addresses can map the same physical page, and a virtual-range
+    // invalidation would miss the other alias.
+    if (host < s->phys_base || len > UINT64_MAX - (host - s->phys_base)) {
+        // C2 W165: wildcard kWrite(pfn=0) subsumes any queued non-exec FLUSH_RANGE
+        // (normal targeted PFN branch below keeps flush-before-kWrite ordering).
+        ++abi10_inv_reason_counts[KWFEX_INV_REASON_KWRITE_WILDCARD];
+        abi10_discard_pending_range_for_full_flush(s);
+        kwfex_mm_on_syscall_return(&s->tracker, 1);
+        if (g_phys_invalidate)
+            g_phys_invalidate(g_phys_invalidate_ud, 0, UINT64_MAX);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+        return;
+    }
+    uint64_t start_pa = host - s->phys_base;
+    uint64_t end_pa = start_pa + len;
+    uint64_t phys_pfn_start = start_pa >> 12;
+    uint64_t phys_pfn_end = ((end_pa - 1u) >> 12) + 1u;
+
+    abi10_flush_pending_range(s);
+    ++abi10_inv_reason_counts[KWFEX_INV_REASON_KWRITE_RANGE];
+    // Fail-closed H3 invalidation: KWFEX_INV_KERNEL_WRITE covering the exact
+    // physical PFN span, clearing tracked exec/write PFNs inside it.
+    kwfex_mm_on_kernel_write_range(&s->tracker, phys_pfn_start, phys_pfn_end);
+
+    // Physical-PFN invalidator (wafex ExternalCodeCache / C1 hook): retires
+    // cached blocks whose recorded physical pages fall in the span, so both
+    // VA1 and VA2 aliases of the same frame are invalidated cleanly.
+    if (g_phys_invalidate)
+        g_phys_invalidate(g_phys_invalidate_ud, phys_pfn_start, phys_pfn_end);
+
+    if (!abi10_flush_helper_cache_state(s))
+        WafexFlushExternalMemoryTlb();
+}
+
+void kwfex_abi10_sync(void *cpu) {
+    (void)cpu;
+    // Single-vCPU adapter: nothing to publish to other CPUs. Clearing the
+    // helper cache keeps x86 grants fresh; this is deliberately NOT a
+    // mapping-change notification.
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    abi10_flush_pending_range(s);
+    (void)abi10_flush_helper_cache_state(s);
+}
+
+int kwfex_abi10_slot_ranges_disjoint(const struct kwfex_abi10_slot_range *a,
+                                     const struct kwfex_abi10_slot_range *b) {
+    if (!a || !b)
+        return 0;
+    return (a->hi <= b->lo) || (b->hi <= a->lo);
+}
+
+struct kwfex_mm_tracker *kwfex_abi10_tracker(void *cpu) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    return s ? &s->tracker : (struct kwfex_mm_tracker *)0;
+}
+
+__attribute__((export_name("kwfex_abi10_mm_event_counts")))
+uintptr_t kwfex_abi10_mm_event_counts(void) {
+    return (uintptr_t)abi10_mm_event_counts;
+}
+
+__attribute__((export_name("kwfex_abi10_inv_reason_counts")))
+uintptr_t kwfex_abi10_inv_reason_counts(void) {
+    return (uintptr_t)abi10_inv_reason_counts;
+}
+
+// C2 W148: isolate the 896 B native_events[16] drain frame out of the
+// steady-state empty-queue poll path (mirrors abi10_cpu_backend.c:953).
+__attribute__((noinline))
+static uint32_t kwfex_abi10_poll_slow(struct kwfex_mm_tracker *tracker,
+                                      struct kwfex_abi10_cursor *cursor,
+                                      struct kwfex_abi10_event *out_events,
+                                      uint32_t max_events, uint32_t *out_count,
+                                      int *out_overflowed, uint64_t *out_as_id,
+                                      uint64_t *out_code_gen) {
+    struct kwfex_inv_cursor native = {cursor->last_seq, cursor->last_as_id};
+    struct kwfex_inv_event native_events[16];
+    uint32_t limit = max_events < KWFEX_INV_RING_CAP
+        ? max_events : KWFEX_INV_RING_CAP;
+    uint32_t total = 0;
+    int overflowed = 0;
+    while (total < limit) {
+        uint32_t batch = limit - total;
+        if (batch > 16u) batch = 16u;
+        int batch_overflowed = 0;
+        uint32_t n = kwfex_mm_drain_events(tracker, &native, native_events,
+                                           batch, &batch_overflowed);
+        if (batch_overflowed) overflowed = 1;
+        for (uint32_t i = 0; i < n; ++i) {
+            const struct kwfex_inv_event *e = &native_events[i];
+            out_events[total + i] = (struct kwfex_abi10_event){
+                .seq = e->seq, .as_id = e->as_id, .pgd = e->pgd,
+                .va_start = e->va_start, .va_end = e->va_end,
+                .phys_pfn = e->phys_pfn, .kind = e->kind, ._pad = 0};
+        }
+        total += n;
+        if (batch_overflowed || n == 0 || n < batch) break;
+    }
+    *out_overflowed = overflowed;
+    *out_count = total;
+    cursor->last_seq = native.last_seq;
+    cursor->last_as_id = native.last_as_id;
+    struct kwfex_memory_epoch ep = kwfex_mm_epoch(tracker);
+    if (out_as_id) *out_as_id = ep.as_id;
+    if (out_code_gen) *out_code_gen = ep.coarse_code_gen;
+    return total;
+}
+
+uint32_t kwfex_abi10_poll(struct kwfex_mm_tracker *tracker,
+                          struct kwfex_abi10_cursor *cursor,
+                          struct kwfex_abi10_event *out_events,
+                          uint32_t max_events, uint32_t *out_count,
+                          int *out_overflowed, uint64_t *out_as_id,
+                          uint64_t *out_code_gen) {
+    if (!tracker || !cursor || !out_events || !out_count || !out_overflowed)
+        return 0;
+    if (__builtin_expect(abi10_pending_flush_count != 0u, 0)) {
+        // C2 W167: predicted-taken slot-0 fast path (mirrors abi10_lookup).
+        if (__builtin_expect(abi10_cpus[0].used &&
+                                 &abi10_cpus[0].tracker == tracker, 1)) {
+            if (abi10_cpus[0].pending_flush_valid)
+                abi10_flush_pending_range(&abi10_cpus[0]);
+        } else {
+            for (uint32_t i = 1; i < KWFEX_ABI10_MAX_CPUS; ++i) {
+                if (abi10_cpus[i].used && &abi10_cpus[i].tracker == tracker) {
+                    if (abi10_cpus[i].pending_flush_valid)
+                        abi10_flush_pending_range(&abi10_cpus[i]);
+                    break;
+                }
+            }
+        }
+    }
+    if (__builtin_expect(cursor->last_seq == tracker->code_gen, 1)) {
+        cursor->last_as_id = tracker->active_as_id;
+        *out_count = 0;
+        *out_overflowed = 0;
+        if (out_as_id) *out_as_id = tracker->active_as_id;
+        if (out_code_gen) *out_code_gen = tracker->coarse_code_gen;
+        return 0;
+    }
+    return kwfex_abi10_poll_slow(tracker, cursor, out_events, max_events,
+                                 out_count, out_overflowed, out_as_id,
+                                 out_code_gen);
+}

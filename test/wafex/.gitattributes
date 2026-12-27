@@ -1,0 +1,2 @@
+# A unified diff's context marker precedes the Linux source tab.
+linux-x86-gp.patch whitespace=-space-before-tab

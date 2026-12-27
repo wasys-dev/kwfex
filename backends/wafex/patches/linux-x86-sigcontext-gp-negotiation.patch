@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: GPL-2.0-only
+Subject: wasm: gate x86 Event 7 and preserve synchronous trap context
+
+The x86 ABI stub is removed so the separately linked kwfex CPU backend is the
+only provider. Linux requests the Event 7 capability explicitly after its
+normal ISA query. Synchronous x86 traps record their vector in the existing
+pt_regs cause field, which avoids changing the kernel stack frame layout.
+diff --git a/arch/wasm/include/asm/kw_x86_emu.h b/arch/wasm/include/asm/kw_x86_emu.h
+index 274a69f..615db61 100644
+--- a/arch/wasm/include/asm/kw_x86_emu.h
++++ b/arch/wasm/include/asm/kw_x86_emu.h
+@@ -19,6 +19,7 @@ extern "C" {
+ 
+ #define KW_X86_ABI_MAGIC   0x5846574bu /* "KWFX" */
+ #define KW_X86_ABI_VERSION 1u
++#define KW_X86_FEAT_GP_EVENT (1ULL << 0)
+ #define KW_X86_CPU_SIZE    (9u * 1024u * 1024u)
+ 
+ enum kw_x86_mode {
+diff --git a/arch/wasm/kernel/cpu_x86.c b/arch/wasm/kernel/cpu_x86.c
+index d69283d..cd3791a 100644
+--- a/arch/wasm/kernel/cpu_x86.c
++++ b/arch/wasm/kernel/cpu_x86.c
+@@ -20,6 +20,8 @@ u64 kw_isa_enabled(void)
+ void __init kw_isa_init(struct kw_cpu *cpu)
+ {
+ 	kw_x86_features = kw_set_isa(cpu, ~(u64)0);
++	/* Event 7 is an explicit capability request, separate from ISA bits. */
++	(void)kw_set_isa(cpu, KW_X86_FEAT_GP_EVENT);
+ 	kw_elf_hwcap = 0;
+ 	pr_info("kwfex: x86-64 features %#llx\n", kw_x86_features);
+ }
+diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
+index eb49800..697d86e 100644
+--- a/arch/wasm/kernel/kwemu_stub.c
++++ b/arch/wasm/kernel/kwemu_stub.c
+@@ -8,28 +8,7 @@
+ 
+ #ifdef CONFIG_WASM_USER_X86_64
+ 
+-void kw_x86_cpu_init(struct kw_x86_cpu *cpu)
+-{
+-	memset(cpu, 0, KW_X86_CPU_SIZE);
+-}
+-
+-uint32_t kw_x86_run(struct kw_x86_cpu *cpu, struct kw_x86_regs *regs)
+-{
+-	cpu->ev.kind = KW_X86_EV_ILLEGAL;
+-	cpu->ev.insn_len = 0;
+-	cpu->ev.rip = regs->rip;
+-	cpu->ev.addr = regs->rip;
+-	return KW_X86_EV_ILLEGAL;
+-}
+-
+-void kw_x86_set_pgd(struct kw_x86_cpu *cpu, uint64_t pgd) { cpu->pgd = pgd; }
+-void kw_x86_flush_tlb_all(struct kw_x86_cpu *cpu) { }
+-void kw_x86_flush_tlb_range(struct kw_x86_cpu *cpu, uint64_t start, uint64_t end) { }
+-uint64_t kw_x86_set_features(struct kw_x86_cpu *cpu, uint64_t features) { return 0; }
+-void kw_x86_host_reset(struct kw_x86_cpu *cpu) { }
+-
+-uint32_t kw_x86_abi_magic(void) { return KW_X86_ABI_MAGIC; }
+-uint32_t kw_x86_abi_version(void) { return KW_X86_ABI_VERSION; }
++/* The production x86 ABI is supplied by the separately linked kwfex backend. */
+ 
+ #else /* CONFIG_WASM_USER_ARM64 */
+ 
+diff --git a/arch/wasm/kernel/signal_x86.c b/arch/wasm/kernel/signal_x86.c
+index b24d872..48075eb 100644
+--- a/arch/wasm/kernel/signal_x86.c
++++ b/arch/wasm/kernel/signal_x86.c
+@@ -67,6 +67,7 @@ static void save_sigcontext(struct kw_x86_sigcontext *sc,
+ 		.gs = regs->user.segments[5].selector,
+ 		.fs = regs->user.segments[4].selector,
+ 		.err = regs->err,
++		.trapno = regs->cause <= 31 ? regs->cause : 0,
+ 		.cr2 = regs->badaddr,
+ 	};
+ }
+@@ -222,6 +223,8 @@ static int restore_sigframe(struct pt_regs *regs,
+ 	}
+ 	regs->user.x87.tag = tag;
+ 	memcpy(regs->user.xmm, fp.xmm, sizeof(fp.xmm));
++	regs->err = 0;
++	regs->badaddr = 0;
+ 	return restore_altstack(&frame->uc.stack);
+ }
+ 
+diff --git a/arch/wasm/kernel/traps_x86.c b/arch/wasm/kernel/traps_x86.c
+index c9a5f7e..0b523dd 100644
+--- a/arch/wasm/kernel/traps_x86.c
++++ b/arch/wasm/kernel/traps_x86.c
+@@ -37,6 +37,7 @@ static void do_syscall(struct pt_regs *regs)
+ 	long nr = (int)regs->user.gpr[KW_X86_RAX];
+ 
+ 	regs->err = 0;
++	regs->badaddr = 0;
+ 	regs->orig_rax = regs->user.gpr[KW_X86_RAX];
+ 	regs->orig_rdi = regs->user.gpr[KW_X86_RDI];
+ 	regs->syscallno = nr;
+@@ -61,9 +62,11 @@ static void do_syscall(struct pt_regs *regs)
+ }
+ 
+ static void do_user_trap(struct pt_regs *regs, int signo, int code,
+-			 unsigned long addr)
++			 unsigned long addr, unsigned long trapno)
+ {
+ 	regs->err = 0;
++	regs->cause = trapno;
++	regs->badaddr = 0;
+ 	irqentry_enter_from_user_mode(regs);
+ 	local_irq_enable();
+ 	if (show_unhandled_signals && unhandled_signal(current, signo))
+@@ -82,6 +85,7 @@ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
+ {
+ 	regs->badaddr = addr;
+ 	regs->err = err;
++	regs->cause = 14;
+ 	irqentry_enter_from_user_mode(regs);
+ 	local_irq_enable();
+ 	do_user_page_fault(regs, addr, access);
+@@ -92,6 +96,7 @@ static void do_user_fault(struct pt_regs *regs, unsigned long addr,
+ static void do_user_interrupt(struct pt_regs *regs)
+ {
+ 	regs->err = 0;
++	regs->badaddr = 0;
+ 	irqentry_enter_from_user_mode(regs);
+ 	wasm_poll_irqs(regs);
+ 	irqentry_exit_to_user_mode(regs);
+@@ -125,23 +130,23 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 				      cpu->ev.reserved);
+ 			break;
+ 		case KW_EV_ILLEGAL:
+-			do_user_trap(regs, SIGILL, ILL_ILLOPN, cpu->ev.rip);
++			do_user_trap(regs, SIGILL, ILL_ILLOPN, cpu->ev.rip, 6);
+ 			break;
+ 		case KW_EV_BREAKPOINT:
+-			do_user_trap(regs, SIGTRAP, TRAP_BRKPT, cpu->ev.rip);
++			do_user_trap(regs, SIGTRAP, TRAP_BRKPT, cpu->ev.rip, 3);
+ 			break;
+ 		case KW_X86_EV_DIVIDE_ERROR:
+-			do_user_trap(regs, SIGFPE, FPE_INTDIV, cpu->ev.rip);
++			do_user_trap(regs, SIGFPE, FPE_INTDIV, cpu->ev.rip, 0);
+ 			break;
+ 		case KW_X86_EV_GENERAL_PROTECTION:
+-			do_user_trap(regs, SIGSEGV, SI_KERNEL, 0);
++			do_user_trap(regs, SIGSEGV, SI_KERNEL, cpu->ev.rip, 13);
+ 			break;
+ 		case KW_EV_BUDGET:
+ 		case KW_EV_INTERRUPT:
+ 			do_user_interrupt(regs);
+ 			break;
+ 		default:
+-			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.rip);
++			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.rip, 0);
+ 			break;
+ 		}
+ 	}
