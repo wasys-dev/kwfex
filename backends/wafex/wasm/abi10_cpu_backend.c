@@ -760,6 +760,8 @@ static struct WafexPage resolve_page(void *opaque, uint64_t va,
         // The dispatcher frame has already been bound before data grants.
         if (call->state->frame)
             WafexFlushExternalMemoryCache(call->state->frame);
+        else
+            WafexFlushExternalMemoryTlb();
     }
     return page;
 }
@@ -1038,6 +1040,9 @@ static int mode0_install_module(void *user_data, const void *bytes,
                                 uint64_t *out_table_slot) {
     (void)user_data;
     ++adapter_install_module_calls;
+    if (out_handle) *out_handle = 0;
+    if (out_function) *out_function = 0;
+    if (out_table_slot) *out_table_slot = 0;
     if (!active_call || length > UINT32_MAX || !out_handle ||
         !out_function || !out_table_slot) return SLOT_INVALID;
     uintptr_t fn = 0;
@@ -1845,8 +1850,12 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
         ++state->faults;
     if (stop == WafexSyscall) ++state->syscalls;
     if (__builtin_expect(tracker->data_cache_flush_pending, 0) &&
-        kwfex_mm_consume_data_cache_flush(tracker) && state->frame)
-        WafexFlushExternalMemoryCache(state->frame);
+        kwfex_mm_consume_data_cache_flush(tracker)) {
+        if (state->frame)
+            WafexFlushExternalMemoryCache(state->frame);
+        else
+            WafexFlushExternalMemoryTlb();
+    }
     uint32_t event = dispatch_result(cpu, &run, stop, &call);
     // SnapshotDispatch calls hooks->release_all() on WafexUnsupported, which
     // disables chain_enabled inside ExternalCodeCache; re-arm it so a single

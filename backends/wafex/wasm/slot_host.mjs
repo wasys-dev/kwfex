@@ -364,8 +364,10 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   // A WebAssembly.Module carries ZERO guest memory/PC/ASID/mapping state; each
   // install still instantiates a fresh WebAssembly.Instance bound to live
   // memory/runtime/table, and cache lookup verifies full byte-for-byte equality.
-  const modCacheEnabled = Boolean(moduleCache) && Number(moduleCacheMax) > 0;
-  const modCacheCap = modCacheEnabled ? Math.floor(Number(moduleCacheMax)) : 0;
+  const rawModCacheCap = Number(moduleCacheMax);
+  const modCacheCap = (Boolean(moduleCache) && Number.isFinite(rawModCacheCap) && rawModCacheCap >= 1)
+    ? Math.floor(rawModCacheCap) : 0;
+  const modCacheEnabled = modCacheCap > 0;
   const modCacheBuckets = modCacheEnabled ? new Map() : null;
   // C2 W166: fixed-capacity circular FIFO ring (zero splice/shift GC churn under eviction storms).
   const modCacheOrder = modCacheEnabled ? new Array(modCacheCap) : null;
