@@ -58,7 +58,7 @@ case "$WAFEX_PACKAGE" in
     WAFEX_CACHE_CAP=32768
     WAFEX_L1_CAP=8192
     ;;
-  wafex-v1.9.2[5-9]-external|wafex-v1.9.[3-9][0-9]-external)
+  wafex-ci-external|wafex-v1.9.2[5-9]-external|wafex-v1.9.[3-9][0-9]-external)
     EXPECTED_WAFEX_INT_COMMIT=$(cat "$WAFEX_CPU/WAFEX_INT_COMMIT" 2>/dev/null || true)
     [[ -n $EXPECTED_WAFEX_INT_COMMIT ]] || {
       echo "$WAFEX_PACKAGE is missing WAFEX_INT_COMMIT" >&2; exit 2;
@@ -574,7 +574,7 @@ if grep -E 'undefined_weak:WafexExtCacheInvalidatePhysRange|undefined.*WafexExtC
 fi
 # Fail-closed env.* import gate (closing #2462/#2467 permanently):
 # unkernel provides ONLY env.memory; any other env.* import crashes at runtime.
-if [[ $WAFEX_PACKAGE == wafex-v1.9.2[5-9]-external || $WAFEX_PACKAGE == wafex-v1.9.[3-9][0-9]-external ]]; then
+if [[ $WAFEX_PACKAGE == wafex-ci-external || $WAFEX_PACKAGE == wafex-v1.9.2[5-9]-external || $WAFEX_PACKAGE == wafex-v1.9.[3-9][0-9]-external ]]; then
   node --input-type=module - "$out/kernel.wasm" "$out/kernel32.wasm" <<'JS'
 import { readFileSync } from 'node:fs';
 const files = process.argv.slice(2);
