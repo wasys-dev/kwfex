@@ -3,11 +3,12 @@
 set -euo pipefail
 : "${WAFEX_CPU:?}" "${TOOLCHAIN:?}" "${UNKERNEL:?}"
 test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
-rev=a107fa25588ca49c3965c2e8bd3e742f2d35f6f4
-hash=946f23f7e7d0cc4c3b1ee7d57ac2826a5c8bf808462b0a328d872bd0824f9953
+# The freestanding runtime must use table64 indirect-call selectors.
+rev=7169dde9819a811cb1d73d5fedead52d94e9a7df
+hash=eb70e71a1cfbc58a784e8fe0e450b6d60abe78b7cee79344c4be517a390f52d6
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
-gh api repos/wasys-dev/wafex/actions/artifacts/17986176064/zip >"$archive"
+gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip >"$archive"
 echo "$hash  $archive" | sha256sum -c -
 unset GH_TOKEN
 mkdir "$WAFEX_CPU"
