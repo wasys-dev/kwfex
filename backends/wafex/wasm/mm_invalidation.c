@@ -1077,6 +1077,14 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             t->pgd_multithreaded = 1;
             kwfex_mt_pgd_record(t, t->active_pgd);
         }
+        if (current_rip != sc->return_rip || current_rsp != sc->saved_rsp) {
+            // Signal delivery or shared-mm child-runs-first on fork/clone/clone3
+            // must not bypass the redirect/sigframe guard by returning early with
+            // UNBIND_ALL_MAPPINGS (keeps coarse_code_gen intact).
+            kwfex_record_signal_redirect_nr(t, sc->nr);
+            kwfex_mm_on_syscall_return(t, 1);
+            return 1;
+        }
         if (sc->nr == 435ULL && entry_clone3_ok) {
             ++t->count_unbind_all;
             kwfex_inv_reason_bump(t, KWFEX_INV_REASON_PURE_UNBIND_PGD);
@@ -1103,10 +1111,11 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             return 0;
         }
         if (sc->nr == 56ULL) {
+            const uint64_t CLONE_PIDFD           = 0x00001000ULL;
             const uint64_t CLONE_PARENT_SETTID   = 0x00100000ULL;
             const uint64_t CLONE_CHILD_CLEARTID  = 0x00200000ULL;
             const uint64_t CLONE_CHILD_SETTID    = 0x01000000ULL;
-            int rc_p = ((sc->arg0 & CLONE_PARENT_SETTID) && sc->arg2)
+            int rc_p = ((sc->arg0 & (CLONE_PARENT_SETTID | CLONE_PIDFD)) && sc->arg2)
                        ? kwfex_entry_validate_and_record_range(t, sc->arg2, 4ULL, va_to_pfn, opaque)
                        : 1;
             int rc_c = ((sc->arg0 & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) && sc->arg3)
