@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Host imports shared by both adapter probes. Link the real dispatcher,
-// interpreter and cache. Entering the full CPU loop or binding its memory
-// is outside this fixture and must never give a false positive.
+// interpreter and cache. The CPU entry test binds a real frame but
+// deliberately supplies no translated guest code or memory accesses.
 #pragma once
 void kw_flush_tlb_all(struct kw_cpu *cpu) {
     (void)cpu;
     __builtin_trap();
 }
+static unsigned frame_bind_count;
 void WafexBindExternalMemory(struct WafexRun *run, void *frame_address) {
-    (void)run; (void)frame_address;
-    __builtin_trap();
+    assert(run && run->resolve && run->opaque == active_call && frame_address);
+    ++frame_bind_count;
 }
 
 int kwfex_compile_snapshot(uint64_t pc, const void *bytes,

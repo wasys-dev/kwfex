@@ -61,21 +61,23 @@ int main(void) {
     setup_sv48_rx_page(&cpu, kPc, kCodePa, 0ULL);
     g_phys[kCodePa] = 0xc3u; // ret
 
-    struct kwfex_mm_tracker tracker;
-    kwfex_mm_init(&tracker);
-    kwfex_mm_on_set_pgd(&tracker, cpu.pgd);
+    struct abi10_cpu_state *st = state_for(&cpu, 1);
+    assert(st && st->tracker);
+    struct kwfex_mm_tracker *tracker = st->tracker;
+    kwfex_mm_on_set_pgd(tracker, cpu.pgd);
 
     struct abi10_call call;
     memset(&call, 0, sizeof(call));
     call.cpu = &cpu;
-    call.tracker = &tracker;
+    call.state = st;
+    call.tracker = tracker;
     active_call = &call;
 
     // 2. Real epoch sync + invalidation bump.
     assert(abi10_cir_sync_and_get_epoch(NULL, &asid, &cg, &link_ep) == 1);
     assert(asid != 0ULL && link_ep >= 1ULL);
     const uint64_t cg0 = cg;
-    kwfex_mm_on_flush_tlb_all(&tracker);
+    kwfex_mm_on_flush_tlb_all(tracker);
     assert(abi10_cir_sync_and_get_epoch(NULL, &asid, &cg, &link_ep) == 1);
     assert(cg > cg0);
 
@@ -122,9 +124,9 @@ int main(void) {
     assert(cir_direct_link_epoch > ep_before_cw);
 
     // 4c. Active write-alias PFN rejects authorization until tracker clears it.
-    assert(kwfex_mm_record_write(&tracker, kPc, kCodePfn) >= 0);
+    assert(kwfex_mm_record_write(tracker, kPc, kCodePfn) >= 0);
     assert(abi10_cir_authorize_exec_block(NULL, kPc, 1u, &good_byte, 0ULL, 0ULL, &pfn0, &pfn1) == 0);
-    kwfex_mm_on_set_pgd(&tracker, 0x2000ULL);
+    kwfex_mm_on_set_pgd(tracker, 0x2000ULL);
     uint64_t asid2 = 0ULL, cg2 = 0ULL, link_ep2 = 0ULL;
     assert(abi10_cir_sync_and_get_epoch(NULL, &asid2, &cg2, &link_ep2) == 1);
     assert(asid2 != asid);

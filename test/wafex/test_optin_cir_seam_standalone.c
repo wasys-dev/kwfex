@@ -65,21 +65,23 @@ int main(void) {
     setup_sv48_rx_page(&cpu, kPc, kCodePa, 0ULL);
     g_phys[kCodePa] = good_byte;
 
-    struct kwfex_mm_tracker tracker;
-    kwfex_mm_init(&tracker);
-    kwfex_mm_on_set_pgd(&tracker, cpu.pgd);
+    struct abi10_cpu_state *st = state_for(&cpu, 1);
+    assert(st && st->tracker);
+    struct kwfex_mm_tracker *tracker = st->tracker;
+    kwfex_mm_on_set_pgd(tracker, cpu.pgd);
 
     struct abi10_call call;
     memset(&call, 0, sizeof(call));
     call.cpu = &cpu;
-    call.tracker = &tracker;
+    call.state = st;
+    call.tracker = tracker;
     active_call = &call;
 
     // 2. Real epoch sync + TLB flush bump.
     assert(abi10_cir_sync_and_get_epoch(NULL, &asid, &cg, &link_ep) == 1);
     assert(asid != 0ULL && link_ep >= 1ULL);
     const uint64_t cg0 = cg;
-    kwfex_mm_on_flush_tlb_all(&tracker);
+    kwfex_mm_on_flush_tlb_all(tracker);
     assert(abi10_cir_sync_and_get_epoch(NULL, &asid, &cg, &link_ep) == 1);
     assert(cg > cg0);
 
@@ -97,18 +99,18 @@ int main(void) {
     g_phys[kCodePa] = good_byte;
 
     // Active write-alias rejects auth until PGD switch clears it.
-    assert(kwfex_mm_record_write(&tracker, kPc, kCodePfn) >= 0);
+    assert(kwfex_mm_record_write(tracker, kPc, kCodePfn) >= 0);
     assert(abi10_cir_authorize_exec_block(NULL, kPc, 1u, &good_byte, 0ULL, 0ULL, &pfn0, &pfn1) == 0);
-    kwfex_mm_on_set_pgd(&tracker, 0x2000ULL);
+    kwfex_mm_on_set_pgd(tracker, 0x2000ULL);
     uint64_t asid2 = 0ULL, cg2 = 0ULL, ep2 = 0ULL;
     assert(abi10_cir_sync_and_get_epoch(NULL, &asid2, &cg2, &ep2) == 1);
     assert(asid2 != asid);
     assert(abi10_cir_authorize_exec_block(NULL, kPc, 1u, &good_byte, 0ULL, 0ULL, &pfn0, &pfn1) == 1);
 
     // MT pending write-alias overflow rejects fail-closed.
-    tracker.mt_pending_write_overflowed = 1;
+    tracker->mt_pending_write_overflowed = 1;
     assert(abi10_cir_authorize_exec_block(NULL, kPc, 1u, &good_byte, 0ULL, 0ULL, &pfn0, &pfn1) == 0);
-    tracker.mt_pending_write_overflowed = 0;
+    tracker->mt_pending_write_overflowed = 0;
     assert(abi10_cir_authorize_exec_block(NULL, kPc, 1u, &good_byte, 0ULL, 0ULL, &pfn0, &pfn1) == 1);
 
     // 4. Draft discard on mode0_flush_data_cache, mode0_release_all, kw_x64_code_written, disable, and kw_x64_run PGD mismatch.
@@ -142,8 +144,7 @@ int main(void) {
     assert(kwfex_abi10_cir_set_enabled(1u, 1u) == 1u);
 
     // kw_x64_run PGD mismatch discards staged draft & bumps link epoch.
-    struct abi10_cpu_state *st = state_for(&cpu, 1);
-    assert(st != NULL && st->tracker != NULL);
+    assert(st == state_for(&cpu, 0));
     st->phys_base_valid = 1u;
     st->last_phys_base = cpu.phys_base;
     st->tracker->initialized = 1;
@@ -156,7 +157,10 @@ int main(void) {
     assert(kwfex_abi10_cir_stage_draft(kPc, 1u, cir3, 40u) == 1u);
     disc_prev = cir_sidecar.stats.draft_discarded_flush;
     ep_prev = cir_direct_link_epoch;
+    const unsigned binds_before = frame_bind_count;
     (void)kw_x64_run(&cpu, &regs);
+    assert(frame_bind_count > binds_before && st->frame != NULL);
+    assert(tracker->active_pgd == cpu.pgd);
     assert(cir_sidecar.cir_draft_valid == 0u);
     assert(cir_sidecar.stats.draft_discarded_flush == disc_prev + 1u);
     assert(cir_direct_link_epoch > ep_prev);
