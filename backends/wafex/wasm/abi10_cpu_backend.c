@@ -221,6 +221,9 @@ static uint64_t cir_direct_link_epoch = 1ULL;
 static uint64_t cir_previous_pc;
 static unsigned cir_previous_staged;
 static uint64_t cir_sidecar_diag[32];
+static uint64_t cir_range_diag[6];
+static uint64_t cir_range_start;
+static uint64_t cir_range_end;
 static uint64_t cir_rebind_diag[2];
 static uint32_t cir_rebind_requested;
 static struct kw_cpu *cir_rebind_cpu;
@@ -1412,6 +1415,9 @@ static int initialize_mode0_cache(void) {
         cir_auth.get_coarse_code_gen = abi10_cir_get_coarse_code_gen;
         cir_auth.strict_rebind_allowed = abi10_cir_strict_rebind_allowed;
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
+        if (cir_range_start < cir_range_end &&
+            !WafexCirSidecarSetExecRangeStats(&cir_sidecar, 1u, cir_range_start, cir_range_end))
+            return 0;
         if (cir_rebind_requested &&
             !WafexCirSidecarSetStrictRebindEnabled(&cir_sidecar, 1u)) return 0;
         if (!WafexCirSidecarSetGhostEnabled(&cir_sidecar, cir_ghost_requested)) return 0;
@@ -2025,6 +2031,31 @@ uint32_t kwfex_abi10_cir_set_enabled(uint32_t enabled, uint32_t promote_threshol
         ++cir_sidecar.stats.draft_discarded_flush;
     }
     return 1u;
+}
+
+/* Like strict rebind, select this before initialization. Re-entering init
+ * from the host mode callback would call the same import recursively. */
+__attribute__((export_name("kwfex_abi10_cir_exec_range_stats_set")))
+uint32_t kwfex_abi10_cir_exec_range_stats_set(uint32_t enabled,
+                                               uint64_t start_pc,
+                                               uint64_t end_pc) {
+    if (initialized || persistent_ready || enabled > 1u || (enabled && start_pc >= end_pc))
+        return 0u;
+    cir_range_start = enabled ? start_pc : 0u;
+    cir_range_end = enabled ? end_pc : 0u;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_exec_range_stats")))
+uintptr_t kwfex_abi10_cir_exec_range_stats(void) {
+    const struct WafexCirExecRangeStats *m = &cir_sidecar.exec_range_stats;
+    cir_range_diag[0] = m->enabled;
+    cir_range_diag[1] = m->start_pc;
+    cir_range_diag[2] = m->end_pc;
+    cir_range_diag[3] = m->cir3_blocks;
+    cir_range_diag[4] = m->guest_insns;
+    cir_range_diag[5] = m->vector_alu_blocks;
+    return (uintptr_t)cir_range_diag;
 }
 
 __attribute__((export_name("kwfex_abi10_cir_rebind_set_enabled")))
