@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Isolated opt-in cross-repo host C11 verification for kwfex#3 deferred CIR seam.
-# Leaves default builds (WAFEX_EXPERIMENTAL_CIR_SIDECAR=0), scripts/test-adapter.sh,
-# and .github/workflows/adapter.yml completely untouched.
-#
-# Required input:
-#   WAFEX_DIR=/path/to/wafex   (checked out at wasys-dev/wafex PR #6 / branch with CIR headers)
+# Cross-repository ABI 10 checks. See adapter.yml for pinned revisions.
+# Set WAFEX_DIR to the wafex source tree and KW_ABI10_INCLUDE to the
+# corresponding unkernel include directory (absolute paths).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,6 +12,7 @@ if [[ -z "$WAFEX_DIR" || ! -f "$WAFEX_DIR/Source/Interface/Core/Dispatcher/Wafex
   exit 2
 fi
 
+test -s "${KW_ABI10_INCLUDE:?Set KW_ABI10_INCLUDE to the ABI 10 include directory}/kw_emu.h"
 OUT_DIR=${1:-"${PWD}/build-optin-cir-seam"}
 CC_BIN=${CC:-cc}
 mkdir -p "$OUT_DIR"
@@ -26,7 +24,7 @@ WAFEX_INCS=(
   -I"$WAFEX_DIR/Source/Interface/Core/Runtime"
   -I"$WAFEX_DIR/Source"
 )
-BASE_FLAGS=(-std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-attributes -Wno-unused-function -I"$SRC" -Iinclude -DKWFEX_SLOT_POOL=256)
+BASE_FLAGS=(-std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-attributes -Wno-unused-function -I"$SRC" -I"$KW_ABI10_INCLUDE" -Iinclude -DKWFEX_SLOT_POOL=256)
 
 echo "[1/2] Verify default-OFF abi10_cpu_backend.c (unset and =0)..."
 "$CC_BIN" "${BASE_FLAGS[@]}" "${WAFEX_INCS[@]}" \
@@ -43,21 +41,17 @@ ON_FLAGS=("${BASE_FLAGS[@]}" "${WAFEX_INCS[@]}" -DWAFEX_EXPERIMENTAL_CIR_SIDECAR
 "$CC_BIN" "${ON_FLAGS[@]}" -c "$WAFEX_DIR/Source/Interface/Core/Interpreter/ColdIR2BExecute.c" -o "$OUT_DIR/ColdIR2BExecute.o"
 "$CC_BIN" "${ON_FLAGS[@]}" -c "$WAFEX_DIR/Source/Interface/Core/Runtime/ExternalCodeCacheFreestanding.c" -o "$OUT_DIR/ExternalCodeCacheFreestanding.o"
 "$CC_BIN" "${ON_FLAGS[@]}" -c "$WAFEX_DIR/Source/Interface/Core/Runtime/ExternalCodeCacheAdapter.c" -o "$OUT_DIR/ExternalCodeCacheAdapter.o"
-"$CC_BIN" "${ON_FLAGS[@]}" -c test/wafex/test_optin_cir_deferred_seam.c -o "$OUT_DIR/test_optin_cir_deferred_seam.o"
-
-"$CC_BIN" -fsanitize=address,undefined -no-pie \
-  "$OUT_DIR/test_optin_cir_deferred_seam.o" \
-  "$OUT_DIR/mm_invalidation.o" \
-  "$OUT_DIR/abi10_mm_glue.o" \
-  "$OUT_DIR/slot_manager.o" \
-  "$OUT_DIR/SnapshotDispatch.o" \
-  "$OUT_DIR/ColdIR2BExecute.o" \
-  "$OUT_DIR/ExternalCodeCacheFreestanding.o" \
-  "$OUT_DIR/ExternalCodeCacheAdapter.o" \
-  -o "$OUT_DIR/test_optin_cir_deferred_seam"
-
 export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 export ASAN_OPTIONS=halt_on_error=1
-"$OUT_DIR/test_optin_cir_deferred_seam" | tee "$OUT_DIR/run.log"
-grep -q "PASS \[H3_W374_KWFEX_OPTIN_CIR_SEAM\]" "$OUT_DIR/run.log"
+for test in test_optin_cir_deferred_seam test_optin_cir_seam_standalone; do
+  "$CC_BIN" "${ON_FLAGS[@]}" -c "test/wafex/$test.c" -o "$OUT_DIR/$test.o"
+  "$CC_BIN" -fsanitize=address,undefined -no-pie \
+    "$OUT_DIR/$test.o" "$OUT_DIR/mm_invalidation.o" "$OUT_DIR/abi10_mm_glue.o" \
+    "$OUT_DIR/slot_manager.o" "$OUT_DIR/SnapshotDispatch.o" "$OUT_DIR/ColdIR2BExecute.o" \
+    "$OUT_DIR/ExternalCodeCacheFreestanding.o" "$OUT_DIR/ExternalCodeCacheAdapter.o" \
+    -o "$OUT_DIR/$test"
+  "$OUT_DIR/$test" | tee "$OUT_DIR/$test.log"
+done
+grep -qF 'PASS [H3_W374_KWFEX_OPTIN_CIR_SEAM]' "$OUT_DIR/test_optin_cir_deferred_seam.log"
+grep -qF 'PASS [H3_W386_KWFEX_CIR_SEAM_STANDALONE]' "$OUT_DIR/test_optin_cir_seam_standalone.log"
 echo "H3_W374_KWFEX_OPTIN_CIR_SEAM_SCRIPT_PASS=1"

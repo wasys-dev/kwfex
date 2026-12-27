@@ -41,12 +41,33 @@ jobs:
           key: adapter-v1-${{ runner.arch }}-${{ matrix.cc }}-${{ hashFiles('backends/wafex/wasm/*.[ch]', 'include/*.h', 'test/wafex/*.c', 'scripts/test-adapter.sh') }}
           restore-keys: |
             adapter-v1-${{ runner.arch }}-${{ matrix.cc }}-
+      - name: Check out the matching dispatcher and cold interpreter
+        uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wafex
+          ref: be89898ac4778ace598656137205278cc1222320
+          persist-credentials: false
+          path: .test-deps/wafex
+          sparse-checkout: Source/Interface/Core
+      - name: Retrieve the pinned ABI 10 header
+        run: |
+          set -euo pipefail
+          mkdir -p .test-deps/abi10
+          curl --fail --silent --show-error --retry 3 \
+            https://raw.githubusercontent.com/pithings/unkernel/81da182fb05da2259df2f1fc886f75b24cbddd40/include/kw_emu.h \
+            -o .test-deps/abi10/kw_emu.h
+          echo "d058dc144a34b7bb386365a3532ecbe63c88761b37dbd698d83eea16d0dd88d0  .test-deps/abi10/kw_emu.h" | sha256sum -c -
       - name: Build, run and record adapter checks
+        env:
+          WAFEX_DIR: ${{ github.workspace }}/.test-deps/wafex
+          KW_ABI10_INCLUDE: ${{ github.workspace }}/.test-deps/abi10
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/results"
           cd "$GITHUB_WORKSPACE"
           git rev-parse HEAD > "$RUNNER_TEMP/results/revision.txt"
+          git -C "$WAFEX_DIR" rev-parse HEAD > "$RUNNER_TEMP/results/wafex.txt"
+          sha256sum .test-deps/abi10/kw_emu.h > "$RUNNER_TEMP/results/abi10.txt"
           ccache -z
           bash scripts/test-adapter.sh "$RUNNER_TEMP/results" 2>&1 | tee "$RUNNER_TEMP/results/run.log"
       - name: Record build provenance and digests

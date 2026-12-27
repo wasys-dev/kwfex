@@ -29,24 +29,11 @@ check test/wafex/test_c2_w162_pgd_gen_soundness.c C2_W162_PGD_GEN_SOUNDNESS_PASS
 node test/wafex/test_slot_host_freelist_100k_stress.mjs | tee "$out/slot-host.txt"
 grep -qF SLOT_HOST_FREELIST_100K_PASS "$out/slot-host.txt"
 
-# Standalone opt-in CIR deferred-publish seam contract test (runs on GCC & Clang with zero WAFEX_DIR;
-# production adapter stays WAFEX_EXPERIMENTAL_CIR_SIDECAR=0).
-"${compiler[@]}" -std=gnu11 -O2 -Itest/wafex/cir_stub -I"$src" -Iinclude -DKWFEX_SLOT_POOL=256 \
-  -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 -Wno-attributes -Wno-unused-function -ffunction-sections -fdata-sections -c "$src/slot_manager.c" -o "$obj/slot_manager.o"
-"${compiler[@]}" -std=gnu11 -O2 -Itest/wafex/cir_stub -I"$src" -Iinclude -DKWFEX_SLOT_POOL=256 \
-  -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 -Wno-attributes -Wno-unused-function -ffunction-sections -fdata-sections -c test/wafex/test_optin_cir_seam_standalone.c -o "$obj/test_optin_cir_seam_standalone.o"
-"${CC:-cc}" -Wl,--gc-sections "$obj/test_optin_cir_seam_standalone.o" "$obj/slot_manager.o" "$obj/invalidation.o" "$obj/glue.o" -o "$out/bin/test_optin_cir_seam_standalone"
-"$out/bin/test_optin_cir_seam_standalone" | tee "$out/test_optin_cir_seam_standalone.txt"
-grep -qF 'PASS [H3_W386_KWFEX_CIR_SEAM_STANDALONE]' "$out/test_optin_cir_seam_standalone.txt"
-
-# Opt-in cross-repo CIR deferred-publish seam verification (production default stays OFF).
-wafex_dir="${WAFEX_DIR:-}"
-if [[ -z "$wafex_dir" && -f "../wafex/Source/Interface/Core/Dispatcher/WafexCirSidecar.h" ]]; then
-  wafex_dir="$(cd ../wafex && pwd)"
-fi
-if [[ -n "$wafex_dir" && -f "$wafex_dir/Source/Interface/Core/Dispatcher/WafexCirSidecar.h" ]]; then
-  CC="${CC:-cc}" WAFEX_DIR="$wafex_dir" bash scripts/test-optin-cir-deferred-seam.sh "$out/cir-seam" | tee "$out/optin-cir-seam.txt"
-  grep -qF 'PASS [H3_W374_KWFEX_OPTIN_CIR_SEAM]' "$out/optin-cir-seam.txt"
+# Only the optional integration test needs both source trees. A partial
+# configuration must fail rather than silently testing the wrong interface.
+if [[ -n "${WAFEX_DIR:-}" || -n "${KW_ABI10_INCLUDE:-}" ]]; then
+  CC="${CC:-cc}" bash scripts/test-optin-cir-deferred-seam.sh "$out/cir-seam" | tee "$out/optin-cir-seam.txt"
+  grep -qF 'H3_W374_KWFEX_OPTIN_CIR_SEAM_SCRIPT_PASS=1' "$out/optin-cir-seam.txt"
 else
-  echo 'CIR_SEAM_STATUS=SKIPPED_NO_WAFEX_DIR' | tee "$out/optin-cir-seam.txt"
+  echo 'CIR_SEAM_STATUS=SKIPPED_NO_DEPENDENCIES' | tee "$out/optin-cir-seam.txt"
 fi

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Standalone CI contract test for kwfex#3 opt-in CIR deferred-publish seam.
-// Runs inside scripts/test-adapter.sh on BOTH GCC & Clang with ZERO WAFEX_DIR
-// dependency (using test/wafex/cir_stub/* ONLY for this test binary; default
-// adapter builds remain WAFEX_EXPERIMENTAL_CIR_SIDECAR=0).
+// Uses the same ABI 10 headers and dispatcher objects as the deferred seam test.
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
