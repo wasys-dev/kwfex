@@ -352,7 +352,13 @@ void kwfex_mm_on_set_pgd(struct kwfex_mm_tracker *t, uint64_t pgd) {
     // Persist unsafe pending-write state before switching away (W39b #3108).
     if (t->initialized && t->pgd_has_unsafe_pending_write)
         kwfex_unsafe_pgd_record(t, t->active_pgd);
-    int prev_mt_with_writes = (t->pgd_multithreaded &&
+    // Retain physical mt_pending_write_pfns, overflow state, and unmapped VAs
+    // whenever ANY multi-threaded PGD has been recorded, not only on the first
+    // switch departing it; otherwise A (MT) -> B (non-MT) -> A wipes A's
+    // in-flight write targets on the B -> A leg.
+    int prev_mt_with_writes = ((t->pgd_multithreaded ||
+                                t->mt_pgd_count > 0u ||
+                                t->mt_pgd_overflowed) &&
                                (t->mt_pending_write_pfn_count > 0u ||
                                 t->mt_unmapped_va_count > 0u ||
                                 t->mt_pending_write_overflowed)) ? 1 : 0;
@@ -1905,6 +1911,8 @@ uint32_t kwfex_mm_drain_events_preserve_as(const struct kwfex_mm_tracker *t,
 
     uint32_t count = pending < (uint64_t)max_events
         ? (uint32_t)pending : max_events;
+    if (count == 0u)
+        return 0;
     for (uint32_t i = 0; i < count; ++i) {
         uint64_t seq = cursor->last_seq + 1ULL + i;
         out[i] = t->ring[seq & KWFEX_INV_RING_MASK];

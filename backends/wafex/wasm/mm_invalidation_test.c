@@ -2220,6 +2220,98 @@ static void test_w133_exec_va_bloom_randomized_stress(void) {
            true_pos, true_neg, false_pos, false_neg, kw_kept, kw_cleared);
 }
 
+
+static uint64_t h3_w370_mock_va_to_pfn(void *opaque, uint64_t va, int *out_valid) {
+    uint64_t mapped_exec = opaque ? *(const uint64_t *)opaque : 0ULL;
+    if ((va & KWFEX_MM_PAGE_MASK) == 0x3000000ULL) {
+        *out_valid = 1;
+        return 0x900ULL;
+    }
+    if (mapped_exec && (va & KWFEX_MM_PAGE_MASK) == 0x4000000ULL) {
+        *out_valid = 1;
+        return 0x700ULL;
+    }
+    *out_valid = 0;
+    return 0ULL;
+}
+
+static void test_h3_w370_mt_aba_preserves_pending_writes(void) {
+    struct kwfex_mm_tracker t;
+    int need_flush = 0;
+    uint64_t mapped_exec = 0ULL;
+    kwfex_mm_init(&t);
+
+    kwfex_mm_on_set_pgd(&t, 0xA00000ULL);
+    kwfex_mm_mark_syscall_x86(&t, 56, 0x00000100ULL, 0, 0, 0, 0,
+                              0x401010ULL, 0x1000000ULL);
+    assert(t.pgd_multithreaded == 1u);
+
+    kwfex_mm_mark_syscall_x86_checked(&t, 0, 3, 0x3000000ULL, 4096ULL, 0, 0,
+                                      0x401020ULL, 0x1000000ULL,
+                                      h3_w370_mock_va_to_pfn, &mapped_exec);
+    assert(kwfex_mm_is_mt_pending_write_pfn(&t, 0x900ULL) == 1);
+
+    kwfex_mm_on_set_pgd(&t, 0xB00000ULL);
+    assert(t.pgd_multithreaded == 0u);
+    assert(kwfex_mm_is_mt_pending_write_pfn(&t, 0x900ULL) == 1);
+
+    /* Return leg B -> A must retain A's in-flight blocking-write PFNs. */
+    kwfex_mm_on_set_pgd(&t, 0xA00000ULL);
+    assert(t.pgd_multithreaded == 1u);
+    assert(kwfex_mm_is_mt_pending_write_pfn(&t, 0x900ULL) == 1);
+    assert(kwfex_mm_record_exec(&t, 0x3000000ULL, 0x900ULL, 0, &need_flush) == 1);
+
+    kwfex_mm_host_reset(&t);
+    assert(t.mt_pending_write_pfn_count == 0u);
+    assert(t.mt_unmapped_va_count == 0u);
+    assert(t.mt_pending_write_overflowed == 0u);
+}
+
+static void test_h3_w370_mt_abca_preserves_unmapped_va(void) {
+    struct kwfex_mm_tracker t;
+    uint64_t mapped_exec = 0ULL;
+    kwfex_mm_init(&t);
+
+    kwfex_mm_on_set_pgd(&t, 0xA00000ULL);
+    kwfex_mm_mark_syscall_x86(&t, 58, 0, 0, 0, 0, 0,
+                              0x401010ULL, 0x1000000ULL);
+    assert(t.pgd_multithreaded == 1u);
+
+    kwfex_mm_mark_syscall_x86_checked(&t, 0, 3, 0x4000000ULL, 4096ULL, 0, 0,
+                                      0x401020ULL, 0x1000000ULL,
+                                      h3_w370_mock_va_to_pfn, &mapped_exec);
+    assert(t.mt_unmapped_va_count == 1u);
+
+    kwfex_mm_on_set_pgd(&t, 0xB00000ULL);
+    kwfex_mm_on_set_pgd(&t, 0xC00000ULL);
+    kwfex_mm_on_set_pgd(&t, 0xA00000ULL);
+    assert(t.mt_unmapped_va_count == 1u);
+}
+
+static void test_h3_w370_drain_preserve_as_max_events_zero(void) {
+    struct kwfex_mm_tracker t;
+    struct kwfex_inv_cursor cur;
+    struct kwfex_inv_event ev;
+    int overflowed = 1;
+    kwfex_mm_init(&t);
+    kwfex_mm_on_set_pgd(&t, 0x100000ULL);
+    kwfex_mm_cursor_sync(&t, &cur);
+    uint64_t saved_seq = cur.last_seq;
+    uint64_t saved_as = cur.last_as_id;
+
+    kwfex_mm_on_set_pgd(&t, 0x200000ULL);
+    assert(t.code_gen > saved_seq);
+
+    assert(kwfex_mm_drain_events_preserve_as(&t, &cur, NULL, 0u, &overflowed) == 0u);
+    assert(overflowed == 0);
+    assert(cur.last_seq == saved_seq);
+    assert(cur.last_as_id == saved_as);
+
+    assert(kwfex_mm_drain_events_preserve_as(&t, &cur, &ev, 1u, &overflowed) == 1u);
+    assert(overflowed == 0);
+    assert(cur.last_seq == saved_seq + 1ULL);
+}
+
 int main(void) {
     test_fork_cow();
     test_mprotect_rw_rx_rw();
@@ -2266,6 +2358,9 @@ int main(void) {
     test_w108_prctl_class_b_allowlist();
     test_w132_data_page_fastpath();
     test_w133_exec_va_bloom_randomized_stress();
-    puts("PASS: mm_invalidation (45/45 scenarios)");
+    test_h3_w370_mt_aba_preserves_pending_writes();
+    test_h3_w370_mt_abca_preserves_unmapped_va();
+    test_h3_w370_drain_preserve_as_max_events_zero();
+    puts("PASS: mm_invalidation (48/48 scenarios)");
     return 0;
 }
