@@ -7,6 +7,9 @@
 
 #include <ExternalCodeCacheFreestanding.h>
 #include <SnapshotDispatch.h>
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+#include <WafexCirSidecar.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -185,7 +188,8 @@ _Static_assert(WafexTailMissReasonCount == 4u,
 #ifdef WAFEX_SNAPSHOT_DISPATCH_REBIND_COUNTER_SIZE
 #if defined(WAFEX_SNAPSHOT_DISPATCH_INLINE_TAIL_EPOCH_SIZE) || \
     defined(WAFEX_SNAPSHOT_DISPATCH_AVX_HIGH_SIZE) || \
-    defined(WAFEX_SNAPSHOT_DISPATCH_XCR0_SIZE)
+    defined(WAFEX_SNAPSHOT_DISPATCH_XCR0_SIZE) || \
+    (defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR)
 static struct WafexSnapshotDispatchHooks snapshot_hooks = {
 #else
 static const struct WafexSnapshotDispatchHooks snapshot_hooks = {
@@ -209,6 +213,13 @@ static const struct WafexSnapshotDispatchHooks snapshot_hooks = {
 };
 #endif
 static uint32_t persistent_ready;
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+static struct WafexCirSidecar cir_sidecar;
+static uint64_t cir_direct_link_epoch = 1ULL;
+static uint64_t cir_sidecar_diag[32];
+static uint64_t cir_trace_count_out;
+static struct WafexCirTraceEvent cir_trace_linear[WAFEX_CIR_TRACE_CAP];
+#endif
 static uint32_t adapter_install_block_calls;
 static uint32_t adapter_install_module_calls;
 static int32_t adapter_install_block_result;
@@ -798,6 +809,13 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
                                         wasm_bytes, wasm_capacity,
                                         bounded_limit);
         if (compile_window_close(call->cpu)) {
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+            if (result == WafexSnapshotCompileCirDraft) {
+                WafexCirSidecarDiscardDraft(&cir_sidecar);
+                ++cir_sidecar.stats.draft_discarded_flush;
+            }
+            ++cir_direct_link_epoch;
+#endif
 #if defined(WAFEX_PERSISTENT_DISPATCH_HOOKS_RECORD_CONSUMED_SIZE) && \
     defined(KWFEX_EXT_CACHE_HAS_DEFER_COMPILE_HASH)
             call->last_consumed_bytes = 0u;
@@ -1042,6 +1060,10 @@ static int mode0_release_all(void *user_data) {
 
 static void mode0_flush_data_cache(void *user_data) {
     (void)user_data;
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+    ++cir_direct_link_epoch;
+    WafexCirSidecarFlush(&cir_sidecar);
+#endif
     WafexFlushExternalMemoryTlb();
     if (active_call) {
         (void)kwfex_mm_consume_data_cache_flush(active_call->tracker);
@@ -1052,6 +1074,9 @@ static void mode0_flush_data_cache(void *user_data) {
 
 static void mode0_bump_tail_epoch(void *user_data) {
     (void)user_data;
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+    ++cir_direct_link_epoch;
+#endif
     (void)WafexExtCacheChainClearAll(&wafex_cache);
 }
 
@@ -1162,6 +1187,13 @@ static int mode0_compile_snapshot_2page(
             out_decoded, wasm_bytes, wasm_capacity,
             bounded_limit, flags);
         if (compile_window_close(call->cpu)) {
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+            if (result == WafexSnapshotCompileCirDraft) {
+                WafexCirSidecarDiscardDraft(&cir_sidecar);
+                ++cir_sidecar.stats.draft_discarded_flush;
+            }
+            ++cir_direct_link_epoch;
+#endif
 #if defined(WAFEX_PERSISTENT_DISPATCH_HOOKS_RECORD_CONSUMED_SIZE) && \
     defined(KWFEX_EXT_CACHE_HAS_DEFER_COMPILE_HASH)
             call->last_consumed_bytes = 0u;
@@ -1196,6 +1228,67 @@ static int mode0_prepare_block_2page(
         opaque, guest_pc, source_length, decoded_count, writable_hint);
     active_call->pending_branch_page2 = prev;
     return ok;
+}
+#endif
+
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+static int abi10_cir_sync_and_get_epoch(void *ctx, uint64_t *out_asid,
+                                        uint64_t *out_code_gen,
+                                        uint64_t *out_link_epoch) {
+    (void)ctx;
+    if (!active_call || !active_call->tracker || !out_asid || !out_code_gen || !out_link_epoch)
+        return 0;
+    struct kwfex_memory_epoch epoch = kwfex_mm_epoch(active_call->tracker);
+    if (epoch.as_id == 0ULL) return 0;
+    *out_asid = epoch.as_id;
+    *out_code_gen = epoch.code_gen;
+    *out_link_epoch = cir_direct_link_epoch;
+    return 1;
+}
+
+static int abi10_cir_authorize_exec_block(void *ctx, uint64_t pc,
+                                          uint32_t guest_len,
+                                          const uint8_t *expected_bytes,
+                                          uint64_t expected_pfn0,
+                                          uint64_t expected_pfn1,
+                                          uint64_t *out_pfn0,
+                                          uint64_t *out_pfn1) {
+    (void)ctx;
+    if (!active_call || !active_call->cpu || !out_pfn0 || !out_pfn1 || guest_len == 0u)
+        return 0;
+    if ((uint64_t)(guest_len - 1u) > UINT64_MAX - pc) return 0;
+    struct kw_cpu *cpu = active_call->cpu;
+    const uint64_t req = PTE_VALID | PTE_USER | PTE_ACCESSED | PTE_READ | PTE_EXEC;
+    const uint64_t page0 = pc & ~ABI10_PAGE_MASK;
+    const uint64_t page1 = (pc + (uint64_t)(guest_len - 1u)) & ~ABI10_PAGE_MASK;
+    const uint64_t pte0 = leaf_pte(cpu, page0);
+    if ((pte0 & req) != req || (pte0 & PTE_WRITE) != 0ULL) return 0;
+    const uint64_t pa0 = pte_pa(pte0);
+    const uint64_t pfn0 = pa0 >> 12;
+    if (pfn0 == 0ULL) return 0;
+    if (expected_pfn0 != 0ULL && pfn0 != expected_pfn0) return 0;
+    uint64_t pfn1 = 0xffffffffffffffffULL;
+    uint64_t pa1 = 0ULL;
+    if (page1 != page0) {
+        const uint64_t pte1 = leaf_pte(cpu, page1);
+        if ((pte1 & req) != req || (pte1 & PTE_WRITE) != 0ULL) return 0;
+        pa1 = pte_pa(pte1);
+        pfn1 = pa1 >> 12;
+        if (pfn1 == 0ULL) return 0;
+        if (expected_pfn1 != 0ULL && expected_pfn1 != 0xffffffffffffffffULL && pfn1 != expected_pfn1)
+            return 0;
+    }
+    if (expected_bytes) {
+        for (uint32_t i = 0u; i < guest_len; ++i) {
+            const uint64_t va = pc + (uint64_t)i;
+            const uint64_t pa = ((va & ~ABI10_PAGE_MASK) == page0) ? pa0 : pa1;
+            const uint8_t live = *(const uint8_t *)(uintptr_t)(cpu->phys_base + pa + (va & ABI10_PAGE_MASK));
+            if (live != expected_bytes[i]) return 0;
+        }
+    }
+    *out_pfn0 = pfn0;
+    *out_pfn1 = pfn1;
+    return 1;
 }
 #endif
 
@@ -1238,6 +1331,16 @@ static int initialize_mode0_cache(void) {
         return 0;
     }
     persistent_hooks.enable_direct_chaining = dispatcher_mode;
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+    {
+        struct WafexCirPageAuthOps cir_auth = {0};
+        cir_auth.ctx = 0;
+        cir_auth.sync_and_get_epoch = abi10_cir_sync_and_get_epoch;
+        cir_auth.authorize_exec_block = abi10_cir_authorize_exec_block;
+        WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
+        snapshot_hooks.cir_sidecar = &cir_sidecar;
+    }
+#endif
     persistent_hooks.sync_invalidation = mode0_sync_invalidation;
     persistent_hooks.bind_tail_source = mode0_bind_tail_source;
     persistent_hooks.clear_tail_source = mode0_clear_tail_source;
@@ -1791,3 +1894,67 @@ void kw_x64_sync(struct kw_cpu *cpu) {
     __asm__ volatile("" ::: "memory");
 #endif
 }
+
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+__attribute__((export_name("kwfex_abi10_cir_set_enabled")))
+uint32_t kwfex_abi10_cir_set_enabled(uint32_t enabled, uint32_t promote_threshold) {
+    initialize_backend();
+    if (promote_threshold > 0u) cir_sidecar.promote_threshold = promote_threshold;
+    cir_sidecar.enabled = (enabled && cir_sidecar.auth.sync_and_get_epoch &&
+                           cir_sidecar.auth.authorize_exec_block) ? 1u : 0u;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_stage_draft")))
+uint32_t kwfex_abi10_cir_stage_draft(uint64_t pc, uint32_t guest_len,
+                                     const uint8_t *cir3_bytes, uint32_t cir3_len) {
+    if (!persistent_ready || !cir_sidecar.enabled) return 0u;
+    return (uint32_t)WafexCirSidecarStageDraft(&cir_sidecar, pc, guest_len, cir3_bytes, cir3_len);
+}
+
+__attribute__((export_name("kwfex_abi10_cir_should_bypass_cold")))
+uint32_t kwfex_abi10_cir_should_bypass_cold(uint64_t pc) {
+    if (!persistent_ready || !cir_sidecar.enabled) return 0u;
+    return (uint32_t)WafexCirSidecarShouldBypassCold(&cir_sidecar, pc);
+}
+
+__attribute__((export_name("kwfex_abi10_cir_read_handoff_trace")))
+uintptr_t kwfex_abi10_cir_read_handoff_trace(uint64_t *out_count) {
+    const uint32_t raw_cnt = cir_sidecar.trace_count;
+    const uint32_t cnt = (raw_cnt <= WAFEX_CIR_TRACE_CAP) ? raw_cnt : WAFEX_CIR_TRACE_CAP;
+    const uint32_t start = (cnt == WAFEX_CIR_TRACE_CAP)
+        ? (cir_sidecar.trace_head & (WAFEX_CIR_TRACE_CAP - 1u))
+        : 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        cir_trace_linear[i] = cir_sidecar.trace[(start + i) & (WAFEX_CIR_TRACE_CAP - 1u)];
+    }
+    cir_trace_count_out = (uint64_t)cnt;
+    if (out_count) *out_count = cir_trace_count_out;
+    return (uintptr_t)cir_trace_linear;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_exec_stats")))
+uintptr_t kwfex_abi10_cir_exec_stats(void) {
+    cir_sidecar_diag[0] = cir_sidecar.stats.records_registered;
+    cir_sidecar_diag[1] = cir_sidecar.stats.real_fex_cir_exports;
+    cir_sidecar_diag[2] = cir_sidecar.stats.fixture_cir_exports;
+    cir_sidecar_diag[3] = cir_sidecar.stats.blocks_executed;
+    cir_sidecar_diag[4] = cir_sidecar.stats.insns_executed;
+    cir_sidecar_diag[5] = cir_sidecar.stats.promote_requests;
+    cir_sidecar_diag[6] = cir_sidecar.stats.promoted_entries;
+    cir_sidecar_diag[7] = cir_sidecar.stats.fallback_jit;
+    cir_sidecar_diag[8] = cir_sidecar.stats.invalidated_before_exec;
+    cir_sidecar_diag[9] = cir_sidecar.stats.rollback_failed;
+    cir_sidecar_diag[10] = cir_sidecar.stats.evictions;
+    cir_sidecar_diag[11] = cir_sidecar.stats.auth_rejects;
+    cir_sidecar_diag[12] = cir_sidecar.stats.draft_staged;
+    cir_sidecar_diag[13] = cir_sidecar.stats.draft_published;
+    cir_sidecar_diag[14] = cir_sidecar.stats.draft_discarded_flush;
+    cir_sidecar_diag[15] = cir_sidecar.stats.draft_rejected_auth;
+    cir_sidecar_diag[16] = cir_sidecar.stats.draft_rejected_promote;
+    cir_sidecar_diag[17] = cir_sidecar.stats.register_while_busy_violations;
+    cir_sidecar_diag[18] = (uint64_t)cir_sidecar.trace_count;
+    cir_sidecar_diag[19] = (uint64_t)cir_sidecar.hash_used;
+    return (uintptr_t)cir_sidecar_diag;
+}
+#endif
