@@ -698,3 +698,30 @@ print(f"manifest_sha256 {sha(root / 'manifest.json')}")
 PY
 echo "Track B kernel: $out/kernel.wasm"
 echo "Track B wasm32 compatibility kernel: $out/kernel32.wasm"
+
+# Optional paired baseline. Keep the upstream tree and kernel object files
+# unchanged. Relink with the upstream library, without any adapter LD flags.
+if [[ ${KWFEX_COMPARE_UPSTREAM:-0} == 1 ]]; then
+  (( kernel_atomics == 0 ))
+  test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
+  git -C "$UNKERNEL" diff --exit-code HEAD
+  cp "$kernel_out/.config" "$scratch/common.config"
+  (cd "$UNKERNEL" && ZIG_LOCAL_CACHE_DIR="$scratch/zig-local-cache" \
+    ZIG_GLOBAL_CACHE_DIR="$scratch/zig-global-cache" "$zig" build -j"$jobs" \
+    -Dkwemu-jit=true -Dkwemu-x86=true --prefix "$scratch/upstream")
+  stock="$scratch/upstream/lib/libkwemu.a"
+  "$tc/llvm-nm" --defined-only "$stock" > "$scratch/upstream.symbols"
+  grep -Eq '[[:space:]]T[[:space:]]+kw_x64_run$' "$scratch/upstream.symbols"
+  rm -f "$kernel_out/vmlinux" "$kernel_out/vmlinux.unstripped"
+  "${make_cmd[@]}" KWEMU="$stock" -j"$jobs" vmlinux
+  cmp "$kernel_out/.config" "$scratch/common.config"
+  "$wasm_opt" "$kernel_out/vmlinux" -g --strip-dwarf --memory64-lowering --table64-lowering -O2 -o "$out/upstream32.wasm"
+  node --input-type=module - "$out/upstream32.wasm" <<'JS'
+import {readFileSync} from 'node:fs';
+const mod = await WebAssembly.compile(readFileSync(process.argv[2]));
+const names = WebAssembly.Module.imports(mod).map(i => i.module + '.' + i.name);
+if (!names.includes('unkernel.kw_host_jit_compile') || names.some(n => n.startsWith('wafex.')) ||
+    WebAssembly.Module.exports(mod).some(e => e.name.startsWith('kwfex_'))) throw Error('invalid upstream control');
+JS
+  (cd "$out" && sha256sum upstream32.wasm kernel32.wasm > comparison.txt)
+fi

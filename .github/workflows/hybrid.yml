@@ -22,6 +22,7 @@ jobs:
       UNKERNEL: ${{ github.workspace }}/upstream
       JOBS: '3'
       KWFEX_CIR_TRIAL: '1'
+      KWFEX_COMPARE_UPSTREAM: '1'
       BINARYEN_CORES: '2'
     steps:
       - uses: actions/checkout@v4
@@ -89,6 +90,7 @@ jobs:
           name: experimental-linux-cir-${{ github.sha }}
           path: |
             ${{ runner.temp }}/result/kernel*.wasm
+            ${{ runner.temp }}/result/upstream32.wasm
             ${{ runner.temp }}/result/*.json
             ${{ runner.temp }}/result/*.txt
             ${{ runner.temp }}/wafex-ci-external/compiler.wasm
