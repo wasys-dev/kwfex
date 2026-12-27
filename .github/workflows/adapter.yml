@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: MIT
+name: Adapter checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adapter-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+      CCACHE_DIR: ${{ github.workspace }}/.adapter-cache
+      CCACHE_MAXSIZE: 64M
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install ccache
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ccache
+      - uses: actions/cache@v4
+        with:
+          path: .adapter-cache
+          key: adapter-v1-${{ runner.arch }}-${{ matrix.cc }}-${{ hashFiles('backends/wafex/wasm/*.[ch]', 'include/*.h', 'test/wafex/*.c', 'scripts/test-adapter.sh') }}
+          restore-keys: |
+            adapter-v1-${{ runner.arch }}-${{ matrix.cc }}-
+      - name: Build, run and record adapter checks
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          cd "$GITHUB_WORKSPACE"
+          git rev-parse HEAD > "$RUNNER_TEMP/results/revision.txt"
+          ccache -z
+          bash scripts/test-adapter.sh "$RUNNER_TEMP/results" 2>&1 | tee "$RUNNER_TEMP/results/run.log"
+      - name: Record build provenance and digests
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/results"
+          { "$CC" --version; node --version; ccache -s; } > tools.txt
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: adapter-${{ matrix.cc }}-${{ github.sha }}
+          path: ${{ runner.temp }}/results/
+          retention-days: 5
+          if-no-files-found: error
