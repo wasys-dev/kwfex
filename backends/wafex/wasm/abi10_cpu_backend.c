@@ -1055,6 +1055,10 @@ static int mode0_release_batch(void *user_data, const uint64_t *handles,
 
 static int mode0_release_all(void *user_data) {
     (void)user_data;
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+    ++cir_direct_link_epoch;
+    WafexCirSidecarFlush(&cir_sidecar);
+#endif
     return (int)kwfex_slot_release_all();
 }
 
@@ -1254,7 +1258,8 @@ static int abi10_cir_authorize_exec_block(void *ctx, uint64_t pc,
                                           uint64_t *out_pfn0,
                                           uint64_t *out_pfn1) {
     (void)ctx;
-    if (!active_call || !active_call->cpu || !out_pfn0 || !out_pfn1 || guest_len == 0u)
+    if (!active_call || !active_call->cpu || !active_call->tracker ||
+        !out_pfn0 || !out_pfn1 || guest_len == 0u)
         return 0;
     if ((uint64_t)(guest_len - 1u) > UINT64_MAX - pc) return 0;
     struct kw_cpu *cpu = active_call->cpu;
@@ -1266,6 +1271,9 @@ static int abi10_cir_authorize_exec_block(void *ctx, uint64_t pc,
     const uint64_t pa0 = pte_pa(pte0);
     const uint64_t pfn0 = pa0 >> 12;
     if (pfn0 == 0ULL) return 0;
+    if (kwfex_mm_is_active_write_pfn(active_call->tracker, pfn0) ||
+        kwfex_mm_is_mt_pending_write_pfn(active_call->tracker, pfn0))
+        return 0;
     if (expected_pfn0 != 0ULL && pfn0 != expected_pfn0) return 0;
     uint64_t pfn1 = 0xffffffffffffffffULL;
     uint64_t pa1 = 0ULL;
@@ -1275,6 +1283,9 @@ static int abi10_cir_authorize_exec_block(void *ctx, uint64_t pc,
         pa1 = pte_pa(pte1);
         pfn1 = pa1 >> 12;
         if (pfn1 == 0ULL) return 0;
+        if (kwfex_mm_is_active_write_pfn(active_call->tracker, pfn1) ||
+            kwfex_mm_is_mt_pending_write_pfn(active_call->tracker, pfn1))
+            return 0;
         if (expected_pfn1 != 0ULL && expected_pfn1 != 0xffffffffffffffffULL && pfn1 != expected_pfn1)
             return 0;
     }
@@ -1581,13 +1592,31 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
         uint64_t pgd_before = tracker->active_pgd;
         kwfex_mm_begin_run_x86(tracker, cpu->pgd, 0, (int64_t)regs->gpr[0],
                                regs->rip, regs->gpr[4], va_to_pfn, &call);
-        if (state->frame && (tracker->code_gen != gen_before ||
-                             tracker->active_pgd != pgd_before ||
-                             tracker->data_cache_flush_pending)) {
-            WafexFlushExternalMemoryCache(state->frame);
-            (void)kwfex_mm_consume_data_cache_flush(tracker);
+        if (tracker->code_gen != gen_before ||
+            tracker->active_pgd != pgd_before ||
+            tracker->data_cache_flush_pending) {
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+            if (tracker->data_cache_flush_pending) {
+                WafexCirSidecarFlush(&cir_sidecar);
+            } else if (cir_sidecar.cir_draft_valid) {
+                WafexCirSidecarDiscardDraft(&cir_sidecar);
+                ++cir_sidecar.stats.draft_discarded_flush;
+            }
+            ++cir_direct_link_epoch;
+#endif
+            if (state->frame) {
+                WafexFlushExternalMemoryCache(state->frame);
+                (void)kwfex_mm_consume_data_cache_flush(tracker);
+            }
         }
     } else if (!tracker->initialized || tracker->active_pgd != cpu->pgd) {
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+        if (cir_sidecar.cir_draft_valid) {
+            WafexCirSidecarDiscardDraft(&cir_sidecar);
+            ++cir_sidecar.stats.draft_discarded_flush;
+        }
+        ++cir_direct_link_epoch;
+#endif
         kwfex_mm_on_set_pgd(tracker, cpu->pgd);
         (void)kwfex_mm_consume_data_cache_flush(tracker);
         if (state->frame) WafexFlushExternalMemoryCache(state->frame);
@@ -1882,7 +1911,16 @@ void kw_x64_set_tsc_aux(struct kw_cpu *cpu, uint32_t tsc_aux) {
 
 void kw_x64_code_written(struct kw_cpu *cpu, uint64_t host, uint64_t len) {
     initialize_backend();
-    if (state_for(cpu, 1)) kwfex_abi10_code_written(cpu, host, len);
+    if (state_for(cpu, 1)) {
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+        if (cir_sidecar.cir_draft_valid) {
+            WafexCirSidecarDiscardDraft(&cir_sidecar);
+            ++cir_sidecar.stats.draft_discarded_flush;
+        }
+        ++cir_direct_link_epoch;
+#endif
+        kwfex_abi10_code_written(cpu, host, len);
+    }
 }
 
 void kw_x64_sync(struct kw_cpu *cpu) {
@@ -1902,6 +1940,10 @@ uint32_t kwfex_abi10_cir_set_enabled(uint32_t enabled, uint32_t promote_threshol
     if (promote_threshold > 0u) cir_sidecar.promote_threshold = promote_threshold;
     cir_sidecar.enabled = (enabled && cir_sidecar.auth.sync_and_get_epoch &&
                            cir_sidecar.auth.authorize_exec_block) ? 1u : 0u;
+    if (!cir_sidecar.enabled && cir_sidecar.cir_draft_valid) {
+        WafexCirSidecarDiscardDraft(&cir_sidecar);
+        ++cir_sidecar.stats.draft_discarded_flush;
+    }
     return 1u;
 }
 

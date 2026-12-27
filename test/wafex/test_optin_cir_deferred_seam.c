@@ -139,11 +139,38 @@ int main(void) {
     cir3[32] = 4u; // Ret
     cir3[34] = 1u; // 1 guest insn
     assert(kwfex_abi10_cir_stage_draft(kPc, 1u, cir3, 40u) == 1u);
-    assert(cir_sidecar.draft_valid == 1u);
+    assert(cir_sidecar.cir_draft_valid == 1u);
     const uint64_t ep_before_flush = cir_direct_link_epoch;
     mode0_flush_data_cache(NULL);
-    assert(cir_sidecar.draft_valid == 0u);
+    assert(cir_sidecar.cir_draft_valid == 0u);
     assert(cir_direct_link_epoch > ep_before_flush);
+    assert(WafexCirSidecarConsumeDeferredDraft(&cir_sidecar, kPc, &good_byte, 1u, 0, 0) == 0);
+
+    // 4b. code_written before deferred publish discards staged draft & bumps link epoch.
+    assert(kwfex_abi10_cir_stage_draft(kPc, 1u, cir3, 40u) == 1u);
+    assert(cir_sidecar.cir_draft_valid == 1u);
+    const uint64_t disc_before = cir_sidecar.stats.draft_discarded_flush;
+    const uint64_t ep_before_cw = cir_direct_link_epoch;
+    kw_x64_code_written(&cpu, cpu.phys_base + kCodePa, 1u);
+    assert(cir_sidecar.cir_draft_valid == 0u);
+    assert(cir_sidecar.stats.draft_discarded_flush == disc_before + 1u);
+    assert(cir_direct_link_epoch > ep_before_cw);
+
+    // 4c. Active write-alias PFN rejects authorization until tracker clears it.
+    assert(kwfex_mm_record_write(&tracker, kPc, kCodePfn) >= 0);
+    assert(abi10_cir_authorize_exec_block(NULL, kPc, 1u, &good_byte, 0ULL, 0ULL, &pfn0, &pfn1) == 0);
+    kwfex_mm_on_set_pgd(&tracker, 0x2000ULL);
+    uint64_t asid2 = 0ULL, cg2 = 0ULL, link_ep2 = 0ULL;
+    assert(abi10_cir_sync_and_get_epoch(NULL, &asid2, &cg2, &link_ep2) == 1);
+    assert(asid2 != asid);
+    assert(abi10_cir_authorize_exec_block(NULL, kPc, 1u, &good_byte, 0ULL, 0ULL, &pfn0, &pfn1) == 1);
+
+    // 4d. Disabling CIR discards any staged draft.
+    assert(kwfex_abi10_cir_stage_draft(kPc, 1u, cir3, 40u) == 1u);
+    assert(cir_sidecar.cir_draft_valid == 1u);
+    assert(kwfex_abi10_cir_set_enabled(0u, 0u) == 1u);
+    assert(cir_sidecar.cir_draft_valid == 0u);
+    assert(kwfex_abi10_cir_set_enabled(1u, 1u) == 1u);
 
     // 5. Chronological >64-entry trace ring wrap-around (H3-w363 regression).
     cir_sidecar.trace_count = 0u;
@@ -164,6 +191,6 @@ int main(void) {
     }
 
     active_call = NULL;
-    puts("PASS [H3_W374_KWFEX_OPTIN_CIR_SEAM] auth=rx_nw flush=exact wrap=64");
+    puts("PASS [H3_W374_KWFEX_OPTIN_CIR_SEAM] auth=rx_nw_no_write_alias flush=exact code_written=discard asid_switch=ok disable=discard wrap=64");
     return 0;
 }
