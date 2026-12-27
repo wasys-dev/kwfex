@@ -27,8 +27,13 @@ echo "$rev" >"$WAFEX_CPU/WAFEX_INT_COMMIT"
     MANIFEST.json > expanded.json
   mv expanded.json MANIFEST.json
 )
-clang-22 --target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdlib \
-  -mbulk-memory -c backends/wafex/wasm/helper_shims.c -o "$WAFEX_CPU/helper_shims.o"
+clang-22 --target=wasm64-unknown-unknown -O2 -ffreestanding -nostdlib \
+  -fno-builtin -fno-jump-tables -Wall -Wextra -Werror \
+  -c backends/wafex/wasm/helper_shims.c -o "$WAFEX_CPU/helper_shims.o"
+llvm-nm-22 --defined-only "$WAFEX_CPU/helper_shims.o" > "$TOOLCHAIN/runtime-symbols.txt"
+for name in sin cos tan exp2 log2 fmod __ashlti3 __udivti3; do
+  grep -Eq " [TW] ${name}$" "$TOOLCHAIN/runtime-symbols.txt"
+done
 binaryen=binaryen-version_133-x86_64-linux
 curl -fsSL --retry 3 "https://github.com/WebAssembly/binaryen/releases/download/version_133/$binaryen.tar.gz" \
   -o "$TOOLCHAIN/binaryen.tar.gz"
