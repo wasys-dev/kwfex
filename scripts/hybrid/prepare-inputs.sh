@@ -6,14 +6,14 @@ test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24c
 # The freestanding runtime must use table64 indirect-call selectors.
 test "${KWFEX_CIR_TRIAL:-0}" = 1
 # Separate trial, both archives from the same tested merge of the compiler branch.
-rev=9ae870ab18b123a59f41d8be2b0f7cc4d8e95a68
-hash=c4ffb830041af25515582fcc1d410fdbd6e143d3f45e2cca8a19c2f0bb8f68e1
+rev=d69a5f21380e806525bf936107dc7ce414e25f1d
+hash=b0e81f90447db34225f63c5b96fee500b0d75cea356e0f83e33c42088968147f
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
-gh api repos/wasys-dev/wafex/actions/artifacts/17992852474/zip >"$archive"
+gh api repos/wasys-dev/wafex/actions/artifacts/17994893679/zip >"$archive"
 echo "$hash  $archive" | sha256sum -c -
-gh api repos/wasys-dev/wafex/actions/artifacts/17993625156/zip >"$TOOLCHAIN/trial.zip"
-echo "763e493b13ca89b2fd97027d816739d52771ca59926517c778f714518ac0cfa6  $TOOLCHAIN/trial.zip" | sha256sum -c -
+gh api repos/wasys-dev/wafex/actions/artifacts/17995122419/zip >"$TOOLCHAIN/trial.zip"
+echo "0c369b148f33985156e8dc4cf448d5bc65fca2fae2fff5a72009696e476f47be  $TOOLCHAIN/trial.zip" | sha256sum -c -
 unset GH_TOKEN
 mkdir "$WAFEX_CPU"
 unzip -q "$archive" -d "$WAFEX_CPU"
@@ -30,7 +30,7 @@ cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
 (
   cd "$WAFEX_CPU"
   jq -e --arg rev "$rev" '.wafex_int_commit == $rev and .profile == "general"
-    and .fex_commit == "45d877cb8df69df18ad72e17b7a23f3de78dd9ac"' MANIFEST.json
+    and .fex_commit == "d0166e59a83c91f468684f369daaa6bf21104243"' MANIFEST.json
   grep -Eq '^#define WAFEX_RESOLVED_TAIL_CACHE_SIZE 1024u' SnapshotDispatch.h
   jq --arg compiler "$(sha256sum compiler.wasm | cut -d' ' -f1)" \
      --arg adapter "$(sha256sum codecache_adapter.o | cut -d' ' -f1)" \

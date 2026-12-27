@@ -221,6 +221,9 @@ static uint64_t cir_direct_link_epoch = 1ULL;
 static uint64_t cir_previous_pc;
 static unsigned cir_previous_staged;
 static uint64_t cir_sidecar_diag[32];
+static uint64_t cir_rebind_diag[2];
+static uint32_t cir_rebind_requested;
+static struct kw_cpu *cir_rebind_cpu;
 static uint64_t cir_trace_count_out;
 static struct WafexCirTraceEvent cir_trace_linear[WAFEX_CIR_TRACE_CAP];
 #endif
@@ -1275,6 +1278,35 @@ static int abi10_cir_sync_and_get_epoch(void *ctx, uint64_t *out_asid,
     return 1;
 }
 
+static int abi10_cir_get_coarse_code_gen(void *ctx,
+                                         uint64_t *out_coarse_code_gen) {
+    (void)ctx;
+    if (!active_call || !active_call->tracker || !out_coarse_code_gen) return 0;
+    struct kwfex_memory_epoch epoch = kwfex_mm_epoch(active_call->tracker);
+    if (epoch.as_id == 0ULL) return 0;
+    *out_coarse_code_gen = epoch.coarse_code_gen;
+    return 1;
+}
+
+/* The final Track-B build is single-vCPU. Also enforce that the live ABI10
+ * registry contains exactly one CPU and that this call belongs to it. */
+static int abi10_cir_strict_rebind_allowed(void *ctx) {
+    (void)ctx;
+    if (!cir_rebind_requested || !active_call || !active_call->cpu ||
+        active_call->force_one_instruction) return 0;
+    unsigned count = 0u;
+    struct kw_cpu *sole_cpu = 0;
+    for (unsigned i = 0u; i < ABI10_CPU_LIMIT; ++i) {
+        if (cpu_states[i].cpu) {
+            ++count;
+            sole_cpu = cpu_states[i].cpu;
+        }
+    }
+    if (count != 1u) return 0;
+    if (!cir_rebind_cpu) cir_rebind_cpu = sole_cpu;
+    return sole_cpu == cir_rebind_cpu && active_call->cpu == sole_cpu;
+}
+
 static int abi10_cir_authorize_exec_block(void *ctx, uint64_t pc,
                                           uint32_t guest_len,
                                           const uint8_t *expected_bytes,
@@ -1375,7 +1407,11 @@ static int initialize_mode0_cache(void) {
         cir_auth.sync_and_get_epoch = abi10_cir_sync_and_get_epoch;
         cir_auth.authorize_exec_block = abi10_cir_authorize_exec_block;
         cir_auth.mem_ops.read = cir_read_user;
+        cir_auth.get_coarse_code_gen = abi10_cir_get_coarse_code_gen;
+        cir_auth.strict_rebind_allowed = abi10_cir_strict_rebind_allowed;
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
+        if (cir_rebind_requested &&
+            !WafexCirSidecarSetStrictRebindEnabled(&cir_sidecar, 1u)) return 0;
         _Static_assert(sizeof(snapshot_hooks) >= WAFEX_SNAPSHOT_DISPATCH_CIR_SIDECAR_SIZE,
                        "Experimental cold IR requires matching dispatch hooks");
         snapshot_hooks.cir_sidecar = &cir_sidecar;
@@ -1986,6 +2022,23 @@ uint32_t kwfex_abi10_cir_set_enabled(uint32_t enabled, uint32_t promote_threshol
         ++cir_sidecar.stats.draft_discarded_flush;
     }
     return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_rebind_set_enabled")))
+uint32_t kwfex_abi10_cir_rebind_set_enabled(uint32_t enabled) {
+    // The host selects this once during mode0_enabled(), before backend init.
+    // Do not re-enter initialization. The first compile callback would already
+    // be inside the forbidden JIT window. Recheck the CPU on each rebind.
+    if (initialized || persistent_ready || enabled > 1u) return 0u;
+    cir_rebind_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_rebind_stats")))
+uintptr_t kwfex_abi10_cir_rebind_stats(void) {
+    cir_rebind_diag[0] = cir_sidecar.strict_rebind_enabled;
+    cir_rebind_diag[1] = cir_sidecar.stats.strict_rebind_successes;
+    return (uintptr_t)cir_rebind_diag;
 }
 
 __attribute__((export_name("kwfex_abi10_cir_stage_draft")))
