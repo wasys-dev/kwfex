@@ -26,5 +26,6 @@ check "$src/mm_invalidation_test.c" 'PASS: mm_invalidation'
 check test/wafex/test_c2_w154_mm_cold_paths.c C2_W154_MM_COLD_PATHS_PASS
 check test/wafex/test_c2_w161_slot0_and_telemetry.c C2_W161_SLOT0_TELEMETRY_PASS
 check test/wafex/test_c2_w162_pgd_gen_soundness.c C2_W162_PGD_GEN_SOUNDNESS_PASS
+check test/wafex/test_h3_w380_abi10_poll_edge.c H3_W380_ABI10_POLL_EDGE_PASS
 node test/wafex/test_slot_host_freelist_100k_stress.mjs | tee "$out/slot-host.txt"
 grep -qF SLOT_HOST_FREELIST_100K_PASS "$out/slot-host.txt"
