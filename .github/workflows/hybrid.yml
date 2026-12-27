@@ -21,6 +21,8 @@ jobs:
     env:
       UNKERNEL: ${{ github.workspace }}/upstream
       JOBS: '3'
+      KWFEX_CIR_TRIAL: '1'
+      KWFEX_COMPARE_UPSTREAM: '1'
       BINARYEN_CORES: '2'
     steps:
       - uses: actions/checkout@v4
@@ -85,12 +87,14 @@ jobs:
         run: bash backends/wafex/build-track-b-kernel.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: hybrid-linux-${{ github.sha }}
+          name: experimental-linux-cir-${{ github.sha }}
           path: |
             ${{ runner.temp }}/result/kernel*.wasm
+            ${{ runner.temp }}/result/upstream32.wasm
             ${{ runner.temp }}/result/*.json
             ${{ runner.temp }}/result/*.txt
             ${{ runner.temp }}/wafex-ci-external/compiler.wasm
             ${{ runner.temp }}/wafex-ci-external/revisions.txt
+            ${{ runner.temp }}/wafex-ci-external/cir-linux/snapshot-compiler.mjs
           retention-days: 7
           if-no-files-found: error
