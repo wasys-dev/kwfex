@@ -437,6 +437,11 @@ static uint32_t kwfex_abi10_poll_slow(struct kwfex_mm_tracker *tracker,
         ? max_events : KWFEX_INV_RING_CAP;
     uint32_t total = 0;
     int overflowed = 0;
+    if (limit == 0u) {
+        (void)kwfex_mm_drain_events(tracker, &native,
+                                    (struct kwfex_inv_event *)0, 0u,
+                                    &overflowed);
+    }
     while (total < limit) {
         uint32_t batch = limit - total;
         if (batch > 16u) batch = 16u;
@@ -488,8 +493,8 @@ uint32_t kwfex_abi10_poll(struct kwfex_mm_tracker *tracker,
             }
         }
     }
-    if (__builtin_expect(cursor->last_seq == tracker->code_gen, 1)) {
-        cursor->last_as_id = tracker->active_as_id;
+    if (__builtin_expect(cursor->last_seq == tracker->code_gen &&
+                             cursor->last_as_id == tracker->active_as_id, 1)) {
         *out_count = 0;
         *out_overflowed = 0;
         if (out_as_id) *out_as_id = tracker->active_as_id;

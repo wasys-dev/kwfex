@@ -79,6 +79,13 @@ int kwfex_glue_poll_invalidation(struct kwfex_mm_tracker *tracker,
     uint32_t total = 0;
     int overflowed = 0;
     int need_flush = 0;
+    if (limit == 0u) {
+        (void)kwfex_mm_drain_events(tracker, &native,
+                                    (struct kwfex_inv_event *)0, 0u,
+                                    &overflowed);
+        if (overflowed)
+            need_flush = 1;
+    }
     while (total < limit) {
         uint32_t batch = limit - total;
         if (batch > 16u) batch = 16u;

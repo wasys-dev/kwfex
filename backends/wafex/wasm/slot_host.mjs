@@ -522,7 +522,9 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       // C2 W153-PREP/W156: single buffer refresh, bounds guard, exact byte-verified
       // moduleCache with pre-cache import validation.
       const u8 = getU8();
-      if (ptrIdx < 0 || lenIdx < 0 || ptrIdx + lenIdx > u8.byteLength)
+      if (!Number.isSafeInteger(ptrIdx) || !Number.isSafeInteger(lenIdx) ||
+          !Number.isSafeInteger(ptrIdx + lenIdx) ||
+          ptrIdx < 0 || lenIdx < 0 || ptrIdx + lenIdx > u8.byteLength)
         throw RangeError(`module slice [${ptrIdx}, ${ptrIdx + lenIdx}) out of memory bounds`);
       const compiled = compileModuleCached(u8, ptrIdx, lenIdx);
       const instance = instantiateBlock(compiled);
