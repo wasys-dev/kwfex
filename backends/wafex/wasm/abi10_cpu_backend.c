@@ -216,6 +216,10 @@ static uint32_t persistent_ready;
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
 static struct WafexCirSidecar cir_sidecar;
 static uint64_t cir_direct_link_epoch = 1ULL;
+// A failed authorization or a side exit may immediately redispatch at the
+// same PC. Let a JIT block handle that retry even if no CIR entry survived.
+static uint64_t cir_previous_pc;
+static unsigned cir_previous_staged;
 static uint64_t cir_sidecar_diag[32];
 static uint64_t cir_trace_count_out;
 static struct WafexCirTraceEvent cir_trace_linear[WAFEX_CIR_TRACE_CAP];
@@ -684,6 +688,23 @@ static int read_user_ro(void *opaque, uint64_t va, void *dst, uint64_t len) {
     return 0;
 }
 
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+// A cold RET may read the Linux user stack, but only with the same checked
+// read grant used for guest bytes. Faults and all writes retry in the JIT.
+static int cir_read_user(void *opaque, uint64_t va, uint8_t width, uint64_t *out) {
+    (void)opaque;
+    if (!active_call || !out || cir_sidecar.jit_busy || cir_sidecar.compile_window_open ||
+        (width != 1 && width != 2 && width != 4 && width != 8))
+        return -1;
+    uint8_t bytes[8];
+    if (read_user_ro(active_call, va, bytes, width) != 0) return -1;
+    uint64_t value = 0;
+    for (unsigned i = 0; i < width; ++i) value |= (uint64_t)bytes[i] << (i * 8u);
+    *out = value;
+    return 0;
+}
+#endif
+
 static struct WafexPage resolve_page(void *opaque, uint64_t va,
                                      enum WafexAccess access, uint64_t rip,
                                      unsigned completed) {
@@ -808,6 +829,10 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
         result = kwfex_compile_snapshot(pc, bytes, length, out_decoded,
                                         wasm_bytes, wasm_capacity,
                                         bounded_limit);
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+        cir_previous_pc = pc;
+        cir_previous_staged = (result == WafexSnapshotCompileCirDraft);
+#endif
         if (compile_window_close(call->cpu)) {
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
             if (result == WafexSnapshotCompileCirDraft) {
@@ -1349,6 +1374,7 @@ static int initialize_mode0_cache(void) {
         cir_auth.ctx = 0;
         cir_auth.sync_and_get_epoch = abi10_cir_sync_and_get_epoch;
         cir_auth.authorize_exec_block = abi10_cir_authorize_exec_block;
+        cir_auth.mem_ops.read = cir_read_user;
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
         _Static_assert(sizeof(snapshot_hooks) >= WAFEX_SNAPSHOT_DISPATCH_CIR_SIDECAR_SIZE,
                        "Experimental cold IR requires matching dispatch hooks");
@@ -1939,6 +1965,16 @@ void kw_x64_sync(struct kw_cpu *cpu) {
 }
 
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+__attribute__((export_name("kwfex_abi10_cir_can_attempt")))
+uint32_t kwfex_abi10_cir_can_attempt(uint64_t pc) {
+    // During compilation only inspect CPU-private state. Physical mappings
+    // and instruction bytes are checked by the dispatcher after closing.
+    return active_call && !active_call->force_one_instruction && persistent_ready &&
+           cir_sidecar.enabled && cir_sidecar.compile_window_open && cir_sidecar.jit_busy &&
+           !(cir_previous_staged && cir_previous_pc == pc) &&
+           !WafexCirSidecarShouldBypassCold(&cir_sidecar, pc);
+}
+
 __attribute__((export_name("kwfex_abi10_cir_set_enabled")))
 uint32_t kwfex_abi10_cir_set_enabled(uint32_t enabled, uint32_t promote_threshold) {
     initialize_backend();

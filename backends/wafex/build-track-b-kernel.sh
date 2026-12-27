@@ -277,6 +277,13 @@ common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdli
   -Wall -Wextra -Werror -Wno-override-module
   -I"$UNKERNEL/include" -I"$WAFEX_CPU" -I"$include_root"
   -I"$here/../../include" -I"$here/wasm")
+if [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]; then
+  [[ $WAFEX_PACKAGE == wafex-ci-external ]]
+  common+=(-DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1
+    -I"$WAFEX_CPU/cir-linux/Dispatcher" -I"$WAFEX_CPU/cir-linux/Runtime")
+  members+=("$WAFEX_CPU/cir-linux/cold.o")
+  stack_audit_objects+=("$WAFEX_CPU/cir-linux/cold.o")
+fi
 if (( WAFEX_CHAIN_CAP )); then
   # v1.9.4's codecache.o was built with 64 tail-cache records; the published
   # header omits that build define. Match the object layout even though Track
