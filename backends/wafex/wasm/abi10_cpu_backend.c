@@ -2040,4 +2040,11 @@ uintptr_t kwfex_abi10_cir_exec_stats(void) {
     cir_sidecar_diag[19] = (uint64_t)cir_sidecar.hash_used;
     return (uintptr_t)cir_sidecar_diag;
 }
+
+/* Expose the appended fixed-size reason-count array independently; existing
+ * exec-stats offsets and length remain unchanged. Index 0 is reserved NONE. */
+__attribute__((export_name("kwfex_abi10_cir_preexec_auth_reject_stats")))
+uintptr_t kwfex_abi10_cir_preexec_auth_reject_stats(void) {
+    return (uintptr_t)cir_sidecar.stats.preexec_auth_reject;
+}
 #endif
