@@ -63,3 +63,32 @@ jobs:
           path: ${{ runner.temp }}/results/
           retention-days: 5
           if-no-files-found: error
+
+  pr-gate:
+    if: always()
+    needs: [adapter]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify the exact set of required jobs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          results = json.loads(os.environ['RESULTS'])
+          enabled = set(results)
+          failed = enabled - set(results)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              for key in ('SOURCE', 'BASE', 'GITHUB_SHA'):
+                  print(f"- {key} `{os.getenv(key)}`", file=out)
+              for name, job in results.items():
+                  expected = 'success' if name in enabled else 'skipped'
+                  print(f"- {name} {job['result']} (expected {expected})", file=out)
+                  if job['result'] != expected:
+                      failed.add(name)
+          if failed:
+              raise SystemExit(f"Unexpected job results: {sorted(failed)}")
+          PY
