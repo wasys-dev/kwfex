@@ -1259,7 +1259,8 @@ static int abi10_cir_authorize_exec_block(void *ctx, uint64_t pc,
                                           uint64_t *out_pfn1) {
     (void)ctx;
     if (!active_call || !active_call->cpu || !active_call->tracker ||
-        !out_pfn0 || !out_pfn1 || guest_len == 0u)
+        !out_pfn0 || !out_pfn1 || guest_len == 0u ||
+        guest_len > WAFEX_CIR_SIDECAR_GUEST_MAX)
         return 0;
     if ((uint64_t)(guest_len - 1u) > UINT64_MAX - pc) return 0;
     struct kw_cpu *cpu = active_call->cpu;
@@ -1349,9 +1350,9 @@ static int initialize_mode0_cache(void) {
         cir_auth.sync_and_get_epoch = abi10_cir_sync_and_get_epoch;
         cir_auth.authorize_exec_block = abi10_cir_authorize_exec_block;
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
-#ifdef WAFEX_SNAPSHOT_DISPATCH_REBIND_COUNTER_SIZE
+        _Static_assert(sizeof(snapshot_hooks) >= WAFEX_SNAPSHOT_DISPATCH_CIR_SIDECAR_SIZE,
+                       "Experimental cold IR requires matching dispatch hooks");
         snapshot_hooks.cir_sidecar = &cir_sidecar;
-#endif
     }
 #endif
     persistent_hooks.sync_invalidation = mode0_sync_invalidation;
