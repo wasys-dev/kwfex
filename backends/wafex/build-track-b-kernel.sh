@@ -393,7 +393,7 @@ provenance="$out/hybrid-archive-provenance.json"
 provenance_args=(--archive "$archive" --wafex-dir "$WAFEX_CPU" --out-json "$provenance")
 if (( REQUIRE_TAIL_TARGET )); then provenance_args+=(--require-tail-target); fi
 set +e
-provenance_output=$(python3 "$STATE_ROOT/worktrees/z1/kwfex/tools/verify_hybrid_archive_objects.py" \
+provenance_output=$(LLVM_AR="$tc/llvm-ar" LLVM_NM="$tc/llvm-nm" python3 "$here/../../tools/verify_hybrid_archive_objects.py" \
   "${provenance_args[@]}" 2>&1)
 provenance_status=$?
 set -e
@@ -430,7 +430,7 @@ print('PINNED_ARCHIVE_OBJECT_HASHES_PASS')
 PY
 echo "hybrid_archive_codecache_sha256 $extracted_codecache_sha"
 stack_audit="$out/stack-audit.txt"
-python3 "$STATE_ROOT/worktrees/z1/kwfex/test/wafex/check_wasm_stack_frames.py" \
+WASM_OBJDUMP="$wasm_objdump" python3 "$here/../../test/wafex/check_wasm_stack_frames.py" \
   --max 2048 "${stack_audit_objects[@]}" \
   | sed -e "s|$out/||g" -e "s|$STATE_ROOT/||g" \
   | tee "$stack_audit"
