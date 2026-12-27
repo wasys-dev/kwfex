@@ -6200,10 +6200,14 @@ static uint64_t (*volatile slot_fn[KWFEX_SLOT_POOL])(uint64_t) = {
 };
 
 struct kwfex_slot {
-    uint32_t gen; // Per-slot monotonic; bumped on release and failed install.
+    uint32_t gen; // Per-slot monotonic non-zero; bumped on release and failed install.
     uint8_t live;
     int32_t next_free;
 };
+
+static inline void kwfex_slot_bump_gen(struct kwfex_slot *s) {
+    if (++s->gen == 0u) s->gen = 1u;
+}
 
 static struct {
     struct kwfex_slot slot[KWFEX_SLOT_POOL];
@@ -6304,7 +6308,7 @@ enum kwfex_slot_status kwfex_slot_release_batch(const uint64_t *handles, uint32_
         struct kwfex_slot *s = &mgr.slot[idx1 - 1];
         kw_host_jit_free((unsigned)(uintptr_t)slot_fn[idx1 - 1]);
         s->live = 0;
-        ++s->gen;
+        kwfex_slot_bump_gen(s);
         s->next_free = mgr.free_head;
         mgr.free_head = (int32_t)(idx1 - 1);
         --mgr.active;
@@ -6360,7 +6364,7 @@ enum kwfex_slot_status kwfex_slot_install(const void *wasm_bytes, uint64_t len,
         // failure; the slot returns to the free list with a bumped
         // generation and installed stays unchanged.
         ++mgr.stats.install_failures;
-        ++mgr.slot[idx].gen;
+        kwfex_slot_bump_gen(&mgr.slot[idx]);
         mgr.slot[idx].next_free = mgr.free_head;
         mgr.free_head = idx;
         return SLOT_HOST_FAIL;
@@ -6388,7 +6392,7 @@ enum kwfex_slot_status kwfex_slot_release(uint64_t handle) {
     struct kwfex_slot *s = &mgr.slot[idx1 - 1];
     kw_host_jit_free((unsigned)(uintptr_t)slot_fn[idx1 - 1]);
     s->live = 0;
-    ++s->gen;
+    kwfex_slot_bump_gen(s);
     s->next_free = mgr.free_head;
     mgr.free_head = idx1 - 1;
     --mgr.active;
@@ -6405,7 +6409,7 @@ enum kwfex_slot_status kwfex_slot_release_all(void) {
         if (!s->live) continue;
         kw_host_jit_free((unsigned)(uintptr_t)slot_fn[i]);
         s->live = 0;
-        ++s->gen;
+        kwfex_slot_bump_gen(s);
         s->next_free = mgr.free_head;
         mgr.free_head = (int32_t)i;
         --mgr.active;
