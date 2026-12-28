@@ -83,15 +83,20 @@ exit:
     syscall
     ud2
 
-.p2align 5
+// Keep each target outside the dispatcher's two-page input window. The
+// target then starts a separate compiled block even with multiblock enabled.
+.p2align 12
+.space 4096, 0x90
 private_store:
     mov %rsi, (%rdi)
     jmp 6b
-.p2align 5
+.p2align 12
+.space 4096, 0x90
 shared_store:
     mov %rsi, (%rdi)
     jmp 6b
-.p2align 5
+.p2align 12
+.space 4096, 0x90
 cross_store:
     mov %rsi, (%rdi)
     jmp 6b

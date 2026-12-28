@@ -830,6 +830,22 @@ static unsigned cir_write_busy;
 /* Schema, probes, state rejects, shape rejects, PTE rejects, Linux MM
  * rejects, tracker rejects, final recheck rejects, committed blocks/stores. */
 static uint64_t cir_write_stats[10] = {1};
+/* Optional diagnostic attribution for three exact guest entry PCs. The
+ * counters do not participate in authorization or dispatch. Layout: schema,
+ * then [attempts, probes, state, shape, PTE, Linux MM, tracker, recheck,
+ * committed blocks, committed stores] for each PC. */
+static uint64_t cir_write_scope_pc[3];
+static uint64_t cir_write_scope_stats[31] = {1};
+
+static int cir_write_scope_slot(const uint8_t *buf, size_t len) {
+    if (!buf || len < 16u || buf[0] != 'C' || buf[1] != 'I' ||
+        buf[2] != 'R' || (buf[3] != '3' && buf[3] != '4')) return -1;
+    uint64_t pc = 0;
+    for (unsigned i = 0; i < 8u; ++i) pc |= (uint64_t)buf[8u + i] << (8u * i);
+    for (unsigned i = 0; i < 3u; ++i)
+        if (cir_write_scope_pc[i] && cir_write_scope_pc[i] == pc) return (int)i;
+    return -1;
+}
 
 static int cir_write_authorize(uint64_t va, uint8_t width, uint64_t *out_pfn) {
     if (!active_call || !active_call->cpu || !active_call->tracker ||
@@ -920,6 +936,10 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
     if (cir_write_busy || !ops || !frame || !out)
         return WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, ops, out);
     cir_write_busy = 1u;
+    const int scope = cir_write_scope_slot(buf, buf_len);
+    uint64_t before[9];
+    if (scope >= 0)
+        for (unsigned i = 0; i < 9u; ++i) before[i] = cir_write_stats[i + 1u];
     struct cir_write_tx tx = {.frame = frame, .frame_size = frame_size};
     struct WafexCirMemOpsMirror local = *ops;
     local.ctx = &tx;
@@ -965,6 +985,12 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
         if (ok || out->committed_store) {
             *out = (struct WafexCirExecResultMirror){.status = WAFEX_CIR3_ERR_MEM_WRITE_FAULT};
         }
+    }
+    if (scope >= 0) {
+        uint64_t *counts = &cir_write_scope_stats[1u + (unsigned)scope * 10u];
+        ++counts[0];
+        for (unsigned i = 0; i < 9u; ++i)
+            counts[i + 1u] += cir_write_stats[i + 1u] - before[i];
     }
     cir_write_busy = 0u;
     if (tx.locked) kwfex_cir_private_end();
@@ -2372,6 +2398,21 @@ uintptr_t kwfex_abi10_cir_exec_stats(void) {
 __attribute__((export_name("kwfex_abi10_cir_private_write_stats")))
 uintptr_t kwfex_abi10_cir_private_write_stats(void) {
     return (uintptr_t)cir_write_stats;
+}
+/* CI only: select three entry PCs for attribution. Changing the selection
+ * resets only these diagnostic counters, never the global write counters. */
+__attribute__((export_name("kwfex_abi10_cir_private_scope_set")))
+int kwfex_abi10_cir_private_scope_set(uint64_t p, uint64_t s, uint64_t x) {
+    if (cir_write_busy || !p || !s || !x || p == s || p == x || s == x) return 0;
+    cir_write_scope_pc[0] = p;
+    cir_write_scope_pc[1] = s;
+    cir_write_scope_pc[2] = x;
+    for (unsigned i = 1; i < 31u; ++i) cir_write_scope_stats[i] = 0;
+    return 1;
+}
+__attribute__((export_name("kwfex_abi10_cir_private_scope_stats")))
+uintptr_t kwfex_abi10_cir_private_scope_stats(void) {
+    return (uintptr_t)cir_write_scope_stats;
 }
 #endif
 /* Schema: [version, valid, budget precheck, promotions, executor retries,

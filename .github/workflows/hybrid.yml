@@ -2,6 +2,11 @@
 name: Hybrid Linux build
 on:
   workflow_dispatch:
+    inputs:
+      private_linux:
+        description: Run the pinned private-write Linux comparison without rebuilding the kernel
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/hybrid.yml
@@ -123,3 +128,92 @@ jobs:
             ${{ runner.temp }}/wafex-ci-external/cir-linux/snapshot-compiler.mjs
           retention-days: 7
           if-no-files-found: error
+
+  private-linux:
+    if: github.event_name == 'workflow_dispatch' && inputs.private_linux && github.ref == 'refs/heads/codex/cir-private-write'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: d31b7ecaa68c6bbc012e5cdc2e7802a469a60e7c
+          path: wasys-src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/unkernel
+          ref: 87ab78738cdbb5a1e40089b3aa3056a25413c831
+          path: sdk-src
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.9.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: experimental-linux-cir-${{ github.sha }}
+          path: ${{ runner.temp }}/candidate-bundle
+      - name: Verify baseline and candidate inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/wasys-dev/kwfex/actions/runs/52223951250 |
+            jq -e '.head_sha == "4a77d5b26460db3bad7fe06f2890faa0cf47397a"
+              and .head_branch == "codex/cir-reason-diagnostics"
+              and .path == ".github/workflows/hybrid.yml" and .conclusion == "success"'
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18021543879/zip > "$RUNNER_TEMP/baseline.zip"
+          echo "a4294ca5e21b1e895176bb6a29380eaf3c291af872d8782270ae2f2e22251cf0  $RUNNER_TEMP/baseline.zip" | sha256sum -c -
+          python3 scripts/hybrid/check-private-linux.py "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/assets"
+          for file in alpine.ext4 initramfs-alpine-rc.cpio; do
+            curl -fsSL --retry 3 "https://github.com/wasys-dev/wasys/releases/download/v0.1.0/$file" -o "$RUNNER_TEMP/assets/$file"
+            grep -F "  $file" wasys-src/integration/runtime.sha256 | (cd "$RUNNER_TEMP/assets" && sha256sum -c -)
+          done
+      - name: Prepare pinned SDK and guest controls
+        run: |
+          set -euo pipefail
+          (cd wasys-src && npm ci --ignore-scripts --no-audit --no-fund)
+          bash wasys-src/integration/check-packages.sh "$PWD/sdk-src" "$RUNNER_TEMP/packed"
+          mkdir "$RUNNER_TEMP/consumer"
+          cp test/wafex/cir-private-linux.mjs "$RUNNER_TEMP/consumer/"
+          (
+            cd "$RUNNER_TEMP/consumer"
+            echo '{"private":true,"type":"module"}' > package.json
+            npm install --offline --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/packed/"*.tgz
+          )
+          cc -nostdlib -static -Wl,--build-id=none -o "$RUNNER_TEMP/fixture" test/wafex/cir-private-write.S
+          for case in p s x; do
+            expected=${case^^}
+            test "$("$RUNNER_TEMP/fixture" "$case")" = "CIR_PRIVATE_FIXTURE_${expected}_OK"
+          done
+          for symbol in private_store shared_store cross_store; do
+            nm -an "$RUNNER_TEMP/fixture" | awk -v name="$symbol" '$3 == name { print $1; found++ } END { if (found != 1) exit 1 }'
+          done > "$RUNNER_TEMP/fixture-pcs"
+          cp --reflink=auto "$RUNNER_TEMP/assets/alpine.ext4" "$RUNNER_TEMP/test.ext4"
+          chmod u+w "$RUNNER_TEMP/test.ext4"
+          debugfs -w -R "write $RUNNER_TEMP/fixture /cir-private-fixture" "$RUNNER_TEMP/test.ext4"
+          debugfs -R "dump /cir-private-fixture $RUNNER_TEMP/fixture.back" "$RUNNER_TEMP/test.ext4"
+          cmp "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/fixture.back"
+          debugfs -w -R "sif /cir-private-fixture mode 0100755" "$RUNNER_TEMP/test.ext4"
+      - name: Compare real Linux authorization and repeated execution
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          for arm in baseline candidate; do
+            cp --reflink=auto "$RUNNER_TEMP/test.ext4" "$RUNNER_TEMP/$arm.ext4"
+            timeout 240 node "$RUNNER_TEMP/consumer/cir-private-linux.mjs" "$RUNNER_TEMP" "$arm" |
+              tee "$RUNNER_TEMP/$arm.json"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: private-linux-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/baseline.json
+            ${{ runner.temp }}/candidate.json
+          if-no-files-found: warn
