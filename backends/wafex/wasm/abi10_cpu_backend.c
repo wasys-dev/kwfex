@@ -117,6 +117,9 @@ struct abi10_cpu_state {
     uint64_t syscalls;
     uint64_t unsupported;
     struct kwfex_abi10_cursor cache_cursor;
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    uint64_t diag_last_coarse;
+#endif
 };
 
 struct abi10_call {
@@ -159,6 +162,19 @@ static uint64_t mode0_poll_overflows;
 static uint64_t mode0_poll_max_batch;
 static uint64_t mode0_poll_events_total;
 static uint64_t mode0_poll_by_kind[9];
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+// [0] schema, [1] slow polls, [2] coarse changes, [3] overflow reports,
+// [4] hard events returned, [5] on a changed coarse epoch, [6] otherwise.
+static uint64_t hard_poll_diag[7] = {1u};
+__attribute__((export_name("kwfex_abi10_hard_flush_diag")))
+uintptr_t kwfex_abi10_hard_flush_diag(void) {
+    return (uintptr_t)kwfex_mm_hard_diag;
+}
+__attribute__((export_name("kwfex_abi10_hard_poll_diag")))
+uintptr_t kwfex_abi10_hard_poll_diag(void) {
+    return (uintptr_t)hard_poll_diag;
+}
+#endif
 static uint32_t initialized;
 static uint32_t backend_init_failure_stage;
 static uint32_t mode0_enabled;
@@ -958,6 +974,24 @@ static int mode0_poll_invalidation_slow(
     state->cache_cursor.last_seq = native.last_seq;
     state->cache_cursor.last_as_id = native.last_as_id;
     struct kwfex_memory_epoch epoch = kwfex_mm_epoch(tracker);
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    // Wafex flushes on a changed coarse generation before applying events
+    // from this poll. Count the delivered subset separately for reconciliation.
+    int changed = state->diag_last_coarse != epoch.coarse_code_gen;
+    state->diag_last_coarse = epoch.coarse_code_gen;
+    ++hard_poll_diag[1];
+    if (changed) ++hard_poll_diag[2];
+    if (overflowed) ++hard_poll_diag[3];
+    for (uint32_t i = 0; i < total; ++i) {
+        if (out_events[i].kind == KWFEX_INV_FLUSH_ALL ||
+            out_events[i].kind == KWFEX_INV_OVERFLOW ||
+            (out_events[i].kind == KWFEX_INV_KERNEL_WRITE &&
+             out_events[i].phys_pfn == 0u)) {
+            ++hard_poll_diag[4];
+            ++hard_poll_diag[changed ? 5 : 6];
+        }
+    }
+#endif
     *out_as_id = epoch.as_id;
     *out_code_gen = epoch.coarse_code_gen;
     ++mode0_poll_calls;

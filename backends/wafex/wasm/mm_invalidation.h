@@ -96,6 +96,23 @@ enum kwfex_inv_reason {
     KWFEX_INV_REASON_COUNT             = 8,
 };
 
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+// Experimental counters, cumulative for the kernel instance. Source buckets
+// partition hard events; range failures and syscall numbers are subcounts.
+enum {
+    KWFEX_HD_SCHEMA = 0, KWFEX_HD_TOTAL, KWFEX_HD_FLUSH_ALL, KWFEX_HD_KWRITE,
+    KWFEX_HD_HOST_RESET, KWFEX_HD_TLB, KWFEX_HD_SYSCALL_RETURN,
+    KWFEX_HD_SYSCALL_ENTRY, KWFEX_HD_REBIND_FALLBACK,
+    KWFEX_HD_TLB_REASONS,                         // 8 slots, enum kwfex_inv_reason
+    KWFEX_HD_SYSCALL_NRS = KWFEX_HD_TLB_REASONS + KWFEX_INV_REASON_COUNT,
+    KWFEX_HD_SYSCALL_OTHER = KWFEX_HD_SYSCALL_NRS + 512,
+    KWFEX_HD_RANGE_FAILURES,                      // overflow, no callback, wrap,
+                                                  // too large, unmapped, exec
+    KWFEX_HD_COUNT = KWFEX_HD_RANGE_FAILURES + 6
+};
+extern uint64_t kwfex_mm_hard_diag[KWFEX_HD_COUNT];
+#endif
+
 struct kwfex_inv_event {
     uint64_t seq;       // Tracker code_gen when this event was emitted.
     uint64_t as_id;     // Address-space identity active when emitted.

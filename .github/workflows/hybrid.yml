@@ -2,6 +2,11 @@
 name: Hybrid Linux build
 on:
   workflow_dispatch:
+    inputs:
+      hard_flush_linux:
+        description: Measure hard flush causes in Linux
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/hybrid.yml
@@ -22,6 +27,7 @@ jobs:
       UNKERNEL: ${{ github.workspace }}/upstream
       JOBS: '3'
       BINARYEN_CORES: '2'
+      KWFEX_HARD_FLUSH_DIAG: ${{ github.event_name == 'workflow_dispatch' && inputs.hard_flush_linux && github.ref == 'refs/heads/codex/cir-hardflush-reasons' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,6 +87,14 @@ jobs:
           key: ${{ steps.linker.outputs.cache-primary-key }}
       - name: Apply and check the Linux patch series
         run: bash scripts/hybrid/prepare-linux.sh
+      - name: Check hard flush counter accounting
+        if: env.KWFEX_HARD_FLUSH_DIAG == '1'
+        run: |
+          set -euo pipefail
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -DKWFEX_HARD_FLUSH_DIAG=1 \
+            -Ibackends/wafex/wasm -Iinclude test/wafex/test-hard-flush-diag.c \
+            backends/wafex/wasm/mm_invalidation.c -o "$RUNNER_TEMP/hard-flush-test"
+          "$RUNNER_TEMP/hard-flush-test"
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
       - uses: actions/upload-artifact@v4
@@ -94,3 +108,61 @@ jobs:
             ${{ runner.temp }}/wafex-ci-external/revisions.txt
           retention-days: 7
           if-no-files-found: error
+
+  hard-flush-linux:
+    if: github.event_name == 'workflow_dispatch' && inputs.hard_flush_linux && github.ref == 'refs/heads/codex/cir-hardflush-reasons'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: d31b7ecaa68c6bbc012e5cdc2e7802a469a60e7c
+          path: wasys-src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/unkernel
+          ref: 87ab78738cdbb5a1e40089b3aa3056a25413c831
+          path: sdk-src
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.9.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: hybrid-linux-${{ github.sha }}
+          path: ${{ runner.temp }}/bundle
+      - name: Prepare pinned SDK and Linux assets
+        run: |
+          set -euo pipefail
+          (cd wasys-src && npm ci --ignore-scripts --no-audit --no-fund)
+          bash wasys-src/integration/check-packages.sh "$PWD/sdk-src" "$RUNNER_TEMP/packed"
+          mkdir "$RUNNER_TEMP/consumer" "$RUNNER_TEMP/assets"
+          cp test/wafex/hard-flush-linux.mjs "$RUNNER_TEMP/consumer/"
+          (
+            cd "$RUNNER_TEMP/consumer"
+            echo '{"private":true,"type":"module"}' > package.json
+            npm install --offline --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/packed/"*.tgz
+          )
+          for file in alpine.ext4 initramfs-alpine-rc.cpio; do
+            curl -fsSL --retry 3 "https://github.com/wasys-dev/wasys/releases/download/v0.1.0/$file" -o "$RUNNER_TEMP/assets/$file"
+            grep -F "  $file" wasys-src/integration/runtime.sha256 | (cd "$RUNNER_TEMP/assets" && sha256sum -c -)
+          done
+          cp --reflink=auto "$RUNNER_TEMP/assets/alpine.ext4" "$RUNNER_TEMP/test.ext4"
+          chmod u+w "$RUNNER_TEMP/test.ext4"
+      - name: Measure hard flush causes in Linux
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          timeout 240 node "$RUNNER_TEMP/consumer/hard-flush-linux.mjs" "$RUNNER_TEMP" | tee "$RUNNER_TEMP/hard-flush.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hard-flush-linux-${{ github.sha }}
+          path: ${{ runner.temp }}/hard-flush.json
+          if-no-files-found: warn

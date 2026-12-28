@@ -277,6 +277,11 @@ common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdli
   -Wall -Wextra -Werror -Wno-override-module
   -I"$UNKERNEL/include" -I"$WAFEX_CPU" -I"$include_root"
   -I"$here/../../include" -I"$here/wasm")
+case ${KWFEX_HARD_FLUSH_DIAG:-0} in
+  0) ;;
+  1) common+=(-DKWFEX_HARD_FLUSH_DIAG=1) ;;
+  *) echo 'KWFEX_HARD_FLUSH_DIAG must be 0 or 1' >&2; exit 2 ;;
+esac
 if (( WAFEX_CHAIN_CAP )); then
   # v1.9.4's codecache.o was built with 64 tail-cache records; the published
   # header omits that build define. Match the object layout even though Track
@@ -457,6 +462,8 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_abi10_phase_stats
   --export-if-defined=kwfex_abi10_phase_eviction_owner
   --export-if-defined=kwfex_abi10_phase_checkpoint
+  --export-if-defined=kwfex_abi10_hard_flush_diag
+  --export-if-defined=kwfex_abi10_hard_poll_diag
   --export-if-defined=kwfex_abi10_mm_event_counts
   --export-if-defined=kwfex_abi10_inv_reason_counts
   --export-if-defined=kwfex_abi10_backend_init_failure_stage

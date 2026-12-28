@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include "mm_invalidation.h"
 
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+uint64_t kwfex_mm_hard_diag[KWFEX_HD_COUNT] = {[KWFEX_HD_SCHEMA] = 1u};
+#define HD_INC(i) (++kwfex_mm_hard_diag[(i)])
+static void kwfex_hd_syscall(uint32_t valid, uint64_t nr) {
+    HD_INC(KWFEX_HD_SYSCALL_RETURN);
+    if (valid && nr < 512u) HD_INC(KWFEX_HD_SYSCALL_NRS + (uint32_t)nr);
+    else HD_INC(KWFEX_HD_SYSCALL_OTHER);
+}
+#else
+#define HD_INC(i) ((void)0)
+#endif
+
 static void kwfex_mm_zero_bytes(void *ptr, uint32_t len) {
     uint8_t *p = (uint8_t *)ptr;
     for (uint32_t i = 0; i < len; ++i) p[i] = 0;
@@ -200,6 +212,15 @@ static void kwfex_emit(struct kwfex_mm_tracker *t, enum kwfex_inv_kind kind,
         kind == KWFEX_INV_FLUSH_ALL ||
         (kind == KWFEX_INV_KERNEL_WRITE && phys_pfn == 0ULL))
         t->coarse_code_gen = seq;
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    if (kind == KWFEX_INV_FLUSH_ALL || kind == KWFEX_INV_OVERFLOW) {
+        HD_INC(KWFEX_HD_TOTAL);
+        HD_INC(KWFEX_HD_FLUSH_ALL);
+    } else if (kind == KWFEX_INV_KERNEL_WRITE && phys_pfn == 0ULL) {
+        HD_INC(KWFEX_HD_TOTAL);
+        HD_INC(KWFEX_HD_KWRITE);
+    }
+#endif
     struct kwfex_inv_event *ev = &t->ring[seq & KWFEX_INV_RING_MASK];
     ev->seq = seq;
     ev->as_id = t->active_as_id;
@@ -255,6 +276,7 @@ static void kwfex_emit_kwrite_rebindable(struct kwfex_mm_tracker *t) {
         return;
     }
 #endif
+    HD_INC(KWFEX_HD_REBIND_FALLBACK);
     kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
 }
 
@@ -279,6 +301,8 @@ void kwfex_mm_host_reset(struct kwfex_mm_tracker *t) {
     t->code_gen = prev_code_gen;
     ++t->count_flush_all;
     kwfex_inv_reason_bump(t, KWFEX_INV_REASON_UNKNOWN_FULL);
+    // Host reset is not a TLB flush.
+    HD_INC(KWFEX_HD_HOST_RESET);
     kwfex_emit(t, KWFEX_INV_FLUSH_ALL, 0, ~0ULL, 0);
 }
 
@@ -428,6 +452,11 @@ void kwfex_mm_on_flush_tlb_all_reason(struct kwfex_mm_tracker *t,
     kwfex_write_pfns_clear(t);
     ++t->count_flush_all;
     kwfex_inv_reason_bump(t, reason);
+    HD_INC(KWFEX_HD_TLB);
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    if ((unsigned)reason < KWFEX_INV_REASON_COUNT)
+        HD_INC(KWFEX_HD_TLB_REASONS + (unsigned)reason);
+#endif
     kwfex_emit(t, KWFEX_INV_FLUSH_ALL, 0, ~0ULL, 0);
 }
 
@@ -734,6 +763,7 @@ void kwfex_mm_mark_syscall_x86_checked_ex(struct kwfex_mm_tracker *t, uint64_t n
         kwfex_inv_reason_bump(t, nr == 61ULL
                                      ? KWFEX_INV_REASON_WAIT4
                                      : KWFEX_INV_REASON_VFORK_SHARED_MM);
+        HD_INC(KWFEX_HD_SYSCALL_ENTRY);
         kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
         return;
     }
@@ -776,6 +806,7 @@ void kwfex_mm_mark_syscall_x86_checked_ex(struct kwfex_mm_tracker *t, uint64_t n
             kwfex_write_pfns_clear(t);
             ++t->count_kernel_write;
             kwfex_inv_reason_bump(t, KWFEX_INV_REASON_UNSAFE_PENDING_WR);
+            HD_INC(KWFEX_HD_SYSCALL_ENTRY);
             kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
         }
     } else {
@@ -789,6 +820,7 @@ void kwfex_mm_mark_syscall_x86_checked_ex(struct kwfex_mm_tracker *t, uint64_t n
         kwfex_write_pfns_clear(t);
         ++t->count_kernel_write;
         kwfex_inv_reason_bump(t, KWFEX_INV_REASON_UNSAFE_PENDING_WR);
+        HD_INC(KWFEX_HD_SYSCALL_ENTRY);
         kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
     }
 }
@@ -839,6 +871,9 @@ void kwfex_mm_on_syscall_return(struct kwfex_mm_tracker *t, int may_write_user) 
         kwfex_inv_reason_bump(t, KWFEX_INV_REASON_VFORK_SHARED_MM);
     else
         kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    kwfex_hd_syscall(had_diag, diag_nr);
+#endif
     kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
 }
 
@@ -851,6 +886,9 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         return 0;
     }
     if (t->exec_pfn_overflowed || !va_to_pfn || buf > ~0ULL - (len - 1ULL)) {
+        if (t->exec_pfn_overflowed) HD_INC(KWFEX_HD_RANGE_FAILURES);
+        else if (!va_to_pfn) HD_INC(KWFEX_HD_RANGE_FAILURES + 1);
+        else HD_INC(KWFEX_HD_RANGE_FAILURES + 2);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -859,6 +897,7 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
     uint64_t last_page = last_byte & KWFEX_MM_PAGE_MASK;
     uint64_t pages = ((last_page - start) >> 12) + 1ULL;
     if (pages > KWFEX_SYSCALL_MAX_CHECK_PAGES) {
+        HD_INC(KWFEX_HD_RANGE_FAILURES + 3);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -867,6 +906,8 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         uint64_t va = start + (i << 12);
         uint64_t pfn = va_to_pfn(opaque, va, &valid);
         if (!valid || kwfex_mm_is_exec_pfn(t, pfn)) {
+            if (!valid) HD_INC(KWFEX_HD_RANGE_FAILURES + 4);
+            else HD_INC(KWFEX_HD_RANGE_FAILURES + 5);
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }

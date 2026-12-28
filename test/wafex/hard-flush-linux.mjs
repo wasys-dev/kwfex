@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {createKernel} from 'wasys/unkernel';
+
+const root = process.argv[2];
+assert(root);
+const read = path => readFileSync(resolve(root, path));
+const kernel = await WebAssembly.compile(read('bundle/result/kernel32.wasm'));
+const compiler = await WebAssembly.compile(read('bundle/wafex-ci-external/compiler.wasm'));
+let instance, memory, vm, serial = '', pending, exit, stage = 'boot';
+const decoder = new TextDecoder();
+function wake() {
+  if (!pending) return;
+  const value = pending.test();
+  if (!value && !exit) return;
+  const p = pending;
+  pending = undefined;
+  clearTimeout(p.timer);
+  if (value) p.resolve(value);
+  else p.reject(Error('early_exit'));
+}
+function waitFor(test, ms) {
+  assert(!pending);
+  return new Promise((resolve, reject) => {
+    const p = {test, resolve, reject};
+    pending = p;
+    p.timer = setTimeout(() => {
+      if (pending === p) pending = undefined;
+      reject(Error('timeout'));
+    }, ms);
+    wake();
+  });
+}
+function counters(fn, n) {
+  assert.equal(typeof fn, 'function');
+  const ptr = Number(fn()) >>> 0;
+  assert(ptr && !(ptr % 8) && ptr + n * 8 <= memory.buffer.byteLength);
+  const values = Array.from(new BigUint64Array(memory.buffer, ptr, n), Number);
+  assert(values.every(Number.isSafeInteger));
+  return values;
+}
+function sample() {
+  const ex = instance.exports;
+  const hard = counters(ex.kwfex_abi10_hard_flush_diag, 536);
+  const poll = counters(ex.kwfex_abi10_hard_poll_diag, 7);
+  assert.equal(hard[0], 1);
+  assert.equal(poll[0], 1);
+  const flush = counters(ex.kwfex_abi10_flush_diag, 32);
+  const backend = counters(ex.kwfex_abi10_backend_stats, 32);
+  return {hard, poll, evicted:flush[0], invalidated:flush[4],
+    rebind:flush[6], installs:backend[17], jit:vm.executionStats.calls};
+}
+function diff(a, b) {
+  const d = b.hard.map((n, i) => i ? n - a.hard[i] : n);
+  const p = b.poll.map((n, i) => i ? n - a.poll[i] : n);
+  assert(d.every(n => n >= 0) && p.every(n => n >= 0));
+  assert.equal(d[1], d[2] + d[3]);
+  const sources = {hostReset:d[4], tlb:d[5], syscallReturn:d[6],
+    syscallEntry:d[7], rebindFallback:d[8]};
+  const other = d[1] - Object.values(sources).reduce((x, y) => x + y, 0);
+  assert(other >= 0);
+  const syscallNrs = [];
+  for (let nr = 0; nr < 512; ++nr) if (d[17 + nr]) syscallNrs.push([nr, d[17 + nr]]);
+  assert.equal(d[6], d[529] + syscallNrs.reduce((x, [, n]) => x + n, 0));
+  assert.equal(p[4], p[5] + p[6]);
+  return {hardEvents:d[1], flushAllEvents:d[2], kernelWriteEvents:d[3],
+    sources:{...sources, other}, tlbReasons:d.slice(9, 17), syscallNrs,
+    syscallOther:d[529], rangeFailures:d.slice(530, 536),
+    poll:{slow:p[1], coarseChanges:p[2], overflow:p[3], hardReturned:p[4],
+      hardOnChangedEpoch:p[5], hardOnSameEpoch:p[6]},
+    flushAllEvictions:b.evicted-a.evicted, invalidations:b.invalidated-a.invalidated,
+    pfnRebindHits:b.rebind-a.rebind, installs:b.installs-a.installs, jitCalls:b.jit-a.jit};
+}
+try {
+  const start = performance.now();
+  vm = await createKernel({distro:resolve(root, 'test.ext4'),
+    initrd:read('assets/initramfs-alpine-rc.cpio'), memoryMiB:512, cpus:1,
+    net:false, vsock:false, jit:true, cmdline:'console=hvc0 rdinit=/init',
+    wafexRuntime:{kernel, compiler, mode:'jit'},
+    extraImports(imports, k) { instance = k; memory = imports.env.memory; },
+    log() {},
+    onOutput(data) {
+      serial += (typeof data === 'string' ? data : decoder.decode(data, {stream:true})).replaceAll('\r', '');
+      if (serial.length > 2 * 1024 * 1024) throw Error('output_limit');
+      wake();
+    }});
+  vm.exited.then(r => { exit = {code:r?.code}; wake(); }, () => { exit = {code:null}; wake(); });
+  await waitFor(() => /^\/ # /m.test(serial), 90000);
+  const bootMs = +(performance.now() - start).toFixed(3);
+  stage = 'setup';
+  const setup = String.raw`__hard_work() {
+  __hi=0
+  while [ "$__hi" -lt 8 ]; do
+    __hv=$(printf '%s\n' 'cedar 009' 'birch 004' 'cedar 009' 'oak 007' 'birch 004' |
+      LC_ALL=C /bin/busybox sort | LC_ALL=C /bin/busybox uniq |
+      LC_ALL=C /bin/busybox awk '{printf "%s:%s;", $1, $2}')
+    __hr=$?
+    [ "$__hr" -eq 0 ] && [ "$__hv" = 'birch:004;cedar:009;oak:007;' ] || return 1
+    __hi=$((__hi+1))
+  done
+}
+printf 'HARD_FLUSH_%s\n' READY`;
+  let ready = waitFor(() => serial.includes('\nHARD_FLUSH_READY\n'), 10000);
+  vm.write(setup + '\n');
+  await ready;
+  const rows = [];
+  for (let round = 0; round <= 4; ++round) {
+    stage = 'round_' + round;
+    const before = sample(), offset = serial.length;
+    const end = new RegExp('\\nHARD_FLUSH_DONE_' + round + '_(\\d+)\\n');
+    ready = waitFor(() => end.exec(serial.slice(offset)), 45000);
+    const start = performance.now();
+    vm.write('__hard_work; __hr=$?; printf \'HARD_FLUSH_DONE_%s_%s\\n\' ' + round + ' "$__hr"\n');
+    const match = await ready;
+    const elapsedMs = +(performance.now() - start).toFixed(3);
+    assert.equal(Number(match[1]), 0);
+    rows.push({round, elapsedMs, correct:true, ...diff(before, sample())});
+  }
+  stage = 'shutdown';
+  vm.write('sync; poweroff -f\n');
+  assert.equal((await waitFor(() => exit, 45000)).code, 0);
+  await vm.close();
+  assert(vm.compilerClosedClean);
+  assert(vm.slotStats && vm.slotStats.active === 0 && vm.slotStats.installed === vm.slotStats.released);
+  console.log(JSON.stringify({bootMs, rows:rows.slice(1), exit:0, closed:true}));
+} catch (error) {
+  const category = error?.code === 'ERR_ASSERTION' ? 'assertion' :
+    error instanceof WebAssembly.RuntimeError ? 'wasm_trap' :
+    error?.message === 'timeout' ? 'timeout' : error?.message === 'early_exit' ? 'early_exit' : 'runtime_error';
+  console.error(JSON.stringify({failure:'hard_flush_linux', stage, category}));
+  if (vm) { try { await vm.close(); } catch {} }
+  process.exitCode = 1;
+}
