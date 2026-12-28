@@ -7,6 +7,14 @@ on:
         description: Measure hard flush causes in Linux
         type: boolean
         default: false
+      hard_flush_build_run:
+        description: Optional successful run with the diagnostic kernel
+        type: string
+        default: ''
+      hard_flush_build_sha:
+        description: Exact commit of the diagnostic kernel
+        type: string
+        default: ''
   pull_request:
     paths:
       - .github/workflows/hybrid.yml
@@ -21,6 +29,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.hard_flush_build_run
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -110,7 +119,10 @@ jobs:
           if-no-files-found: error
 
   hard-flush-linux:
-    if: github.event_name == 'workflow_dispatch' && inputs.hard_flush_linux && github.ref == 'refs/heads/codex/cir-hardflush-reasons'
+    if: >-
+      always() && github.event_name == 'workflow_dispatch' && inputs.hard_flush_linux &&
+      github.ref == 'refs/heads/codex/cir-hardflush-reasons' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.hard_flush_build_run != ''))
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -133,10 +145,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
+      - name: Verify reused build provenance
+        if: inputs.hard_flush_build_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.hard_flush_build_run }}
+          BUILD_SHA: ${{ inputs.hard_flush_build_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ && "$BUILD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
+            jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .conclusion == "success"' >/dev/null
       - uses: actions/download-artifact@v4
         with:
-          name: hybrid-linux-${{ github.sha }}
+          name: hybrid-linux-${{ inputs.hard_flush_build_sha || github.sha }}
           path: ${{ runner.temp }}/bundle
+          run-id: ${{ inputs.hard_flush_build_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Prepare pinned SDK and Linux assets
         run: |
           set -euo pipefail

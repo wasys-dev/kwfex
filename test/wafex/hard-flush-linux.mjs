@@ -49,8 +49,14 @@ function sample() {
   assert.equal(poll[0], 1);
   const flush = counters(ex.kwfex_abi10_flush_diag, 32);
   const backend = counters(ex.kwfex_abi10_backend_stats, 32);
+  const redirect = counters(ex.kwfex_abi10_flush_nr_diag, 51);
+  const signal = [];
+  for (let i = 0; i < 16; i += 2) {
+    if (redirect[i + 1]) signal.push([redirect[i], redirect[i + 1]]);
+  }
   return {hard, poll, evicted:flush[0], invalidated:flush[4],
-    rebind:flush[6], installs:backend[17], jit:vm.executionStats.calls};
+    rebind:flush[6], installs:backend[17], jit:vm.executionStats.calls,
+    redirects:flush[16], signal};
 }
 function diff(a, b) {
   const d = b.hard.map((n, i) => i ? n - a.hard[i] : n);
@@ -65,13 +71,17 @@ function diff(a, b) {
   for (let nr = 0; nr < 512; ++nr) if (d[17 + nr]) syscallNrs.push([nr, d[17 + nr]]);
   assert.equal(d[6], d[529] + syscallNrs.reduce((x, [, n]) => x + n, 0));
   assert.equal(p[4], p[5] + p[6]);
+  const signalNrs = b.signal.map(([nr, n]) =>
+    [nr, n - (a.signal.find(([old]) => old === nr)?.[1] ?? 0)]).filter(([, n]) => n);
+  assert(signalNrs.every(([, n]) => n >= 0));
   return {hardEvents:d[1], flushAllEvents:d[2], kernelWriteEvents:d[3],
     sources:{...sources, other}, tlbReasons:d.slice(9, 17), syscallNrs,
     syscallOther:d[529], rangeFailures:d.slice(530, 536),
     poll:{slow:p[1], coarseChanges:p[2], overflow:p[3], hardReturned:p[4],
       hardOnChangedEpoch:p[5], hardOnSameEpoch:p[6]},
     flushAllEvictions:b.evicted-a.evicted, invalidations:b.invalidated-a.invalidated,
-    pfnRebindHits:b.rebind-a.rebind, installs:b.installs-a.installs, jitCalls:b.jit-a.jit};
+    pfnRebindHits:b.rebind-a.rebind, installs:b.installs-a.installs, jitCalls:b.jit-a.jit,
+    signalRedirects:b.redirects-a.redirects, signalOtherNrs:signalNrs};
 }
 try {
   const start = performance.now();
