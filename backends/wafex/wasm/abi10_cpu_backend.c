@@ -847,6 +847,44 @@ static int cir_write_scope_slot(const uint8_t *buf, size_t len) {
     return -1;
 }
 
+/* Start with a deliberately narrow write experiment: one ordinary scalar
+ * store, temporary-only address/value preparation, and a fallthrough or
+ * direct jump. No stack, call/return, read/modify/write, flag, or vector
+ * operations. The interpreter still validates the entire blob before use.
+ * Every other shape keeps the original read-only interpreter callbacks and
+ * therefore retries through the existing JIT path on a write. */
+static int cir_write_simple_store(const uint8_t *buf, size_t len) {
+    if (!buf || len < 4u || buf[0] != 'C' || buf[1] != 'I' || buf[2] != 'R') return 0;
+    uint32_t count;
+    size_t start;
+    if (buf[3] == '3') {
+        if (len < WAFEX_CIR3_HEADER_BYTES || buf[32] > WAFEX_CIR3_TERM_DIRECT_JMP ||
+            !buf[34] || buf[34] > 2u || buf[35]) return 0;
+        count = (uint32_t)buf[36] | ((uint32_t)buf[37] << 8) |
+            ((uint32_t)buf[38] << 16) | ((uint32_t)buf[39] << 24);
+        start = WAFEX_CIR3_HEADER_BYTES;
+    } else if (buf[3] == '4') {
+        start = WAFEX_CIR4_HEADER_BYTES + WAFEX_CIR4_BLOCK_BYTES;
+        if (len < start || buf[16] != 1u || buf[18] != WAFEX_CIR4_HDR_FLAG_SAFE_PRED ||
+            buf[19] || buf[24] || buf[25] || buf[28] > WAFEX_CIR3_TERM_DIRECT_JMP ||
+            buf[30] || !buf[31] || buf[31] > 2u) return 0;
+        count = (uint32_t)buf[20] | ((uint32_t)buf[21] << 8) |
+            ((uint32_t)buf[22] << 16) | ((uint32_t)buf[23] << 24);
+        if (count != ((uint32_t)buf[26] | ((uint32_t)buf[27] << 8))) return 0;
+    } else return 0;
+    if (!count || count > WAFEX_CIR3_MAX_RECORDS ||
+        len != start + (size_t)count * WAFEX_CIR3_RECORD_BYTES) return 0;
+    unsigned stores = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *rec = buf + start + (size_t)i * WAFEX_CIR3_RECORD_BYTES;
+        if (rec[0] == WAFEX_CIR3_OP_STORE) {
+            if (++stores > 1u) return 0;
+        } else if ((rec[0] != WAFEX_CIR3_OP_COPY && rec[0] != WAFEX_CIR3_OP_CONST) ||
+                   rec[2] < WAFEX_CIR3_GPR_COUNT) return 0;
+    }
+    return stores == 1u;
+}
+
 static int cir_write_authorize(uint64_t va, uint8_t width, uint64_t *out_pfn) {
     if (!active_call || !active_call->cpu || !active_call->tracker ||
         active_call->force_one_instruction || cir_sidecar.jit_busy ||
@@ -933,10 +971,18 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
                                const uint8_t *buf, size_t buf_len, uint32_t budget,
                                const struct WafexCirMemOpsMirror *ops,
                                struct WafexCirExecResultMirror *out) {
+    const int scope = cir_write_scope_slot(buf, buf_len);
+    if (!cir_write_simple_store(buf, buf_len)) {
+        if (scope >= 0) {
+            uint64_t *counts = &cir_write_scope_stats[1u + (unsigned)scope * 10u];
+            ++counts[0];
+            ++counts[3]; /* shape reject before any write probe */
+        }
+        return WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, ops, out);
+    }
     if (cir_write_busy || !ops || !frame || !out)
         return WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, ops, out);
     cir_write_busy = 1u;
-    const int scope = cir_write_scope_slot(buf, buf_len);
     uint64_t before[9];
     if (scope >= 0)
         for (unsigned i = 0; i < 9u; ++i) before[i] = cir_write_stats[i + 1u];
