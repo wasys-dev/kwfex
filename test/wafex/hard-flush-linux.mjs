@@ -50,17 +50,20 @@ function sample() {
   const flush = counters(ex.kwfex_abi10_flush_diag, 32);
   const backend = counters(ex.kwfex_abi10_backend_stats, 32);
   const redirect = counters(ex.kwfex_abi10_flush_nr_diag, 51);
+  const signal14 = counters(ex.kwfex_abi10_signal14_stats, 5);
+  assert.equal(signal14[0], 1);
   const signal = [];
   for (let i = 0; i < 16; i += 2) {
     if (redirect[i + 1]) signal.push([redirect[i], redirect[i + 1]]);
   }
-  return {hard, poll, evicted:flush[0], invalidated:flush[4],
+  return {hard, poll, signal14, evicted:flush[0], invalidated:flush[4],
     rebind:flush[6], installs:backend[17], jit:vm.executionStats.calls,
     redirects:flush[16], signal};
 }
 function diff(a, b) {
   const d = b.hard.map((n, i) => i ? n - a.hard[i] : n);
   const p = b.poll.map((n, i) => i ? n - a.poll[i] : n);
+  const s = b.signal14.map((n, i) => i < 2 ? n : n - a.signal14[i]);
   assert(d.every(n => n >= 0) && p.every(n => n >= 0));
   assert.equal(d[1], d[2] + d[3]);
   const sources = {hostReset:d[4], tlb:d[5], syscallReturn:d[6],
@@ -71,6 +74,8 @@ function diff(a, b) {
   for (let nr = 0; nr < 512; ++nr) if (d[17 + nr]) syscallNrs.push([nr, d[17 + nr]]);
   assert.equal(d[6], d[529] + syscallNrs.reduce((x, [, n]) => x + n, 0));
   assert.equal(p[4], p[5] + p[6]);
+  assert(s.slice(2).every(n => n >= 0));
+  assert.equal(s[2], s[3] + s[4]);
   const signalNrs = b.signal.map(([nr, n]) =>
     [nr, n - (a.signal.find(([old]) => old === nr)?.[1] ?? 0)]).filter(([, n]) => n);
   assert(signalNrs.every(([, n]) => n >= 0));
@@ -81,7 +86,8 @@ function diff(a, b) {
       hardOnChangedEpoch:p[5], hardOnSameEpoch:p[6]},
     flushAllEvictions:b.evicted-a.evicted, invalidations:b.invalidated-a.invalidated,
     pfnRebindHits:b.rebind-a.rebind, installs:b.installs-a.installs, jitCalls:b.jit-a.jit,
-    signalRedirects:b.redirects-a.redirects, signalOtherNrs:signalNrs};
+    signalRedirects:b.redirects-a.redirects, signalOtherNrs:signalNrs,
+    signal14:{enabled:s[1], attempts:s[2], validated:s[3], fallback:s[4]}};
 }
 try {
   const start = performance.now();
@@ -117,17 +123,25 @@ printf 'HARD_FLUSH_%s\n' READY`;
   await ready;
   const rows = [];
   for (let round = 0; round <= 4; ++round) {
-    stage = 'round_' + round;
-    const before = sample(), offset = serial.length;
-    const end = new RegExp('\\nHARD_FLUSH_DONE_' + round + '_(\\d+)\\n');
-    ready = waitFor(() => end.exec(serial.slice(offset)), 45000);
-    const start = performance.now();
-    vm.write('__hard_work; __hr=$?; printf \'HARD_FLUSH_DONE_%s_%s\\n\' ' + round + ' "$__hr"\n');
-    const match = await ready;
-    const elapsedMs = +(performance.now() - start).toFixed(3);
-    assert.equal(Number(match[1]), 0);
-    rows.push({round, elapsedMs, correct:true, ...diff(before, sample())});
+    for (const policy of round % 2 ? ['on', 'off'] : ['off', 'on']) {
+      stage = 'round_' + round + '_' + policy;
+      assert.equal(instance.exports.kwfex_abi10_signal14_set(policy === 'on' ? 1 : 0), 1);
+      const before = sample(), offset = serial.length;
+      assert.equal(before.signal14[1], policy === 'on' ? 1 : 0);
+      const end = new RegExp('\\nHARD_FLUSH_DONE_' + round + '_' + policy + '_(\\d+)\\n');
+      ready = waitFor(() => end.exec(serial.slice(offset)), 45000);
+      const start = performance.now();
+      vm.write('__hard_work; __hr=$?; printf \'HARD_FLUSH_DONE_%s_%s_%s\\n\' ' +
+        round + ' ' + policy + ' "$__hr"\n');
+      const match = await ready;
+      const elapsedMs = +(performance.now() - start).toFixed(3);
+      assert.equal(Number(match[1]), 0);
+      rows.push({round, policy, elapsedMs, correct:true, ...diff(before, sample())});
+    }
   }
+  assert(rows.some(r => r.policy === 'on' && r.signal14.validated > 0), 'no validated signal return');
+  assert(rows.filter(r => r.policy === 'off').every(r => r.signal14.attempts === 0));
+  assert.equal(instance.exports.kwfex_abi10_signal14_set(0), 1);
   stage = 'shutdown';
   vm.write('sync; poweroff -f\n');
   assert.equal((await waitFor(() => exit, 45000)).code, 0);

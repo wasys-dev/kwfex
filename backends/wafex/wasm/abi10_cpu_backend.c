@@ -175,6 +175,22 @@ uintptr_t kwfex_abi10_hard_poll_diag(void) {
     return (uintptr_t)hard_poll_diag;
 }
 #endif
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+__attribute__((export_name("kwfex_abi10_signal14_set")))
+uint32_t kwfex_abi10_signal14_set(uint32_t enabled) {
+    if (active_call || enabled > 1u) return 0u;
+    if (enabled) {
+        for (unsigned i = 1u; i < ABI10_CPU_LIMIT; ++i)
+            if (cpu_states[i].cpu) return 0u;
+    }
+    kwfex_mm_set_signal14_targeted(enabled);
+    return 1u;
+}
+__attribute__((export_name("kwfex_abi10_signal14_stats")))
+uintptr_t kwfex_abi10_signal14_stats(void) {
+    return (uintptr_t)kwfex_signal14_stats;
+}
+#endif
 static uint32_t initialized;
 static uint32_t backend_init_failure_stage;
 static uint32_t mode0_enabled;
@@ -255,6 +271,9 @@ static struct abi10_cpu_state *state_for(struct kw_cpu *cpu, int create) {
     if (!create) return 0;
     for (unsigned i = 0; i < ABI10_CPU_LIMIT; ++i) {
         if (cpu_states[i].cpu) continue;
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+        if (i != 0u) kwfex_mm_set_signal14_targeted(0u);
+#endif
         cpu_states[i].cpu = cpu;
         if (kwfex_abi10_register_cpu(cpu, cpu->phys_base) < 0) {
             cpu_states[i].cpu = 0;

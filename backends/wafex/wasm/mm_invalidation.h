@@ -6,6 +6,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+// Experimental single-CPU signal return policy. Stats: schema, enabled,
+// attempts, validated returns, conservative fallbacks.
+extern uint64_t kwfex_signal14_stats[5];
+void kwfex_mm_set_signal14_targeted(uint32_t enabled);
+#endif
 
 // Single-vCPU conservative Linux mapping-change and code-page invalidation
 // tracker for the ExternalMM backend.

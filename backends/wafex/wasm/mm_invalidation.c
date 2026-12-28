@@ -12,6 +12,12 @@ static void kwfex_hd_syscall(uint32_t valid, uint64_t nr) {
 #else
 #define HD_INC(i) ((void)0)
 #endif
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+uint64_t kwfex_signal14_stats[5] = {1u};
+void kwfex_mm_set_signal14_targeted(uint32_t enabled) {
+    kwfex_signal14_stats[1] = enabled != 0u;
+}
+#endif
 
 static void kwfex_mm_zero_bytes(void *ptr, uint32_t len) {
     uint8_t *p = (uint8_t *)ptr;
@@ -1181,6 +1187,61 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
 
     // Strict 13:40 Patrol redirect/context-switch guard (ZERO thread-ID guessing!):
     if (current_rip != sc->return_rip || current_rsp != sc->saved_rsp) {
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+        // rt_sigprocmask can write only its old mask in addition to the
+        // incoming signal frame. Validate and invalidate both, as for wait4.
+        // Any uncertain mapping, shared mm, overflow, or invalid size retains
+        // the original hard flush below.
+        if (kwfex_signal14_stats[1] && sc->nr == 14ULL) {
+            ++kwfex_signal14_stats[2];
+            int eligible = !t->pgd_multithreaded && !t->mt_pgd_overflowed &&
+                !kwfex_mt_pgd_contains(t, t->active_pgd) &&
+                !t->pgd_has_unsafe_pending_write && !t->unsafe_pgd_count &&
+                !t->unsafe_pgd_overflowed && !t->mt_pending_write_pfn_count &&
+                !t->mt_pending_write_overflowed && !t->mt_unmapped_va_count &&
+                !t->exec_pfn_overflowed && !t->active_write_overflowed &&
+                !t->data_cache_flush_pending && !entry_saw_exec &&
+                (!sc->arg2 || (sc->arg3 != 0ULL && sc->arg3 <= 128ULL));
+            if (eligible) {
+                if (sc->arg2 && kwfex_check_user_write_range(
+                        t, sc->arg2, sc->arg3, va_to_pfn, opaque)) {
+                    ++kwfex_signal14_stats[4];
+                    kwfex_record_signal_redirect_nr(t, sc->nr);
+                    return 1;
+                }
+                if (kwfex_validate_sigframe_stack_span(
+                        t, current_rsp, sc->nr, va_to_pfn, opaque)) {
+                    ++kwfex_signal14_stats[4];
+                    return 1;
+                }
+                if (sc->arg2) {
+                    uint64_t p0 = sc->arg2 & KWFEX_MM_PAGE_MASK;
+                    uint64_t p1 = (sc->arg2 + sc->arg3 - 1ULL) & KWFEX_MM_PAGE_MASK;
+                    for (uint64_t va = p0; ; va += KWFEX_MM_PAGE_SIZE) {
+                        int valid = 0;
+                        uint64_t pfn = va_to_pfn(opaque, va, &valid);
+                        if (!valid || !pfn) {
+                            ++kwfex_signal14_stats[4];
+                            kwfex_record_signal_redirect_nr(t, sc->nr);
+                            kwfex_mm_on_syscall_return(t, 1);
+                            return 1;
+                        }
+                        uint64_t pa = pfn << 12;
+                        ++t->count_kernel_write;
+                        kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_RANGE);
+                        kwfex_emit(t, KWFEX_INV_KERNEL_WRITE,
+                                   pa, pa + KWFEX_MM_PAGE_SIZE, pfn);
+                        if (va == p1) break;
+                    }
+                }
+                kwfex_mm_on_syscall_return(t, 0);
+                ++t->count_syscall_filtered;
+                ++kwfex_signal14_stats[3];
+                return 0;
+            }
+            ++kwfex_signal14_stats[4];
+        }
+#endif
         // C1 W97: single-threaded wait4(61) redirected by SIGCHLD writes only
         // bounded wstatus (4 B), rusage (144 B), and the incoming sigframe stack.
         // Validate ALL three and emit targeted per-PFN kWrite(pfn) preserving

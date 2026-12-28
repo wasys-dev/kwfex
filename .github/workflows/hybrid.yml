@@ -37,6 +37,7 @@ jobs:
       JOBS: '3'
       BINARYEN_CORES: '2'
       KWFEX_HARD_FLUSH_DIAG: ${{ github.event_name == 'workflow_dispatch' && inputs.hard_flush_linux && github.ref == 'refs/heads/codex/cir-hardflush-reasons' && '1' || '0' }}
+      KWFEX_SIGNAL14_TARGETED: ${{ github.event_name == 'workflow_dispatch' && inputs.hard_flush_linux && github.ref == 'refs/heads/codex/cir-hardflush-reasons' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,7 +101,7 @@ jobs:
         if: env.KWFEX_HARD_FLUSH_DIAG == '1'
         run: |
           set -euo pipefail
-          cc -std=gnu11 -O1 -Wall -Wextra -Werror -DKWFEX_HARD_FLUSH_DIAG=1 \
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -DKWFEX_HARD_FLUSH_DIAG=1 -DKWFEX_SIGNAL14_TARGETED=1 \
             -Ibackends/wafex/wasm -Iinclude test/wafex/test-hard-flush-diag.c \
             backends/wafex/wasm/mm_invalidation.c -o "$RUNNER_TEMP/hard-flush-test"
           "$RUNNER_TEMP/hard-flush-test"
