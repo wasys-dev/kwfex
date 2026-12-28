@@ -281,6 +281,9 @@ if [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]; then
   [[ $WAFEX_PACKAGE == wafex-ci-external ]]
   common+=(-DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1
     -I"$WAFEX_CPU/cir-linux/Dispatcher" -I"$WAFEX_CPU/cir-linux/Runtime")
+  if [[ ${KWFEX_CIR_REASON_DIAGNOSTICS:-0} == 1 ]]; then
+    common+=(-DKWFEX_CIR_REASON_DIAGNOSTICS=1)
+  fi
   members+=("$WAFEX_CPU/cir-linux/cold.o")
   stack_audit_objects+=("$WAFEX_CPU/cir-linux/cold.o")
 fi
@@ -466,6 +469,7 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_abi10_phase_checkpoint
   --export-if-defined=kwfex_abi10_mm_event_counts
   --export-if-defined=kwfex_abi10_inv_reason_counts
+  --export-if-defined=kwfex_abi10_cir_reason_stats
   --export-if-defined=kwfex_abi10_cir_preexec_auth_reject_stats
   --export-if-defined=kwfex_abi10_cir_rebind_set_enabled
   --export-if-defined=kwfex_abi10_cir_rebind_stats

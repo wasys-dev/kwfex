@@ -22,6 +22,7 @@ jobs:
       UNKERNEL: ${{ github.workspace }}/upstream
       JOBS: '3'
       KWFEX_CIR_TRIAL: '1'
+      KWFEX_CIR_REASON_DIAGNOSTICS: ${{ github.ref == 'refs/heads/codex/cir-reason-diagnostics' && '1' || '0' }}
       KWFEX_COMPARE_UPSTREAM: '1'
       BINARYEN_CORES: '2'
     steps:
@@ -85,6 +86,16 @@ jobs:
         run: bash scripts/hybrid/prepare-linux.sh
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
+      - name: Check experimental CIR reason exports
+        if: github.ref == 'refs/heads/codex/cir-reason-diagnostics'
+        run: |
+          node --input-type=module - <<'JS'
+          import {readFileSync} from 'node:fs';
+          const m = new WebAssembly.Module(readFileSync(process.env.RUNNER_TEMP + '/result/kernel32.wasm'));
+          const names = new Set(WebAssembly.Module.exports(m).map(e => e.name));
+          for (const name of ['kwfex_abi10_cir_reason_stats', 'kwfex_abi10_cir_preexec_auth_reject_stats'])
+            if (!names.has(name)) throw Error('Missing ' + name);
+          JS
       - uses: actions/upload-artifact@v4
         with:
           name: experimental-linux-cir-${{ github.sha }}

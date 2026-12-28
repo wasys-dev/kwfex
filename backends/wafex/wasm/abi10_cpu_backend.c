@@ -221,6 +221,33 @@ static uint64_t cir_direct_link_epoch = 1ULL;
 static uint64_t cir_previous_pc;
 static unsigned cir_previous_staged;
 static uint64_t cir_sidecar_diag[32];
+#if defined(KWFEX_CIR_REASON_DIAGNOSTICS) && KWFEX_CIR_REASON_DIAGNOSTICS
+/* Experimental, single-vCPU diagnostic state. Never consulted by dispatch. */
+static uint64_t cir_reason_diag[72];
+static uint64_t cir_exec_status[64];
+static uint64_t cir_exec_retry, cir_exec_fatal, cir_exec_anomaly;
+static int cir_reason_execute(uint8_t *frame, size_t frame_size,
+                              const uint8_t *buf, size_t buf_len, uint32_t budget,
+                              const struct WafexCirMemOpsMirror *ops,
+                              struct WafexCirExecResultMirror *out) {
+    const int ok = WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, ops, out);
+    if (out->status < 64u) ++cir_exec_status[out->status];
+    else ++cir_exec_anomaly;
+    /* The pinned sidecar accepts OK with a positive count <= run budget.
+     * A count beyond the passed step budget makes residual attribution invalid. */
+    if (ok && out->status == WAFEX_CIR_SIDECAR_STATUS_OK &&
+        out->completed_insns > budget) {
+        ++cir_exec_anomaly;
+    } else if (!(ok && out->status == WAFEX_CIR_SIDECAR_STATUS_OK &&
+                 out->completed_insns > 0u)) {
+        if (out->status == WAFEX_CIR_SIDECAR_STATUS_ROLLBACK_FAILED || out->committed_store)
+            ++cir_exec_fatal;
+        else
+            ++cir_exec_retry;
+    }
+    return ok;
+}
+#endif
 static uint64_t cir_range_diag[6];
 static uint64_t cir_range_start;
 static uint64_t cir_range_end;
@@ -1417,6 +1444,9 @@ static int initialize_mode0_cache(void) {
         cir_auth.sync_and_get_epoch = abi10_cir_sync_and_get_epoch;
         cir_auth.authorize_exec_block = abi10_cir_authorize_exec_block;
         cir_auth.mem_ops.read = cir_read_user;
+#if defined(KWFEX_CIR_REASON_DIAGNOSTICS) && KWFEX_CIR_REASON_DIAGNOSTICS
+        cir_auth.exec_fn = cir_reason_execute;
+#endif
         cir_auth.get_coarse_code_gen = abi10_cir_get_coarse_code_gen;
         cir_auth.strict_rebind_allowed = abi10_cir_strict_rebind_allowed;
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
@@ -2157,6 +2187,29 @@ uintptr_t kwfex_abi10_cir_exec_stats(void) {
     cir_sidecar_diag[19] = (uint64_t)cir_sidecar.hash_used;
     return (uintptr_t)cir_sidecar_diag;
 }
+
+#if defined(KWFEX_CIR_REASON_DIAGNOSTICS) && KWFEX_CIR_REASON_DIAGNOSTICS
+/* Schema: [version, valid, budget precheck, promotions, executor retries,
+ * executor fatal, anomalies, reserved, status[64]]. The pinned dispatch
+ * increments fallback_jit only for promotion, budget precheck and executor
+ * retry. Reject the derived budget count if that invariant cannot hold. */
+__attribute__((export_name("kwfex_abi10_cir_reason_stats")))
+uintptr_t kwfex_abi10_cir_reason_stats(void) {
+    const uint64_t total = cir_sidecar.stats.fallback_jit;
+    const uint64_t promotions = cir_sidecar.stats.promote_requests;
+    const int valid = !cir_exec_anomaly && total >= promotions &&
+                      total - promotions >= cir_exec_retry;
+    cir_reason_diag[0] = 1u;
+    cir_reason_diag[1] = valid ? 1u : 0u;
+    cir_reason_diag[2] = valid ? total - promotions - cir_exec_retry : 0u;
+    cir_reason_diag[3] = promotions;
+    cir_reason_diag[4] = cir_exec_retry;
+    cir_reason_diag[5] = cir_exec_fatal;
+    cir_reason_diag[6] = cir_exec_anomaly;
+    for (unsigned i = 0; i < 64u; ++i) cir_reason_diag[8u + i] = cir_exec_status[i];
+    return (uintptr_t)cir_reason_diag;
+}
+#endif
 
 /* Expose the appended fixed-size reason-count array independently; existing
  * exec-stats offsets and length remain unchanged. Index 0 is reserved NONE. */
