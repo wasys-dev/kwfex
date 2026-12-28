@@ -103,6 +103,21 @@ enum kwfex_inv_reason {
     KWFEX_INV_REASON_COUNT             = 9,
 };
 
+// Adapter-side diagnostic classes for failed cross-ASID cache reuse. The
+// coarse-generation bucket counts Wafex entries evicted when the global code
+// generation changes; the remaining buckets count failed snapshot lookup
+// callbacks observed by kwfex. They do not alter cache policy.
+enum kwfex_cache_rebind_reject_reason {
+    KWFEX_CACHE_REBIND_REJECT_COARSE_GENERATION = 0,
+    KWFEX_CACHE_REBIND_REJECT_PFN_UNAVAILABLE   = 1,
+    KWFEX_CACHE_REBIND_REJECT_WRITE_OR_PERM     = 2,
+    KWFEX_CACHE_REBIND_REJECT_OTHER             = 3,
+    KWFEX_CACHE_REBIND_REJECT_COUNT             = 4,
+};
+uint32_t kwfex_mm_classify_rebind_reject(uint32_t coarse_generation_mismatch,
+                                         uint32_t pfn_present,
+                                         uint32_t writable_or_permission);
+
 #if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
 // Experimental counters, cumulative for the kernel instance. Source buckets
 // partition hard events; range failures and syscall numbers are subcounts.

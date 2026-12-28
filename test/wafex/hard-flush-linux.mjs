@@ -53,6 +53,7 @@ function sample() {
   assert.equal(hard[0], 3);
   assert.equal(poll[0], 1);
   const flush = counters(ex.kwfex_abi10_flush_diag, 32);
+  const rebindRejects = counters(ex.kwfex_abi10_rebind_reject_diag, 4);
   const backend = counters(ex.kwfex_abi10_backend_stats, 32);
   const redirect = counters(ex.kwfex_abi10_flush_nr_diag, 51);
   const signal14 = counters(ex.kwfex_abi10_signal14_stats, 5);
@@ -62,7 +63,9 @@ function sample() {
   for (let i = 0; i < 16; i += 2) {
     if (redirect[i + 1]) signal.push([redirect[i], redirect[i + 1]]);
   }
-  return {hard, poll, signal14, reasons, evicted:flush[0], invalidated:flush[4],
+  return {hard, poll, signal14, reasons, rebindRejects,
+    rebindHashMismatches:flush[30], rebindPermModeRejects:flush[31],
+    evicted:flush[0], invalidated:flush[4],
     rebind:flush[6], installs:backend[17], jit:vm.executionStats.calls,
     redirects:flush[16], signal};
 }
@@ -79,8 +82,10 @@ function diff(a, b) {
   const p = b.poll.map((n, i) => i ? n - a.poll[i] : n);
   const s = b.signal14.map((n, i) => i < 2 ? n : n - a.signal14[i]);
   const r = b.reasons.map((n, i) => n - a.reasons[i]);
+  const rr = b.rebindRejects.map((n, i) => n - a.rebindRejects[i]);
   assert(d.every(n => n >= 0) && p.every(n => n >= 0));
   assert(r.every(n => n >= 0));
+  assert(rr.every(n => n >= 0));
   assert.equal(d[1], d[2] + d[3]);
   const sources = {hostReset:d[4], tlb:d[5], syscallReturn:d[6],
     syscallEntry:d[7], rebindFallback:d[8]};
@@ -108,6 +113,10 @@ function diff(a, b) {
     poll:{slow:p[1], coarseChanges:p[2], overflow:p[3], hardReturned:p[4],
       hardOnChangedEpoch:p[5], hardOnSameEpoch:p[6]},
     flushAllEvictions:b.evicted-a.evicted, invalidations:b.invalidated-a.invalidated,
+    rebindRejectReasons:{coarseGenerationEvictedEntries:rr[0],
+      pfnUnavailable:rr[1], writableOrPermission:rr[2], otherLookupMisses:rr[3]},
+    wafexRebindHashMismatches:b.rebindHashMismatches-a.rebindHashMismatches,
+    wafexRebindPermModeRejects:b.rebindPermModeRejects-a.rebindPermModeRejects,
     pfnRebindHits:b.rebind-a.rebind, installs:b.installs-a.installs, jitCalls:b.jit-a.jit,
     signalRedirects:b.redirects-a.redirects, signalOtherNrs:signalNrs,
     signal14:{enabled:s[1], attempts:s[2], validated:s[3], fallback:s[4]},
@@ -299,6 +308,11 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
   forkExecTrace.execHardFallback = forkExecDelta.invalidationReasons.execHardFallback;
   forkExecTrace.pollCoarseChanges = forkExecDelta.poll.coarseChanges;
   forkExecTrace.pfnRebindHits = forkExecDelta.pfnRebindHits;
+  forkExecTrace.rebindRejectReasons = forkExecDelta.rebindRejectReasons;
+  forkExecTrace.wafexRebindHashMismatches =
+    forkExecDelta.wafexRebindHashMismatches;
+  forkExecTrace.wafexRebindPermModeRejects =
+    forkExecDelta.wafexRebindPermModeRejects;
   console.log(JSON.stringify({stage:'fork_exec_trace', forkExecTrace}));
   assert.equal(Number(probeMatch[1]), 0, 'BusyBox must be ET_DYN and fork/exec must succeed');
   assert(forkEntries.length > 0, 'no separate-mm fork syscall observed');

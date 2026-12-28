@@ -91,6 +91,22 @@ static uint64_t hard_ioctl_request_count(uint64_t request) {
     return 0;
 }
 
+static void test_rebind_reject_reason_accounting(void) {
+    uint64_t counts[KWFEX_CACHE_REBIND_REJECT_COUNT] = {0};
+    ++counts[kwfex_mm_classify_rebind_reject(1, 1, 0)];
+    ++counts[kwfex_mm_classify_rebind_reject(0, 0, 0)];
+    ++counts[kwfex_mm_classify_rebind_reject(0, 1, 1)];
+    ++counts[kwfex_mm_classify_rebind_reject(0, 1, 0)];
+    // Generation mismatch has first precedence; PFN absence and permission/
+    // writability then partition failed adapter observations.
+    assert(counts[KWFEX_CACHE_REBIND_REJECT_COARSE_GENERATION] == 1);
+    assert(counts[KWFEX_CACHE_REBIND_REJECT_PFN_UNAVAILABLE] == 1);
+    assert(counts[KWFEX_CACHE_REBIND_REJECT_WRITE_OR_PERM] == 1);
+    assert(counts[KWFEX_CACHE_REBIND_REJECT_OTHER] == 1);
+    assert(kwfex_mm_classify_rebind_reject(1, 0, 1) ==
+           KWFEX_CACHE_REBIND_REJECT_COARSE_GENERATION);
+}
+
 static void test_tty_ioctl_numbers_without_fd_proof_stay_hard(void) {
     // The pinned Linux TTY handlers define TCSETS/TCSETSW/TCSETSF as input-only
     // and TIOCGPGRP as a pid_t output. vfs_ioctl dispatches by the open file's
@@ -334,6 +350,7 @@ int main(void) {
     assert(kwfex_mm_hard_diag[KWFEX_HD_SYSCALL_NRS + 14] == 1);
     assert(kwfex_mm_hard_diag[KWFEX_HD_RANGE_FAILURES + 4] == 1);
     test_unknown_ioctl_fallback();
+    test_rebind_reject_reason_accounting();
     test_tty_ioctl_numbers_without_fd_proof_stay_hard();
     test_audited_ioctl_exact_pfns();
     test_exec_stays_hard_and_is_attributed();

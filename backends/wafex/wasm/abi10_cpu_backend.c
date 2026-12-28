@@ -119,6 +119,8 @@ struct abi10_cpu_state {
     struct kwfex_abi10_cursor cache_cursor;
 #if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
     uint64_t diag_last_coarse;
+    uint32_t diag_rebind_lookup_active;
+    uint32_t diag_rebind_describe_reason;
 #endif
 };
 
@@ -155,6 +157,7 @@ static uint64_t adapter_diagnostics[10];
 static uint64_t phase_stats[9];
 static uint64_t exit_reason_stats[10];
 static uint64_t flush_diag_stats[32];
+static uint64_t rebind_reject_diag[KWFEX_CACHE_REBIND_REJECT_COUNT];
 static uint64_t signal_redirect_diag[5];
 static uint64_t flush_nr_diag[51];
 static uint64_t mode0_poll_calls;
@@ -201,6 +204,12 @@ static uint64_t physical_invalidator_calls;
 static uint64_t physical_invalidated_blocks;
 static uint32_t phase_first_eviction_owner;
 static struct WafexExternalCodeCacheAdapter wafex_adapter;
+
+static int mode0_lookup_block_with_snapshot(
+    void *opaque, uint64_t guest_pc, const unsigned char *snapshot,
+    unsigned snapshot_length, unsigned limit, uint64_t *out_handle,
+    uint64_t *out_table_slot, WafexSnapshotBlock *out_fn,
+    unsigned *out_count, unsigned *out_writable);
 static struct WafexPersistentDispatchHooks persistent_hooks;
 static struct WafexPersistentDispatchStats persistent_stats;
 #ifdef WAFEX_SNAPSHOT_DISPATCH_TAIL_CACHE_SIZE
@@ -227,8 +236,7 @@ static struct WafexSnapshotDispatchHooks snapshot_hooks = {
 static const struct WafexSnapshotDispatchHooks snapshot_hooks = {
 #endif
     .hooks_size = sizeof(snapshot_hooks),
-    .lookup_block_with_snapshot =
-        WafexExternalCodeCacheAdapterLookupBlockWithSnapshotHook,
+    .lookup_block_with_snapshot = mode0_lookup_block_with_snapshot,
     .pfn_rebind_hits = &pfn_rebind_hits,
 #ifdef WAFEX_SNAPSHOT_DISPATCH_TAIL_CACHE_SIZE
     .tail_cache = &tail_cache,
@@ -544,6 +552,16 @@ uintptr_t kwfex_abi10_flush_diag(void) {
     flush_diag_stats[31] = 0;
 #endif
     return (uintptr_t)flush_diag_stats;
+}
+
+// [0] entries evicted on a coarse-generation mismatch; [1] failed snapshot
+// lookups with no current executable PFN; [2] writable/permission rejects;
+// [3] other failed snapshot lookups. Wafex owns cache policy and exposes no
+// direct generation-rebind-miss counter, so generation is counted at the
+// exact global-flush boundary and kept in entry units.
+__attribute__((export_name("kwfex_abi10_rebind_reject_diag")))
+uintptr_t kwfex_abi10_rebind_reject_diag(void) {
+    return (uintptr_t)rebind_reject_diag;
 }
 
 // Per-syscall redirect histogram (C1 W97): [wait4, rt_sigsuspend, pause, futex, other].
@@ -884,7 +902,14 @@ static int mode0_describe_block(
     struct WafexExternalCodeCacheBlockMetadata *metadata) {
     (void)user_data;
     if (!active_call || !metadata || !source_length ||
-        source_length - 1u > UINT64_MAX - pc) return 0;
+        source_length - 1u > UINT64_MAX - pc) {
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+        if (active_call && active_call->state->diag_rebind_lookup_active)
+            active_call->state->diag_rebind_describe_reason =
+                KWFEX_CACHE_REBIND_REJECT_OTHER;
+#endif
+        return 0;
+    }
     struct abi10_call *call = active_call;
     struct kwfex_memory_epoch epoch = kwfex_mm_epoch(call->tracker);
     uint64_t last = pc + source_length - 1u;
@@ -917,7 +942,22 @@ static int mode0_describe_block(
 #endif
         uint64_t pte = leaf_pte(call->cpu, page_va);
         const uint64_t required = PTE_VALID | PTE_USER | PTE_ACCESSED | PTE_EXEC;
-        if ((pte & required) != required) return 0;
+        if ((pte & PTE_VALID) == 0u || (pte_pa(pte) >> 12) == 0u) {
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+            if (call->state->diag_rebind_lookup_active)
+                call->state->diag_rebind_describe_reason =
+                    KWFEX_CACHE_REBIND_REJECT_PFN_UNAVAILABLE;
+#endif
+            return 0;
+        }
+        if ((pte & required) != required) {
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+            if (call->state->diag_rebind_lookup_active)
+                call->state->diag_rebind_describe_reason =
+                    KWFEX_CACHE_REBIND_REJECT_WRITE_OR_PERM;
+#endif
+            return 0;
+        }
         uint64_t pfn = pte_pa(pte) >> 12;
         struct WafexExtCachePage *page = &metadata->pages[i];
         page->guest_page_base = page_va;
@@ -930,7 +970,55 @@ static int mode0_describe_block(
     }
     metadata->need_data_cache_flush =
         call->tracker->data_cache_flush_pending != 0;
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    if (call->state->diag_rebind_lookup_active && metadata->effective_writable)
+        call->state->diag_rebind_describe_reason =
+            KWFEX_CACHE_REBIND_REJECT_WRITE_OR_PERM;
+#endif
     return 1;
+}
+
+static int mode0_lookup_block_with_snapshot(
+    void *opaque, uint64_t guest_pc, const unsigned char *snapshot,
+    unsigned snapshot_length, unsigned limit, uint64_t *out_handle,
+    uint64_t *out_table_slot, WafexSnapshotBlock *out_fn,
+    unsigned *out_count, unsigned *out_writable) {
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    struct abi10_cpu_state *state = active_call ? active_call->state : 0;
+    uint64_t perm_rejects_before = 0;
+    if (state) {
+        state->diag_rebind_lookup_active = 1u;
+        state->diag_rebind_describe_reason = KWFEX_CACHE_REBIND_REJECT_OTHER;
+    }
+#ifdef KWFEX_EXT_CACHE_HAS_C1W88_TELEMETRY
+    perm_rejects_before = wafex_cache.stats.rebind_perm_or_mode_rejects;
+#endif
+#endif
+    int result = WafexExternalCodeCacheAdapterLookupBlockWithSnapshotHook(
+        opaque, guest_pc, snapshot, snapshot_length, limit, out_handle,
+        out_table_slot, out_fn, out_count, out_writable);
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    if (state) {
+        state->diag_rebind_lookup_active = 0u;
+        if (result == 0) {
+            uint32_t pfn_present =
+                state->diag_rebind_describe_reason !=
+                KWFEX_CACHE_REBIND_REJECT_PFN_UNAVAILABLE;
+            uint32_t write_or_perm =
+                state->diag_rebind_describe_reason ==
+                KWFEX_CACHE_REBIND_REJECT_WRITE_OR_PERM;
+#ifdef KWFEX_EXT_CACHE_HAS_C1W88_TELEMETRY
+            if (wafex_cache.stats.rebind_perm_or_mode_rejects >
+                perm_rejects_before)
+                write_or_perm = 1u;
+#endif
+            uint32_t reason = kwfex_mm_classify_rebind_reject(
+                0u, pfn_present, write_or_perm);
+            ++rebind_reject_diag[reason];
+        }
+    }
+#endif
+    return result;
 }
 
 __attribute__((noinline))
@@ -1149,8 +1237,26 @@ static void mode0_bump_tail_epoch(void *user_data) {
 static int mode0_sync_invalidation(void *opaque, uint64_t *out_epoch,
                                    uint32_t *out_flags) {
     uint64_t before = wafex_cache.stats.invalidations;
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    uint32_t had_epoch = wafex_cache.have_epoch;
+    uint64_t old_code_gen = wafex_cache.last_code_gen;
+    uint64_t old_flush_all_evictions = wafex_cache.stats.flush_all_evictions;
+#endif
     int status = WafexExternalCodeCacheAdapterSyncInvalidation(
         opaque, out_epoch, out_flags);
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    // Wafex's sync path flushes every retained cache entry before applying
+    // events when the coarse generation changed. Count those evicted entries
+    // separately from snapshot lookup misses; the adapter cannot see a
+    // per-entry rebind attempt after this conservative global invalidation.
+    if (had_epoch && wafex_cache.have_epoch &&
+        wafex_cache.last_code_gen != old_code_gen &&
+        wafex_cache.stats.flush_all_evictions >= old_flush_all_evictions) {
+        uint32_t reason = kwfex_mm_classify_rebind_reject(1u, 1u, 0u);
+        rebind_reject_diag[reason] +=
+            wafex_cache.stats.flush_all_evictions - old_flush_all_evictions;
+    }
+#endif
     if (wafex_cache.stats.invalidations > before &&
         !phase_first_eviction_owner)
         phase_first_eviction_owner = 2u;

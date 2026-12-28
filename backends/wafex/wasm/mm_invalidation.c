@@ -86,6 +86,18 @@ void kwfex_mm_set_signal14_targeted(uint32_t enabled) {
 }
 #endif
 
+uint32_t kwfex_mm_classify_rebind_reject(uint32_t coarse_generation_mismatch,
+                                         uint32_t pfn_present,
+                                         uint32_t writable_or_permission) {
+    if (coarse_generation_mismatch)
+        return KWFEX_CACHE_REBIND_REJECT_COARSE_GENERATION;
+    if (!pfn_present)
+        return KWFEX_CACHE_REBIND_REJECT_PFN_UNAVAILABLE;
+    if (writable_or_permission)
+        return KWFEX_CACHE_REBIND_REJECT_WRITE_OR_PERM;
+    return KWFEX_CACHE_REBIND_REJECT_OTHER;
+}
+
 static void kwfex_mm_zero_bytes(void *ptr, uint32_t len) {
     uint8_t *p = (uint8_t *)ptr;
     for (uint32_t i = 0; i < len; ++i) p[i] = 0;
