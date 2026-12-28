@@ -129,7 +129,7 @@ static void test_unhandled_and_unmapped_provenance(void) {
     };
     kwfex_mm_init(&tracker);
     kwfex_mm_on_set_pgd(&tracker, 0x29000ULL);
-    assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 0, 0x4000, 0x8000,
+    assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 64, 0x4000, 0x8000,
                                           unmapped, 0) == 1);
     provenance = last_kwrite_provenance();
     assert(provenance->syscall_nr == 318ULL &&
