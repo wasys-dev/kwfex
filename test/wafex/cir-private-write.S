@@ -37,15 +37,14 @@ setup:
 2:  movq $0, (%r13)             // fault in / dirty every target page
     mov $1, %esi
 3:  mov %r13, %rdi
+    lea 6f(%rip), %r14          // no CALL: avoid unrelated stack stores
     cmp $'p', %r15d
     je 4f
     cmp $'s', %r15d
     je 5f
-    call cross_store
-    jmp 6f
-4:  call private_store
-    jmp 6f
-5:  call shared_store
+    jmp cross_store
+4:  jmp private_store
+5:  jmp shared_store
 6:  inc %esi
     cmp $17, %esi
     jne 3b
@@ -87,15 +86,15 @@ exit:
 .p2align 5
 private_store:
     mov %rsi, (%rdi)
-    ret
+    jmp *%r14
 .p2align 5
 shared_store:
     mov %rsi, (%rdi)
-    ret
+    jmp *%r14
 .p2align 5
 cross_store:
     mov %rsi, (%rdi)
-    ret
+    jmp *%r14
 .section .rodata
 private_msg: .ascii "CIR_PRIVATE_FIXTURE_P_OK\n"
 .set private_len, .-private_msg
