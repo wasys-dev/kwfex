@@ -159,6 +159,28 @@ static uint64_t mode0_poll_overflows;
 static uint64_t mode0_poll_max_batch;
 static uint64_t mode0_poll_events_total;
 static uint64_t mode0_poll_by_kind[9];
+#if defined(KWFEX_COALESCE_AS_SWITCH) && KWFEX_COALESCE_AS_SWITCH
+// Experimental adapter for the pinned Wafex sync contract. Off until explicitly
+// selected at an idle host boundary; the normal build has no control exports.
+static uint32_t coalesce_as_switch_enabled;
+static uint64_t coalesced_as_switches;
+static uint64_t coalesced_as_batches;
+__attribute__((export_name("kwfex_abi10_as_coalesce_set")))
+uint32_t kwfex_abi10_as_coalesce_set(uint32_t enabled) {
+    if (active_call || enabled > 1u) return 0u;
+    coalesce_as_switch_enabled = enabled;
+    return 1u;
+}
+__attribute__((export_name("kwfex_abi10_as_coalesce_stats")))
+uintptr_t kwfex_abi10_as_coalesce_stats(void) {
+    static uint64_t stats[4];
+    stats[0] = 1u;
+    stats[1] = coalesce_as_switch_enabled;
+    stats[2] = coalesced_as_switches;
+    stats[3] = coalesced_as_batches;
+    return (uintptr_t)stats;
+}
+#endif
 static uint32_t initialized;
 static uint32_t backend_init_failure_stage;
 static uint32_t mode0_enabled;
@@ -909,6 +931,27 @@ static int mode0_poll_invalidation_slow(
         ? max_events : KWFEX_INV_RING_CAP;
     uint32_t total = 0;
     int overflowed = 0;
+#if defined(KWFEX_COALESCE_AS_SWITCH) && KWFEX_COALESCE_AS_SWITCH
+    // WafexExtCacheSyncInvalidation first calls switch_address_space when
+    // the returned AS differs from its published last_as_id. That operation
+    // unbinds all entries and clears direct links before applying events.
+    // Explicit AS_SWITCH events in this same poll would repeat that work.
+    // Keep all events if the consumer has no epoch or will take a full flush.
+    int implicit_switch = coalesce_as_switch_enabled && state == &cpu_states[0] &&
+        wafex_cache.have_epoch && wafex_cache.last_as_id != tracker->active_as_id &&
+        wafex_cache.last_code_gen == tracker->coarse_code_gen;
+    // The cache is shared but each CPU has its own tracker. Only use the
+    // single-consumer proof while exactly one CPU is registered.
+    if (implicit_switch) {
+        for (unsigned i = 1u; i < ABI10_CPU_LIMIT; ++i) {
+            if (cpu_states[i].cpu) {
+                implicit_switch = 0;
+                break;
+            }
+        }
+    }
+    uint32_t removed = 0u;
+#endif
     struct kwfex_inv_cursor native = {
         state->cache_cursor.last_seq,
         state->cache_cursor.last_as_id,
@@ -922,7 +965,14 @@ static int mode0_poll_invalidation_slow(
             tracker, &native, batch_events, batch, &batch_overflowed);
         for (uint32_t i = 0; i < count; ++i) {
             const struct kwfex_inv_event *source = &batch_events[i];
-            struct WafexExtCacheInvEvent *dest = &out_events[total + i];
+            if (source->kind < 9u) ++mode0_poll_by_kind[source->kind];
+#if defined(KWFEX_COALESCE_AS_SWITCH) && KWFEX_COALESCE_AS_SWITCH
+            if (implicit_switch && source->kind == KWFEX_INV_AS_SWITCH) {
+                ++removed;
+                continue;
+            }
+#endif
+            struct WafexExtCacheInvEvent *dest = &out_events[total++];
             dest->seq = source->seq;
             dest->as_id = source->as_id;
             dest->pgd = source->pgd;
@@ -931,9 +981,7 @@ static int mode0_poll_invalidation_slow(
             dest->phys_pfn = source->phys_pfn;
             dest->kind = source->kind;
             dest->_pad = 0;
-            if (source->kind < 9u) ++mode0_poll_by_kind[source->kind];
         }
-        total += count;
         if (batch_overflowed) overflowed = 1;
         if (batch_overflowed || count == 0 || count < batch) break;
     }
@@ -953,6 +1001,14 @@ static int mode0_poll_invalidation_slow(
         overflowed = 1;
         kwfex_mm_cursor_sync(tracker, &native);
         total = 0;
+    }
+#endif
+#if defined(KWFEX_COALESCE_AS_SWITCH) && KWFEX_COALESCE_AS_SWITCH
+    // A failed drain still causes the consumer to flush everything. Count
+    // only successful coalescing, not work superseded by a full flush.
+    if (!overflowed && removed != 0u) {
+        coalesced_as_switches += removed;
+        ++coalesced_as_batches;
     }
 #endif
     state->cache_cursor.last_seq = native.last_seq;
