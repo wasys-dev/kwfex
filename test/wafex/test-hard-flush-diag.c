@@ -455,6 +455,35 @@ static void test_direct_kernel_code_write_targets_exact_pfn(void) {
     assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 0u);
 }
 
+static void test_iter_bvec_write_targets_exact_pfn(void) {
+    struct kwfex_inv_cursor cursor;
+    struct kwfex_inv_event events[4];
+    int overflow;
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x5900ULL);
+    assert(kwfex_mm_record_exec(&tracker, 0x403000ULL, 0xb31ULL, 0,
+                                NULL) == 0);
+    assert(kwfex_mm_record_exec(&tracker, 0x404000ULL, 0xb32ULL, 0,
+                                NULL) == 0);
+    kwfex_mm_cursor_sync(&tracker, &cursor);
+    uint64_t coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+
+    // ITER_BVEC reaches direct memcpy/memset callbacks. Their post-store
+    // notification must name only the destination PFN, preserving aliases
+    // of every neighboring executable PFN.
+    kwfex_mm_on_kernel_write_range(&tracker, 0xb31ULL, 0xb32ULL);
+    uint32_t n = kwfex_mm_drain_events_preserve_as(
+        &tracker, &cursor, events, 4, &overflow);
+    assert(!overflow && n == 1u);
+    assert(events[0].kind == KWFEX_INV_KERNEL_WRITE &&
+           events[0].phys_pfn == 0xb31ULL &&
+           events[0].va_start == 0xb31000ULL &&
+           events[0].va_end == 0xb32000ULL);
+    assert(kwfex_mm_epoch(&tracker).coarse_code_gen == coarse);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_RANGE] == 1u);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 0u);
+}
+
 static void test_exec_stays_hard_and_is_attributed(void) {
     const uint64_t exec_syscalls[] = {59ULL, 322ULL};
     for (unsigned i = 0; i < sizeof(exec_syscalls) / sizeof(exec_syscalls[0]); ++i) {
@@ -621,6 +650,7 @@ int main(void) {
 #endif
     test_audited_ioctl_exact_pfns();
     test_direct_kernel_code_write_targets_exact_pfn();
+    test_iter_bvec_write_targets_exact_pfn();
     test_exec_stays_hard_and_is_attributed();
 #if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG
     test_fork_child_exec_trace_order_and_pfn_coverage();

@@ -324,7 +324,8 @@ printf 'HARD_FLUSH_%s\n' READY`;
   assert.equal(ioctlRequests.overflow, 0, 'ioctl request audit table overflowed');
   assert(rows.some(r => r.policy === 'on' && r.signal14.validated > 0), 'no validated signal return');
   assert(rows.filter(r => r.policy === 'off').every(r => r.signal14.attempts === 0));
-  assert.equal(instance.exports.kwfex_abi10_signal14_set(0), 1);
+  assert.equal(instance.exports.kwfex_abi10_signal14_set(1), 1,
+    'could not enable targeted invalidation for the fork/exec probe');
   const wildcardProvenance5v5 = rows.flatMap(row =>
     row.wildcardKWriteProvenance.map(event => ({round:row.round,
       policy:row.policy, ...event})));
@@ -351,6 +352,7 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
   const probeAfter = sample();
   const forkExecDelta = diff(probeBefore, probeAfter);
   const forkExecTrace = readForkExecTrace();
+  forkExecTrace.targetedInvalidation = 'on';
   const forkEntries = forkExecTrace.syscallEntries.filter(r =>
     r.detail === 57 || (r.detail === 56 && (BigInt(r.aux) & 0x100n) === 0n));
   const execEntries = forkExecTrace.syscallEntries.filter(r => r.detail === 59 || r.detail === 322);
@@ -367,6 +369,11 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
     forkExecDelta.wafexRebindPermModeRejects;
   forkExecTrace.wildcardKWriteProvenance =
     forkExecDelta.wildcardKWriteProvenance;
+  forkExecTrace.tcsetsWildcardEvents =
+    forkExecTrace.wildcardKWriteProvenance.filter(e =>
+      e.syscall_nr === 16 && Number(e.arg1) === 0x5402).length;
+  assert.equal(forkExecTrace.tcsetsWildcardEvents, 0,
+    'targeted fork/exec probe retained a TCSETS wildcard');
   assert.equal(forkExecTrace.wildcardKWriteProvenance.filter(e =>
     e.invalidation === 'KERNEL_WRITE').length,
     forkExecTrace.kwriteWildcardEvents,
@@ -383,6 +390,8 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
       .map(e => ({seq:e.seq, syscall_nr:e.syscall_nr, reason:e.reason,
         evicted_entries_delta:e.evicted_entries_delta}));
 
+  assert.equal(instance.exports.kwfex_abi10_signal14_set(0), 1,
+    'could not restore targeted invalidation after the fork/exec probe');
   stage = 'shutdown';
   vm.write('sync; poweroff -f\n');
   assert.equal((await waitFor(() => exit, 45000)).code, 0);
