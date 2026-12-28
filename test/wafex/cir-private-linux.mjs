@@ -89,8 +89,14 @@ try {
       wake();
     },
   });
-  vm.exited.then(result => { exitState = {code:result.code}; wake(); },
-    () => { exitState = {code:null}; wake(); });
+  vm.exited.then(result => {
+    exitState = {code:Number.isInteger(result?.code) && result.code >= 0 && result.code <= 255 ? result.code : null,
+      reason:'exit'};
+    wake();
+  }, error => {
+    exitState = {code:null, reason:error instanceof WebAssembly.RuntimeError ? 'wasm_trap' : 'rejected'};
+    wake();
+  });
   stage = 'prompt';
   await waitFor(() => /^\/ # /m.test(serial), 90000);
   const bootMs = performance.now() - bootStart;
@@ -158,8 +164,17 @@ try {
       (name, j) => [name, raw[1 + 10 * i + j]])));
   } catch {}
   const category = error?.code === 'ERR_ASSERTION' ? 'assertion'
-    : error instanceof WebAssembly.RuntimeError ? 'wasm_trap' : 'runtime_error';
-  console.error(JSON.stringify({failure:'private_linux', arm, stage, category, ...(scope ? {scope} : {})}));
+    : error instanceof WebAssembly.RuntimeError ? 'wasm_trap'
+    : error?.message === 'Linux exited before completion' ? 'early_exit'
+    : error?.message === 'Linux phase timed out' ? 'timeout' : 'runtime_error';
+  const boot = stage === 'boot' || stage === 'prompt' ? {
+    outputChars:serial.length, ready:serial.includes('ALPINE_READY'),
+    panic:/kernel panic/i.test(serial), oops:/\boops:/i.test(serial),
+    illegal:/illegal instruction/i.test(serial), initFailure:/no working init|failed to execute.*init/i.test(serial),
+    outputLimit:serial.length > 2 * 1024 * 1024, exit:exitState ?? null,
+  } : undefined;
+  console.error(JSON.stringify({failure:'private_linux', arm, stage, category, ...(boot ? {boot} : {}),
+    ...(scope ? {scope} : {})}));
   if (vm) { try { await vm.close(); } catch {} }
   process.exitCode = 1;
 }

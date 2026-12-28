@@ -7,6 +7,10 @@ on:
         description: Run the pinned private-write Linux comparison without rebuilding the kernel
         type: boolean
         default: false
+      private_replay:
+        description: Reuse the pinned private-write kernel from the previous run
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/hybrid.yml
@@ -21,6 +25,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.private_replay
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -130,7 +135,7 @@ jobs:
           if-no-files-found: error
 
   private-linux:
-    if: github.event_name == 'workflow_dispatch' && inputs.private_linux && github.ref == 'refs/heads/codex/cir-private-write'
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.private_linux && github.ref == 'refs/heads/codex/cir-private-write' && (needs.build.result == 'success' || (inputs.private_replay && needs.build.result == 'skipped'))
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -154,9 +159,25 @@ jobs:
         with:
           node-version: '25.9.0'
       - uses: actions/download-artifact@v4
+        if: '!inputs.private_replay'
         with:
           name: experimental-linux-cir-${{ github.sha }}
           path: ${{ runner.temp }}/candidate-bundle
+      - name: Fetch the pinned candidate from the earlier build
+        if: inputs.private_replay
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/wasys-dev/kwfex/actions/runs/52236578089 |
+            jq -e '.head_sha == "015f29343f871cc92c5d3448e9b7847e45230489" and
+              .path == ".github/workflows/hybrid.yml"'
+          gh api repos/wasys-dev/kwfex/actions/runs/52236578089/jobs |
+            jq -e 'any(.jobs[]; .name == "build" and .conclusion == "success")'
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18025139683/zip > "$RUNNER_TEMP/candidate.zip"
+          echo "96b7b2e57fc820dc00165a71680447b5a5a80dbf3b419b00d2d2d7ad9ce7b6f3  $RUNNER_TEMP/candidate.zip" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/candidate-bundle"
+          unzip -q "$RUNNER_TEMP/candidate.zip" -d "$RUNNER_TEMP/candidate-bundle"
       - name: Verify baseline and candidate inputs
         env:
           GH_TOKEN: ${{ github.token }}
