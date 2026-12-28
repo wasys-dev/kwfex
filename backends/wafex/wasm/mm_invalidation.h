@@ -114,7 +114,11 @@ enum {
     KWFEX_HD_SYSCALL_OTHER = KWFEX_HD_SYSCALL_NRS + 512,
     KWFEX_HD_RANGE_FAILURES,                      // overflow, no callback, wrap,
                                                   // too large, unmapped, exec
-    KWFEX_HD_COUNT = KWFEX_HD_RANGE_FAILURES + 6
+    KWFEX_HD_IOCTL_REQUESTS = KWFEX_HD_RANGE_FAILURES + 6, // 8 request/count pairs
+    KWFEX_HD_IOCTL_REQUEST_CAP = 8,
+    KWFEX_HD_IOCTL_REQUEST_OVERFLOW = KWFEX_HD_IOCTL_REQUESTS +
+                                      2 * KWFEX_HD_IOCTL_REQUEST_CAP,
+    KWFEX_HD_COUNT = KWFEX_HD_IOCTL_REQUEST_OVERFLOW + 1
 };
 extern uint64_t kwfex_mm_hard_diag[KWFEX_HD_COUNT];
 #endif

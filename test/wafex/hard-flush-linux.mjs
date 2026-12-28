@@ -43,9 +43,9 @@ function counters(fn, n) {
 }
 function sample() {
   const ex = instance.exports;
-  const hard = counters(ex.kwfex_abi10_hard_flush_diag, 536);
+  const hard = counters(ex.kwfex_abi10_hard_flush_diag, 553);
   const poll = counters(ex.kwfex_abi10_hard_poll_diag, 7);
-  assert.equal(hard[0], 1);
+  assert.equal(hard[0], 2);
   assert.equal(poll[0], 1);
   const flush = counters(ex.kwfex_abi10_flush_diag, 32);
   const backend = counters(ex.kwfex_abi10_backend_stats, 32);
@@ -60,6 +60,14 @@ function sample() {
   return {hard, poll, signal14, reasons, evicted:flush[0], invalidated:flush[4],
     rebind:flush[6], installs:backend[17], jit:vm.executionStats.calls,
     redirects:flush[16], signal};
+}
+function ioctlAudit(hard) {
+  const requests = [];
+  for (let i = 0; i < 8; ++i) {
+    const slot = 536 + 2 * i;
+    if (hard[slot + 1]) requests.push([hard[slot], hard[slot + 1]]);
+  }
+  return {requests, overflow:hard[552]};
 }
 function diff(a, b) {
   const d = b.hard.map((n, i) => i ? n - a.hard[i] : n);
@@ -82,6 +90,13 @@ function diff(a, b) {
   const signalNrs = b.signal.map(([nr, n]) =>
     [nr, n - (a.signal.find(([old]) => old === nr)?.[1] ?? 0)]).filter(([, n]) => n);
   assert(signalNrs.every(([, n]) => n >= 0));
+  const ioctlRequests = [];
+  for (let i = 0; i < 8; ++i) {
+    const slot = 536 + 2 * i;
+    const oldCount = a.hard[slot + 1], newCount = b.hard[slot + 1];
+    if (oldCount && newCount) assert.equal(b.hard[slot], a.hard[slot]);
+    if (newCount > oldCount) ioctlRequests.push([b.hard[slot], newCount - oldCount]);
+  }
   return {hardEvents:d[1], flushAllEvents:d[2], kernelWriteEvents:d[3],
     sources:{...sources, other}, tlbReasons:d.slice(9, 17), syscallNrs,
     syscallOther:d[529], rangeFailures:d.slice(530, 536),
@@ -91,6 +106,7 @@ function diff(a, b) {
     pfnRebindHits:b.rebind-a.rebind, installs:b.installs-a.installs, jitCalls:b.jit-a.jit,
     signalRedirects:b.redirects-a.redirects, signalOtherNrs:signalNrs,
     signal14:{enabled:s[1], attempts:s[2], validated:s[3], fallback:s[4]},
+    ioctlRequests, ioctlRequestOverflow:b.hard[552]-a.hard[552],
     invalidationReasons:{pureUnbindPgd:r[0], vforkSharedMm:r[1], wait4:r[2],
       kwriteRange:r[3], kwriteWildcard:r[4], rangeUpgrade:r[5],
       unsafePendingWrite:r[6], unknownFull:r[7]}};
@@ -128,23 +144,31 @@ printf 'HARD_FLUSH_%s\n' READY`;
   vm.write(setup + '\n');
   await ready;
   const rows = [];
-  for (let round = 0; round <= 4; ++round) {
-    for (const policy of round % 2 ? ['on', 'off'] : ['off', 'on']) {
-      stage = 'round_' + round + '_' + policy;
-      assert.equal(instance.exports.kwfex_abi10_signal14_set(policy === 'on' ? 1 : 0), 1);
-      const before = sample(), offset = serial.length;
-      assert.equal(before.signal14[1], policy === 'on' ? 1 : 0);
-      const end = new RegExp('\\nHARD_FLUSH_DONE_' + round + '_' + policy + '_(\\d+)\\n');
-      ready = waitFor(() => end.exec(serial.slice(offset)), 45000);
-      const start = performance.now();
-      vm.write('__hard_work; __hr=$?; printf \'HARD_FLUSH_DONE_%s_%s_%s\\n\' ' +
-        round + ' ' + policy + ' "$__hr"\n');
-      const match = await ready;
-      const elapsedMs = +(performance.now() - start).toFixed(3);
-      assert.equal(Number(match[1]), 0);
-      rows.push({round, policy, elapsedMs, correct:true, ...diff(before, sample())});
-    }
+  async function runRow(round, policy, measured) {
+    stage = 'round_' + round + '_' + policy;
+    assert.equal(instance.exports.kwfex_abi10_signal14_set(policy === 'on' ? 1 : 0), 1);
+    const before = sample(), offset = serial.length;
+    assert.equal(before.signal14[1], policy === 'on' ? 1 : 0);
+    const end = new RegExp('\\nHARD_FLUSH_DONE_' + round + '_' + policy + '_(\\d+)\\n');
+    ready = waitFor(() => end.exec(serial.slice(offset)), 45000);
+    const start = performance.now();
+    vm.write('__hard_work; __hr=$?; printf \'HARD_FLUSH_DONE_%s_%s_%s\\n\' ' +
+      round + ' ' + policy + ' "$__hr"\n');
+    const match = await ready;
+    const elapsedMs = +(performance.now() - start).toFixed(3);
+    assert.equal(Number(match[1]), 0);
+    const after = sample();
+    if (measured) rows.push({round, policy, elapsedMs, correct:true, ...diff(before, after)});
   }
+  await runRow('warmup', 'off', false);
+  for (let round = 0; round < 5; ++round) {
+    for (const policy of round % 2 ? ['off', 'on'] : ['on', 'off'])
+      await runRow(round, policy, true);
+  }
+  assert.equal(rows.filter(r => r.policy === 'on').length, 5);
+  assert.equal(rows.filter(r => r.policy === 'off').length, 5);
+  const ioctlRequests = ioctlAudit(sample().hard);
+  assert.equal(ioctlRequests.overflow, 0, 'ioctl request audit table overflowed');
   assert(rows.some(r => r.policy === 'on' && r.signal14.validated > 0), 'no validated signal return');
   assert(rows.filter(r => r.policy === 'off').every(r => r.signal14.attempts === 0));
   assert.equal(instance.exports.kwfex_abi10_signal14_set(0), 1);
@@ -154,7 +178,7 @@ printf 'HARD_FLUSH_%s\n' READY`;
   await vm.close();
   assert(vm.compilerClosedClean);
   assert(vm.slotStats && vm.slotStats.active === 0 && vm.slotStats.installed === vm.slotStats.released);
-  console.log(JSON.stringify({bootMs, rows:rows.slice(1), exit:0, closed:true}));
+  console.log(JSON.stringify({bootMs, rows, ioctlRequests, exit:0, closed:true}));
 } catch (error) {
   const category = error?.code === 'ERR_ASSERTION' ? 'assertion' :
     error instanceof WebAssembly.RuntimeError ? 'wasm_trap' :

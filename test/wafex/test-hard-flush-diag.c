@@ -10,12 +10,21 @@ static uint64_t unmapped(void *opaque, uint64_t va, int *valid) {
     *valid = 0;
     return 0;
 }
-#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
 static uint64_t mapped(void *opaque, uint64_t va, int *valid) {
     (void)opaque;
     *valid = 1;
     return (va >> 12) + 1u;
 }
+static uint64_t mapped_termios_one_page(void *opaque, uint64_t va, int *valid) {
+    (void)opaque;
+    if ((va & KWFEX_MM_PAGE_MASK) != 0x90f000ULL) {
+        *valid = 0;
+        return 0;
+    }
+    *valid = 1;
+    return 0x999ULL;
+}
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
 static void test_signal14(void) {
     struct kwfex_syscall_record sc = {
         .nr = 14, .arg2 = 0x3ffc, .arg3 = 8, .return_rip = 0x4000,
@@ -46,6 +55,90 @@ static void test_signal14(void) {
 }
 #endif
 
+static void test_unknown_ioctl_fallback(void) {
+    struct kwfex_inv_cursor cursor;
+    struct kwfex_inv_event events[4];
+    int overflow;
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x2000);
+    kwfex_mm_cursor_sync(&tracker, &cursor);
+    struct kwfex_syscall_record sc = {
+        .nr = 16, .arg0 = 3, .arg1 = 0xdeadbeefULL, .arg2 = 0x800000,
+        .return_rip = 0x4000, .saved_rsp = 0x8000
+    };
+    assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 0, 0x4000, 0x8000,
+                                          unmapped, 0) == 1);
+    uint32_t n = kwfex_mm_drain_events_preserve_as(&tracker, &cursor, events, 4, &overflow);
+    assert(!overflow && n == 1);
+    assert(events[0].kind == KWFEX_INV_KERNEL_WRITE && events[0].phys_pfn == 0);
+    assert(kwfex_mm_hard_diag[KWFEX_HD_SYSCALL_NRS + 16] == 1);
+    int found = 0;
+    for (uint32_t i = 0; i < KWFEX_HD_IOCTL_REQUEST_CAP; ++i) {
+        uint32_t slot = KWFEX_HD_IOCTL_REQUESTS + 2u * i;
+        if (kwfex_mm_hard_diag[slot] == 0xdeadbeefULL &&
+            kwfex_mm_hard_diag[slot + 1u] == 1u)
+            found = 1;
+    }
+    assert(found);
+}
+
+static void test_audited_ioctl_exact_pfns(void) {
+    struct kwfex_inv_cursor cursor;
+    struct kwfex_inv_event events[4];
+    int overflow;
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x3000);
+    kwfex_mm_cursor_sync(&tracker, &cursor);
+    uint64_t coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+    struct kwfex_syscall_record winsize = {
+        .nr = 16, .arg0 = 3, .arg1 = 0x5413ULL, .arg2 = 0x800ffeULL,
+        .return_rip = 0x4000, .saved_rsp = 0x8000
+    };
+    assert(kwfex_mm_on_syscall_return_x86(&tracker, &winsize, 0, 0x4000, 0x8000,
+                                          mapped, 0) == 0);
+    uint32_t n = kwfex_mm_drain_events_preserve_as(&tracker, &cursor, events, 4, &overflow);
+    assert(!overflow && n == 2);
+    assert(events[0].kind == KWFEX_INV_KERNEL_WRITE &&
+           events[0].phys_pfn == 0x801ULL && events[0].va_start == 0x801000ULL &&
+           events[0].va_end == 0x802000ULL);
+    assert(events[1].kind == KWFEX_INV_KERNEL_WRITE &&
+           events[1].phys_pfn == 0x802ULL && events[1].va_start == 0x802000ULL &&
+           events[1].va_end == 0x803000ULL);
+    assert(kwfex_mm_epoch(&tracker).coarse_code_gen == coarse);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_RANGE] == 2);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 0);
+
+    // TCGETS is 36 bytes: this destination ends before the next page. A 64-byte
+    // approximation would inspect an unmapped page and unnecessarily hard-flush.
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x4000);
+    kwfex_mm_cursor_sync(&tracker, &cursor);
+    struct kwfex_syscall_record termios = {
+        .nr = 16, .arg0 = 3, .arg1 = 0x5401ULL, .arg2 = 0x90ffd8ULL,
+        .return_rip = 0x4000, .saved_rsp = 0x8000
+    };
+    assert(kwfex_mm_on_syscall_return_x86(&tracker, &termios, 0, 0x4000, 0x8000,
+                                          mapped_termios_one_page, 0) == 0);
+    n = kwfex_mm_drain_events_preserve_as(&tracker, &cursor, events, 4, &overflow);
+    assert(!overflow && n == 1);
+    assert(events[0].kind == KWFEX_INV_KERNEL_WRITE &&
+           events[0].phys_pfn == 0x999ULL && events[0].va_start == 0x999000ULL &&
+           events[0].va_end == 0x99a000ULL);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_RANGE] == 1);
+
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x5000);
+    kwfex_mm_cursor_sync(&tracker, &cursor);
+    winsize.arg2 = 0xdead000ULL;
+    assert(kwfex_mm_on_syscall_return_x86(&tracker, &winsize, 0, 0x4000, 0x8000,
+                                          unmapped, 0) == 1);
+    n = kwfex_mm_drain_events_preserve_as(&tracker, &cursor, events, 4, &overflow);
+    assert(!overflow && n == 1);
+    assert(events[0].kind == KWFEX_INV_KERNEL_WRITE && events[0].phys_pfn == 0);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_RANGE] == 0);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 1);
+}
+
 int main(void) {
     kwfex_mm_init(&tracker);
     kwfex_mm_host_reset(&tracker);
@@ -56,7 +149,7 @@ int main(void) {
     };
     assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 0, 0x4000, 0x8000,
                                           unmapped, 0) == 1);
-    assert(kwfex_mm_hard_diag[KWFEX_HD_SCHEMA] == 1);
+    assert(kwfex_mm_hard_diag[KWFEX_HD_SCHEMA] == 2);
     assert(kwfex_mm_hard_diag[KWFEX_HD_TOTAL] == 3);
     assert(kwfex_mm_hard_diag[KWFEX_HD_FLUSH_ALL] == 2);
     assert(kwfex_mm_hard_diag[KWFEX_HD_KWRITE] == 1);
@@ -66,6 +159,8 @@ int main(void) {
     assert(kwfex_mm_hard_diag[KWFEX_HD_SYSCALL_RETURN] == 1);
     assert(kwfex_mm_hard_diag[KWFEX_HD_SYSCALL_NRS + 14] == 1);
     assert(kwfex_mm_hard_diag[KWFEX_HD_RANGE_FAILURES + 4] == 1);
+    test_unknown_ioctl_fallback();
+    test_audited_ioctl_exact_pfns();
 #if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
     test_signal14();
 #endif

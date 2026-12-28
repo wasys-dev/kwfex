@@ -2,12 +2,28 @@
 #include "mm_invalidation.h"
 
 #if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
-uint64_t kwfex_mm_hard_diag[KWFEX_HD_COUNT] = {[KWFEX_HD_SCHEMA] = 1u};
+uint64_t kwfex_mm_hard_diag[KWFEX_HD_COUNT] = {[KWFEX_HD_SCHEMA] = 2u};
 #define HD_INC(i) (++kwfex_mm_hard_diag[(i)])
 static void kwfex_hd_syscall(uint32_t valid, uint64_t nr) {
     HD_INC(KWFEX_HD_SYSCALL_RETURN);
     if (valid && nr < 512u) HD_INC(KWFEX_HD_SYSCALL_NRS + (uint32_t)nr);
     else HD_INC(KWFEX_HD_SYSCALL_OTHER);
+}
+static void kwfex_hd_ioctl_request(uint64_t request) {
+    for (uint32_t i = 0; i < KWFEX_HD_IOCTL_REQUEST_CAP; ++i) {
+        uint32_t slot = KWFEX_HD_IOCTL_REQUESTS + 2u * i;
+        uint64_t count = kwfex_mm_hard_diag[slot + 1u];
+        if (count && kwfex_mm_hard_diag[slot] == request) {
+            ++kwfex_mm_hard_diag[slot + 1u];
+            return;
+        }
+        if (!count) {
+            kwfex_mm_hard_diag[slot] = request;
+            kwfex_mm_hard_diag[slot + 1u] = 1u;
+            return;
+        }
+    }
+    HD_INC(KWFEX_HD_IOCTL_REQUEST_OVERFLOW);
 }
 #else
 #define HD_INC(i) ((void)0)
@@ -922,6 +938,52 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
     return 0;
 }
 
+// Fixed-size ioctl output only: validate every destination page first, then
+// emit exact PFN invalidations. The ABI whitelist at the syscall switch keeps
+// variable-size and pointer-bearing requests on the wildcard hard fallback.
+static int kwfex_target_user_write_range(struct kwfex_mm_tracker *t,
+                                         uint64_t buf, uint64_t len,
+                                         kwfex_va_to_pfn_fn va_to_pfn,
+                                         void *opaque) {
+    if (len == 0ULL) {
+        kwfex_mm_on_syscall_return(t, 0);
+        ++t->count_syscall_filtered;
+        return 0;
+    }
+    if (!va_to_pfn || buf > ~0ULL - (len - 1ULL)) {
+        HD_INC(KWFEX_HD_RANGE_FAILURES + (!va_to_pfn ? 1 : 2));
+        kwfex_mm_on_syscall_return(t, 1);
+        return 1;
+    }
+    uint64_t start = buf & KWFEX_MM_PAGE_MASK;
+    uint64_t last = (buf + len - 1ULL) & KWFEX_MM_PAGE_MASK;
+    uint64_t pages = ((last - start) >> 12) + 1ULL;
+    if (pages > 2ULL) {
+        HD_INC(KWFEX_HD_RANGE_FAILURES + 3);
+        kwfex_mm_on_syscall_return(t, 1);
+        return 1;
+    }
+    uint64_t pfns[2] = {0ULL, 0ULL};
+    for (uint64_t i = 0; i < pages; ++i) {
+        int valid = 0;
+        uint64_t pfn = va_to_pfn(opaque, start + (i << 12), &valid);
+        if (!valid || pfn == 0ULL || pfn >= (~0ULL >> 12)) {
+            HD_INC(KWFEX_HD_RANGE_FAILURES + 4);
+            kwfex_mm_on_syscall_return(t, 1);
+            return 1;
+        }
+        pfns[i] = pfn;
+    }
+    for (uint64_t i = 0; i < pages; ++i) {
+        if (i && pfns[i] == pfns[i - 1ULL])
+            continue;
+        kwfex_mm_on_kernel_write_range(t, pfns[i], pfns[i] + 1ULL);
+    }
+    kwfex_mm_on_syscall_return(t, 0);
+    ++t->count_syscall_filtered;
+    return 0;
+}
+
 static uint64_t kwfex_bounded_len(uint64_t max_len, int64_t ret_val) {
     if (ret_val == 0)
         return 0;
@@ -1105,6 +1167,10 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
     t->diag_sc_nr = sc->nr;
     t->diag_sc_arg0 = sc->arg0;
     t->diag_sc_valid = 1u;
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    if (sc->nr == 16ULL)
+        kwfex_hd_ioctl_request(sc->arg1);
+#endif
 
     // Track multi-threaded pgd conservatively (thread-ID-free!).
     // Per C1 W78 + C2 W98: emit KWFEX_INV_UNBIND_ALL_MAPPINGS (keeps coarse_code_gen
@@ -1593,17 +1659,20 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
     case 334: // rseq(rseq, rseq_len, flags, sig)
         return kwfex_check_user_write_range(t, sc->arg0, sc->arg1,
                                             va_to_pfn, opaque);
-    case 16:  // ioctl: whitelist known bounded Linux tty output structures.
+    case 16:  // ioctl: fixed Linux tty UAPI allowlist; all other requests hard-flush.
         if (sc->arg1 == 0x5451ULL || sc->arg1 == 0x5450ULL) {
+            // FIOCLEX/FIONCLEX change fd flags and never write an output buffer.
             ++t->count_syscall_filtered;
             return 0;
         }
         if (sc->arg1 == 0x5401ULL)
-            return kwfex_check_user_write_range(t, sc->arg2, 64ULL,
-                                                va_to_pfn, opaque);
+            // TCGETS copies the fixed 36-byte asm-generic UAPI struct termios.
+            return kwfex_target_user_write_range(t, sc->arg2, 36ULL,
+                                                 va_to_pfn, opaque);
         if (sc->arg1 == 0x5413ULL)
-            return kwfex_check_user_write_range(t, sc->arg2, 8ULL,
-                                                va_to_pfn, opaque);
+            // TIOCGWINSZ copies struct winsize: four unsigned shorts (8 bytes).
+            return kwfex_target_user_write_range(t, sc->arg2, 8ULL,
+                                                 va_to_pfn, opaque);
         if (sc->arg1 == 0x5414ULL) { // TIOCSWINSZ: reads winsize, writes zero user memory.
             ++t->count_syscall_filtered;
             return 0;
