@@ -264,6 +264,7 @@ printf 'HARD_FLUSH_%s\n' READY`;
   assert(rows.some(r => r.policy === 'on' && r.signal14.validated > 0), 'no validated signal return');
   assert(rows.filter(r => r.policy === 'off').every(r => r.signal14.attempts === 0));
   assert.equal(instance.exports.kwfex_abi10_signal14_set(0), 1);
+  console.log(JSON.stringify({stage:'ab_complete', compilerSha256, rows, ioctlRequests}));
 
   // Force a fork-child exec of the same x86-64 ET_DYN BusyBox image. The
   // bounded trace records syscall/ASID events, executable PFNs, and reported
@@ -315,7 +316,8 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
   const category = error?.code === 'ERR_ASSERTION' ? 'assertion' :
     error instanceof WebAssembly.RuntimeError ? 'wasm_trap' :
     error?.message === 'timeout' ? 'timeout' : error?.message === 'early_exit' ? 'early_exit' : 'runtime_error';
-  console.error(JSON.stringify({failure:'hard_flush_linux', stage, category}));
+  console.error(JSON.stringify({failure:'hard_flush_linux', stage, category,
+    message:String(error?.message ?? error), compilerSha256}));
   if (vm) { try { await vm.close(); } catch {} }
   process.exitCode = 1;
 }
