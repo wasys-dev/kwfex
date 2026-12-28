@@ -3,12 +3,15 @@
 set -euo pipefail
 : "${WAFEX_CPU:?}" "${TOOLCHAIN:?}" "${UNKERNEL:?}"
 test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
-# The freestanding runtime must use table64 indirect-call selectors.
-rev=7169dde9819a811cb1d73d5fedead52d94e9a7df
-hash=eb70e71a1cfbc58a784e8fe0e450b6d60abe78b7cee79344c4be517a390f52d6
+# Pin the public Wafex #144 build that passed its Wasm64 and host-test jobs.
+# Its dispatch-budget fix also resolves the old compiler's decoded-count
+# mismatch in the Linux hard-flush workload. Keep the artifact, revision,
+# archive digest, and FEX commit explicit so future changes are reviewable.
+rev=871ed2268e057abe89309b9a15c77f345f70fcf6
+hash=d6ed0db55341e054abf678eec802d0051b22897c0d0d77ccab31818372ec452d
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
-gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip >"$archive"
+gh api repos/wasys-dev/wafex/actions/artifacts/18045520194/zip >"$archive"
 echo "$hash  $archive" | sha256sum -c -
 unset GH_TOKEN
 mkdir "$WAFEX_CPU"
@@ -21,7 +24,7 @@ echo "$rev" >"$WAFEX_CPU/WAFEX_INT_COMMIT"
 (
   cd "$WAFEX_CPU"
   jq -e --arg rev "$rev" '.wafex_int_commit == $rev and .profile == "general"
-    and .fex_commit == "45d877cb8df69df18ad72e17b7a23f3de78dd9ac"' MANIFEST.json
+    and .fex_commit == "d53d985827bc07ebd995d61b30ab57377ffb419c"' MANIFEST.json
   grep -Eq '^#define WAFEX_RESOLVED_TAIL_CACHE_SIZE 1024u' SnapshotDispatch.h
   jq '. + {chain_cap:64, cache_cap:65536, cache_l1_cap:8192, tail_cache_size:1024}' \
     MANIFEST.json > expanded.json
