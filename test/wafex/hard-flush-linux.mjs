@@ -287,23 +287,25 @@ printf 'HARD_FLUSH_%s\n' READY`;
 __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
 `);
   const probeMatch = await probeReady;
-  assert.equal(Number(probeMatch[1]), 0, 'BusyBox must be ET_DYN and fork/exec must succeed');
   const probeAfter = sample();
   const forkExecDelta = diff(probeBefore, probeAfter);
   const forkExecTrace = readForkExecTrace();
   const forkEntries = forkExecTrace.syscallEntries.filter(r =>
     r.detail === 57 || (r.detail === 56 && (BigInt(r.aux) & 0x100n) === 0n));
   const execEntries = forkExecTrace.syscallEntries.filter(r => r.detail === 59 || r.detail === 322);
-  assert(forkEntries.length > 0, 'no separate-mm fork syscall observed');
-  assert(execEntries.length > 0, 'no execve/execveat entry observed');
-  assert(forkExecTrace.readOnlyExecutedPfns > 0, 'no read-only executable PFNs observed');
-  assert(forkExecTrace.repeatedReadOnlyPfnsAcrossAsids.length > 0,
-    'same PIE PFNs were not observed in more than one ASID');
+  forkExecTrace.probeExit = Number(probeMatch[1]);
   forkExecTrace.forkEntryCount = forkEntries.length;
   forkExecTrace.execEntryCount = execEntries.length;
   forkExecTrace.execHardFallback = forkExecDelta.invalidationReasons.execHardFallback;
   forkExecTrace.pollCoarseChanges = forkExecDelta.poll.coarseChanges;
   forkExecTrace.pfnRebindHits = forkExecDelta.pfnRebindHits;
+  console.log(JSON.stringify({stage:'fork_exec_trace', forkExecTrace}));
+  assert.equal(Number(probeMatch[1]), 0, 'BusyBox must be ET_DYN and fork/exec must succeed');
+  assert(forkEntries.length > 0, 'no separate-mm fork syscall observed');
+  assert(execEntries.length > 0, 'no execve/execveat entry observed');
+  assert(forkExecTrace.readOnlyExecutedPfns > 0, 'no read-only executable PFNs observed');
+  assert(forkExecTrace.repeatedReadOnlyPfnsAcrossAsids.length > 0,
+    'same PIE PFNs were not observed in more than one ASID');
   // This cache layer exposes hit totals but not a miss reason for generation
   // rejects, so keep the causal lost-hit count explicitly unknown.
   forkExecTrace.pfnRebindLossStrictlyAttributed = null;
@@ -322,7 +324,7 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
     error?.message === 'timeout' ? 'timeout' : error?.message === 'early_exit' ? 'early_exit' : 'runtime_error';
   console.error(JSON.stringify({failure:'hard_flush_linux', stage, category,
     message:String(error?.message ?? error), exitCode:exit?.code ?? null,
-    compilerSha256}));
+    compilerSha256, serialTail:serial.slice(-2048)}));
   if (vm) { try { await vm.close(); } catch {} }
   process.exitCode = 1;
 }
