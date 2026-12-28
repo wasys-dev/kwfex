@@ -59,6 +59,26 @@ function counters() {
 function delta(a, b) {
   return Object.fromEntries(Object.keys(a).filter(k => k !== 'enabled').map(k => [k, b[k] - a[k]]));
 }
+// Existing bounded syscall histogram: the first eight distinct numbers are
+// retained, with all later unrepresented events counted in overflow.
+function wildcardCounts() {
+  const a = readCounters(instance.exports.kwfex_abi10_flush_nr_diag, 51);
+  const counts = new Map();
+  for (let i = 17; i < 33; i += 2) {
+    if (a[i + 1]) counts.set(a[i], a[i + 1]);
+  }
+  return {counts, overflow:a[33]};
+}
+function wildcardDelta(a, b) {
+  const calls = [];
+  for (const [nr, count] of b.counts) {
+    const diff = count - (a.counts.get(nr) ?? 0);
+    assert(diff >= 0);
+    if (diff) calls.push([nr, diff]);
+  }
+  assert(b.overflow >= a.overflow);
+  return {calls:calls.sort((x, y) => y[1] - x[1]), overflow:b.overflow - a.overflow};
+}
 
 try {
   const boot = performance.now();
@@ -119,7 +139,7 @@ printf 'MAP_REBIND_%s\n' READY`;
     for (const policy of round % 2 ? ['on', 'off'] : ['off', 'on']) {
       stage = 'round_' + round + '_' + policy;
       assert.equal(set(policy === 'on' ? 1 : 0), 1);
-      const before = counters(), offset = serial.length;
+      const before = counters(), wildBefore = wildcardCounts(), offset = serial.length;
       assert.equal(before.enabled, policy === 'on' ? 1 : 0);
       const end = new RegExp('\\nMAP_REBIND_DONE_' + round + '_' + policy + '_(\\d+)\\n');
       const completed = waitFor(() => end.exec(serial.slice(offset)), 45000);
@@ -133,7 +153,8 @@ printf 'MAP_REBIND_%s\n' READY`;
       const d = delta(before, counters());
       if (policy === 'off') assert.equal(d.mmapAll + d.mprotectAll + d.munmapAll +
         d.mmapRange + d.mprotectRange + d.munmapRange, 0);
-      rows.push({round, policy, elapsedMs, correct:true, counters:d});
+      rows.push({round, policy, elapsedMs, correct:true, counters:d,
+        wildcardSyscalls:wildcardDelta(wildBefore, wildcardCounts())});
     }
   }
   assert([...fixtures, ...rows].some(r => r.policy === 'on' && r.counters.mmapAll + r.counters.mprotectAll +
