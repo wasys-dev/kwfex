@@ -12,6 +12,7 @@ extern "C" {
 extern uint64_t kwfex_signal14_stats[5];
 void kwfex_mm_set_signal14_targeted(uint32_t enabled);
 #endif
+int kwfex_mm_targeted_invalidation_enabled(void);
 
 // Single-vCPU conservative Linux mapping-change and code-page invalidation
 // tracker for the ExternalMM backend.
@@ -100,7 +101,8 @@ enum kwfex_inv_reason {
     KWFEX_INV_REASON_UNSAFE_PENDING_WR = 6, // Blocked from pure unbind by sticky unsafe write / MT overflow / untagged flush
     KWFEX_INV_REASON_UNKNOWN_FULL      = 7, // Unknown/unclassified conservative FLUSH_ALL or host_reset
     KWFEX_INV_REASON_EXEC_HARD_FALLBACK = 8, // execve(59)/execveat(322) full flush or syscall-return wildcard
-    KWFEX_INV_REASON_COUNT             = 9,
+    KWFEX_INV_REASON_SCOPED_TLB_MM     = 9, // Proven flush_tlb_mm for the active mm/ASID
+    KWFEX_INV_REASON_COUNT             = 10,
 };
 
 // Adapter-side diagnostic classes for failed cross-ASID cache reuse. The
@@ -377,6 +379,13 @@ void kwfex_mm_cursor_sync(const struct kwfex_mm_tracker *t,
 // Kernel boundary hooks (drive directly from kw_x86_set_pgd / flush_tlb_*).
 void kwfex_mm_on_set_pgd(struct kwfex_mm_tracker *t, uint64_t pgd);
 void kwfex_mm_on_unbind_all_mappings(struct kwfex_mm_tracker *t);
+// True only for the runtime-targeted mode and a known active mm with no
+// sticky/unbounded kernel-write state. The kernel callsite must independently
+// prove flush_tlb_mm scope before using this predicate.
+int kwfex_mm_can_scoped_tlb_mm_unbind(const struct kwfex_mm_tracker *t,
+                                      int targeted_enabled,
+                                      int untagged_flush_active);
+void kwfex_mm_on_scoped_tlb_mm_unbind(struct kwfex_mm_tracker *t);
 // Returns 1 iff a flush_tlb_mm() arriving while the pending syscall is active
 // is strictly proven to be pure mapping teardown / COW wrprotect (C1 W96):
 //   - fork(57) / vfork(58) / non-CLONE_VM clone(56)

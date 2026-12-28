@@ -26,6 +26,33 @@ def replace_once(path: Path, before: str, after: str, marker: str) -> None:
 tlb = linux / "arch/wasm/mm/tlb.c"
 replace_once(
     tlb,
+    """#include <asm/tlbflush.h>
+""",
+    """#include <asm/tlbflush.h>
+
+/* KWFEX-only bridge; defined by kwfex_abi10_forwarders.c. */
+extern void kw_flush_tlb_mm(struct kw_cpu *cpu);
+""",
+    "extern void kw_flush_tlb_mm(struct kw_cpu *cpu);",
+)
+replace_once(
+    tlb,
+    """void flush_tlb_mm(struct mm_struct *mm)
+{
+\tif (mm == kw_loaded_mm)
+\t\tkw_flush_tlb_all(wasm_kw_cpu);
+}
+""",
+    """void flush_tlb_mm(struct mm_struct *mm)
+{
+\tif (mm == kw_loaded_mm)
+\t\tkw_flush_tlb_mm(wasm_kw_cpu);
+}
+""",
+    "kw_flush_tlb_mm(wasm_kw_cpu); /* single-vCPU scoped flush_tlb_mm */",
+)
+replace_once(
+    tlb,
     """void flush_icache_user_page(struct vm_area_struct *vma, struct page *page,
 			    unsigned long addr, int len)
 {
@@ -168,4 +195,4 @@ replace_once(
     "kw_wrote_user(iter_to, len); /* iterator zero */",
 )
 
-print("Applied exact-PFN notifications for copy_to_user_page, futex, and direct iterator writes")
+print("Applied scoped-mm TLB bridge and exact-PFN notifications for copy_to_user_page, futex, and direct iterator writes")

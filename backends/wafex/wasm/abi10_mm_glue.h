@@ -146,6 +146,10 @@ void kwfex_abi10_set_pgd(void *cpu, uint64_t pgd);
 // kw_flush_tlb_all / kw_flush_tlb_range forwarders: ARM64 kwemu flush +
 // H3 tracker event drain input + ExternalGuestMemory cache flush.
 void kwfex_abi10_flush_tlb_all(void *cpu);
+// Called only by the pinned kernel's flush_tlb_mm(mm == kw_loaded_mm) path.
+// Keeps the ARM64 full TLB flush and, when targeted mode is enabled and write
+// state is clean, unbinds only this KWFEX ASID.
+void kwfex_abi10_flush_tlb_mm(void *cpu);
 void kwfex_abi10_unbind_all_mappings(void *cpu);
 void kwfex_abi10_set_untagged_flush(int active);
 void kwfex_abi10_flush_tlb_range(void *cpu, uint64_t start, uint64_t end);

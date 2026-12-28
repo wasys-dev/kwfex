@@ -146,6 +146,13 @@ uint64_t kwfex_signal14_stats[5] = {1u};
 void kwfex_mm_set_signal14_targeted(uint32_t enabled) {
     kwfex_signal14_stats[1] = enabled != 0u;
 }
+int kwfex_mm_targeted_invalidation_enabled(void) {
+    return kwfex_signal14_stats[1] != 0u;
+}
+#else
+int kwfex_mm_targeted_invalidation_enabled(void) {
+    return 0;
+}
 #endif
 
 uint32_t kwfex_mm_classify_rebind_reject(uint32_t coarse_generation_mismatch,
@@ -585,13 +592,34 @@ void kwfex_mm_on_set_pgd(struct kwfex_mm_tracker *t, uint64_t pgd) {
     kwfex_emit(t, KWFEX_INV_AS_SWITCH, 0, ~0ULL, 0);
 }
 
-void kwfex_mm_on_unbind_all_mappings(struct kwfex_mm_tracker *t) {
+static void kwfex_mm_on_unbind_all_mappings_reason(
+    struct kwfex_mm_tracker *t, enum kwfex_inv_reason reason) {
     kwfex_exec_pfns_clear(t);
     kwfex_exec_va_bloom_clear(t);
     kwfex_write_pfns_clear(t);
     ++t->count_unbind_all;
-    kwfex_inv_reason_bump(t, KWFEX_INV_REASON_PURE_UNBIND_PGD);
+    kwfex_inv_reason_bump(t, reason);
     kwfex_emit(t, KWFEX_INV_UNBIND_ALL_MAPPINGS, 0, ~0ULL, 0);
+}
+
+void kwfex_mm_on_unbind_all_mappings(struct kwfex_mm_tracker *t) {
+    kwfex_mm_on_unbind_all_mappings_reason(
+        t, KWFEX_INV_REASON_PURE_UNBIND_PGD);
+}
+
+int kwfex_mm_can_scoped_tlb_mm_unbind(const struct kwfex_mm_tracker *t,
+                                      int targeted_enabled,
+                                      int untagged_flush_active) {
+    return t && targeted_enabled && !untagged_flush_active &&
+           t->initialized && t->active_as_id != 0u &&
+           !t->pgd_has_unsafe_pending_write &&
+           !t->exec_pfn_overflowed && !t->active_write_overflowed &&
+           !t->mt_pending_write_overflowed && !t->mt_unmapped_va_count;
+}
+
+void kwfex_mm_on_scoped_tlb_mm_unbind(struct kwfex_mm_tracker *t) {
+    kwfex_mm_on_unbind_all_mappings_reason(
+        t, KWFEX_INV_REASON_SCOPED_TLB_MM);
 }
 
 int kwfex_mm_is_proven_pure_unbind_syscall(const struct kwfex_mm_tracker *t) {

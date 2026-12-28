@@ -89,7 +89,7 @@ function readKwriteProvenance() {
 }
 function sample() {
   const ex = instance.exports;
-  const hard = counters(ex.kwfex_abi10_hard_flush_diag, 554);
+  const hard = counters(ex.kwfex_abi10_hard_flush_diag, 555);
   const poll = counters(ex.kwfex_abi10_hard_poll_diag, 7);
   assert.equal(hard[0], 3);
   assert.equal(poll[0], 1);
@@ -98,7 +98,7 @@ function sample() {
   const backend = counters(ex.kwfex_abi10_backend_stats, 32);
   const redirect = counters(ex.kwfex_abi10_flush_nr_diag, 51);
   const signal14 = counters(ex.kwfex_abi10_signal14_stats, 5);
-  const reasons = counters(ex.kwfex_abi10_inv_reason_counts, 9);
+  const reasons = counters(ex.kwfex_abi10_inv_reason_counts, 10);
   const provenance = readKwriteProvenance();
   assert.equal(signal14[0], 1);
   const signal = [];
@@ -114,10 +114,10 @@ function sample() {
 function ioctlAudit(hard) {
   const requests = [];
   for (let i = 0; i < 8; ++i) {
-    const slot = 537 + 2 * i;
+    const slot = 538 + 2 * i;
     if (hard[slot + 1]) requests.push([hard[slot], hard[slot + 1]]);
   }
-  return {requests, overflow:hard[553]};
+  return {requests, overflow:hard[554]};
 }
 function diff(a, b) {
   const d = b.hard.map((n, i) => i ? n - a.hard[i] : n);
@@ -138,8 +138,8 @@ function diff(a, b) {
   const other = d[1] - Object.values(sources).reduce((x, y) => x + y, 0);
   assert(other >= 0);
   const syscallNrs = [];
-  for (let nr = 0; nr < 512; ++nr) if (d[18 + nr]) syscallNrs.push([nr, d[18 + nr]]);
-  assert.equal(d[6], d[530] + syscallNrs.reduce((x, [, n]) => x + n, 0));
+  for (let nr = 0; nr < 512; ++nr) if (d[19 + nr]) syscallNrs.push([nr, d[19 + nr]]);
+  assert.equal(d[6], d[531] + syscallNrs.reduce((x, [, n]) => x + n, 0));
   assert.equal(p[4], p[5] + p[6]);
   assert(s.slice(2).every(n => n >= 0));
   assert.equal(s[2], s[3] + s[4]);
@@ -148,14 +148,14 @@ function diff(a, b) {
   assert(signalNrs.every(([, n]) => n >= 0));
   const ioctlRequests = [];
   for (let i = 0; i < 8; ++i) {
-    const slot = 537 + 2 * i;
+    const slot = 538 + 2 * i;
     const oldCount = a.hard[slot + 1], newCount = b.hard[slot + 1];
     if (oldCount && newCount) assert.equal(b.hard[slot], a.hard[slot]);
     if (newCount > oldCount) ioctlRequests.push([b.hard[slot], newCount - oldCount]);
   }
   return {hardEvents:d[1], flushAllEvents:d[2], kernelWriteEvents:d[3],
-    sources:{...sources, other}, tlbReasons:d.slice(9, 18), syscallNrs,
-    syscallOther:d[530], rangeFailures:d.slice(531, 537),
+    sources:{...sources, other}, tlbReasons:d.slice(9, 19), syscallNrs,
+    syscallOther:d[531], rangeFailures:d.slice(532, 538),
     poll:{slow:p[1], coarseChanges:p[2], overflow:p[3], hardReturned:p[4],
       hardOnChangedEpoch:p[5], hardOnSameEpoch:p[6]},
     flushAllEvictions:b.evicted-a.evicted, invalidations:b.invalidated-a.invalidated,
@@ -166,12 +166,13 @@ function diff(a, b) {
     pfnRebindHits:b.rebind-a.rebind, installs:b.installs-a.installs, jitCalls:b.jit-a.jit,
     signalRedirects:b.redirects-a.redirects, signalOtherNrs:signalNrs,
     signal14:{enabled:s[1], attempts:s[2], validated:s[3], fallback:s[4]},
-    ioctlRequests, ioctlRequestOverflow:b.hard[553]-a.hard[553],
+    ioctlRequests, ioctlRequestOverflow:b.hard[554]-a.hard[554],
     wildcardKWriteProvenance:b.provenance.events.slice(a.provenance.count,
       b.provenance.count),
     invalidationReasons:{pureUnbindPgd:r[0], vforkSharedMm:r[1], wait4:r[2],
       kwriteRange:r[3], kwriteWildcard:r[4], rangeUpgrade:r[5],
-      unsafePendingWrite:r[6], unknownFull:r[7], execHardFallback:r[8]}};
+      unsafePendingWrite:r[6], unknownFull:r[7], execHardFallback:r[8],
+      scopedTlbMm:r[9]}};
 }
 function readForkExecTrace() {
   const traceControl = instance.exports.kwfex_abi10_fork_exec_trace_control;

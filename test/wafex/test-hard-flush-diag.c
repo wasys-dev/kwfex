@@ -618,6 +618,46 @@ static void test_fork_child_exec_trace_order_and_pfn_coverage(void) {
 }
 #endif
 
+static void test_scoped_tlb_mm_unbind_policy(void) {
+    struct kwfex_inv_cursor cursor;
+    struct kwfex_inv_event events[4];
+    int overflow = 0;
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0xabc000ULL);
+    kwfex_mm_cursor_sync(&tracker, &cursor);
+    uint64_t coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+    uint64_t as_id = kwfex_mm_epoch(&tracker).as_id;
+    assert(!kwfex_mm_can_scoped_tlb_mm_unbind(&tracker, 0, 0));
+    assert(!kwfex_mm_can_scoped_tlb_mm_unbind(&tracker, 1, 1));
+    assert(kwfex_mm_can_scoped_tlb_mm_unbind(&tracker, 1, 0));
+    kwfex_mm_on_scoped_tlb_mm_unbind(&tracker);
+    uint32_t n = kwfex_mm_drain_events_preserve_as(
+        &tracker, &cursor, events, 4, &overflow);
+    assert(!overflow && n == 1);
+    assert(events[0].kind == KWFEX_INV_UNBIND_ALL_MAPPINGS);
+    assert(events[0].as_id == as_id);
+    assert(kwfex_mm_epoch(&tracker).coarse_code_gen == coarse);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_SCOPED_TLB_MM] == 1u);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_PURE_UNBIND_PGD] == 0u);
+
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0xabd000ULL);
+    tracker.pgd_has_unsafe_pending_write = 1u;
+    assert(!kwfex_mm_can_scoped_tlb_mm_unbind(&tracker, 1, 0));
+    tracker.pgd_has_unsafe_pending_write = 0u;
+    tracker.exec_pfn_overflowed = 1u;
+    assert(!kwfex_mm_can_scoped_tlb_mm_unbind(&tracker, 1, 0));
+    tracker.exec_pfn_overflowed = 0u;
+    tracker.active_write_overflowed = 1u;
+    assert(!kwfex_mm_can_scoped_tlb_mm_unbind(&tracker, 1, 0));
+    tracker.active_write_overflowed = 0u;
+    tracker.mt_pending_write_overflowed = 1u;
+    assert(!kwfex_mm_can_scoped_tlb_mm_unbind(&tracker, 1, 0));
+    tracker.mt_pending_write_overflowed = 0u;
+    tracker.mt_unmapped_va_count = 1u;
+    assert(!kwfex_mm_can_scoped_tlb_mm_unbind(&tracker, 1, 0));
+}
+
 int main(void) {
     kwfex_mm_init(&tracker);
     kwfex_mm_host_reset(&tracker);
@@ -652,6 +692,7 @@ int main(void) {
     test_direct_kernel_code_write_targets_exact_pfn();
     test_iter_bvec_write_targets_exact_pfn();
     test_exec_stays_hard_and_is_attributed();
+    test_scoped_tlb_mm_unbind_policy();
 #if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG
     test_fork_child_exec_trace_order_and_pfn_coverage();
 #endif

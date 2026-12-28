@@ -237,6 +237,26 @@ void kwfex_abi10_flush_tlb_all(void *cpu) {
         WafexFlushExternalMemoryTlb();
 }
 
+void kwfex_abi10_flush_tlb_mm(void *cpu) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s || !kwfex_mm_can_scoped_tlb_mm_unbind(
+                  &s->tracker,
+                  kwfex_mm_targeted_invalidation_enabled(),
+                  abi10_untagged_flush_depth != 0u)) {
+        // Strict compatibility fallback: unknown state or OFF policy keeps
+        // the previous all-ASID generation bump and flush behavior.
+        kwfex_abi10_flush_tlb_all(cpu);
+        return;
+    }
+    ++abi10_mm_event_counts[1];
+    if (abi10_isa.flush_tlb_all)
+        abi10_isa.flush_tlb_all(abi10_isa.user_data ? abi10_isa.user_data : cpu);
+    abi10_discard_pending_range_for_full_flush(s);
+    kwfex_mm_on_scoped_tlb_mm_unbind(&s->tracker);
+    if (!abi10_flush_helper_cache_state(s))
+        WafexFlushExternalMemoryTlb();
+}
+
 void kwfex_abi10_flush_tlb_range(void *cpu, uint64_t start, uint64_t end) {
     ++abi10_mm_event_counts[2];
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);

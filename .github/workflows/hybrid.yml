@@ -106,6 +106,11 @@ jobs:
             -Ibackends/wafex/wasm -Iinclude test/wafex/test-hard-flush-diag.c \
             backends/wafex/wasm/mm_invalidation.c -o "$RUNNER_TEMP/hard-flush-test"
           "$RUNNER_TEMP/hard-flush-test"
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-attributes -DKWFEX_HARD_FLUSH_DIAG=1 -DKWFEX_SIGNAL14_TARGETED=1 \
+            -Ibackends/wafex/wasm -Iinclude test/wafex/test-abi10-mm-scope.c \
+            backends/wafex/wasm/mm_invalidation.c backends/wafex/wasm/abi10_mm_glue.c \
+            -o "$RUNNER_TEMP/abi10-mm-scope-test"
+          "$RUNNER_TEMP/abi10-mm-scope-test"
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
       - uses: actions/upload-artifact@v4

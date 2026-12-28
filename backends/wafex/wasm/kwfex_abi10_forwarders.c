@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Track B hybrid link forwarders: the kernel's ABI 10 calls are forwarded to
-// BOTH engines with zero kernel source patches.
+// Track B hybrid link forwarders: ABI 10 calls reach BOTH engines. The
+// KWFEX prepare-linux hook adds one typed flush_tlb_mm bridge callsite; the
+// pinned kernel ABI itself remains unchanged.
 //
 //   The final hybrid kernel link must add:
 //     --wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
@@ -28,6 +29,7 @@ uint32_t __real_kw_run(void *cpu, void *regs);
 // kwfex side (abi10_mm_glue.c).
 void kwfex_abi10_set_pgd(void *cpu, uint64_t pgd);
 void kwfex_abi10_flush_tlb_all(void *cpu);
+void kwfex_abi10_flush_tlb_mm(void *cpu);
 void kwfex_abi10_flush_tlb_range(void *cpu, uint64_t start, uint64_t end);
 void kwfex_abi10_host_reset(void *cpu);
 void kwfex_abi10_backend_host_reset(void *cpu);
@@ -40,6 +42,14 @@ void __wrap_kw_set_pgd(void *cpu, uint64_t pgd) {
 void __wrap_kw_flush_tlb_all(void *cpu) {
     __real_kw_flush_tlb_all(cpu);
     kwfex_abi10_flush_tlb_all(cpu);
+}
+
+// The pinned kernel calls this bridge only for a full flush scoped to its
+// currently loaded mm. ARM64 still gets its real whole-TLB flush; KWFEX gets
+// the additional source proof needed to unbind just the current ASID.
+void kw_flush_tlb_mm(void *cpu) {
+    __real_kw_flush_tlb_all(cpu);
+    kwfex_abi10_flush_tlb_mm(cpu);
 }
 
 void __wrap_kw_flush_tlb_range(void *cpu, uint64_t start, uint64_t end) {
