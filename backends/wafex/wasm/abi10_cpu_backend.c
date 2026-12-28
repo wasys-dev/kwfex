@@ -226,11 +226,21 @@ static uint64_t cir_sidecar_diag[32];
 static uint64_t cir_reason_diag[72];
 static uint64_t cir_exec_status[64];
 static uint64_t cir_exec_retry, cir_exec_fatal, cir_exec_anomaly;
+#if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
+static int cir_private_execute(uint8_t *frame, size_t frame_size,
+                               const uint8_t *buf, size_t buf_len, uint32_t budget,
+                               const struct WafexCirMemOpsMirror *ops,
+                               struct WafexCirExecResultMirror *out);
+#endif
 static int cir_reason_execute(uint8_t *frame, size_t frame_size,
                               const uint8_t *buf, size_t buf_len, uint32_t budget,
                               const struct WafexCirMemOpsMirror *ops,
                               struct WafexCirExecResultMirror *out) {
+#if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
+    const int ok = cir_private_execute(frame, frame_size, buf, buf_len, budget, ops, out);
+#else
     const int ok = WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, ops, out);
+#endif
     if (out->status < 64u) ++cir_exec_status[out->status];
     else ++cir_exec_anomaly;
     /* The pinned sidecar accepts OK with a positive count <= run budget.
@@ -792,6 +802,175 @@ static struct WafexPage resolve_page(void *opaque, uint64_t va,
     }
     return page;
 }
+
+#if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
+/* The kernel helper checks the current VMA and the actual struct page. PTE
+ * bits alone cannot establish private anonymous ownership. It is linked only
+ * in the opt-in, non-SMP, non-atomic experiment. */
+extern int kwfex_cir_private_page(unsigned long pgd, unsigned long va,
+                                  unsigned long pfn);
+extern int kwfex_cir_private_begin(unsigned long pgd);
+extern void kwfex_cir_private_end(void);
+struct cir_pending_write {
+    uint64_t va, value;
+    uint8_t width;
+};
+struct cir_write_tx {
+    uint8_t *frame;
+    size_t frame_size;
+    uint64_t va_page, pfn;
+    unsigned probes, writes, backed, locked;
+    struct cir_pending_write pending[WAFEX_CIR3_MAX_STORES];
+};
+/* Single CPU, synchronous execution. The backup is populated only for a
+ * block that actually probes a store; the interpreter never writes the
+ * guest before the transaction has succeeded. */
+static _Alignas(16) uint8_t cir_write_frame_backup[SnapshotExtendedSize];
+static unsigned cir_write_busy;
+/* Schema, probes, state rejects, shape rejects, PTE rejects, Linux MM
+ * rejects, tracker rejects, final recheck rejects, committed blocks/stores. */
+static uint64_t cir_write_stats[10] = {1};
+
+static int cir_write_authorize(uint64_t va, uint8_t width, uint64_t *out_pfn) {
+    if (!active_call || !active_call->cpu || !active_call->tracker ||
+        active_call->force_one_instruction || cir_sidecar.jit_busy ||
+        cir_sidecar.compile_window_open ||
+        active_call->cpu->pgd != active_call->tracker->active_pgd ||
+        active_call->tracker->pgd_multithreaded ||
+        active_call->tracker->mt_pgd_overflowed ||
+        active_call->tracker->pgd_has_unsafe_pending_write ||
+        active_call->tracker->data_cache_flush_pending) {
+        ++cir_write_stats[2];
+        return 0;
+    }
+    unsigned cpus = 0;
+    for (unsigned i = 0; i < ABI10_CPU_LIMIT; ++i)
+        if (cpu_states[i].cpu) ++cpus;
+    if (cpus != 1u) { ++cir_write_stats[2]; return 0; }
+    if ((width != 1u && width != 2u && width != 4u && width != 8u) ||
+        (va & ABI10_PAGE_MASK) > ABI10_PAGE_SIZE - width) {
+        ++cir_write_stats[3];
+        return 0;
+    }
+    const uint64_t pte = leaf_pte(active_call->cpu, va);
+    const uint64_t req = PTE_VALID | PTE_USER | PTE_READ | PTE_WRITE |
+                         PTE_ACCESSED | PTE_DIRTY;
+    const uint64_t pfn = pte_pa(pte) >> 12;
+    if ((pte & req) != req || (pte & PTE_EXEC) || !pfn) {
+        ++cir_write_stats[4];
+        return 0;
+    }
+    if (kwfex_mm_is_exec_pfn(active_call->tracker, pfn) ||
+        kwfex_mm_is_mt_pending_write_pfn(active_call->tracker, pfn)) {
+        ++cir_write_stats[6];
+        return 0;
+    }
+    if (!kwfex_cir_private_page((unsigned long)active_call->cpu->pgd,
+                                (unsigned long)va, (unsigned long)pfn)) {
+        ++cir_write_stats[5];
+        return 0;
+    }
+    *out_pfn = pfn;
+    return 1;
+}
+
+static int cir_probe_write(void *opaque, uint64_t va, uint8_t width) {
+    struct cir_write_tx *tx = opaque;
+    uint64_t pfn = 0;
+    ++cir_write_stats[1];
+    if (!tx || tx->probes >= WAFEX_CIR3_MAX_STORES ||
+        tx->frame_size > sizeof(cir_write_frame_backup) ||
+        !active_call || !active_call->cpu) return -1;
+    if (!tx->locked) {
+        if (!kwfex_cir_private_begin((unsigned long)active_call->cpu->pgd)) {
+            ++cir_write_stats[5];
+            return -1;
+        }
+        tx->locked = 1u;
+    }
+    if (!cir_write_authorize(va, width, &pfn)) return -1;
+    const uint64_t page = va & ~ABI10_PAGE_MASK;
+    if (tx->probes && (tx->va_page != page || tx->pfn != pfn)) {
+        ++cir_write_stats[3];
+        return -1;
+    }
+    if (!tx->backed) {
+        for (size_t i = 0; i < tx->frame_size; ++i)
+            cir_write_frame_backup[i] = tx->frame[i];
+        tx->backed = 1u;
+    }
+    tx->va_page = page;
+    tx->pfn = pfn;
+    tx->pending[tx->probes++] = (struct cir_pending_write){.va = va, .width = width};
+    return 0;
+}
+
+static int cir_stage_write(void *opaque, uint64_t va, uint8_t width, uint64_t value) {
+    struct cir_write_tx *tx = opaque;
+    if (!tx || tx->writes >= tx->probes || tx->pending[tx->writes].va != va ||
+        tx->pending[tx->writes].width != width) return -1;
+    tx->pending[tx->writes++].value = value;
+    return 0;
+}
+
+static int cir_private_execute(uint8_t *frame, size_t frame_size,
+                               const uint8_t *buf, size_t buf_len, uint32_t budget,
+                               const struct WafexCirMemOpsMirror *ops,
+                               struct WafexCirExecResultMirror *out) {
+    if (cir_write_busy || !ops || !frame || !out)
+        return WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, ops, out);
+    cir_write_busy = 1u;
+    struct cir_write_tx tx = {.frame = frame, .frame_size = frame_size};
+    struct WafexCirMemOpsMirror local = *ops;
+    local.ctx = &tx;
+    local.probe_write = cir_probe_write;
+    local.write = cir_stage_write;
+    const int ok = WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, &local, out);
+    int commit = ok && out->status == WAFEX_CIR_SIDECAR_STATUS_OK;
+    if (commit && tx.writes) {
+        uint64_t pfn = 0;
+        commit = tx.writes == tx.probes &&
+                 cir_write_authorize(tx.pending[0].va, tx.pending[0].width, &pfn) &&
+                 pfn == tx.pfn;
+        if (commit) {
+            /* Recording before the store preserves the normal Order A/B
+             * alias protocol. A code alias means no guest bytes are written. */
+            commit = !kwfex_mm_record_write(active_call->tracker, tx.va_page, pfn);
+        }
+        if (!commit) ++cir_write_stats[7];
+        else {
+            const uint64_t pa = pfn << 12;
+            const uint64_t base = active_call->cpu->phys_base;
+            if (base > UINT64_MAX - pa - ABI10_PAGE_MASK) {
+                commit = 0;
+                ++cir_write_stats[7];
+            } else {
+                volatile uint8_t *page = (volatile uint8_t *)(uintptr_t)(base + pa);
+                for (unsigned i = 0; i < tx.writes; ++i) {
+                    const unsigned off = (unsigned)(tx.pending[i].va & ABI10_PAGE_MASK);
+                    for (unsigned b = 0; b < tx.pending[i].width; ++b)
+                        page[off + b] = (uint8_t)(tx.pending[i].value >> (8u * b));
+                }
+                ++cir_write_stats[8];
+                cir_write_stats[9] += tx.writes;
+            }
+        }
+    } else if (commit && tx.probes) {
+        commit = 0;
+        ++cir_write_stats[7];
+    }
+    if (!commit && tx.backed) {
+        for (size_t i = 0; i < frame_size; ++i) frame[i] = cir_write_frame_backup[i];
+        /* All staged writes were private scratch, so a retry is safe. */
+        if (ok || out->committed_store) {
+            *out = (struct WafexCirExecResultMirror){.status = WAFEX_CIR3_ERR_MEM_WRITE_FAULT};
+        }
+    }
+    if (tx.locked) kwfex_cir_private_end();
+    cir_write_busy = 0u;
+    return commit ? 1 : 0;
+}
+#endif
 
 static void release_module(void);
 
@@ -2189,6 +2368,12 @@ uintptr_t kwfex_abi10_cir_exec_stats(void) {
 }
 
 #if defined(KWFEX_CIR_REASON_DIAGNOSTICS) && KWFEX_CIR_REASON_DIAGNOSTICS
+ #if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
+__attribute__((export_name("kwfex_abi10_cir_private_write_stats")))
+uintptr_t kwfex_abi10_cir_private_write_stats(void) {
+    return (uintptr_t)cir_write_stats;
+}
+ #endif
 /* Schema: [version, valid, budget precheck, promotions, executor retries,
  * executor fatal, anomalies, reserved, status[64]]. The pinned dispatch
  * increments fallback_jit only for promotion, budget precheck and executor

@@ -22,7 +22,8 @@ jobs:
       UNKERNEL: ${{ github.workspace }}/upstream
       JOBS: '3'
       KWFEX_CIR_TRIAL: '1'
-      KWFEX_CIR_REASON_DIAGNOSTICS: ${{ github.ref == 'refs/heads/codex/cir-reason-diagnostics' && '1' || '0' }}
+      KWFEX_CIR_REASON_DIAGNOSTICS: ${{ (github.ref == 'refs/heads/codex/cir-reason-diagnostics' || github.ref == 'refs/heads/codex/cir-private-write') && '1' || '0' }}
+      KWFEX_CIR_PRIVATE_WRITES: ${{ github.ref == 'refs/heads/codex/cir-private-write' && '1' || '0' }}
       KWFEX_COMPARE_UPSTREAM: '1'
       BINARYEN_CORES: '2'
     steps:
@@ -87,7 +88,7 @@ jobs:
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
       - name: Check experimental CIR reason exports
-        if: github.ref == 'refs/heads/codex/cir-reason-diagnostics'
+        if: github.ref == 'refs/heads/codex/cir-reason-diagnostics' || github.ref == 'refs/heads/codex/cir-private-write'
         run: |
           node --input-type=module - <<'JS'
           import {readFileSync} from 'node:fs';
@@ -95,6 +96,8 @@ jobs:
           const names = new Set(WebAssembly.Module.exports(m).map(e => e.name));
           for (const name of ['kwfex_abi10_cir_reason_stats', 'kwfex_abi10_cir_preexec_auth_reject_stats'])
             if (!names.has(name)) throw Error('Missing ' + name);
+          if (process.env.KWFEX_CIR_PRIVATE_WRITES === '1' && !names.has('kwfex_abi10_cir_private_write_stats'))
+            throw Error('Missing private write diagnostics');
           JS
       - uses: actions/upload-artifact@v4
         with:

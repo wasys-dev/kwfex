@@ -170,6 +170,15 @@ if grep -qx 'CONFIG_SMP=y' "$kernel_out/.config" ||
 fi
 kernel_atomics=0
 if [[ ${KW_ATOMICS:-0} == 1 ]]; then kernel_atomics=1; fi
+private_writes=${KWFEX_CIR_PRIVATE_WRITES:-0}
+[[ $private_writes == 0 || $private_writes == 1 ]] || {
+  echo 'KWFEX_CIR_PRIVATE_WRITES must be 0 or 1' >&2; exit 2;
+}
+if (( private_writes )) && {
+  [[ ${KWFEX_CIR_TRIAL:-0} != 1 || ${KWFEX_CIR_REASON_DIAGNOSTICS:-0} != 1 ]] || (( kernel_atomics ));
+}; then
+  echo 'CIR private writes require the reason trial and non-atomic single-CPU kernel' >&2; exit 2
+fi
 
 echo "== build ARM64-only kwemu (JIT enabled) =="
 zig_args=(-Dkwemu-x86=false -Dkwemu-jit=true -Dlib-optimize=ReleaseFast -Doptimize=ReleaseFast)
@@ -284,6 +293,7 @@ if [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]; then
   if [[ ${KWFEX_CIR_REASON_DIAGNOSTICS:-0} == 1 ]]; then
     common+=(-DKWFEX_CIR_REASON_DIAGNOSTICS=1)
   fi
+  if (( private_writes )); then common+=(-DKWFEX_CIR_PRIVATE_WRITES=1); fi
   members+=("$WAFEX_CPU/cir-linux/cold.o")
   stack_audit_objects+=("$WAFEX_CPU/cir-linux/cold.o")
 fi
@@ -376,6 +386,18 @@ done
 "$tc/clang" "${common[@]}" -c "$here/wasm/kwfex_glue.c" -o "$out/kwfex_glue.o"
 "$tc/clang" "${common[@]}" -DKWFEX_SLOT_POOL="$WAFEX_SLOT_POOL" -DKWFEX_SLOT_MAX="$WAFEX_SLOT_POOL" -DKWFEX_SLOT_HOST_MODULE=unkernel \
   -c "$here/wasm/slot_manager.c" -o "$out/slot_manager.o"
+if (( private_writes )); then
+  # Compile the read-only VMA/page proof against this kernel's own headers
+  # and configuration. The source remains outside the Linux checkout.
+  helper="$scratch/cir-kbuild"
+  mkdir -p "$helper"
+  cp "$here/wasm/cir_private_page.c" "$helper/"
+  printf 'obj-y := cir_private_page.o\n' > "$helper/Kbuild"
+  "${make_cmd[@]}" prepare
+  "${make_cmd[@]}" M="$helper" cir_private_page.o
+  [[ -f "$helper/cir_private_page.o" ]] || { echo 'missing CIR MM helper' >&2; exit 2; }
+  add_member cir "$helper/cir_private_page.o"
+fi
 python3 "$here/../../test/wafex/verify-wasm-stack.py" "$wasm_objdump" \
   "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/kwfex_glue.o"
 [[ $("$tc/llvm-nm" "$out/abi10_cpu_backend.o" | awk '$2 == "T" && $3 ~ /^kw_x64_/ { n++ } END { print n+0 }') == 8 ]] || {
