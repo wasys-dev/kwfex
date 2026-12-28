@@ -121,6 +121,9 @@ try {
   stage = 'scope';
   if (arm === 'candidate') {
     assert.equal(typeof ex?.kwfex_abi10_cir_private_scope_set, 'function');
+    assert.equal(typeof ex.kwfex_abi10_cir_private_control, 'function');
+    assert.equal(ex.kwfex_abi10_cir_private_control(2), 0);
+    assert.equal(ex.kwfex_abi10_cir_private_control(1), 1);
     assert.equal(ex.kwfex_abi10_cir_private_scope_set(...pcs), 1);
   }
   scopeStats();
@@ -152,6 +155,36 @@ try {
         mmRejects:mmDelta(beforeMM, afterMM, index)});
     }
   }
+  // Compare the same kernel, compiler, disk and guest workload with just
+  // private-write authorization toggled. Reverse order on alternate pairs.
+  const paired = [];
+  if (arm === 'candidate') {
+    const repetitions = 32;
+    for (let round = 1; round <= 4; ++round) {
+      for (const policy of round % 2 ? ['off', 'on'] : ['on', 'off']) {
+        stage = 'pair_' + round + '_' + policy;
+        assert.equal(ex.kwfex_abi10_cir_private_control(policy === 'on' ? 1 : 0), 1);
+        const beforeScope = scopeStats(), beforeMM = mmStats(), beforeExec = execution(), startOffset = serial.length;
+        const end = new RegExp('\\nCIR_PRIVATE_PAIR_DONE_' + round + '_' + policy + '_(\\d+)\\n');
+        const waiting = waitFor(() => end.exec(serial.slice(startOffset)), 45000);
+        const start = performance.now();
+        vm.write('n=0; while [ "$n" -lt ' + repetitions + ' ]; do /cir-private-fixture t || break; ' +
+          'n=$((n+1)); done; printf \'CIR_PRIVATE_PAIR_DONE_%s_%s_%s\\n\' ' + round + ' ' + policy + ' "$n"\n');
+        const match = await waiting;
+        const elapsedMs = Number((performance.now() - start).toFixed(3));
+        const tail = serial.slice(startOffset);
+        assert.equal(Number(match[1]), repetitions);
+        assert.equal(tail.split('\n').filter(line => line === 'CIR_PRIVATE_FIXTURE_T_OK').length, repetitions);
+        const scope = scopeDelta(beforeScope, scopeStats(), 0);
+        if (policy === 'off') assert.equal(scope.committedStores, 0);
+        paired.push({round, policy, repetitions, elapsedMs, correct:true, exitStatus:0,
+          scope, mmRejects:mmDelta(beforeMM, mmStats(), 0), execution:delta(beforeExec, execution())});
+      }
+    }
+    assert(paired.filter(r => r.policy === 'on').some(r => r.scope.committedStores > 0),
+      'enabled paired run did not commit through CIR');
+    assert.equal(ex.kwfex_abi10_cir_private_control(0), 1);
+  }
   stage = 'shutdown';
   vm.write('sync; poweroff -f\n');
   const shutdown = await waitFor(() => exitState, 45000);
@@ -161,7 +194,7 @@ try {
   assert(vm.slotStats && vm.slotStats.active === 0 && vm.slotStats.installed === vm.slotStats.released);
   assert(rows.every(r => r.execution.rollbackFailed === 0));
   stage = 'validate';
-  const report = {arm, bootMs:Number(bootMs.toFixed(3)), rows, exit:0, closed:true,
+  const report = {arm, bootMs:Number(bootMs.toFixed(3)), rows, paired, exit:0, closed:true,
     slotStats:vm.slotStats};
   console.log(JSON.stringify(report));
   if (arm === 'candidate') {

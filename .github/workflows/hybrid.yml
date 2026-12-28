@@ -107,7 +107,7 @@ jobs:
           for (const name of ['kwfex_abi10_cir_reason_stats', 'kwfex_abi10_cir_preexec_auth_reject_stats'])
             if (!names.has(name)) throw Error('Missing ' + name);
           if (process.env.KWFEX_CIR_PRIVATE_WRITES === '1')
-            for (const name of ['kwfex_abi10_cir_private_write_stats', 'kwfex_abi10_cir_private_mm_reasons'])
+            for (const name of ['kwfex_abi10_cir_private_control', 'kwfex_abi10_cir_private_write_stats', 'kwfex_abi10_cir_private_mm_reasons'])
               if (!names.has(name)) throw Error('Missing private write diagnostics');
           JS
       - name: Build and verify private write guest controls

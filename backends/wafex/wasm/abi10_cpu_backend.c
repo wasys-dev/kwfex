@@ -227,6 +227,8 @@ static uint64_t cir_reason_diag[72];
 static uint64_t cir_exec_status[64];
 static uint64_t cir_exec_retry, cir_exec_fatal, cir_exec_anomaly;
 #if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
+/* Explicit CI control; the default remains the original read-only executor. */
+static unsigned cir_private_enabled;
 static int cir_private_execute(uint8_t *frame, size_t frame_size,
                                const uint8_t *buf, size_t buf_len, uint32_t budget,
                                const struct WafexCirMemOpsMirror *ops,
@@ -237,7 +239,9 @@ static int cir_reason_execute(uint8_t *frame, size_t frame_size,
                               const struct WafexCirMemOpsMirror *ops,
                               struct WafexCirExecResultMirror *out) {
 #if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
-    const int ok = cir_private_execute(frame, frame_size, buf, buf_len, budget, ops, out);
+    const int ok = cir_private_enabled
+        ? cir_private_execute(frame, frame_size, buf, buf_len, budget, ops, out)
+        : WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, ops, out);
 #else
     const int ok = WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, ops, out);
 #endif
@@ -2449,6 +2453,12 @@ uintptr_t kwfex_abi10_cir_exec_stats(void) {
 
 #if defined(KWFEX_CIR_REASON_DIAGNOSTICS) && KWFEX_CIR_REASON_DIAGNOSTICS
 #if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
+__attribute__((export_name("kwfex_abi10_cir_private_control")))
+int kwfex_abi10_cir_private_control(unsigned enabled) {
+    if (enabled > 1u || active_call || cir_write_busy) return 0;
+    cir_private_enabled = enabled;
+    return 1;
+}
 __attribute__((export_name("kwfex_abi10_cir_private_write_stats")))
 uintptr_t kwfex_abi10_cir_private_write_stats(void) {
     return (uintptr_t)cir_write_stats;
