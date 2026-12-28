@@ -95,7 +95,9 @@ function execution() {
   assert(e?.stats && e.mode === 'hybrid');
   return {calls:e.calls, blocks:e.stats.blocksExecuted, insns:e.stats.insnsExecuted,
     fallback:e.stats.fallbackJit, promotions:e.stats.promoteRequests,
-    coldCompiles:e.cold?.compileCalls ?? 0, jitCompiles:e.calls - (e.cold?.compileCalls ?? 0),
+    // executionStats.calls wraps the linked JIT compiler; the cold bridge
+    // invokes the original compiler separately and counts its own calls.
+    coldCompiles:e.cold?.compileCalls ?? 0, jitCompiles:e.calls,
     rollbackFailed:e.stats.rollbackFailed};
 }
 function delta(before, after) {

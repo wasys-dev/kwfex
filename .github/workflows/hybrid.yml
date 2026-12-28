@@ -171,13 +171,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api repos/wasys-dev/kwfex/actions/runs/52236578089 |
-            jq -e '.head_sha == "015f29343f871cc92c5d3448e9b7847e45230489" and
+          gh api repos/wasys-dev/kwfex/actions/runs/52254184297 |
+            jq -e '.head_sha == "868df456f448d1e05f68acd3b7583f9b4bd8d1ab" and
               .path == ".github/workflows/hybrid.yml"'
-          gh api repos/wasys-dev/kwfex/actions/runs/52236578089/jobs |
+          gh api repos/wasys-dev/kwfex/actions/runs/52254184297/jobs |
             jq -e 'any(.jobs[]; .name == "build" and .conclusion == "success")'
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18025139683/zip > "$RUNNER_TEMP/candidate.zip"
-          echo "96b7b2e57fc820dc00165a71680447b5a5a80dbf3b419b00d2d2d7ad9ce7b6f3  $RUNNER_TEMP/candidate.zip" | sha256sum -c -
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18032878498/zip > "$RUNNER_TEMP/candidate.zip"
+          echo "4cd14e40d349857bc341f84b05542cbca9faaf94148cde01010ef1139da2e1b4  $RUNNER_TEMP/candidate.zip" | sha256sum -c -
           mkdir "$RUNNER_TEMP/candidate-bundle"
           unzip -q "$RUNNER_TEMP/candidate.zip" -d "$RUNNER_TEMP/candidate-bundle"
       - name: Verify baseline and candidate inputs
