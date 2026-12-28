@@ -173,6 +173,10 @@ __attribute__((export_name("kwfex_abi10_hard_flush_diag")))
 uintptr_t kwfex_abi10_hard_flush_diag(void) {
     return (uintptr_t)kwfex_mm_hard_diag;
 }
+__attribute__((export_name("kwfex_abi10_kwrite_provenance")))
+uintptr_t kwfex_abi10_kwrite_provenance(void) {
+    return (uintptr_t)&kwfex_kwrite_provenance;
+}
 __attribute__((export_name("kwfex_abi10_hard_poll_diag")))
 uintptr_t kwfex_abi10_hard_poll_diag(void) {
     return (uintptr_t)hard_poll_diag;
@@ -1252,10 +1256,18 @@ static int mode0_sync_invalidation(void *opaque, uint64_t *out_epoch,
     if (had_epoch && wafex_cache.have_epoch &&
         wafex_cache.last_code_gen != old_code_gen &&
         wafex_cache.stats.flush_all_evictions >= old_flush_all_evictions) {
-        uint32_t reason = kwfex_mm_classify_rebind_reject(1u, 1u, 0u);
-        rebind_reject_diag[reason] +=
+        uint64_t evicted_entries =
             wafex_cache.stats.flush_all_evictions - old_flush_all_evictions;
+        uint32_t reason = kwfex_mm_classify_rebind_reject(1u, 1u, 0u);
+        rebind_reject_diag[reason] += evicted_entries;
+        if (active_call)
+            kwfex_mm_note_coarse_evictions(active_call->tracker, old_code_gen,
+                                           wafex_cache.last_code_gen,
+                                           evicted_entries);
     }
+    // Provenance emitted before this poll is now either attributed to this
+    // coarse-generation flush or known to have produced no global eviction.
+    kwfex_kwrite_provenance.reserved = kwfex_kwrite_provenance.count;
 #endif
     if (wafex_cache.stats.invalidations > before &&
         !phase_first_eviction_owner)

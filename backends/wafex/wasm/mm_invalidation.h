@@ -220,6 +220,58 @@ struct kwfex_syscall_record {
     uint64_t return_rip;
     uint64_t saved_rsp;
 };
+struct kwfex_mm_tracker;
+
+// Diagnostic provenance for wildcard kernel-write invalidations. These reason
+// codes describe why a write could not be proven to a bounded destination; they
+// never select or relax an invalidation policy.
+enum kwfex_kwrite_provenance_reason {
+    KWFEX_KWRITE_PROV_UNCLASSIFIED = 0,
+    KWFEX_KWRITE_PROV_UNRECORDED_SYSCALL = 1,
+    KWFEX_KWRITE_PROV_UNHANDLED_SYSCALL = 2,
+    KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION = 3,
+    KWFEX_KWRITE_PROV_CALLBACK_MISSING = 4,
+    KWFEX_KWRITE_PROV_ADDRESS_OVERFLOW = 5,
+    KWFEX_KWRITE_PROV_LENGTH_TOO_LARGE = 6,
+    KWFEX_KWRITE_PROV_UNMAPPED_DESTINATION = 7,
+    KWFEX_KWRITE_PROV_EXEC_OVERLAP = 8,
+    KWFEX_KWRITE_PROV_REDIRECTED_RETURN = 9,
+    KWFEX_KWRITE_PROV_MT_UNSAFE = 10,
+    KWFEX_KWRITE_PROV_TABLE_OVERFLOW = 11,
+    KWFEX_KWRITE_PROV_UNKNOWN_IOCTL = 12,
+    KWFEX_KWRITE_PROV_UNKNOWN_COMMAND = 13,
+    KWFEX_KWRITE_PROV_REBIND_GUARD = 14,
+    KWFEX_KWRITE_PROV_REBINDABLE_WILDCARD = 15,
+    KWFEX_KWRITE_PROV_EXIT_CLEARTID_GUARD = 16,
+    KWFEX_KWRITE_PROV_EXECVE_REPLACED_MM = 17,
+};
+
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+#define KWFEX_KWRITE_PROVENANCE_CAP 512u
+struct kwfex_kwrite_provenance_entry {
+    uint64_t seq;
+    uint64_t as_id;
+    uint64_t coarse_code_gen;
+    uint64_t syscall_nr;
+    uint64_t args[5]; // Syscall arg0..arg4 captured by this adapter boundary.
+    uint64_t reason_code;
+    uint64_t inv_kind;
+    uint64_t evicted_entries_delta;
+    uint64_t superseded_by_seq;
+};
+struct kwfex_kwrite_provenance_buffer {
+    uint64_t schema;
+    uint64_t count;
+    uint64_t overflow;
+    uint64_t reserved;
+    struct kwfex_kwrite_provenance_entry entries[KWFEX_KWRITE_PROVENANCE_CAP];
+};
+extern struct kwfex_kwrite_provenance_buffer kwfex_kwrite_provenance;
+void kwfex_mm_note_coarse_evictions(struct kwfex_mm_tracker *t,
+                                    uint64_t from_code_gen,
+                                    uint64_t to_code_gen,
+                                    uint64_t evicted_entries);
+#endif
 
 typedef uint64_t (*kwfex_va_to_pfn_fn)(void *opaque, uint64_t va, int *out_valid);
 typedef int (*kwfex_read_user_ro_fn)(void *opaque, uint64_t va, void *dst, uint64_t len);
@@ -282,7 +334,9 @@ struct kwfex_mm_tracker {
     uint64_t prctl_wildcard_overflow_count;
     uint64_t diag_sc_nr;
     uint64_t diag_sc_arg0;
+    uint64_t diag_sc_args[5];
     uint32_t diag_sc_valid;
+    uint32_t diag_kwrite_reason;
     uint32_t diag_mt_reason_bits;
     uint64_t diag_mt_reason_counts[KWFEX_MT_DIAG_REASON_COUNT];
     uint64_t count_data_cache_flush;

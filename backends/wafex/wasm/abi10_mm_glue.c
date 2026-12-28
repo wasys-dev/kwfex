@@ -362,6 +362,10 @@ void kwfex_abi10_code_written(void *cpu, uint64_t host, uint64_t len) {
         // (normal targeted PFN branch below keeps flush-before-kWrite ordering).
         ++abi10_inv_reason_counts[KWFEX_INV_REASON_KWRITE_WILDCARD];
         abi10_discard_pending_range_for_full_flush(s);
+        // This callback is an external physical-write notification, not a
+        // syscall return. Avoid attributing its wildcard to stale syscall args.
+        s->tracker.diag_sc_valid = 0u;
+        s->tracker.diag_kwrite_reason = KWFEX_KWRITE_PROV_UNRECORDED_SYSCALL;
         kwfex_mm_on_syscall_return(&s->tracker, 1);
         if (g_phys_invalidate)
             g_phys_invalidate(g_phys_invalidate_ud, 0, UINT64_MAX);

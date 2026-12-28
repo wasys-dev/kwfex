@@ -46,6 +46,47 @@ function counters(fn, n) {
   assert(values.every(Number.isSafeInteger));
   return values;
 }
+function readKwriteProvenance() {
+  const fn = instance.exports.kwfex_abi10_kwrite_provenance;
+  assert.equal(typeof fn, 'function');
+  const ptr = Number(fn()) >>> 0;
+  assert(ptr && !(ptr % 8) && ptr + 4 * 8 <= memory.buffer.byteLength);
+  const head = new BigUint64Array(memory.buffer, ptr, 4);
+  const count = Number(head[1]), overflow = Number(head[2]);
+  assert.equal(Number(head[0]), 1, 'wildcard KWRITE provenance schema mismatch');
+  assert(count <= 512, 'wildcard KWRITE provenance buffer count is invalid');
+  assert.equal(overflow, 0, 'wildcard KWRITE provenance buffer overflowed');
+  const wordsPerEntry = 13;
+  assert(ptr + (4 + count * wordsPerEntry) * 8 <= memory.buffer.byteLength);
+  const words = new BigUint64Array(memory.buffer, ptr, 4 + count * wordsPerEntry);
+  const reasons = {
+    0:'unclassified', 1:'unrecorded_syscall', 2:'unhandled_syscall',
+    3:'argument_validation', 4:'pfn_callback_missing', 5:'address_overflow',
+    6:'length_too_large_or_unknown', 7:'unmapped_destination',
+    8:'executable_pfn_overlap', 9:'redirected_return', 10:'shared_mm_safety',
+    11:'pfn_table_overflow', 12:'unknown_ioctl_request', 13:'unknown_command',
+    14:'rebind_guard', 15:'rebindable_wildcard', 16:'exit_cleartid_guard',
+    17:'execve_replaced_mm'
+  };
+  const invKinds = {5:'KERNEL_WRITE', 8:'KERNEL_WRITE_REBINDABLE'};
+  const events = [];
+  for (let i = 0; i < count; ++i) {
+    const off = 4 + i * wordsPerEntry;
+    const v = Array.from(words.slice(off, off + wordsPerEntry));
+    const [seq, asId, coarseCodeGen, nr, arg0, arg1, arg2, arg3, arg4,
+      reasonCode, invKind, evictedEntriesDelta, supersededBySeq] = v;
+    events.push({seq:Number(seq), asid:Number(asId),
+      coarse_code_gen:Number(coarseCodeGen),
+      syscall_nr:nr === (1n << 64n) - 1n ? null : Number(nr),
+      arg0:arg0.toString(), arg1:arg1.toString(), arg2:arg2.toString(),
+      arg3:arg3.toString(), arg4:arg4.toString(),
+      reason_code:Number(reasonCode), reason:reasons[Number(reasonCode)] ?? `unknown_${reasonCode}`,
+      invalidation:invKinds[Number(invKind)] ?? `kind_${invKind}`,
+      evicted_entries_delta:Number(evictedEntriesDelta),
+      superseded_by_seq:supersededBySeq ? Number(supersededBySeq) : null});
+  }
+  return {count, overflow, events};
+}
 function sample() {
   const ex = instance.exports;
   const hard = counters(ex.kwfex_abi10_hard_flush_diag, 554);
@@ -58,12 +99,13 @@ function sample() {
   const redirect = counters(ex.kwfex_abi10_flush_nr_diag, 51);
   const signal14 = counters(ex.kwfex_abi10_signal14_stats, 5);
   const reasons = counters(ex.kwfex_abi10_inv_reason_counts, 9);
+  const provenance = readKwriteProvenance();
   assert.equal(signal14[0], 1);
   const signal = [];
   for (let i = 0; i < 16; i += 2) {
     if (redirect[i + 1]) signal.push([redirect[i], redirect[i + 1]]);
   }
-  return {hard, poll, signal14, reasons, rebindRejects,
+  return {hard, poll, signal14, reasons, rebindRejects, provenance,
     rebindHashMismatches:flush[30], rebindPermModeRejects:flush[31],
     evicted:flush[0], invalidated:flush[4],
     rebind:flush[6], installs:backend[17], jit:vm.executionStats.calls,
@@ -86,6 +128,10 @@ function diff(a, b) {
   assert(d.every(n => n >= 0) && p.every(n => n >= 0));
   assert(r.every(n => n >= 0));
   assert(rr.every(n => n >= 0));
+  assert.equal(b.provenance.overflow, a.provenance.overflow,
+    'wildcard KWRITE provenance buffer overflowed');
+  assert(b.provenance.count >= a.provenance.count,
+    'wildcard KWRITE provenance counter moved backwards');
   assert.equal(d[1], d[2] + d[3]);
   const sources = {hostReset:d[4], tlb:d[5], syscallReturn:d[6],
     syscallEntry:d[7], rebindFallback:d[8]};
@@ -121,6 +167,8 @@ function diff(a, b) {
     signalRedirects:b.redirects-a.redirects, signalOtherNrs:signalNrs,
     signal14:{enabled:s[1], attempts:s[2], validated:s[3], fallback:s[4]},
     ioctlRequests, ioctlRequestOverflow:b.hard[553]-a.hard[553],
+    wildcardKWriteProvenance:b.provenance.events.slice(a.provenance.count,
+      b.provenance.count),
     invalidationReasons:{pureUnbindPgd:r[0], vforkSharedMm:r[1], wait4:r[2],
       kwriteRange:r[3], kwriteWildcard:r[4], rangeUpgrade:r[5],
       unsafePendingWrite:r[6], unknownFull:r[7], execHardFallback:r[8]}};
@@ -277,7 +325,11 @@ printf 'HARD_FLUSH_%s\n' READY`;
   assert(rows.some(r => r.policy === 'on' && r.signal14.validated > 0), 'no validated signal return');
   assert(rows.filter(r => r.policy === 'off').every(r => r.signal14.attempts === 0));
   assert.equal(instance.exports.kwfex_abi10_signal14_set(0), 1);
-  console.log(JSON.stringify({stage:'ab_complete', compilerSha256, rows, ioctlRequests}));
+  const wildcardProvenance5v5 = rows.flatMap(row =>
+    row.wildcardKWriteProvenance.map(event => ({round:row.round,
+      policy:row.policy, ...event})));
+  console.log(JSON.stringify({stage:'ab_complete', compilerSha256, rows,
+    ioctlRequests, wildcardProvenance5v5}));
 
   // Force a fork-child exec of the same x86-64 ET_DYN BusyBox image. The
   // bounded trace records syscall/ASID events, executable PFNs, and reported
@@ -313,6 +365,12 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
     forkExecDelta.wafexRebindHashMismatches;
   forkExecTrace.wafexRebindPermModeRejects =
     forkExecDelta.wafexRebindPermModeRejects;
+  forkExecTrace.wildcardKWriteProvenance =
+    forkExecDelta.wildcardKWriteProvenance;
+  assert.equal(forkExecTrace.wildcardKWriteProvenance.filter(e =>
+    e.invalidation === 'KERNEL_WRITE').length,
+    forkExecTrace.kwriteWildcardEvents,
+    'fork/exec trace and provenance log disagree on hard wildcard KWRITEs');
   console.log(JSON.stringify({stage:'fork_exec_trace', forkExecTrace}));
   assert.equal(Number(probeMatch[1]), 0, 'BusyBox must be ET_DYN and fork/exec must succeed');
   assert(forkEntries.length > 0, 'no separate-mm fork syscall observed');
@@ -320,9 +378,10 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
   assert(forkExecTrace.readOnlyExecutedPfns > 0, 'no read-only executable PFNs observed');
   assert(forkExecTrace.repeatedReadOnlyPfnsAcrossAsids.length > 0,
     'same PIE PFNs were not observed in more than one ASID');
-  // This cache layer exposes hit totals but not a miss reason for generation
-  // rejects, so keep the causal lost-hit count explicitly unknown.
-  forkExecTrace.pfnRebindLossStrictlyAttributed = null;
+  forkExecTrace.coarseEvictionsByWildcard =
+    forkExecTrace.wildcardKWriteProvenance.filter(e => e.evicted_entries_delta > 0)
+      .map(e => ({seq:e.seq, syscall_nr:e.syscall_nr, reason:e.reason,
+        evicted_entries_delta:e.evicted_entries_delta}));
 
   stage = 'shutdown';
   vm.write('sync; poweroff -f\n');
@@ -331,7 +390,7 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
   assert(vm.compilerClosedClean);
   assert(vm.slotStats && vm.slotStats.active === 0 && vm.slotStats.installed === vm.slotStats.released);
   console.log(JSON.stringify({bootMs, compilerSha256, rows, ioctlRequests,
-    forkExecTrace, exit:0, closed:true}));
+    wildcardProvenance5v5, forkExecTrace, exit:0, closed:true}));
 } catch (error) {
   const category = error?.code === 'ERR_ASSERTION' ? 'assertion' :
     error instanceof WebAssembly.RuntimeError ? 'wasm_trap' :

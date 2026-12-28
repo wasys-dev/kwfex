@@ -28,6 +28,68 @@ static void kwfex_hd_ioctl_request(uint64_t request) {
 #else
 #define HD_INC(i) ((void)0)
 #endif
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+struct kwfex_kwrite_provenance_buffer kwfex_kwrite_provenance = {
+    .schema = 1u,
+};
+
+static void kwfex_kwrite_provenance_record(
+    const struct kwfex_mm_tracker *t, uint64_t seq, uint32_t kind) {
+    if (kwfex_kwrite_provenance.count >= KWFEX_KWRITE_PROVENANCE_CAP) {
+        ++kwfex_kwrite_provenance.overflow;
+        return;
+    }
+    struct kwfex_kwrite_provenance_entry *entry =
+        &kwfex_kwrite_provenance.entries[kwfex_kwrite_provenance.count++];
+    entry->seq = seq;
+    entry->as_id = t->active_as_id;
+    entry->coarse_code_gen = t->coarse_code_gen;
+    entry->syscall_nr = t->diag_sc_valid ? t->diag_sc_nr : ~0ULL;
+    for (uint32_t i = 0; i < 5u; ++i)
+        entry->args[i] = t->diag_sc_valid ? t->diag_sc_args[i] : 0ULL;
+    entry->reason_code = t->diag_sc_valid
+        ? t->diag_kwrite_reason : KWFEX_KWRITE_PROV_UNRECORDED_SYSCALL;
+    entry->inv_kind = kind;
+    entry->evicted_entries_delta = 0ULL;
+    entry->superseded_by_seq = 0ULL;
+}
+
+void kwfex_mm_note_coarse_evictions(struct kwfex_mm_tracker *t,
+                                    uint64_t from_code_gen,
+                                    uint64_t to_code_gen,
+                                    uint64_t evicted_entries) {
+    (void)t;
+    if (to_code_gen <= from_code_gen)
+        return;
+    struct kwfex_kwrite_provenance_entry *owner = 0;
+    uint64_t start = kwfex_kwrite_provenance.reserved;
+    uint64_t end = kwfex_kwrite_provenance.count;
+    if (start > end)
+        start = end;
+    for (uint64_t i = start; i < end; ++i) {
+        struct kwfex_kwrite_provenance_entry *entry =
+            &kwfex_kwrite_provenance.entries[i];
+        if (entry->inv_kind == KWFEX_INV_KERNEL_WRITE &&
+            entry->seq > from_code_gen && entry->seq <= to_code_gen) {
+            entry->superseded_by_seq = to_code_gen;
+            if (entry->seq == to_code_gen)
+                owner = entry;
+        }
+    }
+    kwfex_kwrite_provenance.reserved = end;
+    if (owner) {
+        owner->evicted_entries_delta = evicted_entries;
+        owner->superseded_by_seq = 0ULL;
+    }
+}
+#endif
+
+static void kwfex_kwrite_set_reason(struct kwfex_mm_tracker *t,
+                                    enum kwfex_kwrite_provenance_reason reason) {
+    if (t)
+        t->diag_kwrite_reason = (uint32_t)reason;
+}
+
 #if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG
 struct kwfex_fork_exec_trace_buffer kwfex_fork_exec_trace;
 
@@ -317,6 +379,11 @@ static void kwfex_emit(struct kwfex_mm_tracker *t, enum kwfex_inv_kind kind,
     ev->_pad = 0;
     FET_RECORD(t, KWFEX_FET_INVALIDATION, (uint64_t)kind, va_start,
                va_end, phys_pfn, 0u);
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    if ((kind == KWFEX_INV_KERNEL_WRITE ||
+         kind == KWFEX_INV_KERNEL_WRITE_REBINDABLE) && phys_pfn == 0ULL)
+        kwfex_kwrite_provenance_record(t, seq, (uint32_t)kind);
+#endif
 }
 
 // Emit a rebindable wildcard kernel write (kind 8u, preserving coarse_code_gen
@@ -359,6 +426,8 @@ static void kwfex_emit_kwrite_rebindable(struct kwfex_mm_tracker *t) {
     kwfex_write_pfns_clear(t);
     ++t->count_kernel_write;
     kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+    if (t->diag_kwrite_reason == KWFEX_KWRITE_PROV_UNCLASSIFIED)
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_REBINDABLE_WILDCARD);
 #ifdef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
     if (!t->exec_pfn_overflowed && !t->active_write_overflowed &&
         !t->mt_pending_write_overflowed) {
@@ -367,6 +436,9 @@ static void kwfex_emit_kwrite_rebindable(struct kwfex_mm_tracker *t) {
         return;
     }
 #endif
+    if (t->diag_kwrite_reason == KWFEX_KWRITE_PROV_UNCLASSIFIED ||
+        t->diag_kwrite_reason == KWFEX_KWRITE_PROV_REBINDABLE_WILDCARD)
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_REBIND_GUARD);
     HD_INC(KWFEX_HD_REBIND_FALLBACK);
     kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
 }
@@ -464,6 +536,8 @@ static void kwfex_mark_pgd_unsafe(struct kwfex_mm_tracker *t) {
 void kwfex_mm_on_set_pgd(struct kwfex_mm_tracker *t, uint64_t pgd) {
     if (t->initialized && t->active_pgd == pgd && t->active_as_id != 0)
         return;
+    uint32_t preserve_exec_diag = t->syscall_pending && t->syscall_has_record &&
+        (t->pending_syscall.nr == 59ULL || t->pending_syscall.nr == 322ULL);
     // Persist unsafe pending-write state before switching away (W39b #3108).
     if (t->initialized && t->pgd_has_unsafe_pending_write)
         kwfex_unsafe_pgd_record(t, t->active_pgd);
@@ -485,7 +559,13 @@ void kwfex_mm_on_set_pgd(struct kwfex_mm_tracker *t, uint64_t pgd) {
     t->syscall_pending = 0;
     t->syscall_has_record = 0;
     t->syscall_entry_checked = 0;
-    t->diag_sc_valid = 0u;
+    if (preserve_exec_diag) {
+        t->diag_sc_valid = 1u;
+        t->diag_kwrite_reason = KWFEX_KWRITE_PROV_EXECVE_REPLACED_MM;
+    } else {
+        t->diag_sc_valid = 0u;
+        t->diag_kwrite_reason = KWFEX_KWRITE_PROV_UNRECORDED_SYSCALL;
+    }
     // Restore shared-mm and unsafe pending-write state persistently across PGD A->B->A
     // (18:52 Patrol #3097 + W39b #3108).
     t->pgd_multithreaded = (t->mt_pgd_overflowed || kwfex_mt_pgd_contains(t, pgd)) ? 1u : 0u;
@@ -604,6 +684,15 @@ static void kwfex_mm_mark_syscall_x86_core(struct kwfex_mm_tracker *t, uint64_t 
     t->pending_syscall.arg4 = arg4;
     t->pending_syscall.return_rip = return_rip;
     t->pending_syscall.saved_rsp = saved_rsp;
+    t->diag_sc_nr = nr;
+    t->diag_sc_arg0 = arg0;
+    t->diag_sc_args[0] = arg0;
+    t->diag_sc_args[1] = arg1;
+    t->diag_sc_args[2] = arg2;
+    t->diag_sc_args[3] = arg3;
+    t->diag_sc_args[4] = arg4;
+    t->diag_sc_valid = 1u;
+    t->diag_kwrite_reason = KWFEX_KWRITE_PROV_UNCLASSIFIED;
     if (nr == 56ULL || nr == 57ULL || nr == 435ULL ||
         nr == 59ULL || nr == 322ULL)
         FET_RECORD(t, KWFEX_FET_SYSCALL_ENTRY, nr, arg1, arg2, arg3, arg0);
@@ -854,6 +943,7 @@ void kwfex_mm_mark_syscall_x86_checked_ex(struct kwfex_mm_tracker *t, uint64_t n
         kwfex_exec_pfns_clear(t);
         kwfex_write_pfns_clear(t);
         ++t->count_kernel_write;
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_MT_UNSAFE);
         kwfex_inv_reason_bump(t, nr == 61ULL
                                      ? KWFEX_INV_REASON_WAIT4
                                      : KWFEX_INV_REASON_VFORK_SHARED_MM);
@@ -894,11 +984,13 @@ void kwfex_mm_mark_syscall_x86_checked_ex(struct kwfex_mm_tracker *t, uint64_t n
         // rebindable kind 8u (if enabled); on saw_exec keep hard 5u!
         t->syscall_entry_checked = 0;
         if (!t->pgd_has_unsafe_pending_write && !t->pending_entry_saw_exec) {
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNMAPPED_DESTINATION);
             kwfex_emit_kwrite_rebindable(t);
         } else {
             kwfex_exec_pfns_clear(t);
             kwfex_write_pfns_clear(t);
             ++t->count_kernel_write;
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_MT_UNSAFE);
             kwfex_inv_reason_bump(t, KWFEX_INV_REASON_UNSAFE_PENDING_WR);
             HD_INC(KWFEX_HD_SYSCALL_ENTRY);
             kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
@@ -913,6 +1005,9 @@ void kwfex_mm_mark_syscall_x86_checked_ex(struct kwfex_mm_tracker *t, uint64_t n
         kwfex_exec_pfns_clear(t);
         kwfex_write_pfns_clear(t);
         ++t->count_kernel_write;
+        kwfex_kwrite_set_reason(t, t->pending_entry_saw_exec
+            ? KWFEX_KWRITE_PROV_EXEC_OVERLAP
+            : KWFEX_KWRITE_PROV_MT_UNSAFE);
         kwfex_inv_reason_bump(t, KWFEX_INV_REASON_UNSAFE_PENDING_WR);
         HD_INC(KWFEX_HD_SYSCALL_ENTRY);
         kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
@@ -941,12 +1036,13 @@ void kwfex_mm_on_syscall_return(struct kwfex_mm_tracker *t, int may_write_user) 
     uint32_t had_diag = t->diag_sc_valid;
     uint64_t diag_nr = t->diag_sc_nr;
     uint64_t diag_arg0 = t->diag_sc_arg0;
-    t->diag_sc_valid = 0u;
     t->syscall_pending = 0;
     t->syscall_has_record = 0;
     t->syscall_entry_checked = 0;
-    if (!may_write_user)
+    if (!may_write_user) {
+        t->diag_sc_valid = 0u;
         return;
+    }
     if (had_diag) {
         kwfex_top_nr_record(t->kwrite_wildcard_top_nrs,
                             &t->kwrite_wildcard_overflow_count, diag_nr);
@@ -971,6 +1067,7 @@ void kwfex_mm_on_syscall_return(struct kwfex_mm_tracker *t, int may_write_user) 
     kwfex_hd_syscall(had_diag, diag_nr);
 #endif
     kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
+    t->diag_sc_valid = 0u;
 }
 
 static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
@@ -982,9 +1079,16 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         return 0;
     }
     if (t->exec_pfn_overflowed || !va_to_pfn || buf > ~0ULL - (len - 1ULL)) {
-        if (t->exec_pfn_overflowed) HD_INC(KWFEX_HD_RANGE_FAILURES);
-        else if (!va_to_pfn) HD_INC(KWFEX_HD_RANGE_FAILURES + 1);
-        else HD_INC(KWFEX_HD_RANGE_FAILURES + 2);
+        if (t->exec_pfn_overflowed) {
+            HD_INC(KWFEX_HD_RANGE_FAILURES);
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_TABLE_OVERFLOW);
+        } else if (!va_to_pfn) {
+            HD_INC(KWFEX_HD_RANGE_FAILURES + 1);
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_CALLBACK_MISSING);
+        } else {
+            HD_INC(KWFEX_HD_RANGE_FAILURES + 2);
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_ADDRESS_OVERFLOW);
+        }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -994,6 +1098,7 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
     uint64_t pages = ((last_page - start) >> 12) + 1ULL;
     if (pages > KWFEX_SYSCALL_MAX_CHECK_PAGES) {
         HD_INC(KWFEX_HD_RANGE_FAILURES + 3);
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_LENGTH_TOO_LARGE);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -1002,8 +1107,13 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         uint64_t va = start + (i << 12);
         uint64_t pfn = va_to_pfn(opaque, va, &valid);
         if (!valid || kwfex_mm_is_exec_pfn(t, pfn)) {
-            if (!valid) HD_INC(KWFEX_HD_RANGE_FAILURES + 4);
-            else HD_INC(KWFEX_HD_RANGE_FAILURES + 5);
+            if (!valid) {
+                HD_INC(KWFEX_HD_RANGE_FAILURES + 4);
+                kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNMAPPED_DESTINATION);
+            } else {
+                HD_INC(KWFEX_HD_RANGE_FAILURES + 5);
+                kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_EXEC_OVERLAP);
+            }
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
@@ -1026,6 +1136,9 @@ static int kwfex_target_user_write_range(struct kwfex_mm_tracker *t,
     }
     if (!va_to_pfn || buf > ~0ULL - (len - 1ULL)) {
         HD_INC(KWFEX_HD_RANGE_FAILURES + (!va_to_pfn ? 1 : 2));
+        kwfex_kwrite_set_reason(t, !va_to_pfn
+            ? KWFEX_KWRITE_PROV_CALLBACK_MISSING
+            : KWFEX_KWRITE_PROV_ADDRESS_OVERFLOW);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -1034,6 +1147,7 @@ static int kwfex_target_user_write_range(struct kwfex_mm_tracker *t,
     uint64_t pages = ((last - start) >> 12) + 1ULL;
     if (pages > 2ULL) {
         HD_INC(KWFEX_HD_RANGE_FAILURES + 3);
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_LENGTH_TOO_LARGE);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -1043,6 +1157,9 @@ static int kwfex_target_user_write_range(struct kwfex_mm_tracker *t,
         uint64_t pfn = va_to_pfn(opaque, start + (i << 12), &valid);
         if (!valid || pfn == 0ULL || pfn >= (~0ULL >> 12)) {
             HD_INC(KWFEX_HD_RANGE_FAILURES + 4);
+            kwfex_kwrite_set_reason(t, !valid
+                ? KWFEX_KWRITE_PROV_UNMAPPED_DESTINATION
+                : KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION);
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
@@ -1147,6 +1264,8 @@ static int kwfex_syscall_is_blocking_user_write(uint64_t nr) {
 
 static void kwfex_record_signal_redirect_nr(struct kwfex_mm_tracker *t,
                                             uint64_t nr) {
+    if (t->diag_kwrite_reason == KWFEX_KWRITE_PROV_UNCLASSIFIED)
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_REDIRECTED_RETURN);
     ++t->count_signal_redirect;
     if (nr == 61ULL)       ++t->count_signal_redirect_by_nr[0];
     else if (nr == 130ULL) ++t->count_signal_redirect_by_nr[1];
@@ -1235,12 +1354,19 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
     t->pending_clone3_saw_exec = 0;
     t->diag_sc_valid = 0u;
     if (!sc) {
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNRECORDED_SYSCALL);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
     t->diag_sc_nr = sc->nr;
     t->diag_sc_arg0 = sc->arg0;
+    t->diag_sc_args[0] = sc->arg0;
+    t->diag_sc_args[1] = sc->arg1;
+    t->diag_sc_args[2] = sc->arg2;
+    t->diag_sc_args[3] = sc->arg3;
+    t->diag_sc_args[4] = sc->arg4;
     t->diag_sc_valid = 1u;
+    kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNCLASSIFIED);
     if (sc->nr == 56ULL || sc->nr == 57ULL || sc->nr == 435ULL ||
         sc->nr == 59ULL || sc->nr == 322ULL)
         FET_RECORD(t, KWFEX_FET_SYSCALL_RETURN, sc->nr, 0u, 0u, 0u,
@@ -1284,14 +1410,18 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
         }
         if (sc->nr == 435ULL && !entry_clone3_ok) {
             if (!entry_clone3_saw_exec && !t->pgd_has_unsafe_pending_write) {
+                kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION);
                 kwfex_emit_kwrite_rebindable(t);
                 return 1;
             }
+            kwfex_kwrite_set_reason(t, entry_clone3_saw_exec
+                ? KWFEX_KWRITE_PROV_EXEC_OVERLAP : KWFEX_KWRITE_PROV_MT_UNSAFE);
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
         if (sc->nr == 58ULL) {
             // vfork(58) shares parent mm (CLONE_VFORK|CLONE_VM).
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_MT_UNSAFE);
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
@@ -1318,13 +1448,17 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
                 kwfex_emit(t, KWFEX_INV_UNBIND_ALL_MAPPINGS, 0, ~0ULL, 0);
                 return 0;
             }
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION);
         }
+        if (sc->nr == 435ULL)
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
 
     // Recheck any previously-unmapped MT blocking-write page VAs once mapped.
     if (t->pgd_multithreaded && kwfex_mt_recheck_unmapped_vas(t, va_to_pfn, opaque)) {
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNMAPPED_DESTINATION);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -1440,9 +1574,11 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
 #ifdef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
             if (!t->exec_pfn_overflowed && !t->active_write_overflowed &&
                 !t->mt_pending_write_overflowed) {
-                t->diag_sc_valid = 0u;
+                if (t->diag_kwrite_reason == KWFEX_KWRITE_PROV_UNCLASSIFIED)
+                    kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_EXIT_CLEARTID_GUARD);
                 kwfex_record_signal_redirect_nr(t, sc->nr);
                 kwfex_emit_kwrite_rebindable(t);
+                t->diag_sc_valid = 0u;
                 return 1;
             }
 #endif
@@ -1471,9 +1607,12 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
                                   ? KWFEX_MT_DIAG_STICKY_UNSAFE
                                   : KWFEX_MT_DIAG_EXIT_TIME);
         if (!t->pgd_has_unsafe_pending_write && !entry_saw_exec) {
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNMAPPED_DESTINATION);
             kwfex_emit_kwrite_rebindable(t);
             return 1;
         }
+        kwfex_kwrite_set_reason(t, entry_saw_exec
+            ? KWFEX_KWRITE_PROV_EXEC_OVERLAP : KWFEX_KWRITE_PROV_MT_UNSAFE);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -1547,6 +1686,7 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             return 0;
         }
         if (sc->arg3 == 0ULL || sc->arg3 > 128ULL) {
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION);
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
@@ -1563,6 +1703,7 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
         return kwfex_check_user_write_range(t, sc->arg1, 16ULL,
                                             va_to_pfn, opaque);
 #else
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
 #endif
@@ -1621,6 +1762,7 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             break;
         }
 #endif
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNKNOWN_COMMAND);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
 
@@ -1629,15 +1771,18 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             ++t->count_syscall_filtered;
             return 0;
         }
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNKNOWN_COMMAND);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
 
     case 60:  // exit (MT clear_child_tid write -> rebindable 8u when tables intact)
     case 231: // exit_group
         if (t->pgd_multithreaded && !t->pgd_has_unsafe_pending_write) {
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_EXIT_CLEARTID_GUARD);
             kwfex_emit_kwrite_rebindable(t);
             return 1;
         }
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_EXIT_CLEARTID_GUARD);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
 
@@ -1704,6 +1849,7 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
     case 204: // sched_getaffinity(pid=arg0, cpusetsize=arg1, mask=arg2)
         if (!sc->arg2) return 0;
         if (sc->arg1 == 0 || sc->arg1 > 4096ULL) {
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION);
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
@@ -1718,6 +1864,7 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             ++t->count_syscall_filtered;
             return 0;
         }
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNKNOWN_COMMAND);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -1755,6 +1902,7 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             ++t->count_syscall_filtered;
             return 0;
         }
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNKNOWN_IOCTL);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
 
@@ -1764,6 +1912,7 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             return 0;
         }
         if (sc->arg0 == 0ULL || sc->arg1 > (~0ULL / 8ULL)) {
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION);
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
@@ -1783,6 +1932,7 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             return 0;
         }
         if (sc->arg0 == 0ULL || sc->arg1 > (~0ULL / 8ULL)) {
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_ARGUMENT_VALIDATION);
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
@@ -1821,12 +1971,14 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             ++t->count_syscall_filtered;
             return 0;
         default:      // e.g. F_GETLK / F_OFD_GETLK / unknown -> fail closed
+            kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNKNOWN_COMMAND);
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
 
     // Category 3: All other / unknown / complex syscalls -> fail closed.
     default:
+        kwfex_kwrite_set_reason(t, KWFEX_KWRITE_PROV_UNHANDLED_SYSCALL);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }

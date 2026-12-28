@@ -24,6 +24,14 @@ static uint64_t mapped_termios_one_page(void *opaque, uint64_t va, int *valid) {
     *valid = 1;
     return 0x999ULL;
 }
+
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+static const struct kwfex_kwrite_provenance_entry *last_kwrite_provenance(void) {
+    assert(kwfex_kwrite_provenance.count > 0 &&
+           kwfex_kwrite_provenance.count <= KWFEX_KWRITE_PROVENANCE_CAP);
+    return &kwfex_kwrite_provenance.entries[kwfex_kwrite_provenance.count - 1u];
+}
+#endif
 #if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
 static void test_signal14(void) {
     struct kwfex_syscall_record sc = {
@@ -66,6 +74,7 @@ static void test_unknown_ioctl_fallback(void) {
         .nr = 16, .arg0 = 3, .arg1 = 0xdeadbeefULL, .arg2 = 0x800000,
         .return_rip = 0x4000, .saved_rsp = 0x8000
     };
+    uint64_t old_coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
     assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 0, 0x4000, 0x8000,
                                           unmapped, 0) == 1);
     uint32_t n = kwfex_mm_drain_events_preserve_as(&tracker, &cursor, events, 4, &overflow);
@@ -80,6 +89,105 @@ static void test_unknown_ioctl_fallback(void) {
             found = 1;
     }
     assert(found);
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    const struct kwfex_kwrite_provenance_entry *provenance =
+        last_kwrite_provenance();
+    assert(provenance->syscall_nr == 16ULL && provenance->args[0] == 3ULL &&
+           provenance->args[1] == 0xdeadbeefULL &&
+           provenance->args[2] == 0x800000ULL);
+    assert(provenance->reason_code == KWFEX_KWRITE_PROV_UNKNOWN_IOCTL &&
+           provenance->inv_kind == KWFEX_INV_KERNEL_WRITE &&
+           provenance->evicted_entries_delta == 0ULL);
+    uint64_t coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+    kwfex_kwrite_provenance.reserved = kwfex_kwrite_provenance.count - 1u;
+    kwfex_mm_note_coarse_evictions(&tracker, old_coarse, coarse, 17ULL);
+    assert(provenance->evicted_entries_delta == 17ULL &&
+           provenance->superseded_by_seq == 0ULL);
+#endif
+}
+
+static void test_unhandled_and_unmapped_provenance(void) {
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    struct kwfex_syscall_record sc = {
+        .nr = 999ULL, .arg0 = 0x11ULL, .arg1 = 0x22ULL, .arg2 = 0x33ULL,
+        .return_rip = 0x4000, .saved_rsp = 0x8000
+    };
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x28000ULL);
+    assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 0, 0x4000, 0x8000,
+                                          mapped, 0) == 1);
+    const struct kwfex_kwrite_provenance_entry *provenance =
+        last_kwrite_provenance();
+    assert(provenance->syscall_nr == 999ULL && provenance->args[0] == 0x11ULL &&
+           provenance->args[1] == 0x22ULL && provenance->args[2] == 0x33ULL);
+    assert(provenance->reason_code == KWFEX_KWRITE_PROV_UNHANDLED_SYSCALL &&
+           provenance->inv_kind == KWFEX_INV_KERNEL_WRITE);
+
+    sc = (struct kwfex_syscall_record){
+        .nr = 318ULL, .arg0 = 0xdead000ULL, .arg1 = 64ULL,
+        .return_rip = 0x4000, .saved_rsp = 0x8000
+    };
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x29000ULL);
+    assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 0, 0x4000, 0x8000,
+                                          unmapped, 0) == 1);
+    provenance = last_kwrite_provenance();
+    assert(provenance->syscall_nr == 318ULL &&
+           provenance->args[0] == 0xdead000ULL && provenance->args[1] == 64ULL);
+    assert(provenance->reason_code == KWFEX_KWRITE_PROV_UNMAPPED_DESTINATION &&
+           provenance->inv_kind == KWFEX_INV_KERNEL_WRITE);
+#endif
+}
+
+static void test_exec_syscall_provenance_survives_pgd_switch(void) {
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x2a000ULL);
+    kwfex_mm_mark_syscall_x86(&tracker, 59ULL, 0x111ULL, 0x222ULL, 0x333ULL,
+                              0x444ULL, 0x555ULL, 0x4000ULL, 0x8000ULL);
+    kwfex_mm_on_set_pgd(&tracker, 0x2b000ULL);
+    assert(tracker.diag_sc_valid && tracker.diag_sc_nr == 59ULL &&
+           tracker.diag_sc_args[0] == 0x111ULL &&
+           tracker.diag_sc_args[1] == 0x222ULL &&
+           tracker.diag_sc_args[2] == 0x333ULL);
+    assert(tracker.diag_kwrite_reason == KWFEX_KWRITE_PROV_EXECVE_REPLACED_MM);
+    kwfex_mm_on_syscall_return(&tracker, 1);
+    const struct kwfex_kwrite_provenance_entry *provenance =
+        last_kwrite_provenance();
+    assert(provenance->syscall_nr == 59ULL && provenance->args[0] == 0x111ULL &&
+           provenance->args[1] == 0x222ULL && provenance->args[2] == 0x333ULL);
+    assert(provenance->reason_code == KWFEX_KWRITE_PROV_EXECVE_REPLACED_MM);
+#endif
+}
+
+static void test_coalesced_eviction_delta_ownership(void) {
+#if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x2c000ULL);
+    uint64_t old_coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+    struct kwfex_syscall_record first_sc = {
+        .nr = 999ULL, .return_rip = 0x4000ULL, .saved_rsp = 0x8000ULL
+    };
+    struct kwfex_syscall_record last_sc = {
+        .nr = 16ULL, .arg0 = 3ULL, .arg1 = 0xdeadbeefULL,
+        .arg2 = 0x12345000ULL, .return_rip = 0x4000ULL, .saved_rsp = 0x8000ULL
+    };
+    uint64_t first_index = kwfex_kwrite_provenance.count;
+    assert(kwfex_mm_on_syscall_return_x86(&tracker, &first_sc, 0,
+                                          0x4000ULL, 0x8000ULL, mapped, 0) == 1);
+    assert(kwfex_mm_on_syscall_return_x86(&tracker, &last_sc, 0,
+                                          0x4000ULL, 0x8000ULL, unmapped, 0) == 1);
+    uint64_t new_coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+    kwfex_kwrite_provenance.reserved = first_index;
+    kwfex_mm_note_coarse_evictions(&tracker, old_coarse, new_coarse, 23ULL);
+    const struct kwfex_kwrite_provenance_entry *first =
+        &kwfex_kwrite_provenance.entries[first_index];
+    const struct kwfex_kwrite_provenance_entry *last = last_kwrite_provenance();
+    assert(first->evicted_entries_delta == 0ULL &&
+           first->superseded_by_seq == new_coarse);
+    assert(last->evicted_entries_delta == 23ULL &&
+           last->superseded_by_seq == 0ULL);
+#endif
 }
 
 static uint64_t hard_ioctl_request_count(uint64_t request) {
@@ -350,6 +458,9 @@ int main(void) {
     assert(kwfex_mm_hard_diag[KWFEX_HD_SYSCALL_NRS + 14] == 1);
     assert(kwfex_mm_hard_diag[KWFEX_HD_RANGE_FAILURES + 4] == 1);
     test_unknown_ioctl_fallback();
+    test_unhandled_and_unmapped_provenance();
+    test_exec_syscall_provenance_survives_pgd_switch();
+    test_coalesced_eviction_delta_ownership();
     test_rebind_reject_reason_accounting();
     test_tty_ioctl_numbers_without_fd_proof_stay_hard();
     test_audited_ioctl_exact_pfns();
