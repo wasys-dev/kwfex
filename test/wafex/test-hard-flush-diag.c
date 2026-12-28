@@ -410,6 +410,51 @@ static void test_audited_ioctl_exact_pfns(void) {
     assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 1);
 }
 
+static void test_direct_kernel_code_write_targets_exact_pfn(void) {
+    struct kwfex_inv_cursor cursor;
+    struct kwfex_inv_event events[4];
+    int overflow;
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x5800ULL);
+    assert(kwfex_mm_record_exec(&tracker, 0x401000ULL, 0xa21ULL, 0,
+                                NULL) == 0);
+    assert(kwfex_mm_record_exec(&tracker, 0x402000ULL, 0xa22ULL, 0,
+                                NULL) == 0);
+    kwfex_mm_cursor_sync(&tracker, &cursor);
+    uint64_t coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+
+    // copy_to_user_page announces its page; futex RMW announces its 4-byte
+    // write. Each callback must retire only the destination PFN.
+    kwfex_mm_on_kernel_write_range(&tracker, 0xa21ULL, 0xa22ULL);
+    uint32_t n = kwfex_mm_drain_events_preserve_as(
+        &tracker, &cursor, events, 4, &overflow);
+    assert(!overflow && n == 1u);
+    assert(events[0].kind == KWFEX_INV_KERNEL_WRITE &&
+           events[0].phys_pfn == 0xa21ULL &&
+           events[0].va_start == 0xa21000ULL &&
+           events[0].va_end == 0xa22000ULL);
+    assert(kwfex_mm_epoch(&tracker).coarse_code_gen == coarse);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_RANGE] == 1u);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 0u);
+
+    // The 4-byte futex notification rounds within its own page, without
+    // turning the neighboring executable PFN into a wildcard invalidation.
+    uint64_t futex_host = 0xa22ULL * 0x1000ULL + 0x7fcULL;
+    uint64_t futex_pfn_start = futex_host >> 12;
+    uint64_t futex_pfn_end = ((futex_host + sizeof(uint32_t) - 1u) >> 12) + 1u;
+    kwfex_mm_on_kernel_write_range(&tracker, futex_pfn_start, futex_pfn_end);
+    n = kwfex_mm_drain_events_preserve_as(
+        &tracker, &cursor, events, 4, &overflow);
+    assert(!overflow && n == 1u);
+    assert(events[0].kind == KWFEX_INV_KERNEL_WRITE &&
+           events[0].phys_pfn == 0xa22ULL &&
+           events[0].va_start == 0xa22000ULL &&
+           events[0].va_end == 0xa23000ULL);
+    assert(kwfex_mm_epoch(&tracker).coarse_code_gen == coarse);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_RANGE] == 2u);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 0u);
+}
+
 static void test_exec_stays_hard_and_is_attributed(void) {
     const uint64_t exec_syscalls[] = {59ULL, 322ULL};
     for (unsigned i = 0; i < sizeof(exec_syscalls) / sizeof(exec_syscalls[0]); ++i) {
@@ -575,6 +620,7 @@ int main(void) {
     test_tty_ioctl_proof_cleared_on_every_syscall_entry();
 #endif
     test_audited_ioctl_exact_pfns();
+    test_direct_kernel_code_write_targets_exact_pfn();
     test_exec_stays_hard_and_is_attributed();
 #if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG
     test_fork_child_exec_trace_order_and_pfn_coverage();

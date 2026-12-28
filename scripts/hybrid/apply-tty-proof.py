@@ -29,6 +29,7 @@ n_tty_path = linux / "drivers/tty/n_tty.c"
 n_tty = n_tty_path.read_text()
 old_include = '#include <linux/vmalloc.h>\n\n#include "tty.h"'
 new_include = (
+    "#include <linux/string.h>\n"
     "#include <linux/vmalloc.h>\n\n"
     "#ifdef CONFIG_WASM_X86\n"
     "#include <asm/kwcpu.h>\n"
@@ -42,13 +43,19 @@ new_ioctl = """\tdefault:
 \t\tretval = n_tty_ioctl_helper(tty, cmd, arg);
 #ifdef CONFIG_WASM_X86
 \t\t/*
-\t\t * Positive proof only for the pinned PTY-slave path: its driver
-\t\t * ioctl is absent, pty_set_termios receives no user pointer, and
-\t\t * the N_TTY termios callback writes only kernel state. Other TTY
-\t\t * drivers and custom dispatch stay on KWFEX's wildcard fallback.
+\t\t * Positive proof only for pinned PTY-slave and hvc0 paths. The
+\t\t * generic hvc tty ops have neither ioctl nor set_termios callbacks;
+\t\t * N_TTY's termios callback only updates kernel state. The hvc0
+\t\t * driver identity is checked below; other TTY drivers and custom
+\t\t * dispatch stay on KWFEX's wildcard fallback.
 \t\t */
-\t\tif (!retval && tty->driver->type == TTY_DRIVER_TYPE_PTY &&
-\t\t    tty->driver->subtype == PTY_TYPE_SLAVE && !tty->ops->ioctl &&
+\t\tif (!retval && !tty->ops->ioctl &&
+\t\t    ((tty->driver->type == TTY_DRIVER_TYPE_PTY &&
+\t\t      tty->driver->subtype == PTY_TYPE_SLAVE) ||
+\t\t     (tty->driver->type == TTY_DRIVER_TYPE_SYSTEM &&
+\t\t      tty->index == 0 && !tty->ops->set_termios &&
+\t\t      tty->driver->driver_name &&
+\t\t      !strcmp(tty->driver->driver_name, \"hvc\"))) &&
 \t\t    (cmd == TCSETS || cmd == TCSETSW || cmd == TCSETSF))
 \t\t\tkw_x64_tty_ioctl_no_user_write(wasm_kw_cpu, cmd);
 #endif

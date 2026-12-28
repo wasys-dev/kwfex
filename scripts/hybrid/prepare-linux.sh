@@ -21,6 +21,8 @@ git -C "$LINUX_SRC" -c user.name=builder -c user.email=builder@localhost \
 echo "Linux 7.3.8 tree=$tree patches=$count"
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 python3 "$repo_root/scripts/hybrid/apply-tty-proof.py" "$UNKERNEL" "$LINUX_SRC"
+python3 "$repo_root/scripts/hybrid/apply-kernel-code-write-hooks.py" "$LINUX_SRC"
 git -C "$UNKERNEL" add include/kw_emu.h
-git -C "$LINUX_SRC" add arch/wasm/include/asm/kw_emu.h drivers/tty/n_tty.c
-echo "Applied KWFEX opt-in TTY zero-write proof patch tree=$(git -C "$LINUX_SRC" write-tree)"
+git -C "$LINUX_SRC" add arch/wasm/include/asm/kw_emu.h drivers/tty/n_tty.c \
+  arch/wasm/mm/tlb.c arch/wasm/include/asm/futex.h
+echo "Applied KWFEX TTY proof and exact-PFN write hooks tree=$(git -C "$LINUX_SRC" write-tree)"

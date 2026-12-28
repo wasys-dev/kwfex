@@ -12,7 +12,7 @@ const kernel = await WebAssembly.compile(read('bundle/result/kernel32.wasm'));
 const compilerBytes = read('bundle/wafex-ci-external/compiler.wasm');
 const compilerSha256 = createHash('sha256').update(compilerBytes).digest('hex');
 assert.equal(compilerSha256,
-  '9de55c575c866091e34c32fafe07b1ddda126e08d82527d4eb64f33645c1abe4');
+  'ea2d046439bea1b9adf45274d1d4c3452e3b9c59b20a3e7e61cfdd69aceb2dc2');
 const compiler = await WebAssembly.compile(compilerBytes);
 let instance, memory, vm, serial = '', pending, exit, stage = 'boot';
 const decoder = new TextDecoder();
