@@ -51,12 +51,13 @@ function sample() {
   const backend = counters(ex.kwfex_abi10_backend_stats, 32);
   const redirect = counters(ex.kwfex_abi10_flush_nr_diag, 51);
   const signal14 = counters(ex.kwfex_abi10_signal14_stats, 5);
+  const reasons = counters(ex.kwfex_abi10_inv_reason_counts, 8);
   assert.equal(signal14[0], 1);
   const signal = [];
   for (let i = 0; i < 16; i += 2) {
     if (redirect[i + 1]) signal.push([redirect[i], redirect[i + 1]]);
   }
-  return {hard, poll, signal14, evicted:flush[0], invalidated:flush[4],
+  return {hard, poll, signal14, reasons, evicted:flush[0], invalidated:flush[4],
     rebind:flush[6], installs:backend[17], jit:vm.executionStats.calls,
     redirects:flush[16], signal};
 }
@@ -64,7 +65,9 @@ function diff(a, b) {
   const d = b.hard.map((n, i) => i ? n - a.hard[i] : n);
   const p = b.poll.map((n, i) => i ? n - a.poll[i] : n);
   const s = b.signal14.map((n, i) => i < 2 ? n : n - a.signal14[i]);
+  const r = b.reasons.map((n, i) => n - a.reasons[i]);
   assert(d.every(n => n >= 0) && p.every(n => n >= 0));
+  assert(r.every(n => n >= 0));
   assert.equal(d[1], d[2] + d[3]);
   const sources = {hostReset:d[4], tlb:d[5], syscallReturn:d[6],
     syscallEntry:d[7], rebindFallback:d[8]};
@@ -87,7 +90,10 @@ function diff(a, b) {
     flushAllEvictions:b.evicted-a.evicted, invalidations:b.invalidated-a.invalidated,
     pfnRebindHits:b.rebind-a.rebind, installs:b.installs-a.installs, jitCalls:b.jit-a.jit,
     signalRedirects:b.redirects-a.redirects, signalOtherNrs:signalNrs,
-    signal14:{enabled:s[1], attempts:s[2], validated:s[3], fallback:s[4]}};
+    signal14:{enabled:s[1], attempts:s[2], validated:s[3], fallback:s[4]},
+    invalidationReasons:{pureUnbindPgd:r[0], vforkSharedMm:r[1], wait4:r[2],
+      kwriteRange:r[3], kwriteWildcard:r[4], rangeUpgrade:r[5],
+      unsafePendingWrite:r[6], unknownFull:r[7]}};
 }
 try {
   const start = performance.now();

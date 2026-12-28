@@ -375,7 +375,6 @@ void kwfex_abi10_code_written(void *cpu, uint64_t host, uint64_t len) {
     uint64_t phys_pfn_end = ((end_pa - 1u) >> 12) + 1u;
 
     abi10_flush_pending_range(s);
-    ++abi10_inv_reason_counts[KWFEX_INV_REASON_KWRITE_RANGE];
     // Fail-closed H3 invalidation: KWFEX_INV_KERNEL_WRITE covering the exact
     // physical PFN span, clearing tracked exec/write PFNs inside it.
     kwfex_mm_on_kernel_write_range(&s->tracker, phys_pfn_start, phys_pfn_end);
@@ -419,6 +418,18 @@ uintptr_t kwfex_abi10_mm_event_counts(void) {
 
 __attribute__((export_name("kwfex_abi10_inv_reason_counts")))
 uintptr_t kwfex_abi10_inv_reason_counts(void) {
+    // Snapshot the tracker-owned reason buckets for every registered CPU.
+    // The previous side counter observed only direct physical-write callbacks,
+    // which omitted syscall-range, wildcard, and PGD-unbind invalidations.
+    for (uint32_t reason = 0; reason < KWFEX_INV_REASON_COUNT; ++reason)
+        abi10_inv_reason_counts[reason] = 0;
+    for (uint32_t cpu = 0; cpu < KWFEX_ABI10_MAX_CPUS; ++cpu) {
+        if (!abi10_cpus[cpu].used)
+            continue;
+        for (uint32_t reason = 0; reason < KWFEX_INV_REASON_COUNT; ++reason)
+            abi10_inv_reason_counts[reason] +=
+                abi10_cpus[cpu].tracker.count_inv_reason[reason];
+    }
     return (uintptr_t)abi10_inv_reason_counts;
 }
 
