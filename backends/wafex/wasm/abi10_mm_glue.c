@@ -218,6 +218,10 @@ void kwfex_abi10_unbind_all_mappings(void *cpu) {
 void kwfex_abi10_flush_tlb_all(void *cpu) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
     if (s && abi10_is_proven_pure_unbind(&s->tracker)) {
+#if defined(KWFEX_MAPPING_REBIND) && KWFEX_MAPPING_REBIND
+        uint64_t nr = s->tracker.pending_syscall.nr;
+        if (nr >= 9u && nr <= 11u) ++kwfex_mm_mapping_rebind_counts[nr - 9u];
+#endif
         abi10_unbind_all_mappings_state(cpu, s);
         return;
     }
@@ -262,6 +266,19 @@ void kwfex_abi10_flush_tlb_range(void *cpu, uint64_t start, uint64_t end) {
     }
     if (kwfex_mm_exec_va_may_overlap(&s->tracker, aligned_start, aligned_end) != 0) {
         abi10_flush_pending_range(s);
+#if defined(KWFEX_MAPPING_REBIND) && KWFEX_MAPPING_REBIND
+        // Preserve RO candidates instead of retiring them on a mapping change.
+        // Full unbind clears direct links; the next lookup must use live
+        // permission, PFN and source fingerprint checks.
+        uint64_t nr = s->tracker.pending_syscall.nr;
+        if (nr >= 9u && nr <= 11u && abi10_is_proven_pure_unbind(&s->tracker)) {
+            ++kwfex_mm_mapping_rebind_counts[3u + nr - 9u];
+            kwfex_mm_on_unbind_all_mappings(&s->tracker);
+            if (!abi10_flush_helper_cache_state(s))
+                WafexFlushExternalMemoryTlb();
+            return;
+        }
+#endif
         kwfex_mm_on_flush_tlb_range(&s->tracker, start, end);
         if (!abi10_flush_helper_cache_state(s))
             WafexFlushExternalMemoryTlb();

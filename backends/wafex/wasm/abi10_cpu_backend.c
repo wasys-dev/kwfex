@@ -159,6 +159,27 @@ static uint64_t mode0_poll_overflows;
 static uint64_t mode0_poll_max_batch;
 static uint64_t mode0_poll_events_total;
 static uint64_t mode0_poll_by_kind[9];
+#if defined(KWFEX_MAPPING_REBIND) && KWFEX_MAPPING_REBIND
+__attribute__((export_name("kwfex_abi10_mapping_rebind_set")))
+uint32_t kwfex_abi10_mapping_rebind_set(uint32_t enabled) {
+    if (active_call || enabled > 1u) return 0u;
+    if (enabled) {
+        for (unsigned i = 1u; i < ABI10_CPU_LIMIT; ++i)
+            if (cpu_states[i].cpu) return 0u;
+    }
+    kwfex_mm_set_mapping_rebind(enabled);
+    return 1u;
+}
+__attribute__((export_name("kwfex_abi10_mapping_rebind_stats")))
+uintptr_t kwfex_abi10_mapping_rebind_stats(void) {
+    static uint64_t stats[8];
+    stats[0] = 1u;
+    stats[1] = kwfex_mm_get_mapping_rebind();
+    for (unsigned i = 0; i < 6u; ++i)
+        stats[i + 2u] = kwfex_mm_mapping_rebind_counts[i];
+    return (uintptr_t)stats;
+}
+#endif
 static uint32_t initialized;
 static uint32_t backend_init_failure_stage;
 static uint32_t mode0_enabled;
@@ -239,6 +260,10 @@ static struct abi10_cpu_state *state_for(struct kw_cpu *cpu, int create) {
     if (!create) return 0;
     for (unsigned i = 0; i < ABI10_CPU_LIMIT; ++i) {
         if (cpu_states[i].cpu) continue;
+#if defined(KWFEX_MAPPING_REBIND) && KWFEX_MAPPING_REBIND
+        // A second registered CPU invalidates the experiment's proof.
+        if (i != 0u) kwfex_mm_set_mapping_rebind(0u);
+#endif
         cpu_states[i].cpu = cpu;
         if (kwfex_abi10_register_cpu(cpu, cpu->phys_base) < 0) {
             cpu_states[i].cpu = 0;

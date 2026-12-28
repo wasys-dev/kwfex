@@ -251,6 +251,13 @@ void kwfex_mm_on_unbind_all_mappings(struct kwfex_mm_tracker *t);
 //     60/231 remain EXCLUDED from Category 1 syscall-return whitelist!)
 // Returns 0 on execve/execveat, mprotect/munmap/mremap, unsafe MT state, or unknown.
 int kwfex_mm_is_proven_pure_unbind_syscall(const struct kwfex_mm_tracker *t);
+#if defined(KWFEX_MAPPING_REBIND) && KWFEX_MAPPING_REBIND
+// Experimental single-CPU mapping syscall rebind policy; disabled by default.
+void kwfex_mm_set_mapping_rebind(uint32_t enabled);
+uint32_t kwfex_mm_get_mapping_rebind(void);
+// [0..2] full flush, [3..5] range flush; each ordered mmap/mprotect/munmap.
+extern uint64_t kwfex_mm_mapping_rebind_counts[6];
+#endif
 enum kwfex_inv_reason kwfex_mm_classify_full_flush_reason(
     const struct kwfex_mm_tracker *t, int untagged_flush_active);
 void kwfex_mm_on_flush_tlb_all_reason(struct kwfex_mm_tracker *t,

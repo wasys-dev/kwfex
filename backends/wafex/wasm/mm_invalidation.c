@@ -396,12 +396,43 @@ void kwfex_mm_on_unbind_all_mappings(struct kwfex_mm_tracker *t) {
     kwfex_emit(t, KWFEX_INV_UNBIND_ALL_MAPPINGS, 0, ~0ULL, 0);
 }
 
+#if defined(KWFEX_MAPPING_REBIND) && KWFEX_MAPPING_REBIND
+static uint32_t mapping_rebind_enabled;
+uint64_t kwfex_mm_mapping_rebind_counts[6];
+
+void kwfex_mm_set_mapping_rebind(uint32_t enabled) {
+    mapping_rebind_enabled = enabled != 0u;
+}
+
+uint32_t kwfex_mm_get_mapping_rebind(void) {
+    return mapping_rebind_enabled;
+}
+
+static int kwfex_mapping_rebind_allowed(const struct kwfex_mm_tracker *t,
+                                         uint64_t nr) {
+    // The consumer unbinds every entry, drops direct links and validates live
+    // permissions, PFNs and the full source fingerprint before RO rebinding.
+    // Never use this path for shared mm, outstanding writes or lost tracking.
+    return mapping_rebind_enabled && (nr == 9u || nr == 10u || nr == 11u) &&
+        t->initialized && !t->pgd_multithreaded &&
+        !t->pgd_has_unsafe_pending_write && !t->unsafe_pgd_count &&
+        !t->unsafe_pgd_overflowed && !t->mt_pgd_overflowed &&
+        !t->mt_pending_write_pfn_count && !t->mt_pending_write_overflowed &&
+        !t->mt_unmapped_va_count && !t->exec_pfn_overflowed &&
+        !t->active_write_overflowed && !t->data_cache_flush_pending;
+}
+#endif
+
 int kwfex_mm_is_proven_pure_unbind_syscall(const struct kwfex_mm_tracker *t) {
     if (!t || !t->syscall_pending || !t->syscall_has_record)
         return 0;
     if (t->pgd_has_unsafe_pending_write || t->mt_pending_write_overflowed)
         return 0;
     uint64_t nr = t->pending_syscall.nr;
+#if defined(KWFEX_MAPPING_REBIND) && KWFEX_MAPPING_REBIND
+    if (kwfex_mapping_rebind_allowed(t, nr) && !t->pending_entry_saw_exec)
+        return 1;
+#endif
     if (nr == 57ULL) // fork: dup_mmap COW wrprotect only. (vfork=58 uses CLONE_VM -> EXCLUDED per #3097!)
         return 1;
     // clone without CLONE_VM (0x100): separate child mm, COW wrprotect only.
