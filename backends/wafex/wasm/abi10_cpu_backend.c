@@ -819,6 +819,7 @@ struct cir_write_tx {
     uint8_t *frame;
     size_t frame_size;
     uint64_t va_page, pfn;
+    int scope;
     unsigned probes, writes, backed, locked;
     struct cir_pending_write pending[WAFEX_CIR3_MAX_STORES];
 };
@@ -836,6 +837,9 @@ static uint64_t cir_write_stats[10] = {1};
  * committed blocks, committed stores] for each PC. */
 static uint64_t cir_write_scope_pc[3];
 static uint64_t cir_write_scope_stats[31] = {1};
+/* Per-scope rejection reasons: begin, then Linux helper return codes -1..-12.
+ * Zero is never an authorization. These counters are diagnostic only. */
+static uint64_t cir_write_mm_reasons[3][13];
 
 static int cir_write_scope_slot(const uint8_t *buf, size_t len) {
     if (!buf || len < 16u || buf[0] != 'C' || buf[1] != 'I' ||
@@ -885,7 +889,7 @@ static int cir_write_simple_store(const uint8_t *buf, size_t len) {
     return stores == 1u;
 }
 
-static int cir_write_authorize(uint64_t va, uint8_t width, uint64_t *out_pfn) {
+static int cir_write_authorize(uint64_t va, uint8_t width, uint64_t *out_pfn, int scope) {
     if (!active_call || !active_call->cpu || !active_call->tracker ||
         active_call->force_one_instruction || cir_sidecar.jit_busy ||
         cir_sidecar.compile_window_open ||
@@ -919,9 +923,12 @@ static int cir_write_authorize(uint64_t va, uint8_t width, uint64_t *out_pfn) {
         ++cir_write_stats[6];
         return 0;
     }
-    if (!kwfex_cir_private_page((unsigned long)active_call->cpu->pgd,
-                                (unsigned long)va, (unsigned long)pfn)) {
+    const int grant = kwfex_cir_private_page((unsigned long)active_call->cpu->pgd,
+                                             (unsigned long)va, (unsigned long)pfn);
+    if (grant != 1) {
         ++cir_write_stats[5];
+        if (scope >= 0 && grant < 0 && grant >= -12)
+            ++cir_write_mm_reasons[scope][-grant];
         return 0;
     }
     *out_pfn = pfn;
@@ -938,11 +945,12 @@ static int cir_probe_write(void *opaque, uint64_t va, uint8_t width) {
     if (!tx->locked) {
         if (!kwfex_cir_private_begin((unsigned long)active_call->cpu->pgd)) {
             ++cir_write_stats[5];
+            if (tx->scope >= 0) ++cir_write_mm_reasons[tx->scope][0];
             return -1;
         }
         tx->locked = 1u;
     }
-    if (!cir_write_authorize(va, width, &pfn)) return -1;
+    if (!cir_write_authorize(va, width, &pfn, tx->scope)) return -1;
     const uint64_t page = va & ~ABI10_PAGE_MASK;
     if (tx->probes && (tx->va_page != page || tx->pfn != pfn)) {
         ++cir_write_stats[3];
@@ -986,7 +994,7 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
     uint64_t before[9];
     if (scope >= 0)
         for (unsigned i = 0; i < 9u; ++i) before[i] = cir_write_stats[i + 1u];
-    struct cir_write_tx tx = {.frame = frame, .frame_size = frame_size};
+    struct cir_write_tx tx = {.frame = frame, .frame_size = frame_size, .scope = scope};
     struct WafexCirMemOpsMirror local = *ops;
     local.ctx = &tx;
     local.probe_write = cir_probe_write;
@@ -996,7 +1004,7 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
     if (commit && tx.writes) {
         uint64_t pfn = 0;
         commit = tx.writes == tx.probes &&
-                 cir_write_authorize(tx.pending[0].va, tx.pending[0].width, &pfn) &&
+                 cir_write_authorize(tx.pending[0].va, tx.pending[0].width, &pfn, scope) &&
                  pfn == tx.pfn;
         if (commit) {
             /* Recording before the store preserves the normal Order A/B
@@ -2454,11 +2462,17 @@ int kwfex_abi10_cir_private_scope_set(uint64_t p, uint64_t s, uint64_t x) {
     cir_write_scope_pc[1] = s;
     cir_write_scope_pc[2] = x;
     for (unsigned i = 1; i < 31u; ++i) cir_write_scope_stats[i] = 0;
+    for (unsigned i = 0; i < 3u; ++i)
+        for (unsigned j = 0; j < 13u; ++j) cir_write_mm_reasons[i][j] = 0;
     return 1;
 }
 __attribute__((export_name("kwfex_abi10_cir_private_scope_stats")))
 uintptr_t kwfex_abi10_cir_private_scope_stats(void) {
     return (uintptr_t)cir_write_scope_stats;
+}
+__attribute__((export_name("kwfex_abi10_cir_private_mm_reasons")))
+uintptr_t kwfex_abi10_cir_private_mm_reasons(void) {
+    return (uintptr_t)cir_write_mm_reasons;
 }
 #endif
 /* Schema: [version, valid, budget precheck, promotions, executor retries,

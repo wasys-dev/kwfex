@@ -106,8 +106,9 @@ jobs:
           const names = new Set(WebAssembly.Module.exports(m).map(e => e.name));
           for (const name of ['kwfex_abi10_cir_reason_stats', 'kwfex_abi10_cir_preexec_auth_reject_stats'])
             if (!names.has(name)) throw Error('Missing ' + name);
-          if (process.env.KWFEX_CIR_PRIVATE_WRITES === '1' && !names.has('kwfex_abi10_cir_private_write_stats'))
-            throw Error('Missing private write diagnostics');
+          if (process.env.KWFEX_CIR_PRIVATE_WRITES === '1')
+            for (const name of ['kwfex_abi10_cir_private_write_stats', 'kwfex_abi10_cir_private_mm_reasons'])
+              if (!names.has(name)) throw Error('Missing private write diagnostics');
           JS
       - name: Build and verify private write guest controls
         if: github.ref == 'refs/heads/codex/cir-private-write'
@@ -115,6 +116,7 @@ jobs:
           set -euo pipefail
           cc -nostdlib -static -Wl,--build-id=none -o "$OUT/cir-private-fixture" test/wafex/cir-private-write.S
           test "$("$OUT/cir-private-fixture" p)" = CIR_PRIVATE_FIXTURE_P_OK
+          test "$("$OUT/cir-private-fixture" t)" = CIR_PRIVATE_FIXTURE_T_OK
           test "$("$OUT/cir-private-fixture" s)" = CIR_PRIVATE_FIXTURE_S_OK
           test "$("$OUT/cir-private-fixture" x)" = CIR_PRIVATE_FIXTURE_X_OK
           if "$OUT/cir-private-fixture" invalid; then exit 1; fi
@@ -208,7 +210,7 @@ jobs:
             npm install --offline --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/packed/"*.tgz
           )
           cc -nostdlib -static -Wl,--build-id=none -o "$RUNNER_TEMP/fixture" test/wafex/cir-private-write.S
-          for case in p s x; do
+          for case in p s x t; do
             expected=${case^^}
             test "$("$RUNNER_TEMP/fixture" "$case")" = "CIR_PRIVATE_FIXTURE_${expected}_OK"
           done

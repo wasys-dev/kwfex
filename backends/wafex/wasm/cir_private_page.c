@@ -61,47 +61,65 @@ int kwfex_cir_private_page(unsigned long pgd_phys, unsigned long va,
 	pmd_t *pmd;
 	pte_t *ptep, pte;
 	spinlock_t *ptl;
-	int ok = 0;
+	int result = -7;
 
 	if (!mm || mm != current->mm || !expected_pfn || __pa(mm->pgd) != pgd_phys)
-		return 0;
+		return -1;
 	vma = vma_lookup(mm, va);
-	if (!vma || !vma_is_anonymous(vma) || vma->vm_file ||
-	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_EXEC | VM_IO |
+	if (!vma)
+		return -2;
+	if (!vma_is_anonymous(vma) || vma->vm_file)
+		return -3;
+	if ((vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_EXEC | VM_IO |
 			      VM_PFNMAP | VM_MIXEDMAP | VM_HUGETLB)) ||
 	    (vma->vm_flags & (VM_READ | VM_WRITE)) != (VM_READ | VM_WRITE))
-		return 0;
+		return -4;
 
 	pgd = pgd_offset(mm, va);
 	if (pgd_none(*pgd) || pgd_bad(*pgd))
-		return 0;
+		return -5;
 	p4d = p4d_offset(pgd, va);
 	if (p4d_none(*p4d) || p4d_bad(*p4d))
-		return 0;
+		return -5;
 	pud = pud_offset(p4d, va);
 	if (pud_none(*pud) || pud_bad(*pud) || pud_leaf(*pud))
-		return 0;
+		return -5;
 	pmd = pmd_offset(pud, va);
 	if (pmd_none(*pmd) || pmd_bad(*pmd) || pmd_leaf(*pmd))
-		return 0;
+		return -5;
 	ptep = pte_offset_map_lock(mm, pmd, va, &ptl);
 	if (!ptep)
-		return 0;
+		return -6;
 	pte = ptep_get(ptep);
 	if (!pte_present(pte) || !pte_user(pte) || !pte_read(pte) ||
 	    !pte_write(pte) || !pte_dirty(pte) || !pte_young(pte) ||
 	    pte_exec(pte) || pte_special(pte) || pte_pfn(pte) != expected_pfn)
 		goto unlock_pte;
 	page = vm_normal_page(vma, va, pte);
-	if (!page || !PageAnon(page) || !PageAnonExclusive(page))
+	if (!page) {
+		result = -8;
 		goto unlock_pte;
+	}
+	if (!PageAnon(page) || !PageAnonExclusive(page)) {
+		result = -9;
+		goto unlock_pte;
+	}
 	folio = page_folio(page);
 	/* Reject compound/KSM, pins and any second userspace mapping. */
-	if (folio_test_large(folio) || folio_test_ksm(folio) ||
-	    folio_mapcount(folio) != 1 || folio_ref_count(folio) != 1)
+	if (folio_test_large(folio) || folio_test_ksm(folio)) {
+		result = -10;
 		goto unlock_pte;
-	ok = 1;
+	}
+	if (folio_mapcount(folio) != 1) {
+		result = -11;
+		goto unlock_pte;
+	}
+	if (folio_ref_count(folio) != 1) {
+		result = -12;
+		goto unlock_pte;
+	}
+	result = 1;
 unlock_pte:
 	pte_unmap_unlock(ptep, ptl);
-	return ok;
+	return result;
 }

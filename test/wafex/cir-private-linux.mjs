@@ -58,6 +58,23 @@ function scopeStats() {
 }
 const fields = ['attempts', 'probes', 'stateRejects', 'shapeRejects', 'pteRejects',
   'linuxMMRejects', 'trackerRejects', 'recheckRejects', 'committedBlocks', 'committedStores'];
+const mmFields = ['begin', 'addressSpace', 'vmaMissing', 'notAnonymous', 'vmaFlags',
+  'pageTable', 'pteLock', 'pteFlags', 'normalPage', 'notExclusive', 'largeOrKsm',
+  'mapcount', 'refcount'];
+function mmStats() {
+  if (arm === 'baseline') return null;
+  const fn = kernelRef?.exports?.kwfex_abi10_cir_private_mm_reasons;
+  assert.equal(typeof fn, 'function');
+  const ptr = Number(fn()) >>> 0;
+  assert(ptr && ptr % 8 === 0 && ptr + 39 * 8 <= memory.buffer.byteLength);
+  const a = Array.from(new BigUint64Array(memory.buffer, ptr, 39), Number);
+  assert(a.every(Number.isSafeInteger));
+  return a;
+}
+function mmDelta(before, after, index) {
+  if (!before || !after) return null;
+  return Object.fromEntries(mmFields.map((name, i) => [name, after[index * 13 + i] - before[index * 13 + i]]));
+}
 function scopeDelta(before, after, index) {
   if (!before || !after) return null;
   const start = 1 + 10 * index;
@@ -109,9 +126,10 @@ try {
   scopeStats();
   const rows = [];
   for (let round = 1; round <= 3; ++round) {
-    for (const [index, mode] of ['p', 's', 'x'].entries()) {
+    for (const mode of ['p', 's', 'x', 't']) {
+      const index = {p:0, s:1, x:2, t:0}[mode];
       stage = 'round_' + round + '_' + mode;
-      const beforeScope = scopeStats(), beforeExec = execution(), startOffset = serial.length;
+      const beforeScope = scopeStats(), beforeMM = mmStats(), beforeExec = execution(), startOffset = serial.length;
       const done = 'CIR_PRIVATE_DONE_' + mode + '_';
       const waiting = waitFor(() => {
         const tail = serial.slice(startOffset);
@@ -128,9 +146,10 @@ try {
       const tail = serial.slice(startOffset);
       assert.equal(status, 1, 'guest fixture failed');
       assert(tail.includes('\nCIR_PRIVATE_FIXTURE_' + mode.toUpperCase() + '_OK\n'));
-      const afterScope = scopeStats(), afterExec = execution();
+      const afterScope = scopeStats(), afterMM = mmStats(), afterExec = execution();
       rows.push({round, mode, elapsedMs, correct:true, exitStatus:0,
-        execution:delta(beforeExec, afterExec), scope:scopeDelta(beforeScope, afterScope, index)});
+        execution:delta(beforeExec, afterExec), scope:scopeDelta(beforeScope, afterScope, index),
+        mmRejects:mmDelta(beforeMM, afterMM, index)});
     }
   }
   stage = 'shutdown';
@@ -147,8 +166,8 @@ try {
   console.log(JSON.stringify(report));
   if (arm === 'candidate') {
     const sum = (mode, key) => rows.filter(r => r.mode === mode).reduce((n, r) => n + r.scope[key], 0);
-    assert(sum('p', 'attempts') > 0 && sum('p', 'committedStores') > 0,
-      'private positive control did not commit through CIR');
+    assert(sum('p', 'attempts') > 0 && sum('t', 'attempts') > 0 && sum('t', 'committedStores') > 0,
+      'pre-touched private positive control did not commit through CIR');
     assert(sum('s', 'attempts') > 0 && sum('s', 'probes') > 0 &&
       sum('s', 'committedStores') === 0 && sum('s', 'linuxMMRejects') + sum('s', 'pteRejects') > 0,
       'shared negative control did not reach a permission rejection');
@@ -158,10 +177,15 @@ try {
 } catch (error) {
   // Never print guest output, addresses, or exception text.
   let scope;
+  let mmReasons;
   try {
     const raw = arm === 'candidate' && memory && kernelRef?.exports ? scopeStats() : null;
     if (raw) scope = ['p', 's', 'x'].map((_, i) => Object.fromEntries(fields.map(
       (name, j) => [name, raw[1 + 10 * i + j]])));
+    const mm = arm === 'candidate' && memory && kernelRef?.exports?.kwfex_abi10_cir_private_mm_reasons
+      ? mmStats() : null;
+    if (mm) mmReasons = ['p', 's', 'x'].map((_, i) => Object.fromEntries(mmFields.map(
+      (name, j) => [name, mm[13 * i + j]])));
   } catch {}
   const category = error?.code === 'ERR_ASSERTION' ? 'assertion'
     : error instanceof WebAssembly.RuntimeError ? 'wasm_trap'
@@ -190,7 +214,7 @@ try {
     }
   } catch {}
   console.error(JSON.stringify({failure:'private_linux', arm, stage, category, ...(boot ? {boot} : {}),
-    ...(scope ? {scope} : {}), ...(writeCounters ? {writeCounters} : {})}));
+    ...(scope ? {scope} : {}), ...(mmReasons ? {mmReasons} : {}), ...(writeCounters ? {writeCounters} : {})}));
   if (vm) { try { await vm.close(); } catch {} }
   process.exitCode = 1;
 }
