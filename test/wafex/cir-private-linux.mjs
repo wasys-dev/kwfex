@@ -75,6 +75,16 @@ function mmDelta(before, after, index) {
   if (!before || !after) return null;
   return Object.fromEntries(mmFields.map((name, i) => [name, after[index * 13 + i] - before[index * 13 + i]]));
 }
+function callStats() {
+  const fn = kernelRef?.exports?.kwfex_abi10_cir_private_call_stats;
+  assert.equal(typeof fn, 'function');
+  const ptr = Number(fn()) >>> 0;
+  assert(ptr && ptr % 8 === 0 && ptr + 32 <= memory.buffer.byteLength);
+  const a = Array.from(new BigUint64Array(memory.buffer, ptr, 4), Number);
+  assert.equal(a[0], 1);
+  assert(a.every(Number.isSafeInteger));
+  return {attempts:a[1], commits:a[2], rejects:a[3]};
+}
 function scopeDelta(before, after, index) {
   if (!before || !after) return null;
   const start = 1 + 10 * index;
@@ -85,7 +95,8 @@ function execution() {
   assert(e?.stats && e.mode === 'hybrid');
   return {calls:e.calls, blocks:e.stats.blocksExecuted, insns:e.stats.insnsExecuted,
     fallback:e.stats.fallbackJit, promotions:e.stats.promoteRequests,
-    coldCompiles:e.cold?.compileCalls ?? 0, rollbackFailed:e.stats.rollbackFailed};
+    coldCompiles:e.cold?.compileCalls ?? 0, jitCompiles:e.calls - (e.cold?.compileCalls ?? 0),
+    rollbackFailed:e.stats.rollbackFailed};
 }
 function delta(before, after) {
   return Object.fromEntries(Object.keys(before).map(k => [k, after[k] - before[k]]));
@@ -122,7 +133,7 @@ try {
   if (arm === 'candidate') {
     assert.equal(typeof ex?.kwfex_abi10_cir_private_scope_set, 'function');
     assert.equal(typeof ex.kwfex_abi10_cir_private_control, 'function');
-    assert.equal(ex.kwfex_abi10_cir_private_control(2), 0);
+    assert.equal(ex.kwfex_abi10_cir_private_control(3), 0);
     assert.equal(ex.kwfex_abi10_cir_private_control(1), 1);
     assert.equal(ex.kwfex_abi10_cir_private_scope_set(...pcs), 1);
   }
@@ -155,34 +166,53 @@ try {
         mmRejects:mmDelta(beforeMM, afterMM, index)});
     }
   }
-  // Compare the same kernel, compiler, disk and guest workload with just
-  // private-write authorization toggled. Reverse order on alternate pairs.
+  // Real Alpine userland, using the same fixed pipeline as the Linux perf
+  // harness. Compare direct CALL authorization against the original executor.
   const paired = [];
   if (arm === 'candidate') {
-    const repetitions = 32;
+    const setup = String.raw`__cir_private_userland() {
+  __cir_i=0
+  while [ "$__cir_i" -lt 8 ]; do
+    __cir_result=$(
+      printf '%s\n' 'cedar 009 west' 'cedar 009 west' 'birch 004 east' \
+        'acacia 002 north' 'birch 001 west' 'maple 007 south' 'acacia 003 east' \
+        'pine 005 north' 'cedar 001 south' 'acacia 010 west' 'cedar 002 east' \
+        'acacia 008 south' 'acacia 011 north' 'oak 004 west' |
+      LC_ALL=C /bin/busybox awk '$2 + 0 >= 4 { printf "%02d %s\n", $2, $1 }' |
+      LC_ALL=C /bin/busybox sort -k1,1n -k2,2 |
+      LC_ALL=C /bin/busybox uniq |
+      LC_ALL=C /bin/busybox awk '{ total += $1; names = names (NR == 1 ? "" : ",") $2 } END { printf "%d:%d:%s\n", NR, total, names }'
+    )
+    __cir_status=$?
+    [ "$__cir_status" -eq 0 ] && [ "$__cir_result" = '8:58:birch,oak,pine,maple,acacia,cedar,acacia,acacia' ] || return 1
+    __cir_i=$((__cir_i+1))
+  done
+}
+printf 'CIR_PRIVATE_USERLAND_%s\n' READY`;
+    const ready = waitFor(() => serial.includes('\nCIR_PRIVATE_USERLAND_READY\n'), 10000);
+    vm.write(setup + '\n');
+    await ready;
     for (let round = 1; round <= 4; ++round) {
       for (const policy of round % 2 ? ['off', 'on'] : ['on', 'off']) {
         stage = 'pair_' + round + '_' + policy;
-        assert.equal(ex.kwfex_abi10_cir_private_control(policy === 'on' ? 1 : 0), 1);
-        const beforeScope = scopeStats(), beforeMM = mmStats(), beforeExec = execution(), startOffset = serial.length;
-        const end = new RegExp('\\nCIR_PRIVATE_PAIR_DONE_' + round + '_' + policy + '_(\\d+)\\n');
+        assert.equal(ex.kwfex_abi10_cir_private_control(policy === 'on' ? 2 : 0), 1);
+        const beforeCall = callStats(), beforeExec = execution(), startOffset = serial.length;
+        const end = new RegExp('\\nCIR_PRIVATE_USERLAND_DONE_' + round + '_' + policy + '_(\\d+)\\n');
         const waiting = waitFor(() => end.exec(serial.slice(startOffset)), 45000);
         const start = performance.now();
-        vm.write('n=0; while [ "$n" -lt ' + repetitions + ' ]; do /cir-private-fixture t || break; ' +
-          'n=$((n+1)); done; printf \'CIR_PRIVATE_PAIR_DONE_%s_%s_%s\\n\' ' + round + ' ' + policy + ' "$n"\n');
+        vm.write('__cir_private_userland; __cir_rc=$?; printf \'CIR_PRIVATE_USERLAND_DONE_%s_%s_%s\\n\' ' +
+          round + ' ' + policy + ' "$__cir_rc"\n');
         const match = await waiting;
         const elapsedMs = Number((performance.now() - start).toFixed(3));
-        const tail = serial.slice(startOffset);
-        assert.equal(Number(match[1]), repetitions);
-        assert.equal(tail.split('\n').filter(line => line === 'CIR_PRIVATE_FIXTURE_T_OK').length, repetitions);
-        const scope = scopeDelta(beforeScope, scopeStats(), 0);
-        if (policy === 'off') assert.equal(scope.committedStores, 0);
-        paired.push({round, policy, repetitions, elapsedMs, correct:true, exitStatus:0,
-          scope, mmRejects:mmDelta(beforeMM, mmStats(), 0), execution:delta(beforeExec, execution())});
+        assert.equal(Number(match[1]), 0);
+        const call = delta(beforeCall, callStats());
+        if (policy === 'off') assert.equal(call.commits, 0);
+        paired.push({round, policy, repetitions:8, elapsedMs, correct:true, exitStatus:0,
+          call, execution:delta(beforeExec, execution())});
       }
     }
-    assert(paired.filter(r => r.policy === 'on').some(r => r.scope.committedStores > 0),
-      'enabled paired run did not commit through CIR');
+    assert(paired.filter(r => r.policy === 'on').some(r => r.call.commits > 0),
+      'ordinary userland did not commit a direct CALL through CIR');
     assert.equal(ex.kwfex_abi10_cir_private_control(0), 1);
   }
   stage = 'shutdown';

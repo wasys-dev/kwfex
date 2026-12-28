@@ -844,6 +844,8 @@ static uint64_t cir_write_scope_stats[31] = {1};
 /* Per-scope rejection reasons: begin, then Linux helper return codes -1..-12.
  * Zero is never an authorization. These counters are diagnostic only. */
 static uint64_t cir_write_mm_reasons[3][13];
+/* Schema, direct CALL candidates, committed CALLs, rejected CALLs. */
+static uint64_t cir_call_stats[4] = {1};
 
 static int cir_write_scope_slot(const uint8_t *buf, size_t len) {
     if (!buf || len < 16u || buf[0] != 'C' || buf[1] != 'I' ||
@@ -891,6 +893,36 @@ static int cir_write_simple_store(const uint8_t *buf, size_t len) {
                    rec[2] < WAFEX_CIR3_GPR_COUNT) return 0;
     }
     return stores == 1u;
+}
+
+/* A CALL_REL terminator performs exactly one implicit stack store. Permit
+ * only a single CIR3 block with scalar, non-memory records; the interpreter
+ * validates operands and computes all register/flag changes in its shadow.
+ * The same private-page transaction still authorizes and records the store. */
+static int cir_write_simple_call(const uint8_t *buf, size_t len) {
+    if (!buf || len < WAFEX_CIR3_HEADER_BYTES || buf[0] != 'C' || buf[1] != 'I' ||
+        buf[2] != 'R' || buf[3] != '3' || buf[32] != WAFEX_CIR3_TERM_CALL_REL ||
+        buf[33] || !buf[34] || buf[34] > 8u || buf[35]) return 0;
+    const uint32_t count = (uint32_t)buf[36] | ((uint32_t)buf[37] << 8) |
+        ((uint32_t)buf[38] << 16) | ((uint32_t)buf[39] << 24);
+    if (count > WAFEX_CIR3_MAX_RECORDS ||
+        len != WAFEX_CIR3_HEADER_BYTES + (size_t)count * WAFEX_CIR3_RECORD_BYTES) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t op = buf[WAFEX_CIR3_HEADER_BYTES + (size_t)i * WAFEX_CIR3_RECORD_BYTES];
+        switch (op) {
+        case WAFEX_CIR3_OP_CONST: case WAFEX_CIR3_OP_COPY:
+        case WAFEX_CIR3_OP_ADD: case WAFEX_CIR3_OP_SUB:
+        case WAFEX_CIR3_OP_AND: case WAFEX_CIR3_OP_OR: case WAFEX_CIR3_OP_XOR:
+        case WAFEX_CIR3_OP_SHL: case WAFEX_CIR3_OP_SHR: case WAFEX_CIR3_OP_SAR:
+        case WAFEX_CIR3_OP_NOT: case WAFEX_CIR3_OP_SELECT:
+        case WAFEX_CIR3_OP_LOAD_NZCV: case WAFEX_CIR3_OP_STORE_NZCV:
+        case WAFEX_CIR3_OP_STORE_PF: case WAFEX_CIR3_OP_STORE_AF:
+        case WAFEX_CIR3_OP_STORE_DF: case WAFEX_CIR3_OP_CARRY_INVERT:
+            break;
+        default: return 0;
+        }
+    }
+    return 1;
 }
 
 static int cir_write_authorize(uint64_t va, uint8_t width, uint64_t *out_pfn, int scope) {
@@ -984,7 +1016,9 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
                                const struct WafexCirMemOpsMirror *ops,
                                struct WafexCirExecResultMirror *out) {
     const int scope = cir_write_scope_slot(buf, buf_len);
-    if (!cir_write_simple_store(buf, buf_len)) {
+    const int direct_call = cir_private_enabled == 2u && cir_write_simple_call(buf, buf_len);
+    const int eligible = direct_call || (cir_private_enabled == 1u && cir_write_simple_store(buf, buf_len));
+    if (!eligible) {
         if (scope >= 0) {
             uint64_t *counts = &cir_write_scope_stats[1u + (unsigned)scope * 10u];
             ++counts[0];
@@ -994,6 +1028,7 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
     }
     if (cir_write_busy || !ops || !frame || !out)
         return WafexColdIR2BExecute(frame, frame_size, buf, buf_len, budget, ops, out);
+    if (direct_call) ++cir_call_stats[1];
     cir_write_busy = 1u;
     uint64_t before[9];
     if (scope >= 0)
@@ -1031,6 +1066,7 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
                 }
                 ++cir_write_stats[8];
                 cir_write_stats[9] += tx.writes;
+                if (direct_call) ++cir_call_stats[2];
             }
         }
     } else if (commit && tx.probes) {
@@ -1044,6 +1080,7 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
             *out = (struct WafexCirExecResultMirror){.status = WAFEX_CIR3_ERR_MEM_WRITE_FAULT};
         }
     }
+    if (direct_call && !commit) ++cir_call_stats[3];
     if (scope >= 0) {
         uint64_t *counts = &cir_write_scope_stats[1u + (unsigned)scope * 10u];
         ++counts[0];
@@ -2455,13 +2492,17 @@ uintptr_t kwfex_abi10_cir_exec_stats(void) {
 #if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
 __attribute__((export_name("kwfex_abi10_cir_private_control")))
 int kwfex_abi10_cir_private_control(unsigned enabled) {
-    if (enabled > 1u || active_call || cir_write_busy) return 0;
+    if (enabled > 2u || active_call || cir_write_busy) return 0;
     cir_private_enabled = enabled;
     return 1;
 }
 __attribute__((export_name("kwfex_abi10_cir_private_write_stats")))
 uintptr_t kwfex_abi10_cir_private_write_stats(void) {
     return (uintptr_t)cir_write_stats;
+}
+__attribute__((export_name("kwfex_abi10_cir_private_call_stats")))
+uintptr_t kwfex_abi10_cir_private_call_stats(void) {
+    return (uintptr_t)cir_call_stats;
 }
 /* CI only: select three entry PCs for attribution. Changing the selection
  * resets only these diagnostic counters, never the global write counters. */
