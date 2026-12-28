@@ -99,6 +99,16 @@ jobs:
           if (process.env.KWFEX_CIR_PRIVATE_WRITES === '1' && !names.has('kwfex_abi10_cir_private_write_stats'))
             throw Error('Missing private write diagnostics');
           JS
+      - name: Build and verify private write guest controls
+        if: github.ref == 'refs/heads/codex/cir-private-write'
+        run: |
+          set -euo pipefail
+          cc -nostdlib -static -Wl,--build-id=none -o "$OUT/cir-private-fixture" test/wafex/cir-private-write.S
+          test "$("$OUT/cir-private-fixture" p)" = CIR_PRIVATE_FIXTURE_P_OK
+          test "$("$OUT/cir-private-fixture" s)" = CIR_PRIVATE_FIXTURE_S_OK
+          test "$("$OUT/cir-private-fixture" x)" = CIR_PRIVATE_FIXTURE_X_OK
+          if "$OUT/cir-private-fixture" invalid; then exit 1; fi
+          sha256sum "$OUT/cir-private-fixture"
       - uses: actions/upload-artifact@v4
         with:
           name: experimental-linux-cir-${{ github.sha }}
@@ -107,6 +117,7 @@ jobs:
             ${{ runner.temp }}/result/upstream32.wasm
             ${{ runner.temp }}/result/*.json
             ${{ runner.temp }}/result/*.txt
+            ${{ runner.temp }}/result/cir-private-fixture
             ${{ runner.temp }}/wafex-ci-external/compiler.wasm
             ${{ runner.temp }}/wafex-ci-external/revisions.txt
             ${{ runner.temp }}/wafex-ci-external/cir-linux/snapshot-compiler.mjs

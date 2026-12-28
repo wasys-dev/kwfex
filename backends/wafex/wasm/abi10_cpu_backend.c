@@ -966,8 +966,8 @@ static int cir_private_execute(uint8_t *frame, size_t frame_size,
             *out = (struct WafexCirExecResultMirror){.status = WAFEX_CIR3_ERR_MEM_WRITE_FAULT};
         }
     }
-    if (tx.locked) kwfex_cir_private_end();
     cir_write_busy = 0u;
+    if (tx.locked) kwfex_cir_private_end();
     return commit ? 1 : 0;
 }
 #endif
@@ -2368,12 +2368,12 @@ uintptr_t kwfex_abi10_cir_exec_stats(void) {
 }
 
 #if defined(KWFEX_CIR_REASON_DIAGNOSTICS) && KWFEX_CIR_REASON_DIAGNOSTICS
- #if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
+#if defined(KWFEX_CIR_PRIVATE_WRITES) && KWFEX_CIR_PRIVATE_WRITES
 __attribute__((export_name("kwfex_abi10_cir_private_write_stats")))
 uintptr_t kwfex_abi10_cir_private_write_stats(void) {
     return (uintptr_t)cir_write_stats;
 }
- #endif
+#endif
 /* Schema: [version, valid, budget precheck, promotions, executor retries,
  * executor fatal, anomalies, reserved, status[64]]. The pinned dispatch
  * increments fallback_jit only for promotion, budget precheck and executor

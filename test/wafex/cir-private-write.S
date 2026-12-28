@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT
+// Static x86-64 Linux fixture. Run with p (private), s (shared), or x
+// (private but cross-page). Each path uses a distinct guest PC so the
+// sidecar's promotion counters do not conflate the controls.
+.global _start
+.text
+_start:
+    cmpq $2, (%rsp)
+    jne fail
+    mov 16(%rsp), %rax
+    movzbl (%rax), %r15d
+    cmp $'p', %r15d
+    je setup
+    cmp $'s', %r15d
+    je setup
+    cmp $'x', %r15d
+    jne fail
+setup:
+    mov $9, %eax                 // mmap
+    xor %edi, %edi
+    mov $8192, %esi
+    mov $3, %edx                 // PROT_READ | PROT_WRITE
+    mov $0x22, %r10d            // MAP_PRIVATE | MAP_ANONYMOUS
+    cmp $'s', %r15d
+    jne 1f
+    mov $0x21, %r10d            // MAP_SHARED | MAP_ANONYMOUS
+1:  mov $-1, %r8
+    xor %r9d, %r9d
+    syscall
+    test %rax, %rax
+    js fail
+    mov %rax, %r12               // mapping base
+    mov %rax, %r13
+    cmp $'x', %r15d
+    jne 2f
+    add $4092, %r13              // 8-byte store crosses a page
+2:  movq $0, (%r13)             // fault in / dirty every target page
+    mov $1, %esi
+3:  mov %r13, %rdi
+    cmp $'p', %r15d
+    je 4f
+    cmp $'s', %r15d
+    je 5f
+    call cross_store
+    jmp 6f
+4:  call private_store
+    jmp 6f
+5:  call shared_store
+6:  inc %esi
+    cmp $17, %esi
+    jne 3b
+    cmpq $16, (%r13)
+    jne fail
+    mov $11, %eax                // munmap
+    mov %r12, %rdi
+    mov $8192, %esi
+    syscall
+    test %eax, %eax
+    jne fail
+    cmp $'p', %r15d
+    je private_ok
+    cmp $'s', %r15d
+    je shared_ok
+    lea cross_msg(%rip), %rsi
+    mov $cross_len, %edx
+    jmp report
+private_ok:
+    lea private_msg(%rip), %rsi
+    mov $private_len, %edx
+    jmp report
+shared_ok:
+    lea shared_msg(%rip), %rsi
+    mov $shared_len, %edx
+report:
+    mov $1, %eax                 // write
+    mov $1, %edi
+    syscall
+    xor %edi, %edi
+    jmp exit
+fail:
+    mov $1, %edi
+exit:
+    mov $60, %eax                // exit
+    syscall
+    ud2
+
+.p2align 5
+private_store:
+    mov %rsi, (%rdi)
+    ret
+.p2align 5
+shared_store:
+    mov %rsi, (%rdi)
+    ret
+.p2align 5
+cross_store:
+    mov %rsi, (%rdi)
+    ret
+.section .rodata
+private_msg: .ascii "CIR_PRIVATE_FIXTURE_P_OK\n"
+.set private_len, .-private_msg
+shared_msg: .ascii "CIR_PRIVATE_FIXTURE_S_OK\n"
+.set shared_len, .-shared_msg
+cross_msg: .ascii "CIR_PRIVATE_FIXTURE_X_OK\n"
+.set cross_len, .-cross_msg
+.section .note.GNU-stack,"",@progbits
