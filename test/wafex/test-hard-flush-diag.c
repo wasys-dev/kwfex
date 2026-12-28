@@ -139,6 +139,56 @@ static void test_audited_ioctl_exact_pfns(void) {
     assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 1);
 }
 
+static void test_exec_stays_hard_and_is_attributed(void) {
+    const uint64_t exec_syscalls[] = {59ULL, 322ULL};
+    for (unsigned i = 0; i < sizeof(exec_syscalls) / sizeof(exec_syscalls[0]); ++i) {
+        struct kwfex_inv_cursor cursor;
+        struct kwfex_inv_event events[2];
+        int overflow = 0;
+        kwfex_mm_init(&tracker);
+        kwfex_mm_on_set_pgd(&tracker, 0x6000ULL + (uint64_t)i * 0x1000ULL);
+        kwfex_mm_cursor_sync(&tracker, &cursor);
+        uint64_t coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+        kwfex_mm_mark_syscall_x86_checked(&tracker, exec_syscalls[i],
+                                          0, 0, 0, 0, 0,
+                                          0x4000, 0x8000, unmapped, 0);
+        assert(!kwfex_mm_is_proven_pure_unbind_syscall(&tracker));
+        assert(kwfex_mm_classify_full_flush_reason(&tracker, 0) ==
+               KWFEX_INV_REASON_EXEC_HARD_FALLBACK);
+        uint64_t hd_reason_before = kwfex_mm_hard_diag[
+            KWFEX_HD_TLB_REASONS + KWFEX_INV_REASON_EXEC_HARD_FALLBACK];
+        kwfex_mm_on_flush_tlb_all_reason(
+            &tracker, KWFEX_INV_REASON_EXEC_HARD_FALLBACK);
+        uint32_t n = kwfex_mm_drain_events_preserve_as(
+            &tracker, &cursor, events, 2, &overflow);
+        assert(!overflow && n == 1);
+        assert(events[0].kind == KWFEX_INV_FLUSH_ALL);
+        assert(kwfex_mm_epoch(&tracker).coarse_code_gen > coarse);
+        assert(tracker.count_inv_reason[KWFEX_INV_REASON_EXEC_HARD_FALLBACK] == 1);
+        assert(kwfex_mm_hard_diag[
+                   KWFEX_HD_TLB_REASONS + KWFEX_INV_REASON_EXEC_HARD_FALLBACK] ==
+               hd_reason_before + 1u);
+
+        kwfex_mm_init(&tracker);
+        kwfex_mm_on_set_pgd(&tracker, 0x8000ULL + (uint64_t)i * 0x1000ULL);
+        kwfex_mm_cursor_sync(&tracker, &cursor);
+        coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+        struct kwfex_syscall_record sc = {
+            .nr = exec_syscalls[i], .return_rip = 0x4000, .saved_rsp = 0x8000
+        };
+        uint64_t hd_sysret_before = kwfex_mm_hard_diag[KWFEX_HD_SYSCALL_RETURN];
+        assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 0,
+                                              0x5000, 0x9000, unmapped, 0) == 1);
+        n = kwfex_mm_drain_events_preserve_as(
+            &tracker, &cursor, events, 2, &overflow);
+        assert(!overflow && n == 1);
+        assert(events[0].kind == KWFEX_INV_KERNEL_WRITE && events[0].phys_pfn == 0);
+        assert(kwfex_mm_epoch(&tracker).coarse_code_gen > coarse);
+        assert(tracker.count_inv_reason[KWFEX_INV_REASON_EXEC_HARD_FALLBACK] == 1);
+        assert(kwfex_mm_hard_diag[KWFEX_HD_SYSCALL_RETURN] == hd_sysret_before + 1u);
+    }
+}
+
 int main(void) {
     kwfex_mm_init(&tracker);
     kwfex_mm_host_reset(&tracker);
@@ -149,7 +199,7 @@ int main(void) {
     };
     assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 0, 0x4000, 0x8000,
                                           unmapped, 0) == 1);
-    assert(kwfex_mm_hard_diag[KWFEX_HD_SCHEMA] == 2);
+    assert(kwfex_mm_hard_diag[KWFEX_HD_SCHEMA] == 3);
     assert(kwfex_mm_hard_diag[KWFEX_HD_TOTAL] == 3);
     assert(kwfex_mm_hard_diag[KWFEX_HD_FLUSH_ALL] == 2);
     assert(kwfex_mm_hard_diag[KWFEX_HD_KWRITE] == 1);
@@ -161,6 +211,7 @@ int main(void) {
     assert(kwfex_mm_hard_diag[KWFEX_HD_RANGE_FAILURES + 4] == 1);
     test_unknown_ioctl_fallback();
     test_audited_ioctl_exact_pfns();
+    test_exec_stays_hard_and_is_attributed();
 #if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
     test_signal14();
 #endif

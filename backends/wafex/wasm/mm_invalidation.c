@@ -2,7 +2,7 @@
 #include "mm_invalidation.h"
 
 #if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
-uint64_t kwfex_mm_hard_diag[KWFEX_HD_COUNT] = {[KWFEX_HD_SCHEMA] = 2u};
+uint64_t kwfex_mm_hard_diag[KWFEX_HD_COUNT] = {[KWFEX_HD_SCHEMA] = 3u};
 #define HD_INC(i) (++kwfex_mm_hard_diag[(i)])
 static void kwfex_hd_syscall(uint32_t valid, uint64_t nr) {
     HD_INC(KWFEX_HD_SYSCALL_RETURN);
@@ -273,6 +273,10 @@ enum kwfex_inv_reason kwfex_mm_classify_full_flush_reason(
         return KWFEX_INV_REASON_UNSAFE_PENDING_WR;
     if (t->syscall_pending && t->syscall_has_record) {
         uint64_t nr = t->pending_syscall.nr;
+        // Diagnostic attribution only: exec's old-mm teardown remains a hard
+        // FLUSH_ALL until a separate proof can narrow that path.
+        if (nr == 59ULL || nr == 322ULL)
+            return KWFEX_INV_REASON_EXEC_HARD_FALLBACK;
         if (nr == 61ULL)
             return KWFEX_INV_REASON_WAIT4;
         if (nr == 58ULL ||
@@ -887,6 +891,8 @@ void kwfex_mm_on_syscall_return(struct kwfex_mm_tracker *t, int may_write_user) 
     ++t->count_kernel_write;
     if (had_diag && diag_nr == 61ULL)
         kwfex_inv_reason_bump(t, KWFEX_INV_REASON_WAIT4);
+    else if (had_diag && (diag_nr == 59ULL || diag_nr == 322ULL))
+        kwfex_inv_reason_bump(t, KWFEX_INV_REASON_EXEC_HARD_FALLBACK);
     else if (had_diag && (diag_nr == 58ULL ||
                           (diag_nr == 56ULL && (diag_arg0 & 0x00000100ULL) != 0ULL) ||
                           diag_nr == 435ULL))

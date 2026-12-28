@@ -99,7 +99,8 @@ enum kwfex_inv_reason {
     KWFEX_INV_REASON_RANGE_UPGRADE     = 5, // flush_tlb_range() wrap/empty upgraded to FLUSH_ALL
     KWFEX_INV_REASON_UNSAFE_PENDING_WR = 6, // Blocked from pure unbind by sticky unsafe write / MT overflow / untagged flush
     KWFEX_INV_REASON_UNKNOWN_FULL      = 7, // Unknown/unclassified conservative FLUSH_ALL or host_reset
-    KWFEX_INV_REASON_COUNT             = 8,
+    KWFEX_INV_REASON_EXEC_HARD_FALLBACK = 8, // execve(59)/execveat(322) full flush or syscall-return wildcard
+    KWFEX_INV_REASON_COUNT             = 9,
 };
 
 #if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
@@ -109,7 +110,7 @@ enum {
     KWFEX_HD_SCHEMA = 0, KWFEX_HD_TOTAL, KWFEX_HD_FLUSH_ALL, KWFEX_HD_KWRITE,
     KWFEX_HD_HOST_RESET, KWFEX_HD_TLB, KWFEX_HD_SYSCALL_RETURN,
     KWFEX_HD_SYSCALL_ENTRY, KWFEX_HD_REBIND_FALLBACK,
-    KWFEX_HD_TLB_REASONS,                         // 8 slots, enum kwfex_inv_reason
+    KWFEX_HD_TLB_REASONS,                         // KWFEX_INV_REASON_COUNT slots
     KWFEX_HD_SYSCALL_NRS = KWFEX_HD_TLB_REASONS + KWFEX_INV_REASON_COUNT,
     KWFEX_HD_SYSCALL_OTHER = KWFEX_HD_SYSCALL_NRS + 512,
     KWFEX_HD_RANGE_FAILURES,                      // overflow, no callback, wrap,
