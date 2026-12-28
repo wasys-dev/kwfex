@@ -82,6 +82,46 @@ static void test_unknown_ioctl_fallback(void) {
     assert(found);
 }
 
+static uint64_t hard_ioctl_request_count(uint64_t request) {
+    for (uint32_t i = 0; i < KWFEX_HD_IOCTL_REQUEST_CAP; ++i) {
+        uint32_t slot = KWFEX_HD_IOCTL_REQUESTS + 2u * i;
+        if (kwfex_mm_hard_diag[slot] == request)
+            return kwfex_mm_hard_diag[slot + 1u];
+    }
+    return 0;
+}
+
+static void test_tty_ioctl_numbers_without_fd_proof_stay_hard(void) {
+    // The pinned Linux TTY handlers define TCSETS/TCSETSW/TCSETSF as input-only
+    // and TIOCGPGRP as a pid_t output. vfs_ioctl dispatches by the open file's
+    // unlocked_ioctl, though, and this tracker has no proof that arg0 is a TTY
+    // fd. Keep these numeric requests fail-closed even if arg2 resolves.
+    const uint64_t requests[] = {0x5402ULL, 0x5403ULL, 0x5404ULL, 0x540fULL};
+    for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        struct kwfex_inv_cursor cursor;
+        struct kwfex_inv_event events[2];
+        int overflow = 0;
+        kwfex_mm_init(&tracker);
+        kwfex_mm_on_set_pgd(&tracker, 0xb000ULL + (uint64_t)i * 0x1000ULL);
+        kwfex_mm_cursor_sync(&tracker, &cursor);
+        uint64_t coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+        struct kwfex_syscall_record sc = {
+            .nr = 16, .arg0 = 3, .arg1 = requests[i], .arg2 = 0x800000ULL,
+            .return_rip = 0x4000, .saved_rsp = 0x8000
+        };
+        assert(kwfex_mm_on_syscall_return_x86(&tracker, &sc, 0,
+                                              0x4000, 0x8000, mapped, 0) == 1);
+        uint32_t n = kwfex_mm_drain_events_preserve_as(
+            &tracker, &cursor, events, 2, &overflow);
+        assert(!overflow && n == 1);
+        assert(events[0].kind == KWFEX_INV_KERNEL_WRITE &&
+               events[0].phys_pfn == 0);
+        assert(kwfex_mm_epoch(&tracker).coarse_code_gen > coarse);
+        assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 1);
+        assert(hard_ioctl_request_count(requests[i]) == 1);
+    }
+}
+
 static void test_audited_ioctl_exact_pfns(void) {
     struct kwfex_inv_cursor cursor;
     struct kwfex_inv_event events[4];
@@ -210,6 +250,7 @@ int main(void) {
     assert(kwfex_mm_hard_diag[KWFEX_HD_SYSCALL_NRS + 14] == 1);
     assert(kwfex_mm_hard_diag[KWFEX_HD_RANGE_FAILURES + 4] == 1);
     test_unknown_ioctl_fallback();
+    test_tty_ioctl_numbers_without_fd_proof_stay_hard();
     test_audited_ioctl_exact_pfns();
     test_exec_stays_hard_and_is_attributed();
 #if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
