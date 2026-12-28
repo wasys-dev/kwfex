@@ -171,10 +171,26 @@ try {
     outputChars:serial.length, ready:serial.includes('ALPINE_READY'),
     panic:/kernel panic/i.test(serial), oops:/\boops:/i.test(serial),
     illegal:/illegal instruction/i.test(serial), initFailure:/no working init|failed to execute.*init/i.test(serial),
+    childOk:serial.includes('ALPINE_CHILD_OK'), childFail:serial.includes('ALPINE_CHILD_FAIL'),
+    execFail:serial.includes('ALPINE_RC_EXEC_FAIL'), waitFail:serial.includes('ALPINE_RC_WAIT_FAIL'),
+    mountFail:serial.includes('ALPINE_RC_MOUNT_FAIL'), chrootFail:serial.includes('ALPINE_RC_CHROOT_FAIL'),
+    powerDown:/reboot: power down/i.test(serial), segfault:/segmentation fault/i.test(serial),
     outputLimit:serial.length > 2 * 1024 * 1024, exit:exitState ?? null,
   } : undefined;
+  let writeCounters;
+  try {
+    const fn = kernelRef?.exports?.kwfex_abi10_cir_private_write_stats;
+    if (typeof fn === 'function' && memory) {
+      const ptr = Number(fn()) >>> 0;
+      if (ptr && ptr % 8 === 0 && ptr + 80 <= memory.buffer.byteLength) {
+        const a = Array.from(new BigUint64Array(memory.buffer, ptr, 10), Number);
+        if (a[0] === 1 && a.every(Number.isSafeInteger))
+          writeCounters = Object.fromEntries(fields.slice(1).map((name, i) => [name, a[i + 1]]));
+      }
+    }
+  } catch {}
   console.error(JSON.stringify({failure:'private_linux', arm, stage, category, ...(boot ? {boot} : {}),
-    ...(scope ? {scope} : {})}));
+    ...(scope ? {scope} : {}), ...(writeCounters ? {writeCounters} : {})}));
   if (vm) { try { await vm.close(); } catch {} }
   process.exitCode = 1;
 }
