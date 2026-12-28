@@ -250,7 +250,11 @@ printf 'HARD_FLUSH_%s\n' READY`;
     const elapsedMs = +(performance.now() - start).toFixed(3);
     assert.equal(Number(match[1]), 0);
     const after = sample();
-    if (measured) rows.push({round, policy, elapsedMs, correct:true, ...diff(before, after)});
+    if (measured) {
+      const row = {round, policy, elapsedMs, correct:true, ...diff(before, after)};
+      rows.push(row);
+      console.log(JSON.stringify({stage:'ab_row', row}));
+    }
   }
   await runRow('warmup', 'off', false);
   for (let round = 0; round < 5; ++round) {
@@ -317,7 +321,8 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
     error instanceof WebAssembly.RuntimeError ? 'wasm_trap' :
     error?.message === 'timeout' ? 'timeout' : error?.message === 'early_exit' ? 'early_exit' : 'runtime_error';
   console.error(JSON.stringify({failure:'hard_flush_linux', stage, category,
-    message:String(error?.message ?? error), compilerSha256}));
+    message:String(error?.message ?? error), exitCode:exit?.code ?? null,
+    compilerSha256}));
   if (vm) { try { await vm.close(); } catch {} }
   process.exitCode = 1;
 }
