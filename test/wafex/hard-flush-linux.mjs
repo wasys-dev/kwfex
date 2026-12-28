@@ -122,7 +122,7 @@ function readForkExecTrace() {
   const ptr = Number(traceControl(0)) >>> 0;
   const head = new BigUint64Array(memory.buffer, ptr, 4);
   const count = Number(head[1]), overflow = Number(head[2]);
-  assert(count <= 1024 && overflow === 0, 'fork/exec diagnostic trace overflowed');
+  assert(count <= 8192 && overflow === 0, 'fork/exec diagnostic trace overflowed');
   const words = new BigUint64Array(memory.buffer, ptr, 4 + count * 10);
   const traceKinds = {1:'invalidation', 2:'syscallEntry', 3:'syscallReturn', 4:'execPfn'};
   const invKinds = {1:'AS_SWITCH', 2:'FLUSH_ALL', 3:'FLUSH_RANGE',

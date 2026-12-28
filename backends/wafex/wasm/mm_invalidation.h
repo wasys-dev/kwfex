@@ -127,7 +127,7 @@ extern uint64_t kwfex_mm_hard_diag[KWFEX_HD_COUNT];
 #if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG
 // Opt-in, bounded trace for fork/exec ordering. This records observations only;
 // it is compiled into the public diagnostic kernel and disabled until armed.
-#define KWFEX_FORK_EXEC_TRACE_CAP 1024u
+#define KWFEX_FORK_EXEC_TRACE_CAP 8192u
 enum kwfex_fork_exec_trace_kind {
     KWFEX_FET_INVALIDATION = 1,
     KWFEX_FET_SYSCALL_ENTRY = 2,
