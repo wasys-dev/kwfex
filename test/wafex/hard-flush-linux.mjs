@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {createKernel} from 'wasys/unkernel';
@@ -8,7 +9,11 @@ const root = process.argv[2];
 assert(root);
 const read = path => readFileSync(resolve(root, path));
 const kernel = await WebAssembly.compile(read('bundle/result/kernel32.wasm'));
-const compiler = await WebAssembly.compile(read('bundle/wafex-ci-external/compiler.wasm'));
+const compilerBytes = read('bundle/wafex-ci-external/compiler.wasm');
+const compilerSha256 = createHash('sha256').update(compilerBytes).digest('hex');
+assert.equal(compilerSha256,
+  '9de55c575c866091e34c32fafe07b1ddda126e08d82527d4eb64f33645c1abe4');
+const compiler = await WebAssembly.compile(compilerBytes);
 let instance, memory, vm, serial = '', pending, exit, stage = 'boot';
 const decoder = new TextDecoder();
 function wake() {
@@ -111,6 +116,93 @@ function diff(a, b) {
       kwriteRange:r[3], kwriteWildcard:r[4], rangeUpgrade:r[5],
       unsafePendingWrite:r[6], unknownFull:r[7], execHardFallback:r[8]}};
 }
+function readForkExecTrace() {
+  const traceControl = instance.exports.kwfex_abi10_fork_exec_trace_control;
+  assert.equal(typeof traceControl, 'function');
+  const ptr = Number(traceControl(0)) >>> 0;
+  const head = new BigUint64Array(memory.buffer, ptr, 4);
+  const count = Number(head[1]), overflow = Number(head[2]);
+  assert(count <= 1024 && overflow === 0, 'fork/exec diagnostic trace overflowed');
+  const words = new BigUint64Array(memory.buffer, ptr, 4 + count * 10);
+  const traceKinds = {1:'invalidation', 2:'syscallEntry', 3:'syscallReturn', 4:'execPfn'};
+  const invKinds = {1:'AS_SWITCH', 2:'FLUSH_ALL', 3:'FLUSH_RANGE',
+    4:'WRITABLE_ALIAS', 5:'KERNEL_WRITE', 6:'OVERFLOW',
+    7:'UNBIND_ALL_MAPPINGS', 8:'KERNEL_WRITE_REBINDABLE'};
+  const records = [];
+  for (let i = 0; i < count; ++i) {
+    const off = 4 + i * 10;
+    const v = Array.from(words.slice(off, off + 10));
+    const [seq, asId, pgd, coarseCodeGen, kind, detail, vaStart, vaEnd, physPfn, aux] = v;
+    const kindNum = Number(kind), detailNum = Number(detail);
+    const record = {seq:Number(seq), asId:Number(asId), pgd:pgd.toString(),
+      coarseCodeGen:Number(coarseCodeGen),
+      kind:traceKinds[kindNum] ?? `unknown_${kindNum}`,
+      detail:kindNum === 1 ? (invKinds[detailNum] ?? `inv_${detailNum}`) : detailNum,
+      vaStart:vaStart.toString(), vaEnd:vaEnd.toString(),
+      physPfn:physPfn.toString(), aux:aux.toString()};
+    if (kindNum === 1 && detailNum === 5)
+      record.physicalRange = {start:vaStart.toString(), end:vaEnd.toString()};
+    if (kindNum === 2) {
+      if (detailNum === 56 || detailNum === 57) record.syscallArgs = {flagsOrArg0:aux.toString()};
+      else if (detailNum === 59) record.syscallArgs = {
+        filenamePtr:aux.toString(), argvPtr:vaStart.toString(), envpPtr:vaEnd.toString()};
+      else if (detailNum === 322) record.syscallArgs = {
+        dirfd:aux.toString(), pathPtr:vaStart.toString(),
+        argvPtr:vaEnd.toString(), envpPtr:physPfn.toString()};
+    }
+    records.push(record);
+  }
+  const invalidations = records.filter(r => r.kind === 'invalidation');
+  const writes = invalidations.filter(r => r.detail === 'KERNEL_WRITE');
+  const text = records.filter(r => r.kind === 'execPfn' && r.detail === 0);
+  const byPfn = new Map();
+  for (const r of text) {
+    const entry = byPfn.get(r.physPfn) ?? {pfn:r.physPfn, asIds:new Set(), coarse:new Set()};
+    entry.asIds.add(r.asId);
+    entry.coarse.add(r.coarseCodeGen);
+    byPfn.set(r.physPfn, entry);
+  }
+  const repeats = [...byPfn.values()].filter(x => x.asIds.size > 1)
+    .map(x => ({pfn:x.pfn, asIds:[...x.asIds], coarseCodeGens:[...x.coarse]}));
+  const exactWriteTouches = repeats.filter(candidate => writes.some(w => {
+    if (w.physPfn === '0') return false;
+    const startPfn = BigInt(w.vaStart) / 4096n;
+    const endPfn = (BigInt(w.vaEnd) + 4095n) / 4096n;
+    const pfn = BigInt(candidate.pfn);
+    return pfn >= startPfn && pfn < endPfn;
+  }));
+  const textPfnStatus = [...byPfn.values()].map(x => {
+    const exactWriteRanges = writes.filter(w => {
+      if (w.physPfn === '0') return false;
+      const startPfn = BigInt(w.vaStart) / 4096n;
+      const endPfn = (BigInt(w.vaEnd) + 4095n) / 4096n;
+      const pfn = BigInt(x.pfn);
+      return pfn >= startPfn && pfn < endPfn;
+    });
+    return {pfn:x.pfn, asIds:[...x.asIds], coarseCodeGens:[...x.coarse],
+      exactKWriteOverlap:exactWriteRanges.length > 0,
+      exactKWriteRanges:exactWriteRanges.map(w => ({start:w.vaStart, end:w.vaEnd})),
+      wildcardCoverageUnknown:writes.some(w => w.physPfn === '0')};
+  });
+  const coarseCodeGenSequence = [];
+  for (const r of records) {
+    if (coarseCodeGenSequence.at(-1) !== r.coarseCodeGen)
+      coarseCodeGenSequence.push(r.coarseCodeGen);
+  }
+  return {count, overflow, records,
+    syscallEntries:records.filter(r => r.kind === 'syscallEntry'),
+    syscallReturns:records.filter(r => r.kind === 'syscallReturn'),
+    unbindAllMappings:invalidations.filter(r => r.detail === 'UNBIND_ALL_MAPPINGS').length,
+    fullTlbFlushes:invalidations.filter(r => r.detail === 'FLUSH_ALL').length,
+    kwriteRangeEvents:writes.filter(r => r.physPfn !== '0'),
+    kwriteWildcardEvents:writes.filter(r => r.physPfn === '0').length,
+    readOnlyExecutedPfns:text.length,
+    readOnlyExecutedPfnStatus:textPfnStatus,
+    coarseCodeGenSequence,
+    coarseCodeGenChanges:coarseCodeGenSequence.length - 1,
+    repeatedReadOnlyPfnsAcrossAsids:repeats,
+    repeatedReadOnlyPfnsWithExactWriteOverlap:exactWriteTouches};
+}
 try {
   const start = performance.now();
   vm = await createKernel({distro:resolve(root, 'test.ext4'),
@@ -172,13 +264,53 @@ printf 'HARD_FLUSH_%s\n' READY`;
   assert(rows.some(r => r.policy === 'on' && r.signal14.validated > 0), 'no validated signal return');
   assert(rows.filter(r => r.policy === 'off').every(r => r.signal14.attempts === 0));
   assert.equal(instance.exports.kwfex_abi10_signal14_set(0), 1);
+
+  // Force a fork-child exec of the same x86-64 ET_DYN BusyBox image. The
+  // bounded trace records syscall/ASID events, executable PFNs, and reported
+  // physical KWRITE spans without changing the invalidation policy.
+  const traceControl = instance.exports.kwfex_abi10_fork_exec_trace_control;
+  assert.equal(typeof traceControl, 'function');
+  assert(Number(traceControl(1)) > 0);
+  const probeBefore = sample(), probeOffset = serial.length;
+  stage = 'fork_exec_probe';
+  const probeReady = waitFor(() => /\nKWFEX_FORK_EXEC_(\d+)\n/.exec(serial.slice(probeOffset)), 15000);
+  vm.write(String.raw`__fork_exec_same_pie() {
+  set -- $(/bin/busybox od -An -tu2 -j16 -N2 /bin/busybox) || return 1
+  [ "$1" = 3 ] || return 2
+  /bin/busybox sh -c '/bin/busybox true; :'
+}
+__fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
+`);
+  const probeMatch = await probeReady;
+  assert.equal(Number(probeMatch[1]), 0, 'BusyBox must be ET_DYN and fork/exec must succeed');
+  const probeAfter = sample();
+  const forkExecDelta = diff(probeBefore, probeAfter);
+  const forkExecTrace = readForkExecTrace();
+  const forkEntries = forkExecTrace.syscallEntries.filter(r =>
+    r.detail === 57 || (r.detail === 56 && (BigInt(r.aux) & 0x100n) === 0n));
+  const execEntries = forkExecTrace.syscallEntries.filter(r => r.detail === 59 || r.detail === 322);
+  assert(forkEntries.length > 0, 'no separate-mm fork syscall observed');
+  assert(execEntries.length > 0, 'no execve/execveat entry observed');
+  assert(forkExecTrace.readOnlyExecutedPfns > 0, 'no read-only executable PFNs observed');
+  assert(forkExecTrace.repeatedReadOnlyPfnsAcrossAsids.length > 0,
+    'same PIE PFNs were not observed in more than one ASID');
+  forkExecTrace.forkEntryCount = forkEntries.length;
+  forkExecTrace.execEntryCount = execEntries.length;
+  forkExecTrace.execHardFallback = forkExecDelta.invalidationReasons.execHardFallback;
+  forkExecTrace.pollCoarseChanges = forkExecDelta.poll.coarseChanges;
+  forkExecTrace.pfnRebindHits = forkExecDelta.pfnRebindHits;
+  // This cache layer exposes hit totals but not a miss reason for generation
+  // rejects, so keep the causal lost-hit count explicitly unknown.
+  forkExecTrace.pfnRebindLossStrictlyAttributed = null;
+
   stage = 'shutdown';
   vm.write('sync; poweroff -f\n');
   assert.equal((await waitFor(() => exit, 45000)).code, 0);
   await vm.close();
   assert(vm.compilerClosedClean);
   assert(vm.slotStats && vm.slotStats.active === 0 && vm.slotStats.installed === vm.slotStats.released);
-  console.log(JSON.stringify({bootMs, rows, ioctlRequests, exit:0, closed:true}));
+  console.log(JSON.stringify({bootMs, compilerSha256, rows, ioctlRequests,
+    forkExecTrace, exit:0, closed:true}));
 } catch (error) {
   const category = error?.code === 'ERR_ASSERTION' ? 'assertion' :
     error instanceof WebAssembly.RuntimeError ? 'wasm_trap' :

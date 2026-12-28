@@ -287,6 +287,11 @@ case ${KWFEX_SIGNAL14_TARGETED:-0} in
   1) common+=(-DKWFEX_SIGNAL14_TARGETED=1) ;;
   *) echo 'KWFEX_SIGNAL14_TARGETED must be 0 or 1' >&2; exit 2 ;;
 esac
+case ${KWFEX_EXEC_TRACE_DIAG:-0} in
+  0) ;;
+  1) common+=(-DKWFEX_EXEC_TRACE_DIAG=1) ;;
+  *) echo 'KWFEX_EXEC_TRACE_DIAG must be 0 or 1' >&2; exit 2 ;;
+esac
 if (( WAFEX_CHAIN_CAP )); then
   # v1.9.4's codecache.o was built with 64 tail-cache records; the published
   # header omits that build define. Match the object layout even though Track

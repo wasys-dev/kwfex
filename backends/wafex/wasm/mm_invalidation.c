@@ -28,6 +28,57 @@ static void kwfex_hd_ioctl_request(uint64_t request) {
 #else
 #define HD_INC(i) ((void)0)
 #endif
+#if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG
+struct kwfex_fork_exec_trace_buffer kwfex_fork_exec_trace;
+
+static void kwfex_fork_exec_trace_record(const struct kwfex_mm_tracker *t,
+                                         uint64_t kind, uint64_t detail,
+                                         uint64_t va_start, uint64_t va_end,
+                                         uint64_t phys_pfn, uint64_t aux) {
+    if (!kwfex_fork_exec_trace.enabled)
+        return;
+    if (kwfex_fork_exec_trace.count >= KWFEX_FORK_EXEC_TRACE_CAP) {
+        ++kwfex_fork_exec_trace.overflow;
+        return;
+    }
+    struct kwfex_fork_exec_trace_entry *entry =
+        &kwfex_fork_exec_trace.entries[kwfex_fork_exec_trace.count++];
+    *entry = (struct kwfex_fork_exec_trace_entry){
+        .seq = t->code_gen,
+        .as_id = t->active_as_id,
+        .pgd = t->active_pgd,
+        .coarse_code_gen = t->coarse_code_gen,
+        .kind = kind,
+        .detail = detail,
+        .va_start = va_start,
+        .va_end = va_end,
+        .phys_pfn = phys_pfn,
+        .aux = aux,
+    };
+}
+
+uintptr_t kwfex_mm_fork_exec_trace_control(uint32_t enabled) {
+    if (enabled) {
+        kwfex_fork_exec_trace.count = 0;
+        kwfex_fork_exec_trace.overflow = 0;
+        kwfex_fork_exec_trace.reserved = 0;
+    }
+    kwfex_fork_exec_trace.enabled = enabled != 0u;
+    return (uintptr_t)&kwfex_fork_exec_trace;
+}
+
+#if defined(__wasm__)
+__attribute__((export_name("kwfex_abi10_fork_exec_trace_control")))
+#endif
+uintptr_t kwfex_abi10_fork_exec_trace_control(uint32_t enabled) {
+    return kwfex_mm_fork_exec_trace_control(enabled);
+}
+#define FET_RECORD(t, kind, detail, va_start, va_end, pfn, aux) \
+    kwfex_fork_exec_trace_record((t), (kind), (detail), (va_start), \
+                                 (va_end), (pfn), (aux))
+#else
+#define FET_RECORD(t, kind, detail, va_start, va_end, pfn, aux) ((void)0)
+#endif
 #if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
 uint64_t kwfex_signal14_stats[5] = {1u};
 void kwfex_mm_set_signal14_targeted(uint32_t enabled) {
@@ -252,6 +303,8 @@ static void kwfex_emit(struct kwfex_mm_tracker *t, enum kwfex_inv_kind kind,
     ev->phys_pfn = phys_pfn;
     ev->kind = (uint32_t)kind;
     ev->_pad = 0;
+    FET_RECORD(t, KWFEX_FET_INVALIDATION, (uint64_t)kind, va_start,
+               va_end, phys_pfn, 0u);
 }
 
 // Emit a rebindable wildcard kernel write (kind 8u, preserving coarse_code_gen
@@ -539,6 +592,9 @@ static void kwfex_mm_mark_syscall_x86_core(struct kwfex_mm_tracker *t, uint64_t 
     t->pending_syscall.arg4 = arg4;
     t->pending_syscall.return_rip = return_rip;
     t->pending_syscall.saved_rsp = saved_rsp;
+    if (nr == 56ULL || nr == 57ULL || nr == 435ULL ||
+        nr == 59ULL || nr == 322ULL)
+        FET_RECORD(t, KWFEX_FET_SYSCALL_ENTRY, nr, arg1, arg2, arg3, arg0);
     // W39b #3108: taint shared-mm PGDs at SYSCALL ENTRY (not only return!), because
     // vfork(58) / clone(CLONE_VM) / unparsed clone3(435) can schedule the child on
     // the same PGD A before the parent returns from the syscall.
@@ -1173,6 +1229,10 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
     t->diag_sc_nr = sc->nr;
     t->diag_sc_arg0 = sc->arg0;
     t->diag_sc_valid = 1u;
+    if (sc->nr == 56ULL || sc->nr == 57ULL || sc->nr == 435ULL ||
+        sc->nr == 59ULL || sc->nr == 322ULL)
+        FET_RECORD(t, KWFEX_FET_SYSCALL_RETURN, sc->nr, 0u, 0u, 0u,
+                   (uint64_t)ret_val);
 #if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
     if (sc->nr == 16ULL)
         kwfex_hd_ioctl_request(sc->arg1);
@@ -1984,6 +2044,9 @@ int kwfex_mm_record_exec(struct kwfex_mm_tracker *t, uint64_t va,
         already_writable = t->exec_pfns[idx].writable ? 1 : 0;
         t->exec_pfns[idx].page_gen = t->code_gen;
         if (effective_writable) t->exec_pfns[idx].writable = 1;
+        if (effective_writable && !already_writable)
+            FET_RECORD(t, KWFEX_FET_EXEC_PFN, 1u,
+                       va & KWFEX_MM_PAGE_MASK, 0u, phys_pfn, 0u);
     } else if (found == 0 && t->exec_pfn_count < (KWFEX_EXEC_PFN_CAP * 3u) / 4u) {
         struct kwfex_exec_pfn_entry *e = &t->exec_pfns[idx];
         e->phys_pfn = phys_pfn;
@@ -1991,6 +2054,8 @@ int kwfex_mm_record_exec(struct kwfex_mm_tracker *t, uint64_t va,
         e->occupied = 1;
         e->writable = effective_writable ? 1 : 0;
         ++t->exec_pfn_count;
+        FET_RECORD(t, KWFEX_FET_EXEC_PFN, effective_writable ? 1u : 0u,
+                   va & KWFEX_MM_PAGE_MASK, 0u, phys_pfn, 0u);
     } else {
         // Table full: switch to conservative overflow mode until next clear.
         t->exec_pfn_overflowed = 1;

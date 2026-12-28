@@ -229,6 +229,90 @@ static void test_exec_stays_hard_and_is_attributed(void) {
     }
 }
 
+#if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG
+static void test_fork_child_exec_trace_order_and_pfn_coverage(void) {
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0x11000ULL);
+    (void)kwfex_mm_fork_exec_trace_control(1);
+    const uint64_t parent_asid = kwfex_mm_epoch(&tracker).as_id;
+    const uint64_t text_pfn = 0xabcULL;
+    int need_data_flush = 0;
+    assert(kwfex_mm_record_exec(&tracker, 0x401000ULL, text_pfn, 0,
+                                &need_data_flush) == 0);
+    assert(!need_data_flush);
+    const uint64_t fork_coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+
+    struct kwfex_syscall_record fork_sc = {
+        .nr = 57, .return_rip = 0x402000ULL, .saved_rsp = 0x7fff0000ULL
+    };
+    kwfex_mm_mark_syscall_x86(&tracker, fork_sc.nr, 0, 0, 0, 0, 0,
+                              fork_sc.return_rip, fork_sc.saved_rsp);
+    assert(kwfex_mm_on_syscall_return_x86(
+               &tracker, &fork_sc, 0, fork_sc.return_rip,
+               fork_sc.saved_rsp, mapped, 0) == 0);
+    assert(kwfex_mm_epoch(&tracker).coarse_code_gen == fork_coarse);
+
+    kwfex_mm_on_set_pgd(&tracker, 0x22000ULL);
+    const uint64_t child_asid = kwfex_mm_epoch(&tracker).as_id;
+    assert(child_asid != parent_asid);
+    assert(kwfex_mm_epoch(&tracker).coarse_code_gen == fork_coarse);
+    assert(kwfex_mm_record_exec(&tracker, 0x401000ULL, text_pfn, 0,
+                                &need_data_flush) == 0);
+    assert(!need_data_flush);
+
+    struct kwfex_syscall_record exec_sc = {
+        .nr = 59, .return_rip = 0x403000ULL, .saved_rsp = 0x7ffef000ULL
+    };
+    kwfex_mm_mark_syscall_x86(&tracker, exec_sc.nr, 0, 0, 0, 0, 0,
+                              exec_sc.return_rip, exec_sc.saved_rsp);
+    kwfex_mm_on_kernel_write_range(&tracker, 0x701ULL, 0x704ULL);
+    assert(kwfex_mm_epoch(&tracker).coarse_code_gen == fork_coarse);
+    kwfex_mm_on_flush_tlb_all_reason(
+        &tracker, KWFEX_INV_REASON_EXEC_HARD_FALLBACK);
+    const uint64_t exec_coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+    assert(exec_coarse > fork_coarse);
+    assert(kwfex_mm_on_syscall_return_x86(
+               &tracker, &exec_sc, 0, 0x500000ULL, 0x7ffde000ULL,
+               mapped, 0) == 1);
+    assert(kwfex_mm_epoch(&tracker).coarse_code_gen > exec_coarse);
+    (void)kwfex_mm_fork_exec_trace_control(0);
+
+    const struct kwfex_fork_exec_trace_buffer *trace =
+        &kwfex_fork_exec_trace;
+    assert(trace->overflow == 0);
+    assert(trace->count == 11);
+    const struct kwfex_fork_exec_trace_entry *e = trace->entries;
+    assert(e[0].kind == KWFEX_FET_EXEC_PFN && e[0].detail == 0 &&
+           e[0].as_id == parent_asid && e[0].phys_pfn == text_pfn);
+    assert(e[1].kind == KWFEX_FET_SYSCALL_ENTRY && e[1].detail == 57);
+    assert(e[2].kind == KWFEX_FET_SYSCALL_RETURN && e[2].detail == 57);
+    assert(e[3].kind == KWFEX_FET_INVALIDATION &&
+           e[3].detail == KWFEX_INV_UNBIND_ALL_MAPPINGS &&
+           e[3].coarse_code_gen == fork_coarse);
+    assert(e[4].kind == KWFEX_FET_INVALIDATION &&
+           e[4].detail == KWFEX_INV_AS_SWITCH && e[4].as_id == child_asid &&
+           e[4].coarse_code_gen == fork_coarse);
+    assert(e[5].kind == KWFEX_FET_EXEC_PFN && e[5].detail == 0 &&
+           e[5].as_id == child_asid && e[5].phys_pfn == text_pfn);
+    assert(e[6].kind == KWFEX_FET_SYSCALL_ENTRY && e[6].detail == 59);
+    assert(e[7].kind == KWFEX_FET_INVALIDATION &&
+           e[7].detail == KWFEX_INV_KERNEL_WRITE &&
+           e[7].phys_pfn == 0x701ULL && e[7].va_start == 0x701000ULL &&
+           e[7].va_end == 0x704000ULL);
+    assert(e[7].phys_pfn > text_pfn || e[7].va_end / KWFEX_MM_PAGE_SIZE <= text_pfn);
+    assert(e[8].kind == KWFEX_FET_INVALIDATION &&
+           e[8].detail == KWFEX_INV_FLUSH_ALL &&
+           e[8].coarse_code_gen == exec_coarse);
+    assert(e[9].kind == KWFEX_FET_SYSCALL_RETURN && e[9].detail == 59);
+    assert(e[10].kind == KWFEX_FET_INVALIDATION &&
+           e[10].detail == KWFEX_INV_KERNEL_WRITE && e[10].phys_pfn == 0 &&
+           e[10].coarse_code_gen > exec_coarse);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_PURE_UNBIND_PGD] == 1);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_RANGE] == 1);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_EXEC_HARD_FALLBACK] == 2);
+}
+#endif
+
 int main(void) {
     kwfex_mm_init(&tracker);
     kwfex_mm_host_reset(&tracker);
@@ -253,6 +337,9 @@ int main(void) {
     test_tty_ioctl_numbers_without_fd_proof_stay_hard();
     test_audited_ioctl_exact_pfns();
     test_exec_stays_hard_and_is_attributed();
+#if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG
+    test_fork_child_exec_trace_order_and_pfn_coverage();
+#endif
 #if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
     test_signal14();
 #endif

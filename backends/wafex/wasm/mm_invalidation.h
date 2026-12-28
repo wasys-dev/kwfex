@@ -124,6 +124,39 @@ enum {
 extern uint64_t kwfex_mm_hard_diag[KWFEX_HD_COUNT];
 #endif
 
+#if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG
+// Opt-in, bounded trace for fork/exec ordering. This records observations only;
+// it is compiled into the public diagnostic kernel and disabled until armed.
+#define KWFEX_FORK_EXEC_TRACE_CAP 1024u
+enum kwfex_fork_exec_trace_kind {
+    KWFEX_FET_INVALIDATION = 1,
+    KWFEX_FET_SYSCALL_ENTRY = 2,
+    KWFEX_FET_SYSCALL_RETURN = 3,
+    KWFEX_FET_EXEC_PFN = 4,
+};
+struct kwfex_fork_exec_trace_entry {
+    uint64_t seq;
+    uint64_t as_id;
+    uint64_t pgd;
+    uint64_t coarse_code_gen;
+    uint64_t kind;
+    uint64_t detail;
+    uint64_t va_start;
+    uint64_t va_end;
+    uint64_t phys_pfn;
+    uint64_t aux;
+};
+struct kwfex_fork_exec_trace_buffer {
+    uint64_t enabled;
+    uint64_t count;
+    uint64_t overflow;
+    uint64_t reserved;
+    struct kwfex_fork_exec_trace_entry entries[KWFEX_FORK_EXEC_TRACE_CAP];
+};
+extern struct kwfex_fork_exec_trace_buffer kwfex_fork_exec_trace;
+uintptr_t kwfex_mm_fork_exec_trace_control(uint32_t enabled);
+#endif
+
 struct kwfex_inv_event {
     uint64_t seq;       // Tracker code_gen when this event was emitted.
     uint64_t as_id;     // Address-space identity active when emitted.
