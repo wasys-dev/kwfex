@@ -559,6 +559,9 @@ void kwfex_mm_on_set_pgd(struct kwfex_mm_tracker *t, uint64_t pgd) {
     t->syscall_pending = 0;
     t->syscall_has_record = 0;
     t->syscall_entry_checked = 0;
+    t->syscall_user_write_seen = 0u;
+    t->verified_tty_no_user_write = 0u;
+    t->verified_tty_ioctl_cmd = 0ULL;
     if (preserve_exec_diag) {
         t->diag_sc_valid = 1u;
         t->diag_kwrite_reason = KWFEX_KWRITE_PROV_EXECVE_REPLACED_MM;
@@ -661,6 +664,9 @@ void kwfex_mm_mark_syscall_pending(struct kwfex_mm_tracker *t) {
     t->syscall_pending = 1;
     t->syscall_has_record = 0;
     t->syscall_entry_checked = 0;
+    t->syscall_user_write_seen = 0u;
+    t->verified_tty_no_user_write = 0u;
+    t->verified_tty_ioctl_cmd = 0ULL;
     t->diag_sc_valid = 0u;
 }
 
@@ -673,6 +679,10 @@ static void kwfex_mm_mark_syscall_x86_core(struct kwfex_mm_tracker *t, uint64_t 
     t->syscall_pending = 1;
     t->syscall_has_record = 1;
     t->syscall_entry_checked = 0;
+    // A proof is syscall-local. Clear it before recording every new entry.
+    t->syscall_user_write_seen = 0u;
+    t->verified_tty_no_user_write = 0u;
+    t->verified_tty_ioctl_cmd = 0ULL;
     t->pending_clone3_entry_ok = 0;
     t->pending_entry_saw_exec = 0;
     t->pending_clone3_saw_exec = 0;
@@ -704,6 +714,27 @@ static void kwfex_mm_mark_syscall_x86_core(struct kwfex_mm_tracker *t, uint64_t 
         t->pgd_multithreaded = 1u;
         kwfex_mt_pgd_record(t, t->active_pgd);
     }
+}
+
+int kwfex_mm_note_tty_ioctl_no_user_write(struct kwfex_mm_tracker *t,
+                                          uint64_t request) {
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+    if (!t || !kwfex_signal14_stats[1] || !t->syscall_pending ||
+        !t->syscall_has_record || t->pending_syscall.nr != 16ULL ||
+        t->pending_syscall.arg1 != request || t->syscall_user_write_seen ||
+        t->pgd_multithreaded || t->pgd_has_unsafe_pending_write ||
+        t->mt_pending_write_overflowed)
+        return 0;
+    if (request != 0x5402ULL && request != 0x5403ULL && request != 0x5404ULL)
+        return 0;
+    t->verified_tty_no_user_write = 1u;
+    t->verified_tty_ioctl_cmd = request;
+    return 1;
+#else
+    (void)t;
+    (void)request;
+    return 0;
+#endif
 }
 
 void kwfex_mm_mark_syscall_x86(struct kwfex_mm_tracker *t, uint64_t nr,
@@ -1039,6 +1070,9 @@ void kwfex_mm_on_syscall_return(struct kwfex_mm_tracker *t, int may_write_user) 
     t->syscall_pending = 0;
     t->syscall_has_record = 0;
     t->syscall_entry_checked = 0;
+    t->syscall_user_write_seen = 0u;
+    t->verified_tty_no_user_write = 0u;
+    t->verified_tty_ioctl_cmd = 0ULL;
     if (!may_write_user) {
         t->diag_sc_valid = 0u;
         return;
@@ -1342,6 +1376,16 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
                                    uint64_t current_rsp,
                                    kwfex_va_to_pfn_fn va_to_pfn,
                                    void *opaque) {
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+    uint32_t verified_tty_no_write =
+        t->verified_tty_no_user_write && !t->syscall_user_write_seen &&
+        t->syscall_pending && t->syscall_has_record &&
+        t->pending_syscall.nr == 16ULL &&
+        t->pending_syscall.arg1 == t->verified_tty_ioctl_cmd &&
+        !t->pgd_multithreaded && !t->pgd_has_unsafe_pending_write &&
+        !t->mt_pending_write_overflowed;
+    uint64_t verified_tty_ioctl_cmd = t->verified_tty_ioctl_cmd;
+#endif
     uint32_t entry_checked = t->syscall_entry_checked;
     uint32_t entry_clone3_ok = t->pending_clone3_entry_ok;
     uint32_t entry_saw_exec = t->pending_entry_saw_exec;
@@ -1349,6 +1393,9 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
     t->syscall_pending = 0;
     t->syscall_has_record = 0;
     t->syscall_entry_checked = 0;
+    t->syscall_user_write_seen = 0u;
+    t->verified_tty_no_user_write = 0u;
+    t->verified_tty_ioctl_cmd = 0ULL;
     t->pending_clone3_entry_ok = 0;
     t->pending_entry_saw_exec = 0;
     t->pending_clone3_saw_exec = 0;
@@ -1885,6 +1932,15 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
         return kwfex_check_user_write_range(t, sc->arg0, sc->arg1,
                                             va_to_pfn, opaque);
     case 16:  // ioctl: fixed Linux tty UAPI allowlist; all other requests hard-flush.
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+        if (verified_tty_no_write && kwfex_signal14_stats[1] &&
+            sc->arg1 == verified_tty_ioctl_cmd &&
+            (sc->arg1 == 0x5402ULL || sc->arg1 == 0x5403ULL ||
+             sc->arg1 == 0x5404ULL)) {
+            ++t->count_syscall_filtered;
+            return 0;
+        }
+#endif
         if (sc->arg1 == 0x5451ULL || sc->arg1 == 0x5450ULL) {
             // FIOCLEX/FIONCLEX change fd flags and never write an output buffer.
             ++t->count_syscall_filtered;
@@ -2004,6 +2060,11 @@ void kwfex_mm_on_kernel_write_range(struct kwfex_mm_tracker *t,
                                     uint64_t phys_pfn_end) {
     if (!t || phys_pfn_end <= phys_pfn_start)
         return;
+    if (t->syscall_pending) {
+        t->syscall_user_write_seen = 1u;
+        t->verified_tty_no_user_write = 0u;
+        t->verified_tty_ioctl_cmd = 0ULL;
+    }
     ++t->count_kernel_write;
     kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_RANGE);
     // C2 W132: Always emit KWFEX_INV_KERNEL_WRITE with the exact physical range

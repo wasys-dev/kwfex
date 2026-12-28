@@ -168,6 +168,11 @@ void kwfex_abi10_host_reset(void *cpu);
 // NOT a mapping-change notification (see file comment).
 void kwfex_abi10_code_written(void *cpu, uint64_t host, uint64_t len);
 
+// Positive no-user-write proof from the pinned Linux TTY ioctl path. The
+// tracker accepts it only for its matching in-flight ioctl and while the
+// existing targeted-invalidation toggle is enabled.
+void kwfex_abi10_tty_ioctl_no_user_write(void *cpu, uint64_t request);
+
 // Publish this CPU's stores to other CPUs (atomic builds only); a no-op for
 // the single-vCPU adapter besides clearing the helper cache. NOT a
 // mapping-change notification (see file comment).

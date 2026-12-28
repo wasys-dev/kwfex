@@ -2120,6 +2120,17 @@ void kw_x64_code_written(struct kw_cpu *cpu, uint64_t host, uint64_t len) {
     }
 }
 
+void kw_x64_tty_ioctl_no_user_write(struct kw_cpu *cpu, uint64_t request) {
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+    initialize_backend();
+    if (state_for(cpu, 0))
+        kwfex_abi10_tty_ioctl_no_user_write(cpu, request);
+#else
+    (void)cpu;
+    (void)request;
+#endif
+}
+
 void kw_x64_sync(struct kw_cpu *cpu) {
     initialize_backend();
     if (state_for(cpu, 0)) kwfex_abi10_sync(cpu);

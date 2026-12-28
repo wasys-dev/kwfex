@@ -393,6 +393,13 @@ void kwfex_abi10_code_written(void *cpu, uint64_t host, uint64_t len) {
         WafexFlushExternalMemoryTlb();
 }
 
+void kwfex_abi10_tty_ioctl_no_user_write(void *cpu, uint64_t request) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s)
+        return;
+    (void)kwfex_mm_note_tty_ioctl_no_user_write(&s->tracker, request);
+}
+
 void kwfex_abi10_sync(void *cpu) {
     (void)cpu;
     // Single-vCPU adapter: nothing to publish to other CPUs. Clearing the

@@ -246,6 +246,113 @@ static void test_tty_ioctl_numbers_without_fd_proof_stay_hard(void) {
     }
 }
 
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+static void test_tty_ioctl_verified_zero_write_proof(void) {
+    const uint64_t requests[] = {0x5402ULL, 0x5403ULL, 0x5404ULL};
+    kwfex_mm_set_signal14_targeted(1u);
+    for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        struct kwfex_inv_cursor cursor;
+        struct kwfex_inv_event events[4];
+        int overflow = 0;
+        kwfex_mm_init(&tracker);
+        kwfex_mm_on_set_pgd(&tracker, 0xc000ULL + (uint64_t)i * 0x1000ULL);
+        kwfex_mm_cursor_sync(&tracker, &cursor);
+        uint64_t coarse = kwfex_mm_epoch(&tracker).coarse_code_gen;
+        kwfex_mm_mark_syscall_x86(&tracker, 16ULL, 0ULL, requests[i],
+                                  0x800000ULL, 0, 0, 0x4000ULL, 0x8000ULL);
+        assert(kwfex_mm_note_tty_ioctl_no_user_write(&tracker, requests[i]) == 1);
+        assert(kwfex_mm_on_syscall_return_x86(
+                   &tracker, &tracker.pending_syscall, 0, 0x4000ULL, 0x8000ULL,
+                   mapped, 0) == 0);
+        uint32_t n = kwfex_mm_drain_events_preserve_as(
+            &tracker, &cursor, events, 4, &overflow);
+        assert(!overflow && n == 0u);
+        assert(kwfex_mm_epoch(&tracker).coarse_code_gen == coarse);
+        assert(tracker.count_kernel_write == 0u &&
+               tracker.count_syscall_filtered == 1u);
+        assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 0u);
+        assert(!tracker.verified_tty_no_user_write &&
+               tracker.verified_tty_ioctl_cmd == 0ULL);
+    }
+
+    // A write notification after the positive proof revokes it immediately.
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0xd000ULL);
+    kwfex_mm_mark_syscall_x86(&tracker, 16ULL, 0ULL, 0x5402ULL,
+                              0x800000ULL, 0, 0, 0x4000ULL, 0x8000ULL);
+    assert(kwfex_mm_note_tty_ioctl_no_user_write(&tracker, 0x5402ULL) == 1);
+    kwfex_mm_on_kernel_write_range(&tracker, 0x777ULL, 0x778ULL);
+    assert(!tracker.verified_tty_no_user_write && tracker.syscall_user_write_seen);
+    assert(kwfex_mm_on_syscall_return_x86(
+               &tracker, &tracker.pending_syscall, 0, 0x4000ULL, 0x8000ULL,
+               mapped, 0) == 1);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 1u);
+
+    // A signal redirect after the proof still runs the existing hard guard.
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0xd000ULL);
+    kwfex_mm_mark_syscall_x86(&tracker, 16ULL, 0ULL, 0x5402ULL,
+                              0x800000ULL, 0, 0, 0x4000ULL, 0x8000ULL);
+    assert(kwfex_mm_note_tty_ioctl_no_user_write(&tracker, 0x5402ULL) == 1);
+    assert(kwfex_mm_on_syscall_return_x86(
+               &tracker, &tracker.pending_syscall, 0, 0x5000ULL, 0x9000ULL,
+               mapped, 0) == 1);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 1u);
+}
+
+static void test_tty_ioctl_proof_cleared_on_every_syscall_entry(void) {
+    struct kwfex_inv_cursor cursor;
+    struct kwfex_inv_event events[4];
+    int overflow = 0;
+    kwfex_mm_set_signal14_targeted(1u);
+    kwfex_mm_init(&tracker);
+    kwfex_mm_on_set_pgd(&tracker, 0xe000ULL);
+    kwfex_mm_cursor_sync(&tracker, &cursor);
+    kwfex_mm_mark_syscall_x86(&tracker, 16ULL, 0ULL, 0x5402ULL,
+                              0x800000ULL, 0, 0, 0x4000ULL, 0x8000ULL);
+    assert(kwfex_mm_note_tty_ioctl_no_user_write(&tracker, 0x5402ULL) == 1);
+
+    // A later custom/non-TTY ioctl gets no TTY callback. Its entry must erase
+    // the previous proof, preserving the strict wildcard hard fallback.
+    kwfex_mm_mark_syscall_x86(&tracker, 16ULL, 9ULL, 0x5402ULL,
+                              0x900000ULL, 0, 0, 0x4010ULL, 0x8010ULL);
+    assert(!tracker.verified_tty_no_user_write &&
+           tracker.verified_tty_ioctl_cmd == 0ULL);
+    assert(kwfex_mm_on_syscall_return_x86(
+               &tracker, &tracker.pending_syscall, 0, 0x4010ULL, 0x8010ULL,
+               mapped, 0) == 1);
+    uint32_t n = kwfex_mm_drain_events_preserve_as(
+        &tracker, &cursor, events, 4, &overflow);
+    assert(!overflow && n == 1u);
+    assert(events[0].kind == KWFEX_INV_KERNEL_WRITE &&
+           events[0].phys_pfn == 0ULL);
+    assert(tracker.count_inv_reason[KWFEX_INV_REASON_KWRITE_WILDCARD] == 1u);
+
+    // The same request remains hard when the runtime targeted toggle is off.
+    kwfex_mm_set_signal14_targeted(0u);
+    kwfex_mm_init(&tracker);
+    kwfex_mm_mark_syscall_x86(&tracker, 16ULL, 0ULL, 0x5402ULL,
+                              0x800000ULL, 0, 0, 0x4000ULL, 0x8000ULL);
+    assert(kwfex_mm_note_tty_ioctl_no_user_write(&tracker, 0x5402ULL) == 0);
+    assert(kwfex_mm_on_syscall_return_x86(
+               &tracker, &tracker.pending_syscall, 0, 0x4000ULL, 0x8000ULL,
+               mapped, 0) == 1);
+    kwfex_mm_set_signal14_targeted(0u);
+
+    // The generic pending-entry path also starts a fresh proof lifetime.
+    kwfex_mm_init(&tracker);
+    kwfex_mm_mark_syscall_x86(&tracker, 16ULL, 0ULL, 0x5402ULL,
+                              0x800000ULL, 0, 0, 0x4000ULL, 0x8000ULL);
+    kwfex_mm_set_signal14_targeted(1u);
+    assert(kwfex_mm_note_tty_ioctl_no_user_write(&tracker, 0x5402ULL) == 1);
+    kwfex_mm_mark_syscall_pending(&tracker);
+    assert(!tracker.verified_tty_no_user_write &&
+           tracker.verified_tty_ioctl_cmd == 0ULL &&
+           !tracker.syscall_user_write_seen);
+    kwfex_mm_set_signal14_targeted(0u);
+}
+#endif
+
 static void test_audited_ioctl_exact_pfns(void) {
     struct kwfex_inv_cursor cursor;
     struct kwfex_inv_event events[4];
@@ -463,6 +570,10 @@ int main(void) {
     test_coalesced_eviction_delta_ownership();
     test_rebind_reject_reason_accounting();
     test_tty_ioctl_numbers_without_fd_proof_stay_hard();
+#if defined(KWFEX_SIGNAL14_TARGETED) && KWFEX_SIGNAL14_TARGETED
+    test_tty_ioctl_verified_zero_write_proof();
+    test_tty_ioctl_proof_cleared_on_every_syscall_entry();
+#endif
     test_audited_ioctl_exact_pfns();
     test_exec_stays_hard_and_is_attributed();
 #if defined(KWFEX_EXEC_TRACE_DIAG) && KWFEX_EXEC_TRACE_DIAG

@@ -288,6 +288,9 @@ struct kwfex_mm_tracker {
     uint32_t syscall_pending;
     uint32_t syscall_has_record;
     uint32_t syscall_entry_checked; // 1 iff pending MT blocking write passed entry range check & PFN recording.
+    uint32_t syscall_user_write_seen; // Kernel reported a user write during this syscall.
+    uint32_t verified_tty_no_user_write; // Positive proof from the in-kernel TTY ioctl path.
+    uint64_t verified_tty_ioctl_cmd;
     uint32_t pending_clone3_entry_ok; // 1 iff pending clone3(435) passed RO entry parse & PFN validation.
     uint32_t pending_entry_saw_exec;  // 1 iff pending entry check saw exec PFN overlap (must hard-flush 5u).
     uint32_t pending_clone3_saw_exec; // 1 iff pending clone3(435) dest hit exec PFN (must hard-flush 5u).
@@ -417,6 +420,13 @@ void kwfex_mm_mark_syscall_x86_checked_ex(struct kwfex_mm_tracker *t, uint64_t n
                                           kwfex_va_to_pfn_fn va_to_pfn,
                                           kwfex_read_user_ro_fn read_user_ro,
                                           void *opaque);
+
+// Positive proof emitted only from the pinned kernel's TTY mode ioctl handler
+// after a successful TCSETS/TCSETSW/TCSETSF. Rejects stale, shared-mm, or
+// already-written syscall contexts. The proof is consumed only by the matching
+// syscall return and is cleared on every new syscall entry.
+int kwfex_mm_note_tty_ioctl_no_user_write(struct kwfex_mm_tracker *t,
+                                          uint64_t request);
 
 // Call on return from a Linux syscall before resuming guest execution.
 // When may_write_user is non-zero, emits KWFEX_INV_KERNEL_WRITE and clears

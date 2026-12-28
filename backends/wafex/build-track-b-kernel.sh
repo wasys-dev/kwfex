@@ -383,8 +383,8 @@ done
   -c "$here/wasm/slot_manager.c" -o "$out/slot_manager.o"
 python3 "$here/../../test/wafex/verify-wasm-stack.py" "$wasm_objdump" \
   "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/kwfex_glue.o"
-[[ $("$tc/llvm-nm" "$out/abi10_cpu_backend.o" | awk '$2 == "T" && $3 ~ /^kw_x64_/ { n++ } END { print n+0 }') == 8 ]] || {
-  echo "ABI 10 adapter does not define exactly eight kw_x64_* entries" >&2; exit 1;
+[[ $("$tc/llvm-nm" "$out/abi10_cpu_backend.o" | awk '$2 == "T" && $3 ~ /^kw_x64_/ { n++ } END { print n+0 }') == 9 ]] || {
+  echo "ABI 10 adapter does not define exactly nine kw_x64_* entries" >&2; exit 1;
 }
 
 archive="$out/libkwemu_hybrid.a"
