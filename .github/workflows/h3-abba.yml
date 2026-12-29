@@ -70,6 +70,7 @@ jobs:
             unzip -q "$RUNNER_TEMP/arts/${W}.zip" -d "$RUNNER_TEMP/arts/${W}"
             rm -f "$RUNNER_TEMP/arts/${W}.zip"
           done
+          ls -la "$RUNNER_TEMP/arts/W540" "$RUNNER_TEMP/arts/W540/result" "$RUNNER_TEMP/arts/W540/wafex-ci-external"
           unset GH_TOKEN
 
           run_one() {
@@ -78,7 +79,7 @@ jobs:
             mkdir -p "$out"
             local k="$RUNNER_TEMP/arts/${W}/result/kernel32.wasm"
             local wc="$RUNNER_TEMP/arts/${W}/wafex-ci-external"
-            OUT="$out" UNKERNEL="$UNKERNEL" WAFEX_CPU="$wc" \
+            if ! OUT="$out" UNKERNEL="$UNKERNEL" WAFEX_CPU="$wc" \
               SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
               KERNEL_WASM="$k" KERNEL32_WASM="$k" MEM32_TABLE32=1 \
               INITRD="$guest/track-b-initramfs-py312.cpio" \
@@ -90,13 +91,20 @@ jobs:
               WAFEX_CIR_ANTI_CHURN=0 WAFEX_CIR_CHAIN="$ch" WAFEX_CIR_PREVAL="$cir" \
               WAFEX_CIR_COLD_SINGLE_BLOCK=3 WAFEX_CIR_PROMOTE_THRESHOLD="$T" \
               OUTPUT_BEGIN=$'TRACK_B_GUEST_OUTPUT_BEGIN\n' OUTPUT_END=$'TRACK_B_GUEST_OUTPUT_END\n' \
-              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$out/stdout.json" 2> "$out/stderr.log"
+              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$out/stdout.json" 2> "$out/stderr.log"; then
+              echo "[FAIL] $W r=$rep T=$T ch=$ch cir=$cir"
+              cat "$out/stderr.log" || true
+              return 1
+            fi
             python3 - "$out/track-b-run.json" "$W" "$rep" "$T" "$ch" "$cir" <<'PY'
           import json, sys
           p, w, rep, T, ch, cir = sys.argv[1:]
           d = json.load(open(p))
-          s = d['preraCir']['stats'] if d.get('preraCir') else {}
-          print(f"[ABBA] {w} r={rep} T={T} ch={ch} cir={cir} wall_ms={d['wallMs']} hit={s.get('blocks_executed',0)} chain={s.get('chain_hits',0)} hint={s.get('chain_hint_hits',0)} slots_bal={d['slots']['active']==0 and d['slots']['installed']==d['slots']['released']}")
+          pr = d.get('preraCir') or {}
+          s = pr.get('stats') or {}
+          sl = d.get('slots') or {}
+          bal = sl.get('active') == 0 and sl.get('installed') == sl.get('released')
+          print(f"[ABBA] {w} r={rep} T={T} ch={ch} cir={cir} wall_ms={d.get('wallMs', d.get('durationMs'))} hit={s.get('blocks_executed',0)} chain={s.get('chain_hits',0)} hint={s.get('chain_hint_hits',0)} slots_bal={bal}")
           PY
           }
 
