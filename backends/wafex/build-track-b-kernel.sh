@@ -474,6 +474,8 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_abi10_flush_nr_diag
   --export-if-defined=kwfex_abi10_retire_trace
   --export-if-defined=kwfex_abi10_write_policy
+  --export-if-defined=kwfex_abi10_batch_recheck
+  --export-if-defined=kwfex_abi10_batch_counts
   --export-if-defined=kwfex_abi10_coalesced_range_merges
   --export-if-defined=kwfex_abi10_tail_miss_diag
   --export-if-defined=kwfex_abi10_phase_stats

@@ -184,6 +184,9 @@ static uint32_t mode0_enabled;
 static uint32_t multiblock_enabled;
 static uint32_t dispatcher_mode;
 static struct WafexExtCache wafex_cache;
+#ifdef WAFEX_EXT_CACHE_RECHECK_BATCH_V1
+static uint32_t recheck_requested;
+#endif
 static uint64_t physical_invalidator_calls;
 static uint64_t physical_invalidated_blocks;
 static uint32_t phase_first_eviction_owner;
@@ -1508,6 +1511,9 @@ static int initialize_mode0_cache(void) {
     snapshot_hooks.inline_tail_epoch_ptr =
         WafexExternalCodeCacheAdapterTailEpochPtr(&wafex_adapter);
 #endif
+#ifdef WAFEX_EXT_CACHE_RECHECK_BATCH_V1
+    wafex_cache.recheck_batch = recheck_requested;
+#endif
     if (!WafexExternalCodeCacheAdapterPopulateHooks(
             &wafex_adapter, &persistent_hooks)) {
         backend_init_failure_stage = 12u;
@@ -2270,6 +2276,26 @@ uintptr_t kwfex_abi10_cir_churn_stats(void) {
     cir_churn_diag[2] = cir_sidecar.stats.anti_churn_bypasses;
     return (uintptr_t)cir_churn_diag;
 }
+
+#ifdef WAFEX_EXT_CACHE_RECHECK_BATCH_V1
+// Select before the adapter is initialized. Never modify generation or
+// delivery of MM events here, including those observed by the interpreter.
+__attribute__((export_name("kwfex_abi10_batch_recheck")))
+uint32_t kwfex_abi10_batch_recheck(uint32_t enabled) {
+    if (initialized || persistent_ready || active_call || enabled > 1u) return 0u;
+    recheck_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_batch_counts")))
+uintptr_t kwfex_abi10_batch_counts(void) {
+    static uint64_t words[3];
+    words[0] = wafex_cache.recheck_batch;
+    words[1] = wafex_cache.detached_batches;
+    words[2] = wafex_cache.rechecked_slots;
+    return (uintptr_t)words;
+}
+#endif
 
 __attribute__((export_name("kwfex_abi10_write_policy")))
 uint32_t kwfex_abi10_write_policy(uint32_t policy) {
