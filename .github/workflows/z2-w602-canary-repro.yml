@@ -39,7 +39,7 @@ jobs:
           unzip -q "$BASE/k17.zip" -d "$BASE/k17"
           gh api repos/wasys-dev/wafex/actions/artifacts/18175745834/zip > "$BASE/w179.zip"
           unzip -q "$BASE/w179.zip" -d "$BASE/w179"
-          gh api repos/wasys-dev/wafex/actions/artifacts/18179079558/zip > "$BASE/w182.zip"
+          gh api repos/wasys-dev/wafex/actions/artifacts/18179603833/zip > "$BASE/w182.zip"
           unzip -q "$BASE/w182.zip" -d "$BASE/w182"
           for d in w179 w182; do
             if [[ ! -f "$BASE/$d/snapshot-compiler.mjs" && -f "$BASE/$d/cir-linux/snapshot-compiler.mjs" ]]; then
