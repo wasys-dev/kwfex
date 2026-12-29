@@ -39,6 +39,13 @@ jobs:
           path: memo-src
           sparse-checkout: runtime
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 9bac7d1781b719be125b20f87ed99745c3e4832c
+          path: adapter-src
+          sparse-checkout: backends/wafex/wasm
+          persist-credentials: false
       - name: Verify the fixed hybrid build and compiler pair
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,6 +77,59 @@ jobs:
             echo '{"private":true,"type":"module"}' > package.json
             npm install --offline --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/packed/"*.tgz
           )
+          # Assemble the verified host and runtime only inside this job's
+          # installed consumer. The SDK and its default policy stay untouched.
+          target="$RUNNER_TEMP/consumer/node_modules/@wasys-dev/unkernel/dist/trackb"
+          test -f "$target/slot_host.mjs"
+          cp adapter-src/backends/wafex/wasm/slot_host.mjs "$target/host-adapter.mjs"
+          cp memo-src/runtime/{block-reuse,bounded-module-reuse,instance-reuse,same-bytes,snapshot-block,fastmem-helpers-wasm}.mjs "$target/"
+          cat > "$target/slot_host.mjs" <<'JS'
+          // SPDX-License-Identifier: MIT
+          export * from './host-adapter.mjs';
+          import {createWafexHostRuntime as bind} from './host-adapter.mjs';
+          import {createBlockReuse} from './block-reuse.mjs';
+
+          const enabled = process.env.CODE_PAGES_REUSE === '1';
+          const caches = new Set();
+          let bindings = 0, clearCalls = 0;
+          function createReuse(options) {
+            const cache = createBlockReuse(options);
+            const clear = cache.clear;
+            cache.clear = () => { ++clearCalls; return clear.call(cache); };
+            caches.add(cache);
+            return cache;
+          }
+          globalThis.__linuxCodePagesReuseProbe = {
+            enabled,
+            snapshot() {
+              const out = {bindings, hosts:caches.size, clearCalls, instanceEnabledHosts:0,
+                moduleBuilds:0, moduleHits:0, moduleEntries:0, moduleBytes:0,
+                instanceHits:0, instanceMisses:0, instanceEntries:0,
+                micResetHits:0, micPromotions:0, micFailures:0};
+              for (const cache of caches) {
+                const {boundedModuleReuse:m, instanceReuse:i} = cache.stats();
+                out.moduleBuilds += m.constructs;
+                out.moduleHits += m.hits;
+                out.moduleEntries += m.entries;
+                out.moduleBytes += m.bytes;
+                if (i?.enabled) ++out.instanceEnabledHosts;
+                out.instanceHits += i?.hits ?? 0;
+                out.instanceMisses += i?.misses ?? 0;
+                out.instanceEntries += i?.entries ?? 0;
+                out.micResetHits += i?.micResetHits ?? 0;
+                out.micPromotions += i?.micPromotions ?? 0;
+                out.micFailures += i?.micFailures ?? 0;
+              }
+              return out;
+            },
+          };
+          export function createWafexHostRuntime(kernel, options) {
+            ++bindings;
+            return bind(kernel, enabled
+              ? {...options, createReuse, allowModuleReuse:true, allowInstanceReuse:true, resetMIC:true}
+              : options);
+          }
+          JS
           for file in alpine.ext4 initramfs-alpine-rc.cpio; do
             curl -fsSL --retry 3 "https://github.com/wasys-dev/wasys/releases/download/v0.1.0/$file" -o "$RUNNER_TEMP/assets/$file"
             grep -F "  $file" wasys-src/integration/runtime.sha256 | (cd "$RUNNER_TEMP/assets" && sha256sum -c -)
@@ -78,12 +138,14 @@ jobs:
           chmod u+w "$RUNNER_TEMP/test.ext4"
           debugfs -w -R "write $RUNNER_TEMP/wafex-pages /usr/bin/wafex-pages" "$RUNNER_TEMP/test.ext4"
           debugfs -R 'cat /usr/bin/wafex-pages' "$RUNNER_TEMP/test.ext4" | cmp - "$RUNNER_TEMP/wafex-pages"
-      - name: Run the same binary twice in x86 Linux with the default guard policy
+      - name: Run the same binary twice per arm in x86 Linux
         run: |
           set -euo pipefail
           ulimit -c 0
-          for arm in raw memo; do
-            timeout 360 node "$RUNNER_TEMP/consumer/linux-code-pages.mjs" "$RUNNER_TEMP" "$arm" | tee -a "$RUNNER_TEMP/results.jsonl"
+          for arm in raw memo reuse; do
+            reuse=0
+            if [[ "$arm" == reuse ]]; then reuse=1; fi
+            CODE_PAGES_REUSE="$reuse" timeout 360 node "$RUNNER_TEMP/consumer/linux-code-pages.mjs" "$RUNNER_TEMP" "$arm" | tee -a "$RUNNER_TEMP/results.jsonl"
           done
       - uses: actions/upload-artifact@v4
         if: always()

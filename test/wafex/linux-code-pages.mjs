@@ -8,7 +8,7 @@ import {createLinkedMemo} from './linked-memo.mjs';
 
 const root = process.argv[2];
 const arm = process.argv[3];
-assert(['raw', 'memo'].includes(arm));
+assert(['raw', 'memo', 'reuse'].includes(arm));
 let memo;
 assert(root);
 const read = path => readFileSync(resolve(root, path));
@@ -89,7 +89,7 @@ try {
           return result;
         };
       }
-      if (arm === 'memo') memo = createLinkedMemo(raw, () => imports.env.memory,
+      if (arm !== 'raw') memo = createLinkedMemo(raw, () => imports.env.memory,
         {twoPage:true, branchHints:true, expanded:true, shortBlocks:true, singleStepExactBytes:true});
       imports.wafex = {...(memo?.imports ?? raw)};
       for (const name of names) {
@@ -111,6 +111,10 @@ try {
       if (serial.length > 2 * 1024 * 1024) throw Error('output_limit');
       wake();
     }});
+  const reuseProbe = globalThis.__linuxCodePagesReuseProbe;
+  assert(reuseProbe, 'pinned host adapter was not loaded');
+  assert.equal(reuseProbe.enabled, arm === 'reuse');
+  assert(reuseProbe.snapshot().bindings > 0, 'host adapter was not bound');
   vm.exited.then(r => { exit = {code:r?.code}; wake(); }, () => { exit = {code:null}; wake(); });
   await waitFor(() => /^\/ # /m.test(serial), 90000);
   const bootMs = +(performance.now() - start).toFixed(3);
@@ -125,13 +129,18 @@ try {
     stage = 'code_pages_' + round;
     const offset = serial.length;
     const started = performance.now();
+    const before = reuseProbe.snapshot();
     calls.clear();
     vm.write("/usr/bin/wafex-pages" + (round === 2 ? " reverse" : "") +
       "; rc=$?; printf '\\nPAGES_%s %s\\n' DONE \"$rc\"\n");
     const done = await waitFor(() => /\nPAGES_DONE ([0-9]+)\n/.exec(serial.slice(offset)), 100000);
     const lines = serial.slice(offset).split('\n').filter(x => x.startsWith('PAGE_'));
+    const after = reuseProbe.snapshot();
+    const reuse = {};
+    for (const key of ['moduleBuilds', 'moduleHits', 'instanceHits', 'instanceMisses',
+      'micResetHits', 'micPromotions', 'micFailures']) reuse[key] = after[key] - before[key];
     const row = {arm, round, wallMs:performance.now()-started, rc:Number(done[1]), lines,
-      hot:hotResults(serial.slice(offset))};
+      hot:hotResults(serial.slice(offset)), reuse};
     rounds.push(row);
     console.log(JSON.stringify(row));
     if (row.rc) break;
@@ -142,13 +151,26 @@ try {
   await vm.close();
   const {installed, released, active} = vm.slotStats;
   const memoHits = memo?.snapshot.hits ?? 0;
+  const reuse = reuseProbe.snapshot();
   memo?.snapshot.clear();
   assert.equal(memo?.snapshot.entries ?? 0, 0);
   assert.equal(memo?.snapshot.bytes ?? 0, 0);
   console.log(JSON.stringify({arm, memoHits, bootMs, kernelSha256, compilerSha256, installed, released,
-    active, closed:vm.compilerClosedClean, powerDown:serial.includes('reboot: Power down')}));
+    active, reuse, closed:vm.compilerClosedClean, powerDown:serial.includes('reboot: Power down')}));
   assert(serial.includes('reboot: Power down') && vm.compilerClosedClean);
   assert(installed > 0 && active === 0 && released === installed);
+  if (arm === 'reuse') {
+    assert(reuse.hosts > 0 && reuse.instanceEnabledHosts === reuse.hosts);
+    assert(reuse.clearCalls > 0, 'host did not clear its reuse caches');
+    assert.equal(reuse.moduleEntries, 0);
+    assert.equal(reuse.moduleBytes, 0);
+    assert.equal(reuse.instanceEntries, 0);
+    assert(reuse.moduleHits > 0 && reuse.instanceHits > 0, 'reuse did not hit');
+    assert(reuse.micResetHits > 0, 'no verified MIC reset hit');
+    assert.equal(reuse.micFailures, 0);
+  } else {
+    assert.equal(reuse.hosts, 0, 'reuse enabled in a control arm');
+  }
   stage = 'compare';
   for (const row of rounds) {
     assert.equal(row.rc, 0);
@@ -159,9 +181,13 @@ try {
       h.modulesReturned >= h.emitted));
     if (arm === 'raw') assert(row.hot.every(h => h.emitted === h.modulesReturned));
     else assert(row.hot.some(h => h.mode === 'RWX' && h.emitted < h.modulesReturned));
+    if (arm === 'reuse') {
+      assert(row.reuse.moduleHits > 0 && row.reuse.instanceHits > 0,
+        'reuse did not hit during round ' + row.round);
+    }
   }
   assert.equal(rounds.length, 2);
-  console.log('LINUX_CODE_PAGES_PASS default_policy rounds=2', arm);
+  console.log('LINUX_CODE_PAGES_PASS pinned_adapter rounds=2', arm);
 } catch (error) {
   const category = error?.code === 'ERR_ASSERTION' ? 'assertion' :
     error instanceof WebAssembly.RuntimeError ? 'wasm_trap' :
