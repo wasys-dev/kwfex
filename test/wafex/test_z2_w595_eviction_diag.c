@@ -122,7 +122,7 @@ int main(void) {
     assert(s[Z2_ES_OTHER_SUB_TRANSIENT_REPEAT] == 1ULL);
     assert(s[Z2_ES_TOTAL_TRANSIENT_INSTALLS] == 2ULL);
     assert(m[Z2_EM_MIXED_FLUSH_AND_INVAL] == 1ULL);
-    assert(m[Z2_EM_VERSION] == 1ULL);
+    assert(m[Z2_EM_VERSION] == 2ULL);
     assert(m[Z2_EM_HANDLE_OOB] == 0ULL);
     assert(m[Z2_EM_HANDLE_STALE_MISMATCH] == 0ULL);
 

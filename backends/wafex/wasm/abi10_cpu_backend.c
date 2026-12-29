@@ -594,6 +594,27 @@ uintptr_t kwfex_abi10_evict_diag_meta(void) {
     return (uintptr_t)z2_evict_diag_meta();
 }
 
+__attribute__((export_name("kwfex_abi10_evict_diag_sync_stats")))
+uintptr_t kwfex_abi10_evict_diag_sync_stats(void) {
+    return (uintptr_t)z2_evict_diag_sync_stats();
+}
+
+__attribute__((export_name("kwfex_abi10_evict_diag_cg_nrs")))
+uintptr_t kwfex_abi10_evict_diag_cg_nrs(void) {
+    return (uintptr_t)z2_evict_diag_cg_nrs();
+}
+
+// Z2 W596: Strictly sound opt-in source-fix bitmask (default 0 = OFF).
+__attribute__((export_name("kwfex_abi10_z2_optin_set")))
+uint32_t kwfex_abi10_z2_optin_set(uint32_t mask) {
+    return kwfex_mm_z2_optin_set(mask);
+}
+
+__attribute__((export_name("kwfex_abi10_z2_optin_get")))
+uint32_t kwfex_abi10_z2_optin_get(void) {
+    return kwfex_mm_z2_optin_get();
+}
+
 __attribute__((export_name("kwfex_abi10_flush_nr_diag")))
 uintptr_t kwfex_abi10_flush_nr_diag(void) {
     struct kwfex_mm_tracker *t = 0;
@@ -989,7 +1010,7 @@ static int mode0_poll_invalidation_slow(
             dest->kind = source->kind;
             dest->_pad = 0;
             if (source->kind < 9u) ++mode0_poll_by_kind[source->kind];
-            z2_evict_diag_on_poll_event(source->kind);
+            z2_evict_diag_on_poll_event_ex(source->kind, source->phys_pfn);
         }
         total += count;
         if (batch_overflowed) {
@@ -1016,6 +1037,7 @@ static int mode0_poll_invalidation_slow(
         total = 0;
     }
 #endif
+    z2_evict_diag_on_poll_batch_end(total, overflowed);
     state->cache_cursor.last_seq = native.last_seq;
     state->cache_cursor.last_as_id = native.last_as_id;
     struct kwfex_memory_epoch epoch = kwfex_mm_epoch(tracker);
@@ -1190,15 +1212,21 @@ static int mode0_sync_invalidation(void *opaque, uint64_t *out_epoch,
         z2_fa0 = wafex_cache.stats.flush_all_evictions;
         z2_ri0 = wafex_cache.stats.range_inval_evictions;
         z2_pi0 = wafex_cache.stats.phys_inval_evictions;
-        z2_evict_diag_scope_begin(Z2_SCOPE_SYNC_INVAL);
+        z2_evict_diag_sync_begin(wafex_cache.last_code_gen,
+                                 wafex_cache.last_as_id);
     }
     int status = WafexExternalCodeCacheAdapterSyncInvalidation(
         opaque, out_epoch, out_flags);
     if (__builtin_expect(z2_on, 0)) {
-        z2_evict_diag_sync_end(
+        uint32_t z2_exec_ovf = (active_call && active_call->tracker)
+            ? (uint32_t)(active_call->tracker->exec_pfn_overflowed != 0) : 0u;
+        z2_evict_diag_sync_end_ex(
             wafex_cache.stats.flush_all_evictions - z2_fa0,
             wafex_cache.stats.range_inval_evictions - z2_ri0,
-            wafex_cache.stats.phys_inval_evictions - z2_pi0);
+            wafex_cache.stats.phys_inval_evictions - z2_pi0,
+            wafex_cache.last_code_gen,
+            wafex_cache.last_as_id,
+            z2_exec_ovf);
     }
     if (wafex_cache.stats.invalidations > before &&
         !phase_first_eviction_owner)
@@ -1695,6 +1723,7 @@ static uint32_t dispatch_result(struct kw_cpu *cpu, struct WafexRun *run,
         return KW_EV_BUDGET;
     case WafexSyscall:
         cpu->ev = (struct kw_event){ .kind = KW_EV_SYSCALL, .insn = KW_SYSCALL_64 };
+        z2_evict_diag_note_syscall_nr(run->gpr[0]);
         kwfex_mm_mark_syscall_x86_checked_ex(call->tracker, run->gpr[0], run->gpr[7],
                                              run->gpr[6], run->gpr[2], run->gpr[10],
                                              run->gpr[8], run->pc, run->gpr[4],

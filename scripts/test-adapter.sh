@@ -30,6 +30,15 @@ check test/wafex/test_c2_w162_pgd_gen_soundness.c C2_W162_PGD_GEN_SOUNDNESS_PASS
 check test/wafex/test_h3_w380_abi10_poll_edge.c H3_W380_ABI10_POLL_EDGE_PASS
 check test/wafex/test_z2_w442_helper_shims_trig.c Z2_W442_HELPER_SHIMS_TRIG_PASS
 check test/wafex/test_z2_w595_eviction_diag.c Z2_W595_EVICTION_DIAG_PASS
+# Also exercise W596 rebindable-8u gates under -DWAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE=1
+"${compiler[@]}" -std=gnu11 -O2 -I"$src" -Iinclude -DWAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE=1 \
+  -ffunction-sections -fdata-sections -c "$src/mm_invalidation.c" -o "$obj/invalidation_rebind.o"
+"${compiler[@]}" -std=gnu11 -O2 -I"$src" -Iinclude -DWAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE=1 \
+  -ffunction-sections -fdata-sections -c test/wafex/test_z2_w596_source_fix.c -o "$obj/test_z2_w596_source_fix.o"
+"${CC:-cc}" -Wl,--gc-sections "$obj/test_z2_w596_source_fix.o" "$obj/invalidation_rebind.o" "$obj/glue.o" "$obj/z2_eviction_diag.o" \
+  -o "$out/bin/test_z2_w596_source_fix"
+"$out/bin/test_z2_w596_source_fix" | tee "$out/test_z2_w596_source_fix.txt"
+grep -qF Z2_W596_SOURCE_FIX_PASS "$out/test_z2_w596_source_fix.txt"
 node test/wafex/test_slot_host_freelist_100k_stress.mjs | tee "$out/slot-host.txt"
 grep -qF SLOT_HOST_FREELIST_100K_PASS "$out/slot-host.txt"
 
