@@ -34,10 +34,21 @@ static void put_u(u64 v) {
     while (v > 0) { b[--i] = (char)('0' + (v % 10)); v /= 10; }
     put(b + i);
 }
-static void run_one(const char *label, char *path) {
+static void run_one(const char *label, char *path, int send_x) {
     put("Z2_W601_RUN "); put(label); put("\n");
+    int pfd[2] = { -1, -1 };
+    if (send_x) {
+        (void)sys3(22, (i64)pfd, 0, 0);
+        static const char xbuf[] = "x\n";
+        (void)sys3(1, pfd[1], (i64)xbuf, 2);
+        (void)sys1(3, pfd[1]);
+    }
     i64 pid = sys1(57, 0);
     if (pid == 0) {
+        if (send_x) {
+            (void)sys3(33, pfd[0], 0, 0); /* dup2(pfd[0], 0) */
+            (void)sys1(3, pfd[0]);
+        }
         char *argv[2] = { path, 0 };
         char *envp[1] = { 0 };
         (void)sys3(59, (i64)path, (i64)argv, (i64)envp);
@@ -50,6 +61,7 @@ static void run_one(const char *label, char *path) {
         if (w >= 0 || -w != 4) break;
     }
     u64 sig = (u64)(st & 0x7f);
+    if (send_x) (void)sys1(3, pfd[0]);
     u64 rc = sig ? (128u + sig) : (u64)((st >> 8) & 0xff);
     put("Z2_W601_WAFEX_RC "); put(label); put(" rc="); put_u(rc);
     put(" sig="); put_u(sig); put("\n");
@@ -61,11 +73,11 @@ void _start(void) {
     static char p3[] = "/min_asm_start";
     static char p4[] = "/min_force_align";
     static char p5[] = "/min_static_const";
-    run_one("c2_5752b687_exact", p1);
-    run_one("min_c_start", p2);
-    run_one("min_asm_start", p3);
-    run_one("min_force_align", p4);
-    run_one("min_static_const", p5);
+    run_one("c2_5752b687_exact", p1, 1);
+    run_one("min_c_start", p2, 0);
+    run_one("min_asm_start", p3, 0);
+    run_one("min_force_align", p4, 0);
+    run_one("min_static_const", p5, 0);
     put("Z2_W601_ALL_DONE\n");
     (void)sys4(169, 0xfee1deadL, 672274793L, 0x4321fedcL, 0L);
     (void)sys1(231, 0);
