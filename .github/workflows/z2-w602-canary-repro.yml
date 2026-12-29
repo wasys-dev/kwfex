@@ -122,16 +122,24 @@ jobs:
               grep -E 'TRACK_B|unhandled trap|segfault|Power down|Kernel panic' "$rdir/track-b-serial.log" || true
             fi
             echo "--- COMPILED BLOCKS $tag ---"
-            grep '\[Z2_BLK\]' "$rdir/stderr.log" | tail -n 35 || true
+            grep '\[Z2_BLK\]' "$rdir/stderr.log" | sed -n '55,85p' || true
           }
           run_arm "w64_m2_h0" 0 "$OUT/dump-w64"
           run_arm "w32_m2_h0" 1 "$OUT/dump-w32"
           echo "=== DUMPED FILES ==="
           ls -la "$OUT/dump-w64" "$OUT/dump-w32"
-          for side in dump-w64 dump-w32; do
-            for f in "$OUT/$side/"*0x402a70*.wasm "$OUT/$side/"*0x402b20*.wasm "$OUT/$side/"*0x402ad8*.wasm; do
-              [[ -f "$f" ]] || continue
-              echo "=== WAT $side/$(basename "$f") ==="
-              wasm2wat --enable-all "$f" 2>&1 | sed -n '1,220p' || true
-            done
+          python3 test/wafex/z2-w602-diff.py "$OUT/dump-w64" "$OUT/dump-w32"
+          echo "=== CHECK w64/w32 BLOCK #68/#66 FULL TAIL (last 180 lines of 0x402b20) ==="
+          for f in "$OUT/dump-w64/"*0x402b20*.wasm; do
+            [[ -f "$f" ]] && echo "--- w64 $f ---" && wasm2wat --enable-all "$f" | grep -n -E 'call |offset=4112|offset=32|offset=24|4205|i64\.sub|i64\.store|i64\.load|v128\.store|WafexMemory|return' | tail -n 80
+          done
+          echo "=== CHECK w64 0x402620 (how we entered __stack_chk_fail) ==="
+          # Also test w64_m2_h0 with inline syscall disabled or inspect 0x402a70 / 0x402b09 / 0x402b18 / 0x402b20
+          echo "=== CHECK w64 0x402a70 calls & stores ==="
+          for f in "$OUT/dump-w64/"*0x402a70*.wasm; do
+            [[ -f "$f" ]] && wasm2wat --enable-all "$f" | grep -n -E 'call |Wafex|i64\.store|v128\.store|4205|return' | tail -n 60
+          done
+          echo "=== CHECK w64 0x402ad8 calls & stores ==="
+          for f in "$OUT/dump-w64/"*0x402ad8*.wasm; do
+            [[ -f "$f" ]] && wasm2wat --enable-all "$f" | grep -n -E 'call |Wafex|i64\.store|v128\.store|4205|return' | tail -n 60
           done
