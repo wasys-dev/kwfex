@@ -281,7 +281,7 @@ const hostRuntime = await createWafexHostRuntime(() => kernelRef, {
   fastInstantiate: true,
   validateImports: true,
 });
-const bpBridge = typeof createWafexBranchPageImports === 'function'
+const bpBridge = (process.env.NO_BRANCH_PAGE !== '1' && typeof createWafexBranchPageImports === 'function')
   ? createWafexBranchPageImports(compiler, () => memory, {
       multiblock: multiblockEnabled,
       hoistFastMem,

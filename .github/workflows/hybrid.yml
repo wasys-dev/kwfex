@@ -143,29 +143,38 @@ jobs:
             | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs-py312.cpio")
           ls -lh "$guest/track-b-initramfs-py312.cpio"
           run_arm() {
-            local tag="$1" outdir="$2" cir="$3" initrd="$4" expected="$5" markers="$6" pthr="$7" dmode="$8" mem="$9" ac="${10}" out_begin="${11:-}" out_end="${12:-}"
-            local mb=0
+            local tag="$1" outdir="$2" cir="$3" initrd="$4" expected="$5" markers="$6" pthr="$7" dmode="$8" hoist="$9" mem32="${10}" mem="${11}" ac="${12}" nobp="${13}" out_begin="${14:-}" out_end="${15:-}"
+            local mb=0 kernel="$RUNNER_TEMP/result/kernel.wasm"
             [[ $dmode != 0 ]] && mb=1
+            [[ $mem32 == 1 ]] && kernel="$RUNNER_TEMP/result/kernel32.wasm"
             mkdir -p "$outdir"
             cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$outdir/"
-            echo "=== H3 W533 $tag (mode=$dmode mb=$mb cir=$cir ac=$ac T=$pthr mem=${mem}M) ==="
+            echo "=== H3 W533 $tag (mode=$dmode mb=$mb hoist=$hoist mem32=$mem32 nobp=$nobp cir=$cir ac=$ac T=$pthr mem=${mem}M) ==="
             local -a extra=()
             if [[ -n "$out_begin" ]]; then
               extra+=(OUTPUT_BEGIN="$out_begin" OUTPUT_END="$out_end")
             fi
-            OUT="$outdir" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
+            if OUT="$outdir" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
               SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
-              KERNEL_WASM="$RUNNER_TEMP/result/kernel.wasm" \
+              KERNEL_WASM="$kernel" \
               KERNEL32_WASM="$RUNNER_TEMP/result/kernel32.wasm" \
+              MEM32_TABLE32="$mem32" \
+              NO_BRANCH_PAGE="$nobp" \
               INITRD="$initrd" \
               EXPECTED_OUT="$expected" \
               REQUIRED_MARKERS="$markers" \
               MEMORY_MIB="$mem" \
-              EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE="$dmode" WAFEX_MULTIBLOCK="$mb" \
+              EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE="$dmode" WAFEX_MULTIBLOCK="$mb" WAFEX_HOIST_FAST_MEM="$hoist" \
               WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" WAFEX_CIR_ANTI_CHURN="$ac" WAFEX_CIR_PROMOTE_THRESHOLD="$pthr" \
               env "${extra[@]}" \
-              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json"
-            tail -n 1 "$outdir/stdout.json"
+              timeout 240 node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json" 2> "$outdir/stderr.log"; then
+              tail -n 1 "$outdir/stdout.json"
+            else
+              local rc=$?
+              echo "[FAIL] H3 W533 $tag rc=$rc"
+              tail -n 25 "$outdir/stderr.log" || true
+              [[ -f "$outdir/track-b-serial.log" ]] && tail -n 15 "$outdir/track-b-serial.log" || true
+            fi
           }
           BASE_RD="$guest/track-b-initramfs.cpio"
           BASE_EX="$guest/native-expected.txt"
@@ -175,18 +184,43 @@ jobs:
           PY_MK="TRACK_B_PY_INIT_BEGIN,TRACK_B_PY_PASS"
           PY_B=$'TRACK_B_GUEST_OUTPUT_BEGIN\n'
           PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
-          run_arm "1x_m0 OFF" "$RUNNER_TEMP/m0-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4 0 256 0
-          run_arm "1x_m0 ON"  "$RUNNER_TEMP/m0-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4 0 256 0
-          run_arm "1x_m3 OFF" "$RUNNER_TEMP/m3-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 0
-          run_arm "1x_m3 ON_ac0" "$RUNNER_TEMP/m3-on-ac0" 1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 0
-          run_arm "1x_m3 ON_ac1" "$RUNNER_TEMP/m3-on-ac1" 1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 1
-          run_arm "py312_m3 OFF"    "$RUNNER_TEMP/py-m3-off"    0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 0 "$PY_B" "$PY_E"
-          run_arm "py312_m3 ON_ac0" "$RUNNER_TEMP/py-m3-on-ac0" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 0 "$PY_B" "$PY_E"
-          run_arm "py312_m3 ON_ac1" "$RUNNER_TEMP/py-m3-on-ac1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 1 "$PY_B" "$PY_E"
+          run_arm "1x_m0_w64 OFF"      "$RUNNER_TEMP/m0-off"          0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4  0 0 0 256 0 0
+          run_arm "1x_m0_w64 ON"       "$RUNNER_TEMP/m0-on"           1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4  0 0 0 256 0 0
+          run_arm "1x_m3_h1_w64 OFF"   "$RUNNER_TEMP/m3-h1-w64-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 1 0 256 0 0
+          run_arm "1x_m3_h0_w64 OFF"   "$RUNNER_TEMP/m3-h0-w64-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 0 0 256 0 0
+          run_arm "1x_m2_h0_w64 OFF"   "$RUNNER_TEMP/m2-h0-w64-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 0 0 256 0 0
+          run_arm "1x_m3_h1_w64_nbp"   "$RUNNER_TEMP/m3-h1-w64-nbp"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 1 0 256 0 1
+          run_arm "1x_m3_h1_w32 OFF"   "$RUNNER_TEMP/m3-h1-w32-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 1 1 256 0 0
+          run_arm "1x_m3_h0_w32 OFF"   "$RUNNER_TEMP/m3-h0-w32-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 0 1 256 0 0
+          run_arm "py312_m0_w64 OFF"    "$RUNNER_TEMP/py-m0-w64-off"    0 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 0 0 512 0 0 "$PY_B" "$PY_E"
+          run_arm "py312_m0_w64 ON_ac0" "$RUNNER_TEMP/py-m0-w64-on-ac0" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 0 0 512 0 0 "$PY_B" "$PY_E"
+          run_arm "py312_m0_w64 ON_ac1" "$RUNNER_TEMP/py-m0-w64-on-ac1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 0 0 512 1 0 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 OFF"    "$RUNNER_TEMP/py-m3-w32-off"    0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 1 512 0 0 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 ON_ac0" "$RUNNER_TEMP/py-m3-w32-on-ac0" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 1 512 0 0 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 ON_ac1" "$RUNNER_TEMP/py-m3-w32-on-ac1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 1 512 1 0 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w64 OFF"    "$RUNNER_TEMP/py-m3-w64-off"    0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 0 512 0 0 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w64 ON_ac0" "$RUNNER_TEMP/py-m3-w64-on-ac0" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 0 512 0 0 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w64 ON_ac1" "$RUNNER_TEMP/py-m3-w64-on-ac1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 0 512 1 0 "$PY_B" "$PY_E"
           python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
           import json, os, sys
           root, wafex_cpu = sys.argv[1], sys.argv[2]
           cap = int(open(f'{wafex_cpu}/cir-linux/sidecar_cap.txt').read().strip())
+          def dump_single(label, d):
+              p = f'{root}/{d}/track-b-run.json'
+              if not os.path.exists(p):
+                  print(f'[MISS] H3 W533 {label}')
+                  return
+              j = json.load(open(p))
+              print(f'[ARM] H3 W533 {label}:', json.dumps({
+                  'wall_ms': j['wallMs'],
+                  'mem32': j['mem32Table32'],
+                  'disp_mode': j['actualRuntimeConfig']['activeModeMask'],
+                  'jit_blocks': j['compiledBlocks'],
+                  'slot_inst': j['slots']['installed'],
+                  'multi_bb': j['multiBbCompiledBlocks'],
+                  'tail_hits': j['actualRuntimeConfig']['directTailHits'],
+                  'slots_balanced': j['slots']['active'] == 0 and j['slots']['installed'] == j['slots']['released'],
+              }))
           def summarize(label, off_d, on_d):
               off_p, on_p = f'{root}/{off_d}/track-b-run.json', f'{root}/{on_d}/track-b-run.json'
               if not (os.path.exists(off_p) and os.path.exists(on_p)):
@@ -207,6 +241,7 @@ jobs:
                   'sidecar_cap': cap,
                   'kernel_sha': on['loadedKernelSha256'][:12],
                   'compiler_sha': on['compilerWasmSha256'][:12],
+                  'mem32': on['mem32Table32'],
                   'disp_mode': on['actualRuntimeConfig']['activeModeMask'],
                   'anti_churn': ch.get('enabled', 0),
                   'off_wall_ms': off['wallMs'], 'on_wall_ms': on['wallMs'],
@@ -237,11 +272,22 @@ jobs:
                   'rollback_fail': s['rollback_failed'], 'rwb_viol': s['register_while_busy_violations'],
                   'slots_balanced': on['slots']['installed'] == on['slots']['released'],
               }))
-          summarize('1x_m0', 'm0-off', 'm0-on')
-          summarize('1x_m3_ac0', 'm3-off', 'm3-on-ac0')
-          summarize('1x_m3_ac1', 'm3-off', 'm3-on-ac1')
-          summarize('py312_m3_ac0', 'py-m3-off', 'py-m3-on-ac0')
-          summarize('py312_m3_ac1', 'py-m3-off', 'py-m3-on-ac1')
+          for lbl, dd in [
+              ('1x_m3_h1_w64', 'm3-h1-w64-off'), ('1x_m3_h0_w64', 'm3-h0-w64-off'),
+              ('1x_m2_h0_w64', 'm2-h0-w64-off'), ('1x_m3_h1_w64_nbp', 'm3-h1-w64-nbp'),
+              ('1x_m3_h1_w32', 'm3-h1-w32-off'), ('1x_m3_h0_w32', 'm3-h0-w32-off'),
+              ('py312_m0_w64_off', 'py-m0-w64-off'),
+              ('py312_m3_w32_off', 'py-m3-w32-off'),
+              ('py312_m3_w64_off', 'py-m3-w64-off'),
+          ]:
+              dump_single(lbl, dd)
+          summarize('1x_m0_w64', 'm0-off', 'm0-on')
+          summarize('py312_m0_w64_ac0', 'py-m0-w64-off', 'py-m0-w64-on-ac0')
+          summarize('py312_m0_w64_ac1', 'py-m0-w64-off', 'py-m0-w64-on-ac1')
+          summarize('py312_m3_w32_ac0', 'py-m3-w32-off', 'py-m3-w32-on-ac0')
+          summarize('py312_m3_w32_ac1', 'py-m3-w32-off', 'py-m3-w32-on-ac1')
+          summarize('py312_m3_w64_ac0', 'py-m3-w64-off', 'py-m3-w64-on-ac0')
+          summarize('py312_m3_w64_ac1', 'py-m3-w64-off', 'py-m3-w64-on-ac1')
           PY
       - uses: actions/upload-artifact@v4
         if: always()
@@ -252,8 +298,12 @@ jobs:
             ${{ runner.temp }}/result/upstream32.wasm
             ${{ runner.temp }}/result/*.json
             ${{ runner.temp }}/result/*.txt
+            ${{ runner.temp }}/py-m0-*/track-b-*.json
+            ${{ runner.temp }}/py-m0-*/track-b-*.log
             ${{ runner.temp }}/py-m3-*/track-b-*.json
             ${{ runner.temp }}/py-m3-*/track-b-*.log
+            ${{ runner.temp }}/m0-*/track-b-*.json
+            ${{ runner.temp }}/m2-*/track-b-*.json
             ${{ runner.temp }}/m3-*/track-b-*.json
             ${{ runner.temp }}/m3-*/track-b-*.log
             ${{ runner.temp }}/wafex-ci-external/compiler.wasm
