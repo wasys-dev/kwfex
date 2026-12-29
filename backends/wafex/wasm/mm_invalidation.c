@@ -1617,7 +1617,13 @@ static int kwfex_mm_on_syscall_return_x86_impl(struct kwfex_mm_tracker *t,
         // This policy is opt-in and never clears the shared-mm marker.
         if ((write_policy & 4u) && !entry_saw_exec &&
             !t->pgd_has_unsafe_pending_write && !t->mt_pgd_overflowed &&
-            !t->unsafe_pgd_overflowed && !t->mt_pending_write_pfn_count &&
+            !t->unsafe_pgd_overflowed &&
+            // A bounded set of physical write targets survives a rebindable
+            // event. Both the JIT page metadata and CIR authorization consult
+            // that set on fresh lookup, including through virtual aliases.
+            // Do not extend this to unresolved virtual targets or overflow.
+            (!t->mt_pending_write_pfn_count ||
+             (sc->arg1 == 0x5402ULL && t->pgd_multithreaded)) &&
             !t->mt_unmapped_va_count && !t->exec_pfn_overflowed &&
             !t->active_write_overflowed && !t->mt_pending_write_overflowed) {
             switch (sc->arg1) {

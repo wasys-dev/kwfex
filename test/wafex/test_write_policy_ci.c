@@ -234,6 +234,21 @@ static void test_policy_off(void) {
     invoke(99, BASE, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
 }
 
+static void test_terminal_pending(void) {
+    reset(4u);
+    invoke(58, 0, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
+    // Record an outstanding read into two physical pages via a different VA.
+    kwfex_mm_mark_syscall_x86_checked(&tracker, 0, 3, ALIAS + PAGE - 4u, 8u,
+                                     0, 0, RIP, RSP, resolve, NULL);
+    assert(tracker.pgd_multithreaded && tracker.mt_pending_write_pfn_count == 2);
+    assert(!tracker.pgd_has_unsafe_pending_write && !tracker.mt_unmapped_va_count);
+    invoke(16, 0, 0x5402, BASE, 0, 0, 0, KWFEX_INV_KERNEL_WRITE_REBINDABLE);
+    assert(tracker.mt_pending_write_pfn_count == 2);
+    assert(kwfex_mm_is_mt_pending_write_pfn(&tracker, PFN0));
+    assert(kwfex_mm_is_mt_pending_write_pfn(&tracker, PFN1));
+    invoke(16, 0, 0x5402, ALIAS, -14, 0, 1, KWFEX_INV_KERNEL_WRITE);
+}
+
 static void test_terminal_rebind(void) {
     reset(4u);
     invoke(58, 0, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
@@ -262,6 +277,7 @@ static void test_terminal_rebind(void) {
 }
 
 int main(void) {
+    test_terminal_pending();
     test_terminal_rebind();
     test_policy_off();
     test_bounded_ranges();
