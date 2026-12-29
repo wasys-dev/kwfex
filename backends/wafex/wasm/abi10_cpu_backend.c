@@ -1234,6 +1234,11 @@ static int mode0_lookup_block_with_snapshot(
     unsigned snapshot_length, unsigned limit, uint64_t *out_handle,
     uint64_t *out_table_slot, WafexSnapshotBlock *out_fn,
     unsigned *out_count, unsigned *out_writable) {
+    // Count real per-PC cache dispatch lookups here. kw_x64_run only marks
+    // syscall/host entry points and does not observe repeated block dispatches
+    // performed inside SnapshotDispatch.
+    if (mtrack_watch_pc != 0ULL && guest_pc == mtrack_watch_pc)
+        ++mtrack_pc_dispatch_entries;
 #if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
     struct abi10_cpu_state *state = active_call ? active_call->state : 0;
     uint64_t perm_rejects_before = 0;
@@ -2008,8 +2013,6 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
     if (__builtin_expect(!initialized, 0))
         initialize_backend();
     if (!cpu || !regs) return KW_EV_ILLEGAL;
-    if (mtrack_watch_pc != 0ULL && regs->rip == mtrack_watch_pc)
-        ++mtrack_pc_dispatch_entries;
     struct abi10_cpu_state *state = state_for(cpu, 1);
     if (!state) return KW_EV_ILLEGAL;
     if (regs->is_compat || (regs->cs & 0xfff8u) == 0x20u) {

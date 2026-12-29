@@ -165,7 +165,9 @@ async function runArm(guardOn) {
     assert.equal(hot[1], guardOn ? 1 : 0,
       `${tag} MTrack changed state during the read-only hot loop`);
     assert(hot[10] > 0 && hot[11] > 0 && hot[14] > 0,
-      `${tag} hot-loop per-PC dispatch/compile/install counters were empty`);
+      `${tag} hot-loop per-PC counters empty: pc=0x${hot[9].toString(16)} ` +
+      `dispatch=${hot[10]} compile=${hot[11]} outputs=${hot[12]} ` +
+      `install_callbacks=${hot[13]} install_deliveries=${hot[14]}`);
     if (guardOn) assert(hot[3] > 0,
       'guard-on hot RWX page was not promoted before the first self-modifying write');
     else assert.equal(hot[3], 0, 'default-off hot loop promoted a code page');
