@@ -74,11 +74,11 @@ t = t.replace(old_rt, wrapper + old_rt, 1)
 # Even simpler: inspect createWafexHostRuntime's kernel.exports.kw_host_jit_compile by wrapping slot_host!
 sp = Path('backends/wafex/wasm/slot_host.mjs')
 st = sp.read_text()
-old_pub = "const run = inst.exports.run;"
+old_pub = "const run = instance.exports.run;"
 if old_pub in st:
-    trace_pub = """const _rawRun = inst.exports.run;
+    trace_pub = """const _rawRun = instance.exports.run;
       const run = process.env.Z2_REGTRACE === '1' ? (statePtr) => {
-        const mem = resolveMemory();
+        const mem = memory;
         const dv = new DataView(mem.buffer);
         const s = Number(statePtr);
         const rip0 = dv.getBigUint64(s + 24, true);

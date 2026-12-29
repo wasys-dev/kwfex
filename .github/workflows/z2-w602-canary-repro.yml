@@ -122,11 +122,13 @@ jobs:
             echo "BISECT $tag mem32=$mem32 maxins=$maxins rc=$rc :: $trapline"
             if [[ "$rtrace" == "1" ]]; then
               echo "=== REGTRACE $tag ==="
-              grep -E '\[Z2_(EN|EX|MEM)\]' "$rdir/stderr.log" | head -n 90 || true
+              grep -E '\[Z2_(EN|EX|MEM)\]' "$rdir/stderr.log" | tail -n 90 || true
             fi
           }
-          for mi in 1 2 4 8 16 32 64; do
+          for mi in 9 10 11 12 13 14 15 16; do
             run_one "w64_mi${mi}" 0 "$mi" 0
           done
           run_one "w64_mi64_tr" 0 64 1
           run_one "w32_mi64_tr" 1 64 1
+          echo "=== CHECK w64_mi16 serial ==="
+          cat "$OUT/run-w64_mi16/track-b-serial.log" 2>/dev/null | tail -n 20 || true
