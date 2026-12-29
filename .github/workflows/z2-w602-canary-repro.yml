@@ -1,4 +1,4 @@
-name: Z2 W605 Paired ABBA 177 vs 179
+name: Z2 W606 Pre/Emit Sub-Phase Profiler
 
 on:
   push:
@@ -10,9 +10,9 @@ permissions:
   actions: read
 
 jobs:
-  abba:
+  subprof:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,27 +28,21 @@ jobs:
           node-version: '25.9.0'
       - name: Install musl-tools and cpio
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio
-      - name: Run paired ABBA python 3.12 alpine dmode 3 (177 vs 179, w64 and w32)
+      - name: Run pre/emit sub-phase profiler (w64 and w32)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          BASE="$RUNNER_TEMP/z2-ab179"
-          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/w177" "$BASE/w179"
+          BASE="$RUNNER_TEMP/z2-subprof"
+          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/wp"
           gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$BASE/k17.zip"
           unzip -q "$BASE/k17.zip" -d "$BASE/k17"
-          gh api repos/wasys-dev/wafex/actions/artifacts/18169813071/zip > "$BASE/w177.zip"
-          unzip -q "$BASE/w177.zip" -d "$BASE/w177"
-          gh api repos/wasys-dev/wafex/actions/artifacts/18175745834/zip > "$BASE/w179.zip"
-          unzip -q "$BASE/w179.zip" -d "$BASE/w179"
-          for d in w177 w179; do
-            if [[ ! -f "$BASE/$d/snapshot-compiler.mjs" && -f "$BASE/$d/cir-linux/snapshot-compiler.mjs" ]]; then
-              cp "$BASE/$d/cir-linux/"snapshot-*.mjs "$BASE/$d/"
-            fi
-          done
-          echo "=== ARTIFACT SHA256S ==="
-          sha256sum "$BASE/w177/compiler.wasm" "$BASE/w179/compiler.wasm"
-          find "$BASE/k17" -name 'kernel*.wasm' -exec sha256sum {} +
+          gh api repos/wasys-dev/wafex/actions/artifacts/18176828783/zip > "$BASE/wp.zip"
+          unzip -q "$BASE/wp.zip" -d "$BASE/wp"
+          if [[ ! -f "$BASE/wp/snapshot-compiler.mjs" && -f "$BASE/wp/cir-linux/snapshot-compiler.mjs" ]]; then
+            cp "$BASE/wp/cir-linux/"snapshot-*.mjs "$BASE/wp/"
+          fi
+          sha256sum "$BASE/wp/compiler.wasm"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-py-init.c -o "$BASE/guest/init-py"
           py_cid=$(docker create python:3.12-alpine)
           docker export "$py_cid" | tar -C "$BASE/initrd-py" -xf - \
@@ -77,30 +71,15 @@ jobs:
           python3 test/wafex/z2-w602-patch.py
           python3 test/wafex/z2-w604-patch-census.py
           node --check test/wafex/verify-track-b-elf.mjs
-          cat > "$BASE/summarize.py" <<'PY'
-          import json, sys
-          c = json.load(open(sys.argv[1]))
-          t = c["timing"]
-          s = c["sizes"]
-          sl = c["slots"]
-          bal = sl.get("active") == 0 and sl.get("installed") == sl.get("released")
-          ld = s.get("localDeclBytes", 0)
-          print(
-              f"AB {c['workload']} wall={c['wallMs']}ms compile={t['compileMs']}ms mod={t['blockModSyncMs']}ms "
-              f"blocks={c['compiledBlocks']} mbb={c['multiBbCompiledBlocks']} "
-              f"bytes={s['totalBytes']} localDecl={ld} mean={s['meanBytes']} p50={s['p50Bytes']} p90={s['p90Bytes']} max={s['maxBytes']} "
-              f"f0={s['func0BytesTotal']} hlp={s['helperBytesTotal']} slots_bal={bal} inst={sl['installed']} rel={sl['released']}"
-          )
-          PY
           K64="$(find "$BASE/k17" -name 'kernel.wasm' | head -n 1)"
           K32="$(find "$BASE/k17" -name 'kernel32.wasm' | head -n 1)"
           PY_B=$'TRACK_B_GUEST_OUTPUT_BEGIN\n'
           PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
           run_one() {
-            local lbl="$1" wdir="$2" kw="$3" m32="$4"
+            local lbl="$1" kw="$2" m32="$3"
             local od="$BASE/r_$lbl"
             mkdir -p "$od"
-            OUT="$od" UNKERNEL="$PWD/upstream" WAFEX_CPU="$wdir" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
+            OUT="$od" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wp" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
               INITRD="$BASE/guest/py312.cpio" EXPECTED_OUT="$BASE/guest/native-expected-py.txt" \
               OUTPUT_BEGIN="$PY_B" OUTPUT_END="$PY_E" \
               REQUIRED_MARKERS="TRACK_B_PY_INIT_BEGIN,TRACK_B_PY_PASS" \
@@ -108,16 +87,10 @@ jobs:
               WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=3 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=1 \
               EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 \
               timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log"
-            python3 "$BASE/summarize.py" "$od/z2-census.json"
+            echo "=== $lbl ==="
+            python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(f"JS wall={c[\"wallMs\"]}ms compile={c[\"timing\"][\"compileMs\"]}ms mod={c[\"timing\"][\"blockModSyncMs\"]}ms blocks={c[\"compiledBlocks\"]} bytes={c[\"sizes\"][\"totalBytes\"]} localDecl={c[\"sizes\"].get(\"localDeclBytes\",0)}")' "$od/z2-census.json"
+            grep "Z2_SUBPROF" "$od/stderr.log" || echo "NO Z2_SUBPROF LINE"
           }
-          echo "=== PAIRED ABBA W64 ==="
-          run_one "w64_A1_177" "$BASE/w177" "$K64" 0
-          run_one "w64_B1_179" "$BASE/w179" "$K64" 0
-          run_one "w64_B2_179" "$BASE/w179" "$K64" 0
-          run_one "w64_A2_177" "$BASE/w177" "$K64" 0
-          echo "=== PAIRED ABBA W32 ==="
-          run_one "w32_A1_177" "$BASE/w177" "$K32" 1
-          run_one "w32_B1_179" "$BASE/w179" "$K32" 1
-          run_one "w32_B2_179" "$BASE/w179" "$K32" 1
-          run_one "w32_A2_177" "$BASE/w177" "$K32" 1
-          echo "=== ABBA_179_DONE ==="
+          run_one "w64_subprof" "$K64" 0
+          run_one "w32_subprof" "$K32" 1
+          echo "=== SUBPROF_DONE ==="
