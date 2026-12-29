@@ -33,7 +33,7 @@ echo "$rev" >"$WAFEX_CPU/WAFEX_INT_COMMIT"
     MANIFEST.json > expanded.json
   mv expanded.json MANIFEST.json
 )
-clang-22 --target=wasm64-unknown-unknown -O2 -ffreestanding -nostdlib \
+clang-22 --target=wasm64-unknown-unknown -mtable64 -O2 -ffreestanding -nostdlib \
   -fno-builtin -fno-jump-tables -Wall -Wextra -Werror \
   -c backends/wafex/wasm/helper_shims.c -o "$WAFEX_CPU/helper_shims.o"
 llvm-nm-22 --defined-only "$WAFEX_CPU/helper_shims.o" > "$TOOLCHAIN/runtime-symbols.txt"

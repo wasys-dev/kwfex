@@ -156,7 +156,7 @@ kernel_out="$scratch/kernel-build/kernel"
 mkdir -p "$kernel_out"
 make_cmd=(make -C "$LINUX_SRC" O="$kernel_out" ARCH=wasm
   LLVM="$UNKERNEL/kernel/tools/fake-llvm/" REAL_LLVM="$tc/"
-  CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc)
+  CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc KCFLAGS=-mtable64)
 if [[ ! -f "$kernel_out/.config" ]]; then
   "${make_cmd[@]}" kw_defconfig
 fi
@@ -280,7 +280,7 @@ include_root="$scratch/wafex-include"
 mkdir -p "$include_root/Interface/Core/Runtime"
 ln -sfn "$WAFEX_CPU/ExternalCodeCacheFreestanding.h" \
   "$include_root/Interface/Core/Runtime/ExternalCodeCacheFreestanding.h"
-common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdlib -mbulk-memory
+common=(--target=wasm64-unknown-unknown -mtable64 -O2 -ffreestanding -fno-builtin -nostdlib -mbulk-memory
   -Wall -Wextra -Werror -Wno-override-module
   -I"$UNKERNEL/include" -I"$WAFEX_CPU" -I"$include_root"
   -I"$here/../../include" -I"$here/wasm")
@@ -367,7 +367,7 @@ if [[ $WAFEX_PACKAGE == wafex-v1.9.15-external ]]; then
 fi
 if (( kernel_atomics )); then common+=(-matomics); fi
 mkdir -p "$work/stack"
-bitcode_common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin
+bitcode_common=(--target=wasm64-unknown-unknown -mtable64 -O2 -ffreestanding -fno-builtin
   -nostdlib -mbulk-memory -Wno-override-module)
 if (( kernel_atomics )); then bitcode_common+=(-matomics); fi
 bitcode_index=0
@@ -572,24 +572,30 @@ sanitize_text_file(pathlib.Path(out_dir) / 'stack-audit.txt', repls)
 PY
 kernel64="$kernel_out/vmlinux"
 kernel32="$kernel_out/vmlinux32.wasm"
+check_mtrack_symbols() {
+  local image="$1" stage="$2"
+  local symbols undefined
+  symbols=$("$tc/llvm-nm" --defined-only "$image")
+  undefined=$("$tc/llvm-nm" --undefined-only "$image")
+  for symbol in "${mtrack_v1_symbols[@]}"; do
+    grep -Eq "[[:space:]]T[[:space:]]+$symbol$" <<<"$symbols" || {
+      echo "$stage hybrid kernel lacks strong MTrack v1 symbol $symbol" >&2; exit 1;
+    }
+    if grep -Eq "[[:space:]][wW][[:space:]]+$symbol$" <<<"$undefined"; then
+      echo "$stage hybrid kernel retains weak-undefined MTrack v1 symbol $symbol" >&2; exit 1;
+    fi
+  done
+  echo "MTRACK_V1_${stage}_SYMBOLS_PASS count=3"
+}
+check_mtrack_symbols "$kernel64" LINKED
 "$wasm_opt" "$kernel64" -g --strip-dwarf --memory64-lowering --table64-lowering -O2 -o "$kernel32.tmp"
+check_mtrack_symbols "$kernel32.tmp" LOWERED
 mv "$kernel32.tmp" "$kernel32"
 [[ -f "$kernel64" && -f "$kernel32" && -f "$out/track-b.link.map" ]] || {
   echo "kernel link did not leave expected kernel/map artifacts" >&2; exit 1;
 }
 cp "$kernel64" "$out/kernel.wasm"
 cp "$kernel32" "$out/kernel32.wasm"
-final_kernel_symbols=$("$tc/llvm-nm" --defined-only "$out/kernel.wasm")
-final_kernel_undefined=$("$tc/llvm-nm" --undefined-only "$out/kernel.wasm")
-for symbol in "${mtrack_v1_symbols[@]}"; do
-  grep -Eq "[[:space:]]T[[:space:]]+$symbol$" <<<"$final_kernel_symbols" || {
-    echo "final hybrid kernel lacks strong MTrack v1 symbol $symbol" >&2; exit 1;
-  }
-  if grep -Eq "[[:space:]][wW][[:space:]]+$symbol$" <<<"$final_kernel_undefined"; then
-    echo "final hybrid kernel retains weak-undefined MTrack v1 symbol $symbol" >&2; exit 1;
-  fi
-done
-echo "MTRACK_V1_FINAL_SYMBOLS_PASS count=3"
 map="$out/track-b.link.map"
 if ! grep -E 'abi10_cpu_backend\.o.*kw_x64_run|kw_x64_run.*abi10_cpu_backend\.o' "$map" >/dev/null; then
   echo "link map does not attribute kw_x64_run to abi10_cpu_backend.o" >&2
@@ -601,6 +607,13 @@ if ! grep -E 'abi10_cpu_backend\.o.*WafexProcessorID|WafexProcessorID.*abi10_cpu
   grep -n 'WafexProcessorID' "$map" | head -20 >&2 || true
   exit 1
 fi
+for symbol in "${mtrack_v1_symbols[@]}"; do
+  if ! grep -E "abi10_mtrack_wire_bridge\.o.*$symbol|$symbol.*abi10_mtrack_wire_bridge\.o" "$map" >/dev/null; then
+    echo "link map does not attribute $symbol to the strong KWFEX bridge" >&2
+    grep -n "$symbol" "$map" | head -20 >&2 || true
+    exit 1
+  fi
+done
 if grep -Eq 'kw_x64_stub\.o|(__wrap|__real)_kw_x64_run|/src/x64/' "$map"; then
   echo "kernel link map contains a forbidden stub/wrap/upstream x86 source" >&2; exit 1
 fi

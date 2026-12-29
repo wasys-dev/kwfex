@@ -127,7 +127,8 @@ default table. The large table is bounded and fail-closed on exhaustion.
   and checks the bindings are non-NULL during initialization. Actions checks
   strong `T` definitions in the bridge object, hybrid archive, and final
   `kernel.wasm`, strong adapter references, no unresolved weak MTrack
-  symbols, and link-map attribution to `abi10_mtrack_wire_bridge.o`.
+  symbols, and link-map attribution of each `_v1` symbol to
+  `abi10_mtrack_wire_bridge.o`.
 - C1's cache contract belongs in the Wafex
   `ExternalCodeCacheFreestanding.h` interface consumed by
   `$WAFEX_CPU/ExternalCodeCacheFreestanding.h`. Keep
@@ -191,10 +192,14 @@ The ABI10 internal enum uses `KWFEX_ABI10_GUARD_*`. The public bridge includes
 the pinned C1 header and translates to `WafexExternalMMGuardResultV1` with an
 explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. Typed
 non-NULL function-pointer bindings replace the old null-frame link anchor.
-The final Actions checks require all three strong `_v1` definitions in the
-linked kernel; the CPU adapter contract remains exactly twelve `kw_x64_*`
-entries, and Linux hook capability bits remain behind the build's
-verified-hook macro.
+The first fdfe5489 joint link exposed a table-index-width mismatch in the
+Wasm64 output (`call_indirect` used an i64 index against a table32 type).
+The joint build now compiles KWFEX and Linux with a consistent table64 ABI,
+then lowers table64 and memory64 for the delivered 32-bit kernel image.
+Actions checks all three strong `_v1` definitions in both the linked Wasm64
+kernel and the lowered kernel; the CPU adapter contract remains exactly
+twelve `kw_x64_*` entries, and Linux hook capability bits remain behind the
+build's verified-hook macro.
 
 ## Verification
 
