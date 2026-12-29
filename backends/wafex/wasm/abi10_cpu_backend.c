@@ -156,9 +156,9 @@ static uint64_t backend_stats[32];
 static uint64_t pfn_rebind_hits;
 static uint64_t dispatch_config_stats[2];
 static uint64_t adapter_diagnostics[10];
-// Opt-in MTrack proof counters. The watched-PC fields count the real KWFEX
-// dispatch, compiler-import, and cache-install callbacks for one exact guest
-// PC; all remain zero until a caller explicitly selects a PC.
+// Opt-in MTrack proof counters. The watched-PC fields count per-PC translation
+// dispatches entering KWFEX's compile callback, actual C1 compiler imports,
+// and cache-install callbacks/deliveries; all remain zero until selected.
 static uint64_t mtrack_watch_pc;
 static uint64_t mtrack_pc_dispatch_entries;
 static uint64_t mtrack_pc_compile_requests;
@@ -1084,9 +1084,9 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
                                   unsigned char *wasm_bytes,
                                   unsigned wasm_capacity, unsigned limit) {
     (void)user_data;
-    if (!active_call || !out_decoded) return 0;
     if (mtrack_watch_pc != 0ULL && pc == mtrack_watch_pc)
-        ++mtrack_pc_compile_requests;
+        ++mtrack_pc_dispatch_entries;
+    if (!active_call || !out_decoded) return 0;
     struct abi10_call *call = active_call;
     if (bytes && length) {
         call->rejected_length = length < sizeof(call->rejected)
@@ -1112,6 +1112,8 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
     defined(KWFEX_EXT_CACHE_HAS_DEFER_COMPILE_HASH)
         call->last_consumed_bytes = 0u;
 #endif
+        if (mtrack_watch_pc != 0ULL && pc == mtrack_watch_pc)
+            ++mtrack_pc_compile_requests;
         compile_window_open(call->cpu);
         result = kwfex_compile_snapshot(pc, bytes, length, out_decoded,
                                         wasm_bytes, wasm_capacity,
@@ -1234,11 +1236,6 @@ static int mode0_lookup_block_with_snapshot(
     unsigned snapshot_length, unsigned limit, uint64_t *out_handle,
     uint64_t *out_table_slot, WafexSnapshotBlock *out_fn,
     unsigned *out_count, unsigned *out_writable) {
-    // Count real per-PC cache dispatch lookups here. kw_x64_run only marks
-    // syscall/host entry points and does not observe repeated block dispatches
-    // performed inside SnapshotDispatch.
-    if (mtrack_watch_pc != 0ULL && guest_pc == mtrack_watch_pc)
-        ++mtrack_pc_dispatch_entries;
 #if defined(KWFEX_HARD_FLUSH_DIAG) && KWFEX_HARD_FLUSH_DIAG
     struct abi10_cpu_state *state = active_call ? active_call->state : 0;
     uint64_t perm_rejects_before = 0;
