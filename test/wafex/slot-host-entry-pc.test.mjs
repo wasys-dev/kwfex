@@ -36,9 +36,9 @@ function setup(options={}) {
   const seen = [], bases = [];
   const instantiate = (compiled, base) => {
     seen.push(compiled); bases.push(base);
-    const env = base === undefined ? {} : {
-      wafex_entry_pc: new WebAssembly.Global({value:'i64', mutable:false}, base),
-    };
+    const env = {memory, ...options.runtime};
+    if (base !== undefined)
+      env.wafex_entry_pc = new WebAssembly.Global({value:'i64', mutable:false}, base);
     return new WebAssembly.Instance(compiled, {env});
   };
   instantiate.supportsEntryPc = true;
@@ -283,4 +283,105 @@ test('plain entries obey shared limits and failed publication cannot admit', () 
   assert.equal(install(raw),0); free(0);
   assert.equal(host.entryPcStats().plainExact.installedHits,1);
   host.assertShutdown(); host.dispose();
+});
+
+test('plain stateless instances are host local and borrowed only after slot release', () => {
+  assert.throws(()=>setup({plainStateless:true}), /requires plain exact modules/);
+  assert.throws(()=>setup({plainExactModules:true,plainStateless:'yes'}), /requires plain exact modules/);
+  const opts={plainExactModules:true,reuseInstances:true,plainStateless:true};
+  const one=setup(opts), two=setup(opts), raw=moduleBytes({bound:false,delta:5});
+  assert.equal(one.install(raw,0),0);
+  const retained=one.table.get(0);
+  assert.equal(one.install(raw,1),0); // first slot still owns the retained instance
+  assert.notEqual(one.table.get(1),retained);
+  assert.equal(one.seen.length,2);
+  one.free(0);
+  assert.equal(one.install(raw,0),0);
+  assert.equal(one.table.get(0),retained);
+  assert.equal(one.seen.length,2);
+  assert.equal(two.install(raw,0),0);
+  assert.notEqual(two.table.get(0),retained);
+  assert.equal(one.host.entryPcStats().plainExact.active,1);
+  assert.equal(one.host.entryPcStats().plainExact.reused,1);
+  assert.equal(one.host.entryPcStats().plainExact.busyFallbacks,1);
+  assert.equal(one.host.entryPcStats().instances+one.host.entryPcStats().reused,3);
+  one.free(0); one.free(1); two.free(0);
+  for (const {host} of [one,two]) {
+    host.assertShutdown();
+    assert.deepEqual([host.entryPcStats().retained,host.entryPcStats().plainExact.retained,
+      host.entryPcStats().plainExact.active,host.entryPcStats().plainExact.held],[0,0,0,0]);
+    host.dispose();
+  }
+});
+
+const header=[0,97,115,109,1,0,0,0];
+const type=section(1,[1,0x60,0,1,0x7e]);
+const func=section(3,[1,0]);
+const exp=i=>section(7,[1,...str('run'),0,i]);
+const code=section(10,[1,4,0,0x42,0,0x0b]);
+const memImport=section(2,[1,...str('env'),...str('memory'),2,0,1]);
+
+test('private state, start, segments and nonfixed imports only reuse the Module', () => {
+  let starts=0;
+  const global=new WebAssembly.Global({value:'i64',mutable:false},9n);
+  const runtime={WafexMemoryLoad:()=>++starts, foreign:global, unapproved:()=>0n};
+  const {host,table,seen,install,free,memory}=setup({
+    plainExactModules:true,reuseInstances:true,plainStateless:true,runtime,
+  });
+  const memoryData=Uint8Array.from([...header,...type,...memImport,...func,...exp(0),...code,
+    ...section(11,[1,0,0x41,0,0x0b,1,42])]);
+  const privateGlobal=Uint8Array.from([...header,...type,...func,
+    ...section(6,[1,0x7e,1,0x42,0,0x0b]),...exp(0),...code]);
+  const privateMemory=Uint8Array.from([...header,...type,...func,...section(5,[1,0,1]),...exp(0),...code]);
+  const privateTable=Uint8Array.from([...header,...type,...func,...section(4,[1,0x70,0,1]),...exp(0),...code]);
+  const globalImport=Uint8Array.from([...header,...type,
+    ...section(2,[1,...str('env'),...str('foreign'),3,0x7e,0]),...func,...exp(0),
+    ...section(10,[1,4,0,0x23,0,0x0b])]);
+  const unknownImport=Uint8Array.from([...header,...type,
+    ...section(2,[1,...str('env'),...str('unapproved'),0,0]),...func,...exp(1),...code]);
+  const started=Uint8Array.from([...header,...section(1,[2,0x60,0,1,0x7e,0x60,0,0]),
+    ...section(2,[1,...str('env'),...str('WafexMemoryLoad'),0,1]),...func,...exp(1),
+    ...section(8,[0]),...code]);
+  for (const raw of [memoryData,privateGlobal,privateMemory,privateTable,globalImport,unknownImport,started]) {
+    const before=seen.length;
+    assert.equal(install(raw,0),0);
+    const first=table.get(0);
+    if (raw===memoryData) new Uint8Array(memory.buffer)[0]=7;
+    free(0);
+    assert.equal(install(raw,0),0);
+    assert.notEqual(table.get(0),first);
+    assert.equal(seen.length,before+2);
+    assert.equal(seen[before],seen[before+1]); // same Module, fresh Instance
+    if (raw===memoryData) assert.equal(new Uint8Array(memory.buffer)[0],42);
+    if (raw===globalImport) assert.equal(table.get(0)(),9n);
+    free(0);
+  }
+  assert.equal(starts,2);
+  assert.equal(host.entryPcStats().plainExact.ineligible,7);
+  assert.equal(host.entryPcStats().plainExact.reused,0);
+  host.assertShutdown(); host.dispose();
+});
+
+test('a failed publication does not borrow or retain a plain instance', () => {
+  const rawTable=new WebAssembly.Table({element:'anyfunc',initial:2});
+  let fail=false;
+  const table={length:2,get:i=>rawTable.get(i),set:(i,v)=>{
+    if (fail && v!==null) { fail=false; throw Error('publication failed'); }
+    rawTable.set(i,v);
+  }};
+  const {host,install,free,seen}=setup({table,plainExactModules:true,reuseInstances:true,plainStateless:true});
+  const raw=moduleBytes({bound:false});
+  fail=true;
+  assert.equal(install(raw),-1);
+  assert.equal(host.entryPcStats().plainExact.retained,0);
+  assert.equal(install(raw),0);
+  const first=rawTable.get(0); free(0);
+  fail=true;
+  assert.equal(install(raw),-1);
+  assert.equal(host.entryPcStats().plainExact.active,0);
+  assert.equal(host.entryPcStats().plainExact.reused,0);
+  assert.equal(install(raw),0);
+  assert.equal(rawTable.get(0),first);
+  assert.equal(seen.length,2);
+  free(0); host.assertShutdown(); host.dispose();
 });
