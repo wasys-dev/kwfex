@@ -268,10 +268,20 @@ __attribute__((noreturn)) void _start(void) {
         void (*restorer)(void);
         usize mask;
     } action = {cross_fault_handler, 0u, 0, 0u};
-    if (linux_call6(13, 4, (isize)&action, 0, 8, 0, 0) != 0 ||
-        linux_call6(13, 11, (isize)&action, 0, 8, 0, 0) != 0 ||
-        linux_call6(13, 7, (isize)&action, 0, 8, 0, 0) != 0)
+    static const char sigill_start[] = "MTRACK_GUEST_STAGE sigill_start\n";
+    output(sigill_start, sizeof(sigill_start) - 1u);
+    if (linux_call6(13, 4, (isize)&action, 0, 8, 0, 0) != 0)
+        FAIL("MTRACK_GUEST_FAIL cross_signal_ill\n", 30);
+    static const char sigill_done[] = "MTRACK_GUEST_STAGE sigill_done\n";
+    output(sigill_done, sizeof(sigill_done) - 1u);
+    if (linux_call6(13, 11, (isize)&action, 0, 8, 0, 0) != 0)
+        FAIL("MTRACK_GUEST_FAIL cross_signal_segv\n", 38);
+    static const char sigsegv_done[] = "MTRACK_GUEST_STAGE sigsegv_done\n";
+    output(sigsegv_done, sizeof(sigsegv_done) - 1u);
+    if (linux_call6(13, 7, (isize)&action, 0, 8, 0, 0) != 0)
         FAIL("MTRACK_GUEST_FAIL cross_signal_setup\n", 30);
+    static const char signals_done[] = "MTRACK_GUEST_STAGE signals_done\n";
+    output(signals_done, sizeof(signals_done) - 1u);
     static const char cross_store_start[] = "MTRACK_GUEST_STAGE cross_store_start\n";
     output(cross_store_start, sizeof(cross_store_start) - 1u);
     *(volatile unsigned short *)(usize)(base + 4095) = 0x9090u;
