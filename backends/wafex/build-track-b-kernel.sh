@@ -490,7 +490,7 @@ actual_lld_stamp=$(cat "$tc/.llvm-patches" 2>/dev/null || true)
 # KWEMU is an input to the final kernel link but is not a normal make target;
 # force vmlinux relinking when this script is rerun with a different adapter.
 rm -f "$kernel_out/vmlinux" "$kernel_out/vmlinux.unstripped"
-link_flags=(-mwasm64 --wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
+link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --wrap=kw_host_reset --wrap=kw_run "-Map=$out/track-b.link.map"
   --export-if-defined=WafexResolveTailTarget
   --export-if-defined=WafexResolveExternalTailTarget
@@ -608,8 +608,7 @@ if "$toolchain/binaryen/bin/wasm-dis" --enable-memory64 --enable-reference-types
 else
   echo "LINKED_KERNEL_WAT_DIAGNOSTIC_UNAVAILABLE"
 fi
-"$wasm_opt" "$kernel64" --enable-simd --enable-memory64 --enable-threads \
-  --enable-bulk-memory --enable-reference-types -g --strip-dwarf \
+"$wasm_opt" "$kernel64" --enable-memory64 -g --strip-dwarf \
   --memory64-lowering --table64-lowering -O2 -o "$kernel32.tmp"
 check_mtrack_symbols "$kernel32.tmp" LOWERED
 mv "$kernel32.tmp" "$kernel32"

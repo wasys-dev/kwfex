@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: wasys-dev/wafex
-          ref: 4c694f0b35950bdbdfdeffe6ecf77e0cf94f0b01
+          ref: 842ecb33c6c4c60017f69f365f71f96e1a4d6388
           path: .test-deps/mtrack
           sparse-checkout: include/wafex
           persist-credentials: false

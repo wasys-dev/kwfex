@@ -141,6 +141,14 @@ jobs:
         run: bash scripts/hybrid/prepare-linux.sh
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
+      - name: Record paired MTrack artifact hashes
+        run: |
+          set -euo pipefail
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum result/kernel.wasm result/kernel32.wasm \
+              wafex-ci-external/compiler.wasm
+          ) | tee "$OUT/mtrack-artifact-sha256.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: hybrid-linux-${{ github.sha }}

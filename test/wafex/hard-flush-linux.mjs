@@ -8,11 +8,22 @@ import {createKernel} from 'wasys/unkernel';
 const root = process.argv[2];
 assert(root);
 const read = path => readFileSync(resolve(root, path));
-const kernel = await WebAssembly.compile(read('bundle/result/kernel32.wasm'));
+const kernel64Bytes = read('bundle/result/kernel.wasm');
+const kernel32Bytes = read('bundle/result/kernel32.wasm');
+const artifactDigests = new Map(read('bundle/result/mtrack-artifact-sha256.txt')
+  .toString('utf8').trim().split(/\r?\n/).map(line => {
+    const match = /^([0-9a-f]{64})\s+(.+)$/.exec(line);
+    assert(match, 'paired artifact digest row is malformed');
+    return [match[2], match[1]];
+  }));
+const kernelSha256 = createHash('sha256').update(kernel64Bytes).digest('hex');
+const kernel32Sha256 = createHash('sha256').update(kernel32Bytes).digest('hex');
+assert.equal(artifactDigests.get('result/kernel.wasm'), kernelSha256);
+assert.equal(artifactDigests.get('result/kernel32.wasm'), kernel32Sha256);
+const kernel = await WebAssembly.compile(kernel32Bytes);
 const compilerBytes = read('bundle/wafex-ci-external/compiler.wasm');
 const compilerSha256 = createHash('sha256').update(compilerBytes).digest('hex');
-assert.equal(compilerSha256,
-  'ea2d046439bea1b9adf45274d1d4c3452e3b9c59b20a3e7e61cfdd69aceb2dc2');
+assert.equal(artifactDigests.get('wafex-ci-external/compiler.wasm'), compilerSha256);
 const compiler = await WebAssembly.compile(compilerBytes);
 let instance, memory, vm, serial = '', pending, exit, stage = 'boot';
 const decoder = new TextDecoder();
@@ -399,7 +410,8 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
   await vm.close();
   assert(vm.compilerClosedClean);
   assert(vm.slotStats && vm.slotStats.active === 0 && vm.slotStats.installed === vm.slotStats.released);
-  console.log(JSON.stringify({bootMs, compilerSha256, rows, ioctlRequests,
+  console.log(JSON.stringify({bootMs, kernelSha256, kernel32Sha256,
+    compilerSha256, rows, ioctlRequests,
     wildcardProvenance5v5, forkExecTrace, exit:0, closed:true}));
 } catch (error) {
   const category = error?.code === 'ERR_ASSERTION' ? 'assertion' :
@@ -407,7 +419,7 @@ __fork_exec_same_pie; __hr=$?; printf 'KWFEX_FORK_EXEC_%s\n' "$__hr"
     error?.message === 'timeout' ? 'timeout' : error?.message === 'early_exit' ? 'early_exit' : 'runtime_error';
   console.error(JSON.stringify({failure:'hard_flush_linux', stage, category,
     message:String(error?.message ?? error), exitCode:exit?.code ?? null,
-    compilerSha256, serialTail:serial.slice(-2048)}));
+    kernelSha256, kernel32Sha256, compilerSha256, serialTail:serial.slice(-2048)}));
   if (vm) { try { await vm.close(); } catch {} }
   process.exitCode = 1;
 }
