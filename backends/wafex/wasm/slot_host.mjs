@@ -47,7 +47,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
   mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, checkTableTamper = true,
   entryPcModules = false, framePc = false, reuseInstances = false, plainExactModules = false,
-  plainStateless = false, residentInstanceMaxEntries} = {}) {
+  plainStateless = false, residentInstanceMaxEntries, entryPcFastLookup = false} = {}) {
   if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
@@ -88,7 +88,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
                            fastInstantiate, validateImports, checkTableTamper, entryPcModules, framePc, reuseInstances,
-                           plainExactModules, plainStateless, residentInstanceMaxEntries});
+                           plainExactModules, plainStateless, residentInstanceMaxEntries, entryPcFastLookup});
     host.collected = collected;
     compileFn = host.imports.kw_host_jit_compile;
     freeFn = host.imports.kw_host_jit_free;
@@ -240,7 +240,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   moduleCache = false, moduleCacheMax = 1024, entryPcModules = false,
   framePc = false, reuseInstances = false, plainExactModules = false, plainStateless = false,
   entryPcModuleMaxEntries = 24576, entryPcModuleMaxBytes = 64 * 1024 * 1024,
-  residentInstanceMaxEntries}) {
+  residentInstanceMaxEntries, entryPcFastLookup = false}) {
   if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
   if (typeof framePc !== 'boolean' || typeof reuseInstances !== 'boolean' ||
       ((framePc || reuseInstances) && !entryPcModules))
@@ -249,6 +249,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     throw new TypeError('Plain exact modules require the dedicated entry PC host');
   if (typeof plainStateless !== 'boolean' || (plainStateless && (!plainExactModules || !reuseInstances)))
     throw new TypeError('Plain stateless reuse requires plain exact modules and instance reuse');
+  if (typeof entryPcFastLookup !== 'boolean' || (entryPcFastLookup && !entryPcModules))
+    throw new TypeError('Fast entry PC lookup requires the dedicated PC host');
   if (!Number.isSafeInteger(entryPcModuleMaxEntries) || entryPcModuleMaxEntries < 0 || entryPcModuleMaxEntries > 24576 ||
       !Number.isSafeInteger(entryPcModuleMaxBytes) || entryPcModuleMaxBytes < 0 || entryPcModuleMaxBytes > 64 * 1024 * 1024)
     throw new RangeError('Invalid entry PC module cache limits');
@@ -514,6 +516,12 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   // normalized module is private and compared in full on every hit. Buckets
   // and total payload are bounded; a full cache stops admitting new entries.
   const entryPcBuckets = entryPcModules ? new Map() : null;
+  // This secondary index is only a hint. The primary full hash and admission
+  // limits remain unchanged. Shared memory always takes the private-copy path.
+  const sharedEntryMemory = Object.prototype.toString.call(memory.buffer) === '[object SharedArrayBuffer]';
+  const fastEntryBuckets = entryPcFastLookup && !sharedEntryMemory ? new Map() : null;
+  let fastHits=0, fastFallbacks=0, fastSharedFallbacks=0, fastIndexed=0, fastIndexSkips=0;
+  let fastSnapshotBytesAvoided=0, fastHashBytesAvoided=0;
   let entryPcEntries = 0, entryPcBytes = 0, entryPcHits = 0, entryPcMoved = 0;
   let entryPcMisses = 0, entryPcPlain = 0, entryPcCompiles = 0, entryPcInstances = 0;
   let entryPcAdmissionRejects = 0, entryPcInvalid = 0, entryPcClosed = false;
@@ -547,6 +555,10 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     plain: entryPcPlain, held: entryPcBytes, entries: entryPcEntries, evictions: 0,
     compiles: entryPcCompiles, instances: entryPcInstances, admissionRejects: entryPcAdmissionRejects,
     invalid: entryPcInvalid, closed: entryPcClosed, reused, movedReuse, retained, stateful,
+    ...(entryPcFastLookup ? {fastLookup:{supported:!!fastEntryBuckets, hits:fastHits,
+      fallbacks:fastFallbacks, sharedFallbacks:fastSharedFallbacks, indexed:fastIndexed,
+      indexSkips:fastIndexSkips, snapshotBytesAvoided:fastSnapshotBytesAvoided,
+      hashBytesAvoided:fastHashBytesAvoided}} : {}),
     residentPolicy: residentPolicy ? {limit:residentLimit, admissions:residentAdmissions,
       evictions:residentEvictions, rejects:residentRejects, hits:residentHits,
       promotions:residentPromotions, hot:residentHot, idleCold:coldResidents.size} : null,
@@ -558,6 +570,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   const closeEntryPc = () => {
     if (!entryPcBuckets || entryPcClosed) return;
     entryPcBuckets.clear();
+    fastEntryBuckets?.clear();
+    fastIndexed = 0;
     coldResidents?.clear();
     residentHot = 0;
     retained = 0;
@@ -604,10 +618,87 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     }
     return true;
   };
+  // Fixed samples select a small bucket; they never authorize a hit. A full
+  // comparison against a previously parsed, compiled private snapshot is
+  // mandatory. The primary index remains the fallback for collisions.
+  const quickKey = (u8, off, len, kind) => {
+    const last = len - 4;
+    let h = Math.imul(len ^ Math.imul(kind, 0x9e3779b1), 0x85ebca6b);
+    for (let i = 0; i < 5; ++i) {
+      const at = off + Math.floor(last * i / 4);
+      const word = u8[at] | (u8[at+1] << 8) | (u8[at+2] << 16) | (u8[at+3] << 24);
+      h = Math.imul(h ^ word, 0xc2b2ae35);
+    }
+    return (h ^ (h >>> 16)) >>> 0;
+  };
+  const indexEntry = (record, len) => {
+    if (!fastEntryBuckets) return;
+    const kind = record.plain ? 0 : record.frame ? 2 : 1;
+    const key = quickKey(record.bytes, 0, len, kind);
+    let bucket = fastEntryBuckets.get(key);
+    // Excess collisions use the original full-hash lookup, without changing
+    // the primary cache's admission or eviction behavior.
+    if (bucket && bucket.length >= 16) { ++fastIndexSkips; return; }
+    if (!bucket) { bucket = []; fastEntryBuckets.set(key, bucket); }
+    bucket.push(record);
+    ++fastIndexed;
+  };
+  const fastEntryLookup = (u8, off, len) => {
+    if (len < 8) return null;
+    let end = len, kind = 0;
+    const at = off + len - 19;
+    // A canonical final section is necessary but not sufficient. Equality
+    // with the entire validated prefix proves its section boundaries too.
+    if (len >= 27 && u8[at] === 0 && u8[at+1] === 17 && u8[at+2] === 8 &&
+        u8[at+3] === 119 && u8[at+4] === 97 && u8[at+5] === 102 &&
+        u8[at+6] === 101 && u8[at+7] === 120 && u8[at+8] === 46) {
+      if (u8[at+9] === 112 && u8[at+10] === 99) kind = 1;
+      else if (u8[at+9] === 102 && u8[at+10] === 112) kind = 2;
+      if (kind) end -= 19;
+    }
+    if ((!kind && !plainExactModules) || (kind === 2 && !framePc)) return null;
+    const bucket = fastEntryBuckets.get(quickKey(u8, off, end, kind));
+    if (!bucket) return null;
+    let base;
+    if (kind) {
+      base = new DataView(u8.buffer, u8.byteOffset + off + end + 11, 8).getBigUint64(0, true);
+      if (base === 0n || base >= (1n << 47n)) return null;
+    }
+    for (const entry of bucket) {
+      if ((entry.plain ? 0 : entry.frame ? 2 : 1) !== kind ||
+          !sliceBytesEqual(u8, off, end, entry.bytes)) continue;
+      ++fastHits;
+      fastSnapshotBytesAvoided += len;
+      fastHashBytesAvoided += end;
+      if (!kind) {
+        ++plainHits;
+        if (plainStateless) {
+          const busy = !!entry.instance && entry.busy;
+          return {compiled:entry.compiled, plain:true, hit:true, plainRecord:entry,
+            cached:entry.instance && !busy ? entry.instance : null, busyFallback:busy};
+        }
+        return {compiled:entry.compiled, plain:true, hit:true};
+      }
+      ++entryPcHits;
+      const moved = entry.base !== base, frame = kind === 2;
+      if (moved) ++entryPcMoved;
+      return {compiled:entry.compiled, base, frame, moved, hit:true, record:entry,
+        cached:frame || !moved ? entry.instance : null};
+    }
+    return null;
+  };
   const compileEntryModule = (u8, ptrIdx, lenIdx) => {
     if (entryPcClosed) throw Error('Entry PC module cache is closed');
-    // A private snapshot prevents guest writes from changing bytes between
-    // comparison, compilation and admission.
+    // An unshared Wasm memory cannot change during this synchronous,
+    // callback-free lookup. No borrowed view is stored or passed to the
+    // compiler. Misses and shared memory use the original private snapshot.
+    if (entryPcFastLookup) {
+      if (fastEntryBuckets) {
+        const hit = fastEntryLookup(u8, ptrIdx, lenIdx);
+        if (hit) return hit;
+        ++fastFallbacks;
+      } else ++fastSharedFallbacks;
+    }
     const bytes = u8.slice(ptrIdx, ptrIdx + lenIdx);
     let binding;
     try {
@@ -708,6 +799,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     else entryPcBuckets.set(entry.hash, [record]);
     ++entryPcEntries;
     entryPcBytes += entry.end;
+    indexEntry(record, entry.end);
     if (entry.plain) { ++plainEntries; plainBytes += entry.end; }
     return record;
   };

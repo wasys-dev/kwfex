@@ -32,7 +32,7 @@ function bind(bytes, pc) {
 }
 function setup(options={}) {
   const table = new WebAssembly.Table({element:'anyfunc', initial:2});
-  const memory = new WebAssembly.Memory({initial:1});
+  const memory = options.memory ?? new WebAssembly.Memory({initial:1});
   const seen = [], bases = [];
   const instantiate = (compiled, base) => {
     seen.push(compiled); bases.push(base);
@@ -519,5 +519,101 @@ test('resident policy excludes PC globals and unapproved or stateful frame impor
   }
   assert.equal(host.entryPcStats().retained,0);
   assert.equal(host.entryPcStats().residentPolicy.hits,0);
+  host.assertShutdown(); host.dispose();
+});
+
+
+test('fast lookup uses full equality on sampled-key collisions and private snapshots', () => {
+  assert.throws(()=>setup({entryPcModules:false,entryPcFastLookup:true}), /dedicated PC host/);
+  assert.throws(()=>setup({entryPcFastLookup:'yes'}), /dedicated PC host/);
+  const {host,seen,memory,install,free}=setup({plainExactModules:true,entryPcFastLookup:true});
+  const [a,b]=plainCollision(); // same full FNV, different custom-section bytes
+  for (const bytes of [a,b,a,b]) { assert.equal(install(bytes),0); free(0); }
+  assert.notEqual(seen[0],seen[1]);
+  assert.equal(seen[0],seen[2]); assert.equal(seen[1],seen[3]);
+  // A nonzero source offset and later guest writes must not change stored keys.
+  const off=123, view=new Uint8Array(memory.buffer);
+  view.set(a,off);
+  assert.equal(host.imports.kw_host_jit_compile(off,a.length,0,0),0); free(0);
+  view[off+16]^=1;
+  assert.equal(install(a),0); free(0);
+  assert.equal(seen[4],seen[0]); assert.equal(seen[5],seen[0]);
+  const stats=host.entryPcStats();
+  assert.deepEqual([stats.plainExact.misses,stats.plainExact.hits,stats.fastLookup.hits],[2,4,4]);
+  assert.ok(stats.fastLookup.snapshotBytesAvoided>0 && stats.fastLookup.hashBytesAvoided>0);
+  host.assertShutdown();
+  assert.equal(host.entryPcStats().fastLookup.indexed,0);
+  host.dispose();
+});
+
+test('fast frame and bound lookups preserve PC namespaces and lease semantics', () => {
+  const {host,table,install,free}=setup({framePc:true,reuseInstances:true,
+    residentInstanceMaxEntries:1,plainExactModules:true,entryPcFastLookup:true});
+  const a=0x400100n,b=0x1234500100n,raw=moduleBytes({bound:false,delta:5});
+  assert.equal(install(frameTag(raw,a),0),0);
+  const frame=table.get(0);
+  assert.equal(install(frameTag(raw,b),1),0);
+  assert.equal(table.get(1),frame);
+  assert.equal(install(bind(moduleBytes(),a),1),-1); // occupied slot
+  free(0); free(1);
+  assert.equal(install(bind(moduleBytes(),a),0),0);
+  const bound=table.get(0); assert.equal(bound(),a); free(0);
+  assert.equal(install(bind(moduleBytes(),b),0),0);
+  assert.notEqual(table.get(0),bound); assert.equal(table.get(0)(),b); free(0);
+  assert.equal(install(frameTag(raw,0n),0),-1);
+  const s=host.entryPcStats();
+  assert.equal(s.fastLookup.hits,2);
+  assert.equal(s.movedReuse,1);
+  host.assertShutdown(); host.dispose();
+});
+
+test('fast index overflow falls back without changing module admission', () => {
+  const {host,seen,install,free}=setup({plainExactModules:true,entryPcFastLookup:true,entryPcModuleMaxEntries:20});
+  const raw=moduleBytes({bound:false});
+  const base=Uint8Array.from([...raw.subarray(0,8),0,98,1,120,...new Array(96).fill(0),...raw.subarray(8)]);
+  const variants=[];
+  for (let i=0;i<17;++i) {
+    const bytes=base.slice(); bytes[16]=i; variants.push(bytes);
+    assert.equal(install(bytes),0); free(0);
+  }
+  const before=host.entryPcStats();
+  assert.equal(before.entries,17);
+  assert.equal(before.fastLookup.indexed,16);
+  assert.equal(before.fastLookup.indexSkips,1);
+  assert.equal(install(variants[16]),0); free(0);
+  assert.equal(seen[17],seen[16]);
+  assert.equal(host.entryPcStats().plainExact.installedHits,1);
+  host.assertShutdown(); host.dispose();
+});
+
+test('failed fast hit cannot borrow a plain instance or change resident policy', () => {
+  const rawTable=new WebAssembly.Table({element:'anyfunc',initial:2});
+  let fail=false;
+  const table={length:2,get:i=>rawTable.get(i),set:(i,v)=>{
+    if (fail && v!==null) { fail=false; throw Error('publication failed'); }
+    rawTable.set(i,v);
+  }};
+  const {host,install,free,seen}=setup({table,plainExactModules:true,plainStateless:true,
+    reuseInstances:true,residentInstanceMaxEntries:1,entryPcFastLookup:true});
+  const raw=moduleBytes({bound:false});
+  assert.equal(install(raw),0);
+  const first=rawTable.get(0); free(0);
+  const before=host.entryPcStats().residentPolicy;
+  fail=true; assert.equal(install(raw),-1);
+  assert.deepEqual(host.entryPcStats().residentPolicy,before);
+  assert.equal(host.entryPcStats().plainExact.active,0);
+  assert.equal(install(raw),0); assert.equal(rawTable.get(0),first);
+  assert.equal(seen.length,1);
+  free(0); host.assertShutdown(); host.dispose();
+});
+
+test('shared Wasm memory keeps the private snapshot lookup path', {skip:typeof SharedArrayBuffer==='undefined'}, () => {
+  const memory=new WebAssembly.Memory({initial:1,maximum:1,shared:true});
+  const {host,seen,install,free}=setup({memory,plainExactModules:true,entryPcFastLookup:true});
+  const raw=moduleBytes({bound:false});
+  for (let i=0;i<2;++i) { assert.equal(install(raw),0); free(0); }
+  assert.equal(seen[0],seen[1]);
+  const s=host.entryPcStats().fastLookup;
+  assert.deepEqual([s.supported,s.hits,s.indexed,s.sharedFallbacks],[false,0,0,2]);
   host.assertShutdown(); host.dispose();
 });
