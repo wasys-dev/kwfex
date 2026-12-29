@@ -270,6 +270,8 @@ Kernel.prototype.imports = function () {
     mode0_enabled: () => Number(WAFEX_MODE0_CACHE),
     multiblock_enabled: () => dispatcherMode,
     take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,
+    get_requested_branch_page: () => 0n,
+    compile_snapshot_2page: () => 0,
     compile_snapshot: (pc, ptr, length, countPtr, output, capacity, maxInstructions) => {
       if (!z2DiagArmed && kernelRef?.exports) {
         z2DiagArmed = true;
