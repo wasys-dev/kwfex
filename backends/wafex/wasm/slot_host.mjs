@@ -565,13 +565,15 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   const plainImportsFixed = compiled => {
     // The section scan rejects start, elements, data, data count, globals,
     // private memories/tables and every unknown section. The engine validates
-    // all section contents. Only this VM's fixed memory and approved functions
-    // from the pre-bound environment may be imported. In particular, imported
-    // globals and tables are never eligible, even if instantiation succeeds.
+    // all section contents. A tail call must still consult the very same
+    // live VM table the binder publishes into. Do not retain any table
+    // entry value, foreign table, private state or imported global.
     const allowed = general ? GENERAL_EXTERNAL_IMPORTS : STRICT_MEMORY_IMPORTS;
     for (const {module, kind, name} of WebAssembly.Module.imports(compiled)) {
       if (module !== 'env') return false;
       if (kind === 'memory' && name === 'memory') continue;
+      if (kind === 'table' && tailChaining && name === '__indirect_function_table' &&
+          fixedRuntime.__indirect_function_table === table) continue;
       if (kind !== 'function') return false;
       if (general && hoistFastMem && FASTMEM_IMPORTS_SET.has(name)) continue;
       if (!(allowed.has(name) || (general && tailChaining && name === 'WafexResolveTailTarget')) ||

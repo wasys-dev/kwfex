@@ -385,3 +385,29 @@ test('a failed publication does not borrow or retain a plain instance', () => {
   assert.equal(seen.length,2);
   free(0); host.assertShutdown(); host.dispose();
 });
+
+test('plain lease follows live tail-table contents and excludes a foreign table', () => {
+  // run() -> call_indirect at slot 1. A reused instance must see a replaced callee.
+  const caller=Uint8Array.from([0,97,115,109,1,0,0,0,
+    ...section(1,[1,0x60,0,1,0x7e]),
+    ...section(2,[1,...str('env'),...str('__indirect_function_table'),1,0x70,0,2]),
+    ...section(3,[1,0]), ...section(7,[1,...str('run'),0,0]),
+    ...section(10,[1,7,0,0x41,1,0x11,0,0,0x0b])]);
+  for (const same of [true,false]) {
+    const makeTable=()=>new WebAssembly.Table({element:'anyfunc',initial:2});
+    const table=makeTable(), imported=same ? table : makeTable();
+    const {host,install,free}=setup({table,runtime:{__indirect_function_table:imported},
+      tailChaining:true,reuseInstances:true,plainExactModules:true,plainStateless:true});
+    let previous;
+    for (const delta of [5,9]) {
+      imported.set(1,new WebAssembly.Instance(
+        new WebAssembly.Module(moduleBytes({bound:false,delta}))).exports.run);
+      assert.equal(install(caller),0);
+      assert.equal(table.get(0)(),BigInt(delta));
+      if (previous) assert.equal(table.get(0)===previous,same);
+      previous=table.get(0);
+      free(0);
+    }
+    assert.equal(host.entryPcStats().plainExact.reused,Number(same));
+  }
+});
