@@ -114,7 +114,11 @@ jobs:
               WORKLOAD="$lbl" MEMORY_MIB=512 KERNEL_WASM="$kw" KERNEL32_WASM="$K32" MEM32_TABLE32="$m32" \
               WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=3 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=1 \
               EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 \
-              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log"
+              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log" || {
+                echo "=== FAIL $lbl STDOUT ==="; head -n 40 "$od/stdout.json" || true
+                echo "=== FAIL $lbl STDERR ==="; tail -n 60 "$od/stderr.log" || true
+                exit 1
+              }
             python3 "$BASE/sum.py" "$od/z2-census.json"
             grep "Z3_GENIR_PROF" "$od/stderr.log" || true
           }
