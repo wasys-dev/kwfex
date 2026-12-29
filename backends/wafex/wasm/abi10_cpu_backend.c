@@ -15,6 +15,18 @@
 
 #include <ExternalCodeCacheAdapter.h>
 
+#ifndef WAFEX_EXT_CACHE_FRAME_PFN
+#define WAFEX_EXT_CACHE_FRAME_PFN 0u
+#endif
+
+#if WAFEX_EXT_CACHE_FRAME_PFN && \
+    defined(WAFEX_PERSISTENT_DISPATCH_HOOKS_RECORD_CONSUMED_SIZE) && \
+    defined(KWFEX_EXT_CACHE_HAS_DEFER_COMPILE_HASH)
+#define KWFEX_FRAME_CERT_ENABLED 1
+#else
+#define KWFEX_FRAME_CERT_ENABLED 0
+#endif
+
 #if defined(WAFEX_EXT_CACHE_CHAIN_CAP) && WAFEX_EXT_CACHE_CHAIN_CAP == 64u
 #if WAFEX_EXT_CACHE_CAP == 16384u
 _Static_assert(sizeof(struct WafexExtCache) == 2262960u,
@@ -184,6 +196,36 @@ static uint32_t mode0_enabled;
 static uint32_t multiblock_enabled;
 static uint32_t dispatcher_mode;
 static struct WafexExtCache wafex_cache;
+static uint32_t frame_requested;
+
+// The private scratch is leased to one synchronous dispatch call at a time.
+// A nested call cannot replace an outer call's compiler input or output.
+#if KWFEX_FRAME_CERT_ENABLED
+#define KWFEX_FRAME_SOURCE_BIT 0x40000000u
+#define KWFEX_FRAME_LENGTH_MASK 0xffffu
+struct kwfex_frame_pending {
+    struct abi10_call *owner;
+    const unsigned char *input;
+    const unsigned char *output;
+    uint64_t pc, mode, pfn, page_gen;
+    struct kwfex_memory_epoch epoch;
+    unsigned length, consumed, output_length, decoded;
+    unsigned requested, recorded, armed;
+    uint64_t installed_handle, installed_slot;
+    unsigned char source[WAFEX_EXT_CACHE_FRAME_SOURCE_MAX];
+    unsigned char wasm[WAFEX_SNAPSHOT_DISPATCH_WASM_BUFFER_SIZE];
+};
+static struct kwfex_frame_pending frame_pending;
+#endif
+static uint64_t frame_counts[3]; // marked, rebound, rejected
+
+__attribute__((export_name("kwfex_abi10_frame_counts")))
+uintptr_t kwfex_abi10_frame_counts(void) {
+#if KWFEX_FRAME_CERT_ENABLED
+    frame_counts[1] = wafex_cache.frame_rebind_hits;
+#endif
+    return (uintptr_t)frame_counts;
+}
 #ifdef WAFEX_EXT_CACHE_RECHECK_BATCH_V1
 static uint32_t recheck_requested;
 #endif
@@ -904,6 +946,80 @@ _Static_assert(sizeof(struct kwfex_abi10_event) ==
                    sizeof(struct WafexExtCacheInvEvent),
                "ABI10/Wafex invalidation record size changed");
 
+#if KWFEX_FRAME_CERT_ENABLED
+static int frame_epoch_equal(struct kwfex_memory_epoch a,
+                             struct kwfex_memory_epoch b) {
+    return a.as_id == b.as_id && a.as_gen == b.as_gen && a.pgd == b.pgd &&
+           a.code_gen == b.code_gen && a.coarse_code_gen == b.coarse_code_gen;
+}
+
+static int frame_equal(const unsigned char *a, const unsigned char *b,
+                       unsigned length) {
+    if (!a || !b) return 0;
+    for (unsigned i = 0; i < length; ++i)
+        if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+// Invalidate the lease at every retry, abandoned compile and dispatch exit.
+static void frame_discard(struct abi10_call *call) {
+    if (frame_pending.owner != call) return;
+    if (frame_pending.requested) ++frame_counts[2];
+    frame_pending.owner = 0;
+    frame_pending.requested = 0;
+    frame_pending.recorded = 0;
+    frame_pending.armed = 0;
+    frame_pending.installed_handle = 0;
+    frame_pending.installed_slot = 0;
+}
+
+static int frame_claim(struct abi10_call *call, uint64_t pc,
+                       const unsigned char *bytes, unsigned length,
+                       unsigned wasm_capacity) {
+    if (frame_pending.owner || !call || !call->tracker || !bytes || !length ||
+        call->force_one_instruction || !pc || pc >= (1ull << 47) ||
+        length > WAFEX_EXT_CACHE_FRAME_SOURCE_MAX ||
+        (pc & ABI10_PAGE_MASK) + length > ABI10_PAGE_SIZE ||
+        wasm_capacity > sizeof(frame_pending.wasm)) return 0;
+    frame_pending.owner = call;
+    frame_pending.input = bytes;
+    frame_pending.output = 0;
+    frame_pending.pc = pc;
+    frame_pending.length = length;
+    frame_pending.consumed = 0;
+    frame_pending.output_length = 0;
+    frame_pending.decoded = 0;
+    frame_pending.requested = 0;
+    frame_pending.recorded = 0;
+    frame_pending.armed = 0;
+    frame_pending.installed_handle = 0;
+    frame_pending.installed_slot = 0;
+    frame_pending.epoch = kwfex_mm_epoch(call->tracker);
+    if (!frame_pending.epoch.as_id) {
+        frame_discard(call);
+        return 0;
+    }
+    __builtin_memcpy(frame_pending.source, bytes, length);
+    return 1;
+}
+
+static int frame_prepared_matches(struct abi10_call *call, uint64_t pc) {
+    const struct WafexExtCachePrepared *p = &wafex_cache.prepared;
+    return frame_pending.owner == call && frame_pending.requested &&
+           frame_pending.pc == pc && call && call->tracker &&
+           frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker)) &&
+           p->valid && p->as_id == frame_pending.epoch.as_id &&
+           p->mode == call->state->enabled_isa && p->guest_pc == pc &&
+           p->code_gen == frame_pending.epoch.coarse_code_gen &&
+           p->page_count == 1u && !p->effective_writable &&
+           !p->pages[0].writable && !p->need_data_cache_flush &&
+           p->pages[0].guest_page_base == (pc & ~ABI10_PAGE_MASK) &&
+           p->pages[0].phys_pfn != 0u && p->pages[0].phys_pfn != ~0ull &&
+           p->block_count == frame_pending.decoded && p->source_hash_valid == 1u &&
+           p->source_len == frame_pending.length;
+}
+#endif
+
 static int mode0_compile_snapshot(void *user_data, uint64_t pc,
                                   const unsigned char *bytes, unsigned length,
                                   unsigned *out_decoded,
@@ -912,6 +1028,13 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
     (void)user_data;
     if (!active_call || !out_decoded) return 0;
     struct abi10_call *call = active_call;
+#if KWFEX_FRAME_CERT_ENABLED
+    frame_discard(call);
+    const int frame_claimed = frame_requested && frame_claim(call, pc, bytes, length, wasm_capacity);
+    const unsigned char *compile_bytes = frame_claimed ? frame_pending.source : bytes;
+#else
+    const unsigned char *compile_bytes = bytes;
+#endif
     if (bytes && length) {
         call->rejected_length = length < sizeof(call->rejected)
             ? length : sizeof(call->rejected);
@@ -925,7 +1048,12 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
     unsigned bounded_limit = call->force_one_instruction ? 1u : limit;
     if (call->remaining_budget && *call->remaining_budget < bounded_limit)
         bounded_limit = (unsigned)*call->remaining_budget;
-    if (!bounded_limit) return 0;
+    if (!bounded_limit) {
+#if KWFEX_FRAME_CERT_ENABLED
+        frame_discard(call);
+#endif
+        return 0;
+    }
 
     // Retry with halved instruction limit if the compiled Wasm module does
     // not fit in wasm_capacity (e.g. H3 W170b libembree4.so.4 w32 65966 > 65536).
@@ -936,7 +1064,7 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
         call->last_consumed_bytes = 0u;
 #endif
         compile_window_open(call->cpu);
-        result = kwfex_compile_snapshot(pc, bytes, length, out_decoded,
+        result = kwfex_compile_snapshot(pc, compile_bytes, length, out_decoded,
                                         wasm_bytes, wasm_capacity,
                                         bounded_limit);
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
@@ -956,6 +1084,9 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
             call->last_consumed_bytes = 0u;
 #endif
             call->retry_after_flush = 1;
+#if KWFEX_FRAME_CERT_ENABLED
+            frame_discard(call);
+#endif
             return 0;
         }
         if (result != 0 || bounded_limit == 1u)
@@ -966,9 +1097,43 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
     defined(KWFEX_EXT_CACHE_HAS_DEFER_COMPILE_HASH)
     if (result > 0) {
         uint32_t cb = kwfex_take_consumed_bytes();
+#if KWFEX_FRAME_CERT_ENABLED
+        const uint32_t consumed = cb & KWFEX_FRAME_LENGTH_MASK;
+        const int valid_count = (cb & ~((frame_requested ? KWFEX_FRAME_SOURCE_BIT : 0u) |
+                                        KWFEX_FRAME_LENGTH_MASK)) == 0u &&
+                                consumed > 0u && consumed <= length;
+        call->last_consumed_bytes = valid_count ? consumed : 0u;
+        if (cb & KWFEX_FRAME_SOURCE_BIT) {
+            if (!frame_claimed) {
+                ++frame_counts[2];
+            } else {
+                frame_pending.requested = 1u;
+                if (!valid_count || !out_decoded || !*out_decoded ||
+                    *out_decoded > bounded_limit || (unsigned)result > wasm_capacity ||
+                    result < 8 || !wasm_bytes || wasm_bytes[0] != 0u ||
+                    wasm_bytes[1] != 0x61u || wasm_bytes[2] != 0x73u ||
+                    wasm_bytes[3] != 0x6du ||
+                    !frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker))) {
+                    frame_discard(call);
+                } else {
+                    frame_pending.consumed = consumed;
+                    frame_pending.output = wasm_bytes;
+                    frame_pending.output_length = (unsigned)result;
+                    frame_pending.decoded = *out_decoded;
+                    __builtin_memcpy(frame_pending.wasm, wasm_bytes, (unsigned)result);
+                }
+            }
+        } else {
+            frame_discard(call);
+        }
+#else
         call->last_consumed_bytes =
             (cb > 0u && cb <= length && cb <= 0xffffu) ? cb : 0u;
+#endif
     }
+#endif
+#if KWFEX_FRAME_CERT_ENABLED
+    if (result <= 0) frame_discard(call);
 #endif
     return result;
 }
@@ -1156,10 +1321,23 @@ static int mode0_install_module(void *user_data, const void *bytes,
     if (out_table_slot) *out_table_slot = 0;
     if (!active_call || length > UINT32_MAX || !out_handle ||
         !out_function || !out_table_slot) return SLOT_INVALID;
+    const void *install_bytes = bytes;
+#if KWFEX_FRAME_CERT_ENABLED
+    const int frame_armed = frame_pending.owner == active_call && frame_pending.armed;
+    if (frame_armed) {
+        if (bytes == frame_pending.output && length == frame_pending.output_length &&
+            frame_equal((const unsigned char *)bytes, frame_pending.wasm, (unsigned)length)) {
+            // Publish exactly the privately captured compiler output.
+            install_bytes = frame_pending.wasm;
+        } else {
+            frame_discard(active_call);
+        }
+    }
+#endif
     uintptr_t fn = 0;
     compile_window_open(active_call->cpu);
     enum kwfex_slot_status status = kwfex_slot_install(
-        bytes, length, out_handle, &fn);
+        install_bytes, length, out_handle, &fn);
     if (status == SLOT_OK) {
         *out_function = (WafexSnapshotBlock)fn;
         *out_table_slot = (uint64_t)fn;
@@ -1170,8 +1348,19 @@ static int mode0_install_module(void *user_data, const void *bytes,
         *out_function = 0;
         *out_table_slot = 0;
         active_call->retry_after_flush = 1;
+#if KWFEX_FRAME_CERT_ENABLED
+        frame_discard(active_call);
+#endif
         return SLOT_HOST_FAIL;
     }
+#if KWFEX_FRAME_CERT_ENABLED
+    if (frame_pending.owner == active_call && frame_pending.armed &&
+        install_bytes == frame_pending.wasm && status == SLOT_OK &&
+        *out_handle && *out_table_slot && *out_function) {
+        frame_pending.installed_handle = *out_handle;
+        frame_pending.installed_slot = *out_table_slot;
+    }
+#endif
     return (int)status;
 }
 
@@ -1184,9 +1373,47 @@ static int mode0_install_block(void *opaque, uint64_t guest_pc,
                                WafexSnapshotBlock *out_function,
                                unsigned *out_count, unsigned *out_persistent) {
     ++adapter_install_block_calls;
+#if KWFEX_FRAME_CERT_ENABLED
+    struct abi10_call *call = active_call;
+    if (frame_pending.owner == call && call && frame_pending.requested) {
+        const struct WafexExtCachePrepared *p = &wafex_cache.prepared;
+        if (opaque == &wafex_adapter && frame_pending.recorded &&
+            frame_prepared_matches(call, guest_pc) && !writable &&
+            p->mode == frame_pending.mode && p->pages[0].phys_pfn == frame_pending.pfn &&
+            p->pages[0].page_generation == frame_pending.page_gen &&
+            bytes == frame_pending.output && length == frame_pending.output_length &&
+            frame_equal(bytes, frame_pending.wasm, length)) {
+            frame_pending.armed = 1u;
+        } else {
+            frame_discard(call);
+        }
+    }
+#endif
     adapter_install_block_result = WafexExternalCodeCacheAdapterInstallBlock(
         opaque, guest_pc, bytes, length, limit, writable, out_handle,
         out_table_slot, out_function, out_count, out_persistent);
+#if KWFEX_FRAME_CERT_ENABLED
+    if (call && frame_pending.owner == call && frame_pending.requested) {
+        // A rebind, transient result, retry, or failed publication cannot
+        // inherit this compiler proof. The Wafex API also checks freshness.
+        const int published = frame_pending.armed && !call->retry_after_flush &&
+            adapter_install_block_result == WafexPersistentBlockReady &&
+            out_persistent && *out_persistent && out_handle && out_table_slot &&
+            out_function && *out_function && out_count &&
+            *out_count == frame_pending.decoded &&
+            frame_pending.installed_handle && frame_pending.installed_slot &&
+            *out_handle == frame_pending.installed_handle &&
+            *out_table_slot == frame_pending.installed_slot &&
+            frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker));
+        if (published && WafexExtCacheCertifyFrameRelative(
+                &wafex_cache, frame_pending.epoch.as_id, frame_pending.mode, guest_pc,
+                *out_handle, *out_table_slot, frame_pending.source, frame_pending.length)) {
+            ++frame_counts[0];
+            frame_pending.requested = 0u;
+        }
+        frame_discard(call);
+    }
+#endif
     return adapter_install_block_result;
 }
 
@@ -1279,8 +1506,26 @@ static int mode0_record_consumed_source(void *opaque, uint64_t guest_pc,
                                         unsigned guest_length,
                                         unsigned consumed_bytes) {
     struct WafexExternalCodeCacheAdapter *adapter = opaque;
-    return WafexExternalCodeCacheAdapterRecordConsumedSource(
+    int result = WafexExternalCodeCacheAdapterRecordConsumedSource(
         adapter, guest_pc, guest_bytes, guest_length, consumed_bytes);
+#if KWFEX_FRAME_CERT_ENABLED
+    struct abi10_call *call = active_call;
+    if (call && frame_pending.owner == call && frame_pending.requested) {
+        if (result && adapter == &wafex_adapter && frame_pending.input == guest_bytes &&
+            frame_pending.length == guest_length && frame_pending.consumed == consumed_bytes &&
+            frame_equal(guest_bytes, frame_pending.source, guest_length) &&
+            frame_prepared_matches(call, guest_pc)) {
+            const struct WafexExtCachePrepared *p = &wafex_cache.prepared;
+            frame_pending.mode = p->mode;
+            frame_pending.pfn = p->pages[0].phys_pfn;
+            frame_pending.page_gen = p->pages[0].page_generation;
+            frame_pending.recorded = 1u;
+        } else {
+            frame_discard(call);
+        }
+    }
+#endif
+    return result;
 }
 
 #if defined(WAFEX_PERSISTENT_DISPATCH_HOOKS_RECORD_2PAGE_SIZE) && \
@@ -1930,6 +2175,9 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
 #endif
         }
     } while (call.retry_after_flush);
+#if KWFEX_FRAME_CERT_ENABLED
+    frame_discard(&call);
+#endif
     active_call = previous;
 
     regs->rip = run.pc;
@@ -2280,6 +2528,14 @@ uintptr_t kwfex_abi10_cir_churn_stats(void) {
 #ifdef WAFEX_EXT_CACHE_RECHECK_BATCH_V1
 // Select before the adapter is initialized. Never modify generation or
 // delivery of MM events here, including those observed by the interpreter.
+__attribute__((export_name("kwfex_abi10_frame_enable")))
+uint32_t kwfex_abi10_frame_enable(uint32_t enabled) {
+    if (initialized || persistent_ready || active_call || enabled > 1u ||
+        !KWFEX_FRAME_CERT_ENABLED) return 0u;
+    frame_requested = enabled;
+    return 1u;
+}
+
 __attribute__((export_name("kwfex_abi10_batch_recheck")))
 uint32_t kwfex_abi10_batch_recheck(uint32_t enabled) {
     if (initialized || persistent_ready || active_call || enabled > 1u) return 0u;
