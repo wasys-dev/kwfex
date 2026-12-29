@@ -27,6 +27,12 @@ static void output(const char *text, usize length) {
     (void)linux_call3(1, 1, (isize)text, (isize)length);
 }
 
+static void output_cstr(const char *text) {
+    usize length = 0u;
+    while (text[length] != '\0') ++length;
+    output(text, length);
+}
+
 static void output_hex32(const char *label, u32 value) {
     static const char digits[] = "0123456789abcdef";
     char encoded[8];
@@ -65,6 +71,22 @@ static void put_return_code(volatile u8 *page, u8 value) {
     page[3] = 0u;
     page[4] = 0u;
     page[5] = 0xc3u; // ret
+}
+
+static void put_return_code_traced(volatile u8 *page, u8 value) {
+    static const char *const markers[6] = {
+        "MTRACK_GUEST_STAGE remap_store2_byte0_done\n",
+        "MTRACK_GUEST_STAGE remap_store2_byte1_done\n",
+        "MTRACK_GUEST_STAGE remap_store2_byte2_done\n",
+        "MTRACK_GUEST_STAGE remap_store2_byte3_done\n",
+        "MTRACK_GUEST_STAGE remap_store2_byte4_done\n",
+        "MTRACK_GUEST_STAGE remap_store2_byte5_done\n",
+    };
+    const u8 bytes[6] = {0xb8u, value, 0u, 0u, 0u, 0xc3u};
+    for (u32 i = 0; i < 6u; ++i) {
+        page[i] = bytes[i];
+        output_cstr(markers[i]);
+    }
 }
 
 struct guest_iovec {
@@ -264,7 +286,7 @@ __attribute__((noreturn)) void _start(void) {
     static const char remap_store2_start[] =
         "MTRACK_GUEST_STAGE remap_store2_start\n";
     output(remap_store2_start, sizeof(remap_store2_start) - 1u);
-    put_return_code(base + 4112, 9u);
+    put_return_code_traced(base + 4112, 9u);
     static const char remap_store2_done[] =
         "MTRACK_GUEST_STAGE remap_store2_done\n";
     output(remap_store2_done, sizeof(remap_store2_done) - 1u);

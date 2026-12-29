@@ -173,7 +173,16 @@ static uint64_t mtrack_pc_compile_outputs;
 static uint64_t mtrack_pc_install_callbacks;
 static uint64_t mtrack_pc_install_deliveries;
 static uint64_t mtrack_pc_snapshot_dispatch_entries;
-static uint64_t mtrack_diag_stats[23];
+static uint64_t mtrack_last_fault_event;
+static uint64_t mtrack_last_fault_stop;
+static uint64_t mtrack_last_fault_pc;
+static uint64_t mtrack_last_fault_address;
+static uint64_t mtrack_last_fault_access;
+static uint64_t mtrack_last_fault_present;
+static uint64_t mtrack_last_exception_vector;
+static uint64_t mtrack_last_exception_signal;
+static uint64_t mtrack_last_exception_code;
+static uint64_t mtrack_diag_stats[32];
 static uint64_t phase_stats[9];
 static uint64_t exit_reason_stats[10];
 static uint64_t flush_diag_stats[32];
@@ -471,10 +480,19 @@ uint32_t kwfex_abi10_mtrack_watch_pc_v1(uint64_t pc) {
     mtrack_pc_install_callbacks = 0ULL;
     mtrack_pc_install_deliveries = 0ULL;
     mtrack_pc_snapshot_dispatch_entries = 0ULL;
+    mtrack_last_fault_event = 0ULL;
+    mtrack_last_fault_stop = 0ULL;
+    mtrack_last_fault_pc = 0ULL;
+    mtrack_last_fault_address = 0ULL;
+    mtrack_last_fault_access = 0ULL;
+    mtrack_last_fault_present = 0ULL;
+    mtrack_last_exception_vector = 0ULL;
+    mtrack_last_exception_signal = 0ULL;
+    mtrack_last_exception_code = 0ULL;
     return 1u;
 }
 
-// kwfex_abi10_mtrack_diag_v1 returns 23 uint64_t values (schema 4):
+// kwfex_abi10_mtrack_diag_v1 returns 32 uint64_t values (schema 5):
 // schema, mtrack_guard_enabled, cpu_count, mtrack_pages_promoted,
 // mtrack_write_begin_calls, mtrack_write_commit_calls, mtrack_write_rejects,
 // mtrack_write_retries, mtrack_grants_revoked, watched_pc,
@@ -482,7 +500,9 @@ uint32_t kwfex_abi10_mtrack_watch_pc_v1(uint64_t pc) {
 // install_callbacks, install_deliveries, readiness_capability_mask,
 // snapshot_dispatch_entries, currently_guarded_pages, transient_transitions,
 // write_begin_without_guard, write_begin_asid_mismatch, last_begin_path_reason,
-// last_tracker_begin_reject_reason.
+// last_tracker_begin_reject_reason, last fault event/stop/pc/address/access/
+// present, and last exception vector/signal/code. Fault fields persist until
+// watch_pc_v1 resets them so an early guest exit retains the first-class site.
 __attribute__((export_name("kwfex_abi10_mtrack_diag_v1")))
 uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     uint64_t cpu_count = 0ULL;
@@ -529,7 +549,7 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
         }
         gate_mask &= kwfex_abi10_mtrack_wafex_capabilities(cpu_states[i].cpu);
     }
-    mtrack_diag_stats[0] = 4u; // schema
+    mtrack_diag_stats[0] = 5u; // schema
     mtrack_diag_stats[1] = mtrack_executor_enabled_verified && cpu_count != 0ULL &&
                            enabled_count == cpu_count ? 1u : 0u;
     mtrack_diag_stats[2] = cpu_count;
@@ -553,6 +573,15 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     mtrack_diag_stats[20] = begin_asid_mismatch;
     mtrack_diag_stats[21] = last_begin_path_reason;
     mtrack_diag_stats[22] = last_tracker_begin_reject_reason;
+    mtrack_diag_stats[23] = mtrack_last_fault_event;
+    mtrack_diag_stats[24] = mtrack_last_fault_stop;
+    mtrack_diag_stats[25] = mtrack_last_fault_pc;
+    mtrack_diag_stats[26] = mtrack_last_fault_address;
+    mtrack_diag_stats[27] = mtrack_last_fault_access;
+    mtrack_diag_stats[28] = mtrack_last_fault_present;
+    mtrack_diag_stats[29] = mtrack_last_exception_vector;
+    mtrack_diag_stats[30] = mtrack_last_exception_signal;
+    mtrack_diag_stats[31] = mtrack_last_exception_code;
     return (uintptr_t)mtrack_diag_stats;
 }
 
@@ -2413,6 +2442,18 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
             WafexFlushExternalMemoryTlb();
     }
     uint32_t event = dispatch_result(cpu, &run, stop, &call);
+    if (stop == WafexFetchFault || stop == WafexDataFault ||
+        stop == WafexException) {
+        mtrack_last_fault_event = event;
+        mtrack_last_fault_stop = (uint64_t)stop;
+        mtrack_last_fault_pc = run.pc;
+        mtrack_last_fault_address = run.fault_address;
+        mtrack_last_fault_access = (uint64_t)run.fault_access;
+        mtrack_last_fault_present = run.fault_present;
+        mtrack_last_exception_vector = run.exception.vector;
+        mtrack_last_exception_signal = run.exception.signal;
+        mtrack_last_exception_code = run.exception.code;
+    }
     // SnapshotDispatch calls hooks->release_all() on WafexUnsupported, which
     // disables chain_enabled inside ExternalCodeCache; re-arm it so a single
     // rejected block in one user process cannot poison subsequent processes

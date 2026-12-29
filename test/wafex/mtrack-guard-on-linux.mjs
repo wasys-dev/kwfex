@@ -140,7 +140,7 @@ async function runArm(guardOn) {
     await waitFor(() => /^\/ # /m.test(serial), 120000);
     const bootMs = +(performance.now() - start).toFixed(3);
     const ex = instance.exports;
-    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 23);
+    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 32);
     liveMtrackDiag = () => {
       const values = diag();
       return {
@@ -155,6 +155,11 @@ async function runArm(guardOn) {
         transient_transitions:values[18], begin_without_guard:values[19],
         begin_asid_mismatch:values[20], last_begin_path_reason:values[21],
         last_tracker_begin_reject_reason:values[22],
+        last_fault_event:values[23], last_fault_stop:values[24],
+        last_fault_pc:values[25], last_fault_address:values[26],
+        last_fault_access:values[27], last_fault_present:values[28],
+        last_exception_vector:values[29], last_exception_signal:values[30],
+        last_exception_code:values[31],
       };
     };
     const watch = ex.kwfex_abi10_mtrack_watch_pc_v1;
@@ -166,7 +171,7 @@ async function runArm(guardOn) {
         'opt-in revalidation failed after startup enabled before first dispatch');
     }
     const ready = diag();
-    assert.equal(ready[0], 4, 'MTrack diagnostics schema mismatch');
+    assert.equal(ready[0], 5, 'MTrack diagnostics schema mismatch');
     assert.equal(ready[1], guardOn ? 1 : 0,
       `MTrack guard state did not match ${tag} arm after boot`);
     if (guardOn) assert.equal(ready[15], 0x0f,
@@ -322,6 +327,14 @@ async function runArm(guardOn) {
       message:String(error?.message ?? error), exitCode:exit?.code ?? null,
       kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
       mtrackDiag,
+      lastGuestFault:mtrackDiag ? {
+        event:mtrackDiag.last_fault_event, stop:mtrackDiag.last_fault_stop,
+        pc:mtrackDiag.last_fault_pc, address:mtrackDiag.last_fault_address,
+        access:mtrackDiag.last_fault_access, present:mtrackDiag.last_fault_present,
+        exception_vector:mtrackDiag.last_exception_vector,
+        exception_signal:mtrackDiag.last_exception_signal,
+        exception_code:mtrackDiag.last_exception_code,
+      } : null,
       serialTail:serial.slice(-2048)}));
     if (vm) { try { await vm.close(); } catch {} }
     if (guardCompiler && !guardCompilerClosed) {
