@@ -331,7 +331,8 @@ int kwfex_mm_mtrack_kwshm_export_change(struct kwfex_mm_tracker *t,
 }
 
 static uint32_t kwfex_mtrack_proof_reject_reason(
-    const struct kwfex_mm_tracker *t, uint32_t proof_flags) {
+    const struct kwfex_mm_tracker *t, uint32_t proof_flags,
+    uint64_t proof_pfn) {
     if (!t) return KWFEX_MTRACK_TRACKER_REJECT_PROOF_TRACKER;
     if (!t->mtrack_enabled)
         return KWFEX_MTRACK_TRACKER_REJECT_PROOF_DISABLED;
@@ -357,9 +358,15 @@ static uint32_t kwfex_mtrack_proof_reject_reason(
         return KWFEX_MTRACK_TRACKER_REJECT_PROOF_SYSCALL_PENDING;
     if (t->mtrack_kwshm_exports != 0u)
         return KWFEX_MTRACK_TRACKER_REJECT_PROOF_KWSHM;
-    if (t->active_write_pfn_count != 0u)
+    // A non-empty write-PFN set is relevant to this guard only when it
+    // contains the guarded physical frame. Other PFNs cannot alias it. The
+    // overflow bit above remains globally fail-closed; proof_pfn==0 keeps
+    // promotion's stricter whole-tracker requirement.
+    if (t->active_write_pfn_count != 0u &&
+        (proof_pfn == 0ULL || kwfex_mm_is_active_write_pfn(t, proof_pfn)))
         return KWFEX_MTRACK_TRACKER_REJECT_PROOF_ACTIVE_WRITER;
-    if (t->mt_pending_write_pfn_count != 0u)
+    if (t->mt_pending_write_pfn_count != 0u &&
+        (proof_pfn == 0ULL || kwfex_mm_is_mt_pending_write_pfn(t, proof_pfn)))
         return KWFEX_MTRACK_TRACKER_REJECT_PROOF_PENDING_WRITER;
     if ((proof_flags & ~KWFEX_MTRACK_PROOF_REQUIRED) != 0u ||
         (proof_flags & KWFEX_MTRACK_PROOF_REQUIRED) !=
@@ -370,7 +377,7 @@ static uint32_t kwfex_mtrack_proof_reject_reason(
 
 static int kwfex_mtrack_proof_ready(const struct kwfex_mm_tracker *t,
                                     uint32_t proof_flags) {
-    return kwfex_mtrack_proof_reject_reason(t, proof_flags) ==
+    return kwfex_mtrack_proof_reject_reason(t, proof_flags, 0ULL) ==
            KWFEX_MTRACK_TRACKER_REJECT_NONE;
 }
 
@@ -562,7 +569,8 @@ int kwfex_mm_mtrack_write_begin(struct kwfex_mm_tracker *t,
         target_reject_reason = KWFEX_MTRACK_TRACKER_REJECT_TARGET_SPAN;
     else {
         const uint32_t proof_reject_reason =
-            kwfex_mtrack_proof_reject_reason(t, target->proof_flags);
+            kwfex_mtrack_proof_reject_reason(t, target->proof_flags,
+                                              target->desc.phys_pfn);
         if (proof_reject_reason != KWFEX_MTRACK_TRACKER_REJECT_NONE)
             target_reject_reason = proof_reject_reason;
     }
