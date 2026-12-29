@@ -196,7 +196,7 @@ static uint32_t mode0_enabled;
 static uint32_t multiblock_enabled;
 static uint32_t dispatcher_mode;
 static struct WafexExtCache wafex_cache;
-#if KWFEX_FRAME_CERT_ENABLED || (defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR)
+#if KWFEX_FRAME_CERT_ENABLED || (defined(WAFEX_EXT_CACHE_RECHECK_BATCH_V1) && defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR)
 static uint32_t frame_requested;
 #endif
 
