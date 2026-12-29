@@ -2,23 +2,24 @@
 
 ## Status
 
-This commit adds the KWFEX side of ABI v1: a bounded `(ASID, VA page, PFN)`
+This work adds the KWFEX side of ABI v1: a bounded `(ASID, VA page, PFN)`
 descriptor table, non-wrapping mapping/content generations, guard/write-pending
 states, and synchronous PFN invalidation entry points. It is runtime default
 OFF. `WafexPage.present == 2` is not used as a pre-store signal.
 
-The Linux-side pre-write callsites and a conservative alias proof are now
+The Linux-side pre-write callsites and a conservative alias proof are
 provided by `scripts/hybrid/apply-kernel-code-write-hooks.py`. The MTrack
 runtime switch and Wafex barrier-ready bit remain default OFF. The kernel build
 sets writer readiness only after the source verifier sees every required
 hook, and `resolve_page` can arm only a live, private anonymous, ordinary
-4-KiB RWX page whose PTE and mapcount proof succeeds. C1 has not yet wired its
-real pre-store fast path, so no end-to-end guest guard or Node hot-page
-coverage is claimed by this change.
+4-KiB RWX page whose PTE and mapcount proof succeeds. Runtime readiness stays
+default OFF until compiler, executor, mapping callbacks, and Linux hook
+attestations agree. This joint build does not claim guard-on guest or Node
+hot-page acceptance.
 
 ## ABI v1 and state rules
 
-`kwfex_mtrack_page_desc_v1` and C1's `WafexMTrackPageDescV1` are distinct C
+`kwfex_mtrack_page_desc_v1` and C1's `WafexExternalMMPageDescV1` are distinct C
 types with the same checked 48-byte wire layout. The dedicated bridge copies
 each field and translates flags explicitly; no pointer cast crosses the
 boundary. `TRANSIENT` is flags zero; `CODE_GUARD` and `WRITE_PENDING` are bits
@@ -111,9 +112,22 @@ default table. The large table is bounded and fail-closed on exhaustion.
 - KWFEX internal declarations are in `backends/wafex/wasm/abi10_mm_glue.h`;
   the internal descriptor is `kwfex_mtrack_page_desc_v1` (48 bytes). That
   header intentionally declares no `kwfex_code_*` wire prototypes.
-- C1's pinned `wafex/WafexExternalMMMTrack.h` is the only public wire
-  declaration visible to `abi10_mtrack_wire_bridge.c`. The bridge is compiled
-  into the hybrid archive and implements the three weakly consumed hooks.
+- C1's green pinned snapshot is `fdfe5489cf7e37a988ef454932d72e7cb7f0c92e`
+  (run `52449304177`, artifact `18115326691`, SHA-256
+  `8adbf5d979990637d051e30cb8957ada3fce8516f9f601ccedb5b39503bf5191`). Its
+  `wafex/WafexExternalMMMTrack.h` is the sole public wire declaration visible
+  to `abi10_mtrack_wire_bridge.c`; actual joint CI does not put the historical
+  `81f43d0c` fixture on any include path.
+- The bridge exports `kwfex_code_describe_page_v1`,
+  `kwfex_code_write_begin_v1`, and `kwfex_code_write_commit_v1` with the exact
+  fdfe5489 prototypes. Descriptor fields are copied with validation; internal
+  guard results use an exhaustive switch with default wire `REJECT`; access
+  kinds map explicitly, including named `MEMOP=4` and `KERNEL=5`.
+- `abi10_cpu_backend.c` binds these symbols in a typed function-pointer table
+  and checks the bindings are non-NULL during initialization. Actions checks
+  strong `T` definitions in the bridge object, hybrid archive, and final
+  `kernel.wasm`, strong adapter references, no unresolved weak MTrack
+  symbols, and link-map attribution to `abi10_mtrack_wire_bridge.o`.
 - C1's cache contract belongs in the Wafex
   `ExternalCodeCacheFreestanding.h` interface consumed by
   `$WAFEX_CPU/ExternalCodeCacheFreestanding.h`. Keep
@@ -127,8 +141,9 @@ default table. The large table is bounded and fail-closed on exhaustion.
   `kw_x64_kwshm_export_change`, and
   `kw_x64_mtrack_single_private_anon_rwx`.
 - The public frame-facing ABI-v1 functions are exactly
-  `kwfex_code_describe_page_v1`, `kwfex_code_write_begin`, and
-  `kwfex_code_write_commit`, matching C1's pinned prototypes and enum type.
+  `kwfex_code_describe_page_v1`, `kwfex_code_write_begin_v1`, and
+  `kwfex_code_write_commit_v1`, matching C1's fdfe5489 prototypes and fixed-
+  width result type.
   `describe` resolves the frame to one registered CPU, uses that CPU's active
   ASID, and rounds its byte address down to 4 KiB. `begin` and `commit` preserve
   the exact unaligned byte address and span length. C2's separate frame helpers
@@ -139,12 +154,9 @@ default table. The large table is bounded and fail-closed on exhaustion.
   internal result maps to wire `REJECT`. Descriptor layout and all field
   offsets have compile-time assertions against the pinned Wafex type.
 - Canonical ABI v1 `access_kind` values are `SCALAR=1`, `VECTOR=2`,
-  `ATOMIC=3`, `MEMOP=4`, and `KERNEL=5`; zero and unknown values reject.
-  The pinned C1 header spells value 4 `BULK`; the bridge maps it explicitly to
-  C2 `MEMOP`. C2 accepts value 5 as `KERNEL` in the uint32 wire field, while
-  the pinned C1 enum does not yet give value 5 a name. This is a documented
-  declaration gap for C1's next pinned header update; the bridge does not
-  duplicate a public enum or change a function prototype.
+  `ATOMIC=3`, `MEMOP=4`, and `KERNEL=5`; fdfe5489 names all five. Zero and
+  unknown values reject. The bridge maps each wire value explicitly to the
+  matching KWFEX internal value.
 - `kwfex_abi10_mtrack_set_wafex_barrier_ready(cpu, 1)` succeeds only when all
   four explicit capability bits are present: compiler MTrack codegen mode
   verified, executor pre-store barrier active, mapping callbacks registered,
@@ -176,14 +188,13 @@ second-page PFN alias revocation, and an unresolved second page with original
 bytes preserved.
 
 The ABI10 internal enum uses `KWFEX_ABI10_GUARD_*`. The public bridge includes
-the pinned C1 header and translates to `WafexMTrackGuardResult` with an
-explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. The
-CPU adapter holds inert null-frame calls as strong references so archive
-linking cannot discard these weakly consumed callbacks. Those calls reject
-before touching tracker state and do not set barrier-ready. The hybrid build
-verifies all three definitions in the final link map; the existing CPU adapter
-contract remains exactly twelve `kw_x64_*` entries, and Linux hook capability
-bits remain behind the build's verified-hook macro.
+the pinned C1 header and translates to `WafexExternalMMGuardResultV1` with an
+explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. Typed
+non-NULL function-pointer bindings replace the old null-frame link anchor.
+The final Actions checks require all three strong `_v1` definitions in the
+linked kernel; the CPU adapter contract remains exactly twelve `kw_x64_*`
+entries, and Linux hook capability bits remain behind the build's
+verified-hook macro.
 
 ## Verification
 
@@ -195,14 +206,17 @@ callback failure, page-crossing store rejection, mapping/content/token wrap,
 table exhaustion, and ring overflow.
 
 `test-abi10-mtrack.c` checks default-off and all four readiness negatives,
-live mapping revalidation, exact PFN invalidation, ExternalGuestMemory flush,
-single-page token/commit, all three C1 wire results, normalized access-kind
-values and unknown-value rejection, checked descriptor conversion, unaligned
-frame-based describe, and the cross-page pre-store cases above.
-`test-mtrack-joint-headers.c` is compiled early in Actions with the exact
-81f43d0c C1 header and the production C2-then-Wafex include order. Public
-Actions also retains the existing hard-flush, TLB-scope, and core invalidation
-suites.
+live mapping revalidation, exact PFN invalidation, single-page token/commit,
+all wire results and access kinds, unaligned describe versus exact begin VA,
+late stale-generation retirement, and real `_v1` calls for both cross-page
+guard orderings, a second-page alias, and an unmapped second page that
+preserves bytes before rejection. Actions compiles this test with the actual
+fdfe5489 package include directory and links the bridge, `abi10_mm_glue.c`,
+and `mm_invalidation.c`.
+`test-mtrack-joint-headers.c` is compiled before the long kernel build with
+the exact fdfe5489 include directory, `abi10_mm_glue.h`,
+`ExternalCodeCacheFreestanding.h`, and production include order. All four
+host suites run in Actions independently of the Linux 5v5 diagnostic toggle.
 
 ## Remaining end-to-end gates
 
@@ -214,7 +228,8 @@ the descriptor in ExternalCodeCache publication and entry checks, remove Write
 from all software TLB/L0-MRU/coalesced grants, and synchronously flush those
 grants before acknowledging a guard. Then the paired public Actions run must
 measure actual Node hot `rwxp` coverage and pass the ABI-v1 correctness matrix.
-The pinned C1 enum should also name canonical `KERNEL=5` before its declaration
-is treated as fully synchronized. The runtime remains default OFF and the
-four-way ready gate must stay closed until compiler mode, executor barrier,
-mapping callbacks, and all seven Linux hooks are independently attested.
+The runtime remains default OFF and the four-way ready gate must stay closed
+until compiler mode, executor barrier, mapping callbacks, and all seven Linux
+hooks are independently attested. The fdfe5489 header names the complete
+canonical access-kind set; the remaining gate is real guest guard-on E2E with
+C1's executor pre-store barrier active.

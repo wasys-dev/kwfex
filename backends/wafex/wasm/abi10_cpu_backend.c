@@ -342,23 +342,38 @@ static int release_all_slots(void) {
     return kwfex_slot_release_all() == SLOT_OK ? 0 : -1;
 }
 
-// Wafex keeps these callbacks weak so older integrations can start safely.
-// Keep strong KWFEX references in the real adapter archive. The null-frame
-// probes are inert (the bridge rejects before touching tracker state), and
-// they do not attest or enable the runtime barrier.
-static void mtrack_bridge_link_anchor(void) {
-    struct WafexMTrackPageDescV1 desc = {0};
-    uint64_t token = 0ULL;
-    (void)kwfex_code_describe_page_v1(0, 0ULL, &desc);
-    (void)kwfex_code_write_begin(0, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
-                                 0u, 0u, &token);
-    (void)kwfex_code_write_commit(0, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
-                                  0u, 0u);
+// Keep typed strong bindings to C1's versioned callbacks in the real adapter.
+// C1's weak call sites resolve to these bridge functions at final link; the
+// runtime check below confirms all three function pointers are non-NULL.
+struct abi10_mtrack_wire_hooks_v1 {
+    int32_t (*describe_page)(
+        void *, uint64_t, struct WafexExternalMMPageDescV1 *);
+    WafexExternalMMGuardResultV1 (*write_begin)(
+        void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+        uint32_t, uint32_t, uint64_t *);
+    WafexExternalMMGuardResultV1 (*write_commit)(
+        void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+        uint32_t, uint32_t);
+};
+
+static const struct abi10_mtrack_wire_hooks_v1 mtrack_wire_hooks_v1 = {
+    .describe_page = kwfex_code_describe_page_v1,
+    .write_begin = kwfex_code_write_begin_v1,
+    .write_commit = kwfex_code_write_commit_v1,
+};
+
+static int mtrack_wire_hooks_v1_ready(void) {
+    // Volatile loads make the initialized function-pointer bindings an
+    // explicit runtime check. No null-frame callback is used as link proof.
+    const volatile struct abi10_mtrack_wire_hooks_v1 *hooks =
+        &mtrack_wire_hooks_v1;
+    return hooks->describe_page != 0 && hooks->write_begin != 0 &&
+           hooks->write_commit != 0;
 }
 
 static void initialize_backend(void) {
     if (initialized) return;
-    mtrack_bridge_link_anchor();
+    if (!mtrack_wire_hooks_v1_ready()) __builtin_trap();
     mode0_enabled = kwfex_mode0_enabled() == 1u;
     uint32_t requested_mode = kwfex_multiblock_enabled();
     // Older host harnesses passed a boolean multiblock flag. Preserve that

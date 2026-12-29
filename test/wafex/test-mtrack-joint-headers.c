@@ -5,20 +5,23 @@
 #include <ExternalCodeCacheFreestanding.h>
 #include <wafex/WafexExternalMMMTrack.h>
 
-_Static_assert(sizeof(struct WafexMTrackPageDescV1) == 48u,
+_Static_assert(sizeof(struct WafexExternalMMPageDescV1) == 48u,
                "joint MTrack descriptor layout changed");
+_Static_assert(WAFEX_MTRACK_ACCESS_MEMOP == 4u &&
+               WAFEX_MTRACK_ACCESS_KERNEL == 5u,
+               "joint MTrack access-kind wire values changed");
 
 void kwfex_mtrack_joint_headers_probe(
     void *frame, uint64_t asid, uint64_t va, uint64_t pfn,
-    const struct WafexMTrackPageDescV1 *desc) {
+    const struct WafexExternalMMPageDescV1 *desc) {
     uint64_t token = 0ULL;
-    struct WafexMTrackPageDescV1 current = {0};
+    struct WafexExternalMMPageDescV1 current = {0};
     (void)kwfex_code_describe_page_v1(frame, va, &current);
-    const enum WafexMTrackGuardResult result = kwfex_code_write_begin(
+    const WafexExternalMMGuardResultV1 result = kwfex_code_write_begin_v1(
         frame, asid, va, pfn, desc->mapping_gen, desc->content_gen,
         1u, WAFEX_MTRACK_ACCESS_SCALAR, &token);
-    if (result == KWFEX_GUARD_RETRY_ONCE)
-        (void)kwfex_code_write_commit(
+    if (result == WAFEX_MTRACK_GUARD_RETRY_ONCE)
+        (void)kwfex_code_write_commit_v1(
             frame, token, asid, va, pfn, desc->mapping_gen,
             1u, WAFEX_MTRACK_ACCESS_SCALAR);
 }

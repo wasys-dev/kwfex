@@ -52,20 +52,22 @@ internal write permission is revoked.
 Add two synchronous callbacks:
 
 ```c
-enum kwfex_guard_result {
-    KWFEX_GUARD_RETRY_ONCE,  /* callback issued a one-store token */
-    KWFEX_GUARD_TRANSIENT,   /* allow only under transient/no-cache policy */
-    KWFEX_GUARD_REJECT       /* mapping changed; refetch translation */
-};
+WafexExternalMMGuardResultV1 kwfex_code_write_begin_v1(
+    void *cpu, uint64_t asid, uint64_t byte_va, uint64_t pfn,
+    uint64_t mapping_gen, uint64_t content_gen, uint32_t store_len,
+    uint32_t access_kind, uint64_t *token);
 
-enum kwfex_guard_result kwfex_code_write_begin(
-    cpu, asid, va, pfn, mapping_gen, content_gen,
-    store_len, access_kind, uint64_t *token);
-
-enum kwfex_guard_result kwfex_code_write_commit(
-    cpu, token, asid, va, pfn, mapping_gen,
-    written_len, access_kind);
+WafexExternalMMGuardResultV1 kwfex_code_write_commit_v1(
+    void *cpu, uint64_t token, uint64_t asid, uint64_t byte_va,
+    uint64_t pfn, uint64_t mapping_gen, uint32_t written_len,
+    uint32_t access_kind);
 ```
+
+The canonical wire results are `WAFEX_MTRACK_GUARD_RETRY_ONCE=0`,
+`WAFEX_MTRACK_GUARD_TRANSIENT=1`, and `WAFEX_MTRACK_GUARD_REJECT=2`.
+KWFEX translates its differently numbered internal enum with an explicit
+switch. The wire access kinds are `SCALAR=1`, `VECTOR=2`, `ATOMIC=3`,
+`MEMOP=4`, and `KERNEL=5`; zero and unknown values fail closed.
 
 The begin callback is entered before any store byte is committed. KWFEX
 revalidates the mapping and all known writable aliases, drains pending writes,

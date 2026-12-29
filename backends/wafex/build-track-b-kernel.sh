@@ -282,7 +282,6 @@ ln -sfn "$WAFEX_CPU/ExternalCodeCacheFreestanding.h" \
   "$include_root/Interface/Core/Runtime/ExternalCodeCacheFreestanding.h"
 common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdlib -mbulk-memory
   -Wall -Wextra -Werror -Wno-override-module
-  -I"$here/../../test/fixtures/wafex-81f43d0c/include"
   -I"$UNKERNEL/include" -I"$WAFEX_CPU" -I"$include_root"
   -I"$here/../../include" -I"$here/wasm")
 common+=(-DKWFEX_MTRACK_PAGE_CAP=131072u -DKWFEX_ABI10_MAX_CPUS=1u)
@@ -400,9 +399,15 @@ python3 "$here/../../test/wafex/verify-wasm-stack.py" "$wasm_objdump" \
   echo "ABI 10 adapter does not define exactly twelve kw_x64_* entries" >&2; exit 1;
 }
 bridge_symbols=$("$tc/llvm-nm" --defined-only "$out/abi10_mtrack_wire_bridge.o")
-for symbol in kwfex_code_describe_page_v1 kwfex_code_write_begin kwfex_code_write_commit; do
-  grep -Eq "[[:space:]][Tt][[:space:]]+$symbol$" <<<"$bridge_symbols" || {
-      echo "KWFEX MTrack bridge does not define $symbol" >&2; exit 1;
+adapter_undefined=$("$tc/llvm-nm" --undefined-only "$out/abi10_cpu_backend.o")
+mtrack_v1_symbols=(kwfex_code_describe_page_v1
+  kwfex_code_write_begin_v1 kwfex_code_write_commit_v1)
+for symbol in "${mtrack_v1_symbols[@]}"; do
+  grep -Eq "[[:space:]]T[[:space:]]+$symbol$" <<<"$bridge_symbols" || {
+      echo "KWFEX MTrack bridge lacks strong definition $symbol" >&2; exit 1;
+    }
+  grep -Eq "[[:space:]]U[[:space:]]+$symbol$" <<<"$adapter_undefined" || {
+      echo "ABI10 CPU adapter does not bind non-NULL MTrack hook $symbol" >&2; exit 1;
     }
 done
 
@@ -415,9 +420,9 @@ rm -f "$archive"
   "$out/abi10_mtrack_wire_bridge.o" "$out/mm_invalidation.o" \
   "$out/kwfex_abi10_forwarders.o" "$out/slot_manager.o"
 archive_symbols=$("$tc/llvm-nm" --defined-only "$archive")
-for symbol in kwfex_code_describe_page_v1 kwfex_code_write_begin kwfex_code_write_commit; do
-  grep -Eq "[[:space:]][Tt][[:space:]]+$symbol$" <<<"$archive_symbols" || {
-      echo "hybrid archive is missing a strong definition of $symbol" >&2; exit 1;
+for symbol in "${mtrack_v1_symbols[@]}"; do
+  grep -Eq "[[:space:]]T[[:space:]]+$symbol$" <<<"$archive_symbols" || {
+      echo "hybrid archive is missing strong MTrack v1 definition $symbol" >&2; exit 1;
     }
 done
 stack_audit_objects+=("$WAFEX_CPU/dispatch.o" "$WAFEX_CPU/executor.o"
@@ -574,6 +579,17 @@ mv "$kernel32.tmp" "$kernel32"
 }
 cp "$kernel64" "$out/kernel.wasm"
 cp "$kernel32" "$out/kernel32.wasm"
+final_kernel_symbols=$("$tc/llvm-nm" --defined-only "$out/kernel.wasm")
+final_kernel_undefined=$("$tc/llvm-nm" --undefined-only "$out/kernel.wasm")
+for symbol in "${mtrack_v1_symbols[@]}"; do
+  grep -Eq "[[:space:]]T[[:space:]]+$symbol$" <<<"$final_kernel_symbols" || {
+    echo "final hybrid kernel lacks strong MTrack v1 symbol $symbol" >&2; exit 1;
+  }
+  if grep -Eq "[[:space:]][wW][[:space:]]+$symbol$" <<<"$final_kernel_undefined"; then
+    echo "final hybrid kernel retains weak-undefined MTrack v1 symbol $symbol" >&2; exit 1;
+  fi
+done
+echo "MTRACK_V1_FINAL_SYMBOLS_PASS count=3"
 map="$out/track-b.link.map"
 if ! grep -E 'abi10_cpu_backend\.o.*kw_x64_run|kw_x64_run.*abi10_cpu_backend\.o' "$map" >/dev/null; then
   echo "link map does not attribute kw_x64_run to abi10_cpu_backend.o" >&2
@@ -603,9 +619,9 @@ if ! grep -q 'WafexFlushExternalMemoryTlb' "$map" ||
   echo "link map does not prove WafexFlushExternalMemoryTlb came from memory.o" >&2
   exit 1
 fi
-for symbol in kwfex_code_describe_page_v1 kwfex_code_write_begin kwfex_code_write_commit; do
+for symbol in "${mtrack_v1_symbols[@]}"; do
   if ! grep -q "$symbol" "$map" || ! grep -q 'abi10_mtrack_wire_bridge.o' "$map"; then
-    echo "kernel link map does not prove the strong C2 MTrack bridge symbol $symbol" >&2
+    echo "kernel link map does not attribute strong C2 MTrack v1 symbol $symbol" >&2
     exit 1
   fi
 done
@@ -666,6 +682,8 @@ fi
   echo "adapter_direct_chaining_boolean mode3=1 otherwise=0"
   echo "mode0_cache runtime host import (default 0); one kernel.wasm for OFF/ON"
   echo "codecache_o_sha256 $codecache_sha"
+  echo "c1_mtrack_wire_sha fdfe5489cf7e37a988ef454932d72e7cb7f0c92e"
+  echo "mtrack_v1_symbols_strong_and_bound 3"
   echo "physical_invalidator_provenance codecache.o:WafexExtCacheInvalidatePhysRange"
   echo "external_tlb_flush_provenance memory.o:WafexFlushExternalMemoryTlb"
   echo "kernel_cpu_count 1 (Wafex SnapshotDispatch single-vCPU contract)"

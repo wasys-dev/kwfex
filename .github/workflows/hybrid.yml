@@ -20,6 +20,12 @@ on:
       - .github/workflows/hybrid.yml
       - scripts/hybrid/**
       - backends/wafex/build-track-b-kernel.sh
+      - backends/wafex/wasm/**
+      - test/wafex/test-abi10-mtrack.c
+      - test/wafex/test-abi10-mm-scope.c
+      - test/wafex/test-externalmm-mtrack.c
+      - test/wafex/test-hard-flush-diag.c
+      - test/wafex/test-mtrack-joint-headers.c
 permissions:
   contents: read
   actions: read
@@ -86,11 +92,35 @@ jobs:
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding \
             -fno-builtin -nostdlib -Wall -Wextra -Werror -Wno-override-module \
             -fsyntax-only \
-            -I test/fixtures/wafex-81f43d0c/include \
             -I "$WAFEX_CPU" -I "$UNKERNEL/include" \
             -I backends/wafex/wasm -I include \
             test/wafex/test-mtrack-joint-headers.c \
             backends/wafex/wasm/abi10_mtrack_wire_bridge.c
+      - name: Run invalidation and MTrack host suites
+        run: |
+          set -euo pipefail
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -DKWFEX_HARD_FLUSH_DIAG=1 -DKWFEX_SIGNAL14_TARGETED=1 -DKWFEX_EXEC_TRACE_DIAG=1 \
+            -Ibackends/wafex/wasm -Iinclude test/wafex/test-hard-flush-diag.c \
+            backends/wafex/wasm/mm_invalidation.c -o "$RUNNER_TEMP/hard-flush-test"
+          "$RUNNER_TEMP/hard-flush-test"
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-attributes -DKWFEX_HARD_FLUSH_DIAG=1 -DKWFEX_SIGNAL14_TARGETED=1 \
+            -Ibackends/wafex/wasm -Iinclude test/wafex/test-abi10-mm-scope.c \
+            backends/wafex/wasm/mm_invalidation.c backends/wafex/wasm/abi10_mm_glue.c \
+            -o "$RUNNER_TEMP/abi10-mm-scope-test"
+          "$RUNNER_TEMP/abi10-mm-scope-test"
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror \
+            -Ibackends/wafex/wasm -Iinclude test/wafex/test-externalmm-mtrack.c \
+            backends/wafex/wasm/mm_invalidation.c \
+            -o "$RUNNER_TEMP/externalmm-mtrack-test"
+          "$RUNNER_TEMP/externalmm-mtrack-test"
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-attributes \
+            -I"$WAFEX_CPU" -Ibackends/wafex/wasm -Iinclude \
+            test/wafex/test-abi10-mtrack.c \
+            backends/wafex/wasm/mm_invalidation.c \
+            backends/wafex/wasm/abi10_mm_glue.c \
+            backends/wafex/wasm/abi10_mtrack_wire_bridge.c \
+            -o "$RUNNER_TEMP/abi10-mtrack-test"
+          "$RUNNER_TEMP/abi10-mtrack-test"
       - uses: actions/cache/restore@v4
         id: linker
         with:
@@ -109,31 +139,6 @@ jobs:
           key: ${{ steps.linker.outputs.cache-primary-key }}
       - name: Apply and check the Linux patch series
         run: bash scripts/hybrid/prepare-linux.sh
-      - name: Check hard flush counter accounting
-        if: env.KWFEX_HARD_FLUSH_DIAG == '1'
-        run: |
-          set -euo pipefail
-          cc -std=gnu11 -O1 -Wall -Wextra -Werror -DKWFEX_HARD_FLUSH_DIAG=1 -DKWFEX_SIGNAL14_TARGETED=1 -DKWFEX_EXEC_TRACE_DIAG=1 \
-            -Ibackends/wafex/wasm -Iinclude test/wafex/test-hard-flush-diag.c \
-            backends/wafex/wasm/mm_invalidation.c -o "$RUNNER_TEMP/hard-flush-test"
-          "$RUNNER_TEMP/hard-flush-test"
-          cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-attributes -DKWFEX_HARD_FLUSH_DIAG=1 -DKWFEX_SIGNAL14_TARGETED=1 \
-            -Ibackends/wafex/wasm -Iinclude test/wafex/test-abi10-mm-scope.c \
-            backends/wafex/wasm/mm_invalidation.c backends/wafex/wasm/abi10_mm_glue.c \
-            -o "$RUNNER_TEMP/abi10-mm-scope-test"
-          "$RUNNER_TEMP/abi10-mm-scope-test"
-          cc -std=gnu11 -O1 -Wall -Wextra -Werror \
-            -Ibackends/wafex/wasm -Iinclude test/wafex/test-externalmm-mtrack.c \
-            backends/wafex/wasm/mm_invalidation.c \
-            -o "$RUNNER_TEMP/externalmm-mtrack-test"
-          "$RUNNER_TEMP/externalmm-mtrack-test"
-          cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-attributes \
-            -Itest/fixtures/wafex-81f43d0c/include \
-            -Ibackends/wafex/wasm -Iinclude test/wafex/test-abi10-mtrack.c \
-            backends/wafex/wasm/mm_invalidation.c backends/wafex/wasm/abi10_mm_glue.c \
-            backends/wafex/wasm/abi10_mtrack_wire_bridge.c \
-            -o "$RUNNER_TEMP/abi10-mtrack-test"
-          "$RUNNER_TEMP/abi10-mtrack-test"
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
       - uses: actions/upload-artifact@v4
