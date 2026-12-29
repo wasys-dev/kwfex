@@ -34,8 +34,8 @@ jobs:
         run: |
           set -euo pipefail
           MODE="abba"
-          ART_A="18169813071"
-          ART_B="18186133583"
+          ART_A="18185855956"
+          ART_B="18189760718"
           BASE="$RUNNER_TEMP/z3-w503"
           mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/wa"
           gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$BASE/k17.zip"
