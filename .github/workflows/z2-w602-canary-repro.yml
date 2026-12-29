@@ -61,14 +61,16 @@ jobs:
           K64="$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)"
           K32="$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)"
           set +e
-          OUT="$OUT/r64" UNKERNEL="$PWD/upstream" WAFEX_CPU="$OUT/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$OUT/guest/init.cpio" WORKLOAD="w64_mi15" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$K64" KERNEL32_WASM="$K32" MEM32_TABLE32=0 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS=15 Z2_DUMP_DIR="$OUT/d64" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$OUT/r64.out" 2> "$OUT/r64.err"
+          BASE="$OUT"
+          OUT="$BASE/r64" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$BASE/guest/init.cpio" WORKLOAD="w64_mi15" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$K64" KERNEL32_WASM="$K32" MEM32_TABLE32=0 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS=15 Z2_DUMP_DIR="$BASE/d64" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$BASE/r64.out" 2> "$BASE/r64.err"
           echo "W64_RC=$?"
           set -e
           grep -E 'Z2_TRAP_STACK|wasm://|RuntimeError|Z2_BLK' "$OUT/r64.err" | head -n 30 || true
+          cat "$BASE/r64.err" | tail -n 25 || true
           echo "=== OBJDUMP ALL D64 AROUND 0x231 ==="
           for f in "$OUT/d64/"*.wasm; do
             echo "--- $f ---"
-            wasm-objdump -d --enable-all "$f" 2>&1 | grep -n -C 8 -E '0002[2-5][0-9a-f]:|000002[2-5]' | head -n 40 || true
+            wasm-objdump -d --enable-all "$f" 2>&1 | grep -n -C 12 -E '0002[2-4][0-9a-f]:|000002[2-4]' | head -n 60 || true
           done
           echo "=== FULL WAT blk-282-0x402cf0 (lines 1..280) ==="
           F64="$(ls "$OUT/d64/"*0x402cf0*.wasm | head -n 1)"
