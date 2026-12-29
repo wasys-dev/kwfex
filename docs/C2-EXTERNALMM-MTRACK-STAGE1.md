@@ -192,17 +192,18 @@ The ABI10 internal enum uses `KWFEX_ABI10_GUARD_*`. The public bridge includes
 the pinned C1 header and translates to `WafexExternalMMGuardResultV1` with an
 explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. Typed
 non-NULL function-pointer bindings replace the old null-frame link anchor.
-The first fdfe5489 joint link exposed a table-index-width mismatch in
-Binaryen's input validation (`call_indirect` used an i64 index against a
-table32 type). Binaryen 133's pinned lowering test enables memory64, reference
-types, bulk memory, threads, and SIMD for either memory64 or table64 lowering.
-The joint build now uses that feature set before those passes and validates
-strong symbols in the linked Wasm64 kernel and the lowered 32-bit kernel
-image. The CPU adapter contract remains exactly twelve `kw_x64_*` entries,
-and Linux hook capability bits remain behind the build's verified-hook macro.
-The three bridge symbols are also explicit `--export-if-defined` linker roots,
-preventing section GC from dropping the definitions required by Wafex's weak
-call sites.
+The fdfe5489 joint link initially exposed a table-index-width mismatch in
+Binaryen validation (`call_indirect` i64 index against a table32 type). The
+pin's LLD driver selects its 64-bit target with `-m wasm64`; the final hybrid
+wrapper now passes `-mwasm64` to request the matching Wasm64 table type before
+lowering. The Binaryen 133 invocation enables memory64,
+reference types, bulk memory, threads, and SIMD as in its pinned lowering
+test. Actions validates strong symbols in the linked Wasm64 kernel and the
+lowered 32-bit image. The CPU adapter contract remains exactly twelve
+`kw_x64_*` entries, and Linux hook capability bits remain behind the build's
+verified-hook macro. The three bridge symbols are explicit
+`--export-if-defined` linker roots, preventing section GC from dropping the
+definitions required by Wafex's weak call sites.
 
 ## Verification
 
