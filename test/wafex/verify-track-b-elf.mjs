@@ -280,6 +280,10 @@ Kernel.prototype.imports = function () {
     mode0_enabled: () => Number(WAFEX_MODE0_CACHE),
     multiblock_enabled: () => dispatcherMode,
     take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,
+    // v1.9.40+ 2-page branch-trace hooks are imported by the kernel but only
+    // called when branchPage is enabled; this harness keeps branchPage OFF.
+    get_requested_branch_page: () => 0n,
+    compile_snapshot_2page: () => 0,
     compile_snapshot: (pc, ptr, length, countPtr, output, capacity, maxInstructions) => {
       const guestBytes = Buffer.from(new Uint8Array(memory.buffer, Number(ptr), Number(length)));
       const requestedLimit = Math.min(configuredMaxInstructions, Number(maxInstructions));
