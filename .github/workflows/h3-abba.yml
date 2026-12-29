@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: MIT
+name: H3 W540-W543 Same-Runner ABBA
+on:
+  push:
+    branches: [codex/h3-w540-w543-abba]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 81da182fb05da2259df2f1fc886f75b24cbddd40
+          persist-credentials: false
+          path: upstream
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.9.0'
+      - name: Download W540-W543 artifacts and run same-runner interleaved ABBA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UNKERNEL: ${{ github.workspace }}/upstream
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio jq unzip
+          guest="$RUNNER_TEMP/ab-guest"
+          mkdir -p "$guest/initrd-py" "$RUNNER_TEMP/arts"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-py-init.c -o "$guest/init-py"
+          py_cid=$(docker create python:3.12-alpine)
+          docker export "$py_cid" | tar -C "$guest/initrd-py" -xf - \
+            --exclude='usr/local/lib/python3.12/test' \
+            --exclude='usr/local/lib/python3.12/ensurepip' \
+            --exclude='usr/local/lib/python3.12/idlelib' \
+            --exclude='usr/local/lib/python3.12/tkinter' \
+            --exclude='usr/local/lib/python3.12/lib2to3' \
+            --exclude='usr/local/lib/python3.12/turtledemo' \
+            --exclude='usr/local/lib/python3.12/pydoc_data' \
+            --exclude='usr/local/lib/python3.12/distutils' \
+            --exclude='usr/local/lib/python3.12/config-*' \
+            --exclude='usr/lib/python3.12/test' \
+            --exclude='usr/local/include' \
+            --exclude='usr/include' \
+            --exclude='usr/share' \
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='*.a' \
+            bin lib usr/bin usr/lib usr/local etc
+          docker rm -f "$py_cid" >/dev/null
+          install -m 0755 "$guest/init-py" "$guest/initrd-py/init"
+          mkdir -p "$guest/initrd-py/dev" "$guest/initrd-py/proc" "$guest/initrd-py/sys" "$guest/initrd-py/tmp"
+          printf '333328333350000\nCMD_EXIT py_r1 code=0\n333328333350000\nCMD_EXIT py_r2 code=0\n' > "$guest/native-expected-py.txt"
+          (cd "$guest/initrd-py" && find . -print0 | LC_ALL=C sort -z \
+            | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs-py312.cpio")
+
+          for spec in "W540:18178006533" "W541:18179446579" "W542:18178724657" "W543:18182917341"; do
+            IFS=: read -r W ID <<< "$spec"
+            gh api "repos/wasys-dev/kwfex/actions/artifacts/${ID}/zip" > "$RUNNER_TEMP/arts/${W}.zip"
+            mkdir -p "$RUNNER_TEMP/arts/${W}"
+            unzip -q "$RUNNER_TEMP/arts/${W}.zip" -d "$RUNNER_TEMP/arts/${W}"
+            rm -f "$RUNNER_TEMP/arts/${W}.zip"
+          done
+          unset GH_TOKEN
+
+          run_one() {
+            local W="$1" rep="$2" T="$3" ch="$4" cir="$5"
+            local out="$RUNNER_TEMP/out/${W}_r${rep}_t${T}_ch${ch}_c${cir}"
+            mkdir -p "$out"
+            local k="$RUNNER_TEMP/arts/${W}/result/kernel32.wasm"
+            local wc="$RUNNER_TEMP/arts/${W}/wafex-ci-external"
+            OUT="$out" UNKERNEL="$UNKERNEL" WAFEX_CPU="$wc" \
+              SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
+              KERNEL_WASM="$k" KERNEL32_WASM="$k" MEM32_TABLE32=1 \
+              INITRD="$guest/track-b-initramfs-py312.cpio" \
+              EXPECTED_OUT="$guest/native-expected-py.txt" \
+              REQUIRED_MARKERS="TRACK_B_PY_INIT_BEGIN,TRACK_B_PY_PASS" \
+              MEMORY_MIB=512 EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 \
+              WAFEX_DISPATCH_MODE=3 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=1 \
+              WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" \
+              WAFEX_CIR_ANTI_CHURN=0 WAFEX_CIR_CHAIN="$ch" WAFEX_CIR_PREVAL="$cir" \
+              WAFEX_CIR_COLD_SINGLE_BLOCK=3 WAFEX_CIR_PROMOTE_THRESHOLD="$T" \
+              OUTPUT_BEGIN=$'TRACK_B_GUEST_OUTPUT_BEGIN\n' OUTPUT_END=$'TRACK_B_GUEST_OUTPUT_END\n' \
+              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$out/stdout.json" 2> "$out/stderr.log"
+            python3 - "$out/track-b-run.json" "$W" "$rep" "$T" "$ch" "$cir" <<'PY'
+          import json, sys
+          p, w, rep, T, ch, cir = sys.argv[1:]
+          d = json.load(open(p))
+          s = d['preraCir']['stats'] if d.get('preraCir') else {}
+          print(f"[ABBA] {w} r={rep} T={T} ch={ch} cir={cir} wall_ms={d['wallMs']} hit={s.get('blocks_executed',0)} chain={s.get('chain_hits',0)} hint={s.get('chain_hint_hits',0)} slots_bal={d['slots']['active']==0 and d['slots']['installed']==d['slots']['released']}")
+          PY
+          }
+
+          # Same-runner baseline + interleaved mirror order W540..W543..W540
+          run_one W540 0 16   0 0
+          for rep_spec in "W540:1" "W541:1" "W542:1" "W543:1" "W543:2" "W542:2" "W541:2" "W540:2"; do
+            IFS=: read -r W R <<< "$rep_spec"
+            run_one "$W" "$R" 1024 3 1
+          done
+          for rep_spec in "W540:1" "W541:1" "W542:1" "W543:1" "W543:2" "W542:2" "W541:2" "W540:2"; do
+            IFS=: read -r W R <<< "$rep_spec"
+            run_one "$W" "$R" 2048 3 1
+          done
+          for rep_spec in "W540:1" "W541:1" "W542:1" "W543:1" "W543:2" "W542:2" "W541:2" "W540:2"; do
+            IFS=: read -r W R <<< "$rep_spec"
+            run_one "$W" "$R" 1024 2 1
+          done
