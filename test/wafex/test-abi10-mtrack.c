@@ -712,7 +712,7 @@ static void test_begin_reports_target_proof_rejection_closed(void) {
         1u, KWFEX_MTRACK_ACCESS_SCALAR, &token) == KWFEX_ABI10_GUARD_REJECT);
     assert(token == 0ULL);
     assert(tracker->mtrack_last_tracker_begin_reject_reason ==
-           KWFEX_MTRACK_TRACKER_REJECT_TARGET_PROOF);
+           KWFEX_MTRACK_TRACKER_REJECT_PROOF_SYSCALL_PENDING);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
     tracker->syscall_pending = 0u;

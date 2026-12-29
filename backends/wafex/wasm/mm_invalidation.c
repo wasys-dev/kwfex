@@ -330,20 +330,48 @@ int kwfex_mm_mtrack_kwshm_export_change(struct kwfex_mm_tracker *t,
     return 1;
 }
 
+static uint32_t kwfex_mtrack_proof_reject_reason(
+    const struct kwfex_mm_tracker *t, uint32_t proof_flags) {
+    if (!t) return KWFEX_MTRACK_TRACKER_REJECT_PROOF_TRACKER;
+    if (!t->mtrack_enabled)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_DISABLED;
+    if (t->mtrack_fail_closed)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_FAIL_CLOSED;
+    if (t->mtrack_ring_lost)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_RING_LOST;
+    if (!t->mtrack_wafex_barrier_ready)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_BARRIER;
+    if (t->mtrack_writer_hooks != KWFEX_MTRACK_WRITER_ALL)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_WRITER_HOOKS;
+    if (t->pgd_multithreaded)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_PGD_MULTI;
+    if (t->pgd_has_unsafe_pending_write)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_UNSAFE_PENDING;
+    if (t->mt_pending_write_overflowed)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_PENDING_OVERFLOW;
+    if (t->exec_pfn_overflowed)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_EXEC_OVERFLOW;
+    if (t->active_write_overflowed)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_ACTIVE_OVERFLOW;
+    if (t->syscall_pending)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_SYSCALL_PENDING;
+    if (t->mtrack_kwshm_exports != 0u)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_KWSHM;
+    if (t->active_write_pfn_count != 0u)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_ACTIVE_WRITER;
+    if (t->mt_pending_write_pfn_count != 0u)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_PENDING_WRITER;
+    if ((proof_flags & ~KWFEX_MTRACK_PROOF_REQUIRED) != 0u ||
+        (proof_flags & KWFEX_MTRACK_PROOF_REQUIRED) !=
+            KWFEX_MTRACK_PROOF_REQUIRED)
+        return KWFEX_MTRACK_TRACKER_REJECT_PROOF_FLAGS;
+    return KWFEX_MTRACK_TRACKER_REJECT_NONE;
+}
+
 static int kwfex_mtrack_proof_ready(const struct kwfex_mm_tracker *t,
                                     uint32_t proof_flags) {
-    return t && t->mtrack_enabled && !t->mtrack_fail_closed &&
-           !t->mtrack_ring_lost && t->mtrack_wafex_barrier_ready &&
-           t->mtrack_writer_hooks == KWFEX_MTRACK_WRITER_ALL &&
-           !t->pgd_multithreaded && !t->pgd_has_unsafe_pending_write &&
-           !t->mt_pending_write_overflowed && !t->exec_pfn_overflowed &&
-           !t->active_write_overflowed && !t->syscall_pending &&
-           t->mtrack_kwshm_exports == 0u &&
-           t->active_write_pfn_count == 0u &&
-           t->mt_pending_write_pfn_count == 0u &&
-           (proof_flags & ~KWFEX_MTRACK_PROOF_REQUIRED) == 0u &&
-           (proof_flags & KWFEX_MTRACK_PROOF_REQUIRED) ==
-               KWFEX_MTRACK_PROOF_REQUIRED;
+    return kwfex_mtrack_proof_reject_reason(t, proof_flags) ==
+           KWFEX_MTRACK_TRACKER_REJECT_NONE;
 }
 
 int kwfex_mm_mtrack_record_mapping(struct kwfex_mm_tracker *t,
@@ -532,8 +560,12 @@ int kwfex_mm_mtrack_write_begin(struct kwfex_mm_tracker *t,
     else if (store_len > KWFEX_MM_PAGE_SIZE ||
              offset > KWFEX_MM_PAGE_SIZE - store_len)
         target_reject_reason = KWFEX_MTRACK_TRACKER_REJECT_TARGET_SPAN;
-    else if (!kwfex_mtrack_proof_ready(t, target->proof_flags))
-        target_reject_reason = KWFEX_MTRACK_TRACKER_REJECT_TARGET_PROOF;
+    else {
+        const uint32_t proof_reject_reason =
+            kwfex_mtrack_proof_reject_reason(t, target->proof_flags);
+        if (proof_reject_reason != KWFEX_MTRACK_TRACKER_REJECT_NONE)
+            target_reject_reason = proof_reject_reason;
+    }
     if (target_reject_reason != KWFEX_MTRACK_TRACKER_REJECT_NONE) {
         t->mtrack_last_tracker_begin_reject_reason = target_reject_reason;
         ++t->mtrack_reject_count;
