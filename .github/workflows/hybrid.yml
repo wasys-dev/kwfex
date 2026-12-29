@@ -125,10 +125,10 @@ jobs:
           (cd "$guest/initrd-multi" && find . -type f -print0 | LC_ALL=C sort -z \
             | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs-multi.cpio")
           run_arm() {
-            local tag="$1" outdir="$2" cir="$3" initrd="$4" expected="$5" markers="$6"
+            local tag="$1" outdir="$2" cir="$3" initrd="$4" expected="$5" markers="$6" pthr="${7:-4}"
             mkdir -p "$outdir"
             cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$outdir/"
-            echo "=== H3 W529 $tag ==="
+            echo "=== H3 W531 $tag ==="
             OUT="$outdir" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
               SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
               KERNEL_WASM="$RUNNER_TEMP/result/kernel.wasm" \
@@ -137,7 +137,7 @@ jobs:
               EXPECTED_OUT="$expected" \
               REQUIRED_MARKERS="$markers" \
               EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_MULTIBLOCK=0 \
-              WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" WAFEX_CIR_PROMOTE_THRESHOLD=4 \
+              WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" WAFEX_CIR_PROMOTE_THRESHOLD="$pthr" \
               node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json"
             tail -n 1 "$outdir/stdout.json"
           }
@@ -167,6 +167,12 @@ jobs:
           run_arm "4x r4 OFF" "$RUNNER_TEMP/multi-r4-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
           run_arm "4x r5 OFF" "$RUNNER_TEMP/multi-r5-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
           run_arm "4x r5 ON"  "$RUNNER_TEMP/multi-r5-on"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x T8 r1 ON"  "$RUNNER_TEMP/multi-t8-r1"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK" 8
+          run_arm "4x T8 r2 ON"  "$RUNNER_TEMP/multi-t8-r2"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK" 8
+          run_arm "4x T8 r3 ON"  "$RUNNER_TEMP/multi-t8-r3"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK" 8
+          run_arm "4x T16 r1 ON" "$RUNNER_TEMP/multi-t16-r1" 1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK" 16
+          run_arm "4x T16 r2 ON" "$RUNNER_TEMP/multi-t16-r2" 1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK" 16
+          run_arm "4x T16 r3 ON" "$RUNNER_TEMP/multi-t16-r3" 1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK" 16
           python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
           import json, statistics, sys
           root, wafex_cpu = sys.argv[1], sys.argv[2]
@@ -194,7 +200,7 @@ jobs:
               on_ws = [d['wallMs'] for d in ons]
               off_med = statistics.median(off_ws)
               on_med = statistics.median(on_ws)
-              print(f'[PASS] H3 W530 LinuxPreRAAb_{label}:', json.dumps({
+              print(f'[PASS] H3 W531 LinuxPreRAAb_{label}:', json.dumps({
                   'sidecar_cap': cap,
                   'kernel_sha': on['loadedKernelSha256'][:12],
                   'compiler_sha': on['compilerWasmSha256'][:12],
@@ -235,6 +241,12 @@ jobs:
           summarize('4x',
               ['multi-off', 'multi-r2-off', 'multi-r3-off', 'multi-r4-off', 'multi-r5-off'],
               ['multi-on', 'multi-r2-on', 'multi-r3-on', 'multi-r4-on', 'multi-r5-on'])
+          summarize('4x_T8',
+              ['multi-off', 'multi-r2-off', 'multi-r3-off', 'multi-r4-off', 'multi-r5-off'],
+              ['multi-t8-r1', 'multi-t8-r2', 'multi-t8-r3'])
+          summarize('4x_T16',
+              ['multi-off', 'multi-r2-off', 'multi-r3-off', 'multi-r4-off', 'multi-r5-off'],
+              ['multi-t16-r1', 'multi-t16-r2', 'multi-t16-r3'])
           PY
       - uses: actions/upload-artifact@v4
         with:
