@@ -175,12 +175,17 @@ async function runArm(guardOn) {
     };
     const watch = ex.kwfex_abi10_mtrack_watch_pc_v1;
     assert.equal(typeof watch, 'function');
+    const cacheMtrackEnabled = ex.kwfex_abi10_mtrack_cache_enabled_v1;
+    assert.equal(typeof cacheMtrackEnabled, 'function',
+      'missing MTrack v1 cache activation diagnostic');
     if (guardOn) {
       const enable = ex.kwfex_abi10_mtrack_enable_opt_in_v1;
       assert.equal(typeof enable, 'function', 'missing MTrack opt-in export');
       assert.equal(Number(enable(1)), 1,
         'opt-in revalidation failed after startup enabled before first dispatch');
     }
+    assert.equal(Number(cacheMtrackEnabled()), guardOn ? 1 : 0,
+      `${tag} C1 MTrack v1 cache adapter state did not match the arm`);
     const ready = diag();
     assert.equal(ready[0], 5, 'MTrack diagnostics schema mismatch');
     assert.equal(ready[1], guardOn ? 1 : 0,
@@ -277,6 +282,7 @@ async function runArm(guardOn) {
     }
     const row = {
       arm:tag, mode0_persistent_dispatch:backend[11],
+      mtrack_cache_v1_enabled:Number(cacheMtrackEnabled()),
       mtrack_guard_enabled:after[1], mtrack_pages_promoted:after[3],
       mtrack_write_begin_calls:after[4], mtrack_write_commit_calls:after[5],
       mtrack_write_rejects:after[6], mtrack_write_retries:after[7],
@@ -315,7 +321,7 @@ async function runArm(guardOn) {
     console.log(JSON.stringify({stage:'mtrack_guard_arm_workload_pass', ...row}));
 
     stage = guardOn ? 'guard_on_shutdown' : 'guard_off_shutdown';
-    vm.write('poweroff -f; __rc=$?; printf "KWFEX_MTRACK_POWEROFF_RETURNED_%s\\n" "$__rc"\n');
+    vm.write('sync; poweroff -f\n');
     assert.equal((await waitFor(() => exit, 45000)).code, 0,
       `${tag} VM did not power down cleanly`);
     await vm.close();

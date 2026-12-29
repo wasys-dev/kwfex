@@ -230,6 +230,7 @@ uintptr_t kwfex_abi10_signal14_stats(void) {
 static uint32_t initialized;
 static uint32_t mtrack_executor_enabled_verified;
 static uint32_t mtrack_opt_in_requested;
+static uint32_t mtrack_cache_v1_enabled;
 static uint32_t backend_init_failure_stage;
 static uint32_t mode0_enabled;
 static uint32_t multiblock_enabled;
@@ -238,7 +239,32 @@ static struct WafexExtCache wafex_cache;
 static uint64_t physical_invalidator_calls;
 static uint64_t physical_invalidated_blocks;
 static uint32_t phase_first_eviction_owner;
+static uint32_t persistent_ready;
 static struct WafexExternalCodeCacheAdapter wafex_adapter;
+
+static int mode0_describe_block_v1(
+    void *user_data, uint64_t guest_pc, unsigned source_length,
+    WafexExternalMMBlockMetadataV1 *out_metadata);
+static int mode0_mark_code_pages_and_check_gen_v1(
+    void *user_data, uint64_t asid,
+    const WafexExternalMMPageDescV1 *pages, uint32_t page_count);
+
+static int mode0_set_mtrack_cache_v1(uint32_t enabled) {
+    if (!persistent_ready || active_call || enabled > 1u) return 0;
+    if (enabled) {
+        if (!WafexExternalCodeCacheAdapterSetMTrackV1(
+                &wafex_adapter, 1u, mode0_describe_block_v1, 0,
+                mode0_mark_code_pages_and_check_gen_v1, 0))
+            return 0;
+        mtrack_cache_v1_enabled = 1u;
+        return 1;
+    }
+    if (!WafexExternalCodeCacheAdapterSetMTrackV1(
+            &wafex_adapter, 0u, 0, 0, 0, 0))
+        return 0;
+    mtrack_cache_v1_enabled = 0u;
+    return 1;
+}
 
 static int mode0_lookup_block_with_snapshot(
     void *opaque, uint64_t guest_pc, const unsigned char *snapshot,
@@ -297,7 +323,6 @@ static const struct WafexSnapshotDispatchHooks snapshot_hooks = {
 #endif
 };
 #endif
-static uint32_t persistent_ready;
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
 static struct WafexCirSidecar cir_sidecar;
 static uint64_t cir_direct_link_epoch = 1ULL;
@@ -447,9 +472,12 @@ uint32_t kwfex_abi10_mtrack_enable_opt_in_v1(
         // Startup calls this after backend hooks are registered but before
         // state_for() and the first x86 dispatch. Complete per-CPU gates there.
         if (!kwfex_abi10_mtrack_global_opt_in_ready()) return 0u;
+        if (!mode0_set_mtrack_cache_v1(1u)) return 0u;
         if (WafexSetExternalMMMTrackEnabledV1(1u) != 1 ||
-            WafexExternalMMMTrackEnabledV1() != 1u)
+            WafexExternalMMMTrackEnabledV1() != 1u) {
+            (void)mode0_set_mtrack_cache_v1(0u);
             return 0u;
+        }
         mtrack_executor_enabled_verified = 1u;
         mtrack_opt_in_requested = 1u;
         return 1u;
@@ -461,13 +489,25 @@ uint32_t kwfex_abi10_mtrack_enable_opt_in_v1(
     // arm a CPU set whose executor/global barrier ownership is not specified.
     if (cpu_count != 1u || !only_cpu) return 0u;
 
+    if (!mode0_set_mtrack_cache_v1(1u)) return 0u;
     if (WafexSetExternalMMMTrackEnabledV1(1u) != 1 ||
-        WafexExternalMMMTrackEnabledV1() != 1u)
+        WafexExternalMMMTrackEnabledV1() != 1u) {
+        (void)mode0_set_mtrack_cache_v1(0u);
         return 0u;
-    if (!kwfex_abi10_mtrack_activate_opt_in(only_cpu, 1u, 1u))
+    }
+    if (!kwfex_abi10_mtrack_activate_opt_in(only_cpu, 1u, 1u)) {
+        (void)WafexSetExternalMMMTrackEnabledV1(0u);
+        (void)mode0_set_mtrack_cache_v1(0u);
+        mtrack_executor_enabled_verified = 0u;
         return 0u;
+    }
     mtrack_executor_enabled_verified = 1u;
     return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_mtrack_cache_enabled_v1")))
+uint32_t kwfex_abi10_mtrack_cache_enabled_v1(void) {
+    return mtrack_cache_v1_enabled;
 }
 
 __attribute__((export_name("kwfex_abi10_mtrack_watch_pc_v1")))
@@ -1233,6 +1273,21 @@ static struct WafexPage resolve_page(void *opaque, uint64_t va,
                 }
             }
         }
+        if (call->tracker->mtrack_enabled &&
+            (!call->tracker->mtrack_wafex_barrier_ready ||
+             call->tracker->mtrack_writer_hooks != KWFEX_MTRACK_WRITER_ALL ||
+             call->tracker->mtrack_fail_closed ||
+             call->tracker->mtrack_ring_lost ||
+             call->tracker->mtrack_kwshm_exports != 0u ||
+             call->tracker->pgd_multithreaded ||
+             call->tracker->pgd_has_unsafe_pending_write ||
+             call->tracker->active_write_overflowed ||
+             call->tracker->mt_pending_write_overflowed ||
+             call->tracker->exec_pfn_overflowed ||
+             call->tracker->data_cache_flush_pending ||
+             kwfex_mm_is_active_write_pfn(call->tracker, pfn) ||
+             kwfex_mm_is_mt_pending_write_pfn(call->tracker, pfn)))
+            page.writable = 1u;
     } else if (write) {
         if (kwfex_mm_record_write(call->tracker, va_page, pfn)) {
             flush = 1;
@@ -1445,6 +1500,189 @@ static int mode0_describe_block(
         call->state->diag_rebind_describe_reason =
             KWFEX_CACHE_REBIND_REJECT_WRITE_OR_PERM;
 #endif
+    return 1;
+}
+
+static int mode0_mtrack_runtime_ready(const struct abi10_call *call) {
+    if (!call || !call->tracker || !mtrack_executor_enabled_verified ||
+        !call->tracker->mtrack_enabled ||
+        !call->tracker->mtrack_wafex_barrier_ready ||
+        call->tracker->mtrack_writer_hooks != KWFEX_MTRACK_WRITER_ALL ||
+        call->tracker->mtrack_fail_closed || call->tracker->mtrack_ring_lost ||
+        call->tracker->mtrack_kwshm_exports != 0u ||
+        call->tracker->pgd_multithreaded ||
+        call->tracker->pgd_has_unsafe_pending_write ||
+        call->tracker->active_write_overflowed ||
+        call->tracker->mt_pending_write_overflowed ||
+        call->tracker->exec_pfn_overflowed ||
+        call->tracker->data_cache_flush_pending)
+        return 0;
+    return 1;
+}
+
+static int mode0_mtrack_desc_equal(
+    const struct kwfex_mtrack_page_desc_v1 *internal,
+    const WafexExternalMMPageDescV1 *wire) {
+    const uint32_t known = KWFEX_MTRACK_PAGE_CODE_GUARD |
+                           KWFEX_MTRACK_PAGE_WRITE_PENDING;
+    if (!internal || !wire || internal->reserved != 0u || wire->reserved != 0u ||
+        (internal->flags & ~known) != 0u || (wire->flags & ~known) != 0u)
+        return 0;
+    uint32_t flags = WAFEX_MTRACK_PAGE_TRANSIENT;
+    if (internal->flags & KWFEX_MTRACK_PAGE_CODE_GUARD)
+        flags |= WAFEX_MTRACK_PAGE_CODE_GUARD;
+    if (internal->flags & KWFEX_MTRACK_PAGE_WRITE_PENDING)
+        flags |= WAFEX_MTRACK_PAGE_WRITE_PENDING;
+    return internal->asid == wire->asid &&
+           internal->va_page == wire->va_page &&
+           internal->phys_pfn == wire->phys_pfn &&
+           internal->mapping_gen == wire->mapping_gen &&
+           internal->content_gen == wire->content_gen &&
+           flags == wire->flags && internal->reserved == wire->reserved;
+}
+
+static int mode0_describe_block_v1(
+    void *user_data, uint64_t guest_pc, unsigned source_length,
+    WafexExternalMMBlockMetadataV1 *out_metadata) {
+    (void)user_data;
+    struct abi10_call *call = active_call;
+    if (!mode0_mtrack_runtime_ready(call) || !out_metadata ||
+        source_length == 0u ||
+        (uint64_t)(source_length - 1u) > UINT64_MAX - guest_pc)
+        return 0;
+#if defined(WAFEX_PERSISTENT_DISPATCH_HOOKS_BRANCH_PAGE_SIZE)
+    if (call->pending_branch_page2 != 0ULL) return 0;
+#endif
+
+    const struct kwfex_memory_epoch epoch = kwfex_mm_epoch(call->tracker);
+    if (epoch.as_id == 0ULL ||
+        epoch.code_gen == UINT64_MAX ||
+        call->tracker->active_as_id != epoch.as_id)
+        return 0;
+
+    const uint64_t first_page = guest_pc & ~ABI10_PAGE_MASK;
+    const uint64_t last_page =
+        (guest_pc + (uint64_t)source_length - 1ULL) & ~ABI10_PAGE_MASK;
+    const uint32_t page_count = first_page == last_page ? 1u : 2u;
+    *out_metadata = (WafexExternalMMBlockMetadataV1){0};
+    out_metadata->struct_size = sizeof(*out_metadata);
+    out_metadata->abi_version = WAFEX_EXTERNALMM_MTRACK_ABI_V1;
+    out_metadata->page_count = page_count;
+    out_metadata->asid = epoch.as_id;
+    out_metadata->mode = call->state->enabled_isa;
+    out_metadata->global_code_gen = epoch.coarse_code_gen;
+
+    const uint64_t required = PTE_VALID | PTE_USER | PTE_ACCESSED |
+                              PTE_READ | PTE_EXEC;
+    const uint64_t synthetic_generation = epoch.code_gen + 1ULL;
+    for (uint32_t i = 0u; i < page_count; ++i) {
+        const uint64_t va_page = first_page +
+                                 (uint64_t)i * ABI10_PAGE_SIZE;
+        const uint64_t pte = leaf_pte(call->cpu, va_page);
+        if ((pte & required) != required) return 0;
+        const uint64_t pfn = pte_pa(pte) >> 12;
+        if (pfn == 0ULL || pfn == UINT64_MAX) return 0;
+
+        struct kwfex_mtrack_page_desc_v1 tracked = {0};
+        const int described = kwfex_abi10_mtrack_describe(
+            call->cpu, epoch.as_id, va_page, &tracked);
+        WafexExternalMMPageDescV1 *wire = &out_metadata->pages[i];
+        if (described < 0) return 0;
+        if (described == 1) {
+            if (tracked.asid != epoch.as_id || tracked.va_page != va_page ||
+                tracked.phys_pfn != pfn || tracked.reserved != 0u ||
+                (tracked.flags & ~(KWFEX_MTRACK_PAGE_CODE_GUARD |
+                                   KWFEX_MTRACK_PAGE_WRITE_PENDING)) != 0u ||
+                (tracked.flags & KWFEX_MTRACK_PAGE_WRITE_PENDING) != 0u)
+                return 0;
+            if ((tracked.flags & KWFEX_MTRACK_PAGE_CODE_GUARD) != 0u &&
+                !abi10_mtrack_validate_mapping(call->cpu, epoch.as_id,
+                                               va_page, pfn))
+                return 0;
+            wire->asid = tracked.asid;
+            wire->va_page = tracked.va_page;
+            wire->phys_pfn = tracked.phys_pfn;
+            wire->mapping_gen = tracked.mapping_gen;
+            wire->content_gen = tracked.content_gen;
+            wire->flags = WAFEX_MTRACK_PAGE_TRANSIENT;
+            if (tracked.flags & KWFEX_MTRACK_PAGE_CODE_GUARD)
+                wire->flags |= WAFEX_MTRACK_PAGE_CODE_GUARD;
+            wire->reserved = 0u;
+        } else {
+            // Read-only executable pages can be checked with the global
+            // precise event sequence without consuming the small guarded-PFN
+            // table. Any mapping or code-write event changes this generation.
+            wire->asid = epoch.as_id;
+            wire->va_page = va_page;
+            wire->phys_pfn = pfn;
+            wire->mapping_gen = synthetic_generation;
+            wire->content_gen = synthetic_generation;
+            wire->flags = WAFEX_MTRACK_PAGE_TRANSIENT;
+            wire->reserved = 0u;
+        }
+        if ((pte & PTE_WRITE) != 0ULL ||
+            kwfex_mm_is_active_write_pfn(call->tracker, pfn) ||
+            kwfex_mm_is_mt_pending_write_pfn(call->tracker, pfn))
+            out_metadata->effective_writable = 1u;
+    }
+    return 1;
+}
+
+static int mode0_mark_code_pages_and_check_gen_v1(
+    void *user_data, uint64_t asid,
+    const WafexExternalMMPageDescV1 *pages, uint32_t page_count) {
+    (void)user_data;
+    struct abi10_call *call = active_call;
+    if (!mode0_mtrack_runtime_ready(call) || !pages || page_count == 0u ||
+        page_count > WAFEX_MTRACK_MAX_PAGES ||
+        asid != call->tracker->active_as_id)
+        return 0;
+
+    const struct kwfex_memory_epoch epoch = kwfex_mm_epoch(call->tracker);
+    if (epoch.as_id != asid || epoch.code_gen == UINT64_MAX) return 0;
+    const uint64_t required = PTE_VALID | PTE_USER | PTE_ACCESSED |
+                              PTE_READ | PTE_EXEC;
+    for (uint32_t i = 0u; i < page_count; ++i) {
+        const WafexExternalMMPageDescV1 *expected = &pages[i];
+        if (expected->asid != asid || expected->phys_pfn == 0ULL ||
+            expected->phys_pfn == UINT64_MAX || expected->reserved != 0u ||
+            (expected->va_page & ABI10_PAGE_MASK) != 0ULL ||
+            (expected->flags & ~(WAFEX_MTRACK_PAGE_CODE_GUARD |
+                                 WAFEX_MTRACK_PAGE_WRITE_PENDING)) != 0u ||
+            (expected->flags & WAFEX_MTRACK_PAGE_WRITE_PENDING) != 0u)
+            return 0;
+        if (i != 0u && expected->va_page !=
+                pages[0].va_page + (uint64_t)i * ABI10_PAGE_SIZE)
+            return 0;
+
+        const uint64_t pte = leaf_pte(call->cpu, expected->va_page);
+        if ((pte & required) != required ||
+            (pte_pa(pte) >> 12) != expected->phys_pfn ||
+            kwfex_mm_is_active_write_pfn(call->tracker, expected->phys_pfn) ||
+            kwfex_mm_is_mt_pending_write_pfn(call->tracker, expected->phys_pfn))
+            return 0;
+
+        struct kwfex_mtrack_page_desc_v1 current = {0};
+        const int described = kwfex_abi10_mtrack_describe(
+            call->cpu, asid, expected->va_page, &current);
+        if (described < 0) return 0;
+        if ((expected->flags & WAFEX_MTRACK_PAGE_CODE_GUARD) != 0u) {
+            if ((pte & PTE_WRITE) == 0ULL || described != 1 ||
+                !mode0_mtrack_desc_equal(&current, expected) ||
+                !abi10_mtrack_validate_mapping(call->cpu, asid,
+                                               expected->va_page,
+                                               expected->phys_pfn))
+                return 0;
+        } else if (described == 1) {
+            if ((pte & PTE_WRITE) != 0ULL ||
+                !mode0_mtrack_desc_equal(&current, expected))
+                return 0;
+        } else if (described != 0 || (pte & PTE_WRITE) != 0ULL ||
+                   expected->mapping_gen != epoch.code_gen + 1ULL ||
+                   expected->content_gen != epoch.code_gen + 1ULL) {
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -1884,6 +2122,11 @@ static int mode0_prepare_block_2page(
     if (!active_call) return 0;
     uint64_t prev = active_call->pending_branch_page2;
     active_call->pending_branch_page2 = page2_base;
+    // C1's v1 block metadata is intentionally contiguous. Keep an explicit
+    // non-contiguous branch-page compile transient until that wire contract
+    // grows an exact second-page descriptor form.
+    if (mtrack_cache_v1_enabled && page2_base != 0ULL)
+        writable_hint = 1u;
     int ok = WafexExternalCodeCacheAdapterPrepareBlock(
         opaque, guest_pc, source_length, decoded_count, writable_hint);
     active_call->pending_branch_page2 = prev;
