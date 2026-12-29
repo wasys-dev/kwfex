@@ -90,7 +90,7 @@ jobs:
             const mod = await import(pathToFileURL(path.join(pkg, 'snapshot-compiler.mjs')).href);
             const wm = await WebAssembly.compile(fs.readFileSync(path.join(pkg, 'compiler.wasm')));
             const sc = await mod.createSnapshotCompiler(wm, { dispatch: true, memoryProvider: 'external', profile: 'general' });
-            const res = sc.compile(0x402cb4n, Buffer.from(hex, 'hex'), 32, 128, { hoistFastMem: hoist, multiblock: true, inlineTlb, tailChaining: true });
+            const res = sc.compile(0x402cb4n, Buffer.from(hex, 'hex'), 32, 128, { hoistFastMem: hoist, multiblock: true, inlineTlb, tailChaining: false });
             const bm = await WebAssembly.compile(res.block);
             const mem = new WebAssembly.Memory({ initial: 128n, maximum: 128n, address: 'i64' });
             const dv = new DataView(mem.buffer);
@@ -118,6 +118,7 @@ jobs:
             for (const i of WebAssembly.Module.imports(bm)) {
               imp[i.module] ??= {};
               if (i.name === 'memory') imp[i.module][i.name] = mem;
+              else if (i.name === '__indirect_function_table') imp[i.module][i.name] = new WebAssembly.Table({ initial: 1n, element: 'anyfunc', address: 'i64' });
               else imp[i.module][i.name] = () => 0n;
             }
             const inst = await WebAssembly.instantiate(bm, imp);
