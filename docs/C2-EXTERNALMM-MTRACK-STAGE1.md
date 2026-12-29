@@ -269,6 +269,15 @@ for `kernel32.wasm`, and `d68981f9b79a68efb9797479b251b887632336bf72bf1486bcaf62
 for the C1 artifact's `compiler.wasm`. The Linux harness checked all three
 against the paired build manifest.
 
+On `c610ee6a904d6377b5fa8e82de371faab29a806b`, the separate input-only
+preflight `52480018164` (job `162351997565`) completed green and emitted
+`MTRACK_TABLE64_INPUT_PASS` after checking the exact archive digest, member
+checksums, `842ecb33` revision, LLVM 22 link, and WebAssembly validation.
+The Adapter checks run `52480664818` also completed green on this SHA: GCC
+job `162354145744`, Clang job `162354146328`, and PR gate `162354561611`.
+Both compiler jobs reported `49/49` invalidation scenarios and the W154, W161,
+and W162 checks passed.
+
 ## Remaining end-to-end gates
 
 Before enabling MTrack for a guest, Linux must supply and test a complete
