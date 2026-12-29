@@ -1501,7 +1501,11 @@ static int initialize_mode0_cache(void) {
         cir_auth.mem_ops.write = cir_write_user;
         cir_auth.get_coarse_code_gen = abi10_cir_get_coarse_code_gen;
         cir_auth.strict_rebind_allowed = abi10_cir_strict_rebind_allowed;
+        // The host may select the policy before lazy backend initialization.
+        // Init clears the sidecar; retain only the control value across it.
+        const uint32_t victim_enabled = cir_sidecar.victim_policy_enabled;
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
+        if (!WafexCirSidecarSetVictimPolicyEnabled(&cir_sidecar, victim_enabled)) return 0;
         if (cir_range_start < cir_range_end &&
             !WafexCirSidecarSetExecRangeStats(&cir_sidecar, 1u, cir_range_start, cir_range_end))
             return 0;
@@ -2177,6 +2181,19 @@ uintptr_t kwfex_abi10_cir_rebind_stats(void) {
     cir_rebind_diag[0] = cir_sidecar.strict_rebind_enabled;
     cir_rebind_diag[1] = cir_sidecar.stats.strict_rebind_successes;
     return (uintptr_t)cir_rebind_diag;
+}
+
+// Optional replacement policy only; all execution still uses the normal
+// byte, page, epoch, and PFN authorization and promotion paths.
+__attribute__((export_name("kwfex_abi10_cir_victim_set_enabled")))
+uint32_t kwfex_abi10_cir_victim_set_enabled(uint32_t enabled) {
+    if (enabled > 1u || active_call) return 0u;
+    return (uint32_t)WafexCirSidecarSetVictimPolicyEnabled(&cir_sidecar, enabled);
+}
+
+__attribute__((export_name("kwfex_abi10_cir_victim_get_enabled")))
+uint32_t kwfex_abi10_cir_victim_get_enabled(void) {
+    return cir_sidecar.victim_policy_enabled;
 }
 
 __attribute__((export_name("kwfex_abi10_cir_ghost_set_enabled")))

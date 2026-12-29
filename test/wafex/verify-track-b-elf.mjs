@@ -21,6 +21,7 @@ const {OUT, UNKERNEL, WAFEX_CPU, SLOT_HOST, EXPECTED_OUT,
        WAFEX_CIR_READ_ONLY = '0',
        WAFEX_CIR_STRICT_REBIND = '0',
        WAFEX_CIR_ANTI_CHURN = '0',
+       WAFEX_CIR_VICTIM_POLICY = '',
        WAFEX_CIR_COLD_SINGLE_BLOCK = '0',
        WAFEX_CIR_PROMOTE_THRESHOLD = '4',
        MEMORY_MIB = '256',
@@ -46,6 +47,10 @@ const cirEnabled = WAFEX_PRERA_CIR === '1';
 const cirReadOnly = WAFEX_CIR_READ_ONLY === '1';
 const cirStrictRebind = WAFEX_CIR_STRICT_REBIND === '1';
 const cirAntiChurn = WAFEX_CIR_ANTI_CHURN === '1';
+assert(['', '0', '1'].includes(WAFEX_CIR_VICTIM_POLICY), 'invalid WAFEX_CIR_VICTIM_POLICY');
+const cirVictim = WAFEX_CIR_VICTIM_POLICY === '' ? null : Number(WAFEX_CIR_VICTIM_POLICY);
+assert(cirVictim === null || (cirEnabled && MEM32_TABLE32 === '1'),
+  'victim policy requires the memory32 CIR runtime');
 const cirColdSingleBlock = Number(WAFEX_CIR_COLD_SINGLE_BLOCK);
 const cirPromoteThreshold = Number(WAFEX_CIR_PROMOTE_THRESHOLD);
 assert(Number.isSafeInteger(cirPromoteThreshold) && cirPromoteThreshold > 0,
@@ -264,6 +269,7 @@ let memory = null, kernelRef = null, serial = '';
 const trace = [];
 let compileRequests = 0, compilerInvocations = 0, compiledBlocks = 0, compiledBlocksChecked = 0;
 let cirEnabledDone = false, cirRebindDone = false, cirAntiChurnDone = false;
+let cirVictimDone = false, cirVictimActual = null;
 let cirAttempts = 0, cirStaged = 0, cirNeedPage = 0, cirDeclined = 0;
 let cirStageRejected = 0, cirBytesTooLarge = 0, cirJitFallbackAfterDecline = 0;
 const cirDeclineReasons = {};
@@ -316,6 +322,16 @@ Kernel.prototype.imports = function () {
   all.unkernel.kw_host_jit_free = hostRuntime.imports.kw_host_jit_free;
   all.wafex = {
     mode0_enabled: () => {
+      if (cirVictim !== null && !cirVictimDone) {
+        const e = kernelRef.exports;
+        assert.equal(typeof e.kwfex_abi10_cir_victim_set_enabled, 'function', 'missing victim setter');
+        assert.equal(typeof e.kwfex_abi10_cir_victim_get_enabled, 'function', 'missing victim getter');
+        assert.equal(Number(e.kwfex_abi10_cir_victim_get_enabled()), 0, 'victim default must be off');
+        assert.equal(Number(e.kwfex_abi10_cir_victim_set_enabled(cirVictim)), 1, 'victim setter failed');
+        cirVictimActual = Number(e.kwfex_abi10_cir_victim_get_enabled());
+        assert.equal(cirVictimActual, cirVictim, 'victim policy not applied');
+        cirVictimDone = true;
+      }
       if (cirEnabled && cirStrictRebind && !cirRebindDone) {
         cirRebindDone = true;
         assert.equal(typeof kernelRef.exports.kwfex_abi10_cir_rebind_set_enabled, 'function',
@@ -585,6 +601,11 @@ try {
   throw error;
 }
 const exit = await vm.exited;
+if (cirVictim !== null) {
+  assert(cirVictimDone, 'victim policy was never configured');
+  assert.equal(Number(kernelRef.exports.kwfex_abi10_cir_victim_get_enabled()), cirVictim,
+    'victim policy changed during execution');
+}
 const createKernelToVmExitedMs = Math.round(performance.now() - createKernelStarted);
 clearInterval(heartbeat);
 const cirExecStatNames = [
@@ -864,7 +885,7 @@ if (cirEnabled) {
 
 const ociRepeatSummary = ociRepeat ? {
   schema: 'h3-node-repeat-v1',
-  promoteThreshold:cirPromoteThreshold,
+  promoteThreshold:cirPromoteThreshold, victimPolicy:cirVictimActual,
   installed:slots[1], released:slots[2],
   exitCode:exit.code,
   timingBoundary: 'host_write_to_next_shell_prompt',
@@ -955,7 +976,7 @@ const report = {
     enabled: cirEnabled,
     readOnly: cirReadOnly,
     strictRebind: cirStrictRebind,
-    antiChurn: cirAntiChurn,
+    antiChurn: cirAntiChurn, victimPolicy:cirVictimActual,
     coldSingleBlock: cirColdSingleBlock,
     promoteThreshold: cirPromoteThreshold,
     attempts: cirAttempts,

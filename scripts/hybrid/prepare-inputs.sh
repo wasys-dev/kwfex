@@ -5,6 +5,10 @@ set -euo pipefail
 test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
 # The freestanding runtime must use table64 indirect-call selectors.
 test "${KWFEX_CIR_TRIAL:-0}" = 1
+[[ ${KWFEX_H3_VICTIM:-0} == 0 || ${KWFEX_H3_VICTIM:-0} == 1 ]] || { echo "invalid KWFEX_H3_VICTIM" >&2; exit 2; }
+if [[ ${KWFEX_H3_VICTIM:-0} == 1 ]]; then
+  source scripts/hybrid/fetch-h3-victim-inputs.sh
+else
 # Separate trial, both archives from the same tested merge of the compiler branch.
 rev=5618572f9969eb0b16d4d88813d3348a7d99779a
 hash=e2ea5787a5305909a79591759de07fe249e4331f38e96a17317fdcf45ee3d581
@@ -27,6 +31,7 @@ cp "$TOOLCHAIN/trial/cir-compiler.wasm" "$WAFEX_CPU/compiler.wasm"
 echo "9f8508047c6b0118a7cf9f305edb9be5ec3a4a48db29fedf990d52f6c502695e  $WAFEX_CPU/compiler.wasm" | sha256sum -c -
 cp "$WAFEX_CPU/cir-linux/snapshot-compiler.mjs" "$WAFEX_CPU/snapshot-compiler.mjs"
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
+fi
 # These parameters are pinned by the referenced build's staging script and
 # SnapshotDispatch.h. Keep the original artifact intact in snapshot.zip.
 (
