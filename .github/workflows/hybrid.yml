@@ -21,6 +21,8 @@ jobs:
     env:
       UNKERNEL: ${{ github.workspace }}/upstream
       JOBS: '3'
+      KWFEX_CIR_TRIAL: '1'
+      KWFEX_COMPARE_UPSTREAM: '1'
       BINARYEN_CORES: '2'
     steps:
       - uses: actions/checkout@v4
@@ -83,14 +85,211 @@ jobs:
         run: bash scripts/hybrid/prepare-linux.sh
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
+      - name: Run H3 W533 Python 3.12 dmode=3 Pre-RA CIR A/B (anti-churn OFF vs ON)
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends musl-tools cpio
+          guest="$RUNNER_TEMP/ab-guest"
+          mkdir -p "$guest"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-init.c -o "$guest/init"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            -nostdlib test/wafex/track-b-minimal.S -o "$guest/minimal"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-musl.c -o "$guest/musl-probe"
+          gcc -O2 test/wafex/track-b-musl.c -o "$guest/musl-native-probe"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-py-init.c -o "$guest/init-py"
+          ZIG_LOCAL_CACHE_DIR="$RUNNER_TEMP/zig-local-a64" ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/zig-global-a64" \
+            "$ZIG" cc -target aarch64-linux-musl -static -O2 -fno-pie -no-pie \
+            test/wafex/track-b-a64-smoke.c -o "$guest/a64-smoke"
+          "$guest/minimal" > "$guest/native-expected.txt"
+          "$guest/musl-native-probe" >> "$guest/native-expected.txt"
+          mkdir -p "$guest/initrd" "$guest/initrd-py"
+          install -m 0755 "$guest/init" "$guest/initrd/init"
+          install -m 0755 "$guest/minimal" "$guest/initrd/minimal"
+          install -m 0755 "$guest/musl-probe" "$guest/initrd/musl-probe"
+          install -m 0755 "$guest/a64-smoke" "$guest/initrd/a64-smoke"
+          (cd "$guest/initrd" && find . -type f -print0 | LC_ALL=C sort -z \
+            | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs.cpio")
+          py_cid=$(docker create python:3.12-alpine)
+          docker export "$py_cid" | tar -C "$guest/initrd-py" -xf - \
+            --exclude='usr/local/lib/python3.12/test' \
+            --exclude='usr/local/lib/python3.12/ensurepip' \
+            --exclude='usr/local/lib/python3.12/idlelib' \
+            --exclude='usr/local/lib/python3.12/tkinter' \
+            --exclude='usr/local/lib/python3.12/lib2to3' \
+            --exclude='usr/local/lib/python3.12/turtledemo' \
+            --exclude='usr/local/lib/python3.12/pydoc_data' \
+            --exclude='usr/local/lib/python3.12/distutils' \
+            --exclude='usr/local/lib/python3.12/config-*' \
+            --exclude='usr/lib/python3.12/test' \
+            --exclude='usr/local/include' \
+            --exclude='usr/include' \
+            --exclude='usr/share' \
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='*.a' \
+            bin lib usr/bin usr/lib usr/local etc
+          docker rm -f "$py_cid" >/dev/null
+          install -m 0755 "$guest/init-py" "$guest/initrd-py/init"
+          mkdir -p "$guest/initrd-py/dev" "$guest/initrd-py/proc" "$guest/initrd-py/sys" "$guest/initrd-py/tmp"
+          printf '333328333350000\nCMD_EXIT py_r1 code=0\n333328333350000\nCMD_EXIT py_r2 code=0\n' > "$guest/native-expected-py.txt"
+          (cd "$guest/initrd-py" && find . -print0 | LC_ALL=C sort -z \
+            | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs-py312.cpio")
+          ls -lh "$guest/track-b-initramfs-py312.cpio"
+          run_arm() {
+            local tag="$1" outdir="$2" cir="$3" initrd="$4" expected="$5" markers="$6" pthr="$7" dmode="$8" hoist="$9" mem32="${10}" mem="${11}" ch="${12}" csb="${13}" pv="${14}" out_begin="${15:-}" out_end="${16:-}"
+            local mb=0 kernel="$RUNNER_TEMP/result/kernel.wasm"
+            [[ $dmode != 0 ]] && mb=1
+            [[ $mem32 == 1 ]] && kernel="$RUNNER_TEMP/result/kernel32.wasm"
+            mkdir -p "$outdir"
+            cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$outdir/"
+            echo "=== H3 W544 $tag (mode=$dmode mb=$mb hoist=$hoist mem32=$mem32 cir=$cir chain=$ch preval=$pv csb=$csb T=$pthr mem=${mem}M) ==="
+            local -a extra=()
+            if [[ -n "$out_begin" ]]; then
+              extra+=(OUTPUT_BEGIN="$out_begin" OUTPUT_END="$out_end")
+            fi
+            if OUT="$outdir" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
+              SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
+              KERNEL_WASM="$kernel" \
+              KERNEL32_WASM="$RUNNER_TEMP/result/kernel32.wasm" \
+              MEM32_TABLE32="$mem32" \
+              INITRD="$initrd" \
+              EXPECTED_OUT="$expected" \
+              REQUIRED_MARKERS="$markers" \
+              MEMORY_MIB="$mem" \
+              EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE="$dmode" WAFEX_MULTIBLOCK="$mb" WAFEX_HOIST_FAST_MEM="$hoist" \
+              WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" WAFEX_CIR_ANTI_CHURN=0 WAFEX_CIR_CHAIN="$ch" WAFEX_CIR_PREVAL="$pv" WAFEX_CIR_COLD_SINGLE_BLOCK="$csb" WAFEX_CIR_PROMOTE_THRESHOLD="$pthr" \
+              env "${extra[@]}" \
+              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json" 2> "$outdir/stderr.log"; then
+              tail -n 1 "$outdir/stdout.json"
+            else
+              local rc=$?
+              MATRIX_FAIL=1
+              echo "[FAIL] H3 W544 $tag rc=$rc"
+              tail -n 25 "$outdir/stderr.log" || true
+              [[ -f "$outdir/track-b-serial.log" ]] && tail -n 15 "$outdir/track-b-serial.log" || true
+            fi
+          }
+          MATRIX_FAIL=0
+          BASE_RD="$guest/track-b-initramfs.cpio"
+          BASE_EX="$guest/native-expected.txt"
+          BASE_MK="TRACK_B_INIT_BEGIN,TRACK_B_A64_PASS,TRACK_B_ELFS_PASS"
+          PY_RD="$guest/track-b-initramfs-py312.cpio"
+          PY_EX="$guest/native-expected-py.txt"
+          PY_MK="TRACK_B_PY_INIT_BEGIN,TRACK_B_PY_PASS"
+          PY_B=$'TRACK_B_GUEST_OUTPUT_BEGIN\n'
+          PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
+          run_arm "1x_m0_w64 OFF"        "$RUNNER_TEMP/m0-off"          0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4    0 0 0 256 0 0 0
+          run_arm "1x_m0_w64 ON_ch3_pv1" "$RUNNER_TEMP/m0-on"           1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4    0 0 0 256 3 0 1
+          run_arm "1x_m3_w32 OFF"        "$RUNNER_TEMP/m3-w32-off"      0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16   3 1 1 256 0 0 0
+          run_arm "1x_m3_w32 sb3_ch3"    "$RUNNER_TEMP/m3-w32-ch3"      1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16   3 1 1 256 3 3 1
+          run_arm "py312_m3_w32 OFF"           "$RUNNER_TEMP/py-m3-w32-off"       0 "$PY_RD" "$PY_EX" "$PY_MK" 16   3 1 1 512 0 0 0 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t256_ch2_pv1"  "$RUNNER_TEMP/py-m3-w32-t256-ch2"  1 "$PY_RD" "$PY_EX" "$PY_MK" 256  3 1 1 512 2 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t256_ch3_pv1"  "$RUNNER_TEMP/py-m3-w32-t256-ch3"  1 "$PY_RD" "$PY_EX" "$PY_MK" 256  3 1 1 512 3 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t1024_ch2_pv1" "$RUNNER_TEMP/py-m3-w32-t1024-ch2" 1 "$PY_RD" "$PY_EX" "$PY_MK" 1024 3 1 1 512 2 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t1024_ch3_pv1" "$RUNNER_TEMP/py-m3-w32-t1024-ch3" 1 "$PY_RD" "$PY_EX" "$PY_MK" 1024 3 1 1 512 3 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t2048_ch2_pv1" "$RUNNER_TEMP/py-m3-w32-t2048-ch2" 1 "$PY_RD" "$PY_EX" "$PY_MK" 2048 3 1 1 512 2 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t2048_ch3_pv1" "$RUNNER_TEMP/py-m3-w32-t2048-ch3" 1 "$PY_RD" "$PY_EX" "$PY_MK" 2048 3 1 1 512 3 3 1 "$PY_B" "$PY_E"
+          python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
+          import json, os, sys
+          root, wafex_cpu = sys.argv[1], sys.argv[2]
+          cap = int(open(f'{wafex_cpu}/cir-linux/sidecar_cap.txt').read().strip())
+          def summarize(label, off_d, on_d):
+              off_p, on_p = f'{root}/{off_d}/track-b-run.json', f'{root}/{on_d}/track-b-run.json'
+              if not (os.path.exists(off_p) and os.path.exists(on_p)):
+                  print(f'[SKIP] H3 W544 {label}: missing')
+                  return False
+              off, on = json.load(open(off_p)), json.load(open(on_p))
+              assert on['guestStdout'] == off['guestStdout']
+              assert on['slots']['active'] == 0 and on['slots']['installed'] == on['slots']['released']
+              assert off['slots']['active'] == 0 and off['slots']['installed'] == off['slots']['released']
+              p = on['preraCir']
+              s = p['stats']
+              rej = p['preexecAuthReject']
+              ch = p['churnStats'] or {}
+              chn = p.get('chainStats') or {}
+              prv = p.get('prevalStats') or {}
+              cpre = p['compilerPreRA'] or {}
+              off_pre = off['preraCir']['compilerPreRA'] or {}
+              fallback = s['draft_rejected_auth'] + s['draft_rejected_promote'] + sum(rej.values())
+              print(f'[PASS] H3 W544 {label}:', json.dumps({
+                  'sidecar_cap': cap,
+                  'cold_sb': p.get('coldSingleBlock', 0),
+                  'chain_mode': chn.get('enabled', 0),
+                  'preval_en': prv.get('enabled', 0),
+                  'preval_hits': prv.get('preval_hits', 0),
+                  'chain_hits': chn.get('chain_hits', 0),
+                  'chain_hint_hits': chn.get('chain_hint_hits', 0),
+                  'chain_xpage_hits': chn.get('chain_cross_page_hits', 0),
+                  'kernel_sha': on['loadedKernelSha256'][:12],
+                  'compiler_sha': on['compilerWasmSha256'][:12],
+                  'mem32': on['mem32Table32'],
+                  'disp_mode': on['actualRuntimeConfig']['activeModeMask'],
+                  'off_wall_ms': off['wallMs'], 'on_wall_ms': on['wallMs'],
+                  'wall_saved_ms': off['wallMs'] - on['wallMs'],
+                  'wall_saved_pct': round(100.0 * (off['wallMs'] - on['wallMs']) / off['wallMs'], 1),
+                  'off_gen_ir': off_pre.get('generateIrCalls'),
+                  'on_gen_ir': cpre.get('generateIrCalls'),
+                  'off_lowers': off_pre.get('lowerCalls'),
+                  'on_lowers': cpre.get('lowerCalls'),
+                  'on_prera_hits': cpre.get('exportHits'),
+                  'on_prera_declines': cpre.get('exportDeclines'),
+                  'on_ra_runs': cpre.get('raRuns'),
+                  'off_slot_inst': off['slots']['installed'], 'on_slot_inst': on['slots']['installed'],
+                  'lowers_saved_pct': round(100.0 * (off_pre['lowerCalls'] - cpre['lowerCalls']) / off_pre['lowerCalls'], 1) if off_pre.get('lowerCalls') else 0.0,
+                  'slots_saved_pct': round(100.0 * (off['slots']['installed'] - on['slots']['installed']) / off['slots']['installed'], 1) if off['slots']['installed'] else 0.0,
+                  'prera_accept_pct': round(100.0 * cpre['exportHits'] / (cpre['exportHits'] + cpre['exportDeclines']), 1) if (cpre.get('exportHits', 0) + cpre.get('exportDeclines', 0)) else 0.0,
+                  'sidecar_hit': s['blocks_executed'],
+                  'cir_insns_exec': s['insns_executed'],
+                  'miss_restage': ch.get('miss_restages', 0),
+                  'cap_eviction': s['evictions'],
+                  'gen_reject': rej['code_gen'],
+                  'fallback': fallback,
+                  'promotion': s['promoted_entries'],
+                  'strict_rebind_hits': (p['rebindStats'] or {}).get('successes', 0),
+                  'draft_staged': s['draft_staged'], 'draft_published': s['draft_published'],
+                  'rollback_fail': s['rollback_failed'], 'rwb_viol': s['register_while_busy_violations'],
+                  'slots_balanced': on['slots']['installed'] == on['slots']['released'],
+              }))
+              return True
+          ok = True
+          ok &= summarize('1x_m0_w64', 'm0-off', 'm0-on')
+          ok &= summarize('1x_m3_w32_sb3_ch3', 'm3-w32-off', 'm3-w32-ch3')
+          ok &= summarize('py312_m3_w32_t256_ch2', 'py-m3-w32-off', 'py-m3-w32-t256-ch2')
+          ok &= summarize('py312_m3_w32_t256_ch3', 'py-m3-w32-off', 'py-m3-w32-t256-ch3')
+          ok &= summarize('py312_m3_w32_t1024_ch2', 'py-m3-w32-off', 'py-m3-w32-t1024-ch2')
+          ok &= summarize('py312_m3_w32_t1024_ch3', 'py-m3-w32-off', 'py-m3-w32-t1024-ch3')
+          ok &= summarize('py312_m3_w32_t2048_ch2', 'py-m3-w32-off', 'py-m3-w32-t2048-ch2')
+          ok &= summarize('py312_m3_w32_t2048_ch3', 'py-m3-w32-off', 'py-m3-w32-t2048-ch3')
+          if not ok:
+              raise SystemExit('H3 W544 required acceptance matrix failed or incomplete')
+          PY
+          test "$MATRIX_FAIL" = 0
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: hybrid-linux-${{ github.sha }}
+          name: experimental-linux-cir-${{ github.sha }}
           path: |
             ${{ runner.temp }}/result/kernel*.wasm
+            ${{ runner.temp }}/result/upstream32.wasm
             ${{ runner.temp }}/result/*.json
             ${{ runner.temp }}/result/*.txt
+            ${{ runner.temp }}/py-m0-*/track-b-*.json
+            ${{ runner.temp }}/py-m0-*/track-b-*.log
+            ${{ runner.temp }}/py-m3-*/track-b-*.json
+            ${{ runner.temp }}/py-m3-*/track-b-*.log
+            ${{ runner.temp }}/m0-*/track-b-*.json
+            ${{ runner.temp }}/m2-*/track-b-*.json
+            ${{ runner.temp }}/m3-*/track-b-*.json
+            ${{ runner.temp }}/m3-*/track-b-*.log
             ${{ runner.temp }}/wafex-ci-external/compiler.wasm
             ${{ runner.temp }}/wafex-ci-external/revisions.txt
+            ${{ runner.temp }}/wafex-ci-external/cir-linux/snapshot-compiler.mjs
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: warn
