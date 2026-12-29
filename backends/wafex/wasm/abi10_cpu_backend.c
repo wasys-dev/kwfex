@@ -2559,6 +2559,19 @@ uint32_t kwfex_abi10_cir_can_attempt(uint64_t pc) {
     return 1u;
 }
 
+/* Select heat units before the first CIR execution. Never reinterpret
+ * existing entry or ghost counts under another policy. */
+#ifdef KWFEX_CIR_INSTRUCTION_HEAT
+__attribute__((export_name("kwfex_abi10_cir_instruction_heat")))
+uint32_t kwfex_abi10_cir_instruction_heat(void) {
+    initialize_backend();
+    if (cir_sidecar.enabled || cir_sidecar.stats.blocks_executed ||
+        cir_sidecar.stats.cir4_blocks_executed) return 0u;
+    cir_sidecar.instruction_heat = 1u;
+    return 1u;
+}
+#endif
+
 __attribute__((export_name("kwfex_abi10_cir_set_enabled")))
 uint32_t kwfex_abi10_cir_set_enabled(uint32_t enabled, uint32_t promote_threshold) {
     initialize_backend();

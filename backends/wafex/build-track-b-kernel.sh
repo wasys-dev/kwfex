@@ -292,6 +292,9 @@ if [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]; then
   if grep -q 'WafexCirSidecarSetPrevalEnabled' "$WAFEX_CPU/cir-linux/Dispatcher/WafexCirSidecar.h"; then
     common+=(-DKWFEX_CIR_HAS_PREVAL=1)
   fi
+  if grep -q 'uint32_t instruction_heat;' "$WAFEX_CPU/cir-linux/Dispatcher/WafexCirSidecar.h"; then
+    common+=(-DKWFEX_CIR_INSTRUCTION_HEAT=1)
+  fi
   members+=("$WAFEX_CPU/cir-linux/cold.o")
   stack_audit_objects+=("$WAFEX_CPU/cir-linux/cold.o")
 fi

@@ -27,9 +27,9 @@ cp "$TOOLCHAIN/trial/cir-compiler.wasm" "$WAFEX_CPU/compiler.wasm"
 echo "0e081a44e6d630b5405e643c172d54c64a96c699dbceb064023ff53e9647df66  $WAFEX_CPU/compiler.wasm" | sha256sum -c -
 cp "$WAFEX_CPU/cir-linux/snapshot-compiler.mjs" "$WAFEX_CPU/snapshot-compiler.mjs"
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
-# Use the same compiler and ABI. Replace only the freestanding cache
-# implementation, rebuilt with the original snapshot flags.
-cache_rev=8f64c6771febc91c8d0d10ac0a81c4d77dec9426
+# Pair the compiler with matching cache and dispatcher objects from an
+# independently pinned CPU overlay. No compiler ABI changes.
+cache_rev=3e3c58e4ed494de6e22ec8c358b3d4747fa409ef
 test "$(git -C paired-cache rev-parse HEAD)" = "$cache_rev"
 cache=paired-cache/Source/Interface/Core/Runtime
 cmp "$cache/ExternalCodeCacheFreestanding.h" "$WAFEX_CPU/ExternalCodeCacheFreestanding.h"
@@ -38,7 +38,16 @@ clang-22 --target=wasm64-unknown-unknown -O2 -mbulk-memory -ffreestanding \
   -DWAFEX_EXT_CACHE_L1_CAPACITY=8192 -DWAFEX_EXT_CACHE_L1_WAYS=2 \
   -DWAFEX_EXT_CACHE_CHAIN_CAP=64 -Wall -Wextra -Werror -I"$WAFEX_CPU" \
   -c "$cache/ExternalCodeCacheFreestanding.c" -o "$WAFEX_CPU/codecache.o"
+core=paired-cache/Source/Interface/Core
+test "$(cat "$WAFEX_CPU/cir-linux/sidecar_cap.txt")" = 32768
+clang-22 --target=wasm64-unknown-unknown -O2 -mbulk-memory -ffreestanding \
+  -Wall -Wextra -Werror -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 \
+  -DWAFEX_CIR_SIDECAR_CAP=32768u -Ipaired-cache/Source \
+  -I"$core/Runtime" -I"$core/Dispatcher" -c "$core/Dispatcher/SnapshotDispatch.c" \
+  -o "$WAFEX_CPU/dispatch.o"
+cp "$core/Dispatcher/WafexCirSidecar.h" "$WAFEX_CPU/cir-linux/Dispatcher/"
 echo "PAIRED_CACHE_SOURCE $cache_rev"
+sha256sum "$WAFEX_CPU/dispatch.o"
 sha256sum "$WAFEX_CPU/codecache.o"
 # These parameters are pinned by the referenced build's staging script and
 # SnapshotDispatch.h. Keep the original artifact intact in snapshot.zip.
