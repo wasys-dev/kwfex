@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MIT
+name: H3 Node Linux regression (reuse artifacts)
+on:
+  push:
+    branches: [codex/h3-oci-linux]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  node-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 81da182fb05da2259df2f1fc886f75b24cbddd40
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.9.0'
+      - name: Fetch and verify the pinned H3 kernel and repaired compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/hybrid/fetch-h3-reuse.sh "$RUNNER_TEMP/h3-reuse"
+      - name: Run the pinned OCI login shell on the reused kernel
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools cpio erofs-utils
+          reuse="$RUNNER_TEMP/h3-reuse"
+          guest="$RUNNER_TEMP/oci-shell"
+          out="$RUNNER_TEMP/h3-result"
+          mkdir -p "$guest" "$out"
+          bash test/wafex/prepare-oci-shell.sh "$guest"
+          cp "$reuse/build-evidence.txt" "$out/"
+          if OUT="$out" UNKERNEL="$GITHUB_WORKSPACE/upstream" WAFEX_CPU="$reuse/runtime" \
+            SLOT_HOST="$reuse/runtime/slot_host.mjs" \
+            KERNEL_WASM="$reuse/kernel32.wasm" KERNEL32_WASM="$reuse/kernel32.wasm" MEM32_TABLE32=1 \
+            H3_REUSE_EVIDENCE=1 INITRD="$guest/initrd.cpio" DISTRO="$guest/root.erofs" OCI_SHELL_REPRO=1 \
+            REQUIRED_MARKERS=WASYS_READY,H3_OCI_OK,WASYS_EXIT=0 MEMORY_MIB=512 \
+            EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=3 \
+            WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=1 WAFEX_PRERA_CIR=1 \
+            WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND=1 WAFEX_CIR_ANTI_CHURN=0 \
+            WAFEX_CIR_COLD_SINGLE_BLOCK=2 WAFEX_CIR_PROMOTE_THRESHOLD=16 \
+            timeout 300 node test/wafex/verify-track-b-elf.mjs > "$out/stdout.json" 2> "$out/stderr.log"; then
+            tail -n 1 "$out/stdout.json"
+          else
+            tail -n 25 "$out/stderr.log" || true
+            if [[ -f "$out/track-b-serial.log" ]]; then tail -n 40 "$out/track-b-serial.log"; fi
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h3-node-reuse-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/h3-result/*.json
+            ${{ runner.temp }}/h3-result/*.log
+            ${{ runner.temp }}/h3-result/build-evidence.txt
+            ${{ runner.temp }}/h3-reuse/run-*.json
+            ${{ runner.temp }}/h3-reuse/*-artifact*.json
+            ${{ runner.temp }}/h3-reuse/cir-compiler-manifest.json
+          retention-days: 7
+          if-no-files-found: warn

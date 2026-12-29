@@ -211,16 +211,25 @@ assert(lowered.widths.memory.length > 0 && lowered.widths.table.length > 0,
   'lowered kernel must expose memory and table types');
 assert(lowered.widths.memory.every(x => x.width === 32), 'lowered kernel has a memory64 type');
 assert(lowered.widths.table.every(x => x.width === 32), 'lowered kernel has a table64 type');
-const map = readFileSync(`${OUT}/track-b.link.map`, 'utf8');
 const nmAudit = readFileSync(`${OUT}/build-evidence.txt`, 'utf8');
-assert.match(map, /abi10_cpu_backend\.o.*kw_x64_run|kw_x64_run.*abi10_cpu_backend\.o/);
-assert(!/kw_x64_stub\.o|(__wrap|__real)_kw_x64_run|\/src\/x64\//i.test(map));
-if (tailChainingRequested) {
-  assert(map.includes('WafexResolveTailTarget'), 'ABI10 tail resolver is not linked');
-  assert(map.includes('WafexResolveExternalTailTarget'),
-    'Wafex tail-target resolver is not linked');
+if (process.env.H3_REUSE_EVIDENCE === '1') {
+  assert.equal(MEM32_TABLE32, '1', 'H3 reuse requires the 32-bit kernel');
+  assert.match(nmAudit, new RegExp('^kernel32_sha256 ' + loadedKernelSha256 + '$', 'm'));
+  assert.match(nmAudit, /^unkernel_commit 81da182fb05da2259df2f1fc886f75b24cbddd40$/m);
+  assert.match(nmAudit, /^wafex_package wafex-ci-external$/m);
+  assert.match(nmAudit, /^kw_x64_run_provenance abi10_cpu_backend\.o$/m);
+  assert.match(nmAudit, /^formal_stub_members 0$/m);
+} else {
+  const map = readFileSync(`${OUT}/track-b.link.map`, 'utf8');
+  assert.match(map, /abi10_cpu_backend\.o.*kw_x64_run|kw_x64_run.*abi10_cpu_backend\.o/);
+  assert(!/kw_x64_stub\.o|(__wrap|__real)_kw_x64_run|\/src\/x64\//i.test(map));
+  if (tailChainingRequested) {
+    assert(map.includes('WafexResolveTailTarget'), 'ABI10 tail resolver is not linked');
+    assert(map.includes('WafexResolveExternalTailTarget'),
+      'Wafex tail-target resolver is not linked');
+  }
+  assert.match(nmAudit, /formal_stub_members 0/);
 }
-assert.match(nmAudit, /formal_stub_members 0/);
 
 function assertCompiledBlockWidth(bytes, expectedWidth) {
   const parsedBlock = parseKernelWasm(bytes, {requireFreeAbi: false});
@@ -475,6 +484,19 @@ const heartbeat = setInterval(() => {
 heartbeat.unref?.();
 
 let vm;
+const ociShellRepro = process.env.OCI_SHELL_REPRO === '1';
+let shellSteps = 0, lastPromptEnd = -1;
+function sendOciShellInput() {
+  if (!ociShellRepro || !vm || shellSteps >= 4) return;
+  const output = serial.replace(/\r/g, '');
+  if (!output.includes('WASYS_READY\n') || !/(?:^|\n)[^\n]*# $/.test(output) ||
+      lastPromptEnd === serial.length) return;
+  lastPromptEnd = serial.length;
+  const command = shellSteps++ < 3
+    ? "python3 -c 'print(sum(i*i for i in range(100000)))'\n"
+    : "printf 'H3_OCI_%s\\n' OK; exit\n";
+  queueMicrotask(() => vm.write(command));
+}
 const createKernelStarted = performance.now();
 try {
   vm = await createKernel({
@@ -488,6 +510,7 @@ try {
     jit: true,
     onOutput: chunk => {
       serial += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString();
+      sendOciShellInput();
       if (PHASE_STATS === '1' && kernelRef && memory) {
         if (!phaseStarted && serial.includes('TRACK_B_GUEST_OUTPUT_BEGIN')) {
           kernelRef.exports.kwfex_abi10_phase_checkpoint();
@@ -506,6 +529,7 @@ try {
     },
     log: message => console.error(message),
   });
+  sendOciShellInput();
 } catch (error) {
   console.error(JSON.stringify({
     compilerRequests: compileRequests,
@@ -596,6 +620,14 @@ const normalized = serial.replace(/\r/g, '');
 // Preserve the complete serial even when a later fail-closed assertion
 // rejects the workload, so fault diagnosis always uses the actual boot log.
 writeFileSync(`${OUT}/track-b-serial.log`, normalized);
+if (ociShellRepro) {
+  const faults = [...normalized.matchAll(/segfault at ([0-9a-f]+) ip ([0-9a-f]+) in ([^\s[]+)\[([0-9a-f]+),([0-9a-f]+)\+([0-9a-f]+)\]/gi)]
+    .map(([, address, ip, image, offset, base, size]) => ({
+      address, ip, image, offset, base, size, low32Address: BigInt('0x' + address) <= 0xffffffffn,
+    }));
+  writeFileSync(`${OUT}/oci-shell-fault.json`, JSON.stringify(faults, null, 2));
+  if (faults.length) console.error('H3_OCI_FAULT', JSON.stringify(faults));
+}
 const diagnosticBackend = Array.from(new BigUint64Array(memory.buffer,
   Number(kernelRef.exports.kwfex_abi10_backend_stats()), 31), Number);
 const diagnosticExitValues = Array.from(new BigUint64Array(memory.buffer,
@@ -651,7 +683,9 @@ writeFileSync(`${OUT}/track-b-precheck-diagnostics.json`, JSON.stringify({
   backend: diagnosticBackend, serial: normalized,
 }, null, 2));
 let actual;
-if (OUTPUT_BEGIN || OUTPUT_END) {
+if (ociShellRepro) {
+  actual = normalized.split("\n").filter(line => line === "333328333350000").join("\n");
+} else if (OUTPUT_BEGIN || OUTPUT_END) {
   assert(OUTPUT_BEGIN && OUTPUT_END, 'both output markers are required');
   const begin = normalized.indexOf(OUTPUT_BEGIN);
   const end = normalized.indexOf(OUTPUT_END, begin + OUTPUT_BEGIN.length);
@@ -674,6 +708,11 @@ const markers = REQUIRED_MARKERS
 for (const marker of [...markers, 'Power down'])
   assert(normalized.includes(marker), `missing ${marker} in serial output`);
 assert(!/\bBUG:|MM_SWAPENTS|Bad page map|Kernel panic/i.test(normalized), 'Linux reported a kernel failure');
+if (ociShellRepro) {
+  assert.equal(shellSteps, 4, 'OCI shell did not reach all interactive prompts');
+  assert.equal((normalized.match(/^333328333350000$/gm) ?? []).length, 3,
+    'OCI Python results differ from the expected output');
+}
 const segfaultCount = (normalized.match(/\bsegfault at\b/g) ?? []).length;
 assert.equal(segfaultCount, 0, 'unexpected user segfault at serial marker');
 
@@ -785,9 +824,9 @@ if (cirEnabled) {
 }
 
 const report = {
-  workload: WORKLOAD ?? 'static-minimal-write-exit + musl static qsort/checksum/indirect-call/RDTSCP',
-  processorId: 'RDTSCP verified guest IA32_TSC_AUX == 0',
-  arm64Smoke: 'static AArch64 write/exit ran through kw_run on this kernel',
+  workload: ociShellRepro ? "Python OCI shell" : WORKLOAD ?? 'static-minimal-write-exit + musl static qsort/checksum/indirect-call/RDTSCP',
+  processorId: ociShellRepro ? null : 'RDTSCP verified guest IA32_TSC_AUX == 0',
+  arm64Smoke: ociShellRepro ? null : 'static AArch64 write/exit ran through kw_run on this kernel',
   node: process.version,
   wallMs: createKernelToVmExitedMs,
   timingBoundary: 'createKernel_to_vm_exited_before_shutdown',
