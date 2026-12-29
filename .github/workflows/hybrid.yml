@@ -90,7 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           guest="$RUNNER_TEMP/ab-guest"
-          mkdir -p "$guest" "$RUNNER_TEMP/ab-off" "$RUNNER_TEMP/ab-on"
+          mkdir -p "$guest" "$RUNNER_TEMP/ab-off" "$RUNNER_TEMP/ab-on" "$RUNNER_TEMP/ab-mb1"
           musl-gcc -x assembler -nostdlib -static -fno-pie -no-pie \
             -Wl,-e,_start -Wl,--build-id=none test/wafex/track-b-minimal.S -o "$guest/minimal"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic \
@@ -116,7 +116,8 @@ jobs:
             | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs.cpio")
           cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$RUNNER_TEMP/ab-off/"
           cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$RUNNER_TEMP/ab-on/"
-          echo "=== H3 W527 Baseline: WAFEX_PRERA_CIR=0 ==="
+          cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$RUNNER_TEMP/ab-mb1/"
+          echo "=== H3 W528 Baseline: WAFEX_PRERA_CIR=0 ==="
           OUT="$RUNNER_TEMP/ab-off" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
             SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
             KERNEL_WASM="$RUNNER_TEMP/result/kernel.wasm" \
@@ -125,35 +126,49 @@ jobs:
             EXPECTED_OUT="$guest/native-expected.txt" \
             EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_MULTIBLOCK=0 WAFEX_PRERA_CIR=0 \
             node test/wafex/verify-track-b-elf.mjs
-          echo "=== H3 W527 Opt-in: WAFEX_PRERA_CIR=1 ==="
+          echo "=== H3 W528 Opt-in: WAFEX_PRERA_CIR=1 (single-call + authorized RW) ==="
           OUT="$RUNNER_TEMP/ab-on" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
             SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
             KERNEL_WASM="$RUNNER_TEMP/result/kernel.wasm" \
             KERNEL32_WASM="$RUNNER_TEMP/result/kernel32.wasm" \
             INITRD="$guest/track-b-initramfs.cpio" \
             EXPECTED_OUT="$guest/native-expected.txt" \
-            EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_MULTIBLOCK=0 WAFEX_PRERA_CIR=1 WAFEX_CIR_PROMOTE_THRESHOLD=4 \
+            EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_MULTIBLOCK=0 WAFEX_PRERA_CIR=1 WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_PROMOTE_THRESHOLD=4 \
             node test/wafex/verify-track-b-elf.mjs
-          python3 - "$RUNNER_TEMP/ab-off/track-b-run.json" "$RUNNER_TEMP/ab-on/track-b-run.json" <<'PY'
+          echo "=== H3 W528 Info Arm: WAFEX_MULTIBLOCK=1 WAFEX_PRERA_CIR=0 ==="
+          OUT="$RUNNER_TEMP/ab-mb1" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
+            SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
+            KERNEL_WASM="$RUNNER_TEMP/result/kernel.wasm" \
+            KERNEL32_WASM="$RUNNER_TEMP/result/kernel32.wasm" \
+            INITRD="$guest/track-b-initramfs.cpio" \
+            EXPECTED_OUT="$guest/native-expected.txt" \
+            EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_MULTIBLOCK=1 WAFEX_PRERA_CIR=0 \
+            node test/wafex/verify-track-b-elf.mjs
+          python3 - "$RUNNER_TEMP/ab-off/track-b-run.json" "$RUNNER_TEMP/ab-on/track-b-run.json" "$RUNNER_TEMP/ab-mb1/track-b-run.json" <<'PY'
           import json, sys
           off = json.load(open(sys.argv[1]))
           on = json.load(open(sys.argv[2]))
-          assert off['guestStdout'] == on['guestStdout'], 'OFF vs ON stdout mismatch'
-          assert off['loadedKernelSha256'] == on['loadedKernelSha256']
-          assert off['loadedInitrdSha256'] == on['loadedInitrdSha256']
-          assert off['compilerWasmSha256'] == on['compilerWasmSha256']
+          mb1 = json.load(open(sys.argv[3]))
+          assert off['guestStdout'] == on['guestStdout'] == mb1['guestStdout'], 'OFF/ON/MB1 stdout mismatch'
+          assert off['loadedKernelSha256'] == on['loadedKernelSha256'] == mb1['loadedKernelSha256']
+          assert off['loadedInitrdSha256'] == on['loadedInitrdSha256'] == mb1['loadedInitrdSha256']
+          assert off['compilerWasmSha256'] == on['compilerWasmSha256'] == mb1['compilerWasmSha256']
           assert off['preraCir']['stats']['blocks_executed'] == 0
           assert off['preraCir']['stats']['insns_executed'] == 0
+          assert mb1['preraCir']['stats']['blocks_executed'] == 0
           s = on['preraCir']['stats']
           p = on['preraCir']
-          print('[PASS] H3 W527 LinuxPreRAAb:', json.dumps({
+          assert on['compilerInvocations'] == on['compilerRequests'] + p['stageRejected'] + p['bytesTooLarge'], (
+              f"unexpected double-decode: invoc={on['compilerInvocations']} req={on['compilerRequests']}")
+          print('[PASS] H3 W528 LinuxPreRAAb:', json.dumps({
               'kernel_sha': on['loadedKernelSha256'][:12],
               'compiler_sha': on['compilerWasmSha256'][:12],
               'initrd_sha': on['loadedInitrdSha256'][:12],
-              'off_wall_ms': off['wallMs'], 'on_wall_ms': on['wallMs'],
-              'off_comp_req': off['compilerRequests'], 'on_comp_req': on['compilerRequests'],
-              'off_jit_blocks': off['compiledBlocks'], 'on_jit_blocks': on['compiledBlocks'],
-              'off_slot_inst': off['slots']['installed'], 'on_slot_inst': on['slots']['installed'],
+              'off_wall_ms': off['wallMs'], 'on_wall_ms': on['wallMs'], 'mb1_wall_ms': mb1['wallMs'],
+              'off_comp_req': off['compilerRequests'], 'on_comp_req': on['compilerRequests'], 'mb1_comp_req': mb1['compilerRequests'],
+              'off_comp_invoc': off['compilerInvocations'], 'on_comp_invoc': on['compilerInvocations'],
+              'off_jit_blocks': off['compiledBlocks'], 'on_jit_blocks': on['compiledBlocks'], 'mb1_jit_blocks': mb1['compiledBlocks'],
+              'off_slot_inst': off['slots']['installed'], 'on_slot_inst': on['slots']['installed'], 'mb1_slot_inst': mb1['slots']['installed'],
               'on_cir_attempts': p['attempts'], 'on_cir_staged': p['staged'],
               'on_cir_declined': p['declined'], 'on_cir_decline_reasons': p['declineReasons'],
               'on_cir_stage_rej': p['stageRejected'], 'on_cir_too_large': p['bytesTooLarge'],
@@ -185,6 +200,8 @@ jobs:
             ${{ runner.temp }}/ab-off/track-b-*.log
             ${{ runner.temp }}/ab-on/track-b-*.json
             ${{ runner.temp }}/ab-on/track-b-*.log
+            ${{ runner.temp }}/ab-mb1/track-b-*.json
+            ${{ runner.temp }}/ab-mb1/track-b-*.log
             ${{ runner.temp }}/wafex-ci-external/compiler.wasm
             ${{ runner.temp }}/wafex-ci-external/revisions.txt
             ${{ runner.temp }}/wafex-ci-external/cir-linux/snapshot-compiler.mjs

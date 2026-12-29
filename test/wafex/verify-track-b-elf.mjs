@@ -18,6 +18,7 @@ const {OUT, UNKERNEL, WAFEX_CPU, SLOT_HOST, EXPECTED_OUT,
        WAFEX_HOIST_FAST_MEM = WAFEX_MULTIBLOCK,
        WAFEX_INLINE_TLB = '0',
        WAFEX_PRERA_CIR = '0',
+       WAFEX_CIR_READ_ONLY = '0',
        WAFEX_CIR_PROMOTE_THRESHOLD = '4',
        MEM32_TABLE32 = '0',
        KERNEL_WASM = `${OUT}/kernel.wasm`,
@@ -32,7 +33,9 @@ assert(WAFEX_DISPATCH_MODE === '' || ['0', '2', '3'].includes(WAFEX_DISPATCH_MOD
 assert(['0', '1'].includes(WAFEX_HOIST_FAST_MEM), 'WAFEX_HOIST_FAST_MEM must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_INLINE_TLB), 'WAFEX_INLINE_TLB must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_PRERA_CIR), 'WAFEX_PRERA_CIR must be 0 or 1');
+assert(['0', '1'].includes(WAFEX_CIR_READ_ONLY), 'WAFEX_CIR_READ_ONLY must be 0 or 1');
 const cirEnabled = WAFEX_PRERA_CIR === '1';
+const cirReadOnly = WAFEX_CIR_READ_ONLY === '1';
 const cirPromoteThreshold = Number(WAFEX_CIR_PROMOTE_THRESHOLD);
 assert(Number.isSafeInteger(cirPromoteThreshold) && cirPromoteThreshold > 0,
   'WAFEX_CIR_PROMOTE_THRESHOLD must be a positive safe integer');
@@ -234,7 +237,7 @@ const compilerInitMs = Math.round(performance.now() - compilerInitStarted);
 
 let memory = null, kernelRef = null, serial = '';
 const trace = [];
-let compileRequests = 0, compiledBlocks = 0, compiledBlocksChecked = 0;
+let compileRequests = 0, compilerInvocations = 0, compiledBlocks = 0, compiledBlocksChecked = 0;
 let cirEnabledDone = false;
 let cirAttempts = 0, cirStaged = 0, cirNeedPage = 0, cirDeclined = 0;
 let cirStageRejected = 0, cirBytesTooLarge = 0, cirJitFallbackAfterDecline = 0;
@@ -291,6 +294,7 @@ Kernel.prototype.imports = function () {
       compilerLimitsReceived.push({dispatcher: Number(maxInstructions), compiler: requestedLimit});
       maxInstructionRequest = Math.max(maxInstructionRequest, requestedLimit);
       ++compileRequests;
+      let compiled = null;
       if (cirEnabled) {
         if (!cirEnabledDone) {
           cirEnabledDone = true;
@@ -301,11 +305,12 @@ Kernel.prototype.imports = function () {
         }
         if (kernelRef.exports.kwfex_abi10_cir_can_attempt(pc)) {
           ++cirAttempts;
+          ++compilerInvocations;
           const cold = compiler.compile(pc, guestBytes, requestedLimit,
             memory.buffer.byteLength / 65536, {
               coldTrial: true,
-              coldProbe: true,
-              coldReadOnly: true,
+              coldProbe: cirReadOnly,
+              coldReadOnly: cirReadOnly,
               mem32Table32: MEM32_TABLE32 === '1',
             });
           if (cold.needPage !== undefined) {
@@ -326,22 +331,37 @@ Kernel.prototype.imports = function () {
             } else {
               ++cirBytesTooLarge;
             }
-          } else if (cold.coldDeclined) {
-            ++cirDeclined;
-            const reason = cold.rejectReason || 'unknown';
-            cirDeclineReasons[reason] = (cirDeclineReasons[reason] ?? 0) + 1;
+            ++cirJitFallbackAfterDecline;
+          } else if (cold.block) {
+            // Single-call Pre-RA-or-JIT fallback: reuse the emitted Wasm block
+            // directly with zero second decode.
+            if (cold.coldDeclined) {
+              ++cirDeclined;
+              const reason = cold.rejectReason || 'unknown';
+              cirDeclineReasons[reason] = (cirDeclineReasons[reason] ?? 0) + 1;
+            }
+            compiled = cold;
+          } else {
+            if (cold.coldDeclined) {
+              ++cirDeclined;
+              const reason = cold.rejectReason || 'unknown';
+              cirDeclineReasons[reason] = (cirDeclineReasons[reason] ?? 0) + 1;
+            }
+            ++cirJitFallbackAfterDecline;
           }
-          ++cirJitFallbackAfterDecline;
         }
       }
-      const compiled = compiler.compile(pc, guestBytes, requestedLimit,
-        memory.buffer.byteLength / 65536, {
-          multiblock: multiblockEnabled,
-          tailChaining: tailChainingEnabled,
-          hoistFastMem,
-          inlineTlb,
-          mem32Table32: MEM32_TABLE32 === '1',
-        });
+      if (!compiled) {
+        ++compilerInvocations;
+        compiled = compiler.compile(pc, guestBytes, requestedLimit,
+          memory.buffer.byteLength / 65536, {
+            multiblock: multiblockEnabled,
+            tailChaining: tailChainingEnabled,
+            hoistFastMem,
+            inlineTlb,
+            mem32Table32: MEM32_TABLE32 === '1',
+          });
+      }
       if (compiled.needPage !== undefined) return -1;
       if (compiled.block.length > Number(capacity)) return 0;
       const blockWidth = assertCompiledBlockWidth(
@@ -739,8 +759,10 @@ const report = {
   kernelWasm: KERNEL_WASM,
   mem32Table32: MEM32_TABLE32 === '1',
   compilerRequests: compileRequests,
+  compilerInvocations,
   preraCir: {
     enabled: cirEnabled,
+    readOnly: cirReadOnly,
     promoteThreshold: cirPromoteThreshold,
     attempts: cirAttempts,
     staged: cirStaged,
