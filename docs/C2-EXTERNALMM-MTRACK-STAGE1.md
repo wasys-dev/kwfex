@@ -7,13 +7,14 @@ descriptor table, non-wrapping mapping/content generations, guard/write-pending
 states, and synchronous PFN invalidation entry points. It is runtime default
 OFF. `WafexPage.present == 2` is not used as a pre-store signal.
 
-The implementation does not enable a real guest guard yet. KWFEX still lacks a
-kernel-proven complete reverse-map inventory for writable aliases, and the
-pinned Linux writer paths do not all call the new pre-write hook. The readiness
-bits for those capabilities therefore remain clear unless an integration
-explicitly supplies the proofs. `mode0_resolve` and persistent block metadata
-continue to treat an unproven writable PTE as writable/transient. There is no
-Node hot-page coverage claim from this state-machine test run.
+The Linux-side pre-write callsites and a conservative alias proof are now
+provided by `scripts/hybrid/apply-kernel-code-write-hooks.py`. The MTrack
+runtime switch and Wafex barrier-ready bit remain default OFF. The kernel build
+sets writer readiness only after the source verifier sees every required
+hook, and `resolve_page` can arm only a live, private anonymous, ordinary
+4-KiB RWX page whose PTE and mapcount proof succeeds. C1 has not yet wired its
+real pre-store fast path, so no end-to-end guest guard or Node hot-page
+coverage is claimed by this change.
 
 ## ABI v1 and state rules
 
@@ -32,6 +33,11 @@ Guard arming requires all of these conditions at once:
   marked `kwshm` exported.
 - The table is not full, generations have not exhausted, the mm is not in an
   unsafe shared-writer state, and no active/pending write is recorded.
+- Linux's `kw_x64_mtrack_single_private_anon_rwx()` returned true for the
+  active CPU page-table root while holding the current `mm` write lock and
+  leaf PTE lock: private anonymous VMA,
+  non-shared RWX flags, matching present/user/read/write/execute PTE, normal
+  non-KSM non-compound anon page, and `page_mapcount(page) == 1`.
 
 `code_write_begin` rechecks the active ASID and live PTE through the backend
 mapping-validation hook, checks the descriptor generations, moves every
@@ -50,6 +56,35 @@ generation. PFN reuse receives a new mapping/content identity. Generation
 exhaustion, table overflow, or lost invalidation-ring entries poison MTrack for
 the tracker lifetime and force full invalidation.
 
+## Linux pre-write and alias wiring
+
+The patch applicator wires pre-write barriers before the pinned kernel
+mutations in `arch/wasm/mm/fault.c` (`raw_copy_to_user` and `__clear_user`),
+`arch/wasm/include/asm/uaccess.h` (aligned `__put_user`),
+`arch/wasm/include/asm/futex.h` (both Wasm atomic RMW paths),
+`include/asm-generic/cacheflush.h` (`copy_to_user_page`), the direct iterator
+copy/zero paths in `lib/iov_iter.c`, and the remote page copy in
+`mm/process_vm_access.c`. Existing post-write notifications remain in place.
+`kwshm.c` increments a KWFEX export latch before host attach and decrements it
+only after host detach. Both the first export and final unexport advance
+content generations, disarm current guards, and invalidate physical code
+entries. A nonzero latch blocks all new arms.
+
+The alias proof checks `cpu->pgd == __pa(current->mm->pgd)`, then holds
+`mmap_write_lock(mm)` and the leaf PTE lock while checking the VMA, PTE, PFN
+and mapcount. Anonymous rmap additions notify KWFEX before returning to guest
+execution; range and full TLB invalidations also advance mapping generations.
+The build is constrained to one kernel CPU. A mapcount above one,
+KSM/compound/device mappings, shared/file-backed VMAs, missing mapcount support,
+or an unverified mutation path returns no proof. Kernel diagnostics and host
+tests cover the state transitions; the Linux guest probe that demonstrates a
+real guard arm/write/re-execute cycle still depends on C1's Wafex pre-store
+barrier hookup.
+
+The production hybrid build reserves 131,072 descriptors (one 512 MiB range
+at 4 KiB granularity) and one ABI CPU slot. Host unit builds keep the smaller
+default table. The large table is bounded and fail-closed on exhaustion.
+
 ## Reuse and adaptation from FEX `41204696`
 
 - `ContextRuntime.cpp:358–363, 447, 570–605`: reused the invariant of taking a
@@ -65,6 +100,26 @@ the tracker lifetime and force full invalidation.
   points for PTE validation, exact PFN invalidation, and fail-closed event
   delivery. Linux remains the only mapping owner; this adds no SoftwareMM and
   copies no GPL implementation into MIT Wafex.
+
+## C1 integration surface
+
+- KWFEX declarations are in `backends/wafex/wasm/abi10_mm_glue.h`; the shared
+  descriptor is `kwfex_mtrack_page_desc_v1` (48 bytes).
+- C1's cache contract belongs in the Wafex
+  `ExternalCodeCacheFreestanding.h` interface consumed by
+  `$WAFEX_CPU/ExternalCodeCacheFreestanding.h`. Keep
+  `WafexExtCacheInvalidatePhysRange` as the physical-PFN invalidator.
+- The callable KWFEX hooks are `kwfex_abi10_mtrack_describe`,
+  `kwfex_abi10_code_write_begin`, `kwfex_abi10_code_write_commit`,
+  `kwfex_abi10_mtrack_set_wafex_barrier_ready`,
+  `kwfex_abi10_mtrack_record_mapping`, and
+  `kwfex_abi10_mtrack_arm_pfn`. Linux bridge symbols are
+  `kw_x64_code_pre_write`, `kw_x64_code_mapping_changed`,
+  `kw_x64_kwshm_export_change`, and
+  `kw_x64_mtrack_single_private_anon_rwx`.
+- `kwfex_abi10_mtrack_set_wafex_barrier_ready(cpu, 1)` must remain unset until
+  C1 has removed guarded writes from every software-TLB/L0-MRU/coalesced path
+  and synchronously invalidates all grants before acknowledging the guard.
 
 ## Verification
 

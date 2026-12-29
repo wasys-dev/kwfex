@@ -296,6 +296,12 @@ static struct abi10_cpu_state *state_for(struct kw_cpu *cpu, int create) {
         }
         struct kwfex_mm_tracker *tracker = kwfex_abi10_tracker(cpu);
         if (!tracker) __builtin_trap();
+#if defined(KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED) && \
+    KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED
+        // build-track-b-kernel.sh sets this only after checking every pinned
+        // Linux pre-write and kwshm lifetime callsite in the patched tree.
+        kwfex_abi10_mtrack_set_writer_hooks(cpu, KWFEX_MTRACK_WRITER_ALL);
+#endif
         cpu_states[i].tracker = tracker;
         cpu_states[i].last_phys_base = cpu->phys_base;
         cpu_states[i].phys_base_valid = 1u;
@@ -718,7 +724,8 @@ static int abi10_mtrack_validate_mapping(void *opaque_cpu, uint64_t asid,
     const uint64_t required = PTE_VALID | PTE_USER | PTE_ACCESSED |
                               PTE_READ | PTE_WRITE | PTE_EXEC | PTE_DIRTY;
     const uint64_t pte = leaf_pte(cpu, va);
-    return (pte & required) == required && (pte_pa(pte) >> 12) == phys_pfn;
+    return (pte & required) == required && (pte_pa(pte) >> 12) == phys_pfn &&
+           kw_x64_mtrack_single_private_anon_rwx(cpu, va, phys_pfn);
 }
 
 static uint64_t va_to_pfn(void *opaque, uint64_t va, int *out_valid) {
@@ -791,6 +798,29 @@ static struct WafexPage resolve_page(void *opaque, uint64_t va,
     if (access == WafexExecute) {
         page.writable = (unsigned)kwfex_mm_record_exec(
             call->tracker, va_page, pfn, !!(pte & PTE_WRITE), &flush);
+        if (call->tracker->mtrack_enabled &&
+            call->tracker->mtrack_wafex_barrier_ready &&
+            call->tracker->mtrack_writer_hooks == KWFEX_MTRACK_WRITER_ALL &&
+            call->tracker->mtrack_kwshm_exports == 0u &&
+            (pte & (PTE_READ | PTE_WRITE | PTE_EXEC)) ==
+                (PTE_READ | PTE_WRITE | PTE_EXEC)) {
+            struct kwfex_mtrack_page_desc_v1 desc;
+            const int already_guarded =
+                kwfex_abi10_mtrack_describe(cpu,
+                    call->tracker->active_as_id, va_page, &desc) &&
+                desc.phys_pfn == pfn &&
+                desc.flags == KWFEX_MTRACK_PAGE_CODE_GUARD;
+            if (!already_guarded &&
+                kw_x64_mtrack_single_private_anon_rwx(cpu, va, pfn)) {
+                const uint32_t map_flags = KWFEX_MTRACK_MAP_READ |
+                    KWFEX_MTRACK_MAP_WRITABLE | KWFEX_MTRACK_MAP_EXEC;
+                if (kwfex_abi10_mtrack_record_mapping(
+                        cpu, call->tracker->active_as_id, va_page, pfn,
+                        map_flags, KWFEX_MTRACK_PROOF_REQUIRED, &desc))
+                    (void)kwfex_abi10_mtrack_arm_pfn(
+                        cpu, pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED);
+            }
+        }
     } else if (write) {
         if (kwfex_mm_record_write(call->tracker, va_page, pfn)) {
             flush = 1;
@@ -2137,10 +2167,23 @@ void kw_x64_code_written(struct kw_cpu *cpu, uint64_t host, uint64_t len) {
     }
 }
 
-void kw_x64_code_write_begin(struct kw_cpu *cpu, uint64_t host, uint64_t len) {
+void kw_x64_code_pre_write(struct kw_cpu *cpu, uint64_t host, uint64_t len) {
+    struct abi10_cpu_state *state = state_for(cpu, 0);
+    if (state && state->tracker && state->tracker->mtrack_enabled)
+        (void)kwfex_abi10_kernel_write_begin(cpu, host, len);
+}
+
+void kw_x64_code_mapping_changed(struct kw_cpu *cpu, uint64_t host,
+                                 uint64_t len) {
+    struct abi10_cpu_state *state = state_for(cpu, 0);
+    if (state && state->tracker && state->tracker->mtrack_enabled)
+        kwfex_abi10_mtrack_mapping_changed(cpu, host, len);
+}
+
+void kw_x64_kwshm_export_change(struct kw_cpu *cpu, int delta) {
     initialize_backend();
     if (state_for(cpu, 1))
-        (void)kwfex_abi10_kernel_write_begin(cpu, host, len);
+        kwfex_abi10_mtrack_kwshm_export_change(cpu, delta);
 }
 
 void kw_x64_tty_ioctl_no_user_write(struct kw_cpu *cpu, uint64_t request) {

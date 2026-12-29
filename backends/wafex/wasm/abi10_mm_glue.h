@@ -42,7 +42,9 @@ extern "C" {
 #endif
 
 #define KWFEX_ABI10_VERSION        10u
+#ifndef KWFEX_ABI10_MAX_CPUS
 #define KWFEX_ABI10_MAX_CPUS       8u
+#endif
 #define KWFEX_ABI10_PAGE_SIZE      4096u
 #define KWFEX_ABI10_PAGE_MASK      4095u
 
@@ -134,6 +136,9 @@ void kwfex_abi10_mtrack_unmap(void *cpu, uint64_t asid, uint64_t va_page);
 // kernel write. Returns only after every overlapping guarded PFN was made
 // transient and invalidated; unsafe ranges take the full-flush fallback.
 int kwfex_abi10_kernel_write_begin(void *cpu, uint64_t host, uint64_t len);
+void kwfex_abi10_mtrack_mapping_changed(void *cpu, uint64_t host,
+                                         uint64_t len);
+void kwfex_abi10_mtrack_kwshm_export_change(void *cpu, int delta);
 
 // Optional export: pointer to KWFEX_INV_REASON_COUNT cumulative uint64_t counters.
 uintptr_t kwfex_abi10_inv_reason_counts(void);

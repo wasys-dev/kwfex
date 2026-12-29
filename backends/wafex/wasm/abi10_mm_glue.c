@@ -211,6 +211,7 @@ static void abi10_unbind_all_mappings_state(void *cpu,
         abi10_isa.flush_tlb_all(abi10_isa.user_data ? abi10_isa.user_data : cpu);
     if (s) {
         abi10_discard_pending_range_for_full_flush(s);
+        kwfex_mm_mtrack_mapping_changed_all(&s->tracker);
         if (!s->tracker.pgd_has_unsafe_pending_write &&
             !s->tracker.mt_pending_write_overflowed) {
             ++abi10_inv_reason_counts[KWFEX_INV_REASON_PURE_UNBIND_PGD];
@@ -243,6 +244,7 @@ void kwfex_abi10_flush_tlb_all(void *cpu) {
             &s->tracker, abi10_untagged_flush_depth != 0u);
         ++abi10_inv_reason_counts[r];
         abi10_discard_pending_range_for_full_flush(s);
+        kwfex_mm_mtrack_mapping_changed_all(&s->tracker);
         kwfex_mm_on_flush_tlb_all_reason(&s->tracker, r);
     } else {
         ++abi10_inv_reason_counts[KWFEX_INV_REASON_UNKNOWN_FULL];
@@ -266,6 +268,7 @@ void kwfex_abi10_flush_tlb_mm(void *cpu) {
     if (abi10_isa.flush_tlb_all)
         abi10_isa.flush_tlb_all(abi10_isa.user_data ? abi10_isa.user_data : cpu);
     abi10_discard_pending_range_for_full_flush(s);
+    kwfex_mm_mtrack_mapping_changed_all(&s->tracker);
     kwfex_mm_on_scoped_tlb_mm_unbind(&s->tracker);
     if (!abi10_flush_helper_cache_state(s))
         WafexFlushExternalMemoryTlb();
@@ -281,6 +284,11 @@ void kwfex_abi10_flush_tlb_range(void *cpu, uint64_t start, uint64_t end) {
         WafexFlushExternalMemoryTlb();
         return;
     }
+    const uint32_t mtrack_full = end <= start ||
+        end > UINT64_MAX - (KWFEX_MM_PAGE_SIZE - 1ULL) ||
+        end - start > 64ULL * KWFEX_MM_PAGE_SIZE;
+    if (s->tracker.mtrack_enabled && mtrack_full && g_phys_invalidate)
+        (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
     uint64_t aligned_start = start & KWFEX_MM_PAGE_MASK;
     uint64_t aligned_end = (end + (KWFEX_MM_PAGE_SIZE - 1ULL)) & KWFEX_MM_PAGE_MASK;
     // C2 W164: wrap/empty ranges ALWAYS upgrade to KWFEX_INV_FLUSH_ALL inside
@@ -356,6 +364,7 @@ void kwfex_abi10_host_reset(void *cpu) {
     ++abi10_inv_reason_counts[KWFEX_INV_REASON_UNKNOWN_FULL];
     if (s) {
         abi10_discard_pending_range_for_full_flush(s);
+        kwfex_mm_mtrack_mapping_changed_all(&s->tracker);
         kwfex_mm_host_reset(&s->tracker);
         kwfex_mm_cursor_sync(&s->tracker, &s->cursor);
     }
@@ -497,6 +506,63 @@ int kwfex_abi10_kernel_write_begin(void *cpu, uint64_t host, uint64_t len) {
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return 1;
+}
+
+void kwfex_abi10_mtrack_mapping_changed(void *cpu, uint64_t host,
+                                         uint64_t len) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s || len == 0ULL) return;
+    if (host < s->phys_base || len > UINT64_MAX - (host - s->phys_base)) {
+        kwfex_mm_mtrack_mark_all_transient(&s->tracker, 1u);
+        kwfex_mm_mtrack_mapping_changed_all(&s->tracker);
+        if (g_phys_invalidate)
+            (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+        return;
+    }
+    const uint64_t start_pa = host - s->phys_base;
+    const uint64_t end_pa = start_pa + len;
+    const uint64_t first_pfn = start_pa >> 12;
+    const uint64_t end_pfn = ((end_pa - 1ULL) >> 12) + 1ULL;
+    const uint32_t changed = kwfex_mm_mtrack_mapping_changed_pfns(
+        &s->tracker, first_pfn, end_pfn);
+    if (s->tracker.mtrack_fail_closed) {
+        if (g_phys_invalidate)
+            (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+    } else if (changed && g_phys_invalidate) {
+        if (end_pfn - first_pfn > 64ULL)
+            (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+        else
+            (void)g_phys_invalidate(g_phys_invalidate_ud, first_pfn, end_pfn);
+    }
+    if (changed || s->tracker.mtrack_fail_closed) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+    }
+}
+
+void kwfex_abi10_mtrack_kwshm_export_change(void *cpu, int delta) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s) return;
+    const uint32_t was_active = s->tracker.mtrack_kwshm_exports != 0u;
+    if (!kwfex_mm_mtrack_kwshm_export_change(&s->tracker, delta)) {
+        kwfex_mm_mtrack_mark_all_transient(&s->tracker, 1u);
+        kwfex_mm_mtrack_mapping_changed_all(&s->tracker);
+        if (g_phys_invalidate)
+            (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+        return;
+    }
+    if (was_active != (s->tracker.mtrack_kwshm_exports != 0u)) {
+        if (g_phys_invalidate)
+            (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+    }
 }
 
 enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(

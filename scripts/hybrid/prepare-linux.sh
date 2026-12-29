@@ -23,6 +23,12 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 python3 "$repo_root/scripts/hybrid/apply-tty-proof.py" "$UNKERNEL" "$LINUX_SRC"
 python3 "$repo_root/scripts/hybrid/apply-kernel-code-write-hooks.py" "$LINUX_SRC"
 git -C "$UNKERNEL" add include/kw_emu.h
-git -C "$LINUX_SRC" add arch/wasm/include/asm/kw_emu.h drivers/tty/n_tty.c \
-  arch/wasm/mm/tlb.c arch/wasm/include/asm/futex.h
+git -C "$LINUX_SRC" add arch/wasm/include/asm/kw_emu.h \
+  arch/wasm/include/asm/kw_mtrack.h arch/wasm/include/asm/uaccess.h \
+  arch/wasm/include/asm/futex.h arch/wasm/include/asm/cacheflush.h \
+  arch/wasm/kernel/x86_cpu.c arch/wasm/mm/Makefile \
+  arch/wasm/mm/fault.c arch/wasm/mm/tlb.c arch/wasm/mm/kwfex_mtrack.c \
+  drivers/tty/n_tty.c drivers/misc/kwshm.c \
+  include/asm-generic/cacheflush.h lib/iov_iter.c \
+  mm/process_vm_access.c mm/rmap.c
 echo "Applied KWFEX TTY proof and exact-PFN write hooks tree=$(git -C "$LINUX_SRC" write-tree)"

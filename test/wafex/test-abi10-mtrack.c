@@ -90,7 +90,63 @@ static void test_abi_default_off_and_pre_store(void) {
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
 
+    // A broad kernel write span cannot take the exact-PFN shortcut; KWFEX
+    // uses the full fail-closed physical invalidation before returning.
+    assert(kwfex_abi10_mtrack_record_mapping(
+        &cpu, asid, va, pfn,
+        KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |
+            KWFEX_MTRACK_MAP_EXEC,
+        KWFEX_MTRACK_PROOF_REQUIRED, &desc));
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 1u);
+    assert(kwfex_abi10_kernel_write_begin(
+        &cpu, host, 65ULL * 4096ULL));
+    assert(last_pfn_start == 0ULL && last_pfn_end == UINT64_MAX);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
+    assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
+
     // A full mapping proof can re-arm after the kernel write completed.
+    assert(kwfex_abi10_mtrack_record_mapping(
+        &cpu, asid, va, pfn,
+        KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |
+            KWFEX_MTRACK_MAP_EXEC,
+        KWFEX_MTRACK_PROOF_REQUIRED, &desc));
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 1u);
+
+    // KWSHM becomes active before attach returns: all tracked code is
+    // invalidated and the PFN cannot be guarded for the export lifetime.
+    const uint64_t before_export_gen = desc.content_gen;
+    kwfex_abi10_mtrack_kwshm_export_change(&cpu, 1);
+    assert(tracker->mtrack_kwshm_exports == 1u);
+    assert(last_pfn_start == 0ULL && last_pfn_end == UINT64_MAX);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
+    assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
+           desc.content_gen > before_export_gen);
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 0u);
+    const uint64_t before_export_end = desc.content_gen;
+    kwfex_abi10_mtrack_kwshm_export_change(&cpu, -1);
+    assert(tracker->mtrack_kwshm_exports == 0u);
+    assert(last_pfn_start == 0ULL && last_pfn_end == UINT64_MAX);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
+    assert(desc.content_gen > before_export_end &&
+           desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
+    assert(kwfex_abi10_mtrack_record_mapping(
+        &cpu, asid, va, pfn,
+        KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |
+            KWFEX_MTRACK_MAP_EXEC,
+        KWFEX_MTRACK_PROOF_REQUIRED, &desc));
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 1u);
+
+    const uint64_t before_mapping_gen = desc.mapping_gen;
+    kwfex_abi10_mtrack_mapping_changed(
+        &cpu, 0x100000ULL + (pfn << 12), 4096ULL);
+    assert(last_pfn_start == pfn && last_pfn_end == pfn + 1u);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
+    assert(desc.mapping_gen > before_mapping_gen &&
+           desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
     assert(kwfex_abi10_mtrack_record_mapping(
         &cpu, asid, va, pfn,
         KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |

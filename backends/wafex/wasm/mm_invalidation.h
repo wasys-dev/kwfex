@@ -55,7 +55,9 @@ int kwfex_mm_targeted_invalidation_enabled(void);
 
 // ExternalMM MTrack ABI v1 is runtime opt-in. Every missing proof, table
 // overflow, or generation exhaustion leaves the mapping transient.
+#ifndef KWFEX_MTRACK_PAGE_CAP
 #define KWFEX_MTRACK_PAGE_CAP         256u
+#endif
 #define KWFEX_MTRACK_PAGE_TRANSIENT   0u
 #define KWFEX_MTRACK_PAGE_CODE_GUARD  (1u << 0)
 #define KWFEX_MTRACK_PAGE_WRITE_PENDING (1u << 1)
@@ -427,7 +429,8 @@ struct kwfex_mm_tracker {
     uint32_t mtrack_page_count;
     uint32_t mtrack_fail_closed;
     uint32_t mtrack_ring_lost;
-    uint32_t mtrack_reserved[2];
+    uint32_t mtrack_kwshm_exports;
+    uint32_t mtrack_reserved;
     uint64_t mtrack_next_mapping_gen;
     uint64_t mtrack_next_content_gen;
     uint64_t mtrack_next_token;
@@ -557,6 +560,8 @@ void kwfex_mm_mtrack_set_wafex_barrier_ready(struct kwfex_mm_tracker *t,
                                               uint32_t ready);
 void kwfex_mm_mtrack_set_writer_hooks(struct kwfex_mm_tracker *t,
                                       uint32_t hook_mask);
+int kwfex_mm_mtrack_kwshm_export_change(struct kwfex_mm_tracker *t,
+                                        int delta);
 int kwfex_mm_mtrack_record_mapping(struct kwfex_mm_tracker *t,
                                    uint64_t asid, uint64_t va_page,
                                    uint64_t phys_pfn, uint32_t mapping_flags,
@@ -587,12 +592,16 @@ void kwfex_mm_mtrack_abort_pfn(struct kwfex_mm_tracker *t,
                                uint64_t phys_pfn);
 void kwfex_mm_mtrack_unmap(struct kwfex_mm_tracker *t,
                            uint64_t asid, uint64_t va_page);
-void kwfex_mm_mtrack_mark_range_transient(struct kwfex_mm_tracker *t,
-                                           uint64_t asid,
-                                           uint64_t va_start,
-                                           uint64_t va_end);
+uint32_t kwfex_mm_mtrack_mark_range_transient(struct kwfex_mm_tracker *t,
+                                              uint64_t asid,
+                                              uint64_t va_start,
+                                              uint64_t va_end);
 void kwfex_mm_mtrack_mark_all_transient(struct kwfex_mm_tracker *t,
                                         uint32_t lost_notification);
+uint32_t kwfex_mm_mtrack_mapping_changed_pfns(struct kwfex_mm_tracker *t,
+                                              uint64_t phys_pfn_start,
+                                              uint64_t phys_pfn_end);
+void kwfex_mm_mtrack_mapping_changed_all(struct kwfex_mm_tracker *t);
 
 // Call at entry to kw_x86_run. Synchronizes pgd, atomically consumes *flush_all
 // (if non-null), and applies the conservative syscall-return barrier if set.

@@ -168,6 +168,13 @@ if grep -qx 'CONFIG_SMP=y' "$kernel_out/.config" ||
   echo "Wafex v1.9 SnapshotDispatch is single-vCPU; Track B requires CONFIG_NR_CPUS=1" >&2
   exit 2
 fi
+"$LINUX_SRC/scripts/config" --file "$kernel_out/.config" --enable KWSHM
+"${make_cmd[@]}" olddefconfig
+python3 "$here/../../scripts/hybrid/verify-kernel-mtrack-hooks.py" \
+  "$LINUX_SRC" "$kernel_out/.config"
+grep -qx 'CONFIG_KWSHM=y' "$kernel_out/.config" || {
+  echo "MTrack requires the kwshm export lifetime hook in the Linux build" >&2; exit 2;
+}
 kernel_atomics=0
 if [[ ${KW_ATOMICS:-0} == 1 ]]; then kernel_atomics=1; fi
 
@@ -277,6 +284,7 @@ common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdli
   -Wall -Wextra -Werror -Wno-override-module
   -I"$UNKERNEL/include" -I"$WAFEX_CPU" -I"$include_root"
   -I"$here/../../include" -I"$here/wasm")
+common+=(-DKWFEX_MTRACK_PAGE_CAP=131072u -DKWFEX_ABI10_MAX_CPUS=1u)
 case ${KWFEX_HARD_FLUSH_DIAG:-0} in
   0) ;;
   1) common+=(-DKWFEX_HARD_FLUSH_DIAG=1) ;;
@@ -374,7 +382,8 @@ for source in "${stack_bitcode_objects[@]}"; do
     echo "STACK_AUDIT_NO_FUNCTIONS $source"
   fi
 done
-"$tc/clang" "${common[@]}" -msimd128 -c "$here/wasm/abi10_cpu_backend.c" -o "$out/abi10_cpu_backend.o"
+"$tc/clang" "${common[@]}" -DKWFEX_MTRACK_KERNEL_HOOKS_VERIFIED=1 \
+  -msimd128 -c "$here/wasm/abi10_cpu_backend.c" -o "$out/abi10_cpu_backend.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/abi10_mm_glue.c" -o "$out/abi10_mm_glue.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/mm_invalidation.c" -o "$out/mm_invalidation.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/kwfex_abi10_forwarders.c" -o "$out/kwfex_abi10_forwarders.o"
@@ -383,8 +392,8 @@ done
   -c "$here/wasm/slot_manager.c" -o "$out/slot_manager.o"
 python3 "$here/../../test/wafex/verify-wasm-stack.py" "$wasm_objdump" \
   "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/kwfex_glue.o"
-[[ $("$tc/llvm-nm" "$out/abi10_cpu_backend.o" | awk '$2 == "T" && $3 ~ /^kw_x64_/ { n++ } END { print n+0 }') == 9 ]] || {
-  echo "ABI 10 adapter does not define exactly nine kw_x64_* entries" >&2; exit 1;
+[[ $("$tc/llvm-nm" "$out/abi10_cpu_backend.o" | awk '$2 == "T" && $3 ~ /^kw_x64_/ { n++ } END { print n+0 }') == 12 ]] || {
+  echo "ABI 10 adapter does not define exactly twelve kw_x64_* entries" >&2; exit 1;
 }
 
 archive="$out/libkwemu_hybrid.a"

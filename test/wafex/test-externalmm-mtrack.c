@@ -142,6 +142,17 @@ static void test_unproven_and_kernel_writer_fallbacks(void) {
     assert(kwfex_mm_mtrack_describe(&tracker, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
            desc.content_gen > kernel_content_before);
+    desc = record_page(asid, va, pfn, rwx_flags, complete_proof);
+    assert(kwfex_mm_mtrack_arm_pfn(&tracker, pfn, 1u,
+                                   complete_proof) == 1u);
+    kernel_probe.calls = 0u;
+    const uint64_t wide_write_content_before = desc.content_gen;
+    assert(!kwfex_mm_mtrack_kernel_write_begin(
+        &tracker, pfn, pfn + 65u, invalidate_before_store, &kernel_probe));
+    assert(kernel_probe.calls == 0u);
+    assert(kwfex_mm_mtrack_describe(&tracker, asid, va, &desc));
+    assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
+           desc.content_gen > wide_write_content_before);
     kernel_byte = 0x29u;
     kwfex_mm_on_kernel_write_range(&tracker, pfn, pfn + 1u);
     assert(kernel_byte == 0x29u);
@@ -160,6 +171,29 @@ static void test_unproven_and_kernel_writer_fallbacks(void) {
     assert(kwfex_mm_mtrack_describe(&tracker, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
            desc.content_gen > before);
+
+    // A live KWSHM export disarms every tracked page before host attach and
+    // blocks re-arming until the last export has detached.
+    assert(kwfex_mm_mtrack_kwshm_export_change(&tracker, 1));
+    assert(tracker.mtrack_kwshm_exports == 1u);
+    assert(kwfex_mm_mtrack_describe(&tracker, asid, va, &desc));
+    assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
+           desc.content_gen > before);
+    assert(kwfex_mm_mtrack_arm_pfn(&tracker, pfn, 1u,
+                                   complete_proof) == 0u);
+    assert(kwfex_mm_mtrack_kwshm_export_change(&tracker, 1));
+    assert(tracker.mtrack_kwshm_exports == 2u);
+    assert(kwfex_mm_mtrack_kwshm_export_change(&tracker, -1));
+    assert(tracker.mtrack_kwshm_exports == 1u);
+    const uint64_t before_last_export_drop = desc.content_gen;
+    assert(kwfex_mm_mtrack_kwshm_export_change(&tracker, -1));
+    assert(tracker.mtrack_kwshm_exports == 0u);
+    assert(kwfex_mm_mtrack_describe(&tracker, asid, va, &desc));
+    assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
+           desc.content_gen > before_last_export_drop);
+    desc = record_page(asid, va, pfn, rwx_flags, complete_proof);
+    assert(kwfex_mm_mtrack_arm_pfn(&tracker, pfn, 1u,
+                                   complete_proof) == 1u);
 }
 
 static void test_mapping_changes_and_pfn_reuse(void) {
@@ -201,6 +235,18 @@ static void test_mapping_changes_and_pfn_reuse(void) {
     assert(kwfex_mm_mtrack_arm_pfn(&tracker, 0xf10ULL, 1u,
                                    complete_proof) == 0u);
 
+    struct kwfex_mtrack_page_desc_v1 before_alias_change =
+        record_page(asid, 0x431000ULL, 0xf12ULL, rwx_flags, complete_proof);
+    assert(kwfex_mm_mtrack_arm_pfn(&tracker, 0xf12ULL, 1u,
+                                   complete_proof) == 1u);
+    assert(kwfex_mm_mtrack_mapping_changed_pfns(
+               &tracker, 0xf12ULL, 0xf13ULL) == 1u);
+    struct kwfex_mtrack_page_desc_v1 after_alias_change;
+    assert(kwfex_mm_mtrack_describe(&tracker, asid, 0x431000ULL,
+                                    &after_alias_change));
+    assert(after_alias_change.mapping_gen > before_alias_change.mapping_gen &&
+           after_alias_change.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
+
     // Unmap removes one alias and invalidates every remaining PFN guard.
     const uint64_t alias_va = 0x930000ULL;
     (void)record_page(asid, alias_va, 0xf20ULL, rwx_flags, complete_proof);
@@ -215,6 +261,20 @@ static void test_mapping_changes_and_pfn_reuse(void) {
     assert(rx.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
            kwfex_mm_mtrack_arm_pfn(&tracker, 0xf20ULL, 1u,
                                    0u) == 0u);
+
+    const uint64_t before_full_change = rx.mapping_gen;
+    kwfex_mm_mtrack_mapping_changed_all(&tracker);
+    assert(kwfex_mm_mtrack_describe(&tracker, asid, alias_va + 0x1000ULL,
+                                    &rx));
+    assert(rx.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
+           rx.mapping_gen > before_full_change);
+    const uint64_t before_wide_range = rx.mapping_gen;
+    assert(kwfex_mm_mtrack_mark_range_transient(
+               &tracker, asid, alias_va, alias_va + 65ULL * 4096ULL) == 1u);
+    assert(kwfex_mm_mtrack_describe(&tracker, asid, alias_va + 0x1000ULL,
+                                    &rx));
+    assert(rx.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
+           rx.mapping_gen > before_wide_range);
 }
 
 static void test_fail_closed_overflow_and_callback(void) {
