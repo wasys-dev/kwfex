@@ -5,17 +5,18 @@ set -euo pipefail
 test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
 # The freestanding runtime must use table64 indirect-call selectors.
 test "${KWFEX_CIR_TRIAL:-0}" = 1
-# H3 W531: wasys-dev/wafex#157 (Pre-RA cold IR export), run 52487546819; both
-# archives from the same tested merge. compiler.wasm below is the separate
-# Pre-RA-only cir-prera-compiler.wasm (no ColdIR2BExport.cpp linked).
-rev=56272ca3c1fd2388e983c987b1a9ddccf7c9f2f7
-hash=ab737dafb2013321a19ba2e606ea6be2280516d78c334b426fb618aad75b844a
+# H3 W532: wasys-dev/wafex#157 (Pre-RA cold IR + linked multiblock JIT fallback,
+# CAP=2048), run 52492171171; both archives from the same tested merge.
+# compiler.wasm below is the separate Pre-RA-only cir-prera-compiler.wasm
+# (no ColdIR2BExport.cpp linked).
+rev=81b2583188a2099703a278499ddf0f047097890d
+hash=87c7f4395a9f2cbeb0a4153dee8400f79cf9300f7bccb6224544bc5e2bad14c6
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
-gh api repos/wasys-dev/wafex/actions/artifacts/18129109721/zip >"$archive"
+gh api repos/wasys-dev/wafex/actions/artifacts/18133465570/zip >"$archive"
 echo "$hash  $archive" | sha256sum -c -
-gh api repos/wasys-dev/wafex/actions/artifacts/18130138030/zip >"$TOOLCHAIN/trial.zip"
-echo "126819bc8a07c3c53d070d6b62b1f66248f5cc1c1415f61104b6b71ed269d36e  $TOOLCHAIN/trial.zip" | sha256sum -c -
+gh api repos/wasys-dev/wafex/actions/artifacts/18131623689/zip >"$TOOLCHAIN/trial.zip"
+echo "8af97e0f090cc71219718da3a780f079a028ed85d4b1e096aab278b11f737b54  $TOOLCHAIN/trial.zip" | sha256sum -c -
 unset GH_TOKEN
 mkdir "$WAFEX_CPU"
 unzip -q "$archive" -d "$WAFEX_CPU"
@@ -25,7 +26,7 @@ echo "$rev" >"$WAFEX_CPU/WAFEX_INT_COMMIT"
 unzip -q "$TOOLCHAIN/trial.zip" -d "$TOOLCHAIN/trial"
 test "$(cat "$TOOLCHAIN/trial/cir-linux/revision.txt")" = "$rev"
 cp -R "$TOOLCHAIN/trial/cir-linux" "$WAFEX_CPU/"
-test "$(sha256sum "$TOOLCHAIN/trial/cir-prera-compiler.wasm" | cut -d" " -f1)" = 6c812ceddf3012d0eb1345f11635d1a2325173d29099fbbbb9f1c0e7baac825e
+test "$(sha256sum "$TOOLCHAIN/trial/cir-prera-compiler.wasm" | cut -d" " -f1)" = 066e7231db141afa875331fc5205e6cba2c721d4898bd709f2a123c68bf5ce78
 cp "$TOOLCHAIN/trial/cir-prera-compiler.wasm" "$WAFEX_CPU/compiler.wasm"
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
 # These parameters are pinned by the referenced build's staging script and

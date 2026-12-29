@@ -21,6 +21,7 @@ const {OUT, UNKERNEL, WAFEX_CPU, SLOT_HOST, EXPECTED_OUT,
        WAFEX_CIR_READ_ONLY = '0',
        WAFEX_CIR_STRICT_REBIND = '0',
        WAFEX_CIR_PROMOTE_THRESHOLD = '4',
+       MEMORY_MIB = '256',
        MEM32_TABLE32 = '0',
        KERNEL_WASM = `${OUT}/kernel.wasm`,
        KERNEL32_WASM = `${OUT}/kernel32.wasm`} = process.env;
@@ -60,8 +61,13 @@ const multiblockEnabled = mode0Enabled && multiblockRequested;
 const tailChainingEnabled = mode0Enabled && tailChainingRequested;
 const hoistFastMem = multiblockEnabled && hoistFastMemRequested;
 const inlineTlb = hoistFastMem && inlineTlbRequested;
-assert(!cirEnabled || (mode0Enabled && !multiblockEnabled && !tailChainingEnabled),
-  'WAFEX_PRERA_CIR=1 requires WAFEX_MODE0_CACHE=1 and single-block dispatch (WAFEX_MULTIBLOCK=0)');
+const memoryMiB = Number(MEMORY_MIB);
+assert(Number.isSafeInteger(memoryMiB) && memoryMiB >= 128 && memoryMiB <= 2048,
+  'MEMORY_MIB must be an integer in 128..2048');
+assert(!cirEnabled || mode0Enabled,
+  'WAFEX_PRERA_CIR=1 requires WAFEX_MODE0_CACHE=1');
+assert(!(cirEnabled && cirReadOnly && (multiblockEnabled || tailChainingEnabled)),
+  'WAFEX_CIR_READ_ONLY=1 requires single-block dispatch (WAFEX_MULTIBLOCK=0)');
 const configuredMaxInstructions = multiblockEnabled ? 64 : 32;
 assert(!hoistFastMemRequested || multiblockRequested,
   'hoistFastMem is only enabled with the multiblock opt-in in this harness');
@@ -75,7 +81,7 @@ const {Kernel} = await import(pathToFileURL(`${UNKERNEL}/js/core/kernel.ts`));
 const {createKernel} = await import(pathToFileURL(`${UNKERNEL}/js/node.ts`));
 const {createSnapshotCompiler} = await import(pathToFileURL(`${WAFEX_CPU}/snapshot-compiler.mjs`));
 const snapshotBlock = await import(pathToFileURL(`${WAFEX_CPU}/snapshot-block.mjs`));
-const {createWafexHostRuntime} = await import(pathToFileURL(SLOT_HOST));
+const {createWafexHostRuntime, createWafexBranchPageImports} = await import(pathToFileURL(SLOT_HOST));
 
 function uleb(bytes, pos) {
   let value = 0, shift = 0;
@@ -272,6 +278,15 @@ const hostRuntime = await createWafexHostRuntime(() => kernelRef, {
   fastInstantiate: true,
   validateImports: true,
 });
+const bpBridge = typeof createWafexBranchPageImports === 'function'
+  ? createWafexBranchPageImports(compiler, () => memory, {
+      multiblock: multiblockEnabled,
+      hoistFastMem,
+      inlineTlb,
+      tailChaining: tailChainingEnabled,
+      mem32Table32: MEM32_TABLE32 === '1',
+    })
+  : null;
 const originalImports = Kernel.prototype.imports;
 Kernel.prototype.imports = function () {
   const all = originalImports.call(this);
@@ -295,10 +310,8 @@ Kernel.prototype.imports = function () {
     },
     multiblock_enabled: () => dispatcherMode,
     take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,
-    // v1.9.40+ 2-page branch-trace hooks are imported by the kernel but only
-    // called when branchPage is enabled; this harness keeps branchPage OFF.
-    get_requested_branch_page: () => 0n,
-    compile_snapshot_2page: () => 0,
+    get_requested_branch_page: bpBridge ? bpBridge.get_requested_branch_page : (() => 0n),
+    compile_snapshot_2page: bpBridge ? bpBridge.compile_snapshot_2page : (() => 0),
     compile_snapshot: (pc, ptr, length, countPtr, output, capacity, maxInstructions) => {
       const guestBytes = Buffer.from(new Uint8Array(memory.buffer, Number(ptr), Number(length)));
       const requestedLimit = Math.min(configuredMaxInstructions, Number(maxInstructions));
@@ -323,8 +336,16 @@ Kernel.prototype.imports = function () {
               coldTrial: true,
               coldProbe: cirReadOnly,
               coldReadOnly: cirReadOnly,
+              multiblock: multiblockEnabled,
+              tailChaining: tailChainingEnabled,
+              hoistFastMem,
+              inlineTlb,
               mem32Table32: MEM32_TABLE32 === '1',
             });
+          if (cold.needBranchPage !== undefined) {
+            bpBridge?.noteNeedBranchPage?.(cold.needBranchPage);
+            return 5;
+          }
           if (cold.needPage !== undefined) {
             ++cirNeedPage;
             return -1;
@@ -374,6 +395,10 @@ Kernel.prototype.imports = function () {
             mem32Table32: MEM32_TABLE32 === '1',
           });
       }
+      if (compiled.needBranchPage !== undefined) {
+        bpBridge?.noteNeedBranchPage?.(compiled.needBranchPage);
+        return 5;
+      }
       if (compiled.needPage !== undefined) return -1;
       if (compiled.block.length > Number(capacity)) return 0;
       const blockWidth = assertCompiledBlockWidth(
@@ -421,7 +446,7 @@ try {
     initrd: initrdBytes,
     ...(DISTRO ? {distro: DISTRO} : {}),
     cmdline: CMDLINE ?? 'console=hvc0 rdinit=/init',
-    memoryMiB: 256,
+    memoryMiB,
     net: false,
     vsock: false,
     jit: true,
