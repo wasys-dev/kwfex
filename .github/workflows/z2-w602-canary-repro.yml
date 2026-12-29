@@ -28,13 +28,13 @@ jobs:
           node-version: '25.9.0'
       - name: Install musl-tools, cpio, wabt
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
-      - name: Run full matrix with mkdir + runtime wrap + blk-280 wat
+      - name: Diff mi=14 vs mi=15 blocks + scan all 16384 TLB slots + blk-280 wat + objdump
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/z2-w602"
-          mkdir -p "$OUT/guest" "$OUT/k17" "$OUT/wafex" "$OUT/d64"
+          mkdir -p "$OUT/guest" "$OUT/k17" "$OUT/wafex" "$OUT/d15" "$OUT/d14"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-init.c -o "$OUT/guest/init"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector -nostdlib test/wafex/track-b-minimal.S -o "$OUT/guest/minimal"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-musl.c -o "$OUT/guest/musl-probe"
@@ -56,7 +56,7 @@ jobs:
           fi
           CMPL17="$(find "$OUT/k17" -name 'compiler.wasm' -type f | head -n 1 || true)"
           if [[ -n "$CMPL17" ]]; then cp -f "$CMPL17" "$OUT/wafex/compiler.wasm"; fi
-          # Wrap runtime exports in slot_host.mjs
+          # Patch slot_host.mjs: count runtime calls + watch 0xb8f49c
           python3 - <<'PY'
           from pathlib import Path
           sp = Path('backends/wafex/wasm/slot_host.mjs')
@@ -64,23 +64,24 @@ jobs:
           needle = "const collected = runtime ? null : collectExternalRuntimeExports(e, {general, tailChaining});"
           repl = needle + """
               if (process.env.Z2_WRAP_RT === '1' && collected && collected.runtime) {
-                let prevHi = 0;
+                let prevHi = 0, rtCalls = 0;
                 const memRef = () => (typeof memory === 'function' ? memory() : memory) ?? e.memory;
                 for (const k of Object.keys(collected.runtime)) {
                   const orig = collected.runtime[k];
                   if (typeof orig !== 'function') continue;
                   collected.runtime[k] = (...args) => {
+                    rtCalls++;
                     const mb = memRef()?.buffer;
                     const before = (mb && (0xb8f49c < mb.byteLength)) ? new Uint32Array(mb)[0xb8f49c >> 2] : 0;
                     if (before !== prevHi) {
-                      console.error(`Z2_RT_BEFORE[${k}] 0xb8f49c: 0x${prevHi.toString(16)} -> 0x${before.toString(16)} args=${args.map(a => typeof a === 'bigint' ? '0x'+a.toString(16) : String(a)).join(',')}`);
+                      console.error(`Z2_RT_BEFORE[${k}] n=${rtCalls} 0xb8f49c: 0x${prevHi.toString(16)} -> 0x${before.toString(16)} args=${args.map(a => typeof a === 'bigint' ? '0x'+a.toString(16) : String(a)).join(',')}`);
                       prevHi = before;
                     }
                     const res = orig(...args);
                     const mb2 = memRef()?.buffer;
                     const after = (mb2 && (0xb8f49c < mb2.byteLength)) ? new Uint32Array(mb2)[0xb8f49c >> 2] : 0;
                     if (after !== prevHi) {
-                      console.error(`Z2_RT_DURING[${k}] 0xb8f49c: 0x${prevHi.toString(16)} -> 0x${after.toString(16)} args=${args.map(a => typeof a === 'bigint' ? '0x'+a.toString(16) : String(a)).join(',')} res=${typeof res === 'bigint' ? '0x'+res.toString(16) : String(res)}`);
+                      console.error(`Z2_RT_DURING[${k}] n=${rtCalls} 0xb8f49c: 0x${prevHi.toString(16)} -> 0x${after.toString(16)} args=${args.map(a => typeof a === 'bigint' ? '0x'+a.toString(16) : String(a)).join(',')} res=${typeof res === 'bigint' ? '0x'+res.toString(16) : String(res)}`);
                       prevHi = after;
                     }
                     return res;
@@ -96,20 +97,53 @@ jobs:
           from pathlib import Path
           p = Path('test/wafex/verify-track-b-elf.mjs')
           t = p.read_text()
+          # Dump ALL blocks when Z2_DUMP_ALL=1
+          t = t.replace(
+              "if (process.env.Z2_DUMP_DIR && (pc === 0x402cf0n || pc === 0x402cfd || pc === 0x402cb4n || pc === 0x402cfdn || (compiledBlocks >= 275 && compiledBlocks <= 284))) {",
+              "if (process.env.Z2_DUMP_DIR) {",
+              1,
+          )
+          t = t.replace(
+              "writeFileSync(`${process.env.Z2_DUMP_DIR}/blk-${compiledBlocks}-0x${pc.toString(16)}.wasm`, compiled.block);",
+              "writeFileSync(`${process.env.Z2_DUMP_DIR}/blk-0x${pc.toString(16)}.wasm`, compiled.block);",
+              1,
+          )
+          # Full 16384-slot Cache scan + exact exit print on EVERY exit!
+          full_scan = """
+            console.error(`Z2_EXIT[${z2Label}] reason=${exit.reason} rip=0x${(exit.rip??0n).toString(16)} sig=${exit.sig??0} blocks=${compiledBlocks} serialTail=${JSON.stringify(serial.slice(-200))}`);
+            if (memory) {
+              const u64 = new BigUint64Array(memory.buffer);
+              const u32 = new Uint32Array(memory.buffer);
+              let g2 = 0, b2 = 0;
+              for (let slot = 0; slot < 16384; slot++) {
+                const off = 0xb873c0 + slot * 32;
+                if (off + 32 > memory.buffer.byteLength) break;
+                const gp = u64[off >> 3];
+                if (gp === 0n) continue;
+                const hp = u64[(off + 8) >> 3];
+                const pr = u32[(off + 16) >> 2];
+                const ep = u32[(off + 20) >> 2];
+                const hd = u64[(off + 24) >> 3];
+                const exp = (hp - gp) & 0xffffffffffffffffn;
+                if (pr >= 1 && pr <= 7 && ep > 0 && ep < 0x100000) {
+                  if (hd === exp) g2++;
+                  else {
+                    b2++;
+                    if (b2 <= 16) console.error(`  Z2_SLOT_BAD[${z2Label}] slot=0x${slot.toString(16)} @0x${off.toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} p=${pr} ep=${ep} hd=0x${hd.toString(16)} exp=0x${exp.toString(16)}`);
+                  }
+                }
+              }
+              console.error(`Z2_ALLSLOTS[${z2Label}] good=${g2} bad=${b2}`);
+            }
+          """
           t = t.replace(
               "if (process.env.Z2_SCAN_ALWAYS === '1' || exit.reason !== 'halt') {",
-              "z2ScanCache('EXIT', 16); z2ScanAnyBad('EXIT');\n  if (false) {",
+              full_scan + "\n  if (false) {",
               1,
           )
-          t = t.replace(
-              "console.log(JSON.stringify(",
-              "z2ScanCache('HALT', 16); z2ScanAnyBad('HALT');\nconsole.log(JSON.stringify(",
-              1,
-          )
-          # Also dump blk-280/281/282 check: ensure Z2_EXIT_SCAN runs right after writeFileSync('track-b-serial.log')
           t = t.replace(
               "writeFileSync(`${OUT}/track-b-serial.log`, serial);",
-              "writeFileSync(`${OUT}/track-b-serial.log`, serial);\nz2ScanCache('FIN', 16); z2ScanAnyBad('FIN');",
+              "writeFileSync(`${OUT}/track-b-serial.log`, serial);\n" + full_scan.replace("z2Label", "z2Label"),
               1,
           )
           p.write_text(t)
@@ -120,23 +154,43 @@ jobs:
           K32="$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)"
           BASE="$OUT"
           run_one() {
-            local lbl="$1" kw="$2" m32="$3" mi="$4" dumpdir="$5" nodeflags="$6" wraprt="$7"
+            local lbl="$1" kw="$2" m32="$3" mi="$4" dumpdir="$5" wraprt="$6"
             mkdir -p "$BASE/r_$lbl"
             set +e
-            OUT="$BASE/r_$lbl" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$BASE/guest/init.cpio" WORKLOAD="$lbl" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$kw" KERNEL32_WASM="$K32" MEM32_TABLE32="$m32" WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS="$mi" Z2_WATCH=1 Z2_SCAN_ALWAYS=1 Z2_WRAP_RT="$wraprt" Z2_DUMP_DIR="$dumpdir" timeout 90 node $nodeflags test/wafex/verify-track-b-elf.mjs > "$BASE/r_$lbl.out" 2> "$BASE/r_$lbl.err"
+            OUT="$BASE/r_$lbl" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$BASE/guest/init.cpio" WORKLOAD="$lbl" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$kw" KERNEL32_WASM="$K32" MEM32_TABLE32="$m32" WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS="$mi" Z2_WATCH=1 Z2_SCAN_ALWAYS=1 Z2_WRAP_RT="$wraprt" Z2_DUMP_DIR="$dumpdir" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$BASE/r_$lbl.out" 2> "$BASE/r_$lbl.err"
             local rc=$?
             set -e
-            echo "=== $lbl rc=$rc flags='$nodeflags' wrap=$wraprt ==="
-            grep -E 'Z2_|BAD!|RuntimeError|rip=|unhandled trap' "$BASE/r_$lbl.err" | head -n 45 || true
+            echo "=== $lbl rc=$rc wrap=$wraprt ==="
+            grep -E 'Z2_|BAD!|RuntimeError' "$BASE/r_$lbl.err" | head -n 50 || true
             if [[ "$rc" != "0" ]]; then
               tail -n 6 "$BASE/r_$lbl.err" || true
             fi
           }
-          run_one "w64_mi15_wrap" "$K64" 0 15 "$BASE/d64" "" 1
-          run_one "w32_mi15" "$K32" 1 15 "" "" 0
-          run_one "w64_mi14" "$K64" 0 14 "" "" 0
-          run_one "w64_mi64" "$K64" 0 64 "" "" 0
-          if [[ -f "$BASE/d64/blk-280-0x402cb4.wasm" ]]; then
-            echo "=== FULL blk-280-0x402cb4.wat ==="
-            wasm2wat --enable-all "$BASE/d64/blk-280-0x402cb4.wasm"
+          run_one "w64_mi15" "$K64" 0 15 "$BASE/d15" 0
+          run_one "w64_mi14" "$K64" 0 14 "$BASE/d14" 0
+          run_one "w64_mi15_wrap" "$K64" 0 15 "" 1
+          run_one "w64_mi64" "$K64" 0 64 "" 0
+          echo "=== BLOCKS DIFFERENT BETWEEN d14 AND d15 ==="
+          python3 - "$BASE/d14" "$BASE/d15" <<'PY'
+          import pathlib, sys
+          d14, d15 = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          f14 = {p.name: p.read_bytes() for p in d14.glob('blk-*.wasm')}
+          f15 = {p.name: p.read_bytes() for p in d15.glob('blk-*.wasm')}
+          diffs = []
+          for name in sorted(set(f14) & set(f15)):
+              if f14[name] != f15[name]:
+                  diffs.append((name, len(f14[name]), len(f15[name])))
+          print(f'common={len(set(f14)&set(f15))} only14={sorted(set(f14)-set(f15))[:10]} only15={sorted(set(f15)-set(f14))[:10]} diffs={len(diffs)}')
+          for n, a, b in diffs:
+              print(f'  DIFF {n}: mi14={a}B mi15={b}B')
+          PY
+          echo "=== OBJDUMP musl-probe 0x402c80..0x402d40 ==="
+          objdump -d --start-address=0x402c80 --stop-address=0x402d40 "$OUT/guest/musl-probe" || true
+          echo "=== OBJDUMP init 0x402620..0x402650 ==="
+          objdump -d --start-address=0x402610 --stop-address=0x402640 "$OUT/guest/init" || true
+          if [[ -f "$BASE/d15/blk-0x402cb4.wasm" ]]; then
+            echo "=== FULL d15/blk-0x402cb4.wat ==="
+            wasm2wat --enable-all "$BASE/d15/blk-0x402cb4.wasm" | sed -n '1,260p'
+            echo "--- blk-0x402cb4.wat part 2 ---"
+            wasm2wat --enable-all "$BASE/d15/blk-0x402cb4.wasm" | sed -n '261,600p'
           fi
