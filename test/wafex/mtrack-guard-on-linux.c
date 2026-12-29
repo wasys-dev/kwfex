@@ -89,9 +89,16 @@ __attribute__((noreturn)) void _start(void) {
     u8 resume = 0u;
     if (linux_call3(0, 0, (isize)&resume, 1) != 1)
         FAIL("MTRACK_GUEST_FAIL hot_resume\n", 33);
+    static const char resume_ready[] = "MTRACK_GUEST_STAGE resume_returned\n";
+    output(resume_ready, sizeof(resume_ready) - 1u);
 
     hot_bytes[1] = 43u; // the exact guest write address is 0x400123
-    if (hot() != 43)
+    static const char scalar_stored[] = "MTRACK_GUEST_STAGE scalar_stored\n";
+    output(scalar_stored, sizeof(scalar_stored) - 1u);
+    const int scalar_result = hot();
+    static const char scalar_executed[] = "MTRACK_GUEST_STAGE scalar_executed\n";
+    output(scalar_executed, sizeof(scalar_executed) - 1u);
+    if (scalar_result != 43)
         FAIL("MTRACK_GUEST_FAIL scalar\n", 12);
 
     const u8 vector_bytes[16] = {
