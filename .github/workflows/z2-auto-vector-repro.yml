@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: MIT
+name: Z2 W601 Auto-Vector Native vs Wafex Repro
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  repro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 81da182fb05da2259df2f1fc886f75b24cbddd40
+          persist-credentials: false
+          path: upstream
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.9.0'
+      - name: Install LLVM 22 clang/lld/objdump
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" | grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
+      - name: Build exact C2 5752b687 + 4 minimal variants and disassemble
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/z2-w601"
+          mkdir -p "$OUT"
+          CFLAGS="--target=x86_64-unknown-linux-gnu -std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -mno-red-zone -nostdlib"
+          LDFLAGS="-static -no-pie --image-base=0x10000000 -z noexecstack -e _start"
+          build() {
+            local name=$1 src=$2 extra=$3
+            clang-22 $CFLAGS $extra -c "$src" -o "$OUT/$name.o"
+            ld.lld-22 $LDFLAGS "$OUT/$name.o" -o "$OUT/$name"
+          }
+          build c2_5752b687_exact test/wafex/z2-w601-c2-5752b687-copy.c ""
+          build min_c_start       test/wafex/z2-w601-auto-vec.c ""
+          build min_asm_start     test/wafex/z2-w601-auto-vec.c "-DUSE_ASM_START"
+          build min_force_align   test/wafex/z2-w601-auto-vec.c "-DUSE_FORCE_ALN"
+          build min_static_const  test/wafex/z2-w601-auto-vec.c "-DUSE_STATIC"
+          clang-22 $CFLAGS -c test/wafex/z2-w601-init.c -o "$OUT/init.o"
+          ld.lld-22 $LDFLAGS "$OUT/init.o" -o "$OUT/init"
+          echo "=== DISASM C2 5752b687 EXACT AROUND 0x10001874 ==="
+          llvm-objdump-22 -d --start-address=0x10001860 --stop-address=0x10001898 "$OUT/c2_5752b687_exact" || true
+          echo "=== DISASM C2 5752b687 _start PROLOGUE + MOVAPS/MOVDQA ==="
+          llvm-objdump-22 -d "$OUT/c2_5752b687_exact" | grep -E '<_start>:|sub.*%rsp|and.*%rsp|push|movaps|movdqa|movdqu' | head -n 45
+          for n in min_c_start min_asm_start min_force_align min_static_const; do
+            echo "=== DISASM $n ==="
+            llvm-objdump-22 -d "$OUT/$n"
+          done
+      - name: Run all 5 variants on NATIVE x86-64 Linux
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/z2-w601"
+          for n in c2_5752b687_exact min_c_start min_asm_start min_force_align min_static_const; do
+            set +e
+            "$OUT/$n" > "$OUT/native-$n.out" 2>&1
+            rc=$?
+            set -e
+            echo "Z2_W601_NATIVE_RC $n rc=$rc"
+            sed 's/^/  /' "$OUT/native-$n.out"
+          done
+          python3 - "$OUT" <<'PY'
+          import os, pathlib, signal, subprocess, sys
+          out = pathlib.Path(sys.argv[1])
+          # Capture exact si_addr/si_code/fault_rip via gdb if available? Just verify via /usr/bin/env
+          for n in ('c2_5752b687_exact', 'min_c_start'):
+              p = subprocess.run([str(out / n)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              print(f'NATIVE_PY {n} returncode={p.returncode}')
+          PY
+      - name: Run all 5 variants under REAL wafex Linux (artifact 18149336293, default OFF)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/z2-w601"
+          mkdir -p "$OUT/bundle" "$OUT/wafex" "$OUT/run"
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$OUT/bundle.zip"
+          unzip -q "$OUT/bundle.zip" -d "$OUT/bundle"
+          gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip > "$OUT/wafex.zip"
+          unzip -q "$OUT/wafex.zip" -d "$OUT/wafex"
+          if [[ ! -f "$OUT/wafex/snapshot-compiler.mjs" && -f "$OUT/wafex/cir-linux/snapshot-compiler.mjs" ]]; then
+            cp "$OUT/wafex/cir-linux/"snapshot-*.mjs "$OUT/wafex/"
+          fi
+          ln -sf "$OUT/bundle/track-b.link.map" "$OUT/run/track-b.link.map"
+          ln -sf "$OUT/bundle/build-evidence.txt" "$OUT/run/build-evidence.txt"
+          python3 - "$OUT" <<'PY'
+          import pathlib, sys
+          out = pathlib.Path(sys.argv[1])
+          def entry(name, mode, body=b'', ino=1, rdev_maj=0, rdev_min=0):
+              nb = name.encode() + b'\0'
+              hdr = f'070701{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{1700000000:08x}{len(body):08x}{0:08x}{0:08x}{rdev_maj:08x}{rdev_min:08x}{len(nb):08x}{0:08x}'.encode()
+              b = hdr + nb
+              b += b'\0' * ((4 - (len(b) % 4)) % 4)
+              b += body
+              b += b'\0' * ((4 - (len(b) % 4)) % 4)
+              return b
+          blob = (
+              entry('dev', 0o040755, b'', 1)
+              + entry('dev/console', 0o020600, b'', 2, 5, 1)
+              + entry('init', 0o100755, (out / 'init').read_bytes(), 3)
+              + entry('c2_5752b687_exact', 0o100755, (out / 'c2_5752b687_exact').read_bytes(), 4)
+              + entry('min_c_start', 0o100755, (out / 'min_c_start').read_bytes(), 5)
+              + entry('min_asm_start', 0o100755, (out / 'min_asm_start').read_bytes(), 6)
+              + entry('min_force_align', 0o100755, (out / 'min_force_align').read_bytes(), 7)
+              + entry('min_static_const', 0o100755, (out / 'min_static_const').read_bytes(), 8)
+              + entry('TRAILER!!!', 0, b'', 0)
+          )
+          (out / 'init.cpio').write_bytes(blob)
+          print(f'Z2_W601_INITRD bytes={len(blob)}')
+          PY
+          # Provide 2-page stub imports required by kwfex 550b8c2f kernel.wasm
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('test/wafex/verify-track-b-elf.mjs')
+          t = p.read_text()
+          old = "take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,\n"
+          if "get_requested_branch_page" not in t and old in t:
+              p.write_text(t.replace(old, old + "    get_requested_branch_page: () => 0n,\n    compile_snapshot_2page: () => 0,\n", 1))
+          PY
+          set +e
+          OUT="$OUT/run" \
+            UNKERNEL="$PWD/upstream" \
+            WAFEX_CPU="$OUT/wafex" \
+            SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
+            INITRD="$OUT/init.cpio" \
+            WORKLOAD="z2-w601-auto-vec" \
+            CMDLINE="console=hvc0 rdinit=/init" \
+            KERNEL_WASM="$OUT/bundle/kernel.wasm" \
+            KERNEL32_WASM="$OUT/bundle/kernel32.wasm" \
+            WAFEX_MODE0_CACHE=1 \
+            WAFEX_DISPATCH_MODE=3 \
+            WAFEX_MULTIBLOCK=1 \
+            WAFEX_HOIST_FAST_MEM=1 \
+            EXPECTED_SLOT_POOL=65536 \
+            BACKEND_STATS_LEN=32 \
+            REQUIRED_MARKERS="Z2_W601_ALL_DONE" \
+            node test/wafex/verify-track-b-elf.mjs > "$OUT/run/run.log" 2>&1
+          vrc=$?
+          set -e
+          echo "VERIFY_RC=$vrc"
+          echo "=== WAFEX TRACK-B SERIAL OUTPUT ==="
+          cat "$OUT/run/track-b-serial.log" | grep -E 'Z2_W601|MTRACK_GUEST|unhandled trap|Power down' || true
+          if (( vrc != 0 )); then tail -n 40 "$OUT/run/run.log"; exit "$vrc"; fi
