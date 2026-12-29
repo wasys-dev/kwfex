@@ -21,6 +21,7 @@ const {OUT, UNKERNEL, WAFEX_CPU, SLOT_HOST, EXPECTED_OUT,
        WAFEX_CIR_READ_ONLY = '0',
        WAFEX_CIR_STRICT_REBIND = '0',
        WAFEX_CIR_ANTI_CHURN = '0',
+       WAFEX_CIR_COLD_SINGLE_BLOCK = '0',
        WAFEX_CIR_PROMOTE_THRESHOLD = '4',
        MEMORY_MIB = '256',
        MEM32_TABLE32 = '0',
@@ -39,10 +40,13 @@ assert(['0', '1'].includes(WAFEX_PRERA_CIR), 'WAFEX_PRERA_CIR must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_READ_ONLY), 'WAFEX_CIR_READ_ONLY must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_STRICT_REBIND), 'WAFEX_CIR_STRICT_REBIND must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_ANTI_CHURN), 'WAFEX_CIR_ANTI_CHURN must be 0 or 1');
+assert(['0', '1', '2'].includes(WAFEX_CIR_COLD_SINGLE_BLOCK),
+  'WAFEX_CIR_COLD_SINGLE_BLOCK must be 0, 1, or 2');
 const cirEnabled = WAFEX_PRERA_CIR === '1';
 const cirReadOnly = WAFEX_CIR_READ_ONLY === '1';
 const cirStrictRebind = WAFEX_CIR_STRICT_REBIND === '1';
 const cirAntiChurn = WAFEX_CIR_ANTI_CHURN === '1';
+const cirColdSingleBlock = Number(WAFEX_CIR_COLD_SINGLE_BLOCK);
 const cirPromoteThreshold = Number(WAFEX_CIR_PROMOTE_THRESHOLD);
 assert(Number.isSafeInteger(cirPromoteThreshold) && cirPromoteThreshold > 0,
   'WAFEX_CIR_PROMOTE_THRESHOLD must be a positive safe integer');
@@ -254,6 +258,7 @@ let cirEnabledDone = false, cirRebindDone = false, cirAntiChurnDone = false;
 let cirAttempts = 0, cirStaged = 0, cirNeedPage = 0, cirDeclined = 0;
 let cirStageRejected = 0, cirBytesTooLarge = 0, cirJitFallbackAfterDecline = 0;
 const cirDeclineReasons = {};
+const cirDeclineDetail = {};
 let totalDecodedInsns = 0, maxDecodedInsns = 0;
 let multiBbCompiledBlocks = 0, totalInternalBBs = 0, maxInternalBBs = 0;
 let compiledBlockWidth = null;
@@ -344,15 +349,20 @@ Kernel.prototype.imports = function () {
         if (kernelRef.exports.kwfex_abi10_cir_can_attempt(pc)) {
           ++cirAttempts;
           ++compilerInvocations;
-          const cold = compiler.compile(pc, guestBytes, requestedLimit,
+          const coldMultiblock = cirColdSingleBlock === 0 ? multiblockEnabled : false;
+          const coldTailChain = cirColdSingleBlock === 0 ? tailChainingEnabled : false;
+          const coldHoist = cirColdSingleBlock === 0 ? hoistFastMem : false;
+          const coldInlineTlb = cirColdSingleBlock === 0 ? inlineTlb : false;
+          const cold = compiler.compile(pc, guestBytes,
+            coldMultiblock ? requestedLimit : Math.min(32, requestedLimit),
             memory.buffer.byteLength / 65536, {
               coldTrial: true,
               coldProbe: cirReadOnly,
               coldReadOnly: cirReadOnly,
-              multiblock: multiblockEnabled,
-              tailChaining: tailChainingEnabled,
-              hoistFastMem,
-              inlineTlb,
+              multiblock: coldMultiblock,
+              tailChaining: coldTailChain,
+              hoistFastMem: coldHoist,
+              inlineTlb: coldInlineTlb,
               mem32Table32: MEM32_TABLE32 === '1',
             });
           if (cold.needBranchPage !== undefined) {
@@ -379,19 +389,27 @@ Kernel.prototype.imports = function () {
             }
             ++cirJitFallbackAfterDecline;
           } else if (cold.block) {
-            // Single-call Pre-RA-or-JIT fallback: reuse the emitted Wasm block
-            // directly with zero second decode.
             if (cold.coldDeclined) {
               ++cirDeclined;
               const reason = cold.rejectReason || 'unknown';
+              const detail = cold.rejectOpName ? `${reason}:${cold.rejectOpName}` : reason;
               cirDeclineReasons[reason] = (cirDeclineReasons[reason] ?? 0) + 1;
+              cirDeclineDetail[detail] = (cirDeclineDetail[detail] ?? 0) + 1;
             }
-            compiled = cold;
+            if (cirColdSingleBlock !== 2) {
+              // Single-call Pre-RA-or-JIT fallback: reuse the emitted Wasm block
+              // directly with zero second decode.
+              compiled = cold;
+            } else {
+              ++cirJitFallbackAfterDecline;
+            }
           } else {
             if (cold.coldDeclined) {
               ++cirDeclined;
               const reason = cold.rejectReason || 'unknown';
+              const detail = cold.rejectOpName ? `${reason}:${cold.rejectOpName}` : reason;
               cirDeclineReasons[reason] = (cirDeclineReasons[reason] ?? 0) + 1;
+              cirDeclineDetail[detail] = (cirDeclineDetail[detail] ?? 0) + 1;
             }
             ++cirJitFallbackAfterDecline;
           }
@@ -843,6 +861,7 @@ const report = {
     readOnly: cirReadOnly,
     strictRebind: cirStrictRebind,
     antiChurn: cirAntiChurn,
+    coldSingleBlock: cirColdSingleBlock,
     promoteThreshold: cirPromoteThreshold,
     attempts: cirAttempts,
     staged: cirStaged,
@@ -852,6 +871,7 @@ const report = {
     bytesTooLarge: cirBytesTooLarge,
     jitFallbackAfterDecline: cirJitFallbackAfterDecline,
     declineReasons: cirDeclineReasons,
+    declineDetail: cirDeclineDetail,
     stats: cirStats,
     rebindStats: cirRebindStats,
     churnStats: cirChurnStats,
