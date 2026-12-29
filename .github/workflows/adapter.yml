@@ -54,6 +54,15 @@ jobs:
           persist-credentials: false
           path: .test-deps/wafex
           sparse-checkout: Source/Interface/Core
+      - name: Check terminal invalidation against the pinned CPU cache
+        run: |
+          core=.test-deps/wafex/Source/Interface/Core
+          "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -DWAFEX_EXT_CACHE_CHAIN_CAP=8 -DWAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE=1 \
+            -Ibackends/wafex/wasm -I"$core/Runtime" -I"$core/Dispatcher" \
+            test/wafex/tty-rebind.c backends/wafex/wasm/mm_invalidation.c \
+            "$core/Runtime/ExternalCodeCacheFreestanding.c" -o "$RUNNER_TEMP/tty-rebind"
+          UBSAN_OPTIONS=halt_on_error=1 "$RUNNER_TEMP/tty-rebind"
       - name: Retrieve the pinned ABI 10 header
         run: |
           set -euo pipefail
