@@ -45,7 +45,9 @@
 // import overrides plus the binder and its collected runtime.
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false, checkTableTamper = true} = {}) {
+  fastInstantiate = true, validateImports = false, checkTableTamper = true,
+  createReuse, allowModuleReuse = false, allowInstanceReuse = false,
+  resetMIC = false, maxIdleInstances = 256} = {}) {
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
   const resolveExports = () => {
@@ -81,7 +83,8 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            runtime: runtime ?? collected.runtime, mem32Table32,
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
-                           fastInstantiate, validateImports, checkTableTamper});
+                           fastInstantiate, validateImports, checkTableTamper,
+                           createReuse, allowModuleReuse, allowInstanceReuse, resetMIC, maxIdleInstances});
     host.collected = collected;
     compileFn = host.imports.kw_host_jit_compile;
     freeFn = host.imports.kw_host_jit_free;
@@ -99,6 +102,8 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
     },
     getHost: build,
     collect: () => build().collected,
+    stats: () => build().stats(),
+    assertShutdown: () => host?.assertShutdown(),
   };
 }
 
@@ -178,6 +183,8 @@ const FASTMEM_IMPORTS_SET = new Set([
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, checkTableTamper = true,
+  createReuse, allowModuleReuse = false, allowInstanceReuse = false,
+  resetMIC = false, maxIdleInstances = 256,
   moduleCache = false, moduleCacheMax = 1024}) {
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');
@@ -419,6 +426,24 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
             !(hoistFastMem && FASTMEM_IMPORTS_SET.has(name)))
           throw Error(`import env.${name} is not an approved general ExternalMM helper`);
   };
+  // The runtime owner supplies the reuse policy. Only the slot owner can
+  // tell when a callable has been published or has stopped being reachable.
+  if (![allowModuleReuse, allowInstanceReuse, resetMIC].every(v => typeof v === 'boolean') ||
+      (allowInstanceReuse && !allowModuleReuse) || (resetMIC && !allowInstanceReuse))
+    throw new TypeError('invalid block reuse options');
+  if (allowModuleReuse && (modCacheEnabled || typeof createReuse !== 'function'))
+    throw new TypeError('block reuse requires a single runtime factory');
+  const reuse = allowModuleReuse ? createReuse({
+    memory, table, runtime, general, tailChaining, instantiate: instantiateBlock,
+    boundInstantiator: fastInstantiate && typeof createMemoryBlockInstantiator === 'function',
+    validate: validateCompiledImports, allowInstanceReuse, resetMIC, maxIdleInstances,
+  }) : null;
+  const retained = allowInstanceReuse ? new Array(poolSize) : null;
+  function retire(index) {
+    const block = retained[index];
+    retained[index] = null;
+    try { reuse.release(block); } catch (err) { note(err); }
+  }
   const compileModuleCached = (u8, ptrIdx, lenIdx) => {
     if (!modCacheEnabled) {
       const compiled = new WebAssembly.Module(u8.subarray(ptrIdx, ptrIdx + lenIdx));
@@ -528,8 +553,9 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
           !Number.isSafeInteger(ptrIdx + lenIdx) ||
           ptrIdx < 0 || lenIdx < 0 || ptrIdx + lenIdx > u8.byteLength)
         throw RangeError(`module slice [${ptrIdx}, ${ptrIdx + lenIdx}) out of memory bounds`);
-      const compiled = compileModuleCached(u8, ptrIdx, lenIdx);
-      const instance = instantiateBlock(compiled);
+      const pending = reuse?.prepare(u8.subarray(ptrIdx, ptrIdx + lenIdx));
+      const compiled = pending ? pending.compiled : compileModuleCached(u8, ptrIdx, lenIdx);
+      const instance = pending ? pending.instance : instantiateBlock(compiled);
       const run = instance.exports.run;
       if (typeof run !== 'function') throw Error('compiled block has no run export');
       table.set(key, run);
@@ -546,6 +572,11 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       }
       freeListRemoveDense(idx);
       ++installs;
+      if (pending) {
+        if (retained) retained[idx] = pending;
+        // A cache admission failure cannot undo a successful install.
+        try { reuse.publish(pending); } catch (err) { note(err); }
+      }
       return 0;
     } catch (err) {
       // Rollback: the C manager restores the free list itself, so the table
@@ -596,6 +627,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       }
       table.set(key, trap);
       fastOcc[idx] = 0;
+      if (retained) retire(idx);
       --fastLiveCount;
       freeListPushDense(idx);
       ++releases;
@@ -623,6 +655,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     }
     const entry = denseEntries[d];
     table.set(key, entry.trap);
+    if (retained) retire(d);
     entry.compiled = null;
     entry.instance = null;
     liveMap.delete(slotIdx);
@@ -637,7 +670,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     traps,
     errors,
     general,
-    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent, doubleFreeCount, outOfBoundsRejects, freeCount, modCacheHits, modCacheMisses, modCacheEvictions, modCacheSize}),
+    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent, doubleFreeCount, outOfBoundsRejects, freeCount, modCacheHits, modCacheMisses, modCacheEvictions, modCacheSize,
+      ...(reuse ? {activeSlots: live.size, ...reuse.stats()} : {})}),
     acquireFreeSlot,
     freeListDepth: () => freeCount,
     dispose: () => {
@@ -645,6 +679,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         return {alreadyDisposed: true, releasedAtDispose: 0, clearedTableSlots: 0};
       }
       disposed = true;
+      retained?.fill(null);
+      reuse?.clear();
       const releasedAtDispose = live.size;
       let clearedTableSlots = 0;
       const tableLen = Number(table.length);
@@ -688,6 +724,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     assertShutdown: () => {
       if (live.size !== 0)
         throw Error(`residual slot instances at shutdown: ${[...live.keys()].join(',')}`);
+      reuse?.clear();
     },
   };
 }
