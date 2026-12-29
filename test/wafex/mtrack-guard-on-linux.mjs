@@ -29,7 +29,7 @@ assert.equal(digests.get('result/kernel.wasm'), kernel64Sha256);
 assert.equal(digests.get('wafex-ci-external/compiler.wasm'), compilerSha256);
 assert.equal(digests.get('result/mtrack-guard-on-linux'), guestProbeSha256);
 assert.equal(read('bundle/wafex-ci-external/revisions.txt').toString('utf8').split(/\r?\n/)[0],
-  '11952c51910a0e7396cbf4077303545b183fc444');
+  '6356d1a5c7dea6417b4a3aad2f473adda43eda3a');
 
 const kernel = await WebAssembly.compile(kernelBytes);
 const compiler = await WebAssembly.compile(compilerBytes);
@@ -250,7 +250,7 @@ assert(guardOn.hot_loop.install_deliveries <= 6 &&
   guardOn.hot_loop.install_deliveries < guardOff.hot_loop.install_deliveries,
   `guard-on hot RWX deliveries did not collapse: off=${guardOff.hot_loop.install_deliveries} on=${guardOn.hot_loop.install_deliveries}`);
 console.log(JSON.stringify({stage:'mtrack_guard_on_linux_complete',
-  c1WafexSha:'11952c51910a0e7396cbf4077303545b183fc444',
+  c1WafexSha:'6356d1a5c7dea6417b4a3aad2f473adda43eda3a',
   kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
   compilerCodegenOption:'externalMMMTrackCodegen=true',
   compilerCodegenRequestBit:'0x02000000',

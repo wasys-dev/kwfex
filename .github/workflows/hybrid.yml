@@ -220,12 +220,12 @@ jobs:
           set -euo pipefail
           archive="$RUNNER_TEMP/c1-snapshot.zip"
           snapshot="$RUNNER_TEMP/c1-snapshot"
-          gh api repos/wasys-dev/wafex/actions/artifacts/18131301849/zip > "$archive"
-          echo '86e034a92101ae8886af6aaa482dba798b71b8cfe27b5f1f055663bb8fbaf23c  '"$archive" | sha256sum -c -
+          gh api repos/wasys-dev/wafex/actions/artifacts/18134377924/zip > "$archive"
+          echo '40f262c7d6080403641f92c28ca80fbe69e70137eff4262926e2da35a1126e07  '"$archive" | sha256sum -c -
           mkdir "$snapshot"
           unzip -q "$archive" -d "$snapshot"
           (cd "$snapshot" && sha256sum --quiet -c SHA256SUMS)
-          test "$(head -1 "$snapshot/revisions.txt")" = 11952c51910a0e7396cbf4077303545b183fc444
+          test "$(head -1 "$snapshot/revisions.txt")" = 6356d1a5c7dea6417b4a3aad2f473adda43eda3a
           /usr/lib/llvm-22/bin/wasm-ld -mwasm64 --no-entry --no-gc-sections --allow-undefined \
             "$snapshot"/{dispatch,executor,codecache,codecache_adapter}.o \
             -o "$RUNNER_TEMP/indirect.wasm"
@@ -260,7 +260,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wasys-dev/wafex
-          ref: 11952c51910a0e7396cbf4077303545b183fc444
+          ref: 6356d1a5c7dea6417b4a3aad2f473adda43eda3a
           path: wafex-src
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -309,7 +309,7 @@ jobs:
           done
           cp --reflink=auto "$RUNNER_TEMP/assets/alpine.ext4" "$RUNNER_TEMP/test.ext4"
           chmod u+w "$RUNNER_TEMP/test.ext4"
-          test "$(git -C wafex-src rev-parse HEAD)" = 11952c51910a0e7396cbf4077303545b183fc444
+          test "$(git -C wafex-src rev-parse HEAD)" = 6356d1a5c7dea6417b4a3aad2f473adda43eda3a
           debugfs -w -R "write $RUNNER_TEMP/bundle/result/mtrack-guard-on-linux /mtrack-guard-on-linux" \
             "$RUNNER_TEMP/test.ext4" >/dev/null
           debugfs -w -R 'set_inode_field /mtrack-guard-on-linux mode 0100755' \
