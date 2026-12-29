@@ -141,11 +141,11 @@ jobs:
             UNKERNEL="$PWD/upstream" \
             WAFEX_CPU="$Z2_BASE/wafex" \
             SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
-            INITRD="$OUT/init.cpio" \
+            INITRD="$Z2_BASE/init.cpio" \
             WORKLOAD="z2-w601-auto-vec" \
             CMDLINE="console=hvc0 rdinit=/init" \
-            KERNEL_WASM="$OUT/bundle/kernel.wasm" \
-            KERNEL32_WASM="$OUT/bundle/kernel32.wasm" \
+            KERNEL_WASM="$Z2_BASE/bundle/kernel.wasm" \
+            KERNEL32_WASM="$Z2_BASE/bundle/kernel32.wasm" \
             WAFEX_MODE0_CACHE=1 \
             WAFEX_DISPATCH_MODE=3 \
             WAFEX_MULTIBLOCK=1 \
