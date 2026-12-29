@@ -466,6 +466,11 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_abi10_phase_checkpoint
   --export-if-defined=kwfex_abi10_mm_event_counts
   --export-if-defined=kwfex_abi10_inv_reason_counts
+  --export-if-defined=kwfex_abi10_cir_can_attempt
+  --export-if-defined=kwfex_abi10_cir_set_enabled
+  --export-if-defined=kwfex_abi10_cir_stage_draft
+  --export-if-defined=kwfex_abi10_cir_should_bypass_cold
+  --export-if-defined=kwfex_abi10_cir_exec_stats
   --export-if-defined=kwfex_abi10_cir_preexec_auth_reject_stats
   --export-if-defined=kwfex_abi10_cir_rebind_set_enabled
   --export-if-defined=kwfex_abi10_cir_rebind_stats

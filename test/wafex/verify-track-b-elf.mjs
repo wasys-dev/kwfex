@@ -17,6 +17,8 @@ const {OUT, UNKERNEL, WAFEX_CPU, SLOT_HOST, EXPECTED_OUT,
        WAFEX_DISPATCH_MODE = '',
        WAFEX_HOIST_FAST_MEM = WAFEX_MULTIBLOCK,
        WAFEX_INLINE_TLB = '0',
+       WAFEX_PRERA_CIR = '0',
+       WAFEX_CIR_PROMOTE_THRESHOLD = '4',
        MEM32_TABLE32 = '0',
        KERNEL_WASM = `${OUT}/kernel.wasm`,
        KERNEL32_WASM = `${OUT}/kernel32.wasm`} = process.env;
@@ -29,6 +31,11 @@ assert(WAFEX_DISPATCH_MODE === '' || ['0', '2', '3'].includes(WAFEX_DISPATCH_MOD
   'WAFEX_DISPATCH_MODE must be 0, 2, or 3');
 assert(['0', '1'].includes(WAFEX_HOIST_FAST_MEM), 'WAFEX_HOIST_FAST_MEM must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_INLINE_TLB), 'WAFEX_INLINE_TLB must be 0 or 1');
+assert(['0', '1'].includes(WAFEX_PRERA_CIR), 'WAFEX_PRERA_CIR must be 0 or 1');
+const cirEnabled = WAFEX_PRERA_CIR === '1';
+const cirPromoteThreshold = Number(WAFEX_CIR_PROMOTE_THRESHOLD);
+assert(Number.isSafeInteger(cirPromoteThreshold) && cirPromoteThreshold > 0,
+  'WAFEX_CIR_PROMOTE_THRESHOLD must be a positive safe integer');
 assert(['0', '1'].includes(MEM32_TABLE32), 'MEM32_TABLE32 must be 0 or 1');
 assert(['0', '1'].includes(REQUIRE_MULTI_BB), 'REQUIRE_MULTI_BB must be 0 or 1');
 assert(['0', '1'].includes(REQUIRE_DIRECT_TAIL_HITS),
@@ -47,6 +54,8 @@ const multiblockEnabled = mode0Enabled && multiblockRequested;
 const tailChainingEnabled = mode0Enabled && tailChainingRequested;
 const hoistFastMem = multiblockEnabled && hoistFastMemRequested;
 const inlineTlb = hoistFastMem && inlineTlbRequested;
+assert(!cirEnabled || (mode0Enabled && !multiblockEnabled && !tailChainingEnabled),
+  'WAFEX_PRERA_CIR=1 requires WAFEX_MODE0_CACHE=1 and single-block dispatch (WAFEX_MULTIBLOCK=0)');
 const configuredMaxInstructions = multiblockEnabled ? 64 : 32;
 assert(!hoistFastMemRequested || multiblockRequested,
   'hoistFastMem is only enabled with the multiblock opt-in in this harness');
@@ -219,12 +228,17 @@ const compiler = createSnapshotCompiler(new WebAssembly.Module(compilerBytes), {
   multiblock: multiblockEnabled,
   hoistFastMem,
   mem32Table32: MEM32_TABLE32 === '1',
+  ...(cirEnabled ? {collectMarkers: true} : {}),
 });
 const compilerInitMs = Math.round(performance.now() - compilerInitStarted);
 
 let memory = null, kernelRef = null, serial = '';
 const trace = [];
 let compileRequests = 0, compiledBlocks = 0, compiledBlocksChecked = 0;
+let cirEnabledDone = false;
+let cirAttempts = 0, cirStaged = 0, cirNeedPage = 0, cirDeclined = 0;
+let cirStageRejected = 0, cirBytesTooLarge = 0, cirJitFallbackAfterDecline = 0;
+const cirDeclineReasons = {};
 let totalDecodedInsns = 0, maxDecodedInsns = 0;
 let multiBbCompiledBlocks = 0, totalInternalBBs = 0, maxInternalBBs = 0;
 let compiledBlockWidth = null;
@@ -273,6 +287,49 @@ Kernel.prototype.imports = function () {
       compilerLimitsReceived.push({dispatcher: Number(maxInstructions), compiler: requestedLimit});
       maxInstructionRequest = Math.max(maxInstructionRequest, requestedLimit);
       ++compileRequests;
+      if (cirEnabled) {
+        if (!cirEnabledDone) {
+          cirEnabledDone = true;
+          assert.equal(typeof kernelRef.exports.kwfex_abi10_cir_set_enabled, 'function',
+            'kernel missing kwfex_abi10_cir_set_enabled export');
+          assert.equal(Number(kernelRef.exports.kwfex_abi10_cir_set_enabled(1, cirPromoteThreshold)), 1,
+            'kwfex_abi10_cir_set_enabled failed');
+        }
+        if (kernelRef.exports.kwfex_abi10_cir_can_attempt(pc)) {
+          ++cirAttempts;
+          const cold = compiler.compile(pc, guestBytes, requestedLimit,
+            memory.buffer.byteLength / 65536, {
+              coldTrial: true,
+              coldProbe: true,
+              coldReadOnly: true,
+              mem32Table32: MEM32_TABLE32 === '1',
+            });
+          if (cold.needPage !== undefined) {
+            ++cirNeedPage;
+            return -1;
+          }
+          if (cold.coldIR) {
+            const guestLen = compiler.getLastDecodedBytes?.() ?? 0;
+            if (cold.coldIR.length <= Number(capacity) && guestLen > 0 &&
+                guestLen <= Number(length) && guestLen <= 256) {
+              new Uint8Array(memory.buffer, Number(output), cold.coldIR.length).set(cold.coldIR);
+              if (Number(kernelRef.exports.kwfex_abi10_cir_stage_draft(
+                    pc, guestLen, output, cold.coldIR.length)) === 1) {
+                ++cirStaged;
+                return -5; // WafexSnapshotCompileCirDraft
+              }
+              ++cirStageRejected;
+            } else {
+              ++cirBytesTooLarge;
+            }
+          } else if (cold.coldDeclined) {
+            ++cirDeclined;
+            const reason = cold.rejectReason || 'unknown';
+            cirDeclineReasons[reason] = (cirDeclineReasons[reason] ?? 0) + 1;
+          }
+          ++cirJitFallbackAfterDecline;
+        }
+      }
       const compiled = compiler.compile(pc, guestBytes, requestedLimit,
         memory.buffer.byteLength / 65536, {
           multiblock: multiblockEnabled,
@@ -370,6 +427,29 @@ try {
 const exit = await vm.exited;
 const createKernelToVmExitedMs = Math.round(performance.now() - createKernelStarted);
 clearInterval(heartbeat);
+const cirExecStatNames = [
+  'records_registered', 'real_fex_cir_exports', 'fixture_cir_exports',
+  'blocks_executed', 'insns_executed', 'promote_requests', 'promoted_entries',
+  'fallback_jit', 'invalidated_before_exec', 'rollback_failed', 'evictions',
+  'auth_rejects', 'draft_staged', 'draft_published', 'draft_discarded_flush',
+  'draft_rejected_auth', 'draft_rejected_promote', 'register_while_busy_violations',
+  'trace_count', 'hash_used',
+];
+const cirRejectReasonNames = [
+  'none', 'asid', 'code_gen', 'link_epoch', 'invalid_pfn',
+  'snapshot_missing', 'snapshot_short', 'guest_bytes_changed',
+  'pte_auth_failed', 'pfn_mismatch', 'other',
+];
+const cirStats = typeof kernelRef.exports.kwfex_abi10_cir_exec_stats === 'function'
+  ? Object.fromEntries(Array.from(
+      new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_exec_stats()), 20),
+      Number).map((v, i) => [cirExecStatNames[i], v]))
+  : null;
+const cirPreexecAuthReject = typeof kernelRef.exports.kwfex_abi10_cir_preexec_auth_reject_stats === 'function'
+  ? Object.fromEntries(Array.from(
+      new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_preexec_auth_reject_stats()), 11),
+      Number).map((v, i) => [cirRejectReasonNames[i], v]))
+  : null;
 const shutdownStarted = performance.now();
 compiler.close();
 const initFailureStage = Number(
@@ -569,6 +649,18 @@ if (REQUIRE_PFN_REBIND === '1')
   assert((backend[31] ?? 0) > 0, 'cross-AS PFN precompile lookup did not record pfn_rebind_hits > 0');
 assert.equal(host.installs, host.releases, 'host slot installs and releases do not balance');
 assert.equal(host.freeRejects, 0, 'host binder rejected a stock slot release');
+if (cirEnabled) {
+  assert(cirStats, 'WAFEX_PRERA_CIR=1 requires kwfex_abi10_cir_exec_stats');
+  assert(cirStats.draft_staged > 0, 'Pre-RA CIR did not stage any drafts');
+  assert(cirStats.draft_published > 0, 'Pre-RA CIR did not publish any drafts');
+  assert(cirStats.blocks_executed > 0, 'Pre-RA CIR did not execute any blocks');
+  assert(cirStats.insns_executed > 0, 'Pre-RA CIR did not execute any instructions');
+  assert(cirStats.promote_requests > 0 || cirStats.promoted_entries > 0,
+    'Pre-RA CIR did not record any hot promotion transitions');
+  assert.equal(cirStats.rollback_failed, 0, 'Pre-RA CIR recorded rollback_failed > 0');
+  assert.equal(cirStats.register_while_busy_violations, 0,
+    'Pre-RA CIR recorded register_while_busy_violations > 0');
+}
 
 const report = {
   workload: WORKLOAD ?? 'static-minimal-write-exit + musl static qsort/checksum/indirect-call/RDTSCP',
@@ -643,6 +735,20 @@ const report = {
   kernelWasm: KERNEL_WASM,
   mem32Table32: MEM32_TABLE32 === '1',
   compilerRequests: compileRequests,
+  preraCir: {
+    enabled: cirEnabled,
+    promoteThreshold: cirPromoteThreshold,
+    attempts: cirAttempts,
+    staged: cirStaged,
+    needPage: cirNeedPage,
+    declined: cirDeclined,
+    stageRejected: cirStageRejected,
+    bytesTooLarge: cirBytesTooLarge,
+    jitFallbackAfterDecline: cirJitFallbackAfterDecline,
+    declineReasons: cirDeclineReasons,
+    stats: cirStats,
+    preexecAuthReject: cirPreexecAuthReject,
+  },
   compiledBlockSamples: trace,
   guestStdout: actual,
   phaseStats,

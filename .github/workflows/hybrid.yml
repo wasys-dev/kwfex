@@ -59,7 +59,8 @@ jobs:
           sudo apt-get update -qq
           # The standalone lld executable also links its Mach-O driver.
           sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev libunwind-22-dev \
-            cmake ninja-build flex bison bc m4 libelf-dev libssl-dev libxml2-dev libzstd-dev
+            cmake ninja-build flex bison bc m4 libelf-dev libssl-dev libxml2-dev libzstd-dev \
+            musl-tools cpio
           echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
       - name: Fetch and verify snapshot and Binaryen
         env:
@@ -85,6 +86,93 @@ jobs:
         run: bash scripts/hybrid/prepare-linux.sh
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
+      - name: Run opt-in Pre-RA cold IR Linux A/B (minimal + musl-probe)
+        run: |
+          set -euo pipefail
+          guest="$RUNNER_TEMP/ab-guest"
+          mkdir -p "$guest" "$RUNNER_TEMP/ab-off" "$RUNNER_TEMP/ab-on"
+          musl-gcc -x assembler -nostdlib -static -fno-pie -no-pie \
+            -Wl,-e,_start -Wl,--build-id=none test/wafex/track-b-minimal.S -o "$guest/minimal"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-musl.c -o "$guest/musl-native-probe"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            -DKWFEX_EXPECT_TSC_AUX=0 test/wafex/track-b-musl.c -o "$guest/musl-probe"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-init.c -o "$guest/init"
+          ZIG_LOCAL_CACHE_DIR="$RUNNER_TEMP/zig-local-a64" ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/zig-global-a64" \
+            "$ZIG" cc -target aarch64-linux-musl -static -O2 -fno-pie -no-pie \
+            test/wafex/track-b-a64-smoke.c -o "$guest/a64-smoke"
+          "$guest/minimal" > "$guest/native-expected.txt"
+          "$guest/musl-native-probe" >> "$guest/native-expected.txt"
+          mkdir -p "$guest/initrd"
+          install -m 0755 "$guest/init" "$guest/initrd/init"
+          install -m 0755 "$guest/minimal" "$guest/initrd/minimal"
+          install -m 0755 "$guest/musl-probe" "$guest/initrd/musl-probe"
+          install -m 0755 "$guest/a64-smoke" "$guest/initrd/a64-smoke"
+          (cd "$guest/initrd" && find . -type f -print0 | LC_ALL=C sort -z \
+            | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs.cpio")
+          cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$RUNNER_TEMP/ab-off/"
+          cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$RUNNER_TEMP/ab-on/"
+          echo "=== H3 W527 Baseline: WAFEX_PRERA_CIR=0 ==="
+          OUT="$RUNNER_TEMP/ab-off" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
+            SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
+            KERNEL_WASM="$RUNNER_TEMP/result/kernel.wasm" \
+            KERNEL32_WASM="$RUNNER_TEMP/result/kernel32.wasm" \
+            INITRD="$guest/track-b-initramfs.cpio" \
+            EXPECTED_OUT="$guest/native-expected.txt" \
+            EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_MULTIBLOCK=0 WAFEX_PRERA_CIR=0 \
+            node test/wafex/verify-track-b-elf.mjs
+          echo "=== H3 W527 Opt-in: WAFEX_PRERA_CIR=1 ==="
+          OUT="$RUNNER_TEMP/ab-on" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
+            SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
+            KERNEL_WASM="$RUNNER_TEMP/result/kernel.wasm" \
+            KERNEL32_WASM="$RUNNER_TEMP/result/kernel32.wasm" \
+            INITRD="$guest/track-b-initramfs.cpio" \
+            EXPECTED_OUT="$guest/native-expected.txt" \
+            EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_MULTIBLOCK=0 WAFEX_PRERA_CIR=1 WAFEX_CIR_PROMOTE_THRESHOLD=4 \
+            node test/wafex/verify-track-b-elf.mjs
+          python3 - "$RUNNER_TEMP/ab-off/track-b-run.json" "$RUNNER_TEMP/ab-on/track-b-run.json" <<'PY'
+          import json, sys
+          off = json.load(open(sys.argv[1]))
+          on = json.load(open(sys.argv[2]))
+          assert off['guestStdout'] == on['guestStdout'], 'OFF vs ON stdout mismatch'
+          assert off['loadedKernelSha256'] == on['loadedKernelSha256']
+          assert off['loadedInitrdSha256'] == on['loadedInitrdSha256']
+          assert off['compilerWasmSha256'] == on['compilerWasmSha256']
+          assert off['preraCir']['stats']['blocks_executed'] == 0
+          assert off['preraCir']['stats']['insns_executed'] == 0
+          s = on['preraCir']['stats']
+          p = on['preraCir']
+          print('[PASS] H3 W527 LinuxPreRAAb:', json.dumps({
+              'kernel_sha': on['loadedKernelSha256'][:12],
+              'compiler_sha': on['compilerWasmSha256'][:12],
+              'initrd_sha': on['loadedInitrdSha256'][:12],
+              'off_wall_ms': off['wallMs'], 'on_wall_ms': on['wallMs'],
+              'off_comp_req': off['compilerRequests'], 'on_comp_req': on['compilerRequests'],
+              'off_jit_blocks': off['compiledBlocks'], 'on_jit_blocks': on['compiledBlocks'],
+              'off_slot_inst': off['slots']['installed'], 'on_slot_inst': on['slots']['installed'],
+              'on_cir_attempts': p['attempts'], 'on_cir_staged': p['staged'],
+              'on_cir_declined': p['declined'], 'on_cir_decline_reasons': p['declineReasons'],
+              'on_cir_stage_rej': p['stageRejected'], 'on_cir_too_large': p['bytesTooLarge'],
+              'on_cir_published': s['draft_published'],
+              'on_cir_blocks_exec': s['blocks_executed'],
+              'on_cir_insns_exec': s['insns_executed'],
+              'on_cir_promote_req': s['promote_requests'],
+              'on_cir_promoted': s['promoted_entries'],
+              'on_cir_fallback_jit': s['fallback_jit'],
+              'on_cir_auth_rejects': s['auth_rejects'],
+              'on_cir_preexec_rej': p['preexecAuthReject'],
+              'on_cir_rollback_fail': s['rollback_failed'],
+              'on_cir_rwb_viol': s['register_while_busy_violations'],
+              'on_wafex_blocks': on['wafex']['blocks'],
+              'on_wafex_retired': on['wafex']['retired'],
+              'on_slots_active_end': on['slots']['active'],
+              'on_slots_balanced': on['slots']['installed'] == on['slots']['released'],
+          }))
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: experimental-linux-cir-${{ github.sha }}
@@ -93,6 +181,10 @@ jobs:
             ${{ runner.temp }}/result/upstream32.wasm
             ${{ runner.temp }}/result/*.json
             ${{ runner.temp }}/result/*.txt
+            ${{ runner.temp }}/ab-off/track-b-*.json
+            ${{ runner.temp }}/ab-off/track-b-*.log
+            ${{ runner.temp }}/ab-on/track-b-*.json
+            ${{ runner.temp }}/ab-on/track-b-*.log
             ${{ runner.temp }}/wafex-ci-external/compiler.wasm
             ${{ runner.temp }}/wafex-ci-external/revisions.txt
             ${{ runner.temp }}/wafex-ci-external/cir-linux/snapshot-compiler.mjs
