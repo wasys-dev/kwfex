@@ -45,7 +45,9 @@
 // import overrides plus the binder and its collected runtime.
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
-  fastInstantiate = true, validateImports = false, checkTableTamper = true} = {}) {
+  fastInstantiate = true, validateImports = false, checkTableTamper = true,
+  entryPcModules = false} = {}) {
+  if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
   const resolveExports = () => {
@@ -55,9 +57,12 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
     return k.exports && typeof k.exports === 'object' ? k.exports : k;
   };
   let instantiateMemoryBlock = snapshotBlock?.instantiateMemoryBlock;
-  const createMemoryBlockInstantiator = snapshotBlock?.createMemoryBlockInstantiator;
-  if (typeof instantiateMemoryBlock !== 'function' && snapshotBlock)
-    ({instantiateMemoryBlock} = await import(snapshotBlock));
+  let createMemoryBlockInstantiator = snapshotBlock?.createMemoryBlockInstantiator;
+  if (typeof instantiateMemoryBlock !== 'function' && snapshotBlock) {
+    const block = await import(snapshotBlock);
+    instantiateMemoryBlock = block.instantiateMemoryBlock;
+    if (entryPcModules) createMemoryBlockInstantiator = block.createMemoryBlockInstantiator;
+  }
   if (typeof instantiateMemoryBlock !== 'function')
     throw new TypeError('createWafexHostRuntime requires snapshotBlock (path, URL or module) exposing instantiateMemoryBlock');
   let host = null;
@@ -81,7 +86,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            runtime: runtime ?? collected.runtime, mem32Table32,
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
-                           fastInstantiate, validateImports, checkTableTamper});
+                           fastInstantiate, validateImports, checkTableTamper, entryPcModules});
     host.collected = collected;
     compileFn = host.imports.kw_host_jit_compile;
     freeFn = host.imports.kw_host_jit_free;
@@ -175,10 +180,62 @@ const FASTMEM_IMPORTS_SET = new Set([
   'WafexFastMemProbeWriteSpan',
 ]);
 
+// Decode only section framing and the reserved custom section. The engine
+// validates the Wasm payload itself. A binding must be unique, canonical and
+// last; a missing binding is checked against the module imports below.
+const ENTRY_PC_NAME = [119, 97, 102, 101, 120, 46, 112, 99];
+function readEntryPcBinding(bytes) {
+  if (bytes.length < 8 || bytes[0] !== 0 || bytes[1] !== 97 || bytes[2] !== 115 ||
+      bytes[3] !== 109 || bytes[4] !== 1 || bytes[5] !== 0 || bytes[6] !== 0 || bytes[7] !== 0)
+    throw Error('Invalid Wasm header for entry PC binding');
+  function u32(at, end) {
+    let value = 0;
+    for (let i = 0; i < 5 && at < end; ++i) {
+      const b = bytes[at++];
+      if (i === 4 && (b & 0xf0)) break;
+      value += (b & 127) * 2 ** (7 * i);
+      if (!(b & 128)) return [value, at];
+    }
+    throw Error('Invalid Wasm section length');
+  }
+  let pos = 8, base, bindingStart = bytes.length;
+  while (pos < bytes.length) {
+    const section = pos, id = bytes[pos++];
+    const [size, start] = u32(pos, bytes.length);
+    if (size > bytes.length - start) throw Error('Truncated Wasm section');
+    const end = start + size;
+    if (id === 0) {
+      const [nameSize, name] = u32(start, end);
+      if (nameSize > end - name) throw Error('Truncated Wasm custom section name');
+      let matches = nameSize === ENTRY_PC_NAME.length;
+      if (matches) for (let i = 0; i < nameSize; ++i) {
+        if (bytes[name + i] !== ENTRY_PC_NAME[i]) { matches = false; break; }
+      }
+      if (matches) {
+        if (base !== undefined || section !== bytes.length - 19 || end !== bytes.length ||
+            size !== 17 || start !== section + 2 || name !== section + 3)
+          throw Error('Invalid entry PC binding section');
+        base = new DataView(bytes.buffer, bytes.byteOffset + name + 8, 8).getBigUint64(0, true);
+        if (base === 0n || base >= (1n << 47n)) throw Error('Invalid entry PC value');
+        bindingStart = section;
+      }
+    }
+    pos = end;
+  }
+  return {end: bindingStart, base};
+}
+
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, checkTableTamper = true,
-  moduleCache = false, moduleCacheMax = 1024}) {
+  moduleCache = false, moduleCacheMax = 1024, entryPcModules = false,
+  entryPcModuleMaxEntries = 24576, entryPcModuleMaxBytes = 64 * 1024 * 1024}) {
+  if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
+  if (!Number.isSafeInteger(entryPcModuleMaxEntries) || entryPcModuleMaxEntries < 0 || entryPcModuleMaxEntries > 24576 ||
+      !Number.isSafeInteger(entryPcModuleMaxBytes) || entryPcModuleMaxBytes < 0 || entryPcModuleMaxBytes > 64 * 1024 * 1024)
+    throw new RangeError('Invalid entry PC module cache limits');
+  if (entryPcModules && (moduleCache || !fastInstantiate || typeof createMemoryBlockInstantiator !== 'function'))
+    throw new TypeError('Entry PC modules require a dedicated fast instantiator and no legacy module cache');
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
     throw new TypeError('createSlotHost requires the kernel indirect function table');
   if (mem32Table32 !== undefined) {
@@ -259,6 +316,10 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   const instantiateBlock = (fastInstantiate && typeof createMemoryBlockInstantiator === 'function')
     ? createMemoryBlockInstantiator(memory, runtime, instOpts)
     : (compiled) => instantiateMemoryBlock(compiled, memory, runtime, instOpts);
+  // This capability certifies that (compiled, base) binds a fresh immutable
+  // i64 global. JS otherwise silently ignores an extra argument.
+  if (entryPcModules && (typeof instantiateBlock !== 'function' || instantiateBlock.supportsEntryPc !== true))
+    throw new TypeError('Fast instantiator does not support typed entry PC bindings');
 
   // wasm64 kernels carry i64-indexed tables (BigInt keys in the JS API);
   // table32 links take plain Numbers. Probe once per binder and keep every
@@ -419,6 +480,94 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
             !(hoistFastMem && FASTMEM_IMPORTS_SET.has(name)))
           throw Error(`import env.${name} is not an approved general ExternalMM helper`);
   };
+  // Entry-bound modules have a canonical trailing wafex.pc section. The
+  // normalized module is private and compared in full on every hit. Buckets
+  // and total payload are bounded; a full cache stops admitting new entries.
+  const entryPcBuckets = entryPcModules ? new Map() : null;
+  let entryPcEntries = 0, entryPcBytes = 0, entryPcHits = 0, entryPcMoved = 0;
+  let entryPcMisses = 0, entryPcPlain = 0, entryPcCompiles = 0, entryPcInstances = 0;
+  let entryPcAdmissionRejects = 0, entryPcInvalid = 0, entryPcClosed = false;
+  const entryPcStats = () => ({
+    enabled: entryPcModules, hits: entryPcHits, moved: entryPcMoved, misses: entryPcMisses,
+    plain: entryPcPlain, held: entryPcBytes, entries: entryPcEntries, evictions: 0,
+    compiles: entryPcCompiles, instances: entryPcInstances, admissionRejects: entryPcAdmissionRejects,
+    invalid: entryPcInvalid, closed: entryPcClosed,
+  });
+  const closeEntryPc = () => {
+    if (!entryPcBuckets || entryPcClosed) return;
+    entryPcBuckets.clear();
+    entryPcEntries = 0;
+    entryPcBytes = 0;
+    entryPcClosed = true;
+  };
+  const validateEntryPcImports = (compiled, bound) => {
+    let found = 0;
+    const invalid = message => { ++entryPcInvalid; throw Error(message); };
+    for (const imp of WebAssembly.Module.imports(compiled)) {
+      if (imp.name === 'wafex_entry_pc') {
+        if (!bound || imp.module !== 'env' || imp.kind !== 'global' || ++found !== 1)
+          invalid('Invalid entry PC import');
+      } else if (bound && imp.kind === 'global') {
+        invalid('Unexpected imported global in entry PC module');
+      }
+    }
+    if (bound && found !== 1) invalid('Missing entry PC global import');
+    // The certified instantiator binds a typed immutable i64 Global. The Wasm
+    // linker rejects a mismatched type or mutability before admission.
+  };
+  const compileEntryModule = (u8, ptrIdx, lenIdx) => {
+    if (entryPcClosed) throw Error('Entry PC module cache is closed');
+    // A private snapshot prevents guest writes from changing bytes between
+    // comparison, compilation and admission.
+    const bytes = u8.slice(ptrIdx, ptrIdx + lenIdx);
+    let binding;
+    try {
+      binding = readEntryPcBinding(bytes);
+    } catch (err) {
+      ++entryPcInvalid;
+      throw err;
+    }
+    const {end, base} = binding;
+    if (base === undefined) {
+      ++entryPcPlain;
+      ++entryPcCompiles;
+      const compiled = new WebAssembly.Module(bytes);
+      validateCompiledImports(compiled);
+      validateEntryPcImports(compiled, false);
+      return {compiled};
+    }
+    const hash = fnv1aSlice(bytes, 0, end);
+    const bucket = entryPcBuckets.get(hash);
+    if (bucket) {
+      for (const entry of bucket) {
+        if (sliceBytesEqual(bytes, 0, end, entry.bytes)) {
+          ++entryPcHits;
+          if (entry.base !== base) ++entryPcMoved;
+          return {compiled: entry.compiled, base};
+        }
+      }
+    }
+    ++entryPcMisses;
+    ++entryPcCompiles;
+    const compiled = new WebAssembly.Module(bytes.subarray(0, end));
+    validateCompiledImports(compiled);
+    validateEntryPcImports(compiled, true);
+    return {compiled, base, hash, bytes, end};
+  };
+  const admitEntryModule = (entry) => {
+    if (entry.base === undefined || !entry.bytes) return;
+    const bucket = entryPcBuckets.get(entry.hash);
+    if (entryPcEntries >= entryPcModuleMaxEntries || entry.end > entryPcModuleMaxBytes - entryPcBytes ||
+        (bucket && bucket.length >= 16)) {
+      ++entryPcAdmissionRejects;
+      return;
+    }
+    const record = {compiled: entry.compiled, base: entry.base, bytes: entry.bytes.slice(0, entry.end)};
+    if (bucket) bucket.push(record);
+    else entryPcBuckets.set(entry.hash, [record]);
+    ++entryPcEntries;
+    entryPcBytes += entry.end;
+  };
   const compileModuleCached = (u8, ptrIdx, lenIdx) => {
     if (!modCacheEnabled) {
       const compiled = new WebAssembly.Module(u8.subarray(ptrIdx, ptrIdx + lenIdx));
@@ -528,10 +677,15 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
           !Number.isSafeInteger(ptrIdx + lenIdx) ||
           ptrIdx < 0 || lenIdx < 0 || ptrIdx + lenIdx > u8.byteLength)
         throw RangeError(`module slice [${ptrIdx}, ${ptrIdx + lenIdx}) out of memory bounds`);
-      const compiled = compileModuleCached(u8, ptrIdx, lenIdx);
-      const instance = instantiateBlock(compiled);
+      const entryPc = entryPcModules ? compileEntryModule(u8, ptrIdx, lenIdx) : null;
+      const compiled = entryPc ? entryPc.compiled : compileModuleCached(u8, ptrIdx, lenIdx);
+      const instance = entryPc && entryPc.base !== undefined
+        ? instantiateBlock(compiled, entryPc.base) : instantiateBlock(compiled);
+      if (entryPc) ++entryPcInstances;
       const run = instance.exports.run;
       if (typeof run !== 'function') throw Error('compiled block has no run export');
+      // Admit only after the typed binding linked and the run export exists.
+      if (entryPc) admitEntryModule(entryPc);
       table.set(key, run);
       published = true;
       if (contiguous) {
@@ -637,7 +791,9 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     traps,
     errors,
     general,
-    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent, doubleFreeCount, outOfBoundsRejects, freeCount, modCacheHits, modCacheMisses, modCacheEvictions, modCacheSize}),
+    stats: () => ({installs, releases, rejects, freeRejects, freeIdempotent, doubleFreeCount, outOfBoundsRejects, freeCount, modCacheHits, modCacheMisses, modCacheEvictions, modCacheSize,
+      entryPcModules: entryPcModules ? entryPcStats() : null}),
+    entryPcStats,
     acquireFreeSlot,
     freeListDepth: () => freeCount,
     dispose: () => {
@@ -645,6 +801,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         return {alreadyDisposed: true, releasedAtDispose: 0, clearedTableSlots: 0};
       }
       disposed = true;
+      closeEntryPc();
       const releasedAtDispose = live.size;
       let clearedTableSlots = 0;
       const tableLen = Number(table.length);
@@ -688,6 +845,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     assertShutdown: () => {
       if (live.size !== 0)
         throw Error(`residual slot instances at shutdown: ${[...live.keys()].join(',')}`);
+      closeEntryPc();
     },
   };
 }
