@@ -207,6 +207,14 @@ definitions required by Wafex's weak call sites.
 
 ## Verification
 
+Turn 19's pinned joint runs `52461745864` and `52464149208` pass the exact
+fdfe5489 header compile, all four CI-hosted suites, and Linux patch
+application. Both emit `MTRACK_V1_LINKED_SYMBOLS_PASS count=3`. Lowering still
+fails on `call_indirect` i64 indices against a table32 declaration, so the
+Linux guest job is skipped and guard-on integration is not accepted. The
+current CI change moves the bridge link-map checks before lowering and logs
+the linked table declaration for the next ABI diagnosis.
+
 `test-externalmm-mtrack.c` checks stable `rwxp` guard arming, stable re-entry
 generations, two VAs aliasing one PFN, unchanged bytes at the pre-store
 callback, post-commit generation change, stale descriptor rejection, remap/COW,

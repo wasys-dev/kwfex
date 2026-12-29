@@ -591,6 +591,23 @@ check_mtrack_symbols() {
   echo "MTRACK_V1_${stage}_SYMBOLS_PASS count=3"
 }
 check_mtrack_symbols "$kernel64" LINKED
+map="$out/track-b.link.map"
+for symbol in "${mtrack_v1_symbols[@]}"; do
+  if ! grep -E "abi10_mtrack_wire_bridge\\.o.*$symbol|$symbol.*abi10_mtrack_wire_bridge\\.o" "$map" >/dev/null; then
+    echo "link map does not attribute $symbol to the strong KWFEX bridge" >&2
+    grep -n "$symbol" "$map" | head -20 >&2 || true
+    exit 1
+  fi
+done
+echo "MTRACK_V1_LINK_MAP_PASS count=3"
+if "$toolchain/binaryen/bin/wasm-dis" --enable-memory64 --enable-reference-types \
+    "$kernel64" -o "$work/linked-kernel.wat"; then
+  table_decl=$(grep -E -m 1 '^[[:space:]]*\(table' "$work/linked-kernel.wat" || true)
+  echo "LINKED_KERNEL_TABLE ${table_decl:-not-found}"
+  grep -n -m 3 'call_indirect' "$work/linked-kernel.wat" || true
+else
+  echo "LINKED_KERNEL_WAT_DIAGNOSTIC_UNAVAILABLE"
+fi
 "$wasm_opt" "$kernel64" --enable-simd --enable-memory64 --enable-threads \
   --enable-bulk-memory --enable-reference-types -g --strip-dwarf \
   --memory64-lowering --table64-lowering -O2 -o "$kernel32.tmp"
