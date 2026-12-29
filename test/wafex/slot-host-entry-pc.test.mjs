@@ -132,3 +132,61 @@ test('the old or slow instantiator and double caching are rejected', () => {
   assert.throws(()=>setup({createMemoryBlockInstantiator:()=>()=>null}), /typed entry PC/);
   assert.throws(()=>setup({entryPcModules:'yes'}), /must be a boolean/);
 });
+
+function frameTag(bytes,pc) {
+  const tagged=bind(bytes,pc);
+  tagged.set([102,112],bytes.length+9); // wafex.fp
+  return tagged;
+}
+
+test('frame entry is opt-in, host-local and unaffected by freeing another slot', () => {
+  const a=0x400100n, b=0x1234500100n, raw=moduleBytes({bound:false,delta:5});
+  const off=setup({reuseInstances:true});
+  assert.equal(off.install(frameTag(raw,a)), -1);
+  off.host.assertShutdown(); off.host.dispose();
+  const one=setup({framePc:true,reuseInstances:true});
+  const two=setup({framePc:true,reuseInstances:true});
+  assert.equal(one.install(frameTag(raw,a)),0);
+  assert.equal(one.install(frameTag(raw,b),1),0);
+  assert.equal(two.install(frameTag(raw,b)),0);
+  assert.equal(one.seen.length,1);
+  assert.deepEqual(one.bases,[undefined]);
+  assert.equal(one.table.get(0),one.table.get(1));
+  assert.notEqual(one.table.get(1),two.table.get(0));
+  one.free(0);
+  assert.equal(one.table.get(1)(),5n);
+  assert.equal(one.host.entryPcStats().movedReuse,1);
+  assert.equal(one.host.entryPcStats().retained,1);
+  one.free(1); two.free(0);
+  for (const {host} of [one,two]) {
+    host.assertShutdown();
+    assert.equal(host.entryPcStats().retained,0);
+    host.dispose();
+  }
+});
+
+test('immutable globals never follow a different PC; module state is not shared', () => {
+  const {host, seen, table, install, free}=setup({framePc:true,reuseInstances:true});
+  const a=0x400100n, b=0x1234500100n;
+  assert.equal(install(frameTag(moduleBytes(),a)), -1);
+  for (const pc of [a,b,a]) {
+    assert.equal(install(bind(moduleBytes(),pc)),0);
+    assert.equal(table.get(0)(),pc);
+    free(0);
+  }
+  assert.equal(seen.length,2);
+  assert.equal(host.entryPcStats().movedReuse,0);
+  assert.equal(host.entryPcStats().reused,1);
+  // A private mutable global is enough to preclude instance sharing.
+  const globals=section(6,[1,0x7f,1,0x41,0,0x0b]);
+  const raw=moduleBytes({bound:false});
+  const at=8+7+4; // header, type, function
+  const stateful=Uint8Array.from([...raw.slice(0,at),...globals,...raw.slice(at)]);
+  assert.equal(install(frameTag(stateful,a)),0);
+  assert.equal(install(frameTag(stateful,b),1),0);
+  assert.notEqual(table.get(0),table.get(1));
+  assert.equal(host.entryPcStats().stateful,1);
+  assert.equal(seen.length,4);
+  free(0); free(1);
+  host.assertShutdown(); host.dispose();
+});
