@@ -93,8 +93,9 @@ static enum WafexInstallStatus install_snapshot(uint64_t pc,
 	if (current_slot_handle)
 		__builtin_trap();
 
-	rejected_length = length < sizeof(rejected_bytes) ? length : sizeof(rejected_bytes);
-	__builtin_memcpy(rejected_bytes, bytes, rejected_length);
+	rejected_length = bytes ? (length < sizeof(rejected_bytes) ? length : sizeof(rejected_bytes)) : 0u;
+	if (rejected_length)
+		__builtin_memcpy(rejected_bytes, bytes, rejected_length);
 	written = kwfex_compile_snapshot(pc, bytes, length, &count, module_bytes,
 					 sizeof(module_bytes), limit);
 	if (written == -1)
@@ -213,7 +214,7 @@ static uint32_t translate_exception(struct kw_x86_cpu *cpu,
 			cpu->ev.rip = run->pc;
 			cpu->ev.access = KW_X86_ACCESS_EXEC;
 			cpu->ev.insn_len = rejected_length;
-			__builtin_memcpy(cpu->ev.insn, rejected_bytes, rejected_length);
+			if (rejected_length) __builtin_memcpy(cpu->ev.insn, rejected_bytes, rejected_length);
 			return cpu->ev.kind;
 		}
 		cpu->ev = (struct kw_x86_event){
@@ -222,7 +223,7 @@ static uint32_t translate_exception(struct kw_x86_cpu *cpu,
 			.access = KW_X86_ACCESS_EXEC,
 			.insn_len = rejected_length,
 			};
-		__builtin_memcpy(cpu->ev.insn, rejected_bytes, rejected_length);
+		if (rejected_length) __builtin_memcpy(cpu->ev.insn, rejected_bytes, rejected_length);
 #ifdef KWFEX_BACKEND_TEST
 		++test_stats[5];
 #endif
@@ -346,7 +347,7 @@ uint32_t kw_x86_run(struct kw_x86_cpu *cpu, struct kw_x86_regs *regs)
 	case WafexUnsupported:
 		cpu->ev.kind = KW_X86_EV_ILLEGAL;
 		cpu->ev.insn_len = rejected_length;
-		__builtin_memcpy(cpu->ev.insn, rejected_bytes, rejected_length);
+		if (rejected_length) __builtin_memcpy(cpu->ev.insn, rejected_bytes, rejected_length);
 		return cpu->ev.kind;
 	default:
 		__builtin_trap();

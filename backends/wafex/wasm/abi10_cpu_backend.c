@@ -886,9 +886,13 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
     (void)user_data;
     if (!active_call || !out_decoded) return 0;
     struct abi10_call *call = active_call;
-    call->rejected_length = length < sizeof(call->rejected)
-        ? length : sizeof(call->rejected);
-    __builtin_memcpy(call->rejected, bytes, call->rejected_length);
+    if (bytes && length) {
+        call->rejected_length = length < sizeof(call->rejected)
+            ? length : sizeof(call->rejected);
+        __builtin_memcpy(call->rejected, bytes, call->rejected_length);
+    } else {
+        call->rejected_length = 0u;
+    }
     // The dispatcher has already selected the per-call cap (up to 32 or 64).
     // Preserve its narrower one-instruction limit for writable-code and
     // invalidation bypasses instead of widening it back to the global cap.
@@ -1278,9 +1282,13 @@ static int mode0_compile_snapshot_2page(
     (void)opaque;
     if (!active_call || !out_decoded) return 0;
     struct abi10_call *call = active_call;
-    call->rejected_length = page1_length < sizeof(call->rejected)
-        ? page1_length : sizeof(call->rejected);
-    __builtin_memcpy(call->rejected, page1_bytes, call->rejected_length);
+    if (page1_bytes && page1_length) {
+        call->rejected_length = page1_length < sizeof(call->rejected)
+            ? page1_length : sizeof(call->rejected);
+        __builtin_memcpy(call->rejected, page1_bytes, call->rejected_length);
+    } else {
+        call->rejected_length = 0u;
+    }
     unsigned bounded_limit = call->force_one_instruction ? 1u : limit;
     if (call->remaining_budget && *call->remaining_budget < bounded_limit)
         bounded_limit = (unsigned)*call->remaining_budget;
@@ -1552,8 +1560,12 @@ static enum WafexInstallStatus install_snapshot(
     struct WafexInstallation *out) {
     if (!active_call || !out || active_call->handle) __builtin_trap();
     struct abi10_call *call = active_call;
-    call->rejected_length = length < sizeof(call->rejected) ? length : sizeof(call->rejected);
-    __builtin_memcpy(call->rejected, bytes, call->rejected_length);
+    if (bytes && length) {
+        call->rejected_length = length < sizeof(call->rejected) ? length : sizeof(call->rejected);
+        __builtin_memcpy(call->rejected, bytes, call->rejected_length);
+    } else {
+        call->rejected_length = 0u;
+    }
     unsigned instruction_count = 0;
     unsigned compile_limit = call->force_one_instruction ? 1u
         : multiblock_enabled ? 64u : limit;

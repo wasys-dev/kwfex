@@ -177,7 +177,11 @@ struct WafexPage kwfex_mm_prod_resolve(void *opaque, uint64_t va,
         if (eff_w)
             page.writable = 1;
     } else if (access == WafexWrite || access == WafexReadWrite) {
-        (void)kwfex_mm_record_write(&g_mm_tracker, va, phys_pfn);
+        if (kwfex_mm_record_write(&g_mm_tracker, va, phys_pfn) &&
+            g_data_cache_flush_hook) {
+            g_data_cache_flush_hook();
+            (void)kwfex_mm_consume_data_cache_flush(&g_mm_tracker);
+        }
     }
     return page;
 }

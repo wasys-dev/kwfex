@@ -144,7 +144,9 @@ enum kwfex_slot_status kwfex_glue_install_module(const void *wasm_bytes,
                                                  uint64_t *out_table_slot) {
     uint64_t h = 0;
     uintptr_t fn = 0;
-    if (out_fn) *out_fn = 0;
+    if (out_handle) *out_handle = 0;
+    if (out_fn) *out_fn = (WafexSnapshotBlock)0;
+    if (out_table_slot) *out_table_slot = 0;
     if (out_table_slot) *out_table_slot = 0;
     enum kwfex_slot_status s = kwfex_slot_install(wasm_bytes, len, &h, &fn);
     if (s == SLOT_OK && out_fn) *out_fn = (WafexSnapshotBlock)fn;
