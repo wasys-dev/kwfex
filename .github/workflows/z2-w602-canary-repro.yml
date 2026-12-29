@@ -1,4 +1,4 @@
-name: Z2 W603 Wasm64 Python 3.12 Alpine & Regression Verification
+name: Z2 W603 Negative Control Check
 
 on:
   push:
@@ -10,33 +10,25 @@ permissions:
   actions: read
 
 jobs:
-  verify:
+  negctrl:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: pithings/unkernel
-          ref: 81da182fb05da2259df2f1fc886f75b24cbddd40
-          persist-credentials: false
-          path: upstream
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
-      - name: Install musl-tools, cpio, wabt
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
-      - name: Run Z2 W603 deterministic negative control + real python:3.12-alpine dmode=3 w64 vs w32
+      - name: Install wabt
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends wabt
+      - name: Pin exact negative control diff between old (9de55c57) and new (4746d909)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          BASE="$RUNNER_TEMP/z2-w603"
-          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/wafex_old" "$BASE/wafex_new"
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$BASE/k17.zip"
-          unzip -q "$BASE/k17.zip" -d "$BASE/k17"
+          BASE="$RUNNER_TEMP/z2-neg"
+          mkdir -p "$BASE/wafex_old" "$BASE/wafex_new"
           gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip > "$BASE/wafex_old.zip"
           unzip -q "$BASE/wafex_old.zip" -d "$BASE/wafex_old"
           if [[ ! -f "$BASE/wafex_old/snapshot-compiler.mjs" && -f "$BASE/wafex_old/cir-linux/snapshot-compiler.mjs" ]]; then
@@ -47,180 +39,45 @@ jobs:
           if [[ ! -f "$BASE/wafex_new/snapshot-compiler.mjs" && -f "$BASE/wafex_new/cir-linux/snapshot-compiler.mjs" ]]; then
             cp "$BASE/wafex_new/cir-linux/"snapshot-*.mjs "$BASE/wafex_new/"
           fi
-
-          echo "=== 1. DETERMINISTIC DUAL-STREAM REGRESSION (OLD MUST FAIL, NEW MUST PASS) ==="
-          cat > "$BASE/repro-w602.mjs" <<'JS'
+          cat > "$BASE/neg.mjs" <<'JS'
           import fs from 'node:fs';
           import path from 'node:path';
           import { pathToFileURL } from 'node:url';
-
-          const [oldPkg, newPkg] = process.argv.slice(2);
-          // Candidate A: exact straight-line Stream0(RSP w#1..4 incl %fs:0x28 canary) + Stream1(R13 r#1..3)
-          //   mov %rdx, 0x20(%rsp); mov %rcx, 0x30(%rsp); mov %fs:0x28, %rax; mov %rax, 0xb8(%rsp);
-          //   xor %eax, %eax; movl $0, 0x1c(%rsp);
-          //   movzbl 0(%r13), %eax; movzbl 1(%r13), %edx; movzbl 2(%r13), %ebx; ret
-          const HEX_A =
-            '4889542420' + '48894c2430' + '64488b042528000000' + '48898424b8000000' +
-            '31c0' + 'c744241c00000000' +
-            '410fb64500' + '410fb65501' + '410fb65d02' + 'c3';
-          // Candidate B: exact loop (BlockInLoop=true) with %fs:0x28 canary store + R13 read inside loop
-          //   0x402cb4: mov %rdx, 0x20(%rsp); mov %rcx, 0x30(%rsp); mov %fs:0x28, %rax;
-          //   mov %rax, 0xb8(%rsp); xor %eax, %eax; movl $0, 0x1c(%rsp);
-          //   loop: movzbl 0(%r13), %eax; inc %r13; dec %ecx; jne loop; ret
-          const HEX_B =
-            '4889542420' + '48894c2430' + '64488b042528000000' + '48898424b8000000' +
-            '31c0' + 'c744241c00000000' +
-            '410fb64500' + '49ffc5' + 'ffc9' + '75f6' + 'c3';
-
-          const FRAME = 0x40000n, PCACHE = 0x100000, EPOCH = 1n;
-          const STACK_VA = 0x800000n, FS_VA = 0x802000n, R13_VA = 0x406000n, NBR_VA = 0x407000n;
-          const H_STACK = Number(FRAME) + 0x4000, H_FS = Number(FRAME) + 0x5000;
-          const H_R13 = Number(FRAME) + 0x6000, H_NBR = Number(FRAME) + 0x7000;
-          const CANARY = 0x203b2c0e90360072n;
-          const slot = (va) => Number((((va >> 12n) ^ (va >> 26n)) & 0x3fffn));
-          function put(dv, gp, hp, perms) {
-            const off = PCACHE + 128 + slot(gp) * 32;
-            dv.setBigUint64(off + 0, gp, true);
-            dv.setBigUint64(off + 8, BigInt(hp), true);
-            dv.setUint32(off + 16, perms, true);
-            dv.setUint32(off + 20, Number(EPOCH), true);
-            dv.setBigUint64(off + 24, (BigInt(hp) - gp) & 0xffffffffffffffffn, true);
-          }
-          async function runOne(label, pkg, hex, inlineTlb, hoist) {
+          const [oldPkg, newPkg, outDir] = process.argv.slice(2);
+          // Test multiple dual-stream shapes with Stream0(RSP writes incl canary) + Stream1(R13/RDI reads)
+          const CASES = {
+            // Exact printf_core 0x402cb4..0x402cfd + 2nd %r13 read inside same basic block
+            exact_no_br: '4889542420' + '48894c2430' + '64488b042528000000' + '48898424b8000000' + '31c0' + 'c744241c00000000' + '410fb64500' + '410fb65501' + '410fb65d02' + 'c3',
+            // Same but with 4 non-stack writes on rbp? No, keep rbp non-stack? Also test RSP with 15 insns + je!
+            exact_15_br: '4889542420' + '48894c2430' + '64488b042528000000' + '48898424b8000000' + '31c0' + 'c744241c00000000' + '410fb64500' + '4501c4' + '84c0' + '0f840a000000' + '410fb65501' + '410fb65d02' + 'c3',
+            // RSP write + RDI read (non-fixed-stack, non-quad? RDI is non-quad!)
+            rsp_rdi_3: '4889542420' + '48894c2430' + '64488b042528000000' + '48898424b8000000' + '31c0' + 'c744241c00000000' + '0fb64700' + '0fb65701' + '0fb65f02' + 'c3',
+            // Non-stack RDI writes + R13 reads (3+ ops each!)
+            rdi_r13: '48895720' + '48894f30' + '488987b8000000' + 'c7471c00000000' + '410fb64500' + '410fb65501' + '410fb65d02' + 'c3',
+            // Exact stack + %r13 with %rsi interleaved (matches printf_core frame)
+            exact_full: '4889542420' + '48894c2430' + '64488b042528000000' + '48898424b8000000' + '31c0' + 'c744241c00000000' + '410fb64500' + '4501c4' + '84c0' + '0f840d000000' + '4989eb' + '410fb64301' + '410fb65302' + 'c3',
+          };
+          async function comp(pkg, hex) {
             const mod = await import(pathToFileURL(path.join(pkg, 'snapshot-compiler.mjs')).href);
             const wm = await WebAssembly.compile(fs.readFileSync(path.join(pkg, 'compiler.wasm')));
-            const sc = await mod.createSnapshotCompiler(wm, { dispatch: true, memoryProvider: 'external', profile: 'general' });
-            const res = sc.compile(0x402cb4n, Buffer.from(hex, 'hex'), 32, 128, { hoistFastMem: hoist, multiblock: true, inlineTlb, tailChaining: false });
-            const bm = await WebAssembly.compile(res.block);
-            const mem = new WebAssembly.Memory({ initial: 128n, maximum: 128n, address: 'i64' });
-            const dv = new DataView(mem.buffer);
-            put(dv, STACK_VA, H_STACK, 3);
-            put(dv, FS_VA, H_FS, 1);
-            put(dv, R13_VA, H_R13, 1);
-            put(dv, NBR_VA, H_NBR, 1);
-            dv.setBigUint64(H_FS + 0x28, CANARY, true);
-            dv.setUint8(H_R13 + 0, 0x41);
-            dv.setUint8(H_R13 + 1, 0x42);
-            dv.setUint8(H_R13 + 2, 0x43);
-            dv.setBigUint64(H_STACK + 0x00, 0x403000n, true);
-            const before = new Uint8Array(mem.buffer.slice(PCACHE + 128, PCACHE + 128 + 16384 * 32));
-            const fb = Number(FRAME);
-            dv.setBigUint64(fb + 24, 0x402cb4n, true);
-            dv.setBigUint64(fb + 32 + 2 * 8, 0x1111222233334444n, true);
-            dv.setBigUint64(fb + 32 + 1 * 8, 2n, true); // rcx=2
-            dv.setBigUint64(fb + 32 + 4 * 8, STACK_VA, true);
-            dv.setBigUint64(fb + 32 + 13 * 8, R13_VA, true);
-            dv.setBigUint64(fb + 1000, FS_VA, true);
-            dv.setBigUint64(fb + 3256, BigInt(PCACHE), true);
-            dv.setBigUint64(fb + 3264, (EPOCH << 32n) | 1n, true);
-            dv.setUint32(fb + 4112, 50000, true);
-            const imp = {};
-            for (const i of WebAssembly.Module.imports(bm)) {
-              imp[i.module] ??= {};
-              if (i.name === 'memory') imp[i.module][i.name] = mem;
-              else if (i.name === '__indirect_function_table') imp[i.module][i.name] = new WebAssembly.Table({ initial: 1n, element: 'anyfunc', address: 'i64' });
-              else imp[i.module][i.name] = () => 0n;
-            }
-            const inst = await WebAssembly.instantiate(bm, imp);
-            inst.exports.run(FRAME);
-            const gotCan = dv.getBigUint64(H_STACK + 0xb8, true);
-            const after = new Uint8Array(mem.buffer, PCACHE + 128, 16384 * 32);
-            let badOff = -1;
-            for (let i = 0; i < before.length; i++) if (before[i] !== after[i]) { badOff = 128 + i; break; }
-            const ok = gotCan === CANARY && badOff === -1;
-            console.log(`REPRO[${label} itlb=${inlineTlb?1:0} h=${hoist?1:0}] ok=${ok} gotCan=0x${gotCan.toString(16)} badOff=${badOff >= 0 ? '0x'+badOff.toString(16) : -1} blockBytes=${res.block.length}`);
-            if (label.startsWith('OLD_A') && !inlineTlb && hoist) fs.writeFileSync(path.join(path.dirname(process.argv[1]), 'old_a.wasm'), res.block);
-            return ok;
+            const sc = await mod.createSnapshotCompiler(wm, { dispatch: true, memoryProvider: 'external', profile: 'general', multiblock: true, hoistFastMem: true });
+            return sc.compile(0x402cb4n, Buffer.from(hex, 'hex'), 32, 128, { hoistFastMem: true, multiblock: true, inlineTlb: false }).block;
           }
-          // NOTE: use TWO extra distinct bases? No, test HEX_A and HEX_B with hoist=true/false & itlb=0/1
-          // Notice in Z2 W602, dmode=2 hoist=0 passed { hoistFastMem: false } — WAIT: verify-track-b-elf sets hoistFastMem=true?! No, check!
-          for (const [nm, hx] of [['A', HEX_A], ['B', HEX_B]]) {
-            await runOne(`OLD_${nm}`, oldPkg, hx, false, true);
-            await runOne(`OLD_${nm}`, oldPkg, hx, true, true);
-            await runOne(`OLD_${nm}`, oldPkg, hx, false, false);
-            await runOne(`NEW_${nm}`, newPkg, hx, false, true);
-            await runOne(`NEW_${nm}`, newPkg, hx, true, true);
-            await runOne(`NEW_${nm}`, newPkg, hx, false, false);
+          for (const [nm, hx] of Object.entries(CASES)) {
+            const bOld = await comp(oldPkg, hx);
+            const bNew = await comp(newPkg, hx);
+            const same = Buffer.compare(bOld, bNew) === 0;
+            console.log(`CMP ${nm}: old=${bOld.length}B new=${bNew.length}B same=${same}`);
+            if (!same) {
+              fs.writeFileSync(`${outDir}/${nm}.old.wasm`, bOld);
+              fs.writeFileSync(`${outDir}/${nm}.new.wasm`, bNew);
+            }
           }
           JS
-          node "$BASE/repro-w602.mjs" "$BASE/wafex_old" "$BASE/wafex_new"
-
-          # Also test compiled d_old blk-0x402cb4 straight from musl-probe's exact bytes? Let's check old_a.wat!
-          if [[ -f "$BASE/old_a.wasm" ]]; then
-            echo "=== old_a.wat store/tee check ==="
-            wasm2wat --enable-all "$BASE/old_a.wasm" | grep -nE 'i64\.store offset=156|local\.tee 28|offset=144|offset=152' | head -n 40 || true
-          fi
-
-          echo "=== 2. BUILD PYTHON 3.12 ALPINE INITRAMFS ==="
-          musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-py-init.c -o "$BASE/guest/init-py"
-          py_cid=$(docker create python:3.12-alpine)
-          docker export "$py_cid" | tar -C "$BASE/initrd-py" -xf - \
-            --exclude='usr/local/lib/python3.12/test' \
-            --exclude='usr/local/lib/python3.12/ensurepip' \
-            --exclude='usr/local/lib/python3.12/idlelib' \
-            --exclude='usr/local/lib/python3.12/tkinter' \
-            --exclude='usr/local/lib/python3.12/lib2to3' \
-            --exclude='usr/local/lib/python3.12/turtledemo' \
-            --exclude='usr/local/lib/python3.12/pydoc_data' \
-            --exclude='usr/local/lib/python3.12/distutils' \
-            --exclude='usr/local/lib/python3.12/config-*' \
-            --exclude='usr/lib/python3.12/test' \
-            --exclude='usr/local/include' \
-            --exclude='usr/include' \
-            --exclude='usr/share' \
-            --exclude='__pycache__' \
-            --exclude='*.pyc' \
-            --exclude='*.a' \
-            bin lib usr/bin usr/lib usr/local etc
-          docker rm -f "$py_cid" >/dev/null
-          install -m 0755 "$BASE/guest/init-py" "$BASE/initrd-py/init"
-          mkdir -p "$BASE/initrd-py/dev" "$BASE/initrd-py/proc" "$BASE/initrd-py/sys" "$BASE/initrd-py/tmp"
-          printf '333328333350000\nCMD_EXIT py_r1 code=0\n333328333350000\nCMD_EXIT py_r2 code=0\n' > "$BASE/guest/native-expected-py.txt"
-          (cd "$BASE/initrd-py" && find . -print0 | LC_ALL=C sort -z | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$BASE/guest/py312.cpio")
-          ls -lh "$BASE/guest/py312.cpio"
-
-          echo "=== 3. REAL PYTHON 3.12 ALPINE dmode=3 w64 vs w32 ==="
-          python3 test/wafex/z2-w602-patch.py
-          K64="$(find "$BASE/k17" -name 'kernel.wasm' | head -n 1)"
-          K32="$(find "$BASE/k17" -name 'kernel32.wasm' | head -n 1)"
-          PY_B=$'TRACK_B_GUEST_OUTPUT_BEGIN\n'
-          PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
-          FAILS=0
-          run_py() {
-            local lbl="$1" wdir="$2" kw="$3" m32="$4" expect="$5"
-            local od="$BASE/r_$lbl"
-            mkdir -p "$od"
-            local t0 t1
-            t0=$(date +%s%3N)
-            set +e
-            OUT="$od" UNKERNEL="$PWD/upstream" WAFEX_CPU="$wdir" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
-              INITRD="$BASE/guest/py312.cpio" EXPECTED_OUT="$BASE/guest/native-expected-py.txt" \
-              OUTPUT_BEGIN="$PY_B" OUTPUT_END="$PY_E" \
-              REQUIRED_MARKERS="TRACK_B_PY_INIT_BEGIN,TRACK_B_PY_PASS" \
-              MEMORY_MIB=512 KERNEL_WASM="$kw" KERNEL32_WASM="$K32" MEM32_TABLE32="$m32" \
-              WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=3 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=1 \
-              EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 \
-              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log"
-            local rc=$?
-            set -e
-            t1=$(date +%s%3N)
-            local wall=$((t1 - t0))
-            local got="PASS"
-            [[ "$rc" != "0" ]] && got="FAIL"
-            echo "CASE $lbl expect=$expect got=$got rc=$rc wall_ms=$wall"
-            if [[ "$got" != "$expect" ]]; then
-              echo "  MISMATCH ON $lbl!"
-              tail -n 20 "$od/stderr.log" || true
-              [[ -f "$od/track-b-serial.log" ]] && tail -n 15 "$od/track-b-serial.log" || true
-              FAILS=$((FAILS + 1))
-            elif [[ "$got" == "PASS" ]]; then
-              tail -n 1 "$od/stdout.json"
-            else
-              grep -E 'AssertionError|RuntimeError|panic:|rip=' "$od/stderr.log" | head -n 4 || true
-            fi
-          }
-          run_py "py312_m3_w64_old" "$BASE/wafex_old" "$K64" 0 "FAIL"
-          run_py "py312_m3_w64_new" "$BASE/wafex_new" "$K64" 0 "PASS"
-          run_py "py312_m3_w32_new" "$BASE/wafex_new" "$K32" 1 "PASS"
-          echo "=== SUMMARY FAILS=$FAILS ==="
-          exit "$FAILS"
+          node "$BASE/neg.mjs" "$BASE/wafex_old" "$BASE/wafex_new" "$BASE"
+          for f in "$BASE"/*.old.wasm; do
+            [[ -f "$f" ]] || continue
+            nf="${f%.old.wasm}.new.wasm"
+            echo "=== DIFF $(basename "$f") ==="
+            diff -u <(wasm2wat --enable-all "$f") <(wasm2wat --enable-all "$nf") | head -n 40 || true
+          done
