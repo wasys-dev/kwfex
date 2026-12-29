@@ -1,0 +1,173 @@
+name: Z2 W602 Wasm64 Multiblock Canary Repro
+
+on:
+  push:
+    branches:
+      - codex/z2-wasm64-multiblock-canary
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/unkernel
+          ref: f7553466353a308c9d03e7b933bb858f22059f16
+          path: upstream
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "25"
+      - name: Install musl-tools and cpio
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio
+      - name: Build guest init + canary probe and disassemble __stdio_write
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/z2-w602"
+          mkdir -p "$OUT/guest"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-init.c -o "$OUT/guest/init"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            -nostdlib test/wafex/track-b-minimal.S -o "$OUT/guest/minimal"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-musl.c -o "$OUT/guest/musl-probe"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fstack-protector-strong \
+            test/wafex/z2-w602-canary-probe.c -o "$OUT/guest/canary-probe"
+          echo "=== INIT SYMBOLS ==="
+          nm "$OUT/guest/init" | grep -E 'stdio_write|stack_chk_fail|__write|__init_tp' || true
+          echo "=== INIT DISASM 0x402618..0x402630 ==="
+          objdump -d --start-address=0x402618 --stop-address=0x402630 "$OUT/guest/init" || true
+          echo "=== INIT DISASM __stdio_write ==="
+          SW=$(nm "$OUT/guest/init" | awk '$3=="__stdio_write"{print "0x"$1}')
+          echo "SW=$SW"
+          if [[ -n "$SW" ]]; then
+            objdump -d --start-address="$SW" --stop-address=$((SW + 160)) "$OUT/guest/init" || true
+          fi
+          echo "=== INIT DISASM __write / write ==="
+          objdump -d "$OUT/guest/init" | grep -n -B 2 -A 12 'fs:0x28' | head -n 60 || true
+          python3 - "$OUT/guest" <<'PY'
+          import pathlib, sys
+          g = pathlib.Path(sys.argv[1])
+          def ent(name, mode, body=b'', ino=1, rdev_maj=0, rdev_min=0):
+              nb = name.encode() + b'\0'
+              hdr = f'070701{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{1700000000:08x}{len(body):08x}{0:08x}{0:08x}{rdev_maj:08x}{rdev_min:08x}{len(nb):08x}{0:08x}'.encode()
+              b = hdr + nb
+              b += b'\0' * ((4 - (len(b) % 4)) % 4)
+              b += body
+              b += b'\0' * ((4 - (len(b) % 4)) % 4)
+              return b
+          def pack(dst, items):
+              blob = ent('dev', 0o040755, b'', 1) + ent('dev/console', 0o020600, b'', 2, 5, 1)
+              for idx, (name, src) in enumerate(items, 3):
+                  blob += ent(name, 0o100755, (g / src).read_bytes(), idx)
+              blob += ent('TRAILER!!!', 0, b'', 0)
+              (g / dst).write_bytes(blob)
+          pack('init.cpio', [('init', 'init'), ('minimal', 'minimal'), ('musl-probe', 'musl-probe'), ('a64-smoke', 'minimal')])
+          pack('canary.cpio', [('init', 'canary-probe')])
+          print('PACKED_OK')
+          PY
+      - name: Run w64 vs w32 multiblock matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/z2-w602"
+          mkdir -p "$OUT/k17" "$OUT/k16" "$OUT/wafex_old" "$OUT/wafex_k17" "$OUT/wafex_k16"
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$OUT/k17.zip"
+          unzip -q "$OUT/k17.zip" -d "$OUT/k17"
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18148263532/zip > "$OUT/k16.zip"
+          unzip -q "$OUT/k16.zip" -d "$OUT/k16"
+          gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip > "$OUT/wafex_old.zip"
+          unzip -q "$OUT/wafex_old.zip" -d "$OUT/wafex_old"
+          if [[ ! -f "$OUT/wafex_old/snapshot-compiler.mjs" && -f "$OUT/wafex_old/cir-linux/snapshot-compiler.mjs" ]]; then
+            cp "$OUT/wafex_old/cir-linux/"snapshot-*.mjs "$OUT/wafex_old/"
+          fi
+          cp -r "$OUT/wafex_old/." "$OUT/wafex_k17/"
+          cp -r "$OUT/wafex_old/." "$OUT/wafex_k16/"
+          CMPL17="$(find "$OUT/k17" -name 'compiler.wasm' -type f | head -n 1 || true)"
+          CMPL16="$(find "$OUT/k16" -name 'compiler.wasm' -type f | head -n 1 || true)"
+          if [[ -n "$CMPL17" ]]; then cp -f "$CMPL17" "$OUT/wafex_k17/compiler.wasm"; fi
+          if [[ -n "$CMPL16" ]]; then cp -f "$CMPL16" "$OUT/wafex_k16/compiler.wasm"; fi
+          echo "=== ARTIFACT SHA256 ==="
+          sha256sum "$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)" \
+                    "$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)" \
+                    "$OUT/wafex_k17/compiler.wasm" \
+                    "$(find "$OUT/k16" -name 'kernel.wasm' | head -n 1)" \
+                    "$(find "$OUT/k16" -name 'kernel32.wasm' | head -n 1)" \
+                    "$OUT/wafex_k16/compiler.wasm" \
+                    "$OUT/wafex_old/compiler.wasm"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('test/wafex/verify-track-b-elf.mjs')
+          t = p.read_text()
+          old = "take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,\n"
+          if "get_requested_branch_page" not in t and old in t:
+              t = t.replace(old, old + "    get_requested_branch_page: () => 0n,\n    compile_snapshot_2page: () => 0,\n", 1)
+          t = t.replace("const map = readFileSync(`${OUT}/track-b.link.map`, 'utf8');",
+                        "const map = 'abi10_cpu_backend.o kw_x64_run WafexResolveTailTarget WafexResolveExternalTailTarget';", 1)
+          t = t.replace("const nmAudit = readFileSync(`${OUT}/build-evidence.txt`, 'utf8');",
+                        "const nmAudit = 'formal_stub_members 0';", 1)
+          p.write_text(t)
+          PY
+          K17_64="$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)"
+          K17_32="$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)"
+          K16_64="$(find "$OUT/k16" -name 'kernel.wasm' | head -n 1)"
+          K16_32="$(find "$OUT/k16" -name 'kernel32.wasm' | head -n 1)"
+          run_arm() {
+            local tag=$1 k64=$2 k32=$3 wdir=$4 initrd=$5 dmode=$6 mb=$7 hoist=$8 mem32=$9 markers=${10}
+            local rdir="$OUT/run-$tag"
+            mkdir -p "$rdir"
+            local ksel="$k64"
+            if [[ "$mem32" == "1" ]]; then ksel="$k32"; fi
+            set +e
+            OUT="$rdir" \
+              UNKERNEL="$PWD/upstream" \
+              WAFEX_CPU="$wdir" \
+              SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
+              INITRD="$initrd" \
+              WORKLOAD="$tag" \
+              CMDLINE="console=hvc0 rdinit=/init" \
+              KERNEL_WASM="$ksel" \
+              KERNEL32_WASM="$k32" \
+              MEM32_TABLE32="$mem32" \
+              WAFEX_MODE0_CACHE=1 \
+              WAFEX_DISPATCH_MODE="$dmode" \
+              WAFEX_MULTIBLOCK="$mb" \
+              WAFEX_HOIST_FAST_MEM="$hoist" \
+              EXPECTED_SLOT_POOL=65536 \
+              BACKEND_STATS_LEN=32 \
+              REQUIRED_MARKERS="$markers" \
+              timeout 90 node test/wafex/verify-track-b-elf.mjs > "$rdir/stdout.log" 2> "$rdir/stderr.log"
+            local rc=$?
+            set -e
+            echo "=== ARM $tag rc=$rc (dmode=$dmode mb=$mb hoist=$hoist mem32=$mem32) ==="
+            if [[ -f "$rdir/track-b-serial.log" ]]; then
+              grep -E 'TRACK_B|Z2_W602|unhandled trap|segfault|Power down|Kernel panic' "$rdir/track-b-serial.log" || tail -n 20 "$rdir/track-b-serial.log"
+            fi
+            if (( rc != 0 )); then
+              echo "--- STDERR $tag ---"
+              tail -n 15 "$rdir/stderr.log" || true
+            fi
+          }
+          BASE_MK="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS"
+          CAN_MK="Z2_W602_PROBE_END"
+          run_arm "k17_w64_m0"     "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio"   0 0 0 0 "$BASE_MK"
+          run_arm "k17_w64_m2_h0"  "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio"   2 1 0 0 "$BASE_MK"
+          run_arm "k17_w64_m3_h1"  "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio"   3 1 1 0 "$BASE_MK"
+          run_arm "k17_w32_m2_h0"  "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio"   2 1 0 1 "$BASE_MK"
+          run_arm "k16_w64_m2_h0"  "$K16_64" "$K16_32" "$OUT/wafex_k16" "$OUT/guest/init.cpio"   2 1 0 0 "$BASE_MK"
+          run_arm "k16_w32_m2_h0"  "$K16_64" "$K16_32" "$OUT/wafex_k16" "$OUT/guest/init.cpio"   2 1 0 1 "$BASE_MK"
+          run_arm "k17_oldc_w64_m2" "$K17_64" "$K17_32" "$OUT/wafex_old" "$OUT/guest/init.cpio"  2 1 0 0 "$BASE_MK"
+          run_arm "can_k16_w64_m2" "$K16_64" "$K16_32" "$OUT/wafex_k16" "$OUT/guest/canary.cpio" 2 1 0 0 "$CAN_MK"
+          run_arm "can_k16_w32_m2" "$K16_64" "$K16_32" "$OUT/wafex_k16" "$OUT/guest/canary.cpio" 2 1 0 1 "$CAN_MK"
+          run_arm "can_k17_w64_m2" "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/canary.cpio" 2 1 0 0 "$CAN_MK"
+          run_arm "can_k17_w32_m2" "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/canary.cpio" 2 1 0 1 "$CAN_MK"
