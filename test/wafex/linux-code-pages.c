@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define REQUIRE(cond) do { if (!(cond)) { \
@@ -26,9 +27,44 @@ static void expect(unsigned char *base, int value) {
     function volatile run = (function)base;
     for (int i = 0; i < 64; ++i) REQUIRE(run() == value);
 }
-int main(void) {
+static int64_t now_ns(void) {
+    struct timespec t;
+    REQUIRE(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+// Same x86 loop at the same offset in two different pages. No syscalls in
+// the loop and no writes after setup. Use both orders across the two runs.
+static unsigned char *hot_pages(int reverse) {
+    // xor eax,eax; mov ecx,1024; add eax,7; dec ecx; jnz add; ret
+    static const unsigned char loop[] = {
+        0x31, 0xc0, 0xb9, 0, 4, 0, 0, 0x83, 0xc0, 7, 0xff, 0xc9, 0x75, 0xf9, 0xc3
+    };
+    unsigned char *both = mmap(NULL, 2 * page, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(both != MAP_FAILED);
+    for (int i = 0; i < 2; ++i) {
+        memcpy(both + i * page, loop, sizeof loop);
+        REQUIRE(mprotect(both + i * page, page, rx | (i ? PROT_WRITE : 0)) == 0);
+    }
+    for (int i = 0; i < 2; ++i) {
+        int index = i ^ reverse;
+        unsigned char *entry = both + index * page;
+        function volatile run = (function)entry;
+        int64_t start = now_ns();
+        int result = run();
+        int64_t elapsed = now_ns() - start;
+        REQUIRE(result == 7168 && elapsed >= 0);
+        printf("HOT_%s %p %lld %d\n", index ? "RWX" : "RX", (void *)entry,
+               (long long)elapsed, result);
+    }
+    puts("PAGE_HOT 7168 7168");
+    // Keep both addresses reserved until the other fixtures finish.
+    return both;
+}
+int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     REQUIRE(sysconf(_SC_PAGESIZE) == page);
+    unsigned char *hot = hot_pages(argc == 2 && !strcmp(argv[1], "reverse"));
     unsigned char *p = mmap(NULL, page, rw | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     REQUIRE(p != MAP_FAILED);
     put(p, 11);
@@ -85,5 +121,6 @@ int main(void) {
     expect(x, 71);
     REQUIRE(munmap(x, page) == 0 && munmap(w, page) == 0);
     puts("PAGE_ALIAS 13 71");
+    REQUIRE(munmap(hot, 2 * page) == 0);
     return 0;
 }

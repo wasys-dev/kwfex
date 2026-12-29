@@ -17,6 +17,23 @@ const kernelSha256 = createHash('sha256').update(read('bundle/result/kernel32.wa
 const compiler = await WebAssembly.compile(compilerBytes);
 let vm, serial = '', pending, exit, stage = 'boot';
 const decoder = new TextDecoder();
+// Count calls by exact PC, not by serial arrival time. Two runs may reuse
+// virtual addresses, so reset counters before each process is launched.
+const calls = new Map();
+function hotResults(output) {
+  const rows = [];
+  for (const match of output.matchAll(/^HOT_(RX|RWX) (0x[0-9a-f]+) (\d+) 7168$/gm)) {
+    const pc = BigInt(match[2]);
+    assert.equal(pc & 4095n, 0n);
+    let requests = 0, emitted = 0;
+    for (let offset = 0n; offset < 15n; ++offset) {
+      const rec = calls.get(pc + offset);
+      if (rec) { requests += rec.requests; emitted += rec.emitted; }
+    }
+    rows.push({mode:match[1], address:match[2], ns:Number(match[3]), requests, emitted});
+  }
+  return rows;
+}
 function wake() {
   if (!pending) return;
   const value = pending.test();
@@ -45,6 +62,23 @@ try {
     initrd:read('assets/initramfs-alpine-rc.cpio'), memoryMiB:512, cpus:1,
     net:false, vsock:false, jit:true, cmdline:'console=hvc0 rdinit=/init',
     wafexRuntime:{kernel, compiler, mode:'jit'},
+    extraImports({wafex}) {
+      for (const name of ['compile_snapshot', 'compile_snapshot_2page']) {
+        const original = wafex[name];
+        assert.equal(typeof original, 'function');
+        wafex[name] = function(pc, ...args) {
+          const result = original.call(this, pc, ...args);
+          const key = BigInt(pc);
+          if ((key & 4095n) < 15n) {
+            let rec = calls.get(key);
+            if (!rec) calls.set(key, rec = {requests:0, emitted:0});
+            ++rec.requests;
+            if (result >= 8) ++rec.emitted;
+          }
+          return result;
+        };
+      }
+    },
     log() {},
     onOutput(data) {
       serial += (typeof data === 'string' ? data : decoder.decode(data, {stream:true})).replaceAll('\r', '');
@@ -58,17 +92,20 @@ try {
   vm.write("mount -t tmpfs -o size=8m tmpfs /tmp; printf '\\nTMP_%s %s\\n' READY \"$?\"\n");
   const mounted = await waitFor(() => /\nTMP_READY ([0-9]+)\n/.exec(serial), 15000);
   assert.equal(mounted[1], '0', 'need writable file backing for two MAP_SHARED mappings');
-  const expected = read('expected.txt').toString().trim().split('\n');
-  assert.equal(expected.length, 5);
+  const expected = read('expected.txt').toString().trim().split('\n').filter(line => line.startsWith('PAGE_'));
+  assert.equal(expected.length, 6);
   const rounds = [];
   for (let round = 1; round <= 2; ++round) {
     stage = 'code_pages_' + round;
     const offset = serial.length;
     const started = performance.now();
-    vm.write("/usr/bin/wafex-pages; rc=$?; printf '\\nPAGES_%s %s\\n' DONE \"$rc\"\n");
+    calls.clear();
+    vm.write("/usr/bin/wafex-pages" + (round === 2 ? " reverse" : "") +
+      "; rc=$?; printf '\\nPAGES_%s %s\\n' DONE \"$rc\"\n");
     const done = await waitFor(() => /\nPAGES_DONE ([0-9]+)\n/.exec(serial.slice(offset)), 100000);
     const lines = serial.slice(offset).split('\n').filter(x => x.startsWith('PAGE_'));
-    const row = {round, wallMs:performance.now()-started, rc:Number(done[1]), lines};
+    const row = {round, wallMs:performance.now()-started, rc:Number(done[1]), lines,
+      hot:hotResults(serial.slice(offset))};
     rounds.push(row);
     console.log(JSON.stringify(row));
     if (row.rc) break;
@@ -86,6 +123,9 @@ try {
   for (const row of rounds) {
     assert.equal(row.rc, 0);
     assert.deepEqual(row.lines, expected);
+    assert.deepEqual(row.hot.map(h => h.mode), row.round === 1 ? ['RX', 'RWX'] : ['RWX', 'RX']);
+    assert.notEqual(row.hot[0].address, row.hot[1].address);
+    assert(row.hot.every(h => h.emitted > 0 && h.requests >= h.emitted));
   }
   assert.equal(rounds.length, 2);
   console.log('LINUX_CODE_PAGES_PASS default_policy rounds=2');
