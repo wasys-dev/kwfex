@@ -27,6 +27,18 @@ static void output(const char *text, usize length) {
     (void)linux_call3(1, 1, (isize)text, (isize)length);
 }
 
+static void output_hex32(const char *label, u32 value) {
+    static const char digits[] = "0123456789abcdef";
+    char encoded[8];
+    usize length = 0u;
+    while (label[length] != '\0') ++length;
+    for (usize i = 0u; i < sizeof(encoded); ++i)
+        encoded[i] = digits[(value >> ((sizeof(encoded) - 1u - i) * 4u)) & 15u];
+    output(label, length);
+    output(encoded, sizeof(encoded));
+    output("\n", 1u);
+}
+
 __attribute__((noreturn)) static void fail(const char *text, usize length,
                                            int code) {
     output(text, length);
@@ -142,9 +154,14 @@ __attribute__((noreturn)) void _start(void) {
                      : "+r"(atomic_delta) : "r"(atomic_target) : "memory");
     static const char atomic_stored[] = "MTRACK_GUEST_STAGE atomic_stored\n";
     output(atomic_stored, sizeof(atomic_stored) - 1u);
+    const u32 atomic_value = *atomic_target;
+    if (atomic_delta != 10u || atomic_value != 13u) {
+        output_hex32("MTRACK_ATOMIC_OLD=0x", atomic_delta);
+        output_hex32("MTRACK_ATOMIC_NEW=0x", atomic_value);
+    }
     if (atomic_delta != 10u)
         FAIL("MTRACK_GUEST_FAIL atomic_old_value\n", 32);
-    if (*atomic_target != 13u)
+    if (atomic_value != 13u)
         FAIL("MTRACK_GUEST_FAIL atomic_new_value\n", 34);
     static const char atomic_verified[] = "MTRACK_GUEST_STAGE atomic_verified\n";
     output(atomic_verified, sizeof(atomic_verified) - 1u);
