@@ -65,6 +65,20 @@ for name, (path, marker, minimum) in checks.items():
             f"incomplete {name} hook in {path}: found {count}, need {minimum}"
         )
 
+rmap_text = (root / "mm/rmap.c").read_text()
+if rmap_text.count("kw_before_mapping_change(page_address(&folio->page),") != 1:
+    raise SystemExit("anonymous rmap hook must pass the mapped folio data address")
+if "kw_before_mapping_change(&folio->page," in rmap_text:
+    raise SystemExit("anonymous rmap hook passes struct page instead of data address")
+
+kwshm_text = (root / "drivers/misc/kwshm.c").read_text()
+normal_detach = (
+    "kw_x64_kwshm_export_change(wasm_kw_cpu, -1);\n"
+    "\tidr_remove(&kwshm_ids, e->id);"
+)
+if kwshm_text.count(normal_detach) != 1:
+    raise SystemExit("kwshm normal detach lacks its unique export-drop marker")
+
 print("KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED=1")
 for name, (path, marker, minimum) in checks.items():
     count = path.read_text().count(marker)

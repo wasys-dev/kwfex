@@ -103,10 +103,51 @@ void kwfex_abi10_set_frame(void *cpu, void *frame);
 // backed by complete Linux alias/writer proofs and C1's pre-store fast-path
 // guard before a mapping can be armed.
 enum kwfex_abi10_guard_result {
-    KWFEX_GUARD_REJECT = 0,
-    KWFEX_GUARD_RETRY_ONCE = 1,
-    KWFEX_GUARD_TRANSIENT = 2,
+    KWFEX_ABI10_GUARD_REJECT = 0,
+    KWFEX_ABI10_GUARD_RETRY_ONCE = 1,
+    KWFEX_ABI10_GUARD_TRANSIENT = 2,
 };
+
+// KWFEX's normalized internal access kinds. The C1 wire bridge maps its
+// pinned BULK=4 spelling to MEMOP=4; KERNEL=5 is the canonical ABI v1 value
+// used by KWFEX-originated writes and accepted by the uint32 wire field.
+enum kwfex_mtrack_access_kind {
+    KWFEX_MTRACK_ACCESS_SCALAR = 1,
+    KWFEX_MTRACK_ACCESS_VECTOR = 2,
+    KWFEX_MTRACK_ACCESS_ATOMIC = 3,
+    KWFEX_MTRACK_ACCESS_MEMOP = 4,
+    KWFEX_MTRACK_ACCESS_KERNEL = 5,
+};
+
+enum kwfex_abi10_mtrack_ready_capability {
+    KWFEX_MTRACK_READY_COMPILER_MODE_VERIFIED = 1u << 0,
+    KWFEX_MTRACK_READY_EXECUTOR_BARRIER_ACTIVE = 1u << 1,
+    KWFEX_MTRACK_READY_MAPPING_CALLBACKS_REGISTERED = 1u << 2,
+    KWFEX_MTRACK_READY_LINUX_WRITER_HOOKS_VERIFIED = 1u << 3,
+};
+#define KWFEX_MTRACK_READY_ALL ((1u << 4) - 1u)
+
+int kwfex_abi10_mtrack_access_kind_valid(uint32_t access_kind);
+
+// C2-only frame adapters. The Wafex wire declarations live only in its
+// WafexExternalMMMTrack.h; this header deliberately declares no kwfex_code_*
+// symbols or Wafex struct/enum tags.
+int kwfex_abi10_mtrack_describe_frame(
+    void *frame, uint64_t va_page,
+    struct kwfex_mtrack_page_desc_v1 *out_desc);
+enum kwfex_abi10_guard_result kwfex_abi10_mtrack_write_begin_frame(
+    void *frame, uint64_t asid, uint64_t va, uint64_t phys_pfn,
+    uint64_t mapping_gen, uint64_t content_gen, uint32_t store_len,
+    uint32_t access_kind, uint64_t *out_token);
+enum kwfex_abi10_guard_result kwfex_abi10_mtrack_write_commit_frame(
+    void *frame, uint64_t token, uint64_t asid, uint64_t va,
+    uint64_t phys_pfn, uint64_t mapping_gen, uint32_t written_len,
+    uint32_t access_kind);
+
+void kwfex_abi10_mtrack_set_wafex_capabilities(
+    void *cpu, uint32_t capability_mask);
+uint32_t kwfex_abi10_mtrack_wafex_capabilities(void *cpu);
+uint32_t kwfex_abi10_mtrack_barrier_ready(void *cpu);
 typedef int (*kwfex_abi10_mtrack_mapping_validate_fn)(
     void *cpu, uint64_t asid, uint64_t va, uint64_t phys_pfn);
 void kwfex_abi10_set_mtrack_mapping_validate_hook(

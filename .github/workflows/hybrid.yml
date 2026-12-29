@@ -80,6 +80,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/hybrid/prepare-inputs.sh
+      - name: Compile pinned C1 and C2 MTrack headers
+        run: |
+          set -euo pipefail
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding \
+            -fno-builtin -nostdlib -Wall -Wextra -Werror -Wno-override-module \
+            -fsyntax-only \
+            -I test/fixtures/wafex-81f43d0c/include \
+            -I "$WAFEX_CPU" -I "$UNKERNEL/include" \
+            -I backends/wafex/wasm -I include \
+            test/wafex/test-mtrack-joint-headers.c \
+            backends/wafex/wasm/abi10_mtrack_wire_bridge.c
       - uses: actions/cache/restore@v4
         id: linker
         with:
@@ -117,8 +128,10 @@ jobs:
             -o "$RUNNER_TEMP/externalmm-mtrack-test"
           "$RUNNER_TEMP/externalmm-mtrack-test"
           cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-attributes \
+            -Itest/fixtures/wafex-81f43d0c/include \
             -Ibackends/wafex/wasm -Iinclude test/wafex/test-abi10-mtrack.c \
             backends/wafex/wasm/mm_invalidation.c backends/wafex/wasm/abi10_mm_glue.c \
+            backends/wafex/wasm/abi10_mtrack_wire_bridge.c \
             -o "$RUNNER_TEMP/abi10-mtrack-test"
           "$RUNNER_TEMP/abi10-mtrack-test"
       - name: Link and lower the single-CPU hybrid kernel

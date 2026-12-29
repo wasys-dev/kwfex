@@ -4,6 +4,7 @@
 #include <stdio.h>
 
 #include "abi10_mm_glue.h"
+#include <wafex/WafexExternalMMMTrack.h>
 
 static unsigned physical_invalidations;
 static unsigned memory_flushes;
@@ -11,14 +12,24 @@ static unsigned tlb_flushes;
 static uint64_t last_pfn_start;
 static uint64_t last_pfn_end;
 static int mapping_valid = 1;
+static uint64_t invalidation_pfns[32];
+static uint32_t invalidation_log_count;
+static uint8_t *watched_bytes;
+static uint8_t watched_expected[4];
+static uint32_t watched_len;
 
 void WafexFlushExternalMemoryTlb(void) { ++tlb_flushes; }
 
 static uint32_t invalidate_phys(void *opaque, uint64_t first, uint64_t end) {
     (void)opaque;
+    if (watched_bytes)
+        for (uint32_t i = 0; i < watched_len; ++i)
+            assert(watched_bytes[i] == watched_expected[i]);
     ++physical_invalidations;
     last_pfn_start = first;
     last_pfn_end = end;
+    if (end == first + 1ULL && invalidation_log_count < 32u)
+        invalidation_pfns[invalidation_log_count++] = first;
     return 1u;
 }
 
@@ -30,8 +41,33 @@ static void flush_memory(void *opaque, void *frame) {
 
 static int validate_mapping(void *cpu, uint64_t asid, uint64_t va,
                             uint64_t pfn) {
-    assert(cpu != 0 && asid != 0 && va != 0 && pfn == 0xabcULL);
+    assert(cpu != 0 && asid != 0 && va != 0 && pfn != 0 &&
+           pfn != UINT64_MAX);
     return mapping_valid;
+}
+
+static void prepare_ready_cpu(void *cpu, void *frame, uint64_t phys_base) {
+    assert(kwfex_abi10_init() == KWFEX_ABI10_MAX_CPUS);
+    assert(kwfex_abi10_register_cpu(cpu, phys_base) == 0);
+    kwfex_abi10_set_phys_invalidate_hook(invalidate_phys, 0);
+    kwfex_abi10_set_memory_flush_hook(flush_memory, 0);
+    kwfex_abi10_set_frame(cpu, frame);
+    kwfex_abi10_set_mtrack_mapping_validate_hook(validate_mapping);
+    kwfex_abi10_mtrack_enable(cpu, 1u);
+    kwfex_abi10_mtrack_set_writer_hooks(cpu, KWFEX_MTRACK_WRITER_ALL);
+    kwfex_abi10_mtrack_set_wafex_capabilities(cpu, KWFEX_MTRACK_READY_ALL);
+    kwfex_abi10_mtrack_set_wafex_barrier_ready(cpu, 1u);
+    assert(kwfex_abi10_mtrack_barrier_ready(cpu) == 1u);
+}
+
+static void record_rwx_page(void *cpu, uint64_t asid, uint64_t va,
+                            uint64_t pfn,
+                            struct kwfex_mtrack_page_desc_v1 *desc) {
+    assert(kwfex_abi10_mtrack_record_mapping(
+        cpu, asid, va, pfn,
+        KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |
+            KWFEX_MTRACK_MAP_EXEC,
+        KWFEX_MTRACK_PROOF_REQUIRED, desc));
 }
 
 static void test_abi_default_off_and_pre_store(void) {
@@ -59,9 +95,11 @@ static void test_abi_default_off_and_pre_store(void) {
     assert(kwfex_abi10_mtrack_arm_pfn(
         &cpu, pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 0u);
 
-    kwfex_abi10_mtrack_enable(&cpu, 1u);
     kwfex_abi10_mtrack_set_writer_hooks(&cpu, KWFEX_MTRACK_WRITER_ALL);
+    kwfex_abi10_mtrack_set_wafex_capabilities(&cpu, KWFEX_MTRACK_READY_ALL);
     kwfex_abi10_mtrack_set_wafex_barrier_ready(&cpu, 1u);
+    kwfex_abi10_mtrack_enable(&cpu, 1u);
+    assert(kwfex_abi10_mtrack_barrier_ready(&cpu) == 1u);
     assert(kwfex_abi10_mtrack_arm_pfn(
         &cpu, pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 1u);
     assert(last_pfn_start == pfn && last_pfn_end == pfn + 1u);
@@ -71,14 +109,15 @@ static void test_abi_default_off_and_pre_store(void) {
     uint64_t token = 0ULL;
     assert(kwfex_abi10_code_write_begin(
         &cpu, asid, va + 3u, pfn, desc.mapping_gen, desc.content_gen,
-        1u, 1u, &token) == KWFEX_GUARD_RETRY_ONCE);
+        1u, KWFEX_MTRACK_ACCESS_SCALAR, &token) ==
+        KWFEX_ABI10_GUARD_RETRY_ONCE);
     assert(token != 0ULL && last_pfn_start == pfn && last_pfn_end == pfn + 1u);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_WRITE_PENDING &&
            desc.content_gen > old_content_gen);
     assert(kwfex_abi10_code_write_commit(
         &cpu, token, asid, va + 3u, pfn, desc.mapping_gen,
-        1u, 1u) == KWFEX_GUARD_RETRY_ONCE);
+        1u, KWFEX_MTRACK_ACCESS_SCALAR) == KWFEX_ABI10_GUARD_RETRY_ONCE);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_CODE_GUARD &&
            desc.content_gen > old_content_gen);
@@ -159,7 +198,7 @@ static void test_abi_default_off_and_pre_store(void) {
     mapping_valid = 0;
     assert(kwfex_abi10_code_write_begin(
         &cpu, asid, va + 4u, pfn, desc.mapping_gen, desc.content_gen,
-        1u, 1u, &token) == KWFEX_GUARD_REJECT);
+        1u, KWFEX_MTRACK_ACCESS_SCALAR, &token) == KWFEX_ABI10_GUARD_REJECT);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
     assert(physical_invalidations >= 3u && memory_flushes > 0u);
@@ -167,8 +206,278 @@ static void test_abi_default_off_and_pre_store(void) {
     mapping_valid = 1;
 }
 
+static void test_barrier_ready_requires_all_four_inputs(void) {
+    static int cpu;
+    static int frame;
+    assert(kwfex_abi10_init() == KWFEX_ABI10_MAX_CPUS);
+    assert(kwfex_abi10_register_cpu(&cpu, 0x200000ULL) == 0);
+    kwfex_abi10_set_frame(&cpu, &frame);
+    kwfex_abi10_set_phys_invalidate_hook(invalidate_phys, 0);
+    kwfex_abi10_set_mtrack_mapping_validate_hook(validate_mapping);
+    kwfex_abi10_mtrack_enable(&cpu, 1u);
+    kwfex_abi10_mtrack_set_writer_hooks(&cpu, KWFEX_MTRACK_WRITER_ALL);
+
+    // Old/mixed compiler or executor artifacts and link-only presence cannot
+    // set ready. Each missing attestation independently keeps the gate shut.
+    for (uint32_t bit = 0; bit < 4u; ++bit) {
+        const uint32_t caps = KWFEX_MTRACK_READY_ALL & ~(1u << bit);
+        kwfex_abi10_mtrack_set_wafex_capabilities(&cpu, caps);
+        kwfex_abi10_mtrack_set_wafex_barrier_ready(&cpu, 1u);
+        assert(kwfex_abi10_mtrack_barrier_ready(&cpu) == 0u);
+    }
+    kwfex_abi10_mtrack_set_wafex_capabilities(&cpu, 0u);
+    kwfex_abi10_mtrack_set_wafex_barrier_ready(&cpu, 1u);
+    assert(kwfex_abi10_mtrack_barrier_ready(&cpu) == 0u);
+
+    // Even an all-bits claim is rejected without the live mapping callbacks.
+    kwfex_abi10_mtrack_set_wafex_capabilities(&cpu, KWFEX_MTRACK_READY_ALL);
+    kwfex_abi10_set_mtrack_mapping_validate_hook(0);
+    kwfex_abi10_mtrack_set_wafex_barrier_ready(&cpu, 1u);
+    assert(kwfex_abi10_mtrack_barrier_ready(&cpu) == 0u);
+    kwfex_abi10_set_mtrack_mapping_validate_hook(validate_mapping);
+
+    // The complete four-part handshake succeeds, then any lost Linux writer
+    // hook synchronously drops ready again.
+    kwfex_abi10_mtrack_set_writer_hooks(&cpu, KWFEX_MTRACK_WRITER_ALL);
+    kwfex_abi10_mtrack_set_wafex_barrier_ready(&cpu, 1u);
+    assert(kwfex_abi10_mtrack_barrier_ready(&cpu) == 1u);
+    kwfex_abi10_mtrack_set_writer_hooks(
+        &cpu, KWFEX_MTRACK_WRITER_ALL & ~(1u << 5));
+    assert(kwfex_abi10_mtrack_barrier_ready(&cpu) == 0u);
+}
+
+static void test_cross_page_pre_store_span(void) {
+    static int cpu;
+    static int frame;
+    prepare_ready_cpu(&cpu, &frame, 0x300000ULL);
+    struct kwfex_mm_tracker *tracker = kwfex_abi10_tracker(&cpu);
+    assert(tracker != 0);
+    const uint64_t asid = tracker->active_as_id;
+    const uint64_t page0 = 0x400000ULL;
+    const uint64_t page1 = 0x401000ULL;
+    const uint64_t cross_va = page0 + 0xfffULL;
+    const uint64_t pfn0 = 0x301ULL;
+    const uint64_t pfn1 = 0x302ULL;
+    struct kwfex_mtrack_page_desc_v1 d0, d1, alias;
+    uint64_t token = 99ULL;
+    uint8_t bytes[2] = {0x31u, 0x42u};
+
+    // TRANSIENT -> RO_CODE_GUARD: the second page is revoked before a
+    // cross-page store can be allowed to proceed transiently.
+    record_rwx_page(&cpu, asid, page0, pfn0, &d0);
+    record_rwx_page(&cpu, asid, page1, pfn1, &d1);
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, pfn1, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 1u);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, page1, &d1));
+    const uint64_t page1_gen = d1.content_gen;
+    invalidation_log_count = 0u;
+    watched_bytes = bytes;
+    watched_len = 2u;
+    watched_expected[0] = bytes[0];
+    watched_expected[1] = bytes[1];
+    assert(kwfex_abi10_code_write_begin(
+        &cpu, asid, cross_va, pfn0, d0.mapping_gen, d0.content_gen, 2u,
+        KWFEX_MTRACK_ACCESS_SCALAR, &token) ==
+        KWFEX_ABI10_GUARD_TRANSIENT);
+    assert(token == 0ULL && invalidation_log_count == 1u &&
+           invalidation_pfns[0] == pfn1);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, page1, &d1));
+    assert(d1.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
+           d1.content_gen > page1_gen);
+    watched_bytes = 0;
+
+    // RO_CODE_GUARD -> TRANSIENT: the first page is revoked, and the
+    // transient second page is still validated before the span returns.
+    assert(kwfex_abi10_mtrack_record_mapping(
+        &cpu, asid, page0, pfn0,
+        KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |
+            KWFEX_MTRACK_MAP_EXEC,
+        KWFEX_MTRACK_PROOF_REQUIRED, &d0));
+    assert(kwfex_abi10_mtrack_record_mapping(
+        &cpu, asid, page1, pfn1,
+        KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |
+            KWFEX_MTRACK_MAP_EXEC,
+        KWFEX_MTRACK_PROOF_REQUIRED, &d1));
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, pfn0, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 1u);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, page0, &d0));
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, page1, &d1));
+    invalidation_log_count = 0u;
+    assert(kwfex_abi10_code_write_begin(
+        &cpu, asid, cross_va, pfn0, d0.mapping_gen, d0.content_gen, 2u,
+        KWFEX_MTRACK_ACCESS_VECTOR, &token) ==
+        KWFEX_ABI10_GUARD_TRANSIENT);
+    assert(token == 0ULL && invalidation_log_count == 1u &&
+           invalidation_pfns[0] == pfn0);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, page0, &d0));
+    assert(d0.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
+
+    // A guarded PFN on page 2 can have an alias elsewhere. It is invalidated
+    // exactly once and every recorded alias becomes transient.
+    const uint64_t alias_va = 0x700000ULL;
+    const uint64_t alias_pfn = 0x303ULL;
+    assert(kwfex_abi10_mtrack_record_mapping(
+        &cpu, asid, page0, pfn0,
+        KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |
+            KWFEX_MTRACK_MAP_EXEC,
+        KWFEX_MTRACK_PROOF_REQUIRED, &d0));
+    assert(kwfex_abi10_mtrack_record_mapping(
+        &cpu, asid, page1, alias_pfn,
+        KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |
+            KWFEX_MTRACK_MAP_EXEC,
+        KWFEX_MTRACK_PROOF_REQUIRED, &d1));
+    assert(kwfex_abi10_mtrack_record_mapping(
+        &cpu, asid, alias_va, alias_pfn,
+        KWFEX_MTRACK_MAP_READ | KWFEX_MTRACK_MAP_WRITABLE |
+            KWFEX_MTRACK_MAP_EXEC,
+        KWFEX_MTRACK_PROOF_REQUIRED, &alias));
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, alias_pfn, 2u, KWFEX_MTRACK_PROOF_REQUIRED) == 2u);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, page0, &d0));
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, page1, &d1));
+    invalidation_log_count = 0u;
+    assert(kwfex_abi10_code_write_begin(
+        &cpu, asid, cross_va, pfn0, d0.mapping_gen, d0.content_gen, 2u,
+        KWFEX_MTRACK_ACCESS_MEMOP, &token) ==
+        KWFEX_ABI10_GUARD_TRANSIENT);
+    assert(invalidation_log_count == 1u &&
+           invalidation_pfns[0] == alias_pfn);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, page1, &d1));
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, alias_va, &alias));
+    assert(d1.flags == KWFEX_MTRACK_PAGE_TRANSIENT &&
+           alias.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
+
+    // An unresolved second page rejects before the caller can mutate either
+    // original byte. The known first-page guard is retired fail-closed.
+    const uint64_t fault_page0 = 0x500000ULL;
+    const uint64_t fault_pfn = 0x304ULL;
+    record_rwx_page(&cpu, asid, fault_page0, fault_pfn, &d0);
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, fault_pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 1u);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, fault_page0, &d0));
+    bytes[0] = 0x53u;
+    bytes[1] = 0x64u;
+    watched_expected[0] = bytes[0];
+    watched_expected[1] = bytes[1];
+    watched_bytes = bytes;
+    watched_len = 2u;
+    token = 77ULL;
+    const enum kwfex_abi10_guard_result rejected =
+        kwfex_abi10_code_write_begin(
+            &cpu, asid, fault_page0 + 0xfffULL, fault_pfn,
+            d0.mapping_gen, d0.content_gen, 2u,
+            KWFEX_MTRACK_ACCESS_SCALAR, &token);
+    if (rejected != KWFEX_ABI10_GUARD_REJECT) {
+        bytes[0] = 0xffu;
+        bytes[1] = 0xeeu;
+    }
+    assert(rejected == KWFEX_ABI10_GUARD_REJECT && token == 0ULL &&
+           bytes[0] == 0x53u && bytes[1] == 0x64u);
+    watched_bytes = 0;
+}
+
+static void test_v1_bridge_translation_and_unaligned_describe(void) {
+    static int cpu;
+    static int frame;
+    prepare_ready_cpu(&cpu, &frame, 0x400000ULL);
+    struct kwfex_mm_tracker *tracker = kwfex_abi10_tracker(&cpu);
+    assert(tracker != 0);
+    const uint64_t asid = tracker->active_as_id;
+    const uint64_t va_page = 0x600000ULL;
+    const uint64_t pfn = 0x401ULL;
+    struct kwfex_mtrack_page_desc_v1 desc;
+    struct WafexMTrackPageDescV1 wire_desc = {0};
+    record_rwx_page(&cpu, asid, va_page, pfn, &desc);
+    assert(kwfex_code_describe_page_v1(
+               &frame, va_page + 0x37ULL, &wire_desc) == 1);
+    assert(wire_desc.va_page == va_page && wire_desc.asid == asid &&
+           wire_desc.phys_pfn == pfn && wire_desc.reserved == 0u);
+    assert(kwfex_abi10_mtrack_access_kind_valid(KWFEX_MTRACK_ACCESS_SCALAR));
+    assert(kwfex_abi10_mtrack_access_kind_valid(KWFEX_MTRACK_ACCESS_VECTOR));
+    assert(kwfex_abi10_mtrack_access_kind_valid(KWFEX_MTRACK_ACCESS_ATOMIC));
+    assert(kwfex_abi10_mtrack_access_kind_valid(KWFEX_MTRACK_ACCESS_MEMOP));
+    assert(kwfex_abi10_mtrack_access_kind_valid(KWFEX_MTRACK_ACCESS_KERNEL));
+    assert(!kwfex_abi10_mtrack_access_kind_valid(0u));
+    assert(!kwfex_abi10_mtrack_access_kind_valid(6u));
+
+    uint64_t token = 0ULL;
+    assert(kwfex_code_write_begin(
+        &frame, asid, va_page + 9ULL, pfn, desc.mapping_gen,
+        desc.content_gen, 1u, WAFEX_MTRACK_ACCESS_SCALAR, &token) ==
+        KWFEX_GUARD_TRANSIENT);
+    assert(token == 0ULL);
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 1u);
+    assert(kwfex_code_describe_page_v1(&frame, va_page, &wire_desc) == 1);
+    assert(wire_desc.flags == WAFEX_MTRACK_PAGE_CODE_GUARD);
+    assert(kwfex_code_write_begin(
+        &frame, asid, va_page + 9ULL, pfn, wire_desc.mapping_gen,
+        wire_desc.content_gen, 1u, WAFEX_MTRACK_ACCESS_ATOMIC, &token) ==
+        KWFEX_GUARD_RETRY_ONCE);
+    assert(token != 0ULL);
+    assert(kwfex_code_describe_page_v1(&frame, va_page, &wire_desc) == 1);
+    assert(wire_desc.flags == WAFEX_MTRACK_PAGE_WRITE_PENDING);
+    assert(kwfex_code_write_commit(
+        &frame, token, asid, va_page + 9ULL, pfn, desc.mapping_gen, 1u,
+        WAFEX_MTRACK_ACCESS_ATOMIC) == KWFEX_GUARD_RETRY_ONCE);
+    assert(kwfex_code_describe_page_v1(&frame, va_page, &wire_desc) == 1);
+    assert(wire_desc.flags == WAFEX_MTRACK_PAGE_CODE_GUARD);
+
+    assert(kwfex_code_write_begin(
+        &frame, asid, va_page + 9ULL, pfn, wire_desc.mapping_gen,
+        wire_desc.content_gen, 1u, WAFEX_MTRACK_ACCESS_VECTOR, &token) ==
+        KWFEX_GUARD_RETRY_ONCE);
+    assert(token != 0ULL);
+    assert(kwfex_code_write_commit(
+        &frame, token, asid, va_page + 9ULL, pfn, desc.mapping_gen, 1u,
+        WAFEX_MTRACK_ACCESS_VECTOR) == KWFEX_GUARD_RETRY_ONCE);
+
+    // C1's pinned spelling BULK=4 maps explicitly to KWFEX's MEMOP=4.
+    assert(kwfex_code_describe_page_v1(&frame, va_page, &wire_desc) == 1);
+    assert(kwfex_code_write_begin(
+        &frame, asid, va_page + 9ULL, pfn, desc.mapping_gen,
+        wire_desc.content_gen, 1u, WAFEX_MTRACK_ACCESS_BULK, &token) ==
+        KWFEX_GUARD_RETRY_ONCE);
+    assert(token != 0ULL);
+    assert(kwfex_code_write_commit(
+        &frame, token, asid, va_page + 9ULL, pfn, desc.mapping_gen, 1u,
+        WAFEX_MTRACK_ACCESS_BULK) == KWFEX_GUARD_RETRY_ONCE);
+
+    // Canonical ABI v1 KERNEL=5 is accepted; malformed values reject and the
+    // internal path retires any known guarded PFN fail-closed.
+    assert(kwfex_code_describe_page_v1(&frame, va_page, &wire_desc) == 1);
+    assert(kwfex_code_write_begin(
+        &frame, asid, va_page + 9ULL, pfn, desc.mapping_gen,
+        wire_desc.content_gen, 1u, KWFEX_MTRACK_ACCESS_KERNEL, &token) ==
+        KWFEX_GUARD_RETRY_ONCE);
+    assert(token != 0ULL);
+    assert(kwfex_code_write_commit(
+        &frame, token, asid, va_page + 9ULL, pfn, desc.mapping_gen, 1u,
+        KWFEX_MTRACK_ACCESS_KERNEL) == KWFEX_GUARD_RETRY_ONCE);
+    assert(kwfex_code_write_commit(
+        &frame, token, asid, va_page + 9ULL, pfn, desc.mapping_gen, 1u,
+        KWFEX_MTRACK_ACCESS_KERNEL) == KWFEX_GUARD_TRANSIENT);
+    token = UINT64_MAX;
+    assert(kwfex_code_write_begin(
+        &frame, asid, va_page + 9ULL, pfn, desc.mapping_gen,
+        wire_desc.content_gen, 1u, 0u, &token) == KWFEX_GUARD_REJECT);
+    assert(token == 0ULL);
+    token = UINT64_MAX;
+    assert(kwfex_code_write_begin(
+        &frame, asid, va_page + 9ULL, pfn, desc.mapping_gen,
+        wire_desc.content_gen, 1u, 6u, &token) == KWFEX_GUARD_REJECT);
+    assert(token == 0ULL);
+
+    // A frame that is not uniquely registered never resolves to a CPU.
+    assert(kwfex_code_describe_page_v1((void *)(uintptr_t)0x1234u,
+                                       va_page + 1ULL, &wire_desc) == -1);
+}
+
 int main(void) {
     test_abi_default_off_and_pre_store();
+    test_barrier_ready_requires_all_four_inputs();
+    test_cross_page_pre_store_span();
+    test_v1_bridge_translation_and_unaligned_describe();
     puts("ABI10_MTRACK_PASS");
     return 0;
 }

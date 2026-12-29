@@ -282,6 +282,7 @@ ln -sfn "$WAFEX_CPU/ExternalCodeCacheFreestanding.h" \
   "$include_root/Interface/Core/Runtime/ExternalCodeCacheFreestanding.h"
 common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdlib -mbulk-memory
   -Wall -Wextra -Werror -Wno-override-module
+  -I"$here/../../test/fixtures/wafex-81f43d0c/include"
   -I"$UNKERNEL/include" -I"$WAFEX_CPU" -I"$include_root"
   -I"$here/../../include" -I"$here/wasm")
 common+=(-DKWFEX_MTRACK_PAGE_CAP=131072u -DKWFEX_ABI10_MAX_CPUS=1u)
@@ -385,27 +386,44 @@ done
 "$tc/clang" "${common[@]}" -DKWFEX_MTRACK_KERNEL_HOOKS_VERIFIED=1 \
   -msimd128 -c "$here/wasm/abi10_cpu_backend.c" -o "$out/abi10_cpu_backend.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/abi10_mm_glue.c" -o "$out/abi10_mm_glue.o"
+"$tc/clang" "${common[@]}" -c "$here/wasm/abi10_mtrack_wire_bridge.c" \
+  -o "$out/abi10_mtrack_wire_bridge.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/mm_invalidation.c" -o "$out/mm_invalidation.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/kwfex_abi10_forwarders.c" -o "$out/kwfex_abi10_forwarders.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/kwfex_glue.c" -o "$out/kwfex_glue.o"
 "$tc/clang" "${common[@]}" -DKWFEX_SLOT_POOL="$WAFEX_SLOT_POOL" -DKWFEX_SLOT_MAX="$WAFEX_SLOT_POOL" -DKWFEX_SLOT_HOST_MODULE=unkernel \
   -c "$here/wasm/slot_manager.c" -o "$out/slot_manager.o"
 python3 "$here/../../test/wafex/verify-wasm-stack.py" "$wasm_objdump" \
-  "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/kwfex_glue.o"
+  "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" \
+  "$out/abi10_mtrack_wire_bridge.o" "$out/kwfex_glue.o"
 [[ $("$tc/llvm-nm" "$out/abi10_cpu_backend.o" | awk '$2 == "T" && $3 ~ /^kw_x64_/ { n++ } END { print n+0 }') == 12 ]] || {
   echo "ABI 10 adapter does not define exactly twelve kw_x64_* entries" >&2; exit 1;
 }
+for symbol in kwfex_code_describe_page_v1 kwfex_code_write_begin kwfex_code_write_commit; do
+  "$tc/llvm-nm" --defined-only "$out/abi10_mtrack_wire_bridge.o" |
+    grep -Eq "[[:space:]][Tt][[:space:]]+$symbol$" || {
+      echo "KWFEX MTrack bridge does not define $symbol" >&2; exit 1;
+    }
+done
 
 archive="$out/libkwemu_hybrid.a"
 rm -f "$archive"
 "$tc/llvm-ar" rcs "$archive" "${members[@]}" \
   "$WAFEX_CPU/dispatch.o" "$WAFEX_CPU/executor.o" "$WAFEX_CPU/memory.o" "$WAFEX_CPU/codecache.o" \
   "$WAFEX_CPU/codecache_adapter.o" \
-  "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/mm_invalidation.o" \
+  "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" \
+  "$out/abi10_mtrack_wire_bridge.o" "$out/mm_invalidation.o" \
   "$out/kwfex_abi10_forwarders.o" "$out/slot_manager.o"
+for symbol in kwfex_code_describe_page_v1 kwfex_code_write_begin kwfex_code_write_commit; do
+  "$tc/llvm-nm" --defined-only "$archive" |
+    grep -Eq "[[:space:]][Tt][[:space:]]+$symbol$" || {
+      echo "hybrid archive is missing a strong definition of $symbol" >&2; exit 1;
+    }
+done
 stack_audit_objects+=("$WAFEX_CPU/dispatch.o" "$WAFEX_CPU/executor.o"
   "$WAFEX_CPU/memory.o" "$WAFEX_CPU/codecache.o" "$WAFEX_CPU/codecache_adapter.o"
-  "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/mm_invalidation.o"
+  "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o"
+  "$out/abi10_mtrack_wire_bridge.o" "$out/mm_invalidation.o"
   "$out/kwfex_abi10_forwarders.o" "$out/slot_manager.o" "$out/kwfex_glue.o")
 if "$tc/llvm-ar" t "$archive" | grep -q 'kw_x64_stub\.o'; then
   echo "formal hybrid archive contains forbidden kw_x64_stub.o" >&2; exit 1
@@ -585,6 +603,12 @@ if ! grep -q 'WafexFlushExternalMemoryTlb' "$map" ||
   echo "link map does not prove WafexFlushExternalMemoryTlb came from memory.o" >&2
   exit 1
 fi
+for symbol in kwfex_code_describe_page_v1 kwfex_code_write_begin kwfex_code_write_commit; do
+  if ! grep -q "$symbol" "$map" || ! grep -q 'abi10_mtrack_wire_bridge.o' "$map"; then
+    echo "kernel link map does not prove the strong C2 MTrack bridge symbol $symbol" >&2
+    exit 1
+  fi
+done
 if (( REQUIRE_TAIL_TARGET )) &&
    { ! grep -q 'WafexResolveTailTarget' "$map" ||
      ! grep -q 'WafexResolveExternalTailTarget' "$map"; }; then

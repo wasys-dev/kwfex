@@ -14,6 +14,26 @@ static kwfex_abi10_mtrack_mapping_validate_fn g_mtrack_mapping_validate;
 
 _Static_assert(sizeof(struct kwfex_mtrack_page_desc_v1) == 48u,
                "ExternalMM MTrack ABI v1 descriptor size changed");
+_Static_assert(offsetof(struct kwfex_mtrack_page_desc_v1, asid) == 0u &&
+               offsetof(struct kwfex_mtrack_page_desc_v1, va_page) == 8u &&
+               offsetof(struct kwfex_mtrack_page_desc_v1, phys_pfn) == 16u &&
+               offsetof(struct kwfex_mtrack_page_desc_v1, mapping_gen) == 24u &&
+               offsetof(struct kwfex_mtrack_page_desc_v1, content_gen) == 32u,
+               "ExternalMM MTrack ABI v1 identity offsets changed");
+_Static_assert(offsetof(struct kwfex_mtrack_page_desc_v1, flags) == 40u,
+               "ExternalMM MTrack ABI v1 flags offset changed");
+_Static_assert(offsetof(struct kwfex_mtrack_page_desc_v1, reserved) == 44u,
+               "ExternalMM MTrack ABI v1 reserved offset changed");
+_Static_assert(KWFEX_ABI10_GUARD_REJECT == 0 &&
+               KWFEX_ABI10_GUARD_RETRY_ONCE == 1 &&
+               KWFEX_ABI10_GUARD_TRANSIENT == 2,
+               "KWFEX internal guard result values changed");
+_Static_assert(KWFEX_MTRACK_ACCESS_SCALAR == 1 &&
+               KWFEX_MTRACK_ACCESS_VECTOR == 2 &&
+               KWFEX_MTRACK_ACCESS_ATOMIC == 3 &&
+               KWFEX_MTRACK_ACCESS_MEMOP == 4 &&
+               KWFEX_MTRACK_ACCESS_KERNEL == 5,
+               "ExternalMM MTrack ABI v1 access_kind values changed");
 
 static void *cc_abi10_memset(void *p, int c, unsigned long n) {
     unsigned char *q = (unsigned char *)p;
@@ -26,6 +46,7 @@ struct kwfex_abi10_cpu_state {
     void *cpu;
     void *frame;
     uint64_t phys_base;
+    uint32_t mtrack_wafex_capabilities;
     int used;
     struct kwfex_mm_tracker tracker;
     struct kwfex_inv_cursor cursor;
@@ -52,6 +73,36 @@ static struct kwfex_abi10_cpu_state *abi10_lookup(void *cpu) {
         if (abi10_cpus[i].used && abi10_cpus[i].cpu == cpu)
             return &abi10_cpus[i];
     return (struct kwfex_abi10_cpu_state *)0;
+}
+
+static struct kwfex_abi10_cpu_state *abi10_lookup_frame(void *frame) {
+    if (!frame) return (struct kwfex_abi10_cpu_state *)0;
+    struct kwfex_abi10_cpu_state *found = (struct kwfex_abi10_cpu_state *)0;
+    for (uint32_t i = 0; i < KWFEX_ABI10_MAX_CPUS; ++i) {
+        if (!abi10_cpus[i].used || abi10_cpus[i].frame != frame) continue;
+        if (found) return (struct kwfex_abi10_cpu_state *)0;
+        found = &abi10_cpus[i];
+    }
+    return found;
+}
+
+static int abi10_flush_helper_cache_state(struct kwfex_abi10_cpu_state *s);
+
+static int abi10_mtrack_ready_inputs(const struct kwfex_abi10_cpu_state *s) {
+    return s &&
+           s->mtrack_wafex_capabilities == KWFEX_MTRACK_READY_ALL &&
+           s->tracker.mtrack_writer_hooks == KWFEX_MTRACK_WRITER_ALL &&
+           g_phys_invalidate != 0 && g_mtrack_mapping_validate != 0;
+}
+
+static void abi10_mtrack_set_barrier_ready_checked(
+    struct kwfex_abi10_cpu_state *s, uint32_t requested) {
+    if (!s) return;
+    const uint32_t ready = requested && abi10_mtrack_ready_inputs(s);
+    kwfex_mm_mtrack_set_wafex_barrier_ready(&s->tracker, ready);
+    if (!ready && g_phys_invalidate)
+        (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+    if (!abi10_flush_helper_cache_state(s)) WafexFlushExternalMemoryTlb();
 }
 
 uint32_t kwfex_abi10_init(void) {
@@ -126,7 +177,14 @@ void kwfex_abi10_set_frame(void *cpu, void *frame) {
 
 void kwfex_abi10_set_mtrack_mapping_validate_hook(
     kwfex_abi10_mtrack_mapping_validate_fn fn) {
+    const int changed = fn != g_mtrack_mapping_validate;
     g_mtrack_mapping_validate = fn;
+    if (changed) {
+        for (uint32_t i = 0; i < KWFEX_ABI10_MAX_CPUS; ++i)
+            if (abi10_cpus[i].used &&
+                abi10_cpus[i].tracker.mtrack_wafex_barrier_ready)
+                abi10_mtrack_set_barrier_ready_checked(&abi10_cpus[i], 0u);
+    }
 }
 
 static int abi10_flush_helper_cache_state(struct kwfex_abi10_cpu_state *s) {
@@ -383,8 +441,24 @@ void kwfex_abi10_host_reset(void *cpu) {
 // virtual alias of the written frames invalidates.
 void kwfex_abi10_set_phys_invalidate_hook(kwfex_abi10_phys_invalidate_fn fn,
                                           void *user_data) {
+    const int changed = fn != g_phys_invalidate ||
+                        user_data != g_phys_invalidate_ud;
+    if (changed && g_phys_invalidate) {
+        for (uint32_t i = 0; i < KWFEX_ABI10_MAX_CPUS; ++i) {
+            if (abi10_cpus[i].used &&
+                abi10_cpus[i].tracker.mtrack_wafex_barrier_ready)
+                (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL,
+                                        UINT64_MAX);
+        }
+    }
     g_phys_invalidate = fn;
     g_phys_invalidate_ud = user_data;
+    if (changed) {
+        for (uint32_t i = 0; i < KWFEX_ABI10_MAX_CPUS; ++i)
+            if (abi10_cpus[i].used &&
+                abi10_cpus[i].tracker.mtrack_wafex_barrier_ready)
+                abi10_mtrack_set_barrier_ready_checked(&abi10_cpus[i], 0u);
+    }
 }
 
 void kwfex_abi10_mtrack_enable(void *cpu, uint32_t enabled) {
@@ -399,16 +473,38 @@ void kwfex_abi10_mtrack_enable(void *cpu, uint32_t enabled) {
 void kwfex_abi10_mtrack_set_wafex_barrier_ready(void *cpu, uint32_t ready) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
     if (!s) return;
-    kwfex_mm_mtrack_set_wafex_barrier_ready(&s->tracker, ready);
-    if (!ready && g_phys_invalidate)
-        (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
-    if (!abi10_flush_helper_cache_state(s)) WafexFlushExternalMemoryTlb();
+    abi10_mtrack_set_barrier_ready_checked(s, ready);
+}
+
+void kwfex_abi10_mtrack_set_wafex_capabilities(
+    void *cpu, uint32_t capability_mask) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s) return;
+    if ((capability_mask & ~KWFEX_MTRACK_READY_ALL) != 0u)
+        capability_mask = 0u;
+    s->mtrack_wafex_capabilities = capability_mask;
+    if (!abi10_mtrack_ready_inputs(s))
+        abi10_mtrack_set_barrier_ready_checked(s, 0u);
+}
+
+uint32_t kwfex_abi10_mtrack_wafex_capabilities(void *cpu) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    return s ? s->mtrack_wafex_capabilities : 0u;
+}
+
+uint32_t kwfex_abi10_mtrack_barrier_ready(void *cpu) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    return s && s->tracker.mtrack_wafex_barrier_ready &&
+           abi10_mtrack_ready_inputs(s) ? 1u : 0u;
 }
 
 void kwfex_abi10_mtrack_set_writer_hooks(void *cpu, uint32_t hook_mask) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
     if (!s) return;
     kwfex_mm_mtrack_set_writer_hooks(&s->tracker, hook_mask);
+    if (s->tracker.mtrack_writer_hooks != KWFEX_MTRACK_WRITER_ALL ||
+        !abi10_mtrack_ready_inputs(s))
+        abi10_mtrack_set_barrier_ready_checked(s, 0u);
     if ((hook_mask & KWFEX_MTRACK_WRITER_ALL) != KWFEX_MTRACK_WRITER_ALL &&
         g_phys_invalidate)
         (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
@@ -565,31 +661,164 @@ void kwfex_abi10_mtrack_kwshm_export_change(void *cpu, int delta) {
     }
 }
 
+static int abi10_mtrack_desc_valid(
+    const struct kwfex_mtrack_page_desc_v1 *desc, uint64_t asid,
+    uint64_t va_page) {
+    return desc && desc->asid == asid && desc->va_page == va_page &&
+           desc->phys_pfn != 0ULL && desc->phys_pfn != UINT64_MAX &&
+           desc->reserved == 0u &&
+           (desc->flags & ~(KWFEX_MTRACK_PAGE_CODE_GUARD |
+                            KWFEX_MTRACK_PAGE_WRITE_PENDING)) == 0u;
+}
+
+static void abi10_mtrack_fail_closed_guarded_span(
+    struct kwfex_abi10_cpu_state *s,
+    const struct kwfex_mtrack_page_desc_v1 *descs, const uint8_t *present,
+    uint32_t count) {
+    if (!s || !descs || !present) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!present[i] ||
+            (descs[i].flags & (KWFEX_MTRACK_PAGE_CODE_GUARD |
+                               KWFEX_MTRACK_PAGE_WRITE_PENDING)) == 0u)
+            continue;
+        uint32_t seen = 0u;
+        for (uint32_t j = 0; j < i; ++j)
+            if (present[j] && descs[j].phys_pfn == descs[i].phys_pfn &&
+                (descs[j].flags & (KWFEX_MTRACK_PAGE_CODE_GUARD |
+                                   KWFEX_MTRACK_PAGE_WRITE_PENDING)) != 0u)
+                seen = 1u;
+        if (!seen) abi10_mtrack_fail_closed_pfn(s, descs[i].phys_pfn);
+    }
+}
+
 enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
     void *cpu, uint64_t asid, uint64_t va, uint64_t phys_pfn,
     uint64_t mapping_gen, uint64_t content_gen, uint32_t store_len,
     uint32_t access_kind, uint64_t *out_token) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
-    (void)access_kind; /* ABI v1 carries it; C1 owns the shared value set. */
-    if (!s || !out_token) return KWFEX_GUARD_REJECT;
+    if (!s || !out_token) return KWFEX_ABI10_GUARD_REJECT;
     *out_token = 0ULL;
-    struct kwfex_mtrack_page_desc_v1 desc;
-    const uint64_t va_page = va & KWFEX_MM_PAGE_MASK;
-    if (!kwfex_mm_mtrack_describe(&s->tracker, asid, va_page, &desc) ||
-        (desc.flags & KWFEX_MTRACK_PAGE_CODE_GUARD) == 0u)
-        return KWFEX_GUARD_TRANSIENT;
-    if (asid != s->tracker.active_as_id || !g_mtrack_mapping_validate ||
-        !g_mtrack_mapping_validate(cpu, asid, va, phys_pfn)) {
-        abi10_mtrack_fail_closed_pfn(s, phys_pfn);
-        return KWFEX_GUARD_REJECT;
+    if (!kwfex_abi10_mtrack_access_kind_valid(access_kind) || store_len == 0u ||
+        va > UINT64_MAX - ((uint64_t)store_len - 1ULL)) {
+        if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX)
+            abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        else
+            kwfex_mm_on_flush_tlb_all_reason(&s->tracker,
+                                             KWFEX_INV_REASON_UNKNOWN_FULL);
+        return KWFEX_ABI10_GUARD_REJECT;
     }
-    if (!kwfex_mm_mtrack_write_begin(
-            &s->tracker, asid, va, phys_pfn, mapping_gen, content_gen,
-            store_len, abi10_mtrack_invalidate_pfn, s, out_token)) {
-        abi10_mtrack_fail_closed_pfn(s, phys_pfn);
-        return KWFEX_GUARD_TRANSIENT;
+
+    const uint64_t last_va = va + (uint64_t)store_len - 1ULL;
+    const uint64_t first_page = va & KWFEX_MM_PAGE_MASK;
+    const uint64_t last_page = last_va & KWFEX_MM_PAGE_MASK;
+    const uint32_t page_count = (uint32_t)((last_page - first_page) /
+                                            KWFEX_MM_PAGE_SIZE) + 1u;
+    if (page_count > 2u) {
+        if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX)
+            abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        return KWFEX_ABI10_GUARD_REJECT;
     }
-    return KWFEX_GUARD_RETRY_ONCE;
+
+    struct kwfex_mtrack_page_desc_v1 descs[2] = {{0}};
+    uint8_t present[2] = {0u, 0u};
+    uint32_t has_guard = 0u;
+    uint32_t has_pending = 0u;
+    uint32_t malformed_desc = 0u;
+    for (uint32_t i = 0; i < page_count; ++i) {
+        const uint64_t page = first_page +
+                              (uint64_t)i * KWFEX_MM_PAGE_SIZE;
+        if (!kwfex_mm_mtrack_describe(&s->tracker, asid, page, &descs[i]))
+            continue;
+        present[i] = 1u;
+        if (!abi10_mtrack_desc_valid(&descs[i], asid, page)) {
+            malformed_desc = 1u;
+            continue;
+        }
+        if (descs[i].flags & KWFEX_MTRACK_PAGE_CODE_GUARD)
+            has_guard = 1u;
+        if (descs[i].flags & KWFEX_MTRACK_PAGE_WRITE_PENDING) {
+            has_guard = 1u;
+            has_pending = 1u;
+        }
+    }
+    if (malformed_desc) {
+        abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
+        return KWFEX_ABI10_GUARD_REJECT;
+    }
+
+    // No tracked guard is involved; preserve the ordinary transient path.
+    if (!has_guard) return KWFEX_ABI10_GUARD_TRANSIENT;
+
+    // Pending tokens cannot authorize a second store. Multi-page requests
+    // also cannot use the single-PFN token path; revoke all resolved guards
+    // and let the caller use its uncached transient slow path.
+    if (has_pending) {
+        abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
+        return KWFEX_ABI10_GUARD_REJECT;
+    }
+    if (asid == 0ULL || asid != s->tracker.active_as_id ||
+        !g_mtrack_mapping_validate) {
+        abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
+        if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX)
+            abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        return KWFEX_ABI10_GUARD_REJECT;
+    }
+
+    if (page_count == 1u) {
+        const struct kwfex_mtrack_page_desc_v1 *desc = &descs[0];
+        if (!present[0] || desc->phys_pfn != phys_pfn ||
+            desc->mapping_gen != mapping_gen ||
+            desc->content_gen != content_gen ||
+            !g_mtrack_mapping_validate(cpu, asid, va, phys_pfn)) {
+            abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
+            if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX)
+                abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+            return KWFEX_ABI10_GUARD_REJECT;
+        }
+        if (!kwfex_mm_mtrack_write_begin(
+                &s->tracker, asid, va, phys_pfn, mapping_gen, content_gen,
+                store_len, abi10_mtrack_invalidate_pfn, s, out_token)) {
+            abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+            *out_token = 0ULL;
+            return KWFEX_ABI10_GUARD_REJECT;
+        }
+        return KWFEX_ABI10_GUARD_RETRY_ONCE;
+    }
+
+    // Cross-page: resolve and validate every page before changing tracker
+    // state. A missing or stale descriptor rejects the store before byte 0.
+    if (!present[0] || !present[1] || descs[0].phys_pfn != phys_pfn ||
+        descs[0].mapping_gen != mapping_gen ||
+        descs[0].content_gen != content_gen) {
+        abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
+        return KWFEX_ABI10_GUARD_REJECT;
+    }
+    for (uint32_t i = 0; i < page_count; ++i) {
+        if (!g_mtrack_mapping_validate(
+                cpu, asid, first_page + (uint64_t)i * KWFEX_MM_PAGE_SIZE,
+                descs[i].phys_pfn)) {
+            abi10_mtrack_fail_closed_guarded_span(s, descs, present,
+                                                  page_count);
+            return KWFEX_ABI10_GUARD_REJECT;
+        }
+    }
+    for (uint32_t i = 0; i < page_count; ++i) {
+        if ((descs[i].flags & KWFEX_MTRACK_PAGE_CODE_GUARD) == 0u) continue;
+        uint32_t seen = 0u;
+        for (uint32_t j = 0; j < i; ++j)
+            if ((descs[j].flags & KWFEX_MTRACK_PAGE_CODE_GUARD) != 0u &&
+                descs[j].phys_pfn == descs[i].phys_pfn)
+                seen = 1u;
+        if (seen) continue;
+        if (!kwfex_mm_mtrack_kernel_write_begin(
+                &s->tracker, descs[i].phys_pfn, descs[i].phys_pfn + 1ULL,
+                abi10_mtrack_invalidate_pfn, s)) {
+            abi10_mtrack_fail_closed_guarded_span(s, descs, present,
+                                                  page_count);
+            return KWFEX_ABI10_GUARD_REJECT;
+        }
+    }
+    return KWFEX_ABI10_GUARD_TRANSIENT;
 }
 
 enum kwfex_abi10_guard_result kwfex_abi10_code_write_commit(
@@ -597,14 +826,67 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_commit(
     uint64_t phys_pfn, uint64_t mapping_gen, uint32_t written_len,
     uint32_t access_kind) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
-    (void)access_kind; /* ABI v1 carries it; C1 owns the shared value set. */
-    if (!s) return KWFEX_GUARD_REJECT;
+    if (!s) return KWFEX_ABI10_GUARD_REJECT;
+    if (!kwfex_abi10_mtrack_access_kind_valid(access_kind)) {
+        if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX)
+            abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        return KWFEX_ABI10_GUARD_REJECT;
+    }
     if (!kwfex_mm_mtrack_write_commit(
             &s->tracker, token, asid, va, phys_pfn, mapping_gen, written_len)) {
         abi10_mtrack_fail_closed_pfn(s, phys_pfn);
-        return KWFEX_GUARD_TRANSIENT;
+        return KWFEX_ABI10_GUARD_TRANSIENT;
     }
-    return KWFEX_GUARD_RETRY_ONCE;
+    return KWFEX_ABI10_GUARD_RETRY_ONCE;
+}
+
+int kwfex_abi10_mtrack_access_kind_valid(uint32_t access_kind) {
+    switch (access_kind) {
+        case KWFEX_MTRACK_ACCESS_SCALAR:
+        case KWFEX_MTRACK_ACCESS_VECTOR:
+        case KWFEX_MTRACK_ACCESS_ATOMIC:
+        case KWFEX_MTRACK_ACCESS_MEMOP:
+        case KWFEX_MTRACK_ACCESS_KERNEL:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+int kwfex_abi10_mtrack_describe_frame(
+    void *frame, uint64_t va_page,
+    struct kwfex_mtrack_page_desc_v1 *out_desc) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup_frame(frame);
+    if (!s || !out_desc || s->tracker.active_as_id == 0ULL) return -1;
+    if ((va_page & (KWFEX_MM_PAGE_SIZE - 1ULL)) != 0ULL) return -1;
+    if (!kwfex_mm_mtrack_describe(&s->tracker, s->tracker.active_as_id,
+                                  va_page, out_desc))
+        return 0;
+    if (!abi10_mtrack_desc_valid(out_desc, s->tracker.active_as_id, va_page))
+        return -1;
+    return 1;
+}
+
+enum kwfex_abi10_guard_result kwfex_abi10_mtrack_write_begin_frame(
+    void *frame, uint64_t asid, uint64_t va, uint64_t phys_pfn,
+    uint64_t mapping_gen, uint64_t content_gen, uint32_t store_len,
+    uint32_t access_kind, uint64_t *out_token) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup_frame(frame);
+    if (!s || !out_token) return KWFEX_ABI10_GUARD_REJECT;
+    return kwfex_abi10_code_write_begin(
+        s->cpu, asid, va, phys_pfn, mapping_gen, content_gen, store_len,
+        access_kind, out_token);
+}
+
+enum kwfex_abi10_guard_result kwfex_abi10_mtrack_write_commit_frame(
+    void *frame, uint64_t token, uint64_t asid, uint64_t va,
+    uint64_t phys_pfn, uint64_t mapping_gen, uint32_t written_len,
+    uint32_t access_kind) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup_frame(frame);
+    if (!s) return KWFEX_ABI10_GUARD_REJECT;
+    return kwfex_abi10_code_write_commit(
+        s->cpu, token, asid, va, phys_pfn, mapping_gen, written_len,
+        access_kind);
 }
 
 void kwfex_abi10_mtrack_unmap(void *cpu, uint64_t asid, uint64_t va_page) {

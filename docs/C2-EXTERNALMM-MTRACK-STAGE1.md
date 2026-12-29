@@ -18,10 +18,11 @@ coverage is claimed by this change.
 
 ## ABI v1 and state rules
 
-`kwfex_mtrack_page_desc_v1` is the C2 representation of the shared
-`WafexMTrackPageDescV1`: the fields and 48-byte layout match. `TRANSIENT` is
-flags zero; `CODE_GUARD` and `WRITE_PENDING` are bits 0 and 1. KWFEX keeps guest
-PTE permissions unchanged.
+`kwfex_mtrack_page_desc_v1` and C1's `WafexMTrackPageDescV1` are distinct C
+types with the same checked 48-byte wire layout. The dedicated bridge copies
+each field and translates flags explicitly; no pointer cast crosses the
+boundary. `TRANSIENT` is flags zero; `CODE_GUARD` and `WRITE_PENDING` are bits
+0 and 1. KWFEX keeps guest PTE permissions unchanged.
 
 Guard arming requires all of these conditions at once:
 
@@ -107,8 +108,12 @@ default table. The large table is bounded and fail-closed on exhaustion.
 
 ## C1 integration surface
 
-- KWFEX declarations are in `backends/wafex/wasm/abi10_mm_glue.h`; the shared
-  descriptor is `kwfex_mtrack_page_desc_v1` (48 bytes).
+- KWFEX internal declarations are in `backends/wafex/wasm/abi10_mm_glue.h`;
+  the internal descriptor is `kwfex_mtrack_page_desc_v1` (48 bytes). That
+  header intentionally declares no `kwfex_code_*` wire prototypes.
+- C1's pinned `wafex/WafexExternalMMMTrack.h` is the only public wire
+  declaration visible to `abi10_mtrack_wire_bridge.c`. The bridge is compiled
+  into the hybrid archive and implements the three weakly consumed hooks.
 - C1's cache contract belongs in the Wafex
   `ExternalCodeCacheFreestanding.h` interface consumed by
   `$WAFEX_CPU/ExternalCodeCacheFreestanding.h`. Keep
@@ -121,13 +126,61 @@ default table. The large table is bounded and fail-closed on exhaustion.
   `kw_x64_code_pre_write`, `kw_x64_code_mapping_changed`,
   `kw_x64_kwshm_export_change`, and
   `kw_x64_mtrack_single_private_anon_rwx`.
-- `code_write_begin` and `code_write_commit` carry the ABI-v1
-  `uint32_t access_kind` argument. KWFEX currently transports it without
-  interpreting values; C1/coordinator still needs to publish the shared
-  numeric access-kind set before using those values for policy.
-- `kwfex_abi10_mtrack_set_wafex_barrier_ready(cpu, 1)` must remain unset until
-  C1 has removed guarded writes from every software-TLB/L0-MRU/coalesced path
-  and synchronously invalidates all grants before acknowledging the guard.
+- The public frame-facing ABI-v1 functions are exactly
+  `kwfex_code_describe_page_v1`, `kwfex_code_write_begin`, and
+  `kwfex_code_write_commit`, matching C1's pinned prototypes and enum type.
+  `describe` resolves the frame to one registered CPU, uses that CPU's active
+  ASID, and rounds its byte address down to 4 KiB. `begin` and `commit` preserve
+  the exact unaligned byte address and span length. C2's separate frame helpers
+  use only C2 tags and internal enums.
+- Internal ABI10 guard values are `REJECT=0`, `RETRY_ONCE=1`, `TRANSIENT=2`.
+  C1 wire values are `RETRY_ONCE=0`, `TRANSIENT=1`, `REJECT=2`. The adapter
+  translates every internal result with an explicit switch; an unrecognized
+  internal result maps to wire `REJECT`. Descriptor layout and all field
+  offsets have compile-time assertions against the pinned Wafex type.
+- Canonical ABI v1 `access_kind` values are `SCALAR=1`, `VECTOR=2`,
+  `ATOMIC=3`, `MEMOP=4`, and `KERNEL=5`; zero and unknown values reject.
+  The pinned C1 header spells value 4 `BULK`; the bridge maps it explicitly to
+  C2 `MEMOP`. C2 accepts value 5 as `KERNEL` in the uint32 wire field, while
+  the pinned C1 enum does not yet give value 5 a name. This is a documented
+  declaration gap for C1's next pinned header update; the bridge does not
+  duplicate a public enum or change a function prototype.
+- `kwfex_abi10_mtrack_set_wafex_barrier_ready(cpu, 1)` succeeds only when all
+  four explicit capability bits are present: compiler MTrack codegen mode
+  verified, executor pre-store barrier active, mapping callbacks registered,
+  and all seven Linux writer hooks verified. The live mapping-validation and
+  physical-invalidation callbacks and complete writer mask are also checked.
+  Link-only or mixed/old artifacts do not satisfy this gate. No production
+  caller currently supplies the four-part handshake, so the feature remains
+  default-off.
+
+## Turn 17 pin and span corrections
+
+The generated second anonymous-rmap hook now passes
+`page_address(&folio->page)`, the mapped data address consumed by the PFN
+adapter. The KWSHM normal-detach marker includes the following
+`idr_remove(&kwshm_ids, e->id)` so it cannot match the attach-error rollback
+decrement. The verifier checks both properties against the generated pinned
+Linux tree. The pinned `process_vm_access.c` post-copy `flush_dcache_page`
+and `x86_cpu.c`/`kw_wrote_user` bridge from series entries 41 and 43 remain
+preserved.
+
+The ABI10 begin adapter now preflights the full byte span. A single-page
+guarded store retains its one-store token flow. A two-page span validates both
+descriptors and current mappings before invalidating each distinct guarded
+PFN (including every alias), then returns transient with token zero. A pending
+token, stale/missing second-page descriptor, invalid mapping, overflow, or
+span wider than two pages rejects before the caller can modify memory. The
+host tests cover transient-to-guard and guard-to-transient page orderings,
+second-page PFN alias revocation, and an unresolved second page with original
+bytes preserved.
+
+The ABI10 internal enum uses `KWFEX_ABI10_GUARD_*`. The public bridge includes
+the pinned C1 header and translates to `WafexMTrackGuardResult` with an
+explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. The
+hybrid build compiles the bridge and verifies its three definitions; the
+existing CPU adapter contract remains exactly twelve `kw_x64_*` entries, and
+Linux hook capability bits remain behind the build's verified-hook macro.
 
 ## Verification
 
@@ -138,10 +191,15 @@ unmap, mprotect, PFN reuse, `kwshm`, each missing kernel-writer capability,
 callback failure, page-crossing store rejection, mapping/content/token wrap,
 table exhaustion, and ring overflow.
 
-`test-abi10-mtrack.c` checks the ABI default-off gate, live PTE revalidation,
-exact PFN invalidation, ExternalGuestMemory flush, guest-store token/commit, and
-the kernel host-span pre-write path. Public Actions also retains the existing
-hard-flush, TLB-scope, and core invalidation suites.
+`test-abi10-mtrack.c` checks default-off and all four readiness negatives,
+live mapping revalidation, exact PFN invalidation, ExternalGuestMemory flush,
+single-page token/commit, all three C1 wire results, normalized access-kind
+values and unknown-value rejection, checked descriptor conversion, unaligned
+frame-based describe, and the cross-page pre-store cases above.
+`test-mtrack-joint-headers.c` is compiled early in Actions with the exact
+81f43d0c C1 header and the production C2-then-Wafex include order. Public
+Actions also retains the existing hard-flush, TLB-scope, and core invalidation
+suites.
 
 ## Remaining end-to-end gates
 
@@ -153,3 +211,7 @@ the descriptor in ExternalCodeCache publication and entry checks, remove Write
 from all software TLB/L0-MRU/coalesced grants, and synchronously flush those
 grants before acknowledging a guard. Then the paired public Actions run must
 measure actual Node hot `rwxp` coverage and pass the ABI-v1 correctness matrix.
+The pinned C1 enum should also name canonical `KERNEL=5` before its declaration
+is treated as fully synchronized. The runtime remains default OFF and the
+four-way ready gate must stay closed until compiler mode, executor barrier,
+mapping callbacks, and all seven Linux hooks are independently attested.

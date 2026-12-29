@@ -378,10 +378,10 @@ replace_once(
     """\tVM_WARN_ON_FOLIO(folio_test_hugetlb(folio), folio);
 \tVM_WARN_ON_FOLIO(!exclusive && !folio_test_locked(folio), folio);
 #ifdef CONFIG_WASM_X86
-\tkw_before_mapping_change(&folio->page,
+\tkw_before_mapping_change(page_address(&folio->page),
 \t\t\t\t (unsigned long)folio_nr_pages(folio) << PAGE_SHIFT);
 #endif""",
-    "kw_before_mapping_change(&folio->page,",
+    "kw_before_mapping_change(page_address(&folio->page),",
 )
 
 kwshm = linux / "drivers/misc/kwshm.c"
@@ -411,9 +411,9 @@ replace_once(
     """\tkwshm_host_detach(e->id);\t/* the host lets go first */
 \tidr_remove(&kwshm_ids, e->id);""",
     """\tkwshm_host_detach(e->id);\t/* the host lets go first */
-\tkw_x64_kwshm_export_change(wasm_kw_cpu, -1); /* final export drop */
+\tkw_x64_kwshm_export_change(wasm_kw_cpu, -1);
 \tidr_remove(&kwshm_ids, e->id);""",
-    "kw_x64_kwshm_export_change(wasm_kw_cpu, -1); /* final export drop */",
+    "kw_x64_kwshm_export_change(wasm_kw_cpu, -1);\n\tidr_remove(&kwshm_ids, e->id);",
 )
 
 arch_cacheflush = linux / "arch/wasm/include/asm/cacheflush.h"
