@@ -171,7 +171,7 @@ jobs:
             if [[ -n "$out_begin" ]]; then
               extra+=(OUTPUT_BEGIN="$out_begin" OUTPUT_END="$out_end")
             fi
-            OUT="$outdir" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
+            OUT="$outdir" UNKERNEL="$UNKERNEL" WAFEX_CPU="${WAFEX_CPU_OVERRIDE:-$WAFEX_CPU}" \
               SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
               KERNEL_WASM="$RUNNER_TEMP/result/kernel.wasm" \
               KERNEL32_WASM="$RUNNER_TEMP/result/kernel32.wasm" \
@@ -181,7 +181,7 @@ jobs:
               MEMORY_MIB="$mem" \
               EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE="$dmode" WAFEX_MULTIBLOCK="$mb" WAFEX_HOIST_FAST_MEM="$hfm" \
               WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" WAFEX_CIR_PROMOTE_THRESHOLD="$pthr" \
-              "${extra[@]}" \
+              env "${extra[@]}" \
               timeout 300 node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json"
             tail -n 1 "$outdir/stdout.json"
           }
@@ -210,8 +210,16 @@ jobs:
           PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
           run_arm "py312_m0 OFF" "$RUNNER_TEMP/py-m0-off" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 512 "$PY_B" "$PY_E" || echo "[DIAG] py312_m0 OFF failed rc=$?"
           run_arm "py312_m0 ON"  "$RUNNER_TEMP/py-m0-on"  1 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 512 "$PY_B" "$PY_E" || echo "[DIAG] py312_m0 ON failed rc=$?"
-          echo "=== DIAG init 0x402624 disassembly ==="
-          objdump -d "$guest/init" | grep -B 12 -A 12 '402624:' || objdump -d "$guest/init" | grep -B 6 -A 6 '4026' | head -n 40 || true
+          echo "=== DIAG callers of __stack_chk_fail (0x402620) in init ==="
+          objdump -d "$guest/init" | grep -B 4 '402620' | head -n 40 || true
+          echo "=== DIAG snapshot compiler.wasm vs cir-prera-compiler.wasm ==="
+          SNAP_CPU="$RUNNER_TEMP/snap-wafex-cpu"
+          rm -rf "$SNAP_CPU"
+          cp -a "$WAFEX_CPU" "$SNAP_CPU"
+          cp "$TOOLCHAIN/snap-compiler.wasm" "$SNAP_CPU/compiler.wasm"
+          WAFEX_CPU_OVERRIDE="$SNAP_CPU" run_arm "diag_snap_m2_h0" "$RUNNER_TEMP/diag-snap-m2-h0" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 0 || echo "[DIAG] snap_m2_h0 failed rc=$?"
+          WAFEX_CPU_OVERRIDE="$SNAP_CPU" run_arm "diag_snap_m3_h1" "$RUNNER_TEMP/diag-snap-m3-h1" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 1 || echo "[DIAG] snap_m3_h1 failed rc=$?"
+          WAFEX_CPU_OVERRIDE="$SNAP_CPU" run_arm "diag_snap_py312_m3" "$RUNNER_TEMP/diag-snap-py312-m3" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 1 || echo "[DIAG] snap_py312_m3 failed rc=$?"
           echo "=== DIAG multiblock isolation matrix ==="
           run_arm "diag_m2_h0_off" "$RUNNER_TEMP/diag-m2-h0-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 0 || echo "[DIAG] m2_h0_off failed rc=$?"
           run_arm "diag_m2_h1_off" "$RUNNER_TEMP/diag-m2-h1-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 1 || echo "[DIAG] m2_h1_off failed rc=$?"

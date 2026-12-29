@@ -27,6 +27,7 @@ unzip -q "$TOOLCHAIN/trial.zip" -d "$TOOLCHAIN/trial"
 test "$(cat "$TOOLCHAIN/trial/cir-linux/revision.txt")" = "$rev"
 cp -R "$TOOLCHAIN/trial/cir-linux" "$WAFEX_CPU/"
 test "$(sha256sum "$TOOLCHAIN/trial/cir-prera-compiler.wasm" | cut -d" " -f1)" = 066e7231db141afa875331fc5205e6cba2c721d4898bd709f2a123c68bf5ce78
+cp "$WAFEX_CPU/compiler.wasm" "$TOOLCHAIN/snap-compiler.wasm"
 cp "$TOOLCHAIN/trial/cir-prera-compiler.wasm" "$WAFEX_CPU/compiler.wasm"
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
 # These parameters are pinned by the referenced build's staging script and
