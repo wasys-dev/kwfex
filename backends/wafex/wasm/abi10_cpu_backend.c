@@ -231,6 +231,8 @@ static uint64_t cir_ghost_diag[7];
 static uint32_t cir_ghost_requested;
 static uint64_t cir_churn_diag[3];
 static uint32_t cir_anti_churn_requested;
+static uint64_t cir_chain_diag[2];
+static uint32_t cir_chain_requested;
 static uint64_t cir_trace_count_out;
 static struct WafexCirTraceEvent cir_trace_linear[WAFEX_CIR_TRACE_CAP];
 #endif
@@ -1509,6 +1511,7 @@ static int initialize_mode0_cache(void) {
             !WafexCirSidecarSetStrictRebindEnabled(&cir_sidecar, 1u)) return 0;
         if (!WafexCirSidecarSetGhostEnabled(&cir_sidecar, cir_ghost_requested)) return 0;
         if (!WafexCirSidecarSetAntiChurnEnabled(&cir_sidecar, cir_anti_churn_requested)) return 0;
+        if (!WafexCirSidecarSetChainEnabled(&cir_sidecar, cir_chain_requested)) return 0;
         _Static_assert(sizeof(snapshot_hooks) >= WAFEX_SNAPSHOT_DISPATCH_CIR_SIDECAR_SIZE,
                        "Experimental cold IR requires matching dispatch hooks");
         snapshot_hooks.cir_sidecar = &cir_sidecar;
@@ -2215,6 +2218,22 @@ uintptr_t kwfex_abi10_cir_churn_stats(void) {
     cir_churn_diag[1] = cir_sidecar.stats.miss_restages;
     cir_churn_diag[2] = cir_sidecar.stats.anti_churn_bypasses;
     return (uintptr_t)cir_churn_diag;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_chain_set_enabled")))
+uint32_t kwfex_abi10_cir_chain_set_enabled(uint32_t enabled) {
+    if (enabled > 1u || active_call) return 0u;
+    if (initialized && !WafexCirSidecarSetChainEnabled(&cir_sidecar, enabled))
+        return 0u;
+    cir_chain_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_chain_stats")))
+uintptr_t kwfex_abi10_cir_chain_stats(void) {
+    cir_chain_diag[0] = initialized ? cir_sidecar.chain_enabled : cir_chain_requested;
+    cir_chain_diag[1] = cir_sidecar.stats.chain_hits;
+    return (uintptr_t)cir_chain_diag;
 }
 
 __attribute__((export_name("kwfex_abi10_cir_stage_draft")))

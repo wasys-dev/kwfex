@@ -21,6 +21,7 @@ const {OUT, UNKERNEL, WAFEX_CPU, SLOT_HOST, EXPECTED_OUT,
        WAFEX_CIR_READ_ONLY = '0',
        WAFEX_CIR_STRICT_REBIND = '0',
        WAFEX_CIR_ANTI_CHURN = '0',
+       WAFEX_CIR_CHAIN = '0',
        WAFEX_CIR_COLD_SINGLE_BLOCK = '0',
        WAFEX_CIR_PROMOTE_THRESHOLD = '4',
        MEMORY_MIB = '256',
@@ -40,12 +41,14 @@ assert(['0', '1'].includes(WAFEX_PRERA_CIR), 'WAFEX_PRERA_CIR must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_READ_ONLY), 'WAFEX_CIR_READ_ONLY must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_STRICT_REBIND), 'WAFEX_CIR_STRICT_REBIND must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_ANTI_CHURN), 'WAFEX_CIR_ANTI_CHURN must be 0 or 1');
+assert(['0', '1'].includes(WAFEX_CIR_CHAIN), 'WAFEX_CIR_CHAIN must be 0 or 1');
 assert(['0', '1', '2', '3'].includes(WAFEX_CIR_COLD_SINGLE_BLOCK),
   'WAFEX_CIR_COLD_SINGLE_BLOCK must be 0, 1, 2, or 3');
 const cirEnabled = WAFEX_PRERA_CIR === '1';
 const cirReadOnly = WAFEX_CIR_READ_ONLY === '1';
 const cirStrictRebind = WAFEX_CIR_STRICT_REBIND === '1';
 const cirAntiChurn = WAFEX_CIR_ANTI_CHURN === '1';
+const cirChain = WAFEX_CIR_CHAIN === '1';
 const cirColdSingleBlock = Number(WAFEX_CIR_COLD_SINGLE_BLOCK);
 const cirPromoteThreshold = Number(WAFEX_CIR_PROMOTE_THRESHOLD);
 assert(Number.isSafeInteger(cirPromoteThreshold) && cirPromoteThreshold > 0,
@@ -254,7 +257,7 @@ const compilerInitMs = Math.round(performance.now() - compilerInitStarted);
 let memory = null, kernelRef = null, serial = '';
 const trace = [];
 let compileRequests = 0, compilerInvocations = 0, compiledBlocks = 0, compiledBlocksChecked = 0;
-let cirEnabledDone = false, cirRebindDone = false, cirAntiChurnDone = false;
+let cirEnabledDone = false, cirRebindDone = false, cirAntiChurnDone = false, cirChainDone = false;
 let cirAttempts = 0, cirStaged = 0, cirNeedPage = 0, cirDeclined = 0;
 let cirStageRejected = 0, cirBytesTooLarge = 0, cirJitFallbackAfterDecline = 0;
 const cirDeclineReasons = {};
@@ -320,6 +323,13 @@ Kernel.prototype.imports = function () {
           'kernel missing kwfex_abi10_cir_anti_churn_set_enabled export');
         assert.equal(Number(kernelRef.exports.kwfex_abi10_cir_anti_churn_set_enabled(1)), 1,
           'kwfex_abi10_cir_anti_churn_set_enabled failed');
+      }
+      if (cirEnabled && cirChain && !cirChainDone) {
+        cirChainDone = true;
+        assert.equal(typeof kernelRef.exports.kwfex_abi10_cir_chain_set_enabled, 'function',
+          'kernel missing kwfex_abi10_cir_chain_set_enabled export');
+        assert.equal(Number(kernelRef.exports.kwfex_abi10_cir_chain_set_enabled(1)), 1,
+          'kwfex_abi10_cir_chain_set_enabled failed');
       }
       return Number(WAFEX_MODE0_CACHE);
     },
@@ -561,6 +571,14 @@ const cirChurnStats = typeof kernelRef.exports.kwfex_abi10_cir_churn_stats === '
         new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_churn_stats()), 3),
         Number);
       return {enabled: vals[0], miss_restages: vals[1], anti_churn_bypasses: vals[2]};
+    })()
+  : null;
+const cirChainStats = typeof kernelRef.exports.kwfex_abi10_cir_chain_stats === 'function'
+  ? (() => {
+      const vals = Array.from(
+        new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_chain_stats()), 2),
+        Number);
+      return {enabled: vals[0], chain_hits: vals[1]};
     })()
   : null;
 const compilerPreRA = typeof compiler.preRAColdStats === 'function'
@@ -863,6 +881,7 @@ const report = {
     readOnly: cirReadOnly,
     strictRebind: cirStrictRebind,
     antiChurn: cirAntiChurn,
+    chain: cirChain,
     coldSingleBlock: cirColdSingleBlock,
     promoteThreshold: cirPromoteThreshold,
     attempts: cirAttempts,
@@ -877,6 +896,7 @@ const report = {
     stats: cirStats,
     rebindStats: cirRebindStats,
     churnStats: cirChurnStats,
+    chainStats: cirChainStats,
     compilerPreRA,
     preexecAuthReject: cirPreexecAuthReject,
   },
