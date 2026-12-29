@@ -92,3 +92,8 @@ printf '%s  %s\n' 48f177b3569fd975061ce66cfc6ad81d7b4c99ec32f6bbcd37d7b55d91b639
   "$dir/runtime/slot_host.mjs" | sha256sum -c -
 cp "$manifest" "$dir/cir-compiler-manifest.json"
 echo "H3_REUSE kernel=$kernel_sha compiler=$compiler_sha"
+# snapshot-block imports the static Wasm helper builder from the same revision.
+helpers="$dir/runtime/fastmem-helpers-wasm.mjs"
+gh api "repos/$wrepo/contents/runtime/fastmem-helpers-wasm.mjs?ref=5618572f9969eb0b16d4d88813d3348a7d99779a" \
+  --jq .content | base64 -d > "$helpers"
+[[ $(git hash-object "$helpers") == 5c78b2da0fba9197022d2a31b1a3564b7aa1f25a ]]
