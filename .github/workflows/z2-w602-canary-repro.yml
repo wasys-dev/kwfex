@@ -26,8 +26,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
-      - name: Install musl-tools, cpio, wabt
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
+      - name: Install musl-tools, cpio, wabt, wasm-tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
+          curl -sSL https://github.com/bytecodealliance/wasm-tools/releases/download/v1.224.0/wasm-tools-1.224.0-x86_64-linux.tar.gz | tar -xz -C /tmp
+          sudo install -m 0755 /tmp/wasm-tools-1.224.0-x86_64-linux/wasm-tools /usr/local/bin/wasm-tools
+          wasm-tools --version
       - name: Run Wasm bytecode and compiler phase census
         env:
           GH_TOKEN: ${{ github.token }}
