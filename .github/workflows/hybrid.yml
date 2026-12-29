@@ -83,6 +83,65 @@ jobs:
         run: bash scripts/hybrid/prepare-linux.sh
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
+      - name: Run real-Linux rebind_wildcard 0 vs 1 negative controls
+        run: |
+          set -euo pipefail
+          Z2_DIR="$RUNNER_TEMP/z2-rebind-probe"
+          mkdir -p "$Z2_DIR"
+          clang-22 --target=x86_64-linux-gnu -nostdlib -static -fno-builtin -O2 \
+            -fuse-ld=lld-22 -Wl,--image-base=0x10000000 -Wl,--build-id=none \
+            test/wafex/z2-rebind-wildcard-linux-probe.c -o "$Z2_DIR/init"
+          clang-22 --target=x86_64-linux-gnu -nostdlib -static -fno-builtin -O2 \
+            -fuse-ld=lld-22 -Wl,--image-base=0x10000000 -Wl,--build-id=none \
+            test/wafex/z2-rebind-exec-child.c -o "$Z2_DIR/z2_exec_child"
+          python3 - "$Z2_DIR/init" "$Z2_DIR/z2_exec_child" "$Z2_DIR/init.cpio" <<'PY'
+          import pathlib, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          child = pathlib.Path(sys.argv[2]).read_bytes()
+          def entry(name, mode, body=b'', ino=1, rdev_maj=0, rdev_min=0):
+              nb = name.encode() + b'\0'
+              hdr = f'070701{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{1700000000:08x}{len(body):08x}{0:08x}{0:08x}{rdev_maj:08x}{rdev_min:08x}{len(nb):08x}{0:08x}'.encode()
+              out = hdr + nb
+              out += b'\0' * ((4 - (len(out) % 4)) % 4)
+              out += body
+              out += b'\0' * ((4 - (len(out) % 4)) % 4)
+              return out
+          blob = (
+              entry('dev', 0o040755, b'', 1)
+              + entry('dev/console', 0o020600, b'', 2, 5, 1)
+              + entry('init', 0o100755, data, 3)
+              + entry('z2_exec_child', 0o100755, child, 4)
+              + entry('TRAILER!!!', 0, b'', 0)
+          )
+          pathlib.Path(sys.argv[3]).write_bytes(blob)
+          print(f'Z2_REBIND_INITRD bytes={len(blob)}')
+          PY
+          RESULT_DIR="$OUT"
+          for rw in 0 1; do
+            RDIR="$Z2_DIR/rw${rw}"
+            mkdir -p "$RDIR"
+            ln -sf "$RESULT_DIR/track-b.link.map" "$RDIR/track-b.link.map"
+            ln -sf "$RESULT_DIR/build-evidence.txt" "$RDIR/build-evidence.txt"
+            OUT="$RDIR" \
+              UNKERNEL="$UNKERNEL" \
+              WAFEX_CPU="$WAFEX_CPU" \
+              SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
+              INITRD="$Z2_DIR/init.cpio" \
+              WORKLOAD="z2-rebind-probe-${rw}" \
+              CMDLINE="console=hvc0 rdinit=/init" \
+              KERNEL_WASM="$RESULT_DIR/kernel.wasm" \
+              KERNEL32_WASM="$RESULT_DIR/kernel32.wasm" \
+              WAFEX_MODE0_CACHE=1 \
+              WAFEX_DISPATCH_MODE=3 \
+              WAFEX_MULTIBLOCK=1 \
+              WAFEX_HOIST_FAST_MEM=1 \
+              EXPECTED_SLOT_POOL=65536 \
+              BACKEND_STATS_LEN=32 \
+              Z2_REBIND_WILDCARD="$rw" \
+              REQUIRED_MARKERS="Z2_EXEC_CHILD_OK,Z2_REBIND_GUEST_PASS smc=1 munmap=1 read_code=1 ioctl_fionread_code=1 stale_link=1 fork_cow=1 execve=1" \
+              node test/wafex/verify-track-b-elf.mjs > "$RDIR/run.log"
+            grep -E 'Z2_REBIND_LINUX_ROW|TRACK_B_REAL_LINUX_ELF_PASS' "$RDIR/run.log"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: hybrid-linux-${{ github.sha }}

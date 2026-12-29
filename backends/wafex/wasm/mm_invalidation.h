@@ -401,6 +401,14 @@ uint32_t kwfex_mm_drain_events_preserve_as(const struct kwfex_mm_tracker *t,
                                            uint32_t max_events,
                                            int *out_overflowed);
 
+// Opt-in (default OFF = 0) conservative toggle for rebindable wildcard
+// kernel writes (KWFEX_INV_KERNEL_WRITE_REBINDABLE, kind 8u) on intact,
+// non-unsafe PFN tables when WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE=1.
+// Explicit exec-PFN overlaps, unmapped/invalid ranges, range wraps, >256-page
+// checks, overflow flags, and sticky unsafe PGDs always fail closed to hard 5u.
+uint32_t kwfex_mm_set_rebind_wildcard_enabled(uint32_t enabled);
+uint32_t kwfex_mm_get_rebind_wildcard_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

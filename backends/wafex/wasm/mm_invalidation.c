@@ -242,18 +242,40 @@ enum kwfex_inv_reason kwfex_mm_classify_full_flush_reason(
     return KWFEX_INV_REASON_UNKNOWN_FULL;
 }
 
+static uint32_t g_rebind_wildcard_enabled;
+
+uint32_t kwfex_mm_set_rebind_wildcard_enabled(uint32_t enabled) {
+    g_rebind_wildcard_enabled = enabled ? 1u : 0u;
+    return g_rebind_wildcard_enabled;
+}
+
+uint32_t kwfex_mm_get_rebind_wildcard_enabled(void) {
+    return g_rebind_wildcard_enabled;
+}
+
+static void kwfex_emit_hard_kwrite_wildcard(struct kwfex_mm_tracker *t) {
+    kwfex_exec_pfns_clear(t);
+    kwfex_write_pfns_clear(t);
+    ++t->count_kernel_write;
+    kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+    kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
+}
+
 static void kwfex_emit_kwrite_rebindable(struct kwfex_mm_tracker *t) {
+    int tables_intact = (!t->exec_pfn_overflowed && !t->active_write_overflowed &&
+                         !t->mt_pending_write_overflowed);
     kwfex_exec_pfns_clear(t);
     kwfex_write_pfns_clear(t);
     ++t->count_kernel_write;
     kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
 #ifdef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
-    if (!t->exec_pfn_overflowed && !t->active_write_overflowed &&
-        !t->mt_pending_write_overflowed) {
+    if (tables_intact) {
         ++t->count_kwrite_rebindable;
         kwfex_emit(t, KWFEX_INV_KERNEL_WRITE_REBINDABLE, 0, ~0ULL, 0);
         return;
     }
+#else
+    (void)tables_intact;
 #endif
     kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
 }
@@ -828,6 +850,8 @@ void kwfex_mm_on_syscall_return(struct kwfex_mm_tracker *t, int may_write_user) 
             kwfex_top_nr_record(t->prctl_wildcard_top_opts,
                                 &t->prctl_wildcard_overflow_count, diag_arg0);
     }
+    int tables_intact = (!t->exec_pfn_overflowed && !t->active_write_overflowed &&
+                         !t->mt_pending_write_overflowed);
     kwfex_exec_pfns_clear(t);
     kwfex_write_pfns_clear(t);
     ++t->count_kernel_write;
@@ -839,6 +863,16 @@ void kwfex_mm_on_syscall_return(struct kwfex_mm_tracker *t, int may_write_user) 
         kwfex_inv_reason_bump(t, KWFEX_INV_REASON_VFORK_SHARED_MM);
     else
         kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+#ifdef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
+    if (g_rebind_wildcard_enabled != 0u &&
+        !t->pgd_has_unsafe_pending_write && tables_intact) {
+        ++t->count_kwrite_rebindable;
+        kwfex_emit(t, KWFEX_INV_KERNEL_WRITE_REBINDABLE, 0, ~0ULL, 0);
+        return;
+    }
+#else
+    (void)tables_intact;
+#endif
     kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
 }
 
@@ -851,6 +885,10 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         return 0;
     }
     if (t->exec_pfn_overflowed || !va_to_pfn || buf > ~0ULL - (len - 1ULL)) {
+        if (g_rebind_wildcard_enabled != 0u) {
+            kwfex_emit_hard_kwrite_wildcard(t);
+            return 1;
+        }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -859,6 +897,10 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
     uint64_t last_page = last_byte & KWFEX_MM_PAGE_MASK;
     uint64_t pages = ((last_page - start) >> 12) + 1ULL;
     if (pages > KWFEX_SYSCALL_MAX_CHECK_PAGES) {
+        if (g_rebind_wildcard_enabled != 0u) {
+            kwfex_emit_hard_kwrite_wildcard(t);
+            return 1;
+        }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -867,6 +909,10 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         uint64_t va = start + (i << 12);
         uint64_t pfn = va_to_pfn(opaque, va, &valid);
         if (!valid || kwfex_mm_is_exec_pfn(t, pfn)) {
+            if (g_rebind_wildcard_enabled != 0u) {
+                kwfex_emit_hard_kwrite_wildcard(t);
+                return 1;
+            }
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }

@@ -103,13 +103,13 @@ done
 for path in dispatch.o executor.o memory.o codecache.o codecache_adapter.o SnapshotDispatch.h SnapshotExecutor.h ExternalCodeCacheFreestanding.h ExternalCodeCacheAdapter.h ExternalDispatchBridge.h compiler.wasm snapshot-compiler.mjs snapshot-block.mjs external-helpers-link-inputs.json; do
   [[ -f "$WAFEX_CPU/$path" ]] || { echo "missing Wafex runtime input: $WAFEX_CPU/$path" >&2; exit 2; }
 done
-if ! "$tc/llvm-nm" "$WAFEX_CPU/codecache.o" | grep -Eq '[[:space:]]T[[:space:]]+WafexExtCacheInvalidatePhysRange$'; then
+codecache_symbols=$("$tc/llvm-nm" --defined-only "$WAFEX_CPU/codecache.o")
+if ! grep -Eq '[[:space:]]T[[:space:]]+WafexExtCacheInvalidatePhysRange$' <<< "$codecache_symbols"; then
   echo "Wafex runtime is missing the strong WafexExtCacheInvalidatePhysRange export" >&2
   exit 2
 fi
 if (( REQUIRE_TAIL_TARGET )) && [[ $WAFEX_PACKAGE != wafex-v1.9.3-external ]] &&
-   ! "$tc/llvm-nm" "$WAFEX_CPU/codecache.o" \
-       | grep -Eq '[[:space:]]T[[:space:]]+WafexExtCacheFindPreparedEntry$'; then
+   ! grep -Eq '[[:space:]]T[[:space:]]+WafexExtCacheFindPreparedEntry$' <<< "$codecache_symbols"; then
   echo "$WAFEX_PACKAGE runtime is missing WafexExtCacheFindPreparedEntry" >&2
   exit 2
 fi
@@ -286,9 +286,16 @@ fi
 common+=("-DWAFEX_EXT_CACHE_CAP=$WAFEX_CACHE_CAP")
 common+=("-DWAFEX_EXT_CACHE_L1_CAP=$WAFEX_L1_CAP")
 common+=("-DWAFEX_RESOLVED_TAIL_CACHE_SIZE=$WAFEX_TAIL_CACHE_SIZE")
-# Capability-driven feature detection (avoids hardcoded version lists on v1.9.31+).
+# The producer must poll again after a full batch. Unknown CI objects keep
+# the single-batch fallback. The pinned pre-marker object from 1a2875c4
+# implements 16 batches of 256 entries in WafexExtCacheSyncInvalidation.
 if [[ $WAFEX_PACKAGE == wafex-v1.9.29-external || $WAFEX_PACKAGE == wafex-v1.9.[3-9][0-9]-external ]]; then
   common+=(-DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1)
+elif [[ $WAFEX_PACKAGE == wafex-ci-external ]] &&
+     { [[ $codecache_sha == 14b4f83f36b25bca042df6837bd87852a3dde7c1af94e87b7d08c1d2c17d82c4 ]] ||
+       grep -Eq '[[:space:]][DR][[:space:]]+WafexExtCacheSupportsMultiBatchDrainV1$' <<< "$codecache_symbols"; }; then
+  common+=(-DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1)
+  echo "CAPABILITY_DETECTED KWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1 codecache=$codecache_sha"
 fi
 if grep -q 'rebind_hash_mismatches' "$WAFEX_CPU/ExternalCodeCacheFreestanding.h"; then
   common+=(-DKWFEX_EXT_CACHE_HAS_C1W88_TELEMETRY=1)
