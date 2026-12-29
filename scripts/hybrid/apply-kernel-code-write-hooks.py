@@ -411,9 +411,9 @@ replace_once(
     """\tkwshm_host_detach(e->id);\t/* the host lets go first */
 \tidr_remove(&kwshm_ids, e->id);""",
     """\tkwshm_host_detach(e->id);\t/* the host lets go first */
-\tkw_x64_kwshm_export_change(wasm_kw_cpu, -1);
+\tkw_x64_kwshm_export_change(wasm_kw_cpu, -1); /* final export drop */
 \tidr_remove(&kwshm_ids, e->id);""",
-    "kw_x64_kwshm_export_change(wasm_kw_cpu, -1);",
+    "kw_x64_kwshm_export_change(wasm_kw_cpu, -1); /* final export drop */",
 )
 
 arch_cacheflush = linux / "arch/wasm/include/asm/cacheflush.h"
