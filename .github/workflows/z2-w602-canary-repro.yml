@@ -26,65 +26,51 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
-      - name: Install musl-tools, cpio
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio
-      - name: Run Z2 W603 exact negative control + real python:3.12-alpine dmode=3 w64 vs w32
+      - name: Install musl-tools, cpio, wabt
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
+      - name: Run Z2 W603 deterministic negative control + real python:3.12-alpine dmode=3 w64 vs w32
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          OUT="$RUNNER_TEMP/z2-w603"
-          mkdir -p "$OUT/guest" "$OUT/initrd-py" "$OUT/k17" "$OUT/wafex_old" "$OUT/wafex_new"
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$OUT/k17.zip"
-          unzip -q "$OUT/k17.zip" -d "$OUT/k17"
-          gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip > "$OUT/wafex_old.zip"
-          unzip -q "$OUT/wafex_old.zip" -d "$OUT/wafex_old"
-          if [[ ! -f "$OUT/wafex_old/snapshot-compiler.mjs" && -f "$OUT/wafex_old/cir-linux/snapshot-compiler.mjs" ]]; then
-            cp "$OUT/wafex_old/cir-linux/"snapshot-*.mjs "$OUT/wafex_old/"
+          BASE="$RUNNER_TEMP/z2-w603"
+          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/wafex_old" "$BASE/wafex_new"
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$BASE/k17.zip"
+          unzip -q "$BASE/k17.zip" -d "$BASE/k17"
+          gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip > "$BASE/wafex_old.zip"
+          unzip -q "$BASE/wafex_old.zip" -d "$BASE/wafex_old"
+          if [[ ! -f "$BASE/wafex_old/snapshot-compiler.mjs" && -f "$BASE/wafex_old/cir-linux/snapshot-compiler.mjs" ]]; then
+            cp "$BASE/wafex_old/cir-linux/"snapshot-*.mjs "$BASE/wafex_old/"
           fi
-          gh api repos/wasys-dev/wafex/actions/artifacts/18163037587/zip > "$OUT/wafex_new.zip"
-          unzip -q "$OUT/wafex_new.zip" -d "$OUT/wafex_new"
-          if [[ ! -f "$OUT/wafex_new/snapshot-compiler.mjs" && -f "$OUT/wafex_new/cir-linux/snapshot-compiler.mjs" ]]; then
-            cp "$OUT/wafex_new/cir-linux/"snapshot-*.mjs "$OUT/wafex_new/"
+          gh api repos/wasys-dev/wafex/actions/artifacts/18163037587/zip > "$BASE/wafex_new.zip"
+          unzip -q "$BASE/wafex_new.zip" -d "$BASE/wafex_new"
+          if [[ ! -f "$BASE/wafex_new/snapshot-compiler.mjs" && -f "$BASE/wafex_new/cir-linux/snapshot-compiler.mjs" ]]; then
+            cp "$BASE/wafex_new/cir-linux/"snapshot-*.mjs "$BASE/wafex_new/"
           fi
 
-          echo "=== 1. EXACT printf_core 0x402cb4 REGRESSION (MUST FAIL OLD, PASS NEW) ==="
-          cat > "$OUT/repro-w602.mjs" <<'JS'
+          echo "=== 1. DETERMINISTIC DUAL-STREAM REGRESSION (OLD MUST FAIL, NEW MUST PASS) ==="
+          cat > "$BASE/repro-w602.mjs" <<'JS'
           import fs from 'node:fs';
           import path from 'node:path';
           import { pathToFileURL } from 'node:url';
 
           const [oldPkg, newPkg] = process.argv.slice(2);
-          // Exact printf_core 0x402cb4..0x402cfd sequence (from 52554527903 objdump):
-          //   402cb4: mov %rdx, 0x20(%rsp)
-          //   402cb9: mov %rcx, 0x30(%rsp)
-          //   402cbe: mov %fs:0x28, %rax
-          //   402cc7: mov %rax, 0xb8(%rsp)
-          //   402ccf: xor %eax, %eax
-          //   402cd1: movl $0x0, 0x1c(%rsp)
-          //   402cd9: movzbl 0x0(%r13), %eax
-          //   402cde: add %r8d, %r12d
-          //   402ce1: test %al, %al
-          //   402ce3: je +0x10 (ret)
-          //   402ce9: mov %r13, %r11
-          //   402cec: movzbl 0x1(%r13), %edx
-          //   402cf1: movzbl 0x0(%r13), %ebx
-          //   402cf5: c3 ret
-          const HEX =
-            '4889542420' +
-            '48894c2430' +
-            '64488b042528000000' +
-            '48898424b8000000' +
-            '31c0' +
-            'c744241c00000000' +
-            '410fb64500' +
-            '4501c4' +
-            '84c0' +
-            '0f8409000000' +
-            '4d89eb' +
-            '410fb65501' +
-            '410fb65d00' +
-            'c3';
+          // Candidate A: exact straight-line Stream0(RSP w#1..4 incl %fs:0x28 canary) + Stream1(R13 r#1..3)
+          //   mov %rdx, 0x20(%rsp); mov %rcx, 0x30(%rsp); mov %fs:0x28, %rax; mov %rax, 0xb8(%rsp);
+          //   xor %eax, %eax; movl $0, 0x1c(%rsp);
+          //   movzbl 0(%r13), %eax; movzbl 1(%r13), %edx; movzbl 2(%r13), %ebx; ret
+          const HEX_A =
+            '4889542420' + '48894c2430' + '64488b042528000000' + '48898424b8000000' +
+            '31c0' + 'c744241c00000000' +
+            '410fb64500' + '410fb65501' + '410fb65d02' + 'c3';
+          // Candidate B: exact loop (BlockInLoop=true) with %fs:0x28 canary store + R13 read inside loop
+          //   0x402cb4: mov %rdx, 0x20(%rsp); mov %rcx, 0x30(%rsp); mov %fs:0x28, %rax;
+          //   mov %rax, 0xb8(%rsp); xor %eax, %eax; movl $0, 0x1c(%rsp);
+          //   loop: movzbl 0(%r13), %eax; inc %r13; dec %ecx; jne loop; ret
+          const HEX_B =
+            '4889542420' + '48894c2430' + '64488b042528000000' + '48898424b8000000' +
+            '31c0' + 'c744241c00000000' +
+            '410fb64500' + '49ffc5' + 'ffc9' + '75f6' + 'c3';
 
           const FRAME = 0x40000n, PCACHE = 0x100000, EPOCH = 1n;
           const STACK_VA = 0x800000n, FS_VA = 0x802000n, R13_VA = 0x406000n, NBR_VA = 0x407000n;
@@ -100,11 +86,11 @@ jobs:
             dv.setUint32(off + 20, Number(EPOCH), true);
             dv.setBigUint64(off + 24, (BigInt(hp) - gp) & 0xffffffffffffffffn, true);
           }
-          async function runOne(label, pkg, inlineTlb) {
+          async function runOne(label, pkg, hex, inlineTlb, hoist) {
             const mod = await import(pathToFileURL(path.join(pkg, 'snapshot-compiler.mjs')).href);
             const wm = await WebAssembly.compile(fs.readFileSync(path.join(pkg, 'compiler.wasm')));
             const sc = await mod.createSnapshotCompiler(wm, { dispatch: true, memoryProvider: 'external', profile: 'general' });
-            const res = sc.compile(0x402cb4n, Buffer.from(HEX, 'hex'), 15, 128, { hoistFastMem: true, multiblock: true, inlineTlb });
+            const res = sc.compile(0x402cb4n, Buffer.from(hex, 'hex'), 32, 128, { hoistFastMem: hoist, multiblock: true, inlineTlb, tailChaining: true });
             const bm = await WebAssembly.compile(res.block);
             const mem = new WebAssembly.Memory({ initial: 128n, maximum: 128n, address: 'i64' });
             const dv = new DataView(mem.buffer);
@@ -115,15 +101,16 @@ jobs:
             dv.setBigUint64(H_FS + 0x28, CANARY, true);
             dv.setUint8(H_R13 + 0, 0x41);
             dv.setUint8(H_R13 + 1, 0x42);
+            dv.setUint8(H_R13 + 2, 0x43);
             dv.setBigUint64(H_STACK + 0x00, 0x403000n, true);
             const before = new Uint8Array(mem.buffer.slice(PCACHE + 128, PCACHE + 128 + 16384 * 32));
             const fb = Number(FRAME);
             dv.setBigUint64(fb + 24, 0x402cb4n, true);
-            dv.setBigUint64(fb + 32 + 2 * 8, 0x1111222233334444n, true); // rdx
-            dv.setBigUint64(fb + 32 + 1 * 8, 0x5555666677778888n, true); // rcx
-            dv.setBigUint64(fb + 32 + 4 * 8, STACK_VA, true);           // rsp
-            dv.setBigUint64(fb + 32 + 13 * 8, R13_VA, true);            // r13
-            dv.setBigUint64(fb + 1000, FS_VA, true);                    // fs_base
+            dv.setBigUint64(fb + 32 + 2 * 8, 0x1111222233334444n, true);
+            dv.setBigUint64(fb + 32 + 1 * 8, 2n, true); // rcx=2
+            dv.setBigUint64(fb + 32 + 4 * 8, STACK_VA, true);
+            dv.setBigUint64(fb + 32 + 13 * 8, R13_VA, true);
+            dv.setBigUint64(fb + 1000, FS_VA, true);
             dv.setBigUint64(fb + 3256, BigInt(PCACHE), true);
             dv.setBigUint64(fb + 3264, (EPOCH << 32n) | 1n, true);
             dv.setUint32(fb + 4112, 50000, true);
@@ -140,21 +127,33 @@ jobs:
             let badOff = -1;
             for (let i = 0; i < before.length; i++) if (before[i] !== after[i]) { badOff = 128 + i; break; }
             const ok = gotCan === CANARY && badOff === -1;
-            console.log(`REPRO[${label} itlb=${inlineTlb?1:0}] ok=${ok} gotCan=0x${gotCan.toString(16)} badOff=${badOff >= 0 ? '0x'+badOff.toString(16) : -1} rax=0x${dv.getBigUint64(fb+32,true).toString(16)} rdx=0x${dv.getBigUint64(fb+48,true).toString(16)} rbx=0x${dv.getBigUint64(fb+56,true).toString(16)}`);
+            console.log(`REPRO[${label} itlb=${inlineTlb?1:0} h=${hoist?1:0}] ok=${ok} gotCan=0x${gotCan.toString(16)} badOff=${badOff >= 0 ? '0x'+badOff.toString(16) : -1} blockBytes=${res.block.length}`);
+            if (label.startsWith('OLD_A') && !inlineTlb && hoist) fs.writeFileSync(path.join(path.dirname(process.argv[1]), 'old_a.wasm'), res.block);
             return ok;
           }
-          const o0 = await runOne('OLD', oldPkg, false);
-          const o1 = await runOne('OLD', oldPkg, true);
-          const n0 = await runOne('NEW', newPkg, false);
-          const n1 = await runOne('NEW', newPkg, true);
-          console.log(`NEG_CTRL old_itlb0=${o0} old_itlb1=${o1} new_itlb0=${n0} new_itlb1=${n1}`);
+          // NOTE: use TWO extra distinct bases? No, test HEX_A and HEX_B with hoist=true/false & itlb=0/1
+          // Notice in Z2 W602, dmode=2 hoist=0 passed { hoistFastMem: false } — WAIT: verify-track-b-elf sets hoistFastMem=true?! No, check!
+          for (const [nm, hx] of [['A', HEX_A], ['B', HEX_B]]) {
+            await runOne(`OLD_${nm}`, oldPkg, hx, false, true);
+            await runOne(`OLD_${nm}`, oldPkg, hx, true, true);
+            await runOne(`OLD_${nm}`, oldPkg, hx, false, false);
+            await runOne(`NEW_${nm}`, newPkg, hx, false, true);
+            await runOne(`NEW_${nm}`, newPkg, hx, true, true);
+            await runOne(`NEW_${nm}`, newPkg, hx, false, false);
+          }
           JS
-          node "$OUT/repro-w602.mjs" "$OUT/wafex_old" "$OUT/wafex_new"
+          node "$BASE/repro-w602.mjs" "$BASE/wafex_old" "$BASE/wafex_new"
+
+          # Also test compiled d_old blk-0x402cb4 straight from musl-probe's exact bytes? Let's check old_a.wat!
+          if [[ -f "$BASE/old_a.wasm" ]]; then
+            echo "=== old_a.wat store/tee check ==="
+            wasm2wat --enable-all "$BASE/old_a.wasm" | grep -nE 'i64\.store offset=156|local\.tee 28|offset=144|offset=152' | head -n 40 || true
+          fi
 
           echo "=== 2. BUILD PYTHON 3.12 ALPINE INITRAMFS ==="
-          musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-py-init.c -o "$OUT/guest/init-py"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-py-init.c -o "$BASE/guest/init-py"
           py_cid=$(docker create python:3.12-alpine)
-          docker export "$py_cid" | tar -C "$OUT/initrd-py" -xf - \
+          docker export "$py_cid" | tar -C "$BASE/initrd-py" -xf - \
             --exclude='usr/local/lib/python3.12/test' \
             --exclude='usr/local/lib/python3.12/ensurepip' \
             --exclude='usr/local/lib/python3.12/idlelib' \
@@ -173,28 +172,28 @@ jobs:
             --exclude='*.a' \
             bin lib usr/bin usr/lib usr/local etc
           docker rm -f "$py_cid" >/dev/null
-          install -m 0755 "$OUT/guest/init-py" "$OUT/initrd-py/init"
-          mkdir -p "$OUT/initrd-py/dev" "$OUT/initrd-py/proc" "$OUT/initrd-py/sys" "$OUT/initrd-py/tmp"
-          printf '333328333350000\nCMD_EXIT py_r1 code=0\n333328333350000\nCMD_EXIT py_r2 code=0\n' > "$OUT/guest/native-expected-py.txt"
-          (cd "$OUT/initrd-py" && find . -print0 | LC_ALL=C sort -z | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$OUT/guest/py312.cpio")
-          ls -lh "$OUT/guest/py312.cpio"
+          install -m 0755 "$BASE/guest/init-py" "$BASE/initrd-py/init"
+          mkdir -p "$BASE/initrd-py/dev" "$BASE/initrd-py/proc" "$BASE/initrd-py/sys" "$BASE/initrd-py/tmp"
+          printf '333328333350000\nCMD_EXIT py_r1 code=0\n333328333350000\nCMD_EXIT py_r2 code=0\n' > "$BASE/guest/native-expected-py.txt"
+          (cd "$BASE/initrd-py" && find . -print0 | LC_ALL=C sort -z | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$BASE/guest/py312.cpio")
+          ls -lh "$BASE/guest/py312.cpio"
 
           echo "=== 3. REAL PYTHON 3.12 ALPINE dmode=3 w64 vs w32 ==="
           python3 test/wafex/z2-w602-patch.py
-          K64="$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)"
-          K32="$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)"
+          K64="$(find "$BASE/k17" -name 'kernel.wasm' | head -n 1)"
+          K32="$(find "$BASE/k17" -name 'kernel32.wasm' | head -n 1)"
           PY_B=$'TRACK_B_GUEST_OUTPUT_BEGIN\n'
           PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
           FAILS=0
           run_py() {
             local lbl="$1" wdir="$2" kw="$3" m32="$4" expect="$5"
-            local od="$OUT/r_$lbl"
+            local od="$BASE/r_$lbl"
             mkdir -p "$od"
             local t0 t1
             t0=$(date +%s%3N)
             set +e
             OUT="$od" UNKERNEL="$PWD/upstream" WAFEX_CPU="$wdir" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
-              INITRD="$OUT/guest/py312.cpio" EXPECTED_OUT="$OUT/guest/native-expected-py.txt" \
+              INITRD="$BASE/guest/py312.cpio" EXPECTED_OUT="$BASE/guest/native-expected-py.txt" \
               OUTPUT_BEGIN="$PY_B" OUTPUT_END="$PY_E" \
               REQUIRED_MARKERS="TRACK_B_PY_INIT_BEGIN,TRACK_B_PY_PASS" \
               MEMORY_MIB=512 KERNEL_WASM="$kw" KERNEL32_WASM="$K32" MEM32_TABLE32="$m32" \
@@ -219,8 +218,8 @@ jobs:
               grep -E 'AssertionError|RuntimeError|panic:|rip=' "$od/stderr.log" | head -n 4 || true
             fi
           }
-          run_py "py312_m3_w64_old" "$OUT/wafex_old" "$K64" 0 "FAIL"
-          run_py "py312_m3_w64_new" "$OUT/wafex_new" "$K64" 0 "PASS"
-          run_py "py312_m3_w32_new" "$OUT/wafex_new" "$K32" 1 "PASS"
+          run_py "py312_m3_w64_old" "$BASE/wafex_old" "$K64" 0 "FAIL"
+          run_py "py312_m3_w64_new" "$BASE/wafex_new" "$K64" 0 "PASS"
+          run_py "py312_m3_w32_new" "$BASE/wafex_new" "$K32" 1 "PASS"
           echo "=== SUMMARY FAILS=$FAILS ==="
           exit "$FAILS"
