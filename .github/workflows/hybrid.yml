@@ -89,7 +89,7 @@ jobs:
       - name: Compile pinned C1 and C2 MTrack headers
         run: |
           set -euo pipefail
-          clang-22 --target=wasm64-unknown-unknown -mtable64 -std=c11 -ffreestanding \
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding \
             -fno-builtin -nostdlib -Wall -Wextra -Werror -Wno-override-module \
             -fsyntax-only \
             -I "$WAFEX_CPU" -I "$UNKERNEL/include" \

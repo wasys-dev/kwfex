@@ -192,14 +192,14 @@ The ABI10 internal enum uses `KWFEX_ABI10_GUARD_*`. The public bridge includes
 the pinned C1 header and translates to `WafexExternalMMGuardResultV1` with an
 explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. Typed
 non-NULL function-pointer bindings replace the old null-frame link anchor.
-The first fdfe5489 joint link exposed a table-index-width mismatch in the
-Wasm64 output (`call_indirect` used an i64 index against a table32 type).
-The joint build now compiles KWFEX and Linux with a consistent table64 ABI,
-then lowers table64 and memory64 for the delivered 32-bit kernel image.
-Actions checks all three strong `_v1` definitions in both the linked Wasm64
-kernel and the lowered kernel; the CPU adapter contract remains exactly
-twelve `kw_x64_*` entries, and Linux hook capability bits remain behind the
-build's verified-hook macro.
+The first fdfe5489 joint link exposed a table-index-width mismatch in
+Binaryen's input validation (`call_indirect` used an i64 index against a
+table32 type). Binaryen 133's pinned lowering test enables memory64 when
+running either memory64 or table64 lowering. The joint build now enables
+memory64 explicitly before those passes, then validates strong symbols in
+the linked Wasm64 kernel and the lowered 32-bit kernel image. The CPU adapter
+contract remains exactly twelve `kw_x64_*` entries, and Linux hook capability
+bits remain behind the build's verified-hook macro.
 
 ## Verification
 

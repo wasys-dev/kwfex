@@ -33,7 +33,7 @@ echo "$rev" >"$WAFEX_CPU/WAFEX_INT_COMMIT"
     MANIFEST.json > expanded.json
   mv expanded.json MANIFEST.json
 )
-clang-22 --target=wasm64-unknown-unknown -mtable64 -O2 -ffreestanding -nostdlib \
+clang-22 --target=wasm64-unknown-unknown -O2 -ffreestanding -nostdlib \
   -fno-builtin -fno-jump-tables -Wall -Wextra -Werror \
   -c backends/wafex/wasm/helper_shims.c -o "$WAFEX_CPU/helper_shims.o"
 llvm-nm-22 --defined-only "$WAFEX_CPU/helper_shims.o" > "$TOOLCHAIN/runtime-symbols.txt"
@@ -47,3 +47,8 @@ echo "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489  $TOOLCHA
 tar -xzf "$TOOLCHAIN/binaryen.tar.gz" -C "$TOOLCHAIN"
 ln -sfn binaryen-version_133 "$TOOLCHAIN/binaryen"
 "$TOOLCHAIN/binaryen/bin/wasm-opt" --version
+"$TOOLCHAIN/binaryen/bin/wasm-opt" --help > "$TOOLCHAIN/wasm-opt-help.txt" 2>&1
+grep -Fq -- '--enable-memory64' "$TOOLCHAIN/wasm-opt-help.txt" || {
+  echo "pinned Binaryen wasm-opt lacks --enable-memory64" >&2; exit 1;
+}
+echo "BINARYEN_MEMORY64_FEATURE_FLAG_PASS"

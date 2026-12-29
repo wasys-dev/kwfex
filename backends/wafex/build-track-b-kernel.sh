@@ -156,7 +156,7 @@ kernel_out="$scratch/kernel-build/kernel"
 mkdir -p "$kernel_out"
 make_cmd=(make -C "$LINUX_SRC" O="$kernel_out" ARCH=wasm
   LLVM="$UNKERNEL/kernel/tools/fake-llvm/" REAL_LLVM="$tc/"
-  CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc KCFLAGS=-mtable64)
+  CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc)
 if [[ ! -f "$kernel_out/.config" ]]; then
   "${make_cmd[@]}" kw_defconfig
 fi
@@ -280,7 +280,7 @@ include_root="$scratch/wafex-include"
 mkdir -p "$include_root/Interface/Core/Runtime"
 ln -sfn "$WAFEX_CPU/ExternalCodeCacheFreestanding.h" \
   "$include_root/Interface/Core/Runtime/ExternalCodeCacheFreestanding.h"
-common=(--target=wasm64-unknown-unknown -mtable64 -O2 -ffreestanding -fno-builtin -nostdlib -mbulk-memory
+common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdlib -mbulk-memory
   -Wall -Wextra -Werror -Wno-override-module
   -I"$UNKERNEL/include" -I"$WAFEX_CPU" -I"$include_root"
   -I"$here/../../include" -I"$here/wasm")
@@ -367,7 +367,7 @@ if [[ $WAFEX_PACKAGE == wafex-v1.9.15-external ]]; then
 fi
 if (( kernel_atomics )); then common+=(-matomics); fi
 mkdir -p "$work/stack"
-bitcode_common=(--target=wasm64-unknown-unknown -mtable64 -O2 -ffreestanding -fno-builtin
+bitcode_common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin
   -nostdlib -mbulk-memory -Wno-override-module)
 if (( kernel_atomics )); then bitcode_common+=(-matomics); fi
 bitcode_index=0
@@ -588,7 +588,8 @@ check_mtrack_symbols() {
   echo "MTRACK_V1_${stage}_SYMBOLS_PASS count=3"
 }
 check_mtrack_symbols "$kernel64" LINKED
-"$wasm_opt" "$kernel64" -g --strip-dwarf --memory64-lowering --table64-lowering -O2 -o "$kernel32.tmp"
+"$wasm_opt" "$kernel64" --enable-memory64 -g --strip-dwarf \
+  --memory64-lowering --table64-lowering -O2 -o "$kernel32.tmp"
 check_mtrack_symbols "$kernel32.tmp" LOWERED
 mv "$kernel32.tmp" "$kernel32"
 [[ -f "$kernel64" && -f "$kernel32" && -f "$out/track-b.link.map" ]] || {
