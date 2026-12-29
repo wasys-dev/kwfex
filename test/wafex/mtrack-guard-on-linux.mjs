@@ -173,7 +173,6 @@ async function runArm(guardOn) {
     if (guardOn) assert(hot[3] > 0,
       'guard-on hot RWX page was not promoted before the first self-modifying write');
     else assert.equal(hot[3], 0, 'default-off hot loop promoted a code page');
-    const guestDone = waitFor(() => marker.exec(serial.slice(outputStart)), 45000);
     vm.write('g\n');
     await waitFor(() =>
       serial.slice(outputStart).includes('MTRACK_GUEST_STAGE scalar_stored'), 45000);
@@ -189,6 +188,7 @@ async function runArm(guardOn) {
     vm.write('s\n');
     await waitFor(() =>
       serial.slice(outputStart).includes('MTRACK_GUEST_STAGE read_uaccess_start'), 45000);
+    const guestDone = waitFor(() => marker.exec(serial.slice(outputStart)), 45000);
     vm.write('x\n');
     const match = await guestDone;
     assert.equal(Number(match[1]), 0, `${tag} RWX/MM guest probe exited nonzero`);
