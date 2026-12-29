@@ -127,10 +127,11 @@ int kwfex_abi10_mtrack_describe(
 enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
     void *cpu, uint64_t asid, uint64_t va, uint64_t phys_pfn,
     uint64_t mapping_gen, uint64_t content_gen, uint32_t store_len,
-    uint64_t *out_token);
+    uint32_t access_kind, uint64_t *out_token);
 enum kwfex_abi10_guard_result kwfex_abi10_code_write_commit(
     void *cpu, uint64_t token, uint64_t asid, uint64_t va,
-    uint64_t phys_pfn, uint64_t mapping_gen, uint32_t written_len);
+    uint64_t phys_pfn, uint64_t mapping_gen, uint32_t written_len,
+    uint32_t access_kind);
 void kwfex_abi10_mtrack_unmap(void *cpu, uint64_t asid, uint64_t va_page);
 // Linux writer hook: host is the linear guest-RAM address of the imminent
 // kernel write. Returns only after every overlapping guarded PFN was made

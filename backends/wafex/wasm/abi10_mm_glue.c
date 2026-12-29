@@ -568,8 +568,9 @@ void kwfex_abi10_mtrack_kwshm_export_change(void *cpu, int delta) {
 enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
     void *cpu, uint64_t asid, uint64_t va, uint64_t phys_pfn,
     uint64_t mapping_gen, uint64_t content_gen, uint32_t store_len,
-    uint64_t *out_token) {
+    uint32_t access_kind, uint64_t *out_token) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    (void)access_kind; /* ABI v1 carries it; C1 owns the shared value set. */
     if (!s || !out_token) return KWFEX_GUARD_REJECT;
     *out_token = 0ULL;
     struct kwfex_mtrack_page_desc_v1 desc;
@@ -593,8 +594,10 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
 
 enum kwfex_abi10_guard_result kwfex_abi10_code_write_commit(
     void *cpu, uint64_t token, uint64_t asid, uint64_t va,
-    uint64_t phys_pfn, uint64_t mapping_gen, uint32_t written_len) {
+    uint64_t phys_pfn, uint64_t mapping_gen, uint32_t written_len,
+    uint32_t access_kind) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    (void)access_kind; /* ABI v1 carries it; C1 owns the shared value set. */
     if (!s) return KWFEX_GUARD_REJECT;
     if (!kwfex_mm_mtrack_write_commit(
             &s->tracker, token, asid, va, phys_pfn, mapping_gen, written_len)) {

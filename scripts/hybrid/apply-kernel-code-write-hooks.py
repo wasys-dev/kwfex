@@ -507,7 +507,6 @@ if kwfex_mtrack.exists():
     raise SystemExit(f"unexpected pre-existing KWFEX MTrack source: {kwfex_mtrack}")
 kwfex_mtrack.write_text('''// SPDX-License-Identifier: GPL-2.0-only
 /* KWFEX's Linux-owned, fail-closed ExternalMM mapping proof. */
-#include <linux/huge_mm.h>
 #include <linux/mm.h>
 #include <linux/page-flags.h>
 #include <linux/sched/mm.h>
@@ -557,8 +556,10 @@ int kw_x64_mtrack_single_private_anon_rwx(struct kw_cpu *cpu, uint64_t va,
 \tif (pud_none(*pud) || pud_bad(*pud) || pud_leaf(*pud))
 \t\tgoto out_unlock_mm;
 \tpmd = pmd_offset(pud, va);
-\tif (pmd_none(*pmd) || pmd_bad(*pmd) || pmd_trans_huge(*pmd) ||
-\t    pmd_devmap(*pmd))
+\t/* Wasm has no PMD leaf/devmap mappings today. Reject any future
+\t * architecture leaf before taking a PTE lock.
+\t */
+\tif (pmd_none(*pmd) || pmd_bad(*pmd) || pmd_leaf(*pmd))
 \t\tgoto out_unlock_mm;
 
 \tptep = pte_offset_map_lock(mm, pmd, va, &ptl);
@@ -569,8 +570,8 @@ int kw_x64_mtrack_single_private_anon_rwx(struct kw_cpu *cpu, uint64_t va,
 \t    !pte_write(pte) || !pte_exec(pte) || pte_pfn(pte) != expected_pfn)
 \t\tgoto out_unlock_pte;
 \tpage = vm_normal_page(vma, va, pte);
-\tif (!page || !PageAnon(page) || PageKsm(page) || PageCompound(page) ||
-\t    page_mapcount(page) != 1)
+\tif (!page || !PageAnon(page) || folio_test_ksm(page_folio(page)) ||
+\t    PageCompound(page) || folio_mapcount(page_folio(page)) != 1)
 \t\tgoto out_unlock_pte;
 \tgood = 1;
 

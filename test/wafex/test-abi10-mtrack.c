@@ -71,14 +71,14 @@ static void test_abi_default_off_and_pre_store(void) {
     uint64_t token = 0ULL;
     assert(kwfex_abi10_code_write_begin(
         &cpu, asid, va + 3u, pfn, desc.mapping_gen, desc.content_gen,
-        1u, &token) == KWFEX_GUARD_RETRY_ONCE);
+        1u, 1u, &token) == KWFEX_GUARD_RETRY_ONCE);
     assert(token != 0ULL && last_pfn_start == pfn && last_pfn_end == pfn + 1u);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_WRITE_PENDING &&
            desc.content_gen > old_content_gen);
     assert(kwfex_abi10_code_write_commit(
         &cpu, token, asid, va + 3u, pfn, desc.mapping_gen,
-        1u) == KWFEX_GUARD_RETRY_ONCE);
+        1u, 1u) == KWFEX_GUARD_RETRY_ONCE);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_CODE_GUARD &&
            desc.content_gen > old_content_gen);
@@ -159,7 +159,7 @@ static void test_abi_default_off_and_pre_store(void) {
     mapping_valid = 0;
     assert(kwfex_abi10_code_write_begin(
         &cpu, asid, va + 4u, pfn, desc.mapping_gen, desc.content_gen,
-        1u, &token) == KWFEX_GUARD_REJECT);
+        1u, 1u, &token) == KWFEX_GUARD_REJECT);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
     assert(physical_invalidations >= 3u && memory_flushes > 0u);

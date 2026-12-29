@@ -37,7 +37,11 @@ Guard arming requires all of these conditions at once:
   active CPU page-table root while holding the current `mm` write lock and
   leaf PTE lock: private anonymous VMA,
   non-shared RWX flags, matching present/user/read/write/execute PTE, normal
-  non-KSM non-compound anon page, and `page_mapcount(page) == 1`.
+  non-KSM non-compound anon page, and
+  `folio_mapcount(page_folio(page)) == 1`. The pinned Linux 7.3.8 headers
+  expose the folio mapcount API; the former `page_mapcount()` call does not
+  compile against this pin. The proof rejects any `pmd_leaf()` before PTE
+  lookup; Wasm currently defines PMD leaf mappings as unsupported.
 
 `code_write_begin` rechecks the active ASID and live PTE through the backend
 mapping-validation hook, checks the descriptor generations, moves every
@@ -117,6 +121,10 @@ default table. The large table is bounded and fail-closed on exhaustion.
   `kw_x64_code_pre_write`, `kw_x64_code_mapping_changed`,
   `kw_x64_kwshm_export_change`, and
   `kw_x64_mtrack_single_private_anon_rwx`.
+- `code_write_begin` and `code_write_commit` carry the ABI-v1
+  `uint32_t access_kind` argument. KWFEX currently transports it without
+  interpreting values; C1/coordinator still needs to publish the shared
+  numeric access-kind set before using those values for policy.
 - `kwfex_abi10_mtrack_set_wafex_barrier_ready(cpu, 1)` must remain unset until
   C1 has removed guarded writes from every software-TLB/L0-MRU/coalesced path
   and synchronously invalidates all grants before acknowledging the guard.
