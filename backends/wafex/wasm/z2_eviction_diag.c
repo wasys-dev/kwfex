@@ -42,6 +42,8 @@ static uint32_t g_sync_saw_overflow_ev;
 static uint32_t g_sync_saw_unbind;
 static uint32_t g_sync_saw_as_switch;
 static uint64_t g_last_syscall_nr;
+static uint32_t g_sync_nr_count;
+static uint64_t g_sync_first_nr;
 
 static struct z2_evict_handle_entry g_handles[Z2_EVICT_HANDLE_CAP];
 static struct z2_evict_hist_entry g_hist[Z2_EVICT_HIST_CAP];
@@ -50,6 +52,7 @@ static uint64_t g_stats[Z2_EVICT_STATS_LEN];
 static uint64_t g_meta[Z2_EVICT_META_LEN];
 static uint64_t g_sync_stats[Z2_EVICT_SYNC_STATS_LEN];
 static uint64_t g_cg_nrs[Z2_EVICT_CG_NRS_LEN];
+static uint64_t g_audit_stats[Z2_EVICT_AUDIT_STATS_LEN];
 
 /* Must match kwfex_inv_kind values in mm_invalidation.h. */
 enum {
@@ -239,6 +242,7 @@ void z2_evict_diag_reset(void) {
     for (uint32_t i = 0u; i < Z2_EVICT_META_LEN; ++i) g_meta[i] = 0ULL;
     for (uint32_t i = 0u; i < Z2_EVICT_SYNC_STATS_LEN; ++i) g_sync_stats[i] = 0ULL;
     for (uint32_t i = 0u; i < Z2_EVICT_CG_NRS_LEN; ++i) g_cg_nrs[i] = 0ULL;
+    for (uint32_t i = 0u; i < Z2_EVICT_AUDIT_STATS_LEN; ++i) g_audit_stats[i] = 0ULL;
     g_scope = Z2_SCOPE_NONE;
     g_scope_depth = 0u;
     g_pending_count = 0u;
@@ -261,8 +265,10 @@ void z2_evict_diag_reset(void) {
     g_sync_saw_unbind = 0u;
     g_sync_saw_as_switch = 0u;
     g_last_syscall_nr = 0ULL;
+    g_sync_nr_count = 0u;
+    g_sync_first_nr = 0ULL;
     g_stats[Z2_ES_ENABLED] = g_enabled;
-    g_meta[Z2_EM_VERSION] = 2ULL;
+    g_meta[Z2_EM_VERSION] = 3ULL;
     g_meta[Z2_EM_HANDLE_CAP] = Z2_EVICT_HANDLE_CAP;
     g_meta[Z2_EM_HIST_CAP] = Z2_EVICT_HIST_CAP;
 }
@@ -285,7 +291,7 @@ const uint64_t *z2_evict_diag_stats(void) {
 }
 
 const uint64_t *z2_evict_diag_meta(void) {
-    g_meta[Z2_EM_VERSION] = 2ULL;
+    g_meta[Z2_EM_VERSION] = 3ULL;
     g_meta[Z2_EM_HANDLE_CAP] = Z2_EVICT_HANDLE_CAP;
     g_meta[Z2_EM_HIST_CAP] = Z2_EVICT_HIST_CAP;
     g_meta[Z2_EM_LIVE_TRACKED] = g_live_tracked;
@@ -300,9 +306,19 @@ const uint64_t *z2_evict_diag_cg_nrs(void) {
     return g_cg_nrs;
 }
 
+const uint64_t *z2_evict_diag_audit_stats(void) {
+    return g_audit_stats;
+}
+
 void z2_evict_diag_note_syscall_nr(uint64_t nr) {
     if (!g_enabled) return;
     g_last_syscall_nr = nr;
+    if (g_sync_nr_count == 0u) {
+        g_sync_first_nr = nr;
+        g_sync_nr_count = 1u;
+    } else if (nr != g_sync_first_nr) {
+        g_sync_nr_count = 2u;
+    }
 }
 
 void z2_evict_diag_on_poll_event_ex(uint32_t inv_kind, uint64_t phys_pfn) {
@@ -478,6 +494,8 @@ void z2_evict_diag_sync_begin(uint64_t last_code_gen, uint64_t last_as_id) {
     g_sync_saw_overflow_ev = 0u;
     g_sync_saw_unbind = 0u;
     g_sync_saw_as_switch = 0u;
+    g_sync_nr_count = 0u;
+    g_sync_first_nr = 0ULL;
     ++g_cg_nrs[Z2_CN_SYNC_CALLS_TOTAL];
     z2_evict_diag_scope_begin(Z2_SCOPE_SYNC_INVAL);
 }
@@ -509,6 +527,30 @@ void z2_evict_diag_sync_end_ex(uint64_t d_flush_all, uint64_t d_range_inval,
             g_sync_stats[Z2_SS_MAX_SINGLE_D_FA] = d_flush_all;
         }
         uint32_t cg_changed = (new_code_gen != g_sync_last_cg0);
+        uint32_t triggers =
+            (g_sync_poll_overflow != 0u) +
+            (g_sync_saw_flush_all != 0u) +
+            (g_sync_saw_overflow_ev != 0u) +
+            (g_sync_saw_kw_wildcard != 0u) +
+            (g_sync_saw_unbind != 0u) +
+            (g_sync_saw_as_switch != 0u) +
+            ((!g_sync_poll_overflow && !cg_changed && g_sync_poll_calls >= 16u) ? 1u : 0u);
+        uint32_t multi_trigger = (triggers >= 2u);
+        uint32_t multi_nr = (g_sync_nr_count >= 2u);
+        uint32_t mixed_inval = ((d_range_inval > 0ULL) || (d_phys_inval > 0ULL));
+        if (multi_trigger) ++g_audit_stats[Z2_AS_MIXED_MULTI_TRIGGER_WINDOWS];
+        if (multi_nr) ++g_audit_stats[Z2_AS_MIXED_MULTI_NR_WINDOWS];
+        if (multi_trigger || multi_nr || mixed_inval) {
+            ++g_audit_stats[Z2_AS_MIXED_BATCH_WINDOWS];
+            g_audit_stats[Z2_AS_MIXED_BATCH_RETIRED] += d_flush_all;
+        } else {
+            ++g_audit_stats[Z2_AS_SINGLE_CAUSE_WINDOWS];
+            g_audit_stats[Z2_AS_SINGLE_CAUSE_RETIRED] += d_flush_all;
+        }
+        if (exec_pfn_overflowed) {
+            ++g_audit_stats[Z2_AS_COVERAGE_UNKNOWN_WINDOWS];
+            g_audit_stats[Z2_AS_COVERAGE_UNKNOWN_RETIRED] += d_flush_all;
+        }
         if (g_sync_poll_overflow) {
             g_sync_stats[Z2_SS_RETIRED_POLL_OVERFLOW] += d_flush_all;
         } else if (cg_changed) {
@@ -522,9 +564,9 @@ void z2_evict_diag_sync_end_ex(uint64_t d_flush_all, uint64_t d_range_inval,
                 g_sync_stats[Z2_SS_RETIRED_CG_KWRITE_WILDCARD] += d_flush_all;
                 ++g_cg_nrs[Z2_CN_CG_BUMP_KWRITE_WILDCARD];
                 if (exec_pfn_overflowed) {
-                    g_cg_nrs[Z2_CN_DFA_KWRITE_EXEC_OVERLAP] += d_flush_all;
+                    g_cg_nrs[Z2_CN_DFA_KWRITE_COVERAGE_UNKNOWN] += d_flush_all;
                 } else {
-                    g_cg_nrs[Z2_CN_DFA_KWRITE_NONCODE_OR_UNK] += d_flush_all;
+                    g_cg_nrs[Z2_CN_DFA_KWRITE_TABLE_INTACT_OR_UNK] += d_flush_all;
                 }
             } else {
                 g_sync_stats[Z2_SS_RETIRED_CG_OTHER] += d_flush_all;

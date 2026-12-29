@@ -45,6 +45,12 @@ grep -qF Z2_W596_SOURCE_FIX_PASS "$out/test_z2_w596_source_fix.txt"
   -o "$out/bin/test_z2_w597_multi_batch_and_optin"
 "$out/bin/test_z2_w597_multi_batch_and_optin" | tee "$out/test_z2_w597_multi_batch_and_optin.txt"
 grep -qF Z2_W597_MULTI_BATCH_OPTIN_PASS "$out/test_z2_w597_multi_batch_and_optin.txt"
+"${compiler[@]}" -std=gnu11 -O2 -I"$src" -Iinclude -DWAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE=1 -DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1 \
+  -ffunction-sections -fdata-sections -c test/wafex/test_z2_w598_mixed_batch_and_safety.c -o "$obj/test_z2_w598_mixed_batch_and_safety.o"
+"${CC:-cc}" -Wl,--gc-sections "$obj/test_z2_w598_mixed_batch_and_safety.o" "$obj/invalidation_rebind.o" "$obj/glue.o" "$obj/z2_eviction_diag.o" \
+  -o "$out/bin/test_z2_w598_mixed_batch_and_safety"
+"$out/bin/test_z2_w598_mixed_batch_and_safety" | tee "$out/test_z2_w598_mixed_batch_and_safety.txt"
+grep -qF Z2_W598_MIXED_SAFETY_PASS "$out/test_z2_w598_mixed_batch_and_safety.txt"
 node test/wafex/test_slot_host_freelist_100k_stress.mjs | tee "$out/slot-host.txt"
 grep -qF SLOT_HOST_FREELIST_100K_PASS "$out/slot-host.txt"
 

@@ -24,6 +24,7 @@
 #define Z2_EVICT_META_LEN 8u
 #define Z2_EVICT_SYNC_STATS_LEN 24u
 #define Z2_EVICT_CG_NRS_LEN 16u
+#define Z2_EVICT_AUDIT_STATS_LEN 8u
 
 /* Primary mutually exclusive absence reasons reported at each install_block. */
 enum z2_evict_absence {
@@ -150,7 +151,8 @@ enum z2_evict_sync_stat_idx {
 
 /* Fixed uint64_t[16] layout returned by kwfex_abi10_evict_diag_cg_nrs().
  * Attributes SyncInvalidation flush_all_evictions counts to the last syscall NR
- * and kwrite exec-overlap state.
+ * (exact on single-cause windows, heuristic on mixed batches) and records
+ * exec_pfn_overflowed (coverage_unknown, NOT proven code overlap).
  */
 enum z2_evict_cg_nr_idx {
     Z2_CN_DFA_IOCTL_16 = 0u,
@@ -161,14 +163,32 @@ enum z2_evict_cg_nr_idx {
     Z2_CN_DFA_SYSINFO_99 = 5u,
     Z2_CN_DFA_NANOSLEEP_35 = 6u,
     Z2_CN_DFA_OTHER = 7u,
-    Z2_CN_DFA_KWRITE_EXEC_OVERLAP = 8u,
-    Z2_CN_DFA_KWRITE_NONCODE_OR_UNK = 9u,
+    Z2_CN_DFA_KWRITE_COVERAGE_UNKNOWN = 8u,
+    Z2_CN_DFA_KWRITE_TABLE_INTACT_OR_UNK = 9u,
     Z2_CN_POLL_OVERFLOW_MAX_BATCH = 10u,
     Z2_CN_POLL_CALLS_IN_SYNC_MAX = 11u,
     Z2_CN_CG_BUMP_KWRITE_WILDCARD = 12u,
     Z2_CN_CG_BUMP_FLUSH_ALL = 13u,
     Z2_CN_CG_BUMP_OVERFLOW = 14u,
     Z2_CN_SYNC_CALLS_TOTAL = 15u,
+};
+
+/* Fixed uint64_t[8] layout returned by kwfex_abi10_evict_diag_audit_stats().
+ * Explicitly separates single-cause exact SyncInvalidation windows from mixed
+ * batches and tracks coverage_unknown (exec_pfn_overflowed != 0) explicitly.
+ * Invariants:
+ *   SINGLE_CAUSE_WINDOWS + MIXED_BATCH_WINDOWS == Z2_SS_SYNC_CALLS_WITH_D_FA
+ *   SINGLE_CAUSE_RETIRED + MIXED_BATCH_RETIRED == Z2_SS_TOTAL_RETIRED_FLUSH_ALL
+ */
+enum z2_evict_audit_stat_idx {
+    Z2_AS_SINGLE_CAUSE_WINDOWS = 0u,
+    Z2_AS_SINGLE_CAUSE_RETIRED = 1u,
+    Z2_AS_MIXED_BATCH_WINDOWS = 2u,
+    Z2_AS_MIXED_BATCH_RETIRED = 3u,
+    Z2_AS_MIXED_MULTI_TRIGGER_WINDOWS = 4u,
+    Z2_AS_MIXED_MULTI_NR_WINDOWS = 5u,
+    Z2_AS_COVERAGE_UNKNOWN_WINDOWS = 6u,
+    Z2_AS_COVERAGE_UNKNOWN_RETIRED = 7u,
 };
 
 uint32_t z2_evict_diag_is_enabled(void);
@@ -178,6 +198,7 @@ const uint64_t *z2_evict_diag_stats(void);
 const uint64_t *z2_evict_diag_meta(void);
 const uint64_t *z2_evict_diag_sync_stats(void);
 const uint64_t *z2_evict_diag_cg_nrs(void);
+const uint64_t *z2_evict_diag_audit_stats(void);
 
 void z2_evict_diag_on_poll_event(uint32_t inv_kind);
 void z2_evict_diag_on_poll_event_ex(uint32_t inv_kind, uint64_t phys_pfn);

@@ -115,8 +115,8 @@ static void test_sync_attribution(void) {
     assert(cn[Z2_CN_DFA_VFORK_58] == 8000ULL);
     assert(cn[Z2_CN_DFA_EXIT_60_231] == 5000ULL);
     assert(cn[Z2_CN_DFA_EXECVE_59] == 200ULL);
-    assert(cn[Z2_CN_DFA_KWRITE_EXEC_OVERLAP] == 8000ULL);
-    assert(cn[Z2_CN_DFA_KWRITE_NONCODE_OR_UNK] == 12000ULL);
+    assert(cn[Z2_CN_DFA_KWRITE_COVERAGE_UNKNOWN] == 8000ULL);
+    assert(cn[Z2_CN_DFA_KWRITE_TABLE_INTACT_OR_UNK] == 12000ULL);
     assert(cn[Z2_CN_POLL_CALLS_IN_SYNC_MAX] == 16ULL);
     assert(z2_evict_diag_set_enabled(0u) == 0u);
 }

@@ -224,6 +224,10 @@ const compilerInitMs = Math.round(performance.now() - compilerInitStarted);
 
 let memory = null, kernelRef = null, serial = '';
 const trace = [];
+let z2DiagArmed = false;
+const z2OptinMask = process.env.Z2_OPTIN_MASK !== undefined && process.env.Z2_OPTIN_MASK !== ''
+  ? Number(process.env.Z2_OPTIN_MASK) : null;
+const z2EvictDiagEnabled = process.env.Z2_EVICT_DIAG === '1';
 let compileRequests = 0, compiledBlocks = 0, compiledBlocksChecked = 0;
 let totalDecodedInsns = 0, maxDecodedInsns = 0;
 let multiBbCompiledBlocks = 0, totalInternalBBs = 0, maxInternalBBs = 0;
@@ -267,6 +271,16 @@ Kernel.prototype.imports = function () {
     multiblock_enabled: () => dispatcherMode,
     take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,
     compile_snapshot: (pc, ptr, length, countPtr, output, capacity, maxInstructions) => {
+      if (!z2DiagArmed && kernelRef?.exports) {
+        z2DiagArmed = true;
+        if (z2OptinMask !== null && typeof kernelRef.exports.kwfex_abi10_z2_optin_set === 'function') {
+          const got = Number(kernelRef.exports.kwfex_abi10_z2_optin_set(z2OptinMask));
+          assert.equal(got, z2OptinMask & 7, `Z2 optin mask mismatch: got=${got} want=${z2OptinMask & 7}`);
+        }
+        if (z2EvictDiagEnabled && typeof kernelRef.exports.kwfex_abi10_evict_diag_set_enabled === 'function') {
+          assert.equal(Number(kernelRef.exports.kwfex_abi10_evict_diag_set_enabled(1)), 1);
+        }
+      }
       const guestBytes = Buffer.from(new Uint8Array(memory.buffer, Number(ptr), Number(length)));
       const requestedLimit = Math.min(configuredMaxInstructions, Number(maxInstructions));
       assert(requestedLimit > 0, `dispatcher supplied invalid maxInstructions=${maxInstructions}`);
@@ -506,6 +520,24 @@ const flushDiag = kernelRef.exports.kwfex_abi10_flush_diag
       new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_flush_diag()), 28),
       Number).map((v, i) => [flushDiagNames[i], v]))
   : null;
+const readZ2U64 = (name, len) => typeof kernelRef.exports?.[name] === 'function'
+  ? Array.from(new BigUint64Array(memory.buffer, Number(kernelRef.exports[name]()), len), Number)
+  : null;
+const z2EvictDiag = (z2EvictDiagEnabled || z2OptinMask !== null) ? {
+  optinMask: typeof kernelRef.exports?.kwfex_abi10_z2_optin_get === 'function'
+    ? Number(kernelRef.exports.kwfex_abi10_z2_optin_get()) : null,
+  stats: readZ2U64('kwfex_abi10_evict_diag_stats', 32),
+  meta: readZ2U64('kwfex_abi10_evict_diag_meta', 8),
+  syncStats: readZ2U64('kwfex_abi10_evict_diag_sync_stats', 24),
+  cgNrs: readZ2U64('kwfex_abi10_evict_diag_cg_nrs', 16),
+  auditStats: readZ2U64('kwfex_abi10_evict_diag_audit_stats', 8),
+} : null;
+if (z2EvictDiag?.syncStats && z2EvictDiag?.auditStats) {
+  const ss = z2EvictDiag.syncStats, as = z2EvictDiag.auditStats;
+  assert.equal(as[0] + as[2], ss[12], 'Z2 audit window invariant violated');
+  assert.equal(as[1] + as[3], ss[0], 'Z2 audit retired invariant violated');
+  console.log(`Z2_W598_LINUX_ROW mask=0x${(z2EvictDiag.optinMask ?? 0).toString(16)} meta_v=${z2EvictDiag.meta?.[0] ?? -1} total_fa=${ss[0]} range=${ss[8]} phys=${ss[9]} kw_wild_ev=${ss[14]} kw_rebind8_ev=${ss[16]} single_w=${as[0]} single_r=${as[1]} mixed_w=${as[2]} mixed_r=${as[3]} cov_unk_w=${as[6]} cov_unk_r=${as[7]} poll_ovf=${flushDiag?.mode0_poll_overflows ?? -1} slots_bal=${slots[1] === slots[2] && slots[0] === 0 ? 1 : 0}`);
+}
 const phaseStats = {};
 if (PHASE_STATS === '1') {
   let previous = Array(9).fill(0);
@@ -646,6 +678,7 @@ const report = {
   compiledBlockSamples: trace,
   guestStdout: actual,
   phaseStats,
+  z2EvictDiag,
   serialTail: normalized.slice(-1600),
 };
 writeFileSync(`${OUT}/track-b-run.json`, JSON.stringify(report, null, 2));

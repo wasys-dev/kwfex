@@ -604,6 +604,11 @@ uintptr_t kwfex_abi10_evict_diag_cg_nrs(void) {
     return (uintptr_t)z2_evict_diag_cg_nrs();
 }
 
+__attribute__((export_name("kwfex_abi10_evict_diag_audit_stats")))
+uintptr_t kwfex_abi10_evict_diag_audit_stats(void) {
+    return (uintptr_t)z2_evict_diag_audit_stats();
+}
+
 // Z2 W596: Strictly sound opt-in source-fix bitmask (default 0 = OFF).
 __attribute__((export_name("kwfex_abi10_z2_optin_set")))
 uint32_t kwfex_abi10_z2_optin_set(uint32_t mask) {
