@@ -178,9 +178,12 @@ bytes preserved.
 The ABI10 internal enum uses `KWFEX_ABI10_GUARD_*`. The public bridge includes
 the pinned C1 header and translates to `WafexMTrackGuardResult` with an
 explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. The
-hybrid build compiles the bridge and verifies its three definitions; the
-existing CPU adapter contract remains exactly twelve `kw_x64_*` entries, and
-Linux hook capability bits remain behind the build's verified-hook macro.
+CPU adapter holds inert null-frame calls as strong references so archive
+linking cannot discard these weakly consumed callbacks. Those calls reject
+before touching tracker state and do not set barrier-ready. The hybrid build
+verifies all three definitions in the final link map; the existing CPU adapter
+contract remains exactly twelve `kw_x64_*` entries, and Linux hook capability
+bits remain behind the build's verified-hook macro.
 
 ## Verification
 

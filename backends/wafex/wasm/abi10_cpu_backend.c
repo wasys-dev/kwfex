@@ -7,6 +7,7 @@
 
 #include <ExternalCodeCacheFreestanding.h>
 #include <SnapshotDispatch.h>
+#include <wafex/WafexExternalMMMTrack.h>
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
 #include <WafexCirSidecar.h>
 #endif
@@ -341,8 +342,23 @@ static int release_all_slots(void) {
     return kwfex_slot_release_all() == SLOT_OK ? 0 : -1;
 }
 
+// Wafex keeps these callbacks weak so older integrations can start safely.
+// Keep strong KWFEX references in the real adapter archive. The null-frame
+// probes are inert (the bridge rejects before touching tracker state), and
+// they do not attest or enable the runtime barrier.
+static void mtrack_bridge_link_anchor(void) {
+    struct WafexMTrackPageDescV1 desc = {0};
+    uint64_t token = 0ULL;
+    (void)kwfex_code_describe_page_v1(0, 0ULL, &desc);
+    (void)kwfex_code_write_begin(0, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
+                                 0u, 0u, &token);
+    (void)kwfex_code_write_commit(0, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
+                                  0u, 0u);
+}
+
 static void initialize_backend(void) {
     if (initialized) return;
+    mtrack_bridge_link_anchor();
     mode0_enabled = kwfex_mode0_enabled() == 1u;
     uint32_t requested_mode = kwfex_multiblock_enabled();
     // Older host harnesses passed a boolean multiblock flag. Preserve that
