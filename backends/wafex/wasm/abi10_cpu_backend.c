@@ -2110,10 +2110,18 @@ __attribute__((export_name("kwfex_abi10_cir_can_attempt")))
 uint32_t kwfex_abi10_cir_can_attempt(uint64_t pc) {
     // During compilation only inspect CPU-private state. Physical mappings
     // and instruction bytes are checked by the dispatcher after closing.
-    return active_call && !active_call->force_one_instruction && persistent_ready &&
-           cir_sidecar.enabled && cir_sidecar.compile_window_open && cir_sidecar.jit_busy &&
-           !(cir_previous_staged && cir_previous_pc == pc) &&
-           !WafexCirSidecarShouldBypassCold(&cir_sidecar, pc);
+    if (!(active_call && !active_call->force_one_instruction && persistent_ready &&
+          cir_sidecar.enabled && cir_sidecar.compile_window_open && cir_sidecar.jit_busy &&
+          !(cir_previous_staged && cir_previous_pc == pc)))
+        return 0u;
+    if (WafexCirSidecarShouldBypassCold(&cir_sidecar, pc)) {
+        if (cir_sidecar.anti_churn_enabled && cir_sidecar.last_live_asid != 0ULL &&
+            wafex_cir_churn_is_evicted(&cir_sidecar, cir_sidecar.last_live_asid, pc)) {
+            ++cir_sidecar.stats.anti_churn_bypasses;
+        }
+        return 0u;
+    }
+    return 1u;
 }
 
 __attribute__((export_name("kwfex_abi10_cir_set_enabled")))

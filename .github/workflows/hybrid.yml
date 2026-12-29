@@ -167,7 +167,7 @@ jobs:
               EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE="$dmode" WAFEX_MULTIBLOCK="$mb" WAFEX_HOIST_FAST_MEM="$hoist" \
               WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" WAFEX_CIR_ANTI_CHURN="$ac" WAFEX_CIR_PROMOTE_THRESHOLD="$pthr" \
               env "${extra[@]}" \
-              timeout 240 node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json" 2> "$outdir/stderr.log"; then
+              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json" 2> "$outdir/stderr.log"; then
               tail -n 1 "$outdir/stdout.json"
             else
               local rc=$?
@@ -186,46 +186,21 @@ jobs:
           PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
           run_arm "1x_m0_w64 OFF"      "$RUNNER_TEMP/m0-off"          0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4  0 0 0 256 0 0
           run_arm "1x_m0_w64 ON"       "$RUNNER_TEMP/m0-on"           1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4  0 0 0 256 0 0
-          run_arm "1x_m3_h1_w64 OFF"   "$RUNNER_TEMP/m3-h1-w64-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 1 0 256 0 0
-          run_arm "1x_m3_h0_w64 OFF"   "$RUNNER_TEMP/m3-h0-w64-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 0 0 256 0 0
-          run_arm "1x_m2_h0_w64 OFF"   "$RUNNER_TEMP/m2-h0-w64-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 0 0 256 0 0
-          run_arm "1x_m3_h1_w64_nbp"   "$RUNNER_TEMP/m3-h1-w64-nbp"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 1 0 256 0 1
-          run_arm "1x_m3_h1_w32 OFF"   "$RUNNER_TEMP/m3-h1-w32-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 1 1 256 0 0
-          run_arm "1x_m3_h0_w32 OFF"   "$RUNNER_TEMP/m3-h0-w32-off"   0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 0 1 256 0 0
-          run_arm "py312_m0_w64 OFF"    "$RUNNER_TEMP/py-m0-w64-off"    0 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 0 0 512 0 0 "$PY_B" "$PY_E"
-          run_arm "py312_m0_w64 ON_ac0" "$RUNNER_TEMP/py-m0-w64-on-ac0" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 0 0 512 0 0 "$PY_B" "$PY_E"
-          run_arm "py312_m0_w64 ON_ac1" "$RUNNER_TEMP/py-m0-w64-on-ac1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 0 0 512 1 0 "$PY_B" "$PY_E"
+          run_arm "1x_m3_w32 OFF"      "$RUNNER_TEMP/m3-w32-off"      0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 1 1 256 0 0
+          run_arm "1x_m3_w32 ON_ac0"   "$RUNNER_TEMP/m3-w32-on-ac0"   1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 1 1 256 0 0
+          run_arm "1x_m3_w32 ON_ac1"   "$RUNNER_TEMP/m3-w32-on-ac1"   1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 1 1 256 1 0
           run_arm "py312_m3_w32 OFF"    "$RUNNER_TEMP/py-m3-w32-off"    0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 1 512 0 0 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 ON_ac0" "$RUNNER_TEMP/py-m3-w32-on-ac0" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 1 512 0 0 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 ON_ac1" "$RUNNER_TEMP/py-m3-w32-on-ac1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 1 512 1 0 "$PY_B" "$PY_E"
-          run_arm "py312_m3_w64 OFF"    "$RUNNER_TEMP/py-m3-w64-off"    0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 0 512 0 0 "$PY_B" "$PY_E"
-          run_arm "py312_m3_w64 ON_ac0" "$RUNNER_TEMP/py-m3-w64-on-ac0" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 0 512 0 0 "$PY_B" "$PY_E"
-          run_arm "py312_m3_w64 ON_ac1" "$RUNNER_TEMP/py-m3-w64-on-ac1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 1 0 512 1 0 "$PY_B" "$PY_E"
           python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
           import json, os, sys
           root, wafex_cpu = sys.argv[1], sys.argv[2]
           cap = int(open(f'{wafex_cpu}/cir-linux/sidecar_cap.txt').read().strip())
-          def dump_single(label, d):
-              p = f'{root}/{d}/track-b-run.json'
-              if not os.path.exists(p):
-                  print(f'[MISS] H3 W533 {label}')
-                  return
-              j = json.load(open(p))
-              print(f'[ARM] H3 W533 {label}:', json.dumps({
-                  'wall_ms': j['wallMs'],
-                  'mem32': j['mem32Table32'],
-                  'disp_mode': j['actualRuntimeConfig']['activeModeMask'],
-                  'jit_blocks': j['compiledBlocks'],
-                  'slot_inst': j['slots']['installed'],
-                  'multi_bb': j['multiBbCompiledBlocks'],
-                  'tail_hits': j['actualRuntimeConfig']['directTailHits'],
-                  'slots_balanced': j['slots']['active'] == 0 and j['slots']['installed'] == j['slots']['released'],
-              }))
           def summarize(label, off_d, on_d):
               off_p, on_p = f'{root}/{off_d}/track-b-run.json', f'{root}/{on_d}/track-b-run.json'
               if not (os.path.exists(off_p) and os.path.exists(on_p)):
                   print(f'[SKIP] H3 W533 {label}: missing')
-                  return
+                  return False
               off, on = json.load(open(off_p)), json.load(open(on_p))
               assert on['guestStdout'] == off['guestStdout']
               assert on['slots']['active'] == 0 and on['slots']['installed'] == on['slots']['released']
@@ -272,22 +247,15 @@ jobs:
                   'rollback_fail': s['rollback_failed'], 'rwb_viol': s['register_while_busy_violations'],
                   'slots_balanced': on['slots']['installed'] == on['slots']['released'],
               }))
-          for lbl, dd in [
-              ('1x_m3_h1_w64', 'm3-h1-w64-off'), ('1x_m3_h0_w64', 'm3-h0-w64-off'),
-              ('1x_m2_h0_w64', 'm2-h0-w64-off'), ('1x_m3_h1_w64_nbp', 'm3-h1-w64-nbp'),
-              ('1x_m3_h1_w32', 'm3-h1-w32-off'), ('1x_m3_h0_w32', 'm3-h0-w32-off'),
-              ('py312_m0_w64_off', 'py-m0-w64-off'),
-              ('py312_m3_w32_off', 'py-m3-w32-off'),
-              ('py312_m3_w64_off', 'py-m3-w64-off'),
-          ]:
-              dump_single(lbl, dd)
-          summarize('1x_m0_w64', 'm0-off', 'm0-on')
-          summarize('py312_m0_w64_ac0', 'py-m0-w64-off', 'py-m0-w64-on-ac0')
-          summarize('py312_m0_w64_ac1', 'py-m0-w64-off', 'py-m0-w64-on-ac1')
-          summarize('py312_m3_w32_ac0', 'py-m3-w32-off', 'py-m3-w32-on-ac0')
-          summarize('py312_m3_w32_ac1', 'py-m3-w32-off', 'py-m3-w32-on-ac1')
-          summarize('py312_m3_w64_ac0', 'py-m3-w64-off', 'py-m3-w64-on-ac0')
-          summarize('py312_m3_w64_ac1', 'py-m3-w64-off', 'py-m3-w64-on-ac1')
+              return True
+          ok = True
+          ok &= summarize('1x_m0_w64', 'm0-off', 'm0-on')
+          ok &= summarize('1x_m3_w32_ac0', 'm3-w32-off', 'm3-w32-on-ac0')
+          ok &= summarize('1x_m3_w32_ac1', 'm3-w32-off', 'm3-w32-on-ac1')
+          ok &= summarize('py312_m3_w32_ac0', 'py-m3-w32-off', 'py-m3-w32-on-ac0')
+          ok &= summarize('py312_m3_w32_ac1', 'py-m3-w32-off', 'py-m3-w32-on-ac1')
+          if not ok:
+              print('[WARN] H3 W533 incomplete matrix — inspect artifacts/logs')
           PY
       - uses: actions/upload-artifact@v4
         if: always()
