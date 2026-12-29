@@ -603,6 +603,16 @@ void kwfex_abi10_phase_checkpoint(void) {
     phase_first_eviction_owner = 0u;
 }
 
+__attribute__((export_name("kwfex_abi10_rebind_wildcard_set")))
+uint32_t kwfex_abi10_rebind_wildcard_set(uint32_t enabled) {
+    return kwfex_mm_set_rebind_wildcard_enabled(enabled);
+}
+
+__attribute__((export_name("kwfex_abi10_rebind_wildcard_get")))
+uint32_t kwfex_abi10_rebind_wildcard_get(void) {
+    return kwfex_mm_get_rebind_wildcard_enabled();
+}
+
 // The real kernel reaches this through kw_host_reset. The Node harness also
 // calls it after a clean Power down so persistent cache-owned modules are
 // retired before host/table accounting is checked.

@@ -224,6 +224,9 @@ const compilerInitMs = Math.round(performance.now() - compilerInitStarted);
 
 let memory = null, kernelRef = null, serial = '';
 const trace = [];
+let z2RebindArmed = false;
+const z2RebindWildcard = process.env.Z2_REBIND_WILDCARD !== undefined && process.env.Z2_REBIND_WILDCARD !== ''
+  ? Number(process.env.Z2_REBIND_WILDCARD) : null;
 let compileRequests = 0, compiledBlocks = 0, compiledBlocksChecked = 0;
 let totalDecodedInsns = 0, maxDecodedInsns = 0;
 let multiBbCompiledBlocks = 0, totalInternalBBs = 0, maxInternalBBs = 0;
@@ -266,7 +269,15 @@ Kernel.prototype.imports = function () {
     mode0_enabled: () => Number(WAFEX_MODE0_CACHE),
     multiblock_enabled: () => dispatcherMode,
     take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,
+    get_requested_branch_page: () => 0n,
+    compile_snapshot_2page: () => 0,
     compile_snapshot: (pc, ptr, length, countPtr, output, capacity, maxInstructions) => {
+      if (!z2RebindArmed && z2RebindWildcard !== null &&
+          typeof kernelRef?.exports?.kwfex_abi10_rebind_wildcard_set === 'function') {
+        z2RebindArmed = true;
+        const got = Number(kernelRef.exports.kwfex_abi10_rebind_wildcard_set(z2RebindWildcard));
+        assert.equal(got, z2RebindWildcard ? 1 : 0, `rebind_wildcard mismatch: got=${got}`);
+      }
       const guestBytes = Buffer.from(new Uint8Array(memory.buffer, Number(ptr), Number(length)));
       const requestedLimit = Math.min(configuredMaxInstructions, Number(maxInstructions));
       assert(requestedLimit > 0, `dispatcher supplied invalid maxInstructions=${maxInstructions}`);
@@ -646,9 +657,14 @@ const report = {
   compiledBlockSamples: trace,
   guestStdout: actual,
   phaseStats,
+  rebindWildcard: typeof kernelRef.exports?.kwfex_abi10_rebind_wildcard_get === 'function'
+    ? Number(kernelRef.exports.kwfex_abi10_rebind_wildcard_get()) : null,
   serialTail: normalized.slice(-1600),
 };
 writeFileSync(`${OUT}/track-b-run.json`, JSON.stringify(report, null, 2));
 writeFileSync(`${OUT}/track-b-serial.log`, normalized);
 console.log(JSON.stringify(report, null, 2));
+if (z2RebindWildcard !== null) {
+  console.log(`Z2_REBIND_LINUX_ROW mode=${report.rebindWildcard} flush_all_ev=${flushDiag?.flush_all_evictions ?? -1} range_ev=${flushDiag?.range_inval_evictions ?? -1} phys_ev=${flushDiag?.phys_inval_evictions ?? -1} poll_ovf=${flushDiag?.mode0_poll_overflows ?? -1} kwrite=${flushDiag?.count_kernel_write ?? -1} rebind_hits=${backend[31] ?? 0} tail_hits=${backend[26] ?? 0} slots_bal=${slots[1] === slots[2] && slots[0] === 0 ? 1 : 0}`);
+}
 console.log('TRACK_B_REAL_LINUX_ELF_PASS');
