@@ -87,7 +87,7 @@ static void test_0x4_unknown_writes_fail_closed(void) {
         else if (c == 3) { sc.arg1 = 0x900000ULL; sc.arg2 = 16ULL; } /* unmapped */
         else { sc.arg1 = 0x400000ULL; sc.arg2 = 16ULL; } /* exec PFN */
         uint64_t cg0 = g_t.coarse_code_gen;
-        (void)kwfex_mm_on_syscall_return_x86(&g_t, &sc, 16, sc.return_rip,
+        (void)kwfex_mm_on_syscall_return_x86(&g_t, &sc, (c == 2) ? (int64_t)(300ULL * 4096ULL) : 16, sc.return_rip,
                                              sc.saved_rsp, fn, maps);
         assert_hard_5u(&g_t, cg0);
     }
