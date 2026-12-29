@@ -102,6 +102,8 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
       kw_host_jit_free: (slot) =>
         (freeFn !== null ? freeFn : (build(), freeFn))(slot),
     },
+    // No host is allocated for a VM that never requested an installation.
+    assertShutdown: () => host?.assertShutdown(),
     getHost: build,
     collect: () => build().collected,
   };
