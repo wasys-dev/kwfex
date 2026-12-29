@@ -139,7 +139,7 @@ async function runArm(guardOn) {
     await waitFor(() => /^\/ # /m.test(serial), 120000);
     const bootMs = +(performance.now() - start).toFixed(3);
     const ex = instance.exports;
-    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 16);
+    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 17);
     const watch = ex.kwfex_abi10_mtrack_watch_pc_v1;
     assert.equal(typeof watch, 'function');
     if (guardOn) {
@@ -149,6 +149,7 @@ async function runArm(guardOn) {
         'opt-in revalidation failed after startup enabled before first dispatch');
     }
     const ready = diag();
+    assert.equal(ready[0], 2, 'MTrack diagnostics schema mismatch');
     assert.equal(ready[1], guardOn ? 1 : 0,
       `MTrack guard state did not match ${tag} arm after boot`);
     if (guardOn) assert.equal(ready[15], 0x0f,
@@ -164,14 +165,30 @@ async function runArm(guardOn) {
     const hot = diag();
     assert.equal(hot[1], guardOn ? 1 : 0,
       `${tag} MTrack changed state during the read-only hot loop`);
-    assert(hot[10] > 0 && hot[11] > 0 && hot[14] > 0,
+    assert(hot[16] > 0 && hot[10] > 0 && hot[11] > 0 && hot[14] > 0,
       `${tag} hot-loop per-PC counters empty: pc=0x${hot[9].toString(16)} ` +
-      `dispatch=${hot[10]} compile=${hot[11]} outputs=${hot[12]} ` +
+      `snapshot_dispatch=${hot[16]} compile_dispatch=${hot[10]} ` +
+      `compile=${hot[11]} outputs=${hot[12]} ` +
       `install_callbacks=${hot[13]} install_deliveries=${hot[14]}`);
     if (guardOn) assert(hot[3] > 0,
       'guard-on hot RWX page was not promoted before the first self-modifying write');
     else assert.equal(hot[3], 0, 'default-off hot loop promoted a code page');
     const guestDone = waitFor(() => marker.exec(serial.slice(outputStart)), 45000);
+    vm.write('g\n');
+    await waitFor(() =>
+      serial.slice(outputStart).includes('MTRACK_GUEST_STAGE scalar_stored'), 45000);
+    const afterScalarStore = diag();
+    if (guardOn) {
+      assert(afterScalarStore[4] > hot[4] && afterScalarStore[5] > hot[5],
+        `same-page SMC store at 0x400123 missed begin/commit: ` +
+        `hot_begin=${hot[4]} hot_commit=${hot[5]} ` +
+        `post_begin=${afterScalarStore[4]} post_commit=${afterScalarStore[5]} ` +
+        `promotions=${afterScalarStore[3]} retries=${afterScalarStore[7]} ` +
+        `revoked=${afterScalarStore[8]}`);
+    }
+    vm.write('s\n');
+    await waitFor(() =>
+      serial.slice(outputStart).includes('MTRACK_GUEST_STAGE read_uaccess_start'), 45000);
     vm.write('x\n');
     const match = await guestDone;
     assert.equal(Number(match[1]), 0, `${tag} RWX/MM guest probe exited nonzero`);
@@ -192,7 +209,7 @@ async function runArm(guardOn) {
 
     const after = diag();
     assert.equal(after[1], guardOn ? 1 : 0);
-    assert(after[10] > 0 && after[11] > 0 && after[14] > 0,
+    assert(after[16] > 0 && after[10] > 0 && after[11] > 0 && after[14] > 0,
       `${tag} exact-PC dispatch/compile/install proof counters were empty`);
     if (guardOn) {
       assert(after[3] > 0, 'no actual private RWX page promotion was recorded');
@@ -208,10 +225,18 @@ async function runArm(guardOn) {
       mtrack_write_begin_calls:after[4], mtrack_write_commit_calls:after[5],
       mtrack_write_rejects:after[6], mtrack_write_retries:after[7],
       mtrack_grants_revoked:after[8], watched_pc:after[9],
-      hot_loop:{mtrack_pages_promoted:hot[3], dispatch_entries:hot[10],
+      after_scalar_store:{mtrack_pages_promoted:afterScalarStore[3],
+        mtrack_write_begin_calls:afterScalarStore[4],
+        mtrack_write_commit_calls:afterScalarStore[5],
+        mtrack_write_rejects:afterScalarStore[6],
+        mtrack_write_retries:afterScalarStore[7],
+        mtrack_grants_revoked:afterScalarStore[8]},
+      hot_loop:{mtrack_pages_promoted:hot[3], dispatch_entries:hot[16],
+        compile_dispatch_entries:hot[10],
         compile_requests:hot[11], compile_outputs:hot[12],
         install_callbacks:hot[13], install_deliveries:hot[14]},
-      per_pc:{dispatch_entries:after[10], compile_requests:after[11],
+      per_pc:{dispatch_entries:after[16], compile_dispatch_entries:after[10],
+        compile_requests:after[11],
         compile_outputs:after[12], install_callbacks:after[13],
         install_deliveries:after[14]},
       readiness_capability_mask:after[15], guest_output:guestOutput, boot_ms:bootMs,
@@ -251,10 +276,19 @@ async function runArm(guardOn) {
 
 const guardOff = await runArm(false);
 const guardOn = await runArm(true);
-assert(guardOff.hot_loop.install_deliveries > 0);
-assert(guardOn.hot_loop.install_deliveries <= 6 &&
-  guardOn.hot_loop.install_deliveries < guardOff.hot_loop.install_deliveries,
-  `guard-on hot RWX deliveries did not collapse: off=${guardOff.hot_loop.install_deliveries} on=${guardOn.hot_loop.install_deliveries}`);
+assert(guardOff.hot_loop.dispatch_entries > 0 &&
+  guardOn.hot_loop.dispatch_entries > 0,
+  'actual watched-PC SnapshotDispatch entries were not observed in both arms');
+for (const metric of ['compile_dispatch_entries', 'compile_requests',
+                      'compile_outputs', 'install_callbacks',
+                      'install_deliveries']) {
+  assert(guardOff.hot_loop[metric] > 0,
+    `guard-off watched-PC ${metric} counter was empty`);
+  assert(guardOn.hot_loop[metric] <= 6 &&
+    guardOn.hot_loop[metric] < guardOff.hot_loop[metric],
+    `guard-on hot RWX ${metric} did not collapse: ` +
+    `off=${guardOff.hot_loop[metric]} on=${guardOn.hot_loop[metric]}`);
+}
 console.log(JSON.stringify({stage:'mtrack_guard_on_linux_complete',
   c1WafexSha:'6356d1a5c7dea6417b4a3aad2f473adda43eda3a',
   kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
@@ -263,6 +297,15 @@ console.log(JSON.stringify({stage:'mtrack_guard_on_linux_complete',
   startupAttestationBit:'0x80000000 in wafex.multiblock_enabled (C2 strips it before mode validation)',
   executorEnableExport:'kwfex_abi10_mtrack_enable_opt_in_v1(1), called by KWFEX before first x86 dispatch and revalidated by the runner',
   guardOff, guardOn,
+  hot_loop_snapshot_dispatch_entries:{
+    off:guardOff.hot_loop.dispatch_entries,
+    on:guardOn.hot_loop.dispatch_entries,
+  },
+  hot_loop_compile_dispatch_reduction:
+    guardOff.hot_loop.compile_dispatch_entries -
+    guardOn.hot_loop.compile_dispatch_entries,
+  hot_loop_compile_request_reduction:
+    guardOff.hot_loop.compile_requests - guardOn.hot_loop.compile_requests,
   hot_loop_delivery_reduction:guardOff.hot_loop.install_deliveries -
     guardOn.hot_loop.install_deliveries,
   exit:0, closed:true, poweredDown:true}));

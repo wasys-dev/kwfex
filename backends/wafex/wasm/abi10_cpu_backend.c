@@ -156,16 +156,17 @@ static uint64_t backend_stats[32];
 static uint64_t pfn_rebind_hits;
 static uint64_t dispatch_config_stats[2];
 static uint64_t adapter_diagnostics[10];
-// Opt-in MTrack proof counters. The watched-PC fields count per-PC translation
-// dispatches entering KWFEX's compile callback, actual C1 compiler imports,
-// and cache-install callbacks/deliveries; all remain zero until selected.
+// Opt-in MTrack proof counters. The watched-PC fields distinguish actual
+// SnapshotDispatch per-PC entries from compile-callback entries, C1 compiler
+// imports, and cache-install callbacks/deliveries; all remain zero until selected.
 static uint64_t mtrack_watch_pc;
-static uint64_t mtrack_pc_dispatch_entries;
+static uint64_t mtrack_pc_compile_dispatch_entries;
 static uint64_t mtrack_pc_compile_requests;
 static uint64_t mtrack_pc_compile_outputs;
 static uint64_t mtrack_pc_install_callbacks;
 static uint64_t mtrack_pc_install_deliveries;
-static uint64_t mtrack_diag_stats[16];
+static uint64_t mtrack_pc_snapshot_dispatch_entries;
+static uint64_t mtrack_diag_stats[17];
 static uint64_t phase_stats[9];
 static uint64_t exit_reason_stats[10];
 static uint64_t flush_diag_stats[32];
@@ -244,6 +245,27 @@ static uint64_t tail_miss_reasons[WafexTailMissReasonCount];
 _Static_assert(WafexTailMissReasonCount == 4u,
                "tail_miss_reasons ABI expects 4 buckets");
 #endif
+#ifdef WAFEX_SNAPSHOT_DISPATCH_MTRACK_V1_SIZE
+static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
+                                       unsigned maximum_instruction_bytes) {
+    (void)opaque;
+    (void)maximum_instruction_bytes;
+    if (mtrack_watch_pc != 0ULL && pc == mtrack_watch_pc)
+        ++mtrack_pc_snapshot_dispatch_entries;
+    // This observer measures the common per-PC dispatch entry before fetch
+    // and cache lookup. It deliberately leaves the existing MTrack policy
+    // unchanged; the guest-memory pre-store barrier remains the writer gate.
+    return WAFEX_MTRACK_DISPATCH_DISABLED;
+}
+
+static int mode0_mtrack_dispatch_validate(void *opaque, uint64_t pc,
+                                          uint32_t phase) {
+    (void)opaque;
+    (void)pc;
+    (void)phase;
+    return WAFEX_MTRACK_DISPATCH_DISABLED;
+}
+#endif
 #ifdef WAFEX_SNAPSHOT_DISPATCH_REBIND_COUNTER_SIZE
 #if defined(WAFEX_SNAPSHOT_DISPATCH_INLINE_TAIL_EPOCH_SIZE) || \
     defined(WAFEX_SNAPSHOT_DISPATCH_AVX_HIGH_SIZE) || \
@@ -256,6 +278,10 @@ static const struct WafexSnapshotDispatchHooks snapshot_hooks = {
     .hooks_size = sizeof(snapshot_hooks),
     .lookup_block_with_snapshot = mode0_lookup_block_with_snapshot,
     .pfn_rebind_hits = &pfn_rebind_hits,
+#ifdef WAFEX_SNAPSHOT_DISPATCH_MTRACK_V1_SIZE
+    .mtrack_begin = mode0_mtrack_dispatch_begin,
+    .mtrack_validate = mode0_mtrack_dispatch_validate,
+#endif
 #ifdef WAFEX_SNAPSHOT_DISPATCH_TAIL_CACHE_SIZE
     .tail_cache = &tail_cache,
 #endif
@@ -447,20 +473,22 @@ __attribute__((export_name("kwfex_abi10_mtrack_watch_pc_v1")))
 uint32_t kwfex_abi10_mtrack_watch_pc_v1(uint64_t pc) {
     if (active_call || pc == 0ULL) return 0u;
     mtrack_watch_pc = pc;
-    mtrack_pc_dispatch_entries = 0ULL;
+    mtrack_pc_compile_dispatch_entries = 0ULL;
     mtrack_pc_compile_requests = 0ULL;
     mtrack_pc_compile_outputs = 0ULL;
     mtrack_pc_install_callbacks = 0ULL;
     mtrack_pc_install_deliveries = 0ULL;
+    mtrack_pc_snapshot_dispatch_entries = 0ULL;
     return 1u;
 }
 
-// kwfex_abi10_mtrack_diag_v1 returns 16 uint64_t values in this fixed order:
+// kwfex_abi10_mtrack_diag_v1 returns 17 uint64_t values (schema 2):
 // schema, mtrack_guard_enabled, cpu_count, mtrack_pages_promoted,
 // mtrack_write_begin_calls, mtrack_write_commit_calls, mtrack_write_rejects,
 // mtrack_write_retries, mtrack_grants_revoked, watched_pc,
-// per-PC dispatch_entries, compile_requests, compile_outputs,
-// install_callbacks, install_deliveries, readiness_capability_mask.
+// per-PC compile_dispatch_entries, compile_requests, compile_outputs,
+// install_callbacks, install_deliveries, readiness_capability_mask,
+// snapshot_dispatch_entries.
 __attribute__((export_name("kwfex_abi10_mtrack_diag_v1")))
 uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     uint64_t cpu_count = 0ULL;
@@ -486,7 +514,7 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
         revoked += tracker->mtrack_grants_revoked;
         gate_mask &= kwfex_abi10_mtrack_wafex_capabilities(cpu_states[i].cpu);
     }
-    mtrack_diag_stats[0] = 1u; // schema
+    mtrack_diag_stats[0] = 2u; // schema
     mtrack_diag_stats[1] = mtrack_executor_enabled_verified && cpu_count != 0ULL &&
                            enabled_count == cpu_count ? 1u : 0u;
     mtrack_diag_stats[2] = cpu_count;
@@ -497,12 +525,13 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     mtrack_diag_stats[7] = retries;
     mtrack_diag_stats[8] = revoked;
     mtrack_diag_stats[9] = mtrack_watch_pc;
-    mtrack_diag_stats[10] = mtrack_pc_dispatch_entries;
+    mtrack_diag_stats[10] = mtrack_pc_compile_dispatch_entries;
     mtrack_diag_stats[11] = mtrack_pc_compile_requests;
     mtrack_diag_stats[12] = mtrack_pc_compile_outputs;
     mtrack_diag_stats[13] = mtrack_pc_install_callbacks;
     mtrack_diag_stats[14] = mtrack_pc_install_deliveries;
     mtrack_diag_stats[15] = gate_mask;
+    mtrack_diag_stats[16] = mtrack_pc_snapshot_dispatch_entries;
     return (uintptr_t)mtrack_diag_stats;
 }
 
@@ -1085,7 +1114,7 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
                                   unsigned wasm_capacity, unsigned limit) {
     (void)user_data;
     if (mtrack_watch_pc != 0ULL && pc == mtrack_watch_pc)
-        ++mtrack_pc_dispatch_entries;
+        ++mtrack_pc_compile_dispatch_entries;
     if (!active_call || !out_decoded) return 0;
     struct abi10_call *call = active_call;
     if (bytes && length) {

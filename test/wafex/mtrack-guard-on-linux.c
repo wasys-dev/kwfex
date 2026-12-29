@@ -48,6 +48,14 @@ __attribute__((noreturn)) static void fail(const char *text, usize length,
 
 #define FAIL(message, code) fail((message), sizeof(message) - 1u, (code))
 
+static void wait_for_host(char expected) {
+    u8 token[2] = {0u, 0u};
+    if (linux_call3(0, 0, (isize)token, (isize)sizeof(token)) !=
+            (isize)sizeof(token) ||
+        token[0] != (u8)expected || token[1] != (u8)'\n')
+        FAIL("MTRACK_GUEST_FAIL host_handshake\n", 35);
+}
+
 typedef int (*guest_fn)(void);
 
 static void put_return_code(volatile u8 *page, u8 value) {
@@ -109,10 +117,12 @@ __attribute__((noreturn)) void _start(void) {
         FAIL("MTRACK_GUEST_FAIL hot\n", 11);
     static const char hot_ready[] = "MTRACK_GUEST_HOT_READY\n";
     output(hot_ready, sizeof(hot_ready) - 1u);
+    wait_for_host('g');
 
     hot_bytes[1] = 43u; // the exact guest write address is 0x400123
     static const char scalar_stored[] = "MTRACK_GUEST_STAGE scalar_stored\n";
     output(scalar_stored, sizeof(scalar_stored) - 1u);
+    wait_for_host('s');
     const int scalar_result = hot();
     static const char scalar_executed[] = "MTRACK_GUEST_STAGE scalar_executed\n";
     output(scalar_executed, sizeof(scalar_executed) - 1u);
