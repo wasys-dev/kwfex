@@ -1288,6 +1288,12 @@ static int mode0_poll_invalidation_slow(
                 ++mode0_poll_by_kind[source->kind];
                 retire_events |= 1ULL << source->kind;
             }
+            // Distinguish precise physical reports from wildcard writes in
+            // the same dispatch. Bits 0..8 contain the kind union.
+            if (source->kind == KWFEX_INV_KERNEL_WRITE && source->phys_pfn)
+                retire_events |= 1ULL << 9;
+            if (tracker->data_cache_flush_pending) retire_events |= 1ULL << 10;
+            if (wafex_cache.force_single_step) retire_events |= 1ULL << 11;
             if (source->kind == KWFEX_INV_KERNEL_WRITE && source->phys_pfn == 0u) {
                 // Preserve the union of *producer* labels that reached this drain.
                 // Multiple bits do not identify a unique causing syscall.

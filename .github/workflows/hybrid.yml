@@ -34,6 +34,13 @@ jobs:
           ref: 81da182fb05da2259df2f1fc886f75b24cbddd40
           persist-credentials: false
           path: upstream
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wafex
+          ref: 8f64c6771febc91c8d0d10ac0a81c4d77dec9426
+          persist-credentials: false
+          path: paired-cache
+          sparse-checkout: Source/Interface/Core/Runtime
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'

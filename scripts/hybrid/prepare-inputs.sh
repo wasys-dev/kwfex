@@ -27,6 +27,19 @@ cp "$TOOLCHAIN/trial/cir-compiler.wasm" "$WAFEX_CPU/compiler.wasm"
 echo "0e081a44e6d630b5405e643c172d54c64a96c699dbceb064023ff53e9647df66  $WAFEX_CPU/compiler.wasm" | sha256sum -c -
 cp "$WAFEX_CPU/cir-linux/snapshot-compiler.mjs" "$WAFEX_CPU/snapshot-compiler.mjs"
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
+# Use the same compiler and ABI. Replace only the freestanding cache
+# implementation, rebuilt with the original snapshot flags.
+cache_rev=8f64c6771febc91c8d0d10ac0a81c4d77dec9426
+test "$(git -C paired-cache rev-parse HEAD)" = "$cache_rev"
+cache=paired-cache/Source/Interface/Core/Runtime
+cmp "$cache/ExternalCodeCacheFreestanding.h" "$WAFEX_CPU/ExternalCodeCacheFreestanding.h"
+clang-22 --target=wasm64-unknown-unknown -O2 -mbulk-memory -ffreestanding \
+  -DWAFEX_EXTERNAL_FREESTANDING=1 -DWAFEX_EXT_CACHE_CAPACITY=65536 \
+  -DWAFEX_EXT_CACHE_L1_CAPACITY=8192 -DWAFEX_EXT_CACHE_L1_WAYS=2 \
+  -DWAFEX_EXT_CACHE_CHAIN_CAP=64 -Wall -Wextra -Werror -I"$WAFEX_CPU" \
+  -c "$cache/ExternalCodeCacheFreestanding.c" -o "$WAFEX_CPU/codecache.o"
+echo "PAIRED_CACHE_SOURCE $cache_rev"
+sha256sum "$WAFEX_CPU/codecache.o"
 # These parameters are pinned by the referenced build's staging script and
 # SnapshotDispatch.h. Keep the original artifact intact in snapshot.zip.
 (
@@ -39,8 +52,10 @@ cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
   jq --arg compiler "$(sha256sum compiler.wasm | cut -d' ' -f1)" \
      --arg adapter "$(sha256sum codecache_adapter.o | cut -d' ' -f1)" \
      --arg dispatch "$(sha256sum dispatch.o | cut -d' ' -f1)" \
+     --arg cache_rev "$cache_rev" --arg cache_sha "$(sha256sum codecache.o | cut -d' ' -f1)" \
      --arg cold "$(sha256sum cir-linux/cold.o | cut -d' ' -f1)" \
      '. + {chain_cap:64, cache_cap:65536, cache_l1_cap:8192, tail_cache_size:1024,
+           cache_source:$cache_rev,codecache_o_sha256:$cache_sha,
            compiler_wasm_sha256:$compiler,codecache_adapter_o_sha256:$adapter,
            dispatch_o_sha256:$dispatch,cold_o_sha256:$cold}' \
     MANIFEST.json > expanded.json
