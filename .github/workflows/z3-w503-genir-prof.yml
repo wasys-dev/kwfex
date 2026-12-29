@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           MODE="prof"
-          ART_A="18180691192"
+          ART_A="18179364618"
           ART_B=""
           BASE="$RUNNER_TEMP/z3-w503"
           mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/wa"
