@@ -42,6 +42,7 @@ int main(void) {
     struct kwfex_abi10_cursor cur = { 0ULL, t->active_as_id };
     kwfex_abi10_flush_tlb_all(&cpu);
     assert(t->code_gen == 1ULL);
+    assert(t->mtrack_ring_lost && t->mtrack_fail_closed);
     assert(t->coarse_code_gen == 1ULL);
     struct kwfex_abi10_event ev[8];
     uint32_t cnt = 0; int ovf = 0; uint64_t as = 0, cg = 0;

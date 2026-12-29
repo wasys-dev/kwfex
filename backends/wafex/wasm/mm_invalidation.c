@@ -859,10 +859,10 @@ void kwfex_mm_mtrack_mapping_changed_all(struct kwfex_mm_tracker *t) {
     }
 }
 
-void kwfex_mm_mtrack_mark_all_transient(struct kwfex_mm_tracker *t,
-                                        uint32_t lost_notification) {
-    if (!t) return;
-    const int newly_lost = lost_notification && !t->mtrack_ring_lost;
+// A caller already emitting OVERFLOW or FLUSH_ALL must revoke guards
+// without recursively publishing a second event or consuming its sequence.
+static void kwfex_mtrack_revoke_all(struct kwfex_mm_tracker *t,
+                                     uint32_t lost_notification) {
     if (lost_notification) {
         t->mtrack_ring_lost = 1u;
         t->mtrack_fail_closed = 1u;
@@ -878,6 +878,13 @@ void kwfex_mm_mtrack_mark_all_transient(struct kwfex_mm_tracker *t,
         e->write_len = 0u;
         ++t->mtrack_transient_count;
     }
+}
+
+void kwfex_mm_mtrack_mark_all_transient(struct kwfex_mm_tracker *t,
+                                        uint32_t lost_notification) {
+    if (!t) return;
+    const int newly_lost = lost_notification && !t->mtrack_ring_lost;
+    kwfex_mtrack_revoke_all(t, lost_notification);
     if (newly_lost)
         kwfex_mm_on_flush_tlb_all_reason(t, KWFEX_INV_REASON_UNKNOWN_FULL);
 }
@@ -1065,7 +1072,7 @@ static void kwfex_emit(struct kwfex_mm_tracker *t, enum kwfex_inv_kind kind,
     uint64_t seq = ++t->code_gen;
     // C2 W162: never emit seq==0 on 64-bit wrap (would alias fresh cursor last_seq==0).
     if (__builtin_expect(seq == 0ULL, 0)) {
-        kwfex_mm_mtrack_mark_all_transient(t, 1u);
+        kwfex_mtrack_revoke_all(t, 1u);
         seq = ++t->code_gen;
         kind = KWFEX_INV_OVERFLOW;
         t->coarse_code_gen = seq;
@@ -1397,7 +1404,7 @@ void kwfex_mm_on_flush_tlb_range(struct kwfex_mm_tracker *t,
     uint64_t aligned_start = start & KWFEX_MM_PAGE_MASK;
     uint64_t aligned_end = (end + (KWFEX_MM_PAGE_SIZE - 1ULL)) & KWFEX_MM_PAGE_MASK;
     if (end <= start || aligned_end <= aligned_start) {
-        kwfex_mm_mtrack_mark_all_transient(t, 1u);
+        kwfex_mtrack_revoke_all(t, 1u);
         kwfex_mm_mtrack_mapping_changed_all(t);
         kwfex_mm_on_flush_tlb_all_reason(t, KWFEX_INV_REASON_RANGE_UPGRADE);
         return;
