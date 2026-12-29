@@ -127,3 +127,36 @@ jobs:
           if failed:
               raise SystemExit(f"Unexpected job results: {sorted(failed)}")
           PY
+
+  abi10-frame-interface:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 81da182fb05da2259df2f1fc886f75b24cbddd40
+          path: kernel
+          sparse-checkout: include
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wafex
+          ref: db970148e4a1271366dc771b11e4cf6cf186fa4d
+          path: engine
+          sparse-checkout: Source/Interface/Core
+          persist-credentials: false
+      - name: Check the linked CPU adapter against the exact external header set
+        run: |
+          clang --target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdlib -mbulk-memory \
+            -Wall -Wextra -Werror -Wno-override-module -fsyntax-only \
+            -Ikernel/include -Iengine/Source -Iengine/Source/Interface/Core/{Runtime,Dispatcher} \
+            -Iinclude -Ibackends/wafex/wasm -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 \
+            -DWAFEX_CIR_SIDECAR_CAP=32768u -DWAFEX_EXT_CACHE_CHAIN_CAP=64u \
+            -DWAFEX_EXT_CACHE_CAP=65536u -DWAFEX_EXT_CACHE_L1_CAP=8192u \
+            -DWAFEX_RESOLVED_TAIL_CACHE_SIZE=1024u -DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1 \
+            -DKWFEX_EXT_CACHE_HAS_C1W88_TELEMETRY=1 -DKWFEX_EXT_CACHE_HAS_DEFER_COMPILE_HASH=1 \
+            -DWAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE=1 backends/wafex/wasm/abi10_cpu_backend.c
