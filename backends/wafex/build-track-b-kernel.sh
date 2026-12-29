@@ -279,7 +279,15 @@ common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdli
   -I"$here/../../include" -I"$here/wasm")
 if [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]; then
   [[ $WAFEX_PACKAGE == wafex-ci-external ]]
-  common+=(-DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1
+  cir_sidecar_cap=256
+  if [[ -f "$WAFEX_CPU/cir-linux/sidecar_cap.txt" ]]; then
+    cir_sidecar_cap=$(tr -d '[:space:]' < "$WAFEX_CPU/cir-linux/sidecar_cap.txt")
+  fi
+  [[ $cir_sidecar_cap =~ ^(256|512|1024|2048|4096)$ ]] || {
+    echo "invalid cir-linux sidecar_cap.txt: $cir_sidecar_cap" >&2; exit 2;
+  }
+  echo "CAPABILITY_DETECTED WAFEX_CIR_SIDECAR_CAP=$cir_sidecar_cap"
+  common+=(-DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 "-DWAFEX_CIR_SIDECAR_CAP=${cir_sidecar_cap}u"
     -I"$WAFEX_CPU/cir-linux/Dispatcher" -I"$WAFEX_CPU/cir-linux/Runtime")
   members+=("$WAFEX_CPU/cir-linux/cold.o")
   stack_audit_objects+=("$WAFEX_CPU/cir-linux/cold.o")
@@ -466,6 +474,11 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_abi10_phase_checkpoint
   --export-if-defined=kwfex_abi10_mm_event_counts
   --export-if-defined=kwfex_abi10_inv_reason_counts
+  --export-if-defined=kwfex_abi10_cir_can_attempt
+  --export-if-defined=kwfex_abi10_cir_set_enabled
+  --export-if-defined=kwfex_abi10_cir_stage_draft
+  --export-if-defined=kwfex_abi10_cir_should_bypass_cold
+  --export-if-defined=kwfex_abi10_cir_exec_stats
   --export-if-defined=kwfex_abi10_cir_preexec_auth_reject_stats
   --export-if-defined=kwfex_abi10_cir_rebind_set_enabled
   --export-if-defined=kwfex_abi10_cir_rebind_stats

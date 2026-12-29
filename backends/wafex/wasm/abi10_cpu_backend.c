@@ -711,6 +711,76 @@ static int cir_read_user(void *opaque, uint64_t va, uint8_t width, uint64_t *out
     *out = value;
     return 0;
 }
+
+// H3 W528: safe authorized cold writes reusing the exact Linux PTE + ExternalMM
+// exec-PFN / Order-B tracker rules. RO, COW, unmapped, dirty-clear, and any
+// executable/SMC/aliased PFN fail closed with zero side effects so SnapshotDispatch
+// retries in JIT Wasm with exact RIP/flags and full MM invalidation.
+static int cir_check_writable_range(struct abi10_call *call, uint64_t va, uint8_t width) {
+    if (!call || cir_sidecar.jit_busy || cir_sidecar.compile_window_open ||
+        (width != 1 && width != 2 && width != 4 && width != 8))
+        return -1;
+    if (va > UINT64_MAX - (uint64_t)(width - 1u))
+        return -1;
+    struct kw_cpu *cpu = call->cpu;
+    uint64_t cur = va;
+    uint64_t rem = width;
+    const unsigned req = PTE_VALID | PTE_USER | PTE_READ | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY;
+    while (rem > 0ULL) {
+        uint64_t pte = leaf_pte(cpu, cur);
+        if ((pte & req) != req)
+            return -1;
+        uint64_t pa = pte_pa(pte);
+        if (cpu->phys_base > UINT64_MAX - pa)
+            return -1;
+        if (kwfex_mm_is_exec_pfn(call->tracker, pa >> 12))
+            return -1;
+        uint64_t off = cur & ABI10_PAGE_MASK;
+        uint64_t chunk = (ABI10_PAGE_SIZE - off < rem) ? (ABI10_PAGE_SIZE - off) : rem;
+        cur += chunk;
+        rem -= chunk;
+    }
+    return 0;
+}
+
+static int cir_probe_write_user(void *opaque, uint64_t va, uint8_t width) {
+    (void)opaque;
+    return cir_check_writable_range(active_call, va, width);
+}
+
+static int cir_write_user(void *opaque, uint64_t va, uint8_t width, uint64_t val) {
+    (void)opaque;
+    struct abi10_call *call = active_call;
+    if (cir_check_writable_range(call, va, width) != 0)
+        return -1;
+    struct kw_cpu *cpu = call->cpu;
+    uint64_t cur = va;
+    uint64_t rem = width;
+    unsigned shift = 0u;
+    while (rem > 0ULL) {
+        uint64_t pte = leaf_pte(cpu, cur);
+        uint64_t off = cur & ABI10_PAGE_MASK;
+        uint64_t chunk = (ABI10_PAGE_SIZE - off < rem) ? (ABI10_PAGE_SIZE - off) : rem;
+        uint64_t pa = pte_pa(pte);
+        uint64_t pfn = pa >> 12;
+        uint64_t va_page = cur & ~ABI10_PAGE_MASK;
+        volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)(cpu->phys_base + pa + off);
+        for (uint64_t i = 0; i < chunk; ++i)
+            dst[i] = (uint8_t)(val >> (shift + (unsigned)(i * 8u)));
+        if (kwfex_mm_record_write(call->tracker, va_page, pfn)) {
+            if (!kwfex_mm_consume_data_cache_flush(call->tracker))
+                kwfex_mm_on_data_cache_flush(call->tracker);
+            if (call->state->frame)
+                WafexFlushExternalMemoryCache(call->state->frame);
+            else
+                WafexFlushExternalMemoryTlb();
+        }
+        cur += chunk;
+        rem -= chunk;
+        shift += (unsigned)(chunk * 8u);
+    }
+    return 0;
+}
 #endif
 
 static struct WafexPage resolve_page(void *opaque, uint64_t va,
@@ -816,9 +886,13 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
     (void)user_data;
     if (!active_call || !out_decoded) return 0;
     struct abi10_call *call = active_call;
-    call->rejected_length = length < sizeof(call->rejected)
-        ? length : sizeof(call->rejected);
-    __builtin_memcpy(call->rejected, bytes, call->rejected_length);
+    if (bytes && length) {
+        call->rejected_length = length < sizeof(call->rejected)
+            ? length : sizeof(call->rejected);
+        __builtin_memcpy(call->rejected, bytes, call->rejected_length);
+    } else {
+        call->rejected_length = 0u;
+    }
     // The dispatcher has already selected the per-call cap (up to 32 or 64).
     // Preserve its narrower one-instruction limit for writable-code and
     // invalidation bypasses instead of widening it back to the global cap.
@@ -1208,9 +1282,13 @@ static int mode0_compile_snapshot_2page(
     (void)opaque;
     if (!active_call || !out_decoded) return 0;
     struct abi10_call *call = active_call;
-    call->rejected_length = page1_length < sizeof(call->rejected)
-        ? page1_length : sizeof(call->rejected);
-    __builtin_memcpy(call->rejected, page1_bytes, call->rejected_length);
+    if (page1_bytes && page1_length) {
+        call->rejected_length = page1_length < sizeof(call->rejected)
+            ? page1_length : sizeof(call->rejected);
+        __builtin_memcpy(call->rejected, page1_bytes, call->rejected_length);
+    } else {
+        call->rejected_length = 0u;
+    }
     unsigned bounded_limit = call->force_one_instruction ? 1u : limit;
     if (call->remaining_budget && *call->remaining_budget < bounded_limit)
         bounded_limit = (unsigned)*call->remaining_budget;
@@ -1417,6 +1495,8 @@ static int initialize_mode0_cache(void) {
         cir_auth.sync_and_get_epoch = abi10_cir_sync_and_get_epoch;
         cir_auth.authorize_exec_block = abi10_cir_authorize_exec_block;
         cir_auth.mem_ops.read = cir_read_user;
+        cir_auth.mem_ops.probe_write = cir_probe_write_user;
+        cir_auth.mem_ops.write = cir_write_user;
         cir_auth.get_coarse_code_gen = abi10_cir_get_coarse_code_gen;
         cir_auth.strict_rebind_allowed = abi10_cir_strict_rebind_allowed;
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
@@ -1480,8 +1560,12 @@ static enum WafexInstallStatus install_snapshot(
     struct WafexInstallation *out) {
     if (!active_call || !out || active_call->handle) __builtin_trap();
     struct abi10_call *call = active_call;
-    call->rejected_length = length < sizeof(call->rejected) ? length : sizeof(call->rejected);
-    __builtin_memcpy(call->rejected, bytes, call->rejected_length);
+    if (bytes && length) {
+        call->rejected_length = length < sizeof(call->rejected) ? length : sizeof(call->rejected);
+        __builtin_memcpy(call->rejected, bytes, call->rejected_length);
+    } else {
+        call->rejected_length = 0u;
+    }
     unsigned instruction_count = 0;
     unsigned compile_limit = call->force_one_instruction ? 1u
         : multiblock_enabled ? 64u : limit;
