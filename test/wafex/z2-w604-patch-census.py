@@ -15,10 +15,13 @@ const z2Timing = {
   blockInstMs: 0, blockInstCount: 0,
   totalBytes: 0, secBytes: {}, secCounts: {},
   funcTotal: 0, funcMultiBlocks: 0, funcHist: {},
+  func0Bytes: 0, helperBytes: 0, helperCountTotal: 0,
+  globalTotal: 0, globalMutTotal: 0,
   typeTotal: 0, importTotal: 0, importFreq: {}, importBytesByKind: {},
   exportTotal: 0,
   localTotal: 0, localMax: 0, localDeclBytes: 0, codeBodyBytes: 0, localTypes: {},
   blockSizes: [], bytesPerInsn: [], insnCounts: [], bbCounts: [],
+  func0Sizes: [], helperSizes: [],
   topBlocks: [],
   sampleEvery: 60, sampleCount: 0,
   firstKeys: null,
@@ -51,7 +54,7 @@ function z2AnalyzeBlock(b, decoded, bb, pc, idx) {
   z2Timing.bbCounts.push(bb);
   if (decoded > 0) z2Timing.bytesPerInsn.push(b.length / decoded);
   let pos = 8;
-  let fc = 0, locSum = 0, codeBody = 0, locDecl = 0;
+  let fc = 0, locSum = 0, codeBody = 0, locDecl = 0, f0b = 0, hb = 0;
   const bSec = {};
   while (pos < b.length) {
     const id = b[pos++];
@@ -87,6 +90,9 @@ function z2AnalyzeBlock(b, decoded, bb, pc, idx) {
       z2Timing.funcTotal += cnt;
       if (cnt > 1) z2Timing.funcMultiBlocks++;
       z2Timing.funcHist[cnt] = (z2Timing.funcHist[cnt] || 0) + 1;
+    } else if (id === 6) {
+      let cnt; [cnt, pos] = z2Uleb(b, pos);
+      z2Timing.globalTotal += cnt;
     } else if (id === 7) {
       let cnt; [cnt, pos] = z2Uleb(b, pos);
       z2Timing.exportTotal += cnt;
@@ -107,8 +113,18 @@ function z2AnalyzeBlock(b, decoded, bb, pc, idx) {
         const dLen = p2 - declStart;
         locDecl += dLen;
         codeBody += (fend - p2);
+        if (i === 0) {
+          f0b += fsz;
+        } else {
+          hb += fsz;
+          z2Timing.helperCountTotal++;
+        }
         p2 = fend;
       }
+      z2Timing.func0Bytes += f0b;
+      z2Timing.helperBytes += hb;
+      z2Timing.func0Sizes.push(f0b);
+      z2Timing.helperSizes.push(hb);
       z2Timing.localDeclBytes += locDecl;
       z2Timing.codeBodyBytes += codeBody;
       z2Timing.localTotal += locSum;
@@ -122,10 +138,10 @@ function z2AnalyzeBlock(b, decoded, bb, pc, idx) {
       writeFileSync(`${sd}/s_${idx}_d${decoded}_b${bb}_sz${b.length}.wasm`, b);
       z2Timing.sampleCount++;
     }
-    if (z2Timing.topBlocks.length < 10 || b.length > z2Timing.topBlocks[z2Timing.topBlocks.length - 1].size) {
-      z2Timing.topBlocks.push({ idx, pc: pc.toString(16), size: b.length, decoded, bb, fc, locSum, sec: bSec, buf: Buffer.from(b) });
+    if (z2Timing.topBlocks.length < 5 || b.length > z2Timing.topBlocks[z2Timing.topBlocks.length - 1].size) {
+      z2Timing.topBlocks.push({ idx, pc: pc.toString(16), size: b.length, f0b, hb, decoded, bb, fc, locSum, sec: bSec, buf: Buffer.from(b) });
       z2Timing.topBlocks.sort((x, y) => y.size - x.size);
-      if (z2Timing.topBlocks.length > 10) z2Timing.topBlocks.pop();
+      if (z2Timing.topBlocks.length > 5) z2Timing.topBlocks.pop();
     }
   }
 }
@@ -220,7 +236,7 @@ const z2Pct = (arr, q) => {
   const s = [...arr].sort((a, b) => a - b);
   return s[Math.min(s.length - 1, Math.floor(s.length * q))];
 };
-const z2TopImports = Object.entries(z2Timing.importFreq).sort((a, b) => b[1] - a[1]).slice(0, 35);
+const z2TopImports = Object.entries(z2Timing.importFreq).sort((a, b) => b[1] - a[1]).slice(0, 25);
 const z2Census = {
   workload: WORKLOAD,
   wallMs: createKernelToVmExitedMs,
@@ -228,54 +244,45 @@ const z2Census = {
   compiledBlocks,
   compileRequests,
   multiBbCompiledBlocks,
-  firstKeys: z2Timing.firstKeys,
   timing: {
     compileMs: +z2Timing.compileMs.toFixed(2),
-    compileCount: z2Timing.compileCount,
     compileP50: +z2Pct(z2Timing.compileTimes, 0.5).toFixed(4),
     compileP90: +z2Pct(z2Timing.compileTimes, 0.9).toFixed(4),
     compileP99: +z2Pct(z2Timing.compileTimes, 0.99).toFixed(4),
-    compileMax: +z2Pct(z2Timing.compileTimes, 1.0).toFixed(4),
-    modSyncMs: +z2Timing.modSyncMs.toFixed(2),
-    modSyncCount: z2Timing.modSyncCount,
-    modSyncBytes: z2Timing.modSyncBytes,
-    modSyncMaxBytes: z2Timing.modSyncMaxBytes,
     blockModSyncMs: +z2Timing.blockModSyncMs.toFixed(2),
     blockModSyncCount: z2Timing.blockModSyncCount,
     blockModSyncBytes: z2Timing.blockModSyncBytes,
-    modAsyncMs: +z2Timing.modAsyncMs.toFixed(2),
-    modAsyncCount: z2Timing.modAsyncCount,
-    modAsyncBytes: z2Timing.modAsyncBytes,
-    instMs: +z2Timing.instMs.toFixed(2),
-    instCount: z2Timing.instCount,
-    blockInstMs: +z2Timing.blockInstMs.toFixed(2),
-    blockInstCount: z2Timing.blockInstCount,
   },
   sizes: {
     totalBytes: z2Timing.totalBytes,
     meanBytes: +(z2Timing.totalBytes / Math.max(1, compiledBlocks)).toFixed(1),
-    minBytes: z2Pct(z2Timing.blockSizes, 0),
     p50Bytes: z2Pct(z2Timing.blockSizes, 0.5),
     p90Bytes: z2Pct(z2Timing.blockSizes, 0.9),
     p99Bytes: z2Pct(z2Timing.blockSizes, 0.99),
     maxBytes: z2Pct(z2Timing.blockSizes, 1.0),
+    func0BytesTotal: z2Timing.func0Bytes,
+    func0BytesMean: +(z2Timing.func0Bytes / Math.max(1, compiledBlocks)).toFixed(1),
+    func0P50: z2Pct(z2Timing.func0Sizes, 0.5),
+    func0P90: z2Pct(z2Timing.func0Sizes, 0.9),
+    helperBytesTotal: z2Timing.helperBytes,
+    helperBytesMean: +(z2Timing.helperBytes / Math.max(1, compiledBlocks)).toFixed(1),
+    helperP50: z2Pct(z2Timing.helperSizes, 0.5),
+    helperP90: z2Pct(z2Timing.helperSizes, 0.9),
+    helperCountTotal: z2Timing.helperCountTotal,
+    helperPctOfTotal: +(100 * z2Timing.helperBytes / Math.max(1, z2Timing.totalBytes)).toFixed(1),
+    func0PctOfTotal: +(100 * z2Timing.func0Bytes / Math.max(1, z2Timing.totalBytes)).toFixed(1),
+    globalTotal: z2Timing.globalTotal,
+    globalMean: +(z2Timing.globalTotal / Math.max(1, compiledBlocks)).toFixed(1),
     p50Bpi: +z2Pct(z2Timing.bytesPerInsn, 0.5).toFixed(1),
     p90Bpi: +z2Pct(z2Timing.bytesPerInsn, 0.9).toFixed(1),
     meanInsns: +(z2Timing.insnCounts.reduce((a,b)=>a+b,0) / Math.max(1, compiledBlocks)).toFixed(2),
     meanBBs: +(z2Timing.bbCounts.reduce((a,b)=>a+b,0) / Math.max(1, compiledBlocks)).toFixed(2),
     secBytes: z2Timing.secBytes,
-    secCounts: z2Timing.secCounts,
     funcTotal: z2Timing.funcTotal,
-    helperFuncs: z2Timing.funcTotal - compiledBlocks,
     funcMultiBlocks: z2Timing.funcMultiBlocks,
     funcHist: z2Timing.funcHist,
-    typeTotal: z2Timing.typeTotal,
-    importTotal: z2Timing.importTotal,
-    importBytesByKind: z2Timing.importBytesByKind,
-    exportTotal: z2Timing.exportTotal,
     localTotal: z2Timing.localTotal,
     localMean: +(z2Timing.localTotal / Math.max(1, compiledBlocks)).toFixed(1),
-    localMax: z2Timing.localMax,
     localDeclBytes: z2Timing.localDeclBytes,
     codeBodyBytes: z2Timing.codeBodyBytes,
     localTypes: z2Timing.localTypes,
