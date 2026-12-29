@@ -168,6 +168,11 @@ __attribute__((export_name("kwfex_abi10_retire_trace")))
 uintptr_t kwfex_abi10_retire_trace(void) {
     return (uintptr_t)&retire_trace;
 }
+// Cumulative producer counters, independent of the retire trace ring.
+__attribute__((export_name("kwfex_abi10_kwrite_origin")))
+uint64_t kwfex_abi10_kwrite_origin(uint32_t index) {
+    return kwfex_mm_kwrite_origin_count(index);
+}
 static uint64_t mode0_poll_calls;
 static uint64_t mode0_poll_overflows;
 static uint64_t mode0_poll_max_batch;
@@ -1056,8 +1061,14 @@ static int mode0_poll_invalidation_slow(
                 ++mode0_poll_by_kind[source->kind];
                 retire_events |= 1ULL << source->kind;
             }
-            if (source->kind == KWFEX_INV_KERNEL_WRITE && source->phys_pfn == 0u)
+            if (source->kind == KWFEX_INV_KERNEL_WRITE && source->phys_pfn == 0u) {
+                // Preserve the union of *producer* labels that reached this drain.
+                // Multiple bits do not identify a unique causing syscall.
+                const uint32_t idx = source->seq & KWFEX_INV_RING_MASK;
                 retire_events |= 1ULL << 16;
+                if (tracker->ring[idx].seq == source->seq)
+                    retire_events |= (uint64_t)tracker->write_origins[idx] << 17;
+            }
         }
         total += count;
         if (batch_overflowed) overflowed = 1;

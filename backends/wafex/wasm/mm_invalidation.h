@@ -46,6 +46,24 @@ extern "C" {
 #define KWFEX_TOP_NR_DIAG_CAP         8u
 #define KWFEX_SIGFRAME_CHECK_BYTES    16384ULL
 
+// Cumulative producer counts for actually emitted wildcard KERNEL_WRITE events.
+// Syscall buckets are exclusive; overload/unsafe are additional, overlapping
+// diagnostic flags. DIRECT means a producer outside the syscall write paths.
+enum kwfex_kwrite_origin {
+    KWFEX_KWRITE_SC_16 = 0,
+    KWFEX_KWRITE_SC_58,
+    KWFEX_KWRITE_SC_99,
+    KWFEX_KWRITE_SC_OTHER,
+    KWFEX_KWRITE_SC_UNKNOWN,
+    KWFEX_KWRITE_OVERLOAD,
+    KWFEX_KWRITE_UNSAFE,
+    KWFEX_KWRITE_DIRECT,
+    KWFEX_KWRITE_ORIGIN_COUNT,
+};
+#define KWFEX_KWRITE_BIT(x) (1u << (unsigned)(x))
+// Process-lifetime, single-vCPU diagnostic counts; not per-retirement counts.
+uint64_t kwfex_mm_kwrite_origin_count(uint32_t index);
+
 // Diagnostic-only MT blocking-write / clone3 fail-closed reason bits (C2 W98).
 enum kwfex_mt_diag_reason {
     KWFEX_MT_DIAG_STICKY_UNSAFE      = 0,
@@ -207,11 +225,17 @@ struct kwfex_mm_tracker {
     uint64_t diag_sc_nr;
     uint64_t diag_sc_arg0;
     uint32_t diag_sc_valid;
+    // Dynamically scoped to a synchronous syscall entry/return hook. Never
+    // consulted for invalidation decisions or retained as the next syscall.
+    uint32_t diag_kwrite_scope;
+    uint32_t diag_kwrite_extra;
     uint32_t diag_mt_reason_bits;
     uint64_t diag_mt_reason_counts[KWFEX_MT_DIAG_REASON_COUNT];
     uint64_t count_data_cache_flush;
     uint64_t count_ring_overflow;
 
+    // Diagnostic-only, indexed by the same sequence as the private MM ring.
+    uint32_t write_origins[KWFEX_INV_RING_CAP];
     struct kwfex_inv_event ring[KWFEX_INV_RING_CAP];
     // C2 W132: per-AS conservative 1024-bit exec-VA Bloom filter (0 B .bss/.data)
     // and data-page preservation/skip telemetry.
