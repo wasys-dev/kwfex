@@ -242,14 +242,23 @@ enum kwfex_inv_reason kwfex_mm_classify_full_flush_reason(
     return KWFEX_INV_REASON_UNKNOWN_FULL;
 }
 
+static uint32_t write_policy;
+void kwfex_mm_set_write_policy(uint32_t policy) {
+    write_policy = policy;
+}
+
 static void kwfex_emit_kwrite_rebindable(struct kwfex_mm_tracker *t) {
+#ifdef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
+    // Clearing resets overflow flags. Check them in the original epoch.
+    int intact = !t->exec_pfn_overflowed && !t->active_write_overflowed &&
+                 !t->mt_pending_write_overflowed;
+#endif
     kwfex_exec_pfns_clear(t);
     kwfex_write_pfns_clear(t);
     ++t->count_kernel_write;
     kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
 #ifdef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
-    if (!t->exec_pfn_overflowed && !t->active_write_overflowed &&
-        !t->mt_pending_write_overflowed) {
+    if (intact) {
         ++t->count_kwrite_rebindable;
         kwfex_emit(t, KWFEX_INV_KERNEL_WRITE_REBINDABLE, 0, ~0ULL, 0);
         return;
@@ -1232,7 +1241,19 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
         return 1;
     }
 
+    int single_writer = write_policy && !entry_saw_exec &&
+        !t->pgd_multithreaded && !t->pgd_has_unsafe_pending_write &&
+        !t->mt_pgd_overflowed && !t->unsafe_pgd_overflowed &&
+        !t->mt_pending_write_pfn_count && !t->mt_unmapped_va_count &&
+        !t->mt_pending_write_overflowed && !t->active_write_overflowed &&
+        !kwfex_mt_pgd_contains(t, t->active_pgd);
     switch (sc->nr) {
+    case 99: // x86-64 LP64 sysinfo, including trailing padding.
+        if ((write_policy & 1u) && single_writer)
+            return kwfex_check_user_write_range(t, sc->arg0, 112ULL, va_to_pfn, opaque);
+        kwfex_mm_on_syscall_return(t, 1);
+        return 1;
+
     // Category 1: Provably zero user-memory writes (explicit whitelist).
     // NOTE: exit(60) and exit_group(231) are intentionally EXCLUDED: do_exit
     // -> mm_release() writes 0 to the clear_child_tid user address whenever
@@ -1317,6 +1338,8 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
         return kwfex_check_user_write_range(t, sc->arg1, 16ULL,
                                             va_to_pfn, opaque);
 #else
+        if ((write_policy & 1u) && single_writer)
+            return kwfex_check_user_write_range(t, sc->arg1, 16ULL, va_to_pfn, opaque);
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
 #endif
@@ -1502,9 +1525,18 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
         if (sc->arg1 == 0x5413ULL)
             return kwfex_check_user_write_range(t, sc->arg2, 8ULL,
                                                 va_to_pfn, opaque);
+        if ((write_policy & 1u) && single_writer &&
+            (sc->arg1 == 0x540fULL || sc->arg1 == 0x541bULL)) // TIOCGPGRP, FIONREAD
+            return kwfex_check_user_write_range(t, sc->arg2, 4ULL, va_to_pfn, opaque);
         if (sc->arg1 == 0x5414ULL) { // TIOCSWINSZ: reads winsize, writes zero user memory.
             ++t->count_syscall_filtered;
             return 0;
+        }
+        // Unknown output is still a kernel write. Sever every binding and
+        // require fresh executable page authorization and live byte checks.
+        if ((write_policy & 2u) && single_writer) {
+            kwfex_emit_kwrite_rebindable(t);
+            return 1;
         }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;

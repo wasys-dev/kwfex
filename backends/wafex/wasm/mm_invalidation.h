@@ -232,6 +232,7 @@ struct kwfex_mm_tracker {
 // Emits KWFEX_INV_FLUSH_ALL with code_gen bumped (preserved across reset if
 // previously initialized so live cursors observe the reset).
 void kwfex_mm_init(struct kwfex_mm_tracker *t);
+void kwfex_mm_set_write_policy(uint32_t policy);
 void kwfex_mm_host_reset(struct kwfex_mm_tracker *t);
 
 // Snapshot address-space identity, event sequence, and whole-cache generation.

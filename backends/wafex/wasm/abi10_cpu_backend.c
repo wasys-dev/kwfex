@@ -2220,6 +2220,16 @@ uintptr_t kwfex_abi10_cir_churn_stats(void) {
     return (uintptr_t)cir_churn_diag;
 }
 
+__attribute__((export_name("kwfex_abi10_write_policy")))
+uint32_t kwfex_abi10_write_policy(uint32_t policy) {
+    if (active_call || policy > 3u) return 0u;
+#ifndef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
+    if (policy & 2u) return 0u;
+#endif
+    kwfex_mm_set_write_policy(policy);
+    return 1u;
+}
+
 __attribute__((export_name("kwfex_abi10_cir_chain_set_enabled")))
 uint32_t kwfex_abi10_cir_chain_set_enabled(uint32_t mode) {
     if (mode > 2u || active_call) return 0u;

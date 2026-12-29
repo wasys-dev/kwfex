@@ -196,6 +196,8 @@ jobs:
           run_arm "py312_m3_w32 sb3_t128_ch2" "$RUNNER_TEMP/py-m3-w32-t128-ch2" 1 "$PY_RD" "$PY_EX" "$PY_MK" 128 3 1 1 512 2 3 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 sb3_t256_ch1" "$RUNNER_TEMP/py-m3-w32-t256-ch1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 256 3 1 1 512 1 3 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 sb3_t256_ch2" "$RUNNER_TEMP/py-m3-w32-t256-ch2" 1 "$PY_RD" "$PY_EX" "$PY_MK" 256 3 1 1 512 2 3 "$PY_B" "$PY_E"
+          H3_WRITE_POLICY=1 run_arm "py312_m3_w32 sb3_t256_ch2_w1" "$RUNNER_TEMP/py-m3-w32-t256-ch2-w1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 256 3 1 1 512 2 3 "$PY_B" "$PY_E"
+          H3_WRITE_POLICY=3 run_arm "py312_m3_w32 sb3_t256_ch2_w3" "$RUNNER_TEMP/py-m3-w32-t256-ch2-w3" 1 "$PY_RD" "$PY_EX" "$PY_MK" 256 3 1 1 512 2 3 "$PY_B" "$PY_E"
           python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
           import json, os, sys
           root, wafex_cpu = sys.argv[1], sys.argv[2]
@@ -209,6 +211,8 @@ jobs:
               assert on['guestStdout'] == off['guestStdout']
               assert on['slots']['active'] == 0 and on['slots']['installed'] == on['slots']['released']
               assert off['slots']['active'] == 0 and off['slots']['installed'] == off['slots']['released']
+              assert on['writePolicy'] == (int(label[-1]) if label.endswith(('_w1','_w3')) else 0)
+              print('WRITE_DIAG', label, on['wildcardNr'], on['flushDiag'])
               p = on['preraCir']
               s = p['stats']
               rej = p['preexecAuthReject']
@@ -264,6 +268,8 @@ jobs:
           ok &= summarize('py312_m3_w32_t128_ch2', 'py-m3-w32-off', 'py-m3-w32-t128-ch2')
           ok &= summarize('py312_m3_w32_t256_ch1', 'py-m3-w32-off', 'py-m3-w32-t256-ch1')
           ok &= summarize('py312_m3_w32_t256_ch2', 'py-m3-w32-off', 'py-m3-w32-t256-ch2')
+          ok &= summarize('py312_m3_w32_t256_ch2_w1', 'py-m3-w32-off', 'py-m3-w32-t256-ch2-w1')
+          ok &= summarize('py312_m3_w32_t256_ch2_w3', 'py-m3-w32-off', 'py-m3-w32-t256-ch2-w3')
           if not ok:
               raise SystemExit('H3 W536 required acceptance matrix failed or incomplete')
           PY

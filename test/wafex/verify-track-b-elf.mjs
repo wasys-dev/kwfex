@@ -299,6 +299,8 @@ const bpBridge = (process.env.NO_BRANCH_PAGE !== '1' && typeof createWafexBranch
       mem32Table32: MEM32_TABLE32 === '1',
     })
   : null;
+const writePolicy = Number(process.env.H3_WRITE_POLICY ?? 0);
+let policySet = false;
 const originalImports = Kernel.prototype.imports;
 Kernel.prototype.imports = function () {
   const all = originalImports.call(this);
@@ -311,6 +313,10 @@ Kernel.prototype.imports = function () {
   all.unkernel.kw_host_jit_free = hostRuntime.imports.kw_host_jit_free;
   all.wafex = {
     mode0_enabled: () => {
+      if (writePolicy && !policySet) {
+        assert.equal(Number(kernelRef.exports.kwfex_abi10_write_policy(writePolicy)), 1);
+        policySet = true;
+      }
       if (cirEnabled && cirStrictRebind && !cirRebindDone) {
         cirRebindDone = true;
         assert.equal(typeof kernelRef.exports.kwfex_abi10_cir_rebind_set_enabled, 'function',
@@ -862,6 +868,10 @@ const report = {
   slotReleased: slots[2],
   exitReasons,
   flushDiag,
+  writePolicy: policySet ? writePolicy : 0,
+  wildcardNr: kernelRef.exports.kwfex_abi10_flush_nr_diag
+    ? Array.from(new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_flush_nr_diag()), 51).slice(17, 34), Number)
+    : null,
   mmFastpathTelemetry: {
     bloomSkipHits: typeof kernelRef.exports?.kwfex_abi10_bloom_skip_hits === 'function'
       ? Number(kernelRef.exports.kwfex_abi10_bloom_skip_hits())
