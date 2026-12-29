@@ -102,101 +102,133 @@ jobs:
           musl-gcc -static -O2 -march=x86-64 -mtune=generic \
             -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
             test/wafex/track-b-init.c -o "$guest/init"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-init-multi.c -o "$guest/init-multi"
           ZIG_LOCAL_CACHE_DIR="$RUNNER_TEMP/zig-local-a64" ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/zig-global-a64" \
             "$ZIG" cc -target aarch64-linux-musl -static -O2 -fno-pie -no-pie \
             test/wafex/track-b-a64-smoke.c -o "$guest/a64-smoke"
           "$guest/minimal" > "$guest/native-expected.txt"
           "$guest/musl-native-probe" >> "$guest/native-expected.txt"
-          mkdir -p "$guest/initrd"
+          for _ in 1 2 3 4; do cat "$guest/native-expected.txt"; done > "$guest/native-expected-multi.txt"
+          mkdir -p "$guest/initrd" "$guest/initrd-multi"
           install -m 0755 "$guest/init" "$guest/initrd/init"
           install -m 0755 "$guest/minimal" "$guest/initrd/minimal"
           install -m 0755 "$guest/musl-probe" "$guest/initrd/musl-probe"
           install -m 0755 "$guest/a64-smoke" "$guest/initrd/a64-smoke"
           (cd "$guest/initrd" && find . -type f -print0 | LC_ALL=C sort -z \
             | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs.cpio")
+          install -m 0755 "$guest/init-multi" "$guest/initrd-multi/init"
+          install -m 0755 "$guest/minimal" "$guest/initrd-multi/minimal"
+          install -m 0755 "$guest/musl-probe" "$guest/initrd-multi/musl-probe"
+          install -m 0755 "$guest/a64-smoke" "$guest/initrd-multi/a64-smoke"
+          (cd "$guest/initrd-multi" && find . -type f -print0 | LC_ALL=C sort -z \
+            | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs-multi.cpio")
           run_arm() {
-            local tag="$1" outdir="$2" cir="$3"
+            local tag="$1" outdir="$2" cir="$3" initrd="$4" expected="$5" markers="$6"
             mkdir -p "$outdir"
             cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$outdir/"
-            echo "=== H3 W528 $tag ==="
+            echo "=== H3 W529 $tag ==="
             OUT="$outdir" UNKERNEL="$UNKERNEL" WAFEX_CPU="$WAFEX_CPU" \
               SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
               KERNEL_WASM="$RUNNER_TEMP/result/kernel.wasm" \
               KERNEL32_WASM="$RUNNER_TEMP/result/kernel32.wasm" \
-              INITRD="$guest/track-b-initramfs.cpio" \
-              EXPECTED_OUT="$guest/native-expected.txt" \
+              INITRD="$initrd" \
+              EXPECTED_OUT="$expected" \
+              REQUIRED_MARKERS="$markers" \
               EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_MULTIBLOCK=0 \
               WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_PROMOTE_THRESHOLD=4 \
               node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json"
             tail -n 1 "$outdir/stdout.json"
           }
-          run_arm "r1 OFF" "$RUNNER_TEMP/ab-off" 0
-          run_arm "r1 ON"  "$RUNNER_TEMP/ab-on"  1
-          run_arm "r2 ON"  "$RUNNER_TEMP/ab-r2-on"  1
-          run_arm "r2 OFF" "$RUNNER_TEMP/ab-r2-off" 0
-          run_arm "r3 OFF" "$RUNNER_TEMP/ab-r3-off" 0
-          run_arm "r3 ON"  "$RUNNER_TEMP/ab-r3-on"  1
-          python3 - "$RUNNER_TEMP" <<'PY'
+          BASE_RD="$guest/track-b-initramfs.cpio"
+          BASE_EX="$guest/native-expected.txt"
+          BASE_MK="TRACK_B_INIT_BEGIN,TRACK_B_A64_PASS,TRACK_B_ELFS_PASS"
+          run_arm "1x r1 OFF" "$RUNNER_TEMP/ab-off"    0 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          run_arm "1x r1 ON"  "$RUNNER_TEMP/ab-on"     1 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          run_arm "1x r2 ON"  "$RUNNER_TEMP/ab-r2-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          run_arm "1x r2 OFF" "$RUNNER_TEMP/ab-r2-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          run_arm "1x r3 OFF" "$RUNNER_TEMP/ab-r3-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          run_arm "1x r3 ON"  "$RUNNER_TEMP/ab-r3-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          run_arm "1x r4 ON"  "$RUNNER_TEMP/ab-r4-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          run_arm "1x r4 OFF" "$RUNNER_TEMP/ab-r4-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          run_arm "1x r5 OFF" "$RUNNER_TEMP/ab-r5-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          run_arm "1x r5 ON"  "$RUNNER_TEMP/ab-r5-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK"
+          MULTI_RD="$guest/track-b-initramfs-multi.cpio"
+          MULTI_EX="$guest/native-expected-multi.txt"
+          MULTI_MK="TRACK_B_INIT_BEGIN,TRACK_B_MULTI_PASS,TRACK_B_A64_PASS,TRACK_B_ELFS_PASS"
+          run_arm "4x r1 OFF" "$RUNNER_TEMP/multi-off"    0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x r1 ON"  "$RUNNER_TEMP/multi-on"     1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x r2 ON"  "$RUNNER_TEMP/multi-r2-on"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x r2 OFF" "$RUNNER_TEMP/multi-r2-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x r3 OFF" "$RUNNER_TEMP/multi-r3-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x r3 ON"  "$RUNNER_TEMP/multi-r3-on"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
           import json, statistics, sys
-          root = sys.argv[1]
-          offs = [json.load(open(f'{root}/ab-off/track-b-run.json')),
-                  json.load(open(f'{root}/ab-r2-off/track-b-run.json')),
-                  json.load(open(f'{root}/ab-r3-off/track-b-run.json'))]
-          ons  = [json.load(open(f'{root}/ab-on/track-b-run.json')),
-                  json.load(open(f'{root}/ab-r2-on/track-b-run.json')),
-                  json.load(open(f'{root}/ab-r3-on/track-b-run.json'))]
-          off, on = offs[0], ons[0]
-          for d in offs + ons:
-              assert d['guestStdout'] == off['guestStdout'], 'stdout mismatch'
-              assert d['loadedKernelSha256'] == off['loadedKernelSha256']
-              assert d['loadedInitrdSha256'] == off['loadedInitrdSha256']
-              assert d['compilerWasmSha256'] == off['compilerWasmSha256']
-              assert d['slots']['active'] == 0 and d['slots']['installed'] == d['slots']['released']
-          for d in offs:
-              assert d['preraCir']['stats']['blocks_executed'] == 0
-              assert d['preraCir']['stats']['insns_executed'] == 0
-          for d in ons:
-              p = d['preraCir']
-              assert d['compilerInvocations'] == d['compilerRequests'] + p['stageRejected'] + p['bytesTooLarge']
-              assert p['stats']['rollback_failed'] == 0 and p['stats']['register_while_busy_violations'] == 0
-          s = on['preraCir']['stats']
-          p = on['preraCir']
-          off_ws = [d['wallMs'] for d in offs]
-          on_ws = [d['wallMs'] for d in ons]
-          off_med = statistics.median(off_ws)
-          on_med = statistics.median(on_ws)
-          print('[PASS] H3 W528 LinuxPreRAAb:', json.dumps({
-              'kernel_sha': on['loadedKernelSha256'][:12],
-              'compiler_sha': on['compilerWasmSha256'][:12],
-              'initrd_sha': on['loadedInitrdSha256'][:12],
-              'off_wall_ms_runs': off_ws, 'on_wall_ms_runs': on_ws,
-              'off_wall_med_ms': off_med, 'on_wall_med_ms': on_med,
-              'wall_saved_ms': round(off_med - on_med, 1),
-              'wall_saved_pct': round((off_med - on_med) * 100.0 / off_med, 1),
-              'off_comp_req': off['compilerRequests'], 'on_comp_req': on['compilerRequests'],
-              'off_comp_invoc': off['compilerInvocations'], 'on_comp_invoc': on['compilerInvocations'],
-              'off_jit_blocks': off['compiledBlocks'], 'on_jit_blocks': on['compiledBlocks'],
-              'off_slot_inst': off['slots']['installed'], 'on_slot_inst': on['slots']['installed'],
-              'on_cir_attempts': p['attempts'], 'on_cir_staged': p['staged'],
-              'on_cir_declined': p['declined'], 'on_cir_decline_reasons': p['declineReasons'],
-              'on_cir_stage_rej': p['stageRejected'], 'on_cir_too_large': p['bytesTooLarge'],
-              'on_cir_published': s['draft_published'],
-              'on_cir_blocks_exec': s['blocks_executed'],
-              'on_cir_insns_exec': s['insns_executed'],
-              'on_cir_promote_req': s['promote_requests'],
-              'on_cir_promoted': s['promoted_entries'],
-              'on_cir_fallback_jit': s['fallback_jit'],
-              'on_cir_evictions': s['evictions'],
-              'on_cir_hash_used': s['hash_used'],
-              'on_cir_auth_rejects': s['auth_rejects'],
-              'on_cir_preexec_rej': p['preexecAuthReject'],
-              'on_cir_rollback_fail': s['rollback_failed'],
-              'on_cir_rwb_viol': s['register_while_busy_violations'],
-              'on_wafex_blocks': on['wafex']['blocks'],
-              'on_wafex_retired': on['wafex']['retired'],
-              'on_slots_active_end': on['slots']['active'],
-              'on_slots_balanced': on['slots']['installed'] == on['slots']['released'],
-          }))
+          root, wafex_cpu = sys.argv[1], sys.argv[2]
+          cap = int(open(f'{wafex_cpu}/cir-linux/sidecar_cap.txt').read().strip())
+          def summarize(label, off_dirs, on_dirs):
+              offs = [json.load(open(f'{root}/{d}/track-b-run.json')) for d in off_dirs]
+              ons  = [json.load(open(f'{root}/{d}/track-b-run.json')) for d in on_dirs]
+              off, on = offs[0], ons[0]
+              for d in offs + ons:
+                  assert d['guestStdout'] == off['guestStdout'], 'stdout mismatch'
+                  assert d['loadedKernelSha256'] == off['loadedKernelSha256']
+                  assert d['loadedInitrdSha256'] == off['loadedInitrdSha256']
+                  assert d['compilerWasmSha256'] == off['compilerWasmSha256']
+                  assert d['slots']['active'] == 0 and d['slots']['installed'] == d['slots']['released']
+              for d in offs:
+                  assert d['preraCir']['stats']['blocks_executed'] == 0
+                  assert d['preraCir']['stats']['insns_executed'] == 0
+              for d in ons:
+                  p = d['preraCir']
+                  assert d['compilerInvocations'] == d['compilerRequests'] + p['stageRejected'] + p['bytesTooLarge']
+                  assert p['stats']['rollback_failed'] == 0 and p['stats']['register_while_busy_violations'] == 0
+              s = on['preraCir']['stats']
+              p = on['preraCir']
+              off_ws = [d['wallMs'] for d in offs]
+              on_ws = [d['wallMs'] for d in ons]
+              off_med = statistics.median(off_ws)
+              on_med = statistics.median(on_ws)
+              print(f'[PASS] H3 W529 LinuxPreRAAb_{label}:', json.dumps({
+                  'sidecar_cap': cap,
+                  'kernel_sha': on['loadedKernelSha256'][:12],
+                  'compiler_sha': on['compilerWasmSha256'][:12],
+                  'initrd_sha': on['loadedInitrdSha256'][:12],
+                  'off_wall_ms_runs': off_ws, 'on_wall_ms_runs': on_ws,
+                  'off_wall_med_ms': off_med, 'on_wall_med_ms': on_med,
+                  'wall_saved_ms': round(off_med - on_med, 1),
+                  'wall_saved_pct': round((off_med - on_med) * 100.0 / off_med, 1),
+                  'off_comp_req': off['compilerRequests'], 'on_comp_req': on['compilerRequests'],
+                  'off_comp_invoc': off['compilerInvocations'], 'on_comp_invoc': on['compilerInvocations'],
+                  'off_jit_blocks': off['compiledBlocks'], 'on_jit_blocks': on['compiledBlocks'],
+                  'off_slot_inst': off['slots']['installed'], 'on_slot_inst': on['slots']['installed'],
+                  'on_cir_attempts': p['attempts'], 'on_cir_staged': p['staged'],
+                  'on_cir_declined': p['declined'], 'on_cir_decline_reasons': p['declineReasons'],
+                  'on_cir_stage_rej': p['stageRejected'], 'on_cir_too_large': p['bytesTooLarge'],
+                  'on_cir_published': s['draft_published'],
+                  'on_cir_blocks_exec': s['blocks_executed'],
+                  'on_cir_insns_exec': s['insns_executed'],
+                  'on_cir_promote_req': s['promote_requests'],
+                  'on_cir_promoted': s['promoted_entries'],
+                  'on_cir_fallback_jit': s['fallback_jit'],
+                  'on_cir_evictions': s['evictions'],
+                  'on_cir_hash_used': s['hash_used'],
+                  'on_cir_auth_rejects': s['auth_rejects'],
+                  'on_cir_preexec_rej': p['preexecAuthReject'],
+                  'on_cir_rollback_fail': s['rollback_failed'],
+                  'on_cir_rwb_viol': s['register_while_busy_violations'],
+                  'on_wafex_blocks': on['wafex']['blocks'],
+                  'on_wafex_retired': on['wafex']['retired'],
+                  'on_slots_active_end': on['slots']['active'],
+                  'on_slots_balanced': on['slots']['installed'] == on['slots']['released'],
+              }))
+          summarize('1x',
+              ['ab-off', 'ab-r2-off', 'ab-r3-off', 'ab-r4-off', 'ab-r5-off'],
+              ['ab-on', 'ab-r2-on', 'ab-r3-on', 'ab-r4-on', 'ab-r5-on'])
+          summarize('4x',
+              ['multi-off', 'multi-r2-off', 'multi-r3-off'],
+              ['multi-on', 'multi-r2-on', 'multi-r3-on'])
           PY
       - uses: actions/upload-artifact@v4
         with:
@@ -210,6 +242,10 @@ jobs:
             ${{ runner.temp }}/ab-off/track-b-*.log
             ${{ runner.temp }}/ab-on/track-b-*.json
             ${{ runner.temp }}/ab-on/track-b-*.log
+            ${{ runner.temp }}/multi-off/track-b-*.json
+            ${{ runner.temp }}/multi-off/track-b-*.log
+            ${{ runner.temp }}/multi-on/track-b-*.json
+            ${{ runner.temp }}/multi-on/track-b-*.log
             ${{ runner.temp }}/wafex-ci-external/compiler.wasm
             ${{ runner.temp }}/wafex-ci-external/revisions.txt
             ${{ runner.temp }}/wafex-ci-external/cir-linux/snapshot-compiler.mjs
