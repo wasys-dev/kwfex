@@ -137,7 +137,7 @@ jobs:
               EXPECTED_OUT="$expected" \
               REQUIRED_MARKERS="$markers" \
               EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_MULTIBLOCK=0 \
-              WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_PROMOTE_THRESHOLD=4 \
+              WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" WAFEX_CIR_PROMOTE_THRESHOLD=4 \
               node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json"
             tail -n 1 "$outdir/stdout.json"
           }
@@ -163,6 +163,10 @@ jobs:
           run_arm "4x r2 OFF" "$RUNNER_TEMP/multi-r2-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
           run_arm "4x r3 OFF" "$RUNNER_TEMP/multi-r3-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
           run_arm "4x r3 ON"  "$RUNNER_TEMP/multi-r3-on"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x r4 ON"  "$RUNNER_TEMP/multi-r4-on"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x r4 OFF" "$RUNNER_TEMP/multi-r4-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x r5 OFF" "$RUNNER_TEMP/multi-r5-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
+          run_arm "4x r5 ON"  "$RUNNER_TEMP/multi-r5-on"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK"
           python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
           import json, statistics, sys
           root, wafex_cpu = sys.argv[1], sys.argv[2]
@@ -190,7 +194,7 @@ jobs:
               on_ws = [d['wallMs'] for d in ons]
               off_med = statistics.median(off_ws)
               on_med = statistics.median(on_ws)
-              print(f'[PASS] H3 W529 LinuxPreRAAb_{label}:', json.dumps({
+              print(f'[PASS] H3 W530 LinuxPreRAAb_{label}:', json.dumps({
                   'sidecar_cap': cap,
                   'kernel_sha': on['loadedKernelSha256'][:12],
                   'compiler_sha': on['compilerWasmSha256'][:12],
@@ -214,6 +218,8 @@ jobs:
                   'on_cir_fallback_jit': s['fallback_jit'],
                   'on_cir_evictions': s['evictions'],
                   'on_cir_hash_used': s['hash_used'],
+                  'on_strict_rebind_enabled': p['rebindStats']['enabled'],
+                  'on_strict_rebind_hits': p['rebindStats']['successes'],
                   'on_cir_auth_rejects': s['auth_rejects'],
                   'on_cir_preexec_rej': p['preexecAuthReject'],
                   'on_cir_rollback_fail': s['rollback_failed'],
@@ -227,8 +233,8 @@ jobs:
               ['ab-off', 'ab-r2-off', 'ab-r3-off', 'ab-r4-off', 'ab-r5-off'],
               ['ab-on', 'ab-r2-on', 'ab-r3-on', 'ab-r4-on', 'ab-r5-on'])
           summarize('4x',
-              ['multi-off', 'multi-r2-off', 'multi-r3-off'],
-              ['multi-on', 'multi-r2-on', 'multi-r3-on'])
+              ['multi-off', 'multi-r2-off', 'multi-r3-off', 'multi-r4-off', 'multi-r5-off'],
+              ['multi-on', 'multi-r2-on', 'multi-r3-on', 'multi-r4-on', 'multi-r5-on'])
           PY
       - uses: actions/upload-artifact@v4
         with:

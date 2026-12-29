@@ -5,17 +5,17 @@ set -euo pipefail
 test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
 # The freestanding runtime must use table64 indirect-call selectors.
 test "${KWFEX_CIR_TRIAL:-0}" = 1
-# H3 W529: wasys-dev/wafex#157 (Pre-RA cold IR export), run 52475077190; both
+# H3 W530: wasys-dev/wafex#157 (Pre-RA cold IR export), run 52481653195; both
 # archives from the same tested merge. compiler.wasm below is the separate
 # Pre-RA-only cir-prera-compiler.wasm (no ColdIR2BExport.cpp linked).
-rev=570a58fde83c870cd0a100378ebef32fe6fbd159
-hash=01ed34bf5377d05301357a7152289ea17c115d2dcd266c8a5c8532f2f5797e22
+rev=cbc0e915732f057f7160d7b562fa514621620390
+hash=5e64f76cac662f9b1f39398a57b77230cdf92bd9661cf435d1bc8c759e566652
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
-gh api repos/wasys-dev/wafex/actions/artifacts/18124882893/zip >"$archive"
+gh api repos/wasys-dev/wafex/actions/artifacts/18128162637/zip >"$archive"
 echo "$hash  $archive" | sha256sum -c -
-gh api repos/wasys-dev/wafex/actions/artifacts/18124773111/zip >"$TOOLCHAIN/trial.zip"
-echo "c96bfc71fdb1d6a1421e48047095e6b7474a960a83ca0a91e02cb7232dad6cbf  $TOOLCHAIN/trial.zip" | sha256sum -c -
+gh api repos/wasys-dev/wafex/actions/artifacts/18128431750/zip >"$TOOLCHAIN/trial.zip"
+echo "a493c3b4349897254f2e8f60a400af45c8ba97eda839a34b17403f4705647f2a  $TOOLCHAIN/trial.zip" | sha256sum -c -
 unset GH_TOKEN
 mkdir "$WAFEX_CPU"
 unzip -q "$archive" -d "$WAFEX_CPU"
@@ -25,7 +25,7 @@ echo "$rev" >"$WAFEX_CPU/WAFEX_INT_COMMIT"
 unzip -q "$TOOLCHAIN/trial.zip" -d "$TOOLCHAIN/trial"
 test "$(cat "$TOOLCHAIN/trial/cir-linux/revision.txt")" = "$rev"
 cp -R "$TOOLCHAIN/trial/cir-linux" "$WAFEX_CPU/"
-test "$(sha256sum "$TOOLCHAIN/trial/cir-prera-compiler.wasm" | cut -d" " -f1)" = 8555d1a33004f337e5ea6f9630150da4c3f4eaa9257ec0bb5b921f881d656664
+test "$(sha256sum "$TOOLCHAIN/trial/cir-prera-compiler.wasm" | cut -d" " -f1)" = b0df8c5c4f36f391a6fc3ce239b10e16ad456fa9e9e99ded540c3637db97fa71
 cp "$TOOLCHAIN/trial/cir-prera-compiler.wasm" "$WAFEX_CPU/compiler.wasm"
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
 # These parameters are pinned by the referenced build's staging script and

@@ -19,6 +19,7 @@ const {OUT, UNKERNEL, WAFEX_CPU, SLOT_HOST, EXPECTED_OUT,
        WAFEX_INLINE_TLB = '0',
        WAFEX_PRERA_CIR = '0',
        WAFEX_CIR_READ_ONLY = '0',
+       WAFEX_CIR_STRICT_REBIND = '0',
        WAFEX_CIR_PROMOTE_THRESHOLD = '4',
        MEM32_TABLE32 = '0',
        KERNEL_WASM = `${OUT}/kernel.wasm`,
@@ -34,8 +35,10 @@ assert(['0', '1'].includes(WAFEX_HOIST_FAST_MEM), 'WAFEX_HOIST_FAST_MEM must be 
 assert(['0', '1'].includes(WAFEX_INLINE_TLB), 'WAFEX_INLINE_TLB must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_PRERA_CIR), 'WAFEX_PRERA_CIR must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_READ_ONLY), 'WAFEX_CIR_READ_ONLY must be 0 or 1');
+assert(['0', '1'].includes(WAFEX_CIR_STRICT_REBIND), 'WAFEX_CIR_STRICT_REBIND must be 0 or 1');
 const cirEnabled = WAFEX_PRERA_CIR === '1';
 const cirReadOnly = WAFEX_CIR_READ_ONLY === '1';
+const cirStrictRebind = WAFEX_CIR_STRICT_REBIND === '1';
 const cirPromoteThreshold = Number(WAFEX_CIR_PROMOTE_THRESHOLD);
 assert(Number.isSafeInteger(cirPromoteThreshold) && cirPromoteThreshold > 0,
   'WAFEX_CIR_PROMOTE_THRESHOLD must be a positive safe integer');
@@ -238,7 +241,7 @@ const compilerInitMs = Math.round(performance.now() - compilerInitStarted);
 let memory = null, kernelRef = null, serial = '';
 const trace = [];
 let compileRequests = 0, compilerInvocations = 0, compiledBlocks = 0, compiledBlocksChecked = 0;
-let cirEnabledDone = false;
+let cirEnabledDone = false, cirRebindDone = false;
 let cirAttempts = 0, cirStaged = 0, cirNeedPage = 0, cirDeclined = 0;
 let cirStageRejected = 0, cirBytesTooLarge = 0, cirJitFallbackAfterDecline = 0;
 const cirDeclineReasons = {};
@@ -280,7 +283,16 @@ Kernel.prototype.imports = function () {
   all.unkernel.kw_host_jit_compile = hostRuntime.imports.kw_host_jit_compile;
   all.unkernel.kw_host_jit_free = hostRuntime.imports.kw_host_jit_free;
   all.wafex = {
-    mode0_enabled: () => Number(WAFEX_MODE0_CACHE),
+    mode0_enabled: () => {
+      if (cirEnabled && cirStrictRebind && !cirRebindDone) {
+        cirRebindDone = true;
+        assert.equal(typeof kernelRef.exports.kwfex_abi10_cir_rebind_set_enabled, 'function',
+          'kernel missing kwfex_abi10_cir_rebind_set_enabled export');
+        assert.equal(Number(kernelRef.exports.kwfex_abi10_cir_rebind_set_enabled(1)), 1,
+          'kwfex_abi10_cir_rebind_set_enabled failed');
+      }
+      return Number(WAFEX_MODE0_CACHE);
+    },
     multiblock_enabled: () => dispatcherMode,
     take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,
     // v1.9.40+ 2-page branch-trace hooks are imported by the kernel but only
@@ -473,6 +485,14 @@ const cirPreexecAuthReject = typeof kernelRef.exports.kwfex_abi10_cir_preexec_au
   ? Object.fromEntries(Array.from(
       new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_preexec_auth_reject_stats()), 11),
       Number).map((v, i) => [cirRejectReasonNames[i], v]))
+  : null;
+const cirRebindStats = typeof kernelRef.exports.kwfex_abi10_cir_rebind_stats === 'function'
+  ? (() => {
+      const vals = Array.from(
+        new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_rebind_stats()), 2),
+        Number);
+      return {enabled: vals[0], successes: vals[1]};
+    })()
   : null;
 const shutdownStarted = performance.now();
 compiler.close();
@@ -763,6 +783,7 @@ const report = {
   preraCir: {
     enabled: cirEnabled,
     readOnly: cirReadOnly,
+    strictRebind: cirStrictRebind,
     promoteThreshold: cirPromoteThreshold,
     attempts: cirAttempts,
     staged: cirStaged,
@@ -773,6 +794,7 @@ const report = {
     jitFallbackAfterDecline: cirJitFallbackAfterDecline,
     declineReasons: cirDeclineReasons,
     stats: cirStats,
+    rebindStats: cirRebindStats,
     preexecAuthReject: cirPreexecAuthReject,
   },
   compiledBlockSamples: trace,
