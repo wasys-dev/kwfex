@@ -485,17 +485,56 @@ heartbeat.unref?.();
 
 let vm;
 const ociShellRepro = process.env.OCI_SHELL_REPRO === '1';
-let shellSteps = 0, lastPromptEnd = -1;
+const ociRepeat = process.env.OCI_SHELL_REPEAT === '1';
+assert(!ociRepeat || ociShellRepro, 'OCI repeat requires the OCI shell workload');
+let shellSteps = 0, lastPromptEnd = -1, activeOciChild = null;
+const ociChildren = [];
+function sampleOciPreRA() {
+  assert.equal(typeof compiler.preRAColdStats, 'function', 'missing C++ Pre-RA counters');
+  const names = ['exportHits', 'exportDeclines', 'raRuns', 'frontendDecodes',
+    'producerStores', 'consumerHits', 'consumerRejects', 'invalidations',
+    'producerSkippedIneligible', 'lowerCalls'];
+  return Object.fromEntries(names.map((name, metric) => {
+    const value = Number(compiler.preRAColdStats(metric));
+    assert(Number.isSafeInteger(value) && value >= 0, 'invalid Pre-RA counter ' + name);
+    return [name, value];
+  }));
+}
 function sendOciShellInput() {
   if (!ociShellRepro || !vm || shellSteps >= 4) return;
   const output = serial.replace(/\r/g, '');
   if (!output.includes('WASYS_READY\n') || !/(?:^|\n)[^\n]*# $/.test(output) ||
       lastPromptEnd === serial.length) return;
   lastPromptEnd = serial.length;
-  const command = shellSteps++ < 3
+  if (ociRepeat && activeOciChild) {
+    const ended = performance.now(), after = sampleOciPreRA();
+    const preRA = Object.fromEntries(Object.entries(after).map(([name, value]) => {
+      const delta = value - activeOciChild.before[name];
+      assert(delta >= 0, 'Pre-RA counter reset during child: ' + name);
+      return [name, delta];
+    }));
+    ociChildren.push({
+      index: activeOciChild.index,
+      promptRoundTripMs: Math.round((ended - activeOciChild.started) * 10) / 10,
+      compilerCalls: compilerInvocations - activeOciChild.compilerCalls,
+      compiledBlocks: compiledBlocks - activeOciChild.compiledBlocks,
+      preRA,
+    });
+    activeOciChild = null;
+  }
+  const index = shellSteps++;
+  const command = index < 3
     ? "python3 -c 'print(sum(i*i for i in range(100000)))'\n"
     : "printf 'H3_OCI_%s\\n' OK; exit\n";
-  queueMicrotask(() => vm.write(command));
+  queueMicrotask(() => {
+    if (ociRepeat && index < 3) {
+      assert(!activeOciChild, 'overlapping OCI children');
+      const before = sampleOciPreRA();
+      activeOciChild = {index, before, compilerCalls: compilerInvocations,
+        compiledBlocks, started: performance.now()};
+    }
+    vm.write(command);
+  });
 }
 const createKernelStarted = performance.now();
 try {
@@ -823,6 +862,20 @@ if (cirEnabled) {
     'Pre-RA CIR recorded register_while_busy_violations > 0');
 }
 
+const ociRepeatSummary = ociRepeat ? {
+  schema: 'h3-node-repeat-v1',
+  promoteThreshold:cirPromoteThreshold,
+  installed:slots[1], released:slots[2],
+  exitCode:exit.code,
+  timingBoundary: 'host_write_to_next_shell_prompt',
+  kernelSha256: loadedKernelSha256,
+  compilerSha256: compilerWasmSha256,
+  children: ociChildren,
+} : null;
+if (ociRepeat) {
+  assert.equal(ociChildren.length, 3, 'missing OCI child measurements');
+  assert.equal(activeOciChild, null, 'unfinished OCI child measurement');
+}
 const report = {
   workload: ociShellRepro ? "Python OCI shell" : WORKLOAD ?? 'static-minimal-write-exit + musl static qsort/checksum/indirect-call/RDTSCP',
   processorId: ociShellRepro ? null : 'RDTSCP verified guest IA32_TSC_AUX == 0',
@@ -831,6 +884,7 @@ const report = {
   wallMs: createKernelToVmExitedMs,
   timingBoundary: 'createKernel_to_vm_exited_before_shutdown',
   compilerInitMs,
+  ociRepeatSummary,
   createKernelToVmExitedMs,
   shutdownMs,
   loadedKernelSha256,
@@ -926,5 +980,6 @@ const report = {
 };
 writeFileSync(`${OUT}/track-b-run.json`, JSON.stringify(report, null, 2));
 writeFileSync(`${OUT}/track-b-serial.log`, normalized);
+if (ociRepeatSummary) console.log('H3_NODE_REPEAT ' + JSON.stringify(ociRepeatSummary));
 console.log(JSON.stringify(report, null, 2));
 console.log('TRACK_B_REAL_LINUX_ELF_PASS');
