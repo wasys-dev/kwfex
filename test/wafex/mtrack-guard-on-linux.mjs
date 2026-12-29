@@ -56,6 +56,7 @@ function readCounters(memory, fn, count) {
 async function runArm(guardOn) {
   let instance, memory, vm, serial = '', pending, exit;
   let guardCompiler, guardCompilerClosed = false;
+  let liveMtrackDiag;
   let stage = guardOn ? 'guard_on_setup' : 'guard_off_setup';
   const tag = guardOn ? 'ON' : 'OFF';
 
@@ -140,6 +141,22 @@ async function runArm(guardOn) {
     const bootMs = +(performance.now() - start).toFixed(3);
     const ex = instance.exports;
     const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 23);
+    liveMtrackDiag = () => {
+      const values = diag();
+      return {
+        schema:values[0], guard_enabled:values[1], cpu_count:values[2],
+        pages_promoted:values[3], write_begin_calls:values[4],
+        write_commit_calls:values[5], write_rejects:values[6],
+        write_retries:values[7], grants_revoked:values[8], watched_pc:values[9],
+        compile_dispatch_entries:values[10], compile_requests:values[11],
+        compile_outputs:values[12], install_callbacks:values[13],
+        install_deliveries:values[14], readiness_capability_mask:values[15],
+        snapshot_dispatch_entries:values[16], guarded_pages:values[17],
+        transient_transitions:values[18], begin_without_guard:values[19],
+        begin_asid_mismatch:values[20], last_begin_path_reason:values[21],
+        last_tracker_begin_reject_reason:values[22],
+      };
+    };
     const watch = ex.kwfex_abi10_mtrack_watch_pc_v1;
     assert.equal(typeof watch, 'function');
     if (guardOn) {
@@ -299,9 +316,12 @@ async function runArm(guardOn) {
       released:vm.slotStats.released, executorCompilerClosed:vm.compilerClosedClean,
       codegenCompilerClosed:guardCompilerClosed};
   } catch (error) {
+    let mtrackDiag = null;
+    try { mtrackDiag = liveMtrackDiag?.() ?? null; } catch {}
     console.error(JSON.stringify({failure:'mtrack_guard_on_linux', arm:tag, stage,
       message:String(error?.message ?? error), exitCode:exit?.code ?? null,
       kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
+      mtrackDiag,
       serialTail:serial.slice(-2048)}));
     if (vm) { try { await vm.close(); } catch {} }
     if (guardCompiler && !guardCompilerClosed) {
