@@ -47,7 +47,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
   mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, checkTableTamper = true,
   entryPcModules = false, framePc = false, reuseInstances = false, plainExactModules = false,
-  plainStateless = false} = {}) {
+  plainStateless = false, residentInstanceMaxEntries} = {}) {
   if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
@@ -88,7 +88,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
                            fastInstantiate, validateImports, checkTableTamper, entryPcModules, framePc, reuseInstances,
-                           plainExactModules, plainStateless});
+                           plainExactModules, plainStateless, residentInstanceMaxEntries});
     host.collected = collected;
     compileFn = host.imports.kw_host_jit_compile;
     freeFn = host.imports.kw_host_jit_free;
@@ -239,7 +239,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   fastInstantiate = true, validateImports = false, checkTableTamper = true,
   moduleCache = false, moduleCacheMax = 1024, entryPcModules = false,
   framePc = false, reuseInstances = false, plainExactModules = false, plainStateless = false,
-  entryPcModuleMaxEntries = 24576, entryPcModuleMaxBytes = 64 * 1024 * 1024}) {
+  entryPcModuleMaxEntries = 24576, entryPcModuleMaxBytes = 64 * 1024 * 1024,
+  residentInstanceMaxEntries}) {
   if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
   if (typeof framePc !== 'boolean' || typeof reuseInstances !== 'boolean' ||
       ((framePc || reuseInstances) && !entryPcModules))
@@ -251,6 +252,15 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   if (!Number.isSafeInteger(entryPcModuleMaxEntries) || entryPcModuleMaxEntries < 0 || entryPcModuleMaxEntries > 24576 ||
       !Number.isSafeInteger(entryPcModuleMaxBytes) || entryPcModuleMaxBytes < 0 || entryPcModuleMaxBytes > 64 * 1024 * 1024)
     throw new RangeError('Invalid entry PC module cache limits');
+  // Undefined preserves the historical 8192-instance admission policy.
+  // An explicit budget opts into replacement of cold resident instances.
+  const residentPolicy = residentInstanceMaxEntries !== undefined;
+  if (residentPolicy && (!entryPcModules || !reuseInstances || (!framePc && !plainStateless)))
+    throw new TypeError('Resident instance budget requires entry PC instance reuse of frame or plain');
+  if (residentPolicy && (!Number.isSafeInteger(residentInstanceMaxEntries) ||
+      residentInstanceMaxEntries < 0 || residentInstanceMaxEntries > entryPcModuleMaxEntries))
+    throw new RangeError('Invalid resident instance budget');
+  const residentLimit = residentPolicy ? residentInstanceMaxEntries : 8192;
   if (entryPcModules && (moduleCache || !fastInstantiate || typeof createMemoryBlockInstantiator !== 'function'))
     throw new TypeError('Entry PC modules require a dedicated fast instantiator and no legacy module cache');
   if (!table || typeof table.get !== 'function' || typeof table.set !== 'function')
@@ -332,7 +342,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   // avoiding per-block WeakMap + template-string key + Map lookup overhead.
   // The opt-in path binds a stable import bag once for this host. No
   // instance or import environment is shared with another host.
-  const fixedRuntime = plainStateless ? Object.freeze({...runtime}) : runtime;
+  const fixedRuntime = (plainStateless || residentPolicy) ? Object.freeze({...runtime}) : runtime;
   const instantiateBlock = (fastInstantiate && typeof createMemoryBlockInstantiator === 'function')
     ? createMemoryBlockInstantiator(memory, fixedRuntime, instOpts)
     : (compiled) => instantiateMemoryBlock(compiled, memory, runtime, instOpts);
@@ -516,10 +526,18 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   // Only slots borrowing a retained plain instance need an ownership record.
   // A concurrent install of the same module gets a fresh instance.
   const plainOwners = plainStateless ? new Array(poolSize).fill(null) : null;
+  // Only idle, never reused residents can be victims. Hot residents stay
+  // protected until shutdown; busy plain leases never enter this queue.
+  const coldResidents = residentPolicy ? new Map() : null;
+  let residentAdmissions=0, residentEvictions=0, residentRejects=0;
+  let residentHits=0, residentPromotions=0, residentHot=0;
   const releasePlainOwner = d => {
     if (!plainOwners) return;
     const owner = plainOwners[d];
-    if (owner) { owner.busy = false; plainOwners[d] = null; --plainActive; }
+    if (owner) {
+      owner.busy = false; plainOwners[d] = null; --plainActive;
+      if (residentPolicy && owner.instance && !owner.residentHot) coldResidents.set(owner, true);
+    }
   };
   // This opt-in is for the fixed, host-local import bag only. Never share
   // WebAssembly.Instance across a VM, Worker, memory, or table boundary.
@@ -529,6 +547,9 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     plain: entryPcPlain, held: entryPcBytes, entries: entryPcEntries, evictions: 0,
     compiles: entryPcCompiles, instances: entryPcInstances, admissionRejects: entryPcAdmissionRejects,
     invalid: entryPcInvalid, closed: entryPcClosed, reused, movedReuse, retained, stateful,
+    residentPolicy: residentPolicy ? {limit:residentLimit, admissions:residentAdmissions,
+      evictions:residentEvictions, rejects:residentRejects, hits:residentHits,
+      promotions:residentPromotions, hot:residentHot, idleCold:coldResidents.size} : null,
     plainExact: plainExactModules ? {hits:plainHits, installedHits:plainInstalledHits, misses:plainMisses,
       entries:plainEntries, held:plainBytes, admissionRejects:plainAdmissionRejects,
       stateless:plainStateless, reused:plainReused, retained:plainRetained, active:plainActive,
@@ -537,6 +558,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   const closeEntryPc = () => {
     if (!entryPcBuckets || entryPcClosed) return;
     entryPcBuckets.clear();
+    coldResidents?.clear();
+    residentHot = 0;
     retained = 0;
     entryPcEntries = 0;
     entryPcBytes = 0;
@@ -634,7 +657,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
           if (entry.base !== base) ++entryPcMoved;
           // Only a frame-sourced entry tolerates a change of address.
           const moved = entry.base !== base;
-          return {compiled:entry.compiled, base, frame, moved,
+          return {compiled:entry.compiled, base, frame, moved, hit:true, record:entry,
             cached:frame || !moved ? entry.instance : null};
         }
       }
@@ -644,7 +667,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     const compiled = new WebAssembly.Module(bytes.subarray(0, end));
     validateCompiledImports(compiled);
     validateEntryPcImports(compiled, !frame, frame);
-    return {compiled, base, hash, bytes, end, frame, shareable};
+    return {compiled, base, hash, bytes, end, frame,
+      shareable:shareable && (!residentPolicy || !frame || plainImportsFixed(compiled))};
   };
   const admitEntryModule = (entry, instance) => {
     if ((!entry.plain && entry.base === undefined) || !entry.bytes) return null;
@@ -662,13 +686,18 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       : {compiled: entry.compiled, base: entry.base, frame:entry.frame, bytes: entry.bytes.slice(0, entry.end)};
     // Instance count and bytes are bounded independently of table capacity.
     if (!entry.plain && reuseInstances && !entry.shareable) ++stateful;
-    if (!entry.plain && reuseInstances && entry.shareable && retained < 8192) {
-      record.instance = instance;
-      ++retained;
-    }
-    if (entry.plain && plainStateless) {
-      if (!entry.shareable) ++plainIneligible;
-      else if (retained < 8192) {
+    if (entry.plain && plainStateless && !entry.shareable) ++plainIneligible;
+    if (residentPolicy) {
+      // The frame proof excludes private state and checks imports against
+      // the same fixed host environment. PC-bound globals are never retained.
+      record.residentEligible = entry.plain ? plainStateless && entry.shareable :
+        entry.frame && reuseInstances && entry.shareable;
+    } else {
+      if (!entry.plain && reuseInstances && entry.shareable && retained < 8192) {
+        record.instance = instance;
+        ++retained;
+      }
+      if (entry.plain && plainStateless && entry.shareable && retained < 8192) {
         record.instance = instance;
         record.busy = false;
         ++retained;
@@ -681,6 +710,36 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     entryPcBytes += entry.end;
     if (entry.plain) { ++plainEntries; plainBytes += entry.end; }
     return record;
+  };
+  // Called only after a successful table publication. Eviction drops
+  // the cache's reference, never a published table entry or a busy lease.
+  const retainResident = (record, instance, hit) => {
+    if (!record?.residentEligible) return;
+    if (record.instance) {
+      if (record.instance === instance) ++residentHits;
+      if (hit && !record.residentHot) {
+        coldResidents.delete(record);
+        record.residentHot = true;
+        ++residentPromotions; ++residentHot;
+      }
+      return;
+    }
+    if (retained >= residentLimit) {
+      const victim = coldResidents.keys().next().value;
+      if (!victim) { ++residentRejects; return; }
+      coldResidents.delete(victim);
+      victim.instance = null;
+      --retained;
+      if (victim.plain) --plainRetained;
+      ++residentEvictions;
+    }
+    record.instance = instance;
+    record.busy = false;
+    record.residentHot = hit;
+    ++retained; ++residentAdmissions;
+    if (record.plain) ++plainRetained;
+    if (hit) { ++residentPromotions; ++residentHot; }
+    else coldResidents.set(record, true);
   };
   const compileModuleCached = (u8, ptrIdx, lenIdx) => {
     if (!modCacheEnabled) {
@@ -808,10 +867,12 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         if (entryPc.base === undefined) ++entryPcPlain;
         if (entryPc.plain && entryPc.hit) ++plainInstalledHits;
         const admitted = (entryPc.base !== undefined || entryPc.plain) ? admitEntryModule(entryPc, instance) : null;
+        if (residentPolicy) retainResident(entryPc.plainRecord ?? entryPc.record ?? admitted, instance, !!entryPc.hit);
         if (plainStateless && entryPc.plain) {
           const owner = entryPc.plainRecord ?? admitted;
           if (owner?.instance === instance) {
             owner.busy = true;
+            if (residentPolicy) coldResidents.delete(owner);
             plainOwners[idx] = owner;
             ++plainActive;
           }

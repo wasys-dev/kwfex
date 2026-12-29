@@ -411,3 +411,113 @@ test('plain lease follows live tail-table contents and excludes a foreign table'
     assert.equal(host.entryPcStats().plainExact.reused,Number(same));
   }
 });
+
+
+test('resident budget replaces cold frame instances while preserving live slots and protecting hits', () => {
+  assert.throws(()=>setup({residentInstanceMaxEntries:1}), /requires entry PC instance reuse/);
+  assert.throws(()=>setup({framePc:true,reuseInstances:true,residentInstanceMaxEntries:-1}), /resident instance budget/);
+  assert.throws(()=>setup({framePc:true,reuseInstances:true,entryPcModuleMaxEntries:1,
+    residentInstanceMaxEntries:2}), /resident instance budget/);
+  const {host,table,install,free}=setup({framePc:true,reuseInstances:true,residentInstanceMaxEntries:1});
+  const pc=0x400100n;
+  const a=frameTag(moduleBytes({bound:false,delta:1}),pc);
+  const b=frameTag(moduleBytes({bound:false,delta:2}),pc);
+  const c=frameTag(moduleBytes({bound:false,delta:3}),pc);
+  assert.equal(install(a,0),0);
+  const first=table.get(0);
+  // Replacing a cache reference must not retire the still published slot.
+  assert.equal(install(b,1),0);
+  const second=table.get(1);
+  assert.equal(first(),1n); assert.equal(second(),2n);
+  assert.equal(table.get(0),first);
+  assert.equal(host.entryPcStats().residentPolicy.evictions,1);
+  free(1);
+  assert.equal(install(b,1),0);
+  assert.equal(table.get(1),second);
+  free(1);
+  // The only resident is now hot: a cold arrival cannot displace it.
+  assert.equal(install(c,1),0); assert.equal(table.get(1)(),3n); free(1);
+  free(0);
+  assert.equal(install(a,0),0);
+  assert.notEqual(table.get(0),first); assert.equal(table.get(0)(),1n); free(0);
+  const s=host.entryPcStats();
+  assert.deepEqual([s.retained,s.residentPolicy.limit,s.residentPolicy.evictions,
+    s.residentPolicy.hits,s.residentPolicy.hot],[1,1,1,1,1]);
+  assert.ok(s.residentPolicy.rejects>=2);
+  host.assertShutdown();
+  assert.deepEqual([host.entryPcStats().retained,host.entryPcStats().residentPolicy.hot,
+    host.entryPcStats().residentPolicy.idleCold],[0,0,0]);
+  host.dispose();
+});
+
+test('resident plain leases cannot be evicted while busy or shared across hosts', () => {
+  const opts={plainExactModules:true,plainStateless:true,reuseInstances:true,residentInstanceMaxEntries:1};
+  const one=setup(opts), two=setup(opts);
+  const a=moduleBytes({bound:false,delta:1}), b=moduleBytes({bound:false,delta:2});
+  assert.equal(one.install(a,0),0);
+  const first=one.table.get(0);
+  assert.equal(one.install(b,1),0);
+  assert.equal(one.host.entryPcStats().residentPolicy.evictions,0); // a is busy
+  one.free(1); one.free(0);
+  assert.equal(one.install(b,1),0); // module hit replaces the now idle a
+  const second=one.table.get(1);
+  assert.equal(one.host.entryPcStats().residentPolicy.evictions,1);
+  assert.equal(one.install(b,0),0); // busy plain instance must not be borrowed
+  assert.notEqual(one.table.get(0),second);
+  assert.equal(one.table.get(0)(),2n);
+  assert.equal(two.install(b,0),0);
+  assert.notEqual(two.table.get(0),second);
+  one.free(1); one.free(0); two.free(0);
+  assert.equal(one.install(b,0),0);
+  assert.equal(one.table.get(0),second);
+  assert.notEqual(one.table.get(0),first);
+  one.free(0);
+  assert.equal(one.host.entryPcStats().plainExact.active,0);
+  assert.equal(one.host.entryPcStats().plainExact.reused,1);
+  assert.equal(one.host.entryPcStats().plainExact.busyFallbacks,1);
+  for (const {host} of [one,two]) { host.assertShutdown(); host.dispose(); }
+});
+
+test('resident replacement happens only after successful publication', () => {
+  const rawTable=new WebAssembly.Table({element:'anyfunc',initial:2});
+  let fail=false;
+  const table={length:2,get:i=>rawTable.get(i),set:(i,v)=>{
+    if (fail && v!==null) { fail=false; throw Error('publication failed'); }
+    rawTable.set(i,v);
+  }};
+  const {host,install,free}=setup({table,framePc:true,reuseInstances:true,residentInstanceMaxEntries:1});
+  const pc=0x400100n;
+  const a=frameTag(moduleBytes({bound:false,delta:1}),pc);
+  const b=frameTag(moduleBytes({bound:false,delta:2}),pc);
+  assert.equal(install(a),0);
+  const first=rawTable.get(0); free(0);
+  const before=host.entryPcStats().residentPolicy;
+  fail=true;
+  assert.equal(install(b),-1);
+  assert.deepEqual(host.entryPcStats().residentPolicy,before);
+  assert.equal(rawTable.get(0),null);
+  assert.equal(install(a),0);
+  assert.equal(rawTable.get(0),first); free(0);
+  assert.equal(install(b),0); free(0);
+  // a became hot, so b cannot replace it.
+  assert.equal(host.entryPcStats().residentPolicy.evictions,0);
+  host.assertShutdown(); host.dispose();
+});
+
+test('resident policy excludes PC globals and unapproved or stateful frame imports', () => {
+  const pc=0x400100n;
+  const {host,table,install,free}=setup({framePc:true,reuseInstances:true,residentInstanceMaxEntries:2,
+    runtime:{UnapprovedHelper:()=>0n}});
+  const foreign=moduleBytes({bound:false,badImport:true});
+  const stateful=Uint8Array.from([...header,...type,...func,
+    ...section(6,[1,0x7e,1,0x42,0,0x0b]),...exp(0),...code]);
+  for (const bytes of [bind(moduleBytes(),pc),frameTag(foreign,pc),frameTag(stateful,pc)]) {
+    assert.equal(install(bytes),0);
+    const first=table.get(0); free(0);
+    assert.equal(install(bytes),0);
+    assert.notEqual(table.get(0),first); free(0);
+  }
+  assert.equal(host.entryPcStats().retained,0);
+  assert.equal(host.entryPcStats().residentPolicy.hits,0);
+  host.assertShutdown(); host.dispose();
+});
