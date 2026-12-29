@@ -9,6 +9,9 @@
 #include <SnapshotDispatch.h>
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
 #include <WafexCirSidecar.h>
+#ifndef KWFEX_CIR_HAS_PREVAL
+#define KWFEX_CIR_HAS_PREVAL 0
+#endif
 #endif
 #include <stddef.h>
 #include <stdint.h>
@@ -219,7 +222,26 @@ struct kwfex_frame_pending {
 };
 static struct kwfex_frame_pending frame_pending;
 #endif
-static uint64_t frame_counts[3]; // marked, rebound, rejected
+// ABI: indices 0..2 retain marked, rebound, rejected. Later indices are
+// cumulative diagnostics for the opt-in frame proof. Read as uint64_t[].
+enum kwfex_frame_count_index {
+    FRAME_MARKED = 0, FRAME_REBOUND, FRAME_REJECTED,
+    FRAME_FLAG, FRAME_CLAIMED, FRAME_COMPILE_OK,
+    FRAME_RECORD_ENTER, FRAME_RECORD_OK, FRAME_INSTALL_ENTER, FRAME_ARMED,
+    FRAME_SLOT_ENTER, FRAME_SLOT_VERIFIED, FRAME_SLOT_PUBLISHED,
+    FRAME_ADAPTER_RETURN, FRAME_PERSISTENT, FRAME_RECEIPT_MATCH,
+    FRAME_CERT_ATTEMPT, FRAME_CERT_OK,
+    FRAME_NO_CLAIM, FRAME_BAD_COMPILE_COUNT, FRAME_BAD_COMPILE_OUTPUT,
+    FRAME_BAD_COMPILE_EPOCH, FRAME_BAD_RECORD_RESULT, FRAME_BAD_ADAPTER,
+    FRAME_BAD_SOURCE_ID, FRAME_BAD_SOURCE_LENGTH, FRAME_BAD_SOURCE_BYTES,
+    FRAME_BAD_PENDING, FRAME_BAD_EPOCH, FRAME_BAD_DESCRIPTOR, FRAME_BAD_MODE,
+    FRAME_BAD_PAGE, FRAME_BAD_PAGE_GENERATION, FRAME_BAD_COUNT, FRAME_BAD_HASH,
+    FRAME_NOT_RECORDED, FRAME_WRITABLE, FRAME_BAD_INSTALL_OUTPUT, FRAME_BAD_SLOT_BYTES,
+    FRAME_SLOT_FAILED, FRAME_ADAPTER_FAILED, FRAME_TRANSIENT,
+    FRAME_NO_SLOT_RECEIPT, FRAME_RECEIPT_MISMATCH, FRAME_RETRY_FLUSH,
+    FRAME_CERT_FAILED, FRAME_DISCARDED, FRAME_COUNT
+};
+static uint64_t frame_counts[FRAME_COUNT];
 
 __attribute__((export_name("kwfex_abi10_frame_counts")))
 uintptr_t kwfex_abi10_frame_counts(void) {
@@ -299,6 +321,10 @@ static uint64_t cir_churn_diag[3];
 static uint32_t cir_anti_churn_requested;
 static uint64_t cir_chain_diag[4];
 static uint32_t cir_chain_requested;
+#if KWFEX_CIR_HAS_PREVAL
+static uint64_t cir_preval_diag[2];
+static uint32_t cir_preval_requested;
+#endif
 static uint64_t cir_trace_count_out;
 static struct WafexCirTraceEvent cir_trace_linear[WAFEX_CIR_TRACE_CAP];
 #endif
@@ -966,13 +992,21 @@ static int frame_equal(const unsigned char *a, const unsigned char *b,
 // Invalidate the lease at every retry, abandoned compile and dispatch exit.
 static void frame_discard(struct abi10_call *call) {
     if (frame_pending.owner != call) return;
-    if (frame_pending.requested) ++frame_counts[2];
+    if (frame_pending.requested) {
+        ++frame_counts[FRAME_REJECTED];
+        ++frame_counts[FRAME_DISCARDED];
+    }
     frame_pending.owner = 0;
     frame_pending.requested = 0;
     frame_pending.recorded = 0;
     frame_pending.armed = 0;
     frame_pending.installed_handle = 0;
     frame_pending.installed_slot = 0;
+}
+
+static void frame_fail(struct abi10_call *call, enum kwfex_frame_count_index reason) {
+    ++frame_counts[reason];
+    frame_discard(call);
 }
 
 static int frame_claim(struct abi10_call *call, uint64_t pc,
@@ -1005,20 +1039,36 @@ static int frame_claim(struct abi10_call *call, uint64_t pc,
     return 1;
 }
 
-static int frame_prepared_matches(struct abi10_call *call, uint64_t pc) {
+// The descriptor covers the full authorized snapshot, not just the decoded
+// prefix. mode0_describe_block sets both generation fields from coarse_code_gen.
+// Return the first failed check; zero means the original checks all passed.
+static enum kwfex_frame_count_index frame_prepared_reason(
+    struct abi10_call *call, uint64_t pc) {
     const struct WafexExtCachePrepared *p = &wafex_cache.prepared;
-    return frame_pending.owner == call && frame_pending.requested &&
-           frame_pending.pc == pc && call && call->tracker &&
-           frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker)) &&
-           p->valid && p->as_id == frame_pending.epoch.as_id &&
-           p->mode == call->state->enabled_isa && p->guest_pc == pc &&
-           p->code_gen == frame_pending.epoch.coarse_code_gen &&
-           p->page_count == 1u && !p->effective_writable &&
-           !p->pages[0].writable && !p->need_data_cache_flush &&
-           p->pages[0].guest_page_base == (pc & ~ABI10_PAGE_MASK) &&
-           p->pages[0].phys_pfn != 0u && p->pages[0].phys_pfn != ~0ull &&
-           p->block_count == frame_pending.decoded && p->source_hash_valid == 1u &&
-           p->source_len == frame_pending.length;
+    if (!call || !call->tracker || !call->state || frame_pending.owner != call ||
+        !frame_pending.requested || frame_pending.pc != pc)
+        return FRAME_BAD_PENDING;
+    if (!frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker)))
+        return FRAME_BAD_EPOCH;
+    if (!p->valid || p->as_id != frame_pending.epoch.as_id ||
+        p->guest_pc != pc || p->code_gen != frame_pending.epoch.coarse_code_gen)
+        return FRAME_BAD_DESCRIPTOR;
+    if (p->mode != call->state->enabled_isa)
+        return FRAME_BAD_MODE;
+    if (p->page_count != 1u || p->effective_writable ||
+        p->pages[0].writable || p->need_data_cache_flush ||
+        p->pages[0].guest_page_base != (pc & ~ABI10_PAGE_MASK) ||
+        !p->pages[0].phys_pfn || p->pages[0].phys_pfn == ~0ull)
+        return FRAME_BAD_PAGE;
+    if (p->pages[0].page_generation != frame_pending.epoch.coarse_code_gen)
+        return FRAME_BAD_PAGE_GENERATION;
+    if (p->block_count != frame_pending.decoded)
+        return FRAME_BAD_COUNT;
+    if (p->source_hash_valid != 1u)
+        return FRAME_BAD_HASH;
+    if (p->source_len != frame_pending.length)
+        return FRAME_BAD_SOURCE_LENGTH;
+    return 0;
 }
 #endif
 
@@ -1106,23 +1156,30 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
                                 consumed > 0u && consumed <= length;
         call->last_consumed_bytes = valid_count ? consumed : 0u;
         if (cb & KWFEX_FRAME_SOURCE_BIT) {
+            ++frame_counts[FRAME_FLAG];
             if (!frame_claimed) {
-                ++frame_counts[2];
+                ++frame_counts[FRAME_REJECTED];
+                ++frame_counts[FRAME_NO_CLAIM];
             } else {
+                ++frame_counts[FRAME_CLAIMED];
                 frame_pending.requested = 1u;
                 if (!valid_count || !out_decoded || !*out_decoded ||
-                    *out_decoded > bounded_limit || (unsigned)result > wasm_capacity ||
-                    result < 8 || !wasm_bytes || wasm_bytes[0] != 0u ||
-                    wasm_bytes[1] != 0x61u || wasm_bytes[2] != 0x73u ||
-                    wasm_bytes[3] != 0x6du ||
-                    !frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker))) {
-                    frame_discard(call);
+                    *out_decoded > bounded_limit) {
+                    frame_fail(call, FRAME_BAD_COMPILE_COUNT);
+                } else if ((unsigned)result > wasm_capacity || result < 8 ||
+                           !wasm_bytes || wasm_bytes[0] != 0u ||
+                           wasm_bytes[1] != 0x61u || wasm_bytes[2] != 0x73u ||
+                           wasm_bytes[3] != 0x6du) {
+                    frame_fail(call, FRAME_BAD_COMPILE_OUTPUT);
+                } else if (!frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker))) {
+                    frame_fail(call, FRAME_BAD_COMPILE_EPOCH);
                 } else {
                     frame_pending.consumed = consumed;
                     frame_pending.output = wasm_bytes;
                     frame_pending.output_length = (unsigned)result;
                     frame_pending.decoded = *out_decoded;
                     __builtin_memcpy(frame_pending.wasm, wasm_bytes, (unsigned)result);
+                    ++frame_counts[FRAME_COMPILE_OK];
                 }
             }
         } else {
@@ -1321,18 +1378,34 @@ static int mode0_install_module(void *user_data, const void *bytes,
     if (out_handle) *out_handle = 0;
     if (out_function) *out_function = 0;
     if (out_table_slot) *out_table_slot = 0;
+#if KWFEX_FRAME_CERT_ENABLED
+    // A receipt belongs to the most recent install attempt only. In particular,
+    // a failed retry must not leave an earlier successful handle behind.
+    const int frame_armed = active_call && frame_pending.owner == active_call &&
+                            frame_pending.armed;
+    if (frame_armed) {
+        frame_pending.installed_handle = 0;
+        frame_pending.installed_slot = 0;
+        ++frame_counts[FRAME_SLOT_ENTER];
+    }
+#endif
     if (!active_call || length > UINT32_MAX || !out_handle ||
-        !out_function || !out_table_slot) return SLOT_INVALID;
+        !out_function || !out_table_slot) {
+#if KWFEX_FRAME_CERT_ENABLED
+        if (frame_armed) ++frame_counts[FRAME_SLOT_FAILED];
+#endif
+        return SLOT_INVALID;
+    }
     const void *install_bytes = bytes;
 #if KWFEX_FRAME_CERT_ENABLED
-    const int frame_armed = frame_pending.owner == active_call && frame_pending.armed;
     if (frame_armed) {
         if (bytes == frame_pending.output && length == frame_pending.output_length &&
             frame_equal((const unsigned char *)bytes, frame_pending.wasm, (unsigned)length)) {
             // Publish exactly the privately captured compiler output.
             install_bytes = frame_pending.wasm;
+            ++frame_counts[FRAME_SLOT_VERIFIED];
         } else {
-            frame_discard(active_call);
+            frame_fail(active_call, FRAME_BAD_SLOT_BYTES);
         }
     }
 #endif
@@ -1351,9 +1424,12 @@ static int mode0_install_module(void *user_data, const void *bytes,
         *out_table_slot = 0;
         active_call->retry_after_flush = 1;
 #if KWFEX_FRAME_CERT_ENABLED
-        frame_discard(active_call);
+        if (frame_pending.owner == active_call && frame_pending.requested)
+            frame_fail(active_call, FRAME_RETRY_FLUSH);
+        else
+            frame_discard(active_call);
 #endif
-        return SLOT_HOST_FAIL;
+        return 0;
     }
 #if KWFEX_FRAME_CERT_ENABLED
     if (frame_pending.owner == active_call && frame_pending.armed &&
@@ -1361,6 +1437,9 @@ static int mode0_install_module(void *user_data, const void *bytes,
         *out_handle && *out_table_slot && *out_function) {
         frame_pending.installed_handle = *out_handle;
         frame_pending.installed_slot = *out_table_slot;
+        ++frame_counts[FRAME_SLOT_PUBLISHED];
+    } else if (frame_pending.owner == active_call && frame_pending.armed) {
+        ++frame_counts[FRAME_SLOT_FAILED];
     }
 #endif
     return (int)status;
@@ -1379,15 +1458,24 @@ static int mode0_install_block(void *opaque, uint64_t guest_pc,
     struct abi10_call *call = active_call;
     if (frame_pending.owner == call && call && frame_pending.requested) {
         const struct WafexExtCachePrepared *p = &wafex_cache.prepared;
-        if (opaque == &wafex_adapter && frame_pending.recorded &&
-            frame_prepared_matches(call, guest_pc) && !writable &&
-            p->mode == frame_pending.mode && p->pages[0].phys_pfn == frame_pending.pfn &&
-            p->pages[0].page_generation == frame_pending.page_gen &&
-            bytes == frame_pending.output && length == frame_pending.output_length &&
-            frame_equal(bytes, frame_pending.wasm, length)) {
-            frame_pending.armed = 1u;
+        enum kwfex_frame_count_index reason = 0;
+        ++frame_counts[FRAME_INSTALL_ENTER];
+        if (opaque != &wafex_adapter) reason = FRAME_BAD_ADAPTER;
+        else if (!frame_pending.recorded) reason = FRAME_NOT_RECORDED;
+        else if ((reason = frame_prepared_reason(call, guest_pc)) != 0) { }
+        else if (writable) reason = FRAME_WRITABLE;
+        else if (p->mode != frame_pending.mode ||
+                 p->pages[0].phys_pfn != frame_pending.pfn ||
+                 p->pages[0].page_generation != frame_pending.page_gen)
+            reason = FRAME_BAD_DESCRIPTOR;
+        else if (bytes != frame_pending.output || length != frame_pending.output_length ||
+                 !frame_equal(bytes, frame_pending.wasm, length))
+            reason = FRAME_BAD_INSTALL_OUTPUT;
+        if (reason) {
+            frame_fail(call, reason);
         } else {
-            frame_discard(call);
+            frame_pending.armed = 1u;
+            ++frame_counts[FRAME_ARMED];
         }
     }
 #endif
@@ -1396,24 +1484,44 @@ static int mode0_install_block(void *opaque, uint64_t guest_pc,
         out_table_slot, out_function, out_count, out_persistent);
 #if KWFEX_FRAME_CERT_ENABLED
     if (call && frame_pending.owner == call && frame_pending.requested) {
-        // A rebind, transient result, retry, or failed publication cannot
-        // inherit this compiler proof. The Wafex API also checks freshness.
-        const int published = frame_pending.armed && !call->retry_after_flush &&
-            adapter_install_block_result == WafexPersistentBlockReady &&
-            out_persistent && *out_persistent && out_handle && out_table_slot &&
-            out_function && *out_function && out_count &&
-            *out_count == frame_pending.decoded &&
-            frame_pending.installed_handle && frame_pending.installed_slot &&
-            *out_handle == frame_pending.installed_handle &&
-            *out_table_slot == frame_pending.installed_slot &&
-            frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker));
-        if (published && WafexExtCacheCertifyFrameRelative(
-                &wafex_cache, frame_pending.epoch.as_id, frame_pending.mode, guest_pc,
-                *out_handle, *out_table_slot, frame_pending.source, frame_pending.length)) {
-            ++frame_counts[0];
-            frame_pending.requested = 0u;
+        // A successful adapter return may have reused an existing slot without
+        // calling install_module. That is not a receipt for this compilation.
+        ++frame_counts[FRAME_ADAPTER_RETURN];
+        enum kwfex_frame_count_index reason = 0;
+        if (!frame_pending.armed) reason = FRAME_BAD_PENDING;
+        else if (call->retry_after_flush) reason = FRAME_RETRY_FLUSH;
+        else if (adapter_install_block_result != WafexPersistentBlockReady)
+            reason = FRAME_ADAPTER_FAILED;
+        else if (!out_persistent || !*out_persistent) reason = FRAME_TRANSIENT;
+        else {
+            ++frame_counts[FRAME_PERSISTENT];
+            if (!out_handle || !out_table_slot || !out_function || !*out_function ||
+                !out_count || *out_count != frame_pending.decoded)
+                reason = FRAME_BAD_COUNT;
+            else if (!frame_pending.installed_handle || !frame_pending.installed_slot)
+                reason = FRAME_NO_SLOT_RECEIPT;
+            else if (*out_handle != frame_pending.installed_handle ||
+                     *out_table_slot != frame_pending.installed_slot ||
+                     (uint64_t)(uintptr_t)*out_function != *out_table_slot)
+                reason = FRAME_RECEIPT_MISMATCH;
+            else if (!frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker)))
+                reason = FRAME_BAD_EPOCH;
         }
-        frame_discard(call);
+        if (!reason) {
+            ++frame_counts[FRAME_RECEIPT_MATCH];
+            ++frame_counts[FRAME_CERT_ATTEMPT];
+            if (WafexExtCacheCertifyFrameRelative(
+                    &wafex_cache, frame_pending.epoch.as_id, frame_pending.mode, guest_pc,
+                    *out_handle, *out_table_slot, frame_pending.source, frame_pending.length)) {
+                ++frame_counts[FRAME_MARKED];
+                ++frame_counts[FRAME_CERT_OK];
+                frame_pending.requested = 0u;
+            } else {
+                reason = FRAME_CERT_FAILED;
+            }
+        }
+        if (reason) frame_fail(call, reason);
+        else frame_discard(call);
     }
 #endif
     return adapter_install_block_result;
@@ -1513,17 +1621,25 @@ static int mode0_record_consumed_source(void *opaque, uint64_t guest_pc,
 #if KWFEX_FRAME_CERT_ENABLED
     struct abi10_call *call = active_call;
     if (call && frame_pending.owner == call && frame_pending.requested) {
-        if (result && adapter == &wafex_adapter && frame_pending.input == guest_bytes &&
-            frame_pending.length == guest_length && frame_pending.consumed == consumed_bytes &&
-            frame_equal(guest_bytes, frame_pending.source, guest_length) &&
-            frame_prepared_matches(call, guest_pc)) {
+        ++frame_counts[FRAME_RECORD_ENTER];
+        enum kwfex_frame_count_index reason = 0;
+        if (!result) reason = FRAME_BAD_RECORD_RESULT;
+        else if (adapter != &wafex_adapter) reason = FRAME_BAD_ADAPTER;
+        else if (frame_pending.input != guest_bytes) reason = FRAME_BAD_SOURCE_ID;
+        else if (frame_pending.length != guest_length ||
+                 frame_pending.consumed != consumed_bytes) reason = FRAME_BAD_SOURCE_LENGTH;
+        else if (!frame_equal(guest_bytes, frame_pending.source, guest_length))
+            reason = FRAME_BAD_SOURCE_BYTES;
+        else reason = frame_prepared_reason(call, guest_pc);
+        if (reason) {
+            frame_fail(call, reason);
+        } else {
             const struct WafexExtCachePrepared *p = &wafex_cache.prepared;
             frame_pending.mode = p->mode;
             frame_pending.pfn = p->pages[0].phys_pfn;
             frame_pending.page_gen = p->pages[0].page_generation;
             frame_pending.recorded = 1u;
-        } else {
-            frame_discard(call);
+            ++frame_counts[FRAME_RECORD_OK];
         }
     }
 #endif
@@ -1795,6 +1911,9 @@ static int initialize_mode0_cache(void) {
         if (!WafexCirSidecarSetGhostEnabled(&cir_sidecar, cir_ghost_requested)) return 0;
         if (!WafexCirSidecarSetAntiChurnEnabled(&cir_sidecar, cir_anti_churn_requested)) return 0;
         if (!WafexCirSidecarSetChainMode(&cir_sidecar, cir_chain_requested)) return 0;
+#if KWFEX_CIR_HAS_PREVAL
+        if (!WafexCirSidecarSetPrevalEnabled(&cir_sidecar, cir_preval_requested)) return 0;
+#endif
         _Static_assert(sizeof(snapshot_hooks) >= WAFEX_SNAPSHOT_DISPATCH_CIR_SIDECAR_SIZE,
                        "Experimental cold IR requires matching dispatch hooks");
         snapshot_hooks.cir_sidecar = &cir_sidecar;
@@ -2567,7 +2686,7 @@ uint32_t kwfex_abi10_write_policy(uint32_t policy) {
 
 __attribute__((export_name("kwfex_abi10_cir_chain_set_enabled")))
 uint32_t kwfex_abi10_cir_chain_set_enabled(uint32_t mode) {
-    if (mode > 2u || active_call) return 0u;
+    if (mode > (KWFEX_CIR_HAS_PREVAL ? 3u : 2u) || active_call) return 0u;
     if (initialized && !WafexCirSidecarSetChainMode(&cir_sidecar, mode))
         return 0u;
     cir_chain_requested = mode;
@@ -2583,6 +2702,24 @@ uintptr_t kwfex_abi10_cir_chain_stats(void) {
     return (uintptr_t)cir_chain_diag;
 }
 
+#if KWFEX_CIR_HAS_PREVAL
+__attribute__((export_name("kwfex_abi10_cir_preval_set_enabled")))
+uint32_t kwfex_abi10_cir_preval_set_enabled(uint32_t enabled) {
+    if (enabled > 1u || active_call) return 0u;
+    if (initialized && !WafexCirSidecarSetPrevalEnabled(&cir_sidecar, enabled))
+        return 0u;
+    cir_preval_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_preval_stats")))
+uintptr_t kwfex_abi10_cir_preval_stats(void) {
+    cir_preval_diag[0] = initialized ? cir_sidecar.preval_enabled : cir_preval_requested;
+    cir_preval_diag[1] = cir_sidecar.stats.preval_hits;
+    return (uintptr_t)cir_preval_diag;
+}
+
+#endif
 __attribute__((export_name("kwfex_abi10_cir_stage_draft")))
 uint32_t kwfex_abi10_cir_stage_draft(uint64_t pc, uint32_t guest_len,
                                      const uint8_t *cir3_bytes, uint32_t cir3_len) {

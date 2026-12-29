@@ -289,6 +289,9 @@ if [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]; then
   echo "CAPABILITY_DETECTED WAFEX_CIR_SIDECAR_CAP=$cir_sidecar_cap"
   common+=(-DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 "-DWAFEX_CIR_SIDECAR_CAP=${cir_sidecar_cap}u"
     -I"$WAFEX_CPU/cir-linux/Dispatcher" -I"$WAFEX_CPU/cir-linux/Runtime")
+  if grep -q 'WafexCirSidecarSetPrevalEnabled' "$WAFEX_CPU/cir-linux/Dispatcher/WafexCirSidecar.h"; then
+    common+=(-DKWFEX_CIR_HAS_PREVAL=1)
+  fi
   members+=("$WAFEX_CPU/cir-linux/cold.o")
   stack_audit_objects+=("$WAFEX_CPU/cir-linux/cold.o")
 fi

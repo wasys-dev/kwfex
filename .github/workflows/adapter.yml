@@ -145,7 +145,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wasys-dev/wafex
-          ref: db970148e4a1271366dc771b11e4cf6cf186fa4d
+          ref: 5d23da46575daa8d1350cb2557c15120eb035750
           path: engine
           sparse-checkout: Source/Interface/Core
           persist-credentials: false
@@ -155,7 +155,7 @@ jobs:
             -Wall -Wextra -Werror -Wno-override-module -fsyntax-only \
             -Ikernel/include -Iengine/Source -Iengine/Source/Interface/Core/{Runtime,Dispatcher} \
             -Iinclude -Ibackends/wafex/wasm -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 \
-            -DWAFEX_CIR_SIDECAR_CAP=32768u -DWAFEX_EXT_CACHE_CHAIN_CAP=64u \
+            -DKWFEX_CIR_HAS_PREVAL=1 -DWAFEX_CIR_SIDECAR_CAP=32768u -DWAFEX_EXT_CACHE_CHAIN_CAP=64u \
             -DWAFEX_EXT_CACHE_CAP=65536u -DWAFEX_EXT_CACHE_L1_CAP=8192u \
             -DWAFEX_RESOLVED_TAIL_CACHE_SIZE=1024u -DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1 \
             -DKWFEX_EXT_CACHE_HAS_C1W88_TELEMETRY=1 -DKWFEX_EXT_CACHE_HAS_DEFER_COMPILE_HASH=1 \
