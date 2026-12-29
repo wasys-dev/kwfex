@@ -57,8 +57,6 @@ jobs:
           CMPL17="$(find "$OUT/k17" -name 'compiler.wasm' -type f | head -n 1 || true)"
           if [[ -n "$CMPL17" ]]; then cp -f "$CMPL17" "$OUT/wafex/compiler.wasm"; fi
           # Fix exited ReferenceError in patch
-          sed -i 's/|| exited?.error?.stack//g' test/wafex/z2-w602-patch.py
-          sed -i 's/if (exit?.error?.stack /if (exit.reason !== "halt" \&\& exit?.error?.stack /g' test/wafex/z2-w602-patch.py
           python3 test/wafex/z2-w602-patch.py
           K64="$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)"
           K32="$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)"
