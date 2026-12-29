@@ -399,9 +399,9 @@ python3 "$here/../../test/wafex/verify-wasm-stack.py" "$wasm_objdump" \
 [[ $("$tc/llvm-nm" "$out/abi10_cpu_backend.o" | awk '$2 == "T" && $3 ~ /^kw_x64_/ { n++ } END { print n+0 }') == 12 ]] || {
   echo "ABI 10 adapter does not define exactly twelve kw_x64_* entries" >&2; exit 1;
 }
+bridge_symbols=$("$tc/llvm-nm" --defined-only "$out/abi10_mtrack_wire_bridge.o")
 for symbol in kwfex_code_describe_page_v1 kwfex_code_write_begin kwfex_code_write_commit; do
-  "$tc/llvm-nm" --defined-only "$out/abi10_mtrack_wire_bridge.o" |
-    grep -Eq "[[:space:]][Tt][[:space:]]+$symbol$" || {
+  grep -Eq "[[:space:]][Tt][[:space:]]+$symbol$" <<<"$bridge_symbols" || {
       echo "KWFEX MTrack bridge does not define $symbol" >&2; exit 1;
     }
 done
@@ -414,9 +414,9 @@ rm -f "$archive"
   "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" \
   "$out/abi10_mtrack_wire_bridge.o" "$out/mm_invalidation.o" \
   "$out/kwfex_abi10_forwarders.o" "$out/slot_manager.o"
+archive_symbols=$("$tc/llvm-nm" --defined-only "$archive")
 for symbol in kwfex_code_describe_page_v1 kwfex_code_write_begin kwfex_code_write_commit; do
-  "$tc/llvm-nm" --defined-only "$archive" |
-    grep -Eq "[[:space:]][Tt][[:space:]]+$symbol$" || {
+  grep -Eq "[[:space:]][Tt][[:space:]]+$symbol$" <<<"$archive_symbols" || {
       echo "hybrid archive is missing a strong definition of $symbol" >&2; exit 1;
     }
 done
