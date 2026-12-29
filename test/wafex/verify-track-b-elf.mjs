@@ -40,8 +40,8 @@ assert(['0', '1'].includes(WAFEX_PRERA_CIR), 'WAFEX_PRERA_CIR must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_READ_ONLY), 'WAFEX_CIR_READ_ONLY must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_STRICT_REBIND), 'WAFEX_CIR_STRICT_REBIND must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_ANTI_CHURN), 'WAFEX_CIR_ANTI_CHURN must be 0 or 1');
-assert(['0', '1', '2'].includes(WAFEX_CIR_COLD_SINGLE_BLOCK),
-  'WAFEX_CIR_COLD_SINGLE_BLOCK must be 0, 1, or 2');
+assert(['0', '1', '2', '3'].includes(WAFEX_CIR_COLD_SINGLE_BLOCK),
+  'WAFEX_CIR_COLD_SINGLE_BLOCK must be 0, 1, 2, or 3');
 const cirEnabled = WAFEX_PRERA_CIR === '1';
 const cirReadOnly = WAFEX_CIR_READ_ONLY === '1';
 const cirStrictRebind = WAFEX_CIR_STRICT_REBIND === '1';
@@ -350,8 +350,10 @@ Kernel.prototype.imports = function () {
           ++cirAttempts;
           ++compilerInvocations;
           const coldMultiblock = cirColdSingleBlock === 0 ? multiblockEnabled : false;
-          const coldTailChain = cirColdSingleBlock === 0 ? tailChainingEnabled : false;
-          const coldHoist = cirColdSingleBlock === 0 ? hoistFastMem : false;
+          const coldTailChain = (cirColdSingleBlock === 0 || cirColdSingleBlock === 3)
+            ? tailChainingEnabled : false;
+          const coldHoist = (cirColdSingleBlock === 0 || cirColdSingleBlock === 3)
+            ? hoistFastMem : false;
           const coldInlineTlb = cirColdSingleBlock === 0 ? inlineTlb : false;
           const cold = compiler.compile(pc, guestBytes,
             coldMultiblock ? requestedLimit : Math.min(32, requestedLimit),
