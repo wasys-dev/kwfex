@@ -12,6 +12,7 @@ const {OUT, UNKERNEL, WAFEX_CPU, SLOT_HOST, EXPECTED_OUT,
        REQUIRE_CODECACHE_INVALIDATIONS = '0',
        REQUIRE_PFN_REBIND = '0',
        PHASE_STATS = '0',
+       KWFEX_H3_Z2_MASK,
        WAFEX_MODE0_CACHE = '0',
        WAFEX_MULTIBLOCK = '0',
        WAFEX_DISPATCH_MODE = '',
@@ -55,6 +56,9 @@ assert(['0', '1'].includes(REQUIRE_MULTI_BB), 'REQUIRE_MULTI_BB must be 0 or 1')
 assert(['0', '1'].includes(REQUIRE_DIRECT_TAIL_HITS),
   'REQUIRE_DIRECT_TAIL_HITS must be 0 or 1');
 const mode0Enabled = WAFEX_MODE0_CACHE === '1';
+assert(KWFEX_H3_Z2_MASK === undefined || ['0', '4'].includes(KWFEX_H3_Z2_MASK),
+  'KWFEX_H3_Z2_MASK must be 0 or 4');
+assert(KWFEX_H3_Z2_MASK === undefined || mode0Enabled, 'H3 drain requires mode 0');
 const requestedDispatchMode = WAFEX_DISPATCH_MODE === ''
   ? (WAFEX_MULTIBLOCK === '1' ? 2 : 0) : Number(WAFEX_DISPATCH_MODE);
 assert(requestedDispatchMode === 0 || mode0Enabled,
@@ -255,6 +259,7 @@ let memory = null, kernelRef = null, serial = '';
 const trace = [];
 let compileRequests = 0, compilerInvocations = 0, compiledBlocks = 0, compiledBlocksChecked = 0;
 let cirEnabledDone = false, cirRebindDone = false, cirAntiChurnDone = false;
+let h3DrainConfigured = false;
 let cirAttempts = 0, cirStaged = 0, cirNeedPage = 0, cirDeclined = 0;
 let cirStageRejected = 0, cirBytesTooLarge = 0, cirJitFallbackAfterDecline = 0;
 const cirDeclineReasons = {};
@@ -307,6 +312,14 @@ Kernel.prototype.imports = function () {
   all.unkernel.kw_host_jit_free = hostRuntime.imports.kw_host_jit_free;
   all.wafex = {
     mode0_enabled: () => {
+      if (KWFEX_H3_Z2_MASK !== undefined && !h3DrainConfigured) {
+        const e = kernelRef.exports, mask = Number(KWFEX_H3_Z2_MASK);
+        assert.equal(typeof e.kwfex_abi10_z2_optin_set, 'function', 'missing H3 drain setter');
+        assert.equal(typeof e.kwfex_abi10_z2_optin_get, 'function', 'missing H3 drain getter');
+        assert.equal(Number(e.kwfex_abi10_z2_optin_set(mask)), mask, 'H3 drain set failed');
+        assert.equal(Number(e.kwfex_abi10_z2_optin_get()), mask, 'H3 drain readback failed');
+        h3DrainConfigured = true;
+      }
       if (cirEnabled && cirStrictRebind && !cirRebindDone) {
         cirRebindDone = true;
         assert.equal(typeof kernelRef.exports.kwfex_abi10_cir_rebind_set_enabled, 'function',
@@ -708,6 +721,17 @@ const flushDiag = kernelRef.exports.kwfex_abi10_flush_diag
       new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_flush_diag()), 28),
       Number).map((v, i) => [flushDiagNames[i], v]))
   : null;
+let h3Drain = null;
+if (KWFEX_H3_Z2_MASK !== undefined) {
+  assert(h3DrainConfigured, 'H3 drain configuration was never applied');
+  assert.equal(typeof kernelRef.exports.kwfex_abi10_h3_drain_stats, 'function', 'missing H3 drain stats');
+  const ptr = Number(kernelRef.exports.kwfex_abi10_h3_drain_stats());
+  const values = Array.from(new BigUint64Array(memory.buffer, ptr, 6), Number);
+  h3Drain = Object.fromEntries(['mask', 'rebindableEmitted', 'rebindableDelivered',
+    'pollOverflows', 'hashMismatches', 'pfnRebindHits'].map((name, i) => [name, values[i]]));
+  assert.equal(h3Drain.mask, Number(KWFEX_H3_Z2_MASK), 'H3 drain mask changed');
+  if (h3Drain.mask === 4) assert(h3Drain.rebindableDelivered > 0, 'no rebindable events delivered');
+}
 const phaseStats = {};
 if (PHASE_STATS === '1') {
   let previous = Array(9).fill(0);
@@ -838,6 +862,7 @@ const report = {
   slotReleased: slots[2],
   exitReasons,
   flushDiag,
+  h3Drain,
   mmFastpathTelemetry: {
     bloomSkipHits: typeof kernelRef.exports?.kwfex_abi10_bloom_skip_hits === 'function'
       ? Number(kernelRef.exports.kwfex_abi10_bloom_skip_hits())

@@ -114,6 +114,24 @@ if (( REQUIRE_TAIL_TARGET )) && [[ $WAFEX_PACKAGE != wafex-v1.9.3-external ]] &&
   exit 2
 fi
 codecache_sha=$(sha256sum "$WAFEX_CPU/codecache.o" | awk '{print $1}')
+KWFEX_H3_DRAIN=${KWFEX_H3_DRAIN:-0}
+[[ $KWFEX_H3_DRAIN == 0 || $KWFEX_H3_DRAIN == 1 ]] || { echo "KWFEX_H3_DRAIN must be 0 or 1" >&2; exit 2; }
+if [[ $KWFEX_H3_DRAIN == 1 ]]; then
+  [[ $WAFEX_PACKAGE == wafex-ci-external ]] || { echo "H3 drain requires the paired CI runtime" >&2; exit 2; }
+  grep -Eq '[[:space:]][DR][[:space:]]+WafexExtCacheSupportsMultiBatchDrainV1$' <<< "$codecache_symbols" || {
+    echo "H3 drain requires the multi-batch marker in codecache.o ($codecache_sha)" >&2; exit 2;
+  }
+  grep -Eq '[[:space:]]T[[:space:]]+WafexExtCacheSyncInvalidation$' <<< "$codecache_symbols" || {
+    echo "H3 drain requires WafexExtCacheSyncInvalidation" >&2; exit 2;
+  }
+  header="$WAFEX_CPU/ExternalCodeCacheFreestanding.h"
+  grep -Eq 'WafexExtCacheInvKernelWriteRebindable[[:space:]]*=[[:space:]]*8u' "$header" &&
+    grep -Eq '#define[[:space:]]+WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE[[:space:]]+1' "$header" &&
+    grep -q 'rebind_hash_mismatches' "$header" || {
+    echo "H3 drain requires the kernel-write rebind and revalidation ABI" >&2; exit 2;
+  }
+  echo "H3_DRAIN_ABI_VERIFIED codecache_sha256=$codecache_sha marker=WafexExtCacheSupportsMultiBatchDrainV1 rebind_kind=8"
+fi
 if [[ -n $EXPECTED_CODECACHE_SHA && $codecache_sha != "$EXPECTED_CODECACHE_SHA" ]]; then
   echo "refusing non-pinned v1.9.1 codecache.o: sha256=$codecache_sha" >&2; exit 2
 fi

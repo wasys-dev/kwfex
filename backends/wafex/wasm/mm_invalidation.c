@@ -215,6 +215,19 @@ static void kwfex_emit(struct kwfex_mm_tracker *t, enum kwfex_inv_kind kind,
 // so clean RO entries rebind via live 128-bit SipHash + C3-w147 2-page retire)
 // ONLY when C3-w148 support is compiled in AND all PFN alias tables are intact.
 // Otherwise falls back strictly to hard KWFEX_INV_KERNEL_WRITE (5u, pfn=0).
+static uint32_t g_z2_optin_mask;
+
+uint32_t kwfex_mm_z2_optin_set(uint32_t mask) {
+    g_z2_optin_mask = mask & (KWFEX_Z2_OPTIN_IOCTL_BOUNDED |
+                              KWFEX_Z2_OPTIN_NON_MT_EXIT_REBIND |
+                              KWFEX_Z2_OPTIN_REBIND_WILDCARD);
+    return g_z2_optin_mask;
+}
+
+uint32_t kwfex_mm_z2_optin_get(void) {
+    return g_z2_optin_mask;
+}
+
 static void kwfex_inv_reason_bump(struct kwfex_mm_tracker *t,
                                   enum kwfex_inv_reason r) {
     if (t && (unsigned)r < (unsigned)KWFEX_INV_REASON_COUNT)
@@ -243,17 +256,20 @@ enum kwfex_inv_reason kwfex_mm_classify_full_flush_reason(
 }
 
 static void kwfex_emit_kwrite_rebindable(struct kwfex_mm_tracker *t) {
+    int tables_intact = (!t->exec_pfn_overflowed && !t->active_write_overflowed &&
+                         !t->mt_pending_write_overflowed);
     kwfex_exec_pfns_clear(t);
     kwfex_write_pfns_clear(t);
     ++t->count_kernel_write;
     kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
 #ifdef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
-    if (!t->exec_pfn_overflowed && !t->active_write_overflowed &&
-        !t->mt_pending_write_overflowed) {
+    if (tables_intact) {
         ++t->count_kwrite_rebindable;
         kwfex_emit(t, KWFEX_INV_KERNEL_WRITE_REBINDABLE, 0, ~0ULL, 0);
         return;
     }
+#else
+    (void)tables_intact;
 #endif
     kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
 }
@@ -828,6 +844,8 @@ void kwfex_mm_on_syscall_return(struct kwfex_mm_tracker *t, int may_write_user) 
             kwfex_top_nr_record(t->prctl_wildcard_top_opts,
                                 &t->prctl_wildcard_overflow_count, diag_arg0);
     }
+    int tables_intact = (!t->exec_pfn_overflowed && !t->active_write_overflowed &&
+                         !t->mt_pending_write_overflowed);
     kwfex_exec_pfns_clear(t);
     kwfex_write_pfns_clear(t);
     ++t->count_kernel_write;
@@ -839,6 +857,16 @@ void kwfex_mm_on_syscall_return(struct kwfex_mm_tracker *t, int may_write_user) 
         kwfex_inv_reason_bump(t, KWFEX_INV_REASON_VFORK_SHARED_MM);
     else
         kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+#ifdef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
+    if ((g_z2_optin_mask & KWFEX_Z2_OPTIN_REBIND_WILDCARD) != 0u &&
+        !t->pgd_has_unsafe_pending_write && tables_intact) {
+        ++t->count_kwrite_rebindable;
+        kwfex_emit(t, KWFEX_INV_KERNEL_WRITE_REBINDABLE, 0, ~0ULL, 0);
+        return;
+    }
+#else
+    (void)tables_intact;
+#endif
     kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
 }
 
@@ -851,6 +879,14 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         return 0;
     }
     if (t->exec_pfn_overflowed || !va_to_pfn || buf > ~0ULL - (len - 1ULL)) {
+        if ((g_z2_optin_mask & KWFEX_Z2_OPTIN_REBIND_WILDCARD) != 0u) {
+            kwfex_exec_pfns_clear(t);
+            kwfex_write_pfns_clear(t);
+            ++t->count_kernel_write;
+            kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+            kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
+            return 1;
+        }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -859,6 +895,14 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
     uint64_t last_page = last_byte & KWFEX_MM_PAGE_MASK;
     uint64_t pages = ((last_page - start) >> 12) + 1ULL;
     if (pages > KWFEX_SYSCALL_MAX_CHECK_PAGES) {
+        if ((g_z2_optin_mask & KWFEX_Z2_OPTIN_REBIND_WILDCARD) != 0u) {
+            kwfex_exec_pfns_clear(t);
+            kwfex_write_pfns_clear(t);
+            ++t->count_kernel_write;
+            kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+            kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
+            return 1;
+        }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -867,6 +911,14 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         uint64_t va = start + (i << 12);
         uint64_t pfn = va_to_pfn(opaque, va, &valid);
         if (!valid || kwfex_mm_is_exec_pfn(t, pfn)) {
+            if ((g_z2_optin_mask & KWFEX_Z2_OPTIN_REBIND_WILDCARD) != 0u) {
+                kwfex_exec_pfns_clear(t);
+                kwfex_write_pfns_clear(t);
+                ++t->count_kernel_write;
+                kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+                kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
+                return 1;
+            }
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
@@ -1392,6 +1444,11 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
             kwfex_emit_kwrite_rebindable(t);
             return 1;
         }
+        if ((g_z2_optin_mask & KWFEX_Z2_OPTIN_NON_MT_EXIT_REBIND) != 0u &&
+            !t->pgd_has_unsafe_pending_write) {
+            kwfex_emit_kwrite_rebindable(t);
+            return 1;
+        }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
 
@@ -1505,6 +1562,28 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
         if (sc->arg1 == 0x5414ULL) { // TIOCSWINSZ: reads winsize, writes zero user memory.
             ++t->count_syscall_filtered;
             return 0;
+        }
+        if ((g_z2_optin_mask & KWFEX_Z2_OPTIN_IOCTL_BOUNDED) != 0u) {
+            /* Strictly bounded x86-64 tty/fd ioctls (default OFF).
+             * All output pointers go through kwfex_check_user_write_range(). */
+            if (sc->arg1 == 0x5402ULL || sc->arg1 == 0x5403ULL ||
+                sc->arg1 == 0x5404ULL || sc->arg1 == 0x5410ULL ||
+                sc->arg1 == 0x5421ULL || sc->arg1 == 0x402c542bULL ||
+                sc->arg1 == 0x402c542cULL || sc->arg1 == 0x402c542dULL) {
+                /* TCSETS/W/F, TIOCSPGRP, FIONBIO, TCSETS2/W2/F2: read-only. */
+                ++t->count_syscall_filtered;
+                return 0;
+            }
+            if (sc->arg1 == 0x540fULL || sc->arg1 == 0x541bULL) {
+                /* TIOCGPGRP / FIONREAD: writes 4-byte pid_t/int at arg2. */
+                return kwfex_check_user_write_range(t, sc->arg2, 4ULL,
+                                                    va_to_pfn, opaque);
+            }
+            if (sc->arg1 == 0x802c542aULL) {
+                /* TCGETS2: writes 44-byte struct termios2 (conservative 64 B). */
+                return kwfex_check_user_write_range(t, sc->arg2, 64ULL,
+                                                    va_to_pfn, opaque);
+            }
         }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;

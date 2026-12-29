@@ -475,6 +475,40 @@ uintptr_t kwfex_abi10_exit_reasons(void) {
     return (uintptr_t)exit_reason_stats;
 }
 
+// CI controls for the Z2 source fixes. Default is zero until explicitly set.
+__attribute__((export_name("kwfex_abi10_z2_optin_set")))
+uint32_t kwfex_abi10_z2_optin_set(uint32_t mask) {
+    return kwfex_mm_z2_optin_set(mask);
+}
+
+__attribute__((export_name("kwfex_abi10_z2_optin_get")))
+uint32_t kwfex_abi10_z2_optin_get(void) {
+    return kwfex_mm_z2_optin_get();
+}
+
+__attribute__((export_name("kwfex_abi10_h3_drain_stats")))
+uintptr_t kwfex_abi10_h3_drain_stats(void) {
+    static uint64_t diag[6];
+    struct kwfex_mm_tracker *t = 0;
+    for (unsigned i = 0; i < ABI10_CPU_LIMIT; ++i) {
+        if (cpu_states[i].cpu) {
+            t = kwfex_abi10_tracker(cpu_states[i].cpu);
+            break;
+        }
+    }
+    diag[0] = kwfex_mm_z2_optin_get();
+    diag[1] = t ? t->count_kwrite_rebindable : 0;
+    diag[2] = mode0_poll_by_kind[8];
+    diag[3] = mode0_poll_overflows;
+#ifdef KWFEX_EXT_CACHE_HAS_C1W88_TELEMETRY
+    diag[4] = wafex_cache.stats.rebind_hash_mismatches;
+#else
+    diag[4] = 0;
+#endif
+    diag[5] = wafex_cache.stats.pfn_rebind_hits;
+    return (uintptr_t)diag;
+}
+
 // Fine-grained cache eviction and mm_invalidation diagnostic counters.
 __attribute__((export_name("kwfex_abi10_flush_diag")))
 uintptr_t kwfex_abi10_flush_diag(void) {

@@ -401,6 +401,19 @@ uint32_t kwfex_mm_drain_events_preserve_as(const struct kwfex_mm_tracker *t,
                                            uint32_t max_events,
                                            int *out_overflowed);
 
+// Z2 W596: Strictly sound opt-in source-fix bitmask (default 0 = OFF).
+//   bit 0 (0x1): bounded x86-64 tty/fd ioctl allowlist (all output ptrs
+//                range-checked against exec PFNs; unknown ioctls fail closed)
+//   bit 1 (0x2): single-threaded exit(60)/exit_group(231) emits rebindable 8u
+//                instead of hard 5u when PFN tables are intact
+//   bit 2 (0x4): kwfex_mm_on_syscall_return emits rebindable 8u instead of hard
+//                5u when C3-w148 is enabled and PFN tables are intact
+#define KWFEX_Z2_OPTIN_IOCTL_BOUNDED      (1u << 0)
+#define KWFEX_Z2_OPTIN_NON_MT_EXIT_REBIND (1u << 1)
+#define KWFEX_Z2_OPTIN_REBIND_WILDCARD    (1u << 2)
+uint32_t kwfex_mm_z2_optin_set(uint32_t mask);
+uint32_t kwfex_mm_z2_optin_get(void);
+
 #ifdef __cplusplus
 }
 #endif
