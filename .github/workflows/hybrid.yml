@@ -171,11 +171,13 @@ jobs:
               tail -n 1 "$outdir/stdout.json"
             else
               local rc=$?
+              MATRIX_FAIL=1
               echo "[FAIL] H3 W533 $tag rc=$rc"
               tail -n 25 "$outdir/stderr.log" || true
               [[ -f "$outdir/track-b-serial.log" ]] && tail -n 15 "$outdir/track-b-serial.log" || true
             fi
           }
+          MATRIX_FAIL=0
           BASE_RD="$guest/track-b-initramfs.cpio"
           BASE_EX="$guest/native-expected.txt"
           BASE_MK="TRACK_B_INIT_BEGIN,TRACK_B_A64_PASS,TRACK_B_ELFS_PASS"
@@ -255,8 +257,9 @@ jobs:
           ok &= summarize('py312_m3_w32_ac0', 'py-m3-w32-off', 'py-m3-w32-on-ac0')
           ok &= summarize('py312_m3_w32_ac1', 'py-m3-w32-off', 'py-m3-w32-on-ac1')
           if not ok:
-              print('[WARN] H3 W533 incomplete matrix — inspect artifacts/logs')
+              raise SystemExit('H3 W533 required acceptance matrix failed or incomplete')
           PY
+          test "$MATRIX_FAIL" = 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
