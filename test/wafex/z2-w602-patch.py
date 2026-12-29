@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On trap, scan memory.buffer for WasmMemoryPageCache entries & CpuStateFrame + check blk-282."""
+"""Scan PageCache entries on exit/trap + watch HostDelta hi32 transitions on compile_snapshot."""
 from pathlib import Path
 
 p = Path('test/wafex/verify-track-b-elf.mjs')
@@ -28,104 +28,108 @@ t = t.replace(
     "const configuredMaxInstructions = process.env.Z2_MAX_INSNS ? Number(process.env.Z2_MAX_INSNS) : (multiblockEnabled ? 64 : 32);",
     1,
 )
-dump = """
-if (exit.reason !== 'halt') {
+
+# Watch Cache entries during compile_snapshot (tracks exact transition!)
+watch_setup = """
+const z2Label = process.env.WORKLOAD || 'run';
+let z2PrevBad = new Map();
+let z2Recent = [];
+let z2FlipLogged = false;
+let z2FoundCache = 0;
+function z2ScanCache(tag, maxPrint = 12) {
+  if (!memory) return { good: 0, bad: 0 };
   const buf = memory.buffer;
   const u64 = new BigUint64Array(buf);
   const u32 = new Uint32Array(buf);
   const len = u64.length;
-  console.error('=== Z2_MEM_SCAN memBytes=' + buf.byteLength + ' ===');
-  let bad = 0, good = 0, shown = 0;
-  // Scan for WasmMemoryPageCacheEntry { GuestPage, HostPage, Perms, Epoch, HostDelta }
-  // where GuestPage is page-aligned in [0x400000, 0x410000] and Perms in [1..7] and Epoch > 0 and Epoch < 0x100000
+  let good = 0, bad = 0, printed = 0;
+  const badList = [];
   for (let i = 0; i + 4 < len; i += 4) {
     const gp = u64[i];
-    if (gp >= 0x400000n && gp <= 0x410000n && (gp & 0xfffn) === 0n) {
+    if (gp >= 0x400000n && gp <= 0x800000n && (gp & 0xfffn) === 0n) {
       const hp = u64[i + 1];
       const perms = u32[i * 2 + 4];
       const epoch = u32[i * 2 + 5];
       const hd = u64[i + 3];
       if (perms >= 1 && perms <= 7 && epoch >= 1 && epoch < 0x100000 && hp >= 0x10000n && hp < BigInt(buf.byteLength) && (hp & 0xfffn) === 0n) {
         const expect = (hp - gp) & 0xffffffffffffffffn;
+        const addr = i * 8;
         if (hd === expect) {
           good++;
-          if (shown < 12) {
-            console.error(`  [GOOD] @0x${(i*8).toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} perms=${perms} ep=${epoch} hd=0x${hd.toString(16)}`);
-            shown++;
-          }
         } else {
           bad++;
-          if (bad <= 16) {
-            console.error(`  [BAD!] @0x${(i*8).toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} perms=${perms} ep=${epoch} hd=0x${hd.toString(16)} expect=0x${expect.toString(16)}`);
+          badList.push({ addr, gp, hp, perms, epoch, hd, expect });
+          if (printed < maxPrint) {
+            console.error(`  [${z2Label} ${tag} BAD!] @0x${addr.toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} p=${perms} ep=${epoch} hd=0x${hd.toString(16)} exp=0x${expect.toString(16)}`);
+            printed++;
           }
         }
       }
     }
   }
-  console.error(`Z2_SCAN_SUMMARY good=${good} bad=${bad}`);
-  // Also scan for CpuStateFrame with rip in [0x402cf0, 0x402d10]
-  let fshown = 0;
-  for (let i = 0; i + 410 < len; i++) {
-    const rip = u64[i];
-    if (rip >= 0x402cf0n && rip <= 0x402d10n) {
-      const pc = u64[i + (3256 - 24) / 8];
-      const tag = u64[i + (3264 - 24) / 8];
-      if (pc > 0x10000n && pc < BigInt(buf.byteLength) && (tag & 0xffffffffn) === 1n) {
-        const r11 = u64[i + (120 - 24) / 8];
-        console.error(`  [FRAME] @0x${((i-3)*8).toString(16)} rip=0x${rip.toString(16)} r11=0x${r11.toString(16)} pc=0x${pc.toString(16)} tag=0x${tag.toString(16)}`);
-        fshown++;
-        if (fshown >= 8) break;
-      }
-    }
+  if (tag === 'END' || bad > 0) {
+    console.error(`Z2_SCAN[${z2Label} ${tag}] mem=${buf.byteLength} good=${good} bad=${bad}`);
   }
-  // Also scan for ANY entry in [0x400000..0x410000] where hd + gp >= buf.byteLength!
-  let oob = 0;
-  for (let i = 0; i + 4 < len; i += 4) {
-    const gp = u64[i];
-    if (gp >= 0x400000n && gp <= 0x800000n && (gp & 0xfffn) === 0n) {
-      const perms = u32[i * 2 + 4];
-      const epoch = u32[i * 2 + 5];
-      if (perms >= 1 && perms <= 7 && epoch >= 1 && epoch < 0x100000) {
-        const hp = u64[i + 1];
-        const hd = u64[i + 3];
-        const sum = (hd + gp) & 0xffffffffffffffffn;
-        if (sum >= BigInt(buf.byteLength)) {
-          oob++;
-          if (oob <= 10) console.error(`  [OOB!] @0x${(i*8).toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} perms=${perms} ep=${epoch} hd=0x${hd.toString(16)} sum=0x${sum.toString(16)}`);
-        }
-      }
-    }
-  }
-  console.error(`Z2_OOB_SUMMARY oob=${oob}`);
-  // Also dump ALL entries with gp === 0x405000n or 0x406000n or 0x407000n
-  let sshown = 0;
-  for (let i = 0; i + 4 < len; i++) {
-    const gp = u64[i];
-    if ((gp === 0x405000n || gp === 0x406000n || gp === 0x407000n || gp === 0x402000n)) {
-      const hp = u64[i + 1];
-      const perms = u32[i * 2 + 4];
-      const epoch = u32[i * 2 + 5];
-      const hd = u64[i + 3];
-      if (perms >= 1 && perms <= 7 && epoch >= 1 && epoch < 0x100000 && hp < BigInt(buf.byteLength) && hp >= 0x10000n) {
-        if (sshown < 12) {
-          console.error(`  [ENTRY] @0x${(i*8).toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} p=${perms} e=${epoch} hd=0x${hd.toString(16)}`);
-          sshown++;
-        }
-      }
-    }
-  }
+  return { good, bad, badList };
 }
+function z2ScanAnyBad(tag) {
+  if (!memory) return;
+  const buf = memory.buffer;
+  const u64 = new BigUint64Array(buf);
+  const u32 = new Uint32Array(buf);
+  const len = u64.length;
+  // Also scan specifically for 0xfd8a007e anywhere in memory (first 16 hits)
+  let hits = 0;
+  for (let i = 0; i < u32.length; i++) {
+    if (u32[i] === 0xfd8a007e) {
+      hits++;
+      if (hits <= 16) console.error(`  [${z2Label} ${tag} VAL=0xfd8a007e] @0x${(i*4).toString(16)} qword_lo=0x${u32[i&~1].toString(16)} qword_hi=0x${u32[(i&~1)+1].toString(16)}`);
+    }
+  }
+  console.error(`Z2_VAL_HITS[${z2Label} ${tag}] count=${hits}`);
+}
+"""
+
+t = t.replace("let compileRequests = 0,", watch_setup + "\nlet compileRequests = 0,", 1)
+
+hook = """      if (process.env.Z2_WATCH === '1' && memory) {
+        const u32 = new Uint32Array(memory.buffer);
+        const u64 = new BigUint64Array(memory.buffer);
+        // Quick scan of ALL guest entries in [0x400000..0x800000] ONLY when watch slot flips or every 20 compiles
+        const curOff = 0xb8f49c >> 2;
+        const curVal = curOff < u32.length ? u32[curOff] : 0;
+        if (curVal !== 0 && !z2FlipLogged) {
+          z2FlipLogged = true;
+          console.error(`Z2_FLIP[${z2Label}] BEFORE compile #${compiledBlocks} pc=0x${pc.toString(16)}: u32[0xb8f49c]=0x${curVal.toString(16)} entry=[0x${u64[0xb8f480>>3].toString(16)}, 0x${u64[0xb8f488>>3].toString(16)}, 0x${u64[0xb8f490>>3].toString(16)}, 0x${u64[0xb8f498>>3].toString(16)}]`);
+          console.error(`Z2_RECENT[${z2Label}]: ${z2Recent.slice(-12).join(' ')}`);
+        }
+        if (compiledBlocks % 20 === 0 || compiledBlocks >= 270) {
+          const r = z2ScanCache(`C${compiledBlocks}_0x${pc.toString(16)}`, 4);
+          if (r.bad > 0 && z2PrevBad.size === 0) {
+            console.error(`Z2_FIRST_BAD[${z2Label}] BEFORE compile #${compiledBlocks} pc=0x${pc.toString(16)} recent=${z2Recent.slice(-10).join(' ')}`);
+            for (const b of r.badList) z2PrevBad.set(b.addr, b.hd.toString(16));
+          }
+        }
+        z2Recent.push(`#${compiledBlocks}:0x${pc.toString(16)}(d=${compiled.decodedInstructions ?? '?'})`);
+        if (z2Recent.length > 30) z2Recent.shift();
+      }
+      if (process.env.Z2_DUMP_DIR && (pc === 0x402cf0n || pc === 0x402cfd || pc === 0x402cb4n || pc === 0x402cfdn || (compiledBlocks >= 275 && compiledBlocks <= 284))) {
+        writeFileSync(`${process.env.Z2_DUMP_DIR}/blk-${compiledBlocks}-0x${pc.toString(16)}.wasm`, compiled.block);
+      }
+"""
+t = t.replace("      ++compiledBlocks;\n", hook + "      ++compiledBlocks;\n", 1)
+
+# Also log at the exact END (pass or fail!)
+end_dump = """
+  if (process.env.Z2_SCAN_ALWAYS === '1' || exit.reason !== 'halt') {
+    z2ScanCache('END', 16);
+    z2ScanAnyBad('END');
+  }
 """
 for ln in t.splitlines():
     if 'kernel did not halt cleanly' in ln:
-        t = t.replace(ln, dump + "\n" + ln, 1)
+        t = t.replace(ln, end_dump + "\n" + ln, 1)
         break
-# Also check Z2_DUMP_W32_282
-hook = (
-    "      if (process.env.Z2_DUMP_DIR && pc === 0x402cf0n) {\n"
-    "        writeFileSync(`${process.env.Z2_DUMP_DIR}/blk-0x402cf0.wasm`, compiled.block);\n"
-    "      }\n"
-)
-t = t.replace("      ++compiledBlocks;\n", hook + "      ++compiledBlocks;\n", 1)
+
 p.write_text(t)
-print("Patched OK")
+print("Patched OK (watch + full scan)")
