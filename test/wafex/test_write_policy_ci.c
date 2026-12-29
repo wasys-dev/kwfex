@@ -217,6 +217,22 @@ static void test_conservative(void) {
     invoke(16, 0, 0xdead1234u, BASE, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
 }
 
+static void test_shared_return(void) {
+    reset(8u);
+    invoke(58, 0, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE_REBINDABLE);
+    assert(tracker.pgd_multithreaded);
+    reset(8u);
+    invoke(58, 0, 0, 0, 0, 1, 0, KWFEX_INV_KERNEL_WRITE);
+    reset(8u);
+    invoke(58, 0, 0, 0, 0, 0, 1, KWFEX_INV_KERNEL_WRITE);
+    reset(8u);
+    tracker.mt_pending_write_overflowed = 1u;
+    invoke(58, 0, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
+    reset(8u);
+    tracker.mt_unmapped_va_count = 1u;
+    invoke(58, 0, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
+}
+
 static void test_policy_off(void) {
     reset(0u);
     invoke(99, BASE, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
@@ -280,6 +296,7 @@ int main(void) {
     test_terminal_pending();
     test_terminal_rebind();
     test_policy_off();
+    test_shared_return();
     test_bounded_ranges();
     test_unknown_ioctl();
     test_conservative();

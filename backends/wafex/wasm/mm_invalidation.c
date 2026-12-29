@@ -1119,6 +1119,16 @@ static int kwfex_validate_sigframe_stack_span(struct kwfex_mm_tracker *t,
     return 0;
 }
 
+// Unbinding revokes every mapping and link. Retain only candidates that
+// require a fresh executable mapping and byte comparison on the next use.
+// Pending physical writers stay excluded by PFN, including all aliases.
+static int can_revalidate_sources(const struct kwfex_mm_tracker *t, uint32_t entry_saw_exec) {
+    return !entry_saw_exec && !t->pgd_has_unsafe_pending_write &&
+           !t->mt_pgd_overflowed && !t->unsafe_pgd_overflowed &&
+           !t->mt_unmapped_va_count && !t->exec_pfn_overflowed &&
+           !t->active_write_overflowed && !t->mt_pending_write_overflowed;
+}
+
 static int kwfex_mm_on_syscall_return_x86_impl(struct kwfex_mm_tracker *t,
                                    const struct kwfex_syscall_record *sc,
                                    int64_t ret_val,
@@ -1186,7 +1196,12 @@ static int kwfex_mm_on_syscall_return_x86_impl(struct kwfex_mm_tracker *t,
             return 1;
         }
         if (sc->nr == 58ULL) {
-            // vfork(58) shares parent mm (CLONE_VFORK|CLONE_VM).
+            // Preserve shared-mm taint and the redirect guard above. Never
+            // let code installed before the child ran stay executable.
+            if ((write_policy & 8u) && can_revalidate_sources(t, entry_saw_exec)) {
+                kwfex_emit_kwrite_rebindable(t);
+                return 1;
+            }
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }
@@ -1615,17 +1630,13 @@ static int kwfex_mm_on_syscall_return_x86_impl(struct kwfex_mm_tracker *t,
         // number or result. Revoke every mapping and link, including on
         // error, and let the CPU re-authorize and verify live bytes on reuse.
         // This policy is opt-in and never clears the shared-mm marker.
-        if ((write_policy & 4u) && !entry_saw_exec &&
-            !t->pgd_has_unsafe_pending_write && !t->mt_pgd_overflowed &&
-            !t->unsafe_pgd_overflowed &&
+        if ((write_policy & 4u) && can_revalidate_sources(t, entry_saw_exec) &&
             // A bounded set of physical write targets survives a rebindable
             // event. Both the JIT page metadata and CIR authorization consult
             // that set on fresh lookup, including through virtual aliases.
             // Do not extend this to unresolved virtual targets or overflow.
             (!t->mt_pending_write_pfn_count ||
-             (sc->arg1 == 0x5402ULL && t->pgd_multithreaded)) &&
-            !t->mt_unmapped_va_count && !t->exec_pfn_overflowed &&
-            !t->active_write_overflowed && !t->mt_pending_write_overflowed) {
+             (sc->arg1 == 0x5402ULL && t->pgd_multithreaded))) {
             switch (sc->arg1) {
             case 0x5402ULL: // TCSETS
             case 0x5403ULL: // TCSETSW
@@ -1737,15 +1748,16 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
     t->diag_kwrite_extra = 0;
     // Companion to the producing ring sequence, never read by the policy.
     // The OR reduction at the consumer can represent more than one request.
-    if (sc && sc->nr == 16ULL) {
-        t->diag_kwrite_extra |= (uint32_t)(sc->arg1 & 0xffffu) << 16;
+    if (sc) {
+        const uint64_t subject = sc->nr == 16ULL ? sc->arg1 : sc->nr;
+        t->diag_kwrite_extra |= (uint32_t)(subject & 0xffffu) << 16;
         t->diag_kwrite_extra |= (uint32_t)!!t->pgd_multithreaded << 8;
         t->diag_kwrite_extra |= (uint32_t)!!t->pgd_has_unsafe_pending_write << 9;
         t->diag_kwrite_extra |= (uint32_t)!!t->mt_pending_write_pfn_count << 10;
         t->diag_kwrite_extra |= (uint32_t)!!t->mt_unmapped_va_count << 11;
         t->diag_kwrite_extra |= (uint32_t)!!t->pending_entry_saw_exec << 12;
         t->diag_kwrite_extra |= (uint32_t)(ret_val < 0) << 13;
-        t->diag_kwrite_extra |= (uint32_t)(sc->arg1 > 0xffffULL) << 14;
+        t->diag_kwrite_extra |= (uint32_t)(subject > 0xffffULL) << 14;
         t->diag_kwrite_extra |= (uint32_t)!!(t->mt_pgd_overflowed || t->unsafe_pgd_overflowed) << 15;
     }
     int result = kwfex_mm_on_syscall_return_x86_impl(t, sc, ret_val, current_rip,
