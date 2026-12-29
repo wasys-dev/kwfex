@@ -417,6 +417,9 @@ Kernel.prototype.imports = function () {
       if (internalBBs > 1) ++multiBbCompiledBlocks;
       totalInternalBBs += internalBBs;
       maxInternalBBs = Math.max(maxInternalBBs, internalBBs);
+      if (process.env.DIAG_TRACE === '1' && compiledBlocks <= 400) {
+        console.error(`[diag] #${compiledBlocks} pc=0x${pc.toString(16)} insns=${compiled.telemetry.decoded} bbs=${internalBBs} max=${requestedLimit} len=${Number(length)} out=${compiled.block.length}`);
+      }
       if (trace.length < 12)
         trace.push({pc: pc.toString(16), instructions: compiled.telemetry.decoded,
           bytes: Number(length), moduleBytes: compiled.block.length,

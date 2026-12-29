@@ -210,30 +210,22 @@ jobs:
           PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
           run_arm "py312_m0 OFF" "$RUNNER_TEMP/py-m0-off" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 512 "$PY_B" "$PY_E" || echo "[DIAG] py312_m0 OFF failed rc=$?"
           run_arm "py312_m0 ON"  "$RUNNER_TEMP/py-m0-on"  1 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 512 "$PY_B" "$PY_E" || echo "[DIAG] py312_m0 ON failed rc=$?"
+          echo "=== DIAG libpython3.12.so.1.0 0x15f0a4 ==="
+          objdump -d "$guest/initrd-py/usr/local/lib/libpython3.12.so.1.0" | grep -B 8 -A 8 '15f0a4:' || true
           echo "=== DIAG callers of __stack_chk_fail (0x402620) in init ==="
-          objdump -d "$guest/init" | grep -B 4 '402620' | head -n 40 || true
+          objdump -d "$guest/init" | grep -B 4 -A 1 '402620' | head -n 45 || true
+          echo "=== DIAG init 0x401780..0x4017b0 and 0x4019e0..0x401a10 ==="
+          objdump -d --start-address=0x401780 --stop-address=0x4017b0 "$guest/init" || true
+          objdump -d --start-address=0x4019e0 --stop-address=0x401a10 "$guest/init" || true
           echo "=== DIAG snapshot compiler.wasm vs cir-prera-compiler.wasm ==="
           SNAP_CPU="$RUNNER_TEMP/snap-wafex-cpu"
           rm -rf "$SNAP_CPU"
           cp -a "$WAFEX_CPU" "$SNAP_CPU"
           cp "$TOOLCHAIN/snap-compiler.wasm" "$SNAP_CPU/compiler.wasm"
-          WAFEX_CPU_OVERRIDE="$SNAP_CPU" run_arm "diag_snap_m2_h0" "$RUNNER_TEMP/diag-snap-m2-h0" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 0 || echo "[DIAG] snap_m2_h0 failed rc=$?"
-          WAFEX_CPU_OVERRIDE="$SNAP_CPU" run_arm "diag_snap_m3_h1" "$RUNNER_TEMP/diag-snap-m3-h1" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 1 || echo "[DIAG] snap_m3_h1 failed rc=$?"
-          WAFEX_CPU_OVERRIDE="$SNAP_CPU" run_arm "diag_snap_py312_m3" "$RUNNER_TEMP/diag-snap-py312-m3" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 1 || echo "[DIAG] snap_py312_m3 failed rc=$?"
+          WAFEX_CPU_OVERRIDE="$SNAP_CPU" DIAG_TRACE=1 run_arm "diag_snap_m2_h0" "$RUNNER_TEMP/diag-snap-m2-h0" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 0 || echo "[DIAG] snap_m2_h0 failed rc=$?"
           echo "=== DIAG multiblock isolation matrix ==="
-          run_arm "diag_m2_h0_off" "$RUNNER_TEMP/diag-m2-h0-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 0 || echo "[DIAG] m2_h0_off failed rc=$?"
-          run_arm "diag_m2_h1_off" "$RUNNER_TEMP/diag-m2-h1-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 1 || echo "[DIAG] m2_h1_off failed rc=$?"
-          run_arm "diag_m3_h0_off" "$RUNNER_TEMP/diag-m3-h0-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 0 || echo "[DIAG] m3_h0_off failed rc=$?"
-          run_arm "diag_m3_h1_off" "$RUNNER_TEMP/diag-m3-h1-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 1 || echo "[DIAG] m3_h1_off failed rc=$?"
-          run_arm "diag_m2_h0_on"  "$RUNNER_TEMP/diag-m2-h0-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 0 || echo "[DIAG] m2_h0_on failed rc=$?"
-          run_arm "diag_m3_h0_on"  "$RUNNER_TEMP/diag-m3-h0-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 0 || echo "[DIAG] m3_h0_on failed rc=$?"
-          run_arm "diag_m3_h1_on"  "$RUNNER_TEMP/diag-m3-h1-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 1 || echo "[DIAG] m3_h1_on failed rc=$?"
           run_arm "1x_m3 r1 OFF" "$RUNNER_TEMP/m3-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 0 || echo "[DIAG] m3-off failed rc=$?"
           run_arm "1x_m3 r1 ON"  "$RUNNER_TEMP/m3-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 0 || echo "[DIAG] m3-on failed rc=$?"
-          run_arm "py312_m3_h0 OFF" "$RUNNER_TEMP/py-m3-off" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 0 || echo "[DIAG] py312_m3_h0 OFF failed rc=$?"
-          run_arm "py312_m3_h0 ON"  "$RUNNER_TEMP/py-m3-on"  1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 0 || echo "[DIAG] py312_m3_h0 ON failed rc=$?"
-          run_arm "py312_m3_h1 OFF" "$RUNNER_TEMP/py-m3h1-off" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 1 || echo "[DIAG] py312_m3_h1 OFF failed rc=$?"
-          run_arm "py312_m3_h1 ON"  "$RUNNER_TEMP/py-m3h1-on"  1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 1 || echo "[DIAG] py312_m3_h1 ON failed rc=$?"
           python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
           import json, os, statistics, sys
           root, wafex_cpu = sys.argv[1], sys.argv[2]
