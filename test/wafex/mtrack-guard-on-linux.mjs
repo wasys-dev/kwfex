@@ -197,7 +197,9 @@ async function runArm(guardOn) {
     if (guardOn) {
       assert(after[3] > 0, 'no actual private RWX page promotion was recorded');
       assert(after[4] > 0 && after[5] > 0,
-        'guard-on stores did not call begin_v1 and commit_v1');
+        `guard-on stores did not call begin_v1 and commit_v1: ` +
+        `promotions=${after[3]} begins=${after[4]} commits=${after[5]} ` +
+        `rejects=${after[6]} retries=${after[7]} grants_revoked=${after[8]}`);
       assert(after[6] > 0 && after[8] > 0,
         'guard-on rejected-span or stale-grant revocation counter stayed zero');
     }

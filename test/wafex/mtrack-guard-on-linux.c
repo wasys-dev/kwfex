@@ -109,12 +109,6 @@ __attribute__((noreturn)) void _start(void) {
         FAIL("MTRACK_GUEST_FAIL hot\n", 11);
     static const char hot_ready[] = "MTRACK_GUEST_HOT_READY\n";
     output(hot_ready, sizeof(hot_ready) - 1u);
-    static const char read_uaccess_start[] = "MTRACK_GUEST_STAGE read_uaccess_start\n";
-    output(read_uaccess_start, sizeof(read_uaccess_start) - 1u);
-    if (linux_call3(0, 0, (isize)(hot_bytes + 1), 1) != 1 || hot() != 'x')
-        FAIL("MTRACK_GUEST_FAIL hot_resume\n", 33);
-    static const char read_uaccess_done[] = "MTRACK_GUEST_STAGE read_uaccess_done\n";
-    output(read_uaccess_done, sizeof(read_uaccess_done) - 1u);
 
     hot_bytes[1] = 43u; // the exact guest write address is 0x400123
     static const char scalar_stored[] = "MTRACK_GUEST_STAGE scalar_stored\n";
@@ -176,6 +170,13 @@ __attribute__((noreturn)) void _start(void) {
         FAIL("MTRACK_GUEST_FAIL atomic_new_value\n", 34);
     static const char atomic_verified[] = "MTRACK_GUEST_STAGE atomic_verified\n";
     output(atomic_verified, sizeof(atomic_verified) - 1u);
+
+    static const char read_uaccess_start[] = "MTRACK_GUEST_STAGE read_uaccess_start\n";
+    output(read_uaccess_start, sizeof(read_uaccess_start) - 1u);
+    if (linux_call3(0, 0, (isize)(hot_bytes + 1), 1) != 1 || hot() != 'x')
+        FAIL("MTRACK_GUEST_FAIL read_uaccess\n", 33);
+    static const char read_uaccess_done[] = "MTRACK_GUEST_STAGE read_uaccess_done\n";
+    output(read_uaccess_done, sizeof(read_uaccess_done) - 1u);
 
     static const char process_vm_start[] = "MTRACK_GUEST_STAGE process_vm_start\n";
     output(process_vm_start, sizeof(process_vm_start) - 1u);
