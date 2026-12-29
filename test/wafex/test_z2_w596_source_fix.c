@@ -161,11 +161,12 @@ static void test_optin_source_fix(void) {
     kwfex_mm_begin_run_x86(&t, 0x1000ULL, 0, 0, 0x400010ULL, 0x700f00ULL, fake_va_to_pfn, maps);
     assert(t.coarse_code_gen == cg0);
 
-    /* TIOCGPGRP to non-exec data page -> targeted PFN 0x200, 0 coarse bump */
+    /* TIOCGPGRP to non-exec data page -> filtered (0 coarse bump, 0 ring event) */
+    uint64_t fc0 = t.count_syscall_filtered;
     kwfex_mm_mark_syscall_x86(&t, 16ULL, 0ULL, 0x540fULL, 0x700100ULL, 0ULL, 0ULL, 0x400010ULL, 0x700f00ULL);
     kwfex_mm_begin_run_x86(&t, 0x1000ULL, 0, 0, 0x400010ULL, 0x700f00ULL, fake_va_to_pfn, maps);
     assert(t.coarse_code_gen == cg0);
-    assert(last_event(&t).kind == KWFEX_INV_KERNEL_WRITE && last_event(&t).phys_pfn == 0x200ULL);
+    assert(t.count_syscall_filtered == fc0 + 1u);
 
     /* NEGATIVE: TIOCGPGRP overlapping tracked exec PFN 0x100 -> FAIL CLOSED to hard 5u */
     kwfex_mm_mark_syscall_x86(&t, 16ULL, 0ULL, 0x540fULL, 0x400100ULL, 0ULL, 0ULL, 0x400010ULL, 0x700f00ULL);
