@@ -746,6 +746,19 @@ static uint64_t leaf_pte(const struct kw_cpu *cpu, uint64_t va) {
     return 0;
 }
 
+// The stock ABI 10 header has no Linux reverse-map proof. A PTE alone
+// cannot establish that this is the sole mapping of private anonymous RAM.
+static int abi10_private_anon_rwx(struct kw_cpu *cpu, uint64_t va, uint64_t pfn) {
+#if defined(KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED) && KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED
+    return kw_x64_mtrack_single_private_anon_rwx(cpu, va, pfn);
+#else
+    (void)cpu;
+    (void)va;
+    (void)pfn;
+    return 0;
+#endif
+}
+
 static int abi10_mtrack_validate_mapping(void *opaque_cpu, uint64_t asid,
                                          uint64_t va, uint64_t phys_pfn) {
     struct kw_cpu *cpu = opaque_cpu;
@@ -756,7 +769,7 @@ static int abi10_mtrack_validate_mapping(void *opaque_cpu, uint64_t asid,
                               PTE_READ | PTE_WRITE | PTE_EXEC | PTE_DIRTY;
     const uint64_t pte = leaf_pte(cpu, va);
     return (pte & required) == required && (pte_pa(pte) >> 12) == phys_pfn &&
-           kw_x64_mtrack_single_private_anon_rwx(cpu, va, phys_pfn);
+           abi10_private_anon_rwx(cpu, va, phys_pfn);
 }
 
 static uint64_t va_to_pfn(void *opaque, uint64_t va, int *out_valid) {
@@ -842,7 +855,7 @@ static struct WafexPage resolve_page(void *opaque, uint64_t va,
                 desc.phys_pfn == pfn &&
                 desc.flags == KWFEX_MTRACK_PAGE_CODE_GUARD;
             if (!already_guarded &&
-                kw_x64_mtrack_single_private_anon_rwx(cpu, va, pfn)) {
+                abi10_private_anon_rwx(cpu, va, pfn)) {
                 const uint32_t map_flags = KWFEX_MTRACK_MAP_READ |
                     KWFEX_MTRACK_MAP_WRITABLE | KWFEX_MTRACK_MAP_EXEC;
                 if (kwfex_abi10_mtrack_record_mapping(
