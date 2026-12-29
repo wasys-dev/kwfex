@@ -196,7 +196,9 @@ static uint32_t mode0_enabled;
 static uint32_t multiblock_enabled;
 static uint32_t dispatcher_mode;
 static struct WafexExtCache wafex_cache;
+#if KWFEX_FRAME_CERT_ENABLED || (defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR)
 static uint32_t frame_requested;
+#endif
 
 // The private scratch is leased to one synchronous dispatch call at a time.
 // A nested call cannot replace an outer call's compiler input or output.
