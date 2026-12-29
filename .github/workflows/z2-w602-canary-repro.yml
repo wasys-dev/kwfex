@@ -1,4 +1,4 @@
-name: Z2 W608 Paired ABBA 187 vs 190
+name: Z2 W609 Direct Calibration 177 vs 190
 
 on:
   push:
@@ -28,26 +28,26 @@ jobs:
           node-version: '25.9.0'
       - name: Install musl-tools and cpio
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio
-      - name: Run paired ABBA python 3.12 alpine dmode 3 (187 vs 190, w64 and w32)
+      - name: Run paired ABBA python 3.12 alpine dmode 3 (177 vs 190, w64 and w32)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          BASE="$RUNNER_TEMP/z2-ab190"
-          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/w187" "$BASE/w190"
+          BASE="$RUNNER_TEMP/z2-cal190"
+          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/w177" "$BASE/w190"
           gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$BASE/k17.zip"
           unzip -q "$BASE/k17.zip" -d "$BASE/k17"
-          gh api repos/wasys-dev/wafex/actions/artifacts/18183954568/zip > "$BASE/w187.zip"
-          unzip -q "$BASE/w187.zip" -d "$BASE/w187"
+          gh api repos/wasys-dev/wafex/actions/artifacts/18169813071/zip > "$BASE/w177.zip"
+          unzip -q "$BASE/w177.zip" -d "$BASE/w177"
           gh api repos/wasys-dev/wafex/actions/artifacts/18185688747/zip > "$BASE/w190.zip"
           unzip -q "$BASE/w190.zip" -d "$BASE/w190"
-          for d in w187 w190; do
+          for d in w177 w190; do
             if [[ ! -f "$BASE/$d/snapshot-compiler.mjs" && -f "$BASE/$d/cir-linux/snapshot-compiler.mjs" ]]; then
               cp "$BASE/$d/cir-linux/"snapshot-*.mjs "$BASE/$d/"
             fi
           done
           echo "=== ARTIFACT SHA256S ==="
-          sha256sum "$BASE/w187/compiler.wasm" "$BASE/w190/compiler.wasm"
+          sha256sum "$BASE/w177/compiler.wasm" "$BASE/w190/compiler.wasm"
           find "$BASE/k17" -name 'kernel*.wasm' -exec sha256sum {} +
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-py-init.c -o "$BASE/guest/init-py"
           py_cid=$(docker create python:3.12-alpine)
@@ -110,14 +110,14 @@ jobs:
               timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log"
             python3 "$BASE/summarize.py" "$od/z2-census.json"
           }
-          echo "=== PAIRED ABBA W64 ==="
-          run_one "w64_A1_187" "$BASE/w187" "$K64" 0
+          echo "=== CALIBRATION ABBA W64 (177 vs 190) ==="
+          run_one "w64_A1_177" "$BASE/w177" "$K64" 0
           run_one "w64_B1_190" "$BASE/w190" "$K64" 0
           run_one "w64_B2_190" "$BASE/w190" "$K64" 0
-          run_one "w64_A2_187" "$BASE/w187" "$K64" 0
-          echo "=== PAIRED ABBA W32 ==="
-          run_one "w32_A1_187" "$BASE/w187" "$K32" 1
+          run_one "w64_A2_177" "$BASE/w177" "$K64" 0
+          echo "=== CALIBRATION ABBA W32 (177 vs 190) ==="
+          run_one "w32_A1_177" "$BASE/w177" "$K32" 1
           run_one "w32_B1_190" "$BASE/w190" "$K32" 1
           run_one "w32_B2_190" "$BASE/w190" "$K32" 1
-          run_one "w32_A2_187" "$BASE/w187" "$K32" 1
-          echo "=== ABBA_190_DONE ==="
+          run_one "w32_A2_177" "$BASE/w177" "$K32" 1
+          echo "=== CAL_177_190_DONE ==="
