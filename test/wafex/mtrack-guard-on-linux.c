@@ -98,11 +98,12 @@ __attribute__((noreturn)) void _start(void) {
         FAIL("MTRACK_GUEST_FAIL hot\n", 11);
     static const char hot_ready[] = "MTRACK_GUEST_HOT_READY\n";
     output(hot_ready, sizeof(hot_ready) - 1u);
-    u8 resume = 0u;
-    if (linux_call3(0, 0, (isize)&resume, 1) != 1)
+    static const char read_uaccess_start[] = "MTRACK_GUEST_STAGE read_uaccess_start\n";
+    output(read_uaccess_start, sizeof(read_uaccess_start) - 1u);
+    if (linux_call3(0, 0, (isize)(hot_bytes + 1), 1) != 1 || hot() != 'x')
         FAIL("MTRACK_GUEST_FAIL hot_resume\n", 33);
-    static const char resume_ready[] = "MTRACK_GUEST_STAGE resume_returned\n";
-    output(resume_ready, sizeof(resume_ready) - 1u);
+    static const char read_uaccess_done[] = "MTRACK_GUEST_STAGE read_uaccess_done\n";
+    output(read_uaccess_done, sizeof(read_uaccess_done) - 1u);
 
     hot_bytes[1] = 43u; // the exact guest write address is 0x400123
     static const char scalar_stored[] = "MTRACK_GUEST_STAGE scalar_stored\n";
@@ -164,26 +165,6 @@ __attribute__((noreturn)) void _start(void) {
         FAIL("MTRACK_GUEST_FAIL atomic_new_value\n", 34);
     static const char atomic_verified[] = "MTRACK_GUEST_STAGE atomic_verified\n";
     output(atomic_verified, sizeof(atomic_verified) - 1u);
-
-    static const char pipe_start[] = "MTRACK_GUEST_STAGE pipe_start\n";
-    output(pipe_start, sizeof(pipe_start) - 1u);
-    isize pipefd[2] = {-1, -1};
-    if (linux_call3(22, (isize)pipefd, 0, 0) != 0)
-        FAIL("MTRACK_GUEST_FAIL pipe_create\n", 35);
-    static const char pipe_created[] = "MTRACK_GUEST_STAGE pipe_created\n";
-    output(pipe_created, sizeof(pipe_created) - 1u);
-    if (linux_call3(1, pipefd[1], (isize)"D", 1) != 1)
-        FAIL("MTRACK_GUEST_FAIL pipe_write\n", 36);
-    static const char pipe_written[] = "MTRACK_GUEST_STAGE pipe_written\n";
-    output(pipe_written, sizeof(pipe_written) - 1u);
-    if (linux_call3(0, pipefd[0], (isize)(hot_bytes + 1), 1) != 1)
-        FAIL("MTRACK_GUEST_FAIL pipe_read\n", 37);
-    static const char pipe_read[] = "MTRACK_GUEST_STAGE pipe_read\n";
-    output(pipe_read, sizeof(pipe_read) - 1u);
-    if (hot() != 'D')
-        FAIL("MTRACK_GUEST_FAIL read_uaccess\n", 15);
-    (void)linux_call3(3, pipefd[0], 0, 0);
-    (void)linux_call3(3, pipefd[1], 0, 0);
 
     static const char process_vm_start[] = "MTRACK_GUEST_STAGE process_vm_start\n";
     output(process_vm_start, sizeof(process_vm_start) - 1u);
