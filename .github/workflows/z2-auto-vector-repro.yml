@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 name: Z2 W601 Auto-Vector Native vs Wafex Repro
 on:
+  push:
+    branches: [codex/z2-auto-vector-init-repro]
   workflow_dispatch:
 permissions:
   contents: read
