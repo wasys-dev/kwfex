@@ -291,6 +291,10 @@ if (( WAFEX_CHAIN_CAP )); then
   common+=("-DWAFEX_EXT_CACHE_CHAIN_CAP=$WAFEX_CHAIN_CAP")
 fi
 common+=("-DWAFEX_EXT_CACHE_CAP=$WAFEX_CACHE_CAP")
+if [[ ${KWFEX_BOUNDED_SYSINFO:-0} == 1 ]]; then
+  common+=(-DKWFEX_BOUNDED_SYSINFO=1)
+  echo "KWFEX_BOUNDED_SYSINFO=1"
+fi
 common+=("-DWAFEX_EXT_CACHE_L1_CAP=$WAFEX_L1_CAP")
 common+=("-DWAFEX_RESOLVED_TAIL_CACHE_SIZE=$WAFEX_TAIL_CACHE_SIZE")
 # Capability-driven feature detection (avoids hardcoded version lists on v1.9.31+).

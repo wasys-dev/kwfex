@@ -2397,6 +2397,112 @@ static void test_h3_w406_clone_pidfd_and_fork_redirect(void) {
     assert(kwfex_mm_epoch(&t).coarse_code_gen == coarse_before);
 }
 
+struct sysinfo_test_map {
+    uint64_t second_pfn;
+    int second_valid;
+    unsigned first_lookups;
+    unsigned second_lookups;
+};
+
+static uint64_t sysinfo_test_va_to_pfn(void *opaque, uint64_t va, int *valid) {
+    struct sysinfo_test_map *map = (struct sysinfo_test_map *)opaque;
+    uint64_t page = va & KWFEX_MM_PAGE_MASK;
+    *valid = 0;
+    if (page == 0x800000ULL) {
+        ++map->first_lookups;
+        *valid = 1;
+        return 0x800ULL;
+    }
+    if (page == 0x801000ULL) {
+        ++map->second_lookups;
+        *valid = map->second_valid;
+        return map->second_pfn;
+    }
+    return 0;
+}
+
+// sysinfo(99) writes the complete x86-64 112-byte struct, including when a
+// copy_to_user fault has already written a prefix. The executable PFN is
+// mapped at a different VA from the output, so checking only VA is insufficient.
+static void check_sysinfo_output(uint64_t output, int64_t ret,
+                                 uint64_t second_pfn, int second_valid,
+                                 int redirect_rip, int redirect_rsp,
+                                 int have_mapper, int overflow,
+                                 int expect_safe, int expect_second) {
+    const uint64_t rip = 0x401010ULL, rsp = 0x7ff000ULL;
+    struct kwfex_mm_tracker t;
+    struct kwfex_inv_cursor cur;
+    struct sysinfo_test_map map = {second_pfn, second_valid, 0u, 0u};
+    int need_flush = -1;
+    kwfex_mm_init(&t);
+    kwfex_mm_on_set_pgd(&t, 0x100000ULL);
+    assert(kwfex_mm_record_exec(&t, 0x401000ULL, 0x700ULL, 0, &need_flush) == 0);
+    assert(need_flush == 0);
+    if (overflow) t.exec_pfn_overflowed = 1u;
+    kwfex_mm_cursor_sync(&t, &cur);
+    uint64_t coarse = kwfex_mm_epoch(&t).coarse_code_gen;
+    kwfex_mm_mark_syscall_x86(&t, 99ULL, output, 0, 0, 0, 0, rip, rsp);
+    kwfex_mm_begin_run_x86(&t, 0x100000ULL, NULL, ret,
+                          rip + (redirect_rip ? 1ULL : 0ULL),
+                          rsp - (redirect_rsp ? 8ULL : 0ULL),
+                          have_mapper ? sysinfo_test_va_to_pfn : NULL, &map);
+#ifdef KWFEX_BOUNDED_SYSINFO
+    if (expect_second) {
+        assert(map.first_lookups > 0u);
+        assert(map.second_lookups > 0u);
+    }
+#else
+    (void)expect_safe;
+    (void)expect_second;
+#endif
+#ifdef KWFEX_BOUNDED_SYSINFO
+    if (expect_safe) {
+        assert(kwfex_mm_epoch(&t).coarse_code_gen == coarse);
+        assert(kwfex_mm_is_exec_pfn(&t, 0x700ULL) == 1);
+        assert(t.count_syscall_filtered == 1u);
+        return;
+    }
+#endif
+    assert(kwfex_mm_epoch(&t).coarse_code_gen > coarse);
+    assert(t.count_syscall_filtered == 0u);
+    expect_single_event(&t, &cur, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
+    assert(kwfex_mm_is_exec_pfn(&t, 0x700ULL) == 0);
+}
+
+static void test_bounded_sysinfo(void) {
+    const uint64_t page = 0x800000ULL;
+    const uint64_t cross_last_byte = page + 4096ULL - 111ULL;
+    // Exactly 112 bytes fit on the first page; moving forward by one byte
+    // puts only the final byte on the second page.
+    check_sysinfo_output(page + 4096ULL - 112ULL, 0, 0x700ULL, 1,
+                         0, 0, 1, 0, 1, 0);
+    check_sysinfo_output(cross_last_byte, 0, 0x801ULL, 1,
+                         0, 0, 1, 0, 1, 1);
+    // A second-page alias of code, or an unmapped second page, must hard flush.
+    check_sysinfo_output(cross_last_byte, 0, 0x700ULL, 1,
+                         0, 0, 1, 0, 0, 1);
+    check_sysinfo_output(cross_last_byte, 0, 0, 0,
+                         0, 0, 1, 0, 0, 1);
+    // A negative return can follow a partial write; never use it as a
+    // zero-length write. An unexpected positive return cannot hide the tail.
+    check_sysinfo_output(cross_last_byte, -14, 0x700ULL, 1,
+                         0, 0, 1, 0, 0, 0);
+    check_sysinfo_output(cross_last_byte, -14, 0, 0,
+                         0, 0, 1, 0, 0, 0);
+    check_sysinfo_output(cross_last_byte, 1, 0x700ULL, 1,
+                         0, 0, 1, 0, 0, 0);
+    // Null/unmapped, noncanonical, wrapping, missing translation and PFN
+    // overflow all fail closed. A changed RIP/RSP indicates a redirect.
+    check_sysinfo_output(0, -14, 0, 0, 0, 0, 1, 0, 0, 0);
+    check_sysinfo_output(0xffff800000000000ULL, -14, 0, 0,
+                         0, 0, 1, 0, 0, 0);
+    check_sysinfo_output(~0ULL - 50ULL, -14, 0, 0, 0, 0, 1, 0, 0, 0);
+    check_sysinfo_output(page, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    check_sysinfo_output(page, 0, 0, 0, 0, 0, 1, 1, 0, 0);
+    check_sysinfo_output(page, 0, 0, 0, 1, 0, 1, 0, 0, 0);
+    check_sysinfo_output(page, 0, 0, 0, 0, 1, 1, 0, 0, 0);
+}
+
 int main(void) {
     test_fork_cow();
     test_mprotect_rw_rx_rw();
@@ -2447,6 +2553,7 @@ int main(void) {
     test_h3_w370_mt_abca_preserves_unmapped_va();
     test_h3_w370_drain_preserve_as_max_events_zero();
     test_h3_w406_clone_pidfd_and_fork_redirect();
-    puts("PASS: mm_invalidation (49/49 scenarios)");
+    test_bounded_sysinfo();
+    puts("PASS: mm_invalidation (50/50 scenarios)");
     return 0;
 }

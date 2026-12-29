@@ -1408,6 +1408,25 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
                                             kwfex_bounded_len(sc->arg1, ret_val),
                                             va_to_pfn, opaque);
 
+#ifdef KWFEX_BOUNDED_SYSINFO
+    case 99:  // x86-64 LP64 sysinfo(info=arg0)
+        // The pinned Linux include/uapi/linux/sysinfo.h has 8-byte longs,
+        // 2-byte procs/pad, a 4-byte mem_unit and LP64 alignment: 112 bytes.
+        // kernel/sys.c copies sizeof(struct sysinfo), including padding.
+        // A failed copy_to_user may already have written a prefix. Do not
+        // filter errors, null pointers, or writes with uncertain MT ownership.
+        // Redirects have already passed the strict RIP/RSP guard above; that
+        // guard fails closed for sysinfo, including signal-frame writes.
+        if (ret_val != 0 || !sc->arg0 || t->pgd_multithreaded ||
+            t->mt_pgd_overflowed || kwfex_mt_pgd_contains(t, t->active_pgd) ||
+            t->pgd_has_unsafe_pending_write || t->mt_pending_write_overflowed) {
+            kwfex_mm_on_syscall_return(t, 1);
+            return 1;
+        }
+        return kwfex_check_user_write_range(t, sc->arg0, 112ULL,
+                                            va_to_pfn, opaque);
+#endif
+
     case 318: // getrandom(buf=arg0, buflen=arg1, flags=arg2)
         return kwfex_check_user_write_range(t, sc->arg0,
                                             kwfex_bounded_len(sc->arg1, ret_val),

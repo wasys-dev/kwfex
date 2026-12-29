@@ -22,12 +22,25 @@ jobs:
       UNKERNEL: ${{ github.workspace }}/upstream
       JOBS: '3'
       KWFEX_CIR_TRIAL: '1'
+      KWFEX_BOUNDED_SYSINFO: '1'
       KWFEX_COMPARE_UPSTREAM: '1'
       BINARYEN_CORES: '2'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Exercise bounded sysinfo and the unchanged conservative path
+        run: |
+          set -euo pipefail
+          src=backends/wafex/wasm
+          for cc in gcc clang; do
+            for opt in '' -DKWFEX_BOUNDED_SYSINFO=1; do
+              "$cc" -std=gnu11 -O2 -ffunction-sections -fdata-sections -I"$src" -Iinclude \
+                $opt "$src"/{mm_invalidation_test,mm_invalidation,abi10_mm_glue}.c \
+                -Wl,--gc-sections -o "$RUNNER_TEMP/mm-check"
+              "$RUNNER_TEMP/mm-check"
+            done
+          done
       - uses: actions/checkout@v4
         with:
           repository: pithings/unkernel
