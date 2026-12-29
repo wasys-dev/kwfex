@@ -49,6 +49,16 @@ jobs:
           persist-credentials: false
           path: .test-deps/wafex
           sparse-checkout: Source/Interface/Core
+      # The sidecar and MTrack are currently on separate producer branches.
+      # Import only the public wire header from the hybrid snapshot revision.
+      - name: Check out the MTrack wire contract
+        uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wafex
+          ref: 4c694f0b35950bdbdfdeffe6ecf77e0cf94f0b01
+          path: .test-deps/mtrack
+          sparse-checkout: include/wafex
+          persist-credentials: false
       - name: Retrieve the pinned ABI 10 header
         run: |
           set -euo pipefail
@@ -59,6 +69,7 @@ jobs:
           echo "d058dc144a34b7bb386365a3532ecbe63c88761b37dbd698d83eea16d0dd88d0  .test-deps/abi10/kw_emu.h" | sha256sum -c -
       - name: Build, run and record adapter checks
         env:
+          WAFEX_WIRE_INCLUDE: ${{ github.workspace }}/.test-deps/mtrack/include
           WAFEX_DIR: ${{ github.workspace }}/.test-deps/wafex
           KW_ABI10_INCLUDE: ${{ github.workspace }}/.test-deps/abi10
         run: |

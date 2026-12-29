@@ -19,6 +19,7 @@ mkdir -p "$OUT_DIR"
 
 SRC=backends/wafex/wasm
 WAFEX_INCS=(
+  -I"${WAFEX_WIRE_INCLUDE:-$WAFEX_DIR/include}"
   -I"$WAFEX_DIR/Source/Interface/Core/Dispatcher"
   -I"$WAFEX_DIR/Source/Interface/Core/Interpreter"
   -I"$WAFEX_DIR/Source/Interface/Core/Runtime"
@@ -34,6 +35,7 @@ echo "[1/2] Verify default-OFF abi10_cpu_backend.c (unset and =0)..."
 
 echo "[2/2] Compile & run real cross-repo opt-in CIR seam test (WAFEX_EXPERIMENTAL_CIR_SIDECAR=1)..."
 ON_FLAGS=("${BASE_FLAGS[@]}" "${WAFEX_INCS[@]}" -DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+"$CC_BIN" "${ON_FLAGS[@]}" -c "$SRC/abi10_mtrack_wire_bridge.c" -o "$OUT_DIR/mtrack_bridge.o"
 "$CC_BIN" "${ON_FLAGS[@]}" -c "$SRC/mm_invalidation.c" -o "$OUT_DIR/mm_invalidation.o"
 "$CC_BIN" "${ON_FLAGS[@]}" -c "$SRC/abi10_mm_glue.c" -o "$OUT_DIR/abi10_mm_glue.o"
 "$CC_BIN" "${ON_FLAGS[@]}" -c "$SRC/slot_manager.c" -o "$OUT_DIR/slot_manager.o"
@@ -46,7 +48,7 @@ export ASAN_OPTIONS=halt_on_error=1
 for test in test_optin_cir_deferred_seam test_optin_cir_seam_standalone; do
   "$CC_BIN" "${ON_FLAGS[@]}" -c "test/wafex/$test.c" -o "$OUT_DIR/$test.o"
   "$CC_BIN" -fsanitize=address,undefined -no-pie \
-    "$OUT_DIR/$test.o" "$OUT_DIR/mm_invalidation.o" "$OUT_DIR/abi10_mm_glue.o" \
+    "$OUT_DIR/$test.o" "$OUT_DIR/mtrack_bridge.o" "$OUT_DIR/mm_invalidation.o" "$OUT_DIR/abi10_mm_glue.o" \
     "$OUT_DIR/slot_manager.o" "$OUT_DIR/SnapshotDispatch.o" "$OUT_DIR/ColdIR2BExecute.o" \
     "$OUT_DIR/ExternalCodeCacheFreestanding.o" "$OUT_DIR/ExternalCodeCacheAdapter.o" \
     -o "$OUT_DIR/$test"
