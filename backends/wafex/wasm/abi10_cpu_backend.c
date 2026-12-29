@@ -3,6 +3,7 @@
 
 #include "abi10_mm_glue.h"
 #include "mm_invalidation.h"
+#include "z2_eviction_diag.h"
 #include "slot_manager.h"
 
 #include <ExternalCodeCacheFreestanding.h>
@@ -340,7 +341,9 @@ void kwfex_abi10_backend_set_cache_invalidator(
 static uint32_t invalidate_wafex_phys(void *cache, uint64_t first,
                                       uint64_t end) {
     ++physical_invalidator_calls;
+    z2_evict_diag_scope_begin(Z2_SCOPE_PHYS_INVAL);
     uint32_t invalidated = WafexExtCacheInvalidatePhysRange(cache, first, end);
+    z2_evict_diag_scope_end();
     physical_invalidated_blocks += invalidated;
 #ifdef WAFEX_SNAPSHOT_DISPATCH_INLINE_EPOCH_SIZE
     __atomic_store_n(&inline_epoch_flags,
@@ -568,6 +571,27 @@ uint64_t kwfex_abi10_coalesced_range_merges_total(void) {
         }
     }
     return total;
+}
+
+// Z2 W595: Strictly diagnostic-only, default-OFF eviction-reason accounting API.
+__attribute__((export_name("kwfex_abi10_evict_diag_set_enabled")))
+uint32_t kwfex_abi10_evict_diag_set_enabled(uint32_t enabled) {
+    return z2_evict_diag_set_enabled(enabled);
+}
+
+__attribute__((export_name("kwfex_abi10_evict_diag_reset")))
+void kwfex_abi10_evict_diag_reset(void) {
+    z2_evict_diag_reset();
+}
+
+__attribute__((export_name("kwfex_abi10_evict_diag_stats")))
+uintptr_t kwfex_abi10_evict_diag_stats(void) {
+    return (uintptr_t)z2_evict_diag_stats();
+}
+
+__attribute__((export_name("kwfex_abi10_evict_diag_meta")))
+uintptr_t kwfex_abi10_evict_diag_meta(void) {
+    return (uintptr_t)z2_evict_diag_meta();
 }
 
 __attribute__((export_name("kwfex_abi10_flush_nr_diag")))
@@ -965,9 +989,13 @@ static int mode0_poll_invalidation_slow(
             dest->kind = source->kind;
             dest->_pad = 0;
             if (source->kind < 9u) ++mode0_poll_by_kind[source->kind];
+            z2_evict_diag_on_poll_event(source->kind);
         }
         total += count;
-        if (batch_overflowed) overflowed = 1;
+        if (batch_overflowed) {
+            overflowed = 1;
+            z2_evict_diag_on_poll_overflow();
+        }
         if (batch_overflowed || count == 0 || count < batch) break;
     }
     // Fail closed if pending events exceeded max_events so no invalidation
@@ -1053,6 +1081,7 @@ static int mode0_install_module(void *user_data, const void *bytes,
     compile_window_open(active_call->cpu);
     enum kwfex_slot_status status = kwfex_slot_install(
         bytes, length, out_handle, &fn);
+    if (status == SLOT_FULL) z2_evict_diag_note_slot_full();
     if (status == SLOT_OK) {
         *out_function = (WafexSnapshotBlock)fn;
         *out_table_slot = (uint64_t)fn;
@@ -1077,9 +1106,30 @@ static int mode0_install_block(void *opaque, uint64_t guest_pc,
                                WafexSnapshotBlock *out_function,
                                unsigned *out_count, unsigned *out_persistent) {
     ++adapter_install_block_calls;
+    uint32_t z2_on = z2_evict_diag_is_enabled();
+    uint64_t z2_as_id = 0ULL;
+    uint64_t z2_sr0 = 0ULL;
+    uint64_t z2_rb0 = 0ULL;
+    if (__builtin_expect(z2_on, 0)) {
+        z2_as_id = (active_call && active_call->tracker)
+            ? active_call->tracker->active_as_id : 0ULL;
+        z2_sr0 = wafex_cache.stats.stale_replaces;
+        z2_rb0 = wafex_cache.stats.install_rollbacks;
+        z2_evict_diag_on_install_enter(z2_as_id, guest_pc);
+    }
     adapter_install_block_result = WafexExternalCodeCacheAdapterInstallBlock(
         opaque, guest_pc, bytes, length, limit, writable, out_handle,
         out_table_slot, out_function, out_count, out_persistent);
+    if (__builtin_expect(z2_on, 0)) {
+        int z2_rc = (adapter_install_block_result == WafexPersistentBlockReady) ? 0 : -1;
+        z2_evict_diag_on_install_exit(
+            z2_as_id, guest_pc, z2_rc,
+            out_handle ? *out_handle : 0ULL,
+            out_persistent ? *out_persistent : 0u,
+            limit,
+            wafex_cache.stats.stale_replaces - z2_sr0,
+            wafex_cache.stats.install_rollbacks - z2_rb0);
+    }
     return adapter_install_block_result;
 }
 
@@ -1092,6 +1142,7 @@ static int mode0_resolve_handle(void *user_data, uint64_t handle,
 static int mode0_release_batch(void *user_data, const uint64_t *handles,
                                uint32_t count, uint32_t *out_released) {
     (void)user_data;
+    z2_evict_diag_on_release_batch(handles, count);
     return (int)kwfex_slot_release_batch(handles, count, out_released);
 }
 
@@ -1101,6 +1152,7 @@ static int mode0_release_all(void *user_data) {
     ++cir_direct_link_epoch;
     WafexCirSidecarFlush(&cir_sidecar);
 #endif
+    z2_evict_diag_on_release_all();
     return (int)kwfex_slot_release_all();
 }
 
@@ -1110,6 +1162,7 @@ static void mode0_flush_data_cache(void *user_data) {
     ++cir_direct_link_epoch;
     WafexCirSidecarFlush(&cir_sidecar);
 #endif
+    z2_evict_diag_note_data_cache_flush();
     WafexFlushExternalMemoryTlb();
     if (active_call) {
         (void)kwfex_mm_consume_data_cache_flush(active_call->tracker);
@@ -1129,8 +1182,24 @@ static void mode0_bump_tail_epoch(void *user_data) {
 static int mode0_sync_invalidation(void *opaque, uint64_t *out_epoch,
                                    uint32_t *out_flags) {
     uint64_t before = wafex_cache.stats.invalidations;
+    uint32_t z2_on = z2_evict_diag_is_enabled();
+    uint64_t z2_fa0 = 0ULL;
+    uint64_t z2_ri0 = 0ULL;
+    uint64_t z2_pi0 = 0ULL;
+    if (__builtin_expect(z2_on, 0)) {
+        z2_fa0 = wafex_cache.stats.flush_all_evictions;
+        z2_ri0 = wafex_cache.stats.range_inval_evictions;
+        z2_pi0 = wafex_cache.stats.phys_inval_evictions;
+        z2_evict_diag_scope_begin(Z2_SCOPE_SYNC_INVAL);
+    }
     int status = WafexExternalCodeCacheAdapterSyncInvalidation(
         opaque, out_epoch, out_flags);
+    if (__builtin_expect(z2_on, 0)) {
+        z2_evict_diag_sync_end(
+            wafex_cache.stats.flush_all_evictions - z2_fa0,
+            wafex_cache.stats.range_inval_evictions - z2_ri0,
+            wafex_cache.stats.phys_inval_evictions - z2_pi0);
+    }
     if (wafex_cache.stats.invalidations > before &&
         !phase_first_eviction_owner)
         phase_first_eviction_owner = 2u;
@@ -1676,6 +1745,7 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
     // wrapped ABI call reaches ARM64's TLB and ExternalMM's invalidation path.
     // Untagged cpu->flush_all MUST stay conservative (KWFEX_INV_FLUSH_ALL).
     if (take_flush_all(cpu)) {
+        z2_evict_diag_note_untagged_flush();
         kwfex_abi10_set_untagged_flush(1);
         kw_flush_tlb_all(cpu);
         kwfex_abi10_set_untagged_flush(0);

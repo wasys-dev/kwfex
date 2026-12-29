@@ -371,10 +371,11 @@ done
 "$tc/clang" "${common[@]}" -c "$here/wasm/mm_invalidation.c" -o "$out/mm_invalidation.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/kwfex_abi10_forwarders.c" -o "$out/kwfex_abi10_forwarders.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/kwfex_glue.c" -o "$out/kwfex_glue.o"
+"$tc/clang" "${common[@]}" -DZ2_EVICT_HANDLE_CAP="$WAFEX_SLOT_POOL" -c "$here/wasm/z2_eviction_diag.c" -o "$out/z2_eviction_diag.o"
 "$tc/clang" "${common[@]}" -DKWFEX_SLOT_POOL="$WAFEX_SLOT_POOL" -DKWFEX_SLOT_MAX="$WAFEX_SLOT_POOL" -DKWFEX_SLOT_HOST_MODULE=unkernel \
   -c "$here/wasm/slot_manager.c" -o "$out/slot_manager.o"
 python3 "$here/../../test/wafex/verify-wasm-stack.py" "$wasm_objdump" \
-  "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/kwfex_glue.o"
+  "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/kwfex_glue.o" "$out/z2_eviction_diag.o"
 [[ $("$tc/llvm-nm" "$out/abi10_cpu_backend.o" | awk '$2 == "T" && $3 ~ /^kw_x64_/ { n++ } END { print n+0 }') == 8 ]] || {
   echo "ABI 10 adapter does not define exactly eight kw_x64_* entries" >&2; exit 1;
 }
@@ -385,11 +386,11 @@ rm -f "$archive"
   "$WAFEX_CPU/dispatch.o" "$WAFEX_CPU/executor.o" "$WAFEX_CPU/memory.o" "$WAFEX_CPU/codecache.o" \
   "$WAFEX_CPU/codecache_adapter.o" \
   "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/mm_invalidation.o" \
-  "$out/kwfex_abi10_forwarders.o" "$out/slot_manager.o"
+  "$out/kwfex_abi10_forwarders.o" "$out/z2_eviction_diag.o" "$out/slot_manager.o"
 stack_audit_objects+=("$WAFEX_CPU/dispatch.o" "$WAFEX_CPU/executor.o"
   "$WAFEX_CPU/memory.o" "$WAFEX_CPU/codecache.o" "$WAFEX_CPU/codecache_adapter.o"
   "$out/abi10_cpu_backend.o" "$out/abi10_mm_glue.o" "$out/mm_invalidation.o"
-  "$out/kwfex_abi10_forwarders.o" "$out/slot_manager.o" "$out/kwfex_glue.o")
+  "$out/kwfex_abi10_forwarders.o" "$out/z2_eviction_diag.o" "$out/slot_manager.o" "$out/kwfex_glue.o")
 if "$tc/llvm-ar" t "$archive" | grep -q 'kw_x64_stub\.o'; then
   echo "formal hybrid archive contains forbidden kw_x64_stub.o" >&2; exit 1
 fi

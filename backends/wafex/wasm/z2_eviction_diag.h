@@ -1,0 +1,143 @@
+/* SPDX-License-Identifier: MIT
+ * Z2 W595: Strictly diagnostic-only, default-OFF per-(asid, pc) eviction-reason
+ * accounting for kwfex Track B. Never modifies any cache, eviction, or
+ * invalidation decision and introduces zero required host imports.
+ */
+#ifndef KWFEX_Z2_EVICTION_DIAG_H
+#define KWFEX_Z2_EVICTION_DIAG_H
+
+#include <stdint.h>
+
+#ifndef Z2_EVICT_HANDLE_CAP
+#define Z2_EVICT_HANDLE_CAP 65536u
+#endif
+
+#ifndef Z2_EVICT_HIST_SETS
+#define Z2_EVICT_HIST_SETS 16384u
+#endif
+
+#define Z2_EVICT_HIST_WAYS 4u
+#define Z2_EVICT_HIST_CAP (Z2_EVICT_HIST_SETS * Z2_EVICT_HIST_WAYS)
+#define Z2_EVICT_PENDING_CAP 4096u
+
+#define Z2_EVICT_STATS_LEN 32u
+#define Z2_EVICT_META_LEN 8u
+
+/* Primary mutually exclusive absence reasons reported at each install_block. */
+enum z2_evict_absence {
+    Z2_ABS_FIRST_COMPILE = 0u,
+    Z2_ABS_AFTER_FULL_FLUSH = 1u,
+    Z2_ABS_AFTER_SET_CONFLICT = 2u,
+    Z2_ABS_AFTER_INVALIDATION = 3u,
+    Z2_ABS_OTHER_OR_TRANSIENT = 4u,
+};
+
+/* Last-known eviction/retirement cause stored per (asid, pc) history entry. */
+enum z2_evict_last_reason {
+    Z2_LR_NONE = 0u,
+    Z2_LR_LIVE = 1u,
+
+    Z2_LR_FLUSH_RELEASE_ALL = 10u,
+    Z2_LR_FLUSH_ALL_EVENT = 11u,
+    Z2_LR_FLUSH_UNBIND_ALL = 12u,
+    Z2_LR_FLUSH_OVERFLOW = 13u,
+    Z2_LR_FLUSH_DATA_CACHE = 14u,
+    Z2_LR_FLUSH_UNTAGGED = 15u,
+
+    Z2_LR_INVAL_PHYS_RANGE = 20u,
+    Z2_LR_INVAL_VA_RANGE = 21u,
+    Z2_LR_INVAL_KWRITE = 22u,
+    Z2_LR_INVAL_WRITABLE_ALIAS = 23u,
+    Z2_LR_INVAL_STALE_REPLACE = 24u,
+
+    Z2_LR_CONFLICT_INSTALL_EVICT = 30u,
+
+    Z2_LR_OTHER_TRANSIENT = 40u,
+    Z2_LR_OTHER_ROLLBACK = 41u,
+    Z2_LR_OTHER_UNKNOWN = 42u,
+};
+
+/* Active release scope around Wafex cache callbacks. */
+enum z2_evict_scope {
+    Z2_SCOPE_NONE = 0u,
+    Z2_SCOPE_PHYS_INVAL = 1u,
+    Z2_SCOPE_SYNC_INVAL = 2u,
+    Z2_SCOPE_INSTALL = 3u,
+    Z2_SCOPE_RELEASE_ALL = 4u,
+};
+
+/* Fixed uint64_t[32] layout returned by kwfex_abi10_evict_diag_stats(). */
+enum z2_evict_stat_idx {
+    Z2_ES_ENABLED = 0u,
+    Z2_ES_TOTAL_INSTALL_CALLS = 1u,
+    Z2_ES_TOTAL_INSTALL_OK = 2u,
+    Z2_ES_TOTAL_INSTALL_FAIL = 3u,
+    Z2_ES_TOTAL_REPEAT_PC_COMPILES = 4u,
+    Z2_ES_FIRST_COMPILE = 5u,
+    Z2_ES_AFTER_FULL_FLUSH = 6u,
+    Z2_ES_AFTER_SET_CONFLICT = 7u,
+    Z2_ES_AFTER_INVALIDATION = 8u,
+    Z2_ES_OTHER_OR_TRANSIENT = 9u,
+    Z2_ES_FIRST_OTHER_ASID_SEEN = 10u,
+    Z2_ES_FLUSH_SUB_RELEASE_ALL = 11u,
+    Z2_ES_FLUSH_SUB_FLUSH_ALL_EVENT = 12u,
+    Z2_ES_FLUSH_SUB_UNBIND_ALL = 13u,
+    Z2_ES_FLUSH_SUB_OVERFLOW = 14u,
+    Z2_ES_FLUSH_SUB_DATA_CACHE = 15u,
+    Z2_ES_FLUSH_SUB_UNTAGGED_FLUSH = 16u,
+    Z2_ES_INVAL_SUB_PHYS_RANGE = 17u,
+    Z2_ES_INVAL_SUB_VA_RANGE = 18u,
+    Z2_ES_INVAL_SUB_KWRITE = 19u,
+    Z2_ES_INVAL_SUB_WRITABLE_ALIAS = 20u,
+    Z2_ES_INVAL_SUB_STALE_REPLACE = 21u,
+    Z2_ES_CONFLICT_SUB_INSTALL_EVICT = 22u,
+    Z2_ES_CONFLICT_SUB_SLOT_FULL = 23u,
+    Z2_ES_OTHER_SUB_TRANSIENT_REPEAT = 24u,
+    Z2_ES_OTHER_SUB_ROLLBACK = 25u,
+    Z2_ES_OTHER_SUB_LIVE_OVERWRITE = 26u,
+    Z2_ES_OTHER_SUB_UNKNOWN_RELEASE = 27u,
+    Z2_ES_TOTAL_RELEASES = 28u,
+    Z2_ES_TOTAL_PERSISTENT_INSTALLS = 29u,
+    Z2_ES_TOTAL_TRANSIENT_INSTALLS = 30u,
+    Z2_ES_DIAG_HISTORY_OVERFLOWS = 31u,
+};
+
+/* Fixed uint64_t[8] layout returned by kwfex_abi10_evict_diag_meta(). */
+enum z2_evict_meta_idx {
+    Z2_EM_VERSION = 0u,
+    Z2_EM_HANDLE_CAP = 1u,
+    Z2_EM_HIST_CAP = 2u,
+    Z2_EM_HANDLE_OOB = 3u,
+    Z2_EM_HANDLE_STALE_MISMATCH = 4u,
+    Z2_EM_MIXED_FLUSH_AND_INVAL = 5u,
+    Z2_EM_PENDING_OVERFLOWS = 6u,
+    Z2_EM_LIVE_TRACKED = 7u,
+};
+
+uint32_t z2_evict_diag_is_enabled(void);
+uint32_t z2_evict_diag_set_enabled(uint32_t enabled);
+void z2_evict_diag_reset(void);
+const uint64_t *z2_evict_diag_stats(void);
+const uint64_t *z2_evict_diag_meta(void);
+
+void z2_evict_diag_on_poll_event(uint32_t inv_kind);
+void z2_evict_diag_on_poll_overflow(void);
+void z2_evict_diag_note_untagged_flush(void);
+void z2_evict_diag_note_data_cache_flush(void);
+void z2_evict_diag_note_slot_full(void);
+
+void z2_evict_diag_scope_begin(uint32_t scope);
+void z2_evict_diag_scope_end(void);
+void z2_evict_diag_on_release_batch(const uint64_t *handles, uint32_t count);
+void z2_evict_diag_on_release_all(void);
+void z2_evict_diag_sync_end(uint64_t d_flush_all, uint64_t d_range_inval,
+                            uint64_t d_phys_inval);
+
+void z2_evict_diag_on_install_enter(uint64_t as_id, uint64_t pc);
+void z2_evict_diag_on_install_exit(uint64_t as_id, uint64_t pc,
+                                   int install_rc, uint64_t handle,
+                                   uint32_t persistent, uint32_t limit,
+                                   uint64_t d_stale_replaces,
+                                   uint64_t d_rollbacks);
+
+#endif
