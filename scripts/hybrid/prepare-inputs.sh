@@ -4,26 +4,45 @@ set -euo pipefail
 : "${WAFEX_CPU:?}" "${TOOLCHAIN:?}" "${UNKERNEL:?}"
 test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
 # The freestanding runtime must use table64 indirect-call selectors.
-rev=7169dde9819a811cb1d73d5fedead52d94e9a7df
-hash=eb70e71a1cfbc58a784e8fe0e450b6d60abe78b7cee79344c4be517a390f52d6
+test "${KWFEX_CIR_TRIAL:-0}" = 1
+# Separate trial, both archives from the same tested merge of the compiler branch.
+rev=17fc75df9e7440987091e7d3f19aca44b3f9ca5e
+hash=6337e2d78742d33cb5c71d6f23922f406fd623be99da36b7beed177603453859
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
-gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip >"$archive"
+gh api repos/wasys-dev/wafex/actions/artifacts/18170377607/zip >"$archive"
 echo "$hash  $archive" | sha256sum -c -
+gh api repos/wasys-dev/wafex/actions/artifacts/18170721945/zip >"$TOOLCHAIN/trial.zip"
+echo "065eb473d7a52be7396e3734b9c8d2ae5075db82c52dea6ba2ef3e508255d347  $TOOLCHAIN/trial.zip" | sha256sum -c -
 unset GH_TOKEN
 mkdir "$WAFEX_CPU"
 unzip -q "$archive" -d "$WAFEX_CPU"
 (cd "$WAFEX_CPU" && sha256sum --quiet -c SHA256SUMS)
 test "$(head -1 "$WAFEX_CPU/revisions.txt")" = "$rev"
 echo "$rev" >"$WAFEX_CPU/WAFEX_INT_COMMIT"
+unzip -q "$TOOLCHAIN/trial.zip" -d "$TOOLCHAIN/trial"
+test "$(cat "$TOOLCHAIN/trial/cir-linux/revision.txt")" = "$rev"
+cp -R "$TOOLCHAIN/trial/cir-linux" "$WAFEX_CPU/"
+cp "$TOOLCHAIN/trial/cir-compiler.wasm" "$WAFEX_CPU/compiler.wasm"
+echo "9f6ca1f94ada7f758859e81e54f6624f447d4012cc32ed7b704426a4660716d5  $WAFEX_CPU/compiler.wasm" | sha256sum -c -
+cp "$WAFEX_CPU/cir-linux/snapshot-compiler.mjs" "$WAFEX_CPU/snapshot-compiler.mjs"
+cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
 # These parameters are pinned by the referenced build's staging script and
 # SnapshotDispatch.h. Keep the original artifact intact in snapshot.zip.
 (
   cd "$WAFEX_CPU"
   jq -e --arg rev "$rev" '.wafex_int_commit == $rev and .profile == "general"
-    and .fex_commit == "45d877cb8df69df18ad72e17b7a23f3de78dd9ac"' MANIFEST.json
+    and .fex_commit == "444eae0cadcc6784154dbb12ea311bf42b0ae467"' MANIFEST.json
   grep -Eq '^#define WAFEX_RESOLVED_TAIL_CACHE_SIZE 1024u' SnapshotDispatch.h
-  jq '. + {chain_cap:64, cache_cap:65536, cache_l1_cap:8192, tail_cache_size:1024}' \
+  # Multi-batch drain capability is detected directly from the durable
+  # WafexExtCacheSupportsMultiBatchDrainV1 marker in codecache.o.
+  jq --arg compiler "$(sha256sum compiler.wasm | cut -d' ' -f1)" \
+     --arg adapter "$(sha256sum codecache_adapter.o | cut -d' ' -f1)" \
+     --arg dispatch "$(sha256sum dispatch.o | cut -d' ' -f1)" \
+     --arg cold "$(sha256sum cir-linux/cold.o | cut -d' ' -f1)" \
+     '. + {chain_cap:64, cache_cap:65536, cache_l1_cap:8192, tail_cache_size:1024,
+           compiler_wasm_sha256:$compiler,codecache_adapter_o_sha256:$adapter,
+           dispatch_o_sha256:$dispatch,cold_o_sha256:$cold}' \
     MANIFEST.json > expanded.json
   mv expanded.json MANIFEST.json
 )
