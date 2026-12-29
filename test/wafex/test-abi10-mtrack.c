@@ -688,6 +688,36 @@ static void test_v1_cross_page_wire_calls(void) {
     watched_bytes = 0;
 }
 
+static void test_begin_reports_target_proof_rejection_closed(void) {
+    static int cpu;
+    static int frame;
+    prepare_ready_cpu(&cpu, &frame, 0x900000ULL);
+    struct kwfex_mm_tracker *tracker = kwfex_abi10_tracker(&cpu);
+    assert(tracker != 0);
+    const uint64_t asid = tracker->active_as_id;
+    const uint64_t va = 0xf00000ULL;
+    const uint64_t pfn = 0x705ULL;
+    struct kwfex_mtrack_page_desc_v1 desc;
+    record_rwx_page(&cpu, asid, va, pfn, &desc);
+    assert(kwfex_abi10_mtrack_arm_pfn(
+        &cpu, pfn, 1u, KWFEX_MTRACK_PROOF_REQUIRED) == 1u);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
+
+    // A syscall writer in flight invalidates the proof required to grant a
+    // writable token. The target is retired and the operation is rejected.
+    tracker->syscall_pending = 1u;
+    uint64_t token = UINT64_MAX;
+    assert(kwfex_abi10_code_write_begin(
+        &cpu, asid, va + 0x123u, pfn, desc.mapping_gen, desc.content_gen,
+        1u, KWFEX_MTRACK_ACCESS_SCALAR, &token) == KWFEX_ABI10_GUARD_REJECT);
+    assert(token == 0ULL);
+    assert(tracker->mtrack_last_tracker_begin_reject_reason ==
+           KWFEX_MTRACK_TRACKER_REJECT_TARGET_PROOF);
+    assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
+    assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
+    tracker->syscall_pending = 0u;
+}
+
 int main(void) {
     test_abi_default_off_and_pre_store();
     test_barrier_ready_requires_all_four_inputs();
@@ -696,6 +726,7 @@ int main(void) {
     test_v1_bridge_translation_and_unaligned_describe();
     test_v1_late_stale_generation_retirement();
     test_v1_cross_page_wire_calls();
+    test_begin_reports_target_proof_rejection_closed();
     puts("ABI10_MTRACK_V1_REAL_CALLS_PASS");
     puts("ABI10_MTRACK_PASS");
     return 0;

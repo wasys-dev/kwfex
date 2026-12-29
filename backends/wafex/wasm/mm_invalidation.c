@@ -515,14 +515,27 @@ int kwfex_mm_mtrack_write_begin(struct kwfex_mm_tracker *t,
     struct kwfex_mtrack_page_entry *target =
         kwfex_mtrack_find_va(t, asid, va_page);
     const uint64_t offset = va & (KWFEX_MM_PAGE_SIZE - 1ULL);
-    if (!target || target->desc.phys_pfn != phys_pfn ||
-        target->desc.mapping_gen != mapping_gen ||
-        target->desc.content_gen != content_gen ||
-        (target->desc.flags & KWFEX_MTRACK_PAGE_CODE_GUARD) == 0u ||
-        offset > KWFEX_MM_PAGE_SIZE - store_len ||
-        !kwfex_mtrack_proof_ready(t, target ? target->proof_flags : 0u)) {
-        t->mtrack_last_tracker_begin_reject_reason =
-            KWFEX_MTRACK_TRACKER_REJECT_TARGET;
+    uint32_t target_reject_reason = KWFEX_MTRACK_TRACKER_REJECT_NONE;
+    if (!target)
+        target_reject_reason = KWFEX_MTRACK_TRACKER_REJECT_TARGET_MISSING;
+    else if (target->desc.phys_pfn != phys_pfn)
+        target_reject_reason = KWFEX_MTRACK_TRACKER_REJECT_TARGET_PFN;
+    else if (target->desc.mapping_gen != mapping_gen)
+        target_reject_reason =
+            KWFEX_MTRACK_TRACKER_REJECT_TARGET_MAPPING_GEN;
+    else if (target->desc.content_gen != content_gen)
+        target_reject_reason =
+            KWFEX_MTRACK_TRACKER_REJECT_TARGET_CONTENT_GEN;
+    else if ((target->desc.flags & KWFEX_MTRACK_PAGE_CODE_GUARD) == 0u)
+        target_reject_reason =
+            KWFEX_MTRACK_TRACKER_REJECT_TARGET_NOT_GUARDED;
+    else if (store_len > KWFEX_MM_PAGE_SIZE ||
+             offset > KWFEX_MM_PAGE_SIZE - store_len)
+        target_reject_reason = KWFEX_MTRACK_TRACKER_REJECT_TARGET_SPAN;
+    else if (!kwfex_mtrack_proof_ready(t, target->proof_flags))
+        target_reject_reason = KWFEX_MTRACK_TRACKER_REJECT_TARGET_PROOF;
+    if (target_reject_reason != KWFEX_MTRACK_TRACKER_REJECT_NONE) {
+        t->mtrack_last_tracker_begin_reject_reason = target_reject_reason;
         ++t->mtrack_reject_count;
         kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 0);
         return 0;
