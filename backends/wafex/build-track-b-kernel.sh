@@ -514,6 +514,9 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_abi10_backend_shutdown --export-if-defined=kwfex_slot_stats
   --export-if-defined=kwfex_slot_active --export-if-defined=kwfex_slot_capacity
   --export-if-defined=kwfex_slot_table_fn)
+for symbol in "${mtrack_v1_symbols[@]}"; do
+  link_flags+=("--export-if-defined=$symbol")
+done
 for name in "${helper_exports[@]}"; do link_flags+=("--export-if-defined=$name"); done
 real_ld="$UNKERNEL/kernel/tools/fake-llvm/ld.lld"
 ld_wrapper="$out/ld-wafex-final-flags"
