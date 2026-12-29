@@ -41,14 +41,15 @@ assert(['0', '1'].includes(WAFEX_PRERA_CIR), 'WAFEX_PRERA_CIR must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_READ_ONLY), 'WAFEX_CIR_READ_ONLY must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_STRICT_REBIND), 'WAFEX_CIR_STRICT_REBIND must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_ANTI_CHURN), 'WAFEX_CIR_ANTI_CHURN must be 0 or 1');
-assert(['0', '1'].includes(WAFEX_CIR_CHAIN), 'WAFEX_CIR_CHAIN must be 0 or 1');
+assert(['0', '1', '2'].includes(WAFEX_CIR_CHAIN), 'WAFEX_CIR_CHAIN must be 0, 1, or 2');
 assert(['0', '1', '2', '3'].includes(WAFEX_CIR_COLD_SINGLE_BLOCK),
   'WAFEX_CIR_COLD_SINGLE_BLOCK must be 0, 1, 2, or 3');
 const cirEnabled = WAFEX_PRERA_CIR === '1';
 const cirReadOnly = WAFEX_CIR_READ_ONLY === '1';
 const cirStrictRebind = WAFEX_CIR_STRICT_REBIND === '1';
 const cirAntiChurn = WAFEX_CIR_ANTI_CHURN === '1';
-const cirChain = WAFEX_CIR_CHAIN === '1';
+const cirChainMode = Number(WAFEX_CIR_CHAIN);
+const cirChain = cirChainMode > 0;
 const cirColdSingleBlock = Number(WAFEX_CIR_COLD_SINGLE_BLOCK);
 const cirPromoteThreshold = Number(WAFEX_CIR_PROMOTE_THRESHOLD);
 assert(Number.isSafeInteger(cirPromoteThreshold) && cirPromoteThreshold > 0,
@@ -328,7 +329,7 @@ Kernel.prototype.imports = function () {
         cirChainDone = true;
         assert.equal(typeof kernelRef.exports.kwfex_abi10_cir_chain_set_enabled, 'function',
           'kernel missing kwfex_abi10_cir_chain_set_enabled export');
-        assert.equal(Number(kernelRef.exports.kwfex_abi10_cir_chain_set_enabled(1)), 1,
+        assert.equal(Number(kernelRef.exports.kwfex_abi10_cir_chain_set_enabled(cirChainMode)), 1,
           'kwfex_abi10_cir_chain_set_enabled failed');
       }
       return Number(WAFEX_MODE0_CACHE);
@@ -576,9 +577,14 @@ const cirChurnStats = typeof kernelRef.exports.kwfex_abi10_cir_churn_stats === '
 const cirChainStats = typeof kernelRef.exports.kwfex_abi10_cir_chain_stats === 'function'
   ? (() => {
       const vals = Array.from(
-        new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_chain_stats()), 2),
+        new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_chain_stats()), 4),
         Number);
-      return {enabled: vals[0], chain_hits: vals[1]};
+      return {
+        enabled: vals[0],
+        chain_hits: vals[1],
+        chain_hint_hits: vals[2],
+        chain_cross_page_hits: vals[3],
+      };
     })()
   : null;
 const compilerPreRA = typeof compiler.preRAColdStats === 'function'
