@@ -6,14 +6,14 @@ test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24c
 # The freestanding runtime must use table64 indirect-call selectors.
 test "${KWFEX_CIR_TRIAL:-0}" = 1
 # Separate trial, both archives from the same tested merge of the compiler branch.
-rev=9f98cdff68da2b405076426c874feae603243c87
-hash=aa01c5a2b064102c4436bc1c6b3010afadcb0384297722f8ccce0be4170fec0b
+rev=17fc75df9e7440987091e7d3f19aca44b3f9ca5e
+hash=6337e2d78742d33cb5c71d6f23922f406fd623be99da36b7beed177603453859
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
-gh api repos/wasys-dev/wafex/actions/artifacts/18167567748/zip >"$archive"
+gh api repos/wasys-dev/wafex/actions/artifacts/18170377607/zip >"$archive"
 echo "$hash  $archive" | sha256sum -c -
-gh api repos/wasys-dev/wafex/actions/artifacts/18166688413/zip >"$TOOLCHAIN/trial.zip"
-echo "e87f21fd693776c6bdc493b8af60e783cbaccfd11220be1b9b0dec05601947ff  $TOOLCHAIN/trial.zip" | sha256sum -c -
+gh api repos/wasys-dev/wafex/actions/artifacts/18170721945/zip >"$TOOLCHAIN/trial.zip"
+echo "065eb473d7a52be7396e3734b9c8d2ae5075db82c52dea6ba2ef3e508255d347  $TOOLCHAIN/trial.zip" | sha256sum -c -
 unset GH_TOKEN
 mkdir "$WAFEX_CPU"
 unzip -q "$archive" -d "$WAFEX_CPU"
@@ -24,7 +24,7 @@ unzip -q "$TOOLCHAIN/trial.zip" -d "$TOOLCHAIN/trial"
 test "$(cat "$TOOLCHAIN/trial/cir-linux/revision.txt")" = "$rev"
 cp -R "$TOOLCHAIN/trial/cir-linux" "$WAFEX_CPU/"
 cp "$TOOLCHAIN/trial/cir-compiler.wasm" "$WAFEX_CPU/compiler.wasm"
-echo "137219a2d8ab6bd50403e9741c2c620011b3533c9b27f5c7bea8a201dfab81ec  $WAFEX_CPU/compiler.wasm" | sha256sum -c -
+echo "9f6ca1f94ada7f758859e81e54f6624f447d4012cc32ed7b704426a4660716d5  $WAFEX_CPU/compiler.wasm" | sha256sum -c -
 cp "$WAFEX_CPU/cir-linux/snapshot-compiler.mjs" "$WAFEX_CPU/snapshot-compiler.mjs"
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
 # These parameters are pinned by the referenced build's staging script and
