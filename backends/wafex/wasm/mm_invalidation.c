@@ -879,6 +879,14 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         return 0;
     }
     if (t->exec_pfn_overflowed || !va_to_pfn || buf > ~0ULL - (len - 1ULL)) {
+        if ((g_z2_optin_mask & KWFEX_Z2_OPTIN_REBIND_WILDCARD) != 0u) {
+            kwfex_exec_pfns_clear(t);
+            kwfex_write_pfns_clear(t);
+            ++t->count_kernel_write;
+            kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+            kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
+            return 1;
+        }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -887,6 +895,14 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
     uint64_t last_page = last_byte & KWFEX_MM_PAGE_MASK;
     uint64_t pages = ((last_page - start) >> 12) + 1ULL;
     if (pages > KWFEX_SYSCALL_MAX_CHECK_PAGES) {
+        if ((g_z2_optin_mask & KWFEX_Z2_OPTIN_REBIND_WILDCARD) != 0u) {
+            kwfex_exec_pfns_clear(t);
+            kwfex_write_pfns_clear(t);
+            ++t->count_kernel_write;
+            kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+            kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
+            return 1;
+        }
         kwfex_mm_on_syscall_return(t, 1);
         return 1;
     }
@@ -895,6 +911,14 @@ static int kwfex_check_user_write_range(struct kwfex_mm_tracker *t,
         uint64_t va = start + (i << 12);
         uint64_t pfn = va_to_pfn(opaque, va, &valid);
         if (!valid || kwfex_mm_is_exec_pfn(t, pfn)) {
+            if ((g_z2_optin_mask & KWFEX_Z2_OPTIN_REBIND_WILDCARD) != 0u) {
+                kwfex_exec_pfns_clear(t);
+                kwfex_write_pfns_clear(t);
+                ++t->count_kernel_write;
+                kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_WILDCARD);
+                kwfex_emit(t, KWFEX_INV_KERNEL_WRITE, 0, ~0ULL, 0);
+                return 1;
+            }
             kwfex_mm_on_syscall_return(t, 1);
             return 1;
         }

@@ -1782,6 +1782,10 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
     if (tracker->syscall_pending) {
         uint64_t gen_before = tracker->code_gen;
         uint64_t pgd_before = tracker->active_pgd;
+        if (__builtin_expect(z2_evict_diag_is_enabled(), 0) &&
+            tracker->syscall_has_record) {
+            z2_evict_diag_note_syscall_nr(tracker->pending_syscall.nr);
+        }
         kwfex_mm_begin_run_x86(tracker, cpu->pgd, 0, (int64_t)regs->gpr[0],
                                regs->rip, regs->gpr[4], va_to_pfn, &call);
         if (tracker->code_gen != gen_before ||
