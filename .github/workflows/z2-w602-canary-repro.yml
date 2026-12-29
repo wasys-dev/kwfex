@@ -70,17 +70,17 @@ jobs:
           echo "=== OBJDUMP ALL D64 AROUND 0x231 ==="
           for f in "$OUT/d64/"*.wasm; do
             echo "--- $f ---"
-            wasm-objdump -d --enable-all "$f" 2>&1 | grep -n -C 12 -E '0002[2-4][0-9a-f]:|000002[2-4]' | head -n 60 || true
+            wasm-objdump -d "$f" 2>&1 | grep -n -C 12 -E '0002[1-4][0-9a-f]:|000002[1-4]' | head -n 60 || true
           done
           echo "=== FULL WAT blk-282-0x402cf0 (lines 1..280) ==="
           F64="$(ls "$OUT/d64/"*0x402cf0*.wasm | head -n 1)"
           wasm2wat --enable-all "$F64" | sed -n '1,280p'
           echo "=== CHECK WHICH MODULE IN d64 HAS HASH dd800b76 / OFFSET 0x231 ==="
-          wasm-objdump -d --enable-all "$F64" | sed -n '1,220p' | grep -E 'func\[|<|0002[0-6]' | head -n 60 || true
+          wasm-objdump -d "$F64" | sed -n '1,220p' | grep -E 'func\[|<|0002[0-6]' | head -n 60 || true
           echo "=== OBJDUMP w64 blk-282 func[1] bytes 0x1e0..0x280 ==="
           python3 - "$F64" <<'PY'
           import subprocess, sys
-          out = subprocess.check_output(['wasm-objdump', '-d', '--enable-all', sys.argv[1]], text=True)
+          out = subprocess.check_output(['wasm-objdump', '-d', sys.argv[1]], text=True)
           in_f = False
           for line in out.splitlines():
               if 'func[1]' in line or 'func[2]' in line or 'func[3]' in line:
@@ -89,6 +89,6 @@ jobs:
                   p = line.strip().split(':')[0]
                   if len(p) == 6 and all(c in '0123456789abcdef' for c in p):
                       off = int(p, 16)
-                      if 0x1d0 <= off <= 0x280:
+                      if 0x1a0 <= off <= 0x2c0:
                           print(line)
           PY
