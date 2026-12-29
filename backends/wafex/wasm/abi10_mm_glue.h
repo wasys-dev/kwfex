@@ -97,6 +97,44 @@ void kwfex_abi10_set_memory_flush_hook(kwfex_abi10_memory_flush_fn fn,
                                        void *user_data);
 void kwfex_abi10_set_frame(void *cpu, void *frame);
 
+// ExternalMM MTrack ABI v1. These additive hooks are default-off and must be
+// backed by complete Linux alias/writer proofs and C1's pre-store fast-path
+// guard before a mapping can be armed.
+enum kwfex_abi10_guard_result {
+    KWFEX_GUARD_REJECT = 0,
+    KWFEX_GUARD_RETRY_ONCE = 1,
+    KWFEX_GUARD_TRANSIENT = 2,
+};
+typedef int (*kwfex_abi10_mtrack_mapping_validate_fn)(
+    void *cpu, uint64_t asid, uint64_t va, uint64_t phys_pfn);
+void kwfex_abi10_set_mtrack_mapping_validate_hook(
+    kwfex_abi10_mtrack_mapping_validate_fn fn);
+void kwfex_abi10_mtrack_enable(void *cpu, uint32_t enabled);
+void kwfex_abi10_mtrack_set_wafex_barrier_ready(void *cpu, uint32_t ready);
+void kwfex_abi10_mtrack_set_writer_hooks(void *cpu, uint32_t hook_mask);
+int kwfex_abi10_mtrack_record_mapping(
+    void *cpu, uint64_t asid, uint64_t va_page, uint64_t phys_pfn,
+    uint32_t mapping_flags, uint32_t proof_flags,
+    struct kwfex_mtrack_page_desc_v1 *out_desc);
+uint32_t kwfex_abi10_mtrack_arm_pfn(void *cpu, uint64_t phys_pfn,
+                                    uint32_t expected_alias_count,
+                                    uint32_t proof_flags);
+int kwfex_abi10_mtrack_describe(
+    void *cpu, uint64_t asid, uint64_t va_page,
+    struct kwfex_mtrack_page_desc_v1 *out_desc);
+enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
+    void *cpu, uint64_t asid, uint64_t va, uint64_t phys_pfn,
+    uint64_t mapping_gen, uint64_t content_gen, uint32_t store_len,
+    uint64_t *out_token);
+enum kwfex_abi10_guard_result kwfex_abi10_code_write_commit(
+    void *cpu, uint64_t token, uint64_t asid, uint64_t va,
+    uint64_t phys_pfn, uint64_t mapping_gen, uint32_t written_len);
+void kwfex_abi10_mtrack_unmap(void *cpu, uint64_t asid, uint64_t va_page);
+// Linux writer hook: host is the linear guest-RAM address of the imminent
+// kernel write. Returns only after every overlapping guarded PFN was made
+// transient and invalidated; unsafe ranges take the full-flush fallback.
+int kwfex_abi10_kernel_write_begin(void *cpu, uint64_t host, uint64_t len);
+
 // Optional export: pointer to KWFEX_INV_REASON_COUNT cumulative uint64_t counters.
 uintptr_t kwfex_abi10_inv_reason_counts(void);
 

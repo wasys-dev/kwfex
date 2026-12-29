@@ -111,6 +111,16 @@ jobs:
             backends/wafex/wasm/mm_invalidation.c backends/wafex/wasm/abi10_mm_glue.c \
             -o "$RUNNER_TEMP/abi10-mm-scope-test"
           "$RUNNER_TEMP/abi10-mm-scope-test"
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror \
+            -Ibackends/wafex/wasm -Iinclude test/wafex/test-externalmm-mtrack.c \
+            backends/wafex/wasm/mm_invalidation.c \
+            -o "$RUNNER_TEMP/externalmm-mtrack-test"
+          "$RUNNER_TEMP/externalmm-mtrack-test"
+          cc -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-attributes \
+            -Ibackends/wafex/wasm -Iinclude test/wafex/test-abi10-mtrack.c \
+            backends/wafex/wasm/mm_invalidation.c backends/wafex/wasm/abi10_mm_glue.c \
+            -o "$RUNNER_TEMP/abi10-mtrack-test"
+          "$RUNNER_TEMP/abi10-mtrack-test"
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
       - uses: actions/upload-artifact@v4

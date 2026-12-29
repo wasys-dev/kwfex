@@ -53,6 +53,66 @@ int kwfex_mm_targeted_invalidation_enabled(void);
 #define KWFEX_TOP_NR_DIAG_CAP         8u
 #define KWFEX_SIGFRAME_CHECK_BYTES    16384ULL
 
+// ExternalMM MTrack ABI v1 is runtime opt-in. Every missing proof, table
+// overflow, or generation exhaustion leaves the mapping transient.
+#define KWFEX_MTRACK_PAGE_CAP         256u
+#define KWFEX_MTRACK_PAGE_TRANSIENT   0u
+#define KWFEX_MTRACK_PAGE_CODE_GUARD  (1u << 0)
+#define KWFEX_MTRACK_PAGE_WRITE_PENDING (1u << 1)
+
+struct kwfex_mtrack_page_desc_v1 {
+    uint64_t asid;
+    uint64_t va_page;
+    uint64_t phys_pfn;
+    uint64_t mapping_gen;
+    uint64_t content_gen;
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+enum kwfex_mtrack_mapping_flag {
+    KWFEX_MTRACK_MAP_READ     = 1u << 0,
+    KWFEX_MTRACK_MAP_WRITABLE = 1u << 1,
+    KWFEX_MTRACK_MAP_EXEC     = 1u << 2,
+    KWFEX_MTRACK_MAP_KWSHM    = 1u << 3,
+    KWFEX_MTRACK_MAP_SHARED   = 1u << 4,
+};
+
+enum kwfex_mtrack_proof_flag {
+    KWFEX_MTRACK_PROOF_ALIAS_SET_COMPLETE = 1u << 0,
+    KWFEX_MTRACK_PROOF_NO_PENDING_WRITER = 1u << 1,
+    KWFEX_MTRACK_PROOF_NO_RING_OVERFLOW  = 1u << 2,
+};
+#define KWFEX_MTRACK_PROOF_REQUIRED \
+    (KWFEX_MTRACK_PROOF_ALIAS_SET_COMPLETE | \
+     KWFEX_MTRACK_PROOF_NO_PENDING_WRITER | \
+     KWFEX_MTRACK_PROOF_NO_RING_OVERFLOW)
+
+enum kwfex_mtrack_writer_hook {
+    KWFEX_MTRACK_WRITER_UACCESS      = 1u << 0,
+    KWFEX_MTRACK_WRITER_CLEAR_USER   = 1u << 1,
+    KWFEX_MTRACK_WRITER_COPY_PAGE    = 1u << 2,
+    KWFEX_MTRACK_WRITER_FUTEX        = 1u << 3,
+    KWFEX_MTRACK_WRITER_ITER_BVEC    = 1u << 4,
+    KWFEX_MTRACK_WRITER_PROCESS_VM   = 1u << 5,
+    KWFEX_MTRACK_WRITER_KWSHM        = 1u << 6,
+};
+#define KWFEX_MTRACK_WRITER_ALL ((1u << 7) - 1u)
+
+typedef int (*kwfex_mtrack_invalidate_fn)(void *opaque, uint64_t phys_pfn);
+
+struct kwfex_mtrack_page_entry {
+    struct kwfex_mtrack_page_desc_v1 desc;
+    uint64_t token;
+    uint64_t write_va;
+    uint32_t mapping_flags;
+    uint32_t proof_flags;
+    uint32_t alias_count;
+    uint32_t write_len;
+    uint8_t occupied;
+    uint8_t _pad[7];
+};
+
 // Diagnostic-only MT blocking-write / clone3 fail-closed reason bits (C2 W98).
 enum kwfex_mt_diag_reason {
     KWFEX_MT_DIAG_STICKY_UNSAFE      = 0,
@@ -358,6 +418,26 @@ struct kwfex_mm_tracker {
     // C2 W168: per-reason invalidation/unbind telemetry buckets (0 B .bss/.data).
     uint64_t count_inv_reason[KWFEX_INV_REASON_COUNT];
 
+    // ExternalMM MTrack ABI v1. All capabilities start disabled; absent
+    // complete alias, writer, and Wafex-barrier proofs, descriptors stay
+    // transient. This is deliberately separate from targeted invalidation.
+    uint32_t mtrack_enabled;
+    uint32_t mtrack_wafex_barrier_ready;
+    uint32_t mtrack_writer_hooks;
+    uint32_t mtrack_page_count;
+    uint32_t mtrack_fail_closed;
+    uint32_t mtrack_ring_lost;
+    uint32_t mtrack_reserved[2];
+    uint64_t mtrack_next_mapping_gen;
+    uint64_t mtrack_next_content_gen;
+    uint64_t mtrack_next_token;
+    uint64_t mtrack_arm_count;
+    uint64_t mtrack_begin_count;
+    uint64_t mtrack_commit_count;
+    uint64_t mtrack_reject_count;
+    uint64_t mtrack_transient_count;
+    struct kwfex_mtrack_page_entry mtrack_pages[KWFEX_MTRACK_PAGE_CAP];
+
     struct kwfex_exec_pfn_entry exec_pfns[KWFEX_EXEC_PFN_CAP];
     struct kwfex_write_pfn_entry active_write_pfns[KWFEX_WRITE_PFN_CAP];
     struct kwfex_write_pfn_entry mt_pending_write_pfns[KWFEX_WRITE_PFN_CAP];
@@ -469,6 +549,51 @@ void kwfex_mm_on_kernel_write_range(struct kwfex_mm_tracker *t,
                                     uint64_t phys_pfn_start,
                                     uint64_t phys_pfn_end);
 
+// ExternalMM MTrack ABI v1 state-machine surface. arm_pfn succeeds only when
+// the exact reverse-alias set is supplied and every required writer/Wafex
+// capability is enabled. All uncertainty remains transient.
+void kwfex_mm_mtrack_set_enabled(struct kwfex_mm_tracker *t, uint32_t enabled);
+void kwfex_mm_mtrack_set_wafex_barrier_ready(struct kwfex_mm_tracker *t,
+                                              uint32_t ready);
+void kwfex_mm_mtrack_set_writer_hooks(struct kwfex_mm_tracker *t,
+                                      uint32_t hook_mask);
+int kwfex_mm_mtrack_record_mapping(struct kwfex_mm_tracker *t,
+                                   uint64_t asid, uint64_t va_page,
+                                   uint64_t phys_pfn, uint32_t mapping_flags,
+                                   uint32_t proof_flags,
+                                   struct kwfex_mtrack_page_desc_v1 *out_desc);
+uint32_t kwfex_mm_mtrack_arm_pfn(struct kwfex_mm_tracker *t,
+                                 uint64_t phys_pfn,
+                                 uint32_t expected_alias_count,
+                                 uint32_t proof_flags);
+int kwfex_mm_mtrack_describe(const struct kwfex_mm_tracker *t,
+                             uint64_t asid, uint64_t va_page,
+                             struct kwfex_mtrack_page_desc_v1 *out_desc);
+int kwfex_mm_mtrack_write_begin(struct kwfex_mm_tracker *t,
+                                uint64_t asid, uint64_t va,
+                                uint64_t phys_pfn, uint64_t mapping_gen,
+                                uint64_t content_gen, uint32_t store_len,
+                                kwfex_mtrack_invalidate_fn invalidate,
+                                void *opaque, uint64_t *out_token);
+int kwfex_mm_mtrack_write_commit(struct kwfex_mm_tracker *t,
+                                 uint64_t token, uint64_t asid,
+                                 uint64_t va, uint64_t phys_pfn,
+                                 uint64_t mapping_gen, uint32_t written_len);
+int kwfex_mm_mtrack_kernel_write_begin(
+    struct kwfex_mm_tracker *t, uint64_t phys_pfn_start,
+    uint64_t phys_pfn_end, kwfex_mtrack_invalidate_fn invalidate,
+    void *opaque);
+void kwfex_mm_mtrack_abort_pfn(struct kwfex_mm_tracker *t,
+                               uint64_t phys_pfn);
+void kwfex_mm_mtrack_unmap(struct kwfex_mm_tracker *t,
+                           uint64_t asid, uint64_t va_page);
+void kwfex_mm_mtrack_mark_range_transient(struct kwfex_mm_tracker *t,
+                                           uint64_t asid,
+                                           uint64_t va_start,
+                                           uint64_t va_end);
+void kwfex_mm_mtrack_mark_all_transient(struct kwfex_mm_tracker *t,
+                                        uint32_t lost_notification);
+
 // Call at entry to kw_x86_run. Synchronizes pgd, atomically consumes *flush_all
 // (if non-null), and applies the conservative syscall-return barrier if set.
 // The _x86 variant uses kwfex_mm_on_syscall_return_x86 when a syscall record
@@ -530,7 +655,7 @@ int kwfex_mm_is_mt_pending_write_pfn(const struct kwfex_mm_tracker *t,
 // the ring wrapped past cursor->last_seq, or more events remain than
 // max_events can hold; in that case the consumer must conservatively drop
 // all cached code and re-sync.
-uint32_t kwfex_mm_drain_events(const struct kwfex_mm_tracker *t,
+uint32_t kwfex_mm_drain_events(struct kwfex_mm_tracker *t,
                                struct kwfex_inv_cursor *cursor,
                                struct kwfex_inv_event *out,
                                uint32_t max_events,
@@ -544,7 +669,7 @@ uint32_t kwfex_mm_drain_events(const struct kwfex_mm_tracker *t,
 // PFN entries for validated cross-AS rebinding instead of flushing globally.
 // Fails closed to *out_overflowed = 1 if last_seq > code_gen or pending >
 // KWFEX_INV_RING_CAP.
-uint32_t kwfex_mm_drain_events_preserve_as(const struct kwfex_mm_tracker *t,
+uint32_t kwfex_mm_drain_events_preserve_as(struct kwfex_mm_tracker *t,
                                            struct kwfex_inv_cursor *cursor,
                                            struct kwfex_inv_event *out,
                                            uint32_t max_events,

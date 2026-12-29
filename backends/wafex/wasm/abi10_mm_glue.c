@@ -8,6 +8,12 @@ extern void WafexFlushExternalMemoryTlb(void);
 
 static kwfex_abi10_memory_flush_fn abi10_memory_flush;
 static void *abi10_memory_flush_ud;
+static kwfex_abi10_phys_invalidate_fn g_phys_invalidate;
+static void *g_phys_invalidate_ud;
+static kwfex_abi10_mtrack_mapping_validate_fn g_mtrack_mapping_validate;
+
+_Static_assert(sizeof(struct kwfex_mtrack_page_desc_v1) == 48u,
+               "ExternalMM MTrack ABI v1 descriptor size changed");
 
 static void *cc_abi10_memset(void *p, int c, unsigned long n) {
     unsigned char *q = (unsigned char *)p;
@@ -56,6 +62,9 @@ uint32_t kwfex_abi10_init(void) {
     abi10_slots = (struct kwfex_abi10_slot_ops){0};
     abi10_memory_flush = 0;
     abi10_memory_flush_ud = 0;
+    g_phys_invalidate = 0;
+    g_phys_invalidate_ud = 0;
+    g_mtrack_mapping_validate = 0;
     cc_memset(abi10_mm_event_counts, 0, sizeof(abi10_mm_event_counts));
     cc_memset(abi10_inv_reason_counts, 0, sizeof(abi10_inv_reason_counts));
     return KWFEX_ABI10_MAX_CPUS;
@@ -113,6 +122,11 @@ void kwfex_abi10_set_frame(void *cpu, void *frame) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
     if (s)
         s->frame = frame;
+}
+
+void kwfex_abi10_set_mtrack_mapping_validate_hook(
+    kwfex_abi10_mtrack_mapping_validate_fn fn) {
+    g_mtrack_mapping_validate = fn;
 }
 
 static int abi10_flush_helper_cache_state(struct kwfex_abi10_cpu_state *s) {
@@ -358,13 +372,175 @@ void kwfex_abi10_host_reset(void *cpu) {
 // Physical-PFN invalidation hook (wafex/C1 side). Never a virtual address:
 // kw_x64_code_written announces kernel stores by PHYSICAL page so that every
 // virtual alias of the written frames invalidates.
-static kwfex_abi10_phys_invalidate_fn g_phys_invalidate;
-static void *g_phys_invalidate_ud;
-
 void kwfex_abi10_set_phys_invalidate_hook(kwfex_abi10_phys_invalidate_fn fn,
                                           void *user_data) {
     g_phys_invalidate = fn;
     g_phys_invalidate_ud = user_data;
+}
+
+void kwfex_abi10_mtrack_enable(void *cpu, uint32_t enabled) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s) return;
+    kwfex_mm_mtrack_set_enabled(&s->tracker, enabled);
+    if (!enabled && g_phys_invalidate)
+        (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+    if (!abi10_flush_helper_cache_state(s)) WafexFlushExternalMemoryTlb();
+}
+
+void kwfex_abi10_mtrack_set_wafex_barrier_ready(void *cpu, uint32_t ready) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s) return;
+    kwfex_mm_mtrack_set_wafex_barrier_ready(&s->tracker, ready);
+    if (!ready && g_phys_invalidate)
+        (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+    if (!abi10_flush_helper_cache_state(s)) WafexFlushExternalMemoryTlb();
+}
+
+void kwfex_abi10_mtrack_set_writer_hooks(void *cpu, uint32_t hook_mask) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s) return;
+    kwfex_mm_mtrack_set_writer_hooks(&s->tracker, hook_mask);
+    if ((hook_mask & KWFEX_MTRACK_WRITER_ALL) != KWFEX_MTRACK_WRITER_ALL &&
+        g_phys_invalidate)
+        (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+    if (!abi10_flush_helper_cache_state(s)) WafexFlushExternalMemoryTlb();
+}
+
+int kwfex_abi10_mtrack_record_mapping(
+    void *cpu, uint64_t asid, uint64_t va_page, uint64_t phys_pfn,
+    uint32_t mapping_flags, uint32_t proof_flags,
+    struct kwfex_mtrack_page_desc_v1 *out_desc) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    return s && kwfex_mm_mtrack_record_mapping(
+        &s->tracker, asid, va_page, phys_pfn, mapping_flags, proof_flags,
+        out_desc);
+}
+
+uint32_t kwfex_abi10_mtrack_arm_pfn(void *cpu, uint64_t phys_pfn,
+                                    uint32_t expected_alias_count,
+                                    uint32_t proof_flags) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s || !g_phys_invalidate || phys_pfn == 0ULL || phys_pfn == UINT64_MAX)
+        return 0u;
+    uint32_t armed = kwfex_mm_mtrack_arm_pfn(
+        &s->tracker, phys_pfn, expected_alias_count, proof_flags);
+    if (armed == 0u) return 0u;
+    (void)g_phys_invalidate(g_phys_invalidate_ud, phys_pfn, phys_pfn + 1ULL);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!abi10_flush_helper_cache_state(s)) WafexFlushExternalMemoryTlb();
+    return armed;
+}
+
+int kwfex_abi10_mtrack_describe(
+    void *cpu, uint64_t asid, uint64_t va_page,
+    struct kwfex_mtrack_page_desc_v1 *out_desc) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    return s && kwfex_mm_mtrack_describe(&s->tracker, asid, va_page, out_desc);
+}
+
+static int abi10_mtrack_invalidate_pfn(void *opaque, uint64_t phys_pfn) {
+    struct kwfex_abi10_cpu_state *s = opaque;
+    if (!s || !g_phys_invalidate || phys_pfn == 0ULL || phys_pfn == UINT64_MAX)
+        return 0;
+    kwfex_mm_on_kernel_write_range(&s->tracker, phys_pfn, phys_pfn + 1ULL);
+    (void)g_phys_invalidate(g_phys_invalidate_ud, phys_pfn, phys_pfn + 1ULL);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!abi10_flush_helper_cache_state(s))
+        WafexFlushExternalMemoryTlb();
+    return 1;
+}
+
+static void abi10_mtrack_fail_closed_pfn(struct kwfex_abi10_cpu_state *s,
+                                         uint64_t phys_pfn) {
+    if (!s) return;
+    kwfex_mm_mtrack_abort_pfn(&s->tracker, phys_pfn);
+    if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX && g_phys_invalidate) {
+        kwfex_mm_on_kernel_write_range(&s->tracker, phys_pfn, phys_pfn + 1ULL);
+        (void)g_phys_invalidate(g_phys_invalidate_ud, phys_pfn, phys_pfn + 1ULL);
+    } else {
+        kwfex_mm_on_flush_tlb_all_reason(&s->tracker,
+                                         KWFEX_INV_REASON_UNKNOWN_FULL);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!abi10_flush_helper_cache_state(s))
+        WafexFlushExternalMemoryTlb();
+}
+
+int kwfex_abi10_kernel_write_begin(void *cpu, uint64_t host, uint64_t len) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s) return 0;
+    if (len == 0ULL) return 1;
+    if (host < s->phys_base || len > UINT64_MAX - (host - s->phys_base)) {
+        kwfex_mm_on_flush_tlb_all_reason(&s->tracker,
+                                         KWFEX_INV_REASON_UNKNOWN_FULL);
+        if (g_phys_invalidate)
+            (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+        return 1;
+    }
+    const uint64_t start_pa = host - s->phys_base;
+    const uint64_t end_pa = start_pa + len;
+    const uint64_t first_pfn = start_pa >> 12;
+    const uint64_t end_pfn = ((end_pa - 1ULL) >> 12) + 1ULL;
+    if (!kwfex_mm_mtrack_kernel_write_begin(
+            &s->tracker, first_pfn, end_pfn,
+            abi10_mtrack_invalidate_pfn, s)) {
+        // Kernel stores must proceed only after a global fail-closed barrier
+        // when the exact-PFN hook is absent or reports failure.
+        kwfex_mm_on_flush_tlb_all_reason(&s->tracker,
+                                         KWFEX_INV_REASON_UNKNOWN_FULL);
+        if (g_phys_invalidate)
+            (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+        if (!abi10_flush_helper_cache_state(s))
+            WafexFlushExternalMemoryTlb();
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 1;
+}
+
+enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
+    void *cpu, uint64_t asid, uint64_t va, uint64_t phys_pfn,
+    uint64_t mapping_gen, uint64_t content_gen, uint32_t store_len,
+    uint64_t *out_token) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s || !out_token) return KWFEX_GUARD_REJECT;
+    *out_token = 0ULL;
+    struct kwfex_mtrack_page_desc_v1 desc;
+    const uint64_t va_page = va & KWFEX_MM_PAGE_MASK;
+    if (!kwfex_mm_mtrack_describe(&s->tracker, asid, va_page, &desc) ||
+        (desc.flags & KWFEX_MTRACK_PAGE_CODE_GUARD) == 0u)
+        return KWFEX_GUARD_TRANSIENT;
+    if (asid != s->tracker.active_as_id || !g_mtrack_mapping_validate ||
+        !g_mtrack_mapping_validate(cpu, asid, va, phys_pfn)) {
+        abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        return KWFEX_GUARD_REJECT;
+    }
+    if (!kwfex_mm_mtrack_write_begin(
+            &s->tracker, asid, va, phys_pfn, mapping_gen, content_gen,
+            store_len, abi10_mtrack_invalidate_pfn, s, out_token)) {
+        abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        return KWFEX_GUARD_TRANSIENT;
+    }
+    return KWFEX_GUARD_RETRY_ONCE;
+}
+
+enum kwfex_abi10_guard_result kwfex_abi10_code_write_commit(
+    void *cpu, uint64_t token, uint64_t asid, uint64_t va,
+    uint64_t phys_pfn, uint64_t mapping_gen, uint32_t written_len) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s) return KWFEX_GUARD_REJECT;
+    if (!kwfex_mm_mtrack_write_commit(
+            &s->tracker, token, asid, va, phys_pfn, mapping_gen, written_len)) {
+        abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        return KWFEX_GUARD_TRANSIENT;
+    }
+    return KWFEX_GUARD_RETRY_ONCE;
+}
+
+void kwfex_abi10_mtrack_unmap(void *cpu, uint64_t asid, uint64_t va_page) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (s) kwfex_mm_mtrack_unmap(&s->tracker, asid, va_page);
 }
 
 void kwfex_abi10_code_written(void *cpu, uint64_t host, uint64_t len) {

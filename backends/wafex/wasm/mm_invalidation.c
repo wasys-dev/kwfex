@@ -172,6 +172,572 @@ static void kwfex_mm_zero_bytes(void *ptr, uint32_t len) {
     for (uint32_t i = 0; i < len; ++i) p[i] = 0;
 }
 
+static void kwfex_mtrack_poison(struct kwfex_mm_tracker *t) {
+    if (!t) return;
+    const int newly_poisoned = !t->mtrack_fail_closed;
+    t->mtrack_fail_closed = 1u;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied) continue;
+        e->desc.flags = KWFEX_MTRACK_PAGE_TRANSIENT;
+        e->proof_flags = 0u;
+        e->alias_count = 0u;
+        e->token = 0;
+        e->write_va = 0ULL;
+        e->write_len = 0;
+    }
+    if (newly_poisoned)
+        kwfex_mm_on_flush_tlb_all_reason(t, KWFEX_INV_REASON_UNKNOWN_FULL);
+}
+
+static int kwfex_mtrack_next_generation(struct kwfex_mm_tracker *t,
+                                        uint64_t *counter,
+                                        uint64_t *out_generation) {
+    if (!t || !counter || !out_generation || *counter == 0ULL ||
+        *counter == UINT64_MAX) {
+        kwfex_mtrack_poison(t);
+        return 0;
+    }
+    *out_generation = (*counter)++;
+    return 1;
+}
+
+static struct kwfex_mtrack_page_entry *kwfex_mtrack_find_va(
+    struct kwfex_mm_tracker *t, uint64_t asid, uint64_t va_page) {
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (e->occupied && e->desc.asid == asid &&
+            e->desc.va_page == va_page)
+            return e;
+    }
+    return 0;
+}
+
+static const struct kwfex_mtrack_page_entry *kwfex_mtrack_find_va_const(
+    const struct kwfex_mm_tracker *t, uint64_t asid, uint64_t va_page) {
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        const struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (e->occupied && e->desc.asid == asid &&
+            e->desc.va_page == va_page)
+            return e;
+    }
+    return 0;
+}
+
+static uint32_t kwfex_mtrack_pfn_count(const struct kwfex_mm_tracker *t,
+                                       uint64_t phys_pfn) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        const struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (e->occupied && e->desc.phys_pfn == phys_pfn) ++count;
+    }
+    return count;
+}
+
+static void kwfex_mtrack_mark_pfn_transient(struct kwfex_mm_tracker *t,
+                                             uint64_t phys_pfn,
+                                             int advance_content) {
+    if (!t || phys_pfn == 0ULL) return;
+    uint64_t content_gen = 0;
+    if (advance_content && !kwfex_mtrack_next_generation(
+            t, &t->mtrack_next_content_gen, &content_gen))
+        return;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied || e->desc.phys_pfn != phys_pfn) continue;
+        if ((e->desc.flags & KWFEX_MTRACK_PAGE_WRITE_PENDING) != 0u &&
+            e->token != 0ULL)
+            continue;
+        if (advance_content) e->desc.content_gen = content_gen;
+        e->desc.flags = KWFEX_MTRACK_PAGE_TRANSIENT;
+        e->proof_flags = 0u;
+        e->alias_count = 0u;
+        e->token = 0;
+        e->write_va = 0ULL;
+        e->write_len = 0;
+        ++t->mtrack_transient_count;
+    }
+}
+
+void kwfex_mm_mtrack_set_enabled(struct kwfex_mm_tracker *t,
+                                 uint32_t enabled) {
+    if (!t) return;
+    if (!enabled) {
+        const int was_enabled = t->mtrack_enabled != 0u;
+        t->mtrack_enabled = 0u;
+        kwfex_mm_mtrack_mark_all_transient(t, 0u);
+        if (was_enabled)
+            kwfex_mm_on_flush_tlb_all_reason(t, KWFEX_INV_REASON_UNKNOWN_FULL);
+        return;
+    }
+    t->mtrack_enabled = !t->mtrack_fail_closed && !t->mtrack_ring_lost;
+}
+
+void kwfex_mm_mtrack_set_wafex_barrier_ready(struct kwfex_mm_tracker *t,
+                                              uint32_t ready) {
+    if (!t) return;
+    const int was_ready = t->mtrack_wafex_barrier_ready != 0u;
+    t->mtrack_wafex_barrier_ready = ready != 0u;
+    if (!ready) {
+        kwfex_mm_mtrack_mark_all_transient(t, 0u);
+        if (was_ready)
+            kwfex_mm_on_flush_tlb_all_reason(t, KWFEX_INV_REASON_UNKNOWN_FULL);
+    }
+}
+
+void kwfex_mm_mtrack_set_writer_hooks(struct kwfex_mm_tracker *t,
+                                      uint32_t hook_mask) {
+    if (!t) return;
+    const int was_complete = t->mtrack_writer_hooks == KWFEX_MTRACK_WRITER_ALL;
+    t->mtrack_writer_hooks = hook_mask & KWFEX_MTRACK_WRITER_ALL;
+    if (t->mtrack_writer_hooks != KWFEX_MTRACK_WRITER_ALL) {
+        kwfex_mm_mtrack_mark_all_transient(t, 0u);
+        if (was_complete)
+            kwfex_mm_on_flush_tlb_all_reason(t, KWFEX_INV_REASON_UNKNOWN_FULL);
+    }
+}
+
+static int kwfex_mtrack_proof_ready(const struct kwfex_mm_tracker *t,
+                                    uint32_t proof_flags) {
+    return t && t->mtrack_enabled && !t->mtrack_fail_closed &&
+           !t->mtrack_ring_lost && t->mtrack_wafex_barrier_ready &&
+           t->mtrack_writer_hooks == KWFEX_MTRACK_WRITER_ALL &&
+           !t->pgd_multithreaded && !t->pgd_has_unsafe_pending_write &&
+           !t->mt_pending_write_overflowed && !t->exec_pfn_overflowed &&
+           !t->active_write_overflowed && !t->syscall_pending &&
+           t->active_write_pfn_count == 0u &&
+           t->mt_pending_write_pfn_count == 0u &&
+           (proof_flags & ~KWFEX_MTRACK_PROOF_REQUIRED) == 0u &&
+           (proof_flags & KWFEX_MTRACK_PROOF_REQUIRED) ==
+               KWFEX_MTRACK_PROOF_REQUIRED;
+}
+
+int kwfex_mm_mtrack_record_mapping(struct kwfex_mm_tracker *t,
+                                   uint64_t asid, uint64_t va_page,
+                                   uint64_t phys_pfn, uint32_t mapping_flags,
+                                   uint32_t proof_flags,
+                                   struct kwfex_mtrack_page_desc_v1 *out_desc) {
+    if (!t || !out_desc || asid == 0ULL || phys_pfn == 0ULL ||
+        (va_page & (KWFEX_MM_PAGE_SIZE - 1ULL)) != 0ULL ||
+        (proof_flags & ~KWFEX_MTRACK_PROOF_REQUIRED) != 0u ||
+        (mapping_flags & ~(KWFEX_MTRACK_MAP_READ |
+                           KWFEX_MTRACK_MAP_WRITABLE |
+                           KWFEX_MTRACK_MAP_EXEC |
+                           KWFEX_MTRACK_MAP_KWSHM |
+                           KWFEX_MTRACK_MAP_SHARED)) != 0u)
+        return 0;
+
+    struct kwfex_mtrack_page_entry *e = kwfex_mtrack_find_va(t, asid, va_page);
+    if (e && e->desc.phys_pfn == phys_pfn &&
+        e->mapping_flags == mapping_flags && e->proof_flags == proof_flags) {
+        *out_desc = e->desc;
+        return 1;
+    }
+    if (e && (e->token != 0ULL ||
+              (e->desc.flags & KWFEX_MTRACK_PAGE_WRITE_PENDING) != 0u)) {
+        kwfex_mm_mtrack_mark_all_transient(t, 0u);
+        ++t->mtrack_reject_count;
+        return 0;
+    }
+
+    uint64_t mapping_gen = 0;
+    if (!kwfex_mtrack_next_generation(t, &t->mtrack_next_mapping_gen,
+                                      &mapping_gen))
+        return 0;
+    uint64_t content_gen = 0;
+    if (e) {
+        kwfex_mtrack_mark_pfn_transient(t, e->desc.phys_pfn, 1);
+        e->desc.flags = KWFEX_MTRACK_PAGE_TRANSIENT;
+    }
+    uint32_t same_pfn = 0;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        const struct kwfex_mtrack_page_entry *other = &t->mtrack_pages[i];
+        if (other->occupied && other->desc.phys_pfn == phys_pfn) {
+            if (same_pfn == 0u) content_gen = other->desc.content_gen;
+            else if (content_gen != other->desc.content_gen) {
+                kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 1);
+                content_gen = t->mtrack_pages[i].desc.content_gen;
+            }
+            ++same_pfn;
+        }
+    }
+    if (same_pfn != 0u)
+        kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 0);
+    if (same_pfn == 0u &&
+        !kwfex_mtrack_next_generation(t, &t->mtrack_next_content_gen,
+                                      &content_gen))
+        return 0;
+
+    if (!e) {
+        for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+            if (!t->mtrack_pages[i].occupied) {
+                e = &t->mtrack_pages[i];
+                e->occupied = 1u;
+                ++t->mtrack_page_count;
+                break;
+            }
+        }
+    }
+    if (!e) {
+        kwfex_mtrack_poison(t);
+        ++t->mtrack_reject_count;
+        return 0;
+    }
+    *e = (struct kwfex_mtrack_page_entry){
+        .desc = {
+            .asid = asid,
+            .va_page = va_page,
+            .phys_pfn = phys_pfn,
+            .mapping_gen = mapping_gen,
+            .content_gen = content_gen,
+            .flags = KWFEX_MTRACK_PAGE_TRANSIENT,
+            .reserved = 0u,
+        },
+        .mapping_flags = mapping_flags,
+        .proof_flags = proof_flags,
+        .occupied = 1u,
+    };
+    *out_desc = e->desc;
+    return 1;
+}
+
+uint32_t kwfex_mm_mtrack_arm_pfn(struct kwfex_mm_tracker *t,
+                                 uint64_t phys_pfn,
+                                 uint32_t expected_alias_count,
+                                 uint32_t proof_flags) {
+    if (!t || phys_pfn == 0ULL || expected_alias_count == 0u ||
+        !kwfex_mtrack_proof_ready(t, proof_flags)) {
+        if (t) ++t->mtrack_reject_count;
+        if (t && phys_pfn) kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 0);
+        return 0u;
+    }
+    const uint32_t actual_alias_count = kwfex_mtrack_pfn_count(t, phys_pfn);
+    if (actual_alias_count != expected_alias_count) {
+        ++t->mtrack_reject_count;
+        kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 0);
+        return 0u;
+    }
+    uint64_t content_gen = 0;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied || e->desc.phys_pfn != phys_pfn) continue;
+        const uint32_t required_map = KWFEX_MTRACK_MAP_READ |
+                                      KWFEX_MTRACK_MAP_WRITABLE |
+                                      KWFEX_MTRACK_MAP_EXEC;
+        if ((e->mapping_flags & required_map) != required_map ||
+            (e->mapping_flags & KWFEX_MTRACK_MAP_KWSHM) != 0u ||
+            (e->desc.flags & KWFEX_MTRACK_PAGE_WRITE_PENDING) != 0u) {
+            ++t->mtrack_reject_count;
+            kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 0);
+            return 0u;
+        }
+        if (content_gen == 0ULL) content_gen = e->desc.content_gen;
+        else if (content_gen != e->desc.content_gen) {
+            ++t->mtrack_reject_count;
+            kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 0);
+            return 0u;
+        }
+    }
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied || e->desc.phys_pfn != phys_pfn) continue;
+        e->proof_flags = proof_flags;
+        e->alias_count = actual_alias_count;
+        e->desc.flags = KWFEX_MTRACK_PAGE_CODE_GUARD;
+    }
+    ++t->mtrack_arm_count;
+    return actual_alias_count;
+}
+
+int kwfex_mm_mtrack_describe(const struct kwfex_mm_tracker *t,
+                             uint64_t asid, uint64_t va_page,
+                             struct kwfex_mtrack_page_desc_v1 *out_desc) {
+    if (!t || !out_desc || (va_page & (KWFEX_MM_PAGE_SIZE - 1ULL)) != 0ULL)
+        return 0;
+    const struct kwfex_mtrack_page_entry *e =
+        kwfex_mtrack_find_va_const(t, asid, va_page);
+    if (!e) return 0;
+    *out_desc = e->desc;
+    return 1;
+}
+
+int kwfex_mm_mtrack_write_begin(struct kwfex_mm_tracker *t,
+                                uint64_t asid, uint64_t va,
+                                uint64_t phys_pfn, uint64_t mapping_gen,
+                                uint64_t content_gen, uint32_t store_len,
+                                kwfex_mtrack_invalidate_fn invalidate,
+                                void *opaque, uint64_t *out_token) {
+    if (!t || !out_token || !invalidate || store_len == 0u ||
+        store_len > KWFEX_MM_PAGE_SIZE ||
+        asid == 0ULL || phys_pfn == 0ULL) {
+        if (t) ++t->mtrack_reject_count;
+        return 0;
+    }
+    const uint64_t va_page = va & KWFEX_MM_PAGE_MASK;
+    struct kwfex_mtrack_page_entry *target =
+        kwfex_mtrack_find_va(t, asid, va_page);
+    const uint64_t offset = va & (KWFEX_MM_PAGE_SIZE - 1ULL);
+    if (!target || target->desc.phys_pfn != phys_pfn ||
+        target->desc.mapping_gen != mapping_gen ||
+        target->desc.content_gen != content_gen ||
+        (target->desc.flags & KWFEX_MTRACK_PAGE_CODE_GUARD) == 0u ||
+        offset > KWFEX_MM_PAGE_SIZE - store_len ||
+        !kwfex_mtrack_proof_ready(t, target ? target->proof_flags : 0u)) {
+        ++t->mtrack_reject_count;
+        kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 0);
+        return 0;
+    }
+    if (t->mtrack_next_token == 0ULL || t->mtrack_next_token == UINT64_MAX) {
+        kwfex_mtrack_poison(t);
+        ++t->mtrack_reject_count;
+        return 0;
+    }
+    const uint32_t actual_alias_count = kwfex_mtrack_pfn_count(t, phys_pfn);
+    if (actual_alias_count == 0u || actual_alias_count != target->alias_count) {
+        ++t->mtrack_reject_count;
+        kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 0);
+        return 0;
+    }
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied || e->desc.phys_pfn != phys_pfn) continue;
+        if (e->alias_count != actual_alias_count ||
+            e->desc.content_gen != content_gen ||
+            e->desc.flags != KWFEX_MTRACK_PAGE_CODE_GUARD || e->token != 0ULL ||
+            (e->proof_flags & KWFEX_MTRACK_PROOF_REQUIRED) !=
+                KWFEX_MTRACK_PROOF_REQUIRED) {
+            ++t->mtrack_reject_count;
+            kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 0);
+            return 0;
+        }
+    }
+    uint64_t token = t->mtrack_next_token++;
+    uint64_t pending_content_gen = 0;
+    if (!kwfex_mtrack_next_generation(t, &t->mtrack_next_content_gen,
+                                      &pending_content_gen))
+        return 0;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied || e->desc.phys_pfn != phys_pfn) continue;
+        e->desc.content_gen = pending_content_gen;
+        e->desc.flags = KWFEX_MTRACK_PAGE_WRITE_PENDING;
+        e->token = token;
+        e->write_va = va;
+        e->write_len = store_len;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!invalidate(opaque, phys_pfn)) {
+        kwfex_mm_mtrack_abort_pfn(t, phys_pfn);
+        ++t->mtrack_reject_count;
+        return 0;
+    }
+    *out_token = token;
+    ++t->mtrack_begin_count;
+    return 1;
+}
+
+int kwfex_mm_mtrack_write_commit(struct kwfex_mm_tracker *t,
+                                 uint64_t token, uint64_t asid,
+                                 uint64_t va, uint64_t phys_pfn,
+                                 uint64_t mapping_gen, uint32_t written_len) {
+    if (!t || token == 0ULL || phys_pfn == 0ULL || written_len == 0u) {
+        if (t) ++t->mtrack_reject_count;
+        return 0;
+    }
+    const uint64_t va_page = va & KWFEX_MM_PAGE_MASK;
+    struct kwfex_mtrack_page_entry *target =
+        kwfex_mtrack_find_va(t, asid, va_page);
+    const uint32_t expected_alias_count = target ? target->alias_count : 0u;
+    const uint32_t actual_alias_count = kwfex_mtrack_pfn_count(t, phys_pfn);
+    if (!target || target->desc.phys_pfn != phys_pfn ||
+        target->desc.mapping_gen != mapping_gen || target->token != token ||
+        target->write_va != va || target->write_len != written_len ||
+        actual_alias_count == 0u ||
+        actual_alias_count != expected_alias_count) {
+        kwfex_mm_mtrack_abort_pfn(t, phys_pfn);
+        ++t->mtrack_reject_count;
+        return 0;
+    }
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        const struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (e->occupied && e->desc.phys_pfn == phys_pfn &&
+            (e->token != token ||
+             e->desc.flags != KWFEX_MTRACK_PAGE_WRITE_PENDING ||
+             e->write_va != va || e->write_len != written_len)) {
+            kwfex_mm_mtrack_abort_pfn(t, phys_pfn);
+            ++t->mtrack_reject_count;
+            return 0;
+        }
+    }
+    uint64_t committed_content_gen = 0;
+    if (!kwfex_mtrack_next_generation(t, &t->mtrack_next_content_gen,
+                                      &committed_content_gen)) {
+        kwfex_mm_mtrack_abort_pfn(t, phys_pfn);
+        return 0;
+    }
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied || e->desc.phys_pfn != phys_pfn) continue;
+        e->desc.content_gen = committed_content_gen;
+        e->desc.flags = KWFEX_MTRACK_PAGE_CODE_GUARD;
+        e->token = 0ULL;
+        e->write_va = 0ULL;
+        e->write_len = 0u;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    ++t->mtrack_commit_count;
+    return 1;
+}
+
+int kwfex_mm_mtrack_kernel_write_begin(
+    struct kwfex_mm_tracker *t, uint64_t phys_pfn_start,
+    uint64_t phys_pfn_end, kwfex_mtrack_invalidate_fn invalidate,
+    void *opaque) {
+    if (!t || phys_pfn_end <= phys_pfn_start) return 0;
+    int saw_guarded_pfn = 0;
+    int ok = 1;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        const struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied || e->desc.phys_pfn < phys_pfn_start ||
+            e->desc.phys_pfn >= phys_pfn_end ||
+            (e->desc.flags & (KWFEX_MTRACK_PAGE_CODE_GUARD |
+                              KWFEX_MTRACK_PAGE_WRITE_PENDING)) == 0u)
+            continue;
+        const uint64_t pfn = e->desc.phys_pfn;
+        int seen = 0;
+        for (uint32_t j = 0; j < i; ++j) {
+            const struct kwfex_mtrack_page_entry *prior = &t->mtrack_pages[j];
+            if (prior->occupied && prior->desc.phys_pfn == pfn &&
+                prior->desc.phys_pfn >= phys_pfn_start &&
+                prior->desc.phys_pfn < phys_pfn_end &&
+                (prior->desc.flags & (KWFEX_MTRACK_PAGE_CODE_GUARD |
+                                      KWFEX_MTRACK_PAGE_WRITE_PENDING)) != 0u) {
+                seen = 1;
+                break;
+            }
+        }
+        if (seen) continue;
+        saw_guarded_pfn = 1;
+        // Invalidate eligibility and advance content_gen before the kernel
+        // store. This path deliberately stays transient after the write.
+        if ((e->desc.flags & KWFEX_MTRACK_PAGE_WRITE_PENDING) != 0u)
+            kwfex_mm_mtrack_abort_pfn(t, pfn);
+        else
+            kwfex_mtrack_mark_pfn_transient(t, pfn, 1);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (!invalidate || !invalidate(opaque, pfn)) ok = 0;
+    }
+    if (!saw_guarded_pfn) return 1;
+    if (!ok) {
+        kwfex_mm_mtrack_mark_all_transient(t, 0u);
+        ++t->mtrack_reject_count;
+    }
+    return ok;
+}
+
+void kwfex_mm_mtrack_abort_pfn(struct kwfex_mm_tracker *t,
+                               uint64_t phys_pfn) {
+    if (!t) return;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (e->occupied && e->desc.phys_pfn == phys_pfn)
+            e->token = 0ULL;
+    }
+    kwfex_mtrack_mark_pfn_transient(t, phys_pfn, 1);
+}
+
+void kwfex_mm_mtrack_unmap(struct kwfex_mm_tracker *t,
+                           uint64_t asid, uint64_t va_page) {
+    if (!t) return;
+    struct kwfex_mtrack_page_entry *e =
+        kwfex_mtrack_find_va(t, asid, va_page);
+    if (!e) return;
+    const uint64_t pfn = e->desc.phys_pfn;
+    kwfex_mtrack_mark_pfn_transient(t, pfn, 1);
+    kwfex_mm_zero_bytes(e, (uint32_t)sizeof(*e));
+    if (t->mtrack_page_count) --t->mtrack_page_count;
+    uint64_t mapping_gen = 0;
+    if (!kwfex_mtrack_next_generation(t, &t->mtrack_next_mapping_gen,
+                                      &mapping_gen))
+        return;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *other = &t->mtrack_pages[i];
+        if (other->occupied && other->desc.phys_pfn == pfn) {
+            other->desc.mapping_gen = mapping_gen;
+            other->desc.flags = KWFEX_MTRACK_PAGE_TRANSIENT;
+            other->proof_flags = 0u;
+            other->token = 0ULL;
+        }
+    }
+}
+
+void kwfex_mm_mtrack_mark_range_transient(struct kwfex_mm_tracker *t,
+                                           uint64_t asid,
+                                           uint64_t va_start,
+                                           uint64_t va_end) {
+    if (!t) return;
+    if (va_end <= va_start || va_end > UINT64_MAX - (KWFEX_MM_PAGE_SIZE - 1ULL)) {
+        kwfex_mm_mtrack_mark_all_transient(t, 1u);
+        return;
+    }
+    const uint64_t start = va_start & KWFEX_MM_PAGE_MASK;
+    const uint64_t end = (va_end + KWFEX_MM_PAGE_SIZE - 1ULL) & KWFEX_MM_PAGE_MASK;
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        const struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied || e->desc.asid != asid ||
+            e->desc.va_page < start || e->desc.va_page >= end)
+            continue;
+        uint64_t pfn = e->desc.phys_pfn;
+        int seen = 0;
+        for (uint32_t j = 0; j < i; ++j) {
+            const struct kwfex_mtrack_page_entry *prior = &t->mtrack_pages[j];
+            if (prior->occupied && prior->desc.asid == asid &&
+                prior->desc.va_page >= start && prior->desc.va_page < end &&
+                prior->desc.phys_pfn == pfn) {
+                seen = 1;
+                break;
+            }
+        }
+        if (seen) continue;
+        kwfex_mtrack_mark_pfn_transient(t, pfn, 0);
+        uint64_t mapping_gen = 0;
+        if (!kwfex_mtrack_next_generation(t, &t->mtrack_next_mapping_gen,
+                                          &mapping_gen))
+            return;
+        for (uint32_t j = 0; j < KWFEX_MTRACK_PAGE_CAP; ++j) {
+            struct kwfex_mtrack_page_entry *alias = &t->mtrack_pages[j];
+            if (alias->occupied && alias->desc.phys_pfn == pfn) {
+                alias->desc.mapping_gen = mapping_gen;
+                alias->proof_flags = 0u;
+                alias->alias_count = 0u;
+            }
+        }
+    }
+}
+
+void kwfex_mm_mtrack_mark_all_transient(struct kwfex_mm_tracker *t,
+                                        uint32_t lost_notification) {
+    if (!t) return;
+    const int newly_lost = lost_notification && !t->mtrack_ring_lost;
+    if (lost_notification) {
+        t->mtrack_ring_lost = 1u;
+        t->mtrack_fail_closed = 1u;
+    }
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied) continue;
+        e->desc.flags = KWFEX_MTRACK_PAGE_TRANSIENT;
+        e->proof_flags = 0u;
+        e->alias_count = 0u;
+        e->token = 0ULL;
+        e->write_va = 0ULL;
+        e->write_len = 0u;
+        ++t->mtrack_transient_count;
+    }
+    if (newly_lost)
+        kwfex_mm_on_flush_tlb_all_reason(t, KWFEX_INV_REASON_UNKNOWN_FULL);
+}
+
 static void kwfex_exec_va_bloom_clear(struct kwfex_mm_tracker *t) {
     kwfex_mm_zero_bytes(t->exec_va_bloom, (uint32_t)sizeof(t->exec_va_bloom));
     t->exec_va_bloom_count = 0u;
@@ -355,6 +921,7 @@ static void kwfex_emit(struct kwfex_mm_tracker *t, enum kwfex_inv_kind kind,
     uint64_t seq = ++t->code_gen;
     // C2 W162: never emit seq==0 on 64-bit wrap (would alias fresh cursor last_seq==0).
     if (__builtin_expect(seq == 0ULL, 0)) {
+        kwfex_mm_mtrack_mark_all_transient(t, 1u);
         seq = ++t->code_gen;
         kind = KWFEX_INV_OVERFLOW;
         t->coarse_code_gen = seq;
@@ -457,18 +1024,31 @@ void kwfex_mm_init(struct kwfex_mm_tracker *t) {
     t->active_as_id = 1;
     t->active_as_gen = 1;
     t->code_gen = 0;
+    t->mtrack_next_mapping_gen = 1ULL;
+    t->mtrack_next_content_gen = 1ULL;
+    t->mtrack_next_token = 1ULL;
 }
 
 void kwfex_mm_host_reset(struct kwfex_mm_tracker *t) {
     uint64_t next_id = t->initialized ? (t->next_as_id + 1) : 1;
     uint64_t prev_code_gen = t->initialized ? t->code_gen : 0;
     uint64_t prev_as_gen = t->initialized ? t->active_as_gen : 0;
+    uint64_t next_mapping_gen = t->initialized ? t->mtrack_next_mapping_gen : 1ULL;
+    uint64_t next_content_gen = t->initialized ? t->mtrack_next_content_gen : 1ULL;
+    uint64_t next_token = t->initialized ? t->mtrack_next_token : 1ULL;
+    uint32_t mtrack_fail_closed = t->initialized ? t->mtrack_fail_closed : 0u;
+    uint32_t mtrack_ring_lost = t->initialized ? t->mtrack_ring_lost : 0u;
     kwfex_mm_zero_bytes(t, (uint32_t)sizeof(*t));
     t->initialized = 1;
     t->next_as_id = next_id;
     t->active_as_id = next_id;
     t->active_as_gen = prev_as_gen + 1;
     t->code_gen = prev_code_gen;
+    t->mtrack_next_mapping_gen = next_mapping_gen ? next_mapping_gen : 1ULL;
+    t->mtrack_next_content_gen = next_content_gen ? next_content_gen : 1ULL;
+    t->mtrack_next_token = next_token ? next_token : 1ULL;
+    t->mtrack_fail_closed = mtrack_fail_closed;
+    t->mtrack_ring_lost = mtrack_ring_lost;
     ++t->count_flush_all;
     kwfex_inv_reason_bump(t, KWFEX_INV_REASON_UNKNOWN_FULL);
     // Host reset is not a TLB flush.
@@ -649,6 +1229,7 @@ int kwfex_mm_is_proven_pure_unbind_syscall(const struct kwfex_mm_tracker *t) {
 
 void kwfex_mm_on_flush_tlb_all_reason(struct kwfex_mm_tracker *t,
                                       enum kwfex_inv_reason reason) {
+    kwfex_mm_mtrack_mark_all_transient(t, 0u);
     kwfex_exec_pfns_clear(t);
     kwfex_exec_va_bloom_clear(t);
     kwfex_write_pfns_clear(t);
@@ -675,6 +1256,10 @@ void kwfex_mm_on_flush_tlb_range(struct kwfex_mm_tracker *t,
         kwfex_mm_on_flush_tlb_all_reason(t, KWFEX_INV_REASON_RANGE_UPGRADE);
         return;
     }
+    // A TLB range may represent unmap, remap, COW, or mprotect. Drop guard
+    // eligibility for the complete physical alias group before consumers run.
+    kwfex_mm_mtrack_mark_range_transient(t, t->active_as_id,
+                                         aligned_start, aligned_end);
     // Note: intentionally keep exec_pfns populated across partial range
     // flushes so a surviving VA alias to the same PFN remains detectable on
     // subsequent writable lookups.
@@ -2095,6 +2680,21 @@ void kwfex_mm_on_kernel_write_range(struct kwfex_mm_tracker *t,
     }
     ++t->count_kernel_write;
     kwfex_inv_reason_bump(t, KWFEX_INV_REASON_KWRITE_RANGE);
+    for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
+        const struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
+        if (!e->occupied || e->desc.phys_pfn < phys_pfn_start ||
+            e->desc.phys_pfn >= phys_pfn_end)
+            continue;
+        int seen = 0;
+        for (uint32_t j = 0; j < i; ++j) {
+            const struct kwfex_mtrack_page_entry *prior = &t->mtrack_pages[j];
+            if (prior->occupied && prior->desc.phys_pfn == e->desc.phys_pfn) {
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen) kwfex_mtrack_mark_pfn_transient(t, e->desc.phys_pfn, 1);
+    }
     // C2 W132: Always emit KWFEX_INV_KERNEL_WRITE with the exact physical range
     // so WafexExtCache retires any cross-AS retained RO entry unconditionally.
     // Only reset tracked PFN tables when the range may hit exec_pfns (overflow,
@@ -2352,7 +2952,7 @@ int kwfex_mm_record_write(struct kwfex_mm_tracker *t, uint64_t va,
     return 1;
 }
 
-uint32_t kwfex_mm_drain_events(const struct kwfex_mm_tracker *t,
+uint32_t kwfex_mm_drain_events(struct kwfex_mm_tracker *t,
                                struct kwfex_inv_cursor *cursor,
                                struct kwfex_inv_event *out,
                                uint32_t max_events,
@@ -2361,6 +2961,8 @@ uint32_t kwfex_mm_drain_events(const struct kwfex_mm_tracker *t,
 
     if (cursor->last_as_id != t->active_as_id || cursor->last_seq > t->code_gen) {
         if (out_overflowed) *out_overflowed = 1;
+        if (cursor->last_seq > t->code_gen)
+            kwfex_mm_mtrack_mark_all_transient(t, 1u);
         kwfex_mm_cursor_sync(t, cursor);
         return 0;
     }
@@ -2374,6 +2976,7 @@ uint32_t kwfex_mm_drain_events(const struct kwfex_mm_tracker *t,
     // retain the unconsumed suffix by advancing only by `count` below.
     if (pending > KWFEX_INV_RING_CAP) {
         if (out_overflowed) *out_overflowed = 1;
+        kwfex_mm_mtrack_mark_all_transient(t, 1u);
         kwfex_mm_cursor_sync(t, cursor);
         return 0;
     }
@@ -2388,7 +2991,7 @@ uint32_t kwfex_mm_drain_events(const struct kwfex_mm_tracker *t,
     return count;
 }
 
-uint32_t kwfex_mm_drain_events_preserve_as(const struct kwfex_mm_tracker *t,
+uint32_t kwfex_mm_drain_events_preserve_as(struct kwfex_mm_tracker *t,
                                            struct kwfex_inv_cursor *cursor,
                                            struct kwfex_inv_event *out,
                                            uint32_t max_events,
@@ -2397,6 +3000,7 @@ uint32_t kwfex_mm_drain_events_preserve_as(const struct kwfex_mm_tracker *t,
 
     if (cursor->last_seq > t->code_gen) {
         if (out_overflowed) *out_overflowed = 1;
+        kwfex_mm_mtrack_mark_all_transient(t, 1u);
         kwfex_mm_cursor_sync(t, cursor);
         return 0;
     }
@@ -2409,6 +3013,7 @@ uint32_t kwfex_mm_drain_events_preserve_as(const struct kwfex_mm_tracker *t,
 
     if (pending > KWFEX_INV_RING_CAP) {
         if (out_overflowed) *out_overflowed = 1;
+        kwfex_mm_mtrack_mark_all_transient(t, 1u);
         kwfex_mm_cursor_sync(t, cursor);
         return 0;
     }

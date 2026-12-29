@@ -13,6 +13,7 @@ unkernel = Path(sys.argv[1])
 linux = Path(sys.argv[2])
 prototype = (
     "void kw_x64_code_written(struct kw_cpu *cpu, uint64_t host, uint64_t len);\n"
+    "void kw_x64_code_write_begin(struct kw_cpu *cpu, uint64_t host, uint64_t len);\n"
     "void kw_x64_tty_ioctl_no_user_write(struct kw_cpu *cpu, uint64_t request);\n"
 )
 old_prototype = "void kw_x64_code_written(struct kw_cpu *cpu, uint64_t host, uint64_t len);\n"

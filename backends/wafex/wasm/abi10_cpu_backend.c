@@ -268,6 +268,9 @@ static uint32_t adapter_install_block_calls;
 static uint32_t adapter_install_module_calls;
 static int32_t adapter_install_block_result;
 
+static int abi10_mtrack_validate_mapping(void *cpu, uint64_t asid,
+                                         uint64_t va, uint64_t phys_pfn);
+
 static uint32_t invalidate_wafex_phys(void *cache, uint64_t first,
                                       uint64_t end);
 static int initialize_mode0_cache(void);
@@ -350,6 +353,8 @@ static void initialize_backend(void) {
     };
     kwfex_abi10_set_slot_ops(&slot_ops);
     kwfex_abi10_set_memory_flush_hook(flush_frame, 0);
+    kwfex_abi10_set_mtrack_mapping_validate_hook(
+        abi10_mtrack_validate_mapping);
     kwfex_abi10_backend_set_cache_invalidator(invalidate_wafex_phys,
                                                &wafex_cache);
     if (!initialize_mode0_cache()) {
@@ -702,6 +707,18 @@ static uint64_t leaf_pte(const struct kw_cpu *cpu, uint64_t va) {
         table = pte_pa(pte);
     }
     return 0;
+}
+
+static int abi10_mtrack_validate_mapping(void *opaque_cpu, uint64_t asid,
+                                         uint64_t va, uint64_t phys_pfn) {
+    struct kw_cpu *cpu = opaque_cpu;
+    struct kwfex_mm_tracker *tracker = kwfex_abi10_tracker(cpu);
+    if (!cpu || !tracker || tracker->active_as_id != asid || phys_pfn == 0ULL)
+        return 0;
+    const uint64_t required = PTE_VALID | PTE_USER | PTE_ACCESSED |
+                              PTE_READ | PTE_WRITE | PTE_EXEC | PTE_DIRTY;
+    const uint64_t pte = leaf_pte(cpu, va);
+    return (pte & required) == required && (pte_pa(pte) >> 12) == phys_pfn;
 }
 
 static uint64_t va_to_pfn(void *opaque, uint64_t va, int *out_valid) {
@@ -2118,6 +2135,12 @@ void kw_x64_code_written(struct kw_cpu *cpu, uint64_t host, uint64_t len) {
 #endif
         kwfex_abi10_code_written(cpu, host, len);
     }
+}
+
+void kw_x64_code_write_begin(struct kw_cpu *cpu, uint64_t host, uint64_t len) {
+    initialize_backend();
+    if (state_for(cpu, 1))
+        (void)kwfex_abi10_kernel_write_begin(cpu, host, len);
 }
 
 void kw_x64_tty_ioctl_no_user_write(struct kw_cpu *cpu, uint64_t request) {
