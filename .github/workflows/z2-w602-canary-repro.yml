@@ -1,4 +1,4 @@
-name: Z2 W603 Exact Bytes Negative Control
+name: Z2 W603 Proven Fail-On-Old Negative Control
 
 on:
   push:
@@ -14,22 +14,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
-      - name: Install musl-tools, wabt
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools wabt
-      - name: Compile exact musl-probe 0x402cb4 (mi=15) old vs new + prove runtime corruption!
+      - name: Prove exact snapshot-span-aliases.mjs@4dc442a9 FAILS OLD and PASSES NEW
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          BASE="$RUNNER_TEMP/z2-neg2"
+          BASE="$RUNNER_TEMP/z2-proof"
           mkdir -p "$BASE/wafex_old" "$BASE/wafex_new"
-          musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-musl.c -o "$BASE/musl-probe"
           gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip > "$BASE/wafex_old.zip"
           unzip -q "$BASE/wafex_old.zip" -d "$BASE/wafex_old"
           if [[ ! -f "$BASE/wafex_old/snapshot-compiler.mjs" && -f "$BASE/wafex_old/cir-linux/snapshot-compiler.mjs" ]]; then
@@ -40,58 +34,19 @@ jobs:
           if [[ ! -f "$BASE/wafex_new/snapshot-compiler.mjs" && -f "$BASE/wafex_new/cir-linux/snapshot-compiler.mjs" ]]; then
             cp "$BASE/wafex_new/cir-linux/"snapshot-*.mjs "$BASE/wafex_new/"
           fi
-          # Extract exact bytes starting at 0x402cb4 from musl-probe
-          python3 - "$BASE/musl-probe" "$BASE/code.bin" <<'PY'
-          import struct, subprocess, sys
-          elf = open(sys.argv[1], 'rb').read()
-          # Use objcopy or parse ELF64 PT_LOAD
-          phoff = struct.unpack_from('<Q', elf, 32)[0]
-          phentsize, phnum = struct.unpack_from('<HH', elf, 54)
-          va = 0x402cb4
-          for i in range(phnum):
-              p_type, p_flags, p_off, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from('<IIQQQQQQ', elf, phoff + i * phentsize)
-              if p_type == 1 and p_vaddr <= va < p_vaddr + p_filesz:
-                  off = p_off + (va - p_vaddr)
-                  chunk = elf[off:off+256]
-                  open(sys.argv[2], 'wb').write(chunk)
-                  print(f'extracted {len(chunk)}B from va=0x{va:x} off=0x{off:x}')
-                  print('hex_0_96=' + chunk[:96].hex())
-                  break
-          PY
-          cat > "$BASE/neg2.mjs" <<'JS'
-          import fs from 'node:fs';
-          import path from 'node:path';
-          import { pathToFileURL } from 'node:url';
-          const [oldPkg, newPkg, codePath, outDir] = process.argv.slice(2);
-          const bytes = fs.readFileSync(codePath);
-          async function comp(pkg, opts) {
-            const mod = await import(pathToFileURL(path.join(pkg, 'snapshot-compiler.mjs')).href);
-            const wm = await WebAssembly.compile(fs.readFileSync(path.join(pkg, 'compiler.wasm')));
-            const sc = await mod.createSnapshotCompiler(wm, {
-              dispatch: true, memoryProvider: 'external', profile: 'general',
-              multiblock: true, hoistFastMem: false, mem32Table32: false,
-            });
-            return sc.compile(0x402cb4n, bytes, 15, 4096, opts);
-          }
-          for (const opts of [
-            { multiblock: true, tailChaining: false, hoistFastMem: false, inlineTlb: false, mem32Table32: false },
-            { multiblock: true, tailChaining: false, hoistFastMem: true,  inlineTlb: false, mem32Table32: false },
-            { multiblock: true, tailChaining: false, hoistFastMem: true,  inlineTlb: true,  mem32Table32: false },
-          ]) {
-            const o = await comp(oldPkg, opts);
-            const n = await comp(newPkg, opts);
-            const same = Buffer.compare(o.block, n.block) === 0;
-            console.log(`CMP h=${opts.hoistFastMem?1:0} itlb=${opts.inlineTlb?1:0}: old=${o.block.length}B new=${n.block.length}B same=${same} dec=${o.decodedInstructions}`);
-            if (!same) {
-              fs.writeFileSync(`${outDir}/old_h${opts.hoistFastMem?1:0}_i${opts.inlineTlb?1:0}.wasm`, o.block);
-              fs.writeFileSync(`${outDir}/new_h${opts.hoistFastMem?1:0}_i${opts.inlineTlb?1:0}.wasm`, n.block);
-            }
-          }
-          JS
-          node "$BASE/neg2.mjs" "$BASE/wafex_old" "$BASE/wafex_new" "$BASE/code.bin" "$BASE"
-          for f in "$BASE"/old_*.wasm; do
-            [[ -f "$f" ]] || continue
-            nf="${f/old_/new_}"
-            echo "=== DIFF $(basename "$f") ==="
-            diff -u <(wasm2wat --enable-all "$f") <(wasm2wat --enable-all "$nf") | head -n 40 || true
-          done
+          gh api 'repos/wasys-dev/wafex/contents/test/snapshot-span-aliases.mjs?ref=4dc442a98ad7499064d27823da08d446bfe5cc3a' -H 'Accept: application/vnd.github.raw' > "$BASE/snapshot-span-aliases.mjs"
+          set +e
+          node "$BASE/snapshot-span-aliases.mjs" --pkg "$BASE/wafex_old" --out "$BASE/old.json" > "$BASE/old.out" 2>&1
+          OLD_RC=$?
+          node "$BASE/snapshot-span-aliases.mjs" --pkg "$BASE/wafex_new" --out "$BASE/new.json" > "$BASE/new.out" 2>&1
+          NEW_RC=$?
+          set -e
+          echo "=== OLD (9de55c57) rc=$OLD_RC (EXPECT NON-ZERO) ==="
+          cat "$BASE/old.out"
+          python3 -c "import json; d=json.load(open('$BASE/old.json')); print('OLD_FAILURES:', d.get('failures',[]))"
+          echo "=== NEW (wafex#172 18163037587) rc=$NEW_RC (EXPECT 0) ==="
+          cat "$BASE/new.out"
+          python3 -c "import json; d=json.load(open('$BASE/new.json')); print('NEW_Z2:', [(c['arch'],c['name'],c['ok'],c['reason']) for c in d.get('cases',[]) if 'z2_w602' in c['name']])"
+          test "$OLD_RC" -ne 0
+          test "$NEW_RC" -eq 0
+          echo "NEGATIVE_CONTROL_PROVEN=PASS"
