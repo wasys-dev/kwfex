@@ -28,7 +28,7 @@ jobs:
           node-version: '25.9.0'
       - name: Install musl-tools, cpio, wabt
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
-      - name: Build guest init and dump exact trapping instruction in w64_mi15
+      - name: Find exact trapping block and exact instruction at 0x231
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -56,39 +56,35 @@ jobs:
           fi
           CMPL17="$(find "$OUT/k17" -name 'compiler.wasm' -type f | head -n 1 || true)"
           if [[ -n "$CMPL17" ]]; then cp -f "$CMPL17" "$OUT/wafex/compiler.wasm"; fi
-          # Fix exited ReferenceError in patch
           python3 test/wafex/z2-w602-patch.py
           K64="$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)"
           K32="$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)"
-          set +e
           BASE="$OUT"
+          mkdir -p "$BASE/r64" "$BASE/r32"
+          set +e
           OUT="$BASE/r64" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$BASE/guest/init.cpio" WORKLOAD="w64_mi15" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$K64" KERNEL32_WASM="$K32" MEM32_TABLE32=0 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS=15 Z2_DUMP_DIR="$BASE/d64" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$BASE/r64.out" 2> "$BASE/r64.err"
           echo "W64_RC=$?"
           set -e
-          grep -E 'Z2_TRAP_STACK|wasm://|RuntimeError|Z2_BLK' "$OUT/r64.err" | head -n 30 || true
-          cat "$BASE/r64.err" | tail -n 25 || true
-          echo "=== OBJDUMP ALL D64 AROUND 0x231 ==="
-          for f in "$OUT/d64/"*.wasm; do
-            echo "--- $f ---"
-            wasm-objdump -d "$f" 2>&1 | grep -n -C 12 -E '0002[1-4][0-9a-f]:|000002[1-4]' | head -n 60 || true
+          grep -E 'wasm://|Z2_BLK' "$BASE/r64.err" | head -n 20 || true
+          echo "=== CHECK ALL D64 MODULES AT 0x200..0x260 ==="
+          for f in "$BASE/d64/"*.wasm; do
+            echo "====== $(basename "$f") (size=$(stat -c%s "$f")) ======"
+            wasm-objdump -d "$f" | awk '/^000[0-9a-f]+ func\[/{fn=$0} /^ 0002[0-6][0-9a-f]:/{if(fn){print fn; fn=""} print}'
           done
-          echo "=== FULL WAT blk-282-0x402cf0 (lines 1..280) ==="
-          F64="$(ls "$OUT/d64/"*0x402cf0*.wasm | head -n 1)"
-          wasm2wat --enable-all "$F64" | sed -n '1,280p'
-          echo "=== CHECK WHICH MODULE IN d64 HAS HASH dd800b76 / OFFSET 0x231 ==="
-          wasm-objdump -d "$F64" | sed -n '1,220p' | grep -E 'func\[|<|0002[0-6]' | head -n 60 || true
-          echo "=== OBJDUMP w64 blk-282 func[1] bytes 0x1e0..0x280 ==="
-          python3 - "$F64" <<'PY'
-          import subprocess, sys
-          out = subprocess.check_output(['wasm-objdump', '-d', sys.argv[1]], text=True)
-          in_f = False
-          for line in out.splitlines():
-              if 'func[1]' in line or 'func[2]' in line or 'func[3]' in line:
-                  print(line)
-              if ':' in line and len(line) > 8:
-                  p = line.strip().split(':')[0]
-                  if len(p) == 6 and all(c in '0123456789abcdef' for c in p):
-                      off = int(p, 16)
-                      if 0x1a0 <= off <= 0x2c0:
-                          print(line)
-          PY
+          echo "=== ALSO PRINT FULL d64/blk-282-0x402cf0.wasm func[1] AROUND 0x200..0x260 + w32 EQUIVALENT ==="
+          set +e
+          OUT="$BASE/r32" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$BASE/guest/init.cpio" WORKLOAD="w32_mi15" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$K32" KERNEL32_WASM="$K32" MEM32_TABLE32=1 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS=15 Z2_DUMP_DIR="$BASE/d32" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$BASE/r32.out" 2> "$BASE/r32.err"
+          echo "W32_RC=$?"
+          set -e
+          echo "=== CHECK WHICH blk-* HAS ONLY 1 IMPORT (func[1] == run) ==="
+          for f in "$BASE/d64/"*.wasm; do
+            echo "--- $(basename "$f") ---"
+            wasm-objdump -x "$f" | grep -E '^(Import|Function| - func\[| - memory)'
+          done
+          echo "=== CHECK EXACT OPCODE IN EVERY d64/*.wasm AT ALL i64.load/i64.store/i32.load/i32.store WITH 0x220..0x245 ==="
+          for f in "$BASE/d64/"*.wasm; do
+            echo "--- $(basename "$f") ---"
+            wasm-objdump -d "$f" | grep -E '000[0-9a-f]{3}:.*(load|store|call)' | head -n 40
+          done
+          echo "=== CHECK W64_MI15 SERIAL ==="
+          cat "$BASE/r64/track-b-serial.log" | tail -n 10 || true
