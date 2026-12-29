@@ -33,6 +33,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Validate entry binding, stale metadata and install rollback
+        run: node --test test/wafex/slot-host-entry-pc.test.mjs
+      - name: Exercise the syscall invalidation policy
+        if: success() || failure()
+        run: bash test/wafex/run-write-policy-ci.sh
       - name: Install ccache
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ccache
       - uses: actions/cache@v4
