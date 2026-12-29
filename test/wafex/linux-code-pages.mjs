@@ -54,6 +54,10 @@ try {
   vm.exited.then(r => { exit = {code:r?.code}; wake(); }, () => { exit = {code:null}; wake(); });
   await waitFor(() => /^\/ # /m.test(serial), 90000);
   const bootMs = +(performance.now() - start).toFixed(3);
+  stage = 'mount_tmp';
+  vm.write("mount -t tmpfs -o size=8m tmpfs /tmp; printf '\\nTMP_%s %s\\n' READY \"$?\"\n");
+  const mounted = await waitFor(() => /\nTMP_READY ([0-9]+)\n/.exec(serial), 15000);
+  assert.equal(mounted[1], '0', 'need writable file backing for two MAP_SHARED mappings');
   const expected = read('expected.txt').toString().trim().split('\n');
   assert.equal(expected.length, 5);
   const rounds = [];
