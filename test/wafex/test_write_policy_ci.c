@@ -234,7 +234,35 @@ static void test_policy_off(void) {
     invoke(99, BASE, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
 }
 
+static void test_terminal_rebind(void) {
+    reset(4u);
+    invoke(58, 0, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
+    exec_page(BASE, PFN0);
+    invoke(16, 0, 0x5410, ALIAS, 0, 0, 0, KWFEX_INV_KERNEL_WRITE_REBINDABLE);
+    assert(tracker.pgd_multithreaded && !kwfex_mm_is_exec_pfn(&tracker, PFN0));
+    invoke(16, 0, 0x540f, BASE, -14, 0, 0, KWFEX_INV_KERNEL_WRITE_REBINDABLE);
+    invoke(16, 0, 0x5403, BASE, 0, 0, 0, KWFEX_INV_KERNEL_WRITE_REBINDABLE);
+    invoke(16, 0, 0x15410, BASE, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
+    invoke(16, 0, 0x5410, BASE, 0, 1, 0, KWFEX_INV_KERNEL_WRITE);
+    invoke(16, 0, 0x5410, BASE, 0, 0, 1, KWFEX_INV_KERNEL_WRITE);
+    for (unsigned i = 0; i < 8; ++i) {
+        reset(4u);
+        switch (i) {
+        case 0: tracker.mt_pending_write_pfn_count = 1; break;
+        case 1: tracker.mt_unmapped_va_count = 1; break;
+        case 2: tracker.mt_pending_write_overflowed = 1; break;
+        case 3: tracker.exec_pfn_overflowed = 1; break;
+        case 4: tracker.pgd_has_unsafe_pending_write = 1; break;
+        case 5: tracker.mt_pgd_overflowed = 1; break;
+        case 6: tracker.unsafe_pgd_overflowed = 1; break;
+        default: tracker.active_write_overflowed = 1; break;
+        }
+        invoke(16, 0, 0x5410, BASE, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
+    }
+}
+
 int main(void) {
+    test_terminal_rebind();
     test_policy_off();
     test_bounded_ranges();
     test_unknown_ioctl();

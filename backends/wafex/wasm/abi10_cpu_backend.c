@@ -2273,9 +2273,9 @@ uintptr_t kwfex_abi10_cir_churn_stats(void) {
 
 __attribute__((export_name("kwfex_abi10_write_policy")))
 uint32_t kwfex_abi10_write_policy(uint32_t policy) {
-    if (active_call || policy > 3u) return 0u;
+    if (active_call || policy > 7u) return 0u;
 #ifndef WAFEX_EXT_CACHE_HAS_KERNEL_WRITE_REBINDABLE
-    if (policy & 2u) return 0u;
+    if (policy & 6u) return 0u;
 #endif
     kwfex_mm_set_write_policy(policy);
     return 1u;

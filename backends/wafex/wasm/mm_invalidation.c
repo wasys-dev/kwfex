@@ -1609,6 +1609,28 @@ static int kwfex_mm_on_syscall_return_x86_impl(struct kwfex_mm_tracker *t,
             ++t->count_syscall_filtered;
             return 0;
         }
+        // A shell can keep the shared-mm marker after vfork. An unredirected
+        // terminal operation need not destroy the *unbound* read-only source
+        // candidates in that case. Never infer a zero write from an ioctl
+        // number or result. Revoke every mapping and link, including on
+        // error, and let the CPU re-authorize and verify live bytes on reuse.
+        // This policy is opt-in and never clears the shared-mm marker.
+        if ((write_policy & 4u) && !entry_saw_exec &&
+            !t->pgd_has_unsafe_pending_write && !t->mt_pgd_overflowed &&
+            !t->unsafe_pgd_overflowed && !t->mt_pending_write_pfn_count &&
+            !t->mt_unmapped_va_count && !t->exec_pfn_overflowed &&
+            !t->active_write_overflowed && !t->mt_pending_write_overflowed) {
+            switch (sc->arg1) {
+            case 0x5402ULL: // TCSETS
+            case 0x5403ULL: // TCSETSW
+            case 0x5404ULL: // TCSETSF
+            case 0x540fULL: // TIOCGPGRP
+            case 0x5410ULL: // TIOCSPGRP
+            case 0x541bULL: // FIONREAD
+                kwfex_emit_kwrite_rebindable(t);
+                return 1;
+            }
+        }
         // Unknown output is still a kernel write. Sever every binding and
         // require fresh executable page authorization and live byte checks.
         if ((write_policy & 2u) && single_writer) {
