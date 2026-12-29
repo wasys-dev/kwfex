@@ -309,9 +309,15 @@ fi
 common+=("-DWAFEX_EXT_CACHE_CAP=$WAFEX_CACHE_CAP")
 common+=("-DWAFEX_EXT_CACHE_L1_CAP=$WAFEX_L1_CAP")
 common+=("-DWAFEX_RESOLVED_TAIL_CACHE_SIZE=$WAFEX_TAIL_CACHE_SIZE")
-# Capability-driven feature detection (avoids hardcoded version lists on v1.9.31+).
-if [[ $WAFEX_PACKAGE == wafex-v1.9.29-external || $WAFEX_PACKAGE == wafex-v1.9.[3-9][0-9]-external ]]; then
+# Enable multi-batch draining only when the exact packaged producer object
+# carries the durable v1 capability marker. Package names and old object hashes
+# are not evidence for a rebuilt codecache.o.
+if "$tc/llvm-nm" --defined-only "$WAFEX_CPU/codecache.o" \
+    | grep -Eq '[[:space:]][DR][[:space:]]+WafexExtCacheSupportsMultiBatchDrainV1$'; then
   common+=(-DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1)
+  echo 'CAPABILITY_DETECTED KWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1 source=codecache.o marker=WafexExtCacheSupportsMultiBatchDrainV1'
+else
+  echo 'CAPABILITY_ABSENT KWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=0 source=codecache.o policy=single-batch-fail-closed'
 fi
 if grep -q 'rebind_hash_mismatches' "$WAFEX_CPU/ExternalCodeCacheFreestanding.h"; then
   common+=(-DKWFEX_EXT_CACHE_HAS_C1W88_TELEMETRY=1)
