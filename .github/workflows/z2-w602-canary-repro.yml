@@ -28,53 +28,25 @@ jobs:
           node-version: '25.9.0'
       - name: Install musl-tools, cpio, wabt
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
-      - name: Build guest init and disasm musl-probe 0x402c80..0x402d30
+      - name: Build guest init and dump exact trapping instruction in w64_mi15
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/z2-w602"
-          mkdir -p "$OUT/guest"
-          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
-            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
-            test/wafex/track-b-init.c -o "$OUT/guest/init"
-          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
-            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
-            -nostdlib test/wafex/track-b-minimal.S -o "$OUT/guest/minimal"
-          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
-            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
-            test/wafex/track-b-musl.c -o "$OUT/guest/musl-probe"
-          echo "=== musl-probe 0x402c80..0x402d30 ==="
-          objdump -d --start-address=0x402c80 --stop-address=0x402d30 "$OUT/guest/musl-probe" || true
-          echo "=== musl-probe syms near 0x402c80 ==="
-          nm -n "$OUT/guest/musl-probe" | grep -E ' 0000000000402[a-f]' || true
+          mkdir -p "$OUT/guest" "$OUT/k17" "$OUT/wafex" "$OUT/d64" "$OUT/d32"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-init.c -o "$OUT/guest/init"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector -nostdlib test/wafex/track-b-minimal.S -o "$OUT/guest/minimal"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-musl.c -o "$OUT/guest/musl-probe"
           python3 - "$OUT/guest" <<'PY'
           import pathlib, sys
           g = pathlib.Path(sys.argv[1])
           def ent(name, mode, body=b'', ino=1, rdev_maj=0, rdev_min=0):
               nb = name.encode() + b'\0'
               hdr = f'070701{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{1700000000:08x}{len(body):08x}{0:08x}{0:08x}{rdev_maj:08x}{rdev_min:08x}{len(nb):08x}{0:08x}'.encode()
-              b = hdr + nb
-              b += b'\0' * ((4 - (len(b) % 4)) % 4)
-              b += body
-              b += b'\0' * ((4 - (len(b) % 4)) % 4)
-              return b
-          blob = (
-              ent('dev', 0o040755, b'', 1)
-              + ent('dev/console', 0o020600, b'', 2, 5, 1)
-              + ent('init', 0o100755, (g / 'init').read_bytes(), 3)
-              + ent('minimal', 0o100755, (g / 'minimal').read_bytes(), 4)
-              + ent('musl-probe', 0o100755, (g / 'musl-probe').read_bytes(), 5)
-              + ent('a64-smoke', 0o100755, (g / 'minimal').read_bytes(), 6)
-              + ent('TRAILER!!!', 0, b'', 0)
-          )
-          (g / 'init.cpio').write_bytes(blob)
+              b = hdr + nb; b += b'\0' * ((4 - (len(b) % 4)) % 4); b += body; b += b'\0' * ((4 - (len(b) % 4)) % 4); return b
+          (g / 'init.cpio').write_bytes(ent('dev', 0o040755, b'', 1) + ent('dev/console', 0o020600, b'', 2, 5, 1) + ent('init', 0o100755, (g / 'init').read_bytes(), 3) + ent('minimal', 0o100755, (g / 'minimal').read_bytes(), 4) + ent('musl-probe', 0o100755, (g / 'musl-probe').read_bytes(), 5) + ent('a64-smoke', 0o100755, (g / 'minimal').read_bytes(), 6) + ent('TRAILER!!!', 0, b'', 0))
           PY
-      - name: Capture trap stack trace and dump 0x402cb4/cfd/cf0 WAT
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          OUT="$RUNNER_TEMP/z2-w602"
-          mkdir -p "$OUT/k17" "$OUT/wafex" "$OUT/d64" "$OUT/d32"
           gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$OUT/k17.zip"
           unzip -q "$OUT/k17.zip" -d "$OUT/k17"
           gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip > "$OUT/wafex.zip"
@@ -84,50 +56,39 @@ jobs:
           fi
           CMPL17="$(find "$OUT/k17" -name 'compiler.wasm' -type f | head -n 1 || true)"
           if [[ -n "$CMPL17" ]]; then cp -f "$CMPL17" "$OUT/wafex/compiler.wasm"; fi
+          # Fix exited ReferenceError in patch
+          sed -i 's/|| exited?.error?.stack//g' test/wafex/z2-w602-patch.py
+          sed -i 's/if (exit?.error?.stack /if (exit.reason !== "halt" \&\& exit?.error?.stack /g' test/wafex/z2-w602-patch.py
           python3 test/wafex/z2-w602-patch.py
           K64="$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)"
           K32="$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)"
-          run_one() {
-            local tag=$1 mem32=$2 maxins=$3 ddir=$4
-            local base="$OUT"
-            local rdir="$base/run-$tag"
-            mkdir -p "$rdir"
-            local ksel="$K64"
-            if [[ "$mem32" == "1" ]]; then ksel="$K32"; fi
-            set +e
-            OUT="$rdir" \
-              UNKERNEL="$PWD/upstream" \
-              WAFEX_CPU="$base/wafex" \
-              SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
-              INITRD="$base/guest/init.cpio" \
-              WORKLOAD="$tag" \
-              CMDLINE="console=hvc0 rdinit=/init" \
-              KERNEL_WASM="$ksel" \
-              KERNEL32_WASM="$K32" \
-              MEM32_TABLE32="$mem32" \
-              WAFEX_MODE0_CACHE=1 \
-              WAFEX_DISPATCH_MODE=2 \
-              WAFEX_MULTIBLOCK=1 \
-              WAFEX_HOIST_FAST_MEM=0 \
-              EXPECTED_SLOT_POOL=65536 \
-              BACKEND_STATS_LEN=32 \
-              REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" \
-              Z2_MAX_INSNS="$maxins" \
-              Z2_DUMP_DIR="$ddir" \
-              timeout 90 node test/wafex/verify-track-b-elf.mjs > "$rdir/stdout.log" 2> "$rdir/stderr.log"
-            local rc=$?
-            set -e
-            echo "=== $tag rc=$rc ==="
-            cat "$rdir/stderr.log" | tail -n 35 || true
-          }
-          run_one "w64_mi15" 0 15 "$OUT/d64"
-          run_one "w32_mi15" 1 15 "$OUT/d32"
-          echo "=== DUMPED ==="
-          ls -la "$OUT/d64" "$OUT/d32"
-          for f in "$OUT/d64/"*0x402cf0*.wasm "$OUT/d64/"*0x402cfd*.wasm; do
-            [[ -f "$f" ]] || continue
-            echo "=== WAT $f (stores/loads/calls/memory) ==="
-            wasm2wat --enable-all "$f" | grep -n -E '^\s*(block|loop|if|end|call |i64\.load|i64\.store|i32\.load|i32\.store|v128|return|unreachable|local\.set|i64\.const 4205|i64\.const 1000|memory)' | head -n 140 || true
+          set +e
+          OUT="$OUT/r64" UNKERNEL="$PWD/upstream" WAFEX_CPU="$OUT/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$OUT/guest/init.cpio" WORKLOAD="w64_mi15" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$K64" KERNEL32_WASM="$K32" MEM32_TABLE32=0 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS=15 Z2_DUMP_DIR="$OUT/d64" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$OUT/r64.out" 2> "$OUT/r64.err"
+          echo "W64_RC=$?"
+          set -e
+          grep -E 'Z2_TRAP_STACK|wasm://|RuntimeError|Z2_BLK' "$OUT/r64.err" | head -n 30 || true
+          echo "=== OBJDUMP ALL D64 AROUND 0x231 ==="
+          for f in "$OUT/d64/"*.wasm; do
+            echo "--- $f ---"
+            wasm-objdump -d --enable-all "$f" 2>&1 | grep -n -C 8 -E '0002[2-5][0-9a-f]:|000002[2-5]' | head -n 40 || true
           done
-          echo "=== CHECK w64_mi15 ALSO TEST dmode=0 (single-block) WITH mi=15 ==="
-          ls -la "$OUT/run-w64_mi15"
+          echo "=== FULL WAT blk-282-0x402cf0 (lines 1..280) ==="
+          F64="$(ls "$OUT/d64/"*0x402cf0*.wasm | head -n 1)"
+          wasm2wat --enable-all "$F64" | sed -n '1,280p'
+          echo "=== CHECK WHICH MODULE IN d64 HAS HASH dd800b76 / OFFSET 0x231 ==="
+          wasm-objdump -d --enable-all "$F64" | sed -n '1,220p' | grep -E 'func\[|<|0002[0-6]' | head -n 60 || true
+          echo "=== OBJDUMP w64 blk-282 func[1] bytes 0x1e0..0x280 ==="
+          python3 - "$F64" <<'PY'
+          import subprocess, sys
+          out = subprocess.check_output(['wasm-objdump', '-d', '--enable-all', sys.argv[1]], text=True)
+          in_f = False
+          for line in out.splitlines():
+              if 'func[1]' in line or 'func[2]' in line or 'func[3]' in line:
+                  print(line)
+              if ':' in line and len(line) > 8:
+                  p = line.strip().split(':')[0]
+                  if len(p) == 6 and all(c in '0123456789abcdef' for c in p):
+                      off = int(p, 16)
+                      if 0x1d0 <= off <= 0x280:
+                          print(line)
+          PY
