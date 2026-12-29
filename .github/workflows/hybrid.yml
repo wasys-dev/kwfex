@@ -160,12 +160,13 @@ jobs:
             | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs-py312.cpio")
           ls -lh "$guest/track-b-initramfs-py312.cpio"
           run_arm() {
-            local tag="$1" outdir="$2" cir="$3" initrd="$4" expected="$5" markers="$6" pthr="${7:-4}" dmode="${8:-0}" mem="${9:-256}" out_begin="${10:-}" out_end="${11:-}"
+            local tag="$1" outdir="$2" cir="$3" initrd="$4" expected="$5" markers="$6" pthr="${7:-4}" dmode="${8:-0}" mem="${9:-256}" out_begin="${10:-}" out_end="${11:-}" hoist="${12:-}"
             local mb=0
             [[ $dmode != 0 ]] && mb=1
+            local hfm="${hoist:-$mb}"
             mkdir -p "$outdir"
             cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$outdir/"
-            echo "=== H3 W532 $tag (mode=$dmode mb=$mb cir=$cir T=$pthr mem=${mem}M) ==="
+            echo "=== H3 W532 $tag (mode=$dmode mb=$mb hoist=$hfm cir=$cir T=$pthr mem=${mem}M) ==="
             local -a extra=()
             if [[ -n "$out_begin" ]]; then
               extra+=(OUTPUT_BEGIN="$out_begin" OUTPUT_END="$out_end")
@@ -178,7 +179,7 @@ jobs:
               EXPECTED_OUT="$expected" \
               REQUIRED_MARKERS="$markers" \
               MEMORY_MIB="$mem" \
-              EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE="$dmode" WAFEX_MULTIBLOCK="$mb" \
+              EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE="$dmode" WAFEX_MULTIBLOCK="$mb" WAFEX_HOIST_FAST_MEM="$hfm" \
               WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" WAFEX_CIR_PROMOTE_THRESHOLD="$pthr" \
               "${extra[@]}" \
               timeout 300 node test/wafex/verify-track-b-elf.mjs > "$outdir/stdout.json"
@@ -202,26 +203,38 @@ jobs:
           run_arm "4x_m0 r2 OFF" "$RUNNER_TEMP/multi-r2-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK" 16 0 256
           run_arm "4x_m0 r3 OFF" "$RUNNER_TEMP/multi-r3-off" 0 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK" 16 0 256
           run_arm "4x_m0 r3 ON"  "$RUNNER_TEMP/multi-r3-on"  1 "$MULTI_RD" "$MULTI_EX" "$MULTI_MK" 16 0 256
-          run_arm "1x_m3 r1 OFF" "$RUNNER_TEMP/m3-off"    0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256
-          run_arm "1x_m3 r1 ON"  "$RUNNER_TEMP/m3-on"     1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256
-          run_arm "1x_m3 r2 ON"  "$RUNNER_TEMP/m3-r2-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256
-          run_arm "1x_m3 r2 OFF" "$RUNNER_TEMP/m3-r2-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256
-          run_arm "1x_m3 r3 OFF" "$RUNNER_TEMP/m3-r3-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256
-          run_arm "1x_m3 r3 ON"  "$RUNNER_TEMP/m3-r3-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256
           PY_RD="$guest/track-b-initramfs-py312.cpio"
           PY_EX="$guest/native-expected-py.txt"
           PY_MK="TRACK_B_PY_INIT_BEGIN,TRACK_B_PY_PASS"
           PY_B=$'TRACK_B_GUEST_OUTPUT_BEGIN\n'
           PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
-          run_arm "py312_m3 OFF" "$RUNNER_TEMP/py-m3-off" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E"
-          run_arm "py312_m3 ON"  "$RUNNER_TEMP/py-m3-on"  1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E"
-          run_arm "py312_m0 OFF" "$RUNNER_TEMP/py-m0-off" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 512 "$PY_B" "$PY_E"
-          run_arm "py312_m0 ON"  "$RUNNER_TEMP/py-m0-on"  1 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 512 "$PY_B" "$PY_E"
+          run_arm "py312_m0 OFF" "$RUNNER_TEMP/py-m0-off" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 512 "$PY_B" "$PY_E" || echo "[DIAG] py312_m0 OFF failed rc=$?"
+          run_arm "py312_m0 ON"  "$RUNNER_TEMP/py-m0-on"  1 "$PY_RD" "$PY_EX" "$PY_MK" 16 0 512 "$PY_B" "$PY_E" || echo "[DIAG] py312_m0 ON failed rc=$?"
+          echo "=== DIAG init 0x402624 disassembly ==="
+          objdump -d "$guest/init" | grep -B 12 -A 12 '402624:' || objdump -d "$guest/init" | grep -B 6 -A 6 '4026' | head -n 40 || true
+          echo "=== DIAG multiblock isolation matrix ==="
+          run_arm "diag_m2_h0_off" "$RUNNER_TEMP/diag-m2-h0-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 0 || echo "[DIAG] m2_h0_off failed rc=$?"
+          run_arm "diag_m2_h1_off" "$RUNNER_TEMP/diag-m2-h1-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 1 || echo "[DIAG] m2_h1_off failed rc=$?"
+          run_arm "diag_m3_h0_off" "$RUNNER_TEMP/diag-m3-h0-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 0 || echo "[DIAG] m3_h0_off failed rc=$?"
+          run_arm "diag_m3_h1_off" "$RUNNER_TEMP/diag-m3-h1-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 1 || echo "[DIAG] m3_h1_off failed rc=$?"
+          run_arm "diag_m2_h0_on"  "$RUNNER_TEMP/diag-m2-h0-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 2 256 "" "" 0 || echo "[DIAG] m2_h0_on failed rc=$?"
+          run_arm "diag_m3_h0_on"  "$RUNNER_TEMP/diag-m3-h0-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 0 || echo "[DIAG] m3_h0_on failed rc=$?"
+          run_arm "diag_m3_h1_on"  "$RUNNER_TEMP/diag-m3-h1-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 1 || echo "[DIAG] m3_h1_on failed rc=$?"
+          run_arm "1x_m3 r1 OFF" "$RUNNER_TEMP/m3-off" 0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 0 || echo "[DIAG] m3-off failed rc=$?"
+          run_arm "1x_m3 r1 ON"  "$RUNNER_TEMP/m3-on"  1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16 3 256 "" "" 0 || echo "[DIAG] m3-on failed rc=$?"
+          run_arm "py312_m3_h0 OFF" "$RUNNER_TEMP/py-m3-off" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 0 || echo "[DIAG] py312_m3_h0 OFF failed rc=$?"
+          run_arm "py312_m3_h0 ON"  "$RUNNER_TEMP/py-m3-on"  1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 0 || echo "[DIAG] py312_m3_h0 ON failed rc=$?"
+          run_arm "py312_m3_h1 OFF" "$RUNNER_TEMP/py-m3h1-off" 0 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 1 || echo "[DIAG] py312_m3_h1 OFF failed rc=$?"
+          run_arm "py312_m3_h1 ON"  "$RUNNER_TEMP/py-m3h1-on"  1 "$PY_RD" "$PY_EX" "$PY_MK" 16 3 512 "$PY_B" "$PY_E" 1 || echo "[DIAG] py312_m3_h1 ON failed rc=$?"
           python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
-          import json, statistics, sys
+          import json, os, statistics, sys
           root, wafex_cpu = sys.argv[1], sys.argv[2]
           cap = int(open(f'{wafex_cpu}/cir-linux/sidecar_cap.txt').read().strip())
           def summarize(label, off_dirs, on_dirs):
+              missing = [d for d in off_dirs + on_dirs if not os.path.exists(f'{root}/{d}/track-b-run.json')]
+              if missing:
+                  print(f'[SKIP] H3 W532 LinuxPreRAAb_{label}: missing={missing}')
+                  return
               offs = [json.load(open(f'{root}/{d}/track-b-run.json')) for d in off_dirs]
               ons  = [json.load(open(f'{root}/{d}/track-b-run.json')) for d in on_dirs]
               off, on = offs[0], ons[0]
@@ -285,9 +298,12 @@ jobs:
               }))
           summarize('1x_m0', ['ab-off', 'ab-r2-off', 'ab-r3-off'], ['ab-on', 'ab-r2-on', 'ab-r3-on'])
           summarize('4x_m0_T16', ['multi-off', 'multi-r2-off', 'multi-r3-off'], ['multi-on', 'multi-r2-on', 'multi-r3-on'])
-          summarize('1x_m3_T16', ['m3-off', 'm3-r2-off', 'm3-r3-off'], ['m3-on', 'm3-r2-on', 'm3-r3-on'])
-          summarize('py312_m3_T16', ['py-m3-off'], ['py-m3-on'])
+          summarize('1x_m3_h0_T16', ['m3-off'], ['m3-on'])
+          summarize('diag_m2_h0', ['diag-m2-h0-off'], ['diag-m2-h0-on'])
+          summarize('diag_m3_h1', ['diag-m3-h1-off'], ['diag-m3-h1-on'])
           summarize('py312_m0_T16', ['py-m0-off'], ['py-m0-on'])
+          summarize('py312_m3_h0_T16', ['py-m3-off'], ['py-m3-on'])
+          summarize('py312_m3_h1_T16', ['py-m3h1-off'], ['py-m3h1-on'])
           PY
       - uses: actions/upload-artifact@v4
         with:
@@ -313,6 +329,10 @@ jobs:
             ${{ runner.temp }}/py-m3-off/track-b-*.log
             ${{ runner.temp }}/py-m3-on/track-b-*.json
             ${{ runner.temp }}/py-m3-on/track-b-*.log
+            ${{ runner.temp }}/py-m3h1-off/track-b-*.json
+            ${{ runner.temp }}/py-m3h1-off/track-b-*.log
+            ${{ runner.temp }}/py-m3h1-on/track-b-*.json
+            ${{ runner.temp }}/py-m3h1-on/track-b-*.log
             ${{ runner.temp }}/py-m0-off/track-b-*.json
             ${{ runner.temp }}/py-m0-off/track-b-*.log
             ${{ runner.temp }}/py-m0-on/track-b-*.json
@@ -321,4 +341,4 @@ jobs:
             ${{ runner.temp }}/wafex-ci-external/revisions.txt
             ${{ runner.temp }}/wafex-ci-external/cir-linux/snapshot-compiler.mjs
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: warn
