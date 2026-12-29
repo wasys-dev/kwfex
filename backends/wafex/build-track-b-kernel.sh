@@ -283,7 +283,7 @@ if [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]; then
   if [[ -f "$WAFEX_CPU/cir-linux/sidecar_cap.txt" ]]; then
     cir_sidecar_cap=$(tr -d '[:space:]' < "$WAFEX_CPU/cir-linux/sidecar_cap.txt")
   fi
-  [[ $cir_sidecar_cap =~ ^(256|512|1024|2048|4096)$ ]] || {
+  [[ $cir_sidecar_cap =~ ^(256|512|1024|2048|4096|8192)$ ]] || {
     echo "invalid cir-linux sidecar_cap.txt: $cir_sidecar_cap" >&2; exit 2;
   }
   echo "CAPABILITY_DETECTED WAFEX_CIR_SIDECAR_CAP=$cir_sidecar_cap"
