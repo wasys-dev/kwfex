@@ -2262,6 +2262,14 @@ uintptr_t kwfex_abi10_tail_path_stats(void) {
     return (uintptr_t)cir_sidecar.tail_path_stats;
 }
 
+__attribute__((export_name("kwfex_abi10_cir_scope_stats")))
+uintptr_t kwfex_abi10_cir_scope_stats(void) {
+    static uint64_t diag[2];
+    diag[0] = cir_sidecar.rebind_unrelated_retry;
+    diag[1] = cir_sidecar.rebind_unrelated_promotion;
+    return (uintptr_t)diag;
+}
+
 __attribute__((export_name("kwfex_abi10_cir_first_set_enabled")))
 uint32_t kwfex_abi10_cir_first_set_enabled(uint32_t enabled) {
     if (enabled > 1u || active_call || (initialized &&

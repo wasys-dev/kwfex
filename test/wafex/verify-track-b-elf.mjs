@@ -926,6 +926,9 @@ const report = {
     churnStats: cirChurnStats,
     chainStats: cirChainStats,
     prevalStats: cirPrevalStats,
+    scopeStats: process.env.WAFEX_TAIL_OUTCOMES === '1' ?
+      Array.from(new BigUint64Array(memory.buffer,
+        Number(kernelRef.exports.kwfex_abi10_cir_scope_stats()),2), Number) : null,
     tailOutcomes: process.env.WAFEX_TAIL_OUTCOMES === '1' ?
       Array.from(new BigUint64Array(memory.buffer,
         Number(kernelRef.exports.kwfex_abi10_tail_path_stats()),34), Number) : null,

@@ -265,6 +265,7 @@ jobs:
               print('EARLY_CIR', name, mode, probes, hits)
               tails = p['preraCir']['tailOutcomes']
               print('TAIL_PATH', name, tails, p['preraCir']['preexecAuthReject'])
+              print('RECOVERED_UNRELATED', name, p['preraCir']['scopeStats'])
               assert len(tails) == 34 and sum(tails[:20]) == sum(tails[25:]) > 0
               assert mode == enabled and probes >= hits and (hits > 0 if enabled else probes == 0)
           if not ok:
