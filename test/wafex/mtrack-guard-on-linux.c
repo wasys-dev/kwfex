@@ -105,21 +105,33 @@ __attribute__((noreturn)) void _start(void) {
         1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u,
         9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u,
     };
+    static const char vector_start[] = "MTRACK_GUEST_STAGE vector_start\n";
+    output(vector_start, sizeof(vector_start) - 1u);
     __asm__ volatile("movdqu %1, %%xmm0\n\tmovdqu %%xmm0, 128(%0)"
                      : : "r"(base), "m"(vector_bytes)
                      : "xmm0", "memory");
+    static const char vector_stored[] = "MTRACK_GUEST_STAGE vector_stored\n";
+    output(vector_stored, sizeof(vector_stored) - 1u);
     for (u32 i = 0; i < 16u; ++i)
         if (base[128u + i] != vector_bytes[i])
             FAIL("MTRACK_GUEST_FAIL vector\n", 13);
+    static const char vector_verified[] = "MTRACK_GUEST_STAGE vector_verified\n";
+    output(vector_verified, sizeof(vector_verified) - 1u);
 
     u8 *memop_dst = (u8 *)(usize)(base + 256);
     usize memop_count = 16u;
+    static const char memop_start[] = "MTRACK_GUEST_STAGE memop_start\n";
+    output(memop_start, sizeof(memop_start) - 1u);
     __asm__ volatile("cld\n\trep stosb"
                      : "+D"(memop_dst), "+c"(memop_count)
                      : "a"(0x5au) : "memory");
+    static const char memop_stored[] = "MTRACK_GUEST_STAGE memop_stored\n";
+    output(memop_stored, sizeof(memop_stored) - 1u);
     for (u32 i = 0; i < 16u; ++i)
         if (base[256u + i] != 0x5au)
             FAIL("MTRACK_GUEST_FAIL memop\n", 14);
+    static const char memop_verified[] = "MTRACK_GUEST_STAGE memop_verified\n";
+    output(memop_verified, sizeof(memop_verified) - 1u);
 
     // Keep the atomic target on the already executed RWX code page so it
     // exercises the same pre-store guard as scalar/vector/memop writes.
@@ -128,8 +140,12 @@ __attribute__((noreturn)) void _start(void) {
     u32 atomic_delta = 3u;
     __asm__ volatile("lock xaddl %0, (%1)"
                      : "+r"(atomic_delta) : "r"(atomic_target) : "memory");
+    static const char atomic_stored[] = "MTRACK_GUEST_STAGE atomic_stored\n";
+    output(atomic_stored, sizeof(atomic_stored) - 1u);
     if (atomic_delta != 10u || *atomic_target != 13u)
         FAIL("MTRACK_GUEST_FAIL atomic\n", 32);
+    static const char atomic_verified[] = "MTRACK_GUEST_STAGE atomic_verified\n";
+    output(atomic_verified, sizeof(atomic_verified) - 1u);
 
     isize pipefd[2] = {-1, -1};
     if (linux_call3(22, (isize)pipefd, 0, 0) != 0 ||
