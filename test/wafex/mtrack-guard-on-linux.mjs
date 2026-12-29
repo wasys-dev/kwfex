@@ -8,6 +8,8 @@ import {createKernel} from 'wasys/unkernel';
 
 const root = process.argv[2];
 assert(root);
+const sourceRoot = process.env.GITHUB_WORKSPACE;
+assert(sourceRoot, 'GitHub Actions workspace path is required for pinned source imports');
 const read = path => readFileSync(resolve(root, path));
 const digests = new Map(read('bundle/result/mtrack-artifact-sha256.txt')
   .toString('utf8').trim().split(/\r?\n/).map(line => {
@@ -34,9 +36,9 @@ assert.equal(read('bundle/wafex-ci-external/revisions.txt').toString('utf8').spl
 const kernel = await WebAssembly.compile(kernelBytes);
 const compiler = await WebAssembly.compile(compilerBytes);
 const c1Runtime = await import(pathToFileURL(
-  resolve(root, 'wafex-src/runtime/snapshot-compiler.mjs')));
+  resolve(sourceRoot, 'wafex-src/runtime/snapshot-compiler.mjs')));
 const sdkSnapshotImports = await import(pathToFileURL(
-  resolve(root, 'sdk-src/js/trackb/snapshot-compiler.mjs')));
+  resolve(sourceRoot, 'sdk-src/js/trackb/snapshot-compiler.mjs')));
 assert.equal(typeof c1Runtime.createSnapshotCompiler, 'function');
 assert.equal(typeof sdkSnapshotImports.createSnapshotImports, 'function');
 const hotPc = 0x400122n;
