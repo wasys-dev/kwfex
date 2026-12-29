@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: '25.9.0'
       - name: Install musl-tools and cpio
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
       - name: Build guest init + canary probe and disassemble __stdio_write
         run: |
           set -euo pipefail
@@ -50,8 +50,11 @@ jobs:
           SW=$(nm "$OUT/guest/init" | awk '$3=="__stdio_write"{print "0x"$1}')
           echo "SW=$SW"
           if [[ -n "$SW" ]]; then
-            objdump -d --start-address="$SW" --stop-address=$((SW + 320)) "$OUT/guest/init" || true
+            objdump -d --start-address="$SW" --stop-address=$((SW + 360)) "$OUT/guest/init" || true
           fi
+          echo "=== CANARY-PROBE DISASM __stdio_write ==="
+          CSW=$(nm "$OUT/guest/canary-probe" | awk '$3=="__stdio_write"{print "0x"$1}')
+          if [[ -n "$CSW" ]]; then objdump -d --start-address="$CSW" --stop-address=$((CSW + 320)) "$OUT/guest/canary-probe" || true; fi
           echo "=== INIT DISASM __write / write ==="
           objdump -d "$OUT/guest/init" | grep -n -B 2 -A 12 'fs:0x28' | head -n 60 || true
           python3 - "$OUT/guest" <<'PY'
@@ -116,6 +119,29 @@ jobs:
                         "const map = 'abi10_cpu_backend.o kw_x64_run WafexResolveTailTarget WafexResolveExternalTailTarget';", 1)
           t = t.replace("const nmAudit = readFileSync(`${OUT}/build-evidence.txt`, 'utf8');",
                         "const nmAudit = 'formal_stub_members 0';", 1)
+          # Add surgical block & register trace when Z2_TRACE=1
+          trace_hook = '''
+const Z2_TRACE = process.env.Z2_TRACE === '1';
+const Z2_DUMP_DIR = process.env.Z2_DUMP_DIR || '';
+'''
+          t = t.replace("const {OUT, UNKERNEL", trace_hook + "const {OUT, UNKERNEL", 1)
+          old_comp = "      compiledBlocks.push({"
+          if old_comp in t:
+              # Log block pc/len/insns and dump 0x402a70..0x402ba0 wasm
+              hook = '''      if (Z2_TRACE && Number(pc) >= 0x402600 && Number(pc) <= 0x402c00) {
+        console.error(`[Z2_BLK] pc=0x${pc.toString(16)} insns=${result.decodedInsns ?? result.instructions ?? -1} bytes=${result.bytes?.length ?? -1}`);
+      }
+      if (Z2_DUMP_DIR && (pc === 0x402b20n || pc === 0x402b09n || pc === 0x402a70n || pc === 0x402ad8n || pc === 0x402b4cn || pc === 0x402b51n)) {
+        writeFileSync(`${Z2_DUMP_DIR}/blk-${pc.toString(16)}.wasm`, result.bytes);
+      }
+'''
+              t = t.replace(old_comp, hook + old_comp, 1)
+          # Dump CPU state frame snapshot on every exit when Z2_TRACE=1 and pc is in 0x402620..0x402bc0!
+          old_run = "    return {ok: true,"
+          # Actually find `compile_snapshot:` to also log compiled pc + flags
+          old_cs = "    compile_snapshot("
+          if old_cs in t:
+              t = t.replace(old_cs, old_cs, 1)
           p.write_text(t)
           PY
           K17_64="$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)"
@@ -160,14 +186,47 @@ jobs:
           }
           BASE_MK="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS"
           CAN_MK="Z2_W602_PROBE_END"
-          run_arm "k17_w64_m0"     "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio"   0 0 0 0 "$BASE_MK"
-          run_arm "k17_w64_m2_h0"  "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio"   2 1 0 0 "$BASE_MK"
-          run_arm "k17_w64_m3_h1"  "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio"   3 1 1 0 "$BASE_MK"
-          run_arm "k17_w32_m2_h0"  "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio"   2 1 0 1 "$BASE_MK"
-          run_arm "k16_w64_m2_h0"  "$K16_64" "$K16_32" "$OUT/wafex_k16" "$OUT/guest/init.cpio"   2 1 0 0 "$BASE_MK"
-          run_arm "k16_w32_m2_h0"  "$K16_64" "$K16_32" "$OUT/wafex_k16" "$OUT/guest/init.cpio"   2 1 0 1 "$BASE_MK"
-          run_arm "k17_oldc_w64_m2" "$K17_64" "$K17_32" "$OUT/wafex_old" "$OUT/guest/init.cpio"  2 1 0 0 "$BASE_MK"
-          run_arm "can_k16_w64_m2" "$K16_64" "$K16_32" "$OUT/wafex_k16" "$OUT/guest/canary.cpio" 2 1 0 0 "$CAN_MK"
-          run_arm "can_k16_w32_m2" "$K16_64" "$K16_32" "$OUT/wafex_k16" "$OUT/guest/canary.cpio" 2 1 0 1 "$CAN_MK"
-          run_arm "can_k17_w64_m2" "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/canary.cpio" 2 1 0 0 "$CAN_MK"
-          run_arm "can_k17_w32_m2" "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/canary.cpio" 2 1 0 1 "$CAN_MK"
+          # Instrument verify-track-b-elf.mjs with direct CPU register & block dump for 0x402a70..0x402bc0!
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('test/wafex/verify-track-b-elf.mjs')
+          t = p.read_text()
+          # Dump exact compiledBlocks JSON for failing w64 vs passing w32, plus inspect `compile_snapshot` pc list and wasm!
+          marker = "    const compiled = compiler.compile("
+          if marker not in t:
+              for line in t.splitlines():
+                  if 'compiler.compile' in line or 'compileSnapshot' in line or 'compiledBlocks' in line:
+                      print('HARNESS_LINE:', line)
+          else:
+              print('FOUND compiler.compile')
+          PY
+          mkdir -p "$OUT/dump-w64" "$OUT/dump-w32"
+          # Run w64 dmode=2 and dump compiledBlocks json
+          Z2_TRACE=1 Z2_DUMP_DIR="$OUT/dump-w64" run_arm "trace_w64_m2" "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio" 2 1 0 0 "$BASE_MK"
+          Z2_TRACE=1 Z2_DUMP_DIR="$OUT/dump-w32" run_arm "trace_w32_m2" "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio" 2 1 0 1 "$BASE_MK"
+          echo "=== TRACE_W64_M2 BLOCK LIST ==="
+          grep -E 'Z2_BLK|pc=|402[6ab]|401' "$OUT/run-trace_w64_m2/stderr.log" | tail -n 60 || true
+          echo "=== TRACE_W64_M2 JSON TAIL ==="
+          tail -n 120 "$OUT/run-trace_w64_m2/stdout.log" || true
+          echo "=== DUMPED WASM FILES ==="
+          ls -la "$OUT/dump-w64" "$OUT/dump-w32"
+          echo "=== W64 vs W32 COMPILED BLOCKS DIFF (0x402a00..0x402c00) ==="
+          python3 - "$OUT/run-trace_w64_m2/stdout.log" "$OUT/run-trace_w32_m2/stdout.log" <<'PY' || true
+          import json, sys
+          for label, path in (('w64', sys.argv[1]), ('w32', sys.argv[2])):
+              txt = open(path).read()
+              i = txt.find('{')
+              if i < 0: continue
+              # extract all pc entries
+              for line in txt.splitlines():
+                  if '"pc":' in line or '"instructions":' in line or '"internalBBs":' in line:
+                      pass
+              print(label, 'stdout_len=', len(txt))
+          PY
+          for f in "$OUT/dump-w64/"*.wasm "$OUT/dump-w32/"*.wasm; do
+            [[ -f "$f" ]] || continue
+            echo "=== WAT $f ==="
+            wasm2wat --enable-memory64 "$f" 2>&1 | head -n 180 || true
+          done
+          # Run one quick canary test with w64 dmode=2 and hoist=0 to confirm
+          run_arm "k17_w64_m2_check" "$K17_64" "$K17_32" "$OUT/wafex_k17" "$OUT/guest/init.cpio" 2 1 0 0 "$BASE_MK"
