@@ -300,9 +300,10 @@ async function runArm(guardOn) {
         install_deliveries:after[14]},
       readiness_capability_mask:after[15], guest_output:guestOutput, boot_ms:bootMs,
     };
+    console.log(JSON.stringify({stage:'mtrack_guard_arm_workload_pass', ...row}));
 
     stage = guardOn ? 'guard_on_shutdown' : 'guard_off_shutdown';
-    vm.write('sync; poweroff -f\n');
+    vm.write('poweroff -f; __rc=$?; printf "KWFEX_MTRACK_POWEROFF_RETURNED_%s\\n" "$__rc"\n');
     assert.equal((await waitFor(() => exit, 45000)).code, 0,
       `${tag} VM did not power down cleanly`);
     await vm.close();
@@ -327,6 +328,9 @@ async function runArm(guardOn) {
       message:String(error?.message ?? error), exitCode:exit?.code ?? null,
       kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
       mtrackDiag,
+      slotStats:vm?.slotStats ?? null,
+      executorCompilerClosed:vm?.compilerClosedClean ?? false,
+      codegenCompilerClosed:guardCompilerClosed,
       lastGuestFault:mtrackDiag ? {
         event:mtrackDiag.last_fault_event, stop:mtrackDiag.last_fault_stop,
         pc:mtrackDiag.last_fault_pc, address:mtrackDiag.last_fault_address,
