@@ -65,6 +65,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/hybrid/prepare-inputs.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wafex
+          ref: db7004a3a33dff7f2b9a75af8b8353a66958de34
+          path: cache-source
+          persist-credentials: false
+          sparse-checkout: |
+            Source/Interface/Core/Runtime
+            Source/Interface/Core/Dispatcher
+      - name: Rebuild only the freestanding cache with one transient slot
+        run: |
+          set -euo pipefail
+          core=cache-source/Source/Interface/Core
+          cmp "$core/Runtime/ExternalCodeCacheFreestanding.h" "$WAFEX_CPU/ExternalCodeCacheFreestanding.h"
+          clang-22 --target=wasm64-unknown-unknown -O2 -mbulk-memory -ffreestanding \
+            -DWAFEX_EXTERNAL_FREESTANDING=1 -DWAFEX_EXT_CACHE_CAPACITY=65536 \
+            -DWAFEX_EXT_CACHE_L1_CAPACITY=8192 -DWAFEX_EXT_CACHE_L1_WAYS=2 \
+            -DWAFEX_EXT_CACHE_CHAIN_CAP=64 -DWAFEX_EXT_CACHE_TRANSIENT_RESERVE=1 \
+            -Wall -Wextra -Werror -I"$core/Runtime" -I"$core/Dispatcher" \
+            -c "$core/Runtime/ExternalCodeCacheFreestanding.c" -o "$WAFEX_CPU/codecache.o"
+          rev=$(git -C cache-source rev-parse HEAD)
+          hash=$(sha256sum "$WAFEX_CPU/codecache.o" | cut -d' ' -f1)
+          echo "codecache.o $rev transient_reserve=1 sha256=$hash" >> "$WAFEX_CPU/revisions.txt"
+          jq --arg rev "$rev" --arg hash "$hash" \
+            '. + {codecache_revision:$rev, codecache_o_sha256:$hash, transient_reserve:1}' \
+            "$WAFEX_CPU/MANIFEST.json" > "$RUNNER_TEMP/reserve.json"
+          mv "$RUNNER_TEMP/reserve.json" "$WAFEX_CPU/MANIFEST.json"
       - uses: actions/cache/restore@v4
         id: linker
         with:
