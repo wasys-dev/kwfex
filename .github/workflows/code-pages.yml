@@ -32,6 +32,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wafex
+          ref: 2788683d03ca2eb23159058e6b29fd8919fce247
+          path: memo-src
+          sparse-checkout: runtime
+          persist-credentials: false
       - name: Verify the fixed hybrid build and compiler pair
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,6 +64,7 @@ jobs:
           bash wasys-src/integration/check-packages.sh "$PWD/sdk-src" "$RUNNER_TEMP/packed"
           mkdir "$RUNNER_TEMP/consumer" "$RUNNER_TEMP/assets"
           cp test/wafex/linux-code-pages.mjs "$RUNNER_TEMP/consumer/"
+          cp memo-src/runtime/{linked-memo,same-bytes}.mjs "$RUNNER_TEMP/consumer/"
           (
             cd "$RUNNER_TEMP/consumer"
             echo '{"private":true,"type":"module"}' > package.json
@@ -74,7 +82,9 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -c 0
-          timeout 360 node "$RUNNER_TEMP/consumer/linux-code-pages.mjs" "$RUNNER_TEMP" | tee "$RUNNER_TEMP/results.jsonl"
+          for arm in raw memo; do
+            timeout 360 node "$RUNNER_TEMP/consumer/linux-code-pages.mjs" "$RUNNER_TEMP" "$arm" | tee -a "$RUNNER_TEMP/results.jsonl"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

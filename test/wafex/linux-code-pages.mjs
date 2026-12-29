@@ -4,8 +4,12 @@ import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {createKernel} from 'wasys/unkernel';
+import {createLinkedMemo} from './linked-memo.mjs';
 
 const root = process.argv[2];
+const arm = process.argv[3];
+assert(['raw', 'memo'].includes(arm));
+let memo;
 assert(root);
 const read = path => readFileSync(resolve(root, path));
 const kernel = await WebAssembly.compile(read('bundle/result/kernel32.wasm'));
@@ -25,12 +29,16 @@ function hotResults(output) {
   for (const match of output.matchAll(/^HOT_(RX|RWX) (0x[0-9a-f]+) (\d+) 7168$/gm)) {
     const pc = BigInt(match[2]);
     assert.equal(pc & 4095n, 0n);
-    let requests = 0, emitted = 0;
+    let requests = 0, emitted = 0, modulesReturned = 0;
     for (let offset = 0n; offset < 15n; ++offset) {
       const rec = calls.get(pc + offset);
-      if (rec) { requests += rec.requests; emitted += rec.emitted; }
+      if (rec) {
+        requests += rec.requests;
+        emitted += rec.emitted;
+        modulesReturned += rec.modulesReturned;
+      }
     }
-    rows.push({mode:match[1], address:match[2], ns:Number(match[3]), requests, emitted});
+    rows.push({mode:match[1], address:match[2], ns:Number(match[3]), requests, emitted, modulesReturned});
   }
   return rows;
 }
@@ -62,18 +70,36 @@ try {
     initrd:read('assets/initramfs-alpine-rc.cpio'), memoryMiB:512, cpus:1,
     net:false, vsock:false, jit:true, cmdline:'console=hvc0 rdinit=/init',
     wafexRuntime:{kernel, compiler, mode:'jit'},
-    extraImports({wafex}) {
-      for (const name of ['compile_snapshot', 'compile_snapshot_2page']) {
-        const original = wafex[name];
-        assert.equal(typeof original, 'function');
-        wafex[name] = function(pc, ...args) {
-          const result = original.call(this, pc, ...args);
-          const key = BigInt(pc);
-          if ((key & 4095n) < 15n) {
-            let rec = calls.get(key);
-            if (!rec) calls.set(key, rec = {requests:0, emitted:0});
+    extraImports(imports) {
+      const raw = {...imports.wafex};
+      const names = ['compile_snapshot', 'compile_snapshot_2page'];
+      const at = pc => {
+        const key = BigInt(pc);
+        if ((key & 4095n) >= 15n) return null;
+        let rec = calls.get(key);
+        if (!rec) calls.set(key, rec = {requests:0, emitted:0, modulesReturned:0});
+        return rec;
+      };
+      for (const name of names) {
+        const compile = raw[name];
+        raw[name] = function(pc, ...args) {
+          const result = compile.call(this, pc, ...args);
+          const rec = at(pc);
+          if (rec && result >= 8) ++rec.emitted;
+          return result;
+        };
+      }
+      if (arm === 'memo') memo = createLinkedMemo(raw, () => imports.env.memory,
+        {twoPage:true, branchHints:true, expanded:true, shortBlocks:true, singleStepExactBytes:true});
+      imports.wafex = {...(memo?.imports ?? raw)};
+      for (const name of names) {
+        const dispatch = imports.wafex[name];
+        imports.wafex[name] = function(pc, ...args) {
+          const result = dispatch.call(this, pc, ...args);
+          const rec = at(pc);
+          if (rec) {
             ++rec.requests;
-            if (result >= 8) ++rec.emitted;
+            if (result >= 8) ++rec.modulesReturned;
           }
           return result;
         };
@@ -104,7 +130,7 @@ try {
       "; rc=$?; printf '\\nPAGES_%s %s\\n' DONE \"$rc\"\n");
     const done = await waitFor(() => /\nPAGES_DONE ([0-9]+)\n/.exec(serial.slice(offset)), 100000);
     const lines = serial.slice(offset).split('\n').filter(x => x.startsWith('PAGE_'));
-    const row = {round, wallMs:performance.now()-started, rc:Number(done[1]), lines,
+    const row = {arm, round, wallMs:performance.now()-started, rc:Number(done[1]), lines,
       hot:hotResults(serial.slice(offset))};
     rounds.push(row);
     console.log(JSON.stringify(row));
@@ -115,7 +141,11 @@ try {
   assert.equal((await waitFor(() => exit, 45000)).code, 0);
   await vm.close();
   const {installed, released, active} = vm.slotStats;
-  console.log(JSON.stringify({bootMs, kernelSha256, compilerSha256, installed, released,
+  const memoHits = memo?.snapshot.hits ?? 0;
+  memo?.snapshot.clear();
+  assert.equal(memo?.snapshot.entries ?? 0, 0);
+  assert.equal(memo?.snapshot.bytes ?? 0, 0);
+  console.log(JSON.stringify({arm, memoHits, bootMs, kernelSha256, compilerSha256, installed, released,
     active, closed:vm.compilerClosedClean, powerDown:serial.includes('reboot: Power down')}));
   assert(serial.includes('reboot: Power down') && vm.compilerClosedClean);
   assert(installed > 0 && active === 0 && released === installed);
@@ -125,10 +155,13 @@ try {
     assert.deepEqual(row.lines, expected);
     assert.deepEqual(row.hot.map(h => h.mode), row.round === 1 ? ['RX', 'RWX'] : ['RWX', 'RX']);
     assert.notEqual(row.hot[0].address, row.hot[1].address);
-    assert(row.hot.every(h => h.emitted > 0 && h.requests >= h.emitted));
+    assert(row.hot.every(h => h.modulesReturned > 0 && h.requests >= h.modulesReturned &&
+      h.modulesReturned >= h.emitted));
+    if (arm === 'raw') assert(row.hot.every(h => h.emitted === h.modulesReturned));
+    else assert(row.hot.some(h => h.mode === 'RWX' && h.emitted < h.modulesReturned));
   }
   assert.equal(rounds.length, 2);
-  console.log('LINUX_CODE_PAGES_PASS default_policy rounds=2');
+  console.log('LINUX_CODE_PAGES_PASS default_policy rounds=2', arm);
 } catch (error) {
   const category = error?.code === 'ERR_ASSERTION' ? 'assertion' :
     error instanceof WebAssembly.RuntimeError ? 'wasm_trap' :
