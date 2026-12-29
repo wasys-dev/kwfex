@@ -113,6 +113,10 @@ static void test_abi_default_off_and_pre_store(void) {
         &cpu, asid, va + 3u, pfn, desc.mapping_gen, desc.content_gen,
         1u, KWFEX_MTRACK_ACCESS_SCALAR, &token) ==
         KWFEX_ABI10_GUARD_RETRY_ONCE);
+    assert(tracker->mtrack_last_write_begin_path_reason ==
+           KWFEX_MTRACK_BEGIN_PATH_RETRY_ARMED);
+    assert(tracker->mtrack_last_tracker_begin_reject_reason ==
+           KWFEX_MTRACK_TRACKER_REJECT_NONE);
     assert(token != 0ULL && last_pfn_start == pfn && last_pfn_end == pfn + 1u);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_WRITE_PENDING &&
@@ -205,6 +209,8 @@ static void test_abi_default_off_and_pre_store(void) {
     assert(kwfex_abi10_code_write_begin(
         &cpu, asid, va + 4u, pfn, desc.mapping_gen, desc.content_gen,
         1u, KWFEX_MTRACK_ACCESS_SCALAR, &token) == KWFEX_ABI10_GUARD_REJECT);
+    assert(tracker->mtrack_last_write_begin_path_reason ==
+           KWFEX_MTRACK_BEGIN_PATH_MAPPING_REVALIDATE);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
     assert(physical_invalidations >= 3u && memory_flushes > 0u);

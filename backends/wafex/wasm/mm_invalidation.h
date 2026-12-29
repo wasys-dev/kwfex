@@ -62,6 +62,38 @@ int kwfex_mm_targeted_invalidation_enabled(void);
 #define KWFEX_MTRACK_PAGE_CODE_GUARD  (1u << 0)
 #define KWFEX_MTRACK_PAGE_WRITE_PENDING (1u << 1)
 
+// Diagnostic-only MTrack begin reasons; these are not wire ABI values.
+enum kwfex_mtrack_begin_path_reason {
+    KWFEX_MTRACK_BEGIN_PATH_NONE = 0,
+    KWFEX_MTRACK_BEGIN_PATH_INVALID_INPUT = 1,
+    KWFEX_MTRACK_BEGIN_PATH_TOO_MANY_PAGES = 2,
+    KWFEX_MTRACK_BEGIN_PATH_MALFORMED_DESC = 3,
+    KWFEX_MTRACK_BEGIN_PATH_NO_GUARD = 4,
+    KWFEX_MTRACK_BEGIN_PATH_PENDING = 5,
+    KWFEX_MTRACK_BEGIN_PATH_ASID_OR_HOOK = 6,
+    KWFEX_MTRACK_BEGIN_PATH_PFN_MISMATCH = 7,
+    KWFEX_MTRACK_BEGIN_PATH_MAPPING_GEN_MISMATCH = 8,
+    KWFEX_MTRACK_BEGIN_PATH_CONTENT_GEN_MISMATCH = 9,
+    KWFEX_MTRACK_BEGIN_PATH_MAPPING_REVALIDATE = 10,
+    KWFEX_MTRACK_BEGIN_PATH_TRACKER_REJECTED = 11,
+    KWFEX_MTRACK_BEGIN_PATH_RETRY_ARMED = 12,
+    KWFEX_MTRACK_BEGIN_PATH_CROSS_PAGE_VALIDATE = 13,
+    KWFEX_MTRACK_BEGIN_PATH_CROSS_PAGE_MAPPING = 14,
+    KWFEX_MTRACK_BEGIN_PATH_CROSS_PAGE_REJECTED = 15,
+    KWFEX_MTRACK_BEGIN_PATH_CROSS_PAGE_TRANSIENT = 16
+};
+
+enum kwfex_mtrack_tracker_begin_reject_reason {
+    KWFEX_MTRACK_TRACKER_REJECT_NONE = 0,
+    KWFEX_MTRACK_TRACKER_REJECT_INPUT = 1,
+    KWFEX_MTRACK_TRACKER_REJECT_TARGET = 2,
+    KWFEX_MTRACK_TRACKER_REJECT_TOKEN = 3,
+    KWFEX_MTRACK_TRACKER_REJECT_ALIAS_COUNT = 4,
+    KWFEX_MTRACK_TRACKER_REJECT_ALIAS_STATE = 5,
+    KWFEX_MTRACK_TRACKER_REJECT_GENERATION = 6,
+    KWFEX_MTRACK_TRACKER_REJECT_INVALIDATE = 7
+};
+
 struct kwfex_mtrack_page_desc_v1 {
     uint64_t asid;
     uint64_t va_page;
@@ -446,6 +478,8 @@ struct kwfex_mm_tracker {
     uint64_t mtrack_transient_count;
     uint64_t mtrack_write_begin_no_guard;
     uint64_t mtrack_write_begin_asid_mismatch;
+    uint32_t mtrack_last_write_begin_path_reason;
+    uint32_t mtrack_last_tracker_begin_reject_reason;
     struct kwfex_mtrack_page_entry mtrack_pages[KWFEX_MTRACK_PAGE_CAP];
 
     struct kwfex_exec_pfn_entry exec_pfns[KWFEX_EXEC_PFN_CAP];

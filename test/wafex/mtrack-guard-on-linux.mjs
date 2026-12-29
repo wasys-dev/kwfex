@@ -139,7 +139,7 @@ async function runArm(guardOn) {
     await waitFor(() => /^\/ # /m.test(serial), 120000);
     const bootMs = +(performance.now() - start).toFixed(3);
     const ex = instance.exports;
-    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 21);
+    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 23);
     const watch = ex.kwfex_abi10_mtrack_watch_pc_v1;
     assert.equal(typeof watch, 'function');
     if (guardOn) {
@@ -149,7 +149,7 @@ async function runArm(guardOn) {
         'opt-in revalidation failed after startup enabled before first dispatch');
     }
     const ready = diag();
-    assert.equal(ready[0], 3, 'MTrack diagnostics schema mismatch');
+    assert.equal(ready[0], 4, 'MTrack diagnostics schema mismatch');
     assert.equal(ready[1], guardOn ? 1 : 0,
       `MTrack guard state did not match ${tag} arm after boot`);
     if (guardOn) assert.equal(ready[15], 0x0f,
@@ -199,7 +199,13 @@ async function runArm(guardOn) {
         `promotions=${afterScalarStore[3]} retries=${afterScalarStore[7]} ` +
         `revoked=${afterScalarStore[8]} guarded=${afterScalarStore[17]} ` +
         `begin_no_guard=${afterScalarStore[19]} ` +
-        `asid_mismatch=${afterScalarStore[20]}`);
+        `asid_mismatch=${afterScalarStore[20]} ` +
+        `pre_begin=${beforeScalarStore[4]} pre_commit=${beforeScalarStore[5]} ` +
+        `pre_rejects=${beforeScalarStore[6]} pre_retries=${beforeScalarStore[7]} ` +
+        `pre_revoked=${beforeScalarStore[8]} post_rejects=${afterScalarStore[6]} ` +
+        `post_transient=${afterScalarStore[18]} ` +
+        `begin_path=${afterScalarStore[21]} ` +
+        `tracker_reject_reason=${afterScalarStore[22]}`);
     }
     vm.write('s\n');
     await waitFor(() =>
@@ -250,11 +256,18 @@ async function runArm(guardOn) {
         guarded_pages:afterScalarStore[17],
         transient_transitions:afterScalarStore[18],
         begin_without_guard:afterScalarStore[19],
-        begin_asid_mismatch:afterScalarStore[20]},
+        begin_asid_mismatch:afterScalarStore[20],
+        last_begin_path_reason:afterScalarStore[21],
+        last_tracker_begin_reject_reason:afterScalarStore[22]},
       before_scalar_store:{guarded_pages:beforeScalarStore[17],
         transient_transitions:beforeScalarStore[18],
         begin_without_guard:beforeScalarStore[19],
-        begin_asid_mismatch:beforeScalarStore[20]},
+        begin_asid_mismatch:beforeScalarStore[20],
+        write_begin_calls:beforeScalarStore[4],
+        write_commit_calls:beforeScalarStore[5],
+        write_rejects:beforeScalarStore[6],
+        write_retries:beforeScalarStore[7],
+        grants_revoked:beforeScalarStore[8]},
       hot_loop:{mtrack_pages_promoted:hot[3], dispatch_entries:hot[16],
         compile_dispatch_entries:hot[10],
         compile_requests:hot[11], compile_outputs:hot[12],
