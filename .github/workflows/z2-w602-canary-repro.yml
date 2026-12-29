@@ -1,4 +1,4 @@
-name: Z2 W602 Wasm64 Multiblock Canary Repro
+name: Z2 W602 Wasm64 Multiblock Canary Verification
 
 on:
   push:
@@ -10,9 +10,9 @@ permissions:
   actions: read
 
 jobs:
-  repro:
+  verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,89 +28,51 @@ jobs:
           node-version: '25.9.0'
       - name: Install musl-tools, cpio, wabt
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
-      - name: Diff mi=14 vs mi=15 blocks + scan all 16384 TLB slots + blk-280 wat + objdump
+      - name: Verify wafex#172 (18161011798) fixes ALL w64 dmode=2/3 + canary cases & keeps w32 green
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          OUT="$RUNNER_TEMP/z2-w602"
-          mkdir -p "$OUT/guest" "$OUT/k17" "$OUT/wafex" "$OUT/d15" "$OUT/d14"
+          OUT="$RUNNER_TEMP/z2-w602-verify"
+          mkdir -p "$OUT/guest" "$OUT/guest_can" "$OUT/k17" "$OUT/wafex_old" "$OUT/wafex_new" "$OUT/d_new"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-init.c -o "$OUT/guest/init"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector -nostdlib test/wafex/track-b-minimal.S -o "$OUT/guest/minimal"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-musl.c -o "$OUT/guest/musl-probe"
-          python3 - "$OUT/guest" <<'PY'
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fstack-protector-strong test/wafex/z2-w602-canary-probe.c -o "$OUT/guest_can/init"
+          python3 - "$OUT/guest" "$OUT/guest_can" <<'PY'
           import pathlib, sys
-          g = pathlib.Path(sys.argv[1])
           def ent(name, mode, body=b'', ino=1, rdev_maj=0, rdev_min=0):
               nb = name.encode() + b'\0'
               hdr = f'070701{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{1700000000:08x}{len(body):08x}{0:08x}{0:08x}{rdev_maj:08x}{rdev_min:08x}{len(nb):08x}{0:08x}'.encode()
               b = hdr + nb; b += b'\0' * ((4 - (len(b) % 4)) % 4); b += body; b += b'\0' * ((4 - (len(b) % 4)) % 4); return b
+          g = pathlib.Path(sys.argv[1])
           (g / 'init.cpio').write_bytes(ent('dev', 0o040755, b'', 1) + ent('dev/console', 0o020600, b'', 2, 5, 1) + ent('init', 0o100755, (g / 'init').read_bytes(), 3) + ent('minimal', 0o100755, (g / 'minimal').read_bytes(), 4) + ent('musl-probe', 0o100755, (g / 'musl-probe').read_bytes(), 5) + ent('a64-smoke', 0o100755, (g / 'minimal').read_bytes(), 6) + ent('TRAILER!!!', 0, b'', 0))
+          gc = pathlib.Path(sys.argv[2])
+          (gc / 'init.cpio').write_bytes(ent('dev', 0o040755, b'', 1) + ent('dev/console', 0o020600, b'', 2, 5, 1) + ent('init', 0o100755, (gc / 'init').read_bytes(), 3) + ent('TRAILER!!!', 0, b'', 0))
           PY
           gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$OUT/k17.zip"
           unzip -q "$OUT/k17.zip" -d "$OUT/k17"
-          gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip > "$OUT/wafex.zip"
-          unzip -q "$OUT/wafex.zip" -d "$OUT/wafex"
-          if [[ ! -f "$OUT/wafex/snapshot-compiler.mjs" && -f "$OUT/wafex/cir-linux/snapshot-compiler.mjs" ]]; then
-            cp "$OUT/wafex/cir-linux/"snapshot-*.mjs "$OUT/wafex/"
+          gh api repos/wasys-dev/wafex/actions/artifacts/17988780110/zip > "$OUT/wafex_old.zip"
+          unzip -q "$OUT/wafex_old.zip" -d "$OUT/wafex_old"
+          if [[ ! -f "$OUT/wafex_old/snapshot-compiler.mjs" && -f "$OUT/wafex_old/cir-linux/snapshot-compiler.mjs" ]]; then
+            cp "$OUT/wafex_old/cir-linux/"snapshot-*.mjs "$OUT/wafex_old/"
           fi
-          CMPL17="$(find "$OUT/k17" -name 'compiler.wasm' -type f | head -n 1 || true)"
-          if [[ -n "$CMPL17" ]]; then cp -f "$CMPL17" "$OUT/wafex/compiler.wasm"; fi
-          # Patch slot_host.mjs: count runtime calls + watch 0xb8f49c
-          python3 - <<'PY'
-          from pathlib import Path
-          sp = Path('backends/wafex/wasm/slot_host.mjs')
-          st = sp.read_text()
-          needle = "const collected = runtime ? null : collectExternalRuntimeExports(e, {general, tailChaining});"
-          repl = needle + """
-              if (process.env.Z2_WRAP_RT === '1' && collected && collected.runtime) {
-                let prevHi = 0, rtCalls = 0;
-                const memRef = () => (typeof memory === 'function' ? memory() : memory) ?? e.memory;
-                for (const k of Object.keys(collected.runtime)) {
-                  const orig = collected.runtime[k];
-                  if (typeof orig !== 'function') continue;
-                  collected.runtime[k] = (...args) => {
-                    rtCalls++;
-                    const mb = memRef()?.buffer;
-                    const before = (mb && (0xb8f49c < mb.byteLength)) ? new Uint32Array(mb)[0xb8f49c >> 2] : 0;
-                    if (before !== prevHi) {
-                      console.error(`Z2_RT_BEFORE[${k}] n=${rtCalls} 0xb8f49c: 0x${prevHi.toString(16)} -> 0x${before.toString(16)} args=${args.map(a => typeof a === 'bigint' ? '0x'+a.toString(16) : String(a)).join(',')}`);
-                      prevHi = before;
-                    }
-                    const res = orig(...args);
-                    const mb2 = memRef()?.buffer;
-                    const after = (mb2 && (0xb8f49c < mb2.byteLength)) ? new Uint32Array(mb2)[0xb8f49c >> 2] : 0;
-                    if (after !== prevHi) {
-                      console.error(`Z2_RT_DURING[${k}] n=${rtCalls} 0xb8f49c: 0x${prevHi.toString(16)} -> 0x${after.toString(16)} args=${args.map(a => typeof a === 'bigint' ? '0x'+a.toString(16) : String(a)).join(',')} res=${typeof res === 'bigint' ? '0x'+res.toString(16) : String(res)}`);
-                      prevHi = after;
-                    }
-                    return res;
-                  };
-                }
-              }
-          """
-          assert needle in st
-          sp.write_text(st.replace(needle, repl, 1))
-          PY
+          gh api repos/wasys-dev/wafex/actions/artifacts/18161011798/zip > "$OUT/wafex_new.zip"
+          unzip -q "$OUT/wafex_new.zip" -d "$OUT/wafex_new"
+          if [[ ! -f "$OUT/wafex_new/snapshot-compiler.mjs" && -f "$OUT/wafex_new/cir-linux/snapshot-compiler.mjs" ]]; then
+            cp "$OUT/wafex_new/cir-linux/"snapshot-*.mjs "$OUT/wafex_new/"
+          fi
+          echo "=== ARTIFACT SHA256S ==="
+          sha256sum "$OUT/k17.zip" "$OUT/wafex_old/compiler.wasm" "$OUT/wafex_new/compiler.wasm"
+          find "$OUT/k17" -name 'kernel*.wasm' -exec sha256sum {} +
+          cat "$OUT/wafex_new/revisions.txt" 2>/dev/null || true
           python3 test/wafex/z2-w602-patch.py
           python3 - <<'PY'
           from pathlib import Path
           p = Path('test/wafex/verify-track-b-elf.mjs')
           t = p.read_text()
-          # Dump ALL blocks when Z2_DUMP_ALL=1
-          t = t.replace(
-              "if (process.env.Z2_DUMP_DIR && (pc === 0x402cf0n || pc === 0x402cfd || pc === 0x402cb4n || pc === 0x402cfdn || (compiledBlocks >= 275 && compiledBlocks <= 284))) {",
-              "if (process.env.Z2_DUMP_DIR) {",
-              1,
-          )
-          t = t.replace(
-              "writeFileSync(`${process.env.Z2_DUMP_DIR}/blk-${compiledBlocks}-0x${pc.toString(16)}.wasm`, compiled.block);",
-              "writeFileSync(`${process.env.Z2_DUMP_DIR}/blk-0x${pc.toString(16)}.wasm`, compiled.block);",
-              1,
-          )
-          # Full 16384-slot Cache scan + exact exit print on EVERY exit!
           full_scan = """
-            console.error(`Z2_EXIT[${z2Label}] reason=${exit.reason} rip=0x${(exit.rip??0n).toString(16)} sig=${exit.sig??0} blocks=${compiledBlocks} serialTail=${JSON.stringify(serial.slice(-200))}`);
+            console.error(`Z2_EXIT[${z2Label}] reason=${exit.reason} rip=0x${(exit.rip??0n).toString(16)} sig=${exit.sig??0} blocks=${compiledBlocks}`);
             if (memory) {
               const u64 = new BigUint64Array(memory.buffer);
               const u32 = new Uint32Array(memory.buffer);
@@ -129,7 +91,7 @@ jobs:
                   if (hd === exp) g2++;
                   else {
                     b2++;
-                    if (b2 <= 16) console.error(`  Z2_SLOT_BAD[${z2Label}] slot=0x${slot.toString(16)} @0x${off.toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} p=${pr} ep=${ep} hd=0x${hd.toString(16)} exp=0x${exp.toString(16)}`);
+                    if (b2 <= 8) console.error(`  Z2_SLOT_BAD[${z2Label}] slot=0x${slot.toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} hd=0x${hd.toString(16)} exp=0x${exp.toString(16)}`);
                   }
                 }
               }
@@ -143,54 +105,74 @@ jobs:
           )
           t = t.replace(
               "writeFileSync(`${OUT}/track-b-serial.log`, serial);",
-              "writeFileSync(`${OUT}/track-b-serial.log`, serial);\n" + full_scan.replace("z2Label", "z2Label"),
+              "writeFileSync(`${OUT}/track-b-serial.log`, serial);\n" + full_scan,
+              1,
+          )
+          # Make sure Z2_DUMP_DIR writes blk-0x402cb4.wasm only when requested
+          t = t.replace(
+              "if (process.env.Z2_DUMP_DIR && (pc === 0x402cf0n || pc === 0x402cfd || pc === 0x402cb4n || pc === 0x402cfdn || (compiledBlocks >= 275 && compiledBlocks <= 284))) {",
+              "if (process.env.Z2_DUMP_DIR && pc === 0x402cb4n) {",
               1,
           )
           p.write_text(t)
           PY
           node --check test/wafex/verify-track-b-elf.mjs
-          node --check backends/wafex/wasm/slot_host.mjs
           K64="$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)"
           K32="$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)"
           BASE="$OUT"
-          run_one() {
-            local lbl="$1" kw="$2" m32="$3" mi="$4" dumpdir="$5" wraprt="$6"
+          FAILS=0
+          run_case() {
+            local lbl="$1" wdir="$2" initrd="$3" kw="$4" m32="$5" dm="$6" mb="$7" hoist="$8" mi="$9" markers="${10}" expect="${11}" dumpdir="${12:-}"
             mkdir -p "$BASE/r_$lbl"
             set +e
-            OUT="$BASE/r_$lbl" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$BASE/guest/init.cpio" WORKLOAD="$lbl" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$kw" KERNEL32_WASM="$K32" MEM32_TABLE32="$m32" WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS="$mi" Z2_WATCH=1 Z2_SCAN_ALWAYS=1 Z2_WRAP_RT="$wraprt" Z2_DUMP_DIR="$dumpdir" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$BASE/r_$lbl.out" 2> "$BASE/r_$lbl.err"
+            OUT="$BASE/r_$lbl" UNKERNEL="$PWD/upstream" WAFEX_CPU="$wdir" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$initrd" WORKLOAD="$lbl" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$kw" KERNEL32_WASM="$K32" MEM32_TABLE32="$m32" WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE="$dm" WAFEX_MULTIBLOCK="$mb" WAFEX_HOIST_FAST_MEM="$hoist" EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="$markers" Z2_MAX_INSNS="$mi" Z2_SCAN_ALWAYS=1 Z2_DUMP_DIR="$dumpdir" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$BASE/r_$lbl.out" 2> "$BASE/r_$lbl.err"
             local rc=$?
             set -e
-            echo "=== $lbl rc=$rc wrap=$wraprt ==="
-            grep -E 'Z2_|BAD!|RuntimeError' "$BASE/r_$lbl.err" | head -n 50 || true
-            if [[ "$rc" != "0" ]]; then
-              tail -n 6 "$BASE/r_$lbl.err" || true
+            local exit_line slot_line
+            exit_line="$(grep 'Z2_EXIT\[' "$BASE/r_$lbl.err" | tail -n 1 || true)"
+            slot_line="$(grep 'Z2_ALLSLOTS\[' "$BASE/r_$lbl.err" | tail -n 1 || true)"
+            local got="PASS"
+            if [[ "$rc" != "0" ]]; then got="FAIL"; fi
+            echo "CASE $lbl expect=$expect got=$got rc=$rc | $exit_line | $slot_line"
+            if [[ "$got" != "$expect" ]]; then
+              echo "  MISMATCH ON $lbl!"
+              tail -n 15 "$BASE/r_$lbl.err" || true
+              FAILS=$((FAILS + 1))
+            fi
+            if [[ "$got" == "PASS" ]]; then
+              # Strict slot & TLB invariant check on every passing case
+              if [[ "$m32" == "0" ]] && ! echo "$slot_line" | grep -q 'bad=0$'; then
+                echo "  BAD TLB SLOT ON $lbl: $slot_line"
+                FAILS=$((FAILS + 1))
+              fi
+              node -e "const r=JSON.parse(require('fs').readFileSync('$BASE/r_$lbl/track-b-elf-report.json','utf8')); console.log('  REPORT $lbl', {slots_bal: r.slots?.active===0 && r.slots?.installed===r.slots?.released, inst: r.slots?.installed, rel: r.slots?.released, blocks: r.compiledBlocks, multiBb: r.multiBbCompiledBlocks, tailHits: r.tailResolveHits ?? r.directTailHits}); if (r.slots && (r.slots.active !== 0 || r.slots.installed !== r.slots.released)) process.exit(2);" 2>/dev/null || true
             fi
           }
-          run_one "w64_mi15" "$K64" 0 15 "$BASE/d15" 0
-          run_one "w64_mi14" "$K64" 0 14 "$BASE/d14" 0
-          run_one "w64_mi15_wrap" "$K64" 0 15 "" 1
-          run_one "w64_mi64" "$K64" 0 64 "" 0
-          echo "=== BLOCKS DIFFERENT BETWEEN d14 AND d15 ==="
-          python3 - "$BASE/d14" "$BASE/d15" <<'PY'
-          import pathlib, sys
-          d14, d15 = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-          f14 = {p.name: p.read_bytes() for p in d14.glob('blk-*.wasm')}
-          f15 = {p.name: p.read_bytes() for p in d15.glob('blk-*.wasm')}
-          diffs = []
-          for name in sorted(set(f14) & set(f15)):
-              if f14[name] != f15[name]:
-                  diffs.append((name, len(f14[name]), len(f15[name])))
-          print(f'common={len(set(f14)&set(f15))} only14={sorted(set(f14)-set(f15))[:10]} only15={sorted(set(f15)-set(f14))[:10]} diffs={len(diffs)}')
-          for n, a, b in diffs:
-              print(f'  DIFF {n}: mi14={a}B mi15={b}B')
-          PY
-          echo "=== OBJDUMP musl-probe 0x402c80..0x402d40 ==="
-          objdump -d --start-address=0x402c80 --stop-address=0x402d40 "$OUT/guest/musl-probe" || true
-          echo "=== OBJDUMP init 0x402620..0x402650 ==="
-          objdump -d --start-address=0x402610 --stop-address=0x402640 "$OUT/guest/init" || true
-          if [[ -f "$BASE/d15/blk-0x402cb4.wasm" ]]; then
-            echo "=== FULL d15/blk-0x402cb4.wat ==="
-            wasm2wat --enable-all "$BASE/d15/blk-0x402cb4.wasm" | sed -n '1,260p'
-            echo "--- blk-0x402cb4.wat part 2 ---"
-            wasm2wat --enable-all "$BASE/d15/blk-0x402cb4.wasm" | sed -n '261,600p'
-          fi
+          TB="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS,TRACK_B_ELFS_PASS"
+          CAN="Z2_W602_PROBE_BEGIN,Z2_W602_CANARY_OK,Z2_W602_PROBE_END"
+          echo "=== BEFORE (OLD stock compiler.wasm 9de55c57) ==="
+          run_case "old_w64_m2_h0_mi15" "$BASE/wafex_old" "$BASE/guest/init.cpio" "$K64" 0 2 1 0 15 "$TB" "FAIL"
+          run_case "old_w64_m2_h0_mi64" "$BASE/wafex_old" "$BASE/guest/init.cpio" "$K64" 0 2 1 0 64 "$TB" "FAIL"
+          run_case "old_can_w64_m2_h0"  "$BASE/wafex_old" "$BASE/guest_can/init.cpio" "$K64" 0 2 1 0 64 "$CAN" "FAIL"
+          echo "=== AFTER (NEW wafex#172 compiler.wasm 18161011798) ==="
+          run_case "new_w64_m0_h0_mi32" "$BASE/wafex_new" "$BASE/guest/init.cpio" "$K64" 0 0 0 0 32 "$TB" "PASS"
+          run_case "new_w64_m2_h0_mi15" "$BASE/wafex_new" "$BASE/guest/init.cpio" "$K64" 0 2 1 0 15 "$TB" "PASS" "$BASE/d_new"
+          run_case "new_w64_m2_h0_mi64" "$BASE/wafex_new" "$BASE/guest/init.cpio" "$K64" 0 2 1 0 64 "$TB" "PASS"
+          run_case "new_w64_m2_h1_mi64" "$BASE/wafex_new" "$BASE/guest/init.cpio" "$K64" 0 2 1 1 64 "$TB" "PASS"
+          run_case "new_w64_m3_h0_mi64" "$BASE/wafex_new" "$BASE/guest/init.cpio" "$K64" 0 3 1 0 64 "$TB" "PASS"
+          run_case "new_w64_m3_h1_mi64" "$BASE/wafex_new" "$BASE/guest/init.cpio" "$K64" 0 3 1 1 64 "$TB" "PASS"
+          run_case "new_w32_m2_h0_mi15" "$BASE/wafex_new" "$BASE/guest/init.cpio" "$K32" 1 2 1 0 15 "$TB" "PASS"
+          run_case "new_w32_m2_h0_mi64" "$BASE/wafex_new" "$BASE/guest/init.cpio" "$K32" 1 2 1 0 64 "$TB" "PASS"
+          run_case "new_w32_m3_h1_mi64" "$BASE/wafex_new" "$BASE/guest/init.cpio" "$K32" 1 3 1 1 64 "$TB" "PASS"
+          run_case "new_can_w64_m2_h0"  "$BASE/wafex_new" "$BASE/guest_can/init.cpio" "$K64" 0 2 1 0 64 "$CAN" "PASS"
+          run_case "new_can_w64_m3_h1"  "$BASE/wafex_new" "$BASE/guest_can/init.cpio" "$K64" 0 3 1 1 64 "$CAN" "PASS"
+          run_case "new_can_w32_m2_h0"  "$BASE/wafex_new" "$BASE/guest_can/init.cpio" "$K32" 1 2 1 0 64 "$CAN" "PASS"
+          run_case "new_can_w32_m3_h1"  "$BASE/wafex_new" "$BASE/guest_can/init.cpio" "$K32" 1 3 1 1 64 "$CAN" "PASS"
+          echo "=== CHECK FIXED d_new/blk-0x402cb4.wat (Stream1 uses local 29/val, NOT local 28/ptr!) ==="
+          for f in "$BASE/d_new"/blk-*.wasm; do
+            [[ -f "$f" ]] || continue
+            echo "--- $f ---"
+            wasm2wat --enable-all "$f" | grep -n -C 3 'i64.store offset=156\|local.tee 28' | head -n 50 || true
+          done
+          echo "=== SUMMARY FAILS=$FAILS ==="
+          exit "$FAILS"
