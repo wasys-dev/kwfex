@@ -165,15 +165,28 @@ __attribute__((noreturn)) void _start(void) {
     static const char atomic_verified[] = "MTRACK_GUEST_STAGE atomic_verified\n";
     output(atomic_verified, sizeof(atomic_verified) - 1u);
 
+    static const char pipe_start[] = "MTRACK_GUEST_STAGE pipe_start\n";
+    output(pipe_start, sizeof(pipe_start) - 1u);
     isize pipefd[2] = {-1, -1};
-    if (linux_call3(22, (isize)pipefd, 0, 0) != 0 ||
-        linux_call3(1, pipefd[1], (isize)"D", 1) != 1 ||
-        linux_call3(0, pipefd[0], (isize)(hot_bytes + 1), 1) != 1 ||
-        hot() != 'D')
+    if (linux_call3(22, (isize)pipefd, 0, 0) != 0)
+        FAIL("MTRACK_GUEST_FAIL pipe_create\n", 35);
+    static const char pipe_created[] = "MTRACK_GUEST_STAGE pipe_created\n";
+    output(pipe_created, sizeof(pipe_created) - 1u);
+    if (linux_call3(1, pipefd[1], (isize)"D", 1) != 1)
+        FAIL("MTRACK_GUEST_FAIL pipe_write\n", 36);
+    static const char pipe_written[] = "MTRACK_GUEST_STAGE pipe_written\n";
+    output(pipe_written, sizeof(pipe_written) - 1u);
+    if (linux_call3(0, pipefd[0], (isize)(hot_bytes + 1), 1) != 1)
+        FAIL("MTRACK_GUEST_FAIL pipe_read\n", 37);
+    static const char pipe_read[] = "MTRACK_GUEST_STAGE pipe_read\n";
+    output(pipe_read, sizeof(pipe_read) - 1u);
+    if (hot() != 'D')
         FAIL("MTRACK_GUEST_FAIL read_uaccess\n", 15);
     (void)linux_call3(3, pipefd[0], 0, 0);
     (void)linux_call3(3, pipefd[1], 0, 0);
 
+    static const char process_vm_start[] = "MTRACK_GUEST_STAGE process_vm_start\n";
+    output(process_vm_start, sizeof(process_vm_start) - 1u);
     const u8 process_value = 'E';
     struct guest_iovec local = {(void *)&process_value, 1u};
     struct guest_iovec remote = {(void *)(usize)(hot_bytes + 1), 1u};
@@ -181,7 +194,11 @@ __attribute__((noreturn)) void _start(void) {
     if (linux_call6(311, pid, (isize)&local, 1, (isize)&remote, 1, 0) != 1 ||
         hot() != 'E')
         FAIL("MTRACK_GUEST_FAIL process_vm_writev\n", 16);
+    static const char process_vm_done[] = "MTRACK_GUEST_STAGE process_vm_done\n";
+    output(process_vm_done, sizeof(process_vm_done) - 1u);
 
+    static const char fork_start[] = "MTRACK_GUEST_STAGE fork_start\n";
+    output(fork_start, sizeof(fork_start) - 1u);
     const isize child = linux_call3(57, 0, 0, 0);
     if (child < 0) FAIL("MTRACK_GUEST_FAIL fork\n", 17);
     if (child == 0) {
@@ -193,6 +210,8 @@ __attribute__((noreturn)) void _start(void) {
     if (linux_call6(61, child, (isize)&child_status, 0, 0, 0, 0) != child ||
         child_status != 0 || hot() != 'E')
         FAIL("MTRACK_GUEST_FAIL fork_cow\n", 19);
+    static const char fork_done[] = "MTRACK_GUEST_STAGE fork_done\n";
+    output(fork_done, sizeof(fork_done) - 1u);
 
     const isize remapped = linux_call6(25, (isize)base, 12288, 12288,
                                        1, 0, 0);
