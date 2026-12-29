@@ -521,3 +521,81 @@ test('resident policy excludes PC globals and unapproved or stateful frame impor
   assert.equal(host.entryPcStats().residentPolicy.hits,0);
   host.assertShutdown(); host.dispose();
 });
+
+// Frame retention has a separate explicit ceiling, but shares the module
+// binary budget. Fill past the legacy cap, without evicting earlier entries.
+test('expanded frame retention is fixed, bounded and local to one host', () => {
+  assert.throws(()=>setup({frameInstanceLimit:12288}), /frame reuse without resident policy/);
+  for (const n of [8191,16385,1.5,NaN])
+    assert.throws(()=>setup({framePc:true,reuseInstances:true,frameInstanceLimit:n}), /frame instance limit/);
+  const {host,seen,install,free}=setup({framePc:true,reuseInstances:true,frameInstanceLimit:8193});
+  const pc=0x400100n, raw=moduleBytes({bound:false,delta:5});
+  const variant=i=>frameTag(Uint8Array.from([...raw,0,4,1,120,i&255,(i>>>8)&255]),pc);
+  for(let i=0;i<8194;++i) {
+    assert.equal(install(variant(i)),0);
+    free(0);
+  }
+  const before=host.entryPcStats().frameRetention;
+  assert.deepEqual([before.limit,before.retained,before.peak,before.created,before.rejected.limit],
+    [8193,8193,8193,8194,1]);
+  assert.equal(before.binaryBytes,8193*(raw.length+6));
+  assert.equal(before.peakBinaryBytes,before.binaryBytes);
+  assert.ok(before.peakModuleBytes<=before.moduleByteLimit);
+  assert.equal(install(variant(0)),0); free(0);
+  assert.equal(install(variant(8192)),0); free(0);
+  assert.equal(install(variant(8193)),0); free(0);
+  assert.equal(seen.length,8195);
+  assert.equal(host.entryPcStats().frameRetention.reused,2);
+  host.assertShutdown();
+  const closed=host.entryPcStats().frameRetention;
+  assert.deepEqual([closed.retained,closed.binaryBytes,closed.peak,closed.peakBinaryBytes],
+    [0,0,8193,before.peakBinaryBytes]);
+  host.dispose();
+});
+
+test('expanded frames reject state, unfixed imports and exhausted module budgets', () => {
+  const pc=0x400100n, raw=moduleBytes({bound:false});
+  const fixed=setup({framePc:true,reuseInstances:true,frameInstanceLimit:12288,
+    runtime:{UnapprovedHelper:()=>0n}});
+  const stateful=Uint8Array.from([...raw.slice(0,19),...section(6,[1,0x7f,1,0x41,0,0x0b]),...raw.slice(19)]);
+  for (const bytes of [stateful,moduleBytes({bound:false,badImport:true})]) {
+    assert.equal(fixed.install(frameTag(bytes,pc)),0); fixed.free(0);
+    assert.equal(fixed.install(frameTag(bytes,pc)),0); fixed.free(0);
+  }
+  assert.deepEqual([fixed.host.entryPcStats().frameRetention.rejected.stateful,
+    fixed.host.entryPcStats().frameRetention.rejected.imports,
+    fixed.host.entryPcStats().frameRetention.retained,fixed.seen.length],[1,1,0,4]);
+  fixed.host.assertShutdown(); fixed.host.dispose();
+  const tiny=setup({framePc:true,reuseInstances:true,frameInstanceLimit:16384,entryPcModuleMaxBytes:1});
+  assert.equal(tiny.install(frameTag(raw,pc)),0); tiny.free(0);
+  assert.equal(tiny.host.entryPcStats().frameRetention.rejected.moduleBytes,1);
+  assert.equal(tiny.host.entryPcStats().frameRetention.retained,0);
+  tiny.host.assertShutdown(); tiny.host.dispose();
+});
+
+test('expanded frame retention is separate from plain leases and resident policy', () => {
+  assert.throws(()=>setup({framePc:true,reuseInstances:true,frameInstanceLimit:12288,
+    residentInstanceMaxEntries:8192}), /without resident policy/);
+  for (const limit of [8192,12288,16384]) {
+    const {host,table,install,free}=setup({framePc:true,reuseInstances:true,
+      plainExactModules:true,plainStateless:true,frameInstanceLimit:limit});
+    const pc=0x400100n, raw=moduleBytes({bound:false,delta:1});
+    const frame=frameTag(raw,pc);
+    assert.equal(install(frame,0),0);
+    const frameRun=table.get(0);
+    assert.equal(install(frame,1),0);
+    assert.equal(table.get(1),frameRun);
+    free(0); free(1);
+    assert.equal(install(raw,0),0);
+    const plainRun=table.get(0);
+    assert.equal(install(raw,1),0);
+    assert.notEqual(table.get(1),plainRun);
+    free(0); free(1);
+    assert.equal(install(raw,0),0);
+    assert.equal(table.get(0),plainRun); free(0);
+    const stats=host.entryPcStats();
+    assert.deepEqual([stats.frameRetention.limit,stats.frameRetention.retained,
+      stats.frameRetention.reused,stats.plainExact.reused,stats.plainExact.busyFallbacks],[limit,1,1,1,1]);
+    host.assertShutdown(); host.dispose();
+  }
+});
