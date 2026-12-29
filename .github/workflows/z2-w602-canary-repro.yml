@@ -75,6 +75,13 @@ jobs:
           K32="$(find "$BASE/k17" -name 'kernel32.wasm' | head -n 1)"
           PY_B=$'TRACK_B_GUEST_OUTPUT_BEGIN\n'
           PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
+          cat > "$BASE/sum.py" <<'PY'
+          import json, sys
+          c = json.load(open(sys.argv[1]))
+          t = c["timing"]
+          s = c["sizes"]
+          print(f"JS wall={c['wallMs']}ms compile={t['compileMs']}ms mod={t['blockModSyncMs']}ms blocks={c['compiledBlocks']} bytes={s['totalBytes']} localDecl={s.get('localDeclBytes', 0)}")
+          PY
           run_one() {
             local lbl="$1" kw="$2" m32="$3"
             local od="$BASE/r_$lbl"
@@ -88,7 +95,7 @@ jobs:
               EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 \
               timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log"
             echo "=== $lbl ==="
-            python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(f"JS wall={c[\"wallMs\"]}ms compile={c[\"timing\"][\"compileMs\"]}ms mod={c[\"timing\"][\"blockModSyncMs\"]}ms blocks={c[\"compiledBlocks\"]} bytes={c[\"sizes\"][\"totalBytes\"]} localDecl={c[\"sizes\"].get(\"localDeclBytes\",0)}")' "$od/z2-census.json"
+            python3 "$BASE/sum.py" "$od/z2-census.json"
             grep "Z2_SUBPROF" "$od/stderr.log" || echo "NO Z2_SUBPROF LINE"
           }
           run_one "w64_subprof" "$K64" 0
