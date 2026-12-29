@@ -154,6 +154,20 @@ static uint64_t exit_reason_stats[10];
 static uint64_t flush_diag_stats[32];
 static uint64_t signal_redirect_diag[5];
 static uint64_t flush_nr_diag[51];
+// Single-vCPU attribution trial only. The ring is observational: never infer
+// permission, page identity, or safe reuse from a prior syscall or event.
+static struct {
+    uint64_t produced;
+    uint64_t samples[64][9];
+} retire_trace;
+static uint64_t retire_events;
+static uint64_t retire_coarse;
+static uint64_t retire_evicted;
+static uint64_t retire_as;
+__attribute__((export_name("kwfex_abi10_retire_trace")))
+uintptr_t kwfex_abi10_retire_trace(void) {
+    return (uintptr_t)&retire_trace;
+}
 static uint64_t mode0_poll_calls;
 static uint64_t mode0_poll_overflows;
 static uint64_t mode0_poll_max_batch;
@@ -1038,7 +1052,12 @@ static int mode0_poll_invalidation_slow(
             dest->phys_pfn = source->phys_pfn;
             dest->kind = source->kind;
             dest->_pad = 0;
-            if (source->kind < 9u) ++mode0_poll_by_kind[source->kind];
+            if (source->kind < 9u) {
+                ++mode0_poll_by_kind[source->kind];
+                retire_events |= 1ULL << source->kind;
+            }
+            if (source->kind == KWFEX_INV_KERNEL_WRITE && source->phys_pfn == 0u)
+                retire_events |= 1ULL << 16;
         }
         total += count;
         if (batch_overflowed) overflowed = 1;
@@ -1750,6 +1769,9 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
     struct abi10_call call = { .cpu = cpu, .state = state, .tracker = tracker,
                                .force_one_instruction = regs->interrupt_shadow != 0 };
 
+    const uint64_t prev_nr = tracker->syscall_pending && tracker->diag_sc_valid
+        ? tracker->diag_sc_nr : 0xffffffffULL;
+    retire_events = 0;
     // Consume a deferred shootdown before reading any user page table. The
     // wrapped ABI call reaches ARM64's TLB and ExternalMM's invalidation path.
     // Untagged cpu->flush_all MUST stay conservative (KWFEX_INV_FLUSH_ALL).
@@ -1945,6 +1967,24 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
             WafexFlushExternalMemoryCache(state->frame);
         else
             WafexFlushExternalMemoryTlb();
+    }
+    if (mode0_enabled) {
+        const uint64_t total = wafex_cache.stats.flush_all_evictions;
+        if (total != retire_evicted) {
+            uint64_t *r = retire_trace.samples[retire_trace.produced++ & 63u];
+            r[0] = backend_stats[0];
+            r[1] = prev_nr;
+            r[2] = retire_events;
+            r[3] = tracker->coarse_code_gen != retire_coarse;
+            r[4] = tracker->active_as_id != retire_as;
+            r[5] = total - retire_evicted;
+            r[6] = wafex_cache.stats.installs;
+            r[7] = mode0_poll_overflows;
+            r[8] = (uint64_t)stop;
+        }
+        retire_evicted = total;
+        retire_coarse = tracker->coarse_code_gen;
+        retire_as = tracker->active_as_id;
     }
     uint32_t event = dispatch_result(cpu, &run, stop, &call);
     // SnapshotDispatch calls hooks->release_all() on WafexUnsupported, which

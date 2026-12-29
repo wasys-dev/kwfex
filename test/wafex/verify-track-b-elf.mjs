@@ -869,6 +869,16 @@ const report = {
   exitReasons,
   flushDiag,
   writePolicy: policySet ? writePolicy : 0,
+  retireTrace: kernelRef.exports.kwfex_abi10_retire_trace ? (() => {
+    const rows = new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_retire_trace()), 1 + 64*9);
+    const count = Number(rows[0]);
+    const recent = [];
+    for (let i=Math.max(0,count-64);i<count;i++) {
+      const start=1+9*(i%64);
+      recent.push(Array.from(rows.subarray(start,start+9), Number));
+    }
+    return {count,recent};
+  })() : null,
   wildcardNr: kernelRef.exports.kwfex_abi10_flush_nr_diag
     ? Array.from(new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_flush_nr_diag()), 51).slice(17, 34), Number)
     : null,
