@@ -190,3 +190,97 @@ test('immutable globals never follow a different PC; module state is not shared'
   free(0); free(1);
   host.assertShutdown(); host.dispose();
 });
+
+// The plain fallback is a separate namespace. A Module may be shared, but
+// each installation always gets its own Instance, including stateful modules.
+test('plain exact modules are opt-in and never share instances', () => {
+  assert.throws(()=>setup({entryPcModules:false,plainExactModules:true}), /dedicated entry PC host/);
+  assert.throws(()=>setup({plainExactModules:'yes'}), /dedicated entry PC host/);
+  const plain=Uint8Array.from([
+    0,97,115,109,1,0,0,0,
+    ...section(1,[1,0x60,0,1,0x7e]),
+    ...section(3,[1,0]),
+    ...section(6,[1,0x7e,1,0x42,0,0x0b]),
+    ...section(7,[1,...str('run'),0,0]),
+    ...section(10,[1,11,0,0x23,0,0x42,1,0x7c,0x24,0,0x23,0,0x0b]),
+  ]);
+  const off=setup();
+  assert.equal(off.install(plain),0); off.free(0);
+  assert.equal(off.install(plain),0); off.free(0);
+  assert.notEqual(off.seen[0],off.seen[1]);
+  assert.equal(off.host.entryPcStats().plainExact,null);
+  off.host.assertShutdown(); off.host.dispose();
+
+  const {host,table,seen,install,free}=setup({framePc:true,reuseInstances:true,plainExactModules:true});
+  assert.equal(install(plain,0),0);
+  assert.equal(install(plain,1),0);
+  assert.equal(seen[0],seen[1]); // Module only
+  assert.notEqual(table.get(0),table.get(1));
+  assert.equal(table.get(0)(),1n);
+  assert.equal(table.get(0)(),2n);
+  assert.equal(table.get(1)(),1n);
+  assert.deepEqual([host.entryPcStats().plainExact.hits,host.entryPcStats().plainExact.installedHits],[1,1]);
+  free(0); free(1); host.assertShutdown();
+  assert.deepEqual([host.entryPcStats().plainExact.entries,host.entryPcStats().plainExact.held],[0,0]);
+  host.dispose();
+});
+
+// Construct a real collision in the full word-FNV hash. The two changed
+// words are arbitrary data in a valid custom section, not executable code.
+function plainCollision() {
+  const raw=moduleBytes({bound:false,delta:1});
+  const a=Uint8Array.from([...raw.subarray(0,8),0,98,1,120,...new Array(96).fill(0),...raw.subarray(8)]);
+  const b=a.slice(), av=new DataView(a.buffer), bv=new DataView(b.buffer);
+  const prime=0x01000193;
+  let h=Math.imul(0x811c9dc5 ^ a.length,prime);
+  for (let i=0;i<16;i+=4) h=Math.imul(h ^ av.getUint32(i,true),prime);
+  const first=av.getUint32(16,true), second=av.getUint32(20,true), changed=first ^ 1;
+  bv.setUint32(16,changed,true);
+  bv.setUint32(20,Math.imul(h ^ first,prime) ^ Math.imul(h ^ changed,prime) ^ second,true);
+  return [a,b];
+}
+test('plain hash collisions and binding namespaces require full equality', () => {
+  const {host,seen,install,free}=setup({framePc:true,plainExactModules:true});
+  const [a,b]=plainCollision(), pc=0x400100n;
+  assert.notDeepEqual(a,b);
+  for (const bytes of [a,b,a]) { assert.equal(install(bytes),0); free(0); }
+  assert.notEqual(seen[0],seen[1]);
+  assert.equal(seen[0],seen[2]);
+  // Identical normalized bytes must not cross from plain into frame/PC.
+  assert.equal(install(frameTag(a,pc)),0); free(0);
+  assert.notEqual(seen[0],seen[3]);
+  assert.equal(install(frameTag(a,pc+1n)),0); free(0);
+  assert.equal(seen[3],seen[4]);
+  assert.equal(install(bind(a,pc)),-1); // missing required PC import
+  assert.equal(install(frameTag(a,0n)),-1);
+  assert.equal(install(moduleBytes()),-1); // unbound import cannot be cached
+  assert.deepEqual([host.entryPcStats().plainExact.hits,host.entryPcStats().plainExact.misses,
+    host.entryPcStats().plainExact.entries],[1,3,2]);
+  host.assertShutdown(); host.dispose();
+});
+
+test('plain entries obey shared limits and failed publication cannot admit', () => {
+  const raw=moduleBytes({bound:false}), pc=0x400100n;
+  const capped=setup({framePc:true,plainExactModules:true,entryPcModuleMaxEntries:1});
+  assert.equal(capped.install(frameTag(raw,pc)),0); capped.free(0);
+  assert.equal(capped.install(raw),0); capped.free(0);
+  assert.equal(capped.install(frameTag(raw,pc+1n)),0); capped.free(0);
+  assert.deepEqual([capped.host.entryPcStats().entries,capped.host.entryPcStats().plainExact.entries,
+    capped.host.entryPcStats().plainExact.admissionRejects,capped.host.entryPcStats().hits],[1,0,1,1]);
+  capped.host.assertShutdown(); capped.host.dispose();
+
+  const rawTable=new WebAssembly.Table({element:'anyfunc',initial:2});
+  let fail=true;
+  const table={length:rawTable.length,get:i=>rawTable.get(i),set:(i,v)=>{
+    if (fail && v!==null) { fail=false; throw Error('publication failed'); }
+    rawTable.set(i,v);
+  }};
+  const {host,install,free}=setup({plainExactModules:true,table});
+  assert.equal(install(raw),-1);
+  assert.equal(host.entryPcStats().plainExact.entries,0);
+  assert.equal(rawTable.get(0),null);
+  assert.equal(install(raw),0); free(0);
+  assert.equal(install(raw),0); free(0);
+  assert.equal(host.entryPcStats().plainExact.installedHits,1);
+  host.assertShutdown(); host.dispose();
+});
