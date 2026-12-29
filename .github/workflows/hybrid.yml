@@ -113,6 +113,7 @@ jobs:
           pathlib.Path(sys.argv[2]).write_bytes(blob)
           print(f'Z2_W598_INITRD bytes={len(blob)}')
           PY
+          RESULT_DIR="$OUT"
           for mask in 0 1 2 4 7; do
             RDIR="$Z2_DIR/m${mask}"
             mkdir -p "$RDIR"
@@ -123,8 +124,8 @@ jobs:
               INITRD="$Z2_DIR/init.cpio" \
               WORKLOAD="z2-w598-probe-m${mask}" \
               CMDLINE="console=hvc0 rdinit=/init" \
-              KERNEL_WASM="$OUT/kernel.wasm" \
-              KERNEL32_WASM="$OUT/kernel32.wasm" \
+              KERNEL_WASM="$RESULT_DIR/kernel.wasm" \
+              KERNEL32_WASM="$RESULT_DIR/kernel32.wasm" \
               WAFEX_MODE0_CACHE=1 \
               WAFEX_DISPATCH_MODE=3 \
               WAFEX_MULTIBLOCK=1 \
