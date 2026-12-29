@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+name: Host runtime
+on:
+  pull_request:
+    paths: ['backends/wafex/wasm/*.mjs', 'test/wafex/runtime/**', '.github/workflows/host-runtime.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wafex
+          ref: 73a543a81fd76d20a3bf793a4cf81da4fc7c4c26
+          path: wafex-owner
+          sparse-checkout: runtime
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: |
+          export WAFEX_RUNTIME_DIR="$PWD/wafex-owner/runtime"
+          node --test test/wafex/runtime/*.test.mjs
+          node test/wafex/test_slot_host_freelist_100k_stress.mjs
