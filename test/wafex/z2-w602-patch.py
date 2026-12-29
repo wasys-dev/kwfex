@@ -1,41 +1,7 @@
 #!/usr/bin/env python3
-"""Record last statePtr & dump live CpuStateFrame + PageCache entry on Wasm trap."""
+"""On trap, scan memory.buffer for WasmMemoryPageCache entries & CpuStateFrame + check blk-282."""
 from pathlib import Path
 
-# 1. Record lastStatePtr in slot_host.mjs when runtime.memoryLoad/Store is called (NO table replacement!)
-sp = Path('backends/wafex/wasm/slot_host.mjs')
-st = sp.read_text()
-old_fn = "export function createSlotHost({"
-assert old_fn in st
-st = st.replace(
-    old_fn,
-    "globalThis.__z2LastState = 0n;\n" + old_fn,
-    1,
-)
-# Also capture inside createSlotHost runtime wrapping before instantiateMemoryBlock
-old_inst = "const inst = "
-if "const buildInst =" in st:
-    pass
-for pat in (
-    "instantiateMemoryBlock(compiled, memory, runtime, instOpts)",
-):
-    if pat in st:
-        wrap = (
-            "instantiateMemoryBlock(compiled, memory, (() => {\n"
-            "      const wr = {...runtime};\n"
-            "      for (const k of ['memoryLoad','memoryStore','WafexMemoryLoad','WafexMemoryStore']) {\n"
-            "        if (typeof wr[k] === 'function') {\n"
-            "          const orig = wr[k];\n"
-            "          wr[k] = (...args) => { globalThis.__z2LastState = BigInt(args[1] ?? args[0] ?? 0); globalThis.__z2LastArgs = [k, ...args.map(String)]; return orig(...args); };\n"
-            "        }\n"
-            "      }\n"
-            "      return wr;\n"
-            "    })(), instOpts)"
-        )
-        st = st.replace(pat, wrap, 1)
-sp.write_text(st)
-
-# 2. Patch verify-track-b-elf.mjs
 p = Path('test/wafex/verify-track-b-elf.mjs')
 t = p.read_text()
 old_imp = "take_consumed_bytes: () => compiler.getLastDecodedBytes?.() ?? 0,\n"
@@ -62,46 +28,104 @@ t = t.replace(
     "const configuredMaxInstructions = process.env.Z2_MAX_INSNS ? Number(process.env.Z2_MAX_INSNS) : (multiblockEnabled ? 64 : 32);",
     1,
 )
-# Record runtime memoryLoad/Store statePtr via kw_x64 / globalThis.__z2LastState & dump frame on trap!
-dump_code = """
+dump = """
 if (exit.reason !== 'halt') {
-  try {
-    const dv = new DataView(memory.buffer);
-    console.error('=== Z2_TRAP_DUMP ===');
-    console.error('memBytes=', memory.buffer.byteLength, 'lastArgs=', JSON.stringify(globalThis.__z2LastArgs || null));
-    console.error('trapStack=', exit?.error?.stack || exit.reason);
-    const sp = Number(globalThis.__z2LastState || 0n);
-    // Also dump kernel export kwfex_abi10_last_frame if present, else scan runtime args
-    const exps = Object.keys(kernelRef.exports).filter(k => k.includes('frame') || k.includes('tlb') || k.includes('cache') || k.includes('page'));
-    console.error('kernelExps=', exps.join(','));
-    if (sp > 0 && sp + 4200 < memory.buffer.byteLength) {
-      const g = (o) => '0x' + dv.getBigUint64(sp + o, true).toString(16);
-      const r11 = dv.getBigUint64(sp + 120, true);
-      const pc = dv.getBigUint64(sp + 3256, true);
-      const tag = dv.getBigUint64(sp + 3264, true);
-      console.error('statePtr=0x' + sp.toString(16), 'rip=' + g(24), 'rax=' + g(32), 'rbx=' + g(56), 'rsp=' + g(64), 'r11=' + g(120), 'pageCache=' + g(3256), 'seqTag=' + g(3264));
-      if (pc > 0n && Number(pc) + 128 + 16384 * 32 <= memory.buffer.byteLength) {
-        const va = r11 + 1n;
-        const idx = Number(((va >> 12n) ^ (va >> 26n)) & 16383n);
-        const ep = Number(pc) + 128 + idx * 32;
-        const eg = dv.getBigUint64(ep, true);
-        const eh = dv.getBigUint64(ep + 8, true);
-        const eperm = dv.getUint32(ep + 16, true);
-        const eep = dv.getUint32(ep + 20, true);
-        const edelta = dv.getBigUint64(ep + 24, true);
-        console.error('TLB[r11+1]: va=0x' + va.toString(16), 'idx=' + idx, 'GuestPage=0x' + eg.toString(16), 'HostPage=0x' + eh.toString(16), 'Perms=0x' + eperm.toString(16), 'Epoch=0x' + eep.toString(16), 'HostDelta=0x' + edelta.toString(16), 'HostDelta+va=0x' + ((edelta + va) & 0xffffffffffffffffn).toString(16));
+  const buf = memory.buffer;
+  const u64 = new BigUint64Array(buf);
+  const u32 = new Uint32Array(buf);
+  const len = u64.length;
+  console.error('=== Z2_MEM_SCAN memBytes=' + buf.byteLength + ' ===');
+  let bad = 0, good = 0, shown = 0;
+  // Scan for WasmMemoryPageCacheEntry { GuestPage, HostPage, Perms, Epoch, HostDelta }
+  // where GuestPage is page-aligned in [0x400000, 0x410000] and Perms in [1..7] and Epoch > 0 and Epoch < 0x100000
+  for (let i = 0; i + 4 < len; i += 4) {
+    const gp = u64[i];
+    if (gp >= 0x400000n && gp <= 0x410000n && (gp & 0xfffn) === 0n) {
+      const hp = u64[i + 1];
+      const perms = u32[i * 2 + 4];
+      const epoch = u32[i * 2 + 5];
+      const hd = u64[i + 3];
+      if (perms >= 1 && perms <= 7 && epoch >= 1 && epoch < 0x100000 && hp >= 0x10000n && hp < BigInt(buf.byteLength) && (hp & 0xfffn) === 0n) {
+        const expect = (hp - gp) & 0xffffffffffffffffn;
+        if (hd === expect) {
+          good++;
+          if (shown < 12) {
+            console.error(`  [GOOD] @0x${(i*8).toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} perms=${perms} ep=${epoch} hd=0x${hd.toString(16)}`);
+            shown++;
+          }
+        } else {
+          bad++;
+          if (bad <= 16) {
+            console.error(`  [BAD!] @0x${(i*8).toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} perms=${perms} ep=${epoch} hd=0x${hd.toString(16)} expect=0x${expect.toString(16)}`);
+          }
+        }
       }
     }
-  } catch (e) { console.error('DUMP_ERR', e); }
+  }
+  console.error(`Z2_SCAN_SUMMARY good=${good} bad=${bad}`);
+  // Also scan for CpuStateFrame with rip in [0x402cf0, 0x402d10]
+  let fshown = 0;
+  for (let i = 0; i + 410 < len; i++) {
+    const rip = u64[i];
+    if (rip >= 0x402cf0n && rip <= 0x402d10n) {
+      const pc = u64[i + (3256 - 24) / 8];
+      const tag = u64[i + (3264 - 24) / 8];
+      if (pc > 0x10000n && pc < BigInt(buf.byteLength) && (tag & 0xffffffffn) === 1n) {
+        const r11 = u64[i + (120 - 24) / 8];
+        console.error(`  [FRAME] @0x${((i-3)*8).toString(16)} rip=0x${rip.toString(16)} r11=0x${r11.toString(16)} pc=0x${pc.toString(16)} tag=0x${tag.toString(16)}`);
+        fshown++;
+        if (fshown >= 8) break;
+      }
+    }
+  }
+  // Also scan for ANY entry in [0x400000..0x410000] where hd + gp >= buf.byteLength!
+  let oob = 0;
+  for (let i = 0; i + 4 < len; i += 4) {
+    const gp = u64[i];
+    if (gp >= 0x400000n && gp <= 0x800000n && (gp & 0xfffn) === 0n) {
+      const perms = u32[i * 2 + 4];
+      const epoch = u32[i * 2 + 5];
+      if (perms >= 1 && perms <= 7 && epoch >= 1 && epoch < 0x100000) {
+        const hp = u64[i + 1];
+        const hd = u64[i + 3];
+        const sum = (hd + gp) & 0xffffffffffffffffn;
+        if (sum >= BigInt(buf.byteLength)) {
+          oob++;
+          if (oob <= 10) console.error(`  [OOB!] @0x${(i*8).toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} perms=${perms} ep=${epoch} hd=0x${hd.toString(16)} sum=0x${sum.toString(16)}`);
+        }
+      }
+    }
+  }
+  console.error(`Z2_OOB_SUMMARY oob=${oob}`);
+  // Also dump ALL entries with gp === 0x405000n or 0x406000n or 0x407000n
+  let sshown = 0;
+  for (let i = 0; i + 4 < len; i++) {
+    const gp = u64[i];
+    if ((gp === 0x405000n || gp === 0x406000n || gp === 0x407000n || gp === 0x402000n)) {
+      const hp = u64[i + 1];
+      const perms = u32[i * 2 + 4];
+      const epoch = u32[i * 2 + 5];
+      const hd = u64[i + 3];
+      if (perms >= 1 && perms <= 7 && epoch >= 1 && epoch < 0x100000 && hp < BigInt(buf.byteLength) && hp >= 0x10000n) {
+        if (sshown < 12) {
+          console.error(`  [ENTRY] @0x${(i*8).toString(16)} gp=0x${gp.toString(16)} hp=0x${hp.toString(16)} p=${perms} e=${epoch} hd=0x${hd.toString(16)}`);
+          sshown++;
+        }
+      }
+    }
+  }
 }
 """
-# Also save runtime.WafexMemoryLoad arg!
-old_ho = "const runtime ="
-if old_ho in t:
-    pass
 for ln in t.splitlines():
     if 'kernel did not halt cleanly' in ln:
-        t = t.replace(ln, dump_code + "\n" + ln, 1)
+        t = t.replace(ln, dump + "\n" + ln, 1)
         break
+# Also check Z2_DUMP_W32_282
+hook = (
+    "      if (process.env.Z2_DUMP_DIR && pc === 0x402cf0n) {\n"
+    "        writeFileSync(`${process.env.Z2_DUMP_DIR}/blk-0x402cf0.wasm`, compiled.block);\n"
+    "      }\n"
+)
+t = t.replace("      ++compiledBlocks;\n", hook + "      ++compiledBlocks;\n", 1)
 p.write_text(t)
 print("Patched OK")

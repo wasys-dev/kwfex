@@ -26,15 +26,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
-      - name: Install musl-tools and cpio
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio
-      - name: Dump live TLB entry & PageCache on w64_mi15 OOB trap
+      - name: Install musl-tools, cpio, wabt
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio wabt
+      - name: Scan PageCache entries & CpuStateFrame on w64_mi15 trap
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/z2-w602"
-          mkdir -p "$OUT/guest" "$OUT/k17" "$OUT/wafex" "$OUT/r64"
+          mkdir -p "$OUT/guest" "$OUT/k17" "$OUT/wafex" "$OUT/r64" "$OUT/r32" "$OUT/d64" "$OUT/d32"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-init.c -o "$OUT/guest/init"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector -nostdlib test/wafex/track-b-minimal.S -o "$OUT/guest/minimal"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-musl.c -o "$OUT/guest/musl-probe"
@@ -56,18 +56,23 @@ jobs:
           fi
           CMPL17="$(find "$OUT/k17" -name 'compiler.wasm' -type f | head -n 1 || true)"
           if [[ -n "$CMPL17" ]]; then cp -f "$CMPL17" "$OUT/wafex/compiler.wasm"; fi
-          echo "=== CHECK runtime/snapshot-block.mjs keys ==="
-          grep -n -E 'WafexMemoryLoad|memoryLoad|export function' "$OUT/wafex/snapshot-block.mjs" | head -n 30 || true
-          echo "=== CHECK kwfex backends/ ==="
-          find backends -maxdepth 3 -type f | sort | head -n 40
-          echo "=== CHECK kwfex PageCache/HostDelta/3256 ==="
-          grep -rn -E 'page_cache|PageCache|host_delta|HostDelta|3256|DispatcherLoopTopEnterEC|EntryEpoch' backends/ 2>/dev/null | head -n 40 || true
           python3 test/wafex/z2-w602-patch.py
           K64="$(find "$OUT/k17" -name 'kernel.wasm' | head -n 1)"
           K32="$(find "$OUT/k17" -name 'kernel32.wasm' | head -n 1)"
           BASE="$OUT"
           set +e
-          OUT="$BASE/r64" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$BASE/guest/init.cpio" WORKLOAD="w64_mi15" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$K64" KERNEL32_WASM="$K32" MEM32_TABLE32=0 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS=15 timeout 90 node test/wafex/verify-track-b-elf.mjs > "$BASE/r64.out" 2> "$BASE/r64.err"
+          OUT="$BASE/r64" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$BASE/guest/init.cpio" WORKLOAD="w64_mi15" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$K64" KERNEL32_WASM="$K32" MEM32_TABLE32=0 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS=15 Z2_DUMP_DIR="$BASE/d64" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$BASE/r64.out" 2> "$BASE/r64.err"
           echo "W64_RC=$?"
           set -e
-          grep -A 30 'Z2_TRAP_DUMP' "$BASE/r64.err" || tail -n 35 "$BASE/r64.err"
+          grep -A 50 'Z2_MEM_SCAN' "$BASE/r64.err" || tail -n 50 "$BASE/r64.err"
+          # Also check: what about test w64_mi15 with WafexMemoryLoad/Store ONLY (no inline TLB)?
+          set +e
+          OUT="$BASE/r32" UNKERNEL="$PWD/upstream" WAFEX_CPU="$BASE/wafex" SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" INITRD="$BASE/guest/init.cpio" WORKLOAD="w32_mi15" CMDLINE="console=hvc0 rdinit=/init" KERNEL_WASM="$K32" KERNEL32_WASM="$K32" MEM32_TABLE32=1 WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=2 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=0 EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 REQUIRED_MARKERS="TRACK_B_INIT_BEGIN,TRACK_B_MINIMAL_WRITE,TRACK_B_MUSL_PASS" Z2_MAX_INSNS=15 Z2_DUMP_DIR="$BASE/d32" timeout 90 node test/wafex/verify-track-b-elf.mjs > "$BASE/r32.out" 2> "$BASE/r32.err"
+          echo "W32_RC=$?"
+          set -e
+          if [[ -f "$BASE/d64/blk-0x402cf0.wasm" && -f "$BASE/d32/blk-0x402cf0.wasm" ]]; then
+            echo "=== DIFF 0x402cf0 w64 vs w32 (TLB/load section) ==="
+            wasm2wat --enable-all "$BASE/d64/blk-0x402cf0.wasm" | sed -n '190,265p'
+            echo "--- w32 ---"
+            wasm2wat --enable-all "$BASE/d32/blk-0x402cf0.wasm" | sed -n '190,265p'
+          fi
