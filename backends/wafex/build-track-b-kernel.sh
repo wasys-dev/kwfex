@@ -591,7 +591,8 @@ check_mtrack_symbols() {
   echo "MTRACK_V1_${stage}_SYMBOLS_PASS count=3"
 }
 check_mtrack_symbols "$kernel64" LINKED
-"$wasm_opt" "$kernel64" --enable-memory64 -g --strip-dwarf \
+"$wasm_opt" "$kernel64" --enable-simd --enable-memory64 --enable-threads \
+  --enable-bulk-memory --enable-reference-types -g --strip-dwarf \
   --memory64-lowering --table64-lowering -O2 -o "$kernel32.tmp"
 check_mtrack_symbols "$kernel32.tmp" LOWERED
 mv "$kernel32.tmp" "$kernel32"

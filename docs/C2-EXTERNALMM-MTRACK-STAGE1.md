@@ -194,14 +194,15 @@ explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. Typed
 non-NULL function-pointer bindings replace the old null-frame link anchor.
 The first fdfe5489 joint link exposed a table-index-width mismatch in
 Binaryen's input validation (`call_indirect` used an i64 index against a
-table32 type). Binaryen 133's pinned lowering test enables memory64 when
-running either memory64 or table64 lowering. The joint build now enables
-memory64 explicitly before those passes, then validates strong symbols in
-the linked Wasm64 kernel and the lowered 32-bit kernel image. The CPU adapter
-contract remains exactly twelve `kw_x64_*` entries, and Linux hook capability
-bits remain behind the build's verified-hook macro. The three bridge symbols
-are also explicit `--export-if-defined` linker roots, preventing section GC
-from dropping the definitions required by Wafex's weak call sites.
+table32 type). Binaryen 133's pinned lowering test enables memory64, reference
+types, bulk memory, threads, and SIMD for either memory64 or table64 lowering.
+The joint build now uses that feature set before those passes and validates
+strong symbols in the linked Wasm64 kernel and the lowered 32-bit kernel
+image. The CPU adapter contract remains exactly twelve `kw_x64_*` entries,
+and Linux hook capability bits remain behind the build's verified-hook macro.
+The three bridge symbols are also explicit `--export-if-defined` linker roots,
+preventing section GC from dropping the definitions required by Wafex's weak
+call sites.
 
 ## Verification
 

@@ -48,7 +48,10 @@ tar -xzf "$TOOLCHAIN/binaryen.tar.gz" -C "$TOOLCHAIN"
 ln -sfn binaryen-version_133 "$TOOLCHAIN/binaryen"
 "$TOOLCHAIN/binaryen/bin/wasm-opt" --version
 "$TOOLCHAIN/binaryen/bin/wasm-opt" --help > "$TOOLCHAIN/wasm-opt-help.txt" 2>&1
-grep -Fq -- '--enable-memory64' "$TOOLCHAIN/wasm-opt-help.txt" || {
-  echo "pinned Binaryen wasm-opt lacks --enable-memory64" >&2; exit 1;
-}
-echo "BINARYEN_MEMORY64_FEATURE_FLAG_PASS"
+for feature in --enable-memory64 --enable-reference-types --enable-bulk-memory \
+  --enable-threads --enable-simd; do
+  grep -Fq -- "$feature" "$TOOLCHAIN/wasm-opt-help.txt" || {
+    echo "pinned Binaryen wasm-opt lacks $feature" >&2; exit 1;
+  }
+done
+echo "BINARYEN_WASM64_FEATURE_FLAGS_PASS"
