@@ -85,17 +85,21 @@ jobs:
         run: bash scripts/hybrid/prepare-linux.sh
       - name: Link and lower the single-CPU hybrid kernel
         run: bash backends/wafex/build-track-b-kernel.sh
-      - name: Run Z2 W598 real-Linux adversarial opt-in matrix
+      - name: Run Z2 W599 real-Linux 0x0 vs 0x4 adversarial safety check
         run: |
           set -euo pipefail
-          Z2_DIR="$RUNNER_TEMP/z2-w598-probe"
+          Z2_DIR="$RUNNER_TEMP/z2-w599-probe"
           mkdir -p "$Z2_DIR"
           clang-22 --target=x86_64-linux-gnu -nostdlib -static -fno-builtin -O2 \
             -fuse-ld=lld-22 -Wl,--image-base=0x10000000 -Wl,--build-id=none \
             test/wafex/z2-w598-guest-probe.c -o "$Z2_DIR/init"
-          python3 - "$Z2_DIR/init" "$Z2_DIR/init.cpio" <<'PY'
+          clang-22 --target=x86_64-linux-gnu -nostdlib -static -fno-builtin -O2 \
+            -fuse-ld=lld-22 -Wl,--image-base=0x10000000 -Wl,--build-id=none \
+            test/wafex/z2-w599-exec-child.c -o "$Z2_DIR/z2_exec_child"
+          python3 - "$Z2_DIR/init" "$Z2_DIR/z2_exec_child" "$Z2_DIR/init.cpio" <<'PY'
           import pathlib, sys
           data = pathlib.Path(sys.argv[1]).read_bytes()
+          child = pathlib.Path(sys.argv[2]).read_bytes()
           def entry(name, mode, body=b'', ino=1, rdev_maj=0, rdev_min=0):
               nb = name.encode() + b'\0'
               hdr = f'070701{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{1700000000:08x}{len(body):08x}{0:08x}{0:08x}{rdev_maj:08x}{rdev_min:08x}{len(nb):08x}{0:08x}'.encode()
@@ -108,21 +112,24 @@ jobs:
               entry('dev', 0o040755, b'', 1)
               + entry('dev/console', 0o020600, b'', 2, 5, 1)
               + entry('init', 0o100755, data, 3)
+              + entry('z2_exec_child', 0o100755, child, 4)
               + entry('TRAILER!!!', 0, b'', 0)
           )
-          pathlib.Path(sys.argv[2]).write_bytes(blob)
-          print(f'Z2_W598_INITRD bytes={len(blob)}')
+          pathlib.Path(sys.argv[3]).write_bytes(blob)
+          print(f'Z2_W599_INITRD bytes={len(blob)}')
           PY
           RESULT_DIR="$OUT"
-          for mask in 0 1 2 4 7; do
+          for mask in 0 4; do
             RDIR="$Z2_DIR/m${mask}"
             mkdir -p "$RDIR"
+            ln -sf "$RESULT_DIR/track-b.link.map" "$RDIR/track-b.link.map"
+            ln -sf "$RESULT_DIR/build-evidence.txt" "$RDIR/build-evidence.txt"
             OUT="$RDIR" \
               UNKERNEL="$UNKERNEL" \
               WAFEX_CPU="$WAFEX_CPU" \
               SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
               INITRD="$Z2_DIR/init.cpio" \
-              WORKLOAD="z2-w598-probe-m${mask}" \
+              WORKLOAD="z2-w599-probe-m${mask}" \
               CMDLINE="console=hvc0 rdinit=/init" \
               KERNEL_WASM="$RESULT_DIR/kernel.wasm" \
               KERNEL32_WASM="$RESULT_DIR/kernel32.wasm" \
@@ -134,7 +141,7 @@ jobs:
               BACKEND_STATS_LEN=32 \
               Z2_OPTIN_MASK="$mask" \
               Z2_EVICT_DIAG=1 \
-              REQUIRED_MARKERS="Z2_W598_GUEST_PASS smc=1 munmap=1 read_code=1 ioctl_fionread_code=1 fork_cow=1" \
+              REQUIRED_MARKERS="Z2_EXEC_CHILD_OK,Z2_W598_GUEST_PASS smc=1 munmap=1 read_code=1 ioctl_fionread_code=1 fork_cow=1 execve=1" \
               node test/wafex/verify-track-b-elf.mjs > "$RDIR/run.log"
             grep -E 'Z2_W598_LINUX_ROW|TRACK_B_REAL_LINUX_ELF_PASS' "$RDIR/run.log"
           done

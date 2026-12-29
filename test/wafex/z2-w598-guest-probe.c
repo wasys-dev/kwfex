@@ -152,9 +152,29 @@ void _start(void) {
         if (fn() != 0x22u) fail("cow_parent_clobbered");
     }
 
+    /* 7. fork() + execve("/z2_exec_child") + wait4 */
+    {
+        i64 pid = sys1(57, 0);
+        if (pid < 0) fail("fork_exec");
+        if (pid == 0) {
+            static char arg0[] = "/z2_exec_child";
+            static char *argv[2] = { arg0, 0 };
+            static char *envp[1] = { 0 };
+            (void)sys3(59, (i64)arg0, (i64)argv, (i64)envp);
+            (void)sys1(231, 9);
+            __builtin_unreachable();
+        }
+        i64 st = 0;
+        for (;;) {
+            i64 w = sys4(61, pid, (i64)&st, 0, 0);
+            if (w >= 0 || -w != 4) break;
+        }
+        if ((st & 0xffff) != 0) fail("exec_child_status");
+    }
+
     (void)sys1(3, pfd[0]);
     (void)sys1(3, pfd[1]);
-    put("Z2_W598_GUEST_PASS smc=1 munmap=1 read_code=1 ioctl_fionread_code=1 fork_cow=1\n");
+    put("Z2_W598_GUEST_PASS smc=1 munmap=1 read_code=1 ioctl_fionread_code=1 fork_cow=1 execve=1\n");
     (void)sys4(169, 0xfee1deadL, 672274793L, 0x4321fedcL, 0L);
     (void)sys1(231, 0);
     __builtin_unreachable();
