@@ -529,7 +529,6 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     }
     const {end, base} = binding;
     if (base === undefined) {
-      ++entryPcPlain;
       ++entryPcCompiles;
       const compiled = new WebAssembly.Module(bytes);
       validateCompiledImports(compiled);
@@ -684,10 +683,13 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
       if (entryPc) ++entryPcInstances;
       const run = instance.exports.run;
       if (typeof run !== 'function') throw Error('compiled block has no run export');
-      // Admit only after the typed binding linked and the run export exists.
-      if (entryPc) admitEntryModule(entryPc);
       table.set(key, run);
       published = true;
+      // A malformed binding or failed table publication is not an installation.
+      if (entryPc) {
+        if (entryPc.base === undefined) ++entryPcPlain;
+        else admitEntryModule(entryPc);
+      }
       if (contiguous) {
         fastOcc[idx] = 1;
         ++fastLiveCount;

@@ -201,12 +201,17 @@ static void test_conservative(void) {
     invoke(58, 0, 0, 0, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
     assert(tracker.pgd_multithreaded);
     invoke(16, 0, 0xdead1234u, BASE, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
-    // Exercise sticky unsafe through the real checked blocking-write entry.
+    // A bounded exec overlap protects the pending physical pages only.
     reset(3u);
     exec_page(ALIAS + PAGE, PFN1);
     kwfex_mm_mark_syscall_x86(&tracker, 56, 0x100, 0, 0, 0, 0, RIP, RSP);
     assert(tracker.pgd_multithreaded);
     kwfex_mm_mark_syscall_x86_checked(&tracker, 0, 3, BASE + PAGE - 4u, 8u,
+                                     0, 0, RIP, RSP, resolve, NULL);
+    assert(tracker.pending_entry_saw_exec && !tracker.pgd_has_unsafe_pending_write);
+    assert(tracker.mt_pending_write_pfn_count == 2);
+    // A range wrapping the address space cannot be tracked and must stay unsafe.
+    kwfex_mm_mark_syscall_x86_checked(&tracker, 0, 3, UINT64_MAX - 2u, 8u,
                                      0, 0, RIP, RSP, resolve, NULL);
     assert(tracker.pgd_has_unsafe_pending_write);
     invoke(16, 0, 0xdead1234u, BASE, 0, 0, 0, KWFEX_INV_KERNEL_WRITE);
