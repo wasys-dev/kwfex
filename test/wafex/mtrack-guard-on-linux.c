@@ -240,12 +240,43 @@ __attribute__((noreturn)) void _start(void) {
     base = (volatile u8 *)(usize)remapped_again;
     hot_bytes = base + 0x122u;
     hot = (guest_fn)(usize)hot_bytes;
+    static const char remap_store1_start[] =
+        "MTRACK_GUEST_STAGE remap_store1_start\n";
+    output(remap_store1_start, sizeof(remap_store1_start) - 1u);
     put_return_code(base + 0x122u, 88u);
+    static const char remap_store1_done[] =
+        "MTRACK_GUEST_STAGE remap_store1_done\n";
+    output(remap_store1_done, sizeof(remap_store1_done) - 1u);
+    static const char remap_store2_start[] =
+        "MTRACK_GUEST_STAGE remap_store2_start\n";
+    output(remap_store2_start, sizeof(remap_store2_start) - 1u);
     put_return_code(base + 4112, 9u);
+    static const char remap_store2_done[] =
+        "MTRACK_GUEST_STAGE remap_store2_done\n";
+    output(remap_store2_done, sizeof(remap_store2_done) - 1u);
+    static const char remap_boundary_start[] =
+        "MTRACK_GUEST_STAGE remap_boundary_start\n";
+    output(remap_boundary_start, sizeof(remap_boundary_start) - 1u);
     base[4095] = 0x12u;
     base[4096] = 0x34u;
-    if (hot() != 88 ||
-        ((guest_fn)(usize)(base + 4112))() != 9)
+    static const char remap_boundary_done[] =
+        "MTRACK_GUEST_STAGE remap_boundary_done\n";
+    output(remap_boundary_done, sizeof(remap_boundary_done) - 1u);
+    static const char remap_exec1_start[] =
+        "MTRACK_GUEST_STAGE remap_exec1_start\n";
+    output(remap_exec1_start, sizeof(remap_exec1_start) - 1u);
+    const int remap_result1 = hot();
+    static const char remap_exec1_done[] =
+        "MTRACK_GUEST_STAGE remap_exec1_done\n";
+    output(remap_exec1_done, sizeof(remap_exec1_done) - 1u);
+    static const char remap_exec2_start[] =
+        "MTRACK_GUEST_STAGE remap_exec2_start\n";
+    output(remap_exec2_start, sizeof(remap_exec2_start) - 1u);
+    const int remap_result2 = ((guest_fn)(usize)(base + 4112))();
+    static const char remap_exec2_done[] =
+        "MTRACK_GUEST_STAGE remap_exec2_done\n";
+    output(remap_exec2_done, sizeof(remap_exec2_done) - 1u);
+    if (remap_result1 != 88 || remap_result2 != 9)
         FAIL("MTRACK_GUEST_FAIL remap_code\n", 24);
 
     static const char shared_alias_start[] = "MTRACK_GUEST_STAGE shared_alias_start\n";
