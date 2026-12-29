@@ -63,12 +63,19 @@ jobs:
           (cd "$guest/initrd-py" && find . -print0 | LC_ALL=C sort -z \
             | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs-py312.cpio")
 
-          for spec in "W540:18178006533" "W541:18179446579" "W542:18178724657" "W543:18182917341"; do
-            IFS=: read -r W ID <<< "$spec"
+          for spec in "W540:18178006533:18175923841" "W541:18179446579:18178198370" "W542:18178724657:18180670363" "W543:18182917341:18181064132"; do
+            IFS=: read -r W ID CIR_ID <<< "$spec"
             gh api "repos/wasys-dev/kwfex/actions/artifacts/${ID}/zip" > "$RUNNER_TEMP/arts/${W}.zip"
             mkdir -p "$RUNNER_TEMP/arts/${W}"
             unzip -q "$RUNNER_TEMP/arts/${W}.zip" -d "$RUNNER_TEMP/arts/${W}"
             rm -f "$RUNNER_TEMP/arts/${W}.zip"
+            if [[ -f "$RUNNER_TEMP/arts/${W}/wafex-ci-external/cir-linux/snapshot-compiler.mjs" ]]; then
+              cp -f "$RUNNER_TEMP/arts/${W}/wafex-ci-external/cir-linux/snapshot-compiler.mjs" "$RUNNER_TEMP/arts/${W}/wafex-ci-external/snapshot-compiler.mjs"
+            else
+              gh api "repos/wasys-dev/wafex/actions/artifacts/${CIR_ID}/zip" > "$RUNNER_TEMP/arts/${W}_cir.zip"
+              unzip -q -j "$RUNNER_TEMP/arts/${W}_cir.zip" "cir-linux/snapshot-compiler.mjs" -d "$RUNNER_TEMP/arts/${W}/wafex-ci-external"
+              rm -f "$RUNNER_TEMP/arts/${W}_cir.zip"
+            fi
           done
           ls -la "$RUNNER_TEMP/arts/W540" "$RUNNER_TEMP/arts/W540/result" "$RUNNER_TEMP/arts/W540/wafex-ci-external"
           unset GH_TOKEN
