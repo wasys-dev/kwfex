@@ -170,7 +170,7 @@ jobs:
             -mno-red-zone -nostdlib -Wall -Wextra -Werror -c \
             test/wafex/mtrack-guard-on-linux.c \
             -o "$OUT/mtrack-guard-on-linux.o"
-          ld.lld-22 -static -no-pie -Ttext-segment=0x10000000 \
+          ld.lld-22 -static -no-pie --image-base=0x10000000 \
             -z noexecstack -e _start \
             "$OUT/mtrack-guard-on-linux.o" -o "$OUT/mtrack-guard-on-linux"
           file "$OUT/mtrack-guard-on-linux"
