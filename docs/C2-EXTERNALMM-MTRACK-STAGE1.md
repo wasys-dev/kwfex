@@ -192,28 +192,30 @@ The ABI10 internal enum uses `KWFEX_ABI10_GUARD_*`. The public bridge includes
 the pinned C1 header and translates to `WafexExternalMMGuardResultV1` with an
 explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. Typed
 non-NULL function-pointer bindings replace the old null-frame link anchor.
-The fdfe5489 joint link initially exposed a table-index-width mismatch in
-Binaryen validation (`call_indirect` i64 index against a table32 type). The
-pin's LLD driver selects its 64-bit target with `-m wasm64`; the final hybrid
-wrapper now passes `-mwasm64` to request the matching Wasm64 table type before
-lowering. The Binaryen 133 invocation enables memory64,
-reference types, bulk memory, threads, and SIMD as in its pinned lowering
-test. Actions validates strong symbols in the linked Wasm64 kernel and the
-lowered 32-bit image. The CPU adapter contract remains exactly twelve
-`kw_x64_*` entries, and Linux hook capability bits remain behind the build's
-verified-hook macro. The three bridge symbols are explicit
-`--export-if-defined` linker roots, preventing section GC from dropping the
-definitions required by Wafex's weak call sites.
+The fdfe5489 joint link exposed a table-index-width mismatch. The pinned LLD
+driver selects its 64-bit target with `-m wasm64`; the final hybrid wrapper
+passes `-mwasm64`. The Binaryen 133 invocation enables memory64, reference
+types, bulk memory, threads, and SIMD as in its pinned lowering test.
+`--export-if-defined` keeps all three bridge callbacks alive through link-time
+section GC. In CI `52468023214` (job `162312664068`), the final linked kernel
+reported `MTRACK_V1_LINKED_SYMBOLS_PASS count=3` and
+`MTRACK_V1_LINK_MAP_PASS count=3`; `wasm-dis` reported
+`(table $0 i64 74717 74717 funcref)`. Binaryen then rejected i32 indirect-call
+operands against that i64 table in Wafex cache functions. This is a remaining
+C1 snapshot versus KWFEX table-index ABI mismatch; the lowered image and Linux
+guest were not produced. Keep runtime MTrack default OFF until the pinned
+object/toolchain table ABI is aligned. The CPU adapter contract remains exactly
+twelve `kw_x64_*` entries, and Linux hook capability bits remain behind the
+build's verified-hook macro.
 
 ## Verification
 
-Turn 19's pinned joint runs `52461745864` and `52464149208` pass the exact
-fdfe5489 header compile, all four CI-hosted suites, and Linux patch
-application. Both emit `MTRACK_V1_LINKED_SYMBOLS_PASS count=3`. Lowering still
-fails on `call_indirect` i64 indices against a table32 declaration, so the
-Linux guest job is skipped and guard-on integration is not accepted. The
-current CI change moves the bridge link-map checks before lowering and logs
-the linked table declaration for the next ABI diagnosis.
+Turn 19's pinned joint runs `52461745864`, `52464149208`, and `52468023214`
+pass the fdfe5489 header compile, all four CI-hosted suites, and Linux patch
+application. The last run also passes strong linked-symbol and link-map checks
+for all three `_v1` callbacks, then fails Binaryen validation on the mixed
+table-index ABI described above. Its Linux guest job is skipped; guard-on
+integration is not accepted.
 
 `test-externalmm-mtrack.c` checks stable `rwxp` guard arming, stable re-entry
 generations, two VAs aliasing one PFN, unchanged bytes at the pre-store
