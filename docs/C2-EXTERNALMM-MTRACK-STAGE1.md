@@ -112,15 +112,16 @@ default table. The large table is bounded and fail-closed on exhaustion.
 - KWFEX internal declarations are in `backends/wafex/wasm/abi10_mm_glue.h`;
   the internal descriptor is `kwfex_mtrack_page_desc_v1` (48 bytes). That
   header intentionally declares no `kwfex_code_*` wire prototypes.
-- C1's green pinned snapshot is `fdfe5489cf7e37a988ef454932d72e7cb7f0c92e`
-  (run `52449304177`, artifact `18115326691`, SHA-256
-  `8adbf5d979990637d051e30cb8957ada3fce8516f9f601ccedb5b39503bf5191`). Its
+- C1's current green pinned snapshot is
+  `842ecb33c6c4c60017f69f365f71f96e1a4d6388` (run `52470650993`, artifact
+  `18122404029`, SHA-256
+  `b14269b48f8e0acb6744d212f6e07903ee83fee4ae0b7cf2c2a5a1723c3a0a5e`). Its
   `wafex/WafexExternalMMMTrack.h` is the sole public wire declaration visible
   to `abi10_mtrack_wire_bridge.c`; actual joint CI does not put the historical
   `81f43d0c` fixture on any include path.
 - The bridge exports `kwfex_code_describe_page_v1`,
   `kwfex_code_write_begin_v1`, and `kwfex_code_write_commit_v1` with the exact
-  fdfe5489 prototypes. Descriptor fields are copied with validation; internal
+  `842ecb33` prototypes. Descriptor fields are copied with validation; internal
   guard results use an exhaustive switch with default wire `REJECT`; access
   kinds map explicitly, including named `MEMOP=4` and `KERNEL=5`.
 - `abi10_cpu_backend.c` binds these symbols in a typed function-pointer table
@@ -143,7 +144,7 @@ default table. The large table is bounded and fail-closed on exhaustion.
   `kw_x64_mtrack_single_private_anon_rwx`.
 - The public frame-facing ABI-v1 functions are exactly
   `kwfex_code_describe_page_v1`, `kwfex_code_write_begin_v1`, and
-  `kwfex_code_write_commit_v1`, matching C1's fdfe5489 prototypes and fixed-
+  `kwfex_code_write_commit_v1`, matching C1's `842ecb33` prototypes and fixed-
   width result type.
   `describe` resolves the frame to one registered CPU, uses that CPU's active
   ASID, and rounds its byte address down to 4 KiB. `begin` and `commit` preserve
@@ -155,7 +156,7 @@ default table. The large table is bounded and fail-closed on exhaustion.
   internal result maps to wire `REJECT`. Descriptor layout and all field
   offsets have compile-time assertions against the pinned Wafex type.
 - Canonical ABI v1 `access_kind` values are `SCALAR=1`, `VECTOR=2`,
-  `ATOMIC=3`, `MEMOP=4`, and `KERNEL=5`; fdfe5489 names all five. Zero and
+  `ATOMIC=3`, `MEMOP=4`, and `KERNEL=5`; `842ecb33` names all five. Zero and
   unknown values reject. The bridge maps each wire value explicitly to the
   matching KWFEX internal value.
 - `kwfex_abi10_mtrack_set_wafex_barrier_ready(cpu, 1)` succeeds only when all
@@ -192,30 +193,24 @@ The ABI10 internal enum uses `KWFEX_ABI10_GUARD_*`. The public bridge includes
 the pinned C1 header and translates to `WafexExternalMMGuardResultV1` with an
 explicit switch. `abi10_mm_glue.h` has no duplicate wire prototypes. Typed
 non-NULL function-pointer bindings replace the old null-frame link anchor.
-The fdfe5489 joint link exposed a table-index-width mismatch. The pinned LLD
-driver selects its 64-bit target with `-m wasm64`; the final hybrid wrapper
-passes `-mwasm64`. The Binaryen 133 invocation enables memory64, reference
-types, bulk memory, threads, and SIMD as in its pinned lowering test.
-`--export-if-defined` keeps all three bridge callbacks alive through link-time
-section GC. In CI `52468023214` (job `162312664068`), the final linked kernel
-reported `MTRACK_V1_LINKED_SYMBOLS_PASS count=3` and
-`MTRACK_V1_LINK_MAP_PASS count=3`; `wasm-dis` reported
-`(table $0 i64 74717 74717 funcref)`. Binaryen then rejected i32 indirect-call
-operands against that i64 table in Wafex cache functions. This is a remaining
-C1 snapshot versus KWFEX table-index ABI mismatch; the lowered image and Linux
-guest were not produced. Keep runtime MTrack default OFF until the pinned
-object/toolchain table ABI is aligned. The CPU adapter contract remains exactly
-twelve `kw_x64_*` entries, and Linux hook capability bits remain behind the
-build's verified-hook macro.
+Turn 19's `fdfe5489` failure was a producer mismatch: its prebuilt objects had
+not been compiled with the LLVM 22 table64 producer change. Consumer-side
+`-mwasm64` and additional Binaryen feature flags did not repair those object
+selectors and have been removed. The hybrid build uses the known-good `#13`
+consumer invocation (`84dc26d` lineage), retaining `9db140a` strong roots and
+the pre-lowering link-map checks. The exact `842ecb33` artifact is verified by
+archive digest and internal checksums before any object is linked. Actions
+also validates the four incoming table64 objects with pinned LLVM 22 before
+the long kernel build. The CPU adapter contract remains exactly twelve
+`kw_x64_*` entries, and Linux hook capability bits remain behind the build's
+verified-hook macro.
 
 ## Verification
 
-Turn 19's pinned joint runs `52461745864`, `52464149208`, and `52468023214`
-pass the fdfe5489 header compile, all four CI-hosted suites, and Linux patch
-application. The last run also passes strong linked-symbol and link-map checks
-for all three `_v1` callbacks, then fails Binaryen validation on the mixed
-table-index ABI described above. Its Linux guest job is skipped; guard-on
-integration is not accepted.
+Turn 19 runs `52461745864`, `52464149208`, and `52468023214` are historical
+checks against the superseded `fdfe5489` artifact. Their header and host-suite
+results remain valid for the KWFEX code at those SHAs, but the old producer
+failure is not evidence about the new `842ecb33` pair.
 
 `test-externalmm-mtrack.c` checks stable `rwxp` guard arming, stable re-entry
 generations, two VAs aliasing one PFN, unchanged bytes at the pre-store
@@ -230,12 +225,49 @@ all wire results and access kinds, unaligned describe versus exact begin VA,
 late stale-generation retirement, and real `_v1` calls for both cross-page
 guard orderings, a second-page alias, and an unmapped second page that
 preserves bytes before rejection. Actions compiles this test with the actual
-fdfe5489 package include directory and links the bridge, `abi10_mm_glue.c`,
+current pinned package include directory and links the bridge, `abi10_mm_glue.c`,
 and `mm_invalidation.c`.
 `test-mtrack-joint-headers.c` is compiled before the long kernel build with
-the exact fdfe5489 include directory, `abi10_mm_glue.h`,
+the exact `842ecb33` include directory, `abi10_mm_glue.h`,
 `ExternalCodeCacheFreestanding.h`, and production include order. All four
 host suites run in Actions independently of the Linux 5v5 diagnostic toggle.
+
+The first full paired run against artifact `18122404029` was run
+`52475801620`, head `b2e16f8e49bb0c5eaed99d006994206bb85855b4`: build job
+`162338127745` and Linux job `162341659426` both succeeded. Header compile,
+the four host suites, kernel patch application, final link/lower, and the
+default-off Linux regression all passed. The build emitted
+`c1_mtrack_wire_sha fdfe5489...` from a stale hard-coded evidence line even
+though `prepare-inputs.sh` had verified and unpacked `842ecb33`; that label is
+now generated from the package's verified `revisions.txt` so the next CI log
+is unambiguous.
+
+Run `52475801620` measured five signal14-targeting ON rows versus five OFF
+rows. Mean wall time was `13,505.981 ms` ON and `15,932.368 ms` OFF (`-15.22%`).
+Across the five rows, coarse-generation flush evictions were `0` vs `225,979`,
+hard events `0` vs `31`, and wildcard KWRITEs `0` vs `30`; PFN rebind hits
+were `162,184` vs `141,429` (`+14.67%`) and installs `100,334` vs `125,647`
+(`-20.15%`). All rows were correct; overflow, code-hash mismatches, and
+permission-mode rejects were zero. These are the targeted-invalidation
+regression measurements; the ExternalMM MTrack guard remained default-off.
+
+The same run's fork-child exec probe exited successfully with trace count
+`1,352`, overflow `0`, `3` fork entries, `3` exec entries, `411` read-only
+executed PFNs, `66` repeated read-only PFNs across ASIDs, `653` exact KWRITEs,
+and one wildcard KWRITE. The wildcard was `readv` (`syscall 19`, reason
+`unhandled_syscall`, args `fd=3`, iovec address `140736765123328`, count `2`),
+with `4,838` evicted entries. It was not `TCSETS` (`0` TCSETS wildcards).
+Repeated read-only PFNs had no exact-write overlap; exec hard fallback and
+full TLB flushes were both `0`. Probe checks found zero hash mismatches and
+permission rejects. VM shutdown reported `exit:0 / closed:true`; the harness
+also asserted compiler closure, zero active slots, and balanced slot
+installs/releases.
+
+The run recorded SHA-256 values `4d1105d3123fcca4fe3582d1e3a1ea926e3c36a783d815403ef2419586efca6a`
+for `kernel.wasm`, `d4e45923c942c41ad4a11e8b8b924542d71a7323e7c3de781fa47e31caff4351`
+for `kernel32.wasm`, and `d68981f9b79a68efb9797479b251b887632336bf72bf1486bcaf62ca9c2d27f4`
+for the C1 artifact's `compiler.wasm`. The Linux harness checked all three
+against the paired build manifest.
 
 ## Remaining end-to-end gates
 
@@ -249,6 +281,40 @@ grants before acknowledging a guard. Then the paired public Actions run must
 measure actual Node hot `rwxp` coverage and pass the ABI-v1 correctness matrix.
 The runtime remains default OFF and the four-way ready gate must stay closed
 until compiler mode, executor barrier, mapping callbacks, and all seven Linux
-hooks are independently attested. The fdfe5489 header names the complete
+hooks are independently attested. The `842ecb33` header names the complete
 canonical access-kind set; the remaining gate is real guest guard-on E2E with
 C1's executor pre-store barrier active.
+
+## Turn 20 paired input and guard-on activation
+
+The paired compiler/executor source is C1 `842ecb33c6c4c60017f69f365f71f96e1a4d6388`,
+snapshot artifact `18122404029`, archive SHA-256
+`b14269b48f8e0acb6744d212f6e07903ee83fee4ae0b7cf2c2a5a1723c3a0a5e`. The
+hybrid workflow verifies the archive digest and package checksums, records
+SHA-256 for `kernel.wasm`, `kernel32.wasm`, and `compiler.wasm` in
+`mtrack-artifact-sha256.txt`, and the Linux harness checks those digests against
+the exact downloaded bundle. The historical `81f43d0c` fixture is absent from
+the actual joint include paths.
+
+The two C1 opt-ins are distinct. Compiler mode is
+`externalMMMTrackCodegen: true` on `createSnapshotCompiler` (or
+`compileSnapshot`), which sets snapshot request bit
+`WAFEX_SNAPSHOT_FLAG_EXTERNALMM_MTRACK_CODEGEN = 0x02000000`; it requires
+ExternalMM dispatch, external memory, and a one-instruction compile limit.
+Executor mode is the exported
+`WafexSetExternalMMMTrackEnabledV1(1)` setter, checked by its return value and
+`WafexExternalMMMTrackEnabledV1()` before compilation starts. KWFEX must also
+receive all four readiness attestations and only then set
+`kwfex_abi10_mtrack_set_wafex_barrier_ready(cpu, 1)` and enable MTrack.
+
+There is currently no single wired environment variable for this pair. The
+pinned `wasys-dev/unkernel@87ab78738cdbb5a1e40089b3aa3056a25413c831`
+`js/core/jit.ts` constructs `createSnapshotCompiler` with hard-coded options
+that omit `externalMMMTrackCodegen`; the KWFEX production adapter sets the
+verified Linux writer-hook mask but has no production caller for the compiler
+and executor capability bits or MTrack enable API. C2 does not change the
+Desktop-owned `unkernel` SDK or infer compiler mode from the executor toggle.
+Consequently the current hybrid Linux run is a default-off regression check;
+it cannot establish guard-on acceptance. A same-source host integration must
+forward the compiler option and executor setter, then attest that state to
+KWFEX before a guard-on guest run is safe.

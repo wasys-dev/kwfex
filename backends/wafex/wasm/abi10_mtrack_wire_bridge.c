@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// C1's fdfe5489 WafexExternalMMMTrack.h is the only public wire declaration.
+// The pinned C1 WafexExternalMMMTrack.h is the only public wire declaration.
 // C2 tracker types remain private to abi10_mm_glue.h.
 #include "abi10_mm_glue.h"
 

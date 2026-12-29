@@ -716,7 +716,7 @@ fi
   echo "adapter_direct_chaining_boolean mode3=1 otherwise=0"
   echo "mode0_cache runtime host import (default 0); one kernel.wasm for OFF/ON"
   echo "codecache_o_sha256 $codecache_sha"
-  echo "c1_mtrack_wire_sha fdfe5489cf7e37a988ef454932d72e7cb7f0c92e"
+  echo "c1_mtrack_wire_sha $(head -1 "$WAFEX_CPU/revisions.txt")"
   echo "mtrack_v1_symbols_strong_and_bound 3"
   echo "physical_invalidator_provenance codecache.o:WafexExtCacheInvalidatePhysRange"
   echo "external_tlb_flush_provenance memory.o:WafexFlushExternalMemoryTlb"
