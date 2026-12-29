@@ -142,8 +142,10 @@ __attribute__((noreturn)) void _start(void) {
                      : "+r"(atomic_delta) : "r"(atomic_target) : "memory");
     static const char atomic_stored[] = "MTRACK_GUEST_STAGE atomic_stored\n";
     output(atomic_stored, sizeof(atomic_stored) - 1u);
-    if (atomic_delta != 10u || *atomic_target != 13u)
-        FAIL("MTRACK_GUEST_FAIL atomic\n", 32);
+    if (atomic_delta != 10u)
+        FAIL("MTRACK_GUEST_FAIL atomic_old_value\n", 32);
+    if (*atomic_target != 13u)
+        FAIL("MTRACK_GUEST_FAIL atomic_new_value\n", 34);
     static const char atomic_verified[] = "MTRACK_GUEST_STAGE atomic_verified\n";
     output(atomic_verified, sizeof(atomic_verified) - 1u);
 
