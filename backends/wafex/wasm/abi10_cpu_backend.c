@@ -2225,7 +2225,7 @@ uintptr_t kwfex_abi10_cir_churn_stats(void) {
 
 __attribute__((export_name("kwfex_abi10_cir_chain_set_enabled")))
 uint32_t kwfex_abi10_cir_chain_set_enabled(uint32_t mode) {
-    if (mode > 2u || active_call) return 0u;
+    if (mode > 3u || active_call) return 0u;
     if (initialized && !WafexCirSidecarSetChainMode(&cir_sidecar, mode))
         return 0u;
     cir_chain_requested = mode;

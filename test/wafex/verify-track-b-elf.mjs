@@ -42,7 +42,7 @@ assert(['0', '1'].includes(WAFEX_PRERA_CIR), 'WAFEX_PRERA_CIR must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_READ_ONLY), 'WAFEX_CIR_READ_ONLY must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_STRICT_REBIND), 'WAFEX_CIR_STRICT_REBIND must be 0 or 1');
 assert(['0', '1'].includes(WAFEX_CIR_ANTI_CHURN), 'WAFEX_CIR_ANTI_CHURN must be 0 or 1');
-assert(['0', '1', '2'].includes(WAFEX_CIR_CHAIN), 'WAFEX_CIR_CHAIN must be 0, 1, or 2');
+assert(['0', '1', '2', '3'].includes(WAFEX_CIR_CHAIN), 'WAFEX_CIR_CHAIN must be 0, 1, 2, or 3');
 assert(['0', '1'].includes(WAFEX_CIR_PREVAL), 'WAFEX_CIR_PREVAL must be 0 or 1');
 assert(['0', '1', '2', '3'].includes(WAFEX_CIR_COLD_SINGLE_BLOCK),
   'WAFEX_CIR_COLD_SINGLE_BLOCK must be 0, 1, 2, or 3');

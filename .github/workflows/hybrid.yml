@@ -149,7 +149,7 @@ jobs:
             [[ $mem32 == 1 ]] && kernel="$RUNNER_TEMP/result/kernel32.wasm"
             mkdir -p "$outdir"
             cp "$RUNNER_TEMP/result/track-b.link.map" "$RUNNER_TEMP/result/build-evidence.txt" "$outdir/"
-            echo "=== H3 W539 $tag (mode=$dmode mb=$mb hoist=$hoist mem32=$mem32 cir=$cir chain=$ch preval=$pv csb=$csb T=$pthr mem=${mem}M) ==="
+            echo "=== H3 W540 $tag (mode=$dmode mb=$mb hoist=$hoist mem32=$mem32 cir=$cir chain=$ch preval=$pv csb=$csb T=$pthr mem=${mem}M) ==="
             local -a extra=()
             if [[ -n "$out_begin" ]]; then
               extra+=(OUTPUT_BEGIN="$out_begin" OUTPUT_END="$out_end")
@@ -171,7 +171,7 @@ jobs:
             else
               local rc=$?
               MATRIX_FAIL=1
-              echo "[FAIL] H3 W539 $tag rc=$rc"
+              echo "[FAIL] H3 W540 $tag rc=$rc"
               tail -n 25 "$outdir/stderr.log" || true
               [[ -f "$outdir/track-b-serial.log" ]] && tail -n 15 "$outdir/track-b-serial.log" || true
             fi
@@ -186,16 +186,16 @@ jobs:
           PY_B=$'TRACK_B_GUEST_OUTPUT_BEGIN\n'
           PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
           run_arm "1x_m0_w64 OFF"        "$RUNNER_TEMP/m0-off"          0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4    0 0 0 256 0 0 0
-          run_arm "1x_m0_w64 ON_ch2_pv1" "$RUNNER_TEMP/m0-on"           1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4    0 0 0 256 2 0 1
+          run_arm "1x_m0_w64 ON_ch3_pv1" "$RUNNER_TEMP/m0-on"           1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 4    0 0 0 256 3 0 1
           run_arm "1x_m3_w32 OFF"        "$RUNNER_TEMP/m3-w32-off"      0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16   3 1 1 256 0 0 0
-          run_arm "1x_m3_w32 sb3_pv1"    "$RUNNER_TEMP/m3-w32-pv1"      1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16   3 1 1 256 2 3 1
+          run_arm "1x_m3_w32 sb3_ch3"    "$RUNNER_TEMP/m3-w32-ch3"      1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16   3 1 1 256 3 3 1
           run_arm "py312_m3_w32 OFF"           "$RUNNER_TEMP/py-m3-w32-off"       0 "$PY_RD" "$PY_EX" "$PY_MK" 16   3 1 1 512 0 0 0 "$PY_B" "$PY_E"
-          run_arm "py312_m3_w32 t64_ch2_pv1"   "$RUNNER_TEMP/py-m3-w32-t64-pv1"   1 "$PY_RD" "$PY_EX" "$PY_MK" 64   3 1 1 512 2 3 1 "$PY_B" "$PY_E"
-          run_arm "py312_m3_w32 t256_ch2_pv1"  "$RUNNER_TEMP/py-m3-w32-t256-pv1"  1 "$PY_RD" "$PY_EX" "$PY_MK" 256  3 1 1 512 2 3 1 "$PY_B" "$PY_E"
-          run_arm "py312_m3_w32 t512_ch2_pv1"  "$RUNNER_TEMP/py-m3-w32-t512-pv1"  1 "$PY_RD" "$PY_EX" "$PY_MK" 512  3 1 1 512 2 3 1 "$PY_B" "$PY_E"
-          run_arm "py312_m3_w32 t1024_ch2_pv0" "$RUNNER_TEMP/py-m3-w32-t1024-pv0" 1 "$PY_RD" "$PY_EX" "$PY_MK" 1024 3 1 1 512 2 3 0 "$PY_B" "$PY_E"
-          run_arm "py312_m3_w32 t1024_ch2_pv1" "$RUNNER_TEMP/py-m3-w32-t1024-pv1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 1024 3 1 1 512 2 3 1 "$PY_B" "$PY_E"
-          run_arm "py312_m3_w32 t2048_ch2_pv1" "$RUNNER_TEMP/py-m3-w32-t2048-pv1" 1 "$PY_RD" "$PY_EX" "$PY_MK" 2048 3 1 1 512 2 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t256_ch2_pv1"  "$RUNNER_TEMP/py-m3-w32-t256-ch2"  1 "$PY_RD" "$PY_EX" "$PY_MK" 256  3 1 1 512 2 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t256_ch3_pv1"  "$RUNNER_TEMP/py-m3-w32-t256-ch3"  1 "$PY_RD" "$PY_EX" "$PY_MK" 256  3 1 1 512 3 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t1024_ch2_pv1" "$RUNNER_TEMP/py-m3-w32-t1024-ch2" 1 "$PY_RD" "$PY_EX" "$PY_MK" 1024 3 1 1 512 2 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t1024_ch3_pv1" "$RUNNER_TEMP/py-m3-w32-t1024-ch3" 1 "$PY_RD" "$PY_EX" "$PY_MK" 1024 3 1 1 512 3 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t2048_ch2_pv1" "$RUNNER_TEMP/py-m3-w32-t2048-ch2" 1 "$PY_RD" "$PY_EX" "$PY_MK" 2048 3 1 1 512 2 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t2048_ch3_pv1" "$RUNNER_TEMP/py-m3-w32-t2048-ch3" 1 "$PY_RD" "$PY_EX" "$PY_MK" 2048 3 1 1 512 3 3 1 "$PY_B" "$PY_E"
           python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
           import json, os, sys
           root, wafex_cpu = sys.argv[1], sys.argv[2]
@@ -203,7 +203,7 @@ jobs:
           def summarize(label, off_d, on_d):
               off_p, on_p = f'{root}/{off_d}/track-b-run.json', f'{root}/{on_d}/track-b-run.json'
               if not (os.path.exists(off_p) and os.path.exists(on_p)):
-                  print(f'[SKIP] H3 W539 {label}: missing')
+                  print(f'[SKIP] H3 W540 {label}: missing')
                   return False
               off, on = json.load(open(off_p)), json.load(open(on_p))
               assert on['guestStdout'] == off['guestStdout']
@@ -218,7 +218,7 @@ jobs:
               cpre = p['compilerPreRA'] or {}
               off_pre = off['preraCir']['compilerPreRA'] or {}
               fallback = s['draft_rejected_auth'] + s['draft_rejected_promote'] + sum(rej.values())
-              print(f'[PASS] H3 W539 {label}:', json.dumps({
+              print(f'[PASS] H3 W540 {label}:', json.dumps({
                   'sidecar_cap': cap,
                   'cold_sb': p.get('coldSingleBlock', 0),
                   'chain_mode': chn.get('enabled', 0),
@@ -260,15 +260,15 @@ jobs:
               return True
           ok = True
           ok &= summarize('1x_m0_w64', 'm0-off', 'm0-on')
-          ok &= summarize('1x_m3_w32_sb3_pv1', 'm3-w32-off', 'm3-w32-pv1')
-          ok &= summarize('py312_m3_w32_t64_pv1', 'py-m3-w32-off', 'py-m3-w32-t64-pv1')
-          ok &= summarize('py312_m3_w32_t256_pv1', 'py-m3-w32-off', 'py-m3-w32-t256-pv1')
-          ok &= summarize('py312_m3_w32_t512_pv1', 'py-m3-w32-off', 'py-m3-w32-t512-pv1')
-          ok &= summarize('py312_m3_w32_t1024_pv0', 'py-m3-w32-off', 'py-m3-w32-t1024-pv0')
-          ok &= summarize('py312_m3_w32_t1024_pv1', 'py-m3-w32-off', 'py-m3-w32-t1024-pv1')
-          ok &= summarize('py312_m3_w32_t2048_pv1', 'py-m3-w32-off', 'py-m3-w32-t2048-pv1')
+          ok &= summarize('1x_m3_w32_sb3_ch3', 'm3-w32-off', 'm3-w32-ch3')
+          ok &= summarize('py312_m3_w32_t256_ch2', 'py-m3-w32-off', 'py-m3-w32-t256-ch2')
+          ok &= summarize('py312_m3_w32_t256_ch3', 'py-m3-w32-off', 'py-m3-w32-t256-ch3')
+          ok &= summarize('py312_m3_w32_t1024_ch2', 'py-m3-w32-off', 'py-m3-w32-t1024-ch2')
+          ok &= summarize('py312_m3_w32_t1024_ch3', 'py-m3-w32-off', 'py-m3-w32-t1024-ch3')
+          ok &= summarize('py312_m3_w32_t2048_ch2', 'py-m3-w32-off', 'py-m3-w32-t2048-ch2')
+          ok &= summarize('py312_m3_w32_t2048_ch3', 'py-m3-w32-off', 'py-m3-w32-t2048-ch3')
           if not ok:
-              raise SystemExit('H3 W539 required acceptance matrix failed or incomplete')
+              raise SystemExit('H3 W540 required acceptance matrix failed or incomplete')
           PY
           test "$MATRIX_FAIL" = 0
       - uses: actions/upload-artifact@v4
