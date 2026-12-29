@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: MIT
+name: x86 Linux code page visibility
+on:
+  push:
+    branches: [codex/mtrack-app-proof]
+    paths:
+      - .github/workflows/code-pages.yml
+      - test/wafex/linux-code-pages.*
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: d31b7ecaa68c6bbc012e5cdc2e7802a469a60e7c
+          path: wasys-src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/unkernel
+          ref: 87ab78738cdbb5a1e40089b3aa3056a25413c831
+          path: sdk-src
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.9.0'
+      - name: Verify the fixed hybrid build and compiler pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52460591689" |
+            jq -e '.head_sha == "84dc26d15c02f16ef35f2f29eecd565ebc9967ae" and .conclusion == "success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18120655644/zip" > "$RUNNER_TEMP/hybrid.zip"
+          echo "2d96ab867e9e902abc1d7e792fb5c5f8996cf67bf698b5f0438def427a8fb91e  $RUNNER_TEMP/hybrid.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/hybrid.zip" -d "$RUNNER_TEMP/bundle"
+      - name: Run a native reference for the same static executable
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools e2fsprogs
+          musl-gcc -static -Os -Wall -Wextra -Werror test/wafex/linux-code-pages.c -o "$RUNNER_TEMP/wafex-pages"
+          sha256sum "$RUNNER_TEMP/wafex-pages"
+          timeout 20 "$RUNNER_TEMP/wafex-pages" | tee "$RUNNER_TEMP/expected.txt"
+      - name: Prepare pinned SDK and Linux assets
+        run: |
+          set -euo pipefail
+          (cd wasys-src && npm ci --ignore-scripts --no-audit --no-fund)
+          bash wasys-src/integration/check-packages.sh "$PWD/sdk-src" "$RUNNER_TEMP/packed"
+          mkdir "$RUNNER_TEMP/consumer" "$RUNNER_TEMP/assets"
+          cp test/wafex/linux-code-pages.mjs "$RUNNER_TEMP/consumer/"
+          (
+            cd "$RUNNER_TEMP/consumer"
+            echo '{"private":true,"type":"module"}' > package.json
+            npm install --offline --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/packed/"*.tgz
+          )
+          for file in alpine.ext4 initramfs-alpine-rc.cpio; do
+            curl -fsSL --retry 3 "https://github.com/wasys-dev/wasys/releases/download/v0.1.0/$file" -o "$RUNNER_TEMP/assets/$file"
+            grep -F "  $file" wasys-src/integration/runtime.sha256 | (cd "$RUNNER_TEMP/assets" && sha256sum -c -)
+          done
+          cp --reflink=auto "$RUNNER_TEMP/assets/alpine.ext4" "$RUNNER_TEMP/test.ext4"
+          chmod u+w "$RUNNER_TEMP/test.ext4"
+          debugfs -w -R "write $RUNNER_TEMP/wafex-pages /usr/bin/wafex-pages" "$RUNNER_TEMP/test.ext4"
+          debugfs -R 'cat /usr/bin/wafex-pages' "$RUNNER_TEMP/test.ext4" | cmp - "$RUNNER_TEMP/wafex-pages"
+      - name: Run the same binary twice in x86 Linux with the default guard policy
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          timeout 360 node "$RUNNER_TEMP/consumer/linux-code-pages.mjs" "$RUNNER_TEMP" | tee "$RUNNER_TEMP/results.jsonl"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: code-pages-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/expected.txt
+            ${{ runner.temp }}/results.jsonl
