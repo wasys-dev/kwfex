@@ -77,7 +77,8 @@ __attribute__((noreturn)) void _start(void) {
 
     put_return_code(base + 0x122u, 42u);
     put_return_code(base + 4112, 7u);
-    guest_fn hot = (guest_fn)(usize)(base + 0x122u);
+    volatile u8 *hot_bytes = base + 0x122u;
+    guest_fn hot = (guest_fn)(usize)hot_bytes;
     guest_fn second = (guest_fn)(usize)(base + 4112);
     volatile u32 sum = 0u;
     for (volatile u32 i = 0; i < 1024u; ++i) sum += (u32)hot();
@@ -89,7 +90,7 @@ __attribute__((noreturn)) void _start(void) {
     if (linux_call3(0, 0, (isize)&resume, 1) != 1)
         FAIL("MTRACK_GUEST_FAIL hot_resume\n", 33);
 
-    hot[1] = 43u; // the exact guest write address is 0x400123
+    hot_bytes[1] = 43u; // the exact guest write address is 0x400123
     if (hot() != 43)
         FAIL("MTRACK_GUEST_FAIL scalar\n", 12);
 
@@ -126,7 +127,7 @@ __attribute__((noreturn)) void _start(void) {
     isize pipefd[2] = {-1, -1};
     if (linux_call3(22, (isize)pipefd, 0, 0) != 0 ||
         linux_call3(1, pipefd[1], (isize)"D", 1) != 1 ||
-        linux_call3(0, pipefd[0], (isize)(hot + 1), 1) != 1 ||
+        linux_call3(0, pipefd[0], (isize)(hot_bytes + 1), 1) != 1 ||
         hot() != 'D')
         FAIL("MTRACK_GUEST_FAIL read_uaccess\n", 15);
     (void)linux_call3(3, pipefd[0], 0, 0);
@@ -134,7 +135,7 @@ __attribute__((noreturn)) void _start(void) {
 
     const u8 process_value = 'E';
     struct guest_iovec local = {(void *)&process_value, 1u};
-    struct guest_iovec remote = {(void *)(usize)(hot + 1), 1u};
+    struct guest_iovec remote = {(void *)(usize)(hot_bytes + 1), 1u};
     const isize pid = linux_call3(39, 0, 0, 0);
     if (linux_call6(311, pid, (isize)&local, 1, (isize)&remote, 1, 0) != 1 ||
         hot() != 'E')
@@ -143,7 +144,7 @@ __attribute__((noreturn)) void _start(void) {
     const isize child = linux_call3(57, 0, 0, 0);
     if (child < 0) FAIL("MTRACK_GUEST_FAIL fork\n", 17);
     if (child == 0) {
-        hot[1] = 'F';
+        hot_bytes[1] = 'F';
         (void)linux_call3(60, hot() == 'F' ? 0 : 18, 0, 0);
         __builtin_unreachable();
     }
@@ -157,7 +158,8 @@ __attribute__((noreturn)) void _start(void) {
     if (remapped < 0 || ((guest_fn)(usize)(remapped + 0x122))() != 'E')
         FAIL("MTRACK_GUEST_FAIL mremap\n", 20);
     base = (volatile u8 *)(usize)remapped;
-    hot = (guest_fn)(usize)(base + 0x122u);
+    hot_bytes = base + 0x122u;
+    hot = (guest_fn)(usize)hot_bytes;
     if (linux_call3(10, (isize)base, 12288, 5) != 0 ||
         linux_call3(10, (isize)base, 12288, 7) != 0 || hot() != 'E')
         FAIL("MTRACK_GUEST_FAIL mprotect\n", 21);
@@ -169,7 +171,8 @@ __attribute__((noreturn)) void _start(void) {
     if (remapped_again != 0x400000)
         FAIL("MTRACK_GUEST_FAIL remap_reuse\n", 23);
     base = (volatile u8 *)(usize)remapped_again;
-    hot = (guest_fn)(usize)(base + 0x122u);
+    hot_bytes = base + 0x122u;
+    hot = (guest_fn)(usize)hot_bytes;
     put_return_code(base + 0x122u, 88u);
     put_return_code(base + 4112, 9u);
     base[4095] = 0x12u;
