@@ -1707,6 +1707,19 @@ int kwfex_mm_on_syscall_return_x86(struct kwfex_mm_tracker *t,
         ? kwfex_kwrite_sys_scope(sc->nr)
         : KWFEX_KWRITE_BIT(KWFEX_KWRITE_SC_UNKNOWN);
     t->diag_kwrite_extra = 0;
+    // Companion to the producing ring sequence, never read by the policy.
+    // The OR reduction at the consumer can represent more than one request.
+    if (sc && sc->nr == 16ULL) {
+        t->diag_kwrite_extra |= (uint32_t)(sc->arg1 & 0xffffu) << 16;
+        t->diag_kwrite_extra |= (uint32_t)!!t->pgd_multithreaded << 8;
+        t->diag_kwrite_extra |= (uint32_t)!!t->pgd_has_unsafe_pending_write << 9;
+        t->diag_kwrite_extra |= (uint32_t)!!t->mt_pending_write_pfn_count << 10;
+        t->diag_kwrite_extra |= (uint32_t)!!t->mt_unmapped_va_count << 11;
+        t->diag_kwrite_extra |= (uint32_t)!!t->pending_entry_saw_exec << 12;
+        t->diag_kwrite_extra |= (uint32_t)(ret_val < 0) << 13;
+        t->diag_kwrite_extra |= (uint32_t)(sc->arg1 > 0xffffULL) << 14;
+        t->diag_kwrite_extra |= (uint32_t)!!(t->mt_pgd_overflowed || t->unsafe_pgd_overflowed) << 15;
+    }
     int result = kwfex_mm_on_syscall_return_x86_impl(t, sc, ret_val, current_rip,
                                                     current_rsp, va_to_pfn, opaque);
     t->diag_kwrite_scope = scope;
