@@ -606,6 +606,7 @@ static void abi10_mtrack_fail_closed_pfn(struct kwfex_abi10_cpu_state *s,
     if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX && g_phys_invalidate) {
         kwfex_mm_on_kernel_write_range(&s->tracker, phys_pfn, phys_pfn + 1ULL);
         (void)g_phys_invalidate(g_phys_invalidate_ud, phys_pfn, phys_pfn + 1ULL);
+        ++s->tracker.mtrack_grants_revoked;
     } else {
         kwfex_mm_on_flush_tlb_all_reason(&s->tracker,
                                          KWFEX_INV_REASON_UNKNOWN_FULL);
@@ -878,6 +879,20 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
         if (!kwfex_mm_mtrack_write_begin(
                 &s->tracker, asid, va, phys_pfn, mapping_gen, content_gen,
                 store_len, abi10_mtrack_invalidate_pfn, s, out_token)) {
+            if (s->tracker.mtrack_last_tracker_begin_reject_reason ==
+                    KWFEX_MTRACK_TRACKER_REJECT_PROOF_ACTIVE_WRITER &&
+                !kwfex_mm_is_mt_pending_write_pfn(&s->tracker, phys_pfn)) {
+                // active_write_pfns records writable-grant history. Retire
+                // the exact PFN and all aliases synchronously, then let
+                // Linux's valid RWX store use the uncached transient path.
+                // A matching pending kernel writer and every other proof
+                // failure still reject before any guest byte moves.
+                abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+                s->tracker.mtrack_last_write_begin_path_reason =
+                    KWFEX_MTRACK_BEGIN_PATH_ACTIVE_WRITER_TRANSIENT;
+                *out_token = 0ULL;
+                return KWFEX_ABI10_GUARD_TRANSIENT;
+            }
             s->tracker.mtrack_last_write_begin_path_reason =
                 KWFEX_MTRACK_BEGIN_PATH_TRACKER_REJECTED;
             abi10_mtrack_fail_closed_pfn(s, phys_pfn);

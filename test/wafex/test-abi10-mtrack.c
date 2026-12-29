@@ -762,17 +762,32 @@ static void test_begin_scopes_active_write_proof_to_target_pfn(void) {
     assert(kwfex_mm_record_write(tracker, overlap_va, overlap_pfn) == 0);
     assert(kwfex_abi10_mtrack_describe(&overlap_cpu, overlap_asid,
                                        overlap_va, &desc));
+    uint8_t bytes[1] = {0x41u};
+    watched_bytes = bytes;
+    watched_expected[0] = bytes[0];
+    watched_len = 1u;
+    invalidation_log_count = 0u;
+    const uint64_t grants_before = tracker->mtrack_grants_revoked;
     token = UINT64_MAX;
     assert(kwfex_abi10_code_write_begin(
         &overlap_cpu, overlap_asid, overlap_va + 0x123u, overlap_pfn,
         desc.mapping_gen, desc.content_gen, 1u,
-        KWFEX_MTRACK_ACCESS_SCALAR, &token) == KWFEX_ABI10_GUARD_REJECT);
+        KWFEX_MTRACK_ACCESS_SCALAR, &token) == KWFEX_ABI10_GUARD_TRANSIENT);
     assert(token == 0ULL);
     assert(tracker->mtrack_last_tracker_begin_reject_reason ==
            KWFEX_MTRACK_TRACKER_REJECT_PROOF_ACTIVE_WRITER);
+    assert(tracker->mtrack_last_write_begin_path_reason ==
+           KWFEX_MTRACK_BEGIN_PATH_ACTIVE_WRITER_TRANSIENT);
+    assert(invalidation_log_count == 1u &&
+           invalidation_pfns[0] == overlap_pfn);
+    assert(tracker->mtrack_grants_revoked == grants_before + 1u);
+    assert(bytes[0] == 0x41u);
     assert(kwfex_abi10_mtrack_describe(&overlap_cpu, overlap_asid,
                                        overlap_va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_TRANSIENT);
+    watched_bytes = 0;
+    bytes[0] = 0x42u;
+    assert(bytes[0] == 0x42u);
 }
 
 int main(void) {
