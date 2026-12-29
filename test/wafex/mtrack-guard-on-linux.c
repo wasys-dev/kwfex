@@ -118,6 +118,10 @@ __attribute__((noreturn)) void _start(void) {
     static const char hot_ready[] = "MTRACK_GUEST_HOT_READY\n";
     output(hot_ready, sizeof(hot_ready) - 1u);
     wait_for_host('g');
+    static const char scalar_pre_store[] =
+        "MTRACK_GUEST_STAGE scalar_pre_store\n";
+    output(scalar_pre_store, sizeof(scalar_pre_store) - 1u);
+    wait_for_host('w');
 
     hot_bytes[1] = 43u; // the exact guest write address is 0x400123
     static const char scalar_stored[] = "MTRACK_GUEST_STAGE scalar_stored\n";

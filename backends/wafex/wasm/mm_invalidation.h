@@ -444,6 +444,8 @@ struct kwfex_mm_tracker {
     uint64_t mtrack_write_retries;
     uint64_t mtrack_grants_revoked;
     uint64_t mtrack_transient_count;
+    uint64_t mtrack_write_begin_no_guard;
+    uint64_t mtrack_write_begin_asid_mismatch;
     struct kwfex_mtrack_page_entry mtrack_pages[KWFEX_MTRACK_PAGE_CAP];
 
     struct kwfex_exec_pfn_entry exec_pfns[KWFEX_EXEC_PFN_CAP];

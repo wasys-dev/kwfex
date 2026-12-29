@@ -173,7 +173,7 @@ static uint64_t mtrack_pc_compile_outputs;
 static uint64_t mtrack_pc_install_callbacks;
 static uint64_t mtrack_pc_install_deliveries;
 static uint64_t mtrack_pc_snapshot_dispatch_entries;
-static uint64_t mtrack_diag_stats[17];
+static uint64_t mtrack_diag_stats[21];
 static uint64_t phase_stats[9];
 static uint64_t exit_reason_stats[10];
 static uint64_t flush_diag_stats[32];
@@ -474,13 +474,14 @@ uint32_t kwfex_abi10_mtrack_watch_pc_v1(uint64_t pc) {
     return 1u;
 }
 
-// kwfex_abi10_mtrack_diag_v1 returns 17 uint64_t values (schema 2):
+// kwfex_abi10_mtrack_diag_v1 returns 21 uint64_t values (schema 3):
 // schema, mtrack_guard_enabled, cpu_count, mtrack_pages_promoted,
 // mtrack_write_begin_calls, mtrack_write_commit_calls, mtrack_write_rejects,
 // mtrack_write_retries, mtrack_grants_revoked, watched_pc,
 // per-PC compile_dispatch_entries, compile_requests, compile_outputs,
 // install_callbacks, install_deliveries, readiness_capability_mask,
-// snapshot_dispatch_entries.
+// snapshot_dispatch_entries, currently_guarded_pages, transient_transitions,
+// write_begin_without_guard, write_begin_asid_mismatch.
 __attribute__((export_name("kwfex_abi10_mtrack_diag_v1")))
 uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     uint64_t cpu_count = 0ULL;
@@ -491,6 +492,10 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     uint64_t rejects = 0ULL;
     uint64_t retries = 0ULL;
     uint64_t revoked = 0ULL;
+    uint64_t guarded_pages = 0ULL;
+    uint64_t transient_transitions = 0ULL;
+    uint64_t begin_no_guard = 0ULL;
+    uint64_t begin_asid_mismatch = 0ULL;
     uint64_t gate_mask = KWFEX_MTRACK_READY_ALL;
     for (unsigned i = 0; i < ABI10_CPU_LIMIT; ++i) {
         if (!cpu_states[i].cpu || !cpu_states[i].tracker) continue;
@@ -504,9 +509,19 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
         rejects += tracker->mtrack_write_rejects;
         retries += tracker->mtrack_write_retries;
         revoked += tracker->mtrack_grants_revoked;
+        transient_transitions += tracker->mtrack_transient_count;
+        begin_no_guard += tracker->mtrack_write_begin_no_guard;
+        begin_asid_mismatch += tracker->mtrack_write_begin_asid_mismatch;
+        for (uint32_t j = 0; j < KWFEX_MTRACK_PAGE_CAP; ++j) {
+            const struct kwfex_mtrack_page_entry *entry =
+                &tracker->mtrack_pages[j];
+            if (entry->occupied &&
+                (entry->desc.flags & KWFEX_MTRACK_PAGE_CODE_GUARD) != 0u)
+                ++guarded_pages;
+        }
         gate_mask &= kwfex_abi10_mtrack_wafex_capabilities(cpu_states[i].cpu);
     }
-    mtrack_diag_stats[0] = 2u; // schema
+    mtrack_diag_stats[0] = 3u; // schema
     mtrack_diag_stats[1] = mtrack_executor_enabled_verified && cpu_count != 0ULL &&
                            enabled_count == cpu_count ? 1u : 0u;
     mtrack_diag_stats[2] = cpu_count;
@@ -524,6 +539,10 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     mtrack_diag_stats[14] = mtrack_pc_install_deliveries;
     mtrack_diag_stats[15] = gate_mask;
     mtrack_diag_stats[16] = mtrack_pc_snapshot_dispatch_entries;
+    mtrack_diag_stats[17] = guarded_pages;
+    mtrack_diag_stats[18] = transient_transitions;
+    mtrack_diag_stats[19] = begin_no_guard;
+    mtrack_diag_stats[20] = begin_asid_mismatch;
     return (uintptr_t)mtrack_diag_stats;
 }
 

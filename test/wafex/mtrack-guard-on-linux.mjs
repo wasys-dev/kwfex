@@ -139,7 +139,7 @@ async function runArm(guardOn) {
     await waitFor(() => /^\/ # /m.test(serial), 120000);
     const bootMs = +(performance.now() - start).toFixed(3);
     const ex = instance.exports;
-    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 17);
+    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 21);
     const watch = ex.kwfex_abi10_mtrack_watch_pc_v1;
     assert.equal(typeof watch, 'function');
     if (guardOn) {
@@ -149,7 +149,7 @@ async function runArm(guardOn) {
         'opt-in revalidation failed after startup enabled before first dispatch');
     }
     const ready = diag();
-    assert.equal(ready[0], 2, 'MTrack diagnostics schema mismatch');
+    assert.equal(ready[0], 3, 'MTrack diagnostics schema mismatch');
     assert.equal(ready[1], guardOn ? 1 : 0,
       `MTrack guard state did not match ${tag} arm after boot`);
     if (guardOn) assert.equal(ready[15], 0x0f,
@@ -170,12 +170,26 @@ async function runArm(guardOn) {
       `snapshot_dispatch=${hot[16]} compile_dispatch=${hot[10]} ` +
       `compile=${hot[11]} outputs=${hot[12]} ` +
       `install_callbacks=${hot[13]} install_deliveries=${hot[14]}`);
-    if (guardOn) assert(hot[3] > 0,
+    if (guardOn) assert(hot[3] > 0 && hot[17] > 0,
       'guard-on hot RWX page was not promoted before the first self-modifying write');
-    else assert.equal(hot[3], 0, 'default-off hot loop promoted a code page');
+    else {
+      assert.equal(hot[3], 0, 'default-off hot loop promoted a code page');
+      assert.equal(hot[17], 0, 'default-off hot loop retained a guarded page');
+    }
+    const scalarPreStore = waitFor(() =>
+      serial.slice(outputStart).includes('MTRACK_GUEST_STAGE scalar_pre_store'), 45000);
     vm.write('g\n');
-    await waitFor(() =>
+    await scalarPreStore;
+    const beforeScalarStore = diag();
+    if (guardOn) assert(beforeScalarStore[17] > 0,
+      `guard was lost before the same-page store: hot_guarded=${hot[17]} ` +
+      `pre_store_guarded=${beforeScalarStore[17]} ` +
+      `transient=${beforeScalarStore[18]} begin_no_guard=${beforeScalarStore[19]} ` +
+      `asid_mismatch=${beforeScalarStore[20]}`);
+    const scalarStored = waitFor(() =>
       serial.slice(outputStart).includes('MTRACK_GUEST_STAGE scalar_stored'), 45000);
+    vm.write('w\n');
+    await scalarStored;
     const afterScalarStore = diag();
     if (guardOn) {
       assert(afterScalarStore[4] > hot[4] && afterScalarStore[5] > hot[5],
@@ -183,7 +197,9 @@ async function runArm(guardOn) {
         `hot_begin=${hot[4]} hot_commit=${hot[5]} ` +
         `post_begin=${afterScalarStore[4]} post_commit=${afterScalarStore[5]} ` +
         `promotions=${afterScalarStore[3]} retries=${afterScalarStore[7]} ` +
-        `revoked=${afterScalarStore[8]}`);
+        `revoked=${afterScalarStore[8]} guarded=${afterScalarStore[17]} ` +
+        `begin_no_guard=${afterScalarStore[19]} ` +
+        `asid_mismatch=${afterScalarStore[20]}`);
     }
     vm.write('s\n');
     await waitFor(() =>
@@ -230,7 +246,15 @@ async function runArm(guardOn) {
         mtrack_write_commit_calls:afterScalarStore[5],
         mtrack_write_rejects:afterScalarStore[6],
         mtrack_write_retries:afterScalarStore[7],
-        mtrack_grants_revoked:afterScalarStore[8]},
+        mtrack_grants_revoked:afterScalarStore[8],
+        guarded_pages:afterScalarStore[17],
+        transient_transitions:afterScalarStore[18],
+        begin_without_guard:afterScalarStore[19],
+        begin_asid_mismatch:afterScalarStore[20]},
+      before_scalar_store:{guarded_pages:beforeScalarStore[17],
+        transient_transitions:beforeScalarStore[18],
+        begin_without_guard:beforeScalarStore[19],
+        begin_asid_mismatch:beforeScalarStore[20]},
       hot_loop:{mtrack_pages_promoted:hot[3], dispatch_entries:hot[16],
         compile_dispatch_entries:hot[10],
         compile_requests:hot[11], compile_outputs:hot[12],

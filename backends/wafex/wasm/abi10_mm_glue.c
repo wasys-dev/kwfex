@@ -795,7 +795,14 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
     }
 
     // No tracked guard is involved; preserve the ordinary transient path.
-    if (!has_guard) return KWFEX_ABI10_GUARD_TRANSIENT;
+    // Keep provenance so the real Linux probe can distinguish an unguarded
+    // page from an ASID mismatch after an earlier promotion.
+    if (!has_guard) {
+        ++s->tracker.mtrack_write_begin_no_guard;
+        if (asid != s->tracker.active_as_id)
+            ++s->tracker.mtrack_write_begin_asid_mismatch;
+        return KWFEX_ABI10_GUARD_TRANSIENT;
+    }
 
     // Pending tokens cannot authorize a second store. Multi-page requests
     // also cannot use the single-PFN token path; revoke all resolved guards
