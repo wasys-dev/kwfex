@@ -194,23 +194,37 @@ __attribute__((noreturn)) void _start(void) {
     static const char fork_done[] = "MTRACK_GUEST_STAGE fork_done\n";
     output(fork_done, sizeof(fork_done) - 1u);
 
+    static const char mremap_start[] = "MTRACK_GUEST_STAGE mremap_start\n";
+    output(mremap_start, sizeof(mremap_start) - 1u);
     const isize remapped = linux_call6(25, (isize)base, 12288, 12288,
                                        1, 0, 0);
     if (remapped < 0 || ((guest_fn)(usize)(remapped + 0x122))() != 'E')
         FAIL("MTRACK_GUEST_FAIL mremap\n", 20);
+    static const char mremap_done[] = "MTRACK_GUEST_STAGE mremap_done\n";
+    output(mremap_done, sizeof(mremap_done) - 1u);
     base = (volatile u8 *)(usize)remapped;
     hot_bytes = base + 0x122u;
     hot = (guest_fn)(usize)hot_bytes;
+    static const char mprotect_start[] = "MTRACK_GUEST_STAGE mprotect_start\n";
+    output(mprotect_start, sizeof(mprotect_start) - 1u);
     if (linux_call3(10, (isize)base, 12288, 5) != 0 ||
         linux_call3(10, (isize)base, 12288, 7) != 0 || hot() != 'E')
         FAIL("MTRACK_GUEST_FAIL mprotect\n", 21);
+    static const char mprotect_done[] = "MTRACK_GUEST_STAGE mprotect_done\n";
+    output(mprotect_done, sizeof(mprotect_done) - 1u);
+    static const char munmap_start[] = "MTRACK_GUEST_STAGE munmap_start\n";
+    output(munmap_start, sizeof(munmap_start) - 1u);
     if (linux_call3(11, (isize)base, 12288, 0) != 0)
         FAIL("MTRACK_GUEST_FAIL munmap\n", 22);
 
+    static const char remap_reuse_start[] = "MTRACK_GUEST_STAGE remap_reuse_start\n";
+    output(remap_reuse_start, sizeof(remap_reuse_start) - 1u);
     const isize remapped_again = linux_call6(9, 0x400000, 12288, 7,
                                              0x100022, -1, 0);
     if (remapped_again != 0x400000)
         FAIL("MTRACK_GUEST_FAIL remap_reuse\n", 23);
+    static const char remap_reuse_done[] = "MTRACK_GUEST_STAGE remap_reuse_done\n";
+    output(remap_reuse_done, sizeof(remap_reuse_done) - 1u);
     base = (volatile u8 *)(usize)remapped_again;
     hot_bytes = base + 0x122u;
     hot = (guest_fn)(usize)hot_bytes;
@@ -222,6 +236,8 @@ __attribute__((noreturn)) void _start(void) {
         ((guest_fn)(usize)(base + 4112))() != 9)
         FAIL("MTRACK_GUEST_FAIL remap_code\n", 24);
 
+    static const char shared_alias_start[] = "MTRACK_GUEST_STAGE shared_alias_start\n";
+    output(shared_alias_start, sizeof(shared_alias_start) - 1u);
     const isize fd = linux_call6(319, (isize)"kw-mtrack-alias", 1, 0, 0, 0, 0);
     if (fd < 0 || linux_call3(77, fd, 4096, 0) != 0)
         FAIL("MTRACK_GUEST_FAIL memfd\n", 25);
@@ -237,10 +253,14 @@ __attribute__((noreturn)) void _start(void) {
     alias_b[1] = 82u;
     if (shared_code() != 82)
         FAIL("MTRACK_GUEST_FAIL shared_alias_write\n", 28);
+    static const char shared_alias_done[] = "MTRACK_GUEST_STAGE shared_alias_done\n";
+    output(shared_alias_done, sizeof(shared_alias_done) - 1u);
     (void)linux_call3(11, (isize)alias_a, 4096, 0);
     (void)linux_call3(11, (isize)alias_b, 4096, 0);
     (void)linux_call3(3, fd, 0, 0);
 
+    static const char cross_start[] = "MTRACK_GUEST_STAGE cross_start\n";
+    output(cross_start, sizeof(cross_start) - 1u);
     cross_base = base;
     struct guest_sigaction {
         void (*handler)(int);
@@ -252,7 +272,11 @@ __attribute__((noreturn)) void _start(void) {
         linux_call6(13, 11, (isize)&action, 0, 8, 0, 0) != 0 ||
         linux_call6(13, 7, (isize)&action, 0, 8, 0, 0) != 0)
         FAIL("MTRACK_GUEST_FAIL cross_signal_setup\n", 30);
+    static const char cross_store_start[] = "MTRACK_GUEST_STAGE cross_store_start\n";
+    output(cross_store_start, sizeof(cross_store_start) - 1u);
     *(volatile unsigned short *)(usize)(base + 4095) = 0x9090u;
+    static const char cross_store_done[] = "MTRACK_GUEST_STAGE cross_store_done\n";
+    output(cross_store_done, sizeof(cross_store_done) - 1u);
     const int cross_committed = base[4095] == 0x90u && base[4096] == 0x90u;
     const int cross_rejected = base[4095] == 0x12u && base[4096] == 0x34u;
     if (!cross_committed && !cross_rejected)
