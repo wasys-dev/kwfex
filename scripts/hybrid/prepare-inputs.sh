@@ -5,15 +5,15 @@ set -euo pipefail
 test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
 # The freestanding runtime must use table64 indirect-call selectors.
 test "${KWFEX_CIR_TRIAL:-0}" = 1
-# Separate trial, both archives from the same tested merge of the compiler branch.
-rev=da89509a3da637107867bf62e82c1b879420bd5a
-hash=74f857d946cc9f5cd5cf2519cc913d8824d6c64ad1bfc42de224a1aef5cfefa9
+# Separate trial, both archives from the same compiler revision.
+rev=22e33ecc625385633d0726aaafefb9463c207159
+hash=05b83ef2ee870c99730649c05c6ea063373ecd65e92136f8cacfde4eb5bdb855
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
-gh api repos/wasys-dev/wafex/actions/artifacts/18173555908/zip >"$archive"
+gh api repos/wasys-dev/wafex/actions/artifacts/18177795106/zip >"$archive"
 echo "$hash  $archive" | sha256sum -c -
-gh api repos/wasys-dev/wafex/actions/artifacts/18173006793/zip >"$TOOLCHAIN/trial.zip"
-echo "7eaf38d2f95a9497c43f60553a9b996780f119dcc9d1073f6ea5e8e2ea1e863a  $TOOLCHAIN/trial.zip" | sha256sum -c -
+gh api repos/wasys-dev/wafex/actions/artifacts/18177815066/zip >"$TOOLCHAIN/trial.zip"
+echo "204511ef8718608020eb100e4be9eb1f414abecd92e76a4e3df37d0dbf125b0c  $TOOLCHAIN/trial.zip" | sha256sum -c -
 unset GH_TOKEN
 mkdir "$WAFEX_CPU"
 unzip -q "$archive" -d "$WAFEX_CPU"
@@ -24,7 +24,7 @@ unzip -q "$TOOLCHAIN/trial.zip" -d "$TOOLCHAIN/trial"
 test "$(cat "$TOOLCHAIN/trial/cir-linux/revision.txt")" = "$rev"
 cp -R "$TOOLCHAIN/trial/cir-linux" "$WAFEX_CPU/"
 cp "$TOOLCHAIN/trial/cir-compiler.wasm" "$WAFEX_CPU/compiler.wasm"
-echo "3a730c029c023780561d46fde219aa5c4486ef66c867a7aac3291dc6e556a1d9  $WAFEX_CPU/compiler.wasm" | sha256sum -c -
+echo "a5a5b959fa3664bf8914e9a2a3e903c489ccf50222bba5b2a05e6aca8f3fe2e5  $WAFEX_CPU/compiler.wasm" | sha256sum -c -
 cp "$WAFEX_CPU/cir-linux/snapshot-compiler.mjs" "$WAFEX_CPU/snapshot-compiler.mjs"
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
 # These parameters are pinned by the referenced build's staging script and

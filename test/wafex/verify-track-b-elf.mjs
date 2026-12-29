@@ -337,6 +337,8 @@ Kernel.prototype.imports = function () {
       }
       if (cirEnabled && cirPreval && !cirPrevalDone) {
         cirPrevalDone = true;
+        if (process.env.WAFEX_CIR_FIRST === '1')
+          assert.equal(Number(kernelRef.exports.kwfex_abi10_cir_first_set_enabled(1)), 1);
         assert.equal(typeof kernelRef.exports.kwfex_abi10_cir_preval_set_enabled, 'function',
           'kernel missing kwfex_abi10_cir_preval_set_enabled export');
         assert.equal(Number(kernelRef.exports.kwfex_abi10_cir_preval_set_enabled(1)), 1,
@@ -922,6 +924,10 @@ const report = {
     churnStats: cirChurnStats,
     chainStats: cirChainStats,
     prevalStats: cirPrevalStats,
+    firstStats: typeof kernelRef.exports.kwfex_abi10_cir_first_stats === 'function'
+      ? Array.from(new BigUint64Array(memory.buffer,
+          Number(kernelRef.exports.kwfex_abi10_cir_first_stats()), 3), Number)
+      : null,
     compilerPreRA,
     preexecAuthReject: cirPreexecAuthReject,
   },
