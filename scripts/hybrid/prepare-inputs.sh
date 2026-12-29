@@ -32,11 +32,16 @@ cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
   jq -e --arg rev "$rev" '.wafex_int_commit == $rev and .profile == "general"
     and .fex_commit == "d53d985827bc07ebd995d61b30ab57377ffb419c"' MANIFEST.json
   grep -Eq '^#define WAFEX_RESOLVED_TAIL_CACHE_SIZE 1024u' SnapshotDispatch.h
+  # This exact producer drains 16 consecutive 256-event batches in
+  # WafexExtCacheSyncInvalidation. Do not infer this from a CI directory name.
+  test "$rev" = 1a2875c406abd78e403be989f72cde06fc5d9044
   jq --arg compiler "$(sha256sum compiler.wasm | cut -d' ' -f1)" \
+     --arg drain_object "$(sha256sum codecache.o | cut -d' ' -f1)" \
      --arg adapter "$(sha256sum codecache_adapter.o | cut -d' ' -f1)" \
      --arg dispatch "$(sha256sum dispatch.o | cut -d' ' -f1)" \
      --arg cold "$(sha256sum cir-linux/cold.o | cut -d' ' -f1)" \
      '. + {chain_cap:64, cache_cap:65536, cache_l1_cap:8192, tail_cache_size:1024,
+           multi_batch_drain_sha256:$drain_object,
            compiler_wasm_sha256:$compiler,codecache_adapter_o_sha256:$adapter,
            dispatch_o_sha256:$dispatch,cold_o_sha256:$cold}' \
     MANIFEST.json > expanded.json

@@ -296,6 +296,10 @@ common+=("-DWAFEX_RESOLVED_TAIL_CACHE_SIZE=$WAFEX_TAIL_CACHE_SIZE")
 # Capability-driven feature detection (avoids hardcoded version lists on v1.9.31+).
 if [[ $WAFEX_PACKAGE == wafex-v1.9.29-external || $WAFEX_PACKAGE == wafex-v1.9.[3-9][0-9]-external ]]; then
   common+=(-DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1)
+elif [[ $WAFEX_PACKAGE == wafex-ci-external ]] &&
+     python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("multi_batch_drain_sha256") == sys.argv[2] and sys.argv[2] else 1)' "$WAFEX_CPU/MANIFEST.json" "$codecache_sha"; then
+  common+=(-DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1)
+  echo "CAPABILITY_DETECTED KWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1 codecache=$codecache_sha"
 fi
 if grep -q 'rebind_hash_mismatches' "$WAFEX_CPU/ExternalCodeCacheFreestanding.h"; then
   common+=(-DKWFEX_EXT_CACHE_HAS_C1W88_TELEMETRY=1)
