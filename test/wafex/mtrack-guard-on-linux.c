@@ -101,7 +101,7 @@ __attribute__((noreturn)) void _start(void) {
     if (scalar_result != 43)
         FAIL("MTRACK_GUEST_FAIL scalar\n", 12);
 
-    const u8 vector_bytes[16] = {
+    static const u8 vector_bytes[16] = {
         1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u,
         9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u,
     };
