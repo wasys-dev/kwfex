@@ -102,6 +102,14 @@ async function runArm(guardOn) {
         instance = k;
         memory = imports.env.memory;
         const wafexImports = imports.wafex ??= {};
+        // Keep the persistent dispatcher identical in both paired arms. With
+        // mode0_enabled left at its host default (0), SnapshotDispatch never
+        // calls the MTrack validation hooks and every hot-PC visit recompiles.
+        // This is a CI harness setting only; MTrack remains OFF in the control
+        // arm and its production default is unchanged.
+        assert.equal(typeof wafexImports.mode0_enabled, 'function',
+          'kernel is missing the mode0_enabled import');
+        wafexImports.mode0_enabled = () => 1;
         const multiblockEnabled = wafexImports.multiblock_enabled;
         assert.equal(typeof multiblockEnabled, 'function',
           'kernel is missing its multiblock mode import');
@@ -140,6 +148,9 @@ async function runArm(guardOn) {
     await waitFor(() => /^\/ # /m.test(serial), 120000);
     const bootMs = +(performance.now() - start).toFixed(3);
     const ex = instance.exports;
+    const backend = readCounters(memory, ex.kwfex_abi10_backend_stats, 12);
+    assert.equal(backend[11], 1,
+      `${tag} persistent dispatcher was not enabled for the paired MTrack arm`);
     const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 32);
     liveMtrackDiag = () => {
       const values = diag();
@@ -265,7 +276,8 @@ async function runArm(guardOn) {
         'guard-on stale-grant revocation counter stayed zero');
     }
     const row = {
-      arm:tag, mtrack_guard_enabled:after[1], mtrack_pages_promoted:after[3],
+      arm:tag, mode0_persistent_dispatch:backend[11],
+      mtrack_guard_enabled:after[1], mtrack_pages_promoted:after[3],
       mtrack_write_begin_calls:after[4], mtrack_write_commit_calls:after[5],
       mtrack_write_rejects:after[6], mtrack_write_retries:after[7],
       mtrack_grants_revoked:after[8], watched_pc:after[9],
