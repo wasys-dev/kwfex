@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {createKernel} from 'wasys/unkernel';
+
+const root = process.argv[2];
+assert(root);
+const read = path => readFileSync(resolve(root, path));
+const digests = new Map(read('bundle/result/mtrack-artifact-sha256.txt')
+  .toString('utf8').trim().split(/\r?\n/).map(line => {
+    const match = /^([0-9a-f]{64})\s+(.+)$/.exec(line);
+    assert(match, 'MTrack paired artifact digest row is malformed');
+    return [match[2], match[1]];
+  }));
+function sha(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
+const kernelBytes = read('bundle/result/kernel32.wasm');
+const kernel64Bytes = read('bundle/result/kernel.wasm');
+const compilerBytes = read('bundle/wafex-ci-external/compiler.wasm');
+const guestProbeBytes = read('bundle/result/mtrack-guard-on-linux');
+const kernel32Sha256 = sha(kernelBytes);
+const kernel64Sha256 = sha(kernel64Bytes);
+const compilerSha256 = sha(compilerBytes);
+const guestProbeSha256 = sha(guestProbeBytes);
+assert.equal(digests.get('result/kernel32.wasm'), kernel32Sha256);
+assert.equal(digests.get('result/kernel.wasm'), kernel64Sha256);
+assert.equal(digests.get('wafex-ci-external/compiler.wasm'), compilerSha256);
+assert.equal(digests.get('result/mtrack-guard-on-linux'), guestProbeSha256);
+assert.equal(read('bundle/wafex-ci-external/revisions.txt').toString('utf8').split(/\r?\n/)[0],
+  '11952c51910a0e7396cbf4077303545b183fc444');
+
+const kernel = await WebAssembly.compile(kernelBytes);
+const compiler = await WebAssembly.compile(compilerBytes);
+const c1Runtime = await import(pathToFileURL(
+  resolve(root, 'wafex-src/runtime/snapshot-compiler.mjs')));
+const sdkSnapshotImports = await import(pathToFileURL(
+  resolve(root, 'sdk-src/js/trackb/snapshot-compiler.mjs')));
+assert.equal(typeof c1Runtime.createSnapshotCompiler, 'function');
+assert.equal(typeof sdkSnapshotImports.createSnapshotImports, 'function');
+const hotPc = 0x400122n;
+const decoder = new TextDecoder();
+
+function readCounters(memory, fn, count) {
+  assert.equal(typeof fn, 'function');
+  const ptr = Number(fn()) >>> 0;
+  assert(ptr && !(ptr % 8) && ptr + count * 8 <= memory.buffer.byteLength);
+  const result = Array.from(new BigUint64Array(memory.buffer, ptr, count), Number);
+  assert(result.every(Number.isSafeInteger));
+  return result;
+}
+
+async function runArm(guardOn) {
+  let instance, memory, vm, serial = '', pending, exit;
+  let guardCompiler, guardCompilerClosed = false;
+  let stage = guardOn ? 'guard_on_setup' : 'guard_off_setup';
+  const tag = guardOn ? 'ON' : 'OFF';
+
+  function wake() {
+    if (!pending) return;
+    const value = pending.test();
+    if (!value && !exit) return;
+    const p = pending;
+    pending = undefined;
+    clearTimeout(p.timer);
+    if (value) p.resolve(value);
+    else p.reject(Error('early_exit'));
+  }
+  function waitFor(test, ms) {
+    assert(!pending);
+    return new Promise((resolve, reject) => {
+      const p = {test, resolve, reject};
+      pending = p;
+      p.timer = setTimeout(() => {
+        if (pending === p) pending = undefined;
+        reject(Error('timeout'));
+      }, ms);
+      wake();
+    });
+  }
+
+  try {
+    if (guardOn) {
+      guardCompiler = c1Runtime.createSnapshotCompiler(compiler, {
+        dispatch:true, memoryProvider:'external', externalProfile:'general',
+        multiblock:false, hoistFastMem:true, inlineTlb:false,
+        mem32Table32:true, externalMMMTrackCodegen:true,
+      });
+    }
+    const start = performance.now();
+    vm = await createKernel({
+      distro:resolve(root, 'test.ext4'),
+      initrd:read('assets/initramfs-alpine-rc.cpio'),
+      memoryMiB:512, cpus:1, net:false, vsock:false, jit:true,
+      cmdline:'console=hvc0 rdinit=/init',
+      wafexRuntime:{kernel, compiler, mode:'jit'},
+      extraImports(imports, k) {
+        instance = k;
+        memory = imports.env.memory;
+        const wafexImports = imports.wafex ??= {};
+        const multiblockEnabled = wafexImports.multiblock_enabled;
+        assert.equal(typeof multiblockEnabled, 'function',
+          'kernel is missing its multiblock mode import');
+        wafexImports.multiblock_enabled = () => {
+          const mode = Number(multiblockEnabled()) >>> 0;
+          return (mode & 0x7fffffff) | (guardOn && guardCompiler ? 0x80000000 : 0);
+        };
+        if (!guardOn) return;
+        assert(wafexImports && guardCompiler);
+        const compileImports = sdkSnapshotImports.createSnapshotImports(
+          guardCompiler, () => memory);
+        let hasCompile = false;
+        for (const [name, fn] of Object.entries(compileImports)) {
+          if (typeof fn !== 'function') continue;
+          if (name === 'compile_snapshot') {
+            assert.equal(typeof wafexImports[name], 'function',
+              'kernel is missing the compile_snapshot import');
+            wafexImports[name] = fn;
+            hasCompile = true;
+          } else if (typeof wafexImports[name] === 'function') {
+            wafexImports[name] = fn;
+          }
+        }
+        assert(hasCompile, 'pinned C1 MTrack compiler did not bind compile_snapshot');
+      },
+      log() {},
+      onOutput(data) {
+        serial += (typeof data === 'string' ? data : decoder.decode(data, {stream:true}))
+          .replaceAll('\r', '');
+        if (serial.length > 2 * 1024 * 1024) throw Error('output_limit');
+        wake();
+      },
+    });
+    vm.exited.then(r => { exit = {code:r?.code}; wake(); },
+      () => { exit = {code:null}; wake(); });
+    await waitFor(() => /^\/ # /m.test(serial), 120000);
+    const bootMs = +(performance.now() - start).toFixed(3);
+    const ex = instance.exports;
+    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 16);
+    const watch = ex.kwfex_abi10_mtrack_watch_pc_v1;
+    assert.equal(typeof watch, 'function');
+    if (guardOn) {
+      const enable = ex.kwfex_abi10_mtrack_enable_opt_in_v1;
+      assert.equal(typeof enable, 'function', 'missing MTrack opt-in export');
+      assert.equal(Number(enable(1)), 1,
+        'opt-in revalidation failed after startup enabled before first dispatch');
+    }
+    const ready = diag();
+    assert.equal(ready[1], guardOn ? 1 : 0,
+      `MTrack guard state did not match ${tag} arm after boot`);
+    if (guardOn) assert.equal(ready[15], 0x0f,
+      'guard-on VM did not complete all four readiness gates before guest workload');
+    assert.equal(Number(watch(hotPc)), 1, `could not arm ${tag} exact-PC counters`);
+
+    stage = guardOn ? 'guest_guard_on' : 'guest_guard_off';
+    const outputStart = serial.length;
+    const marker = new RegExp(`\\nKWFEX_MTRACK_GUEST_${tag}_(\\d+)\\n`);
+    const hotReady = waitFor(() => serial.slice(outputStart).includes('MTRACK_GUEST_HOT_READY'), 45000);
+    vm.write(`/mtrack-guard-on-linux; __rc=$?; printf 'KWFEX_MTRACK_GUEST_${tag}_%s\\n' "$__rc"\n`);
+    await hotReady;
+    const hot = diag();
+    assert.equal(hot[1], guardOn ? 1 : 0,
+      `${tag} MTrack changed state during the read-only hot loop`);
+    assert(hot[10] > 0 && hot[11] > 0 && hot[14] > 0,
+      `${tag} hot-loop per-PC dispatch/compile/install counters were empty`);
+    if (guardOn) assert(hot[3] > 0,
+      'guard-on hot RWX page was not promoted before the first self-modifying write');
+    else assert.equal(hot[3], 0, 'default-off hot loop promoted a code page');
+    const guestDone = waitFor(() => marker.exec(serial.slice(outputStart)), 45000);
+    vm.write('x\n');
+    const match = await guestDone;
+    assert.equal(Number(match[1]), 0, `${tag} RWX/MM guest probe exited nonzero`);
+    const guestOutput = serial.slice(outputStart).match(/MTRACK_GUEST_PASS[^\r\n]*/)?.[0];
+    assert(guestOutput && guestOutput.includes('hot=1024'),
+      `${tag} guest RWX/MM probe did not complete`);
+    assert(guestOutput.includes('scalar=1') && guestOutput.includes('vector=1') &&
+      guestOutput.includes('atomic=1') && guestOutput.includes('memop=1') &&
+      guestOutput.includes('read=1') &&
+      guestOutput.includes('process_vm=1') && guestOutput.includes('fork_cow=1') &&
+      guestOutput.includes('mremap=1') && guestOutput.includes('mprotect=1') &&
+      guestOutput.includes('munmap=1') && guestOutput.includes('shared_alias=1'),
+      `${tag} guest probe missed a required write/MM case`);
+    if (guardOn) assert(guestOutput.includes('cross=committed'),
+      'guard-on cross-page store did not invalidate both PFNs before committing');
+    else assert(guestOutput.includes('cross=committed'),
+      'guard-off cross-page control store did not execute');
+
+    const after = diag();
+    assert.equal(after[1], guardOn ? 1 : 0);
+    assert(after[10] > 0 && after[11] > 0 && after[14] > 0,
+      `${tag} exact-PC dispatch/compile/install proof counters were empty`);
+    if (guardOn) {
+      assert(after[3] > 0, 'no actual private RWX page promotion was recorded');
+      assert(after[4] > 0 && after[5] > 0,
+        'guard-on stores did not call begin_v1 and commit_v1');
+      assert(after[6] > 0 && after[8] > 0,
+        'guard-on rejected-span or stale-grant revocation counter stayed zero');
+    }
+    const row = {
+      arm:tag, mtrack_guard_enabled:after[1], mtrack_pages_promoted:after[3],
+      mtrack_write_begin_calls:after[4], mtrack_write_commit_calls:after[5],
+      mtrack_write_rejects:after[6], mtrack_write_retries:after[7],
+      mtrack_grants_revoked:after[8], watched_pc:after[9],
+      hot_loop:{mtrack_pages_promoted:hot[3], dispatch_entries:hot[10],
+        compile_requests:hot[11], compile_outputs:hot[12],
+        install_callbacks:hot[13], install_deliveries:hot[14]},
+      per_pc:{dispatch_entries:after[10], compile_requests:after[11],
+        compile_outputs:after[12], install_callbacks:after[13],
+        install_deliveries:after[14]},
+      readiness_capability_mask:after[15], guest_output:guestOutput, boot_ms:bootMs,
+    };
+
+    stage = guardOn ? 'guard_on_shutdown' : 'guard_off_shutdown';
+    vm.write('sync; poweroff -f\n');
+    assert.equal((await waitFor(() => exit, 45000)).code, 0,
+      `${tag} VM did not power down cleanly`);
+    await vm.close();
+    if (guardCompiler && !guardCompilerClosed) {
+      guardCompiler.close();
+      guardCompilerClosed = true;
+    }
+    assert(vm.compilerClosedClean, `${tag} executor compiler did not close cleanly`);
+    assert(vm.slotStats && vm.slotStats.active === 0 &&
+      vm.slotStats.installed === vm.slotStats.released,
+      `${tag} VM slot accounting was not balanced`);
+    assert(!guardOn || guardCompilerClosed,
+      'separate MTrack compiler Wasm instance was not closed');
+    return {...row, exit:0, closed:true, poweredDown:true,
+      active:vm.slotStats.active, installed:vm.slotStats.installed,
+      released:vm.slotStats.released, executorCompilerClosed:vm.compilerClosedClean,
+      codegenCompilerClosed:guardCompilerClosed};
+  } catch (error) {
+    console.error(JSON.stringify({failure:'mtrack_guard_on_linux', arm:tag, stage,
+      message:String(error?.message ?? error), exitCode:exit?.code ?? null,
+      kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
+      serialTail:serial.slice(-2048)}));
+    if (vm) { try { await vm.close(); } catch {} }
+    if (guardCompiler && !guardCompilerClosed) {
+      try { guardCompiler.close(); guardCompilerClosed = true; } catch {}
+    }
+    throw error;
+  }
+}
+
+const guardOff = await runArm(false);
+const guardOn = await runArm(true);
+assert(guardOff.hot_loop.install_deliveries > 0);
+assert(guardOn.hot_loop.install_deliveries <= 6 &&
+  guardOn.hot_loop.install_deliveries < guardOff.hot_loop.install_deliveries,
+  `guard-on hot RWX deliveries did not collapse: off=${guardOff.hot_loop.install_deliveries} on=${guardOn.hot_loop.install_deliveries}`);
+console.log(JSON.stringify({stage:'mtrack_guard_on_linux_complete',
+  c1WafexSha:'11952c51910a0e7396cbf4077303545b183fc444',
+  kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
+  compilerCodegenOption:'externalMMMTrackCodegen=true',
+  compilerCodegenRequestBit:'0x02000000',
+  startupAttestationBit:'0x80000000 in wafex.multiblock_enabled (C2 strips it before mode validation)',
+  executorEnableExport:'kwfex_abi10_mtrack_enable_opt_in_v1(1), called by KWFEX before first x86 dispatch and revalidated by the runner',
+  guardOff, guardOn,
+  hot_loop_delivery_reduction:guardOff.hot_loop.install_deliveries -
+    guardOn.hot_loop.install_deliveries,
+  exit:0, closed:true, poweredDown:true}));

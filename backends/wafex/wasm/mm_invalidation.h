@@ -438,6 +438,11 @@ struct kwfex_mm_tracker {
     uint64_t mtrack_begin_count;
     uint64_t mtrack_commit_count;
     uint64_t mtrack_reject_count;
+    uint64_t mtrack_write_begin_calls;
+    uint64_t mtrack_write_commit_calls;
+    uint64_t mtrack_write_rejects;
+    uint64_t mtrack_write_retries;
+    uint64_t mtrack_grants_revoked;
     uint64_t mtrack_transient_count;
     struct kwfex_mtrack_page_entry mtrack_pages[KWFEX_MTRACK_PAGE_CAP];
 

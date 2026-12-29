@@ -148,6 +148,15 @@ void kwfex_abi10_mtrack_set_wafex_capabilities(
     void *cpu, uint32_t capability_mask);
 uint32_t kwfex_abi10_mtrack_wafex_capabilities(void *cpu);
 uint32_t kwfex_abi10_mtrack_barrier_ready(void *cpu);
+// Opt-in activation is called only by the C1 wire-aware backend after it has
+// set/read back the executor switch. These helpers re-check the KWFEX-owned
+// mapping callbacks and every compiled Linux writer hook before opening the
+// barrier. The flags are attestations from that caller, never defaults.
+int kwfex_abi10_mtrack_opt_in_ready(void *cpu);
+int kwfex_abi10_mtrack_global_opt_in_ready(void);
+int kwfex_abi10_mtrack_activate_opt_in(void *cpu,
+                                       uint32_t compiler_codegen_enabled,
+                                       uint32_t executor_enabled);
 typedef int (*kwfex_abi10_mtrack_mapping_validate_fn)(
     void *cpu, uint64_t asid, uint64_t va, uint64_t phys_pfn);
 void kwfex_abi10_set_mtrack_mapping_validate_hook(

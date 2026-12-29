@@ -120,6 +120,10 @@ static void test_abi_default_off_and_pre_store(void) {
     assert(kwfex_abi10_code_write_commit(
         &cpu, token, asid, va + 3u, pfn, desc.mapping_gen,
         1u, KWFEX_MTRACK_ACCESS_SCALAR) == KWFEX_ABI10_GUARD_RETRY_ONCE);
+    assert(tracker->mtrack_write_begin_calls == 1u &&
+           tracker->mtrack_write_commit_calls == 1u &&
+           tracker->mtrack_write_retries == 2u &&
+           tracker->mtrack_grants_revoked > 0u);
     assert(kwfex_abi10_mtrack_describe(&cpu, asid, va, &desc));
     assert(desc.flags == KWFEX_MTRACK_PAGE_CODE_GUARD &&
            desc.content_gen > old_content_gen);
@@ -246,6 +250,37 @@ static void test_barrier_ready_requires_all_four_inputs(void) {
     kwfex_abi10_mtrack_set_writer_hooks(
         &cpu, KWFEX_MTRACK_WRITER_ALL & ~(1u << 5));
     assert(kwfex_abi10_mtrack_barrier_ready(&cpu) == 0u);
+}
+
+static void test_opt_in_activation_is_fail_closed(void) {
+    static int cpu;
+    static int frame;
+    assert(kwfex_abi10_init() == KWFEX_ABI10_MAX_CPUS);
+    assert(kwfex_abi10_register_cpu(&cpu, 0x280000ULL) == 0);
+    kwfex_abi10_set_frame(&cpu, &frame);
+    struct kwfex_mm_tracker *tracker = kwfex_abi10_tracker(&cpu);
+    assert(tracker && tracker->mtrack_enabled == 0u &&
+           tracker->mtrack_wafex_barrier_ready == 0u);
+    assert(!kwfex_abi10_mtrack_global_opt_in_ready());
+
+    // Old/mixed compiler mode or an unverified executor readback is rejected.
+    assert(!kwfex_abi10_mtrack_activate_opt_in(&cpu, 0u, 1u));
+    assert(!kwfex_abi10_mtrack_activate_opt_in(&cpu, 1u, 0u));
+
+    kwfex_abi10_set_phys_invalidate_hook(invalidate_phys, 0);
+    kwfex_abi10_set_mtrack_mapping_validate_hook(validate_mapping);
+    assert(kwfex_abi10_mtrack_global_opt_in_ready());
+    kwfex_abi10_mtrack_set_writer_hooks(
+        &cpu, KWFEX_MTRACK_WRITER_ALL & ~(1u << 4));
+    assert(!kwfex_abi10_mtrack_activate_opt_in(&cpu, 1u, 1u));
+    assert(tracker->mtrack_enabled == 0u &&
+           tracker->mtrack_wafex_barrier_ready == 0u);
+
+    kwfex_abi10_mtrack_set_writer_hooks(&cpu, KWFEX_MTRACK_WRITER_ALL);
+    assert(kwfex_abi10_mtrack_opt_in_ready(&cpu));
+    assert(kwfex_abi10_mtrack_activate_opt_in(&cpu, 1u, 1u));
+    assert(tracker->mtrack_enabled == 1u &&
+           kwfex_abi10_mtrack_barrier_ready(&cpu) == 1u);
 }
 
 static void test_cross_page_pre_store_span(void) {
@@ -650,6 +685,7 @@ static void test_v1_cross_page_wire_calls(void) {
 int main(void) {
     test_abi_default_off_and_pre_store();
     test_barrier_ready_requires_all_four_inputs();
+    test_opt_in_activation_is_fail_closed();
     test_cross_page_pre_store_span();
     test_v1_bridge_translation_and_unaligned_describe();
     test_v1_late_stale_generation_retirement();

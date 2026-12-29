@@ -45,6 +45,7 @@ _Static_assert(WAFEX_EXT_CACHE_CHAIN_CAP == 64u,
 #define ABI10_PAGE_MASK (ABI10_PAGE_SIZE - 1ULL)
 #define ABI10_CPU_LIMIT 8u
 #define ABI10_MODULE_CAPACITY 262144u
+#define KWFEX_MULTIBLOCK_MTRACK_OPT_IN_V1 0x80000000u
 
 _Static_assert(offsetof(struct kw_cpu, phys_base) == 0, "kw_cpu phys_base ABI changed");
 _Static_assert(offsetof(struct kw_cpu, pgd) == 8, "kw_cpu pgd ABI changed");
@@ -155,6 +156,16 @@ static uint64_t backend_stats[32];
 static uint64_t pfn_rebind_hits;
 static uint64_t dispatch_config_stats[2];
 static uint64_t adapter_diagnostics[10];
+// Opt-in MTrack proof counters. The watched-PC fields count the real KWFEX
+// dispatch, compiler-import, and cache-install callbacks for one exact guest
+// PC; all remain zero until a caller explicitly selects a PC.
+static uint64_t mtrack_watch_pc;
+static uint64_t mtrack_pc_dispatch_entries;
+static uint64_t mtrack_pc_compile_requests;
+static uint64_t mtrack_pc_compile_outputs;
+static uint64_t mtrack_pc_install_callbacks;
+static uint64_t mtrack_pc_install_deliveries;
+static uint64_t mtrack_diag_stats[16];
 static uint64_t phase_stats[9];
 static uint64_t exit_reason_stats[10];
 static uint64_t flush_diag_stats[32];
@@ -200,6 +211,8 @@ uintptr_t kwfex_abi10_signal14_stats(void) {
 }
 #endif
 static uint32_t initialized;
+static uint32_t mtrack_executor_enabled_verified;
+static uint32_t mtrack_opt_in_requested;
 static uint32_t backend_init_failure_stage;
 static uint32_t mode0_enabled;
 static uint32_t multiblock_enabled;
@@ -308,6 +321,14 @@ static struct abi10_cpu_state *state_for(struct kw_cpu *cpu, int create) {
         cpu_states[i].phys_base_valid = 1u;
         cpu_states[i].cache_cursor.last_seq = tracker->code_gen;
         cpu_states[i].cache_cursor.last_as_id = tracker->active_as_id;
+        if (mtrack_opt_in_requested) {
+            if (kwfex_abi10_mtrack_activate_opt_in(cpu, 1u, 1u)) {
+                mtrack_opt_in_requested = 0u;
+            } else {
+                mtrack_opt_in_requested = 0u;
+                mtrack_executor_enabled_verified = 0u;
+            }
+        }
         return &cpu_states[i];
     }
     return 0;
@@ -362,6 +383,8 @@ static const struct abi10_mtrack_wire_hooks_v1 mtrack_wire_hooks_v1 = {
     .write_commit = kwfex_code_write_commit_v1,
 };
 
+static void initialize_backend(void);
+
 static int mtrack_wire_hooks_v1_ready(void) {
     // Volatile loads make the initialized function-pointer bindings an
     // explicit runtime check. No null-frame callback is used as link proof.
@@ -371,11 +394,136 @@ static int mtrack_wire_hooks_v1_ready(void) {
            hooks->write_commit != 0;
 }
 
+// The compiler mode lives in a different Wasm instance. The host passes 1
+// only after creating the pinned C1 compiler with
+// externalMMMTrackCodegen=true (request bit 0x02000000). This export then
+// verifies the linked executor setter/getter and every KWFEX readiness gate.
+__attribute__((export_name("kwfex_abi10_mtrack_enable_opt_in_v1")))
+uint32_t kwfex_abi10_mtrack_enable_opt_in_v1(
+    uint32_t compiler_mtrack_codegen_enabled) {
+    if (!initialized) initialize_backend();
+    if (active_call || compiler_mtrack_codegen_enabled != 1u ||
+        !mtrack_wire_hooks_v1_ready())
+        return 0u;
+
+    struct kw_cpu *only_cpu = 0;
+    uint32_t cpu_count = 0u;
+    for (unsigned i = 0; i < ABI10_CPU_LIMIT; ++i) {
+        if (!cpu_states[i].cpu) continue;
+        only_cpu = cpu_states[i].cpu;
+        ++cpu_count;
+        if (!kwfex_abi10_mtrack_opt_in_ready(only_cpu)) return 0u;
+    }
+    if (cpu_count == 0u) {
+#if defined(KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED) && \
+    KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED
+        // Startup calls this after backend hooks are registered but before
+        // state_for() and the first x86 dispatch. Complete per-CPU gates there.
+        if (!kwfex_abi10_mtrack_global_opt_in_ready()) return 0u;
+        if (WafexSetExternalMMMTrackEnabledV1(1u) != 1 ||
+            WafexExternalMMMTrackEnabledV1() != 1u)
+            return 0u;
+        mtrack_executor_enabled_verified = 1u;
+        mtrack_opt_in_requested = 1u;
+        return 1u;
+#else
+        return 0u;
+#endif
+    }
+    // The paired Wafex ExternalMM runtime is single-CPU. Refuse to partially
+    // arm a CPU set whose executor/global barrier ownership is not specified.
+    if (cpu_count != 1u || !only_cpu) return 0u;
+
+    if (WafexSetExternalMMMTrackEnabledV1(1u) != 1 ||
+        WafexExternalMMMTrackEnabledV1() != 1u)
+        return 0u;
+    if (!kwfex_abi10_mtrack_activate_opt_in(only_cpu, 1u, 1u))
+        return 0u;
+    mtrack_executor_enabled_verified = 1u;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_mtrack_watch_pc_v1")))
+uint32_t kwfex_abi10_mtrack_watch_pc_v1(uint64_t pc) {
+    if (active_call || pc == 0ULL) return 0u;
+    mtrack_watch_pc = pc;
+    mtrack_pc_dispatch_entries = 0ULL;
+    mtrack_pc_compile_requests = 0ULL;
+    mtrack_pc_compile_outputs = 0ULL;
+    mtrack_pc_install_callbacks = 0ULL;
+    mtrack_pc_install_deliveries = 0ULL;
+    return 1u;
+}
+
+// kwfex_abi10_mtrack_diag_v1 returns 16 uint64_t values in this fixed order:
+// schema, mtrack_guard_enabled, cpu_count, mtrack_pages_promoted,
+// mtrack_write_begin_calls, mtrack_write_commit_calls, mtrack_write_rejects,
+// mtrack_write_retries, mtrack_grants_revoked, watched_pc,
+// per-PC dispatch_entries, compile_requests, compile_outputs,
+// install_callbacks, install_deliveries, readiness_capability_mask.
+__attribute__((export_name("kwfex_abi10_mtrack_diag_v1")))
+uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
+    uint64_t cpu_count = 0ULL;
+    uint64_t enabled_count = 0ULL;
+    uint64_t promoted = 0ULL;
+    uint64_t begin_calls = 0ULL;
+    uint64_t commit_calls = 0ULL;
+    uint64_t rejects = 0ULL;
+    uint64_t retries = 0ULL;
+    uint64_t revoked = 0ULL;
+    uint64_t gate_mask = KWFEX_MTRACK_READY_ALL;
+    for (unsigned i = 0; i < ABI10_CPU_LIMIT; ++i) {
+        if (!cpu_states[i].cpu || !cpu_states[i].tracker) continue;
+        struct kwfex_mm_tracker *tracker = cpu_states[i].tracker;
+        ++cpu_count;
+        if (tracker->mtrack_enabled && tracker->mtrack_wafex_barrier_ready)
+            ++enabled_count;
+        promoted += tracker->mtrack_arm_count;
+        begin_calls += tracker->mtrack_write_begin_calls;
+        commit_calls += tracker->mtrack_write_commit_calls;
+        rejects += tracker->mtrack_write_rejects;
+        retries += tracker->mtrack_write_retries;
+        revoked += tracker->mtrack_grants_revoked;
+        gate_mask &= kwfex_abi10_mtrack_wafex_capabilities(cpu_states[i].cpu);
+    }
+    mtrack_diag_stats[0] = 1u; // schema
+    mtrack_diag_stats[1] = mtrack_executor_enabled_verified && cpu_count != 0ULL &&
+                           enabled_count == cpu_count ? 1u : 0u;
+    mtrack_diag_stats[2] = cpu_count;
+    mtrack_diag_stats[3] = promoted;
+    mtrack_diag_stats[4] = begin_calls;
+    mtrack_diag_stats[5] = commit_calls;
+    mtrack_diag_stats[6] = rejects;
+    mtrack_diag_stats[7] = retries;
+    mtrack_diag_stats[8] = revoked;
+    mtrack_diag_stats[9] = mtrack_watch_pc;
+    mtrack_diag_stats[10] = mtrack_pc_dispatch_entries;
+    mtrack_diag_stats[11] = mtrack_pc_compile_requests;
+    mtrack_diag_stats[12] = mtrack_pc_compile_outputs;
+    mtrack_diag_stats[13] = mtrack_pc_install_callbacks;
+    mtrack_diag_stats[14] = mtrack_pc_install_deliveries;
+    mtrack_diag_stats[15] = gate_mask;
+    return (uintptr_t)mtrack_diag_stats;
+}
+
 static void initialize_backend(void) {
     if (initialized) return;
     if (!mtrack_wire_hooks_v1_ready()) __builtin_trap();
-    mode0_enabled = kwfex_mode0_enabled() == 1u;
     uint32_t requested_mode = kwfex_multiblock_enabled();
+    const uint32_t compiler_codegen_enabled =
+        (requested_mode & KWFEX_MULTIBLOCK_MTRACK_OPT_IN_V1) != 0u;
+    requested_mode &= ~KWFEX_MULTIBLOCK_MTRACK_OPT_IN_V1;
+#if defined(KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED) && \
+    KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED
+    // The opt-in high bit travels through the existing Wafex mode import.
+    // Set/read back the executor switch before cache setup can read its
+    // sticky mode getter.
+    if (compiler_codegen_enabled &&
+        WafexSetExternalMMMTrackEnabledV1(1u) == 1 &&
+        WafexExternalMMMTrackEnabledV1() == 1u)
+        mtrack_executor_enabled_verified = 1u;
+#endif
+    mode0_enabled = kwfex_mode0_enabled() == 1u;
     // Older host harnesses passed a boolean multiblock flag. Preserve that
     // input as Mode 2 while keeping the live dispatcher mask strictly 0/2/3.
     if (requested_mode == 1u) requested_mode = 2u;
@@ -407,6 +555,9 @@ static void initialize_backend(void) {
     }
     initialized = 1;
     backend_init_failure_stage = 0u;
+    if (mtrack_executor_enabled_verified &&
+        !kwfex_abi10_mtrack_enable_opt_in_v1(1u))
+        mtrack_executor_enabled_verified = 0u;
 }
 
 void kwfex_abi10_backend_set_cache_invalidator(
@@ -934,6 +1085,8 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
                                   unsigned wasm_capacity, unsigned limit) {
     (void)user_data;
     if (!active_call || !out_decoded) return 0;
+    if (mtrack_watch_pc != 0ULL && pc == mtrack_watch_pc)
+        ++mtrack_pc_compile_requests;
     struct abi10_call *call = active_call;
     if (bytes && length) {
         call->rejected_length = length < sizeof(call->rejected)
@@ -945,7 +1098,8 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
     // The dispatcher has already selected the per-call cap (up to 32 or 64).
     // Preserve its narrower one-instruction limit for writable-code and
     // invalidation bypasses instead of widening it back to the global cap.
-    unsigned bounded_limit = call->force_one_instruction ? 1u : limit;
+    unsigned bounded_limit = (call->force_one_instruction ||
+                              mtrack_executor_enabled_verified) ? 1u : limit;
     if (call->remaining_budget && *call->remaining_budget < bounded_limit)
         bounded_limit = (unsigned)*call->remaining_budget;
     if (!bounded_limit) return 0;
@@ -989,6 +1143,8 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
             (cb > 0u && cb <= length && cb <= 0xffffu) ? cb : 0u;
     }
 #endif
+    if (mtrack_watch_pc != 0ULL && pc == mtrack_watch_pc && result > 0)
+        ++mtrack_pc_compile_outputs;
     return result;
 }
 
@@ -1280,9 +1436,14 @@ static int mode0_install_block(void *opaque, uint64_t guest_pc,
                                WafexSnapshotBlock *out_function,
                                unsigned *out_count, unsigned *out_persistent) {
     ++adapter_install_block_calls;
+    if (mtrack_watch_pc != 0ULL && guest_pc == mtrack_watch_pc)
+        ++mtrack_pc_install_callbacks;
     adapter_install_block_result = WafexExternalCodeCacheAdapterInstallBlock(
         opaque, guest_pc, bytes, length, limit, writable, out_handle,
         out_table_slot, out_function, out_count, out_persistent);
+    if (mtrack_watch_pc != 0ULL && guest_pc == mtrack_watch_pc &&
+        adapter_install_block_result > 0)
+        ++mtrack_pc_install_deliveries;
     return adapter_install_block_result;
 }
 
@@ -1448,7 +1609,8 @@ static int mode0_compile_snapshot_2page(
     } else {
         call->rejected_length = 0u;
     }
-    unsigned bounded_limit = call->force_one_instruction ? 1u : limit;
+    unsigned bounded_limit = (call->force_one_instruction ||
+                              mtrack_executor_enabled_verified) ? 1u : limit;
     if (call->remaining_budget && *call->remaining_budget < bounded_limit)
         bounded_limit = (unsigned)*call->remaining_budget;
     if (!bounded_limit) return 0;
@@ -1686,7 +1848,8 @@ static enum WafexInstallStatus install_snapshot(
         call->rejected_length = 0u;
     }
     unsigned instruction_count = 0;
-    unsigned compile_limit = call->force_one_instruction ? 1u
+    unsigned compile_limit = (call->force_one_instruction ||
+                              mtrack_executor_enabled_verified) ? 1u
         : multiblock_enabled ? 64u : limit;
     if (call->remaining_budget && *call->remaining_budget < compile_limit)
         compile_limit = (unsigned)*call->remaining_budget;
@@ -1845,6 +2008,8 @@ uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs) {
     if (__builtin_expect(!initialized, 0))
         initialize_backend();
     if (!cpu || !regs) return KW_EV_ILLEGAL;
+    if (mtrack_watch_pc != 0ULL && regs->rip == mtrack_watch_pc)
+        ++mtrack_pc_dispatch_entries;
     struct abi10_cpu_state *state = state_for(cpu, 1);
     if (!state) return KW_EV_ILLEGAL;
     if (regs->is_compat || (regs->cs & 0xfff8u) == 0x20u) {

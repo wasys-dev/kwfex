@@ -498,6 +498,49 @@ uint32_t kwfex_abi10_mtrack_barrier_ready(void *cpu) {
            abi10_mtrack_ready_inputs(s) ? 1u : 0u;
 }
 
+int kwfex_abi10_mtrack_opt_in_ready(void *cpu) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    return s && s->tracker.mtrack_writer_hooks == KWFEX_MTRACK_WRITER_ALL &&
+           !s->tracker.mtrack_fail_closed && !s->tracker.mtrack_ring_lost &&
+           g_phys_invalidate != 0 && g_mtrack_mapping_validate != 0;
+}
+
+int kwfex_abi10_mtrack_global_opt_in_ready(void) {
+    return g_phys_invalidate != 0 && g_mtrack_mapping_validate != 0;
+}
+
+int kwfex_abi10_mtrack_activate_opt_in(void *cpu,
+                                       uint32_t compiler_codegen_enabled,
+                                       uint32_t executor_enabled) {
+    struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
+    if (!s || compiler_codegen_enabled != 1u || executor_enabled != 1u ||
+        !kwfex_abi10_mtrack_opt_in_ready(cpu))
+        return 0;
+
+    // Retire every block prepared under an earlier codegen mode before any
+    // page can become guarded. A successful MTrack handshake is therefore
+    // unable to reuse a block lacking pre-store helpers.
+    (void)g_phys_invalidate(g_phys_invalidate_ud, 0ULL, UINT64_MAX);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!abi10_flush_helper_cache_state(s)) WafexFlushExternalMemoryTlb();
+    WafexFlushExternalMemoryTlb();
+
+    s->mtrack_wafex_capabilities = KWFEX_MTRACK_READY_ALL;
+    abi10_mtrack_set_barrier_ready_checked(s, 1u);
+    if (!kwfex_abi10_mtrack_barrier_ready(cpu)) {
+        abi10_mtrack_set_barrier_ready_checked(s, 0u);
+        s->mtrack_wafex_capabilities = 0u;
+        return 0;
+    }
+    kwfex_mm_mtrack_set_enabled(&s->tracker, 1u);
+    if (!s->tracker.mtrack_enabled) {
+        abi10_mtrack_set_barrier_ready_checked(s, 0u);
+        s->mtrack_wafex_capabilities = 0u;
+        return 0;
+    }
+    return 1;
+}
+
 void kwfex_abi10_mtrack_set_writer_hooks(void *cpu, uint32_t hook_mask) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
     if (!s) return;
@@ -552,6 +595,7 @@ static int abi10_mtrack_invalidate_pfn(void *opaque, uint64_t phys_pfn) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!abi10_flush_helper_cache_state(s))
         WafexFlushExternalMemoryTlb();
+    ++s->tracker.mtrack_grants_revoked;
     return 1;
 }
 
@@ -697,6 +741,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
     uint32_t access_kind, uint64_t *out_token) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
     if (!s || !out_token) return KWFEX_ABI10_GUARD_REJECT;
+    ++s->tracker.mtrack_write_begin_calls;
     *out_token = 0ULL;
     if (!kwfex_abi10_mtrack_access_kind_valid(access_kind) || store_len == 0u ||
         va > UINT64_MAX - ((uint64_t)store_len - 1ULL)) {
@@ -705,6 +750,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
         else
             kwfex_mm_on_flush_tlb_all_reason(&s->tracker,
                                              KWFEX_INV_REASON_UNKNOWN_FULL);
+        ++s->tracker.mtrack_write_rejects;
         return KWFEX_ABI10_GUARD_REJECT;
     }
 
@@ -716,6 +762,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
     if (page_count > 2u) {
         if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX)
             abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        ++s->tracker.mtrack_write_rejects;
         return KWFEX_ABI10_GUARD_REJECT;
     }
 
@@ -743,6 +790,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
     }
     if (malformed_desc) {
         abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
+        ++s->tracker.mtrack_write_rejects;
         return KWFEX_ABI10_GUARD_REJECT;
     }
 
@@ -754,6 +802,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
     // and let the caller use its uncached transient slow path.
     if (has_pending) {
         abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
+        ++s->tracker.mtrack_write_rejects;
         return KWFEX_ABI10_GUARD_REJECT;
     }
     if (asid == 0ULL || asid != s->tracker.active_as_id ||
@@ -761,6 +810,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
         abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
         if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX)
             abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        ++s->tracker.mtrack_write_rejects;
         return KWFEX_ABI10_GUARD_REJECT;
     }
 
@@ -773,6 +823,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
             abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
             if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX)
                 abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+            ++s->tracker.mtrack_write_rejects;
             return KWFEX_ABI10_GUARD_REJECT;
         }
         if (!kwfex_mm_mtrack_write_begin(
@@ -780,8 +831,10 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
                 store_len, abi10_mtrack_invalidate_pfn, s, out_token)) {
             abi10_mtrack_fail_closed_pfn(s, phys_pfn);
             *out_token = 0ULL;
+            ++s->tracker.mtrack_write_rejects;
             return KWFEX_ABI10_GUARD_REJECT;
         }
+        ++s->tracker.mtrack_write_retries;
         return KWFEX_ABI10_GUARD_RETRY_ONCE;
     }
 
@@ -791,6 +844,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
         descs[0].mapping_gen != mapping_gen ||
         descs[0].content_gen != content_gen) {
         abi10_mtrack_fail_closed_guarded_span(s, descs, present, page_count);
+        ++s->tracker.mtrack_write_rejects;
         return KWFEX_ABI10_GUARD_REJECT;
     }
     for (uint32_t i = 0; i < page_count; ++i) {
@@ -799,6 +853,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
                 descs[i].phys_pfn)) {
             abi10_mtrack_fail_closed_guarded_span(s, descs, present,
                                                   page_count);
+            ++s->tracker.mtrack_write_rejects;
             return KWFEX_ABI10_GUARD_REJECT;
         }
     }
@@ -815,6 +870,7 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
                 abi10_mtrack_invalidate_pfn, s)) {
             abi10_mtrack_fail_closed_guarded_span(s, descs, present,
                                                   page_count);
+            ++s->tracker.mtrack_write_rejects;
             return KWFEX_ABI10_GUARD_REJECT;
         }
     }
@@ -827,16 +883,20 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_commit(
     uint32_t access_kind) {
     struct kwfex_abi10_cpu_state *s = abi10_lookup(cpu);
     if (!s) return KWFEX_ABI10_GUARD_REJECT;
+    ++s->tracker.mtrack_write_commit_calls;
     if (!kwfex_abi10_mtrack_access_kind_valid(access_kind)) {
         if (phys_pfn != 0ULL && phys_pfn != UINT64_MAX)
             abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        ++s->tracker.mtrack_write_rejects;
         return KWFEX_ABI10_GUARD_REJECT;
     }
     if (!kwfex_mm_mtrack_write_commit(
             &s->tracker, token, asid, va, phys_pfn, mapping_gen, written_len)) {
         abi10_mtrack_fail_closed_pfn(s, phys_pfn);
+        ++s->tracker.mtrack_write_rejects;
         return KWFEX_ABI10_GUARD_TRANSIENT;
     }
+    ++s->tracker.mtrack_write_retries;
     return KWFEX_ABI10_GUARD_RETRY_ONCE;
 }
 
