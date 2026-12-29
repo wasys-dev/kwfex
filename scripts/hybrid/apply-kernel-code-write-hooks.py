@@ -29,6 +29,7 @@ replace_once(
     """#include <asm/tlbflush.h>
 """,
     """#include <asm/tlbflush.h>
+#include <asm/kw_mtrack.h>
 
 /* KWFEX-only bridge; defined by kwfex_abi10_forwarders.c. */
 extern void kw_flush_tlb_mm(struct kw_cpu *cpu);
@@ -195,9 +196,15 @@ replace_once(
     "kw_wrote_user(iter_to, len); /* iterator zero */",
 )
 
-# Keep all existing post-write notifications and add the synchronous barrier
-# directly before each pinned kernel mutation.
+# Add the synchronous barrier before each pinned mutation while preserving
+# the kernel patch's exact-PFN post-write notification.
 fault = linux / "arch/wasm/mm/fault.c"
+replace_once(
+    fault,
+    "#include <asm/kwcpu.h>\n",
+    "#include <asm/kwcpu.h>\n#include <asm/kw_mtrack.h>\n",
+    "#include <asm/kw_mtrack.h>",
+)
 replace_once(
     fault,
     """\t\tif (!p)
@@ -269,7 +276,7 @@ replace_once(
 replace_once(
     futex,
     "#include <asm/errno.h>\n",
-    "#include <asm/errno.h>\n#include <asm/kw_mtrack.h>\n",
+    "#include <asm/errno.h>\n#include <asm/cacheflush.h>\n#include <asm/kw_mtrack.h>\n",
     "#include <asm/kw_mtrack.h>",
 )
 
@@ -330,15 +337,15 @@ replace_once(
 )
 replace_once(
     process_vm,
-    """\t\tif (vm_write)
+    """\t\tif (vm_write) {
 \t\t\tcopied = copy_page_from_iter(page, offset, copy, iter);
-\t\telse""",
+\t\t\tflush_dcache_page(page);
+\t\t} else""",
     """\t\tif (vm_write) {
 \t\t\tvoid *dest = page_address(page) + offset;
 \t\t\tkw_before_user_write(dest, copy);
 \t\t\tcopied = copy_page_from_iter(page, offset, copy, iter);
-\t\t\tif (copied)
-\t\t\t\tkw_wrote_user(dest, copied);
+\t\t\tflush_dcache_page(page);
 \t\t} else""",
     "kw_before_user_write(dest, copy); /* process_vm_access pre-store */",
 )

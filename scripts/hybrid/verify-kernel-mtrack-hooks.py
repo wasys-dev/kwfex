@@ -48,6 +48,8 @@ checks = {
                          "kw_x64_code_pre_write(wasm_kw_cpu,", 1),
     "bridge_mapping_change": (root / "arch/wasm/kernel/x86_cpu.c",
                               "kw_x64_code_mapping_changed(wasm_kw_cpu,", 1),
+    "process_vm_post_write": (root / "mm/process_vm_access.c",
+                              "flush_dcache_page(page);", 1),
 }
 
 for name, (path, marker, minimum) in checks.items():
