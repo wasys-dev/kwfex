@@ -47,7 +47,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
   mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, checkTableTamper = true,
   entryPcModules = false, framePc = false, reuseInstances = false, plainExactModules = false,
-  plainStateless = false} = {}) {
+  plainStateless = false, frameInstanceLru = false, frameInstanceMax = 8192, frameProtected = 0} = {}) {
   if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
     throw new TypeError('mem32Table32 must be a boolean when provided');
@@ -88,7 +88,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
                            fastInstantiate, validateImports, checkTableTamper, entryPcModules, framePc, reuseInstances,
-                           plainExactModules, plainStateless});
+                           plainExactModules, plainStateless, frameInstanceLru, frameInstanceMax, frameProtected});
     host.collected = collected;
     compileFn = host.imports.kw_host_jit_compile;
     freeFn = host.imports.kw_host_jit_free;
@@ -239,6 +239,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   fastInstantiate = true, validateImports = false, checkTableTamper = true,
   moduleCache = false, moduleCacheMax = 1024, entryPcModules = false,
   framePc = false, reuseInstances = false, plainExactModules = false, plainStateless = false,
+  frameInstanceLru = false, frameInstanceMax = 8192, frameProtected = 0,
   entryPcModuleMaxEntries = 24576, entryPcModuleMaxBytes = 64 * 1024 * 1024}) {
   if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
   if (typeof framePc !== 'boolean' || typeof reuseInstances !== 'boolean' ||
@@ -248,6 +249,11 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     throw new TypeError('Plain exact modules require the dedicated entry PC host');
   if (typeof plainStateless !== 'boolean' || (plainStateless && (!plainExactModules || !reuseInstances)))
     throw new TypeError('Plain stateless reuse requires plain exact modules and instance reuse');
+  if (typeof frameInstanceLru !== 'boolean' ||
+      (frameInstanceLru && (!framePc || !reuseInstances || !entryPcModules)) ||
+      !Number.isSafeInteger(frameInstanceMax) || frameInstanceMax < 0 || frameInstanceMax > 8192 ||
+      !Number.isSafeInteger(frameProtected) || frameProtected < 0 || frameProtected >= Math.max(frameInstanceMax,1))
+    throw new TypeError('Frame instance LRU requires frame reuse and a bounded capacity');
   if (!Number.isSafeInteger(entryPcModuleMaxEntries) || entryPcModuleMaxEntries < 0 || entryPcModuleMaxEntries > 24576 ||
       !Number.isSafeInteger(entryPcModuleMaxBytes) || entryPcModuleMaxBytes < 0 || entryPcModuleMaxBytes > 64 * 1024 * 1024)
     throw new RangeError('Invalid entry PC module cache limits');
@@ -332,10 +338,10 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   // avoiding per-block WeakMap + template-string key + Map lookup overhead.
   // The opt-in path binds a stable import bag once for this host. No
   // instance or import environment is shared with another host.
-  const fixedRuntime = plainStateless ? Object.freeze({...runtime}) : runtime;
+  const fixedRuntime = (plainStateless || frameInstanceLru) ? Object.freeze({...runtime}) : runtime;
   const instantiateBlock = (fastInstantiate && typeof createMemoryBlockInstantiator === 'function')
     ? createMemoryBlockInstantiator(memory, fixedRuntime, instOpts)
-    : (compiled) => instantiateMemoryBlock(compiled, memory, runtime, instOpts);
+    : (compiled) => instantiateMemoryBlock(compiled, memory, fixedRuntime, instOpts);
   // This capability certifies that (compiled, base) binds a fresh immutable
   // i64 global. JS otherwise silently ignores an extra argument.
   if (entryPcModules && (typeof instantiateBlock !== 'function' || instantiateBlock.supportsEntryPc !== true))
@@ -524,11 +530,19 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   // This opt-in is for the fixed, host-local import bag only. Never share
   // WebAssembly.Instance across a VM, Worker, memory, or table boundary.
   let reused = 0, movedReuse = 0, retained = 0, stateful = 0;
+  // Only references owned by this host are evicted. Published slots retain
+  // their own run functions, so eviction cannot invalidate a live slot.
+  const frameLru = frameInstanceLru ? new Map() : null;
+  // Keep a scan-resistant first-use segment and rotate only the tail.
+  // Both segments share the existing instance cap, including plain leases.
+  let pinnedFrames = 0;
+  const frameCounts = frameInstanceLru ? {created:0, reused:0, admissions:0, promotions:0, evictions:0} : null;
   const entryPcStats = () => ({
     enabled: entryPcModules, hits: entryPcHits, moved: entryPcMoved, misses: entryPcMisses,
     plain: entryPcPlain, held: entryPcBytes, entries: entryPcEntries, evictions: 0,
     compiles: entryPcCompiles, instances: entryPcInstances, admissionRejects: entryPcAdmissionRejects,
     invalid: entryPcInvalid, closed: entryPcClosed, reused, movedReuse, retained, stateful,
+    ...(frameCounts ? {frameInstances:{...frameCounts, entries:frameLru.size+pinnedFrames, maxEntries:frameInstanceMax}} : {}),
     plainExact: plainExactModules ? {hits:plainHits, installedHits:plainInstalledHits, misses:plainMisses,
       entries:plainEntries, held:plainBytes, admissionRejects:plainAdmissionRejects,
       stateless:plainStateless, reused:plainReused, retained:plainRetained, active:plainActive,
@@ -537,6 +551,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   const closeEntryPc = () => {
     if (!entryPcBuckets || entryPcClosed) return;
     entryPcBuckets.clear();
+    frameLru?.clear();
+    pinnedFrames = 0;
     retained = 0;
     entryPcEntries = 0;
     entryPcBytes = 0;
@@ -635,6 +651,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
           // Only a frame-sourced entry tolerates a change of address.
           const moved = entry.base !== base;
           return {compiled:entry.compiled, base, frame, moved,
+            ...(frameInstanceLru && frame ? {frameRecord:entry} : {}),
             cached:frame || !moved ? entry.instance : null};
         }
       }
@@ -644,7 +661,11 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     const compiled = new WebAssembly.Module(bytes.subarray(0, end));
     validateCompiledImports(compiled);
     validateEntryPcImports(compiled, !frame, frame);
-    return {compiled, base, hash, bytes, end, frame, shareable};
+    // A frame instance can be shared only with the same fixed import bag.
+    // In particular, a tail table must be this host's live publishing table.
+    const frameReusable = frameInstanceLru && frame && shareable && plainImportsFixed(compiled);
+    return {compiled, base, hash, bytes, end, frame, shareable,
+      ...(frameInstanceLru && frame ? {frameReusable} : {})};
   };
   const admitEntryModule = (entry, instance) => {
     if ((!entry.plain && entry.base === undefined) || !entry.bytes) return null;
@@ -660,9 +681,11 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     const record = entry.plain
       ? {compiled:entry.compiled, plain:true, frame:false, bytes:entry.bytes}
       : {compiled: entry.compiled, base: entry.base, frame:entry.frame, bytes: entry.bytes.slice(0, entry.end)};
+    if (frameInstanceLru && entry.frame) record.frameReusable = entry.frameReusable;
     // Instance count and bytes are bounded independently of table capacity.
     if (!entry.plain && reuseInstances && !entry.shareable) ++stateful;
-    if (!entry.plain && reuseInstances && entry.shareable && retained < 8192) {
+    if (!entry.plain && reuseInstances && entry.shareable && retained < 8192 &&
+        (!frameInstanceLru || !entry.frame || (entry.frameReusable && frameLru.size+pinnedFrames < frameInstanceMax))) {
       record.instance = instance;
       ++retained;
     }
@@ -808,6 +831,38 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         if (entryPc.base === undefined) ++entryPcPlain;
         if (entryPc.plain && entryPc.hit) ++plainInstalledHits;
         const admitted = (entryPc.base !== undefined || entryPc.plain) ? admitEntryModule(entryPc, instance) : null;
+        if (frameInstanceLru && entryPc.frame) {
+          if (entryPc.cached) ++frameCounts.reused; else ++frameCounts.created;
+          const owner = entryPc.frameRecord ?? admitted;
+          if (owner?.frameReusable && !owner.pinnedFrame) {
+            if (!owner.instance) {
+              if ((frameLru.size+pinnedFrames >= frameInstanceMax || retained >= 8192) && frameLru.size) {
+                const victim = frameLru.keys().next().value;
+                frameLru.delete(victim);
+                victim.instance = null;
+                --retained;
+                ++frameCounts.evictions;
+              }
+              if (frameLru.size+pinnedFrames < frameInstanceMax && retained < 8192) {
+                owner.instance = instance;
+                ++retained;
+              }
+            }
+            if (owner.instance === instance) {
+              if (!frameLru.has(owner)) {
+                ++frameCounts.admissions;
+                if (entryPc.frameRecord) ++frameCounts.promotions;
+              }
+              frameLru.delete(owner);
+              if (pinnedFrames < frameProtected) {
+                owner.pinnedFrame = true;
+                ++pinnedFrames;
+              } else {
+                frameLru.set(owner,true);
+              }
+            }
+          }
+        }
         if (plainStateless && entryPc.plain) {
           const owner = entryPc.plainRecord ?? admitted;
           if (owner?.instance === instance) {

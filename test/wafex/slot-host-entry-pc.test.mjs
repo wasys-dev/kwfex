@@ -411,3 +411,111 @@ test('plain lease follows live tail-table contents and excludes a foreign table'
     assert.equal(host.entryPcStats().plainExact.reused,Number(same));
   }
 });
+
+test('frame instance LRU promotes verified modules without disturbing live slots', () => {
+  assert.throws(()=>setup({frameInstanceLru:true}), /Frame instance LRU/);
+  assert.throws(()=>setup({framePc:true,reuseInstances:true,frameInstanceLru:true,
+    frameInstanceMax:8193}), /bounded capacity/);
+  const opts={framePc:true,reuseInstances:true,frameInstanceLru:true,frameInstanceMax:1};
+  const one=setup(opts), two=setup(opts);
+  const a=0x400100n, b=0x1234500100n;
+  const first=moduleBytes({bound:false,delta:5}), second=moduleBytes({bound:false,delta:9});
+  assert.equal(one.install(frameTag(first,a),0),0);
+  const active=one.table.get(0);
+  assert.equal(one.install(frameTag(second,a),1),0); // evict only the cache reference
+  assert.equal(active(),5n);
+  assert.equal(one.table.get(1)(),9n);
+  one.free(1);
+  assert.equal(one.install(frameTag(first,b),1),0); // promote the old Module
+  assert.notEqual(one.table.get(1),active);
+  assert.equal(one.table.get(1)(),5n);
+  assert.equal(active(),5n);
+  one.free(0);
+  assert.equal(one.install(frameTag(first,a),0),0);
+  assert.equal(one.table.get(0),one.table.get(1));
+  assert.equal(two.install(frameTag(first,a),0),0);
+  assert.notEqual(two.table.get(0),one.table.get(0));
+  assert.deepEqual(one.host.entryPcStats().frameInstances,
+    {created:3,reused:1,admissions:3,promotions:1,evictions:2,entries:1,maxEntries:1});
+  assert.equal(one.seen[0],one.seen[2]); // same Module, fresh Instance after eviction
+  assert.equal(one.seen.length,3);
+  one.free(0); one.free(1); two.free(0);
+  for (const {host} of [one,two]) {
+    host.assertShutdown();
+    assert.equal(host.entryPcStats().frameInstances.entries,0);
+    host.dispose();
+  }
+});
+
+test('frame LRU excludes private state and foreign tail tables', () => {
+  const raw=moduleBytes({bound:false});
+  const at=8+7+4;
+  const stateful=Uint8Array.from([...raw.slice(0,at),...section(6,[1,0x7f,1,0x41,0,0x0b]),...raw.slice(at)]);
+  const opts={framePc:true,reuseInstances:true,frameInstanceLru:true,frameInstanceMax:1};
+  const state=setup(opts), pc=0x400100n;
+  for (const addr of [pc,pc+1n]) {
+    assert.equal(state.install(frameTag(stateful,addr)),0); state.free(0);
+  }
+  assert.equal(state.seen.length,2);
+  assert.equal(state.host.entryPcStats().frameInstances.entries,0);
+  state.host.assertShutdown(); state.host.dispose();
+
+  const caller=Uint8Array.from([...header,...type,
+    ...section(2,[1,...str('env'),...str('__indirect_function_table'),1,0x70,0,2]),
+    ...func,...exp(0),...section(10,[1,7,0,0x41,1,0x11,0,0,0x0b])]);
+  for (const same of [true,false]) {
+    const makeTable=()=>new WebAssembly.Table({element:'anyfunc',initial:2});
+    const table=makeTable(), imported=same ? table : makeTable();
+    imported.set(1,new WebAssembly.Instance(new WebAssembly.Module(
+      moduleBytes({bound:false,delta:5}))).exports.run);
+    const {host,install,free,seen}=setup({...opts,table,general:true,tailChaining:true,
+      runtime:{__indirect_function_table:imported}});
+    assert.equal(install(frameTag(caller,pc)),0);
+    assert.equal(table.get(0)(),5n); free(0);
+    assert.equal(install(frameTag(caller,pc+1n)),0);
+    assert.equal(table.get(0)(),5n); free(0);
+    assert.equal(seen.length,same ? 1 : 2);
+    assert.equal(host.entryPcStats().frameInstances.reused,Number(same));
+    host.assertShutdown(); host.dispose();
+  }
+});
+
+test('failed publication cannot evict or promote a frame instance', () => {
+  const rawTable=new WebAssembly.Table({element:'anyfunc',initial:2});
+  let fail=false;
+  const table={length:2,get:i=>rawTable.get(i),set:(i,v)=>{
+    if (fail && v!==null) { fail=false; throw Error('publication failed'); }
+    rawTable.set(i,v);
+  }};
+  const {host,install,free,seen}=setup({table,framePc:true,reuseInstances:true,
+    frameInstanceLru:true,frameInstanceMax:1});
+  const a=frameTag(moduleBytes({bound:false,delta:5}),0x400100n);
+  const b=frameTag(moduleBytes({bound:false,delta:9}),0x400100n);
+  assert.equal(install(a),0); const first=rawTable.get(0); free(0);
+  fail=true; assert.equal(install(b),-1);
+  fail=true; assert.equal(install(a),-1);
+  assert.deepEqual(host.entryPcStats().frameInstances,
+    {created:1,reused:0,admissions:1,promotions:0,evictions:0,entries:1,maxEntries:1});
+  assert.equal(install(a),0);
+  assert.equal(rawTable.get(0),first);
+  assert.equal(seen.length,2); // the failed B publication was never retained
+  free(0); host.assertShutdown(); host.dispose();
+});
+
+test('a protected segment survives rotating scans inside the instance cap', () => {
+  const vm=setup({framePc:true,reuseInstances:true,frameInstanceLru:true,frameInstanceMax:2,frameProtected:1});
+  const tag=d=>frameTag(moduleBytes({bound:false,delta:d}),0x1234500100n);
+  const run=d=>{
+    assert.equal(vm.install(tag(d),0),0);
+    const f=vm.table.get(0);
+    assert.equal(f(),BigInt(d));
+    vm.free(0);
+    return f;
+  };
+  const first=run(3), second=run(4);
+  run(5);
+  assert.equal(run(3),first);
+  assert.notEqual(run(4),second);
+  assert.equal(vm.host.entryPcStats().frameInstances.entries,2);
+  assert.equal(vm.host.entryPcStats().frameInstances.evictions,2);
+});
