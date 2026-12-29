@@ -235,6 +235,7 @@ static uint64_t cir_chain_diag[4];
 static uint32_t cir_chain_requested;
 static uint64_t cir_preval_diag[2];
 static uint32_t cir_preval_requested;
+static uint32_t cir_tail_path_requested;
 static uint32_t cir_first_requested;
 static uint64_t cir_first_diag[3];
 static uint64_t cir_trace_count_out;
@@ -1516,6 +1517,7 @@ static int initialize_mode0_cache(void) {
         if (!WafexCirSidecarSetGhostEnabled(&cir_sidecar, cir_ghost_requested)) return 0;
         if (!WafexCirSidecarSetAntiChurnEnabled(&cir_sidecar, cir_anti_churn_requested)) return 0;
         if (!WafexCirSidecarSetChainMode(&cir_sidecar, cir_chain_requested)) return 0;
+        if (!WafexCirSidecarSetTailPathEnabled(&cir_sidecar, cir_tail_path_requested)) return 0;
         cir_sidecar.early_enabled = cir_first_requested;
         if (!WafexCirSidecarSetPrevalEnabled(&cir_sidecar, cir_preval_requested)) return 0;
         _Static_assert(sizeof(snapshot_hooks) >= WAFEX_SNAPSHOT_DISPATCH_CIR_SIDECAR_SIZE,
@@ -2242,6 +2244,22 @@ uintptr_t kwfex_abi10_cir_chain_stats(void) {
     cir_chain_diag[2] = cir_sidecar.stats.chain_hint_hits;
     cir_chain_diag[3] = cir_sidecar.stats.chain_cross_page_hits;
     return (uintptr_t)cir_chain_diag;
+}
+
+_Static_assert(WafexTailPathCount == 34, "tail path observer ABI");
+// Quiescent, default-off CIR diagnostic control. Counters survive toggling.
+__attribute__((export_name("kwfex_abi10_tail_path_set_enabled")))
+uint32_t kwfex_abi10_tail_path_set_enabled(uint32_t enabled) {
+    if (enabled > 1u || active_call) return 0u;
+    if (initialized && !WafexCirSidecarSetTailPathEnabled(&cir_sidecar, enabled))
+        return 0u;
+    cir_tail_path_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_tail_path_stats")))
+uintptr_t kwfex_abi10_tail_path_stats(void) {
+    return (uintptr_t)cir_sidecar.tail_path_stats;
 }
 
 __attribute__((export_name("kwfex_abi10_cir_first_set_enabled")))
