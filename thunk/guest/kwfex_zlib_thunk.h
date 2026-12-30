@@ -1,16 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Opt-in x86-64 guest library wrapper for bounded libz checksum pair
- * (crc32 / adler32) with ordinary zlib ABI.
+ * (crc32 / adler32) with ordinary zlib ABI and C1 v1 wire-packet adapter
+ * (THUNK-ABI-CONTRACT-V1.md).
  *
- * Design invariants (UPSTREAM-THUNK-20261230):
+ * Design invariants (UPSTREAM-THUNK-20261230 + THUNK-ABI-CONTRACT-V1):
  * - Default DISABLED; disabled baseline always routes to original guest libz.
- * - Explicit unavailable / error fallback back to original guest libz;
- *   fallback calls are NEVER counted as thunk successes.
+ * - Explicit unavailable / fault / reject fallback back to original guest
+ *   libz; fallback calls are NEVER counted as thunk successes.
  * - No global opcode takeover, no FEX/wafex dependency, no kernel ABI change.
- * - Transport layer is abstracted behind kwfex_thunk_transport_t pending
- *   C1's thunk/abi/ fixed-width byte packet contract (no arbitrary host
- *   pointers or callback IDs in wire descriptors).
+ * - Wire packet is byte-by-byte LE (32 B request / 20 B response, magic "KWTK",
+ *   abi_version=1, hard bound 1,048,576 B); zero host pointers or callback IDs.
+ * - Transport mechanism remains reserved behind pluggable hooks.
  */
 #ifndef KWFEX_ZLIB_THUNK_H
 #define KWFEX_ZLIB_THUNK_H
@@ -34,8 +35,34 @@ typedef unsigned long uLong;
 typedef size_t z_size_t;
 #endif
 
-#define KWFEX_THUNK_GUEST_CONTRACT_VERSION 1u
-#define KWFEX_THUNK_GUEST_DEFAULT_MAX_CHUNK_BYTES (1024u * 1024u)
+/* Canonical v1 wire-packet constants matching THUNK-ABI-CONTRACT-V1.md. */
+#define KWFEX_THUNK_V1_ABI_VERSION 1u
+#define KWFEX_THUNK_V1_REQ_BYTES   32u
+#define KWFEX_THUNK_V1_RESP_BYTES  20u
+#define KWFEX_THUNK_V1_MAX_LEN     1048576u /* 1 MiB hard per-call wire bound */
+
+#define KWFEX_THUNK_V1_OP_INVALID  ((uint16_t)0u)
+#define KWFEX_THUNK_V1_OP_CRC32    ((uint16_t)1u)
+#define KWFEX_THUNK_V1_OP_ADLER32  ((uint16_t)2u)
+
+#define KWFEX_THUNK_V1_STATUS_OK                  ((uint16_t)0u)
+#define KWFEX_THUNK_V1_STATUS_DISABLED            ((uint16_t)1u)
+#define KWFEX_THUNK_V1_STATUS_UNAVAILABLE         ((uint16_t)2u)
+#define KWFEX_THUNK_V1_STATUS_INVALID_VERSION     ((uint16_t)3u)
+#define KWFEX_THUNK_V1_STATUS_INVALID_OP          ((uint16_t)4u)
+#define KWFEX_THUNK_V1_STATUS_INVALID_FLAGS       ((uint16_t)5u)
+#define KWFEX_THUNK_V1_STATUS_BOUNDS_EXCEEDED     ((uint16_t)6u)
+#define KWFEX_THUNK_V1_STATUS_GUEST_FAULT         ((uint16_t)7u)
+#define KWFEX_THUNK_V1_STATUS_TRUNCATED_PACKET    ((uint16_t)8u)
+#define KWFEX_THUNK_V1_STATUS_ADDR_OVERFLOW       ((uint16_t)9u)
+#define KWFEX_THUNK_V1_STATUS_INVALID_MAGIC       ((uint16_t)10u)
+#define KWFEX_THUNK_V1_STATUS_INVALID_PACKET_SIZE ((uint16_t)11u)
+#define KWFEX_THUNK_V1_STATUS_INVALID_ARGUMENT    ((uint16_t)12u)
+#define KWFEX_THUNK_V1_STATUS_INVALID_STATUS      ((uint16_t)13u)
+
+/* Legacy guest-wrapper aliases kept for source compatibility. */
+#define KWFEX_THUNK_GUEST_CONTRACT_VERSION KWFEX_THUNK_V1_ABI_VERSION
+#define KWFEX_THUNK_GUEST_DEFAULT_MAX_CHUNK_BYTES KWFEX_THUNK_V1_MAX_LEN
 
 typedef enum kwfex_thunk_op {
   KWFEX_THUNK_OP_CRC32 = 1u,
@@ -49,13 +76,13 @@ typedef enum kwfex_thunk_status {
   KWFEX_THUNK_STATUS_INVALID_ARG = 3,
   KWFEX_THUNK_STATUS_OVERFLOW = 4,
   KWFEX_THUNK_STATUS_TRANSPORT_ERROR = 5,
+  KWFEX_THUNK_STATUS_GUEST_FAULT = 6,
+  KWFEX_THUNK_STATUS_BOUNDS_EXCEEDED = 7,
+  KWFEX_THUNK_STATUS_BAD_RESPONSE = 8,
 } kwfex_thunk_status_t;
 
 /*
- * Width-independent descriptor passed to the pluggable transport adapter.
- * Carries ONLY guest virtual address + length + op + seed (never host
- * pointers or callback IDs). Once C1 publishes thunk/abi/, the concrete
- * adapter serializes this into the versioned fixed-width byte packet.
+ * Width-independent local call descriptor (never serialized via struct cast).
  */
 typedef struct kwfex_thunk_call_desc {
   uint32_t version;
@@ -67,10 +94,24 @@ typedef struct kwfex_thunk_call_desc {
 } kwfex_thunk_call_desc_t;
 
 /*
- * Transport adapter return convention:
- *   0  -> executed by thunk service; *out_checksum holds exact 32-bit result
- *   1  -> explicit unavailable; caller MUST fall back to original guest libz
- *  <0  -> transport error; caller MUST fall back to original guest libz
+ * Reserved v1 byte-packet transport hook (preferred):
+ *   Receives an exact 32-byte LE request packet and writes the 20-byte LE
+ *   response packet + *resp_bytes_out.
+ *   Return value:
+ *     0  -> response bytes are present in resp[0..*resp_bytes_out)
+ *    >0  -> explicit unavailable (fall back to original guest libz)
+ *    <0  -> transport error (fall back to original guest libz)
+ */
+typedef int (*kwfex_thunk_submit_packet_fn)(
+    void *ctx,
+    const uint8_t req[KWFEX_THUNK_V1_REQ_BYTES],
+    uint32_t req_len,
+    uint8_t resp[KWFEX_THUNK_V1_RESP_BYTES],
+    uint32_t *resp_bytes_out);
+
+/*
+ * Optional descriptor transport hook (used only when submit_packet is NULL).
+ *   0 -> executed; 1 -> unavailable; <0 -> transport error.
  */
 typedef int (*kwfex_thunk_submit_fn)(
     void *ctx,
@@ -79,6 +120,7 @@ typedef int (*kwfex_thunk_submit_fn)(
 
 typedef struct kwfex_thunk_transport {
   void *ctx;
+  kwfex_thunk_submit_packet_fn submit_packet;
   kwfex_thunk_submit_fn submit;
 } kwfex_thunk_transport_t;
 
@@ -98,7 +140,10 @@ typedef struct kwfex_thunk_guest_fallbacks {
 typedef struct kwfex_thunk_guest_config {
   /* Opt-in only; 0 keeps the disabled baseline active. */
   int enabled;
-  /* Upper bound per single transport submission (0 -> default 1 MiB). */
+  /*
+   * Upper bound per single transport submission. 0 selects the hard wire cap
+   * (1,048,576 B); values > KWFEX_THUNK_V1_MAX_LEN are clamped to it.
+   */
   uint64_t max_chunk_bytes;
   kwfex_thunk_transport_t transport;
   kwfex_thunk_guest_fallbacks_t fallbacks;
@@ -111,12 +156,37 @@ typedef struct kwfex_thunk_guest_stats {
   uint64_t bytes_thunked;
   uint64_t fallback_disabled;
   uint64_t fallback_unavailable;
+  uint64_t fallback_guest_fault;
   uint64_t fallback_invalid;
   uint64_t fallback_overflow;
+  uint64_t fallback_bad_response;
   uint64_t fallback_transport_error;
   uint64_t bytes_fallback;
   int last_status;
+  uint16_t last_wire_status;
 } kwfex_thunk_guest_stats_t;
+
+/*
+ * Guest-local v1 wire packet serializer/decoder (bit-exact match to
+ * THUNK-ABI-CONTRACT-V1.md; pure byte shifts, zero struct casts).
+ * Returns a KWFEX_THUNK_V1_STATUS_* value.
+ */
+uint16_t kwfex_thunk_guest_v1_encode_request(
+    uint8_t *dst,
+    uint32_t dst_capacity,
+    uint16_t op_id,
+    uint32_t flags,
+    uint64_t guest_buf_addr,
+    uint32_t init_checksum,
+    uint32_t length);
+
+uint16_t kwfex_thunk_guest_v1_decode_response(
+    const uint8_t *src,
+    uint32_t src_bytes,
+    uint16_t expected_op_id,
+    uint16_t *out_op_id,
+    uint16_t *out_status,
+    uint32_t *out_result_checksum);
 
 /* Explicit lifecycle / configuration (default global state is disabled). */
 void kwfex_thunk_guest_reset(void);
