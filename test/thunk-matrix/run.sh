@@ -6,8 +6,8 @@ mkdir -p results inputs/thunk
 node test/thunk-matrix/stage.mjs
 ln -s "$PWD/copy/up" inputs/up
 for pass in 1 2; do
-  order=(direct scalar braided gated fast)
-  if [[ $pass == 2 ]]; then order=(fast gated braided scalar direct); fi
+  order=(direct scalar braided gated fast borrow)
+  if [[ $pass == 2 ]]; then order=(borrow fast gated braided scalar direct); fi
   for mode in "${order[@]}"; do
     cpu=thunk
     case "$mode" in

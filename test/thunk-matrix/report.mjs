@@ -3,7 +3,7 @@ import {readFileSync as read} from "node:fs";
 import {crc32} from "node:zlib";
 import assert from "node:assert/strict";
 const width = process.argv[2];
-const modes = ["direct","scalar","braided","gated","fast"];
+const modes = ["direct","scalar","braided","gated","fast","borrow"];
 const cases = new Map();
 for (const [size,n] of [[64,4096],[1024,1024],[4095,512],[4096,512],
                         [8192,256],[65536,64],[524288,8]]) {
@@ -65,8 +65,19 @@ for (const mode of modes) for (const pass of [1,2]) {
   assert.equal(bad,"fixture");
   assert.equal(times.length,5);
   assert.ok(times.every(t=>Number.isSafeInteger(t)&&t>0));
-  assert.deepEqual(counts, mode==="direct" ? {} :
-    {calls_total:40,thunk_ok:40,thunk_chunks:40,bytes_thunked:41943040});
+  // This CPython also checks the seven-byte member name and initializes
+  // the running CRC with an empty buffer on each open. The old gate logs
+  // the empty call but only accounts nonempty bytes as fallback.
+  const body = {calls_total:40,thunk_ok:40,thunk_chunks:40,bytes_thunked:41943040};
+  const expectedZip = {
+    direct: {},
+    scalar: {calls_total:50,thunk_ok:45,thunk_chunks:45,bytes_thunked:41943075},
+    gated: {...body,calls_total:50,bytes_fallback:35,fallback_below_threshold:5},
+    fast: body,
+    borrow: body,
+  };
+  assert.deepEqual(counts,expectedZip[mode==="braided" ? "scalar" : mode]);
+  console.log("ZIP_OK",mode,pass,crc,bad,JSON.stringify(counts));
   (zip[mode] ??= []).push(...times);
   console.log("PASS",width,mode,pass,{served,countedFallback,skipped,halt:run.exit.code});
 }
@@ -75,13 +86,13 @@ const median = xs => {
   return (a[4]+a[5])/2;
 };
 console.log("### Linux CPython, memory"+width+", median ns/call (two reversed boots)");
-console.log("|case|"+modes.join("|")+"|stock / last|");
-console.log("|---|"+"---:|".repeat(modes.length+1));
+console.log("|case|"+modes.join("|")+"|stock / borrow|fast / borrow|");
+console.log("|---|"+"---:|".repeat(modes.length+2));
 for (const [key,c] of cases) {
   const ns=modes.map(mode=>median(c.samples[mode]));
-  console.log("|"+key+"|"+ns.map(t=>t.toFixed(1)).join("|")+"|"+(ns[0]/ns.at(-1)).toFixed(2)+"x|");
+  console.log("|"+key+"|"+ns.map(t=>t.toFixed(1)).join("|")+"|"+(ns[0]/ns.at(-1)).toFixed(2)+"x|"+(ns.at(-2)/ns.at(-1)).toFixed(2)+"x|");
 }
 
 const elapsed = modes.map(mode=>median(zip[mode])/1e6);
 console.log("|zipfile.testzip 8 MiB (ms)|"+elapsed.map(t=>t.toFixed(2)).join("|")+"|"+
-  (elapsed[0]/elapsed.at(-1)).toFixed(2)+"x|");
+  (elapsed[0]/elapsed.at(-1)).toFixed(2)+"x|"+(elapsed.at(-2)/elapsed.at(-1)).toFixed(2)+"x|");

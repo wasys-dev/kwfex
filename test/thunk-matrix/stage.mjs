@@ -24,7 +24,14 @@ for (const [name, hash] of Object.entries(wrappers)) {
   assert.ok(!image.entries.has(path));
   image.entries.set(path, {mode:0o100755, data});
 }
+const config = new Set(read("fresh/thunk/up/build.txt","utf8").split("\n"));
+for (const field of ["mode=borrow","crc_word_bytes=4",
+                     "reader=875950b735a36e3a628d6561d4936860d9b7de45",
+                     "service=20ddf732b051be0281f6e39b7e7d5ced1288692d"])
+  assert.ok(config.has(field),field);
 const kernels = {
+  "fresh/thunk/up": ["fcfe769d55f9f941e5d6d419cea0b5909a577699148d93fe46ed6a71c95518e4",
+                     "a67ac351ca4cbcacbade672e340ffa19a2fd47eb6270c060937e8b13f5f3c33e"],
   "copy/up": ["fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24",
               "bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505"],
   "old/thunk/up": ["478c57e5a47e65b6d98068e94e0b0013dd0b03639727db4b74ec492d979a18dc",

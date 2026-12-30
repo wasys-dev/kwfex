@@ -65,6 +65,12 @@ jobs:
           run-id: '52732242022'
           name: upstream-linux-0efc023c4a9b134c867de5497567b3302ea61450
           path: copy
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52740074086'
+          name: upstream-linux-65ce23f1a2192ca1d82fb444fd1accfa7e958769
+          path: fresh
       - run: test/thunk-matrix/run.sh ${{ matrix.width }}
       - uses: actions/upload-artifact@v4
         if: always()
