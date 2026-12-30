@@ -130,21 +130,21 @@ try {
   const setup = await sh(cfg.setup, "root");
   log("booted; setup exit " + setup.exitCode + " " + text(setup.stdout) + text(setup.stderr));
 
-  // Concurrent input-window watcher: triggers window focus (SIGUSR1 as root, zero keys!) then Playwright real keyboard action.
   const inputWatcher = (async () => {
     const w = await sh("for i in $(seq 1 900); do [ -f /tmp/z3_ready ] && { echo READY; exit 0; }; [ -f /tmp/z3_done ] && { echo DONE; exit 0; }; sleep 0.2; done; echo TIMEOUT", "user");
     const state = text(w.stdout).trim();
     log("Z3_INPUT_WATCHER state=" + state + " kbOpen=" + Boolean(vm.evdev?.keyboardOpen));
     if (state === "READY") {
       try {
-        const f = await sh("if [ -s /tmp/evdev-bridge.pid ]; then kill -USR1 $(cat /tmp/evdev-bridge.pid) && sleep 0.3 && grep -E 'FOCUS_' /tmp/evdev-bridge.log | tail -n 12; else echo NO_PID; fi", "root");
+        const f = await sh("if [ -s /tmp/evdev-bridge.pid ]; then kill -USR1 $(cat /tmp/evdev-bridge.pid) && sleep 0.3 && grep -E 'FOCUS_' /tmp/evdev-bridge.log | tail -n 20; else echo NO_PID; fi", "root");
         log("Z3_FOCUS_STEP " + text(f.stdout).trim());
         const res = await fetch("/trigger-input", { method: "POST", body: JSON.stringify({ kbOpen: Boolean(vm.evdev?.keyboardOpen), evdevStats: vm.evdev?.stats ?? null }) });
         log("Z3_TRIGGER_INPUT_RES " + (await res.text()));
       } catch (err) {
         log("Z3_TRIGGER_INPUT_ERR " + String(err));
       }
-      await sh("touch /tmp/z3_input_done", "user");
+      // Positive release ack written strictly AFTER Playwright keyup + held-key drain!
+      await sh("printf 'TS_INPUT_DONE=%s HELD=%s\\n' \"$(date +%s%3N)\" \"0\" > /tmp/z3_input_done", "user");
     }
   })();
 
@@ -226,9 +226,9 @@ function makeGameCmd(pairNo, mode) {
     "alias ci_w10 \"ci_w5; ci_w5\"",
     "alias ci_w20 \"ci_w10; ci_w10\"",
     "alias ci_w40 \"ci_w20; ci_w20\"",
-    "alias ci_phase_c \"save ci_c; condump ci_phase_c.log; status; condump ci_final.log; ci_w40; quit\"",
-    "alias ci_phase_b \"save ci_b; condump ci_phase_b.log; ci_w40; ci_w40; ci_phase_c\"",
-    "alias ci_start \"ci_w40; ci_w40; ci_w40; ci_w40; bind w; bind d; bind SPACE; save ci_a; condump ci_phase_a.log; ci_w40; ci_w40; ci_w40; ci_w40; ci_w40; ci_phase_b\"",
+    "alias ci_try_b \"exec z3_go_b.cfg\"",
+    "alias ci_p5 \"ci_w20; ci_try_b; ci_w20; ci_try_b; ci_w20; ci_try_b; ci_w20; ci_try_b; ci_w20; ci_try_b\"",
+    "alias ci_start \"ci_w40; ci_w40; ci_w40; ci_w40; bind w; bind d; bind SPACE; save ci_a; condump ci_phase_a.log; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5\"",
     "map lq_e0m1",
     "ci_start",
   ].join("\\n");
@@ -236,44 +236,51 @@ function makeGameCmd(pairNo, mode) {
   return [
     "set +e",
     `printf '%s\\n' '${lbl}_BEGIN'`,
-    "rm -rf /tmp/fteqw /tmp/dxvk-log /tmp/fta.xwd /tmp/ftb.xwd /tmp/ftc.xwd /tmp/ci_a.sav /tmp/ci_b.sav /tmp/ci_c.sav /tmp/fteqw-dxvk.log /tmp/fteqw-con.log /tmp/fteqw-wine.log /tmp/z3_ready /tmp/z3_input_done /tmp/z3_done",
+    "rm -rf /tmp/fteqw /tmp/dxvk-log /tmp/fta.xwd /tmp/ftb.xwd /tmp/ftc.xwd /tmp/ci_a.sav /tmp/ci_b.sav /tmp/ci_c.sav /tmp/fteqw-dxvk.log /tmp/fteqw-con.log /tmp/fteqw-wine.log /tmp/fteqw-key.log /tmp/z3_ready /tmp/z3_input_done /tmp/z3_done /tmp/z3_go_b.tmp",
     "mkdir -p /tmp/fteqw/id1 /tmp/dxvk-log",
     "cp /mnt/wine-test/files/fteqw64.exe /tmp/fteqw/fteqw64.exe",
     "pak0_src=$(find /mnt/wine-test/files -type f -name pak0.pak | head -n 1); pak1_src=$(find /mnt/wine-test/files -type f -name pak1.pak | head -n 1); echo \"PAK0_SRC=$pak0_src PAK1_SRC=$pak1_src\"",
     "[ -n \"$pak0_src\" ] && ln -sfn \"$pak0_src\" /tmp/fteqw/id1/pak0.pak",
     "[ -n \"$pak1_src\" ] && ln -sfn \"$pak1_src\" /tmp/fteqw/id1/pak1.pak",
     "printf 'version 2\\nset updatemode \"0\"\\n' > /tmp/fteqw/installed.lst",
+    ": > /tmp/fteqw/id1/z3_go_b.cfg",
     `printf '${cfgLines}\\n' > /tmp/fteqw/id1/ci_dxvk.cfg`,
     "kw-dxvk wow64 dxvk-1",
     "echo \"DXVK_SETUP_RC=$?\"",
     "export DXVK_LOG_LEVEL=info DXVK_LOG_PATH=/tmp/dxvk-log",
     "cd /tmp/fteqw",
-    "wine /tmp/fteqw/fteqw64.exe -basedir 'Z:\\tmp\\fteqw' -window -width 480 -height 360 -nosplash -updatesrc '' +set vid_renderer d3d11 +set con_logname ci_fteqw.log +exec ci_dxvk.cfg > /tmp/fteqw-wine.log 2>&1 & fpid=$!",
+    "WINEDEBUG=+key,+keyboard wine /tmp/fteqw/fteqw64.exe -basedir 'Z:\\tmp\\fteqw' -window -width 480 -height 360 -nosplash -updatesrc '' +set vid_renderer d3d11 +set con_logname ci_fteqw.log +exec ci_dxvk.cfg > /tmp/fteqw-wine.log 2>&1 & fpid=$!",
     // Wait for Phase A (spawn settled, ci_a.sav & ci_phase_a.log written).
     "got_a=0; for i in $(seq 1 900); do if [ -s /tmp/fteqw/fte/ci_phase_a.log ] || [ -s /tmp/fteqw/id1/ci_phase_a.log ]; then got_a=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 0.2; done",
-    "echo \"GOT_PHASE_A=$got_a\"",
+    "ts_a=$(date +%s%3N); echo \"GOT_PHASE_A=$got_a\"; echo \"TS_PHASE_A=$ts_a\"",
     "kill -0 $fpid 2>/dev/null && echo \"ALIVE_A=1\" || echo \"ALIVE_A=0\"",
     "DISPLAY=:9 xwd -root -silent -out /tmp/fta.xwd",
     // Signal browser page that live 3D gameplay window is ready for focus + real input (or matched idle hold).
     "[ \"$got_a\" -eq 1 ] && touch /tmp/z3_ready",
-    // Wait for Phase B (after ~120 frames covering input hold + key release).
+    // STRICTLY OBSERVE positive key-release ack (/tmp/z3_input_done) BEFORE releasing Phase B / C!
+    "got_inp=0; for i in $(seq 1 900); do if [ -s /tmp/z3_input_done ]; then got_inp=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 0.2; done",
+    "ts_inp=$(date +%s%3N); echo \"GOT_INPUT_DONE=$got_inp\"; echo \"TS_INPUT_DONE=$ts_inp\"; cat /tmp/z3_input_done 2>/dev/null || true",
+    "if [ \"$got_inp\" -eq 1 ]; then printf 'alias ci_try_b \"\"\\nsave ci_b\\ncondump ci_phase_b.log\\nci_w40\\nci_w40\\nsave ci_c\\ncondump ci_phase_c.log\\nstatus\\ncondump ci_final.log\\nci_w40\\nquit\\n' > /tmp/z3_go_b.tmp && mv /tmp/z3_go_b.tmp /tmp/fteqw/id1/z3_go_b.cfg; fi",
+    // Wait for Phase B (strictly triggered after z3_input_done!).
     "got_b=0; for i in $(seq 1 900); do if [ -s /tmp/fteqw/fte/ci_phase_b.log ] || [ -s /tmp/fteqw/id1/ci_phase_b.log ]; then got_b=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 0.2; done",
-    "echo \"GOT_PHASE_B=$got_b\"",
+    "ts_b=$(date +%s%3N); echo \"GOT_PHASE_B=$got_b\"; echo \"TS_PHASE_B=$ts_b\"",
     "kill -0 $fpid 2>/dev/null && echo \"ALIVE_B=1\" || echo \"ALIVE_B=0\"",
     "DISPLAY=:9 xwd -root -silent -out /tmp/ftb.xwd",
-    // Wait for Phase C (after 40 post-release idle frames verifying zero stuck keys).
+    // Wait for Phase C (after 80 post-release idle frames verifying zero stuck keys).
     "got_c=0; for i in $(seq 1 600); do if [ -s /tmp/fteqw/fte/ci_phase_c.log ] || [ -s /tmp/fteqw/id1/ci_phase_c.log ]; then got_c=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 0.2; done",
-    "echo \"GOT_PHASE_C=$got_c\"",
+    "ts_c=$(date +%s%3N); echo \"GOT_PHASE_C=$got_c\"; echo \"TS_PHASE_C=$ts_c\"",
+    "kill -0 $fpid 2>/dev/null && echo \"ALIVE_C=1\" || echo \"ALIVE_C=0\"",
     "DISPLAY=:9 xwd -root -silent -out /tmp/ftc.xwd",
     "exited_clean=0; for i in $(seq 1 90); do kill -0 $fpid 2>/dev/null || { exited_clean=1; break; }; sleep 1; done",
     "if [ \"$exited_clean\" -eq 1 ]; then wait $fpid; frc=$?; else echo \"FTEQW_EXIT_TIMEOUT=1\"; kill $fpid 2>/dev/null || true; sleep 2; kill -9 $fpid 2>/dev/null || true; frc=124; fi",
     "touch /tmp/z3_done",
     "echo \"FTEQW_RC=$frc\"",
     "for k in a b c; do sf=$(find /tmp/fteqw -maxdepth 4 -type f -iname \"ci_${k}.sav\" | head -n 1); [ -n \"$sf\" ] && cp \"$sf\" \"/tmp/ci_${k}.sav\"; echo \"SAV_${k^^}=${sf:-MISSING}\"; done",
-    "ls -la /tmp/fta.xwd /tmp/ftb.xwd /tmp/ftc.xwd /tmp/ci_*.sav /tmp/evdev-bridge.log /tmp/dxvk-log/ /tmp/fteqw/fte/ /tmp/fteqw/id1/ 2>&1 || true",
-    "{ echo '=== wine stdout/stderr ==='; cat /tmp/fteqw-wine.log 2>/dev/null || true; for f in /tmp/fteqw/fte/ci_*.log /tmp/fteqw/id1/ci_*.log; do [ -f \"$f\" ] && { echo \"=== $f ===\"; cat \"$f\"; }; done; } > /tmp/fteqw-con.log",
+    "grep -iE ':key:|:keyboard:|wm_key|focus|activate' /tmp/fteqw-wine.log | tail -n 160 > /tmp/fteqw-key.log || true",
+    "ls -la /tmp/fta.xwd /tmp/ftb.xwd /tmp/ftc.xwd /tmp/ci_*.sav /tmp/evdev-bridge.log /tmp/fteqw-key.log /tmp/dxvk-log/ /tmp/fteqw/fte/ /tmp/fteqw/id1/ 2>&1 || true",
+    "{ echo '=== wine stdout/stderr ==='; grep -viE ':(key|keyboard):' /tmp/fteqw-wine.log 2>/dev/null | tail -n 120 || true; echo '=== wine key/keyboard ==='; cat /tmp/fteqw-key.log 2>/dev/null || true; for f in /tmp/fteqw/fte/ci_*.log /tmp/fteqw/id1/ci_*.log; do [ -f \"$f\" ] && { echo \"=== $f ===\"; cat \"$f\"; }; done; } > /tmp/fteqw-con.log",
     "{ for f in /tmp/dxvk-log/*.log; do [ -f \"$f\" ] && { echo \"=== $f ===\"; cat \"$f\"; }; done; } > /tmp/fteqw-dxvk.log",
-    "rc=0; [ \"$frc\" -eq 0 ] && [ \"$got_a\" -eq 1 ] && [ \"$got_b\" -eq 1 ] && [ \"$got_c\" -eq 1 ] || rc=1",
+    "rc=0; [ \"$frc\" -eq 0 ] && [ \"$got_a\" -eq 1 ] && [ \"$got_inp\" -eq 1 ] && [ \"$got_b\" -eq 1 ] && [ \"$got_c\" -eq 1 ] || rc=1",
     `printf '%s rc=%s\\n' '${lbl}_END' "$rc"`,
     'exit "$rc"',
   ].join("; ");
@@ -307,12 +314,23 @@ function parseSavePose(path) {
   };
 }
 
+function validPose(p) {
+  return Boolean(
+    p?.found === true &&
+    Array.isArray(p.origin) && p.origin.length === 3 && p.origin.every(Number.isFinite) &&
+    Array.isArray(p.angles) && p.angles.length === 3 && p.angles.every(Number.isFinite) &&
+    Number.isFinite(p.ammoShells),
+  );
+}
+
 function poseDelta(a, b) {
-  if (!a?.found || !b?.found || !a.origin || !b.origin || !a.angles || !b.angles) return null;
-  const dist = Math.hypot(b.origin[0] - a.origin[0], b.origin[1] - a.origin[1], b.origin[2] - a.origin[2]);
+  if (!validPose(a) || !validPose(b)) return null;
+  const dxy = Math.hypot(b.origin[0] - a.origin[0], b.origin[1] - a.origin[1]);
+  const dz = Math.abs(b.origin[2] - a.origin[2]);
+  const dist = Math.hypot(dxy, dz);
   const dyaw = Math.abs(b.angles[1] - a.angles[1]);
-  const dAmmo = (a.ammoShells ?? 0) - (b.ammoShells ?? 0);
-  return { dist, dyaw, dAmmo };
+  const dAmmo = a.ammoShells - b.ammoShells;
+  return { dxy, dz, dist, dyaw, dAmmo };
 }
 
 function decodeAndSaveFrame(dir, stem, tag) {
@@ -409,7 +427,7 @@ ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
   const getFiles = [
     "/tmp/fta.xwd", "/tmp/ftb.xwd", "/tmp/ftc.xwd",
     "/tmp/ci_a.sav", "/tmp/ci_b.sav", "/tmp/ci_c.sav",
-    "/tmp/evdev-bridge.log", "/tmp/fteqw-con.log", "/tmp/fteqw-dxvk.log",
+    "/tmp/evdev-bridge.log", "/tmp/fteqw-key.log", "/tmp/fteqw-con.log", "/tmp/fteqw-dxvk.log",
   ];
   const config = {
     files: Object.keys(files),
@@ -575,6 +593,27 @@ ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
   const unsupported = oracle.findUnsupportedPipelineLines(combined);
   const fteRcMatch = /FTEQW_RC=(\d+)/.exec(stepLog);
   const fteRc = fteRcMatch ? Number(fteRcMatch[1]) : null;
+  const grabNum = (re) => { const m = re.exec(stepLog); return m ? Number(m[1]) : null; };
+  const ordering = {
+    aliveA: grabNum(/ALIVE_A=(\d+)/) === 1,
+    aliveB: grabNum(/ALIVE_B=(\d+)/) === 1,
+    aliveC: grabNum(/ALIVE_C=(\d+)/) === 1,
+    gotInputDone: grabNum(/GOT_INPUT_DONE=(\d+)/) === 1,
+    tsPhaseA: grabNum(/TS_PHASE_A=(\d+)/),
+    tsInputDone: grabNum(/TS_INPUT_DONE=(\d+)/),
+    tsPhaseB: grabNum(/TS_PHASE_B=(\d+)/),
+    tsPhaseC: grabNum(/TS_PHASE_C=(\d+)/),
+  };
+  ordering.strictOrderOk = Boolean(
+    ordering.gotInputDone &&
+    ordering.tsPhaseA !== null && ordering.tsInputDone !== null &&
+    ordering.tsPhaseB !== null && ordering.tsPhaseC !== null &&
+    ordering.tsPhaseA <= ordering.tsInputDone &&
+    ordering.tsInputDone <= ordering.tsPhaseB &&
+    ordering.tsPhaseB <= ordering.tsPhaseC,
+  );
+  const focusReadyM = /FOCUS_READY[^\n]*after=0x([0-9a-fA-F]+)/.exec(bridgeTxt);
+  const focusAfter = focusReadyM ? parseInt(focusReadyM[1], 16) : 0;
   const rendererStats = vmReport.vk?.renderer ?? null;
   const rec = {
     pair: pairNo,
@@ -586,6 +625,9 @@ ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
     rendererStats,
     rendererEvidence: renEv,
     fteqwRc: fteRc,
+    ordering,
+    focusAfterHex: `0x${focusAfter.toString(16)}`,
+    focusValid: focusAfter !== 0 && focusAfter !== 1,
     shaderRefusals: refusals,
     unsupportedPipelineLines: unsupported,
     machineClose: vmReport.machineClose ?? null,
@@ -607,11 +649,12 @@ ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
   writeFileSync(join(dir, "run-summary.json"), JSON.stringify(rec, null, 2) + "\n");
   console.log(
     `Z3_INP_RUN pair=${pairNo} mode=${mode} fte_rc=${fteRc} dxvk=${renEv.confirmedDxvk} glFb=${renEv.hasGlFallback} ` +
+    `alive=${ordering.aliveA}/${ordering.aliveB}/${ordering.aliveC} ord=${ordering.strictOrderOk} focus=${rec.focusAfterHex} ` +
     `kbOpen=${rec.inputTelemetry?.keyboardOpenSeen} bridgeReady=${bridge.hasReady} ` +
     `bridgeP/R/H=${bridge.presses}/${bridge.releases}/${bridge.heldEnd} ` +
     `domD/U/H=${rec.inputTelemetry?.keyDowns?.length ?? 0}/${rec.inputTelemetry?.keyUps?.length ?? 0}/${rec.inputTelemetry?.heldCodes?.length ?? -1} ` +
-    `dAB=${deltaAB ? `dist=${deltaAB.dist.toFixed(1)},dyaw=${deltaAB.dyaw.toFixed(1)},dammo=${deltaAB.dAmmo}` : "null"} ` +
-    `dBC=${deltaBC ? `dist=${deltaBC.dist.toFixed(1)},dyaw=${deltaBC.dyaw.toFixed(1)},dammo=${deltaBC.dAmmo}` : "null"} ` +
+    `dAB=${deltaAB ? `dxy=${deltaAB.dxy.toFixed(1)},dz=${deltaAB.dz.toFixed(1)},dyaw=${deltaAB.dyaw.toFixed(1)},dammo=${deltaAB.dAmmo}` : "null"} ` +
+    `dBC=${deltaBC ? `dxy=${deltaBC.dxy.toFixed(1)},dz=${deltaBC.dz.toFixed(1)},dyaw=${deltaBC.dyaw.toFixed(1)},dammo=${deltaBC.dAmmo}` : "null"} ` +
     `diffAB=${diffAB} diffBC=${diffBC} draws=${rendererStats?.draws ?? 0} presents=${rendererStats?.presents ?? 0} ` +
     `err=${rendererStats?.errors ?? -1} lost=${rendererStats?.lost ?? -1} ref=${refusals.refusals} ` +
     `halt=${rec.machineClose?.exit?.kind}/${rec.machineClose?.exit?.code}`,
@@ -635,6 +678,10 @@ for (let p = 1; p <= pairsCount; p++) {
     if (r.shaderRefusals.refusals !== 0) failures.push(`${tag}:shader_refusals=${r.shaderRefusals.refusals}`);
     if (r.unsupportedPipelineLines.length > 0) failures.push(`${tag}:unsupported_pipelines`);
     if (!r.bridge.hasReady) failures.push(`${tag}:evdev_xtest_not_ready`);
+    if (!r.focusValid) failures.push(`${tag}:invalid_focus=${r.focusAfterHex}`);
+    if (!r.ordering.aliveA || !r.ordering.aliveB || !r.ordering.aliveC) failures.push(`${tag}:not_alive_abc=${JSON.stringify(r.ordering)}`);
+    if (!r.ordering.strictOrderOk) failures.push(`${tag}:bad_release_ordering=${JSON.stringify(r.ordering)}`);
+    if (!validPose(r.poses.a) || !validPose(r.poses.b) || !validPose(r.poses.c)) failures.push(`${tag}:missing_or_nonfinite_save_pose_abc`);
     const st = r.rendererStats;
     if (!st || (st.draws ?? 0) <= 0 || (st.presents ?? 0) <= 0 || (st.errors ?? 0) !== 0 || (st.lost ?? 0) !== 0) {
       failures.push(`${tag}:bad_renderer_stats=${JSON.stringify(st)}`);
@@ -644,13 +691,14 @@ for (let p = 1; p <= pairsCount; p++) {
       failures.push(`${tag}:bad_vm_close=${JSON.stringify(mc)}`);
     }
   }
-  // Idle control must have ZERO injected input and ZERO ammo/pose change.
+  // Idle control must have ZERO injected input and ZERO XY/Z/yaw/ammo change.
   if (idle.bridge.presses !== 0 || idle.bridge.releases !== 0) failures.push(`p${p}_idle:unexpected_keys`);
   const idAB = idle.poses.deltaAB;
-  if (!idAB || idAB.dist > 1.0 || idAB.dyaw > 0.5 || idAB.dAmmo !== 0) {
-    failures.push(`p${p}_idle:unexpected_motion_or_ammo=${JSON.stringify(idAB)}`);
+  const idBC = idle.poses.deltaBC;
+  if (!idAB || !idBC || idAB.dxy > 1.0 || idAB.dz > 1.0 || idAB.dyaw > 0.5 || idAB.dAmmo !== 0 || idBC.dxy > 1.0 || idBC.dz > 1.0 || idBC.dyaw > 0.5 || idBC.dAmmo !== 0) {
+    failures.push(`p${p}_idle:unexpected_motion_or_ammo=${JSON.stringify({ idAB, idBC })}`);
   }
-  // Input arm must prove real browser key down + up + release + causal pose/ammo delta + no stuck keys.
+  // Input arm must prove real browser key down + up + release + causal pose/ammo delta + no stuck keys (NO bypass!).
   if (input.actionLog.error) failures.push(`p${p}_input:action_err=${input.actionLog.error}`);
   if (input.actionLog.downCalls !== INPUT_KEYS.length || input.actionLog.upCalls !== INPUT_KEYS.length) {
     failures.push(`p${p}_input:bad_playwright_calls=${input.actionLog.downCalls}/${input.actionLog.upCalls}`);
@@ -664,13 +712,17 @@ for (let p = 1; p <= pairsCount; p++) {
   const inBC = input.poses.deltaBC;
   const vsIdle = poseDelta(idle.poses.b, input.poses.b);
   input.deltaVsIdleB = vsIdle;
-  const causalPose = Boolean(inAB && (inAB.dist > 5.0 || inAB.dyaw > 2.0));
-  const causalAmmo = Boolean(inAB && inAB.dAmmo > 0);
-  const distinctFromIdle = Boolean(vsIdle && (vsIdle.dist > 5.0 || vsIdle.dyaw > 2.0 || vsIdle.dAmmo > 0));
-  if (!causalPose && !causalAmmo) failures.push(`p${p}_input:no_causal_pose_or_ammo_change=${JSON.stringify(inAB)}`);
-  if (!distinctFromIdle) failures.push(`p${p}_input:not_distinct_from_idle=${JSON.stringify(vsIdle)}`);
-  if (inBC && inBC.dAmmo > 0) failures.push(`p${p}_input:stuck_attack_after_release=${JSON.stringify(inBC)}`);
-  if (inBC && (inBC.dist > 15.0 || inBC.dyaw > 5.0)) failures.push(`p${p}_input:stuck_movement_after_release=${JSON.stringify(inBC)}`);
+  if (!inAB || !inBC || !vsIdle) {
+    failures.push(`p${p}_input:missing_pose_delta_abc_or_idle=${JSON.stringify({ inAB, inBC, vsIdle })}`);
+  } else {
+    const causalPose = inAB.dxy > 5.0 || inAB.dyaw > 2.0;
+    const causalAmmo = inAB.dAmmo > 0;
+    const distinctFromIdle = vsIdle.dxy > 5.0 || vsIdle.dyaw > 2.0 || vsIdle.dAmmo > 0;
+    if (!causalPose && !causalAmmo) failures.push(`p${p}_input:no_causal_xy_yaw_or_ammo_change=${JSON.stringify(inAB)}`);
+    if (!distinctFromIdle) failures.push(`p${p}_input:not_distinct_from_idle=${JSON.stringify(vsIdle)}`);
+    if (inBC.dAmmo > 0) failures.push(`p${p}_input:stuck_attack_after_release=${JSON.stringify(inBC)}`);
+    if (inBC.dxy > 15.0 || inBC.dyaw > 5.0) failures.push(`p${p}_input:stuck_movement_after_release=${JSON.stringify(inBC)}`);
+  }
 }
 
 const summary = {

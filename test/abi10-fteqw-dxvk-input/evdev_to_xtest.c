@@ -124,6 +124,40 @@ static int x11_set_focus(int xfd, uint32_t win) {
     return write_all(xfd, req, sizeof(req));
 }
 
+static int x11_query_keymap_bit(int xfd, uint8_t kc) {
+    uint8_t req[4] = { 44, 0, 1, 0 }; /* QueryKeymap */
+    uint8_t rep[32];
+    if (write_all(xfd, req, sizeof(req)) != 0) return -1;
+    if (x11_read_reply(xfd, rep) != 0) return -1;
+    /* Wait: QueryKeymap reply is 40 bytes (32 + 8 extra bytes)! Drain the 8 extra bytes. */
+    uint8_t extra[8];
+    if (read_all(xfd, extra, sizeof(extra)) != 0) return -1;
+    uint8_t keys[32];
+    memcpy(keys, rep + 8, 24);
+    memcpy(keys + 24, extra, 8);
+    return (keys[kc >> 3] >> (kc & 7)) & 1;
+}
+
+static void x11_log_children(int xfd, uint32_t parent, const char *tag, FILE *logf) {
+    uint8_t qt[8];
+    memset(qt, 0, sizeof(qt));
+    qt[0] = 15;
+    put_u16(qt + 2, 2);
+    put_u32(qt + 4, parent);
+    if (write_all(xfd, qt, sizeof(qt)) != 0) return;
+    uint8_t qrep[32];
+    if (x11_read_reply(xfd, qrep) != 0) return;
+    uint16_t nchild = get_u16(qrep + 16);
+    size_t extra = (size_t)get_u32(qrep + 4) * 4;
+    uint8_t *cbuf = (uint8_t *)malloc(extra ? extra : 4);
+    if (!cbuf || (extra && read_all(xfd, cbuf, extra) != 0)) { free(cbuf); return; }
+    for (uint16_t i = 0; i < nchild && (size_t)(i + 1) * 4 <= extra; i++) {
+        uint32_t w = get_u32(cbuf + i * 4);
+        fprintf(logf, "FOCUS_SUB tag=%s parent=0x%x child=0x%x\n", tag, parent, w);
+    }
+    free(cbuf);
+}
+
 static int xtest_fake_event(int xfd, uint8_t xtest_op, uint8_t type, uint8_t detail, int16_t rx, int16_t ry) {
     uint8_t req[36];
     memset(req, 0, sizeof(req));
@@ -212,6 +246,7 @@ static void x11_focus_game_window(int xfd, uint32_t root, uint8_t xtest_op, FILE
         forced_focus = 1;
     }
     uint32_t fafter = x11_get_focus(xfd, &frev);
+    if (best_win != 0) x11_log_children(xfd, best_win, "best_win", logf);
     fprintf(logf,
         "FOCUS_READY nchild=%u best_win=0x%x center=%d,%d before=0x%x after_click=0x%x forced=%d after=0x%x\n",
         (unsigned)nchild, best_win, (int)cx, (int)cy, fbefore, fafter_click, forced_focus, fafter);
@@ -379,11 +414,12 @@ int main(int argc, char **argv) {
         }
         uint8_t frev = 0;
         uint32_t fwin = x11_get_focus(xfd, &frev);
+        int qbit = x11_query_keymap_bit(xfd, kc);
         if (down) { presses++; held[kc] = 1; } else { releases++; held[kc] = 0; }
         unsigned held_cnt = 0;
         for (int k = 0; k < 256; k++) if (held[k]) held_cnt++;
-        fprintf(logf, "EV_KEY code=%u sym=0x%x kc=%u down=%d focus=0x%x presses=%lu releases=%lu held=%u\n",
-            (unsigned)ev.code, sym, (unsigned)kc, down, fwin, presses, releases, held_cnt);
+        fprintf(logf, "EV_KEY code=%u sym=0x%x kc=%u down=%d qbit=%d focus=0x%x presses=%lu releases=%lu held=%u\n",
+            (unsigned)ev.code, sym, (unsigned)kc, down, qbit, fwin, presses, releases, held_cnt);
     }
 
     unsigned held_end = 0;
