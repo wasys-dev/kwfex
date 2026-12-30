@@ -103,13 +103,13 @@ done
 for path in dispatch.o executor.o memory.o codecache.o codecache_adapter.o SnapshotDispatch.h SnapshotExecutor.h ExternalCodeCacheFreestanding.h ExternalCodeCacheAdapter.h ExternalDispatchBridge.h compiler.wasm snapshot-compiler.mjs snapshot-block.mjs external-helpers-link-inputs.json; do
   [[ -f "$WAFEX_CPU/$path" ]] || { echo "missing Wafex runtime input: $WAFEX_CPU/$path" >&2; exit 2; }
 done
-if ! "$tc/llvm-nm" "$WAFEX_CPU/codecache.o" | grep -Eq '[[:space:]]T[[:space:]]+WafexExtCacheInvalidatePhysRange$'; then
+codecache_symbols=$("$tc/llvm-nm" --defined-only "$WAFEX_CPU/codecache.o")
+if ! grep -Eq '[[:space:]]T[[:space:]]+WafexExtCacheInvalidatePhysRange$' <<< "$codecache_symbols"; then
   echo "Wafex runtime is missing the strong WafexExtCacheInvalidatePhysRange export" >&2
   exit 2
 fi
 if (( REQUIRE_TAIL_TARGET )) && [[ $WAFEX_PACKAGE != wafex-v1.9.3-external ]] &&
-   ! "$tc/llvm-nm" "$WAFEX_CPU/codecache.o" \
-       | grep -Eq '[[:space:]]T[[:space:]]+WafexExtCacheFindPreparedEntry$'; then
+   ! grep -Eq '[[:space:]]T[[:space:]]+WafexExtCacheFindPreparedEntry$' <<< "$codecache_symbols"; then
   echo "$WAFEX_PACKAGE runtime is missing WafexExtCacheFindPreparedEntry" >&2
   exit 2
 fi
@@ -277,6 +277,21 @@ common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdli
   -Wall -Wextra -Werror -Wno-override-module
   -I"$UNKERNEL/include" -I"$WAFEX_CPU" -I"$include_root"
   -I"$here/../../include" -I"$here/wasm")
+if [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]; then
+  [[ $WAFEX_PACKAGE == wafex-ci-external ]]
+  cir_sidecar_cap=256
+  if [[ -f "$WAFEX_CPU/cir-linux/sidecar_cap.txt" ]]; then
+    cir_sidecar_cap=$(tr -d '[:space:]' < "$WAFEX_CPU/cir-linux/sidecar_cap.txt")
+  fi
+  [[ $cir_sidecar_cap =~ ^(256|512|1024|2048|4096|8192|16384|32768|65536)$ ]] || {
+    echo "invalid cir-linux sidecar_cap.txt: $cir_sidecar_cap" >&2; exit 2;
+  }
+  echo "CAPABILITY_DETECTED WAFEX_CIR_SIDECAR_CAP=$cir_sidecar_cap"
+  common+=(-DWAFEX_EXPERIMENTAL_CIR_SIDECAR=1 "-DWAFEX_CIR_SIDECAR_CAP=${cir_sidecar_cap}u"
+    -I"$WAFEX_CPU/cir-linux/Dispatcher" -I"$WAFEX_CPU/cir-linux/Runtime")
+  members+=("$WAFEX_CPU/cir-linux/cold.o")
+  stack_audit_objects+=("$WAFEX_CPU/cir-linux/cold.o")
+fi
 if (( WAFEX_CHAIN_CAP )); then
   # v1.9.4's codecache.o was built with 64 tail-cache records; the published
   # header omits that build define. Match the object layout even though Track
@@ -289,6 +304,11 @@ common+=("-DWAFEX_RESOLVED_TAIL_CACHE_SIZE=$WAFEX_TAIL_CACHE_SIZE")
 # Capability-driven feature detection (avoids hardcoded version lists on v1.9.31+).
 if [[ $WAFEX_PACKAGE == wafex-v1.9.29-external || $WAFEX_PACKAGE == wafex-v1.9.[3-9][0-9]-external ]]; then
   common+=(-DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1)
+elif [[ $WAFEX_PACKAGE == wafex-ci-external ]] &&
+     { grep -Eq '[[:space:]][DR][[:space:]]+WafexExtCacheSupportsMultiBatchDrainV1$' <<< "$codecache_symbols" ||
+       python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("multi_batch_drain_sha256") == sys.argv[2] and sys.argv[2] else 1)' "$WAFEX_CPU/MANIFEST.json" "$codecache_sha"; }; then
+  common+=(-DKWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1)
+  echo "CAPABILITY_DETECTED KWFEX_EXT_CACHE_MULTI_BATCH_DRAIN=1 codecache=$codecache_sha"
 fi
 if grep -q 'rebind_hash_mismatches' "$WAFEX_CPU/ExternalCodeCacheFreestanding.h"; then
   common+=(-DKWFEX_EXT_CACHE_HAS_C1W88_TELEMETRY=1)
@@ -459,6 +479,11 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_abi10_phase_checkpoint
   --export-if-defined=kwfex_abi10_mm_event_counts
   --export-if-defined=kwfex_abi10_inv_reason_counts
+  --export-if-defined=kwfex_abi10_cir_preexec_auth_reject_stats
+  --export-if-defined=kwfex_abi10_cir_rebind_set_enabled
+  --export-if-defined=kwfex_abi10_cir_rebind_stats
+  --export-if-defined=kwfex_abi10_cir_ghost_set_enabled
+  --export-if-defined=kwfex_abi10_cir_ghost_stats
   --export-if-defined=kwfex_abi10_backend_init_failure_stage
   --export-if-defined=kwfex_abi10_backend_shutdown --export-if-defined=kwfex_slot_stats
   --export-if-defined=kwfex_slot_active --export-if-defined=kwfex_slot_capacity
@@ -686,3 +711,30 @@ print(f"manifest_sha256 {sha(root / 'manifest.json')}")
 PY
 echo "Track B kernel: $out/kernel.wasm"
 echo "Track B wasm32 compatibility kernel: $out/kernel32.wasm"
+
+# Optional paired baseline. Keep the upstream tree and kernel object files
+# unchanged. Relink with the upstream library, without any adapter LD flags.
+if [[ ${KWFEX_COMPARE_UPSTREAM:-0} == 1 ]]; then
+  (( kernel_atomics == 0 ))
+  test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
+  git -C "$UNKERNEL" diff --exit-code HEAD
+  cp "$kernel_out/.config" "$scratch/common.config"
+  (cd "$UNKERNEL" && ZIG_LOCAL_CACHE_DIR="$scratch/zig-local-cache" \
+    ZIG_GLOBAL_CACHE_DIR="$scratch/zig-global-cache" "$zig" build -j"$jobs" \
+    -Dkwemu-jit=true -Dkwemu-x86=true --prefix "$scratch/upstream")
+  stock="$scratch/upstream/lib/libkwemu.a"
+  "$tc/llvm-nm" --defined-only "$stock" > "$scratch/upstream.symbols"
+  grep -Eq '[[:space:]]T[[:space:]]+kw_x64_run$' "$scratch/upstream.symbols"
+  rm -f "$kernel_out/vmlinux" "$kernel_out/vmlinux.unstripped"
+  "${make_cmd[@]}" KWEMU="$stock" -j"$jobs" vmlinux
+  cmp "$kernel_out/.config" "$scratch/common.config"
+  "$wasm_opt" "$kernel_out/vmlinux" -g --strip-dwarf --memory64-lowering --table64-lowering -O2 -o "$out/upstream32.wasm"
+  node --input-type=module - "$out/upstream32.wasm" <<'JS'
+import {readFileSync} from 'node:fs';
+const mod = await WebAssembly.compile(readFileSync(process.argv[2]));
+const names = WebAssembly.Module.imports(mod).map(i => i.module + '.' + i.name);
+if (!names.includes('unkernel.kw_host_jit_compile') || names.some(n => n.startsWith('wafex.')) ||
+    WebAssembly.Module.exports(mod).some(e => e.name.startsWith('kwfex_'))) throw Error('invalid upstream control');
+JS
+  (cd "$out" && sha256sum upstream32.wasm kernel32.wasm > comparison.txt)
+fi
