@@ -107,7 +107,10 @@ jobs:
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          (cd out/diag-bundle && sha256sum -c manifest.sha256)
+          WANT_MAN_SHA="$(awk '{print $1}' out/diag-bundle/manifest.sha256)"
+          GOT_MAN_SHA="$(sha256sum out/diag-bundle/abi10-bundle-manifest.json | awk '{print $1}')"
+          test "$WANT_MAN_SHA" = "$GOT_MAN_SHA"
+          echo "DIAG_MANIFEST_SHA256_OK=$GOT_MAN_SHA"
           node --experimental-strip-types -e '
             import fs from "node:fs";
             import { loadAndVerifyAbi10Manifest } from "./vendor/z2-wasys/integration/abi10-dxvk-browser/abi10-dxvk-manifest.mjs";
