@@ -81,8 +81,16 @@ for (const profile of manifest.profiles) {
     assert.match(serial, /^C3_GUEST_POWERDOWN$/m);
     assert.doesNotMatch(serial, /^C3_BASELINE_(?:SETUP_)?FAIL/m);
     const markerLines = serial.match(/^C3_BASELINE_OK .*$/gm) ?? [];
-    assert.equal(markerLines.length, 6, profile.label + ' expected six cold/warm workload markers');
-    const workloadNames = ['tar-gzip-cli', 'node-zlib-npm-pack', 'python-sqlite-tarfile'];
+    assert.equal(markerLines.length, 14, profile.label + ' expected seven cold/warm workload markers');
+    const workloadNames = [
+      'tar-gzip-cli',
+      'node-startup',
+      'node-zlib-inproc',
+      'npm-startup',
+      'npm-pack',
+      'tar-extract',
+      'python-sqlite-tarfile',
+    ];
     const digests = {};
     for (const workload of workloadNames) {
       for (const phase of ['cold', 'warm']) {

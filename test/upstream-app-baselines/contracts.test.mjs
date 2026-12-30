@@ -39,18 +39,29 @@ test('kernel pins and truthfully named profiles are verified', () => {
   assert.doesNotMatch(runner, /stock-vs-external|stock comparison/i);
 });
 
-test('three workloads require deterministic round-trip and cold/warm output', () => {
+test('seven workload phases require deterministic round-trip and cold/warm output', () => {
   assert.match(tarWorkload, /-czf/);
   assert.match(tarWorkload, /-tzf/);
   assert.match(tarWorkload, /-xzf/);
+  assert.match(nodeWorkload, /node-startup/);
+  assert.match(nodeWorkload, /process\.stdout\.write\("OK\\\\n"\)/);
   assert.match(nodeWorkload, /createGzip/);
   assert.match(nodeWorkload, /createGunzip/);
+  assert.match(nodeWorkload, /createUnzip/);
   assert.match(nodeWorkload, /deflateRawSync/);
   assert.match(nodeWorkload, /inflateRawSync/);
   assert.match(nodeWorkload, /1024 \* 1024/);
+  assert.match(nodeWorkload, /npm-startup/);
   assert.match(nodeWorkload, /'pack', '--offline'/);
+  assert.match(nodeWorkload, /tar-extract/);
+  assert.match(nodeWorkload, /\['-xzf', packPath, '-C', extracted\]/);
+  assert.match(runner, /markerLines\.length, 14/);
+  for (const workload of [
+    'node-startup', 'node-zlib-inproc', 'npm-startup', 'npm-pack', 'tar-extract',
+  ]) assert.match(runner, new RegExp("'" + workload + "'"));
   assert.match(pythonWorkload, /range\(2000\)/);
   assert.match(pythonWorkload, /journal_mode=WAL/);
+  assert.match(pythonWorkload, /9295731/);
   assert.match(pythonWorkload, /EXPLAIN QUERY PLAN/);
   assert.match(pythonWorkload, /integrity_check/);
   assert.match(pythonWorkload, /tarfile\.open/);
