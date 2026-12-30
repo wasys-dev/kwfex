@@ -188,13 +188,17 @@ int main(int argc, char **argv) {
            mode, kind, dim, png.size, out_bytes,
            (double)dec_ns / 1e6, (double)blit_ns / 1e6, hex);
 
-    /* Corrupt-PNG negative control once at 64x64. */
+    /* Corrupt-PNG negative control once at 64x64 (mid-stream truncation). */
     if (dim == 64u) {
       memset(&img, 0, sizeof(img));
       img.version = PNG_IMAGE_VERSION;
       int bad_ok = png_image_begin_read_from_memory(&img, png.data, png.size / 2u);
       if (bad_ok) {
-        png_image_free(&img);
+        img.format = PNG_FORMAT_RGBA;
+        bad_ok = png_image_finish_read(&img, NULL, rgba, (png_int_32)(dim * 4u), NULL);
+      }
+      png_image_free(&img);
+      if (bad_ok) {
         fprintf(stderr, "FAIL: truncated PNG unexpectedly succeeded\n");
         return 9;
       }

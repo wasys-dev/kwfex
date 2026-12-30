@@ -73,7 +73,7 @@ if (negCount !== 3) {
 
 const statsStock = /^LIBPNG_STATS mode=stock preload=absent$/m.test(stdout);
 const statsDis = /^LIBPNG_STATS mode=disabled calls_total=0 thunk_ok=0 unavailable=0 builtin_sw=0$/m.test(stdout);
-const statsEn = /^LIBPNG_STATS mode=enabled_unavail calls_total=4 thunk_ok=0 unavailable=4 builtin_sw=0$/m.test(stdout);
+const statsEn = /^LIBPNG_STATS mode=enabled_unavail calls_total=5 thunk_ok=0 unavailable=5 builtin_sw=0$/m.test(stdout);
 if (!statsStock || !statsDis || !statsEn) {
   throw new Error(`unexpected LIBPNG_STATS lines (stock=${statsStock} dis=${statsDis} en=${statsEn})`);
 }
