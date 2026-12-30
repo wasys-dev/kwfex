@@ -285,12 +285,56 @@ static struct {
     uint32_t offsets[KWFEX_FIXED_MAX_OFFSETS];
     unsigned char wasm[WAFEX_SNAPSHOT_DISPATCH_WASM_BUFFER_SIZE];
     uint64_t offered;
+    unsigned warm_trace_active, warm_trace_mixed, warm_trace_level, warm_trace_mask;
 } fixed_pending;
 // A receipt is replaced exactly once per successful RememberResident.
 // Shadow its four candidate offsets, not its ownership or lifetime. A lookup
 // can observe this word only after full proof, live byte and grant checks.
 static uint64_t warm_offsets[WAFEX_FIXED_RECEIPTS];
 static uint64_t warm_queries, warm_offered, warm_intersections, warm_hits, warm_regions;
+// Per compile attempt, count the byte-authenticated offers that survive each
+// subsequent gate. A changed repeated query is reported separately as ambiguous.
+static uint64_t warm_funnel[8];
+
+static unsigned warm_trace_size(unsigned mask) {
+    unsigned n = 0u;
+    for (; mask; mask >>= 1) n += mask & 1u;
+    return n;
+}
+static void warm_trace_offer(uint64_t offered, unsigned n) {
+    if (!fixed_pending.warm_trace_active) {
+        fixed_pending.warm_trace_active = 1u;
+        fixed_pending.warm_trace_mask = (1u << n) - 1u; // at most four
+        warm_funnel[0] += n; // full source bytes already compared by WarmTargets
+    } else if (!fixed_pending.warm_trace_mixed && offered != fixed_pending.offered) {
+        fixed_pending.warm_trace_mixed = 1u;
+        warm_funnel[6] += warm_trace_size(fixed_pending.warm_trace_mask);
+        ++warm_funnel[7];
+    }
+}
+static void warm_trace_step(unsigned level) {
+    if (!fixed_pending.warm_trace_active || fixed_pending.warm_trace_mixed ||
+        level != fixed_pending.warm_trace_level + 1u) return;
+    fixed_pending.warm_trace_level = level;
+    warm_funnel[level] += warm_trace_size(fixed_pending.warm_trace_mask);
+}
+// Count only offered PCs which also occur in the validated compiler entry list.
+static void warm_trace_compiled(void) {
+    if (!fixed_pending.warm_trace_active || fixed_pending.warm_trace_mixed) return;
+    unsigned mask = 0u;
+    uint64_t offers = fixed_pending.offered;
+    for (unsigned bit = 0u; offers && bit < 4u; ++bit, offers >>= 16) {
+        const unsigned off = (uint16_t)offers;
+        for (unsigned i = 1u; i < fixed_pending.count && fixed_pending.offsets[i] <= off; ++i) {
+            if (fixed_pending.offsets[i] == off) {
+                mask |= 1u << bit;
+                break;
+            }
+        }
+    }
+    fixed_pending.warm_trace_mask = mask;
+    warm_trace_step(1u);
+}
 
 static int fixed_epoch_equal(struct kwfex_memory_epoch a, struct kwfex_memory_epoch b) {
     return a.as_id == b.as_id && a.as_gen == b.as_gen && a.pgd == b.pgd &&
@@ -323,11 +367,14 @@ static int fixed_begin(struct abi10_call *call, uint64_t pc, unsigned length,
                        unsigned char *output, unsigned capacity, unsigned limit) {
     const int valid = call->fixed_grant.valid;
     call->fixed_grant.valid = 0u;
+    // Multiple fixed entries require at least two source bytes/instructions
+    // and a Wasm header. A flush retry cannot publish this receipt.
     if (!valid || fixed_pending.owner || call->force_one_instruction ||
+        call->retry_after_flush || limit <= 1u || capacity < 8u ||
         !pc || pc >= (1ull << 47) || pc != call->fixed_grant.pc ||
-        !length || length > WAFEX_SNAPSHOT_DISPATCH_MAX_GUEST_BYTES ||
+        length < 2u || length > WAFEX_SNAPSHOT_DISPATCH_MAX_GUEST_BYTES ||
         length > ABI10_PAGE_SIZE - (pc & ABI10_PAGE_MASK) ||
-        !output || !limit || fixed_busy(call->cpu) ||
+        !output || fixed_busy(call->cpu) ||
         !fixed_epoch_equal(call->fixed_grant.epoch, kwfex_mm_epoch(call->tracker)))
         return 0;
     fixed_pending.owner = call;
@@ -340,6 +387,8 @@ static int fixed_begin(struct abi10_call *call, uint64_t pc, unsigned length,
     fixed_pending.limit = limit;
     fixed_pending.decoded = fixed_pending.consumed = 0u;
     fixed_pending.offered = 0u;
+    fixed_pending.warm_trace_active = fixed_pending.warm_trace_mixed = 0u;
+    fixed_pending.warm_trace_level = fixed_pending.warm_trace_mask = 0u;
     fixed_pending.count = 1u;
     fixed_pending.offsets[0] = 0u;
     fixed_pending.open = fixed_pending.invalid = fixed_pending.ready = fixed_pending.armed = 0u;
@@ -416,6 +465,7 @@ static void fixed_finish(struct abi10_call *call, int result, unsigned decoded,
     fixed_pending.output_length = (unsigned)result;
     __builtin_memcpy(fixed_pending.wasm, wasm, (unsigned)result);
     fixed_pending.ready = 1u;
+    warm_trace_compiled();
 }
 #endif
 // ABI: indices 0..2 retain marked, rebound, rejected. Later indices are
@@ -513,6 +563,7 @@ uint64_t kwfex_abi10_warm_targets(uint64_t pc) {
         fixed_pending.pfn, pc, fixed_pending.input, fixed_pending.source_length, offsets, 4);
     uint64_t result = 0;
     for (unsigned i = 0; i < n; ++i) result |= (uint64_t)offsets[i] << (16u * i);
+    warm_trace_offer(result, n);
     fixed_pending.offered = result;
     ++warm_queries;
     warm_offered += n;
@@ -1648,7 +1699,7 @@ static int fixed_prepared(struct abi10_call *call, void *opaque, uint64_t pc,
         !fixed_bytes_equal(bytes, fixed_pending.wasm, length) ||
         !fixed_epoch_equal(fixed_pending.epoch, kwfex_mm_epoch(call->tracker)))
         return 0;
-    return p->valid && p->as_id == fixed_pending.epoch.as_id &&
+    const int matched = p->valid && p->as_id == fixed_pending.epoch.as_id &&
            p->mode == call->state->enabled_isa && p->guest_pc == pc &&
            p->code_gen == fixed_pending.epoch.coarse_code_gen &&
            p->page_count == 1u && !p->effective_writable && !p->pages[0].writable &&
@@ -1658,6 +1709,8 @@ static int fixed_prepared(struct abi10_call *call, void *opaque, uint64_t pc,
            p->pages[0].page_generation == fixed_pending.epoch.coarse_code_gen &&
            p->block_count == fixed_pending.decoded && p->source_hash_valid == 1u &&
            p->source_len == fixed_pending.source_length;
+    if (matched) warm_trace_step(2u);
+    return matched;
 }
 #endif
 
@@ -1755,6 +1808,7 @@ static int mode0_install_module(void *user_data, const void *bytes,
         (uint64_t)(uintptr_t)*out_function == *out_table_slot) {
         fixed_pending.handle = *out_handle;
         fixed_pending.slot = *out_table_slot;
+        warm_trace_step(4u);
     }
 #endif
     return (int)status;
@@ -1796,6 +1850,7 @@ static int mode0_install_block(void *opaque, uint64_t guest_pc,
             fixed_pending.prepared = wafex_cache.prepared;
             fixed_pending.armed = 1u;
             fixed_pending.handle = fixed_pending.slot = 0u;
+            warm_trace_step(3u);
         } else {
             fixed_discard(fixed_call);
         }
@@ -2222,6 +2277,7 @@ static void kwfex_record_fixed_region(uint64_t root_pc, unsigned decoded,
         decoded, consumed, offsets, count, handle, slot, compile_limit,
         fixed_pending.input, fixed_pending.source_length);
     if (resident_regions.installed == before) return;
+    warm_trace_step(5u);
     uint64_t accepted = 0;
     for (uint64_t candidates = fixed_pending.offered; candidates; candidates >>= 16) {
         const unsigned off = (uint16_t)candidates;
@@ -2247,6 +2303,17 @@ uint64_t kwfex_abi10_fixed_entry_stats(unsigned index) {
     case 5: return warm_hits;
     case 6: return warm_regions;
     case 7: return warm_queries;
+    // Candidate funnel: authenticated, compiler member, prepared, armed,
+    // actual slot installation, published receipt; then ambiguous candidates
+    // and attempts whose repeated warm query returned a different offer.
+    case 8: return warm_funnel[0];
+    case 9: return warm_funnel[1];
+    case 10: return warm_funnel[2];
+    case 11: return warm_funnel[3];
+    case 12: return warm_funnel[4];
+    case 13: return warm_funnel[5];
+    case 14: return warm_funnel[6];
+    case 15: return warm_funnel[7];
     default: return 0;
     }
 }
