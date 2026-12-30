@@ -5,20 +5,15 @@ width=${1:?width}
 mkdir -p results inputs/thunk
 node test/thunk-matrix/stage.mjs
 ln -s "$PWD/copy/up" inputs/up
+ln -s "$PWD/fresh/thunk/up" inputs/thunk/up
 for pass in 1 2; do
-  order=(direct scalar braided gated fast borrow)
-  if [[ $pass == 2 ]]; then order=(borrow fast gated braided scalar direct); fi
+  order=(direct borrow uniform split)
+  if [[ $pass == 2 ]]; then order=(split uniform borrow direct); fi
   for mode in "${order[@]}"; do
     cpu=thunk
-    case "$mode" in
-      direct) cpu=stock ;;
-      scalar) source=old ;;
-      borrow) source=fresh ;;
-      *) source=copy ;;
-    esac
-    if [[ $cpu == thunk ]]; then ln -sfn "$PWD/$source/thunk/up" inputs/thunk/up; fi
+    if [[ $mode == direct ]]; then cpu=stock; fi
     log="results/$width-$pass-$cpu-$mode.log"
-    timeout 210 node test/live-python/boot.mjs "$width" "$cpu" "$mode" "$pass" >"$log" 2>&1 || {
+    timeout 210 node test/live-python/boot.mjs "$width" "$cpu" "${mode}_$pass" "$pass" >"$log" 2>&1 || {
       tail -n 35 "$log"
       exit 1
     }

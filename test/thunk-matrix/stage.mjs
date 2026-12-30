@@ -15,7 +15,7 @@ function pin(file, expected) {
 const image = parseNewcCpio(pin("frozen/python.cpio",
   "b8018b5ed43d8f6448a1f558e2c39bd99d02a790389e743b52e97e20f174b266"));
 const wrappers = {
-  gate: "b03a0fb7269d01dd246a1863dc0e68b0bbc5f449b9e91b02ffddcfc873e31269",
+  tuned: "2fdb036a2bf98b285c3e8f470557da037f236c26afe55f7141c440895d7afed4",
   fast: "077eb6de4d625061043eb267c8ea1a4d017db643bda44e840bcd6e8274f44d72",
 };
 for (const [name, hash] of Object.entries(wrappers)) {
@@ -34,10 +34,6 @@ const kernels = {
                      "a67ac351ca4cbcacbade672e340ffa19a2fd47eb6270c060937e8b13f5f3c33e"],
   "copy/up": ["fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24",
               "bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505"],
-  "old/thunk/up": ["478c57e5a47e65b6d98068e94e0b0013dd0b03639727db4b74ec492d979a18dc",
-                   "7d2cb2ffc29478bc1dafc6bc8532fbbd89577795cc5b2b1cc1c414c6fbb7b716"],
-  "copy/thunk/up": ["ebcca72a06fa57cf435223088d84b0dd8db1d2e7a345db52ded3c650fbe770d5",
-                    "01d85cbfb7e090824c3ceac7ba8ca503e7c91ecdf6abdf7ee0871d4bdb880776"],
 };
 for (const [root, [up32,up64]] of Object.entries(kernels)) {
   pin(root+"/kernel32.wasm",up32);

@@ -6,18 +6,26 @@ mount -t tmpfs tmpfs /tmp || exit 2
 for arg in $(cat /proc/cmdline); do
   case "$arg" in kw_mode=*) mode=${arg#kw_mode=} ;; esac
 done
+case "$mode" in
+  *_1) export CASE_ORDER=1 ;;
+  *_2) export CASE_ORDER=2 ;;
+  *) exit 4 ;;
+esac
+mode=${mode%_*}
+echo "ORDER=$CASE_ORDER"
 echo "MODE=$mode"
 case "$mode" in
   direct) ;;
-  scalar|braided|gated|fast|borrow)
+  borrow|uniform|split)
     export KWFEX_THUNK_ZLIB=1
+    export KWFEX_THUNK_ZLIB_MIN_BYTES=4096
     case "$mode" in
-      scalar|braided) export KWFEX_THUNK_ZLIB_MIN_BYTES=0 ;;
-      *) export KWFEX_THUNK_ZLIB_MIN_BYTES=4096 ;;
-    esac
-    case "$mode" in
-      fast|borrow) export LD_PRELOAD=/opt/kwprobe/fast.so ;;
-      *) export LD_PRELOAD=/opt/kwprobe/gate.so ;;
+      uniform|split)
+        export LD_PRELOAD=/opt/kwprobe/tuned.so
+        if [ "$mode" = split ]; then
+          export KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1024 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384
+        fi ;;
+      borrow) export LD_PRELOAD=/opt/kwprobe/fast.so ;;
     esac ;;
   *) exit 3 ;;
 esac
@@ -25,6 +33,7 @@ esac
 unset KWFEX_THUNK_STATS_DUMP
 /usr/bin/python3 -B -u /opt/kwprobe/measure.py "$mode"
 rc=$?
+unset KWFEX_THUNK_ZLIB_MIN_CRC_BYTES KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES
 unset LD_PRELOAD KWFEX_THUNK_ZLIB KWFEX_THUNK_ZLIB_MIN_BYTES
 echo "PY_ZLIB_EXIT=$rc"
 echo 'Z3_POWERDOWN=1'
