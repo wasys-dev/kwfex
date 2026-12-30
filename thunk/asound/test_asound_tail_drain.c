@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
 #include <alsa/asoundlib.h>
 #include "kwfex_asound_preload.h"
 #include <dlfcn.h>
