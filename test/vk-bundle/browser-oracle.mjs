@@ -32,7 +32,7 @@ function readText(path) {
 	}
 }
 
-function runBrowser({ upstreamRoot, options, outputDir, every }) {
+function runBrowser({ upstreamRoot, options, outputDir, every, clickAt = 4 }) {
 	mkdirSync(outputDir, { recursive: true });
 	const args = [
 		join(upstreamRoot, "test/vk/x86-game-check.mjs"),
@@ -41,7 +41,7 @@ function runBrowser({ upstreamRoot, options, outputDir, every }) {
 		"--out", outputDir,
 		"--wayland",
 		"--every", String(every),
-		"--click", "4:128,128",
+		"--click", `${clickAt}:128,128`,
 		"--capture-shaders",
 		"--",
 		"/game/vk_wayland_probe",
@@ -120,11 +120,11 @@ writeFileSync(join(outRoot, "translation.stderr.txt"), translation.stderr || "")
 if (translation.status !== 0) throw new Error(`pinned Naga translation failed: ${translation.stderr || translation.stdout}`);
 const translated = readJson(translationPath);
 
-// First run is the exact Z2 cadence and invocation shape. The second run
-// uses denser observation only to save an actual post-click frame; it must
-// pass the same guest, renderer, and shutdown checks and is never a fallback.
+// First run is the exact Z2 cadence and click invocation. The second run uses
+// an earlier click and denser observation only to capture the post-click pixel;
+// it must pass the same guest, renderer, and shutdown checks and is not a fallback.
 const primary = runBrowser({ upstreamRoot, options, outputDir: out, every: 2 });
-const pixelRun = runBrowser({ upstreamRoot, options, outputDir: sampled, every: 0.5 });
+const pixelRun = runBrowser({ upstreamRoot, options, outputDir: sampled, every: 0.1, clickAt: 2 });
 const pixelSamples = sampleFrames(sampled);
 
 const guestExit = primary.guestLog.match(/^program status (\d+) after (\d+) s$/m);
@@ -170,7 +170,10 @@ const framePixelMatches = (sample, rgb) => !!sample && sample.black < 0.99 && sa
 const visualEvidence = {
 	method: "center pixel selected by matching the guest-emitted before and after RGB markers in saved Wayland PNGs",
 	primaryCadenceSeconds: 2,
-	supplementalCadenceSeconds: 0.5,
+	supplementalCadenceSeconds: 0.1,
+	supplementalClickAtSeconds: 2,
+	primaryCapturedFrames: primary.result?.wayland?.frames || [],
+	supplementalCapturedFrames: pixelRun.result?.wayland?.frames || [],
 	beforeFrame: beforeSample || null,
 	afterFrame: afterSample || null,
 	beforePixelMatchesGuestRgb: framePixelMatches(beforeSample, beforeMarker || []),
