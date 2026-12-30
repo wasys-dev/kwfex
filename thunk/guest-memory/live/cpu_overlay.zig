@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Temporary UP/ABI10 test hook. This file is copied into RUNNER_TEMP only.
 const c = @import("state.zig");
+const builtin = @import("builtin");
 
 extern fn kwfex_live_service(ctx: *const c.St, request: *const [32]u8, reply: *[20]u8) u32;
+
+fn call_live_service(ctx: *const c.St, request: *const [32]u8, reply: *[20]u8) u32 {
+    if (comptime (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64)) {
+        return kwfex_live_service(ctx, request, reply);
+    }
+    return 0;
+}
 
 fn restore_fault(s: *const c.St, old_addr: u64, old_access: u32) void {
     s.m.priv.fault_addr = old_addr;
@@ -58,7 +66,7 @@ pub fn submit(s: c.St) void {
         g[c.RBX], g[c.RDX], g[c.RSI], g[c.RDI],
     });
     var reply: [20]u8 = @splat(0);
-    const used = kwfex_live_service(&s, &request, &reply);
+    const used = call_live_service(&s, &request, &reply);
     const words: [5]u32 = @bitCast(reply);
     g[c.RAX] = words[0];
     g[c.RBX] = words[1];
