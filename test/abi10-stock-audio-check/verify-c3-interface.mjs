@@ -54,7 +54,7 @@ assert.equal(relay.relayRequirements.reuseCurrentPageVm, true);
 assert.match(relay.relayRequirements.display, /preserve upstream DISPLAY=:1/);
 assert.match(relay.relayRequirements.input, /keep the upstream page-to-wland input path/);
 assert.match(relay.relayRequirements.audio, /same kw-wine-env ALSA\/dmix settings/);
-assert.doesNotMatch(relay.relayRequirements.audio, /KW_WINE_SOUND=null/);
+assert.match(relay.relayRequirements.audio, /do not set KW_WINE_SOUND=null/);
 assert.match(relay.vmExec.launchProgram, /kw-wine wow64/);
 assert.match(relay.vmExec.launchProgram, /'\/opt\/kwfex\/stock audio probe\.exe'/);
 assert.match(relay.vmExec.launchProgram, /'natural '\\''clip'\\'''/);
