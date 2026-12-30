@@ -159,6 +159,11 @@ jobs:
       - name: Link the instrumented ABI 10 UP kernel pair
         run: |
           set -euo pipefail
+          host_bin="$UNKERNEL/vendor/toolchain/host-bin"
+          host_ld="$(command -v ld)"
+          test -x "$host_ld"
+          mkdir -p "$host_bin"
+          ln -sfn "$host_ld" "$host_bin/ld"
           bash tooling/upstream/link.sh up
           grep -Fx 'abi=10' "$OUT/up/build.txt"
           grep -Fx 'profile=up' "$OUT/up/build.txt"
