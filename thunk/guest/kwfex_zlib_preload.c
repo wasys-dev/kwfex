@@ -50,15 +50,56 @@ static kwfex_thunk_submit_packet_fn resolve_kwfex_submit_v1(void) {
   return fn;
 }
 
+static void *reject_self(void *sym, void *self_sym) {
+  return (sym == self_sym) ? NULL : sym;
+}
+
+static void resolve_orig_libz_fallbacks(kwfex_thunk_guest_fallbacks_t *fb) {
+  fb->crc32_fn = (kwfex_orig_crc32_fn)reject_self(
+      dlsym(RTLD_NEXT, "crc32"), (void *)&crc32);
+  fb->crc32_z_fn = (kwfex_orig_crc32_z_fn)reject_self(
+      dlsym(RTLD_NEXT, "crc32_z"), (void *)&crc32_z);
+  fb->adler32_fn = (kwfex_orig_adler32_fn)reject_self(
+      dlsym(RTLD_NEXT, "adler32"), (void *)&adler32);
+  fb->adler32_z_fn = (kwfex_orig_adler32_z_fn)reject_self(
+      dlsym(RTLD_NEXT, "adler32_z"), (void *)&adler32_z);
+
+  /*
+   * CPython loads its zlib extension with RTLD_LOCAL, so libz.so.1 may be
+   * mapped yet invisible to dlsym(RTLD_NEXT, ...). Try RTLD_NOLOAD (never adds
+   * libz.so.1 to DT_NEEDED, never loads it if absent) with self-recursion
+   * guard before falling back to the zlib 1.3-verified builtin MIT SW path.
+   */
+  if (!fb->crc32_fn || !fb->adler32_fn) {
+    void *zhandle = dlopen("libz.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (zhandle != NULL) {
+      if (!fb->crc32_fn) {
+        fb->crc32_fn = (kwfex_orig_crc32_fn)reject_self(
+            dlsym(zhandle, "crc32"), (void *)&crc32);
+      }
+      if (!fb->crc32_z_fn) {
+        fb->crc32_z_fn = (kwfex_orig_crc32_z_fn)reject_self(
+            dlsym(zhandle, "crc32_z"), (void *)&crc32_z);
+      }
+      if (!fb->adler32_fn) {
+        fb->adler32_fn = (kwfex_orig_adler32_fn)reject_self(
+            dlsym(zhandle, "adler32"), (void *)&adler32);
+      }
+      if (!fb->adler32_z_fn) {
+        fb->adler32_z_fn = (kwfex_orig_adler32_z_fn)reject_self(
+            dlsym(zhandle, "adler32_z"), (void *)&adler32_z);
+      }
+      /* Keep zhandle pinned while cached fallback pointers remain live. */
+    }
+  }
+}
+
 static void preload_init_once(void) {
   const int saved_errno = errno;
   kwfex_thunk_guest_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
 
-  cfg.fallbacks.crc32_fn = (kwfex_orig_crc32_fn)dlsym(RTLD_NEXT, "crc32");
-  cfg.fallbacks.crc32_z_fn = (kwfex_orig_crc32_z_fn)dlsym(RTLD_NEXT, "crc32_z");
-  cfg.fallbacks.adler32_fn = (kwfex_orig_adler32_fn)dlsym(RTLD_NEXT, "adler32");
-  cfg.fallbacks.adler32_z_fn = (kwfex_orig_adler32_z_fn)dlsym(RTLD_NEXT, "adler32_z");
+  resolve_orig_libz_fallbacks(&cfg.fallbacks);
 
   const char *env = getenv("KWFEX_THUNK_ZLIB");
   cfg.enabled = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;

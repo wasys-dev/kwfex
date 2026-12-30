@@ -7,6 +7,36 @@
 #include <stdatomic.h>
 #include <string.h>
 
+/*
+ * Adopt C1's canonical static-inline v1 wire codec when available (zero global
+ * or DSO codec symbol exports; zero duplicated LE helpers). Keeps the standalone
+ * byte-shift fallback solely for builds compiled without thunk/abi/ on disk.
+ */
+#if !defined(KWFEX_THUNK_USE_CANONICAL_ABI_V1) && defined(__has_include)
+#  if __has_include("../abi/kwfex_thunk_abi_v1.h")
+#    define KWFEX_THUNK_USE_CANONICAL_ABI_V1 1
+#  endif
+#endif
+
+#if defined(KWFEX_THUNK_USE_CANONICAL_ABI_V1)
+#  ifndef KWFEX_THUNK_ABI_V1_STATIC_INLINE
+#    define KWFEX_THUNK_ABI_V1_STATIC_INLINE 1
+#  endif
+#  if defined(__has_include) && __has_include("kwfex_thunk_abi_v1.h")
+#    include "kwfex_thunk_abi_v1.h"
+#  else
+#    include "../abi/kwfex_thunk_abi_v1.h"
+#  endif
+_Static_assert(KWFEX_THUNK_V1_ABI_VERSION == KWFEX_THUNK_ABI_V1_VERSION, "abi version");
+_Static_assert(KWFEX_THUNK_V1_REQ_BYTES == KWFEX_THUNK_ABI_V1_REQUEST_BYTES, "req bytes");
+_Static_assert(KWFEX_THUNK_V1_RESP_BYTES == KWFEX_THUNK_ABI_V1_RESPONSE_BYTES, "resp bytes");
+_Static_assert(KWFEX_THUNK_V1_MAX_LEN == KWFEX_THUNK_ZLIB_MAX_LEN, "max len");
+_Static_assert(KWFEX_THUNK_V1_OP_CRC32 == KWFEX_THUNK_ABI_V1_OP_CRC32, "op crc32");
+_Static_assert(KWFEX_THUNK_V1_OP_ADLER32 == KWFEX_THUNK_ABI_V1_OP_ADLER32, "op adler32");
+_Static_assert(KWFEX_THUNK_V1_STATUS_OK == KWFEX_THUNK_ABI_V1_STATUS_OK, "st ok");
+_Static_assert(KWFEX_THUNK_V1_STATUS_INVALID_STATUS == KWFEX_THUNK_ABI_V1_STATUS_INVALID_STATUS, "st max");
+#endif
+
 typedef struct kwfex_thunk_guest_atomic_stats {
   _Atomic uint64_t calls_total;
   _Atomic uint64_t thunk_ok;
@@ -64,6 +94,59 @@ static void snapshot_config(
   }
 }
 
+#if defined(KWFEX_THUNK_USE_CANONICAL_ABI_V1)
+
+uint16_t kwfex_thunk_guest_v1_encode_request(
+    uint8_t *dst,
+    uint32_t dst_capacity,
+    uint16_t op_id,
+    uint32_t flags,
+    uint64_t guest_buf_addr,
+    uint32_t init_checksum,
+    uint32_t length) {
+  return kwfex_thunk_abi_v1_encode_request(
+      dst, dst_capacity, op_id, flags, guest_buf_addr, init_checksum, length);
+}
+
+uint16_t kwfex_thunk_guest_v1_decode_response(
+    const uint8_t *src,
+    uint32_t src_bytes,
+    uint16_t expected_op_id,
+    uint16_t *out_op_id,
+    uint16_t *out_status,
+    uint32_t *out_result_checksum) {
+  if (out_op_id) *out_op_id = 0u;
+  if (out_status) *out_status = KWFEX_THUNK_ABI_V1_STATUS_INVALID_ARGUMENT;
+  if (out_result_checksum) *out_result_checksum = 0u;
+
+  uint16_t op_id = 0u;
+  uint16_t status = KWFEX_THUNK_ABI_V1_STATUS_INVALID_ARGUMENT;
+  uint32_t result = 0u;
+  uint16_t dec_rc = kwfex_thunk_abi_v1_decode_response(
+      src, src_bytes, &op_id, &status, &result);
+  if (dec_rc != KWFEX_THUNK_ABI_V1_STATUS_OK) {
+    if (out_status) *out_status = dec_rc;
+    return dec_rc;
+  }
+
+  /* Wrapper-specific expected_op_id binding check (C1 leaves this to callers). */
+  if (status == KWFEX_THUNK_ABI_V1_STATUS_OK && op_id != expected_op_id) {
+    if (out_status) *out_status = KWFEX_THUNK_ABI_V1_STATUS_INVALID_OP;
+    return KWFEX_THUNK_ABI_V1_STATUS_INVALID_OP;
+  }
+  if (op_id != 0u && expected_op_id != 0u && op_id != expected_op_id) {
+    if (out_status) *out_status = KWFEX_THUNK_ABI_V1_STATUS_INVALID_OP;
+    return KWFEX_THUNK_ABI_V1_STATUS_INVALID_OP;
+  }
+
+  if (out_op_id) *out_op_id = op_id;
+  if (out_status) *out_status = status;
+  if (out_result_checksum) *out_result_checksum = result;
+  return KWFEX_THUNK_ABI_V1_STATUS_OK;
+}
+
+#else /* Standalone fallback when thunk/abi/ is not present in the checkout. */
+
 static void write_u16_le(uint8_t *p, uint16_t v) {
   p[0] = (uint8_t)(v & 0xffu);
   p[1] = (uint8_t)((v >> 8) & 0xffu);
@@ -120,7 +203,6 @@ uint16_t kwfex_thunk_guest_v1_encode_request(
     return KWFEX_THUNK_V1_STATUS_ADDR_OVERFLOW;
   }
 
-  /* Exact 32-byte LE layout (THUNK-ABI-CONTRACT-V1.md). */
   dst[0] = (uint8_t)'K';
   dst[1] = (uint8_t)'W';
   dst[2] = (uint8_t)'T';
@@ -198,7 +280,6 @@ uint16_t kwfex_thunk_guest_v1_decode_response(
     if (out_status) *out_status = KWFEX_THUNK_V1_STATUS_INVALID_OP;
     return KWFEX_THUNK_V1_STATUS_INVALID_OP;
   }
-  /* Contract rule: result_checksum MUST be 0 whenever status != OK. */
   if (status != KWFEX_THUNK_V1_STATUS_OK && result != 0u) {
     if (out_status) *out_status = KWFEX_THUNK_V1_STATUS_INVALID_ARGUMENT;
     return KWFEX_THUNK_V1_STATUS_INVALID_ARGUMENT;
@@ -209,6 +290,8 @@ uint16_t kwfex_thunk_guest_v1_decode_response(
   if (out_result_checksum) *out_result_checksum = result;
   return KWFEX_THUNK_V1_STATUS_OK;
 }
+
+#endif /* KWFEX_THUNK_USE_CANONICAL_ABI_V1 */
 
 /*
  * Self-contained MIT IEEE 802.3 CRC32 fallback used strictly when no original
@@ -414,10 +497,16 @@ static int run_checksum(
   }
 
   /*
-   * Zero-length non-NULL buffer: CRC32 masks to 32 bits; Adler32 reduces both
-   * 16-bit halves mod 65521 to match real zlib 1.3 (Z2 empirical catch #6921).
+   * Zero-length non-NULL local shortcut (never counted as thunk_ok / bytes_thunked).
+   * Uses C1's canonical kwfex_thunk_abi_v1_empty_result() when available.
    */
   if (len == 0u) {
+#if defined(KWFEX_THUNK_USE_CANONICAL_ABI_V1)
+    uint32_t empty_ck = 0u;
+    (void)kwfex_thunk_abi_v1_empty_result(
+        op, (uint64_t)(uintptr_t)buf, (uint32_t)seed_in, &empty_ck);
+    result_val = (uLong)empty_ck;
+#else
     if (is_crc) {
       result_val = (uLong)(uint32_t)seed_in;
     } else {
@@ -426,6 +515,7 @@ static int run_checksum(
       uint32_t s2 = (uint32_t)((seed_in >> 16) & 0xffffu) % K_ADLER_MOD;
       result_val = (uLong)((s2 << 16) | s1);
     }
+#endif
     st_out = KWFEX_THUNK_STATUS_OK;
     stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_OK);
     goto out;

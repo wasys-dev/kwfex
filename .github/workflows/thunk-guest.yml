@@ -26,11 +26,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build and run thunk/guest unit + pthread stress tests
+      - name: Fetch pinned C1 canonical ABI v1 headers (dbc6c9f6) read-only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/c1_abi"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.h?ref=dbc6c9f6" --jq '.content' | base64 -d > "$RUNNER_TEMP/c1_abi/kwfex_thunk_abi_v1.h"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1_impl.h?ref=dbc6c9f6" --jq '.content' | base64 -d > "$RUNNER_TEMP/c1_abi/kwfex_thunk_abi_v1_impl.h"
+      - name: Build and run thunk/guest unit + pthread stress tests (canonical static-inline ABI v1)
         run: |
           set -euo pipefail
           "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
             -DKWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS \
+            -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+            -I"$RUNNER_TEMP/c1_abi" \
             thunk/guest/kwfex_zlib_thunk.c thunk/guest/test_thunk_guest.c \
             -o "$RUNNER_TEMP/test_thunk_guest"
           "$RUNNER_TEMP/test_thunk_guest"
@@ -39,16 +49,18 @@ jobs:
           set -euo pipefail
           "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
             -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+            -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+            -I"$RUNNER_TEMP/c1_abi" \
             thunk/guest/kwfex_zlib_thunk.c thunk/guest/kwfex_zlib_preload.c -ldl \
             -o "$RUNNER_TEMP/libkwfex_zlib_thunk.so"
-          ! nm -u "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eqi 'wafex|fex'
-          ! nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq 'test_transport'
-          ! nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq 'kwfex_submit_v1'
+          ! nm -u "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eqi 'wafex|fex|kwfex_thunk_abi_v1_'
+          ! nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq 'test_transport|kwfex_submit_v1|kwfex_thunk_abi_v1_'
           nm -u "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' w kwfex_submit_v1$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32_z$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T adler32$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T adler32_z$'
+          echo "CANONICAL_ABI_V1_INLINE_NO_EXPORTS=PASS target=glibc cc=${{ matrix.cc }} abi_ref=dbc6c9f6"
 
           "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
             thunk/guest/test_preload_mt.c -ldl \
@@ -80,32 +92,32 @@ jobs:
           LIBZ_PATH="$(ldconfig -p | awk '/libz\.so\.1 \(/{print $NF; exit}')"
           test -n "$LIBZ_PATH"
           "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+            -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+            -I"$RUNNER_TEMP/c1_abi" \
             thunk/guest/kwfex_zlib_thunk.c thunk/guest/test_zlib13_oracle.c -ldl \
             -o "$RUNNER_TEMP/test_zlib13_oracle"
           LIBZ_PATH="$LIBZ_PATH" "$RUNNER_TEMP/test_zlib13_oracle"
-      - name: Dynamic Linux link-readiness check against pinned submit.c (9f5dc0b3) + C1 ABI (8de83efa)
+      - name: Dynamic Linux link-readiness check against pinned submit.c (44ccd78) + C1 ABI (dbc6c9f6)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ext_transport"
-          gh api "repos/wasys-dev/kwfex/contents/upstream/transport/submit.c?ref=9f5dc0b3" --jq '.content' | base64 -d > "$RUNNER_TEMP/ext_transport/submit.c"
-          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.h?ref=8de83efa" --jq '.content' | base64 -d > "$RUNNER_TEMP/ext_transport/kwfex_thunk_abi_v1.h"
-          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.c?ref=8de83efa" --jq '.content' | base64 -d > "$RUNNER_TEMP/ext_transport/kwfex_thunk_abi_v1.c"
-
+          gh api "repos/wasys-dev/kwfex/contents/upstream/transport/submit.c?ref=44ccd78" --jq '.content' | base64 -d > "$RUNNER_TEMP/ext_transport/submit.c"
           "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
-            -I"$RUNNER_TEMP/ext_transport" \
+            -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
+            -I"$RUNNER_TEMP/c1_abi" \
             "$RUNNER_TEMP/ext_transport/submit.c" \
-            "$RUNNER_TEMP/ext_transport/kwfex_thunk_abi_v1.c" \
             -o "$RUNNER_TEMP/libkwfex_submit_v1_real.so"
-          ! nm -u "$RUNNER_TEMP/libkwfex_submit_v1_real.so" | grep -Eqi 'wafex|fex'
+          ! nm -u "$RUNNER_TEMP/libkwfex_submit_v1_real.so" | grep -Eqi 'wafex|fex|kwfex_thunk_abi_v1_'
+          ! nm -D --defined-only "$RUNNER_TEMP/libkwfex_submit_v1_real.so" | grep -Eq 'kwfex_thunk_abi_v1_'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_submit_v1_real.so" | grep -Eq ' T kwfex_submit_v1$'
 
           LIBZ_PATH="$(ldconfig -p | awk '/libz\.so\.1 \(/{print $NF; exit}')"
           test -n "$LIBZ_PATH"
           EXPECT_TRANSPORT=absent_disabled KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libkwfex_submit_v1_real.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
           EXPECT_TRANSPORT=stock_cpuid_unavailable KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libkwfex_submit_v1_real.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
-          echo "THUNK_GUEST_SUBMIT_V1_LINK_OK cc=${{ matrix.cc }} submit_ref=9f5dc0b3 abi_ref=8de83efa"
+          echo "THUNK_GUEST_SUBMIT_V1_LINK_OK cc=${{ matrix.cc }} submit_ref=44ccd78 abi_ref=dbc6c9f6"
 
   musl-preload-artifact:
     runs-on: ubuntu-24.04
@@ -114,15 +126,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Fetch pinned submit.c (44ccd78) and C1 ABI (8de83efa) read-only
+      - name: Fetch pinned submit.c (44ccd78) and C1 static-inline ABI (dbc6c9f6) read-only
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/musl_ext" "$RUNNER_TEMP/musl_out"
           gh api "repos/wasys-dev/kwfex/contents/upstream/transport/submit.c?ref=44ccd78" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/submit.c"
-          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.h?ref=8de83efa" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/kwfex_thunk_abi_v1.h"
-          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.c?ref=8de83efa" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/kwfex_thunk_abi_v1.c"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.h?ref=dbc6c9f6" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/kwfex_thunk_abi_v1.h"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1_impl.h?ref=dbc6c9f6" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/kwfex_thunk_abi_v1_impl.h"
       - name: Build, verify, and smoke-test x86_64-linux-musl LD_PRELOAD .so inside alpine:3.21.3
         run: |
           set -euo pipefail
@@ -134,21 +146,23 @@ jobs:
               apk add --no-cache gcc musl-dev binutils zlib python3 >/dev/null
               gcc -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
                 -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+                -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+                -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
                 -I/src/thunk/guest -I/ext \
                 /src/thunk/guest/kwfex_zlib_thunk.c \
                 /src/thunk/guest/kwfex_zlib_preload.c \
                 /ext/submit.c \
-                /ext/kwfex_thunk_abi_v1.c \
                 -o /out/libkwfex_zlib_thunk_musl.so
 
               gcc -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
                 -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+                -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+                -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
                 -I/src/thunk/guest -I/ext \
                 /src/thunk/guest/kwfex_zlib_thunk.c \
                 /src/thunk/guest/kwfex_zlib_preload.c \
                 /src/thunk/guest/kwfex_zlib_preload_probe.c \
                 /ext/submit.c \
-                /ext/kwfex_thunk_abi_v1.c \
                 -o /out/libkwfex_zlib_thunk_musl_probe.so
 
               for so in /out/libkwfex_zlib_thunk_musl.so /out/libkwfex_zlib_thunk_musl_probe.so; do
@@ -156,10 +170,10 @@ jobs:
                 readelf -h "$so" | grep -Eq "Class:.*ELF64"
                 readelf -h "$so" | grep -Eq "Type:.*DYN"
                 readelf -h "$so" | grep -Eq "Machine:.*X86-64"
-                ! readelf -d "$so" | grep -Eq "libc\.so\.6|GLIBC"
-                ! nm -u "$so" | grep -Eqi "wafex|fex|GLIBC"
+                ! readelf -d "$so" | grep -Eq "libc\.so\.6|GLIBC|libz\.so\.1"
+                ! nm -u "$so" | grep -Eqi "wafex|fex|GLIBC|kwfex_thunk_abi_v1_"
                 ! nm -D "$so" | grep -Eq "GLIBC"
-                ! nm -D --defined-only "$so" | grep -Eq "test_transport"
+                ! nm -D --defined-only "$so" | grep -Eq "test_transport|kwfex_thunk_abi_v1_"
                 nm -D --defined-only "$so" | grep -Eq " T crc32$"
                 nm -D --defined-only "$so" | grep -Eq " T crc32_z$"
                 nm -D --defined-only "$so" | grep -Eq " T adler32$"
@@ -169,9 +183,11 @@ jobs:
               done
               ! nm -D --defined-only /out/libkwfex_zlib_thunk_musl.so | grep -Eq "kwfex_thunk_probe_dump_stats"
               nm -D --defined-only /out/libkwfex_zlib_thunk_musl_probe.so | grep -Eq " T kwfex_thunk_probe_dump_stats$"
+              echo "CANONICAL_ABI_V1_INLINE_NO_EXPORTS=PASS target=musl abi_ref=dbc6c9f6"
 
               PY_TEST="import zlib; assert zlib.crc32(b\"123456789\") == 0xcbf43926; assert zlib.adler32(b\"Wikipedia\") == 0x11e60398; assert zlib.crc32(b\"123456789\", 0) == 0xcbf43926; assert zlib.adler32(b\"Wikipedia\", 1) == 0x11e60398; print(\"PY_ZLIB_OK\")"
 
+              # WITHOUT :/usr/lib/libz.so.1 in LD_PRELOAD — tests RTLD_NOLOAD fallback under CPython RTLD_LOCAL
               KWFEX_THUNK_ZLIB=0 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl.so python3 -c "$PY_TEST"
               KWFEX_THUNK_ZLIB=1 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl.so python3 -c "$PY_TEST"
 
@@ -201,7 +217,8 @@ jobs:
             "branch": "codex/h3-thunk-guest",
             "commit": "${{ github.sha }}",
             "submit_c_ref": "44ccd78",
-            "c1_abi_ref": "8de83efa",
+            "c1_abi_ref": "dbc6c9f6",
+            "c1_abi_mode": "static_inline",
             "target": "x86_64-linux-musl",
             "build_image": "alpine:3.21.3",
             "production_so": {
