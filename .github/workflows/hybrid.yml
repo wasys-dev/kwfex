@@ -218,7 +218,7 @@ jobs:
               cpre = p['compilerPreRA'] or {}
               off_pre = off['preraCir']['compilerPreRA'] or {}
               fallback = s['draft_rejected_auth'] + s['draft_rejected_promote'] + sum(rej.values())
-              print(f'[PASS] H3 W544 {label}:', json.dumps({
+              print(f'[PASS] H3 W546 {label}:', json.dumps({
                   'sidecar_cap': cap,
                   'cold_sb': p.get('coldSingleBlock', 0),
                   'chain_mode': chn.get('enabled', 0),
@@ -227,6 +227,14 @@ jobs:
                   'chain_hits': chn.get('chain_hits', 0),
                   'chain_hint_hits': chn.get('chain_hint_hits', 0),
                   'chain_xpage_hits': chn.get('chain_cross_page_hits', 0),
+                  'chain_rebind_hits': chn.get('chain_rebind_hits', 0),
+                  'chain_exit_miss': chn.get('chain_exit_miss', 0),
+                  'chain_exit_promoted': chn.get('chain_exit_promoted', 0),
+                  'chain_exit_stale_epoch': chn.get('chain_exit_stale_epoch', 0),
+                  'chain_exit_auth_fail': chn.get('chain_exit_auth_fail', 0),
+                  'chain_exit_budget': chn.get('chain_exit_budget', 0),
+                  'chain_exit_max_steps': chn.get('chain_exit_max_steps', 0),
+                  'chain_exit_other': chn.get('chain_exit_other', 0),
                   'kernel_sha': on['loadedKernelSha256'][:12],
                   'compiler_sha': on['compilerWasmSha256'][:12],
                   'mem32': on['mem32Table32'],
