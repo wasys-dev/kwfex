@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "checksum_service_v1.h"
+#include <zlib.h>
+_Static_assert(sizeof(z_crc_t) == 4, "Wasm zlib requires a 32-bit CRC word");
 
 extern int kwfex_read_span(void *, uint64_t, uint32_t, uint8_t *);
 

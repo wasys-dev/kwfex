@@ -37,7 +37,9 @@ cp "$src/include/kw_emu.h" "$dir/"
 # Z_PREFIX avoids collisions with the kernel's own compression routines.
 # Older Clang emits i32 call_indirect indices even in memory64 objects.
 clang-22 --version
-clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -DZ_SOLO -DZ_PREFIX \
+# Z_SOLO suppresses zconf.h integer-width detection. Explicitly provide
+# Wasm's 32-bit unsigned type for the built-in word-at-a-time CRC path.
+clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
   -DKWFEX_THUNK_HAVE_ZLIB -Iz -Is/thunk/service -c \
   "$here/service.c" s/thunk/service/checksum_service{,_v1}.c z/{adler32,crc32,zutil}.c
 zig ar rcs "$dir/libkwfex.a" ./*.o
@@ -46,7 +48,7 @@ zig cc -target x86_64-linux-musl -O2 -static -pthread -DZ_SOLO \
   g/thunk/guest/kwfex_zlib_thunk.c a/thunk/abi/kwfex_thunk_abi_v1.c \
   z/{adler32,crc32,zutil}.c -o "$dir/init"
 cd "$dir"
-printf '%s\n' "unkernel=$ref" profile=up abi=9 thunks=true "zlib=$zlib" \
+printf '%s\n' "unkernel=$ref" profile=up abi=9 thunks=true crc_word_bytes=4 "zlib=$zlib" \
   "codec=$abi" "guest=$guest" "service=$svc" >build.txt
 sha256sum libkwfex.a kw_emu.h build.txt init >SHA256SUMS
 cat build.txt SHA256SUMS
