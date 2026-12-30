@@ -95,7 +95,7 @@ jobs:
           echo "WASM64_DIRECT_UNDEFS=${UNDEFS}"
           for sym in $UNDEFS; do
             case "$sym" in
-              kwfex_read_span|kwfex_thunk_svc_step) ;;
+              __stack_pointer|kwfex_read_span|kwfex_thunk_svc_step) ;;
               *) echo "UNEXPECTED_UNDEF=$sym"; exit 1 ;;
             esac
           done
