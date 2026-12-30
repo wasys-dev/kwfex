@@ -5,7 +5,15 @@ width=${1:?}
 echo 'b8018b5ed43d8f6448a1f558e2c39bd99d02a790389e743b52e97e20f174b266  results/python.cpio' | sha256sum -c -
 grep -Fx 'crc_word_bytes=4' new/thunk/up/build.txt
 cmp "old/up/kernel$width.wasm" "new/up/kernel$width.wasm"
-cmp old/thunk/up/init new/thunk/up/init
+# The standalone static smoke binaries include build-local metadata. Neither
+# is booted here. Keep their hashes for diagnostics and verify the inputs
+# actually used by boot.mjs (the single Python initrd and both kernel pairs).
+sha256sum old/thunk/up/init new/thunk/up/init
+if cmp -s "old/thunk/up/kernel$width.wasm" "new/thunk/up/kernel$width.wasm"; then
+  echo "identical extension builds" >&2
+  exit 1
+fi
+
 diff -u old/thunk/up/build.txt <(grep -v '^crc_word_bytes=' new/thunk/up/build.txt)
 for variant in old new; do
   (cd "$variant/thunk/up"; grep -Fx "$(sha256sum "kernel$width.wasm")" kernel.txt)
