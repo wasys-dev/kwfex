@@ -1027,6 +1027,8 @@ static int test_borrow_invalid_permission_and_demand_faults(void)
 
 	/* Invalid lengths/addresses and cross-page spans never resolve or consume. */
 	setup_borrow_context(&cpu, &borrow_context, 0u);
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
 	CHECK(borrower(&borrow_context, TEST_BASE, 0u, consume, &consumer) != 0);
 	CHECK(borrower(&borrow_context, 4095u, 2u, consume, &consumer) != 0);
 	CHECK(borrower(&borrow_context, KWFEX_GUEST_MEMORY_USER_LIMIT_V1,
@@ -1034,6 +1036,7 @@ static int test_borrow_invalid_permission_and_demand_faults(void)
 	CHECK(borrower(&borrow_context, UINT64_C(0xffff800000000000),
 		       1u, consume, &consumer) != 0);
 	CHECK(cpu.borrow_resolve_calls == 0u && consumer.calls == 0u);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
 	return 0;
 }
 
