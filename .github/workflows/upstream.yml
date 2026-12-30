@@ -44,7 +44,7 @@ jobs:
           upstream/build-cpu.sh smp
       - uses: actions/upload-artifact@v4
         with:
-          name: cpu-abi9-${{ github.sha }}
+          name: cpu-abi10-${{ github.sha }}
           path: out/
           retention-days: 7
           if-no-files-found: error
@@ -76,6 +76,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 95
     needs: cpu
+    outputs:
+      rev: ${{ steps.source.outputs.rev }}
     env:
       BINARYEN_CORES: '2'
       LINUX_REPO: https://github.com/torvalds/linux.git
@@ -93,7 +95,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: cpu-abi9-${{ github.sha }}
+          name: cpu-abi10-${{ github.sha }}
           path: out
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
@@ -134,10 +136,24 @@ jobs:
             ${{ runner.temp }}/toolchain/lld22/bin/lld
             ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
           key: ${{ steps.linker.outputs.cache-primary-key }}
-      - name: Link and boot external UP and SMP archives
+      - name: Link and boot external UP archive
         run: |
           upstream/link.sh up
           upstream/boot.sh up
+      - name: Publish verified UP inputs for graphics CI
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-up-abi10-${{ github.sha }}
+          path: |
+            out/up/kernel*.wasm
+            out/up/kernel.txt
+            out/up/build.txt
+            out/up/kw_emu.h
+            out/up/boot-*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Link and boot external SMP archive
+        run: |
           upstream/link.sh smp
           upstream/boot.sh smp
       - uses: actions/upload-artifact@v4
@@ -151,4 +167,73 @@ jobs:
             out/*/smoke.cpio
             out/*/boot-*
           if-no-files-found: warn
+          retention-days: 7
+  wine-game:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 49c69b99bd9d13f7ed0eaa0d573eed3577131cb1
+          sparse-checkout: |
+            test/wine-linux
+            test/wine-audio
+            test/wine-game
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: ${{ needs.linux.outputs.rev }}
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: 386f3de37b2f5cf808e5a9298cf6c909ec46dd0e
+          path: vendor/wasys
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: upstream-up-abi10-${{ github.sha }}
+          path: inputs/up
+      - name: Verify matched CPU, kernel pair and game binary
+        run: |
+          set -euo pipefail
+          cd inputs/up
+          grep -Fx "unkernel=$(git -C ../../vendor/unkernel rev-parse HEAD)" build.txt
+          grep -Fx 'abi=10' build.txt
+          grep -Fx 'profile=up' build.txt
+          for width in 32 64; do
+            grep -E "^[a-f0-9]{64}  kernel$width[.]wasm$" kernel.txt | sha256sum -c -
+          done
+          cd ../..
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix cpio fakeroot e2fsprogs
+          ARCADE=1 WINMM=1 bash test/wine-linux/stage.sh
+          grep -Fx '6b567df4c42deb7fa6b1f58aa4f3a2e4b9c6da85485a5a8d3be864db989bc9b9' results/pe.sha256
+      - name: Execute the PE under Wine inside Linux with a fresh disk overlay for each boot
+        run: |
+          set -euo pipefail
+          mode=game
+          for pass in 1 2; do
+            for width in 64 32; do
+              log="results/$width-$pass-$mode.log"
+              timeout 450 node test/wine-linux/boot.mjs "$width" "$pass" "$mode" >"$log" 2>&1 || {
+                tail -100 "$log"
+                exit 1
+              }
+              grep -E '^(KW_WINE|OPEN_GAME_|wine-[0-9])' "$log"
+            done
+          done
+          (cd "$RUNNER_TEMP/wine-linux" && sha256sum -c "$GITHUB_WORKSPACE/results/input.sha256")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wine-arcade-${{ github.sha }}
+          path: results
           retention-days: 7
