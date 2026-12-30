@@ -361,6 +361,30 @@ uint32_t kwfex_abi10_stage_fixed_entry(uint64_t root_pc, unsigned decoded,
     fixed_pending.offsets[fixed_pending.count++] = offset;
     return 1u;
 }
+// Private synchronous staging for a complete member list. Use a separate
+// scratch buffer so a rejected request cannot rewrite validated offsets.
+static uint32_t fixed_offsets_scratch[KWFEX_FIXED_MAX_OFFSETS - 1u];
+__attribute__((export_name("kwfex_abi10_fixed_offsets_ptr")))
+uintptr_t kwfex_abi10_fixed_offsets_ptr(void) {
+    if (!fixed_pending.open || !active_call || fixed_pending.owner != active_call ||
+        fixed_pending.invalid || fixed_pending.count != 1u) return 0;
+    return (uintptr_t)fixed_offsets_scratch;
+}
+__attribute__((export_name("kwfex_abi10_stage_fixed_entries")))
+uint32_t kwfex_abi10_stage_fixed_entries(uint64_t pc, unsigned decoded,
+                                         unsigned consumed, unsigned count) {
+    if (!kwfex_abi10_fixed_offsets_ptr()) return 0u;
+    if (!count || count >= KWFEX_FIXED_MAX_OFFSETS || count >= decoded) {
+        fixed_pending.invalid = 1u;
+        return 0u;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        if (!kwfex_abi10_stage_fixed_entry(pc, decoded, consumed,
+                                           fixed_offsets_scratch[i]))
+            return 0u; // invalid list is discarded in fixed_finish
+    }
+    return count;
+}
 // Called only after compile_window_close and the consumed-byte drain.
 static void fixed_finish(struct abi10_call *call, int result, unsigned decoded,
                          uint32_t consumed) {

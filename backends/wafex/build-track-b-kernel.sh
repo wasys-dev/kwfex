@@ -503,7 +503,8 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_slot_active --export-if-defined=kwfex_slot_capacity
   --export-if-defined=kwfex_slot_table_fn)
 if [[ ${KWFEX_H3_FIXED_ENTRIES:-0} == 1 ]]; then
-  link_flags+=(--export=kwfex_abi10_stage_fixed_entry --export=kwfex_abi10_fixed_entry_stats)
+  link_flags+=(--export=kwfex_abi10_fixed_offsets_ptr --export=kwfex_abi10_stage_fixed_entries
+               --export=kwfex_abi10_stage_fixed_entry --export=kwfex_abi10_fixed_entry_stats)
 fi
 for name in "${helper_exports[@]}"; do link_flags+=("--export-if-defined=$name"); done
 real_ld="$UNKERNEL/kernel/tools/fake-llvm/ld.lld"
