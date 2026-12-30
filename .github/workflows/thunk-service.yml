@@ -75,6 +75,34 @@ jobs:
             thunk/service/checksum_service_v1_borrow.c thunk/service/test_checksum_service_borrow.c \
             -o /tmp/test_borrow_zlib -lz
           /tmp/test_borrow_zlib
+      - name: Fetch pinned madler/zlib (51b7f2ab) and C2 borrower (875950b7)
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/zlib"
+          git -C "$RUNNER_TEMP/zlib" fetch -q --no-tags --depth=1 https://github.com/madler/zlib.git 51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
+          git -C "$RUNNER_TEMP/zlib" checkout -q FETCH_HEAD -- adler32.c crc32.c zutil.c crc32.h zutil.h zconf.h zlib.h
+          git init -q "$RUNNER_TEMP/c2"
+          git -C "$RUNNER_TEMP/c2" fetch -q --no-tags --depth=1 https://github.com/wasys-dev/kwfex.git 875950b735a36e3a628d6561d4936860d9b7de45
+          git -C "$RUNNER_TEMP/c2" checkout -q FETCH_HEAD -- thunk/guest-memory/kwfex_guest_memory_v1.h thunk/guest-memory/kwfex_guest_memory_v1.c
+      - name: Joint C2 + Z2 borrow integration test with #53 braided CRC flags
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/c2z2
+          for zf in adler32 crc32 zutil; do
+            ${{ matrix.cc }} -O2 -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+              -I"$RUNNER_TEMP/zlib" -c "$RUNNER_TEMP/zlib/${zf}.c" -o "/tmp/c2z2/z_${zf}.o"
+          done
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -I"$RUNNER_TEMP/c2/thunk/guest-memory" \
+            -c "$RUNNER_TEMP/c2/thunk/guest-memory/kwfex_guest_memory_v1.c" -o /tmp/c2z2/c2.o
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -DKWFEX_THUNK_HAVE_ZLIB=1 -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+            -I"$RUNNER_TEMP/zlib" -I"$RUNNER_TEMP/c2/thunk/guest-memory" -Ithunk/service \
+            thunk/service/checksum_service.c thunk/service/checksum_service_v1.c \
+            thunk/service/checksum_service_v1_borrow.c thunk/service/test_borrow_c2_integration.c \
+            /tmp/c2z2/c2.o /tmp/c2z2/z_adler32.o /tmp/c2z2/z_crc32.o /tmp/c2z2/z_zutil.o \
+            -o /tmp/test_borrow_c2_integration
+          /tmp/test_borrow_c2_integration
       - name: Verify freestanding object build (zero undefined symbols)
         run: |
           set -euo pipefail
@@ -297,6 +325,29 @@ jobs:
               -o "/tmp/kwfex_svc_borrow_cb_${tgt}.wasm"
             "$WASM_VALIDATE" "/tmp/kwfex_svc_borrow_cb_${tgt}.wasm"
             echo "WASM_VALIDATE_BORROW_CB_${tgt}=PASS"
+
+            echo "=== clang-22 --target=$tgt #53 braided CRC zlib 1.3.1 + borrow freestanding ==="
+            mkdir -p "/tmp/z53_${tgt}"
+            for zf in adler32 crc32 zutil; do
+              "$CLANG" --target="$tgt" -ffreestanding -O2 -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+                -I"$RUNNER_TEMP/zlib" -c "$RUNNER_TEMP/zlib/${zf}.c" -o "/tmp/z53_${tgt}/z_${zf}.o"
+            done
+            "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -DKWFEX_THUNK_HAVE_ZLIB=1 -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+              -I"$RUNNER_TEMP/zlib" -c thunk/service/checksum_service.c -o "/tmp/z53_${tgt}/cs.o"
+            "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -DKWFEX_THUNK_HAVE_ZLIB=1 -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+              -I"$RUNNER_TEMP/zlib" -c thunk/service/checksum_service_v1_borrow.c -o "/tmp/z53_${tgt}/csv1_borrow.o"
+            "$WASM_LD" "$LD_ARCH" --no-entry --export-all \
+              "/tmp/z53_${tgt}/cs.o" "/tmp/z53_${tgt}/csv1_borrow.o" \
+              "/tmp/z53_${tgt}/z_adler32.o" "/tmp/z53_${tgt}/z_crc32.o" "/tmp/z53_${tgt}/z_zutil.o" \
+              -o "/tmp/kwfex_svc_borrow_z53_${tgt}.wasm"
+            echo "--- llvm-nm -u kwfex_svc_borrow_z53_${tgt}.wasm (expect empty) ---"
+            "$NM" -u "/tmp/kwfex_svc_borrow_z53_${tgt}.wasm" || true
+            "$WASM_VALIDATE" "/tmp/kwfex_svc_borrow_z53_${tgt}.wasm"
+            echo "WASM_VALIDATE_BORROW_Z53_${tgt}=PASS"
 
             echo "=== clang-22 --target=$tgt KWFEX_THUNK_HAVE_ZLIB=1 KWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_read_span (preserved opt-in path) ==="
             "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \

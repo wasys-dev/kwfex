@@ -8,6 +8,10 @@
 
 #if defined(KWFEX_THUNK_HAVE_ZLIB)
 #include <zlib.h>
+#if defined(Z_SOLO) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+// #53: Z_SOLO suppresses zconf.h Z_U4 auto-detection; require 32-bit CRC word.
+_Static_assert(sizeof(z_crc_t) == 4, "Wasm zlib requires a 32-bit CRC word");
+#endif
 #endif
 
 static uint64_t effective_max_len(uint64_t max_len) {
