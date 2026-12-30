@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: Isolate Linux CRC and production short-call costs
+name: Compare uniform and split checksum cutoffs on Linux
 on:
   pull_request:
     paths:
@@ -44,18 +44,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52733415773'
-          name: thunk-guest-musl-x86_64-9dcbc26b5029b1bedc86eb7e4d7ca6c0d2e85ccf
-          path: gate
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: '52728233094'
-          name: upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a
-          path: old
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
           run-id: '52737775871'
           name: thunk-guest-musl-x86_64-22739ae87d4921101d124fba4d4af201a2366e89
           path: fast
@@ -71,6 +59,12 @@ jobs:
           run-id: '52740074086'
           name: upstream-linux-65ce23f1a2192ca1d82fb444fd1accfa7e958769
           path: fresh
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52742770989'
+          name: thunk-guest-musl-x86_64-c288482e51008010c2e0e707b6f2fbc529036e9b
+          path: tuned
       - run: test/thunk-matrix/run.sh ${{ matrix.width }}
       - uses: actions/upload-artifact@v4
         if: always()

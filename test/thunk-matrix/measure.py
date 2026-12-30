@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 import ctypes
 import json
+import os
 import sys
 import time
 import zlib
@@ -45,8 +46,12 @@ def batch(fn, buf, seed, count):
 
 
 results = {}
-for size, n in ((64, 4096), (1024, 1024), (4095, 512), (4096, 512),
-                (8192, 256), (65536, 64), (524288, 8)):
+cases = [(64, 4096), (1023, 1024), (1024, 1024), (2048, 1024),
+         (4095, 512), (4096, 512), (8192, 256), (16383, 128),
+         (16384, 128), (65536, 64), (524288, 8)]
+if os.environ["CASE_ORDER"] == "2":
+    cases.reverse()
+for size, n in cases:
     buf = (bytes(range(256)) * ((size + 255) // 256))[:size]
     for fn, seed in ((zlib.crc32, 0), (zlib.adler32, 1)):
         # Resolve libz, warm Python and touch the entire allocation first.
