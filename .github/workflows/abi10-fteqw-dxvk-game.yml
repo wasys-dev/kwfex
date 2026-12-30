@@ -116,7 +116,7 @@ jobs:
             import { createHash } from "node:crypto";
             import { createReadStream, readFileSync, statSync } from "node:fs";
             import { resolve } from "node:path";
-            import { validateAbi10ManifestObject } from "./vendor/z2-wasys/integration/abi10-dxvk-browser/abi10-manifest.mjs";
+            import { validateAbi10ManifestObject } from "./vendor/z2-wasys/integration/abi10-dxvk-browser/abi10-dxvk-manifest.mjs";
             const bundle = resolve("./out/diag-bundle");
             const m = JSON.parse(readFileSync(resolve(bundle, "abi10-bundle-manifest.json"), "utf8"));
             const v = validateAbi10ManifestObject(m);
