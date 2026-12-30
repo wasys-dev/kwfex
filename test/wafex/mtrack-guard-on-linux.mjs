@@ -57,6 +57,9 @@ async function runArm(guardOn) {
   let instance, memory, vm, serial = '', pending, exit;
   let guardCompiler, guardCompilerClosed = false;
   let liveMtrackDiag;
+  let runStartedAt = 0;
+  let bootSamples = [];
+  let bootWatchArmed = 0;
   let stage = guardOn ? 'guard_on_setup' : 'guard_off_setup';
   const tag = guardOn ? 'ON' : 'OFF';
 
@@ -92,6 +95,7 @@ async function runArm(guardOn) {
       });
     }
     const start = performance.now();
+    runStartedAt = start;
     vm = await createKernel({
       distro:resolve(root, 'test.ext4'),
       initrd:read('assets/initramfs-alpine-rc.cpio'),
@@ -145,13 +149,14 @@ async function runArm(guardOn) {
     });
     vm.exited.then(r => { exit = {code:r?.code}; wake(); },
       () => { exit = {code:null}; wake(); });
-    await waitFor(() => /^\/ # /m.test(serial), 120000);
-    const bootMs = +(performance.now() - start).toFixed(3);
     const ex = instance.exports;
-    const backend = readCounters(memory, ex.kwfex_abi10_backend_stats, 12);
-    assert.equal(backend[11], 1,
-      `${tag} persistent dispatcher was not enabled for the paired MTrack arm`);
     const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 32);
+    const cacheMtrackEnabled = ex.kwfex_abi10_mtrack_cache_enabled_v1;
+    assert.equal(typeof cacheMtrackEnabled, 'function',
+      'missing MTrack v1 cache activation diagnostic');
+    const watch = ex.kwfex_abi10_mtrack_watch_pc_v1;
+    assert.equal(typeof watch, 'function');
+    bootWatchArmed = Number(watch(hotPc));
     liveMtrackDiag = () => {
       const values = diag();
       return {
@@ -173,11 +178,42 @@ async function runArm(guardOn) {
         last_exception_code:values[31],
       };
     };
-    const watch = ex.kwfex_abi10_mtrack_watch_pc_v1;
-    assert.equal(typeof watch, 'function');
-    const cacheMtrackEnabled = ex.kwfex_abi10_mtrack_cache_enabled_v1;
-    assert.equal(typeof cacheMtrackEnabled, 'function',
-      'missing MTrack v1 cache activation diagnostic');
+    const sampleBoot = () => {
+      try {
+        const d = diag();
+        const b = readCounters(memory, ex.kwfex_abi10_backend_stats, 32);
+        bootSamples.push({
+          elapsed_ms:+(performance.now() - start).toFixed(3),
+          cache_v1_enabled:Number(cacheMtrackEnabled()),
+          guard_enabled:d[1], cpu_count:d[2], pages_promoted:d[3],
+          write_begin_calls:d[4], write_commit_calls:d[5],
+          write_rejects:d[6], write_retries:d[7], grants_revoked:d[8],
+          watched_pc:d[9], pc_dispatch_entries:d[16],
+          pc_compile_dispatch_entries:d[10], pc_compile_requests:d[11],
+          pc_compile_outputs:d[12], pc_install_callbacks:d[13],
+          pc_install_deliveries:d[14], ready_mask:d[15],
+          mode0_enabled:b[11], cache_hits:b[12], cache_misses:b[13],
+          total_compiles:b[14], cache_installs:b[17],
+          dispatcher_entries:b[25], slot_active:b[6],
+          slot_installed:b[7], slot_released:b[8],
+        });
+      } catch (error) {
+        bootSamples.push({elapsed_ms:+(performance.now() - start).toFixed(3),
+          sample_error:String(error?.message ?? error)});
+      }
+    };
+    sampleBoot();
+    const bootSampler = setInterval(sampleBoot, 5000);
+    try {
+      await waitFor(() => /^\/ # /m.test(serial), 120000);
+    } finally {
+      clearInterval(bootSampler);
+      sampleBoot();
+    }
+    const bootMs = +(performance.now() - start).toFixed(3);
+    const backend = readCounters(memory, ex.kwfex_abi10_backend_stats, 12);
+    assert.equal(backend[11], 1,
+      `${tag} persistent dispatcher was not enabled for the paired MTrack arm`);
     if (guardOn) {
       const enable = ex.kwfex_abi10_mtrack_enable_opt_in_v1;
       assert.equal(typeof enable, 'function', 'missing MTrack opt-in export');
@@ -349,6 +385,9 @@ async function runArm(guardOn) {
       slotStats:vm?.slotStats ?? null,
       executorCompilerClosed:vm?.compilerClosedClean ?? false,
       codegenCompilerClosed:guardCompilerClosed,
+      boot_elapsed_ms:runStartedAt ? +(performance.now() - runStartedAt).toFixed(3) : null,
+      boot_watch_armed:bootWatchArmed,
+      boot_samples:bootSamples,
       lastGuestFault:mtrackDiag ? {
         event:mtrackDiag.last_fault_event, stop:mtrackDiag.last_fault_stop,
         pc:mtrackDiag.last_fault_pc, address:mtrackDiag.last_fault_address,
