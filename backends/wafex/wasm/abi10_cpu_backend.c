@@ -1695,7 +1695,11 @@ static int fixed_prepared(struct abi10_call *call, void *opaque, uint64_t pc,
     if (!call || fixed_pending.owner != call || !fixed_pending.ready ||
         opaque != &wafex_adapter || call->retry_after_flush || writable ||
         pc != fixed_pending.pc || bytes != fixed_pending.output ||
-        length != fixed_pending.output_length || limit < fixed_pending.limit ||
+        length != fixed_pending.output_length ||
+        // SnapshotDispatch narrows the non-bypass install argument to the
+        // decoded instruction count. Keep the original compile cap for
+        // subsequent entry lookups, but certify the exact count here.
+        limit != fixed_pending.decoded || limit > fixed_pending.limit ||
         !fixed_bytes_equal(bytes, fixed_pending.wasm, length) ||
         !fixed_epoch_equal(fixed_pending.epoch, kwfex_mm_epoch(call->tracker)))
         return 0;
