@@ -400,7 +400,7 @@ async function runArm(guardOn) {
     }, 5000);
     let shutdownExit;
     try {
-      vm.write("sync; poweroff -f; printf 'KWFEX_POWEROFF_RETURNED\\n'\n");
+      vm.write("poweroff -f; printf 'KWFEX_POWEROFF_RETURNED\\n'\n");
       shutdownExit = await waitFor(() => exit, 45000);
     } finally {
       clearInterval(shutdownSampler);
