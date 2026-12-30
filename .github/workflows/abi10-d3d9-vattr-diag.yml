@@ -9,12 +9,6 @@ on:
     paths:
       - 'test/abi10-d3d9-vattr-diag/**'
       - '.github/workflows/abi10-d3d9-vattr-diag.yml'
-  push:
-    branches:
-      - codex/z2-abi10-d3d9-vattr-diag
-    paths:
-      - 'test/abi10-d3d9-vattr-diag/**'
-      - '.github/workflows/abi10-d3d9-vattr-diag.yml'
   workflow_dispatch:
 
 permissions:
