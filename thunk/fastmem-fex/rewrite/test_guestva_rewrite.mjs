@@ -271,7 +271,7 @@ assert(all19Rw.report.mem1_loads_rewritten === 13 && all19Rw.report.mem1_stores_
 
 const mm19 = new SyntheticGuestMM();
 mm19.mapPage(0x1000n);
-const inst19 = (await WebAssembly.instantiate(all19Rw.wasm, mm19.imports())).exports;
+const inst19 = (await WebAssembly.instantiate(all19Rw.wasm, mm19.imports())).instance.exports;
 const testBuf = Buffer.alloc(8);
 testBuf.writeBigUInt64LE(0xf1e2d3c4b5a69780n, 0);
 mm19.writeRawBytes(0x1000n, testBuf);
@@ -286,7 +286,7 @@ assert(inst19.ld_i64_16s(0x1000n) === -26752n, "i64.load16_s");
 assert(inst19.ld_i64_16u(0x1000n) === 0x9780n, "i64.load16_u");
 assert(inst19.ld_i64_32s(0x1000n) === -1247373440n, "i64.load32_s");
 assert(inst19.ld_i64_32u(0x1000n) === 0xb5a69780n, "i64.load32_u");
-assert(inst19.ld_i64(0x1000n) === 0xf1e2d3c4b5a69780n, "i64.load");
+assert(BigInt.asUintN(64, inst19.ld_i64(0x1000n)) === 0xf1e2d3c4b5a69780n, "i64.load");
 inst19.st_i32_8(0x1100n, 0xab);
 inst19.st_i32_16(0x1102n, 0xcdef);
 inst19.st_i32(0x1104n, 0x12345678);
