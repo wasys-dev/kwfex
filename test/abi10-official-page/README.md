@@ -16,13 +16,17 @@ This entry reuses the immutable ABI 10 assets from kwfex PR #91 and the official
 
 The upstream page at this pin selects `proton-arm64` and FEX. Its Wine Unix ELF is AArch64 and the guest ICD is the arm64 build with library path `/usr/lib/kw/libvulkan_kw.so`. The page uses wland and its Xwayland relay (`DISPLAY=:1`, `winex11.drv` by default); the unmodified page checker exercises browser typing, a mouse-opened menu, and Save As. `kw-wine-env` retains the normal ALSA setup and configures `dmix` when the guest sound device is present. The run does not set `KW_WINE_SOUND=null` or claim that the browser test measured audio output.
 
-The CI command is the upstream page check, using one CPU because the frozen #91 artifact is the UP profile, and asking the page checker to relaunch its first tile:
+The workflow points the upstream page source selector at the already-staged #91 ABI 10 files. This matters because the pinned upstream source checkout's latest public release advertises ABI 7; allowing its default release selection would reject the ABI 10 checkout before the page starts. No kernel or distro is rebuilt. From the `vendor/unkernel` repository root, run the upstream page check with the staged bundle selected explicitly, using one CPU because the frozen #91 artifact is the UP profile and asking the page checker to relaunch its first tile:
 
 ```sh
+KW_KERNEL="$PWD/vendor/build/bundle/unkernel.wasm" \
+KW_DISTROS="$PWD/vendor/build/distro" \
 node --experimental-strip-types test/wine/page-check.mjs \
   --gpu --cpus 1 --mem 2048 --tiles wine --again \
   --shots "$RUNNER_TEMP/official-page-shots" --timeout 1800 --verbose
 ```
+
+The verified Actions run passed typing, mouse menu, Save As, and warm relaunch. `--gpu` selects the page check's host-GPU mode; Chrome logged unavailable Vulkan surface extensions on the hosted runner. The result is functional UI evidence only, with no renderer or performance claim.
 
 The page-check result is kept distinct from the machine-close proof. The latter invokes the exact frozen #91 `test/abi10-vk-bundle/machine-close.mjs` with the same kernel, Debian root, and Wine disks. It requires `C3_GUEST_POWERDOWN`, awaits `vm.exited`, checks `{ code: 0, kind: "halt", reason: "halt" }` twice, and fails if it calls `vm.stop()` to force completion. This avoids describing browser-process termination as guest poweroff.
 
