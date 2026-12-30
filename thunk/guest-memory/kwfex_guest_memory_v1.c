@@ -27,14 +27,14 @@ static int buffers_overlap(const uint8_t *a, const uint8_t *b, size_t length)
 
 enum kwfex_guest_read_result_v1
 kwfex_guest_read_exact_v1(const struct kwfex_guest_reader_v1 *reader,
-			  uint64_t guest_addr, uint64_t length,
+			  uint64_t guest_addr, uint32_t length,
 			  uint8_t *destination,
 			  size_t destination_capacity,
 			  uint8_t *scratch, size_t scratch_capacity,
 			  uint64_t *fault_addr)
 {
 	uint64_t current;
-	uint64_t remaining;
+	uint32_t remaining;
 	size_t staged_length;
 
 	if (fault_addr)
@@ -44,9 +44,11 @@ kwfex_guest_read_exact_v1(const struct kwfex_guest_reader_v1 *reader,
 	if (!reader || !reader->read_page || !destination || !scratch ||
 	    !fault_addr)
 		return KWFEX_GUEST_READ_INVALID_ARGUMENT_V1;
-	if (length - 1 > UINT64_MAX - guest_addr)
+	/* Match C1 ABI v1's checked exclusive-end rule exactly. */
+	if ((uint64_t)length > UINT64_MAX - guest_addr)
 		return KWFEX_GUEST_READ_ADDR_OVERFLOW_V1;
-	if (length > reader->max_bytes || length > (uint64_t)SIZE_MAX ||
+	if (length > KWFEX_GUEST_READ_MAX_BYTES_V1 ||
+	    (uint64_t)length > (uint64_t)SIZE_MAX ||
 	    length > (uint64_t)destination_capacity ||
 	    length > (uint64_t)scratch_capacity)
 		return KWFEX_GUEST_READ_BOUNDS_EXCEEDED_V1;
@@ -64,8 +66,7 @@ kwfex_guest_read_exact_v1(const struct kwfex_guest_reader_v1 *reader,
 			~((uint64_t)KWFEX_GUEST_MEMORY_PAGE_SIZE - 1);
 		uint32_t page_offset = (uint32_t)(current - page_base);
 		uint32_t page_remaining = KWFEX_GUEST_MEMORY_PAGE_SIZE - page_offset;
-		uint32_t chunk = remaining < (uint64_t)page_remaining
-			? (uint32_t)remaining : page_remaining;
+		uint32_t chunk = remaining < page_remaining ? remaining : page_remaining;
 		uint64_t callback_fault = 0;
 		enum kwfex_guest_page_read_result_v1 page_result;
 
@@ -89,9 +90,9 @@ kwfex_guest_read_exact_v1(const struct kwfex_guest_reader_v1 *reader,
 			return KWFEX_GUEST_READ_CALLBACK_ERROR_V1;
 		}
 
-		remaining -= (uint64_t)chunk;
+		remaining -= chunk;
 		if (remaining != 0)
-			current += (uint64_t)chunk;
+			current += chunk;
 	}
 
 	memcpy(destination, scratch, staged_length);

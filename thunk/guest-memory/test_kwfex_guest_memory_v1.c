@@ -89,13 +89,11 @@ fake_page_read(void *context, uint64_t page_base, uint32_t page_offset,
 	return KWFEX_GUEST_PAGE_READ_OK_V1;
 }
 
-static struct kwfex_guest_reader_v1 make_reader(struct fake_guest *guest,
-						 uint64_t max_bytes)
+static struct kwfex_guest_reader_v1 make_reader(struct fake_guest *guest)
 {
 	struct kwfex_guest_reader_v1 reader;
 	reader.context = guest;
 	reader.read_page = fake_page_read;
-	reader.max_bytes = max_bytes;
 	return reader;
 }
 
@@ -132,7 +130,7 @@ static int test_single_page_and_exact_boundaries(void)
 	uint64_t fault_addr;
 
 	init_guest(&guest);
-	reader = make_reader(&guest, sizeof(destination));
+	reader = make_reader(&guest);
 	memset(destination, 0xa5, sizeof(destination));
 	memset(scratch, 0xcc, sizeof(scratch));
 	CHECK(kwfex_guest_read_exact_v1(&reader, TEST_BASE + 7u, 5u,
@@ -143,7 +141,8 @@ static int test_single_page_and_exact_boundaries(void)
 	CHECK(guest.calls == 1u);
 	CHECK(guest.called_page[0] == TEST_BASE);
 	CHECK(guest.called_offset[0] == 7u && guest.called_length[0] == 5u);
-	CHECK(all_bytes_are(scratch, sizeof(scratch), 0u));
+	CHECK(all_bytes_are(scratch, 5u, 0u));
+	CHECK(all_bytes_are(scratch + 5u, sizeof(scratch) - 5u, 0xcc));
 
 	guest.calls = 0;
 	CHECK(kwfex_guest_read_exact_v1(&reader,
@@ -178,7 +177,7 @@ static int test_two_and_multi_page_reads(void)
 	uint64_t start = TEST_BASE + KWFEX_GUEST_MEMORY_PAGE_SIZE - 2u;
 
 	init_guest(&guest);
-	reader = make_reader(&guest, TEST_MAX_READ);
+	reader = make_reader(&guest);
 	memset(destination, 0xa5, sizeof(destination));
 	CHECK(kwfex_guest_read_exact_v1(&reader, start, 6u, destination,
 					 sizeof(destination), scratch, sizeof(scratch),
@@ -229,7 +228,7 @@ static int test_faults_are_exact_and_atomic(void)
 
 	for (which = 0; which < 3u; ++which) {
 		init_guest(&guest);
-		reader = make_reader(&guest, TEST_MAX_READ);
+		reader = make_reader(&guest);
 		guest.fail_at = faults[which];
 		memset(destination, 0xa5, sizeof(destination));
 		memset(scratch, 0xcc, sizeof(scratch));
@@ -247,7 +246,7 @@ static int test_faults_are_exact_and_atomic(void)
 	}
 
 	init_guest(&guest);
-	reader = make_reader(&guest, TEST_MAX_READ);
+	reader = make_reader(&guest);
 	guest.mapped_mask &= ~(UINT32_C(1) << 1);
 	memset(destination, 0xa5, sizeof(destination));
 	CHECK(kwfex_guest_read_exact_v1(&reader,
@@ -273,7 +272,7 @@ static int test_empty_overflow_bounds_and_bad_callback(void)
 	CHECK(kwfex_guest_read_exact_v1(NULL, UINT64_MAX, 0u, NULL, 0u,
 					 NULL, 0u, NULL) == KWFEX_GUEST_READ_OK_V1);
 	init_guest(&guest);
-	reader = make_reader(&guest, sizeof(destination));
+	reader = make_reader(&guest);
 	memset(destination, 0xa5, sizeof(destination));
 	memset(scratch, 0xcc, sizeof(scratch));
 	CHECK(kwfex_guest_read_exact_v1(&reader, UINT64_MAX - 8u, 16u,
@@ -283,20 +282,31 @@ static int test_empty_overflow_bounds_and_bad_callback(void)
 	CHECK(guest.calls == 0u && all_bytes_are(destination, sizeof(destination), 0xa5));
 	CHECK(all_bytes_are(scratch, sizeof(scratch), 0xcc));
 
-	reader.max_bytes = 3u;
-	CHECK(kwfex_guest_read_exact_v1(&reader, TEST_BASE, 4u, destination,
+	CHECK(kwfex_guest_read_exact_v1(
+					 &reader, TEST_BASE,
+					 KWFEX_GUEST_READ_MAX_BYTES_V1 + UINT32_C(1), destination,
 					 sizeof(destination), scratch, sizeof(scratch),
 					 &fault_addr) ==
 	      KWFEX_GUEST_READ_BOUNDS_EXCEEDED_V1);
 	CHECK(guest.calls == 0u && all_bytes_are(destination, sizeof(destination), 0xa5));
 	CHECK(all_bytes_are(scratch, sizeof(scratch), 0xcc));
 
-	reader.max_bytes = sizeof(destination);
 	CHECK(kwfex_guest_read_exact_v1(&reader, TEST_BASE, 4u, destination,
 					 sizeof(destination), destination,
 					 sizeof(destination), &fault_addr) ==
 	      KWFEX_GUEST_READ_INVALID_ARGUMENT_V1);
 	CHECK(guest.calls == 0u);
+
+	CHECK(kwfex_guest_read_exact_v1(&reader, UINT64_MAX, 1u, destination,
+					 sizeof(destination), scratch, sizeof(scratch),
+					 &fault_addr) ==
+	      KWFEX_GUEST_READ_ADDR_OVERFLOW_V1);
+	CHECK(guest.calls == 0u);
+	CHECK(kwfex_guest_read_exact_v1(&reader, UINT64_MAX - 1u, 1u,
+					 destination, sizeof(destination), scratch,
+					 sizeof(scratch), &fault_addr) ==
+	      KWFEX_GUEST_READ_GUEST_FAULT_V1);
+	CHECK(fault_addr == UINT64_MAX - 1u && guest.calls == 1u);
 
 	reader.read_page = NULL;
 	CHECK(kwfex_guest_read_exact_v1(&reader, TEST_BASE, 1u, destination,

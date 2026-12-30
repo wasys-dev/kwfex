@@ -10,6 +10,8 @@ extern "C" {
 #endif
 
 #define KWFEX_GUEST_MEMORY_PAGE_SIZE UINT32_C(4096)
+/* Must match C1's KWFEX_THUNK_ZLIB_MAX_LEN in byte-packet ABI v1. */
+#define KWFEX_GUEST_READ_MAX_BYTES_V1 UINT32_C(1048576)
 
 enum kwfex_guest_page_read_result_v1 {
 	KWFEX_GUEST_PAGE_READ_OK_V1 = 0,
@@ -40,8 +42,6 @@ typedef enum kwfex_guest_page_read_result_v1
 struct kwfex_guest_reader_v1 {
 	void *context;
 	kwfex_guest_page_read_fn_v1 read_page;
-	/* Per-reader hard limit. A zero limit permits only zero-length reads. */
-	uint64_t max_bytes;
 };
 
 /*
@@ -50,8 +50,8 @@ struct kwfex_guest_reader_v1 {
  * scratch_capacity and destination_capacity describe their actual sizes.
  * Every page span is staged in scratch first. destination is changed only
  * after the entire read succeeds. Once the page walk starts, scratch is
- * cleared on success or failure, so faults never leave a copied prefix
- * behind. Preflight rejections leave both buffers unchanged.
+ * scratch[0:length] is cleared on success or failure, so faults never leave
+ * a copied prefix behind. Preflight rejections leave both buffers unchanged.
  *
  * This function stores no page pointer or mapping state between calls. A
  * caller should create the reader from the active upstream page-access path
@@ -59,7 +59,7 @@ struct kwfex_guest_reader_v1 {
  */
 enum kwfex_guest_read_result_v1
 kwfex_guest_read_exact_v1(const struct kwfex_guest_reader_v1 *reader,
-			  uint64_t guest_addr, uint64_t length,
+			  uint64_t guest_addr, uint32_t length,
 			  uint8_t *destination,
 			  size_t destination_capacity,
 			  uint8_t *scratch, size_t scratch_capacity,
