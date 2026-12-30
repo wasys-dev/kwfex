@@ -27,7 +27,7 @@ if ! apt-cache show "wine64=$WINE_VERSION" >/dev/null 2>&1; then
 fi
 
 if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential bison flex dpkg-dev pkg-config libasound2-dev binutils \
+    build-essential autoconf bison flex dpkg-dev pkg-config libasound2-dev binutils \
     "wine=$WINE_VERSION" "wine64=$WINE_VERSION" \
     > "$out/dependencies.log" 2>&1; then
     printf 'BLOCKER: exact Wine runtime package install failed for wine=%s and wine64=%s\n' \
@@ -59,14 +59,38 @@ if ! (cd "$srcroot" && apt-get source "wine=$WINE_VERSION") > "$out/source-fetch
 fi
 
 source_dir=$(find "$srcroot" -mindepth 1 -maxdepth 1 -type d -name 'wine-*' -print -quit)
-if [ -z "$source_dir" ] || [ ! -f "$source_dir/configure" ] || \
-   [ ! -f "$source_dir/dlls/winealsa.drv/Makefile.in" ]; then
-    printf 'BLOCKER: pinned Wine source lacks configure or dlls/winealsa.drv/Makefile.in\n' >> "$out/summary.txt"
+if [ -z "$source_dir" ]; then
+    printf 'BLOCKER: dpkg-source did not create a Wine source directory\n' >> "$out/summary.txt"
     printf blocked > "$out/status"
     exit 0
 fi
 
 printf 'source_dir=%s\n' "$(basename "$source_dir")" >> "$out/summary.txt"
+for relpath in configure configure.ac dlls/winealsa.drv/Makefile.in dlls/winealsa.drv/alsa.c; do
+    if [ -f "$source_dir/$relpath" ]; then
+        printf 'source_file=%s present\n' "$relpath" >> "$out/summary.txt"
+    else
+        printf 'source_file=%s absent\n' "$relpath" >> "$out/summary.txt"
+    fi
+done
+if [ ! -f "$source_dir/dlls/winealsa.drv/Makefile.in" ]; then
+    printf 'BLOCKER: pinned Wine source lacks dlls/winealsa.drv/Makefile.in after Debian patches\n' >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
+if [ ! -f "$source_dir/configure" ] && [ -f "$source_dir/configure.ac" ]; then
+    if ! (cd "$source_dir" && autoconf -f) > "$out/autoconf.log" 2>&1; then
+        printf 'BLOCKER: matching Wine configure could not be regenerated from configure.ac\n' >> "$out/summary.txt"
+        tail -n 100 "$out/autoconf.log" >> "$out/summary.txt"
+        printf blocked > "$out/status"
+        exit 0
+    fi
+fi
+if [ ! -f "$source_dir/configure" ]; then
+    printf 'BLOCKER: pinned Wine source has neither a usable configure nor a regeneratable configure.ac\n' >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
 printf 'source_version=' >> "$out/summary.txt"
 dpkg-parsechangelog -l "$source_dir/debian/changelog" -S Version >> "$out/summary.txt"
 
