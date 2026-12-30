@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: MIT
+name: Thunk client buffer staging
+on:
+  push:
+    branches: [codex/c2-client-buffer-staging]
+    paths:
+      - 'thunk/guest-memory/**'
+      - '.github/workflows/thunk-client-buffer.yml'
+  pull_request:
+    paths:
+      - 'thunk/guest-memory/**'
+      - '.github/workflows/thunk-client-buffer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thunk-client-buffer-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  client-buffer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run typed client-buffer conformance suite
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kwfex-client-buffer"
+          mkdir -p "$out"
+          "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I thunk/guest-memory \
+            thunk/guest-memory/test_kwfex_client_buffer_v1.c \
+            thunk/guest-memory/kwfex_client_buffer_v1.c \
+            thunk/guest-memory/kwfex_guest_memory_v1.c \
+            thunk/guest-memory/kwfex_guest_write_span_v1.c \
+            -o "$out/test-client-buffer-v1"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            "$out/test-client-buffer-v1" | tee "$out/stdout.txt"
+          grep -qF KWFEX_CLIENT_BUFFER_STAGING_V1_PASS "$out/stdout.txt"
+          cat "$out/stdout.txt" >> "$GITHUB_STEP_SUMMARY"
