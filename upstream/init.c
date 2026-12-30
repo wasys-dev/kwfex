@@ -7,20 +7,30 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-int main(void) {
-  if (getpid() != 1 || mount("proc", "/proc", "proc", 0, NULL) != 0)
-    return 1;
+static int run(char *const args[]) {
   pid_t pid = fork();
   if (pid == 0) {
-    execl("/usr/bin/mixed-x86_64", "mixed-x86_64", "2", (char *)NULL);
+    execv(args[0], args);
     _exit(127);
   }
   int status;
   if (pid < 0 || waitpid(pid, &status, 0) != pid ||
       !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    return -1;
+  return 0;
+}
+
+int main(void) {
+  if (getpid() != 1 || mount("proc", "/proc", "proc", 0, NULL) != 0)
+    return 1;
+  if (run((char *const[]){"/usr/bin/flagmtest", NULL}))
     return 2;
+  puts("kwfex: flagm child reaped");
+  fflush(stdout);
+  if (run((char *const[]){"/usr/bin/mixed-x86_64", "2", NULL}))
+    return 3;
   puts("kwfex: mixed child reaped");
   fflush(stdout);
   reboot(RB_POWER_OFF);
-  return 3;
+  return 4;
 }

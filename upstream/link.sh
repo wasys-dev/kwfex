@@ -10,6 +10,7 @@ test "$(git rev-parse HEAD)" = "$ref"
 cmp "$out/kw_emu.h" include/kw_emu.h
 grep -Fx "unkernel=$ref" "$out/build.txt"
 grep -Fx "profile=$profile" "$out/build.txt"
+grep -Fx 'abi=10' "$out/build.txt"
 unset KWEMU KWEMU_SMP KOUT KOUT_SMP KW_BUILD KSRC
 case "$profile" in
   up)

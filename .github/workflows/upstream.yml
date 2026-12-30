@@ -44,7 +44,7 @@ jobs:
           upstream/build-cpu.sh smp
       - uses: actions/upload-artifact@v4
         with:
-          name: cpu-abi9-${{ github.sha }}
+          name: cpu-abi10-${{ github.sha }}
           path: out/
           retention-days: 7
           if-no-files-found: error
@@ -93,7 +93,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: cpu-abi9-${{ github.sha }}
+          name: cpu-abi10-${{ github.sha }}
           path: out
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
@@ -134,10 +134,24 @@ jobs:
             ${{ runner.temp }}/toolchain/lld22/bin/lld
             ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
           key: ${{ steps.linker.outputs.cache-primary-key }}
-      - name: Link and boot external UP and SMP archives
+      - name: Link and boot external UP archive
         run: |
           upstream/link.sh up
           upstream/boot.sh up
+      - name: Publish verified UP inputs for graphics CI
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-up-abi10-${{ github.sha }}
+          path: |
+            out/up/kernel*.wasm
+            out/up/kernel.txt
+            out/up/build.txt
+            out/up/kw_emu.h
+            out/up/boot-*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Link and boot external SMP archive
+        run: |
           upstream/link.sh smp
           upstream/boot.sh smp
       - uses: actions/upload-artifact@v4
