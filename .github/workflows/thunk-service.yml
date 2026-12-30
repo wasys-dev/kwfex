@@ -1,0 +1,281 @@
+# SPDX-License-Identifier: MIT
+# Isolated path-scoped CI check for Z2 thunk/service/ (does NOT touch Desktop
+# upstream CI workflows). Desktop may fold or replace freely.
+name: thunk-service
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/service/**'
+      - '.github/workflows/thunk-service.yml'
+  push:
+    branches:
+      - codex/z2-thunk-service
+    paths:
+      - 'thunk/service/**'
+      - '.github/workflows/thunk-service.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  thunk-service:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install zlib1g-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zlib1g-dev
+      - name: Install LLVM 22 (clang >= 21, matching kernel/build.sh) and WABT 1.0.42 (table64 validator)
+        if: matrix.cc == 'clang'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" | grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-x64.tar.gz -o "$RUNNER_TEMP/wabt.tar.gz"
+          echo "84895407a6bbb80e918f33b16b2fb2206021c150b6bc9ff6f761263a745ab131  $RUNNER_TEMP/wabt.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wabt"
+          tar -xzf "$RUNNER_TEMP/wabt.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/wabt"
+          echo "$RUNNER_TEMP/wabt/bin" >> "$GITHUB_PATH"
+      - name: Test WITH_ZLIB=0 (stock disabled/unavailable)
+        run: make -C thunk/service CC=${{ matrix.cc }} WITH_ZLIB=0 test
+      - name: Test WITH_ZLIB=1 (real zlib + edge audit)
+        run: make -C thunk/service CC=${{ matrix.cc }} WITH_ZLIB=1 test
+      - name: Test WITH_ZLIB=1 + KWFEX_THUNK_SVC_DIRECT_READ_SPAN (zero call_indirect host mode)
+        run: |
+          set -euo pipefail
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -DKWFEX_THUNK_HAVE_ZLIB=1 -DKWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_direct_test_reader \
+            thunk/service/checksum_service.c thunk/service/checksum_service_v1.c thunk/service/test_checksum_service.c \
+            -o /tmp/test_checksum_service_direct -lz
+          /tmp/test_checksum_service_direct
+      - name: Verify freestanding object build (zero undefined symbols)
+        run: |
+          set -euo pipefail
+          make -C thunk/service CC=${{ matrix.cc }} WITH_ZLIB=0 freestanding
+          echo "=== nm -u checksum_service.freestanding.o ==="
+          nm -u thunk/service/checksum_service.freestanding.o
+          test -z "$(nm -u thunk/service/checksum_service.freestanding.o)"
+          echo "=== nm -u checksum_service_v1.freestanding.o ==="
+          nm -u thunk/service/checksum_service_v1.freestanding.o
+          test -z "$(nm -u thunk/service/checksum_service_v1.freestanding.o)"
+      - name: Verify Wasm32/Wasm64 freestanding + table64 call_indirect (clang >= 21)
+        if: matrix.cc == 'clang'
+        run: |
+          set -euo pipefail
+          CLANG="/usr/lib/llvm-22/bin/clang"
+          WASM_LD="/usr/lib/llvm-22/bin/wasm-ld"
+          OBJDUMP="/usr/lib/llvm-22/bin/llvm-objdump"
+          NM="/usr/lib/llvm-22/bin/llvm-nm"
+          WASM_VALIDATE="$RUNNER_TEMP/wabt/bin/wasm-validate"
+          test -x "$CLANG" && test -x "$WASM_LD" && test -x "$OBJDUMP" && test -x "$NM" && test -x "$WASM_VALIDATE"
+          echo "=== Toolchain versions ==="
+          "$CLANG" --version
+          CLANG_MAJOR="$("$CLANG" --version 2>/dev/null | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)"
+          echo "CLANG_MAJOR=${CLANG_MAJOR:-0}"
+          if [ "${CLANG_MAJOR:-0}" -lt 21 ]; then
+            echo "need clang >= 21 (wasm64 table64 call_indirect; tested with 22), have ${CLANG_MAJOR:-none}" >&2
+            exit 1
+          fi
+          echo "HOST_CLANG_PATH=$(command -v clang)"
+          clang --version | head -n 1
+          "$WASM_LD" --version
+          echo "WASM_VALIDATE_VERSION=$("$WASM_VALIDATE" --version)"
+          for tgt in wasm32-unknown-unknown wasm64-unknown-unknown; do
+            if [ "$tgt" = "wasm64-unknown-unknown" ]; then
+              LD_ARCH="-mwasm64"
+            else
+              LD_ARCH="-mwasm32"
+            fi
+            echo "=== clang-22 --target=$tgt freestanding (WITH_ZLIB=0 default) ==="
+            "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -c thunk/service/checksum_service.c -o "/tmp/cs_${tgt}.o"
+            "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -c thunk/service/checksum_service_v1.c -o "/tmp/csv1_${tgt}.o"
+            ls -l "/tmp/cs_${tgt}.o" "/tmp/csv1_${tgt}.o"
+            echo "--- llvm-nm -u cs_${tgt}.o ---"
+            "$NM" -u "/tmp/cs_${tgt}.o"
+            echo "--- llvm-nm -u csv1_${tgt}.o ---"
+            "$NM" -u "/tmp/csv1_${tgt}.o"
+            "$WASM_LD" "$LD_ARCH" --no-entry --export-all \
+              "/tmp/cs_${tgt}.o" "/tmp/csv1_${tgt}.o" \
+              -o "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
+            "$WASM_VALIDATE" "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
+            echo "WASM_VALIDATE_NOZLIB_${tgt}=PASS"
+
+            echo "=== clang-22 --target=$tgt freestanding (WITH_ZLIB=1 default callback API, call_indirect) ==="
+            "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -DKWFEX_THUNK_HAVE_ZLIB=1 \
+              -c thunk/service/checksum_service_v1.c -o "/tmp/csv1_cb_${tgt}.o"
+            echo "--- llvm-nm -u csv1_cb_${tgt}.o ---"
+            "$NM" -u "/tmp/csv1_cb_${tgt}.o"
+            "$WASM_LD" "$LD_ARCH" --no-entry --export-all \
+              "/tmp/cs_${tgt}.o" "/tmp/csv1_cb_${tgt}.o" \
+              -o "/tmp/kwfex_svc_cb_${tgt}.wasm"
+            ls -l "/tmp/csv1_cb_${tgt}.o" "/tmp/kwfex_svc_cb_${tgt}.wasm"
+
+            echo "--- Inspect call_indirect in callback object & linked module ($tgt) ---"
+            "$OBJDUMP" -d "/tmp/csv1_cb_${tgt}.o" > "/tmp/csv1_cb_${tgt}.disasm"
+            "$OBJDUMP" -d "/tmp/kwfex_svc_cb_${tgt}.wasm" > "/tmp/kwfex_svc_cb_${tgt}.disasm"
+            python3 - "$tgt" "/tmp/csv1_cb_${tgt}.disasm" "/tmp/kwfex_svc_cb_${tgt}.disasm" "/tmp/kwfex_svc_cb_${tgt}.wasm" <<'PY'
+          import sys, re
+
+          tgt, obj_dis, wasm_dis, wasm_path = sys.argv[1:5]
+
+          def check_disasm(label, path):
+              lines = open(path, "r", encoding="utf-8", errors="replace").read().splitlines()
+              insts = []
+              for ln in lines:
+                  m = re.match(r"\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+)+(.+?)\s*$", ln)
+                  if m:
+                      insts.append((ln, m.group(1)))
+              ind_hits = []
+              wrap_before_ind = []
+              for i, (raw, op) in enumerate(insts):
+                  if re.search(r"\bcall_indirect\b", op):
+                      prev_raw, prev_op = insts[i - 1] if i > 0 else ("", "")
+                      ctx = [insts[j][0] for j in range(max(0, i - 3), i + 1)]
+                      ind_hits.append((ctx, prev_op))
+                      if prev_op.startswith("i32.wrap_i64"):
+                          wrap_before_ind.append((prev_raw, raw))
+              print(f"{label}_DEFAULT_CALL_INDIRECT_COUNT={len(ind_hits)}")
+              for k, (ctx, _) in enumerate(ind_hits):
+                  print(f"  [{label} call_indirect #{k}]")
+                  for c in ctx:
+                      print(f"    {c}")
+              if len(ind_hits) == 0:
+                  raise SystemExit(f"ERROR: expected call_indirect in {label}")
+              if tgt == "wasm64-unknown-unknown" and wrap_before_ind:
+                  raise SystemExit(f"ERROR: i32.wrap_i64 immediately before call_indirect in {label}: {wrap_before_ind}")
+
+          check_disasm(f"OBJ_{tgt}", obj_dis)
+          check_disasm(f"WASM_{tgt}", wasm_dis)
+
+          data = open(wasm_path, "rb").read()
+          assert data[:4] == b"\x00asm", f"bad magic in {wasm_path}"
+
+          def uleb(buf, pos):
+              res = 0
+              shift = 0
+              while True:
+                  b = buf[pos]
+                  pos += 1
+                  res |= (b & 0x7f) << shift
+                  if not (b & 0x80):
+                      return res, pos
+                  shift += 7
+
+          def read_limits(buf, pos):
+              flags = buf[pos]
+              pos += 1
+              is_64 = bool(flags & 0x04)
+              has_max = bool(flags & 0x01)
+              min_v, pos = uleb(buf, pos)
+              max_v = None
+              if has_max:
+                  max_v, pos = uleb(buf, pos)
+              return flags, is_64, min_v, max_v, pos
+
+          def read_name(buf, pos):
+              n, pos = uleb(buf, pos)
+              return buf[pos:pos + n].decode("utf-8", errors="replace"), pos + n
+
+          pos = 8
+          tables = []
+          mems = []
+          while pos < len(data):
+              sid = data[pos]
+              pos += 1
+              slen, pos = uleb(data, pos)
+              end = pos + slen
+              p = pos
+              if sid == 2:  # import
+                  cnt, p = uleb(data, p)
+                  for _ in range(cnt):
+                      mod, p = read_name(data, p)
+                      name, p = read_name(data, p)
+                      kind = data[p]
+                      p += 1
+                      if kind == 0:
+                          _, p = uleb(data, p)
+                      elif kind == 1:
+                          elem = data[p]
+                          p += 1
+                          flags, is_64, min_v, max_v, p = read_limits(data, p)
+                          tables.append(("import", f"{mod}.{name}", elem, flags, is_64, min_v, max_v))
+                      elif kind == 2:
+                          flags, is_64, min_v, max_v, p = read_limits(data, p)
+                          mems.append(("import", f"{mod}.{name}", flags, is_64, min_v, max_v))
+                      elif kind == 3:
+                          p += 2
+              elif sid == 4:  # table
+                  cnt, p = uleb(data, p)
+                  for idx in range(cnt):
+                      elem = data[p]
+                      p += 1
+                      flags, is_64, min_v, max_v, p = read_limits(data, p)
+                      tables.append(("def", f"table[{idx}]", elem, flags, is_64, min_v, max_v))
+              elif sid == 5:  # memory
+                  cnt, p = uleb(data, p)
+                  for idx in range(cnt):
+                      flags, is_64, min_v, max_v, p = read_limits(data, p)
+                      mems.append(("def", f"mem[{idx}]", flags, is_64, min_v, max_v))
+              pos = end
+
+          expect_64 = (tgt == "wasm64-unknown-unknown")
+          for kind, name, elem, flags, is_64, min_v, max_v in tables:
+              idx_ty = "i64" if is_64 else "i32"
+              print(f"WASM_TABLE_{tgt}: {kind} {name} elem=0x{elem:02x} limits_flags=0x{flags:02x} index_type={idx_ty} min={min_v} max={max_v}")
+              if is_64 != expect_64:
+                  raise SystemExit(f"ERROR: table index type mismatch for {tgt}: got {idx_ty} (flags=0x{flags:02x})")
+          for kind, name, flags, is_64, min_v, max_v in mems:
+              idx_ty = "i64" if is_64 else "i32"
+              print(f"WASM_MEM_{tgt}: {kind} {name} limits_flags=0x{flags:02x} index_type={idx_ty} min={min_v} max={max_v}")
+              if is_64 != expect_64:
+                  raise SystemExit(f"ERROR: memory index type mismatch for {tgt}: got {idx_ty} (flags=0x{flags:02x})")
+          if not tables:
+              raise SystemExit(f"ERROR: expected a table section/import in {wasm_path}")
+          PY
+
+            echo "--- wasm-validate callback module ($tgt) ---"
+            "$WASM_VALIDATE" "/tmp/kwfex_svc_cb_${tgt}.wasm"
+            echo "WASM_VALIDATE_CB_${tgt}=PASS"
+
+            echo "=== clang-22 --target=$tgt KWFEX_THUNK_HAVE_ZLIB=1 KWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_read_span (preserved opt-in path) ==="
+            "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -DKWFEX_THUNK_HAVE_ZLIB=1 -DKWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_read_span \
+              -c thunk/service/checksum_service_v1.c -o "/tmp/csv1_direct_${tgt}.o"
+            echo "--- llvm-nm -u csv1_direct_${tgt}.o ---"
+            "$NM" -u "/tmp/csv1_direct_${tgt}.o"
+            DISASM="$("$OBJDUMP" -d "/tmp/csv1_direct_${tgt}.o")"
+            echo "$DISASM" | grep -E 'call\s|call_indirect' || true
+            CALL_CNT=$(echo "$DISASM" | grep -cE '\bcall\b' || true)
+            IND_CNT=$(echo "$DISASM" | grep -c 'call_indirect' || true)
+            echo "CALL_COUNT_${tgt}=${CALL_CNT} CALL_INDIRECT_COUNT_${tgt}=${IND_CNT}"
+            test "$CALL_CNT" -gt 0
+            test "$IND_CNT" -eq 0
+          done
+          echo "=== Direct-call mode WITH_ZLIB=1 undef symbols check (wasm64) ==="
+          UNDEFS=$("$NM" -u /tmp/csv1_direct_wasm64-unknown-unknown.o | awk '{print $NF}' | sort | tr '\n' ' ')
+          echo "WASM64_DIRECT_UNDEFS=${UNDEFS}"
+          for sym in $UNDEFS; do
+            case "$sym" in
+              __stack_pointer|kwfex_read_span|kwfex_thunk_svc_step) ;;
+              *) echo "UNEXPECTED_UNDEF=$sym"; exit 1 ;;
+            esac
+          done
