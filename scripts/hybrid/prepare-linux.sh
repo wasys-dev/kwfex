@@ -22,6 +22,9 @@ echo "Linux 7.3.8 tree=$tree patches=$count"
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 python3 "$repo_root/scripts/hybrid/apply-tty-proof.py" "$UNKERNEL" "$LINUX_SRC"
 python3 "$repo_root/scripts/hybrid/apply-kernel-code-write-hooks.py" "$LINUX_SRC"
+if [[ "${KWFEX_HARD_FLUSH_DIAG:-0}" == 1 ]]; then
+	python3 "$repo_root/scripts/hybrid/apply-shutdown-trace.py" "$LINUX_SRC"
+fi
 git -C "$UNKERNEL" add include/kw_emu.h
 git -C "$LINUX_SRC" add arch/wasm/include/asm/kw_emu.h \
   arch/wasm/include/asm/kw_mtrack.h arch/wasm/include/asm/uaccess.h \
