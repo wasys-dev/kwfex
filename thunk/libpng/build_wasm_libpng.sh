@@ -57,7 +57,7 @@ for arch in wasm32 wasm64; do
     -std=c11
     -ffreestanding
     -O2
-    -mattr=+exception-handling
+    -mexception-handling
     -fwasm-exceptions
     -mllvm -wasm-enable-eh
     -mllvm -wasm-enable-sjlj
@@ -72,7 +72,7 @@ for arch in wasm32 wasm64; do
   OBJS+=("$OBJ_DIR/shim.o")
 
   # Module-local Wasm EH __c_longjmp tag & __wasm_longjmp.
-  clang-22 "--target=${TARGET}" -mattr=+exception-handling -c "${SCRIPT_DIR}/wasm_sjlj.S" -o "$OBJ_DIR/sjlj.o"
+  clang-22 "--target=${TARGET}" -mexception-handling -c "${SCRIPT_DIR}/wasm_sjlj.S" -o "$OBJ_DIR/sjlj.o"
   OBJS+=("$OBJ_DIR/sjlj.o")
 
   # zlib 1.3.1 (inflate-only).
