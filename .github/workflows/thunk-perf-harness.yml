@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: MIT
+# Shared CPU-side thunk performance instrumentation & offline artifact analysis CI.
+# Follows GAME-THUNKS-20261230.md (2026-12-31 06:57 + 06:59 CST user override):
+# NO GPU/Vulkan-wrapper benchmark suite, NO Group D, NO bundle rebuilds.
+name: Z2 thunk perf harness (CPU-side only)
+
+on:
+  pull_request:
+    paths:
+      - 'test/thunk-perf-harness/**'
+      - '.github/workflows/thunk-perf-harness.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  thunk-perf-harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Syntax check & unit tests (all negative guards + stats + parsers)
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          for f in test/thunk-perf-harness/*.mjs; do node --check "$f"; done
+          node --test test/thunk-perf-harness/test-thunk-perf-harness.mjs
+          echo "Z2_THUNK_PERF_UNIT_TESTS=PASS"
+
+      - name: Download frozen #96 MM/GuestVA transport artifact (read-only)
+        timeout-minutes: 5
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 52845864349
+          github-token: ${{ github.token }}
+          name: fastmem-fex-mm-c37115ba5e157d4e27be8b53678d4a52a2740a6d
+          path: out/inputs/pr96
+
+      - name: Download frozen #98 FTEQW D3D11 evidence artifact (read-only)
+        timeout-minutes: 5
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 52838932928
+          github-token: ${{ github.token }}
+          name: abi10-fteqw-dxvk-game-evidence-42af053d608f27c35cd6b19ae89746e10558acc3
+          path: out/inputs/pr98
+
+      - name: Download frozen #94 device workaround control artifact (read-only)
+        timeout-minutes: 5
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 52832030519
+          github-token: ${{ github.token }}
+          name: abi10-d3d9-vattr-diag-evidence-32a5972d808db3649331f2ea0277ddc93490b12f
+          path: out/inputs/pr94
+
+      - name: Run offline real-artifact baseline & CPU-side scope analysis
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          node test/thunk-perf-harness/analyze-real-artifacts.mjs \
+            --pr96-dir out/inputs/pr96 \
+            --pr98-dir out/inputs/pr98 \
+            --pr94-dir out/inputs/pr94 \
+            --out-json out/thunk-perf-baseline/baseline-report.json \
+            --out-md out/thunk-perf-baseline/baseline-report.md
+          cat out/thunk-perf-baseline/baseline-report.md
+
+      - name: Upload verified CPU-side baseline reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: thunk-perf-baseline-${{ github.sha }}
+          path: out/thunk-perf-baseline
+          retention-days: 14
+          if-no-files-found: error
