@@ -132,6 +132,21 @@ int kwfex_libpng_submit_v1(
     uint32_t *resp_bytes_out) {
   (void)ctx;
   if (req_len != KWFEX_LIBPNG_V1_REQ_BYTES) return -1;
+  typedef int (*begin_fn_t)(png_imagep, png_const_voidp, size_t);
+  typedef int (*finish_fn_t)(png_imagep, png_const_colorp, void *, png_int_32, void *);
+  typedef void (*free_fn_t)(png_imagep);
+  static begin_fn_t real_begin;
+  static finish_fn_t real_finish;
+  static free_fn_t real_free;
+  if (!real_begin || !real_finish || !real_free) {
+    /* Resolve directly from libpng16.so.16 to avoid re-entering LD_PRELOAD shim. */
+    void *h = dlopen("libpng16.so.16", RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) return -1;
+    real_begin = (begin_fn_t)dlsym(h, "png_image_begin_read_from_memory");
+    real_finish = (finish_fn_t)dlsym(h, "png_image_finish_read");
+    real_free = (free_fn_t)dlsym(h, "png_image_free");
+    if (!real_begin || !real_finish || !real_free) return -1;
+  }
   const uint8_t *src = (const uint8_t *)(uintptr_t)rd_u64_le(req + 16);
   const uint32_t src_bytes = rd_u32_le(req + 24);
   uint8_t *dst = (uint8_t *)(uintptr_t)rd_u64_le(req + 32);
@@ -140,19 +155,28 @@ int kwfex_libpng_submit_v1(
   png_image img;
   memset(&img, 0, sizeof(img));
   img.version = PNG_IMAGE_VERSION;
-  if (!png_image_begin_read_from_memory(&img, src, src_bytes)) return -1;
+  if (!real_begin(&img, src, src_bytes)) {
+    real_free(&img);
+    return -1;
+  }
   img.format = (dst_fmt == KWFEX_LIBPNG_V1_FMT_BGRA8) ? PNG_FORMAT_BGRA : PNG_FORMAT_RGBA;
-  if (!png_image_finish_read(&img, NULL, dst, (png_int_32)dst_stride, NULL)) return -1;
+  if (!real_finish(&img, NULL, dst, (png_int_32)dst_stride, NULL)) {
+    real_free(&img);
+    return -1;
+  }
+  const uint32_t out_w = img.width;
+  const uint32_t out_h = img.height;
+  real_free(&img);
   memset(resp, 0, KWFEX_LIBPNG_V1_RESP_BYTES);
   resp[0] = 0x4bu; resp[1] = 0x57u; resp[2] = 0x50u; resp[3] = 0x4eu;
   wr_u16_le(resp + 4, KWFEX_LIBPNG_V1_ABI_VERSION);
   wr_u16_le(resp + 6, KWFEX_LIBPNG_V1_STATUS_OK);
   wr_u16_le(resp + 8, KWFEX_LIBPNG_V1_OP_DECODE_PNG_MEMORY);
   wr_u32_le(resp + 12, KWFEX_LIBPNG_V1_RESP_BYTES);
-  wr_u32_le(resp + 16, img.width);
-  wr_u32_le(resp + 20, img.height);
+  wr_u32_le(resp + 16, out_w);
+  wr_u32_le(resp + 20, out_h);
   wr_u32_le(resp + 24, dst_stride);
-  wr_u32_le(resp + 28, dst_stride * img.height);
+  wr_u32_le(resp + 28, dst_stride * out_h);
   *resp_bytes_out = KWFEX_LIBPNG_V1_RESP_BYTES;
   return 0;
 }
