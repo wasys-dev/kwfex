@@ -56,7 +56,8 @@ implementing the canonical **C1 v1 fixed-width byte-packet adapter**
 - **`length == 0` & `addr == 0` semantics**:
   - In the ordinary `zlib` C wrapper, `buf == Z_NULL` always returns `crc32=0`,
     `adler32=1` (standard `zlib` contract); non-NULL `len == 0` preserves
-    `init_checksum` (32-bit masked).
+    `init_checksum` (32-bit masked) for `CRC32` and reduces both 16-bit halves
+    mod `65521` for `ADLER32` (matching empirical `zlib 1.3`).
   - In the raw `kwfex_thunk_guest_v1_encode_request()` codec, `guest_buf_addr=0`
     with `length > 0` is encoded verbatim (ordinary guest address, never
     special-cased as a host NULL pointer).

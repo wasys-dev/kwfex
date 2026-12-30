@@ -117,6 +117,11 @@ int main(void) {
       CHECK(submit_calls_fn == NULL);
       CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
       CHECK(st.fallback_unavailable == (uint64_t)K_NONNULL_CALLS);
+    } else if (strcmp(expect, "stock_cpuid_unavailable") == 0) {
+      CHECK(submit_calls_fn == NULL);
+      CHECK(dlsym(RTLD_DEFAULT, "kwfex_submit_v1") != NULL);
+      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+      CHECK(st.fallback_unavailable == (uint64_t)K_NONNULL_CALLS);
     } else if (strcmp(expect, "mock_disabled") == 0) {
       CHECK(submit_calls_fn != NULL && submit_calls_fn() == 0u);
       CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);

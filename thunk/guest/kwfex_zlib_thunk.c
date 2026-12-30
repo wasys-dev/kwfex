@@ -234,18 +234,19 @@ static uLong builtin_crc32_ieee(uLong crc, const Bytef *buf, z_size_t len) {
 
 /*
  * Self-contained MIT Adler32 fallback used strictly when no original guest libz
- * entry resolved (never counted as thunk success).
+ * entry resolved (never counted as thunk success). Matches real zlib 1.3:
+ * NULL buffer returns 1; non-NULL len == 0 reduces both 16-bit halves mod 65521.
  */
 static uLong builtin_adler32(uLong adler, const Bytef *buf, z_size_t len) {
   enum { K_ADLER_MOD = 65521u, K_ADLER_NMAX = 5552u };
   if (buf == Z_NULL) {
     return 1UL;
   }
-  if (len == 0u) {
-    return (uLong)(uint32_t)adler;
-  }
   uint32_t s1 = (uint32_t)(adler & 0xffffu) % K_ADLER_MOD;
   uint32_t s2 = (uint32_t)((adler >> 16) & 0xffffu) % K_ADLER_MOD;
+  if (len == 0u) {
+    return (uLong)((s2 << 16) | s1);
+  }
   const Bytef *p = buf;
   z_size_t rem = len;
   while (rem > 0u) {
@@ -406,9 +407,19 @@ static int run_checksum(
     goto out;
   }
 
-  /* Zero-length non-NULL buffer preserves init checksum masked to 32 bits. */
+  /*
+   * Zero-length non-NULL buffer: CRC32 masks to 32 bits; Adler32 reduces both
+   * 16-bit halves mod 65521 to match real zlib 1.3 (Z2 empirical catch #6921).
+   */
   if (len == 0u) {
-    result_val = (uLong)(uint32_t)seed_in;
+    if (is_crc) {
+      result_val = (uLong)(uint32_t)seed_in;
+    } else {
+      enum { K_ADLER_MOD = 65521u };
+      uint32_t s1 = (uint32_t)(seed_in & 0xffffu) % K_ADLER_MOD;
+      uint32_t s2 = (uint32_t)((seed_in >> 16) & 0xffffu) % K_ADLER_MOD;
+      result_val = (uLong)((s2 << 16) | s1);
+    }
     st_out = KWFEX_THUNK_STATUS_OK;
     stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_OK);
     goto out;

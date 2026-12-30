@@ -603,9 +603,23 @@ int main(void) {
     CHECK(st.thunk_ok == ok_before);
   }
 
-  /* 7. Zero-length non-NULL preserves 32-bit masked seed. */
+  /* 7. Zero-length non-NULL: CRC32 masks to 32 bits; Adler32 reduces halves mod 65521 (zlib 1.3). */
   CHECK(kwfex_thunk_crc32_z_ex(0x12345678UL, kCrcVec, 0u, &val) == KWFEX_THUNK_STATUS_OK);
   CHECK(val == 0x12345678UL);
+  CHECK(kwfex_thunk_adler32_z_ex(0x0000fff1UL, kAdlerVec, 0u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == 0x00000000UL);
+  CHECK(kwfex_thunk_adler32_z_ex(0x0000ffffUL, kAdlerVec, 0u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == 0x0000000eUL);
+  CHECK(kwfex_thunk_adler32_z_ex(0xfff10000UL, kAdlerVec, 0u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == 0x00000000UL);
+  CHECK(kwfex_thunk_adler32_z_ex(0xffff0000UL, kAdlerVec, 0u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == 0x000e0000UL);
+  CHECK(kwfex_thunk_adler32_z_ex(0xffffffffUL, kAdlerVec, 0u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == 0x000e000eUL);
+  CHECK(kwfex_thunk_adler32_z_ex(0x1234ffffUL, kAdlerVec, 0u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == 0x1234000eUL);
+  CHECK(kwfex_thunk_adler32_z_ex(0xffff1234UL, kAdlerVec, 0u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == 0x000e1234UL);
 
   test_unresolved_fallback_and_errno();
   test_multithreaded_stress();
