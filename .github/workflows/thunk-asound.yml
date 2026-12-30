@@ -95,7 +95,16 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: asound-bookworm-preload-${{ github.sha }}
-          path: ${{ runner.temp }}/asound-bookworm/
+          path: |
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_meas.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_gcc.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_clang.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_meas_gcc.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_meas_clang.so
+            ${{ runner.temp }}/asound-bookworm/asound-guest.cpio
+            ${{ runner.temp }}/asound-bookworm/metadata.json
+            ${{ runner.temp }}/asound-bookworm/SHA256SUMS
           retention-days: 14
           if-no-files-found: error
 
