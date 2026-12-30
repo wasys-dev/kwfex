@@ -255,7 +255,7 @@ jobs:
                   --kernel "$kernel" --cpus 1 --initrd "$RUNNER_TEMP/init-$arm.cpio" \
                   --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
                   </dev/null >"$log.out" 2>"$log.err" || {
-                    tail -80 "$log.out" "$log.err"
+                    tail -n 80 "$log.out" "$log.err"
                     exit 1
                   }
               else
@@ -265,7 +265,7 @@ jobs:
                   --kernel "$kernel" --cpus 1 --initrd "$RUNNER_TEMP/init-$arm.cpio" \
                   --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
                   </dev/null >"$log.out" 2>"$log.err" || {
-                    tail -80 "$log.out" "$log.err"
+                    tail -n 80 "$log.out" "$log.err"
                     exit 1
                   }
               fi
