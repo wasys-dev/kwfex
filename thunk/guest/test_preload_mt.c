@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * CI-only multi-threaded LD_PRELOAD smoke test for libkwfex_zlib_thunk.so.
- * Hammers concurrent first-call pthread_once init, RTLD_NEXT resolution (or
- * builtin MIT fallback when libz is absent), optional weak `kwfex_submit_v1`
- * dynamic binding, and thread-local errno preservation.
+ * Hammers concurrent first-call pthread_once init, immutable zero-lock/zero-stats
+ * fast small-buffer bypass, RTLD_NEXT / RTLD_NOLOAD resolution (or builtin MIT
+ * fallback when libz is absent), optional weak `kwfex_submit_v1` dynamic binding,
+ * non-canonical Adler32 len==0 semantics, and thread-local errno preservation.
  */
 #define _GNU_SOURCE
 #include "kwfex_zlib_thunk.h"
@@ -27,7 +28,7 @@ enum {
   K_THREADS = 8,
   K_ITERS = 64,
   K_NONNULL_CALLS = K_THREADS * K_ITERS * 4,
-  K_TOTAL_CALLS = K_THREADS * K_ITERS * 6,
+  K_TOTAL_CALLS = K_THREADS * K_ITERS * 8,
   K_NONNULL_BYTES = K_NONNULL_CALLS * 9
 };
 
@@ -75,6 +76,11 @@ static void *worker(void *argp) {
     CHECK(g_crc32(99UL, NULL, 0u) == 0UL);
     CHECK(g_adler32(99UL, NULL, 0u) == 1UL);
     CHECK(errno == sentinel);
+
+    errno = sentinel;
+    CHECK(g_crc32(0x12345678UL, crc_vec, 0u) == 0x12345678UL);
+    CHECK(g_adler32(0xffffffffUL, adler_vec, 0u) == 0x000e000eUL);
+    CHECK(errno == sentinel);
   }
   return NULL;
 }
@@ -105,31 +111,53 @@ int main(void) {
 
   kwfex_thunk_guest_stats_t st;
   get_stats(&st);
-  CHECK(st.calls_total == (uint64_t)K_TOTAL_CALLS);
 
   const char *expect = getenv("EXPECT_TRANSPORT");
   if (expect != NULL) {
     if (strcmp(expect, "absent_disabled") == 0) {
       CHECK(submit_calls_fn == NULL);
+      CHECK(st.calls_total == (uint64_t)K_TOTAL_CALLS);
       CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
       CHECK(st.fallback_disabled == (uint64_t)K_TOTAL_CALLS);
     } else if (strcmp(expect, "absent_enabled") == 0) {
       CHECK(submit_calls_fn == NULL);
+      CHECK(st.calls_total == (uint64_t)K_TOTAL_CALLS);
       CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
       CHECK(st.fallback_unavailable == (uint64_t)K_NONNULL_CALLS);
+    } else if (strcmp(expect, "fast_disabled") == 0) {
+      /*
+       * Immutable zero-lock/zero-stats fast path: at most the initial barrier
+       * race before g_fast_ready=1 may enter slow path; steady-state calls
+       * bypass stats completely (strictly < K_TOTAL_CALLS, typically 0..7).
+       */
+      CHECK(submit_calls_fn == NULL || submit_calls_fn() == 0u);
+      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+      CHECK(st.calls_total <= (uint64_t)K_THREADS);
+    } else if (strcmp(expect, "fast_below_threshold") == 0) {
+      CHECK(submit_calls_fn != NULL && submit_calls_fn() == 0u);
+      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+      CHECK(st.calls_total <= (uint64_t)K_THREADS);
     } else if (strcmp(expect, "stock_cpuid_unavailable") == 0) {
       CHECK(submit_calls_fn == NULL);
       CHECK(dlsym(RTLD_DEFAULT, "kwfex_submit_v1") != NULL);
+      CHECK(st.calls_total == (uint64_t)K_TOTAL_CALLS);
       CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
       CHECK(st.fallback_unavailable == (uint64_t)K_NONNULL_CALLS);
-    } else if (strcmp(expect, "mock_disabled") == 0) {
-      CHECK(submit_calls_fn != NULL && submit_calls_fn() == 0u);
-      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
-      CHECK(st.fallback_disabled == (uint64_t)K_TOTAL_CALLS);
     } else if (strcmp(expect, "mock_ok") == 0) {
+      CHECK(submit_calls_fn != NULL && submit_calls_fn() == (uint64_t)K_NONNULL_CALLS);
+      CHECK(st.calls_total == (uint64_t)K_TOTAL_CALLS);
+      CHECK(st.thunk_ok == (uint64_t)K_NONNULL_CALLS);
+      CHECK(st.bytes_thunked == (uint64_t)K_NONNULL_BYTES);
+    } else if (strcmp(expect, "mock_ok_min_bytes") == 0) {
+      /*
+       * With min_thunk_bytes=9, all 9-byte calls hit kwfex_submit_v1 while
+       * len==0 calls bypass locks/stats once g_fast_ready=1 is published.
+       */
       CHECK(submit_calls_fn != NULL && submit_calls_fn() == (uint64_t)K_NONNULL_CALLS);
       CHECK(st.thunk_ok == (uint64_t)K_NONNULL_CALLS);
       CHECK(st.bytes_thunked == (uint64_t)K_NONNULL_BYTES);
+      CHECK(st.calls_total >= (uint64_t)K_NONNULL_CALLS);
+      CHECK(st.calls_total < (uint64_t)K_TOTAL_CALLS);
     } else if (strcmp(expect, "mock_fault") == 0) {
       CHECK(submit_calls_fn != NULL && submit_calls_fn() == (uint64_t)K_NONNULL_CALLS);
       CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
@@ -138,18 +166,15 @@ int main(void) {
       CHECK(submit_calls_fn != NULL && submit_calls_fn() == (uint64_t)K_NONNULL_CALLS);
       CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
       CHECK(st.fallback_unavailable == (uint64_t)K_NONNULL_CALLS);
-    } else if (strcmp(expect, "mock_below_threshold") == 0) {
-      CHECK(submit_calls_fn != NULL && submit_calls_fn() == 0u);
-      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
-      CHECK(st.fallback_below_threshold == (uint64_t)K_NONNULL_CALLS);
     } else {
       fprintf(stderr, "FAIL preload_mt: unknown EXPECT_TRANSPORT=%s\n", expect);
       return 1;
     }
   }
 
-  printf("PASS [H3_PRELOAD_MT] pthread_once=1 errno_preserved=1 mode=%s thunk_ok=%llu below_thr=%llu\n",
+  printf("PASS [H3_PRELOAD_MT] pthread_once=1 errno_preserved=1 mode=%s calls_total=%llu thunk_ok=%llu below_thr=%llu\n",
          expect ? expect : "default",
+         (unsigned long long)st.calls_total,
          (unsigned long long)st.thunk_ok,
          (unsigned long long)st.fallback_below_threshold);
   return 0;
