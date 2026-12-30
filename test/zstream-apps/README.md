@@ -40,3 +40,10 @@ without parsing tar. Verify all outputs outside the timer. Report the median
 of the last three of four samples. This isolates payload handling, not the
 proportion of wall time spent in zlib in the original installer. In particular
 the two clients may use different chunk sizes and access patterns.
+
+The pinned npm install process has been observed to exit with its final
+inflater still open. The unpack-only shim claims outstanding tokens at normal
+exit without touching application memory. Reaping requires an acknowledged
+end and rejection of a subsequent reset. Track that separately from normal
+client closes. Only npm install may require one such reaping. This does not
+cover abrupt termination, exec, active workers or forked streams.

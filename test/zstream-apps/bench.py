@@ -22,10 +22,13 @@ def measure(name, cmd, root=None, expected=None):
     print("\n".join(lines[-15:]), flush=True)
     r.check_returncode()
     detail = [json.loads(line.partition("=")[2]) for line in lines if line.startswith("ZS_DETAIL=")]
+    reaps = [int(line.partition("=")[2]) for line in lines if line.startswith("ZS_REAPED=")]
     counts = [json.loads(line.partition("=")[2]) for line in lines if line.startswith("ZS_STATS=")]
     if mode in ("copy", "borrow"):
         assert len(counts) == 1, counts
         c, = counts
+        reaped, = reaps
+        assert 0 <= reaped <= (1 if name == "npm-install" else 0), reaped
         (auto, resets, loans, used), = detail
         if mode == "copy":
             assert loans == used == 0, detail
@@ -33,7 +36,7 @@ def measure(name, cmd, root=None, expected=None):
             assert auto == 2 and resets == 4 and c[1] == 2, (detail, counts)
             if mode == "borrow":
                 assert loans == 6 and used > 0, detail
-        assert len(c) == 11 and c[0] == 0 and c[1] == c[2], c
+        assert len(c) == 11 and c[0] == 0 and c[1] == c[2] + reaped, (c,reaped)
         if name in ("pip","npm-tar","npm-install"):
             assert c[1] and c[4] and c[9] and c[10], c
         if name.startswith("npm-"):
@@ -42,7 +45,7 @@ def measure(name, cmd, root=None, expected=None):
             if mode == "borrow":
                 assert loans and 0 < used <= c[9], detail
     else:
-        assert not counts and not detail
+        assert not counts and not detail and not reaps
     if name == "members":
         assert lines.count("MEMBERS_OK") == 1
         print("APP_CONTROL="+json.dumps([mode,counts,detail]), flush=True)
@@ -61,7 +64,7 @@ def measure(name, cmd, root=None, expected=None):
     tar_ns = [int(line.partition("=")[2]) for line in lines if line.startswith("TAR_NS=")]
     if name == "npm-tar":
         assert len(tar_ns) == 1 and 0 < tar_ns[0] <= elapsed
-    print("APP_OBS="+json.dumps([name,elapsed,len(actual),digest,counts,detail,tar_ns]), flush=True)
+    print("APP_OBS="+json.dumps([name,elapsed,len(actual),digest,counts,detail,tar_ns,reaps]), flush=True)
 
 measure("members", [str(p/"members")])
 tmp = pathlib.Path("/tmp")

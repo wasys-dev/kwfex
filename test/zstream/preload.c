@@ -26,8 +26,12 @@ static void *lib;
 static int enabled, batch_faults, unpack, borrow;
 static _Atomic uint64_t autodetect, resets, borrowed, borrowed_bytes;
 
+static unsigned close_remaining(void);
+
 __attribute__((destructor)) static void report(void) {
+    unsigned reaped=close_remaining();
     if (!getenv("KW_ZSTREAM_REPORT")) return;
+    fprintf(stderr,"ZS_REAPED=%u\n",reaped);
     fprintf(stderr,"ZS_DETAIL=[%llu,%llu,%llu,%llu]\n",
             (unsigned long long)autodetect,(unsigned long long)resets,
             (unsigned long long)borrowed,(unsigned long long)borrowed_bytes);
@@ -61,6 +65,9 @@ struct slot {
     int def;
 };
 static struct slot slots[4];
+// Only publish an owned token after OPEN succeeds. The exit hook cannot
+// assume the application still owns a live z_stream or its backing memory.
+static _Atomic uint64_t exit_tokens[4];
 
 static struct slot *lookup(z_streamp z) {
     if (z) for (unsigned i=0;i<4;i++)
@@ -80,6 +87,20 @@ static int issue(uint64_t token, unsigned cmd, const void *input, unsigned ni,
     return (int32_t)b;
 }
 
+static unsigned close_remaining(void) {
+    unsigned reaped=0;
+    int saved=errno;
+    for (unsigned i=0;i<4;i++) {
+        uint64_t token=atomic_exchange(&exit_tokens[i],0);
+        if (!token) continue;
+        struct result r;
+        if (issue(token,END_I,NULL,0,NULL,0,&r)==Z_OK &&
+            issue(token,RESET_I,NULL,0,NULL,0,&r)==Z_STREAM_ERROR) ++reaped;
+    }
+    errno=saved;
+    return reaped;
+}
+
 static int start(z_streamp z,int def,int bits,int level,const char *ver,int size) {
     const int automatic=unpack && !def && (bits==32 || bits==47);
     if (!enabled || (def && unpack) || !lib || !z || !ver || ver[0]!=ZLIB_VERSION[0] ||
@@ -97,6 +118,7 @@ static int start(z_streamp z,int def,int bits,int level,const char *ver,int size
             atomic_store(&s->busy,0);
             return 0;
         }
+        if (unpack && !def) atomic_store(&exit_tokens[i],s->token);
         s->stream=z;
         s->def=def;
         z->state=(struct internal_state *)s;
@@ -203,7 +225,9 @@ static int dispatch(z_streamp z,int def,int end,int flush) {
     int rc;
     if (end) {
         struct result r;
-        rc=issue(s->token,def?END_D:END_I,NULL,0,NULL,0,&r);
+        uint64_t token=unpack && !def ? atomic_exchange(&exit_tokens[s-slots],0) : s->token;
+        if (!token) return Z_STREAM_ERROR;
+        rc=issue(token,def?END_D:END_I,NULL,0,NULL,0,&r);
         z->state=NULL;
         s->token=0; s->stream=NULL;
         atomic_store(&s->busy,0);

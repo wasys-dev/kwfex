@@ -47,7 +47,13 @@ for(const pass of [1,2]) {
         " | "+(payload[0]/payload[3]).toFixed(3)+" | "+(payload[2]/payload[3]).toFixed(3)+" | — | — | — |");
     }
     const counts=obs[3][i][4][0];
-    assert.deepEqual(counts.slice(0,5),obs[2][i][4][0].slice(0,5));
+    for(const row of [obs[2][i],obs[3][i]]) {
+      const [def,opened,closed]=row[4][0];
+      assert.equal(def,0);
+      assert.equal(opened,closed+row[7][0]);
+    }
+    // Node can explicitly close the final inflater or leave it for exit.
+    for(const k of [0,1,3,4]) assert.equal(counts[k],obs[2][i][4][0][k]);
     assert.deepEqual(counts.slice(7),obs[2][i][4][0].slice(7));
     const bytes=obs[3][i][5][0][3];
     const ratio=counts[10]?(ms[0]/ms[3]).toFixed(3):"no hit";
