@@ -27,7 +27,7 @@ if ! apt-cache show "wine64=$WINE_VERSION" >/dev/null 2>&1; then
 fi
 
 if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential autoconf automake bison flex dpkg-dev pkg-config libasound2-dev binutils python3 ca-certificates \
+    build-essential bison flex git pkg-config libasound2-dev binutils \
     "wine=$WINE_VERSION" "wine64=$WINE_VERSION" \
     > "$out/dependencies.log" 2>&1; then
     printf 'BLOCKER: exact Wine runtime package install failed for wine=%s and wine64=%s\n' \
@@ -51,94 +51,37 @@ readelf -d "$runtime_component" >> "$out/runtime-component-elf.txt"
 readelf --version-info "$runtime_component" >> "$out/runtime-component-elf.txt"
 nm -D --defined-only "$runtime_component" > "$out/runtime-component-symbols.txt"
 sha256sum "$runtime_component" > "$out/runtime-component-sha256.txt"
-if ! (cd "$srcroot" && apt-get source "wine=$WINE_VERSION") > "$out/source-fetch.log" 2>&1; then
-    printf 'BLOCKER: pinned Wine source package fetch failed: wine=%s\n' "$WINE_VERSION" >> "$out/summary.txt"
+source_commit=b073859675060c9211fcbccfd90e4e87520dc2c2
+source_dir="$srcroot/wine-v10"
+mkdir -p "$source_dir"
+if ! (cd "$source_dir" && git init -q && \
+    git remote add origin https://github.com/wine-mirror/wine.git && \
+    git fetch --depth 1 origin "$source_commit" && \
+    git checkout --quiet --detach FETCH_HEAD) > "$out/source-fetch.log" 2>&1; then
+    printf 'BLOCKER: pinned Wine 10.0 upstream source fetch failed\n' >> "$out/summary.txt"
     tail -n 80 "$out/source-fetch.log" >> "$out/summary.txt"
     printf blocked > "$out/status"
     exit 0
 fi
-
-source_dir=$(find "$srcroot" -mindepth 1 -maxdepth 1 -type d -name 'wine-*' -print -quit)
-if [ -z "$source_dir" ]; then
-    printf 'BLOCKER: dpkg-source did not create a Wine source directory\n' >> "$out/summary.txt"
+actual_commit=$(git -C "$source_dir" rev-parse HEAD)
+source_version=$(cat "$source_dir/VERSION")
+printf 'source_dir=%s\nsource_commit=%s\nsource_version=%s\n' \
+    "$(basename "$source_dir")" "$actual_commit" "$source_version" >> "$out/summary.txt"
+if [ "$actual_commit" != "$source_commit" ] || [ "$source_version" != 10.0 ]; then
+    printf 'BLOCKER: fetched Wine source does not match the pinned Wine 10.0 release commit\n' >> "$out/summary.txt"
     printf blocked > "$out/status"
     exit 0
 fi
-
-printf 'source_dir=%s\n' "$(basename "$source_dir")" >> "$out/summary.txt"
 for relpath in configure configure.ac dlls/winealsa.drv/Makefile.in dlls/winealsa.drv/alsa.c; do
-    if [ -f "$source_dir/$relpath" ]; then
-        printf 'source_file=%s present\n' "$relpath" >> "$out/summary.txt"
-    else
-        printf 'source_file=%s absent\n' "$relpath" >> "$out/summary.txt"
-    fi
-done
-if [ ! -f "$source_dir/dlls/winealsa.drv/Makefile.in" ]; then
-    printf 'BLOCKER: pinned Wine source lacks dlls/winealsa.drv/Makefile.in after Debian patches\n' >> "$out/summary.txt"
-    printf blocked > "$out/status"
-    exit 0
-fi
-if [ ! -f "$source_dir/configure" ] && [ -f "$source_dir/configure.ac" ]; then
-    if ! (cd "$source_dir" && autoreconf -fi) > "$out/autoconf.log" 2>&1; then
-        printf 'BLOCKER: matching Wine configure and auxiliary files could not be regenerated from configure.ac\n' >> "$out/summary.txt"
-        tail -n 100 "$out/autoconf.log" >> "$out/summary.txt"
+    if [ ! -f "$source_dir/$relpath" ]; then
+        printf 'BLOCKER: pinned Wine source lacks %s\n' "$relpath" >> "$out/summary.txt"
         printf blocked > "$out/status"
         exit 0
     fi
-fi
-if [ ! -f "$source_dir/configure" ]; then
-    printf 'BLOCKER: pinned Wine source has neither a usable configure nor a regeneratable configure.ac\n' >> "$out/summary.txt"
-    printf blocked > "$out/status"
-    exit 0
-fi
-printf 'source_version=' >> "$out/summary.txt"
-dpkg-parsechangelog -l "$source_dir/debian/changelog" -S Version >> "$out/summary.txt"
-
-# Debian omits generated protocol headers from the source archive. Generate
-# the standard Wine protocol headers required by config.status; this does not
-# build any Wine component.
+done
 if ! (cd "$source_dir" && tools/make_requests) > "$out/source-prerequisites.log" 2>&1; then
-    printf 'BLOCKER: Wine source protocol headers could not be generated\n' >> "$out/summary.txt"
+    printf 'BLOCKER: pinned Wine protocol headers could not be generated\n' >> "$out/summary.txt"
     tail -n 100 "$out/source-prerequisites.log" >> "$out/summary.txt"
-    printf blocked > "$out/status"
-    exit 0
-fi
-if ! python3 - "$source_dir/dlls/winevulkan/make_vulkan" <<'PY' > "$out/vulkan-generation.log" 2>&1
-import sys
-import urllib.request
-
-url = "https://raw.githubusercontent.com/wine-mirror/wine/b073859675060c9211fcbccfd90e4e87520dc2c2/dlls/winevulkan/make_vulkan"
-urllib.request.urlretrieve(url, sys.argv[1])
-print("WINE_VULKAN_GENERATOR_COMMIT=b073859675060c9211fcbccfd90e4e87520dc2c2")
-PY
-then
-    printf 'BLOCKER: pinned Wine Vulkan headers could not be generated for component configuration\n' >> "$out/summary.txt"
-    tail -n 100 "$out/vulkan-generation.log" >> "$out/summary.txt"
-    printf blocked > "$out/status"
-    exit 0
-fi
-if ! (cd "$source_dir" && python3 dlls/winevulkan/make_vulkan) >> "$out/vulkan-generation.log" 2>&1; then
-    printf 'BLOCKER: pinned Wine Vulkan headers could not be generated for component configuration\n' >> "$out/summary.txt"
-    tail -n 100 "$out/vulkan-generation.log" >> "$out/summary.txt"
-    printf blocked > "$out/status"
-    exit 0
-fi
-if ! python3 - "$source_dir" <<'PY' >> "$out/vulkan-generation.log" 2>&1
-import os
-import sys
-import urllib.request
-
-root = sys.argv[1]
-commit = "b073859675060c9211fcbccfd90e4e87520dc2c2"
-for name in ("wgl.h", "wgl_driver.h"):
-    relpath = "include/wine/" + name
-    url = "https://raw.githubusercontent.com/wine-mirror/wine/" + commit + "/" + relpath
-    urllib.request.urlretrieve(url, os.path.join(root, relpath))
-    print("WINE_GENERATED_HEADER=" + relpath + " commit=" + commit)
-PY
-then
-    printf 'BLOCKER: pinned Wine WGL headers could not be restored for component configuration\n' >> "$out/summary.txt"
-    tail -n 100 "$out/vulkan-generation.log" >> "$out/summary.txt"
     printf blocked > "$out/status"
     exit 0
 fi
@@ -175,6 +118,35 @@ if [ ! -s "$out/component-files.txt" ]; then
     printf blocked > "$out/status"
     exit 0
 fi
+first_component=$(find "$source_dir/dlls/winealsa.drv" -type f -name winealsa.so -print -quit)
+if [ -z "$first_component" ]; then
+    printf 'BLOCKER: isolated target did not produce the Wine Unixlib winealsa.so\n' >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
+readelf -d "$first_component" | sed -n 's/.*(SONAME).*\[\([^]]*\)\].*/\1/p' > "$out/runtime-soname-built.txt"
+readelf -d "$runtime_component" | sed -n 's/.*(SONAME).*\[\([^]]*\)\].*/\1/p' > "$out/runtime-soname-installed.txt"
+if ! diff -u "$out/runtime-soname-installed.txt" "$out/runtime-soname-built.txt"; then
+    printf 'BLOCKER: built winealsa SONAME differs from pinned runtime component\n' >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
+nm -D --defined-only "$first_component" | awk '{print $3}' | sort > "$out/built-symbols.sorted.txt"
+nm -D --defined-only "$runtime_component" | awk '{print $3}' | sort > "$out/runtime-symbols.sorted.txt"
+if ! diff -u "$out/runtime-symbols.sorted.txt" "$out/built-symbols.sorted.txt" > "$out/symbol-diff.txt"; then
+    printf 'BLOCKER: built winealsa exported symbol set differs from pinned runtime component\n' >> "$out/summary.txt"
+    cat "$out/symbol-diff.txt" >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
+runtime_needed=$(readelf -d "$runtime_component" | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p' | sort)
+built_needed=$(readelf -d "$first_component" | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p' | sort)
+if [ "$runtime_needed" != "$built_needed" ]; then
+    printf 'BLOCKER: built winealsa DT_NEEDED set differs from pinned runtime component\n' >> "$out/summary.txt"
+    printf 'runtime_needed=%s\nbuilt_needed=%s\n' "$runtime_needed" "$built_needed" >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
 while IFS= read -r file; do
     readelf -h "$file" >> "$out/component-elf.txt"
     readelf -d "$file" >> "$out/component-elf.txt"
@@ -183,4 +155,5 @@ while IFS= read -r file; do
     cp "$file" "$out/$(basename "$file")"
 done < "$out/component-files.txt"
 printf 'WINEALSA_COMPONENT_TARGET=PASS\n' >> "$out/summary.txt"
+printf 'WINEALSA_COMPONENT_ABI_MATCH=PASS\n' >> "$out/summary.txt"
 printf pass > "$out/status"
