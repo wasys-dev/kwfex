@@ -68,7 +68,7 @@
 /* Canonical output header layout in Memory 0 (private_mem), 64 bytes.
  * Offset +0 (committed) and +4 (payload_bytes) are zeroed on ANY fault/error. */
 #define KWFEX_FT_OUT_HDR_SIZE                  UINT32_C(64)
-#define KWFEX_FT_OUT_MAGIC                     UINT32_C(0x5446574bu) /* "KWFT" LE */
+#define KWFEX_FT_OUT_MAGIC                     UINT32_C(0x5446574b) /* "KWFT" LE */
 
 #define KWFEX_FT_OUT_OFF_COMMITTED             UINT32_C(0)
 #define KWFEX_FT_OUT_OFF_PAYLOAD_BYTES         UINT32_C(4)
