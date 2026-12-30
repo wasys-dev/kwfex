@@ -260,7 +260,11 @@ jobs:
               grep -Eq "fallback_unavailable=1 " /tmp/s7
               grep -Eq "fallback_builtin_sw=0 " /tmp/s7
 
-              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1) small_call_policy=1 per_op_policy=1 lower_than_global=1"
+              # Desktop #65 ctypes before/after delta check WITHOUT KWFEX_THUNK_STATS_DUMP on BOTH prod and probe .so
+              env -u KWFEX_THUNK_STATS_DUMP KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1024 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl.so python3 /src/thunk/guest/test_ctypes_deltas_p65.py prod_musl
+              env -u KWFEX_THUNK_STATS_DUMP KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1024 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 /src/thunk/guest/test_ctypes_deltas_p65.py probe_musl
+
+              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1) small_call_policy=1 per_op_policy=1 lower_than_global=1 p65_ctypes_deltas=1"
             '
       - name: Generate SHA256SUMS and metadata.json
         run: |
