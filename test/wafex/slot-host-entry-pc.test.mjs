@@ -599,3 +599,51 @@ test('expanded frame retention is separate from plain leases and resident policy
     host.assertShutdown(); host.dispose();
   }
 });
+
+function alignedTag(bytes,pc) {
+  const tagged=bind(bytes,pc);
+  tagged.set([97,112],bytes.length+9); // wafex.ap
+  return tagged;
+}
+
+test('aligned frames require opt-in and reuse only the same template and page offset',()=>{
+  assert.throws(()=>setup({alignedFramePc:true}),/requires the frame PC host/);
+  assert.throws(()=>setup({framePc:true,alignedFramePc:'yes'}),/requires the frame PC host/);
+  const raw=moduleBytes({bound:false,delta:5});
+  const a=0x400100n, b=0x1234500100n, shifted=b+1n, shiftedAgain=shifted+0x1000n;
+  const off=setup({framePc:true,reuseInstances:true,plainExactModules:true});
+  assert.equal(off.install(alignedTag(raw,a)),-1); // Never treated as plain.
+  assert.equal(off.host.entryPcStats().plainExact.entries,0);
+  off.host.assertShutdown(); off.host.dispose();
+
+  const {host,table,seen,install,free}=setup({framePc:true,alignedFramePc:true,
+    reuseInstances:true,plainExactModules:true,plainStateless:true});
+  assert.equal(install(alignedTag(raw,a),0),0);
+  assert.equal(install(alignedTag(raw,b),1),0);
+  assert.equal(table.get(0),table.get(1));
+  assert.equal(table.get(0)(),5n);
+  free(0); free(1);
+  assert.equal(install(alignedTag(raw,shifted),0),0);
+  assert.notEqual(seen[1],seen[0]);
+  free(0);
+  assert.equal(install(alignedTag(raw,shiftedAgain),0),0);
+  assert.equal(seen[2],seen[1]);
+  free(0);
+  assert.equal(install(alignedTag(moduleBytes({bound:false,delta:6}),a),0),0);
+  assert.equal(table.get(0)(),6n);
+  free(0);
+  // The same body with an ordinary frame or no binding is a different namespace.
+  assert.equal(install(frameTag(raw,a),0),0); free(0);
+  assert.equal(install(raw,0),0); free(0);
+  assert.equal(install(raw,0),0); free(0);
+  assert.equal(install(alignedTag(moduleBytes(),a)),-1); // Forbidden PC global.
+  const mixed=Uint8Array.from([...alignedTag(raw,a),...frameTag(raw,a).subarray(raw.length)]);
+  assert.equal(install(mixed),-1);
+  assert.equal(install(alignedTag(raw,0n)),-1);
+  const stats=host.entryPcStats();
+  assert.deepEqual([stats.alignedFrame.hits,stats.alignedFrame.moved,
+    stats.alignedFrame.installedHits,stats.alignedFrame.installedMoved],[2,2,2,2]);
+  assert.ok(stats.alignedFrame.offsetRejects>0);
+  assert.deepEqual([stats.plainExact.installedHits,stats.plainExact.reused],[1,1]);
+  host.assertShutdown(); host.dispose();
+});

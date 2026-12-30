@@ -46,7 +46,7 @@
 export async function createWafexHostRuntime(kernel, {general = false, snapshotBlock, slotFns, runtime, memory,
   mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, checkTableTamper = true,
-  entryPcModules = false, framePc = false, reuseInstances = false, plainExactModules = false,
+  entryPcModules = false, framePc = false, alignedFramePc = false, reuseInstances = false, plainExactModules = false,
   plainStateless = false, residentInstanceMaxEntries, frameInstanceLimit = 8192} = {}) {
   if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
   if (mem32Table32 !== undefined && typeof mem32Table32 !== 'boolean')
@@ -87,7 +87,7 @@ export async function createWafexHostRuntime(kernel, {general = false, snapshotB
                            runtime: runtime ?? collected.runtime, mem32Table32,
                            instantiateMemoryBlock, createMemoryBlockInstantiator,
                            slotFns: fns, general, tailChaining, hoistFastMem,
-                           fastInstantiate, validateImports, checkTableTamper, entryPcModules, framePc, reuseInstances,
+                           fastInstantiate, validateImports, checkTableTamper, entryPcModules, framePc, alignedFramePc, reuseInstances,
                            plainExactModules, plainStateless, residentInstanceMaxEntries, frameInstanceLimit});
     host.collected = collected;
     compileFn = host.imports.kw_host_jit_compile;
@@ -189,7 +189,8 @@ const FASTMEM_IMPORTS_SET = new Set([
 // last; a missing binding is checked against the module imports below.
 const ENTRY_PC_NAME = [119, 97, 102, 101, 120, 46, 112, 99];
 const FRAME_PC_NAME = [119, 97, 102, 101, 120, 46, 102, 112];
-function readEntryPcBinding(bytes, allowFrame) {
+const ALIGNED_PC_NAME = [119, 97, 102, 101, 120, 46, 97, 112];
+function readEntryPcBinding(bytes, allowFrame, allowAligned) {
   if (bytes.length < 8 || bytes[0] !== 0 || bytes[1] !== 97 || bytes[2] !== 115 ||
       bytes[3] !== 109 || bytes[4] !== 1 || bytes[5] !== 0 || bytes[6] !== 0 || bytes[7] !== 0)
     throw Error('Invalid Wasm header for entry PC binding');
@@ -203,7 +204,7 @@ function readEntryPcBinding(bytes, allowFrame) {
     }
     throw Error('Invalid Wasm section length');
   }
-  let pos = 8, base, bindingStart = bytes.length, frame = false, shareable = true;
+  let pos = 8, base, bindingStart = bytes.length, frame = false, aligned = false, shareable = true;
   while (pos < bytes.length) {
     const section = pos, id = bytes[pos++];
     const [size, start] = u32(pos, bytes.length);
@@ -218,9 +219,13 @@ function readEntryPcBinding(bytes, allowFrame) {
       const [nameSize, name] = u32(start, end);
       if (nameSize > end - name) throw Error('Truncated Wasm custom section name');
       const isFrame = nameSize === 8 && FRAME_PC_NAME.every((b,i) => bytes[name+i] === b);
-      if (isFrame || (nameSize === 8 && ENTRY_PC_NAME.every((b,i) => bytes[name+i] === b))) {
-        if (isFrame && !allowFrame) throw Error('Frame entry contract disabled');
-        frame = isFrame;
+      const isAligned = nameSize === 8 && ALIGNED_PC_NAME.every((b,i) => bytes[name+i] === b);
+      const isEntry = nameSize === 8 && ENTRY_PC_NAME.every((b,i) => bytes[name+i] === b);
+      if (isFrame || isAligned || isEntry) {
+        if ((isFrame || isAligned) && !allowFrame) throw Error('Frame entry contract disabled');
+        if (isAligned && !allowAligned) throw Error('Aligned frame entry contract disabled');
+        frame = isFrame || isAligned;
+        aligned = isAligned;
         if (base !== undefined || section !== bytes.length - 19 || end !== bytes.length ||
             size !== 17 || start !== section + 2 || name !== section + 3)
           throw Error('Invalid entry PC binding section');
@@ -231,20 +236,22 @@ function readEntryPcBinding(bytes, allowFrame) {
     }
     pos = end;
   }
-  return {end: bindingStart, base, frame, shareable};
+  return {end: bindingStart, base, frame, aligned, shareable};
 }
 
 export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBlock, createMemoryBlockInstantiator, slotFns,
   general = false, mem32Table32, tailChaining = false, hoistFastMem = false,
   fastInstantiate = true, validateImports = false, checkTableTamper = true,
   moduleCache = false, moduleCacheMax = 1024, entryPcModules = false,
-  framePc = false, reuseInstances = false, plainExactModules = false, plainStateless = false,
+  framePc = false, alignedFramePc = false, reuseInstances = false, plainExactModules = false, plainStateless = false,
   entryPcModuleMaxEntries = 24576, entryPcModuleMaxBytes = 64 * 1024 * 1024,
   residentInstanceMaxEntries, frameInstanceLimit = 8192}) {
   if (typeof entryPcModules !== 'boolean') throw new TypeError('entryPcModules must be a boolean');
   if (typeof framePc !== 'boolean' || typeof reuseInstances !== 'boolean' ||
       ((framePc || reuseInstances) && !entryPcModules))
     throw new TypeError('Frame binding and instance reuse require the dedicated PC host');
+  if (typeof alignedFramePc !== 'boolean' || (alignedFramePc && !framePc))
+    throw new TypeError('Aligned frame binding requires the frame PC host');
   if (typeof plainExactModules !== 'boolean' || (plainExactModules && !entryPcModules))
     throw new TypeError('Plain exact modules require the dedicated entry PC host');
   if (typeof plainStateless !== 'boolean' || (plainStateless && (!plainExactModules || !reuseInstances)))
@@ -529,6 +536,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   let entryPcEntries = 0, entryPcBytes = 0, entryPcHits = 0, entryPcMoved = 0;
   let entryPcMisses = 0, entryPcPlain = 0, entryPcCompiles = 0, entryPcInstances = 0;
   let entryPcAdmissionRejects = 0, entryPcInvalid = 0, entryPcClosed = false;
+  let alignedHits = 0, alignedMoved = 0, alignedMisses = 0, alignedOffsetRejects = 0;
+  let alignedInstalled = 0, alignedInstalledMoved = 0;
   // Unbound fallback modules share the same hard budget, but never the
   // binding namespace or any Instance. Hits count comparisons; installedHits
   // count successful publications of those hits.
@@ -564,6 +573,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     plain: entryPcPlain, held: entryPcBytes, entries: entryPcEntries, evictions: 0,
     compiles: entryPcCompiles, instances: entryPcInstances, admissionRejects: entryPcAdmissionRejects,
     invalid: entryPcInvalid, closed: entryPcClosed, reused, movedReuse, retained, stateful,
+    alignedFrame: alignedFramePc ? {hits:alignedHits, moved:alignedMoved, misses:alignedMisses,
+      offsetRejects:alignedOffsetRejects, installedHits:alignedInstalled, installedMoved:alignedInstalledMoved} : null,
     frameRetention: framePc && reuseInstances && !residentPolicy ? {
       limit:frameInstanceLimit, retained:frameRetained, peak:framePeak,
       binaryBytes:frameBytes, peakBinaryBytes:frameBytesPeak,
@@ -636,12 +647,12 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     const bytes = u8.slice(ptrIdx, ptrIdx + lenIdx);
     let binding;
     try {
-      binding = readEntryPcBinding(bytes, framePc);
+      binding = readEntryPcBinding(bytes, framePc, alignedFramePc);
     } catch (err) {
       ++entryPcInvalid;
       throw err;
     }
-    const {end, base, frame, shareable} = binding;
+    const {end, base, frame, aligned, shareable} = binding;
     if (base === undefined) {
       // Only a fully parsed, unbound module can enter this namespace. The
       // entire binary is the key, including all custom sections. No PC is
@@ -677,17 +688,26 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     const bucket = entryPcBuckets.get(hash);
     if (bucket) {
       for (const entry of bucket) {
-        if (!entry.plain && entry.frame === frame && sliceBytesEqual(bytes, 0, end, entry.bytes)) {
+        if (!entry.plain && entry.frame === frame && entry.aligned === aligned &&
+            sliceBytesEqual(bytes, 0, end, entry.bytes)) {
+          // ap embeds the original root's page offset in the compiled body.
+          // Equal normalized bytes alone do not authorize a different offset.
+          if (aligned && (entry.base & 4095n) !== (base & 4095n)) {
+            ++alignedOffsetRejects;
+            continue;
+          }
+          if (aligned) { ++alignedHits; if (entry.base !== base) ++alignedMoved; }
           ++entryPcHits;
           if (entry.base !== base) ++entryPcMoved;
           // Only a frame-sourced entry tolerates a change of address.
           const moved = entry.base !== base;
-          return {compiled:entry.compiled, base, frame, moved, hit:true, record:entry,
+          return {compiled:entry.compiled, base, frame, aligned, moved, hit:true, record:entry,
             frameReusable:entry.frameReusable, cached:frame || !moved ? entry.instance : null};
         }
       }
     }
     ++entryPcMisses;
+    if (aligned) ++alignedMisses;
     ++entryPcCompiles;
     const compiled = new WebAssembly.Module(bytes.subarray(0, end));
     validateCompiledImports(compiled);
@@ -695,7 +715,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     // Expanded retention requires both the section proof and fixed imports.
     // Non-frame and legacy modes retain their original admission behavior.
     const frameReusable = frame && expandedFrames && shareable && plainImportsFixed(compiled, frameRuntime);
-    return {compiled, base, hash, bytes, end, frame, frameReusable,
+    return {compiled, base, hash, bytes, end, frame, aligned, frameReusable,
       shareable:shareable && (!residentPolicy || !frame || plainImportsFixed(compiled))};
   };
   const admitEntryModule = (entry, instance) => {
@@ -714,7 +734,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
     // Its full size is charged to the shared entry PC budget.
     const record = entry.plain
       ? {compiled:entry.compiled, plain:true, frame:false, bytes:entry.bytes}
-      : {compiled: entry.compiled, base: entry.base, frame:entry.frame, frameReusable:entry.frameReusable,
+      : {compiled: entry.compiled, base: entry.base, frame:entry.frame, aligned:entry.aligned,
+          frameReusable:entry.frameReusable,
           bytes: entry.bytes.slice(0, entry.end)};
     // Instance count and bytes are bounded independently of table capacity.
     if (!entry.plain && reuseInstances && !entry.shareable) ++stateful;
@@ -918,6 +939,10 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         } else ++entryPcInstances;
         if (entryPc.base === undefined) ++entryPcPlain;
         if (entryPc.plain && entryPc.hit) ++plainInstalledHits;
+        if (entryPc.aligned && entryPc.hit) {
+          ++alignedInstalled;
+          if (entryPc.moved) ++alignedInstalledMoved;
+        }
         const admitted = (entryPc.base !== undefined || entryPc.plain) ? admitEntryModule(entryPc, instance) : null;
         if (residentPolicy) retainResident(entryPc.plainRecord ?? entryPc.record ?? admitted, instance, !!entryPc.hit);
         if (plainStateless && entryPc.plain) {
