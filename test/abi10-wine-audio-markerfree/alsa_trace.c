@@ -379,7 +379,8 @@ int snd_pcm_reset(snd_pcm_t *pcm) {
     errno = entry_errno;
     int rc = real.reset ? real.reset(pcm) : -ENOSYS;
     int call_errno = real.reset ? errno : ENOSYS;
-    if (rc >= 0) track_mark_reset(pcm);
+    /* The Wine reset path is authoritative even when ALSA reports -EBADFD. */
+    track_mark_reset(pcm);
     emit_record(s, "call=snd_pcm_reset pcm=%p rc=%d errno=%d",
                 (void *)pcm, rc, call_errno);
     errno = call_errno;

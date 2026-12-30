@@ -180,9 +180,9 @@ for(let i=0;i<records.length;i++) {
       }
     }
     drops.push({...record,nextCall:next?.call||null,nextUs:next?.beginUs||null,
-      preState:lastState.get(record.pcm)??null,
-      preAvail:lastAvail.get(record.pcm)??null,
-      preDelay:lastDelay.get(record.pcm)??null,
+      preState:record.preState??lastState.get(record.pcm)??null,
+      preAvail:record.preAvail??lastAvail.get(record.pcm)??null,
+      preDelay:record.preDelay??lastDelay.get(record.pcm)??null,
       returnDurationUs:record.endUs-record.beginUs});
   }
 }
