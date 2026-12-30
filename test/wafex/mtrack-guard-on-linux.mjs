@@ -91,9 +91,12 @@ async function runArm(guardOn) {
 
   try {
     if (guardOn) {
+      // Guarded stores must enter ExternalGuestMemory's begin/commit barrier.
+      // Hoisted module-local FastMem hits can issue a direct Wasm store without
+      // calling WafexMemoryStore, so they are not valid for this guard proof.
       guardCompiler = c1Runtime.createSnapshotCompiler(compiler, {
         dispatch:true, memoryProvider:'external', externalProfile:'general',
-        multiblock:false, hoistFastMem:true, inlineTlb:false,
+        multiblock:false, hoistFastMem:false, inlineTlb:false,
         mem32Table32:true, externalMMMTrackCodegen:true,
       });
     }
