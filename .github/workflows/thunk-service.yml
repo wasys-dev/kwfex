@@ -113,13 +113,8 @@ jobs:
             "$WASM_LD" "$LD_ARCH" --no-entry --export-all \
               "/tmp/cs_${tgt}.o" "/tmp/csv1_${tgt}.o" \
               -o "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
-            if [ "$tgt" = "wasm64-unknown-unknown" ]; then
-              "$WASM_VALIDATE" --enable-memory64 "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
-              echo "WASM_VALIDATE_NOZLIB_${tgt}=PASS (--enable-memory64)"
-            else
-              "$WASM_VALIDATE" "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
-              echo "WASM_VALIDATE_NOZLIB_${tgt}=PASS"
-            fi
+            "$WASM_VALIDATE" "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
+            echo "WASM_VALIDATE_NOZLIB_${tgt}=PASS"
 
             echo "=== clang-22 --target=$tgt freestanding (WITH_ZLIB=1 default callback API, call_indirect) ==="
             "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
@@ -257,13 +252,8 @@ jobs:
           PY
 
             echo "--- wasm-validate callback module ($tgt) ---"
-            if [ "$tgt" = "wasm64-unknown-unknown" ]; then
-              "$WASM_VALIDATE" --enable-memory64 "/tmp/kwfex_svc_cb_${tgt}.wasm"
-              echo "WASM_VALIDATE_CB_${tgt}=PASS (--enable-memory64)"
-            else
-              "$WASM_VALIDATE" "/tmp/kwfex_svc_cb_${tgt}.wasm"
-              echo "WASM_VALIDATE_CB_${tgt}=PASS"
-            fi
+            "$WASM_VALIDATE" "/tmp/kwfex_svc_cb_${tgt}.wasm"
+            echo "WASM_VALIDATE_CB_${tgt}=PASS"
 
             echo "=== clang-22 --target=$tgt KWFEX_THUNK_HAVE_ZLIB=1 KWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_read_span (preserved opt-in path) ==="
             "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
