@@ -231,7 +231,7 @@ static uint64_t cir_ghost_diag[7];
 static uint32_t cir_ghost_requested;
 static uint64_t cir_churn_diag[3];
 static uint32_t cir_anti_churn_requested;
-static uint64_t cir_chain_diag[16];
+static uint64_t cir_chain_diag[18];
 static uint32_t cir_chain_requested;
 /* H3 W546: file-scope direct-mapped CIR data-page cache (zero stack overhead).
  * Keyed by (pgd, code_gen, phys_base, va_page); writes also re-verify exec_pfn
@@ -2418,6 +2418,8 @@ uintptr_t kwfex_abi10_cir_chain_stats(void) {
     cir_chain_diag[13] = cir_sidecar.stats.miss_jit_handoff_hits;
     cir_chain_diag[14] = cir_sidecar.stats.miss_cold;
     cir_chain_diag[15] = cir_sidecar.stats.miss_handoff_fallback;
+    cir_chain_diag[16] = cir_sidecar.stats.jit_to_cir_fast_hits;
+    cir_chain_diag[17] = cir_sidecar.stats.jit_to_cir_fast_fallback;
     return (uintptr_t)cir_chain_diag;
 }
 

@@ -587,7 +587,7 @@ const cirChurnStats = typeof kernelRef.exports.kwfex_abi10_cir_churn_stats === '
 const cirChainStats = typeof kernelRef.exports.kwfex_abi10_cir_chain_stats === 'function'
   ? (() => {
       const vals = Array.from(
-        new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_chain_stats()), 16),
+        new BigUint64Array(memory.buffer, Number(kernelRef.exports.kwfex_abi10_cir_chain_stats()), 18),
         Number);
       return {
         enabled: vals[0],
@@ -606,6 +606,8 @@ const cirChainStats = typeof kernelRef.exports.kwfex_abi10_cir_chain_stats === '
         miss_jit_handoff_hits: vals[13],
         miss_cold: vals[14],
         miss_handoff_fallback: vals[15],
+        jit_to_cir_fast_hits: vals[16],
+        jit_to_cir_fast_fallback: vals[17],
       };
     })()
   : null;
