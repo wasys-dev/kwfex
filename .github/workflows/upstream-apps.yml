@@ -143,6 +143,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
+      - name: Initialize the live boot diagnostic artifact
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/c3-upstream-results"
+          printf 'C3_LIVE_PREFLIGHT=started\n' > "$RUNNER_TEMP/c3-upstream-results/preflight.log"
       - uses: actions/checkout@v4
         with:
           repository: wasys-dev/wasys
@@ -202,13 +207,20 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_SHA: ${{ github.sha }}
           RUN_MANIFEST: ${{ runner.temp }}/c3-upstream-run-manifest.json
-        run: node test/upstream-apps/prepare-manifest.mjs
+          RUN_OUTPUT: ${{ runner.temp }}/c3-upstream-results
+        run: |
+          set -euo pipefail
+          node test/upstream-apps/prepare-manifest.mjs 2>&1 |
+            tee "$RUN_OUTPUT/manifest.log"
       - name: Boot Python, Node, npm, and the exact shutdown oracle on all profiles
         env:
           C3_UNKERNEL_NODE_ENTRY: ${{ github.workspace }}/vendor/unkernel/js/node.ts
           RUN_MANIFEST: ${{ runner.temp }}/c3-upstream-run-manifest.json
           RUN_OUTPUT: ${{ runner.temp }}/c3-upstream-results
-        run: node vendor/wasys-c3/integration/upstream-apps/run.mjs "$RUN_MANIFEST" "$RUN_OUTPUT"
+        run: |
+          set -euo pipefail
+          node vendor/wasys-c3/integration/upstream-apps/run.mjs "$RUN_MANIFEST" "$RUN_OUTPUT" 2>&1 |
+            tee "$RUN_OUTPUT/runner.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -216,8 +228,5 @@ jobs:
           path: |
             ${{ runner.temp }}/c3-upstream-results/
             ${{ runner.temp }}/c3-upstream-run-manifest.json
-            ${{ runner.temp }}/c3-upstream-base/SHA256SUMS
-            ${{ runner.temp }}/c3-upstream-rootfs/rootfs/SHA256SUMS
-            ${{ runner.temp }}/c3-upstream-rootfs/rootfs/rootfs.provenance.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7

@@ -53,6 +53,8 @@ const baseImage = exactlyOne(baseFiles.filter((file) => path.basename(file) === 
   'base rootfs archive');
 const baseSourcePath = exactlyOne(baseFiles.filter((file) => path.basename(file) === 'base-source.json'),
   'base source record');
+const baseSumsPath = exactlyOne(baseFiles.filter((file) => path.basename(file) === 'SHA256SUMS'),
+  'base digest list');
 const baseSource = JSON.parse(await readFile(baseSourcePath, 'utf8'));
 assert.equal(baseSource.schemaVersion, 1);
 assert.equal(baseSource.repository, 'wasys-dev/wasys');
@@ -65,12 +67,16 @@ const rootfs = exactlyOne((await filesUnder(rootfsDir))
   .filter((file) => path.basename(file) === 'shared-x86_64.cpio'), 'staged rootfs');
 const provenancePath = exactlyOne((await filesUnder(rootfsDir))
   .filter((file) => path.basename(file) === 'rootfs.provenance.json'), 'Z3 stage provenance');
+const rootfsSumsPath = exactlyOne((await filesUnder(rootfsDir))
+  .filter((file) => path.basename(file) === 'SHA256SUMS'), 'rootfs digest list');
 const rootfsSha = await digest(rootfs);
 const baseSha = await digest(baseImage);
 const baseSourceSha = await digest(baseSourcePath);
-const baseSums = (await readFile(path.join(baseDir, 'SHA256SUMS'), 'utf8')).split(/\r?\n/);
+const baseSums = (await readFile(baseSumsPath, 'utf8')).split(/\r?\n/);
 assert.ok(baseSums.includes(`${baseSha}  base-rootfs.tar`), 'base rootfs digest mismatched SHA256SUMS');
 assert.ok(baseSums.includes(`${baseSourceSha}  base-source.json`), 'base source digest mismatched SHA256SUMS');
+const rootfsSums = (await readFile(rootfsSumsPath, 'utf8')).split(/\r?\n/);
+assert.ok(rootfsSums.includes(`${rootfsSha}  shared-x86_64.cpio`), 'staged rootfs digest mismatched SHA256SUMS');
 const provenance = JSON.parse(await readFile(provenancePath, 'utf8'));
 assert.equal(provenance.schemaVersion, 2);
 assert.equal(provenance.arch, 'x86_64');
