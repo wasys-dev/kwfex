@@ -123,6 +123,25 @@ if ! (cd "$source_dir" && python3 dlls/winevulkan/make_vulkan) >> "$out/vulkan-g
     printf blocked > "$out/status"
     exit 0
 fi
+if ! python3 - "$source_dir" <<'PY' >> "$out/vulkan-generation.log" 2>&1
+import os
+import sys
+import urllib.request
+
+root = sys.argv[1]
+commit = "b073859675060c9211fcbccfd90e4e87520dc2c2"
+for name in ("wgl.h", "wgl_driver.h"):
+    relpath = "include/wine/" + name
+    url = "https://raw.githubusercontent.com/wine-mirror/wine/" + commit + "/" + relpath
+    urllib.request.urlretrieve(url, os.path.join(root, relpath))
+    print("WINE_GENERATED_HEADER=" + relpath + " commit=" + commit)
+PY
+then
+    printf 'BLOCKER: pinned Wine WGL headers could not be restored for component configuration\n' >> "$out/summary.txt"
+    tail -n 100 "$out/vulkan-generation.log" >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
 
 if ! (cd "$source_dir" && ./configure --enable-win64 --without-x --without-freetype) > "$out/configure.log" 2>&1; then
     printf 'BLOCKER: Wine %s configuration failed before the isolated component target\n' "$WINE_VERSION" >> "$out/summary.txt"
