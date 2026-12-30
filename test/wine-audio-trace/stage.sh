@@ -9,7 +9,7 @@ mkdir -p "$base"/{context,fs,ram/bin,ram/dev,ram/proc,ram/sys,ram/root} results
 cp "$workload/test/wine-linux/Dockerfile" "$base/context/Dockerfile"
 cp "$workload/test/wine-linux/guest.sh" "$base/context/guest.sh"
 cp "$repo/test/wine-audio-trace/guest-wrapper.sh" "$base/context/guest-wrapper.sh"
-cp "$RUNNER_TEMP/winealsa_trace.so" "$base/context/libwinealsa_trace.so"
+cp "$RUNNER_TEMP/wine-trace-build/winealsa_trace.so" "$base/context/libwinealsa_trace.so"
 
 (
     cd "$workload"
