@@ -12,7 +12,7 @@ if mode in ("copy", "borrow"):
                KW_ZSTREAM_BATCH="0", KW_ZSTREAM_BORROW=str(int(mode=="borrow")), KW_ZSTREAM_REPORT="1")
 
 def measure(name, cmd, root=None, expected=None):
-    if name not in (target,"members"):
+    if name not in (target,"members","payload"):
         return
     print("APP_BEGIN="+name, flush=True)
     start = time.monotonic_ns()
@@ -47,6 +47,13 @@ def measure(name, cmd, root=None, expected=None):
         assert lines.count("MEMBERS_OK") == 1
         print("APP_CONTROL="+json.dumps([mode,counts,detail]), flush=True)
         return
+    if name == "payload":
+        times, = [json.loads(line.partition("=")[2]) for line in lines if line.startswith("IN_MEMORY_NS=")]
+        assert len(times) == 4 and all(t > 0 for t in times)
+        if counts:
+            assert c[1] and c[9] and c[10] and c[3] == 0, counts
+        print("APP_PAYLOAD="+json.dumps([times,counts,detail]),flush=True)
+        return
     actual = {str(f.relative_to(root)): hashlib.sha256(f.read_bytes()).hexdigest()
               for f in root.rglob("*") if f.is_file() and (name != "pip" or f.is_relative_to(root/"pygments"))}
     assert actual == expected, (len(actual), len(expected), list(actual.keys() ^ expected.keys())[:3])
@@ -67,3 +74,8 @@ measure("npm-tar", ["/usr/bin/node",str(p/"extract.cjs")], tmp/"tar", npm)
 measure("npm-install", ["/usr/bin/node",os.path.realpath("/usr/bin/npm"),"install",
         "--offline","--no-audit","--no-fund","--ignore-scripts","--no-package-lock",
         "--no-update-notifier",str(p/"lodash.tgz")], tmp/"node_modules/lodash", npm)
+
+if target == "pip":
+    measure("payload",[sys.executable,"-B",str(p/"codec.py")])
+elif target == "npm-tar":
+    measure("payload",["/usr/bin/node",str(p/"codec.cjs")])

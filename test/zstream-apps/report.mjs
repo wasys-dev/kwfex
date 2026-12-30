@@ -7,6 +7,7 @@ const ref={};
 console.log("| UP"+width+" application | pass | stock ms | idle ms | copy ms | borrow ms | stock/borrow | copy/borrow | streams | bytes out | borrowed/consumed bytes |");
 console.log("|---|---|---|---|---|---|---|---|---|---|---|");
 for(const pass of [1,2]) {
+  const payload=[];
   const obs=modes.map(mode=>{
     const cpu=mode==="direct"?"stock":"thunk";
     const run=JSON.parse(read("results/"+[width,pass,cpu,mode].join("-")+".json"));
@@ -17,6 +18,14 @@ for(const pass of [1,2]) {
     for(const mark of ["APP_MODE="+mode,"PY_ZLIB_EXIT=0","Z3_POWERDOWN=1"])
       assert.equal(lines.filter(x=>x===mark).length,1);
     assert.equal(lines.filter(x=>x.startsWith("APP_CONTROL=")).length,1);
+    if (names[0]!=="npm-install") {
+      const records=lines.filter(x=>x.startsWith("APP_PAYLOAD=")).map(x=>JSON.parse(x.slice(12)));
+      assert.equal(records.length,1);
+      const [times,counts]=records[0];
+      assert.equal(times.length,4);
+      assert.equal(counts.length,mode==="copy"||mode==="borrow"?1:0);
+      payload.push(times.slice(1).sort((a,b)=>a-b)[1]/1e6);
+    }
     const rows=lines.filter(x=>x.startsWith("APP_OBS=")).map(x=>JSON.parse(x.slice(8)));
     assert.deepEqual(rows.map(r=>r[0]),names);
     for(const [name,ns,n,sha,stats] of rows) {
@@ -32,6 +41,10 @@ for(const pass of [1,2]) {
     if (name==="npm-tar") {
       const extract=obs.map(x=>(x[i][6][0]/1e6).toFixed(1));
       console.log("| tar.x only | "+pass+" | "+extract.join(" | ")+" | — | — | — | — | — |");
+    }
+    if(payload.length) {
+      console.log("| in-memory payload | "+pass+" | "+payload.map(t=>t.toFixed(1)).join(" | ")+
+        " | "+(payload[0]/payload[3]).toFixed(3)+" | "+(payload[2]/payload[3]).toFixed(3)+" | — | — | — |");
     }
     const counts=obs[3][i][4][0];
     assert.deepEqual(counts.slice(0,5),obs[2][i][4][0].slice(0,5));

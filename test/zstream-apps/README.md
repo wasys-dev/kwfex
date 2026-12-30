@@ -32,3 +32,11 @@ that probe. No guest or SDK configuration is enabled by default.
 Scope: the pinned clients, one vCPU, no custom dictionary or stream cloning.
 No guarantee for arbitrary LD_PRELOAD users, allocator accounting, fork with
 active streams, abrupt exit, or SMP. Do not enable globally based on this run.
+
+After each pip and npm-tar measurement, another process reads the exact same
+archive into memory. The wheel case includes ZipFile entry lookup, decoding
+and CRC checks for the package sources. The npm case uses Node unzipSync
+without parsing tar. Verify all outputs outside the timer. Report the median
+of the last three of four samples. This isolates payload handling, not the
+proportion of wall time spent in zlib in the original installer. In particular
+the two clients may use different chunk sizes and access patterns.
