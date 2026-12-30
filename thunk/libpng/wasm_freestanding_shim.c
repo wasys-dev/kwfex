@@ -258,3 +258,23 @@ void zcfree(void *opaque, void *ptr) {
   (void)opaque;
   free(ptr);
 }
+
+#ifdef __wasm64__
+/* Freestanding compiler-rt helper for 128-bit multiply emitted by pngmem.c on wasm64. */
+__int128 __multi3(__int128 a, __int128 b) {
+  const uint64_t al = (uint64_t)a;
+  const uint64_t ah = (uint64_t)((unsigned __int128)a >> 64);
+  const uint64_t bl = (uint64_t)b;
+  const uint64_t bh = (uint64_t)((unsigned __int128)b >> 64);
+  const uint64_t a0 = al & 0xffffffffu, a1 = al >> 32;
+  const uint64_t b0 = bl & 0xffffffffu, b1 = bl >> 32;
+  const uint64_t p00 = a0 * b0;
+  const uint64_t p01 = a0 * b1;
+  const uint64_t p10 = a1 * b0;
+  const uint64_t p11 = a1 * b1;
+  const uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffu) + (p10 & 0xffffffffu);
+  const uint64_t lo = (p00 & 0xffffffffu) | (mid << 32);
+  const uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32) + (al * bh) + (ah * bl);
+  return (__int128)(((unsigned __int128)hi << 64) | (unsigned __int128)lo);
+}
+#endif
