@@ -92,7 +92,9 @@ typedef enum kwfex_thunk_status {
  * Production opt-in synchronous Linux x86-64 v1 byte-packet transport hook:
  *   Receives an exact 32-byte LE request packet and writes the 20-byte LE
  *   response packet + *resp_bytes_out. Desktop owns wiring the eventual kwemu
- *   hook; the preload shim leaves this NULL by default.
+ *   transport under upstream/transport/; the preload shim optionally binds the
+ *   weak symbol `kwfex_submit_v1` (exact kwfex_thunk_submit_packet_fn signature,
+ *   ctx=NULL) only when KWFEX_THUNK_ZLIB=1, and leaves transport NULL otherwise.
  *   Return value:
  *     0  -> response bytes are present in resp[0..*resp_bytes_out)
  *    >0  -> explicit unavailable (fall back to original guest libz)

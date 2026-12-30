@@ -43,6 +43,8 @@ jobs:
             -o "$RUNNER_TEMP/libkwfex_zlib_thunk.so"
           ! nm -u "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eqi 'wafex|fex'
           ! nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq 'test_transport'
+          ! nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq 'kwfex_submit_v1'
+          nm -u "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' w kwfex_submit_v1$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32_z$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T adler32$'
@@ -52,13 +54,23 @@ jobs:
             thunk/guest/test_preload_mt.c -ldl \
             -o "$RUNNER_TEMP/test_preload_mt"
 
-          # Case 1: unresolved RTLD_NEXT (no libz loaded) — exercises builtin MIT fallback + errno + pthread_once
-          KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so" "$RUNNER_TEMP/test_preload_mt"
-          KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so" "$RUNNER_TEMP/test_preload_mt"
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
+            thunk/guest/test_submit_v1_mock.c \
+            -o "$RUNNER_TEMP/libtest_submit_v1.so"
 
-          # Case 2: real system libz.so.1 loaded after shim — exercises RTLD_NEXT resolution + errno + pthread_once
+          # Case 1: unresolved RTLD_NEXT + absent kwfex_submit_v1 (builtin MIT fallback, thunk_ok=0)
+          EXPECT_TRANSPORT=absent_disabled KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=absent_enabled KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so" "$RUNNER_TEMP/test_preload_mt"
+
+          # Case 2: real system libz.so.1 + absent kwfex_submit_v1 (RTLD_NEXT guest libz, thunk_ok=0)
           LIBZ_PATH="$(ldconfig -p | awk '/libz\.so\.1 \(/{print $NF; exit}')"
           test -n "$LIBZ_PATH"
-          KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
-          KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
-          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }} libz=$LIBZ_PATH"
+          EXPECT_TRANSPORT=absent_disabled KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=absent_enabled KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+
+          # Case 3: real system libz.so.1 + test-only weak-override libtest_submit_v1.so
+          EXPECT_TRANSPORT=mock_disabled KWFEX_THUNK_ZLIB=0 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_ok KWFEX_THUNK_ZLIB=1 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_fault KWFEX_THUNK_ZLIB=1 TEST_SUBMIT_V1_MODE=fault LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_unavailable KWFEX_THUNK_ZLIB=1 TEST_SUBMIT_V1_MODE=unavailable LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }} libz=$LIBZ_PATH weak_submit_v1=1"

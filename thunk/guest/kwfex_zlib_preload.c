@@ -5,12 +5,20 @@
  * Strictly opt-in:
  * - Only activates when KWFEX_THUNK_ZLIB=1 is set in the guest environment.
  * - Thread-safe one-time initialization via pthread_once() (config is fully
- *   installed before any concurrent caller can observe readiness).
- * - Preserves caller errno across dlsym(RTLD_NEXT, ...) and getenv().
- * - If disabled or if no production transport adapter is registered, every call
- *   passes straight back to original guest libz (or builtin MIT IEEE CRC32 /
- *   Adler32 fallback when RTLD_NEXT resolves NULL — never returns seed as
- *   success for nonempty input and never claims thunk success).
+ *   installed before any concurrent caller proceeds).
+ * - When KWFEX_THUNK_ZLIB=1, optionally binds the weak dynamic symbol
+ *   `kwfex_submit_v1` (exact kwfex_thunk_submit_packet_fn signature, ctx=NULL)
+ *   so Desktop's upstream/transport/ can supply the opt-in synchronous Linux
+ *   x86-64 transport without duplicating transport logic inside thunk/guest/.
+ * - When disabled (KWFEX_THUNK_ZLIB!=1), `kwfex_submit_v1` is never bound or
+ *   invoked.
+ * - Preserves caller errno across dlsym(RTLD_NEXT / RTLD_DEFAULT, ...) and
+ *   getenv().
+ * - If disabled, if `kwfex_submit_v1` is absent, or if transport returns
+ *   unavailable/fault/error, every call passes straight back to original guest
+ *   libz (or builtin MIT IEEE CRC32 / Adler32 fallback when RTLD_NEXT resolves
+ *   NULL — never returns seed as success for nonempty input and never claims
+ *   thunk success).
  * - No global opcode takeover; no FEX/wafex dependency; no test transport hooks.
  */
 #define _GNU_SOURCE
@@ -24,7 +32,23 @@
 
 #ifdef KWFEX_THUNK_EXPORT_ZLIB_SYMBOLS
 
+/* Optional weak symbol supplied dynamically by upstream/transport/ (absent by default). */
+extern int kwfex_submit_v1(
+    void *ctx,
+    const uint8_t req[KWFEX_THUNK_V1_REQ_BYTES],
+    uint32_t req_len,
+    uint8_t resp[KWFEX_THUNK_V1_RESP_BYTES],
+    uint32_t *resp_bytes_out) __attribute__((weak));
+
 static pthread_once_t g_preload_once = PTHREAD_ONCE_INIT;
+
+static kwfex_thunk_submit_packet_fn resolve_kwfex_submit_v1(void) {
+  kwfex_thunk_submit_packet_fn fn = &kwfex_submit_v1;
+  if (fn == NULL) {
+    fn = (kwfex_thunk_submit_packet_fn)dlsym(RTLD_DEFAULT, "kwfex_submit_v1");
+  }
+  return fn;
+}
 
 static void preload_init_once(void) {
   const int saved_errno = errno;
@@ -39,10 +63,10 @@ static void preload_init_once(void) {
   const char *env = getenv("KWFEX_THUNK_ZLIB");
   cfg.enabled = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
   cfg.max_chunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
-  /*
-   * Production opt-in synchronous Linux x86-64 transport hook remains NULL
-   * until wired by Desktop to the eventual kwemu hook.
-   */
+  if (cfg.enabled) {
+    cfg.transport.ctx = NULL;
+    cfg.transport.submit_packet = resolve_kwfex_submit_v1();
+  }
   (void)kwfex_thunk_guest_configure(&cfg);
   errno = saved_errno;
 }

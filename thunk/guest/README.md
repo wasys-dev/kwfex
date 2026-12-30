@@ -30,8 +30,14 @@ implementing the canonical **C1 v1 fixed-width byte-packet adapter**
   - Fallback execution is **never** counted as thunk success.
 - **Test vs production transport separation**:
   - `kwfex_thunk_transport_t` contains only the opt-in synchronous Linux x86-64
-    32 B / 20 B `submit_packet` hook (left `NULL` in `libkwfex_zlib_thunk.so`
-    until Desktop wires the eventual `kwemu` hook).
+    32 B / 20 B `submit_packet` hook.
+  - When `KWFEX_THUNK_ZLIB=1`, `kwfex_zlib_preload.c` optionally binds the weak
+    dynamic symbol `kwfex_submit_v1` (exact `kwfex_thunk_submit_packet_fn`
+    signature, `ctx=NULL`) via ELF weak reference + `dlsym(RTLD_DEFAULT, ...)`
+    fallback so Desktop's `upstream/transport/` can supply the transport without
+    duplicating transport logic in `thunk/guest/`. When disabled (`!= "1"`),
+    `kwfex_submit_v1` is never bound or invoked. When absent, calls fall back to
+    original guest `libz` (`thunk_ok == 0`).
   - Mock/unit-test transport registration (`kwfex_thunk_guest_set_test_transport`)
     is strictly guarded by `#ifdef KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS` and
     excluded from production preload `.so` builds.

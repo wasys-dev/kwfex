@@ -2,27 +2,34 @@
 /*
  * CI-only multi-threaded LD_PRELOAD smoke test for libkwfex_zlib_thunk.so.
  * Hammers concurrent first-call pthread_once init, RTLD_NEXT resolution (or
- * builtin MIT fallback when libz is absent), and thread-local errno preservation.
+ * builtin MIT fallback when libz is absent), optional weak `kwfex_submit_v1`
+ * dynamic binding, and thread-local errno preservation.
  */
 #define _GNU_SOURCE
+#include "kwfex_zlib_thunk.h"
+
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
-#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-
-typedef unsigned char Bytef;
-typedef unsigned int uInt;
-typedef unsigned long uLong;
-typedef size_t z_size_t;
+#include <string.h>
 
 typedef uLong (*crc32_fn_t)(uLong, const Bytef *, uInt);
 typedef uLong (*crc32_z_fn_t)(uLong, const Bytef *, z_size_t);
 typedef uLong (*adler32_fn_t)(uLong, const Bytef *, uInt);
 typedef uLong (*adler32_z_fn_t)(uLong, const Bytef *, z_size_t);
+typedef void (*get_stats_fn_t)(kwfex_thunk_guest_stats_t *);
+typedef uint64_t (*submit_calls_fn_t)(void);
 
-enum { K_THREADS = 8, K_ITERS = 64 };
+enum {
+  K_THREADS = 8,
+  K_ITERS = 64,
+  K_NONNULL_CALLS = K_THREADS * K_ITERS * 4,
+  K_TOTAL_CALLS = K_THREADS * K_ITERS * 6,
+  K_NONNULL_BYTES = K_NONNULL_CALLS * 9
+};
 
 static pthread_barrier_t g_start_barrier;
 static crc32_fn_t g_crc32;
@@ -79,6 +86,11 @@ int main(void) {
   g_adler32_z = (adler32_z_fn_t)dlsym(RTLD_DEFAULT, "adler32_z");
   CHECK(g_crc32 && g_crc32_z && g_adler32 && g_adler32_z);
 
+  get_stats_fn_t get_stats = (get_stats_fn_t)dlsym(RTLD_DEFAULT, "kwfex_thunk_guest_get_stats");
+  submit_calls_fn_t submit_calls_fn =
+      (submit_calls_fn_t)dlsym(RTLD_DEFAULT, "kwfex_test_submit_v1_calls");
+  CHECK(get_stats != NULL);
+
   CHECK(pthread_barrier_init(&g_start_barrier, NULL, K_THREADS) == 0);
   pthread_t threads[K_THREADS];
   int tids[K_THREADS];
@@ -90,6 +102,45 @@ int main(void) {
     CHECK(pthread_join(threads[i], NULL) == 0);
   }
   CHECK(pthread_barrier_destroy(&g_start_barrier) == 0);
-  puts("PASS [H3_PRELOAD_MT] pthread_once=1 errno_preserved=1");
+
+  kwfex_thunk_guest_stats_t st;
+  get_stats(&st);
+  CHECK(st.calls_total == (uint64_t)K_TOTAL_CALLS);
+
+  const char *expect = getenv("EXPECT_TRANSPORT");
+  if (expect != NULL) {
+    if (strcmp(expect, "absent_disabled") == 0) {
+      CHECK(submit_calls_fn == NULL);
+      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+      CHECK(st.fallback_disabled == (uint64_t)K_TOTAL_CALLS);
+    } else if (strcmp(expect, "absent_enabled") == 0) {
+      CHECK(submit_calls_fn == NULL);
+      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+      CHECK(st.fallback_unavailable == (uint64_t)K_NONNULL_CALLS);
+    } else if (strcmp(expect, "mock_disabled") == 0) {
+      CHECK(submit_calls_fn != NULL && submit_calls_fn() == 0u);
+      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+      CHECK(st.fallback_disabled == (uint64_t)K_TOTAL_CALLS);
+    } else if (strcmp(expect, "mock_ok") == 0) {
+      CHECK(submit_calls_fn != NULL && submit_calls_fn() == (uint64_t)K_NONNULL_CALLS);
+      CHECK(st.thunk_ok == (uint64_t)K_NONNULL_CALLS);
+      CHECK(st.bytes_thunked == (uint64_t)K_NONNULL_BYTES);
+    } else if (strcmp(expect, "mock_fault") == 0) {
+      CHECK(submit_calls_fn != NULL && submit_calls_fn() == (uint64_t)K_NONNULL_CALLS);
+      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+      CHECK(st.fallback_guest_fault == (uint64_t)K_NONNULL_CALLS);
+    } else if (strcmp(expect, "mock_unavailable") == 0) {
+      CHECK(submit_calls_fn != NULL && submit_calls_fn() == (uint64_t)K_NONNULL_CALLS);
+      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+      CHECK(st.fallback_unavailable == (uint64_t)K_NONNULL_CALLS);
+    } else {
+      fprintf(stderr, "FAIL preload_mt: unknown EXPECT_TRANSPORT=%s\n", expect);
+      return 1;
+    }
+  }
+
+  printf("PASS [H3_PRELOAD_MT] pthread_once=1 errno_preserved=1 mode=%s thunk_ok=%llu\n",
+         expect ? expect : "default",
+         (unsigned long long)st.thunk_ok);
   return 0;
 }
