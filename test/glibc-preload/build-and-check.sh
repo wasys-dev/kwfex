@@ -73,6 +73,7 @@ build_pair() {
   production=$2
   probe=$3
   production_extra=$4
+  probe_map=$5
   common="-std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared"
   gcc $common $production_extra -I"$guest" -I"$TMP/abi" \
     -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS=1 \
@@ -93,19 +94,36 @@ build_pair() {
     "$TMP/transport/submit.c" \
     "$guest/kwfex_zlib_preload_probe.c" \
     -pthread -Wl,--as-needed -Wl,--no-undefined -static-libgcc \
-    -Wl,--version-script="$WORKSPACE/test/glibc-preload/exports.map" \
+    -Wl,--version-script="$WORKSPACE/test/glibc-preload/$probe_map" \
     -o "$OUT/$probe"
 }
 
 build_pair "$TMP/guest-baseline" \
-  libkwfex_zlib_thunk_glibc.so libkwfex_zlib_thunk_glibc_probe.so ""
+  libkwfex_zlib_thunk_glibc.so libkwfex_zlib_thunk_glibc_probe.so "" exports.map
 build_pair "$TMP/guest-fast" \
   libkwfex_zlib_thunk_glibc_fast.so libkwfex_zlib_thunk_glibc_fast_probe.so \
-  -Wl,--defsym=kwfex_thunk_probe_dump_stats=0
+  -Wl,--defsym=kwfex_thunk_probe_dump_stats=0 exports-fast-probe.map
+
+# Measurement-only fast DSO: export the immutable counter snapshot for ctypes,
+# but omit the probe TU and resolve the optional dump hook to address zero.
+gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
+  -Wl,--defsym=kwfex_thunk_probe_dump_stats=0 \
+  -I"$TMP/guest-fast" -I"$TMP/abi" \
+  -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS=1 \
+  -DKWFEX_THUNK_USE_CANONICAL_ABI_V1=1 \
+  -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
+  "$TMP/guest-fast/kwfex_zlib_thunk.c" \
+  "$TMP/guest-fast/kwfex_zlib_preload.c" \
+  "$TMP/transport/submit.c" \
+  -pthread -Wl,--as-needed -Wl,--no-undefined -static-libgcc \
+  -Wl,--version-script="$WORKSPACE/test/glibc-preload/exports-measurement.map" \
+  -o "$OUT/libkwfex_zlib_thunk_glibc_fast_meas.so"
 
 audit_elf() {
   so=$1
   label=$2
+  symbol_list=$3
+  symbol_count=$4
   audit="$OUT/$label.readelf.txt"
   readelf -h -d -V "$so" > "$audit"
   grep -q 'Class:.*ELF64' "$audit"
@@ -126,36 +144,57 @@ audit_elf() {
     exit 1
   fi
 
-  expected=$(printf '%s\n' adler32 adler32_z crc32 crc32_z kwfex_submit_v1)
+  expected=$(printf '%s\n' "$symbol_list" | LC_ALL=C sort)
+  expected_count=$(printf '%s\n' "$symbol_list" | wc -l | tr -d ' ')
+  test "$expected_count" = "$symbol_count"
   actual=$(nm -D --defined-only "$so" \
     | awk 'NF >= 3 && ($2 == "T" || $2 == "W") { sub(/@.*/, "", $3); print $3 }' \
     | LC_ALL=C sort)
   if test "$actual" != "$expected"; then
-    echo "$label exports differ from the five-symbol allowlist" >&2
+    echo "$label exports differ from its exact allowlist" >&2
     printf 'actual exports:\n%s\n' "$actual" >&2
     exit 1
   fi
 
   nm -u "$so" > "$OUT/$label.nm-undefined.txt"
   if nm -D "$so" | grep -Eq \
-    'kwfex_thunk_abi_v1_|kwfex_thunk_probe_dump_stats|test_transport|(^|[^[:alnum:]_])(wafex|fex)([^[:alnum:]_]|$)'; then
+    'kwfex_thunk_abi_v1_|test_transport|(^|[^[:alnum:]_])(wafex|fex)([^[:alnum:]_]|$)'; then
     echo "$label contains a forbidden runtime/probe/codec symbol" >&2
     exit 1
   fi
   if grep -Eq \
-    'kwfex_thunk_abi_v1_|kwfex_thunk_probe_dump_stats|test_transport|libz\.so|(^|[^[:alnum:]_])(wafex|fex)([^[:alnum:]_]|$)' \
+    'kwfex_thunk_abi_v1_|test_transport|libz\.so|(^|[^[:alnum:]_])(wafex|fex)([^[:alnum:]_]|$)' \
     "$OUT/$label.nm-undefined.txt"; then
     echo "$label has a forbidden undefined symbol" >&2
     exit 1
   fi
-  printf 'GLIBC_PRELOAD_ELF_AUDIT_PASS file=%s needed=libc.so.6 max_glibc=%s exports=5\n' \
-    "$label" "$max_glibc"
+  printf 'GLIBC_PRELOAD_ELF_AUDIT_PASS file=%s needed=libc.so.6 max_glibc=%s exports=%s\n' \
+    "$label" "$max_glibc" "$symbol_count"
 }
 
-audit_elf "$OUT/libkwfex_zlib_thunk_glibc.so" baseline-production
-audit_elf "$OUT/libkwfex_zlib_thunk_glibc_probe.so" baseline-probe
-audit_elf "$OUT/libkwfex_zlib_thunk_glibc_fast.so" fast-production
-audit_elf "$OUT/libkwfex_zlib_thunk_glibc_fast_probe.so" fast-probe
+FIVE_SYMBOLS='adler32
+adler32_z
+crc32
+crc32_z
+kwfex_submit_v1'
+SIX_SYMBOLS='adler32
+adler32_z
+crc32
+crc32_z
+kwfex_submit_v1
+kwfex_thunk_guest_get_stats'
+SEVEN_SYMBOLS='adler32
+adler32_z
+crc32
+crc32_z
+kwfex_submit_v1
+kwfex_thunk_guest_get_stats
+kwfex_thunk_probe_dump_stats'
+audit_elf "$OUT/libkwfex_zlib_thunk_glibc.so" baseline-production "$FIVE_SYMBOLS" 5
+audit_elf "$OUT/libkwfex_zlib_thunk_glibc_probe.so" baseline-probe "$FIVE_SYMBOLS" 5
+audit_elf "$OUT/libkwfex_zlib_thunk_glibc_fast.so" fast-production "$FIVE_SYMBOLS" 5
+audit_elf "$OUT/libkwfex_zlib_thunk_glibc_fast_probe.so" fast-probe "$SEVEN_SYMBOLS" 7
+audit_elf "$OUT/libkwfex_zlib_thunk_glibc_fast_meas.so" fast-measurement "$SIX_SYMBOLS" 6
 
 run_python_case() {
   mode=$1
@@ -222,6 +261,18 @@ run_fast_probe_case min10 1 10 \
 run_fast_probe_case min9 1 9 \
   'calls_total=4 thunk_ok=0 .*fallback_disabled=0 fallback_unavailable=4 .*fallback_builtin_sw=0 fallback_below_threshold=0 bytes_fallback=36'
 
+meas_log="$OUT/fast-measurement.python.log"
+env -u KWFEX_THUNK_STATS_DUMP \
+  KWFEX_THUNK_ZLIB=1 \
+  KWFEX_THUNK_ZLIB_MIN_BYTES=4096 \
+  KWFEX_MEAS_DSO="$OUT/libkwfex_zlib_thunk_glibc_fast_meas.so" \
+  LD_PRELOAD="$OUT/libkwfex_zlib_thunk_glibc_fast_meas.so" \
+    python3 -S "$WORKSPACE/test/glibc-preload/python_fast_meas.py" > "$meas_log" 2>&1
+cat "$meas_log"
+grep -qE '^GLIBC_PRELOAD_FAST_MEAS_DELTA_PASS size=64 n=2 delta_calls=0 delta_thunk_ok=0 delta_unavailable=0 delta_builtin_sw=0 crc32=0x[0-9a-f]{8} adler32=0x[0-9a-f]{8} libz_equal=1$' "$meas_log"
+grep -qE '^GLIBC_PRELOAD_FAST_MEAS_DELTA_PASS size=4096 n=2 delta_calls=2 delta_thunk_ok=0 delta_unavailable=2 delta_builtin_sw=0 crc32=0x[0-9a-f]{8} adler32=0x[0-9a-f]{8} libz_equal=1$' "$meas_log"
+grep -qE '^GLIBC_PRELOAD_FAST_MEAS_DELTA_PASS size=65536 n=2 delta_calls=2 delta_thunk_ok=0 delta_unavailable=2 delta_builtin_sw=0 crc32=0x[0-9a-f]{8} adler32=0x[0-9a-f]{8} libz_equal=1$' "$meas_log"
+
 printf '%s\n' 'GLIBC_PRELOAD_FAST_DISABLED_PASS fallback_disabled=4 thunk_ok=0 bytes_thunked=0 fallback_builtin_sw=0'
 printf '%s\n' 'GLIBC_PRELOAD_FAST_MIN10_PASS fallback_below_threshold=4 fallback_unavailable=0 thunk_ok=0 bytes_thunked=0 fallback_builtin_sw=0'
 printf '%s\n' 'GLIBC_PRELOAD_FAST_MIN9_PASS fallback_below_threshold=0 fallback_unavailable=4 thunk_ok=0 bytes_thunked=0 fallback_builtin_sw=0'
@@ -230,6 +281,7 @@ BASELINE_PROD_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc.so" | awk '{print 
 BASELINE_PROBE_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc_probe.so" | awk '{print $1}')
 FAST_PROD_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc_fast.so" | awk '{print $1}')
 FAST_PROBE_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc_fast_probe.so" | awk '{print $1}')
+FAST_MEAS_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc_fast_meas.so" | awk '{print $1}')
 cat > "$OUT/metadata.json" <<EOF
 {
   "schema_version": 1,
@@ -252,7 +304,8 @@ cat > "$OUT/metadata.json" <<EOF
     "libkwfex_zlib_thunk_glibc.so": "$BASELINE_PROD_SHA",
     "libkwfex_zlib_thunk_glibc_probe.so": "$BASELINE_PROBE_SHA",
     "libkwfex_zlib_thunk_glibc_fast.so": "$FAST_PROD_SHA",
-    "libkwfex_zlib_thunk_glibc_fast_probe.so": "$FAST_PROBE_SHA"
+    "libkwfex_zlib_thunk_glibc_fast_probe.so": "$FAST_PROBE_SHA",
+    "libkwfex_zlib_thunk_glibc_fast_meas.so": "$FAST_MEAS_SHA"
   }
 }
 EOF
@@ -262,6 +315,7 @@ python3 -m json.tool "$OUT/metadata.json" > /dev/null
   libkwfex_zlib_thunk_glibc_probe.so \
   libkwfex_zlib_thunk_glibc_fast.so \
   libkwfex_zlib_thunk_glibc_fast_probe.so \
+  libkwfex_zlib_thunk_glibc_fast_meas.so \
   metadata.json > SHA256SUMS)
 cat "$OUT/metadata.json"
 cat "$OUT/SHA256SUMS"
