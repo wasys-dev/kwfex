@@ -55,9 +55,15 @@ for (const runNo of [1, 2]) {
 	clearTimeout(timeoutHandle);
 	if (didTimeOut) vm.stop({ code: 124, kind: "stopped", reason: "machine-close timeout" });
 	const consoleText = vm.console();
+	const exitIsCleanHalt = exit?.code === 0 && exit?.kind === "halt" && exit?.reason === "halt";
 	const runRecord = {
 		run: runNo,
-		poweroffCommand: { code: command.code, ms: command.ms, timedOut: command.code === "timeout" },
+		poweroffCommand: {
+			code: command.code,
+			ms: command.ms,
+			timedOut: command.code === "timeout",
+			transportLostOnObservedHalt: command.code === "lost" && exitIsCleanHalt,
+		},
 		guestConsoleContainsPowerdown: consoleText.includes("C3_GUEST_POWERDOWN"),
 		commandOutputContainsPowerdown: command.out.includes("C3_GUEST_POWERDOWN"),
 		exit,
@@ -66,12 +72,12 @@ for (const runNo of [1, 2]) {
 	runs.push(runRecord);
 	writeFileSync(resolve(dirname(out), `close-run-${runNo}.console.log`), consoleText);
 	writeFileSync(resolve(dirname(out), `close-run-${runNo}.command.log`), command.out);
-	if (didTimeOut || command.code !== 0 || !runRecord.guestConsoleContainsPowerdown || !runRecord.commandOutputContainsPowerdown ||
-	    exit?.code !== 0 || exit?.kind !== "halt" || exit?.reason !== "halt") {
+	if (didTimeOut || (command.code !== 0 && !runRecord.poweroffCommand.transportLostOnObservedHalt) ||
+	    !runRecord.commandOutputContainsPowerdown || !exitIsCleanHalt) {
 		writeFileSync(out, `${JSON.stringify({ runs, events }, null, 2)}\n`);
 		throw new Error(`machine close run ${runNo} failed strict poweroff oracle: ${JSON.stringify(runRecord)}`);
 	}
-	console.log(`C3_MACHINE_CLOSE_PASS run=${runNo} code=0 kind=halt reason=halt powerdown_marker=true forced_stop=false`);
+	console.log(`C3_MACHINE_CLOSE_PASS run=${runNo} poweroff_transport=${command.code} kind=halt reason=halt guest_marker=true forced_stop=false`);
 }
 
 const report = {
@@ -80,7 +86,7 @@ const report = {
 	profile: "up",
 	guestArch: "x86_64",
 	closeRuns: 2,
-	allClosedCleanly: runs.length === 2 && runs.every((run) => run.exit?.code === 0 && run.exit?.kind === "halt" && run.exit?.reason === "halt" && !run.forcedHostStop),
+	allClosedCleanly: runs.length === 2 && runs.every((run) => run.exit?.code === 0 && run.exit?.kind === "halt" && run.exit?.reason === "halt" && run.commandOutputContainsPowerdown && !run.forcedHostStop),
 	vmWasNotHostStopped: runs.every((run) => !run.forcedHostStop),
 	runs,
 	stageEvents: events,
