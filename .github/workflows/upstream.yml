@@ -48,7 +48,33 @@ jobs:
           path: out/
           retention-days: 7
           if-no-files-found: error
+  transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: source
+        run: echo "rev=$(cat upstream.lock)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: ${{ steps.source.outputs.rev }}
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.16.0'
+      - run: upstream/transport/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: transport-${{ github.sha }}
+          path: out/thunk
+          retention-days: 7
+          if-no-files-found: error
   x86-regression:
+    if: github.base_ref != 'codex/upstream-kwemu'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -75,7 +101,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 95
-    needs: cpu
+    needs: [cpu, transport]
     env:
       BINARYEN_CORES: '2'
       LINUX_REPO: https://github.com/torvalds/linux.git
@@ -134,10 +160,15 @@ jobs:
             ${{ runner.temp }}/toolchain/lld22/bin/lld
             ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
           key: ${{ steps.linker.outputs.cache-primary-key }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: transport-${{ github.sha }}
+          path: out/thunk
       - name: Link and boot external UP and SMP archives
         run: |
           upstream/link.sh up
           upstream/boot.sh up
+          upstream/transport/run.sh
           upstream/link.sh smp
           upstream/boot.sh smp
       - uses: actions/upload-artifact@v4
@@ -145,6 +176,7 @@ jobs:
         with:
           name: upstream-linux-${{ github.sha }}
           path: |
+            out/thunk/up/
             out/*/kernel*.wasm
             out/*/kernel.txt
             out/*/build.txt

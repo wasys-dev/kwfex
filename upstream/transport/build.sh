@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+dir="${OUT:?}/thunk/up"
+mkdir -p "$dir"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+src=$(realpath "${UNKERNEL:?}")
+ref=$(cat "$here/../../upstream.lock")
+test "$(git -C "$src" rev-parse HEAD)" = "$ref"
+# Pin unmerged components without allowing them to change the build scripts.
+abi=8de83efa6b219fdf983e4e5536b2c38dddea76e4
+guest=ef8965300b7d19f3bb63965e16e09f6ed9132106
+svc=04f1ef45470ce5d827d7e376913448625a31a3ba
+zlib=51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
+extract() {
+  local repo=$1 sha=$2 dest=$3 path=$4
+  git init -q "$dest"
+  git -C "$dest" fetch -q --no-tags --depth=1 "https://github.com/$repo.git" "$sha"
+  git -C "$dest" checkout -q FETCH_HEAD -- "$path"
+}
+cd "$tmp"
+extract wasys-dev/kwfex "$abi" a thunk/abi
+extract wasys-dev/kwfex "$guest" g thunk/guest
+extract wasys-dev/kwfex "$svc" s thunk/service
+extract madler/zlib "$zlib" z .
+mkdir cpu
+git -C "$src" archive "$ref" | tar -xf - -C cpu
+(
+  cd cpu
+  python3 "$here/overlay.py"
+  zig build kwfex-cpu -j"${JOBS:-3}" -Dkwemu-x86=true -Dkwemu-jit=true --prefix "$tmp/prefix"
+)
+cp prefix/lib/libkwemu.a "$dir/libkwfex.a"
+cp "$src/include/kw_emu.h" "$dir/"
+# Z_PREFIX avoids collisions with the kernel's own compression routines.
+clang --target=wasm64-unknown-unknown -ffreestanding -O2 -DZ_SOLO -DZ_PREFIX \
+  -DKWFEX_THUNK_HAVE_ZLIB -Iz -Is/thunk/service -c \
+  "$here/service.c" s/thunk/service/checksum_service{,_v1}.c z/{adler32,crc32,zutil}.c
+zig ar rcs "$dir/libkwfex.a" ./*.o
+zig cc -target x86_64-linux-musl -O2 -static -pthread -DZ_SOLO \
+  -Ig/thunk/guest -Ia/thunk/abi -Iz "$here"/{probe,submit}.c \
+  g/thunk/guest/kwfex_zlib_thunk.c a/thunk/abi/kwfex_thunk_abi_v1.c \
+  z/{adler32,crc32,zutil}.c -o "$dir/init"
+cd "$dir"
+printf '%s\n' "unkernel=$ref" profile=up abi=9 thunks=true "zlib=$zlib" \
+  "codec=$abi" "guest=$guest" "service=$svc" >build.txt
+sha256sum libkwfex.a kw_emu.h build.txt init >SHA256SUMS
+cat build.txt SHA256SUMS
