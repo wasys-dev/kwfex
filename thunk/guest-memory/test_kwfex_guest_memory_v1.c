@@ -9,7 +9,16 @@
 #define TEST_HASH_PRIME UINT64_C(1099511628211)
 #define TEST_PUBLISHED_SENTINEL UINT64_C(0xfeedface12345678)
 #define TEST_NO_FAIL UINT32_MAX
+#define TEST_NO_PAGE UINT32_MAX
 #define TEST_MAX_SPANS 512u
+#define TEST_PAGE_COUNT 4u
+
+struct mock_page {
+	int present;
+	int readable;
+	int pte_u;
+	uint8_t backing_id;
+};
 
 struct mock_cpu {
 	uint64_t fault_addr;
@@ -19,6 +28,12 @@ struct mock_cpu {
 	uint32_t fail_call;
 	uint32_t calls;
 	uint64_t bytes_copied;
+	int page_model_enabled;
+	int compat_mode;
+	struct mock_page pages[TEST_PAGE_COUNT];
+	uint32_t revoke_after_call;
+	uint32_t revoke_page;
+	uint32_t revoke_action;
 	uint64_t span_addr[TEST_MAX_SPANS];
 	uint32_t span_len[TEST_MAX_SPANS];
 	uint8_t *span_dest[TEST_MAX_SPANS];
@@ -44,6 +59,11 @@ static uint8_t byte_at(uint64_t address)
 	return (uint8_t)(address * UINT64_C(73) + (address >> 4));
 }
 
+static uint8_t byte_at_backing(uint64_t address, uint8_t backing_id)
+{
+	return (uint8_t)(byte_at(address) ^ (uint8_t)(backing_id * 0x5bu));
+}
+
 static uint64_t hash_bytes(uint64_t hash, const uint8_t *bytes, uint32_t length)
 {
 	uint32_t i;
@@ -65,6 +85,55 @@ static uint64_t expected_hash(uint64_t address, uint32_t length)
 	return hash;
 }
 
+static uint64_t expected_hash_backing(uint64_t address, uint32_t length,
+				      uint8_t backing_id)
+{
+	uint64_t hash = TEST_HASH_OFFSET;
+	uint32_t i;
+	for (i = 0; i < length; ++i) {
+		uint8_t value = byte_at_backing(address + i, backing_id);
+		hash = hash_bytes(hash, &value, 1u);
+	}
+	return hash;
+}
+
+static uint64_t expected_page_model_hash(const struct mock_cpu *cpu,
+					 uint64_t address, uint32_t length)
+{
+	uint64_t hash = TEST_HASH_OFFSET;
+	uint32_t i;
+	for (i = 0; i < length; ++i) {
+		uint64_t current = address + i;
+		uint32_t page_index = (uint32_t)((current - TEST_BASE) /
+			KWFEX_GUEST_MEMORY_PAGE_SIZE_V1);
+		uint8_t value = byte_at_backing(current,
+			cpu->pages[page_index].backing_id);
+		hash = hash_bytes(hash, &value, 1u);
+	}
+	return hash;
+}
+
+static void setup_page_model(struct mock_cpu *cpu)
+{
+	uint32_t i;
+	cpu->page_model_enabled = 1;
+	for (i = 0; i < TEST_PAGE_COUNT; ++i) {
+		cpu->pages[i].present = 1;
+		cpu->pages[i].readable = 1;
+		cpu->pages[i].pte_u = 1;
+		cpu->pages[i].backing_id = (uint8_t)i;
+	}
+}
+
+static void reset_observations(struct mock_cpu *cpu)
+{
+	cpu->calls = 0u;
+	cpu->bytes_copied = 0u;
+	memset(cpu->span_addr, 0, sizeof(cpu->span_addr));
+	memset(cpu->span_len, 0, sizeof(cpu->span_len));
+	memset(cpu->span_dest, 0, sizeof(cpu->span_dest));
+}
+
 static int mock_cpu_read_span(void *context, uint64_t guest_addr,
 			      uint32_t length, uint8_t *destination)
 {
@@ -72,6 +141,10 @@ static int mock_cpu_read_span(void *context, uint64_t guest_addr,
 	uint32_t call = cpu->calls++;
 	uint64_t old_fault_addr = cpu->fault_addr;
 	uint32_t old_fault_access = cpu->fault_access;
+	struct mock_page *page = NULL;
+	uint32_t page_index = TEST_NO_PAGE;
+	int failed = !cpu->present || !cpu->readable ||
+		call == cpu->fail_call || cpu->compat_mode;
 	uint32_t i;
 
 	if (call < TEST_MAX_SPANS) {
@@ -79,7 +152,23 @@ static int mock_cpu_read_span(void *context, uint64_t guest_addr,
 		cpu->span_len[call] = length;
 		cpu->span_dest[call] = destination;
 	}
-	if (!cpu->present || !cpu->readable || call == cpu->fail_call) {
+	if (cpu->page_model_enabled) {
+		if (guest_addr < TEST_BASE) {
+			failed = 1;
+		} else {
+			uint64_t relative_page = (guest_addr - TEST_BASE) /
+				KWFEX_GUEST_MEMORY_PAGE_SIZE_V1;
+			if (relative_page >= TEST_PAGE_COUNT) {
+				failed = 1;
+			} else {
+				page_index = (uint32_t)relative_page;
+				page = &cpu->pages[page_index];
+				if (!page->present || !page->readable || !page->pte_u)
+					failed = 1;
+			}
+		}
+	}
+	if (failed) {
 		/* Match #50: a failed page access must not leak pending CPU fault state. */
 		cpu->fault_addr = guest_addr;
 		cpu->fault_access = 0u; /* read */
@@ -88,8 +177,16 @@ static int mock_cpu_read_span(void *context, uint64_t guest_addr,
 		return 1;
 	}
 	for (i = 0; i < length; ++i)
-		destination[i] = byte_at(guest_addr + i);
+		destination[i] = byte_at_backing(guest_addr + i,
+			page ? page->backing_id : 0u);
 	cpu->bytes_copied += length;
+	if (page && call == cpu->revoke_after_call &&
+	    page_index == cpu->revoke_page) {
+		if (cpu->revoke_action == 1u)
+			page->present = 0; /* concurrent munmap */
+		else if (cpu->revoke_action == 2u)
+			page->readable = 0; /* concurrent mprotect(PROT_NONE) */
+	}
 	return 0;
 }
 
@@ -144,6 +241,8 @@ static void reset_cpu(struct mock_cpu *cpu)
 	cpu->present = 1;
 	cpu->readable = 1;
 	cpu->fail_call = TEST_NO_FAIL;
+	cpu->revoke_after_call = TEST_NO_FAIL;
+	cpu->revoke_page = TEST_NO_PAGE;
 	cpu->fault_addr = UINT64_C(0x123456789abcdef0);
 	cpu->fault_access = UINT32_C(0xfeed);
 }
@@ -346,14 +445,287 @@ static int test_mid_subchunk_fault_discards_and_retries(void)
 	return 0;
 }
 
+static int test_two_page_first_touch_matrix(void)
+{
+	struct mock_cpu cpu;
+	struct kwfex_guest_span_reader_v1 reader;
+	struct paged_probe probe;
+	uint8_t scratch[16];
+	uint64_t old_addr;
+	uint32_t old_access;
+
+	/* Page 0 absent, page 1 resident; ordinary guest access faults page 0 in. */
+	reset_cpu(&cpu);
+	setup_page_model(&cpu);
+	cpu.pages[0].present = 0;
+	reader = make_reader(&cpu);
+	probe.published_hash = TEST_PUBLISHED_SENTINEL;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 2u, scratch,
+			      sizeof(scratch), &probe) ==
+	      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+	CHECK(cpu.calls == 1u && cpu.span_addr[0] == TEST_BASE + 4095u);
+	CHECK(cpu.span_len[0] == 1u && cpu.bytes_copied == 0u);
+	CHECK(probe.pending_hash == 0u &&
+	      probe.published_hash == TEST_PUBLISHED_SENTINEL);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+	cpu.pages[0].present = 1; /* modeled ordinary guest load completed the fault */
+	reset_observations(&cpu);
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 2u, scratch,
+			      sizeof(scratch), &probe) == KWFEX_GUEST_SPAN_OK_V1);
+	CHECK(cpu.calls == 2u && cpu.bytes_copied == 2u);
+	CHECK(probe.published_hash ==
+	      expected_page_model_hash(&cpu, TEST_BASE + 4095u, 2u));
+
+	/* Page 0 resident, page 1 absent; fault page 1 in and retry. */
+	reset_cpu(&cpu);
+	setup_page_model(&cpu);
+	cpu.pages[1].present = 0;
+	reader = make_reader(&cpu);
+	probe.published_hash = TEST_PUBLISHED_SENTINEL;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 2u, scratch,
+			      sizeof(scratch), &probe) ==
+	      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+	CHECK(cpu.calls == 2u && cpu.bytes_copied == 1u);
+	CHECK(cpu.span_addr[1] == TEST_BASE + 4096u && cpu.span_len[1] == 1u);
+	CHECK(probe.pending_hash == 0u &&
+	      probe.published_hash == TEST_PUBLISHED_SENTINEL);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+	cpu.pages[1].present = 1;
+	reset_observations(&cpu);
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 2u, scratch,
+			      sizeof(scratch), &probe) == KWFEX_GUEST_SPAN_OK_V1);
+	CHECK(cpu.bytes_copied == 2u &&
+	      probe.published_hash ==
+	      expected_page_model_hash(&cpu, TEST_BASE + 4095u, 2u));
+
+	/* Both absent: first page faults, then second page faults, then succeeds. */
+	reset_cpu(&cpu);
+	setup_page_model(&cpu);
+	cpu.pages[0].present = 0;
+	cpu.pages[1].present = 0;
+	reader = make_reader(&cpu);
+	probe.published_hash = TEST_PUBLISHED_SENTINEL;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 2u, scratch,
+			      sizeof(scratch), &probe) ==
+	      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+	CHECK(cpu.calls == 1u && cpu.span_addr[0] == TEST_BASE + 4095u);
+	CHECK(cpu.bytes_copied == 0u &&
+	      probe.published_hash == TEST_PUBLISHED_SENTINEL);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+	cpu.pages[0].present = 1;
+	reset_observations(&cpu);
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 2u, scratch,
+			      sizeof(scratch), &probe) ==
+	      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+	CHECK(cpu.calls == 2u && cpu.bytes_copied == 1u);
+	CHECK(cpu.span_addr[1] == TEST_BASE + 4096u && cpu.span_len[1] == 1u);
+	CHECK(probe.published_hash == TEST_PUBLISHED_SENTINEL);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+	cpu.pages[1].present = 1;
+	reset_observations(&cpu);
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 2u, scratch,
+			      sizeof(scratch), &probe) == KWFEX_GUEST_SPAN_OK_V1);
+	CHECK(cpu.bytes_copied == 2u &&
+	      probe.published_hash ==
+	      expected_page_model_hash(&cpu, TEST_BASE + 4095u, 2u));
+	return 0;
+}
+
+static int test_three_page_middle_first_touch_and_retry(void)
+{
+	struct mock_cpu cpu;
+	struct kwfex_guest_span_reader_v1 reader;
+	struct paged_probe probe;
+	uint8_t scratch[1024];
+	uint64_t old_addr;
+	uint32_t old_access;
+
+	reset_cpu(&cpu);
+	setup_page_model(&cpu);
+	cpu.pages[1].present = 0; /* middle page is first-touch/unfaulted */
+	reader = make_reader(&cpu);
+	probe.published_hash = TEST_PUBLISHED_SENTINEL;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 4098u, scratch,
+			      sizeof(scratch), &probe) ==
+	      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+	CHECK(cpu.calls == 2u && cpu.bytes_copied == 1u);
+	CHECK(cpu.span_addr[0] == TEST_BASE + 4095u && cpu.span_len[0] == 1u);
+	CHECK(cpu.span_addr[1] == TEST_BASE + 4096u && cpu.span_len[1] == 1024u);
+	CHECK(cpu.span_dest[0] == scratch && cpu.span_dest[1] == scratch);
+	CHECK(probe.pending_hash == 0u &&
+	      probe.published_hash == TEST_PUBLISHED_SENTINEL);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+
+	/* The guest's ordinary access makes the middle page resident; retry all. */
+	cpu.pages[1].present = 1;
+	reset_observations(&cpu);
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 4098u, scratch,
+			      sizeof(scratch), &probe) == KWFEX_GUEST_SPAN_OK_V1);
+	CHECK(cpu.calls == 6u && cpu.bytes_copied == 4098u);
+	CHECK(probe.published_hash ==
+	      expected_page_model_hash(&cpu, TEST_BASE + 4095u, 4098u));
+	return 0;
+}
+
+static int test_pte_u_compat_and_noncanonical_vectors(void)
+{
+	struct mock_cpu cpu;
+	struct kwfex_guest_span_reader_v1 reader;
+	struct paged_probe probe;
+	uint8_t scratch[16];
+	uint64_t old_addr;
+	uint32_t old_access;
+
+	reset_cpu(&cpu);
+	setup_page_model(&cpu);
+	cpu.pages[0].pte_u = 0; /* mapped user VA, supervisor-only PTE */
+	reader = make_reader(&cpu);
+	memset(scratch, 0xa5, sizeof(scratch));
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(kwfex_guest_read_span_checked_v1(&reader, TEST_BASE, 8u, scratch) ==
+	      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+	CHECK(cpu.calls == 1u && cpu.bytes_copied == 0u && scratch[0] == 0xa5);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+
+	/* First page is user-readable; the second page lacks PTE_U. */
+	reset_cpu(&cpu);
+	setup_page_model(&cpu);
+	cpu.pages[1].pte_u = 0;
+	reader = make_reader(&cpu);
+	probe.published_hash = TEST_PUBLISHED_SENTINEL;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(run_paged_probe(&reader, TEST_BASE + 4095u, 2u, scratch,
+			      sizeof(scratch), &probe) ==
+	      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+	CHECK(cpu.calls == 2u && cpu.bytes_copied == 1u);
+	CHECK(probe.pending_hash == 0u &&
+	      probe.published_hash == TEST_PUBLISHED_SENTINEL);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+
+	/* #50's explicit compat-mode gate is modeled at the CPU callback boundary. */
+	reset_cpu(&cpu);
+	reader = make_reader(&cpu);
+	cpu.compat_mode = 1;
+	memset(scratch, 0xa5, sizeof(scratch));
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(kwfex_guest_read_span_checked_v1(&reader, TEST_BASE, 8u, scratch) ==
+	      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+	CHECK(cpu.bytes_copied == 0u && scratch[0] == 0xa5);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+
+	/* Canonical hole, noncanonical middle, and high half never reach the reader. */
+	reset_cpu(&cpu);
+	reader = make_reader(&cpu);
+	CHECK(kwfex_guest_read_span_checked_v1(
+		&reader, UINT64_C(0x0000800000000000), 1u, scratch) ==
+	      KWFEX_GUEST_SPAN_NOT_USER_ADDRESS_V1);
+	CHECK(kwfex_guest_read_span_checked_v1(
+		&reader, UINT64_C(0x0001000000000000), 1u, scratch) ==
+	      KWFEX_GUEST_SPAN_NOT_USER_ADDRESS_V1);
+	CHECK(kwfex_guest_read_span_checked_v1(
+		&reader, UINT64_C(0xffff7fffffffffff), 1u, scratch) ==
+	      KWFEX_GUEST_SPAN_NOT_USER_ADDRESS_V1);
+	CHECK(kwfex_guest_read_span_checked_v1(
+		&reader, UINT64_C(0xffff800000000000), 1u, scratch) ==
+	      KWFEX_GUEST_SPAN_NOT_USER_ADDRESS_V1);
+	CHECK(cpu.calls == 0u);
+	return 0;
+}
+
+static int test_mid_span_revocation_and_fresh_remap(void)
+{
+	uint32_t action;
+	for (action = 1u; action <= 2u; ++action) {
+		struct mock_cpu cpu;
+		struct kwfex_guest_span_reader_v1 reader;
+		struct paged_probe probe;
+		uint8_t scratch[1024];
+		uint64_t old_addr;
+		uint32_t old_access;
+
+		reset_cpu(&cpu);
+		setup_page_model(&cpu);
+		cpu.revoke_after_call = 0u;
+		cpu.revoke_page = 0u;
+		cpu.revoke_action = action;
+		reader = make_reader(&cpu);
+		probe.published_hash = TEST_PUBLISHED_SENTINEL;
+		old_addr = cpu.fault_addr;
+		old_access = cpu.fault_access;
+		CHECK(run_paged_probe(&reader, TEST_BASE, 2048u, scratch,
+				      sizeof(scratch), &probe) ==
+		      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+		CHECK(cpu.calls == 2u && cpu.bytes_copied == 1024u);
+		CHECK(cpu.span_addr[0] == TEST_BASE &&
+		      cpu.span_addr[1] == TEST_BASE + 1024u);
+		CHECK(cpu.span_dest[0] == scratch && cpu.span_dest[1] == scratch);
+		CHECK(probe.pending_hash == 0u &&
+		      probe.published_hash == TEST_PUBLISHED_SENTINEL);
+		CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+	}
+
+	/* A later call at the same VA must resolve the current backing page. */
+	{
+		struct mock_cpu cpu;
+		struct kwfex_guest_span_reader_v1 reader;
+		uint8_t destination[32];
+		uint64_t first_hash;
+
+		reset_cpu(&cpu);
+		setup_page_model(&cpu);
+		cpu.pages[0].backing_id = 2u;
+		reader = make_reader(&cpu);
+		CHECK(kwfex_guest_read_span_checked_v1(&reader, TEST_BASE + 13u,
+							       sizeof(destination),
+							       destination) ==
+		      KWFEX_GUEST_SPAN_OK_V1);
+		first_hash = hash_bytes(TEST_HASH_OFFSET, destination,
+					(uint32_t)sizeof(destination));
+		CHECK(first_hash == expected_hash_backing(TEST_BASE + 13u,
+							  sizeof(destination), 2u));
+
+		cpu.pages[0].backing_id = 3u; /* same VA remapped to new PFN */
+		CHECK(kwfex_guest_read_span_checked_v1(&reader, TEST_BASE + 13u,
+							       sizeof(destination),
+							       destination) ==
+		      KWFEX_GUEST_SPAN_OK_V1);
+		CHECK(cpu.calls == 2u && cpu.span_addr[0] == cpu.span_addr[1]);
+		CHECK(cpu.span_dest[0] == destination && cpu.span_dest[1] == destination);
+		CHECK(hash_bytes(TEST_HASH_OFFSET, destination,
+				 (uint32_t)sizeof(destination)) ==
+		      expected_hash_backing(TEST_BASE + 13u, sizeof(destination), 3u));
+		CHECK(hash_bytes(TEST_HASH_OFFSET, destination,
+				 (uint32_t)sizeof(destination)) != first_hash);
+	}
+	return 0;
+}
+
 int main(void)
 {
 	if (test_single_span_and_exact_boundaries() ||
 	    test_probe_geometry_with_1024_17_and_4096_scratch() ||
 	    test_user_ceiling_wrap_and_invalid_spans() ||
 	    test_fault_state_preservation_and_adapter() ||
-	    test_mid_subchunk_fault_discards_and_retries())
+	    test_mid_subchunk_fault_discards_and_retries() ||
+	    test_two_page_first_touch_matrix() ||
+	    test_three_page_middle_first_touch_and_retry() ||
+	    test_pte_u_compat_and_noncanonical_vectors() ||
+	    test_mid_span_revocation_and_fresh_remap())
 		return 1;
+	puts("KWFEX_GUEST_MEMORY_DEMAND_MATRIX_PASS");
+	puts("KWFEX_GUEST_MEMORY_PTE_U_COMPAT_PASS");
+	puts("KWFEX_GUEST_MEMORY_SMP_REVOKE_REMAP_MODEL_PASS");
 	puts("KWFEX_GUEST_MEMORY_V1_PASS");
 	return 0;
 }
