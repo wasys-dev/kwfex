@@ -167,6 +167,28 @@ export function collectExternalRuntimeExports(kernelExports, {general = false, t
   return {runtime, present, missingOptional};
 }
 
+const COMPACT_IMPORT_TO_CANONICAL = Object.freeze({
+  f0: 'WafexFastMemLoad8', f1: 'WafexFastMemLoad16', f2: 'WafexFastMemLoad32',
+  f3: 'WafexFastMemLoad64', f4: 'WafexFastMemLoad128', f5: 'WafexFastMemStore8',
+  f6: 'WafexFastMemStore16', f7: 'WafexFastMemStore32', f8: 'WafexFastMemStore64',
+  f9: 'WafexFastMemStore128', fa: 'WafexFastMemProbeReadSpan',
+  fb: 'WafexFastMemProbeWriteSpan',
+  tp: 'WafexTailProbe', me: 'WafexLoadMicRefillEpoch', se: 'WafexResolveSmcExit',
+  rt: 'WafexResolveTailTarget',
+  ml: 'WafexMemoryLoad', ms: 'WafexMemoryStore', ma: 'WafexMemoryAtomic',
+  vl: 'WafexMemoryLoadVector', vs: 'WafexMemoryStoreVector',
+  mc: 'WafexMemoryCAS128', bs: 'WafexMemoryBulkSet', bc: 'WafexMemoryBulkCopy',
+  s4: 'WafexSSEFloat32', s8: 'WafexSSEFloat64', sh: 'WafexSSEHalfConvert',
+  m4: 'WafexSSEFMA32', m8: 'WafexSSEFMA64',
+  xb: 'WafexSoftFloatBinary', xc: 'WafexSoftFloatConvert',
+  xi: 'WafexSoftFloatFromInteger', xt: 'WafexSoftFloatToInteger',
+  xu: 'WafexSoftFloatUnary', xk: 'WafexSoftFloatCompare',
+  cp: 'WafexCPUID', xg: 'WafexXGetBV', cc: 'WafexCycleCounter',
+  pi: 'WafexProcessorID', rn: 'WafexRandom',
+});
+const canonicalImportName = (name) =>
+  Object.hasOwn(COMPACT_IMPORT_TO_CANONICAL, name) ? COMPACT_IMPORT_TO_CANONICAL[name] : name;
+
 const FASTMEM_IMPORTS_SET = new Set([
   'WafexFastMemLoad8', 'WafexFastMemLoad16', 'WafexFastMemLoad32',
   'WafexFastMemLoad64', 'WafexFastMemLoad128', 'WafexFastMemStore8',
@@ -412,13 +434,15 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
   };
   const validateCompiledImports = (compiled) => {
     if (general && validateImports)
-      for (const {module, kind, name} of WebAssembly.Module.imports(compiled))
+      for (const {module, kind, name} of WebAssembly.Module.imports(compiled)) {
+        const canonical = canonicalImportName(name);
         if (module === 'env' && kind === 'function' &&
-            !GENERAL_EXTERNAL_IMPORTS.has(name) &&
-            !(tailChaining && name === 'WafexResolveTailTarget') &&
-            !(hoistFastMem && FASTMEM_IMPORTS_SET.has(name)) &&
-            !(tailChaining && hoistFastMem && (name === 'WafexTailProbe' || name === 'WafexLoadMicRefillEpoch' || name === 'WafexResolveSmcExit')))
+            !GENERAL_EXTERNAL_IMPORTS.has(canonical) &&
+            !(tailChaining && canonical === 'WafexResolveTailTarget') &&
+            !(hoistFastMem && FASTMEM_IMPORTS_SET.has(canonical)) &&
+            !(tailChaining && hoistFastMem && (canonical === 'WafexTailProbe' || canonical === 'WafexLoadMicRefillEpoch' || canonical === 'WafexResolveSmcExit')))
           throw Error(`import env.${name} is not an approved general ExternalMM helper`);
+      }
   };
   const compileModuleCached = (u8, ptrIdx, lenIdx) => {
     if (!modCacheEnabled) {
