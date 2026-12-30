@@ -4,17 +4,21 @@ set -euo pipefail
 
 FAST_SO=libkwfex_zlib_thunk_glibc_fast.so
 FAST_SHA256=492f39fa41fd824bcbc139e27bb1754cc5bc6f0b043b956c75adee6b90046bb3
-FAST_PROBE_SO=libkwfex_zlib_thunk_glibc_fast_probe.so
-FAST_PROBE_SHA256=c6c0b4f5e0d4b500e82b6910831f49b76aa8b9b3961bb31fec813a327d717a55
+FAST_MEAS_SO=libkwfex_zlib_thunk_glibc_fast_meas.so
+FAST_MEAS_SHA256=4d4fbb909cec7cf2a5b797ea991b7690a4c48a70d1e6484b854b48a54946c2ff
 
 mkdir -p results overlay/opt/kwprobe
 echo "$FAST_SHA256  preload/$FAST_SO" | sha256sum -c -
-echo "$FAST_PROBE_SHA256  preload/$FAST_PROBE_SO" | sha256sum -c -
+echo "$FAST_MEAS_SHA256  preload/$FAST_MEAS_SO" | sha256sum -c -
 install -m755 "preload/$FAST_SO" "overlay/opt/kwprobe/$FAST_SO"
-install -m755 "preload/$FAST_PROBE_SO" "overlay/opt/kwprobe/$FAST_PROBE_SO"
-echo "=== exported stats symbols ==="
-nm -D "preload/$FAST_SO" | grep -E 'kwfex_thunk_guest_get_stats|kwfex_submit_v1|crc32|adler32' || true
-nm -D "preload/$FAST_PROBE_SO" | grep -E 'kwfex_thunk_guest_get_stats|kwfex_submit_v1|crc32|adler32' || true
+install -m755 "preload/$FAST_MEAS_SO" "overlay/opt/kwprobe/$FAST_MEAS_SO"
+echo "=== exported dynamic symbols (hardened 5-export vs measurement-only 6-export) ==="
+fast_syms=$(nm -D --defined-only "preload/$FAST_SO" | awk '$2 == "T" {print $3}' | sort)
+meas_syms=$(nm -D --defined-only "preload/$FAST_MEAS_SO" | awk '$2 == "T" {print $3}' | sort)
+echo "FAST_EXPORTS=$(echo "$fast_syms" | paste -sd, -)"
+echo "MEAS_EXPORTS=$(echo "$meas_syms" | paste -sd, -)"
+test "$fast_syms" = "$(printf 'adler32\nadler32_z\ncrc32\ncrc32_z\nkwfex_submit_v1')"
+test "$meas_syms" = "$(printf 'adler32\nadler32_z\ncrc32\ncrc32_z\nkwfex_submit_v1\nkwfex_thunk_guest_get_stats')"
 install -m755 test/live-glibc/init-compare overlay/init
 
 probe=vendor/wasys/integration/upstream-distro

@@ -74,16 +74,16 @@ for pass in 1 2; do
   done
 done
 
-# One paired untimed verification leg per CPU using fast_probe.so (STATS_DUMP=1 when ctypes symbol absent).
+# One paired 6-export fast_meas.so ctypes verification leg per CPU (KWFEX_THUNK_STATS_DUMP UNSET on ALL legs).
 probe_paths=()
-for mode in copy53-probe borrow62-probe; do
-  if [[ $mode == copy53-probe ]]; then
+for mode in copy53-meas borrow62-meas; do
+  if [[ $mode == copy53-meas ]]; then
     ln -sfn "$PWD/copy53/thunk/up" inputs/thunk/up
   else
     ln -sfn "$PWD/borrow62/thunk/up" inputs/thunk/up
   fi
-  log="results/$width-probe-$mode.log"
-  echo "Booting $mode $width (untimed fast_probe.so verification)"
+  log="results/$width-meas-$mode.log"
+  echo "Booting $mode $width (6-export fast_meas.so ctypes deltas, no STATS_DUMP)"
   timeout 210 node --input-type=module -e '
     import { createKernel } from "./vendor/unkernel/js/node.ts";
     import { resolve } from "node:path";
@@ -102,24 +102,24 @@ for mode in copy53-probe borrow62-probe; do
     });
     const exit = await vm.exited;
     const stdout = Buffer.concat(serial).toString().replaceAll("\r", "");
-    writeFileSync(`results/${width}-probe-${mode}.json`, JSON.stringify({
+    writeFileSync(`results/${width}-meas-${mode}.json`, JSON.stringify({
       label: mode, stdout, stderr: logs.join("\n"), exit, shutdownMs: performance.now() - start,
     }));
     if (exit.kind !== "halt" || exit.reason !== "halt" || exit.code !== 0 ||
         !/^Z3_POWERDOWN=1$/m.test(stdout) || !/^PY_ZLIB_EXIT=0$/m.test(stdout)) {
-      throw Error(`unclean probe boot: ${mode}`);
+      throw Error(`unclean meas boot: ${mode}`);
     }
   ' "$width" "$mode" >"$log" 2>&1 || {
     tail -n 50 "$log"
     exit 1
   }
   grep -E '^(Z3_|PY_ZLIB_EXIT=|CASE_DELTAS=|KWFEX_THUNK_STATS)' "$log"
-  probe_paths+=("results/$width-probe-${mode}.json")
+  probe_paths+=("results/$width-meas-${mode}.json")
 done
 
 jq -n --arg native "results/native.txt" --args '{
   nativePath: $native,
-  expectThunkLabels: ["copy53-probe", "borrow62-probe"],
+  expectThunkLabels: ["copy53-meas", "borrow62-meas"],
   runPaths: $ARGS.positional
 }' "${run_paths[@]}" "${probe_paths[@]}" > "results/matrix-$width.json"
 

@@ -52,9 +52,7 @@ export const CPU_PROFILES = {
 };
 
 const COUNTS = { "64": 2048, "4096": 256, "65536": 16 };
-// With KWFEX_THUNK_ZLIB_MIN_BYTES=4096, 1 warm + 4 timed passes over 4096 (256) and 65536 (16) for crc32 + adler32:
-const MIN_PROBE_CALLS = 2 * 5 * (256 + 16);
-const MIN_PROBE_BYTES = 2 * 5 * (4096 * 256 + 65536 * 16);
+const BATCHES = 4;
 
 const marker = (text, key) => {
   const lines = text.split("\n").filter((line) => line.startsWith(key));
@@ -62,103 +60,94 @@ const marker = (text, key) => {
   return lines[0].slice(key.length);
 };
 
-const parseStatsLine = (line) =>
-  Object.fromEntries(
-    line
-      .trim()
-      .split(/\s+/)
-      .map((pair) => {
-        const [k, v] = pair.split("=");
-        return [k, Number(v)];
-      }),
-  );
-
 const median = (list) => {
   const sorted = [...list].sort((a, b) => a - b);
   return (sorted[Math.floor(sorted.length / 2)] + sorted[Math.floor((sorted.length - 1) / 2)]) / 2;
 };
 
 /**
- * Evaluate production-SO comparative timing runs (direct, copy53-fast, borrow62-fast)
- * with zero KWFEX_THUNK_STATS_DUMP. Separate untimed *-probe legs verify thunk hits
- * via per-case ctypes CASE_DELTAS when kwfex_thunk_guest_get_stats is exported, or
- * via KWFEX_THUNK_STATS (KWFEX_THUNK_STATS_DUMP=1) when omitted (C1 #58 18239220497).
+ * Evaluate hardened 5-export production-SO comparative timing runs (direct, copy53-fast,
+ * borrow62-fast) AND separate 6-export measurement-only SO verification runs (copy53-meas,
+ * borrow62-meas). KWFEX_THUNK_STATS_DUMP is STRICTLY forbidden on ALL legs; verification
+ * reads per-case ctypes before/after CASE_DELTAS outside timed loops.
  */
 export function evaluateCompareMatrix({ width, nativeText, runs, expectThunkLabels = [] }) {
   const reference = JSON.parse(marker(nativeText, "PY_ZLIB_RESULT="));
   const samples = JSON.parse(marker(nativeText, "PY_TIMES="));
   const thunkSet = new Set(expectThunkLabels);
   const byLabel = new Map();
-  const probeChecks = [];
+  const measChecks = [];
 
   for (const run of runs) {
     const stdout = (run.stdout ?? "").replaceAll("\r", "");
-    const isProbe = thunkSet.has(run.label);
+    const isMeas = thunkSet.has(run.label);
     assert.deepEqual(run.exit, { code: 0, kind: "halt", reason: "halt" }, `${run.label}: unclean exit`);
     assert.equal(marker(stdout, "Z3_BOOT_OS="), "bookworm", `${run.label}: OS mismatch`);
     assert.equal(marker(stdout, "Z3_BOOT_ARCH="), "x86_64", `${run.label}: arch mismatch`);
     assert.equal(marker(stdout, "PY_ZLIB_EXIT="), "0", `${run.label}: PY_ZLIB_EXIT != 0`);
     assert.deepEqual(JSON.parse(marker(stdout, "PY_ZLIB_RESULT=")), reference, `${run.label}: digest mismatch`);
 
-    const hasStatsDump = stdout.includes("KWFEX_THUNK_STATS ");
-    if (!isProbe) {
-      assert.ok(
-        !hasStatsDump,
-        `${run.label}: must NOT set KWFEX_THUNK_STATS_DUMP on fast-path timing legs`,
-      );
+    assert.ok(
+      !stdout.includes("KWFEX_THUNK_STATS "),
+      `${run.label}: must NOT set KWFEX_THUNK_STATS_DUMP on ANY leg (use 6-export fast_meas.so ctypes CASE_DELTAS)`,
+    );
+
+    const statsSym = stdout.split("\n").find((l) => l.startsWith("Z3_STATS_SYM="));
+    if (isMeas) {
+      assert.equal(statsSym, "Z3_STATS_SYM=1", `${run.label}: expected 6-export fast_meas.so (Z3_STATS_SYM=1)`);
+    } else if (statsSym) {
+      assert.equal(statsSym, "Z3_STATS_SYM=0", `${run.label}: hardened 5-export fast.so must NOT export kwfex_thunk_guest_get_stats`);
     }
 
     const times = JSON.parse(marker(stdout, "PY_TIMES="));
     const deltasRaw = stdout.split("\n").find((l) => l.startsWith("CASE_DELTAS="));
     const deltas = deltasRaw ? JSON.parse(deltasRaw.slice("CASE_DELTAS=".length)) : null;
 
-    if (isProbe) {
-      if (deltas) {
-        let totalCalls = 0;
-        let totalBytes = 0;
-        for (const fn of ["crc32", "adler32"]) {
-          for (const size of Object.keys(COUNTS)) {
-            const key = `${fn}-${size}`;
-            const d = deltas[key] ?? {};
-            assert.equal(d.fallback_builtin_sw ?? 0, 0, `${run.label} ${key}: fallback_builtin_sw must be 0 on Debian glibc`);
-            if (Number(size) >= 4096) {
-              assert.ok((d.thunk_ok ?? 0) > 0, `${run.label} ${key}: expected thunk_ok > 0`);
-              assert.ok((d.bytes_thunked ?? 0) > 0, `${run.label} ${key}: expected bytes_thunked > 0`);
-            }
-            totalCalls += d.thunk_ok ?? 0;
-            totalBytes += d.bytes_thunked ?? 0;
+    if (isMeas) {
+      assert.ok(deltas, `${run.label}: missing per-case ctypes CASE_DELTAS`);
+      const cases = {};
+      let totalCalls = 0;
+      let totalBytes = 0;
+      for (const fn of ["crc32", "adler32"]) {
+        for (const [size, n] of Object.entries(COUNTS)) {
+          const key = `${fn}-${size}`;
+          const d = deltas[key] ?? {};
+          assert.equal(d.fallback_builtin_sw ?? 0, 0, `${run.label} ${key}: fallback_builtin_sw must be 0 on Debian glibc`);
+          for (const errKey of [
+            "fallback_disabled",
+            "fallback_unavailable",
+            "fallback_guest_fault",
+            "fallback_invalid",
+            "fallback_overflow",
+            "fallback_bad_response",
+            "fallback_transport_error",
+          ]) {
+            assert.equal(d[errKey] ?? 0, 0, `${run.label} ${key}: expected ${errKey}==0 (got ${d[errKey]})`);
           }
+          if (Number(size) < 4096) {
+            assert.equal(d.calls_total ?? 0, 0, `${run.label} ${key}: small-buffer fast path must keep delta_calls_total==0`);
+            assert.equal(d.thunk_ok ?? 0, 0, `${run.label} ${key}: small-buffer fast path must keep delta_thunk_ok==0`);
+            assert.equal(d.bytes_thunked ?? 0, 0, `${run.label} ${key}: small-buffer fast path must keep delta_bytes_thunked==0`);
+          } else {
+            const wantCalls = BATCHES * n;
+            const wantBytes = wantCalls * Number(size);
+            assert.equal(d.thunk_ok ?? 0, wantCalls, `${run.label} ${key}: expected thunk_ok==${wantCalls} (got ${d.thunk_ok ?? 0})`);
+            assert.equal(d.bytes_thunked ?? 0, wantBytes, `${run.label} ${key}: expected bytes_thunked==${wantBytes} (got ${d.bytes_thunked ?? 0})`);
+            totalCalls += d.thunk_ok;
+            totalBytes += d.bytes_thunked;
+          }
+          cases[key] = {
+            calls_total: d.calls_total ?? 0,
+            thunk_ok: d.thunk_ok ?? 0,
+            bytes_thunked: d.bytes_thunked ?? 0,
+            fallback_builtin_sw: d.fallback_builtin_sw ?? 0,
+          };
         }
-        probeChecks.push({ label: run.label, mode: "ctypes", thunk_ok: totalCalls, bytes_thunked: totalBytes, fallback_builtin_sw: 0 });
-      } else {
-        assert.ok(hasStatsDump, `${run.label}: missing both CASE_DELTAS (ctypes) and KWFEX_THUNK_STATS (STATS_DUMP=1)`);
-        const st = parseStatsLine(marker(stdout, "KWFEX_THUNK_STATS "));
-        assert.equal(st.fallback_builtin_sw ?? 0, 0, `${run.label}: fallback_builtin_sw must be 0 on Debian glibc`);
-        for (const errKey of [
-          "fallback_disabled",
-          "fallback_unavailable",
-          "fallback_guest_fault",
-          "fallback_invalid",
-          "fallback_overflow",
-          "fallback_bad_response",
-          "fallback_transport_error",
-        ]) {
-          assert.equal(st[errKey] ?? 0, 0, `${run.label}: expected ${errKey}==0 (got ${st[errKey]})`);
-        }
-        assert.ok((st.thunk_ok ?? 0) >= MIN_PROBE_CALLS, `${run.label}: thunk_ok=${st.thunk_ok ?? 0} < ${MIN_PROBE_CALLS}`);
-        assert.ok((st.bytes_thunked ?? 0) >= MIN_PROBE_BYTES, `${run.label}: bytes_thunked=${st.bytes_thunked ?? 0} < ${MIN_PROBE_BYTES}`);
-        probeChecks.push({
-          label: run.label,
-          mode: "stats_dump",
-          thunk_ok: st.thunk_ok,
-          bytes_thunked: st.bytes_thunked,
-          fallback_builtin_sw: st.fallback_builtin_sw ?? 0,
-          fallback_below_threshold: st.fallback_below_threshold ?? 0,
-        });
       }
+      measChecks.push({ label: run.label, mode: "ctypes", thunk_ok: totalCalls, bytes_thunked: totalBytes, fallback_builtin_sw: 0, cases });
     }
 
-    const bucket = isProbe ? null : (byLabel.get(run.label) ?? {});
+    const bucket = isMeas ? null : (byLabel.get(run.label) ?? {});
     for (const fn of ["crc32", "adler32"]) {
       for (const [size, n] of Object.entries(COUNTS)) {
         const key = `${fn}-${size}`;
@@ -179,7 +168,7 @@ export function evaluateCompareMatrix({ width, nativeText, runs, expectThunkLabe
   const labels = [...byLabel.keys()];
   const rows = [];
   const md = [
-    `### Debian bookworm glibc comparative matrix on memory${width} — production SO median ns/call (no STATS_DUMP)`,
+    `### Debian bookworm glibc comparative matrix on memory${width} — hardened 5-export fast.so median ns/call (no STATS_DUMP)`,
     `|test|${labels.join("|")}|`,
     `|${["---", ...labels.map(() => "---")].join("|")}|`,
   ];
@@ -188,13 +177,20 @@ export function evaluateCompareMatrix({ width, nativeText, runs, expectThunkLabe
     md.push(`|${key}|${medians.map((x) => x.toFixed(1)).join("|")}|`);
     rows.push({ key, medians: Object.fromEntries(labels.map((l, i) => [l, medians[i]])) });
   }
-  if (probeChecks.length > 0) {
-    md.push("", "#### Separate untimed probe verification (`fast_probe.so`)", "|label|source|thunk_ok|bytes_thunked|fallback_builtin_sw|fallback_below_threshold|", "|---|---|---|---|---|---|");
-    for (const p of probeChecks) {
-      md.push(`|${p.label}|${p.mode}|${p.thunk_ok}|${p.bytes_thunked}|${p.fallback_builtin_sw}|${p.fallback_below_threshold ?? "n/a"}|`);
+  if (measChecks.length > 0) {
+    md.push(
+      "",
+      "#### Per-case `ctypes` deltas (`6-export fast_meas.so`, `KWFEX_THUNK_STATS_DUMP` unset)",
+      "|label|case|delta_calls_total|delta_thunk_ok|delta_bytes_thunked|delta_builtin_sw|",
+      "|---|---|---|---|---|---|",
+    );
+    for (const m of measChecks) {
+      for (const [key, c] of Object.entries(m.cases)) {
+        md.push(`|${m.label}|${key}|${c.calls_total}|${c.thunk_ok}|${c.bytes_thunked}|${c.fallback_builtin_sw}|`);
+      }
     }
   }
-  return { ok: true, digest: reference.digest, labels, rows, probeChecks, markdown: `${md.join("\n")}\n` };
+  return { ok: true, digest: reference.digest, labels, rows, measChecks, markdown: `${md.join("\n")}\n` };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

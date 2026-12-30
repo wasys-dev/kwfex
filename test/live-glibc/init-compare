@@ -19,13 +19,13 @@ echo "Z3_MODE=$mode"
 
 case "$mode" in
   direct) ;;
-  copy53-fast|borrow62-fast|copy53-probe|borrow62-probe)
+  copy53-fast|borrow62-fast|copy53-meas|borrow62-meas)
     z=
     for cand in /usr/lib/x86_64-linux-gnu/libz.so.1 /lib/x86_64-linux-gnu/libz.so.1 /usr/lib/libz.so.1 /lib/libz.so.1; do
       if [ -r "$cand" ]; then z=$cand; break; fi
     done
     case "$mode" in
-      *-probe) so=/opt/kwprobe/libkwfex_zlib_thunk_glibc_fast_probe.so ;;
+      *-meas) so=/opt/kwprobe/libkwfex_zlib_thunk_glibc_fast_meas.so ;;
       *) so=/opt/kwprobe/libkwfex_zlib_thunk_glibc_fast.so ;;
     esac
     [ -r "$so" ] || exit 3
@@ -40,13 +40,8 @@ case "$mode" in
   *) exit 4 ;;
 esac
 
-# NEVER set KWFEX_THUNK_STATS_DUMP on fast-path timing legs (direct|copy53-fast|borrow62-fast).
-# On separate untimed *-probe legs, enable STATS_DUMP=1 because C1 #58 fast_probe.so
-# (artifact 18239220497) omits kwfex_thunk_guest_get_stats from its exported symbols.
-case "$mode" in
-  *-probe) export KWFEX_THUNK_STATS_DUMP=1 ;;
-  *) unset KWFEX_THUNK_STATS_DUMP ;;
-esac
+# NEVER set KWFEX_THUNK_STATS_DUMP on ANY leg (timing or 6-export fast_meas.so ctypes verification).
+unset KWFEX_THUNK_STATS_DUMP
 /usr/bin/python3 -B -u /opt/kwprobe/measure-compare.py "$mode"
 rc=$?
 unset LD_PRELOAD KWFEX_THUNK_ZLIB KWFEX_THUNK_ZLIB_MIN_BYTES

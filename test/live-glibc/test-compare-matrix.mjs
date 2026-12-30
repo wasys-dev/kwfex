@@ -17,19 +17,20 @@ const GOOD_DELTAS = Object.fromEntries(
     Object.entries(COUNTS).map(([sz, n]) => [
       `${fn}-${sz}`,
       Number(sz) >= 4096
-        ? { thunk_ok: 4 * n, bytes_thunked: 4 * n * Number(sz), fallback_builtin_sw: 0 }
-        : { thunk_ok: 0, bytes_thunked: 0, fallback_builtin_sw: 0 },
+        ? { calls_total: 4 * n, thunk_ok: 4 * n, bytes_thunked: 4 * n * Number(sz), fallback_builtin_sw: 0 }
+        : {},
     ]),
   ),
 );
 
-function runRecord(label, { deltas = null, statsLine = null, exit = { code: 0, kind: "halt", reason: "halt" } } = {}) {
+function runRecord(label, { statsSym = 0, deltas = null, statsLine = null, exit = { code: 0, kind: "halt", reason: "halt" } } = {}) {
   return {
     label,
     exit,
     stdout: [
       "Z3_BOOT_OS=bookworm",
       "Z3_BOOT_ARCH=x86_64",
+      `Z3_STATS_SYM=${statsSym}`,
       `PY_ZLIB_RESULT=${JSON.stringify(REF)}`,
       `PY_TIMES=${JSON.stringify(TIMES)}`,
       ...(deltas ? [`CASE_DELTAS=${JSON.stringify(deltas)}`] : []),
@@ -40,94 +41,92 @@ function runRecord(label, { deltas = null, statsLine = null, exit = { code: 0, k
   };
 }
 
-test("compare-matrix pins exact #50/#53/#62 SHA-256s, keeps timing legs STATS_DUMP-free, and accepts ctypes or STATS_DUMP on probe legs", () => {
+test("compare-matrix pins exact #50/#53/#62 SHA-256s, enforces zero STATS_DUMP across ALL legs, and checks 6-export fast_meas.so CASE_DELTAS", () => {
   assert.equal(CPU_PROFILES.copy_53.sha256["32"], "ebcca72a06fa57cf435223088d84b0dd8db1d2e7a345db52ded3c650fbe770d5");
   assert.equal(CPU_PROFILES.copy_53.sha256["64"], "01d85cbfb7e090824c3ceac7ba8ca503e7c91ecdf6abdf7ee0871d4bdb880776");
   assert.equal(CPU_PROFILES.borrow_62.sha256["32"], "fcfe769d55f9f941e5d6d419cea0b5909a577699148d93fe46ed6a71c95518e4");
   assert.equal(CPU_PROFILES.borrow_62.sha256["64"], "a67ac351ca4cbcacbade672e340ffa19a2fd47eb6270c060937e8b13f5f3c33e");
 
   const timingRuns = [
-    runRecord("direct"),
-    runRecord("copy53-fast"),
-    runRecord("borrow62-fast"),
+    runRecord("direct", { statsSym: 0 }),
+    runRecord("copy53-fast", { statsSym: 0 }),
+    runRecord("borrow62-fast", { statsSym: 0 }),
   ];
 
-  // Probe legs using ctypes CASE_DELTAS (when kwfex_thunk_guest_get_stats is exported).
-  const resCtypes = evaluateCompareMatrix({
+  const res = evaluateCompareMatrix({
     width: "64",
     nativeText: NATIVE,
     runs: [
       ...timingRuns,
-      runRecord("copy53-probe", { deltas: GOOD_DELTAS }),
-      runRecord("borrow62-probe", { deltas: GOOD_DELTAS }),
+      runRecord("copy53-meas", { statsSym: 1, deltas: GOOD_DELTAS }),
+      runRecord("borrow62-meas", { statsSym: 1, deltas: GOOD_DELTAS }),
     ],
-    expectThunkLabels: ["copy53-probe", "borrow62-probe"],
+    expectThunkLabels: ["copy53-meas", "borrow62-meas"],
   });
-  assert.equal(resCtypes.ok, true);
-  assert.deepEqual(resCtypes.labels, ["direct", "copy53-fast", "borrow62-fast"]);
-  assert.equal(resCtypes.probeChecks.length, 2);
-  assert.equal(resCtypes.probeChecks[0].mode, "ctypes");
-  assert.match(resCtypes.markdown, /no STATS_DUMP/);
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.labels, ["direct", "copy53-fast", "borrow62-fast"]);
+  assert.equal(res.measChecks.length, 2);
+  assert.equal(res.measChecks[0].mode, "ctypes");
+  assert.match(res.markdown, /no STATS_DUMP/);
+  assert.match(res.markdown, /Per-case `ctypes` deltas/);
 
-  // Probe legs using KWFEX_THUNK_STATS (C1 #58 fast_probe.so STATS_DUMP=1 fallback).
-  const goodStats = "thunk_ok=2720 bytes_thunked=20971520 fallback_builtin_sw=0 fallback_below_threshold=20480";
-  const resDump = evaluateCompareMatrix({
-    width: "64",
-    nativeText: NATIVE,
-    runs: [
-      ...timingRuns,
-      runRecord("copy53-probe", { statsLine: goodStats }),
-      runRecord("borrow62-probe", { statsLine: goodStats }),
-    ],
-    expectThunkLabels: ["copy53-probe", "borrow62-probe"],
-  });
-  assert.equal(resDump.ok, true);
-  assert.equal(resDump.probeChecks[0].mode, "stats_dump");
-  assert.match(resDump.markdown, /stats_dump/);
-
-  // Reject KWFEX_THUNK_STATS_DUMP on fast-path timing legs.
+  // Reject KWFEX_THUNK_STATS_DUMP on timing OR meas legs.
+  const dump = "thunk_ok=2720 bytes_thunked=20971520 fallback_builtin_sw=0";
   assert.throws(
     () =>
       evaluateCompareMatrix({
         width: "64",
         nativeText: NATIVE,
-        runs: [timingRuns[0], runRecord("copy53-fast", { statsLine: goodStats })],
-        expectThunkLabels: ["copy53-probe"],
+        runs: [timingRuns[0], runRecord("copy53-fast", { statsSym: 0, statsLine: dump })],
+        expectThunkLabels: ["copy53-meas"],
+      }),
+    /must NOT set KWFEX_THUNK_STATS_DUMP/,
+  );
+  assert.throws(
+    () =>
+      evaluateCompareMatrix({
+        width: "64",
+        nativeText: NATIVE,
+        runs: [...timingRuns, runRecord("copy53-meas", { statsSym: 1, deltas: GOOD_DELTAS, statsLine: dump })],
+        expectThunkLabels: ["copy53-meas"],
       }),
     /must NOT set KWFEX_THUNK_STATS_DUMP/,
   );
 
-  // Reject missing stats on probe leg.
+  // Reject 6-export symbol on hardened 5-export fast.so.
   assert.throws(
     () =>
       evaluateCompareMatrix({
         width: "64",
         nativeText: NATIVE,
-        runs: [...timingRuns, runRecord("copy53-probe")],
-        expectThunkLabels: ["copy53-probe"],
+        runs: [timingRuns[0], runRecord("copy53-fast", { statsSym: 1 })],
+        expectThunkLabels: ["copy53-meas"],
       }),
-    /missing both CASE_DELTAS/,
+    /must NOT export kwfex_thunk_guest_get_stats/,
   );
 
-  // Reject builtin SW fallback in ctypes delta and STATS_DUMP.
-  const badDeltas = { ...GOOD_DELTAS, "crc32-4096": { thunk_ok: 10, bytes_thunked: 40960, fallback_builtin_sw: 1 } };
+  // Reject non-zero calls_total on 64 B fast-path bypass.
+  const badSmall = { ...GOOD_DELTAS, "crc32-64": { calls_total: 1 } };
   assert.throws(
     () =>
       evaluateCompareMatrix({
         width: "64",
         nativeText: NATIVE,
-        runs: [...timingRuns, runRecord("borrow62-probe", { deltas: badDeltas })],
-        expectThunkLabels: ["borrow62-probe"],
+        runs: [...timingRuns, runRecord("copy53-meas", { statsSym: 1, deltas: badSmall })],
+        expectThunkLabels: ["copy53-meas"],
       }),
-    /fallback_builtin_sw/,
+    /delta_calls_total==0/,
   );
+
+  // Reject builtin SW fallback in ctypes delta.
+  const badSw = { ...GOOD_DELTAS, "crc32-4096": { calls_total: 1024, thunk_ok: 1024, bytes_thunked: 4194304, fallback_builtin_sw: 1 } };
   assert.throws(
     () =>
       evaluateCompareMatrix({
         width: "64",
         nativeText: NATIVE,
-        runs: [...timingRuns, runRecord("borrow62-probe", { statsLine: "thunk_ok=2720 bytes_thunked=20971520 fallback_builtin_sw=1" })],
-        expectThunkLabels: ["borrow62-probe"],
+        runs: [...timingRuns, runRecord("borrow62-meas", { statsSym: 1, deltas: badSw })],
+        expectThunkLabels: ["borrow62-meas"],
       }),
     /fallback_builtin_sw/,
   );

@@ -35,6 +35,8 @@ class Stats(ctypes.Structure):
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "direct"
 read_stats = getattr(ctypes.CDLL(None), "kwfex_thunk_guest_get_stats", None)
+if mode.endswith("-meas") and read_stats is None:
+    raise RuntimeError(f"kwfex_thunk_guest_get_stats missing on fast_meas SO for mode={mode}")
 if read_stats:
     read_stats.argtypes = [ctypes.POINTER(Stats)]
     read_stats.restype = None
