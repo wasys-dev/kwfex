@@ -63,7 +63,7 @@ jobs:
           (cd "$guest/initrd-py" && find . -print0 | LC_ALL=C sort -z \
             | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs-py312.cpio")
 
-          for spec in "W540:18178006533:18175208766:18175923841" "W544:18185674187:18186866131:18186795594" "W545:18187824636:18188672664:18188391911"; do
+          for spec in "W540:18178006533:18175208766:18175923841" "W544:18185674187:18186866131:18186795594" "W546:18197243985:18197055179:18195619489"; do
             IFS=: read -r W ID SNAP_ID CIR_ID <<< "$spec"
             gh api "repos/wasys-dev/kwfex/actions/artifacts/${ID}/zip" > "$RUNNER_TEMP/arts/${W}.zip"
             mkdir -p "$RUNNER_TEMP/arts/${W}"
@@ -121,17 +121,17 @@ jobs:
           PY
           }
 
-          # Same-runner baseline + interleaved mirror order W540..W545..W540
+          # Same-runner baseline + interleaved mirror order W540..W546..W540
           run_one W540 0 16   0 0
-          for rep_spec in "W540:1" "W544:1" "W545:1" "W545:2" "W544:2" "W540:2"; do
+          for rep_spec in "W540:1" "W544:1" "W546:1" "W546:2" "W544:2" "W540:2"; do
             IFS=: read -r W R <<< "$rep_spec"
             run_one "$W" "$R" 1024 3 1
           done
-          for rep_spec in "W540:1" "W544:1" "W545:1" "W545:2" "W544:2" "W540:2"; do
+          for rep_spec in "W540:1" "W544:1" "W546:1" "W546:2" "W544:2" "W540:2"; do
             IFS=: read -r W R <<< "$rep_spec"
             run_one "$W" "$R" 2048 3 1
           done
-          for rep_spec in "W540:1" "W544:1" "W545:1" "W545:2" "W544:2" "W540:2"; do
+          for rep_spec in "W540:1" "W544:1" "W546:1" "W546:2" "W544:2" "W540:2"; do
             IFS=: read -r W R <<< "$rep_spec"
             run_one "$W" "$R" 1024 2 1
           done
