@@ -35,7 +35,9 @@ git -C "$src" archive "$ref" | tar -xf - -C cpu
 cp prefix/lib/libkwemu.a "$dir/libkwfex.a"
 cp "$src/include/kw_emu.h" "$dir/"
 # Z_PREFIX avoids collisions with the kernel's own compression routines.
-clang --target=wasm64-unknown-unknown -ffreestanding -O2 -DZ_SOLO -DZ_PREFIX \
+# Older Clang emits i32 call_indirect indices even in memory64 objects.
+clang-22 --version
+clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -DZ_SOLO -DZ_PREFIX \
   -DKWFEX_THUNK_HAVE_ZLIB -Iz -Is/thunk/service -c \
   "$here/service.c" s/thunk/service/checksum_service{,_v1}.c z/{adler32,crc32,zutil}.c
 zig ar rcs "$dir/libkwfex.a" ./*.o
