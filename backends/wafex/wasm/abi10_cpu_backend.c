@@ -142,6 +142,7 @@ struct abi10_call {
 #define ABI10_DISPATCH_INSTANCES 1u
 #endif
 static struct abi10_cpu_state cpu_states[ABI10_CPU_LIMIT];
+static uint32_t registered_cpu_count;
 _Alignas(64) static struct WafexSnapshotDispatchInstance dispatch_instances[ABI10_DISPATCH_INSTANCES];
 static struct abi10_call *active_call;
 static unsigned char module_bytes[ABI10_MODULE_CAPACITY];
@@ -249,7 +250,6 @@ struct cir_dtlb_entry {
 #define CIR_DTLB_CAP 64u
 #define CIR_DTLB_MASK (CIR_DTLB_CAP - 1u)
 static struct cir_dtlb_entry cir_dtlb[CIR_DTLB_CAP];
-static uint32_t registered_cpu_count;
 static inline void cir_dtlb_clear(void) {
     __builtin_memset(cir_dtlb, 0, sizeof(cir_dtlb));
 }
