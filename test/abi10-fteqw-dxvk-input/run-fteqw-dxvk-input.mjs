@@ -130,13 +130,15 @@ try {
   const setup = await sh(cfg.setup, "root");
   log("booted; setup exit " + setup.exitCode + " " + text(setup.stdout) + text(setup.stderr));
 
-  // Concurrent input-window watcher: triggers Playwright real keyboard action when guest writes /tmp/z3_ready.
+  // Concurrent input-window watcher: triggers window focus (SIGUSR1 as root, zero keys!) then Playwright real keyboard action.
   const inputWatcher = (async () => {
     const w = await sh("for i in $(seq 1 900); do [ -f /tmp/z3_ready ] && { echo READY; exit 0; }; [ -f /tmp/z3_done ] && { echo DONE; exit 0; }; sleep 0.2; done; echo TIMEOUT", "user");
     const state = text(w.stdout).trim();
     log("Z3_INPUT_WATCHER state=" + state + " kbOpen=" + Boolean(vm.evdev?.keyboardOpen));
     if (state === "READY") {
       try {
+        const f = await sh("if [ -s /tmp/evdev-bridge.pid ]; then kill -USR1 $(cat /tmp/evdev-bridge.pid) && sleep 0.3 && grep -E 'FOCUS_' /tmp/evdev-bridge.log | tail -n 12; else echo NO_PID; fi", "root");
+        log("Z3_FOCUS_STEP " + text(f.stdout).trim());
         const res = await fetch("/trigger-input", { method: "POST", body: JSON.stringify({ kbOpen: Boolean(vm.evdev?.keyboardOpen), evdevStats: vm.evdev?.stats ?? null }) });
         log("Z3_TRIGGER_INPUT_RES " + (await res.text()));
       } catch (err) {
@@ -224,9 +226,9 @@ function makeGameCmd(pairNo, mode) {
     "alias ci_w10 \"ci_w5; ci_w5\"",
     "alias ci_w20 \"ci_w10; ci_w10\"",
     "alias ci_w40 \"ci_w20; ci_w20\"",
-    "alias ci_phase_c \"screenshot level_frame_c; save ci_c; condump ci_phase_c.log; status; condump ci_final.log; quit\"",
-    "alias ci_phase_b \"screenshot level_frame_b; save ci_b; condump ci_phase_b.log; ci_w20; ci_w20; ci_phase_c\"",
-    "alias ci_start \"ci_w20; ci_w20; screenshot level_frame_a; save ci_a; condump ci_phase_a.log; ci_w40; ci_w40; ci_w40; ci_phase_b\"",
+    "alias ci_phase_c \"save ci_c; condump ci_phase_c.log; status; condump ci_final.log; ci_w40; quit\"",
+    "alias ci_phase_b \"save ci_b; condump ci_phase_b.log; ci_w40; ci_w40; ci_phase_c\"",
+    "alias ci_start \"ci_w40; ci_w40; ci_w40; ci_w40; bind UPARROW; bind RIGHTARROW; bind CTRL; save ci_a; condump ci_phase_a.log; ci_w40; ci_w40; ci_w40; ci_w40; ci_w40; ci_phase_b\"",
     "map lq_e0m1",
     "ci_start",
   ].join("\\n");
@@ -252,7 +254,7 @@ function makeGameCmd(pairNo, mode) {
     "echo \"GOT_PHASE_A=$got_a\"",
     "kill -0 $fpid 2>/dev/null && echo \"ALIVE_A=1\" || echo \"ALIVE_A=0\"",
     "DISPLAY=:9 xwd -root -silent -out /tmp/fta.xwd",
-    // Signal browser page that live 3D gameplay window is ready for real input (or matched idle hold).
+    // Signal browser page that live 3D gameplay window is ready for focus + real input (or matched idle hold).
     "[ \"$got_a\" -eq 1 ] && touch /tmp/z3_ready",
     // Wait for Phase B (after ~120 frames covering input hold + key release).
     "got_b=0; for i in $(seq 1 900); do if [ -s /tmp/fteqw/fte/ci_phase_b.log ] || [ -s /tmp/fteqw/id1/ci_phase_b.log ]; then got_b=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 0.2; done",
@@ -396,6 +398,7 @@ for i in $(seq 100); do [ -S /tmp/.X11-unix/X9 ] && break; sleep 0.1; done
 ls -la /dev/input/ 2>&1 || true
 : > /tmp/evdev-bridge.log; chmod 644 /tmp/evdev-bridge.log
 setsid /usr/local/bin/evdev_to_xtest /dev/input/event0 /tmp/.X11-unix/X9 /tmp/evdev-bridge.log </dev/null >/tmp/evdev-bridge.err 2>&1 &
+echo $! > /tmp/evdev-bridge.pid
 for i in $(seq 100); do grep -q XTEST_READY /tmp/evdev-bridge.log && break; sleep 0.1; done
 cat /tmp/evdev-bridge.log
 cat /tmp/evdev-bridge.err 2>&1 || true
@@ -659,9 +662,13 @@ for (let p = 1; p <= pairsCount; p++) {
   }
   const inAB = input.poses.deltaAB;
   const inBC = input.poses.deltaBC;
+  const vsIdle = poseDelta(idle.poses.b, input.poses.b);
+  input.deltaVsIdleB = vsIdle;
   const causalPose = Boolean(inAB && (inAB.dist > 5.0 || inAB.dyaw > 2.0));
   const causalAmmo = Boolean(inAB && inAB.dAmmo > 0);
+  const distinctFromIdle = Boolean(vsIdle && (vsIdle.dist > 5.0 || vsIdle.dyaw > 2.0 || vsIdle.dAmmo > 0));
   if (!causalPose && !causalAmmo) failures.push(`p${p}_input:no_causal_pose_or_ammo_change=${JSON.stringify(inAB)}`);
+  if (!distinctFromIdle) failures.push(`p${p}_input:not_distinct_from_idle=${JSON.stringify(vsIdle)}`);
   if (inBC && inBC.dAmmo > 0) failures.push(`p${p}_input:stuck_attack_after_release=${JSON.stringify(inBC)}`);
   if (inBC && (inBC.dist > 15.0 || inBC.dyaw > 5.0)) failures.push(`p${p}_input:stuck_movement_after_release=${JSON.stringify(inBC)}`);
 }

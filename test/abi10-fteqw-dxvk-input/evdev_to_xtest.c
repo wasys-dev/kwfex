@@ -2,11 +2,17 @@
  * Pure-libc bridge from Linux evdev (/dev/input/event0, fed by unkernel kwinput)
  * to X11 XTEST over /tmp/.X11-unix/X9 (used because unkernel test/wine runs Xvfb,
  * which lacks xf86-input-evdev). Zero external library dependencies.
+ *
+ * On SIGUSR1 (sent once before the input/idle window opens), logs QueryTree
+ * child windows + GetInputFocus, warps pointer to the game window center via
+ * XTEST MotionNotify + left click, and ensures input focus is on the viewable
+ * game window (never injecting any keys!).
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,7 +23,9 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_focus_req = 0;
 static void on_sig(int s) { (void)s; g_stop = 1; }
+static void on_usr1(int s) { (void)s; g_focus_req = 1; }
 
 static int write_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -48,10 +56,14 @@ static int read_all(int fd, void *buf, size_t n) {
 }
 
 static uint16_t get_u16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static int16_t get_i16(const uint8_t *p) { return (int16_t)get_u16(p); }
 static uint32_t get_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 static void put_u16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
 
 static uint32_t evdev_to_keysym(uint16_t code) {
     switch (code) {
@@ -85,17 +97,124 @@ static uint32_t evdev_to_keysym(uint16_t code) {
     }
 }
 
+static int x11_read_reply(int xfd, uint8_t rep[32]) {
+    for (;;) {
+        if (read_all(xfd, rep, 32) != 0) return -1;
+        if (rep[0] == 1) return 0;
+        if (rep[0] == 0) return -2; /* X11 error */
+    }
+}
+
 static uint32_t x11_get_focus(int xfd, uint8_t *revert_out) {
     uint8_t req[4] = { 43, 0, 1, 0 }; /* GetInputFocus */
     uint8_t rep[32];
     if (write_all(xfd, req, sizeof(req)) != 0) return 0;
-    for (;;) {
-        if (read_all(xfd, rep, sizeof(rep)) != 0) return 0;
-        if (rep[0] == 1) break;
-        if (rep[0] == 0) return 0;
-    }
+    if (x11_read_reply(xfd, rep) != 0) return 0;
     if (revert_out) *revert_out = rep[1];
     return get_u32(rep + 8);
+}
+
+static int x11_set_focus(int xfd, uint32_t win) {
+    uint8_t req[12];
+    memset(req, 0, sizeof(req));
+    req[0] = 42; /* SetInputFocus */
+    req[1] = 1;  /* RevertToPointerRoot */
+    put_u16(req + 2, 3);
+    put_u32(req + 4, win);
+    return write_all(xfd, req, sizeof(req));
+}
+
+static int xtest_fake_event(int xfd, uint8_t xtest_op, uint8_t type, uint8_t detail, int16_t rx, int16_t ry) {
+    uint8_t req[36];
+    memset(req, 0, sizeof(req));
+    req[0] = xtest_op;
+    req[1] = 2; /* X_XTestFakeInput */
+    put_u16(req + 2, 9);
+    req[4] = type;
+    req[5] = detail;
+    put_u16(req + 24, (uint16_t)rx);
+    put_u16(req + 26, (uint16_t)ry);
+    return write_all(xfd, req, sizeof(req));
+}
+
+static void x11_focus_game_window(int xfd, uint32_t root, uint8_t xtest_op, FILE *logf) {
+    uint8_t frev = 0;
+    uint32_t fbefore = x11_get_focus(xfd, &frev);
+
+    /* QueryTree(root) */
+    uint8_t qt[8];
+    memset(qt, 0, sizeof(qt));
+    qt[0] = 15;
+    put_u16(qt + 2, 2);
+    put_u32(qt + 4, root);
+    if (write_all(xfd, qt, sizeof(qt)) != 0) return;
+    uint8_t qrep[32];
+    if (x11_read_reply(xfd, qrep) != 0) return;
+    uint16_t nchild = get_u16(qrep + 16);
+    size_t extra = (size_t)get_u32(qrep + 4) * 4;
+    uint8_t *cbuf = (uint8_t *)malloc(extra ? extra : 4);
+    if (!cbuf || (extra && read_all(xfd, cbuf, extra) != 0)) { free(cbuf); return; }
+
+    uint32_t best_win = 0;
+    uint32_t best_area = 0;
+    int16_t cx = 512, cy = 384;
+    for (uint16_t i = 0; i < nchild && (size_t)(i + 1) * 4 <= extra; i++) {
+        uint32_t w = get_u32(cbuf + i * 4);
+        /* GetWindowAttributes (3): reply is 44 bytes (32 + 12 extra) */
+        uint8_t wa[8];
+        memset(wa, 0, sizeof(wa));
+        wa[0] = 3;
+        put_u16(wa + 2, 2);
+        put_u32(wa + 4, w);
+        if (write_all(xfd, wa, sizeof(wa)) != 0) continue;
+        uint8_t wrep[32];
+        if (x11_read_reply(xfd, wrep) != 0) continue;
+        size_t wext = (size_t)get_u32(wrep + 4) * 4;
+        if (wext > 0) {
+            uint8_t *dump = (uint8_t *)malloc(wext);
+            if (dump) { (void)read_all(xfd, dump, wext); free(dump); }
+        }
+        uint8_t map_state = wrep[26]; /* 2 = IsViewable */
+        /* GetGeometry (14) */
+        uint8_t gg[8];
+        memset(gg, 0, sizeof(gg));
+        gg[0] = 14;
+        put_u16(gg + 2, 2);
+        put_u32(gg + 4, w);
+        if (write_all(xfd, gg, sizeof(gg)) != 0) continue;
+        uint8_t grep[32];
+        if (x11_read_reply(xfd, grep) != 0) continue;
+        int16_t gx = get_i16(grep + 12);
+        int16_t gy = get_i16(grep + 14);
+        uint16_t gw = get_u16(grep + 16);
+        uint16_t gh = get_u16(grep + 18);
+        fprintf(logf, "FOCUS_CHILD win=0x%x map=%u geom=%dx%d+%d+%d\n", w, (unsigned)map_state, (int)gw, (int)gh, (int)gx, (int)gy);
+        uint32_t area = (uint32_t)gw * (uint32_t)gh;
+        if (map_state == 2 && area > best_area && gw >= 100 && gh >= 100) {
+            best_area = area;
+            best_win = w;
+            cx = (int16_t)(gx + gw / 2);
+            cy = (int16_t)(gy + gh / 2);
+        }
+    }
+    free(cbuf);
+
+    /* Move pointer to game window center and click once to mirror user focusing the game window. */
+    (void)xtest_fake_event(xfd, xtest_op, 6 /* MotionNotify */, 0, cx, cy);
+    (void)xtest_fake_event(xfd, xtest_op, 4 /* ButtonPress */, 1, cx, cy);
+    usleep(50000);
+    (void)xtest_fake_event(xfd, xtest_op, 5 /* ButtonRelease */, 1, cx, cy);
+    usleep(50000);
+    uint32_t fafter_click = x11_get_focus(xfd, &frev);
+    int forced_focus = 0;
+    if (best_win != 0 && (fafter_click == 0 || fafter_click == 1)) {
+        (void)x11_set_focus(xfd, best_win);
+        forced_focus = 1;
+    }
+    uint32_t fafter = x11_get_focus(xfd, &frev);
+    fprintf(logf,
+        "FOCUS_READY nchild=%u best_win=0x%x center=%d,%d before=0x%x after_click=0x%x forced=%d after=0x%x\n",
+        (unsigned)nchild, best_win, (int)cx, (int)cy, fbefore, fafter_click, forced_focus, fafter);
 }
 
 static int x11_connect(const char *sock_path, uint32_t *root_out, uint8_t *xtest_op_out, uint8_t sym_to_kc[65536]) {
@@ -178,17 +297,6 @@ static int x11_connect(const char *sock_path, uint32_t *root_out, uint8_t *xtest
     return fd;
 }
 
-static int xtest_fake_key(int xfd, uint8_t xtest_op, uint8_t keycode, int down) {
-    uint8_t req[36];
-    memset(req, 0, sizeof(req));
-    req[0] = xtest_op;
-    req[1] = 2; /* X_XTestFakeInput */
-    put_u16(req + 2, 9);
-    req[4] = down ? 2 : 3; /* KeyPress : KeyRelease */
-    req[5] = keycode;
-    return write_all(xfd, req, sizeof(req));
-}
-
 int main(int argc, char **argv) {
     const char *evdev_path = argc > 1 ? argv[1] : "/dev/input/event0";
     const char *x11_sock = argc > 2 ? argv[2] : "/tmp/.X11-unix/X9";
@@ -196,6 +304,7 @@ int main(int argc, char **argv) {
 
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
+    signal(SIGUSR1, on_usr1);
 
     FILE *logf = fopen(log_path, "w");
     if (!logf) { perror("fopen log"); return 1; }
@@ -231,9 +340,9 @@ int main(int argc, char **argv) {
     uint8_t rev = 0;
     uint32_t focus = x11_get_focus(xfd, &rev);
     fprintf(logf,
-        "XTEST_READY evdev=%s sock=%s root=0x%x xtest_op=%u focus=0x%x revert=%u "
+        "XTEST_READY pid=%d evdev=%s sock=%s root=0x%x xtest_op=%u focus=0x%x revert=%u "
         "map_up=%u map_right=%u map_lctrl=%u map_w=%u\n",
-        evdev_path, x11_sock, root, (unsigned)xtest_op, focus, (unsigned)rev,
+        (int)getpid(), evdev_path, x11_sock, root, (unsigned)xtest_op, focus, (unsigned)rev,
         (unsigned)sym_to_kc[0xff52], (unsigned)sym_to_kc[0xff53],
         (unsigned)sym_to_kc[0xffe3], (unsigned)sym_to_kc['w']);
 
@@ -241,8 +350,19 @@ int main(int argc, char **argv) {
     memset(held, 0, sizeof(held));
     unsigned long presses = 0, releases = 0, ignored = 0;
     struct input_event ev;
+    struct pollfd pfd = { .fd = efd, .events = POLLIN, .revents = 0 };
 
     while (!g_stop) {
+        if (g_focus_req) {
+            g_focus_req = 0;
+            x11_focus_game_window(xfd, root, xtest_op, logf);
+        }
+        int pr = poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0 || !(pfd.revents & POLLIN)) continue;
         ssize_t r = read(efd, &ev, sizeof(ev));
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -254,7 +374,7 @@ int main(int argc, char **argv) {
         int down = (ev.value != 0);
         uint32_t sym = evdev_to_keysym(ev.code);
         uint8_t kc = (sym && sym < 65536 && sym_to_kc[sym]) ? sym_to_kc[sym] : (uint8_t)(ev.code + 8);
-        if (xtest_fake_key(xfd, xtest_op, kc, down) != 0) {
+        if (xtest_fake_event(xfd, xtest_op, down ? 2 : 3, kc, 0, 0) != 0) {
             fprintf(logf, "BRIDGE_ERROR xtest_write code=%u kc=%u\n", (unsigned)ev.code, (unsigned)kc);
             break;
         }

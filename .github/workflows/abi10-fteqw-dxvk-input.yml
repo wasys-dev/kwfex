@@ -178,7 +178,7 @@ jobs:
           ln -sfn "$PWD/vendor/unkernel/vendor" "$RUNNER_TEMP/overlay-fteqw-inp/vendor"
           ln -sfn "$PWD/vendor/unkernel/node_modules" "$RUNNER_TEMP/overlay-fteqw-inp/node_modules"
           node --experimental-strip-types test/abi10-fteqw-dxvk-input/run-fteqw-dxvk-input.mjs \
-            --pairs 2 --hold-ms 4000 \
+            --pairs 2 --hold-ms 3000 \
             --bundle out/diag-bundle \
             --upstream vendor/unkernel \
             --overlay "$RUNNER_TEMP/overlay-fteqw-inp" \
