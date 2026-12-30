@@ -39,7 +39,8 @@ jobs:
           python3 -m py_compile test/live-glibc/measure.py
           node --check test/live-glibc/boot.mjs
           node --check test/live-glibc/report.mjs
-          node --test test/live-glibc/test-report.mjs
+          node --check test/live-glibc/compare-matrix.mjs
+          node --test test/live-glibc/test-report.mjs test/live-glibc/test-compare-matrix.mjs
 
   image:
     needs: validate
