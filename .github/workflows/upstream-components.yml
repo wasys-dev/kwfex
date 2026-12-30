@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT
+name: Upstream component controls
+on:
+  pull_request:
+    paths:
+      - .github/workflows/upstream-components.yml
+      - upstream-checks/**
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  components:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: guest
+            repo: wasys-dev/kwfex
+            revision: cd115f2eeab1a25b04bac1ba77ed839e51af0f48
+          - part: service
+            repo: wasys-dev/kwfex
+            revision: 77c8e77fd1348a0fb8090b4e1bf84b8e3c11668c
+          - part: distro
+            repo: wasys-dev/wasys
+            revision: a3f3c1c1a19e4abb2cb0fcd83feb91155e4350fa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.revision }}
+          path: component
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: matrix.part == 'distro'
+        with:
+          node-version: '26'
+      - name: Staging and ELF loader controls
+        if: matrix.part == 'distro'
+        working-directory: component
+        run: node --test integration/upstream-distro/upstream-distro.test.mjs
+      - name: Guest shim and real libz fallback without CPU transport
+        if: matrix.part == 'guest'
+        run: |
+          set -euo pipefail
+          src=component/thunk/guest
+          flags=(-std=c11 -Wall -Wextra -Werror -O2 -I"$src")
+          cc "${flags[@]}" "$src/kwfex_zlib_thunk.c" "$src/test_thunk_guest.c" -o guest-test
+          ./guest-test
+          cc "${flags[@]}" -fPIC -shared -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+            "$src/kwfex_zlib_thunk.c" "$src/kwfex_zlib_preload.c" -ldl -o shim.so
+          cc "${flags[@]}" upstream-checks/preload.c -lz -ldl -o probe
+          ./probe >original
+          KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$PWD/shim.so" ./probe off >disabled
+          KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$PWD/shim.so" ./probe on unavailable >unavailable
+          diff -u original disabled
+          diff -u original unavailable
+      - name: Service without and with host zlib
+        if: matrix.part == 'service'
+        working-directory: component/thunk/service
+        run: |
+          make test
+          make test WITH_ZLIB=1 EXPECTED_ZLIB_VERSION="$(pkg-config --modversion zlib)"
