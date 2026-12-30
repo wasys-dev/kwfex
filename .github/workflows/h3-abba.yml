@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: H3 W553 Real-Map Same-Runner ABBA vs W551
+name: H3 W555 Real-Map Same-Runner ABBA vs W553
 on:
   push:
     branches: [codex/h3-w540-w543-abba]
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
-      - name: Run interleaved real-map ABBA (W551 vs W553)
+      - name: Run interleaved real-map ABBA (W553 vs W555)
         env:
           GH_TOKEN: ${{ github.token }}
           UNKERNEL: ${{ github.workspace }}/upstream
@@ -66,8 +66,8 @@ jobs:
               fi
             fi
           }
-          fetch_arm w551 18214618965 18215380309 18214387706 d603ae2187a4808ed80c360d9041e6162abfd33e2a886133cb523fd8134e53e6
-          fetch_arm w553 18221371550 18218818850 18218933495 MANIFEST
+          fetch_arm w553 18221371550 18218818850 18218933495 d603ae2187a4808ed80c360d9041e6162abfd33e2a886133cb523fd8134e53e6
+          fetch_arm w555 18224559227 18223262934 18223771592 MANIFEST
 
           # Build identical python:3.12-alpine initrd matching kwfex hybrid.yml
           guest="$RUNNER_TEMP/guest"
@@ -117,14 +117,14 @@ jobs:
           }
 
           # Warm + 18-run interleaved ABBA (OFF + T=1024/2048 ch=2/3)
-          run_one w551 off_A1 0 16 0
-          run_one w553 off_B1 0 16 0
+          run_one w553 off_A1 0 16 0
+          run_one w555 off_B1 0 16 0
           for cfg in "t1024_ch2:1024:2" "t1024_ch3:1024:3" "t2048_ch2:2048:2" "t2048_ch3:2048:3"; do
             IFS=: read -r cname T ch <<< "$cfg"
-            run_one w551 "${cname}_A1" 1 "$T" "$ch"
-            run_one w553 "${cname}_B1" 1 "$T" "$ch"
-            run_one w553 "${cname}_B2" 1 "$T" "$ch"
-            run_one w551 "${cname}_A2" 1 "$T" "$ch"
+            run_one w553 "${cname}_A1" 1 "$T" "$ch"
+            run_one w555 "${cname}_B1" 1 "$T" "$ch"
+            run_one w555 "${cname}_B2" 1 "$T" "$ch"
+            run_one w553 "${cname}_A2" 1 "$T" "$ch"
           done
 
           python3 - "$RUNNER_TEMP/runs" <<'PY'
@@ -135,14 +135,14 @@ jobs:
               assert j['slots']['active'] == 0 and j['slots']['installed'] == j['slots']['released'], f'unbalanced {tag}'
               return j
           all_ok = 0
-          for arm, lbl in [('w551','off_A1'), ('w553','off_B1')]:
+          for arm, lbl in [('w553','off_A1'), ('w555','off_B1')]:
               j = load(f'{arm}_{lbl}')
               all_ok += 1
               print(f'[ABBA_OFF] {arm}_{lbl} wall={j["wallMs"]} slots_bal=True')
-          off_b = load('w553_off_B1')['wallMs']
+          off_b = load('w555_off_B1')['wallMs']
           for cname in ('t1024_ch2','t1024_ch3','t2048_ch2','t2048_ch3'):
-              a1, a2 = load(f'w551_{cname}_A1'), load(f'w551_{cname}_A2')
-              b1, b2 = load(f'w553_{cname}_B1'), load(f'w553_{cname}_B2')
+              a1, a2 = load(f'w553_{cname}_A1'), load(f'w553_{cname}_A2')
+              b1, b2 = load(f'w555_{cname}_B1'), load(f'w555_{cname}_B2')
               all_ok += 4
               am = (a1['wallMs'] + a2['wallMs']) / 2.0
               bm = (b1['wallMs'] + b2['wallMs']) / 2.0
@@ -150,6 +150,11 @@ jobs:
               sep = (max(b1['wallMs'], b2['wallMs']) < min(a1['wallMs'], a2['wallMs'])) or (min(b1['wallMs'], b2['wallMs']) > max(a1['wallMs'], a2['wallMs']))
               st_a, st_b = a1['preraCir']['stats'], b1['preraCir']['stats']
               cp_a, cp_b = a1['preraCir']['compilerPreRA'], b1['preraCir']['compilerPreRA']
-              print(f'[ABBA] {cname}: W551=[{a1["wallMs"]},{a2["wallMs"]}] mean={am:.1f} -> W553=[{b1["wallMs"]},{b2["wallMs"]}] mean={bm:.1f} delta={d:+.1f}ms ({100*d/am:+.2f}%) sep={sep} vsOFF={off_b/bm:.2f}x | decl={cp_a["exportDeclines"]}->{cp_b["exportDeclines"]} ra={cp_a["raRuns"]}->{cp_b["raRuns"]} low={cp_a["lowerCalls"]}->{cp_b["lowerCalls"]} staged={st_a["draft_staged"]}->{st_b["draft_staged"]} slots_bal=True')
+              cs_a, cs_b = a1['preraCir']['chainStats'], b1['preraCir']['chainStats']
+              ex_a = max(1, cs_a.get('chain_exit_miss',0) + cs_a.get('chain_exit_promoted',0))
+              ex_b = max(1, cs_b.get('chain_exit_miss',0) + cs_b.get('chain_exit_promoted',0))
+              ipt_a = st_a.get('insns_executed',0) / ex_a
+              ipt_b = st_b.get('insns_executed',0) / ex_b
+              print(f'[ABBA] {cname}: W553=[{a1["wallMs"]},{a2["wallMs"]}] mean={am:.1f} -> W555=[{b1["wallMs"]},{b2["wallMs"]}] mean={bm:.1f} delta={d:+.1f}ms ({100*d/am:+.2f}%) sep={sep} vsOFF={off_b/bm:.2f}x | decl={cp_a["exportDeclines"]}->{cp_b["exportDeclines"]} ra={cp_a["raRuns"]}->{cp_b["raRuns"]} low={cp_a["lowerCalls"]}->{cp_b["lowerCalls"]} insns/exit={ipt_a:.1f}->{ipt_b:.1f} staged={st_a["draft_staged"]}->{st_b["draft_staged"]} slots_bal=True')
           print(f'[ABBA_DONE] runs={all_ok}/18 all_slots_bal=True')
           PY
