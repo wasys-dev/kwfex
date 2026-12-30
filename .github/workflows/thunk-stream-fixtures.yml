@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: MIT
+# Isolated path-scoped CI for Z2 streaming inflate/deflate correctness fixtures.
+# Zero CPU code; does NOT touch #45, #55, upstream/, or codex/kwemu-zstream.
+name: thunk-stream-fixtures
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/service/stream-fixtures/**'
+      - '.github/workflows/thunk-stream-fixtures.yml'
+  push:
+    branches:
+      - codex/z2-thunk-stream-fixtures
+    paths:
+      - 'thunk/service/stream-fixtures/**'
+      - '.github/workflows/thunk-stream-fixtures.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  stream-fixtures:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install LLVM 22 (clang >= 21, matching kernel/build.sh)
+        if: matrix.cc == 'clang'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" | grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - name: Fetch pinned madler/zlib 1.3.1 (51b7f2ab)
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/zlib"
+          git -C "$RUNNER_TEMP/zlib" fetch -q --no-tags --depth=1 https://github.com/madler/zlib.git 51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
+          git -C "$RUNNER_TEMP/zlib" checkout -q FETCH_HEAD -- \
+            adler32.c crc32.c deflate.c inffast.c inflate.c inftrees.c trees.c zutil.c \
+            crc32.h deflate.h inffast.h inffixed.h inflate.h inftrees.h trees.h zconf.h zlib.h zutil.h
+      - name: Build and run streaming inflate/deflate fixtures
+        run: |
+          set -euo pipefail
+          ${{ matrix.cc }} --version | head -n 1
+          mkdir -p /tmp/sf out-fixtures
+          for zf in adler32 crc32 deflate inffast inflate inftrees trees zutil; do
+            ${{ matrix.cc }} -O2 -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+              -I"$RUNNER_TEMP/zlib" -c "$RUNNER_TEMP/zlib/${zf}.c" -o "/tmp/sf/z_${zf}.o"
+          done
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+            -I"$RUNNER_TEMP/zlib" \
+            thunk/service/stream-fixtures/test_stream_fixtures.c \
+            /tmp/sf/z_adler32.o /tmp/sf/z_crc32.o /tmp/sf/z_deflate.o \
+            /tmp/sf/z_inffast.o /tmp/sf/z_inflate.o /tmp/sf/z_inftrees.o \
+            /tmp/sf/z_trees.o /tmp/sf/z_zutil.o \
+            -o /tmp/test_stream_fixtures
+          /tmp/test_stream_fixtures --manifest out-fixtures/stream-fixtures-manifest.json
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+            -I"$RUNNER_TEMP/zlib" \
+            thunk/service/stream-fixtures/test_stream_lifecycle_controls.c \
+            /tmp/sf/z_adler32.o /tmp/sf/z_crc32.o /tmp/sf/z_deflate.o \
+            /tmp/sf/z_inffast.o /tmp/sf/z_inflate.o /tmp/sf/z_inftrees.o \
+            /tmp/sf/z_trees.o /tmp/sf/z_zutil.o \
+            -o /tmp/test_stream_lifecycle_controls
+          /tmp/test_stream_lifecycle_controls --manifest out-fixtures/lifecycle-controls-manifest.json
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+            -I"$RUNNER_TEMP/zlib" \
+            thunk/service/stream-fixtures/test_corrupt_member_visibility.c \
+            /tmp/sf/z_adler32.o /tmp/sf/z_crc32.o /tmp/sf/z_deflate.o \
+            /tmp/sf/z_inffast.o /tmp/sf/z_inflate.o /tmp/sf/z_inftrees.o \
+            /tmp/sf/z_trees.o /tmp/sf/z_zutil.o \
+            -o /tmp/test_corrupt_member_visibility
+          /tmp/test_corrupt_member_visibility --manifest out-fixtures/corrupt-visibility-manifest.json
+          (cd out-fixtures && sha256sum stream-fixtures-manifest.json lifecycle-controls-manifest.json corrupt-visibility-manifest.json > SHA256SUMS && cat stream-fixtures-manifest.json lifecycle-controls-manifest.json corrupt-visibility-manifest.json SHA256SUMS)
+      - name: Check Wasm32/Wasm64 freestanding streaming zlib objects (clang-22)
+        if: matrix.cc == 'clang'
+        run: |
+          set -euo pipefail
+          CLANG="/usr/lib/llvm-22/bin/clang"
+          NM="/usr/lib/llvm-22/bin/llvm-nm"
+          "$CLANG" --version | head -n 1
+          for tgt in wasm32-unknown-unknown wasm64-unknown-unknown; do
+            mkdir -p "/tmp/sf_wasm_${tgt}"
+            for zf in adler32 crc32 deflate inffast inflate inftrees trees zutil; do
+              "$CLANG" --target="$tgt" -ffreestanding -O2 \
+                -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+                -I"$RUNNER_TEMP/zlib" \
+                -c "$RUNNER_TEMP/zlib/${zf}.c" -o "/tmp/sf_wasm_${tgt}/z_${zf}.o"
+            done
+            printf '#include <zlib.h>\n_Static_assert(sizeof(z_crc_t) == 4, "Wasm zlib requires 32-bit CRC word");\n' > /tmp/sf_check_crc.c
+            "$CLANG" -std=c11 --target="$tgt" -ffreestanding -O2 \
+              -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+              -I"$RUNNER_TEMP/zlib" -c /tmp/sf_check_crc.c -o "/tmp/sf_wasm_${tgt}/crc_check.o"
+            echo "=== Freestanding undefs (${tgt}) ==="
+            for f in /tmp/sf_wasm_${tgt}/z_*.o; do
+              echo "--- $(basename "$f") ---"
+              "$NM" -u "$f" || true
+            done
+            echo "WASM_STREAM_OBJS_OK_${tgt}=8"
+          done
+      - name: Upload deterministic fixture manifest artifact
+        if: matrix.cc == 'clang'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-fixtures-${{ github.sha }}
+          path: out-fixtures/
+          retention-days: 7
+          if-no-files-found: error
