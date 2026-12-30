@@ -52,7 +52,7 @@ assert.equal(relay.vmExec.setupCall, 'KW.vm.exec("sh", ["-lc", configureDxvk], {
 assert.equal(relay.vmExec.launchCall, 'KW.vm.exec("sh", ["-lc", launchProgram], { timeout: 300000 })');
 assert.equal(relay.relayRequirements.reuseCurrentPageVm, true);
 assert.match(relay.relayRequirements.display, /preserve upstream DISPLAY=:1/);
-assert.match(relay.relayRequirements.input, /same upstream page-to-wland input path/);
+assert.match(relay.relayRequirements.input, /keep the upstream page-to-wland input path/);
 assert.match(relay.relayRequirements.audio, /same kw-wine-env ALSA\/dmix settings/);
 assert.doesNotMatch(relay.relayRequirements.audio, /KW_WINE_SOUND=null/);
 assert.match(relay.vmExec.launchProgram, /kw-wine wow64/);
