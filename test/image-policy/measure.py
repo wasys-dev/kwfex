@@ -5,7 +5,7 @@ import zlib
 
 results = {}
 for fn in (zlib.crc32, zlib.adler32):
-    for size, count in ((64, 2048), (65, 2048), (256, 1024), (1024, 512), (4096, 256), (65536, 16)):
+    for size, count in ((64, 2048), (65, 2048), (256, 1024), (1024, 512), (4096, 256), (8192, 128), (65536, 16)):
         buf = bytes(range(256)) * ((size + 255) // 256)
         buf = buf[:size]
         durations = []
