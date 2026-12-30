@@ -27,7 +27,7 @@ if ! apt-cache show "wine64=$WINE_VERSION" >/dev/null 2>&1; then
 fi
 
 if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential autoconf automake bison flex dpkg-dev pkg-config libasound2-dev binutils python3 \
+    build-essential autoconf automake bison flex dpkg-dev pkg-config libasound2-dev binutils python3 ca-certificates \
     "wine=$WINE_VERSION" "wine64=$WINE_VERSION" \
     > "$out/dependencies.log" 2>&1; then
     printf 'BLOCKER: exact Wine runtime package install failed for wine=%s and wine64=%s\n' \
