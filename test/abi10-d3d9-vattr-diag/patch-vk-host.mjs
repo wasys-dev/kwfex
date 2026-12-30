@@ -99,7 +99,7 @@ if (!code.includes(gpAnchor)) {
 }
 
 const remapEnabled = mode === "remap" ? "true" : "false";
-const gpReplacement = `const gpReplacement = `if (!(c as any)._z2LimitsLogged) {
+const gpReplacement = `if (!(c as any)._z2LimitsLogged) {
 \t\t(c as any)._z2LimitsLogged = true;
 \t\tc.log("Z2_VATTR_ADAPTER_LIMITS " + JSON.stringify({
 \t\t\tadapter: (globalThis as any).__z2VattrAdapterLimits ?? null,

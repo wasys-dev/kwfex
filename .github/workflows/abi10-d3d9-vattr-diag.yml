@@ -59,6 +59,7 @@ jobs:
         timeout-minutes: 3
         run: |
           set -euo pipefail
+          for f in test/abi10-d3d9-vattr-diag/*.mjs; do node --check "$f"; done
           node --test test/abi10-d3d9-vattr-diag/test-remap-vertex-locations.mjs
           echo "Z2_VATTR_REMAP_UNIT_TESTS=PASS"
 
