@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * CI-only cross-check of thunk/guest builtin MIT SW fallback (and len==0
- * non-NULL handling) directly against real system libz.so.1 (zlib 1.3 on
- * Ubuntu 24.04). Verifies non-canonical Adler32 seeds, NULL/empty semantics,
- * split-vs-unsplit equivalence across NMAX/page boundaries, and >1 MiB spans
- * with thunk_ok strictly 0.
+ * CI-only cross-check of ALL FOUR thunk/guest paths directly against real
+ * system libz.so.1 (zlib 1.3 on Ubuntu 24.04):
+ *   1. Enabled fast path (len==0 non-NULL, MUST keep thunk_ok == 0)
+ *   2. Disabled fallback callbacks: both *_z_fn AND plain uInt *_fn (verifying
+ *      len==0 non-NULL actually invokes real crc32_fn/adler32_fn!)
+ *   3. Builtin MIT SW fallback (RTLD_NEXT == NULL) for both enabled=0/1
+ *   4. CRC32 kept strictly distinct from ADLER32 across (NULL vs non-NULL) x
+ *      (len==0 vs len>0) x 10 seeds (incl. non-canonical Adler32 seeds),
+ *      split-vs-unsplit across NMAX/page boundaries, and >1 MiB spans.
  */
 #define _GNU_SOURCE
 #include "kwfex_zlib_thunk.h"
@@ -17,7 +21,24 @@
 
 typedef const char *(*zlib_version_fn_t)(void);
 typedef uLong (*zlib_crc32_fn_t)(uLong, const Bytef *, uInt);
+typedef uLong (*zlib_crc32_z_fn_t)(uLong, const Bytef *, z_size_t);
 typedef uLong (*zlib_adler32_fn_t)(uLong, const Bytef *, uInt);
+typedef uLong (*zlib_adler32_z_fn_t)(uLong, const Bytef *, z_size_t);
+
+static zlib_crc32_fn_t g_real_crc32;
+static zlib_adler32_fn_t g_real_adler32;
+static uint64_t g_uint_crc_calls;
+static uint64_t g_uint_adler_calls;
+
+static uLong counted_crc32_u(uLong crc, const Bytef *buf, uInt len) {
+  g_uint_crc_calls++;
+  return g_real_crc32(crc, buf, len);
+}
+
+static uLong counted_adler32_u(uLong adler, const Bytef *buf, uInt len) {
+  g_uint_adler_calls++;
+  return g_real_adler32(adler, buf, len);
+}
 
 static void check_cond(int cond, const char *expr, int line) {
   if (!cond) {
@@ -36,9 +57,11 @@ int main(void) {
   CHECK(dl != NULL);
 
   zlib_version_fn_t real_ver = (zlib_version_fn_t)dlsym(dl, "zlibVersion");
-  zlib_crc32_fn_t real_crc32 = (zlib_crc32_fn_t)dlsym(dl, "crc32");
-  zlib_adler32_fn_t real_adler32 = (zlib_adler32_fn_t)dlsym(dl, "adler32");
-  CHECK(real_ver && real_crc32 && real_adler32);
+  g_real_crc32 = (zlib_crc32_fn_t)dlsym(dl, "crc32");
+  zlib_crc32_z_fn_t real_crc32_z = (zlib_crc32_z_fn_t)dlsym(dl, "crc32_z");
+  g_real_adler32 = (zlib_adler32_fn_t)dlsym(dl, "adler32");
+  zlib_adler32_z_fn_t real_adler32_z = (zlib_adler32_z_fn_t)dlsym(dl, "adler32_z");
+  CHECK(real_ver && g_real_crc32 && g_real_adler32);
 
   static const uint32_t kSeeds[] = {
       0x00000000u,
@@ -56,6 +79,8 @@ int main(void) {
       0u, 1u, 15u, 16u, 4095u, 4096u, 4097u, 5551u, 5552u, 5553u, 65536u,
       (size_t)KWFEX_THUNK_V1_MAX_LEN + 17u
   };
+  const size_t n_seeds = sizeof(kSeeds) / sizeof(kSeeds[0]);
+  const size_t n_sizes = sizeof(kSizes) / sizeof(kSizes[0]);
   const size_t max_size = (size_t)KWFEX_THUNK_V1_MAX_LEN + 17u;
   Bytef *buf = (Bytef *)malloc(max_size);
   CHECK(buf != NULL);
@@ -67,35 +92,63 @@ int main(void) {
   kwfex_thunk_guest_stats_t st;
   uLong got = 0UL;
 
-  /* Test both enabled=0 (disabled builtin SW) and enabled=1 (unavailable builtin SW). */
-  for (int en = 0; en <= 1; ++en) {
+  /*
+   * mode 0: enabled=0, builtin SW fallback (fallbacks all NULL)
+   * mode 1: enabled=1, builtin SW fallback + enabled len==0 fast path
+   * mode 2: enabled=0, plain uInt *_fn ONLY (must invoke *_fn even when len==0!)
+   * mode 3: enabled=0, *_z_fn ONLY (when resolved)
+   */
+  for (int mode = 0; mode <= 3; ++mode) {
+    if (mode == 3 && (!real_crc32_z || !real_adler32_z)) {
+      continue;
+    }
     kwfex_thunk_guest_reset();
     memset(&cfg, 0, sizeof(cfg));
-    cfg.enabled = en;
+    cfg.enabled = (mode == 1) ? 1 : 0;
+    if (mode == 2) {
+      g_uint_crc_calls = 0u;
+      g_uint_adler_calls = 0u;
+      cfg.fallbacks.crc32_fn = counted_crc32_u;
+      cfg.fallbacks.adler32_fn = counted_adler32_u;
+    } else if (mode == 3) {
+      cfg.fallbacks.crc32_z_fn = real_crc32_z;
+      cfg.fallbacks.adler32_z_fn = real_adler32_z;
+    }
     CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
 
-    for (size_t si = 0; si < sizeof(kSeeds) / sizeof(kSeeds[0]); ++si) {
+    uint64_t expected_uint_calls = 0u;
+    for (size_t si = 0; si < n_seeds; ++si) {
       const uLong seed = (uLong)kSeeds[si];
 
       /* NULL buffer semantics. */
       CHECK(kwfex_thunk_crc32_z_ex(seed, Z_NULL, 0u, &got) ==
-            (en ? KWFEX_THUNK_STATUS_OK : KWFEX_THUNK_STATUS_DISABLED));
-      CHECK(got == real_crc32(seed, Z_NULL, 0u));
+            (cfg.enabled ? KWFEX_THUNK_STATUS_OK : KWFEX_THUNK_STATUS_DISABLED));
+      CHECK(got == g_real_crc32(seed, Z_NULL, 0u));
 
       CHECK(kwfex_thunk_adler32_z_ex(seed, Z_NULL, 0u, &got) ==
-            (en ? KWFEX_THUNK_STATUS_OK : KWFEX_THUNK_STATUS_DISABLED));
-      CHECK(got == real_adler32(seed, Z_NULL, 0u));
+            (cfg.enabled ? KWFEX_THUNK_STATUS_OK : KWFEX_THUNK_STATUS_DISABLED));
+      CHECK(got == g_real_adler32(seed, Z_NULL, 0u));
+      expected_uint_calls++;
 
-      for (size_t li = 0; li < sizeof(kSizes) / sizeof(kSizes[0]); ++li) {
+      for (size_t li = 0; li < n_sizes; ++li) {
         const size_t n = kSizes[li];
-        const uLong exp_crc = real_crc32(seed, buf, (uInt)n);
-        const uLong exp_adler = real_adler32(seed, buf, (uInt)n);
+        const uLong exp_crc = g_real_crc32(seed, buf, (uInt)n);
+        const uLong exp_adler = g_real_adler32(seed, buf, (uInt)n);
 
-        (void)kwfex_thunk_crc32_z_ex(seed, buf, n, &got);
+        int rc_c = kwfex_thunk_crc32_z_ex(seed, buf, n, &got);
         CHECK(got == exp_crc);
+        if (cfg.enabled && n == 0u) CHECK(rc_c == KWFEX_THUNK_STATUS_OK);
 
-        (void)kwfex_thunk_adler32_z_ex(seed, buf, n, &got);
+        int rc_a = kwfex_thunk_adler32_z_ex(seed, buf, n, &got);
         CHECK(got == exp_adler);
+        if (cfg.enabled && n == 0u) CHECK(rc_a == KWFEX_THUNK_STATUS_OK);
+        expected_uint_calls++;
+
+        /* Verify plain uInt callback WAS called for non-NULL len==0! */
+        if (mode == 2 && n == 0u) {
+          CHECK(g_uint_crc_calls == expected_uint_calls);
+          CHECK(g_uint_adler_calls == expected_uint_calls);
+        }
 
         /* Split-vs-unsplit check for nontrivial sizes (mid-split + NMAX edge). */
         if (n >= 16u && n <= 65536u) {
@@ -108,17 +161,26 @@ int main(void) {
           uLong a_split = kwfex_thunk_adler32_z(seed, buf, s1);
           a_split = kwfex_thunk_adler32_z(a_split, buf + s1, s2);
           CHECK(a_split == exp_adler);
+          expected_uint_calls += 2u;
         }
       }
     }
 
     kwfex_thunk_guest_get_stats(&st);
     CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
-    CHECK(st.fallback_builtin_sw > 0u);
+    if (mode == 0 || mode == 1) {
+      CHECK(st.fallback_builtin_sw > 0u);
+    } else if (mode == 2) {
+      CHECK(st.fallback_builtin_sw == 0u);
+      CHECK(g_uint_crc_calls == expected_uint_calls);
+      CHECK(g_uint_adler_calls == expected_uint_calls);
+    } else if (mode == 3) {
+      CHECK(st.fallback_builtin_sw == 0u);
+    }
   }
 
   free(buf);
-  printf("PASS [H3_ZLIB13_ORACLE] zlib=%s empty_divergences=0 noncanon_divergences=0 split_mismatches=0 over_1mib_ok=1 thunk_ok=0\n",
+  printf("PASS [H3_ZLIB13_ORACLE] zlib=%s paths=4 uint_len0_called=1 empty_divergences=0 noncanon_divergences=0 split_mismatches=0 over_1mib_ok=1 thunk_ok=0\n",
          real_ver());
   dlclose(dl);
   return 0;

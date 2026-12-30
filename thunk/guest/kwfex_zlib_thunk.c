@@ -275,6 +275,9 @@ static uLong call_fallback_crc32(
     if (buf == Z_NULL) {
       return fb->crc32_fn(crc, Z_NULL, 0u);
     }
+    if (len == 0u) {
+      return fb->crc32_fn(crc, buf, 0u);
+    }
     const Bytef *p = buf;
     z_size_t rem = len;
     uLong acc = crc;
@@ -301,6 +304,9 @@ static uLong call_fallback_adler32(
   if (fb->adler32_fn) {
     if (buf == Z_NULL) {
       return fb->adler32_fn(adler, Z_NULL, 0u);
+    }
+    if (len == 0u) {
+      return fb->adler32_fn(adler, buf, 0u);
     }
     const Bytef *p = buf;
     z_size_t rem = len;
