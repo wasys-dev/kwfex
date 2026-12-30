@@ -35,3 +35,33 @@ pub fn submit(s: c.St) void {
     g[c.RCX] = (words[2] & 0xffff) | ((used & 1) << 16);
     g[c.RDX] = words[4];
 }
+
+// Page-local output grants expire before CPUID returns. writeHost covers
+// the full range for SMC invalidation, including partial first/last pages.
+export fn kwfex_resolve_output(s: *const c.St, va: u64, len: u32, out: *?[*]u8) c_int {
+    out.* = null;
+    if (c.smp or s.r.is_compat != 0 or len == 0 or len > 4096 - (va & 4095) or va >= (1 << 47)) return 1;
+    _ = c.checkAccessRange(s.*, va, len) catch return 1;
+    const old_addr = s.m.priv.fault_addr;
+    const old_access = s.m.priv.fault_access;
+    const host = s.m.writeHost(va, len) catch {
+        s.m.priv.fault_addr = old_addr;
+        s.m.priv.fault_access = old_access;
+        return 1;
+    };
+    if (host == 0) return 1;
+    out.* = @ptrFromInt(@as(usize, @intCast(host)));
+    return 0;
+}
+
+extern fn kwfex_zstep(ctx: *const c.St, owner: u64, token: u64, cmd: u32, lengths: u64, input: u64, output: u64, reply: *[3]u64) void;
+
+pub fn stream(s: c.St) void {
+    const g = &s.r.gpr;
+    var reply: [3]u64 = @splat(0);
+    kwfex_zstep(&s, s.m.pgd, g[c.RBX], @truncate(g[8]), g[c.RDX], g[c.RSI], g[c.RDI], &reply);
+    g[c.RAX] = 0x5a533031;
+    g[c.RBX] = reply[0];
+    g[c.RCX] = reply[1];
+    g[c.RDX] = reply[2];
+}

@@ -43,7 +43,7 @@ clang-22 --version
 # Wasm's 32-bit unsigned type for the built-in word-at-a-time CRC path.
 clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
   -DKWFEX_THUNK_HAVE_ZLIB -Iz -Is/thunk/service -Ir/thunk/guest-memory -c \
-  "$here/service.c" r/thunk/guest-memory/kwfex_guest_memory_v1.c s/thunk/service/checksum_service{,_v1_borrow}.c z/{adler32,crc32,zutil}.c
+  "$here/service.c" "$here/zstream.c" r/thunk/guest-memory/kwfex_guest_memory_v1.c s/thunk/service/checksum_service{,_v1_borrow}.c z/{adler32,crc32,zutil,deflate,trees,inflate,inftrees,inffast}.c
 zig ar rcs "$dir/libkwfex.a" ./*.o
 zig cc -target x86_64-linux-musl -O2 -static -pthread -DZ_SOLO \
   -Ig/thunk/guest -Ia/thunk/abi -Iz "$here"/{probe,submit}.c \
@@ -51,6 +51,6 @@ zig cc -target x86_64-linux-musl -O2 -static -pthread -DZ_SOLO \
   z/{adler32,crc32,zutil}.c -o "$dir/init"
 cd "$dir"
 printf '%s\n' "unkernel=$ref" profile=up abi=9 thunks=true crc_word_bytes=4 "zlib=$zlib" \
-  "codec=$abi" "guest=$guest" "service=$svc" "reader=$reader" mode=borrow >build.txt
+  "codec=$abi" "guest=$guest" "service=$svc" "reader=$reader" mode=borrow zstream=1 >build.txt
 sha256sum libkwfex.a kw_emu.h build.txt init >SHA256SUMS
 cat build.txt SHA256SUMS
