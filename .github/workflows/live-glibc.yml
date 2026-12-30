@@ -83,8 +83,6 @@ jobs:
         width: [32, 64]
     runs-on: ubuntu-24.04
     timeout-minutes: 42
-    env:
-      KW_PRELOAD_PATH: /opt/kwprobe/${{ env.PRELOAD_SO }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -114,7 +112,9 @@ jobs:
         with:
           name: glibc-python-input-${{ github.sha }}
           path: results
-      - run: |
+      - env:
+          KW_PRELOAD_PATH: /opt/kwprobe/${{ env.PRELOAD_SO }}
+        run: |
           grep -Fx "$(sha256sum results/glibc-python.cpio)" results/pins.txt
           bash test/live-glibc/run.sh ${{ matrix.width }}
       - uses: actions/upload-artifact@v4
