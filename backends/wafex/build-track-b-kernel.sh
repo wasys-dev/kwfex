@@ -277,6 +277,10 @@ common=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -nostdli
   -Wall -Wextra -Werror -Wno-override-module
   -I"$UNKERNEL/include" -I"$WAFEX_CPU" -I"$include_root"
   -I"$here/../../include" -I"$here/wasm")
+if [[ ${KWFEX_H3_FIXED_ENTRIES:-0} == 1 ]]; then
+  [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]
+  common+=(-DKWFEX_H3_FIXED_ENTRIES=1)
+fi
 if [[ ${KWFEX_CIR_TRIAL:-0} == 1 ]]; then
   [[ $WAFEX_PACKAGE == wafex-ci-external ]]
   cir_sidecar_cap=256
@@ -498,6 +502,9 @@ link_flags=(--wrap=kw_set_pgd --wrap=kw_flush_tlb_all --wrap=kw_flush_tlb_range
   --export-if-defined=kwfex_abi10_backend_shutdown --export-if-defined=kwfex_slot_stats
   --export-if-defined=kwfex_slot_active --export-if-defined=kwfex_slot_capacity
   --export-if-defined=kwfex_slot_table_fn)
+if [[ ${KWFEX_H3_FIXED_ENTRIES:-0} == 1 ]]; then
+  link_flags+=(--export=kwfex_abi10_stage_fixed_entry --export=kwfex_abi10_fixed_entry_stats)
+fi
 for name in "${helper_exports[@]}"; do link_flags+=("--export-if-defined=$name"); done
 real_ld="$UNKERNEL/kernel/tools/fake-llvm/ld.lld"
 ld_wrapper="$out/ld-wafex-final-flags"

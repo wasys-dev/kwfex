@@ -29,7 +29,7 @@ cp "$WAFEX_CPU/cir-linux/snapshot-compiler.mjs" "$WAFEX_CPU/snapshot-compiler.mj
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
 # Use the same compiler and ABI. Replace only the freestanding cache
 # implementation, rebuilt with the original snapshot flags.
-cache_rev=8f64c6771febc91c8d0d10ac0a81c4d77dec9426
+cache_rev=d97574f3ddd3e8d8e8e0a21688fa6253c15ba14c
 test "$(git -C paired-cache rev-parse HEAD)" = "$cache_rev"
 cache=paired-cache/Source/Interface/Core/Runtime
 cmp "$cache/ExternalCodeCacheFreestanding.h" "$WAFEX_CPU/ExternalCodeCacheFreestanding.h"
@@ -38,6 +38,10 @@ clang-22 --target=wasm64-unknown-unknown -O2 -mbulk-memory -ffreestanding \
   -DWAFEX_EXT_CACHE_L1_CAPACITY=8192 -DWAFEX_EXT_CACHE_L1_WAYS=2 \
   -DWAFEX_EXT_CACHE_CHAIN_CAP=64 -Wall -Wextra -Werror -I"$WAFEX_CPU" \
   -c "$cache/ExternalCodeCacheFreestanding.c" -o "$WAFEX_CPU/codecache.o"
+if [[ ${KWFEX_H3_FIXED_ENTRIES:-0} == 1 ]]; then
+  cmp "$cache/ExternalCodeCacheAdapter.h" "$WAFEX_CPU/ExternalCodeCacheAdapter.h"
+  cp "$cache/FixedRegionEntryIndex.h" "$WAFEX_CPU/"
+fi
 echo "PAIRED_CACHE_SOURCE $cache_rev"
 sha256sum "$WAFEX_CPU/codecache.o"
 # These parameters are pinned by the referenced build's staging script and
