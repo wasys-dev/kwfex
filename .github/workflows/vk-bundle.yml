@@ -50,7 +50,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends \
             clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config \
             libvulkan-dev libwayland-dev libwayland-bin wayland-protocols glslang-tools spirv-tools binutils \
-            python3-pil
+            python3-pil unzip
           echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -66,14 +66,29 @@ jobs:
         with:
           version: 12.14.0
 
-      - name: Install upstream JavaScript dependencies and Chromium
+      - name: Install upstream JavaScript dependencies and Chromium runtime libraries
         working-directory: vendor/unkernel
         run: |
           set -euo pipefail
           ./setup.sh --check
           pnpm install --frozen-lockfile
-          npx --yes playwright@1.58.2 install --with-deps chromium
+          npx --yes playwright@1.58.2 install-deps chromium
           rustup target add wasm32-unknown-unknown
+
+      - name: Install the pinned Playwright Chromium archive
+        run: |
+          set -euo pipefail
+          browser_root="$HOME/.cache/ms-playwright/chromium-1208"
+          mkdir -p "$browser_root" out/vk-browser-evidence/browser-install
+          curl -fL --retry 3 --retry-delay 2 \
+            https://cdn.playwright.dev/builds/cft/145.0.7632.6/linux64/chrome-linux64.zip \
+            -o out/vk-browser-evidence/browser-install/chrome-linux64.zip
+          sha256sum out/vk-browser-evidence/browser-install/chrome-linux64.zip \
+            > out/vk-browser-evidence/browser-install/chrome-linux64.SHA256SUMS
+          unzip -q out/vk-browser-evidence/browser-install/chrome-linux64.zip -d "$browser_root"
+          test -x "$browser_root/chrome-linux64/chrome"
+          sha256sum "$browser_root/chrome-linux64/chrome" \
+            > out/vk-browser-evidence/browser-install/chrome-binary.SHA256SUMS
 
       - name: Restore the upstream patched wasm linker cache
         id: llvm-cache
