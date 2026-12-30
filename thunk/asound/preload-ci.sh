@@ -221,7 +221,7 @@ cat > "$out/metadata.json" <<EOF
 {
   "source_sha": "${SOURCE_SHA}",
   "base_image": "debian:bookworm-slim",
-  "libc_package": "$(dpkg-query -W -f='${Version}' libc6)",
+  "libc_package": "$(dpkg-query -W libc6 | cut -f2)",
   "preload": "libkwfex_asound_thunk_glibc.so",
   "measurement_preload": "libkwfex_asound_thunk_glibc_meas.so",
   "preload_dt_needed": ["libc.so.6"],
