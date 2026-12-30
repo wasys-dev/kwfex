@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: MIT
+name: Vulkan mapped upload observation
+on:
+  pull_request:
+    paths:
+      - test/vk-observe/**
+      - .github/workflows/vk-observe.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: kernels
+      - name: Check the ABI 10 UP pair
+        run: |
+          cd kernels
+          grep -Fx "unkernel=$(git -C ../vendor/unkernel rev-parse HEAD)" build.txt
+          grep -Fx 'profile=up' build.txt
+          grep -Fx 'abi=10' build.txt
+          sha256sum -c <<'SUMS'
+          c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3  kernel32.wasm
+          53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  kernel64.wasm
+          SUMS
+      - name: Build one x86-64 Linux image from the pinned ICD and transport
+        run: |
+          set -eo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cpio fakeroot
+          source vendor/unkernel/kernel/tools/env.sh
+          source "$root/vk/headers.sh"
+          vk_headers "$RUNNER_TEMP/inc"
+          mkdir -p ram/dev results
+          src="$root/vk/icd"
+          gcc -D_GNU_SOURCE -static -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -I "$RUNNER_TEMP/inc" -I "$src" \
+            test/vk-observe/observe.c "$src/link.c" "$src/spirv.c" "$src/wsi.c" -pthread -ldl -lm -o ram/init
+          sha256sum ram/init | tee results/init.sha256
+          cd ram
+          fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > ../init.cpio
+      - name: Check the placed alias, emitted bytes and clean shutdown twice per width
+        run: |
+          set -euo pipefail
+          for width in 32 64; do
+            for pass in 1 2; do
+              log=results/boot-$width-$pass
+              timeout 180 node vendor/unkernel/js/cli.ts --kernel "$PWD/kernels/kernel$width.wasm" \
+                --cpus 1 --initrd "$PWD/init.cpio" --distro none --timeout 150 \
+                --append 'console=hvc0 rdinit=/init' </dev/null >"$log.out" 2>"$log.err" || {
+                  tail -60 "$log.out" "$log.err"
+                  exit 1
+                }
+              tr -d '\r' < "$log.out" | grep '^OBS' | tee "$log.stats"
+              grep -Fx 'OBS_PASS alias_gib=512 wire_equal=1 cases=8' "$log.stats"
+              grep -E 'kernel exited: (power off|halt) \(code 0\)' "$log.err"
+              echo "OBS_CLOSED width=$width pass=$pass"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vk-observe-${{ github.sha }}
+          path: results
+          retention-days: 7
