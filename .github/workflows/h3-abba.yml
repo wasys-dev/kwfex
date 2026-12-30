@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: H3 W550 Live Profile W548 Exact Buckets
+name: H3 W550 Diag ch3 1.5M Calls
 on:
   push:
     branches: [codex/h3-w540-w543-abba]
@@ -9,9 +9,9 @@ permissions:
   actions: read
 
 jobs:
-  prof:
+  diag:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,193 +25,81 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
-      - name: Dump W548 track-b-run.json AND run live H3_W550_PROF timing wrapper
+      - name: Inspect W550 ch2 and diagnose ch3 1.5M calls
         env:
           GH_TOKEN: ${{ github.token }}
           UNKERNEL: ${{ github.workspace }}/upstream
         run: |
           set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio jq unzip
-          mkdir -p "$RUNNER_TEMP/w548"
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18205761079/zip" > "$RUNNER_TEMP/w548.zip"
-          unzip -q "$RUNNER_TEMP/w548.zip" -d "$RUNNER_TEMP/w548"
-          rm -f "$RUNNER_TEMP/w548.zip"
-          python3 - "$RUNNER_TEMP/w548" <<'PY'
+          mkdir -p "$RUNNER_TEMP/w550"
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18211517359/zip" > "$RUNNER_TEMP/w550.zip"
+          unzip -q "$RUNNER_TEMP/w550.zip" -d "$RUNNER_TEMP/w550"
+          rm -f "$RUNNER_TEMP/w550.zip"
+          python3 - "$RUNNER_TEMP/w550" <<'PY'
           import json, pathlib, sys
           root = pathlib.Path(sys.argv[1])
-          for d in ('py-m3-w32-off', 'py-m3-w32-t1024-ch3', 'py-m3-w32-t2048-ch3', 'py-m3-w32-t4096-ch3'):
+          for d in ('py-m3-w32-off', 'py-m3-w32-t1024-ch2', 'py-m3-w32-t2048-ch2', 'm3-w32-ch3', 'm0-on'):
               p = root / d / 'track-b-run.json'
               if not p.exists(): continue
               j = json.loads(p.read_text())
               pr = j.get('preraCir') or {}
-              cpre = pr.get('compilerPreRA') or {}
+              wf = j.get('wafex') or {}
               st = pr.get('stats') or {}
               cs = pr.get('chainStats') or {}
-              ac = j.get('actualRuntimeConfig') or {}
-              fd = j.get('flushDiag') or {}
-              wf = j.get('wafex') or {}
-              print(f'=== {d} ===')
-              print('WALL:', json.dumps({'wallMs': j.get('wallMs'), 'initMs': j.get('compilerInitMs'), 'blocks': wf.get('blocks'), 'retired': wf.get('retired'), 'calls': wf.get('calls'), 'syscalls': wf.get('syscalls'), 'faults': wf.get('faults')}))
-              print('PRERA:', json.dumps({'attempts': pr.get('attempts'), 'staged': pr.get('staged'), 'needPage': pr.get('needPage'), 'declined': pr.get('declined'), 'stageRej': pr.get('stageRejected'), 'jitFbAfterDec': pr.get('jitFallbackAfterDecline'), 'declineReasons': pr.get('declineReasons'), 'declineDetail': pr.get('declineDetail'), 'cpre': cpre}))
-              print('COUNTS:', json.dumps({'cir_blk': st.get('blocks_executed'), 'cir_ins': st.get('insns_executed'), 'promo_req': st.get('promote_requests'), 'promo': st.get('promoted_entries'), 'fb_jit': st.get('fallback_jit'), 'rebind': (pr.get('rebindStats') or {}).get('successes'), 'chain': cs, 'poll': fd.get('mode0_poll_calls'), 'disp_entries': ac.get('dispatcherEntries'), 'tail_hits': ac.get('directTailHits'), 'tail_res': ac.get('tailResolveCalls'), 'tail_hit': ac.get('tailResolveHits'), 'tail_miss': ac.get('tailResolveMisses'), 'cacheHits': j.get('cacheHits'), 'cacheMisses': wf.get('cacheMisses'), 'cacheCompiles': wf.get('cacheCompiles'), 'physInv': wf.get('physicalInvalidatorCalls')}))
-              print('PHASE_STATS:', json.dumps(j.get('phaseStats')))
+              print(f'=== W550 {d} === wall={j.get("wallMs")} calls={wf.get("calls")} blocks={wf.get("blocks")} retired={wf.get("retired")} draft_staged={st.get("draft_staged")} evict={st.get("evictions")} j2c={cs.get("jit_to_cir_fast_hits")} tail_res={wf.get("tailResolveCalls")} tail_hit={wf.get("tailResolveHits")} tail_miss={wf.get("tailResolveMisses")} rb_hits={(pr.get("rebindStats") or {}).get("successes")}')
           PY
-
-          # Live timing wrapper around W548 (18205761079) compileSnapshot + WebAssembly.compile/instantiate
-          gh api "repos/wasys-dev/wafex/actions/artifacts/18203248585/zip" > "$RUNNER_TEMP/snap.zip"
-          unzip -q -o "$RUNNER_TEMP/snap.zip" -d "$RUNNER_TEMP/w548/wafex-ci-external"
+          gh api "repos/wasys-dev/wafex/actions/artifacts/18210236011/zip" > "$RUNNER_TEMP/snap.zip"
+          unzip -q -o "$RUNNER_TEMP/snap.zip" -d "$RUNNER_TEMP/w550/wafex-ci-external"
           rm -f "$RUNNER_TEMP/snap.zip"
-          gh api "repos/wasys-dev/wafex/actions/artifacts/18203961854/zip" > "$RUNNER_TEMP/cir.zip"
-          mkdir -p "$RUNNER_TEMP/cir"
-          unzip -q "$RUNNER_TEMP/cir.zip" -d "$RUNNER_TEMP/cir"
-          cp -f "$RUNNER_TEMP/cir/cir-compiler.wasm" "$RUNNER_TEMP/w548/wafex-ci-external/compiler.wasm"
-          cp -f "$RUNNER_TEMP/cir/cir-linux/snapshot-compiler.mjs" "$RUNNER_TEMP/w548/wafex-ci-external/snapshot-compiler.mjs"
+          gh api "repos/wasys-dev/wafex/actions/artifacts/18208778946/zip" > "$RUNNER_TEMP/cir.zip"
+          unzip -q -o "$RUNNER_TEMP/cir.zip" -d "$RUNNER_TEMP/cir"
+          cp "$RUNNER_TEMP/cir/cir-compiler.wasm" "$RUNNER_TEMP/w550/wafex-ci-external/compiler.wasm"
+          cp -R "$RUNNER_TEMP/cir/cir-linux" "$RUNNER_TEMP/w550/wafex-ci-external/"
+          cp "$RUNNER_TEMP/cir/cir-linux/snapshot-compiler.mjs" "$RUNNER_TEMP/w550/wafex-ci-external/"
           rm -rf "$RUNNER_TEMP/cir.zip" "$RUNNER_TEMP/cir"
-          unset GH_TOKEN
-
-          guest="$RUNNER_TEMP/ab-guest"
-          mkdir -p "$guest/initrd-py"
-          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
-            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
-            test/wafex/track-b-py-init.c -o "$guest/init-py"
-          py_cid=$(docker create python:3.12-alpine)
-          docker export "$py_cid" | tar -C "$guest/initrd-py" -xf - \
-            --exclude='usr/local/lib/python3.12/test' \
-            --exclude='usr/local/lib/python3.12/ensurepip' \
-            --exclude='usr/local/lib/python3.12/idlelib' \
-            --exclude='usr/local/lib/python3.12/tkinter' \
-            --exclude='usr/local/lib/python3.12/lib2to3' \
-            --exclude='usr/local/lib/python3.12/turtledemo' \
-            --exclude='usr/local/lib/python3.12/pydoc_data' \
-            --exclude='usr/local/lib/python3.12/distutils' \
-            --exclude='usr/local/lib/python3.12/config-*' \
-            --exclude='usr/lib/python3.12/test' \
-            --exclude='usr/local/include' \
-            --exclude='usr/include' \
-            --exclude='usr/share' \
-            --exclude='__pycache__' \
-            --exclude='*.pyc' \
-            --exclude='*.a' \
-            bin lib usr/bin usr/lib usr/local etc
-          docker rm -f "$py_cid" >/dev/null
-          install -m 0755 "$guest/init-py" "$guest/initrd-py/init"
+          # Extract guest initrd
+          guest="$RUNNER_TEMP/guest"
           mkdir -p "$guest/initrd-py/dev" "$guest/initrd-py/proc" "$guest/initrd-py/sys" "$guest/initrd-py/tmp"
-          printf '333328333350000\nCMD_EXIT py_r1 code=0\n333328333350000\nCMD_EXIT py_r2 code=0\n' > "$guest/native-expected-py.txt"
-          (cd "$guest/initrd-py" && find . -print0 | LC_ALL=C sort -z \
-            | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/track-b-initramfs-py312.cpio")
-
-          cat > "$RUNNER_TEMP/prof-hook.mjs" <<'JS'
-          import { performance } from 'node:perf_hooks';
-          const prof = {
-            waCompileN: 0, waCompileMs: 0, waInstN: 0, waInstMs: 0,
-            waModuleN: 0, waModuleMs: 0,
-            exportCalls: {},
-          };
-          const origMod = WebAssembly.Module;
-          WebAssembly.Module = new Proxy(origMod, {
-            construct(target, args, nt) {
-              const t0 = performance.now();
-              const r = Reflect.construct(target, args, nt);
-              prof.waModuleMs += performance.now() - t0;
-              prof.waModuleN++;
-              return r;
-            }
-          });
-          const origInst = WebAssembly.Instance;
-          WebAssembly.Instance = new Proxy(origInst, {
-            construct(target, args, nt) {
-              const t0 = performance.now();
-              const r = Reflect.construct(target, args, nt);
-              prof.waInstMs += performance.now() - t0;
-              prof.waInstN++;
-              return r;
-            }
-          });
-          const origComp = WebAssembly.compile;
-          WebAssembly.compile = async (...args) => {
-            const t0 = performance.now();
-            const r = await origComp(...args);
-            prof.waCompileMs += performance.now() - t0;
-            prof.waCompileN++;
-            return r;
-          };
-          const origInstFn = WebAssembly.instantiate;
-          WebAssembly.instantiate = async (...args) => {
-            const t0 = performance.now();
-            const r = await origInstFn(...args);
-            prof.waCompileMs += performance.now() - t0;
-            prof.waCompileN++;
-            return r;
-          };
-          // Hook the compiler exports inside WebAssembly.Instance!
-          const origGet = Object.getOwnPropertyDescriptor(WebAssembly.Instance.prototype, 'exports').get;
-          Object.defineProperty(WebAssembly.Instance.prototype, 'exports', {
-            get() {
-              const ex = origGet.call(this);
-              if (ex && !ex.__h3Prof && (typeof ex.wafex_snapshot_compile === 'function' || typeof ex.wafex_cir_export === 'function' || typeof ex.kwfex_abi10_step === 'function')) {
-                const wrapped = new Proxy(ex, {
-                  get(t, prop) {
-                    const v = t[prop];
-                    if (typeof prop === 'string' && typeof v === 'function' &&
-                        (prop.includes('compile') || prop.includes('cir_export') || prop.includes('pre_ra') || prop.includes('draft'))) {
-                      return (...a) => {
-                        const t0 = performance.now();
-                        try { return v.apply(t, a); }
-                        finally {
-                          const s = prof.exportCalls[prop] || (prof.exportCalls[prop] = { n: 0, ms: 0 });
-                          s.n++; s.ms += performance.now() - t0;
-                        }
-                      };
-                    }
-                    return v;
-                  }
-                });
-                return wrapped;
-              }
-              return ex;
-            }
-          });
-          // Also hook Date/console at exit
-          process.on('beforeExit', () => {
-            console.error('[H3_W550_PROF] ' + JSON.stringify({
-              tag: process.env.H3_PROF_TAG,
-              waModuleN: prof.waModuleN, waModuleMs: +prof.waModuleMs.toFixed(1),
-              waInstN: prof.waInstN, waInstMs: +prof.waInstMs.toFixed(1),
-              waCompileN: prof.waCompileN, waCompileMs: +prof.waCompileMs.toFixed(1),
-              exportCalls: Object.fromEntries(Object.entries(prof.exportCalls).map(([k, v]) => [k, { n: v.n, ms: +v.ms.toFixed(1) }])),
-            }));
-          });
-          JS
-
-          run_prof() {
-            local tag="$1" T="$2" ch="$3" cir="$4"
-            local out="$RUNNER_TEMP/out/${tag}"
+          cp -a "$RUNNER_TEMP/w550/result" "$RUNNER_TEMP/res" || true
+          sha256sum "$RUNNER_TEMP/w550/result/track-b.link.map"
+          jq -r '.trackBLinkMapSha256 // .linkMapSha256 // keys' "$RUNNER_TEMP/w550/result/manifest.json" 2>/dev/null || true
+          echo "=== CHECKING W550 t2048_ch3 using REAL python:3.12-alpine ==="
+          if command -v docker >/dev/null 2>&1; then
+            cid=$(docker create --platform linux/amd64 python:3.12-alpine true)
+            docker export "$cid" | tar -C "$guest/initrd-py" -xf - \
+              --exclude='usr/local/lib/python3.12/test' --exclude='usr/local/lib/python3.12/ensurepip' \
+              --exclude='usr/local/lib/python3.12/idlelib' --exclude='usr/local/lib/python3.12/tkinter' \
+              --exclude='usr/local/lib/python3.12/lib2to3' --exclude='usr/local/lib/python3.12/turtledemo' \
+              --exclude='usr/local/lib/python3.12/pydoc_data' --exclude='usr/local/lib/python3.12/distutils' \
+              --exclude='usr/local/lib/python3.12/config-*' --exclude='usr/lib/python3.12/test' \
+              --exclude='usr/local/include' --exclude='usr/include' --exclude='usr/share' \
+              --exclude='__pycache__' --exclude='*.pyc' --exclude='*.a' \
+              bin lib usr/bin usr/lib usr/local etc
+            docker rm -f "$cid" >/dev/null
+            printf '#!/bin/sh\nexport PATH=/usr/local/bin:/usr/bin:/bin\necho TRACK_B_PY_INIT_BEGIN\necho TRACK_B_GUEST_OUTPUT_BEGIN\n/usr/local/bin/python3 -c "print(sum(i*i for i in range(100000)))"\necho "CMD_EXIT py_r1 code=$?"\n/usr/local/bin/python3 -c "print(sum(i*i for i in range(100000)))"\necho "CMD_EXIT py_r2 code=$?"\necho TRACK_B_GUEST_OUTPUT_END\necho TRACK_B_PY_PASS\n' > "$guest/initrd-py/init"
+            chmod +x "$guest/initrd-py/init"
+            (cd "$guest/initrd-py" && find . -print0 | LC_ALL=C sort -z | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/py.cpio")
+            printf '333328333350000\nCMD_EXIT py_r1 code=0\n333328333350000\nCMD_EXIT py_r2 code=0\n' > "$guest/exp.txt"
+            out="$RUNNER_TEMP/diag_ch3"
             mkdir -p "$out"
-            local k="$RUNNER_TEMP/w548/result/kernel32.wasm"
-            local wc="$RUNNER_TEMP/w548/wafex-ci-external"
-            cp "$RUNNER_TEMP/w548/result/build-evidence.txt" "$out/"
-            cp "$RUNNER_TEMP/w548/result/track-b.link.map" "$out/"
-            H3_PROF_TAG="$tag" OUT="$out" UNKERNEL="$UNKERNEL" WAFEX_CPU="$wc" \
+            cp "$RUNNER_TEMP/w550/result/track-b.link.map" "$RUNNER_TEMP/w550/result/build-evidence.txt" "$out/"
+            # Run with timeout 35s and print ALL [track-b ...] lines!
+            OUT="$out" UNKERNEL="$UNKERNEL" WAFEX_CPU="$RUNNER_TEMP/w550/wafex-ci-external" \
               SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
-              KERNEL_WASM="$k" KERNEL32_WASM="$k" MEM32_TABLE32=1 \
-              INITRD="$guest/track-b-initramfs-py312.cpio" \
-              EXPECTED_OUT="$guest/native-expected-py.txt" \
+              KERNEL_WASM="$RUNNER_TEMP/w550/result/kernel32.wasm" \
+              KERNEL32_WASM="$RUNNER_TEMP/w550/result/kernel32.wasm" \
+              MEM32_TABLE32=1 INITRD="$guest/py.cpio" EXPECTED_OUT="$guest/exp.txt" \
               REQUIRED_MARKERS="TRACK_B_PY_INIT_BEGIN,TRACK_B_PY_PASS" \
               MEMORY_MIB=512 EXPECTED_SLOT_POOL=65536 WAFEX_MODE0_CACHE=1 \
               WAFEX_DISPATCH_MODE=3 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=1 \
-              WAFEX_PRERA_CIR="$cir" WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND="$cir" \
-              WAFEX_CIR_ANTI_CHURN=0 WAFEX_CIR_CHAIN="$ch" WAFEX_CIR_PREVAL="$cir" \
-              WAFEX_CIR_COLD_SINGLE_BLOCK=3 WAFEX_CIR_PROMOTE_THRESHOLD="$T" \
+              WAFEX_PRERA_CIR=1 WAFEX_CIR_READ_ONLY=0 WAFEX_CIR_STRICT_REBIND=1 \
+              WAFEX_CIR_ANTI_CHURN=0 WAFEX_CIR_CHAIN=3 WAFEX_CIR_PREVAL=1 \
+              WAFEX_CIR_COLD_SINGLE_BLOCK=3 WAFEX_CIR_PROMOTE_THRESHOLD=2048 \
               OUTPUT_BEGIN=$'TRACK_B_GUEST_OUTPUT_BEGIN\n' OUTPUT_END=$'TRACK_B_GUEST_OUTPUT_END\n' \
-              timeout 300 node --import "$RUNNER_TEMP/prof-hook.mjs" test/wafex/verify-track-b-elf.mjs > "$out/stdout.json" 2> "$out/stderr.log"
-            grep 'H3_W550_PROF' "$out/stderr.log" || true
-            python3 - "$out/track-b-run.json" "$tag" <<'PY'
-          import json, sys
-          d = json.load(open(sys.argv[1]))
-          print(f"[H3_W550_WALL] {sys.argv[2]} wallMs={d.get('wallMs')} compCalls={d.get('compilerInvocations')} slots={d.get('slots',{}).get('installed')}")
-          PY
-          }
-
-          run_prof off 16 0 0
-          run_prof t1024_ch3 1024 3 1
-          run_prof t2048_ch3 2048 3 1
+              timeout 35 node test/wafex/verify-track-b-elf.mjs > "$out/stdout.json" 2> "$out/stderr.log" || true
+            grep -E '^\[track-b|CMD_EXIT|TRACK_B' "$out/stderr.log" || cat "$out/stderr.log" | head -n 40
+            if [[ -f "$out/track-b-run.json" ]]; then
+              python3 -c "import json; j=json.load(open('$out/track-b-run.json')); print('CH3_FINISHED:', j['wallMs'], j['wafex'], j['preraCir']['stats'], j['preraCir']['chainStats'])"
+            fi
+          fi
