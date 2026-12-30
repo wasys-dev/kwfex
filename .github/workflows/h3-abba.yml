@@ -83,8 +83,10 @@ jobs:
             --exclude='__pycache__' --exclude='*.pyc' --exclude='*.a' \
             bin lib usr/bin usr/lib usr/local etc
           docker rm -f "$py_cid" >/dev/null
-          printf '#!/bin/sh\nexport PATH=/usr/local/bin:/usr/bin:/bin\necho TRACK_B_PY_INIT_BEGIN\necho TRACK_B_GUEST_OUTPUT_BEGIN\n/usr/local/bin/python3 -c "print(sum(i*i for i in range(100000)))"\necho "CMD_EXIT py_r1 code=$?"\n/usr/local/bin/python3 -c "print(sum(i*i for i in range(100000)))"\necho "CMD_EXIT py_r2 code=$?"\necho TRACK_B_GUEST_OUTPUT_END\necho TRACK_B_PY_PASS\n' > "$guest/initrd-py/init"
-          chmod +x "$guest/initrd-py/init"
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic \
+            -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
+            test/wafex/track-b-py-init.c -o "$guest/init-py"
+          install -m 0755 "$guest/init-py" "$guest/initrd-py/init"
           (cd "$guest/initrd-py" && find . -print0 | LC_ALL=C sort -z | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$guest/py.cpio")
           printf '333328333350000\nCMD_EXIT py_r1 code=0\n333328333350000\nCMD_EXIT py_r2 code=0\n' > "$guest/exp.txt"
 
@@ -94,7 +96,7 @@ jobs:
             local out="$RUNNER_TEMP/runs/${arm}_${label}"
             mkdir -p "$out"
             cp "$dir/result/track-b.link.map" "$dir/result/build-evidence.txt" "$out/"
-            OUT="$out" UNKERNEL="$UNKERNEL" WAFEX_CPU="$dir/wafex-ci-external" \
+            if ! OUT="$out" UNKERNEL="$UNKERNEL" WAFEX_CPU="$dir/wafex-ci-external" \
               SLOT_HOST="$PWD/backends/wafex/wasm/slot_host.mjs" \
               KERNEL_WASM="$dir/result/kernel32.wasm" \
               KERNEL32_WASM="$dir/result/kernel32.wasm" \
@@ -106,7 +108,12 @@ jobs:
               WAFEX_CIR_ANTI_CHURN=0 WAFEX_CIR_CHAIN="$ch" WAFEX_CIR_PREVAL="$cir" \
               WAFEX_CIR_COLD_SINGLE_BLOCK=3 WAFEX_CIR_PROMOTE_THRESHOLD="$T" \
               OUTPUT_BEGIN=$'TRACK_B_GUEST_OUTPUT_BEGIN\n' OUTPUT_END=$'TRACK_B_GUEST_OUTPUT_END\n' \
-              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$out/stdout.json" 2> "$out/stderr.log"
+              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$out/stdout.json" 2> "$out/stderr.log"; then
+              echo "[FAIL] ${arm}_${label}"
+              tail -n 30 "$out/stderr.log" || true
+              [[ -f "$out/track-b-serial.log" ]] && tail -n 20 "$out/track-b-serial.log" || true
+              return 1
+            fi
           }
 
           # Warm + 18-run interleaved ABBA (OFF + T=1024/2048 ch=2/3)
