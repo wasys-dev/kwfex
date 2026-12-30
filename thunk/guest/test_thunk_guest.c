@@ -674,6 +674,56 @@ static void test_per_op_threshold_policy(void) {
   CHECK(st.thunk_ok == 1u && st.bytes_thunked == 16u && st.fallback_below_threshold == 2u);
   CHECK(atomic_load(&g_orig_crc_calls) == 1u && atomic_load(&g_orig_adler_calls) == 1u);
 
+  /* 4. Explicit per-op threshold LOWER than global min_thunk_bytes is NOT vetoed by guest core. */
+  kwfex_thunk_guest_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  memset(&mctx, 0, sizeof(mctx));
+  cfg.enabled = 1;
+  cfg.min_thunk_bytes = 8192u;
+  cfg.min_adler32_bytes = 1024u;
+  cfg.min_adler32_bytes_set = 1u;
+  cfg.fallbacks.crc32_z_fn = ref_crc32;
+  cfg.fallbacks.adler32_z_fn = ref_adler32;
+  ttp.ctx = &mctx;
+  ttp.submit_packet = pkt_mock_submit;
+  atomic_store(&g_orig_crc_calls, 0u);
+  atomic_store(&g_orig_adler_calls, 0u);
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, buf, 1023u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, buf, 2048u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == ref_adler32_raw(1UL, buf, 2048u));
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, 2048u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(val == ref_crc32_raw(0UL, buf, 2048u));
+  kwfex_thunk_guest_get_stats(&st);
+  CHECK(st.thunk_ok == 1u && st.bytes_thunked == 2048u && st.fallback_below_threshold == 2u);
+  CHECK(atomic_load(&g_orig_adler_calls) == 1u && atomic_load(&g_orig_crc_calls) == 1u);
+
+  /* 5. Mirror: CRC32=1024 overrides global=8192 downward; 2048B CRC thunks, 2048B Adler bypasses. */
+  kwfex_thunk_guest_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  memset(&mctx, 0, sizeof(mctx));
+  cfg.enabled = 1;
+  cfg.min_thunk_bytes = 8192u;
+  cfg.min_crc32_bytes = 1024u;
+  cfg.min_crc32_bytes_set = 1u;
+  cfg.fallbacks.crc32_z_fn = ref_crc32;
+  cfg.fallbacks.adler32_z_fn = ref_adler32;
+  ttp.ctx = &mctx;
+  ttp.submit_packet = pkt_mock_submit;
+  atomic_store(&g_orig_crc_calls, 0u);
+  atomic_store(&g_orig_adler_calls, 0u);
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, 1023u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, 2048u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == ref_crc32_raw(0UL, buf, 2048u));
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, buf, 2048u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(val == ref_adler32_raw(1UL, buf, 2048u));
+  kwfex_thunk_guest_get_stats(&st);
+  CHECK(st.thunk_ok == 1u && st.bytes_thunked == 2048u && st.fallback_below_threshold == 2u);
+  CHECK(atomic_load(&g_orig_crc_calls) == 1u && atomic_load(&g_orig_adler_calls) == 1u);
+
   kwfex_thunk_guest_clear_test_transport();
   free(buf);
 }

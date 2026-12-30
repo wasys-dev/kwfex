@@ -243,7 +243,24 @@ jobs:
               grep -Eq "fallback_unavailable=2 " /tmp/s5
               grep -Eq "fallback_builtin_sw=0 " /tmp/s5
 
-              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1) small_call_policy=1 per_op_policy=1"
+              # Lower-than-global per-op override must NOT be vetoed by global min_thunk_bytes
+              PY_2K="import zlib; d = b\"A\" * 2048; _ = zlib.crc32(d); _ = zlib.adler32(d); print(\"PY_2K_OK\")"
+              rm -f /tmp/s6 /tmp/s7
+              KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=8192 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=1024 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s6 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_2K"
+              cat /tmp/s6
+              grep -Eq "thunk_ok=0 " /tmp/s6
+              grep -Eq "fallback_below_threshold=1 " /tmp/s6
+              grep -Eq "fallback_unavailable=1 " /tmp/s6
+              grep -Eq "fallback_builtin_sw=0 " /tmp/s6
+
+              KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=8192 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1024 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s7 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_2K"
+              cat /tmp/s7
+              grep -Eq "thunk_ok=0 " /tmp/s7
+              grep -Eq "fallback_below_threshold=1 " /tmp/s7
+              grep -Eq "fallback_unavailable=1 " /tmp/s7
+              grep -Eq "fallback_builtin_sw=0 " /tmp/s7
+
+              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1) small_call_policy=1 per_op_policy=1 lower_than_global=1"
             '
       - name: Generate SHA256SUMS and metadata.json
         run: |
