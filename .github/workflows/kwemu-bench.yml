@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: MIT
+name: Linux checksum transport comparison
+on:
+  pull_request:
+    paths:
+      - test/kwemu-bench/**
+      - .github/workflows/kwemu-bench.yml
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Successful upstream CPU integration run containing the paired UP kernels
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 48
+    env:
+      SOURCE_RUN: ${{ inputs.run || '52728233094' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          # Only consume the paired artifact after the entire producer succeeded.
+          for attempt in {1..30}; do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
+            jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .head_repository.full_name == $repo and
+              .path == ".github/workflows/upstream.yml"' <<< "$run" > /dev/null
+            if jq -e '.status == "completed"' <<< "$run" >/dev/null; then break; fi
+            echo "Awaiting paired kernel artifact from run $SOURCE_RUN ($attempt/30)"
+            sleep 60
+          done
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .head_repository.full_name == $repo and .conclusion == "success" and
+            .path == ".github/workflows/upstream.yml"' <<< "$run"
+          echo "rev=$(cat upstream.lock)" >> "$GITHUB_OUTPUT"
+          echo "cpu=$(jq -r .head_sha <<< "$run")" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: ${{ steps.source.outputs.rev }}
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN }}
+          pattern: upstream-linux-*
+          merge-multiple: true
+          path: inputs
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.16.0'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Run the same checksum ELF on both CPUs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fakeroot cpio
+          echo "Source run $SOURCE_RUN at ${{ steps.source.outputs.cpu }}" >> "$GITHUB_STEP_SUMMARY"
+          test/kwemu-bench/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-checksums-${{ github.sha }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 7
