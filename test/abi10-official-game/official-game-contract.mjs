@@ -279,7 +279,7 @@ export function validateC3ContractAndRelay(c3Contract, relayPayload) {
   if (!cmds[1].includes(PINNED_GAME.guestExe)) {
     errors.push(`relay_launch_missing_fteqw_exe:${PINNED_GAME.guestExe}`);
   }
-  if (!cmds[1].includes("-updatesrc ''") && !cmds[1].includes('-updatesrc ""')) {
+  if (!cmds[1].includes("'-updatesrc' ''") && !cmds[1].includes("-updatesrc ''") && !cmds[1].includes('-updatesrc ""')) {
     errors.push("relay_launch_missing_offline_updatesrc_suppression");
   }
   return { ok: errors.length === 0, errors };
