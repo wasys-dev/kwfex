@@ -106,3 +106,123 @@ jobs:
           EXPECT_TRANSPORT=absent_disabled KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libkwfex_submit_v1_real.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
           EXPECT_TRANSPORT=stock_cpuid_unavailable KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libkwfex_submit_v1_real.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
           echo "THUNK_GUEST_SUBMIT_V1_LINK_OK cc=${{ matrix.cc }} submit_ref=9f5dc0b3 abi_ref=8de83efa"
+
+  musl-preload-artifact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned submit.c (44ccd78) and C1 ABI (8de83efa) read-only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/musl_ext" "$RUNNER_TEMP/musl_out"
+          gh api "repos/wasys-dev/kwfex/contents/upstream/transport/submit.c?ref=44ccd78" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/submit.c"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.h?ref=8de83efa" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/kwfex_thunk_abi_v1.h"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.c?ref=8de83efa" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/kwfex_thunk_abi_v1.c"
+      - name: Build, verify, and smoke-test x86_64-linux-musl LD_PRELOAD .so inside alpine:3.21.3
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$RUNNER_TEMP/musl_ext:/ext:ro" \
+            -v "$RUNNER_TEMP/musl_out:/out" \
+            alpine:3.21.3 sh -eu -c '
+              apk add --no-cache gcc musl-dev binutils zlib python3 >/dev/null
+              gcc -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
+                -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+                -I/src/thunk/guest -I/ext \
+                /src/thunk/guest/kwfex_zlib_thunk.c \
+                /src/thunk/guest/kwfex_zlib_preload.c \
+                /ext/submit.c \
+                /ext/kwfex_thunk_abi_v1.c \
+                -o /out/libkwfex_zlib_thunk_musl.so
+
+              gcc -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
+                -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+                -I/src/thunk/guest -I/ext \
+                /src/thunk/guest/kwfex_zlib_thunk.c \
+                /src/thunk/guest/kwfex_zlib_preload.c \
+                /src/thunk/guest/kwfex_zlib_preload_probe.c \
+                /ext/submit.c \
+                /ext/kwfex_thunk_abi_v1.c \
+                -o /out/libkwfex_zlib_thunk_musl_probe.so
+
+              for so in /out/libkwfex_zlib_thunk_musl.so /out/libkwfex_zlib_thunk_musl_probe.so; do
+                echo "=== AUDIT $so ==="
+                readelf -h "$so" | grep -Eq "Class:.*ELF64"
+                readelf -h "$so" | grep -Eq "Type:.*DYN"
+                readelf -h "$so" | grep -Eq "Machine:.*X86-64"
+                ! readelf -d "$so" | grep -Eq "libc\.so\.6|GLIBC"
+                ! nm -u "$so" | grep -Eqi "wafex|fex|GLIBC"
+                ! nm -D "$so" | grep -Eq "GLIBC"
+                ! nm -D --defined-only "$so" | grep -Eq "test_transport"
+                nm -D --defined-only "$so" | grep -Eq " T crc32$"
+                nm -D --defined-only "$so" | grep -Eq " T crc32_z$"
+                nm -D --defined-only "$so" | grep -Eq " T adler32$"
+                nm -D --defined-only "$so" | grep -Eq " T adler32_z$"
+                nm -D --defined-only "$so" | grep -Eq " T kwfex_submit_v1$"
+                readelf -d "$so" | grep "(NEEDED)" || true
+              done
+              ! nm -D --defined-only /out/libkwfex_zlib_thunk_musl.so | grep -Eq "kwfex_thunk_probe_dump_stats"
+              nm -D --defined-only /out/libkwfex_zlib_thunk_musl_probe.so | grep -Eq " T kwfex_thunk_probe_dump_stats$"
+
+              PY_TEST="import zlib; assert zlib.crc32(b\"123456789\") == 0xcbf43926; assert zlib.adler32(b\"Wikipedia\") == 0x11e60398; assert zlib.crc32(b\"123456789\", 0) == 0xcbf43926; assert zlib.adler32(b\"Wikipedia\", 1) == 0x11e60398; print(\"PY_ZLIB_OK\")"
+
+              KWFEX_THUNK_ZLIB=0 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl.so python3 -c "$PY_TEST"
+              KWFEX_THUNK_ZLIB=1 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl.so python3 -c "$PY_TEST"
+
+              rm -f /tmp/s0 /tmp/s1
+              KWFEX_THUNK_ZLIB=0 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s0 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_TEST"
+              cat /tmp/s0
+              grep -Eq "thunk_ok=0 " /tmp/s0
+              grep -Eq "fallback_disabled=[1-9]" /tmp/s0
+
+              KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s1 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_TEST"
+              cat /tmp/s1
+              grep -Eq "thunk_ok=0 " /tmp/s1
+              grep -Eq "fallback_unavailable=[1-9]" /tmp/s1
+
+              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1)"
+            '
+      - name: Generate SHA256SUMS and metadata.json
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/musl_out"
+          sha256sum libkwfex_zlib_thunk_musl.so libkwfex_zlib_thunk_musl_probe.so > SHA256SUMS
+          PROD_SHA="$(sha256sum libkwfex_zlib_thunk_musl.so | awk '{print $1}')"
+          PROBE_SHA="$(sha256sum libkwfex_zlib_thunk_musl_probe.so | awk '{print $1}')"
+          cat > metadata.json <<EOF
+          {
+            "repo": "wasys-dev/kwfex",
+            "branch": "codex/h3-thunk-guest",
+            "commit": "${{ github.sha }}",
+            "submit_c_ref": "44ccd78",
+            "c1_abi_ref": "8de83efa",
+            "target": "x86_64-linux-musl",
+            "build_image": "alpine:3.21.3",
+            "production_so": {
+              "file": "libkwfex_zlib_thunk_musl.so",
+              "sha256": "$PROD_SHA",
+              "probe_hooks": false
+            },
+            "probe_so": {
+              "file": "libkwfex_zlib_thunk_musl_probe.so",
+              "sha256": "$PROBE_SHA",
+              "probe_hooks": true,
+              "env_dump": "KWFEX_THUNK_STATS_DUMP=1",
+              "env_file": "KWFEX_THUNK_STATS_FILE=<path>"
+            }
+          }
+          EOF
+          cat SHA256SUMS
+          cat metadata.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thunk-guest-musl-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/musl_out/
+          retention-days: 14
+          if-no-files-found: error
