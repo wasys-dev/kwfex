@@ -67,7 +67,16 @@ jobs:
             /tmp/sf/z_trees.o /tmp/sf/z_zutil.o \
             -o /tmp/test_stream_fixtures
           /tmp/test_stream_fixtures --manifest out-fixtures/stream-fixtures-manifest.json
-          (cd out-fixtures && sha256sum stream-fixtures-manifest.json > SHA256SUMS && cat stream-fixtures-manifest.json SHA256SUMS)
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -DZ_SOLO -DZ_PREFIX -DZ_U4=unsigned -fno-strict-aliasing \
+            -I"$RUNNER_TEMP/zlib" \
+            thunk/service/stream-fixtures/test_stream_lifecycle_controls.c \
+            /tmp/sf/z_adler32.o /tmp/sf/z_crc32.o /tmp/sf/z_deflate.o \
+            /tmp/sf/z_inffast.o /tmp/sf/z_inflate.o /tmp/sf/z_inftrees.o \
+            /tmp/sf/z_trees.o /tmp/sf/z_zutil.o \
+            -o /tmp/test_stream_lifecycle_controls
+          /tmp/test_stream_lifecycle_controls --manifest out-fixtures/lifecycle-controls-manifest.json
+          (cd out-fixtures && sha256sum stream-fixtures-manifest.json lifecycle-controls-manifest.json > SHA256SUMS && cat stream-fixtures-manifest.json lifecycle-controls-manifest.json SHA256SUMS)
       - name: Check Wasm32/Wasm64 freestanding streaming zlib objects (clang-22)
         if: matrix.cc == 'clang'
         run: |

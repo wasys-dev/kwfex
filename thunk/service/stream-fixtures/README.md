@@ -14,5 +14,6 @@ Covers:
 4. Corrupt/truncated/adversarial inputs: bad zlib/gzip headers, body bit flips, bad Adler32/CRC32/ISIZE trailers, mid-stream truncation, trailing bytes after `Z_STREAM_END` (exact unconsumed `avail_in`), preset dictionary (`Z_NEED_DICT`, wrong dict `Z_DATA_ERROR`, right dict), `deflateReset`/`inflateReset`/`inflateReset2`.
 5. Custom counting `zalloc`/`zfree` allocator (`allocs == frees && live_bytes == 0`).
 6. Freestanding `wasm32-unknown-unknown` & `wasm64-unknown-unknown` object compilation check under Clang `22.1.8` (`_Static_assert(sizeof(z_crc_t) == 4)`).
+7. **Host control only (NOT guest acceptance)**: `test_stream_lifecycle_controls.c` covers preset dictionaries (zlib & raw `-15`), `deflateCopy`/`inflateCopy` (divergent suffixes & abort isolation), `inflateReset`/`inflateReset2`/`deflateReset`/`deflateParams` (`1/DEFAULT -> 9/HUFFMAN_ONLY -> 0/RLE`), `deflatePrime`/`inflatePrime`, `deflateSetHeader`/`inflateGetHeader` (`hcrc`/`extra`/`name`/`comment`), and unclean-exit teardown (`allocs == frees && live_bytes == 0`).
 
 Verification runs strictly on GitHub Actions (`.github/workflows/thunk-stream-fixtures.yml`).
