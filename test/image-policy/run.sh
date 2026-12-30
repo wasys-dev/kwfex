@@ -5,8 +5,8 @@ width=$1
 mkdir -p results
 node test/image-policy/stage.mjs
 for pass in 1 2; do
-  order=(mismatch always threshold)
-  if [[ $pass == 2 ]]; then order=(threshold always mismatch); fi
+  order=(mismatch full adler)
+  if [[ $pass == 2 ]]; then order=(adler full mismatch); fi
   for leg in "${order[@]}"; do
     mode=$(jq -er --arg leg "$leg" '.modes[$leg]' results/plan.json)
     log="results/$width-$pass-$mode.log"

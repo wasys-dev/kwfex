@@ -9,10 +9,11 @@ done
 echo "POLICY_MODE=$mode"
 case "$mode" in
   direct) ;;
-  always|threshold)
+  full|adler)
     export KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_ZLIB=1
     export LD_PRELOAD=/opt/kwprobe/libkwfex_zlib_thunk_musl_probe.so
-    if [ "$mode" = threshold ]; then export KWFEX_THUNK_ZLIB_MIN_BYTES=65; fi ;;
+    export KWFEX_THUNK_ZLIB_MIN_BYTES=8192
+    if [ "$mode" = adler ]; then export LD_PRELOAD=/opt/kwprobe/adler.so; fi ;;
   *) exit 3 ;;
 esac
 /usr/bin/python3 -B -u /opt/kwprobe/measure.py

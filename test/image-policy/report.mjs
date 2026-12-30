@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import {crc32} from "node:zlib";
 const width = process.argv[2];
 const plan = JSON.parse(read("results/plan.json"));
-const modes = ["direct", "always", "threshold"];
+const modes = ["direct", "full", "adler"];
 assert.deepEqual(Object.values(plan.modes), modes);
-const calls = {64:2048,65:2048,256:1024,1024:512,4096:256,65536:16};
+const calls = {64:2048,65:2048,256:1024,1024:512,4096:256,8192:128,65536:16};
 const samples = {};
 const marker = (text, name) => {
   const lines = text.split("\n").filter(line => line.startsWith(name));
@@ -40,21 +40,23 @@ for (const mode of modes) for (const pass of [1,2]) {
     assert.equal(ns.length,4);
     assert.ok(ns.every(x=>Number.isSafeInteger(x)&&x>0));
     ((samples[key] ??= {})[mode] ??= []).push(...ns.map(x=>x/n));
-    if (mode==="threshold" && size<65) { bypass += n*5; directBytes += n*size*5; }
+    // Unexported CRC symbols bypass the wrapper entirely, including its stats.
+    if (mode==="adler" && key.startsWith("crc32-")) continue;
+    if (size<8192) { bypass += n*5; directBytes += n*size*5; }
     else { served += n*5; bytes += n*size*5; }
   }
   if (mode==="direct") { assert.ok(!stdout.includes("KWFEX_THUNK_STATS")); continue; }
   const counters = marker(stdout,"KWFEX_THUNK_STATS ");
   console.error({mode,pass,counters});
   const st = Object.fromEntries(counters.split(" ").map(s=>s.split("=")));
-  for (const [field,val] of Object.entries({thunk_ok:served,bytes_thunked:bytes,
+  for (const [field,val] of Object.entries({calls_total:served+bypass,thunk_ok:served,bytes_thunked:bytes,
     fallback_below_threshold:bypass,bytes_fallback:directBytes,fallback_builtin_sw:0,
     fallback_guest_fault:0,fallback_unavailable:0,fallback_disabled:0,
     fallback_bad_response:0,fallback_transport_error:0,fallback_invalid:0,fallback_overflow:0}))
     assert.equal(Number(st[field]),val,field);
 }
 console.log("### CPython memory"+width+" median ns/call");
-console.log("|checksum-bytes|unmatched/direct|always|threshold 65|always / threshold|");
+console.log("|checksum-bytes|unmatched/direct|full 8192|Adler only 8192|full / selective|");
 console.log("|---|---:|---:|---:|---:|");
 for (const [key,row] of Object.entries(samples)) {
   const v=modes.map(mode=>median(row[mode]));

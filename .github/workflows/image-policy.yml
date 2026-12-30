@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: Match Alpine libz and compare short-call policies
+name: Compare whole and selective ELF interposition
 on:
   pull_request:
     paths:
@@ -41,12 +41,19 @@ jobs:
           run-id: '52731070854'
           name: python-input-14848a8689a4faad1c5a4606f3d52c907d4ff70a
           path: frozen
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          github-token: ${{ github.token }}
-          run-id: '52733415773'
-          name: thunk-guest-musl-x86_64-9dcbc26b5029b1bedc86eb7e4d7ca6c0d2e85ccf
-          path: preload
+          ref: d413e9a126c680d360df6c780f8bbe216cd00b4a
+          path: vendor/guest
+          persist-credentials: false
+          sparse-checkout: thunk/guest
+      - uses: actions/checkout@v4
+        with:
+          ref: dbc6c9f67f94a13717d0fd072f813eb58d86072d
+          path: vendor/abi
+          persist-credentials: false
+          sparse-checkout: thunk/abi
+      - run: bash test/image-policy/build.sh
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
