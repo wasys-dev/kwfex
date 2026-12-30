@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MIT
+name: Thunk libpng checks
+on:
+  pull_request:
+    paths:
+      - thunk/libpng/**
+      - .github/workflows/thunk-libpng.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thunk-libpng-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  thunk-libpng:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install libpng-dev (for CI fixtures, reference service, and preload test only)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpng-dev zlib1g-dev >/dev/null
+      - name: Build and run libpng thunk fixture parity, negative controls, MT stress, and host-control benchmark
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/libpng_out"
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+            -DKWFEX_LIBPNG_ENABLE_TEST_HOOKS \
+            -DKWFEX_LIBPNG_HOST_SERVICE \
+            thunk/libpng/kwfex_libpng_thunk.c thunk/libpng/test_libpng_thunk.c \
+            -lpng -lz -lm \
+            -o "$RUNNER_TEMP/test_libpng_thunk"
+          "$RUNNER_TEMP/test_libpng_thunk" "$RUNNER_TEMP/libpng_out/libpng-fixture-manifest.json"
+          head -n 30 "$RUNNER_TEMP/libpng_out/libpng-fixture-manifest.json"
+      - name: Build production libkwfex_libpng_thunk.so (zero libpng/wafex/fex DT_NEEDED) and test real LD_PRELOAD
+        run: |
+          set -euo pipefail
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
+            -DKWFEX_LIBPNG_EXPORT_SYMBOLS \
+            thunk/libpng/kwfex_libpng_thunk.c thunk/libpng/kwfex_libpng_preload.c -ldl \
+            -o "$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so"
+          ! readelf -d "$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" | grep -Eqi 'libpng'
+          ! nm -u "$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" | grep -Eqi 'wafex|fex'
+          ! nm -D --defined-only "$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" | grep -Eq 'test_transport|kwfex_libpng_submit_v1|host_service'
+          nm -u "$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" | grep -Eq ' w kwfex_libpng_submit_v1$'
+          nm -D --defined-only "$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" | grep -Eq ' T png_image_begin_read_from_memory$'
+          nm -D --defined-only "$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" | grep -Eq ' T png_image_finish_read$'
+          nm -D --defined-only "$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" | grep -Eq ' T png_image_free$'
+
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 \
+            thunk/libpng/test_libpng_preload.c -lpng -lz -ldl \
+            -o "$RUNNER_TEMP/test_libpng_preload"
+          KWFEX_LIBPNG_THUNK_ENABLE=0 LD_PRELOAD="$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" "$RUNNER_TEMP/test_libpng_preload"
+          KWFEX_LIBPNG_THUNK_ENABLE=1 LD_PRELOAD="$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" "$RUNNER_TEMP/test_libpng_preload"
+          (cd "$RUNNER_TEMP/libpng_out" && sha256sum libkwfex_libpng_thunk.so libpng-fixture-manifest.json > SHA256SUMS && cat SHA256SUMS)
+          echo "THUNK_LIBPNG_OK cc=${{ matrix.cc }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thunk-libpng-${{ matrix.cc }}-${{ github.sha }}
+          path: ${{ runner.temp }}/libpng_out/
+          retention-days: 14
+          if-no-files-found: error
