@@ -1,4 +1,4 @@
-name: Z2 W619 3-Way ABCCBA 210 vs 214 vs 216
+name: Z2 W620 Paired ABBA 210 vs 219
 
 on:
   push:
@@ -28,33 +28,30 @@ jobs:
           node-version: '25.9.0'
       - name: Install musl-tools and cpio
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio
-      - name: Run 3-way ABCCBA python 3.12 alpine dmode 3 (210 vs 214 vs 216, w64 and w32)
+      - name: Run paired ABBA python 3.12 alpine dmode 3 (210 vs 219, w64 and w32)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          BASE="$RUNNER_TEMP/z2-abc216"
-          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/w210" "$BASE/w214" "$BASE/w216"
+          BASE="$RUNNER_TEMP/z2-ab219"
+          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/w210" "$BASE/w219"
           gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$BASE/k17.zip"
           unzip -q "$BASE/k17.zip" -d "$BASE/k17"
           gh api repos/wasys-dev/wafex/actions/artifacts/18206155412/zip > "$BASE/w210.zip"
           unzip -q "$BASE/w210.zip" -d "$BASE/w210"
-          gh api repos/wasys-dev/wafex/actions/artifacts/18207936139/zip > "$BASE/w214.zip"
-          unzip -q "$BASE/w214.zip" -d "$BASE/w214"
-          gh api repos/wasys-dev/wafex/actions/artifacts/18209968409/zip > "$BASE/w216.zip"
-          unzip -q "$BASE/w216.zip" -d "$BASE/w216"
+          gh api repos/wasys-dev/wafex/actions/artifacts/18211382645/zip > "$BASE/w219.zip"
+          unzip -q "$BASE/w219.zip" -d "$BASE/w219"
           gh api "repos/wasys-dev/kwfex/contents/backends/wafex/wasm/slot_host.mjs?ref=916a8a336b9f701ea95e6c74a26ab8ec9d9f8a82" --jq '.content' | base64 -d > "$BASE/slot_host_w617.mjs"
           gh api "repos/wasys-dev/kwfex/contents/backends/wafex/wasm/slot_host.mjs?ref=009c888ebd1d1c16adca9f053f169e3453453217" --jq '.content' | base64 -d > "$BASE/slot_host_w618.mjs"
-          gh api "repos/wasys-dev/kwfex/contents/backends/wafex/wasm/slot_host.mjs?ref=0430d5fb92f7b98fc10664f1acc1fb1a43b503b9" --jq '.content' | base64 -d > "$BASE/slot_host_w619.mjs"
-          for d in w210 w214 w216; do
+          for d in w210 w219; do
             if [[ ! -f "$BASE/$d/snapshot-compiler.mjs" && -f "$BASE/$d/cir-linux/snapshot-compiler.mjs" ]]; then
               cp "$BASE/$d/cir-linux/"snapshot-*.mjs "$BASE/$d/"
             fi
           done
           echo "=== ARTIFACT SHA256S ==="
-          sha256sum "$BASE/w210/compiler.wasm" "$BASE/w214/compiler.wasm" "$BASE/w216/compiler.wasm" "$BASE/slot_host_w617.mjs" "$BASE/slot_host_w618.mjs" "$BASE/slot_host_w619.mjs"
-          find "$BASE/w210" "$BASE/w214" "$BASE/w216" -name 'fastmem-helpers-wasm.mjs' -exec sha256sum {} +
-          find "$BASE/w210" "$BASE/w214" "$BASE/w216" -name 'snapshot-block.mjs' -exec sha256sum {} +
+          sha256sum "$BASE/w210/compiler.wasm" "$BASE/w219/compiler.wasm" "$BASE/slot_host_w617.mjs" "$BASE/slot_host_w618.mjs"
+          find "$BASE/w210" "$BASE/w219" -name 'fastmem-helpers-wasm.mjs' -exec sha256sum {} +
+          find "$BASE/w210" "$BASE/w219" -name 'snapshot-block.mjs' -exec sha256sum {} +
           find "$BASE/k17" -name 'kernel*.wasm' -exec sha256sum {} +
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-py-init.c -o "$BASE/guest/init-py"
           py_cid=$(docker create python:3.12-alpine)
@@ -122,17 +119,13 @@ jobs:
               }
             python3 "$BASE/summarize.py" "$od/z2-census.json"
           }
-          echo "=== PAIRED ABCCBA W64 ==="
+          echo "=== PAIRED ABBA W64 ==="
           run_one "w64_A1_210" "$BASE/w210" "$K64" 0 "$BASE/slot_host_w617.mjs"
-          run_one "w64_B1_214" "$BASE/w214" "$K64" 0 "$BASE/slot_host_w618.mjs"
-          run_one "w64_C1_216" "$BASE/w216" "$K64" 0 "$BASE/slot_host_w619.mjs"
-          run_one "w64_C2_216" "$BASE/w216" "$K64" 0 "$BASE/slot_host_w619.mjs"
-          run_one "w64_B2_214" "$BASE/w214" "$K64" 0 "$BASE/slot_host_w618.mjs"
+          run_one "w64_B1_219" "$BASE/w219" "$K64" 0 "$BASE/slot_host_w618.mjs"
+          run_one "w64_B2_219" "$BASE/w219" "$K64" 0 "$BASE/slot_host_w618.mjs"
           run_one "w64_A2_210" "$BASE/w210" "$K64" 0 "$BASE/slot_host_w617.mjs"
-          echo "=== PAIRED ABCCBA W32 ==="
+          echo "=== PAIRED ABBA W32 ==="
           run_one "w32_A1_210" "$BASE/w210" "$K32" 1 "$BASE/slot_host_w617.mjs"
-          run_one "w32_B1_214" "$BASE/w214" "$K32" 1 "$BASE/slot_host_w618.mjs"
-          run_one "w32_C1_216" "$BASE/w216" "$K32" 1 "$BASE/slot_host_w619.mjs"
-          run_one "w32_C2_216" "$BASE/w216" "$K32" 1 "$BASE/slot_host_w619.mjs"
-          run_one "w32_B2_214" "$BASE/w214" "$K32" 1 "$BASE/slot_host_w618.mjs"
+          run_one "w32_B1_219" "$BASE/w219" "$K32" 1 "$BASE/slot_host_w618.mjs"
+          run_one "w32_B2_219" "$BASE/w219" "$K32" 1 "$BASE/slot_host_w618.mjs"
           run_one "w32_A2_210" "$BASE/w210" "$K32" 1 "$BASE/slot_host_w617.mjs"
