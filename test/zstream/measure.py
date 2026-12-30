@@ -63,11 +63,17 @@ def verify():
             blob = first + c.compress(buf[n//2:]) + c.flush()
             assert unpack(blob, bits) == buf
             dec = zlib.decompressobj(bits)
-            part = dec.decompress(blob+b"tail", 3071)
+            part = dec.decompress(blob, 3071)
             while dec.unconsumed_tail and not dec.eof:
                 part += dec.decompress(dec.unconsumed_tail, 3071)
             part += dec.flush()
-            assert part == buf and dec.eof and dec.unused_data == b"tail"
+            assert part == buf and dec.eof and not dec.unused_data, (bits,n,len(part))
+            # Observe unused_data at EOF, before a flush can feed a retained
+            # unconsumed_tail to the Python object a second time.
+            trailer = zlib.decompressobj(bits)
+            assert trailer.decompress(blob+b"tail") == buf
+            assert trailer.eof and trailer.unused_data == b"tail", (bits,n,trailer.unused_data)
+            assert trailer.flush() == b""
     # The last trailer byte is wrong. Reject instead of replaying on guest.
     broken = pack(b"check trailer"*4096, 15)
     try:

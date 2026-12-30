@@ -168,7 +168,7 @@ static int dispatch(z_streamp z,int def,int end,int flush) {
         z->state=NULL;
         s->token=0; s->stream=NULL;
         atomic_store(&s->busy,0);
-        counts[CLOSED]++;
+        if (rc==Z_OK || (def && rc==Z_DATA_ERROR)) counts[CLOSED]++;
     } else rc=step(z,def,flush,s);
     errno=saved;
     return rc;
