@@ -98,7 +98,7 @@ for arch in wasm32 wasm64; do
 
   LD_EXTRA=()
   if [ "$arch" = "wasm64" ]; then
-    LD_EXTRA+=(--memory64)
+    LD_EXTRA+=(-mwasm64)
   fi
 
   OUT_WASM="${OUT_DIR}/kwfex_libpng_service_${arch}.wasm"
