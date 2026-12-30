@@ -194,7 +194,7 @@ async function runTarget(label, wasmPath, is64) {
         dec.out, outBytes,
       );
       if (conv.st !== ST_OK || sha256(conv.out) !== fx.conv_bgra8_premul_sha256) {
-        throw new Error(`${label}: OP_CONVERT mismatch ${fx.file} st=${conv.st}`);
+        throw new Error(`${label}: OP_CONVERT mismatch ${fx.file} st=${conv.st} got=${sha256(conv.out)} exp=${fx.conv_bgra8_premul_sha256}`);
       }
     }
   }

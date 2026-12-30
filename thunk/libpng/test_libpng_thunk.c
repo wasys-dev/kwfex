@@ -569,7 +569,8 @@ int main(int argc, char **argv) {
         }
       }
 
-      /* 2. Hot RGBA8 -> BGRA8+premul conversion parity. */
+      /* 2. Hot RGBA8 -> BGRA8+premul conversion parity (decode fresh RGBA8 first). */
+      native_decode(png.data, png.size, native_buf, stride, KWFEX_LIBPNG_V1_FMT_RGBA8, 0);
       uint32_t wr_ref = 0u;
       kwfex_libpng_v1_response_t cresp;
       CHECK(kwfex_libpng_v1_convert_pixels_ref(
