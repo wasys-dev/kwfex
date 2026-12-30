@@ -38,25 +38,38 @@ extern "C" {
 #define KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT 12u
 #define KWFEX_THUNK_SVC_V1_STATUS_INVALID_STATUS 13u
 
-// Full-span guest read callback supplied by the embedding layer (e.g. C2).
+// Guest read callback supplied by the embedding layer (e.g. C2).
 // Must return 0 iff ALL `len` bytes from [guest_addr, guest_addr + len) were
-// copied into `dst`. Nonzero indicates a fault; no partial span is checksummed.
-// Never serialized into wire packets.
+// copied into `dst`. Nonzero indicates a fault; partial checksums are discarded.
+// Never serialized into wire packets and never retained across calls.
 typedef int (*kwfex_thunk_guest_read_fn)(void *ctx,
                                          uint64_t guest_addr,
                                          uint32_t len,
                                          uint8_t *dst);
 
-// Handles a single v1 byte-packet request synchronously and writes the exact
-// 20-byte LE response into `resp_pkt`.
+// Handles a single v1 byte-packet request synchronously using page-local
+// incremental chunks (up to min(chunk_cap, 4096) bytes, aligned to 4 KiB
+// guest page boundaries) — ZERO 1 MiB stack or shared scratch buffer required!
 //
-// - Strictly CPU-independent; zero host pointers or callback IDs in packets.
-// - Never allocates heap memory; uses caller-supplied `scratch[scratch_cap]`.
-// - Sets `*used_thunk = 1` (if non-NULL) strictly when wire status is OK and
-//   pinned zlib executed the call; 0 on every non-OK path.
-// - Always emits `result_checksum == 0` when wire status != OK.
-// - Returns the emitted wire status (or INVALID_ARGUMENT if resp_pkt == NULL
-//   or resp_cap < 20).
+// - Strictly CPU-independent and freestanding-C compatible.
+// - Zero host pointers or callback IDs in wire packets.
+// - On the first reader() fault, discards the running checksum immediately and
+//   emits GUEST_FAULT (7) with result_checksum == 0 and *used_thunk == 0.
+// - Sets *used_thunk = 1 strictly when wire status is OK and pinned zlib ran.
+// - Always emits result_checksum == 0 when wire status != OK.
+uint16_t kwfex_thunk_checksum_handle_v1_paged(
+    const struct kwfex_thunk_checksum_config *cfg,
+    const uint8_t *req_pkt,
+    uint32_t req_len,
+    uint8_t *resp_pkt,
+    uint32_t resp_cap,
+    kwfex_thunk_guest_read_fn reader,
+    void *reader_ctx,
+    uint8_t *chunk_buf,
+    uint32_t chunk_cap,
+    uint32_t *used_thunk);
+
+// Full-span single-read variant over caller-supplied scratch[scratch_cap].
 uint16_t kwfex_thunk_checksum_handle_v1(
     const struct kwfex_thunk_checksum_config *cfg,
     const uint8_t *req_pkt,

@@ -5,10 +5,12 @@
 CC ?= cc
 WITH_ZLIB ?= 0
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic
+FREESTANDING_CFLAGS ?= -std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -Werror -Wpedantic
 CPPFLAGS :=
 LDFLAGS :=
 TARGET := test_checksum_service
-SRCS := checksum_service.c checksum_service_v1.c test_checksum_service.c
+SVC_SRCS := checksum_service.c checksum_service_v1.c
+SRCS := $(SVC_SRCS) test_checksum_service.c
 HDRS := checksum_service.h checksum_service_v1.h
 
 ifeq ($(WITH_ZLIB),1)
@@ -20,15 +22,21 @@ ifeq ($(WITH_ZLIB),1)
   TARGET := test_checksum_service_zlib
 endif
 
-.PHONY: all test clean
+.PHONY: all test freestanding clean
 
 all: $(TARGET)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
+# Verifies zero libc / OS / host-import dependencies (also works with
+# CC=clang CFLAGS="" FREESTANDING_CFLAGS="--target=wasm32-unknown-unknown ...").
+freestanding: $(SVC_SRCS) $(HDRS)
+	$(CC) $(FREESTANDING_CFLAGS) $(CPPFLAGS) -c checksum_service.c -o checksum_service.freestanding.o
+	$(CC) $(FREESTANDING_CFLAGS) $(CPPFLAGS) -c checksum_service_v1.c -o checksum_service_v1.freestanding.o
+
 test: $(TARGET)
 	./$(TARGET)
 
 clean:
-	rm -f test_checksum_service test_checksum_service_zlib
+	rm -f test_checksum_service test_checksum_service_zlib *.freestanding.o

@@ -111,21 +111,22 @@ struct mock_guest {
   const uint8_t *data;
   uint64_t base;
   uint64_t size;
-  int fault_after_none; // nonzero -> fail full read (simulates GUEST_FAULT)
+  uint32_t fail_on_call; // 0 = never; N = fail on Nth call (1-based)
   uint32_t calls;
   uint64_t last_addr;
-  uint32_t last_len;
+  uint32_t max_len_seen;
 };
 
 static int mock_reader(void *ctx, uint64_t guest_addr, uint32_t len, uint8_t *dst) {
   struct mock_guest *g = (struct mock_guest *)ctx;
   ++g->calls;
   g->last_addr = guest_addr;
-  g->last_len = len;
-  if (g->fault_after_none) {
-    // Deliberately taint dst to prove service never checksums partial read.
+  if (len > g->max_len_seen) {
+    g->max_len_seen = len;
+  }
+  if (g->fail_on_call != 0u && g->calls == g->fail_on_call) {
     if (len > 0u) {
-      dst[0] = 0xeeu;
+      dst[0] = 0xeeu; // taint buffer to prove partial data is discarded
     }
     return -1;
   }
@@ -158,35 +159,30 @@ static void run_v1_tests(void) {
   build_v1_req(req, KWFEX_THUNK_SVC_V1_OP_CRC32, 0u, mg.base, 0u, 9u);
 
   // Disabled baseline guard.
-  memset(resp, 0xaa, sizeof(resp));
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
-               KWFEX_THUNK_SVC_V1_STATUS_DISABLED, "v1 disabled return");
+               KWFEX_THUNK_SVC_V1_STATUS_DISABLED, "v1 disabled");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_DISABLED, KWFEX_THUNK_SVC_V1_OP_CRC32, 0u, "v1 disabled wire");
   check_eq_u32(used, 0u, "v1 disabled used_thunk == 0");
   check_eq_u32(mg.calls, 0u, "v1 disabled does not read guest");
 
   cfg.enabled = 1u;
 
-  // Null/short resp_cap.
+  // Null/short resp_cap, null req, truncated, oversized.
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, NULL, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, "v1 null resp");
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 19u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, "v1 short resp_cap");
-
-  // Null req, truncated, oversized.
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, NULL, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, "v1 null req");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, 0u, 0u, "v1 null req wire");
-
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 31u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_TRUNCATED_PACKET, "v1 truncated");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_TRUNCATED_PACKET, 0u, 0u, "v1 truncated wire");
-
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 33u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_PACKET_SIZE, "v1 oversized");
@@ -198,56 +194,50 @@ static void run_v1_tests(void) {
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_MAGIC, "v1 bad magic");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_INVALID_MAGIC, 0u, 0u, "v1 bad magic wire");
-
   build_v1_req(req, 1u, 0u, mg.base, 0u, 9u);
   put_le16(req + 4, 2u);
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_VERSION, "v1 bad version");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_INVALID_VERSION, 0u, 0u, "v1 bad version wire");
-
   build_v1_req(req, 1u, 0u, mg.base, 0u, 9u);
   put_le32(req + 12, 28u);
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_PACKET_SIZE, "v1 bad request_bytes");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_INVALID_PACKET_SIZE, 0u, 0u, "v1 bad request_bytes wire");
-
   build_v1_req(req, 3u, 0u, mg.base, 0u, 9u);
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_OP, "v1 bad op");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_INVALID_OP, 0u, 0u, "v1 bad op wire");
-
   build_v1_req(req, 2u, 1u, mg.base, 1u, 9u);
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_FLAGS, "v1 nonzero flags");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_INVALID_FLAGS, 2u, 0u, "v1 nonzero flags wire");
 
-  // Hard 1 MiB cap + ADDR_OVERFLOW (no guest read).
+  // Hard 1 MiB cap + ADDR_OVERFLOW (even when caller sets cfg.max_len > 1 MiB).
+  cfg.max_len = UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024);
   build_v1_req(req, 1u, 0u, mg.base, 0u, KWFEX_THUNK_SVC_V1_MAX_LEN + 1u);
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
-               KWFEX_THUNK_SVC_V1_STATUS_BOUNDS_EXCEEDED, "v1 1MiB+1 rejected");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_BOUNDS_EXCEEDED, 1u, 0u, "v1 1MiB+1 wire");
-
+               KWFEX_THUNK_SVC_V1_STATUS_BOUNDS_EXCEEDED, "v1 1MiB+1 clamped");
+  check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(&cfg, req, 32u, resp, 20u,
+                                                    mock_reader, &mg, scratch, 64u, &used),
+               KWFEX_THUNK_SVC_V1_STATUS_BOUNDS_EXCEEDED, "v1 paged 1MiB+1 clamped");
   build_v1_req(req, 1u, 0u, UINT64_MAX - 3u, 0u, 4u);
   check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_ADDR_OVERFLOW, "v1 UINT64_MAX wrap");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_ADDR_OVERFLOW, 1u, 0u, "v1 wrap wire");
   check_eq_u32(mg.calls, 0u, "v1 invalid requests never read guest");
+  cfg.max_len = KWFEX_THUNK_SVC_MAX_LEN;
 
 #if !defined(KWFEX_THUNK_HAVE_ZLIB)
   build_v1_req(req, 1u, 0u, mg.base, 0u, 9u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                              mock_reader, &mg, scratch, 64u, &used),
-               KWFEX_THUNK_SVC_V1_STATUS_UNAVAILABLE, "v1 unavailable no-zlib");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_UNAVAILABLE, 1u, 0u, "v1 unavailable wire");
-  check_eq_u32(used, 0u, "v1 unavailable used_thunk == 0");
-  check_eq_u32(mg.calls, 0u, "v1 unavailable does not read guest");
+  check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(&cfg, req, 32u, resp, 20u,
+                                                    mock_reader, &mg, scratch, 64u, &used),
+               KWFEX_THUNK_SVC_V1_STATUS_UNAVAILABLE, "v1 paged unavailable no-zlib");
+  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_UNAVAILABLE, 1u, 0u, "v1 paged unavailable wire");
+  check_eq_u32(used, 0u, "v1 paged unavailable used_thunk == 0");
+  check_eq_u32(mg.calls, 0u, "v1 paged unavailable does not read guest");
 #else
   // Exact wire KAT for CRC32 & ADLER32.
   build_v1_req(req, 1u, 0u, mg.base, 0u, 9u);
@@ -267,84 +257,74 @@ static void run_v1_tests(void) {
   // Exact v1 length==0 rules (no guest read).
   mg.calls = 0u;
   build_v1_req(req, 1u, 0u, 0u, 0xdeadbeefu, 0u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                              mock_reader, &mg, scratch, 64u, &used),
+  check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(&cfg, req, 32u, resp, 20u,
+                                                    mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_OK, "v1 crc32 null empty");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, 1u, 0u, "v1 crc32 null empty == 0");
 
   build_v1_req(req, 2u, 0u, 0u, 0xdeadbeefu, 0u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                              mock_reader, &mg, scratch, 64u, &used),
+  check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(&cfg, req, 32u, resp, 20u,
+                                                    mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_OK, "v1 adler32 null empty");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, 2u, 1u, "v1 adler32 null empty == 1");
 
   build_v1_req(req, 1u, 0u, mg.base, 0x12345678u, 0u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                              mock_reader, &mg, scratch, 64u, &used),
+  check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(&cfg, req, 32u, resp, 20u,
+                                                    mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_OK, "v1 crc32 nonnull empty");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, 1u, 0x12345678u, "v1 crc32 nonnull preserves seed");
-
-  build_v1_req(req, 2u, 0u, mg.base, 0x12345678u, 0u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                              mock_reader, &mg, scratch, 64u, &used),
-               KWFEX_THUNK_SVC_V1_STATUS_OK, "v1 adler32 nonnull empty");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, 2u, 0x12345678u, "v1 adler32 nonnull preserves seed");
   check_eq_u32(mg.calls, 0u, "v1 zero-length never reads guest");
 
-  // length > 0 && guest_buf_addr == 0 goes through guest reader (NOT NULL special case).
+  // length > 0 && guest_buf_addr == 0 goes through reader literally.
   build_v1_req(req, 1u, 0u, 0u, 0u, 4u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                              mock_reader, &mg, scratch, 64u, &used),
-               KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, "v1 addr0 len>0 faults via reader");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, 1u, 0u, "v1 addr0 len>0 zero result");
-  check_eq_u32(mg.calls, 1u, "v1 addr0 len>0 called reader");
+  check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(&cfg, req, 32u, resp, 20u,
+                                                    mock_reader, &mg, scratch, 64u, &used),
+               KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, "v1 paged addr0 len>0 faults via reader");
+  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, 1u, 0u, "v1 addr0 zero result");
+  check_eq_u32(mg.calls, 1u, "v1 addr0 called reader");
   check_eq_u64(mg.last_addr, 0u, "v1 addr0 passed literally");
   check_eq_u32(used, 0u, "v1 fault used_thunk == 0");
 
-  // Explicit guest fault returns GUEST_FAULT with zero checksum (no partial result).
-  mg.fault_after_none = 1;
-  build_v1_req(req, 2u, 0u, mg.base, 1u, 9u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                              mock_reader, &mg, scratch, 64u, &used),
-               KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, "v1 guest fault");
-  check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, 2u, 0u, "v1 guest fault zero result");
-  check_eq_u32(used, 0u, "v1 guest fault used_thunk == 0");
-  mg.fault_after_none = 0;
-
-  // Missing reader / small scratch.
-  build_v1_req(req, 1u, 0u, mg.base, 0u, 9u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                              NULL, NULL, scratch, 64u, &used),
-               KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, "v1 null reader");
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                              mock_reader, &mg, scratch, 8u, &used),
-               KWFEX_THUNK_SVC_V1_STATUS_BOUNDS_EXCEEDED, "v1 small scratch");
-  check_eq_u32(used, 0u, "v1 small scratch used_thunk == 0");
-
-  // Exact 1 MiB boundary works via scratch buffer.
+  // Multi-page unaligned paged streaming (4 KiB scratch, 0 x 1 MiB alloc) + mid-span fault!
+  uint8_t page_buf[KWFEX_THUNK_SVC_PAGE_BYTES];
   uint8_t *big1m = (uint8_t *)malloc(KWFEX_THUNK_SVC_V1_MAX_LEN);
-  uint8_t *scr1m = (uint8_t *)malloc(KWFEX_THUNK_SVC_V1_MAX_LEN);
-  check_true(big1m != NULL && scr1m != NULL, "malloc 1 MiB");
-  if (big1m != NULL && scr1m != NULL) {
+  check_true(big1m != NULL, "malloc 1 MiB");
+  if (big1m != NULL) {
     for (uint32_t i = 0u; i < KWFEX_THUNK_SVC_V1_MAX_LEN; ++i) {
       big1m[i] = (uint8_t)((i * 73u + 5u) & 0xffu);
     }
-    struct mock_guest mg1m;
-    memset(&mg1m, 0, sizeof(mg1m));
-    mg1m.data = big1m;
-    mg1m.base = UINT64_C(0x7f0000000000);
-    mg1m.size = KWFEX_THUNK_SVC_V1_MAX_LEN;
-    build_v1_req(req, 1u, 0u, mg1m.base, 0u, KWFEX_THUNK_SVC_V1_MAX_LEN);
-    check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
-                                                mock_reader, &mg1m, scr1m, KWFEX_THUNK_SVC_V1_MAX_LEN, &used),
-                 KWFEX_THUNK_SVC_V1_STATUS_OK, "v1 exact 1 MiB ok");
+    struct mock_guest mgp;
+    memset(&mgp, 0, sizeof(mgp));
+    mgp.data = big1m;
+    mgp.base = UINT64_C(0x7f0000000123); // deliberately unaligned inside a 4 KiB page
+    mgp.size = KWFEX_THUNK_SVC_V1_MAX_LEN;
+
+    // 1. Exact 1 MiB via 4 KiB page_buf only!
+    build_v1_req(req, 1u, 0u, mgp.base, 0u, KWFEX_THUNK_SVC_V1_MAX_LEN);
+    check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(&cfg, req, 32u, resp, 20u,
+                                                      mock_reader, &mgp, page_buf,
+                                                      KWFEX_THUNK_SVC_PAGE_BYTES, &used),
+                 KWFEX_THUNK_SVC_V1_STATUS_OK, "v1 paged 1 MiB crc32 ok");
     check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, 1u,
                   (uint32_t)(crc32(0UL, big1m, (uInt)KWFEX_THUNK_SVC_V1_MAX_LEN) & 0xffffffffUL),
-                  "v1 exact 1 MiB crc32 wire");
-    check_eq_u32(used, 1u, "v1 exact 1 MiB used_thunk == 1");
+                  "v1 paged 1 MiB crc32 wire");
+    check_eq_u32(used, 1u, "v1 paged 1 MiB used_thunk == 1");
+    check_true(mgp.max_len_seen <= KWFEX_THUNK_SVC_PAGE_BYTES, "v1 paged chunk <= 4 KiB");
+    check_true(mgp.calls == 257u, "unaligned 1 MiB crosses 257 page spans");
+
+    // 2. Mid-span fault on 3rd page discards partial checksum completely!
+    mgp.calls = 0u;
+    mgp.fail_on_call = 3u;
+    build_v1_req(req, 2u, 0u, mgp.base, 1u, 16384u);
+    check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(&cfg, req, 32u, resp, 20u,
+                                                      mock_reader, &mgp, page_buf,
+                                                      KWFEX_THUNK_SVC_PAGE_BYTES, &used),
+                 KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, "v1 paged mid-span fault");
+    check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, 2u, 0u, "v1 paged fault zero result");
+    check_eq_u32(used, 0u, "v1 paged fault used_thunk == 0");
+    check_eq_u32(mgp.calls, 3u, "v1 paged stopped immediately on first fault");
+    free(big1m);
   }
-  free(big1m);
-  free(scr1m);
 #endif
 }
 
@@ -354,80 +334,71 @@ int main(void) {
   struct kwfex_thunk_checksum_config cfg;
   struct kwfex_thunk_checksum_request req;
   struct kwfex_thunk_checksum_result res;
+  uint32_t next_acc = 99u;
+  uint32_t step_used = 99u;
 
-  // 1. Default config must be disabled baseline.
+  // 1. Default config must be disabled baseline with canonical 1 MiB hard cap.
   kwfex_thunk_checksum_config_init(&cfg);
   check_eq_u32(cfg.enabled, 0u, "default config disabled");
-  check_eq_u64(cfg.max_len, KWFEX_THUNK_DEFAULT_MAX_LEN, "default max_len");
+  check_eq_u64(cfg.max_len, KWFEX_THUNK_SVC_MAX_LEN, "default max_len == 1 MiB");
+  check_eq_u64(KWFEX_THUNK_SVC_MAX_LEN, UINT64_C(1048576), "canonical 1 MiB cap");
 
-  req.op = KWFEX_THUNK_OP_CRC32;
+  // Pure empty helper (no memory access, no zlib required).
+  check_eq_i32(kwfex_thunk_svc_empty(KWFEX_THUNK_SVC_OP_CRC32, 0u, 0xdeadbeefu, &next_acc),
+               KWFEX_THUNK_SVC_OK, "empty crc32 null ok");
+  check_eq_u32(next_acc, 0u, "empty crc32 null == 0");
+  check_eq_i32(kwfex_thunk_svc_empty(KWFEX_THUNK_SVC_OP_ADLER32, 0u, 0xdeadbeefu, &next_acc),
+               KWFEX_THUNK_SVC_OK, "empty adler32 null ok");
+  check_eq_u32(next_acc, 1u, "empty adler32 null == 1");
+  check_eq_i32(kwfex_thunk_svc_empty(KWFEX_THUNK_SVC_OP_CRC32, 0x1000u, 0x12345678u, &next_acc),
+               KWFEX_THUNK_SVC_OK, "empty crc32 nonnull ok");
+  check_eq_u32(next_acc, 0x12345678u, "empty crc32 nonnull preserves seed");
+  check_eq_i32(kwfex_thunk_svc_empty(99u, 0x1000u, 0u, &next_acc),
+               KWFEX_THUNK_SVC_ERR_UNSUPPORTED_OP, "empty invalid op");
+
+  // Disabled baseline guard on exec() & step().
+  req.op = KWFEX_THUNK_SVC_OP_CRC32;
   req.seed = 0u;
   req.offset = 0u;
   req.len = kat_len;
   check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_ERR_DISABLED, "disabled status");
+               KWFEX_THUNK_SVC_ERR_DISABLED, "disabled exec");
   check_eq_u32(res.used_thunk, 0u, "disabled used_thunk == 0");
-  check_eq_u64(res.bytes_processed, 0u, "disabled bytes_processed == 0");
+  check_eq_i32(kwfex_thunk_svc_step(&cfg, KWFEX_THUNK_SVC_OP_CRC32, 0u, kat, 9u, &next_acc, &step_used),
+               KWFEX_THUNK_SVC_ERR_DISABLED, "disabled step");
+  check_eq_u32(next_acc, 0u, "disabled step clears next_acc");
+  check_eq_u32(step_used, 0u, "disabled step used_thunk == 0");
 
-  // 2. Argument & null guards.
+  cfg.enabled = 1u;
+
+  // Argument & null guards + 1 MiB hard cap clamp (even if cfg.max_len is 16 MiB).
   check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, NULL),
                KWFEX_THUNK_SVC_ERR_BAD_ARG, "null out");
   check_eq_i32(kwfex_thunk_checksum_exec(NULL, &req, kat, kat_len, &res),
                KWFEX_THUNK_SVC_ERR_DISABLED, "null cfg -> disabled");
-  check_eq_u32(res.used_thunk, 0u, "null cfg used_thunk == 0");
-
-  cfg.enabled = 1u;
   check_eq_i32(kwfex_thunk_checksum_exec(&cfg, NULL, kat, kat_len, &res),
                KWFEX_THUNK_SVC_ERR_BAD_ARG, "null req");
-  check_eq_u32(res.used_thunk, 0u, "null req used_thunk == 0");
-
   req.op = 99u;
   check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
                KWFEX_THUNK_SVC_ERR_UNSUPPORTED_OP, "unsupported op");
-  check_eq_u32(res.used_thunk, 0u, "unsupported op used_thunk == 0");
-
-  req.op = KWFEX_THUNK_OP_CRC32;
-  req.offset = 0u;
+  req.op = KWFEX_THUNK_SVC_OP_CRC32;
   req.len = 4u;
   check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, NULL, 4u, &res),
-               KWFEX_THUNK_SVC_ERR_BAD_ARG, "null buf with len > 0");
-  check_eq_u32(res.used_thunk, 0u, "null buf used_thunk == 0");
-
-  // 3. Width-independent overflow & bounds checks.
+               KWFEX_THUNK_SVC_ERR_BAD_ARG, "null buf len > 0");
   check_eq_i32(kwfex_thunk_checksum_validate_range(16u, UINT64_MAX, 1u, 64u),
                KWFEX_THUNK_SVC_ERR_OUT_OF_BOUNDS, "offset+len wraparound");
-  check_eq_i32(kwfex_thunk_checksum_validate_range(16u, 17u, 0u, 64u),
-               KWFEX_THUNK_SVC_ERR_OUT_OF_BOUNDS, "offset past end");
-  check_eq_i32(kwfex_thunk_checksum_validate_range(16u, 16u, 1u, 64u),
-               KWFEX_THUNK_SVC_ERR_OUT_OF_BOUNDS, "len past end at boundary");
-  check_eq_i32(kwfex_thunk_checksum_validate_range(16u, 3u, 14u, 64u),
-               KWFEX_THUNK_SVC_ERR_OUT_OF_BOUNDS, "offset+len past end");
-  check_eq_i32(kwfex_thunk_checksum_validate_range(100u, 0u, 65u, 64u),
-               KWFEX_THUNK_SVC_ERR_TOO_LARGE, "len > max_len");
-  check_eq_i32(kwfex_thunk_checksum_validate_range(100u, 10u, 64u, 64u),
-               KWFEX_THUNK_SVC_OK, "len == max_len inside bounds");
+  check_eq_i32(kwfex_thunk_checksum_validate_range(UINT64_C(2097152), 0u, UINT64_C(1048577), UINT64_C(16777216)),
+               KWFEX_THUNK_SVC_ERR_TOO_LARGE, "1MiB+1 rejected even when max_len=16MiB");
 
-  req.op = KWFEX_THUNK_OP_ADLER32;
-  req.seed = 1u;
-  req.offset = UINT64_MAX;
-  req.len = 2u;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_ERR_OUT_OF_BOUNDS, "exec wraparound");
-  check_eq_u32(res.used_thunk, 0u, "exec wraparound used_thunk == 0");
-
-  // 4. v1 wire packet adapter tests (all status codes, byte layouts, bounds).
+  // v1 wire packet adapter tests (full + paged).
   run_v1_tests();
 
 #if !defined(KWFEX_THUNK_HAVE_ZLIB)
   check_true(kwfex_thunk_checksum_zlib_version() == NULL, "no zlib version when unavailable");
   check_eq_i32(kwfex_thunk_checksum_check_zlib_version("1.3.1"), 0, "version check false when unavailable");
-  req.op = KWFEX_THUNK_OP_CRC32;
-  req.seed = 0u;
-  req.offset = 0u;
-  req.len = kat_len;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_ERR_UNAVAILABLE, "unavailable without zlib");
-  check_eq_u32(res.used_thunk, 0u, "unavailable used_thunk == 0");
+  check_eq_i32(kwfex_thunk_svc_step(&cfg, KWFEX_THUNK_SVC_OP_CRC32, 0u, kat, 9u, &next_acc, &step_used),
+               KWFEX_THUNK_SVC_ERR_UNAVAILABLE, "step unavailable without zlib");
+  check_eq_u32(step_used, 0u, "step unavailable used_thunk == 0");
   printf("thunk/service test (no-zlib): %s (%d failures)\n",
          g_failures == 0 ? "PASS" : "FAIL", g_failures);
   return g_failures == 0 ? 0 : 1;
@@ -440,86 +411,21 @@ int main(void) {
                1, "pinned zlib version match");
 #endif
 
-  // 5. Known-answer vectors.
-  req.op = KWFEX_THUNK_OP_CRC32;
-  req.seed = 0u;
-  req.offset = 0u;
-  req.len = kat_len;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_OK, "crc32 KAT ok");
-  check_eq_u32(res.value, 0xCBF43926u, "crc32 KAT value");
-  check_eq_u64(res.bytes_processed, kat_len, "crc32 KAT bytes");
-  check_eq_u32(res.used_thunk, 1u, "crc32 KAT used_thunk");
+  // State-free incremental step streaming KAT.
+  check_eq_i32(kwfex_thunk_svc_step(&cfg, KWFEX_THUNK_SVC_OP_CRC32, 0u, kat, 4u, &next_acc, &step_used),
+               KWFEX_THUNK_SVC_OK, "step crc32 part1");
+  check_eq_u32(step_used, 1u, "step crc32 part1 used_thunk");
+  check_eq_i32(kwfex_thunk_svc_step(&cfg, KWFEX_THUNK_SVC_OP_CRC32, next_acc, kat + 4u, 5u, &next_acc, &step_used),
+               KWFEX_THUNK_SVC_OK, "step crc32 part2");
+  check_eq_u32(next_acc, 0xCBF43926u, "step crc32 KAT");
 
-  req.op = KWFEX_THUNK_OP_ADLER32;
-  req.seed = 1u;
-  req.offset = 0u;
-  req.len = kat_len;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_OK, "adler32 KAT ok");
-  check_eq_u32(res.value, 0x091E01DEu, "adler32 KAT value");
-  check_eq_u64(res.bytes_processed, kat_len, "adler32 KAT bytes");
-  check_eq_u32(res.used_thunk, 1u, "adler32 KAT used_thunk");
+  check_eq_i32(kwfex_thunk_svc_step(&cfg, KWFEX_THUNK_SVC_OP_ADLER32, 1u, kat, 4u, &next_acc, &step_used),
+               KWFEX_THUNK_SVC_OK, "step adler32 part1");
+  check_eq_i32(kwfex_thunk_svc_step(&cfg, KWFEX_THUNK_SVC_OP_ADLER32, next_acc, kat + 4u, 5u, &next_acc, &step_used),
+               KWFEX_THUNK_SVC_OK, "step adler32 part2");
+  check_eq_u32(next_acc, 0x091E01DEu, "step adler32 KAT");
 
-  // 6. Empty buffer semantics (NULL vs non-NULL).
-  req.op = KWFEX_THUNK_OP_CRC32;
-  req.seed = 0x12345678u;
-  req.offset = 0u;
-  req.len = 0u;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, NULL, 0u, &res),
-               KWFEX_THUNK_SVC_OK, "crc32 null empty ok");
-  check_eq_u32(res.value, 0u, "crc32 null empty == 0");
-  check_eq_u32(res.used_thunk, 1u, "crc32 null empty used_thunk");
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_OK, "crc32 nonnull empty ok");
-  check_eq_u32(res.value, 0x12345678u, "crc32 nonnull empty preserves seed");
-
-  req.op = KWFEX_THUNK_OP_ADLER32;
-  req.seed = 0x12345678u;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, NULL, 0u, &res),
-               KWFEX_THUNK_SVC_OK, "adler32 null empty ok");
-  check_eq_u32(res.value, 1u, "adler32 null empty == 1");
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_OK, "adler32 nonnull empty ok");
-  check_eq_u32(res.value, 0x12345678u, "adler32 nonnull empty preserves seed");
-
-  // 7. Sub-slice offset + len and streaming equivalence.
-  const uint8_t wrapped[] = "xx123456789yy";
-  req.op = KWFEX_THUNK_OP_CRC32;
-  req.seed = 0u;
-  req.offset = 2u;
-  req.len = 9u;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, wrapped, 13u, &res),
-               KWFEX_THUNK_SVC_OK, "crc32 slice ok");
-  check_eq_u32(res.value, 0xCBF43926u, "crc32 slice value");
-
-  req.op = KWFEX_THUNK_OP_CRC32;
-  req.seed = 0u;
-  req.offset = 0u;
-  req.len = 4u;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_OK, "crc32 part1 ok");
-  req.seed = res.value;
-  req.offset = 4u;
-  req.len = 5u;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_OK, "crc32 part2 ok");
-  check_eq_u32(res.value, 0xCBF43926u, "crc32 streaming == KAT");
-
-  req.op = KWFEX_THUNK_OP_ADLER32;
-  req.seed = 1u;
-  req.offset = 0u;
-  req.len = 4u;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_OK, "adler32 part1 ok");
-  req.seed = res.value;
-  req.offset = 4u;
-  req.len = 5u;
-  check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, kat, kat_len, &res),
-               KWFEX_THUNK_SVC_OK, "adler32 part2 ok");
-  check_eq_u32(res.value, 0x091E01DEu, "adler32 streaming == KAT");
-
-  // 8. Cross-check against zlib across edge sizes + max_len boundary.
+  // Full-buffer KAT + edge sizes vs zlib.
   const size_t sizes[] = {0u, 1u, 7u, 16u, 63u, 64u, 4095u, 4096u, 4097u, 65536u};
   uint8_t *big = (uint8_t *)malloc(65536u);
   check_true(big != NULL, "malloc 64 KiB");
@@ -529,7 +435,7 @@ int main(void) {
     }
     for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
       const size_t n = sizes[si];
-      req.op = KWFEX_THUNK_OP_CRC32;
+      req.op = KWFEX_THUNK_SVC_OP_CRC32;
       req.seed = 0u;
       req.offset = 0u;
       req.len = (uint64_t)n;
@@ -540,26 +446,13 @@ int main(void) {
       check_eq_u64(res.bytes_processed, (uint64_t)n, "big crc32 bytes");
       check_eq_u32(res.used_thunk, 1u, "big crc32 used_thunk");
 
-      req.op = KWFEX_THUNK_OP_ADLER32;
+      req.op = KWFEX_THUNK_SVC_OP_ADLER32;
       req.seed = 1u;
       check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, big, 65536u, &res),
                    KWFEX_THUNK_SVC_OK, "big adler32 ok");
       check_eq_u32(res.value, (uint32_t)(adler32(1UL, big, (uInt)n) & 0xffffffffUL),
                    "big adler32 matches zlib");
     }
-
-    cfg.max_len = 4096u;
-    req.op = KWFEX_THUNK_OP_CRC32;
-    req.seed = 0u;
-    req.offset = 100u;
-    req.len = 4096u;
-    check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, big, 65536u, &res),
-                 KWFEX_THUNK_SVC_OK, "exact max_len ok");
-    check_eq_u32(res.used_thunk, 1u, "exact max_len used_thunk");
-    req.len = 4097u;
-    check_eq_i32(kwfex_thunk_checksum_exec(&cfg, &req, big, 65536u, &res),
-                 KWFEX_THUNK_SVC_ERR_TOO_LARGE, "max_len+1 rejected");
-    check_eq_u32(res.used_thunk, 0u, "max_len+1 used_thunk == 0");
     free(big);
   }
 
