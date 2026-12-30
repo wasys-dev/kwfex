@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: MIT
+name: ABI 10 Wine marker-free ALSA lifecycle observation
+on:
+  pull_request:
+    paths:
+      - .github/workflows/abi10-wine-audio-markerfree.yml
+      - test/abi10-wine-audio-markerfree/**
+permissions:
+  contents: read
+  actions: read
+jobs:
+  markerfree:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 83f04923a4bc7dad74f600bf97ecaad96d76bfc4
+          path: vendor/wine-workload
+          sparse-checkout: |
+            test/wine-audio
+            test/wine-linux
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: wasys-dev/kwfex
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/up
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: wasys-dev/wasys
+          run-id: '52761721730'
+          name: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
+          path: ${{ runner.temp }}/frozen-wine-pe
+      - name: Verify pinned ABI 10 kernel and unchanged PE
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          grep -Fx 'unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1' inputs/up/build.txt
+          grep -Fx 'profile=up' inputs/up/build.txt
+          grep -Fx 'abi=10' inputs/up/build.txt
+          grep -Fx 'c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3  kernel32.wasm' inputs/up/kernel.txt
+          grep -Fx '53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  kernel64.wasm' inputs/up/kernel.txt
+          sha256sum -c <<'EOF'
+          c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3  inputs/up/kernel32.wasm
+          53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  inputs/up/kernel64.wasm
+          EOF
+          frozen_pe=$(find "$RUNNER_TEMP/frozen-wine-pe" -type f -name pe_scene_probe.exe -print -quit)
+          test -n "$frozen_pe"
+          test "$(sha256sum "$frozen_pe" | cut -d' ' -f1)" = \
+            1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929
+          echo 'ABI10_WINE_MARKERFREE_INPUT_PINS=PASS upstream=242405bba3ba617b63044c03e6d7d8ce53bf82f1 abi=10 pe=1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929'
+      - name: Install CI PE and disk image tools
+        timeout-minutes: 8
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix cpio fakeroot e2fsprogs
+      - name: Build reset-reuse PE and marker-free interposer in Debian bookworm
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/markerfree-build" results
+          x86_64-w64-mingw32-gcc -O2 -std=c11 -Wall -Wextra -Werror -s \
+            -Wl,--no-insert-timestamp \
+            -o "$RUNNER_TEMP/markerfree-build/reset_reuse_probe.exe" \
+            test/abi10-wine-audio-markerfree/reset_reuse_probe.c -lwinmm
+          file "$RUNNER_TEMP/markerfree-build/reset_reuse_probe.exe" | grep -F 'PE32+'
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE/test/abi10-wine-audio-markerfree:/src:ro" \
+            -v "$RUNNER_TEMP/markerfree-build:/out" \
+            debian:bookworm-slim sh -euxc '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev libasound2-dev binutils
+              gcc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror \
+                -Wl,-z,defs -Wl,--as-needed /src/alsa_trace.c \
+                -o /out/libwinealsa_markerfree.so -ldl -pthread
+              readelf -h /out/libwinealsa_markerfree.so | grep -E "Class:.*ELF64|Machine:.*X86-64"
+              needed=$(readelf -d /out/libwinealsa_markerfree.so | sed -n "s/.*Shared library: \[\([^]]*\)\].*/\1/p")
+              printf "DT_NEEDED_LIST=%s\n" "$needed"
+              printf "%s\n" "$needed" | grep -Fx "libc.so.6"
+              for library in $needed; do
+                case "$library" in
+                  libc.so.6|libpthread.so.0|libdl.so.2|ld-linux-x86-64.so.2) ;;
+                  *) echo "unexpected DT_NEEDED: $library" >&2; exit 1 ;;
+                esac
+              done
+              needed_count=$(printf "%s\n" "$needed" | wc -l)
+              test "$needed_count" -le 3
+              ! readelf --version-info /out/libwinealsa_markerfree.so | grep -E "GLIBC_2\\.(3[7-9]|[4-9][0-9])"
+              test "$(nm -D --defined-only /out/libwinealsa_markerfree.so | grep -cE "snd_pcm_(open|close|hw_params|sw_params|prepare|start|writei|mmap_begin|mmap_commit|avail|avail_update|delay|avail_delay|state|status|hwsync|drop|drain|pause|reset|recover)$")" -eq 21
+            '
+          (cd "$RUNNER_TEMP/markerfree-build" && sha256sum reset_reuse_probe.exe libwinealsa_markerfree.so) \
+            | tee results/ci-build-sha256s.txt
+      - name: Stage pinned ABI 10 Wine disk and initrd
+        timeout-minutes: 30
+        run: bash test/abi10-wine-audio-markerfree/stage.sh
+      - name: UP32 control, pass-through trace, and callsite-gated prototype
+        timeout-minutes: 80
+        run: |
+          set -euo pipefail
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 unchanged control
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 unchanged trace
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-close control
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-close trace
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-reuse control
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-reuse trace
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 unchanged prototype
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-close prototype
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-reuse prototype
+      - name: UP64 control, pass-through trace, and callsite-gated prototype
+        timeout-minutes: 80
+        run: |
+          set -euo pipefail
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 unchanged control
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 unchanged trace
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-close control
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-close trace
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-reuse control
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-reuse trace
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 unchanged prototype
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-close prototype
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-reuse prototype
+      - name: Compare PCM and validate marker-free lifecycle prototype
+        timeout-minutes: 5
+        run: node test/abi10-wine-audio-markerfree/compare.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: abi10-wine-audio-markerfree-${{ github.sha }}
+          path: results
+          retention-days: 7
