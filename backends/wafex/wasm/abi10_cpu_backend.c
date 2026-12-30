@@ -1262,8 +1262,16 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
         if (any_guarded || potential_writable)
             return mode0_mtrack_dispatch_finish(
                 pc, WAFEX_MTRACK_DISPATCH_TRANSIENT);
-        if (all_readonly_exec && mode0_mtrack_runtime_ready(call))
+        if (all_readonly_exec && mode0_mtrack_runtime_ready(call)) {
             call->mtrack_dispatch_readonly_candidate = 1u;
+            // Stage 2 requires every begin result to be explicit when its
+            // runtime bit is set: DISABLED stops dispatch as unsupported.
+            // An RX page has no writable PTE to guard, so route it through
+            // C1's one-instruction transient path instead. This does not
+            // grant multi-instruction persistence or weaken RWX proof.
+            return mode0_mtrack_dispatch_finish(
+                pc, WAFEX_MTRACK_DISPATCH_TRANSIENT);
+        }
         return mode0_mtrack_dispatch_finish(
             pc, WAFEX_MTRACK_DISPATCH_DISABLED);
     }
