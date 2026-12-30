@@ -182,6 +182,12 @@ jobs:
           resolved_ld_path="$(command -v "$resolved_ld")"
           printf 'KWFEX_GCC_RESOLVED_LD=%s\nKWFEX_GCC_RESOLVED_LD_PATH=%s\n' "$resolved_ld" "$resolved_ld_path"
           test -n "$resolved_ld_path" && test -x "$resolved_ld_path"
+          printf 'KWFEX_HOSTCC_SELECTED=%s\n' "$(command -v gcc)"
+          sed -n '1,2p' "$wrapper_dir/gcc"
+          "$host_ld" --version | head -1
+          printf 'int main(void) { return 0; }\n' |
+            gcc -v -x c -o "$RUNNER_TEMP/hostcc-link-check" -
+          export V=1
           bash tooling/upstream/link.sh up
           grep -Fx 'abi=10' "$OUT/up/build.txt"
           grep -Fx 'profile=up' "$OUT/up/build.txt"
