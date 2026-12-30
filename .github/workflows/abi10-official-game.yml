@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MIT
+# Z3 ABI 10 official-page game scenario contract checks.
+# Runs pure syntax + unit/fail-closed verification for FTEQW + LibreQuake on C3's
+# shared official page path (no bundle rebuild, no Xvfb bridge, no local execution).
+name: ABI 10 official-page game contract (Z3)
+
+on:
+  pull_request:
+    paths:
+      - 'test/abi10-official-game/**'
+      - '.github/workflows/abi10-official-game.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  official-game-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Verify syntax and run official-page game contract & negative suite
+        run: |
+          set -euo pipefail
+          node --check test/abi10-official-game/official-game-contract.mjs
+          node --check test/abi10-official-game/test-official-game-contract.mjs
+          node test/abi10-official-game/test-official-game-contract.mjs | tee out-contract.txt
+          cat out-contract.txt >> "$GITHUB_STEP_SUMMARY"
