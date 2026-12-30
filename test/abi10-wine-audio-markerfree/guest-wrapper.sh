@@ -9,6 +9,6 @@ if grep -qw 'kw.winealsa_case=reset-reuse' /proc/cmdline; then
 fi
 if grep -qw 'kw.winealsa_case=reset-close' /proc/cmdline; then
     cp /reset_reuse_probe.exe /probe.exe
-    exec /guest-native-reset.sh audio
+    exec /bin/sh /guest-native-reset.sh audio
 fi
-exec /guest-native.sh audio
+exec /bin/sh /guest-native.sh audio
