@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: MIT
+name: ABI 10 Wine ALSA lifecycle completion
+on:
+  pull_request:
+    paths:
+      - .github/workflows/abi10-wine-audio-lifecycle.yml
+      - test/abi10-wine-audio-lifecycle/**
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 49c69b99bd9d13f7ed0eaa0d573eed3577131cb1
+          path: vendor/wine-infra
+          sparse-checkout: |
+            test/wine-linux
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/up
+      - name: Verify the exact ABI 10 stock UP artifact
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          grep -Fx 'unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1' inputs/up/build.txt
+          grep -Fx 'profile=up' inputs/up/build.txt
+          grep -Fx 'abi=10' inputs/up/build.txt
+          grep -Fx 'c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3  kernel32.wasm' inputs/up/kernel.txt
+          grep -Fx '53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  kernel64.wasm' inputs/up/kernel.txt
+          sha256sum -c <<'EOF'
+          c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3  inputs/up/kernel32.wasm
+          53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  inputs/up/kernel64.wasm
+          EOF
+          echo 'ABI10_WINE_LIFECYCLE_KERNEL_PIN=PASS revision=242405bba3ba617b63044c03e6d7d8ce53bf82f1 profile=up abi=10'
+      - name: Install CI cross-compiler and image tools
+        timeout-minutes: 8
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix cpio fakeroot e2fsprogs
+      - name: Build deterministic WinMM fixture and Debian ALSA lifecycle interposer
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          mkdir -p "$RUNNER_TEMP/lifecycle-build"
+          x86_64-w64-mingw32-gcc -O2 -std=c11 -Wall -Wextra -Werror -s \
+            -Wl,--no-insert-timestamp \
+            -o "$RUNNER_TEMP/lifecycle-build/pe_scene_probe.exe" \
+            test/abi10-wine-audio-lifecycle/lifecycle_probe.c -lwinmm
+          file "$RUNNER_TEMP/lifecycle-build/pe_scene_probe.exe" | grep -F 'PE32+'
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE/test/abi10-wine-audio-lifecycle:/src:ro" \
+            -v "$RUNNER_TEMP/lifecycle-build:/out" \
+            debian:bookworm-slim sh -euxc '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev libasound2-dev binutils
+              gcc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror \
+                -Wl,-z,defs -Wl,--as-needed /src/alsa_lifecycle.c \
+                -o /out/libwinealsa_lifecycle.so -ldl -pthread
+              readelf -h /out/libwinealsa_lifecycle.so | grep -E "Class:.*ELF64|Machine:.*X86-64"
+              ! readelf -d /out/libwinealsa_lifecycle.so | grep -F "libasound.so.2"
+              ! readelf --version-info /out/libwinealsa_lifecycle.so | grep -E "GLIBC_2\\.(3[7-9]|[4-9][0-9])"
+            '
+          (cd "$RUNNER_TEMP/lifecycle-build" && sha256sum pe_scene_probe.exe libwinealsa_lifecycle.so) \
+            | tee results/build-sha256s.txt
+          echo 'ABI10_WINE_LIFECYCLE_BUILD=PASS'
+      - name: Stage matched ABI 10 Wine disk and initrd
+        timeout-minutes: 30
+        run: bash test/abi10-wine-audio-lifecycle/stage.sh
+      - name: UP32 control and lifecycle-aware arms
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          timeout -k 10 900 node test/abi10-wine-audio-lifecycle/boot.mjs 32 control
+          timeout -k 10 900 node test/abi10-wine-audio-lifecycle/boot.mjs 32 lifecycle
+      - name: UP64 control and lifecycle-aware arms
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          timeout -k 10 900 node test/abi10-wine-audio-lifecycle/boot.mjs 64 control
+          timeout -k 10 900 node test/abi10-wine-audio-lifecycle/boot.mjs 64 lifecycle
+      - name: Compare varied natural clips and explicit reset isolation
+        timeout-minutes: 5
+        run: node test/abi10-wine-audio-lifecycle/compare.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: abi10-wine-audio-lifecycle-${{ github.sha }}
+          path: results
+          retention-days: 7
