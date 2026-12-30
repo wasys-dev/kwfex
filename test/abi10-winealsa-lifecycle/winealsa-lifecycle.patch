@@ -34,9 +34,9 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 +    stats->pre_delay = stats->post_delay = -1;
 +    stats->pre_delay_rc = stats->post_delay_rc = -1;
 +    stats->drain_rc = -1;
-+    stats->eligible = stream->release_drain_eligible && stream->flow == eRender &&
-+            !stream->started && !stream->reset_pending && !stream->playback_error &&
-+            stream->written_frames && !stream->held_frames && !stream->data_in_alsa_frames;
++    stats->eligible = stream->flow == eRender && !stream->started &&
++            !stream->reset_pending && !stream->playback_error && stream->written_frames &&
++            !stream->held_frames && !stream->data_in_alsa_frames && !stream->getbuf_last;
 +    if (!stats->eligible)
 +        goto log;
 +
@@ -49,7 +49,7 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 +        goto log;
 +
 +    /* Wine opens this PCM with SND_PCM_NONBLOCK. Keep drain bounded even if
-+     * the backend stops making progress; reset and abort paths never enter. */
++     * the backend stops making progress; reset, capture, and incomplete streams fail above. */
 +    NtQueryPerformanceCounter(&start, &freq);
 +    for (stats->drain_attempts = 0; stats->drain_attempts < 10; )
 +    {
