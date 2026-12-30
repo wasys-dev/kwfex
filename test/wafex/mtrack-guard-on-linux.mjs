@@ -403,7 +403,7 @@ async function runArm(guardOn) {
       // BusyBox -f still syncs; this disposable guest uses -n to skip that
       // sync path while retaining the real kernel poweroff and exit checks.
       vm.write("printf 'KWFEX_POWEROFF_REQUESTED\\n'\n");
-      await waitFor(() => serial.includes('KWFEX_POWEROFF_REQUESTED'), 10000);
+      await waitFor(() => /\nKWFEX_POWEROFF_REQUESTED\n/.test(serial), 10000);
       vm.write("exec poweroff -fn\n");
       shutdownExit = await waitFor(() => exit, 45000);
     } finally {
