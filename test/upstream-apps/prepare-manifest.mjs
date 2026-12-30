@@ -179,7 +179,7 @@ const manifest = {
 await writeFile(outputPath, `${JSON.stringify(manifest, null, 2)}\n`);
 process.stdout.write(`${JSON.stringify({
   rootfsSha256: rootfsSha,
-  baseOciSha256: baseSha,
+  baseRootfsArchiveSha256: baseSha,
   kernels: kernelPins,
   cpuArchives: {up: upSha, smp: smpSha},
   profiles: profiles.map(({id, label}) => ({id, label})),
