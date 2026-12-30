@@ -10,6 +10,11 @@ x86_64-w64-mingw32-gcc -O2 -std=c11 -Wall -Wextra -Werror -s -Wl,--no-insert-tim
   -lgdi32 -luser32 -lkernel32 -lopengl32
 file "$base/context/pe_scene_probe.exe" | grep -F 'PE32+'
 sha256sum "$base/context/pe_scene_probe.exe" | cut -d' ' -f1 >results/pe.sha256
+if [[ ${BROWSER:-0} == 1 ]]; then
+  cp -r vendor/unkernel/guest/base/rootfs/etc/X11/xorg.conf.d "$base/context/"
+  cp test/wine-browser/window.sh "$base/context/"
+  cat test/wine-browser/desktop.dockerfile >>"$base/context/Dockerfile"
+fi
 docker buildx build --platform linux/amd64 --provenance=false --progress=plain \
   --output "type=tar,dest=$base/root.tar" "$base/context"
 sudo tar --numeric-owner -C "$base/fs" -xf "$base/root.tar"
