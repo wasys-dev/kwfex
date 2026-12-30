@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/reboot.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -746,5 +747,10 @@ int main(void)
 	require(munmap(mremap_reused, PAGE_BYTES) == 0, "mremap-reused-unmap");
 	printf("KWFEX_FT_LIVE_PASS arm=%s cases=%u fallback=%u\n",
 	       arm_names[KWFEX_ARM], g_calls, g_fallbacks);
-	return 0;
+	sync();
+	if (reboot(RB_POWER_OFF) != 0) {
+		perror("KWFEX_FT_POWER_OFF");
+		return 32;
+	}
+	return 33;
 }
