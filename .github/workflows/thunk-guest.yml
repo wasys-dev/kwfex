@@ -95,7 +95,21 @@ jobs:
           EXPECT_TRANSPORT=mock_half_op_ok KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1048577 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=9 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
           EXPECT_TRANSPORT=mock_half_op_ok KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=9 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=1048577 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
           EXPECT_TRANSPORT=fast_below_threshold KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1048577 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=10 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
-          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }} libz=$LIBZ_PATH weak_submit_v1=1 fast_small_path=1 per_op_policy=1"
+
+          # Wave 12: crc32/crc32_z/adler32/adler32_z fast-path parity across Profiles A, B, C + real *_z==NULL fallback
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 \
+            thunk/guest/test_preload_z_parity.c -ldl \
+            -o "$RUNNER_TEMP/test_preload_z_parity"
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
+            thunk/guest/test_fake_libz_noz.c \
+            -o "$RUNNER_TEMP/libfakez_noz.so"
+
+          env -u KWFEX_THUNK_STATS_DUMP EXPECT_MOCK_OK=1 KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1024 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_z_parity" A_glibc
+          env -u KWFEX_THUNK_STATS_DUMP EXPECT_MOCK_OK=1 KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=4096 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=32768 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_z_parity" B_glibc
+          env -u KWFEX_THUNK_STATS_DUMP EXPECT_MOCK_OK=1 KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1048577 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_z_parity" C_glibc
+          env -u KWFEX_THUNK_STATS_DUMP EXPECT_MOCK_OK=1 EXPECT_NOZ_FAKE=1 KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1024 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$RUNNER_TEMP/libfakez_noz.so" "$RUNNER_TEMP/test_preload_z_parity" A_noz_fake
+
+          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }} libz=$LIBZ_PATH weak_submit_v1=1 fast_small_path=1 per_op_policy=1 z_parity_matrix=1"
       - name: Cross-check builtin MIT SW fallback directly against real system zlib 1.3
         run: |
           set -euo pipefail
@@ -260,11 +274,16 @@ jobs:
               grep -Eq "fallback_unavailable=1 " /tmp/s7
               grep -Eq "fallback_builtin_sw=0 " /tmp/s7
 
-              # Desktop #65 ctypes before/after delta check WITHOUT KWFEX_THUNK_STATS_DUMP on BOTH prod and probe .so
-              env -u KWFEX_THUNK_STATS_DUMP KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1024 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl.so python3 /src/thunk/guest/test_ctypes_deltas_p65.py prod_musl
-              env -u KWFEX_THUNK_STATS_DUMP KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1024 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 /src/thunk/guest/test_ctypes_deltas_p65.py probe_musl
+              # Desktop #65 ctypes before/after delta check WITHOUT KWFEX_THUNK_STATS_DUMP across Profiles A, B, and C on BOTH prod and probe .so
+              for so_pair in "prod_musl:/out/libkwfex_zlib_thunk_musl.so" "probe_musl:/out/libkwfex_zlib_thunk_musl_probe.so"; do
+                so_lbl="${so_pair%%:*}"
+                so_path="${so_pair#*:}"
+                env -u KWFEX_THUNK_STATS_DUMP KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1024 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384 LD_PRELOAD="$so_path" python3 /src/thunk/guest/test_ctypes_deltas_p65.py "${so_lbl}_A"
+                env -u KWFEX_THUNK_STATS_DUMP KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=4096 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=32768 LD_PRELOAD="$so_path" python3 /src/thunk/guest/test_ctypes_deltas_p65.py "${so_lbl}_B"
+                env -u KWFEX_THUNK_STATS_DUMP KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1048577 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=16384 LD_PRELOAD="$so_path" python3 /src/thunk/guest/test_ctypes_deltas_p65.py "${so_lbl}_C"
+              done
 
-              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1) small_call_policy=1 per_op_policy=1 lower_than_global=1 p65_ctypes_deltas=1"
+              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1) small_call_policy=1 per_op_policy=1 lower_than_global=1 p65_ctypes_deltas=1 z_profiles_abc=1"
             '
       - name: Generate SHA256SUMS and metadata.json
         run: |

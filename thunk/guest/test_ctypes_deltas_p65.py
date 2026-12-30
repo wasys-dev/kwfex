@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """CI-only verification of per-case ctypes kwfex_thunk_guest_get_stats() deltas
-WITHOUT KWFEX_THUNK_STATS_DUMP under Desktop #65 gates (CRC=1024, Adler=16384).
+WITHOUT KWFEX_THUNK_STATS_DUMP across Desktop break-even profiles A, B, and C.
 """
 
 import ctypes
 import os
 import sys
 import zlib
+
+
+OP_DISABLED_THRESHOLD = 1048577
 
 
 class Stats(ctypes.Structure):
@@ -62,12 +65,16 @@ def delta(before: dict, after: dict) -> dict:
     return {k: after[k] - before[k] for k in before}
 
 
+def is_fast(length: int, op_min: int) -> bool:
+    return op_min >= OP_DISABLED_THRESHOLD or length < op_min
+
+
 def main() -> int:
     label = sys.argv[1] if len(sys.argv) > 1 else "unknown"
     assert os.environ.get("KWFEX_THUNK_STATS_DUMP") is None, "KWFEX_THUNK_STATS_DUMP must be unset"
     assert os.environ.get("KWFEX_THUNK_ZLIB") == "1"
-    assert os.environ.get("KWFEX_THUNK_ZLIB_MIN_CRC_BYTES") == "1024"
-    assert os.environ.get("KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES") == "16384"
+    crc_min = int(os.environ["KWFEX_THUNK_ZLIB_MIN_CRC_BYTES"])
+    adler_min = int(os.environ["KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES"])
 
     get_stats = ctypes.CDLL(None).kwfex_thunk_guest_get_stats
     get_stats.argtypes = [ctypes.POINTER(Stats)]
@@ -78,55 +85,43 @@ def main() -> int:
     _ = zlib.adler32(b"warmup")
 
     n_iters = 8
-    fast_cases = [
-        ("crc32_64", zlib.crc32, ref_crc32, 64, 0),
-        ("adler32_64", zlib.adler32, ref_adler32, 64, 1),
-        ("adler32_4096", zlib.adler32, ref_adler32, 4096, 1),
-        ("crc32_1023", zlib.crc32, ref_crc32, 1023, 0),
-        ("adler32_16383", zlib.adler32, ref_adler32, 16383, 1),
-        ("adler32_empty_noncanon", zlib.adler32, ref_adler32, 0, 0xFFFFFFFF),
-    ]
-    thunk_cases = [
-        ("crc32_1024", zlib.crc32, ref_crc32, 1024, 0),
-        ("crc32_4096", zlib.crc32, ref_crc32, 4096, 0),
-        ("crc32_65536", zlib.crc32, ref_crc32, 65536, 0),
-        ("adler32_16384", zlib.adler32, ref_adler32, 16384, 1),
-        ("adler32_65536", zlib.adler32, ref_adler32, 65536, 1),
-    ]
+    sizes = [64, 511, 512, 1023, 1024, 4096, 8192, 16383, 16384, 32767, 32768, 65536]
+    fast_cnt = 0
+    thunk_cnt = 0
 
-    for name, fn, ref_fn, length, seed in fast_cases:
+    # Non-canonical Adler32 len==0 shortcut check.
+    before = snap(get_stats)
+    for _ in range(n_iters):
+        assert (zlib.adler32(b"", 0xFFFFFFFF) & 0xFFFFFFFF) == 0x000E000E
+    d = delta(before, snap(get_stats))
+    assert d["calls_total"] == 0 and d["thunk_ok"] == 0 and d["fallback_builtin_sw"] == 0
+    fast_cnt += 1
+
+    for length in sizes:
         data = bytes((i * 73 + 19) & 0xFF for i in range(length))
-        expected = ref_fn(data, seed)
-        before = snap(get_stats)
-        for _ in range(n_iters):
-            got = fn(data, seed) & 0xFFFFFFFF
-            assert got == expected, f"{name}: got {got:#x} != {expected:#x}"
-        after = snap(get_stats)
-        d = delta(before, after)
-        assert d["calls_total"] == 0, f"{name}: expected zero-stats fast path, got {d}"
-        assert d["thunk_ok"] == 0, f"{name}: {d}"
-        assert d["fallback_unavailable"] == 0, f"{name}: {d}"
-        assert d["fallback_builtin_sw"] == 0, f"{name}: {d}"
-
-    for name, fn, ref_fn, length, seed in thunk_cases:
-        data = bytes((i * 41 + 7) & 0xFF for i in range(length))
-        expected = ref_fn(data, seed)
-        before = snap(get_stats)
-        for _ in range(n_iters):
-            got = fn(data, seed) & 0xFFFFFFFF
-            assert got == expected, f"{name}: got {got:#x} != {expected:#x}"
-        after = snap(get_stats)
-        d = delta(before, after)
-        assert d["calls_total"] == n_iters, f"{name}: {d}"
-        assert d["fallback_unavailable"] == n_iters, f"{name}: {d}"
-        assert d["thunk_ok"] == 0, f"{name}: {d}"
-        assert d["fallback_builtin_sw"] == 0, f"{name}: {d}"
-        assert d["fallback_below_threshold"] == 0, f"{name}: {d}"
+        for op_name, fn, ref_fn, seed, op_min in (
+            ("crc32", zlib.crc32, ref_crc32, 0, crc_min),
+            ("adler32", zlib.adler32, ref_adler32, 1, adler_min),
+        ):
+            expected = ref_fn(data, seed)
+            before = snap(get_stats)
+            for _ in range(n_iters):
+                got = fn(data, seed) & 0xFFFFFFFF
+                assert got == expected, f"{op_name}_{length}: got {got:#x} != {expected:#x}"
+            d = delta(before, snap(get_stats))
+            assert d["thunk_ok"] == 0 and d["fallback_builtin_sw"] == 0, f"{op_name}_{length}: {d}"
+            if is_fast(length, op_min):
+                assert d["calls_total"] == 0 and d["fallback_unavailable"] == 0, f"{op_name}_{length}: {d}"
+                fast_cnt += 1
+            else:
+                assert d["calls_total"] == n_iters and d["fallback_unavailable"] == n_iters, f"{op_name}_{length}: {d}"
+                assert d["fallback_below_threshold"] == 0, f"{op_name}_{length}: {d}"
+                thunk_cnt += 1
 
     print(
         f"PASS [H3_P65_CTYPES_DELTAS] so={label} stats_dump=unset "
-        f"crc_min=1024 adler_min=16384 fast_cases={len(fast_cases)} "
-        f"thunk_cases={len(thunk_cases)} builtin_sw=0 thunk_ok=0"
+        f"crc_min={crc_min} adler_min={adler_min} fast_cases={fast_cnt} "
+        f"thunk_cases={thunk_cnt} builtin_sw=0 thunk_ok=0"
     )
     return 0
 
