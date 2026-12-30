@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: MIT
+name: Wine ALSA natural completion drain isolation
+on:
+  pull_request:
+    paths:
+      - .github/workflows/wine-audio-completion.yml
+      - test/wine-audio-completion/**
+permissions:
+  contents: read
+  actions: read
+jobs:
+  completion:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 3aa13b15fb25da369d3ce861cd1b6f6ae491624d
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 83f04923a4bc7dad74f600bf97ecaad96d76bfc4
+          path: vendor/wine-workload
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: 14027ecab34def6892465d7ea68014b99278d0da
+          path: vendor/wine-workload/vendor/wasys
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52728233094'
+          name: upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a
+          path: inputs
+      - name: Verify pinned ABI9 UP32 and UP64 kernels
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          sha256sum -c <<'EOF'
+          fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24  inputs/up/kernel32.wasm
+          bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505  inputs/up/kernel64.wasm
+          EOF
+          echo "WINEALSA_COMPLETION_KERNEL_PIN=PASS upstream=3aa13b15 abi=9"
+      - name: Download exact frozen two-clip PE artifact
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/wasys
+          run-id: '52761721730'
+          github-token: ${{ github.token }}
+          name: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
+          path: ${{ runner.temp }}/frozen-wine-pe
+      - name: Install bounded guest image staging tools
+        timeout-minutes: 8
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix glslang-tools cpio fakeroot e2fsprogs
+      - name: Build Debian Bookworm test interposer and explicit-drop probe
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wine-completion-build"
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE/test/wine-audio-completion:/src:ro" \
+            -v "$RUNNER_TEMP/wine-completion-build:/out" \
+            debian:bookworm-slim sh -euxc '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev libasound2-dev binutils
+              gcc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror \
+                -Wl,-z,defs -Wl,--as-needed /src/alsa_completion.c -o /out/winealsa_completion.so -ldl -pthread
+              gcc -std=gnu11 -O2 -Wall -Wextra -Werror \
+                /src/explicit_drop_probe.c -o /out/alsa_explicit_drop_probe -lasound
+              readelf -h /out/winealsa_completion.so | grep -E "Class:.*ELF64|Machine:.*X86-64"
+              readelf -d /out/winealsa_completion.so
+              test "$(readelf -d /out/winealsa_completion.so | grep -c NEEDED)" -eq 2
+              readelf -d /out/winealsa_completion.so | grep -F "Shared library: [libc.so.6]"
+              readelf -d /out/winealsa_completion.so | grep -F "Shared library: [ld-linux-x86-64.so.2]"
+              ! readelf -d /out/winealsa_completion.so | grep -E "libasound|libz\\.so"
+              ! readelf --version-info /out/winealsa_completion.so | grep -E "GLIBC_2\\.(3[5-9]|[4-9][0-9])"
+          sha256sum /out/winealsa_completion.so /out/alsa_explicit_drop_probe
+          echo WINEALSA_COMPLETION_INTERPOSER_BUILD=PASS
+            '
+          bash test/wine-audio-completion/stage.sh
+          cp "$RUNNER_TEMP/wine-completion-build/winealsa_completion.so" results/
+          cp "$RUNNER_TEMP/wine-completion-build/alsa_explicit_drop_probe" results/
+          sha256sum results/winealsa_completion.so results/alsa_explicit_drop_probe | tee results/build-sha256s.txt
+      - name: UP32 untouched, trace, bounded-drain, and explicit-drop arms
+        timeout-minutes: 42
+        run: |
+          set -euo pipefail
+          timeout -k 10 450 node test/wine-audio-completion/boot.mjs 32 control
+          timeout -k 10 450 node test/wine-audio-completion/boot.mjs 32 trace
+          timeout -k 10 450 node test/wine-audio-completion/boot.mjs 32 drain
+          timeout -k 10 450 node test/wine-audio-completion/boot.mjs 32 reset-drop
+          timeout -k 10 450 node test/wine-audio-completion/drop-probe.mjs 32
+      - name: UP64 untouched, trace, bounded-drain, and explicit-drop arms
+        timeout-minutes: 42
+        run: |
+          set -euo pipefail
+          timeout -k 10 450 node test/wine-audio-completion/boot.mjs 64 control
+          timeout -k 10 450 node test/wine-audio-completion/boot.mjs 64 trace
+          timeout -k 10 450 node test/wine-audio-completion/boot.mjs 64 drain
+          timeout -k 10 450 node test/wine-audio-completion/boot.mjs 64 reset-drop
+          timeout -k 10 450 node test/wine-audio-completion/drop-probe.mjs 64
+      - name: Assert causal outputs, per-clip tails, and reset negative control
+        timeout-minutes: 4
+        run: node test/wine-audio-completion/compare.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: winealsa-completion-${{ github.sha }}
+          path: results
+          retention-days: 7
