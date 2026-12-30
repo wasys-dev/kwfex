@@ -65,8 +65,10 @@ int32_t kwfex_thunk_checksum_validate_range(uint64_t buf_len,
                                             uint64_t len,
                                             uint64_t max_len);
 
-// Pure zero-length helper matching THUNK-ABI-CONTRACT-V1.md exactly (no memory
-// access): guest_buf_addr == 0 -> CRC32=0 / ADLER32=1; nonzero -> init_checksum.
+// Pure zero-length helper matching real zlib 1.3 (no memory access):
+// - guest_buf_addr == 0 -> CRC32=0 / ADLER32=1
+// - guest_buf_addr != 0 -> CRC32 preserves init_checksum; ADLER32 reduces
+//   both 16-bit halves mod 65521 (matching zlib adler32(seed, non_null, 0)).
 int32_t kwfex_thunk_svc_empty(uint32_t op,
                               uint64_t guest_buf_addr,
                               uint32_t init_checksum,

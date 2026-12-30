@@ -63,6 +63,12 @@ int32_t kwfex_thunk_svc_empty(uint32_t op,
   }
   if (guest_buf_addr == 0u) {
     *result = (op == (uint32_t)KWFEX_THUNK_SVC_OP_CRC32) ? 0u : 1u;
+  } else if (op == (uint32_t)KWFEX_THUNK_SVC_OP_ADLER32) {
+    // Match real zlib adler32(seed, non_null, 0) empirically verified on zlib 1.3:
+    // both 16-bit halves are reduced mod 65521 (0xfff1) even at len == 0.
+    const uint32_t s1 = (init_checksum & 0xffffu) % 65521u;
+    const uint32_t s2 = ((init_checksum >> 16) & 0xffffu) % 65521u;
+    *result = s1 | (s2 << 16);
   } else {
     *result = init_checksum;
   }

@@ -391,8 +391,9 @@ static void run_zlib_edge_audit(const struct kwfex_thunk_checksum_config *cfg) {
       check_eq_i32(kwfex_thunk_svc_empty(op, UINT64_C(0x1000), seed, &emp_nn), KWFEX_THUNK_SVC_OK, "audit empty helper nn");
       if (emp_null != z_null || emp_nn != z_nn) {
         ++empty_divergences;
-        printf("DIVERGENCE empty %s seed=0x%08x: z_null=0x%08x emp_null=0x%08x z_nn=0x%08x emp_nn=0x%08x\n",
-               opn, seed, z_null, emp_null, z_nn, emp_nn);
+        fprintf(stderr, "FAIL: empty %s seed=0x%08x: z_null=0x%08x emp_null=0x%08x z_nn=0x%08x emp_nn=0x%08x\n",
+                opn, seed, z_null, emp_null, z_nn, emp_nn);
+        ++g_failures;
       } else if (seed == 0u || seed == 0x12345678u || seed == 0x0000fff1u || seed == 0xffffffffu) {
         printf("OK empty %s seed=0x%08x: z_null=0x%08x z_nn=0x%08x\n", opn, seed, z_null, z_nn);
       }
