@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {writeFileSync} from "node:fs";
 
-// Synchronous observation of real kwsnd output only. No injected playback.
+// Synchronous observation of real kwsnd output only. No injected playback or queued output latency.
 export function observePCM() {
   const hash=createHash("sha256");
   let frames=0, active=0, ramps=0, badFormat=0, last=null, peak=0;
@@ -17,7 +17,7 @@ export function observePCM() {
       frames+=n;
       if(f.rate!==48000 || f.format!==2 || f.channels!==2 || f.frameBytes!==4) {
         badFormat++;
-        return n;
+        return 0;
       }
       const v=new DataView(data.buffer,data.byteOffset,data.byteLength);
       for(let i=0;i<n;i++) {
@@ -28,7 +28,7 @@ export function observePCM() {
         if(last!==null && Math.abs(a-last-160)<=2 && Math.abs(a-b)<=2) ramps++;
         last=a;
       }
-      return n;
+      return 0;
     },
   };
   return {sound,finish(path) {
