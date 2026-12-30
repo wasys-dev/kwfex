@@ -1,0 +1,54 @@
+# ABI 10 official Wine page entry
+
+This entry reuses the immutable ABI 10 assets from kwfex PR #91 and the official page at `pithings/unkernel@242405bba3ba617b63044c03e6d7d8ce53bf82f1`. It does not build a new Debian image or graphics stack. The workflow downloads and verifies the #91 bundle, stages those same files into the pinned upstream checkout, runs upstream `test/wine/page-check.mjs`, and reuses #91's machine-close oracle.
+
+## Pinned inputs
+
+- Upstream: `242405bba3ba617b63044c03e6d7d8ce53bf82f1` (ABI 10).
+- CPU artifact: run `52771126678`, artifact `18250663215`, `UP` kernels from the same upstream pin.
+- Frozen bundle: PR #91, commit `5818e352938ab3672dcca3afe51a74030d5cd82c`, run `52817083327`, artifact `18270370386`, digest `sha256:4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b`.
+- The earlier #91 bundle `18263729044` (run `52806943942`) is superseded and not consumed. Its artifact digest is recorded in `contract.json`.
+- Z2's read-only ABI 10 validator is pinned to `wasys@5a7c21213a81c88c4e3b17be309466998909e0a5`, artifact `18248628645`.
+
+`contract.json` records the exact hashes and paths for the CPU kernels, Debian image, kernel wasm, Wine disks, host source archive, Naga wasm, both ICDs, and the x86 probe PE. CI checks the bundle manifest with the frozen #91 verifier and the pinned Z2 ABI 10 contract before staging anything.
+
+## Official stock-page reference
+
+The upstream page at this pin selects `proton-arm64` and FEX. Its Wine Unix ELF is AArch64 and the guest ICD is the arm64 build with library path `/usr/lib/kw/libvulkan_kw.so`. The page uses wland and its Xwayland relay (`DISPLAY=:1`, `winex11.drv` by default); the unmodified page checker exercises browser typing, a mouse-opened menu, and Save As. `kw-wine-env` retains the normal ALSA setup and configures `dmix` when the guest sound device is present. The run does not set `KW_WINE_SOUND=null` or claim that the browser test measured audio output.
+
+The CI command is the upstream page check, using one CPU because the frozen #91 artifact is the UP profile, and asking the page checker to relaunch its first tile:
+
+```sh
+node --experimental-strip-types test/wine/page-check.mjs \
+  --gpu --cpus 1 --mem 2048 --tiles wine --again \
+  --shots "$RUNNER_TEMP/official-page-shots" --timeout 1800 --verbose
+```
+
+The page-check result is kept distinct from the machine-close proof. The latter invokes the exact frozen #91 `test/abi10-vk-bundle/machine-close.mjs` with the same kernel, Debian root, and Wine disks. It requires `C3_GUEST_POWERDOWN`, awaits `vm.exited`, checks `{ code: 0, kind: "halt", reason: "halt" }` twice, and fails if it calls `vm.stop()` to force completion. This avoids describing browser-process termination as guest poweroff.
+
+On Actions' software renderer, report `rendererClass: "swiftshader_functional_only"` and `perfClaimAllowed: false`. No renderer timing is an acceptance result.
+
+## Matched x86-64 desktop-relay contract
+
+For an x86 Thunk comparison, keep the existing official-page `KW.vm` and its wland/Xwayland, browser input, and ALSA route. Use the same x86 flavour, DXVK, ICD, and page VM in both arms. The selected ready asset is `wow64` from #91: its Unix ELF is x86-64, `kw-wine-env wow64` selects `VK_DRIVER_FILES=/usr/lib/kw/x86_64/kw_icd.json`, and that JSON names `/usr/lib/kw/x86_64/libvulkan_kw.so`. The pinned `dxvk-1` payload is DXVK 1.10.3 (`8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6`).
+
+After the app page has created the VM, generate the safe guest command for the consumer's program and call it through that same page instance:
+
+```sh
+node test/abi10-official-page/relay-command.mjs \
+  --flavour wow64 --program /game/your-probe.exe -- --your-argument
+```
+
+The JSON result contains a `vmExec.configureDxvk` command and a separate `vmExec.launchProgram` command. Run the setup once on that prefix, then use the launch command in each comparison arm through the same `KW.vm.exec("sh", ["-lc", launchProgram], { timeout: 300000 })` page instance. `vmExec.guestCommand` is the convenience setup-plus-launch sequence for one-off use. Keep the page VM alive while the consumer observes its window and sends input. The helper's `proton-x86_64` option describes the upstream selector and dual x86_64/i386 ICD list, but #91 does not contain that Wine asset; it is rejected as an asset claim until a separately pinned matching disk is supplied. Do not compare the stock `proton-arm64` page timings with the x86 route.
+
+`#94 @ e76bcdbe` remains an optional device-only workaround. If a measured device needs it at `maxVertexAttributes=16`, apply the same workaround to both x86 arms and record its exact input. It is not enabled by this entry.
+
+The frozen #91 browser evidence also has a known D3D9 failure: `vkCreateGraphicsPipelines` rejected shader location 16 at a device limit of 16, and the expected green pixel was the clear color `[51, 102, 204]`. D3D11 passed on that run. This came from #91's separate browser smoke, not from an official-page x86 attachment; the shared entry does not claim otherwise.
+
+## Consumers
+
+- Z3 uses the official stock page and its actual page-to-wland browser input path for the game scenario.
+- C1 uses the same stock page's normal mixer configuration for the single audio-tail reproduction.
+- Z2 consumes `contract.json`, route verification output, per-stage page logs, the x86 launch JSON, and machine-close report. It must preserve the architecture and renderer labels above.
+
+The route checker verifies only pinned source/configuration. It explicitly does not claim that this workflow has executed an x86 application through the official page VM; that remains a consumer launch using the published helper contract.

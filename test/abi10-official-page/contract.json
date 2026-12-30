@@ -1,0 +1,129 @@
+{
+  "schemaVersion": 1,
+  "abi": 10,
+  "unkernelPin": "242405bba3ba617b63044c03e6d7d8ce53bf82f1",
+  "cpuArtifact": {
+    "repository": "wasys-dev/kwfex",
+    "runId": "52771126678",
+    "artifactId": "18250663215",
+    "artifactName": "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a",
+    "artifactSha256": "f302c6899311a11e33244b1fa8fdf54877a7a2d006a8ceb03950fb6641d283af",
+    "kernel32Path": "cpu/kernel32.wasm",
+    "kernel32Sha256": "c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3",
+    "kernel64Path": "cpu/kernel64.wasm",
+    "kernel64Sha256": "53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c"
+  },
+  "frozenBundle": {
+    "pullRequest": 91,
+    "commit": "5818e352938ab3672dcca3afe51a74030d5cd82c",
+    "runId": "52817083327",
+    "bundleArtifact": {
+      "artifactId": "18270370386",
+      "artifactName": "abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186",
+      "artifactSha256": "4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b",
+      "manifestPath": "abi10-bundle-manifest.json",
+      "manifestSha256": "d6f149c5137733168c3650c5f759cea474eab6b7b761027ae7c01f7d8713a250"
+    },
+    "browserEvidenceArtifact": {
+      "artifactId": "18269222286",
+      "artifactName": "abi10-vk-browser-evidence-52817083327-1",
+      "artifactSha256": "d4ab3c9b99ccef88f4bcb8ca07bd56e8e498ca926bdab1285c3389d4b42b4e8a"
+    },
+    "supersededBundleArtifact": {
+      "artifactId": "18263729044",
+      "runId": "52806943942",
+      "artifactName": "abi10-vk-bundle-f5ee91729e99cc75e61eda31f9aba119d4c09d35",
+      "artifactSha256": "f51cc1b553d6cca8f695af739905aacd45ccfe44c670f7b798fd1b3c2c4f9793"
+    },
+    "components": [
+      {
+        "path": "components/unkernel.wasm",
+        "sha256": "e3d76c07ff9efeb4ba1ff2016edd0edd07358f012686aab87d937cf79f22195c"
+      },
+      {
+        "path": "components/debian.erofs",
+        "sha256": "b70e8f6c68b8a301aa472817cbbf72278aafe800a91fea345b19f0c3eb0b37cd"
+      },
+      {
+        "path": "components/wine-data.img",
+        "sha256": "f865e8e8815359c5d4429aeba4c1dd7e433a9457bc1019d74dbebfd3d51b8996"
+      },
+      {
+        "path": "components/wine-opt.ext4",
+        "sha256": "97096adaae7f30470743d83dc878f3c0d578bf3903b2635a768ee4d37e95031d"
+      },
+      {
+        "path": "components/host-runtime-source.tar.gz",
+        "sha256": "032035f1cc2b80aaf8bf14792361cf15f4cff42c31534a56d75a53350abcb13f"
+      },
+      {
+        "path": "components/kwvk-naga.wasm",
+        "sha256": "5065315bdbd3c697523bfad5ea46c8a75856663a396cc23596f7d01df3b96e21"
+      },
+      {
+        "path": "components/libvulkan_kw-arm64.so",
+        "sha256": "2809e7b3e118b7745bdbdc8b0833103a26b3aad40f681d398a834c0f62462419"
+      },
+      {
+        "path": "components/kw_icd-arm64.json",
+        "sha256": "e16448da5305f08751435c3ea069e104b3d668fe66f7d80da950b0de7c0ab4b7"
+      },
+      {
+        "path": "components/libvulkan_kw.so",
+        "sha256": "2f33eca72da14c1d38ceb0a5bcafda5a8ab46f8f1f5fb5bfe53e9a2b0c10ea5b"
+      },
+      {
+        "path": "components/kw_icd.json",
+        "sha256": "743ac893d43f70bb22bec4c21667302f2b329f685b9651447b2acecb5f0d1896"
+      },
+      {
+        "path": "components/kwd3d-x86_64.exe",
+        "sha256": "dc153d47a52403b981c0bfb47f84ffd24320186e07c73d657a6deb9dbd5dcc4d"
+      }
+    ]
+  },
+  "z2Contract": {
+    "repository": "wasys-dev/wasys",
+    "commit": "5a7c21213a81c88c4e3b17be309466998909e0a5",
+    "artifactId": "18248628645"
+  },
+  "officialStockPage": {
+    "entry": "test/wine/page-check.mjs",
+    "flavour": "proton-arm64",
+    "translator": "FEX",
+    "unixElfArchitecture": "aarch64",
+    "icdArchitecture": "arm64",
+    "icdLibraryPath": "/usr/lib/kw/libvulkan_kw.so",
+    "display": "wland with Xwayland, DISPLAY=:1, winex11.drv default",
+    "input": "upstream web page input through wland; page-check verifies typing, mouse menu, and Save As",
+    "audio": "normal kw-wine-env ALSA configuration with dmix when /dev/snd/pcmC0D0p is present; no null-sound override",
+    "swiftshader": {
+      "rendererClass": "swiftshader_functional_only",
+      "perfClaimAllowed": false
+    }
+  },
+  "matchedX86DesktopRelay": {
+    "selectedFlavour": "wow64",
+    "unixElfArchitecture": "x86_64",
+    "icdArchitecture": "x86_64",
+    "icdEnvironment": "VK_DRIVER_FILES=/usr/lib/kw/x86_64/kw_icd.json",
+    "icdLibraryPath": "/usr/lib/kw/x86_64/libvulkan_kw.so",
+    "dxvkVersion": "1.10.3",
+    "dxvkSha256": "8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6",
+    "relay": "the same already-running official-page KW.vm, wland, Xwayland, input path, and ALSA/dmix configuration",
+    "frozenBundleHasFlavour": "wow64",
+    "protonX8664Alternative": "upstream-supported, but not included in frozen #91 wine-opt.ext4; do not select without a separately pinned matching asset",
+    "knownFrozen91D3D9Blocker": "DXVK D3D9 on the #91 browser smoke failed: shader location 16 exceeds maxVertexAttributes 16; green triangle readback was the clear color 51,102,204. D3D11 passed; this is not an official-page attachment result.",
+    "deviceWorkaround": "#94 @ e76bcdbe is optional only on affected maxVertexAttributes=16 devices and must be identical in both x86 comparison arms"
+  },
+  "machineCloseOracle": {
+    "source": "frozen #91 test/abi10-vk-bundle/machine-close.mjs and pinned upstream test/wine/vm.mjs",
+    "expectedExit": {
+      "code": 0,
+      "kind": "halt",
+      "reason": "halt"
+    },
+    "requiredGuestMarker": "C3_GUEST_POWERDOWN",
+    "requiredHostStop": false
+  }
+}

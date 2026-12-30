@@ -1,0 +1,235 @@
+name: ABI 10 official Wine page entry (C3)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/abi10-official-page.yml'
+      - 'test/abi10-official-page/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  official-page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      UNKERNEL_PIN: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+      FROZEN_RUN_ID: '52817083327'
+      FROZEN_ARTIFACT_ID: '18270370386'
+      FROZEN_ARTIFACT_NAME: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+      FROZEN_ARTIFACT_DIGEST: sha256:4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b
+      MANIFEST_SHA256: d6f149c5137733168c3650c5f759cea474eab6b7b761027ae7c01f7d8713a250
+      Z2_WASYS_PIN: 5a7c21213a81c88c4e3b17be309466998909e0a5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned upstream page source read only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - name: Check out frozen bundle verifier and Z2 contract read only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 5818e352938ab3672dcca3afe51a74030d5cd82c
+          path: vendor/c3-frozen-bundle
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/wasys
+          ref: 5a7c21213a81c88c4e3b17be309466998909e0a5
+          path: vendor/z2-wasys
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.14.0
+
+      - name: Restore the pinned upstream pnpm store cache
+        id: pnpm-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/pnpm/store
+          key: c3-official-page-pnpm-${{ runner.os }}-${{ hashFiles('vendor/unkernel/pnpm-lock.yaml') }}
+
+      - name: Install pinned upstream web dependencies
+        timeout-minutes: 20
+        working-directory: vendor/unkernel
+        run: |
+          set -euo pipefail
+          ./setup.sh --check
+          pnpm install --frozen-lockfile
+
+      - name: Save upstream pnpm store cache
+        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/pnpm/store
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+
+      - name: Locate hosted Chrome
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version | tee out-chrome-version.txt
+          echo "CHROME=$chrome" >> "$GITHUB_ENV"
+
+      - name: Install the SHA-512 pinned Playwright driver
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/playwright-core-1.58.2.tgz"
+          curl --fail --silent --show-error --location --max-time 45 \
+            https://registry.npmjs.org/playwright-core/-/playwright-core-1.58.2.tgz -o "$archive"
+          test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = \
+            'yZkEtftgwS8CsfYo7nm0KE8jsvm6i/PTgVtB8DL726wNf6H2IMsDuxCpJj59KDaxCtSnrWan2AeDqM7JBaultg=='
+          mkdir -p vendor/unkernel/node_modules/playwright-core
+          tar -xzf "$archive" --strip-components=1 -C vendor/unkernel/node_modules/playwright-core
+
+      - name: Verify the frozen #91 artifact identity before download
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/wasys-dev/kwfex/actions/runs/$FROZEN_RUN_ID/artifacts" > "$RUNNER_TEMP/frozen-artifacts.json"
+          jq -e --argjson id "$FROZEN_ARTIFACT_ID" --arg name "$FROZEN_ARTIFACT_NAME" --arg digest "$FROZEN_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/frozen-artifacts.json" >/dev/null
+
+      - name: Download the frozen #91 bundle from its original Actions run
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/kwfex
+          run-id: '52817083327'
+          github-token: ${{ github.token }}
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: out/abi10-bundle
+
+      - name: Verify the exact bundle manifest and all component hashes
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$MANIFEST_SHA256" out/abi10-bundle/abi10-bundle-manifest.json | sha256sum -c -
+          node --experimental-strip-types \
+            vendor/c3-frozen-bundle/test/abi10-vk-bundle/verify-manifest.mjs \
+            out/abi10-bundle/abi10-bundle-manifest.json out/abi10-bundle \
+            vendor/z2-wasys/integration/abi10-dxvk-browser
+          jq -e --arg pin "$UNKERNEL_PIN" --arg dxvk '1.10.3' \
+            '.abi == 10 and .unkernelPin == $pin and .guestArch == "x86_64" and .flavour == "wow64" and .dxvkVersion == $dxvk' \
+            out/abi10-bundle/abi10-bundle-manifest.json >/dev/null
+
+      - name: Stage the unchanged #91 page runtime assets
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          bundle="$GITHUB_WORKSPACE/out/abi10-bundle/components"
+          build="$GITHUB_WORKSPACE/vendor/unkernel/vendor/build"
+          mkdir -p "$build/bundle" "$build/distro" "$build/wine" "$build/vk/x86_64"
+          cp "$bundle/unkernel.wasm" "$build/bundle/unkernel.wasm"
+          cp "$bundle/debian.erofs" "$build/distro/debian.erofs"
+          cp "$bundle/wine-data.img" "$build/wine/wine-data.img"
+          cp "$bundle/wine-opt.ext4" "$build/wine/wine-opt.ext4"
+          cp "$bundle/kwvk-naga.wasm" "$build/vk/kwvk-naga.wasm"
+          cp "$bundle/libvulkan_kw-arm64.so" "$build/vk/libvulkan_kw.so"
+          cp "$bundle/kw_icd-arm64.json" "$build/vk/kw_icd.json"
+          cp "$bundle/libvulkan_kw.so" "$build/vk/x86_64/libvulkan_kw.so"
+          cp "$bundle/kw_icd.json" "$build/vk/x86_64/kw_icd.json"
+          sha256sum "$build/bundle/unkernel.wasm" "$build/distro/debian.erofs" \
+            "$build/wine/wine-data.img" "$build/wine/wine-opt.ext4" \
+            "$build/vk/libvulkan_kw.so" "$build/vk/x86_64/libvulkan_kw.so" \
+            > out/staged-assets.sha256
+
+      - name: Verify the stock page and matched relay contract
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types test/abi10-official-page/verify-route.mjs \
+            --upstream vendor/unkernel --out out/route-contract.json
+          node test/abi10-official-page/relay-command.mjs \
+            --flavour wow64 --program /game/consumer-probe.exe > out/x86-relay-launch-contract.json
+          cat out/route-contract.json
+          cat out/x86-relay-launch-contract.json
+
+      - name: Run the unmodified official upstream Wine page check
+        timeout-minutes: 130
+        working-directory: vendor/unkernel
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out/official-page-shots"
+          node --experimental-strip-types test/wine/page-check.mjs \
+            --gpu --cpus 1 --mem 2048 --tiles wine --again \
+            --shots "$GITHUB_WORKSPACE/out/official-page-shots" --timeout 1800 --verbose \
+            2>&1 | tee "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'PASS wine typing' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'PASS wine menu by mouse' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'PASS wine Save As' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'wine again' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'all passed' "$GITHUB_WORKSPACE/out/official-page.log"
+
+      - name: Reuse #91 strict guest machine-close oracle
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types \
+            vendor/c3-frozen-bundle/test/abi10-vk-bundle/machine-close.mjs \
+            --kernel out/abi10-bundle/components/unkernel.wasm \
+            --distro out/abi10-bundle/components/debian.erofs \
+            --data out/abi10-bundle/components/wine-data.img \
+            --wine-opt out/abi10-bundle/components/wine-opt.ext4 \
+            --upstream vendor/unkernel --out out/machine-close/report.json
+
+      - name: Record renderer classification and page/close evidence summary
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          renderer=unknown
+          if test -f out/official-page.log; then
+            if grep -Fq SwiftShader out/official-page.log; then renderer=swiftshader_functional_only; fi
+            if grep -Fq "the host's GPU" out/official-page.log; then renderer=host_gpu_functional_only; fi
+          fi
+          jq -n \
+            --arg upstream "$UNKERNEL_PIN" \
+            --arg bundleArtifactId "$FROZEN_ARTIFACT_ID" \
+            --arg bundleArtifactDigest "$FROZEN_ARTIFACT_DIGEST" \
+            --arg rendererClass "$renderer" \
+            --arg pageLogPresent "$(test -f out/official-page.log && echo true || echo false)" \
+            --arg closeReportPresent "$(test -f out/machine-close/report.json && echo true || echo false)" \
+            '{abi:10, upstreamPin:$upstream, bundleArtifactId:$bundleArtifactId, bundleArtifactDigest:$bundleArtifactDigest, rendererClass:$rendererClass, perfClaimAllowed:false, officialPageLogPresent:($pageLogPresent == "true"), machineCloseReportPresent:($closeReportPresent == "true")}' \
+            > out/summary.json
+
+      - name: Upload page, x86 relay contract, asset provenance, and close logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi10-official-page-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/official-page.log
+            out/official-page-shots/**
+            out/route-contract.json
+            out/x86-relay-launch-contract.json
+            out/staged-assets.sha256
+            out/machine-close/**
+            out/summary.json
+            test/abi10-official-page/contract.json
+            test/abi10-official-page/README.md
+            out-chrome-version.txt
+          retention-days: 14
+          if-no-files-found: warn
