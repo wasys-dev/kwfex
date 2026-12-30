@@ -27,9 +27,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/glibc-preload"
-          docker pull --platform linux/amd64 debian:bookworm-slim
-          BASE_IMAGE_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' debian:bookworm-slim)"
-          test -n "$BASE_IMAGE_DIGEST"
+          BASE_IMAGE_DIGEST=debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+          docker pull --platform linux/amd64 "$BASE_IMAGE_DIGEST"
           docker run --rm --platform linux/amd64 \
             -e "BASE_IMAGE_DIGEST=$BASE_IMAGE_DIGEST" \
             -v "$GITHUB_WORKSPACE:/workspace:ro" \
@@ -39,7 +38,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: thunk-guest-glibc-bookworm-x86_64-${{ github.sha }}
+          name: thunk-guest-glibc-bookworm-fast-x86_64-${{ github.sha }}
           path: ${{ runner.temp }}/glibc-preload/
           retention-days: 14
           if-no-files-found: error

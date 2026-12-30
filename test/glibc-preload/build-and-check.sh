@@ -6,7 +6,8 @@ OUT=${1:?pass the mounted artifact output directory}
 BASE_IMAGE=debian:bookworm-slim
 BASE_IMAGE_DIGEST=${BASE_IMAGE_DIGEST:?pass the pulled amd64 image digest}
 LIBC_PIN=2.36-9+deb12u15
-GUEST_REF=229d6e0cb181ca4b9e4e3d8e5620dad4ea3288bd
+BASELINE_GUEST_REF=229d6e0cb181ca4b9e4e3d8e5620dad4ea3288bd
+FAST_GUEST_REF=c4463d01bd3b2e516a9cbecf6e5add2688e7059d
 ABI_REF=dbc6c9f67f94a13717d0fd072f813eb58d86072d
 SUBMIT_REF=44ccd78ece232cbb20631effffd7af4beb10def2
 WORKSPACE=/workspace
@@ -40,51 +41,65 @@ esac
 # into this repository or edited by this workflow.
 git init -q "$TMP/kwfex"
 git -C "$TMP/kwfex" remote add origin https://github.com/wasys-dev/kwfex.git
-git -C "$TMP/kwfex" fetch -q --depth=1 origin "$GUEST_REF"
+git -C "$TMP/kwfex" fetch -q --depth=1 origin "$BASELINE_GUEST_REF"
+git -C "$TMP/kwfex" fetch -q --depth=1 origin "$FAST_GUEST_REF"
 git -C "$TMP/kwfex" fetch -q --depth=1 origin "$ABI_REF"
 git -C "$TMP/kwfex" fetch -q --depth=1 origin "$SUBMIT_REF"
 
-mkdir -p "$TMP/guest" "$TMP/abi" "$TMP/transport"
-git -C "$TMP/kwfex" archive "$GUEST_REF" thunk/guest \
-  | tar -x -C "$TMP/guest" --strip-components=2
+mkdir -p "$TMP/guest-baseline" "$TMP/guest-fast" "$TMP/abi" "$TMP/transport"
+git -C "$TMP/kwfex" archive "$BASELINE_GUEST_REF" thunk/guest \
+  | tar -x -C "$TMP/guest-baseline" --strip-components=2
+git -C "$TMP/kwfex" archive "$FAST_GUEST_REF" thunk/guest \
+  | tar -x -C "$TMP/guest-fast" --strip-components=2
 git -C "$TMP/kwfex" archive "$ABI_REF" thunk/abi \
   | tar -x -C "$TMP/abi" --strip-components=2
 git -C "$TMP/kwfex" archive "$SUBMIT_REF" upstream/transport/submit.c \
   | tar -x -C "$TMP/transport" --strip-components=2
 
-test -s "$TMP/guest/kwfex_zlib_thunk.h"
-test -s "$TMP/guest/kwfex_zlib_thunk.c"
-test -s "$TMP/guest/kwfex_zlib_preload.c"
-test -s "$TMP/guest/kwfex_zlib_preload_probe.c"
+for guest in "$TMP/guest-baseline" "$TMP/guest-fast"; do
+  test -s "$guest/kwfex_zlib_thunk.h"
+  test -s "$guest/kwfex_zlib_thunk.c"
+  test -s "$guest/kwfex_zlib_preload.c"
+  test -s "$guest/kwfex_zlib_preload_probe.c"
+done
 test -s "$TMP/abi/kwfex_thunk_abi_v1.h"
 test -s "$TMP/transport/submit.c"
 
-# Both shared objects use H3 #46, C1 #49's single canonical header in
-# static-inline mode, and Desktop #50's pinned submit implementation.
-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
-  -I"$TMP/guest" -I"$TMP/abi" \
-  -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS=1 \
-  -DKWFEX_THUNK_USE_CANONICAL_ABI_V1=1 \
-  -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
-  "$TMP/guest/kwfex_zlib_thunk.c" \
-  "$TMP/guest/kwfex_zlib_preload.c" \
-  "$TMP/transport/submit.c" \
-  -pthread -Wl,--as-needed -Wl,--no-undefined -static-libgcc \
-  -Wl,--version-script="$WORKSPACE/test/glibc-preload/exports.map" \
-  -o "$OUT/libkwfex_zlib_thunk_glibc.so"
+# Build the pinned #46 baseline and #60 fast wrapper as distinct controls.
+# Both use C1 #49's canonical header in static-inline mode and Desktop #50's
+# pinned submit implementation. Only probe variants include the stats TU.
+build_pair() {
+  guest=$1
+  production=$2
+  probe=$3
+  common="-std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared"
+  gcc $common -I"$guest" -I"$TMP/abi" \
+    -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS=1 \
+    -DKWFEX_THUNK_USE_CANONICAL_ABI_V1=1 \
+    -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
+    "$guest/kwfex_zlib_thunk.c" \
+    "$guest/kwfex_zlib_preload.c" \
+    "$TMP/transport/submit.c" \
+    -pthread -Wl,--as-needed -Wl,--no-undefined -static-libgcc \
+    -Wl,--version-script="$WORKSPACE/test/glibc-preload/exports.map" \
+    -o "$OUT/$production"
+  gcc $common -I"$guest" -I"$TMP/abi" \
+    -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS=1 \
+    -DKWFEX_THUNK_USE_CANONICAL_ABI_V1=1 \
+    -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
+    "$guest/kwfex_zlib_thunk.c" \
+    "$guest/kwfex_zlib_preload.c" \
+    "$TMP/transport/submit.c" \
+    "$guest/kwfex_zlib_preload_probe.c" \
+    -pthread -Wl,--as-needed -Wl,--no-undefined -static-libgcc \
+    -Wl,--version-script="$WORKSPACE/test/glibc-preload/exports.map" \
+    -o "$OUT/$probe"
+}
 
-gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
-  -I"$TMP/guest" -I"$TMP/abi" \
-  -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS=1 \
-  -DKWFEX_THUNK_USE_CANONICAL_ABI_V1=1 \
-  -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
-  "$TMP/guest/kwfex_zlib_thunk.c" \
-  "$TMP/guest/kwfex_zlib_preload.c" \
-  "$TMP/transport/submit.c" \
-  "$TMP/guest/kwfex_zlib_preload_probe.c" \
-  -pthread -Wl,--as-needed -Wl,--no-undefined -static-libgcc \
-  -Wl,--version-script="$WORKSPACE/test/glibc-preload/exports.map" \
-  -o "$OUT/libkwfex_zlib_thunk_glibc_probe.so"
+build_pair "$TMP/guest-baseline" \
+  libkwfex_zlib_thunk_glibc.so libkwfex_zlib_thunk_glibc_probe.so
+build_pair "$TMP/guest-fast" \
+  libkwfex_zlib_thunk_glibc_fast.so libkwfex_zlib_thunk_glibc_fast_probe.so
 
 audit_elf() {
   so=$1
@@ -92,6 +107,7 @@ audit_elf() {
   audit="$OUT/$label.readelf.txt"
   readelf -h -d -V "$so" > "$audit"
   grep -q 'Class:.*ELF64' "$audit"
+  grep -q 'Type:.*DYN' "$audit"
   grep -q 'Machine:.*X86-64' "$audit"
 
   needed=$(readelf -d "$so" \
@@ -134,8 +150,10 @@ audit_elf() {
     "$label" "$max_glibc"
 }
 
-audit_elf "$OUT/libkwfex_zlib_thunk_glibc.so" production
-audit_elf "$OUT/libkwfex_zlib_thunk_glibc_probe.so" probe
+audit_elf "$OUT/libkwfex_zlib_thunk_glibc.so" baseline-production
+audit_elf "$OUT/libkwfex_zlib_thunk_glibc_probe.so" baseline-probe
+audit_elf "$OUT/libkwfex_zlib_thunk_glibc_fast.so" fast-production
+audit_elf "$OUT/libkwfex_zlib_thunk_glibc_fast_probe.so" fast-probe
 
 run_python_case() {
   mode=$1
@@ -162,8 +180,54 @@ run_python_case() {
 run_python_case 0
 run_python_case 1
 
-PROD_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc.so" | awk '{print $1}')
-PROBE_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc_probe.so" | awk '{print $1}')
+run_fast_production_case() {
+  min_bytes=$1
+  log="$OUT/fast-production-min-$min_bytes.python.log"
+  KWFEX_THUNK_ZLIB=1 \
+  KWFEX_THUNK_ZLIB_MIN_BYTES="$min_bytes" \
+  LD_PRELOAD="$OUT/libkwfex_zlib_thunk_glibc_fast.so" \
+    python3 "$WORKSPACE/test/glibc-preload/python_fast_sanity.py" > "$log" 2>&1
+  cat "$log"
+  grep -qF "GLIBC_PRELOAD_FAST_PRODUCTION_BULK_PASS threshold=$min_bytes calls=804" "$log"
+}
+
+run_fast_probe_case() {
+  label=$1
+  mode=$2
+  min_bytes=$3
+  expected=$4
+  stats="$OUT/fast-$label.stats.txt"
+  log="$OUT/fast-$label.python.log"
+  KWFEX_THUNK_ZLIB="$mode" \
+  KWFEX_THUNK_ZLIB_MIN_BYTES="$min_bytes" \
+  KWFEX_THUNK_STATS_DUMP=1 \
+  KWFEX_THUNK_STATS_FILE="$stats" \
+  LD_PRELOAD="$OUT/libkwfex_zlib_thunk_glibc_fast_probe.so" \
+    python3 "$WORKSPACE/test/glibc-preload/python_fast_probe.py" > "$log" 2>&1
+  cat "$log"
+  cat "$stats"
+  grep -qF 'GLIBC_PRELOAD_FAST_PROBE_CHECKSUMS_PASS calls=4 bytes=36' "$log"
+  grep -Eq "$expected" "$stats"
+  grep -Eq 'thunk_ok=0 .*bytes_thunked=0 .*fallback_builtin_sw=0' "$stats"
+}
+
+run_fast_production_case 10
+run_fast_production_case 4096
+run_fast_probe_case disabled 0 10 \
+  'calls_total=4 thunk_ok=0 .*fallback_disabled=4 fallback_unavailable=0 .*fallback_builtin_sw=0 fallback_below_threshold=0 bytes_fallback=36'
+run_fast_probe_case min10 1 10 \
+  'calls_total=4 thunk_ok=0 .*fallback_disabled=0 fallback_unavailable=0 .*fallback_builtin_sw=0 fallback_below_threshold=4 bytes_fallback=36'
+run_fast_probe_case min9 1 9 \
+  'calls_total=4 thunk_ok=0 .*fallback_disabled=0 fallback_unavailable=4 .*fallback_builtin_sw=0 fallback_below_threshold=0 bytes_fallback=36'
+
+printf '%s\n' 'GLIBC_PRELOAD_FAST_DISABLED_PASS fallback_disabled=4 thunk_ok=0 bytes_thunked=0 fallback_builtin_sw=0'
+printf '%s\n' 'GLIBC_PRELOAD_FAST_MIN10_PASS fallback_below_threshold=4 fallback_unavailable=0 thunk_ok=0 bytes_thunked=0 fallback_builtin_sw=0'
+printf '%s\n' 'GLIBC_PRELOAD_FAST_MIN9_PASS fallback_below_threshold=0 fallback_unavailable=4 thunk_ok=0 bytes_thunked=0 fallback_builtin_sw=0'
+
+BASELINE_PROD_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc.so" | awk '{print $1}')
+BASELINE_PROBE_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc_probe.so" | awk '{print $1}')
+FAST_PROD_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc_fast.so" | awk '{print $1}')
+FAST_PROBE_SHA=$(sha256sum "$OUT/libkwfex_zlib_thunk_glibc_fast_probe.so" | awk '{print $1}')
 cat > "$OUT/metadata.json" <<EOF
 {
   "schema_version": 1,
@@ -176,13 +240,17 @@ cat > "$OUT/metadata.json" <<EOF
   "gcc_version": "$GCC_VERSION",
   "binutils_version": "$BINUTILS_VERSION",
   "zlib1g_version": "$ZLIB_VERSION",
-  "guest_ref": "$GUEST_REF",
+  "guest_ref": "$FAST_GUEST_REF",
+  "baseline_guest_ref": "$BASELINE_GUEST_REF",
+  "fast_guest_ref": "$FAST_GUEST_REF",
   "abi_ref": "$ABI_REF",
   "submit_ref": "$SUBMIT_REF",
   "abi_mode": "KWFEX_THUNK_ABI_V1_STATIC_INLINE=1",
   "files": {
-    "libkwfex_zlib_thunk_glibc.so": "$PROD_SHA",
-    "libkwfex_zlib_thunk_glibc_probe.so": "$PROBE_SHA"
+    "libkwfex_zlib_thunk_glibc.so": "$BASELINE_PROD_SHA",
+    "libkwfex_zlib_thunk_glibc_probe.so": "$BASELINE_PROBE_SHA",
+    "libkwfex_zlib_thunk_glibc_fast.so": "$FAST_PROD_SHA",
+    "libkwfex_zlib_thunk_glibc_fast_probe.so": "$FAST_PROBE_SHA"
   }
 }
 EOF
@@ -190,6 +258,8 @@ python3 -m json.tool "$OUT/metadata.json" > /dev/null
 (cd "$OUT" && sha256sum \
   libkwfex_zlib_thunk_glibc.so \
   libkwfex_zlib_thunk_glibc_probe.so \
+  libkwfex_zlib_thunk_glibc_fast.so \
+  libkwfex_zlib_thunk_glibc_fast_probe.so \
   metadata.json > SHA256SUMS)
 cat "$OUT/metadata.json"
 cat "$OUT/SHA256SUMS"
