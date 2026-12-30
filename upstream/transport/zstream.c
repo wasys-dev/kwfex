@@ -54,7 +54,10 @@ void kwfex_zstep(void *ctx, uint64_t owner, uint64_t token, uint32_t cmd,
     if (op <= OPEN_I) {
         int bits = (int8_t)(cmd >> 8);
         int level = (int8_t)(cmd >> 16);
-        if (s || (bits != 15 && bits != -15 && bits != 31 && (def || bits != 47))) return;
+        // Preserve the full windowBits value. In auto mode Node passes
+        // 32 (derive the window from the header), not 47 (fixed maximum).
+        const int automatic = !def && (bits == 32 || bits == 47);
+        if (s || (bits != 15 && bits != -15 && bits != 31 && !automatic)) return;
         if (!empty) { reply[0] = (uint32_t)Z_MEM_ERROR; return; }
         s = empty;
         s->top = 0;

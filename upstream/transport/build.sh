@@ -51,6 +51,6 @@ zig cc -target x86_64-linux-musl -O2 -static -pthread -DZ_SOLO \
   z/{adler32,crc32,zutil}.c -o "$dir/init"
 cd "$dir"
 printf '%s\n' "unkernel=$ref" profile=up abi=9 thunks=true crc_word_bytes=4 "zlib=$zlib" \
-  "codec=$abi" "guest=$guest" "service=$svc" "reader=$reader" mode=borrow zstream=1 inflate_borrow=1 inflate_reset=1 >build.txt
+  "codec=$abi" "guest=$guest" "service=$svc" "reader=$reader" mode=borrow zstream=1 inflate_borrow=1 inflate_reset=1 inflate_auto32=1 >build.txt
 sha256sum libkwfex.a kw_emu.h build.txt init >SHA256SUMS
 cat build.txt SHA256SUMS
