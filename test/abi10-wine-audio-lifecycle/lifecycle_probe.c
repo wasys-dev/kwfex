@@ -87,15 +87,15 @@ static int play_natural_clip(unsigned tag, uint32_t frames) {
                      unprepare_rc == MMSYSERR_NOERROR) ?
         write_lifecycle_marker("NATURAL_COMPLETE", tag) : ERROR_INVALID_DATA;
     if(marker_rc==0) {
-        fprintf(stderr,"WINE_LIFECYCLE_NATURAL_CLOSE_BEGIN tag=%u\n",tag);
-        fflush(stderr);
+        printf("WINE_LIFECYCLE_NATURAL_CLOSE_BEGIN tag=%u\n",tag);
+        fflush(stdout);
     }
     MMRESULT close_rc = waveOutClose(out);
 
-    fprintf(stderr,"WINE_LIFECYCLE_CLIP tag=%u expected_frames=%u submitted=%u done=%u timed_out=%d marker_rc=%d unprepare_rc=%u close_rc=%u\n",
-            tag, frames, write_rc == MMSYSERR_NOERROR, done, timed_out, marker_rc,
-            unprepare_rc, close_rc);
-    fflush(stderr);
+    printf("WINE_LIFECYCLE_CLIP tag=%u expected_frames=%u submitted=%u done=%u timed_out=%d marker_rc=%d unprepare_rc=%u close_rc=%u\n",
+           tag, frames, write_rc == MMSYSERR_NOERROR, done, timed_out, marker_rc,
+           unprepare_rc, close_rc);
+    fflush(stdout);
     free(pcm);
     if (write_rc != MMSYSERR_NOERROR || !done || timed_out || marker_rc != 0 ||
         unprepare_rc != MMSYSERR_NOERROR || close_rc != MMSYSERR_NOERROR) return 12;
@@ -138,26 +138,28 @@ static int play_reset_clip(unsigned tag, uint32_t frames) {
 
     Sleep(40);
     int active_before = (header.dwFlags & WHDR_DONE) == 0;
-    int marker_rc = active_before ? write_lifecycle_marker("EXPLICIT_RESET", tag) :
+    int marker_rc = active_before ? write_lifecycle_marker("EXPLICIT_RESET_BEGIN", tag) :
         ERROR_INVALID_DATA;
     if(marker_rc==0) {
-        fprintf(stderr,"WINE_LIFECYCLE_RESET_BEGIN tag=%u\n",tag);
-        fflush(stderr);
+        printf("WINE_LIFECYCLE_RESET_BEGIN tag=%u\n",tag);
+        fflush(stdout);
     }
     ULONGLONG reset_start = GetTickCount64();
     MMRESULT reset_rc = waveOutReset(out);
     ULONGLONG reset_ms = GetTickCount64() - reset_start;
+    int marker_end_rc = write_lifecycle_marker("EXPLICIT_RESET_END", tag);
     int done_after = (header.dwFlags & WHDR_DONE) != 0;
     MMRESULT unprepare_rc = done_after ? waveOutUnprepareHeader(out, &header, sizeof(header)) :
         MMSYSERR_ERROR;
     MMRESULT close_rc = waveOutClose(out);
 
-    fprintf(stderr,"WINE_LIFECYCLE_RESET tag=%u expected_frames=%u submitted=1 active_before=%d done_after=%d marker_rc=%d reset_rc=%u reset_latency_ms=%llu unprepare_rc=%u close_rc=%u\n",
-            tag, frames, active_before, done_after, marker_rc, reset_rc,
-            (unsigned long long)reset_ms, unprepare_rc, close_rc);
-    fflush(stderr);
+    printf("WINE_LIFECYCLE_RESET tag=%u expected_frames=%u submitted=1 active_before=%d done_after=%d marker_rc=%d reset_rc=%u reset_latency_ms=%llu marker_end_rc=%d unprepare_rc=%u close_rc=%u\n",
+           tag, frames, active_before, done_after, marker_rc, reset_rc,
+           (unsigned long long)reset_ms, marker_end_rc, unprepare_rc, close_rc);
+    fflush(stdout);
     free(pcm);
     if (!active_before || marker_rc != 0 || reset_rc != MMSYSERR_NOERROR ||
+        marker_end_rc != 0 ||
         !done_after || unprepare_rc != MMSYSERR_NOERROR || close_rc != MMSYSERR_NOERROR)
         return 23;
     return 0;
@@ -171,15 +173,15 @@ int main(void) {
         puts("WINE_LIFECYCLE_ERROR phase=no_waveout_device");
         return 2;
     }
-    fprintf(stderr,"WINE_LIFECYCLE_BEGIN rate=48000 channels=2 format=S16_LE natural_clips=4 reset_clips=1\n");
-    fflush(stderr);
+    printf("WINE_LIFECYCLE_BEGIN rate=48000 channels=2 format=S16_LE natural_clips=4 reset_clips=1\n");
+    fflush(stdout);
     for (size_t i = 0; i < sizeof(natural) / sizeof(natural[0]); i++) {
         int rc = play_natural_clip(natural[i].tag, natural[i].frames);
         if (rc != 0) return rc;
     }
     int reset_rc = play_reset_clip(5, 24000);
     if (reset_rc != 0) return reset_rc;
-    fprintf(stderr,"WINE_LIFECYCLE_EXIT status=0 natural_clips=4 reset_clips=1\n");
-    fflush(stderr);
+    printf("WINE_LIFECYCLE_EXIT status=0 natural_clips=4 reset_clips=1\n");
+    fflush(stdout);
     return 0;
 }

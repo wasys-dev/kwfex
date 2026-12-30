@@ -40,6 +40,8 @@ for(const width of widths) {
     assert.equal(b.tagMismatches,0);
     assert.ok(numericField(terminal,"drain_attempts")>0);
     assert.equal(numericField(terminal,"drain_rc"),0);
+    assert.equal(numericField(terminal,"drain_restore_rc"),0,
+      "natural drain did not restore the ALSA handle's original blocking mode");
     assert.ok(numericField(terminal,"drain_us")<=1000000);
     assert.equal(numericField(terminal,"drop_rc"),0);
     rows.push({width,clipId:id,frames:expected,controlCaptured:a.capturedFrames,
@@ -56,6 +58,7 @@ for(const width of widths) {
       stateBefore:numericField(terminal,"state_before"),
       drainAttempts:numericField(terminal,"drain_attempts"),
       drainRc:numericField(terminal,"drain_rc"),
+      drainRestoreRc:numericField(terminal,"drain_restore_rc"),
       drainUs:numericField(terminal,"drain_us"),
       delayAfterDrain:numericField(terminal,"delay_after_drain"),
       availAfterDrain:numericField(terminal,"avail_after_drain"),

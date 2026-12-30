@@ -26,6 +26,7 @@ struct real_alsa {
     snd_pcm_sframes_t (*avail_update)(snd_pcm_t *);
     int (*delay)(snd_pcm_t *, snd_pcm_sframes_t *);
     snd_pcm_state_t (*state)(snd_pcm_t *);
+    int (*nonblock)(snd_pcm_t *, int);
     int (*drop)(snd_pcm_t *);
     int (*drain)(snd_pcm_t *);
     int (*wait)(snd_pcm_t *, int);
@@ -43,6 +44,7 @@ struct pcm_counter {
     unsigned long long accepted_frames;
     unsigned writei_calls;
     unsigned mmap_commit_calls;
+    int nonblock_mode;
     int used;
 };
 
@@ -59,6 +61,8 @@ static unsigned reset_drain_events;
 static unsigned unclassified_drops;
 static unsigned wine_drain_calls;
 static unsigned bounded_drain_calls;
+static unsigned reset_window_drain_calls;
+static int reset_marker_seen;
 static __thread int inside_bounded_natural_drain;
 
 int snd_pcm_drain(snd_pcm_t *pcm);
@@ -91,6 +95,7 @@ static void resolve_api(void) {
     LOAD(avail_update, "snd_pcm_avail_update");
     LOAD(delay, "snd_pcm_delay");
     LOAD(state, "snd_pcm_state");
+    LOAD(nonblock, "snd_pcm_nonblock");
     LOAD(drop, "snd_pcm_drop");
     LOAD(drain, "snd_pcm_drain");
     LOAD(wait, "snd_pcm_wait");
@@ -105,6 +110,17 @@ static void ensure_api(void) {
 static int enabled(void) {
     const char *value = getenv("KWFEX_WINE_LIFECYCLE_DRAIN");
     return value && strcmp(value, "1") == 0;
+}
+
+static int reset_window_active(void) {
+    char text[96]={0};
+    int fd=open("/tmp/kwfex-wine-lifecycle.signal",O_RDONLY|O_CLOEXEC);
+    if(fd<0) return 0;
+    ssize_t count=read(fd,text,sizeof(text)-1);
+    (void)close(fd);
+    if(count<=0) return 0;
+    text[count]='\0';
+    return strncmp(text,"EXPLICIT_RESET_BEGIN",20)==0;
 }
 
 static void emit(const char *format, ...) {
@@ -124,14 +140,22 @@ static const char *consume_marker(char *text, size_t capacity) {
     int saved_errno = errno;
     (void)close(fd);
     errno = saved_errno;
-    (void)unlink(path);
-    if (count <= 0) return "invalid";
+    if (count <= 0) { (void)unlink(path); return "invalid"; }
     text[count] = '\0';
     for (ssize_t i = 0; i < count; i++) {
         if (text[i] == '\n' || text[i] == '\r') { text[i] = '\0'; break; }
     }
-    if (strncmp(text, "NATURAL_COMPLETE", 16) == 0) return "natural";
-    if (strncmp(text, "EXPLICIT_RESET", 14) == 0) return "reset";
+    if (strncmp(text, "NATURAL_COMPLETE", 16) == 0) {
+        (void)unlink(path);
+        return "natural";
+    }
+    if (strncmp(text, "EXPLICIT_RESET_BEGIN", 20) == 0 ||
+        strncmp(text, "EXPLICIT_RESET_END", 18) == 0) {
+        if(!reset_marker_seen) { reset_markers++; reset_marker_seen=1; }
+        if(strncmp(text,"EXPLICIT_RESET_END",18)==0) (void)unlink(path);
+        return "reset";
+    }
+    (void)unlink(path);
     return "invalid";
 }
 
@@ -156,7 +180,7 @@ static struct pcm_counter *find_counter(snd_pcm_t *pcm) {
     return NULL;
 }
 
-static void counter_open(snd_pcm_t *pcm) {
+static void counter_open(snd_pcm_t *pcm, int mode) {
     pthread_mutex_lock(&counter_lock);
     struct pcm_counter *slot = find_counter(pcm);
     if (!slot) {
@@ -164,7 +188,8 @@ static void counter_open(snd_pcm_t *pcm) {
             if (!counters[i].used) { slot = &counters[i]; break; }
         }
     }
-    if (slot) *slot = (struct pcm_counter){.pcm = pcm, .used = 1};
+    if (slot) *slot = (struct pcm_counter){.pcm = pcm,
+        .nonblock_mode = (mode & SND_PCM_NONBLOCK) != 0, .used = 1};
     pthread_mutex_unlock(&counter_lock);
 }
 
@@ -199,6 +224,19 @@ static void counter_snapshot(snd_pcm_t *pcm, unsigned long long *frames,
     pthread_mutex_unlock(&counter_lock);
 }
 
+static int counter_nonblock_mode(snd_pcm_t *pcm, int *known) {
+    int mode = 0;
+    *known = 0;
+    pthread_mutex_lock(&counter_lock);
+    struct pcm_counter *slot = find_counter(pcm);
+    if (slot) {
+        mode = slot->nonblock_mode;
+        *known = 1;
+    }
+    pthread_mutex_unlock(&counter_lock);
+    return mode;
+}
+
 static void counter_close(snd_pcm_t *pcm) {
     pthread_mutex_lock(&counter_lock);
     struct pcm_counter *slot = find_counter(pcm);
@@ -207,11 +245,28 @@ static void counter_close(snd_pcm_t *pcm) {
 }
 
 static int bounded_natural_drain(snd_pcm_t *pcm, unsigned *attempts_out,
-                                 unsigned long long *duration_us_out) {
+                                 unsigned long long *duration_us_out,
+                                 int *restore_rc_out) {
     const unsigned long long start = monotonic_us();
     const unsigned long long deadline = start + 1000000ULL;
     unsigned attempts = 0;
     int rc = -EAGAIN;
+    int mode_known = 0;
+    int original_nonblock = counter_nonblock_mode(pcm, &mode_known);
+    int restore_rc = -ENOSYS;
+    if (!mode_known || !api.nonblock || !api.drain) {
+        *attempts_out = 0;
+        *duration_us_out = monotonic_us() - start;
+        *restore_rc_out = -ENOSYS;
+        return -ENOSYS;
+    }
+    int set_rc = api.nonblock(pcm, 1);
+    if (set_rc < 0) {
+        *attempts_out = 0;
+        *duration_us_out = monotonic_us() - start;
+        *restore_rc_out = set_rc;
+        return set_rc;
+    }
     do {
         attempts++;
         inside_bounded_natural_drain = 1;
@@ -227,8 +282,10 @@ static int bounded_natural_drain(snd_pcm_t *pcm, unsigned *attempts_out,
             }
         }
     } while (monotonic_us() < deadline && attempts < 128);
+    restore_rc = api.nonblock(pcm, original_nonblock);
     *attempts_out = attempts;
     *duration_us_out = monotonic_us() - start;
+    *restore_rc_out = restore_rc;
     return rc;
 }
 
@@ -240,7 +297,7 @@ int snd_pcm_open(snd_pcm_t **pcm, const char *name, snd_pcm_stream_t stream,
     errno = entry_errno;
     int rc = api.open ? api.open(pcm, name, stream, mode) : -ENOSYS;
     int call_errno = api.open ? errno : ENOSYS;
-    if (rc == 0 && pcm && *pcm) counter_open(*pcm);
+    if (rc == 0 && pcm && *pcm) counter_open(*pcm, mode);
     emit("WINEALSA_LIFECYCLE_CALL seq=%llu event_us=%llu call=open name=%s stream=%d mode=%d pcm=%p rc=%d errno=%d\n",
          seq, monotonic_us(), name ? name : "(null)", (int)stream, mode,
          pcm ? (void *)*pcm : NULL, rc, call_errno);
@@ -319,11 +376,18 @@ int snd_pcm_drain(snd_pcm_t *pcm) {
     errno=entry_errno;
     int rc=api.drain?api.drain(pcm):-ENOSYS;
     int call_errno=api.drain?errno:ENOSYS;
+    int during_reset=reset_window_active();
     if(inside_bounded_natural_drain) bounded_drain_calls++;
-    else wine_drain_calls++;
-    emit("WINEALSA_LIFECYCLE_CALL seq=%llu event_us=%llu call=drain pcm=%p origin=%s rc=%d errno=%d\n",
+    else {
+        wine_drain_calls++;
+        if(during_reset) {
+            reset_window_drain_calls++;
+            reset_drain_events++;
+        }
+    }
+    emit("WINEALSA_LIFECYCLE_CALL seq=%llu event_us=%llu call=drain pcm=%p origin=%s during_reset=%d rc=%d errno=%d\n",
          seq,monotonic_us(),(void *)pcm,
-         inside_bounded_natural_drain?"bounded_natural":"wine",rc,call_errno);
+         inside_bounded_natural_drain?"bounded_natural":"wine",during_reset,rc,call_errno);
     errno=call_errno;
     return rc;
 }
@@ -334,34 +398,35 @@ int snd_pcm_drop(snd_pcm_t *pcm) {
     unsigned long long seq = __atomic_add_fetch(&sequence, 1ULL, __ATOMIC_RELAXED);
     char marker_text[96] = {0};
     const char *marker = consume_marker(marker_text, sizeof(marker_text));
+    int during_reset=reset_window_active();
     struct pcm_snapshot before = snapshot(pcm);
     struct pcm_snapshot after_drain = before;
     unsigned drain_attempts = 0;
     unsigned long long drain_us = 0;
     int drain_rc = -9999;
+    int drain_restore_rc = -9999;
     int do_drain = enabled() && strcmp(marker, "natural") == 0;
     unsigned long long accepted_frames=0;
     unsigned writei_calls=0, mmap_calls=0;
     counter_snapshot(pcm,&accepted_frames,&writei_calls,&mmap_calls);
     if (strcmp(marker, "natural") == 0) natural_markers++;
-    else if (strcmp(marker, "reset") == 0) reset_markers++;
     else if (strcmp(marker, "none") == 0) unclassified_drops++;
     if (do_drain) {
         natural_drain_events++;
-        drain_rc = bounded_natural_drain(pcm, &drain_attempts, &drain_us);
+        drain_rc = bounded_natural_drain(pcm, &drain_attempts, &drain_us,
+                                         &drain_restore_rc);
         after_drain = snapshot(pcm);
-    } else if (strcmp(marker, "reset") == 0 && drain_attempts != 0) {
-        reset_drain_events++;
     }
 
     errno = entry_errno;
     int rc = api.drop ? api.drop(pcm) : -ENOSYS;
     int call_errno = api.drop ? errno : ENOSYS;
     struct pcm_snapshot after_drop = snapshot(pcm);
-    emit("WINEALSA_LIFECYCLE_DROP seq=%llu event_us=%llu pcm=%p marker=%s signal=\"%s\" enabled=%d accepted_frames=%llu writei_calls=%u mmap_commit_calls=%u delay_before_rc=%d delay_before=%lld avail_before=%lld state_before=%d drain_attempts=%u drain_rc=%d drain_us=%llu delay_after_drain_rc=%d delay_after_drain=%lld avail_after_drain=%lld state_after_drain=%d drop_rc=%d drop_errno=%d delay_after_drop_rc=%d delay_after_drop=%lld avail_after_drop=%lld state_after_drop=%d\n",
-         seq, monotonic_us(), (void *)pcm, marker, marker_text, enabled(),
+    emit("WINEALSA_LIFECYCLE_DROP seq=%llu event_us=%llu pcm=%p marker=%s during_reset=%d signal=\"%s\" enabled=%d accepted_frames=%llu writei_calls=%u mmap_commit_calls=%u delay_before_rc=%d delay_before=%lld avail_before=%lld state_before=%d drain_attempts=%u drain_rc=%d drain_restore_rc=%d drain_us=%llu delay_after_drain_rc=%d delay_after_drain=%lld avail_after_drain=%lld state_after_drain=%d drop_rc=%d drop_errno=%d delay_after_drop_rc=%d delay_after_drop=%lld avail_after_drop=%lld state_after_drop=%d\n",
+         seq, monotonic_us(), (void *)pcm, marker, during_reset, marker_text, enabled(),
          accepted_frames, writei_calls, mmap_calls, before.delay_rc,
          before.delay, before.avail, before.state, drain_attempts, drain_rc,
+         drain_restore_rc,
          drain_us, after_drain.delay_rc, after_drain.delay, after_drain.avail,
          after_drain.state, rc, call_errno, after_drop.delay_rc,
          after_drop.delay, after_drop.avail, after_drop.state);
@@ -372,8 +437,8 @@ int snd_pcm_drop(snd_pcm_t *pcm) {
 __attribute__((destructor)) static void report_summary(void) {
     if (natural_markers == 0 && reset_markers == 0 &&
         natural_drain_events == 0 && reset_drain_events == 0) return;
-    emit("WINEALSA_LIFECYCLE_SUMMARY natural_markers=%u reset_markers=%u natural_drain_events=%u reset_drain_events=%u unclassified_drops=%u wine_drain_calls=%u bounded_drain_calls=%u enabled=%d\n",
+    emit("WINEALSA_LIFECYCLE_SUMMARY natural_markers=%u reset_markers=%u natural_drain_events=%u reset_drain_events=%u reset_window_drain_calls=%u unclassified_drops=%u wine_drain_calls=%u bounded_drain_calls=%u enabled=%d\n",
          natural_markers, reset_markers, natural_drain_events,
-         reset_drain_events, unclassified_drops, wine_drain_calls,
+         reset_drain_events, reset_window_drain_calls, unclassified_drops, wine_drain_calls,
          bounded_drain_calls, enabled());
 }

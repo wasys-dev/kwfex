@@ -87,7 +87,8 @@ const vm=await createKernel({
 });
 const exit=await vm.exited;
 const endedUs=hostMonoUs();
-const serial=Buffer.concat(serialParts).toString("utf8").replaceAll("\r","");
+const serial=Buffer.concat(serialParts).toString("utf8").replaceAll("\r","")
+  .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"");
 const stem="results/"+width+"-"+arm;
 const pcmBytes=Buffer.concat(pcmParts);
 writeFileSync(stem+".serial.txt",serial);
@@ -106,7 +107,7 @@ for(const [id,frames] of expectedFrames) {
     " submitted=1 done=1 timed_out=0 marker_rc=0 unprepare_rc=0 close_rc=0$","m");
   if(id!==5) assert.match(serial,line);
 }
-assert.match(serial,/^WINE_LIFECYCLE_RESET tag=5 expected_frames=24000 submitted=1 active_before=1 done_after=1 marker_rc=0 reset_rc=0 reset_latency_ms=\d+ unprepare_rc=0 close_rc=0$/m);
+assert.match(serial,/^WINE_LIFECYCLE_RESET tag=5 expected_frames=24000 submitted=1 active_before=1 done_after=1 marker_rc=0 reset_rc=0 reset_latency_ms=\d+ marker_end_rc=0 unprepare_rc=0 close_rc=0$/m);
 assert.match(serial,/^WINE_LIFECYCLE_EXIT status=0 natural_clips=4 reset_clips=1$/m);
 assert.match(serial,/^KW_WINE_PE_DONE$/m);
 assert.match(serial,/^KW_WINE_SERVER_DONE$/m);
@@ -152,14 +153,12 @@ if(arm==="control") {
   assert.match(summaryLine,/reset_markers=1/);
   assert.match(summaryLine,/natural_drain_events=4/);
   assert.match(summaryLine,/reset_drain_events=0/);
+  assert.match(summaryLine,/reset_window_drain_calls=0/);
   assert.match(summaryLine,/enabled=1/);
-  assert.equal(dropLines.filter(line=>line.includes("marker=reset") && /drain_attempts=0\b/.test(line)).length,1);
-  const resetBegin=serial.indexOf("WINE_LIFECYCLE_RESET_BEGIN tag=5");
-  const resetEnd=serial.indexOf("WINE_LIFECYCLE_RESET tag=5");
-  assert.ok(resetBegin>=0 && resetEnd>resetBegin,"explicit reset lifecycle boundary missing");
-  assert.equal(serial.slice(resetBegin,resetEnd).split("\n")
-    .filter(line=>line.includes("call=drain")).length,0,
-    "a snd_pcm_drain occurred during explicit waveOutReset");
+  const resetDrops=dropLines.filter(line=>line.includes("marker=reset"));
+  assert.ok(resetDrops.length>=1,"explicit reset marker was not observed by ALSA");
+  assert.ok(resetDrops.every(line=>/drain_attempts=0\b/.test(line)),
+    "explicit reset terminal drop attempted a drain");
 }
 assert.equal(badFormat,0);
 
