@@ -14,15 +14,16 @@ checks the Unixlib SONAME, exported symbols, and `DT_NEEDED` set. There is no
 kernel rebuild and no full Wine build.
 
 The overlay nominates a release drain only after a started render stream has
-nonzero written audio, no Wine-held frames, no ALSA-accounted frames, no
-outstanding render-buffer operation, and no write/XRUN error. The ALSA handle
-was opened nonblocking by Wine. Eligible release drains make at most ten
-nonblocking attempts with at most 10 ms waits. `alsa_reset` clears eligibility
-before its existing immediate `snd_pcm_drop` / reset / prepare sequence; a
-successful later start clears the reset marker and requires a fresh completed
-render cycle. Capture, unstarted streams, outstanding playback, and errored
-streams never enter the drain path. The original terminal `snd_pcm_drop` and
-`snd_pcm_close` remain in place.
+nonzero written audio, no Wine-held frames, no outstanding render-buffer
+operation, and no write/XRUN error. It records the ALSA-accounted count before
+Wine's existing safe rewind, then drains only the remaining PCM queue at
+release. The ALSA handle was opened nonblocking by Wine. Eligible release
+drains make at most ten attempts with at most 10 ms waits. `alsa_reset` clears
+eligibility before its existing immediate `snd_pcm_drop` / reset / prepare
+sequence; a successful later start clears the reset marker and requires a
+fresh completed render cycle. Capture, unstarted streams, outstanding
+playback, and errored streams never enter the drain path. The original
+terminal `snd_pcm_drop` and `snd_pcm_close` remain in place.
 
 CI runs the same frozen PE and the reset-close / reset-then-reuse probe on
 UP32 and UP64 against baseline and overlay root filesystems. It checks the

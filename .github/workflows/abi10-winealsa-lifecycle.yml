@@ -135,8 +135,9 @@ jobs:
       - name: Switch only the rootfs winealsa component to the diagnostic build
         if: steps.component.outputs.status == 'pass'
         timeout-minutes: 3
-        run: cp --sparse=always "$RUNNER_TEMP/wine-markerfree/wine-overlay.img" \
-          "$RUNNER_TEMP/wine-markerfree/wine.img"
+        run: |
+          cp --sparse=always "$RUNNER_TEMP/wine-markerfree/wine-overlay.img" \
+            "$RUNNER_TEMP/wine-markerfree/wine.img"
       - name: UP32 Wine lifecycle overlay boots
         if: steps.component.outputs.status == 'pass'
         timeout-minutes: 45

@@ -151,33 +151,38 @@ SPDX-License-Identifier: LGPL-2.1-or-later
  
      return alsa_unlock_result(stream, &params->result, S_OK);
  }
-@@ -1581,5 +1671,6 @@ static NTSTATUS alsa_stop(void *args)
+@@ -1581,5 +1671,7 @@ static NTSTATUS alsa_stop(void *args)
      struct stop_params *params = args;
      struct alsa_stream *stream = handle_get_stream(params->stream);
 +    BOOL drain_candidate;
++    UINT32 data_in_alsa_before;
  
      alsa_lock(stream);
  
-@@ -1586,10 +1677,18 @@ static NTSTATUS alsa_stop(void *args)
+@@ -1586,10 +1678,22 @@ static NTSTATUS alsa_stop(void *args)
      if(!stream->started)
          return alsa_unlock_result(stream, &params->result, S_FALSE);
  
++    /* The safe rewind leaves the final PCM tail for release. Drain it only if
++     * no reset or write error occurred and Wine has no held frames. */
 +    drain_candidate = stream->flow == eRender && !stream->reset_pending &&
 +            !stream->playback_error && stream->written_frames && !stream->held_frames &&
-+            !stream->data_in_alsa_frames && !stream->getbuf_last;
++            !stream->getbuf_last;
++    data_in_alsa_before = stream->data_in_alsa_frames;
      if(stream->flow == eRender)
          alsa_rewind_best_effort(stream);
  
 +    stream->release_drain_eligible = drain_candidate;
-+    TRACE("KWFEX_WINEALSA event=stop eligible=%u flow=%u held=%u data_in_alsa=%u "
-+            "written=%u reset_pending=%u playback_error=%u\n", stream->release_drain_eligible,
-+            stream->flow, stream->held_frames, stream->data_in_alsa_frames,
++    TRACE("KWFEX_WINEALSA event=stop eligible=%u flow=%u held=%u data_in_alsa_before=%u "
++            "data_in_alsa_after=%u written=%u reset_pending=%u playback_error=%u\n",
++            stream->release_drain_eligible, stream->flow, stream->held_frames,
++            data_in_alsa_before, stream->data_in_alsa_frames,
 +            (UINT32)stream->written_frames, stream->reset_pending, stream->playback_error);
      stream->started = FALSE;
  
      return alsa_unlock_result(stream, &params->result, S_OK);
  }
-@@ -1607,24 +1706,40 @@ static NTSTATUS alsa_reset(void *args)
+@@ -1607,24 +1711,40 @@ static NTSTATUS alsa_reset(void *args)
      if(stream->getbuf_last)
          return alsa_unlock_result(stream, &params->result, AUDCLNT_E_BUFFER_OPERATION_PENDING);
  
@@ -212,7 +217,7 @@ SPDX-License-Identifier: LGPL-2.1-or-later
  
      if(stream->flow == eRender){
          stream->written_frames = 0;
-@@ -1765,7 +1880,8 @@ static NTSTATUS alsa_release_render_buffer(void *args)
+@@ -1765,7 +1885,8 @@ static NTSTATUS alsa_release_render_buffer(void *args)
          stream->lcl_offs_frames %= stream->bufsize_frames;
      stream->held_frames += written_frames;
      stream->written_frames += written_frames;
