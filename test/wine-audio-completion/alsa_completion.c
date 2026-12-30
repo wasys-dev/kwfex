@@ -22,6 +22,7 @@ struct alsa_api {
     snd_pcm_state_t (*state)(snd_pcm_t *);
     int (*drop)(snd_pcm_t *);
     int (*drain)(snd_pcm_t *);
+    int (*wait)(snd_pcm_t *, int);
     int (*get_params)(snd_pcm_t *, snd_pcm_uframes_t *, snd_pcm_uframes_t *);
 };
 
@@ -107,10 +108,11 @@ static void resolve_symbols(void) {
     LOAD(state, "snd_pcm_state");
     LOAD(drop, "snd_pcm_drop");
     LOAD(drain, "snd_pcm_drain");
+    LOAD(wait, "snd_pcm_wait");
     LOAD(get_params, "snd_pcm_get_params");
     int saved_errno = errno;
     struct call_stamp s = begin_call();
-    emit(s, "call=interposer_init resolved=%u required=9 arm=%s",
+    emit(s, "call=interposer_init resolved=%u required=10 arm=%s",
          resolved, getenv("KWFEX_WINEALSA_ARM") ?: "unset");
     errno = saved_errno;
 }
@@ -216,6 +218,46 @@ static void sample_pcm(snd_pcm_t *pcm, const char *phase, uint64_t accepted) {
          params_errno, avail_rc, (long long)avail, avail_errno, queued,
          delay_rc, (long long)delay, delay_errno, (int)state, state_errno);
     errno = entry_errno;
+}
+
+static int drain_until_complete_bounded(snd_pcm_t *pcm,
+                                        unsigned *wait_calls_out,
+                                        unsigned long long *duration_us_out,
+                                        int *errno_out) {
+    const unsigned long long started = monotonic_us();
+    const unsigned long long deadline = started + 2000000ULL;
+    unsigned wait_calls = 0;
+    int result_errno = errno;
+    int rc = -EAGAIN;
+    for (;;) {
+        rc = real_api.drain ? real_api.drain(pcm) : -ENOSYS;
+        result_errno = errno;
+        if (rc != -EAGAIN) break;
+        unsigned long long now = monotonic_us();
+        if (now >= deadline) {
+            rc = -ETIMEDOUT;
+            break;
+        }
+        unsigned long long remain_us = deadline - now;
+        int wait_ms = (int)((remain_us + 999ULL) / 1000ULL);
+        if (wait_ms > 50) wait_ms = 50;
+        if (wait_ms < 1) wait_ms = 1;
+        if (!real_api.wait) {
+            rc = -ENOSYS;
+            break;
+        }
+        int wait_rc = real_api.wait(pcm, wait_ms);
+        wait_calls++;
+        if (wait_rc < 0 && wait_rc != -EINTR) {
+            rc = wait_rc;
+            result_errno = errno;
+            break;
+        }
+    }
+    *wait_calls_out = wait_calls;
+    *duration_us_out = monotonic_us() - started;
+    *errno_out = result_errno;
+    return rc;
 }
 
 __attribute__((constructor)) static void interposer_active(void) {
@@ -340,15 +382,16 @@ int snd_pcm_drop(snd_pcm_t *pcm) {
         uint64_t gate_frames = 0;
         if (mark_drained_if_eligible(pcm, &gate_frames)) {
             sample_pcm(pcm, "pre_drain", gate_frames);
-            unsigned long long drain_begin = monotonic_us();
             errno = entry_errno;
-            int drain_rc = real_api.drain ? real_api.drain(pcm) : -ENOSYS;
-            int drain_errno = real_api.drain ? errno : ENOSYS;
-            unsigned long long drain_us = monotonic_us() - drain_begin;
+            unsigned wait_calls = 0;
+            unsigned long long drain_us = 0;
+            int drain_errno = entry_errno;
+            int drain_rc = drain_until_complete_bounded(pcm, &wait_calls,
+                                                        &drain_us, &drain_errno);
             struct call_stamp ds = begin_call();
-            emit(ds, "call=bounded_drain pcm=%p accepted=%llu close_depth=0 rc=%d errno=%d duration_us=%llu gate=exact_9600_one_shot",
+            emit(ds, "call=bounded_drain pcm=%p accepted=%llu close_depth=0 rc=%d errno=%d duration_us=%llu wait_calls=%u deadline_ms=2000 gate=exact_9600_one_shot",
                  (void *)pcm, (unsigned long long)gate_frames, drain_rc,
-                 drain_errno, drain_us);
+                 drain_errno, drain_us, wait_calls);
             sample_pcm(pcm, "post_drain", gate_frames);
         }
     }

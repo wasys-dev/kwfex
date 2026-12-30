@@ -41,6 +41,7 @@ for(const width of ["32","64"]) {
       const drainEvent=r.traceEvents.find(e=>e.call==="bounded_drain").line;
       assert.match(drainEvent,/accepted=9600 .*gate=exact_9600_one_shot/);
       assert.match(drainEvent,/close_depth=0/);
+      assert.match(drainEvent,/rc=0 /,"nonblocking drain did not reach completion");
       const drainDuration=/duration_us=(\d+)/.exec(drainEvent);
       assert.ok(drainDuration,"bounded drain duration was not recorded");
       assert.ok(Number(drainDuration[1])<5000000,

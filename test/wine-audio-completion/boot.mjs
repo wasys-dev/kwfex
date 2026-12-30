@@ -101,7 +101,7 @@ const calls={};
 for(const event of traceEvents) calls[event.call]=(calls[event.call]||0)+1;
 if(traced) {
   assert.match(serial,/WINEALSA_COMPLETION .*call=interposer_active/m);
-  assert.match(serial,/WINEALSA_COMPLETION .*call=interposer_init resolved=9 required=9/m);
+  assert.match(serial,/WINEALSA_COMPLETION .*call=interposer_init resolved=10 required=10/m);
   assert.ok((calls.snd_pcm_open||0)>0 && (calls.snd_pcm_close||0)>0);
   assert.ok((calls.snd_pcm_writei||0)>0,"Wine did not reach intercepted writei");
 } else {
