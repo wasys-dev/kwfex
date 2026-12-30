@@ -62,7 +62,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: '52749857155'
-          name: upstream-linux-f59c3deca8a8ee888423646e647b07b1b6612484
+          name: upstream-linux-c990c2c24a71deec884e5948acb58a919f564a09
           path: stream-build
       - name: Pin both original and streaming UP kernels
         run: |
