@@ -30,7 +30,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ gcc clang llvm-dev libclang-cpp-dev \
+            cmake ninja-build g++ gcc clang llvm-dev libclang-dev libclang-cpp-dev \
             libssl-dev libfmt-dev zlib1g-dev python3
           clang --version | head -n 1
           g++ --version | head -n 1
