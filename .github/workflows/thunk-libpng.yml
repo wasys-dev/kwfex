@@ -8,11 +8,19 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
   group: thunk-libpng-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  KERNEL_RUN: '52721160423'
+  KERNEL_ARTIFACT: 'upstream-linux-783e2aacf8c2edb39c85f729c1dfa6e6aea4b056'
+  UNKERNEL_REV: '3aa13b15fb25da369d3ce861cd1b6f6ae491624d'
+  UP32_SHA256: 'fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24'
+  UP64_SHA256: 'bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505'
 
 jobs:
   thunk-libpng:
@@ -71,3 +79,157 @@ jobs:
           path: ${{ runner.temp }}/libpng_out/
           retention-days: 14
           if-no-files-found: error
+
+  wasm-service-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install clang-22 and lld-22 (matching kernel/build.sh)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 llvm-22 >/dev/null
+          clang-22 --version | head -n 1
+      - name: Compile standalone freestanding wasm32 + wasm64 service objects (zero imports, zero call_indirect)
+        run: |
+          set -euo pipefail
+          for target in wasm32-unknown-unknown wasm64-unknown-unknown; do
+            obj="$RUNNER_TEMP/kwfex_libpng_service.${target}.o"
+            clang-22 --target="$target" -std=c11 -ffreestanding -O2 -Wall -Wextra -Werror \
+              -c thunk/libpng/kwfex_libpng_service.c -o "$obj"
+            UNDEFS="$(llvm-nm-22 -u "$obj" | awk 'NF{print $NF}' | paste -sd ' ' -)"
+            INDIR="$(llvm-objdump-22 -d "$obj" | grep -c 'call_indirect' || true)"
+            echo "WASM_LIBPNG_SVC target=$target bytes=$(wc -c < "$obj") undefs=[$UNDEFS] call_indirect=$INDIR"
+            test -z "$UNDEFS"
+            test "$INDIR" -eq 0
+          done
+          echo "PASS [H3_LIBPNG_WASM_SVC] targets=wasm32,wasm64 undefs=0 call_indirect=0"
+
+  debian-bookworm-preload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build portable Debian bookworm preload .so (GLIBC <= 2.34) and minimal live guest CPIO
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/guest_out"
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$RUNNER_TEMP/guest_out:/out" \
+            debian:bookworm-slim sh -eu -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y --no-install-recommends gcc libc6-dev libpng-dev zlib1g-dev binutils python3 >/dev/null
+
+              gcc -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
+                -DKWFEX_LIBPNG_EXPORT_SYMBOLS \
+                -Wl,--version-script=/src/thunk/libpng/libpng_glibc.map \
+                /src/thunk/libpng/kwfex_libpng_thunk.c \
+                /src/thunk/libpng/kwfex_libpng_preload.c \
+                -ldl -o /out/libkwfex_libpng_thunk_glibc.so
+
+              echo "=== PORTABLE BOOKWORM SO AUDIT ==="
+              readelf -d /out/libkwfex_libpng_thunk_glibc.so | grep "(NEEDED)"
+              NEEDED="$(readelf -d /out/libkwfex_libpng_thunk_glibc.so | awk "/\(NEEDED\)/{print \$NF}" | paste -sd "," -)"
+              test "$NEEDED" = "[libc.so.6]"
+              ! readelf -d /out/libkwfex_libpng_thunk_glibc.so | grep -Eqi "libpng|wafex|fex"
+              ! nm -u /out/libkwfex_libpng_thunk_glibc.so | grep -Eqi "wafex|fex"
+              ! nm -D --defined-only /out/libkwfex_libpng_thunk_glibc.so | grep -Eq "test_transport|kwfex_libpng_submit_v1|host_service"
+              nm -u /out/libkwfex_libpng_thunk_glibc.so | grep -Eq " w kwfex_libpng_submit_v1$"
+              EXPORTS="$(nm -D --defined-only /out/libkwfex_libpng_thunk_glibc.so | awk "{print \$3}" | sort | paste -sd "," -)"
+              echo "BOOKWORM_SO_EXPORTS=$EXPORTS"
+              test "$EXPORTS" = "kwfex_libpng_thunk_get_stats,png_image_begin_read_from_memory,png_image_finish_read,png_image_free"
+              MAX_GLIBC="$(readelf --version-info /out/libkwfex_libpng_thunk_glibc.so | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -Vu | tail -n 1 || true)"
+              echo "BOOKWORM_SO_MAX_GLIBC=$MAX_GLIBC"
+              python3 /src/thunk/libpng/build_guest_cpio.py check-glibc /out/libkwfex_libpng_thunk_glibc.so
+
+              gcc -std=c11 -Wall -Wextra -Werror -O2 -I/src/thunk/libpng \
+                /src/thunk/libpng/libpng_guest_bench.c \
+                -lpng -lz -lm -ldl -o /tmp/libpng_guest_bench
+
+              # Build minimal deterministic newc CPIO rootfs (~3-4 MB)
+              rm -rf /tmp/rootfs
+              mkdir -p /tmp/rootfs/bin /tmp/rootfs/lib /tmp/rootfs/lib64 /tmp/rootfs/lib/x86_64-linux-gnu /tmp/rootfs/proc /tmp/rootfs/sys /tmp/rootfs/tmp
+              cp /tmp/libpng_guest_bench /tmp/rootfs/bin/libpng_guest_bench
+              cp /out/libkwfex_libpng_thunk_glibc.so /tmp/rootfs/lib/libkwfex_libpng_thunk_glibc.so
+              cp /bin/dash /tmp/rootfs/bin/sh
+              cp /lib64/ld-linux-x86-64.so.2 /tmp/rootfs/lib64/ld-linux-x86-64.so.2
+
+              for bin in /tmp/libpng_guest_bench /bin/dash; do
+                ldd "$bin" | awk "/=> \//{print \$3}" | while read -r lib; do
+                  cp -L "$lib" "/tmp/rootfs/lib/x86_64-linux-gnu/$(basename "$lib")"
+                done
+              done
+
+              cp /src/thunk/libpng/init.sh /tmp/rootfs/init
+              chmod 0755 /tmp/rootfs/init /tmp/rootfs/bin/libpng_guest_bench /tmp/rootfs/bin/sh
+              python3 /src/thunk/libpng/build_guest_cpio.py pack /tmp/rootfs /out/libpng-guest.cpio
+            '
+          (cd "$RUNNER_TEMP/guest_out" && sha256sum libkwfex_libpng_thunk_glibc.so libpng-guest.cpio > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thunk-libpng-bookworm-guest-${{ github.sha }}
+          path: ${{ runner.temp }}/guest_out/
+          retention-days: 14
+          if-no-files-found: error
+
+  live-guest-baseline:
+    needs: debian-bookworm-preload
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [32, 64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: ${{ env.UNKERNEL_REV }}
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.KERNEL_RUN }}
+          name: ${{ env.KERNEL_ARTIFACT }}
+          path: inputs
+      - uses: actions/download-artifact@v4
+        with:
+          name: thunk-libpng-bookworm-guest-${{ github.sha }}
+          path: guest
+      - name: Verify pinned official 3aa13b15 kernel SHA-256 and boot live guest libpng baseline
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          KPATH="$(find inputs -name "kernel${{ matrix.width }}.wasm" | head -n 1)"
+          test -n "$KPATH"
+          cp "$KPATH" "inputs/kernel${{ matrix.width }}.wasm"
+          if [ "${{ matrix.width }}" = "32" ]; then
+            echo "${{ env.UP32_SHA256 }}  inputs/kernel32.wasm" | sha256sum -c -
+          else
+            echo "${{ env.UP64_SHA256 }}  inputs/kernel64.wasm" | sha256sum -c -
+          fi
+          node thunk/libpng/boot_libpng.mjs "${{ matrix.width }}"
+          cat "results/live-${{ matrix.width }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: thunk-libpng-live-baseline-${{ matrix.width }}-${{ github.sha }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: warn
