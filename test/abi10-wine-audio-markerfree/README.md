@@ -7,16 +7,24 @@ active, then either closes immediately (terminal-sequence comparison) or writes
 a second tagged buffer on the same WinMM handle and waits for natural
 completion. Neither PE writes marker files or emits lifecycle messages.
 
-The interposer is pass-through only. It resolves and forwards ALSA calls,
-preserves each return value and `errno`, and records call order, handle, timing,
-caller object/offset for `snd_pcm_drop` and `snd_pcm_close`, and observed PCM
-state queries. It never calls `snd_pcm_drain` or changes reset behavior.
+Three arms run for the unchanged PE and both reset workloads: an uninstrumented
+control, a pass-through trace, and a CI-only prototype. The trace forwards each
+ALSA call with its original return value and `errno`; it does not call drain.
+The prototype is enabled only by `kw.winealsa_mode=prototype` in this workflow.
+It gates a bounded drain on Wine 10's observed `alsa_release_stream` caller
+site (`winealsa.so+0x421f`) and a per-PCM reset/write state. Wine's explicit
+`alsa_reset` drop is at `winealsa.so+0x4691` and is never drained. A reset
+followed by close without another successful write also suppresses the release
+drain; a successful post-reset write permits the later natural release path.
+The original `snd_pcm_drop` is forwarded once, with its return value and
+`errno` preserved. The prototype uses no frame count, timing heuristic, marker
+file, or application side channel.
 
-The result distinguishes a marker-free pre-drop Wine call-site signal from a
-sequence that is identifiable only after the drop. If both workloads reach the
-same `snd_pcm_drop` caller with no different pre-drop state discriminator, the
-experiment reports Case B and stops at ALSA. It does not infer natural
-completion from clip length, elapsed time, a marker file, or a post-drop event.
+All three arms include the unchanged PE plus a separate MIT reset-then-reuse
+PE. It resets a long active clip and either closes or plays a second clip on
+the same `HWAVEOUT`. No marker files are written. The comparison records
+callsite, PCM state/delay/availability, bounded-drain attempts, reset-drop
+latency, exact tagged PCM hashes, and clean ABI 10 halts.
 
 All compilation and execution happen in GitHub Actions. The workflow consumes
 the pinned ABI 10 artifact from run `52771126678` / artifact `18250663215` and

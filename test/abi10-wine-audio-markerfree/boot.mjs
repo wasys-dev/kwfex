@@ -8,8 +8,9 @@ import {createKernel,openDisk} from "../../vendor/unkernel/js/node.ts";
 const [width,scenario,arm]=process.argv.slice(2);
 assert.ok(["32","64"].includes(width));
 assert.ok(["unchanged","reset-close","reset-reuse"].includes(scenario));
-assert.ok(["control","trace"].includes(arm));
-const traced=arm==="trace";
+assert.ok(["control","trace","prototype"].includes(arm));
+const traced=arm!=="control";
+const prototype=arm==="prototype";
 const root=resolve(process.env.RUNNER_TEMP,"wine-markerfree");
 const frozenPeSha="1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929";
 const resetPeSha=readFileSync("results/reset-reuse-pe.sha256","utf8").trim().split(/\s+/)[0];
@@ -75,7 +76,8 @@ const beginUs=hostMonoUs();
 const cmdline="console=hvc0 rdinit=/init kw.wine=audio"+
   (scenario==="reset-close"?" kw.winealsa_case=reset-close":"")+
   (scenario==="reset-reuse"?" kw.winealsa_case=reset-reuse":"")+
-  (traced?" kw.winealsa_trace=1":"");
+  (arm==="trace"?" kw.winealsa_trace=1":"")+
+  (prototype?" kw.winealsa_mode=prototype":"");
 const vm=await createKernel({
   kernel:resolve("inputs/up/kernel"+width+".wasm"),
   initrd:root+"/init.cpio",
@@ -112,18 +114,41 @@ const records=lines.filter(line=>line.includes("call=snd_pcm_")).map(line=>{
   const callerObject=/\bcaller_object=([^\s]+)/.exec(line)?.[1]||null;
   const callerOffset=/\bcaller_offset=(0x[0-9a-f]+)/.exec(line)?.[1]||null;
   const callerSymbol=/\bcaller_symbol=([^\s]+)/.exec(line)?.[1]||null;
+  const origin=/\borigin=([^\s]+)/.exec(line)?.[1]||null;
+  const releaseEligible=/\brelease_eligible=(\d+)/.exec(line)?.[1]??null;
+  const resetPending=/\breset_pending=(-?\d+)/.exec(line)?.[1]??null;
+  const drainAttempts=/\bdrain_attempts=(\d+)/.exec(line)?.[1]??null;
+  const drainUs=/\bdrain_us=(\d+)/.exec(line)?.[1]??null;
+  const drainRc=/\bdrain_rc=(-?\d+)/.exec(line)?.[1]??null;
+  const preAvail=/\bpre_avail=(-?\d+)/.exec(line)?.[1]??null;
+  const preDelay=/\bpre_delay=(-?\d+)/.exec(line)?.[1]??null;
+  const preState=/\bpre_state=(-?\d+)/.exec(line)?.[1]??null;
+  const postAvail=/\bpost_avail=(-?\d+)/.exec(line)?.[1]??null;
+  const postDelay=/\bpost_delay=(-?\d+)/.exec(line)?.[1]??null;
+  const postState=/\bpost_state=(-?\d+)/.exec(line)?.[1]??null;
   const beginUs=num("begin_us"),endCallUs=num("end_us");
   return {call,pcm,beginUs,endUs:endCallUs,rc:num("rc"),errno:num("errno"),line,
     stateValue:/\bstate=(-?\d+)/.exec(line)?.[1]??null,
     availValue:/\bavail_out=(-?\d+)/.exec(line)?.[1]??/\bavail=(-?\d+)/.exec(line)?.[1]??null,
     delayValue:/\bdelay_out=(-?\d+)/.exec(line)?.[1]??/\bdelay=(-?\d+)/.exec(line)?.[1]??null,
-    callerObject,callerOffset,callerSymbol};
+    callerObject,callerOffset,callerSymbol,origin,
+    releaseEligible:releaseEligible===null?null:Number(releaseEligible),
+    resetPending:resetPending===null?null:Number(resetPending),
+    drainAttempts:drainAttempts===null?null:Number(drainAttempts),
+    drainUs:drainUs===null?null:Number(drainUs),
+    drainRc:drainRc===null?null:Number(drainRc),
+    preAvail:preAvail===null?null:Number(preAvail),
+    preDelay:preDelay===null?null:Number(preDelay),
+    preState:preState===null?null:Number(preState),
+    postAvail:postAvail===null?null:Number(postAvail),
+    postDelay:postDelay===null?null:Number(postDelay),
+    postState:postState===null?null:Number(postState)};
 }).sort((a,b)=>a.beginUs-b.beginUs);
 const calls={};
 for(const record of records) calls[record.call]=(calls[record.call]||0)+1;
 if(traced) {
   assert.match(serial,/WINEALSA_TRACE .*call=interposer_active/m);
-  assert.match(serial,/WINEALSA_TRACE .*call=interposer_init resolved=29 expected=29/m);
+  assert.match(serial,/WINEALSA_TRACE .*call=interposer_init resolved=30 expected=30/m);
   assert.ok(calls.snd_pcm_open>0&&calls.snd_pcm_close>0&&calls.snd_pcm_drop>0);
   assert.ok((calls.snd_pcm_writei||0)+(calls.snd_pcm_mmap_begin||0)>0);
 } else {

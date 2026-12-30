@@ -11,7 +11,7 @@ permissions:
 jobs:
   markerfree:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,8 +101,8 @@ jobs:
       - name: Stage pinned ABI 10 Wine disk and initrd
         timeout-minutes: 30
         run: bash test/abi10-wine-audio-markerfree/stage.sh
-      - name: UP32 unchanged PE control and pass-through trace
-        timeout-minutes: 55
+      - name: UP32 control, pass-through trace, and callsite-gated prototype
+        timeout-minutes: 80
         run: |
           set -euo pipefail
           timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 unchanged control
@@ -111,8 +111,11 @@ jobs:
           timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-close trace
           timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-reuse control
           timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-reuse trace
-      - name: UP64 unchanged PE control and pass-through trace
-        timeout-minutes: 55
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 unchanged prototype
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-close prototype
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 32 reset-reuse prototype
+      - name: UP64 control, pass-through trace, and callsite-gated prototype
+        timeout-minutes: 80
         run: |
           set -euo pipefail
           timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 unchanged control
@@ -121,7 +124,10 @@ jobs:
           timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-close trace
           timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-reuse control
           timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-reuse trace
-      - name: Compare PCM and decide marker-free signal at the ALSA boundary
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 unchanged prototype
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-close prototype
+          timeout -k 10 480 node test/abi10-wine-audio-markerfree/boot.mjs 64 reset-reuse prototype
+      - name: Compare PCM and validate marker-free lifecycle prototype
         timeout-minutes: 5
         run: node test/abi10-wine-audio-markerfree/compare.mjs
       - uses: actions/upload-artifact@v4
