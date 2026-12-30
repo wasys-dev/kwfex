@@ -20,6 +20,7 @@ const states = [];
 const pcmParts = [];
 let pcmFrames = 0, badFormat = 0, badTagSamples = 0, channelMismatch = 0;
 let activeSamples = 0, rampSteps = 0, peak = 0, lastSample = null;
+let silentPaddingFrames = 0;
 const badTagDetails = [];
 const hostMonoUs = () => Number(process.hrtime.bigint() / 1000n);
 const sound = {
@@ -35,9 +36,19 @@ const sound = {
     const view = new DataView(data.buffer,data.byteOffset,data.byteLength);
     for(let i=0;i<frames;i++) {
       const left=view.getInt16(i*4,true), right=view.getInt16(i*4+2,true);
+      const absoluteFrame=startFrame+i;
       peak=Math.max(peak,Math.abs(left),Math.abs(right));
       if(left!==0) activeSamples++;
       if(Math.abs(left-right)>2) channelMismatch++;
+      if(absoluteFrame>=14400 && left===0 && right===0) {
+        silentPaddingFrames++;
+        continue;
+      }
+      if(absoluteFrame>=14400) {
+        badTagSamples++;
+        if(badTagDetails.length<16) badTagDetails.push({frame:absoluteFrame,left,right,reason:"non-silent-after-tagged-clips"});
+        continue;
+      }
       const quantized=Math.round(left/160)*160;
       if(quantized < -8000 || quantized > 7840 || Math.abs(left-quantized)>2) {
         badTagSamples++;
@@ -139,7 +150,7 @@ const clipMetrics=[
 const phaseEvidence=traceLines.filter(line=>line.includes("call=pcm_snapshot ")||
   line.includes("call=bounded_drain ")||line.includes("call=snd_pcm_drop "));
 const pcm={frames:pcmFrames,activeSamples,rampSteps,badFormat,badTagSamples,
-  channelMismatch,peak,sha256:pcmHash.digest("hex"),chunks,states,clips:clipMetrics};
+  channelMismatch,silentPaddingFrames,peak,sha256:pcmHash.digest("hex"),chunks,states,clips:clipMetrics};
 const result={width,arm,traced,peSha,exit,elapsedHostUs:endedUs-startedUs,
   elapsedHostMs:(endedUs-startedUs)/1000,acceptedFrames:[4800,9600],
   completedFrames:[4800,9600],pcm,calls,traceEvents,phaseEvidence,
@@ -149,5 +160,6 @@ writeFileSync(stem+".trace.txt",traceLines.join("\n")+(traceLines.length?"\n":""
 writeFileSync(stem+".json",JSON.stringify(result));
 console.log("WINEALSA_COMPLETION_ARM",JSON.stringify({width,arm,peSha,exit,
   elapsedHostMs:result.elapsedHostMs,capturedFrames:pcmFrames,
+  taggedFrames:clipMetrics.reduce((sum,clip)=>sum+clip.capturedFrames,0),silentPaddingFrames,
   clipFrames:clipMetrics.map(c=>c.capturedFrames),clipHashes:clipMetrics.map(c=>c.sha256),
   pcmSha256:pcm.sha256,calls,phaseEvidence}));

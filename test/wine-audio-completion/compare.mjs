@@ -89,7 +89,8 @@ for(const width of ["32","64"]) {
     arms:Object.fromEntries(arms.map(arm=>[arm,{
       wallMs:byArm[arm].elapsedHostMs,
       sinkFrames:byArm[arm].pcm.frames,
-      taggedFrames:byArm[arm].pcm.frames-byArm[arm].pcm.badTagSamples,
+      taggedFrames:byArm[arm].pcm.clips.reduce((sum,clip)=>sum+clip.capturedFrames,0),
+      silentPaddingFrames:byArm[arm].pcm.silentPaddingFrames,
       pcmSha256:byArm[arm].pcm.sha256,
       clips:byArm[arm].pcm.clips,
       cleanHalt:byArm[arm].exit.code===0,
