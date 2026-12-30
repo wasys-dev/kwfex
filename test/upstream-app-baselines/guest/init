@@ -1,0 +1,58 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+fail=0
+mkdir -p /proc
+if ! mount -t proc proc /proc; then
+  echo 'C3_BASELINE_SETUP_FAIL proc_mount'
+  fail=1
+fi
+if [ ! -c /dev/console ] || [ ! -c /dev/null ]; then
+  echo 'C3_BASELINE_SETUP_FAIL dev_devices'
+  fail=1
+fi
+if [ ! -r /etc/mtab ] || ! cat /etc/mtab >/dev/null; then
+  echo 'C3_BASELINE_SETUP_FAIL mtab_after_proc_mount'
+  fail=1
+fi
+arch=$(uname -m)
+release=$(cat /etc/alpine-release 2>/dev/null)
+python_version=$(/usr/bin/python3 --version 2>&1)
+node_version=$(/usr/bin/node --version 2>&1)
+echo "C3_BASELINE_ENV arch=$arch alpine=$release python=$python_version node=$node_version"
+if [ "$arch" != x86_64 ] || [ "$release" != 3.21.3 ]; then
+  echo 'C3_BASELINE_SETUP_FAIL guest_identity'
+  fail=1
+fi
+case "$python_version" in
+  "Python 3.12"*) ;;
+  *) echo 'C3_BASELINE_SETUP_FAIL python_version'; fail=1 ;;
+esac
+case "$node_version" in
+  v22.*) ;;
+  *) echo 'C3_BASELINE_SETUP_FAIL node_version'; fail=1 ;;
+esac
+if ! /usr/bin/python3 -c 'import sqlite3; assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)'; then
+  echo 'C3_BASELINE_SETUP_FAIL python_sqlite3'
+  fail=1
+fi
+if [ ! -x /usr/bin/sqlite3 ] || ! /usr/bin/sqlite3 :memory: 'select 1;' | grep -qx 1; then
+  echo 'C3_BASELINE_SETUP_FAIL sqlite_cli'
+  fail=1
+fi
+
+if [ "$fail" -eq 0 ]; then
+  for phase in cold warm; do
+    /usr/bin/node /opt/c3-upstream-app-baselines/tar-gzip-cli.mjs "$phase" || fail=1
+    /usr/bin/node /opt/c3-upstream-app-baselines/node-zlib-npm-pack.mjs "$phase" || fail=1
+    /usr/bin/python3 /opt/c3-upstream-app-baselines/python-sqlite-tarfile.py "$phase" || fail=1
+  done
+fi
+if [ "$fail" -eq 0 ]; then
+  echo 'C3_BASELINE_RESULT=PASS'
+else
+  echo 'C3_BASELINE_RESULT=FAIL'
+fi
+sync
+echo 'C3_GUEST_POWERDOWN'
+/sbin/poweroff -f
