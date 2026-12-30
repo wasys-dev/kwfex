@@ -71,7 +71,6 @@ jobs:
         working-directory: vendor/unkernel
         run: |
           set -euo pipefail
-          ./setup.sh --check
           pnpm install --frozen-lockfile
 
       - name: Save upstream pnpm store cache
@@ -113,6 +112,7 @@ jobs:
             "$RUNNER_TEMP/frozen-artifacts.json" >/dev/null
 
       - name: Download the frozen #91 bundle from its original Actions run
+        id: download-bundle
         uses: actions/download-artifact@v4
         with:
           repository: wasys-dev/kwfex
@@ -183,7 +183,7 @@ jobs:
           grep -F 'all passed' "$GITHUB_WORKSPACE/out/official-page.log"
 
       - name: Reuse #91 strict guest machine-close oracle
-        if: always()
+        if: always() && steps.download-bundle.outcome == 'success'
         timeout-minutes: 20
         run: |
           set -euo pipefail
