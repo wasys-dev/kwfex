@@ -176,7 +176,8 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
     });
   }
 
-  const rendererStats = vmReport.vk?.stats?.renderer ?? null;
+  const rendererStats = vmReport.vk?.renderer ?? vmReport.vk?.stats?.renderer ?? null;
+  const rendererAdapter = vmReport.vkStatus?.adapter ?? "";
   const machineClose = vmReport.machineClose ?? null;
   writeFileSync(join(dir, "output.txt"), [
     "=== stdout ===", stdout,
@@ -192,7 +193,8 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
     mode,
     exitStatus: status,
     timedOut,
-    rendererClass: "swiftshader_functional_only",
+    rendererClass: oracle.classifyRenderer(rendererAdapter || "swiftshader"),
+    rendererAdapter,
     perfClaimAllowed: false,
     rendererStats,
     machineClose,
@@ -254,7 +256,7 @@ if (mode === "remap") {
     }
     // Mandatory #7026: same-page browser VM shutdown (`await vm.exited` -> halt, code===0)!
     const mc = r.machineClose;
-    if (!mc || mc.timedOut || mc.poweroffMarker !== true || mc.exit?.code !== 0 || mc.exit?.kind !== "halt" || mc.exit?.reason !== "halt") {
+    if (!mc || mc.timedOut || mc.syncExitCode !== 0 || mc.poweroffMarker !== true || mc.exit?.code !== 0 || mc.exit?.kind !== "halt" || mc.exit?.reason !== "halt") {
       throw new Error(`remap run ${r.run} failed same-page browser VM shutdown: ${JSON.stringify(mc)}`);
     }
     for (const s of r.stages) {

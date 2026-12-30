@@ -193,7 +193,11 @@ jobs:
 
       - name: Upload diagnostic-only vertex-attribute evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        run: |
+          set -euo pipefail
+          find out/vattr-evidence -type d -name chromium-profile -prune -exec rm -rf {} + 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: abi10-d3d9-vattr-diag-evidence-${{ github.sha }}
           path: out/vattr-evidence
