@@ -6,11 +6,65 @@ on:
       - .github/workflows/abi10-winealsa-lifecycle.yml
       - test/abi10-winealsa-lifecycle/**
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Score saved captures or run the full ABI 10 lifecycle matrix
+        type: choice
+        options:
+          - score-only
+          - full
+        default: score-only
+        required: true
 permissions:
   contents: read
   actions: read
 jobs:
+  score-captured-pcm:
+    if: (github.event_name == 'pull_request' && github.event.action == 'synchronize') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'score-only')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: wasys-dev/kwfex
+          run-id: '52852805422'
+          name: abi10-winealsa-lifecycle-5850d82e89566ea0e2593f01b0a2276ad1cad7bf
+          path: score/previous
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: wasys-dev/kwfex
+          run-id: '52855497602'
+          name: abi10-winealsa-lifecycle-b613128b8c0e3dd4642f3a87e3c1d58ebb58048d
+          path: score/latest
+      - name: Score immutable UP32 and UP64 unchanged-PE captures
+        id: score
+        timeout-minutes: 3
+        run: |
+          set +e
+          node test/abi10-winealsa-lifecycle/score-captured-pcm.mjs \
+            score/previous score/latest 2>&1 | tee score/unchanged-pcm-score.log
+          status=${PIPESTATUS[0]}
+          echo "score_status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Upload score-only evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi10-winealsa-unchanged-pcm-score-${{ github.sha }}
+          path: score/unchanged-pcm-score.log
+          if-no-files-found: warn
+          retention-days: 14
+
   lifecycle-overlay:
+    if: (github.event_name == 'pull_request' && github.event.action != 'synchronize') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'full')
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
