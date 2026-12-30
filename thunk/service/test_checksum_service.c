@@ -328,6 +328,163 @@ static void run_v1_tests(void) {
 #endif
 }
 
+#if defined(KWFEX_THUNK_HAVE_ZLIB)
+static void run_zlib_edge_audit(const struct kwfex_thunk_checksum_config *cfg) {
+  static const uint32_t seeds[] = {
+    0u, 1u, 0x12345678u, 0x0000fff1u, 0x0000ffffu,
+    0xfff10000u, 0xffff0000u, 0xffffffffu, 0x1234ffffu, 0xffff1234u,
+  };
+  static const uint32_t sizes[] = {
+    1u, 15u, 16u, 4095u, 4096u, 4097u, 5551u, 5552u, 5553u, 65536u,
+  };
+  static const uint8_t dummy = 0u;
+  uint8_t page_buf[KWFEX_THUNK_SVC_PAGE_BYTES];
+  uint8_t req[32];
+  uint8_t resp[20];
+  uint32_t used = 0u;
+  uint32_t empty_divergences = 0u;
+
+  printf("=== ZLIB EDGE AUDIT (zlib %s) ===\n", zlibVersion());
+
+  // 1. Empty calls: NULL vs non-NULL across canonical & non-canonical seeds.
+  for (size_t i = 0u; i < sizeof(seeds) / sizeof(seeds[0]); ++i) {
+    const uint32_t seed = seeds[i];
+    for (uint32_t op = 1u; op <= 2u; ++op) {
+      const char *opn = (op == 1u) ? "CRC32" : "ADLER32";
+      const uint32_t z_null = (op == 1u)
+          ? (uint32_t)(crc32((uLong)seed, Z_NULL, 0u) & 0xffffffffUL)
+          : (uint32_t)(adler32((uLong)seed, Z_NULL, 0u) & 0xffffffffUL);
+      const uint32_t z_nn = (op == 1u)
+          ? (uint32_t)(crc32((uLong)seed, &dummy, 0u) & 0xffffffffUL)
+          : (uint32_t)(adler32((uLong)seed, &dummy, 0u) & 0xffffffffUL);
+
+      uint32_t sv_null = 0u, sv_nn = 0u, emp_null = 0u, emp_nn = 0u;
+      struct mock_guest mg;
+      memset(&mg, 0, sizeof(mg));
+
+      build_v1_req(req, (uint16_t)op, 0u, 0u, seed, 0u);
+      check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(cfg, req, 32u, resp, 20u,
+                                                        mock_reader, &mg, page_buf,
+                                                        KWFEX_THUNK_SVC_PAGE_BYTES, &used),
+                   KWFEX_THUNK_SVC_V1_STATUS_OK, "audit empty null ok");
+      check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, (uint16_t)op, z_null, "audit empty null == zlib");
+      check_eq_u32(used, 1u, "audit empty null used_thunk");
+      check_eq_u32(mg.calls, 0u, "audit empty null no read");
+
+      build_v1_req(req, (uint16_t)op, 0u, UINT64_C(0x1000), seed, 0u);
+      check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(cfg, req, 32u, resp, 20u,
+                                                        mock_reader, &mg, page_buf,
+                                                        KWFEX_THUNK_SVC_PAGE_BYTES, &used),
+                   KWFEX_THUNK_SVC_V1_STATUS_OK, "audit empty nonnull ok");
+      check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, (uint16_t)op, z_nn, "audit empty nonnull == zlib");
+      check_eq_u32(used, 1u, "audit empty nonnull used_thunk");
+      check_eq_u32(mg.calls, 0u, "audit empty nonnull no read");
+
+      check_eq_i32(kwfex_thunk_svc_step(cfg, op, seed, NULL, 0u, &sv_null, &used),
+                   KWFEX_THUNK_SVC_OK, "audit step empty null ok");
+      check_eq_u32(sv_null, z_null, "audit step empty null == zlib");
+      check_eq_i32(kwfex_thunk_svc_step(cfg, op, seed, &dummy, 0u, &sv_nn, &used),
+                   KWFEX_THUNK_SVC_OK, "audit step empty nonnull ok");
+      check_eq_u32(sv_nn, z_nn, "audit step empty nonnull == zlib");
+
+      check_eq_i32(kwfex_thunk_svc_empty(op, 0u, seed, &emp_null), KWFEX_THUNK_SVC_OK, "audit empty helper null");
+      check_eq_i32(kwfex_thunk_svc_empty(op, UINT64_C(0x1000), seed, &emp_nn), KWFEX_THUNK_SVC_OK, "audit empty helper nn");
+      if (emp_null != z_null || emp_nn != z_nn) {
+        ++empty_divergences;
+        printf("DIVERGENCE empty %s seed=0x%08x: z_null=0x%08x emp_null=0x%08x z_nn=0x%08x emp_nn=0x%08x\n",
+               opn, seed, z_null, emp_null, z_nn, emp_nn);
+      } else if (seed == 0u || seed == 0x12345678u || seed == 0x0000fff1u || seed == 0xffffffffu) {
+        printf("OK empty %s seed=0x%08x: z_null=0x%08x z_nn=0x%08x\n", opn, seed, z_null, z_nn);
+      }
+    }
+  }
+  printf("SUMMARY empty_helper_vs_zlib_divergences=%u\n", empty_divergences);
+
+  // 2. Non-canonical seeds across all edge sizes + split vs unsplit (incl. Adler32 NMAX=5552).
+  uint8_t *buf = (uint8_t *)malloc(KWFEX_THUNK_SVC_V1_MAX_LEN);
+  check_true(buf != NULL, "audit malloc 1 MiB");
+  if (buf == NULL) {
+    return;
+  }
+  for (uint32_t i = 0u; i < KWFEX_THUNK_SVC_V1_MAX_LEN; ++i) {
+    buf[i] = (uint8_t)((i * 197u + 0x5du) & 0xffu);
+  }
+  struct mock_guest mg;
+  memset(&mg, 0, sizeof(mg));
+  mg.data = buf;
+  mg.base = UINT64_C(0x7f0000000f01); // unaligned near page end (255 B left in first page)
+  mg.size = KWFEX_THUNK_SVC_V1_MAX_LEN;
+
+  uint32_t split_mismatches = 0u;
+  for (size_t si = 0u; si < sizeof(seeds) / sizeof(seeds[0]); ++si) {
+    const uint32_t seed = seeds[si];
+    for (size_t ni = 0u; ni < sizeof(sizes) / sizeof(sizes[0]); ++ni) {
+      const uint32_t n = sizes[ni];
+      for (uint32_t op = 1u; op <= 2u; ++op) {
+        const uint32_t want = (op == 1u)
+            ? (uint32_t)(crc32((uLong)seed, buf, (uInt)n) & 0xffffffffUL)
+            : (uint32_t)(adler32((uLong)seed, buf, (uInt)n) & 0xffffffffUL);
+
+        // Single-shot step vs zlib
+        uint32_t got_single = 0u;
+        check_eq_i32(kwfex_thunk_svc_step(cfg, op, seed, buf, n, &got_single, &used),
+                     KWFEX_THUNK_SVC_OK, "audit single step ok");
+        check_eq_u32(got_single, want, "audit single step == zlib");
+
+        // Paged v1 (unaligned 4 KiB splits) vs zlib
+        mg.calls = 0u;
+        build_v1_req(req, (uint16_t)op, 0u, mg.base, seed, n);
+        check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(cfg, req, 32u, resp, 20u,
+                                                          mock_reader, &mg, page_buf,
+                                                          KWFEX_THUNK_SVC_PAGE_BYTES, &used),
+                     KWFEX_THUNK_SVC_V1_STATUS_OK, "audit paged ok");
+        check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, (uint16_t)op, want, "audit paged == zlib");
+        check_eq_u32(used, 1u, "audit paged used_thunk == 1");
+
+        // Two-part split (including mid-NMAX / boundary cuts)
+        const uint32_t split_pts[3] = { 0u, n / 2u, (n > 1u ? n - 1u : 0u) };
+        for (size_t sp = 0u; sp < 3u; ++sp) {
+          const uint32_t k = split_pts[sp];
+          uint32_t a1 = 0u, a2 = 0u;
+          check_eq_i32(kwfex_thunk_svc_step(cfg, op, seed, buf, k, &a1, &used),
+                       KWFEX_THUNK_SVC_OK, "audit split p1 ok");
+          check_eq_i32(kwfex_thunk_svc_step(cfg, op, a1, buf + k, n - k, &a2, &used),
+                       KWFEX_THUNK_SVC_OK, "audit split p2 ok");
+          if (a2 != want) {
+            ++split_mismatches;
+            fprintf(stderr, "FAIL: split mismatch op=%u seed=0x%08x n=%u k=%u got=0x%08x want=0x%08x\n",
+                    op, seed, n, k, a2, want);
+            ++g_failures;
+          }
+        }
+      }
+    }
+  }
+
+  // Full 1 MiB with non-canonical seeds (0x0000fff1, 0xffffffff, 0x1234ffff)
+  static const uint32_t big_seeds[] = { 0u, 1u, 0x0000fff1u, 0xffffffffu, 0x1234ffffu };
+  for (size_t bi = 0u; bi < sizeof(big_seeds) / sizeof(big_seeds[0]); ++bi) {
+    const uint32_t seed = big_seeds[bi];
+    for (uint32_t op = 1u; op <= 2u; ++op) {
+      const uint32_t want = (op == 1u)
+          ? (uint32_t)(crc32((uLong)seed, buf, (uInt)KWFEX_THUNK_SVC_V1_MAX_LEN) & 0xffffffffUL)
+          : (uint32_t)(adler32((uLong)seed, buf, (uInt)KWFEX_THUNK_SVC_V1_MAX_LEN) & 0xffffffffUL);
+      mg.calls = 0u;
+      build_v1_req(req, (uint16_t)op, 0u, mg.base, seed, KWFEX_THUNK_SVC_V1_MAX_LEN);
+      check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(cfg, req, 32u, resp, 20u,
+                                                        mock_reader, &mg, page_buf,
+                                                        KWFEX_THUNK_SVC_PAGE_BYTES, &used),
+                   KWFEX_THUNK_SVC_V1_STATUS_OK, "audit 1MiB noncanon ok");
+      check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, (uint16_t)op, want, "audit 1MiB noncanon == zlib");
+      check_eq_u32(used, 1u, "audit 1MiB noncanon used_thunk == 1");
+    }
+  }
+  printf("SUMMARY split_vs_unsplit_mismatches=%u (all sizes incl. 1,15,16,4095,4096,4097,5551,5552,5553,65536,1048576)\n",
+         split_mismatches);
+  free(buf);
+}
+#endif
+
 int main(void) {
   const uint8_t kat[] = "123456789";
   const uint64_t kat_len = 9u;
@@ -455,6 +612,9 @@ int main(void) {
     }
     free(big);
   }
+
+  // Wave 4 comprehensive zlib edge-semantics audit.
+  run_zlib_edge_audit(&cfg);
 
   printf("thunk/service test (zlib %s): %s (%d failures)\n",
          zlibVersion(), g_failures == 0 ? "PASS" : "FAIL", g_failures);

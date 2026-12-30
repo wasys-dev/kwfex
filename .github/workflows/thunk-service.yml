@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: MIT
+# Isolated path-scoped CI check for Z2 thunk/service/ (does NOT touch Desktop
+# upstream CI workflows). Desktop may fold or replace freely.
+name: thunk-service
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/service/**'
+      - '.github/workflows/thunk-service.yml'
+  push:
+    branches:
+      - codex/z2-thunk-service
+    paths:
+      - 'thunk/service/**'
+      - '.github/workflows/thunk-service.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  thunk-service:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install zlib1g-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zlib1g-dev
+      - name: Test WITH_ZLIB=0 (stock disabled/unavailable)
+        run: make -C thunk/service CC=${{ matrix.cc }} WITH_ZLIB=0 test
+      - name: Test WITH_ZLIB=1 (real zlib + edge audit)
+        run: make -C thunk/service CC=${{ matrix.cc }} WITH_ZLIB=1 test
+      - name: Verify freestanding object build (zero undefined symbols)
+        run: |
+          set -euo pipefail
+          make -C thunk/service CC=${{ matrix.cc }} WITH_ZLIB=0 freestanding
+          echo "=== nm -u checksum_service.freestanding.o ==="
+          nm -u thunk/service/checksum_service.freestanding.o
+          test -z "$(nm -u thunk/service/checksum_service.freestanding.o)"
+          echo "=== nm -u checksum_service_v1.freestanding.o ==="
+          nm -u thunk/service/checksum_service_v1.freestanding.o
+          test -z "$(nm -u thunk/service/checksum_service_v1.freestanding.o)"
+      - name: Verify Wasm32/Wasm64 freestanding object compile (clang)
+        if: matrix.cc == 'clang'
+        run: |
+          set -euo pipefail
+          for tgt in wasm32-unknown-unknown wasm64-unknown-unknown; do
+            echo "=== clang --target=$tgt freestanding ==="
+            clang -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -c thunk/service/checksum_service.c -o "/tmp/cs_${tgt}.o"
+            clang -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -c thunk/service/checksum_service_v1.c -o "/tmp/csv1_${tgt}.o"
+            ls -l "/tmp/cs_${tgt}.o" "/tmp/csv1_${tgt}.o"
+          done
