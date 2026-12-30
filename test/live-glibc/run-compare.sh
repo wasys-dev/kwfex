@@ -69,12 +69,12 @@ for pass in 1 2; do
       tail -n 50 "$log"
       exit 1
     }
-    grep -E '^(Z3_|PY_ZLIB_EXIT=|CASE_DELTAS=)' "$log"
+    grep -E '^(Z3_|PY_ZLIB_EXIT=|CASE_DELTAS=|KWFEX_THUNK_STATS)' "$log"
     run_paths+=("results/$width-$pass-$mode.json")
   done
 done
 
-# One paired ctypes before/after verification leg per CPU using fast_probe.so (still NO STATS_DUMP!).
+# One paired untimed verification leg per CPU using fast_probe.so (STATS_DUMP=1 when ctypes symbol absent).
 probe_paths=()
 for mode in copy53-probe borrow62-probe; do
   if [[ $mode == copy53-probe ]]; then
@@ -83,7 +83,7 @@ for mode in copy53-probe borrow62-probe; do
     ln -sfn "$PWD/borrow62/thunk/up" inputs/thunk/up
   fi
   log="results/$width-probe-$mode.log"
-  echo "Booting $mode $width (ctypes before/after, no STATS_DUMP)"
+  echo "Booting $mode $width (untimed fast_probe.so verification)"
   timeout 210 node --input-type=module -e '
     import { createKernel } from "./vendor/unkernel/js/node.ts";
     import { resolve } from "node:path";
@@ -113,7 +113,7 @@ for mode in copy53-probe borrow62-probe; do
     tail -n 50 "$log"
     exit 1
   }
-  grep -E '^(Z3_|PY_ZLIB_EXIT=|CASE_DELTAS=)' "$log"
+  grep -E '^(Z3_|PY_ZLIB_EXIT=|CASE_DELTAS=|KWFEX_THUNK_STATS)' "$log"
   probe_paths+=("results/$width-probe-${mode}.json")
 done
 

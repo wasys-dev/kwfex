@@ -40,8 +40,13 @@ case "$mode" in
   *) exit 4 ;;
 esac
 
-# NEVER set KWFEX_THUNK_STATS_DUMP on fast-path timing legs (use ctypes before/after per case as in #63).
-unset KWFEX_THUNK_STATS_DUMP
+# NEVER set KWFEX_THUNK_STATS_DUMP on fast-path timing legs (direct|copy53-fast|borrow62-fast).
+# On separate untimed *-probe legs, enable STATS_DUMP=1 because C1 #58 fast_probe.so
+# (artifact 18239220497) omits kwfex_thunk_guest_get_stats from its exported symbols.
+case "$mode" in
+  *-probe) export KWFEX_THUNK_STATS_DUMP=1 ;;
+  *) unset KWFEX_THUNK_STATS_DUMP ;;
+esac
 /usr/bin/python3 -B -u /opt/kwprobe/measure-compare.py "$mode"
 rc=$?
 unset LD_PRELOAD KWFEX_THUNK_ZLIB KWFEX_THUNK_ZLIB_MIN_BYTES
