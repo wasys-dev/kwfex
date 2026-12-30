@@ -17,9 +17,9 @@ permissions:
 jobs:
   paired:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 48
     env:
-      SOURCE_RUN: ${{ inputs.run || '52725543446' }}
+      SOURCE_RUN: ${{ inputs.run || '52728233094' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,7 +30,16 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
+          # Only consume the paired artifact after the entire producer succeeded.
+          for attempt in {1..30}; do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
+            jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .head_repository.full_name == $repo and
+              .path == ".github/workflows/upstream.yml"' <<< "$run" > /dev/null
+            if jq -e '.status == "completed"' <<< "$run" >/dev/null; then break; fi
+            echo "Awaiting paired kernel artifact from run $SOURCE_RUN ($attempt/30)"
+            sleep 60
+          done
           jq -e --arg repo "$GITHUB_REPOSITORY" '
             .head_repository.full_name == $repo and .conclusion == "success" and
             .path == ".github/workflows/upstream.yml"' <<< "$run"
