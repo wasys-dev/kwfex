@@ -22,9 +22,6 @@ jobs:
     env:
       JOBS: '3'
       BINARYEN_CORES: '2'
-      UNKERNEL: ${{ runner.temp }}/unkernel-live
-      OUT: ${{ runner.temp }}/up-live-output
-      TOOLCHAIN: ${{ runner.temp }}/toolchain
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,6 +42,12 @@ jobs:
             upstream/build-cpu.sh
             upstream/link.sh
           persist-credentials: false
+      - name: Define isolated runner paths
+        run: |
+          set -euo pipefail
+          echo "UNKERNEL=$RUNNER_TEMP/unkernel-live" >> "$GITHUB_ENV"
+          echo "OUT=$RUNNER_TEMP/up-live-output" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$RUNNER_TEMP/toolchain" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
