@@ -82,10 +82,58 @@ KWFEX_THUNK_ABI_V1_STATIC_ASSERT(KWFEX_THUNK_ABI_V1_RESP_OFF_RESERVED + 2 == KWF
 KWFEX_THUNK_ABI_V1_STATIC_ASSERT(KWFEX_THUNK_ABI_V1_RESP_OFF_BYTES + 4 == KWFEX_THUNK_ABI_V1_RESP_OFF_RESULT, "response size/result offsets");
 KWFEX_THUNK_ABI_V1_STATIC_ASSERT(KWFEX_THUNK_ABI_V1_RESP_OFF_RESULT + 4 == KWFEX_THUNK_ABI_V1_RESPONSE_BYTES, "response size");
 
+#if defined(KWFEX_THUNK_ABI_V1_STATIC_INLINE)
 /*
- * Codec return values are KWFEX_THUNK_ABI_V1_STATUS_* constants. Request/response
- * buffers are ordinary local C buffers; their addresses are never wire fields.
- * On a decode error, output arguments are left unchanged.
+ * Header-only mode for freestanding consumers and shared libraries that must
+ * not export codec implementation symbols. Define this macro before the first
+ * include. The linked mode below remains the default.
+ */
+#include "kwfex_thunk_abi_v1_impl.h"
+
+static inline uint16_t kwfex_thunk_abi_v1_encode_request(
+    uint8_t *dst, uint32_t dst_capacity, uint16_t op_id, uint32_t flags,
+    uint64_t guest_buf_addr, uint32_t init_checksum, uint32_t length) {
+    return kwfex_thunk_abi_v1_i_encode_request(
+        dst, dst_capacity, op_id, flags, guest_buf_addr, init_checksum, length);
+}
+
+static inline uint16_t kwfex_thunk_abi_v1_decode_request(
+    const uint8_t *src, uint32_t src_bytes, uint16_t *op_id, uint32_t *flags,
+    uint64_t *guest_buf_addr, uint32_t *init_checksum, uint32_t *length) {
+    return kwfex_thunk_abi_v1_i_decode_request(
+        src, src_bytes, op_id, flags, guest_buf_addr, init_checksum, length);
+}
+
+static inline uint16_t kwfex_thunk_abi_v1_validate_range(
+    uint64_t guest_buf_addr, uint32_t length) {
+    return kwfex_thunk_abi_v1_i_validate_range(guest_buf_addr, length);
+}
+
+static inline uint16_t kwfex_thunk_abi_v1_empty_result(
+    uint16_t op_id, uint64_t guest_buf_addr, uint32_t init_checksum,
+    uint32_t *result_checksum) {
+    return kwfex_thunk_abi_v1_i_empty_result(
+        op_id, guest_buf_addr, init_checksum, result_checksum);
+}
+
+static inline uint16_t kwfex_thunk_abi_v1_encode_response(
+    uint8_t *dst, uint32_t dst_capacity, uint16_t op_id, uint16_t status,
+    uint32_t result_checksum) {
+    return kwfex_thunk_abi_v1_i_encode_response(
+        dst, dst_capacity, op_id, status, result_checksum);
+}
+
+static inline uint16_t kwfex_thunk_abi_v1_decode_response(
+    const uint8_t *src, uint32_t src_bytes, uint16_t *op_id, uint16_t *status,
+    uint32_t *result_checksum) {
+    return kwfex_thunk_abi_v1_i_decode_response(
+        src, src_bytes, op_id, status, result_checksum);
+}
+#else
+/*
+ * Linked codec mode (default). Return values are wire status constants.
+ * Request/response buffers are local C buffers, never wire fields. On decode
+ * error output arguments are left unchanged.
  */
 uint16_t kwfex_thunk_abi_v1_encode_request(
     uint8_t *dst, uint32_t dst_capacity, uint16_t op_id, uint32_t flags,
@@ -103,6 +151,7 @@ uint16_t kwfex_thunk_abi_v1_encode_response(
 uint16_t kwfex_thunk_abi_v1_decode_response(
     const uint8_t *src, uint32_t src_bytes, uint16_t *op_id, uint16_t *status,
     uint32_t *result_checksum);
+#endif
 
 #undef KWFEX_THUNK_ABI_V1_STATIC_ASSERT
 

@@ -115,6 +115,14 @@ int main(void) {
                 KWFEX_THUNK_ABI_V1_OP_ADLER32, 0, 0, &result) == KWFEX_THUNK_ABI_V1_STATUS_OK);
     REQUIRE(result == 1); /* zlib adler32(0, NULL, 0) */
     REQUIRE(kwfex_thunk_abi_v1_empty_result(
+                KWFEX_THUNK_ABI_V1_OP_CRC32, 0, UINT32_C(0x87654321), &result) ==
+            KWFEX_THUNK_ABI_V1_STATUS_OK);
+    REQUIRE(result == 0); /* NULL CRC ignores a non-canonical seed. */
+    REQUIRE(kwfex_thunk_abi_v1_empty_result(
+                KWFEX_THUNK_ABI_V1_OP_ADLER32, 0, UINT32_C(0x87654321), &result) ==
+            KWFEX_THUNK_ABI_V1_STATUS_OK);
+    REQUIRE(result == 1); /* NULL Adler ignores a non-canonical seed. */
+    REQUIRE(kwfex_thunk_abi_v1_empty_result(
                 KWFEX_THUNK_ABI_V1_OP_CRC32, UINT64_C(0x2000), UINT32_C(0x87654321), &result) ==
             KWFEX_THUNK_ABI_V1_STATUS_OK);
     REQUIRE(result == UINT32_C(0x87654321));
@@ -135,6 +143,29 @@ int main(void) {
                 request, KWFEX_THUNK_ABI_V1_REQUEST_BYTES,
                 &op_id, &flags, &guest_addr, &initial, &length) == KWFEX_THUNK_ABI_V1_STATUS_OK);
     REQUIRE(op_id == KWFEX_THUNK_ABI_V1_OP_ADLER32 && guest_addr == 0 && length == 0);
+
+    /* Empty ranges accept the largest address; nonempty max-cap input is encodable. */
+    REQUIRE(kwfex_thunk_abi_v1_encode_request(
+                request, KWFEX_THUNK_ABI_V1_REQUEST_BYTES,
+                KWFEX_THUNK_ABI_V1_OP_CRC32, KWFEX_THUNK_FLAGS_V1_NONE,
+                UINT64_MAX, UINT32_C(0x87654321), 0) == KWFEX_THUNK_ABI_V1_STATUS_OK);
+    REQUIRE(kwfex_thunk_abi_v1_decode_request(
+                request, KWFEX_THUNK_ABI_V1_REQUEST_BYTES,
+                &op_id, &flags, &guest_addr, &initial, &length) ==
+            KWFEX_THUNK_ABI_V1_STATUS_OK);
+    REQUIRE(op_id == KWFEX_THUNK_ABI_V1_OP_CRC32 && guest_addr == UINT64_MAX &&
+            initial == UINT32_C(0x87654321) && length == 0);
+    REQUIRE(kwfex_thunk_abi_v1_encode_request(
+                request, KWFEX_THUNK_ABI_V1_REQUEST_BYTES,
+                KWFEX_THUNK_ABI_V1_OP_ADLER32, KWFEX_THUNK_FLAGS_V1_NONE,
+                0, UINT32_C(0x87654321), KWFEX_THUNK_ZLIB_MAX_LEN) ==
+            KWFEX_THUNK_ABI_V1_STATUS_OK);
+    REQUIRE(kwfex_thunk_abi_v1_decode_request(
+                request, KWFEX_THUNK_ABI_V1_REQUEST_BYTES,
+                &op_id, &flags, &guest_addr, &initial, &length) ==
+            KWFEX_THUNK_ABI_V1_STATUS_OK);
+    REQUIRE(op_id == KWFEX_THUNK_ABI_V1_OP_ADLER32 && guest_addr == 0 &&
+            initial == UINT32_C(0x87654321) && length == KWFEX_THUNK_ZLIB_MAX_LEN);
 
     codec_status = kwfex_thunk_abi_v1_encode_request(
         request, KWFEX_THUNK_ABI_V1_REQUEST_BYTES - 1, KWFEX_THUNK_ABI_V1_OP_CRC32,
@@ -270,7 +301,7 @@ int main(void) {
     response[KWFEX_THUNK_ABI_V1_RESP_OFF_RESERVED] = UINT8_C(1);
     REQUIRE(kwfex_thunk_abi_v1_decode_response(
                 response, KWFEX_THUNK_ABI_V1_RESPONSE_BYTES,
-                &op_id, &status, &result) == KWFEX_THUNK_ABI_V1_STATUS_INVALID_ARGUMENT);
+                &op_id, &status, &result) == KWFEX_THUNK_ABI_V1_STATUS_INVALID_FLAGS);
     REQUIRE(kwfex_thunk_abi_v1_decode_response(
                 response, KWFEX_THUNK_ABI_V1_RESPONSE_BYTES - 1,
                 &op_id, &status, &result) == KWFEX_THUNK_ABI_V1_STATUS_TRUNCATED_PACKET);
