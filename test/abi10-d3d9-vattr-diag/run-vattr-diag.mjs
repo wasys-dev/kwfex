@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Runs #91 diagnostic bundle 18263729044 against an isolated vk-host.ts overlay
-// (--tree OVERLAY_DIR) to capture exact vertex-attribute telemetry and verify
-// coherent dense VS-input remapping on live D3D9 + D3D11 DXVK 1.10.3.
+// AND isolated test/wine/{browser-check.mjs,browser-page.js} adding SAME-PAGE
+// browser VM shutdown (sync + poweroff + await vm.exited -> halt/code=0, #7026)!
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -21,7 +21,56 @@ mkdirSync(outRoot, { recursive: true });
 
 const oracle = await import(pathToFileURL(join(z2Contract, "abi10-dxvk-oracle.mjs")).href);
 const manifest = JSON.parse(readFileSync(join(bundle, "abi10-bundle-manifest.json"), "utf8"));
-const browserScript = join(upstream, "test/wine/browser-check.mjs");
+
+// Stage isolated copy of test/wine/ inside overlay so browser-page.js is served
+// from our isolated copy (NEVER mutating vendor/unkernel!) and performs
+// same-page `await vm.exited` shutdown before posting /result.
+function prepareIsolatedBrowserHarness(upstreamDir, overlayDir) {
+  const dstWine = join(overlayDir, "test/wine");
+  mkdirSync(join(overlayDir, "test"), { recursive: true });
+  cpSync(join(upstreamDir, "test/wine"), dstWine, { recursive: true });
+  cpSync(join(upstreamDir, "test/chromium.ts"), join(overlayDir, "test/chromium.ts"));
+  const bpPath = join(dstWine, "browser-page.js");
+  let bp = readFileSync(bpPath, "utf8");
+  const target = `await post("/result", JSON.stringify({ vk: vm.vk?.stats, vkStatus: vm.vk?.status, gl: vm.gl?.status, dmesg: text((await sh("dmesg | tail -n 60", "root")).stdout) }));`;
+  if (!bp.includes(target)) {
+    throw new Error("expected /result anchor not found in isolated browser-page.js");
+  }
+  const replacement = `const vkStatsSnap = vm.vk?.stats ? structuredClone(vm.vk.stats) : undefined;
+\tconst vkStatusSnap = vm.vk?.status ? structuredClone(vm.vk.status) : undefined;
+\tconst glStatusSnap = vm.gl?.status ? structuredClone(vm.gl.status) : undefined;
+\tconst dmesgSnap = text((await sh("dmesg | tail -n 60", "root")).stdout);
+\tlet machineClose = null;
+\t{
+\t\tconst syncCmd = await sh("sync; printf '%s\\\\n' Z2_BROWSER_VM_POWERDOWN", "root");
+\t\tlet poweroffErr = null;
+\t\tconst pwrPromise = sh("poweroff", "root").catch((e) => { poweroffErr = String(e?.message || e); return null; });
+\t\tlet closeTimedOut = false;
+\t\tlet closeTimer;
+\t\tconst exit = await Promise.race([
+\t\t\tvm.exited,
+\t\t\tnew Promise((res) => { closeTimer = setTimeout(() => { closeTimedOut = true; res(null); }, 120000); }),
+\t\t]);
+\t\tclearTimeout(closeTimer);
+\t\tconst pwr = await Promise.race([pwrPromise, new Promise((res) => setTimeout(() => res(null), 500))]);
+\t\tif (consoleBuf) { await post("/console", consoleBuf); consoleBuf = ""; }
+\t\tmachineClose = {
+\t\t\tsyncExitCode: syncCmd.exitCode,
+\t\t\tpoweroffExitCode: pwr?.exitCode ?? null,
+\t\t\tpoweroffTransportError: poweroffErr,
+\t\t\tpoweroffMarker: text(syncCmd.stdout).includes("Z2_BROWSER_VM_POWERDOWN") || text(syncCmd.stderr).includes("Z2_BROWSER_VM_POWERDOWN"),
+\t\t\ttimedOut: closeTimedOut,
+\t\t\texit,
+\t\t};
+\t\tlog("Z2_SAME_PAGE_VM_CLOSE " + JSON.stringify(machineClose));
+\t}
+\tawait post("/result", JSON.stringify({ vk: vkStatsSnap, vkStatus: vkStatusSnap, gl: glStatusSnap, dmesg: dmesgSnap, machineClose }));`;
+  bp = bp.replace(target, replacement);
+  writeFileSync(bpPath, bp, "utf8");
+  return join(dstWine, "browser-check.mjs");
+}
+
+const browserScript = prepareIsolatedBrowserHarness(upstream, overlay);
 
 const stagesSpec = mode === "telemetry"
   ? [{ name: "d3d9dxvk", exe: "d3d9", markers: ["d3d9: passed", "ok   triangle: 0 255 0"] }]
@@ -82,7 +131,7 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
   const stdoutChunks = [];
   const stderrChunks = [];
   let timedOut = false;
-  const child = spawn(process.execPath, bcArgs, { cwd: upstream, stdio: ["ignore", "pipe", "pipe"], env: process.env });
+  const child = spawn(process.execPath, bcArgs, { cwd: overlay, stdio: ["ignore", "pipe", "pipe"], env: process.env });
   child.stdout.on("data", (d) => stdoutChunks.push(Buffer.from(d)));
   child.stderr.on("data", (d) => stderrChunks.push(Buffer.from(d)));
   const th = setTimeout(() => { timedOut = true; child.kill("SIGTERM"); }, 22 * 60 * 1000);
@@ -100,15 +149,18 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
   const vmReport = existsSync(join(dir, "result.json")) ? JSON.parse(readFileSync(join(dir, "result.json"), "utf8")) : {};
 
   const telem = parseJsonLines("Z2_VATTR_TELEM", combined);
+  const binds = parseJsonLines("Z2_VATTR_BIND", combined);
   const remapped = parseJsonLines("Z2_VATTR_REMAP_APPLIED", combined);
   const aborted = parseJsonLines("Z2_VATTR_REMAP_ABORT", combined);
-  const adapterLimits = parseJsonLines("Z2_VATTR_ADAPTER_LIMITS", combined);
+  const limits = parseJsonLines("Z2_VATTR_LIMITS", combined);
+  const vsSrcLines = combined.split(/\r?\n/).filter((l) => l.includes("Z2_VS_SRC "));
   const refusals = oracle.countCaptureShaderRefusals(dir);
   const unsupported = oracle.findUnsupportedPipelineLines(combined);
 
   const shots = {};
   for (const f of readdirSync(dir).filter((x) => x.endsWith(".png")).sort()) {
-    shots[f] = sha256File(join(dir, f));
+    const p = join(dir, f);
+    shots[f] = { sha256: sha256File(p), bytes: readFileSync(p).length };
   }
 
   const stageResults = [];
@@ -125,14 +177,14 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
   }
 
   const rendererStats = vmReport.vk?.stats?.renderer ?? null;
-  const outputTxt = [
-    "=== browser-check stdout ===", stdout,
-    "=== browser-check stderr ===", stderr,
+  const machineClose = vmReport.machineClose ?? null;
+  writeFileSync(join(dir, "output.txt"), [
+    "=== stdout ===", stdout,
+    "=== stderr ===", stderr,
     "=== page.log ===", pageLog,
     "=== console.log ===", consoleLog,
     "=== chromium.log ===", chromiumLog,
-  ].join("\n");
-  writeFileSync(join(dir, "output.txt"), outputTxt);
+  ].join("\n"));
   writeFileSync(join(dir, "stderr.txt"), `${stderr}\n=== chromium ===\n${chromiumLog}`);
 
   const runRec = {
@@ -143,13 +195,17 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
     rendererClass: "swiftshader_functional_only",
     perfClaimAllowed: false,
     rendererStats,
+    machineClose,
     shaderRefusals: refusals,
     unsupportedPipelineLines: unsupported,
-    adapterLimits,
+    limits,
     telem,
+    binds,
+    vsSrcSample: vsSrcLines.slice(0, 45),
     remapped,
     aborted,
     shots,
+    distinctShotHashes: new Set(Object.values(shots).map((s) => s.sha256)).size,
     stages: stageResults,
   };
   results.push(runRec);
@@ -157,7 +213,10 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
 }
 
 const maxLive = Math.max(0, ...results.flatMap((r) => r.telem.map((t) => t.liveCount || 0)));
-const devMaxVattr = results.flatMap((r) => r.telem.map((t) => t.deviceMaxVertexAttributes)).find((x) => Number.isFinite(x)) ?? 16;
+const devMaxVattr = results.flatMap((r) => r.limits.map((l) => l.devMaxVattr)).find((x) => Number.isFinite(x)) ?? 16;
+const telemCount = results.reduce((acc, r) => acc + r.telem.length, 0);
+const canRemap = telemCount > 0 && maxLive > 0 && maxLive <= devMaxVattr;
+
 const summary = {
   diagnosticOnly: true,
   sourceBundleArtifactId: 18263729044,
@@ -165,22 +224,38 @@ const summary = {
   mode,
   rendererClass: "swiftshader_functional_only",
   perfClaimAllowed: false,
+  telemCount,
   maxLiveVertexAttributes: maxLive,
   deviceMaxVertexAttributes: devMaxVattr,
-  canRemapCoherently: maxLive > 0 && maxLive <= devMaxVattr,
+  canRemapCoherently: canRemap,
   runs: results,
 };
 writeFileSync(join(outRoot, `${mode}-summary.json`), JSON.stringify(summary, null, 2) + "\n");
-console.log(`Z2_VATTR_SUMMARY mode=${mode} runs=${results.length} max_live=${maxLive} device_max_vattr=${devMaxVattr} can_remap=${summary.canRemapCoherently}`);
+console.log(`Z2_VATTR_SUMMARY mode=${mode} runs=${results.length} telem_count=${telemCount} max_live=${maxLive} dev_max_vattr=${devMaxVattr} can_remap=${canRemap}`);
+
+if (mode === "telemetry") {
+  if (telemCount === 0) {
+    throw new Error("telemetry mode captured ZERO Z2_VATTR_TELEM lines — blocked/failed");
+  }
+}
 
 if (mode === "remap") {
   for (const r of results) {
     if (r.timedOut || r.exitStatus.code !== 0) throw new Error(`remap run ${r.run} exited abnormally: ${JSON.stringify(r.exitStatus)}`);
     if (r.aborted.length > 0) throw new Error(`remap run ${r.run} aborted: ${JSON.stringify(r.aborted)}`);
+    if (r.remapped.length === 0) throw new Error(`remap run ${r.run} did NOT log Z2_VATTR_REMAP_APPLIED`);
     if (r.shaderRefusals.refusals !== 0) throw new Error(`remap run ${r.run} had shader refusals: ${JSON.stringify(r.shaderRefusals)}`);
     if (r.unsupportedPipelineLines.length > 0) throw new Error(`remap run ${r.run} had unsupported pipelines: ${JSON.stringify(r.unsupportedPipelineLines)}`);
     if (!r.rendererStats || (r.rendererStats.draws ?? 0) <= 0 || (r.rendererStats.errors ?? 0) !== 0 || (r.rendererStats.lost ?? 0) !== 0) {
       throw new Error(`remap run ${r.run} bad renderer stats: ${JSON.stringify(r.rendererStats)}`);
+    }
+    if (Object.keys(r.shots).length < 2 || r.distinctShotHashes < 2) {
+      throw new Error(`remap run ${r.run} lacked distinct ordered stage screenshots: ${JSON.stringify(r.shots)}`);
+    }
+    // Mandatory #7026: same-page browser VM shutdown (`await vm.exited` -> halt, code===0)!
+    const mc = r.machineClose;
+    if (!mc || mc.timedOut || mc.poweroffMarker !== true || mc.exit?.code !== 0 || mc.exit?.kind !== "halt" || mc.exit?.reason !== "halt") {
+      throw new Error(`remap run ${r.run} failed same-page browser VM shutdown: ${JSON.stringify(mc)}`);
     }
     for (const s of r.stages) {
       if (!s.hasBegin || !s.hasEndOk || s.missingMarkers.length > 0) {
@@ -188,5 +263,5 @@ if (mode === "remap") {
       }
     }
   }
-  console.log("Z2_VATTR_REMAP_DUAL_PASS runs=2 d3d9=PASS d3d11=PASS refused_pipelines=0");
+  console.log("Z2_VATTR_REMAP_DUAL_PASS runs=2 d3d9=PASS d3d11=PASS refused_pipelines=0 same_page_vm_halt=PASS distinct_frames=PASS");
 }
