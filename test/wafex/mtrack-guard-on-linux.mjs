@@ -59,6 +59,9 @@ async function runArm(guardOn) {
   let liveMtrackDiag;
   let runStartedAt = 0;
   let bootSamples = [];
+  let shutdownStartedAt = 0;
+  let shutdownStart = null;
+  let shutdownSamples = [];
   let bootWatchArmed = 0;
   let stage = guardOn ? 'guard_on_setup' : 'guard_off_setup';
   const tag = guardOn ? 'ON' : 'OFF';
@@ -357,9 +360,56 @@ async function runArm(guardOn) {
     console.log(JSON.stringify({stage:'mtrack_guard_arm_workload_pass', ...row}));
 
     stage = guardOn ? 'guard_on_shutdown' : 'guard_off_shutdown';
-    vm.write('sync; poweroff -f\n');
-    assert.equal((await waitFor(() => exit, 45000)).code, 0,
-      `${tag} VM did not power down cleanly`);
+    const shutdownSnapshot = () => {
+      const d = diag();
+      const b = readCounters(memory, ex.kwfex_abi10_backend_stats, 32);
+      return {
+        elapsed_ms:+(performance.now() - shutdownStartedAt).toFixed(3),
+        serial_bytes:serial.length,
+        mtrack_pages_promoted:d[3], mtrack_write_begin_calls:d[4],
+        mtrack_write_commit_calls:d[5], mtrack_write_rejects:d[6],
+        mtrack_write_retries:d[7], mtrack_grants_revoked:d[8],
+        watched_pc_dispatch_entries:d[16], watched_pc_compile_requests:d[11],
+        guarded_pages:d[17], transient_transitions:d[18],
+        dispatcher_entries:b[25], cache_misses:b[13], total_compiles:b[14],
+        cache_installs:b[17], slot_active:b[6], slot_installed:b[7],
+        slot_released:b[8], jit_busy:b[9], flush_all_pending:b[10],
+      };
+    };
+    shutdownStartedAt = performance.now();
+    shutdownStart = shutdownSnapshot();
+    console.log(JSON.stringify({stage:'mtrack_shutdown_begin', arm:tag,
+      snapshot:shutdownStart}));
+    const shutdownSampler = setInterval(() => {
+      try {
+        const sample = shutdownSnapshot();
+        shutdownSamples.push(sample);
+        const counters = ['mtrack_write_begin_calls', 'mtrack_write_commit_calls',
+          'mtrack_write_rejects', 'mtrack_write_retries', 'mtrack_grants_revoked',
+          'watched_pc_dispatch_entries', 'watched_pc_compile_requests',
+          'dispatcher_entries', 'cache_misses', 'total_compiles', 'cache_installs',
+          'slot_active', 'slot_installed', 'slot_released', 'jit_busy',
+          'flush_all_pending'];
+        const delta = Object.fromEntries(counters.map(key =>
+          [key, sample[key] - shutdownStart[key]]));
+        console.log(JSON.stringify({stage:'mtrack_shutdown_sample', arm:tag,
+          snapshot:sample, delta, serial_tail:serial.slice(-512)}));
+      } catch (error) {
+        shutdownSamples.push({sample_error:String(error?.message ?? error)});
+      }
+    }, 5000);
+    let shutdownExit;
+    try {
+      vm.write("sync; poweroff -f; printf 'KWFEX_POWEROFF_RETURNED\\n'\n");
+      shutdownExit = await waitFor(() => exit, 45000);
+    } finally {
+      clearInterval(shutdownSampler);
+      try { shutdownSamples.push(shutdownSnapshot()); }
+      catch (error) {
+        shutdownSamples.push({sample_error:String(error?.message ?? error)});
+      }
+    }
+    assert.equal(shutdownExit.code, 0, `${tag} VM did not power down cleanly`);
     await vm.close();
     if (guardCompiler && !guardCompilerClosed) {
       guardCompiler.close();
@@ -371,7 +421,8 @@ async function runArm(guardOn) {
       `${tag} VM slot accounting was not balanced`);
     assert(!guardOn || guardCompilerClosed,
       'separate MTrack compiler Wasm instance was not closed');
-    return {...row, exit:0, closed:true, poweredDown:true,
+    return {...row, shutdown:{start:shutdownStart, samples:shutdownSamples},
+      exit:0, closed:true, poweredDown:true,
       active:vm.slotStats.active, installed:vm.slotStats.installed,
       released:vm.slotStats.released, executorCompilerClosed:vm.compilerClosedClean,
       codegenCompilerClosed:guardCompilerClosed};
@@ -386,6 +437,9 @@ async function runArm(guardOn) {
       executorCompilerClosed:vm?.compilerClosedClean ?? false,
       codegenCompilerClosed:guardCompilerClosed,
       boot_elapsed_ms:runStartedAt ? +(performance.now() - runStartedAt).toFixed(3) : null,
+      shutdown_elapsed_ms:shutdownStartedAt
+        ? +(performance.now() - shutdownStartedAt).toFixed(3) : null,
+      shutdown_start:shutdownStart, shutdown_samples:shutdownSamples,
       boot_watch_armed:bootWatchArmed,
       boot_samples:bootSamples,
       lastGuestFault:mtrackDiag ? {
