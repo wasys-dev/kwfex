@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: MIT
+name: Debian bookworm glibc comparative matrix (#53 copy vs #62 borrow, Z3)
+on:
+  pull_request:
+    paths:
+      - .github/workflows/live-glibc-compare.yml
+      - test/live-glibc/compare-matrix.mjs
+      - test/live-glibc/test-compare-matrix.mjs
+      - test/live-glibc/init-compare
+      - test/live-glibc/measure-compare.py
+      - test/live-glibc/stage-compare.sh
+      - test/live-glibc/run-compare.sh
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+env:
+  UNKERNEL_REV: '3aa13b15fb25da369d3ce861cd1b6f6ae491624d'
+  DISTRO_REV: 'a00995467e5579b824d5f0f36000e07b3065b331'
+  PRELOAD_RUN: '52745486765'
+  PRELOAD_ARTIFACT: 'thunk-guest-glibc-bookworm-fast-x86_64-871cecc3bc098da587552fa31f77695ca50cc528'
+  COPY53_RUN: '52732242022'
+  COPY53_ARTIFACT: 'upstream-linux-0efc023c4a9b134c867de5497567b3302ea61450'
+  BORROW62_RUN: '52740074086'
+  BORROW62_ARTIFACT: 'upstream-linux-65ce23f1a2192ca1d82fb444fd1accfa7e958769'
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Run comparative matrix oracle unit tests and syntax checks
+        run: |
+          set -euo pipefail
+          sh -n test/live-glibc/init-compare
+          bash -n test/live-glibc/stage-compare.sh
+          bash -n test/live-glibc/run-compare.sh
+          python3 -m py_compile test/live-glibc/measure-compare.py
+          node --test test/live-glibc/test-compare-matrix.mjs
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: ${{ env.DISTRO_REV }}
+          path: vendor/wasys
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PRELOAD_RUN }}
+          name: ${{ env.PRELOAD_ARTIFACT }}
+          path: preload
+      - run: bash test/live-glibc/stage-compare.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glibc-compare-input-${{ github.sha }}
+          path: |
+            results/glibc-compare.cpio
+            results/profile.json
+            results/*.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    needs: image
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [32, 64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: ${{ env.UNKERNEL_REV }}
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.COPY53_RUN }}
+          name: ${{ env.COPY53_ARTIFACT }}
+          path: copy53
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BORROW62_RUN }}
+          name: ${{ env.BORROW62_ARTIFACT }}
+          path: borrow62
+      - uses: actions/download-artifact@v4
+        with:
+          name: glibc-compare-input-${{ github.sha }}
+          path: results
+      - run: |
+          grep -Fx "$(sha256sum results/glibc-compare.cpio)" results/pins.txt
+          bash test/live-glibc/run-compare.sh ${{ matrix.width }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glibc-compare-boots-${{ matrix.width }}-${{ github.sha }}
+          path: |
+            results/*.log
+            results/*.json
+            results/*.md
+            results/*.txt
+          if-no-files-found: warn
+          retention-days: 7
