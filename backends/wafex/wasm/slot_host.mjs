@@ -173,7 +173,7 @@ const COMPACT_IMPORT_TO_CANONICAL = Object.freeze({
   f6: 'WafexFastMemStore16', f7: 'WafexFastMemStore32', f8: 'WafexFastMemStore64',
   f9: 'WafexFastMemStore128', fa: 'WafexFastMemProbeReadSpan',
   fb: 'WafexFastMemProbeWriteSpan',
-  tp: 'WafexTailProbe', me: 'WafexLoadMicRefillEpoch', se: 'WafexResolveSmcExit',
+  tp: 'WafexTailProbe', me: 'WafexLoadMicRefillEpoch', se: 'WafexResolveSmcExit', cr: 'WafexColdRet',
   rt: 'WafexResolveTailTarget',
   ml: 'WafexMemoryLoad', ms: 'WafexMemoryStore', ma: 'WafexMemoryAtomic',
   vl: 'WafexMemoryLoadVector', vs: 'WafexMemoryStoreVector',
@@ -440,7 +440,7 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
             !GENERAL_EXTERNAL_IMPORTS.has(canonical) &&
             !(tailChaining && canonical === 'WafexResolveTailTarget') &&
             !(hoistFastMem && FASTMEM_IMPORTS_SET.has(canonical)) &&
-            !(tailChaining && hoistFastMem && (canonical === 'WafexTailProbe' || canonical === 'WafexLoadMicRefillEpoch' || canonical === 'WafexResolveSmcExit')))
+            !(tailChaining && hoistFastMem && (canonical === 'WafexTailProbe' || canonical === 'WafexLoadMicRefillEpoch' || canonical === 'WafexResolveSmcExit' || canonical === 'WafexColdRet')))
           throw Error(`import env.${name} is not an approved general ExternalMM helper`);
       }
   };
