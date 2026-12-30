@@ -20,6 +20,7 @@ const states = [];
 const pcmParts = [];
 let pcmFrames = 0, badFormat = 0, badTagSamples = 0, channelMismatch = 0;
 let activeSamples = 0, rampSteps = 0, peak = 0, lastSample = null;
+const badTagDetails = [];
 const hostMonoUs = () => Number(process.hrtime.bigint() / 1000n);
 const sound = {
   onState(state,event) { states.push({hostMonoUs:hostMonoUs(),state,event}); },
@@ -38,11 +39,17 @@ const sound = {
       if(left!==0) activeSamples++;
       if(Math.abs(left-right)>2) channelMismatch++;
       const quantized=Math.round(left/160)*160;
-      if(quantized < -8000 || quantized > 7840 || Math.abs(left-quantized)>2) badTagSamples++;
+      if(quantized < -8000 || quantized > 7840 || Math.abs(left-quantized)>2) {
+        badTagSamples++;
+        if(badTagDetails.length<16) badTagDetails.push({frame:startFrame+i,left,reason:"quantization"});
+      }
       if(lastSample!==null) {
         const delta=left-lastSample;
         if(Math.abs(delta-160)<=2) rampSteps++;
-        else if(Math.abs(delta+15840)>2) badTagSamples++;
+        else if(Math.abs(delta+15840)>2) {
+          badTagSamples++;
+          if(badTagDetails.length<16) badTagDetails.push({frame:startFrame+i,left,previous:lastSample,reason:"ramp-step"});
+        }
       }
       lastSample=left;
     }
@@ -88,6 +95,8 @@ assert.equal(exit.kind,"halt");
 assert.equal(exit.reason,"halt");
 assert.equal(exit.code,0);
 assert.equal(badFormat,0);
+if(badTagSamples!==0)
+  console.error("WINEALSA_COMPLETION_BAD_TAGS",JSON.stringify({width,arm,badTagSamples,badTagDetails}));
 assert.equal(badTagSamples,0);
 assert.equal(channelMismatch,0);
 assert.ok(activeSamples>=12000);

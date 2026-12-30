@@ -221,40 +221,38 @@ static void sample_pcm(snd_pcm_t *pcm, const char *phase, uint64_t accepted) {
 }
 
 static int drain_until_complete_bounded(snd_pcm_t *pcm,
-                                        unsigned *wait_calls_out,
+                                        unsigned *drain_attempts_out,
                                         unsigned long long *duration_us_out,
                                         int *errno_out) {
     const unsigned long long started = monotonic_us();
     const unsigned long long deadline = started + 2000000ULL;
-    unsigned wait_calls = 0;
+    unsigned drain_attempts = 0;
     int result_errno = errno;
     int rc = -EAGAIN;
     for (;;) {
+        drain_attempts++;
         rc = real_api.drain ? real_api.drain(pcm) : -ENOSYS;
         result_errno = errno;
         if (rc != -EAGAIN) break;
         unsigned long long now = monotonic_us();
         if (now >= deadline) {
             rc = -ETIMEDOUT;
+            result_errno = ETIMEDOUT;
             break;
         }
         unsigned long long remain_us = deadline - now;
-        int wait_ms = (int)((remain_us + 999ULL) / 1000ULL);
-        if (wait_ms > 50) wait_ms = 50;
-        if (wait_ms < 1) wait_ms = 1;
-        if (!real_api.wait) {
-            rc = -ENOSYS;
-            break;
-        }
-        int wait_rc = real_api.wait(pcm, wait_ms);
-        wait_calls++;
-        if (wait_rc < 0 && wait_rc != -EINTR) {
-            rc = wait_rc;
+        unsigned long long pause_us = remain_us < 1000ULL ? remain_us : 1000ULL;
+        struct timespec pause = {
+            .tv_sec = (time_t)(pause_us / 1000000ULL),
+            .tv_nsec = (long)((pause_us % 1000000ULL) * 1000ULL),
+        };
+        if (nanosleep(&pause, NULL) != 0 && errno != EINTR) {
             result_errno = errno;
+            rc = -result_errno;
             break;
         }
     }
-    *wait_calls_out = wait_calls;
+    *drain_attempts_out = drain_attempts;
     *duration_us_out = monotonic_us() - started;
     *errno_out = result_errno;
     return rc;
@@ -383,15 +381,15 @@ int snd_pcm_drop(snd_pcm_t *pcm) {
         if (mark_drained_if_eligible(pcm, &gate_frames)) {
             sample_pcm(pcm, "pre_drain", gate_frames);
             errno = entry_errno;
-            unsigned wait_calls = 0;
+            unsigned drain_attempts = 0;
             unsigned long long drain_us = 0;
             int drain_errno = entry_errno;
-            int drain_rc = drain_until_complete_bounded(pcm, &wait_calls,
+            int drain_rc = drain_until_complete_bounded(pcm, &drain_attempts,
                                                         &drain_us, &drain_errno);
             struct call_stamp ds = begin_call();
-            emit(ds, "call=bounded_drain pcm=%p accepted=%llu close_depth=0 rc=%d errno=%d duration_us=%llu wait_calls=%u deadline_ms=2000 gate=exact_9600_one_shot",
+            emit(ds, "call=bounded_drain pcm=%p accepted=%llu close_depth=0 rc=%d errno=%d duration_us=%llu drain_attempts=%u deadline_ms=2000 gate=exact_9600_one_shot",
                  (void *)pcm, (unsigned long long)gate_frames, drain_rc,
-                 drain_errno, drain_us, wait_calls);
+                 drain_errno, drain_us, drain_attempts);
             sample_pcm(pcm, "post_drain", gate_frames);
         }
     }
