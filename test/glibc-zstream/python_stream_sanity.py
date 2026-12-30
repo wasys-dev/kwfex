@@ -51,7 +51,9 @@ results["gzip_module"] = gzip_blob.hex()
 
 archive_buffer = io.BytesIO()
 with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-    archive.writestr("payload.bin", payload)
+    member = zipfile.ZipInfo("payload.bin", date_time=(2020, 1, 1, 0, 0, 0))
+    member.compress_type = zipfile.ZIP_DEFLATED
+    archive.writestr(member, payload, compresslevel=6)
 archive_bytes = archive_buffer.getvalue()
 with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as archive:
     assert archive.read("payload.bin") == payload
