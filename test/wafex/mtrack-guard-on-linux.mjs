@@ -126,7 +126,8 @@ async function runArm(guardOn) {
           'kernel is missing its multiblock mode import');
         wafexImports.multiblock_enabled = () => {
           const mode = Number(multiblockEnabled()) >>> 0;
-          return (mode & 0x7fffffff) | (guardOn && guardCompiler ? 0x80000000 : 0);
+          const attestation = guardOn && guardCompiler ? 0xc0000000 : 0;
+          return (mode & 0x3fffffff) | attestation;
         };
         if (!guardOn) return;
         assert(wafexImports && guardCompiler);
@@ -235,8 +236,11 @@ async function runArm(guardOn) {
     }
     const bootMs = +(performance.now() - start).toFixed(3);
     const backend = readCounters(memory, ex.kwfex_abi10_backend_stats, 12);
+    const dispatchConfig = readCounters(memory, ex.kwfex_abi10_dispatch_config, 3);
     assert.equal(backend[11], 1,
       `${tag} persistent dispatcher was not enabled for the paired MTrack arm`);
+    assert.equal(dispatchConfig[2], guardOn ? 1 : 0,
+      `${tag} Stage-2 dispatch attestation did not match its compiler arm`);
     if (guardOn) {
       const enable = ex.kwfex_abi10_mtrack_enable_opt_in_v1;
       assert.equal(typeof enable, 'function', 'missing MTrack opt-in export');
@@ -341,6 +345,7 @@ async function runArm(guardOn) {
     }
     const row = {
       arm:tag, mode0_persistent_dispatch:backend[11],
+      stage2_dispatch_enabled:dispatchConfig[2],
       mtrack_cache_v1_enabled:Number(cacheMtrackEnabled()),
       mtrack_guard_enabled:after[1], mtrack_pages_promoted:after[3],
       mtrack_write_begin_calls:after[4], mtrack_write_commit_calls:after[5],
@@ -507,6 +512,7 @@ console.log(JSON.stringify({stage:'mtrack_guard_on_linux_complete',
   compilerCodegenRequestBit:'0x02000000',
   compilerStage2Option:'externalMMMTrackStage2=true',
   compilerStage2RequestBit:'0x04000000',
+  compilerStage2RuntimeAttestationBit:'0x40000000',
   startupAttestationBit:'0x80000000 in wafex.multiblock_enabled (C2 strips it before mode validation)',
   executorEnableExport:'kwfex_abi10_mtrack_enable_opt_in_v1(1), called by KWFEX before first x86 dispatch and revalidated by the runner',
   guardOff, guardOn,

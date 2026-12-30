@@ -46,6 +46,7 @@ _Static_assert(WAFEX_EXT_CACHE_CHAIN_CAP == 64u,
 #define ABI10_CPU_LIMIT 8u
 #define ABI10_MODULE_CAPACITY 262144u
 #define KWFEX_MULTIBLOCK_MTRACK_OPT_IN_V1 0x80000000u
+#define KWFEX_MULTIBLOCK_MTRACK_STAGE2_OPT_IN_V1 0x40000000u
 
 _Static_assert(offsetof(struct kw_cpu, phys_base) == 0, "kw_cpu phys_base ABI changed");
 _Static_assert(offsetof(struct kw_cpu, pgd) == 8, "kw_cpu pgd ABI changed");
@@ -163,7 +164,7 @@ static struct abi10_call *active_call;
 static unsigned char module_bytes[ABI10_MODULE_CAPACITY];
 static uint64_t backend_stats[32];
 static uint64_t pfn_rebind_hits;
-static uint64_t dispatch_config_stats[2];
+static uint64_t dispatch_config_stats[3];
 static uint64_t adapter_diagnostics[10];
 // Opt-in MTrack proof counters. The watched-PC fields distinguish actual
 // SnapshotDispatch per-PC entries from compile-callback entries, C1 compiler
@@ -671,7 +672,12 @@ static void initialize_backend(void) {
     uint32_t requested_mode = kwfex_multiblock_enabled();
     const uint32_t compiler_codegen_enabled =
         (requested_mode & KWFEX_MULTIBLOCK_MTRACK_OPT_IN_V1) != 0u;
-    requested_mode &= ~KWFEX_MULTIBLOCK_MTRACK_OPT_IN_V1;
+    const uint32_t compiler_stage2_enabled =
+        (requested_mode & KWFEX_MULTIBLOCK_MTRACK_STAGE2_OPT_IN_V1) != 0u;
+    requested_mode &= ~(KWFEX_MULTIBLOCK_MTRACK_OPT_IN_V1 |
+                        KWFEX_MULTIBLOCK_MTRACK_STAGE2_OPT_IN_V1);
+    if (compiler_stage2_enabled && !compiler_codegen_enabled)
+        __builtin_trap();
 #if defined(KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED) && \
     KWFEX_MTRACK_KERNEL_HOOKS_VERIFIED
     // The opt-in high bit travels through the existing Wafex mode import.
@@ -714,9 +720,16 @@ static void initialize_backend(void) {
     }
     initialized = 1;
     backend_init_failure_stage = 0u;
-    if (mtrack_executor_enabled_verified &&
-        !kwfex_abi10_mtrack_enable_opt_in_v1(1u))
-        mtrack_executor_enabled_verified = 0u;
+    if (mtrack_executor_enabled_verified) {
+        if (!kwfex_abi10_mtrack_enable_opt_in_v1(1u)) {
+            mtrack_executor_enabled_verified = 0u;
+        } else if (compiler_stage2_enabled && mode0_enabled &&
+                   (dispatcher_mode & 2u) != 0u) {
+            // Stage 2 is runtime opt-in too. Add C1's bit only after KWFEX's
+            // existing alias, mapping, and seven-writer readiness gates pass.
+            dispatcher_mode |= WAFEX_PERSISTENT_MTRACK_STAGE2;
+        }
+    }
 }
 
 void kwfex_abi10_backend_set_cache_invalidator(
@@ -801,11 +814,15 @@ uintptr_t kwfex_abi10_backend_stats(void) {
 }
 
 // Read back the configuration actually consumed by the dispatch call site:
-// [0] is SnapshotDispatch's bitmask (0 or 2), [1] is the adapter's boolean.
+// [0] is SnapshotDispatch's mode (0/2/3), [1] is the adapter's boolean, and
+// [2] reports C1's separately gated Stage-2 MTrack dispatch bit.
 __attribute__((export_name("kwfex_abi10_dispatch_config")))
 uintptr_t kwfex_abi10_dispatch_config(void) {
     dispatch_config_stats[0] = persistent_hooks.enable_direct_chaining & 3u;
     dispatch_config_stats[1] = wafex_adapter.enable_direct_chaining;
+    dispatch_config_stats[2] =
+        (persistent_hooks.enable_direct_chaining &
+         WAFEX_PERSISTENT_MTRACK_STAGE2) != 0u;
     return (uintptr_t)dispatch_config_stats;
 }
 
