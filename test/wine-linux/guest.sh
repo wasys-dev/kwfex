@@ -18,6 +18,9 @@ case "$1" in
         export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=softpipe
         set -- xvfb-run -a -s "-screen 0 640x480x24 -nolisten tcp" \
             /usr/lib/wine/wine64 /probe.exe --gui --auto-click-ms 400 --auto-exit-ms 2500 ;;
+    game)
+        set -- xvfb-run -a -s "-screen 0 640x480x24" \
+          /usr/lib/wine/wine64 /probe.exe --scripted-play --frames 36 --audio-timeout-ms 12000 ;;
     audio)
         ls -la /dev/snd/
         test -c /dev/snd/pcmC0D0p

@@ -4,8 +4,10 @@ import {readFileSync,writeFileSync} from "node:fs";
 import {resolve} from "node:path";
 import {createKernel,openDisk} from "../../vendor/unkernel/js/node.ts";
 import {observePCM} from "../wine-audio/pcm.mjs";
+import {captureSFX,verifyArcade} from "../wine-game/scene.mjs";
 const [width,pass,mode]=process.argv.slice(2);
-const audio=mode==="audio"?observePCM():null;
+const game=mode==="game";
+const audio=game?captureSFX():mode==="audio"?observePCM():null;
 assert.ok(audio || mode==="headless" || mode==="window");
 const root=resolve(process.env.RUNNER_TEMP,"wine-linux");
 const sha=readFileSync("results/pe.sha256","utf8").trim();
@@ -30,10 +32,16 @@ assert.equal(exit.kind,"halt");
 assert.equal(exit.reason,"halt");
 assert.equal(exit.code,0);
 const lines=output.split("\n");
+if(game) verifyArcade(lines);
 let pos=-1;
 for(const pattern of [
   /^KW_WINE_ROOT=mounted$/,new RegExp("^KW_WINE_PE_SHA="+sha+"$"),/^KW_WINE_LOADER_BEGIN$/,
-  /^wine-[0-9]/,/^KW_WINE_PE_BEGIN$/, /^WINE_PE_INIT machine=x86_64 .*wine_version=\S+ ptr_bits=64$/,
+  /^wine-[0-9]/,/^KW_WINE_PE_BEGIN$/,
+  ...(game ? [
+    /^OPEN_GAME_INIT machine=x86_64 renderer=gdi_dib width=320 height=240 .*wine_version=10.* mode=scripted max_frames=36$/,
+    /^OPEN_GAME_FRAME_STATS /, /^OPEN_GAME_INPUT /, /^OPEN_GAME_AUDIO /, /^OPEN_GAME_EXIT status=0$/,
+  ] : [
+  /^WINE_PE_INIT machine=x86_64 .*wine_version=\S+ ptr_bits=64$/,
   /^WINE_PE_VA_LIMITS .*page_size=4096 /,
   /^WINE_PE_RESERVE label=high_64g_64m hint=0x1000000000 base=0x1000000000 size=67108864 ok=1 /,
   /^WINE_PE_RESERVE label=high_512g_64m hint=0x8000000000 base=0x8000000000 size=67108864 ok=1 /,
@@ -49,10 +57,11 @@ for(const pattern of [
     /^WINE_PE_DRAW phase=after .*tri_diff=1 click_delta=1$/,
     /^WINE_PE_EXIT status=0 mode=gui$/,
   ] : [/^WINE_PE_EXIT status=0 mode=headless-diag$/]),
+  ]),
   /^KW_WINE_PE_DONE$/, /^KW_WINE_SERVER_DONE$/, /^KW_WINE_RESULT=0$/, /^KW_WINE_SHUTDOWN$/
 ]) {
   const found=lines.findIndex(l=>pattern.test(l));
   assert.ok(found>pos,"missing or out of order: "+pattern);
   pos=found;
 }
-console.log("KW_WINE_ACCEPT",JSON.stringify({width,pass,sha,elapsedMs,scope:audio?"audio-winmm":mode==="window"?"wine-xvfb-software-only":"headless-pe-only"}));
+console.log("KW_WINE_ACCEPT",JSON.stringify({width,pass,sha,elapsedMs,scope:game?"game-gdi-scripted":audio?"audio-winmm":mode==="window"?"wine-xvfb-software-only":"headless-pe-only"}));
