@@ -69,6 +69,9 @@ jobs:
         run: |
           set -euo pipefail
           node --check test/abi10-fteqw-dxvk-input/run-fteqw-dxvk-input.mjs
+          node --experimental-strip-types test/abi10-fteqw-dxvk-input/run-fteqw-dxvk-input.mjs --dump-page-js > "$RUNNER_TEMP/z3-browser-page.mjs"
+          node --check "$RUNNER_TEMP/z3-browser-page.mjs"
+          echo "GENERATED_BROWSER_PAGE_SYNTAX_OK"
           mkdir -p out/fteqw-files
           gcc -O2 -Wall -Wextra -Werror -static test/abi10-fteqw-dxvk-input/evdev_to_xtest.c -o out/fteqw-files/evdev_to_xtest \
             || gcc -O2 -Wall -Wextra -Werror test/abi10-fteqw-dxvk-input/evdev_to_xtest.c -o out/fteqw-files/evdev_to_xtest

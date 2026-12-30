@@ -20,6 +20,10 @@ import { stripTypeScriptTypes } from "node:module";
 import { pathToFileURL } from "node:url";
 
 const args = process.argv.slice(2);
+if (args.includes("--dump-page-js")) {
+  process.stdout.write(makeBrowserPageJs());
+  process.exit(0);
+}
 const opt = (n) => { const i = args.indexOf(n); return i < 0 ? undefined : args[i + 1]; };
 const bundle = resolve(opt("--bundle"));
 const upstream = resolve(opt("--upstream"));
@@ -144,7 +148,7 @@ try {
         log("Z3_TRIGGER_INPUT_ERR " + String(err));
       }
       // Positive release ack written strictly AFTER Playwright keyup + held-key drain!
-      await sh("printf 'TS_INPUT_DONE=%s HELD=%s\\n' \"$(date +%s%3N)\" \"0\" > /tmp/z3_input_done", "user");
+      await sh("printf 'TS_INPUT_DONE=%s HELD=%s\\n' \\\"$(date +%s%3N)\\\" 0 > /tmp/z3_input_done", "user");
     }
   })();
 
@@ -555,10 +559,14 @@ ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
     if (!browser) throw new Error("failed_to_connect_cdp");
     const ctx = browser.contexts()[0];
     activePage = ctx.pages()[0] || await ctx.newPage();
+    activePage.on("pageerror", (err) => {
+      console.error(`PAGEERROR(${stem}): ${String(err?.stack || err)}`);
+      writeFileSync(pageLog, readFileSync(pageLog, "utf8") + `[pageerror] ${String(err?.stack || err)}\n`);
+    });
     await activePage.goto(`http://127.0.0.1:${port}/browser.html`, { waitUntil: "domcontentloaded" });
     body = await Promise.race([
       resultPromise,
-      new Promise((r) => setTimeout(() => r(JSON.stringify({ error: "timeout_waiting_for_result" })), 9 * 60 * 1000)),
+      new Promise((r) => setTimeout(() => r(JSON.stringify({ error: "timeout_waiting_for_result" })), 5 * 60 * 1000)),
     ]);
   } finally {
     try { await browser?.close(); } catch {}
