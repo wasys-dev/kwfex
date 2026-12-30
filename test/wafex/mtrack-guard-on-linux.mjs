@@ -31,7 +31,7 @@ assert.equal(digests.get('result/kernel.wasm'), kernel64Sha256);
 assert.equal(digests.get('wafex-ci-external/compiler.wasm'), compilerSha256);
 assert.equal(digests.get('result/mtrack-guard-on-linux'), guestProbeSha256);
 assert.equal(read('bundle/wafex-ci-external/revisions.txt').toString('utf8').split(/\r?\n/)[0],
-  '463379c03e89a82f836332530219810364207173');
+  'd2c05360341a5870d8f5a0872283f17c0e2bf824');
 
 const kernel = await WebAssembly.compile(kernelBytes);
 const compiler = await WebAssembly.compile(compilerBytes);
@@ -516,7 +516,7 @@ for (const metric of ['compile_dispatch_entries', 'compile_requests',
     `off=${guardOff.hot_loop[metric]} on=${guardOn.hot_loop[metric]}`);
 }
 console.log(JSON.stringify({stage:'mtrack_guard_on_linux_complete',
-  c1WafexSha:'463379c03e89a82f836332530219810364207173',
+  c1WafexSha:'d2c05360341a5870d8f5a0872283f17c0e2bf824',
   kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
   compilerCodegenOption:'externalMMMTrackCodegen=true',
   compilerCodegenRequestBit:'0x02000000',

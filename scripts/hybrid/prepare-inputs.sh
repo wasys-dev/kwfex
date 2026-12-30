@@ -3,11 +3,11 @@
 set -euo pipefail
 : "${WAFEX_CPU:?}" "${TOOLCHAIN:?}" "${UNKERNEL:?}"
 test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
-# Pin C1's green ExternalMM MTrack snapshot, including the single wire header
+# Pin C1 Turn 16's green Stage-2 snapshot, including the single wire header
 # and the exact compiler/executor objects used by the joint CI link.
-rev=463379c03e89a82f836332530219810364207173
-artifact=18165973125
-hash=8b90654d2f3c588da24c78cac3bf54e3803f2339cd05cb40f623d040574269de
+rev=d2c05360341a5870d8f5a0872283f17c0e2bf824
+artifact=18219456462
+hash=b34431386b1e190435ceaa6b4bd7892abc18ff4a41b635c8a891c8bec487ff5e
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
 gh api "repos/wasys-dev/wafex/actions/artifacts/$artifact/zip" >"$archive"
