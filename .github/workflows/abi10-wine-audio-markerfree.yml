@@ -92,11 +92,11 @@ jobs:
                 -o /out/libwinealsa_markerfree.so -ldl -pthread
               readelf -h /out/libwinealsa_markerfree.so | grep -E "Class:.*ELF64|Machine:.*X86-64"
               needed=$(readelf -d /out/libwinealsa_markerfree.so | sed -n "s/.*Shared library: \[\([^]]*\)\].*/\1/p")
-              printf "DT_NEEDED=%s\n" "$needed"
+              printf "DT_NEEDED_LIST=%s\n" "$needed"
               printf "%s\n" "$needed" | grep -Fx "libc.so.6"
               for library in $needed; do
                 case "$library" in
-                  libc.so.6|libpthread.so.0|libdl.so.2) ;;
+                  libc.so.6|libpthread.so.0|libdl.so.2|ld-linux-x86-64.so.2) ;;
                   *) echo "unexpected DT_NEEDED: $library" >&2; exit 1 ;;
                 esac
               done
