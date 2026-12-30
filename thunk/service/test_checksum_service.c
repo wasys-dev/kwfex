@@ -115,6 +115,7 @@ struct mock_guest {
   uint32_t calls;
   uint64_t last_addr;
   uint32_t max_len_seen;
+  uint32_t page_crossings;
 };
 
 static int mock_reader(void *ctx, uint64_t guest_addr, uint32_t len, uint8_t *dst) {
@@ -123,6 +124,9 @@ static int mock_reader(void *ctx, uint64_t guest_addr, uint32_t len, uint8_t *ds
   g->last_addr = guest_addr;
   if (len > g->max_len_seen) {
     g->max_len_seen = len;
+  }
+  if (len > 0u && ((guest_addr & UINT64_C(4095)) + (uint64_t)len) > UINT64_C(4096)) {
+    ++g->page_crossings;
   }
   if (g->fail_on_call != 0u && g->calls == g->fail_on_call) {
     if (len > 0u) {
@@ -482,6 +486,121 @@ static void run_zlib_edge_audit(const struct kwfex_thunk_checksum_config *cfg) {
   }
   printf("SUMMARY split_vs_unsplit_mismatches=%u (all sizes incl. 1,15,16,4095,4096,4097,5551,5552,5553,65536,1048576)\n",
          split_mismatches);
+
+  // 3. Desktop #50 exact upstream/transport/service.c + probe.c call pattern:
+  //    scratch_len = 1024 (plus 17, 1, 4096), va = page_base + 4089 / len = 4097,
+  //    va = 4095 / len = 1048576, mid-page sub-chunk fault, and non-canonical
+  //    ADLER32 len==0 non-NULL seeds with reader call count == 0.
+  static const uint32_t chunk_caps[] = { 1024u, 17u, 1u, 4096u };
+  uint8_t chunk_storage[KWFEX_THUNK_SVC_PAGE_BYTES];
+  const uint64_t probe_base = UINT64_C(0x50000000) + 4089u;
+  const uint32_t probe_len = 4097u;
+  for (size_t ci = 0u; ci < sizeof(chunk_caps) / sizeof(chunk_caps[0]); ++ci) {
+    const uint32_t cap = chunk_caps[ci];
+    struct mock_guest mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.data = buf;
+    mp.base = probe_base;
+    mp.size = probe_len;
+    for (uint32_t op = 1u; op <= 2u; ++op) {
+      const uint32_t seed = (op == 1u) ? 0x13579bdfu : 0x1234ffffu;
+      const uint32_t want = (op == 1u)
+          ? (uint32_t)(crc32((uLong)seed, buf, (uInt)probe_len) & 0xffffffffUL)
+          : (uint32_t)(adler32((uLong)seed, buf, (uInt)probe_len) & 0xffffffffUL);
+      mp.calls = 0u;
+      mp.max_len_seen = 0u;
+      mp.page_crossings = 0u;
+      build_v1_req(req, (uint16_t)op, 0u, probe_base, seed, probe_len);
+      check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(cfg, req, 32u, resp, 20u,
+                                                        mock_reader, &mp, chunk_storage, cap, &used),
+                   KWFEX_THUNK_SVC_V1_STATUS_OK, "w5 probe geometry ok");
+      check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, (uint16_t)op, want, "w5 probe geometry == zlib");
+      check_eq_u32(used, 1u, "w5 probe geometry used_thunk == 1");
+      check_true(mp.max_len_seen <= cap, "w5 probe max_len_seen <= chunk_cap");
+      check_eq_u32(mp.page_crossings, 0u, "w5 probe zero page crossings");
+      if (cap == 1024u) {
+        check_eq_u32(mp.calls, 5u, "w5 probe cap=1024 calls == 5 (7+1024+1024+1024+1018)");
+      } else if (cap == 1u) {
+        check_eq_u32(mp.calls, 4097u, "w5 probe cap=1 calls == 4097");
+      } else if (cap == 4096u) {
+        check_eq_u32(mp.calls, 2u, "w5 probe cap=4096 calls == 2 (7+4090)");
+      }
+    }
+  }
+
+  // Exact boundary crossing: va = 4095, len = 1,048,576 with scratch_len = 1024 and 4096.
+  static const uint32_t big_caps[] = { 1024u, 4096u };
+  for (size_t ci = 0u; ci < sizeof(big_caps) / sizeof(big_caps[0]); ++ci) {
+    const uint32_t cap = big_caps[ci];
+    struct mock_guest mb;
+    memset(&mb, 0, sizeof(mb));
+    mb.data = buf;
+    mb.base = UINT64_C(4095);
+    mb.size = KWFEX_THUNK_SVC_V1_MAX_LEN;
+    for (uint32_t op = 1u; op <= 2u; ++op) {
+      const uint32_t seed = (op == 1u) ? 0u : 0xffffffffu;
+      const uint32_t want = (op == 1u)
+          ? (uint32_t)(crc32((uLong)seed, buf, (uInt)KWFEX_THUNK_SVC_V1_MAX_LEN) & 0xffffffffUL)
+          : (uint32_t)(adler32((uLong)seed, buf, (uInt)KWFEX_THUNK_SVC_V1_MAX_LEN) & 0xffffffffUL);
+      mb.calls = 0u;
+      mb.max_len_seen = 0u;
+      mb.page_crossings = 0u;
+      build_v1_req(req, (uint16_t)op, 0u, UINT64_C(4095), seed, KWFEX_THUNK_SVC_V1_MAX_LEN);
+      check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(cfg, req, 32u, resp, 20u,
+                                                        mock_reader, &mb, chunk_storage, cap, &used),
+                   KWFEX_THUNK_SVC_V1_STATUS_OK, "w5 va=4095 1MiB ok");
+      check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, (uint16_t)op, want, "w5 va=4095 1MiB == zlib");
+      check_eq_u32(used, 1u, "w5 va=4095 1MiB used_thunk == 1");
+      check_true(mb.max_len_seen <= cap, "w5 va=4095 max_len_seen <= cap");
+      check_eq_u32(mb.page_crossings, 0u, "w5 va=4095 zero page crossings");
+      if (cap == 1024u) {
+        check_eq_u32(mb.calls, 1025u, "w5 va=4095 1MiB cap=1024 calls == 1025");
+      } else {
+        check_eq_u32(mb.calls, 257u, "w5 va=4095 1MiB cap=4096 calls == 257");
+      }
+    }
+  }
+
+  // Mid-page sub-chunk fault: chunk 1 ([0..1024)) succeeds, chunk 2 ([1024..2048)) fails.
+  {
+    struct mock_guest mf;
+    memset(&mf, 0, sizeof(mf));
+    mf.data = buf;
+    mf.base = UINT64_C(0x60000000);
+    mf.size = 4096u;
+    mf.fail_on_call = 2u;
+    for (uint32_t op = 1u; op <= 2u; ++op) {
+      mf.calls = 0u;
+      build_v1_req(req, (uint16_t)op, 0u, mf.base, (op == 1u) ? 0xabcdu : 0x1234ffffu, 4096u);
+      check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(cfg, req, 32u, resp, 20u,
+                                                        mock_reader, &mf, chunk_storage, 1024u, &used),
+                   KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, "w5 mid-page subchunk fault");
+      check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, (uint16_t)op, 0u, "w5 mid-page zero result");
+      check_eq_u32(used, 0u, "w5 mid-page used_thunk == 0");
+      check_eq_u32(mf.calls, 2u, "w5 mid-page stopped on chunk 2");
+    }
+  }
+
+  // len == 0 with guest_buf_addr != 0 and non-canonical ADLER32 seeds via handle_v1_paged(cap=1024).
+  {
+    static const uint32_t nc_seeds[] = { 0xffffffffu, 0x0000fff1u, 0xfff10000u, 0x1234ffffu };
+    static const uint32_t nc_wants[] = { 0x000e000eu, 0x00000000u, 0x00000000u, 0x1234000eu };
+    struct mock_guest mz;
+    memset(&mz, 0, sizeof(mz));
+    for (size_t i = 0u; i < sizeof(nc_seeds) / sizeof(nc_seeds[0]); ++i) {
+      mz.calls = 0u;
+      build_v1_req(req, KWFEX_THUNK_SVC_V1_OP_ADLER32, 0u, UINT64_C(0x50001000), nc_seeds[i], 0u);
+      check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(cfg, req, 32u, resp, 20u,
+                                                        mock_reader, &mz, chunk_storage, 1024u, &used),
+                   KWFEX_THUNK_SVC_V1_STATUS_OK, "w5 len0 noncanon adler ok");
+      check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, KWFEX_THUNK_SVC_V1_OP_ADLER32,
+                    nc_wants[i], "w5 len0 noncanon adler mod 65521");
+      check_eq_u32(used, 1u, "w5 len0 noncanon adler used_thunk == 1");
+      check_eq_u32(mz.calls, 0u, "w5 len0 noncanon adler reader calls == 0");
+    }
+  }
+  printf("SUMMARY w5_desktop50_pattern=PASS (caps=1024,17,1,4096; probe=4089+4097; va=4095+1MiB; mid_page_fault=2/2; len0_noncanon=4/4 reader_calls=0)\n");
+
   free(buf);
 }
 #endif
