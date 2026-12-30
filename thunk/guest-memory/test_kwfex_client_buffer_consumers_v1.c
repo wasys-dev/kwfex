@@ -300,6 +300,13 @@ static int test_png_readback_shape(void)
 				length, 0u, 0u, length, &hooks, &written) ==
 		      KWFEX_CLIENT_BUFFER_GUEST_FAULT_V1);
 		CHECK(written == expected_prefix);
+		if (log.committed_bytes != expected_prefix || log.aborts != 1u)
+			fprintf(stderr,
+				"png partial accounting side=%u length=%llu prefix=%llu committed=%llu aborts=%u\n",
+				sides[test], (unsigned long long)length,
+				(unsigned long long)expected_prefix,
+				(unsigned long long)log.committed_bytes,
+				log.aborts);
 		CHECK(log.committed_bytes == expected_prefix && log.aborts == 1u);
 		for (page = 0; page < page_count; ++page) {
 			uint32_t byte;

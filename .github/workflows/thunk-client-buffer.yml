@@ -137,6 +137,10 @@ jobs:
           mkdir -p "$out"
           for target in wasm32 wasm64; do
             target_flags=(--target="$target-unknown-unknown")
+            link_flags=()
+            if [[ "$target" == wasm64 ]]; then
+              link_flags+=(-mwasm64)
+            fi
             for source in \
               kwfex_client_buffer_v1.c \
               kwfex_guest_memory_v1.c \
@@ -150,7 +154,8 @@ jobs:
                 -I thunk/guest-memory -c "thunk/guest-memory/$source" \
                 -o "$object"
             done
-            wasm-ld-22 --no-entry --export=run_checks --export-memory \
+            wasm-ld-22 "${link_flags[@]}" --no-entry \
+              --export=run_checks --export-memory \
               --initial-memory=131072 --max-memory=131072 --stack-first \
               "$out/${target}-kwfex_client_buffer_v1.o" \
               "$out/${target}-kwfex_guest_memory_v1.o" \
