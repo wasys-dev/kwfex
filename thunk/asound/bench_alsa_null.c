@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <alsa/asoundlib.h>
 
+#include <alloca.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <poll.h>
