@@ -37,9 +37,11 @@ fi
 ZDIR="$WORK_DIR/zlib-${ZLIB_VER}"
 PDIR="$WORK_DIR/libpng-${PNG_VER}"
 
-# Generate minimal read-only integer-only pnglibconf.h from upstream prebuilt header
-# (keeps PNG_SETJMP_SUPPORTED, PNG_READ_SUPPORTED, PNG_SIMPLIFIED_READ_SUPPORTED, etc.).
-grep -vE '^#define PNG_(STDIO|CONSOLE_IO|WRITE|SIMPLIFIED_WRITE|SIMPLIFIED_WRITE_AFIRST|SIMPLIFIED_WRITE_BGR|SIMPLIFIED_WRITE_STDIO|SIMPLIFIED_READ_STDIO|TIME_RFC1123|CONVERT_tIME|FLOATING_POINT|FLOATING_ARITHMETIC|WARNINGS|ERROR_TEXT|MNG_FEATURES|BUILD_GRAYSCALE_PALETTE)_SUPPORTED$' \
+# Generate minimal integer-only no-stdio pnglibconf.h from upstream prebuilt header
+# (keeps PNG_SETJMP_SUPPORTED, PNG_READ_SUPPORTED, PNG_SIMPLIFIED_READ_SUPPORTED,
+# and PNG_WRITE_SUPPORTED so struct png_struct_def keeps usr_channels in pngtrans.c;
+# write .c files are not compiled or linked).
+grep -vE '^#define PNG_(STDIO|CONSOLE_IO|SIMPLIFIED_WRITE_STDIO|SIMPLIFIED_READ_STDIO|TIME_RFC1123|CONVERT_tIME|FLOATING_POINT|FLOATING_ARITHMETIC|WARNINGS|ERROR_TEXT|MNG_FEATURES|BUILD_GRAYSCALE_PALETTE)_SUPPORTED$' \
   "$PDIR/scripts/pnglibconf.h.prebuilt" > "$PDIR/pnglibconf.h"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -78,7 +80,7 @@ for arch in wasm32 wasm64; do
   # zlib 1.3.1 (inflate-only, Z_SOLO skips gzguts.h/stdio/fcntl completely).
   for s in "${ZLIB_SRCS[@]}"; do
     o="$OBJ_DIR/z_${s%.c}.o"
-    clang-22 "${COMMON[@]}" -DZ_SOLO -DNO_GZIP -DNO_GZCOMPRESS -c "${ZDIR}/${s}" -o "$o"
+    clang-22 "${COMMON[@]}" -DZ_SOLO -DZ_U4=unsigned -fno-strict-aliasing -DNO_GZIP -DNO_GZCOMPRESS -c "${ZDIR}/${s}" -o "$o"
     OBJS+=("$o")
   done
 
