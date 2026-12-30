@@ -112,14 +112,18 @@ jobs:
               WORKLOAD="$lbl" MEMORY_MIB=512 KERNEL_WASM="$kw" KERNEL32_WASM="$K32" MEM32_TABLE32="$m32" \
               WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=3 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=1 \
               EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 \
-              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log"
+              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log" || {
+                echo "=== FAIL $lbl STDERR ==="; tail -n 80 "$od/stderr.log" || true
+                echo "=== FAIL $lbl STDOUT ==="; tail -n 40 "$od/stdout.json" || true
+                exit 1
+              }
             python3 "$BASE/summarize.py" "$od/z2-census.json"
           }
           echo "=== PAIRED ABBA W64 ==="
-          run_one "w64_A1_214" "$BASE/w214" "$K64" 0 "$BASE/slot_host_w618.mjs"
           run_one "w64_B1_216" "$BASE/w216" "$K64" 0 "$BASE/slot_host_w619.mjs"
-          run_one "w64_B2_216" "$BASE/w216" "$K64" 0 "$BASE/slot_host_w619.mjs"
+          run_one "w64_A1_214" "$BASE/w214" "$K64" 0 "$BASE/slot_host_w618.mjs"
           run_one "w64_A2_214" "$BASE/w214" "$K64" 0 "$BASE/slot_host_w618.mjs"
+          run_one "w64_B2_216" "$BASE/w216" "$K64" 0 "$BASE/slot_host_w619.mjs"
           echo "=== PAIRED ABBA W32 ==="
           run_one "w32_A1_214" "$BASE/w214" "$K32" 1 "$BASE/slot_host_w618.mjs"
           run_one "w32_B1_216" "$BASE/w216" "$K32" 1 "$BASE/slot_host_w619.mjs"
