@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: MIT
+name: FastMem FEX Thunk live ABI10 MM
+on:
+  pull_request:
+    paths:
+      - 'thunk/fastmem-fex/mm/**'
+      - '.github/workflows/thunk-fastmem-fex-mm.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: thunk-fastmem-fex-mm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  live-abi10:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      JOBS: '3'
+      BINARYEN_CORES: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 7ea1185f44b91742163440ef03e5a167420c6adb
+          path: tooling
+          sparse-checkout: |
+            upstream.lock
+            upstream/build-cpu.sh
+            upstream/link.sh
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.16.0'
+      - name: Record exact baseline pins and artifact IDs
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          test "$(git -C vendor/unkernel rev-parse HEAD)" = 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          test "$(git -C tooling rev-parse HEAD)" = 7ea1185f44b91742163440ef03e5a167420c6adb
+          gh api repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts \
+            --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a") | .id' |
+            grep -Fx '18250663215'
+          gh api repos/wasys-dev/kwfex/actions/runs/52802859433/artifacts \
+            --jq '.artifacts[] | select(.id == 18262492262 and .name == "vk-mm-live-d3022287e32cd0dda6a485f0ef1169263128c5eb") | .id' |
+            grep -Fx '18262492262'
+          gh api repos/wasys-dev/kwfex/actions/runs/52807083983/artifacts \
+            --jq '.artifacts[] | select(.id == 18263944363 and .name == "thunk-fastmem-guestva-rewrite-c8540deeabc6d6ac43cbba17248aeed5ffa8429e") | .id' |
+            grep -Fx '18263944363'
+          printf '%s\n' \
+            'unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1' \
+            'kwfex_tooling=7ea1185f44b91742163440ef03e5a167420c6adb' \
+            'stock_run=52771126678' 'stock_artifact=18250663215' \
+            'mm_run=52802859433' 'mm_artifact=18262492262' \
+            'h3_sha=0edab6353ebd22477ebb108de4b6d5d0e436b138' \
+            'h3_run=52807083983' 'h3_job=163459001714' \
+            'h3_artifact=18263944363' > results/input-pins.txt
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52802859433'
+          name: vk-mm-live-d3022287e32cd0dda6a485f0ef1169263128c5eb
+          path: inputs/c2-mm-reference
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52807083983'
+          name: thunk-fastmem-guestva-rewrite-c8540deeabc6d6ac43cbba17248aeed5ffa8429e
+          path: inputs/h3-rewrite
+      - name: Verify pinned stock, MM reference, and H3 module artifacts
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          grep -Fx 'profile=up' inputs/stock/build.txt
+          grep -Fx 'abi=10' inputs/stock/build.txt
+          grep -Fx 'unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1' inputs/stock/build.txt
+          (cd inputs/stock && sha256sum -c <<'SUMS'
+          c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3  kernel32.wasm
+          53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  kernel64.wasm
+          SUMS
+          )
+          grep -Fx '998f352ddc29a73b1cd304eb10cb74b343746de9b33a831d0546b78c28ae3f0b  guestva_call_body_checked.wasm' inputs/h3-rewrite/SHA256SUMS
+          (cd inputs/h3-rewrite && sha256sum -c SHA256SUMS)
+          cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
+          cp inputs/stock/kernel64.wasm results/stock-kernel64.wasm
+          sha256sum results/stock-kernel*.wasm | tee results/stock-kernel.sha256
+          sha256sum inputs/h3-rewrite/guestva_call_body_checked.wasm | tee results/h3-module.sha256
+      - name: Install LLVM 22 and Linux image tools
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" |
+            grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22 \
+            llvm-22-dev libunwind-22-dev cmake ninja-build flex bison bc m4 \
+            binutils libelf-dev libssl-dev libxml2-dev libzstd-dev fakeroot cpio
+          # GCC's first -fuse-ld=lld link must resolve the LLVM 22 driver.
+          echo '/usr/lib/llvm-22/bin' >> "$GITHUB_PATH"
+      - name: Configure isolated source and output paths
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          {
+            echo "UNKERNEL=$RUNNER_TEMP/unkernel-fastmem-fex"
+            echo "OUT=$RUNNER_TEMP/up-fastmem-fex-output"
+            echo "TOOLCHAIN=$RUNNER_TEMP/toolchain"
+          } >> "$GITHUB_ENV"
+      - name: Build and append the live GuestVA transport in a temporary ABI10 tree
+        timeout-minutes: 55
+        run: |
+          set -euo pipefail
+          cp -a vendor/unkernel "$UNKERNEL"
+          python3 thunk/fastmem-fex/mm/overlay.py cpu "$UNKERNEL"
+          prefix="$RUNNER_TEMP/kwemu-fastmem-fex-prefix"
+          mkdir -p "$prefix" "$OUT/up"
+          (cd "$UNKERNEL" && zig build -j"$JOBS" \
+            -Dkwemu-x86=true -Dkwemu-jit=true -Dkwemu-atomics=false \
+            --prefix "$prefix")
+          install -m644 "$prefix/lib/libkwemu.a" "$OUT/up/libkwfex.a"
+          install -m644 "$UNKERNEL/include/kw_emu.h" "$OUT/up/kw_emu.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
+            -Wall -Wextra -Werror -I thunk/fastmem-fex/mm \
+            -c thunk/fastmem-fex/mm/guest_service.c \
+            -o "$RUNNER_TEMP/guest_service.o"
+          llvm-ar-22 r "$OUT/up/libkwfex.a" "$RUNNER_TEMP/guest_service.o"
+          llvm-ranlib-22 "$OUT/up/libkwfex.a"
+          cat > "$OUT/up/build.txt" <<'EOF'
+          unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          profile=up
+          zig=0.16.0
+          abi=10
+          x86=true
+          jit=true
+          atomics=false
+          fastmem_fex_mm=1
+          EOF
+          (cd "$OUT/up" && sha256sum libkwfex.a kw_emu.h build.txt > SHA256SUMS)
+          cat "$OUT/up/build.txt" "$OUT/up/SHA256SUMS"
+      - uses: actions/cache/restore@v4
+        id: linker
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: lld22-up-abi10-fastmem-fex-${{ hashFiles('vendor/unkernel/kernel/patches/llvm/*.patch', 'scripts/hybrid/prepare-lld.sh') }}
+      - name: Prepare the pinned standalone linker
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          bash scripts/hybrid/prepare-lld.sh
+          mkdir -p "$UNKERNEL/vendor/toolchain"
+          ln -sfn "$TOOLCHAIN/lld22/bin" "$UNKERNEL/vendor/toolchain/bin"
+      - name: Install final-link-only GuestVA export shim
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          install -m755 thunk/fastmem-fex/mm/wasm-ld-export-wrapper.sh \
+            "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper"
+          ln -sfn "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper" \
+            "$TOOLCHAIN/lld22/bin/wasm-ld"
+          echo "KWFEX_REAL_WASM_LD=$TOOLCHAIN/lld22/bin/lld" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@v4
+        if: steps.linker.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: ${{ steps.linker.outputs.cache-primary-key }}
+      - name: Link the instrumented ABI10 kernel pair
+        timeout-minutes: 65
+        run: |
+          set -euo pipefail
+          host_bin="$UNKERNEL/vendor/toolchain/host-bin"
+          host_ld="$(command -v ld)"
+          host_lld="$(command -v ld.lld-22 || command -v ld.lld)"
+          host_cc="$(command -v gcc)"
+          mkdir -p "$host_bin"
+          ln -sfn "$host_ld" "$host_bin/ld"
+          ln -sfn "$host_lld" "$host_bin/ld.lld"
+          wrapper_dir="$RUNNER_TEMP/kwfex-host-tools"
+          mkdir -p "$wrapper_dir"
+          printf '#!/bin/sh\nexec %s -B%s/ "$@"\n' "$host_cc" "$host_bin" > "$wrapper_dir/gcc"
+          chmod +x "$wrapper_dir/gcc"
+          export PATH="$wrapper_dir:$host_bin:$PATH"
+          export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
+          export HOSTLD="$host_ld"
+          printf 'int main(void) { return 0; }\n' |
+            gcc -fuse-ld=lld -x c -o "$RUNNER_TEMP/hostcc-link-check" -
+          bash tooling/upstream/link.sh up
+          grep -Fx 'abi=10' "$OUT/up/build.txt"
+          grep -Fx 'profile=up' "$OUT/up/build.txt"
+          grep -Fx 'unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1' "$OUT/up/build.txt"
+          cp "$OUT/up/kernel32.wasm" results/candidate-kernel32.wasm
+          cp "$OUT/up/kernel64.wasm" results/candidate-kernel64.wasm
+          sha256sum results/candidate-kernel*.wasm | tee results/candidate-kernel.sha256
+          node thunk/fastmem-fex/mm/verify_kernel_exports.mjs \
+            "$OUT/up/kernel32.wasm" "$OUT/up/kernel64.wasm"
+      - name: Build the live x86-64 stock and transport guests
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          build_guest() {
+            local arm="$1"
+            local app_dir="$RUNNER_TEMP/app-$arm"
+            mkdir -p "$app_dir/dev"
+            gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+              -DKWFEX_ARM="$arm" thunk/fastmem-fex/mm/guest_workload.c \
+              -o "$app_dir/init"
+            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/init-$arm.cpio")
+          }
+          build_guest 0
+          build_guest 1
+          build_guest 2
+      - name: Boot live UP32 and UP64 Group A, Group B, and Group C
+        timeout-minutes: 65
+        run: |
+          set -euo pipefail
+          h3_module="$PWD/inputs/h3-rewrite/guestva_call_body_checked.wasm"
+          for width in 32 64; do
+            for arm in 0 1 2; do
+              label=stock
+              kernel="$PWD/inputs/stock/kernel$width.wasm"
+              if [[ "$arm" == 1 ]]; then
+                label=mixed
+                kernel="$OUT/up/kernel$width.wasm"
+              elif [[ "$arm" == 2 ]]; then
+                label=rewritten
+                kernel="$OUT/up/kernel$width.wasm"
+              fi
+              log="results/boot-$width-$label"
+              if [[ "$arm" == 0 ]]; then
+                timeout 240 node "$UNKERNEL/js/cli.ts" \
+                  --kernel "$kernel" --cpus 1 --initrd "$RUNNER_TEMP/init-$arm.cpio" \
+                  --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+                  </dev/null >"$log.out" 2>"$log.err" || {
+                    tail -n 80 "$log.out" "$log.err"
+                    exit 1
+                  }
+              else
+                NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/mm/host_dispatch.mjs" \
+                KWFEX_H3_MODULE_PATH="$h3_module" \
+                timeout 240 node "$UNKERNEL/js/cli.ts" \
+                  --kernel "$kernel" --cpus 1 --initrd "$RUNNER_TEMP/init-$arm.cpio" \
+                  --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+                  </dev/null >"$log.out" 2>"$log.err" || {
+                    tail -n 80 "$log.out" "$log.err"
+                    exit 1
+                  }
+              fi
+              cat "$log.err" >> "$log.out"
+              grep -F "KWFEX_FT_LIVE_PASS arm=$label " "$log.out"
+              grep -F 'kernel exited: halt (code 0)' "$log.out"
+              echo "KWFEX_FT_CLOSED width=$width arm=$label code=0 kind=halt reason=halt"
+            done
+            node thunk/fastmem-fex/mm/verify_live.mjs \
+              "results/boot-$width-stock.out" \
+              "results/boot-$width-mixed.out" \
+              "results/boot-$width-rewritten.out" | tee "results/compare-$width.txt"
+          done
+          sha256sum results/stock-kernel*.wasm results/candidate-kernel*.wasm \
+            inputs/h3-rewrite/guestva_call_body_checked.wasm > results/final-input-digests.sha256
+          cat results/compare-32.txt results/compare-64.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fastmem-fex-mm-${{ github.sha }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: error
