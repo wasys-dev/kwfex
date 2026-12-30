@@ -11,6 +11,7 @@ on:
   push:
     branches:
       - codex/z2-thunk-service
+      - codex/z2-thunk-service-borrow
     paths:
       - 'thunk/service/**'
       - '.github/workflows/thunk-service.yml'
@@ -60,16 +61,37 @@ jobs:
             thunk/service/checksum_service.c thunk/service/checksum_service_v1.c thunk/service/test_checksum_service.c \
             -o /tmp/test_checksum_service_direct -lz
           /tmp/test_checksum_service_direct
+      - name: Test borrow/consume parity vs copy control (WITH_ZLIB=0 and WITH_ZLIB=1)
+        run: |
+          set -euo pipefail
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            thunk/service/checksum_service.c thunk/service/checksum_service_v1.c \
+            thunk/service/checksum_service_v1_borrow.c thunk/service/test_checksum_service_borrow.c \
+            -o /tmp/test_borrow_nozlib
+          /tmp/test_borrow_nozlib
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -DKWFEX_THUNK_HAVE_ZLIB=1 \
+            thunk/service/checksum_service.c thunk/service/checksum_service_v1.c \
+            thunk/service/checksum_service_v1_borrow.c thunk/service/test_checksum_service_borrow.c \
+            -o /tmp/test_borrow_zlib -lz
+          /tmp/test_borrow_zlib
       - name: Verify freestanding object build (zero undefined symbols)
         run: |
           set -euo pipefail
           make -C thunk/service CC=${{ matrix.cc }} WITH_ZLIB=0 freestanding
+          ${{ matrix.cc }} -std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror -Wpedantic \
+            -c thunk/service/checksum_service_v1_borrow.c \
+            -o thunk/service/checksum_service_v1_borrow.freestanding.o
           echo "=== nm -u checksum_service.freestanding.o ==="
           nm -u thunk/service/checksum_service.freestanding.o
           test -z "$(nm -u thunk/service/checksum_service.freestanding.o)"
           echo "=== nm -u checksum_service_v1.freestanding.o ==="
           nm -u thunk/service/checksum_service_v1.freestanding.o
           test -z "$(nm -u thunk/service/checksum_service_v1.freestanding.o)"
+          echo "=== nm -u checksum_service_v1_borrow.freestanding.o ==="
+          nm -u thunk/service/checksum_service_v1_borrow.freestanding.o
+          test -z "$(nm -u thunk/service/checksum_service_v1_borrow.freestanding.o)"
       - name: Verify Wasm32/Wasm64 freestanding + table64 call_indirect (clang >= 21)
         if: matrix.cc == 'clang'
         run: |
@@ -254,6 +276,27 @@ jobs:
             echo "--- wasm-validate callback module ($tgt) ---"
             "$WASM_VALIDATE" "/tmp/kwfex_svc_cb_${tgt}.wasm"
             echo "WASM_VALIDATE_CB_${tgt}=PASS"
+
+            echo "=== clang-22 --target=$tgt freestanding borrow/consume (WITH_ZLIB=0 & WITH_ZLIB=1) ==="
+            "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -c thunk/service/checksum_service_v1_borrow.c -o "/tmp/csv1_borrow_nozlib_${tgt}.o"
+            "$WASM_LD" "$LD_ARCH" --no-entry --export-all \
+              "/tmp/cs_${tgt}.o" "/tmp/csv1_borrow_nozlib_${tgt}.o" \
+              -o "/tmp/kwfex_svc_borrow_nozlib_${tgt}.wasm"
+            "$WASM_VALIDATE" "/tmp/kwfex_svc_borrow_nozlib_${tgt}.wasm"
+            echo "WASM_VALIDATE_BORROW_NOZLIB_${tgt}=PASS"
+            "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -DKWFEX_THUNK_HAVE_ZLIB=1 \
+              -c thunk/service/checksum_service_v1_borrow.c -o "/tmp/csv1_borrow_cb_${tgt}.o"
+            echo "--- llvm-nm -u csv1_borrow_cb_${tgt}.o ---"
+            "$NM" -u "/tmp/csv1_borrow_cb_${tgt}.o"
+            "$WASM_LD" "$LD_ARCH" --no-entry --export-all \
+              "/tmp/cs_${tgt}.o" "/tmp/csv1_borrow_cb_${tgt}.o" \
+              -o "/tmp/kwfex_svc_borrow_cb_${tgt}.wasm"
+            "$WASM_VALIDATE" "/tmp/kwfex_svc_borrow_cb_${tgt}.wasm"
+            echo "WASM_VALIDATE_BORROW_CB_${tgt}=PASS"
 
             echo "=== clang-22 --target=$tgt KWFEX_THUNK_HAVE_ZLIB=1 KWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_read_span (preserved opt-in path) ==="
             "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
