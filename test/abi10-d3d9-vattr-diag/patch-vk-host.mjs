@@ -125,8 +125,12 @@ const gpReplacement = `if (!(c as any)._z2LimitsLogged) {
 \t\tc.log("Z2_VATTR_BIND " + JSON.stringify({
 \t\t\tpid: msg.id,
 \t\t\tb: bindings.map((b: any) => ({ b: b.binding, s: b.stride, r: b.inputRate === 1 ? "inst" : "vtx" })),
-\t\t\tliveAttrs: vAttrs.filter((a: any) => plan.live.includes(a.location)).map((a: any) => ({ l: a.location, b: a.binding, o: a.offset, f: a.format })),
+\t\t\tn: plan.live.length,
 \t\t}));
+\t\tconst liveAttrList = vAttrs.filter((a: any) => plan.live.includes(a.location)).map((a: any) => ({ l: a.location, b: a.binding, o: a.offset, f: a.format }));
+\t\tfor (let ai = 0; ai < liveAttrList.length; ai += 4) {
+\t\t\tc.log("Z2_VATTR_ATTRS " + JSON.stringify({ pid: msg.id, i: ai, a: liveAttrList.slice(ai, ai + 4) }));
+\t\t}
 \t\tif (msg.id === 94 || plan.maxLocation >= maxVattr) {
 \t\t\tconst lines = vsWgsl.split("\\n").slice(0, 45);
 \t\t\tfor (let li = 0; li < lines.length; ++li) c.log(\`Z2_VS_SRC p=\${msg.id} l=\${li + 1} \${lines[li].slice(0, 180)}\`);
@@ -148,11 +152,19 @@ const gpReplacement = `if (!(c as any)._z2LimitsLogged) {
 \t\t\tconst newOut = extractVertexOutputLocations(remapped.res?.wgsl || "");
 \t\t\tstages = stages.slice();
 \t\t\tstages[vsIdx] = { ...vsStage, opts: rOpts, ...remapped };
+\t\t\tconst outEq = JSON.stringify(wgslOutputs) === JSON.stringify(newOut);
 \t\t\tc.log("Z2_VATTR_REMAP_APPLIED " + JSON.stringify({
-\t\t\t\tpid: msg.id, map: activeLocMap,
-\t\t\t\tbeforeUsed: wgslUsed, afterIn: newIn,
-\t\t\t\tbeforeOut: wgslOutputs, afterOut: newOut,
-\t\t\t\tprunedPipe: plan.deadPipeLocs.length, prunedWgsl: plan.deadWgslLocs.length,
+\t\t\t\tpid: msg.id,
+\t\t\t\tmap: activeLocMap,
+\t\t\t\tpp: plan.deadPipeLocs.length,
+\t\t\t\tpw: plan.deadWgslLocs.length,
+\t\t\t\toutEq,
+\t\t\t}));
+\t\t\tc.log("Z2_VATTR_REMAP_LOCS " + JSON.stringify({
+\t\t\t\tpid: msg.id,
+\t\t\t\tbeforeUsed: wgslUsed,
+\t\t\t\tafterIn: newIn,
+\t\t\t\tout: newOut,
 \t\t\t}));
 \t\t}
 \t}

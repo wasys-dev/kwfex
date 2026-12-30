@@ -74,21 +74,24 @@ function prepareIsolatedBrowserHarness(upstreamDir, overlayDir) {
 const browserScript = prepareIsolatedBrowserHarness(upstream, overlay);
 
 function makeCubeCmd(label, exe, extraArgs, prefix) {
+  const exeArgs = extraArgs ? ` ${extraArgs}` : "";
   return [
     "set +e",
     `printf '%s\\n' '${label}_BEGIN'`,
-    "rm -f /tmp/" + prefix + "a.xwd /tmp/" + prefix + "b.xwd",
+    `rm -f /tmp/${prefix}a.xwd /tmp/${prefix}b.xwd`,
     "kw-dxvk wow64 dxvk-1",
-    `wine /mnt/wine-test/pe/${exe} ${extraArgs} --seconds 22 --size 480x360 &`,
-    "cpid=$!",
+    `wine /mnt/wine-test/pe/${exe}${exeArgs} --seconds 24 --size 480x360 & cpid=$!`,
     "sleep 10",
+    `kill -0 $cpid 2>/dev/null && echo "${label}_ALIVE_A=1" || echo "${label}_ALIVE_A=0"`,
     `DISPLAY=:9 xwd -root -silent -out /tmp/${prefix}a.xwd`,
-    "sleep 6",
+    "sleep 7",
+    `kill -0 $cpid 2>/dev/null && echo "${label}_ALIVE_B=1" || echo "${label}_ALIVE_B=0"`,
     `DISPLAY=:9 xwd -root -silent -out /tmp/${prefix}b.xwd`,
+    `ls -la /tmp/${prefix}a.xwd /tmp/${prefix}b.xwd`,
     "wait $cpid",
     "rc1=$?",
     `echo "${label}_INTERACTIVE_RC=$rc1"`,
-    `wine /mnt/wine-test/pe/${exe} ${extraArgs} --frames 60`,
+    `wine /mnt/wine-test/pe/${exe}${exeArgs} --frames 60`,
     "rc2=$?",
     `echo "${label}_FRAMES60_RC=$rc2"`,
     "rc=0; [ $rc1 -eq 0 ] && [ $rc2 -eq 0 ] || rc=1",
@@ -127,8 +130,13 @@ function analyzeAnimatedPair(dir, runNo, stageName, prefix) {
   if (!existsSync(pathA) || !existsSync(pathB)) {
     return { ok: false, error: `missing_xwd:${!existsSync(pathA) ? pathA : pathB}` };
   }
-  const imgA = xwdMod.decodeXwd(readFileSync(pathA));
-  const imgB = xwdMod.decodeXwd(readFileSync(pathB));
+  const bufA = readFileSync(pathA);
+  const bufB = readFileSync(pathB);
+  if (bufA.length < 100 || bufB.length < 100) {
+    return { ok: false, error: `empty_or_short_xwd:a=${bufA.length},b=${bufB.length}` };
+  }
+  const imgA = xwdMod.decodeXwd(bufA);
+  const imgB = xwdMod.decodeXwd(bufB);
   const pngA = xwdMod.encodePng(imgA);
   const pngB = xwdMod.encodePng(imgB);
   const pngPathA = join(dir, `run-${runNo}-${stageName}-frameA.png`);
@@ -246,7 +254,9 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
 
   const telem = parseJsonLines("Z2_VATTR_TELEM", combined);
   const binds = parseJsonLines("Z2_VATTR_BIND", combined);
+  const attrs = parseJsonLines("Z2_VATTR_ATTRS", combined);
   const remapped = parseJsonLines("Z2_VATTR_REMAP_APPLIED", combined);
+  const remapLocs = parseJsonLines("Z2_VATTR_REMAP_LOCS", combined);
   const aborted = parseJsonLines("Z2_VATTR_REMAP_ABORT", combined);
   const limits = parseJsonLines("Z2_VATTR_LIMITS", combined);
   const refusals = oracle.countCaptureShaderRefusals(dir);
@@ -303,7 +313,9 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
     limits,
     telem,
     binds,
+    attrs,
     remapped,
+    remapLocs,
     aborted,
     animChecks,
     stages: stageResults,
