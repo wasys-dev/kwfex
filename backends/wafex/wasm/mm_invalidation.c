@@ -204,6 +204,7 @@ static int kwfex_mtrack_next_generation(struct kwfex_mm_tracker *t,
 
 static struct kwfex_mtrack_page_entry *kwfex_mtrack_find_va(
     struct kwfex_mm_tracker *t, uint64_t asid, uint64_t va_page) {
+    if (!t || t->mtrack_page_count == 0u) return 0;
     for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
         struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
         if (e->occupied && e->desc.asid == asid &&
@@ -215,6 +216,7 @@ static struct kwfex_mtrack_page_entry *kwfex_mtrack_find_va(
 
 static const struct kwfex_mtrack_page_entry *kwfex_mtrack_find_va_const(
     const struct kwfex_mm_tracker *t, uint64_t asid, uint64_t va_page) {
+    if (!t || t->mtrack_page_count == 0u) return 0;
     for (uint32_t i = 0; i < KWFEX_MTRACK_PAGE_CAP; ++i) {
         const struct kwfex_mtrack_page_entry *e = &t->mtrack_pages[i];
         if (e->occupied && e->desc.asid == asid &&

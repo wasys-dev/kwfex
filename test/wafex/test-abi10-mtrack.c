@@ -224,6 +224,9 @@ static void test_empty_tracker_write_begin_is_transient(void) {
     prepare_ready_cpu(&cpu, &frame, 0x180000ULL);
     struct kwfex_mm_tracker *tracker = kwfex_abi10_tracker(&cpu);
     assert(tracker != 0 && tracker->mtrack_page_count == 0u);
+    struct kwfex_mtrack_page_desc_v1 absent = {0};
+    assert(!kwfex_abi10_mtrack_describe(
+        &cpu, tracker->active_as_id, 0x401000ULL, &absent));
     const uint64_t invalidations_before = physical_invalidations;
     uint64_t token = UINT64_MAX;
     assert(kwfex_abi10_code_write_begin(
