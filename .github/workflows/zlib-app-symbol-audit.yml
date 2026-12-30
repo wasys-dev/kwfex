@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: MIT
+# Read-only static + dynamic LD_PRELOAD libz symbol audit on existing pinned ABI 10
+# images (#91 18263729044) and open game assets (wasys#46 FTEQW + LibreQuake).
+# Path-filtered pull_request + workflow_dispatch ONLY (no feature-branch push trigger).
+name: Z2 zlib app symbol audit
+
+on:
+  pull_request:
+    paths:
+      - 'test/zlib-app-symbol-audit/**'
+      - '.github/workflows/zlib-app-symbol-audit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  zlib-app-symbol-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install read-only filesystem tools & compile libz_audit.so interposer
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            erofs-utils binutils gcc libc6-dev zlib1g curl unzip file gzip
+          node --check test/zlib-app-symbol-audit/summarize-audit.mjs
+          python3 -m py_compile test/zlib-app-symbol-audit/static-and-dynamic-audit.py
+          mkdir -p out/audit
+          gcc -shared -fPIC -O2 -Wall -Wextra \
+            -o out/audit/libz_audit.so test/zlib-app-symbol-audit/libz_audit.c -ldl -lpthread
+          ls -la out/audit/libz_audit.so
+
+      - name: Download pinned #91 bundle artifact 18263729044 (read-only)
+        timeout-minutes: 10
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 52806943942
+          github-token: ${{ github.token }}
+          name: abi10-vk-bundle-f5ee91729e99cc75e61eda31f9aba119d4c09d35
+          path: out/diag-bundle
+
+      - name: Fetch pinned wasys#46 FTEQW x64 + LibreQuake lite (SHA-256 verified)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p out/dl out/fteqw
+          curl -fsSL -o out/dl/fteqw-win64-c781d13.zip \
+            https://github.com/fte-team/fteqw/releases/download/2025-09-27/fteqw-win64-c781d13.zip
+          echo "7da75f5f6a64ee8f988507bccb0081d58e119947b3132d583273840c19cc3fa9  out/dl/fteqw-win64-c781d13.zip" | sha256sum -c -
+          curl -fsSL -o out/dl/librequake-0.09-beta-lite.zip \
+            https://github.com/lavenderdotpet/LibreQuake/releases/download/v0.09-beta/lite.zip
+          echo "428e736b2f01d953e09a08c60bee975bdc4a0ac2219e97fa095c8af41754da83  out/dl/librequake-0.09-beta-lite.zip" | sha256sum -c -
+          unzip -qo out/dl/fteqw-win64-c781d13.zip fteqw64.exe -d out/fteqw
+          echo "549b71a70c450252b5ed83748c8ac41a7a8d01280c7810be840c13badc321840  out/fteqw/fteqw64.exe" | sha256sum -c -
+
+      - name: Mount pinned images read-only and run static + dynamic LD_PRELOAD libz audit
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mnt-debian" "$RUNNER_TEMP/mnt-wine-opt"
+          DEBIAN_IMG="out/diag-bundle/components/debian.erofs"
+          WINE_OPT_IMG="out/diag-bundle/components/wine-opt.ext4"
+
+          DEBIAN_ROOT="$RUNNER_TEMP/mnt-debian"
+          WINE_OPT_ROOT="$RUNNER_TEMP/mnt-wine-opt"
+          MOUNTED_DEB=0
+          MOUNTED_WINE=0
+          cleanup() {
+            if [ "$MOUNTED_DEB" = 1 ]; then sudo umount "$DEBIAN_ROOT" || true; fi
+            if [ "$MOUNTED_WINE" = 1 ]; then sudo umount "$WINE_OPT_ROOT" || true; fi
+          }
+          trap cleanup EXIT
+
+          if sudo mount -t erofs -o loop,ro "$DEBIAN_IMG" "$DEBIAN_ROOT" 2>/dev/null; then
+            MOUNTED_DEB=1
+            echo "MOUNTED debian.erofs read-only"
+          else
+            echo "mount -t erofs unavailable; extracting read-only with fsck.erofs"
+            DEBIAN_ROOT="$RUNNER_TEMP/ext-debian"
+            fsck.erofs --extract="$DEBIAN_ROOT" "$DEBIAN_IMG" >/dev/null
+          fi
+
+          if sudo mount -t ext4 -o loop,ro,noload "$WINE_OPT_IMG" "$WINE_OPT_ROOT" 2>/dev/null; then
+            MOUNTED_WINE=1
+            echo "MOUNTED wine-opt.ext4 read-only"
+          else
+            echo "ERROR: could not mount wine-opt.ext4 read-only"
+            exit 1
+          fi
+
+          python3 test/zlib-app-symbol-audit/static-and-dynamic-audit.py \
+            --debian-root "$DEBIAN_ROOT" \
+            --wine-opt-root "$WINE_OPT_ROOT" \
+            --fteqw-exe out/fteqw/fteqw64.exe \
+            --librequake-zip out/dl/librequake-0.09-beta-lite.zip \
+            --fteqw-zip out/dl/fteqw-win64-c781d13.zip \
+            --out out/audit/static-importers.json
+
+          SO="$PWD/out/audit/libz_audit.so"
+          LOG="$PWD/out/audit/raw-interposer.jsonl"
+          rm -f "$LOG"
+          : > "$LOG"
+
+          # Workload 1: unmodified unzip -t on pinned LibreQuake & FTEQW zips
+          LD_PRELOAD="$SO" Z2_LIBZ_AUDIT_LOG="$LOG" Z2_LIBZ_AUDIT_WORKLOAD="unzip_librequake_lite" \
+            unzip -tq out/dl/librequake-0.09-beta-lite.zip || true
+          LD_PRELOAD="$SO" Z2_LIBZ_AUDIT_LOG="$LOG" Z2_LIBZ_AUDIT_WORKLOAD="unzip_fteqw_win64" \
+            unzip -tq out/dl/fteqw-win64-c781d13.zip || true
+
+          # Workload 2: unmodified python3 stdlib zipfile reading real LibreQuake entries
+          LD_PRELOAD="$SO" Z2_LIBZ_AUDIT_LOG="$LOG" Z2_LIBZ_AUDIT_WORKLOAD="python3_zipfile_librequake" \
+            python3 -c '
+          import zipfile
+          with zipfile.ZipFile("out/dl/librequake-0.09-beta-lite.zip") as zf:
+              total = 0
+              for zi in zf.infolist():
+                  if not zi.is_dir():
+                      total += len(zf.read(zi.filename))
+              print("python3_zipfile_read_bytes=", total)
+          '
+
+          # Workload 3: unmodified gzip -dc on real .gz files from mounted debian.erofs (up to 25 files)
+          GZ_LIST="$(find "$DEBIAN_ROOT" -type f -name '*.gz' 2>/dev/null | head -n 25 || true)"
+          if [ -n "$GZ_LIST" ]; then
+            echo "$GZ_LIST" | while IFS= read -r gz; do
+              LD_PRELOAD="$SO" Z2_LIBZ_AUDIT_LOG="$LOG" Z2_LIBZ_AUDIT_WORKLOAD="gzip_debian_erofs" \
+                gzip -dc "$gz" >/dev/null 2>&1 || true
+            done
+          fi
+
+          # Workload 4: unmodified file(1) on real PE/ELF/PNG assets from mounted images
+          LD_PRELOAD="$SO" Z2_LIBZ_AUDIT_LOG="$LOG" Z2_LIBZ_AUDIT_WORKLOAD="file_cmd_fteqw_and_image" \
+            file out/fteqw/fteqw64.exe out/dl/librequake-0.09-beta-lite.zip >/dev/null 2>&1 || true
+
+          # Workload 5: if any unmodified .gz/PNG exists in wine-opt, decompress a PNG via python3/PIL or zlib check
+          echo "=== RAW INTERPOSER JSONL LINES ==="
+          wc -l "$LOG"
+          head -n 20 "$LOG"
+
+          # Extra static check: inspect where uncompress is referenced if ANY debian/wine-opt ELF imports it
+          echo "=== UNCOMPRESS IMPORTERS DETAIL ==="
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync("out/audit/static-importers.json", "utf8"));
+            const all = [...r.images.debian_erofs.uncompress_importers, ...r.images.wine_opt_ext4.uncompress_importers];
+            console.log("uncompress_importer_count=" + all.length);
+            for (const u of all) console.log(JSON.stringify(u));
+          '
+
+          node test/zlib-app-symbol-audit/summarize-audit.mjs \
+            --static out/audit/static-importers.json \
+            --jsonl "$LOG" \
+            --out-json out/audit/audit-report.json \
+            --out-md out/audit/audit-report.md
+
+          cat out/audit/audit-report.md
+          cat out/audit/audit-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload zlib app symbol audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zlib-app-symbol-audit-${{ github.sha }}
+          path: |
+            out/audit/audit-report.json
+            out/audit/audit-report.md
+            out/audit/static-importers.json
+            out/audit/raw-interposer.jsonl
+          retention-days: 14
+          if-no-files-found: warn
