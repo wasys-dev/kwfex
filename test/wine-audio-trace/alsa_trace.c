@@ -49,6 +49,7 @@ struct real_alsa {
 static struct real_alsa real;
 static pthread_once_t resolve_once = PTHREAD_ONCE_INIT;
 static unsigned long long next_sequence;
+static void *local_alsa_handle;
 
 struct call_stamp {
     unsigned long long sequence;
@@ -92,14 +93,28 @@ static void emit_record(struct call_stamp s, const char *fmt, ...) {
     errno = saved_errno;
 }
 
+static void *lookup_symbol(const char *name, int *from_next) {
+    *from_next = 0;
+    void *address = dlsym(RTLD_NEXT, name);
+    if (address) {
+        *from_next = 1;
+        return address;
+    }
+    if (!local_alsa_handle)
+        local_alsa_handle = dlopen("libasound.so.2", RTLD_LAZY | RTLD_NOLOAD);
+    return local_alsa_handle ? dlsym(local_alsa_handle, name) : NULL;
+}
+
 #define LOAD(member, symbol) do { \
-    void *address = dlsym(RTLD_NEXT, symbol); \
+    int from_next = 0; \
+    void *address = lookup_symbol(symbol, &from_next); \
     memcpy(&real.member, &address, sizeof(address)); \
-    if (address) resolved++; \
+    if (address) { resolved++; if (from_next) next_count++; else local_count++; } \
 } while (0)
 
 static void resolve_symbols(void) {
     unsigned resolved = 0;
+    unsigned next_count = 0, local_count = 0;
     LOAD(open, "snd_pcm_open");
     LOAD(close, "snd_pcm_close");
     LOAD(hw_params, "snd_pcm_hw_params");
@@ -131,7 +146,8 @@ static void resolve_symbols(void) {
     LOAD(hw_get_format, "snd_pcm_hw_params_get_format");
     int saved_errno = errno;
     struct call_stamp s = begin_call();
-    emit_record(s, "call=interposer_init resolved=%u expected=29", resolved);
+    emit_record(s, "call=interposer_init resolved=%u expected=29 rtld_next=%u local_noload=%u",
+                resolved, next_count, local_count);
     errno = saved_errno;
 }
 
