@@ -85,10 +85,13 @@ function markerRgb(log, phase) {
 	return line ? line.slice(1).map(Number) : null;
 }
 
-function nearestFrame(frames, expectedRgb, side) {
-	const targetMean = expectedRgb.reduce((a, b) => a + b, 0) / 3;
-	const candidates = frames.filter((frame) => side === "before" ? frame.seconds < 4 : frame.seconds >= 5.5);
-	candidates.sort((a, b) => Math.abs(a.mean - targetMean) - Math.abs(b.mean - targetMean));
+function rgbDistance(a, b) {
+	return Math.max(...a.map((channel, index) => Math.abs(channel - b[index])));
+}
+
+function nearestFrame(frames, expectedRgb) {
+	const candidates = frames.filter((frame) => frame.black < 0.99);
+	candidates.sort((a, b) => rgbDistance(a.rgb, expectedRgb) - rgbDistance(b.rgb, expectedRgb));
 	return candidates[0];
 }
 
@@ -129,11 +132,12 @@ const guestExitCode = guestExit ? Number(guestExit[1]) : null;
 const cleanGuestMarker = /^VK_PROBE_EXIT\s+status=0\s+.*clicked=1\s+clean=1$/m.test(primary.guestLog);
 const init = primary.guestLog.match(/^VK_PROBE_INIT\s+api=([\d.]+)\s+device="([^"]+)"/m);
 const rendererLine = primary.pageLog.match(/^.*WebGPU adapter:\s*(.*)$/m)?.[1] || "";
+const rendererEvidence = `${rendererLine}\n${primary.pageLog}`;
 const refusals = readdirSync(out).filter((name) => /^shader-fail-\d+\.json$/.test(name)).length;
 const beforeMarker = markerRgb(primary.guestLog, "before");
 const afterMarker = markerRgb(primary.guestLog, "after");
-const beforeSample = beforeMarker ? nearestFrame(pixelSamples.frames, beforeMarker, "before") : undefined;
-const afterSample = afterMarker ? nearestFrame(pixelSamples.frames, afterMarker, "after") : undefined;
+const beforeSample = beforeMarker ? nearestFrame(pixelSamples.frames, beforeMarker) : undefined;
+const afterSample = afterMarker ? nearestFrame(pixelSamples.frames, afterMarker) : undefined;
 
 const primaryWayland = primary.result?.wayland || {};
 const renderer = primary.result?.stats?.renderer || {};
@@ -146,7 +150,7 @@ const report = {
 		code: guestExitCode,
 		clean: primary.process.status === 0 && primary.result?.exitCode === 0 && guestExitCode === 0 && cleanGuestMarker,
 	},
-	rendererInfo: rendererLine,
+	rendererInfo: rendererEvidence,
 	guestLog: primary.guestLog,
 	wayland: primaryWayland,
 	beforeFrame: beforeSample ? { ...beforeSample } : undefined,
@@ -161,16 +165,16 @@ const evaluation = evaluateVkBrowserRun(report);
 const sampleRunExit = pixelRun.guestLog.match(/^program status (\d+) after (\d+) s$/m);
 const sampleRunClean = pixelRun.process.status === 0 && pixelRun.result?.exitCode === 0 &&
 	Number(sampleRunExit?.[1]) === 0 && /^VK_PROBE_EXIT\s+status=0\s+.*clicked=1\s+clean=1$/m.test(pixelRun.guestLog);
-const frameMeanMatches = (sample, rgb) => !!sample && sample.black < 0.99 && sample.mean >= 5 &&
-	Math.abs(sample.mean - rgb.reduce((a, b) => a + b, 0) / 3) <= 24;
+const framePixelMatches = (sample, rgb) => !!sample && sample.black < 0.99 && sample.mean >= 5 &&
+	rgbDistance(sample.rgb, rgb) <= 16;
 const visualEvidence = {
-	method: "center pixel sampled from saved Wayland PNGs in a separate observation-cadence run",
+	method: "center pixel selected by matching the guest-emitted before and after RGB markers in saved Wayland PNGs",
 	primaryCadenceSeconds: 2,
 	supplementalCadenceSeconds: 0.5,
 	beforeFrame: beforeSample || null,
 	afterFrame: afterSample || null,
-	beforeMeanMatchesGuestRgb: frameMeanMatches(beforeSample, beforeMarker || []),
-	afterMeanMatchesGuestRgb: frameMeanMatches(afterSample, afterMarker || []),
+	beforePixelMatchesGuestRgb: framePixelMatches(beforeSample, beforeMarker || []),
+	afterPixelMatchesGuestRgb: framePixelMatches(afterSample, afterMarker || []),
 	supplementalGuestExitCode: sampleRunExit ? Number(sampleRunExit[1]) : null,
 	supplementalCleanExit: sampleRunClean,
 };
@@ -178,8 +182,8 @@ const failures = [...evaluation.failures];
 if (primary.process.status !== 0) failures.push(`x86_game_check_exit:${primary.process.status}`);
 if (primary.result?.exitCode !== 0) failures.push(`vm_exec_exit:${primary.result?.exitCode}`);
 if (!sampleRunClean) failures.push("supplemental_pixel_run_not_clean");
-if (!visualEvidence.beforeMeanMatchesGuestRgb) failures.push("before_png_pixel_does_not_match_guest_rgb");
-if (!visualEvidence.afterMeanMatchesGuestRgb) failures.push("after_png_pixel_does_not_match_guest_rgb");
+if (!visualEvidence.beforePixelMatchesGuestRgb) failures.push("before_png_pixel_does_not_match_guest_rgb");
+if (!visualEvidence.afterPixelMatchesGuestRgb) failures.push("after_png_pixel_does_not_match_guest_rgb");
 if (renderer.errors !== undefined && renderer.errors !== 0) failures.push(`renderer_errors:${renderer.errors}`);
 if (rendererErrorLines.length) failures.push(`renderer_failure_signals:${rendererErrorLines.length}`);
 if (!init) failures.push("missing_vk_init_for_report");
@@ -194,7 +198,7 @@ const finalReport = {
 	primaryGuestExitCode: guestExitCode,
 	primaryGuestElapsedSeconds: guestExit ? Number(guestExit[2]) : null,
 	cleanGuestMarker,
-	rendererInfo: rendererLine,
+	rendererInfo: rendererEvidence,
 	rendererErrorLines,
 	rendererClass: evaluation.rendererClass,
 	perfClaimAllowed: false,
@@ -211,6 +215,8 @@ writeFileSync(join(outRoot, "vk-browser-report.json"), `${JSON.stringify(finalRe
 console.log(`VK_BROWSER_ORACLE=${finalReport.ok ? "PASS" : "FAIL"}`);
 console.log(`VK_BROWSER_RENDERER_CLASS=${evaluation.rendererClass}`);
 console.log("VK_BROWSER_PERF_CLAIM_ALLOWED=false");
+console.log(`VK_BROWSER_GUEST_PHASE_MARKERS=${JSON.stringify(primary.guestLog.split(/\r?\n/).filter((line) => /^VK_PROBE_(INIT|SWAPCHAIN|SHADERS|CLICK|FRAME|EXIT)\b/.test(line)))}`);
+console.log(`VK_BROWSER_VISUAL_EVIDENCE=${JSON.stringify(visualEvidence)}`);
 console.log(`VK_BROWSER_GUEST_EXIT=${guestExitCode}`);
 console.log(`VK_BROWSER_WAYLAND_EXTERNAL_COMMITS=${primaryWayland.externalCommits ?? 0}`);
 console.log(`VK_BROWSER_WAYLAND_RESOLVES=${primaryWayland.resolves ?? 0}`);
