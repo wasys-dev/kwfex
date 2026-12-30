@@ -205,6 +205,18 @@ jobs:
           export PATH="$wrapper_dir:$host_bin:$PATH"
           export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
           export HOSTLD="$host_ld"
+          LDFLAGS_vmlinux="${LDFLAGS_vmlinux:-}"
+          for symbol in \
+            kwfex_gva_load_u8_v1 kwfex_gva_load_u16_v1 \
+            kwfex_gva_load_u32_v1 kwfex_gva_load_u64_v1 \
+            kwfex_gva_store_u8_v1 kwfex_gva_store_u16_v1 \
+            kwfex_gva_store_u32_v1 kwfex_gva_store_u64_v1 \
+            kwfex_gva_last_status_v1 kwfex_gva_copy_to_v1 \
+            kwfex_gva_external_stage_v1; do
+            LDFLAGS_vmlinux+=" --export=$symbol"
+          done
+          export LDFLAGS_vmlinux
+          printf 'FastMem GuestVA linker exports:%s\n' "$LDFLAGS_vmlinux"
           printf 'int main(void) { return 0; }\n' |
             gcc -fuse-ld=lld -x c -o "$RUNNER_TEMP/hostcc-link-check" -
           bash tooling/upstream/link.sh up
