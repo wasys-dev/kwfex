@@ -29,7 +29,7 @@ cp "$WAFEX_CPU/cir-linux/snapshot-compiler.mjs" "$WAFEX_CPU/snapshot-compiler.mj
 cp "$WAFEX_CPU/cir-linux/"{dispatch,codecache_adapter}.o "$WAFEX_CPU/"
 # Use the same compiler and ABI. Replace only the freestanding cache
 # implementation, rebuilt with the original snapshot flags.
-cache_rev=d97574f3ddd3e8d8e8e0a21688fa6253c15ba14c
+cache_rev=6d42511eeee95c7aeb6a6dd0b8acb4160224de60
 test "$(git -C paired-cache rev-parse HEAD)" = "$cache_rev"
 cache=paired-cache/Source/Interface/Core/Runtime
 cmp "$cache/ExternalCodeCacheFreestanding.h" "$WAFEX_CPU/ExternalCodeCacheFreestanding.h"

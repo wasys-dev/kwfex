@@ -307,11 +307,7 @@ static void fixed_discard(struct abi10_call *call) {
     fixed_pending.handle = fixed_pending.slot = 0u;
 }
 static int fixed_bytes_equal(const void *a, const void *b, unsigned length) {
-    const unsigned char *x = a, *y = b;
-    if (!x || !y) return 0;
-    for (unsigned i = 0; i < length; ++i)
-        if (x[i] != y[i]) return 0;
-    return 1;
+    return a && b && WafexResidentBytesEqual(a, b, length);
 }
 static int fixed_begin(struct abi10_call *call, uint64_t pc, unsigned length,
                        unsigned char *output, unsigned capacity, unsigned limit) {
