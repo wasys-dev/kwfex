@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MIT
+name: Stream real Python zlib, gzip and DEFLATE ZIP on Linux
+on:
+  pull_request:
+    paths:
+      - .github/workflows/zstream.yml
+      - test/zstream/**
+permissions:
+  contents: read
+  actions: read
+jobs:
+  matched:
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [32, 64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 3aa13b15fb25da369d3ce861cd1b6f6ae491624d
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: 2c987d81caa23c2d62578bf463da56fb524fc075
+          path: vendor/wasys
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52731070854'
+          name: python-input-14848a8689a4faad1c5a4606f3d52c907d4ff70a
+          path: frozen
+      - name: Build the opt-in musl stream shim
+        run: |
+          mkdir -p preload
+          docker run --rm -v "$PWD/test/zstream:/src:ro" -v "$PWD/preload:/out" alpine:3.21.3 sh -eu -c '
+            apk add --no-cache gcc musl-dev zlib-dev >/dev/null
+            gcc -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared -Wl,-z,defs /src/preload.c -o /out/stream.so
+            sha256sum /out/stream.so
+          '
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52728233094'
+          name: upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a
+          path: inputs
+      - name: Pin both original UP kernels
+        run: |
+          sha256sum -c <<'EOF'
+          fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24  inputs/up/kernel32.wasm
+          bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505  inputs/up/kernel64.wasm
+          EOF
+      - run: test/zstream/run.sh ${{ matrix.width }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stream-${{ matrix.width }}-${{ github.sha }}
+          path: |
+            results/*.json
+            results/*.log
+            results/*.md
+          retention-days: 7
