@@ -5,6 +5,7 @@ set -euo pipefail
 repo=$GITHUB_WORKSPACE
 workload="$GITHUB_WORKSPACE/vendor/wine-workload"
 base="$RUNNER_TEMP/wine-linux"
+frozen_pe_dir="$RUNNER_TEMP/frozen-wine-pe"
 mkdir -p "$base"/{context,fs,ram/bin,ram/dev,ram/proc,ram/sys,ram/root} results
 cp "$workload/test/wine-linux/Dockerfile" "$base/context/Dockerfile"
 cp "$workload/test/wine-linux/guest.sh" "$base/context/guest.sh"
@@ -15,6 +16,10 @@ cp "$RUNNER_TEMP/wine-trace-build/winealsa_trace.so" "$base/context/libwinealsa_
     cd "$workload"
     WINMM=1 bash test/wine-audio/build.sh
 )
+
+frozen_pe=$(find "$frozen_pe_dir" -type f -name pe_scene_probe.exe -print -quit)
+test -n "$frozen_pe"
+install -m644 "$frozen_pe" "$base/context/pe_scene_probe.exe"
 
 cat >>"$base/context/Dockerfile" <<'DOCKER'
 COPY libwinealsa_trace.so /usr/lib/libwinealsa_trace.so
@@ -38,5 +43,6 @@ sudo mkfs.ext4 -q -F -m 0 -d "$base/fs" "$base/wine.img"
 
 pe_sha=$(sha256sum "$base/context/pe_scene_probe.exe" | cut -d' ' -f1)
 printf '%s  %s\n' "$pe_sha" "$base/context/pe_scene_probe.exe" >results/pe.sha256
+echo "WINEALSA_TRACE_FROZEN_PE_ACTUAL sha256=$pe_sha"
 test "$pe_sha" = 1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929
 echo "WINEALSA_TRACE_FROZEN_PE_SHA=PASS sha256=$pe_sha"

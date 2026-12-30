@@ -52,6 +52,14 @@ jobs:
           bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505  inputs/up/kernel64.wasm
           EOF
           echo "WINEALSA_TRACE_KERNEL_PIN=PASS upstream=3aa13b15 abi=9"
+      - name: Download exact frozen PE workload artifact
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/wasys
+          run-id: '52761721730'
+          github-token: ${{ github.token }}
+          name: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
+          path: ${{ runner.temp }}/frozen-wine-pe
       - name: Install bounded guest image staging tools
         timeout-minutes: 8
         run: |
