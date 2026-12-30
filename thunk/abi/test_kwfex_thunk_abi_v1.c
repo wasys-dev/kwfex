@@ -80,6 +80,22 @@ int main(void) {
                 response, KWFEX_THUNK_ABI_V1_RESPONSE_BYTES,
                 &op_id, &status, &result) == KWFEX_THUNK_ABI_V1_STATUS_OK);
     REQUIRE(status == KWFEX_THUNK_ABI_V1_STATUS_UNAVAILABLE && result == 0);
+    {
+        uint16_t status_value;
+        for (status_value = KWFEX_THUNK_ABI_V1_STATUS_OK;
+             status_value <= KWFEX_THUNK_ABI_V1_STATUS_INVALID_STATUS;
+             ++status_value) {
+            REQUIRE(kwfex_thunk_abi_v1_encode_response(
+                        response, KWFEX_THUNK_ABI_V1_RESPONSE_BYTES,
+                        KWFEX_THUNK_ABI_V1_OP_CRC32, status_value, 0) ==
+                    KWFEX_THUNK_ABI_V1_STATUS_OK);
+            REQUIRE(kwfex_thunk_abi_v1_decode_response(
+                        response, KWFEX_THUNK_ABI_V1_RESPONSE_BYTES,
+                        &op_id, &status, &result) == KWFEX_THUNK_ABI_V1_STATUS_OK);
+            REQUIRE(op_id == KWFEX_THUNK_ABI_V1_OP_CRC32 &&
+                    status == status_value && result == 0);
+        }
+    }
 
     REQUIRE(kwfex_thunk_abi_v1_validate_range(UINT64_C(0x1000), KWFEX_THUNK_ZLIB_MAX_LEN) ==
             KWFEX_THUNK_ABI_V1_STATUS_OK);
