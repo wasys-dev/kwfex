@@ -30,9 +30,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ gcc clang llvm-dev libclang-dev libclang-cpp-dev \
+            cmake ninja-build g++ gcc clang-18 llvm-18-dev libclang-18-dev libclang-cpp18-dev \
             libssl-dev libfmt-dev zlib1g-dev python3
-          clang --version | head -n 1
+          clang-18 --version | head -n 1
           g++ --version | head -n 1
 
       - name: Fetch pinned FEX-Emu/FEX @ 77f89219 (MIT LICENSE verified) and build REAL thunkgen
@@ -62,7 +62,10 @@ jobs:
           add_subdirectory("$FEX_DIR/ThunkLibs/Generator" "${RUNNER_TEMP}/thunkgen-build/gen")
           EOF
           cmake -G Ninja -S "$RUNNER_TEMP/thunkgen-build-src" -B "$RUNNER_TEMP/thunkgen-build" \
-            -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm \
+            -DClang_DIR=/usr/lib/cmake/clang-18 \
+            -DCLANG_EXEC_PATH=/usr/bin/clang-18
           cmake --build "$RUNNER_TEMP/thunkgen-build" --target thunkgen
           test -x "$RUNNER_TEMP/thunkgen-build/gen/thunkgen"
           echo "THUNKGEN_BUILT_OK=1"
@@ -105,13 +108,13 @@ jobs:
 
           # 3. Build & test with Clang
           echo "=== CLANG BUILD & TEST ==="
-          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
+          clang++-18 -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
             -I"$FEX_DIR/ThunkLibs/include" -I"$SRC_DIR" -I"$GEN" \
             "$SRC_DIR/kwfex_zlib_fex_guest.cpp" -o "$RUNNER_TEMP/libz_kwfex_guest_clang.so"
-          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
+          clang++-18 -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
             -I"$SRC_DIR" -I"$GEN" \
             "$SRC_DIR/kwfex_zlib_fex_host.cpp" -lz -ldl -o "$RUNNER_TEMP/libz_kwfex_host_clang.so"
-          clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
+          clang++-18 -std=c++20 -O2 -Wall -Wextra -Werror \
             -I"$SRC_DIR" "$SRC_DIR/test_fex_thunkgen_zlib.cpp" -lz -ldl \
             -o "$RUNNER_TEMP/test_clang"
           "$RUNNER_TEMP/test_clang" "$RUNNER_TEMP/libz_kwfex_guest_clang.so" "$RUNNER_TEMP/libz_kwfex_host_clang.so" \
@@ -119,13 +122,13 @@ jobs:
 
           # 4. Build & test with Clang ASan + UBSan (sanitized harness + guest/host .so)
           echo "=== CLANG ASAN + UBSAN ==="
-          clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fPIC -shared -fsanitize=address,undefined \
+          clang++-18 -std=c++20 -O1 -g -Wall -Wextra -Werror -fPIC -shared -fsanitize=address,undefined \
             -I"$FEX_DIR/ThunkLibs/include" -I"$SRC_DIR" -I"$GEN" \
             "$SRC_DIR/kwfex_zlib_fex_guest.cpp" -o "$RUNNER_TEMP/libz_kwfex_guest_san.so"
-          clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fPIC -shared -fsanitize=address,undefined \
+          clang++-18 -std=c++20 -O1 -g -Wall -Wextra -Werror -fPIC -shared -fsanitize=address,undefined \
             -I"$SRC_DIR" -I"$GEN" \
             "$SRC_DIR/kwfex_zlib_fex_host.cpp" -lz -ldl -o "$RUNNER_TEMP/libz_kwfex_host_san.so"
-          clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+          clang++-18 -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
             -I"$SRC_DIR" "$SRC_DIR/test_fex_thunkgen_zlib.cpp" -lz -ldl \
             -o "$RUNNER_TEMP/test_san"
           ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
