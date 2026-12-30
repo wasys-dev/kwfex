@@ -1,0 +1,7 @@
+/* SPDX-License-Identifier: MIT */
+{
+	global:
+		snd_pcm_*;
+		kwfex_asound_thunk_get_stats_v1;
+	local: *;
+};

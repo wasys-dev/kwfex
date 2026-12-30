@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # `kwfex_asound_pcm_v1`
 
-This directory defines a portable PCM request/response contract and a host-control conformance harness. The shared object produced by CI is the packet codec (`libkwfex_asound_pcm_v1.so`), not an ALSA preload or a second audio device implementation. No host pointer, file descriptor, `size_t`, callback ID, or C struct layout crosses the wire.
+This directory defines a portable PCM request/response contract, a host-control conformance harness, and a Debian glibc `LD_PRELOAD` adapter. CI keeps the wire codec library and `libkwfex_asound_thunk_glibc.so` as separate artifacts. No host pointer, file descriptor, `size_t`, callback ID, or C struct layout crosses the v1 guest/service wire.
 
 ## Wire encoding
 
@@ -57,6 +57,18 @@ Backend selection is pinned during `snd_pcm_open`. Service selection requires th
 For service-backed playback, partial `writei`/`writen` returns the actual accepted frame count. Nonblocking backpressure returns `-EAGAIN` with no unaccepted bytes committed. Xrun returns `-EPIPE` and state `XRUN`; suspend returns `-ESTRPIPE`. `recover(-EPIPE)` prepares the same handle and preserves its token; the caller resumes normal start/write flow. `prepare`, `drain`, and `drop` have their ALSA meanings. `avail_update`, `delay`, and `state` preserve their ALSA result/state values. Poll readiness includes write-ready and xrun/error wakeups, with revents decoded through the poll record and mapped by the guest adapter.
 
 Native selection must resolve `libasound.so.2` through `RTLD_NEXT` or `dlopen("libasound.so.2", RTLD_LAZY | RTLD_NOLOAD)` without adding `libasound.so.2` as a new dependency of a future preload. The native fallback handle is stored in its own lifetime record and never re-routed after open.
+
+## Bookworm preload adapter
+
+`kwfex_asound_preload.c` interposes the PCM open/close, parameter, prepare/recover, interleaved/noninterleaved write, drain/drop, state/delay/availability, and poll entrypoints. It resolves native functions with `RTLD_NEXT`, then an already-loaded `libasound.so.2` handle obtained with `RTLD_NOLOAD`; the production DSO has only `libc.so.6` in `DT_NEEDED` and a version-script allowlist containing the wrapped `snd_pcm_*` names.
+
+The default path is native. Service selection requires `KWFEX_ASOUND_THUNK_ENABLE=1`, an available weak `kwfex_asound_submit_v1` callback, playback mode without `SND_PCM_ASYNC`, `KWFEX_ASOUND_THUNK_ACCESS_HINT=RW_INTERLEAVED|RW_NONINTERLEAVED`, and a supported `KWFEX_ASOUND_THUNK_FORMAT_HINT=S16_LE|FLOAT_LE` open-time declaration. Missing or unsupported hints, capture, mmap hints, async mode, disabled policy, or a missing callback select native at open. A service handle never changes backend later; a `set_params` request that disagrees with its declared access or format fails with `-ENOTSUP` and stays on that handle. Its open handle is a process-local opaque ALSA object; callback packets carry a generated 64-bit token and staged PCM bytes, never the pointer passed to `snd_pcm_writei` or a host fd. The shim caps staged writes at 1 MiB and serializes calls per handle. Forked child copies invalidate service handles and close their local poll eventfd without changing the parent's table.
+
+The callback packet is an internal `KAS1` byte format, distinct from the guest/service `KAP1` contract above. It is little-endian and bounded. The CI test callback verifies partial frame counts for both `writei` and staged planar `writen`, no-write `-EAGAIN`, `-EPIPE` XRUN state, same-handle recovery, poll descriptor/revents conversion, exact captured bytes, zero active handles after close, and immediate double-close rejection. Without that test callback, enabled mode selects native and does not claim a thunk hit. The `hw_params`/`sw_params` entrypoints are interposed for native forwarding; the deliberately narrow service path accepts `snd_pcm_set_params` only and returns `-ENOTSUP` for native parameter-object operations rather than silently switching an open handle.
+
+The production DSO contains only the PCM interposition exports. The separate measurement DSO adds only `kwfex_asound_thunk_get_stats_v1`; it is used to prove disabled and unavailable fallback counters without weakening the production export map.
+
+The Debian Bookworm CI compares stock, preload-disabled, enabled-without-callback, and unsupported access/format-hint native fallback `ALSA type file` output against `null` for S16_LE and FLOAT_LE, 128/256/512/1024-frame periods, and both 4800- and 9600-frame streams. A separate in-process callback test captures the staged interleaved and planar service paths and injects partial/EAGAIN/EPIPE cases. A compact Debian guest CPIO then runs against the pinned `3aa13b15` UP32/UP64 kernels in headless mode and with an explicit `SoundSink` callback; its 48 file/null PCM cases per boot are compared byte-for-byte and SHA-256 by the guest harness. It also records disabled/unavailable route counters and probes `kwsnd` in all three route modes, reporting `/proc/asound/cards`, `/dev/snd`, write duration, and underruns when a card is present. These are guest baseline and fallback measurements only; they do not demonstrate a service-backed audio thunk or claim guest/browser speedup.
 
 ## Existing audio route and references
 
