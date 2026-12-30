@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: MIT
+name: FastMem GuestVA rewrite checks (H3)
+on:
+  pull_request:
+    paths:
+      - thunk/fastmem-fex/rewrite/**
+      - .github/workflows/thunk-fastmem-guestva-rewrite.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thunk-fastmem-guestva-rewrite-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rewrite-conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Install clang-22, lld-22, and wabt (wasm-validate)
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 30 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 wabt >/dev/null
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+      - name: Build raw GuestVA call body, validate, rewrite, and run conformance suite
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gva_out"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -Wall -Wextra -Werror -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -c thunk/fastmem-fex/rewrite/guestva_call_body.c \
+            -o "$RUNNER_TEMP/guestva_call_body.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_ft_out_base \
+            --export=kwfex_ft_out_cap \
+            --export=kwfex_ft_vk_cmd_copy_buffer \
+            --export=kwfex_ft_vk_update_descriptor_sets \
+            --export=kwfex_ft_guestva_store_smoke \
+            "$RUNNER_TEMP/guestva_call_body.o" \
+            -o "$RUNNER_TEMP/guestva_call_body_clang.wasm"
+
+          node thunk/fastmem-fex/rewrite/build_raw_guestva_module.mjs \
+            "$RUNNER_TEMP/guestva_call_body_clang.wasm" \
+            "$RUNNER_TEMP/gva_out/guestva_call_body_raw.wasm"
+
+          node thunk/fastmem-fex/rewrite/test_guestva_rewrite.mjs \
+            "$RUNNER_TEMP/gva_out/guestva_call_body_raw.wasm" \
+            "$RUNNER_TEMP/gva_out/guestva_call_body_checked.wasm" \
+            "$RUNNER_TEMP/gva_out/guestva-manifest.json" \
+            "$RUNNER_TEMP/gva_out/guestva-rewrite-report.json"
+
+          wasm-validate "$RUNNER_TEMP/gva_out/guestva_call_body_checked.wasm"
+          echo "WASM_VALIDATE_OK=1"
+          (cd "$RUNNER_TEMP/gva_out" && sha256sum guestva_call_body_raw.wasm guestva_call_body_checked.wasm guestva-manifest.json guestva-rewrite-report.json > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thunk-fastmem-guestva-rewrite-${{ github.sha }}
+          path: ${{ runner.temp }}/gva_out/
+          retention-days: 14
+          if-no-files-found: error
