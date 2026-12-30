@@ -38,7 +38,7 @@ jobs:
           run-id: '52728233094'
           name: upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a
           path: inputs
-      - name: Verify locked UP kernels and prepare the same PE and disk for both widths
+      - name: Verify locked UP kernels and prepare the same PE and disk for UP32
         run: |
           sha256sum -c <<'EOF'
           fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24  inputs/up/kernel32.wasm
@@ -47,8 +47,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix cpio fakeroot e2fsprogs
           BROWSER=1 bash test/wine-linux/stage.sh
-      - name: Run Chromium on two fresh overlays with real DOM input
+      - name: Run Chromium with Wine and WebGL2 against softpipe twice
         run: |
+          # Use the published upstream renderer only, never its CPU or kernel.
+          mkdir -p inputs/gl
+          curl -fsSL --retry 3 https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261211-8c60aa6.tgz -o inputs/gl.tgz
+          test "$(openssl dgst -sha512 -binary inputs/gl.tgz | openssl base64 -A)" = 'jT9F0JIsmmdXmi2217tgIWDaE5HtquEUkrlj8mhFLBdKhTqlXebkZUqVgoavG6YUThvKMOQB9dnZreEOrpn+8g=='
+          tar -xzf inputs/gl.tgz --strip-components=2 -C inputs/gl package/dist/virgl.mjs package/dist/virgl.wasm
+          sha256sum inputs/gl/* >results/renderer.sha256
           npm install --no-save --ignore-scripts --no-package-lock playwright@1.58.2
           npx playwright install chromium --only-shell
           timeout 1200 node test/wine-browser/run.mjs

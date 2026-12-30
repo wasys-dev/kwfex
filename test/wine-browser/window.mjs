@@ -6,11 +6,13 @@ const ctx=canvas.getContext("2d");
 const decoder=new TextDecoder();
 let serial="",presses=0,releases=0;
 window.serialLog=()=>serial;
+const virgl=location.search==="?virgl";
 const vm=await createKernel({
   kernel:"/kernel.wasm",initrd:"/init.cpio",
   disks:[await openHttpDisk("/wine.img",{persist:false})],
-  cpus:1,memoryMiB:1536,cmdline:"console=hvc0 rdinit=/init",
-  net:false,vsock:false,worker:false,display:{width:640,height:480},
+  cpus:1,memoryMiB:1536,cmdline:"console=hvc0 rdinit=/init"+(virgl?" wine_renderer=virgl":""),
+  net:false,vsock:virgl,worker:false,
+  gl:virgl ? {forwarder:false,eager:true} : false,display:{width:640,height:480},
   onOutput(bytes) {
     const s=decoder.decode(bytes,{stream:true});
     serial+=s;
@@ -51,6 +53,8 @@ const tick=setInterval(()=>{
   canvas.width=width;
   canvas.height=height;
   ctx.putImageData(new ImageData(new Uint8ClampedArray(data),width,height),0,0);
+  image.gl=vm.gl && {status:vm.gl.status,stats:vm.gl.stats};
+  image.sinceNavigationMs=performance.now();
   if(!before) window.before=before=image;
   else window.after=after=image;
 },80);
