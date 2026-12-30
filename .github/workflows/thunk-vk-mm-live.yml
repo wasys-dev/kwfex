@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: MIT
+name: Thunk Vulkan live UP MM resolver
+on:
+  pull_request:
+    paths:
+      - 'thunk/guest-memory/live/**'
+      - '.github/workflows/thunk-vk-mm-live.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: thunk-vk-mm-live-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  live-up-mm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      JOBS: '3'
+      BINARYEN_CORES: '2'
+      UNKERNEL: ${{ runner.temp }}/unkernel-live
+      OUT: ${{ runner.temp }}/up-live-output
+      TOOLCHAIN: ${{ runner.temp }}/toolchain
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 7ea1185f44b91742163440ef03e5a167420c6adb
+          path: tooling
+          sparse-checkout: |
+            upstream.lock
+            upstream/build-cpu.sh
+            upstream/link.sh
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.16.0'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: kernels/stock
+      - name: Verify the immutable ABI 10 stock pair
+        run: |
+          set -euo pipefail
+          test "$(git -C vendor/unkernel rev-parse HEAD)" = 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          test "$(git -C tooling rev-parse HEAD)" = 7ea1185f44b91742163440ef03e5a167420c6adb
+          grep -Fx 'profile=up' kernels/stock/build.txt
+          grep -Fx 'abi=10' kernels/stock/build.txt
+          grep -Fx 'unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1' kernels/stock/build.txt
+          (cd kernels/stock && sha256sum -c <<'SUMS'
+          c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3  kernel32.wasm
+          53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  kernel64.wasm
+          SUMS
+          )
+          mkdir -p results
+          cp kernels/stock/kernel32.wasm results/stock-kernel32.wasm
+          cp kernels/stock/kernel64.wasm results/stock-kernel64.wasm
+          sha256sum results/stock-kernel*.wasm | tee results/stock-kernel.sha256
+      - name: Install LLVM 22 and Linux image tools
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" |
+            grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22 \
+            llvm-22-dev libunwind-22-dev cmake ninja-build flex bison bc m4 \
+            libelf-dev libssl-dev libxml2-dev libzstd-dev fakeroot cpio
+      - uses: actions/cache/restore@v4
+        id: linker
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: lld22-up-abi10-${{ hashFiles('vendor/unkernel/kernel/patches/llvm/*.patch', 'scripts/hybrid/prepare-lld.sh') }}
+      - name: Create the temporary CPU transport overlay and archive
+        run: |
+          set -euo pipefail
+          cp -a vendor/unkernel "$UNKERNEL"
+          python3 thunk/guest-memory/live/overlay.py cpu "$UNKERNEL"
+          prefix="$RUNNER_TEMP/kwemu-live-prefix"
+          mkdir -p "$prefix" "$OUT/up"
+          (cd "$UNKERNEL" && zig build -j"$JOBS" \
+            -Dkwemu-x86=true -Dkwemu-jit=true -Dkwemu-atomics=false \
+            --prefix "$prefix")
+          install -m644 "$prefix/lib/libkwemu.a" "$OUT/up/libkwfex.a"
+          install -m644 "$UNKERNEL/include/kw_emu.h" "$OUT/up/kw_emu.h"
+          cat > "$OUT/up/build.txt" <<'EOF'
+          unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          profile=up
+          zig=0.16.0
+          abi=10
+          x86=true
+          jit=true
+          atomics=false
+          live_mtrack_client_buffer=1
+          EOF
+          for source in \
+            thunk/guest-memory/kwfex_guest_memory_v1.c \
+            thunk/guest-memory/kwfex_guest_write_span_v1.c \
+            thunk/guest-memory/kwfex_client_buffer_v1.c \
+            thunk/guest-memory/kwfex_client_buffer_freestanding_memory_v1.c \
+            thunk/guest-memory/live/kwfex_live_service.c; do
+            name=$(basename "$source" .c)
+            clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
+              -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
+              -Wall -Wextra -Werror \
+              -I thunk/guest-memory/freestanding_include \
+              -I thunk/guest-memory -I "$UNKERNEL/include" \
+              -c "$source" -o "$RUNNER_TEMP/$name.o"
+          done
+          llvm-ar-22 r "$OUT/up/libkwfex.a" \
+            "$RUNNER_TEMP/kwfex_guest_memory_v1.o" \
+            "$RUNNER_TEMP/kwfex_guest_write_span_v1.o" \
+            "$RUNNER_TEMP/kwfex_client_buffer_v1.o" \
+            "$RUNNER_TEMP/kwfex_client_buffer_freestanding_memory_v1.o" \
+            "$RUNNER_TEMP/kwfex_live_service.o"
+          llvm-ranlib-22 "$OUT/up/libkwfex.a"
+          (cd "$OUT/up" && sha256sum libkwfex.a kw_emu.h build.txt > SHA256SUMS)
+          cat "$OUT/up/build.txt" "$OUT/up/SHA256SUMS"
+      - name: Build or restore the pinned standalone linker
+        run: |
+          set -euo pipefail
+          bash scripts/hybrid/prepare-lld.sh
+          mkdir -p "$UNKERNEL/vendor/toolchain"
+          ln -sfn "$TOOLCHAIN/lld22/bin" "$UNKERNEL/vendor/toolchain/bin"
+      - uses: actions/cache/save@v4
+        if: steps.linker.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: ${{ steps.linker.outputs.cache-primary-key }}
+      - name: Link the instrumented ABI 10 UP kernel pair
+        run: |
+          set -euo pipefail
+          bash tooling/upstream/link.sh up
+          grep -Fx 'abi=10' "$OUT/up/build.txt"
+          grep -Fx 'profile=up' "$OUT/up/build.txt"
+          grep -Fx 'unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1' "$OUT/up/build.txt"
+          sha256sum "$OUT/up/kernel32.wasm" "$OUT/up/kernel64.wasm" |
+            tee results/candidate-kernel.sha256
+          cp "$OUT/up/kernel32.wasm" results/candidate-kernel32.wasm
+          cp "$OUT/up/kernel64.wasm" results/candidate-kernel64.wasm
+      - name: Build the real pinned ICD upload/readback guest
+        run: |
+          set -euo pipefail
+          source vendor/unkernel/kernel/tools/env.sh
+          source "$root/vk/headers.sh"
+          vk_headers "$RUNNER_TEMP/inc"
+          src="$root/vk/icd"
+          python3 thunk/guest-memory/live/overlay.py icd vendor/unkernel \
+            "$RUNNER_TEMP/icd-live"
+          build_guest() {
+            local arm="$1"
+            local app_dir="$RUNNER_TEMP/ram-$arm"
+            local include_live=no
+            local -a defines=()
+            if [[ "$arm" != stock ]]; then
+              include_live=yes
+              defines+=(-DKWFEX_LIVE_INSTRUMENTED=1)
+            fi
+            if [[ "$arm" == active ]]; then
+              defines+=(-DKWFEX_LIVE_ACTIVE=1)
+            fi
+            mkdir -p "$app_dir/dev"
+            local includes=(-I "$RUNNER_TEMP/inc")
+            if [[ "$include_live" == yes ]]; then
+              includes+=(-I "$RUNNER_TEMP/icd-live")
+            fi
+            includes+=(-I "$src")
+            gcc -D_GNU_SOURCE "-DKWFEX_LIVE_ARM=\"$arm\"" "${defines[@]}" \
+              -static -O2 -ffunction-sections \
+              -fdata-sections -Wl,--gc-sections "${includes[@]}" \
+              thunk/guest-memory/live/observe.c "$src/link.c" \
+              "$src/spirv.c" "$src/wsi.c" -pthread -ldl -lm \
+              -o "$app_dir/init"
+            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/init-$arm.cpio")
+          }
+          build_guest stock
+          build_guest inactive
+          build_guest active
+      - name: Boot UP32 and UP64 stock, inactive, and active arms
+        run: |
+          set -euo pipefail
+          for width in 32 64; do
+            for arm in stock inactive active; do
+              if [[ "$arm" == stock ]]; then
+                kernel="$PWD/kernels/stock/kernel$width.wasm"
+              else
+                kernel="$OUT/up/kernel$width.wasm"
+              fi
+              log="results/boot-$width-$arm"
+              timeout 240 node vendor/unkernel/js/cli.ts --kernel "$kernel" \
+                --cpus 1 --initrd "$RUNNER_TEMP/init-$arm.cpio" \
+                --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+                </dev/null >"$log.out" 2>"$log.err" || {
+                  tail -80 "$log.out" "$log.err"
+                  exit 1
+                }
+              tr -d '\r' < "$log.out" | grep '^KWFEX_' > "$log.markers"
+              grep -F "KWFEX_VK_MM_LIVE_PASS arm=$arm " "$log.markers"
+              grep -E "KWFEX_VK_MM_CASE arm=$arm case=sparse rounds=12" "$log.markers"
+              grep -E "KWFEX_VK_MM_CASE arm=$arm case=dense rounds=12" "$log.markers"
+              grep -F 'kernel exited: halt (code 0)' "$log.err"
+              cat "$log.err" >> "$log.out"
+              echo "KWFEX_VK_MM_CLOSED width=$width arm=$arm code=0 kind=halt reason=halt"
+            done
+            node thunk/guest-memory/live/verify_live.mjs "$width" \
+              "results/boot-$width-stock.out" \
+              "results/boot-$width-inactive.out" \
+              "results/boot-$width-active.out" |
+              tee "results/compare-$width.txt"
+          done
+          sha256sum results/stock-kernel*.wasm \
+            results/candidate-kernel*.wasm > results/kernel-pair.sha256
+          cat results/compare-32.txt results/compare-64.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vk-mm-live-${{ github.sha }}
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
