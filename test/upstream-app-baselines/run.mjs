@@ -53,8 +53,30 @@ for (const profile of manifest.profiles) {
     const serial = serialChunks.join('').replaceAll('\r', '');
     const stats = vm.stats();
     const expectedExit = exit.code === 0 && exit.kind === 'halt' && exit.reason === 'halt';
+    boot = {
+      exit: {code: exit.code, kind: exit.kind, reason: exit.reason},
+      cleanHalt: expectedExit,
+      guestPowerdown: /^C3_GUEST_POWERDOWN$/m.test(serial),
+      guestIdentity: /^C3_BASELINE_ENV arch=x86_64 alpine=3\.21\.3 python=Python 3\.12\.[0-9]+ node=v22\.[0-9.]+$/m.test(serial),
+      workloads: {},
+      hostStats: {
+        switches: stats.switches,
+        idles: stats.idles,
+        yields: stats.yields,
+        jit: stats.jit ? {
+          requested: stats.jit.requested,
+          enabled: stats.jit.enabled,
+          compiled: stats.jit.compiled,
+          live: stats.jit.live,
+          freed: stats.jit.freed,
+          failed: stats.jit.failed,
+        } : null,
+      },
+      serial,
+      hostLog,
+    };
     assert.equal(expectedExit, true, profile.label + ' did not produce exact upstream halt tuple');
-    assert.match(serial, /^C3_BASELINE_ENV arch=x86_64 alpine=3\.21\.3 python=Python 3\.12\.[0-9]+ node=v22\.[0-9.]+$/m);
+    assert.equal(boot.guestIdentity, true, profile.label + ' guest identity or app versions mismatched');
     assert.match(serial, /^C3_BASELINE_RESULT=PASS$/m);
     assert.match(serial, /^C3_GUEST_POWERDOWN$/m);
     assert.doesNotMatch(serial, /^C3_BASELINE_(?:SETUP_)?FAIL/m);
@@ -83,28 +105,7 @@ for (const profile of manifest.profiles) {
         outputDigests.set(workload, digests[workload].cold.sha256);
       }
     }
-    boot = {
-      exit: {code: exit.code, kind: exit.kind, reason: exit.reason},
-      cleanHalt: true,
-      guestPowerdown: true,
-      guestIdentity: 'x86_64 Alpine 3.21.3',
-      workloads: digests,
-      hostStats: {
-        switches: stats.switches,
-        idles: stats.idles,
-        yields: stats.yields,
-        jit: stats.jit ? {
-          requested: stats.jit.requested,
-          enabled: stats.jit.enabled,
-          compiled: stats.jit.compiled,
-          live: stats.jit.live,
-          freed: stats.jit.freed,
-          failed: stats.jit.failed,
-        } : null,
-      },
-      serial,
-      hostLog,
-    };
+    boot.workloads = digests;
   } catch (error) {
     profileError = String(error?.stack ?? error);
     failed = true;

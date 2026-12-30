@@ -20,7 +20,7 @@ assert mode.lower() == "wal"
 connection.execute("PRAGMA synchronous=FULL")
 connection.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY, bucket INTEGER NOT NULL, value INTEGER NOT NULL)")
 rows = [(index, index % 20, index * 17 % 10007) for index in range(2000)]
-assert sum(row[2] for row in rows) == 9271061
+assert sum(row[2] for row in rows) == 9295731
 with connection:
     connection.executemany("INSERT INTO sample(id, bucket, value) VALUES (?, ?, ?)", rows)
 connection.execute("CREATE INDEX sample_bucket_value ON sample(bucket, value)")
@@ -34,7 +34,7 @@ actual = connection.execute(
 expected_rows = [row for row in rows if row[1] == 7]
 assert actual == (100, sum(row[2] for row in expected_rows))
 assert connection.execute("SELECT count(*), sum(value) FROM sample").fetchone() == (
-    2000, 9271061
+    2000, 9295731
 )
 assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
