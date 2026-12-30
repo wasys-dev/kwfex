@@ -22,6 +22,9 @@ for cc in gcc clang; do
 	"$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$src" \
 		"$src/test_asound_preload.c" -lasound -ldl \
 		-o "$out/test_asound_native_${cc}"
+	"$cc" -std=c11 -O2 -Wall -Wextra -Werror -I"$src" \
+		"$src/test_asound_tail_drain.c" -lasound -ldl \
+		-o "$out/test_asound_tail_drain_${cc}"
 
 	so="$out/libkwfex_asound_thunk_glibc_${cc}.so"
 	meas_so="$out/libkwfex_asound_thunk_glibc_meas_${cc}.so"
@@ -140,6 +143,61 @@ EOF
 	echo "ASOUND_TYPE_FILE_DIFFERENTIAL=PASS cc=$cc cases=80 sha_parity=1"
 	echo "ASOUND_TEST_TRANSPORT_PARTIAL_EAGAIN_EPIPE_POLL=PASS cc=$cc writei=16 writen=16 active_handles=0"
 	echo "ASOUND_PRELOAD_MATRIX=PASS cc=$cc cases=112 transport=32"
+	tail_cases=0
+	tail_log="$out/tail-drain-host-${cc}.log"
+	rm -f "$tail_log"
+	for mode in stock disabled enabled_unavailable; do
+		for period in 256 480 512; do
+			for frames in 1200 4800 9600; do
+				for operation in drop drain; do
+					tail_cases=$((tail_cases + 1))
+					id="${cc}-${mode}-${period}-${frames}-${operation}"
+					capture="$out/captures/${id}.pcm"
+					expected="$out/captures/${id}.expected"
+					conf="$out/asound-${id}.conf"
+					rm -f "$capture" "$expected"
+					cat > "$conf" <<EOF
+pcm.null {
+  type null
+}
+pcm.c1_file {
+  type file
+  slave.pcm "null"
+  file "$capture"
+  format "raw"
+}
+EOF
+					case "$mode" in
+						stock)
+							ALSA_CONFIG_PATH="$conf" "$out/test_asound_tail_drain_${cc}" \
+								c1_file "$mode" "$period" "$frames" "$operation" "$tail_cases" "$capture" "$expected" >> "$tail_log"
+							;;
+						disabled)
+							ALSA_CONFIG_PATH="$conf" KWFEX_ASOUND_THUNK_ENABLE=0 \
+								KWFEX_ASOUND_THUNK_STATS=1 LD_PRELOAD="$meas_so" \
+								"$out/test_asound_tail_drain_${cc}" c1_file "$mode" "$period" \
+								"$frames" "$operation" "$tail_cases" "$capture" "$expected" >> "$tail_log"
+							;;
+						enabled_unavailable)
+							ALSA_CONFIG_PATH="$conf" KWFEX_ASOUND_THUNK_ENABLE=1 \
+								KWFEX_ASOUND_THUNK_STATS=1 LD_PRELOAD="$meas_so" \
+								"$out/test_asound_tail_drain_${cc}" c1_file "$mode" "$period" \
+								"$frames" "$operation" "$tail_cases" "$capture" "$expected" >> "$tail_log"
+							;;
+					esac
+					cmp "$expected" "$capture"
+					sha_expected=$(sha256sum "$expected" | cut -d' ' -f1)
+					sha_capture=$(sha256sum "$capture" | cut -d' ' -f1)
+					test "$sha_expected" = "$sha_capture"
+					printf 'ASOUND_TAIL_FILE_SHA cc=%s mode=%s period=%s frames=%s op=%s sha256=%s parity=1\n' \
+						"$cc" "$mode" "$period" "$frames" "$operation" "$sha_capture" >> "$tail_log"
+				done
+			done
+		done
+	done
+	test "$tail_cases" -eq 54
+	cat "$tail_log"
+	echo "ASOUND_TAIL_DRAIN_STOP_MATRIX=PASS cc=$cc cases=$tail_cases host_scope=alsa_type_file_control"
 	prod_capture="$out/captures/${cc}-production-disabled.pcm"
 	prod_expected="$out/captures/${cc}-production-disabled.expected"
 	prod_conf="$out/asound-${cc}-production-disabled.conf"
@@ -165,6 +223,8 @@ cp "$out/libkwfex_asound_thunk_glibc_meas_gcc.so" "$out/libkwfex_asound_thunk_gl
 
 gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$src" "$src/asound_guest_bench.c" \
 	-lasound -ldl -o "$out/asound_guest_bench"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$src" "$src/test_asound_tail_drain.c" \
+	-lasound -ldl -o "$out/asound_tail_probe"
 
 root=/tmp/asound-guest-root
 rm -rf "$root"
@@ -173,6 +233,7 @@ mkdir -p "$root/bin" "$root/usr/bin" "$root/lib64" "$root/lib/x86_64-linux-gnu" 
 	"$root/dev" "$root/proc" "$root/sys" "$root/tmp"
 cp /bin/dash "$root/bin/sh"
 cp "$out/asound_guest_bench" "$root/usr/bin/asound_guest_bench"
+cp "$out/asound_tail_probe" "$root/usr/bin/asound_tail_probe"
 cp "$out/libkwfex_asound_thunk_glibc_gcc.so" "$root/lib/libkwfex_asound_thunk_glibc.so"
 cp "$out/libkwfex_asound_thunk_glibc_meas_gcc.so" "$root/lib/libkwfex_asound_thunk_glibc_meas.so"
 cp /usr/bin/sha256sum /usr/bin/cat /usr/bin/ls /usr/bin/mkdir /usr/bin/rm /usr/bin/mount "$root/usr/bin/"
@@ -192,7 +253,8 @@ pcm.c1_file {
 }
 EOF
 cp "$src/guest-init.sh" "$root/init"
-chmod 0755 "$root/init" "$root/bin/sh" "$root/usr/bin/asound_guest_bench"
+chmod 0755 "$root/init" "$root/bin/sh" "$root/usr/bin/asound_guest_bench" \
+	"$root/usr/bin/asound_tail_probe"
 
 copy_needed()
 {
@@ -204,7 +266,7 @@ copy_needed()
 		cp -L "$lib" "$dest"
 	done
 }
-for file in "$root/bin/sh" "$root/usr/bin/asound_guest_bench" "$root/usr/bin/sha256sum" \
+for file in "$root/bin/sh" "$root/usr/bin/asound_guest_bench" "$root/usr/bin/asound_tail_probe" "$root/usr/bin/sha256sum" \
 	"$root/usr/bin/cat" "$root/usr/bin/ls" "$root/usr/bin/mkdir" "$root/usr/bin/rm" "$root/usr/bin/mount" \
 	"$root/lib/libkwfex_asound_thunk_glibc.so" "$root/lib/x86_64-linux-gnu/libasound.so.2" \
 	"$root/lib/libkwfex_asound_thunk_glibc_meas.so" \
@@ -226,10 +288,14 @@ cat > "$out/metadata.json" <<EOF
   "measurement_preload": "libkwfex_asound_thunk_glibc_meas.so",
   "preload_dt_needed": ["libc.so.6"],
   "max_glibc_symbol": "<= 2.34",
-	"host_matrix_cases_per_compiler": 112,
-  "host_test_scope": "ALSA type file to null plus staged mock transport",
+	"host_matrix_cases_per_compiler": 166,
+	"host_test_scope": "ALSA type file to null plus staged mock transport",
+	"tail_drain_matrix_cases_per_compiler": 54,
+	"tail_drain_host_scope": "ALSA type file control; actual emitted guest PCM is captured from SoundSink",
   "guest_kernel_run": "52721160423",
   "guest_kernel_artifact": "18229420799",
+  "sound_comparison_source": "pithings/unkernel@242405bba3ba617b63044c03e6d7d8ce53bf82f1",
+  "sound_comparison_delta": "test/wine/apps/sanity/sound.c only; driver and SoundHost paths unchanged",
   "guest_kernel_sha256_up32": "fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24",
   "guest_kernel_sha256_up64": "bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505",
   "guest_rootfs_included": true,
@@ -239,5 +305,6 @@ EOF
 (cd "$out" && sha256sum libkwfex_asound_thunk_glibc_gcc.so \
 	libkwfex_asound_thunk_glibc_clang.so libkwfex_asound_thunk_glibc.so \
 	libkwfex_asound_thunk_glibc_meas.so libkwfex_asound_thunk_glibc_meas_gcc.so \
-	libkwfex_asound_thunk_glibc_meas_clang.so asound-guest.cpio metadata.json > SHA256SUMS && cat SHA256SUMS)
+	libkwfex_asound_thunk_glibc_meas_clang.so asound-guest.cpio metadata.json \
+	tail-drain-host-gcc.log tail-drain-host-clang.log > SHA256SUMS && cat SHA256SUMS)
 echo "ASOUND_BOOKWORM_PRELOAD_BUILD=PASS"

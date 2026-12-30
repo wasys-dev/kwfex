@@ -62,5 +62,43 @@ for mode in stock disabled enabled_unavailable; do
 	esac
 done
 echo "ASOUND_GUEST_KWSND_PROBE_END"
+tail_enabled=0
+for arg in $(/usr/bin/cat /proc/cmdline); do
+	[ "$arg" = "kwfex.asound_tail=1" ] && tail_enabled=1
+done
+if [ "$tail_enabled" -eq 1 ]; then
+	echo "ASOUND_TAIL_GUEST_MATRIX_BEGIN"
+	tail_id=0
+	for mode in stock disabled enabled_unavailable; do
+		for period in 256 480 512; do
+			for frames in 1200 4800 9600; do
+				for operation in drop drain; do
+					tail_id=$((tail_id + 1))
+					case "$mode" in
+						stock)
+							/usr/bin/asound_tail_probe hw:0,0 "$mode" "$period" "$frames" \
+								"$operation" "$tail_id" - -
+							;;
+						disabled)
+							LD_PRELOAD=/lib/libkwfex_asound_thunk_glibc_meas.so \
+							KWFEX_ASOUND_THUNK_ENABLE=0 KWFEX_ASOUND_THUNK_STATS=1 \
+								/usr/bin/asound_tail_probe hw:0,0 "$mode" "$period" "$frames" \
+								"$operation" "$tail_id" - -
+							;;
+						enabled_unavailable)
+							LD_PRELOAD=/lib/libkwfex_asound_thunk_glibc_meas.so \
+							KWFEX_ASOUND_THUNK_ENABLE=1 KWFEX_ASOUND_THUNK_STATS=1 \
+								/usr/bin/asound_tail_probe hw:0,0 "$mode" "$period" "$frames" \
+								"$operation" "$tail_id" - -
+							;;
+					esac
+				done
+			done
+		done
+	done
+	[ "$tail_id" -eq 54 ]
+	echo "ASOUND_TAIL_GUEST_CASES=PASS cases=$tail_id routes=native,disabled,enabled_unavailable periods=256,480,512 frames=1200,4800,9600 stop=drop drain=drain"
+	echo "ASOUND_TAIL_GUEST_MATRIX_END"
+fi
 /usr/bin/asound_guest_bench --poweroff
 echo "ASOUND_GUEST_INIT_RETURNED=1"

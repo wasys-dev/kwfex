@@ -110,6 +110,16 @@ int main(int argc, char **argv)
 	require(decoded_request.op == request.op && decoded_request.flags == request.flags &&
 		decoded_request.request_id == request.request_id && decoded_request.handle == request.handle &&
 		decoded_request.payload_bytes == request.payload_bytes, "request fields round trip");
+	request.op = KWFEX_ASOUND_PCM_V1_OP_DRAIN;
+	require(kwfex_asound_pcm_v1_encode_request(request_packet, sizeof(request_packet), &request) == 0 &&
+		kwfex_asound_pcm_v1_decode_request(request_packet, sizeof(request_packet), &decoded_request) == 0 &&
+		decoded_request.op == KWFEX_ASOUND_PCM_V1_OP_DRAIN, "KAP1 drain remains a distinct operation");
+	request.op = KWFEX_ASOUND_PCM_V1_OP_DROP;
+	require(kwfex_asound_pcm_v1_encode_request(request_packet, sizeof(request_packet), &request) == 0 &&
+		kwfex_asound_pcm_v1_decode_request(request_packet, sizeof(request_packet), &decoded_request) == 0 &&
+		decoded_request.op == KWFEX_ASOUND_PCM_V1_OP_DROP && decoded_request.op != KWFEX_ASOUND_PCM_V1_OP_DRAIN,
+		"KAP1 immediate stop/drop is not drain");
+	request.op = KWFEX_ASOUND_PCM_V1_OP_WRITEI;
 	request_packet[4] = 2;
 	require(kwfex_asound_pcm_v1_decode_request(request_packet, sizeof(request_packet), &decoded_request) ==
 		KWFEX_ASOUND_PCM_V1_LOCAL_VERSION, "request rejects unsupported version");
@@ -264,6 +274,8 @@ int main(int argc, char **argv)
 	printf("ASOUND_PCM_EXACT_BYTES=PASS frames=%" PRIu32 " bytes=%zu\n", committed_frames,
 		sizeof(rendered));
 	printf("ASOUND_NATIVE_FALLBACK_PINNED=PASS\n");
+	printf("ASOUND_KAP1_DRAIN_DROP_DISTINCT=PASS drain_op=%u drop_op=%u\n",
+		(unsigned)KWFEX_ASOUND_PCM_V1_OP_DRAIN, (unsigned)KWFEX_ASOUND_PCM_V1_OP_DROP);
 	printf("KWFEX_ASOUND_PCM_CONTRACT_V1_PASS\n");
 	return 0;
 }

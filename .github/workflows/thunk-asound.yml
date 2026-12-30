@@ -105,6 +105,7 @@ jobs:
             ${{ runner.temp }}/asound-bookworm/asound-guest.cpio
             ${{ runner.temp }}/asound-bookworm/metadata.json
             ${{ runner.temp }}/asound-bookworm/SHA256SUMS
+            ${{ runner.temp }}/asound-bookworm/tail-drain-host-*.log
           retention-days: 14
           if-no-files-found: error
 
