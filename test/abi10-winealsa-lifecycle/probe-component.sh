@@ -27,7 +27,7 @@ if ! apt-cache show "wine64=$WINE_VERSION" >/dev/null 2>&1; then
 fi
 
 if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential autoconf automake bison flex dpkg-dev pkg-config libasound2-dev binutils \
+    build-essential autoconf automake bison flex dpkg-dev pkg-config libasound2-dev binutils python3 \
     "wine=$WINE_VERSION" "wine64=$WINE_VERSION" \
     > "$out/dependencies.log" 2>&1; then
     printf 'BLOCKER: exact Wine runtime package install failed for wine=%s and wine64=%s\n' \
@@ -100,6 +100,12 @@ dpkg-parsechangelog -l "$source_dir/debian/changelog" -S Version >> "$out/summar
 if ! (cd "$source_dir" && tools/make_requests) > "$out/source-prerequisites.log" 2>&1; then
     printf 'BLOCKER: Wine source protocol headers could not be generated\n' >> "$out/summary.txt"
     tail -n 100 "$out/source-prerequisites.log" >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
+if ! (cd "$source_dir" && python3 dlls/winevulkan/make_vulkan) > "$out/vulkan-generation.log" 2>&1; then
+    printf 'BLOCKER: pinned Wine Vulkan headers could not be generated for component configuration\n' >> "$out/summary.txt"
+    tail -n 100 "$out/vulkan-generation.log" >> "$out/summary.txt"
     printf blocked > "$out/status"
     exit 0
 fi
