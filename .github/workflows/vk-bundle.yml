@@ -219,6 +219,9 @@ jobs:
             --disk ../../out/vk-bundle/x86-root.ext4 \
             --secs 60 --out ../../out/vk-icd-enumeration -- /usr/bin/vulkaninfo
           report=../../out/vk-icd-enumeration/output.txt
+          echo 'VULKANINFO_VERSION_AND_FEATURE_LINES_BEGIN'
+          grep -inE 'program status|apiVersion|geometryShader|fillModeNonSolid|bufferDeviceAddress|synchronization2' "$report" || true
+          echo 'VULKANINFO_VERSION_AND_FEATURE_LINES_END'
           grep -E '^program status 0 after [0-9]+ s$' "$report"
           grep -E 'apiVersion = 1\.2\.314' "$report"
           grep -E 'geometryShader[[:space:]]*=[[:space:]]*false' "$report"
