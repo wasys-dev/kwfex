@@ -156,7 +156,7 @@ async function runArm(guardOn) {
     vm.exited.then(r => { exit = {code:r?.code}; wake(); },
       () => { exit = {code:null}; wake(); });
     const ex = instance.exports;
-    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 32);
+    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 44);
     const cacheMtrackEnabled = ex.kwfex_abi10_mtrack_cache_enabled_v1;
     assert.equal(typeof cacheMtrackEnabled, 'function',
       'missing MTrack v1 cache activation diagnostic');
@@ -182,6 +182,14 @@ async function runArm(guardOn) {
         last_fault_access:values[27], last_fault_present:values[28],
         last_exception_vector:values[29], last_exception_signal:values[30],
         last_exception_code:values[31],
+        dispatch_begin_calls:values[32], last_dispatch_pc:values[33],
+        last_dispatch_result:values[34],
+        last_dispatch_readonly_candidate:values[35],
+        last_compile_pc:values[36], last_compile_source_length:values[37],
+        last_compile_requested_limit:values[38],
+        last_compile_bounded_limit:values[39],
+        last_compile_result_u32:values[40], last_compile_decoded:values[41],
+        last_compile_span_proven:values[42], compile_calls:values[43],
       };
     };
     const sampleBoot = () => {
@@ -202,6 +210,14 @@ async function runArm(guardOn) {
           total_compiles:b[14], cache_installs:b[17],
           dispatcher_entries:b[25], slot_active:b[6],
           slot_installed:b[7], slot_released:b[8],
+          dispatch_begin_calls:d[32], last_dispatch_pc:d[33],
+          last_dispatch_result:d[34],
+          last_dispatch_readonly_candidate:d[35],
+          last_compile_pc:d[36], last_compile_source_length:d[37],
+          last_compile_requested_limit:d[38],
+          last_compile_bounded_limit:d[39],
+          last_compile_result_u32:d[40], last_compile_decoded:d[41],
+          last_compile_span_proven:d[42], compile_calls:d[43],
         });
       } catch (error) {
         bootSamples.push({elapsed_ms:+(performance.now() - start).toFixed(3),
@@ -229,7 +245,7 @@ async function runArm(guardOn) {
     assert.equal(Number(cacheMtrackEnabled()), guardOn ? 1 : 0,
       `${tag} C1 MTrack v1 cache adapter state did not match the arm`);
     const ready = diag();
-    assert.equal(ready[0], 5, 'MTrack diagnostics schema mismatch');
+    assert.equal(ready[0], 6, 'MTrack diagnostics schema mismatch');
     assert.equal(ready[1], guardOn ? 1 : 0,
       `MTrack guard state did not match ${tag} arm after boot`);
     if (guardOn) assert.equal(ready[15], 0x0f,

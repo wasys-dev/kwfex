@@ -184,7 +184,19 @@ static uint64_t mtrack_last_fault_present;
 static uint64_t mtrack_last_exception_vector;
 static uint64_t mtrack_last_exception_signal;
 static uint64_t mtrack_last_exception_code;
-static uint64_t mtrack_diag_stats[32];
+static uint64_t mtrack_dispatch_begin_calls;
+static uint64_t mtrack_last_dispatch_pc;
+static uint64_t mtrack_last_dispatch_result;
+static uint64_t mtrack_last_dispatch_readonly_candidate;
+static uint64_t mtrack_last_compile_pc;
+static uint64_t mtrack_last_compile_source_length;
+static uint64_t mtrack_last_compile_requested_limit;
+static uint64_t mtrack_last_compile_bounded_limit;
+static uint64_t mtrack_last_compile_result;
+static uint64_t mtrack_last_compile_decoded;
+static uint64_t mtrack_last_compile_span_proven;
+static uint64_t mtrack_compile_calls;
+static uint64_t mtrack_diag_stats[44];
 static uint64_t phase_stats[9];
 static uint64_t exit_reason_stats[10];
 static uint64_t flush_diag_stats[32];
@@ -532,10 +544,22 @@ uint32_t kwfex_abi10_mtrack_watch_pc_v1(uint64_t pc) {
     mtrack_last_exception_vector = 0ULL;
     mtrack_last_exception_signal = 0ULL;
     mtrack_last_exception_code = 0ULL;
+    mtrack_dispatch_begin_calls = 0ULL;
+    mtrack_last_dispatch_pc = 0ULL;
+    mtrack_last_dispatch_result = 0ULL;
+    mtrack_last_dispatch_readonly_candidate = 0ULL;
+    mtrack_last_compile_pc = 0ULL;
+    mtrack_last_compile_source_length = 0ULL;
+    mtrack_last_compile_requested_limit = 0ULL;
+    mtrack_last_compile_bounded_limit = 0ULL;
+    mtrack_last_compile_result = 0ULL;
+    mtrack_last_compile_decoded = 0ULL;
+    mtrack_last_compile_span_proven = 0ULL;
+    mtrack_compile_calls = 0ULL;
     return 1u;
 }
 
-// kwfex_abi10_mtrack_diag_v1 returns 32 uint64_t values (schema 5):
+// kwfex_abi10_mtrack_diag_v1 returns 44 uint64_t values (schema 6):
 // schema, mtrack_guard_enabled, cpu_count, mtrack_pages_promoted,
 // mtrack_write_begin_calls, mtrack_write_commit_calls, mtrack_write_rejects,
 // mtrack_write_retries, mtrack_grants_revoked, watched_pc,
@@ -544,8 +568,9 @@ uint32_t kwfex_abi10_mtrack_watch_pc_v1(uint64_t pc) {
 // snapshot_dispatch_entries, currently_guarded_pages, transient_transitions,
 // write_begin_without_guard, write_begin_asid_mismatch, last_begin_path_reason,
 // last_tracker_begin_reject_reason, last fault event/stop/pc/address/access/
-// present, and last exception vector/signal/code. Fault fields persist until
-// watch_pc_v1 resets them so an early guest exit retains the first-class site.
+// present, and last exception vector/signal/code. The final fields record the
+// latest dispatch and compile decisions. These persist until watch_pc_v1
+// resets them so an early guest exit retains the first-class site.
 __attribute__((export_name("kwfex_abi10_mtrack_diag_v1")))
 uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     uint64_t cpu_count = 0ULL;
@@ -625,6 +650,18 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     mtrack_diag_stats[29] = mtrack_last_exception_vector;
     mtrack_diag_stats[30] = mtrack_last_exception_signal;
     mtrack_diag_stats[31] = mtrack_last_exception_code;
+    mtrack_diag_stats[32] = mtrack_dispatch_begin_calls;
+    mtrack_diag_stats[33] = mtrack_last_dispatch_pc;
+    mtrack_diag_stats[34] = mtrack_last_dispatch_result;
+    mtrack_diag_stats[35] = mtrack_last_dispatch_readonly_candidate;
+    mtrack_diag_stats[36] = mtrack_last_compile_pc;
+    mtrack_diag_stats[37] = mtrack_last_compile_source_length;
+    mtrack_diag_stats[38] = mtrack_last_compile_requested_limit;
+    mtrack_diag_stats[39] = mtrack_last_compile_bounded_limit;
+    mtrack_diag_stats[40] = mtrack_last_compile_result;
+    mtrack_diag_stats[41] = mtrack_last_compile_decoded;
+    mtrack_diag_stats[42] = mtrack_last_compile_span_proven;
+    mtrack_diag_stats[43] = mtrack_compile_calls;
     return (uintptr_t)mtrack_diag_stats;
 }
 
@@ -1114,9 +1151,19 @@ static int abi10_mtrack_compile_span_readonly_exec(
     return 1;
 }
 
+static int mode0_mtrack_dispatch_finish(uint64_t pc, int result) {
+    mtrack_last_dispatch_pc = pc;
+    mtrack_last_dispatch_result = (uint32_t)result;
+    mtrack_last_dispatch_readonly_candidate =
+        active_call ? active_call->mtrack_dispatch_readonly_candidate : 0u;
+    return result;
+}
+
 static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
                                        unsigned maximum_instruction_bytes) {
     (void)opaque;
+    ++mtrack_dispatch_begin_calls;
+    mtrack_last_dispatch_pc = pc;
     if (mtrack_watch_pc != 0ULL && pc == mtrack_watch_pc)
         ++mtrack_pc_snapshot_dispatch_entries;
     struct abi10_call *call = active_call;
@@ -1126,17 +1173,19 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
         !call->tracker->mtrack_enabled ||
         !call->tracker->mtrack_wafex_barrier_ready ||
         !mode0_mtrack_runtime_ready(call))
-        return WAFEX_MTRACK_DISPATCH_DISABLED;
+        return mode0_mtrack_dispatch_finish(
+            pc, WAFEX_MTRACK_DISPATCH_DISABLED);
     call->mtrack_dispatch_active = 0u;
     call->mtrack_dispatch_page_count = 0u;
     call->mtrack_dispatch_pc = 0ULL;
     call->mtrack_dispatch_asid = 0ULL;
     if (maximum_instruction_bytes == 0u ||
         pc > UINT64_MAX - ((uint64_t)maximum_instruction_bytes - 1ULL))
-        return WAFEX_MTRACK_DISPATCH_ERROR;
+        return mode0_mtrack_dispatch_finish(pc, WAFEX_MTRACK_DISPATCH_ERROR);
 
     const uint64_t asid = call->tracker->active_as_id;
-    if (asid == 0ULL) return WAFEX_MTRACK_DISPATCH_RETRY;
+    if (asid == 0ULL)
+        return mode0_mtrack_dispatch_finish(pc, WAFEX_MTRACK_DISPATCH_RETRY);
     call->mtrack_dispatch_pc = pc;
     call->mtrack_dispatch_asid = asid;
     const uint64_t last = pc + (uint64_t)maximum_instruction_bytes - 1ULL;
@@ -1145,7 +1194,7 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
     const uint32_t page_count =
         (uint32_t)((last_page - first_page) / ABI10_PAGE_SIZE) + 1u;
     if (page_count == 0u || page_count > 2u)
-        return WAFEX_MTRACK_DISPATCH_ERROR;
+        return mode0_mtrack_dispatch_finish(pc, WAFEX_MTRACK_DISPATCH_ERROR);
 
     struct kwfex_mtrack_page_desc_v1 pages[2] = {{0}};
     uint32_t any_guarded = 0u;
@@ -1157,7 +1206,9 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
                                  (uint64_t)i * ABI10_PAGE_SIZE;
         const int described = kwfex_abi10_mtrack_describe(
             call->cpu, asid, va_page, &pages[i]);
-        if (described < 0) return WAFEX_MTRACK_DISPATCH_RETRY;
+        if (described < 0)
+            return mode0_mtrack_dispatch_finish(
+                pc, WAFEX_MTRACK_DISPATCH_RETRY);
         if (described == 0) {
             all_guarded = 0u;
             potential_writable |=
@@ -1171,7 +1222,8 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
             pages[i].reserved != 0u ||
             (pages[i].flags & ~(KWFEX_MTRACK_PAGE_CODE_GUARD |
                                 KWFEX_MTRACK_PAGE_WRITE_PENDING)) != 0u)
-            return WAFEX_MTRACK_DISPATCH_ERROR;
+            return mode0_mtrack_dispatch_finish(
+                pc, WAFEX_MTRACK_DISPATCH_ERROR);
         if (pages[i].flags != KWFEX_MTRACK_PAGE_CODE_GUARD) {
             all_guarded = 0u;
             potential_writable |=
@@ -1184,16 +1236,19 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
         all_readonly_exec = 0u;
         if (!abi10_mtrack_validate_mapping(call->cpu, asid, va_page,
                                            pages[i].phys_pfn))
-            return WAFEX_MTRACK_DISPATCH_RETRY;
+            return mode0_mtrack_dispatch_finish(
+                pc, WAFEX_MTRACK_DISPATCH_RETRY);
         any_guarded = 1u;
     }
 
     if (!all_guarded || !any_guarded) {
         if (any_guarded || potential_writable)
-            return WAFEX_MTRACK_DISPATCH_TRANSIENT;
+            return mode0_mtrack_dispatch_finish(
+                pc, WAFEX_MTRACK_DISPATCH_TRANSIENT);
         if (all_readonly_exec && mode0_mtrack_runtime_ready(call))
             call->mtrack_dispatch_readonly_candidate = 1u;
-        return WAFEX_MTRACK_DISPATCH_DISABLED;
+        return mode0_mtrack_dispatch_finish(
+            pc, WAFEX_MTRACK_DISPATCH_DISABLED);
     }
 
     call->mtrack_dispatch_pc = pc;
@@ -1204,7 +1259,7 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
     call->mtrack_dispatch_active = 1u;
     if (mode0_mtrack_runtime_ready(call))
         call->mtrack_dispatch_compile_batch_proven = 1u;
-    return WAFEX_MTRACK_DISPATCH_GUARDED;
+    return mode0_mtrack_dispatch_finish(pc, WAFEX_MTRACK_DISPATCH_GUARDED);
 }
 
 static int mode0_mtrack_dispatch_validate(void *opaque, uint64_t pc,
@@ -1452,8 +1507,14 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
     unsigned bounded_limit = (call->force_one_instruction ||
         (mtrack_executor_enabled_verified && !mtrack_compile_span_proven))
             ? 1u : limit;
+    ++mtrack_compile_calls;
+    mtrack_last_compile_pc = pc;
+    mtrack_last_compile_source_length = length;
+    mtrack_last_compile_requested_limit = limit;
+    mtrack_last_compile_span_proven = mtrack_compile_span_proven;
     if (call->remaining_budget && *call->remaining_budget < bounded_limit)
         bounded_limit = (unsigned)*call->remaining_budget;
+    mtrack_last_compile_bounded_limit = bounded_limit;
     if (!bounded_limit) return 0;
 
     // Retry with halved instruction limit if the compiled Wasm module does
@@ -1470,6 +1531,8 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
         result = kwfex_compile_snapshot(pc, bytes, length, out_decoded,
                                         wasm_bytes, wasm_capacity,
                                         bounded_limit);
+        mtrack_last_compile_result = (uint32_t)result;
+        mtrack_last_compile_decoded = *out_decoded;
         if (compile_window_close(call->cpu)) {
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
             if (result == WafexSnapshotCompileCirDraft) {
