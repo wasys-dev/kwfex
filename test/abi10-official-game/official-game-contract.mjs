@@ -3,11 +3,25 @@
 // shared official ABI 10 web page (upstream wland/Xwayland + kw-wine-env + official
 // browser input path). Zero Xvfb/evdev bridge, zero scripted movement, zero bundle rebuilds.
 
+export const PINNED_C3_INTERFACE = Object.freeze({
+  repository: "wasys-dev/kwfex",
+  pullRequest: 104,
+  branch: "codex/c3-abi10-official-page",
+  commit: "b9a1e9ee6f19dd80e1f1a3faaf6fb4f19b87e72b",
+  contractPath: "test/abi10-official-page/contract.json",
+  relayHelperPath: "test/abi10-official-page/relay-command.mjs",
+  frozenBundleArtifactId: "18270370386",
+  supersededBundleArtifactId: "18263729044",
+});
+
 export const PINNED_GAME = Object.freeze({
   engine: "FTEQW 2025-09-27 (c781d13, GPL-2.0)",
   content: "LibreQuake v0.09-beta lite (BSD-3-Clause)",
+  guestExe: "/tmp/fteqw/fteqw64.exe",
+  guestBasedir: "Z:\\tmp\\fteqw",
   map: "lq_e0m1",
   dxvkVersion: "1.10.3",
+  dxvkAsset: "dxvk-1",
   stockInputKeys: Object.freeze(["KeyW", "KeyD", "Space"]), // default.cfg: +forward, +moveright, +jump
   fteqwZipSha256: "7da75f5f6a64ee8f988507bccb0081d58e119947b3132d583273840c19cc3fa9",
   fteqwExeSha256: "549b71a70c450252b5ed83748c8ac41a7a8d01280c7810be840c13badc321840",
@@ -191,6 +205,106 @@ export function validateEnvIdentity(env, opts = {}) {
   return { ok: errors.length === 0, errors };
 }
 
+/**
+ * Validates C3 #104's published contract.json + relay-command.mjs output against Z3's
+ * matched x86 desktop-relay game scenario. Rejects superseded bundle 18263729044,
+ * absent flavours (proton-x86_64 on frozen #91), mismatched ICD/arch, and null-sound overrides.
+ */
+export function validateC3ContractAndRelay(c3Contract, relayPayload) {
+  const errors = [];
+  if (!c3Contract || typeof c3Contract !== "object") {
+    return { ok: false, errors: ["missing_c3_contract"] };
+  }
+  if (c3Contract.schemaVersion !== 1 || c3Contract.abi !== 10) {
+    errors.push(`unexpected_c3_schema_or_abi:${c3Contract.schemaVersion}/${c3Contract.abi}`);
+  }
+  const bundle = c3Contract.frozenBundle;
+  if (bundle?.pullRequest !== 91) errors.push(`unexpected_bundle_pr:${bundle?.pullRequest}`);
+  const artifactId = String(bundle?.bundleArtifact?.artifactId ?? "");
+  if (artifactId !== PINNED_C3_INTERFACE.frozenBundleArtifactId) {
+    errors.push(`unexpected_bundle_artifact:${artifactId}`);
+  }
+  if (artifactId === PINNED_C3_INTERFACE.supersededBundleArtifactId) {
+    errors.push("superseded_bundle_18263729044_forbidden");
+  }
+  if (c3Contract.officialStockPage?.swiftshader?.perfClaimAllowed !== false) {
+    errors.push("swiftshader_perf_claim_must_be_false");
+  }
+  const matched = c3Contract.matchedX86DesktopRelay;
+  if (!matched || matched.selectedFlavour !== "wow64" || matched.frozenBundleHasFlavour !== "wow64") {
+    errors.push(`unexpected_matched_flavour:${matched?.selectedFlavour}/${matched?.frozenBundleHasFlavour}`);
+  }
+  if (matched?.dxvkVersion !== PINNED_GAME.dxvkVersion) {
+    errors.push(`unexpected_contract_dxvk:${matched?.dxvkVersion}`);
+  }
+  if (!relayPayload || typeof relayPayload !== "object") {
+    errors.push("missing_c3_relay_payload");
+    return { ok: false, errors };
+  }
+  if (relayPayload.mode !== "same-official-page-desktop-relay") {
+    errors.push(`unexpected_relay_mode:${relayPayload.mode}`);
+  }
+  if (relayPayload.flavour !== matched?.selectedFlavour) {
+    errors.push(`relay_flavour_mismatch:expected=${matched?.selectedFlavour},got=${relayPayload.flavour}`);
+  }
+  if (relayPayload.flavour === "proton-x86_64" && matched?.frozenBundleHasFlavour !== "proton-x86_64") {
+    errors.push("proton_x86_64_absent_in_frozen_91_bundle");
+  }
+  if (relayPayload.unixElfArchitecture !== matched?.unixElfArchitecture) {
+    errors.push(`relay_arch_mismatch:expected=${matched?.unixElfArchitecture},got=${relayPayload.unixElfArchitecture}`);
+  }
+  if (relayPayload.icd?.environment !== matched?.icdEnvironment) {
+    errors.push(`relay_icd_env_mismatch:expected=${matched?.icdEnvironment},got=${relayPayload.icd?.environment}`);
+  }
+  if (relayPayload.icd?.libraryPath !== matched?.icdLibraryPath) {
+    errors.push(`relay_icd_lib_mismatch:expected=${matched?.icdLibraryPath},got=${relayPayload.icd?.libraryPath}`);
+  }
+  if (relayPayload.dxvk?.version !== PINNED_GAME.dxvkVersion || relayPayload.dxvk?.asset !== PINNED_GAME.dxvkAsset) {
+    errors.push(`relay_dxvk_mismatch:${relayPayload.dxvk?.version}/${relayPayload.dxvk?.asset}`);
+  }
+  if (relayPayload.relayRequirements?.reuseCurrentPageVm !== true) {
+    errors.push("relay_must_reuse_current_page_vm");
+  }
+  const cmds = [
+    relayPayload.vmExec?.configureDxvk ?? "",
+    relayPayload.vmExec?.launchProgram ?? "",
+    relayPayload.vmExec?.guestCommand ?? "",
+  ];
+  if (!cmds[0] || !cmds[1] || !cmds[2]) {
+    errors.push("missing_relay_vm_exec_commands");
+  }
+  if (cmds.some((c) => /KW_WINE_SOUND\s*=\s*null/i.test(c))) {
+    errors.push("relay_must_not_set_null_sound");
+  }
+  if (!cmds[1].includes(PINNED_GAME.guestExe)) {
+    errors.push(`relay_launch_missing_fteqw_exe:${PINNED_GAME.guestExe}`);
+  }
+  if (!cmds[1].includes("-updatesrc ''") && !cmds[1].includes('-updatesrc ""')) {
+    errors.push("relay_launch_missing_offline_updatesrc_suppression");
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * Validates clean shutdown of the ACTUAL interactive game VM (07:38 CST rule).
+ * Separate Node machine-close boots do NOT prove shutdown of the interactive game VM.
+ */
+export function validateInteractiveVmExit(vmExit) {
+  const errors = [];
+  if (!vmExit || typeof vmExit !== "object") return { ok: false, errors: ["missing_interactive_vm_exit"] };
+  if (vmExit.samePageVm !== true) errors.push("not_same_interactive_game_vm");
+  if (vmExit.separateBootFallback === true) errors.push("separate_boot_machine_close_cannot_prove_game_vm_exit");
+  if (vmExit.awaitedVmExited !== true) errors.push("vm_exited_promise_not_awaited");
+  if (vmExit.forcedStop === true) errors.push("forced_vm_stop_forbidden");
+  if (vmExit.timedOut === true) errors.push("interactive_vm_exit_timed_out");
+  if (vmExit.syncExitCode !== 0) errors.push(`bad_sync_exit_code:${vmExit.syncExitCode}`);
+  if (vmExit.poweroffMarker !== true) errors.push("missing_poweroff_marker");
+  if (vmExit.exit?.code !== 0 || vmExit.exit?.kind !== "halt" || vmExit.exit?.reason !== "halt") {
+    errors.push(`bad_halt_exit:${JSON.stringify(vmExit.exit)}`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+
 function checkCommonRun(run, tag) {
   const failures = [];
   let firstHop = null;
@@ -203,6 +317,17 @@ function checkCommonRun(run, tag) {
     return { failures, firstHop };
   }
   if (run.pageError) fail("official_page_boot", `page_error=${run.pageError}`);
+  if (run.c3Relay) {
+    if (run.c3Relay.bundleArtifactId !== PINNED_C3_INTERFACE.frozenBundleArtifactId) {
+      fail("official_page_boot", `bad_c3_bundle_artifact=${run.c3Relay.bundleArtifactId}`);
+    }
+    if (run.c3Relay.relayMode !== "same-official-page-desktop-relay" || run.c3Relay.reuseCurrentPageVm !== true) {
+      fail("official_page_boot", `bad_c3_relay_mode=${JSON.stringify(run.c3Relay)}`);
+    }
+    if (run.c3Relay.noNullSoundOverride !== true) {
+      fail("official_page_boot", "c3_relay_null_sound_override_forbidden");
+    }
+  }
   const envChk = validateEnvIdentity(run.env);
   if (!envChk.ok) fail("architecture_guard", envChk.errors.join(";"));
   if (!run.windowMapped) fail("window_map", "game_window_not_mapped");
@@ -231,11 +356,8 @@ function checkCommonRun(run, tag) {
   }
   if (run.framesOk !== true) fail("window_map", "frames_not_ok");
   if (run.gameRc !== 0) fail("clean_shutdown", `game_rc=${run.gameRc}`);
-  const mc = run.machineClose;
-  if (!mc || mc.timedOut || mc.syncExitCode !== 0 || mc.poweroffMarker !== true ||
-      mc.exit?.code !== 0 || mc.exit?.kind !== "halt" || mc.exit?.reason !== "halt") {
-    fail("clean_shutdown", `bad_vm_close=${JSON.stringify(mc)}`);
-  }
+  const vmExitChk = validateInteractiveVmExit(run.interactiveVmExit ?? run.machineClose);
+  if (!vmExitChk.ok) fail("clean_shutdown", `bad_interactive_vm_exit=${vmExitChk.errors.join(";")}`);
   return { failures, firstHop };
 }
 

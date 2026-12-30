@@ -4,7 +4,9 @@
 // ordering, non-finite/missing save C (no bypass), spawn-Z-only false positive, stuck keys,
 // GL fallback, obstructed update dialog, and clean dual shutdowns.
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
+  PINNED_C3_INTERFACE,
   buildFteqwArgs,
   buildOfficialGameCfg,
   buildOfflineInstalledLst,
@@ -12,8 +14,18 @@ import {
   evaluateOfficialGamePairs,
   parseSavePose,
   poseDelta,
+  validateC3ContractAndRelay,
   validateEnvIdentity,
+  validateInteractiveVmExit,
 } from "./official-game-contract.mjs";
+
+const args = process.argv.slice(2);
+const opt = (name) => {
+  const i = args.indexOf(name);
+  return i < 0 ? undefined : args[i + 1];
+};
+const c3ContractPath = opt("--c3-contract");
+const relayJsonPath = opt("--relay-json");
 
 const ENV_WOW64 = {
   wineFlavour: "wow64",
@@ -26,6 +38,18 @@ const ENV_WOW64 = {
   noSoundFlag: false,
 };
 
+const mkInteractiveVmExit = (overrides = {}) => ({
+  samePageVm: true,
+  separateBootFallback: false,
+  awaitedVmExited: true,
+  forcedStop: false,
+  syncExitCode: 0,
+  poweroffMarker: true,
+  timedOut: false,
+  exit: { code: 0, kind: "halt", reason: "halt" },
+  ...overrides,
+});
+
 const mkPose = (x, y, z, yaw = 15.46875, ammo = 25) => ({
   found: true,
   origin: [x, y, z],
@@ -37,6 +61,12 @@ const mkPose = (x, y, z, yaw = 15.46875, ammo = 25) => ({
 });
 
 const mkRun = (overrides = {}) => ({
+  c3Relay: {
+    bundleArtifactId: PINNED_C3_INTERFACE.frozenBundleArtifactId,
+    relayMode: "same-official-page-desktop-relay",
+    reuseCurrentPageVm: true,
+    noNullSoundOverride: true,
+  },
   env: { ...ENV_WOW64 },
   pageError: null,
   windowMapped: true,
@@ -64,12 +94,7 @@ const mkRun = (overrides = {}) => ({
     c: mkPose(556, 2056, -85),
   },
   gameRc: 0,
-  machineClose: {
-    syncExitCode: 0,
-    poweroffMarker: true,
-    timedOut: false,
-    exit: { code: 0, kind: "halt", reason: "halt" },
-  },
+  interactiveVmExit: mkInteractiveVmExit(),
   ...overrides,
 });
 
@@ -132,7 +157,12 @@ const badCases = [
   ["obstructed_update_dialog", (p) => { p[0].input.updateDialogVisible = true; }, "window_map"],
   ["gl_fallback_rejected", (p) => { p[0].input.rendererEvidence = { hasGlFallback: true, confirmedDxvk: false }; }, "renderer_dxvk"],
   ["wine_wm_key_missing", (p) => { p[0].input.wineWmKeyCount = 0; }, "wine_wm_key"],
-  ["bad_vm_halt", (p) => { p[1].input.machineClose.exit = { code: 1, kind: "halt", reason: "error" }; }, "clean_shutdown"],
+  ["bad_vm_halt", (p) => { p[1].input.interactiveVmExit.exit = { code: 1, kind: "halt", reason: "error" }; }, "clean_shutdown"],
+  ["separate_boot_close_rejected", (p) => { p[0].input.interactiveVmExit.samePageVm = false; p[0].input.interactiveVmExit.separateBootFallback = true; }, "clean_shutdown"],
+  ["forced_vm_stop_rejected", (p) => { p[1].idle.interactiveVmExit.forcedStop = true; }, "clean_shutdown"],
+  ["unawaited_vm_exited_rejected", (p) => { p[0].idle.interactiveVmExit.awaitedVmExited = false; }, "clean_shutdown"],
+  ["superseded_bundle_rejected", (p) => { p[0].input.c3Relay.bundleArtifactId = PINNED_C3_INTERFACE.supersededBundleArtifactId; }, "official_page_boot"],
+  ["null_sound_override_rejected", (p) => { p[0].input.c3Relay.noNullSoundOverride = false; }, "official_page_boot"],
 ];
 for (const [name, mutate, wantHop] of badCases) {
   const pairs = [mkGoodPair(1), mkGoodPair(2)];
@@ -143,5 +173,26 @@ for (const [name, mutate, wantHop] of badCases) {
 
 // 6. Single pair rejected (requires 2x clean runs).
 ok(evaluateOfficialGamePairs([mkGoodPair(1)]).status === "BLOCKED", "single pair must not pass");
+ok(!validateInteractiveVmExit(mkInteractiveVmExit({ separateBootFallback: true })).ok, "separate boot close rejected directly");
 
-console.log(`PASS [Z3_OFFICIAL_GAME_CONTRACT] checks=${checks} negative_cases=${badCases.length}`);
+// 7. Live C3 #104 contract.json + relay-command.mjs wiring validation (when supplied by CI).
+let c3Wired = false;
+if (c3ContractPath && relayJsonPath) {
+  const c3Contract = JSON.parse(fs.readFileSync(c3ContractPath, "utf8"));
+  const relayPayload = JSON.parse(fs.readFileSync(relayJsonPath, "utf8"));
+  const res = validateC3ContractAndRelay(c3Contract, relayPayload);
+  ok(res.ok, `C3 #104 live wiring failed: ${res.errors.join("; ")}`);
+  // Negative checks against real C3 #104 files:
+  const badSuperseded = structuredClone(c3Contract);
+  badSuperseded.frozenBundle.bundleArtifact.artifactId = PINNED_C3_INTERFACE.supersededBundleArtifactId;
+  ok(!validateC3ContractAndRelay(badSuperseded, relayPayload).ok, "real C3 check rejects superseded 18263729044");
+  const badProton = structuredClone(relayPayload);
+  badProton.flavour = "proton-x86_64";
+  ok(!validateC3ContractAndRelay(c3Contract, badProton).ok, "real C3 check rejects absent proton-x86_64");
+  const badNullSound = structuredClone(relayPayload);
+  badNullSound.vmExec.launchProgram = `KW_WINE_SOUND=null ${badNullSound.vmExec.launchProgram}`;
+  ok(!validateC3ContractAndRelay(c3Contract, badNullSound).ok, "real C3 check rejects KW_WINE_SOUND=null");
+  c3Wired = true;
+}
+
+console.log(`PASS [Z3_OFFICIAL_GAME_CONTRACT] checks=${checks} negative_cases=${badCases.length} c3_pr104_wired=${c3Wired}`);
