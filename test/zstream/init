@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+mount -t proc proc /proc || exit 1
+mount -t tmpfs tmpfs /tmp || exit 2
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in kw_mode=*) mode=${arg#kw_mode=} ;; esac
+done
+echo "STREAM_MODE=$mode"
+case "$mode" in
+  direct|idle) ;;
+  absent|enabled)
+    export KW_ZSTREAM_PILOT=cpython-v1 LD_PRELOAD=/opt/kwprobe/stream.so ;;
+  *) exit 3 ;;
+esac
+/usr/bin/python3 -B -u /opt/kwprobe/measure.py "$mode"
+rc=$?
+unset LD_PRELOAD KW_ZSTREAM_PILOT
+echo "PY_ZLIB_EXIT=$rc"
+echo 'Z3_POWERDOWN=1'
+/sbin/poweroff -f
