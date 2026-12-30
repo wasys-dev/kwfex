@@ -169,6 +169,9 @@ jobs:
       - name: Run the unmodified official upstream Wine page check
         timeout-minutes: 130
         working-directory: vendor/unkernel
+        env:
+          KW_KERNEL: ${{ github.workspace }}/vendor/unkernel/vendor/build/bundle/unkernel.wasm
+          KW_DISTROS: ${{ github.workspace }}/vendor/unkernel/vendor/build/distro
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/out/official-page-shots"
