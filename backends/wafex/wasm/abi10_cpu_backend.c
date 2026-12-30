@@ -249,6 +249,26 @@ struct kwfex_frame_pending {
 };
 static struct kwfex_frame_pending frame_pending;
 #endif
+// wafex.ap is a distinct ABI: its generated base uses the original root's
+// page offset. The compiler emits one canonical final custom section.
+static int wasm_aligned_root(const void *module, unsigned length, uint64_t *root) {
+    static const unsigned char tag[] = {0, 17, 8, 'w','a','f','e','x','.','a','p'};
+    const unsigned char *bytes = module;
+    if (!bytes || length < sizeof(tag) + 8u) return 0;
+    const unsigned char *tail = bytes + length - sizeof(tag) - 8u;
+    for (unsigned i = 0; i < sizeof(tag); ++i)
+        if (tail[i] != tag[i]) return 0;
+    if (root) {
+        uint64_t pc = 0;
+        for (unsigned i = 0; i < 8u; ++i) pc |= (uint64_t)tail[sizeof(tag) + i] << (8u * i);
+        *root = pc;
+    }
+    return 1;
+}
+static int aligned_root_matches(uint64_t origin, uint64_t current) {
+    return origin && origin < (1ull << 47) && current && current < (1ull << 47) &&
+           (origin & ABI10_PAGE_MASK) == (current & ABI10_PAGE_MASK);
+}
 #if KWFEX_H3_FIXED_ENTRIES
 #define KWFEX_FIXED_MAX_OFFSETS 256u
 // Private single-vCPU staging. No guest data, page table or tracker accesses
@@ -353,6 +373,12 @@ static void fixed_finish(struct abi10_call *call, int result, unsigned decoded,
         (unsigned)result > sizeof(fixed_pending.wasm) || !wasm ||
         wasm[0] != 0u || wasm[1] != 0x61u || wasm[2] != 0x73u || wasm[3] != 0x6du ||
         !fixed_epoch_equal(fixed_pending.epoch, kwfex_mm_epoch(call->tracker))) {
+        fixed_discard(call);
+        return;
+    }
+    uint64_t origin = 0;
+    if (wasm_aligned_root(wasm, (unsigned)result, &origin) &&
+        !aligned_root_matches(origin, fixed_pending.pc)) {
         fixed_discard(call);
         return;
     }
@@ -1347,6 +1373,10 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
                            wasm_bytes[1] != 0x61u || wasm_bytes[2] != 0x73u ||
                            wasm_bytes[3] != 0x6du) {
                     frame_fail(call, FRAME_BAD_COMPILE_OUTPUT);
+                } else if (wasm_aligned_root(wasm_bytes, (unsigned)result, 0)) {
+                    // The generic PFN certificate has no aligned-root ABI.
+                    // Keep the normal installation, but never mark ap as fp.
+                    frame_fail(call, FRAME_BAD_COMPILE_OUTPUT);
                 } else if (!frame_epoch_equal(frame_pending.epoch, kwfex_mm_epoch(call->tracker))) {
                     frame_fail(call, FRAME_BAD_COMPILE_EPOCH);
                 } else {
@@ -1688,6 +1718,26 @@ static int mode0_install_block(void *opaque, uint64_t guest_pc,
                                WafexSnapshotBlock *out_function,
                                unsigned *out_count, unsigned *out_persistent) {
     ++adapter_install_block_calls;
+    // Check the trailer on both fresh and memoized output before the adapter
+    // can publish a slot. A moved ap module is valid only at the same page
+    // offset; a fixed-region receipt alone cannot establish that property.
+    uint64_t origin = 0;
+    if (wasm_aligned_root(bytes, length, &origin) &&
+        !aligned_root_matches(origin, guest_pc)) {
+#if KWFEX_H3_FIXED_ENTRIES
+        if (active_call) fixed_discard(active_call);
+#endif
+#if KWFEX_FRAME_CERT_ENABLED
+        if (active_call) frame_discard(active_call);
+#endif
+        if (out_handle) *out_handle = 0;
+        if (out_table_slot) *out_table_slot = 0;
+        if (out_function) *out_function = 0;
+        if (out_count) *out_count = 0;
+        if (out_persistent) *out_persistent = 0;
+        adapter_install_block_result = WafexPersistentBlockError;
+        return adapter_install_block_result;
+    }
 #if KWFEX_H3_FIXED_ENTRIES
     struct abi10_call *fixed_call = active_call;
     if (fixed_call && fixed_pending.owner == fixed_call) {
