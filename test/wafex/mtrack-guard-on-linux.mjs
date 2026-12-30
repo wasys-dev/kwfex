@@ -400,7 +400,9 @@ async function runArm(guardOn) {
     }, 5000);
     let shutdownExit;
     try {
-      vm.write("poweroff -f; printf 'KWFEX_POWEROFF_RETURNED\\n'\n");
+      // BusyBox -f still syncs; this disposable guest uses -n to skip that
+      // sync path while retaining the real kernel poweroff and exit checks.
+      vm.write("poweroff -fn; printf 'KWFEX_POWEROFF_RETURNED\\n'\n");
       shutdownExit = await waitFor(() => exit, 45000);
     } finally {
       clearInterval(shutdownSampler);
@@ -410,6 +412,8 @@ async function runArm(guardOn) {
       }
     }
     assert.equal(shutdownExit.code, 0, `${tag} VM did not power down cleanly`);
+    assert(serial.includes('reboot: Power down'),
+      `${tag} Linux kernel did not report its poweroff path`);
     await vm.close();
     if (guardCompiler && !guardCompilerClosed) {
       guardCompiler.close();
