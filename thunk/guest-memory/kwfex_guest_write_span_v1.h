@@ -19,7 +19,8 @@ enum kwfex_guest_write_span_result_v1 {
 	KWFEX_GUEST_WRITE_INVALID_ARGUMENT_V1 = 4,
 	KWFEX_GUEST_WRITE_UNAVAILABLE_V1 = 5,
 	KWFEX_GUEST_WRITE_NOT_USER_ADDRESS_V1 = 6,
-	KWFEX_GUEST_WRITE_CONSUMER_ABORT_V1 = 7
+	KWFEX_GUEST_WRITE_CONSUMER_ABORT_V1 = 7,
+	KWFEX_GUEST_WRITE_OVERLAP_V1 = 8
 };
 
 enum kwfex_guest_span_overlap_result_v1 {
@@ -50,6 +51,18 @@ struct kwfex_guest_write_context_v1 {
 	uint32_t compat_mode;
 };
 
+typedef int (*kwfex_guest_fault_state_save_fn_v1)(
+	void *fault_context, uint64_t *fault_addr, uint32_t *fault_access);
+typedef void (*kwfex_guest_fault_state_restore_fn_v1)(
+	void *fault_context, uint64_t fault_addr, uint32_t fault_access);
+
+struct kwfex_guest_write_preflight_context_v1 {
+	const struct kwfex_guest_write_context_v1 *writer;
+	void *fault_context;
+	kwfex_guest_fault_state_save_fn_v1 save_fault_state;
+	kwfex_guest_fault_state_restore_fn_v1 restore_fault_state;
+};
+
 /*
  * Validate one page-local user span and expose its mutable host slice only to
  * one synchronous consumer call. `written` is zeroed before validation and
@@ -61,6 +74,19 @@ kwfex_guest_write_span_checked_v1(
 	const struct kwfex_guest_write_context_v1 *writer, uint64_t guest_addr,
 	uint32_t length, kwfex_guest_write_consume_fn_v1 consume,
 	void *consume_context, uint32_t *written);
+
+/*
+ * Probe up to max_pages contiguous output pages without invoking a consumer or
+ * modifying bytes. A blocked page returns GUEST_FAULT while preserving the
+ * ready prefix count. Fault-state callbacks are mandatory and restore the
+ * original fields on every probe exit. The actual write must still resolve
+ * the mapping again through kwfex_guest_write_span_checked_v1.
+ */
+enum kwfex_guest_write_span_result_v1
+kwfex_guest_write_preflight_v1(
+	const struct kwfex_guest_write_preflight_context_v1 *preflight,
+	uint64_t in_addr, uint64_t in_length, uint64_t out_addr,
+	uint64_t out_length, uint32_t max_pages, uint64_t *ready_bytes);
 
 /*
  * Reject overlapping or invalid guest input/output ranges before acquiring

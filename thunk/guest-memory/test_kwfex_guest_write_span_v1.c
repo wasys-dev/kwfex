@@ -25,6 +25,9 @@ struct write_mapping {
 struct mock_guest_memory {
 	uint64_t fault_addr;
 	uint32_t fault_access;
+	uint32_t fault_state_save_calls;
+	uint32_t fault_state_restore_calls;
+	int fault_state_save_fails;
 	struct write_mapping mappings[WRITE_TEST_MAX_MAPS];
 	uint32_t mapping_count;
 	uint32_t resolve_calls;
@@ -148,6 +151,29 @@ static int resolve_writable(void *context, uint64_t guest_addr,
 	return 0;
 }
 
+static int save_fault_state(void *context, uint64_t *fault_addr,
+			    uint32_t *fault_access)
+{
+	struct mock_guest_memory *memory = (struct mock_guest_memory *)context;
+
+	++memory->fault_state_save_calls;
+	if (!fault_addr || !fault_access || memory->fault_state_save_fails)
+		return 1;
+	*fault_addr = memory->fault_addr;
+	*fault_access = memory->fault_access;
+	return 0;
+}
+
+static void restore_fault_state(void *context, uint64_t fault_addr,
+				uint32_t fault_access)
+{
+	struct mock_guest_memory *memory = (struct mock_guest_memory *)context;
+
+	++memory->fault_state_restore_calls;
+	memory->fault_addr = fault_addr;
+	memory->fault_access = fault_access;
+}
+
 static int consume_output(void *context, uint8_t *host_span,
 			  uint32_t span_len, uint32_t *committed)
 {
@@ -194,6 +220,18 @@ static struct kwfex_guest_write_context_v1 make_write_context(
 	context.resolver_context = memory;
 	context.resolve_writable = resolve_writable;
 	context.compat_mode = compat_mode;
+	return context;
+}
+
+static struct kwfex_guest_write_preflight_context_v1 make_preflight_context(
+	const struct kwfex_guest_write_context_v1 *writer,
+	struct mock_guest_memory *memory)
+{
+	struct kwfex_guest_write_preflight_context_v1 context;
+	context.writer = writer;
+	context.fault_context = memory;
+	context.save_fault_state = save_fault_state;
+	context.restore_fault_state = restore_fault_state;
 	return context;
 }
 
@@ -546,14 +584,252 @@ static int test_overlap_rejection(void)
 	return 0;
 }
 
+static int test_preflight_fork_cow_lifecycle(void)
+{
+	struct mock_guest_memory memory;
+	struct mock_output_writer output;
+	struct kwfex_guest_write_context_v1 writer;
+	struct kwfex_guest_write_preflight_context_v1 preflight;
+	uint8_t parent_before[3][4096];
+	uint8_t private_before[4096];
+	uint32_t written = 0u;
+	uint64_t ready = UINT64_MAX;
+	uint64_t saved_fault_addr;
+	uint32_t saved_fault_access;
+	uint32_t i;
+
+	reset_frames();
+	reset_memory(&memory);
+	map_page(&memory, WRITE_TEST_BASE, frame_at(0u), 1, 1, 1);
+	map_page(&memory, WRITE_TEST_BASE + 4096u, frame_at(1u), 1, 1, 1);
+	map_page(&memory, WRITE_TEST_BASE + 8192u, frame_at(2u), 1, 1, 1);
+	writer = make_write_context(&memory, 0u);
+	preflight = make_preflight_context(&writer, &memory);
+	setup_writer(&output, &memory);
+	output.next_byte = 0x18u;
+	output.max_per_call = 8u;
+	CHECK(kwfex_guest_write_span_checked_v1(
+		      &writer, WRITE_TEST_BASE, 8u, consume_output, &output,
+		      &written) == KWFEX_GUEST_WRITE_OK_V1);
+	CHECK(written == 8u && output.calls == 1u);
+
+	/* fork() shares the three PFNs and removes write permission in both mms. */
+	for (i = 0; i < 3u; ++i) {
+		memcpy(parent_before[i], frame_at(i), sizeof(parent_before[i]));
+		map_page(&memory, WRITE_TEST_BASE + (uint64_t)i * 4096u,
+			 frame_at(i), 1, 1, 0);
+	}
+	saved_fault_addr = memory.fault_addr;
+	saved_fault_access = memory.fault_access;
+	CHECK(kwfex_guest_write_preflight_v1(
+		      &preflight, 0u, 0u, WRITE_TEST_BASE, 3u * 4096u, 3u,
+		      &ready) == KWFEX_GUEST_WRITE_GUEST_FAULT_V1);
+	CHECK(ready == 0u && memory.resolve_calls == 2u);
+	CHECK(memory.fault_addr == saved_fault_addr &&
+	      memory.fault_access == saved_fault_access);
+	CHECK(memory.fault_state_save_calls == 1u &&
+	      memory.fault_state_restore_calls == 1u);
+	for (i = 0; i < 3u; ++i)
+		CHECK(memcmp(parent_before[i], frame_at(i), 4096u) == 0);
+
+	/* Actual write revalidates and refuses the read-only shared page. */
+	written = UINT32_MAX;
+	CHECK(kwfex_guest_write_span_checked_v1(
+		      &writer, WRITE_TEST_BASE, 16u, consume_output, &output,
+		      &written) == KWFEX_GUEST_WRITE_GUEST_FAULT_V1);
+	CHECK(written == 0u && output.calls == 1u &&
+	      memory.fault_addr == saved_fault_addr &&
+	      memory.fault_access == saved_fault_access);
+	for (i = 0; i < 3u; ++i)
+		CHECK(memcmp(parent_before[i], frame_at(i), 4096u) == 0);
+
+	/* The child faults page 0 in privately; pages 1 and 2 remain COW. */
+	memcpy(frame_at(3u), frame_at(0u), 4096u);
+	memcpy(private_before, frame_at(3u), sizeof(private_before));
+	map_page(&memory, WRITE_TEST_BASE, frame_at(3u), 1, 1, 1);
+	ready = 0u;
+	CHECK(kwfex_guest_write_preflight_v1(
+		      &preflight, 0u, 0u, WRITE_TEST_BASE, 3u * 4096u, 3u,
+		      &ready) == KWFEX_GUEST_WRITE_GUEST_FAULT_V1);
+	CHECK(ready == 4096u);
+	CHECK(memory.fault_state_save_calls == 2u &&
+	      memory.fault_state_restore_calls == 2u);
+	CHECK(memcmp(private_before, frame_at(3u), sizeof(private_before)) == 0);
+	CHECK(memcmp(parent_before[0], frame_at(0u), 4096u) == 0);
+
+	output.max_per_call = UINT32_MAX;
+	written = 0u;
+	CHECK(kwfex_guest_write_span_checked_v1(
+		      &writer, WRITE_TEST_BASE, 4096u, consume_output, &output,
+		      &written) == KWFEX_GUEST_WRITE_OK_V1);
+	CHECK(written == 4096u && output.calls == 2u);
+	CHECK(memcmp(parent_before[0], frame_at(0u), 4096u) == 0);
+	CHECK(memcmp(parent_before[1], frame_at(1u), 4096u) == 0);
+	CHECK(memcmp(parent_before[2], frame_at(2u), 4096u) == 0);
+	return 0;
+}
+
+static int test_preflight_closed_context_and_revalidation(void)
+{
+	int action;
+
+	/* A closed writer is rejected before any resolver call or byte commit. */
+	{
+		struct mock_guest_memory memory;
+		struct mock_output_writer output;
+		struct kwfex_guest_write_context_v1 writer;
+		struct kwfex_guest_write_preflight_context_v1 preflight;
+		uint64_t ready = UINT64_MAX;
+		uint32_t written = UINT32_MAX;
+
+		reset_frames();
+		reset_memory(&memory);
+		writer = make_write_context(&memory, 0u);
+		writer.resolve_writable = NULL;
+		preflight = make_preflight_context(&writer, &memory);
+		setup_writer(&output, &memory);
+		CHECK(kwfex_guest_write_preflight_v1(
+			      &preflight, 0u, 0u, WRITE_TEST_BASE, 32u, 1u,
+			      &ready) == KWFEX_GUEST_WRITE_UNAVAILABLE_V1);
+		CHECK(ready == 0u && memory.resolve_calls == 0u);
+		CHECK(kwfex_guest_write_span_checked_v1(
+			      &writer, WRITE_TEST_BASE, 32u, consume_output, &output,
+			      &written) == KWFEX_GUEST_WRITE_UNAVAILABLE_V1);
+		CHECK(written == 0u && output.calls == 0u &&
+		      memory.resolve_calls == 0u);
+	}
+
+	/* Preflight is only a hint: both mprotect and munmap are rechecked. */
+	for (action = 1; action <= 2; ++action) {
+		struct mock_guest_memory memory;
+		struct mock_output_writer output;
+		struct kwfex_guest_write_context_v1 writer;
+		struct kwfex_guest_write_preflight_context_v1 preflight;
+		uint8_t before[4096];
+		struct write_mapping *mapping;
+		uint64_t ready = 0u;
+		uint64_t saved_fault_addr;
+		uint32_t saved_fault_access;
+		uint32_t written = UINT32_MAX;
+
+		reset_frames();
+		reset_memory(&memory);
+		map_page(&memory, WRITE_TEST_BASE, frame_at(0u), 1, 1, 1);
+		writer = make_write_context(&memory, 0u);
+		preflight = make_preflight_context(&writer, &memory);
+		setup_writer(&output, &memory);
+		memcpy(before, frame_at(0u), sizeof(before));
+		saved_fault_addr = memory.fault_addr;
+		saved_fault_access = memory.fault_access;
+		CHECK(kwfex_guest_write_preflight_v1(
+			      &preflight, 0u, 0u, WRITE_TEST_BASE, 4096u, 1u,
+			      &ready) == KWFEX_GUEST_WRITE_OK_V1);
+		CHECK(ready == 4096u && memory.resolve_calls == 1u);
+		CHECK(memory.fault_addr == saved_fault_addr &&
+		      memory.fault_access == saved_fault_access);
+		mapping = find_mapping(&memory, WRITE_TEST_BASE);
+		CHECK(mapping != NULL);
+		if (action == 1)
+			mapping->writable = 0;
+		else
+			mapping->present = 0;
+		CHECK(kwfex_guest_write_span_checked_v1(
+			      &writer, WRITE_TEST_BASE, 4096u, consume_output,
+			      &output, &written) == KWFEX_GUEST_WRITE_GUEST_FAULT_V1);
+		CHECK(written == 0u && output.calls == 0u &&
+		      memory.resolve_calls == 2u);
+		CHECK(memcmp(before, frame_at(0u), sizeof(before)) == 0);
+		CHECK(memory.fault_addr == saved_fault_addr &&
+		      memory.fault_access == saved_fault_access);
+	}
+	return 0;
+}
+
+static int test_preflight_overlap_bounds_and_page_cap(void)
+{
+	struct mock_guest_memory memory;
+	struct mock_output_writer output;
+	struct kwfex_guest_write_context_v1 writer;
+	struct kwfex_guest_write_preflight_context_v1 preflight;
+	uint8_t before[4096];
+	uint64_t ready = UINT64_MAX;
+	uint32_t resolves_before;
+	uint64_t saved_fault_addr;
+	uint32_t saved_fault_access;
+
+	reset_frames();
+	reset_memory(&memory);
+	map_page(&memory, WRITE_TEST_BASE, frame_at(0u), 1, 1, 1);
+	map_page(&memory, WRITE_TEST_BASE + 4096u, frame_at(1u), 1, 1, 1);
+	map_page(&memory, WRITE_TEST_BASE + 8192u, frame_at(2u), 1, 1, 1);
+	writer = make_write_context(&memory, 0u);
+	preflight = make_preflight_context(&writer, &memory);
+	setup_writer(&output, &memory);
+	saved_fault_addr = memory.fault_addr;
+	saved_fault_access = memory.fault_access;
+
+	/* A max-pages cap returns only its verified contiguous quota. */
+	CHECK(kwfex_guest_write_preflight_v1(
+		      &preflight, 0u, 0u, WRITE_TEST_BASE, 3u * 4096u, 1u,
+		      &ready) == KWFEX_GUEST_WRITE_OK_V1);
+	CHECK(ready == 4096u && memory.resolve_calls == 1u);
+	CHECK(output.calls == 0u && memory.fault_addr == saved_fault_addr &&
+	      memory.fault_access == saved_fault_access);
+
+	resolves_before = memory.resolve_calls;
+	ready = UINT64_MAX;
+	CHECK(kwfex_guest_write_preflight_v1(
+		      &preflight, WRITE_TEST_BASE + 16u, 8u,
+		      WRITE_TEST_BASE + 20u, 8u, 3u, &ready) ==
+	      KWFEX_GUEST_WRITE_OVERLAP_V1);
+	CHECK(ready == 0u && memory.resolve_calls == resolves_before);
+	CHECK(kwfex_guest_write_preflight_v1(
+		      &preflight, 0u, 0u, WRITE_TEST_BASE, 0u, 1u, &ready) ==
+	      KWFEX_GUEST_WRITE_INVALID_ARGUMENT_V1);
+	CHECK(ready == 0u);
+	CHECK(kwfex_guest_write_preflight_v1(
+		      &preflight, 0u, 0u, WRITE_TEST_BASE, 4096u, 0u, &ready) ==
+	      KWFEX_GUEST_WRITE_INVALID_ARGUMENT_V1);
+	CHECK(ready == 0u && memory.resolve_calls == resolves_before);
+	CHECK(kwfex_guest_write_preflight_v1(
+		      &preflight, 0u, 0u, UINT64_MAX - 3u, 8u, 1u,
+		      &ready) == KWFEX_GUEST_WRITE_ADDR_OVERFLOW_V1);
+	CHECK(ready == 0u && memory.resolve_calls == resolves_before);
+
+	/* The final canonical user byte is valid; crossing the ceiling is not. */
+	map_page(&memory, KWFEX_GUEST_WRITE_USER_LIMIT_V1 - 4096u,
+		 frame_at(3u), 1, 1, 1);
+	memcpy(before, frame_at(3u), sizeof(before));
+	ready = 0u;
+	CHECK(kwfex_guest_write_preflight_v1(
+		      &preflight, 0u, 0u,
+		      KWFEX_GUEST_WRITE_USER_LIMIT_V1 - 1u, 1u, 1u,
+		      &ready) == KWFEX_GUEST_WRITE_OK_V1);
+	CHECK(ready == 1u && memcmp(before, frame_at(3u), sizeof(before)) == 0);
+	resolves_before = memory.resolve_calls;
+	ready = UINT64_MAX;
+	CHECK(kwfex_guest_write_preflight_v1(
+		      &preflight, 0u, 0u,
+		      KWFEX_GUEST_WRITE_USER_LIMIT_V1 - 1u, 2u, 1u,
+		      &ready) == KWFEX_GUEST_WRITE_NOT_USER_ADDRESS_V1);
+	CHECK(ready == 0u && memory.resolve_calls == resolves_before);
+	CHECK(memory.fault_addr == saved_fault_addr &&
+	      memory.fault_access == saved_fault_access);
+	return 0;
+}
+
 int main(void)
 {
 	if (test_single_page_validation_and_exact_commit() ||
 	    test_cow_read_only_reject_and_retry() ||
 	    test_stream_partial_commit_and_resume() ||
 	    test_mid_span_revocation_and_fresh_resolution() ||
-	    test_overlap_rejection())
+	    test_overlap_rejection() ||
+	    test_preflight_fork_cow_lifecycle() ||
+	    test_preflight_closed_context_and_revalidation() ||
+	    test_preflight_overlap_bounds_and_page_cap())
 		return 1;
 	puts("KWFEX_GUEST_MEMORY_WRITE_SPAN_V1_PASS");
+	puts("KWFEX_GUEST_MEMORY_WRITE_LIFECYCLE_PREFLIGHT_PASS");
 	return 0;
 }
