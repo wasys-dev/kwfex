@@ -248,8 +248,9 @@ int kwfex_host_dispatch_uncompress(
   tls_mm = mm;
   tls_result = out_result;
   tls_transport_rc = KWFEX_FT_ERR_INVALID_ARG;
-  /* Dispatch strictly through the REAL FEX thunkgen-generated unpacker! */
-  exports[0].fn(&packed);
+  /* Cast back to exact original unpacker type (strict C++20 + UBSan-clean) and dispatch! */
+  auto unpack_fn = reinterpret_cast<void (*)(fexfn_packed_args_libz_kwfex_uncompress *)>(exports[0].fn);
+  unpack_fn(&packed);
   const uint32_t rc = tls_transport_rc;
   tls_mm = nullptr;
   tls_result = nullptr;
