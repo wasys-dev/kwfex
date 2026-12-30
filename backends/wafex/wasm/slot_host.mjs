@@ -416,7 +416,8 @@ export function createSlotHost({table, memory, runtime = {}, instantiateMemoryBl
         if (module === 'env' && kind === 'function' &&
             !GENERAL_EXTERNAL_IMPORTS.has(name) &&
             !(tailChaining && name === 'WafexResolveTailTarget') &&
-            !(hoistFastMem && FASTMEM_IMPORTS_SET.has(name)))
+            !(hoistFastMem && FASTMEM_IMPORTS_SET.has(name)) &&
+            !(tailChaining && hoistFastMem && name === 'WafexTailProbe'))
           throw Error(`import env.${name} is not an approved general ExternalMM helper`);
   };
   const compileModuleCached = (u8, ptrIdx, lenIdx) => {
