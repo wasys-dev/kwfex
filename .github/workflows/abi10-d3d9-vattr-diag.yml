@@ -99,7 +99,7 @@ jobs:
           path: out/diag-bundle
 
       - name: Verify #91 diagnostic bundle manifest SHA-256 and stage assets
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           WANT_MAN_SHA="$(awk '{print $1}' out/diag-bundle/manifest.sha256)"
@@ -128,15 +128,34 @@ jobs:
           build=vendor/unkernel/vendor/build
           bundle=out/diag-bundle/components
           mkdir -p "$build/distro" "$build/vk/x86_64" "$build/wine/pe/x86_64" "$build/wine"
-          cp "$bundle/debian.erofs" "$build/distro/debian.erofs"
-          cp "$bundle/wine-data.img" "$build/wine/wine-data.img"
-          cp "$bundle/wine-opt.ext4" "$build/wine/wine-opt.ext4"
+          cp --sparse=always "$bundle/debian.erofs" "$build/distro/debian.erofs"
+          cp --sparse=always "$bundle/wine-data.img" "$build/wine/wine-data.img"
+          cp --sparse=always "$bundle/wine-opt.ext4" "$build/wine/wine-opt.ext4"
           cp "$bundle/kwvk-naga.wasm" "$build/vk/kwvk-naga.wasm"
           cp "$bundle/libvulkan_kw.so" "$build/vk/x86_64/libvulkan_kw.so"
           cp "$bundle/kw_icd.json" "$build/vk/x86_64/kw_icd.json"
           cp "$bundle/libvulkan_kw-arm64.so" "$build/vk/libvulkan_kw.so"
           cp "$bundle/kw_icd-arm64.json" "$build/vk/kw_icd.json"
           cp "$bundle/kwd3d-x86_64.exe" "$build/wine/pe/x86_64/kwd3d.exe"
+
+      - name: Build pinned 242405bb cube9.exe and cube11.exe PE assets (zero bundle rebuild)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -q --no-install-recommends g++-mingw-w64-x86-64
+          pe_out=vendor/unkernel/vendor/build/wine/pe/x86_64
+          apps=vendor/unkernel/test/wine/apps
+          x86_64-w64-mingw32-g++ -std=c++20 -O2 -s -static \
+            -D_WIN32_WINNT=0x0a00 -DWINVER=0x0a00 \
+            -I"$apps/shaders/bytecode" \
+            -o "$pe_out/cube9.exe" "$apps/d3d/cube9.cpp" -ld3d9 -lgdi32 -luser32
+          x86_64-w64-mingw32-g++ -std=c++20 -O2 -s -static \
+            -D_WIN32_WINNT=0x0a00 -DWINVER=0x0a00 \
+            -I"$apps/shaders/bytecode" \
+            -o "$pe_out/cube11.exe" "$apps/d3d/cube11.cpp" -ld3d11 -ldxgi -lgdi32 -luser32
+          file "$pe_out/cube9.exe" "$pe_out/cube11.exe"
+          sha256sum "$pe_out/cube9.exe" "$pe_out/cube11.exe" | tee out/cube-pe-sha256.txt
 
       - name: Phase 1 — Capture baseline D3D9 vertex-attribute telemetry (isolated overlay)
         timeout-minutes: 15

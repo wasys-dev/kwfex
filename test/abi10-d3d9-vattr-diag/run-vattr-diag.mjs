@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Runs #91 diagnostic bundle 18263729044 against an isolated vk-host.ts overlay
-// AND isolated test/wine/{browser-check.mjs,browser-page.js} adding SAME-PAGE
-// browser VM shutdown (sync + poweroff + await vm.exited -> halt/code=0, #7026)!
+// AND isolated test/wine/{browser-check.mjs,browser-page.js} adding:
+//   - Same-page browser VM shutdown (sync + poweroff + await vm.exited -> halt/code=0, #7026)
+//   - Preserved kwd3d offscreen regression (d3d9@dxvk-1, d3d11@dxvk-1)
+//   - Real moving-image in-window cube9.exe --ff + cube11.exe stages (#7027 Item #138)
+//     with two ordered XWD->PNG captures (frameA, frameB) per app + --frames 60 check!
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -20,11 +23,9 @@ const runsCount = Number(opt("--runs") || (mode === "remap" ? "2" : "1"));
 mkdirSync(outRoot, { recursive: true });
 
 const oracle = await import(pathToFileURL(join(z2Contract, "abi10-dxvk-oracle.mjs")).href);
+const xwdMod = await import(pathToFileURL(join(upstream, "test/wine/xwd.mjs")).href);
 const manifest = JSON.parse(readFileSync(join(bundle, "abi10-bundle-manifest.json"), "utf8"));
 
-// Stage isolated copy of test/wine/ inside overlay so browser-page.js is served
-// from our isolated copy (NEVER mutating vendor/unkernel!) and performs
-// same-page `await vm.exited` shutdown before posting /result.
 function prepareIsolatedBrowserHarness(upstreamDir, overlayDir) {
   const dstWine = join(overlayDir, "test/wine");
   mkdirSync(join(overlayDir, "test"), { recursive: true });
@@ -72,12 +73,38 @@ function prepareIsolatedBrowserHarness(upstreamDir, overlayDir) {
 
 const browserScript = prepareIsolatedBrowserHarness(upstream, overlay);
 
+function makeCubeCmd(label, exe, extraArgs, prefix) {
+  return [
+    "set +e",
+    `printf '%s\\n' '${label}_BEGIN'`,
+    "rm -f /tmp/" + prefix + "a.xwd /tmp/" + prefix + "b.xwd",
+    "kw-dxvk wow64 dxvk-1",
+    `wine /mnt/wine-test/pe/${exe} ${extraArgs} --seconds 22 --size 480x360 &`,
+    "cpid=$!",
+    "sleep 10",
+    `DISPLAY=:9 xwd -root -silent -out /tmp/${prefix}a.xwd`,
+    "sleep 6",
+    `DISPLAY=:9 xwd -root -silent -out /tmp/${prefix}b.xwd`,
+    "wait $cpid",
+    "rc1=$?",
+    `echo "${label}_INTERACTIVE_RC=$rc1"`,
+    `wine /mnt/wine-test/pe/${exe} ${extraArgs} --frames 60`,
+    "rc2=$?",
+    `echo "${label}_FRAMES60_RC=$rc2"`,
+    "rc=0; [ $rc1 -eq 0 ] && [ $rc2 -eq 0 ] || rc=1",
+    `printf '%s rc=%s\\n' '${label}_END' "$rc"`,
+    'exit "$rc"',
+  ].join("; ");
+}
+
 const stagesSpec = mode === "telemetry"
-  ? [{ name: "d3d9dxvk", exe: "d3d9", markers: ["d3d9: passed", "ok   triangle: 0 255 0"] }]
+  ? [{ name: "d3d9dxvk", exe: "d3d9", timeout: 300, markers: ["d3d9: passed", "ok   triangle: 0 255 0"] }]
   : [
-      { name: "vk", exe: "vk", markers: ["vk: passed"] },
-      { name: "d3d9dxvk", exe: "d3d9", markers: ["d3d9: passed", "ok   clear: 51 102 204", "ok   triangle: 0 255 0", "frames/s"] },
-      { name: "d3d11dxvk", exe: "d3d11", markers: ["d3d11: passed", "ok   clear: 51 102 204", "ok   outside the triangle: 51 102 204", "ok   triangle: 0 255 0", "frames/s"] },
+      { name: "vk", exe: "vk", timeout: 180, markers: ["vk: passed"] },
+      { name: "d3d9dxvk", exe: "d3d9", timeout: 300, markers: ["d3d9: passed", "ok   clear: 51 102 204", "ok   triangle: 0 255 0", "frames/s"] },
+      { name: "cube9ff", cube: true, exe: "cube9.exe", extra: "--ff", prefix: "c9", timeout: 300, markers: ["PASS", "check:"] },
+      { name: "d3d11dxvk", exe: "d3d11", timeout: 300, markers: ["d3d11: passed", "ok   clear: 51 102 204", "ok   outside the triangle: 51 102 204", "ok   triangle: 0 255 0", "frames/s"] },
+      { name: "cube11", cube: true, exe: "cube11.exe", extra: "", prefix: "c11", timeout: 300, markers: ["PASS", "check:"] },
     ];
 
 function parseJsonLines(prefix, text) {
@@ -90,8 +117,68 @@ function parseJsonLines(prefix, text) {
   return out;
 }
 
-function sha256File(p) {
-  return createHash("sha256").update(readFileSync(p)).digest("hex");
+function sha256Buf(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function analyzeAnimatedPair(dir, runNo, stageName, prefix) {
+  const pathA = join(dir, `run-${runNo}-${stageName}.${prefix}a.xwd`);
+  const pathB = join(dir, `run-${runNo}-${stageName}.${prefix}b.xwd`);
+  if (!existsSync(pathA) || !existsSync(pathB)) {
+    return { ok: false, error: `missing_xwd:${!existsSync(pathA) ? pathA : pathB}` };
+  }
+  const imgA = xwdMod.decodeXwd(readFileSync(pathA));
+  const imgB = xwdMod.decodeXwd(readFileSync(pathB));
+  const pngA = xwdMod.encodePng(imgA);
+  const pngB = xwdMod.encodePng(imgB);
+  const pngPathA = join(dir, `run-${runNo}-${stageName}-frameA.png`);
+  const pngPathB = join(dir, `run-${runNo}-${stageName}-frameB.png`);
+  writeFileSync(pngPathA, pngA);
+  writeFileSync(pngPathB, pngB);
+
+  const countStats = (img) => {
+    const cols = new Set();
+    let nonBlack = 0;
+    for (let i = 0; i < img.data.length; i += 4) {
+      const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
+      cols.add((r << 16) | (g << 8) | b);
+      if (r + g + b > 24) nonBlack++;
+    }
+    return { colours: cols.size, nonBlack };
+  };
+  const sA = countStats(imgA);
+  const sB = countStats(imgB);
+  let changed = 0;
+  if (imgA.width === imgB.width && imgA.height === imgB.height) {
+    for (let i = 0; i < imgA.data.length; i += 4) {
+      if (imgA.data[i] !== imgB.data[i] || imgA.data[i + 1] !== imgB.data[i + 1] || imgA.data[i + 2] !== imgB.data[i + 2]) {
+        changed++;
+      }
+    }
+  } else {
+    changed = -1;
+  }
+  const shaA = sha256Buf(pngA);
+  const shaB = sha256Buf(pngB);
+  const ok =
+    sA.colours >= 16 &&
+    sB.colours >= 16 &&
+    sA.nonBlack > 5000 &&
+    sB.nonBlack > 5000 &&
+    changed > 500 &&
+    shaA !== shaB;
+  return {
+    ok,
+    width: imgA.width,
+    height: imgA.height,
+    frameAColours: sA.colours,
+    frameBColours: sB.colours,
+    frameANonBlack: sA.nonBlack,
+    frameBNonBlack: sB.nonBlack,
+    changedPixels: changed,
+    frameASha256: shaA,
+    frameBSha256: shaB,
+  };
 }
 
 const results = [];
@@ -100,10 +187,19 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
   mkdirSync(dir, { recursive: true });
   const steps = stagesSpec.map((st) => {
     const lbl = `Z2_VATTR_${mode.toUpperCase()}_R${runNo}_${st.name.toUpperCase()}`;
+    if (st.cube) {
+      return {
+        name: `run-${runNo}-${st.name}`,
+        timeout: st.timeout,
+        shotAt: 15,
+        get: [`/tmp/${st.prefix}a.xwd`, `/tmp/${st.prefix}b.xwd`],
+        cmd: makeCubeCmd(lbl, st.exe, st.extra, st.prefix),
+      };
+    }
     const setup = st.name === "vk" ? "true" : "kw-dxvk wow64 dxvk-1";
     return {
       name: `run-${runNo}-${st.name}`,
-      timeout: st.name === "vk" ? 180 : 300,
+      timeout: st.timeout,
       shotAt: 30,
       cmd: `set +e; printf '%s\\n' '${lbl}_BEGIN'; ${setup} && wine /mnt/wine-test/pe/kwd3d.exe ${st.exe}; rc=$?; printf '%s rc=%s\\n' '${lbl}_END' "$rc"; exit "$rc"`,
     };
@@ -116,7 +212,7 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
     browserScript,
     "--tree", overlay,
     "--flavour", "wow64",
-    "--probes", stagesSpec.map((s) => (s.name === "vk" ? "vk" : `${s.exe}@dxvk-1`)).join(","),
+    "--probes", "vk,d3d9@dxvk-1,d3d11@dxvk-1",
     "--capture-shaders",
     "--out", dir,
     "--mem", "3072",
@@ -134,7 +230,7 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
   const child = spawn(process.execPath, bcArgs, { cwd: overlay, stdio: ["ignore", "pipe", "pipe"], env: process.env });
   child.stdout.on("data", (d) => stdoutChunks.push(Buffer.from(d)));
   child.stderr.on("data", (d) => stderrChunks.push(Buffer.from(d)));
-  const th = setTimeout(() => { timedOut = true; child.kill("SIGTERM"); }, 22 * 60 * 1000);
+  const th = setTimeout(() => { timedOut = true; child.kill("SIGTERM"); }, 25 * 60 * 1000);
   const status = await new Promise((res) => child.once("close", (code, signal) => res({ code, signal })));
   clearTimeout(th);
 
@@ -153,14 +249,18 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
   const remapped = parseJsonLines("Z2_VATTR_REMAP_APPLIED", combined);
   const aborted = parseJsonLines("Z2_VATTR_REMAP_ABORT", combined);
   const limits = parseJsonLines("Z2_VATTR_LIMITS", combined);
-  const vsSrcLines = combined.split(/\r?\n/).filter((l) => l.includes("Z2_VS_SRC "));
   const refusals = oracle.countCaptureShaderRefusals(dir);
   const unsupported = oracle.findUnsupportedPipelineLines(combined);
 
-  const shots = {};
-  for (const f of readdirSync(dir).filter((x) => x.endsWith(".png")).sort()) {
-    const p = join(dir, f);
-    shots[f] = { sha256: sha256File(p), bytes: readFileSync(p).length };
+  const animChecks = {};
+  for (const st of stagesSpec.filter((x) => x.cube)) {
+    const a = analyzeAnimatedPair(dir, runNo, st.name, st.prefix);
+    animChecks[st.name] = a;
+    console.log(
+      `Z2_CUBE_ANIM run=${runNo} stage=${st.name} ok=${a.ok} ` +
+      `a_cols=${a.frameAColours ?? -1} b_cols=${a.frameBColours ?? -1} ` +
+      `changed=${a.changedPixels ?? -1} a_sha=${(a.frameASha256 || "").slice(0, 12)} b_sha=${(a.frameBSha256 || "").slice(0, 12)}`,
+    );
   }
 
   const stageResults = [];
@@ -203,11 +303,9 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
     limits,
     telem,
     binds,
-    vsSrcSample: vsSrcLines.slice(0, 45),
     remapped,
     aborted,
-    shots,
-    distinctShotHashes: new Set(Object.values(shots).map((s) => s.sha256)).size,
+    animChecks,
     stages: stageResults,
   };
   results.push(runRec);
@@ -235,10 +333,8 @@ const summary = {
 writeFileSync(join(outRoot, `${mode}-summary.json`), JSON.stringify(summary, null, 2) + "\n");
 console.log(`Z2_VATTR_SUMMARY mode=${mode} runs=${results.length} telem_count=${telemCount} max_live=${maxLive} dev_max_vattr=${devMaxVattr} can_remap=${canRemap}`);
 
-if (mode === "telemetry") {
-  if (telemCount === 0) {
-    throw new Error("telemetry mode captured ZERO Z2_VATTR_TELEM lines — blocked/failed");
-  }
+if (mode === "telemetry" && telemCount === 0) {
+  throw new Error("telemetry mode captured ZERO Z2_VATTR_TELEM lines — blocked/failed");
 }
 
 if (mode === "remap") {
@@ -251,10 +347,12 @@ if (mode === "remap") {
     if (!r.rendererStats || (r.rendererStats.draws ?? 0) <= 0 || (r.rendererStats.errors ?? 0) !== 0 || (r.rendererStats.lost ?? 0) !== 0) {
       throw new Error(`remap run ${r.run} bad renderer stats: ${JSON.stringify(r.rendererStats)}`);
     }
-    if (Object.keys(r.shots).length < 2 || r.distinctShotHashes < 2) {
-      throw new Error(`remap run ${r.run} lacked distinct ordered stage screenshots: ${JSON.stringify(r.shots)}`);
+    // Mandatory #7027: animated moving in-window cube9ff AND cube11 frames!
+    for (const cname of ["cube9ff", "cube11"]) {
+      const a = r.animChecks[cname];
+      if (!a || !a.ok) throw new Error(`remap run ${r.run} animated frame check failed for ${cname}: ${JSON.stringify(a)}`);
     }
-    // Mandatory #7026: same-page browser VM shutdown (`await vm.exited` -> halt, code===0)!
+    // Mandatory #7026: same-page browser VM shutdown (await vm.exited -> halt, code===0)!
     const mc = r.machineClose;
     if (!mc || mc.timedOut || mc.syncExitCode !== 0 || mc.poweroffMarker !== true || mc.exit?.code !== 0 || mc.exit?.kind !== "halt" || mc.exit?.reason !== "halt") {
       throw new Error(`remap run ${r.run} failed same-page browser VM shutdown: ${JSON.stringify(mc)}`);
@@ -265,5 +363,5 @@ if (mode === "remap") {
       }
     }
   }
-  console.log("Z2_VATTR_REMAP_DUAL_PASS runs=2 d3d9=PASS d3d11=PASS refused_pipelines=0 same_page_vm_halt=PASS distinct_frames=PASS");
+  console.log("Z2_VATTR_REMAP_DUAL_PASS runs=2 kwd3d9=PASS kwd3d11=PASS cube9ff_anim=PASS cube11_anim=PASS refused_pipelines=0 same_page_vm_halt=PASS");
 }
