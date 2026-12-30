@@ -149,6 +149,7 @@ struct abi10_call {
     uint64_t mtrack_dispatch_asid;
     uint32_t mtrack_dispatch_page_count;
     uint32_t mtrack_dispatch_active;
+    uint32_t mtrack_dispatch_readonly_candidate;
     struct kwfex_mtrack_page_desc_v1 mtrack_dispatch_pages[2];
 #endif
 };
@@ -1075,6 +1076,44 @@ static int abi10_mtrack_dispatch_pte_readonly_exec(struct abi10_call *call,
            !kwfex_mm_is_mt_pending_write_pfn(call->tracker, pfn);
 }
 
+static int abi10_mtrack_compile_span_readonly_exec(
+    struct abi10_call *call, uint64_t pc, unsigned source_length) {
+    if (!call || !call->tracker || !call->mtrack_dispatch_readonly_candidate ||
+        !mode0_mtrack_runtime_ready(call) || source_length == 0u ||
+        (uint64_t)(source_length - 1u) > UINT64_MAX - pc ||
+        call->tracker->active_as_id != call->mtrack_dispatch_asid ||
+        call->mtrack_dispatch_pc != pc)
+        return 0;
+
+    const uint64_t last = pc + (uint64_t)source_length - 1u;
+    const uint64_t first_page = pc & ~ABI10_PAGE_MASK;
+    const uint64_t last_page = last & ~ABI10_PAGE_MASK;
+    const uint32_t page_count =
+        (uint32_t)((last_page - first_page) / ABI10_PAGE_SIZE) + 1u;
+    if (page_count == 0u || page_count > 2u) return 0;
+
+    const uint64_t asid = call->mtrack_dispatch_asid;
+    for (uint32_t i = 0u; i < page_count; ++i) {
+        const uint64_t va_page = first_page +
+                                 (uint64_t)i * ABI10_PAGE_SIZE;
+        if (!abi10_mtrack_dispatch_pte_readonly_exec(call, va_page))
+            return 0;
+        const uint64_t pte = leaf_pte(call->cpu, va_page);
+        const uint64_t pfn = pte_pa(pte) >> 12;
+        struct kwfex_mtrack_page_desc_v1 current = {0};
+        const int described = kwfex_abi10_mtrack_describe(
+            call->cpu, asid, va_page, &current);
+        if (described < 0) return 0;
+        if (described == 1 &&
+            (current.asid != asid || current.va_page != va_page ||
+             current.phys_pfn != pfn || current.reserved != 0u ||
+             current.flags != 0u))
+            return 0;
+        if (described != 0 && described != 1) return 0;
+    }
+    return 1;
+}
+
 static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
                                        unsigned maximum_instruction_bytes) {
     (void)opaque;
@@ -1082,6 +1121,7 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
         ++mtrack_pc_snapshot_dispatch_entries;
     struct abi10_call *call = active_call;
     if (call) call->mtrack_dispatch_compile_batch_proven = 0u;
+    if (call) call->mtrack_dispatch_readonly_candidate = 0u;
     if (!call || !call->tracker || !mtrack_executor_enabled_verified ||
         !call->tracker->mtrack_enabled ||
         !call->tracker->mtrack_wafex_barrier_ready ||
@@ -1097,6 +1137,8 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
 
     const uint64_t asid = call->tracker->active_as_id;
     if (asid == 0ULL) return WAFEX_MTRACK_DISPATCH_RETRY;
+    call->mtrack_dispatch_pc = pc;
+    call->mtrack_dispatch_asid = asid;
     const uint64_t last = pc + (uint64_t)maximum_instruction_bytes - 1ULL;
     const uint64_t first_page = pc & ~ABI10_PAGE_MASK;
     const uint64_t last_page = last & ~ABI10_PAGE_MASK;
@@ -1150,7 +1192,7 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
         if (any_guarded || potential_writable)
             return WAFEX_MTRACK_DISPATCH_TRANSIENT;
         if (all_readonly_exec && mode0_mtrack_runtime_ready(call))
-            call->mtrack_dispatch_compile_batch_proven = 1u;
+            call->mtrack_dispatch_readonly_candidate = 1u;
         return WAFEX_MTRACK_DISPATCH_DISABLED;
     }
 
@@ -1400,9 +1442,16 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
     // for a fully guarded or read-only executable span. Keep the conservative
     // one-instruction cap when that proof was absent, the span was transient,
     // or this compiler path was entered without the matching C1 hook.
+    uint32_t mtrack_compile_span_proven =
+        call->mtrack_dispatch_compile_batch_proven;
+#ifdef WAFEX_SNAPSHOT_DISPATCH_MTRACK_V1_SIZE
+    if (mtrack_executor_enabled_verified && !mtrack_compile_span_proven)
+        mtrack_compile_span_proven =
+            (uint32_t)abi10_mtrack_compile_span_readonly_exec(call, pc, length);
+#endif
     unsigned bounded_limit = (call->force_one_instruction ||
-        (mtrack_executor_enabled_verified &&
-         !call->mtrack_dispatch_compile_batch_proven)) ? 1u : limit;
+        (mtrack_executor_enabled_verified && !mtrack_compile_span_proven))
+            ? 1u : limit;
     if (call->remaining_budget && *call->remaining_budget < bounded_limit)
         bounded_limit = (unsigned)*call->remaining_budget;
     if (!bounded_limit) return 0;
