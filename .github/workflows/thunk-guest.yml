@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: MIT
+name: Thunk guest checks
+on:
+  pull_request:
+    paths:
+      - thunk/guest/**
+      - .github/workflows/thunk-guest.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thunk-guest-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  thunk-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned C1 canonical ABI v1 headers (dbc6c9f6) read-only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/c1_abi"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.h?ref=dbc6c9f6" --jq '.content' | base64 -d > "$RUNNER_TEMP/c1_abi/kwfex_thunk_abi_v1.h"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1_impl.h?ref=dbc6c9f6" --jq '.content' | base64 -d > "$RUNNER_TEMP/c1_abi/kwfex_thunk_abi_v1_impl.h"
+      - name: Build and run thunk/guest unit + pthread stress tests (canonical static-inline ABI v1)
+        run: |
+          set -euo pipefail
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+            -DKWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS \
+            -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+            -I"$RUNNER_TEMP/c1_abi" \
+            thunk/guest/kwfex_zlib_thunk.c thunk/guest/test_thunk_guest.c \
+            -o "$RUNNER_TEMP/test_thunk_guest"
+          "$RUNNER_TEMP/test_thunk_guest"
+      - name: Compile-check production x86-64 preload shim and run concurrent LD_PRELOAD tests
+        run: |
+          set -euo pipefail
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
+            -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+            -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+            -I"$RUNNER_TEMP/c1_abi" \
+            thunk/guest/kwfex_zlib_thunk.c thunk/guest/kwfex_zlib_preload.c -ldl \
+            -o "$RUNNER_TEMP/libkwfex_zlib_thunk.so"
+          ! nm -u "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eqi 'wafex|fex|kwfex_thunk_abi_v1_'
+          ! nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq 'test_transport|kwfex_submit_v1|kwfex_thunk_abi_v1_'
+          nm -u "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' w kwfex_submit_v1$'
+          nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32$'
+          nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32_z$'
+          nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T adler32$'
+          nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T adler32_z$'
+          echo "CANONICAL_ABI_V1_INLINE_NO_EXPORTS=PASS target=glibc cc=${{ matrix.cc }} abi_ref=dbc6c9f6"
+
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+            thunk/guest/test_preload_mt.c -ldl \
+            -o "$RUNNER_TEMP/test_preload_mt"
+
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
+            thunk/guest/test_submit_v1_mock.c \
+            -o "$RUNNER_TEMP/libtest_submit_v1.so"
+
+          # Case 1: unresolved RTLD_NEXT + absent kwfex_submit_v1 (builtin MIT fallback, thunk_ok=0)
+          EXPECT_TRANSPORT=absent_disabled KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=absent_enabled KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so" "$RUNNER_TEMP/test_preload_mt"
+
+          # Case 2: real system libz.so.1 + absent kwfex_submit_v1
+          # Disabled takes immutable zero-lock/zero-stats fast path (calls_total <= K_THREADS)
+          LIBZ_PATH="$(ldconfig -p | awk '/libz\.so\.1 \(/{print $NF; exit}')"
+          test -n "$LIBZ_PATH"
+          EXPECT_TRANSPORT=fast_disabled KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=absent_enabled KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+
+          # Case 3: real system libz.so.1 + test-only weak-override libtest_submit_v1.so
+          EXPECT_TRANSPORT=fast_disabled KWFEX_THUNK_ZLIB=0 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_ok KWFEX_THUNK_ZLIB=1 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_fault KWFEX_THUNK_ZLIB=1 TEST_SUBMIT_V1_MODE=fault LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_unavailable KWFEX_THUNK_ZLIB=1 TEST_SUBMIT_V1_MODE=unavailable LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          # Fast small-call policy (9-byte vectors): 10 takes zero-lock/zero-stats fast path, 9 thunks nonempty & fast-paths len==0, invalid defaults safely to 0
+          EXPECT_TRANSPORT=fast_below_threshold KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=10 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_ok_min_bytes KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=9 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_ok KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=-5 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_ok KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=abc TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }} libz=$LIBZ_PATH weak_submit_v1=1 fast_small_path=1"
+      - name: Cross-check builtin MIT SW fallback directly against real system zlib 1.3
+        run: |
+          set -euo pipefail
+          LIBZ_PATH="$(ldconfig -p | awk '/libz\.so\.1 \(/{print $NF; exit}')"
+          test -n "$LIBZ_PATH"
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+            -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+            -I"$RUNNER_TEMP/c1_abi" \
+            thunk/guest/kwfex_zlib_thunk.c thunk/guest/test_zlib13_oracle.c -ldl \
+            -o "$RUNNER_TEMP/test_zlib13_oracle"
+          LIBZ_PATH="$LIBZ_PATH" "$RUNNER_TEMP/test_zlib13_oracle"
+      - name: Dynamic Linux link-readiness check against pinned submit.c (44ccd78) + C1 ABI (dbc6c9f6)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ext_transport"
+          gh api "repos/wasys-dev/kwfex/contents/upstream/transport/submit.c?ref=44ccd78" --jq '.content' | base64 -d > "$RUNNER_TEMP/ext_transport/submit.c"
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
+            -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
+            -I"$RUNNER_TEMP/c1_abi" \
+            "$RUNNER_TEMP/ext_transport/submit.c" \
+            -o "$RUNNER_TEMP/libkwfex_submit_v1_real.so"
+          ! nm -u "$RUNNER_TEMP/libkwfex_submit_v1_real.so" | grep -Eqi 'wafex|fex|kwfex_thunk_abi_v1_'
+          ! nm -D --defined-only "$RUNNER_TEMP/libkwfex_submit_v1_real.so" | grep -Eq 'kwfex_thunk_abi_v1_'
+          nm -D --defined-only "$RUNNER_TEMP/libkwfex_submit_v1_real.so" | grep -Eq ' T kwfex_submit_v1$'
+
+          LIBZ_PATH="$(ldconfig -p | awk '/libz\.so\.1 \(/{print $NF; exit}')"
+          test -n "$LIBZ_PATH"
+          EXPECT_TRANSPORT=fast_disabled KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libkwfex_submit_v1_real.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=stock_cpuid_unavailable KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libkwfex_submit_v1_real.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          echo "THUNK_GUEST_SUBMIT_V1_LINK_OK cc=${{ matrix.cc }} submit_ref=44ccd78 abi_ref=dbc6c9f6"
+
+  musl-preload-artifact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned submit.c (44ccd78) and C1 static-inline ABI (dbc6c9f6) read-only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/musl_ext" "$RUNNER_TEMP/musl_out"
+          gh api "repos/wasys-dev/kwfex/contents/upstream/transport/submit.c?ref=44ccd78" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/submit.c"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1.h?ref=dbc6c9f6" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/kwfex_thunk_abi_v1.h"
+          gh api "repos/wasys-dev/kwfex/contents/thunk/abi/kwfex_thunk_abi_v1_impl.h?ref=dbc6c9f6" --jq '.content' | base64 -d > "$RUNNER_TEMP/musl_ext/kwfex_thunk_abi_v1_impl.h"
+      - name: Build, verify, and smoke-test x86_64-linux-musl LD_PRELOAD .so inside alpine:3.21.3
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$RUNNER_TEMP/musl_ext:/ext:ro" \
+            -v "$RUNNER_TEMP/musl_out:/out" \
+            alpine:3.21.3 sh -eu -c '
+              apk add --no-cache gcc musl-dev binutils zlib python3 >/dev/null
+              gcc -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
+                -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+                -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+                -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
+                -I/src/thunk/guest -I/ext \
+                /src/thunk/guest/kwfex_zlib_thunk.c \
+                /src/thunk/guest/kwfex_zlib_preload.c \
+                /ext/submit.c \
+                -o /out/libkwfex_zlib_thunk_musl.so
+
+              gcc -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
+                -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+                -DKWFEX_THUNK_USE_CANONICAL_ABI_V1 \
+                -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
+                -I/src/thunk/guest -I/ext \
+                /src/thunk/guest/kwfex_zlib_thunk.c \
+                /src/thunk/guest/kwfex_zlib_preload.c \
+                /src/thunk/guest/kwfex_zlib_preload_probe.c \
+                /ext/submit.c \
+                -o /out/libkwfex_zlib_thunk_musl_probe.so
+
+              for so in /out/libkwfex_zlib_thunk_musl.so /out/libkwfex_zlib_thunk_musl_probe.so; do
+                echo "=== AUDIT $so ==="
+                readelf -h "$so" | grep -Eq "Class:.*ELF64"
+                readelf -h "$so" | grep -Eq "Type:.*DYN"
+                readelf -h "$so" | grep -Eq "Machine:.*X86-64"
+                ! readelf -d "$so" | grep -Eq "libc\.so\.6|GLIBC|libz\.so\.1"
+                ! nm -u "$so" | grep -Eqi "wafex|fex|GLIBC|kwfex_thunk_abi_v1_"
+                ! nm -D "$so" | grep -Eq "GLIBC"
+                ! nm -D --defined-only "$so" | grep -Eq "test_transport|kwfex_thunk_abi_v1_"
+                nm -D --defined-only "$so" | grep -Eq " T crc32$"
+                nm -D --defined-only "$so" | grep -Eq " T crc32_z$"
+                nm -D --defined-only "$so" | grep -Eq " T adler32$"
+                nm -D --defined-only "$so" | grep -Eq " T adler32_z$"
+                nm -D --defined-only "$so" | grep -Eq " T kwfex_submit_v1$"
+                readelf -d "$so" | grep "(NEEDED)" || true
+              done
+              ! nm -D --defined-only /out/libkwfex_zlib_thunk_musl.so | grep -Eq "kwfex_thunk_probe_dump_stats"
+              nm -D --defined-only /out/libkwfex_zlib_thunk_musl_probe.so | grep -Eq " T kwfex_thunk_probe_dump_stats$"
+              echo "CANONICAL_ABI_V1_INLINE_NO_EXPORTS=PASS target=musl abi_ref=dbc6c9f6"
+
+              PY_TEST="import zlib; assert zlib.crc32(b\"123456789\") == 0xcbf43926; assert zlib.adler32(b\"Wikipedia\") == 0x11e60398; assert zlib.crc32(b\"123456789\", 0) == 0xcbf43926; assert zlib.adler32(b\"Wikipedia\", 1) == 0x11e60398; print(\"PY_ZLIB_OK\")"
+
+              # WITHOUT :/usr/lib/libz.so.1 in LD_PRELOAD — tests RTLD_NOLOAD + immutable fast path under CPython RTLD_LOCAL
+              KWFEX_THUNK_ZLIB=0 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl.so python3 -c "$PY_TEST"
+              KWFEX_THUNK_ZLIB=1 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl.so python3 -c "$PY_TEST"
+              # Production .so ignores KWFEX_THUNK_STATS_DUMP=1 and takes zero-lock/zero-stats fast path (calls_total==1 for init call, 0 for subsequent 199 calls)
+              KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=10 KWFEX_THUNK_STATS_DUMP=1 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl.so python3 -c "import ctypes, zlib; S = type(\"S\", (ctypes.Structure,), {\"_fields_\": [(\"calls_total\", ctypes.c_uint64), (\"thunk_ok\", ctypes.c_uint64), (\"thunk_chunks\", ctypes.c_uint64), (\"bytes_thunked\", ctypes.c_uint64), (\"fallback_disabled\", ctypes.c_uint64), (\"fallback_unavailable\", ctypes.c_uint64), (\"fallback_guest_fault\", ctypes.c_uint64), (\"fallback_invalid\", ctypes.c_uint64), (\"fallback_overflow\", ctypes.c_uint64), (\"fallback_bad_response\", ctypes.c_uint64), (\"fallback_transport_error\", ctypes.c_uint64), (\"bytes_fallback\", ctypes.c_uint64), (\"last_status\", ctypes.c_int), (\"last_wire_status\", ctypes.c_uint16), (\"fallback_builtin_sw\", ctypes.c_uint64), (\"fallback_below_threshold\", ctypes.c_uint64)]}); assert all(zlib.crc32(b\"123456789\") == 0xcbf43926 and zlib.adler32(b\"Wikipedia\") == 0x11e60398 for _ in range(100)); assert zlib.adler32(b\"\", 0xffffffff) == 0x000e000e; st = S(); ctypes.CDLL(None).kwfex_thunk_guest_get_stats(ctypes.byref(st)); assert st.calls_total == 1 and st.thunk_ok == 0 and st.fallback_below_threshold == 1, f\"bad stats {st.calls_total} {st.thunk_ok} {st.fallback_below_threshold}\"; print(f\"PROD_FAST_SMALL_PATH_OK calls_total={st.calls_total} thunk_ok={st.thunk_ok} below_thr={st.fallback_below_threshold} of=201\")"
+
+              rm -f /tmp/s0 /tmp/s1
+              KWFEX_THUNK_ZLIB=0 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s0 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_TEST"
+              cat /tmp/s0
+              grep -Eq "thunk_ok=0 " /tmp/s0
+              grep -Eq "fallback_disabled=[1-9]" /tmp/s0
+
+              KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s1 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_TEST"
+              cat /tmp/s1
+              grep -Eq "thunk_ok=0 " /tmp/s1
+              grep -Eq "fallback_unavailable=[1-9]" /tmp/s1
+              grep -Eq "fallback_below_threshold=0 " /tmp/s1
+
+              rm -f /tmp/s2 /tmp/s3
+              KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=10 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s2 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_TEST"
+              cat /tmp/s2
+              grep -Eq "thunk_ok=0 " /tmp/s2
+              grep -Eq "fallback_below_threshold=4 " /tmp/s2
+              grep -Eq "fallback_unavailable=0 " /tmp/s2
+
+              KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=9 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s3 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_TEST"
+              cat /tmp/s3
+              grep -Eq "thunk_ok=0 " /tmp/s3
+              grep -Eq "fallback_below_threshold=0 " /tmp/s3
+              grep -Eq "fallback_unavailable=4 " /tmp/s3
+
+              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1) small_call_policy=1"
+            '
+      - name: Generate SHA256SUMS and metadata.json
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/musl_out"
+          sha256sum libkwfex_zlib_thunk_musl.so libkwfex_zlib_thunk_musl_probe.so > SHA256SUMS
+          PROD_SHA="$(sha256sum libkwfex_zlib_thunk_musl.so | awk '{print $1}')"
+          PROBE_SHA="$(sha256sum libkwfex_zlib_thunk_musl_probe.so | awk '{print $1}')"
+          cat > metadata.json <<EOF
+          {
+            "repo": "wasys-dev/kwfex",
+            "branch": "codex/h3-thunk-guest",
+            "commit": "${{ github.sha }}",
+            "submit_c_ref": "44ccd78",
+            "c1_abi_ref": "dbc6c9f6",
+            "c1_abi_mode": "static_inline",
+            "target": "x86_64-linux-musl",
+            "build_image": "alpine:3.21.3",
+            "production_so": {
+              "file": "libkwfex_zlib_thunk_musl.so",
+              "sha256": "$PROD_SHA",
+              "probe_hooks": false
+            },
+            "probe_so": {
+              "file": "libkwfex_zlib_thunk_musl_probe.so",
+              "sha256": "$PROBE_SHA",
+              "probe_hooks": true,
+              "env_dump": "KWFEX_THUNK_STATS_DUMP=1",
+              "env_file": "KWFEX_THUNK_STATS_FILE=<path>"
+            }
+          }
+          EOF
+          cat SHA256SUMS
+          cat metadata.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thunk-guest-musl-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/musl_out/
+          retention-days: 14
+          if-no-files-found: error
