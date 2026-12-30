@@ -66,7 +66,7 @@ jobs:
               fi
             fi
           }
-          fetch_arm w551 18214618965 18215380309 18214387706 d04f6d817f261091b9bf9516f38d9a020e06aa7a90a969cf1bbd21e21e067da4
+          fetch_arm w551 18214618965 18215380309 18214387706 d603ae2187a4808ed80c360d9041e6162abfd33e2a886133cb523fd8134e53e6
           fetch_arm w552 18217992638 18218281123 18217622385 MANIFEST
 
           # Build identical python:3.12-alpine initrd matching kwfex hybrid.yml
