@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: MIT
+name: Thunk ALSA PCM contract
+on:
+  pull_request:
+    paths:
+      - 'thunk/asound/**'
+      - '.github/workflows/thunk-asound.yml'
+  push:
+    branches: [main, codex/c1-libasound-pcm]
+    paths:
+      - 'thunk/asound/**'
+      - '.github/workflows/thunk-asound.yml'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: thunk-asound-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  contract-and-null-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare result directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/asound-results"
+      - name: Build and run in Debian Bookworm with GCC and Clang
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e SOURCE_SHA="$SOURCE_SHA" \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$RUNNER_TEMP/asound-results:/out" \
+            debian:bookworm-slim sh -c \
+            'apt-get update -qq && apt-get install -y --no-install-recommends gcc clang libc6-dev libasound2-dev libasound2-plugins coreutils && sh /src/thunk/asound/ci-run.sh'
+      - name: Upload codec and host-control report
+        uses: actions/upload-artifact@v4
+        with:
+          name: asound-pcm-contract-${{ github.sha }}
+          path: ${{ runner.temp }}/asound-results/
+          retention-days: 7
+          if-no-files-found: error
+
+  pr-gate:
+    if: always()
+    needs: [contract-and-null-control, debian-bookworm-preload, live-guest-baseline]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Require contract, preload, and live guest jobs
+        env:
+          CONTRACT_RESULT: ${{ needs.contract-and-null-control.result }}
+          PRELOAD_RESULT: ${{ needs.debian-bookworm-preload.result }}
+          GUEST_RESULT: ${{ needs.live-guest-baseline.result }}
+        run: |
+          set -euo pipefail
+          test "$CONTRACT_RESULT" = success
+          test "$PRELOAD_RESULT" = success
+          test "$GUEST_RESULT" = success
+          echo 'THUNK_ASOUND_PCM_PR_GATE=PASS'
+
+  debian-bookworm-preload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build production preload, verify native fallback, and exercise staged transport inside Bookworm
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/asound-bookworm"
+          docker run --rm \
+            -e SOURCE_SHA="$SOURCE_SHA" \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$RUNNER_TEMP/asound-bookworm:/out" \
+            debian:bookworm-slim sh -eu -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y --no-install-recommends gcc clang libc6-dev libasound2 libasound2-dev libasound2-plugins binutils coreutils cpio gzip sed util-linux >/dev/null
+              sh /src/thunk/asound/preload-ci.sh
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asound-bookworm-preload-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_meas.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_gcc.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_clang.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_meas_gcc.so
+            ${{ runner.temp }}/asound-bookworm/libkwfex_asound_thunk_glibc_meas_clang.so
+            ${{ runner.temp }}/asound-bookworm/asound-guest.cpio
+            ${{ runner.temp }}/asound-bookworm/metadata.json
+            ${{ runner.temp }}/asound-bookworm/SHA256SUMS
+            ${{ runner.temp }}/asound-bookworm/tail-drain-host-*.log
+          retention-days: 14
+          if-no-files-found: error
+
+  live-guest-baseline:
+    needs: debian-bookworm-preload
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [32, 64]
+        sound: [headless, sink]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 3aa13b15fb25da369d3ce861cd1b6f6ae491624d
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52721160423
+          name: upstream-linux-783e2aacf8c2edb39c85f729c1dfa6e6aea4b056
+          path: inputs
+      - uses: actions/download-artifact@v4
+        with:
+          name: asound-bookworm-preload-${{ github.sha }}
+          path: guest
+      - name: Verify official kernel hash and boot UP32 or UP64 guest with headless or SoundSink routing
+        env:
+          WIDTH: ${{ matrix.width }}
+          SOUND_MODE: ${{ matrix.sound }}
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          test -f "inputs/up/kernel${WIDTH}.wasm"
+          cp "inputs/up/kernel${WIDTH}.wasm" "inputs/kernel${WIDTH}.wasm"
+          if [ "$WIDTH" = 32 ]; then
+            echo 'fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24  inputs/kernel32.wasm' | sha256sum -c -
+          else
+            echo 'bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505  inputs/kernel64.wasm' | sha256sum -c -
+          fi
+          node thunk/asound/boot_asound_guest.mjs "$WIDTH" "$SOUND_MODE"
+          cat "results/live-${WIDTH}-${SOUND_MODE}.json"
+          sha256sum "results/live-${WIDTH}-${SOUND_MODE}.json" > results/SHA256SUMS
+          cat results/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: asound-live-guest-${{ matrix.width }}-${{ matrix.sound }}-${{ github.sha }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: warn
