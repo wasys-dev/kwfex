@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: MIT
+name: Thunk ALSA PCM contract
+on:
+  pull_request:
+    paths:
+      - 'thunk/asound/**'
+      - '.github/workflows/thunk-asound.yml'
+  push:
+    branches: [main, codex/c1-libasound-pcm]
+    paths:
+      - 'thunk/asound/**'
+      - '.github/workflows/thunk-asound.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thunk-asound-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  contract-and-null-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare result directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/asound-results"
+      - name: Build and run in Debian Bookworm with GCC and Clang
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e SOURCE_SHA="$SOURCE_SHA" \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$RUNNER_TEMP/asound-results:/out" \
+            debian:bookworm-slim sh -c \
+            'apt-get update -qq && apt-get install -y --no-install-recommends gcc clang libc6-dev libasound2-dev libasound2-plugins coreutils && sh /src/thunk/asound/ci-run.sh'
+      - name: Upload codec and host-control report
+        uses: actions/upload-artifact@v4
+        with:
+          name: asound-pcm-contract-${{ github.sha }}
+          path: ${{ runner.temp }}/asound-results/
+          retention-days: 7
+          if-no-files-found: error
+
+  pr-gate:
+    if: always()
+    needs: [contract-and-null-control]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Require the contract and host-control job
+        env:
+          RESULT: ${{ needs.contract-and-null-control.result }}
+        run: |
+          set -euo pipefail
+          test "$RESULT" = success
+          echo 'THUNK_ASOUND_PCM_PR_GATE=PASS'
