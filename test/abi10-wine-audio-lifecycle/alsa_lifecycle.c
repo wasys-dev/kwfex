@@ -246,11 +246,14 @@ static void counter_close(snd_pcm_t *pcm) {
 
 static int bounded_natural_drain(snd_pcm_t *pcm, unsigned *attempts_out,
                                  unsigned long long *duration_us_out,
-                                 int *restore_rc_out) {
+                                 int *restore_rc_out, int *wait_rc_out,
+                                 int *completion_state_out) {
     const unsigned long long start = monotonic_us();
     const unsigned long long deadline = start + 1000000ULL;
     unsigned attempts = 0;
     int rc = -EAGAIN;
+    int wait_rc = -9999;
+    int completion_state = -1;
     int mode_known = 0;
     int original_nonblock = counter_nonblock_mode(pcm, &mode_known);
     int restore_rc = -ENOSYS;
@@ -258,6 +261,8 @@ static int bounded_natural_drain(snd_pcm_t *pcm, unsigned *attempts_out,
         *attempts_out = 0;
         *duration_us_out = monotonic_us() - start;
         *restore_rc_out = -ENOSYS;
+        *wait_rc_out = wait_rc;
+        *completion_state_out = completion_state;
         return -ENOSYS;
     }
     int set_rc = api.nonblock(pcm, 1);
@@ -265,6 +270,8 @@ static int bounded_natural_drain(snd_pcm_t *pcm, unsigned *attempts_out,
         *attempts_out = 0;
         *duration_us_out = monotonic_us() - start;
         *restore_rc_out = set_rc;
+        *wait_rc_out = wait_rc;
+        *completion_state_out = completion_state;
         return set_rc;
     }
     do {
@@ -275,9 +282,10 @@ static int bounded_natural_drain(snd_pcm_t *pcm, unsigned *attempts_out,
         if (rc == 0 || (rc != -EAGAIN && rc != -EINTR)) break;
         if (monotonic_us() >= deadline) break;
         if (api.wait) {
-            int wait_rc = api.wait(pcm, 10);
+            wait_rc = api.wait(pcm, 10);
             if (wait_rc < 0 && wait_rc != -EAGAIN && wait_rc != -EINTR) {
-                rc = wait_rc;
+                completion_state = api.state ? (int)api.state(pcm) : -1;
+                rc = completion_state == SND_PCM_STATE_SETUP ? 0 : wait_rc;
                 break;
             }
         }
@@ -286,6 +294,8 @@ static int bounded_natural_drain(snd_pcm_t *pcm, unsigned *attempts_out,
     *attempts_out = attempts;
     *duration_us_out = monotonic_us() - start;
     *restore_rc_out = restore_rc;
+    *wait_rc_out = wait_rc;
+    *completion_state_out = completion_state;
     return rc;
 }
 
@@ -405,6 +415,8 @@ int snd_pcm_drop(snd_pcm_t *pcm) {
     unsigned long long drain_us = 0;
     int drain_rc = -9999;
     int drain_restore_rc = -9999;
+    int drain_wait_rc = -9999;
+    int drain_completion_state = -1;
     int do_drain = enabled() && strcmp(marker, "natural") == 0;
     unsigned long long accepted_frames=0;
     unsigned writei_calls=0, mmap_calls=0;
@@ -414,7 +426,8 @@ int snd_pcm_drop(snd_pcm_t *pcm) {
     if (do_drain) {
         natural_drain_events++;
         drain_rc = bounded_natural_drain(pcm, &drain_attempts, &drain_us,
-                                         &drain_restore_rc);
+                                         &drain_restore_rc, &drain_wait_rc,
+                                         &drain_completion_state);
         after_drain = snapshot(pcm);
     }
 
@@ -422,11 +435,11 @@ int snd_pcm_drop(snd_pcm_t *pcm) {
     int rc = api.drop ? api.drop(pcm) : -ENOSYS;
     int call_errno = api.drop ? errno : ENOSYS;
     struct pcm_snapshot after_drop = snapshot(pcm);
-    emit("WINEALSA_LIFECYCLE_DROP seq=%llu event_us=%llu pcm=%p marker=%s during_reset=%d signal=\"%s\" enabled=%d accepted_frames=%llu writei_calls=%u mmap_commit_calls=%u delay_before_rc=%d delay_before=%lld avail_before=%lld state_before=%d drain_attempts=%u drain_rc=%d drain_restore_rc=%d drain_us=%llu delay_after_drain_rc=%d delay_after_drain=%lld avail_after_drain=%lld state_after_drain=%d drop_rc=%d drop_errno=%d delay_after_drop_rc=%d delay_after_drop=%lld avail_after_drop=%lld state_after_drop=%d\n",
+    emit("WINEALSA_LIFECYCLE_DROP seq=%llu event_us=%llu pcm=%p marker=%s during_reset=%d signal=\"%s\" enabled=%d accepted_frames=%llu writei_calls=%u mmap_commit_calls=%u delay_before_rc=%d delay_before=%lld avail_before=%lld state_before=%d drain_attempts=%u drain_rc=%d drain_restore_rc=%d drain_wait_rc=%d drain_completion_state=%d drain_us=%llu delay_after_drain_rc=%d delay_after_drain=%lld avail_after_drain=%lld state_after_drain=%d drop_rc=%d drop_errno=%d delay_after_drop_rc=%d delay_after_drop=%lld avail_after_drop=%lld state_after_drop=%d\n",
          seq, monotonic_us(), (void *)pcm, marker, during_reset, marker_text, enabled(),
          accepted_frames, writei_calls, mmap_calls, before.delay_rc,
          before.delay, before.avail, before.state, drain_attempts, drain_rc,
-         drain_restore_rc,
+         drain_restore_rc, drain_wait_rc, drain_completion_state,
          drain_us, after_drain.delay_rc, after_drain.delay, after_drain.avail,
          after_drain.state, rc, call_errno, after_drop.delay_rc,
          after_drop.delay, after_drop.avail, after_drop.state);

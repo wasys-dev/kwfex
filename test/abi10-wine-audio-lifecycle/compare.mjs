@@ -42,6 +42,11 @@ for(const width of widths) {
     assert.equal(numericField(terminal,"drain_rc"),0);
     assert.equal(numericField(terminal,"drain_restore_rc"),0,
       "natural drain did not restore the ALSA handle's original blocking mode");
+    const drainWaitRc=numericField(terminal,"drain_wait_rc");
+    const drainCompletionState=numericField(terminal,"drain_completion_state");
+    if(drainWaitRc<0 && drainWaitRc!==-11 && drainWaitRc!==-4)
+      assert.equal(drainCompletionState,1,
+        "non-retryable wait error did not coincide with ALSA SETUP completion");
     assert.ok(numericField(terminal,"drain_us")<=1000000);
     assert.equal(numericField(terminal,"drop_rc"),0);
     rows.push({width,clipId:id,frames:expected,controlCaptured:a.capturedFrames,
@@ -59,6 +64,8 @@ for(const width of widths) {
       drainAttempts:numericField(terminal,"drain_attempts"),
       drainRc:numericField(terminal,"drain_rc"),
       drainRestoreRc:numericField(terminal,"drain_restore_rc"),
+      drainWaitRc:numericField(terminal,"drain_wait_rc"),
+      drainCompletionState:numericField(terminal,"drain_completion_state"),
       drainUs:numericField(terminal,"drain_us"),
       delayAfterDrain:numericField(terminal,"delay_after_drain"),
       availAfterDrain:numericField(terminal,"avail_after_drain"),
