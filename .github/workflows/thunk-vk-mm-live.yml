@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 name: Thunk Vulkan live UP MM resolver
 on:
-  pull_request:
+  push:
+    branches:
+      - codex/c2-vk-mm-live
     paths:
       - 'thunk/guest-memory/live/**'
       - '.github/workflows/thunk-vk-mm-live.yml'
