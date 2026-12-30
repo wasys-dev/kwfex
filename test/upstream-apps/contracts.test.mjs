@@ -21,9 +21,10 @@ test('workflow pins the verified external artifacts and Z3 app staging inputs', 
     '440cc3f00e57f0bb2fae3d1076802490dfa5684e',
     'f95aa203c72b21c4af332d4f66c79f3ec852d3ca',
     '3aa13b15fb25da369d3ce861cd1b6f6ae491624d',
-    '--add-dev-console', '--require-oci',
+    '--add-dev-console', '--require-libz', 'type=local,dest=$base/rootfs',
   ]) assert.ok(workflow.includes(value), `workflow is missing pin or requirement ${value}`);
   assert.doesNotMatch(workflow, /stock-comparison|stock upstream/);
+  assert.doesNotMatch(workflow, /--require-oci/);
   assert.doesNotMatch(workflow, /artifact name:.*:/i);
 });
 
