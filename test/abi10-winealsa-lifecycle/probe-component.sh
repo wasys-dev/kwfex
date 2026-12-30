@@ -94,6 +94,16 @@ fi
 printf 'source_version=' >> "$out/summary.txt"
 dpkg-parsechangelog -l "$source_dir/debian/changelog" -S Version >> "$out/summary.txt"
 
+# Debian omits generated protocol headers from the source archive. Generate
+# the standard Wine protocol headers required by config.status; this does not
+# build any Wine component.
+if ! (cd "$source_dir" && tools/make_requests) > "$out/source-prerequisites.log" 2>&1; then
+    printf 'BLOCKER: Wine source protocol headers could not be generated\n' >> "$out/summary.txt"
+    tail -n 100 "$out/source-prerequisites.log" >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
+
 if ! (cd "$source_dir" && ./configure --enable-win64 --without-x --without-freetype) > "$out/configure.log" 2>&1; then
     printf 'BLOCKER: Wine %s configuration failed before the isolated component target\n' "$WINE_VERSION" >> "$out/summary.txt"
     tail -n 100 "$out/configure.log" >> "$out/summary.txt"
