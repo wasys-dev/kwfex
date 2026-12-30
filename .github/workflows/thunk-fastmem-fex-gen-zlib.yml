@@ -1,0 +1,192 @@
+name: FastMem FEX thunkgen zlib checks (H3)
+
+on:
+  pull_request:
+    paths:
+      - "thunk/fastmem-fex/fex-gen-zlib/**"
+      - ".github/workflows/thunk-fastmem-fex-gen-zlib.yml"
+  push:
+    branches:
+      - "codex/h3-fex-thunkgen-zlib"
+    paths:
+      - "thunk/fastmem-fex/fex-gen-zlib/**"
+      - ".github/workflows/thunk-fastmem-fex-gen-zlib.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fex-thunkgen-zlib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (LLVM/Clang LibTooling, OpenSSL, fmt, zlib)
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ gcc clang-18 llvm-18-dev libclang-18-dev libclang-cpp18-dev \
+            libssl-dev libfmt-dev zlib1g-dev python3
+          clang-18 --version | head -n 1
+          g++ --version | head -n 1
+
+      - name: Fetch pinned FEX-Emu/FEX @ 77f89219 (MIT LICENSE verified) and build REAL thunkgen
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          FEX_SHA="77f89219b6ee5ad2b8416ed096a0b2165eea3f5a"
+          FEX_DIR="$RUNNER_TEMP/fex-src"
+          mkdir -p "$FEX_DIR"
+          git -C "$FEX_DIR" init -q
+          git -C "$FEX_DIR" remote add origin https://github.com/FEX-Emu/FEX.git
+          git -C "$FEX_DIR" fetch --depth 1 origin "$FEX_SHA"
+          git -C "$FEX_DIR" checkout --detach FETCH_HEAD
+          ACTUAL_SHA="$(git -C "$FEX_DIR" rev-parse HEAD)"
+          test "$ACTUAL_SHA" = "$FEX_SHA"
+          head -n 3 "$FEX_DIR/LICENSE" | grep -q "MIT License"
+          echo "FEX_PIN_OK=$ACTUAL_SHA LICENSE=MIT"
+
+          # Minimal standalone CMake wrapper building upstream ThunkLibs/Generator unmodified
+          mkdir -p "$RUNNER_TEMP/thunkgen-build-src" "$RUNNER_TEMP/thunkgen-build"
+          cat > "$RUNNER_TEMP/thunkgen-build-src/CMakeLists.txt" <<EOF
+          cmake_minimum_required(VERSION 3.16)
+          project(fex_thunkgen_standalone LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          find_package(fmt REQUIRED)
+          add_subdirectory("$FEX_DIR/ThunkLibs/Generator" "${RUNNER_TEMP}/thunkgen-build/gen")
+          EOF
+          cmake -G Ninja -S "$RUNNER_TEMP/thunkgen-build-src" -B "$RUNNER_TEMP/thunkgen-build" \
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm \
+            -DClang_DIR=/usr/lib/cmake/clang-18 \
+            -DCLANG_EXEC_PATH=/usr/bin/clang-18
+          cmake --build "$RUNNER_TEMP/thunkgen-build" --target thunkgen
+          test -x "$RUNNER_TEMP/thunkgen-build/gen/thunkgen"
+          echo "THUNKGEN_BUILT_OK=1"
+
+      - name: Run REAL FEX thunkgen for zlib::uncompress (-guest and -host), compile, test (GCC + Clang + ASan/UBSan)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          FEX_DIR="$RUNNER_TEMP/fex-src"
+          THUNKGEN="$RUNNER_TEMP/thunkgen-build/gen/thunkgen"
+          SRC_DIR="thunk/fastmem-fex/fex-gen-zlib"
+          OUT="$RUNNER_TEMP/fex_gen_zlib_out"
+          GEN="$OUT/generated"
+          mkdir -p "$GEN" "$OUT/adapter"
+
+          # 1. Invoke REAL FEX thunkgen to generate guest packer & host unpacker
+          "$THUNKGEN" "$SRC_DIR/libz_kwfex_interface.cpp" libz_kwfex -guest "$GEN/thunkgen_guest_libz_kwfex.inl" / -- \
+            -I"$FEX_DIR/ThunkLibs/include" -I"$SRC_DIR" -std=c++20
+          "$THUNKGEN" "$SRC_DIR/libz_kwfex_interface.cpp" libz_kwfex -host "$GEN/thunkgen_host_libz_kwfex.inl" / -- \
+            -I"$FEX_DIR/ThunkLibs/include" -I"$SRC_DIR" -std=c++20
+
+          echo "=== GENERATED GUEST (.inl) ==="
+          cat "$GEN/thunkgen_guest_libz_kwfex.inl"
+          echo "=== GENERATED HOST (.inl) ==="
+          cat "$GEN/thunkgen_host_libz_kwfex.inl"
+
+          # 2. Build & test with GCC
+          echo "=== GCC BUILD & TEST ==="
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
+            -I"$FEX_DIR/ThunkLibs/include" -I"$SRC_DIR" -I"$GEN" \
+            "$SRC_DIR/kwfex_zlib_fex_guest.cpp" -o "$RUNNER_TEMP/libz_kwfex_guest_gcc.so"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
+            -I"$SRC_DIR" -I"$GEN" \
+            "$SRC_DIR/kwfex_zlib_fex_host.cpp" -lz -ldl -o "$RUNNER_TEMP/libz_kwfex_host_gcc.so"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
+            -I"$SRC_DIR" "$SRC_DIR/test_fex_thunkgen_zlib.cpp" -lz -ldl \
+            -o "$RUNNER_TEMP/test_gcc"
+          "$RUNNER_TEMP/test_gcc" "$RUNNER_TEMP/libz_kwfex_guest_gcc.so" "$RUNNER_TEMP/libz_kwfex_host_gcc.so" \
+            | tee -a "$OUT/test-results.log"
+
+          # 3. Build & test with Clang
+          echo "=== CLANG BUILD & TEST ==="
+          clang++-18 -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
+            -I"$FEX_DIR/ThunkLibs/include" -I"$SRC_DIR" -I"$GEN" \
+            "$SRC_DIR/kwfex_zlib_fex_guest.cpp" -o "$RUNNER_TEMP/libz_kwfex_guest_clang.so"
+          clang++-18 -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
+            -I"$SRC_DIR" -I"$GEN" \
+            "$SRC_DIR/kwfex_zlib_fex_host.cpp" -lz -ldl -o "$RUNNER_TEMP/libz_kwfex_host_clang.so"
+          clang++-18 -std=c++20 -O2 -Wall -Wextra -Werror \
+            -I"$SRC_DIR" "$SRC_DIR/test_fex_thunkgen_zlib.cpp" -lz -ldl \
+            -o "$RUNNER_TEMP/test_clang"
+          "$RUNNER_TEMP/test_clang" "$RUNNER_TEMP/libz_kwfex_guest_clang.so" "$RUNNER_TEMP/libz_kwfex_host_clang.so" \
+            | tee -a "$OUT/test-results.log"
+
+          # 4. Build & test with Clang ASan + UBSan (sanitized harness + guest/host .so)
+          echo "=== CLANG ASAN + UBSAN ==="
+          clang++-18 -std=c++20 -O1 -g -Wall -Wextra -Werror -fPIC -shared -fsanitize=address,undefined \
+            -I"$FEX_DIR/ThunkLibs/include" -I"$SRC_DIR" -I"$GEN" \
+            "$SRC_DIR/kwfex_zlib_fex_guest.cpp" -o "$RUNNER_TEMP/libz_kwfex_guest_san.so"
+          clang++-18 -std=c++20 -O1 -g -Wall -Wextra -Werror -fPIC -shared -fsanitize=address,undefined \
+            -I"$SRC_DIR" -I"$GEN" \
+            "$SRC_DIR/kwfex_zlib_fex_host.cpp" -lz -ldl -o "$RUNNER_TEMP/libz_kwfex_host_san.so"
+          clang++-18 -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I"$SRC_DIR" "$SRC_DIR/test_fex_thunkgen_zlib.cpp" -lz -ldl \
+            -o "$RUNNER_TEMP/test_san"
+          ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            "$RUNNER_TEMP/test_san" "$RUNNER_TEMP/libz_kwfex_guest_san.so" "$RUNNER_TEMP/libz_kwfex_host_san.so" \
+            | tee -a "$OUT/test-results.log"
+
+          # 5. Copy adapter sources & emit explicit generated-vs-handwritten provenance manifest
+          cp "$SRC_DIR"/*.h "$SRC_DIR"/*.cpp "$OUT/adapter/"
+          cp "$FEX_DIR/LICENSE" "$OUT/FEX-LICENSE.MIT"
+          python3 - "$FEX_DIR" "$GEN" "$OUT/adapter" "$OUT/provenance.json" "${{ github.sha }}" <<'PY'
+          import hashlib, json, os, sys
+          fex_dir, gen_dir, ad_dir, out_path, gh_sha = sys.argv[1:6]
+          def stat_file(p):
+              with open(p, "rb") as f:
+                  data = f.read()
+              return {
+                  "bytes": len(data),
+                  "lines": data.count(b"\n"),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+          gen_files = {name: stat_file(os.path.join(gen_dir, name)) for name in sorted(os.listdir(gen_dir))}
+          ad_files = {name: stat_file(os.path.join(ad_dir, name)) for name in sorted(os.listdir(ad_dir))}
+          gen_src_files = {
+              name: stat_file(os.path.join(fex_dir, "ThunkLibs/Generator", name))
+              for name in ["CMakeLists.txt", "analysis.cpp", "analysis.h", "data_layout.cpp", "data_layout.h", "diagnostics.h", "gen.cpp", "interface.h", "main.cpp"]
+          }
+          prov = {
+              "schema": "kwfex.fex-thunkgen-zlib.v1",
+              "github_sha": gh_sha,
+              "fex_repo": "https://github.com/FEX-Emu/FEX",
+              "fex_commit": "77f89219b6ee5ad2b8416ed096a0b2165eea3f5a",
+              "fex_license": stat_file(os.path.join(fex_dir, "LICENSE")),
+              "target_call": "int uncompress(uint8_t* dest, uint64_t* destLen, const uint8_t* source, uint64_t sourceLen)",
+              "envelope_op_id": 3,
+              "envelope_ref": "kwfex#96 @ 68c381da",
+              "synthetic_unit_tests_only": True,
+              "generator_sources": gen_src_files,
+              "generated_by_thunkgen": gen_files,
+              "generated_total_lines": sum(v["lines"] for v in gen_files.values()),
+              "handwritten_adapter_glue": ad_files,
+              "handwritten_adapter_total_lines": sum(v["lines"] for v in ad_files.values()),
+          }
+          with open(out_path, "w") as f:
+              json.dump(prov, f, indent=2)
+          print(json.dumps({
+              "generated_total_lines": prov["generated_total_lines"],
+              "handwritten_adapter_total_lines": prov["handwritten_adapter_total_lines"],
+              "generated_files": list(gen_files.keys()),
+              "handwritten_files": list(ad_files.keys()),
+          }, indent=2))
+          PY
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload reusable fex-thunkgen-zlib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: thunk-fastmem-fex-gen-zlib-${{ github.sha }}
+          path: ${{ runner.temp }}/fex_gen_zlib_out/
+          retention-days: 14
+          if-no-files-found: error
