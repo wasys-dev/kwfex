@@ -72,8 +72,9 @@ build_pair() {
   guest=$1
   production=$2
   probe=$3
+  production_extra=$4
   common="-std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared"
-  gcc $common -I"$guest" -I"$TMP/abi" \
+  gcc $common $production_extra -I"$guest" -I"$TMP/abi" \
     -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS=1 \
     -DKWFEX_THUNK_USE_CANONICAL_ABI_V1=1 \
     -DKWFEX_THUNK_ABI_V1_STATIC_INLINE=1 \
@@ -97,9 +98,10 @@ build_pair() {
 }
 
 build_pair "$TMP/guest-baseline" \
-  libkwfex_zlib_thunk_glibc.so libkwfex_zlib_thunk_glibc_probe.so
+  libkwfex_zlib_thunk_glibc.so libkwfex_zlib_thunk_glibc_probe.so ""
 build_pair "$TMP/guest-fast" \
-  libkwfex_zlib_thunk_glibc_fast.so libkwfex_zlib_thunk_glibc_fast_probe.so
+  libkwfex_zlib_thunk_glibc_fast.so libkwfex_zlib_thunk_glibc_fast_probe.so \
+  -Wl,--defsym=kwfex_thunk_probe_dump_stats=0
 
 audit_elf() {
   so=$1
