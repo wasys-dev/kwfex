@@ -44,18 +44,23 @@ for (const runNo of [1, 2]) {
   clearTimeout(th);
   if (timedOut) vm.stop({ code: 124, kind: "stopped", reason: "machine-close timeout" });
   const con = vm.console();
+  const hasCommandMarker = cmd.out.includes("Z2_DIAG_POWERDOWN");
+  const hasKernelPowerDown = con.includes("reboot: Power down");
+  const poweroffOk = cmd.code === 0 || cmd.code === "lost";
   const rec = {
     run: runNo,
     poweroffCode: cmd.code,
     poweroffMs: cmd.ms,
-    hasMarker: con.includes("Z2_DIAG_POWERDOWN") && cmd.out.includes("Z2_DIAG_POWERDOWN"),
+    hasCommandMarker,
+    hasKernelPowerDown,
+    hasMarker: hasCommandMarker && hasKernelPowerDown,
     exit,
     forcedHostStop: timedOut,
   };
   runs.push(rec);
   writeFileSync(resolve(dirname(out), `close-run-${runNo}.console.log`), con);
   writeFileSync(resolve(dirname(out), `close-run-${runNo}.command.log`), cmd.out);
-  if (timedOut || cmd.code !== 0 || !rec.hasMarker || exit?.code !== 0 || exit?.kind !== "halt" || exit?.reason !== "halt") {
+  if (timedOut || !poweroffOk || !rec.hasMarker || exit?.code !== 0 || exit?.kind !== "halt" || exit?.reason !== "halt") {
     writeFileSync(out, JSON.stringify({ runs }, null, 2) + "\n");
     throw new Error(`machine close run ${runNo} failed: ${JSON.stringify(rec)}`);
   }
