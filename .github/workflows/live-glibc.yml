@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: MIT
+name: Debian bookworm glibc Python zlib on paired Linux CPUs (Z3)
+on:
+  pull_request:
+    paths:
+      - .github/workflows/live-glibc.yml
+      - test/live-glibc/**
+  workflow_dispatch:
+    inputs:
+      preload_run:
+        description: Successful C1 glibc preload GitHub Actions run ID in wasys-dev/kwfex
+        required: true
+        type: string
+      preload_artifact:
+        description: Exact artifact name containing the glibc preload probe SO
+        required: true
+        type: string
+      preload_so:
+        description: Preload SO filename inside the artifact
+        required: true
+        type: string
+      preload_sha256:
+        description: Expected SHA-256 hex digest of preload_so
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+env:
+  KERNEL_RUN: '52728233094'
+  KERNEL_HEAD: '44ccd78ece232cbb20631effffd7af4beb10def2'
+  KERNEL_ARTIFACT: 'upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a'
+  UNKERNEL_REV: '3aa13b15fb25da369d3ce861cd1b6f6ae491624d'
+  DISTRO_REV: '3429a065c5335a727355302cbbd456671695b920'
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Syntax-check harness and run report oracle unit tests
+        run: |
+          set -euo pipefail
+          sh -n test/live-glibc/init
+          bash -n test/live-glibc/stage.sh
+          bash -n test/live-glibc/run.sh
+          python3 -m py_compile test/live-glibc/measure.py
+          node --check test/live-glibc/boot.mjs
+          node --check test/live-glibc/report.mjs
+          node --test test/live-glibc/test-report.mjs
+
+  image:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PRELOAD_SO: ${{ inputs.preload_so }}
+      PRELOAD_SHA256: ${{ inputs.preload_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: ${{ env.DISTRO_REV }}
+          path: vendor/wasys
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.preload_run }}
+          name: ${{ inputs.preload_artifact }}
+          path: preload
+      - run: bash test/live-glibc/stage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glibc-python-input-${{ github.sha }}
+          path: |
+            results/glibc-python.cpio
+            results/profile.json
+            results/*.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  glibc-python:
+    needs: image
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [32, 64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    env:
+      KW_PRELOAD_PATH: /opt/kwprobe/${{ inputs.preload_so }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify paired kernel run matches expected SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$KERNEL_RUN" |
+            jq -e --arg head "$KERNEL_HEAD" '.conclusion=="success" and .head_sha==$head and .path==".github/workflows/upstream.yml"'
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: ${{ env.UNKERNEL_REV }}
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.KERNEL_RUN }}
+          name: ${{ env.KERNEL_ARTIFACT }}
+          path: inputs
+      - uses: actions/download-artifact@v4
+        with:
+          name: glibc-python-input-${{ github.sha }}
+          path: results
+      - run: |
+          grep -Fx "$(sha256sum results/glibc-python.cpio)" results/pins.txt
+          bash test/live-glibc/run.sh ${{ matrix.width }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glibc-python-boots-${{ matrix.width }}-${{ github.sha }}
+          path: |
+            results/*.log
+            results/*.json
+            results/*.md
+            results/*.txt
+          if-no-files-found: warn
+          retention-days: 7
