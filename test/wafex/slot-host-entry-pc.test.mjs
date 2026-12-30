@@ -620,14 +620,18 @@ test('aligned frames require opt-in and reuse only the same template and page of
     reuseInstances:true,plainExactModules:true,plainStateless:true});
   assert.equal(install(alignedTag(raw,a),0),0);
   assert.equal(install(alignedTag(raw,b),1),0);
-  assert.equal(table.get(0),table.get(1));
+  assert.equal(seen.length,1);
+  assert.ok(table.get(0)===table.get(1));
   assert.equal(table.get(0)(),5n);
   free(0); free(1);
   assert.equal(install(alignedTag(raw,shifted),0),0);
-  assert.notEqual(seen[1],seen[0]);
+  assert.equal(seen.length,2);
+  assert.ok(seen[1]!==seen[0]);
+  const shiftedFn=table.get(0);
   free(0);
   assert.equal(install(alignedTag(raw,shiftedAgain),0),0);
-  assert.equal(seen[2],seen[1]);
+  assert.equal(seen.length,2); // No third instantiation on a live frame hit.
+  assert.ok(table.get(0)===shiftedFn);
   free(0);
   assert.equal(install(alignedTag(moduleBytes({bound:false,delta:6}),a),0),0);
   assert.equal(table.get(0)(),6n);
