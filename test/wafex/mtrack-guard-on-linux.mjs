@@ -161,7 +161,9 @@ async function runArm(guardOn) {
     vm.exited.then(r => { exit = {code:r?.code}; wake(); },
       () => { exit = {code:null}; wake(); });
     const ex = instance.exports;
-    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 44);
+    const diag = () => readCounters(memory, ex.kwfex_abi10_mtrack_diag_v1, 46);
+    const adapterDiag = () =>
+      readCounters(memory, ex.kwfex_abi10_adapter_diagnostics, 12);
     const cacheMtrackEnabled = ex.kwfex_abi10_mtrack_cache_enabled_v1;
     assert.equal(typeof cacheMtrackEnabled, 'function',
       'missing MTrack v1 cache activation diagnostic');
@@ -195,6 +197,8 @@ async function runArm(guardOn) {
         last_compile_bounded_limit:values[39],
         last_compile_result_u32:values[40], last_compile_decoded:values[41],
         last_compile_span_proven:values[42], compile_calls:values[43],
+        readonly_dispatch_proofs:values[44],
+        transient_dispatch_returns:values[45],
       };
     };
     const sampleBoot = () => {
@@ -223,6 +227,9 @@ async function runArm(guardOn) {
           last_compile_bounded_limit:d[39],
           last_compile_result_u32:d[40], last_compile_decoded:d[41],
           last_compile_span_proven:d[42], compile_calls:d[43],
+          readonly_dispatch_proofs:d[44], transient_dispatch_returns:d[45],
+          adapter_mtrack_v1_enabled:adapterDiag()[10],
+          adapter_mtrack_stage2_enabled:adapterDiag()[11],
         });
       } catch (error) {
         bootSamples.push({elapsed_ms:+(performance.now() - start).toFixed(3),
@@ -255,6 +262,11 @@ async function runArm(guardOn) {
     }
     assert.equal(Number(cacheMtrackEnabled()), guardOn ? 1 : 0,
       `${tag} C1 MTrack v1 cache adapter state did not match the arm`);
+    const adapterState = adapterDiag();
+    assert.equal(adapterState[10], guardOn ? 1 : 0,
+      `${tag} C1 adapter MTrack v1 state did not match the arm`);
+    assert.equal(adapterState[11], guardOn ? 1 : 0,
+      `${tag} C1 adapter Stage-2 state did not match the arm`);
     const ready = diag();
     assert.equal(ready[0], 6, 'MTrack diagnostics schema mismatch');
     assert.equal(ready[1], guardOn ? 1 : 0,
@@ -279,6 +291,8 @@ async function runArm(guardOn) {
       `install_callbacks=${hot[13]} install_deliveries=${hot[14]}`);
     if (guardOn) assert(hot[3] > 0 && hot[17] > 0,
       'guard-on hot RWX page was not promoted before the first self-modifying write');
+    if (guardOn) assert(hot[44] > 0,
+      'guard-on read-only RX spans never passed the generation-checked batch path');
     else {
       assert.equal(hot[3], 0, 'default-off hot loop promoted a code page');
       assert.equal(hot[17], 0, 'default-off hot loop retained a guarded page');
@@ -355,6 +369,8 @@ async function runArm(guardOn) {
       adapter_direct_chaining:dispatchConfig[1],
       stage2_dispatch_enabled:dispatchConfig[2],
       mtrack_cache_v1_enabled:Number(cacheMtrackEnabled()),
+      adapter_mtrack_v1_enabled:adapterState[10],
+      adapter_mtrack_stage2_enabled:adapterState[11],
       mtrack_guard_enabled:after[1], mtrack_pages_promoted:after[3],
       mtrack_write_begin_calls:after[4], mtrack_write_commit_calls:after[5],
       mtrack_write_rejects:after[6], mtrack_write_retries:after[7],
@@ -383,12 +399,16 @@ async function runArm(guardOn) {
       hot_loop:{mtrack_pages_promoted:hot[3], dispatch_entries:hot[16],
         compile_dispatch_entries:hot[10],
         compile_requests:hot[11], compile_outputs:hot[12],
-        install_callbacks:hot[13], install_deliveries:hot[14]},
+        install_callbacks:hot[13], install_deliveries:hot[14],
+        readonly_dispatch_proofs:hot[44],
+        transient_dispatch_returns:hot[45]},
       per_pc:{dispatch_entries:after[16], compile_dispatch_entries:after[10],
         compile_requests:after[11],
         compile_outputs:after[12], install_callbacks:after[13],
         install_deliveries:after[14]},
       readiness_capability_mask:after[15], guest_output:guestOutput, boot_ms:bootMs,
+      readonly_dispatch_proofs:after[44],
+      transient_dispatch_returns:after[45],
     };
     console.log(JSON.stringify({stage:'mtrack_guard_arm_workload_pass', ...row}));
 
@@ -407,6 +427,8 @@ async function runArm(guardOn) {
         dispatcher_entries:b[25], cache_misses:b[13], total_compiles:b[14],
         cache_installs:b[17], slot_active:b[6], slot_installed:b[7],
         slot_released:b[8], jit_busy:b[9], flush_all_pending:b[10],
+        readonly_dispatch_proofs:d[44],
+        transient_dispatch_returns:d[45],
       };
     };
     shutdownStartedAt = performance.now();
@@ -433,11 +455,9 @@ async function runArm(guardOn) {
     }, 5000);
     let shutdownExit;
     try {
-      // BusyBox -f still syncs; this disposable guest uses -n to skip that
-      // sync path while retaining the real kernel poweroff and exit checks.
       vm.write("printf 'KWFEX_POWEROFF_REQUESTED\\n'\n");
       await waitFor(() => /\nKWFEX_POWEROFF_REQUESTED\n/.test(serial), 10000);
-      vm.write("exec poweroff -fn\n");
+      vm.write("exec poweroff -f\n");
       shutdownExit = await waitFor(() => exit, 45000);
     } finally {
       clearInterval(shutdownSampler);
@@ -472,6 +492,9 @@ async function runArm(guardOn) {
       message:String(error?.message ?? error), exitCode:exit?.code ?? null,
       kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
       mtrackDiag,
+      adapterDiagnostics:(() => {
+        try { return adapterDiag(); } catch { return null; }
+      })(),
       slotStats:vm?.slotStats ?? null,
       executorCompilerClosed:vm?.compilerClosedClean ?? false,
       codegenCompilerClosed:guardCompilerClosed,

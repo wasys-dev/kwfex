@@ -148,6 +148,7 @@ struct abi10_call {
 #ifdef WAFEX_SNAPSHOT_DISPATCH_MTRACK_V1_SIZE
     uint64_t mtrack_dispatch_pc;
     uint64_t mtrack_dispatch_asid;
+    uint64_t mtrack_dispatch_code_gen;
     uint32_t mtrack_dispatch_page_count;
     uint32_t mtrack_dispatch_active;
     uint32_t mtrack_dispatch_readonly_candidate;
@@ -165,7 +166,7 @@ static unsigned char module_bytes[ABI10_MODULE_CAPACITY];
 static uint64_t backend_stats[32];
 static uint64_t pfn_rebind_hits;
 static uint64_t dispatch_config_stats[3];
-static uint64_t adapter_diagnostics[10];
+static uint64_t adapter_diagnostics[12];
 // Opt-in MTrack proof counters. The watched-PC fields distinguish actual
 // SnapshotDispatch per-PC entries from compile-callback entries, C1 compiler
 // imports, and cache-install callbacks/deliveries; all remain zero until selected.
@@ -189,6 +190,8 @@ static uint64_t mtrack_dispatch_begin_calls;
 static uint64_t mtrack_last_dispatch_pc;
 static uint64_t mtrack_last_dispatch_result;
 static uint64_t mtrack_last_dispatch_readonly_candidate;
+static uint64_t mtrack_readonly_dispatch_proofs;
+static uint64_t mtrack_transient_dispatch_returns;
 static uint64_t mtrack_last_compile_pc;
 static uint64_t mtrack_last_compile_source_length;
 static uint64_t mtrack_last_compile_requested_limit;
@@ -197,7 +200,7 @@ static uint64_t mtrack_last_compile_result;
 static uint64_t mtrack_last_compile_decoded;
 static uint64_t mtrack_last_compile_span_proven;
 static uint64_t mtrack_compile_calls;
-static uint64_t mtrack_diag_stats[44];
+static uint64_t mtrack_diag_stats[46];
 static uint64_t phase_stats[9];
 static uint64_t exit_reason_stats[10];
 static uint64_t flush_diag_stats[32];
@@ -245,6 +248,7 @@ uintptr_t kwfex_abi10_signal14_stats(void) {
 static uint32_t initialized;
 static uint32_t mtrack_executor_enabled_verified;
 static uint32_t mtrack_opt_in_requested;
+static uint32_t mtrack_stage2_requested;
 static uint32_t mtrack_cache_v1_enabled;
 static uint32_t backend_init_failure_stage;
 static uint32_t mode0_enabled;
@@ -271,9 +275,17 @@ static int mode0_set_mtrack_cache_v1(uint32_t enabled) {
                 &wafex_adapter, 1u, mode0_describe_block_v1, 0,
                 mode0_mark_code_pages_and_check_gen_v1, 0))
             return 0;
+        if (!WafexExternalCodeCacheAdapterSetMTrackStage2(
+                &wafex_adapter, mtrack_stage2_requested ? 1u : 0u)) {
+            (void)WafexExternalCodeCacheAdapterSetMTrackV1(
+                &wafex_adapter, 0u, 0, 0, 0, 0);
+            return 0;
+        }
         mtrack_cache_v1_enabled = 1u;
         return 1;
     }
+    if (!WafexExternalCodeCacheAdapterSetMTrackStage2(&wafex_adapter, 0u))
+        return 0;
     if (!WafexExternalCodeCacheAdapterSetMTrackV1(
             &wafex_adapter, 0u, 0, 0, 0, 0))
         return 0;
@@ -663,6 +675,8 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
     mtrack_diag_stats[41] = mtrack_last_compile_decoded;
     mtrack_diag_stats[42] = mtrack_last_compile_span_proven;
     mtrack_diag_stats[43] = mtrack_compile_calls;
+    mtrack_diag_stats[44] = mtrack_readonly_dispatch_proofs;
+    mtrack_diag_stats[45] = mtrack_transient_dispatch_returns;
     return (uintptr_t)mtrack_diag_stats;
 }
 
@@ -674,6 +688,7 @@ static void initialize_backend(void) {
         (requested_mode & KWFEX_MULTIBLOCK_MTRACK_OPT_IN_V1) != 0u;
     const uint32_t compiler_stage2_enabled =
         (requested_mode & KWFEX_MULTIBLOCK_MTRACK_STAGE2_OPT_IN_V1) != 0u;
+    mtrack_stage2_requested = compiler_stage2_enabled;
     requested_mode &= ~(KWFEX_MULTIBLOCK_MTRACK_OPT_IN_V1 |
                         KWFEX_MULTIBLOCK_MTRACK_STAGE2_OPT_IN_V1);
     if (compiler_stage2_enabled && !compiler_codegen_enabled)
@@ -842,6 +857,8 @@ uintptr_t kwfex_abi10_adapter_diagnostics(void) {
     adapter_diagnostics[7] = wafex_cache.stats.compile_errors;
     adapter_diagnostics[8] = wafex_cache.stats.install_retries;
     adapter_diagnostics[9] = wafex_cache.stats.install_rollbacks;
+    adapter_diagnostics[10] = wafex_adapter.mtrack_enabled;
+    adapter_diagnostics[11] = wafex_adapter.mtrack_stage2_enabled;
     return (uintptr_t)adapter_diagnostics;
 }
 
@@ -1166,6 +1183,8 @@ static int mode0_mtrack_dispatch_finish(uint64_t pc, int result) {
     mtrack_last_dispatch_result = (uint32_t)result;
     mtrack_last_dispatch_readonly_candidate =
         active_call ? active_call->mtrack_dispatch_readonly_candidate : 0u;
+    if (result == WAFEX_MTRACK_DISPATCH_TRANSIENT)
+        ++mtrack_transient_dispatch_returns;
     return result;
 }
 
@@ -1189,6 +1208,7 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
     call->mtrack_dispatch_page_count = 0u;
     call->mtrack_dispatch_pc = 0ULL;
     call->mtrack_dispatch_asid = 0ULL;
+    call->mtrack_dispatch_code_gen = 0ULL;
     if (maximum_instruction_bytes == 0u ||
         pc > UINT64_MAX - ((uint64_t)maximum_instruction_bytes - 1ULL))
         return mode0_mtrack_dispatch_finish(pc, WAFEX_MTRACK_DISPATCH_ERROR);
@@ -1196,8 +1216,12 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
     const uint64_t asid = call->tracker->active_as_id;
     if (asid == 0ULL)
         return mode0_mtrack_dispatch_finish(pc, WAFEX_MTRACK_DISPATCH_RETRY);
+    const struct kwfex_memory_epoch epoch = kwfex_mm_epoch(call->tracker);
+    if (epoch.as_id != asid || epoch.code_gen == UINT64_MAX)
+        return mode0_mtrack_dispatch_finish(pc, WAFEX_MTRACK_DISPATCH_RETRY);
     call->mtrack_dispatch_pc = pc;
     call->mtrack_dispatch_asid = asid;
+    call->mtrack_dispatch_code_gen = epoch.code_gen;
     const uint64_t last = pc + (uint64_t)maximum_instruction_bytes - 1ULL;
     const uint64_t first_page = pc & ~ABI10_PAGE_MASK;
     const uint64_t last_page = last & ~ABI10_PAGE_MASK;
@@ -1220,8 +1244,21 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
                 pc, WAFEX_MTRACK_DISPATCH_RETRY);
         if (described == 0) {
             all_guarded = 0u;
-            if (!abi10_mtrack_dispatch_pte_readonly_exec(call, va_page))
+            if (!abi10_mtrack_dispatch_pte_readonly_exec(call, va_page)) {
                 all_readonly_exec = 0u;
+            } else {
+                const uint64_t pte = leaf_pte(call->cpu, va_page);
+                const uint64_t pfn = pte_pa(pte) >> 12;
+                pages[i] = (struct kwfex_mtrack_page_desc_v1){
+                    .asid = asid,
+                    .va_page = va_page,
+                    .phys_pfn = pfn,
+                    .mapping_gen = epoch.code_gen + 1ULL,
+                    .content_gen = epoch.code_gen + 1ULL,
+                    .flags = 0u,
+                    .reserved = 0u,
+                };
+            }
             continue;
         }
         if (pages[i].asid != asid || pages[i].va_page != va_page ||
@@ -1234,7 +1271,9 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
         if (pages[i].flags != KWFEX_MTRACK_PAGE_CODE_GUARD) {
             all_guarded = 0u;
             if ((pages[i].flags & KWFEX_MTRACK_PAGE_WRITE_PENDING) != 0u ||
-                !abi10_mtrack_dispatch_pte_readonly_exec(call, va_page))
+                !abi10_mtrack_dispatch_pte_readonly_exec(call, va_page) ||
+                pages[i].phys_pfn !=
+                    (pte_pa(leaf_pte(call->cpu, va_page)) >> 12))
                 all_readonly_exec = 0u;
             continue;
         }
@@ -1249,13 +1288,17 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
     if (!all_guarded || !any_guarded) {
         if (all_readonly_exec && mode0_mtrack_runtime_ready(call)) {
             call->mtrack_dispatch_readonly_candidate = 1u;
+            call->mtrack_dispatch_active = 2u;
+            call->mtrack_dispatch_page_count = page_count;
+            for (uint32_t i = 0; i < page_count; ++i)
+                call->mtrack_dispatch_pages[i] = pages[i];
+            call->mtrack_dispatch_compile_batch_proven = 1u;
+            return mode0_mtrack_dispatch_finish(
+                pc, WAFEX_MTRACK_DISPATCH_GUARDED);
         }
-        // Stage 2 requires an explicit fallback result: DISABLED stops
-        // dispatch as unsupported. Any span that is not fully guarded takes
-        // C1's one-instruction transient path, including RX or not-yet-armed
-        // mappings. Only a fully guarded span gets batch compilation and
-        // persistent publication; malformed descriptors and failed readiness
-        // still return above as errors/disabled.
+        // Read-only executable spans above have a separate global-generation
+        // proof. Every other mixed, writable, pending, or unproven span stays
+        // on C1's one-instruction transient path.
         return mode0_mtrack_dispatch_finish(
             pc, WAFEX_MTRACK_DISPATCH_TRANSIENT);
     }
@@ -1263,6 +1306,7 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
     call->mtrack_dispatch_pc = pc;
     call->mtrack_dispatch_asid = asid;
     call->mtrack_dispatch_page_count = page_count;
+    call->mtrack_dispatch_code_gen = epoch.code_gen;
     for (uint32_t i = 0; i < page_count; ++i)
         call->mtrack_dispatch_pages[i] = pages[i];
     call->mtrack_dispatch_active = 1u;
@@ -1275,17 +1319,60 @@ static int mode0_mtrack_dispatch_validate(void *opaque, uint64_t pc,
                                           uint32_t phase) {
     (void)opaque;
     struct abi10_call *call = active_call;
-    if (!call || !call->tracker || call->mtrack_dispatch_active != 1u ||
+    if (!call || !call->tracker || call->mtrack_dispatch_active == 0u ||
         pc != call->mtrack_dispatch_pc ||
         (phase != WAFEX_MTRACK_VALIDATE_AFTER_FETCH &&
          phase != WAFEX_MTRACK_VALIDATE_AFTER_COMPILE &&
          phase != WAFEX_MTRACK_VALIDATE_BEFORE_ENTRY))
         return WAFEX_MTRACK_DISPATCH_ERROR;
     if (!mtrack_executor_enabled_verified ||
-        !call->tracker->mtrack_enabled ||
-        !call->tracker->mtrack_wafex_barrier_ready ||
+        !mode0_mtrack_runtime_ready(call) ||
         call->tracker->active_as_id != call->mtrack_dispatch_asid)
         return WAFEX_MTRACK_DISPATCH_RETRY;
+
+    if (call->mtrack_dispatch_active == 2u) {
+        const struct kwfex_memory_epoch epoch = kwfex_mm_epoch(call->tracker);
+        if (epoch.as_id != call->mtrack_dispatch_asid ||
+            epoch.code_gen != call->mtrack_dispatch_code_gen ||
+            epoch.code_gen == UINT64_MAX)
+            return WAFEX_MTRACK_DISPATCH_RETRY;
+        const uint64_t required = PTE_VALID | PTE_USER | PTE_ACCESSED |
+                                  PTE_READ | PTE_EXEC;
+        for (uint32_t i = 0; i < call->mtrack_dispatch_page_count; ++i) {
+            const struct kwfex_mtrack_page_desc_v1 *expected =
+                &call->mtrack_dispatch_pages[i];
+            if (expected->flags != 0u || expected->reserved != 0u ||
+                expected->asid != epoch.as_id ||
+                (expected->va_page & ABI10_PAGE_MASK) != 0ULL ||
+                expected->phys_pfn == 0ULL ||
+                expected->phys_pfn == UINT64_MAX)
+                return WAFEX_MTRACK_DISPATCH_RETRY;
+            const uint64_t pte = leaf_pte(call->cpu, expected->va_page);
+            const uint64_t pfn = pte_pa(pte) >> 12;
+            if ((pte & required) != required || (pte & PTE_WRITE) != 0ULL ||
+                pfn != expected->phys_pfn || pfn == 0ULL ||
+                kwfex_mm_is_active_write_pfn(call->tracker, pfn) ||
+                kwfex_mm_is_mt_pending_write_pfn(call->tracker, pfn))
+                return WAFEX_MTRACK_DISPATCH_RETRY;
+            struct kwfex_mtrack_page_desc_v1 current = {0};
+            const int described = kwfex_abi10_mtrack_describe(
+                call->cpu, epoch.as_id, expected->va_page, &current);
+            if (described < 0) return WAFEX_MTRACK_DISPATCH_RETRY;
+            if (described == 0) {
+                if (expected->mapping_gen != epoch.code_gen + 1ULL ||
+                    expected->content_gen != epoch.code_gen + 1ULL)
+                    return WAFEX_MTRACK_DISPATCH_RETRY;
+            } else if (described != 1 || current.flags != 0u ||
+                       !abi10_mtrack_desc_equal(expected, &current)) {
+                return WAFEX_MTRACK_DISPATCH_RETRY;
+            }
+        }
+        if (phase == WAFEX_MTRACK_VALIDATE_BEFORE_ENTRY)
+            ++mtrack_readonly_dispatch_proofs;
+        return WAFEX_MTRACK_DISPATCH_GUARDED;
+    }
+    if (call->mtrack_dispatch_active != 1u)
+        return WAFEX_MTRACK_DISPATCH_ERROR;
 
     for (uint32_t i = 0; i < call->mtrack_dispatch_page_count; ++i) {
         const struct kwfex_mtrack_page_desc_v1 *expected =
