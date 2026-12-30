@@ -1,0 +1,85 @@
+/* SPDX-License-Identifier: MIT */
+#include <cstdint>
+#include <cstring>
+
+#include "guest_transport.h"
+#include "kwfex_zlib_contract.h"
+
+extern "C" void kwfex_guest_set_transport(
+    kwfex_zlib_guest_transport_fn fn, void *user);
+
+namespace {
+constexpr uint64_t kCpuidLeaf = UINT64_C(0x40004b57);
+constexpr uint64_t kCpuidMagic = UINT64_C(0x4b564b32);
+constexpr uint32_t kCallMagic = UINT32_C(0x4b574654);
+constexpr uint32_t kCallVersion = 1u;
+
+struct CallEnvelope {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t op_id;
+  uint32_t args_bytes;
+  uint64_t args_va;
+  uint64_t result_va;
+};
+static_assert(sizeof(CallEnvelope) == 32u, "#96 call envelope layout");
+
+struct ZlibWireArgs {
+  uint8_t thunk_sha256[32];
+  kwfex_ft_zlib_uncompress_args_v1 args;
+};
+static_assert(sizeof(ZlibWireArgs) == 64u, "zlib op-3 arguments are 64 bytes");
+
+uint64_t g_calls = 0u;
+uint64_t g_faults = 0u;
+uint64_t g_fallbacks = 0u;
+
+int live_transport(void *, uint32_t op_id, const uint8_t thunk_sha256[32],
+                   const kwfex_ft_zlib_uncompress_args_v1 *args,
+                   int *out_zlib_rc, kwfex_ft_zlib_result_v1 *out_result) {
+  if (op_id != KWFEX_FT_OP_ZLIB_UNCOMPRESS || !thunk_sha256 || !args ||
+      !out_zlib_rc || !out_result)
+    return static_cast<int>(KWFEX_FT_ERR_INVALID_ARG);
+  ZlibWireArgs wire{};
+  std::memcpy(wire.thunk_sha256, thunk_sha256, sizeof(wire.thunk_sha256));
+  wire.args = *args;
+  CallEnvelope envelope{kCallMagic, kCallVersion, KWFEX_FT_OP_ZLIB_UNCOMPRESS,
+                        static_cast<uint32_t>(sizeof(wire)),
+                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&wire)),
+                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out_result))};
+  uint64_t rax = kCpuidLeaf;
+  uint64_t rbx = KWFEX_FT_OP_ZLIB_UNCOMPRESS;
+  uint64_t rcx = kCpuidMagic;
+  uint64_t rdx = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&envelope));
+  uint64_t rsi = envelope.result_va;
+  uint64_t rdi = 2u; /* #96 host dispatch arm: checked Mixed MM */
+  asm volatile("cpuid"
+               : "+a"(rax), "+b"(rbx), "+c"(rcx), "+d"(rdx),
+                 "+S"(rsi), "+D"(rdi)
+               :
+               : "memory");
+  ++g_calls;
+  const int status = static_cast<int>(static_cast<uint32_t>(rax));
+  if (status == static_cast<int>(KWFEX_FT_ERR_GUEST_FAULT))
+    ++g_faults;
+  if (status == static_cast<int>(KWFEX_FT_ERR_FALLBACK_UNSUPPORTED))
+    ++g_fallbacks;
+  if (status == static_cast<int>(KWFEX_FT_OK))
+    *out_zlib_rc = static_cast<int32_t>(out_result->count_a);
+  else
+    *out_zlib_rc = -97;
+  return status;
+}
+} // namespace
+
+extern "C" void kwfex_zlib_live_enable_transport(void) {
+  kwfex_guest_set_transport(live_transport, nullptr);
+}
+
+extern "C" void kwfex_zlib_live_disable_transport(void) {
+  kwfex_guest_set_transport(nullptr, nullptr);
+}
+
+extern "C" uint64_t kwfex_zlib_live_transport_calls(void) { return g_calls; }
+extern "C" uint64_t kwfex_zlib_live_transport_faults(void) { return g_faults; }
+extern "C" uint64_t kwfex_zlib_live_transport_fallbacks(void) { return g_fallbacks; }
