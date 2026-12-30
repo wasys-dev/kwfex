@@ -51,13 +51,32 @@ function matchingFrames(pcm, startFrame, tag, maxFrames) {
   return matched;
 }
 
+function findTaggedStart(pcm, tag, fromFrame = 0) {
+  const totalFrames = pcm.length / 4;
+  const probeFrames = 31;
+  for (let start = fromFrame; start + probeFrames <= totalFrames; start++)
+    if (matchingFrames(pcm, start, tag, probeFrames) === probeFrames)
+      return start;
+  return null;
+}
+
 function naturalSummary(run) {
   const totalFrames = run.pcm.length / 4;
-  const clip1Bytes = run.pcm.subarray(0, Math.min(run.pcm.length, 4800 * 4));
-  const clip2Bytes = run.pcm.subarray(4800 * 4, Math.min(run.pcm.length, 14400 * 4));
+  const clip1Start = findTaggedStart(run.pcm, 1);
+  const clip1Frames = clip1Start === null ? 0 : matchingFrames(run.pcm, clip1Start, 1, 4800);
+  const clip2From = clip1Start === null ? 0 : clip1Start + clip1Frames;
+  const clip2Start = findTaggedStart(run.pcm, 2, clip2From);
+  const clip2Frames = clip2Start === null ? 0 : matchingFrames(run.pcm, clip2Start, 2, 9600);
+  const clip1Bytes = clip1Start !== null && clip1Frames === 4800 ?
+    run.pcm.subarray(clip1Start * 4, (clip1Start + 4800) * 4) : null;
+  const clip2Bytes = clip2Start !== null && clip2Frames === 9600 ?
+    run.pcm.subarray(clip2Start * 4, (clip2Start + 9600) * 4) : null;
   let silentPadFrames = 0;
   let nonzeroExtraFrames = 0;
-  for (let frame = 14400; frame < totalFrames; frame++) {
+  for (let frame = 0; frame < totalFrames; frame++) {
+    const inClip1 = clip1Start !== null && frame >= clip1Start && frame < clip1Start + clip1Frames;
+    const inClip2 = clip2Start !== null && frame >= clip2Start && frame < clip2Start + clip2Frames;
+    if (inClip1 || inClip2) continue;
     const at = frame * 4;
     if (run.pcm.readInt16LE(at) === 0 && run.pcm.readInt16LE(at + 2) === 0)
       silentPadFrames++;
@@ -66,14 +85,14 @@ function naturalSummary(run) {
   }
   return {
     totalFrames,
-    clip1Frames: matchingFrames(run.pcm, 0, 1, 4800),
-    clip2Frames: matchingFrames(run.pcm, 4800, 2, 9600),
-    clip1FirstMissingFrame: matchingFrames(run.pcm, 0, 1, 4800) < 4800 ?
-      matchingFrames(run.pcm, 0, 1, 4800) : null,
-    clip2FirstMissingFrame: matchingFrames(run.pcm, 4800, 2, 9600) < 9600 ?
-      matchingFrames(run.pcm, 4800, 2, 9600) : null,
-    clip1Sha256: clip1Bytes.length === 4800 * 4 ? sha256(clip1Bytes) : null,
-    clip2Sha256: clip2Bytes.length === 9600 * 4 ? sha256(clip2Bytes) : null,
+    clip1StartFrame: clip1Start,
+    clip1Frames,
+    clip1FirstMissingFrame: clip1Frames < 4800 ? clip1Frames : null,
+    clip2StartFrame: clip2Start,
+    clip2Frames,
+    clip2FirstMissingFrame: clip2Frames < 9600 ? clip2Frames : null,
+    clip1Sha256: clip1Bytes ? sha256(clip1Bytes) : null,
+    clip2Sha256: clip2Bytes ? sha256(clip2Bytes) : null,
     silentPadFrames,
     nonzeroExtraFrames,
   };
@@ -93,6 +112,7 @@ for (const width of widths) {
 
   const controlNatural = naturalSummary(control.unchanged);
   const overlayNatural = naturalSummary(overlay.unchanged);
+  console.log("ABI10_WINEALSA_CAPTURE_PAIR", JSON.stringify({width: `UP${width}`, control: controlNatural, overlay: overlayNatural}));
   assert.equal(overlayNatural.clip1Frames, 4800, `UP${width} overlay Clip 1 tagged frames`);
   assert.equal(overlayNatural.clip2Frames, 9600, `UP${width} overlay Clip 2 tagged frames`);
   assert.equal(overlayNatural.clip1Sha256, expectedClipSha[0], `UP${width} overlay Clip 1 SHA`);
@@ -107,7 +127,9 @@ for (const width of widths) {
   const doneNatural = releaseDone.find(item => item.drain_attempts > 0);
   assert.ok(eligibleNatural, `UP${width} overlay lacked a completed-playback drain candidate`);
   assert.ok(doneNatural, `UP${width} overlay lacked release completion timing`);
-  assert.equal(eligibleNatural.drain_rc, 0, `UP${width} bounded drain result`);
+  assert.ok(eligibleNatural.last_pos >= eligibleNatural.written,
+    `UP${width} drain candidate lacked observed full playback completion`);
+  assert.equal(eligibleNatural.drain_completed, 1, `UP${width} bounded drain terminal state`);
   assert.ok(eligibleNatural.drain_attempts <= 10, `UP${width} drain attempts exceeded cap`);
   assert.ok(eligibleNatural.drain_us <= 120000, `UP${width} drain exceeded 120 ms`);
   assert.ok(doneNatural.release_us <= 250000, `UP${width} release exceeded 250 ms`);

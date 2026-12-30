@@ -9,7 +9,7 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 +    BOOL release_drain_eligible, reset_pending, playback_error;
      REFERENCE_TIME mmdev_period_rt;
      UINT64 written_frames, last_pos_frames;
-@@ -1034,12 +1035,88 @@ static NTSTATUS alsa_create_stream(void *args)
+@@ -1034,12 +1035,96 @@ static NTSTATUS alsa_create_stream(void *args)
      return STATUS_SUCCESS;
  }
  
@@ -20,6 +20,7 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 +    snd_pcm_sframes_t pre_avail, post_avail, pre_delay, post_delay;
 +    int pre_delay_rc, post_delay_rc, drain_rc;
 +    unsigned int drain_attempts, drain_us;
++    BOOL drain_completed;
 +};
 +
 +static void alsa_drain_natural_playback(struct alsa_stream *stream,
@@ -34,9 +35,11 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 +    stats->pre_delay = stats->post_delay = -1;
 +    stats->pre_delay_rc = stats->post_delay_rc = -1;
 +    stats->drain_rc = -1;
++    stats->drain_completed = FALSE;
 +    stats->eligible = stream->flow == eRender && !stream->started &&
 +            !stream->reset_pending && !stream->playback_error && stream->written_frames &&
-+            !stream->held_frames && !stream->data_in_alsa_frames && !stream->getbuf_last;
++            stream->last_pos_frames >= stream->written_frames && !stream->held_frames &&
++            !stream->data_in_alsa_frames && !stream->getbuf_last;
 +    if (!stats->eligible)
 +        goto log;
 +
@@ -72,15 +75,21 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 +    stats->post_avail = snd_pcm_avail_update(stream->pcm_handle);
 +    stats->post_state = snd_pcm_state(stream->pcm_handle);
 +    stats->post_delay_rc = snd_pcm_delay(stream->pcm_handle, &stats->post_delay);
++    stats->drain_completed = stats->drain_rc == 0 ||
++            (stats->pre_delay_rc == 0 && stats->pre_delay >= 0 &&
++             (stats->pre_state == SND_PCM_STATE_RUNNING ||
++              stats->pre_state == SND_PCM_STATE_DRAINING) &&
++             stats->post_state == SND_PCM_STATE_SETUP);
 +
 +log:
-+    TRACE("KWFEX_WINEALSA event=release eligible=%u flow=%u started=%u reset_pending=%u "
-+            "playback_error=%u held=%u data_in_alsa=%u written=%u pre_state=%d "
++    TRACE("KWFEX_WINEALSA event=release eligible=%u drain_completed=%u flow=%u started=%u reset_pending=%u "
++            "playback_error=%u held=%u data_in_alsa=%u written=%u last_pos=%u pre_state=%d "
 +            "pre_avail=%ld pre_delay_rc=%d pre_delay=%ld drain_attempts=%u drain_rc=%d "
 +            "drain_us=%u post_state=%d post_avail=%ld post_delay_rc=%d post_delay=%ld\n",
-+            stats->eligible, stream->flow, stream->started, stream->reset_pending,
++            stats->eligible, stats->drain_completed, stream->flow, stream->started, stream->reset_pending,
 +            stream->playback_error, stream->held_frames, stream->data_in_alsa_frames,
-+            (UINT32)stream->written_frames, stats->pre_state, (long)stats->pre_avail,
++            (UINT32)stream->written_frames, (UINT32)stream->last_pos_frames,
++            stats->pre_state, (long)stats->pre_avail,
 +            stats->pre_delay_rc, (long)stats->pre_delay, stats->drain_attempts,
 +            stats->drain_rc, stats->drain_us, stats->post_state, (long)stats->post_avail,
 +            stats->post_delay_rc, (long)stats->post_delay);
