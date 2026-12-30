@@ -39,7 +39,7 @@ jobs:
           unzip -q "$BASE/k17.zip" -d "$BASE/k17"
           gh api repos/wasys-dev/wafex/actions/artifacts/18213519352/zip > "$BASE/w220.zip"
           unzip -q "$BASE/w220.zip" -d "$BASE/w220"
-          gh api repos/wasys-dev/wafex/actions/artifacts/18220021438/zip > "$BASE/w229.zip"
+          gh api repos/wasys-dev/wafex/actions/artifacts/18220279997/zip > "$BASE/w229.zip"
           unzip -q "$BASE/w229.zip" -d "$BASE/w229"
           gh api "repos/wasys-dev/kwfex/contents/backends/wafex/wasm/slot_host.mjs?ref=009c888ebd1d1c16adca9f053f169e3453453217" --jq '.content' | base64 -d > "$BASE/slot_host_w618.mjs"
           for d in w220 w229; do
