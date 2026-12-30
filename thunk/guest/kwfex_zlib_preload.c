@@ -50,6 +50,11 @@ static kwfex_thunk_submit_packet_fn resolve_kwfex_submit_v1(void) {
   return fn;
 }
 
+uLong crc32(uLong crc, const Bytef *buf, uInt len);
+uLong crc32_z(uLong crc, const Bytef *buf, z_size_t len);
+uLong adler32(uLong adler, const Bytef *buf, uInt len);
+uLong adler32_z(uLong adler, const Bytef *buf, z_size_t len);
+
 static void *reject_self(void *sym, void *self_sym) {
   return (sym == self_sym) ? NULL : sym;
 }
