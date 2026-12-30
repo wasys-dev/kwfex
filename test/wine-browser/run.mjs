@@ -89,10 +89,21 @@ try {
         if(phase==="before") {
           await page.mouse.move(frame.x,frame.y);
           await page.mouse.click(frame.x,frame.y,{delay:100});
-          if(game) {
-            await page.keyboard.press("ArrowRight",{delay:85});
-            await page.keyboard.press("ArrowLeft",{delay:85});
-          }
+        } else if(game) {
+          // Wait for the click to reach the PE before driving the keyboard.
+          // Require a second, independently measured displacement without the mouse.
+          const start=await page.evaluate(()=>window.paddle);
+          const sign=start<160?1:-1;
+          const key=sign>0?"d":"a";
+          await page.keyboard.down(key);
+          try {
+            await page.waitForFunction(([x,dir])=>window.done || (window.paddle-x)*dir>=24,
+              [start,sign],{timeout:15000});
+            const stop=await page.evaluate(()=>window.paddle);
+            assert.ok((stop-start)*sign>=24);
+            console.log("KEYBOARD_MOTION",key,start,stop);
+          } finally { await page.keyboard.up(key); }
+          await page.screenshot({path:path+"-key.png"});
         }
       }
       if(game) await page.keyboard.press("Escape",{delay:75});

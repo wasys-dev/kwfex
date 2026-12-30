@@ -38,7 +38,8 @@ if(game) {
     const code=domCodeToLinux(e.code);
     if(code!==undefined) {
       e.preventDefault();
-      vm.evdev.key(code,e.type==="keydown");
+      const accepted=vm.evdev.key(code,e.type==="keydown");
+      console.debug("KW_KEY",type,e.code,code,accepted);
     }
   });
 }
@@ -77,13 +78,21 @@ function tick() {
   if(canvas.height!==height) canvas.height=height;
   ctx.putImageData(new ImageData(new Uint8ClampedArray(data),width,height),0,0);
   painted++;
-  if(after || (before && !presses)) return;
+  if(after) {
+    const live=scene(data,width,height,null);
+    if(live) window.paddle=live.paddleX;
+    return;
+  }
+  if(before && !presses) return;
   const image=game?scene(data,width,height,before):locate(data,width,height,!!before);
   if(!image) return;
   image.gl=vm.gl && {status:vm.gl.status,stats:vm.gl.stats};
   image.sinceNavigationMs=performance.now();
   if(!before) window.before=before=image;
-  else window.after=after=image;
+  else {
+    window.paddle=image.paddleX;
+    window.after=after=image;
+  }
 }
 tick();
 const exit=await vm.exited;
