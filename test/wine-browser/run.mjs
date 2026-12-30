@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import {chromium} from "playwright";
+import {chromium} from "playwright-core";
 import {createServer} from "node:http";
 import {stripTypeScriptTypes} from "node:module";
 import {createReadStream,readFileSync,writeFileSync,statSync,existsSync} from "node:fs";
@@ -44,7 +44,7 @@ const server=createServer((req,res)=>{
 });
 server.listen(0,"127.0.0.1");
 await once(server,"listening");
-const browser=await chromium.launch({headless:true});
+const browser=await chromium.launch({headless:true,executablePath:process.env.WINE_CHROME});
 console.log("Chromium",browser.version());
 try {
   for(const pass of [1,2]) {

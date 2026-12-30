@@ -47,10 +47,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix cpio fakeroot e2fsprogs
           BROWSER=1 bash test/wine-linux/stage.sh
-      - name: Run Chromium on two fresh overlays with real DOM input
+      - name: Verify installed Chrome and integrity-pinned Playwright driver
+        timeout-minutes: 3
+        run: bash test/wine-browser/chrome.sh
+      - name: Run Chrome on two fresh overlays with real DOM input
         run: |
-          npm install --no-save --ignore-scripts --no-package-lock playwright@1.58.2
-          npx playwright install chromium --only-shell
           timeout 1200 node test/wine-browser/run.mjs
           (cd "$RUNNER_TEMP/wine-linux" && sha256sum -c "$GITHUB_WORKSPACE/results/input.sha256")
       - uses: actions/upload-artifact@v4
