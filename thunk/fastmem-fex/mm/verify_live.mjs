@@ -12,7 +12,9 @@ function parseLog(path, arm) {
   assert.match(text, new RegExp(
     `KWFEX_FT_LIVE_PASS arm=${arm} cases=\\d+ fallback=\\d+`));
   assert.match(text, new RegExp(
-    `KWFEX_FT_HIGH_ALIAS_RESIDENT arm=${arm} va=0x8000000000 pages=2`));
+    `KWFEX_FT_HIGH_ALIAS_COLD_BEGIN arm=${arm} va=0x8000000000 pages=2`));
+  assert.match(text, new RegExp(
+    `KWFEX_FT_HIGH_ALIAS_WARM_READY arm=${arm} va=0x8000000000 pages=2 guest_reads=2 touch=\\d+`));
   assert.match(text, /kernel exited: halt \(code 0\)/);
   const cases = new Map();
   for (const line of text.split('\n')) {
@@ -65,7 +67,8 @@ const expectedCases = [
   'copy-normal',
   'copy-wide-total-bytes',
   'copy-cross-output',
-  'copy-cross-high-alias',
+  'copy-cross-high-alias-cold',
+  'copy-cross-high-alias-warm',
   'descriptor-nested',
   'descriptor-cross-high-alias',
   'unsupported-pnext-stock-fallback',
@@ -81,7 +84,10 @@ const expectedCases = [
   'fork-cow-retry',
 ];
 for (const [arm, parsed] of arms) {
-  assert.deepEqual([...parsed.cases.keys()].sort(), [...expectedCases].sort(),
+  const expectedForArm = [...expectedCases];
+  if (arm !== 'stock')
+    expectedForArm.push('copy-cross-high-alias-cold-miss');
+  assert.deepEqual([...parsed.cases.keys()].sort(), [...expectedForArm].sort(),
     `${arm}: exact case set mismatch`);
   const caseLines = parsed.text.split('\n')
     .filter((line) => line.startsWith('KWFEX_FT_CASE '));
@@ -90,6 +96,36 @@ for (const [arm, parsed] of arms) {
     line.includes('name=stale-after-munmap '));
   assert.ok(normalLine >= 0 && immediateFaultLine === normalLine + 1,
     `${arm}: failed call must immediately follow successful call`);
+}
+
+for (const [arm, parsed] of arms) {
+  const line = parsed.text.match(new RegExp(
+    `KWFEX_FT_HIGH_ALIAS_COLD arm=${arm} path=([^ ]+) attempts=(\\d+) retries=(\\d+) fault_in_pages=(\\d+)`));
+  assert.ok(line, `${arm}: cold high-alias path marker missing`);
+  const coldMiss = parsed.cases.get('copy-cross-high-alias-cold-miss');
+  if (arm === 'stock') {
+    assert.equal(line[1], 'stock-restartable');
+    assert.equal(line[2], '1');
+    assert.equal(line[3], '0');
+    assert.equal(line[4], '0');
+    assert.equal(coldMiss, undefined);
+  } else {
+    assert.equal(line[1], 'guest-fault-in-retry');
+    assert.equal(line[2], '2');
+    assert.equal(line[3], '1');
+    assert.equal(line[4], '2');
+    assert.ok(coldMiss, `${arm}: cold resolver miss missing`);
+    assert.equal(coldMiss.fast, 1);
+    assert.equal(coldMiss.status, 1);
+    assert.equal(coldMiss.bytes, 0);
+    assert.equal(coldMiss.hits, 1,
+      `${arm}: cold resolver miss did not reach the live Wasm path`);
+    assert.equal(coldMiss.fallback, 0,
+      `${arm}: cold resolver miss must not silently fall back to stock`);
+    assert.equal(coldMiss.wire, null);
+    assert.match(parsed.text,
+      new RegExp(`KWFEX_FT_HIGH_ALIAS_COLD_MISS_ZERO_OUTPUT arm=${arm}`));
+  }
 }
 
 let totalOutputBytes = 0;
@@ -173,14 +209,16 @@ for (const name of [
 const timings = [];
 for (const [arm, parsed] of arms) {
   const summary = parsed.text.match(
-    new RegExp(`KWFEX_FT_SUMMARY arm=${arm} calls=(\\d+) fallback=(\\d+) hits=(\\d+) reads=(\\d+) faults=(\\d+) writes=(\\d+) read_bytes=(\\d+) write_bytes=(\\d+) high_va=(0x[0-9a-f]+)`));
+    new RegExp(`KWFEX_FT_SUMMARY arm=${arm} calls=(\\d+) fallback=(\\d+) hits=(\\d+) reads=(\\d+) faults=(\\d+) writes=(\\d+) read_bytes=(\\d+) write_bytes=(\\d+) high_va=(0x[0-9a-f]+) demand_retries=(\\d+)`));
   assert.ok(summary, `${arm}: summary missing`);
   const hitCount = Number(summary[3]);
   assert.equal(summary[9], '0x8000000000',
     `${arm}: high alias is not exactly 512 GiB`);
+  assert.equal(Number(summary[10]), arm === 'stock' ? 0 : 1,
+    `${arm}: unexpected cold demand-fault retry count`);
   const caseOutputBytes = [...parsed.cases.values()]
     .reduce((sum, value) => sum + value.bytes, 0);
-  console.log(`KWFEX_FT_COUNTERS arm=${arm} calls=${summary[1]} fallback=${summary[2]} hits=${summary[3]} guestva_reads=${summary[4]} guestva_faults=${summary[5]} guestva_writes=${summary[6]} guestva_read_bytes=${summary[7]} guestva_write_bytes=${summary[8]} case_output_bytes=${caseOutputBytes} high_va=${summary[9]}`);
+  console.log(`KWFEX_FT_COUNTERS arm=${arm} calls=${summary[1]} fallback=${summary[2]} hits=${summary[3]} guestva_reads=${summary[4]} guestva_faults=${summary[5]} guestva_writes=${summary[6]} guestva_read_bytes=${summary[7]} guestva_write_bytes=${summary[8]} case_output_bytes=${caseOutputBytes} high_va=${summary[9]} demand_retries=${summary[10]}`);
   if (arm === 'stock')
     assert.equal(hitCount, 0);
   else
@@ -209,6 +247,6 @@ for (const [arm, parsed] of arms) {
   }
 }
 
-console.log(`KWFEX_FT_PARITY_PASS cases=${expectedCases.length} total_reference_bytes=${totalOutputBytes} stock=1 mixed=1 rewritten=1`);
+console.log(`KWFEX_FT_PARITY_PASS cases=${expectedCases.length} total_reference_bytes=${totalOutputBytes} stock=1 mixed=1 rewritten=1 cold_alias=stock_restartable+checked_retry warm_alias=separate`);
 for (const timing of timings)
   console.log(`KWFEX_FT_TIMING_SUMMARY arm=${timing.arm} op=${timing.op} iterations=64 elapsed_ns=${timing.elapsedNs} bytes_per_call=${timing.bytes} guestva_read_bytes=${timing.readBytes} guestva_write_bytes=${timing.writeBytes}`);

@@ -54,6 +54,7 @@ static volatile sig_atomic_t g_fault_armed;
 static uint32_t g_calls;
 static uint32_t g_fallbacks;
 static uint32_t g_transport_hits;
+static uint32_t g_demand_fault_retries;
 static uint64_t g_resolver_reads;
 static uint64_t g_resolver_faults;
 static uint64_t g_resolver_writes;
@@ -301,6 +302,12 @@ static int is_fill(const uint8_t *bytes, size_t length, uint8_t value)
 		if (bytes[i] != value)
 			return 0;
 	return 1;
+}
+
+static uint8_t touch_high_alias_pages(const uint8_t *high_alias)
+{
+	volatile const uint8_t *bytes = high_alias;
+	return bytes[PAGE_BYTES - 12u] ^ bytes[PAGE_BYTES];
 }
 
 static uint64_t monotonic_ns(void)
@@ -608,19 +615,45 @@ int main(void)
 	setup_copy_args(&copy_args, normal_regions, 2u);
 	memcpy(mapping.low + PAGE_BYTES - 12u, normal_regions,
 	       sizeof(normal_regions));
-	/* Linux may leave the shared high alias demand-paged. Let ordinary x86
-	 * loads resolve both PTEs before the non-faulting checked resolver reads. */
-	volatile const uint8_t *high_bytes = mapping.high;
-	volatile uint8_t high_touch = high_bytes[PAGE_BYTES - 12u] ^
-		high_bytes[PAGE_BYTES];
-	(void)high_touch;
-	printf("KWFEX_FT_HIGH_ALIAS_RESIDENT arm=%s va=0x%llx pages=2\n",
-	       arm_names[KWFEX_ARM], (unsigned long long)(uintptr_t)mapping.high);
 	setup_copy_args(&copy_args,
 		(const struct kwfex_vk_buffer_copy_v1 *)(const void *)
 		(mapping.high + PAGE_BYTES - 12u), 2u);
-	(void)run_case("copy-cross-high-alias", KWFEX_FT_OP_VK_CMD_COPY_BUFFER,
-			&copy_args, output, CASE_OUTPUT_CAP, 0, 1);
+	printf("KWFEX_FT_HIGH_ALIAS_COLD_BEGIN arm=%s va=0x%llx pages=2\n",
+	       arm_names[KWFEX_ARM], (unsigned long long)(uintptr_t)mapping.high);
+	if (KWFEX_ARM == 0) {
+		/* The stock translated x86 load is the cold, restartable control. */
+		(void)run_case("copy-cross-high-alias-cold",
+				KWFEX_FT_OP_VK_CMD_COPY_BUFFER, &copy_args,
+				output, CASE_OUTPUT_CAP, 0, 1);
+		printf("KWFEX_FT_HIGH_ALIAS_COLD arm=stock path=stock-restartable attempts=1 retries=0 fault_in_pages=0\n");
+	} else {
+		/* A checked non-faulting resolver must miss before publishing output.
+		 * Fault both pages through ordinary guest loads, then retry the whole
+		 * call once so every pointer is revalidated after Linux resolves them. */
+		struct call_metrics cold_miss = run_case(
+			"copy-cross-high-alias-cold-miss",
+			KWFEX_FT_OP_VK_CMD_COPY_BUFFER, &copy_args,
+			output, CASE_OUTPUT_CAP, 1, 1);
+		require(cold_miss.fast_status == KWFEX_FT_ERR_GUEST_FAULT &&
+			cold_miss.hits == 1u && cold_miss.fallback_count == 0u,
+			"cold-alias-miss-stays-on-checked-transport");
+		printf("KWFEX_FT_HIGH_ALIAS_COLD_MISS_ZERO_OUTPUT arm=%s\n",
+		       arm_names[KWFEX_ARM]);
+		(void)touch_high_alias_pages(mapping.high);
+		g_demand_fault_retries++;
+		(void)run_case("copy-cross-high-alias-cold",
+				KWFEX_FT_OP_VK_CMD_COPY_BUFFER, &copy_args,
+				output, CASE_OUTPUT_CAP, 0, 1);
+		printf("KWFEX_FT_HIGH_ALIAS_COLD arm=%s path=guest-fault-in-retry attempts=2 retries=1 fault_in_pages=2\n",
+		       arm_names[KWFEX_ARM]);
+	}
+	uint8_t warm_touch = touch_high_alias_pages(mapping.high);
+	printf("KWFEX_FT_HIGH_ALIAS_WARM_READY arm=%s va=0x%llx pages=2 guest_reads=2 touch=%u\n",
+	       arm_names[KWFEX_ARM], (unsigned long long)(uintptr_t)mapping.high,
+	       (unsigned)warm_touch);
+	(void)run_case("copy-cross-high-alias-warm",
+			KWFEX_FT_OP_VK_CMD_COPY_BUFFER, &copy_args,
+			output, CASE_OUTPUT_CAP, 0, 1);
 
 	setup_descriptor(&writes[0], UINT64_C(0xabc001), 2u, 2u,
 			 KWFEX_VK_DESC_STORAGE_BUFFER, infos);
@@ -757,14 +790,15 @@ int main(void)
 	/* A child first receives the fork-shared read-only PTE, then performs an
 	 * ordinary guest store so Linux resolves COW before the checked call. */
 	test_fork_cow(normal_regions);
-	printf("KWFEX_FT_SUMMARY arm=%s calls=%u fallback=%u hits=%u reads=%llu faults=%llu writes=%llu read_bytes=%llu write_bytes=%llu high_va=0x%llx\n",
+	printf("KWFEX_FT_SUMMARY arm=%s calls=%u fallback=%u hits=%u reads=%llu faults=%llu writes=%llu read_bytes=%llu write_bytes=%llu high_va=0x%llx demand_retries=%u\n",
 	       arm_names[KWFEX_ARM], g_calls, g_fallbacks, g_transport_hits,
 	       (unsigned long long)g_resolver_reads,
 	       (unsigned long long)g_resolver_faults,
 	       (unsigned long long)g_resolver_writes,
 	       (unsigned long long)g_resolver_read_bytes,
 	       (unsigned long long)g_resolver_write_bytes,
-	       (unsigned long long)(uintptr_t)mapping.high);
+	       (unsigned long long)(uintptr_t)mapping.high,
+	       g_demand_fault_retries);
 	require(munmap(protected_output, PAGE_BYTES) == 0,
 		"readonly-output-unmap");
 	require(munmap(output, CASE_OUTPUT_CAP) == 0, "output-unmap");
