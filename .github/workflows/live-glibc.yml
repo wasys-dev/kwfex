@@ -6,23 +6,6 @@ on:
       - .github/workflows/live-glibc.yml
       - test/live-glibc/**
   workflow_dispatch:
-    inputs:
-      preload_run:
-        description: Successful C1 glibc preload GitHub Actions run ID in wasys-dev/kwfex
-        required: true
-        type: string
-      preload_artifact:
-        description: Exact artifact name containing the glibc preload probe SO
-        required: true
-        type: string
-      preload_so:
-        description: Preload SO filename inside the artifact
-        required: true
-        type: string
-      preload_sha256:
-        description: Expected SHA-256 hex digest of preload_so
-        required: true
-        type: string
 permissions:
   actions: read
   contents: read
@@ -32,6 +15,10 @@ env:
   KERNEL_ARTIFACT: 'upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a'
   UNKERNEL_REV: '3aa13b15fb25da369d3ce861cd1b6f6ae491624d'
   DISTRO_REV: '3429a065c5335a727355302cbbd456671695b920'
+  PRELOAD_RUN: '52736129488'
+  PRELOAD_ARTIFACT: 'thunk-guest-glibc-bookworm-x86_64-287b333331657d01c79d8f36b4476c0873f3f749'
+  PRELOAD_SO: 'libkwfex_zlib_thunk_glibc_probe.so'
+  PRELOAD_SHA256: 'e9b894156d605c67b482a0f8c305eed289da33bd04fac7f8c9f7d1726a942720'
 jobs:
   validate:
     runs-on: ubuntu-24.04
@@ -56,12 +43,8 @@ jobs:
 
   image:
     needs: validate
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
-    env:
-      PRELOAD_SO: ${{ inputs.preload_so }}
-      PRELOAD_SHA256: ${{ inputs.preload_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,8 +61,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.preload_run }}
-          name: ${{ inputs.preload_artifact }}
+          run-id: ${{ env.PRELOAD_RUN }}
+          name: ${{ env.PRELOAD_ARTIFACT }}
           path: preload
       - run: bash test/live-glibc/stage.sh
       - uses: actions/upload-artifact@v4
@@ -94,7 +77,6 @@ jobs:
 
   glibc-python:
     needs: image
-    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -102,7 +84,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 42
     env:
-      KW_PRELOAD_PATH: /opt/kwprobe/${{ inputs.preload_so }}
+      KW_PRELOAD_PATH: /opt/kwprobe/${{ env.PRELOAD_SO }}
     steps:
       - uses: actions/checkout@v4
         with:
