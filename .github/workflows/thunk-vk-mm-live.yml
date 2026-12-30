@@ -165,10 +165,14 @@ jobs:
           mkdir -p "$host_bin"
           ln -sfn "$host_ld" "$host_bin/ld"
           export PATH="$host_bin:$PATH"
+          export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
           export HOSTLD="$host_ld"
           printf 'KWFEX_HOST_LD=%s\nKWFEX_HOST_BIN=%s\n' "$host_ld" "$host_bin"
           ls -l "$host_bin/ld"
-          gcc -print-prog-name=ld
+          resolved_ld="$(gcc -print-prog-name=ld)"
+          resolved_ld_path="$(command -v "$resolved_ld")"
+          printf 'KWFEX_GCC_RESOLVED_LD=%s\nKWFEX_GCC_RESOLVED_LD_PATH=%s\n' "$resolved_ld" "$resolved_ld_path"
+          test -n "$resolved_ld_path" && test -x "$resolved_ld_path"
           bash tooling/upstream/link.sh up
           grep -Fx 'abi=10' "$OUT/up/build.txt"
           grep -Fx 'profile=up' "$OUT/up/build.txt"
