@@ -8,6 +8,8 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic
 CPPFLAGS :=
 LDFLAGS :=
 TARGET := test_checksum_service
+SRCS := checksum_service.c checksum_service_v1.c test_checksum_service.c
+HDRS := checksum_service.h checksum_service_v1.h
 
 ifeq ($(WITH_ZLIB),1)
   CPPFLAGS += -DKWFEX_THUNK_HAVE_ZLIB=1
@@ -22,8 +24,8 @@ endif
 
 all: $(TARGET)
 
-$(TARGET): checksum_service.c test_checksum_service.c checksum_service.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) checksum_service.c test_checksum_service.c -o $(TARGET) $(LDFLAGS)
+$(TARGET): $(SRCS) $(HDRS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
 test: $(TARGET)
 	./$(TARGET)
