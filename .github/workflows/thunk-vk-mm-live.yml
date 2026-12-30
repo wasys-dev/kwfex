@@ -167,8 +167,10 @@ jobs:
           mkdir -p "$host_bin"
           ln -sfn "$host_ld" "$host_bin/ld"
           wrapper_dir="$RUNNER_TEMP/kwfex-host-tools"
+          wrapper_log="$RUNNER_TEMP/kwfex-hostcc-invocations.log"
           mkdir -p "$wrapper_dir"
-          printf '#!/bin/sh\nexec %s -B%s/ "$@"\n' "$host_cc" "$host_bin" \
+          printf '#!/bin/sh\nprintf "wrapper\\n" >> %s\nexec %s -B%s/ "$@"\n' \
+            "$wrapper_log" "$host_cc" "$host_bin" \
             > "$wrapper_dir/gcc"
           chmod +x "$wrapper_dir/gcc"
           export PATH="$wrapper_dir:$host_bin:$PATH"
@@ -187,8 +189,18 @@ jobs:
           "$host_ld" --version | head -1
           printf 'int main(void) { return 0; }\n' |
             gcc -v -x c -o "$RUNNER_TEMP/hostcc-link-check" -
-          export V=1
-          bash tooling/upstream/link.sh up
+          : > "$wrapper_log"
+          export MAKEFLAGS="${MAKEFLAGS:-} V=1"
+          link_status=0
+          bash tooling/upstream/link.sh up || link_status=$?
+          if [[ -f "$wrapper_log" ]]; then
+            printf 'KWFEX_HOSTCC_WRAPPER_CALLS=%s\n' \
+              "$(wc -l < "$wrapper_log")"
+            tail -40 "$wrapper_log"
+          else
+            echo 'KWFEX_HOSTCC_WRAPPER_CALLS=0'
+          fi
+          test "$link_status" -eq 0
           grep -Fx 'abi=10' "$OUT/up/build.txt"
           grep -Fx 'profile=up' "$OUT/up/build.txt"
           grep -Fx 'unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1' "$OUT/up/build.txt"
