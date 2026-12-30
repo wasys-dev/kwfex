@@ -67,7 +67,7 @@ actual_commit=$(git -C "$source_dir" rev-parse HEAD)
 source_version=$(cat "$source_dir/VERSION")
 printf 'source_dir=%s\nsource_commit=%s\nsource_version=%s\n' \
     "$(basename "$source_dir")" "$actual_commit" "$source_version" >> "$out/summary.txt"
-if [ "$actual_commit" != "$source_commit" ] || [ "$source_version" != 10.0 ]; then
+if [ "$actual_commit" != "$source_commit" ] || [ "$source_version" != 'Wine version 10.0' ]; then
     printf 'BLOCKER: fetched Wine source does not match the pinned Wine 10.0 release commit\n' >> "$out/summary.txt"
     printf blocked > "$out/status"
     exit 0
