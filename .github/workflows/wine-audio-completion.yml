@@ -82,8 +82,10 @@ jobs:
                 /src/explicit_drop_probe.c -o /out/alsa_explicit_drop_probe -lasound
               readelf -h /out/winealsa_completion.so | grep -E "Class:.*ELF64|Machine:.*X86-64"
               readelf -d /out/winealsa_completion.so
-              test "$(readelf -d /out/winealsa_completion.so | grep -c NEEDED)" -eq 1
+              test "$(readelf -d /out/winealsa_completion.so | grep -c NEEDED)" -eq 2
               readelf -d /out/winealsa_completion.so | grep -F "Shared library: [libc.so.6]"
+              readelf -d /out/winealsa_completion.so | grep -F "Shared library: [ld-linux-x86-64.so.2]"
+              ! readelf -d /out/winealsa_completion.so | grep -E "libasound|libz\\.so"
               ! readelf --version-info /out/winealsa_completion.so | grep -E "GLIBC_2\\.(3[5-9]|[4-9][0-9])"
           sha256sum /out/winealsa_completion.so /out/alsa_explicit_drop_probe
           echo WINEALSA_COMPLETION_INTERPOSER_BUILD=PASS
