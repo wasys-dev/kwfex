@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+mount -t proc proc /proc || exit 1
+mount -t tmpfs tmpfs /tmp || exit 2
+mode=
+for word in $(cat /proc/cmdline); do
+  case "$word" in
+    kw_mode=*) mode=${word#kw_mode=} ;;
+  esac
+done
+echo "Z3_BOOT_OS=$(cat /etc/alpine-release)"
+echo "Z3_BOOT_ARCH=$(uname -m)"
+echo "Z3_MODE=$mode"
+case "$mode" in
+  direct) ;;
+  enabled|disabled)
+    # The CPython extension loads libz RTLD_LOCAL. Make the genuine fallback
+    # visible to RTLD_NEXT for this pinned build of the wrapper.
+    for z in /usr/lib/libz.so.1 /lib/libz.so.1; do [ -r "$z" ] && break; done
+    [ -r "$z" ] || exit 3
+    export LD_PRELOAD="/opt/kwprobe/probe.so:$z"
+    export KWFEX_THUNK_STATS_DUMP=1
+    if [ "$mode" = enabled ]; then export KWFEX_THUNK_ZLIB=1; else export KWFEX_THUNK_ZLIB=0; fi
+    ;;
+  *) exit 4 ;;
+esac
+/usr/bin/python3 -B -u /opt/kwprobe/measure.py
+rc=$?
+unset LD_PRELOAD KWFEX_THUNK_STATS_DUMP KWFEX_THUNK_ZLIB
+echo "PY_ZLIB_EXIT=$rc"
+echo 'Z3_POWERDOWN=1'
+/sbin/poweroff -f
