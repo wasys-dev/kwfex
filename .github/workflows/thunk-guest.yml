@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+name: Thunk guest checks
+on:
+  pull_request:
+    paths:
+      - thunk/guest/**
+      - .github/workflows/thunk-guest.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thunk-guest-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  thunk-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and run thunk/guest unit tests (disabled-first + mock transport)
+        run: |
+          set -euo pipefail
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 \
+            thunk/guest/kwfex_zlib_thunk.c thunk/guest/test_thunk_guest.c \
+            -o "$RUNNER_TEMP/test_thunk_guest"
+          "$RUNNER_TEMP/test_thunk_guest"
+      - name: Compile-check optional x86-64 preload shim (zero FEX/wafex symbols)
+        run: |
+          set -euo pipefail
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
+            -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
+            thunk/guest/kwfex_zlib_thunk.c thunk/guest/kwfex_zlib_preload.c -ldl \
+            -o "$RUNNER_TEMP/libkwfex_zlib_thunk.so"
+          ! nm -u "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eqi 'wafex|fex'
+          nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32$'
+          nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32_z$'
+          nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T adler32$'
+          nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T adler32_z$'
+          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }}"
