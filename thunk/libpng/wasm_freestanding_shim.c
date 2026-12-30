@@ -199,6 +199,22 @@ int strcmp(const char *a, const char *b) {
   return (int)(uint8_t)*a - (int)(uint8_t)*b;
 }
 
+int strncmp(const char *a, const char *b, size_t n) {
+  for (size_t i = 0u; i < n; ++i) {
+    if (a[i] != b[i] || a[i] == '\0') return (int)(uint8_t)a[i] - (int)(uint8_t)b[i];
+  }
+  return 0;
+}
+
+void *memchr(const void *s, int c, size_t n) {
+  const uint8_t *p = (const uint8_t *)s;
+  const uint8_t v = (uint8_t)c;
+  for (size_t i = 0u; i < n; ++i) {
+    if (p[i] == v) return (void *)(p + i);
+  }
+  return NULL;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Wasm native EH SjLj helpers (zero JS imports; paired with wasm_sjlj.S)     */
 /* -------------------------------------------------------------------------- */
