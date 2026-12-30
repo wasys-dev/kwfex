@@ -26,7 +26,7 @@ function parseLog(path, arm) {
     assert.ok(!cases.has(m[2]), `${arm}: duplicate case ${m[2]}`);
     const wire = m[14] === 'none' ? null : Buffer.from(m[14], 'hex');
     if (wire) {
-      assert.equal(wire.length, Number(m[4]) === 0 ? 0 : Number(m[5]));
+      assert.equal(wire.length, Number(m[4]) === 0 ? Number(m[5]) : 0);
       assert.ok(wire.length >= 64);
       assert.equal(wire.readUInt32LE(0), 1);
       assert.equal(wire.readUInt32LE(8), 0x5446574b);
