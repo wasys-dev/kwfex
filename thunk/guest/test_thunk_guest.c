@@ -1,15 +1,24 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * CI-only unit tests for kwfex thunk/guest ordinary zlib ABI wrapper and
- * C1 v1 fixed-width byte-packet serialization adapter (THUNK-ABI-CONTRACT-V1.md).
+ * CI-only unit tests for kwfex thunk/guest ordinary zlib ABI wrapper,
+ * C1 v1 fixed-width byte-packet serialization adapter (THUNK-ABI-CONTRACT-V1.md),
+ * thread safety, errno preservation, unresolved-RTLD_NEXT fallback, and
+ * test-vs-production transport hook separation.
  * Run on GitHub Actions CI only (zero local builds/runs).
  */
 #include "kwfex_zlib_thunk.h"
 
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS
+#error "test_thunk_guest.c must be compiled with -DKWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS"
+#endif
 
 static void check_cond(int cond, const char *expr, int line) {
   if (!cond) {
@@ -56,8 +65,8 @@ static void build_resp(uint8_t out[20], uint16_t status, uint16_t op_id, uint32_
 }
 
 /* Minimal reference implementations simulating original guest libz. */
-static uint64_t g_orig_crc_calls;
-static uint64_t g_orig_adler_calls;
+static _Atomic uint64_t g_orig_crc_calls;
+static _Atomic uint64_t g_orig_adler_calls;
 
 static uLong ref_crc32_raw(uLong crc, const Bytef *buf, z_size_t len) {
   if (buf == Z_NULL) return 0UL;
@@ -65,7 +74,7 @@ static uLong ref_crc32_raw(uLong crc, const Bytef *buf, z_size_t len) {
   for (z_size_t i = 0; i < len; ++i) {
     c ^= buf[i];
     for (int b = 0; b < 8; ++b) {
-      uint32_t mask = -(c & 1u);
+      uint32_t mask = 0u - (c & 1u);
       c = (c >> 1) ^ (0xedb88320u & mask);
     }
   }
@@ -84,12 +93,12 @@ static uLong ref_adler32_raw(uLong adler, const Bytef *buf, z_size_t len) {
 }
 
 static uLong ref_crc32(uLong crc, const Bytef *buf, z_size_t len) {
-  g_orig_crc_calls++;
+  atomic_fetch_add_explicit(&g_orig_crc_calls, 1u, memory_order_relaxed);
   return ref_crc32_raw(crc, buf, len);
 }
 
 static uLong ref_adler32(uLong adler, const Bytef *buf, z_size_t len) {
-  g_orig_adler_calls++;
+  atomic_fetch_add_explicit(&g_orig_adler_calls, 1u, memory_order_relaxed);
   return ref_adler32_raw(adler, buf, len);
 }
 
@@ -102,10 +111,11 @@ static uLong ref_adler32_u(uLong adler, const Bytef *buf, uInt len) {
 }
 
 typedef struct pkt_mock_ctx {
-  int mode;            /* 0=ok, 1=return wire status, 2=rc>0, 3=rc<0, 4=trunc, 5=oversize, 6=corrupt_nz_err, 7=bad_op, 8=midstream_fault, 9=bad_magic, 10=bad_ver, 11=nz_reserved */
+  int mode; /* 0=ok, 1=wire status, 2=rc>0, 3=rc<0, 4=trunc, 5=oversize, 6=corrupt_nz_err, 7=bad_op, 8=midstream_fault, 9=bad_magic, 10=bad_ver, 11=nz_reserved, 12=mt_chaos_errno */
   uint16_t force_status;
-  uint64_t submits;
-  uint32_t last_len;
+  _Atomic uint64_t submits;
+  _Atomic uint32_t last_len;
+  int clobber_errno;
 } pkt_mock_ctx_t;
 
 static int pkt_mock_submit(
@@ -115,7 +125,11 @@ static int pkt_mock_submit(
     uint8_t resp[KWFEX_THUNK_V1_RESP_BYTES],
     uint32_t *resp_bytes_out) {
   pkt_mock_ctx_t *m = (pkt_mock_ctx_t *)ctx;
-  m->submits++;
+  uint64_t seq = atomic_fetch_add_explicit(&m->submits, 1u, memory_order_relaxed) + 1u;
+  if (m->clobber_errno) {
+    errno = EIO;
+  }
+
   CHECK(req_len == KWFEX_THUNK_V1_REQ_BYTES);
   CHECK(req[0] == 'K' && req[1] == 'W' && req[2] == 'T' && req[3] == 'K');
   CHECK(rd_u16(req + 4) == KWFEX_THUNK_V1_ABI_VERSION);
@@ -127,7 +141,7 @@ static int pkt_mock_submit(
   uint32_t seed = rd_u32(req + 24);
   uint32_t len = rd_u32(req + 28);
   CHECK(len <= KWFEX_THUNK_V1_MAX_LEN);
-  m->last_len = len;
+  atomic_store_explicit(&m->last_len, len, memory_order_relaxed);
 
   if (m->mode == 2) return 1;
   if (m->mode == 3) return -1;
@@ -156,7 +170,7 @@ static int pkt_mock_submit(
     *resp_bytes_out = KWFEX_THUNK_V1_RESP_BYTES;
     return 0;
   }
-  if (m->mode == 8 && m->submits == 2u) {
+  if (m->mode == 8 && seq == 2u) {
     build_resp(resp, KWFEX_THUNK_V1_STATUS_GUEST_FAULT, op, 0u);
     *resp_bytes_out = KWFEX_THUNK_V1_RESP_BYTES;
     return 0;
@@ -179,6 +193,16 @@ static int pkt_mock_submit(
     *resp_bytes_out = KWFEX_THUNK_V1_RESP_BYTES;
     return 0;
   }
+  if (m->mode == 12) {
+    errno = EIO;
+    if ((seq % 13u) == 0u) return -1;
+    if ((seq % 11u) == 0u) return 1;
+    if ((seq % 7u) == 0u) {
+      build_resp(resp, KWFEX_THUNK_V1_STATUS_GUEST_FAULT, op, 0u);
+      *resp_bytes_out = KWFEX_THUNK_V1_RESP_BYTES;
+      return 0;
+    }
+  }
 
   const Bytef *buf = (const Bytef *)(uintptr_t)addr;
   uint32_t out = (op == KWFEX_THUNK_V1_OP_CRC32)
@@ -190,16 +214,15 @@ static int pkt_mock_submit(
 }
 
 static void test_golden_wire_codec(void) {
-  /* Golden 32-byte LE request for CRC32 matching THUNK-ABI-CONTRACT-V1.md. */
   static const uint8_t kGoldenCrcReq[32] = {
-      0x4b, 0x57, 0x54, 0x4b,             /* "KWTK" */
-      0x01, 0x00,                         /* abi_version = 1 */
-      0x01, 0x00,                         /* op_id = 1 (CRC32) */
-      0x00, 0x00, 0x00, 0x00,             /* flags = 0 */
-      0x20, 0x00, 0x00, 0x00,             /* request_bytes = 32 */
-      0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, /* guest_buf_addr LE */
-      0x44, 0x33, 0x22, 0x11,             /* init_checksum LE */
-      0x09, 0x00, 0x00, 0x00              /* length = 9 */
+      0x4b, 0x57, 0x54, 0x4b,
+      0x01, 0x00,
+      0x01, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+      0x20, 0x00, 0x00, 0x00,
+      0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+      0x44, 0x33, 0x22, 0x11,
+      0x09, 0x00, 0x00, 0x00
   };
   uint8_t req[32];
   memset(req, 0xff, sizeof(req));
@@ -208,13 +231,11 @@ static void test_golden_wire_codec(void) {
             0x0102030405060708ULL, 0x11223344u, 9u) == KWFEX_THUNK_V1_STATUS_OK);
   CHECK(memcmp(req, kGoldenCrcReq, 32) == 0);
 
-  /* Verbatim addr==0, len>0 encoding (ordinary guest address). */
   CHECK(kwfex_thunk_guest_v1_encode_request(
             req, sizeof(req), KWFEX_THUNK_V1_OP_ADLER32, 0u,
             0ULL, 1u, 16u) == KWFEX_THUNK_V1_STATUS_OK);
   CHECK(rd_u16(req + 6) == 2u && rd_u64(req + 16) == 0ULL && rd_u32(req + 28) == 16u);
 
-  /* Bounds / flags / overflow / capacity rejections. */
   CHECK(kwfex_thunk_guest_v1_encode_request(
             req, 31u, KWFEX_THUNK_V1_OP_CRC32, 0u, 0x1000u, 0u, 4u) ==
         KWFEX_THUNK_V1_STATUS_TRUNCATED_PACKET);
@@ -234,15 +255,14 @@ static void test_golden_wire_codec(void) {
             req, sizeof(req), KWFEX_THUNK_V1_OP_CRC32, 0u, UINT64_MAX - 3ULL, 0u, 5u) ==
         KWFEX_THUNK_V1_STATUS_ADDR_OVERFLOW);
 
-  /* Golden 20-byte LE response decode. */
   static const uint8_t kGoldenOkResp[20] = {
-      0x4b, 0x57, 0x54, 0x4b,             /* "KWTK" */
-      0x01, 0x00,                         /* abi_version = 1 */
-      0x00, 0x00,                         /* status = OK (0) */
-      0x01, 0x00,                         /* op_id = 1 (CRC32) */
-      0x00, 0x00,                         /* reserved = 0 */
-      0x14, 0x00, 0x00, 0x00,             /* response_bytes = 20 */
-      0x26, 0x39, 0xf4, 0xcb              /* 0xcbf43926 LE */
+      0x4b, 0x57, 0x54, 0x4b,
+      0x01, 0x00,
+      0x00, 0x00,
+      0x01, 0x00,
+      0x00, 0x00,
+      0x14, 0x00, 0x00, 0x00,
+      0x26, 0x39, 0xf4, 0xcb
   };
   uint16_t op = 0u, st = 0u;
   uint32_t ck = 0u;
@@ -252,11 +272,239 @@ static void test_golden_wire_codec(void) {
   CHECK(op == KWFEX_THUNK_V1_OP_CRC32 && st == KWFEX_THUNK_V1_STATUS_OK && ck == 0xcbf43926u);
 }
 
+static void test_unresolved_fallback_and_errno(void) {
+  const Bytef *kCrcVec = (const Bytef *)"123456789";
+  const Bytef *kAdlerVec = (const Bytef *)"Wikipedia";
+  kwfex_thunk_guest_config_t cfg;
+  kwfex_thunk_guest_stats_t st;
+  kwfex_thunk_test_transport_t ttp;
+  pkt_mock_ctx_t mctx;
+  uLong val = 0UL;
+
+  /* All fallback function pointers NULL: simulates RTLD_NEXT returning NULL. */
+  kwfex_thunk_guest_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+
+  errno = EPROTO;
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, kCrcVec, 9u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(errno == EPROTO);
+  CHECK(val == 0xcbf43926UL);
+
+  errno = EPROTO;
+  CHECK(kwfex_thunk_crc32_z_ex(0x12345678UL, kCrcVec, 9u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(errno == EPROTO);
+  CHECK(val == ref_crc32_raw(0x12345678UL, kCrcVec, 9u));
+
+  errno = EPROTO;
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, kAdlerVec, 9u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(errno == EPROTO);
+  CHECK(val == 0x11e60398UL);
+
+  errno = EPROTO;
+  CHECK(kwfex_thunk_adler32_z_ex(0x00ab00cdUL, kAdlerVec, 9u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(errno == EPROTO);
+  CHECK(val == ref_adler32_raw(0x00ab00cdUL, kAdlerVec, 9u));
+
+  CHECK(kwfex_thunk_crc32(123UL, Z_NULL, 0u) == 0UL);
+  CHECK(kwfex_thunk_adler32(123UL, Z_NULL, 0u) == 1UL);
+  CHECK(kwfex_thunk_crc32(0x12345678UL, kCrcVec, 0u) == 0x12345678UL);
+  CHECK(kwfex_thunk_adler32(0x12345678UL, kAdlerVec, 0u) == 0x12345678UL);
+
+  kwfex_thunk_guest_get_stats(&st);
+  CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+  CHECK(st.fallback_disabled == 8u && st.fallback_builtin_sw == 8u);
+
+  /* Enabled with NULL transport and NULL fallbacks: must compute exact checksum. */
+  cfg.enabled = 1;
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  errno = EPROTO;
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, kCrcVec, 9u, &val) == KWFEX_THUNK_STATUS_UNAVAILABLE);
+  CHECK(errno == EPROTO && val == 0xcbf43926UL);
+  errno = EPROTO;
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, kAdlerVec, 9u, &val) == KWFEX_THUNK_STATUS_UNAVAILABLE);
+  CHECK(errno == EPROTO && val == 0x11e60398UL);
+
+  /* Mock transport that clobbers errno on both OK and error paths. */
+  memset(&mctx, 0, sizeof(mctx));
+  mctx.clobber_errno = 1;
+  ttp.ctx = &mctx;
+  ttp.submit_packet = pkt_mock_submit;
+  CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+
+  errno = EPROTO;
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, kCrcVec, 9u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(errno == EPROTO && val == 0xcbf43926UL);
+
+  mctx.mode = 3;
+  errno = EPROTO;
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, kAdlerVec, 9u, &val) == KWFEX_THUNK_STATUS_TRANSPORT_ERROR);
+  CHECK(errno == EPROTO && val == 0x11e60398UL);
+
+  kwfex_thunk_guest_clear_test_transport();
+}
+
+enum {
+  K_MT_THREADS = 8,
+  K_MT_ITERS = 250,
+  K_RECFG_READERS = 4,
+  K_RECFG_ITERS = 500
+};
+
+typedef struct mt_worker_arg {
+  int tid;
+  int iters;
+  int allow_thunk_status;
+} mt_worker_arg_t;
+
+static void *mt_checksum_worker(void *argp) {
+  const mt_worker_arg_t *arg = (const mt_worker_arg_t *)argp;
+  const Bytef *kCrcVec = (const Bytef *)"123456789";
+  const Bytef *kAdlerVec = (const Bytef *)"Wikipedia";
+  const int expected_errno = 1000 + arg->tid;
+
+  for (int i = 0; i < arg->iters; ++i) {
+    uLong val = 0UL;
+    errno = expected_errno;
+    int rc;
+    if (((arg->tid + i) & 1) == 0) {
+      rc = kwfex_thunk_crc32_z_ex(0UL, kCrcVec, 9u, &val);
+      CHECK(val == 0xcbf43926UL);
+    } else {
+      rc = kwfex_thunk_adler32_z_ex(1UL, kAdlerVec, 9u, &val);
+      CHECK(val == 0x11e60398UL);
+    }
+    CHECK(errno == expected_errno);
+    if (!arg->allow_thunk_status) {
+      CHECK(rc == KWFEX_THUNK_STATUS_DISABLED);
+    }
+  }
+  return NULL;
+}
+
+typedef struct recfg_arg {
+  _Atomic int stop;
+  pkt_mock_ctx_t *mctx;
+} recfg_arg_t;
+
+static void *mt_reconfig_worker(void *argp) {
+  recfg_arg_t *ra = (recfg_arg_t *)argp;
+  kwfex_thunk_guest_config_t cfg;
+  kwfex_thunk_test_transport_t ttp;
+  memset(&cfg, 0, sizeof(cfg));
+  ttp.ctx = ra->mctx;
+  ttp.submit_packet = pkt_mock_submit;
+
+  int step = 0;
+  while (!atomic_load_explicit(&ra->stop, memory_order_acquire)) {
+    cfg.enabled = (step & 1);
+    cfg.max_chunk_bytes = (uint64_t)((step % 3 == 0) ? 3u : ((step % 3 == 1) ? 7u : 0u));
+    if (step & 2) {
+      cfg.fallbacks.crc32_z_fn = ref_crc32;
+      cfg.fallbacks.adler32_z_fn = ref_adler32;
+    } else {
+      cfg.fallbacks.crc32_z_fn = NULL;
+      cfg.fallbacks.adler32_z_fn = NULL;
+    }
+    CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+    if (step & 4) {
+      CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+    } else {
+      kwfex_thunk_guest_clear_test_transport();
+    }
+    step++;
+  }
+  return NULL;
+}
+
+static void test_multithreaded_stress(void) {
+  kwfex_thunk_guest_config_t cfg;
+  kwfex_thunk_guest_stats_t st;
+  kwfex_thunk_test_transport_t ttp;
+  pkt_mock_ctx_t mctx;
+  pthread_t threads[K_MT_THREADS];
+  mt_worker_arg_t args[K_MT_THREADS];
+
+  /* Phase A: Concurrent disabled calls with NULL fallbacks (builtin SW + atomic accounting). */
+  kwfex_thunk_guest_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  for (int t = 0; t < K_MT_THREADS; ++t) {
+    args[t].tid = t;
+    args[t].iters = K_MT_ITERS;
+    args[t].allow_thunk_status = 0;
+    CHECK(pthread_create(&threads[t], NULL, mt_checksum_worker, &args[t]) == 0);
+  }
+  for (int t = 0; t < K_MT_THREADS; ++t) {
+    CHECK(pthread_join(threads[t], NULL) == 0);
+  }
+  kwfex_thunk_guest_get_stats(&st);
+  const uint64_t expected_a = (uint64_t)K_MT_THREADS * (uint64_t)K_MT_ITERS;
+  CHECK(st.calls_total == expected_a);
+  CHECK(st.fallback_disabled == expected_a);
+  CHECK(st.fallback_builtin_sw == expected_a);
+  CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+
+  /* Phase B: Concurrent enabled calls with periodic faults/unavailable/errors + errno clobber. */
+  kwfex_thunk_guest_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  memset(&mctx, 0, sizeof(mctx));
+  cfg.enabled = 1;
+  cfg.max_chunk_bytes = 4u;
+  cfg.fallbacks.crc32_z_fn = ref_crc32;
+  cfg.fallbacks.adler32_z_fn = ref_adler32;
+  mctx.mode = 12;
+  ttp.ctx = &mctx;
+  ttp.submit_packet = pkt_mock_submit;
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+  for (int t = 0; t < K_MT_THREADS; ++t) {
+    args[t].tid = t;
+    args[t].iters = K_MT_ITERS;
+    args[t].allow_thunk_status = 1;
+    CHECK(pthread_create(&threads[t], NULL, mt_checksum_worker, &args[t]) == 0);
+  }
+  for (int t = 0; t < K_MT_THREADS; ++t) {
+    CHECK(pthread_join(threads[t], NULL) == 0);
+  }
+  kwfex_thunk_guest_get_stats(&st);
+  CHECK(st.calls_total == expected_a);
+  CHECK(st.calls_total ==
+        st.thunk_ok + st.fallback_guest_fault + st.fallback_unavailable + st.fallback_transport_error);
+  CHECK(st.thunk_ok > 0u && st.fallback_guest_fault > 0u &&
+        st.fallback_unavailable > 0u && st.fallback_transport_error > 0u);
+
+  /* Phase C: Concurrent configure/test-transport toggling alongside readers. */
+  kwfex_thunk_guest_reset();
+  memset(&mctx, 0, sizeof(mctx));
+  mctx.mode = 12;
+  recfg_arg_t rarg;
+  atomic_init(&rarg.stop, 0);
+  rarg.mctx = &mctx;
+  pthread_t recfg_thread;
+  CHECK(pthread_create(&recfg_thread, NULL, mt_reconfig_worker, &rarg) == 0);
+  for (int t = 0; t < K_RECFG_READERS; ++t) {
+    args[t].tid = t;
+    args[t].iters = K_RECFG_ITERS;
+    args[t].allow_thunk_status = 1;
+    CHECK(pthread_create(&threads[t], NULL, mt_checksum_worker, &args[t]) == 0);
+  }
+  for (int t = 0; t < K_RECFG_READERS; ++t) {
+    CHECK(pthread_join(threads[t], NULL) == 0);
+  }
+  atomic_store_explicit(&rarg.stop, 1, memory_order_release);
+  CHECK(pthread_join(recfg_thread, NULL) == 0);
+  kwfex_thunk_guest_get_stats(&st);
+  CHECK(st.calls_total == (uint64_t)K_RECFG_READERS * (uint64_t)K_RECFG_ITERS);
+  kwfex_thunk_guest_clear_test_transport();
+}
+
 int main(void) {
   const Bytef *kCrcVec = (const Bytef *)"123456789";
   const Bytef *kAdlerVec = (const Bytef *)"Wikipedia";
   kwfex_thunk_guest_stats_t st;
   kwfex_thunk_guest_config_t cfg;
+  kwfex_thunk_test_transport_t ttp;
   pkt_mock_ctx_t mctx;
   uLong val = 0UL;
 
@@ -282,29 +530,31 @@ int main(void) {
 
   /* 2. Enabled with NULL transport: explicit unavailable fallback. */
   kwfex_thunk_guest_reset();
-  g_orig_crc_calls = 0u;
+  atomic_store(&g_orig_crc_calls, 0u);
   cfg.enabled = 1;
   CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
   CHECK(kwfex_thunk_crc32_z_ex(0UL, kCrcVec, 9u, &val) == KWFEX_THUNK_STATUS_UNAVAILABLE);
-  CHECK(val == 0xcbf43926UL && g_orig_crc_calls == 1u);
+  CHECK(val == 0xcbf43926UL && atomic_load(&g_orig_crc_calls) == 1u);
   kwfex_thunk_guest_get_stats(&st);
   CHECK(st.thunk_ok == 0u && st.fallback_unavailable == 1u);
 
-  /* 3. Enabled with v1 wire packet adapter + chunking (max_chunk_bytes=4). */
+  /* 3. Enabled with test-only v1 wire packet adapter + chunking (max_chunk_bytes=4). */
   kwfex_thunk_guest_reset();
   memset(&mctx, 0, sizeof(mctx));
-  g_orig_crc_calls = 0u;
-  g_orig_adler_calls = 0u;
+  atomic_store(&g_orig_crc_calls, 0u);
+  atomic_store(&g_orig_adler_calls, 0u);
   cfg.enabled = 1;
   cfg.max_chunk_bytes = 4u;
-  cfg.transport.ctx = &mctx;
-  cfg.transport.submit_packet = pkt_mock_submit;
+  ttp.ctx = &mctx;
+  ttp.submit_packet = pkt_mock_submit;
   CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
   CHECK(kwfex_thunk_crc32_z_ex(0UL, kCrcVec, 9u, &val) == KWFEX_THUNK_STATUS_OK);
   CHECK(val == 0xcbf43926UL);
   CHECK(kwfex_thunk_adler32_z_ex(1UL, kAdlerVec, 9u, &val) == KWFEX_THUNK_STATUS_OK);
   CHECK(val == 0x11e60398UL);
-  CHECK(g_orig_crc_calls == 0u && g_orig_adler_calls == 0u && mctx.submits == 6u);
+  CHECK(atomic_load(&g_orig_crc_calls) == 0u && atomic_load(&g_orig_adler_calls) == 0u);
+  CHECK(atomic_load(&mctx.submits) == 6u);
   kwfex_thunk_guest_get_stats(&st);
   CHECK(st.thunk_ok == 2u && st.thunk_chunks == 6u && st.bytes_thunked == 18u);
 
@@ -313,12 +563,12 @@ int main(void) {
   Bytef *big = (Bytef *)malloc(big_len);
   CHECK(big != NULL);
   memset(big, 0x41, big_len);
-  cfg.max_chunk_bytes = (uint64_t)KWFEX_THUNK_V1_MAX_LEN * 4u; /* must clamp to 1 MiB */
-  mctx.submits = 0u;
+  cfg.max_chunk_bytes = (uint64_t)KWFEX_THUNK_V1_MAX_LEN * 4u;
+  atomic_store(&mctx.submits, 0u);
   CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
   CHECK(kwfex_thunk_adler32_z_ex(1UL, big, big_len, &val) == KWFEX_THUNK_STATUS_OK);
   CHECK(val == ref_adler32_raw(1UL, big, big_len));
-  CHECK(mctx.submits == 2u && mctx.last_len == 17u);
+  CHECK(atomic_load(&mctx.submits) == 2u && atomic_load(&mctx.last_len) == 17u);
   free(big);
 
   /* 5. Every non-OK wire status (1..13) falls back cleanly without claiming thunk. */
@@ -327,11 +577,11 @@ int main(void) {
   for (uint16_t ws = 1u; ws <= 13u; ++ws) {
     mctx.mode = 1;
     mctx.force_status = ws;
-    g_orig_crc_calls = 0u;
+    atomic_store(&g_orig_crc_calls, 0u);
     int rc = kwfex_thunk_crc32_z_ex(0UL, kCrcVec, 9u, &val);
     CHECK(rc != KWFEX_THUNK_STATUS_OK);
     CHECK(val == 0xcbf43926UL);
-    CHECK(g_orig_crc_calls == 1u);
+    CHECK(atomic_load(&g_orig_crc_calls) == 1u);
     kwfex_thunk_guest_get_stats(&st);
     CHECK(st.thunk_ok == ok_before);
     CHECK(st.last_wire_status == ws);
@@ -341,14 +591,14 @@ int main(void) {
   const int bad_modes[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
   for (size_t i = 0; i < sizeof(bad_modes) / sizeof(bad_modes[0]); ++i) {
     mctx.mode = bad_modes[i];
-    mctx.submits = 0u;
-    g_orig_crc_calls = 0u;
+    atomic_store(&mctx.submits, 0u);
+    atomic_store(&g_orig_crc_calls, 0u);
     cfg.max_chunk_bytes = 4u;
     CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
     int rc = kwfex_thunk_crc32_z_ex(0UL, kCrcVec, 9u, &val);
     CHECK(rc != KWFEX_THUNK_STATUS_OK);
     CHECK(val == 0xcbf43926UL);
-    CHECK(g_orig_crc_calls == 1u);
+    CHECK(atomic_load(&g_orig_crc_calls) == 1u);
     kwfex_thunk_guest_get_stats(&st);
     CHECK(st.thunk_ok == ok_before);
   }
@@ -357,6 +607,9 @@ int main(void) {
   CHECK(kwfex_thunk_crc32_z_ex(0x12345678UL, kCrcVec, 0u, &val) == KWFEX_THUNK_STATUS_OK);
   CHECK(val == 0x12345678UL);
 
-  puts("PASS [H3_THUNK_GUEST_V1] golden_wire=1 cap_1mib_chunk=1 statuses_1_to_13=1 corrupt_resp=1 fallback_strict=1");
+  test_unresolved_fallback_and_errno();
+  test_multithreaded_stress();
+
+  puts("PASS [H3_THUNK_GUEST_V1] golden_wire=1 cap_1mib_chunk=1 statuses_1_to_13=1 corrupt_resp=1 fallback_strict=1 builtin_fallback=1 errno_preserved=1 mt_stress=1 test_hook_sep=1");
   return 0;
 }

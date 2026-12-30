@@ -4,14 +4,20 @@
  * (crc32 / adler32) with ordinary zlib ABI and C1 v1 wire-packet adapter
  * (THUNK-ABI-CONTRACT-V1.md).
  *
- * Design invariants (UPSTREAM-THUNK-20261230 + THUNK-ABI-CONTRACT-V1):
+ * Design invariants (UPSTREAM-THUNK-20261230 + UPSTREAM-INTEGRATION-01):
  * - Default DISABLED; disabled baseline always routes to original guest libz.
- * - Explicit unavailable / fault / reject fallback back to original guest
- *   libz; fallback calls are NEVER counted as thunk successes.
+ * - Explicit unavailable / fault / error fallback back to original guest
+ *   libz; if RTLD_NEXT failed to resolve an entry, a self-contained MIT IEEE
+ *   CRC32 / Adler32 fallback runs so nonempty inputs NEVER return the seed as
+ *   success. Fallback calls are NEVER counted as thunk successes.
+ * - Thread-safe configuration snapshot (pthread_mutex_t) and C11 _Atomic
+ *   accounting counters; errno is preserved across wrapper/init calls.
  * - No global opcode takeover, no FEX/wafex dependency, no kernel ABI change.
  * - Wire packet is byte-by-byte LE (32 B request / 20 B response, magic "KWTK",
  *   abi_version=1, hard bound 1,048,576 B); zero host pointers or callback IDs.
- * - Transport mechanism remains reserved behind pluggable hooks.
+ * - Production transport hook (opt-in synchronous Linux x86-64 seam owned by
+ *   Desktop for eventual kwemu integration) is strictly separated from
+ *   unit-test hooks (compiled only under KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS).
  */
 #ifndef KWFEX_ZLIB_THUNK_H
 #define KWFEX_ZLIB_THUNK_H
@@ -64,10 +70,11 @@ typedef size_t z_size_t;
 #define KWFEX_THUNK_GUEST_CONTRACT_VERSION KWFEX_THUNK_V1_ABI_VERSION
 #define KWFEX_THUNK_GUEST_DEFAULT_MAX_CHUNK_BYTES KWFEX_THUNK_V1_MAX_LEN
 
-typedef enum kwfex_thunk_op {
-  KWFEX_THUNK_OP_CRC32 = 1u,
-  KWFEX_THUNK_OP_ADLER32 = 2u,
-} kwfex_thunk_op_t;
+/* Namespaced guest-local op enum (avoids colliding with thunk/abi or thunk/service). */
+typedef enum kwfex_thunk_guest_op {
+  KWFEX_THUNK_GUEST_OP_CRC32 = 1u,
+  KWFEX_THUNK_GUEST_OP_ADLER32 = 2u,
+} kwfex_thunk_guest_op_t;
 
 typedef enum kwfex_thunk_status {
   KWFEX_THUNK_STATUS_OK = 0,
@@ -82,21 +89,10 @@ typedef enum kwfex_thunk_status {
 } kwfex_thunk_status_t;
 
 /*
- * Width-independent local call descriptor (never serialized via struct cast).
- */
-typedef struct kwfex_thunk_call_desc {
-  uint32_t version;
-  uint32_t op;
-  uint32_t seed;
-  uint32_t reserved;
-  uint64_t guest_buf_addr;
-  uint64_t len;
-} kwfex_thunk_call_desc_t;
-
-/*
- * Reserved v1 byte-packet transport hook (preferred):
+ * Production opt-in synchronous Linux x86-64 v1 byte-packet transport hook:
  *   Receives an exact 32-byte LE request packet and writes the 20-byte LE
- *   response packet + *resp_bytes_out.
+ *   response packet + *resp_bytes_out. Desktop owns wiring the eventual kwemu
+ *   hook; the preload shim leaves this NULL by default.
  *   Return value:
  *     0  -> response bytes are present in resp[0..*resp_bytes_out)
  *    >0  -> explicit unavailable (fall back to original guest libz)
@@ -109,19 +105,9 @@ typedef int (*kwfex_thunk_submit_packet_fn)(
     uint8_t resp[KWFEX_THUNK_V1_RESP_BYTES],
     uint32_t *resp_bytes_out);
 
-/*
- * Optional descriptor transport hook (used only when submit_packet is NULL).
- *   0 -> executed; 1 -> unavailable; <0 -> transport error.
- */
-typedef int (*kwfex_thunk_submit_fn)(
-    void *ctx,
-    const kwfex_thunk_call_desc_t *desc,
-    uint32_t *out_checksum);
-
 typedef struct kwfex_thunk_transport {
   void *ctx;
   kwfex_thunk_submit_packet_fn submit_packet;
-  kwfex_thunk_submit_fn submit;
 } kwfex_thunk_transport_t;
 
 /* Original guest libz fallback entry points (ordinary zlib ABI). */
@@ -149,6 +135,7 @@ typedef struct kwfex_thunk_guest_config {
   kwfex_thunk_guest_fallbacks_t fallbacks;
 } kwfex_thunk_guest_config_t;
 
+/* Plain snapshot returned by kwfex_thunk_guest_get_stats() from C11 atomics. */
 typedef struct kwfex_thunk_guest_stats {
   uint64_t calls_total;
   uint64_t thunk_ok;
@@ -164,6 +151,8 @@ typedef struct kwfex_thunk_guest_stats {
   uint64_t bytes_fallback;
   int last_status;
   uint16_t last_wire_status;
+  /* Count of fallback calls served by builtin MIT IEEE CRC32/Adler32 (unresolved RTLD_NEXT). */
+  uint64_t fallback_builtin_sw;
 } kwfex_thunk_guest_stats_t;
 
 /*
@@ -188,13 +177,28 @@ uint16_t kwfex_thunk_guest_v1_decode_response(
     uint16_t *out_status,
     uint32_t *out_result_checksum);
 
-/* Explicit lifecycle / configuration (default global state is disabled). */
+/* Explicit thread-safe lifecycle / configuration (default global state is disabled). */
 void kwfex_thunk_guest_reset(void);
 int kwfex_thunk_guest_configure(const kwfex_thunk_guest_config_t *cfg);
 void kwfex_thunk_guest_get_stats(kwfex_thunk_guest_stats_t *out_stats);
 int kwfex_thunk_guest_is_enabled(void);
 
-/* Ordinary zlib ABI wrappers. */
+#ifdef KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS
+/*
+ * Test-only transport seam (strictly excluded from production preload .so
+ * builds). Allows unit tests to inject mock packet responders without mutating
+ * the production kwfex_thunk_transport_t contract.
+ */
+typedef struct kwfex_thunk_test_transport {
+  void *ctx;
+  kwfex_thunk_submit_packet_fn submit_packet;
+} kwfex_thunk_test_transport_t;
+
+int kwfex_thunk_guest_set_test_transport(const kwfex_thunk_test_transport_t *test_transport);
+void kwfex_thunk_guest_clear_test_transport(void);
+#endif /* KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS */
+
+/* Ordinary zlib ABI wrappers (thread-safe, errno-preserving). */
 uLong kwfex_thunk_crc32(uLong crc, const Bytef *buf, uInt len);
 uLong kwfex_thunk_crc32_z(uLong crc, const Bytef *buf, z_size_t len);
 uLong kwfex_thunk_adler32(uLong adler, const Bytef *buf, uInt len);

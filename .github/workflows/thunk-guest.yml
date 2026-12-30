@@ -26,23 +26,39 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build and run thunk/guest unit tests (disabled-first + mock transport)
+      - name: Build and run thunk/guest unit + pthread stress tests
         run: |
           set -euo pipefail
-          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 \
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+            -DKWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS \
             thunk/guest/kwfex_zlib_thunk.c thunk/guest/test_thunk_guest.c \
             -o "$RUNNER_TEMP/test_thunk_guest"
           "$RUNNER_TEMP/test_thunk_guest"
-      - name: Compile-check optional x86-64 preload shim (zero FEX/wafex symbols)
+      - name: Compile-check production x86-64 preload shim and run concurrent LD_PRELOAD tests
         run: |
           set -euo pipefail
-          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared \
             -DKWFEX_THUNK_EXPORT_ZLIB_SYMBOLS \
             thunk/guest/kwfex_zlib_thunk.c thunk/guest/kwfex_zlib_preload.c -ldl \
             -o "$RUNNER_TEMP/libkwfex_zlib_thunk.so"
           ! nm -u "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eqi 'wafex|fex'
+          ! nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq 'test_transport'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T crc32_z$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T adler32$'
           nm -D --defined-only "$RUNNER_TEMP/libkwfex_zlib_thunk.so" | grep -Eq ' T adler32_z$'
-          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }}"
+
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+            thunk/guest/test_preload_mt.c -ldl \
+            -o "$RUNNER_TEMP/test_preload_mt"
+
+          # Case 1: unresolved RTLD_NEXT (no libz loaded) — exercises builtin MIT fallback + errno + pthread_once
+          KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so" "$RUNNER_TEMP/test_preload_mt"
+          KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so" "$RUNNER_TEMP/test_preload_mt"
+
+          # Case 2: real system libz.so.1 loaded after shim — exercises RTLD_NEXT resolution + errno + pthread_once
+          LIBZ_PATH="$(ldconfig -p | awk '/libz\.so\.1 \(/{print $NF; exit}')"
+          test -n "$LIBZ_PATH"
+          KWFEX_THUNK_ZLIB=0 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          KWFEX_THUNK_ZLIB=1 LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }} libz=$LIBZ_PATH"

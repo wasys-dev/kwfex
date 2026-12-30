@@ -1,11 +1,68 @@
 /* SPDX-License-Identifier: MIT */
 #include "kwfex_zlib_thunk.h"
 
+#include <errno.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 
-static kwfex_thunk_guest_config_t g_cfg;
-static kwfex_thunk_guest_stats_t g_stats;
+typedef struct kwfex_thunk_guest_atomic_stats {
+  _Atomic uint64_t calls_total;
+  _Atomic uint64_t thunk_ok;
+  _Atomic uint64_t thunk_chunks;
+  _Atomic uint64_t bytes_thunked;
+  _Atomic uint64_t fallback_disabled;
+  _Atomic uint64_t fallback_unavailable;
+  _Atomic uint64_t fallback_guest_fault;
+  _Atomic uint64_t fallback_invalid;
+  _Atomic uint64_t fallback_overflow;
+  _Atomic uint64_t fallback_bad_response;
+  _Atomic uint64_t fallback_transport_error;
+  _Atomic uint64_t bytes_fallback;
+  _Atomic int last_status;
+  _Atomic uint16_t last_wire_status;
+  _Atomic uint64_t fallback_builtin_sw;
+} kwfex_thunk_guest_atomic_stats_t;
+
+static pthread_mutex_t g_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
+static kwfex_thunk_guest_config_t g_cfg = {
+    .enabled = 0,
+    .max_chunk_bytes = KWFEX_THUNK_V1_MAX_LEN,
+};
+#ifdef KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS
+static kwfex_thunk_test_transport_t g_test_transport;
+#endif
+static kwfex_thunk_guest_atomic_stats_t g_stats;
+
+static void stat_inc(_Atomic uint64_t *counter, uint64_t delta) {
+  (void)atomic_fetch_add_explicit(counter, delta, memory_order_relaxed);
+}
+
+static void stat_set_status(int st, uint16_t wire_st) {
+  atomic_store_explicit(&g_stats.last_status, st, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.last_wire_status, wire_st, memory_order_relaxed);
+}
+
+static void snapshot_config(
+    kwfex_thunk_guest_config_t *cfg_out,
+    kwfex_thunk_transport_t *tp_out) {
+  pthread_mutex_lock(&g_cfg_lock);
+  *cfg_out = g_cfg;
+  *tp_out = g_cfg.transport;
+#ifdef KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS
+  if (g_test_transport.submit_packet) {
+    tp_out->ctx = g_test_transport.ctx;
+    tp_out->submit_packet = g_test_transport.submit_packet;
+  }
+#endif
+  pthread_mutex_unlock(&g_cfg_lock);
+
+  if (cfg_out->max_chunk_bytes == 0u ||
+      cfg_out->max_chunk_bytes > (uint64_t)KWFEX_THUNK_V1_MAX_LEN) {
+    cfg_out->max_chunk_bytes = (uint64_t)KWFEX_THUNK_V1_MAX_LEN;
+  }
+}
 
 static void write_u16_le(uint8_t *p, uint16_t v) {
   p[0] = (uint8_t)(v & 0xffu);
@@ -153,68 +210,145 @@ uint16_t kwfex_thunk_guest_v1_decode_response(
   return KWFEX_THUNK_V1_STATUS_OK;
 }
 
-static uLong call_fallback_crc32(uLong crc, const Bytef *buf, z_size_t len) {
-  if (g_cfg.fallbacks.crc32_z_fn) {
-    return g_cfg.fallbacks.crc32_z_fn(crc, buf, len);
+/*
+ * Self-contained MIT IEEE 802.3 CRC32 fallback used strictly when no original
+ * guest libz entry resolved (never counted as thunk success).
+ */
+static uLong builtin_crc32_ieee(uLong crc, const Bytef *buf, z_size_t len) {
+  if (buf == Z_NULL) {
+    return 0UL;
   }
-  if (g_cfg.fallbacks.crc32_fn) {
+  if (len == 0u) {
+    return (uLong)(uint32_t)crc;
+  }
+  uint32_t c = (uint32_t)crc ^ 0xffffffffu;
+  for (z_size_t i = 0u; i < len; ++i) {
+    c ^= (uint32_t)buf[i];
+    for (unsigned b = 0u; b < 8u; ++b) {
+      uint32_t mask = 0u - (c & 1u);
+      c = (c >> 1) ^ (0xedb88320u & mask);
+    }
+  }
+  return (uLong)(c ^ 0xffffffffu);
+}
+
+/*
+ * Self-contained MIT Adler32 fallback used strictly when no original guest libz
+ * entry resolved (never counted as thunk success).
+ */
+static uLong builtin_adler32(uLong adler, const Bytef *buf, z_size_t len) {
+  enum { K_ADLER_MOD = 65521u, K_ADLER_NMAX = 5552u };
+  if (buf == Z_NULL) {
+    return 1UL;
+  }
+  if (len == 0u) {
+    return (uLong)(uint32_t)adler;
+  }
+  uint32_t s1 = (uint32_t)(adler & 0xffffu) % K_ADLER_MOD;
+  uint32_t s2 = (uint32_t)((adler >> 16) & 0xffffu) % K_ADLER_MOD;
+  const Bytef *p = buf;
+  z_size_t rem = len;
+  while (rem > 0u) {
+    z_size_t n = (rem > (z_size_t)K_ADLER_NMAX) ? (z_size_t)K_ADLER_NMAX : rem;
+    rem -= n;
+    for (z_size_t i = 0u; i < n; ++i) {
+      s1 += (uint32_t)p[i];
+      s2 += s1;
+    }
+    p += n;
+    s1 %= K_ADLER_MOD;
+    s2 %= K_ADLER_MOD;
+  }
+  return (uLong)((s2 << 16) | s1);
+}
+
+static uLong call_fallback_crc32(
+    const kwfex_thunk_guest_fallbacks_t *fb,
+    uLong crc,
+    const Bytef *buf,
+    z_size_t len) {
+  if (fb->crc32_z_fn) {
+    return fb->crc32_z_fn(crc, buf, len);
+  }
+  if (fb->crc32_fn) {
     if (buf == Z_NULL) {
-      return g_cfg.fallbacks.crc32_fn(crc, Z_NULL, 0u);
+      return fb->crc32_fn(crc, Z_NULL, 0u);
     }
     const Bytef *p = buf;
     z_size_t rem = len;
     uLong acc = crc;
     while (rem > 0u) {
       uInt step = (rem > (z_size_t)UINT_MAX) ? UINT_MAX : (uInt)rem;
-      acc = g_cfg.fallbacks.crc32_fn(acc, p, step);
+      acc = fb->crc32_fn(acc, p, step);
       p += step;
       rem -= step;
     }
     return acc;
   }
-  return (buf == Z_NULL) ? 0UL : crc;
+  stat_inc(&g_stats.fallback_builtin_sw, 1u);
+  return builtin_crc32_ieee(crc, buf, len);
 }
 
-static uLong call_fallback_adler32(uLong adler, const Bytef *buf, z_size_t len) {
-  if (g_cfg.fallbacks.adler32_z_fn) {
-    return g_cfg.fallbacks.adler32_z_fn(adler, buf, len);
+static uLong call_fallback_adler32(
+    const kwfex_thunk_guest_fallbacks_t *fb,
+    uLong adler,
+    const Bytef *buf,
+    z_size_t len) {
+  if (fb->adler32_z_fn) {
+    return fb->adler32_z_fn(adler, buf, len);
   }
-  if (g_cfg.fallbacks.adler32_fn) {
+  if (fb->adler32_fn) {
     if (buf == Z_NULL) {
-      return g_cfg.fallbacks.adler32_fn(adler, Z_NULL, 0u);
+      return fb->adler32_fn(adler, Z_NULL, 0u);
     }
     const Bytef *p = buf;
     z_size_t rem = len;
     uLong acc = adler;
     while (rem > 0u) {
       uInt step = (rem > (z_size_t)UINT_MAX) ? UINT_MAX : (uInt)rem;
-      acc = g_cfg.fallbacks.adler32_fn(acc, p, step);
+      acc = fb->adler32_fn(acc, p, step);
       p += step;
       rem -= step;
     }
     return acc;
   }
-  return (buf == Z_NULL) ? 1UL : adler;
+  stat_inc(&g_stats.fallback_builtin_sw, 1u);
+  return builtin_adler32(adler, buf, len);
+}
+
+static uLong run_fallback(
+    int is_crc,
+    const kwfex_thunk_guest_fallbacks_t *fb,
+    uLong seed_in,
+    const Bytef *buf,
+    z_size_t len) {
+  return is_crc ? call_fallback_crc32(fb, seed_in, buf, len)
+                : call_fallback_adler32(fb, seed_in, buf, len);
 }
 
 static int map_and_count_wire_failure(uint16_t wire_status) {
-  g_stats.last_wire_status = wire_status;
+  int st_out;
   switch (wire_status) {
   case KWFEX_THUNK_V1_STATUS_DISABLED:
-    g_stats.fallback_disabled++;
-    return KWFEX_THUNK_STATUS_DISABLED;
+    stat_inc(&g_stats.fallback_disabled, 1u);
+    st_out = KWFEX_THUNK_STATUS_DISABLED;
+    break;
   case KWFEX_THUNK_V1_STATUS_UNAVAILABLE:
-    g_stats.fallback_unavailable++;
-    return KWFEX_THUNK_STATUS_UNAVAILABLE;
+    stat_inc(&g_stats.fallback_unavailable, 1u);
+    st_out = KWFEX_THUNK_STATUS_UNAVAILABLE;
+    break;
   case KWFEX_THUNK_V1_STATUS_GUEST_FAULT:
-    g_stats.fallback_guest_fault++;
-    return KWFEX_THUNK_STATUS_GUEST_FAULT;
+    stat_inc(&g_stats.fallback_guest_fault, 1u);
+    st_out = KWFEX_THUNK_STATUS_GUEST_FAULT;
+    break;
   case KWFEX_THUNK_V1_STATUS_BOUNDS_EXCEEDED:
-    g_stats.fallback_invalid++;
-    return KWFEX_THUNK_STATUS_BOUNDS_EXCEEDED;
+    stat_inc(&g_stats.fallback_invalid, 1u);
+    st_out = KWFEX_THUNK_STATUS_BOUNDS_EXCEEDED;
+    break;
   case KWFEX_THUNK_V1_STATUS_ADDR_OVERFLOW:
-    g_stats.fallback_overflow++;
-    return KWFEX_THUNK_STATUS_OVERFLOW;
+    stat_inc(&g_stats.fallback_overflow, 1u);
+    st_out = KWFEX_THUNK_STATUS_OVERFLOW;
+    break;
   case KWFEX_THUNK_V1_STATUS_INVALID_VERSION:
   case KWFEX_THUNK_V1_STATUS_INVALID_OP:
   case KWFEX_THUNK_V1_STATUS_INVALID_FLAGS:
@@ -224,9 +358,12 @@ static int map_and_count_wire_failure(uint16_t wire_status) {
   case KWFEX_THUNK_V1_STATUS_INVALID_ARGUMENT:
   case KWFEX_THUNK_V1_STATUS_INVALID_STATUS:
   default:
-    g_stats.fallback_bad_response++;
-    return KWFEX_THUNK_STATUS_BAD_RESPONSE;
+    stat_inc(&g_stats.fallback_bad_response, 1u);
+    st_out = KWFEX_THUNK_STATUS_BAD_RESPONSE;
+    break;
   }
+  stat_set_status(st_out, wire_status);
+  return st_out;
 }
 
 static int run_checksum(
@@ -235,79 +372,71 @@ static int run_checksum(
     const Bytef *buf,
     z_size_t len,
     uLong *out_val) {
+  const int saved_errno = errno;
   const int is_crc = (op == KWFEX_THUNK_V1_OP_CRC32);
-  uLong fallback_val = 0UL;
+  kwfex_thunk_guest_config_t cfg;
+  kwfex_thunk_transport_t tp;
+  uLong result_val = 0UL;
+  int st_out = KWFEX_THUNK_STATUS_OK;
 
-  g_stats.calls_total++;
+  snapshot_config(&cfg, &tp);
+  stat_inc(&g_stats.calls_total, 1u);
 
   /* Ordinary guest zlib ABI: NULL buffer always yields crc32=0, adler32=1. */
   if (buf == Z_NULL) {
-    fallback_val = is_crc ? call_fallback_crc32(seed_in, Z_NULL, 0u)
-                          : call_fallback_adler32(seed_in, Z_NULL, 0u);
-    if (out_val) *out_val = fallback_val;
-    g_stats.last_wire_status = g_cfg.enabled ? KWFEX_THUNK_V1_STATUS_OK
-                                             : KWFEX_THUNK_V1_STATUS_DISABLED;
-    if (!g_cfg.enabled) {
-      g_stats.fallback_disabled++;
-      g_stats.last_status = KWFEX_THUNK_STATUS_DISABLED;
+    result_val = run_fallback(is_crc, &cfg.fallbacks, seed_in, Z_NULL, 0u);
+    if (!cfg.enabled) {
+      stat_inc(&g_stats.fallback_disabled, 1u);
+      st_out = KWFEX_THUNK_STATUS_DISABLED;
+      stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_DISABLED);
     } else {
-      g_stats.last_status = KWFEX_THUNK_STATUS_OK;
+      st_out = KWFEX_THUNK_STATUS_OK;
+      stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_OK);
     }
-    return g_stats.last_status;
+    goto out;
   }
 
   /* Disabled baseline MUST always route cleanly to original guest libz. */
-  if (!g_cfg.enabled) {
-    g_stats.fallback_disabled++;
-    g_stats.bytes_fallback += (uint64_t)len;
-    g_stats.last_wire_status = KWFEX_THUNK_V1_STATUS_DISABLED;
-    g_stats.last_status = KWFEX_THUNK_STATUS_DISABLED;
-    fallback_val = is_crc ? call_fallback_crc32(seed_in, buf, len)
-                          : call_fallback_adler32(seed_in, buf, len);
-    if (out_val) *out_val = fallback_val;
-    return KWFEX_THUNK_STATUS_DISABLED;
+  if (!cfg.enabled) {
+    stat_inc(&g_stats.fallback_disabled, 1u);
+    stat_inc(&g_stats.bytes_fallback, (uint64_t)len);
+    st_out = KWFEX_THUNK_STATUS_DISABLED;
+    stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_DISABLED);
+    result_val = run_fallback(is_crc, &cfg.fallbacks, seed_in, buf, len);
+    goto out;
   }
 
   /* Zero-length non-NULL buffer preserves init checksum masked to 32 bits. */
   if (len == 0u) {
-    if (out_val) *out_val = (uLong)(uint32_t)seed_in;
-    g_stats.last_wire_status = KWFEX_THUNK_V1_STATUS_OK;
-    g_stats.last_status = KWFEX_THUNK_STATUS_OK;
-    return KWFEX_THUNK_STATUS_OK;
+    result_val = (uLong)(uint32_t)seed_in;
+    st_out = KWFEX_THUNK_STATUS_OK;
+    stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_OK);
+    goto out;
   }
 
-  /* Explicit unavailable path when neither transport hook is installed. */
-  if (!g_cfg.transport.submit_packet && !g_cfg.transport.submit) {
-    g_stats.fallback_unavailable++;
-    g_stats.bytes_fallback += (uint64_t)len;
-    g_stats.last_wire_status = KWFEX_THUNK_V1_STATUS_UNAVAILABLE;
-    g_stats.last_status = KWFEX_THUNK_STATUS_UNAVAILABLE;
-    fallback_val = is_crc ? call_fallback_crc32(seed_in, buf, len)
-                          : call_fallback_adler32(seed_in, buf, len);
-    if (out_val) *out_val = fallback_val;
-    return KWFEX_THUNK_STATUS_UNAVAILABLE;
+  /* Explicit unavailable path when no byte-packet transport hook is installed. */
+  if (!tp.submit_packet) {
+    stat_inc(&g_stats.fallback_unavailable, 1u);
+    stat_inc(&g_stats.bytes_fallback, (uint64_t)len);
+    st_out = KWFEX_THUNK_STATUS_UNAVAILABLE;
+    stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_UNAVAILABLE);
+    result_val = run_fallback(is_crc, &cfg.fallbacks, seed_in, buf, len);
+    goto out;
   }
 
   const uint64_t addr = (uint64_t)(uintptr_t)buf;
   const uint64_t total_len = (uint64_t)len;
   /* Fail closed on address + length wraparound before any transport call. */
   if (total_len > UINT64_MAX - addr) {
-    g_stats.fallback_overflow++;
-    g_stats.bytes_fallback += total_len;
-    g_stats.last_wire_status = KWFEX_THUNK_V1_STATUS_ADDR_OVERFLOW;
-    g_stats.last_status = KWFEX_THUNK_STATUS_OVERFLOW;
-    fallback_val = is_crc ? call_fallback_crc32(seed_in, buf, len)
-                          : call_fallback_adler32(seed_in, buf, len);
-    if (out_val) *out_val = fallback_val;
-    return KWFEX_THUNK_STATUS_OVERFLOW;
+    stat_inc(&g_stats.fallback_overflow, 1u);
+    stat_inc(&g_stats.bytes_fallback, total_len);
+    st_out = KWFEX_THUNK_STATUS_OVERFLOW;
+    stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_ADDR_OVERFLOW);
+    result_val = run_fallback(is_crc, &cfg.fallbacks, seed_in, buf, len);
+    goto out;
   }
 
-  /* Always enforce hard 1 MiB v1 wire cap per submission (chunk larger spans). */
-  uint64_t max_chunk = g_cfg.max_chunk_bytes;
-  if (max_chunk == 0u || max_chunk > (uint64_t)KWFEX_THUNK_V1_MAX_LEN) {
-    max_chunk = (uint64_t)KWFEX_THUNK_V1_MAX_LEN;
-  }
-
+  const uint64_t max_chunk = cfg.max_chunk_bytes;
   uint32_t acc = (uint32_t)seed_in;
   uint64_t offset = 0u;
   uint64_t chunks_done = 0u;
@@ -316,126 +445,153 @@ static int run_checksum(
     uint64_t rem = total_len - offset;
     uint32_t chunk = (uint32_t)((rem > max_chunk) ? max_chunk : rem);
     uint32_t chunk_out = 0u;
+    uint8_t req[KWFEX_THUNK_V1_REQ_BYTES];
+    uint8_t resp[KWFEX_THUNK_V1_RESP_BYTES];
+    uint32_t resp_bytes = 0u;
 
-    if (g_cfg.transport.submit_packet) {
-      uint8_t req[KWFEX_THUNK_V1_REQ_BYTES];
-      uint8_t resp[KWFEX_THUNK_V1_RESP_BYTES];
-      uint32_t resp_bytes = 0u;
-      uint16_t enc_rc = kwfex_thunk_guest_v1_encode_request(
-          req, sizeof(req), op, 0u, addr + offset, acc, chunk);
-      if (enc_rc != KWFEX_THUNK_V1_STATUS_OK) {
-        int st_out = map_and_count_wire_failure(enc_rc);
-        g_stats.bytes_fallback += total_len;
-        g_stats.last_status = st_out;
-        fallback_val = is_crc ? call_fallback_crc32(seed_in, buf, len)
-                              : call_fallback_adler32(seed_in, buf, len);
-        if (out_val) *out_val = fallback_val;
-        return st_out;
-      }
-
-      int rc = g_cfg.transport.submit_packet(
-          g_cfg.transport.ctx, req, KWFEX_THUNK_V1_REQ_BYTES, resp, &resp_bytes);
-      if (rc != 0) {
-        int st_out;
-        if (rc > 0) {
-          g_stats.fallback_unavailable++;
-          g_stats.last_wire_status = KWFEX_THUNK_V1_STATUS_UNAVAILABLE;
-          st_out = KWFEX_THUNK_STATUS_UNAVAILABLE;
-        } else {
-          g_stats.fallback_transport_error++;
-          g_stats.last_wire_status = KWFEX_THUNK_V1_STATUS_UNAVAILABLE;
-          st_out = KWFEX_THUNK_STATUS_TRANSPORT_ERROR;
-        }
-        g_stats.bytes_fallback += total_len;
-        g_stats.last_status = st_out;
-        fallback_val = is_crc ? call_fallback_crc32(seed_in, buf, len)
-                              : call_fallback_adler32(seed_in, buf, len);
-        if (out_val) *out_val = fallback_val;
-        return st_out;
-      }
-
-      uint16_t resp_op = 0u;
-      uint16_t resp_status = KWFEX_THUNK_V1_STATUS_INVALID_ARGUMENT;
-      uint16_t dec_rc = kwfex_thunk_guest_v1_decode_response(
-          resp, resp_bytes, op, &resp_op, &resp_status, &chunk_out);
-      if (dec_rc != KWFEX_THUNK_V1_STATUS_OK || resp_status != KWFEX_THUNK_V1_STATUS_OK) {
-        uint16_t fail_wire = (dec_rc != KWFEX_THUNK_V1_STATUS_OK) ? dec_rc : resp_status;
-        int st_out = map_and_count_wire_failure(fail_wire);
-        g_stats.bytes_fallback += total_len;
-        g_stats.last_status = st_out;
-        fallback_val = is_crc ? call_fallback_crc32(seed_in, buf, len)
-                              : call_fallback_adler32(seed_in, buf, len);
-        if (out_val) *out_val = fallback_val;
-        return st_out;
-      }
-      (void)resp_op;
-    } else {
-      kwfex_thunk_call_desc_t desc;
-      desc.version = KWFEX_THUNK_V1_ABI_VERSION;
-      desc.op = op;
-      desc.seed = acc;
-      desc.reserved = 0u;
-      desc.guest_buf_addr = addr + offset;
-      desc.len = (uint64_t)chunk;
-
-      int rc = g_cfg.transport.submit(g_cfg.transport.ctx, &desc, &chunk_out);
-      if (rc != 0) {
-        int st_out;
-        if (rc > 0) {
-          g_stats.fallback_unavailable++;
-          g_stats.last_wire_status = KWFEX_THUNK_V1_STATUS_UNAVAILABLE;
-          st_out = KWFEX_THUNK_STATUS_UNAVAILABLE;
-        } else {
-          g_stats.fallback_transport_error++;
-          g_stats.last_wire_status = KWFEX_THUNK_V1_STATUS_UNAVAILABLE;
-          st_out = KWFEX_THUNK_STATUS_TRANSPORT_ERROR;
-        }
-        g_stats.bytes_fallback += total_len;
-        g_stats.last_status = st_out;
-        fallback_val = is_crc ? call_fallback_crc32(seed_in, buf, len)
-                              : call_fallback_adler32(seed_in, buf, len);
-        if (out_val) *out_val = fallback_val;
-        return st_out;
-      }
+    uint16_t enc_rc = kwfex_thunk_guest_v1_encode_request(
+        req, sizeof(req), op, 0u, addr + offset, acc, chunk);
+    if (enc_rc != KWFEX_THUNK_V1_STATUS_OK) {
+      st_out = map_and_count_wire_failure(enc_rc);
+      stat_inc(&g_stats.bytes_fallback, total_len);
+      result_val = run_fallback(is_crc, &cfg.fallbacks, seed_in, buf, len);
+      goto out;
     }
+
+    int rc = tp.submit_packet(
+        tp.ctx, req, KWFEX_THUNK_V1_REQ_BYTES, resp, &resp_bytes);
+    if (rc != 0) {
+      if (rc > 0) {
+        stat_inc(&g_stats.fallback_unavailable, 1u);
+        st_out = KWFEX_THUNK_STATUS_UNAVAILABLE;
+      } else {
+        stat_inc(&g_stats.fallback_transport_error, 1u);
+        st_out = KWFEX_THUNK_STATUS_TRANSPORT_ERROR;
+      }
+      stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_UNAVAILABLE);
+      stat_inc(&g_stats.bytes_fallback, total_len);
+      result_val = run_fallback(is_crc, &cfg.fallbacks, seed_in, buf, len);
+      goto out;
+    }
+
+    uint16_t resp_op = 0u;
+    uint16_t resp_status = KWFEX_THUNK_V1_STATUS_INVALID_ARGUMENT;
+    uint16_t dec_rc = kwfex_thunk_guest_v1_decode_response(
+        resp, resp_bytes, op, &resp_op, &resp_status, &chunk_out);
+    if (dec_rc != KWFEX_THUNK_V1_STATUS_OK || resp_status != KWFEX_THUNK_V1_STATUS_OK) {
+      uint16_t fail_wire = (dec_rc != KWFEX_THUNK_V1_STATUS_OK) ? dec_rc : resp_status;
+      st_out = map_and_count_wire_failure(fail_wire);
+      stat_inc(&g_stats.bytes_fallback, total_len);
+      result_val = run_fallback(is_crc, &cfg.fallbacks, seed_in, buf, len);
+      goto out;
+    }
+    (void)resp_op;
 
     acc = chunk_out;
     offset += chunk;
     chunks_done++;
   }
 
-  g_stats.thunk_ok++;
-  g_stats.thunk_chunks += chunks_done;
-  g_stats.bytes_thunked += total_len;
-  g_stats.last_wire_status = KWFEX_THUNK_V1_STATUS_OK;
-  g_stats.last_status = KWFEX_THUNK_STATUS_OK;
-  if (out_val) *out_val = (uLong)acc;
-  return KWFEX_THUNK_STATUS_OK;
+  stat_inc(&g_stats.thunk_ok, 1u);
+  stat_inc(&g_stats.thunk_chunks, chunks_done);
+  stat_inc(&g_stats.bytes_thunked, total_len);
+  st_out = KWFEX_THUNK_STATUS_OK;
+  stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_OK);
+  result_val = (uLong)acc;
+
+out:
+  if (out_val) {
+    *out_val = result_val;
+  }
+  errno = saved_errno;
+  return st_out;
 }
 
 void kwfex_thunk_guest_reset(void) {
+  pthread_mutex_lock(&g_cfg_lock);
   memset(&g_cfg, 0, sizeof(g_cfg));
-  memset(&g_stats, 0, sizeof(g_stats));
   g_cfg.max_chunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
+#ifdef KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS
+  memset(&g_test_transport, 0, sizeof(g_test_transport));
+#endif
+  pthread_mutex_unlock(&g_cfg_lock);
+
+  atomic_store_explicit(&g_stats.calls_total, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.thunk_ok, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.thunk_chunks, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.bytes_thunked, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.fallback_disabled, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.fallback_unavailable, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.fallback_guest_fault, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.fallback_invalid, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.fallback_overflow, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.fallback_bad_response, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.fallback_transport_error, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.bytes_fallback, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.last_status, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.last_wire_status, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.fallback_builtin_sw, 0u, memory_order_relaxed);
 }
 
 int kwfex_thunk_guest_configure(const kwfex_thunk_guest_config_t *cfg) {
   if (!cfg) {
     return KWFEX_THUNK_STATUS_INVALID_ARG;
   }
-  g_cfg = *cfg;
-  if (g_cfg.max_chunk_bytes == 0u || g_cfg.max_chunk_bytes > (uint64_t)KWFEX_THUNK_V1_MAX_LEN) {
-    g_cfg.max_chunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
+  kwfex_thunk_guest_config_t next = *cfg;
+  if (next.max_chunk_bytes == 0u || next.max_chunk_bytes > (uint64_t)KWFEX_THUNK_V1_MAX_LEN) {
+    next.max_chunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
   }
+  pthread_mutex_lock(&g_cfg_lock);
+  g_cfg = next;
+  pthread_mutex_unlock(&g_cfg_lock);
   return KWFEX_THUNK_STATUS_OK;
 }
 
+#ifdef KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS
+int kwfex_thunk_guest_set_test_transport(const kwfex_thunk_test_transport_t *test_transport) {
+  pthread_mutex_lock(&g_cfg_lock);
+  if (test_transport) {
+    g_test_transport = *test_transport;
+  } else {
+    memset(&g_test_transport, 0, sizeof(g_test_transport));
+  }
+  pthread_mutex_unlock(&g_cfg_lock);
+  return KWFEX_THUNK_STATUS_OK;
+}
+
+void kwfex_thunk_guest_clear_test_transport(void) {
+  pthread_mutex_lock(&g_cfg_lock);
+  memset(&g_test_transport, 0, sizeof(g_test_transport));
+  pthread_mutex_unlock(&g_cfg_lock);
+}
+#endif /* KWFEX_THUNK_GUEST_ENABLE_TEST_HOOKS */
+
 void kwfex_thunk_guest_get_stats(kwfex_thunk_guest_stats_t *out_stats) {
-  if (out_stats) *out_stats = g_stats;
+  if (!out_stats) {
+    return;
+  }
+  out_stats->calls_total = atomic_load_explicit(&g_stats.calls_total, memory_order_relaxed);
+  out_stats->thunk_ok = atomic_load_explicit(&g_stats.thunk_ok, memory_order_relaxed);
+  out_stats->thunk_chunks = atomic_load_explicit(&g_stats.thunk_chunks, memory_order_relaxed);
+  out_stats->bytes_thunked = atomic_load_explicit(&g_stats.bytes_thunked, memory_order_relaxed);
+  out_stats->fallback_disabled = atomic_load_explicit(&g_stats.fallback_disabled, memory_order_relaxed);
+  out_stats->fallback_unavailable = atomic_load_explicit(&g_stats.fallback_unavailable, memory_order_relaxed);
+  out_stats->fallback_guest_fault = atomic_load_explicit(&g_stats.fallback_guest_fault, memory_order_relaxed);
+  out_stats->fallback_invalid = atomic_load_explicit(&g_stats.fallback_invalid, memory_order_relaxed);
+  out_stats->fallback_overflow = atomic_load_explicit(&g_stats.fallback_overflow, memory_order_relaxed);
+  out_stats->fallback_bad_response = atomic_load_explicit(&g_stats.fallback_bad_response, memory_order_relaxed);
+  out_stats->fallback_transport_error = atomic_load_explicit(&g_stats.fallback_transport_error, memory_order_relaxed);
+  out_stats->bytes_fallback = atomic_load_explicit(&g_stats.bytes_fallback, memory_order_relaxed);
+  out_stats->last_status = atomic_load_explicit(&g_stats.last_status, memory_order_relaxed);
+  out_stats->last_wire_status = atomic_load_explicit(&g_stats.last_wire_status, memory_order_relaxed);
+  out_stats->fallback_builtin_sw = atomic_load_explicit(&g_stats.fallback_builtin_sw, memory_order_relaxed);
 }
 
 int kwfex_thunk_guest_is_enabled(void) {
-  return g_cfg.enabled ? 1 : 0;
+  pthread_mutex_lock(&g_cfg_lock);
+  int enabled = g_cfg.enabled ? 1 : 0;
+  pthread_mutex_unlock(&g_cfg_lock);
+  return enabled;
 }
 
 int kwfex_thunk_crc32_z_ex(uLong crc, const Bytef *buf, z_size_t len, uLong *out_val) {
