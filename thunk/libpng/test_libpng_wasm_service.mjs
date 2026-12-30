@@ -131,10 +131,14 @@ async function runTarget(label, wasmPath, is64) {
   }
 
   let sample64 = null;
+  let sample64Sha = null;
   let decode1024Ms = [];
   for (const fx of manifest.fixtures) {
     const png = readFileSync(join(fixtureDir, fx.file));
-    if (fx.width === 64 && fx.kind === "rgba8") sample64 = png;
+    if (fx.width === 64 && fx.kind === "rgba8") {
+      sample64 = png;
+      sample64Sha = fx.rgba8_sha256;
+    }
     const outBytes = fx.out_bytes;
     const stride = fx.width * 4;
 
@@ -238,13 +242,17 @@ async function runTarget(label, wasmPath, is64) {
   );
   if (neg.st !== ST_INVALID_OP) throw new Error(`${label}: bad op expected INVALID_OP, got ${neg.st}`);
 
-  /* Pool reuse proof: 16 back-to-back valid decodes keep alloc_live == 0. */
+  /* Pool reuse + malformed-then-reuse proof (#6998): 16 back-to-back valid decodes
+   * in the SAME Wasm instance immediately after longjmp errors must match exact
+   * pixel SHA-256 with alloc_live == 0. */
   for (let i = 0; i < 16; i++) {
     const r = callHandle(
       encodeReq({ op: OP_DECODE, srcBytes: sample64.length, dstBytes: 64 * 64 * 4, dstStride: 64 * 4, dstFmt: FMT_RGBA8, w: 64, h: 64 }),
       sample64, 64 * 64 * 4,
     );
-    if (r.st !== ST_OK) throw new Error(`${label}: pool reuse failed at i=${i}`);
+    if (r.st !== ST_OK || sha256(r.out) !== sample64Sha) {
+      throw new Error(`${label}: malformed-then-reuse SHA mismatch at i=${i} st=${r.st}`);
+    }
   }
 
   decode1024Ms.sort((a, b) => a - b);

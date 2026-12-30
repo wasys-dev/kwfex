@@ -75,10 +75,10 @@ for arch in wasm32 wasm64; do
   clang-22 "--target=${TARGET}" -mexception-handling -c "${SCRIPT_DIR}/wasm_sjlj.S" -o "$OBJ_DIR/sjlj.o"
   OBJS+=("$OBJ_DIR/sjlj.o")
 
-  # zlib 1.3.1 (inflate-only).
+  # zlib 1.3.1 (inflate-only, Z_SOLO skips gzguts.h/stdio/fcntl completely).
   for s in "${ZLIB_SRCS[@]}"; do
     o="$OBJ_DIR/z_${s%.c}.o"
-    clang-22 "${COMMON[@]}" -DNO_GZIP -DNO_GZCOMPRESS -c "${ZDIR}/${s}" -o "$o"
+    clang-22 "${COMMON[@]}" -DZ_SOLO -DNO_GZIP -DNO_GZCOMPRESS -c "${ZDIR}/${s}" -o "$o"
     OBJS+=("$o")
   done
 

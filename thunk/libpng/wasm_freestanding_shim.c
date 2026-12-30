@@ -231,3 +231,14 @@ void *__kwfex_pack_lj_args(void *env, int val) {
   g_lj_args.val = (val == 0) ? 1 : val;
   return (void *)&g_lj_args;
 }
+
+/* zlib Z_SOLO allocator hooks (routes straight into tracked static heap). */
+void *zcalloc(void *opaque, unsigned items, unsigned size) {
+  (void)opaque;
+  return calloc((size_t)items, (size_t)size);
+}
+
+void zcfree(void *opaque, void *ptr) {
+  (void)opaque;
+  free(ptr);
+}
