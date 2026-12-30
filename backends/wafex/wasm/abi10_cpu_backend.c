@@ -617,7 +617,7 @@ uintptr_t kwfex_abi10_mtrack_diag_v1(void) {
         }
         gate_mask &= kwfex_abi10_mtrack_wafex_capabilities(cpu_states[i].cpu);
     }
-    mtrack_diag_stats[0] = 5u; // schema
+    mtrack_diag_stats[0] = 6u; // schema
     mtrack_diag_stats[1] = mtrack_executor_enabled_verified && cpu_count != 0ULL &&
                            enabled_count == cpu_count ? 1u : 0u;
     mtrack_diag_stats[2] = cpu_count;
