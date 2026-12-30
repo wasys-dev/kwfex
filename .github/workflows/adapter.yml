@@ -45,7 +45,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: wasys-dev/wafex
-          ref: 1bbf24a86651436435a00233479372940b0be65c
+          ref: f52db102b9e46bcfdf74106e1e65019eaa2b7e22
           persist-credentials: false
           path: .test-deps/wafex
           sparse-checkout: Source/Interface/Core
