@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: MIT
+name: glibc preload artifact (C1)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - test/glibc-preload/**
+      - .github/workflows/glibc-preload.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: glibc-preload-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  glibc-bookworm-preload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and audit in Debian bookworm amd64
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/glibc-preload"
+          docker pull --platform linux/amd64 debian:bookworm-slim
+          BASE_IMAGE_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' debian:bookworm-slim)"
+          test -n "$BASE_IMAGE_DIGEST"
+          docker run --rm --platform linux/amd64 \
+            -e "BASE_IMAGE_DIGEST=$BASE_IMAGE_DIGEST" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            -v "$RUNNER_TEMP/glibc-preload:/out" \
+            "$BASE_IMAGE_DIGEST" \
+            sh /workspace/test/glibc-preload/build-and-check.sh /out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: thunk-guest-glibc-bookworm-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/glibc-preload/
+          retention-days: 14
+          if-no-files-found: error
