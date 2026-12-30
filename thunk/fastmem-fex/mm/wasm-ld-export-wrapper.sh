@@ -20,7 +20,7 @@ for arg in "$@"; do
 done
 
 if [[ "$output" == *vmlinux.unstripped && "$relocatable" == 0 ]]; then
-  exec "$KWFEX_REAL_WASM_LD" "$@" \
+  exec -a wasm-ld "$KWFEX_REAL_WASM_LD" "$@" \
     --export=kwfex_gva_load_u8_v1 \
     --export=kwfex_gva_load_u16_v1 \
     --export=kwfex_gva_load_u32_v1 \
@@ -34,4 +34,4 @@ if [[ "$output" == *vmlinux.unstripped && "$relocatable" == 0 ]]; then
     --export=kwfex_gva_external_stage_v1
 fi
 
-exec "$KWFEX_REAL_WASM_LD" "$@"
+exec -a wasm-ld "$KWFEX_REAL_WASM_LD" "$@"
