@@ -216,7 +216,42 @@ static uint32_t persistent_ready;
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
 static struct WafexCirSidecar cir_sidecar;
 static uint64_t cir_direct_link_epoch = 1ULL;
+// A failed authorization or a side exit may immediately redispatch at the
+// same PC. Let a JIT block handle that retry even if no CIR entry survived.
+static uint64_t cir_previous_pc;
+static unsigned cir_previous_staged;
 static uint64_t cir_sidecar_diag[32];
+static uint64_t cir_range_diag[6];
+static uint64_t cir_range_start;
+static uint64_t cir_range_end;
+static uint64_t cir_rebind_diag[2];
+static uint32_t cir_rebind_requested;
+static struct kw_cpu *cir_rebind_cpu;
+static uint64_t cir_ghost_diag[7];
+static uint32_t cir_ghost_requested;
+static uint64_t cir_churn_diag[3];
+static uint32_t cir_anti_churn_requested;
+static uint64_t cir_chain_diag[16];
+static uint32_t cir_chain_requested;
+/* H3 W546: file-scope direct-mapped CIR data-page cache (zero stack overhead).
+ * Keyed by (pgd, code_gen, phys_base, va_page); writes also re-verify exec_pfn
+ * and still record every write via kwfex_mm_record_write(). */
+struct cir_dtlb_entry {
+    uint64_t va_page;
+    uint64_t pgd;
+    uint64_t code_gen;
+    uint64_t phys_base;
+    uint64_t pa;
+    uint64_t pfn;
+    uint8_t valid;
+    uint8_t can_write;
+};
+static struct cir_dtlb_entry cir_dtlb[32];
+static inline void cir_dtlb_clear(void) {
+    __builtin_memset(cir_dtlb, 0, sizeof(cir_dtlb));
+}
+static uint64_t cir_preval_diag[2];
+static uint32_t cir_preval_requested;
 static uint64_t cir_trace_count_out;
 static struct WafexCirTraceEvent cir_trace_linear[WAFEX_CIR_TRACE_CAP];
 #endif
@@ -684,6 +719,223 @@ static int read_user_ro(void *opaque, uint64_t va, void *dst, uint64_t len) {
     return 0;
 }
 
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+// A cold RET may read the Linux user stack, but only with the same checked
+// read grant used for guest bytes. Faults and all writes retry in the JIT.
+static inline void cir_load_le_raw(const uint8_t *src, uint8_t width, uint64_t *out) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (width == 8u) {
+        uint64_t v = 0ULL;
+        __builtin_memcpy(&v, src, 8u);
+        *out = v;
+    } else if (width == 4u) {
+        uint32_t v = 0u;
+        __builtin_memcpy(&v, src, 4u);
+        *out = (uint64_t)v;
+    } else if (width == 2u) {
+        uint16_t v = 0u;
+        __builtin_memcpy(&v, src, 2u);
+        *out = (uint64_t)v;
+    } else {
+        *out = (uint64_t)src[0];
+    }
+#else
+    uint64_t v = 0ULL;
+    for (unsigned i = 0; i < width; ++i) v |= (uint64_t)src[i] << (i * 8u);
+    *out = v;
+#endif
+}
+
+static inline void cir_store_le_raw(uint8_t *dst, uint8_t width, uint64_t val) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (width == 8u) {
+        __builtin_memcpy(dst, &val, 8u);
+    } else if (width == 4u) {
+        uint32_t v = (uint32_t)val;
+        __builtin_memcpy(dst, &v, 4u);
+    } else if (width == 2u) {
+        uint16_t v = (uint16_t)val;
+        __builtin_memcpy(dst, &v, 2u);
+    } else {
+        dst[0] = (uint8_t)val;
+    }
+#else
+    for (unsigned i = 0; i < width; ++i) dst[i] = (uint8_t)(val >> (i * 8u));
+#endif
+}
+
+static int cir_read_user(void *opaque, uint64_t va, uint8_t width, uint64_t *out) {
+    (void)opaque;
+    struct abi10_call *call = active_call;
+    if (!call || !out || cir_sidecar.jit_busy || cir_sidecar.compile_window_open ||
+        (width != 1 && width != 2 && width != 4 && width != 8))
+        return -1;
+    if (va <= UINT64_MAX - (uint64_t)(width - 1u)) {
+        const uint64_t off = va & ABI10_PAGE_MASK;
+        if (off + (uint64_t)width <= ABI10_PAGE_SIZE) {
+            struct kw_cpu *cpu = call->cpu;
+            const struct kwfex_mm_tracker *t = call->tracker;
+            const uint64_t va_page = va & ~ABI10_PAGE_MASK;
+            struct cir_dtlb_entry *e = &cir_dtlb[(va_page >> 12) & 31u];
+            if (__builtin_expect(
+                    e->valid && e->va_page == va_page && e->pgd == cpu->pgd &&
+                    e->code_gen == t->code_gen && e->phys_base == cpu->phys_base, 1)) {
+                cir_load_le_raw((const uint8_t *)(uintptr_t)(e->phys_base + e->pa + off), width, out);
+                return 0;
+            }
+            const uint64_t pte = leaf_pte(cpu, va_page);
+            const unsigned req = PTE_VALID | PTE_USER | PTE_READ | PTE_ACCESSED;
+            if ((pte & req) != req) return -1;
+            const uint64_t pa = pte_pa(pte);
+            if (cpu->phys_base > UINT64_MAX - pa || pa > UINT64_MAX - ABI10_PAGE_SIZE ||
+                cpu->phys_base + pa > UINT64_MAX - ABI10_PAGE_SIZE)
+                return -1;
+            e->va_page = va_page;
+            e->pgd = cpu->pgd;
+            e->code_gen = t->code_gen;
+            e->phys_base = cpu->phys_base;
+            e->pa = pa;
+            e->pfn = pa >> 12;
+            e->valid = 1u;
+            e->can_write = 0u;
+            cir_load_le_raw((const uint8_t *)(uintptr_t)(cpu->phys_base + pa + off), width, out);
+            return 0;
+        }
+    }
+    uint8_t bytes[8];
+    if (read_user_ro(call, va, bytes, width) != 0) return -1;
+    cir_load_le_raw(bytes, width, out);
+    return 0;
+}
+
+// H3 W528/W533/W546: safe authorized cold writes reusing the exact Linux PTE + ExternalMM
+// exec-PFN / Order-B tracker rules, with file-scope cir_dtlb[32] eliminating redundant
+// 4-level volatile leaf_pte() walks while re-verifying exec_pfn & recording every write.
+static int cir_check_writable_range(struct abi10_call *call, uint64_t va, uint8_t width) {
+    if (!call || cir_sidecar.jit_busy || cir_sidecar.compile_window_open ||
+        (width != 1 && width != 2 && width != 4 && width != 8))
+        return -1;
+    if (va > UINT64_MAX - (uint64_t)(width - 1u))
+        return -1;
+    struct kw_cpu *cpu = call->cpu;
+    const struct kwfex_mm_tracker *t = call->tracker;
+    const uint64_t off0 = va & ABI10_PAGE_MASK;
+    if (off0 + (uint64_t)width <= ABI10_PAGE_SIZE) {
+        const uint64_t va_page = va & ~ABI10_PAGE_MASK;
+        struct cir_dtlb_entry *e = &cir_dtlb[(va_page >> 12) & 31u];
+        if (__builtin_expect(
+                e->valid && e->can_write && e->va_page == va_page &&
+                e->pgd == cpu->pgd && e->code_gen == t->code_gen &&
+                e->phys_base == cpu->phys_base &&
+                !t->exec_pfn_overflowed && !t->data_cache_flush_pending, 1)) {
+            if (kwfex_mm_is_exec_pfn(t, e->pfn)) {
+                e->can_write = 0u;
+                return -1;
+            }
+            return 0;
+        }
+        const uint64_t pte = leaf_pte(cpu, va_page);
+        const unsigned req = PTE_VALID | PTE_USER | PTE_READ | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY;
+        if ((pte & req) != req) return -1;
+        const uint64_t pa = pte_pa(pte);
+        if (cpu->phys_base > UINT64_MAX - pa || pa > UINT64_MAX - ABI10_PAGE_SIZE ||
+            cpu->phys_base + pa > UINT64_MAX - ABI10_PAGE_SIZE)
+            return -1;
+        const uint64_t pfn = pa >> 12;
+        if (kwfex_mm_is_exec_pfn(t, pfn)) return -1;
+        e->va_page = va_page;
+        e->pgd = cpu->pgd;
+        e->code_gen = t->code_gen;
+        e->phys_base = cpu->phys_base;
+        e->pa = pa;
+        e->pfn = pfn;
+        e->valid = 1u;
+        e->can_write = 1u;
+        return 0;
+    }
+    uint64_t cur = va;
+    uint64_t rem = width;
+    const unsigned req = PTE_VALID | PTE_USER | PTE_READ | PTE_WRITE | PTE_ACCESSED | PTE_DIRTY;
+    while (rem > 0ULL) {
+        uint64_t pte = leaf_pte(cpu, cur);
+        if ((pte & req) != req)
+            return -1;
+        uint64_t pa = pte_pa(pte);
+        if (cpu->phys_base > UINT64_MAX - pa)
+            return -1;
+        if (kwfex_mm_is_exec_pfn(t, pa >> 12))
+            return -1;
+        uint64_t off = cur & ABI10_PAGE_MASK;
+        uint64_t chunk = (ABI10_PAGE_SIZE - off < rem) ? (ABI10_PAGE_SIZE - off) : rem;
+        cur += chunk;
+        rem -= chunk;
+    }
+    return 0;
+}
+
+static int cir_probe_write_user(void *opaque, uint64_t va, uint8_t width) {
+    (void)opaque;
+    return cir_check_writable_range(active_call, va, width);
+}
+
+static int cir_write_user(void *opaque, uint64_t va, uint8_t width, uint64_t val) {
+    (void)opaque;
+    struct abi10_call *call = active_call;
+    if (cir_check_writable_range(call, va, width) != 0)
+        return -1;
+    struct kw_cpu *cpu = call->cpu;
+    struct kwfex_mm_tracker *t = call->tracker;
+    const uint64_t off0 = va & ABI10_PAGE_MASK;
+    if (off0 + (uint64_t)width <= ABI10_PAGE_SIZE) {
+        const uint64_t va_page = va & ~ABI10_PAGE_MASK;
+        struct cir_dtlb_entry *e = &cir_dtlb[(va_page >> 12) & 31u];
+        if (__builtin_expect(
+                e->valid && e->can_write && e->va_page == va_page &&
+                e->pgd == cpu->pgd && e->code_gen == t->code_gen &&
+                e->phys_base == cpu->phys_base, 1)) {
+            cir_store_le_raw((uint8_t *)(uintptr_t)(e->phys_base + e->pa + off0), width, val);
+            if (kwfex_mm_record_write(t, va_page, e->pfn)) {
+                cir_dtlb_clear();
+                if (!kwfex_mm_consume_data_cache_flush(t))
+                    kwfex_mm_on_data_cache_flush(t);
+                if (call->state->frame)
+                    WafexFlushExternalMemoryCache(call->state->frame);
+                else
+                    WafexFlushExternalMemoryTlb();
+            }
+            return 0;
+        }
+    }
+    uint64_t cur = va;
+    uint64_t rem = width;
+    unsigned shift = 0u;
+    while (rem > 0ULL) {
+        uint64_t pte = leaf_pte(cpu, cur);
+        uint64_t off = cur & ABI10_PAGE_MASK;
+        uint64_t chunk = (ABI10_PAGE_SIZE - off < rem) ? (ABI10_PAGE_SIZE - off) : rem;
+        uint64_t pa = pte_pa(pte);
+        uint64_t pfn = pa >> 12;
+        uint64_t va_page = cur & ~ABI10_PAGE_MASK;
+        volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)(cpu->phys_base + pa + off);
+        for (uint64_t i = 0; i < chunk; ++i)
+            dst[i] = (uint8_t)(val >> (shift + (unsigned)(i * 8u)));
+        if (kwfex_mm_record_write(t, va_page, pfn)) {
+            cir_dtlb_clear();
+            if (!kwfex_mm_consume_data_cache_flush(t))
+                kwfex_mm_on_data_cache_flush(t);
+            if (call->state->frame)
+                WafexFlushExternalMemoryCache(call->state->frame);
+            else
+                WafexFlushExternalMemoryTlb();
+        }
+        cur += chunk;
+        rem -= chunk;
+        shift += (unsigned)(chunk * 8u);
+    }
+    return 0;
+}
+#endif
+
 static struct WafexPage resolve_page(void *opaque, uint64_t va,
                                      enum WafexAccess access, uint64_t rip,
                                      unsigned completed) {
@@ -814,6 +1066,10 @@ static int mode0_compile_snapshot(void *user_data, uint64_t pc,
         result = kwfex_compile_snapshot(pc, bytes, length, out_decoded,
                                         wasm_bytes, wasm_capacity,
                                         bounded_limit);
+#if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+        cir_previous_pc = pc;
+        cir_previous_staged = (result == WafexSnapshotCompileCirDraft);
+#endif
         if (compile_window_close(call->cpu)) {
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
             if (result == WafexSnapshotCompileCirDraft) {
@@ -1263,6 +1519,35 @@ static int abi10_cir_sync_and_get_epoch(void *ctx, uint64_t *out_asid,
     return 1;
 }
 
+static int abi10_cir_get_coarse_code_gen(void *ctx,
+                                         uint64_t *out_coarse_code_gen) {
+    (void)ctx;
+    if (!active_call || !active_call->tracker || !out_coarse_code_gen) return 0;
+    struct kwfex_memory_epoch epoch = kwfex_mm_epoch(active_call->tracker);
+    if (epoch.as_id == 0ULL) return 0;
+    *out_coarse_code_gen = epoch.coarse_code_gen;
+    return 1;
+}
+
+/* The final Track-B build is single-vCPU. Also enforce that the live ABI10
+ * registry contains exactly one CPU and that this call belongs to it. */
+static int abi10_cir_strict_rebind_allowed(void *ctx) {
+    (void)ctx;
+    if (!cir_rebind_requested || !active_call || !active_call->cpu ||
+        active_call->force_one_instruction) return 0;
+    unsigned count = 0u;
+    struct kw_cpu *sole_cpu = 0;
+    for (unsigned i = 0u; i < ABI10_CPU_LIMIT; ++i) {
+        if (cpu_states[i].cpu) {
+            ++count;
+            sole_cpu = cpu_states[i].cpu;
+        }
+    }
+    if (count != 1u) return 0;
+    if (!cir_rebind_cpu) cir_rebind_cpu = sole_cpu;
+    return sole_cpu == cir_rebind_cpu && active_call->cpu == sole_cpu;
+}
+
 static int abi10_cir_authorize_exec_block(void *ctx, uint64_t pc,
                                           uint32_t guest_len,
                                           const uint8_t *expected_bytes,
@@ -1304,11 +1589,32 @@ static int abi10_cir_authorize_exec_block(void *ctx, uint64_t pc,
             return 0;
     }
     if (expected_bytes) {
-        for (uint32_t i = 0u; i < guest_len; ++i) {
-            const uint64_t va = pc + (uint64_t)i;
-            const uint64_t pa = ((va & ~ABI10_PAGE_MASK) == page0) ? pa0 : pa1;
-            const uint8_t live = *(const uint8_t *)(uintptr_t)(cpu->phys_base + pa + (va & ABI10_PAGE_MASK));
-            if (live != expected_bytes[i]) return 0;
+        if (page1 == page0) {
+            const uint64_t off0 = pc & ABI10_PAGE_MASK;
+            if (cpu->phys_base > UINT64_MAX - pa0 ||
+                pa0 > UINT64_MAX - off0 ||
+                cpu->phys_base + pa0 + off0 > UINT64_MAX - (uint64_t)guest_len)
+                return 0;
+            const uint8_t *live_p = (const uint8_t *)(uintptr_t)(cpu->phys_base + pa0 + off0);
+            uint32_t i = 0u;
+            while (i + 8u <= guest_len) {
+                uint64_t a = 0ULL, b = 0ULL;
+                __builtin_memcpy(&a, live_p + i, 8u);
+                __builtin_memcpy(&b, expected_bytes + i, 8u);
+                if (a != b) return 0;
+                i += 8u;
+            }
+            while (i < guest_len) {
+                if (live_p[i] != expected_bytes[i]) return 0;
+                ++i;
+            }
+        } else {
+            for (uint32_t i = 0u; i < guest_len; ++i) {
+                const uint64_t va = pc + (uint64_t)i;
+                const uint64_t pa = ((va & ~ABI10_PAGE_MASK) == page0) ? pa0 : pa1;
+                const uint8_t live = *(const uint8_t *)(uintptr_t)(cpu->phys_base + pa + (va & ABI10_PAGE_MASK));
+                if (live != expected_bytes[i]) return 0;
+            }
         }
     }
     *out_pfn0 = pfn0;
@@ -1362,7 +1668,21 @@ static int initialize_mode0_cache(void) {
         cir_auth.ctx = 0;
         cir_auth.sync_and_get_epoch = abi10_cir_sync_and_get_epoch;
         cir_auth.authorize_exec_block = abi10_cir_authorize_exec_block;
+        cir_auth.mem_ops.read = cir_read_user;
+        cir_auth.mem_ops.probe_write = cir_probe_write_user;
+        cir_auth.mem_ops.write = cir_write_user;
+        cir_auth.get_coarse_code_gen = abi10_cir_get_coarse_code_gen;
+        cir_auth.strict_rebind_allowed = abi10_cir_strict_rebind_allowed;
         WafexCirSidecarInit(&cir_sidecar, &cir_auth, 0u, 32u);
+        if (cir_range_start < cir_range_end &&
+            !WafexCirSidecarSetExecRangeStats(&cir_sidecar, 1u, cir_range_start, cir_range_end))
+            return 0;
+        if (cir_rebind_requested &&
+            !WafexCirSidecarSetStrictRebindEnabled(&cir_sidecar, 1u)) return 0;
+        if (!WafexCirSidecarSetGhostEnabled(&cir_sidecar, cir_ghost_requested)) return 0;
+        if (!WafexCirSidecarSetAntiChurnEnabled(&cir_sidecar, cir_anti_churn_requested)) return 0;
+        if (!WafexCirSidecarSetChainMode(&cir_sidecar, cir_chain_requested)) return 0;
+        if (!WafexCirSidecarSetPrevalEnabled(&cir_sidecar, cir_preval_requested)) return 0;
         _Static_assert(sizeof(snapshot_hooks) >= WAFEX_SNAPSHOT_DISPATCH_CIR_SIDECAR_SIZE,
                        "Experimental cold IR requires matching dispatch hooks");
         snapshot_hooks.cir_sidecar = &cir_sidecar;
@@ -1960,6 +2280,24 @@ void kw_x64_sync(struct kw_cpu *cpu) {
 }
 
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
+__attribute__((export_name("kwfex_abi10_cir_can_attempt")))
+uint32_t kwfex_abi10_cir_can_attempt(uint64_t pc) {
+    // During compilation only inspect CPU-private state. Physical mappings
+    // and instruction bytes are checked by the dispatcher after closing.
+    if (!(active_call && !active_call->force_one_instruction && persistent_ready &&
+          cir_sidecar.enabled && cir_sidecar.compile_window_open && cir_sidecar.jit_busy &&
+          !(cir_previous_staged && cir_previous_pc == pc)))
+        return 0u;
+    if (WafexCirSidecarShouldBypassCold(&cir_sidecar, pc)) {
+        if (cir_sidecar.anti_churn_enabled && cir_sidecar.last_live_asid != 0ULL &&
+            wafex_cir_churn_is_evicted(&cir_sidecar, cir_sidecar.last_live_asid, pc)) {
+            ++cir_sidecar.stats.anti_churn_bypasses;
+        }
+        return 0u;
+    }
+    return 1u;
+}
+
 __attribute__((export_name("kwfex_abi10_cir_set_enabled")))
 uint32_t kwfex_abi10_cir_set_enabled(uint32_t enabled, uint32_t promote_threshold) {
     initialize_backend();
@@ -1971,6 +2309,132 @@ uint32_t kwfex_abi10_cir_set_enabled(uint32_t enabled, uint32_t promote_threshol
         ++cir_sidecar.stats.draft_discarded_flush;
     }
     return 1u;
+}
+
+/* Like strict rebind, select this before initialization. Re-entering init
+ * from the host mode callback would call the same import recursively. */
+__attribute__((export_name("kwfex_abi10_cir_exec_range_stats_set")))
+uint32_t kwfex_abi10_cir_exec_range_stats_set(uint32_t enabled,
+                                               uint64_t start_pc,
+                                               uint64_t end_pc) {
+    if (initialized || persistent_ready || enabled > 1u || (enabled && start_pc >= end_pc))
+        return 0u;
+    cir_range_start = enabled ? start_pc : 0u;
+    cir_range_end = enabled ? end_pc : 0u;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_exec_range_stats")))
+uintptr_t kwfex_abi10_cir_exec_range_stats(void) {
+    const struct WafexCirExecRangeStats *m = &cir_sidecar.exec_range_stats;
+    cir_range_diag[0] = m->enabled;
+    cir_range_diag[1] = m->start_pc;
+    cir_range_diag[2] = m->end_pc;
+    cir_range_diag[3] = m->cir3_blocks;
+    cir_range_diag[4] = m->guest_insns;
+    cir_range_diag[5] = m->vector_alu_blocks;
+    return (uintptr_t)cir_range_diag;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_rebind_set_enabled")))
+uint32_t kwfex_abi10_cir_rebind_set_enabled(uint32_t enabled) {
+    // The host selects this once during mode0_enabled(), before backend init.
+    // Do not re-enter initialization. The first compile callback would already
+    // be inside the forbidden JIT window. Recheck the CPU on each rebind.
+    if (initialized || persistent_ready || enabled > 1u) return 0u;
+    cir_rebind_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_rebind_stats")))
+uintptr_t kwfex_abi10_cir_rebind_stats(void) {
+    cir_rebind_diag[0] = cir_sidecar.strict_rebind_enabled;
+    cir_rebind_diag[1] = cir_sidecar.stats.strict_rebind_successes;
+    return (uintptr_t)cir_rebind_diag;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_ghost_set_enabled")))
+uint32_t kwfex_abi10_cir_ghost_set_enabled(uint32_t enabled) {
+    if (enabled > 1u || active_call) return 0u;
+    if (initialized && !WafexCirSidecarSetGhostEnabled(&cir_sidecar, enabled))
+        return 0u;
+    cir_ghost_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_ghost_stats")))
+uintptr_t kwfex_abi10_cir_ghost_stats(void) {
+    cir_ghost_diag[0] = initialized ? cir_sidecar.ghost_enabled : cir_ghost_requested;
+    cir_ghost_diag[1] = cir_sidecar.ghost_count;
+    cir_ghost_diag[2] = cir_sidecar.stats.ghost_evictions_saved;
+    cir_ghost_diag[3] = cir_sidecar.stats.ghost_inherit_events;
+    cir_ghost_diag[4] = cir_sidecar.stats.ghost_hits_inherited;
+    cir_ghost_diag[5] = cir_sidecar.stats.ghost_slot_replacements;
+    cir_ghost_diag[6] = cir_sidecar.stats.ghost_clears;
+    return (uintptr_t)cir_ghost_diag;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_anti_churn_set_enabled")))
+uint32_t kwfex_abi10_cir_anti_churn_set_enabled(uint32_t enabled) {
+    if (enabled > 1u || active_call) return 0u;
+    if (initialized && !WafexCirSidecarSetAntiChurnEnabled(&cir_sidecar, enabled))
+        return 0u;
+    cir_anti_churn_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_churn_stats")))
+uintptr_t kwfex_abi10_cir_churn_stats(void) {
+    cir_churn_diag[0] = initialized ? cir_sidecar.anti_churn_enabled : cir_anti_churn_requested;
+    cir_churn_diag[1] = cir_sidecar.stats.miss_restages;
+    cir_churn_diag[2] = cir_sidecar.stats.anti_churn_bypasses;
+    return (uintptr_t)cir_churn_diag;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_chain_set_enabled")))
+uint32_t kwfex_abi10_cir_chain_set_enabled(uint32_t mode) {
+    if (mode > 3u || active_call) return 0u;
+    if (initialized && !WafexCirSidecarSetChainMode(&cir_sidecar, mode))
+        return 0u;
+    cir_chain_requested = mode;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_chain_stats")))
+uintptr_t kwfex_abi10_cir_chain_stats(void) {
+    cir_chain_diag[0] = initialized ? cir_sidecar.chain_enabled : cir_chain_requested;
+    cir_chain_diag[1] = cir_sidecar.stats.chain_hits;
+    cir_chain_diag[2] = cir_sidecar.stats.chain_hint_hits;
+    cir_chain_diag[3] = cir_sidecar.stats.chain_cross_page_hits;
+    cir_chain_diag[4] = cir_sidecar.stats.chain_rebind_hits;
+    cir_chain_diag[5] = cir_sidecar.stats.chain_exit_miss;
+    cir_chain_diag[6] = cir_sidecar.stats.chain_exit_promoted;
+    cir_chain_diag[7] = cir_sidecar.stats.chain_exit_stale_epoch;
+    cir_chain_diag[8] = cir_sidecar.stats.chain_exit_auth_fail;
+    cir_chain_diag[9] = cir_sidecar.stats.chain_exit_budget;
+    cir_chain_diag[10] = cir_sidecar.stats.chain_exit_max_steps;
+    cir_chain_diag[11] = cir_sidecar.stats.chain_exit_other;
+    cir_chain_diag[12] = cir_sidecar.stats.promoted_handoff_hits;
+    cir_chain_diag[13] = cir_sidecar.stats.miss_jit_handoff_hits;
+    cir_chain_diag[14] = cir_sidecar.stats.miss_cold;
+    cir_chain_diag[15] = cir_sidecar.stats.miss_handoff_fallback;
+    return (uintptr_t)cir_chain_diag;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_preval_set_enabled")))
+uint32_t kwfex_abi10_cir_preval_set_enabled(uint32_t enabled) {
+    if (enabled > 1u || active_call) return 0u;
+    if (initialized && !WafexCirSidecarSetPrevalEnabled(&cir_sidecar, enabled))
+        return 0u;
+    cir_preval_requested = enabled;
+    return 1u;
+}
+
+__attribute__((export_name("kwfex_abi10_cir_preval_stats")))
+uintptr_t kwfex_abi10_cir_preval_stats(void) {
+    cir_preval_diag[0] = initialized ? cir_sidecar.preval_enabled : cir_preval_requested;
+    cir_preval_diag[1] = cir_sidecar.stats.preval_hits;
+    return (uintptr_t)cir_preval_diag;
 }
 
 __attribute__((export_name("kwfex_abi10_cir_stage_draft")))
@@ -2024,5 +2488,12 @@ uintptr_t kwfex_abi10_cir_exec_stats(void) {
     cir_sidecar_diag[18] = (uint64_t)cir_sidecar.trace_count;
     cir_sidecar_diag[19] = (uint64_t)cir_sidecar.hash_used;
     return (uintptr_t)cir_sidecar_diag;
+}
+
+/* Expose the appended fixed-size reason-count array independently; existing
+ * exec-stats offsets and length remain unchanged. Index 0 is reserved NONE. */
+__attribute__((export_name("kwfex_abi10_cir_preexec_auth_reject_stats")))
+uintptr_t kwfex_abi10_cir_preexec_auth_reject_stats(void) {
+    return (uintptr_t)cir_sidecar.stats.preexec_auth_reject;
 }
 #endif
