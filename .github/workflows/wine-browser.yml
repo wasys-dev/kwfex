@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT
+name: Chromium Wine64 window on upstream Linux framebuffer
+on:
+  pull_request:
+    paths:
+      - .github/workflows/wine-browser.yml
+      - test/wine-browser/**
+      - test/wine-linux/**
+permissions:
+  contents: read
+  actions: read
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 3aa13b15fb25da369d3ce861cd1b6f6ae491624d
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: d915320c8b72ffb1e56fe6ac578d2ff89473e01a
+          path: vendor/wasys
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52728233094'
+          name: upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a
+          path: inputs
+      - name: Verify locked UP kernels and prepare the same PE and disk for both widths
+        run: |
+          sha256sum -c <<'EOF'
+          fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24  inputs/up/kernel32.wasm
+          bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505  inputs/up/kernel64.wasm
+          EOF
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix cpio fakeroot e2fsprogs
+          BROWSER=1 bash test/wine-linux/stage.sh
+      - name: Verify installed Chrome and integrity-pinned Playwright driver
+        timeout-minutes: 3
+        run: bash test/wine-browser/chrome.sh
+      - name: Run Chrome on two fresh overlays with real DOM input
+        run: |
+          timeout 1200 node test/wine-browser/run.mjs
+          (cd "$RUNNER_TEMP/wine-linux" && sha256sum -c "$GITHUB_WORKSPACE/results/input.sha256")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wine-browser-${{ github.sha }}
+          path: results
+          retention-days: 7
