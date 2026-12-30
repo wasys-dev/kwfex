@@ -190,12 +190,15 @@ jobs:
           run_arm "1x_m3_w32 OFF"        "$RUNNER_TEMP/m3-w32-off"      0 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16   3 1 1 256 0 0 0
           run_arm "1x_m3_w32 sb3_ch3"    "$RUNNER_TEMP/m3-w32-ch3"      1 "$BASE_RD" "$BASE_EX" "$BASE_MK" 16   3 1 1 256 3 3 1
           run_arm "py312_m3_w32 OFF"           "$RUNNER_TEMP/py-m3-w32-off"       0 "$PY_RD" "$PY_EX" "$PY_MK" 16   3 1 1 512 0 0 0 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t64_ch3_pv1"   "$RUNNER_TEMP/py-m3-w32-t64-ch3"   1 "$PY_RD" "$PY_EX" "$PY_MK" 64   3 1 1 512 3 3 1 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 t256_ch2_pv1"  "$RUNNER_TEMP/py-m3-w32-t256-ch2"  1 "$PY_RD" "$PY_EX" "$PY_MK" 256  3 1 1 512 2 3 1 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 t256_ch3_pv1"  "$RUNNER_TEMP/py-m3-w32-t256-ch3"  1 "$PY_RD" "$PY_EX" "$PY_MK" 256  3 1 1 512 3 3 1 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 t1024_ch2_pv1" "$RUNNER_TEMP/py-m3-w32-t1024-ch2" 1 "$PY_RD" "$PY_EX" "$PY_MK" 1024 3 1 1 512 2 3 1 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 t1024_ch3_pv1" "$RUNNER_TEMP/py-m3-w32-t1024-ch3" 1 "$PY_RD" "$PY_EX" "$PY_MK" 1024 3 1 1 512 3 3 1 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 t2048_ch2_pv1" "$RUNNER_TEMP/py-m3-w32-t2048-ch2" 1 "$PY_RD" "$PY_EX" "$PY_MK" 2048 3 1 1 512 2 3 1 "$PY_B" "$PY_E"
           run_arm "py312_m3_w32 t2048_ch3_pv1" "$RUNNER_TEMP/py-m3-w32-t2048-ch3" 1 "$PY_RD" "$PY_EX" "$PY_MK" 2048 3 1 1 512 3 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t4096_ch2_pv1" "$RUNNER_TEMP/py-m3-w32-t4096-ch2" 1 "$PY_RD" "$PY_EX" "$PY_MK" 4096 3 1 1 512 2 3 1 "$PY_B" "$PY_E"
+          run_arm "py312_m3_w32 t4096_ch3_pv1" "$RUNNER_TEMP/py-m3-w32-t4096-ch3" 1 "$PY_RD" "$PY_EX" "$PY_MK" 4096 3 1 1 512 3 3 1 "$PY_B" "$PY_E"
           python3 - "$RUNNER_TEMP" "$WAFEX_CPU" <<'PY'
           import json, os, sys
           root, wafex_cpu = sys.argv[1], sys.argv[2]
@@ -218,7 +221,7 @@ jobs:
               cpre = p['compilerPreRA'] or {}
               off_pre = off['preraCir']['compilerPreRA'] or {}
               fallback = s['draft_rejected_auth'] + s['draft_rejected_promote'] + sum(rej.values())
-              print(f'[PASS] H3 W546 {label}:', json.dumps({
+              print(f'[PASS] H3 W547 {label}:', json.dumps({
                   'sidecar_cap': cap,
                   'cold_sb': p.get('coldSingleBlock', 0),
                   'chain_mode': chn.get('enabled', 0),
@@ -235,6 +238,10 @@ jobs:
                   'chain_exit_budget': chn.get('chain_exit_budget', 0),
                   'chain_exit_max_steps': chn.get('chain_exit_max_steps', 0),
                   'chain_exit_other': chn.get('chain_exit_other', 0),
+                  'promoted_handoff_hits': chn.get('promoted_handoff_hits', 0),
+                  'miss_jit_handoff_hits': chn.get('miss_jit_handoff_hits', 0),
+                  'miss_cold': chn.get('miss_cold', 0),
+                  'miss_handoff_fallback': chn.get('miss_handoff_fallback', 0),
                   'kernel_sha': on['loadedKernelSha256'][:12],
                   'compiler_sha': on['compilerWasmSha256'][:12],
                   'mem32': on['mem32Table32'],
@@ -269,12 +276,15 @@ jobs:
           ok = True
           ok &= summarize('1x_m0_w64', 'm0-off', 'm0-on')
           ok &= summarize('1x_m3_w32_sb3_ch3', 'm3-w32-off', 'm3-w32-ch3')
+          ok &= summarize('py312_m3_w32_t64_ch3', 'py-m3-w32-off', 'py-m3-w32-t64-ch3')
           ok &= summarize('py312_m3_w32_t256_ch2', 'py-m3-w32-off', 'py-m3-w32-t256-ch2')
           ok &= summarize('py312_m3_w32_t256_ch3', 'py-m3-w32-off', 'py-m3-w32-t256-ch3')
           ok &= summarize('py312_m3_w32_t1024_ch2', 'py-m3-w32-off', 'py-m3-w32-t1024-ch2')
           ok &= summarize('py312_m3_w32_t1024_ch3', 'py-m3-w32-off', 'py-m3-w32-t1024-ch3')
           ok &= summarize('py312_m3_w32_t2048_ch2', 'py-m3-w32-off', 'py-m3-w32-t2048-ch2')
           ok &= summarize('py312_m3_w32_t2048_ch3', 'py-m3-w32-off', 'py-m3-w32-t2048-ch3')
+          ok &= summarize('py312_m3_w32_t4096_ch2', 'py-m3-w32-off', 'py-m3-w32-t4096-ch2')
+          ok &= summarize('py312_m3_w32_t4096_ch3', 'py-m3-w32-off', 'py-m3-w32-t4096-ch3')
           if not ok:
               raise SystemExit('H3 W544 required acceptance matrix failed or incomplete')
           PY
@@ -288,6 +298,7 @@ jobs:
             ${{ runner.temp }}/result/upstream32.wasm
             ${{ runner.temp }}/result/*.json
             ${{ runner.temp }}/result/*.txt
+            ${{ runner.temp }}/result/track-b.link.map
             ${{ runner.temp }}/py-m0-*/track-b-*.json
             ${{ runner.temp }}/py-m0-*/track-b-*.log
             ${{ runner.temp }}/py-m3-*/track-b-*.json
