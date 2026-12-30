@@ -122,14 +122,14 @@ jobs:
           set -euo pipefail
           zig build -Dkwemu-jit=true -Dcpu=baseline
           kernel/build.sh kernel
-          rg '^CONFIG_WASM_X86=y$' vendor/build/kernel/.config
-          rg '^CONFIG_VSOCKETS=y$' vendor/build/kernel/.config
-          rg '^CONFIG_KWVSOCK=y$' vendor/build/kernel/.config
+          grep -Fx 'CONFIG_WASM_X86=y' vendor/build/kernel/.config
+          grep -Fx 'CONFIG_VSOCKETS=y' vendor/build/kernel/.config
+          grep -Fx 'CONFIG_KWVSOCK=y' vendor/build/kernel/.config
           kernel/build.sh datadisk
           kernel/build.sh base
           test -s vendor/build/bundle/unkernel.wasm
           echo 'UPSTREAM_KERNEL_CONFIG_BEGIN'
-          rg '^CONFIG_(WASM_X86|VSOCKETS|KWVSOCK|VIRTIO_VSOCKETS)=' vendor/build/kernel/.config
+          grep -E '^CONFIG_(WASM_X86|VSOCKETS|KWVSOCK|VIRTIO_VSOCKETS)=' vendor/build/kernel/.config
           echo 'UPSTREAM_KERNEL_CONFIG_END'
           sha256sum vendor/build/bundle/unkernel.wasm
 
@@ -159,8 +159,8 @@ jobs:
             vendor/z2-wasys/integration/upstream-vk-browser/vk_wayland_probe.c \
             out/vk-bundle/build-probe/xdg-shell-client-protocol.c \
             -o out/vk-bundle/build-probe/vk_wayland_probe -lvulkan -lwayland-client
-          readelf -h out/vk-bundle/build-probe/vk_wayland_probe | rg 'Class:.*ELF64|Machine:.*X86-64'
-          readelf -d out/vk-bundle/build-probe/vk_wayland_probe | rg 'libvulkan.so.1|libwayland-client.so.0|libc.so.6'
+          readelf -h out/vk-bundle/build-probe/vk_wayland_probe | grep -E 'Class:.*ELF64|Machine:.*X86-64'
+          readelf -d out/vk-bundle/build-probe/vk_wayland_probe | grep -E 'libvulkan.so.1|libwayland-client.so.0|libc.so.6'
           out/vk-bundle/build-probe/vk_wayland_probe --self-check \
             --vert out/vk-bundle/build-probe/probe.vert.spv --frag out/vk-bundle/build-probe/probe.frag.spv
           cp out/vk-bundle/build-probe/vk_wayland_probe out/vk-bundle/game/
@@ -219,12 +219,12 @@ jobs:
             --disk ../../out/vk-bundle/x86-root.ext4 \
             --secs 60 --out ../../out/vk-icd-enumeration -- /usr/bin/vulkaninfo
           report=../../out/vk-icd-enumeration/output.txt
-          rg '^program status 0 after [0-9]+ s$' "$report"
-          rg 'apiVersion = 1\.2\.314' "$report"
-          rg 'geometryShader\s*=\s*false' "$report"
-          rg 'fillModeNonSolid\s*=\s*false' "$report"
-          rg 'bufferDeviceAddress\s*=\s*false' "$report"
-          if rg 'VK_KHR_synchronization2' "$report"; then
+          grep -E '^program status 0 after [0-9]+ s$' "$report"
+          grep -E 'apiVersion = 1\.2\.314' "$report"
+          grep -E 'geometryShader[[:space:]]*=[[:space:]]*false' "$report"
+          grep -E 'fillModeNonSolid[[:space:]]*=[[:space:]]*false' "$report"
+          grep -E 'bufferDeviceAddress[[:space:]]*=[[:space:]]*false' "$report"
+          if grep -E 'VK_KHR_synchronization2' "$report"; then
             echo 'unexpected VK_KHR_synchronization2 advertisement' >&2
             exit 1
           fi
