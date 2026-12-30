@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import {chromium} from "playwright";
+import {chromium} from "playwright-core";
 import {createServer} from "node:http";
 import {stripTypeScriptTypes} from "node:module";
 import {createReadStream,readFileSync,writeFileSync,statSync,existsSync} from "node:fs";
@@ -45,7 +45,7 @@ const server=createServer((req,res)=>{
 });
 server.listen(0,"127.0.0.1");
 await once(server,"listening");
-const browser=await chromium.launch({headless:true,args:["--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
+const browser=await chromium.launch({headless:true,executablePath:process.env.WINE_CHROME,args:["--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
 console.log("Chromium",browser.version());
 try {
   for(const [pass,driver] of [[1,"softpipe"],[1,"virgl"],[2,"virgl"],[2,"softpipe"]]) {
