@@ -127,7 +127,7 @@ jobs:
             thunk/guest-memory/kwfex_client_buffer_freestanding_memory_v1.c \
             thunk/guest-memory/live/kwfex_live_service.c; do
             name=$(basename "$source" .c)
-            clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
+            clang-22 --target=wasm64-unknown-unknown -std=c11 -O2 \
               -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
               -Wall -Wextra -Werror \
               -I thunk/guest-memory/freestanding_include \
