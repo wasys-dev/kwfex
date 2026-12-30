@@ -83,19 +83,27 @@ static inline uint16_t kwfex_thunk_abi_v1_i_validate_range(uint64_t guest_buf_ad
 static inline uint16_t kwfex_thunk_abi_v1_i_empty_result(
     uint16_t op_id, uint64_t guest_buf_addr, uint32_t init_checksum,
     uint32_t *result_checksum) {
+    uint32_t s1;
+    uint32_t s2;
     if (result_checksum == 0) {
         return KWFEX_THUNK_ABI_V1_STATUS_INVALID_ARGUMENT;
     }
     if (!kwfex_thunk_abi_v1_i_is_valid_op(op_id)) {
         return KWFEX_THUNK_ABI_V1_STATUS_INVALID_OP;
     }
-    if (guest_buf_addr != 0) {
-        *result_checksum = init_checksum;
-    } else if (op_id == KWFEX_THUNK_ABI_V1_OP_CRC32) {
-        *result_checksum = UINT32_C(0);
-    } else {
-        *result_checksum = UINT32_C(1);
+    if (op_id == KWFEX_THUNK_ABI_V1_OP_CRC32) {
+        *result_checksum = guest_buf_addr == 0 ? UINT32_C(0) : init_checksum;
+        return KWFEX_THUNK_ABI_V1_STATUS_OK;
     }
+    if (guest_buf_addr == 0) {
+        *result_checksum = UINT32_C(1);
+        return KWFEX_THUNK_ABI_V1_STATUS_OK;
+    }
+
+    /* zlib 1.3 normalizes each Adler half even for a non-NULL empty input. */
+    s1 = (init_checksum & UINT32_C(0x0000ffff)) % UINT32_C(65521);
+    s2 = ((init_checksum >> 16) & UINT32_C(0x0000ffff)) % UINT32_C(65521);
+    *result_checksum = (s2 << 16) | s1;
     return KWFEX_THUNK_ABI_V1_STATUS_OK;
 }
 

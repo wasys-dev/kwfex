@@ -35,12 +35,16 @@ thunk_abi_bin="$out/bin/test_kwfex_thunk_abi_v1"
   -o "$thunk_abi_bin"
 "$thunk_abi_bin" | tee "$out/thunk-abi-v1.txt"
 grep -qF 'KWFEX_THUNK_ABI_V1_CODEC_PASS' "$out/thunk-abi-v1.txt"
+grep -qF 'KWFEX_THUNK_ABI_V1_EMPTY_ZLIB13_PASS mode=linked adler_vectors=7 crc_vectors=3' \
+  "$out/thunk-abi-v1.txt"
 
 thunk_abi_inline_bin="$out/bin/test_kwfex_thunk_abi_v1_inline"
 "${compiler[@]}" -std=gnu11 -O2 -Wall -Wextra -Werror -Ithunk/abi \
   thunk/abi/test_kwfex_thunk_abi_v1_inline.c -o "$thunk_abi_inline_bin"
 "$thunk_abi_inline_bin" | tee "$out/thunk-abi-v1-inline.txt"
 grep -qF 'KWFEX_THUNK_ABI_V1_INLINE_PASS request=32 response=20 max_len=1048576' \
+  "$out/thunk-abi-v1-inline.txt"
+grep -qF 'KWFEX_THUNK_ABI_V1_EMPTY_ZLIB13_PASS mode=static-inline adler_vectors=7 crc_vectors=3' \
   "$out/thunk-abi-v1-inline.txt"
 if nm -g "$thunk_abi_inline_bin" | grep -q 'kwfex_thunk_abi_v1_'; then
   echo 'KWFEX_THUNK_ABI_V1_INLINE_EXPORT_FAIL' >&2
