@@ -29,7 +29,7 @@ for variant in $variants; do
     context="$RUNNER_TEMP/wine-stage/$variant"
     root_tar="$RUNNER_TEMP/wine-stage/$variant-root.tar"
     fs="$RUNNER_TEMP/wine-stage/$variant-fs"
-    image="$runner/wine-$variant.img"
+    image="$RUNNER_TEMP/wine-stage/$variant.ext4"
     mkdir -p "$context" "$fs"
     cp "$workload/Dockerfile" "$context/Dockerfile"
     sed -i 's/wine64 wine /wine64=10.0~repack-6 wine=10.0~repack-6 /' \
