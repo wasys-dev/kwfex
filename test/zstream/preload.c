@@ -22,11 +22,13 @@ void kw_zstream_counts(uint64_t *p) {
 
 static pthread_once_t once=PTHREAD_ONCE_INIT;
 static void *lib;
-static int enabled;
+static int enabled, batch_faults;
 static void resolve(void) {
     lib=dlopen("libz.so.1",RTLD_NOLOAD|RTLD_NOW);
     const char *v=getenv("KW_ZSTREAM_PILOT");
     enabled=v && !strcmp(v,"cpython-v1");
+    const char *batch=getenv("KW_ZSTREAM_BATCH");
+    batch_faults=batch && !strcmp(batch,"1");
 }
 #define REAL(fn, args) do { \
     __typeof__(&fn) orig=lib ? (__typeof__(&fn))dlsym(lib,#fn) : NULL; \
@@ -129,6 +131,16 @@ static int step(z_streamp z,int def,int flush,struct slot *s) {
             } else if (rc==-101 && r.used<no) {
                 volatile unsigned char *p=z->next_out+r.used;
                 *p=*p;
+                // Same validated output capacity as the reference path.
+                // After the first miss, finish faulting this bounded chunk
+                // in the guest, then revalidate the whole range on the CPU.
+                if (batch_faults) {
+                    unsigned off=r.used + (4096 - ((uintptr_t)p & 4095u));
+                    for (;off<no;off+=4096) {
+                        volatile unsigned char *q=z->next_out+off;
+                        *q=*q;
+                    }
+                }
                 counts[WRITE_FAULT]++;
             } else return Z_STREAM_ERROR;
         }
