@@ -1,0 +1,381 @@
+name: ABI 10 Vulkan bundle and browser smoke (C3)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/abi10-vk-bundle.yml'
+      - 'test/abi10-vk-bundle/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      UNKERNEL_PIN: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+      Z2_WASYS_PIN: 5a7c21213a81c88c4e3b17be309466998909e0a5
+      CPU_RUN_ID: '52771126678'
+      CPU_ARTIFACT_ID: '18250663215'
+      CPU_ARTIFACT_NAME: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+      CPU_ARTIFACT_DIGEST: sha256:f302c6899311a11e33244b1fa8fdf54877a7a2d006a8ceb03950fb6641d283af
+      CPU_KERNEL32_SHA256: c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3
+      CPU_KERNEL64_SHA256: 53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c
+      KW_RELEASE: '1'
+      KW_SMP: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the exact ABI 10 upstream source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - name: Check out Z2 ABI 10 manifest and oracle contract read only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/wasys
+          ref: 5a7c21213a81c88c4e3b17be309466998909e0a5
+          path: vendor/z2-wasys
+          persist-credentials: false
+
+      - name: Prepare bounded build dependencies
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
+          echo 'deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -q --no-install-recommends \
+            bc bison bzip2 clang-22 cmake coreutils cpio curl e2fsprogs erofs-utils flex gcc git gpgv \
+            libcap2-bin libvulkan-dev lld-22 llvm-22 lz4 m4 make meson ninja-build patch perl pkg-config \
+            python3 python3-yaml rsync tar xz-utils zstd
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.14.0
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - name: Install pinned upstream JS dependencies and the Naga target
+        timeout-minutes: 20
+        working-directory: vendor/unkernel
+        run: |
+          set -euo pipefail
+          ./setup.sh --check
+          pnpm install --frozen-lockfile
+          rustup target add wasm32-unknown-unknown
+
+      - name: Reuse the ABI-neutral C3 bundle toolchain cache when available
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/unkernel/vendor/build/lld22/bin/lld
+            vendor/unkernel/vendor/toolchain/bin
+          key: vk-bundle-toolchain-${{ runner.os }}-${{ hashFiles('vendor/unkernel/kernel/build.sh', 'vendor/unkernel/kernel/patches/llvm/**') }}
+          restore-keys: |
+            vk-bundle-toolchain-${{ runner.os }}-
+
+      - name: Restore pinned Naga Rust dependencies and output cache
+        id: naga-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            vendor/unkernel/vendor/build/vk/naga-target
+          key: abi10-naga-${{ runner.os }}-${{ hashFiles('vendor/unkernel/vk/naga/Cargo.lock') }}
+          restore-keys: |
+            abi10-naga-${{ runner.os }}-
+
+      - name: Verify and download Desktop ABI 10 CPU artifact by run and artifact ID
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          metadata="$RUNNER_TEMP/abi10-cpu-artifact.json"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$CPU_RUN_ID/artifacts" > "$metadata"
+          jq -e --argjson id "$CPU_ARTIFACT_ID" --arg name "$CPU_ARTIFACT_NAME" --arg digest "$CPU_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$metadata" >/dev/null
+
+      - name: Download the immutable ABI 10 CPU artifact
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/kwfex
+          run-id: '52771126678'
+          github-token: ${{ github.token }}
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: ${{ runner.temp }}/abi10-cpu
+
+      - name: Assert ABI 10 provenance, kernel hashes, and both UP boot passes per width
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cpu="$RUNNER_TEMP/abi10-cpu"
+          grep -Fx "unkernel=$UNKERNEL_PIN" "$cpu/build.txt"
+          grep -Fx 'profile=up' "$cpu/build.txt"
+          grep -Fx 'abi=10' "$cpu/build.txt"
+          grep -Fx 'x86=true' "$cpu/build.txt"
+          sha256sum -c <<EOF
+          $CPU_KERNEL32_SHA256  $cpu/kernel32.wasm
+          $CPU_KERNEL64_SHA256  $cpu/kernel64.wasm
+          EOF
+          for width in 32 64; do
+            for attempt in 1 2; do
+              log="$cpu/boot-$width-$attempt.stdout"
+              err="$cpu/boot-$width-$attempt.stderr"
+              test -s "$log"
+              test -s "$err"
+              grep -F 'kernel exited: halt (code 0)' "$err"
+              grep -F '0 failure(s)' "$log"
+              test -s "$cpu/boot-$width-$attempt.stages"
+            done
+          done
+
+      - name: Build matched ABI 10 base, Debian disk, x86_64 ICD, Naga, and Wine assets
+        timeout-minutes: 120
+        working-directory: vendor/unkernel
+        run: |
+          set -euo pipefail
+          upstream="$GITHUB_WORKSPACE/vendor/unkernel"
+          bundle="$GITHUB_WORKSPACE/out/abi10-vk-bundle"
+          build="$upstream/vendor/build"
+          cpu="$RUNNER_TEMP/abi10-cpu"
+          mkdir -p "$bundle/components" "$bundle/cpu" "$build/kernel"
+
+          # The only kernel input is Desktop's already-verified ABI 10 UP32 artifact.
+          cp "$cpu/kernel32.wasm" "$build/kernel/vmlinux32.wasm"
+          cp "$cpu/kernel32.wasm" "$bundle/cpu/kernel32.wasm"
+          cp "$cpu/kernel64.wasm" "$bundle/cpu/kernel64.wasm"
+          cp "$cpu/build.txt" "$bundle/cpu/build.txt"
+          cp "$cpu/kernel.txt" "$bundle/cpu/kernel.txt"
+          cp "$cpu/kw_emu.h" "$bundle/cpu/kw_emu.h"
+          cp "$cpu"/boot-* "$bundle/cpu/"
+
+          kernel/build.sh datadisk
+          kernel/build.sh base
+          kernel/build.sh distro debian
+          # The Debian guest uses the arm64 loader for its system utilities
+          # and the x86-64 loader for Wine's x86 PE path. Both are from this
+          # exact ABI 10 source pin; neither comes from an ABI 9 cache.
+          vk/icd/build.sh
+          vk/icd/build.sh x86_64
+          vk/build.sh naga
+          test/wine/pe/build.sh
+          test/wine/opt-disk.sh
+          node --experimental-strip-types test/wine/disk.mjs --prefixes wow64
+
+          cp "$build/bundle/unkernel.wasm" "$bundle/components/unkernel.wasm"
+          cp "$build/vk/kwvk-naga.wasm" "$bundle/components/kwvk-naga.wasm"
+          cp "$build/vk/x86_64/libvulkan_kw.so" "$bundle/components/libvulkan_kw.so"
+          cp "$build/vk/x86_64/kw_icd.json" "$bundle/components/kw_icd.json"
+          cp "$build/vk/libvulkan_kw.so" "$bundle/components/libvulkan_kw-arm64.so"
+          cp "$build/vk/kw_icd.json" "$bundle/components/kw_icd-arm64.json"
+          cp "$build/distro/debian.erofs" "$bundle/components/debian.erofs"
+          cp "$build/wine/wine-data.img" "$bundle/components/wine-data.img"
+          cp "$build/wine/wine-opt.ext4" "$bundle/components/wine-opt.ext4"
+          cp "$build/wine/pe/x86_64/kwd3d.exe" "$bundle/components/kwd3d-x86_64.exe"
+          git -C "$upstream" archive --format=tar "$UNKERNEL_PIN" \
+            js web test/wine test/chromium.ts package.json pnpm-lock.yaml |
+            gzip -n > "$bundle/components/host-runtime-source.tar.gz"
+          sha256sum "$bundle/components/host-runtime-source.tar.gz" | cut -d' ' -f1 > "$bundle/host-runtime-source.sha256"
+          cp "$cpu/build.txt" "$bundle/cpu-build.txt"
+          cp "$cpu/kernel.txt" "$bundle/cpu-kernel.txt"
+
+          readelf -h "$bundle/components/libvulkan_kw.so" > "$bundle/components/libvulkan_kw.elf.txt"
+          readelf -d "$bundle/components/libvulkan_kw.so" >> "$bundle/components/libvulkan_kw.elf.txt"
+          grep -E 'Class:.*ELF64|Machine:.*X86-64' "$bundle/components/libvulkan_kw.elf.txt"
+          grep 'Shared library:' "$bundle/components/libvulkan_kw.elf.txt"
+          readelf -h "$bundle/components/libvulkan_kw-arm64.so" | grep -E 'Class:.*ELF64|Machine:.*AArch64'
+          file "$bundle/components/kwd3d-x86_64.exe" | grep -Ei 'PE32\+.*x86-64|PE32\+.*x86_64'
+
+      - name: Create and validate the shared ABI 10 manifest
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types test/abi10-vk-bundle/make-manifest.mjs \
+            out/abi10-vk-bundle vendor/unkernel "$RUNNER_TEMP/abi10-cpu" \
+            vendor/z2-wasys/integration/abi10-dxvk-browser
+          cat out/abi10-vk-bundle/abi10-bundle-manifest.json
+          sha256sum out/abi10-vk-bundle/abi10-bundle-manifest.json > out/abi10-vk-bundle/manifest.sha256
+
+      - name: Save pinned Naga Rust dependencies and output cache
+        if: steps.naga-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            vendor/unkernel/vendor/build/vk/naga-target
+          key: ${{ steps.naga-cache.outputs.cache-primary-key }}
+
+      - name: Upload reusable ABI 10 Vulkan and Wine bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi10-vk-bundle-${{ github.sha }}
+          path: out/abi10-vk-bundle
+          retention-days: 14
+          if-no-files-found: error
+
+  browser:
+    needs: bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      UNKERNEL_PIN: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+      Z2_WASYS_PIN: 5a7c21213a81c88c4e3b17be309466998909e0a5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the exact ABI 10 host runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - name: Check out the pinned Z2 ABI 10 oracle contract read only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/wasys
+          ref: 5a7c21213a81c88c4e3b17be309466998909e0a5
+          path: vendor/z2-wasys
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.14.0
+
+      - name: Locate the preinstalled Chrome
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version | tee out-chrome-version.txt
+          ln -s "$chrome" "$RUNNER_TEMP/chromium"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          echo "C3_CHROME_BIN=$chrome" >> "$GITHUB_ENV"
+
+      - name: Install pinned upstream browser-side JS dependencies
+        timeout-minutes: 15
+        working-directory: vendor/unkernel
+        run: pnpm install --frozen-lockfile
+
+      - name: Install the SHA-512 pinned Playwright driver
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/playwright-core-1.58.2.tgz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 45 \
+            https://registry.npmjs.org/playwright-core/-/playwright-core-1.58.2.tgz -o "$archive"
+          test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = \
+            'yZkEtftgwS8CsfYo7nm0KE8jsvm6i/PTgVtB8DL726wNf6H2IMsDuxCpJj59KDaxCtSnrWan2AeDqM7JBaultg=='
+          mkdir -p vendor/unkernel/node_modules/playwright-core
+          tar -xzf "$archive" --strip-components=1 -C vendor/unkernel/node_modules/playwright-core
+
+      - name: Download the just-built ABI 10 bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: abi10-vk-bundle-${{ github.sha }}
+          path: out/abi10-vk-bundle
+
+      - name: Verify manifest and stage only the matched ABI 10 assets
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types test/abi10-vk-bundle/verify-manifest.mjs \
+            out/abi10-vk-bundle/abi10-bundle-manifest.json \
+            out/abi10-vk-bundle vendor/z2-wasys/integration/abi10-dxvk-browser
+          build=vendor/unkernel/vendor/build
+          bundle=out/abi10-vk-bundle/components
+          mkdir -p "$build/distro" "$build/vk/x86_64" "$build/wine/pe/x86_64" "$build/wine"
+          cp "$bundle/debian.erofs" "$build/distro/debian.erofs"
+          cp "$bundle/wine-data.img" "$build/wine/wine-data.img"
+          cp "$bundle/wine-opt.ext4" "$build/wine/wine-opt.ext4"
+          cp "$bundle/kwvk-naga.wasm" "$build/vk/kwvk-naga.wasm"
+          cp "$bundle/libvulkan_kw.so" "$build/vk/x86_64/libvulkan_kw.so"
+          cp "$bundle/kw_icd.json" "$build/vk/x86_64/kw_icd.json"
+          cp "$bundle/libvulkan_kw-arm64.so" "$build/vk/libvulkan_kw.so"
+          cp "$bundle/kw_icd-arm64.json" "$build/vk/kw_icd.json"
+          cp "$bundle/kwd3d-x86_64.exe" "$build/wine/pe/x86_64/kwd3d.exe"
+
+      - name: Run ordered ABI 10 DXVK browser smoke twice with raw KWVK stats
+        timeout-minutes: 55
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types test/abi10-vk-bundle/live-smoke.mjs \
+            out/abi10-vk-bundle vendor/unkernel vendor/z2-wasys/integration/abi10-dxvk-browser \
+            out/abi10-browser-evidence
+
+      - name: Verify two clean guest machine halts with exact exit tuples
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types test/abi10-vk-bundle/machine-close.mjs \
+            --kernel out/abi10-vk-bundle/components/unkernel.wasm \
+            --distro out/abi10-vk-bundle/components/debian.erofs \
+            --data out/abi10-vk-bundle/components/wine-data.img \
+            --wine-opt out/abi10-vk-bundle/components/wine-opt.ext4 \
+            --upstream vendor/unkernel \
+            --out out/abi10-browser-evidence/machine-close
+
+      - name: Assemble complete text evidence even after a smoke failure
+        if: always()
+        run: |
+          set -euo pipefail
+          evidence=out/abi10-browser-evidence
+          mkdir -p "$evidence"
+          find "$evidence" -type f \
+            \( -name '*.txt' -o -name '*.log' -o -name '*.json' \) \
+            ! -name 'output.txt' -print | sort | while IFS= read -r file; do
+              printf '\n===== %s =====\n' "$file"
+              cat "$file"
+          done > "$evidence/output.txt"
+
+          find "$evidence" -type f \
+            \( -name '*stderr*' -o -name 'chromium.log' -o -name 'console.log' -o -name '*.command.log' \) \
+            ! -name 'stderr.txt' -print | sort | while IFS= read -r file; do
+              printf '\n===== %s =====\n' "$file"
+              cat "$file"
+          done > "$evidence/stderr.txt"
+
+      - name: Upload complete browser, guest, stderr, and close evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi10-vk-browser-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/abi10-browser-evidence
+            out/abi10-vk-bundle/abi10-bundle-manifest.json
+            out-chrome-version.txt
+          retention-days: 14
+          if-no-files-found: warn
