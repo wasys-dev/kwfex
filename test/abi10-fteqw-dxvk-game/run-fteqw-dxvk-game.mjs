@@ -90,14 +90,14 @@ function makeGameCmd(runNo, api) {
     "vid_width 480",
     "vid_height 360",
     "vid_conautoscale 1",
-    "s_nosound 0",
     "volume 0.5",
     "alias ci_w5 \"wait; wait; wait; wait; wait\"",
     "alias ci_w10 \"ci_w5; ci_w5\"",
-    "alias ci_finish \"status; condump ci_final.log; quit\"",
-    "alias ci_after \"ci_w5; condump ci_phase_b.log; ci_w5; ci_finish\"",
-    "alias ci_move \"impulse 2; +forward; +right; +attack; ci_w10; -attack; -right; -forward; ci_after\"",
-    "alias ci_start \"ci_w10; ci_w10; ci_w10; condump ci_phase_a.log; ci_w5; ci_move\"",
+    "alias ci_w20 \"ci_w10; ci_w10\"",
+    "alias ci_finish \"timerefresh; status; condump ci_final.log; quit\"",
+    "alias ci_after \"screenshot level_frame_b; condump ci_phase_b.log; ci_w20; ci_w20; ci_finish\"",
+    "alias ci_move \"impulse 2; +forward; +right; +attack; ci_w20; -attack; -right; -forward; ci_after\"",
+    "alias ci_start \"ci_w20; ci_w20; screenshot level_frame_a; condump ci_phase_a.log; ci_w20; ci_w20; ci_move\"",
     "map lq_e0m1",
     "ci_start",
   ].join("\\n");
@@ -105,7 +105,7 @@ function makeGameCmd(runNo, api) {
   return [
     "set +e",
     `printf '%s\\n' '${lbl}_BEGIN'`,
-    "rm -rf /tmp/fteqw /tmp/dxvk-log /tmp/fta.xwd /tmp/ftb.xwd /tmp/fteqw-dxvk.log /tmp/fteqw-con.log /tmp/fteqw-wine.log",
+    "rm -rf /tmp/fteqw /tmp/dxvk-log /tmp/fta.xwd /tmp/ftb.xwd /tmp/fte_a.png /tmp/fte_b.png /tmp/fteqw-dxvk.log /tmp/fteqw-con.log /tmp/fteqw-wine.log",
     "mkdir -p /tmp/fteqw/id1 /tmp/dxvk-log",
     "cp /mnt/wine-test/files/fteqw64.exe /tmp/fteqw/fteqw64.exe",
     "pak0_src=$(find /mnt/wine-test/files -type f -name pak0.pak | head -n 1); pak1_src=$(find /mnt/wine-test/files -type f -name pak1.pak | head -n 1); echo \"PAK0_SRC=$pak0_src PAK1_SRC=$pak1_src\"",
@@ -117,23 +117,24 @@ function makeGameCmd(runNo, api) {
     "export DXVK_LOG_LEVEL=info DXVK_LOG_PATH=/tmp/dxvk-log",
     "cd /tmp/fteqw",
     `wine /tmp/fteqw/fteqw64.exe -basedir 'Z:\\tmp\\fteqw' -window -width 480 -height 360 -nosplash +set vid_renderer ${api} +set con_logname ci_fteqw.log +exec ci_dxvk.cfg > /tmp/fteqw-wine.log 2>&1 & fpid=$!`,
-    // Wait up to 180s for Phase A (map lq_e0m1 loaded & ci_phase_a.log dumped).
-    "got_a=0; for i in $(seq 1 180); do if [ -s /tmp/fteqw/fte/ci_phase_a.log ] || [ -s /tmp/fteqw/id1/ci_phase_a.log ]; then got_a=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 1; done",
+    // Poll rapidly (0.2s) and capture X11 root immediately while ci_hold_a keeps FTEQW alive on lq_e0m1.
+    "got_a=0; for i in $(seq 1 900); do if [ -s /tmp/fteqw/fte/ci_phase_a.log ] || [ -s /tmp/fteqw/id1/ci_phase_a.log ]; then got_a=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 0.2; done",
     "echo \"GOT_PHASE_A=$got_a\"",
-    "sleep 2",
     "kill -0 $fpid 2>/dev/null && echo \"ALIVE_A=1\" || echo \"ALIVE_A=0\"",
     "DISPLAY=:9 xwd -root -silent -out /tmp/fta.xwd",
-    // Wait up to 120s for Phase B (deterministic turn/move/attack completed & ci_phase_b.log dumped).
-    "got_b=0; for i in $(seq 1 120); do if [ -s /tmp/fteqw/fte/ci_phase_b.log ] || [ -s /tmp/fteqw/id1/ci_phase_b.log ]; then got_b=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 1; done",
+    // Poll rapidly (0.2s) and capture X11 root immediately after deterministic turn/move/attack while alive.
+    "got_b=0; for i in $(seq 1 600); do if [ -s /tmp/fteqw/fte/ci_phase_b.log ] || [ -s /tmp/fteqw/id1/ci_phase_b.log ]; then got_b=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 0.2; done",
     "echo \"GOT_PHASE_B=$got_b\"",
-    "sleep 1",
     "kill -0 $fpid 2>/dev/null && echo \"ALIVE_B=1\" || echo \"ALIVE_B=0\"",
     "DISPLAY=:9 xwd -root -silent -out /tmp/ftb.xwd",
-    // Wait up to 60s for clean `quit` exit; record exact exit code without masking timeout.
-    "exited_clean=0; for i in $(seq 1 60); do kill -0 $fpid 2>/dev/null || { exited_clean=1; break; }; sleep 1; done",
+    // Wait up to 90s for clean `quit` exit; record exact exit code without masking timeout.
+    "exited_clean=0; for i in $(seq 1 90); do kill -0 $fpid 2>/dev/null || { exited_clean=1; break; }; sleep 1; done",
     "if [ \"$exited_clean\" -eq 1 ]; then wait $fpid; frc=$?; else echo \"FTEQW_EXIT_TIMEOUT=1\"; kill $fpid 2>/dev/null || true; sleep 2; kill -9 $fpid 2>/dev/null || true; frc=124; fi",
     "echo \"FTEQW_RC=$frc\"",
-    "ls -la /tmp/fta.xwd /tmp/ftb.xwd /tmp/dxvk-log/ /tmp/fteqw/fte/ /tmp/fteqw/id1/ 2>&1 || true",
+    "fa_png=$(find /tmp/fteqw -maxdepth 4 -type f -iname 'level_frame_a.png' | head -n 1); fb_png=$(find /tmp/fteqw -maxdepth 4 -type f -iname 'level_frame_b.png' | head -n 1)",
+    "[ -n \"$fa_png\" ] && cp \"$fa_png\" /tmp/fte_a.png; [ -n \"$fb_png\" ] && cp \"$fb_png\" /tmp/fte_b.png",
+    "echo \"ENGINE_PNG_A=${fa_png:-MISSING} ENGINE_PNG_B=${fb_png:-MISSING}\"",
+    "ls -la /tmp/fta.xwd /tmp/ftb.xwd /tmp/fte_a.png /tmp/fte_b.png /tmp/dxvk-log/ /tmp/fteqw/fte/ /tmp/fteqw/id1/ 2>&1 || true",
     // Consolidate console and DXVK logs for deterministic artifact upload.
     "{ echo '=== wine stdout/stderr ==='; cat /tmp/fteqw-wine.log 2>/dev/null || true; for f in /tmp/fteqw/fte/ci_*.log /tmp/fteqw/id1/ci_*.log; do [ -f \"$f\" ] && { echo \"=== $f ===\"; cat \"$f\"; }; done; } > /tmp/fteqw-con.log",
     "{ for f in /tmp/dxvk-log/*.log; do [ -f \"$f\" ] && { echo \"=== $f ===\"; cat \"$f\"; }; done; } > /tmp/fteqw-dxvk.log",
@@ -233,8 +234,8 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
   const steps = [{
     name: `run-${runNo}-${stageName}`,
     timeout: 450,
-    shotAt: 90,
-    get: ["/tmp/fta.xwd", "/tmp/ftb.xwd", "/tmp/fteqw-con.log", "/tmp/fteqw-dxvk.log"],
+    shotAt: 15,
+    get: ["/tmp/fta.xwd", "/tmp/ftb.xwd", "/tmp/fte_a.png", "/tmp/fte_b.png", "/tmp/fteqw-con.log", "/tmp/fteqw-dxvk.log"],
     cmd: makeGameCmd(runNo, rendererApi),
   }];
   const stepsFile = join(dir, "steps.json");
@@ -284,6 +285,19 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
   const refusals = oracle.countCaptureShaderRefusals(dir);
   const unsupported = oracle.findUnsupportedPipelineLines(combined);
   const frames = analyzeFramePair(dir, runNo, stageName);
+  const inspectEnginePng = (p) => {
+    if (!existsSync(p)) return { exists: false };
+    const b = readFileSync(p);
+    const isPng = b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+    return { exists: true, bytes: b.length, isPng, sha256: sha256Buf(b) };
+  };
+  const engA = inspectEnginePng(join(dir, `run-${runNo}-${stageName}.fte_a.png`));
+  const engB = inspectEnginePng(join(dir, `run-${runNo}-${stageName}.fte_b.png`));
+  const engineFrames = {
+    frameA: engA,
+    frameB: engB,
+    distinct: Boolean(engA.isPng && engB.isPng && engA.sha256 !== engB.sha256),
+  };
   const renEv = classifyRendererEvidence(fteCon, fteDxvk, rendererApi);
   const fteRcMatch = /FTEQW_RC=(\d+)/.exec(stepLog);
   const fteRc = fteRcMatch ? Number(fteRcMatch[1]) : null;
@@ -320,6 +334,7 @@ for (let runNo = 1; runNo <= runsCount; ++runNo) {
     shaderRefusals: refusals,
     unsupportedPipelineLines: unsupported,
     frames,
+    engineFrames,
   };
   results.push(runRec);
   writeFileSync(join(dir, "run-summary.json"), JSON.stringify(runRec, null, 2) + "\n");
