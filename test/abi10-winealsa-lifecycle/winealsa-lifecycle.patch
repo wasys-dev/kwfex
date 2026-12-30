@@ -9,7 +9,7 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 +    BOOL release_drain_eligible, reset_pending, playback_error;
      REFERENCE_TIME mmdev_period_rt;
      UINT64 written_frames, last_pos_frames;
-@@ -1034,12 +1035,96 @@ static NTSTATUS alsa_create_stream(void *args)
+@@ -1034,12 +1035,97 @@ static NTSTATUS alsa_create_stream(void *args)
      return STATUS_SUCCESS;
  }
  
