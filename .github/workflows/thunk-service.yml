@@ -87,6 +87,11 @@ jobs:
           "$WASM_LD" --version
           wasm-validate --version
           for tgt in wasm32-unknown-unknown wasm64-unknown-unknown; do
+            if [ "$tgt" = "wasm64-unknown-unknown" ]; then
+              LD_ARCH="-mwasm64"
+            else
+              LD_ARCH="-mwasm32"
+            fi
             echo "=== clang-22 --target=$tgt freestanding (WITH_ZLIB=0 default) ==="
             "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
               -Wall -Wextra -Werror -Wpedantic \
@@ -99,7 +104,7 @@ jobs:
             "$NM" -u "/tmp/cs_${tgt}.o"
             echo "--- llvm-nm -u csv1_${tgt}.o ---"
             "$NM" -u "/tmp/csv1_${tgt}.o"
-            "$WASM_LD" --no-entry --export-all \
+            "$WASM_LD" "$LD_ARCH" --no-entry --export-all \
               "/tmp/cs_${tgt}.o" "/tmp/csv1_${tgt}.o" \
               -o "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
             if [ "$tgt" = "wasm64-unknown-unknown" ]; then
@@ -117,7 +122,7 @@ jobs:
               -c thunk/service/checksum_service_v1.c -o "/tmp/csv1_cb_${tgt}.o"
             echo "--- llvm-nm -u csv1_cb_${tgt}.o ---"
             "$NM" -u "/tmp/csv1_cb_${tgt}.o"
-            "$WASM_LD" --no-entry --export-all \
+            "$WASM_LD" "$LD_ARCH" --no-entry --export-all \
               "/tmp/cs_${tgt}.o" "/tmp/csv1_cb_${tgt}.o" \
               -o "/tmp/kwfex_svc_cb_${tgt}.wasm"
             ls -l "/tmp/csv1_cb_${tgt}.o" "/tmp/kwfex_svc_cb_${tgt}.wasm"
