@@ -1,0 +1,236 @@
+From: C1 diagnostic overlay
+Upstream: Wine 10.0, b073859675060c9211fcbccfd90e4e87520dc2c2
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/dlls/winealsa.drv/alsa.c
++++ b/dlls/winealsa.drv/alsa.c
+@@ -67,3 +67,4 @@
+     BOOL started, please_quit;
++    BOOL release_drain_eligible, reset_pending, playback_error;
+     REFERENCE_TIME mmdev_period_rt;
+     UINT64 written_frames, last_pos_frames;
+@@ -1034,12 +1035,97 @@ static NTSTATUS alsa_create_stream(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
++struct winealsa_lifecycle_drain_stats
++{
++    BOOL eligible;
++    int pre_state, post_state;
++    snd_pcm_sframes_t pre_avail, post_avail, pre_delay, post_delay;
++    int pre_delay_rc, post_delay_rc, drain_rc;
++    unsigned int drain_attempts, drain_us;
++    BOOL drain_completed;
++};
++
++static void alsa_drain_natural_playback(struct alsa_stream *stream,
++        struct winealsa_lifecycle_drain_stats *stats)
++{
++    LARGE_INTEGER start, end, freq;
++    int wait_rc;
++
++    memset(stats, 0, sizeof(*stats));
++    stats->pre_state = stats->post_state = -1;
++    stats->pre_avail = stats->post_avail = -1;
++    stats->pre_delay = stats->post_delay = -1;
++    stats->pre_delay_rc = stats->post_delay_rc = -1;
++    stats->drain_rc = -1;
++    stats->drain_completed = FALSE;
++    stats->eligible = stream->flow == eRender && !stream->started &&
++            !stream->reset_pending && !stream->playback_error && stream->written_frames &&
++            stream->last_pos_frames >= stream->written_frames && !stream->held_frames &&
++            !stream->data_in_alsa_frames && !stream->getbuf_last;
++    if (!stats->eligible)
++        goto log;
++
++    stats->pre_avail = snd_pcm_avail_update(stream->pcm_handle);
++    stats->pre_state = snd_pcm_state(stream->pcm_handle);
++    stats->pre_delay_rc = snd_pcm_delay(stream->pcm_handle, &stats->pre_delay);
++    if (stats->pre_avail < 0 || stats->pre_delay_rc < 0 || stats->pre_delay < 0 ||
++            (stats->pre_state != SND_PCM_STATE_RUNNING &&
++             stats->pre_state != SND_PCM_STATE_DRAINING))
++        goto log;
++
++    /* Wine opens this PCM with SND_PCM_NONBLOCK. Keep drain bounded even if
++     * the backend stops making progress; reset, capture, and incomplete streams fail above. */
++    NtQueryPerformanceCounter(&start, &freq);
++    for (stats->drain_attempts = 0; stats->drain_attempts < 10; )
++    {
++        stats->drain_attempts++;
++        stats->drain_rc = snd_pcm_drain(stream->pcm_handle);
++        if (stats->drain_rc != -EAGAIN)
++            break;
++
++        wait_rc = snd_pcm_wait(stream->pcm_handle, 10);
++        if (wait_rc < 0)
++        {
++            stats->drain_rc = wait_rc;
++            break;
++        }
++    }
++    NtQueryPerformanceCounter(&end, NULL);
++    if (freq.QuadPart > 0)
++        stats->drain_us = (UINT32)(((end.QuadPart - start.QuadPart) * 1000000) /
++                freq.QuadPart);
++    stats->post_avail = snd_pcm_avail_update(stream->pcm_handle);
++    stats->post_state = snd_pcm_state(stream->pcm_handle);
++    stats->post_delay_rc = snd_pcm_delay(stream->pcm_handle, &stats->post_delay);
++    stats->drain_completed = stats->drain_rc == 0 ||
++            (stats->pre_delay_rc == 0 && stats->pre_delay >= 0 &&
++             (stats->pre_state == SND_PCM_STATE_RUNNING ||
++              stats->pre_state == SND_PCM_STATE_DRAINING) &&
++             stats->post_state == SND_PCM_STATE_SETUP);
++
++log:
++    TRACE("KWFEX_WINEALSA event=release eligible=%u drain_completed=%u flow=%u started=%u reset_pending=%u "
++            "playback_error=%u held=%u data_in_alsa=%u written=%u last_pos=%u pre_state=%d "
++            "pre_avail=%ld pre_delay_rc=%d pre_delay=%ld drain_attempts=%u drain_rc=%d "
++            "drain_us=%u post_state=%d post_avail=%ld post_delay_rc=%d post_delay=%ld\n",
++            stats->eligible, stats->drain_completed, stream->flow, stream->started, stream->reset_pending,
++            stream->playback_error, stream->held_frames, stream->data_in_alsa_frames,
++            (UINT32)stream->written_frames, (UINT32)stream->last_pos_frames,
++            stats->pre_state, (long)stats->pre_avail,
++            stats->pre_delay_rc, (long)stats->pre_delay, stats->drain_attempts,
++            stats->drain_rc, stats->drain_us, stats->post_state, (long)stats->post_avail,
++            stats->post_delay_rc, (long)stats->post_delay);
++}
++
+ static NTSTATUS alsa_release_stream(void *args)
+ {
+     struct release_stream_params *params = args;
+     struct alsa_stream *stream = handle_get_stream(params->stream);
++    struct winealsa_lifecycle_drain_stats drain_stats;
++    LARGE_INTEGER release_start, release_end, release_freq;
+     SIZE_T size;
+ 
++    NtQueryPerformanceCounter(&release_start, &release_freq);
+     if(params->timer_thread){
+         stream->please_quit = TRUE;
+         NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
+@@ -1046,8 +1123,16 @@ static NTSTATUS alsa_release_stream(void *args)
+         NtClose(params->timer_thread);
+     }
+ 
++    alsa_drain_natural_playback(stream, &drain_stats);
++    stream->release_drain_eligible = FALSE;
+     snd_pcm_drop(stream->pcm_handle);
+     snd_pcm_close(stream->pcm_handle);
++    NtQueryPerformanceCounter(&release_end, NULL);
++    TRACE("KWFEX_WINEALSA event=release_done drain_attempts=%u drain_rc=%d drain_us=%u "
++            "release_us=%u reset_pending=%u playback_error=%u\n", drain_stats.drain_attempts,
++            drain_stats.drain_rc, drain_stats.drain_us,
++            release_freq.QuadPart > 0 ? (UINT32)(((release_end.QuadPart - release_start.QuadPart) *
++                1000000) / release_freq.QuadPart) : 0, stream->reset_pending, stream->playback_error);
+     if(stream->local_buffer){
+         size = 0;
+         NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, &size, MEM_RELEASE);
+@@ -1260,16 +1345,17 @@ static snd_pcm_sframes_t alsa_write_best_effort(struct alsa_stream *stream, BYTE *buf, snd_pcm_uframes_t frames)
+ {
+     snd_pcm_sframes_t written;
++    int ret;
+ 
+     adjust_buffer_volume(stream, buf, frames);
+ 
+     /* Mark the frames we've already adjusted */
+     if (stream->vol_adjusted_frames < frames)
+         stream->vol_adjusted_frames = frames;
+ 
+     buf = remap_channels(stream, buf, frames);
+ 
+     written = snd_pcm_writei(stream->pcm_handle, buf, frames);
+     if(written < 0){
++        if (written != -EAGAIN) stream->playback_error = TRUE;
+-        int ret;
+ 
+         if(written == -EAGAIN)
+@@ -1370,4 +1456,5 @@ static void alsa_write_data(struct alsa_stream *stream)
+     if(snd_pcm_state(stream->pcm_handle) == SND_PCM_STATE_XRUN){
+         TRACE("XRun state, recovering\n");
++        stream->playback_error = TRUE;
+ 
+         avail = stream->alsa_bufsize_frames;
+ 
+@@ -1573,6 +1660,9 @@ static NTSTATUS alsa_start(void *args)
+         }
+     }
+     stream->started = TRUE;
++    stream->release_drain_eligible = FALSE;
++    if (stream->reset_pending && !stream->playback_error)
++        stream->reset_pending = FALSE;
+ 
+     return alsa_unlock_result(stream, &params->result, S_OK);
+ }
+@@ -1581,5 +1671,7 @@ static NTSTATUS alsa_stop(void *args)
+     struct stop_params *params = args;
+     struct alsa_stream *stream = handle_get_stream(params->stream);
++    BOOL drain_candidate;
++    UINT32 data_in_alsa_before;
+ 
+     alsa_lock(stream);
+ 
+@@ -1586,10 +1678,22 @@ static NTSTATUS alsa_stop(void *args)
+     if(!stream->started)
+         return alsa_unlock_result(stream, &params->result, S_FALSE);
+ 
++    /* The safe rewind leaves the final PCM tail for release. Drain it only if
++     * no reset or write error occurred and Wine has no held frames. */
++    drain_candidate = stream->flow == eRender && !stream->reset_pending &&
++            !stream->playback_error && stream->written_frames && !stream->held_frames &&
++            !stream->getbuf_last;
++    data_in_alsa_before = stream->data_in_alsa_frames;
+     if(stream->flow == eRender)
+         alsa_rewind_best_effort(stream);
+ 
++    stream->release_drain_eligible = drain_candidate;
++    TRACE("KWFEX_WINEALSA event=stop eligible=%u flow=%u held=%u data_in_alsa_before=%u "
++            "data_in_alsa_after=%u written=%u reset_pending=%u playback_error=%u\n",
++            stream->release_drain_eligible, stream->flow, stream->held_frames,
++            data_in_alsa_before, stream->data_in_alsa_frames,
++            (UINT32)stream->written_frames, stream->reset_pending, stream->playback_error);
+     stream->started = FALSE;
+ 
+     return alsa_unlock_result(stream, &params->result, S_OK);
+ }
+@@ -1607,24 +1711,40 @@ static NTSTATUS alsa_reset(void *args)
+     if(stream->getbuf_last)
+         return alsa_unlock_result(stream, &params->result, AUDCLNT_E_BUFFER_OPERATION_PENDING);
+ 
+-    if(snd_pcm_drop(stream->pcm_handle) < 0)
++    stream->release_drain_eligible = FALSE;
++    stream->reset_pending = TRUE;
++    {
++        LARGE_INTEGER reset_start, reset_end, reset_freq;
++        int drop_rc, reset_rc, prepare_rc;
++        NtQueryPerformanceCounter(&reset_start, &reset_freq);
++        drop_rc = snd_pcm_drop(stream->pcm_handle);
++        reset_rc = snd_pcm_reset(stream->pcm_handle);
++        prepare_rc = snd_pcm_prepare(stream->pcm_handle);
++        NtQueryPerformanceCounter(&reset_end, NULL);
++        stream->playback_error = drop_rc < 0 || reset_rc < 0 || prepare_rc < 0;
++        if(drop_rc < 0)
++            WARN("snd_pcm_drop failed\n");
+ 
+-    if(snd_pcm_reset(stream->pcm_handle) < 0)
++        if(reset_rc < 0)
++            WARN("snd_pcm_reset failed\n");
+ 
+-    if(snd_pcm_prepare(stream->pcm_handle) < 0)
++        if(prepare_rc < 0)
++            WARN("snd_pcm_prepare failed\n");
++        TRACE("KWFEX_WINEALSA event=reset drain_attempts=0 drop_rc=%d reset_rc=%d "
++                "prepare_rc=%d reset_pending=1 playback_error=%u reset_us=%u\n", drop_rc,
++                reset_rc, prepare_rc, stream->playback_error,
++                reset_freq.QuadPart > 0 ? (UINT32)(((reset_end.QuadPart - reset_start.QuadPart) *
++                    1000000) / reset_freq.QuadPart) : 0);
++    }
+ 
+     if(stream->flow == eRender){
+         stream->written_frames = 0;
+@@ -1765,7 +1885,8 @@ static NTSTATUS alsa_release_render_buffer(void *args)
+         stream->lcl_offs_frames %= stream->bufsize_frames;
+     stream->held_frames += written_frames;
+     stream->written_frames += written_frames;
++    stream->release_drain_eligible = FALSE;
+     stream->getbuf_last = 0;
+ 
+     return alsa_unlock_result(stream, &params->result, S_OK);
