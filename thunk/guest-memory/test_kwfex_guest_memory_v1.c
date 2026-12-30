@@ -277,7 +277,7 @@ static int test_two_and_multi_page_streaming(void)
 	init_sink(&consumer);
 	start = TEST_BASE + KWFEX_GUEST_MEMORY_PAGE_SIZE - 1u;
 	CHECK(kwfex_guest_read_stream_v1(&reader, start,
-						 2u * KWFEX_GUEST_MEMORY_PAGE_SIZE + 1u,
+						 KWFEX_GUEST_MEMORY_PAGE_SIZE + 2u,
 						 scratch, sizeof(scratch), &sink,
 						 &fault_addr) == KWFEX_GUEST_READ_OK_V1);
 	CHECK(guest.calls == 3u && consumer.consumes == 3u);
@@ -285,7 +285,7 @@ static int test_two_and_multi_page_streaming(void)
 	CHECK(guest.called_length[1] == KWFEX_GUEST_MEMORY_PAGE_SIZE);
 	CHECK(guest.called_length[2] == 1u);
 	CHECK(consumer.published_hash ==
-	      expected_hash(start, 2u * KWFEX_GUEST_MEMORY_PAGE_SIZE + 1u));
+	      expected_hash(start, KWFEX_GUEST_MEMORY_PAGE_SIZE + 2u));
 	CHECK(sizeof(scratch) == KWFEX_GUEST_MEMORY_PAGE_SIZE);
 	return 0;
 }
