@@ -69,6 +69,10 @@ function address(value) {
   return typeof value === 'bigint' ? value : BigInt(value);
 }
 
+function u32(value) {
+  return Number(BigInt.asUintN(32, address(value)));
+}
+
 function instantiateBody() {
   if (instance)
     return instance;
@@ -153,11 +157,11 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     let status;
     if ((op >>> 0) === 1) {
       status = body.exports.kwfex_ft_vk_cmd_copy_buffer(
-        address(a0), address(a1), address(a2), a3 >>> 0, a4 >>> 0,
+        address(a0), address(a1), address(a2), u32(a3), u32(a4),
         address(a5));
     } else if ((op >>> 0) === 2) {
       status = body.exports.kwfex_ft_vk_update_descriptor_sets(
-        address(a0), a1 >>> 0, a2 >>> 0, address(a3), address(a4));
+        address(a0), u32(a1), u32(a2), address(a3), address(a4));
     } else {
       return packed(FALLBACK_UNSUPPORTED, 0);
     }
