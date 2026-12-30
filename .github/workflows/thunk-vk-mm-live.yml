@@ -90,7 +90,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22 \
             llvm-22-dev libunwind-22-dev cmake ninja-build flex bison bc m4 \
-            libelf-dev libssl-dev libxml2-dev libzstd-dev fakeroot cpio
+            binutils libelf-dev libssl-dev libxml2-dev libzstd-dev fakeroot cpio
       - uses: actions/cache/restore@v4
         id: linker
         with:
