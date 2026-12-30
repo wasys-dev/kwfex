@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Build against the pinned ICD in CI. The included upstream source and
 // transport retain their own GPL-2.0-or-later license. No GPU is simulated.
-#define _GNU_SOURCE
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include "icd.c"

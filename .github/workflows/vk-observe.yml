@@ -51,7 +51,7 @@ jobs:
           vk_headers "$RUNNER_TEMP/inc"
           mkdir -p ram/dev results
           src="$root/vk/icd"
-          gcc -static -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -I "$RUNNER_TEMP/inc" -I "$src" \
+          gcc -D_GNU_SOURCE -static -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -I "$RUNNER_TEMP/inc" -I "$src" \
             test/vk-observe/observe.c "$src/link.c" "$src/spirv.c" "$src/wsi.c" -pthread -ldl -lm -o ram/init
           sha256sum ram/init | tee results/init.sha256
           cd ram
