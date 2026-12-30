@@ -55,9 +55,20 @@ jobs:
           run-id: '52728233094'
           name: upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a
           path: inputs
-      - name: Pin both original UP kernels
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52746263312'
+          name: upstream-linux-914b19016dd7471265c79ce8b3a08069e77b8a53
+          path: stream-build
+      - name: Pin both original and streaming UP kernels
         run: |
+          mv inputs/thunk inputs/unused-checksum-service
+          ln -s "$PWD/stream-build/thunk" inputs/thunk
+          grep -Fx zstream=1 inputs/thunk/up/build.txt
           sha256sum -c <<'EOF'
+          c4ac9b47ff2538df03c9ab8ddcbca9fe7225981f3a8e7fde45dfb8cfa79e0274  inputs/thunk/up/kernel64.wasm
+          8ebf6ae1f088c7f1711634b13fdb5ea14feeea9bd4cb16529eb795af74467769  inputs/thunk/up/kernel32.wasm
           fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24  inputs/up/kernel32.wasm
           bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505  inputs/up/kernel64.wasm
           EOF

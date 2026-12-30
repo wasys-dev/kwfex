@@ -4,7 +4,7 @@ set -euo pipefail
 width=$1
 mkdir -p results
 node test/zstream/stage.mjs
-modes=(direct absent)
+modes=(direct absent idle enabled)
 for pass in 1 2; do
   for ((i=0; i<${#modes[@]}; ++i)); do
     j=$i
