@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: MIT
+# Z3 ABI 10 real open game browser CI: FTEQW + LibreQuake (lq_e0m1) on DXVK 1.10.3 (D3D11 preferred).
+# Reuses #91 diagnostic bundle 18263729044 (run 52806943942) and #94 @ e76bcdbe read-only overlay.
+# ZERO edits to frozen PRs (#91/#94/#42-#47), unkernel, or Desktop paths.
+name: ABI 10 FTEQW + LibreQuake DXVK browser game (Z3)
+
+on:
+  pull_request:
+    paths:
+      - 'test/abi10-fteqw-dxvk-game/**'
+      - '.github/workflows/abi10-fteqw-dxvk-game.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  fteqw-dxvk-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      UNKERNEL_PIN: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+      Z2_WASYS_PIN: 5a7c21213a81c88c4e3b17be309466998909e0a5
+      KWFEX94_PIN: e76bcdbefa0d921ab34c9320242e0febcdeed6f7
+      DIAG_BUNDLE_RUN_ID: '52806943942'
+      DIAG_BUNDLE_ARTIFACT_NAME: abi10-vk-bundle-f5ee91729e99cc75e61eda31f9aba119d4c09d35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned unkernel@242405bb read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - name: Check out Z2 ABI 10 oracle contract (wasys@5a7c2121) read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/wasys
+          ref: 5a7c21213a81c88c4e3b17be309466998909e0a5
+          path: vendor/z2-wasys
+          persist-credentials: false
+
+      - name: Check out pinned kwfex#94@e76bcdbe diagnostic overlay read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/kwfex
+          ref: e76bcdbefa0d921ab34c9320242e0febcdeed6f7
+          path: vendor/kwfex94
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.14.0
+
+      - name: Syntax-check harness script
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          node --check test/abi10-fteqw-dxvk-game/run-fteqw-dxvk-game.mjs
+
+      - name: Locate preinstalled Google Chrome (~2s)
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version | tee out-chrome-version.txt
+          ln -s "$chrome" "$RUNNER_TEMP/chromium"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Install pinned upstream browser-side JS deps
+        timeout-minutes: 15
+        working-directory: vendor/unkernel
+        run: pnpm install --frozen-lockfile
+
+      - name: Install SHA-512-verified playwright-core-1.58.2.tgz
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/playwright-core-1.58.2.tgz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 45 \
+            https://registry.npmjs.org/playwright-core/-/playwright-core-1.58.2.tgz -o "$archive"
+          test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = \
+            'yZkEtftgwS8CsfYo7nm0KE8jsvm6i/PTgVtB8DL726wNf6H2IMsDuxCpJj59KDaxCtSnrWan2AeDqM7JBaultg=='
+          mkdir -p vendor/unkernel/node_modules/playwright-core
+          tar -xzf "$archive" --strip-components=1 -C vendor/unkernel/node_modules/playwright-core
+
+      - name: Download #91 diagnostic bundle 18263729044 (run 52806943942)
+        timeout-minutes: 10
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 52806943942
+          github-token: ${{ github.token }}
+          name: abi10-vk-bundle-f5ee91729e99cc75e61eda31f9aba119d4c09d35
+          path: out/diag-bundle
+
+      - name: Verify #91 bundle manifest SHA-256 (streaming) and stage assets
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          WANT_MAN_SHA="$(awk '{print $1}' out/diag-bundle/manifest.sha256)"
+          GOT_MAN_SHA="$(sha256sum out/diag-bundle/abi10-bundle-manifest.json | awk '{print $1}')"
+          test "$WANT_MAN_SHA" = "$GOT_MAN_SHA"
+          echo "DIAG_MANIFEST_SHA256_OK=$GOT_MAN_SHA"
+          node --input-type=module -e '
+            import { createHash } from "node:crypto";
+            import { createReadStream, readFileSync, statSync } from "node:fs";
+            import { resolve } from "node:path";
+            import { validateAbi10ManifestObject } from "./vendor/z2-wasys/integration/abi10-dxvk-browser/abi10-dxvk-manifest.mjs";
+            const bundle = resolve("./out/diag-bundle");
+            const m = JSON.parse(readFileSync(resolve(bundle, "abi10-bundle-manifest.json"), "utf8"));
+            const v = validateAbi10ManifestObject(m);
+            if (!v.ok) throw new Error("manifest invalid: " + v.errors.join(", "));
+            for (const [k, entry] of Object.entries(m.assets)) {
+              const p = resolve(bundle, entry.path);
+              const h = createHash("sha256");
+              for await (const chunk of createReadStream(p)) h.update(chunk);
+              const got = h.digest("hex");
+              if (got !== entry.sha256.toLowerCase()) throw new Error(`asset ${k} sha256 mismatch: ${got} != ${entry.sha256}`);
+              console.log(`VERIFIED asset=${k} bytes=${statSync(p).size} sha256=${got}`);
+            }
+          '
+          build=vendor/unkernel/vendor/build
+          bundle=out/diag-bundle/components
+          mkdir -p "$build/distro" "$build/vk/x86_64" "$build/wine/pe/x86_64" "$build/wine"
+          cp --sparse=always "$bundle/debian.erofs" "$build/distro/debian.erofs"
+          cp --sparse=always "$bundle/wine-data.img" "$build/wine/wine-data.img"
+          cp --sparse=always "$bundle/wine-opt.ext4" "$build/wine/wine-opt.ext4"
+          cp "$bundle/kwvk-naga.wasm" "$build/vk/kwvk-naga.wasm"
+          cp "$bundle/libvulkan_kw.so" "$build/vk/x86_64/libvulkan_kw.so"
+          cp "$bundle/kw_icd.json" "$build/vk/x86_64/kw_icd.json"
+          cp "$bundle/libvulkan_kw-arm64.so" "$build/vk/libvulkan_kw.so"
+          cp "$bundle/kw_icd-arm64.json" "$build/vk/kw_icd.json"
+          cp "$bundle/kwd3d-x86_64.exe" "$build/wine/pe/x86_64/kwd3d.exe"
+
+      - name: Fetch & SHA-256 verify pinned FTEQW x64 + LibreQuake lite (wasys#46 pins)
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends curl unzip > /dev/null
+          mkdir -p dl out/fteqw-files
+          curl -fsSL -o dl/fteqw-win64-c781d13.zip \
+            https://github.com/fte-team/fteqw/releases/download/2025-09-27/fteqw-win64-c781d13.zip
+          echo "7da75f5f6a64ee8f988507bccb0081d58e119947b3132d583273840c19cc3fa9  dl/fteqw-win64-c781d13.zip" | sha256sum -c -
+          curl -fsSL -o dl/librequake-0.09-beta-lite.zip \
+            https://github.com/lavenderdotpet/LibreQuake/releases/download/v0.09-beta/lite.zip
+          echo "428e736b2f01d953e09a08c60bee975bdc4a0ac2219e97fa095c8af41754da83  dl/librequake-0.09-beta-lite.zip" | sha256sum -c -
+          unzip -qo dl/fteqw-win64-c781d13.zip fteqw64.exe -d out/fteqw-files
+          unzip -qo dl/librequake-0.09-beta-lite.zip -x '*/music/*' '*/branding/*' -d out/fteqw-files
+          echo "549b71a70c450252b5ed83748c8ac41a7a8d01280c7810be840c13badc321840  out/fteqw-files/fteqw64.exe" | sha256sum -c -
+          du -sh out/fteqw-files
+
+      - name: Run 2x ABI 10 browser FTEQW + LibreQuake on DXVK 1.10.3 D3D11 (#94 remap overlay)
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/overlay-fteqw"
+          mkdir -p "$RUNNER_TEMP/overlay-fteqw"
+          node --experimental-strip-types vendor/kwfex94/test/abi10-d3d9-vattr-diag/patch-vk-host.mjs \
+            vendor/unkernel "$RUNNER_TEMP/overlay-fteqw" remap
+          ln -sfn "$PWD/vendor/unkernel/vendor" "$RUNNER_TEMP/overlay-fteqw/vendor"
+          ln -sfn "$PWD/vendor/unkernel/node_modules" "$RUNNER_TEMP/overlay-fteqw/node_modules"
+          node --experimental-strip-types test/abi10-fteqw-dxvk-game/run-fteqw-dxvk-game.mjs \
+            --api d3d11 --runs 2 \
+            --bundle out/diag-bundle \
+            --upstream vendor/unkernel \
+            --overlay "$RUNNER_TEMP/overlay-fteqw" \
+            --z2-contract vendor/z2-wasys/integration/abi10-dxvk-browser \
+            --files out/fteqw-files \
+            --out out/fteqw-dxvk-evidence
+          cat out/fteqw-dxvk-evidence/fteqw-dxvk-summary.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prune chromium-profile dirs before upload
+        if: always()
+        run: |
+          find out/fteqw-dxvk-evidence -type d -name chromium-profile -prune -exec rm -rf {} + 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: abi10-fteqw-dxvk-game-evidence-${{ github.sha }}
+          path: out/fteqw-dxvk-evidence
+          retention-days: 14
+          if-no-files-found: warn
