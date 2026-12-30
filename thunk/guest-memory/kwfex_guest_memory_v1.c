@@ -41,14 +41,15 @@ kwfex_guest_read_exact_v1(const struct kwfex_guest_reader_v1 *reader,
 		*fault_addr = 0;
 	if (length == 0)
 		return KWFEX_GUEST_READ_OK_V1;
-	if (!reader || !reader->read_page || !destination || !scratch ||
-	    !fault_addr)
-		return KWFEX_GUEST_READ_INVALID_ARGUMENT_V1;
+	if (length > KWFEX_GUEST_READ_MAX_BYTES_V1)
+		return KWFEX_GUEST_READ_BOUNDS_EXCEEDED_V1;
 	/* Match C1 ABI v1's checked exclusive-end rule exactly. */
 	if ((uint64_t)length > UINT64_MAX - guest_addr)
 		return KWFEX_GUEST_READ_ADDR_OVERFLOW_V1;
-	if (length > KWFEX_GUEST_READ_MAX_BYTES_V1 ||
-	    (uint64_t)length > (uint64_t)SIZE_MAX ||
+	if (!reader || !reader->read_page || !destination || !scratch ||
+	    !fault_addr)
+		return KWFEX_GUEST_READ_INVALID_ARGUMENT_V1;
+	if ((uint64_t)length > (uint64_t)SIZE_MAX ||
 	    length > (uint64_t)destination_capacity ||
 	    length > (uint64_t)scratch_capacity)
 		return KWFEX_GUEST_READ_BOUNDS_EXCEEDED_V1;
