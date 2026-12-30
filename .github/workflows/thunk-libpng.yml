@@ -216,9 +216,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          KPATH="$(find inputs -name "kernel${{ matrix.width }}.wasm" | head -n 1)"
-          test -n "$KPATH"
-          cp "$KPATH" "inputs/kernel${{ matrix.width }}.wasm"
+          echo "=== KERNEL ARTIFACT LAYOUT ==="
+          find inputs -maxdepth 3 -type f | sort
+          test -f "inputs/up/kernel${{ matrix.width }}.wasm"
+          if [ -f inputs/up/build.txt ]; then cat inputs/up/build.txt; fi
+          if [ -f inputs/up/kernel.txt ]; then cat inputs/up/kernel.txt; fi
+          sha256sum "inputs/up/kernel${{ matrix.width }}.wasm"
+          cp "inputs/up/kernel${{ matrix.width }}.wasm" "inputs/kernel${{ matrix.width }}.wasm"
           if [ "${{ matrix.width }}" = "32" ]; then
             echo "${{ env.UP32_SHA256 }}  inputs/kernel32.wasm" | sha256sum -c -
           else
