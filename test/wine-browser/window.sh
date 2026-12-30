@@ -7,7 +7,11 @@ export XDG_RUNTIME_DIR=/run/user/0 DISPLAY=:0 GALLIUM_DRIVER=softpipe LIBGL_ALWA
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 cd /
-echo "KW_WINE_PE_SHA=$(sha256sum /probe.exe | cut -d' ' -f1)"
+set -- /probe.exe --gui --auto-click-ms 0 --auto-exit-ms 15000
+if grep -qw 'wine_game=1' /proc/cmdline; then
+    set -- /arcade.exe --interactive --max-frames 600 --renderer opengl --audio-timeout-ms 12000
+fi
+echo "KW_WINE_PE_SHA=$(sha256sum "$1" | cut -d' ' -f1)"
 ls -l /dev/fb0 /dev/input/
 bridge=
 cleanup() {
@@ -46,7 +50,7 @@ if grep -qw 'wine_renderer=virgl' /proc/cmdline; then
 fi
 echo "KW_WINE_DRIVER=$GALLIUM_DRIVER"
 rc=0
-timeout -k 10 300 /usr/lib/wine/wine64 /probe.exe --gui --auto-click-ms 0 --auto-exit-ms 15000 </dev/null >/tmp/probe.stdout || rc=$?
+timeout -k 10 300 /usr/lib/wine/wine64 "$@" </dev/null >/tmp/probe.stdout || rc=$?
 cat /tmp/probe.stdout
 [ "$rc" = 0 ] || exit "$rc"
 timeout -k 5 60 /usr/lib/wine/wineserver -w

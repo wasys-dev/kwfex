@@ -13,7 +13,7 @@ sha256sum "$base/context/pe_scene_probe.exe" | cut -d' ' -f1 >results/pe.sha256
 if [[ ${BROWSER:-0} == 1 ]]; then
   cp -r vendor/unkernel/guest/base/rootfs/etc/X11/xorg.conf.d "$base/context/"
   gcc -O2 -DVTEST_BRIDGE_STREAM_ONLY vendor/unkernel/gl/bridge/vtest-bridge.c -o "$base/context/vtest-bridge"
-  cp test/wine-browser/window.sh "$base/context/"
+  cp test/wine-browser/{arcade.exe,window.sh} "$base/context/"
   cat test/wine-browser/desktop.dockerfile >>"$base/context/Dockerfile"
 fi
 docker buildx build --platform linux/amd64 --provenance=false --progress=plain \

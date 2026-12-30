@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
-import {BTN_LEFT,createKernel} from "/js/web.ts";
+import {scene,sound,pcm} from "./arcade.mjs";
+import {BTN_LEFT,createKernel,domCodeToLinux} from "/js/web.ts";
 
 const canvas=document.querySelector("canvas");
 const ctx=canvas.getContext("2d");
 const decoder=new TextDecoder();
 let serial="",presses=0,releases=0;
 window.serialLog=()=>serial;
-const virgl=location.search==="?virgl";
+const game=location.search==="?arcade";
+const virgl=game||location.search==="?virgl";
 const vm=await createKernel({
   kernel:"/kernel.wasm",initrd:"/init.cpio",
   disks:[{kind:"http",url:"/wine.img",cacheTurns:false}],
-  cpus:1,memoryMiB:1536,cmdline:"console=hvc0 rdinit=/init"+(virgl?" wine_renderer=virgl":""),
+  cpus:1,memoryMiB:1536,cmdline:"console=hvc0 rdinit=/init"+(virgl?" wine_renderer=virgl":"")+(game?" wine_game=1":""),
+  sound:game?sound:false,
   net:false,vsock:virgl,worker:true,
   gl:virgl ? {forwarder:false,eager:true} : false,display:{width:640,height:480},
   onInput:s=>console.debug("KW_EVDEV",JSON.stringify(s)),
@@ -22,6 +25,15 @@ const vm=await createKernel({
   },
   log:s=>console.debug(String(s)),
 });
+if(game) {
+  for(const type of ["keydown","keyup"]) window.addEventListener(type,e=>{
+    const code=domCodeToLinux(e.code);
+    if(code!==undefined) {
+      e.preventDefault();
+      vm.evdev.key(code,e.type==="keydown");
+    }
+  });
+}
 canvas.onpointermove=({offsetX:x,offsetY:y})=>vm.evdev.moveTo(x/canvas.width,y/canvas.height);
 canvas.onpointerdown=()=>{if(vm.evdev.tabletButton(BTN_LEFT,true)) presses++;};
 canvas.onpointerup=()=>{if(vm.evdev.tabletButton(BTN_LEFT,false)) releases++;};
@@ -50,7 +62,7 @@ const tick=setInterval(()=>{
   const frame=vm.frame();
   if(!frame || !vm.evdev.tabletOpen) return;
   const {data,width,height}=frame;
-  const image=locate(data,width,height,!!before);
+  const image=game?scene(data,width,height,before):locate(data,width,height,!!before);
   if(!image || (before && !presses)) return;
   canvas.width=width;
   canvas.height=height;
@@ -62,4 +74,4 @@ const tick=setInterval(()=>{
 },80);
 const exit=await vm.exited;
 clearInterval(tick);
-window.done={serial:serial.replaceAll("\r",""),before,after,presses,releases,exit};
+window.done={pcm,serial:serial.replaceAll("\r",""),before,after,presses,releases,exit};

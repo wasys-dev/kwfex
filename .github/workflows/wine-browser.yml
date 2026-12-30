@@ -32,6 +32,12 @@ jobs:
           ref: d915320c8b72ffb1e56fe6ac578d2ff89473e01a
           path: vendor/wasys
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: 386f3de37b2f5cf808e5a9298cf6c909ec46dd0e
+          path: vendor/arcade
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
@@ -46,7 +52,12 @@ jobs:
           EOF
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix cpio fakeroot e2fsprogs
+          x86_64-w64-mingw32-gcc -O2 -std=c11 -Wall -Wextra -Werror -s -Wl,--no-insert-timestamp \
+            -o test/wine-browser/arcade.exe vendor/arcade/integration/upstream-open-pe64-game/open_pe64_arcade.c \
+            -lgdi32 -luser32 -lkernel32 -lopengl32
+          sha256sum test/wine-browser/arcade.exe | cut -d' ' -f1 >arcade.sha256
           BROWSER=1 bash test/wine-linux/stage.sh
+          mv arcade.sha256 results/
       - name: Verify installed Chrome and integrity-pinned Playwright driver
         timeout-minutes: 3
         run: bash test/wine-browser/chrome.sh
@@ -59,7 +70,7 @@ jobs:
           test "$(openssl dgst -sha512 -binary inputs/gl.tgz | openssl base64 -A)" = 'jT9F0JIsmmdXmi2217tgIWDaE5HtquEUkrlj8mhFLBdKhTqlXebkZUqVgoavG6YUThvKMOQB9dnZreEOrpn+8g=='
           tar -xzf inputs/gl.tgz --strip-components=2 -C inputs/gl package/dist/virgl.mjs package/dist/virgl.wasm
           sha256sum inputs/gl/* >results/renderer.sha256
-      - name: Run Chrome with Wine and WebGL2 against softpipe twice
+      - name: Play the Wine game twice and compare both WGL controls in Chrome
         run: |
           timeout 1200 node test/wine-browser/run.mjs
           (cd "$RUNNER_TEMP/wine-linux" && sha256sum -c "$GITHUB_WORKSPACE/results/input.sha256")
