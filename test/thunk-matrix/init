@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+mount -t proc proc /proc || exit 1
+mount -t tmpfs tmpfs /tmp || exit 2
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in kw_mode=*) mode=${arg#kw_mode=} ;; esac
+done
+echo "MODE=$mode"
+case "$mode" in
+  direct) ;;
+  scalar|braided|gated|fast|borrow)
+    export KWFEX_THUNK_ZLIB=1
+    case "$mode" in
+      scalar|braided) export KWFEX_THUNK_ZLIB_MIN_BYTES=0 ;;
+      *) export KWFEX_THUNK_ZLIB_MIN_BYTES=4096 ;;
+    esac
+    case "$mode" in
+      fast|borrow) export LD_PRELOAD=/opt/kwprobe/fast.so ;;
+      *) export LD_PRELOAD=/opt/kwprobe/gate.so ;;
+    esac ;;
+  *) exit 3 ;;
+esac
+# Stats-dump instrumentation disables the production short-call path.
+unset KWFEX_THUNK_STATS_DUMP
+/usr/bin/python3 -B -u /opt/kwprobe/measure.py "$mode"
+rc=$?
+unset LD_PRELOAD KWFEX_THUNK_ZLIB KWFEX_THUNK_ZLIB_MIN_BYTES
+echo "PY_ZLIB_EXIT=$rc"
+echo 'Z3_POWERDOWN=1'
+/sbin/poweroff -f
