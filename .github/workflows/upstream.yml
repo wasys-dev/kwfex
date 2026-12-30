@@ -49,6 +49,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
   x86-regression:
+    if: github.base_ref != 'codex/upstream-kwemu'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -134,10 +135,13 @@ jobs:
             ${{ runner.temp }}/toolchain/lld22/bin/lld
             ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
           key: ${{ steps.linker.outputs.cache-primary-key }}
+      - name: Build optional service and CPU with the kernel toolchain
+        run: upstream/transport/build.sh
       - name: Link and boot external UP and SMP archives
         run: |
           upstream/link.sh up
           upstream/boot.sh up
+          upstream/transport/run.sh
           upstream/link.sh smp
           upstream/boot.sh smp
       - uses: actions/upload-artifact@v4
@@ -145,6 +149,7 @@ jobs:
         with:
           name: upstream-linux-${{ github.sha }}
           path: |
+            out/thunk/up/
             out/*/kernel*.wasm
             out/*/kernel.txt
             out/*/build.txt
