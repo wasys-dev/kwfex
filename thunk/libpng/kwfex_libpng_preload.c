@@ -20,12 +20,15 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <png.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifdef KWFEX_LIBPNG_EXPORT_SYMBOLS
 
@@ -37,6 +40,7 @@ extern int kwfex_libpng_submit_v1(
     uint32_t *resp_bytes_out) __attribute__((weak));
 
 typedef int (*orig_begin_mem_fn_t)(png_imagep image, png_const_voidp memory, size_t size);
+typedef int (*orig_begin_file_fn_t)(png_imagep image, const char *file_name);
 typedef int (*orig_finish_read_fn_t)(
     png_imagep image,
     png_const_colorp background,
@@ -46,6 +50,7 @@ typedef int (*orig_finish_read_fn_t)(
 typedef void (*orig_free_fn_t)(png_imagep image);
 
 int png_image_begin_read_from_memory(png_imagep image, png_const_voidp memory, size_t size);
+int png_image_begin_read_from_file(png_imagep image, const char *file_name);
 int png_image_finish_read(
     png_imagep image,
     png_const_colorp background,
@@ -54,12 +59,13 @@ int png_image_finish_read(
     void *colormap);
 void png_image_free(png_imagep image);
 
-/* Small bounded side-table mapping active png_imagep -> caller-owned memory span. */
+/* Small bounded side-table mapping active png_imagep -> memory span (borrowed or owned file copy). */
 enum { K_TRACK_SLOTS = 64 };
 typedef struct tracked_mem_read {
   png_imagep image;
-  const uint8_t *memory;
+  uint8_t *memory;
   size_t size;
+  int owned;
 } tracked_mem_read_t;
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
@@ -69,6 +75,7 @@ static tracked_mem_read_t g_tracks[K_TRACK_SLOTS];
 static _Atomic int g_ready;
 static int g_enabled;
 static orig_begin_mem_fn_t g_orig_begin_mem;
+static orig_begin_file_fn_t g_orig_begin_file;
 static orig_finish_read_fn_t g_orig_finish_read;
 static orig_free_fn_t g_orig_free;
 
@@ -101,6 +108,9 @@ static void init_once(void) {
   g_orig_begin_mem = (orig_begin_mem_fn_t)reject_self(
       dlsym(RTLD_NEXT, "png_image_begin_read_from_memory"),
       (void *)&png_image_begin_read_from_memory);
+  g_orig_begin_file = (orig_begin_file_fn_t)reject_self(
+      dlsym(RTLD_NEXT, "png_image_begin_read_from_file"),
+      (void *)&png_image_begin_read_from_file);
   g_orig_finish_read = (orig_finish_read_fn_t)reject_self(
       dlsym(RTLD_NEXT, "png_image_finish_read"),
       (void *)&png_image_finish_read);
@@ -108,13 +118,18 @@ static void init_once(void) {
       dlsym(RTLD_NEXT, "png_image_free"),
       (void *)&png_image_free);
 
-  if (!g_orig_begin_mem || !g_orig_finish_read || !g_orig_free) {
+  if (!g_orig_begin_mem || !g_orig_begin_file || !g_orig_finish_read || !g_orig_free) {
     void *h = dlopen("libpng16.so.16", RTLD_LAZY | RTLD_NOLOAD);
     if (h != NULL) {
       if (!g_orig_begin_mem) {
         g_orig_begin_mem = (orig_begin_mem_fn_t)reject_self(
             dlsym(h, "png_image_begin_read_from_memory"),
             (void *)&png_image_begin_read_from_memory);
+      }
+      if (!g_orig_begin_file) {
+        g_orig_begin_file = (orig_begin_file_fn_t)reject_self(
+            dlsym(h, "png_image_begin_read_from_file"),
+            (void *)&png_image_begin_read_from_file);
       }
       if (!g_orig_finish_read) {
         g_orig_finish_read = (orig_finish_read_fn_t)reject_self(
@@ -158,13 +173,15 @@ static void ensure_init(void) {
   (void)pthread_once(&g_once, init_once);
 }
 
-static void track_put(png_imagep image, const uint8_t *mem, size_t size) {
+static void track_put(png_imagep image, uint8_t *mem, size_t size, int owned) {
   pthread_mutex_lock(&g_track_lock);
   int empty = -1;
   for (int i = 0; i < K_TRACK_SLOTS; ++i) {
     if (g_tracks[i].image == image) {
+      if (g_tracks[i].owned && g_tracks[i].memory) free(g_tracks[i].memory);
       g_tracks[i].memory = mem;
       g_tracks[i].size = size;
+      g_tracks[i].owned = owned;
       pthread_mutex_unlock(&g_track_lock);
       return;
     }
@@ -176,26 +193,79 @@ static void track_put(png_imagep image, const uint8_t *mem, size_t size) {
     g_tracks[empty].image = image;
     g_tracks[empty].memory = mem;
     g_tracks[empty].size = size;
+    g_tracks[empty].owned = owned;
+    pthread_mutex_unlock(&g_track_lock);
+    return;
   }
   pthread_mutex_unlock(&g_track_lock);
+  /* Table full: never leak owned file copy; simply fall back to native libpng. */
+  if (owned && mem) free(mem);
 }
 
-static int track_take(png_imagep image, const uint8_t **out_mem, size_t *out_size) {
+static int track_take(png_imagep image, uint8_t **out_mem, size_t *out_size, int *out_owned) {
   int found = 0;
   pthread_mutex_lock(&g_track_lock);
   for (int i = 0; i < K_TRACK_SLOTS; ++i) {
     if (g_tracks[i].image == image) {
       if (out_mem) *out_mem = g_tracks[i].memory;
+      else if (g_tracks[i].owned && g_tracks[i].memory) free(g_tracks[i].memory);
       if (out_size) *out_size = g_tracks[i].size;
+      if (out_owned) *out_owned = g_tracks[i].owned;
       g_tracks[i].image = NULL;
       g_tracks[i].memory = NULL;
       g_tracks[i].size = 0u;
+      g_tracks[i].owned = 0;
       found = 1;
       break;
     }
   }
   pthread_mutex_unlock(&g_track_lock);
   return found;
+}
+
+static uint8_t *read_regular_file_bounded(const char *file_name, size_t *out_size) {
+  *out_size = 0u;
+  const int saved_errno = errno;
+  int fd = open(file_name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    errno = saved_errno;
+    return NULL;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      (uint64_t)st.st_size > (uint64_t)KWFEX_LIBPNG_V1_MAX_PNG_BYTES) {
+    close(fd);
+    errno = saved_errno;
+    return NULL;
+  }
+  const size_t total = (size_t)st.st_size;
+  uint8_t *buf = (uint8_t *)malloc(total);
+  if (!buf) {
+    close(fd);
+    errno = saved_errno;
+    return NULL;
+  }
+  size_t off = 0u;
+  while (off < total) {
+    ssize_t n = read(fd, buf + off, total - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      free(buf);
+      close(fd);
+      errno = saved_errno;
+      return NULL;
+    }
+    if (n == 0) break;
+    off += (size_t)n;
+  }
+  close(fd);
+  errno = saved_errno;
+  if (off != total) {
+    free(buf);
+    return NULL;
+  }
+  *out_size = total;
+  return buf;
 }
 
 int png_image_begin_read_from_memory(png_imagep image, png_const_voidp memory, size_t size) {
@@ -206,9 +276,29 @@ int png_image_begin_read_from_memory(png_imagep image, png_const_voidp memory, s
   int rc = g_orig_begin_mem(image, memory, size);
   if (rc && g_enabled && image != NULL && memory != NULL &&
       size > 0u && size <= (size_t)KWFEX_LIBPNG_V1_MAX_PNG_BYTES) {
-    track_put(image, (const uint8_t *)memory, size);
+    track_put(image, (uint8_t *)memory, size, 0);
   } else if (image != NULL && g_enabled) {
-    (void)track_take(image, NULL, NULL);
+    (void)track_take(image, NULL, NULL, NULL);
+  }
+  return rc;
+}
+
+int png_image_begin_read_from_file(png_imagep image, const char *file_name) {
+  ensure_init();
+  if (!g_orig_begin_file) {
+    return 0;
+  }
+  int rc = g_orig_begin_file(image, file_name);
+  if (rc && g_enabled && image != NULL && file_name != NULL) {
+    size_t fsize = 0u;
+    uint8_t *copy = read_regular_file_bounded(file_name, &fsize);
+    if (copy != NULL) {
+      track_put(image, copy, fsize, 1);
+    } else {
+      (void)track_take(image, NULL, NULL, NULL);
+    }
+  } else if (image != NULL && g_enabled) {
+    (void)track_take(image, NULL, NULL, NULL);
   }
   return rc;
 }
@@ -220,11 +310,14 @@ int png_image_finish_read(
     png_int_32 row_stride,
     void *colormap) {
   ensure_init();
-  const uint8_t *mem = NULL;
+  uint8_t *mem = NULL;
   size_t mem_size = 0u;
-  const int tracked = (g_enabled && image != NULL) ? track_take(image, &mem, &mem_size) : 0;
+  int owned = 0;
+  const int tracked = (g_enabled && image != NULL) ? track_take(image, &mem, &mem_size, &owned) : 0;
 
-  if (tracked && background == NULL && colormap == NULL && buffer != NULL &&
+  int ok = 0;
+  int handled = 0;
+  if (tracked && mem != NULL && background == NULL && colormap == NULL && buffer != NULL &&
       row_stride >= 0 &&
       (image->format == PNG_FORMAT_RGBA || image->format == PNG_FORMAT_BGRA) &&
       image->width > 0u && image->height > 0u &&
@@ -255,9 +348,16 @@ int png_image_finish_read(
         if (g_orig_free) {
           g_orig_free(image);
         }
-        return 1;
+        ok = 1;
+        handled = 1;
       }
     }
+  }
+  if (owned && mem) {
+    free(mem);
+  }
+  if (handled) {
+    return ok;
   }
 
   if (!g_orig_finish_read) {
@@ -269,7 +369,7 @@ int png_image_finish_read(
 void png_image_free(png_imagep image) {
   ensure_init();
   if (image != NULL && g_enabled) {
-    (void)track_take(image, NULL, NULL);
+    (void)track_take(image, NULL, NULL, NULL);
   }
   if (g_orig_free) {
     g_orig_free(image);

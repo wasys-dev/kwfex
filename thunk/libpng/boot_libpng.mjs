@@ -40,14 +40,14 @@ if (!/^H3_LIBPNG_POWERDOWN=1$/m.test(stdout)) {
   throw new Error("missing H3_LIBPNG_POWERDOWN=1 marker");
 }
 
-/* Parse per-mode bench lines & assert exact SHA-256 identity across all 3 modes. */
-const byDim = new Map();
-const benchRe = /^LIBPNG_BENCH mode=(\S+) kind=(\S+) dim=(\d+) png_bytes=(\d+) out_bytes=(\d+) decode_ms=([0-9.]+) blit_ms=([0-9.]+) sha256=([0-9a-f]{64})$/gm;
+/* Parse per-mode curve bench lines & assert exact SHA-256 identity across all 3 modes. */
+const byFile = new Map();
+const benchRe = /^LIBPNG_BENCH mode=(\S+) file=(\S+) dim=(\d+) png_bytes=(\d+) out_bytes=(\d+) decode_ms=([0-9.]+) blit_ms=([0-9.]+) sha256=([0-9a-f]{64})$/gm;
 const rows = [];
 for (const m of stdout.matchAll(benchRe)) {
   const row = {
     mode: m[1],
-    kind: m[2],
+    file: m[2],
     dim: Number(m[3]),
     png_bytes: Number(m[4]),
     out_bytes: Number(m[5]),
@@ -56,24 +56,40 @@ for (const m of stdout.matchAll(benchRe)) {
     sha256: m[8],
   };
   rows.push(row);
-  if (!byDim.has(row.dim)) byDim.set(row.dim, row.sha256);
-  else if (byDim.get(row.dim) !== row.sha256) {
-    throw new Error(`SHA-256 mismatch at dim=${row.dim}: ${byDim.get(row.dim)} vs ${row.sha256}`);
+  if (!byFile.has(row.file)) byFile.set(row.file, row.sha256);
+  else if (byFile.get(row.file) !== row.sha256) {
+    throw new Error(`SHA-256 mismatch at file=${row.file}`);
   }
 }
-if (rows.length !== 12) {
-  throw new Error(`expected 12 LIBPNG_BENCH rows (3 modes x 4 dims), got ${rows.length}`);
+if (rows.length !== 18) {
+  throw new Error(`expected 18 LIBPNG_BENCH rows (3 modes x 6 curve), got ${rows.length}`);
 }
 
-const negRe = /^LIBPNG_NEG mode=\S+ truncated_rejected=1$/gm;
-const negCount = [...stdout.matchAll(negRe)].length;
-if (negCount !== 3) {
-  throw new Error(`expected 3 truncated_rejected=1 markers, got ${negCount}`);
+const packRe = /^LIBPNG_PACK mode=(\S+) curve=6 textures=23 icons64_ms=([0-9.]+) sprites256_ms=([0-9.]+) level512_ms=([0-9.]+) atlas1024_ms=([0-9.]+) total_ms=([0-9.]+)$/gm;
+const packs = [];
+for (const m of stdout.matchAll(packRe)) {
+  packs.push({
+    mode: m[1],
+    icons64_ms: Number(m[2]),
+    sprites256_ms: Number(m[3]),
+    level512_ms: Number(m[4]),
+    atlas1024_ms: Number(m[5]),
+    total_ms: Number(m[6]),
+  });
+}
+if (packs.length !== 3) {
+  throw new Error(`expected 3 LIBPNG_PACK rows, got ${packs.length}`);
+}
+
+const memNegCount = [...stdout.matchAll(/^LIBPNG_NEG mode=\S+ truncated_rejected=1$/gm)].length;
+const diskNegCount = [...stdout.matchAll(/^LIBPNG_DISK_NEG mode=\S+ truncated_rejected=1$/gm)].length;
+if (memNegCount !== 3 || diskNegCount !== 3) {
+  throw new Error(`expected 3 mem + 3 disk truncated_rejected=1 markers, got mem=${memNegCount} disk=${diskNegCount}`);
 }
 
 const statsStock = /^LIBPNG_STATS mode=stock preload=absent$/m.test(stdout);
 const statsDis = /^LIBPNG_STATS mode=disabled calls_total=0 thunk_ok=0 unavailable=0 builtin_sw=0$/m.test(stdout);
-const statsEn = /^LIBPNG_STATS mode=enabled_unavail calls_total=5 thunk_ok=0 unavailable=5 builtin_sw=0$/m.test(stdout);
+const statsEn = /^LIBPNG_STATS mode=enabled_unavail calls_total=31 thunk_ok=0 unavailable=31 builtin_sw=0$/m.test(stdout);
 if (!statsStock || !statsDis || !statsEn) {
   throw new Error(`unexpected LIBPNG_STATS lines (stock=${statsStock} dis=${statsDis} en=${statsEn})`);
 }
@@ -85,7 +101,8 @@ const summary = {
   exit,
   shutdownMs,
   rows,
+  packs,
   perfClaimAllowed: false,
 };
 writeFileSync(`results/live-${width}.json`, JSON.stringify(summary, null, 2));
-console.log(`PASS [H3_LIBPNG_LIVE_GUEST] width=${width} rows=${rows.length} sha_parity=1 neg=3 fallback_verified=1 shutdown_ms=${shutdownMs.toFixed(1)}`);
+console.log(`PASS [H3_LIBPNG_LIVE_GUEST] width=${width} curve_rows=${rows.length} pack_rows=${packs.length} sha_parity=1 mem_neg=3 disk_neg=3 fallback_verified=1 shutdown_ms=${shutdownMs.toFixed(1)}`);

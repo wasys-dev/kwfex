@@ -20,6 +20,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef void (*get_stats_fn_t)(kwfex_libpng_thunk_stats_t *);
 
@@ -248,7 +250,50 @@ int main(void) {
     CHECK(st.fallback_below_threshold == 1u); /* 64x64 bypassed */
 #ifdef KWFEX_TEST_MOCK_TRANSPORT
     CHECK(st.thunk_ok == 3u && st.fallback_unavailable == 0u); /* 256, 512, 1024 thunked */
-    printf("PASS [H3_LIBPNG_MIN_PIXELS] min_pixels=16384 below_threshold=1 thunk_ok=3 custom_io_untouched=1 builtin_sw=0\n");
+    /* Disk-asset path test (png_image_begin_read_from_file): valid + truncated + non-regular /dev/null. */
+    mbuf_t fmb;
+    uint8_t *fsrc = NULL;
+    encode_dim(256u, &fmb, &fsrc);
+    const char *good_path = "/tmp/kwfex_libpng_good.png";
+    const char *bad_path = "/tmp/kwfex_libpng_trunc.png";
+    FILE *fp = fopen(good_path, "wb");
+    CHECK(fp && fwrite(fmb.data, 1u, fmb.size, fp) == fmb.size && fclose(fp) == 0);
+    fp = fopen(bad_path, "wb");
+    CHECK(fp && fwrite(fmb.data, 1u, fmb.size / 2u, fp) == fmb.size / 2u && fclose(fp) == 0);
+    uint8_t *fout = (uint8_t *)malloc(256u * 256u * 4u);
+    CHECK(fout != NULL);
+    png_image fimg;
+    memset(&fimg, 0, sizeof(fimg));
+    fimg.version = PNG_IMAGE_VERSION;
+    CHECK(png_image_begin_read_from_file(&fimg, good_path) == 1);
+    fimg.format = PNG_FORMAT_RGBA;
+    CHECK(png_image_finish_read(&fimg, NULL, fout, 0, NULL) == 1);
+    CHECK(memcmp(fsrc, fout, 256u * 256u * 4u) == 0);
+    png_image_free(&fimg);
+    /* Truncated on-disk PNG negative control: complete finish_read MUST fail cleanly. */
+    memset(&fimg, 0, sizeof(fimg));
+    fimg.version = PNG_IMAGE_VERSION;
+    int bad_ok = png_image_begin_read_from_file(&fimg, bad_path);
+    if (bad_ok) {
+      fimg.format = PNG_FORMAT_RGBA;
+      bad_ok = png_image_finish_read(&fimg, NULL, fout, 0, NULL);
+    }
+    png_image_free(&fimg);
+    CHECK(bad_ok == 0);
+    /* Non-regular file (/dev/null) must bypass cleanly without blocking or crashing. */
+    memset(&fimg, 0, sizeof(fimg));
+    fimg.version = PNG_IMAGE_VERSION;
+    CHECK(png_image_begin_read_from_file(&fimg, "/dev/null") == 0);
+    png_image_free(&fimg);
+    remove(good_path);
+    remove(bad_path);
+    free(fout);
+    free(fsrc);
+    free(fmb.data);
+    kwfex_libpng_thunk_stats_t st2;
+    get_stats(&st2);
+    CHECK(st2.thunk_ok == 4u && st2.fallback_builtin_sw == 0u);
+    printf("PASS [H3_LIBPNG_MIN_PIXELS] min_pixels=16384 below_threshold=1 thunk_ok=4 file_path_ok=1 disk_trunc_rejected=1 custom_io_untouched=1 builtin_sw=0\n");
     return 0;
 #else
     CHECK(st.thunk_ok == 0u && st.fallback_unavailable == 3u);
