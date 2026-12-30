@@ -251,7 +251,7 @@ jobs:
               fi
               log="results/boot-$width-$label"
               if [[ "$arm" == 0 ]]; then
-                timeout 240 node vendor/unkernel/js/cli.ts \
+                timeout 240 node "$UNKERNEL/js/cli.ts" \
                   --kernel "$kernel" --cpus 1 --initrd "$RUNNER_TEMP/init-$arm.cpio" \
                   --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
                   </dev/null >"$log.out" 2>"$log.err" || {
@@ -261,7 +261,7 @@ jobs:
               else
                 NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/mm/host_dispatch.mjs" \
                 KWFEX_H3_MODULE_PATH="$h3_module" \
-                timeout 240 node vendor/unkernel/js/cli.ts \
+                timeout 240 node "$UNKERNEL/js/cli.ts" \
                   --kernel "$kernel" --cpus 1 --initrd "$RUNNER_TEMP/init-$arm.cpio" \
                   --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
                   </dev/null >"$log.out" 2>"$log.err" || {
