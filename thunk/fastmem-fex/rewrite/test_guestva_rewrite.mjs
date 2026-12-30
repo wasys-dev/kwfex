@@ -40,6 +40,13 @@ if (!rawWasmPath || !checkedWasmOut || !manifestOut || !reportOut) {
 function assert(cond, msg) {
   if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
 }
+function assertWasmValid(bytes, label) {
+  try {
+    return new WebAssembly.Module(bytes);
+  } catch (e) {
+    throw new Error(`ASSERT FAIL: ${label} failed WebAssembly.validate: ${e.message}`);
+  }
+}
 function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
@@ -259,7 +266,7 @@ const all19Mod = makeMiniRawModule({
   ],
 });
 const all19Rw = rewriteGuestVAModule(all19Mod);
-assert(WebAssembly.validate(all19Rw.wasm), "all19 rewritten wasm failed WebAssembly.validate");
+assertWasmValid(all19Rw.wasm, "all19 rewritten wasm");
 assert(all19Rw.report.mem1_loads_rewritten === 13 && all19Rw.report.mem1_stores_rewritten === 7, "all19 rewrite counts mismatch");
 
 const mm19 = new SyntheticGuestMM();
@@ -306,8 +313,7 @@ const preInspect = validateAndInspect(rawBytes);
 assert(preInspect.stats.mem1Loads > 0 && preInspect.stats.mem1Stores > 0, "expected real mem1 ops in raw module");
 
 const rewritten = rewriteGuestVAModule(rawBytes);
-assert(WebAssembly.validate(rewritten.wasm), "rewritten call body failed WebAssembly.validate");
-const mod = await WebAssembly.compile(rewritten.wasm);
+const mod = assertWasmValid(rewritten.wasm, "rewritten call body");
 const imps = WebAssembly.Module.imports(mod);
 assert(imps.length === 9 && imps.every((i) => i.module === RESOLVER_MODULE && i.kind === "function"),
        `expected exact 9 ${RESOLVER_MODULE} imports, got ${JSON.stringify(imps)}`);
