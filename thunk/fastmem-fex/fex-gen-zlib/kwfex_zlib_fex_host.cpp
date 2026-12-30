@@ -116,6 +116,7 @@ static bool va_overflows(uint64_t va, uint64_t len) {
   return (len > 0u) && (len > UINT64_MAX - va);
 }
 
+extern "C" {
 static auto fexfn_impl_libz_kwfex_uncompress(
     guest_layout<uint8_t *> a_0,
     guest_layout<uint64_t *> a_1,
@@ -213,6 +214,7 @@ static auto fexfn_impl_libz_kwfex_uncompress(
   tls_transport_rc = KWFEX_FT_OK;
   return zrc;
 }
+} /* extern "C" */
 
 extern "C" __attribute__((visibility("default")))
 const uint8_t *kwfex_host_thunk_id(void) {

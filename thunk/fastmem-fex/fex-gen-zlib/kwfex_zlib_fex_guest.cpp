@@ -49,5 +49,5 @@ void kwfex_guest_set_transport(kwfex_zlib_guest_transport_fn fn, void *user) {
 
 extern "C" __attribute__((visibility("default")))
 const uint8_t *kwfex_guest_thunk_id(void) {
-  return kwfex_thunk_hash_libz_kwfex_uncompress;
+  return kwfex_thunk_hash_libz_kwfex_uncompress.data();
 }
