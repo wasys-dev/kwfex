@@ -87,7 +87,7 @@ jobs:
           "$WASM_LD" --version
           wasm-validate --version
           for tgt in wasm32-unknown-unknown wasm64-unknown-unknown; do
-            echo "=== clang-22 --target=$tgt freestanding (default, call_indirect) ==="
+            echo "=== clang-22 --target=$tgt freestanding (WITH_ZLIB=0 default) ==="
             "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
               -Wall -Wextra -Werror -Wpedantic \
               -c thunk/service/checksum_service.c -o "/tmp/cs_${tgt}.o"
@@ -99,17 +99,33 @@ jobs:
             "$NM" -u "/tmp/cs_${tgt}.o"
             echo "--- llvm-nm -u csv1_${tgt}.o ---"
             "$NM" -u "/tmp/csv1_${tgt}.o"
-
-            echo "--- Link default module with wasm-ld ($tgt) ---"
             "$WASM_LD" --no-entry --export-all \
               "/tmp/cs_${tgt}.o" "/tmp/csv1_${tgt}.o" \
-              -o "/tmp/kwfex_svc_${tgt}.wasm"
-            ls -l "/tmp/kwfex_svc_${tgt}.wasm"
+              -o "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
+            if [ "$tgt" = "wasm64-unknown-unknown" ]; then
+              wasm-validate --enable-memory64 "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
+              echo "WASM_VALIDATE_NOZLIB_${tgt}=PASS (--enable-memory64)"
+            else
+              wasm-validate "/tmp/kwfex_svc_nozlib_${tgt}.wasm"
+              echo "WASM_VALIDATE_NOZLIB_${tgt}=PASS"
+            fi
 
-            echo "--- Inspect call_indirect in default object & linked module ($tgt) ---"
-            "$OBJDUMP" -d "/tmp/csv1_${tgt}.o" > "/tmp/csv1_${tgt}.disasm"
-            "$OBJDUMP" -d "/tmp/kwfex_svc_${tgt}.wasm" > "/tmp/kwfex_svc_${tgt}.disasm"
-            python3 - "$tgt" "/tmp/csv1_${tgt}.disasm" "/tmp/kwfex_svc_${tgt}.disasm" "/tmp/kwfex_svc_${tgt}.wasm" <<'PY'
+            echo "=== clang-22 --target=$tgt freestanding (WITH_ZLIB=1 default callback API, call_indirect) ==="
+            "$CLANG" -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -DKWFEX_THUNK_HAVE_ZLIB=1 \
+              -c thunk/service/checksum_service_v1.c -o "/tmp/csv1_cb_${tgt}.o"
+            echo "--- llvm-nm -u csv1_cb_${tgt}.o ---"
+            "$NM" -u "/tmp/csv1_cb_${tgt}.o"
+            "$WASM_LD" --no-entry --export-all \
+              "/tmp/cs_${tgt}.o" "/tmp/csv1_cb_${tgt}.o" \
+              -o "/tmp/kwfex_svc_cb_${tgt}.wasm"
+            ls -l "/tmp/csv1_cb_${tgt}.o" "/tmp/kwfex_svc_cb_${tgt}.wasm"
+
+            echo "--- Inspect call_indirect in callback object & linked module ($tgt) ---"
+            "$OBJDUMP" -d "/tmp/csv1_cb_${tgt}.o" > "/tmp/csv1_cb_${tgt}.disasm"
+            "$OBJDUMP" -d "/tmp/kwfex_svc_cb_${tgt}.wasm" > "/tmp/kwfex_svc_cb_${tgt}.disasm"
+            python3 - "$tgt" "/tmp/csv1_cb_${tgt}.disasm" "/tmp/kwfex_svc_cb_${tgt}.disasm" "/tmp/kwfex_svc_cb_${tgt}.wasm" <<'PY'
           import sys, re
 
           tgt, obj_dis, wasm_dis, wasm_path = sys.argv[1:5]
@@ -229,17 +245,17 @@ jobs:
               raise SystemExit(f"ERROR: expected a table section/import in {wasm_path}")
           PY
 
-            echo "--- wasm-validate ($tgt) ---"
+            echo "--- wasm-validate callback module ($tgt) ---"
             if [ "$tgt" = "wasm64-unknown-unknown" ]; then
               if wasm-validate --help 2>&1 | grep -q -- '--enable-memory64'; then
-                wasm-validate --enable-memory64 "/tmp/kwfex_svc_${tgt}.wasm"
-                echo "WASM_VALIDATE_${tgt}=PASS (--enable-memory64)"
+                wasm-validate --enable-memory64 "/tmp/kwfex_svc_cb_${tgt}.wasm"
+                echo "WASM_VALIDATE_CB_${tgt}=PASS (--enable-memory64)"
               else
-                echo "WASM_VALIDATE_${tgt}=SKIPPED (wabt lacks --enable-memory64)"
+                echo "WASM_VALIDATE_CB_${tgt}=SKIPPED (wabt lacks --enable-memory64)"
               fi
             else
-              wasm-validate "/tmp/kwfex_svc_${tgt}.wasm"
-              echo "WASM_VALIDATE_${tgt}=PASS"
+              wasm-validate "/tmp/kwfex_svc_cb_${tgt}.wasm"
+              echo "WASM_VALIDATE_CB_${tgt}=PASS"
             fi
 
             echo "=== clang-22 --target=$tgt KWFEX_THUNK_HAVE_ZLIB=1 KWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_read_span (preserved opt-in path) ==="
