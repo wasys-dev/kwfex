@@ -1,0 +1,130 @@
+name: Z2 W629 Paired ABBA 236 vs 238
+
+on:
+  push:
+    branches:
+      - codex/z2-wasm64-multiblock-canary
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 81da182fb05da2259df2f1fc886f75b24cbddd40
+          persist-credentials: false
+          path: upstream
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.9.0'
+      - name: Install musl-tools and cpio
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio
+      - name: Run paired ABBA python 3.12 alpine dmode 3 (236 vs 238, w64 and w32)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BASE="$RUNNER_TEMP/z2-ab238"
+          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/w236" "$BASE/w238"
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$BASE/k17.zip"
+          unzip -q "$BASE/k17.zip" -d "$BASE/k17"
+          gh api repos/wasys-dev/wafex/actions/artifacts/18222586662/zip > "$BASE/w236.zip"
+          unzip -q "$BASE/w236.zip" -d "$BASE/w236"
+          gh api repos/wasys-dev/wafex/actions/artifacts/18223614008/zip > "$BASE/w238.zip"
+          unzip -q "$BASE/w238.zip" -d "$BASE/w238"
+          gh api "repos/wasys-dev/kwfex/contents/backends/wafex/wasm/slot_host.mjs?ref=009c888ebd1d1c16adca9f053f169e3453453217" --jq '.content' | base64 -d > "$BASE/slot_host_w618.mjs"
+          for d in w236 w238; do
+            if [[ ! -f "$BASE/$d/snapshot-compiler.mjs" && -f "$BASE/$d/cir-linux/snapshot-compiler.mjs" ]]; then
+              cp "$BASE/$d/cir-linux/"snapshot-*.mjs "$BASE/$d/"
+            fi
+          done
+          echo "=== ARTIFACT SHA256S ==="
+          sha256sum "$BASE/w236/compiler.wasm" "$BASE/w238/compiler.wasm" "$BASE/slot_host_w618.mjs"
+          find "$BASE/w236" "$BASE/w238" -name 'fastmem-helpers-wasm.mjs' -exec sha256sum {} +
+          find "$BASE/w236" "$BASE/w238" -name 'snapshot-block.mjs' -exec sha256sum {} +
+          find "$BASE/k17" -name 'kernel*.wasm' -exec sha256sum {} +
+          musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-py-init.c -o "$BASE/guest/init-py"
+          py_cid=$(docker create python:3.12-alpine)
+          docker export "$py_cid" | tar -C "$BASE/initrd-py" -xf - \
+            --exclude='usr/local/lib/python3.12/test' \
+            --exclude='usr/local/lib/python3.12/ensurepip' \
+            --exclude='usr/local/lib/python3.12/idlelib' \
+            --exclude='usr/local/lib/python3.12/tkinter' \
+            --exclude='usr/local/lib/python3.12/lib2to3' \
+            --exclude='usr/local/lib/python3.12/turtledemo' \
+            --exclude='usr/local/lib/python3.12/pydoc_data' \
+            --exclude='usr/local/lib/python3.12/distutils' \
+            --exclude='usr/local/lib/python3.12/config-*' \
+            --exclude='usr/lib/python3.12/test' \
+            --exclude='usr/local/include' \
+            --exclude='usr/include' \
+            --exclude='usr/share' \
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='*.a' \
+            bin lib usr/bin usr/lib usr/local etc
+          docker rm -f "$py_cid" >/dev/null
+          install -m 0755 "$BASE/guest/init-py" "$BASE/initrd-py/init"
+          mkdir -p "$BASE/initrd-py/dev" "$BASE/initrd-py/proc" "$BASE/initrd-py/sys" "$BASE/initrd-py/tmp"
+          printf '333328333350000\nCMD_EXIT py_r1 code=0\n333328333350000\nCMD_EXIT py_r2 code=0\n' > "$BASE/guest/native-expected-py.txt"
+          (cd "$BASE/initrd-py" && find . -print0 | LC_ALL=C sort -z | cpio --quiet --null --reproducible --owner=0:0 -o -H newc > "$BASE/guest/py312.cpio")
+          python3 test/wafex/z2-w602-patch.py
+          python3 test/wafex/z2-w604-patch-census.py
+          node --check test/wafex/verify-track-b-elf.mjs
+          cat > "$BASE/summarize.py" <<'PY'
+          import json, sys
+          c = json.load(open(sys.argv[1]))
+          t = c["timing"]
+          s = c["sizes"]
+          sl = c["slots"]
+          bal = sl.get("active") == 0 and sl.get("installed") == sl.get("released")
+          ld = s.get("localDeclBytes", 0)
+          non_code = s["totalBytes"] - s["func0BytesTotal"] - s["helperBytesTotal"]
+          print(
+              f"AB {c['workload']} wall={c['wallMs']}ms compile={t['compileMs']}ms mod={t['blockModSyncMs']}ms "
+              f"blocks={c['compiledBlocks']} mbb={c['multiBbCompiledBlocks']} "
+              f"bytes={s['totalBytes']} nonCode={non_code} localDecl={ld} mean={s['meanBytes']} p50={s['p50Bytes']} p90={s['p90Bytes']} max={s['maxBytes']} "
+              f"f0={s['func0BytesTotal']} hlp={s['helperBytesTotal']} slots_bal={bal} inst={sl['installed']} rel={sl['released']}"
+          )
+          PY
+          K64="$(find "$BASE/k17" -name 'kernel.wasm' | head -n 1)"
+          K32="$(find "$BASE/k17" -name 'kernel32.wasm' | head -n 1)"
+          PY_B=$'TRACK_B_GUEST_OUTPUT_BEGIN\n'
+          PY_E=$'TRACK_B_GUEST_OUTPUT_END\n'
+          run_one() {
+            local lbl="$1" wdir="$2" kw="$3" m32="$4" sh="$5"
+            local od="$BASE/r_$lbl"
+            mkdir -p "$od"
+            OUT="$od" UNKERNEL="$PWD/upstream" WAFEX_CPU="$wdir" SLOT_HOST="$sh" \
+              INITRD="$BASE/guest/py312.cpio" EXPECTED_OUT="$BASE/guest/native-expected-py.txt" \
+              OUTPUT_BEGIN="$PY_B" OUTPUT_END="$PY_E" \
+              REQUIRED_MARKERS="TRACK_B_PY_INIT_BEGIN,TRACK_B_PY_PASS" \
+              WORKLOAD="$lbl" MEMORY_MIB=512 KERNEL_WASM="$kw" KERNEL32_WASM="$K32" MEM32_TABLE32="$m32" \
+              WAFEX_MODE0_CACHE=1 WAFEX_DISPATCH_MODE=3 WAFEX_MULTIBLOCK=1 WAFEX_HOIST_FAST_MEM=1 \
+              EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 \
+              timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log" || {
+                echo "=== FAIL $lbl STDERR ==="; tail -n 80 "$od/stderr.log" || true
+                echo "=== FAIL $lbl STDOUT ==="; tail -n 40 "$od/stdout.json" || true
+                exit 1
+              }
+            python3 "$BASE/summarize.py" "$od/z2-census.json"
+          }
+          echo "=== PAIRED ABBA W64 ==="
+          run_one "w64_A1_236" "$BASE/w236" "$K64" 0 "$BASE/slot_host_w618.mjs"
+          run_one "w64_B1_238" "$BASE/w238" "$K64" 0 "$BASE/slot_host_w618.mjs"
+          run_one "w64_B2_238" "$BASE/w238" "$K64" 0 "$BASE/slot_host_w618.mjs"
+          run_one "w64_A2_236" "$BASE/w236" "$K64" 0 "$BASE/slot_host_w618.mjs"
+          echo "=== PAIRED ABBA W32 ==="
+          run_one "w32_A1_236" "$BASE/w236" "$K32" 1 "$BASE/slot_host_w618.mjs"
+          run_one "w32_B1_238" "$BASE/w238" "$K32" 1 "$BASE/slot_host_w618.mjs"
+          run_one "w32_B2_238" "$BASE/w238" "$K32" 1 "$BASE/slot_host_w618.mjs"
+          run_one "w32_A2_236" "$BASE/w236" "$K32" 1 "$BASE/slot_host_w618.mjs"
