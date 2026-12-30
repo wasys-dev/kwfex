@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: MIT
+name: Upstream Python and Node live app boots
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/upstream-apps.yml'
+      - 'test/upstream-apps/**'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+env:
+  WASYS_APP_REV: '440cc3f00e57f0bb2fae3d1076802490dfa5684e'
+  WASYS_Z3_REV: 'f95aa203c72b21c4af332d4f66c79f3ec852d3ca'
+  UNKERNEL_REV: '3aa13b15fb25da369d3ce861cd1b6f6ae491624d'
+  KERNEL_RUN: '52721160423'
+  KERNEL_HEAD: '37096cd056ac4040ec8dd4d70ff7c4178e9e3067'
+  LINUX_ARTIFACT_ID: '18229420799'
+  CPU_ARTIFACT_ID: '18229050378'
+jobs:
+  stage-rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      base_artifact_id: ${{ steps.upload-base.outputs.artifact-id }}
+      rootfs_artifact_id: ${{ steps.upload-rootfs.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: docker/setup-buildx-action@v3
+        with:
+          install: true
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: ${{ env.WASYS_APP_REV }}
+          path: vendor/wasys-c3
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: ${{ env.WASYS_Z3_REV }}
+          path: vendor/wasys-z3
+          persist-credentials: false
+      - name: Check workflow and pinned app harness contracts
+        run: |
+          set -euo pipefail
+          node --check test/upstream-apps/prepare-manifest.mjs
+          node --test test/upstream-apps/contracts.test.mjs
+          node --test vendor/wasys-c3/integration/upstream-apps/contracts.test.mjs
+      - name: Build one amd64 Alpine base and stage the C3 overlay with Z3
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/c3-upstream-stage"
+          base="$work/base"
+          overlay="$work/overlay"
+          output="$work/rootfs"
+          mkdir -p "$base" "$overlay/opt/c3-upstream-apps" "$output" "$work/context"
+
+          grep -Fx 'FROM alpine:3.21.3' vendor/wasys-c3/integration/upstream-apps/Alpine.Dockerfile
+          grep -Fx 'RUN apk add --no-cache --no-progress python3 nodejs npm' vendor/wasys-c3/integration/upstream-apps/Alpine.Dockerfile
+          head -n 3 vendor/wasys-c3/integration/upstream-apps/Alpine.Dockerfile > "$base/Dockerfile"
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --output "type=local,dest=$base/rootfs" \
+            --file "$base/Dockerfile" \
+            "$work/context"
+          tar --format=gnu -cf "$base/base-rootfs.tar" -C "$base/rootfs" .
+
+          cp vendor/wasys-c3/integration/upstream-apps/guest/init "$overlay/init"
+          cp vendor/wasys-c3/integration/upstream-apps/guest/python-workload.py "$overlay/opt/c3-upstream-apps/"
+          cp vendor/wasys-c3/integration/upstream-apps/guest/node-workload.mjs "$overlay/opt/c3-upstream-apps/"
+          cp vendor/wasys-c3/integration/upstream-apps/guest/fixture-module.mjs "$overlay/opt/c3-upstream-apps/"
+          chmod 0755 "$overlay/init"
+
+          cat > "$base/base-source.json" <<'JSON'
+          {
+            "schemaVersion": 1,
+            "repository": "wasys-dev/wasys",
+            "appCommit": "440cc3f00e57f0bb2fae3d1076802490dfa5684e",
+            "z3Commit": "f95aa203c72b21c4af332d4f66c79f3ec852d3ca",
+            "dockerfile": "integration/upstream-apps/Alpine.Dockerfile",
+            "base": "Alpine 3.21.3 amd64",
+            "builderPlatform": "linux/amd64",
+            "packages": ["python3", "nodejs", "npm"],
+            "overlay": "applied separately by Z3 from the pinned C3 guest files"
+          }
+          JSON
+
+          node vendor/wasys-z3/integration/upstream-distro/stage-x86_64-alpine.mjs \
+            --base "$base/rootfs" \
+            --overlay "$overlay" \
+            --manifest vendor/wasys-z3/integration/upstream-distro/manifest.json \
+            --add-dev-console \
+            --require /init \
+            --require /usr/bin/python3 \
+            --require /usr/bin/node \
+            --require /usr/bin/npm \
+            --require-libz \
+            --alpine-release 3.21.3 \
+            --out "$output/shared-x86_64.cpio" \
+            --provenance "$output/rootfs.provenance.json" | tee "$work/stage.log"
+          jq -e '.arch == "x86_64" and .loaderProof.ok == true and .output.sha256 != null' \
+            "$output/rootfs.provenance.json"
+          (cd "$output" && sha256sum shared-x86_64.cpio rootfs.provenance.json > SHA256SUMS)
+          cat "$output/SHA256SUMS"
+          (cd "$base" && sha256sum base-rootfs.tar base-source.json > SHA256SUMS)
+          cat "$base/SHA256SUMS"
+      - id: upload-base
+        uses: actions/upload-artifact@v4
+        with:
+          name: c3-upstream-apps-base-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/c3-upstream-stage/base/base-rootfs.tar
+            ${{ runner.temp }}/c3-upstream-stage/base/base-source.json
+            ${{ runner.temp }}/c3-upstream-stage/base/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+      - id: upload-rootfs
+        uses: actions/upload-artifact@v4
+        with:
+          name: c3-upstream-apps-rootfs-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/c3-upstream-stage/rootfs/
+            ${{ runner.temp }}/c3-upstream-stage/stage.log
+          if-no-files-found: error
+          retention-days: 7
+
+  live-boot:
+    needs: stage-rootfs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Initialize the live boot diagnostic artifact
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/c3-upstream-results"
+          printf 'C3_LIVE_PREFLIGHT=started\n' > "$RUNNER_TEMP/c3-upstream-results/preflight.log"
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: ${{ env.WASYS_APP_REV }}
+          path: vendor/wasys-c3
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: ${{ env.UNKERNEL_REV }}
+          path: vendor/unkernel
+          persist-credentials: false
+      - name: Verify the official kernel artifact source run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$KERNEL_RUN" |
+            jq -e --arg head "$KERNEL_HEAD" \
+              '.conclusion == "success" and .head_sha == $head and .path == ".github/workflows/upstream.yml"'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.stage-rootfs.outputs.base_artifact_id }}
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/c3-upstream-base
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.stage-rootfs.outputs.rootfs_artifact_id }}
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/c3-upstream-rootfs
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ env.LINUX_ARTIFACT_ID }}
+          repository: wasys-dev/kwfex
+          run-id: ${{ env.KERNEL_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/kwfex-linux
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ env.CPU_ARTIFACT_ID }}
+          repository: wasys-dev/kwfex
+          run-id: ${{ env.KERNEL_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/kwfex-cpu
+      - name: Verify pinned inputs and generate external coverage manifest
+        env:
+          C3_BASE_DIR: ${{ runner.temp }}/c3-upstream-base
+          C3_ROOTFS_DIR: ${{ runner.temp }}/c3-upstream-rootfs
+          KWFEX_LINUX_DIR: ${{ runner.temp }}/kwfex-linux
+          KWFEX_CPU_DIR: ${{ runner.temp }}/kwfex-cpu
+          BASE_ARTIFACT_ID: ${{ needs.stage-rootfs.outputs.base_artifact_id }}
+          ROOTFS_ARTIFACT_ID: ${{ needs.stage-rootfs.outputs.rootfs_artifact_id }}
+          BASE_ARTIFACT_NAME: c3-upstream-apps-base-${{ github.sha }}
+          ROOTFS_ARTIFACT_NAME: c3-upstream-apps-rootfs-${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_SHA: ${{ github.sha }}
+          RUN_MANIFEST: ${{ runner.temp }}/c3-upstream-run-manifest.json
+          RUN_OUTPUT: ${{ runner.temp }}/c3-upstream-results
+        run: |
+          set -euo pipefail
+          node test/upstream-apps/prepare-manifest.mjs 2>&1 |
+            tee "$RUN_OUTPUT/manifest.log"
+      - name: Boot Python, Node, npm, and the exact shutdown oracle on all profiles
+        env:
+          C3_UNKERNEL_NODE_ENTRY: ${{ github.workspace }}/vendor/unkernel/js/node.ts
+          RUN_MANIFEST: ${{ runner.temp }}/c3-upstream-run-manifest.json
+          RUN_OUTPUT: ${{ runner.temp }}/c3-upstream-results
+        run: |
+          set -euo pipefail
+          node vendor/wasys-c3/integration/upstream-apps/run.mjs "$RUN_MANIFEST" "$RUN_OUTPUT" 2>&1 |
+            tee "$RUN_OUTPUT/runner.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: c3-upstream-app-live-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/c3-upstream-results/
+            ${{ runner.temp }}/c3-upstream-run-manifest.json
+          if-no-files-found: error
+          retention-days: 7
