@@ -57,6 +57,9 @@ typedef int (*kwfex_thunk_guest_read_fn)(void *ctx,
 //   emits GUEST_FAULT (7) with result_checksum == 0 and *used_thunk == 0.
 // - Sets *used_thunk = 1 strictly when wire status is OK and pinned zlib ran.
 // - Always emits result_checksum == 0 when wire status != OK.
+// - When compiled with -DKWFEX_THUNK_SVC_DIRECT_READ_SPAN=<sym>, keeps this
+//   exact signature but invokes <sym>(reader_ctx, addr, len, dst) via a direct
+//   call (ZERO call_indirect instructions, safe for wasm64 table64 vmlinux).
 uint16_t kwfex_thunk_checksum_handle_v1_paged(
     const struct kwfex_thunk_checksum_config *cfg,
     const uint8_t *req_pkt,
@@ -69,7 +72,9 @@ uint16_t kwfex_thunk_checksum_handle_v1_paged(
     uint32_t chunk_cap,
     uint32_t *used_thunk);
 
+#if !defined(KWFEX_THUNK_SVC_DIRECT_READ_SPAN)
 // Full-span single-read variant over caller-supplied scratch[scratch_cap].
+// Omitted in direct-call mode so checksum_service_v1.o emits zero call_indirect.
 uint16_t kwfex_thunk_checksum_handle_v1(
     const struct kwfex_thunk_checksum_config *cfg,
     const uint8_t *req_pkt,
@@ -81,6 +86,7 @@ uint16_t kwfex_thunk_checksum_handle_v1(
     uint8_t *scratch,
     uint32_t scratch_cap,
     uint32_t *used_thunk);
+#endif
 
 #ifdef __cplusplus
 }

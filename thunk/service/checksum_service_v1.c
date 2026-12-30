@@ -137,6 +137,21 @@ static uint16_t validate_and_decode_v1(
 }
 
 #if defined(KWFEX_THUNK_HAVE_ZLIB)
+#if defined(KWFEX_THUNK_SVC_DIRECT_READ_SPAN)
+// Direct-call mode avoids clang wasm64-unknown-unknown call_indirect table-index
+// mismatch (i32.wrap_i64 on table64 vmlinux). Signature of handle_v1_paged is
+// preserved verbatim; callers still pass reader to satisfy the API contract.
+extern int KWFEX_THUNK_SVC_DIRECT_READ_SPAN(void *ctx,
+                                            uint64_t guest_addr,
+                                            uint32_t len,
+                                            uint8_t *dst);
+#define KWFEX_THUNK_SVC_CALL_READ(fn, ctx, addr, len, dst) \
+  KWFEX_THUNK_SVC_DIRECT_READ_SPAN((ctx), (addr), (len), (dst))
+#else
+#define KWFEX_THUNK_SVC_CALL_READ(fn, ctx, addr, len, dst) \
+  (fn)((ctx), (addr), (len), (dst))
+#endif
+
 static uint16_t map_exec_status(int32_t exec_rc) {
   switch (exec_rc) {
   case KWFEX_THUNK_SVC_OK: return KWFEX_THUNK_SVC_V1_STATUS_OK;
@@ -209,6 +224,8 @@ uint16_t kwfex_thunk_checksum_handle_v1_paged(
   if (d.length == 0u) {
     return handle_zero_len(cfg, &d, resp_pkt, used_thunk);
   }
+  // Note: still verify reader != NULL for API contract (a null check emits no
+  // call_indirect; in direct-call mode the actual call targets <sym> directly).
   if (reader == NULL || chunk_buf == NULL || chunk_cap == 0u) {
     return emit_resp(resp_pkt, d.op_id, KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, 0u);
   }
@@ -229,7 +246,7 @@ uint16_t kwfex_thunk_checksum_handle_v1_paged(
     if (step > max_chunk) {
       step = max_chunk;
     }
-    if (reader(reader_ctx, addr, step, chunk_buf) != 0) {
+    if (KWFEX_THUNK_SVC_CALL_READ(reader, reader_ctx, addr, step, chunk_buf) != 0) {
       // First page fault: discard running checksum completely.
       return emit_resp(resp_pkt, d.op_id, KWFEX_THUNK_SVC_V1_STATUS_GUEST_FAULT, 0u);
     }
@@ -256,6 +273,7 @@ uint16_t kwfex_thunk_checksum_handle_v1_paged(
 #endif
 }
 
+#if !defined(KWFEX_THUNK_SVC_DIRECT_READ_SPAN)
 uint16_t kwfex_thunk_checksum_handle_v1(
     const struct kwfex_thunk_checksum_config *cfg,
     const uint8_t *req_pkt,
@@ -318,3 +336,4 @@ uint16_t kwfex_thunk_checksum_handle_v1(
                    0u);
 #endif
 }
+#endif // !defined(KWFEX_THUNK_SVC_DIRECT_READ_SPAN)

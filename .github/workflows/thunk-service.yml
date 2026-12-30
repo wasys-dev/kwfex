@@ -29,12 +29,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install zlib1g-dev
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zlib1g-dev
+      - name: Install zlib1g-dev and wabt
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zlib1g-dev wabt
       - name: Test WITH_ZLIB=0 (stock disabled/unavailable)
         run: make -C thunk/service CC=${{ matrix.cc }} WITH_ZLIB=0 test
       - name: Test WITH_ZLIB=1 (real zlib + edge audit)
         run: make -C thunk/service CC=${{ matrix.cc }} WITH_ZLIB=1 test
+      - name: Test WITH_ZLIB=1 + KWFEX_THUNK_SVC_DIRECT_READ_SPAN (zero call_indirect host mode)
+        run: |
+          set -euo pipefail
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -DKWFEX_THUNK_HAVE_ZLIB=1 -DKWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_direct_test_reader \
+            thunk/service/checksum_service.c thunk/service/checksum_service_v1.c thunk/service/test_checksum_service.c \
+            -o /tmp/test_checksum_service_direct -lz
+          /tmp/test_checksum_service_direct
       - name: Verify freestanding object build (zero undefined symbols)
         run: |
           set -euo pipefail
@@ -45,12 +53,20 @@ jobs:
           echo "=== nm -u checksum_service_v1.freestanding.o ==="
           nm -u thunk/service/checksum_service_v1.freestanding.o
           test -z "$(nm -u thunk/service/checksum_service_v1.freestanding.o)"
-      - name: Verify Wasm32/Wasm64 freestanding object compile (clang)
+      - name: Verify Wasm32/Wasm64 freestanding + zero call_indirect (clang)
         if: matrix.cc == 'clang'
         run: |
           set -euo pipefail
+          OBJDUMP="$(command -v llvm-objdump || ls /usr/bin/llvm-objdump-* 2>/dev/null | head -n 1 || true)"
+          NM="$(command -v llvm-nm || ls /usr/bin/llvm-nm-* 2>/dev/null | head -n 1 || true)"
+          echo "OBJDUMP=${OBJDUMP:-MISSING} NM=${NM:-MISSING}"
+          if [ -z "$OBJDUMP" ] || [ -z "$NM" ]; then
+            sudo apt-get install -y --no-install-recommends llvm
+            OBJDUMP="$(command -v llvm-objdump)"
+            NM="$(command -v llvm-nm)"
+          fi
           for tgt in wasm32-unknown-unknown wasm64-unknown-unknown; do
-            echo "=== clang --target=$tgt freestanding ==="
+            echo "=== clang --target=$tgt freestanding (default) ==="
             clang -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
               -Wall -Wextra -Werror -Wpedantic \
               -c thunk/service/checksum_service.c -o "/tmp/cs_${tgt}.o"
@@ -58,4 +74,28 @@ jobs:
               -Wall -Wextra -Werror -Wpedantic \
               -c thunk/service/checksum_service_v1.c -o "/tmp/csv1_${tgt}.o"
             ls -l "/tmp/cs_${tgt}.o" "/tmp/csv1_${tgt}.o"
+
+            echo "=== clang --target=$tgt KWFEX_THUNK_HAVE_ZLIB=1 KWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_read_span ==="
+            clang -std=c11 -O2 --target="$tgt" -ffreestanding -fno-builtin -fno-stack-protector \
+              -Wall -Wextra -Werror -Wpedantic \
+              -DKWFEX_THUNK_HAVE_ZLIB=1 -DKWFEX_THUNK_SVC_DIRECT_READ_SPAN=kwfex_read_span \
+              -c thunk/service/checksum_service_v1.c -o "/tmp/csv1_direct_${tgt}.o"
+            echo "--- llvm-nm -u csv1_direct_${tgt}.o ---"
+            "$NM" -u "/tmp/csv1_direct_${tgt}.o"
+            DISASM="$("$OBJDUMP" -d "/tmp/csv1_direct_${tgt}.o")"
+            echo "$DISASM" | grep -E 'call\s|call_indirect' || true
+            CALL_CNT=$(echo "$DISASM" | grep -cE '\bcall\b' || true)
+            IND_CNT=$(echo "$DISASM" | grep -c 'call_indirect' || true)
+            echo "CALL_COUNT_${tgt}=${CALL_CNT} CALL_INDIRECT_COUNT_${tgt}=${IND_CNT}"
+            test "$CALL_CNT" -gt 0
+            test "$IND_CNT" -eq 0
+          done
+          echo "=== Direct-call mode WITH_ZLIB=1 undef symbols check (wasm64) ==="
+          UNDEFS=$("$NM" -u /tmp/csv1_direct_wasm64-unknown-unknown.o | awk '{print $NF}' | sort | tr '\n' ' ')
+          echo "WASM64_DIRECT_UNDEFS=${UNDEFS}"
+          for sym in $UNDEFS; do
+            case "$sym" in
+              kwfex_read_span|kwfex_thunk_svc_step) ;;
+              *) echo "UNEXPECTED_UNDEF=$sym"; exit 1 ;;
+            esac
           done

@@ -118,7 +118,15 @@ struct mock_guest {
   uint32_t page_crossings;
 };
 
+#if defined(KWFEX_THUNK_SVC_DIRECT_READ_SPAN)
+#define KWFEX_TEST_HANDLE_V1 kwfex_thunk_checksum_handle_v1_paged
+int KWFEX_THUNK_SVC_DIRECT_READ_SPAN(void *ctx, uint64_t guest_addr, uint32_t len, uint8_t *dst);
+int KWFEX_THUNK_SVC_DIRECT_READ_SPAN(void *ctx, uint64_t guest_addr, uint32_t len, uint8_t *dst) {
+#define mock_reader KWFEX_THUNK_SVC_DIRECT_READ_SPAN
+#else
+#define KWFEX_TEST_HANDLE_V1 kwfex_thunk_checksum_handle_v1
 static int mock_reader(void *ctx, uint64_t guest_addr, uint32_t len, uint8_t *dst) {
+#endif
   struct mock_guest *g = (struct mock_guest *)ctx;
   ++g->calls;
   g->last_addr = guest_addr;
@@ -163,7 +171,7 @@ static void run_v1_tests(void) {
   build_v1_req(req, KWFEX_THUNK_SVC_V1_OP_CRC32, 0u, mg.base, 0u, 9u);
 
   // Disabled baseline guard.
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_DISABLED, "v1 disabled");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_DISABLED, KWFEX_THUNK_SVC_V1_OP_CRC32, 0u, "v1 disabled wire");
@@ -173,21 +181,21 @@ static void run_v1_tests(void) {
   cfg.enabled = 1u;
 
   // Null/short resp_cap, null req, truncated, oversized.
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, NULL, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, NULL, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, "v1 null resp");
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 19u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 19u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, "v1 short resp_cap");
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, NULL, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, NULL, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, "v1 null req");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_INVALID_ARGUMENT, 0u, 0u, "v1 null req wire");
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 31u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 31u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_TRUNCATED_PACKET, "v1 truncated");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_TRUNCATED_PACKET, 0u, 0u, "v1 truncated wire");
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 33u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 33u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_PACKET_SIZE, "v1 oversized");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_INVALID_PACKET_SIZE, 0u, 0u, "v1 oversized wire");
@@ -195,25 +203,25 @@ static void run_v1_tests(void) {
   // Bad magic, bad version, bad request_bytes, bad op, nonzero flags.
   build_v1_req(req, 1u, 0u, mg.base, 0u, 9u);
   req[0] = 'X';
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_MAGIC, "v1 bad magic");
   build_v1_req(req, 1u, 0u, mg.base, 0u, 9u);
   put_le16(req + 4, 2u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_VERSION, "v1 bad version");
   build_v1_req(req, 1u, 0u, mg.base, 0u, 9u);
   put_le32(req + 12, 28u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_PACKET_SIZE, "v1 bad request_bytes");
   build_v1_req(req, 3u, 0u, mg.base, 0u, 9u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_OP, "v1 bad op");
   build_v1_req(req, 2u, 1u, mg.base, 1u, 9u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_INVALID_FLAGS, "v1 nonzero flags");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_INVALID_FLAGS, 2u, 0u, "v1 nonzero flags wire");
@@ -221,14 +229,14 @@ static void run_v1_tests(void) {
   // Hard 1 MiB cap + ADDR_OVERFLOW (even when caller sets cfg.max_len > 1 MiB).
   cfg.max_len = UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024);
   build_v1_req(req, 1u, 0u, mg.base, 0u, KWFEX_THUNK_SVC_V1_MAX_LEN + 1u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_BOUNDS_EXCEEDED, "v1 1MiB+1 clamped");
   check_eq_u16(kwfex_thunk_checksum_handle_v1_paged(&cfg, req, 32u, resp, 20u,
                                                     mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_BOUNDS_EXCEEDED, "v1 paged 1MiB+1 clamped");
   build_v1_req(req, 1u, 0u, UINT64_MAX - 3u, 0u, 4u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_ADDR_OVERFLOW, "v1 UINT64_MAX wrap");
   check_eq_u32(mg.calls, 0u, "v1 invalid requests never read guest");
@@ -245,14 +253,14 @@ static void run_v1_tests(void) {
 #else
   // Exact wire KAT for CRC32 & ADLER32.
   build_v1_req(req, 1u, 0u, mg.base, 0u, 9u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_OK, "v1 crc32 KAT");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, 1u, 0xCBF43926u, "v1 crc32 KAT wire");
   check_eq_u32(used, 1u, "v1 crc32 used_thunk == 1");
 
   build_v1_req(req, 2u, 0u, mg.base, 1u, 9u);
-  check_eq_u16(kwfex_thunk_checksum_handle_v1(&cfg, req, 32u, resp, 20u,
+  check_eq_u16(KWFEX_TEST_HANDLE_V1(&cfg, req, 32u, resp, 20u,
                                               mock_reader, &mg, scratch, 64u, &used),
                KWFEX_THUNK_SVC_V1_STATUS_OK, "v1 adler32 KAT");
   check_v1_resp(resp, KWFEX_THUNK_SVC_V1_STATUS_OK, 2u, 0x091E01DEu, "v1 adler32 KAT wire");
