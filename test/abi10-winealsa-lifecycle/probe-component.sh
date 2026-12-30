@@ -103,13 +103,21 @@ if ! (cd "$source_dir" && tools/make_requests) > "$out/source-prerequisites.log"
     printf blocked > "$out/status"
     exit 0
 fi
-if ! (cd "$source_dir" && python3 - <<'PY'
-import runpy
-generator = runpy.run_path("dlls/winevulkan/make_vulkan")
-generator["download_vk_xml"]("/tmp/wine-vulkan-vk.xml", "vk.xml")
-generator["download_vk_xml"]("/tmp/wine-vulkan-video.xml", "video.xml")
+if ! python3 - "$source_dir/dlls/winevulkan/make_vulkan" <<'PY' > "$out/vulkan-generation.log" 2>&1
+import sys
+import urllib.request
+
+url = "https://raw.githubusercontent.com/wine-mirror/wine/b073859675060c9211fcbccfd90e4e87520dc2c2/dlls/winevulkan/make_vulkan"
+urllib.request.urlretrieve(url, sys.argv[1])
+print("WINE_VULKAN_GENERATOR_COMMIT=b073859675060c9211fcbccfd90e4e87520dc2c2")
 PY
-python3 dlls/winevulkan/make_vulkan -x /tmp/wine-vulkan-vk.xml -X /tmp/wine-vulkan-video.xml) > "$out/vulkan-generation.log" 2>&1; then
+then
+    printf 'BLOCKER: pinned Wine Vulkan headers could not be generated for component configuration\n' >> "$out/summary.txt"
+    tail -n 100 "$out/vulkan-generation.log" >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
+if ! (cd "$source_dir" && python3 dlls/winevulkan/make_vulkan) >> "$out/vulkan-generation.log" 2>&1; then
     printf 'BLOCKER: pinned Wine Vulkan headers could not be generated for component configuration\n' >> "$out/summary.txt"
     tail -n 100 "$out/vulkan-generation.log" >> "$out/summary.txt"
     printf blocked > "$out/status"
