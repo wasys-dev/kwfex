@@ -775,6 +775,20 @@ enum kwfex_abi10_guard_result kwfex_abi10_code_write_begin(
         return KWFEX_ABI10_GUARD_REJECT;
     }
 
+    // A zero-entry tracker cannot contain a guarded PFN. Preserve the normal
+    // transient store path without scanning every MTrack slot for each
+    // compiler-instrumented guest store during Linux startup. Ordinary page
+    // translation and permission checks still run in the store resolver;
+    // once any mapping is recorded, the full span lookup below is required.
+    if (s->tracker.mtrack_page_count == 0u) {
+        s->tracker.mtrack_last_write_begin_path_reason =
+            KWFEX_MTRACK_BEGIN_PATH_NO_GUARD;
+        ++s->tracker.mtrack_write_begin_no_guard;
+        if (asid != s->tracker.active_as_id)
+            ++s->tracker.mtrack_write_begin_asid_mismatch;
+        return KWFEX_ABI10_GUARD_TRANSIENT;
+    }
+
     struct kwfex_mtrack_page_desc_v1 descs[2] = {{0}};
     uint8_t present[2] = {0u, 0u};
     uint32_t has_guard = 0u;

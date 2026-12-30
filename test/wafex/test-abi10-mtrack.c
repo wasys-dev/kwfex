@@ -218,6 +218,24 @@ static void test_abi_default_off_and_pre_store(void) {
     mapping_valid = 1;
 }
 
+static void test_empty_tracker_write_begin_is_transient(void) {
+    static int cpu;
+    static int frame;
+    prepare_ready_cpu(&cpu, &frame, 0x180000ULL);
+    struct kwfex_mm_tracker *tracker = kwfex_abi10_tracker(&cpu);
+    assert(tracker != 0 && tracker->mtrack_page_count == 0u);
+    const uint64_t invalidations_before = physical_invalidations;
+    uint64_t token = UINT64_MAX;
+    assert(kwfex_abi10_code_write_begin(
+        &cpu, tracker->active_as_id, 0x401123ULL, 0xabcULL, 0u, 0u, 1u,
+        KWFEX_MTRACK_ACCESS_SCALAR, &token) ==
+        KWFEX_ABI10_GUARD_TRANSIENT);
+    assert(token == 0ULL && tracker->mtrack_page_count == 0u &&
+           tracker->mtrack_write_begin_calls == 1u &&
+           tracker->mtrack_write_begin_no_guard == 1u &&
+           physical_invalidations == invalidations_before);
+}
+
 static void test_barrier_ready_requires_all_four_inputs(void) {
     static int cpu;
     static int frame;
@@ -792,6 +810,7 @@ static void test_begin_scopes_active_write_proof_to_target_pfn(void) {
 
 int main(void) {
     test_abi_default_off_and_pre_store();
+    test_empty_tracker_write_begin_is_transient();
     test_barrier_ready_requires_all_four_inputs();
     test_opt_in_activation_is_fail_closed();
     test_cross_page_pre_store_span();
