@@ -161,11 +161,14 @@ jobs:
           set -euo pipefail
           host_bin="$UNKERNEL/vendor/toolchain/host-bin"
           host_ld="$(command -v ld)"
+          host_lld="$(command -v ld.lld-22 || command -v ld.lld)"
           host_cc="$(command -v gcc)"
           test -x "$host_ld"
+          test -x "$host_lld"
           test -x "$host_cc"
           mkdir -p "$host_bin"
           ln -sfn "$host_ld" "$host_bin/ld"
+          ln -sfn "$host_lld" "$host_bin/ld.lld"
           wrapper_dir="$RUNNER_TEMP/kwfex-host-tools"
           wrapper_log="$RUNNER_TEMP/kwfex-hostcc-invocations.log"
           mkdir -p "$wrapper_dir"
@@ -176,8 +179,8 @@ jobs:
           export PATH="$wrapper_dir:$host_bin:$PATH"
           export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
           export HOSTLD="$host_ld"
-          printf 'KWFEX_HOST_LD=%s\nKWFEX_HOST_BIN=%s\nKWFEX_HOST_CC=%s\n' \
-            "$host_ld" "$host_bin" "$host_cc"
+          printf 'KWFEX_HOST_LD=%s\nKWFEX_HOST_LLD=%s\nKWFEX_HOST_BIN=%s\nKWFEX_HOST_CC=%s\n' \
+            "$host_ld" "$host_lld" "$host_bin" "$host_cc"
           printf 'KWFEX_HOSTCC_WRAPPER=%s/gcc\n' "$wrapper_dir"
           ls -l "$host_bin/ld"
           resolved_ld="$(gcc -print-prog-name=ld)"
@@ -187,8 +190,9 @@ jobs:
           printf 'KWFEX_HOSTCC_SELECTED=%s\n' "$(command -v gcc)"
           sed -n '1,2p' "$wrapper_dir/gcc"
           "$host_ld" --version | head -1
+          ls -l "$host_bin/ld.lld"
           printf 'int main(void) { return 0; }\n' |
-            gcc -v -x c -o "$RUNNER_TEMP/hostcc-link-check" -
+            gcc -v -fuse-ld=lld -x c -o "$RUNNER_TEMP/hostcc-link-check" -
           : > "$wrapper_log"
           export MAKEFLAGS="${MAKEFLAGS:-} V=1"
           link_status=0
