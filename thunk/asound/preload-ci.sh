@@ -70,6 +70,9 @@ for cc in gcc clang; do
 					conf="$out/asound-${id}.conf"
 					rm -f "$capture" "$expected"
 					cat > "$conf" <<EOF
+pcm.null {
+  type null
+}
 pcm.c1_file {
   type file
   slave.pcm "null"
@@ -141,6 +144,9 @@ EOF
 	prod_expected="$out/captures/${cc}-production-disabled.expected"
 	prod_conf="$out/asound-${cc}-production-disabled.conf"
 	cat > "$prod_conf" <<EOF
+pcm.null {
+  type null
+}
 pcm.c1_file {
   type file
   slave.pcm "null"
@@ -175,6 +181,9 @@ cp -a /usr/lib/x86_64-linux-gnu/alsa-lib/. "$root/usr/lib/x86_64-linux-gnu/alsa-
 cp -L /lib64/ld-linux-x86-64.so.2 "$root/lib64/ld-linux-x86-64.so.2"
 cp -L /lib/x86_64-linux-gnu/libasound.so.2 "$root/lib/x86_64-linux-gnu/libasound.so.2"
 cat > "$root/etc/asound.conf" <<'EOF'
+pcm.null {
+  type null
+}
 pcm.c1_file {
   type file
   slave.pcm "null"
