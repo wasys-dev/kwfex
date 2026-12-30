@@ -13,7 +13,7 @@ development build. The published Wasys 0.1.0 runtime remains unchanged.
 
 [upstream.lock](upstream.lock) pins a full unkernel revision. Use a clean
 checkout of that revision, Zig 0.16.0 and a separate output directory.
-The build checks both the revision and the ABI 9 header digest.
+The build checks both the revision and the ABI 10 header digest.
 
 ```sh
 export UNKERNEL=/path/to/unkernel
@@ -33,8 +33,8 @@ the numeric ABI version stays the same.
 
 The [Linux workflow](.github/workflows/upstream.yml) uses a standalone
 patched LLD with LLVM 22, builds the upstream kernel and boots a small
-initramfs under Node. Each boot starts an x86-64 supervisor. Its child
-runs the upstream mixed-ISA test as x86-64, arm64 and x86-64 in sequence,
+initramfs under Node. Each boot starts an x86-64 supervisor. It runs the upstream
+arm64 FlagM test, reaps it, then runs the mixed-ISA test as x86-64, arm64 and x86-64 in sequence,
 checking COW isolation, address reuse and executable mappings at each
 step. The supervisor reaps the child and powers off Linux.
 
@@ -45,10 +45,17 @@ application runs. Compare stock and external CPUs on the same upstream
 revision and root filesystem. A fallback to guest code never counts as an
 accelerated call.
 
+The Wine regression uses the [same PE and test driver](https://github.com/wasys-dev/kwfex/tree/49c69b99bd9d13f7ed0eaa0d573eed3577131cb1/test/wine-game)
+as the ABI 9 control. Both UP widths run twice with fresh overlays on one
+Debian disk. The checks cover scripted input, GDI frame changes, score,
+WinMM output samples, process exit and shutdown. This exercises x86-64
+Wine 10 under Xvfb. It does not test the separate arm64 Proton/FEX route,
+DXVK, browser presentation or GPU performance.
+
 ## Source and distribution
 
 The build scripts and supervisor carry MIT identifiers. Refer to the
-[pinned upstream source](https://github.com/pithings/unkernel/tree/3aa13b15fb25da369d3ce861cd1b6f6ae491624d)
+[pinned upstream source](https://github.com/pithings/unkernel/tree/242405bba3ba617b63044c03e6d7d8ce53bf82f1)
 for kwemu, the Linux patch series and their respective license notices.
 Preserve those notices and corresponding source when distributing artifacts.
 
