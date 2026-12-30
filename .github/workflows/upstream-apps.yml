@@ -68,11 +68,10 @@ jobs:
           docker buildx build \
             --platform linux/amd64 \
             --provenance=false \
-            --output "type=oci,dest=$base/base.oci.tar" \
+            --output "type=local,dest=$base/rootfs" \
             --file "$base/Dockerfile" \
             "$work/context"
-          mkdir -p "$base/oci-layout"
-          tar -xf "$base/base.oci.tar" -C "$base/oci-layout"
+          tar --format=gnu -cf "$base/base-rootfs.tar" -C "$base/rootfs" .
 
           cp vendor/wasys-c3/integration/upstream-apps/guest/init "$overlay/init"
           cp vendor/wasys-c3/integration/upstream-apps/guest/python-workload.py "$overlay/opt/c3-upstream-apps/"
@@ -88,13 +87,14 @@ jobs:
             "z3Commit": "f95aa203c72b21c4af332d4f66c79f3ec852d3ca",
             "dockerfile": "integration/upstream-apps/Alpine.Dockerfile",
             "base": "Alpine 3.21.3 amd64",
+            "builderPlatform": "linux/amd64",
             "packages": ["python3", "nodejs", "npm"],
-            "overlay": "pinned C3 guest init and Python/Node fixtures"
+            "overlay": "applied separately by Z3 from the pinned C3 guest files"
           }
           JSON
 
           node vendor/wasys-z3/integration/upstream-distro/stage-x86_64-alpine.mjs \
-            --base "$base/oci-layout" \
+            --base "$base/rootfs" \
             --overlay "$overlay" \
             --manifest vendor/wasys-z3/integration/upstream-distro/manifest.json \
             --add-dev-console \
@@ -103,7 +103,6 @@ jobs:
             --require /usr/bin/node \
             --require /usr/bin/npm \
             --require-libz \
-            --require-oci \
             --alpine-release 3.21.3 \
             --out "$output/shared-x86_64.cpio" \
             --provenance "$output/rootfs.provenance.json" | tee "$work/stage.log"
@@ -111,14 +110,14 @@ jobs:
             "$output/rootfs.provenance.json"
           (cd "$output" && sha256sum shared-x86_64.cpio rootfs.provenance.json > SHA256SUMS)
           cat "$output/SHA256SUMS"
-          (cd "$base" && sha256sum base.oci.tar base-source.json > SHA256SUMS)
+          (cd "$base" && sha256sum base-rootfs.tar base-source.json > SHA256SUMS)
           cat "$base/SHA256SUMS"
       - id: upload-base
         uses: actions/upload-artifact@v4
         with:
           name: c3-upstream-apps-base-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/c3-upstream-stage/base/base.oci.tar
+            ${{ runner.temp }}/c3-upstream-stage/base/base-rootfs.tar
             ${{ runner.temp }}/c3-upstream-stage/base/base-source.json
             ${{ runner.temp }}/c3-upstream-stage/base/SHA256SUMS
           if-no-files-found: error
