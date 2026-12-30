@@ -115,9 +115,12 @@ static void encode_rgba8(uint32_t dim, int interlace, mbuf_t *out) {
   png_set_IHDR(wp, wi, dim, dim, 8, PNG_COLOR_TYPE_RGB_ALPHA, interlace,
                PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
   png_write_info(wp, wi);
-  uint8_t *row = (uint8_t *)malloc((size_t)dim * 4u);
-  if (!row) exit(5);
+  uint8_t *img_buf = (uint8_t *)malloc((size_t)dim * (size_t)dim * 4u);
+  png_bytep *rows = (png_bytep *)malloc((size_t)dim * sizeof(png_bytep));
+  if (!img_buf || !rows) exit(5);
   for (uint32_t y = 0u; y < dim; ++y) {
+    uint8_t *row = img_buf + (size_t)y * (size_t)dim * 4u;
+    rows[y] = row;
     for (uint32_t x = 0u; x < dim; ++x) {
       uint32_t h = x * 73u + y * 151u;
       row[x * 4u + 0u] = (uint8_t)(h & 0xffu);
@@ -125,9 +128,10 @@ static void encode_rgba8(uint32_t dim, int interlace, mbuf_t *out) {
       row[x * 4u + 2u] = (uint8_t)((x * 255u) / dim);
       row[x * 4u + 3u] = (uint8_t)((((x + y) % 5u) == 0u) ? (h & 0xffu) : 255u);
     }
-    png_write_row(wp, row);
   }
-  free(row);
+  png_write_image(wp, rows);
+  free(rows);
+  free(img_buf);
   png_write_end(wp, NULL);
   png_destroy_write_struct(&wp, &wi);
 }
