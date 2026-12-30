@@ -810,10 +810,12 @@ export function rewriteGuestVAModule(wasmBytes) {
       else if (ld.ext === "i64_32s") seq.push(0xac);
       return seq;
     },
-    emitStore: (st, offset) => [
-      0x42, ...encS64(BigInt.asIntN(64, offset)),
-      0x10, ...encU32(hIdx["st_" + st.kind]),
-    ],
+    emitStore: (st, offset) => {
+      const seq = [];
+      if (st.val === "i64" && st.kind !== "u64") seq.push(0xa7); /* i32.wrap_i64 */
+      seq.push(0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx["st_" + st.kind]));
+      return seq;
+    },
   };
 
   const rewrittenBodies = info.codeBodies.map((cb) => ({
