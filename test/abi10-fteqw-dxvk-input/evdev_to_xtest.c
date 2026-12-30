@@ -90,6 +90,7 @@ static uint32_t evdev_to_keysym(uint16_t code) {
     case KEY_F: return 'f';
     case KEY_Q: return 'q';
     case KEY_R: return 'r';
+    case KEY_T: return 't';
     case KEY_1: return '1';
     case KEY_2: return '2';
     case KEY_3: return '3';

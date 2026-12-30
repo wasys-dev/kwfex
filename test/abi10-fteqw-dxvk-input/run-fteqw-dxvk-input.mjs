@@ -33,7 +33,7 @@ const gameFiles = resolve(opt("--files"));
 const outRoot = resolve(opt("--out"));
 const pairsCount = Number(opt("--pairs") || "2");
 const holdMs = Number(opt("--hold-ms") || "4000");
-const INPUT_KEYS = ["KeyW", "KeyD", "Space"]; // stock LibreQuake v0.09-beta default.cfg: +forward, +moveright, +jump
+const INPUT_KEYS = ["KeyW", "KeyD", "Space", "KeyT"]; // stock LibreQuake: +forward, +moveright, +jump; KeyT=diag echo only (zero movement)
 mkdirSync(outRoot, { recursive: true });
 
 const oracle = await import(pathToFileURL(join(z2Contract, "abi10-dxvk-oracle.mjs")).href);
@@ -232,7 +232,8 @@ function makeGameCmd(pairNo, mode) {
     "alias ci_w40 \"ci_w20; ci_w20\"",
     "alias ci_try_b \"exec z3_go_b.cfg\"",
     "alias ci_p5 \"ci_w20; ci_try_b; ci_w20; ci_try_b; ci_w20; ci_try_b; ci_w20; ci_try_b; ci_w20; ci_try_b\"",
-    "alias ci_start \"ci_w40; ci_w40; ci_w40; ci_w40; bind w; bind d; bind SPACE; in_builtinkeymap; in_rawinput_keyboard; cl_forwardspeed; cl_sidespeed; cl_upspeed; paused; save ci_a; condump ci_phase_a.log; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5\"",
+    "bind t \"echo Z3_DIAG_KEY_T_HIT\"",
+    "alias ci_start \"ci_w40; ci_w40; ci_w40; ci_w40; ci_w40; ci_w40; bind w; bind d; bind SPACE; bind t; save ci_a; condump ci_phase_a.log; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5; ci_p5\"",
     "map lq_e0m1",
     "ci_start",
   ].join("\\n");
@@ -253,7 +254,7 @@ function makeGameCmd(pairNo, mode) {
     "echo \"DXVK_SETUP_RC=$?\"",
     "export DXVK_LOG_LEVEL=info DXVK_LOG_PATH=/tmp/dxvk-log",
     "cd /tmp/fteqw",
-    "WINEDEBUG=+key,+message wine /tmp/fteqw/fteqw64.exe -basedir 'Z:\\tmp\\fteqw' -window -width 480 -height 360 -nosplash -updatesrc '' +set vid_renderer d3d11 +set con_logname ci_fteqw.log +exec ci_dxvk.cfg > >(grep -iE '^(info|warn|err):|err:|send_keyboard_input|X11DRV_KeyEvent|WM_KEY|WM_SYSKEY|WM_CHAR|WM_SETFOCUS|WM_KILLFOCUS|WM_ACTIVATE|WM_INPUT' > /tmp/fteqw-wine.log) 2>&1 & fpid=$!",
+    "WINEDEBUG=+key wine /tmp/fteqw/fteqw64.exe -basedir 'Z:\\tmp\\fteqw' -window -width 480 -height 360 -nosplash -updatesrc '' +set vid_renderer d3d11 +set con_logname ci_fteqw.log +exec ci_dxvk.cfg > >(grep -iE '^(info|warn|err):|err:|send_keyboard_input|X11DRV_KeyEvent' > /tmp/fteqw-wine.log) 2>&1 & fpid=$!",
     // Wait for Phase A (spawn settled, ci_a.sav & ci_phase_a.log written).
     "got_a=0; for i in $(seq 1 900); do if [ -s /tmp/fteqw/fte/ci_phase_a.log ] || [ -s /tmp/fteqw/id1/ci_phase_a.log ]; then got_a=1; break; fi; kill -0 $fpid 2>/dev/null || break; sleep 0.2; done",
     "ts_a=$(date +%s%3N); echo \"GOT_PHASE_A=$got_a\"; echo \"TS_PHASE_A=$ts_a\"",
@@ -506,6 +507,8 @@ ls /dev/dri; ls /tmp/.virgl_test 2>&1 || :`;
               await activePage.keyboard.up(k);
               actionLog.upCalls++;
             }
+            // Diagnostic-only Enter after releasing keys: reveals if console/prompt captured w/d/ /t.
+            await activePage.keyboard.press("Enter");
             await new Promise((r) => setTimeout(r, 500));
           } else {
             await new Promise((r) => setTimeout(r, holdMs + 500));
