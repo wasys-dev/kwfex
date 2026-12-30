@@ -32,7 +32,7 @@ for pass in 1 2; do
     cpu=thunk
     if [[ $mode == direct ]]; then
       cpu=stock
-    elif [[ $mode == copy53-fast ]]; then
+    elif [[ $mode == copy53-* ]]; then
       ln -sfn "$PWD/copy53/thunk/up" inputs/thunk/up
     else
       ln -sfn "$PWD/borrow62/thunk/up" inputs/thunk/up
@@ -74,11 +74,54 @@ for pass in 1 2; do
   done
 done
 
+# One paired ctypes before/after verification leg per CPU using fast_probe.so (still NO STATS_DUMP!).
+probe_paths=()
+for mode in copy53-probe borrow62-probe; do
+  if [[ $mode == copy53-probe ]]; then
+    ln -sfn "$PWD/copy53/thunk/up" inputs/thunk/up
+  else
+    ln -sfn "$PWD/borrow62/thunk/up" inputs/thunk/up
+  fi
+  log="results/$width-probe-$mode.log"
+  echo "Booting $mode $width (ctypes before/after, no STATS_DUMP)"
+  timeout 210 node --input-type=module -e '
+    import { createKernel } from "./vendor/unkernel/js/node.ts";
+    import { resolve } from "node:path";
+    import { writeFileSync } from "node:fs";
+    const [width, mode] = process.argv.slice(1);
+    const serial = [], logs = [];
+    const start = performance.now();
+    const vm = await createKernel({
+      kernel: resolve(`inputs/thunk/up/kernel${width}.wasm`),
+      initrd: resolve("results/glibc-compare.cpio"),
+      cpus: 1, memoryMiB: 1024,
+      cmdline: `console=hvc0 rdinit=/init kw_mode=${mode}`,
+      net: false, vsock: false, worker: false,
+      log: (l) => logs.push(String(l)),
+      onOutput: (c) => { serial.push(Buffer.from(c)); process.stdout.write(c); },
+    });
+    const exit = await vm.exited;
+    const stdout = Buffer.concat(serial).toString().replaceAll("\r", "");
+    writeFileSync(`results/${width}-probe-${mode}.json`, JSON.stringify({
+      label: mode, stdout, stderr: logs.join("\n"), exit, shutdownMs: performance.now() - start,
+    }));
+    if (exit.kind !== "halt" || exit.reason !== "halt" || exit.code !== 0 ||
+        !/^Z3_POWERDOWN=1$/m.test(stdout) || !/^PY_ZLIB_EXIT=0$/m.test(stdout)) {
+      throw Error(`unclean probe boot: ${mode}`);
+    }
+  ' "$width" "$mode" >"$log" 2>&1 || {
+    tail -n 50 "$log"
+    exit 1
+  }
+  grep -E '^(Z3_|PY_ZLIB_EXIT=|CASE_DELTAS=)' "$log"
+  probe_paths+=("results/$width-probe-${mode}.json")
+done
+
 jq -n --arg native "results/native.txt" --args '{
   nativePath: $native,
-  expectThunkLabels: ["copy53-fast", "borrow62-fast"],
+  expectThunkLabels: ["copy53-probe", "borrow62-probe"],
   runPaths: $ARGS.positional
-}' "${run_paths[@]}" > "results/matrix-$width.json"
+}' "${run_paths[@]}" "${probe_paths[@]}" > "results/matrix-$width.json"
 
 node test/live-glibc/compare-matrix.mjs "$width" "results/matrix-$width.json" | tee "results/compare-$width.md"
 cat "results/compare-$width.md" >> "$GITHUB_STEP_SUMMARY"

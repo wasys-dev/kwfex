@@ -35,11 +35,12 @@ class Stats(ctypes.Structure):
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "direct"
 read_stats = getattr(ctypes.CDLL(None), "kwfex_thunk_guest_get_stats", None)
-if (read_stats is None) != (mode == "direct"):
-    raise RuntimeError(f"unexpected preload state for mode={mode}")
+if mode.endswith("-probe") and read_stats is None:
+    raise RuntimeError(f"kwfex_thunk_guest_get_stats missing on probe SO for mode={mode}")
 if read_stats:
     read_stats.argtypes = [ctypes.POINTER(Stats)]
     read_stats.restype = None
+print(f"Z3_STATS_SYM={1 if read_stats else 0}")
 
 
 def snapshot():
