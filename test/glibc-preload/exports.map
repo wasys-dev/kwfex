@@ -1,0 +1,10 @@
+{
+  global:
+    crc32;
+    crc32_z;
+    adler32;
+    adler32_z;
+    kwfex_submit_v1;
+  local:
+    *;
+};
