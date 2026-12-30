@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: MIT
+name: Wine ALSA pass-through ordering trace
+on:
+  pull_request:
+    paths:
+      - .github/workflows/wine-audio-trace.yml
+      - test/wine-audio-trace/**
+permissions:
+  contents: read
+  actions: read
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 3aa13b15fb25da369d3ce861cd1b6f6ae491624d
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 83f04923a4bc7dad74f600bf97ecaad96d76bfc4
+          path: vendor/wine-workload
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: 14027ecab34def6892465d7ea68014b99278d0da
+          path: vendor/wine-workload/vendor/wasys
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52728233094'
+          name: upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a
+          path: inputs
+      - name: Verify pinned ABI9 UP32 and UP64 kernels
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          sha256sum -c <<'EOF'
+          fc46eee8279813e4cf787534b37ba16bdee1ef7e4ebac19691129d2d78f83b24  inputs/up/kernel32.wasm
+          bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505  inputs/up/kernel64.wasm
+          EOF
+          echo "WINEALSA_TRACE_KERNEL_PIN=PASS upstream=3aa13b15 abi=9"
+      - name: Install bounded guest image staging tools
+        timeout-minutes: 8
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix glslang-tools cpio fakeroot e2fsprogs
+      - name: Build Bookworm pass-through interposer and pinned Wine image
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wine-trace-build"
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE/test/wine-audio-trace:/src:ro" \
+            -v "$RUNNER_TEMP/wine-trace-build:/out" \
+            debian:bookworm-slim sh -euxc '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev libasound2-dev binutils
+              gcc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror \
+                -Wl,-z,defs -Wl,--as-needed /src/alsa_trace.c -o /out/winealsa_trace.so -ldl -pthread
+              readelf -h /out/winealsa_trace.so | grep -E "Class:.*ELF64|Machine:.*X86-64"
+              readelf -d /out/winealsa_trace.so
+              readelf -d /out/winealsa_trace.so | grep -F "Shared library: [libc.so.6]"
+              test "$(readelf -d /out/winealsa_trace.so | grep -c NEEDED)" -eq 1
+              ! readelf --version-info /out/winealsa_trace.so | grep -E "GLIBC_2\\.(3[5-9]|[4-9][0-9])"
+              test "$(nm -D --defined-only /out/winealsa_trace.so | grep -cE "snd_pcm_(open|close|hw_params|sw_params|prepare|start|writei|mmap_begin|mmap_commit|avail|avail_update|delay|avail_delay|state|status|hwsync|drop|drain|pause|reset|recover)$")" -eq 21
+              sha256sum /out/winealsa_trace.so
+            '
+          bash test/wine-audio-trace/stage.sh
+      - name: UP32 uninstrumented control then pass-through trace
+        timeout-minutes: 14
+        run: |
+          set -euo pipefail
+          timeout -k 10 450 node test/wine-audio-trace/boot.mjs 32 control
+          timeout -k 10 450 node test/wine-audio-trace/boot.mjs 32 trace
+      - name: UP64 uninstrumented control then pass-through trace
+        timeout-minutes: 14
+        run: |
+          set -euo pipefail
+          timeout -k 10 450 node test/wine-audio-trace/boot.mjs 64 control
+          timeout -k 10 450 node test/wine-audio-trace/boot.mjs 64 trace
+      - name: Compare paired PCM and terminal ordering evidence
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          node test/wine-audio-trace/compare.mjs
+          (cd "$RUNNER_TEMP/wine-linux" && sha256sum -c "$GITHUB_WORKSPACE/results/input.sha256")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: winealsa-trace-${{ github.sha }}
+          path: results
+          retention-days: 7
