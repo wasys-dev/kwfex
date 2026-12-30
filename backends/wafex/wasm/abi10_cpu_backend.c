@@ -246,7 +246,10 @@ struct cir_dtlb_entry {
     uint8_t valid;
     uint8_t can_write;
 };
-static struct cir_dtlb_entry cir_dtlb[32];
+#define CIR_DTLB_CAP 64u
+#define CIR_DTLB_MASK (CIR_DTLB_CAP - 1u)
+static struct cir_dtlb_entry cir_dtlb[CIR_DTLB_CAP];
+static uint32_t registered_cpu_count;
 static inline void cir_dtlb_clear(void) {
     __builtin_memset(cir_dtlb, 0, sizeof(cir_dtlb));
 }
@@ -275,8 +278,10 @@ static struct abi10_cpu_state *state_for(struct kw_cpu *cpu, int create) {
     for (unsigned i = 0; i < ABI10_CPU_LIMIT; ++i) {
         if (cpu_states[i].cpu) continue;
         cpu_states[i].cpu = cpu;
+        ++registered_cpu_count;
         if (kwfex_abi10_register_cpu(cpu, cpu->phys_base) < 0) {
             cpu_states[i].cpu = 0;
+            --registered_cpu_count;
             return 0;
         }
         struct kwfex_mm_tracker *tracker = kwfex_abi10_tracker(cpu);
@@ -776,7 +781,7 @@ static int cir_read_user(void *opaque, uint64_t va, uint8_t width, uint64_t *out
             struct kw_cpu *cpu = call->cpu;
             const struct kwfex_mm_tracker *t = call->tracker;
             const uint64_t va_page = va & ~ABI10_PAGE_MASK;
-            struct cir_dtlb_entry *e = &cir_dtlb[(va_page >> 12) & 31u];
+            struct cir_dtlb_entry *e = &cir_dtlb[(va_page >> 12) & CIR_DTLB_MASK];
             if (__builtin_expect(
                     e->valid && e->va_page == va_page && e->pgd == cpu->pgd &&
                     e->code_gen == t->code_gen && e->phys_base == cpu->phys_base, 1)) {
@@ -822,7 +827,7 @@ static int cir_check_writable_range(struct abi10_call *call, uint64_t va, uint8_
     const uint64_t off0 = va & ABI10_PAGE_MASK;
     if (off0 + (uint64_t)width <= ABI10_PAGE_SIZE) {
         const uint64_t va_page = va & ~ABI10_PAGE_MASK;
-        struct cir_dtlb_entry *e = &cir_dtlb[(va_page >> 12) & 31u];
+        struct cir_dtlb_entry *e = &cir_dtlb[(va_page >> 12) & CIR_DTLB_MASK];
         if (__builtin_expect(
                 e->valid && e->can_write && e->va_page == va_page &&
                 e->pgd == cpu->pgd && e->code_gen == t->code_gen &&
@@ -888,7 +893,7 @@ static int cir_write_user(void *opaque, uint64_t va, uint8_t width, uint64_t val
     const uint64_t off0 = va & ABI10_PAGE_MASK;
     if (off0 + (uint64_t)width <= ABI10_PAGE_SIZE) {
         const uint64_t va_page = va & ~ABI10_PAGE_MASK;
-        struct cir_dtlb_entry *e = &cir_dtlb[(va_page >> 12) & 31u];
+        struct cir_dtlb_entry *e = &cir_dtlb[(va_page >> 12) & CIR_DTLB_MASK];
         if (__builtin_expect(
                 e->valid && e->can_write && e->va_page == va_page &&
                 e->pgd == cpu->pgd && e->code_gen == t->code_gen &&
@@ -1535,15 +1540,18 @@ static int abi10_cir_strict_rebind_allowed(void *ctx) {
     (void)ctx;
     if (!cir_rebind_requested || !active_call || !active_call->cpu ||
         active_call->force_one_instruction) return 0;
-    unsigned count = 0u;
+    if (__builtin_expect(registered_cpu_count == 1u && cir_rebind_cpu != 0, 1)) {
+        return active_call->cpu == cir_rebind_cpu;
+    }
+    if (registered_cpu_count != 1u) return 0;
     struct kw_cpu *sole_cpu = 0;
     for (unsigned i = 0u; i < ABI10_CPU_LIMIT; ++i) {
         if (cpu_states[i].cpu) {
-            ++count;
             sole_cpu = cpu_states[i].cpu;
+            break;
         }
     }
-    if (count != 1u) return 0;
+    if (!sole_cpu) return 0;
     if (!cir_rebind_cpu) cir_rebind_cpu = sole_cpu;
     return sole_cpu == cir_rebind_cpu && active_call->cpu == sole_cpu;
 }
