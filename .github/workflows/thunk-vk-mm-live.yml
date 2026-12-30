@@ -164,6 +164,11 @@ jobs:
           test -x "$host_ld"
           mkdir -p "$host_bin"
           ln -sfn "$host_ld" "$host_bin/ld"
+          export PATH="$host_bin:$PATH"
+          export HOSTLD="$host_ld"
+          printf 'KWFEX_HOST_LD=%s\nKWFEX_HOST_BIN=%s\n' "$host_ld" "$host_bin"
+          ls -l "$host_bin/ld"
+          gcc -print-prog-name=ld
           bash tooling/upstream/link.sh up
           grep -Fx 'abi=10' "$OUT/up/build.txt"
           grep -Fx 'profile=up' "$OUT/up/build.txt"
