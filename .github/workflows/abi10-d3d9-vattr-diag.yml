@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: MIT
+# Isolated DIAGNOSTIC-ONLY workflow for Z2 ABI 10 DXVK 1.10.3 D3D9 location 16 /
+# maxVertexAttributes=16 investigation on #91 bundle 18263729044 (run 52806943942).
+# ZERO edits to C3/#91, wasys#47, wasys#42, Desktop paths, or pithings/unkernel.
+name: ABI 10 D3D9 vertex-attr diag (Z2, diagnostic-only)
+
+on:
+  pull_request:
+    paths:
+      - 'test/abi10-d3d9-vattr-diag/**'
+      - '.github/workflows/abi10-d3d9-vattr-diag.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  d3d9-vattr-diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      UNKERNEL_PIN: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+      Z2_WASYS_PIN: 5a7c21213a81c88c4e3b17be309466998909e0a5
+      DIAG_BUNDLE_RUN_ID: '52806943942'
+      DIAG_BUNDLE_ARTIFACT_ID: '18263729044'
+      DIAG_BUNDLE_ARTIFACT_NAME: abi10-vk-bundle-f5ee91729e99cc75e61eda31f9aba119d4c09d35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned unkernel@242405bb read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - name: Check out Z2 ABI 10 oracle contract (wasys@5a7c2121) read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/wasys
+          ref: 5a7c21213a81c88c4e3b17be309466998909e0a5
+          path: vendor/z2-wasys
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.14.0
+
+      - name: Run unit tests for coherent dense VS-input remapper
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          for f in test/abi10-d3d9-vattr-diag/*.mjs; do node --check "$f"; done
+          node --test test/abi10-d3d9-vattr-diag/test-remap-vertex-locations.mjs
+          echo "Z2_VATTR_REMAP_UNIT_TESTS=PASS"
+
+      - name: Locate preinstalled Google Chrome (~2s)
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version | tee out-chrome-version.txt
+          ln -s "$chrome" "$RUNNER_TEMP/chromium"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Install pinned upstream browser-side JS deps
+        timeout-minutes: 15
+        working-directory: vendor/unkernel
+        run: pnpm install --frozen-lockfile
+
+      - name: Install SHA-512-verified playwright-core-1.58.2.tgz
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/playwright-core-1.58.2.tgz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 45 \
+            https://registry.npmjs.org/playwright-core/-/playwright-core-1.58.2.tgz -o "$archive"
+          test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = \
+            'yZkEtftgwS8CsfYo7nm0KE8jsvm6i/PTgVtB8DL726wNf6H2IMsDuxCpJj59KDaxCtSnrWan2AeDqM7JBaultg=='
+          mkdir -p vendor/unkernel/node_modules/playwright-core
+          tar -xzf "$archive" --strip-components=1 -C vendor/unkernel/node_modules/playwright-core
+
+      - name: Download #91 diagnostic bundle 18263729044 (DIAGNOSTIC-ONLY)
+        timeout-minutes: 10
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 52806943942
+          github-token: ${{ github.token }}
+          name: abi10-vk-bundle-f5ee91729e99cc75e61eda31f9aba119d4c09d35
+          path: out/diag-bundle
+
+      - name: Verify #91 diagnostic bundle manifest SHA-256 and stage assets
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          WANT_MAN_SHA="$(awk '{print $1}' out/diag-bundle/manifest.sha256)"
+          GOT_MAN_SHA="$(sha256sum out/diag-bundle/abi10-bundle-manifest.json | awk '{print $1}')"
+          test "$WANT_MAN_SHA" = "$GOT_MAN_SHA"
+          echo "DIAG_MANIFEST_SHA256_OK=$GOT_MAN_SHA"
+          node --input-type=module -e '
+            import { createHash } from "node:crypto";
+            import { createReadStream, readFileSync, statSync } from "node:fs";
+            import { resolve } from "node:path";
+            import { validateAbi10ManifestObject } from "./vendor/z2-wasys/integration/abi10-dxvk-browser/abi10-dxvk-manifest.mjs";
+            const bundle = resolve("./out/diag-bundle");
+            const m = JSON.parse(readFileSync(resolve(bundle, "abi10-bundle-manifest.json"), "utf8"));
+            const v = validateAbi10ManifestObject(m);
+            if (!v.ok) throw new Error("manifest invalid: " + v.errors.join(", "));
+            for (const [k, entry] of Object.entries(m.assets)) {
+              const p = resolve(bundle, entry.path);
+              const h = createHash("sha256");
+              for await (const chunk of createReadStream(p)) h.update(chunk);
+              const got = h.digest("hex");
+              if (got !== entry.sha256.toLowerCase()) throw new Error(`asset ${k} sha256 mismatch: ${got} != ${entry.sha256}`);
+              console.log(`VERIFIED asset=${k} bytes=${statSync(p).size} sha256=${got}`);
+            }
+            console.log("DIAG_BUNDLE_VERIFIED abi=" + m.abi + " arch=" + m.guestArch + " dxvk=" + m.dxvkVersion);
+          '
+          build=vendor/unkernel/vendor/build
+          bundle=out/diag-bundle/components
+          mkdir -p "$build/distro" "$build/vk/x86_64" "$build/wine/pe/x86_64" "$build/wine"
+          cp --sparse=always "$bundle/debian.erofs" "$build/distro/debian.erofs"
+          cp --sparse=always "$bundle/wine-data.img" "$build/wine/wine-data.img"
+          cp --sparse=always "$bundle/wine-opt.ext4" "$build/wine/wine-opt.ext4"
+          cp "$bundle/kwvk-naga.wasm" "$build/vk/kwvk-naga.wasm"
+          cp "$bundle/libvulkan_kw.so" "$build/vk/x86_64/libvulkan_kw.so"
+          cp "$bundle/kw_icd.json" "$build/vk/x86_64/kw_icd.json"
+          cp "$bundle/libvulkan_kw-arm64.so" "$build/vk/libvulkan_kw.so"
+          cp "$bundle/kw_icd-arm64.json" "$build/vk/kw_icd.json"
+          cp "$bundle/kwd3d-x86_64.exe" "$build/wine/pe/x86_64/kwd3d.exe"
+
+      - name: Build pinned 242405bb cube9.exe and cube11.exe PE assets (zero bundle rebuild)
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends g++-mingw-w64-x86-64-posix
+          pe_out=vendor/unkernel/vendor/build/wine/pe/x86_64
+          apps=vendor/unkernel/test/wine/apps
+          CXX=x86_64-w64-mingw32-g++-posix
+          command -v "$CXX" >/dev/null || CXX=x86_64-w64-mingw32-g++
+          "$CXX" -std=c++20 -O2 -s -static \
+            -D_WIN32_WINNT=0x0a00 -DWINVER=0x0a00 \
+            -I"$apps/shaders/bytecode" \
+            -o "$pe_out/cube9.exe" "$apps/d3d/cube9.cpp" -ld3d9 -lgdi32 -luser32
+          "$CXX" -std=c++20 -O2 -s -static \
+            -D_WIN32_WINNT=0x0a00 -DWINVER=0x0a00 \
+            -I"$apps/shaders/bytecode" \
+            -o "$pe_out/cube11.exe" "$apps/d3d/cube11.cpp" -ld3d11 -ldxgi -lgdi32 -luser32
+          file "$pe_out/cube9.exe" "$pe_out/cube11.exe"
+          sha256sum "$pe_out/cube9.exe" "$pe_out/cube11.exe" | tee out/cube-pe-sha256.txt
+
+      - name: Phase 1 — Capture baseline D3D9 vertex-attribute telemetry (isolated overlay)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/overlay-telem"
+          mkdir -p "$RUNNER_TEMP/overlay-telem"
+          node --experimental-strip-types test/abi10-d3d9-vattr-diag/patch-vk-host.mjs \
+            vendor/unkernel "$RUNNER_TEMP/overlay-telem" telemetry
+          ln -sfn "$PWD/vendor/unkernel/vendor" "$RUNNER_TEMP/overlay-telem/vendor"
+          node --experimental-strip-types test/abi10-d3d9-vattr-diag/run-vattr-diag.mjs \
+            --mode telemetry --runs 1 \
+            --bundle out/diag-bundle \
+            --upstream vendor/unkernel \
+            --overlay "$RUNNER_TEMP/overlay-telem" \
+            --z2-contract vendor/z2-wasys/integration/abi10-dxvk-browser \
+            --out out/vattr-evidence/telemetry
+          cat out/vattr-evidence/telemetry/telemetry-summary.json
+          CAN_REMAP="$(node -e 'const s=JSON.parse(require("fs").readFileSync("out/vattr-evidence/telemetry/telemetry-summary.json","utf8")); console.log(s.canRemapCoherently ? "true" : "false");')"
+          echo "CAN_REMAP=$CAN_REMAP" >> "$GITHUB_ENV"
+          echo "Z2_GATE_CAN_REMAP=$CAN_REMAP"
+
+      - name: Phase 2 — Verify coherent dense VS-input remap (2x D3D9+D3D11)
+        if: env.CAN_REMAP == 'true'
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/overlay-remap"
+          mkdir -p "$RUNNER_TEMP/overlay-remap"
+          node --experimental-strip-types test/abi10-d3d9-vattr-diag/patch-vk-host.mjs \
+            vendor/unkernel "$RUNNER_TEMP/overlay-remap" remap
+          ln -sfn "$PWD/vendor/unkernel/vendor" "$RUNNER_TEMP/overlay-remap/vendor"
+          node --experimental-strip-types test/abi10-d3d9-vattr-diag/run-vattr-diag.mjs \
+            --mode remap --runs 2 \
+            --bundle out/diag-bundle \
+            --upstream vendor/unkernel \
+            --overlay "$RUNNER_TEMP/overlay-remap" \
+            --z2-contract vendor/z2-wasys/integration/abi10-dxvk-browser \
+            --out out/vattr-evidence/remap
+          cat out/vattr-evidence/remap/remap-summary.json
+
+      - name: Phase 3 — Verify 2x clean guest machine halts (exact exit tuples)
+        if: env.CAN_REMAP == 'true'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types test/abi10-d3d9-vattr-diag/verify-machine-close.mjs \
+            --kernel out/diag-bundle/components/unkernel.wasm \
+            --distro out/diag-bundle/components/debian.erofs \
+            --data out/diag-bundle/components/wine-data.img \
+            --wine-opt out/diag-bundle/components/wine-opt.ext4 \
+            --upstream vendor/unkernel \
+            --out out/vattr-evidence/machine-close/close-report.json
+
+      - name: Upload diagnostic-only vertex-attribute evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          find out/vattr-evidence -type d -name chromium-profile -prune -exec rm -rf {} + 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: abi10-d3d9-vattr-diag-evidence-${{ github.sha }}
+          path: out/vattr-evidence
+          retention-days: 14
+          if-no-files-found: warn
