@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 width=$1
+target=$2
 mkdir -p packages/tools results
+echo "$target" >packages/case
 curl -fLsS --retry 3 https://files.pythonhosted.org/packages/c9/bc/b7db44f5f39f9d0494071bddae6880eb645970366d0a200022a1a93d57f5/pip-25.0.1-py3-none-any.whl -o pip.zip
 curl -fLsS --retry 3 https://files.pythonhosted.org/packages/8a/0b/9fcc47d19c48b59121088dd6da2488a49d5f72dacf8262e2790a1d2c7d15/pygments-2.19.1-py3-none-any.whl -o packages/pygments-2.19.1-py3-none-any.whl
 curl -fLsS --retry 3 https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz -o packages/lodash.tgz
@@ -16,8 +18,8 @@ python3 test/zstream-apps/reference.py
 node test/zstream-apps/stage.mjs
 readelf -d results/node.elf | grep NEEDED
 for pass in 1 2; do
-  modes=(direct idle batch)
-  if [[ $pass == 2 ]]; then modes=(batch idle direct); fi
+  modes=(direct idle copy borrow)
+  if [[ $pass == 2 ]]; then modes=(borrow copy idle direct); fi
   for mode in "${modes[@]}"; do
     cpu=thunk
     if [[ $mode == direct ]]; then cpu=stock; fi
@@ -29,5 +31,5 @@ for pass in 1 2; do
     grep -E '^(APP_|npm tar|PY_ZLIB_EXIT|Z3_POWERDOWN)' "$log"
   done
 done
-node test/zstream-apps/report.mjs "$width" | tee results/comparison.md
+node test/zstream-apps/report.mjs "$width" "$target" | tee results/comparison.md
 cat results/comparison.md >>"$GITHUB_STEP_SUMMARY"

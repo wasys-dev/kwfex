@@ -1,0 +1,34 @@
+# Offline package workloads on the UP stream pilot
+
+This opt-in experiment uses an x86-64 Alpine Linux guest for both Wasm
+memory widths. The Actions matrix runs three independent cases:
+
+* pip 25.0.1 installs Pygments 2.19.1 from a wheel without dependency
+  resolution or bytecode generation. Check every file under pygments/,
+  excluding generated installer metadata and entry points.
+* Node resolves the tar dependency from the installed npm CLI and calls
+  tar.x on the published lodash 4.17.21 tarball. Report just tar.x as well
+  as total time from process creation to exit.
+* npm install uses the same local archive offline with scripts, audit and
+  package lock generation disabled. Compare all installed lodash files.
+
+Verify registry hashes before staging. The reference file lists and SHA-256
+digests are computed outside the guest from the same archives. All extraction
+and package installation measurements run inside Linux; downloads, kernel
+startup and post-run file hashing are excluded. Diagnostics on process exit
+are included. Each case boots a clean guest for every mode, then repeats
+in reverse order on the same runner. Compare modes **within** one job.
+Do not compare absolute timings across runners or interpret these two pairs
+as a statistical regression gate.
+
+The stock CPU and idle extension run without interception. Copy and borrow
+run the same extension and preload. Only borrow requests page-local reads.
+Mixed or large ranges still use staging and all output is preflighted and
+copied. Counters distinguish stream opens from actual borrowed input bytes.
+A separate, untimed probe checks auto-detect, a damaged gzip trailer and
+recovery with the same inflater. Application hits must be independent of
+that probe. No guest or SDK configuration is enabled by default.
+
+Scope: the pinned clients, one vCPU, no custom dictionary or stream cloning.
+No guarantee for arbitrary LD_PRELOAD users, allocator accounting, fork with
+active streams, abrupt exit, or SMP. Do not enable globally based on this run.
