@@ -4,10 +4,12 @@ const c = @import("state.zig");
 
 extern fn kwfex_service(ctx: *const c.St, request: *const [32]u8, reply: *[20]u8) u32;
 
-// The sole pointer exposed to C is our synchronous stack context, never a guest
-// address or a durable translation. A miss must not leak a pending CPU fault
-// into the next instruction. The wrapper can retry with ordinary guest loads.
-export fn kwfex_read_span(s: *const c.St, va: u64, len: u32, dest: [*]u8) c_int {
+// C consumes one translated page synchronously. Never return a host
+// pointer through the CPU register protocol. SMP needs a separate lifetime
+// guarantee before sharing this path.
+export fn kwfex_resolve_readonly(s: *const c.St, va: u64, len: u32, out: *?[*]const u8) c_int {
+    out.* = null;
+    if (c.smp or s.r.is_compat != 0) return 1;
     if (len == 0 or len > 4096 - (va & 4095) or va >= (1 << 47)) return 1;
     _ = c.checkAccessRange(s.*, va, len) catch return 1;
     const old_addr = s.m.priv.fault_addr;
@@ -17,8 +19,8 @@ export fn kwfex_read_span(s: *const c.St, va: u64, len: u32, dest: [*]u8) c_int 
         s.m.priv.fault_access = old_access;
         return 1;
     };
-    const bytes: [*]allowzero const u8 = @ptrCast(ptr);
-    @memcpy(dest[0..len], bytes[0..len]);
+    if (@intFromPtr(ptr) == 0) return 1;
+    out.* = @ptrFromInt(@intFromPtr(ptr));
     return 0;
 }
 
