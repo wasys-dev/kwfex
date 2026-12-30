@@ -15,5 +15,6 @@ Covers:
 5. Custom counting `zalloc`/`zfree` allocator (`allocs == frees && live_bytes == 0`).
 6. Freestanding `wasm32-unknown-unknown` & `wasm64-unknown-unknown` object compilation check under Clang `22.1.8` (`_Static_assert(sizeof(z_crc_t) == 4)`).
 7. **Host control only (NOT guest acceptance)**: `test_stream_lifecycle_controls.c` covers preset dictionaries (zlib & raw `-15`), `deflateCopy`/`inflateCopy` (divergent suffixes & abort isolation), `inflateReset`/`inflateReset2`/`deflateReset`/`deflateParams` (`1/DEFAULT -> 9/HUFFMAN_ONLY -> 0/RLE`), `deflatePrime`/`inflatePrime`, `deflateSetHeader`/`inflateGetHeader` (`hcrc`/`extra`/`name`/`comment`), and unclean-exit teardown (`allocs == frees && live_bytes == 0`).
+8. **Host control only (NOT guest acceptance)**: `test_corrupt_member_visibility.c` exercises multi-member gzip (`15+16` & `15+32`), multi-member raw-DEFLATE ZIP-archive simulation (`wbits=-15`, incl. deterministic stored-block LEN/NLEN mismatch, bad external CRC32, truncation, trailing garbage), and deflate/inflate fallback error parity (`inflateReset`, `deflateReset`, `Z_HUFFMAN_ONLY`, `Z_FIXED`, stored level 0, omitted dict `Z_NEED_DICT`).
 
 Verification runs strictly on GitHub Actions (`.github/workflows/thunk-stream-fixtures.yml`).
