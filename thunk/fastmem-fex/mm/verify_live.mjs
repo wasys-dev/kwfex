@@ -62,6 +62,7 @@ const arms = [
 const expectedCases = [
   'copy-normal',
   'copy-wide-total-bytes',
+  'copy-cross-output',
   'copy-cross-high-alias',
   'descriptor-nested',
   'descriptor-cross-high-alias',

@@ -36,6 +36,18 @@ def main() -> None:
         "pub fn writeHost(self: *Cpu, va: u64, len: u64) core.Error!u64 {",
     )
 
+    # The normal install step also links kwemu's native test harness. Its
+    # unresolved transport symbols are intentionally supplied by the C object
+    # appended after this build, so do not install those unrelated harnesses.
+    # This affects only the disposable RUNNER_TEMP build graph; the pinned
+    # checkout and its upstream build files remain untouched.
+    build_path = root / "build.zig"
+    replace_once(
+        build_path,
+        '    for (addHarnesses(b, hl, "kwemu-harness", harness_a64)) |h| b.installArtifact(h);',
+        '    _ = addHarnesses(b, hl, "kwemu-harness", harness_a64);',
+    )
+
     ctrl_path = root / "src/x64/ctrl.zig"
     anchor = "pub fn execCpuid(s: c.St) c.Exit {\n"
     hook = """pub fn execCpuid(s: c.St) c.Exit {

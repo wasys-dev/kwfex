@@ -534,6 +534,8 @@ int main(void)
 	};
 	uint8_t descriptor_copy[48];
 	uint8_t *output;
+	uint8_t *cross_output_map;
+	uint8_t *cross_output;
 	uint8_t *fault_map;
 	uint8_t *mremap_old;
 	uint8_t *mremap_new;
@@ -552,6 +554,11 @@ int main(void)
 	output = mmap(NULL, CASE_OUTPUT_CAP, PROT_READ | PROT_WRITE,
 		      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	require(output != MAP_FAILED, "output-map");
+	cross_output_map = mmap(NULL, 2u * PAGE_BYTES,
+				PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	require(cross_output_map != MAP_FAILED, "cross-output-map");
+	cross_output = cross_output_map + PAGE_BYTES - 16u;
 
 	setup_copy_args(&copy_args, normal_regions, 2u);
 	(void)run_case("copy-normal", KWFEX_FT_OP_VK_CMD_COPY_BUFFER,
@@ -573,6 +580,9 @@ int main(void)
 			&copy_args, output, CASE_OUTPUT_CAP, 0, 1);
 	require(get64(output + 24u) == wide_region.size,
 		"wide-total-bytes-preserved");
+	setup_copy_args(&copy_args, normal_regions, 2u);
+	(void)run_case("copy-cross-output", KWFEX_FT_OP_VK_CMD_COPY_BUFFER,
+			&copy_args, cross_output, 256u, 0, 1);
 	setup_copy_args(&copy_args, normal_regions, 2u);
 	memcpy(mapping.low + PAGE_BYTES - 12u, normal_regions,
 	       sizeof(normal_regions));
@@ -728,6 +738,8 @@ int main(void)
 	require(munmap(protected_output, PAGE_BYTES) == 0,
 		"readonly-output-unmap");
 	require(munmap(output, CASE_OUTPUT_CAP) == 0, "output-unmap");
+	require(munmap(cross_output_map, 2u * PAGE_BYTES) == 0,
+		"cross-output-unmap");
 	require(munmap(mapping.low, mapping.size) == 0, "low-alias-unmap");
 	require(munmap(mapping.high, mapping.size) == 0, "high-alias-unmap");
 	require(munmap(mremap_new, PAGE_BYTES) == 0, "mremap-new-unmap");
