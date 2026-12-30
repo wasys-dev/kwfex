@@ -19,7 +19,7 @@ env:
   OUT: ${{ github.workspace }}/out
 jobs:
   cpu:
-    if: github.head_ref != 'codex/kwemu-zstream'
+    if: startsWith(github.head_ref, 'codex/kwemu-zstream') == false
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -50,7 +50,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
   x86-regression:
-    if: github.base_ref != 'codex/upstream-kwemu' && github.head_ref != 'codex/kwemu-zstream' && github.head_ref != 'codex/kwemu-braided-crc'
+    if: github.base_ref != 'codex/upstream-kwemu' && startsWith(github.head_ref, 'codex/kwemu-zstream') == false && github.head_ref != 'codex/kwemu-braided-crc'
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -80,7 +80,7 @@ jobs:
     needs: cpu
     if: >-
       always() && !cancelled() &&
-      (needs.cpu.result == 'success' || github.head_ref == 'codex/kwemu-zstream')
+      (needs.cpu.result == 'success' || startsWith(github.head_ref, 'codex/kwemu-zstream'))
     permissions:
       actions: read
       contents: read
@@ -100,14 +100,14 @@ jobs:
           path: vendor/unkernel
           persist-credentials: false
       - uses: actions/download-artifact@v4
-        if: github.head_ref == 'codex/kwemu-zstream'
+        if: startsWith(github.head_ref, 'codex/kwemu-zstream')
         with:
           github-token: ${{ github.token }}
           run-id: '52732242022'
           name: upstream-linux-0efc023c4a9b134c867de5497567b3302ea61450
           path: copy
       - name: Reuse the pinned stock UP control
-        if: github.head_ref == 'codex/kwemu-zstream'
+        if: startsWith(github.head_ref, 'codex/kwemu-zstream')
         run: |
           mkdir -p out/up
           cp copy/up/kernel{32,64}.wasm out/up/
@@ -116,7 +116,7 @@ jobs:
           bb1a247ea585e811466875edc196c85caa50f32b0524929111aec37f90686505  out/up/kernel64.wasm
           EOF
       - uses: actions/download-artifact@v4
-        if: github.head_ref != 'codex/kwemu-zstream'
+        if: startsWith(github.head_ref, 'codex/kwemu-zstream') == false
         with:
           name: cpu-abi9-${{ github.sha }}
           path: out
@@ -162,10 +162,10 @@ jobs:
       - name: Build optional service and CPU with the kernel toolchain
         run: upstream/transport/build.sh
       - name: Link borrow CPU and check exact faults against the stock control
-        if: github.head_ref == 'codex/kwemu-zstream'
+        if: startsWith(github.head_ref, 'codex/kwemu-zstream')
         run: upstream/transport/run.sh
       - name: Link and boot external UP and SMP archives
-        if: github.head_ref != 'codex/kwemu-zstream'
+        if: startsWith(github.head_ref, 'codex/kwemu-zstream') == false
         run: |
           upstream/link.sh up
           upstream/boot.sh up

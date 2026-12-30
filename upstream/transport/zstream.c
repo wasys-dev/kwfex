@@ -6,7 +6,7 @@
 #include "zlib.h"
 
 enum { LIMIT = 65536, SLOTS = 4, ARENA = 320 * 1024 };
-enum { OPEN_D = 1, OPEN_I, RUN_D, RUN_I, END_D, END_I };
+enum { OPEN_D = 1, OPEN_I, RUN_D, RUN_I, END_D, END_I, RESET_I=8 };
 struct stream {
     uint64_t owner, token;
     unsigned kind, top;
@@ -44,7 +44,7 @@ void kwfex_zstep(void *ctx, uint64_t owner, uint64_t token, uint32_t cmd,
     const int def = op & 1;
     const unsigned ni = (uint32_t)lengths, no = (uint32_t)(lengths >> 32);
     reply[0] = (uint32_t)Z_STREAM_ERROR;
-    if (!token || op < OPEN_D || op > END_I) return;
+    if (!token || op < OPEN_D || (op > END_I && op != RESET_I)) return;
     struct stream *s = NULL, *empty = NULL;
     for (unsigned i=0; i<SLOTS; ++i) {
         if (!slots[i].token) empty = &slots[i];
@@ -54,7 +54,10 @@ void kwfex_zstep(void *ctx, uint64_t owner, uint64_t token, uint32_t cmd,
     if (op <= OPEN_I) {
         int bits = (int8_t)(cmd >> 8);
         int level = (int8_t)(cmd >> 16);
-        if (s || (bits != 15 && bits != -15 && bits != 31)) return;
+        // Preserve the full windowBits value. In auto mode Node passes
+        // 32 (derive the window from the header), not 47 (fixed maximum).
+        const int automatic = !def && (bits == 32 || bits == 47);
+        if (s || (bits != 15 && bits != -15 && bits != 31 && !automatic)) return;
         if (!empty) { reply[0] = (uint32_t)Z_MEM_ERROR; return; }
         s = empty;
         s->top = 0;
@@ -65,20 +68,29 @@ void kwfex_zstep(void *ctx, uint64_t owner, uint64_t token, uint32_t cmd,
         if (rc == Z_OK) { s->owner=owner; s->token=token; }
     } else {
         if (!s || s->kind != (unsigned)def) return;
-        if (op >= END_D) {
+        if (op == RESET_I) {
+            // Preserve the allocated window and wrapper mode across gzip members.
+            rc = inflateReset(&s->z);
+        } else if (op >= END_D) {
             rc = def ? deflateEnd(&s->z) : inflateEnd(&s->z);
             s->owner = s->token = 0;
         } else {
             int flush = (cmd >> 8) & 255;
             if (ni > LIMIT || no > LIMIT || !no || (ni && !in) || !out ||
                 in >= (1ull<<47) || out >= (1ull<<47) || flush > Z_FINISH) return;
+            // A single page grant can be consumed synchronously. Keep the
+            // separate output buffer even for overlapping virtual aliases.
+            // No input is borrowed by deflate, nor across page boundaries.
+            const uint8_t *input = source;
+            const int borrow = !def && (cmd & (1u << 16)) && ni == span(in, ni);
             for (unsigned off=0, n; off<ni; off+=n) {
                 const uint8_t *p = NULL;
                 n = span(in+off, ni-off);
                 if (kwfex_resolve_readonly(ctx, in+off, n, &p) || !p) {
                     reply[0]=(uint32_t)-100; reply[1]=off; return;
                 }
-                __builtin_memcpy(source+off,p,n);
+                if (borrow) input = p;
+                else __builtin_memcpy(source+off,p,n);
             }
             uint8_t *pages[17];
             unsigned np=0;
@@ -90,7 +102,7 @@ void kwfex_zstep(void *ctx, uint64_t owner, uint64_t token, uint32_t cmd,
                 ++np;
             }
             z_stream *z = &s->z;
-            z->next_in=source; z->avail_in=ni;
+            z->next_in=(Bytef *)input; z->avail_in=ni;
             z->next_out=dest; z->avail_out=no;
             rc = def ? deflate(z, flush) : inflate(z, flush);
             unsigned produced = no - z->avail_out;
@@ -101,8 +113,11 @@ void kwfex_zstep(void *ctx, uint64_t owner, uint64_t token, uint32_t cmd,
                 __builtin_memcpy(pages[i],dest+off,n);
             }
             reply[1] = consumed | ((uint64_t)produced << 32);
+            // The high bit in the upper word is outside the zlib data_type
+            // range. Only report it to a caller that opted into borrowing.
+            if (borrow && ni) reply[0] = (uint64_t)1 << 63;
         }
     }
-    reply[0] = (uint32_t)rc | ((uint64_t)(uint32_t)s->z.data_type << 32);
+    reply[0] = (reply[0] & ((uint64_t)1 << 63)) | (uint32_t)rc | ((uint64_t)(uint32_t)s->z.data_type << 32);
     reply[2] = (uint32_t)s->z.adler;
 }
