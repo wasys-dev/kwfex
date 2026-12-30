@@ -262,6 +262,7 @@ static int mock_cpu_resolve_readonly(void *context, uint64_t guest_addr,
 				if (!page->present || !page->readable || !page->pte_u)
 					failed = 1;
 			}
+		}
 	}
 	if (failed) {
 		/* Resolver failures must not leak an emulated read fault to the CPU. */
