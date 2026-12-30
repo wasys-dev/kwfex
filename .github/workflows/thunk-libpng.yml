@@ -42,14 +42,14 @@ jobs:
       - name: Build and run libpng thunk fixture parity, negative controls, MT stress, and host-control benchmark
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/libpng_out"
+          mkdir -p "$RUNNER_TEMP/libpng_out/fixtures"
           "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
             -DKWFEX_LIBPNG_ENABLE_TEST_HOOKS \
             -DKWFEX_LIBPNG_HOST_SERVICE \
             thunk/libpng/kwfex_libpng_thunk.c thunk/libpng/test_libpng_thunk.c \
             -lpng -lz -lm \
             -o "$RUNNER_TEMP/test_libpng_thunk"
-          "$RUNNER_TEMP/test_libpng_thunk" "$RUNNER_TEMP/libpng_out/libpng-fixture-manifest.json"
+          "$RUNNER_TEMP/test_libpng_thunk" "$RUNNER_TEMP/libpng_out/libpng-fixture-manifest.json" "$RUNNER_TEMP/libpng_out/fixtures"
           head -n 30 "$RUNNER_TEMP/libpng_out/libpng-fixture-manifest.json"
       - name: Build production libkwfex_libpng_thunk.so (zero libpng/wafex/fex DT_NEEDED) and test real LD_PRELOAD
         run: |
@@ -71,6 +71,13 @@ jobs:
             -o "$RUNNER_TEMP/test_libpng_preload"
           KWFEX_LIBPNG_THUNK_ENABLE=0 LD_PRELOAD="$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" "$RUNNER_TEMP/test_libpng_preload"
           KWFEX_LIBPNG_THUNK_ENABLE=1 LD_PRELOAD="$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" "$RUNNER_TEMP/test_libpng_preload"
+          KWFEX_LIBPNG_THUNK_ENABLE=1 KWFEX_LIBPNG_MIN_PIXELS=16384 LD_PRELOAD="$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" "$RUNNER_TEMP/test_libpng_preload"
+
+          "${{ matrix.cc }}" -std=c11 -Wall -Wextra -Werror -O2 -rdynamic \
+            -DKWFEX_TEST_MOCK_TRANSPORT \
+            thunk/libpng/test_libpng_preload.c -lpng -lz -ldl \
+            -o "$RUNNER_TEMP/test_libpng_min_pixels_preload"
+          KWFEX_LIBPNG_THUNK_ENABLE=1 KWFEX_LIBPNG_MIN_PIXELS=16384 LD_PRELOAD="$RUNNER_TEMP/libpng_out/libkwfex_libpng_thunk.so" "$RUNNER_TEMP/test_libpng_min_pixels_preload"
           (cd "$RUNNER_TEMP/libpng_out" && sha256sum libkwfex_libpng_thunk.so libpng-fixture-manifest.json > SHA256SUMS && cat SHA256SUMS)
           echo "THUNK_LIBPNG_OK cc=${{ matrix.cc }}"
       - uses: actions/upload-artifact@v4
@@ -237,3 +244,47 @@ jobs:
           path: results/
           retention-days: 14
           if-no-files-found: warn
+
+  wasm-libpng-decode:
+    needs: thunk-libpng
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          name: thunk-libpng-gcc-${{ github.sha }}
+          path: host_fx
+      - name: Install clang-22, llvm-22, and lld-22
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 llvm-22 lld-22 >/dev/null
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+      - name: Build zero-import wasm32 + wasm64 libpng 1.6.43 + zlib 1.3.1 services and run Node WebAssembly parity
+        run: |
+          set -euo pipefail
+          chmod +x thunk/libpng/build_wasm_libpng.sh
+          mkdir -p "$RUNNER_TEMP/wasm_out"
+          bash thunk/libpng/build_wasm_libpng.sh "$RUNNER_TEMP/wasm_out" "$RUNNER_TEMP/wasm_work"
+          node thunk/libpng/test_libpng_wasm_service.mjs \
+            "$RUNNER_TEMP/wasm_out/kwfex_libpng_service_wasm32.wasm" \
+            "$RUNNER_TEMP/wasm_out/kwfex_libpng_service_wasm64.wasm" \
+            host_fx/libpng-fixture-manifest.json \
+            host_fx/fixtures \
+            "$RUNNER_TEMP/wasm_out/wasm-libpng-report.json"
+          (cd "$RUNNER_TEMP/wasm_out" && sha256sum kwfex_libpng_service_wasm32.wasm kwfex_libpng_service_wasm64.wasm wasm-libpng-report.json > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thunk-libpng-wasm-service-${{ github.sha }}
+          path: ${{ runner.temp }}/wasm_out/
+          retention-days: 14
+          if-no-files-found: error

@@ -492,6 +492,7 @@ static void test_mt_stress(const mem_buf_t *png64) {
 
 int main(int argc, char **argv) {
   const char *manifest_path = (argc > 1) ? argv[1] : NULL;
+  const char *fixture_dir = (argc > 2) ? argv[2] : NULL;
   static const uint32_t kDims[] = {64u, 256u, 512u, 1024u};
   FILE *mf = manifest_path ? fopen(manifest_path, "wb") : NULL;
   if (manifest_path) CHECK(mf != NULL);
@@ -538,7 +539,17 @@ int main(int argc, char **argv) {
       }
 
       /* 1. Pixel-exact parity across RGBA8, BGRA8, RGBA8+premul, BGRA8+premul. */
-      char sha_hex[65];
+      char sha_hex[65], bgra_sha[65], premul_sha[65], conv_sha[65];
+      char fname[64];
+      snprintf(fname, sizeof(fname), "%s_%u.png", fixture_kind_name(kind), dim);
+      if (fixture_dir) {
+        char fpath[512];
+        snprintf(fpath, sizeof(fpath), "%s/%s", fixture_dir, fname);
+        FILE *fp = fopen(fpath, "wb");
+        CHECK(fp != NULL);
+        CHECK(fwrite(png.data, 1u, png.size, fp) == png.size);
+        CHECK(fclose(fp) == 0);
+      }
       for (int fmt_i = 0; fmt_i < 2; ++fmt_i) {
         const uint16_t dfmt = fmt_i ? KWFEX_LIBPNG_V1_FMT_BGRA8 : KWFEX_LIBPNG_V1_FMT_RGBA8;
         for (int premul = 0; premul <= 1; ++premul) {
@@ -552,9 +563,9 @@ int main(int argc, char **argv) {
                 KWFEX_LIBPNG_V1_STATUS_OK);
           CHECK(resp.out_width == dim && resp.out_height == dim && resp.bytes_written == (uint32_t)out_bytes);
           CHECK(memcmp(native_buf, thunk_buf, out_bytes) == 0);
-          if (fmt_i == 0 && premul == 0) {
-            sha256_hex(native_buf, out_bytes, sha_hex);
-          }
+          if (fmt_i == 0 && premul == 0) sha256_hex(native_buf, out_bytes, sha_hex);
+          if (fmt_i == 1 && premul == 0) sha256_hex(native_buf, out_bytes, bgra_sha);
+          if (fmt_i == 0 && premul == 1) sha256_hex(native_buf, out_bytes, premul_sha);
         }
       }
 
@@ -572,6 +583,7 @@ int main(int argc, char **argv) {
                 dim, dim, KWFEX_LIBPNG_V1_FLAG_PREMULTIPLY, &cresp) ==
             KWFEX_LIBPNG_V1_STATUS_OK);
       CHECK(memcmp(conv_ref, conv_thunk, out_bytes) == 0);
+      sha256_hex(conv_ref, out_bytes, conv_sha);
 
       /* 3. Host-control timing (5 samples, median ns; NOT a Linux guest perf claim). */
       uint64_t t_nat[5], t_thk[5], t_cnv[5];
@@ -603,12 +615,14 @@ int main(int argc, char **argv) {
 
       if (mf) {
         fprintf(mf,
-                "%s    {\"kind\": \"%s\", \"width\": %u, \"height\": %u, \"png_bytes\": %zu, "
-                "\"out_bytes\": %zu, \"rgba8_sha256\": \"%s\", "
+                "%s    {\"kind\": \"%s\", \"file\": \"%s\", \"width\": %u, \"height\": %u, \"png_bytes\": %zu, "
+                "\"out_bytes\": %zu, \"rgba8_sha256\": \"%s\", \"bgra8_sha256\": \"%s\", "
+                "\"premul_rgba8_sha256\": \"%s\", \"conv_bgra8_premul_sha256\": \"%s\", "
                 "\"host_native_decode_ns\": %llu, \"host_thunk_wire_decode_ns\": %llu, "
                 "\"host_thunk_wire_convert_ns\": %llu, \"extra_staging_copies\": 0}",
                 (fixture_count > 0) ? ",\n" : "",
-                fixture_kind_name(kind), dim, dim, png.size, out_bytes, sha_hex,
+                fixture_kind_name(kind), fname, dim, dim, png.size, out_bytes,
+                sha_hex, bgra_sha, premul_sha, conv_sha,
                 (unsigned long long)t_nat[2],
                 (unsigned long long)t_thk[2],
                 (unsigned long long)t_cnv[2]);
