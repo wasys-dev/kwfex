@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/tmp
+mount -t proc proc /proc || exit 1
+mount -t tmpfs tmpfs /tmp || exit 2
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in kw_mode=*) mode=${arg#kw_mode=} ;; esac
+done
+echo "APP_MODE=$mode"
+/usr/bin/python3 -B -u /opt/packages/bench.py "$mode"
+rc=$?
+echo "PY_ZLIB_EXIT=$rc"
+echo 'Z3_POWERDOWN=1'
+/sbin/poweroff -f

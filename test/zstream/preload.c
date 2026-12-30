@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Opt-in for the pinned, single-process CPython workload only. Guest zlib
+// Opt-in for the pinned, CPython and npm workloads only. Guest zlib
 // remains authoritative until an OPEN succeeds. Never replay a started stream.
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
@@ -22,11 +23,21 @@ void kw_zstream_counts(uint64_t *p) {
 
 static pthread_once_t once=PTHREAD_ONCE_INIT;
 static void *lib;
-static int enabled, batch_faults;
+static int enabled, batch_faults, unpack;
+
+__attribute__((destructor)) static void report(void) {
+    if (!getenv("KW_ZSTREAM_REPORT")) return;
+    uint64_t c[NSTATS];
+    kw_zstream_counts(c);
+    fprintf(stderr,"ZS_STATS=[");
+    for (int i=0;i<NSTATS;i++) fprintf(stderr,"%s%llu",i?",":"",(unsigned long long)c[i]);
+    fprintf(stderr,"]\n");
+}
 static void resolve(void) {
     lib=dlopen("libz.so.1",RTLD_NOLOAD|RTLD_NOW);
     const char *v=getenv("KW_ZSTREAM_PILOT");
-    enabled=v && !strcmp(v,"cpython-v1");
+    unpack=v && !strcmp(v,"unpack-v1");
+    enabled=unpack || (v && !strcmp(v,"cpython-v1"));
     const char *batch=getenv("KW_ZSTREAM_BATCH");
     batch_faults=batch && !strcmp(batch,"1");
 }
@@ -64,7 +75,7 @@ static int issue(uint64_t token, unsigned cmd, const void *input, unsigned ni,
 }
 
 static int start(z_streamp z,int def,int bits,int level,const char *ver,int size) {
-    if (!enabled || !lib || !z || !ver || ver[0]!=ZLIB_VERSION[0] ||
+    if (!enabled || (def && unpack) || !lib || !z || !ver || ver[0]!=ZLIB_VERSION[0] ||
         size!=sizeof(*z) || (bits!=15 && bits!=-15 && bits!=31) ||
         level < -1 || level > 9) return 0;
     for (unsigned i=0;i<4;i++) {
@@ -134,7 +145,7 @@ static int step(z_streamp z,int def,int flush,struct slot *s) {
                 // Same validated output capacity as the reference path.
                 // After the first miss, finish faulting this bounded chunk
                 // in the guest, then revalidate the whole range on the CPU.
-                if (batch_faults) {
+                if (batch_faults && !def) {
                     unsigned off=r.used + (4096 - ((uintptr_t)p & 4095u));
                     for (;off<no;off+=4096) {
                         volatile unsigned char *q=z->next_out+off;
