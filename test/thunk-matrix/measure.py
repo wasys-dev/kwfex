@@ -64,3 +64,41 @@ for size, n in ((64, 4096), (1024, 1024), (4095, 512), (4096, 512),
 # Avoid long serial lines.
 for key, row in results.items():
     print("OBS=" + json.dumps([key, row], separators=(",", ":")))
+
+
+def verify_zip():
+    # Include opening, directory lookup, reading and checking a ZIP_STORED
+    # member. Exclude generation, disk I/O and deliberate corruption.
+    import io
+    import zipfile
+    payload = bytes(range(256)) * 32768
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr(zipfile.ZipInfo("fixture"), payload)
+    del payload
+    with zipfile.ZipFile(stream) as archive:
+        info = archive.getinfo("fixture")
+        if info.file_size != 8388608 or archive.testzip() is not None:
+            raise RuntimeError("invalid archive")
+    before = snapshot()
+    durations = []
+    for _ in range(5):
+        start = time.monotonic_ns()
+        with zipfile.ZipFile(stream) as archive:
+            bad = archive.testzip()
+        durations.append(time.monotonic_ns() - start)
+        if bad is not None:
+            raise RuntimeError("valid member rejected")
+    after = snapshot()
+    delta = {k: after[k] - v for k, v in before.items() if after[k] != v}
+    # Byte 4096 is in the stored data, beyond the fixed-size local header.
+    stream.seek(4096)
+    original = stream.read(1)[0]
+    stream.seek(4096)
+    stream.write(bytes([original ^ 1]))
+    with zipfile.ZipFile(stream) as archive:
+        bad = archive.testzip()
+    print("ZIP=" + json.dumps([info.CRC, bad, durations, delta], separators=(",", ":")))
+
+
+verify_zip()

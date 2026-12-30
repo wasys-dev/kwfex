@@ -15,6 +15,8 @@ for (const [size,n] of [[64,4096],[1024,1024],[4095,512],[4096,512],
     cases.set(fn+"-"+size,{size,n,checksum,samples:{}});
   }
 }
+const zip = {};
+const zipCrc = crc32(Buffer.alloc(8388608).fill(Buffer.from(Array.from({length:256},(_,i)=>i))));
 for (const mode of modes) for (const pass of [1,2]) {
   const label = (mode === "direct" ? "stock-" : "thunk-")+mode;
   const run = JSON.parse(read("results/"+width+"-"+pass+"-"+label+".json"));
@@ -56,6 +58,16 @@ for (const mode of modes) for (const pass of [1,2]) {
     (c.samples[mode] ??= []).push(...times.map(t=>t/n));
   }
   assert.equal(seen.size,cases.size);
+  const zipRows = lines.filter(l=>l.startsWith("ZIP="));
+  assert.equal(zipRows.length,1);
+  const [crc,bad,times,counts] = JSON.parse(zipRows[0].slice(4));
+  assert.equal(crc,zipCrc);
+  assert.equal(bad,"fixture");
+  assert.equal(times.length,5);
+  assert.ok(times.every(t=>Number.isSafeInteger(t)&&t>0));
+  assert.deepEqual(counts, mode==="direct" ? {} :
+    {calls_total:40,thunk_ok:40,thunk_chunks:40,bytes_thunked:41943040});
+  (zip[mode] ??= []).push(...times);
   console.log("PASS",width,mode,pass,{served,countedFallback,skipped,halt:run.exit.code});
 }
 const median = xs => {
@@ -69,3 +81,7 @@ for (const [key,c] of cases) {
   const ns=modes.map(mode=>median(c.samples[mode]));
   console.log("|"+key+"|"+ns.map(t=>t.toFixed(1)).join("|")+"|"+(ns[0]/ns.at(-1)).toFixed(2)+"x|");
 }
+
+const elapsed = modes.map(mode=>median(zip[mode])/1e6);
+console.log("|zipfile.testzip 8 MiB (ms)|"+elapsed.map(t=>t.toFixed(2)).join("|")+"|"+
+  (elapsed[0]/elapsed.at(-1)).toFixed(2)+"x|");
