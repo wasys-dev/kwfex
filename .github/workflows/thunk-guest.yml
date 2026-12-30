@@ -91,7 +91,11 @@ jobs:
           EXPECT_TRANSPORT=mock_ok_min_bytes KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=9 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
           EXPECT_TRANSPORT=mock_ok KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=-5 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
           EXPECT_TRANSPORT=mock_ok KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_BYTES=abc TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
-          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }} libz=$LIBZ_PATH weak_submit_v1=1 fast_small_path=1"
+          # Per-op independent fast-path gates (1048577 disables single op unconditionally)
+          EXPECT_TRANSPORT=mock_half_op_ok KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1048577 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=9 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=mock_half_op_ok KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=9 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=1048577 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          EXPECT_TRANSPORT=fast_below_threshold KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1048577 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=10 TEST_SUBMIT_V1_MODE=ok LD_PRELOAD="$RUNNER_TEMP/libkwfex_zlib_thunk.so:$RUNNER_TEMP/libtest_submit_v1.so:$LIBZ_PATH" "$RUNNER_TEMP/test_preload_mt"
+          echo "THUNK_GUEST_PRELOAD_OK cc=${{ matrix.cc }} libz=$LIBZ_PATH weak_submit_v1=1 fast_small_path=1 per_op_policy=1"
       - name: Cross-check builtin MIT SW fallback directly against real system zlib 1.3
         run: |
           set -euo pipefail
@@ -224,7 +228,22 @@ jobs:
               grep -Eq "fallback_below_threshold=0 " /tmp/s3
               grep -Eq "fallback_unavailable=4 " /tmp/s3
 
-              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1) small_call_policy=1"
+              rm -f /tmp/s4 /tmp/s5
+              KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=1048577 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=9 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s4 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_TEST"
+              cat /tmp/s4
+              grep -Eq "thunk_ok=0 " /tmp/s4
+              grep -Eq "fallback_below_threshold=2 " /tmp/s4
+              grep -Eq "fallback_unavailable=2 " /tmp/s4
+              grep -Eq "fallback_builtin_sw=0 " /tmp/s4
+
+              KWFEX_THUNK_ZLIB=1 KWFEX_THUNK_ZLIB_MIN_CRC_BYTES=9 KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES=1048577 KWFEX_THUNK_STATS_DUMP=1 KWFEX_THUNK_STATS_FILE=/tmp/s5 LD_PRELOAD=/out/libkwfex_zlib_thunk_musl_probe.so python3 -c "$PY_TEST"
+              cat /tmp/s5
+              grep -Eq "thunk_ok=0 " /tmp/s5
+              grep -Eq "fallback_below_threshold=2 " /tmp/s5
+              grep -Eq "fallback_unavailable=2 " /tmp/s5
+              grep -Eq "fallback_builtin_sw=0 " /tmp/s5
+
+              echo "MUSL_PRELOAD_ALPINE_OK alpine=$(cat /etc/alpine-release) py=$(python3 --version 2>&1) small_call_policy=1 per_op_policy=1"
             '
       - name: Generate SHA256SUMS and metadata.json
         run: |

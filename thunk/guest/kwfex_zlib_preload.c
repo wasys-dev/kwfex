@@ -58,7 +58,8 @@ static pthread_mutex_t g_lazy_sym_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_fast_ready;
 static int g_fast_enabled;
 static int g_fast_stats_active;
-static uint32_t g_fast_min_bytes;
+static uint32_t g_fast_min_crc32_bytes;
+static uint32_t g_fast_min_adler32_bytes;
 static kwfex_thunk_guest_config_t g_init_cfg;
 
 /* Function pointers may be lazily populated once via RTLD_NOLOAD (release/acquire). */
@@ -131,8 +132,9 @@ static kwfex_thunk_submit_packet_fn resolve_kwfex_submit_v1(void) {
   return fn;
 }
 
-static uint32_t parse_min_bytes_env(void) {
-  const char *env = getenv("KWFEX_THUNK_ZLIB_MIN_BYTES");
+static uint32_t parse_threshold_env_opt(const char *name, int *out_set) {
+  if (out_set) *out_set = 0;
+  const char *env = getenv(name);
   if (env == NULL || env[0] == '\0') {
     return 0u;
   }
@@ -145,11 +147,13 @@ static uint32_t parse_min_bytes_env(void) {
       return 0u;
     }
     uint64_t digit = (uint64_t)(*p - '0');
-    if (val > ((uint64_t)KWFEX_THUNK_V1_MAX_LEN - digit) / 10u) {
-      return KWFEX_THUNK_V1_MAX_LEN;
+    if (val > ((uint64_t)KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD - digit) / 10u) {
+      if (out_set) *out_set = 1;
+      return KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD;
     }
     val = val * 10u + digit;
   }
+  if (out_set) *out_set = 1;
   return (uint32_t)val;
 }
 
@@ -163,7 +167,19 @@ static void preload_init_once(void) {
   const char *env = getenv("KWFEX_THUNK_ZLIB");
   cfg.enabled = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
   cfg.max_chunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
-  cfg.min_thunk_bytes = parse_min_bytes_env();
+  cfg.min_thunk_bytes = parse_threshold_env_opt("KWFEX_THUNK_ZLIB_MIN_BYTES", NULL);
+  int crc_set = 0;
+  int adler_set = 0;
+  uint32_t crc_min = parse_threshold_env_opt("KWFEX_THUNK_ZLIB_MIN_CRC_BYTES", &crc_set);
+  uint32_t adler_min = parse_threshold_env_opt("KWFEX_THUNK_ZLIB_MIN_ADLER_BYTES", &adler_set);
+  if (crc_set) {
+    cfg.min_crc32_bytes = crc_min;
+    cfg.min_crc32_bytes_set = 1u;
+  }
+  if (adler_set) {
+    cfg.min_adler32_bytes = adler_min;
+    cfg.min_adler32_bytes_set = 1u;
+  }
   if (cfg.enabled) {
     cfg.transport.ctx = NULL;
     cfg.transport.submit_packet = resolve_kwfex_submit_v1();
@@ -180,7 +196,8 @@ static void preload_init_once(void) {
   g_init_cfg = cfg;
   g_fast_enabled = cfg.enabled;
   g_fast_stats_active = stats_active;
-  g_fast_min_bytes = cfg.min_thunk_bytes;
+  g_fast_min_crc32_bytes = cfg.min_crc32_bytes_set ? cfg.min_crc32_bytes : cfg.min_thunk_bytes;
+  g_fast_min_adler32_bytes = cfg.min_adler32_bytes_set ? cfg.min_adler32_bytes : cfg.min_thunk_bytes;
   publish_fast_syms(&cfg.fallbacks);
   atomic_store_explicit(&g_fast_ready, 1, memory_order_release);
   errno = saved_errno;
@@ -208,11 +225,17 @@ static void ensure_preload_init(void) {
   errno = saved_errno;
 }
 
+static inline int fast_should_bypass(uint64_t len, uint32_t op_min) {
+  return !g_fast_enabled ||
+         op_min >= KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD ||
+         len < (uint64_t)op_min;
+}
+
 uLong crc32(uLong crc, const Bytef *buf, uInt len) {
   if (__builtin_expect(
           atomic_load_explicit(&g_fast_ready, memory_order_acquire) != 0 &&
               !g_fast_stats_active &&
-              (!g_fast_enabled || (uint64_t)len < (uint64_t)g_fast_min_bytes),
+              fast_should_bypass((uint64_t)len, g_fast_min_crc32_bytes),
           1)) {
     kwfex_orig_crc32_fn fn = atomic_load_explicit(&g_fast_crc32, memory_order_acquire);
     if (__builtin_expect(fn != NULL, 1)) {
@@ -227,7 +250,7 @@ uLong crc32_z(uLong crc, const Bytef *buf, z_size_t len) {
   if (__builtin_expect(
           atomic_load_explicit(&g_fast_ready, memory_order_acquire) != 0 &&
               !g_fast_stats_active &&
-              (!g_fast_enabled || (uint64_t)len < (uint64_t)g_fast_min_bytes),
+              fast_should_bypass((uint64_t)len, g_fast_min_crc32_bytes),
           1)) {
     kwfex_orig_crc32_z_fn fn_z = atomic_load_explicit(&g_fast_crc32_z, memory_order_acquire);
     if (__builtin_expect(fn_z != NULL, 1)) {
@@ -246,7 +269,7 @@ uLong adler32(uLong adler, const Bytef *buf, uInt len) {
   if (__builtin_expect(
           atomic_load_explicit(&g_fast_ready, memory_order_acquire) != 0 &&
               !g_fast_stats_active &&
-              (!g_fast_enabled || (uint64_t)len < (uint64_t)g_fast_min_bytes),
+              fast_should_bypass((uint64_t)len, g_fast_min_adler32_bytes),
           1)) {
     kwfex_orig_adler32_fn fn = atomic_load_explicit(&g_fast_adler32, memory_order_acquire);
     if (__builtin_expect(fn != NULL, 1)) {
@@ -261,7 +284,7 @@ uLong adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
   if (__builtin_expect(
           atomic_load_explicit(&g_fast_ready, memory_order_acquire) != 0 &&
               !g_fast_stats_active &&
-              (!g_fast_enabled || (uint64_t)len < (uint64_t)g_fast_min_bytes),
+              fast_should_bypass((uint64_t)len, g_fast_min_adler32_bytes),
           1)) {
     kwfex_orig_adler32_z_fn fn_z = atomic_load_explicit(&g_fast_adler32_z, memory_order_acquire);
     if (__builtin_expect(fn_z != NULL, 1)) {

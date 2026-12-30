@@ -166,6 +166,12 @@ int main(void) {
       CHECK(submit_calls_fn != NULL && submit_calls_fn() == (uint64_t)K_NONNULL_CALLS);
       CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
       CHECK(st.fallback_unavailable == (uint64_t)K_NONNULL_CALLS);
+    } else if (strcmp(expect, "mock_half_op_ok") == 0) {
+      const uint64_t half = (uint64_t)(K_NONNULL_CALLS / 2);
+      CHECK(submit_calls_fn != NULL && submit_calls_fn() == half);
+      CHECK(st.thunk_ok == half);
+      CHECK(st.bytes_thunked == half * 9u);
+      CHECK(st.calls_total >= half && st.calls_total < (uint64_t)K_TOTAL_CALLS);
     } else {
       fprintf(stderr, "FAIL preload_mt: unknown EXPECT_TRANSPORT=%s\n", expect);
       return 1;

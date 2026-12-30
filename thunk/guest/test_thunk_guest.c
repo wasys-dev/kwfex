@@ -542,7 +542,7 @@ static void test_small_call_threshold_policy(void) {
     memset(&mctx, 0, sizeof(mctx));
     mctx.clobber_errno = 1;
     cfg.enabled = 1;
-    cfg.min_thunk_bytes = (min_b == KWFEX_THUNK_V1_MAX_LEN) ? (min_b * 2u) : min_b; /* also tests >1MiB clamp */
+    cfg.min_thunk_bytes = min_b;
     cfg.fallbacks.crc32_z_fn = ref_crc32;
     cfg.fallbacks.adler32_z_fn = ref_adler32;
     ttp.ctx = &mctx;
@@ -583,6 +583,96 @@ static void test_small_call_threshold_policy(void) {
     CHECK(st.fallback_below_threshold == 2u);
     CHECK(atomic_load(&g_orig_crc_calls) == 1u && atomic_load(&mctx.submits) == 1u);
   }
+
+  kwfex_thunk_guest_clear_test_transport();
+  free(buf);
+}
+
+static void test_per_op_threshold_policy(void) {
+  const size_t two_mib = (size_t)KWFEX_THUNK_V1_MAX_LEN * 2u;
+  Bytef *buf = (Bytef *)malloc(two_mib);
+  CHECK(buf != NULL);
+  memset(buf, 0x5a, two_mib);
+
+  kwfex_thunk_guest_config_t cfg;
+  kwfex_thunk_guest_stats_t st;
+  kwfex_thunk_test_transport_t ttp;
+  pkt_mock_ctx_t mctx;
+  uLong val = 0UL;
+
+  /* 1. min_thunk=64, explicit CRC=0 override, Adler inherits 64. */
+  kwfex_thunk_guest_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  memset(&mctx, 0, sizeof(mctx));
+  cfg.enabled = 1;
+  cfg.min_thunk_bytes = 64u;
+  cfg.min_crc32_bytes = 0u;
+  cfg.min_crc32_bytes_set = 1u;
+  cfg.fallbacks.crc32_z_fn = ref_crc32;
+  cfg.fallbacks.adler32_z_fn = ref_adler32;
+  ttp.ctx = &mctx;
+  ttp.submit_packet = pkt_mock_submit;
+  atomic_store(&g_orig_crc_calls, 0u);
+  atomic_store(&g_orig_adler_calls, 0u);
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, 1u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == ref_crc32_raw(0UL, buf, 1u));
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, buf, 63u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(val == ref_adler32_raw(1UL, buf, 63u));
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, buf, 64u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(val == ref_adler32_raw(1UL, buf, 64u));
+  kwfex_thunk_guest_get_stats(&st);
+  CHECK(st.thunk_ok == 2u && st.fallback_below_threshold == 1u);
+  CHECK(atomic_load(&g_orig_crc_calls) == 0u && atomic_load(&g_orig_adler_calls) == 1u);
+
+  /* 2. CRC disabled via >1MiB clamp (5,000,000 -> 1,048,577) even for 2 MiB; Adler active at 16 B. */
+  kwfex_thunk_guest_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  memset(&mctx, 0, sizeof(mctx));
+  cfg.enabled = 1;
+  cfg.min_crc32_bytes = 5000000u;
+  cfg.min_crc32_bytes_set = 1u;
+  cfg.min_adler32_bytes = 16u;
+  cfg.min_adler32_bytes_set = 1u;
+  cfg.fallbacks.crc32_z_fn = ref_crc32;
+  cfg.fallbacks.adler32_z_fn = ref_adler32;
+  ttp.ctx = &mctx;
+  ttp.submit_packet = pkt_mock_submit;
+  atomic_store(&g_orig_crc_calls, 0u);
+  atomic_store(&g_orig_adler_calls, 0u);
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, two_mib, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, buf, 15u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, buf, 16u, &val) == KWFEX_THUNK_STATUS_OK);
+  kwfex_thunk_guest_get_stats(&st);
+  CHECK(st.thunk_ok == 1u && st.bytes_thunked == 16u && st.fallback_below_threshold == 2u);
+  CHECK(atomic_load(&g_orig_crc_calls) == 1u && atomic_load(&g_orig_adler_calls) == 1u);
+
+  /* 3. Mirror: Adler disabled (1,048,577) even for 2 MiB; CRC active at 16 B. */
+  kwfex_thunk_guest_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  memset(&mctx, 0, sizeof(mctx));
+  cfg.enabled = 1;
+  cfg.min_crc32_bytes = 16u;
+  cfg.min_crc32_bytes_set = 1u;
+  cfg.min_adler32_bytes = KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD;
+  cfg.min_adler32_bytes_set = 1u;
+  cfg.fallbacks.crc32_z_fn = ref_crc32;
+  cfg.fallbacks.adler32_z_fn = ref_adler32;
+  ttp.ctx = &mctx;
+  ttp.submit_packet = pkt_mock_submit;
+  atomic_store(&g_orig_crc_calls, 0u);
+  atomic_store(&g_orig_adler_calls, 0u);
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_adler32_z_ex(1UL, buf, two_mib, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, 15u, &val) == KWFEX_THUNK_STATUS_DISABLED);
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, 16u, &val) == KWFEX_THUNK_STATUS_OK);
+  kwfex_thunk_guest_get_stats(&st);
+  CHECK(st.thunk_ok == 1u && st.bytes_thunked == 16u && st.fallback_below_threshold == 2u);
+  CHECK(atomic_load(&g_orig_crc_calls) == 1u && atomic_load(&g_orig_adler_calls) == 1u);
 
   kwfex_thunk_guest_clear_test_transport();
   free(buf);
@@ -713,7 +803,8 @@ int main(void) {
   test_unresolved_fallback_and_errno();
   test_multithreaded_stress();
   test_small_call_threshold_policy();
+  test_per_op_threshold_policy();
 
-  puts("PASS [H3_THUNK_GUEST_V1] golden_wire=1 cap_1mib_chunk=1 statuses_1_to_13=1 corrupt_resp=1 fallback_strict=1 builtin_fallback=1 errno_preserved=1 mt_stress=1 test_hook_sep=1 small_call_policy=1");
+  puts("PASS [H3_THUNK_GUEST_V1] golden_wire=1 cap_1mib_chunk=1 statuses_1_to_13=1 corrupt_resp=1 fallback_strict=1 builtin_fallback=1 errno_preserved=1 mt_stress=1 test_hook_sep=1 small_call_policy=1 per_op_policy=1");
   return 0;
 }

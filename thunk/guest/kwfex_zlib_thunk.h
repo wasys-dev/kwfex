@@ -46,6 +46,8 @@ typedef size_t z_size_t;
 #define KWFEX_THUNK_V1_REQ_BYTES   32u
 #define KWFEX_THUNK_V1_RESP_BYTES  20u
 #define KWFEX_THUNK_V1_MAX_LEN     1048576u /* 1 MiB hard per-call wire bound */
+/* Per-op threshold sentinel (>= max_len + 1) disabling thunking for that op regardless of len. */
+#define KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD (KWFEX_THUNK_V1_MAX_LEN + 1u)
 
 #define KWFEX_THUNK_V1_OP_INVALID  ((uint16_t)0u)
 #define KWFEX_THUNK_V1_OP_CRC32    ((uint16_t)1u)
@@ -138,9 +140,20 @@ typedef struct kwfex_thunk_guest_config {
    * nonempty calls when enabled). When len > 0 && len < min_thunk_bytes,
    * route directly to guest libz (or builtin SW fallback), incrementing
    * fallback_below_threshold and never thunk_ok / bytes_thunked.
-   * Values > KWFEX_THUNK_V1_MAX_LEN are clamped to KWFEX_THUNK_V1_MAX_LEN.
+   * Values > KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD are clamped to it
+   * (1,048,577 disables thunking for all lengths).
    */
   uint32_t min_thunk_bytes;
+  /*
+   * Optional independent per-op threshold overrides (used only when the
+   * corresponding *_set flag is nonzero; otherwise inherits min_thunk_bytes).
+   * Setting a per-op threshold to KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD
+   * (1,048,577) disables thunking for that op unconditionally (even > 1 MiB).
+   */
+  uint32_t min_crc32_bytes;
+  uint32_t min_crc32_bytes_set;
+  uint32_t min_adler32_bytes;
+  uint32_t min_adler32_bytes_set;
   kwfex_thunk_transport_t transport;
   kwfex_thunk_guest_fallbacks_t fallbacks;
 } kwfex_thunk_guest_config_t;

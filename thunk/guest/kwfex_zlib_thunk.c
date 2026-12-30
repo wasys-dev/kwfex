@@ -75,6 +75,22 @@ static void stat_set_status(int st, uint16_t wire_st) {
   atomic_store_explicit(&g_stats.last_wire_status, wire_st, memory_order_relaxed);
 }
 
+static uint32_t clamp_op_threshold(uint32_t v) {
+  return (v > KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD)
+      ? KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD
+      : v;
+}
+
+static uint32_t effective_op_threshold(const kwfex_thunk_guest_config_t *cfg, int is_crc) {
+  uint32_t raw;
+  if (is_crc) {
+    raw = cfg->min_crc32_bytes_set ? cfg->min_crc32_bytes : cfg->min_thunk_bytes;
+  } else {
+    raw = cfg->min_adler32_bytes_set ? cfg->min_adler32_bytes : cfg->min_thunk_bytes;
+  }
+  return clamp_op_threshold(raw);
+}
+
 static void snapshot_config(
     kwfex_thunk_guest_config_t *cfg_out,
     kwfex_thunk_transport_t *tp_out) {
@@ -93,9 +109,9 @@ static void snapshot_config(
       cfg_out->max_chunk_bytes > (uint64_t)KWFEX_THUNK_V1_MAX_LEN) {
     cfg_out->max_chunk_bytes = (uint64_t)KWFEX_THUNK_V1_MAX_LEN;
   }
-  if (cfg_out->min_thunk_bytes > KWFEX_THUNK_V1_MAX_LEN) {
-    cfg_out->min_thunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
-  }
+  cfg_out->min_thunk_bytes = clamp_op_threshold(cfg_out->min_thunk_bytes);
+  cfg_out->min_crc32_bytes = clamp_op_threshold(cfg_out->min_crc32_bytes);
+  cfg_out->min_adler32_bytes = clamp_op_threshold(cfg_out->min_adler32_bytes);
 }
 
 #if defined(KWFEX_THUNK_USE_CANONICAL_ABI_V1)
@@ -526,11 +542,14 @@ static int run_checksum(
   }
 
   /*
-   * Opt-in small-call threshold policy (default min_thunk_bytes == 0 keeps
-   * all nonempty calls eligible for thunking). Bypassed calls always run
-   * guest libz (or builtin MIT SW fallback) and never increment thunk_ok.
+   * Opt-in per-op small-call threshold policy (default 0 keeps all nonempty
+   * calls eligible for thunking; KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD =
+   * 1,048,577 disables thunking for that op regardless of length). Bypassed
+   * calls always run guest libz (or builtin MIT SW) and never increment thunk_ok.
    */
-  if (cfg.min_thunk_bytes > 0u && (uint64_t)len < (uint64_t)cfg.min_thunk_bytes) {
+  const uint32_t op_min = effective_op_threshold(&cfg, is_crc);
+  if (op_min > 0u &&
+      (op_min >= KWFEX_THUNK_V1_OP_DISABLED_THRESHOLD || (uint64_t)len < (uint64_t)op_min)) {
     stat_inc(&g_stats.fallback_below_threshold, 1u);
     stat_inc(&g_stats.bytes_fallback, (uint64_t)len);
     st_out = KWFEX_THUNK_STATUS_DISABLED;
@@ -667,9 +686,9 @@ int kwfex_thunk_guest_configure(const kwfex_thunk_guest_config_t *cfg) {
   if (next.max_chunk_bytes == 0u || next.max_chunk_bytes > (uint64_t)KWFEX_THUNK_V1_MAX_LEN) {
     next.max_chunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
   }
-  if (next.min_thunk_bytes > KWFEX_THUNK_V1_MAX_LEN) {
-    next.min_thunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
-  }
+  next.min_thunk_bytes = clamp_op_threshold(next.min_thunk_bytes);
+  next.min_crc32_bytes = clamp_op_threshold(next.min_crc32_bytes);
+  next.min_adler32_bytes = clamp_op_threshold(next.min_adler32_bytes);
   pthread_mutex_lock(&g_cfg_lock);
   g_cfg = next;
   pthread_mutex_unlock(&g_cfg_lock);
