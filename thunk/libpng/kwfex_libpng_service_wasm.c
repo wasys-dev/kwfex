@@ -55,6 +55,12 @@ extern size_t kwfex_wasm_heap_live_bytes(void);
 extern size_t kwfex_wasm_heap_live_blocks(void);
 extern size_t kwfex_wasm_heap_peak_bytes(void);
 
+/* Read-only service never creates write structs; stub satisfies png_image_free ref. */
+void png_destroy_write_struct(png_structpp png_ptr_ptr, png_infopp info_ptr_ptr) {
+  (void)png_ptr_ptr;
+  (void)info_ptr_ptr;
+}
+
 /* Bounded 16 MiB IO staging pool (no dynamic memory.grow needed). */
 #define KW_SCRATCH_BYTES (16u * 1024u * 1024u)
 static _Alignas(16) uint8_t g_scratch[KW_SCRATCH_BYTES];

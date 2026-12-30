@@ -8,6 +8,7 @@
 
 #ifdef __wasm64__
   .tagtype __c_longjmp i64
+__c_longjmp:
   .functype __kwfex_pack_lj_args (i64, i32) -> (i64)
 __wasm_longjmp:
   .functype __wasm_longjmp (i64, i32) -> ()
@@ -18,6 +19,7 @@ __wasm_longjmp:
   end_function
 #else
   .tagtype __c_longjmp i32
+__c_longjmp:
   .functype __kwfex_pack_lj_args (i32, i32) -> (i32)
 __wasm_longjmp:
   .functype __wasm_longjmp (i32, i32) -> ()

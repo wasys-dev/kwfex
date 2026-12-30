@@ -103,7 +103,7 @@ for arch in wasm32 wasm64; do
 
   OUT_WASM="${OUT_DIR}/kwfex_libpng_service_${arch}.wasm"
   wasm-ld-22 --no-entry "${LD_EXTRA[@]}" -z stack-size=1048576 \
-    --export=memory \
+    --export-memory \
     --export=kwfex_libpng_wasm_scratch_base \
     --export=kwfex_libpng_wasm_scratch_cap \
     --export=kwfex_libpng_wasm_reset \
