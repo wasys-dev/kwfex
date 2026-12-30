@@ -18,7 +18,7 @@ const server=createServer((req,res)=>{
   res.setHeader("Cross-Origin-Embedder-Policy","require-corp");
   if(url==="/"){
     res.setHeader("Content-Type","text/html");
-    return res.end('<!DOCTYPE html><style>body{margin:0}</style><canvas width="640" height="480"></canvas><script type="module" src="/window.mjs"></script>');
+    return res.end('<!DOCTYPE html><style>body{margin:0}</style><canvas width="640" height="480"></canvas><script type="module">import("/window.mjs").catch(e=>{window.failed=String(e);console.error(e.stack||e)})</script>');
   }
   const file=files.get(url) || (/^\/js\/[\w/-]+\.(ts|mjs|js)$/.test(url) && "vendor/unkernel"+url);
   if(!file || !existsSync(file)) return res.writeHead(404).end();
@@ -52,11 +52,20 @@ try {
     const gl=driver==="virgl";
     const page=await browser.newPage({viewport:{width:640,height:480}});
     const logs=[],errors=[];
-    page.on("console",e=>logs.push(e.text()));
+    page.on("console",e=>{
+      const s=e.text();
+      logs.push(s);
+      if(/KW_|XORG|wine:|error|failed|Fatal|evdev|WINE_PE_/i.test(s)) console.log(s.slice(-450));
+    });
     page.on("response",r=>{if(r.status()>=400) logs.push(r.status()+" "+r.url());});
     page.on("pageerror",e=>{errors.push(String(e));console.error(e);});
     page.on("crash",()=>console.error("renderer crash"));
     const path="results/browser-"+driver+"-"+pass;
+    const watchdog=setTimeout(()=>{
+      console.error("Browser did not finish",logs.join("").slice(-3600));
+      writeFileSync(path+".log",logs.join(""));
+      void browser.close();
+    },480000);
     try {
       await page.addInitScript(()=>{
         for(const type of ["error","unhandledrejection"])
@@ -66,7 +75,7 @@ try {
       for(const phase of ["before","after"]) {
         await page.waitForFunction(key=>window[key]||window.done||window.failed,phase,{timeout:360000});
         const frame=await page.evaluate(key=>window[key],phase);
-        assert.ok(frame,"no "+phase+" frame");
+        if(!frame) throw new Error("no "+phase+" frame: "+await page.evaluate(()=>window.failed||JSON.stringify(window.done?.exit)));
         console.log("FRAME",pass,driver,phase,JSON.stringify(frame));
         if(gl) {
           assert.equal(frame.gl?.status.state,"ready");
@@ -106,10 +115,14 @@ try {
       console.log(r.serial.split("\n").filter(l=>/^(WINE_PE_|KW_)/.test(l)).join("\n"));
       console.log("BROWSER_WINE_PASS",pass,driver,r.exit,"CI software rendering only");
     } catch(e) {
-      const serial=await page.evaluate(()=>window.done?.serial||window.serialLog?.()).catch(()=>null);
+      const serial=await Promise.race([
+        page.evaluate(()=>window.done?.serial||window.serialLog?.()).catch(()=>null),
+        new Promise(resolve=>setTimeout(resolve,3000,null)),
+      ]);
       console.error((serial||logs.join("")).slice(-4500));
       throw e;
     } finally {
+      clearTimeout(watchdog);
       writeFileSync(path+".log",logs.join(""));
       await page.close();
     }

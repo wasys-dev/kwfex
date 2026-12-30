@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import {BTN_LEFT,createKernel,openHttpDisk} from "/js/web.ts";
+import {BTN_LEFT,createKernel} from "/js/web.ts";
 
 const canvas=document.querySelector("canvas");
 const ctx=canvas.getContext("2d");
@@ -9,14 +9,16 @@ window.serialLog=()=>serial;
 const virgl=location.search==="?virgl";
 const vm=await createKernel({
   kernel:"/kernel.wasm",initrd:"/init.cpio",
-  disks:[await openHttpDisk("/wine.img",{persist:false})],
+  disks:[{kind:"http",url:"/wine.img",cacheTurns:false}],
   cpus:1,memoryMiB:1536,cmdline:"console=hvc0 rdinit=/init"+(virgl?" wine_renderer=virgl":""),
-  net:false,vsock:virgl,worker:false,
+  net:false,vsock:virgl,worker:true,
   gl:virgl ? {forwarder:false,eager:true} : false,display:{width:640,height:480},
+  onInput:s=>console.debug("KW_EVDEV",JSON.stringify(s)),
+  onDisplay:s=>console.debug("KW_DISPLAY",JSON.stringify(s)),
   onOutput(bytes) {
     const s=decoder.decode(bytes,{stream:true});
     serial+=s;
-    if (s.length>1) console.debug(s);
+    if(s.length>1) console.debug(s);
   },
   log:s=>console.debug(String(s)),
 });
