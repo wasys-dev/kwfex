@@ -180,6 +180,15 @@ jobs:
           bash scripts/hybrid/prepare-lld.sh
           mkdir -p "$UNKERNEL/vendor/toolchain"
           ln -sfn "$TOOLCHAIN/lld22/bin" "$UNKERNEL/vendor/toolchain/bin"
+      - name: Install final-link-only GuestVA export shim
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          install -m755 thunk/fastmem-fex/mm/wasm-ld-export-wrapper.sh \
+            "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper"
+          ln -sfn "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper" \
+            "$TOOLCHAIN/lld22/bin/wasm-ld"
+          echo "KWFEX_REAL_WASM_LD=$TOOLCHAIN/lld22/bin/lld" >> "$GITHUB_ENV"
       - uses: actions/cache/save@v4
         if: steps.linker.outputs.cache-hit != 'true'
         with:
@@ -205,18 +214,6 @@ jobs:
           export PATH="$wrapper_dir:$host_bin:$PATH"
           export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
           export HOSTLD="$host_ld"
-          LDFLAGS_vmlinux="${LDFLAGS_vmlinux:-}"
-          for symbol in \
-            kwfex_gva_load_u8_v1 kwfex_gva_load_u16_v1 \
-            kwfex_gva_load_u32_v1 kwfex_gva_load_u64_v1 \
-            kwfex_gva_store_u8_v1 kwfex_gva_store_u16_v1 \
-            kwfex_gva_store_u32_v1 kwfex_gva_store_u64_v1 \
-            kwfex_gva_last_status_v1 kwfex_gva_copy_to_v1 \
-            kwfex_gva_external_stage_v1; do
-            LDFLAGS_vmlinux+=" --export=$symbol"
-          done
-          export LDFLAGS_vmlinux
-          printf 'FastMem GuestVA linker exports:%s\n' "$LDFLAGS_vmlinux"
           printf 'int main(void) { return 0; }\n' |
             gcc -fuse-ld=lld -x c -o "$RUNNER_TEMP/hostcc-link-check" -
           bash tooling/upstream/link.sh up
@@ -226,6 +223,8 @@ jobs:
           cp "$OUT/up/kernel32.wasm" results/candidate-kernel32.wasm
           cp "$OUT/up/kernel64.wasm" results/candidate-kernel64.wasm
           sha256sum results/candidate-kernel*.wasm | tee results/candidate-kernel.sha256
+          node thunk/fastmem-fex/mm/verify_kernel_exports.mjs \
+            "$OUT/up/kernel32.wasm" "$OUT/up/kernel64.wasm"
       - name: Build the live x86-64 stock and transport guests
         timeout-minutes: 8
         run: |
