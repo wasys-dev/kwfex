@@ -19,7 +19,7 @@ case "$mode" in
     # visible to RTLD_NEXT for this pinned build of the wrapper.
     for z in /usr/lib/libz.so.1 /lib/libz.so.1; do [ -r "$z" ] && break; done
     [ -r "$z" ] || exit 3
-    export LD_PRELOAD="/opt/kwprobe/probe.so:$z"
+    export LD_PRELOAD="/opt/kwprobe/libkwfex_zlib_thunk_musl_probe.so:$z"
     export KWFEX_THUNK_STATS_DUMP=1
     if [ "$mode" = enabled ]; then export KWFEX_THUNK_ZLIB=1; else export KWFEX_THUNK_ZLIB=0; fi
     ;;

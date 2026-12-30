@@ -4,7 +4,7 @@ set -euo pipefail
 mkdir -p results overlay/opt/kwprobe
 probe=vendor/wasys/integration/upstream-distro
 echo 'bbf4d9b518833e63ca35714440d1f21ff5ac9a184a52abb01c33cb37831c1593  preload/libkwfex_zlib_thunk_musl_probe.so' | sha256sum -c -
-install -m755 preload/libkwfex_zlib_thunk_musl_probe.so overlay/opt/kwprobe/probe.so
+install -m755 preload/libkwfex_zlib_thunk_musl_probe.so overlay/opt/kwprobe/libkwfex_zlib_thunk_musl_probe.so
 install -m755 test/live-python/init overlay/init
 cp "$probe/python-zlib-probe/probe.py" test/live-python/measure.py overlay/opt/kwprobe/
 docker pull --platform linux/amd64 alpine:3.21.3
