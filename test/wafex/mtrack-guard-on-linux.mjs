@@ -31,7 +31,7 @@ assert.equal(digests.get('result/kernel.wasm'), kernel64Sha256);
 assert.equal(digests.get('wafex-ci-external/compiler.wasm'), compilerSha256);
 assert.equal(digests.get('result/mtrack-guard-on-linux'), guestProbeSha256);
 assert.equal(read('bundle/wafex-ci-external/revisions.txt').toString('utf8').split(/\r?\n/)[0],
-  '6356d1a5c7dea6417b4a3aad2f473adda43eda3a');
+  '463379c03e89a82f836332530219810364207173');
 
 const kernel = await WebAssembly.compile(kernelBytes);
 const compiler = await WebAssembly.compile(compilerBytes);
@@ -98,6 +98,7 @@ async function runArm(guardOn) {
         dispatch:true, memoryProvider:'external', externalProfile:'general',
         multiblock:false, hoistFastMem:false, inlineTlb:false,
         mem32Table32:true, externalMMMTrackCodegen:true,
+        externalMMMTrackStage2:true,
       });
     }
     const start = performance.now();
@@ -500,10 +501,12 @@ for (const metric of ['compile_dispatch_entries', 'compile_requests',
     `off=${guardOff.hot_loop[metric]} on=${guardOn.hot_loop[metric]}`);
 }
 console.log(JSON.stringify({stage:'mtrack_guard_on_linux_complete',
-  c1WafexSha:'6356d1a5c7dea6417b4a3aad2f473adda43eda3a',
+  c1WafexSha:'463379c03e89a82f836332530219810364207173',
   kernel32Sha256, kernel64Sha256, compilerSha256, guestProbeSha256,
   compilerCodegenOption:'externalMMMTrackCodegen=true',
   compilerCodegenRequestBit:'0x02000000',
+  compilerStage2Option:'externalMMMTrackStage2=true',
+  compilerStage2RequestBit:'0x04000000',
   startupAttestationBit:'0x80000000 in wafex.multiblock_enabled (C2 strips it before mode validation)',
   executorEnableExport:'kwfex_abi10_mtrack_enable_opt_in_v1(1), called by KWFEX before first x86 dispatch and revalidated by the runner',
   guardOff, guardOn,

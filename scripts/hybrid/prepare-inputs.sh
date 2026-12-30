@@ -5,9 +5,9 @@ set -euo pipefail
 test "$(git -C "$UNKERNEL" rev-parse HEAD)" = 81da182fb05da2259df2f1fc886f75b24cbddd40
 # Pin C1's green ExternalMM MTrack snapshot, including the single wire header
 # and the exact compiler/executor objects used by the joint CI link.
-rev=6356d1a5c7dea6417b4a3aad2f473adda43eda3a
-artifact=18134377924
-hash=40f262c7d6080403641f92c28ca80fbe69e70137eff4262926e2da35a1126e07
+rev=463379c03e89a82f836332530219810364207173
+artifact=18165973125
+hash=8b90654d2f3c588da24c78cac3bf54e3803f2339cd05cb40f623d040574269de
 archive="$TOOLCHAIN/snapshot.zip"
 mkdir -p "$TOOLCHAIN"
 gh api "repos/wasys-dev/wafex/actions/artifacts/$artifact/zip" >"$archive"
