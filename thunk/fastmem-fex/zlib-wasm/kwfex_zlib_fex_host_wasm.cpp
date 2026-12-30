@@ -30,8 +30,65 @@
 extern "C" {
 void kwfex_zw_heap_reset(void);
 uint32_t kwfex_zw_heap_peak(void);
+void *zcalloc(void *opaque, unsigned items, unsigned size);
+void zcfree(void *opaque, void *ptr);
 void *memset(void *dst, int c, size_t n);
 void *memcpy(void *dst, const void *src, size_t n);
+}
+
+/* Equivalent to zlib uncompr.c with explicit zcalloc/zcfree (required under -DZ_SOLO). */
+static int kwfex_zw_uncompress(
+    Bytef *dest,
+    uLongf *destLen,
+    const Bytef *source,
+    uLong sourceLen) {
+  z_stream stream;
+  memset(&stream, 0, sizeof(stream));
+  const uLong max = static_cast<uLong>(-1);
+  uLong len = *destLen;
+  uLong left = len;
+  if (left == 0u) {
+    left = 1u;
+  }
+  stream.next_in = const_cast<Bytef *>(source);
+  stream.avail_in = 0u;
+  stream.zalloc = zcalloc;
+  stream.zfree = zcfree;
+  stream.opaque = nullptr;
+
+  int err = inflateInit(&stream);
+  if (err != Z_OK) return err;
+
+  uint8_t dummy = 0u;
+  stream.next_out = dest;
+  stream.avail_out = 0u;
+
+  do {
+    if (stream.avail_out == 0u) {
+      stream.avail_out = left > static_cast<uLong>(max) ? static_cast<uInt>(max) : static_cast<uInt>(left);
+      left -= stream.avail_out;
+      if (*destLen == 0u) {
+        stream.next_out = &dummy;
+      }
+    }
+    if (stream.avail_in == 0u) {
+      stream.avail_in = sourceLen > static_cast<uLong>(max) ? static_cast<uInt>(max) : static_cast<uInt>(sourceLen);
+      sourceLen -= stream.avail_in;
+    }
+    err = inflate(&stream, Z_NO_FLUSH);
+  } while (err == Z_OK);
+
+  if (*destLen != 0u) {
+    *destLen = stream.total_out;
+  } else if (err == Z_OK || err == Z_STREAM_END) {
+    *destLen = stream.total_out;
+  }
+  inflateEnd(&stream);
+
+  if (err == Z_STREAM_END) return Z_OK;
+  if (err == Z_NEED_DICT) return Z_DATA_ERROR;
+  if (err == Z_BUF_ERROR && left + stream.avail_out > 0u) return Z_DATA_ERROR;
+  return err;
 }
 
 /* Resident scratch & result buffers in linear memory 0 (zero per-call malloc). */
@@ -188,7 +245,7 @@ static auto fexfn_impl_libz_kwfex_uncompress(
 
   kwfex_zw_heap_reset();
   uLongf out_len = static_cast<uLongf>(dst_cap32);
-  const int zrc = uncompress(
+  const int zrc = kwfex_zw_uncompress(
       g_dst_buf,
       &out_len,
       g_src_buf,

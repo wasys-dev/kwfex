@@ -72,7 +72,7 @@ jobs:
             -mno-bulk-memory -mno-simd128 -mno-atomics
             -I"$ZDIR"
           )
-          for f in adler32 crc32 inffast inflate inftrees uncompr zutil; do
+          for f in adler32 crc32 inffast inflate inftrees zutil; do
             clang-22 "${ZFLAGS[@]}" -c "$ZDIR/$f.c" -o "$OBJ/$f.o"
           done
           clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
