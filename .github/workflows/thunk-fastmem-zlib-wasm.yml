@@ -1,0 +1,127 @@
+name: FastMem resident Wasm32 zlib host (H3)
+
+on:
+  pull_request:
+    paths:
+      - "thunk/fastmem-fex/zlib-wasm/**"
+      - ".github/workflows/thunk-fastmem-zlib-wasm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  zlib-wasm-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install clang-22/lld-22/wabt and Node 26
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg xz-utils wabt
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          node -v
+
+      - name: Download pinned #102 thunkgen_host_libz_kwfex.inl (artifact 18286426092) and zlib 1.3.1
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/h3_102" "$RUNNER_TEMP/zlib_src"
+          gh run download 52859575322 -R wasys-dev/kwfex \
+            -n thunk-fastmem-fex-gen-zlib-19cb423ac1fa3ab20404b24b6fa86bc5498a20fd \
+            -D "$RUNNER_TEMP/h3_102"
+          test -f "$RUNNER_TEMP/h3_102/generated/thunkgen_host_libz_kwfex.inl"
+          echo "42d344a5b13eb1c7f18d9c3ff433e5cef56a8b24fd26c7ffacddbcb12a54821d  $RUNNER_TEMP/h3_102/generated/thunkgen_host_libz_kwfex.inl" | sha256sum -c -
+          echo "PINNED_102_HOST_INL_OK=1"
+
+          curl -fsSL --max-time 60 \
+            https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz \
+            -o "$RUNNER_TEMP/zlib-1.3.1.tar.gz"
+          echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  $RUNNER_TEMP/zlib-1.3.1.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/zlib-1.3.1.tar.gz" -C "$RUNNER_TEMP/zlib_src" --strip-components=1
+          echo "ZLIB_1_3_1_PIN_OK=1"
+
+      - name: Compile freestanding zero-import wasm32 zlib host, validate, and run conformance suite
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          SRC_DIR="thunk/fastmem-fex/zlib-wasm"
+          ZDIR="$RUNNER_TEMP/zlib_src"
+          GEN="$RUNNER_TEMP/h3_102/generated"
+          OBJ="$RUNNER_TEMP/zw_obj"
+          OUT="$RUNNER_TEMP/zlib_wasm_out"
+          mkdir -p "$OBJ" "$OUT"
+
+          ZFLAGS=(
+            --target=wasm32-unknown-unknown
+            -std=c11 -O2 -ffreestanding -fno-builtin -fno-strict-aliasing
+            -DZ_SOLO -DZ_U4=unsigned
+            -mno-bulk-memory -mno-simd128 -mno-atomics
+            -I"$ZDIR"
+          )
+          for f in adler32 crc32 inffast inflate inftrees uncompr zutil; do
+            clang-22 "${ZFLAGS[@]}" -c "$ZDIR/$f.c" -o "$OBJ/$f.o"
+          done
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -c "$SRC_DIR/kwfex_zlib_wasm_runtime.c" -o "$OBJ/runtime.o"
+
+          # Intentionally NO -DIS_32BIT_THUNK so guest_layout<T*> keeps full 64-bit LP64 wire width!
+          clang++-22 --target=wasm32-unknown-unknown -std=c++20 -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -fno-exceptions -fno-rtti -nostdlib \
+            -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$ZDIR" -I"$SRC_DIR" -I"$GEN" \
+            -c "$SRC_DIR/kwfex_zlib_fex_host_wasm.cpp" -o "$OBJ/host.o"
+
+          # Strictly NO --allow-undefined: link proves zero external/WASI/Node imports!
+          wasm-ld-22 --no-entry --export-memory -z stack-size=65536 --initial-memory=2621440 \
+            --export=kwfex_zw_src_ptr \
+            --export=kwfex_zw_src_cap \
+            --export=kwfex_zw_dst_ptr \
+            --export=kwfex_zw_dst_cap \
+            --export=kwfex_zw_result_ptr \
+            --export=kwfex_zw_thunk_id_ptr \
+            --export=kwfex_zw_thunk_id_in_ptr \
+            --export=kwfex_zw_last_zlib_rc \
+            --export=kwfex_zw_last_out_len \
+            --export=kwfex_zw_heap_peak_bytes \
+            --export=kwfex_zw_reset \
+            --export=kwfex_zw_dispatch \
+            "$OBJ"/*.o -o "$OUT/kwfex_zlib_host.wasm"
+
+          wasm-validate "$OUT/kwfex_zlib_host.wasm"
+          echo "WASM_VALIDATE_OK=1"
+
+          node "$SRC_DIR/test_zlib_wasm_host.mjs" \
+            "$OUT/kwfex_zlib_host.wasm" \
+            "$OUT/zlib-wasm-report.json"
+
+          # Confirm loader itself has zero Node-only imports (pure browser ES module)
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' "$SRC_DIR/zlib_wasm_host.mjs"
+          echo "BROWSER_ESM_CLEAN_OK=1"
+
+          cp "$SRC_DIR/zlib_wasm_host.mjs" "$SRC_DIR/fex_host_wasm_shim.h" \
+             "$SRC_DIR/kwfex_zlib_wasm_runtime.c" "$SRC_DIR/kwfex_zlib_fex_host_wasm.cpp" "$OUT/"
+          cp "$GEN/thunkgen_host_libz_kwfex.inl" "$OUT/"
+          (cd "$OUT" && sha256sum kwfex_zlib_host.wasm zlib_wasm_host.mjs zlib-wasm-report.json thunkgen_host_libz_kwfex.inl fex_host_wasm_shim.h kwfex_zlib_wasm_runtime.c kwfex_zlib_fex_host_wasm.cpp > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload reusable resident Wasm32 zlib host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: thunk-fastmem-zlib-wasm-${{ github.sha }}
+          path: ${{ runner.temp }}/zlib_wasm_out/
+          retention-days: 14
+          if-no-files-found: error
