@@ -1110,13 +1110,6 @@ static int abi10_mtrack_desc_equal(
            a->reserved == b->reserved;
 }
 
-static int abi10_mtrack_dispatch_pte_wx(struct abi10_call *call,
-                                        uint64_t va) {
-    const uint64_t required = PTE_VALID | PTE_USER | PTE_ACCESSED |
-                              PTE_WRITE | PTE_EXEC;
-    return (leaf_pte(call->cpu, va) & required) == required;
-}
-
 static int abi10_mtrack_dispatch_pte_readonly_exec(struct abi10_call *call,
                                                    uint64_t va) {
     const uint64_t required = PTE_VALID | PTE_USER | PTE_ACCESSED |
@@ -1216,7 +1209,6 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
     struct kwfex_mtrack_page_desc_v1 pages[2] = {{0}};
     uint32_t any_guarded = 0u;
     uint32_t all_guarded = 1u;
-    uint32_t potential_writable = 0u;
     uint32_t all_readonly_exec = 1u;
     for (uint32_t i = 0; i < page_count; ++i) {
         const uint64_t va_page = first_page +
@@ -1228,8 +1220,6 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
                 pc, WAFEX_MTRACK_DISPATCH_RETRY);
         if (described == 0) {
             all_guarded = 0u;
-            potential_writable |=
-                (uint32_t)abi10_mtrack_dispatch_pte_wx(call, va_page);
             if (!abi10_mtrack_dispatch_pte_readonly_exec(call, va_page))
                 all_readonly_exec = 0u;
             continue;
@@ -1243,8 +1233,6 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
                 pc, WAFEX_MTRACK_DISPATCH_ERROR);
         if (pages[i].flags != KWFEX_MTRACK_PAGE_CODE_GUARD) {
             all_guarded = 0u;
-            potential_writable |=
-                (uint32_t)abi10_mtrack_dispatch_pte_wx(call, va_page);
             if ((pages[i].flags & KWFEX_MTRACK_PAGE_WRITE_PENDING) != 0u ||
                 !abi10_mtrack_dispatch_pte_readonly_exec(call, va_page))
                 all_readonly_exec = 0u;
@@ -1259,21 +1247,17 @@ static int mode0_mtrack_dispatch_begin(void *opaque, uint64_t pc,
     }
 
     if (!all_guarded || !any_guarded) {
-        if (any_guarded || potential_writable)
-            return mode0_mtrack_dispatch_finish(
-                pc, WAFEX_MTRACK_DISPATCH_TRANSIENT);
         if (all_readonly_exec && mode0_mtrack_runtime_ready(call)) {
             call->mtrack_dispatch_readonly_candidate = 1u;
-            // Stage 2 requires every begin result to be explicit when its
-            // runtime bit is set: DISABLED stops dispatch as unsupported.
-            // An RX page has no writable PTE to guard, so route it through
-            // C1's one-instruction transient path instead. This does not
-            // grant multi-instruction persistence or weaken RWX proof.
-            return mode0_mtrack_dispatch_finish(
-                pc, WAFEX_MTRACK_DISPATCH_TRANSIENT);
         }
+        // Stage 2 requires an explicit fallback result: DISABLED stops
+        // dispatch as unsupported. Any span that is not fully guarded takes
+        // C1's one-instruction transient path, including RX or not-yet-armed
+        // mappings. Only a fully guarded span gets batch compilation and
+        // persistent publication; malformed descriptors and failed readiness
+        // still return above as errors/disabled.
         return mode0_mtrack_dispatch_finish(
-            pc, WAFEX_MTRACK_DISPATCH_DISABLED);
+            pc, WAFEX_MTRACK_DISPATCH_TRANSIENT);
     }
 
     call->mtrack_dispatch_pc = pc;
