@@ -82,6 +82,7 @@ jobs:
           # Intentionally NO -DIS_32BIT_THUNK so guest_layout<T*> keeps full 64-bit LP64 wire width!
           clang++-22 --target=wasm32-unknown-unknown -std=c++20 -O2 -Wall -Wextra -Werror \
             -ffreestanding -fno-builtin -fno-exceptions -fno-rtti -nostdlib \
+            -DZ_SOLO -DZ_U4=unsigned \
             -mno-bulk-memory -mno-simd128 -mno-atomics \
             -I"$ZDIR" -I"$SRC_DIR" -I"$GEN" \
             -c "$SRC_DIR/kwfex_zlib_fex_host_wasm.cpp" -o "$OBJ/host.o"
