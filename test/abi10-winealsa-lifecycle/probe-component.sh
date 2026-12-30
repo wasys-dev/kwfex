@@ -103,7 +103,7 @@ if ! (cd "$source_dir" && tools/make_requests) > "$out/source-prerequisites.log"
     printf blocked > "$out/status"
     exit 0
 fi
-if ! (cd "$source_dir" && python3 dlls/winevulkan/make_vulkan) > "$out/vulkan-generation.log" 2>&1; then
+if ! (cd "$source_dir" && python3 -c 'import importlib.util; p="dlls/winevulkan/make_vulkan"; s=importlib.util.spec_from_file_location("wine_make_vulkan",p); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); m.download_vk_xml("/tmp/wine-vulkan-vk.xml","vk.xml"); m.download_vk_xml("/tmp/wine-vulkan-video.xml","video.xml")' && python3 dlls/winevulkan/make_vulkan -x /tmp/wine-vulkan-vk.xml -X /tmp/wine-vulkan-video.xml) > "$out/vulkan-generation.log" 2>&1; then
     printf 'BLOCKER: pinned Wine Vulkan headers could not be generated for component configuration\n' >> "$out/summary.txt"
     tail -n 100 "$out/vulkan-generation.log" >> "$out/summary.txt"
     printf blocked > "$out/status"
