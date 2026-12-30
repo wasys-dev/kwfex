@@ -2,6 +2,11 @@
 name: Hybrid Linux build
 on:
   workflow_dispatch:
+    inputs:
+      limit_probe:
+        description: 'Build the H3 fixed-entry limit probe for CI'
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/hybrid.yml
@@ -24,6 +29,7 @@ jobs:
       KWFEX_CIR_TRIAL: '1'
       KWFEX_COMPARE_UPSTREAM: '1'
       KWFEX_H3_FIXED_ENTRIES: '1'
+      KWFEX_H3_LIMIT_PROBE: ${{ inputs.limit_probe && '1' || '0' }}
       BINARYEN_CORES: '2'
     steps:
       - uses: actions/checkout@v4

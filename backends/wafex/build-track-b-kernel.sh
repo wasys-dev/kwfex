@@ -386,7 +386,16 @@ for source in "${stack_bitcode_objects[@]}"; do
     echo "STACK_AUDIT_NO_FUNCTIONS $source"
   fi
 done
-"$tc/clang" "${common[@]}" -msimd128 -c "$here/wasm/abi10_cpu_backend.c" -o "$out/abi10_cpu_backend.o"
+# CI-only probe: compile just the ABI10 owner with the diagnostic enabled.
+limit_probe_flags=()
+if [[ ${KWFEX_H3_LIMIT_PROBE:-0} == 1 ]]; then
+  [[ ${KWFEX_H3_FIXED_ENTRIES:-0} == 1 && ${KWFEX_CIR_TRIAL:-0} == 1 ]] || {
+    echo "limit probe requires H3 fixed entries and CIR trial" >&2; exit 2;
+  }
+  limit_probe_flags=(-DKWFEX_H3_LIMIT_PROBE=1)
+  echo "H3_LIMIT_PROBE_BUILD enabled"
+fi
+"$tc/clang" "${common[@]}" "${limit_probe_flags[@]}" -msimd128 -c "$here/wasm/abi10_cpu_backend.c" -o "$out/abi10_cpu_backend.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/abi10_mm_glue.c" -o "$out/abi10_mm_glue.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/mm_invalidation.c" -o "$out/mm_invalidation.o"
 "$tc/clang" "${common[@]}" -c "$here/wasm/kwfex_abi10_forwarders.c" -o "$out/kwfex_abi10_forwarders.o"

@@ -21,6 +21,12 @@
 #ifndef KWFEX_H3_FIXED_ENTRIES
 #define KWFEX_H3_FIXED_ENTRIES 0
 #endif
+#ifndef KWFEX_H3_LIMIT_PROBE
+#define KWFEX_H3_LIMIT_PROBE 0
+#endif
+#if KWFEX_H3_LIMIT_PROBE && !KWFEX_H3_FIXED_ENTRIES
+#error KWFEX_H3_LIMIT_PROBE requires fixed entries
+#endif
 #if KWFEX_H3_FIXED_ENTRIES && \
     (!defined(WAFEX_PERSISTENT_DISPATCH_HOOKS_RECORD_CONSUMED_SIZE) || \
      !defined(KWFEX_EXT_CACHE_HAS_DEFER_COMPILE_HASH))
@@ -146,6 +152,28 @@ struct abi10_cpu_state {
 #if KWFEX_H3_FIXED_ENTRIES
 #include <FixedRegionEntryIndex.h>
 static struct WafexResidentRegions resident_regions;
+#if KWFEX_H3_LIMIT_PROBE
+// CI evidence only. A handle contains a 1-based slot and its generation.
+static uint64_t limit_probe_counts[11];
+static uint64_t limit_probe_latest[65536];
+static void limit_probe_install(uint64_t handle) {
+    const uint32_t slot = (uint32_t)handle;
+    if (slot && slot <= 65536u) limit_probe_latest[slot - 1u] = handle;
+}
+static int limit_probe_stale(uint64_t pc, uint64_t as_id, uint64_t mode, unsigned limit) {
+    struct WafexFixedRegionEntryHint hint;
+    if (!WafexFixedRegionEntryIndexLookup(&resident_regions.index, pc, as_id, mode, limit, &hint))
+        return 0;
+    const uint32_t slot = (uint32_t)hint.handle;
+    if (!slot || slot > 65536u) return 0;
+    const uint64_t latest = limit_probe_latest[slot - 1u];
+    if (!latest || latest == hint.handle ||
+        kwfex_slot_resolve(latest, 0) != SLOT_OK ||
+        kwfex_slot_resolve(hint.handle, 0) != SLOT_INVALID) return 0;
+    ++limit_probe_counts[8]; // a different generation is live in this slot
+    return 1;
+}
+#endif
 struct kwfex_fixed_grant {
     const unsigned char *page;
     uint64_t pc, pfn;
@@ -1718,6 +1746,29 @@ static int fixed_prepared(struct abi10_call *call, void *opaque, uint64_t pc,
 }
 #endif
 
+#if KWFEX_H3_LIMIT_PROBE
+// Call the real predicate only after the real request passed. Wrong limits
+// cannot arm a receipt or install a slot. This does not modify its inputs.
+static void limit_probe_prepared(struct abi10_call *call, void *opaque, uint64_t pc,
+                                 const unsigned char *bytes, unsigned length,
+                                 unsigned limit, unsigned writable) {
+    if (fixed_pending.decoded <= 1u || fixed_pending.decoded >= fixed_pending.limit) return;
+    ++limit_probe_counts[0]; // valid decoded < original compile cap
+    ++limit_probe_counts[3];
+    if (!fixed_prepared(call, opaque, pc, bytes, length, limit - 1u, writable))
+        ++limit_probe_counts[4];
+    else
+        ++limit_probe_counts[7];
+    if (fixed_pending.limit != ~0u) {
+        ++limit_probe_counts[5];
+        if (!fixed_prepared(call, opaque, pc, bytes, length, fixed_pending.limit + 1u, writable))
+            ++limit_probe_counts[6];
+        else
+            ++limit_probe_counts[7];
+    }
+}
+#endif
+
 static int mode0_install_module(void *user_data, const void *bytes,
                                 uint64_t length, uint64_t *out_handle,
                                 WafexSnapshotBlock *out_function,
@@ -1792,6 +1843,9 @@ static int mode0_install_module(void *user_data, const void *bytes,
 #endif
         return 0;
     }
+#if KWFEX_H3_LIMIT_PROBE
+    if (status == SLOT_OK) limit_probe_install(*out_handle);
+#endif
 #if KWFEX_FRAME_CERT_ENABLED
     if (frame_pending.owner == active_call && frame_pending.armed &&
         install_bytes == frame_pending.wasm && status == SLOT_OK &&
@@ -1851,6 +1905,9 @@ static int mode0_install_block(void *opaque, uint64_t guest_pc,
     struct abi10_call *fixed_call = active_call;
     if (fixed_call && fixed_pending.owner == fixed_call) {
         if (fixed_prepared(fixed_call, opaque, guest_pc, bytes, length, limit, writable)) {
+#if KWFEX_H3_LIMIT_PROBE
+            limit_probe_prepared(fixed_call, opaque, guest_pc, bytes, length, limit, writable);
+#endif
             fixed_pending.prepared = wafex_cache.prepared;
             fixed_pending.armed = 1u;
             fixed_pending.handle = fixed_pending.slot = 0u;
@@ -2281,6 +2338,9 @@ static void kwfex_record_fixed_region(uint64_t root_pc, unsigned decoded,
         decoded, consumed, offsets, count, handle, slot, compile_limit,
         fixed_pending.input, fixed_pending.source_length);
     if (resident_regions.installed == before) return;
+#if KWFEX_H3_LIMIT_PROBE
+    if (fixed_pending.decoded < fixed_pending.limit) ++limit_probe_counts[1];
+#endif
     warm_trace_step(5u);
     uint64_t accepted = 0;
     for (uint64_t candidates = fixed_pending.offered; candidates; candidates >>= 16) {
@@ -2298,6 +2358,9 @@ static void kwfex_record_fixed_region(uint64_t root_pc, unsigned decoded,
 
 __attribute__((export_name("kwfex_abi10_fixed_entry_stats")))
 uint64_t kwfex_abi10_fixed_entry_stats(unsigned index) {
+#if KWFEX_H3_LIMIT_PROBE
+    if (index >= 32u && index < 43u) return limit_probe_counts[index - 32u];
+#endif
     switch (index) {
     case 0: return resident_regions.installed;
     case 1: return resident_regions.hints;
@@ -2335,18 +2398,31 @@ static int mode0_fixed_lookup(void *opaque, uint64_t pc, unsigned limit,
     const struct kwfex_fixed_grant *g = &active_call->fixed_grant;
     if (g->valid && g->pc == pc && g->epoch.as_id == wafex_cache.prepared.as_id &&
         g->pfn == wafex_cache.prepared.pages[0].phys_pfn &&
-        fixed_epoch_equal(g->epoch, kwfex_mm_epoch(active_call->tracker)) &&
-        WafexLookupResident(&resident_regions, &wafex_cache, pc, limit, g->page,
-                            handle, slot, fn, count)) {
-        const uint64_t root = WafexFixedProof(&resident_regions, *slot)->root_pc;
-        for (uint64_t matches = warm_offsets[*slot % WAFEX_FIXED_RECEIPTS]; matches; matches >>= 16) {
-            if (pc - root == (uint16_t)matches) {
-                ++warm_hits;
-                break;
-            }
+        fixed_epoch_equal(g->epoch, kwfex_mm_epoch(active_call->tracker))) {
+#if KWFEX_H3_LIMIT_PROBE
+        const int stale = limit_probe_stale(pc, wafex_cache.prepared.as_id,
+                                            wafex_cache.prepared.mode, limit);
+#endif
+        const int found = WafexLookupResident(&resident_regions, &wafex_cache, pc, limit, g->page,
+                                              handle, slot, fn, count);
+#if KWFEX_H3_LIMIT_PROBE
+        if (stale) {
+            if (found) ++limit_probe_counts[10]; // stale hint unexpectedly accepted
+            else ++limit_probe_counts[9];
         }
-        *writable = 0u;
-        return WafexPersistentBlockReady;
+        if (found && *count < limit) ++limit_probe_counts[2];
+#endif
+        if (found) {
+            const uint64_t root = WafexFixedProof(&resident_regions, *slot)->root_pc;
+            for (uint64_t matches = warm_offsets[*slot % WAFEX_FIXED_RECEIPTS]; matches; matches >>= 16) {
+                if (pc - root == (uint16_t)matches) {
+                    ++warm_hits;
+                    break;
+                }
+            }
+            *writable = 0u;
+            return WafexPersistentBlockReady;
+        }
     }
     return result;
 }
@@ -2388,6 +2464,10 @@ static int initialize_mode0_cache(void) {
     persistent_hooks.install_block = mode0_install_block;
 #if KWFEX_H3_FIXED_ENTRIES
     WafexFixedRegionEntryIndexClear(&resident_regions.index);
+#if KWFEX_H3_LIMIT_PROBE
+    __builtin_memset(limit_probe_counts, 0, sizeof(limit_probe_counts));
+    __builtin_memset(limit_probe_latest, 0, sizeof(limit_probe_latest));
+#endif
     persistent_hooks.lookup_block = mode0_fixed_lookup;
 #endif
     // SetDirectChaining takes only the adapter's boolean. SnapshotDispatch
@@ -2514,6 +2594,9 @@ static enum WafexInstallStatus install_snapshot(
         release_module();
         goto close_window;
     }
+#if KWFEX_H3_LIMIT_PROBE
+    limit_probe_install(call->handle);
+#endif
     out->block = checked;
     out->count = instruction_count;
     result = WafexInstalled;
