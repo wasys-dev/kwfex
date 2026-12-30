@@ -33,8 +33,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          MODE="abba"
-          ART_A="18191051583"
+          MODE="prof"
+          ART_A="18197353342"
           ART_B="18195058541"
           BASE="$RUNNER_TEMP/z3-w503"
           mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/wa"
@@ -120,7 +120,7 @@ jobs:
                 exit 1
               }
             python3 "$BASE/sum.py" "$od/z2-census.json"
-            grep "Z3_GENIR_PROF" "$od/stderr.log" || true
+            grep -E "Z3_GENIR_PROF|Z3_W509_PROF" "$od/stderr.log" || true
           }
           if [[ "$MODE" == "prof" ]]; then
             echo "=== Z3 W503 PROF ==="
