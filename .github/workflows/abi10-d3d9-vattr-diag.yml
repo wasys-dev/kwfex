@@ -112,9 +112,22 @@ jobs:
           test "$WANT_MAN_SHA" = "$GOT_MAN_SHA"
           echo "DIAG_MANIFEST_SHA256_OK=$GOT_MAN_SHA"
           node --experimental-strip-types -e '
-            import fs from "node:fs";
-            import { loadAndVerifyAbi10Manifest } from "./vendor/z2-wasys/integration/abi10-dxvk-browser/abi10-dxvk-manifest.mjs";
-            const m = loadAndVerifyAbi10Manifest("./out/diag-bundle/abi10-bundle-manifest.json", "./out/diag-bundle");
+            import { createHash } from "node:crypto";
+            import { createReadStream, readFileSync, statSync } from "node:fs";
+            import { resolve } from "node:path";
+            import { validateAbi10ManifestObject } from "./vendor/z2-wasys/integration/abi10-dxvk-browser/abi10-dxvk-manifest.mjs";
+            const bundle = resolve("./out/diag-bundle");
+            const m = JSON.parse(readFileSync(resolve(bundle, "abi10-bundle-manifest.json"), "utf8"));
+            const v = validateAbi10ManifestObject(m);
+            if (!v.ok) throw new Error("manifest invalid: " + v.errors.join(", "));
+            for (const [k, entry] of Object.entries(m.assets)) {
+              const p = resolve(bundle, entry.path);
+              const h = createHash("sha256");
+              for await (const chunk of createReadStream(p)) h.update(chunk);
+              const got = h.digest("hex");
+              if (got !== entry.sha256.toLowerCase()) throw new Error(`asset ${k} sha256 mismatch: ${got} != ${entry.sha256}`);
+              console.log(`VERIFIED asset=${k} bytes=${statSync(p).size} sha256=${got}`);
+            }
             console.log("DIAG_BUNDLE_VERIFIED abi=" + m.abi + " arch=" + m.guestArch + " dxvk=" + m.dxvkVersion);
           '
           build=vendor/unkernel/vendor/build
