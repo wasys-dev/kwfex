@@ -13,8 +13,11 @@
 #define TEST_MAX_SPANS 512u
 #define TEST_PAGE_COUNT 4u
 #define TEST_BORROW_MEMORY_SIZE (1024u * 1024u + 4096u)
+#define TEST_FRAME_VA_P0 UINT64_C(0x600000)
+#define TEST_FRAME_POISON_SIZE 16u
 
 static uint8_t test_borrow_memory[TEST_BORROW_MEMORY_SIZE];
+static uint8_t test_frame_storage[2u * 4096u + 2u * TEST_FRAME_POISON_SIZE];
 
 struct mock_page {
 	int present;
@@ -37,6 +40,9 @@ struct mock_cpu {
 	uint32_t revoke_after_call;
 	uint32_t revoke_page;
 	uint32_t revoke_action;
+	int null_page_unmapped;
+	int borrow_any_user_mapping;
+	int return_null_on_resolve;
 	const uint8_t *borrow_memory;
 	uint64_t borrow_memory_base;
 	uint64_t borrow_memory_length;
@@ -64,6 +70,26 @@ struct mock_consumer {
 	struct mock_cpu *revoke_cpu;
 	uint32_t revoke_after_call;
 	uint32_t revoke_page;
+};
+
+struct frame_fixture {
+	uint8_t *frame0;
+	uint8_t *frame1;
+	uint32_t read_calls;
+	uint32_t resolve_calls;
+	uint64_t bytes_copied;
+	uint64_t fault_addr;
+	uint32_t fault_access;
+	uint64_t resolve_addr[4];
+	uint32_t resolve_len[4];
+};
+
+struct frame_consumer {
+	struct frame_fixture *fixture;
+	uint64_t next_guest_addr;
+	uint32_t calls;
+	uint64_t bytes_consumed;
+	uint32_t mismatches;
 };
 
 typedef int (*test_z2_consume_fn)(void *consume_context,
@@ -184,6 +210,9 @@ static int mock_cpu_read_span(void *context, uint64_t guest_addr,
 		cpu->span_len[call] = length;
 		cpu->span_dest[call] = destination;
 	}
+	if (cpu->null_page_unmapped && guest_addr <
+	    KWFEX_GUEST_MEMORY_PAGE_SIZE_V1)
+		failed = 1;
 	if (cpu->page_model_enabled) {
 		if (guest_addr < TEST_BASE) {
 			failed = 1;
@@ -239,7 +268,21 @@ static int mock_cpu_resolve_readonly(void *context, uint64_t guest_addr,
 		cpu->borrow_span_addr[call] = guest_addr;
 		cpu->borrow_span_len[call] = length;
 	}
-	if (guest_addr < cpu->borrow_memory_base) {
+	if (cpu->return_null_on_resolve) {
+		*host_span = NULL;
+		return 0;
+	}
+	if (cpu->borrow_any_user_mapping) {
+		if (cpu->null_page_unmapped && guest_addr <
+		    KWFEX_GUEST_MEMORY_PAGE_SIZE_V1) {
+			failed = 1;
+			offset = 0u;
+		} else {
+			*host_span = cpu->borrow_memory +
+				(guest_addr & (KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - 1u));
+			return 0;
+		}
+	} else if (guest_addr < cpu->borrow_memory_base) {
 		failed = 1;
 		offset = 0u;
 	} else {
@@ -294,6 +337,101 @@ static int mock_consume_span(void *context, const uint8_t *host_span,
 	if (call == consumer->abort_on_call)
 		return consumer->abort_status;
 	return 0;
+}
+
+static int frame_read_span(void *context, uint64_t guest_addr, uint32_t length,
+			   uint8_t *destination)
+{
+	struct frame_fixture *fixture = (struct frame_fixture *)context;
+	uint64_t relative;
+	uint64_t page_offset;
+	uint8_t *frame;
+	uint32_t i;
+
+	fixture->read_calls++;
+	if (!destination || guest_addr < TEST_FRAME_VA_P0 || length == 0u)
+		return 1;
+	relative = guest_addr - TEST_FRAME_VA_P0;
+	if (relative >= 2u * KWFEX_GUEST_MEMORY_PAGE_SIZE_V1)
+		return 1;
+	page_offset = relative & (KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - 1u);
+	if ((uint64_t)length > KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - page_offset)
+		return 1;
+	frame = relative < KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 ?
+		fixture->frame0 : fixture->frame1;
+	for (i = 0; i < length; ++i)
+		destination[i] = frame[page_offset + i];
+	fixture->bytes_copied += length;
+	return 0;
+}
+
+static int frame_resolve_readonly(void *context, uint64_t guest_addr,
+				  uint32_t length, const uint8_t **host_span)
+{
+	struct frame_fixture *fixture = (struct frame_fixture *)context;
+	uint64_t relative;
+	uint64_t page_offset;
+	const uint8_t *frame;
+	uint32_t call = fixture->resolve_calls++;
+
+	if (call < 4u) {
+		fixture->resolve_addr[call] = guest_addr;
+		fixture->resolve_len[call] = length;
+	}
+	if (!host_span || guest_addr < TEST_FRAME_VA_P0 || length == 0u)
+		return 1;
+	relative = guest_addr - TEST_FRAME_VA_P0;
+	if (relative >= 2u * KWFEX_GUEST_MEMORY_PAGE_SIZE_V1)
+		return 1;
+	page_offset = relative & (KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - 1u);
+	if ((uint64_t)length > KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - page_offset)
+		return 1;
+	frame = relative < KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 ?
+		fixture->frame0 : fixture->frame1;
+	*host_span = frame + page_offset;
+	return 0;
+}
+
+static int frame_consume(void *context, const uint8_t *host_span,
+			 uint32_t span_len)
+{
+	struct frame_consumer *consumer = (struct frame_consumer *)context;
+	uint32_t i;
+
+	if (!host_span || span_len == 0u)
+		return 1;
+	for (i = 0; i < span_len; ++i) {
+		uint64_t guest_addr = consumer->next_guest_addr + i;
+		uint64_t relative = guest_addr - TEST_FRAME_VA_P0;
+		const uint8_t *frame = relative < KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 ?
+			consumer->fixture->frame0 : consumer->fixture->frame1;
+		uint64_t frame_offset = relative &
+			(KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - 1u);
+
+		if (host_span[i] != frame[frame_offset])
+			consumer->mismatches++;
+	}
+	consumer->next_guest_addr += span_len;
+	consumer->calls++;
+	consumer->bytes_consumed += span_len;
+	return 0;
+}
+
+static void setup_frame_fixture(struct frame_fixture *fixture)
+{
+	uint32_t i;
+
+	memset(fixture, 0, sizeof(*fixture));
+	fixture->frame0 = test_frame_storage;
+	fixture->frame1 = test_frame_storage + 4096u + TEST_FRAME_POISON_SIZE;
+	fixture->fault_addr = UINT64_C(0xdecafbad01234567);
+	fixture->fault_access = UINT32_C(0x76543210);
+	for (i = 0; i < 4096u; ++i) {
+		fixture->frame0[i] = (uint8_t)(3u + i * 17u);
+		fixture->frame1[i] = (uint8_t)(0x51u + i * 29u);
+	}
+	memset(test_frame_storage + 4096u, 0xa5, TEST_FRAME_POISON_SIZE);
+	memset(fixture->frame1 + 4096u, 0xa5, TEST_FRAME_POISON_SIZE);
 }
 
 static int run_borrow_sequence(test_z2_borrow_fn borrow, void *borrow_context,
@@ -1108,6 +1246,198 @@ static int test_borrow_revocation_and_consumer_abort(void)
 	return 0;
 }
 
+static int test_read_translation_matrix(void)
+{
+	static const struct {
+		uint64_t guest_addr;
+		uint32_t length;
+		enum kwfex_guest_read_span_result_v1 expected;
+	} rejected[] = {
+		{ UINT64_C(0x00007fffffffffff), 2u,
+		  KWFEX_GUEST_SPAN_NOT_USER_ADDRESS_V1 },
+		{ UINT64_C(0x0000800000000000), 1u,
+		  KWFEX_GUEST_SPAN_NOT_USER_ADDRESS_V1 },
+		{ UINT64_C(0x0000fffffffff000), 1u,
+		  KWFEX_GUEST_SPAN_NOT_USER_ADDRESS_V1 },
+		{ UINT64_C(0xffff7fffffffffff), 1u,
+		  KWFEX_GUEST_SPAN_NOT_USER_ADDRESS_V1 },
+		{ UINT64_C(0xffff800000000000), 1u,
+		  KWFEX_GUEST_SPAN_NOT_USER_ADDRESS_V1 },
+		{ UINT64_MAX, 1u, KWFEX_GUEST_SPAN_ADDR_OVERFLOW_V1 },
+	};
+	struct mock_cpu cpu;
+	struct kwfex_guest_span_reader_v1 reader;
+	struct kwfex_guest_borrow_context_v1 borrow_context;
+	struct mock_consumer consumer;
+	uint8_t copy_destination[4096];
+	uint64_t old_fault_addr;
+	uint32_t old_fault_access;
+	unsigned int i;
+
+	/* Copy adapter: final mapped user page and exact final user byte succeed. */
+	reset_cpu(&cpu);
+	reader = make_reader(&cpu);
+	memset(copy_destination, 0xa5, sizeof(copy_destination));
+	old_fault_addr = cpu.fault_addr;
+	old_fault_access = cpu.fault_access;
+	CHECK(kwfex_guest_read_span_checked_v1(
+		      &reader, UINT64_C(0x00007ffffffff000), 4096u,
+		      copy_destination) == KWFEX_GUEST_SPAN_OK_V1);
+	CHECK(copy_destination[0] == byte_at(UINT64_C(0x00007ffffffff000)));
+	CHECK(copy_destination[4095] == byte_at(UINT64_C(0x00007fffffffffff)));
+	CHECK(kwfex_guest_read_span_adapter_v1(
+		      &reader, UINT64_C(0x00007fffffffffff), 1u,
+		      copy_destination) == 0);
+	CHECK(cpu.calls == 2u && cpu.bytes_copied == 4097u);
+	CHECK(kwfex_guest_read_span_adapter_v1(
+		      &reader, UINT64_C(0x00007fffffffffff), 2u,
+		      copy_destination) != 0);
+	CHECK(cpu.calls == 2u && cpu.bytes_copied == 4097u);
+	CHECK(cpu.fault_addr == old_fault_addr &&
+	      cpu.fault_access == old_fault_access);
+
+	for (i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
+		CHECK(kwfex_guest_read_span_checked_v1(
+			      &reader, rejected[i].guest_addr, rejected[i].length,
+			      copy_destination) == rejected[i].expected);
+		CHECK(cpu.calls == 2u && cpu.bytes_copied == 4097u);
+		CHECK(cpu.fault_addr == old_fault_addr &&
+		      cpu.fault_access == old_fault_access);
+	}
+	memset(copy_destination, 0xa5, sizeof(copy_destination));
+	cpu.null_page_unmapped = 1;
+	CHECK(kwfex_guest_read_span_checked_v1(
+		      &reader, 0u, 1u, copy_destination) ==
+	      KWFEX_GUEST_SPAN_GUEST_FAULT_V1);
+	CHECK(cpu.calls == 3u && cpu.bytes_copied == 4097u);
+	CHECK(copy_destination[0] == 0xa5 &&
+	      cpu.fault_addr == old_fault_addr &&
+	      cpu.fault_access == old_fault_access);
+
+	/* Borrow adapter: equivalent upper-boundary successes, with no copy. */
+	reset_cpu(&cpu);
+	setup_mock_borrow_memory(&cpu, 0u, 4096u);
+	cpu.borrow_any_user_mapping = 1;
+	setup_borrow_context(&cpu, &borrow_context, 0u);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	old_fault_addr = cpu.fault_addr;
+	old_fault_access = cpu.fault_access;
+	CHECK(kwfex_guest_borrow_span_v1(
+		      &borrow_context, UINT64_C(0x00007ffffffff000), 4096u,
+		      mock_consume_span, &consumer) == 0);
+	CHECK(kwfex_guest_borrow_span_v1(
+		      &borrow_context, UINT64_C(0x00007fffffffffff), 1u,
+		      mock_consume_span, &consumer) == 0);
+	CHECK(cpu.borrow_resolve_calls == 2u && consumer.calls == 2u);
+	CHECK(consumer.bytes_consumed == 4097u && cpu.bytes_copied == 0u);
+	for (i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
+		CHECK(kwfex_guest_borrow_span_v1(
+			      &borrow_context, rejected[i].guest_addr,
+			      rejected[i].length, mock_consume_span,
+			      &consumer) != 0);
+		CHECK(cpu.borrow_resolve_calls == 2u && consumer.calls == 2u);
+		CHECK(cpu.fault_addr == old_fault_addr &&
+		      cpu.fault_access == old_fault_access);
+	}
+	cpu.null_page_unmapped = 1;
+	CHECK(kwfex_guest_borrow_span_v1(&borrow_context, 0u, 1u,
+					 mock_consume_span, &consumer) != 0);
+	CHECK(cpu.borrow_resolve_calls == 3u && consumer.calls == 2u);
+	CHECK(consumer.bytes_consumed == 4097u && cpu.bytes_copied == 0u);
+	CHECK(cpu.fault_addr == old_fault_addr &&
+	      cpu.fault_access == old_fault_access);
+
+	/* A buggy resolver returning rc=0 with NULL is rejected before consume. */
+	cpu.null_page_unmapped = 0;
+	cpu.return_null_on_resolve = 1;
+	CHECK(kwfex_guest_borrow_span_v1(&borrow_context, TEST_BASE, 1u,
+					 mock_consume_span, &consumer) != 0);
+	CHECK(cpu.borrow_resolve_calls == 4u && consumer.calls == 2u);
+	CHECK(consumer.bytes_consumed == 4097u && cpu.bytes_copied == 0u);
+	CHECK(cpu.fault_addr == old_fault_addr &&
+	      cpu.fault_access == old_fault_access);
+	return 0;
+}
+
+static int test_discontiguous_physical_frames_and_canaries(void)
+{
+	struct frame_fixture fixture;
+	struct kwfex_guest_span_reader_v1 reader;
+	struct kwfex_guest_borrow_context_v1 borrow_context;
+	struct frame_consumer consumer;
+	uint8_t last_byte = 0u;
+	uint8_t crossing[2] = { 0x7cu, 0x7du };
+	uint32_t i;
+
+	setup_frame_fixture(&fixture);
+	CHECK(fixture.frame1 - fixture.frame0 > 4096);
+	reader.context = &fixture;
+	reader.read_span = frame_read_span;
+	CHECK(kwfex_guest_read_span_checked_v1(
+		      &reader, TEST_FRAME_VA_P0 + 4095u, 1u,
+		      &last_byte) == KWFEX_GUEST_SPAN_OK_V1);
+	CHECK(last_byte == fixture.frame0[4095] && last_byte != 0xa5u);
+	CHECK(fixture.read_calls == 1u && fixture.bytes_copied == 1u);
+	CHECK(kwfex_guest_read_span_checked_v1(
+		      &reader, TEST_FRAME_VA_P0 + 4095u, 2u,
+		      crossing) == KWFEX_GUEST_SPAN_BOUNDS_EXCEEDED_V1);
+	CHECK(fixture.read_calls == 1u && crossing[0] == 0x7cu &&
+	      crossing[1] == 0x7du);
+	CHECK(fixture.fault_addr == UINT64_C(0xdecafbad01234567) &&
+	      fixture.fault_access == UINT32_C(0x76543210));
+
+	borrow_context.resolver_context = &fixture;
+	borrow_context.resolve_readonly = frame_resolve_readonly;
+	borrow_context.compat_mode = 0u;
+	consumer.fixture = &fixture;
+	consumer.next_guest_addr = TEST_FRAME_VA_P0 + 4095u;
+	consumer.calls = 0u;
+	consumer.bytes_consumed = 0u;
+	consumer.mismatches = 0u;
+	CHECK(kwfex_guest_borrow_span_v1(
+		      &borrow_context, TEST_FRAME_VA_P0 + 4095u, 2u,
+		      frame_consume, &consumer) != 0);
+	CHECK(fixture.resolve_calls == 0u && consumer.calls == 0u &&
+	      consumer.bytes_consumed == 0u);
+	CHECK(fixture.fault_addr == UINT64_C(0xdecafbad01234567) &&
+	      fixture.fault_access == UINT32_C(0x76543210));
+	CHECK(kwfex_guest_borrow_span_v1(
+		      &borrow_context, TEST_FRAME_VA_P0 + 4095u, 1u,
+		      frame_consume, &consumer) == 0);
+	CHECK(fixture.resolve_calls == 1u && consumer.calls == 1u &&
+	      consumer.bytes_consumed == 1u && consumer.mismatches == 0u);
+	CHECK(fixture.fault_addr == UINT64_C(0xdecafbad01234567) &&
+	      fixture.fault_access == UINT32_C(0x76543210));
+	CHECK(fixture.resolve_addr[0] == TEST_FRAME_VA_P0 + 4095u &&
+	      fixture.resolve_len[0] == 1u);
+
+	consumer.next_guest_addr = TEST_FRAME_VA_P0 + 4089u;
+	consumer.calls = 0u;
+	consumer.bytes_consumed = 0u;
+	consumer.mismatches = 0u;
+	fixture.resolve_calls = 0u;
+	CHECK(run_borrow_sequence(kwfex_guest_borrow_span_v1, &borrow_context,
+				  frame_consume, &consumer,
+				  TEST_FRAME_VA_P0 + 4089u, 4097u, 4096u) == 0);
+	CHECK(fixture.resolve_calls == 2u && consumer.calls == 2u);
+	CHECK(fixture.resolve_addr[0] == TEST_FRAME_VA_P0 + 4089u &&
+	      fixture.resolve_len[0] == 7u);
+	CHECK(fixture.resolve_addr[1] == TEST_FRAME_VA_P0 + 4096u &&
+	      fixture.resolve_len[1] == 4090u);
+	CHECK(consumer.bytes_consumed == 4097u && consumer.mismatches == 0u);
+	CHECK(fixture.bytes_copied == 1u);
+	CHECK(fixture.fault_addr == UINT64_C(0xdecafbad01234567) &&
+	      fixture.fault_access == UINT32_C(0x76543210));
+	for (i = 0; i < TEST_FRAME_POISON_SIZE; ++i) {
+		CHECK(test_frame_storage[4096u + i] == 0xa5u);
+		CHECK(fixture.frame1[4096u + i] == 0xa5u);
+	}
+	return 0;
+}
+
 int main(void)
 {
 	if (test_single_span_and_exact_boundaries() ||
@@ -1121,12 +1451,15 @@ int main(void)
 	    test_mid_span_revocation_and_fresh_remap() ||
 	    test_borrow_signature_and_zero_copy_sequences() ||
 	    test_borrow_invalid_permission_and_demand_faults() ||
-	    test_borrow_revocation_and_consumer_abort())
+	    test_borrow_revocation_and_consumer_abort() ||
+	    test_read_translation_matrix() ||
+	    test_discontiguous_physical_frames_and_canaries())
 		return 1;
 	puts("KWFEX_GUEST_MEMORY_DEMAND_MATRIX_PASS");
 	puts("KWFEX_GUEST_MEMORY_PTE_U_COMPAT_PASS");
 	puts("KWFEX_GUEST_MEMORY_SMP_REVOKE_REMAP_MODEL_PASS");
 	puts("KWFEX_GUEST_MEMORY_BORROW_V1_PASS");
+	puts("KWFEX_GUEST_MEMORY_READ_TRANSLATION_MATRIX_PASS");
 	puts("KWFEX_GUEST_MEMORY_V1_PASS");
 	return 0;
 }
