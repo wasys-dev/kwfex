@@ -66,13 +66,19 @@ const provenancePath = exactlyOne((await filesUnder(rootfsDir))
   .filter((file) => path.basename(file) === 'rootfs.provenance.json'), 'Z3 stage provenance');
 const rootfsSha = await digest(rootfs);
 const baseSha = await digest(baseImage);
+const baseSourceSha = await digest(baseSourcePath);
+const baseSums = (await readFile(path.join(baseDir, 'SHA256SUMS'), 'utf8')).split(/\r?\n/);
+assert.ok(baseSums.includes(`${baseSha}  base.oci.tar`), 'base OCI digest mismatched SHA256SUMS');
+assert.ok(baseSums.includes(`${baseSourceSha}  base-source.json`), 'base source digest mismatched SHA256SUMS');
 const provenance = JSON.parse(await readFile(provenancePath, 'utf8'));
 assert.equal(provenance.schemaVersion, 2);
 assert.equal(provenance.arch, 'x86_64');
 assert.equal(provenance.loaderProof?.ok, true);
 assert.equal(provenance.output?.sha256, rootfsSha);
-assert.equal(provenance.baseRootfs?.sha256, baseSha);
+assert.equal(provenance.baseRootfs?.format, 'oci-layout-dir');
+assert.equal(provenance.baseRootfs?.sha256 ?? null, null);
 assert.equal(provenance.baseRootfs?.ociProvenance?.architecture, 'amd64');
+assert.match(provenance.baseRootfs?.ociProvenance?.indexDigest ?? '', /^sha256:[a-f0-9]{64}$/);
 
 const linuxFiles = await filesUnder(linuxDir);
 const cpuFiles = await filesUnder(cpuDir);

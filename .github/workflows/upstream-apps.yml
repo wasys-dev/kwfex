@@ -71,6 +71,8 @@ jobs:
             --output "type=oci,dest=$base/base.oci.tar" \
             --file "$base/Dockerfile" \
             "$work/context"
+          mkdir -p "$base/oci-layout"
+          tar -xf "$base/base.oci.tar" -C "$base/oci-layout"
 
           cp vendor/wasys-c3/integration/upstream-apps/guest/init "$overlay/init"
           cp vendor/wasys-c3/integration/upstream-apps/guest/python-workload.py "$overlay/opt/c3-upstream-apps/"
@@ -92,7 +94,7 @@ jobs:
           JSON
 
           node vendor/wasys-z3/integration/upstream-distro/stage-x86_64-alpine.mjs \
-            --base "$base/base.oci.tar" \
+            --base "$base/oci-layout" \
             --overlay "$overlay" \
             --manifest vendor/wasys-z3/integration/upstream-distro/manifest.json \
             --add-dev-console \
@@ -115,7 +117,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: c3-upstream-apps-base-${{ github.sha }}
-          path: ${{ runner.temp }}/c3-upstream-stage/base/
+          path: |
+            ${{ runner.temp }}/c3-upstream-stage/base/base.oci.tar
+            ${{ runner.temp }}/c3-upstream-stage/base/base-source.json
+            ${{ runner.temp }}/c3-upstream-stage/base/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
       - id: upload-rootfs
@@ -213,6 +218,7 @@ jobs:
             ${{ runner.temp }}/c3-upstream-results/
             ${{ runner.temp }}/c3-upstream-run-manifest.json
             ${{ runner.temp }}/c3-upstream-base/SHA256SUMS
-            ${{ runner.temp }}/c3-upstream-rootfs/SHA256SUMS
+            ${{ runner.temp }}/c3-upstream-rootfs/rootfs/SHA256SUMS
+            ${{ runner.temp }}/c3-upstream-rootfs/rootfs/rootfs.provenance.json
           if-no-files-found: warn
           retention-days: 7
