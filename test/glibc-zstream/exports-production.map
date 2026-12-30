@@ -1,0 +1,18 @@
+{
+  global:
+    deflateInit2_;
+    inflateInit2_;
+    deflate;
+    inflate;
+    deflateEnd;
+    inflateEnd;
+    deflateReset;
+    inflateReset;
+    inflateReset2;
+    deflateSetDictionary;
+    inflateSetDictionary;
+    deflateCopy;
+    inflateCopy;
+  local:
+    *;
+};
