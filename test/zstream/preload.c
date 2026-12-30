@@ -81,8 +81,9 @@ static int issue(uint64_t token, unsigned cmd, const void *input, unsigned ni,
 }
 
 static int start(z_streamp z,int def,int bits,int level,const char *ver,int size) {
+    const int automatic=unpack && !def && (bits==32 || bits==47);
     if (!enabled || (def && unpack) || !lib || !z || !ver || ver[0]!=ZLIB_VERSION[0] ||
-        size!=sizeof(*z) || (bits!=15 && bits!=-15 && bits!=31 && !(unpack && !def && bits==47)) ||
+        size!=sizeof(*z) || (bits!=15 && bits!=-15 && bits!=31 && !automatic) ||
         level < -1 || level > 9) return 0;
     for (unsigned i=0;i<4;i++) {
         struct slot *s=&slots[i];
@@ -103,7 +104,7 @@ static int start(z_streamp z,int def,int bits,int level,const char *ver,int size
         z->msg=NULL;
         z->data_type=Z_UNKNOWN;
         z->adler=r.check;
-        if (bits==47) autodetect++;
+        if (automatic) autodetect++;
         counts[def?DEFLATERS:INFLATERS]++;
         return 1;
     }

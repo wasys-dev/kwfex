@@ -30,14 +30,14 @@ def measure(name, cmd, root=None, expected=None):
         if mode == "copy":
             assert loans == used == 0, detail
         if name == "members":
-            assert auto == 1 and resets == 2 and c[1] == 1, (detail, counts)
+            assert auto == 2 and resets == 4 and c[1] == 2, (detail, counts)
             if mode == "borrow":
-                assert loans == 3 and used > 0, detail
+                assert loans == 6 and used > 0, detail
         assert len(c) == 11 and c[0] == 0 and c[1] == c[2], c
         if name in ("pip","npm-tar","npm-install"):
             assert c[1] and c[4] and c[9] and c[10], c
         if name.startswith("npm-"):
-            assert auto > 0, (detail, counts)
+            assert auto == c[1] and c[3] == 0, (detail, counts)
         if name == "pip":
             if mode == "borrow":
                 assert loans and 0 < used <= c[9], detail

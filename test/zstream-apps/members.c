@@ -8,9 +8,9 @@
 static _Alignas(4096) unsigned char input[4096];
 static unsigned char output[4096];
 static const char payload[]="first gzip, then a zlib member";
-int main(void) {
+static void check(int bits) {
     z_stream dec={0};
-    assert(inflateInit2(&dec,47)==Z_OK);
+    assert(inflateInit2(&dec,bits)==Z_OK);
     for (int i=0;i<3;i++) {
         if (i) assert(inflateReset(&dec)==Z_OK);
         assert(dec.total_in==0 && dec.total_out==0);
@@ -34,6 +34,10 @@ int main(void) {
         assert(output[sizeof(payload)]==0xa5);
     }
     assert(inflateEnd(&dec)==Z_OK);
+}
+int main(void) {
+    check(32);
+    check(47);
     puts("MEMBERS_OK");
     return 0;
 }
