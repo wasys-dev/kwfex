@@ -508,6 +508,13 @@ uint64_t kwfex_abi10_warm_targets(uint64_t pc) {
     if (!fixed_pending.open || !active_call || fixed_pending.owner != active_call ||
         fixed_pending.invalid || fixed_pending.pc != pc || fixed_pending.limit <= 1u ||
         !cir_sidecar.compile_window_open || !cir_sidecar.jit_busy) return 0;
+    // Only a real promotion should pay to form a larger region. In particular
+    // unsupported cold operations, evictions and forced retries can all enter
+    // the normal compiler without ever reaching the execution threshold.
+    // The promotion stays pending until the dispatcher's successful install.
+    if (!cir_sidecar.pending_promote_valid || cir_sidecar.pending_promote_pc != pc ||
+        cir_sidecar.pending_promote_asid != fixed_pending.epoch.as_id ||
+        cir_sidecar.force_jit_retry_valid) return 0;
     uint32_t offsets[4];
     const unsigned n = WafexCirWarmTargets(&cir_sidecar, fixed_pending.epoch.as_id,
         fixed_pending.pfn, pc, fixed_pending.input, fixed_pending.source_length, offsets, 4);
