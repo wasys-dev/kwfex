@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: MIT
+name: Thunk client buffer staging
+on:
+  push:
+    branches: [codex/c2-client-buffer-staging]
+    paths:
+      - 'thunk/guest-memory/**'
+      - '.github/workflows/thunk-client-buffer.yml'
+  pull_request:
+    paths:
+      - 'thunk/guest-memory/**'
+      - '.github/workflows/thunk-client-buffer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thunk-client-buffer-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  client-buffer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run typed client-buffer conformance suite
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kwfex-client-buffer"
+          mkdir -p "$out"
+          "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I thunk/guest-memory \
+            thunk/guest-memory/test_kwfex_client_buffer_v1.c \
+            thunk/guest-memory/kwfex_client_buffer_v1.c \
+            thunk/guest-memory/kwfex_guest_memory_v1.c \
+            thunk/guest-memory/kwfex_guest_write_span_v1.c \
+            -o "$out/test-client-buffer-v1"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            "$out/test-client-buffer-v1" | tee "$out/stdout.txt"
+          grep -qF KWFEX_CLIENT_BUFFER_STAGING_V1_PASS "$out/stdout.txt"
+          cat "$out/stdout.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile and run ALSA, libpng, and Vulkan consumer-shape tests
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kwfex-client-buffer"
+          "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I thunk/guest-memory \
+            thunk/guest-memory/test_kwfex_client_buffer_consumers_v1.c \
+            thunk/guest-memory/kwfex_client_buffer_v1.c \
+            thunk/guest-memory/kwfex_guest_memory_v1.c \
+            thunk/guest-memory/kwfex_guest_write_span_v1.c \
+            -o "$out/test-client-buffer-consumers-v1"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            "$out/test-client-buffer-consumers-v1" | tee "$out/consumers.txt"
+          grep -qF KWFEX_CLIENT_BUFFER_CONSUMERS_V1_PASS "$out/consumers.txt"
+          cat "$out/consumers.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile and run deterministic 2500-operation lifecycle stress
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kwfex-client-buffer"
+          "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I thunk/guest-memory \
+            thunk/guest-memory/test_kwfex_client_buffer_fuzz_v1.c \
+            thunk/guest-memory/kwfex_client_buffer_v1.c \
+            thunk/guest-memory/kwfex_guest_memory_v1.c \
+            thunk/guest-memory/kwfex_guest_write_span_v1.c \
+            -o "$out/test-client-buffer-fuzz-v1"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            "$out/test-client-buffer-fuzz-v1" | tee "$out/fuzz.txt"
+          grep -qF KWFEX_CLIENT_BUFFER_FUZZ_V1_PASS "$out/fuzz.txt"
+          cat "$out/fuzz.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Record sanitized consumer conformance report
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kwfex-client-buffer"
+          cat > "$out/conformance.json" <<EOF
+          {"schema":1,"compiler":"$CC","sanitizers":["address","undefined"],"markers":["KWFEX_CLIENT_BUFFER_STAGING_V1_PASS","KWFEX_CLIENT_BUFFER_CONSUMERS_V1_PASS","KWFEX_CLIENT_BUFFER_FUZZ_V1_PASS"],"fuzz_seed":"0xc2f17e31","fuzz_ops":2500,"active_handles":0,"active_fences":0}
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-buffer-conformance-${{ matrix.cc }}-${{ github.sha }}
+          path: ${{ runner.temp }}/kwfex-client-buffer/
+          retention-days: 5
+          if-no-files-found: error
+
+  freestanding-wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.9.0'
+      - name: Install pinned LLVM 22 toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kwfex-wasm"
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            -o "$RUNNER_TEMP/kwfex-wasm/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/kwfex-wasm/llvm.asc" |
+            grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/kwfex-wasm/llvm.asc" \
+            /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - name: Build freestanding wasm32 and wasm64 client-buffer modules
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kwfex-client-buffer-wasm"
+          mkdir -p "$out"
+          for target in wasm32 wasm64; do
+            target_flags=(--target="$target-unknown-unknown")
+            link_flags=()
+            if [[ "$target" == wasm64 ]]; then
+              link_flags+=(-mwasm64)
+            fi
+            for source in \
+              kwfex_client_buffer_v1.c \
+              kwfex_guest_memory_v1.c \
+              kwfex_guest_write_span_v1.c \
+              kwfex_client_buffer_freestanding_memory_v1.c \
+              test_kwfex_client_buffer_wasm_v1.c; do
+              object="$out/${target}-${source%.c}.o"
+              clang-22 "${target_flags[@]}" -std=c11 -O2 -Wall -Wextra -Werror \
+                -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
+                -I thunk/guest-memory/freestanding_include \
+                -I thunk/guest-memory -c "thunk/guest-memory/$source" \
+                -o "$object"
+            done
+            wasm-ld-22 "${link_flags[@]}" --no-entry \
+              --export=run_checks --export-memory \
+              --initial-memory=131072 --max-memory=131072 --stack-first \
+              "$out/${target}-kwfex_client_buffer_v1.o" \
+              "$out/${target}-kwfex_guest_memory_v1.o" \
+              "$out/${target}-kwfex_guest_write_span_v1.o" \
+              "$out/${target}-kwfex_client_buffer_freestanding_memory_v1.o" \
+              "$out/${target}-test_kwfex_client_buffer_wasm_v1.o" \
+              -o "$out/$target.wasm"
+          done
+      - name: Run both modules in live Node WebAssembly and record report
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kwfex-client-buffer-wasm"
+          node thunk/guest-memory/test_client_buffer_wasm_v1.mjs \
+            "$out/wasm32.wasm" "$out/wasm64.wasm" "$out/conformance-report.json" |
+            tee "$out/node-stdout.txt"
+          grep -qF 'KWFEX_CLIENT_BUFFER_WASM_V1_PASS target=wasm32' \
+            "$out/node-stdout.txt"
+          grep -qF 'KWFEX_CLIENT_BUFFER_WASM_V1_PASS target=wasm64' \
+            "$out/node-stdout.txt"
+          sha256sum "$out/wasm32.wasm" "$out/wasm64.wasm" \
+            > "$out/SHA256SUMS"
+          cat "$out/node-stdout.txt" >> "$GITHUB_STEP_SUMMARY"
+          cat "$out/conformance-report.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-buffer-wasm32-wasm64-${{ github.sha }}
+          path: ${{ runner.temp }}/kwfex-client-buffer-wasm/
+          retention-days: 5
+          if-no-files-found: error
