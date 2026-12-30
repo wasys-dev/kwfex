@@ -340,6 +340,16 @@ static struct call_metrics run_case(const char *name, uint32_t op,
 			"fault-has-zero-output-commit");
 		metrics.bytes = 0u;
 	} else {
+		if (metrics.final_status != KWFEX_FT_OK) {
+			fprintf(stderr,
+				"KWFEX_FT_CASE_FAIL arm=%s name=%s fast=%u status=%u hits=%u reads=%u faults=%u writes=%u read_bytes=%llu write_bytes=%llu fallback=%u\n",
+				arm_names[KWFEX_ARM], name, metrics.fast_status,
+				metrics.final_status, metrics.hits, metrics.reads,
+				metrics.faults, metrics.writes,
+				(unsigned long long)metrics.read_bytes,
+				(unsigned long long)metrics.write_bytes,
+				metrics.fallback_count);
+		}
 		require(metrics.final_status == KWFEX_FT_OK,
 			"successful-call-status");
 		require(metrics.bytes >= KWFEX_FT_RESULT_HEADER_SIZE,
