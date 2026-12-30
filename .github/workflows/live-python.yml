@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: MIT
+name: Alpine Python zlib on paired Linux CPUs
+on:
+  pull_request:
+    paths:
+      - .github/workflows/live-python.yml
+      - test/live-python/**
+permissions:
+  actions: read
+  contents: read
+env:
+  KERNEL_RUN: '52728233094'
+  KERNEL_HEAD: '44ccd78ece232cbb20631effffd7af4beb10def2'
+  DISTRO_REV: '2c987d81caa23c2d62578bf463da56fb524fc075'
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: ${{ env.DISTRO_REV }}
+          path: vendor/wasys
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52729717811'
+          name: thunk-guest-musl-x86_64-c1cda14df2378641738c27f07a2e0b08bef123e4
+          path: preload
+      - run: test/live-python/stage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-input-${{ github.sha }}
+          path: |
+            results/python.cpio
+            results/profile.json
+            results/*.txt
+          if-no-files-found: error
+          retention-days: 7
+  python:
+    needs: image
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [32, 64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..8}; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$KERNEL_RUN" --jq .status)
+            if [[ "$state" == completed ]]; then break; fi
+            sleep 45
+          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$KERNEL_RUN" |
+            jq -e --arg head "$KERNEL_HEAD" '.conclusion=="success" and .head_sha==$head and .path==".github/workflows/upstream.yml"'
+          echo "rev=$(cat upstream.lock)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: ${{ steps.source.outputs.rev }}
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wasys
+          ref: ${{ env.DISTRO_REV }}
+          path: vendor/wasys
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.KERNEL_RUN }}
+          name: upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a
+          path: inputs
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-input-${{ github.sha }}
+          path: results
+      - run: |
+          grep -Fx "$(sha256sum results/python.cpio)" results/pins.txt
+          test/live-python/run.sh ${{ matrix.width }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: python-boots-${{ matrix.width }}-${{ github.sha }}
+          path: |
+            results/*.log
+            results/*.json
+            results/*.md
+            results/*.txt
+          if-no-files-found: warn
+          retention-days: 7
