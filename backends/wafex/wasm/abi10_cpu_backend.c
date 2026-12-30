@@ -284,7 +284,13 @@ static struct {
     unsigned count, open, invalid, ready, armed, output_length;
     uint32_t offsets[KWFEX_FIXED_MAX_OFFSETS];
     unsigned char wasm[WAFEX_SNAPSHOT_DISPATCH_WASM_BUFFER_SIZE];
+    uint64_t offered;
 } fixed_pending;
+// A receipt is replaced exactly once per successful RememberResident.
+// Shadow its four candidate offsets, not its ownership or lifetime. A lookup
+// can observe this word only after full proof, live byte and grant checks.
+static uint64_t warm_offsets[WAFEX_FIXED_RECEIPTS];
+static uint64_t warm_queries, warm_offered, warm_intersections, warm_hits, warm_regions;
 
 static int fixed_epoch_equal(struct kwfex_memory_epoch a, struct kwfex_memory_epoch b) {
     return a.as_id == b.as_id && a.as_gen == b.as_gen && a.pgd == b.pgd &&
@@ -333,6 +339,7 @@ static int fixed_begin(struct abi10_call *call, uint64_t pc, unsigned length,
     fixed_pending.capacity = capacity;
     fixed_pending.limit = limit;
     fixed_pending.decoded = fixed_pending.consumed = 0u;
+    fixed_pending.offered = 0u;
     fixed_pending.count = 1u;
     fixed_pending.offsets[0] = 0u;
     fixed_pending.open = fixed_pending.invalid = fixed_pending.ready = fixed_pending.armed = 0u;
@@ -506,6 +513,9 @@ uint64_t kwfex_abi10_warm_targets(uint64_t pc) {
         fixed_pending.pfn, pc, fixed_pending.input, fixed_pending.source_length, offsets, 4);
     uint64_t result = 0;
     for (unsigned i = 0; i < n; ++i) result |= (uint64_t)offsets[i] << (16u * i);
+    fixed_pending.offered = result;
+    ++warm_queries;
+    warm_offered += n;
     return result;
 }
 #endif
@@ -2207,9 +2217,23 @@ static int abi10_cir_authorize_exec_block(void *ctx, uint64_t pc,
 static void kwfex_record_fixed_region(uint64_t root_pc, unsigned decoded,
     unsigned consumed, const uint32_t *offsets, unsigned count,
     uint64_t handle, uint64_t slot, unsigned compile_limit) {
+    const uint64_t before = resident_regions.installed;
     WafexRememberResident(&resident_regions, &fixed_pending.prepared, root_pc,
         decoded, consumed, offsets, count, handle, slot, compile_limit,
         fixed_pending.input, fixed_pending.source_length);
+    if (resident_regions.installed == before) return;
+    uint64_t accepted = 0;
+    for (uint64_t candidates = fixed_pending.offered; candidates; candidates >>= 16) {
+        const unsigned off = (uint16_t)candidates;
+        for (unsigned i = 1; i < count && offsets[i] <= off; ++i) {
+            if (offsets[i] != off) continue;
+            accepted = (accepted << 16) | off;
+            ++warm_intersections;
+            break;
+        }
+    }
+    warm_offsets[slot % WAFEX_FIXED_RECEIPTS] = accepted;
+    if (accepted) ++warm_regions;
 }
 
 __attribute__((export_name("kwfex_abi10_fixed_entry_stats")))
@@ -2218,6 +2242,11 @@ uint64_t kwfex_abi10_fixed_entry_stats(unsigned index) {
     case 0: return resident_regions.installed;
     case 1: return resident_regions.hints;
     case 2: return resident_regions.reused;
+    case 3: return warm_offered;
+    case 4: return warm_intersections;
+    case 5: return warm_hits;
+    case 6: return warm_regions;
+    case 7: return warm_queries;
     default: return 0;
     }
 }
@@ -2238,6 +2267,13 @@ static int mode0_fixed_lookup(void *opaque, uint64_t pc, unsigned limit,
         fixed_epoch_equal(g->epoch, kwfex_mm_epoch(active_call->tracker)) &&
         WafexLookupResident(&resident_regions, &wafex_cache, pc, limit, g->page,
                             handle, slot, fn, count)) {
+        const uint64_t root = WafexFixedProof(&resident_regions, *slot)->root_pc;
+        for (uint64_t matches = warm_offsets[*slot % WAFEX_FIXED_RECEIPTS]; matches; matches >>= 16) {
+            if (pc - root == (uint16_t)matches) {
+                ++warm_hits;
+                break;
+            }
+        }
         *writable = 0u;
         return WafexPersistentBlockReady;
     }
