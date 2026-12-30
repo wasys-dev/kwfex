@@ -4,7 +4,7 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 
 --- a/dlls/winealsa.drv/alsa.c
 +++ b/dlls/winealsa.drv/alsa.c
-@@ -64,5 +64,6 @@ struct alsa_stream
+@@ -65,5 +65,6 @@ struct alsa_stream
      int alsa_channel_map[32];
  
      BOOL started, please_quit;

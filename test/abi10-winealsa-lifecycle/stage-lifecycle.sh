@@ -19,7 +19,9 @@ mkdir -p "$runner" "$repo/results" "$RUNNER_TEMP/wine-stage"
 cp "$repo/vendor/markerfree/test/abi10-wine-audio-markerfree/boot.mjs" \
     "$repo/test/abi10-winealsa-lifecycle/boot.mjs"
 sha256sum "$reset_exe" | tee "$repo/results/reset-reuse-pe.sha256"
-sha256sum "$winealsa" | tee "$repo/results/winealsa-overlay.sha256"
+if [ "$has_overlay" -eq 1 ]; then
+    sha256sum "$winealsa" | tee "$repo/results/winealsa-overlay.sha256"
+fi
 
 variants=control
 if [ "$has_overlay" -eq 1 ]; then variants="$variants overlay"; fi
