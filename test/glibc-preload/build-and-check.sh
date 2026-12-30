@@ -188,7 +188,7 @@ run_fast_production_case() {
   KWFEX_THUNK_ZLIB=1 \
   KWFEX_THUNK_ZLIB_MIN_BYTES="$min_bytes" \
   LD_PRELOAD="$OUT/libkwfex_zlib_thunk_glibc_fast.so" \
-    python3 "$WORKSPACE/test/glibc-preload/python_fast_sanity.py" > "$log" 2>&1
+    python3 -S "$WORKSPACE/test/glibc-preload/python_fast_sanity.py" > "$log" 2>&1
   cat "$log"
   grep -qF "GLIBC_PRELOAD_FAST_PRODUCTION_BULK_PASS threshold=$min_bytes calls=804" "$log"
 }
@@ -205,7 +205,7 @@ run_fast_probe_case() {
   KWFEX_THUNK_STATS_DUMP=1 \
   KWFEX_THUNK_STATS_FILE="$stats" \
   LD_PRELOAD="$OUT/libkwfex_zlib_thunk_glibc_fast_probe.so" \
-    python3 "$WORKSPACE/test/glibc-preload/python_fast_probe.py" > "$log" 2>&1
+    python3 -S "$WORKSPACE/test/glibc-preload/python_fast_probe.py" > "$log" 2>&1
   cat "$log"
   cat "$stats"
   grep -qF 'GLIBC_PRELOAD_FAST_PROBE_CHECKSUMS_PASS calls=4 bytes=36' "$log"
