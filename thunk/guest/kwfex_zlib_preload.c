@@ -99,6 +99,29 @@ static void resolve_orig_libz_fallbacks(kwfex_thunk_guest_fallbacks_t *fb) {
   }
 }
 
+static uint32_t parse_min_bytes_env(void) {
+  const char *env = getenv("KWFEX_THUNK_ZLIB_MIN_BYTES");
+  if (env == NULL || env[0] == '\0') {
+    return 0u;
+  }
+  /* Reject leading whitespace or signs so negative values never wrap. */
+  if (env[0] < '0' || env[0] > '9') {
+    return 0u;
+  }
+  uint64_t val = 0u;
+  for (const char *p = env; *p != '\0'; ++p) {
+    if (*p < '0' || *p > '9') {
+      return 0u;
+    }
+    uint64_t digit = (uint64_t)(*p - '0');
+    if (val > ((uint64_t)KWFEX_THUNK_V1_MAX_LEN - digit) / 10u) {
+      return KWFEX_THUNK_V1_MAX_LEN;
+    }
+    val = val * 10u + digit;
+  }
+  return (uint32_t)val;
+}
+
 static void preload_init_once(void) {
   const int saved_errno = errno;
   kwfex_thunk_guest_config_t cfg;
@@ -109,6 +132,7 @@ static void preload_init_once(void) {
   const char *env = getenv("KWFEX_THUNK_ZLIB");
   cfg.enabled = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
   cfg.max_chunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
+  cfg.min_thunk_bytes = parse_min_bytes_env();
   if (cfg.enabled) {
     cfg.transport.ctx = NULL;
     cfg.transport.submit_packet = resolve_kwfex_submit_v1();

@@ -499,6 +499,95 @@ static void test_multithreaded_stress(void) {
   kwfex_thunk_guest_clear_test_transport();
 }
 
+static void test_small_call_threshold_policy(void) {
+  static const uint32_t kThresholds[] = {64u, 256u, 4096u, KWFEX_THUNK_V1_MAX_LEN};
+  const size_t max_len = (size_t)KWFEX_THUNK_V1_MAX_LEN;
+  Bytef *buf = (Bytef *)malloc(max_len);
+  CHECK(buf != NULL);
+  for (size_t i = 0; i < max_len; ++i) {
+    buf[i] = (Bytef)((i * 37u + 11u) & 0xffu);
+  }
+
+  kwfex_thunk_guest_config_t cfg;
+  kwfex_thunk_guest_stats_t st;
+  kwfex_thunk_test_transport_t ttp;
+  pkt_mock_ctx_t mctx;
+  uLong val = 0UL;
+
+  /* min_thunk_bytes == 0 preserves default: even 1-byte call thunks. */
+  kwfex_thunk_guest_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  memset(&mctx, 0, sizeof(mctx));
+  cfg.enabled = 1;
+  cfg.min_thunk_bytes = 0u;
+  cfg.fallbacks.crc32_z_fn = ref_crc32;
+  cfg.fallbacks.adler32_z_fn = ref_adler32;
+  ttp.ctx = &mctx;
+  ttp.submit_packet = pkt_mock_submit;
+  atomic_store(&g_orig_crc_calls, 0u);
+  CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+  CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+  errno = EPROTO;
+  CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, 1u, &val) == KWFEX_THUNK_STATUS_OK);
+  CHECK(errno == EPROTO && val == ref_crc32_raw(0UL, buf, 1u));
+  kwfex_thunk_guest_get_stats(&st);
+  CHECK(st.thunk_ok == 1u && st.bytes_thunked == 1u && st.fallback_below_threshold == 0u);
+  CHECK(atomic_load(&g_orig_crc_calls) == 0u && atomic_load(&mctx.submits) == 1u);
+
+  /* Check exact boundary (len == min - 1 bypasses, len == min thunks) + len==0 shortcut. */
+  for (size_t ti = 0; ti < sizeof(kThresholds) / sizeof(kThresholds[0]); ++ti) {
+    const uint32_t min_b = kThresholds[ti];
+    kwfex_thunk_guest_reset();
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&mctx, 0, sizeof(mctx));
+    mctx.clobber_errno = 1;
+    cfg.enabled = 1;
+    cfg.min_thunk_bytes = (min_b == KWFEX_THUNK_V1_MAX_LEN) ? (min_b * 2u) : min_b; /* also tests >1MiB clamp */
+    cfg.fallbacks.crc32_z_fn = ref_crc32;
+    cfg.fallbacks.adler32_z_fn = ref_adler32;
+    ttp.ctx = &mctx;
+    ttp.submit_packet = pkt_mock_submit;
+    atomic_store(&g_orig_crc_calls, 0u);
+    atomic_store(&g_orig_adler_calls, 0u);
+    CHECK(kwfex_thunk_guest_configure(&cfg) == KWFEX_THUNK_STATUS_OK);
+    CHECK(kwfex_thunk_guest_set_test_transport(&ttp) == KWFEX_THUNK_STATUS_OK);
+
+    /* len == 0 non-NULL: local shortcut, exact zlib 1.3 mod-65521, never thunk_ok or below_threshold. */
+    errno = EPROTO;
+    CHECK(kwfex_thunk_adler32_z_ex(0xffffffffUL, buf, 0u, &val) == KWFEX_THUNK_STATUS_OK);
+    CHECK(errno == EPROTO && val == 0x000e000eUL);
+    kwfex_thunk_guest_get_stats(&st);
+    CHECK(st.thunk_ok == 0u && st.fallback_below_threshold == 0u && atomic_load(&mctx.submits) == 0u);
+
+    /* len == min - 1: bypasses to guest libz, never increments thunk_ok. */
+    const z_size_t below = (z_size_t)(min_b - 1u);
+    errno = EPROTO;
+    CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, below, &val) == KWFEX_THUNK_STATUS_DISABLED);
+    CHECK(errno == EPROTO && val == ref_crc32_raw(0UL, buf, below));
+    errno = EPROTO;
+    CHECK(kwfex_thunk_adler32_z_ex(1UL, buf, below, &val) == KWFEX_THUNK_STATUS_DISABLED);
+    CHECK(errno == EPROTO && val == ref_adler32_raw(1UL, buf, below));
+    kwfex_thunk_guest_get_stats(&st);
+    CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+    CHECK(st.fallback_below_threshold == 2u && st.bytes_fallback == 2u * (uint64_t)below);
+    CHECK(atomic_load(&g_orig_crc_calls) == 1u && atomic_load(&g_orig_adler_calls) == 1u);
+    CHECK(atomic_load(&mctx.submits) == 0u);
+
+    /* len == min: thunks cleanly via submit_packet. */
+    const z_size_t at_min = (z_size_t)min_b;
+    errno = EPROTO;
+    CHECK(kwfex_thunk_crc32_z_ex(0UL, buf, at_min, &val) == KWFEX_THUNK_STATUS_OK);
+    CHECK(errno == EPROTO && val == ref_crc32_raw(0UL, buf, at_min));
+    kwfex_thunk_guest_get_stats(&st);
+    CHECK(st.thunk_ok == 1u && st.bytes_thunked == (uint64_t)at_min);
+    CHECK(st.fallback_below_threshold == 2u);
+    CHECK(atomic_load(&g_orig_crc_calls) == 1u && atomic_load(&mctx.submits) == 1u);
+  }
+
+  kwfex_thunk_guest_clear_test_transport();
+  free(buf);
+}
+
 int main(void) {
   const Bytef *kCrcVec = (const Bytef *)"123456789";
   const Bytef *kAdlerVec = (const Bytef *)"Wikipedia";
@@ -623,7 +712,8 @@ int main(void) {
 
   test_unresolved_fallback_and_errno();
   test_multithreaded_stress();
+  test_small_call_threshold_policy();
 
-  puts("PASS [H3_THUNK_GUEST_V1] golden_wire=1 cap_1mib_chunk=1 statuses_1_to_13=1 corrupt_resp=1 fallback_strict=1 builtin_fallback=1 errno_preserved=1 mt_stress=1 test_hook_sep=1");
+  puts("PASS [H3_THUNK_GUEST_V1] golden_wire=1 cap_1mib_chunk=1 statuses_1_to_13=1 corrupt_resp=1 fallback_strict=1 builtin_fallback=1 errno_preserved=1 mt_stress=1 test_hook_sep=1 small_call_policy=1");
   return 0;
 }

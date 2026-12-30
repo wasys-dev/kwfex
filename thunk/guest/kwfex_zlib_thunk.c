@@ -53,6 +53,7 @@ typedef struct kwfex_thunk_guest_atomic_stats {
   _Atomic int last_status;
   _Atomic uint16_t last_wire_status;
   _Atomic uint64_t fallback_builtin_sw;
+  _Atomic uint64_t fallback_below_threshold;
 } kwfex_thunk_guest_atomic_stats_t;
 
 static pthread_mutex_t g_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -91,6 +92,9 @@ static void snapshot_config(
   if (cfg_out->max_chunk_bytes == 0u ||
       cfg_out->max_chunk_bytes > (uint64_t)KWFEX_THUNK_V1_MAX_LEN) {
     cfg_out->max_chunk_bytes = (uint64_t)KWFEX_THUNK_V1_MAX_LEN;
+  }
+  if (cfg_out->min_thunk_bytes > KWFEX_THUNK_V1_MAX_LEN) {
+    cfg_out->min_thunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
   }
 }
 
@@ -521,6 +525,20 @@ static int run_checksum(
     goto out;
   }
 
+  /*
+   * Opt-in small-call threshold policy (default min_thunk_bytes == 0 keeps
+   * all nonempty calls eligible for thunking). Bypassed calls always run
+   * guest libz (or builtin MIT SW fallback) and never increment thunk_ok.
+   */
+  if (cfg.min_thunk_bytes > 0u && (uint64_t)len < (uint64_t)cfg.min_thunk_bytes) {
+    stat_inc(&g_stats.fallback_below_threshold, 1u);
+    stat_inc(&g_stats.bytes_fallback, (uint64_t)len);
+    st_out = KWFEX_THUNK_STATUS_DISABLED;
+    stat_set_status(st_out, KWFEX_THUNK_V1_STATUS_DISABLED);
+    result_val = run_fallback(is_crc, &cfg.fallbacks, seed_in, buf, len);
+    goto out;
+  }
+
   /* Explicit unavailable path when no byte-packet transport hook is installed. */
   if (!tp.submit_packet) {
     stat_inc(&g_stats.fallback_unavailable, 1u);
@@ -638,6 +656,7 @@ void kwfex_thunk_guest_reset(void) {
   atomic_store_explicit(&g_stats.last_status, 0, memory_order_relaxed);
   atomic_store_explicit(&g_stats.last_wire_status, 0u, memory_order_relaxed);
   atomic_store_explicit(&g_stats.fallback_builtin_sw, 0u, memory_order_relaxed);
+  atomic_store_explicit(&g_stats.fallback_below_threshold, 0u, memory_order_relaxed);
 }
 
 int kwfex_thunk_guest_configure(const kwfex_thunk_guest_config_t *cfg) {
@@ -647,6 +666,9 @@ int kwfex_thunk_guest_configure(const kwfex_thunk_guest_config_t *cfg) {
   kwfex_thunk_guest_config_t next = *cfg;
   if (next.max_chunk_bytes == 0u || next.max_chunk_bytes > (uint64_t)KWFEX_THUNK_V1_MAX_LEN) {
     next.max_chunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
+  }
+  if (next.min_thunk_bytes > KWFEX_THUNK_V1_MAX_LEN) {
+    next.min_thunk_bytes = KWFEX_THUNK_V1_MAX_LEN;
   }
   pthread_mutex_lock(&g_cfg_lock);
   g_cfg = next;
@@ -692,6 +714,7 @@ void kwfex_thunk_guest_get_stats(kwfex_thunk_guest_stats_t *out_stats) {
   out_stats->last_status = atomic_load_explicit(&g_stats.last_status, memory_order_relaxed);
   out_stats->last_wire_status = atomic_load_explicit(&g_stats.last_wire_status, memory_order_relaxed);
   out_stats->fallback_builtin_sw = atomic_load_explicit(&g_stats.fallback_builtin_sw, memory_order_relaxed);
+  out_stats->fallback_below_threshold = atomic_load_explicit(&g_stats.fallback_below_threshold, memory_order_relaxed);
 }
 
 int kwfex_thunk_guest_is_enabled(void) {

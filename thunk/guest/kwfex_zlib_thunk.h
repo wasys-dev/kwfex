@@ -133,6 +133,14 @@ typedef struct kwfex_thunk_guest_config {
    * (1,048,576 B); values > KWFEX_THUNK_V1_MAX_LEN are clamped to it.
    */
   uint64_t max_chunk_bytes;
+  /*
+   * Opt-in small-call bypass threshold (0 preserves default: thunk all
+   * nonempty calls when enabled). When len > 0 && len < min_thunk_bytes,
+   * route directly to guest libz (or builtin SW fallback), incrementing
+   * fallback_below_threshold and never thunk_ok / bytes_thunked.
+   * Values > KWFEX_THUNK_V1_MAX_LEN are clamped to KWFEX_THUNK_V1_MAX_LEN.
+   */
+  uint32_t min_thunk_bytes;
   kwfex_thunk_transport_t transport;
   kwfex_thunk_guest_fallbacks_t fallbacks;
 } kwfex_thunk_guest_config_t;
@@ -155,6 +163,8 @@ typedef struct kwfex_thunk_guest_stats {
   uint16_t last_wire_status;
   /* Count of fallback calls served by builtin MIT IEEE CRC32/Adler32 (unresolved RTLD_NEXT). */
   uint64_t fallback_builtin_sw;
+  /* Count of nonempty calls bypassed because len < min_thunk_bytes. */
+  uint64_t fallback_below_threshold;
 } kwfex_thunk_guest_stats_t;
 
 /*

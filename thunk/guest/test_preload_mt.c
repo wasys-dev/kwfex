@@ -138,14 +138,19 @@ int main(void) {
       CHECK(submit_calls_fn != NULL && submit_calls_fn() == (uint64_t)K_NONNULL_CALLS);
       CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
       CHECK(st.fallback_unavailable == (uint64_t)K_NONNULL_CALLS);
+    } else if (strcmp(expect, "mock_below_threshold") == 0) {
+      CHECK(submit_calls_fn != NULL && submit_calls_fn() == 0u);
+      CHECK(st.thunk_ok == 0u && st.bytes_thunked == 0u);
+      CHECK(st.fallback_below_threshold == (uint64_t)K_NONNULL_CALLS);
     } else {
       fprintf(stderr, "FAIL preload_mt: unknown EXPECT_TRANSPORT=%s\n", expect);
       return 1;
     }
   }
 
-  printf("PASS [H3_PRELOAD_MT] pthread_once=1 errno_preserved=1 mode=%s thunk_ok=%llu\n",
+  printf("PASS [H3_PRELOAD_MT] pthread_once=1 errno_preserved=1 mode=%s thunk_ok=%llu below_thr=%llu\n",
          expect ? expect : "default",
-         (unsigned long long)st.thunk_ok);
+         (unsigned long long)st.thunk_ok,
+         (unsigned long long)st.fallback_below_threshold);
   return 0;
 }

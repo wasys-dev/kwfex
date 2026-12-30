@@ -45,7 +45,7 @@ void kwfex_thunk_probe_dump_stats(void) {
       "bytes_thunked=%llu fallback_disabled=%llu fallback_unavailable=%llu "
       "fallback_guest_fault=%llu fallback_invalid=%llu fallback_overflow=%llu "
       "fallback_bad_response=%llu fallback_transport_error=%llu "
-      "fallback_builtin_sw=%llu bytes_fallback=%llu last_status=%d "
+      "fallback_builtin_sw=%llu fallback_below_threshold=%llu bytes_fallback=%llu last_status=%d "
       "last_wire_status=%u\n",
       (unsigned long long)st.calls_total,
       (unsigned long long)st.thunk_ok,
@@ -59,6 +59,7 @@ void kwfex_thunk_probe_dump_stats(void) {
       (unsigned long long)st.fallback_bad_response,
       (unsigned long long)st.fallback_transport_error,
       (unsigned long long)st.fallback_builtin_sw,
+      (unsigned long long)st.fallback_below_threshold,
       (unsigned long long)st.bytes_fallback,
       st.last_status,
       (unsigned)st.last_wire_status);
