@@ -111,7 +111,7 @@ jobs:
           GOT_MAN_SHA="$(sha256sum out/diag-bundle/abi10-bundle-manifest.json | awk '{print $1}')"
           test "$WANT_MAN_SHA" = "$GOT_MAN_SHA"
           echo "DIAG_MANIFEST_SHA256_OK=$GOT_MAN_SHA"
-          node --experimental-strip-types -e '
+          node --input-type=module -e '
             import { createHash } from "node:crypto";
             import { createReadStream, readFileSync, statSync } from "node:fs";
             import { resolve } from "node:path";
