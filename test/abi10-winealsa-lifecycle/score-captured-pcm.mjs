@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {readFileSync} from "node:fs";
+import {existsSync, readFileSync, readdirSync} from "node:fs";
 import {join} from "node:path";
 
 const expectedClips = [
@@ -27,6 +27,20 @@ function expectedBytes(frameCount) {
     bytes.writeInt16LE(sample, frame * 4 + 2);
   }
   return bytes;
+}
+
+function findResultsRoot(artifactRoot) {
+  const pending = [artifactRoot];
+  while (pending.length !== 0) {
+    const directory = pending.pop();
+    if (existsSync(join(directory, "control", "32-unchanged.json")) &&
+        existsSync(join(directory, "overlay", "32-unchanged.json")))
+      return directory;
+    for (const entry of readdirSync(directory, {withFileTypes: true})) {
+      if (entry.isDirectory()) pending.push(join(directory, entry.name));
+    }
+  }
+  throw new Error(`artifact has no control/overlay unchanged result tree: ${artifactRoot}`);
 }
 
 for (const clip of expectedClips) {
@@ -119,9 +133,10 @@ function scorePcm(label, pcm) {
 }
 
 for (const artifactRoot of process.argv.slice(2)) {
+  const resultsRoot = findResultsRoot(artifactRoot);
   for (const variant of ["control", "overlay"]) {
     for (const width of widths) {
-      const stem = join(artifactRoot, "results", variant, `${width}-unchanged`);
+      const stem = join(resultsRoot, variant, `${width}-unchanged`);
       const result = JSON.parse(readFileSync(`${stem}.json`, "utf8"));
       const pcm = readFileSync(`${stem}.pcm`);
       assert.equal(result.exit.kind, "halt", `${artifactRoot} ${variant} UP${width} kind`);
