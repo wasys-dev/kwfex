@@ -27,7 +27,7 @@ if ! apt-cache show "wine64=$WINE_VERSION" >/dev/null 2>&1; then
 fi
 
 if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential autoconf bison flex dpkg-dev pkg-config libasound2-dev binutils \
+    build-essential autoconf automake bison flex dpkg-dev pkg-config libasound2-dev binutils \
     "wine=$WINE_VERSION" "wine64=$WINE_VERSION" \
     > "$out/dependencies.log" 2>&1; then
     printf 'BLOCKER: exact Wine runtime package install failed for wine=%s and wine64=%s\n' \
@@ -79,8 +79,8 @@ if [ ! -f "$source_dir/dlls/winealsa.drv/Makefile.in" ]; then
     exit 0
 fi
 if [ ! -f "$source_dir/configure" ] && [ -f "$source_dir/configure.ac" ]; then
-    if ! (cd "$source_dir" && autoconf -f) > "$out/autoconf.log" 2>&1; then
-        printf 'BLOCKER: matching Wine configure could not be regenerated from configure.ac\n' >> "$out/summary.txt"
+    if ! (cd "$source_dir" && autoreconf -fi) > "$out/autoconf.log" 2>&1; then
+        printf 'BLOCKER: matching Wine configure and auxiliary files could not be regenerated from configure.ac\n' >> "$out/summary.txt"
         tail -n 100 "$out/autoconf.log" >> "$out/summary.txt"
         printf blocked > "$out/status"
         exit 0
