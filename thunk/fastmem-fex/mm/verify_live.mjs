@@ -11,6 +11,8 @@ function parseLog(path, arm) {
   const text = readFileSync(path, 'utf8').replaceAll('\r', '');
   assert.match(text, new RegExp(
     `KWFEX_FT_LIVE_PASS arm=${arm} cases=\\d+ fallback=\\d+`));
+  assert.match(text, new RegExp(
+    `KWFEX_FT_HIGH_ALIAS_RESIDENT arm=${arm} va=0x8000000000 pages=2`));
   assert.match(text, /kernel exited: halt \(code 0\)/);
   const cases = new Map();
   for (const line of text.split('\n')) {

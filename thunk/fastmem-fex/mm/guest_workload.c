@@ -608,6 +608,14 @@ int main(void)
 	setup_copy_args(&copy_args, normal_regions, 2u);
 	memcpy(mapping.low + PAGE_BYTES - 12u, normal_regions,
 	       sizeof(normal_regions));
+	/* Linux may leave the shared high alias demand-paged. Let ordinary x86
+	 * loads resolve both PTEs before the non-faulting checked resolver reads. */
+	volatile const uint8_t *high_bytes = mapping.high;
+	volatile uint8_t high_touch = high_bytes[PAGE_BYTES - 12u] ^
+		high_bytes[PAGE_BYTES];
+	(void)high_touch;
+	printf("KWFEX_FT_HIGH_ALIAS_RESIDENT arm=%s va=0x%llx pages=2\n",
+	       arm_names[KWFEX_ARM], (unsigned long long)(uintptr_t)mapping.high);
 	setup_copy_args(&copy_args,
 		(const struct kwfex_vk_buffer_copy_v1 *)(const void *)
 		(mapping.high + PAGE_BYTES - 12u), 2u);
