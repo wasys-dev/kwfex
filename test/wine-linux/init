@@ -20,7 +20,11 @@ setup() {
 echo "KW_WINE_INIT=$(uname -m)"
 if setup; then
     echo KW_WINE_ROOT=mounted
-    chroot /root /bin/sh /guest.sh
+    mode=headless
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in kw.wine=window) mode=window;; esac
+    done
+    chroot /root /bin/sh /guest.sh "$mode"
     rc=$?
 else
     ls -l /dev/wd*

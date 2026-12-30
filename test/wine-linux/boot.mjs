@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import {readFileSync,writeFileSync} from "node:fs";
 import {resolve} from "node:path";
 import {createKernel,openDisk} from "../../vendor/unkernel/js/node.ts";
-const [width,pass]=process.argv.slice(2);
+const [width,pass,mode]=process.argv.slice(2);
+assert.ok(mode==="headless" || mode==="window");
 const root=resolve(process.env.RUNNER_TEMP,"wine-linux");
 const sha=readFileSync("results/pe.sha256","utf8").trim();
 assert.match(sha,/^[0-9a-f]{64}$/);
@@ -12,7 +13,7 @@ const start=performance.now();
 const vm=await createKernel({
   kernel:resolve("inputs/up/kernel"+width+".wasm"),
   initrd:root+"/init.cpio", disks:[await openDisk(root+"/wine.img",{snapshot:true})],
-  cpus:1,memoryMiB:1536,cmdline:"console=hvc0 rdinit=/init",
+  cpus:1,memoryMiB:1536,cmdline:"console=hvc0 rdinit=/init kw.wine="+mode,
   net:false,vsock:false,worker:false,
   log:line=>console.error(String(line)),
   onOutput:chunk=>{serial.push(Buffer.from(chunk));process.stdout.write(chunk);}
@@ -20,7 +21,7 @@ const vm=await createKernel({
 const exit=await vm.exited;
 const output=Buffer.concat(serial).toString().replaceAll("\r","");
 const elapsedMs=performance.now()-start;
-writeFileSync("results/"+width+"-"+pass+".json",JSON.stringify({width,pass,elapsedMs,exit,output,sha}));
+writeFileSync("results/"+width+"-"+pass+"-"+mode+".json",JSON.stringify({width,pass,mode,elapsedMs,exit,output,sha}));
 console.log("KW_WINE_EXIT",JSON.stringify(exit));
 assert.equal(exit.kind,"halt");
 assert.equal(exit.reason,"halt");
@@ -33,11 +34,18 @@ for(const pattern of [
   /^WINE_PE_VA_LIMITS .*page_size=4096 /,
   /^WINE_PE_RESERVE label=high_64g_64m hint=0x1000000000 base=0x1000000000 size=67108864 ok=1 /,
   /^WINE_PE_RESERVE label=high_512g_64m hint=0x8000000000 base=0x8000000000 size=67108864 ok=1 /,
-  /^WINE_PE_CAPS /,/^WINE_PE_EXIT status=0 mode=headless-diag$/,
+  /^WINE_PE_CAPS /,
+  ...(mode==="window" ? [
+    /^WINE_PE_GL ok=1 renderer=.+ version=.+$/,
+    /^WINE_PE_DRAW phase=before .*tri_diff=1$/,
+    /^WINE_PE_INPUT kind=lbutton .*state=1$/,
+    /^WINE_PE_DRAW phase=after .*tri_diff=1 click_delta=1$/,
+    /^WINE_PE_EXIT status=0 mode=gui$/,
+  ] : [/^WINE_PE_EXIT status=0 mode=headless-diag$/]),
   /^KW_WINE_PE_DONE$/, /^KW_WINE_SERVER_DONE$/, /^KW_WINE_RESULT=0$/, /^KW_WINE_SHUTDOWN$/
 ]) {
   const found=lines.findIndex(l=>pattern.test(l));
   assert.ok(found>pos,"missing or out of order: "+pattern);
   pos=found;
 }
-console.log("KW_WINE_ACCEPT",JSON.stringify({width,pass,sha,elapsedMs,scope:"headless-pe-only"}));
+console.log("KW_WINE_ACCEPT",JSON.stringify({width,pass,sha,elapsedMs,scope:mode==="window"?"wine-xvfb-software-only":"headless-pe-only"}));
