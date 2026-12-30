@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: MIT
+name: ABI 10 Winealsa lifecycle overlay probe
+on:
+  pull_request:
+    paths:
+      - .github/workflows/abi10-winealsa-lifecycle.yml
+      - test/abi10-winealsa-lifecycle/**
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  winealsa-component-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: wasys-dev/kwfex
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: ${{ runner.temp }}/abi10-up
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: wasys-dev/wasys
+          run-id: '52761721730'
+          name: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
+          path: ${{ runner.temp }}/frozen-pe
+      - name: Verify exact ABI 10 and unchanged PE pins
+        timeout-minutes: 3
+        env:
+          ABI10_ROOT: ${{ runner.temp }}/abi10-up
+          FROZEN_PE_ROOT: ${{ runner.temp }}/frozen-pe
+        run: bash test/abi10-winealsa-lifecycle/verify-inputs.sh
+      - name: Probe the exact Wine component build in Debian Trixie
+        id: component
+        timeout-minutes: 65
+        env:
+          WINE_VERSION: 10.0~repack-6
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/winealsa-probe"
+          docker run --rm --platform linux/amd64 \
+            -e WINE_VERSION="$WINE_VERSION" \
+            -v "$GITHUB_WORKSPACE/test/abi10-winealsa-lifecycle:/src:ro" \
+            -v "$RUNNER_TEMP/winealsa-probe:/out" \
+            debian:trixie-slim sh /src/probe-component.sh
+          status=$(cat "$RUNNER_TEMP/winealsa-probe/status")
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/winealsa-probe/summary.txt"
+      - name: Upload component probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi10-winealsa-component-probe-${{ github.sha }}
+          path: ${{ runner.temp }}/winealsa-probe
+          if-no-files-found: error
+          retention-days: 14
+      - name: Report bounded component outcome
+        if: always()
+        env:
+          PROBE_OUTCOME: ${{ steps.component.outputs.status }}
+        run: |
+          if [ "$PROBE_OUTCOME" = pass ]; then
+            echo 'ABI10_WINEALSA_COMPONENT_ISOLATION=PASS'
+          elif [ "$PROBE_OUTCOME" = blocked ]; then
+            echo 'ABI10_WINEALSA_COMPONENT_ISOLATION=BLOCKED'
+            echo 'The probe artifact contains the pinned source version, failed target, and concrete build diagnostics.'
+          else
+            echo 'ABI10_WINEALSA_COMPONENT_ISOLATION=UNRESOLVED'
+            exit 1
+          fi
