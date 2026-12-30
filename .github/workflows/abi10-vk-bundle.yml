@@ -348,6 +348,26 @@ jobs:
             --upstream vendor/unkernel \
             --out out/abi10-browser-evidence/machine-close
 
+      - name: Assemble complete text evidence even after a smoke failure
+        if: always()
+        run: |
+          set -euo pipefail
+          evidence=out/abi10-browser-evidence
+          mkdir -p "$evidence"
+          find "$evidence" -type f \
+            \( -name '*.txt' -o -name '*.log' -o -name '*.json' \) \
+            ! -name 'output.txt' -print | sort | while IFS= read -r file; do
+              printf '\n===== %s =====\n' "$file"
+              cat "$file"
+          done > "$evidence/output.txt"
+
+          find "$evidence" -type f \
+            \( -name '*stderr*' -o -name 'chromium.log' -o -name 'console.log' -o -name '*.command.log' \) \
+            ! -name 'stderr.txt' -print | sort | while IFS= read -r file; do
+              printf '\n===== %s =====\n' "$file"
+              cat "$file"
+          done > "$evidence/stderr.txt"
+
       - name: Upload complete browser, guest, stderr, and close evidence
         if: always()
         uses: actions/upload-artifact@v4
