@@ -39,6 +39,16 @@ compile "$guest_memory/test_kwfex_guest_memory_v1.c" test_guest_memory_v1
 "$out/bin/test-guest-memory-v1" | tee "$out/guest-memory-v1.txt"
 grep -qF KWFEX_GUEST_MEMORY_V1_PASS "$out/guest-memory-v1.txt"
 
+# A write-span callback is a synchronous, validated mutable borrow. Keep its
+# lifecycle, COW, partial-stream commit, overlap and revocation checks on CI.
+compile "$guest_memory/kwfex_guest_write_span_v1.c" guest_write_span_v1
+compile "$guest_memory/test_kwfex_guest_write_span_v1.c" test_guest_write_span_v1
+"${CC:-cc}" -Wl,--gc-sections "$obj/test_guest_write_span_v1.o" \
+  "$obj/guest_write_span_v1.o" -o "$out/bin/test-guest-write-span-v1"
+"$out/bin/test-guest-write-span-v1" | tee "$out/guest-write-span-v1.txt"
+grep -qF KWFEX_GUEST_MEMORY_WRITE_SPAN_V1_PASS \
+  "$out/guest-write-span-v1.txt"
+
 node test/wafex/test_slot_host_freelist_100k_stress.mjs | tee "$out/slot-host.txt"
 grep -qF SLOT_HOST_FREELIST_100K_PASS "$out/slot-host.txt"
 
