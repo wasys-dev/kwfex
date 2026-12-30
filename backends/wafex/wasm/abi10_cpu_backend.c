@@ -492,6 +492,23 @@ static const struct WafexSnapshotDispatchHooks snapshot_hooks = {
 static uint32_t persistent_ready;
 #if defined(WAFEX_EXPERIMENTAL_CIR_SIDECAR) && WAFEX_EXPERIMENTAL_CIR_SIDECAR
 static struct WafexCirSidecar cir_sidecar;
+#if KWFEX_H3_FIXED_ENTRIES
+#include <WarmRegionTargets.h>
+// The only inputs in this window are private CIR records and the copy made
+// before entering it. All permissions and live bytes are rechecked on install.
+__attribute__((export_name("kwfex_abi10_warm_targets")))
+uint64_t kwfex_abi10_warm_targets(uint64_t pc) {
+    if (!fixed_pending.open || !active_call || fixed_pending.owner != active_call ||
+        fixed_pending.invalid || fixed_pending.pc != pc || fixed_pending.limit <= 1u ||
+        !cir_sidecar.compile_window_open || !cir_sidecar.jit_busy) return 0;
+    uint32_t offsets[4];
+    const unsigned n = WafexCirWarmTargets(&cir_sidecar, fixed_pending.epoch.as_id,
+        fixed_pending.pfn, pc, fixed_pending.input, fixed_pending.source_length, offsets, 4);
+    uint64_t result = 0;
+    for (unsigned i = 0; i < n; ++i) result |= (uint64_t)offsets[i] << (16u * i);
+    return result;
+}
+#endif
 static uint64_t cir_direct_link_epoch = 1ULL;
 // A failed authorization or a side exit may immediately redispatch at the
 // same PC. Let a JIT block handle that retry even if no CIR entry survived.

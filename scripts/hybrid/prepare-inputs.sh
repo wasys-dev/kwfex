@@ -41,6 +41,10 @@ clang-22 --target=wasm64-unknown-unknown -O2 -mbulk-memory -ffreestanding \
 if [[ ${KWFEX_H3_FIXED_ENTRIES:-0} == 1 ]]; then
   cmp "$cache/ExternalCodeCacheAdapter.h" "$WAFEX_CPU/ExternalCodeCacheAdapter.h"
   cp "$cache/FixedRegionEntryIndex.h" "$WAFEX_CPU/"
+  test "$(git -C warm-planner rev-parse HEAD)" = 2148ee480d04fe92b2d111ac612768dbb558e599
+  planner=warm-planner/Source/Interface/Core/Dispatcher
+  cmp "$planner/WafexCirSidecar.h" "$WAFEX_CPU/cir-linux/Dispatcher/WafexCirSidecar.h"
+  cp "$planner/WarmRegionTargets.h" "$WAFEX_CPU/cir-linux/Dispatcher/"
 fi
 echo "PAIRED_CACHE_SOURCE $cache_rev"
 sha256sum "$WAFEX_CPU/codecache.o"

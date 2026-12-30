@@ -42,6 +42,13 @@ jobs:
           persist-credentials: false
           path: paired-cache
           sparse-checkout: Source/Interface/Core/Runtime
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/wafex
+          ref: 2148ee480d04fe92b2d111ac612768dbb558e599
+          path: warm-planner
+          persist-credentials: false
+          sparse-checkout: Source/Interface/Core/Dispatcher
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
