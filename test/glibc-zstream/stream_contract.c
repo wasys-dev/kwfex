@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <zlib.h>
 
 static int inflate_roundtrip(const Bytef *compressed, uInt compressed_size,
@@ -44,6 +46,16 @@ int main(void) {
   if (inflate_roundtrip(compressed, (uInt)compressed_size, payload, sizeof(payload) - 1))
     return 11;
 
+  pid_t child = fork();
+  if (child < 0) return 19;
+  if (child == 0)
+    _exit(inflate_roundtrip(compressed, (uInt)compressed_size,
+                            payload, sizeof(payload) - 1) ? 20 : 0);
+  int child_status = 0;
+  if (waitpid(child, &child_status, 0) != child || !WIFEXITED(child_status) ||
+      WEXITSTATUS(child_status) != 0)
+    return 21;
+
   z_stream invalid = {0};
   if (inflateInit2_(&invalid, 1, ZLIB_VERSION, (int)sizeof(invalid)) != Z_STREAM_ERROR)
     return 12;
@@ -70,6 +82,6 @@ int main(void) {
   if (inflateCopy(&inflate_copy, &inflater) != Z_OK) return 17;
   if (inflateEnd(&inflate_copy) != Z_OK || inflateEnd(&inflater) != Z_OK) return 18;
 
-  puts("GLIBC_ZSTREAM_C_LIFECYCLE_PASS auto47_reset=ok invalid_bits=native_error dictionary=ok copy=ok");
+  puts("GLIBC_ZSTREAM_C_LIFECYCLE_PASS auto47_reset=ok fork_child_native=ok invalid_bits=native_error dictionary=ok copy=ok");
   return 0;
 }

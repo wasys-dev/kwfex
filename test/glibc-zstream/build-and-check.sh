@@ -112,7 +112,7 @@ for mode in 0 cpython-v1; do
   log="$OUT/lifecycle-$mode.log"
   env -u LD_PRELOAD KW_ZSTREAM_PILOT="$mode" LD_PRELOAD="$OUT/libkwfex_zstream_glibc_meas.so" "$TMP/stream-contract" > "$log" 2>&1
   cat "$log"
-  grep -qF 'GLIBC_ZSTREAM_C_LIFECYCLE_PASS auto47_reset=ok invalid_bits=native_error dictionary=ok copy=ok' "$log"
+  grep -qF 'GLIBC_ZSTREAM_C_LIFECYCLE_PASS auto47_reset=ok fork_child_native=ok invalid_bits=native_error dictionary=ok copy=ok' "$log"
 done
 
 PRODUCTION_SHA=$(sha256sum "$OUT/libkwfex_zstream_glibc.so" | awk '{print $1}')

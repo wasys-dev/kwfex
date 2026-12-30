@@ -4,11 +4,14 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <zlib.h>
 
 #if !defined(__x86_64__)
@@ -39,6 +42,8 @@ typedef int (*copy_fn)(z_streamp, z_streamp);
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void *libz_handle;
 static int pilot_enabled;
+static pid_t resolver_pid;
+static volatile sig_atomic_t forked_child;
 static deflate_init2_fn native_deflate_init2;
 static inflate_init2_fn native_inflate_init2;
 static stream_fn native_deflate;
@@ -53,6 +58,8 @@ static dict_fn native_inflate_set_dictionary;
 static copy_fn native_deflate_copy;
 static copy_fn native_inflate_copy;
 
+static void mark_forked_child(void) { forked_child = 1; }
+
 #define RESOLVE_NATIVE(slot, symbol)                                            \
   do {                                                                          \
     void *address = dlsym(RTLD_NEXT, #symbol);                                  \
@@ -65,6 +72,8 @@ static copy_fn native_inflate_copy;
   } while (0)
 
 static void resolve(void) {
+  resolver_pid = getpid();
+  (void)pthread_atfork(NULL, NULL, mark_forked_child);
   const char *pilot = getenv("KW_ZSTREAM_PILOT");
   pilot_enabled = pilot && strcmp(pilot, "cpython-v1") == 0;
   libz_handle = dlopen("libz.so.1", RTLD_LAZY | RTLD_NOLOAD);
@@ -95,19 +104,31 @@ void kwfex_zstream_get_stats(struct kwfex_zstream_stats *out) {
 struct slot {
   _Atomic int busy;
   z_streamp stream;
+  pid_t owner_pid;
   uint64_t token;
   int deflate_mode;
   int window_bits;
 };
 static struct slot slots[4];
 
-static struct slot *lookup(z_streamp stream) {
+static struct slot *find_slot(z_streamp stream) {
   if (!stream) return NULL;
   for (unsigned i = 0; i < 4; ++i) {
     if (stream->state == (struct internal_state *)&slots[i] && slots[i].stream == stream)
       return &slots[i];
   }
   return NULL;
+}
+
+static struct slot *lookup(z_streamp stream) {
+  struct slot *slot = find_slot(stream);
+  if (!slot || forked_child || slot->owner_pid != getpid()) return NULL;
+  return slot;
+}
+
+static int inherited_pilot_stream(z_streamp stream) {
+  struct slot *slot = find_slot(stream);
+  return slot && (forked_child || slot->owner_pid != getpid());
 }
 
 struct result {
@@ -146,7 +167,7 @@ static int supported_bits(int deflate_mode, int bits) {
 
 static int start(z_streamp stream, int deflate_mode, int bits, int level,
                  const char *version, int stream_size) {
-  if (!pilot_enabled || !libz_handle || !stream || !version ||
+  if (!pilot_enabled || resolver_pid != getpid() || forked_child || !libz_handle || !stream || !version ||
       version[0] != ZLIB_VERSION[0] || stream_size != (int)sizeof(*stream) ||
       !supported_bits(deflate_mode, bits) || level < -1 || level > 9)
     return 0;
@@ -170,6 +191,7 @@ static int start(z_streamp stream, int deflate_mode, int bits, int level,
     }
 
     slot->stream = stream;
+    slot->owner_pid = getpid();
     slot->token = token;
     slot->deflate_mode = deflate_mode;
     slot->window_bits = bits;
@@ -270,6 +292,10 @@ static int dispatch(z_streamp stream, int deflate_mode, int ending, int flush) {
   pthread_once(&once, resolve);
   struct slot *slot = lookup(stream);
   if (!slot) {
+    if (inherited_pilot_stream(stream)) {
+      errno = saved_errno;
+      return Z_STREAM_ERROR;
+    }
     atomic_fetch_add_explicit(&native_fallback, 1, memory_order_relaxed);
     errno = saved_errno;
     if (ending && deflate_mode) return native_deflate_end ? native_deflate_end(stream) : Z_STREAM_ERROR;
@@ -325,6 +351,10 @@ int inflateReset(z_streamp stream) {
     errno = saved_errno;
     return status;
   }
+  if (inherited_pilot_stream(stream)) {
+    errno = saved_errno;
+    return Z_STREAM_ERROR;
+  }
   atomic_fetch_add_explicit(&native_fallback, 1, memory_order_relaxed);
   errno = saved_errno;
   return native_inflate_reset ? native_inflate_reset(stream) : Z_STREAM_ERROR;
@@ -341,6 +371,10 @@ int inflateReset2(z_streamp stream, int window_bits) {
     errno = saved_errno;
     return status;
   }
+  if (inherited_pilot_stream(stream)) {
+    errno = saved_errno;
+    return Z_STREAM_ERROR;
+  }
   atomic_fetch_add_explicit(&native_fallback, 1, memory_order_relaxed);
   errno = saved_errno;
   return native_inflate_reset2 ? native_inflate_reset2(stream, window_bits) : Z_STREAM_ERROR;
@@ -349,7 +383,7 @@ int inflateReset2(z_streamp stream, int window_bits) {
 int deflateReset(z_streamp stream) {
   const int saved_errno = errno;
   pthread_once(&once, resolve);
-  if (lookup(stream)) return Z_STREAM_ERROR;
+  if (lookup(stream) || inherited_pilot_stream(stream)) return Z_STREAM_ERROR;
   atomic_fetch_add_explicit(&native_fallback, 1, memory_order_relaxed);
   errno = saved_errno;
   return native_deflate_reset ? native_deflate_reset(stream) : Z_STREAM_ERROR;
@@ -358,7 +392,7 @@ int deflateReset(z_streamp stream) {
 int deflateSetDictionary(z_streamp stream, const Bytef *dictionary, uInt length) {
   const int saved_errno = errno;
   pthread_once(&once, resolve);
-  if (lookup(stream)) return Z_STREAM_ERROR;
+  if (lookup(stream) || inherited_pilot_stream(stream)) return Z_STREAM_ERROR;
   atomic_fetch_add_explicit(&native_fallback, 1, memory_order_relaxed);
   errno = saved_errno;
   return native_deflate_set_dictionary
@@ -378,7 +412,7 @@ int inflateSetDictionary(z_streamp stream, const Bytef *dictionary, uInt length)
 int deflateCopy(z_streamp destination, z_streamp source) {
   const int saved_errno = errno;
   pthread_once(&once, resolve);
-  if (lookup(source)) return Z_STREAM_ERROR;
+  if (lookup(source) || inherited_pilot_stream(source)) return Z_STREAM_ERROR;
   atomic_fetch_add_explicit(&native_fallback, 1, memory_order_relaxed);
   errno = saved_errno;
   return native_deflate_copy ? native_deflate_copy(destination, source) : Z_STREAM_ERROR;
@@ -387,7 +421,7 @@ int deflateCopy(z_streamp destination, z_streamp source) {
 int inflateCopy(z_streamp destination, z_streamp source) {
   const int saved_errno = errno;
   pthread_once(&once, resolve);
-  if (lookup(source)) return Z_STREAM_ERROR;
+  if (lookup(source) || inherited_pilot_stream(source)) return Z_STREAM_ERROR;
   atomic_fetch_add_explicit(&native_fallback, 1, memory_order_relaxed);
   errno = saved_errno;
   return native_inflate_copy ? native_inflate_copy(destination, source) : Z_STREAM_ERROR;
