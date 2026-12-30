@@ -18,8 +18,9 @@ function addTree(path) {
   }
 }
 addTree("packages");
+add("opt/packages/members",read("preload/members"),0o100755);
 add("opt/packages/stream.so",read("preload/stream.so"),0o100755);
-for (const f of ["bench.py","extract.cjs"]) add("opt/packages/"+f,read("test/zstream-apps/"+f));
+for (const f of ["bench.py","extract.cjs","codec.cjs","codec.py"]) add("opt/packages/"+f,read("test/zstream-apps/"+f));
 const init=image.entries.get("init");
 init.data=read("test/zstream-apps/init");
 init.size=init.data.length;

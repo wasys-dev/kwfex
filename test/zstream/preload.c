@@ -13,7 +13,7 @@
 #include <sys/random.h>
 #include <zlib.h>
 
-enum { OPEN_D=1, OPEN_I, RUN_D, RUN_I, END_D, END_I, LIMIT=65536 };
+enum { OPEN_D=1, OPEN_I, RUN_D, RUN_I, END_D, END_I, RESET_I=8, LIMIT=65536 };
 enum { DEFLATERS, INFLATERS, CLOSED, FALLBACK, STEPS, READ_FAULT, WRITE_FAULT,
        DIN, DOUT, IIN, IOUT, NSTATS };
 static _Atomic uint64_t counts[NSTATS];
@@ -23,10 +23,18 @@ void kw_zstream_counts(uint64_t *p) {
 
 static pthread_once_t once=PTHREAD_ONCE_INIT;
 static void *lib;
-static int enabled, batch_faults, unpack;
+static int enabled, batch_faults, unpack, borrow;
+static _Atomic uint64_t autodetect, resets, borrowed, borrowed_bytes;
+
+static unsigned close_remaining(void);
 
 __attribute__((destructor)) static void report(void) {
+    unsigned reaped=close_remaining();
     if (!getenv("KW_ZSTREAM_REPORT")) return;
+    fprintf(stderr,"ZS_REAPED=%u\n",reaped);
+    fprintf(stderr,"ZS_DETAIL=[%llu,%llu,%llu,%llu]\n",
+            (unsigned long long)autodetect,(unsigned long long)resets,
+            (unsigned long long)borrowed,(unsigned long long)borrowed_bytes);
     uint64_t c[NSTATS];
     kw_zstream_counts(c);
     fprintf(stderr,"ZS_STATS=[");
@@ -37,6 +45,8 @@ static void resolve(void) {
     lib=dlopen("libz.so.1",RTLD_NOLOAD|RTLD_NOW);
     const char *v=getenv("KW_ZSTREAM_PILOT");
     unpack=v && !strcmp(v,"unpack-v1");
+    const char *read_page=getenv("KW_ZSTREAM_BORROW");
+    borrow=unpack && read_page && !strcmp(read_page,"1");
     enabled=unpack || (v && !strcmp(v,"cpython-v1"));
     const char *batch=getenv("KW_ZSTREAM_BATCH");
     batch_faults=batch && !strcmp(batch,"1");
@@ -55,6 +65,9 @@ struct slot {
     int def;
 };
 static struct slot slots[4];
+// Only publish an owned token after OPEN succeeds. The exit hook cannot
+// assume the application still owns a live z_stream or its backing memory.
+static _Atomic uint64_t exit_tokens[4];
 
 static struct slot *lookup(z_streamp z) {
     if (z) for (unsigned i=0;i<4;i++)
@@ -74,9 +87,24 @@ static int issue(uint64_t token, unsigned cmd, const void *input, unsigned ni,
     return (int32_t)b;
 }
 
+static unsigned close_remaining(void) {
+    unsigned reaped=0;
+    int saved=errno;
+    for (unsigned i=0;i<4;i++) {
+        uint64_t token=atomic_exchange(&exit_tokens[i],0);
+        if (!token) continue;
+        struct result r;
+        if (issue(token,END_I,NULL,0,NULL,0,&r)==Z_OK &&
+            issue(token,RESET_I,NULL,0,NULL,0,&r)==Z_STREAM_ERROR) ++reaped;
+    }
+    errno=saved;
+    return reaped;
+}
+
 static int start(z_streamp z,int def,int bits,int level,const char *ver,int size) {
+    const int automatic=unpack && !def && (bits==32 || bits==47);
     if (!enabled || (def && unpack) || !lib || !z || !ver || ver[0]!=ZLIB_VERSION[0] ||
-        size!=sizeof(*z) || (bits!=15 && bits!=-15 && bits!=31) ||
+        size!=sizeof(*z) || (bits!=15 && bits!=-15 && bits!=31 && !automatic) ||
         level < -1 || level > 9) return 0;
     for (unsigned i=0;i<4;i++) {
         struct slot *s=&slots[i];
@@ -90,6 +118,7 @@ static int start(z_streamp z,int def,int bits,int level,const char *ver,int size
             atomic_store(&s->busy,0);
             return 0;
         }
+        if (unpack && !def) atomic_store(&exit_tokens[i],s->token);
         s->stream=z;
         s->def=def;
         z->state=(struct internal_state *)s;
@@ -97,6 +126,7 @@ static int start(z_streamp z,int def,int bits,int level,const char *ver,int size
         z->msg=NULL;
         z->data_type=Z_UNKNOWN;
         z->adler=r.check;
+        if (automatic) autodetect++;
         counts[def?DEFLATERS:INFLATERS]++;
         return 1;
     }
@@ -115,6 +145,8 @@ int inflateInit2_(z_streamp z,int bits,const char *version,int size) {
     int saved=errno;
     pthread_once(&once,resolve);
     if (start(z,0,bits,0,version,size)) { errno=saved; return Z_OK; }
+    if (unpack && getenv("KW_ZSTREAM_REPORT"))
+        fprintf(stderr,"ZS_FALLBACK=inflate bits:%d shared:%d\n",bits,lib!=NULL);
     counts[FALLBACK]++;
     REAL(inflateInit2_,(z,bits,version,size));
 }
@@ -128,7 +160,8 @@ static int step(z_streamp z,int def,int flush,struct slot *s) {
         const unsigned ni=z->avail_in>LIMIT?LIMIT:z->avail_in;
         const unsigned no=z->avail_out>LIMIT?LIMIT:z->avail_out;
         const int last=(ni==z->avail_in);
-        const unsigned cmd=(def?RUN_D:RUN_I) | ((unsigned)(last?flush:Z_NO_FLUSH)<<8);
+        const unsigned cmd=(def?RUN_D:RUN_I) | ((unsigned)(last?flush:Z_NO_FLUSH)<<8) |
+                           ((unsigned)(borrow && !def)<<16);
         int rc;
         struct result r;
         for (unsigned tries=0;;tries++) {
@@ -156,6 +189,11 @@ static int step(z_streamp z,int def,int flush,struct slot *s) {
             } else return Z_STREAM_ERROR;
         }
         if (rc==Z_STREAM_ERROR || r.used>ni || r.made>no) return Z_STREAM_ERROR;
+        if (borrow && !def && (r.type>>31)) {
+            borrowed++;
+            borrowed_bytes+=r.used;
+            r.type&=0x7fffffffu;
+        }
         counts[STEPS]++;
         counts[def?DIN:IIN]+=r.used;
         counts[def?DOUT:IOUT]+=r.made;
@@ -187,12 +225,32 @@ static int dispatch(z_streamp z,int def,int end,int flush) {
     int rc;
     if (end) {
         struct result r;
-        rc=issue(s->token,def?END_D:END_I,NULL,0,NULL,0,&r);
+        uint64_t token=unpack && !def ? atomic_exchange(&exit_tokens[s-slots],0) : s->token;
+        if (!token) return Z_STREAM_ERROR;
+        rc=issue(token,def?END_D:END_I,NULL,0,NULL,0,&r);
         z->state=NULL;
         s->token=0; s->stream=NULL;
         atomic_store(&s->busy,0);
         if (rc==Z_OK || (def && rc==Z_DATA_ERROR)) counts[CLOSED]++;
     } else rc=step(z,def,flush,s);
+    errno=saved;
+    return rc;
+}
+
+int inflateReset(z_streamp z) {
+    int saved=errno;
+    pthread_once(&once,resolve);
+    struct slot *s=lookup(z);
+    if (!s) REAL(inflateReset,(z));
+    if (s->def || s->stream!=z) return Z_STREAM_ERROR;
+    struct result r;
+    int rc=issue(s->token,RESET_I,NULL,0,NULL,0,&r);
+    if (rc==Z_OK) {
+        z->total_in=z->total_out=0;
+        z->msg=NULL;
+        z->adler=r.check;
+        resets++;
+    }
     errno=saved;
     return rc;
 }
