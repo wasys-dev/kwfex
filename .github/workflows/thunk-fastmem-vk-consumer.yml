@@ -1,0 +1,101 @@
+name: FastMem VK consumer checks (H3)
+
+on:
+  pull_request:
+    paths:
+      - "thunk/fastmem-fex/vk-consumer/**"
+      - ".github/workflows/thunk-fastmem-vk-consumer.yml"
+  push:
+    branches:
+      - "codex/h3-fastmem-vk-consumer"
+    paths:
+      - "thunk/fastmem-fex/vk-consumer/**"
+      - ".github/workflows/thunk-fastmem-vk-consumer.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vk-consumer-conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install gcc/clang if missing
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if ! command -v gcc >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc clang binutils
+          fi
+          gcc --version | head -n 1
+          clang --version | head -n 1
+
+      - name: Build and test with GCC, Clang, and ASan+UBSan
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/vk_consumer_out"
+          mkdir -p "$OUT"
+          SRC_DIR="thunk/fastmem-fex/vk-consumer"
+
+          echo "=== GCC -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow ==="
+          gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -O2 \
+            "$SRC_DIR/kwfex_vk_consumer.c" "$SRC_DIR/test_kwfex_vk_consumer.c" \
+            -o "$RUNNER_TEMP/test_gcc"
+          "$RUNNER_TEMP/test_gcc" | tee -a "$OUT/test-results.log"
+
+          echo "=== Clang -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow ==="
+          clang -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -O2 \
+            "$SRC_DIR/kwfex_vk_consumer.c" "$SRC_DIR/test_kwfex_vk_consumer.c" \
+            -o "$RUNNER_TEMP/test_clang"
+          "$RUNNER_TEMP/test_clang" | tee -a "$OUT/test-results.log"
+
+          echo "=== Clang ASan + UBSan ==="
+          clang -std=c11 -Wall -Wextra -Werror -O1 -g \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            "$SRC_DIR/kwfex_vk_consumer.c" "$SRC_DIR/test_kwfex_vk_consumer.c" \
+            -o "$RUNNER_TEMP/test_san"
+          ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            "$RUNNER_TEMP/test_san" | tee -a "$OUT/test-results.log"
+
+          echo "=== Standalone Object Archive & Symbol Check ==="
+          gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -O2 -fPIC \
+            -c "$SRC_DIR/kwfex_vk_consumer.c" -o "$OUT/kwfex_vk_consumer.o"
+          ar rcs "$OUT/libkwfex_vk_consumer.a" "$OUT/kwfex_vk_consumer.o"
+          nm -u "$OUT/kwfex_vk_consumer.o" | tee "$OUT/undef-symbols.txt"
+          cp "$SRC_DIR/kwfex_vk_consumer.h" "$SRC_DIR/kwfex_vk_consumer.c" "$OUT/"
+
+          cat > "$OUT/manifest.json" <<EOF
+          {
+            "schema": "kwfex.fastmem-vk-consumer.v1",
+            "contract": "FASTMEM-VK-CONSUMER-CONTRACT-V1.md",
+            "github_sha": "${{ github.sha }}",
+            "license": "MIT",
+            "sanitizers": ["asan", "ubsan"],
+            "compilers": ["gcc", "clang"],
+            "synthetic_unit_tests_only": true,
+            "files": [
+              "kwfex_vk_consumer.h",
+              "kwfex_vk_consumer.c",
+              "kwfex_vk_consumer.o",
+              "libkwfex_vk_consumer.a",
+              "undef-symbols.txt",
+              "test-results.log"
+            ]
+          }
+          EOF
+          (cd "$OUT" && sha256sum kwfex_vk_consumer.h kwfex_vk_consumer.c kwfex_vk_consumer.o libkwfex_vk_consumer.a undef-symbols.txt test-results.log manifest.json > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload reusable vk-consumer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: thunk-fastmem-vk-consumer-${{ github.sha }}
+          path: ${{ runner.temp }}/vk_consumer_out/
+          retention-days: 14
+          if-no-files-found: error
