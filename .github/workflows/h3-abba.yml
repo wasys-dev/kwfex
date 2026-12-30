@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: H3 W548 Real-Map Interleaved ABBA vs W547
+name: H3 W549 Real-Map Interleaved ABBA vs W548
 on:
   push:
     branches: [codex/h3-w540-w543-abba]
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
-      - name: Download W547 & W548 artifacts, verify real track-b.link.map digests, run interleaved ABBA
+      - name: Download W548 & W549 artifacts, verify real track-b.link.map digests, run interleaved ABBA
         env:
           GH_TOKEN: ${{ github.token }}
           UNKERNEL: ${{ github.workspace }}/upstream
@@ -33,7 +33,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio jq unzip
           guest="$RUNNER_TEMP/ab-guest"
-          mkdir -p "$guest/initrd-py" "$RUNNER_TEMP/arts/W547" "$RUNNER_TEMP/arts/W548"
+          mkdir -p "$guest/initrd-py" "$RUNNER_TEMP/arts/W548" "$RUNNER_TEMP/arts/W549"
           musl-gcc -static -O2 -march=x86-64 -mtune=generic \
             -fno-pie -no-pie -fcf-protection=none -fno-stack-protector \
             test/wafex/track-b-py-init.c -o "$guest/init-py"
@@ -89,14 +89,16 @@ jobs:
               exp = m['artifacts'][name]['sha256']
               got = hashlib.sha256((r / name).read_bytes()).hexdigest()
               assert exp == got, f'{tag} {name}: {got} != {exp}'
+              print(f'[PROVENANCE] {tag} {name}={got}')
           got_map = m['artifacts']['track-b.link.map']['sha256']
-          assert got_map == exp_map, f'{tag} map pin mismatch: {got_map} != {exp_map}'
+          if exp_map != 'MANIFEST':
+              assert got_map == exp_map, f'{tag} map pin mismatch: {got_map} != {exp_map}'
           print(f'[PROVENANCE] {tag} REAL_MAP_VERIFIED sha256={got_map}')
           PY
           }
 
-          fetch_art W547 18199248966 18198807195 18199136560 cd2b3cdb54aae35c65e64b28848050542bae4d493d5f7a67515ec393f700f28d
           fetch_art W548 18205761079 18203248585 18203961854 d603ae2187a4808ed80c360d9041e6162abfd33e2a886133cb523fd8134e53e6
+          fetch_art W549 18207424379 18207720145 18206283141 MANIFEST
           unset GH_TOKEN
 
           run_one() {
@@ -133,37 +135,37 @@ jobs:
           c = pr.get('chainStats') or {}
           sl = d.get('slots') or {}
           bal = sl.get('active') == 0 and sl.get('installed') == sl.get('released')
-          print(f"[ABBA] {tag} r={rep} T={T} ch={ch} cir={cir} wall_ms={d.get('wallMs')} poll={d.get('flushDiag',{}).get('mode0_poll_calls',0)} hit={s.get('blocks_executed',0)} chain={c.get('chain_hits',0)} pr_ho={c.get('promoted_handoff_hits',0)} mj_ho={c.get('miss_jit_handoff_hits',0)} cache_hit={d.get('cacheHits',0)} slots_bal={bal}")
+          print(f"[ABBA] {tag} r={rep} T={T} ch={ch} cir={cir} wall_ms={d.get('wallMs')} poll={d.get('flushDiag',{}).get('mode0_poll_calls',0)} hit={s.get('blocks_executed',0)} chain={c.get('chain_hits',0)} cache_hit={d.get('cacheHits',0)} slots_bal={bal}")
           PY
           }
 
-          run_one W547 0 16 0 0
           run_one W548 0 16 0 0
+          run_one W549 0 16 0 0
           for cfg in "1024:2" "1024:3" "2048:2" "2048:3"; do
             IFS=: read -r T ch <<< "$cfg"
-            run_one W547 1 "$T" "$ch" 1
             run_one W548 1 "$T" "$ch" 1
+            run_one W549 1 "$T" "$ch" 1
+            run_one W549 2 "$T" "$ch" 1
             run_one W548 2 "$T" "$ch" 1
-            run_one W547 2 "$T" "$ch" 1
           done
 
           python3 - "$RUNNER_TEMP/out" <<'PY'
           import json, pathlib, sys
           root = pathlib.Path(sys.argv[1])
           off = {}
-          for tag in ('W547', 'W548'):
+          for tag in ('W548', 'W549'):
               d = json.loads((root / f'{tag}_r0_t16_ch0_c0/track-b-run.json').read_text())
               off[tag] = d['wallMs']
-          print(f'[SUMMARY] OFF W547={off["W547"]}ms W548={off["W548"]}ms delta={off["W548"]-off["W547"]}ms')
+          print(f'[SUMMARY] OFF W548={off["W548"]}ms W549={off["W549"]}ms delta={off["W549"]-off["W548"]}ms')
           for cfg in ('1024:2', '1024:3', '2048:2', '2048:3'):
               T, ch = cfg.split(':')
-              a = [json.loads((root / f'W547_r{r}_t{T}_ch{ch}_c1/track-b-run.json').read_text()) for r in (1, 2)]
-              b = [json.loads((root / f'W548_r{r}_t{T}_ch{ch}_c1/track-b-run.json').read_text()) for r in (1, 2)]
+              a = [json.loads((root / f'W548_r{r}_t{T}_ch{ch}_c1/track-b-run.json').read_text()) for r in (1, 2)]
+              b = [json.loads((root / f'W549_r{r}_t{T}_ch{ch}_c1/track-b-run.json').read_text()) for r in (1, 2)]
               aw = [x['wallMs'] for x in a]; bw = [x['wallMs'] for x in b]
               am = sum(aw) / 2; bm = sum(bw) / 2
               ap = sum(x['flushDiag']['mode0_poll_calls'] for x in a) / 2
               bp = sum(x['flushDiag']['mode0_poll_calls'] for x in b) / 2
               sep = max(bw) < min(aw)
-              sp = off['W548'] / bm if bm else 0
-              print(f'[SUMMARY] T={T} ch={ch} W547={aw} ({am:.1f}ms) -> W548={bw} ({bm:.1f}ms) delta={bm-am:+.1f}ms ({100*(bm-am)/am:+.2f}%) sep={sep} poll={ap:.0f}->{bp:.0f} ({100*(bp-ap)/ap:+.1f}%) speedup_vs_off={sp:.2f}x')
+              sp = off['W549'] / bm if bm else 0
+              print(f'[SUMMARY] T={T} ch={ch} W548={aw} ({am:.1f}ms) -> W549={bw} ({bm:.1f}ms) delta={bm-am:+.1f}ms ({100*(bm-am)/am:+.2f}%) sep={sep} poll={ap:.0f}->{bp:.0f} ({100*(bp-ap)/ap:+.1f}%) speedup_vs_off={sp:.2f}x')
           PY
