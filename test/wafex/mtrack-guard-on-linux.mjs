@@ -96,7 +96,10 @@ async function runArm(guardOn) {
       // calling WafexMemoryStore, so they are not valid for this guard proof.
       guardCompiler = c1Runtime.createSnapshotCompiler(compiler, {
         dispatch:true, memoryProvider:'external', externalProfile:'general',
-        multiblock:false, hoistFastMem:false, inlineTlb:false,
+        // C1 bounds external-memory compile limits at 32 unless multiblock
+        // codegen is enabled; Stage 2's writer boundary still ends at the
+        // first guest memory writer. Keep direct FastMem/TLB stores disabled.
+        multiblock:true, hoistFastMem:false, inlineTlb:false,
         mem32Table32:true, externalMMMTrackCodegen:true,
         externalMMMTrackStage2:true,
       });
@@ -239,6 +242,9 @@ async function runArm(guardOn) {
     const dispatchConfig = readCounters(memory, ex.kwfex_abi10_dispatch_config, 3);
     assert.equal(backend[11], 1,
       `${tag} persistent dispatcher was not enabled for the paired MTrack arm`);
+    if (guardOn)
+      assert.equal(dispatchConfig[0] & 2, 2,
+        'Stage-2 MTrack requires multiblock dispatch mode');
     assert.equal(dispatchConfig[2], guardOn ? 1 : 0,
       `${tag} Stage-2 dispatch attestation did not match its compiler arm`);
     if (guardOn) {
@@ -345,6 +351,8 @@ async function runArm(guardOn) {
     }
     const row = {
       arm:tag, mode0_persistent_dispatch:backend[11],
+      dispatcher_mode:dispatchConfig[0],
+      adapter_direct_chaining:dispatchConfig[1],
       stage2_dispatch_enabled:dispatchConfig[2],
       mtrack_cache_v1_enabled:Number(cacheMtrackEnabled()),
       mtrack_guard_enabled:after[1], mtrack_pages_promoted:after[3],
@@ -492,6 +500,8 @@ async function runArm(guardOn) {
 
 const guardOff = await runArm(false);
 const guardOn = await runArm(true);
+assert.equal(guardOn.dispatcher_mode, guardOff.dispatcher_mode,
+  'guard-on and guard-off dispatcher base modes differ');
 assert(guardOff.hot_loop.dispatch_entries > 0 &&
   guardOn.hot_loop.dispatch_entries > 0,
   'actual watched-PC SnapshotDispatch entries were not observed in both arms');
