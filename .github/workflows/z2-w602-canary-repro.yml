@@ -1,4 +1,4 @@
-name: Z2 W610 Paired ABBA 192 vs 195
+name: Z2 W611 Paired ABBA 192 vs 197
 
 on:
   push:
@@ -28,26 +28,26 @@ jobs:
           node-version: '25.9.0'
       - name: Install musl-tools and cpio
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools cpio
-      - name: Run paired ABBA python 3.12 alpine dmode 3 (192 vs 195, w64 and w32)
+      - name: Run paired ABBA python 3.12 alpine dmode 3 (192 vs 197, w64 and w32)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          BASE="$RUNNER_TEMP/z2-ab195"
-          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/w192" "$BASE/w195"
+          BASE="$RUNNER_TEMP/z2-ab197"
+          mkdir -p "$BASE/guest" "$BASE/initrd-py" "$BASE/k17" "$BASE/w192" "$BASE/w197"
           gh api repos/wasys-dev/kwfex/actions/artifacts/18149336293/zip > "$BASE/k17.zip"
           unzip -q "$BASE/k17.zip" -d "$BASE/k17"
           gh api repos/wasys-dev/wafex/actions/artifacts/18186754067/zip > "$BASE/w192.zip"
           unzip -q "$BASE/w192.zip" -d "$BASE/w192"
-          gh api repos/wasys-dev/wafex/actions/artifacts/18190071808/zip > "$BASE/w195.zip"
-          unzip -q "$BASE/w195.zip" -d "$BASE/w195"
-          for d in w192 w195; do
+          gh api repos/wasys-dev/wafex/actions/artifacts/18196665004/zip > "$BASE/w197.zip"
+          unzip -q "$BASE/w197.zip" -d "$BASE/w197"
+          for d in w192 w197; do
             if [[ ! -f "$BASE/$d/snapshot-compiler.mjs" && -f "$BASE/$d/cir-linux/snapshot-compiler.mjs" ]]; then
               cp "$BASE/$d/cir-linux/"snapshot-*.mjs "$BASE/$d/"
             fi
           done
           echo "=== ARTIFACT SHA256S ==="
-          sha256sum "$BASE/w192/compiler.wasm" "$BASE/w195/compiler.wasm"
+          sha256sum "$BASE/w192/compiler.wasm" "$BASE/w197/compiler.wasm"
           find "$BASE/k17" -name 'kernel*.wasm' -exec sha256sum {} +
           musl-gcc -static -O2 -march=x86-64 -mtune=generic -fno-pie -no-pie -fcf-protection=none -fno-stack-protector test/wafex/track-b-py-init.c -o "$BASE/guest/init-py"
           py_cid=$(docker create python:3.12-alpine)
@@ -109,15 +109,16 @@ jobs:
               EXPECTED_SLOT_POOL=65536 BACKEND_STATS_LEN=32 \
               timeout 300 node test/wafex/verify-track-b-elf.mjs > "$od/stdout.json" 2> "$od/stderr.log"
             python3 "$BASE/summarize.py" "$od/z2-census.json"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("STATS", sys.argv[2], d.get("backendStats") or d.get("stats") or d.get("slotStats") or "")' "$od/stdout.json" "$lbl" || true
           }
           echo "=== PAIRED ABBA W64 ==="
           run_one "w64_A1_192" "$BASE/w192" "$K64" 0
-          run_one "w64_B1_195" "$BASE/w195" "$K64" 0
-          run_one "w64_B2_195" "$BASE/w195" "$K64" 0
+          run_one "w64_B1_197" "$BASE/w197" "$K64" 0
+          run_one "w64_B2_197" "$BASE/w197" "$K64" 0
           run_one "w64_A2_192" "$BASE/w192" "$K64" 0
           echo "=== PAIRED ABBA W32 ==="
           run_one "w32_A1_192" "$BASE/w192" "$K32" 1
-          run_one "w32_B1_195" "$BASE/w195" "$K32" 1
-          run_one "w32_B2_195" "$BASE/w195" "$K32" 1
+          run_one "w32_B1_197" "$BASE/w197" "$K32" 1
+          run_one "w32_B2_197" "$BASE/w197" "$K32" 1
           run_one "w32_A2_192" "$BASE/w192" "$K32" 1
-          echo "=== ABBA_195_DONE ==="
+          echo "=== ABBA_197_DONE ==="
