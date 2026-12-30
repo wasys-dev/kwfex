@@ -147,5 +147,7 @@ uint64_t kwfex_gva_write_calls_v1(void);
 uint64_t kwfex_gva_fault_calls_v1(void);
 uint64_t kwfex_gva_read_bytes_v1(void);
 uint64_t kwfex_gva_write_bytes_v1(void);
+uint64_t kwfex_gva_last_fault_addr_v1(void);
+uint32_t kwfex_gva_last_fault_access_v1(void);
 
 #endif

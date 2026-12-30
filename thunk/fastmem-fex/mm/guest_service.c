@@ -294,11 +294,14 @@ void kwfex_ft_dispatch_v1(const void *cpu_state, const uint64_t request[4],
 	}
 
 	reply[0] = status;
-	reply[1] = result_bytes;
+	reply[1] = status == KWFEX_FT_ERR_GUEST_FAULT ?
+		kwfex_gva_last_status_v1() : result_bytes;
 	reply[2] = 1u;
 	reply[3] = kwfex_gva_read_calls_v1();
 	reply[4] = kwfex_gva_fault_calls_v1();
 	reply[5] = kwfex_gva_write_calls_v1();
-	reply[6] = kwfex_gva_read_bytes_v1();
-	reply[7] = kwfex_gva_write_bytes_v1();
+	reply[6] = status == KWFEX_FT_ERR_GUEST_FAULT ?
+		kwfex_gva_last_fault_access_v1() : kwfex_gva_read_bytes_v1();
+	reply[7] = status == KWFEX_FT_ERR_GUEST_FAULT ?
+		kwfex_gva_last_fault_addr_v1() : kwfex_gva_write_bytes_v1();
 }

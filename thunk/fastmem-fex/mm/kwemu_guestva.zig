@@ -21,6 +21,8 @@ var gva_writes: u64 = 0;
 var gva_faults: u64 = 0;
 var gva_read_bytes: u64 = 0;
 var gva_write_bytes: u64 = 0;
+var gva_last_fault_addr: u64 = 0;
+var gva_last_fault_access: u32 = 0;
 
 fn bump(value: *u64) void {
     value.* +|= 1;
@@ -29,6 +31,8 @@ fn bump(value: *u64) void {
 fn failed(s: *const c.St, status: u32, saved_addr: u64, saved_access: u32) u32 {
     gva_status = status;
     bump(&gva_faults);
+    gva_last_fault_addr = s.m.priv.fault_addr;
+    gva_last_fault_access = s.m.priv.fault_access;
     s.m.priv.fault_addr = saved_addr;
     s.m.priv.fault_access = saved_access;
     return status;
@@ -85,6 +89,8 @@ export fn kwfex_gva_reset_v1(_: ?*const anyopaque) u32 {
     gva_faults = 0;
     gva_read_bytes = 0;
     gva_write_bytes = 0;
+    gva_last_fault_addr = 0;
+    gva_last_fault_access = 0;
     return 0;
 }
 
@@ -281,6 +287,12 @@ export fn kwfex_gva_read_bytes_v1() u64 {
 }
 export fn kwfex_gva_write_bytes_v1() u64 {
     return gva_write_bytes;
+}
+export fn kwfex_gva_last_fault_addr_v1() u64 {
+    return gva_last_fault_addr;
+}
+export fn kwfex_gva_last_fault_access_v1() u32 {
+    return gva_last_fault_access;
 }
 export fn kwfex_gva_external_stage_v1() [*]u8 {
     return kwfex_ft_external_stage_v1();

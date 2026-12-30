@@ -36,8 +36,11 @@ struct call_metrics {
 	uint32_t reads;
 	uint32_t faults;
 	uint32_t writes;
+	uint32_t gva_status;
+	uint32_t fault_access;
 	uint64_t read_bytes;
 	uint64_t write_bytes;
+	uint64_t fault_addr;
 };
 
 struct mapping_pair {
@@ -272,8 +275,14 @@ static struct call_metrics transport_call(uint32_t op, const void *args,
 	metrics.reads = (uint32_t)c;
 	metrics.faults = (uint32_t)r8;
 	metrics.writes = (uint32_t)r9;
-	metrics.read_bytes = r10;
-	metrics.write_bytes = r11;
+	if (metrics.fast_status == KWFEX_FT_ERR_GUEST_FAULT) {
+		metrics.gva_status = (uint32_t)b;
+		metrics.fault_access = (uint32_t)r10;
+		metrics.fault_addr = r11;
+	} else {
+		metrics.read_bytes = r10;
+		metrics.write_bytes = r11;
+	}
 	return metrics;
 }
 
@@ -342,12 +351,14 @@ static struct call_metrics run_case(const char *name, uint32_t op,
 	} else {
 		if (metrics.final_status != KWFEX_FT_OK) {
 			fprintf(stderr,
-				"KWFEX_FT_CASE_FAIL arm=%s name=%s fast=%u status=%u hits=%u reads=%u faults=%u writes=%u read_bytes=%llu write_bytes=%llu fallback=%u\n",
+				"KWFEX_FT_CASE_FAIL arm=%s name=%s fast=%u status=%u hits=%u reads=%u faults=%u writes=%u read_bytes=%llu write_bytes=%llu gva_status=%u fault_access=%u fault_addr=0x%llx fallback=%u\n",
 				arm_names[KWFEX_ARM], name, metrics.fast_status,
 				metrics.final_status, metrics.hits, metrics.reads,
 				metrics.faults, metrics.writes,
 				(unsigned long long)metrics.read_bytes,
 				(unsigned long long)metrics.write_bytes,
+				metrics.gva_status, metrics.fault_access,
+				(unsigned long long)metrics.fault_addr,
 				metrics.fallback_count);
 		}
 		require(metrics.final_status == KWFEX_FT_OK,
