@@ -94,7 +94,7 @@ fi
 printf 'source_version=' >> "$out/summary.txt"
 dpkg-parsechangelog -l "$source_dir/debian/changelog" -S Version >> "$out/summary.txt"
 
-if ! (cd "$source_dir" && ./configure --enable-win64 --without-x) > "$out/configure.log" 2>&1; then
+if ! (cd "$source_dir" && ./configure --enable-win64 --without-x --without-freetype) > "$out/configure.log" 2>&1; then
     printf 'BLOCKER: Wine %s configuration failed before the isolated component target\n' "$WINE_VERSION" >> "$out/summary.txt"
     tail -n 100 "$out/configure.log" >> "$out/summary.txt"
     printf blocked > "$out/status"
