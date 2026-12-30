@@ -38,9 +38,6 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: '0.16.0'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26'
       - name: Build independent CPU libraries
         run: |
           upstream/build-cpu.sh up
@@ -51,6 +48,27 @@ jobs:
           path: out/
           retention-days: 7
           if-no-files-found: error
+  x86-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: source
+        run: echo "rev=$(cat upstream.lock)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: ${{ steps.source.outputs.rev }}
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.16.0'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
       - name: Upstream x86 reference and Wasm JIT checks
         working-directory: vendor/unkernel
         run: zig build test-x64-unit -j3 --summary all
