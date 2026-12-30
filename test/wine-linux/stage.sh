@@ -5,9 +5,13 @@ mkdir -p results
 base="$RUNNER_TEMP/wine-linux"
 mkdir -p "$base"/{context,fs,ram/bin,ram/dev,ram/proc,ram/sys,ram/root}
 cp test/wine-linux/{Dockerfile,guest.sh} "$base/context/"
-x86_64-w64-mingw32-gcc -O2 -std=c11 -Wall -Wextra -Werror -s -Wl,--no-insert-timestamp \
+if [[ ${WINMM:-0} == 1 ]]; then
+  bash test/wine-audio/build.sh
+else
+  x86_64-w64-mingw32-gcc -O2 -std=c11 -Wall -Wextra -Werror -s -Wl,--no-insert-timestamp \
   -o "$base/context/pe_scene_probe.exe" vendor/wasys/integration/upstream-wine-pe/pe_scene_probe.c \
   -lgdi32 -luser32 -lkernel32 -lopengl32
+fi
 file "$base/context/pe_scene_probe.exe" | grep -F 'PE32+'
 sha256sum "$base/context/pe_scene_probe.exe" | cut -d' ' -f1 >results/pe.sha256
 docker buildx build --platform linux/amd64 --provenance=false --progress=plain \

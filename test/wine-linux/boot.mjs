@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import {readFileSync,writeFileSync} from "node:fs";
 import {resolve} from "node:path";
 import {createKernel,openDisk} from "../../vendor/unkernel/js/node.ts";
+import {observePCM} from "../wine-audio/pcm.mjs";
 const [width,pass,mode]=process.argv.slice(2);
-assert.ok(mode==="headless" || mode==="window");
+const audio=mode==="audio"?observePCM():null;
+assert.ok(audio || mode==="headless" || mode==="window");
 const root=resolve(process.env.RUNNER_TEMP,"wine-linux");
 const sha=readFileSync("results/pe.sha256","utf8").trim();
 assert.match(sha,/^[0-9a-f]{64}$/);
@@ -14,7 +16,7 @@ const vm=await createKernel({
   kernel:resolve("inputs/up/kernel"+width+".wasm"),
   initrd:root+"/init.cpio", disks:[await openDisk(root+"/wine.img",{snapshot:true})],
   cpus:1,memoryMiB:1536,cmdline:"console=hvc0 rdinit=/init kw.wine="+mode,
-  net:false,vsock:false,worker:false,
+  sound:audio?.sound,net:false,vsock:false,worker:false,
   log:line=>console.error(String(line)),
   onOutput:chunk=>{serial.push(Buffer.from(chunk));process.stdout.write(chunk);}
 });
@@ -22,6 +24,7 @@ const exit=await vm.exited;
 const output=Buffer.concat(serial).toString().replaceAll("\r","");
 const elapsedMs=performance.now()-start;
 writeFileSync("results/"+width+"-"+pass+"-"+mode+".json",JSON.stringify({width,pass,mode,elapsedMs,exit,output,sha}));
+audio?.finish("results/"+width+"-"+pass+"-pcm.json");
 console.log("KW_WINE_EXIT",JSON.stringify(exit));
 assert.equal(exit.kind,"halt");
 assert.equal(exit.reason,"halt");
@@ -35,7 +38,11 @@ for(const pattern of [
   /^WINE_PE_RESERVE label=high_64g_64m hint=0x1000000000 base=0x1000000000 size=67108864 ok=1 /,
   /^WINE_PE_RESERVE label=high_512g_64m hint=0x8000000000 base=0x8000000000 size=67108864 ok=1 /,
   /^WINE_PE_CAPS /,
-  ...(mode==="window" ? [
+  ...(audio ? [
+    /^WINE_PE_AUDIO winmm=1 devs=[1-9]\d* opened=1 .*accepted_frames=4800 completed_frames=4800 timed_out=0 unprepare_err=0 close_err=0 queued_leak=0 err=0$/,
+    /^WINE_PE_AUDIO_STREAM devs=[1-9]\d* buffers=8 completed=8 .*accepted_frames=9600 completed_frames=9600 expected_frames=9600 timed_out=0 unprepare_err=0 close_err=0 queued_leak=0 err=0$/,
+    /^WINE_PE_EXIT status=0 mode=audio-stream$/,
+  ] : mode==="window" ? [
     /^WINE_PE_GL ok=1 renderer=.+ version=.+$/,
     /^WINE_PE_DRAW phase=before .*tri_diff=1$/,
     /^WINE_PE_INPUT kind=lbutton .*state=1$/,
@@ -48,4 +55,4 @@ for(const pattern of [
   assert.ok(found>pos,"missing or out of order: "+pattern);
   pos=found;
 }
-console.log("KW_WINE_ACCEPT",JSON.stringify({width,pass,sha,elapsedMs,scope:mode==="window"?"wine-xvfb-software-only":"headless-pe-only"}));
+console.log("KW_WINE_ACCEPT",JSON.stringify({width,pass,sha,elapsedMs,scope:audio?"audio-winmm":mode==="window"?"wine-xvfb-software-only":"headless-pe-only"}));
