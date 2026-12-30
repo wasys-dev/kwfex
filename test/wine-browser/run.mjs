@@ -8,6 +8,7 @@ import {once} from "node:events";
 import assert from "node:assert/strict";
 const root=resolve(process.env.RUNNER_TEMP,"wine-linux");
 const files=new Map([
+  ["/js/virgl.mjs","inputs/gl/virgl.mjs"],["/js/virgl.wasm","inputs/gl/virgl.wasm"],
   ["/wine.img",root+"/wine.img"],["/init.cpio",root+"/init.cpio"],
   ["/kernel.wasm","inputs/up/kernel32.wasm"],["/window.mjs","test/wine-browser/window.mjs"]
 ]);
@@ -44,10 +45,11 @@ const server=createServer((req,res)=>{
 });
 server.listen(0,"127.0.0.1");
 await once(server,"listening");
-const browser=await chromium.launch({headless:true,executablePath:process.env.WINE_CHROME});
+const browser=await chromium.launch({headless:true,executablePath:process.env.WINE_CHROME,args:["--enable-unsafe-swiftshader","--use-angle=swiftshader"]});
 console.log("Chromium",browser.version());
 try {
-  for(const pass of [1,2]) {
+  for(const [pass,driver] of [[1,"softpipe"],[1,"virgl"],[2,"virgl"],[2,"softpipe"]]) {
+    const gl=driver==="virgl";
     const page=await browser.newPage({viewport:{width:640,height:480}});
     const logs=[],errors=[];
     page.on("console",e=>{
@@ -58,7 +60,7 @@ try {
     page.on("response",r=>{if(r.status()>=400) logs.push(r.status()+" "+r.url());});
     page.on("pageerror",e=>{errors.push(String(e));console.error(e);});
     page.on("crash",()=>console.error("renderer crash"));
-    const path="results/browser-"+pass;
+    const path="results/browser-"+driver+"-"+pass;
     const watchdog=setTimeout(()=>{
       console.error("Browser did not finish",logs.join("").slice(-3600));
       writeFileSync(path+".log",logs.join(""));
@@ -69,12 +71,18 @@ try {
         for(const type of ["error","unhandledrejection"])
           addEventListener(type,e=>window.failed=String(e.reason||e.message));
       });
-      await page.goto("http://127.0.0.1:"+server.address().port+"/",{waitUntil:"domcontentloaded"});
+      await page.goto("http://127.0.0.1:"+server.address().port+"/"+(gl?"?virgl":""),{waitUntil:"domcontentloaded"});
       for(const phase of ["before","after"]) {
         await page.waitForFunction(key=>window[key]||window.done||window.failed,phase,{timeout:360000});
         const frame=await page.evaluate(key=>window[key],phase);
         if(!frame) throw new Error("no "+phase+" frame: "+await page.evaluate(()=>window.failed||JSON.stringify(window.done?.exit)));
-        console.log("FRAME",pass,phase,frame);
+        console.log("FRAME",pass,driver,phase,JSON.stringify(frame));
+        if(gl) {
+          assert.equal(frame.gl?.status.state,"ready");
+          assert.equal(frame.gl.status.losses,0);
+          assert.ok(frame.gl.stats.opened>0);
+          assert.ok(frame.gl.stats.renderer.submits>0 && frame.gl.stats.renderer.reads>0);
+        } else assert.ok(!frame.gl);
         await page.screenshot({path:path+"-"+phase+".png"});
         if(phase==="before") {
           await page.mouse.move(frame.x,frame.y);
@@ -85,6 +93,15 @@ try {
       const r=await page.evaluate(()=>window.done);
       writeFileSync(path+".json",JSON.stringify(r));
       assert.deepEqual(errors,[]);
+      if(gl) {
+        assert.match(r.serial,/^KW_WINE_DRIVER=virpipe$/m);
+        assert.match(r.serial,/^WINE_PE_GL ok=1 renderer=virgl/im);
+        const first=r.before.gl.stats.renderer, last=r.after.gl.stats.renderer;
+        assert.ok(last.submits>first.submits && last.reads>first.reads,"no GL progress after input");
+      } else {
+        assert.match(r.serial,/^KW_WINE_DRIVER=softpipe$/m);
+        assert.match(r.serial,/^WINE_PE_GL ok=1 renderer=softpipe/im);
+      }
       assert.equal(r.presses,1);
       assert.equal(r.releases,1);
       assert.equal(r.exit.kind,"halt");
@@ -96,7 +113,7 @@ try {
           /^WINE_PE_EXIT status=0 mode=gui$/m,/^KW_WINE_SERVER_DONE$/m,/^KW_WINE_RESULT=0$/m,/^KW_WINE_SHUTDOWN$/m])
         assert.match(r.serial,mark);
       console.log(r.serial.split("\n").filter(l=>/^(WINE_PE_|KW_)/.test(l)).join("\n"));
-      console.log("BROWSER_WINE_PASS",pass,r.exit,"software GL only");
+      console.log("BROWSER_WINE_PASS",pass,driver,r.exit,"CI software rendering only");
     } catch(e) {
       const serial=await Promise.race([
         page.evaluate(()=>window.done?.serial||window.serialLog?.()).catch(()=>null),

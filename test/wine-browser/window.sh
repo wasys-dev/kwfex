@@ -9,7 +9,13 @@ chmod 700 "$XDG_RUNTIME_DIR"
 cd /
 echo "KW_WINE_PE_SHA=$(sha256sum /probe.exe | cut -d' ' -f1)"
 ls -l /dev/fb0 /dev/input/
+bridge=
 cleanup() {
+    if [ -n "$bridge" ]; then
+        kill "$bridge" 2>/dev/null || :
+        wait "$bridge" || :
+        tail -10 /tmp/bridge.log
+    fi
     kill "$server" 2>/dev/null || :
     wait "$server" || :
     grep -Ei 'evdev|fbdev|\(EE\)|error|failed|fatal' /tmp/xlog /tmp/xerr | tail -55 || :
@@ -25,6 +31,20 @@ until [ -S /tmp/.X11-unix/X0 ]; do
 done
 timeout 30 xdpyinfo | grep dimensions
 echo KW_X_READY
+# Use the same X server in both cases. Change the client driver only.
+export LIBGL_KOPPER_DISABLE=1
+if grep -qw 'wine_renderer=virgl' /proc/cmdline; then
+    /usr/bin/vtest-bridge bridge --link vsock:2:1019 >/tmp/bridge.log 2>&1 &
+    bridge=$!
+    i=0
+    until [ -S /tmp/.virgl_test ]; do
+        kill -0 "$bridge"
+        i=$((i+1)); [ "$i" -lt 200 ]
+        sleep 0.1
+    done
+    export GALLIUM_DRIVER=virpipe
+fi
+echo "KW_WINE_DRIVER=$GALLIUM_DRIVER"
 rc=0
 timeout -k 10 300 /usr/lib/wine/wine64 /probe.exe --gui --auto-click-ms 0 --auto-exit-ms 15000 </dev/null >/tmp/probe.stdout || rc=$?
 cat /tmp/probe.stdout
