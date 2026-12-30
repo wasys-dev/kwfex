@@ -31,6 +31,31 @@ struct kwfex_guest_span_reader_v1 {
 	kwfex_guest_read_span_fn_v1 read_span;
 };
 
+/* Namespaced equivalents of Z2's synchronous borrow/consume callback types. */
+typedef int (*kwfex_guest_span_consume_fn_v1)(void *consume_context,
+					      const uint8_t *host_span,
+					      uint32_t span_len);
+typedef int (*kwfex_guest_borrow_fn_v1)(void *context, uint64_t guest_addr,
+					uint32_t length,
+					kwfex_guest_span_consume_fn_v1 consume,
+					void *consume_context);
+
+/*
+ * A resolver may return a host slice only for a mapped, readable user page
+ * (including PTE_U validation). The slice is borrowed by the C2 wrapper and
+ * is passed only to its synchronous consumer; it must not be retained.
+ * Resolver failures must leave the embedding CPU's fault bookkeeping intact.
+ */
+typedef int (*kwfex_guest_resolve_readonly_fn_v1)(
+	void *resolver_context, uint64_t guest_addr, uint32_t length,
+	const uint8_t **host_span);
+
+struct kwfex_guest_borrow_context_v1 {
+	void *resolver_context;
+	kwfex_guest_resolve_readonly_fn_v1 resolve_readonly;
+	uint32_t compat_mode;
+};
+
 /*
  * Validate one page-local x86-64 user span, then delegate directly into the
  * caller's destination. This function owns no scratch buffer, transaction,
@@ -50,6 +75,17 @@ kwfex_guest_read_span_checked_v1(
  */
 int kwfex_guest_read_span_adapter_v1(void *context, uint64_t guest_addr,
 				     uint32_t length, uint8_t *destination);
+
+/*
+ * Z2-compatible single-page borrower. It validates geometry and mode, asks
+ * the resolver to validate PTE_U/read permission, and invokes consume inline
+ * with the transient const slice. No host pointer is returned or retained.
+ * Resolver/consumer status is propagated; invalid input returns nonzero.
+ */
+int kwfex_guest_borrow_span_v1(void *context, uint64_t guest_addr,
+			       uint32_t length,
+			       kwfex_guest_span_consume_fn_v1 consume,
+			       void *consume_context);
 
 #ifdef __cplusplus
 }

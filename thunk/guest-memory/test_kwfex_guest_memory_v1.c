@@ -12,6 +12,9 @@
 #define TEST_NO_PAGE UINT32_MAX
 #define TEST_MAX_SPANS 512u
 #define TEST_PAGE_COUNT 4u
+#define TEST_BORROW_MEMORY_SIZE (1024u * 1024u + 4096u)
+
+static uint8_t test_borrow_memory[TEST_BORROW_MEMORY_SIZE];
 
 struct mock_page {
 	int present;
@@ -34,6 +37,12 @@ struct mock_cpu {
 	uint32_t revoke_after_call;
 	uint32_t revoke_page;
 	uint32_t revoke_action;
+	const uint8_t *borrow_memory;
+	uint64_t borrow_memory_base;
+	uint64_t borrow_memory_length;
+	uint32_t borrow_resolve_calls;
+	uint64_t borrow_span_addr[TEST_MAX_SPANS];
+	uint32_t borrow_span_len[TEST_MAX_SPANS];
 	uint64_t span_addr[TEST_MAX_SPANS];
 	uint32_t span_len[TEST_MAX_SPANS];
 	uint8_t *span_dest[TEST_MAX_SPANS];
@@ -44,6 +53,26 @@ struct paged_probe {
 	uint64_t published_hash;
 	uint32_t spans_consumed;
 };
+
+struct mock_consumer {
+	uint32_t calls;
+	uint64_t bytes_consumed;
+	uint8_t first_value;
+	uint8_t last_value;
+	uint32_t abort_on_call;
+	int abort_status;
+	struct mock_cpu *revoke_cpu;
+	uint32_t revoke_after_call;
+	uint32_t revoke_page;
+};
+
+typedef int (*test_z2_consume_fn)(void *consume_context,
+				  const uint8_t *host_span,
+				  uint32_t span_len);
+typedef int (*test_z2_borrow_fn)(void *context, uint64_t guest_addr,
+				 uint32_t length,
+				 test_z2_consume_fn consume,
+				 void *consume_context);
 
 static int check_failed(unsigned int line, const char *expression)
 {
@@ -132,6 +161,9 @@ static void reset_observations(struct mock_cpu *cpu)
 	memset(cpu->span_addr, 0, sizeof(cpu->span_addr));
 	memset(cpu->span_len, 0, sizeof(cpu->span_len));
 	memset(cpu->span_dest, 0, sizeof(cpu->span_dest));
+	cpu->borrow_resolve_calls = 0u;
+	memset(cpu->borrow_span_addr, 0, sizeof(cpu->borrow_span_addr));
+	memset(cpu->borrow_span_len, 0, sizeof(cpu->borrow_span_len));
 }
 
 static int mock_cpu_read_span(void *context, uint64_t guest_addr,
@@ -188,6 +220,130 @@ static int mock_cpu_read_span(void *context, uint64_t guest_addr,
 			page->readable = 0; /* concurrent mprotect(PROT_NONE) */
 	}
 	return 0;
+}
+
+static int mock_cpu_resolve_readonly(void *context, uint64_t guest_addr,
+				     uint32_t length,
+				     const uint8_t **host_span)
+{
+	struct mock_cpu *cpu = (struct mock_cpu *)context;
+	uint32_t call = cpu->borrow_resolve_calls++;
+	uint64_t offset;
+	uint64_t old_fault_addr = cpu->fault_addr;
+	uint32_t old_fault_access = cpu->fault_access;
+	struct mock_page *page = NULL;
+	uint32_t page_index = TEST_NO_PAGE;
+	int failed = !cpu->borrow_memory || !host_span;
+
+	if (call < TEST_MAX_SPANS) {
+		cpu->borrow_span_addr[call] = guest_addr;
+		cpu->borrow_span_len[call] = length;
+	}
+	if (guest_addr < cpu->borrow_memory_base) {
+		failed = 1;
+		offset = 0u;
+	} else {
+		offset = guest_addr - cpu->borrow_memory_base;
+		if (offset > cpu->borrow_memory_length ||
+		    (uint64_t)length > cpu->borrow_memory_length - offset)
+			failed = 1;
+	}
+	if (cpu->page_model_enabled) {
+		if (guest_addr < TEST_BASE) {
+			failed = 1;
+		} else {
+			uint64_t relative_page = (guest_addr - TEST_BASE) /
+				KWFEX_GUEST_MEMORY_PAGE_SIZE_V1;
+			if (relative_page >= TEST_PAGE_COUNT) {
+				failed = 1;
+			} else {
+				page_index = (uint32_t)relative_page;
+				page = &cpu->pages[page_index];
+				if (!page->present || !page->readable || !page->pte_u)
+					failed = 1;
+			}
+	}
+	if (failed) {
+		/* Resolver failures must not leak an emulated read fault to the CPU. */
+		cpu->fault_addr = guest_addr;
+		cpu->fault_access = 0u;
+		cpu->fault_addr = old_fault_addr;
+		cpu->fault_access = old_fault_access;
+		return 1;
+	}
+	*host_span = cpu->borrow_memory + offset;
+	return 0;
+}
+
+static int mock_consume_span(void *context, const uint8_t *host_span,
+			     uint32_t span_len)
+{
+	struct mock_consumer *consumer = (struct mock_consumer *)context;
+	uint32_t call = consumer->calls++;
+
+	if (!host_span || span_len == 0u)
+		return 91;
+	if (call == 0u)
+		consumer->first_value = host_span[0];
+	consumer->last_value = host_span[span_len - 1u];
+	consumer->bytes_consumed += span_len;
+	if (consumer->revoke_cpu && call == consumer->revoke_after_call &&
+	    consumer->revoke_page < TEST_PAGE_COUNT)
+		consumer->revoke_cpu->pages[consumer->revoke_page].readable = 0;
+	if (call == consumer->abort_on_call)
+		return consumer->abort_status;
+	return 0;
+}
+
+static int run_borrow_sequence(test_z2_borrow_fn borrow, void *borrow_context,
+			       test_z2_consume_fn consume, void *consume_context,
+			       uint64_t guest_addr, uint32_t length,
+			       uint32_t max_chunk)
+{
+	uint64_t current = guest_addr;
+	uint32_t remaining = length;
+
+	while (remaining != 0u) {
+		uint64_t page_remaining = KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 -
+			(current & (KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - 1u));
+		uint32_t step = remaining < page_remaining ? remaining :
+			(uint32_t)page_remaining;
+		int status;
+
+		if (step > max_chunk)
+			step = max_chunk;
+		status = borrow(borrow_context, current, step, consume, consume_context);
+		if (status != 0)
+			return status;
+		current += step;
+		remaining -= step;
+	}
+	return 0;
+}
+
+static void setup_borrow_context(struct mock_cpu *cpu,
+				 struct kwfex_guest_borrow_context_v1 *context,
+				 uint32_t compat_mode)
+{
+	context->resolver_context = cpu;
+	context->resolve_readonly = mock_cpu_resolve_readonly;
+	context->compat_mode = compat_mode;
+}
+
+static void fill_borrow_memory(uint64_t guest_base, uint32_t length)
+{
+	uint32_t i;
+	for (i = 0; i < length; ++i)
+		test_borrow_memory[i] = byte_at(guest_base + i);
+}
+
+static void setup_mock_borrow_memory(struct mock_cpu *cpu, uint64_t guest_base,
+				     uint32_t length)
+{
+	cpu->borrow_memory = test_borrow_memory;
+	cpu->borrow_memory_base = guest_base;
+	cpu->borrow_memory_length = length;
+	fill_borrow_memory(guest_base, length);
 }
 
 static struct kwfex_guest_span_reader_v1 make_reader(struct mock_cpu *cpu)
@@ -711,6 +867,243 @@ static int test_mid_span_revocation_and_fresh_remap(void)
 	return 0;
 }
 
+static int test_borrow_signature_and_zero_copy_sequences(void)
+{
+	struct mock_cpu cpu;
+	struct kwfex_guest_borrow_context_v1 borrow_context;
+	struct mock_consumer consumer;
+	test_z2_borrow_fn borrower = kwfex_guest_borrow_span_v1;
+	test_z2_consume_fn consume = mock_consume_span;
+	uint32_t i;
+
+	/* Assignment above is the compile-time Z2 callback signature conformance. */
+	CHECK(borrower != NULL && consume != NULL);
+
+	/* #50 geometry: page0 tail then page1, each borrow page-local. */
+	reset_cpu(&cpu);
+	setup_mock_borrow_memory(&cpu, TEST_BASE, TEST_BORROW_MEMORY_SIZE);
+	setup_borrow_context(&cpu, &borrow_context, 0u);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	CHECK(run_borrow_sequence(borrower, &borrow_context, consume, &consumer,
+				  TEST_BASE + 4089u, 4097u, 1024u) == 0);
+	CHECK(cpu.borrow_resolve_calls == 5u && consumer.calls == 5u);
+	CHECK(cpu.borrow_span_addr[0] == TEST_BASE + 4089u &&
+	      cpu.borrow_span_len[0] == 7u);
+	CHECK(cpu.borrow_span_addr[1] == TEST_BASE + 4096u &&
+	      cpu.borrow_span_len[1] == 1024u);
+	CHECK(consumer.bytes_consumed == 4097u && cpu.bytes_copied == 0u);
+	CHECK(consumer.first_value == byte_at(TEST_BASE + 4089u));
+	CHECK(consumer.last_value == byte_at(TEST_BASE + 8185u));
+	for (i = 0; i < cpu.borrow_resolve_calls; ++i) {
+		uint64_t page_offset = cpu.borrow_span_addr[i] &
+			(KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - 1u);
+		CHECK(cpu.borrow_span_len[i] != 0u);
+		CHECK(cpu.borrow_span_len[i] <=
+		      KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - page_offset);
+		CHECK(cpu.borrow_span_len[i] <= 1024u);
+	}
+
+	/* 1 MiB starting at VA 4095, with direct single-page consume callbacks. */
+	reset_cpu(&cpu);
+	setup_mock_borrow_memory(&cpu, 0u, TEST_BORROW_MEMORY_SIZE);
+	setup_borrow_context(&cpu, &borrow_context, 0u);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	CHECK(run_borrow_sequence(borrower, &borrow_context, consume, &consumer,
+				  4095u, 1024u * 1024u, 4096u) == 0);
+	CHECK(cpu.borrow_resolve_calls == 257u && consumer.calls == 257u);
+	CHECK(cpu.borrow_span_addr[0] == 4095u && cpu.borrow_span_len[0] == 1u);
+	CHECK(consumer.bytes_consumed == 1024u * 1024u);
+	CHECK(consumer.first_value == byte_at(4095u));
+	CHECK(consumer.last_value == byte_at(4095u + 1024u * 1024u - 1u));
+	CHECK(cpu.bytes_copied == 0u);
+	for (i = 0; i < cpu.borrow_resolve_calls; ++i) {
+		uint64_t page_offset = cpu.borrow_span_addr[i] &
+			(KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - 1u);
+		CHECK(cpu.borrow_span_len[i] != 0u);
+		CHECK(cpu.borrow_span_len[i] <=
+		      KWFEX_GUEST_MEMORY_PAGE_SIZE_V1 - page_offset);
+		CHECK(cpu.borrow_span_len[i] <= 4096u);
+	}
+	return 0;
+}
+
+static int test_borrow_invalid_permission_and_demand_faults(void)
+{
+	struct mock_cpu cpu;
+	struct kwfex_guest_borrow_context_v1 borrow_context;
+	struct mock_consumer consumer;
+	test_z2_borrow_fn borrower = kwfex_guest_borrow_span_v1;
+	test_z2_consume_fn consume = mock_consume_span;
+	uint64_t old_addr;
+	uint32_t old_access;
+
+	reset_cpu(&cpu);
+	setup_mock_borrow_memory(&cpu, TEST_BASE, 4u * 4096u);
+	setup_page_model(&cpu);
+	cpu.pages[0].pte_u = 0;
+	setup_borrow_context(&cpu, &borrow_context, 0u);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(borrower(&borrow_context, TEST_BASE, 8u, consume, &consumer) != 0);
+	CHECK(cpu.borrow_resolve_calls == 1u && consumer.calls == 0u);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+	CHECK(cpu.bytes_copied == 0u);
+
+	/* PTE_U on page 0 followed by PTE_U=0 on page 1 aborts before consume 2. */
+	reset_cpu(&cpu);
+	setup_mock_borrow_memory(&cpu, TEST_BASE, 4u * 4096u);
+	setup_page_model(&cpu);
+	cpu.pages[1].pte_u = 0;
+	setup_borrow_context(&cpu, &borrow_context, 0u);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(run_borrow_sequence(borrower, &borrow_context, consume, &consumer,
+				  TEST_BASE + 4095u, 2u, 4096u) != 0);
+	CHECK(cpu.borrow_resolve_calls == 2u && consumer.calls == 1u);
+	CHECK(consumer.bytes_consumed == 1u);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+
+	/* Readable is required too; the resolver refuses a PROT_NONE mapping. */
+	reset_cpu(&cpu);
+	setup_mock_borrow_memory(&cpu, TEST_BASE, 4u * 4096u);
+	setup_page_model(&cpu);
+	cpu.pages[0].readable = 0;
+	setup_borrow_context(&cpu, &borrow_context, 0u);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(borrower(&borrow_context, TEST_BASE, 8u, consume, &consumer) != 0);
+	CHECK(consumer.calls == 0u && cpu.fault_addr == old_addr &&
+	      cpu.fault_access == old_access);
+
+	/* Demand-paged page: no consume on miss; fault-in followed by clean retry. */
+	reset_cpu(&cpu);
+	setup_mock_borrow_memory(&cpu, TEST_BASE, 4u * 4096u);
+	setup_page_model(&cpu);
+	cpu.pages[0].present = 0;
+	setup_borrow_context(&cpu, &borrow_context, 0u);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	CHECK(borrower(&borrow_context, TEST_BASE, 8u, consume, &consumer) != 0);
+	CHECK(cpu.borrow_resolve_calls == 1u && consumer.calls == 0u);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+	cpu.pages[0].present = 1;
+	CHECK(borrower(&borrow_context, TEST_BASE, 8u, consume, &consumer) == 0);
+	CHECK(consumer.calls == 1u && consumer.bytes_consumed == 8u);
+	CHECK(cpu.bytes_copied == 0u);
+
+	/* Compat-mode rejection happens before asking for any host span. */
+	reset_cpu(&cpu);
+	setup_mock_borrow_memory(&cpu, TEST_BASE, 4u * 4096u);
+	setup_borrow_context(&cpu, &borrow_context, 1u);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	CHECK(borrower(&borrow_context, TEST_BASE, 8u, consume, &consumer) != 0);
+	CHECK(cpu.borrow_resolve_calls == 0u && consumer.calls == 0u);
+
+	/* Invalid lengths/addresses and cross-page spans never resolve or consume. */
+	setup_borrow_context(&cpu, &borrow_context, 0u);
+	CHECK(borrower(&borrow_context, TEST_BASE, 0u, consume, &consumer) != 0);
+	CHECK(borrower(&borrow_context, 4095u, 2u, consume, &consumer) != 0);
+	CHECK(borrower(&borrow_context, KWFEX_GUEST_MEMORY_USER_LIMIT_V1,
+		       1u, consume, &consumer) != 0);
+	CHECK(borrower(&borrow_context, UINT64_C(0xffff800000000000),
+		       1u, consume, &consumer) != 0);
+	CHECK(cpu.borrow_resolve_calls == 0u && consumer.calls == 0u);
+	return 0;
+}
+
+static int test_borrow_revocation_and_consumer_abort(void)
+{
+	struct mock_cpu cpu;
+	struct kwfex_guest_borrow_context_v1 borrow_context;
+	struct mock_consumer consumer;
+	uint8_t remapped_page[4096];
+	test_z2_borrow_fn borrower = kwfex_guest_borrow_span_v1;
+	test_z2_consume_fn consume = mock_consume_span;
+	uint64_t old_addr;
+	uint32_t old_access;
+	int status;
+
+	/* The first page is consumed; mprotect revokes page 1 before its borrow. */
+	reset_cpu(&cpu);
+	setup_mock_borrow_memory(&cpu, TEST_BASE, 4u * 4096u);
+	setup_page_model(&cpu);
+	setup_borrow_context(&cpu, &borrow_context, 0u);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_cpu = &cpu;
+	consumer.revoke_after_call = 0u;
+	consumer.revoke_page = 1u;
+	old_addr = cpu.fault_addr;
+	old_access = cpu.fault_access;
+	status = run_borrow_sequence(borrower, &borrow_context, consume, &consumer,
+				     TEST_BASE + 4095u, 2u, 4096u);
+	CHECK(status != 0 && cpu.borrow_resolve_calls == 2u);
+	CHECK(consumer.calls == 1u && consumer.bytes_consumed == 1u);
+	CHECK(cpu.fault_addr == old_addr && cpu.fault_access == old_access);
+
+	/* Restore readable permission and retry both page-local spans. */
+	cpu.pages[1].readable = 1;
+	reset_observations(&cpu);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	CHECK(run_borrow_sequence(borrower, &borrow_context, consume, &consumer,
+				  TEST_BASE + 4095u, 2u, 4096u) == 0);
+	CHECK(cpu.borrow_resolve_calls == 2u && consumer.calls == 2u);
+	CHECK(consumer.bytes_consumed == 2u && cpu.bytes_copied == 0u);
+
+	/* A consumer failure propagates immediately; no pointer is returned/stored. */
+	reset_observations(&cpu);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = 0u;
+	consumer.abort_status = 37;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	status = borrower(&borrow_context, TEST_BASE + 12u, 8u, consume, &consumer);
+	CHECK(status == 37 && consumer.calls == 1u);
+	CHECK(cpu.borrow_resolve_calls == 1u && cpu.bytes_copied == 0u);
+
+	/* A later borrow at the same VA sees a new resolver backing, not a saved ptr. */
+	memset(remapped_page, 0x3c, sizeof(remapped_page));
+	cpu.borrow_memory = remapped_page;
+	cpu.borrow_memory_base = TEST_BASE;
+	cpu.borrow_memory_length = sizeof(remapped_page);
+	reset_observations(&cpu);
+	memset(&consumer, 0, sizeof(consumer));
+	consumer.abort_on_call = TEST_NO_FAIL;
+	consumer.revoke_after_call = TEST_NO_FAIL;
+	consumer.revoke_page = TEST_NO_PAGE;
+	CHECK(borrower(&borrow_context, TEST_BASE + 12u, 8u, consume, &consumer) == 0);
+	CHECK(consumer.calls == 1u && consumer.first_value == 0x3cu);
+	return 0;
+}
+
 int main(void)
 {
 	if (test_single_span_and_exact_boundaries() ||
@@ -721,11 +1114,15 @@ int main(void)
 	    test_two_page_first_touch_matrix() ||
 	    test_three_page_middle_first_touch_and_retry() ||
 	    test_pte_u_compat_and_noncanonical_vectors() ||
-	    test_mid_span_revocation_and_fresh_remap())
+	    test_mid_span_revocation_and_fresh_remap() ||
+	    test_borrow_signature_and_zero_copy_sequences() ||
+	    test_borrow_invalid_permission_and_demand_faults() ||
+	    test_borrow_revocation_and_consumer_abort())
 		return 1;
 	puts("KWFEX_GUEST_MEMORY_DEMAND_MATRIX_PASS");
 	puts("KWFEX_GUEST_MEMORY_PTE_U_COMPAT_PASS");
 	puts("KWFEX_GUEST_MEMORY_SMP_REVOKE_REMAP_MODEL_PASS");
+	puts("KWFEX_GUEST_MEMORY_BORROW_V1_PASS");
 	puts("KWFEX_GUEST_MEMORY_V1_PASS");
 	return 0;
 }
