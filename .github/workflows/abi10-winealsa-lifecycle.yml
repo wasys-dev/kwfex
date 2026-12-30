@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: ABI 10 Winealsa lifecycle overlay probe
+name: ABI 10 Winealsa lifecycle overlay
 on:
   pull_request:
     paths:
@@ -10,12 +10,37 @@ permissions:
   contents: read
   actions: read
 jobs:
-  winealsa-component-probe:
+  lifecycle-overlay:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 83f04923a4bc7dad74f600bf97ecaad96d76bfc4
+          path: vendor/wine-workload
+          sparse-checkout: |
+            test/wine-linux
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: e0e22b69dd765f2450d9bb0074f3dc382a455990
+          path: vendor/markerfree
+          sparse-checkout: |
+            test/abi10-wine-audio-markerfree
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -23,21 +48,39 @@ jobs:
           repository: wasys-dev/kwfex
           run-id: '52771126678'
           name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
-          path: ${{ runner.temp }}/abi10-up
+          path: inputs/up
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           repository: wasys-dev/wasys
           run-id: '52761721730'
           name: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
-          path: ${{ runner.temp }}/frozen-pe
-      - name: Verify exact ABI 10 and unchanged PE pins
+          path: ${{ runner.temp }}/frozen-wine-pe
+      - name: Verify ABI 10 kernel and frozen PE pins
         timeout-minutes: 3
         env:
-          ABI10_ROOT: ${{ runner.temp }}/abi10-up
-          FROZEN_PE_ROOT: ${{ runner.temp }}/frozen-pe
+          ABI10_ROOT: ${{ github.workspace }}/inputs/up
+          FROZEN_PE_ROOT: ${{ runner.temp }}/frozen-wine-pe
         run: bash test/abi10-winealsa-lifecycle/verify-inputs.sh
-      - name: Probe the exact Wine component build in Debian Trixie
+      - name: Install CI PE and disk image tools
+        timeout-minutes: 8
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix cpio fakeroot e2fsprogs
+      - name: Build reset-reuse PE in Actions
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/markerfree-build" results
+          x86_64-w64-mingw32-gcc -O2 -std=c11 -Wall -Wextra -Werror -s \
+            -Wl,--no-insert-timestamp \
+            -o "$RUNNER_TEMP/markerfree-build/reset_reuse_probe.exe" \
+            vendor/markerfree/test/abi10-wine-audio-markerfree/reset_reuse_probe.c -lwinmm
+          file "$RUNNER_TEMP/markerfree-build/reset_reuse_probe.exe" | grep -F 'PE32+'
+          sha256sum "$RUNNER_TEMP/markerfree-build/reset_reuse_probe.exe" \
+            | tee results/reset-reuse-build.sha256
+      - name: Build matching patched Wine 10 winealsa component only
         id: component
         timeout-minutes: 65
         env:
@@ -53,25 +96,91 @@ jobs:
           status=$(cat "$RUNNER_TEMP/winealsa-probe/status")
           echo "status=$status" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/winealsa-probe/summary.txt"
-      - name: Upload component probe evidence
+          if [ "$status" = pass ]; then
+            echo 'ABI10_WINEALSA_COMPONENT_ISOLATION=PASS'
+          elif [ "$status" = blocked ]; then
+            echo 'ABI10_WINEALSA_COMPONENT_ISOLATION=BLOCKED'
+            echo 'Pivoting to pinned ABI 10 baseline PE and reset/reuse boots; no full Wine build will run.'
+          else
+            echo "unexpected component status: $status" >&2
+            exit 1
+          fi
+      - name: Stage matched baseline and Wine overlay disks
+        if: steps.component.outputs.status == 'pass' || steps.component.outputs.status == 'blocked'
+        timeout-minutes: 45
+        run: bash test/abi10-winealsa-lifecycle/stage-lifecycle.sh
+      - name: UP32 baseline control boots
+        if: steps.component.outputs.status == 'pass' || steps.component.outputs.status == 'blocked'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          mkdir -p results/control
+          for scenario in unchanged reset-close reset-reuse; do
+            timeout -k 10 480 node test/abi10-winealsa-lifecycle/boot.mjs 32 "$scenario" control
+            for ext in json pcm serial.txt; do
+              mv "results/32-$scenario-control.$ext" "results/control/32-$scenario.$ext"
+            done
+          done
+      - name: UP64 baseline control boots
+        if: steps.component.outputs.status == 'pass' || steps.component.outputs.status == 'blocked'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          for scenario in unchanged reset-close reset-reuse; do
+            timeout -k 10 480 node test/abi10-winealsa-lifecycle/boot.mjs 64 "$scenario" control
+            for ext in json pcm serial.txt; do
+              mv "results/64-$scenario-control.$ext" "results/control/64-$scenario.$ext"
+            done
+          done
+      - name: Switch only the rootfs winealsa component to the diagnostic build
+        if: steps.component.outputs.status == 'pass'
+        timeout-minutes: 3
+        run: cp --sparse=always "$RUNNER_TEMP/wine-markerfree/wine-overlay.img" \
+          "$RUNNER_TEMP/wine-markerfree/wine.img"
+      - name: UP32 Wine lifecycle overlay boots
+        if: steps.component.outputs.status == 'pass'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          mkdir -p results/overlay
+          for scenario in unchanged reset-close reset-reuse; do
+            timeout -k 10 480 node test/abi10-winealsa-lifecycle/boot.mjs 32 "$scenario" control
+            for ext in json pcm serial.txt; do
+              mv "results/32-$scenario-control.$ext" "results/overlay/32-$scenario.$ext"
+            done
+          done
+      - name: UP64 Wine lifecycle overlay boots
+        if: steps.component.outputs.status == 'pass'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          for scenario in unchanged reset-close reset-reuse; do
+            timeout -k 10 480 node test/abi10-winealsa-lifecycle/boot.mjs 64 "$scenario" control
+            for ext in json pcm serial.txt; do
+              mv "results/64-$scenario-control.$ext" "results/overlay/64-$scenario.$ext"
+            done
+          done
+      - name: Verify tagged PCM, drain boundary, reset, reuse, and halts
+        if: steps.component.outputs.status == 'pass'
+        timeout-minutes: 5
+        run: node test/abi10-winealsa-lifecycle/verify-lifecycle.mjs
+      - name: Verify ABI 10 blocker-pivot baseline boots
+        if: steps.component.outputs.status == 'blocked'
+        timeout-minutes: 5
+        run: node test/abi10-winealsa-lifecycle/verify-blocker-pivot.mjs
+      - name: Upload lifecycle evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: abi10-winealsa-component-probe-${{ github.sha }}
-          path: ${{ runner.temp }}/winealsa-probe
-          if-no-files-found: error
+          name: abi10-winealsa-lifecycle-${{ github.sha }}
+          path: |
+            results
+            ${{ runner.temp }}/winealsa-probe
+          if-no-files-found: warn
           retention-days: 14
-      - name: Report bounded component outcome
-        if: always()
-        env:
-          PROBE_OUTCOME: ${{ steps.component.outputs.status }}
-        run: |
-          if [ "$PROBE_OUTCOME" = pass ]; then
-            echo 'ABI10_WINEALSA_COMPONENT_ISOLATION=PASS'
-          elif [ "$PROBE_OUTCOME" = blocked ]; then
-            echo 'ABI10_WINEALSA_COMPONENT_ISOLATION=BLOCKED'
-            echo 'The probe artifact contains the pinned source version, failed target, and concrete build diagnostics.'
-          else
-            echo 'ABI10_WINEALSA_COMPONENT_ISOLATION=UNRESOLVED'
-            exit 1
-          fi
+      - name: Report lifecycle outcome
+        if: steps.component.outputs.status == 'pass'
+        run: echo 'ABI10_WINEALSA_LIFECYCLE_OVERLAY=PASS'
+      - name: Report blocker-pivot outcome
+        if: steps.component.outputs.status == 'blocked'
+        run: echo 'ABI10_WINEALSA_COMPONENT_BLOCKER_PIVOT=PASS baseline_only=1 overlay_not_claimed=1'

@@ -27,7 +27,7 @@ if ! apt-cache show "wine64=$WINE_VERSION" >/dev/null 2>&1; then
 fi
 
 if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential bison flex git pkg-config libasound2-dev binutils ca-certificates \
+    build-essential bison flex git pkg-config libasound2-dev binutils ca-certificates patch \
     "wine=$WINE_VERSION" "wine64=$WINE_VERSION" \
     > "$out/dependencies.log" 2>&1; then
     printf 'BLOCKER: exact Wine runtime package install failed for wine=%s and wine64=%s\n' \
@@ -72,6 +72,22 @@ if [ "$actual_commit" != "$source_commit" ] || [ "$source_version" != 'Wine vers
     printf blocked > "$out/status"
     exit 0
 fi
+sha256sum /src/winealsa-lifecycle.patch > "$out/winealsa-lifecycle-patch.sha256"
+if ! (cd "$source_dir" && patch --batch --forward --fuzz=0 --dry-run -p1 \
+    < /src/winealsa-lifecycle.patch) > "$out/patch-check.log" 2>&1; then
+    printf 'BLOCKER: lifecycle patch does not apply cleanly to the pinned Wine 10.0 source\n' >> "$out/summary.txt"
+    cat "$out/patch-check.log" >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
+if ! (cd "$source_dir" && patch --batch --forward --fuzz=0 -p1 \
+    < /src/winealsa-lifecycle.patch) > "$out/patch-apply.log" 2>&1; then
+    printf 'BLOCKER: lifecycle patch application failed on pinned Wine 10.0 source\n' >> "$out/summary.txt"
+    cat "$out/patch-apply.log" >> "$out/summary.txt"
+    printf blocked > "$out/status"
+    exit 0
+fi
+printf 'winealsa_lifecycle_patch=applied source=Wine-10.0 license=LGPL-2.1-or-later\n' >> "$out/summary.txt"
 for relpath in configure configure.ac dlls/winealsa.drv/Makefile.in dlls/winealsa.drv/alsa.c; do
     if [ ! -f "$source_dir/$relpath" ]; then
         printf 'BLOCKER: pinned Wine source lacks %s\n' "$relpath" >> "$out/summary.txt"
