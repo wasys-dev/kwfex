@@ -54,7 +54,7 @@ for (const profile of manifest.profiles) {
     const stats = vm.stats();
     const expectedExit = exit.code === 0 && exit.kind === 'halt' && exit.reason === 'halt';
     assert.equal(expectedExit, true, profile.label + ' did not produce exact upstream halt tuple');
-    assert.match(serial, /^C3_BASELINE_ENV arch=x86_64 alpine=3\.21\.3 python=Python 3\.12 .* node=v22\./m);
+    assert.match(serial, /^C3_BASELINE_ENV arch=x86_64 alpine=3\.21\.3 python=Python 3\.12\.[0-9]+ node=v22\.[0-9.]+$/m);
     assert.match(serial, /^C3_BASELINE_RESULT=PASS$/m);
     assert.match(serial, /^C3_GUEST_POWERDOWN$/m);
     assert.doesNotMatch(serial, /^C3_BASELINE_(?:SETUP_)?FAIL/m);
