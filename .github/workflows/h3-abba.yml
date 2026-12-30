@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: H3 W551 Real-Map Same-Runner ABBA vs W548
+name: H3 W552 Real-Map Same-Runner ABBA vs W551
 on:
   push:
     branches: [codex/h3-w540-w543-abba]
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
-      - name: Run interleaved real-map ABBA (W548 vs W550)
+      - name: Run interleaved real-map ABBA (W551 vs W552)
         env:
           GH_TOKEN: ${{ github.token }}
           UNKERNEL: ${{ github.workspace }}/upstream
@@ -66,8 +66,8 @@ jobs:
               fi
             fi
           }
-          fetch_arm w548 18205761079 18203248585 18203961854 d603ae2187a4808ed80c360d9041e6162abfd33e2a886133cb523fd8134e53e6
-          fetch_arm w551 18214618965 18215380309 18214387706 MANIFEST
+          fetch_arm w551 18214618965 18215380309 18214387706 d04f6d817f261091b9bf9516f38d9a020e06aa7a90a969cf1bbd21e21e067da4
+          fetch_arm w552 18217992638 18218281123 18217622385 MANIFEST
 
           # Build identical python:3.12-alpine initrd matching kwfex hybrid.yml
           guest="$RUNNER_TEMP/guest"
@@ -117,14 +117,14 @@ jobs:
           }
 
           # Warm + 18-run interleaved ABBA (OFF + T=1024/2048 ch=2/3)
-          run_one w548 off_A1 0 16 0
-          run_one w551 off_B1 0 16 0
+          run_one w551 off_A1 0 16 0
+          run_one w552 off_B1 0 16 0
           for cfg in "t1024_ch2:1024:2" "t1024_ch3:1024:3" "t2048_ch2:2048:2" "t2048_ch3:2048:3"; do
             IFS=: read -r cname T ch <<< "$cfg"
-            run_one w548 "${cname}_A1" 1 "$T" "$ch"
-            run_one w551 "${cname}_B1" 1 "$T" "$ch"
-            run_one w551 "${cname}_B2" 1 "$T" "$ch"
-            run_one w548 "${cname}_A2" 1 "$T" "$ch"
+            run_one w551 "${cname}_A1" 1 "$T" "$ch"
+            run_one w552 "${cname}_B1" 1 "$T" "$ch"
+            run_one w552 "${cname}_B2" 1 "$T" "$ch"
+            run_one w551 "${cname}_A2" 1 "$T" "$ch"
           done
 
           python3 - "$RUNNER_TEMP/runs" <<'PY'
@@ -135,14 +135,14 @@ jobs:
               assert j['slots']['active'] == 0 and j['slots']['installed'] == j['slots']['released'], f'unbalanced {tag}'
               return j
           all_ok = 0
-          for arm, lbl in [('w548','off_A1'), ('w551','off_B1')]:
+          for arm, lbl in [('w551','off_A1'), ('w552','off_B1')]:
               j = load(f'{arm}_{lbl}')
               all_ok += 1
               print(f'[ABBA_OFF] {arm}_{lbl} wall={j["wallMs"]} slots_bal=True')
-          off_b = load('w551_off_B1')['wallMs']
+          off_b = load('w552_off_B1')['wallMs']
           for cname in ('t1024_ch2','t1024_ch3','t2048_ch2','t2048_ch3'):
-              a1, a2 = load(f'w548_{cname}_A1'), load(f'w548_{cname}_A2')
-              b1, b2 = load(f'w551_{cname}_B1'), load(f'w551_{cname}_B2')
+              a1, a2 = load(f'w551_{cname}_A1'), load(f'w551_{cname}_A2')
+              b1, b2 = load(f'w552_{cname}_B1'), load(f'w552_{cname}_B2')
               all_ok += 4
               am = (a1['wallMs'] + a2['wallMs']) / 2.0
               bm = (b1['wallMs'] + b2['wallMs']) / 2.0
@@ -152,6 +152,6 @@ jobs:
               cs_a, cs_b = a1['preraCir']['chainStats'], b1['preraCir']['chainStats']
               wf_a, wf_b = a1['wafex'], b1['wafex']
               cp_a, cp_b = a1['preraCir']['compilerPreRA'], b1['preraCir']['compilerPreRA']
-              print(f'[ABBA] {cname}: W548=[{a1["wallMs"]},{a2["wallMs"]}] mean={am:.1f} -> W551=[{b1["wallMs"]},{b2["wallMs"]}] mean={bm:.1f} delta={d:+.1f}ms ({100*d/am:+.2f}%) sep={sep} vsOFF={off_b/bm:.2f}x | staged={st_a["draft_staged"]}->{st_b["draft_staged"]} genIR={cp_a["generateIrCalls"]}->{cp_b["generateIrCalls"]} j2c={cs_a.get("jit_to_cir_fast_hits",0)}->{cs_b.get("jit_to_cir_fast_hits",0)} slots_bal=True')
+              print(f'[ABBA] {cname}: W551=[{a1["wallMs"]},{a2["wallMs"]}] mean={am:.1f} -> W552=[{b1["wallMs"]},{b2["wallMs"]}] mean={bm:.1f} delta={d:+.1f}ms ({100*d/am:+.2f}%) sep={sep} vsOFF={off_b/bm:.2f}x | staged={st_a["draft_staged"]}->{st_b["draft_staged"]} genIR={cp_a["generateIrCalls"]}->{cp_b["generateIrCalls"]} j2c={cs_a.get("jit_to_cir_fast_hits",0)}->{cs_b.get("jit_to_cir_fast_hits",0)} slots_bal=True')
           print(f'[ABBA_DONE] runs={all_ok}/18 all_slots_bal=True')
           PY
