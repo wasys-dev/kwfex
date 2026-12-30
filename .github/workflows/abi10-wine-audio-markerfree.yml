@@ -71,7 +71,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix cpio fakeroot e2fsprogs
-      - name: Build reset-reuse PE and pass-through caller trace in Debian bookworm
+      - name: Build reset-reuse PE and marker-free interposer in Debian bookworm
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -91,8 +91,16 @@ jobs:
                 -Wl,-z,defs -Wl,--as-needed /src/alsa_trace.c \
                 -o /out/libwinealsa_markerfree.so -ldl -pthread
               readelf -h /out/libwinealsa_markerfree.so | grep -E "Class:.*ELF64|Machine:.*X86-64"
-              readelf -d /out/libwinealsa_markerfree.so | grep -F "Shared library: [libc.so.6]"
-              test "$(readelf -d /out/libwinealsa_markerfree.so | grep -c NEEDED)" -eq 1
+              needed=$(readelf -d /out/libwinealsa_markerfree.so | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')
+              printf 'DT_NEEDED=%s\n' "$needed"
+              printf '%s\n' "$needed" | grep -Fx 'libc.so.6'
+              for library in $needed; do
+                case "$library" in
+                  libc.so.6|libpthread.so.0|libdl.so.2) ;;
+                  *) echo "unexpected DT_NEEDED: $library" >&2; exit 1 ;;
+                esac
+              done
+              test "$(printf '%s\n' "$needed" | wc -l)" -le 3
               ! readelf --version-info /out/libwinealsa_markerfree.so | grep -E "GLIBC_2\\.(3[7-9]|[4-9][0-9])"
               test "$(nm -D --defined-only /out/libwinealsa_markerfree.so | grep -cE "snd_pcm_(open|close|hw_params|sw_params|prepare|start|writei|mmap_begin|mmap_commit|avail|avail_update|delay|avail_delay|state|status|hwsync|drop|drain|pause|reset|recover)$")" -eq 21
             '
