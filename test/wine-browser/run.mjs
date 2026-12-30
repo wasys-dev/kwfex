@@ -116,6 +116,11 @@ try {
       assert.equal(r.exit.code,0);
       assert.ok(r.serial.includes("KW_WINE_PE_SHA="+readFileSync(game?"results/arcade.sha256":"results/pe.sha256","utf8").trim()));
       if(game) {
+        console.log("BROWSER_ARCADE_OUTPUT",JSON.stringify({painted:r.painted,audio:r.audio,pcm:r.pcm}));
+        assert.ok(r.painted>=8);
+        assert.equal(r.audio.state,"running");
+        assert.ok(["worklet","buffers"].includes(r.audio.mode));
+        assert.equal(r.audioClosed,"closed");
         assert.ok(r.pcm.positive>=100 && r.pcm.negative>=100);
         assert.match(r.serial,/^OPEN_GAME_INIT .*mode=interactive /m);
         assert.match(r.serial,/^OPEN_GAME_FRAME_STATS .*non_blank=1 readback=glReadPixels .*gl_renderer=virgl/im);
