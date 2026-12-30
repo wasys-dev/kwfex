@@ -171,8 +171,8 @@ jobs:
         working-directory: vendor/unkernel
         run: |
           set -euo pipefail
-          test -s ../out/vk-bundle/game/vk_wayland_probe
-          test/vk/x86-root.sh --wayland ../out/vk-bundle/x86-root.ext4 ../out/vk-bundle/game
+          test -s ../../out/vk-bundle/game/vk_wayland_probe
+          test/vk/x86-root.sh --wayland ../../out/vk-bundle/x86-root.ext4 ../../out/vk-bundle/game
 
       - name: Assemble and audit the reusable component manifest
         run: |
