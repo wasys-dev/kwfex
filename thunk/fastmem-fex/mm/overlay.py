@@ -71,15 +71,16 @@ def main() -> None:
 \t\t\twasi_snapshot_preview1: this.wasi.imports(),
 \t\t};
 """
-    import_replacement = import_anchor + """\t\tconst fastmemHost = (globalThis as unknown as {
-\t\t\t__kwfexFastmemHost?: { dispatch: (...args: unknown[]) => unknown };
-\t\t}).__kwfexFastmemHost;
-\t\tif (fastmemHost) {
-\t\t\timports.kwfex_fex = {
-\t\t\t\tdispatch: (...args: unknown[]) =>
-\t\t\t\t\tfastmemHost.dispatch(this.exports, this.memory, ...args),
-\t\t\t};
-\t\t}
+    import_replacement = import_anchor + """\t\timports.kwfex_fex = {
+\t\t\tdispatch: (...args: unknown[]) => {
+\t\t\t\tconst fastmemHost = (globalThis as unknown as {
+\t\t\t\t\t__kwfexFastmemHost?: { dispatch: (...args: unknown[]) => unknown };
+\t\t\t\t}).__kwfexFastmemHost;
+\t\t\t\tif (!fastmemHost)
+\t\t\t\t\tthrow new Error("kwfex_fex.dispatch host binding is unavailable");
+\t\t\t\treturn fastmemHost.dispatch(this.exports, this.memory, ...args);
+\t\t\t},
+\t\t};
 """
     replace_once(kernel_path, import_anchor, import_replacement)
 
