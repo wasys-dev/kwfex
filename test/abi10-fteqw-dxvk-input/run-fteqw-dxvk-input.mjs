@@ -29,7 +29,7 @@ const gameFiles = resolve(opt("--files"));
 const outRoot = resolve(opt("--out"));
 const pairsCount = Number(opt("--pairs") || "2");
 const holdMs = Number(opt("--hold-ms") || "4000");
-const INPUT_KEYS = ["ArrowUp", "ArrowRight", "ControlLeft"]; // stock Quake: +forward, +right, +attack
+const INPUT_KEYS = ["KeyW", "KeyD", "Space"]; // stock LibreQuake v0.09-beta default.cfg: +forward, +moveright, +jump
 mkdirSync(outRoot, { recursive: true });
 
 const oracle = await import(pathToFileURL(join(z2Contract, "abi10-dxvk-oracle.mjs")).href);
@@ -228,7 +228,7 @@ function makeGameCmd(pairNo, mode) {
     "alias ci_w40 \"ci_w20; ci_w20\"",
     "alias ci_phase_c \"save ci_c; condump ci_phase_c.log; status; condump ci_final.log; ci_w40; quit\"",
     "alias ci_phase_b \"save ci_b; condump ci_phase_b.log; ci_w40; ci_w40; ci_phase_c\"",
-    "alias ci_start \"ci_w40; ci_w40; ci_w40; ci_w40; bind UPARROW; bind RIGHTARROW; bind CTRL; save ci_a; condump ci_phase_a.log; ci_w40; ci_w40; ci_w40; ci_w40; ci_w40; ci_phase_b\"",
+    "alias ci_start \"ci_w40; ci_w40; ci_w40; ci_w40; bind w; bind d; bind SPACE; save ci_a; condump ci_phase_a.log; ci_w40; ci_w40; ci_w40; ci_w40; ci_w40; ci_phase_b\"",
     "map lq_e0m1",
     "ci_start",
   ].join("\\n");

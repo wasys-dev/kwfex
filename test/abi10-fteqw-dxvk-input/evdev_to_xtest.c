@@ -341,10 +341,9 @@ int main(int argc, char **argv) {
     uint32_t focus = x11_get_focus(xfd, &rev);
     fprintf(logf,
         "XTEST_READY pid=%d evdev=%s sock=%s root=0x%x xtest_op=%u focus=0x%x revert=%u "
-        "map_up=%u map_right=%u map_lctrl=%u map_w=%u\n",
+        "map_w=%u map_d=%u map_space=%u\n",
         (int)getpid(), evdev_path, x11_sock, root, (unsigned)xtest_op, focus, (unsigned)rev,
-        (unsigned)sym_to_kc[0xff52], (unsigned)sym_to_kc[0xff53],
-        (unsigned)sym_to_kc[0xffe3], (unsigned)sym_to_kc['w']);
+        (unsigned)sym_to_kc['w'], (unsigned)sym_to_kc['d'], (unsigned)sym_to_kc[0x0020]);
 
     uint8_t held[256];
     memset(held, 0, sizeof(held));
