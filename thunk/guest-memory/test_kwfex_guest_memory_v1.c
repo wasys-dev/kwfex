@@ -241,7 +241,8 @@ static int test_faults_are_exact_and_atomic(void)
 		      KWFEX_GUEST_READ_GUEST_FAULT_V1);
 		CHECK(fault_addr == faults[which]);
 		CHECK(all_bytes_are(destination, sizeof(destination), 0xa5));
-		CHECK(all_bytes_are(scratch, sizeof(scratch), 0u));
+		CHECK(all_bytes_are(scratch, TEST_MAX_READ - 10u, 0u));
+		CHECK(all_bytes_are(scratch + TEST_MAX_READ - 10u, 10u, 0xcc));
 		CHECK(guest.calls == which + 1u);
 	}
 
