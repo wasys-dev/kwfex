@@ -624,6 +624,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/persistent-invalidation-fence-report.json | tee out/persistent-invalidation-fence-summary.txt
           cat out/persistent-invalidation-fence-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_addrspace_wrap_alias_fuzz.mjs
+          node thunk/fastmem-fex/inline/test_addrspace_wrap_alias_fuzz.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/addrspace-wrap-alias-fuzz-report.json | tee out/addrspace-wrap-alias-fuzz-summary.txt
+          cat out/addrspace-wrap-alias-fuzz-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat

@@ -660,7 +660,7 @@ __attribute__((unused)) static inline int32_t kwfex_gva_span2_cache_lookup(
     uint64_t cand = c->surf_base + win_rel;
     uint64_t left = c->surf_end - cand;
     uint64_t wcap = left < (uint64_t)c->max_win ? left : (uint64_t)c->max_win;
-    if (va + ulen <= cand + wcap) {
+    if ((va - cand) <= wcap && ulen <= wcap - (va - cand)) {
       win_va = cand;
       ask = wcap;
     } else if (c->surf_end - va > ask) {
