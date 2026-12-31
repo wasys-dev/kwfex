@@ -171,9 +171,9 @@ function buildGroupEModule() {
     [...encStr("kwfex_guestva"), ...encStr("load_u32"), 0x00, ...encU32(0)],           /* f0 */
     [...encStr("kwfex_guestva"), ...encStr("store_u32"), 0x00, ...encU32(1)],          /* f1 */
     [...encStr("kwfex_guestva"), ...encStr("last_status"), 0x00, ...encU32(2)],        /* f2 */
-    [...encStr("kwfex_guestva"), ...encStr("tlb_read_base"), 0x00, ...encU32(3)],      /* f3 */
-    [...encStr("kwfex_guestva"), ...encStr("tlb_write_base"), 0x00, ...encU32(3)],     /* f4 */
-    [...encStr("kwfex_guestva"), ...encStr("tlb_context_valid"), 0x00, ...encU32(2)],  /* f5 */
+    [...encStr("kwfex_guestva"), ...encStr("tlb_r_base"), 0x00, ...encU32(3)],         /* f3 */
+    [...encStr("kwfex_guestva"), ...encStr("tlb_w_base"), 0x00, ...encU32(3)],         /* f4 */
+    [...encStr("kwfex_guestva"), ...encStr("tlb_valid"), 0x00, ...encU32(2)],          /* f5 */
   ];
   /* funcs: f6=page_slice, f7=copy_xor, f8=copy_xor_simd, f9=blend_3, f10=blend_3_simd, f11=blend_4, f12=blend_4_simd */
   const funcs = [encU32(4), encU32(5), encU32(5), encU32(6), encU32(6), encU32(7), encU32(7)];
@@ -649,9 +649,9 @@ class BenchHost {
       kwfex_guestva_backing: { mem: this.memory },
       kwfex_guestva: {
         ...gva,
-        tlb_read_base: () => this.tlbRBase,
-        tlb_write_base: () => this.tlbWBase,
-        tlb_context_valid: () => 1,
+        tlb_r_base: () => this.tlbRBase,
+        tlb_w_base: () => this.tlbWBase,
+        tlb_valid: () => 1,
       },
     };
   }
