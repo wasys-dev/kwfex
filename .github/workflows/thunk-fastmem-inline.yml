@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: MIT
+# Z3 generic inline paged FastMem (D) + checked slow path (C) emitter CI.
+# Validates emitted C/D Wasm binaries, disassemblies, mock-TLB parity (including
+# frozen #92 guestva_call_body.c fixture), UP64 memory64 & UP32 wasm32 variants,
+# and uploads reusable artifacts for C2 and H3.
+# Path-filtered pull_request + workflow_dispatch ONLY (no feature-branch push trigger).
+name: Inline paged FastMem (D) emitter (Z3)
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/fastmem-fex/inline/**'
+      - '.github/workflows/thunk-fastmem-inline.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fastmem-inline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PR92_PIN: 0edab6353ebd22477ebb108de4b6d5d0e436b138
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out frozen #92 rewrite fixture read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0edab6353ebd22477ebb108de4b6d5d0e436b138
+          path: vendor/pr92
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install clang/lld/wabt for real #92 C->Wasm fixture & WAT disassembly
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -q --no-install-recommends clang lld wabt
+
+      - name: Syntax-check, compile #92 raw fixture, emit C & D, disassemble & verify parity
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          node --check thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
+          node --check thunk/fastmem-fex/inline/test_guestva_inline.mjs
+
+          clang --target=wasm32-unknown-unknown -O2 -nostdlib \
+            -Wl,--no-entry -Wl,--export-all -Wl,--initial-memory=524288 \
+            -I vendor/pr92/thunk/fastmem-fex/rewrite \
+            -o out/pr92_clang.wasm \
+            vendor/pr92/thunk/fastmem-fex/rewrite/guestva_call_body.c
+          node vendor/pr92/thunk/fastmem-fex/rewrite/build_raw_guestva_module.mjs \
+            out/pr92_clang.wasm out/pr92_raw.wasm
+
+          node thunk/fastmem-fex/inline/test_guestva_inline.mjs \
+            --raw out/pr92_raw.wasm \
+            --out-c out/pr92_mode_c.wasm \
+            --out-d out/pr92_mode_d_up64.wasm \
+            --out-d32 out/pr92_mode_d_up32.wasm \
+            --report out/inline-report.json | tee out/test-summary.txt
+
+          wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm
+          wasm-validate --enable-multi-memory out/pr92_mode_d_up32.wasm
+          wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
+          wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
+          wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
+          cat out/test-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          echo "=== D UP64 WAT EXCERPT (imports, memories, data, direct backing load/store) ==="
+          grep -nE '\(import |\(memory |\(data |\(export "memory"|load.*\(memory|store' out/pr92_mode_d_up64.wat | head -n 50 || true
+
+      - name: Upload reusable inline emitter, transformed C/D Wasm, WAT & report
+        uses: actions/upload-artifact@v4
+        with:
+          name: thunk-fastmem-inline-${{ github.sha }}
+          path: |
+            thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
+            thunk/fastmem-fex/inline/tlb_layout_v1.json
+            thunk/fastmem-fex/inline/tlb_layout_up32_v1.json
+            thunk/fastmem-fex/inline/README.md
+            out/pr92_raw.wasm
+            out/pr92_mode_c.wasm
+            out/pr92_mode_d_up64.wasm
+            out/pr92_mode_d_up32.wasm
+            out/pr92_mode_c.wat
+            out/pr92_mode_d_up64.wat
+            out/pr92_mode_d_up32.wat
+            out/inline-report.json
+            out/test-summary.txt
+          retention-days: 14
