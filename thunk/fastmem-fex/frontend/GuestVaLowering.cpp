@@ -33,6 +33,12 @@ struct FunctionStats {
   uint64_t PrivateStores = 0;
   uint64_t GuestLoads = 0;
   uint64_t GuestStores = 0;
+  uint64_t GuestFpLoads = 0;
+  uint64_t GuestFpStores = 0;
+  uint64_t GuestF32Loads = 0;
+  uint64_t GuestF64Loads = 0;
+  uint64_t GuestF32Stores = 0;
+  uint64_t GuestF64Stores = 0;
   uint64_t GuestGEPs = 0;
   uint64_t GuestPhis = 0;
   uint64_t GuestSelects = 0;
@@ -111,6 +117,11 @@ unsigned guestValueBits(Type *T, const DataLayout &DL, const Instruction *I) {
       reject(I, "GUEST_POINTER_WIDTH_MUST_BE_64");
     return 64;
   }
+  // Keep IEEE payload bits intact through the existing #92 integer marker
+  // ABI. The Wasm integer access is bitcast back to f32/f64, preserving NaNs
+  // and signed zero without changing the raw-memory marker contract.
+  if (T->isFloatTy()) return 32;
+  if (T->isDoubleTy()) return 64;
   reject(I, "UNSUPPORTED_GUEST_MEMORY_TYPE");
 }
 
@@ -120,6 +131,8 @@ void writeReport(const Module &M, const DataLayout &DL,
   if (!Path || !*Path) return;
 
   uint64_t PrivateLoads = 0, PrivateStores = 0, GuestLoads = 0, GuestStores = 0;
+  uint64_t GuestFpLoads = 0, GuestFpStores = 0;
+  uint64_t GuestF32Loads = 0, GuestF64Loads = 0, GuestF32Stores = 0, GuestF64Stores = 0;
   uint64_t GEPs = 0, Phis = 0, Selects = 0, Casts = 0, Calls = 0, Nested = 0;
   std::ostringstream O;
   O << "{\n  \"schema\":\"kwfex.guestva-provenance.v1\",\n"
@@ -142,6 +155,12 @@ void writeReport(const Module &M, const DataLayout &DL,
       << ",\"private_stores\":" << F.PrivateStores
       << ",\"guest_loads\":" << F.GuestLoads
       << ",\"guest_stores\":" << F.GuestStores
+      << ",\"guest_fp_loads\":" << F.GuestFpLoads
+      << ",\"guest_fp_stores\":" << F.GuestFpStores
+      << ",\"guest_f32_loads\":" << F.GuestF32Loads
+      << ",\"guest_f64_loads\":" << F.GuestF64Loads
+      << ",\"guest_f32_stores\":" << F.GuestF32Stores
+      << ",\"guest_f64_stores\":" << F.GuestF64Stores
       << ",\"guest_geps\":" << F.GuestGEPs
       << ",\"guest_phi_merges\":" << F.GuestPhis
       << ",\"guest_select_merges\":" << F.GuestSelects
@@ -153,6 +172,12 @@ void writeReport(const Module &M, const DataLayout &DL,
     PrivateStores += F.PrivateStores;
     GuestLoads += F.GuestLoads;
     GuestStores += F.GuestStores;
+    GuestFpLoads += F.GuestFpLoads;
+    GuestFpStores += F.GuestFpStores;
+    GuestF32Loads += F.GuestF32Loads;
+    GuestF64Loads += F.GuestF64Loads;
+    GuestF32Stores += F.GuestF32Stores;
+    GuestF64Stores += F.GuestF64Stores;
     GEPs += F.GuestGEPs;
     Phis += F.GuestPhis;
     Selects += F.GuestSelects;
@@ -164,6 +189,12 @@ void writeReport(const Module &M, const DataLayout &DL,
     << ",\"private_stores\":" << PrivateStores
     << ",\"guest_loads\":" << GuestLoads
     << ",\"guest_stores\":" << GuestStores
+    << ",\"guest_fp_loads\":" << GuestFpLoads
+    << ",\"guest_fp_stores\":" << GuestFpStores
+    << ",\"guest_f32_loads\":" << GuestF32Loads
+    << ",\"guest_f64_loads\":" << GuestF64Loads
+    << ",\"guest_f32_stores\":" << GuestF32Stores
+    << ",\"guest_f64_stores\":" << GuestF64Stores
     << ",\"guest_geps\":" << GEPs
     << ",\"guest_phi_merges\":" << Phis
     << ",\"guest_select_merges\":" << Selects
@@ -308,6 +339,11 @@ public:
             const unsigned Bits = guestValueBits(LI->getType(), DL, LI);
             Rewrites.push_back({LI, true, rawLoadName(Bits)});
             ++FS.GuestLoads;
+            if (LI->getType()->isFloatingPointTy()) {
+              ++FS.GuestFpLoads;
+              if (LI->getType()->isFloatTy()) ++FS.GuestF32Loads;
+              else if (LI->getType()->isDoubleTy()) ++FS.GuestF64Loads;
+            }
           }
         } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
           const unsigned AS = pointerAS(SI->getPointerOperand());
@@ -320,6 +356,11 @@ public:
             const unsigned Bits = guestValueBits(SI->getValueOperand()->getType(), DL, SI);
             Rewrites.push_back({SI, false, rawStoreName(Bits)});
             ++FS.GuestStores;
+            if (SI->getValueOperand()->getType()->isFloatingPointTy()) {
+              ++FS.GuestFpStores;
+              if (SI->getValueOperand()->getType()->isFloatTy()) ++FS.GuestF32Stores;
+              else if (SI->getValueOperand()->getType()->isDoubleTy()) ++FS.GuestF64Stores;
+            }
           }
         } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
           if (pointerAS(RMW->getPointerOperand()) == 1)
@@ -359,7 +400,9 @@ public:
         Value *VA = B.CreatePtrToInt(LI->getPointerOperand(), I64, "kwfex.gva.addr");
         Value *Raw = B.CreateCall(Stub, {VA}, "kwfex.gva.raw.load");
         Value *Replacement = Raw;
-        if (ResultTy->isIntegerTy() && ResultTy != Raw->getType())
+        if (ResultTy->isFloatingPointTy())
+          Replacement = B.CreateBitCast(Raw, ResultTy, "kwfex.gva.load.fp.bits");
+        else if (ResultTy->isIntegerTy() && ResultTy != Raw->getType())
           Replacement = B.CreateTrunc(Raw, ResultTy, "kwfex.gva.load.narrow");
         else if (ResultTy->isPointerTy())
           Replacement = B.CreateIntToPtr(Raw, ResultTy, "kwfex.gva.load.pointer");
@@ -369,10 +412,16 @@ public:
         auto *SI = cast<StoreInst>(R.Inst);
         Value *ValueToStore = SI->getValueOperand();
         Type *StoreTy = ValueToStore->getType();
-        unsigned Bits = StoreTy->isPointerTy() ? 64 : cast<IntegerType>(StoreTy)->getBitWidth();
+        unsigned Bits = StoreTy->isPointerTy() ? 64 : 0;
+        if (auto *IT = dyn_cast<IntegerType>(StoreTy)) Bits = IT->getBitWidth();
+        else if (StoreTy->isFloatTy()) Bits = 32;
+        else if (StoreTy->isDoubleTy()) Bits = 64;
+        else if (!StoreTy->isPointerTy()) reject(SI, "UNSUPPORTED_GUEST_MEMORY_TYPE");
         Type *ArgTy = (Bits == 64) ? I64 : I32;
         if (StoreTy->isPointerTy())
           ValueToStore = B.CreatePtrToInt(ValueToStore, I64, "kwfex.gva.store.pointer");
+        else if (StoreTy->isFloatingPointTy())
+          ValueToStore = B.CreateBitCast(ValueToStore, ArgTy, "kwfex.gva.store.fp.bits");
         else if (Bits < 32)
           ValueToStore = B.CreateZExt(ValueToStore, I32, "kwfex.gva.store.extend");
         FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, ArgTy}, false);
@@ -384,8 +433,22 @@ public:
     }
 
     writeReport(M, DL, Stats);
+    uint64_t GuestFpLoads = 0, GuestFpStores = 0;
+    uint64_t GuestF32Loads = 0, GuestF64Loads = 0, GuestF32Stores = 0, GuestF64Stores = 0;
+    for (const FunctionStats &F : Stats) {
+      GuestFpLoads += F.GuestFpLoads;
+      GuestFpStores += F.GuestFpStores;
+      GuestF32Loads += F.GuestF32Loads;
+      GuestF64Loads += F.GuestF64Loads;
+      GuestF32Stores += F.GuestF32Stores;
+      GuestF64Stores += F.GuestF64Stores;
+    }
     errs() << "KWFEX_GUESTVA_LOWERED functions=" << Stats.size()
-           << " accesses=" << Rewrites.size() << " guest_pointer_bits=64\n";
+           << " accesses=" << Rewrites.size() << " guest_pointer_bits=64"
+           << " guest_fp_loads=" << GuestFpLoads
+           << " guest_fp_stores=" << GuestFpStores
+           << " f32_loads=" << GuestF32Loads << " f64_loads=" << GuestF64Loads
+           << " f32_stores=" << GuestF32Stores << " f64_stores=" << GuestF64Stores << "\n";
     return PreservedAnalyses::none();
   }
 };

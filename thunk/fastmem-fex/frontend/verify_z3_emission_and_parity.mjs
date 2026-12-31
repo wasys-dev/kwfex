@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: MIT
+// C1 -> pinned Z3 #115 generated-code + deterministic mock-TLB parity check.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, outDir] = process.argv.slice(2);
+if (![emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, outDir].every(Boolean)) {
+  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json ordinary-raw.wasm wine-raw.wasm out-dir");
+}
+mkdirSync(outDir, { recursive: true });
+
+const z3 = await import(pathToFileURL(emitterPath).href);
+const up32Layout = JSON.parse(readFileSync(up32LayoutPath, "utf8"));
+const up64Layout = { ...z3.DEFAULT_TLB_LAYOUT };
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const same = (a, b, label) => assert.deepEqual(Buffer.from(a), Buffer.from(b), label);
+ensure(up32Layout.unkernelPin === "242405bba3ba617b63044c03e6d7d8ce53bf82f1" &&
+       up32Layout.profile === "up32" && up32Layout.backingMemType === "memory32" &&
+       up32Layout.pageSize === 4096 && up32Layout.entryBytes === 16 &&
+       up32Layout.dtlbEntries === 16384,
+       "downloaded Z3 UP32 layout does not match the pinned ABI10 GuestVA contract");
+ensure(up64Layout.unkernelPin === "242405bba3ba617b63044c03e6d7d8ce53bf82f1" &&
+       up64Layout.profile === "up64" && up64Layout.backingMemType === "memory64" &&
+       up64Layout.pageSize === 4096 && up64Layout.entryBytes === 16 &&
+       up64Layout.dtlbEntries === 16384,
+       "pinned Z3 UP64 default layout does not match the ABI10 GuestVA contract");
+
+function ensure(ok, message) {
+  if (!ok) throw new Error(message);
+}
+
+function generate(prefix, rawPath) {
+  const raw = new Uint8Array(readFileSync(rawPath));
+  const variants64 = z3.emitGuestVAVariants(raw, { tlbLayout: up64Layout, emitCounters: true });
+  const variants32 = z3.emitGuestVAVariants(raw, { tlbLayout: up32Layout, emitCounters: true });
+  const c = variants64.c;
+  const d64 = variants64.d;
+  const d32 = variants32.d;
+  ensure(c.report.mode === "C" && c.report.verification.ok, `${prefix}: Mode C post-emit verification failed`);
+  for (const [label, d] of [["UP64", d64], ["UP32", d32]]) {
+    ensure(d.report.mode === "D" && d.report.verification.ok, `${prefix}: ${label} Mode D post-emit verification failed`);
+    ensure(d.report.verification.backingDirectLoads > 0, `${prefix}: ${label} has no verified direct backing loads`);
+    ensure(d.report.verification.backingDirectStores > 0, `${prefix}: ${label} has no verified direct backing stores`);
+    ensure(d.report.verification.privateMemOps > 0, `${prefix}: ${label} private memory operations were not retained`);
+  }
+  writeFileSync(`${outDir}/${prefix}-mode-c.wasm`, c.wasm);
+  writeFileSync(`${outDir}/${prefix}-mode-d-up64.wasm`, d64.wasm);
+  writeFileSync(`${outDir}/${prefix}-mode-d-up32.wasm`, d32.wasm);
+  const report = {
+    schema: "kwfex.c1-z3-guestva-e2e.v1",
+    input: prefix,
+    evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+    liveLinuxIntegration: false,
+    c: c.report,
+    d_up64: d64.report,
+    d_up32: d32.report,
+    output_sha256: {
+      mode_c: sha256(c.wasm),
+      mode_d_up64: sha256(d64.wasm),
+      mode_d_up32: sha256(d32.wasm),
+    },
+  };
+  writeFileSync(`${outDir}/${prefix}-z3-report.json`, `${JSON.stringify(report, null, 2)}\n`);
+  console.log(`GUESTVA_Z3_POST_EMIT_VERIFY=PASS input=${prefix} mode_c=1 mode_d_up64=1 mode_d_up32=1`);
+  return { c: c.wasm, d64: d64.wasm, d32: d32.wasm, d64Report: d64.report, d32Report: d32.report };
+}
+
+const PAGE = 4096n;
+const PAGE_MASK = PAGE - 1n;
+const U64_MASK = 0xffffffffffffffffn;
+const DTLB_ENTRIES = 16384;
+const DTLB_MASK = BigInt(DTLB_ENTRIES - 1);
+const TLB_INVALID = U64_MASK;
+
+class GuestMemory {
+  constructor(layout) {
+    this.layout = layout;
+    this.is64 = layout.backingMemType === "memory64";
+    this.memory = this.is64
+      ? new WebAssembly.Memory({ initial: 64n, address: "i64" })
+      : new WebAssembly.Memory({ initial: 64 });
+    this.dv = new DataView(this.memory.buffer);
+    this.bytes = new Uint8Array(this.memory.buffer);
+    this.readBase = 64n;
+    this.writeBase = this.readBase + BigInt(DTLB_ENTRIES * 16);
+    this.nextFrame = this.writeBase + BigInt(DTLB_ENTRIES * 16) + 0x10000n;
+    this.pages = new Map();
+    this.status = 0;
+    this.loadCalls = 0;
+    this.storeCalls = 0;
+    this.tlbValid = 1;
+    this.flushTlb();
+  }
+
+  flushTlb() {
+    for (let i = 0; i < DTLB_ENTRIES; i++) {
+      const r = Number(this.readBase) + i * 16;
+      const w = Number(this.writeBase) + i * 16;
+      this.dv.setBigUint64(r, TLB_INVALID, true);
+      this.dv.setBigUint64(r + 8, 0n, true);
+      this.dv.setBigUint64(w, TLB_INVALID, true);
+      this.dv.setBigUint64(w + 8, 0n, true);
+    }
+  }
+
+  mapPage(va) {
+    const base = BigInt(va) & ~PAGE_MASK;
+    if (this.pages.has(base)) return this.pages.get(base).host;
+    const host = this.nextFrame;
+    this.nextFrame += 0x3000n; // make guest-adjacent pages host-noncontiguous
+    if (this.nextFrame + PAGE > BigInt(this.bytes.byteLength)) throw new Error("mock backing memory exhausted");
+    this.pages.set(base, { host, readable: true, writable: true });
+    return host;
+  }
+
+  mapRange(va, length) {
+    const start = BigInt(va) & ~PAGE_MASK;
+    const end = (BigInt(va) + BigInt(length) - 1n) & ~PAGE_MASK;
+    for (let page = start; page <= end; page += PAGE) this.mapPage(page);
+  }
+
+  fillTlb(base, writing) {
+    const page = BigInt(base) & ~PAGE_MASK;
+    const entry = this.pages.get(page);
+    if (!entry) return;
+    const slot = Number((page >> 12n) & DTLB_MASK);
+    const table = writing ? this.writeBase : this.readBase;
+    const off = Number(table) + slot * 16;
+    this.dv.setBigUint64(off, page >> 12n, true);
+    this.dv.setBigUint64(off + 8, (entry.host - page) & U64_MASK, true);
+  }
+
+  access(va, length, writeBytes = null) {
+    const address = BigInt(va) & U64_MASK;
+    if (writeBytes && writeBytes.length !== length) throw new Error("mock write width mismatch");
+    const out = writeBytes ? null : new Uint8Array(length);
+    for (let i = 0; i < length; i++) {
+      const cur = (address + BigInt(i)) & U64_MASK;
+      const page = cur & ~PAGE_MASK;
+      const entry = this.pages.get(page);
+      if (!entry) throw new Error(`unmapped mock GuestVA 0x${cur.toString(16)}`);
+      if (writeBytes && !entry.writable) throw new Error(`mock GuestVA not writable 0x${cur.toString(16)}`);
+      if (!writeBytes && !entry.readable) throw new Error(`mock GuestVA not readable 0x${cur.toString(16)}`);
+      const hostIndex = Number(entry.host + (cur & PAGE_MASK));
+      if (writeBytes) this.bytes[hostIndex] = writeBytes[i];
+      else out[i] = this.bytes[hostIndex];
+    }
+    return out;
+  }
+
+  writeGuest(va, data) {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    this.mapRange(va, bytes.length);
+    for (let i = 0; i < bytes.length; i++) {
+      const cur = BigInt(va) + BigInt(i);
+      const entry = this.pages.get(cur & ~PAGE_MASK);
+      this.bytes[Number(entry.host + (cur & PAGE_MASK))] = bytes[i];
+    }
+  }
+
+  readGuest(va, length) {
+    const out = new Uint8Array(length);
+    for (let i = 0; i < length; i++) {
+      const cur = BigInt(va) + BigInt(i);
+      const entry = this.pages.get(cur & ~PAGE_MASK);
+      if (!entry) throw new Error(`read from unmapped mock GuestVA 0x${cur.toString(16)}`);
+      out[i] = this.bytes[Number(entry.host + (cur & PAGE_MASK))];
+    }
+    return out;
+  }
+
+  encode(va, width, value) {
+    const bytes = new Uint8Array(width);
+    const view = new DataView(bytes.buffer);
+    if (width === 1) view.setUint8(0, Number(value) & 0xff);
+    else if (width === 2) view.setUint16(0, Number(value) & 0xffff, true);
+    else if (width === 4) view.setUint32(0, Number(value) >>> 0, true);
+    else view.setBigUint64(0, BigInt.asUintN(64, BigInt(value)), true);
+    return bytes;
+  }
+
+  decode(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (bytes.length === 1) return view.getUint8(0);
+    if (bytes.length === 2) return view.getUint16(0, true);
+    if (bytes.length === 4) return view.getUint32(0, true);
+    return view.getBigUint64(0, true);
+  }
+
+  imports(forD) {
+    const gva = {
+      load_u8: (va) => { this.loadCalls++; this.fillTlb(va, false); return this.decode(this.access(va, 1)); },
+      load_u16: (va) => { this.loadCalls++; this.fillTlb(va, false); return this.decode(this.access(va, 2)); },
+      load_u32: (va) => { this.loadCalls++; this.fillTlb(va, false); return this.decode(this.access(va, 4)); },
+      load_u64: (va) => { this.loadCalls++; this.fillTlb(va, false); return this.decode(this.access(va, 8)); },
+      store_u8: (va, value) => { this.storeCalls++; this.access(va, 1, this.encode(va, 1, value)); this.fillTlb(va, true); return 0; },
+      store_u16: (va, value) => { this.storeCalls++; this.access(va, 2, this.encode(va, 2, value)); this.fillTlb(va, true); return 0; },
+      store_u32: (va, value) => { this.storeCalls++; this.access(va, 4, this.encode(va, 4, value)); this.fillTlb(va, true); return 0; },
+      store_u64: (va, value) => { this.storeCalls++; this.access(va, 8, this.encode(va, 8, value)); this.fillTlb(va, true); return 0; },
+      last_status: () => this.status,
+    };
+    const imports = { kwfex_guestva: gva };
+    if (forD) {
+      gva.tlb_r_base = () => this.readBase;
+      gva.tlb_w_base = () => this.writeBase;
+      gva.tlb_valid = () => this.tlbValid;
+      imports[this.layout.backing_import_module] = {
+        [this.layout.backing_import_name]: this.memory,
+      };
+    }
+    return imports;
+  }
+}
+
+function instantiate(bytes, host, forD) {
+  return new WebAssembly.Instance(new WebAssembly.Module(bytes), host.imports(forD));
+}
+
+function setPrivateBytes(instance, offset, bytes) {
+  const memory = instance.exports.memory;
+  ensure(memory instanceof WebAssembly.Memory, "private memory export missing");
+  new Uint8Array(memory.buffer, offset, bytes.length).set(bytes);
+}
+
+function privateView(instance) {
+  const memory = instance.exports.memory;
+  ensure(memory instanceof WebAssembly.Memory, "private memory export missing");
+  return new DataView(memory.buffer);
+}
+
+function ordinaryInput(host, instance) {
+  const base = 0x80_0000_0000n;
+  const root = base + 0x100n;
+  const child = base + 0x180n;
+  const pixel = base + 0x500n;
+  host.mapRange(base, 4096);
+  const node = new Uint8Array(40);
+  const ndv = new DataView(node.buffer);
+  ndv.setBigUint64(0, child, true);
+  ndv.setInt8(8, -7);
+  ndv.setUint16(10, 0x9234, true);
+  ndv.setUint32(12, 0x12345678, true);
+  ndv.setBigUint64(16, 0x1234567887654321n, true);
+  ndv.setUint8(24, 0x7e);
+  ndv.setInt16(26, -1234, true);
+  ndv.setInt32(28, -0x1234567, true);
+  ndv.setBigInt64(32, -0x123456789abcdn, true);
+  host.writeGuest(root, node);
+  host.writeGuest(child, node);
+  host.writeGuest(pixel, new Uint8Array([0x42, 0x12, 0x83, 0x44]));
+  const info = new Uint8Array(16);
+  const idv = new DataView(info.buffer);
+  idv.setBigUint64(0, pixel, true);
+  idv.setBigInt64(8, 3n, true);
+  setPrivateBytes(instance, 1024, info);
+  const result = instance.exports.kwfex_guestva_frontend_case(root, 1024n, 1);
+  const modified = host.readGuest(root, 40);
+  const modifiedChild = host.readGuest(child, 40);
+  const modifiedPixel = host.readGuest(pixel, 1);
+  const unalignedBase = base + 0x900n;
+  const unalignedBytes = new Uint8Array(24);
+  const udv = new DataView(unalignedBytes.buffer);
+  udv.setUint16(1, 0x8137, true);
+  udv.setUint32(5, 0xdeadbeef, true);
+  udv.setBigUint64(9, 0x8123456789abcdefn, true);
+  host.writeGuest(unalignedBase, unalignedBytes);
+  const unalignedResult = instance.exports.kwfex_guestva_unaligned_roundtrip(unalignedBase, 0x1234);
+  const unalignedAfter = host.readGuest(unalignedBase, 24);
+  return { result, modified, modifiedChild, modifiedPixel, unalignedResult, unalignedAfter };
+}
+
+function fpRoundTrip(host, instance) {
+  const va = 0x80_0000_0800n;
+  host.mapRange(va, 64);
+  const f32va = va + 4n;
+  const f64va = va + 16n;
+  const stores = new DataView(new ArrayBuffer(16));
+  stores.setUint32(0, 0x80000000, true);
+  stores.setBigUint64(8, 0x400921fb54442d18n, true);
+  host.writeGuest(f32va, new Uint8Array(stores.buffer, 0, 4));
+  host.writeGuest(f64va, new Uint8Array(stores.buffer, 8, 8));
+  const loaded32 = instance.exports.kwfex_guestva_load_f32(f32va);
+  const loaded64 = instance.exports.kwfex_guestva_load_f64(f64va);
+  ensure(Object.is(loaded32, -0), "f32 GuestVA load did not preserve negative zero bits");
+  ensure(Object.is(loaded64, Math.PI), "f64 GuestVA load did not preserve the exact seeded value");
+  instance.exports.kwfex_guestva_store_f32(f32va + 4n, -0.0);
+  instance.exports.kwfex_guestva_store_f64(f64va + 8n, 1.25);
+  const output = host.readGuest(f32va + 4n, 24);
+  const outView = new DataView(output.buffer, output.byteOffset, output.byteLength);
+  ensure(outView.getUint32(0, true) === 0x80000000, "f32 GuestVA store lost negative-zero bits");
+  ensure(outView.getBigUint64(16, true) === 0x3ff4000000000000n, "f64 GuestVA store bits mismatch");
+  return { loaded32Bits: 0x80000000, loaded64, output };
+}
+
+function putDib(view, offset, bits, color, stride, bitCount, shifts, lens) {
+  view.setBigUint64(offset, bits, true);
+  view.setBigUint64(offset + 8, color, true);
+  view.setInt32(offset + 16, bitCount, true);
+  view.setInt32(offset + 20, 8, true);
+  view.setInt32(offset + 24, 2, true);
+  view.setInt32(offset + 28, stride, true);
+  view.setUint32(offset + 32, 0, true);
+  view.setUint32(offset + 36, 0, true);
+  view.setUint32(offset + 40, 0, true);
+  view.setUint32(offset + 44, 0, true);
+  view.setInt32(offset + 48, shifts[0], true);
+  view.setInt32(offset + 52, shifts[1], true);
+  view.setInt32(offset + 56, shifts[2], true);
+  view.setInt32(offset + 60, lens[0], true);
+  view.setInt32(offset + 64, lens[1], true);
+  view.setInt32(offset + 68, lens[2], true);
+  view.setUint32(offset + 72, 3, true);
+  view.setUint32(offset + 76, 0, true);
+}
+
+function wineCase(host, instance, negativeStride) {
+  const srcBase = 0x90_0000_0000n;
+  const dstBase = 0x90_0000_2000n;
+  const colorVa = 0x90_0000_4000n;
+  host.mapRange(srcBase, 4096);
+  host.mapRange(dstBase, 4096);
+  host.mapRange(colorVa, 4096);
+  const srcBytes = new Uint8Array(64);
+  const dstBytes = new Uint8Array(64);
+  for (let i = 0; i < srcBytes.length; i++) {
+    srcBytes[i] = (i * 29 + 17) & 0xff;
+    dstBytes[i] = (i * 11 + 93) & 0xff;
+  }
+  host.writeGuest(srcBase, srcBytes);
+  host.writeGuest(dstBase, dstBytes);
+  host.writeGuest(colorVa, new Uint8Array([1, 2, 0x33, 0, 4, 5, 0x66, 0]));
+
+  const view = privateView(instance);
+  const srcBits32 = negativeStride ? srcBase + 32n : srcBase;
+  const dstBits32 = negativeStride ? dstBase + 32n : dstBase;
+  const stride32 = negativeStride ? -32 : 32;
+  putDib(view, 2048, srcBits32, colorVa, stride32, 32, [16, 8, 0], [8, 8, 8]);
+  putDib(view, 2176, dstBits32, colorVa, stride32, 32, [16, 8, 0], [8, 8, 8]);
+  const rect = new DataView(view.buffer, 2304, 16);
+  rect.setInt32(0, 0, true); rect.setInt32(4, 0, true);
+  rect.setInt32(8, 4, true); rect.setInt32(12, 2, true);
+  const point = new DataView(view.buffer, 2336, 8);
+  point.setInt32(0, 0, true); point.setInt32(4, 0, true);
+
+  instance.exports.kwfex_wine_blend_8888(2176n, 2304n, 2048n, 2336n);
+  const out8888 = host.readGuest(dstBase, 64);
+
+  host.writeGuest(dstBase, dstBytes);
+  const dstBits16 = negativeStride ? dstBase + 16n : dstBase;
+  const stride16 = negativeStride ? -16 : 16;
+  putDib(view, 2176, dstBits16, colorVa, stride16, 16, [10, 5, 0], [5, 5, 5]);
+  instance.exports.kwfex_wine_blend_555(2176n, 2304n, 2048n, 2336n);
+  const out555 = host.readGuest(dstBase, 64);
+
+  host.writeGuest(dstBase, dstBytes);
+  putDib(view, 2176, dstBits16, colorVa, stride16, 16, [11, 5, 0], [5, 6, 5]);
+  instance.exports.kwfex_wine_blend_565(2176n, 2304n, 2048n, 2336n);
+  const out565 = host.readGuest(dstBase, 64);
+  const tableRed = instance.exports.kwfex_wine_color_table_probe(2048n, 1);
+  return { out8888, out555, out565, tableRed };
+}
+
+function parityFor(input, bytes) {
+  const cHost = new GuestMemory(up64Layout);
+  const d64Host = new GuestMemory(up64Layout);
+  const d32Host = new GuestMemory(up32Layout);
+  const cInstance = instantiate(bytes.c, cHost, false);
+  const d64Instance = instantiate(bytes.d64, d64Host, true);
+  const d32Instance = instantiate(bytes.d32, d32Host, true);
+  const run = input === "ordinary"
+    ? (host, instance) => ({ main: ordinaryInput(host, instance), fp: fpRoundTrip(host, instance) })
+    : (host, instance) => ({
+      top_down_negative_stride: wineCase(host, instance, true),
+      bottom_up_positive_stride: wineCase(host, instance, false),
+    });
+  const cFirst = run(cHost, cInstance);
+  const cSecond = run(cHost, cInstance);
+  const d64Before = d64Host.loadCalls + d64Host.storeCalls;
+  const d64First = run(d64Host, d64Instance);
+  const d64AfterFirst = d64Host.loadCalls + d64Host.storeCalls;
+  const d64Second = run(d64Host, d64Instance);
+  const d32Before = d32Host.loadCalls + d32Host.storeCalls;
+  const d32First = run(d32Host, d32Instance);
+  const d32AfterFirst = d32Host.loadCalls + d32Host.storeCalls;
+  const d32Second = run(d32Host, d32Instance);
+  const stringify = (value) => JSON.stringify(value, (_, item) => typeof item === "bigint" ? item.toString() : item);
+  same(stringify(cFirst), stringify(d64First), `${input} first C/UP64 parity`);
+  same(stringify(cFirst), stringify(d32First), `${input} first C/UP32 parity`);
+  same(stringify(cSecond), stringify(d64Second), `${input} warmed C/UP64 parity`);
+  same(stringify(cSecond), stringify(d32Second), `${input} warmed C/UP32 parity`);
+  ensure(cHost.loadCalls > 0 && cHost.storeCalls > 0, `${input}: checked C path did not execute guest accesses`);
+  ensure(d64Host.loadCalls + d64Host.storeCalls > 0, `${input}: UP64 D checked cold edges did not execute`);
+  ensure(d32Host.loadCalls + d32Host.storeCalls > 0, `${input}: UP32 D checked cold edges did not execute`);
+  ensure(d64AfterFirst > d64Before, `${input}: UP64 D did not use a checked cold resolver on first execution`);
+  ensure(d32AfterFirst > d32Before, `${input}: UP32 D did not use a checked cold resolver on first execution`);
+  ensure(d64Host.loadCalls + d64Host.storeCalls === d64AfterFirst,
+         `${input}: UP64 D did not stay on warmed direct TLB paths`);
+  ensure(d32Host.loadCalls + d32Host.storeCalls === d32AfterFirst,
+         `${input}: UP32 D did not stay on warmed direct TLB paths`);
+  console.log(`GUESTVA_Z3_MOCK_TLB_PARITY=PASS input=${input} mode_c=1 mode_d_up64=1 mode_d_up32=1 checked_cold_edges=1 warmed_callback_delta=0`);
+  return {
+    mode_c: [cFirst, cSecond],
+    mode_d_up64: [d64First, d64Second],
+    mode_d_up32: [d32First, d32Second],
+  };
+}
+
+const ordinary = generate("ordinary-c", ordinaryRawPath);
+const wine = generate("wine-primitives", wineRawPath);
+const ordinaryParity = parityFor("ordinary", ordinary);
+const wineParity = parityFor("wine", wine);
+const report = {
+  schema: "kwfex.c1-z3-guestva-cross-check.v1",
+  z3_reference: {
+    pr: 115,
+    commit: "055b8e72161f93a0828a23f649073c341f47e46e",
+    artifact_id: 18297574775,
+    up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
+  },
+  evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+  liveLinuxIntegration: false,
+  ordinary_c: ordinaryParity,
+  wine_primitives: wineParity,
+};
+writeFileSync(`${outDir}/guestva-c1-z3-cross-check.json`, `${JSON.stringify(report, null, 2)}\n`);
+console.log("GUESTVA_C1_Z3_END_TO_END=PASS label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");

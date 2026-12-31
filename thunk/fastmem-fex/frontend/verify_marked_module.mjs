@@ -23,6 +23,8 @@ if (info.stats.mem0Ops < 1 || info.stats.mem1Loads < 1 || info.stats.mem1Stores 
 if (llvm.guest_pointer_bits !== 64 || llvm.totals.private_loads < 1 ||
     llvm.totals.private_stores < 1 || llvm.totals.guest_loads < 1 ||
     llvm.totals.guest_stores < 1 ||
+    llvm.totals.guest_f32_loads !== 1 || llvm.totals.guest_f64_loads !== 1 ||
+    llvm.totals.guest_f32_stores !== 1 || llvm.totals.guest_f64_stores !== 1 ||
     llvm.totals.private_loads_of_64bit_guest_pointer_fields < 1 ||
     llvm.totals.guest_geps < 1 || llvm.totals.guest_phi_merges < 1 ||
     llvm.totals.guest_select_merges < 1 ||
@@ -65,7 +67,10 @@ const result = {
 };
 if (!result.wat_has_private_memory_and_guestva_accesses)
   throw new Error("WAT did not contain the expected memory and scalar operations");
+if (!wat.includes("f32.reinterpret_i32") || !wat.includes("f64.reinterpret_i64"))
+  throw new Error("FP GuestVA integer markers lost their IEEE-754 bitcasts");
 
 writeFileSync(outputPath, `${JSON.stringify(result, null, 2)}\n`);
 console.log(`GUESTVA_FRONTEND_MARKED_WASM=PASS private_ops=${info.stats.mem0Ops} guest_loads=${info.stats.mem1Loads} guest_stores=${info.stats.mem1Stores} pointer_bits=64 sha256=${sha256}`);
+console.log(`GUESTVA_FP_BITCAST_MARKERS=PASS f32_loads=${llvm.totals.guest_f32_loads} f64_loads=${llvm.totals.guest_f64_loads} f32_stores=${llvm.totals.guest_f32_stores} f64_stores=${llvm.totals.guest_f64_stores}`);
 console.log("GUESTVA_AMBIGUOUS_MERGE_REJECT=PASS");
