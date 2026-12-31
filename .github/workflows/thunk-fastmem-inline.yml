@@ -433,6 +433,11 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/win32-memstr-game-lto-report.json | tee out/win32-memstr-game-lto-summary.txt
           cat out/win32-memstr-game-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_large_module_emit.mjs
+          node thunk/fastmem-fex/inline/test_large_module_emit.mjs \
+            --report out/large-module-emit-report.json | tee out/large-module-emit-summary.txt
+          cat out/large-module-emit-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat

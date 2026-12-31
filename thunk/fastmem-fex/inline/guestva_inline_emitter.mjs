@@ -257,9 +257,13 @@ export function encS32(v) {
   }
   return out;
 }
-export function encStr(s) { const b = Buffer.from(s, "utf8"); return [...encU32(b.length), ...b]; }
-export function encVec(items) { const out = [...encU32(items.length)]; for (const it of items) out.push(...it); return out; }
-export function encSection(id, payload) { return [id, ...encU32(payload.length), ...payload]; }
+function appendBytes(dst, src) {
+  for (let i = 0; i < src.length; i++) dst.push(src[i]);
+  return dst;
+}
+export function encStr(s) { const b = Buffer.from(s, "utf8"); const out = encU32(b.length); appendBytes(out, b); return out; }
+export function encVec(items) { const out = encU32(items.length); for (const it of items) appendBytes(out, it); return out; }
+export function encSection(id, payload) { const out = [id]; appendBytes(out, encU32(payload.length)); appendBytes(out, payload); return out; }
 function encMemArg(align, memidx, offset = 0n) {
   if (memidx === 0) return [...encU32(align), ...encU64(offset)];
   return [...encU32(align | 0x40), ...encU32(memidx), ...encU64(offset)];
@@ -749,15 +753,22 @@ function findOrAddType(types, params, results) {
   return types.length - 1;
 }
 function encFuncBody(locals, expr) {
-  const full = [...encVec(locals.map((l) => [...encU32(l.count), l.type])), ...expr];
-  return [...encU32(full.length), ...full];
+  const locBytes = encVec(locals.map((l) => [...encU32(l.count), l.type]));
+  const out = encU32(locBytes.length + expr.length);
+  appendBytes(out, locBytes);
+  appendBytes(out, expr);
+  return out;
 }
 function rewriteDataSection(dataSegs, privateMemIdx) {
   if (dataSegs.length === 0) return null;
   const items = dataSegs.map((ds) => {
-    if (ds.flags === 1) return [0x01, ...encU32(ds.init.length), ...ds.init];
-    if (privateMemIdx === 0 && ds.flags === 0) return [0x00, ...ds.offsetExpr, ...encU32(ds.init.length), ...ds.init];
-    return [0x02, ...encU32(privateMemIdx), ...ds.offsetExpr, ...encU32(ds.init.length), ...ds.init];
+    const out = [];
+    if (ds.flags === 1) out.push(0x01);
+    else if (privateMemIdx === 0 && ds.flags === 0) { out.push(0x00); appendBytes(out, ds.offsetExpr); }
+    else { out.push(0x02); appendBytes(out, encU32(privateMemIdx)); appendBytes(out, ds.offsetExpr); }
+    appendBytes(out, encU32(ds.init.length));
+    appendBytes(out, ds.init);
+    return out;
   });
   return encSection(11, encVec(items));
 }
@@ -4137,17 +4148,17 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   });
 
   const outBytes = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-  outBytes.push(...encSection(1, encVec(types.map((t) => [TYPE_FUNC, ...encVec(t.params.map((p) => [p])), ...encVec(t.results.map((r) => [r]))]))));
-  outBytes.push(...encSection(2, encVec(newImports)));
-  outBytes.push(...encSection(3, encVec(funcs.map(encU32))));
-  const origTable = info.sections.find((s) => s.id === 4); if (origTable) outBytes.push(...encSection(4, [...origTable.data]));
-  const origMem = info.sections.find((s) => s.id === 5); if (origMem) outBytes.push(...encSection(5, [...origMem.data]));
-  outBytes.push(...encSection(6, encVec(globals.map((g) => [g.valType, g.mut, ...g.init]))));
-  outBytes.push(...encSection(7, encVec(exports.map((e) => [...encStr(e.name), e.kind, ...encU32(e.idx)]))));
-  if (remappedElems.length > 0) outBytes.push(...encSection(9, encVec(remappedElems)));
-  const origDataCount = info.sections.find((s) => s.id === 12); if (origDataCount) outBytes.push(...encSection(12, [...origDataCount.data]));
-  outBytes.push(...encSection(10, encVec([...rewrittenBodies, ...extraBodies].map((b) => encFuncBody(b.locals, b.expr)))));
-  const dataSec = rewriteDataSection(info.dataSegs, privateMemIdx); if (dataSec) outBytes.push(...dataSec);
+  appendBytes(outBytes, encSection(1, encVec(types.map((t) => [TYPE_FUNC, ...encVec(t.params.map((p) => [p])), ...encVec(t.results.map((r) => [r]))]))));
+  appendBytes(outBytes, encSection(2, encVec(newImports)));
+  appendBytes(outBytes, encSection(3, encVec(funcs.map(encU32))));
+  const origTable = info.sections.find((s) => s.id === 4); if (origTable) appendBytes(outBytes, encSection(4, origTable.data));
+  const origMem = info.sections.find((s) => s.id === 5); if (origMem) appendBytes(outBytes, encSection(5, origMem.data));
+  appendBytes(outBytes, encSection(6, encVec(globals.map((g) => [g.valType, g.mut, ...g.init]))));
+  appendBytes(outBytes, encSection(7, encVec(exports.map((e) => [...encStr(e.name), e.kind, ...encU32(e.idx)]))));
+  if (remappedElems.length > 0) appendBytes(outBytes, encSection(9, encVec(remappedElems)));
+  const origDataCount = info.sections.find((s) => s.id === 12); if (origDataCount) appendBytes(outBytes, encSection(12, origDataCount.data));
+  appendBytes(outBytes, encSection(10, encVec(rewrittenBodies.concat(extraBodies).map((b) => encFuncBody(b.locals, b.expr)))));
+  const dataSec = rewriteDataSection(info.dataSegs, privateMemIdx); if (dataSec) appendBytes(outBytes, dataSec);
 
   const wasm = Uint8Array.from(outBytes);
   const verification = verifyEmittedModule(wasm, {
