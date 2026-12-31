@@ -45,7 +45,7 @@ jobs:
             [[ "$got_id" == "$artifact_id" && "$got_name" == "$artifact_name" && "$got_digest" == "$expected_digest" && "$got_expired" == "false" && "$got_run" == "$run_id" ]]
             mkdir -p "$out_dir"
             zip="$RUNNER_TEMP/${artifact_id}.zip"
-            gh api "/repos/wasys-dev/kwfex/actions/artifacts/${artifact_id}/zip" --output "$zip"
+            gh api "/repos/wasys-dev/kwfex/actions/artifacts/${artifact_id}/zip" > "$zip"
             actual="sha256:$(sha256sum "$zip" | awk '{print $1}')"
             [[ "$actual" == "$expected_digest" ]]
             unzip -q "$zip" -d "$out_dir"
@@ -92,7 +92,7 @@ jobs:
             out_dir="$RUNNER_TEMP/guestva-candidates/${index}-${label}"
             zip="$RUNNER_TEMP/guestva-candidate-${index}.zip"
             mkdir -p "$out_dir"
-            gh api "/repos/wasys-dev/kwfex/actions/artifacts/${artifact_id}/zip" --output "$zip"
+            gh api "/repos/wasys-dev/kwfex/actions/artifacts/${artifact_id}/zip" > "$zip"
             actual="sha256:$(sha256sum "$zip" | awk '{print $1}')"
             [[ "$actual" == "$expected_digest" ]]
             unzip -q "$zip" -d "$out_dir"
