@@ -138,7 +138,8 @@ static uint32_t transport(uint8_t *source, uint8_t *output,
 	b = KWFEX_FT_OP_VK_CMD_COPY_BUFFER;
 	c = KWFEX_FT_CPUID_MAGIC;
 	d = (uint64_t)(uintptr_t)&envelope;
-	si = (uint64_t)(uintptr_t)source;
+	/* The ABI carries result_va in RSI; it must match the envelope field. */
+	si = (uint64_t)(uintptr_t)output;
 	di = 2;
 	__asm__ volatile("cpuid"
 		: "+a"(a), "+b"(b), "+c"(c), "+d"(d),
