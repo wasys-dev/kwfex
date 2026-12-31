@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasys-dev.github.io/kwfex/guestva-live-trace-v1.schema.json",
+  "title": "Wasys live GuestVA comparison arm",
+  "type": "object",
+  "required": [
+    "schema",
+    "liveLinuxIntegration",
+    "comparisonId",
+    "profile",
+    "arm",
+    "source",
+    "output",
+    "exit",
+    "x86Fallback",
+    "memory"
+  ],
+  "properties": {
+    "schema": { "const": "wasys-guestva-live-trace/v1" },
+    "liveLinuxIntegration": { "const": true },
+    "comparisonId": { "type": "string", "minLength": 1 },
+    "profile": { "enum": ["UP32", "UP64"] },
+    "arm": { "enum": ["stock", "B", "C", "D"] },
+    "source": {
+      "type": "object",
+      "required": ["commit", "workloadId", "binarySha256", "accessMixSha256"],
+      "properties": {
+        "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "workloadId": { "type": "string", "minLength": 1 },
+        "binarySha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "accessMixSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "additionalProperties": true
+    },
+    "output": {
+      "type": "object",
+      "required": ["bytes", "sha256"],
+      "properties": {
+        "bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "exit": {
+      "type": "object",
+      "required": ["code", "kind", "reason"],
+      "properties": {
+        "code": { "const": 0 },
+        "kind": { "const": "halt" },
+        "reason": { "const": "halt" }
+      },
+      "additionalProperties": true
+    },
+    "x86Fallback": {
+      "type": "object",
+      "required": ["reported", "count"],
+      "properties": {
+        "reported": { "const": true },
+        "count": { "const": 0 }
+      },
+      "additionalProperties": false
+    },
+    "memory": {
+      "type": "object",
+      "required": ["staged", "checkedCrossings", "inlinePaged"],
+      "properties": {
+        "staged": {
+          "type": "object",
+          "required": ["calls", "bytes"],
+          "properties": {
+            "calls": { "type": "integer", "minimum": 0 },
+            "bytes": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "checkedCrossings": {
+          "type": "object",
+          "required": ["count", "proof"],
+          "oneOf": [
+            {
+              "properties": {
+                "count": { "type": "integer", "minimum": 0 },
+                "proof": { "const": "checked-boundary-count" }
+              }
+            },
+            {
+              "properties": {
+                "count": { "type": "null" },
+                "proof": { "const": "not-instrumented" }
+              }
+            }
+          ],
+          "additionalProperties": false
+        },
+        "inlinePaged": {
+          "type": "object",
+          "required": ["reportedHits", "directViewAvailable", "proof", "probeOnly", "wholeSurfaceGrant"],
+          "properties": {
+            "reportedHits": { "type": "integer", "minimum": 0 },
+            "directViewAvailable": { "type": "boolean" },
+            "proof": { "type": ["string", "null"] },
+            "probeOnly": { "type": "boolean" },
+            "wholeSurfaceGrant": { "type": "boolean" }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

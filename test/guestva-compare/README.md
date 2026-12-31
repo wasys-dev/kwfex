@@ -1,0 +1,79 @@
+# Live GuestVA artifact comparison
+
+This directory contains a CI-only verifier for pinned live Linux traces and later C/D trace artifacts. It does not build a kernel or start a guest. The workflow downloads immutable run artifacts, checks their published digests, parses text/JSON evidence, and emits a report with the original evidence classes preserved.
+
+## Evidence classes
+
+* **B** is explicitly staged/transport calls and bytes.
+* **C** is an explicitly instrumented count of checked page crossings. A staging chunk boundary is not a C crossing.
+* **D** is counted only for a live record whose `directViewAvailable` is true, whose proof is `direct-inline-paged`, and which is neither a probe nor a whole-surface grant. A staged hit, a successful probe, a copied byte, or a large surface grant is never D.
+* `UP32` and `UP64` are independent memory-width profiles. The verifier never treats them as stock-versus-external arms.
+* `structuralOnly` records remain separate from live Linux evidence and cannot satisfy live D.
+
+## Frozen live inputs
+
+The workflow pins two same-repository `wasys-dev/kwfex` artifacts by run, artifact ID, name, and ZIP digest:
+
+| Evidence | Commit | Run / job | Artifact | Classification |
+| --- | --- | --- | --- | --- |
+| PR #96 A/B/C GuestVA baseline | `68c381dad47320701a1bb7d0bb6f439f4e0dc3b0` | `52845864349` / `163590893259` | `18280791247`, `fastmem-fex-mm-c37115ba5e157d4e27be8b53678d4a52a2740a6d`, `sha256:3ff98b0d5944671b45de7732cd199d580ee69fc0550f55688f67c1a9e17fd924` | live UP32 and UP64; stock/mixed/rewritten byte parity |
+| PR #112 Wine 11 diagnostic control | `4eef34f922d7fb99e064cb055da6c283bef3079a` | `52882072724` / `163713492126` | `18296491824`, `wine-win32u-abi10-up64-b28a81f74a2928da9c2d589c2feeea62e80489ac`, `sha256:39d1951f6584da1d4a335e2c88eb805316e57dff65526ab8eaa9d7c045de86c8` | live UP64; five exact-output cases; 5 staged calls, 0 direct inline hits |
+
+The #112 `stageChunkCrossings=275` field stays separate. It is not treated as C. Its five reported hits are staged results because the direct view was unavailable for the memory64 kernel and wasm32 probe module.
+
+Structural-only references are included in the generated report but never merged into `liveLinuxBaselines`: C1 #116 artifact `18298883939`, Z3 #115 artifact `18299622906`, and H3 #111 artifact `18299083664`.
+
+## Supplying future C2/Z2 live traces
+
+Use `workflow_dispatch` and pass `candidate_artifacts_json`, an array of artifact descriptors. Each descriptor is:
+
+```json
+{
+  "repository": "wasys-dev/kwfex",
+  "runId": "52800000000",
+  "artifactId": "18200000000",
+  "artifactName": "guestva-live-trace-run-label",
+  "digest": "sha256:<64 lowercase hex digits>",
+  "label": "C2 live trace"
+}
+```
+
+The workflow checks the artifact's run, ID, name, expiration state, and API digest before downloading it. Candidate ZIPs must contain one or more `guestva-live-trace.json` files matching [the v1 schema](guestva-live-trace.schema.json). A file can hold one trace record or `{ "records": [...] }`.
+
+Each record represents one arm (`stock`, `B`, `C`, or `D`). Arms are paired only when `comparisonId`, profile, source commit, workload ID, binary SHA-256, and access-mix SHA-256 match. Each arm must report byte length and output SHA-256, explicit zero x86 fallback, and the exact clean exit tuple `{ "code": 0, "kind": "halt", "reason": "halt" }`. The comparison requires exact byte length and digest parity with the stock arm. An unmatched arm is reported as non-comparable; no speedup is inferred.
+
+For C, the record must include a `checkedCrossings` integer with `proof: "checked-boundary-count"`. For D, the record must identify a direct inline-paged view and include the D proof fields. See the schema and verifier for the fail-closed details. Missing candidate input is an honest baseline-only report with `missingLiveDEvidence: true`.
+
+Example trace record shape:
+
+```json
+{
+  "schema": "wasys-guestva-live-trace/v1",
+  "liveLinuxIntegration": true,
+  "comparisonId": "wine11-primitives-up64-cd-01",
+  "profile": "UP64",
+  "arm": "D",
+  "source": {
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "workloadId": "wine11-primitives",
+    "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "accessMixSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "output": { "bytes": 4096, "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
+  "exit": { "code": 0, "kind": "halt", "reason": "halt" },
+  "x86Fallback": { "reported": true, "count": 0 },
+  "memory": {
+    "staged": { "calls": 0, "bytes": 0 },
+    "checkedCrossings": { "count": 12, "proof": "checked-boundary-count" },
+    "inlinePaged": {
+      "reportedHits": 12,
+      "directViewAvailable": true,
+      "proof": "direct-inline-paged",
+      "probeOnly": false,
+      "wholeSurfaceGrant": false
+    }
+  }
+}
+```
+
+The sample values are schema illustrations only, not measured evidence.

@@ -1,0 +1,140 @@
+name: Thunk GuestVA artifact comparison
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/thunk-guestva-compare.yml"
+      - "test/guestva-compare/**"
+  workflow_dispatch:
+    inputs:
+      candidate_artifacts_json:
+        description: JSON array of same-repository C2 or Z2 live trace artifact descriptors
+        required: false
+        type: string
+        default: "[]"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare-live-traces:
+    name: Verify pinned live traces and optional C2 or Z2 candidates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out verifier
+        uses: actions/checkout@v4
+
+      - name: Set up Node for CI-only verifier
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download and verify pinned live artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          download_pinned() {
+            local run_id="$1" artifact_id="$2" artifact_name="$3" expected_digest="$4" out_dir="$5"
+            local metadata got_id got_name got_digest got_expired got_run zip actual
+            metadata="$(gh api "/repos/wasys-dev/kwfex/actions/artifacts/${artifact_id}" --jq '[.id, .name, .digest, (.expired|tostring), (.workflow_run.id|tostring)] | @tsv')"
+            IFS=$'\t' read -r got_id got_name got_digest got_expired got_run <<< "$metadata"
+            [[ "$got_id" == "$artifact_id" && "$got_name" == "$artifact_name" && "$got_digest" == "$expected_digest" && "$got_expired" == "false" && "$got_run" == "$run_id" ]]
+            mkdir -p "$out_dir"
+            zip="$RUNNER_TEMP/${artifact_id}.zip"
+            gh api "/repos/wasys-dev/kwfex/actions/artifacts/${artifact_id}/zip" --output "$zip"
+            actual="sha256:$(sha256sum "$zip" | awk '{print $1}')"
+            [[ "$actual" == "$expected_digest" ]]
+            unzip -q "$zip" -d "$out_dir"
+          }
+          download_pinned \
+            "52845864349" "18280791247" \
+            "fastmem-fex-mm-c37115ba5e157d4e27be8b53678d4a52a2740a6d" \
+            "sha256:3ff98b0d5944671b45de7732cd199d580ee69fc0550f55688f67c1a9e17fd924" \
+            "$RUNNER_TEMP/guestva-pinned-fex"
+          download_pinned \
+            "52882072724" "18296491824" \
+            "wine-win32u-abi10-up64-b28a81f74a2928da9c2d589c2feeea62e80489ac" \
+            "sha256:39d1951f6584da1d4a335e2c88eb805316e57dff65526ab8eaa9d7c045de86c8" \
+            "$RUNNER_TEMP/guestva-pinned-wine11"
+          mkdir -p "$RUNNER_TEMP/guestva-candidates"
+          printf '[]\n' > "$RUNNER_TEMP/guestva-candidates/artifact-manifest.json"
+
+      - name: Download optional candidate live traces
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_artifacts_json != '' && inputs.candidate_artifacts_json != '[]' }}
+        shell: bash
+        env:
+          CANDIDATE_ARTIFACTS_JSON: ${{ inputs.candidate_artifacts_json }}
+        run: |
+          set -euo pipefail
+          jq -e 'type == "array" and all(.[];
+            .repository == "wasys-dev/kwfex" and
+            (.runId | type == "string" and test("^[0-9]+$")) and
+            (.artifactId | type == "string" and test("^[0-9]+$")) and
+            (.artifactName | type == "string" and length > 0 and (contains(":" ) | not)) and
+            (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$")) and
+            (.label | type == "string" and length > 0)
+          )' <<< "$CANDIDATE_ARTIFACTS_JSON"
+          jq -c '.' <<< "$CANDIDATE_ARTIFACTS_JSON" > "$RUNNER_TEMP/guestva-candidates/artifact-manifest.json"
+          index=0
+          while IFS= read -r spec; do
+            run_id="$(jq -r '.runId' <<< "$spec")"
+            artifact_id="$(jq -r '.artifactId' <<< "$spec")"
+            artifact_name="$(jq -r '.artifactName' <<< "$spec")"
+            expected_digest="$(jq -r '.digest' <<< "$spec")"
+            label="$(jq -r '.label' <<< "$spec" | tr -cs 'A-Za-z0-9_.-' '-')"
+            metadata="$(gh api "/repos/wasys-dev/kwfex/actions/artifacts/${artifact_id}" --jq '[.id, .name, .digest, (.expired|tostring), (.workflow_run.id|tostring)] | @tsv')"
+            IFS=$'\t' read -r got_id got_name got_digest got_expired got_run <<< "$metadata"
+            [[ "$got_id" == "$artifact_id" && "$got_name" == "$artifact_name" && "$got_digest" == "$expected_digest" && "$got_expired" == "false" && "$got_run" == "$run_id" ]]
+            out_dir="$RUNNER_TEMP/guestva-candidates/${index}-${label}"
+            zip="$RUNNER_TEMP/guestva-candidate-${index}.zip"
+            mkdir -p "$out_dir"
+            gh api "/repos/wasys-dev/kwfex/actions/artifacts/${artifact_id}/zip" --output "$zip"
+            actual="sha256:$(sha256sum "$zip" | awk '{print $1}')"
+            [[ "$actual" == "$expected_digest" ]]
+            unzip -q "$zip" -d "$out_dir"
+            if ! find "$out_dir" -type f -name guestva-live-trace.json -print -quit | grep -q .; then
+              echo "candidate artifact ${artifact_id} has no guestva-live-trace.json" >&2
+              exit 1
+            fi
+            index=$((index + 1))
+          done < <(jq -c '.[]' <<< "$CANDIDATE_ARTIFACTS_JSON")
+
+      - name: Check verifier source and trace schema
+        run: |
+          node --check test/guestva-compare/compare.mjs
+          jq -e '.schema == "https://json-schema.org/draft/2020-12/schema"' test/guestva-compare/guestva-live-trace.schema.json
+
+      - name: Build comparison report
+        run: |
+          node test/guestva-compare/compare.mjs \
+            --fex-dir "$RUNNER_TEMP/guestva-pinned-fex" \
+            --up64-dir "$RUNNER_TEMP/guestva-pinned-wine11" \
+            --candidate-dir "$RUNNER_TEMP/guestva-candidates" \
+            --candidate-manifest "$RUNNER_TEMP/guestva-candidates/artifact-manifest.json" \
+            --out "$RUNNER_TEMP/guestva-compare-report/report.json"
+          jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
+          jq -r '
+            "# GuestVA comparison",
+            "",
+            "Pinned live baseline traces: PASS",
+            "Candidate records: \(.additionalCandidateArtifacts | length)",
+            "Candidate groups: \(.candidateGroups | length)",
+            "Verified genuine live D records: \([.additionalCandidateArtifacts[] | select(.categories.D_genuineInlinePagedHits > 0)] | length)",
+            "Missing live D evidence: \(.missingLiveDEvidence)",
+            "Performance claims: disabled"
+          ' "$RUNNER_TEMP/guestva-compare-report/report.json" | tee -a "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/guestva-compare-report/summary.md"
+
+      - name: Preserve comparison report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guestva-compare-report-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/guestva-compare-report/report.json
+            ${{ runner.temp }}/guestva-compare-report/summary.md
+          if-no-files-found: warn
+          retention-days: 30
