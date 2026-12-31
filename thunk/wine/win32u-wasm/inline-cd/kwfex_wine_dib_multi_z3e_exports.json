@@ -1,0 +1,120 @@
+{
+  "schema": "kwfex.wine-dib-multi-z3e-exports.v1",
+  "module": "kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm",
+  "rawInput": "kwfex_wine_dib_multi_z3e_v128_up64_raw.wasm",
+  "licenseSplit": {
+    "wineDerivedKernels": "LGPL-2.1-or-later (wine-mirror/wine@db11d0fe, byte-identical to GE-Proton11-20 1d4d61c6)",
+    "glueAndHarnesses": "MIT"
+  },
+  "abi": {
+    "target": "C2 #118 unmodified UP64 non-shared",
+    "backingImport": "kwfex_guestva_backing.mem",
+    "memoryDesc": { "address": "i64", "shared": false, "initialPages": 46, "maxPages": 262144 },
+    "functionImportCount": 13,
+    "functionImports": [
+      "kwfex_guestva.tlb_r_base",
+      "kwfex_guestva.tlb_w_base",
+      "kwfex_guestva.tlb_valid",
+      "kwfex_guestva.load_u8",
+      "kwfex_guestva.load_u16",
+      "kwfex_guestva.load_u32",
+      "kwfex_guestva.load_u64",
+      "kwfex_guestva.store_u8",
+      "kwfex_guestva.store_u16",
+      "kwfex_guestva.store_u32",
+      "kwfex_guestva.store_u64",
+      "kwfex_guestva.last_status",
+      "kwfex_guestva.check_write"
+    ],
+    "pinnedZ3ArtifactId": 18325563472,
+    "pinnedZ3Sha256": "d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b",
+    "statsIndices": {
+      "safepoint_yields": 7,
+      "page_slice_hits": 8,
+      "page_slice_misses": 9
+    },
+    "resetStatsBindOrderingNote": "kwfex_inline_reset_stats() resets tlbBoundGlobalIdx=0; always call kwfex_inline_bind_tlb(rBase, wBase, valid) AFTER kwfex_inline_reset_stats(), and call kwfex_inline_unbind_tlb() in finally.",
+    "returnCodes": {
+      "0": "ok (complete, zero partial writes)",
+      "1": "non-fatal reject (alias overlap on strict ops, or page slice < min bytes) — caller runs checked Mode C / host fallback",
+      "2": "invalid arguments (w<=0, h<=0, unaligned stride, shift out of range)",
+      "-1": "unmapped guest page (demand paging) — zero partial writes",
+      "-5": "COW_RO / non-writable dst page or tlb_valid=0 — zero partial writes, safe same-RIP restart after COW",
+      "-6": "code_flag=1<<63 SMC-marked dst page — zero partial writes, route to slow-path write"
+    }
+  },
+  "exports": {
+    "kwfex_z3e_blend_8888": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, stride:i32, const_alpha:i32, alpha_fmt:i32, src_compression:i32) -> i32",
+      "impl": "blend_8888_v128 (4 px/iter i16x8, exact div255 + Wine 32-bit | carry, all 4 blend_rects_8888 branches)"
+    },
+    "kwfex_z3e_blend_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32, r_len:i32, g_len:i32, b_len:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "blend_32_v128 (4 px/iter RGB888/BGR888, byte3==0) with verbatim scalar fallback for non-888 bitfields"
+    },
+    "kwfex_z3e_solid_32": {
+      "sig": "(dst_va:i64, w:i32, h:i32, stride:i32, rop_and:i32, rop_xor:i32) -> i32",
+      "impl": "uniform-byte memory.fill + Z3 fill_u32 4x-unrolled v128.store + scalar ROP mask/xor"
+    },
+    "kwfex_z3e_copy_rect_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "coalesced memory.copy 0 0, strict alias-overlap reject (rc=1)"
+    },
+    "kwfex_z3e_copy_rect_32_memmove": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "overlap-safe memmove (H/V/diagonal, bottom-up row + right-to-left horizontal chunking, memory.copy 0 0)"
+    },
+    "kwfex_z3e_rop_xor_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "rop_copy_32_v128 (R2_XORPEN=7)"
+    },
+    "kwfex_z3e_rop_or_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "rop_copy_32_v128 (R2_MERGEPEN=15, SRCPAINT)"
+    },
+    "kwfex_z3e_rop_and_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "rop_copy_32_v128 (R2_MASKPEN=9, SRCAND)"
+    },
+    "kwfex_z3e_rop_not_32": {
+      "sig": "(dst_va:i64, w:i32, h:i32, d_stride:i32) -> i32",
+      "impl": "dst-only 16 B/iter v128.not (R2_NOT=6, DSTINVERT)"
+    },
+    "kwfex_z3e_rop_copy_32_v128": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, rop2:i32) -> i32",
+      "impl": "all 16 GDI ROP2 ops (16 B/iter v128)"
+    },
+    "kwfex_z3e_stretch_32": {
+      "sig": "(dst_va:i64, src_va:i64, dst_w:i32, dst_h:i32, d_stride:i32, src_w:i32, src_h:i32, s_stride:i32) -> i32",
+      "impl": "verbatim Wine 11.0 stretch_row_32 / shrink_row_32 (STRETCH_DELETESCANS, scale-up & scale-down)"
+    },
+    "kwfex_z3e_convert_555_to_8888": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "convert_555_to_8888_v128 (8 px/iter)"
+    },
+    "kwfex_z3e_convert_565_to_8888": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32) -> i32",
+      "impl": "convert_565_to_8888_v128 (8 px/iter RGB565/BGR565)"
+    },
+    "kwfex_z3e_convert_24_to_8888": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "convert_24_to_8888_v128 (4 px/iter i8x16.swizzle)"
+    },
+    "kwfex_z3e_convert_8888_to_24": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "convert_8888_to_24_v128 (4 px/iter i8x16.swizzle)"
+    },
+    "kwfex_z3e_convert_8888_to_565": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32) -> i32",
+      "impl": "convert_8888_to_565_v128 (8 px/iter u16x8.narrow)"
+    },
+    "kwfex_z3e_draw_subpixel_glyph_8888": {
+      "sig": "(dst_va:i64, glyph_va:i64, w:i32, h:i32, d_stride:i32, g_stride:i32, text_pixel:i32) -> i32",
+      "impl": "draw_subpixel_glyph_8888_v128 (4 px/iter ClearType RGB mask, byte3 preserved iff glyph==0)"
+    },
+    "kwfex_z3e_convert_1_to_8888_v128": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, c0:i32, c1:i32) -> i32",
+      "impl": "convert_to_8888 case 1 MSB-first monochrome mask/cursor/bitmap expansion (8 px/iter bitselect)"
+    }
+  }
+}

@@ -243,6 +243,17 @@ uint32_t kwfex_f_draw_subpixel_glyph_8888(int32_t w, int32_t h, int32_t d_stride
   return 0u;
 }
 
+__attribute__((visibility("default")))
+uint32_t kwfex_f_convert_1_to_8888(int32_t w, int32_t h, int32_t d_stride, int32_t s_stride, uint32_t c0, uint32_t c1) {
+  if (w <= 0 || h <= 0 || (uint64_t)d_stride * (uint64_t)h > F_BUF_CAP || (uint64_t)s_stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  for (int32_t y = 0; y < h; ++y) {
+    DWORD *dp = (DWORD *)(g_f_dst + (size_t)y * (size_t)d_stride);
+    const BYTE *sp = g_f_src + (size_t)y * (size_t)s_stride;
+    for (int32_t x = 0; x < w; ++x) dp[x] = (sp[x >> 3] & (0x80u >> (x & 7))) ? c1 : c0;
+  }
+  return 0u;
+}
+
 __attribute__((used))
 void *memcpy(void *dst, const void *src, size_t n) {
   uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;

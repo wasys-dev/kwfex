@@ -1097,6 +1097,7 @@ jobs:
               --export=kwfex_f_convert_8888_to_24 \
               --export=kwfex_f_convert_8888_to_565 \
               --export=kwfex_f_draw_subpixel_glyph_8888 \
+              --export=kwfex_f_convert_1_to_8888 \
               --export=kwfex_f_stretch_32 \
               "$RUNNER_TEMP/group_f_${mode}.o" \
               -o "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
@@ -1123,6 +1124,7 @@ jobs:
             --export=kwfex_f_convert_8888_to_24 \
             --export=kwfex_f_convert_8888_to_565 \
             --export=kwfex_f_draw_subpixel_glyph_8888 \
+            --export=kwfex_f_convert_1_to_8888 \
             --export=kwfex_f_stretch_32 \
             "$RUNNER_TEMP/group_f_bulk.o" \
             -o "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
@@ -1324,6 +1326,7 @@ jobs:
             --export=kwfex_z3e_convert_8888_to_24 \
             --export=kwfex_z3e_convert_8888_to_565 \
             --export=kwfex_z3e_draw_subpixel_glyph_8888 \
+            --export=kwfex_z3e_convert_1_to_8888_v128 \
             "$RUNNER_TEMP/group_e_z3_wine_v128.o" \
             "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o" \
             "$RUNNER_TEMP/group_e_z3_wine_multi_exports.o" \
@@ -1507,6 +1510,7 @@ jobs:
              "$ICD/native_inline_oracle.c" "$ICD/group_f_private_unit.c" \
              "$ICD/group_e_hoisted_unit.c" "$ICD/group_e_z3_wine_unit.c" "$ICD/group_e_z3_wine_simd_aux.c" \
              "$ICD/group_e_z3_wine_multi_exports.c" "$ICD/test_multi_z3e_v128_c2.mjs" \
+             "$ICD/kwfex_wine_dib_multi_z3e_exports.json" \
              "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
              "$ICD/bench_matrix_v8.mjs" "$ICD/test_group_e_z3_wine.mjs" "$ICD/bench_multisize_wine.mjs" \
              "$SRC/wine_dib_guestva_boundary.h" "$SRC/wine_dib_guestva_boundary.json" "$OUT/"

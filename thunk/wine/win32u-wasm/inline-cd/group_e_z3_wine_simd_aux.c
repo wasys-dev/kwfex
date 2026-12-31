@@ -875,3 +875,62 @@ int32_t kwfex_z3e_convert_8888_to_565_v128(
   }
   return 0;
 }
+
+/* 8 px/iter -msimd128 verbatim Wine 11.0 (db11d0fe) primitives.c convert_to_8888 case 1
+ * (1-bpp MSB-first monochrome bitmap/cursor/TextOut mask expansion, pixel_masks_1={0x80..0x01})!
+ * Handles arbitrary widths (1, 3, 5, 7, 15, 64, 256) and mid-byte page boundaries cleanly. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_convert_1_to_8888_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    uint32_t c0, uint32_t c1) {
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0) return 2;
+  const int32_t d_rb = w * 4, s_rb = (w + 7) >> 3;
+  int32_t prc = simd_preflight_w(dst_va_row0, d_rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = simd_preflight_r(src_va_row0, s_rb, h, s_stride);
+  if (prc < 0) return prc;
+  const v128_t vc0 = wasm_i32x4_splat((int32_t)c0);
+  const v128_t vc1 = wasm_i32x4_splat((int32_t)c1);
+  const v128_t m_hi = wasm_i32x4_make(0x80, 0x40, 0x20, 0x10);
+  const v128_t m_lo = wasm_i32x4_make(0x08, 0x04, 0x02, 0x01);
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem_px = w;
+    int32_t bit = 0;
+    while (rem_px > 0) {
+      if (bit == 0 && rem_px >= 8) {
+        uint64_t offs[2];
+        const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
+        const int32_t n = gva_ps_rw(d_va, s_va, max_b, offs);
+        if (n <= 0) return 1;
+        const int32_t c8 = (n >> 2) & ~7;
+        if (c8 >= 8) {
+          const uint64_t d = offs[0], s = offs[1];
+          for (int32_t x = 0; x < c8; x += 8) {
+            const v128_t vb = wasm_i32x4_splat((int32_t)back_load_u8(s + (uint64_t)(x >> 3)));
+            const v128_t lo = wasm_v128_bitselect(vc1, vc0, wasm_i32x4_eq(wasm_v128_and(vb, m_hi), m_hi));
+            const v128_t hi = wasm_v128_bitselect(vc1, vc0, wasm_i32x4_eq(wasm_v128_and(vb, m_lo), m_lo));
+            back_store_v128(d + (uint64_t)(x * 4), lo);
+            back_store_v128(d + (uint64_t)(x * 4 + 16), hi);
+          }
+          d_va += (uint64_t)(uint32_t)(c8 * 4);
+          s_va += (uint64_t)(uint32_t)(c8 >> 3);
+          rem_px -= c8;
+          continue;
+        }
+      }
+      uint64_t d0 = 0, s0 = 0;
+      if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
+      if (gva_ps_read(s_va, 1, &s0) < 1) return 1;
+      if (d0 + 4u > s0 && s0 + 1u > d0) return 1;
+      const uint32_t b = back_load_u8(s0);
+      back_store_u32(d0, (b & (0x80u >> (uint32_t)bit)) ? c1 : c0);
+      d_va += 4u;
+      if (++bit == 8) { bit = 0; s_va += 1u; }
+      rem_px -= 1;
+    }
+  }
+  return 0;
+}

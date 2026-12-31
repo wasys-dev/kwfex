@@ -217,6 +217,7 @@ for (const sym of [
   "kwfex_z3e_stretch_32", "kwfex_z3e_convert_555_to_8888", "kwfex_z3e_convert_565_to_8888",
   "kwfex_z3e_convert_24_to_8888", "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
   "kwfex_z3e_draw_subpixel_glyph_8888",
+  "kwfex_z3e_convert_1_to_8888_v128",
   "kwfex_inline_bind_tlb", "kwfex_inline_unbind_tlb", "kwfex_inline_stats", "kwfex_inline_reset_stats",
 ]) {
   assert.equal(typeof ex[sym], "function", `missing export ${sym}`);
@@ -295,6 +296,24 @@ for (const w of widths) {
     host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, glyph);
     assert.equal(ex.kwfex_z3e_draw_subpixel_glyph_8888(DST_VA, SRC_VA, w, h, stride, stride, textPx), 0);
     assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expTxt), `draw_subpixel_glyph_8888 w=${w}`);
+    host.writeBytes(SRC_VA, srcInit);
+  }
+
+  /* Verbatim Wine 11.0 convert_to_8888 case 1 (1-bpp MSB-first monochrome mask expansion!) */
+  {
+    const s1Stride = (w + 7) >> 3;
+    const src1 = new Uint8Array(s1Stride * h); fillPattern(src1, 0x1b1b ^ w);
+    const c0 = 0x00102030, c1 = 0x00d0e0f0;
+    const exp1 = new Uint8Array(bytes);
+    const e1dv = new DataView(exp1.buffer);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        e1dv.setUint32((y * w + x) * 4, (src1[y * s1Stride + (x >> 3)] & (0x80 >>> (x & 7))) ? c1 : c0, true);
+      }
+    }
+    host.writeBytes(SRC_VA, src1); host.writeBytes(DST_VA, dstInit);
+    assert.equal(ex.kwfex_z3e_convert_1_to_8888_v128(DST_VA, SRC_VA, w, h, stride, s1Stride, c0, c1), 0);
+    assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(exp1), `conv_1_8888_v128 w=${w}`);
     host.writeBytes(SRC_VA, srcInit);
   }
 
@@ -466,6 +485,7 @@ for (const [label, w, h, wu, it] of [["64x64", 64, 64, 100, 100], ["256x256", 25
     rop_or_32: measure(() => ex.kwfex_z3e_rop_or_32(DST_VA, SRC_VA, w, h, s, s), wu, it),
     rop_and_32: measure(() => ex.kwfex_z3e_rop_and_32(DST_VA, SRC_VA, w, h, s, s), wu, it),
     rop_not_32: measure(() => ex.kwfex_z3e_rop_not_32(DST_VA, w, h, s), wu, it),
+    conv_1_8888_v128: measure(() => ex.kwfex_z3e_convert_1_to_8888_v128(DST_VA, SRC_VA, w, h, s, (w + 7) >> 3, 0x00102030, 0x00d0e0f0), wu, it),
   };
   console.log(`MULTI_Z3E_V128 ${label}: ` + Object.entries(timingsUs[label]).map(([k, v]) => `${k}=${v}us`).join(" "));
 }
