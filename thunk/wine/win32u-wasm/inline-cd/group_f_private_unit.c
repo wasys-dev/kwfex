@@ -45,6 +45,9 @@ static inline void memset_32(DWORD *start, DWORD val, DWORD size) {
 }
 #define assert(cond) ((void)0)
 
+extern void *memcpy(void *dst, const void *src, size_t n);
+extern void *memset(void *dst, int c, size_t n);
+
 #include "wine_dib_blend_native.inc"
 
 /* Bounded private memory 0 buffers (128x40x4 = 20,480 B fits easily in 32 KiB each). */
