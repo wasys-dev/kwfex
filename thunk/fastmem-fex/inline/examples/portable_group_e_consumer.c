@@ -20060,6 +20060,7 @@ int32_t portable_bzip2_rle1_mtf_huff_guestva(
     uint16_t count[17], next_code[17], code_tbl[258];
     for (int32_t i = 0; i <= 16; i++) { count[i] = 0u; next_code[i] = 0u; }
     for (int32_t i = 0; i < 258; i++) count[lens[i]]++;
+    count[0] = 0u;
     uint32_t code = 0u;
     for (int32_t b = 1; b <= 16; b++) {
       code = (code + count[b - 1]) << 1;
@@ -20101,6 +20102,7 @@ int32_t portable_bzip2_rle1_mtf_huff_guestva(
       if (lens[i] > 16u) return -KWFEX_GVA_ST_PROT;
       count[lens[i]]++;
     }
+    count[0] = 0u;
     uint32_t code = 0u;
     uint16_t off_s = 0u;
     for (int32_t b = 1; b <= 16; b++) {
