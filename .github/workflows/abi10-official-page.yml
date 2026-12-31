@@ -1,0 +1,450 @@
+name: ABI 10 official Wine page entry (C3)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/abi10-official-page.yml'
+      - 'test/abi10-official-page/**'
+  workflow_dispatch:
+    inputs:
+      consumer:
+        description: Pinned in-session consumer to run before its page VM shuts down
+        required: true
+        default: baseline
+        type: choice
+        options:
+          - baseline
+          - z3
+          - c1
+      consumer_sha:
+        description: Full 40-character wasys-dev/kwfex consumer commit SHA
+        required: false
+        type: string
+      proton_x64_overlay:
+        description: For Z3 only, stage its pinned separate Proton-x86_64 writable data overlay
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  official-page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      UNKERNEL_PIN: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+      FROZEN_RUN_ID: '52817083327'
+      FROZEN_ARTIFACT_ID: '18270370386'
+      FROZEN_ARTIFACT_NAME: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+      FROZEN_ARTIFACT_DIGEST: sha256:4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b
+      MANIFEST_SHA256: d6f149c5137733168c3650c5f759cea474eab6b7b761027ae7c01f7d8713a250
+      Z2_WASYS_PIN: 5a7c21213a81c88c4e3b17be309466998909e0a5
+      C1_PE_RUN_ID: '52761721730'
+      C1_PE_ARTIFACT_ID: '18243874768'
+      C1_PE_ARTIFACT_NAME: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
+      C1_PE_ARTIFACT_DIGEST: sha256:fc0bfb1accaab4f793cec1b254e268f9a8715f2fbe199ab5814f850213eaa7c0
+      C1_PE_SHA256: 1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929
+      Z3_PROTON_RUN_ID: '52880264292'
+      Z3_PROTON_DESCRIPTOR_ARTIFACT_ID: '18295665170'
+      Z3_PROTON_DESCRIPTOR_ARTIFACT_NAME: abi10-proton-x64-evidence-52880264292-1
+      Z3_PROTON_DESCRIPTOR_ARTIFACT_DIGEST: sha256:ffa84807a931867b05b0d5d3f297bd9c42a47c84505b8ffb95aa98e7406430fa
+      Z3_PROTON_DATA_ARTIFACT_ID: '18294957493'
+      Z3_PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
+      Z3_PROTON_DATA_ARTIFACT_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned upstream page source read only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - name: Check out frozen bundle verifier and Z2 contract read only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 5818e352938ab3672dcca3afe51a74030d5cd82c
+          path: vendor/c3-frozen-bundle
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/wasys
+          ref: 5a7c21213a81c88c4e3b17be309466998909e0a5
+          path: vendor/z2-wasys
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.14.0
+
+      - name: Restore the pinned upstream pnpm store cache
+        id: pnpm-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/pnpm/store
+          key: c3-official-page-pnpm-${{ runner.os }}-${{ hashFiles('vendor/unkernel/pnpm-lock.yaml') }}
+
+      - name: Install pinned upstream web dependencies
+        timeout-minutes: 20
+        working-directory: vendor/unkernel
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+
+      - name: Save upstream pnpm store cache
+        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/pnpm/store
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+
+      - name: Locate hosted Chrome
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          chrome="$(command -v google-chrome)"
+          "$chrome" --version | tee out-chrome-version.txt
+          echo "CHROME=$chrome" >> "$GITHUB_ENV"
+
+      - name: Install the SHA-512 pinned Playwright driver
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/playwright-core-1.58.2.tgz"
+          curl --fail --silent --show-error --location --max-time 45 \
+            https://registry.npmjs.org/playwright-core/-/playwright-core-1.58.2.tgz -o "$archive"
+          test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = \
+            'yZkEtftgwS8CsfYo7nm0KE8jsvm6i/PTgVtB8DL726wNf6H2IMsDuxCpJj59KDaxCtSnrWan2AeDqM7JBaultg=='
+          mkdir -p vendor/unkernel/node_modules/playwright-core
+          tar -xzf "$archive" --strip-components=1 -C vendor/unkernel/node_modules/playwright-core
+
+      - name: Verify the frozen #91 artifact identity before download
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/wasys-dev/kwfex/actions/runs/$FROZEN_RUN_ID/artifacts" > "$RUNNER_TEMP/frozen-artifacts.json"
+          jq -e --argjson id "$FROZEN_ARTIFACT_ID" --arg name "$FROZEN_ARTIFACT_NAME" --arg digest "$FROZEN_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/frozen-artifacts.json" >/dev/null
+
+      - name: Download the frozen #91 bundle from its original Actions run
+        id: download-bundle
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/kwfex
+          run-id: '52817083327'
+          github-token: ${{ github.token }}
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: out/abi10-bundle
+
+      - name: Verify the exact bundle manifest and all component hashes
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$MANIFEST_SHA256" out/abi10-bundle/abi10-bundle-manifest.json | sha256sum -c -
+          node --experimental-strip-types \
+            vendor/c3-frozen-bundle/test/abi10-vk-bundle/verify-manifest.mjs \
+            out/abi10-bundle/abi10-bundle-manifest.json out/abi10-bundle \
+            vendor/z2-wasys/integration/abi10-dxvk-browser
+          jq -e --arg pin "$UNKERNEL_PIN" --arg dxvk '1.10.3' \
+            '.abi == 10 and .unkernelPin == $pin and .guestArch == "x86_64" and .flavour == "wow64" and .dxvkVersion == $dxvk' \
+            out/abi10-bundle/abi10-bundle-manifest.json >/dev/null
+
+      - name: Stage the unchanged #91 page runtime assets
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          bundle="$GITHUB_WORKSPACE/out/abi10-bundle/components"
+          build="$GITHUB_WORKSPACE/vendor/unkernel/vendor/build"
+          mkdir -p "$build/bundle" "$build/distro" "$build/wine" "$build/vk/x86_64"
+          cp "$bundle/unkernel.wasm" "$build/bundle/unkernel.wasm"
+          cp "$bundle/debian.erofs" "$build/distro/debian.erofs"
+          cp "$bundle/wine-data.img" "$build/wine/wine-data.img"
+          cp "$bundle/wine-opt.ext4" "$build/wine/wine-opt.ext4"
+          cp "$bundle/kwvk-naga.wasm" "$build/vk/kwvk-naga.wasm"
+          cp "$bundle/libvulkan_kw-arm64.so" "$build/vk/libvulkan_kw.so"
+          cp "$bundle/kw_icd-arm64.json" "$build/vk/kw_icd.json"
+          cp "$bundle/libvulkan_kw.so" "$build/vk/x86_64/libvulkan_kw.so"
+          cp "$bundle/kw_icd.json" "$build/vk/x86_64/kw_icd.json"
+          sha256sum "$build/bundle/unkernel.wasm" "$build/distro/debian.erofs" \
+            "$build/wine/wine-data.img" "$build/wine/wine-opt.ext4" \
+            "$build/vk/libvulkan_kw.so" "$build/vk/x86_64/libvulkan_kw.so" \
+            > out/staged-assets.sha256
+
+      - name: Verify the stock page and matched relay contract
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types test/abi10-official-page/verify-route.mjs \
+            --upstream vendor/unkernel --out out/route-contract.json
+          node test/abi10-official-page/relay-command.mjs \
+            --flavour wow64 --program /game/consumer-probe.exe > out/x86-relay-launch-contract.json
+          cat out/route-contract.json
+          cat out/x86-relay-launch-contract.json
+
+      - name: Syntax-check the opt-in in-session runner on Actions
+        timeout-minutes: 2
+        run: |
+          node --check test/abi10-official-page/in-session-runner.mjs
+          node --check test/abi10-official-page/audio-capture-overlay.js
+
+      - name: Prepare the pinned upstream Wine page programs before Vite starts
+        timeout-minutes: 30
+        working-directory: vendor/unkernel
+        run: |
+          set -euo pipefail
+          bash guest/wine/programs.sh vendor/build/wine/wine-programs.bin
+          test -s vendor/build/wine/wine-programs.bin
+          sha256sum vendor/build/wine/wine-programs.bin \
+            > "$GITHUB_WORKSPACE/out/wine-programs.sha256"
+
+      - name: Validate selected consumer revision
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer != 'baseline' }}
+        env:
+          CONSUMER: ${{ inputs.consumer }}
+          CONSUMER_SHA: ${{ inputs.consumer_sha }}
+          PROTON_X64_OVERLAY: ${{ inputs.proton_x64_overlay }}
+        run: |
+          set -euo pipefail
+          test "$CONSUMER" = z3 -o "$CONSUMER" = c1
+          if ! [[ "$CONSUMER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'consumer_sha must be a full lowercase 40-character commit SHA' >&2
+            exit 1
+          fi
+          case "$CONSUMER" in
+            z3) test "$CONSUMER_SHA" = '0bef6613e99681d2e81c61dfee9472b48c1c6791' ;;
+            c1) test "$CONSUMER_SHA" = 'a9ffa5bd54fd52a269cb840a5624662c846866f2' ;;
+          esac
+          if [[ "${PROTON_X64_OVERLAY:-false}" == true && "$CONSUMER" != z3 ]]; then
+            echo 'proton_x64_overlay is valid only with consumer=z3' >&2
+            exit 1
+          fi
+      - name: Verify pinned Z3 #113 overlay artifact identities
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'z3' && inputs.proton_x64_overlay }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_PROTON_RUN_ID/artifacts" > "$RUNNER_TEMP/z3-proton-artifacts.json"
+          jq -e --argjson id "$Z3_PROTON_DESCRIPTOR_ARTIFACT_ID" --arg name "$Z3_PROTON_DESCRIPTOR_ARTIFACT_NAME" --arg digest "$Z3_PROTON_DESCRIPTOR_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/z3-proton-artifacts.json" >/dev/null
+          jq -e --argjson id "$Z3_PROTON_DATA_ARTIFACT_ID" --arg name "$Z3_PROTON_DATA_ARTIFACT_NAME" --arg digest "$Z3_PROTON_DATA_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/z3-proton-artifacts.json" >/dev/null
+
+      - name: Download pinned Z3 #113 Proton-x64 descriptor
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'z3' && inputs.proton_x64_overlay }}
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/kwfex
+          run-id: '52880264292'
+          github-token: ${{ github.token }}
+          name: abi10-proton-x64-evidence-52880264292-1
+          path: out/proton-x64-descriptor
+
+      - name: Download pinned Z3 #113 separate writable overlay
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'z3' && inputs.proton_x64_overlay }}
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/kwfex
+          run-id: '52880264292'
+          github-token: ${{ github.token }}
+          name: abi10-proton-x64-data-overlay-52880264292-1
+          path: out/proton-x64-data
+
+      - name: Verify #113 descriptor and compressed overlay bytes
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'z3' && inputs.proton_x64_overlay }}
+        run: |
+          set -euo pipefail
+          descriptor="$(find out/proton-x64-descriptor -type f -name proton-x64-launch-descriptor.json -print -quit)"
+          overlay="$(find out/proton-x64-data -type f -name proton-x64-data.img.zst -print -quit)"
+          test -s "$descriptor" -a -s "$overlay"
+          jq -e --arg pin "$UNKERNEL_PIN" \
+            '.schema == "kwfex-z3-abi10-proton-x64-launch-descriptor/v1" and .flavour == "proton-x86_64" and .unixElfArch == "x86_64" and .neverCompareWithArm64ProtonFex == true and .immutableBaseBundle.pullRequest == 91 and .immutableBaseBundle.runId == "52817083327" and .immutableBaseBundle.artifactId == "18270370386" and .immutableBaseBundle.components.unkernelWasmSha256 == "e3d76c07ff9efeb4ba1ff2016edd0edd07358f012686aab87d937cf79f22195c" and .separateWritableDataOverlay.file == "proton-x64-data.img" and .separateWritableDataOverlay.compressedFile == "proton-x64-data.img.zst" and .separateWritableDataOverlay.prefixPath == "/home/user/.kw-wine/proton-x86_64"' \
+            "$descriptor" >/dev/null
+          expected="$(jq -r '.separateWritableDataOverlay.compressedSha256' "$descriptor")"
+          test "$expected" != null -a "${#expected}" -eq 64
+          actual="$(sha256sum "$overlay" | cut -d' ' -f1)"
+          test "$actual" = "$expected"
+          echo "C3_Z3_PROTON_X64_OVERLAY_VERIFIED descriptor_artifact=$Z3_PROTON_DESCRIPTOR_ARTIFACT_ID data_artifact=$Z3_PROTON_DATA_ARTIFACT_ID sha256=$actual"
+          echo "PROTON_X64_OVERLAY_PATH=$GITHUB_WORKSPACE/$overlay" >> "$GITHUB_ENV"
+          echo "PROTON_X64_OVERLAY_SHA256=$actual" >> "$GITHUB_ENV"
+
+      - name: Check out the pinned read-only consumer revision
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer != 'baseline' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/kwfex
+          ref: ${{ inputs.consumer_sha }}
+          path: vendor/consumer
+          persist-credentials: false
+
+      - name: Verify the pinned C1 PE artifact identity
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'c1' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/wasys-dev/wasys/actions/runs/$C1_PE_RUN_ID/artifacts" > "$RUNNER_TEMP/c1-pe-artifacts.json"
+          jq -e --argjson id "$C1_PE_ARTIFACT_ID" --arg name "$C1_PE_ARTIFACT_NAME" --arg digest "$C1_PE_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/c1-pe-artifacts.json" >/dev/null
+
+      - name: Download the pinned C1 PE artifact from wasys
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'c1' }}
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/wasys
+          run-id: '52761721730'
+          github-token: ${{ github.token }}
+          name: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
+          path: out/c1-pinned-pe
+
+      - name: Verify the exact C1 PE input
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'c1' }}
+        run: |
+          set -euo pipefail
+          pe="$(find out/c1-pinned-pe -type f -name pe_scene_probe.exe -print -quit)"
+          test -n "$pe"
+          actual="$(sha256sum "$pe" | cut -d' ' -f1)"
+          test "$actual" = "$C1_PE_SHA256"
+          echo "C1_PE_HOST_PATH=$GITHUB_WORKSPACE/$pe" >> "$GITHUB_ENV"
+          echo "C1_PINNED_PE=PASS sha256=$actual" | tee out/c1-pinned-pe-verification.log
+
+      - name: Run the unmodified official upstream Wine page check
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.consumer == 'baseline' }}
+        timeout-minutes: 130
+        working-directory: vendor/unkernel
+        env:
+          KW_KERNEL: ${{ github.workspace }}/vendor/unkernel/vendor/build/bundle/unkernel.wasm
+          KW_DISTROS: ${{ github.workspace }}/vendor/unkernel/vendor/build/distro
+          KW_WINE_PROGRAMS: ${{ github.workspace }}/vendor/unkernel/vendor/build/wine/wine-programs.bin
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out/official-page-shots"
+          node --experimental-strip-types test/wine/page-check.mjs \
+            --gpu --cpus 1 --mem 2048 --tiles wine --again \
+            --shots "$GITHUB_WORKSPACE/out/official-page-shots" --timeout 1800 --verbose \
+            2>&1 | tee "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'PASS wine typing' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'PASS wine menu by mouse' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'PASS wine Save As' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'wine again' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'Windows programs: yes' "$GITHUB_WORKSPACE/out/official-page.log"
+          if grep -Fq 'building the Windows programs of the Wine apps' "$GITHUB_WORKSPACE/out/official-page.log"; then
+            echo 'Vite unexpectedly invoked the Wine program builder after startup' >&2
+            exit 1
+          fi
+          grep -F 'all passed' "$GITHUB_WORKSPACE/out/official-page.log"
+
+      - name: Run selected consumer in the live official-page VM
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer != 'baseline' }}
+        timeout-minutes: 130
+        env:
+          CONSUMER: ${{ inputs.consumer }}
+          KW_KERNEL: ${{ github.workspace }}/vendor/unkernel/vendor/build/bundle/unkernel.wasm
+          KW_DISTROS: ${{ github.workspace }}/vendor/unkernel/vendor/build/distro
+          KW_WINE_PROGRAMS: ${{ github.workspace }}/vendor/unkernel/vendor/build/wine/wine-programs.bin
+        run: |
+          set -euo pipefail
+          case "$CONSUMER" in
+            z3)
+              module=vendor/consumer/test/abi10-official-game/run-official-game-consumer.mjs
+              runs=2
+              ;;
+            c1)
+              module=vendor/consumer/test/abi10-stock-audio-check/run-stock-audio-consumer.mjs
+              runs=1
+              ;;
+            *)
+              echo "unsupported consumer $CONSUMER" >&2
+              exit 1
+              ;;
+          esac
+          test -s "$module"
+          mkdir -p out/consumer
+          options='{}'
+          if [[ "$CONSUMER" == z3 && "${{ inputs.proton_x64_overlay }}" == true ]]; then
+            options="$(jq -cn --arg path "$PROTON_X64_OVERLAY_PATH" --arg sha "$PROTON_X64_OVERLAY_SHA256" \
+              '{flavour:"proton-x86_64",protonX64DataOverlayPath:$path,protonX64DataOverlaySha256:$sha}')"
+          fi
+          node --experimental-strip-types test/abi10-official-page/in-session-runner.mjs \
+            --consumer "$module" --kind "$CONSUMER" --runs "$runs" \
+            --options "$options" \
+            --out "$GITHUB_WORKSPACE/out/consumer" \
+            2>&1 | tee "$GITHUB_WORKSPACE/out/consumer-runner.log"
+
+      - name: Reuse #91 strict guest machine-close oracle
+        if: ${{ always() && steps.download-bundle.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.consumer == 'baseline') }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types \
+            vendor/c3-frozen-bundle/test/abi10-vk-bundle/machine-close.mjs \
+            --kernel out/abi10-bundle/components/unkernel.wasm \
+            --distro out/abi10-bundle/components/debian.erofs \
+            --data out/abi10-bundle/components/wine-data.img \
+            --wine-opt out/abi10-bundle/components/wine-opt.ext4 \
+            --upstream vendor/unkernel --out out/machine-close/report.json
+
+      - name: Record renderer classification and page/close evidence summary
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          renderer=unknown
+          if test -f out/official-page.log; then
+            if grep -Fq SwiftShader out/official-page.log; then renderer=swiftshader_functional_only; fi
+            if grep -Fq "the host's GPU" out/official-page.log; then renderer=host_gpu_functional_only; fi
+          fi
+          jq -n \
+            --arg upstream "$UNKERNEL_PIN" \
+            --arg bundleArtifactId "$FROZEN_ARTIFACT_ID" \
+            --arg bundleArtifactDigest "$FROZEN_ARTIFACT_DIGEST" \
+            --arg rendererClass "$renderer" \
+            --arg pageLogPresent "$(test -f out/official-page.log && echo true || echo false)" \
+            --arg closeReportPresent "$(test -f out/machine-close/report.json && echo true || echo false)" \
+            --arg consumerSummaryPresent "$(test -f out/consumer/summary.json && echo true || echo false)" \
+            '{abi:10, upstreamPin:$upstream, bundleArtifactId:$bundleArtifactId, bundleArtifactDigest:$bundleArtifactDigest, rendererClass:$rendererClass, perfClaimAllowed:false, officialPageLogPresent:($pageLogPresent == "true"), machineCloseReportPresent:($closeReportPresent == "true"), consumerSummaryPresent:($consumerSummaryPresent == "true")}' \
+            > out/summary.json
+
+      - name: Upload page, x86 relay contract, asset provenance, and close logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi10-official-page-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/official-page.log
+            out/official-page-shots/**
+            out/route-contract.json
+            out/x86-relay-launch-contract.json
+            out/staged-assets.sha256
+            out/wine-programs.sha256
+            out/machine-close/**
+            out/consumer/**
+            out/consumer-runner.log
+            out/proton-x64-descriptor/**
+            out/proton-x64-data/**
+            out/c1-pinned-pe-verification.log
+            out/summary.json
+            test/abi10-official-page/contract.json
+            test/abi10-official-page/README.md
+            out-chrome-version.txt
+          retention-days: 14
+          if-no-files-found: warn
