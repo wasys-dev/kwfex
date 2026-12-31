@@ -280,6 +280,7 @@ function buildSyntheticRaw19Module() {
     /* 8: (i64, i32) -> (i64) */ [TYPE_FUNC, 0x02, VAL_I64, VAL_I32, 0x01, VAL_I64],
     /* 9: () -> () */ [TYPE_FUNC, 0x00, 0x00],
     /* 10: (i64, i64, i32) -> (i64) */ [TYPE_FUNC, 0x03, VAL_I64, VAL_I64, VAL_I32, 0x01, VAL_I64],
+    /* 11: (i64, i64, i64, i32) -> (i64) */ [TYPE_FUNC, 0x04, VAL_I64, VAL_I64, VAL_I64, VAL_I32, 0x01, VAL_I64],
   ];
   const funcs = [
     0, /* 0: ld_i32_8s */ 0, /* 1: ld_i32_8u */ 0, /* 2: ld_i32_16s */ 0, /* 3: ld_i32_16u */
@@ -298,6 +299,7 @@ function buildSyntheticRaw19Module() {
     8, /* 27: mru_sum_loop(baseVa, count) -> sum */
     0, /* 28: mru_call_inval(va) -> val */
     10, /* 29: two_stream_read_sum(vaA, vaB, count) -> sum */
+    11, /* 30: three_stream_read_sum(vaA, vaB, vaC, count) -> sum */
   ];
   const loadOps = [
     [0x2c, 0, true], [0x2d, 0, true], [0x2e, 1, true], [0x2f, 1, true], [0x28, 2, true],
@@ -387,6 +389,25 @@ function buildSyntheticRaw19Module() {
     0x0b,
   ]);
 
+  /* 30: three_stream_read_sum(vaA, vaB, vaC, count) -> sum (locals: 4=acc:i64, 5=i:i32) */
+  bodies.push([
+    0x02, 0x01, VAL_I64, 0x01, VAL_I32,
+    0x03, 0x40,
+      0x20, 0x05, 0x20, 0x03, 0x49,
+      0x04, 0x40,
+        0x20, 0x04,
+        0x20, 0x00, 0x20, 0x05, 0xad, 0x42, 0x03, 0x86, 0x7c, 0x29, 0x03 | 0x40, 0x01, 0x00, 0x7c,
+        0x20, 0x01, 0x20, 0x05, 0xad, 0x42, 0x03, 0x86, 0x7c, 0x29, 0x03 | 0x40, 0x01, 0x00, 0x7c,
+        0x20, 0x02, 0x20, 0x05, 0xad, 0x42, 0x03, 0x86, 0x7c, 0x29, 0x03 | 0x40, 0x01, 0x00, 0x7c,
+        0x21, 0x04,
+        0x20, 0x05, 0x41, 0x01, 0x6a, 0x21, 0x05,
+        0x0c, 0x01,
+      0x0b,
+    0x0b,
+    0x20, 0x04,
+    0x0b,
+  ]);
+
   const rawMemImport = [...encStr(RAW_MEM_MODULE), ...encStr(RAW_MEM_NAME), 0x02, 0x04, 0x00];
   const names = [
     "ld_i32_8s", "ld_i32_8u", "ld_i32_16s", "ld_i32_16u", "ld_i32",
@@ -394,7 +415,7 @@ function buildSyntheticRaw19Module() {
     "st_i32_8", "st_i32_16", "st_i32", "st_i64_8", "st_i64_16", "st_i64_32", "st_i64",
     "priv_roundtrip", "fault_then_write_both", "st_i64_off8",
     "ld_f32", "ld_f64", "st_f32", "st_f64",
-    "noop_callee", "mru_sum_loop", "mru_call_inval", "two_stream_read_sum",
+    "noop_callee", "mru_sum_loop", "mru_call_inval", "two_stream_read_sum", "three_stream_read_sum",
   ];
   const exports = [
     ...names.map((n, i) => [...encStr(n), 0x00, ...encU32(i)]),
@@ -732,7 +753,42 @@ let mruComparison = null;
   ok(tsC === tsMru && stTwoStream.inline_read_hits === 16 && stTwoStream.mru_hits === 14 && hostMru.cCalls.loads === 0,
     `2-slot read MRU expected 14/16 mru_hits with 0 C loads (got ${JSON.stringify(stTwoStream)})`);
 
-  mruComparison = { nonMruStats: stBase, mruStats: stMru, twoStreamStats: stTwoStream, callInvalStats: stCallInval, nonMruBytes: synUp64.d.wasm.length, mruBytes: synUp64Mru.d.wasm.length };
+  /* Optional 4-slot read MRU (--mru-read-slots 4): 3-stream alternating pages hit >= 95% (93/96)! */
+  const synUp64Mru4 = emitGuestVAVariants(synRaw, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true, hoistMru: true, mruReadSlots: 4 });
+  ok(synUp64Mru4.d.report.mruReadSlots === 4, "mruReadSlots=4 reflected in report");
+  const vaStreamC = vaBase + 2n * PAGE_SIZE;
+  const hostMru4 = new MockKwemuHost({ isMemory64: true });
+  for (const h of [hostC, hostMru, hostMru4]) {
+    if (h === hostMru4) { h.mapPage(vaBase); h.mapPage(vaStreamB); }
+    h.mapPage(vaStreamC);
+    const dvC = new DataView(new ArrayBuffer(256));
+    for (let i = 0; i < 32; i++) dvC.setBigUint64(i * 8, BigInt(2000 + i * 3), true);
+    h.writeGuestBytes(vaStreamC, new Uint8Array(dvC.buffer));
+    if (h === hostMru4) {
+      h.writeGuestBytes(vaBase, new Uint8Array(dvC.buffer));
+      h.writeGuestBytes(vaStreamB, new Uint8Array(dvC.buffer));
+    } else {
+      h.writeGuestBytes(vaBase, new Uint8Array(dvC.buffer));
+      h.writeGuestBytes(vaStreamB, new Uint8Array(dvC.buffer));
+    }
+  }
+  const instMru4 = new WebAssembly.Instance(new WebAssembly.Module(synUp64Mru4.d.wasm), hostMru4.imports(true));
+  instMru.exports.three_stream_read_sum(vaBase, vaStreamB, vaStreamC, 1);
+  instMru4.exports.three_stream_read_sum(vaBase, vaStreamB, vaStreamC, 1);
+  hostMru.resetCounters();
+  hostMru4.resetCounters();
+  instMru.exports.kwfex_inline_reset_stats();
+  instMru4.exports.kwfex_inline_reset_stats();
+  const s3C = instC.exports.three_stream_read_sum(vaBase, vaStreamB, vaStreamC, 32);
+  const s3M2 = instMru.exports.three_stream_read_sum(vaBase, vaStreamB, vaStreamC, 32);
+  const s3M4 = instMru4.exports.three_stream_read_sum(vaBase, vaStreamB, vaStreamC, 32);
+  const st3M2 = statsVec(instMru);
+  const st3M4 = statsVec(instMru4);
+  ok(s3C === s3M2 && s3M2 === s3M4, "3-stream read sum parity C == MRU2 == MRU4");
+  ok(st3M2.mru_hits === 0 && st3M4.mru_hits === 93 && st3M4.inline_read_hits === 96 && hostMru4.cCalls.loads === 0,
+    `4-slot read MRU expected 93/96 (96.88%) vs 2-slot 0/96 (got m2=${JSON.stringify(st3M2)}, m4=${JSON.stringify(st3M4)})`);
+
+  mruComparison = { nonMruStats: stBase, mruStats: stMru, twoStreamStats: stTwoStream, threeStreamMru2Stats: st3M2, threeStreamMru4Stats: st3M4, callInvalStats: stCallInval, nonMruBytes: synUp64.d.wasm.length, mruBytes: synUp64Mru.d.wasm.length, mru4Bytes: synUp64Mru4.d.wasm.length };
 }
 
 // 1c. Shared backing memory (C2-KWEMU-TLB-BINDING-V1.md) & imported private memory (env.priv_mem=0, env.memory=1)!
@@ -1063,6 +1119,64 @@ let simdBulkReport = null;
     instD.exports.gva_fill(0xfffffffffffffff8n, 0xaa, 16n);
     ok(instD.exports.kwfex_guestva_fault_code() === ST_OVERFLOW,
       `${label}: 64-bit wrap bulk memory.fill latches ST_OVERFLOW`);
+
+    /* Multi-page (10 KiB across 3 scattered noncontiguous 4 KiB pages) page-chunked bulk fast loop! */
+    const vaM0 = 0x80_0005_0000n, vaM1 = vaM0 + PAGE_SIZE, vaM2 = vaM0 + 2n * PAGE_SIZE;
+    const vaD0 = 0x80_0006_0000n, vaD1 = vaD0 + PAGE_SIZE, vaD2 = vaD0 + 2n * PAGE_SIZE;
+    for (const h of [hostC, hostD]) {
+      for (const va of [vaM0, vaM1, vaM2, vaD0, vaD1, vaD2]) h.mapPage(va);
+    }
+    /* Warm all 6 pages once (write TLBs + read TLBs). */
+    for (const va of [vaM0, vaM1, vaM2]) { instD.exports.gva_fill(va, 0x01, 4n); instD.exports.gva_copy_g2p(700, va, 4); }
+    for (const va of [vaD0, vaD1, vaD2]) { instD.exports.gva_fill(va, 0x02, 4n); }
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instC.exports.gva_fill(vaM0 + 1024n, 0x6c, 10240n);
+    instD.exports.gva_fill(vaM0 + 1024n, 0x6c, 10240n);
+    const mfStats = statsVec(instD);
+    ok(mfStats.inline_write_hits === 3 && hostD.cCalls.stores === 0 &&
+       Buffer.from(hostC.readGuestBytes(vaM0 + 1024n, 3072)).equals(Buffer.from(hostD.readGuestBytes(vaM0 + 1024n, 3072))) &&
+       Buffer.from(hostC.readGuestBytes(vaM1, 4096)).equals(Buffer.from(hostD.readGuestBytes(vaM1, 4096))) &&
+       Buffer.from(hostC.readGuestBytes(vaM2, 3072)).equals(Buffer.from(hostD.readGuestBytes(vaM2, 3072))),
+      `${label}: 10 KiB scattered 3-page bulk fill hits 3 inline chunks with 0 C stores (got ${JSON.stringify({ mfStats, cCalls: hostD.cCalls })})`);
+
+    /* 10 KiB scattered 3-page bulk copy g2g (0 C imports!). */
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instC.exports.gva_copy_g2g(vaD0 + 1024n, vaM0 + 1024n, 10240n);
+    instD.exports.gva_copy_g2g(vaD0 + 1024n, vaM0 + 1024n, 10240n);
+    const mcStats = statsVec(instD);
+    ok(mcStats.inline_read_hits >= 3 && mcStats.inline_write_hits >= 3 && hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0 &&
+       Buffer.from(hostC.readGuestBytes(vaD0 + 1024n, 3072)).equals(Buffer.from(hostD.readGuestBytes(vaD0 + 1024n, 3072))) &&
+       Buffer.from(hostC.readGuestBytes(vaD1, 4096)).equals(Buffer.from(hostD.readGuestBytes(vaD1, 4096))) &&
+       Buffer.from(hostC.readGuestBytes(vaD2, 3072)).equals(Buffer.from(hostD.readGuestBytes(vaD2, 3072))),
+      `${label}: 10 KiB scattered 3-page bulk copy g2g hits inline chunks with 0 C calls (got ${JSON.stringify({ mcStats, cCalls: hostD.cCalls })})`);
+
+    /* Cross-page overlapping backward g2g copy (dst > src across vaM0 -> vaM1 boundary!). */
+    const seedCross = Uint8Array.from({ length: 32 }, (_, i) => 0x20 + i);
+    hostC.writeGuestBytes(vaM0 + 4080n, seedCross);
+    hostD.writeGuestBytes(vaM0 + 4080n, seedCross);
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instC.exports.gva_copy_g2g(vaM0 + 4088n, vaM0 + 4080n, 24n);
+    instD.exports.gva_copy_g2g(vaM0 + 4088n, vaM0 + 4080n, 24n);
+    const mbStats = statsVec(instD);
+    ok(hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0 && mbStats.inline_read_hits >= 2 && mbStats.inline_write_hits >= 2 &&
+       Buffer.from(hostC.readGuestBytes(vaM0 + 4088n, 8)).equals(Buffer.from(hostD.readGuestBytes(vaM0 + 4088n, 8))) &&
+       Buffer.from(hostC.readGuestBytes(vaM1, 16)).equals(Buffer.from(hostD.readGuestBytes(vaM1, 16))),
+      `${label}: cross-page overlapping backward g2g copy hits inline chunks with 0 C calls`);
+
+    /* Mid-copy fault at exact page boundary: writable P0 -> COW_RO P1 stops cleanly at byte 0 of P1! */
+    const vaP0 = 0x80_0007_0000n, vaP1 = vaP0 + PAGE_SIZE;
+    hostD.mapPage(vaP0, { fill: 0x00 });
+    hostD.mapPage(vaP1, { read: true, write: true, cowRo: true, fill: 0xdd });
+    instD.exports.gva_fill(vaP0, 0x00, 4n); /* warm P0 write TLB */
+    instD.exports.kwfex_guestva_reset_fault();
+    instD.exports.gva_fill(vaP0 + 4088n, 0x77, 16n);
+    ok(instD.exports.kwfex_guestva_fault_code() === ST_COW_RO &&
+       hostD.readGuestBytes(vaP0 + 4088n, 8).every((b) => b === 0x77) &&
+       hostD.readGuestBytes(vaP1, 8).every((b) => b === 0xdd),
+      `${label}: chunked bulk fill commits P0 and stops with ST_COW_RO and 0 writes on P1`);
   }
 
   let rejBackBulk = false;
