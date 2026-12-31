@@ -328,6 +328,7 @@ pub fn submit(s: c.St) c.Error!void {
 }
 
 const KwCpu = kwemu.Cpu;
+const StCpuPointer = @FieldType(c.St, "m");
 const KwPriv = @FieldType(KwCpu, "priv");
 const TlbReadArray = @FieldType(KwPriv, "tlb_r");
 const TlbWriteArray = @FieldType(KwPriv, "tlb_w");
@@ -336,7 +337,7 @@ const tlb_read_offset = @offsetOf(KwCpu, "priv") + @offsetOf(KwPriv, "tlb_r");
 const tlb_write_offset = @offsetOf(KwCpu, "priv") + @offsetOf(KwPriv, "tlb_w");
 
 comptime {
-    if (@TypeOf(@as(c.St, undefined).m.*) != KwCpu)
+    if (@typeInfo(StCpuPointer).pointer.child != KwCpu)
         @compileError("C2 binding St.m is not the pinned kwemu Cpu type");
     if (kwemu.abi_version != 10)
         @compileError("C2 binding requires pinned kwemu ABI 10");
