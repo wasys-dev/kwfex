@@ -66,29 +66,29 @@ jobs:
             "sha256:2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8" \
             "$RUNNER_TEMP/guestva-current-z2"
           download_pinned \
-            "52933427651" "18316168022" \
-            "kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163" \
-            "sha256:5c272275bcb4a0ac219362ea174418156c03ca4cce543a52e885e55d4327f052" \
+            "52947915361" "18322662687" \
+            "kwemu-inline-c-d-cf26bad19b0137010bf2ff1066af948dcc03ce1e" \
+            "sha256:f41efe261ae9f5dd7c4ccfd277d0f64aa92f2d065f3a0538d9ec513ca8954365" \
             "$RUNNER_TEMP/guestva-pinned-c2"
           download_pinned \
-            "52941771919" "18319927526" \
-            "guestva-marked-frontend-1b771609e1efa602767c5175a228028acaa0d363" \
-            "sha256:6e9b2f251f2594f46e90256517a3ec38514facf7734031b6f3d2b489e46a0ec6" \
+            "52946282350" "18322366371" \
+            "guestva-marked-frontend-5eb37d9dab31423f991b242fc09dff010dc5370c" \
+            "sha256:357f87a164b660e415c0d5a9fead36b11ee5acb799c5505ad6ea19c7e3fadb4a" \
             "$RUNNER_TEMP/guestva-pinned-c1"
           download_pinned \
             "52943319505" "18321647074" \
             "wine-win32u-live-inline-d-18600b9713165d64ca2649d070497e55d01b36e9" \
             "sha256:f2f00378709f2ca32d866e2cf7f8da67e744d3c630b0b92c7fb79d87731dc8ff" \
             "$RUNNER_TEMP/guestva-pinned-z2-live-wine"
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18319927526" \
-            --jq 'select(.size_in_bytes == 154648 and .workflow_run.head_sha == "70983d4816a44df8565019fb378415cea1170734") | .id' \
-            | grep -Fx '18319927526'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18322366371" \
+            --jq 'select(.size_in_bytes == 177342 and .workflow_run.head_sha == "4ca3415d07daf16b980c9475767fc5942e69fdd9") | .id' \
+            | grep -Fx '18322366371'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18321647074" \
             --jq 'select(.size_in_bytes == 28416 and .workflow_run.head_sha == "8e0401e7521ab7f252ee4f9759c60dbdea20d50e") | .id' \
             | grep -Fx '18321647074'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18316168022" \
-            --jq 'select(.size_in_bytes == 15884317 and .workflow_run.head_sha == "89c82ff24aba989c79cc000a5c0b7e01ffe2d163") | .id' \
-            | grep -Fx '18316168022'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18322662687" \
+            --jq 'select(.size_in_bytes == 16011417 and .workflow_run.head_sha == "cf26bad19b0137010bf2ff1066af948dcc03ce1e") | .id' \
+            | grep -Fx '18322662687'
           mapfile -t c2_traces < <(find "$RUNNER_TEMP/guestva-pinned-c2" -type f -name c-vs-d-trace.json -print)
           [[ "${#c2_traces[@]}" -eq 1 ]]
           test -s "${c2_traces[0]}"
@@ -183,13 +183,37 @@ jobs:
             "Separate fork-COW probe: \(.z2LiveWine.forkCowProbe.calls) logical calls; reported independently from PE timings",
             "C1 marked frontend: structural-only, liveLinuxIntegration=\(.c1MarkedFrontend.liveLinuxIntegration), artifact \(.c1MarkedFrontend.artifactId)",
             "Prior incomparable C/D timing runs quarantined: \(.c2TraceImport.priorIncomparableRunsQuarantined | join(", "))",
-            "C2 clean halt logs: \(.c2TraceImport.cleanHaltEvidence.count)/4",
+            "C2 clean halt logs: \(.c2TraceImport.cleanHaltEvidence.count)/8 (UP32/UP64, C/D, fresh/resident)",
             "Timing ratio is C elapsed divided by D elapsed (a value above 1 means D completed faster for that operation).",
             "",
-            "| Profile | Timed operation | Actual C/D dispatches | C total ns | D total ns | C ns/call | D ns/call | C/D ratio | Byte parity | Operation imports C to D | Binding imports C to D | D read/write hits | Code-flag violations C/D |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
+            "| Profile | Timed operation | Actual C/D dispatches | C total ns | D total ns | C ns/call | D ns/call | C/D ratio | Byte parity | Operation imports C to D | Binding callbacks C to D | Base queries C to D | Prebinds C to D | D read/write hits | Code-flag violations C/D |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
             (.c2TraceImport.profiles[] as $p | $p.timingComparison.opPairs[] as $t |
-              "| \($p.profile) | \($t.op) | \($t.checkedTimedDispatches)/64 vs \($t.inlineTimedDispatches)/64 | \($t.checkedElapsedNs) | \($t.inlineElapsedNs) | \($t.checkedNsPerCall) | \($t.inlineNsPerCall) | \($t.checkedOverInlineRatio)x | \($t.outputParity) | \($p.counters.checked.operationGuestAccessImports) to \($p.counters.inline.operationGuestAccessImports) | \($p.counters.checked.bindingImports) to \($p.counters.inline.bindingImports) | \($p.counters.inline.readHits)/\($p.counters.inline.writeHits) | \($p.counters.checked.codeFlagDirectWriteViolations)/\($p.counters.inline.codeFlagDirectWriteViolations) |"),
+              "| \($p.profile) | \($t.op) | \($t.checkedTimedDispatches)/64 vs \($t.inlineTimedDispatches)/64 | \($t.checkedElapsedNs) | \($t.inlineElapsedNs) | \($t.checkedNsPerCall) | \($t.inlineNsPerCall) | \($t.checkedOverInlineRatio)x | \($t.outputParity) | \($p.counters.checked.operationGuestAccessImports) to \($p.counters.inline.operationGuestAccessImports) | \($p.counters.checked.tlbBindingCallbacks) to \($p.counters.inline.tlbBindingCallbacks) | \($p.counters.checked.tlbBaseQueries) to \($p.counters.inline.tlbBaseQueries) | \($p.counters.checked.tlbPrebinds) to \($p.counters.inline.tlbPrebinds) | \($p.counters.inline.readHits)/\($p.counters.inline.writeHits) | \($p.counters.checked.codeFlagDirectWriteViolations)/\($p.counters.inline.codeFlagDirectWriteViolations) |"),
+            "",
+            "Binding callbacks and base queries by profile, instance mode, and arm (operation/post-operation remain separate):",
+            "",
+            "| Profile | Instance | Arm | Operation callbacks | Post-operation callbacks | Operation base queries | Post-operation base queries | Prebinds |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+            (.c2TraceImport.residentInstanceAttribution.profiles[] as $p | ["fresh", "resident"][] as $instance | ["c", "d"][] as $arm | $p.instanceCounters[$instance][$arm] as $c |
+              "| \($p.profile) | \($instance) | \($arm) | \($c.operationTlbBindingCallbacks) | \($c.postOperationTlbBindingCallbacks) | \($c.operationTlbBaseQueries) | \($c.postOperationTlbBaseQueries) | \($c.tlbPrebinds) |"),
+            "",
+            "Fresh versus resident-instance timings (both arms retain the verified 64/64 timed dispatch proof):",
+            "",
+            "| Profile | Arm | Operation | Fresh ns | Resident ns | Fresh/resident ratio |",
+            "| --- | --- | --- | ---: | ---: | ---: |",
+            (.c2TraceImport.residentInstanceAttribution.profiles[] as $p | ["c", "d"][] as $arm |
+              $p.arms[$arm].freshElapsedNs[] as $fresh |
+              ($p.arms[$arm].residentElapsedNs[] | select(.op == $fresh.op)) as $resident |
+              "| \($p.profile) | \($arm) | \($fresh.op) | \($fresh.elapsedNs) | \($resident.elapsedNs) | \(($fresh.elapsedNs / $resident.elapsedNs))x |"),
+            "",
+            "Resident-instance creates/reuses/evictions/reentrancy rejects:",
+            "",
+            "| Profile | Arm | Fresh creates/reuses/evictions/rejects | Resident creates/reuses/evictions/rejects |",
+            "| --- | --- | --- | --- |",
+            (.c2TraceImport.residentInstanceAttribution.profiles[] as $p | ["c", "d"][] as $arm |
+              $p.instanceCounters.fresh[$arm] as $fresh | $p.instanceCounters.resident[$arm] as $resident |
+              "| \($p.profile) | \($arm) | \($fresh.residentInstanceCreates)/\($fresh.residentInstanceReuses)/\($fresh.residentInstanceEvictions)/\($fresh.reentrancyRejects) | \($resident.residentInstanceCreates)/\($resident.residentInstanceReuses)/\($resident.residentInstanceEvictions)/\($resident.reentrancyRejects) |"),
             "",
             "C/D committed output bytes by profile: \([.c2TraceImport.profiles[] | "\(.profile)=\(.counters.checked.outputBytes)/\(.counters.inline.outputBytes)"] | join(", "))",
             "Z2 PE smoke C/D0/Z3E/Z3E_WP imports: \(.z2LiveWine.peArms.c.guestAccessImports) to \(.z2LiveWine.peArms.d0.guestAccessImports) to \(.z2LiveWine.peArms.z3e.guestAccessImports) to \(.z2LiveWine.peArms.z3e_wp.guestAccessImports)",
