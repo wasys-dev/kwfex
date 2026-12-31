@@ -1,6 +1,6 @@
 # Z2 `#112` D-Mode + 9-Arm Live ABI 10 Linux Consumer Plan
 
-Status: **Consumer adapter & contract self-check wired onto `#112` (`abi10_inline_d_bridge.mjs`, `run_abi10_matrix_9arm.mjs`, `test_inline_d_bridge_contract.mjs`) — awaiting passing pinned `C2 #118` kernel artifact for live Wine Mode D acceptance (`liveWineModeDAccepted: false`)**. All existing Mode B live jobs (`18301139242`, `18302406876`) stay intact and unchanged.
+Status: **LIVE Wine 11.0 `A/C/D0/Z3E/Z3E_WP` + real Linux `fork()` COW job (`live-wine-inline-d`) promoted onto `#112`**, consuming pinned GREEN **`C2 #118 @ 89c82ff2` (`18316168022`)** + **`H3 #111 @ 436fa37c` (`18312398100`)** + **`Z3 #115 @ 262feedb` (`18312378713`)**. All existing Mode B live jobs (`18301139242`, `18302406876`) stay intact and unchanged.
 
 ## 1. Verified Pinned Upstream Artifacts
 | Component | Source / PR | Artifact ID | Key Verified Contract |

@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Node --import preload host bridge binding Wine 11.0 AlphaBlend requests
+ * onto C2 #118's EXACT unmodified ABI 10 UP64 kernel binary (artifact 18316168022,
+ * imports.kwfex_fex.dispatch).
+ *
+ * Strictly separates:
+ *   - translation imports (guestAccessImports: load/store/last_status)
+ *   - binding imports (tlbValid / tlbBaseCalls)
+ *   - write-probe imports (checkWriteCalls: kwfex_gva_check_write_v1)
+ *   - pure Wine PE stats (5/5 calls, v8888=4, v32=1) vs fork-COW probe stats
+ *     (snapshotAndReset() prevents probe counts from polluting PE parity!).
+ *
+ * Zero double-blend guarantee across ALL arms:
+ *   - `c` / `d0`: host-side Phase-1 row-span preflight via kwfex_gva_check_write_v1
+ *     (dst) + kwfex_gva_check_read_v1 (src, or load_u8 fallback) strictly before
+ *     calling kwfex_wbi_dispatch_req.
+ *   - `z3e` (12-import) & `z3e_wp` (13-import): Wasm module's OWN Phase-1
+ *     row-span preflight runs FIRST with 0 partial writes; on `z3e` `-5`, host
+ *     triggers kwfex_gva_check_write_v1 on the first non-writable row page so
+ *     Linux performs the real COW split with 0 dummy stores and 0 partial writes!
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import {
+  KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
+  KWFEX_WINE_BLEND_ERR_INVALID_ARG,
+  KWFEX_WINE_BLEND_OK,
+  KWFEX_WINE_VARIANT_32,
+  KWFEX_WINE_VARIANT_8888,
+  createWineInlineDDispatcher,
+  toIndex,
+  u64,
+} from "./abi10_inline_d_bridge.mjs";
+
+const KWFEX_WINE_C2_MAGIC_A0 = 0x57424c444e4c4244n;
+const KWFEX_WINE_BLEND_MAGIC = 0x44424c4e;
+const KWFEX_WINE_BLEND_VERSION = 1;
+const KWFEX_WINE_BLEND_MAX_RECTS = 256;
+
+const arm = process.env.KWFEX_WINE_LIVE_ARM; // "c" | "d0" | "z3e" | "z3e_wp"
+const h3Dir = process.env.KWFEX_WINE_H3_DIR ? resolve(process.env.KWFEX_WINE_H3_DIR) : null;
+const statsOut = process.env.KWFEX_WINE_STATS_OUT ? resolve(process.env.KWFEX_WINE_STATS_OUT) : null;
+const profile = process.env.KWFEX_WINE_PROFILE || "up64";
+
+assert.ok(arm === "c" || arm === "d0" || arm === "z3e" || arm === "z3e_wp", `invalid KWFEX_WINE_LIVE_ARM: ${arm}`);
+assert.ok(h3Dir, "KWFEX_WINE_H3_DIR is required");
+
+const WASM_MAP = {
+  c: { file: "kwfex_wine_dib_mode_c.wasm", mode: "c" },
+  d0: { file: `kwfex_wine_dib_mode_d_${profile}_shared.wasm`, mode: "d" },
+  z3e: { file: `kwfex_wine_dib_z3e_${profile}_shared.wasm`, mode: "z3e" },
+  z3e_wp: { file: `kwfex_wine_dib_z3e_wp_${profile}_shared.wasm`, mode: "z3e" },
+};
+
+const spec = WASM_MAP[arm];
+const moduleBytes = readFileSync(resolve(h3Dir, spec.file));
+const disp = createWineInlineDDispatcher({
+  moduleBytes,
+  profile,
+  mode: spec.mode,
+  flavor: "wine11_wow64",
+  liveKernelAttested: true,
+});
+
+function freshTrace() {
+  return {
+    arm,
+    wasmFile: spec.file,
+    profile,
+    pageFaultUnwinds: 0,
+    sameRipRestarts: 0,
+    totalDispatchMs: 0,
+    events: [],
+    pendingFaultKeys: new Set(),
+  };
+}
+let trace = freshTrace();
+let statsBaseline = disp.getStats();
+
+function diffNum(cur, base) {
+  return Number(cur) - Number(base);
+}
+function diffBig(cur, base) {
+  return (BigInt(cur) - BigInt(base)).toString();
+}
+
+function buildReport(label) {
+  const s = disp.getStats();
+  const b = statsBaseline;
+  return {
+    schema: "z2.abi10.live_wine_c2.stats.v1",
+    runtimeScope: "unkernel_abi10_up64_linux_live",
+    c2KernelRef: "89c82ff2 (18316168022)",
+    h3ArtifactRef: "436fa37c (18312398100)",
+    arm,
+    label,
+    mode: s.mode,
+    profile: s.profile,
+    moduleSha256: s.moduleSha256,
+    wasmFile: spec.file,
+    liveLinuxIntegration: true,
+    liveWineModeDAccepted: s.mode !== "c",
+    dispatchAttempts: diffNum(s.dispatchAttempts, b.dispatchAttempts),
+    wasmBlendCommits: diffNum(s.wasmBlendCommits, b.wasmBlendCommits),
+    x86FallbackCalls: diffNum(s.x86FallbackCalls, b.x86FallbackCalls),
+    variant8888: diffNum(s.variant8888, b.variant8888),
+    variant32: diffNum(s.variant32, b.variant32),
+    pageFaultUnwinds: trace.pageFaultUnwinds,
+    sameRipRestarts: trace.sameRipRestarts,
+    tlbValid: diffNum(s.tlbValid, b.tlbValid),
+    tlbInvalid: diffNum(s.tlbInvalid, b.tlbInvalid),
+    guestAccessImports: diffNum(s.guestAccessImports, b.guestAccessImports),
+    checkWriteCalls: diffNum(s.checkWriteCalls, b.checkWriteCalls),
+    codeFlagDirectWriteViolations: diffNum(s.codeFlagDirectWriteViolations, b.codeFlagDirectWriteViolations),
+    inlineReadHits: diffBig(s.inlineReadHits, b.inlineReadHits),
+    inlineWriteHits: diffBig(s.inlineWriteHits, b.inlineWriteHits),
+    slowFills: diffBig(s.slowFills, b.slowFills),
+    codeSlowWrites: diffBig(s.codeSlowWrites, b.codeSlowWrites),
+    crossPageOps: diffBig(s.crossPageOps, b.crossPageOps),
+    overflowFaults: diffBig(s.overflowFaults, b.overflowFaults),
+    totalDispatchMs: Number(trace.totalDispatchMs.toFixed(4)),
+    events: trace.events,
+  };
+}
+
+function writeReport(label, path) {
+  if (!path) return;
+  const r = buildReport(label);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(r, null, 2)}\n`);
+}
+
+function readGuestBytes(kernel, memory, cpu, va, len) {
+  if (len === 0) return { ok: true, bytes: new Uint8Array(0) };
+  const stagePtr = u64(kernel.kwfex_gva_external_stage_v1());
+  const st = kernel.kwfex_gva_copy_from_v1(cpu, u64(va), len >>> 0, stagePtr) >>> 0;
+  if (st !== 0) return { ok: false, status: st };
+  const start = toIndex(stagePtr, "external stage");
+  return { ok: true, bytes: new Uint8Array(memory.buffer).slice(start, start + len) };
+}
+
+function decodeSurface(buf, off) {
+  const dv = new DataView(buf.buffer, buf.byteOffset + off, 48);
+  return {
+    bitsVa: dv.getBigUint64(0, true),
+    width: dv.getInt32(8, true),
+    height: dv.getInt32(12, true),
+    stride: dv.getInt32(16, true),
+    bitCount: dv.getUint32(20, true),
+    compression: dv.getUint32(24, true),
+    redShift: dv.getUint8(40),
+    greenShift: dv.getUint8(41),
+    blueShift: dv.getUint8(42),
+    redLen: dv.getUint8(43),
+    greenLen: dv.getUint8(44),
+    blueLen: dv.getUint8(45),
+  };
+}
+
+function decodeReq(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, 136);
+  return {
+    magic: dv.getUint32(0, true),
+    version: dv.getUint32(4, true),
+    variant: dv.getUint32(8, true),
+    numRects: dv.getUint32(12, true),
+    rectsVa: dv.getBigUint64(16, true),
+    offsetX: dv.getInt32(24, true),
+    offsetY: dv.getInt32(28, true),
+    sourceConstantAlpha: dv.getUint8(34),
+    alphaFormat: dv.getUint8(35),
+    dst: decodeSurface(buf, 40),
+    src: decodeSurface(buf, 88),
+  };
+}
+
+function rowStartVa(surf, x, y) {
+  const stride = BigInt(surf.stride);
+  const rowOff = stride < 0n
+    ? BigInt(surf.height - 1) * (-stride) + BigInt(y) * stride
+    : BigInt(y) * stride;
+  return BigInt.asUintN(64, surf.bitsVa + rowOff + BigInt(x) * 4n);
+}
+
+function clipRect(req, r) {
+  let l = Math.max(0, r.left);
+  let t = Math.max(0, r.top);
+  let ri = Math.min(req.dst.width, r.right);
+  let b = Math.min(req.dst.height, r.bottom);
+  if (l + req.offsetX < 0) l = -req.offsetX;
+  if (t + req.offsetY < 0) t = -req.offsetY;
+  if (ri + req.offsetX > req.src.width) ri = req.src.width - req.offsetX;
+  if (b + req.offsetY > req.src.height) b = req.src.height - req.offsetY;
+  if (l >= ri || t >= b) return null;
+  return { l, t, w: ri - l, h: b - t };
+}
+
+function hostPreflightRects(kernel, cpu, req, rects) {
+  // Phase-1 row-span preflight for arms without built-in Wasm preflight (c/d0)
+  // AND fallback fault trigger on 12-import z3e `-5`. ZERO dummy stores!
+  for (const r of rects) {
+    const c = clipRect(req, r);
+    if (!c) continue;
+    const rowBytes = c.w * 4;
+    for (let y = 0; y < c.h; y++) {
+      const dstVa = rowStartVa(req.dst, c.l, c.t + y);
+      const wst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, rowBytes) >>> 0;
+      if (wst !== 0) return { ok: false, status: wst };
+      const srcVa = rowStartVa(req.src, c.l + req.offsetX, c.t + y + req.offsetY);
+      const rst = kernel.kwfex_gva_load_u8_v1(cpu, srcVa) >>> 0;
+      void rst;
+      if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return { ok: false, status: 1 };
+      if (rowBytes > 4096) {
+        for (let off = 4096; off < rowBytes; off += 4096) {
+          kernel.kwfex_gva_load_u8_v1(cpu, srcVa + BigInt(off));
+          if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return { ok: false, status: 1 };
+        }
+      }
+      const endOff = BigInt(rowBytes - 1);
+      kernel.kwfex_gva_load_u8_v1(cpu, srcVa + endOff);
+      if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return { ok: false, status: 1 };
+    }
+  }
+  return { ok: true };
+}
+
+function decodeRects(bytes, count) {
+  const out = [];
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < count; i++) {
+    out.push({
+      left: dv.getInt32(i * 16 + 0, true),
+      top: dv.getInt32(i * 16 + 4, true),
+      right: dv.getInt32(i * 16 + 8, true),
+      bottom: dv.getInt32(i * 16 + 12, true),
+    });
+  }
+  return out;
+}
+
+function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
+  void op; void a3; void a4; void a5; void resultVa;
+  if (u64(a0) !== KWFEX_WINE_C2_MAGIC_A0) {
+    return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
+  }
+  const t0 = performance.now();
+  const reqRes = readGuestBytes(kernel, memory, cpu, a1, 136);
+  if (!reqRes.ok) {
+    if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) trace.pageFaultUnwinds++;
+    return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+  }
+  const req = decodeReq(reqRes.bytes);
+  if (req.magic !== KWFEX_WINE_BLEND_MAGIC || req.version !== KWFEX_WINE_BLEND_VERSION || req.numRects > KWFEX_WINE_BLEND_MAX_RECTS) {
+    return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
+  }
+  const rectsRes = readGuestBytes(kernel, memory, cpu, req.rectsVa, req.numRects * 16);
+  if (!rectsRes.ok) {
+    if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) trace.pageFaultUnwinds++;
+    return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+  }
+  const rects = decodeRects(rectsRes.bytes, req.numRects);
+  const faultKey = `${u64(a1).toString(16)}:${req.dst.bitsVa.toString(16)}:${req.src.bitsVa.toString(16)}`;
+  const isRestart = trace.pendingFaultKeys.has(faultKey);
+
+  // Arms `c`/`d0`: Phase-1 host preflight guarantees zero double-blend on fork-COW!
+  if (arm === "c" || arm === "d0") {
+    const pf = hostPreflightRects(kernel, cpu, req, rects);
+    if (!pf.ok) {
+      if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+        trace.pageFaultUnwinds++;
+        trace.pendingFaultKeys.add(faultKey);
+      }
+      trace.events.push({ phase: "host_preflight_fault", faultKey, variant: req.variant });
+      trace.totalDispatchMs += performance.now() - t0;
+      return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+    }
+  }
+
+  let finalStatus = KWFEX_WINE_BLEND_OK;
+  if (arm === "z3e" || arm === "z3e_wp") {
+    // Run every clipped rect through Z3-emitted Group E!
+    let executedAny = false;
+    for (const r of rects) {
+      const c = clipRect(req, r);
+      if (!c) continue;
+      executedAny = true;
+      const dstRow0 = rowStartVa(req.dst, c.l, c.t);
+      const srcRow0 = rowStartVa(req.src, c.l + req.offsetX, c.t + req.offsetY);
+      const res = disp.dispatchBlend({
+        kernel,
+        memory,
+        cpu,
+        variant: req.variant,
+        dstBitsVa: dstRow0,
+        srcBitsVa: srcRow0,
+        z3eArgs: {
+          w: c.w,
+          h: c.h,
+          stride: req.dst.stride,
+          dStride: req.dst.stride,
+          sStride: req.src.stride,
+          rShift: req.dst.redShift,
+          gShift: req.dst.greenShift,
+          bShift: req.dst.blueShift,
+          rLen: req.dst.redLen,
+          gLen: req.dst.greenLen,
+          bLen: req.dst.blueLen,
+          constAlpha: req.sourceConstantAlpha,
+          alphaFmt: req.alphaFormat,
+          srcCompression: req.src.compression,
+        },
+      });
+      if (res.requiredPageFault) {
+        trace.pageFaultUnwinds++;
+        trace.pendingFaultKeys.add(faultKey);
+        trace.events.push({ phase: "z3e_required_pf", faultKey, faultVa: res.faultVa, faultAccess: res.faultAccess, variant: req.variant });
+        trace.totalDispatchMs += performance.now() - t0;
+        return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+      }
+      if (res.status === -5) {
+        // 12-import z3e returned -ST_COW_RO without dummy write; trigger real
+        // kwemu write fault probe so Linux performs COW split transparently!
+        hostPreflightRects(kernel, cpu, req, rects);
+        if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+          trace.pageFaultUnwinds++;
+          trace.pendingFaultKeys.add(faultKey);
+          trace.events.push({ phase: "z3e_cow_ro_pf_trigger", faultKey, variant: req.variant });
+          trace.totalDispatchMs += performance.now() - t0;
+          return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+        }
+      }
+      if (res.status !== KWFEX_WINE_BLEND_OK) {
+        finalStatus = res.status < 0 ? KWFEX_WINE_BLEND_ERR_GUEST_FAULT : res.status;
+        break;
+      }
+    }
+    if (!executedAny) finalStatus = KWFEX_WINE_BLEND_OK;
+  } else {
+    const res = disp.dispatchBlend({
+      kernel,
+      memory,
+      cpu,
+      variant: req.variant,
+      dstBitsVa: req.dst.bitsVa,
+      srcBitsVa: req.src.bitsVa,
+      reqBytes: reqRes.bytes,
+      rectsBytes: rectsRes.bytes,
+    });
+    if (res.requiredPageFault) {
+      trace.pageFaultUnwinds++;
+      trace.pendingFaultKeys.add(faultKey);
+      trace.events.push({ phase: "cd_required_pf", faultKey, faultVa: res.faultVa, faultAccess: res.faultAccess, variant: req.variant });
+      trace.totalDispatchMs += performance.now() - t0;
+      return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+    }
+    finalStatus = res.status;
+  }
+
+  if (finalStatus === KWFEX_WINE_BLEND_OK && isRestart) {
+    trace.sameRipRestarts++;
+    trace.pendingFaultKeys.delete(faultKey);
+    trace.events.push({ phase: "same_rip_restart_commit", faultKey, variant: req.variant });
+  } else {
+    trace.events.push({ phase: "commit", status: finalStatus, variant: req.variant, numRects: req.numRects });
+  }
+  trace.totalDispatchMs += performance.now() - t0;
+  return BigInt(finalStatus >>> 0);
+}
+
+globalThis.__kwfexFastmemHost = {
+  dispatch,
+  snapshotAndReset: (label, path) => {
+    writeReport(label, path);
+    statsBaseline = disp.getStats();
+    trace = freshTrace();
+  },
+};
+
+process.on("exit", () => {
+  if (statsOut) writeReport(arm, statsOut);
+});

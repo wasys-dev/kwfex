@@ -111,6 +111,13 @@ function makeMockC2Kernel(memory, profile) {
       kwfex_gva_required_page_fault_v1: () => reqPf,
       kwfex_gva_last_fault_addr_v1: () => 0n,
       kwfex_gva_last_fault_access_v1: () => 0,
+      kwfex_gva_check_write_v1: (_c, va, len) => {
+        const end = u64(va) + BigInt(Math.max(1, len >>> 0)) - 1n;
+        const o0 = resolveAddr(va, true);
+        const o1 = resolveAddr(end, true);
+        if (o0 < 0 || o1 < 0) { lastStatus = 1; reqPf = 1; return 1; }
+        return 0;
+      },
       kwfex_gva_load_u8_v1: (_c, va) => {
         const o = resolveAddr(va, false);
         if (o < 0) { lastStatus = 1; reqPf = 1; return 0; }
@@ -247,10 +254,12 @@ assert.equal(cAtt.mode, "C");
 checks += 1;
 
 const dTargets = [
-  { file: "kwfex_wine_dib_mode_d_up64_shared.wasm", profile: "up64", mode: "d" },
-  { file: "kwfex_wine_dib_mode_d_up32_shared.wasm", profile: "up32", mode: "d" },
-  { file: "kwfex_wine_dib_z3e_up64_shared.wasm", profile: "up64", mode: "z3e" },
-  { file: "kwfex_wine_dib_z3e_up32_shared.wasm", profile: "up32", mode: "z3e" },
+  { file: "kwfex_wine_dib_mode_d_up64_shared.wasm", profile: "up64", mode: "d", expectWp: false },
+  { file: "kwfex_wine_dib_mode_d_up32_shared.wasm", profile: "up32", mode: "d", expectWp: false },
+  { file: "kwfex_wine_dib_z3e_up64_shared.wasm", profile: "up64", mode: "z3e", expectWp: false },
+  { file: "kwfex_wine_dib_z3e_up32_shared.wasm", profile: "up32", mode: "z3e", expectWp: false },
+  { file: "kwfex_wine_dib_z3e_wp_up64_shared.wasm", profile: "up64", mode: "z3e", expectWp: true },
+  { file: "kwfex_wine_dib_z3e_wp_up32_shared.wasm", profile: "up32", mode: "z3e", expectWp: true },
 ];
 
 for (const t of dTargets) {
@@ -266,7 +275,8 @@ for (const t of dTargets) {
   assert.equal(att.privateMemIdx, 1);
   assert.equal(att.activeDataOnBacking, 0);
   assert.equal(att.backingImportName, BACKING_IMPORT_FULL);
-  checks += 5;
+  assert.equal(att.hasCheckWriteImport, t.expectWp, `${t.file} check_write import expectation mismatch`);
+  checks += 6;
 
   // Negative check: wrong profile width MUST fail closed!
   assert.throws(
@@ -343,8 +353,10 @@ for (const t of dTargets) {
   assert.equal(disp.getStats().inlineReadHits === "0" && t.mode === "d" ? false : true, true);
   checks += 4;
 
-  // Verify Z3E cleanly fails closed on v32 until H3 adds kwfex_z3e_blend_32
-  if (t.mode === "z3e" && !att.hasZ3EBlend32) {
+  // Verify Z3E v32 (14-arg blend_32) parity directly against Mode C (zero fallback on 18312398100!)
+  if (t.mode === "z3e") {
+    assert.equal(att.hasZ3EBlend32, true, `${t.file} must export kwfex_z3e_blend_32 (18312398100)`);
+    for (let i = 0; i < 8; i++) dv.setUint32(mock.dstOff + i * 4, 0xff204060, true);
     const r32 = disp.dispatchBlend({
       kernel: mock.kernel,
       memory: mem,
@@ -352,11 +364,27 @@ for (const t of dTargets) {
       variant: KWFEX_WINE_VARIANT_32,
       dstBitsVa: mock.dstVa,
       srcBitsVa: mock.srcVa,
-      z3eArgs: { w: 4, h: 2, stride: 16, constAlpha: 255, alphaFmt: 0, srcCompression: 0 },
+      z3eArgs: { w: 4, h: 2, stride: 16, dStride: 16, sStride: 16, rShift: 16, gShift: 8, bShift: 0, rLen: 8, gLen: 8, bLen: 8, constAlpha: 255, alphaFmt: 0 },
     });
-    assert.equal(r32.status, KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
-    assert.equal(r32.reason, "z3e_missing_blend_32");
-    checks += 2;
+    assert.equal(r32.status, KWFEX_WINE_BLEND_OK, `${t.file} blend_32 status=${r32.status}`);
+    const z32Out = Array.from({ length: 8 }, (_, i) => dv.getUint32(mock.dstOff + i * 4, true));
+    const { reqBytes: req32, rectsBytes: rects32 } = buildReq136({
+      variant: KWFEX_WINE_VARIANT_32,
+      dstVa: mock.dstVa,
+      srcVa: mock.srcVa,
+      w: 4,
+      h: 2,
+      stride: 16,
+      constAlpha: 255,
+      alphaFmt: 0,
+      compression: 0,
+    });
+    for (let i = 0; i < 8; i++) dv.setUint32(mock.dstOff + i * 4, 0xff204060, true);
+    const c32 = dispC.dispatchBlend({ kernel: mock.kernel, memory: mem, cpu: 1n, variant: KWFEX_WINE_VARIANT_32, dstBitsVa: mock.dstVa, srcBitsVa: mock.srcVa, reqBytes: req32, rectsBytes: rects32 });
+    assert.equal(c32.status, KWFEX_WINE_BLEND_OK);
+    const c32Out = Array.from({ length: 8 }, (_, i) => dv.getUint32(mock.dstOff + i * 4, true));
+    assert.deepEqual(z32Out, c32Out, `${t.file} blend_32 diverged from Mode C`);
+    checks += 4;
   }
 }
 

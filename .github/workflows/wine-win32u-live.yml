@@ -34,12 +34,12 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ e75803f3 Wine 11.0 inline C/D/Z3E Wasm artifact (18305983613)
+      - name: Download pinned H3 #111 @ 436fa37c Wine 11.0 inline C/D/Z3E/Z3E_WP Wasm artifact (18312398100)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52908545686'
-          name: wine-win32u-inline-cd-0873fffb2d2b41fe474bd59f3b3106aef41aa976
+          run-id: '52923964215'
+          name: wine-win32u-inline-cd-f23c36243092664628ae67f33a0acba2ecfc2165
           path: inputs/h3-inline-cd
 
       - name: Verify V1 wire contract layout, C2 #118 inline D/Z3E bridge contract & build PE, providers, and GVA fault probe
@@ -56,6 +56,8 @@ jobs:
           node --check test/wine-win32u-live/abi10_inline_d_bridge.mjs
           node --check test/wine-win32u-live/run_abi10_matrix_9arm.mjs
           node --check test/wine-win32u-live/test_inline_d_bridge_contract.mjs
+          node --check test/wine-win32u-live/abi10_c2_wine_preload.mjs
+          node --check test/wine-win32u-live/run_live_wine_c2.mjs
           node test/wine-win32u-live/test_inline_d_bridge_contract.mjs inputs/h3-inline-cd
           bash -n thunk/wine/win32u-thunk/wasm-ld-wine-export-wrapper.sh
           python3 -m py_compile thunk/wine/win32u-thunk/abi10_overlay.py
@@ -83,6 +85,15 @@ jobs:
             -I thunk/wine/win32u-thunk \
             -o out/pe/gva_fault_probe \
             test/wine-win32u-live/gva_fault_probe.c
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/libkwfex_wine_blend_c2_provider.so \
+            thunk/wine/win32u-thunk/wine_c2_abi10_provider.c
+          gcc -std=c11 -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/wine_cow_fork_probe \
+            test/wine-win32u-live/wine_cow_fork_probe.c \
+            thunk/wine/win32u-thunk/wine_c2_abi10_provider.c
           file out/pe/*
           sha256sum out/pe/* | tee out/pe/SHA256SUMS
 
@@ -853,5 +864,184 @@ jobs:
         with:
           name: wine-win32u-ge-proton11-20-${{ github.sha }}
           path: out/evidence-ge-proton
+          retention-days: 14
+          if-no-files-found: warn
+
+  live-wine-inline-d:
+    needs: [contract-and-pe, wine11-live-trace]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-overlay-${{ github.sha }}
+          path: inputs/win32u-overlay
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52923964215'
+          name: wine-win32u-inline-cd-f23c36243092664628ae67f33a0acba2ecfc2165
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Boot live ABI 10 UP64 Linux Wine 11.0 arms (A/C/D0/Z3E/Z3E_WP) + real fork-COW probe on unmodified C2 #118 kernel (18316168022)
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          UNKERNEL="$RUNNER_TEMP/unkernel-c2-live-d"
+          cp -a vendor/unkernel "$UNKERNEL"
+          # Exact 1-line kwfex_fex import hook matching C2 #118 overlay.py (ZERO kernel rebuild!)
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          test -f "$C2_KERNEL64"
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/live-d-vm-work"
+          mkdir -p "$wdir" out/evidence-live-d
+          sha256sum "$C2_KERNEL64" inputs/stock/kernel64.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_mode_c.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_mode_d_up64_shared.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_z3e_up64_shared.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_z3e_wp_up64_shared.wasm \
+            | tee out/evidence-live-d/inputs.sha256
+
+          echo "=== ARM A: STOCK (#86 kernel64 + unmodified #91 wow64 win32u.so) ==="
+          node --experimental-strip-types test/wine-win32u-live/run_live_wine_c2.mjs \
+            --arm a_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-live-d" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe"
+
+          for arm in c d0 z3e z3e_wp; do
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18312398100) + real fork-COW probe ==="
+            NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
+            KWFEX_WINE_LIVE_ARM="$arm" \
+            KWFEX_WINE_PROFILE="up64" \
+            KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+            node --experimental-strip-types test/wine-win32u-live/run_live_wine_c2.mjs \
+              --arm "$arm" \
+              --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$bdir" \
+              --upstream "$UNKERNEL" \
+              --work "$wdir" \
+              --out "$PWD/out/evidence-live-d" \
+              --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+              --overlay-win32u "$PWD/inputs/win32u-overlay/win32u.so" \
+              --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_c2_provider.so" \
+              --cow-probe "$PWD/inputs/pe/wine_cow_fork_probe"
+          done
+
+          echo "=== LIVE PARITY, EQUAL DISPATCH ATTEMPTS, FORK-COW & HALT 0 ==="
+          for arm in c d0 z3e z3e_wp; do
+            diff -u out/evidence-live-d/a_stock-stdout.txt "out/evidence-live-d/${arm}-stdout.txt"
+            hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" "out/evidence-live-d/${arm}-stderr.txt")
+            fb=$(grep -c "Z2_WINE_BLEND_STOCK_CALL\|Z2_WINE_BLEND_THUNK_ERROR" "out/evidence-live-d/${arm}-stderr.txt" || true)
+            test "$hits" -eq 5
+            test "$fb" -eq 0
+          done
+
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { assertComparableArmStats } from "./test/wine-win32u-live/abi10_inline_d_bridge.mjs";
+            const arms = ["c", "d0", "z3e", "z3e_wp"];
+            const pe = {};
+            const cow = {};
+            for (const a of ["a_stock", ...arms]) {
+              const ex = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-exit.json`, "utf8"));
+              if (ex.code !== 0 || ex.kind !== "halt" || ex.reason !== "halt") {
+                throw new Error(`bad exit tuple for ${a}: ${JSON.stringify(ex)}`);
+              }
+            }
+            for (const a of arms) {
+              pe[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-stats.json`, "utf8"));
+              cow[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-cow-stats.json`, "utf8"));
+              if (pe[a].dispatchAttempts !== 5 || pe[a].wasmBlendCommits !== 5 || pe[a].variant8888 !== 4 || pe[a].variant32 !== 1) {
+                throw new Error(`PE parity mismatch on ${a}: ${JSON.stringify(pe[a])}`);
+              }
+              assertComparableArmStats(pe.c, pe[a]);
+              if (cow[a].codeFlagDirectWriteViolations !== 0 || cow[a].x86FallbackCalls !== 0) {
+                throw new Error(`COW safety violation on ${a}: ${JSON.stringify(cow[a])}`);
+              }
+              if (cow[a].pageFaultUnwinds < 2 || cow[a].sameRipRestarts < 2) {
+                throw new Error(`Expected real Linux fork-COW restarts (>=2) on ${a}, got ${JSON.stringify(cow[a])}`);
+              }
+              console.log(`Z2_LIVE_ARM arm=${a} pe_attempts=${pe[a].dispatchAttempts} pe_commits=${pe[a].wasmBlendCommits} pe_ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} gva_imports=${pe[a].guestAccessImports} tlb_valid=${pe[a].tlbValid} check_write=${pe[a].checkWriteCalls} code_slow=${pe[a].codeSlowWrites} cow_pf=${cow[a].pageFaultUnwinds} cow_restarts=${cow[a].sameRipRestarts}`);
+            }
+            if (BigInt(pe.d0.inlineReadHits) <= 0n || BigInt(pe.d0.inlineWriteHits) <= 0n) {
+              throw new Error(`d0 recorded zero live inline hits: ${JSON.stringify(pe.d0)}`);
+            }
+            const summary = {
+              schema: "z2.abi10.live_wine_inline_d.summary.v1",
+              c2KernelArtifact: 18316168022,
+              h3Artifact: 18312398100,
+              z3Artifact: 18312378713,
+              liveLinuxIntegration: true,
+              liveWineModeDAccepted: true,
+              pe,
+              cow,
+            };
+            fs.writeFileSync("out/evidence-live-d/live-wine-inline-d-summary.json", JSON.stringify(summary, null, 2) + "\n");
+            console.log(`Z2_LIVE_WINE_INLINE_D_PARITY=PASS arms=5/5 pe_commits=5/5 v8888=4 v32=1 x86_fb=0 d0_rhits=${pe.d0.inlineReadHits} d0_whits=${pe.d0.inlineWriteHits} cow_d0_restarts=${cow.d0.sameRipRestarts} cow_z3e_restarts=${cow.z3e.sameRipRestarts} cow_z3e_wp_restarts=${cow.z3e_wp.sameRipRestarts} code_flag_violations=0 vm_halts=5/5`);
+          ' | tee out/evidence-live-d/summary-banner.txt
+
+      - name: Upload live ABI 10 UP64 Wine 11.0 inline D / Z3E / COW evidence (for C3 #117)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-live-inline-d-${{ github.sha }}
+          path: out/evidence-live-d
           retention-days: 14
           if-no-files-found: warn

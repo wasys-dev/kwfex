@@ -359,6 +359,7 @@ export function attestC2V11Module(wasmBytes, { profile, expectedMemory = null, r
     activeDataOnBacking: 0,
     importedFuncs: parsed.importedFuncs,
     hasStatsExport: parsed.exportedNames.has("kwfex_inline_stats"),
+    hasCheckWriteImport: funcSet.has("kwfex_guestva.check_write"),
     hasZ3EBlend8888: parsed.exportedNames.has("kwfex_z3e_blend_8888"),
     hasZ3EBlend32: parsed.exportedNames.has("kwfex_z3e_blend_32"),
     hasWbiDispatchReq: parsed.exportedNames.has("kwfex_wbi_dispatch_req"),
@@ -495,6 +496,7 @@ export function createWineInlineDDispatcher({
     bindingReasons: {},
     requiredPageFaults: 0,
     guestAccessImports: 0,
+    checkWriteCalls: 0,
     codeFlagDirectWriteViolations: 0,
     inlineReadHits: 0n,
     inlineWriteHits: 0n,
@@ -552,6 +554,15 @@ export function createWineInlineDDispatcher({
         else stats.tlbInvalid++;
         return ok ? 1 : 0;
       };
+      if (staticAttestation.hasCheckWriteImport) {
+        // Additive 13th import for _wp modules (layout_info(10) === 1):
+        // maps Z3's check_write(va: i64) -> i32 straight to C2 #118's
+        // kwfex_gva_check_write_v1(cpu, va, 1) with zero dummy stores!
+        guestva.check_write = (va) => {
+          stats.checkWriteCalls++;
+          return active.kernel.kwfex_gva_check_write_v1(active.cpu, u64(va), 1);
+        };
+      }
       importObject[BACKING_IMPORT_MODULE] = { [BACKING_IMPORT_NAME]: active.memory };
     }
     const inst = new WebAssembly.Instance(wasmModule, importObject);
@@ -563,6 +574,9 @@ export function createWineInlineDDispatcher({
       assert.equal(info(3), PAGE_SHIFT, "runtime page shift mismatch");
       assert.equal(info(4), Number(DTLB_ENTRIES), "runtime DTLB entry count mismatch");
       assert.equal(info(5), staticAttestation.backingShared ? 1 : 0, "runtime sharedness mismatch");
+      if (staticAttestation.hasCheckWriteImport) {
+        assert.equal(info(10), 1, "runtime write-probe capability bit (layout_info(10)) mismatch");
+      }
       assert.notEqual(inst.exports.memory, active.memory, "private memory must stay separate from kernel backing");
     }
     return inst;
@@ -580,24 +594,40 @@ export function createWineInlineDDispatcher({
 
     let status;
     if (mode === "z3e") {
-      if (variant === KWFEX_WINE_VARIANT_32 && typeof ex.kwfex_z3e_blend_32 !== "function") {
-        // H3 #111 @ e75803f3 exports kwfex_z3e_blend_8888 only; fail closed cleanly
-        // so caller falls back to checked Mode C until H3 adds kwfex_z3e_blend_32!
-        stats.z3eUnsupportedV32Fallbacks++;
-        return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, reason: "z3e_missing_blend_32", layout };
-      }
       assert.ok(z3eArgs, "z3e mode requires z3eArgs");
-      const fn = variant === KWFEX_WINE_VARIANT_32 ? ex.kwfex_z3e_blend_32 : ex.kwfex_z3e_blend_8888;
-      status = fn(
-        u64(dstBitsVa),
-        u64(srcBitsVa),
-        z3eArgs.w | 0,
-        z3eArgs.h | 0,
-        z3eArgs.stride | 0,
-        z3eArgs.constAlpha & 0xff,
-        z3eArgs.alphaFmt & 0xff,
-        z3eArgs.srcCompression >>> 0,
-      ) >>> 0;
+      if (variant === KWFEX_WINE_VARIANT_32) {
+        if (typeof ex.kwfex_z3e_blend_32 !== "function") {
+          stats.z3eUnsupportedV32Fallbacks++;
+          return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, reason: "z3e_missing_blend_32", layout };
+        }
+        status = ex.kwfex_z3e_blend_32(
+          u64(dstBitsVa),
+          u64(srcBitsVa),
+          z3eArgs.w | 0,
+          z3eArgs.h | 0,
+          (z3eArgs.dStride ?? z3eArgs.stride) | 0,
+          (z3eArgs.sStride ?? z3eArgs.stride) | 0,
+          (z3eArgs.rShift ?? 16) | 0,
+          (z3eArgs.gShift ?? 8) | 0,
+          (z3eArgs.bShift ?? 0) | 0,
+          (z3eArgs.rLen ?? 8) | 0,
+          (z3eArgs.gLen ?? 8) | 0,
+          (z3eArgs.bLen ?? 8) | 0,
+          z3eArgs.constAlpha & 0xff,
+          z3eArgs.alphaFmt & 0xff,
+        ) | 0;
+      } else {
+        status = ex.kwfex_z3e_blend_8888(
+          u64(dstBitsVa),
+          u64(srcBitsVa),
+          z3eArgs.w | 0,
+          z3eArgs.h | 0,
+          z3eArgs.stride | 0,
+          z3eArgs.constAlpha & 0xff,
+          z3eArgs.alphaFmt & 0xff,
+          z3eArgs.srcCompression >>> 0,
+        ) | 0;
+      }
     } else {
       assert.ok(reqBytes && reqBytes.byteLength === 136, "reqBytes must be exact 136-byte V1 request");
       const priv = new Uint8Array(ex.memory.buffer);
