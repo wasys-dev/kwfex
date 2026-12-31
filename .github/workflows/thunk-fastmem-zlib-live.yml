@@ -296,7 +296,7 @@ jobs:
               -c "$SRC/guest_transport.cpp" -o "$RUNNER_TEMP/guest_transport.o"
             gcc -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_ZLIB_ARM="$arm" -I"$SRC" \
               -c "$SRC/guest_workload.c" -o "$RUNNER_TEMP/guest_workload.o"
-            g++ -static -no-pie -O2 -g -fno-omit-frame-pointer -Wall -Wextra -Werror \
+            g++ -static -no-pie -O2 -Wall -Wextra -Werror \
               "$RUNNER_TEMP/guest_workload.o" "$RUNNER_TEMP/guest_transport.o" \
               "$RUNNER_TEMP/h3_guest.o" -lz -o "$RUNNER_TEMP/init-$arm"
             root="$RUNNER_TEMP/initrd-$arm-root"
@@ -327,8 +327,6 @@ jobs:
                 timeout 240 node "$UNKERNEL/js/cli.ts" --kernel "$kernel" --cpus 1 \
                   --initrd "$initrd" --distro none --timeout 210 \
                   --append 'console=hvc0 rdinit=/init' </dev/null >"$log.out" 2>"$log.err" || {
-                    echo "KWFEX_ZLIB_GUEST_FAULT_SYMBOLS width=$width arm=$arm"
-                    addr2line -f -C -e "$RUNNER_TEMP/init-$arm" 0x403a84 0x474c5a || true
                     tail -n 100 "$log.out" "$log.err"
                     exit 1
                   }

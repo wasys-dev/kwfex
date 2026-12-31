@@ -44,10 +44,17 @@ int live_transport(void *, uint32_t op_id, const uint8_t thunk_sha256[32],
   ZlibWireArgs wire{};
   std::memcpy(wire.thunk_sha256, thunk_sha256, sizeof(wire.thunk_sha256));
   wire.args = *args;
+  /* The live CPUID transport may overwrite caller-saved registers beyond the
+   * architectural CPUID outputs. Keep callback destinations in memory across
+   * the boundary, then reload them instead of trusting a register-held pointer. */
+  volatile uintptr_t saved_result_address =
+      reinterpret_cast<uintptr_t>(out_result);
+  volatile uintptr_t saved_zlib_rc_address =
+      reinterpret_cast<uintptr_t>(out_zlib_rc);
   CallEnvelope envelope{kCallMagic, kCallVersion, KWFEX_FT_OP_ZLIB_UNCOMPRESS,
                         static_cast<uint32_t>(sizeof(wire)),
                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&wire)),
-                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out_result))};
+                        static_cast<uint64_t>(saved_result_address)};
   uint64_t rax = kCpuidLeaf;
   uint64_t rbx = KWFEX_FT_OP_ZLIB_UNCOMPRESS;
   uint64_t rcx = kCpuidMagic;
@@ -57,34 +64,40 @@ int live_transport(void *, uint32_t op_id, const uint8_t thunk_sha256[32],
   asm volatile("cpuid"
                : "+a"(rax), "+b"(rbx), "+c"(rcx), "+d"(rdx),
                  "+S"(rsi), "+D"(rdi)
-               :
+               : "r8", "r9"
                : "memory");
   ++g_calls;
   const int status = static_cast<int>(static_cast<uint32_t>(rax));
+  auto *result_after_transport = reinterpret_cast<kwfex_ft_zlib_result_v1 *>(
+      saved_result_address);
+  auto *zlib_rc_after_transport = reinterpret_cast<int *>(saved_zlib_rc_address);
+  int32_t result_zlib_rc = -97;
   std::fprintf(stderr,
                "KWFEX_ZLIB_GUEST_CPUID_RETURN status=%d result_ptr=%p zlib_rc_ptr=%p\n",
-               status, static_cast<void *>(out_result), static_cast<void *>(out_zlib_rc));
+               status, static_cast<void *>(result_after_transport),
+               static_cast<void *>(zlib_rc_after_transport));
   if (status == static_cast<int>(KWFEX_FT_OK)) {
     uint32_t committed = 0u;
     uint32_t magic = 0u;
     uint32_t op_id = 0u;
     int32_t count_a = 0;
-    std::memcpy(&committed, reinterpret_cast<const uint8_t *>(out_result) + 0u, sizeof(committed));
-    std::memcpy(&magic, reinterpret_cast<const uint8_t *>(out_result) + 8u, sizeof(magic));
-    std::memcpy(&op_id, reinterpret_cast<const uint8_t *>(out_result) + 12u, sizeof(op_id));
-    std::memcpy(&count_a, reinterpret_cast<const uint8_t *>(out_result) + 16u, sizeof(count_a));
+    std::memcpy(&committed, reinterpret_cast<const uint8_t *>(result_after_transport) + 0u, sizeof(committed));
+    std::memcpy(&magic, reinterpret_cast<const uint8_t *>(result_after_transport) + 8u, sizeof(magic));
+    std::memcpy(&op_id, reinterpret_cast<const uint8_t *>(result_after_transport) + 12u, sizeof(op_id));
+    std::memcpy(&count_a, reinterpret_cast<const uint8_t *>(result_after_transport) + 16u, sizeof(count_a));
     std::fprintf(stderr,
                  "KWFEX_ZLIB_GUEST_RESULT committed=%u magic=%08x op=%u count_a=%d\n",
                  committed, magic, op_id, count_a);
+    result_zlib_rc = count_a;
   }
   if (status == static_cast<int>(KWFEX_FT_ERR_GUEST_FAULT))
     ++g_faults;
   if (status == static_cast<int>(KWFEX_FT_ERR_FALLBACK_UNSUPPORTED))
     ++g_fallbacks;
   if (status == static_cast<int>(KWFEX_FT_OK))
-    *out_zlib_rc = static_cast<int32_t>(out_result->count_a);
+    *zlib_rc_after_transport = result_zlib_rc;
   else
-    *out_zlib_rc = -97;
+    *zlib_rc_after_transport = -97;
   return status;
 }
 } // namespace
