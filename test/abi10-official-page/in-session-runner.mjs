@@ -187,7 +187,9 @@ async function runOne(runIndex) {
 			const fullCmd = env ? env + " " + String(cmd) : String(cmd);
 			const started = Date.now();
 			const response = await page.evaluate(async ({ command, timeoutMs }) => {
-				const result = await window.KW.vm.exec("sh", ["-lc", command], { timeout: timeoutMs });
+				// Match upstream page-check's bash guest shell: sourced kw-wine-env
+				// receives its flavour as a positional argument under bash.
+				const result = await window.KW.vm.exec("bash", ["-lc", command], { timeout: timeoutMs });
 				return { exitCode: result.exitCode, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 			}, { command: fullCmd, timeoutMs: Number(opts.timeoutMs ?? 120_000) });
 			return { ...response, elapsedMs: Date.now() - started };
