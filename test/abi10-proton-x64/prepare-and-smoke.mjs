@@ -157,7 +157,9 @@ try {
   // Stage (c): Initialize separate x86-64 GE-Proton prefix (distinct from wow64 & proton-arm64).
   const pfxScript = [
     "set -euo pipefail",
+    "set +u",
     ". /usr/local/bin/kw-wine-env proton-x86_64",
+    "set -u",
     "echo \"WINEPREFIX=$WINEPREFIX\"",
     "echo \"WINEARCH=$WINEARCH\"",
     "echo \"KW_WINE_LIB=$KW_WINE_LIB\"",
@@ -210,7 +212,9 @@ try {
   // Stage (d): Verify actual live mount paths (no ARM-only bind-mount shadowing!).
   const mountScript = [
     "set -euo pipefail",
+    "set +u",
     ". /usr/local/bin/kw-wine-env proton-x86_64",
+    "set -u",
     "echo \"MOUNT_OPT=$(mountpoint -q /opt/wine && echo YES || echo NO)\"",
     "echo \"FINDMNT_OPT=$(findmnt -no SOURCE,FSTYPE,OPTIONS /opt/wine 2>/dev/null || echo UNKNOWN)\"",
     "echo \"SHADOW_FILE=$(test -e /run/kw-wine-tree && cat /run/kw-wine-tree || echo NONE)\"",
@@ -296,7 +300,9 @@ try {
     "printf '%s\\n' \"$out\"",
     "printf 'Z3_PE_EXIT_RC=%s\\n' \"$rc\"",
     "set -e",
+    "set +u",
     ". /usr/local/bin/kw-wine-env proton-x86_64",
+    "set -u",
     "wineserver -w",
     "test \"$rc\" -eq 0",
     "printf '%s\\n' \"$out\" | grep -Fx 'kwhello: 64-bit, thread 16, faults 1, file ok'",
