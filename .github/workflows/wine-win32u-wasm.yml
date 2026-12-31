@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18357992398, a20801c2: load_v64/store_v64 + Z3_X25519_CONV2D_BITSET_LTO_CHECK)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18357992398/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "ca50a4dcc71df360ad7354e70754a366c062111f9269781c875f5b94c81170cc  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18358660499, d7bba4ef: Z3_YUV420_SNAPPY_SHA512_LTO_CHECK)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18358660499/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "faa128180a4add35f98983bb561c6868d309f773cdb771c60e31454595b8285f  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -1857,6 +1857,11 @@ jobs:
             "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
             "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
             "$OUT/h3-wine-desktop-640x480-batch-compare.json"
+          node --check "$ICD/test_h3_wine_text_paragraph_batch.mjs"
+          node "$ICD/test_h3_wine_text_paragraph_batch.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-wine-text-paragraph-batch.json"
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
@@ -1972,6 +1977,7 @@ jobs:
              "$ICD/test_h3_wine_real_app_gdi_abi.mjs" \
              "$ICD/test_h3_wine_stress_60fps_cow_resume.mjs" \
              "$ICD/test_h3_wine_desktop_640x480_batch_compare.mjs" \
+             "$ICD/test_h3_wine_text_paragraph_batch.mjs" \
              "$ICD/wine_dibdrv_dispatch_manifest_v2.json" \
              "$ICD/kwfex_wine_dib_multi_z3e_exports.json" \
              "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \

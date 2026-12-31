@@ -491,7 +491,7 @@ const report = {
   schema: "kwfex.h3-wine-desktop-640x480-batch-compare.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18357992398,
+  pinnedZ3ArtifactId: 18358660499,
   frameSize: `${W}x${H}`,
   draws: 24,
   results,

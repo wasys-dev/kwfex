@@ -477,6 +477,99 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     }
   }
 
+  /* 1f. Multi-rect clip lists (4-rect & 7-rect incl. 1px, odd widths, bottom-up neg strides)
+   *     across blend_555 (direct + batch op 25), blend_565 (direct + batch op 26),
+   *     solid_16, copy_rect_16, and blend_24 (af=0/1), plus mid-batch op 25/26 fault isolation! */
+  {
+    const MW = 160, MH = 120;
+    const clipSets = [
+      ["c4", [[1, 2, 34, 29], [40, 5, 95, 44], [0, 60, 159, 61], [100, 70, 153, 117]]],
+      ["c7", [[0, 0, 17, 19], [17, 0, 52, 19], [3, 25, 68, 53], [80, 10, 159, 43],
+              [0, 65, 159, 66], [5, 72, 6, 119], [90, 75, 155, 115]]],
+    ];
+    const st16 = MW * 2, b16 = st16 * MH, st24 = MW * 3, b24 = st24 * MH, st32 = MW * 4, b32 = st32 * MH;
+    const dst16 = new Uint8Array(b16); fillPattern(dst16, 0x1655aaaa);
+    const src16 = new Uint8Array(b16); fillPattern(src16, 0xaa551616);
+    const dst24 = new Uint8Array(b24); fillPattern(dst24, 0x24aa5511);
+    const src32 = new Uint8Array(b32); fillPattern(src32, 0x773399ee);
+    for (const [cname, crects] of clipSets) {
+      for (const neg of [false, true]) {
+        const d16Base = neg ? (AUX_VA + BigInt((MH - 1) * st16)) : AUX_VA;
+        const s16Base = neg ? (OV_VA + BigInt((MH - 1) * st16)) : OV_VA;
+        const d24Base = neg ? (AUX_VA + BigInt((MH - 1) * st24)) : AUX_VA;
+        const s32Base = neg ? (SRC_VA + BigInt((MH - 1) * st32)) : SRC_VA;
+        const ds16 = neg ? -st16 : st16, ds24 = neg ? -st24 : st24, ds32 = neg ? -st32 : st32;
+
+        for (const af of [0, 1]) {
+          const ca = af ? 189 : 143;
+          /* blend_555 direct + batch op 25 */
+          const exp555 = callOracle(4, MW, MH, st16, st32, dst16, src32, crects, 0, 0, ca, af, neg, neg, 16, 0, [10, 5, 0, 5, 5, 5]);
+          h.writeBytes(AUX_VA, dst16); h.writeBytes(SRC_VA, src32);
+          for (const [l, t, r, b] of crects) {
+            assert.equal(x.kwfex_z3e_blend_555(
+              d16Base + BigInt(t * ds16 + l * 2), s32Base + BigInt(t * ds32 + l * 4),
+              r - l, b - t, ds16, ds32, ca, af), 0);
+          }
+          assert.equal(sha256(h.readBytes(AUX_VA, b16)), sha256(exp555), `${profile} clip ${cname} blend_555 dir af=${af} neg=${neg}`);
+          h.writeBytes(AUX_VA, dst16);
+          const bp555 = new Uint8Array(crects.length * 128);
+          crects.forEach(([l, t, r, b], i) => bp555.set(encBatch16(25,
+            d16Base + BigInt(t * ds16 + l * 2), s32Base + BigInt(t * ds32 + l * 4),
+            r - l, b - t, ds16, ds32, ca, af, null), i * 128));
+          h.writeBytes(RECT_VA, bp555);
+          assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, crects.length, 0n), 0);
+          assert.equal(sha256(h.readBytes(AUX_VA, b16)), sha256(exp555), `${profile} clip ${cname} blend_555 batch25 af=${af} neg=${neg}`);
+
+          /* blend_565 direct + batch op 26 */
+          const exp565 = callOracle(5, MW, MH, st16, st32, dst16, src32, crects, 0, 0, ca, af, neg, neg, 16, 3, [11, 5, 0, 5, 6, 5]);
+          h.writeBytes(AUX_VA, dst16);
+          for (const [l, t, r, b] of crects) {
+            assert.equal(x.kwfex_z3e_blend_565(
+              d16Base + BigInt(t * ds16 + l * 2), s32Base + BigInt(t * ds32 + l * 4),
+              r - l, b - t, ds16, ds32, 11, 5, 0, ca, af), 0);
+          }
+          assert.equal(sha256(h.readBytes(AUX_VA, b16)), sha256(exp565), `${profile} clip ${cname} blend_565 dir af=${af} neg=${neg}`);
+          h.writeBytes(AUX_VA, dst16);
+          const bp565 = new Uint8Array(crects.length * 128);
+          crects.forEach(([l, t, r, b], i) => bp565.set(encBatch16(26,
+            d16Base + BigInt(t * ds16 + l * 2), s32Base + BigInt(t * ds32 + l * 4),
+            r - l, b - t, ds16, ds32, ca, af, [11, 5, 0]), i * 128));
+          h.writeBytes(RECT_VA, bp565);
+          assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, crects.length, 0n), 0);
+          assert.equal(sha256(h.readBytes(AUX_VA, b16)), sha256(exp565), `${profile} clip ${cname} blend_565 batch26 af=${af} neg=${neg}`);
+
+          /* blend_24 */
+          const exp24 = callOracle(3, MW, MH, st24, st32, dst24, src32, crects, 0, 0, ca, af, neg, neg, 24, 0, [16, 8, 0, 8, 8, 8]);
+          h.writeBytes(AUX_VA, dst24);
+          for (const [l, t, r, b] of crects) {
+            assert.equal(x.kwfex_z3e_blend_24(
+              d24Base + BigInt(t * ds24 + l * 3), s32Base + BigInt(t * ds32 + l * 4),
+              r - l, b - t, ds24, ds32, ca, af), 0);
+          }
+          assert.equal(sha256(h.readBytes(AUX_VA, b24)), sha256(exp24), `${profile} clip ${cname} blend_24 af=${af} neg=${neg}`);
+          diffChecks += 5;
+        }
+
+        /* solid_16 & copy_rect_16 multi-rect clip lists */
+        const expS16 = callOracle(14, MW, MH, st16, st16, dst16, src16, crects, 0x2c9e, 0, 0, 0, neg, neg, 16, 3, [11, 5, 0, 5, 6, 5]);
+        h.writeBytes(AUX_VA, dst16);
+        for (const [l, t, r, b] of crects) {
+          assert.equal(x.kwfex_z3e_solid_16(d16Base + BigInt(t * ds16 + l * 2), ds16, r - l, b - t, 0x2c9e), 0);
+        }
+        assert.equal(sha256(h.readBytes(AUX_VA, b16)), sha256(expS16), `${profile} clip ${cname} solid_16 neg=${neg}`);
+
+        const expC16 = callOracle(14, MW, MH, st16, st16, dst16, src16, crects, 0, 0, 1, 0, neg, neg, 16, 3, [11, 5, 0, 5, 6, 5]);
+        h.writeBytes(AUX_VA, dst16); h.writeBytes(OV_VA, src16);
+        for (const [l, t, r, b] of crects) {
+          assert.equal(x.kwfex_z3e_copy_rect_16(
+            d16Base + BigInt(t * ds16 + l * 2), ds16, s16Base + BigInt(t * ds16 + l * 2), ds16, r - l, b - t), 0);
+        }
+        assert.equal(sha256(h.readBytes(AUX_VA, b16)), sha256(expC16), `${profile} clip ${cname} copy_rect_16 neg=${neg}`);
+        diffChecks += 2;
+      }
+    }
+  }
+
   /* 2. Multi-clip-rect list (7 disjoint & adjacent rects on 320x240) vs upstream Wine 11.0 GCC oracle */
   {
     const CW = 320, CH = 240, CS = CW * 4, CB = CS * CH;
@@ -610,6 +703,19 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     assert.equal(fi.kwfex_z3e_solid_24(DST_VA, DSTR, DW, DH, 0x0011aa55), expRc);
     assert.equal(fi.kwfex_z3e_copy_rect_24(DST_VA, DSTR, OV_VA, DSTR, DW, DH), expRc);
     assert.equal(fi.kwfex_z3e_blend_24(DST_VA, OV_VA, DW, DH, DSTR, DSTR, 173, 0), expRc);
+    /* Mid-batch op 25 (blend_555) & op 26 (blend_565) fault isolation: 2 writable ops + 2 fault ops */
+    fh.mapContig(AUX_VA, 128 * 1024);
+    fh.mapContig(RECT_VA, 8192);
+    const midB = new Uint8Array(4 * 128);
+    midB.set(encBatch16(25, AUX_VA, OV_VA, 32, 16, 64, 128, 173, 1, null), 0);
+    midB.set(encBatch16(26, AUX_VA + 4096n, OV_VA, 32, 16, 64, 128, 173, 0, [11, 5, 0]), 128);
+    midB.set(encBatch16(25, DST_VA, OV_VA, DW, DH, DSTR, DSTR, 173, 1, null), 256);
+    midB.set(encBatch16(26, DST_VA, OV_VA, DW, DH, DSTR, DSTR, 173, 0, [11, 5, 0]), 384);
+    fh.writeBytes(RECT_VA, midB);
+    fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
+    assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 4, RECT_VA + 4096n), expRc, `${profile} mid-batch op25/26 ${fname}`);
+    const doneMid = new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true);
+    assert.equal(doneMid, 2, `${profile} mid-batch op25/26 ${fname} out_done===2`);
     assert.equal(sha256(fh.readBytes(DST_VA, DBYTES)), preHash, `${profile} 640x480 ${fname} bytes_mutated=0`);
     assert.equal(fh.storeCalls, 0, `${profile} 640x480 ${fname} dummy_writes=0`);
   }
@@ -632,7 +738,7 @@ const report = {
   schema: "kwfex.h3-upstream-dibdrv-differential.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18357992398,
+  pinnedZ3ArtifactId: 18358660499,
   wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
   results,
 };
