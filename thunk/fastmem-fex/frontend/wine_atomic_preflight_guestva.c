@@ -280,8 +280,9 @@ static int32_t blend_preflight_16(const dib_info *dst, const RECT *rect,
   status = preflight_rect_plane(*src_va, src->stride, src_row_bytes, *height,
                                 C1_SPAN_READ);
   if (status != 0) return status;
-  return preflight_rect_plane(*dst_va, dst->stride, *dst_row_bytes, *height,
-                              C1_SPAN_READ);
+  status = preflight_rect_plane(*dst_va, dst->stride, *dst_row_bytes, *height,
+                                C1_SPAN_READ);
+  return status == 0 ? 1 : status;
 }
 
 __attribute__((visibility("default")))
