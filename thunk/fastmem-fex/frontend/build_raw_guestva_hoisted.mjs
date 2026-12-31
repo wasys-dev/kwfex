@@ -28,6 +28,9 @@ const allowedHelpers = new Set([
   "kwfex_guestva_raw.page_slice_write",
   "kwfex_guestva_raw.page_slice_rw",
   "kwfex_guestva_raw.page_slice_read",
+  "kwfex_guestva_raw.page_slice_rw_span",
+  "kwfex_guestva_raw.page_slice_write_span",
+  "kwfex_guestva_raw.page_slice_read_span",
   "kwfex_backing_raw.load_u8",
   "kwfex_backing_raw.load_u16",
   "kwfex_backing_raw.load_u32",
@@ -48,6 +51,17 @@ const allowedHelpers = new Set([
   "kwfex_backing_raw.copy_p2b",
   "kwfex_backing_raw.fill_u32",
 ]);
+const spanHelperSignatures = new Map([
+  ["kwfex_guestva_raw.page_slice_rw_span", {
+    params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f],
+  }],
+  ["kwfex_guestva_raw.page_slice_write_span", {
+    params: [0x7e, 0x7f, 0x7f], results: [0x7f],
+  }],
+  ["kwfex_guestva_raw.page_slice_read_span", {
+    params: [0x7e, 0x7f, 0x7f], results: [0x7f],
+  }],
+]);
 
 function readU32(buf, st) {
   let value = 0;
@@ -59,6 +73,22 @@ function readU32(buf, st) {
     if ((byte & 0x80) === 0) return value >>> 0;
     shift += 7;
   }
+}
+function parseFunctionTypes(data) {
+  const st = { p: 0 }, count = readU32(data, st), types = [];
+  for (let i = 0; i < count; i++) {
+    if (st.p >= data.length || data[st.p++] !== 0x60)
+      throw new Error(`unsupported function type form at type ${i}`);
+    const paramCount = readU32(data, st), params = [];
+    if (st.p + paramCount > data.length) throw new Error(`truncated params for type ${i}`);
+    for (let p = 0; p < paramCount; p++) params.push(data[st.p++]);
+    const resultCount = readU32(data, st), results = [];
+    if (st.p + resultCount > data.length) throw new Error(`truncated results for type ${i}`);
+    for (let r = 0; r < resultCount; r++) results.push(data[st.p++]);
+    types.push({ params, results });
+  }
+  if (st.p !== data.length) throw new Error("trailing type-section bytes");
+  return types;
 }
 function skipLeb(buf, st, limit = 10) {
   for (let n = 0; n < limit; n++) {
@@ -282,6 +312,8 @@ function scalarStubBody(spec) {
 const bytes = new Uint8Array(readFileSync(inPath));
 const sections = parseSections(bytes);
 const section = (id) => sections.find((candidate) => candidate.id === id);
+const typeSection = section(1);
+const functionTypes = typeSection ? parseFunctionTypes(typeSection.data) : [];
 const tableSection = section(4);
 if (tableSection) {
   const ts = { p: 0 }, tableCount = readU32(tableSection.data, ts);
@@ -323,6 +355,17 @@ for (let i = 0; i < oldImportCount; i++) {
       markerNames.push(name);
       oldFuncImports.push({ kind: "marker", stub: markerTypes.length - 1 });
     } else if (allowedHelpers.has(helperKey)) {
+      const expectedSignature = spanHelperSignatures.get(helperKey);
+      if (expectedSignature) {
+        const actualSignature = functionTypes[typeIdx];
+        const matches = actualSignature &&
+          actualSignature.params.length === expectedSignature.params.length &&
+          actualSignature.results.length === expectedSignature.results.length &&
+          actualSignature.params.every((type, index) => type === expectedSignature.params[index]) &&
+          actualSignature.results.every((type, index) => type === expectedSignature.results[index]);
+        if (!matches)
+          throw new Error(`invalid function signature for ${helperKey} at type ${typeIdx}`);
+      }
       retainedImports.push([...importSection.data.subarray(start, is.p)]);
       oldFuncImports.push({ kind: "retained", index: retainedImports.length - 1 });
     } else {
