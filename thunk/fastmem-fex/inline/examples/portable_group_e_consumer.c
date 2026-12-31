@@ -1798,7 +1798,7 @@ static int32_t base64_encode_impl(uint64_t dst_va, uint64_t src_va, int32_t len,
         v128_t s = wasm_i8x16_shuffle(in, in, 1,0,2,1, 4,3,5,4, 7,6,8,7, 10,9,11,10);
         v128_t t0 = wasm_v128_and(s, m_t0);
         v128_t x0_x2 = wasm_v128_bitselect(wasm_u16x8_shr(t0, 10), wasm_u16x8_shr(t0, 6), m_lo);
-        v128_t x1_x3 = wasm_u16x8_shl(wasm_v128_or(wasm_v128_and(wasm_u16x8_shr(s, 4), m_x1),
+        v128_t x1_x3 = wasm_i16x8_shl(wasm_v128_or(wasm_v128_and(wasm_u16x8_shr(s, 4), m_x1),
                                                     wasm_v128_and(s, m_x3)), 8);
         v128_t idx = wasm_v128_or(x0_x2, x1_x3);
         v128_t sub = wasm_u8x16_sub_sat(idx, c_51);
