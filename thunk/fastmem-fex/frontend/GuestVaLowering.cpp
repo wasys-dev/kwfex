@@ -1919,6 +1919,11 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
       ? BasicBlock::Create(C, "page.slice.inner.read.check", &F, Header)
       : nullptr;
   BasicBlock *FastInit = BasicBlock::Create(C, "page.slice.inner.fast.init", &F, Header);
+  // FastInit merges a cache hit with fresh slice validation. Keep a separate
+  // single-predecessor block as the vector loop preheader so invariant private
+  // descriptor loads can move there, after either path has validated the span.
+  BasicBlock *FastLoopPreheader = BasicBlock::Create(
+      C, "page.slice.inner.fast.preheader", &F, Header);
   BasicBlock *FastHeader = BasicBlock::Create(C, "page.slice.inner.fast.header", &F, Header);
   BasicBlock *FastBody = BasicBlock::Create(C, "page.slice.inner.fast.body", &F, Header);
   BasicBlock *FastDone = BasicBlock::Create(C, "page.slice.inner.fast.done", &F, Header);
@@ -2181,18 +2186,21 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   FastInitBuilder.CreateCondBr(
       FastInitBuilder.CreateICmpUGT(ChunkElems, ConstantInt::get(I32, 0),
                                     "page.slice.inner.chunk.has.elements"),
-      FastHeader, Header);
+      FastLoopPreheader, Header);
 
   DenseMap<PHINode *, PHINode *> FastPhis;
+  IRBuilder<> FastLoopPreheaderBuilder(FastLoopPreheader);
+  FastLoopPreheaderBuilder.CreateBr(FastHeader);
+
   IRBuilder<> FastHeaderBuilder(FastHeader);
   PHINode *FastIndex = FastHeaderBuilder.CreatePHI(I32, 2,
                                                     "page.slice.inner.index");
-  FastIndex->addIncoming(ConstantInt::get(I32, 0), FastInit);
+  FastIndex->addIncoming(ConstantInt::get(I32, 0), FastLoopPreheader);
   for (PHINode *Phi : Shape.Phis) {
     PHINode *FastPhi = FastHeaderBuilder.CreatePHI(
         Phi->getType(), 2, Phi->getName() + ".page.fast");
     FastPhis[Phi] = FastPhi;
-    FastPhi->addIncoming(StatePhis.lookup(Phi), FastInit);
+    FastPhi->addIncoming(StatePhis.lookup(Phi), FastLoopPreheader);
   }
   Value *HasFastElement = FastHeaderBuilder.CreateICmpULT(
       FastIndex, ChunkElems, "page.slice.inner.has.fast.element");
