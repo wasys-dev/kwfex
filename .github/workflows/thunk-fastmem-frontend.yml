@@ -875,7 +875,7 @@ jobs:
             opt-22 -verify-each -pass-remarks=loop-vectorize \
             -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),function(lcssa),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -passes='function(loop-simplify),function(lcssa),kwfex-guestva-hoist-page-slice-vector,function(loop-simplify),function(lcssa),kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
             -S "$out/mit-reductions.ll" -o "$out/mit-reductions-auto-simd-backing.ll" \
             2>"$out/mit-reductions-auto-simd.log" || opt_status=$?
           cat "$out/mit-reductions-auto-simd.log" >&2
