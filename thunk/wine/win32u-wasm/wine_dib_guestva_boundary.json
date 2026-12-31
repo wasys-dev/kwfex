@@ -1,0 +1,95 @@
+{
+  "schema": "kwfex.wine-dib.guestva-boundary.v1",
+  "directive": "GUESTVA-INLINE-1231",
+  "upstream_wine_11_pin": "db11d0fe6a169c457e23d007e20404643d067aa8",
+  "upstream_ge_proton11_20_pin": "1d4d61c60193012ae453001e4fe90708e13cbd49",
+  "source_file": "dlls/win32u/dibdrv/primitives.c",
+  "guest_pointer_width_bits": 64,
+  "private_memory_index": 0,
+  "guest_address_space_id": 1,
+  "requires_whole_surface_contiguity": false,
+  "requires_bespoke_pixel_loop_translation": false,
+  "requires_new_staging_design": false,
+  "private_structs_mem0": [
+    {
+      "name": "dib_info",
+      "container_addrspace": 0,
+      "private_fields": [
+        "bit_count",
+        "width",
+        "height",
+        "compression",
+        "rect",
+        "stride",
+        "red_mask",
+        "green_mask",
+        "blue_mask",
+        "red_shift",
+        "green_shift",
+        "blue_shift",
+        "red_len",
+        "green_len",
+        "blue_len",
+        "color_table_size",
+        "funcs"
+      ],
+      "nested_guest_pointer_fields": [
+        {
+          "field": "bits.ptr",
+          "width_bits": 64,
+          "addrspace": 1,
+          "never_narrow_to_wasm32": true,
+          "dst_access": "read_write",
+          "src_access": "read_only",
+          "index_formula": "bits_va + (int64_t)y * (int64_t)stride + (int64_t)x * 4",
+          "signed_stride": true,
+          "alignment_bytes": 4
+        },
+        {
+          "field": "color_table",
+          "width_bits": 64,
+          "addrspace": 1,
+          "never_narrow_to_wasm32": true,
+          "dst_access": "none",
+          "src_access": "read_only",
+          "note": "NULL / unused for 32-bpp blend_rects_8888 & blend_rects_32"
+        }
+      ]
+    },
+    { "name": "RECT", "container_addrspace": 0, "guest_fields": [] },
+    { "name": "POINT", "container_addrspace": 0, "guest_fields": [] },
+    { "name": "BLENDFUNCTION", "container_addrspace": 0, "guest_fields": [] }
+  ],
+  "target_functions": [
+    {
+      "symbol": "get_pixel_ptr_32",
+      "line": 76,
+      "guest_accesses": ["read_write_effective_addr_u32"],
+      "scalar_width_bytes": 4,
+      "alignment_bytes": 4
+    },
+    {
+      "symbol": "blend_rects_8888",
+      "line": 4685,
+      "dst_ops": ["i32.load", "i32.store"],
+      "src_ops": ["i32.load"],
+      "pixel_width_bytes": 4,
+      "signed_stride": true,
+      "offset_applied_to_src": true
+    },
+    {
+      "symbol": "blend_rects_32",
+      "line": 4717,
+      "dst_ops": ["i32.load", "i32.store"],
+      "src_ops": ["i32.load"],
+      "pixel_width_bytes": 4,
+      "signed_stride": true,
+      "offset_applied_to_src": true
+    }
+  ],
+  "lowering_modes": {
+    "C": "checked_guestva_per_access_baseline_from_92_96",
+    "D": "inline_paged_fastmem_with_C_slow_path_from_Z3_and_C2"
+  },
+  "fault_restart_policy": "THUNK-FAULT-RESTART-1231"
+}

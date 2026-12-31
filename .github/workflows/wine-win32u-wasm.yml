@@ -366,6 +366,9 @@ jobs:
   proton-ge11-20-dibdrv-lib:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout kwfex
         uses: actions/checkout@v4
@@ -417,6 +420,8 @@ jobs:
 
       - name: Audit GE-Proton/wine-staging patches, build libge_proton11_20_dibdrv.a + Wasm + native parity
         timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           SRC="thunk/wine/win32u-wasm"
@@ -465,10 +470,90 @@ jobs:
             "$SRC/wine_win32u_wasm_host.mjs" "$SRC/wine_win32u_fastmem_host.mjs"
           echo "GE_PROTON_BROWSER_ESM_CLEAN_OK=1"
 
+          # Verify wine_dib_guestva_boundary.h static asserts (64-bit guest VA preserved on wasm32!)
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -Wall -Wextra -Werror -ffreestanding \
+            -x c -c - -o /dev/null <<'CCHECK'
+          #include "thunk/wine/win32u-wasm/wine_dib_guestva_boundary.h"
+          uint64_t check_va(const kwfex_wine_dib_guest_info_v1 *d, int32_t x, int32_t y) {
+            return kwfex_wine_pixel_va_32(d, x, y);
+          }
+          CCHECK
+          python3 -m json.tool "$SRC/wine_dib_guestva_boundary.json" > /dev/null
+          echo "GUESTVA_BOUNDARY_SPEC_OK=1"
+
+          # Reconcile against C1 #114 completed GE-Proton11-20 source/pair artifact 18296263967!
+          C1_ZIP="$RUNNER_TEMP/c1_source_overlay.zip"
+          C1_DIR="$RUNNER_TEMP/c1_source_overlay"
+          if gh api "repos/wasys-dev/kwfex/actions/artifacts/18296263967/zip" > "$C1_ZIP" 2>"$RUNNER_TEMP/c1_dl.err"; then
+            mkdir -p "$C1_DIR"
+            python3 -m zipfile -e "$C1_ZIP" "$C1_DIR"
+            rm -f "$C1_ZIP"
+            python3 - "$WINE" "$C1_DIR" "$OUT/ge-proton-c1-reconciliation.json" <<'PY'
+          import hashlib, json, pathlib, sys
+          raw_wine = pathlib.Path(sys.argv[1])
+          c1_dir = pathlib.Path(sys.argv[2])
+          out_json = pathlib.Path(sys.argv[3])
+          targets = [
+              "dlls/win32u/dibdrv/primitives.c",
+              "dlls/win32u/dibdrv/bitblt.c",
+              "dlls/win32u/dibdrv/dc.c",
+              "dlls/win32u/dibdrv/graphics.c",
+              "dlls/win32u/dibdrv/objects.c",
+              "dlls/win32u/dibdrv/dibdrv.h",
+              "dlls/win32u/dib.c",
+          ]
+          def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+          c1_files = list(c1_dir.rglob("*.c")) + list(c1_dir.rglob("*.h")) + list(c1_dir.rglob("*.diff")) + list(c1_dir.rglob("*.patch"))
+          c1_diff_names = sorted(str(p.relative_to(c1_dir)) for p in c1_dir.rglob("*") if p.is_file() and any(k in p.name.lower() for k in ("diff", "patch", "manifest", "applied")))
+          matches, diffs, missing = [], [], []
+          for rel in targets:
+              rp = raw_wine / rel
+              rsha = sha(rp) if rp.exists() else None
+              found = [p for p in c1_files if str(p).endswith(rel)]
+              if not found:
+                  missing.append({"file": rel, "raw_sha256": rsha})
+              else:
+                  cp = found[0]
+                  csha = sha(cp)
+                  entry = {"file": rel, "raw_sha256": rsha, "c1_sha256": csha, "c1_path": str(cp.relative_to(c1_dir))}
+                  if rsha == csha: matches.append(entry)
+                  else: diffs.append(entry)
+          # Also check any applied diff file mentioning dibdrv/ or dib.c
+          diff_hits = []
+          for p in c1_dir.rglob("*"):
+              if p.is_file() and p.suffix in (".diff", ".patch") and p.stat().st_size < 16_000_000:
+                  txt = p.read_text(errors="replace")
+                  touched = [t for t in targets if t in txt]
+                  if touched:
+                      diff_hits.append({"file": str(p.relative_to(c1_dir)), "sha256": sha(p), "mentions": touched})
+          rep = {
+              "schema": "kwfex.ge-proton11-20.c1-reconciliation.v1",
+              "c1_artifact_id": 18296263967,
+              "status": "reconciled",
+              "exact_file_matches": matches,
+              "exact_file_diffs": diffs,
+              "not_individually_present_in_overlay": missing,
+              "c1_diff_patch_mentions": diff_hits,
+              "c1_index_sample": c1_diff_names[:40],
+          }
+          out_json.write_text(json.dumps(rep, indent=2) + "\n")
+          print(f"C1_RECONCILE_OK matches={len(matches)} diffs={len(diffs)} missing={len(missing)} diff_mentions={len(diff_hits)}")
+          for d in diffs:
+              print(f"  DIFF: {d['file']} raw={d['raw_sha256'][:12]} c1={d['c1_sha256'][:12]}")
+          for h in diff_hits:
+              print(f"  DIFF_FILE: {h['file']} -> {h['mentions']}")
+          PY
+            rm -rf "$C1_DIR"
+          else
+            echo "C1_RECONCILE_SKIPPED: $(cat "$RUNNER_TEMP/c1_dl.err")"
+            python3 -c 'import json; json.dump({"status":"download_unavailable","c1_artifact_id":18296263967}, open("'"$OUT/ge-proton-c1-reconciliation.json"'","w"))'
+          fi
+
           cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/audit_ge_proton_patches.py" \
              "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" "$SRC/dibdrv-lib/dibdrv_native_oracle.c" \
-             "$SRC/dibdrv-lib/config_native/config.h" "$OUT/"
+             "$SRC/dibdrv-lib/config_native/config.h" \
+             "$SRC/wine_dib_guestva_boundary.h" "$SRC/wine_dib_guestva_boundary.json" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
 
       - name: Upload GE-Proton11-20 win32u/dibdrv Wasm artifact (LGPL-2.1-or-later + MIT glue)
