@@ -34,12 +34,12 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ 11499cc4 Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + memory.copy/fill + ops 26..41 (18365522812, extract=0/replace=0)
+      - name: Download pinned H3 #111 @ 6f6f12a3 Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + 1082 diff + 50 batch ops (18367425898, extract=0/replace=0)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53051306616'
-          name: wine-win32u-inline-cd-82799a3047983c6bca14752514c63093f309d4e2
+          run-id: '53055145659'
+          name: wine-win32u-inline-cd-13536d0bd0e44e4d979291fe047cd6e2f9beda7c
           path: inputs/h3-inline-cd
 
       - name: Download pinned C1 #116 @ f6ac91e3 LLVM auto-hoisted 12/12 + 16-page span carry + fused atomic (18358149315, extract=0/replace=0)
@@ -942,8 +942,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53051306616'
-          name: wine-win32u-inline-cd-82799a3047983c6bca14752514c63093f309d4e2
+          run-id: '53055145659'
+          name: wine-win32u-inline-cd-13536d0bd0e44e4d979291fe047cd6e2f9beda7c
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -1004,7 +1004,7 @@ jobs:
             --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
 
           for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18365522812, memory.copy/fill + ops 26..41) + C1 #116 (18358149315, 12/12 + span-carry) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18367425898, 1082 diff + 50 batch ops) + C1 #116 (18358149315, 12/12 + span-carry) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -1184,7 +1184,7 @@ jobs:
               policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18365522812,
+              h3Artifact: 18367425898,
               z3Artifact: 18338241790,
               z3PageSliceStatsArtifact: 18325563472,
               c1Artifact: 18358149315,
@@ -1259,8 +1259,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53051306616'
-          name: wine-win32u-inline-cd-82799a3047983c6bca14752514c63093f309d4e2
+          run-id: '53055145659'
+          name: wine-win32u-inline-cd-13536d0bd0e44e4d979291fe047cd6e2f9beda7c
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -1397,7 +1397,7 @@ jobs:
               implementation_class: "manual_simd_v128",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18365522812,
+              h3Artifact: 18367425898,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: pe.liveWineModeDAccepted && rep.liveWineModeDAccepted,
               vmHaltTuples: { proton_d_stock: exStock, proton_z3e_v128: exCand },
@@ -1464,8 +1464,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53051306616'
-          name: wine-win32u-inline-cd-82799a3047983c6bca14752514c63093f309d4e2
+          run-id: '53055145659'
+          name: wine-win32u-inline-cd-13536d0bd0e44e4d979291fe047cd6e2f9beda7c
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -1568,7 +1568,7 @@ jobs:
             const parse = (a) => [...fs.readFileSync(`out/evidence-multiop/${a}-stdout.txt`, "utf8").matchAll(/^Z2_MULTIOP_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
             const base = parse("m_stock");
             const cand = parse("multi_z3e_v128");
-            if (base.length !== 30 || cand.length !== 30) throw new Error(`expected 30 multi-op results (15 ops x 2 sizes), got base=${base.length} cand=${cand.length}`);
+            if (base.length !== 34 || cand.length !== 34) throw new Error(`expected 34 multi-op results (17 ops x 2 sizes), got base=${base.length} cand=${cand.length}`);
             const rows = [];
             for (const b of base) {
               const c = cand.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
@@ -1589,7 +1589,7 @@ jobs:
             if (!procInit) throw new Error("GDI-ATTRIBUTION-0101-0030 missing processInitStats snapshot");
             const totalCreates = startup.residentInstanceCreates + procInit.residentInstanceCreates + pe.residentInstanceCreates;
             const totalReuses = startup.residentInstanceReuses + procInit.residentInstanceReuses + pe.residentInstanceReuses;
-            if (totalCreates !== 1 || totalReuses > 3000) throw new Error(`expected single resident instance with <=3000 total reuses, got creates=${totalCreates} reuses=${totalReuses}`);
+            if (totalCreates !== 1 || totalReuses > 3200) throw new Error(`expected single resident instance with <=3200 total reuses, got creates=${totalCreates} reuses=${totalReuses}`);
             console.log(`Z2_MULTIOP_STARTUP_PEROP=${JSON.stringify(startup.perOp)}`);
             console.log(`Z2_MULTIOP_PROCESS_INIT_PEROP=${JSON.stringify(procInit.perOp)}`);
             console.log(`Z2_MULTIOP_PROCESS_INIT_COPY_RECT_SIZES=${JSON.stringify(procInit.copyRect32Sizes ?? {})}`);
@@ -1618,6 +1618,8 @@ jobs:
               transparent_blit_32: 136,
               gradient_triangle_32: 136,
               patblt_invert_32: 136,
+              transparent_stretch_32: 136,
+              blend_24: 136,
             };
             for (const [opName, expCommits] of Object.entries(exactProbeExpect)) {
               const got = pe.perOp[opName]?.commits ?? -1;
@@ -1632,9 +1634,9 @@ jobs:
             if (pe.copyAccounting.metadataCopyBytes <= 0 || cow.copyAccounting.metadataCopyBytes <= 0) throw new Error("PROTON-COUNTERS-1231-2037 missing measured copy bytes");
             if (pe.x86FallbackCalls !== 0 || cow.x86FallbackCalls !== 0) throw new Error("x86 fallback violation");
             if (cow.pageFaultUnwinds < 2 || cow.sameRipRestarts < 2) throw new Error(`expected multiop fork-COW restarts >= 2, got ${JSON.stringify(cow)}`);
-            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v5", policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18365522812, ops: 15, cases: 30, rows, startupPerOp: startup.perOp, processInitPerOp: procInit.perOp, probePerOp: pe.perOp, startupStats: startup, processInitStats: procInit, peStats: pe, cowStats: cow };
+            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v5", policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18367425898, ops: 17, cases: 34, rows, startupPerOp: startup.perOp, processInitPerOp: procInit.perOp, probePerOp: pe.perOp, startupStats: startup, processInitStats: procInit, peStats: pe, cowStats: cow };
             fs.writeFileSync("out/evidence-multiop/live-wine-multiop-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_LIVE_WINE_MULTIOP_GDI=PASS cases=30/30 ops=15 startup_reuses=${startup.residentInstanceReuses} proc_init_reuses=${procInit.residentInstanceReuses} probe_reuses=${pe.residentInstanceReuses} res_creates=${totalCreates} res_reuses=${totalReuses} pixel_staging_bytes=${pe.copyAccounting.pixelStagingBytes} metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
+            console.log(`Z2_LIVE_WINE_MULTIOP_GDI=PASS cases=34/34 ops=17 startup_reuses=${startup.residentInstanceReuses} proc_init_reuses=${procInit.residentInstanceReuses} probe_reuses=${pe.residentInstanceReuses} res_creates=${totalCreates} res_reuses=${totalReuses} pixel_staging_bytes=${pe.copyAccounting.pixelStagingBytes} metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
           ' | tee out/evidence-multiop/summary-banner.txt
 
       - name: Upload live multi-op GDI evidence

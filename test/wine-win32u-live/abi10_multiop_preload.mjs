@@ -115,7 +115,7 @@ function rowStartVa(surf, x, y) {
 function triggerCowFaultForRects(kernel, cpu, req, rdv) {
   let lastDstPage = -1n;
   let lastSrcPage = -1n;
-  const dstPxBytes = req.dst.bitCount === 16 ? 2 : 4;
+  const dstPxBytes = req.dst.bitCount === 16 ? 2 : req.dst.bitCount === 24 ? 3 : 4;
   for (let i = 0; i < req.numRects; i++) {
     const l = rdv.getInt32(i * 16 + 0, true);
     const t = rdv.getInt32(i * 16 + 4, true);
@@ -134,7 +134,7 @@ function triggerCowFaultForRects(kernel, cpu, req, rdv) {
         const probeVa = p === (dstVa >> 12n) ? dstVa : (p << 12n);
         if ((kernel.kwfex_gva_check_write_v1(cpu, probeVa, 1) >>> 0) !== 0) return;
       }
-      if (req.op !== 3 && req.op !== 7 && req.op !== 12 && req.op !== 13 && req.src.bitsVa !== 0n) {
+      if (req.op !== 3 && req.op !== 7 && req.op !== 12 && req.op !== 13 && req.op !== 14 && req.op !== 15 && req.src.bitsVa !== 0n) {
         if (req.op === 10 && req.srcWOverride > 0 && req.srcHOverride > 0) {
           if (y === 0) {
             const srcRowBytes = BigInt(req.srcWOverride * 4);
@@ -312,6 +312,14 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       } else if (req.op === 13) {
         // GradientFill GRADIENT_FILL_TRIANGLE -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 28 (opId=28)
         opId = 28;
+        args = [u64(req.src.bitsVa), 1, 0n];
+      } else if (req.op === 14) {
+        // Scaled GdiTransparentBlt 32-bpp -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 27 (opId=30)
+        opId = 30;
+        args = [u64(req.src.bitsVa), 1, 0n];
+      } else if (req.op === 15) {
+        // AlphaBlend 32->24bpp -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 31 (opId=31)
+        opId = 31;
         args = [u64(req.src.bitsVa), 1, 0n];
       } else {
         trace.totalDispatchMs += performance.now() - t0;

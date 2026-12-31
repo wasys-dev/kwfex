@@ -129,6 +129,21 @@ static HBITMAP create_dib16(HDC dc, int w, int h, int is565, uint16_t **bits_out
     return bmp;
 }
 
+static HBITMAP create_dib24(HDC dc, int w, int h, uint8_t **bits_out) {
+    BITMAPINFOHEADER bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.biWidth = w;
+    bmi.biHeight = -h; /* top-down */
+    bmi.biPlanes = 1;
+    bmi.biBitCount = 24;
+    bmi.biCompression = BI_RGB;
+    void *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(dc, (BITMAPINFO *)&bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    *bits_out = (uint8_t *)bits;
+    return bmp;
+}
+
 static void seed_patterns(uint32_t *dpx, uint32_t *spx, int W, int H) {
     const size_t N = (size_t)W * (size_t)H;
     for (size_t i = 0; i < N; ++i) {
@@ -367,6 +382,44 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     emit_result("patblt_invert_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
     if (ok != ITERS) return 40;
 
+    /* 16. Scaled GdiTransparentBlt 32-bpp 2x upscale (transparent_stretch_32 -> batch_v2 op 27) */
+    for (size_t i = 0; i < (size_t)W * (size_t)H; ++i) {
+        uint32_t x = (uint32_t)(i % (size_t)W);
+        uint32_t y = (uint32_t)(i / (size_t)W);
+        dpx[i] = (((x * 4u) & 0xffu) << 16) | (((y * 4u) & 0xffu) << 8) | (((x ^ y) * 3u) & 0xffu);
+    }
+    for (int y = 0; y < H / 2; ++y) {
+        for (int x = 0; x < W / 2; ++x) {
+            if (((x + y * 3) % 3) == 0) hpx[(size_t)y * (size_t)(W / 2) + (size_t)x] = 0x00ff00ffu;
+            else hpx[(size_t)y * (size_t)(W / 2) + (size_t)x] = (((uint32_t)x * 5u & 0xffu) << 16) | (((uint32_t)y * 3u & 0xffu) << 8) | (((uint32_t)(x + y) * 2u) & 0xffu);
+        }
+    }
+    for (int i = 0; i < WARMUP; ++i) if (!GdiTransparentBlt(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, cr_key)) return 41;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (GdiTransparentBlt(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, cr_key)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("transparent_stretch_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 42;
+
+    /* 17. AlphaBlend 32bpp BI_RGB src -> 24bpp BI_RGB dst (blend_24 -> batch_v2 op 31) */
+    HDC d24_dc = CreateCompatibleDC(NULL);
+    uint8_t *p24 = NULL;
+    HBITMAP b24 = d24_dc ? create_dib24(d24_dc, W, H, &p24) : NULL;
+    if (!d24_dc || !b24) return 43;
+    HGDIOBJ o24 = SelectObject(d24_dc, b24);
+    seed_patterns(dpx, spx, W, H);
+    const size_t n24 = (size_t)W * (size_t)H * 3u;
+    for (size_t i = 0; i < n24; ++i) p24[i] = (uint8_t)((i * 13u + 7u) & 0xffu);
+    for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(d24_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 44;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(d24_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result_bytes("blend_24", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p24, n24);
+    if (ok != ITERS) return 45;
+    SelectObject(d24_dc, o24);
+    DeleteObject(b24);
+    DeleteDC(d24_dc);
+
     SelectObject(d565_dc, o565); SelectObject(d555_dc, o555);
     DeleteObject(b565); DeleteObject(b555);
     DeleteDC(d565_dc); DeleteDC(d555_dc);
@@ -404,7 +457,7 @@ int main(int argc, char **argv) {
     if (rc != 0) return rc;
     rc = run_size(256, 256, 4, 64);
     if (rc != 0) return rc;
-    printf("Z2_MULTIOP_PROBE_PASS cases=30 iters=64\n");
+    printf("Z2_MULTIOP_PROBE_PASS cases=34 iters=64\n");
     fflush(stdout);
     return 0;
 }

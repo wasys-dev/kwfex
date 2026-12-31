@@ -58,6 +58,8 @@ export const MULTIOP_EXPORTS = Object.freeze({
   27: { name: "transparent_blit_32", primary: "kwfex_z3e_transparent_blit_32", fallback: null },
   28: { name: "gradient_triangle_32", primary: "kwfex_z3e_dibdrv_dispatch_batch_v2", fallback: null },
   29: { name: "patblt_invert_32", primary: "kwfex_z3e_dibdrv_dispatch_batch_v2", fallback: null },
+  30: { name: "transparent_stretch_32", primary: "kwfex_z3e_dibdrv_dispatch_batch_v2", fallback: null },
+  31: { name: "blend_24", primary: "kwfex_z3e_dibdrv_dispatch_batch_v2", fallback: null },
 });
 
 /* Ready-to-wire arm slot for C1 #116's 2-stage auto-hoist + auto-SIMD artifact */
