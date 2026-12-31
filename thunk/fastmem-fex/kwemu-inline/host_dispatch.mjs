@@ -244,6 +244,12 @@ const quietTimingProof = Object.fromEntries([1, 2].map((op) => [String(op), {
   dispatchWallNs: 0n,
   wasmExecNs: 0n,
   instanceSetupNs: 0n,
+  adapterResetNs: 0n,
+  layoutAttestationNs: 0n,
+  privateMemoryResetNs: 0n,
+  guestFaultResetNs: 0n,
+  inlineStatsSetupNs: 0n,
+  otherSetupNs: 0n,
   diagnosticOverheadNs: 0n,
   otherHostNs: 0n,
   tlbPrebindHostNs: 0n,
@@ -917,23 +923,54 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
     binding: null, smcWitness: null, outputSha256: null,
     quietTimed,
-    wasmExecNs: 0n, instanceSetupNs: 0n, tlbPrebindHostNs: 0n };
+    wasmExecNs: 0n, instanceSetupNs: 0n, tlbPrebindHostNs: 0n,
+    setupPhases: {
+      adapterResetNs: 0n,
+      layoutAttestationNs: 0n,
+      privateMemoryResetNs: 0n,
+      guestFaultResetNs: 0n,
+      inlineStatsSetupNs: 0n,
+      otherSetupNs: 0n,
+    },
+  };
   let unbindTlb = null;
   try {
     let body;
     const setupStarted = process.hrtime.bigint();
     const setupWasmBefore = active.wasmExecNs;
     try {
+      // Subphase clocks are limited to the quiet pair; diagnostic boot timing
+      // and behavior remain unchanged.
+      let phaseStarted = quietTimed ? process.hrtime.bigint() : 0n;
       kernelExport('kwfex_gva_reset_v1', [cpu]);
       stats.adapterResets++;
+      if (quietTimed)
+        active.setupPhases.adapterResetNs += process.hrtime.bigint() - phaseStarted;
+
+      phaseStarted = quietTimed ? process.hrtime.bigint() : 0n;
       const layout = readDispatchLayout(kernel, memory, cpu);
       active.layout = layout;
       if (!layoutPrinted) {
         process.stderr.write(`KWFEX_INLINE_LAYOUT profile=${profile} ${JSON.stringify(layout)}\n`);
         layoutPrinted = true;
       }
+      if (quietTimed)
+        active.setupPhases.layoutAttestationNs += process.hrtime.bigint() - phaseStarted;
+
+      phaseStarted = quietTimed ? process.hrtime.bigint() : 0n;
+      const memorySetupWasmBefore = active.wasmExecNs;
       body = instantiateOrReuse(kernel, memory, cpu);
+      if (quietTimed)
+        active.setupPhases.privateMemoryResetNs +=
+          process.hrtime.bigint() - phaseStarted -
+          (active.wasmExecNs - memorySetupWasmBefore);
+
+      phaseStarted = quietTimed ? process.hrtime.bigint() : 0n;
       body.exports.kwfex_guestva_reset_fault();
+      if (quietTimed)
+        active.setupPhases.guestFaultResetNs += process.hrtime.bigint() - phaseStarted;
+
+      phaseStarted = quietTimed ? process.hrtime.bigint() : 0n;
       if (mode === 'd' && (!quietTimed || occurrence === 2))
         body.exports.kwfex_inline_reset_stats();
       if (mode === 'd' && quietTimed) {
@@ -942,10 +979,23 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         if (quiet.dispatches === 0 && quiet.inlineStatsBefore === null)
           quiet.inlineStatsBefore = readQuietInlineStats(body.exports);
       }
+      if (quietTimed)
+        active.setupPhases.inlineStatsSetupNs += process.hrtime.bigint() - phaseStarted;
     } finally {
       const setupElapsed = process.hrtime.bigint() - setupStarted;
       const setupWasmElapsed = active.wasmExecNs - setupWasmBefore;
-      active.instanceSetupNs += setupElapsed - setupWasmElapsed;
+      const setupWithoutTimedWasm = setupElapsed - setupWasmElapsed;
+      if (quietTimed) {
+        const attributedSetup = active.setupPhases.adapterResetNs +
+          active.setupPhases.layoutAttestationNs +
+          active.setupPhases.privateMemoryResetNs +
+          active.setupPhases.guestFaultResetNs +
+          active.setupPhases.inlineStatsSetupNs;
+        active.setupPhases.otherSetupNs = setupWithoutTimedWasm - attributedSetup;
+        assert.ok(active.setupPhases.otherSetupNs >= 0n,
+          'setup subphase attribution exceeded instanceSetupNs');
+      }
+      active.instanceSetupNs += setupWithoutTimedWasm;
     }
     if (mode === 'd') {
       const bindTlb = body.exports.kwfex_inline_bind_tlb;
@@ -1140,6 +1190,12 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       quiet.dispatchWallNs += dispatchWallNs;
       quiet.wasmExecNs += active.wasmExecNs;
       quiet.instanceSetupNs += active.instanceSetupNs;
+      quiet.adapterResetNs += active.setupPhases.adapterResetNs;
+      quiet.layoutAttestationNs += active.setupPhases.layoutAttestationNs;
+      quiet.privateMemoryResetNs += active.setupPhases.privateMemoryResetNs;
+      quiet.guestFaultResetNs += active.setupPhases.guestFaultResetNs;
+      quiet.inlineStatsSetupNs += active.setupPhases.inlineStatsSetupNs;
+      quiet.otherSetupNs += active.setupPhases.otherSetupNs;
       quiet.diagnosticOverheadNs += diagnosticOverheadNs;
       quiet.otherHostNs += otherHostNs;
       quiet.tlbPrebindHostNs += active.tlbPrebindHostNs;

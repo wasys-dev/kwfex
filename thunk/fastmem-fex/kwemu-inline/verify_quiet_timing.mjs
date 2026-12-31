@@ -99,6 +99,11 @@ for (const op of [1, 2]) {
       `${mode}/${name}: no committed output bytes`);
     assert.match(proof.outputSha256 ?? '', /^[0-9a-f]{64}$/,
       `${mode}/${name}: final output digest missing`);
+    for (const field of ['adapterResetNs', 'layoutAttestationNs',
+      'privateMemoryResetNs', 'guestFaultResetNs', 'inlineStatsSetupNs',
+      'otherSetupNs'])
+      assert.match(String(proof[field]), /^\d+$/,
+        `${mode}/${name}: quiet setup summary lacks ${field}`);
     for (const field of ['readHits', 'writeHits', 'pageSliceHits', 'pageSliceMisses'])
       assert.match(String(proof[field]), /^\d+$/,
         `${mode}/${name}: quiet summary lacks ${field}`);
@@ -143,7 +148,15 @@ for (const op of [1, 2]) {
   assert.equal(BigInt(d.dispatchWallNs), BigInt(d.wasmExecNs) +
     BigInt(d.instanceSetupNs) + BigInt(d.diagnosticOverheadNs) +
     BigInt(d.otherHostNs), `${name} D phase buckets do not add`);
+  for (const [mode, proof] of [['C', c], ['D', d]]) {
+    const setupSubphaseTotal = ['adapterResetNs', 'layoutAttestationNs',
+      'privateMemoryResetNs', 'guestFaultResetNs', 'inlineStatsSetupNs',
+      'otherSetupNs'].reduce((sum, field) => sum + BigInt(proof[field]), 0n);
+    assert.equal(setupSubphaseTotal, BigInt(proof.instanceSetupNs),
+      `${name} ${mode} setup subphases do not add to instanceSetupNs`);
+  }
   console.log(`KWFEX_INLINE_QUIET_TIMING_PARITY profile=up64 op=${name} iterations=64 C_dispatch_wall_ns=${c.dispatchWallNs} D_dispatch_wall_ns=${d.dispatchWallNs} C_wasm_exec_ns=${c.wasmExecNs} D_wasm_exec_ns=${d.wasmExecNs} C_setup_ns=${c.instanceSetupNs} D_setup_ns=${d.instanceSetupNs} C_diagnostic_ns=${c.diagnosticOverheadNs} D_diagnostic_ns=${d.diagnosticOverheadNs} C_other_host_ns=${c.otherHostNs} D_other_host_ns=${d.otherHostNs} D_prebind_host_ns=${d.tlbPrebindHostNs} output_bytes=${c.outputBytes} output_sha256=${c.outputSha256} D_operation_guestva_imports=${d.operationGuestAccessImports} D_operation_tlb_callbacks=${d.operationTlbBindingCallbacks} D_inline_read_hits=${d.readHits} D_inline_write_hits=${d.writeHits} D_full_run_inline_write_hits=${inline.stats.writeHits} D_writeback=checked-kernel-copy D_page_slice_hits=${d.pageSliceHits} D_page_slice_misses=${d.pageSliceMisses}`);
+  console.log(`KWFEX_INLINE_SETUP_PHASE_SUMMARY profile=up64 op=${name} iterations=64 C_adapter_reset_ns=${c.adapterResetNs} D_adapter_reset_ns=${d.adapterResetNs} C_layout_attestation_ns=${c.layoutAttestationNs} D_layout_attestation_ns=${d.layoutAttestationNs} C_private_memory_reset_ns=${c.privateMemoryResetNs} D_private_memory_reset_ns=${d.privateMemoryResetNs} C_guest_fault_reset_ns=${c.guestFaultResetNs} D_guest_fault_reset_ns=${d.guestFaultResetNs} C_inline_stats_setup_ns=${c.inlineStatsSetupNs} D_inline_stats_setup_ns=${d.inlineStatsSetupNs} C_other_setup_ns=${c.otherSetupNs} D_other_setup_ns=${d.otherSetupNs} C_setup_total_ns=${c.instanceSetupNs} D_setup_total_ns=${d.instanceSetupNs}`);
   console.log(`KWFEX_INLINE_QUIET_RESIDENT_SUMMARY profile=up64 op=${name} iterations=64 quiet_C_elapsed_ns=${cTiming.elapsedNs} quiet_D_elapsed_ns=${dTiming.elapsedNs} quiet_C_over_D=${guestSpeedup.toFixed(2)}x quiet_C_dispatch_wall_ns=${c.dispatchWallNs} quiet_D_dispatch_wall_ns=${d.dispatchWallNs} quiet_wasmExec_C_over_D=${wasmSpeedup.toFixed(2)}x output_bytes=${c.outputBytes} output_sha256=${c.outputSha256}`);
 }
 console.log('KWFEX_INLINE_QUIET_TIMING_PASS profile=up64 checked=64/64 inline=64/64 sha256=matched full_snapshot_reset=verified full_run_inline_read_write=verified halt=0');
