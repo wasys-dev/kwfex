@@ -417,13 +417,17 @@ for (const [profile, layout, isMem64] of [["up64", DEFAULT_TLB_LAYOUT, true], ["
   ok(bindCalls > 0 && guestCalls > 0,
     `${profile}: after unbind_tlb(), tlb_valid=0 is re-queried and strictly respected (bind=${bindCalls} guest=${guestCalls})`);
 
-  /* (c) Bound invalid context (valid=0) -> 0 binding imports, falls back to C! */
+  /* (c) Bound invalid context (valid=0) -> falls back to C with 0 inline hits;
+   *     first slow-path op clears cached_bound=0 and honestly re-queries tlb_valid() (bindCalls > 0). */
+  inst.exports.kwfex_inline_reset_stats();
   tlbValid = 0; guestCalls = 0; bindCalls = 0;
   inst.exports.kwfex_inline_bind_tlb(tlbRBase, tlbWBase, 0);
   try {
-    inst.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, 0, va);
-    ok(bindCalls === 0 && guestCalls > 0,
-      `${profile}: bind_tlb(..., 0) uses 0 binding imports and falls back cleanly to C`);
+    const rcInv = inst.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, 0, va);
+    const rHitsInv = Number(inst.exports.kwfex_inline_stats(0));
+    const wHitsInv = Number(inst.exports.kwfex_inline_stats(1));
+    ok(rcInv === 0 && guestCalls > 0 && rHitsInv === 0 && wHitsInv === 0 && bindCalls > 0,
+      `${profile}: bind_tlb(..., 0) falls back to C with 0 inline hits and clears cached_bound on slow path (bind=${bindCalls} guest=${guestCalls})`);
   } finally {
     inst.exports.kwfex_inline_unbind_tlb();
   }
