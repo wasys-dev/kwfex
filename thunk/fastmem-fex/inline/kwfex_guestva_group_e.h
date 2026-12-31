@@ -224,6 +224,10 @@ __attribute__((import_module("kwfex_backing_raw"), import_name("load_v128")))
 extern v128_t kwfex_back_load_v128(uint64_t off);
 __attribute__((import_module("kwfex_backing_raw"), import_name("store_v128")))
 extern void kwfex_back_store_v128(uint64_t off, v128_t val);
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_v64")))
+extern v128_t kwfex_back_load_v64(uint64_t off);
+__attribute__((import_module("kwfex_backing_raw"), import_name("store_v64")))
+extern void kwfex_back_store_v64(uint64_t off, v128_t val);
 #endif
 
 __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))

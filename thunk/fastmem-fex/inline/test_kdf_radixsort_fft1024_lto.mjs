@@ -7,7 +7,7 @@
  *        Cross-checked bit-for-bit against node:crypto.hkdfSync('sha256')
  *        (96 B OKM) AND node:crypto.pbkdf2Sync(..., 1000, 64, 'sha256'),
  *        plus COW_RO=-5 / code_flag=-6 zero-mutation!
- *   2. Zero-Copy 4-Pass LSD Radix Sort (portable_radix_sort_u32_guestva):
+ *   2. Zero-Copy 4-Pass LSD Radix Sort (portable_radix_sort_lsd64k_guestva):
  *        16,384 u32 keys (64 KiB) sorted bit-exact vs JS reference, <= 4
  *        slice hits, COW_RO=-5 / code_flag=-6 zero-mutation!
  *   3. SIMD f32x4 1024-Point Cooley-Tukey Radix-2 Complex FFT
@@ -245,13 +245,13 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
 
   /* --- 2. 16,384 u32 LSD Radix Sort --- */
   ex.kwfex_inline_reset_stats();
-  ok(ex.portable_radix_sort_u32_guestva(VA_RDX_DST, VA_RDX_SRC, RN) === 0 &&
+  ok(ex.portable_radix_sort_lsd64k_guestva(VA_RDX_DST, VA_RDX_SRC, RN) === 0 &&
      sha256Hex(h.readBytes(VA_RDX_DST, RN * 4)) === expRadixSha,
     `${label} radix sort 16,384 u32 exact`);
   const rdxHits = Number(ex.kwfex_inline_stats(8));
   ok(rdxHits <= 4, `${label} radix sort slice hits (${rdxHits}) <= 4`);
-  ok(ex.portable_radix_sort_u32_guestva(VA_COW_BUF, VA_RDX_SRC, 4096) === -5 &&
-     ex.portable_radix_sort_u32_guestva(VA_CODE_BUF, VA_RDX_SRC, 4096) === -6 &&
+  ok(ex.portable_radix_sort_lsd64k_guestva(VA_COW_BUF, VA_RDX_SRC, 4096) === -5 &&
+     ex.portable_radix_sort_lsd64k_guestva(VA_CODE_BUF, VA_RDX_SRC, 4096) === -6 &&
      isFaultBufUntouched(VA_COW_BUF, 0x11, 0x33) &&
      isFaultBufUntouched(VA_CODE_BUF, 0x22, 0x44),
     `${label} radix sort COW_RO=-5 / code_flag=-6 zero mutation`);

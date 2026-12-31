@@ -11567,7 +11567,7 @@ int32_t portable_memmem_v128_guestva(
  * Z3_KDF_RADIXSORT_FFT1024_LTO_CHECK:
  *   1. portable_kdf_sha256_guestva: RFC 5869 HKDF-SHA256 (mode=0) &
  *      RFC 8018 PBKDF2-HMAC-SHA256 (mode=1) reusing z3_sha256_* (0 B staging).
- *   2. portable_radix_sort_u32_guestva: 4-pass stable LSD radix sort over
+ *   2. portable_radix_sort_lsd64k_guestva: 4-pass stable LSD radix sort over
  *      16,384 u32 keys (64 KiB) via private scratch + bulk page_slice spans.
  *   3. portable_fft1024_v128_guestva: 1024-pt Cooley-Tukey radix-2 complex FFT
  *      in pure f32x4 SIMD (0 extract_lane/replace_lane, GuestVA twiddle table).
@@ -11671,7 +11671,7 @@ int32_t portable_kdf_sha256_guestva(
 static uint32_t z3_radix_a[16384];
 static uint32_t z3_radix_b[16384];
 
-int32_t portable_radix_sort_u32_guestva(uint64_t dst_va, uint64_t src_va, int32_t count) {
+int32_t portable_radix_sort_lsd64k_guestva(uint64_t dst_va, uint64_t src_va, int32_t count) {
   if (count < 0 || count > 16384) return -KWFEX_GVA_ST_OVERFLOW;
   if (count == 0) return KWFEX_GVA_ST_OK;
   int32_t bytes = count * 4;

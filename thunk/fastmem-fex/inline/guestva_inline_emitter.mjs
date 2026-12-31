@@ -103,6 +103,8 @@ const BACKING_RAW_SPECS = Object.freeze({
   store_f64:  { params: [0x7e, 0x7c], results: [], kind: "store", op: 0x39, align: 3, valType: 0x7c },
   load_v128:  { params: [0x7e], results: [0x7b], kind: "vload",  sub: 0,  align: 0 },
   store_v128: { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 11, align: 0, valType: 0x7b },
+  load_v64:   { params: [0x7e], results: [0x7b], kind: "vload",  sub: 93, align: 0 },
+  store_v64:  { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 91, align: 0, valType: 0x7b, lane: 0 },
   copy_b2b:   { params: [0x7e, 0x7e, 0x7f], results: [], kind: "bcopy" },
   copy_b2p:   { params: [0x7f, 0x7e, 0x7f], results: [], kind: "copy_b2p" },
   copy_p2b:   { params: [0x7e, 0x7f, 0x7f], results: [], kind: "copy_p2b" },
@@ -3815,7 +3817,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         return [...(isMem64 ? [] : [0xa7]), 0xfd, ...encU32(sp.sub), ...encMemArg(0, backingMemIdx, 0n)];
       }
       if (sp.kind === "store" || sp.kind === "vstore") {
-        const memOp = sp.kind === "store" ? [sp.op, ...encMemArg(0, backingMemIdx, 0n)] : [0xfd, ...encU32(sp.sub), ...encMemArg(0, backingMemIdx, 0n)];
+        const memOp = sp.kind === "store"
+          ? [sp.op, ...encMemArg(0, backingMemIdx, 0n)]
+          : [0xfd, ...encU32(sp.sub), ...encMemArg(0, backingMemIdx, 0n), ...(sp.lane !== undefined ? [sp.lane] : [])];
         if (isMem64) return memOp;
         const tv = getTmp(sp.valType);
         return [0x21, ...encU32(tv), 0xa7, 0x20, ...encU32(tv), ...memOp];
