@@ -1243,6 +1243,73 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 35u && req.num_rects == 1u) {
+    /* Exact 8bpp indexed palette -> 32bpp XRGB8888/BGRA8888 oracle
+     * (matching convert_pal8_to_32_bsc / op 44):
+     *   src_buf = pal[256] (1024 B) + indices[], sca=alpha_mode(0=0x00, 1=keep, 2=0xff). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int am = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || src_len < 1024u || am < 0 || am > 2) {
+      rc = 1u;
+    } else {
+      uint32_t pal[256];
+      memcpy(pal, src_buf, 1024u);
+      for (int i = 0; i < 256; ++i) {
+        if (am == 0) {
+          pal[i] &= 0x00ffffffu;
+        } else if (am == 2) {
+          pal[i] |= 0xff000000u;
+        }
+      }
+      const uint8_t *idx_base = src_buf + 1024u;
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint8_t *sr = idx_base + src_row0 + (ptrdiff_t)y * req.src.stride;
+        for (int x = 0; x < w; ++x) {
+          d32[x] = pal[sr[x]];
+        }
+      }
+    }
+  }
+  else if (req.variant == 36u && req.num_rects == 1u) {
+    /* Exact BGRA32 premultiply (sca=0) / unpremultiply (sca=1) oracle
+     * (matching premul_alpha_32_bsc / unpremul_alpha_32_bsc / op 45). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || (mode != 0 && mode != 1)) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t px = s32[x];
+          const uint32_t a = px >> 24;
+          if (mode == 0) {
+            const uint32_t b = ((px & 0xffu) * a + 127u) / 255u;
+            const uint32_t g = (((px >> 8) & 0xffu) * a + 127u) / 255u;
+            const uint32_t r = (((px >> 16) & 0xffu) * a + 127u) / 255u;
+            d32[x] = b | (g << 8) | (r << 16) | (a << 24);
+          } else {
+            if (a == 0u) {
+              d32[x] = 0u;
+            } else if (a == 255u) {
+              d32[x] = px;
+            } else {
+              const uint32_t half = a >> 1;
+              uint32_t b = ((px & 0xffu) * 255u + half) / a;
+              uint32_t g = (((px >> 8) & 0xffu) * 255u + half) / a;
+              uint32_t r = (((px >> 16) & 0xffu) * 255u + half) / a;
+              if (b > 255u) b = 255u;
+              if (g > 255u) g = 255u;
+              if (r > 255u) r = 255u;
+              d32[x] = b | (g << 8) | (r << 16) | (a << 24);
+            }
+          }
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

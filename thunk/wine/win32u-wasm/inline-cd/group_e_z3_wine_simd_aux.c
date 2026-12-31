@@ -2745,26 +2745,31 @@ static inline uint32_t premul_px_scalar(uint32_t spx) {
 
 /* 8 px/iter pure-horizontal -msimd128 straight-to-premultiplied BGRA32 alpha conversion:
  *   c' = (c * a + 127) / 255 via exact div255_round_u16x8; byte 3 (alpha) preserved verbatim!
- * Supports BOTH in-place (dst_va == src_va && dst_stride == src_stride) and out-of-place
- * (strict alias-overlap reject rc=1). ZERO extract_lane/replace_lane! */
-__attribute__((visibility("default")))
-int32_t kwfex_z3e_premul_alpha_32(
+ * Supports BOTH in-place and out-of-place (strict alias-overlap reject rc=1). */
+__attribute__((noinline))
+static int32_t premul_alpha_32_bsc(
     uint64_t dst_va, int32_t dst_stride,
     uint64_t src_va, int32_t src_stride,
-    int32_t w, int32_t h) {
+    int32_t w, int32_t h,
+    gva_batch_span_cache_t *bsc) {
   if (w <= 0 || h <= 0 || (dst_stride & 3) != 0 || (src_stride & 3) != 0) return 2;
   const int32_t row_bytes = w * 4;
   const int in_place = (dst_va == src_va && dst_stride == src_stride);
-  int32_t prc = simd_preflight_w(dst_va, row_bytes, h, dst_stride);
+  int32_t prc = batch_preflight_w(bsc, dst_va, row_bytes, h, dst_stride);
   if (prc < 0) return prc;
   if (!in_place) {
-    prc = simd_preflight_r(src_va, row_bytes, h, src_stride);
+    prc = batch_preflight_r(bsc, src_va, row_bytes, h, src_stride);
     if (prc < 0) return prc;
   }
   const v128_t v_amask = wasm_i32x4_splat((int32_t)0xff000000u);
   const int32_t is_contig = (dst_stride == row_bytes && src_stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, is_contig ? rlen : row_bytes, rows, dst_stride, bsc);
+  if (!in_place) {
+    gva_sc_init_bsc(&s_sc, src_va, is_contig ? rlen : row_bytes, rows, src_stride, bsc);
+  }
   for (int32_t y = 0; y < rows; ++y) {
     uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride);
     uint64_t s_va = src_va + (uint64_t)((int64_t)y * (int64_t)src_stride);
@@ -2773,11 +2778,11 @@ int32_t kwfex_z3e_premul_alpha_32(
       uint64_t d = 0, s = 0;
       int32_t n = 0;
       if (in_place) {
-        n = gva_ps_write_span(d_va, rem, &d);
+        n = gva_sc_write(&d_sc, d_va, rem, &d);
         s = d;
       } else {
         uint64_t offs[2];
-        n = gva_ps_rw_span(d_va, s_va, rem, offs);
+        n = gva_sc_rw(&d_sc, &s_sc, d_va, s_va, rem, offs);
         d = offs[0]; s = offs[1];
       }
       if (n < 4) return 1;
@@ -2820,36 +2825,44 @@ int32_t kwfex_z3e_premul_alpha_32(
   return 0;
 }
 
-/* 8-bpp indexed-palette -> 32-bpp BGRA8888 (rgbReserved masked to 0x00, matching
- * Wine 11.0 primitives.c convert_to_8888 case 8):
- *   - Stages the 256-entry (1024 B) palette ONCE via page_slice_read_span into aligned
- *     private stack (0 per-pixel GuestVA palette lookups, handles cross-page pal_va!)
- *   - Rejects dst vs src AND dst vs pal same-physical-page overlap (rc=1, 0 writes!)
- *   - ZERO extract_lane/replace_lane! */
 __attribute__((visibility("default")))
-int32_t kwfex_z3e_convert_8_to_8888(
+int32_t kwfex_z3e_premul_alpha_32(
     uint64_t dst_va, int32_t dst_stride,
     uint64_t src_va, int32_t src_stride,
-    uint64_t pal_va, int32_t w, int32_t h) {
-  if (w <= 0 || h <= 0 || (dst_stride & 3) != 0) return 2;
+    int32_t w, int32_t h) {
+  return premul_alpha_32_bsc(dst_va, dst_stride, src_va, src_stride, w, h, NULL);
+}
+
+/* 8-bpp indexed-palette -> 32-bpp XRGB8888/BGRA8888 (alpha_mode: 0=0x00, 1=keep, 2=0xff).
+ * Stages 256-entry palette once via hoisted gva_span_cache_t; 4:1 dual-cursor pixel loop. */
+__attribute__((noinline))
+static int32_t convert_pal8_to_32_bsc(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t src_va, int32_t src_stride,
+    uint64_t pal_va, int32_t w, int32_t h,
+    int32_t alpha_mode,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || (dst_stride & 3) != 0 || alpha_mode < 0 || alpha_mode > 2) return 2;
   const int32_t d_rb = w * 4;
-  int32_t prc = simd_preflight_w(dst_va, d_rb, h, dst_stride);
+  int32_t prc = batch_preflight_w(bsc, dst_va, d_rb, h, dst_stride);
   if (prc < 0) return prc;
-  prc = simd_preflight_r(src_va, w, h, src_stride);
+  prc = batch_preflight_r(bsc, src_va, w, h, src_stride);
   if (prc < 0) return prc;
-  prc = gva_preflight_read_span(pal_va, UINT64_C(1024));
+  prc = batch_preflight_r(bsc, pal_va, 1024, 1, 0);
   if (prc < 0) return prc;
 
-  /* Stage full 256-entry palette once, checking dst first slice vs pal overlap. */
+  gva_span_cache_t d_chk_sc, p_sc;
+  gva_sc_init_bsc(&d_chk_sc, dst_va, d_rb, h, dst_stride, bsc);
+  gva_sc_init_bsc(&p_sc, pal_va, 1024, 1, 0, bsc);
   uint64_t chk_d = 0;
-  const int32_t chk_dn = gva_ps_write_span(dst_va, d_rb, &chk_d);
+  const int32_t chk_dn = gva_sc_write(&d_chk_sc, dst_va, d_rb, &chk_d);
   _Alignas(16) uint32_t pal[256];
   uint8_t *pal_b = (uint8_t *)pal;
   int32_t p_rem = 1024;
   uint64_t p_cur = pal_va;
   while (p_rem > 0) {
     uint64_t p_off = 0;
-    const int32_t pn = gva_ps_read_span(p_cur, p_rem, &p_off);
+    const int32_t pn = gva_sc_read(&p_sc, p_cur, p_rem, &p_off);
     if (pn <= 0) return pn < 0 ? pn : 1;
     if (chk_dn >= 4 && chk_d + (uint64_t)(uint32_t)chk_dn > p_off && p_off + (uint64_t)(uint32_t)pn > chk_d) {
       return 1;
@@ -2862,17 +2875,26 @@ int32_t kwfex_z3e_convert_8_to_8888(
     p_cur += (uint64_t)(uint32_t)pn;
     p_rem -= pn;
   }
-  const v128_t v_rgb = wasm_i32x4_splat(0x00ffffff);
-  for (int32_t i = 0; i < 256; i += 4) {
-    wasm_v128_store(&pal[i], wasm_v128_and(wasm_v128_load(&pal[i]), v_rgb));
+  if (alpha_mode == 0) {
+    const v128_t v_rgb = wasm_i32x4_splat(0x00ffffff);
+    for (int32_t i = 0; i < 256; i += 4) {
+      wasm_v128_store(&pal[i], wasm_v128_and(wasm_v128_load(&pal[i]), v_rgb));
+    }
+  } else if (alpha_mode == 2) {
+    const v128_t v_a = wasm_i32x4_splat((int32_t)0xff000000u);
+    for (int32_t i = 0; i < 256; i += 4) {
+      wasm_v128_store(&pal[i], wasm_v128_or(wasm_v128_load(&pal[i]), v_a));
+    }
   }
 
   const int32_t is_contig = (dst_stride == d_rb && src_stride == w && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
+  gva_dual_cursor_t dc;
+  gva_dc_init_2d_bsc(&dc, dst_va, is_contig ? rpx * 4 : d_rb, rows, dst_stride,
+                     src_va, is_contig ? rpx : w, src_stride, bsc);
   for (int32_t y = 0; y < rows; ++y) {
-    gva_dual_cursor_t dc;
-    gva_dc_init(&dc, dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride),
+    gva_dc_seek(&dc, dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride),
                      src_va + (uint64_t)((int64_t)y * (int64_t)src_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
@@ -2883,8 +2905,8 @@ int32_t kwfex_z3e_convert_8_to_8888(
       if (erc < 0) return erc;
       if (erc == 2) {
         uint64_t d0 = 0, s0 = 0;
-        if (gva_ps_write(dc.d_va, 4, &d0) < 4) return 1;
-        if (gva_ps_read(dc.s_va, 1, &s0) < 1) return 1;
+        if (gva_sc_write(&dc.d_sc, dc.d_va, 4, &d0) < 4) return 1;
+        if (gva_sc_read(&dc.s_sc, dc.s_va, 1, &s0) < 1) return 1;
         if (d0 + 4u > s0 && s0 + 1u > d0) return 1;
         back_store_u32(d0, pal[back_load_u8(s0) & 0xffu]);
         dc.d_va += 4u; dc.s_va += 1u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
@@ -2913,6 +2935,14 @@ int32_t kwfex_z3e_convert_8_to_8888(
     }
   }
   return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_convert_8_to_8888(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t src_va, int32_t src_stride,
+    uint64_t pal_va, int32_t w, int32_t h) {
+  return convert_pal8_to_32_bsc(dst_va, dst_stride, src_va, src_stride, pal_va, w, h, 0, NULL);
 }
 
 /* 64 B/iter 4x-unrolled v128 vertical top-down <-> bottom-up 32-bpp DIB flip:
@@ -6309,21 +6339,21 @@ static inline uint32_t unpremul_px_scalar(uint32_t spx) {
 
 /* 4 px/iter pure-horizontal SIMD128 unpremultiply BGRA32 (inverse of premul_alpha_32).
  * Exact for ALL (c, a) in [0..255]x[0..255]: a==0 -> 0, a==255 -> unchanged,
- * else min(255, (c*255 + (a>>1)) / a) via exact f32x4.div + 1/1024 rounding bias.
- * Supports in-place & out-of-place (alias reject rc=1). ZERO extract_lane/replace_lane! */
-__attribute__((visibility("default")))
-int32_t kwfex_z3e_unpremul_alpha_32(
+ * else min(255, (c*255 + (a>>1)) / a) via exact f32x4.div + 1/1024 rounding bias. */
+__attribute__((noinline))
+static int32_t unpremul_alpha_32_bsc(
     uint64_t dst_va, int32_t d_stride,
     uint64_t src_va, int32_t s_stride,
-    int32_t w, int32_t h) {
+    int32_t w, int32_t h,
+    gva_batch_span_cache_t *bsc) {
   if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) ||
       (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
   const int32_t row_bytes = w * 4;
   const int in_place = (dst_va == src_va && d_stride == s_stride);
-  int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, row_bytes, h);
+  int32_t prc = batch_preflight_w(bsc, dst_va, row_bytes, h, d_stride);
   if (prc < 0) return prc;
   if (!in_place) {
-    prc = gva_preflight_rect_read(src_va, (int64_t)s_stride, row_bytes, h);
+    prc = batch_preflight_r(bsc, src_va, row_bytes, h, s_stride);
     if (prc < 0) return prc;
   }
   const v128_t vm_ff = wasm_i32x4_splat(0xff);
@@ -6334,6 +6364,11 @@ int32_t kwfex_z3e_unpremul_alpha_32(
   const int32_t is_contig = (d_stride == row_bytes && s_stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, is_contig ? rlen : row_bytes, rows, d_stride, bsc);
+  if (!in_place) {
+    gva_sc_init_bsc(&s_sc, src_va, is_contig ? rlen : row_bytes, rows, s_stride, bsc);
+  }
   for (int32_t y = 0; y < rows; ++y) {
     uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
     uint64_t s_va = src_va + (uint64_t)((int64_t)y * (int64_t)s_stride);
@@ -6342,11 +6377,11 @@ int32_t kwfex_z3e_unpremul_alpha_32(
       uint64_t d = 0, s = 0;
       int32_t n = 0;
       if (in_place) {
-        n = gva_ps_write_span(d_va, rem, &d);
+        n = gva_sc_write(&d_sc, d_va, rem, &d);
         s = d;
       } else {
         uint64_t offs[2];
-        n = gva_ps_rw_span(d_va, s_va, rem, offs);
+        n = gva_sc_rw(&d_sc, &s_sc, d_va, s_va, rem, offs);
         d = offs[0]; s = offs[1];
       }
       if (n < 4) return 1;
@@ -6382,6 +6417,14 @@ int32_t kwfex_z3e_unpremul_alpha_32(
     }
   }
   return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_unpremul_alpha_32(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t w, int32_t h) {
+  return unpremul_alpha_32_bsc(dst_va, d_stride, src_va, s_stride, w, h, NULL);
 }
 
 __attribute__((noinline))
@@ -11006,6 +11049,12 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return nv12_to_bgra32_bsc(dst, d_str, src, s_str, mask, m_str, w, h, a0, a1, bsc);
     case KWFEX_DIBDRV_OP_EXT_BILINEAR_STR_32:
       return bilinear_stretch_32_bsc(dst, d_str, src, s_str, w, h, sw, sh, bsc);
+    case KWFEX_DIBDRV_OP_EXT_CONVERT_PAL8_TO_32:
+      return convert_pal8_to_32_bsc(dst, d_str, src, s_str, mask, w, h, a0, bsc);
+    case KWFEX_DIBDRV_OP_EXT_PREMUL_UNPREMUL_32:
+      if (a0 == 0) return premul_alpha_32_bsc(dst, d_str, src, s_str, w, h, bsc);
+      if (a0 == 1) return unpremul_alpha_32_bsc(dst, d_str, src, s_str, w, h, bsc);
+      return KWFEX_Z3E_RC_EINVAL;
     default:
       return KWFEX_Z3E_RC_REJECT_FALLBK;
   }
