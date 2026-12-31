@@ -252,7 +252,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
       `${label}: un-allowlisted 0xfe targeting backing must throw VERIFY_BACKING_ATOMIC`,
     );
     contractChecks++;
-    /* Negative self-verifier proof 2: 0xfe on backing with isShared=false MUST throw VERIFY_BACKING_ATOMIC. */
+    /* Negative self-verifier proof 2a: unmodified shared backing with isShared=false throws VERIFY_BACKING_LIMITS (BigInt-safe error). */
     assert.throws(
       () => verifyEmittedModule(d.wasm, {
         mode: "D",
@@ -265,8 +265,38 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
         isMem64,
         isShared: false,
       }),
+      (err) => err?.code === "VERIFY_BACKING_LIMITS",
+      `${label}: shared backing with isShared=false must throw VERIFY_BACKING_LIMITS`,
+    );
+    contractChecks++;
+    /* Negative self-verifier proof 2b: unshared backing header + 0xfe ops in code MUST throw VERIFY_BACKING_ATOMIC. */
+    const unsharedClone = new Uint8Array(d.wasm);
+    const sigBytes = [...encStr(layout.backing_import_module), ...encStr(layout.backing_import_name), 0x02];
+    let flagPos = -1;
+    for (let i = 0; i <= unsharedClone.length - sigBytes.length - 1; i++) {
+      let match = true;
+      for (let j = 0; j < sigBytes.length; j++) {
+        if (unsharedClone[i + j] !== sigBytes[j]) { match = false; break; }
+      }
+      if (match) { flagPos = i + sigBytes.length; break; }
+    }
+    assert.ok(flagPos > 0 && (unsharedClone[flagPos] & 0x02) !== 0,
+      `${label}: located shared backing import flags byte`);
+    unsharedClone[flagPos] &= ~0x02;
+    assert.throws(
+      () => verifyEmittedModule(unsharedClone, {
+        mode: "D",
+        privateMemIdx: d.report.privateMemIdx,
+        backingMemIdx: d.report.backingMemIdx,
+        inlineHelperDefIdxs: allDefIdxs,
+        atomicHelperDefIdxs: allDefIdxs,
+        backingModule: layout.backing_import_module,
+        backingName: layout.backing_import_name,
+        isMem64,
+        isShared: false,
+      }),
       (err) => err?.code === "VERIFY_BACKING_ATOMIC",
-      `${label}: 0xfe targeting backing with isShared=false must throw VERIFY_BACKING_ATOMIC`,
+      `${label}: 0xfe targeting unshared backing must throw VERIFY_BACKING_ATOMIC`,
     );
     contractChecks++;
   } else {

@@ -786,7 +786,8 @@ export function verifyEmittedModule(emittedBytes, spec) {
       throw new RewriteError("VERIFY_BACKING_IMPORT", `unexpected backing import at memidx=${spec.backingMemIdx}`);
     }
     if (bImp.desc.limits.is64 !== spec.isMem64 || bImp.desc.limits.isShared !== spec.isShared) {
-      throw new RewriteError("VERIFY_BACKING_LIMITS", `backing limits mismatch: ${JSON.stringify(bImp.desc.limits)}`);
+      const limStr = JSON.stringify(bImp.desc.limits, (_, v) => (typeof v === "bigint" ? v.toString() : v));
+      throw new RewriteError("VERIFY_BACKING_LIMITS", `backing limits mismatch: ${limStr}`);
     }
     for (const ds of dataSegs) {
       if (ds.flags !== 1 && ds.memidx !== spec.privateMemIdx) throw new RewriteError("VERIFY_DATA_ON_BACKING", `active data targets mem ${ds.memidx}`);
