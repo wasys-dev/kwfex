@@ -27,6 +27,14 @@ function parseLog(path, mode, arm) {
     text,
     stats: JSON.parse(summaryMatch[3]),
     quiet: JSON.parse(quietLine.slice(quietPrefix.length)),
+    timings: [...text.matchAll(/KWFEX_FT_TIMING arm=(checked|inline) op=([^ ]+) iterations=(\d+) elapsed_ns=(\d+) bytes=(\d+)/g)]
+      .map((match) => ({
+        arm: match[1],
+        op: match[2],
+        iterations: Number(match[3]),
+        elapsedNs: Number(match[4]),
+        bytes: Number(match[5]),
+      })),
   };
 }
 
@@ -73,43 +81,66 @@ assert.ok(Number(checked.stats.operationGuestAccessImports) > 0,
 const names = new Map([[1, 'vkCmdCopyBuffer'], [2, 'vkUpdateDescriptorSets']]);
 for (const op of [1, 2]) {
   const key = String(op);
+  const name = names.get(op);
   const c = checked.quiet[key];
   const d = inline.quiet[key];
-  assert.ok(c && d, `${names.get(op)} quiet timing proof missing`);
+  assert.ok(c && d, `${name} quiet timing proof missing`);
   for (const [mode, proof] of [['c', c], ['d', d]]) {
     assert.equal(Number(proof.dispatches), 64,
-      `${mode}/${names.get(op)}: quiet timed dispatch count changed`);
+      `${mode}/${name}: quiet timed dispatch count changed`);
     assert.equal(Number(proof.completed), 64,
-      `${mode}/${names.get(op)}: a quiet timed dispatch failed`);
+      `${mode}/${name}: a quiet timed dispatch failed`);
     assert.equal(Number(proof.lastOccurrence), 65,
-      `${mode}/${names.get(op)}: final timed occurrence was not observed`);
+      `${mode}/${name}: final timed occurrence was not observed`);
     assert.ok(Number(proof.outputBytes) > 0,
-      `${mode}/${names.get(op)}: no committed output bytes`);
+      `${mode}/${name}: no committed output bytes`);
     assert.match(proof.outputSha256 ?? '', /^[0-9a-f]{64}$/,
-      `${mode}/${names.get(op)}: final output digest missing`);
+      `${mode}/${name}: final output digest missing`);
+    for (const field of ['readHits', 'writeHits', 'pageSliceHits', 'pageSliceMisses'])
+      assert.match(String(proof[field]), /^\d+$/,
+        `${mode}/${name}: quiet summary lacks ${field}`);
   }
   assert.equal(c.outputBytes, d.outputBytes,
-    `${names.get(op)} C/D committed output sizes differ`);
+    `${name} C/D committed output sizes differ`);
   assert.equal(c.outputSha256, d.outputSha256,
-    `${names.get(op)} C/D final committed output digests differ`);
+    `${name} C/D final committed output digests differ`);
   assert.ok(Number(c.operationGuestAccessImports) > 0,
-    `${names.get(op)} checked C did not resolve guest accesses`);
+    `${name} checked C did not resolve guest accesses`);
   assert.equal(Number(d.operationGuestAccessImports), 0,
-    `${names.get(op)} warm D called GuestVA translation imports`);
+    `${name} warm D called GuestVA translation imports`);
   assert.equal(Number(d.operationTlbBindingCallbacks), 0,
-    `${names.get(op)} warm D called TLB binding imports`);
+    `${name} warm D called TLB binding imports`);
   assert.equal(Number(d.operationTlbBaseQueries), 0,
-    `${names.get(op)} warm D queried TLB bases`);
+    `${name} warm D queried TLB bases`);
   assert.equal(Number(d.tlbPrebinds), 64,
-    `${names.get(op)} D host pre-bind count differs from timed dispatches`);
+    `${name} D host pre-bind count differs from timed dispatches`);
   assert.ok(BigInt(d.readHits) > 0n && BigInt(d.writeHits) > 0n,
-    `${names.get(op)} D did not exercise inline reads and writes`);
+    `${name} D did not exercise inline reads and writes`);
+  const cTimingRows = checked.timings.filter((row) => row.op === name);
+  const dTimingRows = inline.timings.filter((row) => row.op === name);
+  assert.equal(cTimingRows.length, 1, `${name}: checked guest timing row missing`);
+  assert.equal(dTimingRows.length, 1, `${name}: inline guest timing row missing`);
+  const cTiming = cTimingRows[0];
+  const dTiming = dTimingRows[0];
+  assert.equal(cTiming.arm, 'checked');
+  assert.equal(dTiming.arm, 'inline');
+  assert.equal(cTiming.iterations, 64, `${name}: checked guest timing count changed`);
+  assert.equal(dTiming.iterations, 64, `${name}: inline guest timing count changed`);
+  assert.equal(cTiming.bytes, dTiming.bytes,
+    `${name}: checked/inline guest timed byte counts differ`);
+  assert.ok(cTiming.elapsedNs > 0 && dTiming.elapsedNs > 0,
+    `${name}: guest timing elapsed value must be positive`);
+  const guestSpeedup = cTiming.elapsedNs / dTiming.elapsedNs;
+  const wasmSpeedup = Number(BigInt(c.wasmExecNs)) / Number(BigInt(d.wasmExecNs));
+  assert.ok(Number.isFinite(guestSpeedup) && Number.isFinite(wasmSpeedup),
+    `${name}: quiet speedup ratio is not finite`);
   assert.equal(BigInt(c.dispatchWallNs), BigInt(c.wasmExecNs) +
     BigInt(c.instanceSetupNs) + BigInt(c.diagnosticOverheadNs) +
-    BigInt(c.otherHostNs), `${names.get(op)} C phase buckets do not add`);
+    BigInt(c.otherHostNs), `${name} C phase buckets do not add`);
   assert.equal(BigInt(d.dispatchWallNs), BigInt(d.wasmExecNs) +
     BigInt(d.instanceSetupNs) + BigInt(d.diagnosticOverheadNs) +
-    BigInt(d.otherHostNs), `${names.get(op)} D phase buckets do not add`);
-  console.log(`KWFEX_INLINE_QUIET_TIMING_PARITY profile=up64 op=${names.get(op)} iterations=64 C_dispatch_wall_ns=${c.dispatchWallNs} D_dispatch_wall_ns=${d.dispatchWallNs} C_wasm_exec_ns=${c.wasmExecNs} D_wasm_exec_ns=${d.wasmExecNs} C_setup_ns=${c.instanceSetupNs} D_setup_ns=${d.instanceSetupNs} C_diagnostic_ns=${c.diagnosticOverheadNs} D_diagnostic_ns=${d.diagnosticOverheadNs} C_other_host_ns=${c.otherHostNs} D_other_host_ns=${d.otherHostNs} D_prebind_host_ns=${d.tlbPrebindHostNs} output_bytes=${c.outputBytes} output_sha256=${c.outputSha256} D_operation_guestva_imports=${d.operationGuestAccessImports} D_operation_tlb_callbacks=${d.operationTlbBindingCallbacks} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_page_slice_hits=${d.pageSliceHits} D_page_slice_misses=${d.pageSliceMisses}`);
+    BigInt(d.otherHostNs), `${name} D phase buckets do not add`);
+  console.log(`KWFEX_INLINE_QUIET_TIMING_PARITY profile=up64 op=${name} iterations=64 C_dispatch_wall_ns=${c.dispatchWallNs} D_dispatch_wall_ns=${d.dispatchWallNs} C_wasm_exec_ns=${c.wasmExecNs} D_wasm_exec_ns=${d.wasmExecNs} C_setup_ns=${c.instanceSetupNs} D_setup_ns=${d.instanceSetupNs} C_diagnostic_ns=${c.diagnosticOverheadNs} D_diagnostic_ns=${d.diagnosticOverheadNs} C_other_host_ns=${c.otherHostNs} D_other_host_ns=${d.otherHostNs} D_prebind_host_ns=${d.tlbPrebindHostNs} output_bytes=${c.outputBytes} output_sha256=${c.outputSha256} D_operation_guestva_imports=${d.operationGuestAccessImports} D_operation_tlb_callbacks=${d.operationTlbBindingCallbacks} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_page_slice_hits=${d.pageSliceHits} D_page_slice_misses=${d.pageSliceMisses}`);
+  console.log(`KWFEX_INLINE_QUIET_RESIDENT_SUMMARY profile=up64 op=${name} iterations=64 quiet_C_elapsed_ns=${cTiming.elapsedNs} quiet_D_elapsed_ns=${dTiming.elapsedNs} quiet_C_over_D=${guestSpeedup.toFixed(2)}x quiet_C_dispatch_wall_ns=${c.dispatchWallNs} quiet_D_dispatch_wall_ns=${d.dispatchWallNs} quiet_wasmExec_C_over_D=${wasmSpeedup.toFixed(2)}x output_bytes=${c.outputBytes} output_sha256=${c.outputSha256}`);
 }
 console.log('KWFEX_INLINE_QUIET_TIMING_PASS profile=up64 checked=64/64 inline=64/64 sha256=matched full_snapshot_reset=verified halt=0');

@@ -229,6 +229,7 @@ const quietTimingProof = Object.fromEntries([1, 2].map((op) => [String(op), {
   dispatches: 0,
   completed: 0,
   lastOccurrence: 0,
+  inlineStatsBefore: null,
   outputBytes: 0,
   outputSha256: null,
   operationGuestAccessImports: 0,
@@ -711,6 +712,23 @@ function collectInlineStats(exports) {
   };
 }
 
+function readQuietInlineStats(exports) {
+  const optionalStat = (index) => {
+    try {
+      return u64(exports.kwfex_inline_stats(index));
+    } catch (error) {
+      if (index === 8 || index === 9) return 0n;
+      throw error;
+    }
+  };
+  return {
+    readHits: optionalStat(0),
+    writeHits: optionalStat(1),
+    pageSliceHits: optionalStat(8),
+    pageSliceMisses: optionalStat(9),
+  };
+}
+
 function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op,
   { quietTimed = false, hashOutput = true } = {}) {
   const outputBase = toIndex(bodyExports.kwfex_ft_out_base(), 'private output base');
@@ -913,6 +931,12 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       body.exports.kwfex_guestva_reset_fault();
       if (mode === 'd' && (!quietTimed || occurrence === 2))
         body.exports.kwfex_inline_reset_stats();
+      if (mode === 'd' && quietTimed) {
+        const quiet = quietTimingProof[String(operation)];
+        assert.ok(quiet, `quiet timing received unsupported operation ${operation}`);
+        if (quiet.dispatches === 0 && quiet.inlineStatsBefore === null)
+          quiet.inlineStatsBefore = readQuietInlineStats(body.exports);
+      }
     } finally {
       const setupElapsed = process.hrtime.bigint() - setupStarted;
       const setupWasmElapsed = active.wasmExecNs - setupWasmBefore;
@@ -1093,10 +1117,20 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       quiet.tlbPrebinds += stats.tlbPrebinds - prebindsBefore;
       if (outputSha256) quiet.outputSha256 = outputSha256;
       if (inlineCall) {
-        quiet.readHits = BigInt(inlineCall.read_hits);
-        quiet.writeHits = BigInt(inlineCall.write_hits);
-        quiet.pageSliceHits = BigInt(inlineCall.page_slice_hits);
-        quiet.pageSliceMisses = BigInt(inlineCall.page_slice_misses);
+        assert.ok(quiet.inlineStatsBefore,
+          'quiet inline counter baseline was not captured');
+        const finalInlineStats = {
+          readHits: BigInt(inlineCall.read_hits),
+          writeHits: BigInt(inlineCall.write_hits),
+          pageSliceHits: BigInt(inlineCall.page_slice_hits),
+          pageSliceMisses: BigInt(inlineCall.page_slice_misses),
+        };
+        for (const name of Object.keys(finalInlineStats)) {
+          assert.ok(finalInlineStats[name] >= quiet.inlineStatsBefore[name],
+            `quiet inline ${name} counter wrapped during the timed loop`);
+          quiet[name] = finalInlineStats[name] - quiet.inlineStatsBefore[name];
+        }
+        quiet.inlineStatsBefore = null;
       }
       quiet.dispatchWallNs += dispatchWallNs;
       quiet.wasmExecNs += active.wasmExecNs;
