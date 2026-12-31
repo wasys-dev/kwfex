@@ -61,7 +61,8 @@ static uint32_t transport_atomics(uint64_t data_va, uint64_t results_va,
 	register uint64_t b __asm__("rbx");
 	register uint64_t c __asm__("rcx");
 	register uint64_t d __asm__("rdx");
-	register uint64_t si __asm__("rsi") = data_va;
+	/* CPUID RSI is request[2] (result_va) in the pinned transport ABI. */
+	register uint64_t si __asm__("rsi") = results_va;
 	register uint64_t di __asm__("rdi") = 2;
 	register uint64_t r8 __asm__("r8") = 0;
 	register uint64_t r9 __asm__("r9") = 0;
