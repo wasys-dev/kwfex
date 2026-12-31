@@ -69,6 +69,16 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   atomic_store_u64:        { params: [0x7e, 0x7e], results: [0x7f] },
   atomic_rmw_add_u32:      { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
   atomic_rmw_add_u64:      { params: [0x7e, 0x7e, 0x7f], results: [0x7f] },
+  atomic_rmw_sub_u32:      { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  atomic_rmw_sub_u64:      { params: [0x7e, 0x7e, 0x7f], results: [0x7f] },
+  atomic_rmw_and_u32:      { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  atomic_rmw_and_u64:      { params: [0x7e, 0x7e, 0x7f], results: [0x7f] },
+  atomic_rmw_or_u32:       { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  atomic_rmw_or_u64:       { params: [0x7e, 0x7e, 0x7f], results: [0x7f] },
+  atomic_rmw_xor_u32:      { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  atomic_rmw_xor_u64:      { params: [0x7e, 0x7e, 0x7f], results: [0x7f] },
+  atomic_rmw_xchg_u32:     { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  atomic_rmw_xchg_u64:     { params: [0x7e, 0x7e, 0x7f], results: [0x7f] },
   atomic_cmpxchg_u32:      { params: [0x7e, 0x7f, 0x7f, 0x7f], results: [0x7f] },
   atomic_cmpxchg_u64:      { params: [0x7e, 0x7e, 0x7e, 0x7f], results: [0x7f] },
 });
@@ -786,7 +796,13 @@ export function verifyEmittedModule(emittedBytes, spec) {
     }
     const allowedBacking = new Set(spec.inlineHelperDefIdxs);
     const allowedBackingAtomic = new Set(spec.atomicHelperDefIdxs || []);
-    const allowedBackingAtomicOps = new Set([0x10, 0x11, 0x17, 0x18, 0x1e, 0x1f, 0x48, 0x49]);
+    const allowedBackingAtomicOps = new Set([
+      0x10, 0x11, 0x17, 0x18,
+      0x1e, 0x1f, 0x25, 0x26,
+      0x2c, 0x2d, 0x33, 0x34,
+      0x3a, 0x3b, 0x41, 0x42,
+      0x48, 0x49,
+    ]);
     let backingLoads = 0, backingStores = 0, backingSimdLoads = 0, backingSimdStores = 0, backingBulkOps = 0, backingAtomicOps = 0, privateOps = 0;
     for (let i = 0; i < codeBodies.length; i++) {
       const r = new Reader(codeBodies[i].expr);
@@ -2897,19 +2913,29 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
             0x41, 0x00, 0x0f,
           ];
         }
-        if (kind === "rmw_add") {
+        const rmwSpec = {
+          rmw_add:  { sh32: 0x1e, sh64: 0x1f, up32: 0x6a, up64: 0x7c },
+          rmw_sub:  { sh32: 0x25, sh64: 0x26, up32: 0x6b, up64: 0x7d },
+          rmw_and:  { sh32: 0x2c, sh64: 0x2d, up32: 0x71, up64: 0x83 },
+          rmw_or:   { sh32: 0x33, sh64: 0x34, up32: 0x72, up64: 0x84 },
+          rmw_xor:  { sh32: 0x3a, sh64: 0x3b, up32: 0x73, up64: 0x85 },
+          rmw_xchg: { sh32: 0x41, sh64: 0x42, up32: null, up64: null },
+        };
+        if (Object.hasOwn(rmwSpec, kind)) {
+          const r = rmwSpec[kind];
+          const upOp = is64 ? r.up64 : r.up32;
           return [
             ...(isShared ? [
               ...emitBackingAddrPrep(L_OFF),
               0x20, 1,
-              0xfe, is64 ? 0x1f : 0x1e, ...memArgA,
+              0xfe, is64 ? r.sh64 : r.sh32, ...memArgA,
               0x21, L_OLD,
             ] : [
               ...emitBackingAddrPrep(L_OFF),
               is64 ? 0x29 : 0x28, ...memArgA,
               0x21, L_OLD,
               ...emitBackingAddrPrep(L_OFF),
-              0x20, L_OLD, 0x20, 1, is64 ? 0x7c : 0x6a,
+              ...(upOp !== null ? [0x20, L_OLD, 0x20, 1, upOp] : [0x20, 1]),
               is64 ? 0x37 : 0x36, ...memArgA,
             ]),
             ...privStoreOld(2),
@@ -3524,6 +3550,16 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       else if (nm === "atomic_store_u64") emitGuestVAAtomicOp(nm, "store", true);
       else if (nm === "atomic_rmw_add_u32") emitGuestVAAtomicOp(nm, "rmw_add", false);
       else if (nm === "atomic_rmw_add_u64") emitGuestVAAtomicOp(nm, "rmw_add", true);
+      else if (nm === "atomic_rmw_sub_u32") emitGuestVAAtomicOp(nm, "rmw_sub", false);
+      else if (nm === "atomic_rmw_sub_u64") emitGuestVAAtomicOp(nm, "rmw_sub", true);
+      else if (nm === "atomic_rmw_and_u32") emitGuestVAAtomicOp(nm, "rmw_and", false);
+      else if (nm === "atomic_rmw_and_u64") emitGuestVAAtomicOp(nm, "rmw_and", true);
+      else if (nm === "atomic_rmw_or_u32") emitGuestVAAtomicOp(nm, "rmw_or", false);
+      else if (nm === "atomic_rmw_or_u64") emitGuestVAAtomicOp(nm, "rmw_or", true);
+      else if (nm === "atomic_rmw_xor_u32") emitGuestVAAtomicOp(nm, "rmw_xor", false);
+      else if (nm === "atomic_rmw_xor_u64") emitGuestVAAtomicOp(nm, "rmw_xor", true);
+      else if (nm === "atomic_rmw_xchg_u32") emitGuestVAAtomicOp(nm, "rmw_xchg", false);
+      else if (nm === "atomic_rmw_xchg_u64") emitGuestVAAtomicOp(nm, "rmw_xchg", true);
       else if (nm === "atomic_cmpxchg_u32") emitGuestVAAtomicOp(nm, "cmpxchg", false);
       else if (nm === "atomic_cmpxchg_u64") emitGuestVAAtomicOp(nm, "cmpxchg", true);
     }

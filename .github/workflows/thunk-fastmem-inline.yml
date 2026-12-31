@@ -271,6 +271,8 @@ jobs:
             --export=portable_2d_mip_atomic_v128_guestva \
             --export=portable_preflight_clip_rects_write_guestva \
             --export=portable_preflight_clip_rects_rw_guestva \
+            --export=portable_atomic_bitmask_step_guestva \
+            --export=portable_ticket_try_run_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -370,6 +372,7 @@ jobs:
 
           node --check thunk/fastmem-fex/inline/test_guestva_atomics.mjs
           node thunk/fastmem-fex/inline/test_guestva_atomics.mjs \
+            --consumer-wasm out/portable_group_e_consumer.wasm \
             --out-dir out \
             --report out/guestva-atomics-report.json | tee out/guestva-atomics-summary.txt
           cat out/guestva-atomics-summary.txt >> "$GITHUB_STEP_SUMMARY"
@@ -382,12 +385,28 @@ jobs:
           wasm2wat --enable-multi-memory out/guestva_atomics_mode_d_up32.wasm > out/guestva_atomics_mode_d_up32.wat
           wasm2wat --enable-threads --enable-multi-memory out/guestva_atomics_mode_d_up32_shared.wasm > out/guestva_atomics_mode_d_up32_shared.wat
           for w in out/guestva_atomics_mode_d_up64_shared.wat out/guestva_atomics_mode_d_up32_shared.wat; do
-            for tok in 'i32\.atomic\.load' 'i64\.atomic\.load' 'i32\.atomic\.store' 'i64\.atomic\.store' 'i32\.atomic\.rmw\.add' 'i64\.atomic\.rmw\.add' 'i32\.atomic\.rmw\.cmpxchg' 'i64\.atomic\.rmw\.cmpxchg'; do
+            for tok in 'i32\.atomic\.load' 'i64\.atomic\.load' 'i32\.atomic\.store' 'i64\.atomic\.store' 'i32\.atomic\.rmw\.add' 'i64\.atomic\.rmw\.add' 'i32\.atomic\.rmw\.sub' 'i64\.atomic\.rmw\.sub' 'i32\.atomic\.rmw\.and' 'i64\.atomic\.rmw\.and' 'i32\.atomic\.rmw\.or' 'i64\.atomic\.rmw\.or' 'i32\.atomic\.rmw\.xor' 'i64\.atomic\.rmw\.xor' 'i32\.atomic\.rmw\.xchg' 'i64\.atomic\.rmw\.xchg' 'i32\.atomic\.rmw\.cmpxchg' 'i64\.atomic\.rmw\.cmpxchg'; do
               grep -qE "$tok" "$w" || { echo "FAIL: missing $tok in $w"; exit 1; }
             done
           done
           for w in out/guestva_atomics_mode_d_up64.wat out/guestva_atomics_mode_d_up32.wat; do
             if grep -qE '\.atomic\.' "$w"; then echo "FAIL: unexpected .atomic. in unshared $w"; exit 1; fi
+          done
+          wasm-validate --enable-memory64 --enable-multi-memory out/portable_atomics_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/portable_atomics_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/portable_atomics_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/portable_atomics_mode_d_up32_shared.wasm
+          wasm2wat --enable-memory64 --enable-multi-memory out/portable_atomics_mode_d_up64.wasm > out/portable_atomics_mode_d_up64.wat
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory out/portable_atomics_mode_d_up64_shared.wasm > out/portable_atomics_mode_d_up64_shared.wat
+          wasm2wat --enable-multi-memory out/portable_atomics_mode_d_up32.wasm > out/portable_atomics_mode_d_up32.wat
+          wasm2wat --enable-threads --enable-multi-memory out/portable_atomics_mode_d_up32_shared.wasm > out/portable_atomics_mode_d_up32_shared.wat
+          for w in out/portable_atomics_mode_d_up64_shared.wat out/portable_atomics_mode_d_up32_shared.wat; do
+            for tok in 'i32\.atomic\.load' 'i32\.atomic\.rmw\.add' 'i32\.atomic\.rmw\.sub' 'i32\.atomic\.rmw\.xchg' 'i64\.atomic\.load' 'i64\.atomic\.rmw\.and' 'i64\.atomic\.rmw\.or' 'i64\.atomic\.rmw\.xor'; do
+              grep -qE "$tok" "$w" || { echo "FAIL: missing $tok in C11 consumer $w"; exit 1; }
+            done
+          done
+          for w in out/portable_atomics_mode_d_up64.wat out/portable_atomics_mode_d_up32.wat; do
+            if grep -qE '\.atomic\.' "$w"; then echo "FAIL: unexpected .atomic. in unshared C11 consumer $w"; exit 1; fi
           done
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat

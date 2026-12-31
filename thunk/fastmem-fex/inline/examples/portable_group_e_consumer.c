@@ -3075,3 +3075,52 @@ int32_t portable_preflight_clip_rects_rw_guestva(
   return kwfex_gva_preflight_clip_rects_rw(dst_va, dst_stride, src_va, src_stride,
                                            src_dx, src_dy, bpp, clips_va, clip_count);
 }
+
+/* ============================================================================
+ * Portable C11 Lock-Free Ticket-Spinlock & Atomic Bitmask Examples
+ * (Z3_C1_ATOMICS_CONTRACT):
+ *   Compiled with clang -mno-atomics against ONLY kwfex_guestva_group_e.h.
+ *   Z3 lowers kwfex_gva_atomic_* into real Wasm 0xfe atomics on shared memory
+ *   (up64_shared/up32_shared) and aligned single-CPU ops (zero 0xfe) on
+ *   unshared UP memory (up64/up32). Strictly fail-closed (0 dummy writes).
+ * ============================================================================ */
+int32_t portable_atomic_bitmask_step_guestva(
+    uint64_t bits_va, uint64_t set_mask, uint64_t clr_mask, uint64_t xor_mask,
+    uint64_t *out_final) {
+  uint64_t old_val = 0;
+  int32_t rc = kwfex_gva_atomic_rmw_or_u64(bits_va, set_mask, &old_val);
+  if (rc != 0) return rc;
+  rc = kwfex_gva_atomic_rmw_and_u64(bits_va, ~clr_mask, &old_val);
+  if (rc != 0) return rc;
+  rc = kwfex_gva_atomic_rmw_xor_u64(bits_va, xor_mask, &old_val);
+  if (rc != 0) return rc;
+  return kwfex_gva_atomic_load_u64(bits_va, out_final);
+}
+
+int32_t portable_ticket_try_run_guestva(
+    uint64_t lock_va, uint64_t refcount_va, uint64_t bits_va,
+    uint64_t set_mask, uint64_t clr_mask, uint64_t xor_mask,
+    uint32_t *out_ticket, uint32_t *out_old_ref, uint64_t *out_bits) {
+  /* lock_va layout (12 B aligned u32): [+0]=next_ticket, [+4]=serving, [+8]=owner. */
+  uint32_t ticket = 0;
+  uint32_t serving = 0;
+  uint32_t prev_owner = 0;
+  uint32_t prev_serving = 0;
+  int32_t rc = kwfex_gva_atomic_load_u32(lock_va + 4u, &serving);
+  if (rc != 0) return rc;
+  rc = kwfex_gva_atomic_rmw_add_u32(lock_va, 1u, &ticket);
+  if (rc != 0) return rc;
+  if (serving != ticket) return 1; /* Contended (non-blocking fail-safe). */
+  rc = kwfex_gva_atomic_rmw_xchg_u32(lock_va + 8u, ticket + 1u, &prev_owner);
+  if (rc != 0) return rc;
+  rc = portable_atomic_bitmask_step_guestva(bits_va, set_mask, clr_mask, xor_mask, out_bits);
+  if (rc != 0) return rc;
+  rc = kwfex_gva_atomic_rmw_sub_u32(refcount_va, 1u, out_old_ref);
+  if (rc != 0) return rc;
+  rc = kwfex_gva_atomic_rmw_xchg_u32(lock_va + 8u, 0u, &prev_owner);
+  if (rc != 0) return rc;
+  rc = kwfex_gva_atomic_rmw_add_u32(lock_va + 4u, 1u, &prev_serving);
+  if (rc != 0) return rc;
+  *out_ticket = ticket;
+  return KWFEX_GVA_ST_OK;
+}

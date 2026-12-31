@@ -450,6 +450,26 @@ __attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_add_u
 extern int32_t kwfex_raw_atomic_rmw_add_u32(uint64_t va, uint32_t delta, uint32_t *out_old);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_add_u64")))
 extern int32_t kwfex_raw_atomic_rmw_add_u64(uint64_t va, uint64_t delta, uint64_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_sub_u32")))
+extern int32_t kwfex_raw_atomic_rmw_sub_u32(uint64_t va, uint32_t delta, uint32_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_sub_u64")))
+extern int32_t kwfex_raw_atomic_rmw_sub_u64(uint64_t va, uint64_t delta, uint64_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_and_u32")))
+extern int32_t kwfex_raw_atomic_rmw_and_u32(uint64_t va, uint32_t mask, uint32_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_and_u64")))
+extern int32_t kwfex_raw_atomic_rmw_and_u64(uint64_t va, uint64_t mask, uint64_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_or_u32")))
+extern int32_t kwfex_raw_atomic_rmw_or_u32(uint64_t va, uint32_t mask, uint32_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_or_u64")))
+extern int32_t kwfex_raw_atomic_rmw_or_u64(uint64_t va, uint64_t mask, uint64_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_xor_u32")))
+extern int32_t kwfex_raw_atomic_rmw_xor_u32(uint64_t va, uint32_t mask, uint32_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_xor_u64")))
+extern int32_t kwfex_raw_atomic_rmw_xor_u64(uint64_t va, uint64_t mask, uint64_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_xchg_u32")))
+extern int32_t kwfex_raw_atomic_rmw_xchg_u32(uint64_t va, uint32_t val, uint32_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_xchg_u64")))
+extern int32_t kwfex_raw_atomic_rmw_xchg_u64(uint64_t va, uint64_t val, uint64_t *out_old);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_cmpxchg_u32")))
 extern int32_t kwfex_raw_atomic_cmpxchg_u32(uint64_t va, uint32_t expected, uint32_t desired, uint32_t *out_old);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_cmpxchg_u64")))
@@ -472,6 +492,36 @@ __attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_add_u32(uint6
 }
 __attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_add_u64(uint64_t va, uint64_t delta, uint64_t *out_old) {
   return kwfex_raw_atomic_rmw_add_u64(va, delta, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_sub_u32(uint64_t va, uint32_t delta, uint32_t *out_old) {
+  return kwfex_raw_atomic_rmw_sub_u32(va, delta, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_sub_u64(uint64_t va, uint64_t delta, uint64_t *out_old) {
+  return kwfex_raw_atomic_rmw_sub_u64(va, delta, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_and_u32(uint64_t va, uint32_t mask, uint32_t *out_old) {
+  return kwfex_raw_atomic_rmw_and_u32(va, mask, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_and_u64(uint64_t va, uint64_t mask, uint64_t *out_old) {
+  return kwfex_raw_atomic_rmw_and_u64(va, mask, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_or_u32(uint64_t va, uint32_t mask, uint32_t *out_old) {
+  return kwfex_raw_atomic_rmw_or_u32(va, mask, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_or_u64(uint64_t va, uint64_t mask, uint64_t *out_old) {
+  return kwfex_raw_atomic_rmw_or_u64(va, mask, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_xor_u32(uint64_t va, uint32_t mask, uint32_t *out_old) {
+  return kwfex_raw_atomic_rmw_xor_u32(va, mask, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_xor_u64(uint64_t va, uint64_t mask, uint64_t *out_old) {
+  return kwfex_raw_atomic_rmw_xor_u64(va, mask, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_xchg_u32(uint64_t va, uint32_t val, uint32_t *out_old) {
+  return kwfex_raw_atomic_rmw_xchg_u32(va, val, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_xchg_u64(uint64_t va, uint64_t val, uint64_t *out_old) {
+  return kwfex_raw_atomic_rmw_xchg_u64(va, val, out_old);
 }
 __attribute__((unused)) static inline int32_t kwfex_gva_atomic_cmpxchg_u32(uint64_t va, uint32_t expected, uint32_t desired, uint32_t *out_old) {
   return kwfex_raw_atomic_cmpxchg_u32(va, expected, desired, out_old);
