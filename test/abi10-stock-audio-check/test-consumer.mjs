@@ -57,12 +57,13 @@ function makeContext({
 	peBytes = PE_BYTES,
 	includeCapture = true,
 	pcmStage = "audio-worklet-output",
+	tailFrames = 2_400,
 	routeText = DMIX_TEXT,
 	launchArgs = [],
 	env = {},
 	close = cleanClose(),
 	framesSubmitted = 14_400,
-	framesRendered = (pcm?.length ?? 0) / 4,
+	framesRendered = (pcm?.length ?? 0) / 4 + tailFrames,
 	underruns = 0,
 	dropped = 0,
 	observeMs = 0,
@@ -92,12 +93,12 @@ function makeContext({
 			snapshotRenderer: async () => ({ rendererClass: "swiftshader_functional_only" }),
 			snapshotRuntimeMeta: async () => ({ wineFlavour: "proton-arm64", unixElfArch: "aarch64", icdPath: "/usr/lib/kw/libvulkan_kw.so", icdArch: "arm64", displayBackend: "wland+xwayland", audioBackend: "kwmix/dmix" }),
 				snapshotAudio: async () => {
-				audioSnapshots++;
-				const active = audioSnapshots > 1;
+					audioSnapshots++;
+					const active = audioSnapshots > 1;
 				return {
 					soundSink: { frames: active ? framesSubmitted : 0, chunks: active ? 36 : 0 },
 					audioWorklet: { mode: "worklet", state: "running", sampleRate: 48_000, framesRendered: active ? framesRendered : 0, underruns: active ? underruns : 0, dropped: active ? dropped : 0 },
-					...(includeCapture ? { capture: { stage: pcmStage, format: "s16le", sampleRate: 48_000, channels: 2, incremental: true, data: active ? pcm : Buffer.alloc(0) } } : {}),
+					...(includeCapture ? { capture: { stage: pcmStage, format: "s16le", sampleRate: 48_000, channels: 2, incremental: true, data: audioSnapshots === 1 ? Buffer.alloc(0) : audioSnapshots === 2 ? pcm : Buffer.alloc(tailFrames * 4) } } : {}),
 				};
 			},
 		},
@@ -130,20 +131,24 @@ test("exports the frozen callback and accepts a complete stock dmix output with 
 		assert.equal(result.status, "PASS", result.failureReason);
 		assert.equal(result.metrics.verdict, "tail_loss_absent_on_stock_dmix");
 		assert.equal(result.metrics.pcm.audibleWindowFrames, 14_400);
-		assert.equal(result.metrics.pcm.trailingSilenceFrames, 2_400);
+		assert.equal(result.metrics.pcm.trailingSilenceFrames, 4_800);
 		assert.equal(result.metrics.dmix.active, true);
+		assert.equal(result.metrics.soundSink.frames, 14_400);
+		assert.equal(result.metrics.audioWorklet.framesRendered, 19_200);
+		assert.equal(result.metrics.audioWorklet.underruns, 0);
+		assert.equal(result.metrics.audioWorklet.droppedChunks, 0);
 		assert.equal(result.machineClose.samePageVm, true);
 		assert.equal(result.machineClose.exit.code, 0);
 		assert.equal(fixture.shutdownCalls(), 1);
 		assert.equal(fixture.staged().byteLength, PE_BYTES.byteLength);
 		assert.deepEqual(result.artifacts.sort(), ["audio-worklet-capture.pcm", "c1-stock-audio-result.json"]);
 		const raw = await readFile(join(root, "audio-worklet-capture.pcm"));
-		assert.equal(raw.byteLength, (14_400 + 2_400) * 4);
+		assert.equal(raw.byteLength, (14_400 + 2_400 + 2_400) * 4);
 	});
 });
 
 test("reports a reproduced audible tail loss instead of hiding the shortfall", async () => {
-	await withContext({ pcm: audioPcm(13_950), framesRendered: 13_950, underruns: 1 }, async (result, fixture) => {
+	await withContext({ pcm: audioPcm(13_950), framesRendered: 16_350, underruns: 1 }, async (result, fixture) => {
 		assert.equal(result.status, "FAIL");
 		assert.equal(result.metrics.verdict, "tail_loss_reproduced_in_stock_dmix_output");
 		assert.equal(result.metrics.pcm.tailLossFrames, 450);

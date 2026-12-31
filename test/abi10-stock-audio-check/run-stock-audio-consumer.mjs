@@ -161,18 +161,26 @@ function findCapture(snapshot) {
 	return null;
 }
 
-function captureBytes(before, after) {
-	const finalCapture = findCapture(after);
-	if (!finalCapture) return null;
-	const priorCapture = findCapture(before);
-	if (!priorCapture || priorCapture.data.byteLength === 0) return finalCapture;
-	const prior = priorCapture.data;
-	const final = finalCapture.data;
-	if (final.byteLength >= prior.byteLength && final.subarray(0, prior.byteLength).equals(prior)) {
-		return { ...finalCapture, data: final.subarray(prior.byteLength) };
+function captureDeltaBetween(before, after) {
+	const current = findCapture(after);
+	if (!current) return null;
+	if (current.capture.incremental === true) return current;
+	const prior = findCapture(before);
+	if (!prior || prior.data.byteLength === 0) return current;
+	if (current.data.byteLength >= prior.data.byteLength && current.data.subarray(0, prior.data.byteLength).equals(prior.data)) {
+		return { ...current, data: current.data.subarray(prior.data.byteLength) };
 	}
-	if (finalCapture.capture.incremental === true) return finalCapture;
 	return null;
+}
+
+function captureBytes(before, afterPlayback, afterTail) {
+	const playback = captureDeltaBetween(before, afterPlayback);
+	const tail = captureDeltaBetween(afterPlayback, afterTail);
+	if (!playback) return tail;
+	if (!tail) return playback;
+	const keys = ["stage", "format", "channels", "sampleRate"];
+	if (keys.some((key) => playback.capture[key] !== tail.capture[key])) return null;
+	return { capture: playback.capture, data: Buffer.concat([playback.data, tail.data]) };
 }
 
 function analysePcm(captureResult) {
@@ -421,7 +429,7 @@ export async function runOfficialPageScenario(ctx) {
 		const observeMs = Math.max(0, Math.min(5_000, finiteNumber(options.tailObserveMs) ?? 600));
 		if (observeMs) await new Promise((resolveTimer) => setTimeout(resolveTimer, observeMs));
 		finalAudio = await ctx.telemetry.snapshotAudio();
-		pcm = analysePcm(captureBytes(beforeAudio, finalAudio));
+		pcm = analysePcm(captureBytes(beforeAudio, afterAudio, finalAudio));
 
 		const sinkFrames = counterDelta(beforeAudio, finalAudio, [
 			"soundSink.frames", "sound.frames", "sink.frames", "soundSink.framesReceived", "framesSubmitted",
@@ -448,9 +456,9 @@ export async function runOfficialPageScenario(ctx) {
 			metrics.verdict = "undetermined_capture_is_not_post_mix";
 			throw new ScenarioError("blocked", `capture stage '${pcm.stage}' is not post-mixer browser output`);
 		}
-		if (sinkFrames === null || underruns === null || droppedChunks === null) {
+		if (sinkFrames === null || renderedFrames === null || underruns === null || droppedChunks === null) {
 			metrics.verdict = "undetermined_incomplete_sound_counters";
-			throw new ScenarioError("blocked", "SoundSink frame and AudioWorklet underrun/drop counters are required");
+			throw new ScenarioError("blocked", "SoundSink frame and AudioWorklet rendered-frame/underrun/drop counters are required");
 		}
 		if (sinkFrames !== null && sinkFrames < EXPECTED_FRAMES) {
 			metrics.verdict = "tail_loss_reproduced_before_or_at_sound_sink";
