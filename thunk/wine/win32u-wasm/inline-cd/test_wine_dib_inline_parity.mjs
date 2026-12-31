@@ -202,36 +202,59 @@ class MockKwemuHost {
     this.lastStatus = ST_OK;
     return res;
   }
+  _loadBytes(va, n) {
+    this.cCalls.loads++;
+    const addr = BigInt.asUintN(64, BigInt(va));
+    if (addr + BigInt(n - 1) > 0xffffffffffffffffn) { this.lastStatus = ST_OVERFLOW; return null; }
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const cur = addr + BigInt(i);
+      const base = cur & ~PAGE_MASK;
+      this.accessedPages.add(base);
+      const p = this.pageMap.get(base);
+      if (!p) { this.lastStatus = ST_UNMAPPED; return null; }
+      if (!p.read) { this.lastStatus = ST_PROT; return null; }
+      out[i] = this.bytes()[Number(p.hostOff + (cur & PAGE_MASK))];
+      this.fillTlb(base, false);
+    }
+    this.lastStatus = ST_OK;
+    return out;
+  }
+  _storeBytes(va, bytes) {
+    this.cCalls.stores++;
+    const addr = BigInt.asUintN(64, BigInt(va));
+    const n = bytes.length;
+    if (addr + BigInt(n - 1) > 0xffffffffffffffffn) { this.lastStatus = ST_OVERFLOW; return ST_OVERFLOW; }
+    for (let i = 0; i < n; i++) {
+      const base = (addr + BigInt(i)) & ~PAGE_MASK;
+      this.accessedPages.add(base);
+      const p = this.pageMap.get(base);
+      if (!p) { this.lastStatus = ST_UNMAPPED; return ST_UNMAPPED; }
+      if (p.cowRo) { this.lastStatus = ST_COW_RO; return ST_COW_RO; }
+      if (!p.write) { this.lastStatus = ST_PROT; return ST_PROT; }
+    }
+    for (let i = 0; i < n; i++) {
+      const cur = addr + BigInt(i);
+      const base = cur & ~PAGE_MASK;
+      const p = this.pageMap.get(base);
+      this.bytes()[Number(p.hostOff + (cur & PAGE_MASK))] = bytes[i];
+      this.writesByPage.set(base, (this.writesByPage.get(base) || 0) + 1);
+      this.fillTlb(base, true);
+    }
+    this.lastStatus = ST_OK;
+    return ST_OK;
+  }
   imports(isD) {
     const resolver = {
+      load_u8: (va) => { const b = this._loadBytes(va, 1); return b ? b[0] : 0; },
+      load_u16: (va) => { const b = this._loadBytes(va, 2); return b ? new DataView(b.buffer).getUint16(0, true) : 0; },
+      load_u32: (va) => { const b = this._loadBytes(va, 4); return b ? new DataView(b.buffer).getUint32(0, true) : 0; },
+      load_u64: (va) => { const b = this._loadBytes(va, 8); return b ? new DataView(b.buffer).getBigUint64(0, true) : 0n; },
+      store_u8: (va, v) => this._storeBytes(va, Uint8Array.of(v & 0xff)),
+      store_u16: (va, v) => { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, v & 0xffff, true); return this._storeBytes(va, b); },
+      store_u32: (va, v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); return this._storeBytes(va, b); },
+      store_u64: (va, v) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt.asUintN(64, v), true); return this._storeBytes(va, b); },
       last_status: () => { this.cCalls.status++; return this.lastStatus; },
-      load_u32: (va) => {
-        this.cCalls.loads++;
-        const sp = this.checkSpan(va, 4, false);
-        if (!sp) return 0;
-        const buf = new Uint8Array(4);
-        for (let i = 0; i < 4; i++) {
-          const cur = va + BigInt(i);
-          const e = sp.find((x) => x.base === (cur & ~PAGE_MASK));
-          buf[i] = this.bytes()[Number(e.p.hostOff + (cur & PAGE_MASK))];
-        }
-        this.fillTlb(sp[0].base, false);
-        return new DataView(buf.buffer).getUint32(0, true);
-      },
-      store_u32: (va, v) => {
-        this.cCalls.stores++;
-        const sp = this.checkSpan(va, 4, true);
-        if (!sp) return;
-        const buf = new Uint8Array(4);
-        new DataView(buf.buffer).setUint32(0, v >>> 0, true);
-        for (let i = 0; i < 4; i++) {
-          const cur = va + BigInt(i);
-          const e = sp.find((x) => x.base === (cur & ~PAGE_MASK));
-          this.bytes()[Number(e.p.hostOff + (cur & PAGE_MASK))] = buf[i];
-          this.writesByPage.set(e.base, (this.writesByPage.get(e.base) || 0) + 1);
-        }
-        this.fillTlb(sp[0].base, true);
-      },
     };
     if (isD) {
       resolver.tlb_r_base = () => this.tlbRBase;
