@@ -33,7 +33,7 @@ jobs:
           curl -fsSL --max-time 30 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list >/dev/null
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev wabt >/dev/null
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22 llvm-22-dev wabt >/dev/null
           clang-22 --version | head -n 1
           opt-22 --version | head -n 1
           wasm-ld-22 --version | head -n 1
@@ -155,14 +155,14 @@ jobs:
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_guestva_simd_bulk_case \
             "$RUNNER_TEMP/simd-bulk-lowered.o" -o "$RUNNER_TEMP/simd-bulk-placeholders.wasm"
-          wasm-objdump -x "$RUNNER_TEMP/simd-bulk-placeholders.wasm" \
+          llvm-objdump-22 -x "$RUNNER_TEMP/simd-bulk-placeholders.wasm" \
             > "$out/simd-bulk-placeholders-sections.txt"
           cat "$out/simd-bulk-placeholders-sections.txt"
           node --check thunk/fastmem-fex/frontend/build_raw_guestva_extended.mjs
           node thunk/fastmem-fex/frontend/build_raw_guestva_extended.mjs \
             "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
             "$RUNNER_TEMP/simd-bulk-placeholders.wasm" "$out/simd-bulk-guestva-marked.wasm"
-          wasm-objdump -x "$out/simd-bulk-guestva-marked.wasm" \
+          llvm-objdump-22 -x "$out/simd-bulk-guestva-marked.wasm" \
             > "$out/simd-bulk-marked-sections.txt"
           cat "$out/simd-bulk-marked-sections.txt"
           node --input-type=module - "$out/simd-bulk-guestva-marked.wasm" <<'NODE'
