@@ -22,12 +22,86 @@ function readU32(buf, st) {
     shift += 7;
   }
 }
+function readU64(buf, st) {
+  let value = 0n;
+  let shift = 0n;
+  for (;;) {
+    if (st.p >= buf.length || shift > 63n) throw new Error("malformed table limits");
+    const byte = buf[st.p++];
+    if (shift === 63n && (byte & 0x7e) !== 0) throw new Error("table limit exceeds u64 encoding");
+    value |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return value;
+    shift += 7n;
+  }
+}
 function readStr(buf, st) {
   const length = readU32(buf, st);
   if (st.p + length > buf.length) throw new Error("truncated import name");
   const value = Buffer.from(buf.subarray(st.p, st.p + length)).toString("utf8");
   st.p += length;
   return value;
+}
+
+function assertNoTableExports(section) {
+  if (!section) return;
+  const st = { p: 0 };
+  const count = readU32(section.data, st);
+  for (let i = 0; i < count; i++) {
+    readStr(section.data, st);
+    if (st.p >= section.data.length) throw new Error("truncated export kind");
+    const kind = section.data[st.p++];
+    readU32(section.data, st);
+    if (kind === 1) throw new Error("cannot remove an exported table64");
+  }
+  if (st.p !== section.data.length) throw new Error("trailing export section bytes");
+}
+
+function assertNoElementSegments(section) {
+  if (!section) return;
+  const st = { p: 0 };
+  const count = readU32(section.data, st);
+  if (count !== 0) throw new Error("cannot remove a table64 with element segments");
+  if (st.p !== section.data.length) throw new Error("trailing element section bytes");
+}
+
+function dropEmptyTable64(section, allSections) {
+  if (!section) return null;
+  const st = { p: 0 };
+  const count = readU32(section.data, st);
+  let removed = 0;
+  let hasOtherTable = false;
+  for (let i = 0; i < count; i++) {
+    if (st.p >= section.data.length) throw new Error("truncated table type");
+    const refType = section.data[st.p++];
+    if (refType !== 0x70 && refType !== 0x6f) {
+      throw new Error(`unsupported reference type in table ${i}: 0x${refType.toString(16)}`);
+    }
+    const flags = readU32(section.data, st);
+    if ((flags & ~0x05) !== 0) throw new Error(`unsupported table limits flags 0x${flags.toString(16)}`);
+    const table64 = (flags & 0x04) !== 0;
+    const hasMax = (flags & 0x01) !== 0;
+    if (!table64) {
+      hasOtherTable = true;
+      readU32(section.data, st);
+      if (hasMax) readU32(section.data, st);
+      continue;
+    }
+    const min = readU64(section.data, st);
+    if (hasMax) {
+      readU64(section.data, st);
+      throw new Error(`table64 ${i} has a maximum and is not an empty linker table`);
+    }
+    if (min !== 0n) throw new Error(`table64 ${i} is not empty (minimum=${min})`);
+    removed++;
+  }
+  if (st.p !== section.data.length) throw new Error("trailing table section bytes");
+  if (removed === 0) return null;
+  if (hasOtherTable) throw new Error("cannot remove table64 beside a table32 entry");
+
+  assertNoTableExports(allSections.find((candidate) => candidate.id === 7));
+  assertNoElementSegments(allSections.find((candidate) => candidate.id === 9));
+  console.log(`RAW_GUESTVA_UNUSED_TABLE64_REMOVED count=${removed} min=0 max=none exports=0 elements=0`);
+  return true;
 }
 
 const specs = new Map([
@@ -38,6 +112,8 @@ const specs = new Map([
 ]);
 const bytes = new Uint8Array(readFileSync(inPath));
 const sections = parseSections(bytes);
+const dropTable64Section = dropEmptyTable64(
+  sections.find((section) => section.id === 4), sections);
 const importSection = sections.find((section) => section.id === 2);
 const functionSection = sections.find((section) => section.id === 3);
 const codeSection = sections.find((section) => section.id === 10);
@@ -106,6 +182,7 @@ for (const section of sections) {
   if (section.id === 2) output.push(...encSection(2, encVec([memImport])));
   else if (section.id === 3) output.push(...encSection(3, encVec([...stubTypes, ...definedTypes].map(encU32))));
   else if (section.id === 10) output.push(...encSection(10, encVec([...bodies, ...originalBodies])));
+  else if (section.id === 4 && dropTable64Section) { /* unused zero-sized table64 */ }
   else if (section.id !== 0) output.push(...encSection(section.id, [...section.data]));
 }
 writeFileSync(outPath, Uint8Array.from(output));
