@@ -191,7 +191,7 @@ jobs:
           [[ "$(wc -l < "$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt")" -eq 1 ]]
           echo "Z3_CROSSPAGE_WRITE_ATOMICITY_LOG=$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt" >> "$GITHUB_ENV"
           gh run view 53043880361 --repo wasys-dev/kwfex --job 164249667027 --log \
-            | grep -E 'PASS \[Z3_(DEFLATE_RAY_BLAKE2|PNG_LTO_BTREE_MERKLE|SAFEPOINT_CANCEL_RESUME|POLY1305_XXH64_SKIN|LZ4_AABB_SHA512|RADIX_RLE_HMAC|VIDEO_LTO_AES_HIST|AUDIO_LTO_BASE64|BULK_BACKING_SHA3_BILINEAR_LTO|NARROW_STORE_BLAKE3_HMAC_PIXFMT)_CHECK\]' \
+            | grep -E 'PASS \[Z3_(DEFLATE_RAY_BLAKE2|PNG_LTO_BTREE_MERKLE|SAFEPOINT_CANCEL_RESUME|POLY1305_XXH64_SKIN|LZ4_AABB_SHA512|RADIX_RLE_HMAC|VIDEO_LTO_AES_HIST|AUDIO_LTO_BASE64|BULK_BACKING_SHA3_BILINEAR_LTO|NARROW_STORE_BLAKE3_HMAC_PIXFMT_LTO)_CHECK\]' \
             | sed -nE 's/^.*Z (PASS \[Z3_[A-Z0-9_]+_CHECK\].*)$/\1/p' \
             > "$RUNNER_TEMP/z3-additional-suite-markers.txt"
           [[ "$(wc -l < "$RUNNER_TEMP/z3-additional-suite-markers.txt")" -eq 10 ]]
