@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   fastmem-inline:
@@ -88,8 +89,8 @@ jobs:
           wasm-validate --enable-threads --enable-multi-memory out/pr92_mode_d_up32_shared.wasm
           wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_mru.wasm
           wasm-validate --enable-memory64 --enable-multi-memory out/syn_mode_d_privimp.wasm
-          wasm-validate --enable-simd --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_bulk.wasm
-          wasm-validate --enable-simd --enable-threads --enable-multi-memory out/syn_mode_d_up32_simd_bulk.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_bulk.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/syn_mode_d_up32_simd_bulk.wasm
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
@@ -97,8 +98,8 @@ jobs:
           wasm2wat --enable-threads --enable-multi-memory out/pr92_mode_d_up32_shared.wasm > out/pr92_mode_d_up32_shared.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_mru.wasm > out/pr92_mode_d_up64_mru.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/syn_mode_d_privimp.wasm > out/syn_mode_d_privimp.wat
-          wasm2wat --enable-simd --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_bulk.wasm > out/syn_mode_d_up64_simd_bulk.wat
-          wasm2wat --enable-simd --enable-threads --enable-multi-memory out/syn_mode_d_up32_simd_bulk.wasm > out/syn_mode_d_up32_simd_bulk.wat
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_bulk.wasm > out/syn_mode_d_up64_simd_bulk.wat
+          wasm2wat --enable-threads --enable-multi-memory out/syn_mode_d_up32_simd_bulk.wasm > out/syn_mode_d_up32_simd_bulk.wat
           cat out/test-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
           echo "=== D UP64 WAT EXCERPT (imports, memories, data, direct backing load/store) ==="
@@ -109,6 +110,30 @@ jobs:
           grep -nE '\(import .*memory' out/syn_mode_d_privimp.wat || true
           echo "=== D UP64 SIMD/BULK DIRECT v128 LINES ==="
           grep -nE 'v128\.(load|store)' out/syn_mode_d_up64_simd_bulk.wat | head -n 20 || true
+
+      - name: Download pinned C1 #116 marked frontend artifact (18298883939) read-only
+        uses: actions/download-artifact@v4
+        with:
+          name: guestva-marked-frontend-85af97cb06096754d9ac394b0a051cfb87265a0c
+          run-id: 52890378349
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: vendor/c1-frontend
+
+      - name: End-to-end C1 #116 ordinary-C marked Wasm -> Z3 #115 Mode C/D parity
+        run: |
+          set -euo pipefail
+          echo "7073db184a7e2a91f0fb361edb5c56c523718f36bb58334b82bfc45fb20ac82f  vendor/c1-frontend/guestva-marked.wasm" | sha256sum -c -
+          node --check thunk/fastmem-fex/inline/test_c1_frontend_parity.mjs
+          node thunk/fastmem-fex/inline/test_c1_frontend_parity.mjs \
+            --input vendor/c1-frontend/guestva-marked.wasm \
+            --out-dir out \
+            --report out/c1-parity-report.json | tee out/c1-test-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up64.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up32.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up64_mru.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/c1_mode_d_up64_shared.wasm
+          cat out/c1-test-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload reusable inline emitter, transformed C/D Wasm, WAT & report
         uses: actions/upload-artifact@v4
@@ -129,6 +154,11 @@ jobs:
             out/syn_mode_d_privimp.wasm
             out/syn_mode_d_up64_simd_bulk.wasm
             out/syn_mode_d_up32_simd_bulk.wasm
+            out/c1_mode_c.wasm
+            out/c1_mode_d_up64.wasm
+            out/c1_mode_d_up32.wasm
+            out/c1_mode_d_up64_mru.wasm
+            out/c1_mode_d_up64_shared.wasm
             out/pr92_mode_c.wat
             out/pr92_mode_d_up64.wat
             out/pr92_mode_d_up32.wat
@@ -139,5 +169,7 @@ jobs:
             out/syn_mode_d_up64_simd_bulk.wat
             out/syn_mode_d_up32_simd_bulk.wat
             out/inline-report.json
+            out/c1-parity-report.json
             out/test-summary.txt
+            out/c1-test-summary.txt
           retention-days: 14

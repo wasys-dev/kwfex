@@ -19,4 +19,5 @@ Pure MIT, zero-dependency Wasm-to-Wasm rewriter derived from frozen `#92 @ 0edab
 - **Optional `--hoist-mru` intra-loop single-entry same-page fast-path**:
   - Caches last-hit read/write `(vpn, add)` across consecutive same-page accesses inside a single function invocation.
   - Invalidated immediately before every `call`, `call_indirect`, slow-path exit, wrapper entry, and wrapper exit.
+- **End-to-end `C1 #116` integration (`test_c1_frontend_parity.mjs`)**: CI downloads pinned `C1 #116` (`18298883939`, `guestva-marked.wasm` `sha256:7073db184a7e...`) read-only, emits Mode C + Mode D (`UP64`, `UP32`, `--backing-shared`, `--hoist-mru`), validates all binaries, and verifies cold/warm/code-flag mock-TLB parity (zero C1 source copied into Z3).
 - **Evidence label**: Standalone CI tests in this directory are **`generated-code & mock-TLB parity`** ONLY (NOT live Linux D integration — `C2` owns the live Linux gate).
