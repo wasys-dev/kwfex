@@ -1291,8 +1291,11 @@ struct NestedPageSliceLoop {
   Value *Bound = nullptr;
   bool CountsDown = false;
   bool SignedBound = false;
+  bool ReadOnly = false;
   GuestStream Dst;
   GuestStream Src;
+  PHINode *Reduction = nullptr;
+  PHINode *ReductionExit = nullptr;
   bool ReadsDst = false;
   bool BulkCopy = false;
   SmallVector<LoadInst *, 2> Loads;
@@ -1378,11 +1381,11 @@ unsigned guestIntegerBytes(Type *Ty) {
   }
 }
 
-// The page-slice loop matcher treats f32 as a four-byte stream while keeping
-// the scalar integer marker ABI unchanged. Other floating-point widths remain
-// outside this matcher and continue to fail closed.
+// The page-slice loop matcher treats scalar floating-point elements as their
+// ABI byte widths while keeping the scalar GuestVA marker ABI unchanged.
 unsigned guestAccessBytes(Type *Ty) {
   if (Ty && Ty->isFloatTy()) return 4;
+  if (Ty && Ty->isDoubleTy()) return 8;
   return guestIntegerBytes(Ty);
 }
 
@@ -1561,7 +1564,9 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
         return false;
       }
     } else if (!Phi.getType()->isIntegerTy(32) &&
-               !Phi.getType()->isIntegerTy(64)) {
+               !Phi.getType()->isIntegerTy(64) &&
+               !Phi.getType()->isFloatTy() &&
+               !Phi.getType()->isDoubleTy()) {
       Reason = "unsupported_loop_carried_value_type";
       return false;
     }
@@ -1697,42 +1702,108 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
       return false;
     }
   }
-  if (!Out.Store || Out.Loads.size() > 2) {
-    Reason = "inner_loop_requires_one_store_and_at_most_two_loads";
+  if (Out.Loads.size() > 2) {
+    Reason = "inner_loop_has_more_than_two_guest_loads";
     return false;
   }
-
-  Out.Dst = guestStreamForAccess(Out.Store->getPointerOperand(),
-                                 Out.Store->getValueOperand()->getType(), L, DL,
-                                 Out.Counter, PointerSteps);
-  if (!Out.Dst.valid()) {
-    Reason = "destination_not_a_unit_stride_guest_phi";
-    return false;
-  }
-  for (LoadInst *Load : Out.Loads) {
-    NestedPageSliceLoop::GuestStream Stream = guestStreamForAccess(
-        Load->getPointerOperand(), Load->getType(), L, DL, Out.Counter,
-        PointerSteps);
-    if (!Stream.valid()) {
-      Reason = "source_not_a_unit_stride_guest_phi";
+  if (Out.Store) {
+    Out.Dst = guestStreamForAccess(Out.Store->getPointerOperand(),
+                                   Out.Store->getValueOperand()->getType(), L, DL,
+                                   Out.Counter, PointerSteps);
+    if (!Out.Dst.valid()) {
+      Reason = "destination_not_a_unit_stride_guest_phi";
       return false;
     }
-    if (sameGuestStream(Stream, Out.Dst)) {
-      Out.ReadsDst = true;
-      Out.DstLoads.push_back(Load);
-    } else {
-      if (Out.Src.valid() && !sameGuestStream(Out.Src, Stream)) {
-        Reason = "more_than_two_guest_pixel_streams";
+    for (LoadInst *Load : Out.Loads) {
+      NestedPageSliceLoop::GuestStream Stream = guestStreamForAccess(
+          Load->getPointerOperand(), Load->getType(), L, DL, Out.Counter,
+          PointerSteps);
+      if (!Stream.valid()) {
+        Reason = "source_not_a_unit_stride_guest_phi";
         return false;
       }
-      Out.Src = Stream;
+      if (sameGuestStream(Stream, Out.Dst)) {
+        Out.ReadsDst = true;
+        Out.DstLoads.push_back(Load);
+      } else {
+        if (Out.Src.valid() && !sameGuestStream(Out.Src, Stream)) {
+          Reason = "more_than_two_guest_pixel_streams";
+          return false;
+        }
+        Out.Src = Stream;
+      }
+    }
+  } else {
+    // Read-only fast loops are limited to a single scalar reduction recurrence
+    // over one or two independently checked GuestVA input streams.
+    if (Out.Loads.empty()) {
+      Reason = "read_only_loop_has_no_guest_loads";
+      return false;
+    }
+    for (PHINode *Phi : Out.Phis) {
+      if (Phi == Out.Counter || Phi->getType()->isPointerTy()) continue;
+      Value *Back = Phi->getIncomingValue(Phi->getBasicBlockIndex(Header));
+      auto *Update = dyn_cast<BinaryOperator>(Back);
+      if (!Update || (Update->getOpcode() != Instruction::Add &&
+                      Update->getOpcode() != Instruction::FAdd) ||
+          (Update->getOperand(0) != Phi && Update->getOperand(1) != Phi))
+        continue;
+      if (Out.Reduction) {
+        Reason = "read_only_loop_has_multiple_reduction_phis";
+        return false;
+      }
+      Out.Reduction = Phi;
+    }
+    if (!Out.Reduction) {
+      Reason = "read_only_loop_missing_scalar_reduction_phi";
+      return false;
+    }
+    Out.ReadOnly = true;
+    for (LoadInst *Load : Out.Loads) {
+      NestedPageSliceLoop::GuestStream Stream = guestStreamForAccess(
+          Load->getPointerOperand(), Load->getType(), L, DL, Out.Counter,
+          PointerSteps);
+      if (!Stream.valid()) {
+        Reason = "read_only_source_not_a_unit_stride_guest_stream";
+        return false;
+      }
+      if (!Out.Dst.valid() || sameGuestStream(Stream, Out.Dst)) {
+        if (!Out.Dst.valid()) Out.Dst = Stream;
+        Out.DstLoads.push_back(Load);
+      } else if (!Out.Src.valid() || sameGuestStream(Stream, Out.Src)) {
+        Out.Src = Stream;
+      } else {
+        Reason = "read_only_loop_has_more_than_two_guest_streams";
+        return false;
+      }
+    }
+  }
+
+  if (Out.ReadOnly) {
+    Value *ReductionBack = Out.Reduction->getIncomingValue(
+        Out.Reduction->getBasicBlockIndex(Header));
+    for (PHINode &ExitPhi : Exit->phis()) {
+      const int HeaderIndex = ExitPhi.getBasicBlockIndex(Header);
+      if (Out.ReductionExit || HeaderIndex < 0 ||
+          ExitPhi.getType() != Out.Reduction->getType() ||
+          ExitPhi.getIncomingValue(HeaderIndex) != ReductionBack) {
+        Reason = "read_only_reduction_exit_not_lcssa";
+        return false;
+      }
+      Out.ReductionExit = &ExitPhi;
+    }
+    if (!Out.ReductionExit) {
+      Reason = "read_only_reduction_exit_not_lcssa";
+      return false;
     }
   }
 
   for (PHINode *Phi : Out.Phis) {
     for (User *U : Phi->users()) {
       auto *UserInst = dyn_cast<Instruction>(U);
-      if (!UserInst || UserInst->getParent() != Header) {
+      const bool IsReductionExitUse = Out.ReadOnly && Phi == Out.Reduction &&
+          UserInst == Out.ReductionExit;
+      if (!UserInst || (UserInst->getParent() != Header && !IsReductionExitUse)) {
         Reason = "loop_carried_value_escapes_inner_loop";
         return false;
       }
@@ -1742,17 +1813,18 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
     if (isa<PHINode>(&I) || &I == Latch || isa<DbgInfoIntrinsic>(&I)) continue;
     for (User *U : I.users()) {
       auto *UserInst = dyn_cast<Instruction>(U);
-      if (!UserInst || UserInst->getParent() != Header) {
+      const bool IsReductionExitUse = Out.ReadOnly &&
+          UserInst == Out.ReductionExit;
+      if (!UserInst || (UserInst->getParent() != Header && !IsReductionExitUse)) {
         Reason = "loop_computation_escapes_inner_loop";
         return false;
       }
     }
   }
-  if (!Exit->phis().empty()) {
+  if (!Out.ReadOnly && !Exit->phis().empty()) {
     Reason = "inner_loop_exit_has_liveout_phis";
     return false;
   }
-
   // A validated non-overlapping source/destination page slice is enough to
   // replace this exact one-load/one-store identity loop with one backing
   // memcpy. Keep every non-identity loop on the ordinary vectorizer path.
@@ -2009,19 +2081,21 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   FunctionType *RwSliceTy = FunctionType::get(I32, {I64, I64, I32, I32}, false);
   const bool MixedWidth = Shape.Src.valid() &&
       Shape.Dst.ElementBytes != Shape.Src.ElementBytes;
-  FunctionCallee ReadSlice = (Shape.Src.valid() || Shape.ReadsDst)
+  FunctionCallee ReadSlice = (Shape.ReadOnly || Shape.Src.valid() || Shape.ReadsDst)
       ? addWasmImport(M, "__kwfex_auto_page_slice_read_span", "kwfex_guestva_raw",
                       "page_slice_read_span", WriteSliceTy)
       : FunctionCallee();
-  FunctionCallee WriteSlice = MixedWidth
+  FunctionCallee WriteSlice = !Shape.ReadOnly && MixedWidth
       ? addWasmImport(M, "__kwfex_auto_page_slice_write_span", "kwfex_guestva_raw",
                       "page_slice_write_span", WriteSliceTy)
       : FunctionCallee();
-  FunctionCallee Slice = !Shape.Src.valid()
-      ? addWasmImport(M, "__kwfex_auto_page_slice_write_span", "kwfex_guestva_raw",
-                      "page_slice_write_span", WriteSliceTy)
-      : addWasmImport(M, "__kwfex_auto_page_slice_rw_span", "kwfex_guestva_raw",
-                      "page_slice_rw_span", RwSliceTy);
+  FunctionCallee Slice = Shape.ReadOnly
+      ? ReadSlice
+      : (!Shape.Src.valid()
+             ? addWasmImport(M, "__kwfex_auto_page_slice_write_span", "kwfex_guestva_raw",
+                             "page_slice_write_span", WriteSliceTy)
+             : addWasmImport(M, "__kwfex_auto_page_slice_rw_span", "kwfex_guestva_raw",
+                             "page_slice_rw_span", RwSliceTy));
   auto RawImportName = [](StringRef Prefix, unsigned Bytes) -> std::string {
     return (Twine(Prefix) + Twine(Bytes * 8)).str();
   };
@@ -2039,7 +2113,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   }
   FunctionCallee RawStore;
   Type *RawStoreValueTy = nullptr;
-  if (!VectorizableBacking) {
+  if (!VectorizableBacking && Shape.Store) {
     Type *StoreValueTy = Shape.Store->getValueOperand()->getType();
     unsigned Bytes = guestAccessBytes(StoreValueTy);
     RawStoreValueTy = Bytes <= 4 ? I32 : I64;
@@ -2056,7 +2130,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   BasicBlock *CacheCheck = BasicBlock::Create(C, "page.slice.inner.cache.check", &F, Header);
   BasicBlock *CacheUse = BasicBlock::Create(C, "page.slice.inner.cache.use", &F, Header);
   BasicBlock *SliceRequest = BasicBlock::Create(C, "page.slice.inner.request", &F, Header);
-  BasicBlock *ReadSliceCheck = (Shape.ReadsDst || MixedWidth)
+  BasicBlock *ReadSliceCheck = (Shape.ReadOnly || Shape.ReadsDst || MixedWidth)
       ? BasicBlock::Create(C, "page.slice.inner.read.check", &F, Header)
       : nullptr;
   BasicBlock *FastInit = BasicBlock::Create(C, "page.slice.inner.fast.init", &F, Header);
@@ -2208,7 +2282,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     CacheMatches = CacheCheckBuilder.CreateAnd(
         CacheMatches, CacheSrcMatches, "page.slice.inner.cache.streams.match");
   }
-  if (MixedWidth)
+  if (MixedWidth || Shape.ReadOnly)
     CacheMatches = ConstantInt::getFalse(C);
   // A cache entry is consumed only for this exact next guest address. Clear
   // it before either edge so a rejected new span cannot leave stale authority.
@@ -2232,8 +2306,8 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   CacheUseBuilder.CreateBr(FastInit);
 
   IRBuilder<> SliceBuilder(SliceRequest);
-  if (Shape.ReadsDst || MixedWidth) {
-    const unsigned InitializedOffsets = MixedWidth ? 5 : 3;
+  if (Shape.ReadOnly || Shape.ReadsDst || MixedWidth) {
+    const unsigned InitializedOffsets = Shape.ReadOnly ? 2 : (MixedWidth ? 5 : 3);
     for (unsigned Index = 0; Index < InitializedOffsets; ++Index) {
       Value *OffsetOut = SliceBuilder.CreateInBoundsGEP(
           OffsetArray, Offsets,
@@ -2242,16 +2316,62 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
       SliceBuilder.CreateStore(ConstantInt::get(I64, 0), OffsetOut);
     }
   }
-  Value *SliceBytes = Shape.Src.valid()
-      ? SliceBuilder.CreateCall(Slice, {DstVA, SrcVA, SpanRequestBytes, OutOffsetPtr},
-                                "page.slice.inner.rw.bytes")
-      : SliceBuilder.CreateCall(Slice, {DstVA, SpanRequestBytes, OutOffsetPtr},
-                                "page.slice.inner.write.bytes");
+  Value *SliceBytes = Shape.ReadOnly
+      ? SliceBuilder.CreateCall(Slice, {DstVA, SpanRequestBytes, OutOffsetPtr},
+                                "page.slice.inner.read.bytes")
+      : (Shape.Src.valid()
+             ? SliceBuilder.CreateCall(Slice, {DstVA, SrcVA, SpanRequestBytes, OutOffsetPtr},
+                                       "page.slice.inner.rw.bytes")
+             : SliceBuilder.CreateCall(Slice, {DstVA, SpanRequestBytes, OutOffsetPtr},
+                                       "page.slice.inner.write.bytes"));
   Value *BoundedBytes = SliceBuilder.CreateSelect(
-      SliceBuilder.CreateICmpULE(SliceBytes, MaxSpanBytes), SliceBytes,
+      SliceBuilder.CreateICmpULE(SliceBytes,
+                                 Shape.ReadOnly ? SpanRequestBytes : MaxSpanBytes),
+      SliceBytes,
       ConstantInt::get(I32, 0), "page.slice.inner.bounded.bytes");
   Value *FastSpanBytes = nullptr;
-  if (Shape.ReadsDst || MixedWidth) {
+  if (Shape.ReadOnly) {
+    SliceBuilder.CreateCondBr(
+        SliceBuilder.CreateICmpUGT(BoundedBytes, ConstantInt::get(I32, 0),
+                                   "page.slice.inner.first.read.accepted"),
+        ReadSliceCheck, Header);
+    IRBuilder<> ReadSliceBuilder(ReadSliceCheck);
+    FastSpanBytes = BoundedBytes;
+    if (Shape.Src.valid()) {
+      Value *SrcOut = ReadSliceBuilder.CreateInBoundsGEP(
+          OffsetArray, Offsets,
+          {ConstantInt::get(I32, 0), ConstantInt::get(I32, 1)},
+          "page.slice.inner.second.read.offset.out");
+      Value *SrcOut32 = ReadSliceBuilder.CreatePtrToInt(
+          SrcOut, I32, "page.slice.inner.second.read.offset.out.ptr32");
+      Value *SrcBytes = ReadSliceBuilder.CreateCall(
+          ReadSlice, {SrcVA, SpanRequestBytes, SrcOut32},
+          "page.slice.inner.second.read.bytes");
+      Value *SrcBounded = ReadSliceBuilder.CreateSelect(
+          ReadSliceBuilder.CreateICmpULE(
+              SrcBytes, SpanRequestBytes,
+              "page.slice.inner.second.read.bytes.in.range"),
+          SrcBytes, ConstantInt::get(I32, 0),
+          "page.slice.inner.second.read.bounded.bytes");
+      Value *FirstElements = ReadSliceBuilder.CreateUDiv(
+          BoundedBytes, ConstantInt::get(I32, Shape.Dst.ElementBytes),
+          "page.slice.inner.first.read.elements");
+      Value *SecondElements = ReadSliceBuilder.CreateUDiv(
+          SrcBounded, ConstantInt::get(I32, Shape.Src.ElementBytes),
+          "page.slice.inner.second.read.elements");
+      Value *Elements = ReadSliceBuilder.CreateSelect(
+          ReadSliceBuilder.CreateICmpULT(FirstElements, SecondElements),
+          FirstElements, SecondElements,
+          "page.slice.inner.min.read.elements");
+      FastSpanBytes = ReadSliceBuilder.CreateMul(
+          Elements, ConstantInt::get(I32, MaxElementBytes),
+          "page.slice.inner.read.usable.bytes");
+    }
+    ReadSliceBuilder.CreateCondBr(
+        ReadSliceBuilder.CreateICmpUGT(FastSpanBytes, ConstantInt::get(I32, 0),
+                                       "page.slice.inner.read.span.accepted"),
+        FastInit, Header);
+  } else if (Shape.ReadsDst || MixedWidth) {
     // Reject write/RW permissions and physical aliasing before asking whether
     // dst is readable. A rejected slice must go straight to checked fallback.
     SliceBuilder.CreateCondBr(
@@ -2393,7 +2513,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   }
 
   IRBuilder<> FastInitBuilder(FastInit);
-  BasicBlock *SliceFastPred = (Shape.ReadsDst || MixedWidth)
+  BasicBlock *SliceFastPred = (Shape.ReadOnly || Shape.ReadsDst || MixedWidth)
       ? ReadSliceCheck : SliceRequest;
   PHINode *SpanBytes = FastInitBuilder.CreatePHI(
       I32, 2, "page.slice.inner.available.span.bytes");
@@ -2474,7 +2594,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   SmallPtrSet<Instruction *, 32> FastNeeded;
   if (!UseBackingBulkCopy) {
     SmallVector<Value *, 32> FastWorklist;
-    FastWorklist.push_back(Shape.Store);
+    if (Shape.Store) FastWorklist.push_back(Shape.Store);
     for (PHINode *Phi : Shape.Phis)
       FastWorklist.push_back(Phi->getIncomingValue(Phi->getBasicBlockIndex(Header)));
     while (!FastWorklist.empty()) {
@@ -2563,7 +2683,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
 
   MDNode *DstScopeList = nullptr;
   MDNode *SrcScopeList = nullptr;
-  if (VectorizableBacking && SrcBackingBase) {
+  if (VectorizableBacking && SrcBackingBase && !Shape.ReadOnly) {
     MDBuilder MDB(C);
     MDNode *Domain = MDB.createAnonymousAliasScopeDomain(
         "kwfex validated non-overlapping page slice");
@@ -2695,7 +2815,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   StoreCache(4, FastDoneBuilder.CreateZExt(
                    RemainingSpanBytes, I64,
                    "page.slice.inner.cache.remaining.bytes.i64"));
-  StoreCache(5, MixedWidth
+  StoreCache(5, (MixedWidth || Shape.ReadOnly)
       ? static_cast<Value *>(ConstantInt::get(I64, 0))
       : FastDoneBuilder.CreateZExt(HasCachedElement, I64,
                                     "page.slice.inner.cache.valid.i64"));
@@ -2710,7 +2830,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     // checked loop body. Keep the loop state on every actual predecessor edge.
     Phi->addIncoming(StatePhis.lookup(Phi), Check);
     Phi->addIncoming(StatePhis.lookup(Phi), SliceRequest);
-    if (Shape.ReadsDst || MixedWidth)
+    if (Shape.ReadOnly || Shape.ReadsDst || MixedWidth)
       Phi->addIncoming(StatePhis.lookup(Phi), ReadSliceCheck);
     Phi->addIncoming(StatePhis.lookup(Phi), FastInit);
   }
@@ -2720,13 +2840,22 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   setLoopVectorization(Latch, false, VectorizableBacking);
   auto *PreBranch = cast<BranchInst>(Preheader->getTerminator());
   PreBranch->setSuccessor(0, Check);
+  if (Shape.ReadOnly) {
+    PHINode *ExitPhi = Shape.ReductionExit;
+    if (!ExitPhi || ExitPhi->getBasicBlockIndex(Header) < 0)
+      reject(ExitPhi, "READ_ONLY_REDUCTION_EXIT_PHI_CHANGED_AFTER_MATCH");
+    ExitPhi->addIncoming(StatePhis.lookup(Shape.Reduction), Ready);
+  }
   errs() << "KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=" << F.getName()
          << " loop=" << Header->getName()
-         << " helper=" << (Shape.Src.valid() ? "page_slice_rw_span"
-                                               : "page_slice_write_span")
+         << " helper=" << (Shape.ReadOnly ? "page_slice_read_span"
+                          : (Shape.Src.valid() ? "page_slice_rw_span"
+                                               : "page_slice_write_span"))
          << " dst_width_bytes=" << Shape.Dst.ElementBytes
          << " src_width_bytes=" << (Shape.Src.valid() ? Shape.Src.ElementBytes : 0)
          << " mixed_width=" << (MixedWidth ? 1 : 0)
+         << " read_only=" << (Shape.ReadOnly ? 1 : 0)
+         << " write_probes=" << (Shape.ReadOnly ? 0 : 1)
          << " max_pages=16 adjacent_rows_cached=" << (MixedWidth ? 0 : 1)
          << " checked_fallback=1\n";
 }
@@ -2740,7 +2869,7 @@ public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     if (M.getDataLayout().getPointerSizeInBits(1) != 64)
       reject(nullptr, "PAGE_SLICE_REQUIRES_64BIT_GUEST_ADDRESS_SPACE");
-    uint64_t Hoisted = 0, ReadWrite = 0, Writes = 0;
+    uint64_t Hoisted = 0, ReadWrite = 0, Writes = 0, Reductions = 0;
     auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
     for (Function &F : M) {
       if (F.isDeclaration()) continue;
@@ -2792,7 +2921,8 @@ public:
       for (const NestedPageSliceLoop &Inner : MatchedLoops) {
         buildNestedPageSliceLoop(F, Inner, VectorizableBacking);
         ++Hoisted;
-        if (Inner.Loads.empty()) ++Writes;
+        if (Inner.ReadOnly) ++Reductions;
+        else if (Inner.Loads.empty()) ++Writes;
         else ++ReadWrite;
         errs() << "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=" << F.getName()
                << " loop=" << Inner.Header->getName()
@@ -2801,6 +2931,7 @@ public:
                                                    ? Inner.Src.ElementBytes : 0)
                << " mixed_width=" << (Inner.Src.valid() &&
                       Inner.Dst.ElementBytes != Inner.Src.ElementBytes ? 1 : 0)
+               << " read_only=" << (Inner.ReadOnly ? 1 : 0)
                << " page_chunked=1 checked_fallback=1\n";
       }
       if (MatchedLoops.empty()) {
@@ -2816,6 +2947,7 @@ public:
     }
     errs() << "KWFEX_GUESTVA_AUTO_HOIST loops=" << Hoisted
            << " write_loops=" << Writes << " rw_loops=" << ReadWrite
+           << " reduction_loops=" << Reductions
            << " fallback=checked_per_element page_slice=before_inner_loop\n";
     if (Hoisted) {
       M.addModuleFlag(Module::Warning, "kwfex.guestva.auto_hoist.loops", Hoisted);

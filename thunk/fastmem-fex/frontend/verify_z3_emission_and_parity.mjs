@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const [emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath, mitLibsD0RawPath, mitLibsAutoSimdRawPath] = process.argv.slice(2);
-if (![emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath, mitLibsD0RawPath, mitLibsAutoSimdRawPath].every(Boolean)) {
-  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json up64-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm wine-auto-hoist-raw.wasm wine-auto-hoist-simd-raw.wasm portable-over-d0-raw.wasm portable-over-auto-raw.wasm portable-over-auto-simd-raw.wasm out-dir guestva-atomics-raw.wasm mit-libs-d0-raw.wasm mit-libs-auto-simd-raw.wasm");
+const [emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath, mitLibsD0RawPath, mitLibsAutoSimdRawPath, mitReductionsD0RawPath, mitReductionsAutoSimdRawPath] = process.argv.slice(2);
+if (![emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath, mitLibsD0RawPath, mitLibsAutoSimdRawPath, mitReductionsD0RawPath, mitReductionsAutoSimdRawPath].every(Boolean)) {
+  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json up64-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm wine-auto-hoist-raw.wasm wine-auto-hoist-simd-raw.wasm portable-over-d0-raw.wasm portable-over-auto-raw.wasm portable-over-auto-simd-raw.wasm out-dir guestva-atomics-raw.wasm mit-libs-d0-raw.wasm mit-libs-auto-simd-raw.wasm mit-reductions-d0-raw.wasm mit-reductions-auto-simd-raw.wasm");
 }
 mkdirSync(outDir, { recursive: true });
 
@@ -36,7 +36,7 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
   const raw = new Uint8Array(readFileSync(rawPath));
   const emitPageSliceHelpers = prefix === "auto-hoist" ||
     prefix.startsWith("wine-auto-hoist") || prefix.startsWith("portable-over-auto") ||
-    prefix.startsWith("mit-libs-auto");
+    prefix.startsWith("mit-libs-auto") || prefix.startsWith("mit-reductions-auto");
   const maxSpanPages = emitPageSliceHelpers ? 16 : 8;
   const variants64 = z3.emitGuestVAVariants(raw, {
     tlbLayout: up64Layout, emitCounters: true, emitPageSliceHelpers, maxSpanPages,
@@ -126,7 +126,7 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
         ensure(exports.has(name), `${prefix} ${label}: missing fused export ${name}`);
     }
   }
-  if (prefix.startsWith("mit-libs-")) {
+  if (prefix.startsWith("mit-libs-") || prefix.startsWith("mit-reductions-")) {
     for (const [label, bytes] of [["UP64", d64.wasm], ["UP32", d32.wasm]]) {
       const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes))
         .filter((item) => item.kind === "function");
@@ -134,7 +134,8 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
         `${prefix} ${label}: expected exactly 12 C2 function imports, found ${imports.length}`);
     }
   }
-  if (prefix.startsWith("mit-libs-auto")) {
+  if (prefix.startsWith("mit-libs-auto") ||
+      prefix.startsWith("mit-reductions-auto")) {
     ensure(d64.report.verification.backingDirectSimdLoads > 0 &&
            d64.report.verification.backingDirectSimdStores > 0 &&
            d32.report.verification.backingDirectSimdLoads > 0 &&
@@ -2718,6 +2719,364 @@ function verifyMitCorpus(d0, autoSimd) {
   return report;
 }
 
+const REDUCTION_F64_KERNELS = [
+  { name: "kwfex_mit_sum_u32", kind: "sum_u32", bytes: 4 },
+  { name: "kwfex_mit_dot_f32", kind: "dot_f32", bytes: 4 },
+  { name: "kwfex_mit_axpy_f64", kind: "axpy_f64", bytes: 8 },
+];
+
+function reductionSeeds(kernel, count) {
+  const bytes = count * kernel.bytes;
+  const primary = new Uint8Array(bytes);
+  const secondary = new Uint8Array(bytes);
+  const primaryView = new DataView(primary.buffer);
+  const secondaryView = new DataView(secondary.buffer);
+  const destination = kernel.kind === "axpy_f64" ? new Uint8Array(bytes) : null;
+  const destinationView = destination
+    ? new DataView(destination.buffer) : null;
+  let expectedScalar = null;
+  let expectedBytes = null;
+  if (kernel.kind === "sum_u32") {
+    let sum = 0;
+    for (let i = 0; i < count; i++) {
+      const value = (Math.imul(i + 7, 0x9e3779b1) ^ (i >>> 3)) >>> 0;
+      primaryView.setUint32(i * 4, value, true);
+      sum = (sum + value) >>> 0;
+    }
+    expectedScalar = sum;
+  } else if (kernel.kind === "dot_f32") {
+    let sum = 0;
+    for (let i = 0; i < count; i++) {
+      const left = ((i % 17) - 8) / 8;
+      const right = ((i % 9) - 4) / 16;
+      primaryView.setFloat32(i * 4, left, true);
+      secondaryView.setFloat32(i * 4, right, true);
+      sum = Math.fround(sum + Math.fround(left * right));
+    }
+    expectedScalar = sum;
+  } else {
+    const scale = 0.5;
+    for (let i = 0; i < count; i++) {
+      const source = ((i % 19) - 9) / 16;
+      const prior = ((i % 23) - 11) / 8;
+      primaryView.setFloat64(i * 8, source, true);
+      destinationView.setFloat64(i * 8, prior, true);
+    }
+    expectedBytes = new Uint8Array(destination.length);
+    const expectedView = new DataView(expectedBytes.buffer);
+    for (let i = 0; i < count; i++) {
+      const prior = destinationView.getFloat64(i * 8, true);
+      const source = primaryView.getFloat64(i * 8, true);
+      expectedView.setFloat64(i * 8, prior + scale * source, true);
+    }
+  }
+  return { primary, secondary, destination, expectedScalar, expectedBytes };
+}
+
+function prepareReductionCase(host, kernel, count) {
+  const seeds = reductionSeeds(kernel, count);
+  const baseByKind = {
+    sum_u32: [0xb101000000n],
+    dot_f32: [0xb102000000n, 0xb103000000n],
+    axpy_f64: [0xb104000000n, 0xb105000000n],
+  };
+  const bases = baseByKind[kernel.kind];
+  if (kernel.kind === "sum_u32") {
+    host.mapContiguousRange(bases[0], seeds.primary.length);
+    host.writeGuest(bases[0], seeds.primary);
+    host.primeRange(bases[0], seeds.primary.length, { read: true, write: false });
+  } else if (kernel.kind === "dot_f32") {
+    host.mapContiguousRange(bases[0], seeds.primary.length);
+    host.mapContiguousRange(bases[1], seeds.secondary.length);
+    host.writeGuest(bases[0], seeds.primary);
+    host.writeGuest(bases[1], seeds.secondary);
+    host.primeRange(bases[0], seeds.primary.length, { read: true, write: false });
+    host.primeRange(bases[1], seeds.secondary.length, { read: true, write: false });
+  } else {
+    host.mapContiguousRange(bases[0], seeds.destination.length);
+    host.mapContiguousRange(bases[1], seeds.primary.length);
+    host.writeGuest(bases[0], seeds.destination);
+    host.writeGuest(bases[1], seeds.primary);
+    host.primeRange(bases[0], seeds.destination.length, { read: true, write: true });
+    host.primeRange(bases[1], seeds.primary.length, { read: true, write: false });
+  }
+  return {
+    bases,
+    seeds,
+    byteLength: count * kernel.bytes,
+    invoke(instance, checked = false) {
+      if (kernel.kind === "sum_u32")
+        return instance.exports[kernel.name](bases[0], count);
+      if (kernel.kind === "dot_f32")
+        return instance.exports[kernel.name](bases[0], bases[1], count);
+      if (checked)
+        return instance.exports.kwfex_mit_axpy_f64_checked(
+          bases[0], bases[1], count, 0.5);
+      instance.exports[kernel.name](bases[0], bases[1], count, 0.5);
+      return 0;
+    },
+    output(host, result) {
+      if (kernel.kind === "axpy_f64") return host.readGuest(bases[0], seeds.destination.length);
+      const scalarBytes = new Uint8Array(4);
+      const view = new DataView(scalarBytes.buffer);
+      if (kernel.kind === "sum_u32") view.setUint32(0, Number(result) >>> 0, true);
+      else view.setFloat32(0, Number(result), true);
+      return scalarBytes;
+    },
+    expected() {
+      if (kernel.kind === "axpy_f64") return seeds.expectedBytes;
+      const scalarBytes = new Uint8Array(4);
+      const view = new DataView(scalarBytes.buffer);
+      if (kernel.kind === "sum_u32") view.setUint32(0, seeds.expectedScalar, true);
+      else view.setFloat32(0, seeds.expectedScalar, true);
+      return scalarBytes;
+    },
+  };
+}
+
+function bindReductionTlb(host, instance, forD) {
+  if (!forD) return null;
+  const bind = instance.exports.kwfex_inline_bind_tlb;
+  const unbind = instance.exports.kwfex_inline_unbind_tlb;
+  ensure(typeof bind === "function" && typeof unbind === "function",
+    "reduction Mode D module lacks bind/unbind TLB exports");
+  bind(host.readBase, host.writeBase, host.tlbValid);
+  host.bindCalls = 0;
+  return unbind;
+}
+
+function runReductionCase(wasm, layout, forD, kernel, count, checked = false) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, forD);
+  const unbind = bindReductionTlb(host, instance, forD);
+  const prepared = prepareReductionCase(host, kernel, count);
+  instance.exports.kwfex_inline_reset_stats?.();
+  const callbacksBefore = host.loadCalls + host.storeCalls;
+  const status = prepared.invoke(instance, checked);
+  const callbackDelta = host.loadCalls + host.storeCalls - callbacksBefore;
+  const output = prepared.output(host,
+    kernel.kind === "axpy_f64" && checked ? undefined : status);
+  const sliceHits = forD
+    ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
+  const writeHits = forD
+    ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_WRITE_HITS)) : 0;
+  if (unbind) unbind();
+  return { status, output, expected: prepared.expected(), callbackDelta,
+    sliceHits, writeHits, storeCalls: host.storeCalls };
+}
+
+function snapshotGuestRange(host, base, length) {
+  const bytes = new Uint8Array(length);
+  const mapped = new Uint8Array(length);
+  for (let offset = 0; offset < length;) {
+    const address = base + BigInt(offset);
+    const pageOffset = Number(address & PAGE_MASK);
+    const chunk = Math.min(length - offset, Number(PAGE) - pageOffset);
+    const entry = host.pages.get(address & ~PAGE_MASK);
+    if (entry) {
+      mapped.fill(1, offset, offset + chunk);
+      const backingStart = Number(entry.host) + pageOffset;
+      bytes.set(host.bytes.subarray(backingStart, backingStart + chunk), offset);
+    }
+    offset += chunk;
+  }
+  return { bytes, mapped };
+}
+
+function runReductionUnmapped(wasm, layout, forD, kernel) {
+  const count = Math.floor(Number(PAGE) / kernel.bytes) + 32;
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, forD);
+  const unbind = bindReductionTlb(host, instance, forD);
+  const seeds = reductionSeeds(kernel, count);
+  const bases = kernel.kind === "dot_f32"
+    ? [0xb202000000n, 0xb203000000n] : [0xb201000000n];
+  const sources = kernel.kind === "dot_f32"
+    ? [seeds.primary, seeds.secondary] : [seeds.primary];
+  for (let stream = 0; stream < bases.length; stream++) {
+    host.mapContiguousRange(bases[stream], Number(PAGE));
+    host.writeGuest(bases[stream], sources[stream].subarray(0, Number(PAGE)));
+    host.primeRange(bases[stream], Number(PAGE), { read: true, write: false });
+  }
+  let error = null;
+  try {
+    if (kernel.kind === "dot_f32")
+      instance.exports[kernel.name](bases[0], bases[1], count);
+    else instance.exports[kernel.name](bases[0], count);
+  } catch (caught) {
+    error = caught;
+  }
+  ensure(error instanceof WebAssembly.RuntimeError,
+    `${kernel.name} unmapped read did not fault cleanly: ${error?.message ?? "no trap"}`);
+  ensure(host.storeCalls === 0, `${kernel.name} read-only fault issued a store callback`);
+  if (forD) ensure(Number(instance.exports.kwfex_inline_stats(INLINE_STATS_WRITE_HITS)) === 0,
+    `${kernel.name} read-only fault recorded a write hit`);
+  if (unbind) unbind();
+  return { count, trapped: true, stores: host.storeCalls };
+}
+
+function runAxpyPreflightFault(wasm, layout, forD, fault, count = 5000) {
+  const kernel = REDUCTION_F64_KERNELS.find((entry) => entry.kind === "axpy_f64");
+  const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
+  const instance = instantiate(wasm, host, forD);
+  const unbind = bindReductionTlb(host, instance, forD);
+  const prepared = prepareReductionCase(host, kernel, count);
+  const dstLast = (prepared.bases[0] + BigInt(prepared.byteLength - 1)) & ~PAGE_MASK;
+  const srcLast = (prepared.bases[1] + BigInt(prepared.byteLength - 1)) & ~PAGE_MASK;
+  const removedDstEntry = fault === "unmapped_dst" ? host.pages.get(dstLast) : null;
+  const removedDstBytes = removedDstEntry
+    ? host.bytes.slice(Number(removedDstEntry.host), Number(removedDstEntry.host) + Number(PAGE))
+    : null;
+  if (fault === "cow_ro") host.setWritable(dstLast, false);
+  if (fault === "code_flag") host.markCodePage(dstLast);
+  if (fault === "unmapped_dst") host.pages.delete(dstLast);
+  if (fault === "unmapped_src") host.pages.delete(srcLast);
+  host.flushTlb();
+  host.primeRange(prepared.bases[0], prepared.byteLength,
+    { read: true, write: true });
+  host.primeRange(prepared.bases[1], prepared.byteLength,
+    { read: true, write: false });
+  const before = snapshotGuestRange(host, prepared.bases[0], prepared.byteLength);
+  const loadsBefore = host.loadCalls;
+  const storesBefore = host.storeCalls;
+  const status = prepared.invoke(instance, true);
+  const loadDelta = host.loadCalls - loadsBefore;
+  const storeDelta = host.storeCalls - storesBefore;
+  const after = snapshotGuestRange(host, prepared.bases[0], prepared.byteLength);
+  const expectedStatus = {
+    cow_ro: -5,
+    code_flag: -6,
+    unmapped_dst: -1,
+    unmapped_src: -1,
+  }[fault];
+  ensure(status === expectedStatus,
+    `f64 AXPY ${fault} status=${status}, expected=${expectedStatus}`);
+  same(after.bytes, before.bytes, `f64 AXPY ${fault} mutated destination bytes`);
+  same(after.mapped, before.mapped, `f64 AXPY ${fault} changed destination mapping`);
+  if (removedDstBytes) {
+    same(host.bytes.slice(Number(removedDstEntry.host),
+                          Number(removedDstEntry.host) + Number(PAGE)),
+      removedDstBytes, "f64 AXPY unmapped destination changed detached backing bytes");
+  }
+  ensure(storeDelta === 0,
+    `f64 AXPY ${fault} issued dummy or partial store callbacks=${storeDelta}`);
+  ensure(loadDelta <= 3,
+    `f64 AXPY ${fault} exceeded the bounded read-status probes=${loadDelta}`);
+  if (unbind) unbind();
+  return { fault, status, bytes_mutated: 0, dummy_writes: storeDelta,
+    status_probe_calls: loadDelta };
+}
+
+function reductionBench(wasm, layout, kernel, count = 4096) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, true);
+  const unbind = bindReductionTlb(host, instance, true);
+  const prepared = prepareReductionCase(host, kernel, count);
+  const invoke = () => prepared.invoke(instance, false);
+  const firstResult = invoke();
+  const first = prepared.output(host, firstResult);
+  same(first, prepared.expected(), `${kernel.name} benchmark initial output`);
+  let lastResult = firstResult;
+  for (let i = 0; i < 10; i++) lastResult = invoke();
+  const before = host.loadCalls + host.storeCalls;
+  const samples = [];
+  for (let sample = 0; sample < 5; sample++) {
+    const start = performance.now();
+    for (let iteration = 0; iteration < 8; iteration++) lastResult = invoke();
+    samples.push(((performance.now() - start) * 1000) / 8);
+  }
+  const sorted = [...samples].sort((a, b) => a - b);
+  const final = prepared.output(host, lastResult);
+  if (unbind) unbind();
+  return { median_us: sorted[Math.floor(sorted.length / 2)], min_us: sorted[0],
+    callback_delta: host.loadCalls + host.storeCalls - before,
+    first_digest: sha256(first), digest: sha256(final),
+    warmup_runs: 10, sample_count: 5, iterations_per_sample: 8 };
+}
+
+function verifyC1ReductionAndF64(d0, autoSimd) {
+  const count = 5000;
+  const modes = [
+    ["Mode C D0 UP64", d0.c, up64Layout, false],
+    ["Mode C D0 UP32", d0.c32, up32Layout, false],
+    ["Mode C SIMD UP64", autoSimd.c, up64Layout, false],
+    ["Mode C SIMD UP32", autoSimd.c32, up32Layout, false],
+    ["D0 UP64", d0.d64, up64Layout, true],
+    ["D0 UP32", d0.d32, up32Layout, true],
+    ["AUTO_E_SIMD UP64", autoSimd.d64, up64Layout, true],
+    ["AUTO_E_SIMD UP32", autoSimd.d32, up32Layout, true],
+  ];
+  const rows = {};
+  for (const kernel of REDUCTION_F64_KERNELS) {
+    const parity = {};
+    for (const [label, wasm, layout, forD] of modes) {
+      const result = runReductionCase(wasm, layout, forD, kernel, count);
+      same(result.output, result.expected, `${kernel.name} ${label} expected result`);
+      if (forD) {
+        ensure(result.callbackDelta === 0,
+          `${kernel.name} ${label} warm path callbacks=${result.callbackDelta}`);
+        ensure(result.sliceHits > 0,
+          `${kernel.name} ${label} failed to acquire a page slice`);
+        if (kernel.kind !== "axpy_f64")
+          ensure(result.writeHits === 0 && result.storeCalls === 0,
+            `${kernel.name} read-only loop recorded writes=${result.writeHits}/${result.storeCalls}`);
+      }
+      parity[label] = { digest: sha256(result.output), callback_delta: result.callbackDelta,
+        page_slice_hits: result.sliceHits, write_hits: result.writeHits };
+    }
+    const unmapped = [];
+    for (const [label, wasm, layout, forD] of modes) {
+      if (kernel.kind === "axpy_f64") continue;
+      unmapped.push({ label, ...runReductionUnmapped(wasm, layout, forD, kernel) });
+    }
+    let benchmark = null;
+    if (kernel.kind === "axpy_f64") {
+      const faults = [];
+      const faultVariants = [
+        ["D0 UP64", d0.d64, up64Layout], ["D0 UP32", d0.d32, up32Layout],
+        ["AUTO_E_SIMD UP64", autoSimd.d64, up64Layout],
+        ["AUTO_E_SIMD UP32", autoSimd.d32, up32Layout],
+      ];
+      for (const [label, wasm, layout] of faultVariants) {
+        for (const fault of ["cow_ro", "code_flag", "unmapped_dst", "unmapped_src"])
+          faults.push({ label, ...runAxpyPreflightFault(wasm, layout, true, fault) });
+      }
+      const d0Bench = reductionBench(d0.d64, up64Layout, kernel);
+      const simdBench = reductionBench(autoSimd.d64, up64Layout, kernel);
+      same(d0Bench.first_digest, simdBench.first_digest,
+        "f64 AXPY D0/AUTO_E_SIMD initial output parity");
+      same(d0Bench.digest, simdBench.digest,
+        "f64 AXPY D0/AUTO_E_SIMD repeated output parity");
+      ensure(d0Bench.callback_delta === 0 && simdBench.callback_delta === 0,
+        "f64 AXPY warm benchmark used host callbacks");
+      benchmark = { d0: d0Bench, auto_e_simd: simdBench,
+        speedup: d0Bench.median_us / simdBench.median_us };
+      console.log(`REDUCTION_F64_V8_MOCK_TLB kernel=kwfex_mit_axpy_f64 label=v8_mock_tlb_only liveLinuxIntegration=false count=4096 d0_us=${d0Bench.median_us.toFixed(3)} auto_e_simd_us=${simdBench.median_us.toFixed(3)} speedup=${benchmark.speedup.toFixed(3)} warm_0_c_calls=true exact_sha256_parity=true`);
+      rows[kernel.kind] = { parity, faults, benchmark };
+    } else {
+      const d0Bench = reductionBench(d0.d64, up64Layout, kernel);
+      const simdBench = reductionBench(autoSimd.d64, up64Layout, kernel);
+      same(d0Bench.first_digest, simdBench.first_digest,
+        `${kernel.name} D0/AUTO_E_SIMD initial reduction parity`);
+      same(d0Bench.digest, simdBench.digest,
+        `${kernel.name} D0/AUTO_E_SIMD repeated reduction parity`);
+      ensure(d0Bench.callback_delta === 0 && simdBench.callback_delta === 0,
+        `${kernel.name} warm benchmark used host callbacks`);
+      benchmark = { d0: d0Bench, auto_e_simd: simdBench,
+        speedup: d0Bench.median_us / simdBench.median_us };
+      console.log(`REDUCTION_V8_MOCK_TLB kernel=${kernel.name} label=v8_mock_tlb_only liveLinuxIntegration=false count=4096 d0_us=${d0Bench.median_us.toFixed(3)} auto_e_simd_us=${simdBench.median_us.toFixed(3)} speedup=${benchmark.speedup.toFixed(3)} warm_0_c_calls=true exact_sha256_parity=true`);
+      rows[kernel.kind] = { parity, unmapped, benchmark };
+    }
+  }
+  const report = { schema: "kwfex.c1.reduction-f64.v1",
+    evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+    liveLinuxIntegration: false, kernels: rows };
+  writeFileSync(`${outDir}/mit-reductions-z3-cross-check.json`,
+    `${JSON.stringify(report, null, 2)}\n`);
+  console.log("KWFEX_C1_REDUCTION_AND_F64_AUTO_HOIST=PASS kernels=3 types=u32,f32,f64 reductions=2 write_probes=0 axpy_faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 widths=UP32,UP64 imports=12 extract_lane=0_in_loop replace_lane=0 liveLinuxIntegration=false");
+  return report;
+}
+
 const ordinary = generate("ordinary-c", ordinaryRawPath);
 const wine = generate("wine-primitives", wineRawPath);
 const wineAuto = generate("wine-auto-hoist", wineAutoRawPath);
@@ -2734,6 +3093,11 @@ const mitLibsD0 = generate("mit-libs-d0", mitLibsD0RawPath,
                            { expectPrivateOps: false });
 const mitLibsAutoSimd = generate("mit-libs-auto-simd", mitLibsAutoSimdRawPath,
                                  { expectPrivateOps: true });
+const mitReductionsD0 = generate("mit-reductions-d0", mitReductionsD0RawPath,
+                                 { expectPrivateOps: false });
+const mitReductionsAutoSimd = generate("mit-reductions-auto-simd",
+                                       mitReductionsAutoSimdRawPath,
+                                       { expectPrivateOps: true });
 for (const [width, report] of [["UP64", portableOverAutoSimd.d64Report],
                                ["UP32", portableOverAutoSimd.d32Report]]) {
   ensure(report.verification.backingDirectSimdLoads > 0 &&
@@ -3030,6 +3394,8 @@ const autoHoistParity = autoHoistParityFor(autoHoistD0, autoHoistE);
 const c1GuestVaAtomics = verifyC1GuestVaAtomics(atomicRawPath);
 const c1AtomicWinePreflight = verifyC1AtomicWinePreflight(wineAuto, wineAutoSimd);
 const mitLibsParity = verifyMitCorpus(mitLibsD0, mitLibsAutoSimd);
+const mitReductionsParity = verifyC1ReductionAndF64(mitReductionsD0,
+                                                    mitReductionsAutoSimd);
 const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
@@ -3047,6 +3413,7 @@ const report = {
   ordinary_c: ordinaryParity,
   wine_primitives: wineParity,
   generic_mit_libraries: mitLibsParity,
+  reduction_and_f64: mitReductionsParity,
   wine_auto_hoist: {
     parity: wineAutoParity,
     fallback_parity: "code_flag,cow_ro,same_physical_alias",

@@ -59,6 +59,40 @@ function reachableInternalFunctions(root) {
   return reachable;
 }
 
+function loopBodyRanges(body) {
+  const ranges = [];
+  for (const match of body.matchAll(/\(loop\b/g)) {
+    const start = match.index;
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    for (let index = start; index < body.length; index++) {
+      const character = body[index];
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (character === "\\") escaped = true;
+        else if (character === '"') quoted = false;
+        continue;
+      }
+      if (character === '"') {
+        quoted = true;
+        continue;
+      }
+      if (character === "(") depth++;
+      else if (character === ")" && --depth === 0) {
+        ranges.push(body.slice(start, index + 1));
+        break;
+      }
+    }
+    assert(depth === 0, "unterminated WAT loop while auditing vector lanes");
+  }
+  return ranges;
+}
+
+function matches(text, pattern) {
+  return [...text.matchAll(new RegExp(pattern.source, pattern.flags))].length;
+}
+
 for (const name of exports) {
   const wrapper = bodies.get(name);
   assert(wrapper, `WAT missing exported wrapper ${name}`);
@@ -71,14 +105,18 @@ for (const name of exports) {
   const count = (pattern) => reachable.reduce((total, fn) =>
     total + [...fn.body.matchAll(new RegExp(pattern.source, pattern.flags))].length, 0);
   const laneSources = reachable.map((fn) => {
-    const inFunction = (pattern) => [...fn.body.matchAll(
-      new RegExp(pattern.source, pattern.flags))].length;
+    const inFunction = (pattern) => matches(fn.body, pattern);
     return {
       function: `$${fn.name}`,
       extract_lane: inFunction(/\b[a-z0-9]+\.extract_lane(?:_[su])?\b/g),
       replace_lane: inFunction(/\b[a-z0-9]+\.replace_lane\b/g),
     };
   }).filter((entry) => entry.extract_lane || entry.replace_lane);
+  const loopBodies = reachable.flatMap((fn) => loopBodyRanges(fn.body));
+  const loopExtractLane = loopBodies.reduce((total, body) =>
+    total + matches(body, /\b[a-z0-9]+\.extract_lane(?:_[su])?\b/g), 0);
+  const loopReplaceLane = loopBodies.reduce((total, body) =>
+    total + matches(body, /\b[a-z0-9]+\.replace_lane\b/g), 0);
   const row = {
     export: name,
     implementation: `$${implementation}`,
@@ -88,10 +126,15 @@ for (const name of exports) {
     v128_stores: count(/\bv128\.store[a-z0-9_.]*/g),
     i8x16_ops: count(/\bi8x16\.[a-z0-9_.]+/g),
     i16x8_ops: count(/\bi16x8\.[a-z0-9_.]+/g),
+    i32x4_ops: count(/\bi32x4\.[a-z0-9_.]+/g),
     f32x4_ops: count(/\bf32x4\.[a-z0-9_.]+/g),
+    f64x2_ops: count(/\bf64x2\.[a-z0-9_.]+/g),
     simd_ops: count(/\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_.]+/g),
     extract_lane: count(/\b[a-z0-9]+\.extract_lane(?:_[su])?\b/g),
     replace_lane: count(/\b[a-z0-9]+\.replace_lane\b/g),
+    loop_extract_lane: loopExtractLane,
+    loop_replace_lane: loopReplaceLane,
+    loop_count: loopBodies.length,
     memory_copies: count(/\bmemory\.copy\b/g),
     memory_fills: count(/\bmemory\.fill\b/g),
   };
@@ -100,8 +143,17 @@ for (const name of exports) {
     ? laneSources.map((entry) => `${entry.function}:${entry.extract_lane}/${entry.replace_lane}`).join(",")
     : "none";
   console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} lane_sources=${laneSourceText}`);
-  assert(row.extract_lane === 0 && row.replace_lane === 0,
-    `${name} contains scalarized SIMD lane operations`);
+  const isReduction = name === "kwfex_mit_sum_u32" ||
+    name === "kwfex_mit_dot_f32";
+  if (isReduction) {
+    assert(row.loop_count > 0 && row.loop_extract_lane === 0 &&
+           row.loop_replace_lane === 0 && row.replace_lane === 0 &&
+           row.extract_lane <= 4,
+      `${name} must keep lane operations out of the hot loop and bound scalar reduction epilogue lanes`);
+  } else {
+    assert(row.extract_lane === 0 && row.replace_lane === 0,
+      `${name} contains scalarized SIMD lane operations`);
+  }
   if (name === "kwfex_guestva_portable_copy_u32") {
     assert(row.memory_copies > 0,
       `${name} should lower its validated identity loop to memory.copy`);
@@ -122,6 +174,15 @@ for (const name of exports) {
   } else if (name === "kwfex_mit_pcm_mix_u16") {
     assert(row.v128_loads > 0 && row.v128_stores > 0 && row.i16x8_ops > 0,
       `${name} did not retain i16x8 width-8 SIMD`);
+  } else if (name === "kwfex_mit_sum_u32") {
+    assert(row.v128_loads > 0 && row.i32x4_ops > 0,
+      `${name} did not retain i32x4 reduction SIMD`);
+  } else if (name === "kwfex_mit_dot_f32") {
+    assert(row.v128_loads >= 2 && row.f32x4_ops > 0,
+      `${name} did not retain two-stream f32x4 reduction SIMD`);
+  } else if (name === "kwfex_mit_axpy_f64") {
+    assert(row.v128_loads >= 2 && row.v128_stores > 0 && row.f64x2_ops > 0,
+      `${name} did not retain f64x2 AXPY SIMD`);
   } else {
     assert(row.simd_ops > 0, `${name} implementation ${implementation} was not SIMD-vectorized`);
   }
