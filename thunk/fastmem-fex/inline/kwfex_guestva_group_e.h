@@ -237,6 +237,101 @@ extern void kwfex_back_fill_b(uint64_t dst_off, int32_t byte_val, int32_t len);
 __attribute__((import_module("kwfex_backing_raw"), import_name("fill_u32")))
 extern void kwfex_back_fill_u32(uint64_t dst_off, uint32_t val, int32_t count_u32);
 
+/* ============================================================================
+ * 6. Independent Dual-Cursor Helper for Asymmetric-Stride Kernels
+ *    Eliminates Zeno (3/4)^k / (1/2)^k span decay caused by coupled
+ *    page_slice_rw_span when dst and src advance at different byte ratios
+ *    (e.g., 4:1 RGBA->gray, 1:2 PCM i16->f32 / hex_encode, 3:4 base64_encode).
+ *    - Independent write_span (dst) & read_span (src) up to 64 KiB (16 pages).
+ *    - Overflow-safe exact physical-offset overlap rejection (-3, -KWFEX_GVA_ST_OVERFLOW).
+ *    - Preserves exact default 12-import ABI, unmasked code_flag (-6), COW_RO (-5),
+ *      and dummy_writes=0 (pair with preflight_{read,write}_span before loop).
+ * ============================================================================ */
+#define KWFEX_GVA_DUAL_CURSOR_MAX_SPAN 65536
+
+typedef struct kwfex_gva_dual_cursor {
+  uint64_t dst_va;
+  uint64_t src_va;
+  uint64_t dst_off;
+  uint64_t src_off;
+  int32_t  dst_total_rem;
+  int32_t  src_total_rem;
+  int32_t  dst_rem;
+  int32_t  src_rem;
+  int32_t  max_span_bytes;
+  int32_t  overlap_checked;
+} kwfex_gva_dual_cursor_t;
+
+__attribute__((unused)) static inline int32_t kwfex_gva_dual_cursor_ranges_overlap(
+    uint64_t a_off, int32_t a_len, uint64_t b_off, int32_t b_len) {
+  if (a_len <= 0 || b_len <= 0) return 0;
+  uint64_t al = (uint64_t)(uint32_t)a_len;
+  uint64_t bl = (uint64_t)(uint32_t)b_len;
+  return a_off < b_off ? ((b_off - a_off) < al) : ((a_off - b_off) < bl);
+}
+
+__attribute__((unused)) static inline void kwfex_gva_dual_cursor_init(
+    kwfex_gva_dual_cursor_t *c,
+    uint64_t dst_va, int32_t dst_bytes,
+    uint64_t src_va, int32_t src_bytes) {
+  c->dst_va = dst_va;
+  c->src_va = src_va;
+  c->dst_off = 0;
+  c->src_off = 0;
+  c->dst_total_rem = dst_bytes;
+  c->src_total_rem = src_bytes;
+  c->dst_rem = 0;
+  c->src_rem = 0;
+  c->max_span_bytes = KWFEX_GVA_DUAL_CURSOR_MAX_SPAN;
+  c->overlap_checked = 0;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_dual_cursor_ensure(
+    kwfex_gva_dual_cursor_t *c, int32_t min_dst, int32_t min_src) {
+  if (!c->overlap_checked) {
+    int32_t probe = c->dst_total_rem < c->src_total_rem ? c->dst_total_rem : c->src_total_rem;
+    if (probe > c->max_span_bytes) probe = c->max_span_bytes;
+    if (probe > 0) {
+      uint64_t offs[2] = { 0, 0 };
+      int32_t n0 = kwfex_raw_page_slice_rw_span(c->dst_va, c->src_va, probe, offs);
+      if (n0 <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+      c->dst_off = offs[0];
+      c->src_off = offs[1];
+      c->dst_rem = n0 < c->dst_total_rem ? n0 : c->dst_total_rem;
+      c->src_rem = n0 < c->src_total_rem ? n0 : c->src_total_rem;
+    }
+    c->overlap_checked = 1;
+  }
+  if (c->dst_rem < min_dst && c->dst_total_rem > 0) {
+    int32_t ask = c->dst_total_rem < c->max_span_bytes ? c->dst_total_rem : c->max_span_bytes;
+    int32_t nd = kwfex_raw_page_slice_write_span(c->dst_va, ask, &c->dst_off);
+    if (nd <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+    c->dst_rem = nd;
+  }
+  if (c->src_rem < min_src && c->src_total_rem > 0) {
+    int32_t ask = c->src_total_rem < c->max_span_bytes ? c->src_total_rem : c->max_span_bytes;
+    int32_t ns = kwfex_raw_page_slice_read_span(c->src_va, ask, &c->src_off);
+    if (ns <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    c->src_rem = ns;
+  }
+  if (kwfex_gva_dual_cursor_ranges_overlap(c->dst_off, c->dst_rem, c->src_off, c->src_rem)) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+__attribute__((unused)) static inline void kwfex_gva_dual_cursor_advance(
+    kwfex_gva_dual_cursor_t *c, int32_t dst_bytes, int32_t src_bytes) {
+  c->dst_va += (uint64_t)(uint32_t)dst_bytes;
+  c->src_va += (uint64_t)(uint32_t)src_bytes;
+  c->dst_off += (uint64_t)(uint32_t)dst_bytes;
+  c->src_off += (uint64_t)(uint32_t)src_bytes;
+  c->dst_total_rem -= dst_bytes;
+  c->src_total_rem -= src_bytes;
+  c->dst_rem -= dst_bytes;
+  c->src_rem -= src_bytes;
+}
+
 #ifdef __cplusplus
 }
 #endif

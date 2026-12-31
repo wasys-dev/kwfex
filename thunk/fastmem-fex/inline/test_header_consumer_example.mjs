@@ -1465,6 +1465,125 @@ for (const [label, layout, isMem64, shared, maxPages] of atomicVariants) {
   };
 }
 
+/* 20. Z3_DUAL_CURSOR_HEADER_CHECK: kwfex_gva_dual_cursor_t across up64, up64_shared, up32, up32_shared
+ *     with --max-span-pages=16 (proves Zeno decay eliminated on scattered & contiguous buffers,
+ *     plus cross-VA physical-page alias overlap, COW_RO, code_flag, unmapped, and +4094 straddle). */
+let dcChecks = 0;
+const okDC = (cond, msg) => { ok(cond, msg); dcChecks++; };
+const dcSummary = {};
+const dcPx = 32768; /* 128 KiB RGBA src -> 32 KiB u8 gray dst */
+const dcRgba = new Uint8Array(dcPx * 4);
+for (let i = 0; i < dcRgba.length; i++) dcRgba[i] = (i * 37 + (i >> 6) * 17 + 5) & 0xff;
+const dcGrayExp = new Uint8Array(dcPx);
+for (let i = 0; i < dcPx; i++) {
+  dcGrayExp[i] = (77 * dcRgba[i * 4] + 150 * dcRgba[i * 4 + 1] + 29 * dcRgba[i * 4 + 2] + 128) >> 8;
+}
+const dcGrayHash = sha256Hex(dcGrayExp);
+const dcIn16k = dcRgba.subarray(0, 16384);
+const dcHexExp = Buffer.from(dcIn16k).toString("hex");
+const dcB64Exp = Buffer.from(dcIn16k).toString("base64");
+const dcPcmI16 = new Int16Array(8192);
+for (let i = 0; i < dcPcmI16.length; i++) dcPcmI16[i] = ((i * 257) % 65536) - 32768;
+const dcPcmExp = new Float32Array(dcPcmI16.length);
+for (let i = 0; i < dcPcmI16.length; i++) dcPcmExp[i] = Math.fround(dcPcmI16[i] * (1 / 32768));
+
+for (const [label, layout, isMem64, shared, maxPages] of atomicVariants) {
+  const { d } = emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 });
+  const mod = new WebAssembly.Module(d.wasm);
+  okDC(WebAssembly.Module.imports(mod).filter((i) => i.kind === "function").length === 12,
+    `${label} dual_cursor: exact 12 default imports preserved`);
+  okDC(d.report.maxSpanPages === 16, `${label} dual_cursor: maxSpanPages=16 active`);
+  const hd = new MockHost(isMem64, 64, shared, maxPages);
+  const ex = new WebAssembly.Instance(mod, hd.imports()).exports;
+
+  const vaDcSDst = 0x80_0100_0000n, vaDcSSrc = 0x80_0110_0000n;
+  const vaDcCDst = 0x80_0120_0000n, vaDcCSrc = 0x80_0130_0000n;
+  const vaDcAliasD = 0x80_0140_0000n, vaDcAliasS = 0x80_0150_0000n;
+  const vaDcCow = 0x80_0160_0000n, vaDcCode = 0x80_0170_0000n;
+  /* Scattered 8 dst + 32 src pages (every page separated by physical gap) */
+  for (let p = 0; p < 8; p++) {
+    const f = hd.allocContig(1); hd.allocContig(1);
+    hd.mapPage(vaDcSDst + BigInt(p) * PAGE_SIZE, f, { write: true, fillByte: 0x00 });
+  }
+  for (let p = 0; p < 32; p++) {
+    const f = hd.allocContig(1); hd.allocContig(1);
+    hd.mapPage(vaDcSSrc + BigInt(p) * PAGE_SIZE, f, { write: true });
+  }
+  /* Contiguous 8 dst + 32 src pages */
+  const cDstB = hd.allocContig(8), cSrcB = hd.allocContig(32);
+  for (let p = 0; p < 8; p++) hd.mapPage(vaDcCDst + BigInt(p) * PAGE_SIZE, cDstB + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0x00 });
+  for (let p = 0; p < 32; p++) hd.mapPage(vaDcCSrc + BigInt(p) * PAGE_SIZE, cSrcB + BigInt(p) * PAGE_SIZE, { write: true });
+  /* Cross-VA physical-page alias (distinct VAs pointing to exact same physical frames!) */
+  const alB = hd.allocContig(4);
+  for (let p = 0; p < 4; p++) {
+    hd.mapPage(vaDcAliasD + BigInt(p) * PAGE_SIZE, alB + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0x77 });
+    hd.mapPage(vaDcAliasS + BigInt(p) * PAGE_SIZE, alB + BigInt(p) * PAGE_SIZE, { write: true });
+  }
+  /* Mid-buffer COW_RO & code_flag */
+  const cwB = hd.allocContig(4), cfB = hd.allocContig(4);
+  for (let p = 0; p < 4; p++) {
+    hd.mapPage(vaDcCow + BigInt(p) * PAGE_SIZE, cwB + BigInt(p) * PAGE_SIZE, { write: true, cowRo: p === 2, fillByte: 0x33 });
+    hd.mapPage(vaDcCode + BigInt(p) * PAGE_SIZE, cfB + BigInt(p) * PAGE_SIZE, { write: true, codeMarked: p === 2, fillByte: 0x44 });
+  }
+
+  /* 1. RGBA->gray 4:1 Zeno check: scattered <= 55 hits, contiguous <= 6 hits! */
+  hd.writeBytes(vaDcSSrc, dcRgba);
+  hd.writeBytes(vaDcCSrc, dcRgba);
+  ex.kwfex_inline_reset_stats();
+  okDC(ex.portable_rgba_to_gray_v128_guestva(vaDcSDst, vaDcSSrc, dcPx) === 0 &&
+       sha256Hex(hd.readBytes(vaDcSDst, dcPx)) === dcGrayHash,
+    `${label} dual_cursor rgba_to_gray scattered 32K px exact`);
+  const scatHits = Number(ex.kwfex_inline_stats(PS_H));
+  okDC(scatHits <= 55, `${label} dual_cursor rgba_to_gray scattered hits=${scatHits} <= 55 (no Zeno decay!)`);
+
+  ex.kwfex_inline_reset_stats();
+  okDC(ex.portable_rgba_to_gray_v128_guestva(vaDcCDst, vaDcCSrc, dcPx) === 0 &&
+       sha256Hex(hd.readBytes(vaDcCDst, dcPx)) === dcGrayHash,
+    `${label} dual_cursor rgba_to_gray contig 32K px exact`);
+  const contigHits = Number(ex.kwfex_inline_stats(PS_H));
+  okDC(contigHits <= 6, `${label} dual_cursor rgba_to_gray contig hits=${contigHits} <= 6 (16-page span!)`);
+
+  /* 2. hex_encode 1:2, base64_encode 3:4, pcm_i16_to_f32 1:2 on scattered buffers + cross-page +4094 */
+  hd.writeBytes(vaDcSSrc, dcIn16k);
+  okDC(ex.portable_hex_encode_v128_guestva(vaDcCDst, vaDcSSrc, dcIn16k.length) === 0 &&
+       Buffer.from(hd.readBytes(vaDcCDst, dcIn16k.length * 2)).toString("ascii") === dcHexExp,
+    `${label} dual_cursor hex_encode 1:2 scattered exact`);
+  okDC(ex.portable_base64_encode_v128_guestva(vaDcCDst, vaDcSSrc, dcIn16k.length) === 0 &&
+       Buffer.from(hd.readBytes(vaDcCDst, ((dcIn16k.length + 2) / 3 | 0) * 4)).toString("ascii") === dcB64Exp,
+    `${label} dual_cursor base64_encode 3:4 scattered exact`);
+  hd.writeBytes(vaDcSSrc, new Uint8Array(dcPcmI16.buffer));
+  okDC(ex.portable_pcm_i16_to_f32_v128_guestva(vaDcCDst, vaDcSSrc, dcPcmI16.length) === 0 &&
+       Buffer.compare(hd.readBytes(vaDcCDst, dcPcmI16.length * 4), new Uint8Array(dcPcmExp.buffer)) === 0,
+    `${label} dual_cursor pcm_i16_to_f32 1:2 scattered exact`);
+  hd.writeBytes(vaDcCSrc + 4094n, dcRgba.subarray(0, 131 * 4));
+  okDC(ex.portable_rgba_to_gray_v128_guestva(vaDcSDst + 4094n, vaDcCSrc + 4094n, 131) === 0 &&
+       Buffer.compare(hd.readBytes(vaDcSDst + 4094n, 131), dcGrayExp.subarray(0, 131)) === 0,
+    `${label} dual_cursor cross-page straddle +4094 exact`);
+
+  /* 3. Adversarial cross-VA physical-page alias overlap (dst_va != src_va -> exact same physical frame!) */
+  const alHash = sha256Hex(hd.readBytes(vaDcAliasD, 4 * 4096));
+  okDC(ex.portable_rgba_to_gray_v128_guestva(vaDcAliasD, vaDcAliasS, 1024) === -3 &&
+       ex.portable_hex_encode_v128_guestva(vaDcAliasD, vaDcAliasS, 1024) === -3 &&
+       ex.portable_base64_encode_v128_guestva(vaDcAliasD, vaDcAliasS, 1024) === -3 &&
+       ex.portable_pcm_i16_to_f32_v128_guestva(vaDcAliasD, vaDcAliasS, 512) === -3 &&
+       sha256Hex(hd.readBytes(vaDcAliasD, 4 * 4096)) === alHash,
+    `${label} dual_cursor cross-VA physical alias strictly rejected across all 4 kernels (0 mutated)`);
+
+  /* 4. Mid-buffer COW_RO (-5), code_flag (-6), unmapped (-1) -> 0 bytes mutated! */
+  okDC(ex.portable_rgba_to_gray_v128_guestva(vaDcCow, vaDcCSrc, 4 * 4096) === -5 &&
+       ex.portable_rgba_to_gray_v128_guestva(vaDcCode, vaDcCSrc, 4 * 4096) === -6 &&
+       ex.portable_rgba_to_gray_v128_guestva(vaDcCDst, 0x80_0900_0000n, 64) === -1 &&
+       hd.readBytes(vaDcCow, 4 * 4096).every((b) => b === 0x33) &&
+       hd.readBytes(vaDcCode, 4 * 4096).every((b) => b === 0x44),
+    `${label} dual_cursor COW_RO=-5 / code_flag=-6 / unmapped=-1 fail-closed (0 mutated)`);
+
+  ex.kwfex_inline_bind_tlb(hd.tlbRBase, hd.tlbWBase, 1);
+  const dcScatUs = measure(() => ex.portable_rgba_to_gray_v128_guestva(vaDcSDst, vaDcSSrc, dcPx), 15, 60).medianUs;
+  const dcContigUs = measure(() => ex.portable_rgba_to_gray_v128_guestva(vaDcCDst, vaDcCSrc, dcPx), 15, 60).medianUs;
+  ex.kwfex_inline_unbind_tlb();
+  dcSummary[label] = { scatHits, contigHits, scatUs: dcScatUs, contigUs: dcContigUs };
+}
+
 const report = {
   schema: "kwfex-z3-header-consumer-example-report/v1",
   evidenceLabel: "v8_mock_tlb_only",
@@ -1472,7 +1591,9 @@ const report = {
   checks,
   variants: summary,
   atomic2dProof: { checks: atomicChecks, variants: atomicSummary },
+  dualCursorCheck: { checks: dcChecks, variants: dcSummary },
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} dot_8k=${summary.up64.f32Dot_8k.speedup}x/${summary.up32.f32Dot_8k.speedup}x axpy_8k=${summary.up64.f32Axpy_8k.speedup}x/${summary.up32.f32Axpy_8k.speedup}x memrchr_32k=${summary.up64.memrchr_32k.speedup}x/${summary.up32.memrchr_32k.speedup}x blur1d_32k=${summary.up64.boxBlur1d_32k.speedup}x/${summary.up32.boxBlur1d_32k.speedup}x gray_32kpx=${summary.up64.rgbaToGray_32kpx.speedup}x/${summary.up32.rgbaToGray_32kpx.speedup}x imports=12 fail_closed=true`);
 console.log(`PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=${atomicChecks} mip256_up64=${atomicSummary.up64.mipBaseUs}us->${atomicSummary.up64.mipAtomicUs}us (+${atomicSummary.up64.mipPreflightOverheadUs}us) mip256_up32=${atomicSummary.up32.mipBaseUs}us->${atomicSummary.up32.mipAtomicUs}us (+${atomicSummary.up32.mipPreflightOverheadUs}us) ycbcr256_up64=${atomicSummary.up64.ycbcrAtomicUs}us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared`);
+console.log(`PASS [Z3_DUAL_CURSOR_HEADER_CHECK] checks=${dcChecks} up64_hits=scat:${dcSummary.up64.scatHits},contig:${dcSummary.up64.contigHits} up64_us=scat:${dcSummary.up64.scatUs},contig:${dcSummary.up64.contigUs} up32_hits=scat:${dcSummary.up32.scatHits},contig:${dcSummary.up32.contigHits} alias_rejected=true variants=up64,up64_shared,up32,up32_shared`);
