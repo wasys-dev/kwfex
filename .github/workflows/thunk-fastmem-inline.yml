@@ -305,6 +305,9 @@ jobs:
             --export=portable_poly1305_mac_guestva \
             --export=portable_xxhash64_guestva \
             --export=portable_skinned_mesh_4bone_v128_guestva \
+            --export=portable_chacha20_poly1305_aead_fused_guestva \
+            --export=portable_fft_radix2_f32_guestva \
+            --export=portable_qoi_decode_rgba8888_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -509,6 +512,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/poly1305-xxh64-skin-report.json | tee out/poly1305-xxh64-skin-summary.txt
           cat out/poly1305-xxh64-skin-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_aead_lto_fft_qoi.mjs
+          node thunk/fastmem-fex/inline/test_aead_lto_fft_qoi.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/aead-lto-fft-qoi-report.json | tee out/aead-lto-fft-qoi-summary.txt
+          cat out/aead-lto-fft-qoi-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
