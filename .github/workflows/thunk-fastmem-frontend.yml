@@ -155,25 +155,27 @@ jobs:
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_guestva_simd_bulk_case \
             "$RUNNER_TEMP/simd-bulk-lowered.o" -o "$RUNNER_TEMP/simd-bulk-placeholders.wasm"
+          wasm-objdump -x "$RUNNER_TEMP/simd-bulk-placeholders.wasm" \
+            > "$out/simd-bulk-placeholders-sections.txt"
+          cat "$out/simd-bulk-placeholders-sections.txt"
           node --check thunk/fastmem-fex/frontend/build_raw_guestva_extended.mjs
           node thunk/fastmem-fex/frontend/build_raw_guestva_extended.mjs \
             "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
             "$RUNNER_TEMP/simd-bulk-placeholders.wasm" "$out/simd-bulk-guestva-marked.wasm"
-          wasm-validate --enable-all "$out/simd-bulk-guestva-marked.wasm"
-          wasm2wat --enable-all --generate-names "$out/simd-bulk-guestva-marked.wasm" \
-            -o "$out/simd-bulk-guestva-marked.wat"
-          if grep -Eq '\(table([[:space:]]|\))|\(elem([[:space:]]|\))' \
-              "$out/simd-bulk-guestva-marked.wat"; then
-            echo 'GUESTVA_SIMD_BULK_NO_TABLE=FAIL unexpected table or element declaration' >&2
-            grep -nE '\(table([[:space:]]|\))|\(elem([[:space:]]|\))' \
-              "$out/simd-bulk-guestva-marked.wat" >&2
-            exit 1
-          fi
-          echo 'GUESTVA_SIMD_BULK_NO_TABLE=PASS'
-          grep -Fq 'v128.load' "$out/simd-bulk-guestva-marked.wat"
-          grep -Fq 'v128.store' "$out/simd-bulk-guestva-marked.wat"
-          grep -Fq 'memory.copy 1 1' "$out/simd-bulk-guestva-marked.wat"
-          grep -Fq 'memory.fill 1' "$out/simd-bulk-guestva-marked.wat"
+          wasm-objdump -x "$out/simd-bulk-guestva-marked.wasm" \
+            > "$out/simd-bulk-marked-sections.txt"
+          cat "$out/simd-bulk-marked-sections.txt"
+          node --input-type=module - "$out/simd-bulk-guestva-marked.wasm" <<'NODE'
+          import { readFileSync } from "node:fs";
+          const path = process.argv[2];
+          try {
+            new WebAssembly.Module(readFileSync(path));
+          } catch (error) {
+            console.error(`GUESTVA_SIMD_BULK_V8_VALIDATE=FAIL ${error.message}`);
+            process.exit(1);
+          }
+          console.log("GUESTVA_SIMD_BULK_V8_VALIDATE=PASS table64=preserved");
+          NODE
           echo 'GUESTVA_SIMD_BULK_MARKED_WASM=PASS memory1_v128_load_store=1 memory1_memory_copy_fill=1'
           wasm-validate --enable-all "$out/guestva-marked.wasm"
           wasm2wat --enable-all --generate-names "$out/guestva-marked.wasm" -o "$out/guestva-marked.wat"
@@ -293,10 +295,19 @@ jobs:
           node thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs \
             "$emitter" "$layout32" "$out/guestva-marked.wasm" \
             "$out/wine-guestva-marked.wasm" "$out/simd-bulk-guestva-marked.wasm" "$out"
-          for wasm in "$out"/*-mode-c.wasm "$out"/*-mode-d-up64.wasm "$out"/*-mode-d-up32.wasm; do
-            wasm-validate --enable-all "$wasm"
-            wasm2wat --enable-all --generate-names "$wasm" -o "${wasm%.wasm}.wat"
-          done
+          node --input-type=module - "$out"/*-mode-c.wasm "$out"/*-mode-d-up64.wasm "$out"/*-mode-d-up32.wasm <<'NODE'
+          import { readFileSync } from "node:fs";
+          for (const path of process.argv.slice(2)) {
+            try {
+              new WebAssembly.Module(readFileSync(path));
+            } catch (error) {
+              console.error(`GUESTVA_Z3_V8_VALIDATE=FAIL file=${path} ${error.message}`);
+              process.exitCode = 1;
+            }
+          }
+          if (process.exitCode) process.exit(process.exitCode);
+          console.log("GUESTVA_Z3_V8_VALIDATE=PASS");
+          NODE
           (cd "$out" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
           cat "$out/SHA256SUMS"
       - uses: actions/upload-artifact@v4

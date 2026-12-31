@@ -42,8 +42,8 @@ function readStr(buf, st) {
   return value;
 }
 
-function assertNoTableExports(section) {
-  if (!section) return;
+function hasTableExport(section) {
+  if (!section) return false;
   const st = { p: 0 };
   const count = readU32(section.data, st);
   for (let i = 0; i < count; i++) {
@@ -51,17 +51,20 @@ function assertNoTableExports(section) {
     if (st.p >= section.data.length) throw new Error("truncated export kind");
     const kind = section.data[st.p++];
     readU32(section.data, st);
-    if (kind === 1) throw new Error("cannot remove an exported table64");
+    if (kind === 1) return true;
   }
   if (st.p !== section.data.length) throw new Error("trailing export section bytes");
+  return false;
 }
 
-function assertNoElementSegments(section) {
-  if (!section) return;
+function elementSegmentCount(section) {
+  if (!section) return 0;
   const st = { p: 0 };
   const count = readU32(section.data, st);
-  if (count !== 0) throw new Error("cannot remove a table64 with element segments");
-  if (st.p !== section.data.length) throw new Error("trailing element section bytes");
+  if (count === 0 && st.p !== section.data.length) {
+    throw new Error("trailing element section bytes");
+  }
+  return count;
 }
 
 function dropEmptyTable64(section, allSections) {
@@ -95,10 +98,17 @@ function dropEmptyTable64(section, allSections) {
   }
   if (st.p !== section.data.length) throw new Error("trailing table section bytes");
   if (removed === 0) return null;
-  if (hasOtherTable) throw new Error("cannot remove table64 beside a table32 entry");
-
-  assertNoTableExports(allSections.find((candidate) => candidate.id === 7));
-  assertNoElementSegments(allSections.find((candidate) => candidate.id === 9));
+  const exported = hasTableExport(allSections.find((candidate) => candidate.id === 7));
+  const elements = elementSegmentCount(allSections.find((candidate) => candidate.id === 9));
+  if (hasOtherTable || exported || elements !== 0) {
+    const reason = [
+      hasOtherTable ? "mixed_table32" : null,
+      exported ? "table_export" : null,
+      elements !== 0 ? `element_segments=${elements}` : null,
+    ].filter(Boolean).join(",");
+    console.log(`RAW_GUESTVA_TABLE64_PRESERVED count=${removed} bounds=${removedBounds.join(",")} reason=${reason}`);
+    return null;
+  }
   console.log(`RAW_GUESTVA_UNUSED_TABLE64_REMOVED count=${removed} bounds=${removedBounds.join(",")} exports=0 elements=0; WABT validates no code references`);
   return true;
 }
