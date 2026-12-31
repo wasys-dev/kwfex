@@ -280,6 +280,8 @@ jobs:
             --export=portable_idct8x8_block_guestva \
             --export=portable_bc3_dxt5_decode_rgba8888_guestva \
             --export=portable_lz77_inflate_fixed_guestva \
+            --export=portable_utf16le_to_utf8_v128_guestva \
+            --export=portable_game_asset_fused_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -425,6 +427,12 @@ jobs:
           node thunk/fastmem-fex/inline/test_crosspage_write_atomicity.mjs \
             --report out/crosspage-write-atomicity-report.json | tee out/crosspage-write-atomicity-summary.txt
           cat out/crosspage-write-atomicity-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_win32_memstr_game_lto.mjs
+          node thunk/fastmem-fex/inline/test_win32_memstr_game_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/win32-memstr-game-lto-report.json | tee out/win32-memstr-game-lto-summary.txt
+          cat out/win32-memstr-game-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
