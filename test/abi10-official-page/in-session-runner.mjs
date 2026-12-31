@@ -119,7 +119,7 @@ async function emergencyShutdownPage(page, timeoutMs = 120_000) {
 	};
 }
 
-async function prepareOfficialWineApp(page, relay, flavour, outFile) {
+async function prepareOfficialWineApp(page, relay, outFile) {
 	const started = Date.now();
 	const evidence = { entry: "official-page-windows-folder-wine-tile", clicked: false, polls: [], ready: false };
 	await page.waitForSelector("#dock-launcher", { timeout: 60_000 });
@@ -151,20 +151,7 @@ async function prepareOfficialWineApp(page, relay, flavour, outFile) {
 		if (marker) {
 			evidence.ready = true;
 			evidence.elapsedMs = Date.now() - started;
-			const closeTileApp = await relay.exec(
-				"set -e; . /opt/wine/bin/kw-wine-env " + shellQuote(flavour) + "; timeout 20 wineserver -k; echo C3_WINE_TILE_PROCESS_CLOSED",
-				{ timeoutMs: 30_000 },
-			);
-			evidence.tileProcessClose = {
-				exitCode: closeTileApp.exitCode,
-				marker: closeTileApp.stdout.includes("C3_WINE_TILE_PROCESS_CLOSED"),
-				stdout: closeTileApp.stdout,
-				stderr: closeTileApp.stderr,
-			};
 			writeFileSync(outFile, JSON.stringify(evidence, null, 2) + "\n");
-			if (closeTileApp.exitCode !== 0 || !evidence.tileProcessClose.marker) {
-				throw new Error("official Wine tile process cleanup failed: " + closeTileApp.stderr + closeTileApp.stdout);
-			}
 			return evidence;
 		}
 		await sleep(1_000);
@@ -281,7 +268,7 @@ async function runOne(runIndex) {
 	};
 	activeShutdown = shutdownSamePageVm;
 
-	const wineSetup = await prepareOfficialWineApp(page, relay, flavour, resolve(runDir, "official-wine-app-setup.json"));
+	const wineSetup = await prepareOfficialWineApp(page, relay, resolve(runDir, "official-wine-app-setup.json"));
 	console.log("C3_OFFICIAL_WINE_APP_READY run=" + runIndex + " elapsed_ms=" + wineSetup.elapsedMs);
 
 	if (kind === "z3") {
