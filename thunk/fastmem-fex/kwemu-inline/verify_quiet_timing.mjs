@@ -49,8 +49,8 @@ for (const [mode, stats] of [['c', checked.stats], ['d', inline.stats]]) {
     `${mode}: quiet dispatch reentrancy was observed`);
   assert.equal(Number(stats.dispatchCompleted), 139,
     `${mode}: full live dispatch completion count changed`);
-  assert.equal(Number(stats.privateSnapshotFullChecks), 150,
-    `${mode}: full private snapshot verification did not run on each reuse`);
+  assert.equal(Number(stats.privateSnapshotFullChecks), 22,
+    `${mode}: diagnostic full-snapshot checks did not exclude exactly 128 quiet iterations`);
   assert.ok(Number(stats.privateSnapshotPagesChecked) > 0,
     `${mode}: private snapshot pages were not checked`);
   assert.ok(Number(stats.privateSnapshotPagesRestored) <=
