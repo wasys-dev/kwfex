@@ -63,6 +63,14 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   preflight_rect_read:     { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   preflight_rect_write:    { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   preflight_rect_rw3:      { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] },
+  atomic_load_u32:         { params: [0x7e, 0x7f], results: [0x7f] },
+  atomic_load_u64:         { params: [0x7e, 0x7f], results: [0x7f] },
+  atomic_store_u32:        { params: [0x7e, 0x7f], results: [0x7f] },
+  atomic_store_u64:        { params: [0x7e, 0x7e], results: [0x7f] },
+  atomic_rmw_add_u32:      { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  atomic_rmw_add_u64:      { params: [0x7e, 0x7e, 0x7f], results: [0x7f] },
+  atomic_cmpxchg_u32:      { params: [0x7e, 0x7f, 0x7f, 0x7f], results: [0x7f] },
+  atomic_cmpxchg_u64:      { params: [0x7e, 0x7e, 0x7e, 0x7f], results: [0x7f] },
 });
 
 /* Optional in-place lowered backing-memory intrinsics for authorized Group E C inner loops.
@@ -2815,6 +2823,186 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 16, type: VAL_I64 }, { count: 6, type: VAL_I32 }], expr });
     };
+    const emitGuestVAAtomicOp = (name, kind, is64) => {
+      /* Native fail-closed GuestVA atomics (exact 12 default imports, zero extra imports!):
+       *   - Enforces strict natural alignment (4 B for u32, 8 B for u64; never splits pages).
+       *   - Enforces exact unmasked code_flag=1<<63 (-6), COW_RO (-5), unmapped (-1).
+       *   - Shared memory (up64_shared/up32_shared): REAL Wasm 0xfe atomic instructions.
+       *   - Unshared UP memory (up64/up32): aligned single-CPU load/store/RMW (0xfe forbidden by V8). */
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      const isWrite = kind !== "load";
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, ...encS32(isWrite ? -5 : -1), 0x0b] });
+        return;
+      }
+      const nParams = sp.params.length;
+      const valType = is64 ? VAL_I64 : VAL_I32;
+      const alignPow = is64 ? 3 : 2;
+      const sizeBytes = is64 ? 8 : 4;
+      const alignMask = BigInt(sizeBytes - 1);
+      const tlbGlob = isWrite ? tlbWGlobalIdx : tlbRGlobalIdx;
+      const tlbImp = isWrite ? L.tlbWriteBaseImport : L.tlbReadBaseImport;
+
+      /* Locals after params (0..nParams-1):
+       *   vpn, entry, tag, backOff, tlbBase (5 i64)
+       *   valid, st (2 i32)
+       *   oldVal (1 valType: u32/u64) */
+      const L_VPN = nParams;
+      const L_ENT = nParams + 1;
+      const L_TAG = nParams + 2;
+      const L_OFF = nParams + 3;
+      const L_TLB = nParams + 4;
+      const L_VAL = nParams + 5;
+      const L_ST  = nParams + 6;
+      const L_OLD = nParams + 7;
+
+      const emitExecAndReturn = () => {
+        const memArgA = encMemArg(alignPow, backingMemIdx, 0n);
+        const privStoreOld = (outPtrParam) => [
+          ...emitPrivPtr(outPtrParam, 0),
+          0x20, L_OLD,
+          is64 ? 0x37 : 0x36, ...encMemArg(0, privateMemIdx, 0n),
+        ];
+        if (kind === "load") {
+          return [
+            ...emitBackingAddrPrep(L_OFF),
+            ...(isShared ? [0xfe, is64 ? 0x11 : 0x10] : [is64 ? 0x29 : 0x28]), ...memArgA,
+            0x21, L_OLD,
+            ...privStoreOld(1),
+            ...(cnt ? bumpGlobal(cnt.readHits) : []),
+            0x41, 0x00, 0x0f,
+          ];
+        }
+        if (kind === "store") {
+          return [
+            ...emitBackingAddrPrep(L_OFF),
+            0x20, 1,
+            ...(isShared ? [0xfe, is64 ? 0x18 : 0x17] : [is64 ? 0x37 : 0x36]), ...memArgA,
+            ...(cnt ? bumpGlobal(cnt.writeHits) : []),
+            0x41, 0x00, 0x0f,
+          ];
+        }
+        if (kind === "rmw_add") {
+          return [
+            ...(isShared ? [
+              ...emitBackingAddrPrep(L_OFF),
+              0x20, 1,
+              0xfe, is64 ? 0x1f : 0x1e, ...memArgA,
+              0x21, L_OLD,
+            ] : [
+              ...emitBackingAddrPrep(L_OFF),
+              is64 ? 0x29 : 0x28, ...memArgA,
+              0x21, L_OLD,
+              ...emitBackingAddrPrep(L_OFF),
+              0x20, L_OLD, 0x20, 1, is64 ? 0x7c : 0x6a,
+              is64 ? 0x37 : 0x36, ...memArgA,
+            ]),
+            ...privStoreOld(2),
+            ...(cnt ? bumpGlobal(cnt.writeHits) : []),
+            0x41, 0x00, 0x0f,
+          ];
+        }
+        /* cmpxchg(va:0, expected:1, desired:2, out_old_ptr:3) */
+        return [
+          ...(isShared ? [
+            ...emitBackingAddrPrep(L_OFF),
+            0x20, 1,
+            0x20, 2,
+            0xfe, is64 ? 0x49 : 0x48, ...memArgA,
+            0x21, L_OLD,
+          ] : [
+            ...emitBackingAddrPrep(L_OFF),
+            is64 ? 0x29 : 0x28, ...memArgA,
+            0x22, L_OLD,
+            0x20, 1, is64 ? 0x51 : 0x46,
+            0x04, 0x40,
+              ...emitBackingAddrPrep(L_OFF),
+              0x20, 2,
+              is64 ? 0x37 : 0x36, ...memArgA,
+            0x0b,
+          ]),
+          ...privStoreOld(3),
+          ...(cnt ? bumpGlobal(cnt.writeHits) : []),
+          0x41, 0x00, 0x0f,
+        ];
+      };
+
+      const emitTryHit = () => [
+        0x20, L_VAL,
+        0x04, 0x40,
+          0x20, L_TLB, 0x42, 0x00, 0x52,
+          0x04, 0x40,
+            0x20, L_TLB, 0x20, L_VPN, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, L_ENT,
+            ...(isMem64 ? [] : [...emitWasm32BoundsCheck(L_ENT, 16), 0x04, 0x40]),
+            ...emitBackingAddrPrep(L_ENT), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, L_TAG,
+            0x20, L_VPN, 0x51,
+            0x04, 0x40,
+              ...emitBackingAddrPrep(L_ENT), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+              0x20, 0, 0x7c, 0x21, L_OFF,
+              ...(isMem64 ? [] : [
+                0x20, L_OFF,
+                0x42, ...encS64(0xffffffffn - BigInt(sizeBytes - 1)),
+                0x56, 0x04, 0x40, 0x41, ...encS32(-3), 0x0f, 0x0b,
+              ]),
+              ...emitExecAndReturn(),
+            0x0b,
+            ...(isWrite ? [
+              0x20, L_TAG, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+              0x20, L_TAG, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, L_VPN, 0x51,
+              0x71,
+              0x04, 0x40,
+                ...(cnt ? bumpGlobal(cnt.codeSlowWrites) : []),
+                0x41, ...encS32(-6), 0x0f,
+              0x0b,
+            ] : []),
+            ...(isMem64 ? [] : [0x0b]),
+          0x0b,
+        0x0b,
+      ];
+
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x23, ...encU32(faultGlobalIdx), 0x6b, 0x0f, 0x0b,
+        /* Strict natural alignment check (never split across page boundaries!). */
+        0x20, 0, 0x42, ...encS64(alignMask), 0x83, 0x42, 0x00, 0x52,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+        0x20, 0, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, L_VPN,
+        ...emitFetchTlb(tlbGlob, tlbImp, L_TLB, L_VAL),
+        ...emitTryHit(),
+        /* Cold miss path (zero dummy writes!). */
+        ...clearTlbBoundSeq(),
+        ...(isWrite && useWriteProbe ? [
+          0x20, 0, 0x10, ...encU32(resIdx.check_write), 0x22, L_ST,
+          0x04, 0x40,
+            0x20, L_ST, 0x24, ...encU32(faultGlobalIdx),
+            0x41, 0x00, 0x20, L_ST, 0x6b, 0x0f,
+          0x0b,
+        ] : [
+          0x20, 0, 0x10, ...encU32(resIdx.load_u8), 0x1a,
+          0x10, ...encU32(resIdx.last_status), 0x22, L_ST,
+          0x04, 0x40,
+            0x20, L_ST, 0x24, ...encU32(faultGlobalIdx),
+            0x41, 0x00, 0x20, L_ST, 0x6b, 0x0f,
+          0x0b,
+        ]),
+        ...emitFetchTlb(tlbGlob, tlbImp, L_TLB, L_VAL),
+        0x20, L_VAL, 0x24, ...encU32(tlbValidGlobalIdx),
+        0x20, L_TLB, 0x24, ...encU32(tlbGlob),
+        ...emitTryHit(),
+        0x41, ...encS32(isWrite ? -5 : -1), 0x0b,
+      ];
+      extraBodies.push({
+        locals: [{ count: 5, type: VAL_I64 }, { count: 2, type: VAL_I32 }, { count: 1, type: valType }],
+        expr,
+      });
+    };
     const emitPSingleSpan = (isWrite, name) => {
       /* Opportunistic multi-page contiguous backing span (max 8 pages = 32 KiB).
        * Validates page 0 identically to page_slice_{read,write} (unmasked code_flag,
@@ -3320,6 +3508,14 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       else if (nm === "preflight_rect_read") emitPreflightRectRead();
       else if (nm === "preflight_rect_write") emitPreflightRectWrite();
       else if (nm === "preflight_rect_rw3") emitPreflightRectRw3();
+      else if (nm === "atomic_load_u32") emitGuestVAAtomicOp(nm, "load", false);
+      else if (nm === "atomic_load_u64") emitGuestVAAtomicOp(nm, "load", true);
+      else if (nm === "atomic_store_u32") emitGuestVAAtomicOp(nm, "store", false);
+      else if (nm === "atomic_store_u64") emitGuestVAAtomicOp(nm, "store", true);
+      else if (nm === "atomic_rmw_add_u32") emitGuestVAAtomicOp(nm, "rmw_add", false);
+      else if (nm === "atomic_rmw_add_u64") emitGuestVAAtomicOp(nm, "rmw_add", true);
+      else if (nm === "atomic_cmpxchg_u32") emitGuestVAAtomicOp(nm, "cmpxchg", false);
+      else if (nm === "atomic_cmpxchg_u64") emitGuestVAAtomicOp(nm, "cmpxchg", true);
     }
   }
 

@@ -367,6 +367,28 @@ jobs:
           node thunk/fastmem-fex/inline/test_preflight_span.mjs \
             --report out/preflight-span-report.json | tee out/preflight-span-summary.txt
           cat out/preflight-span-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_guestva_atomics.mjs
+          node thunk/fastmem-fex/inline/test_guestva_atomics.mjs \
+            --out-dir out \
+            --report out/guestva-atomics-report.json | tee out/guestva-atomics-summary.txt
+          cat out/guestva-atomics-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          wasm-validate --enable-memory64 --enable-multi-memory out/guestva_atomics_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/guestva_atomics_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/guestva_atomics_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/guestva_atomics_mode_d_up32_shared.wasm
+          wasm2wat --enable-memory64 --enable-multi-memory out/guestva_atomics_mode_d_up64.wasm > out/guestva_atomics_mode_d_up64.wat
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory out/guestva_atomics_mode_d_up64_shared.wasm > out/guestva_atomics_mode_d_up64_shared.wat
+          wasm2wat --enable-multi-memory out/guestva_atomics_mode_d_up32.wasm > out/guestva_atomics_mode_d_up32.wat
+          wasm2wat --enable-threads --enable-multi-memory out/guestva_atomics_mode_d_up32_shared.wasm > out/guestva_atomics_mode_d_up32_shared.wat
+          for w in out/guestva_atomics_mode_d_up64_shared.wat out/guestva_atomics_mode_d_up32_shared.wat; do
+            for tok in 'i32\.atomic\.load' 'i64\.atomic\.load' 'i32\.atomic\.store' 'i64\.atomic\.store' 'i32\.atomic\.rmw\.add' 'i64\.atomic\.rmw\.add' 'i32\.atomic\.rmw\.cmpxchg' 'i64\.atomic\.rmw\.cmpxchg'; do
+              grep -qE "$tok" "$w" || { echo "FAIL: missing $tok in $w"; exit 1; }
+            done
+          done
+          for w in out/guestva_atomics_mode_d_up64.wat out/guestva_atomics_mode_d_up32.wat; do
+            if grep -qE '\.atomic\.' "$w"; then echo "FAIL: unexpected .atomic. in unshared $w"; exit 1; fi
+          done
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat

@@ -430,6 +430,56 @@ __attribute__((unused)) static inline int32_t kwfex_gva_preflight_clip_rects_rw(
   return KWFEX_GVA_ST_OK;
 }
 
+/* ============================================================================
+ * 8. Native Fail-Closed GuestVA Atomics (u32 / u64)
+ *    - Enforces strict natural alignment (4 B u32 / 8 B u64; never splits pages).
+ *    - Enforces unmasked code_flag=1<<63 (-6), COW_RO (-5), unmapped (-1).
+ *    - Emits REAL Wasm 0xfe atomics on shared memory (up64_shared/up32_shared)
+ *      and aligned single-CPU ops on unshared UP memory (up64/up32).
+ *    - Preserves exact default 12-import ABI (zero new host imports).
+ * ============================================================================ */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_load_u32")))
+extern int32_t kwfex_raw_atomic_load_u32(uint64_t va, uint32_t *out_val);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_load_u64")))
+extern int32_t kwfex_raw_atomic_load_u64(uint64_t va, uint64_t *out_val);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_store_u32")))
+extern int32_t kwfex_raw_atomic_store_u32(uint64_t va, uint32_t val);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_store_u64")))
+extern int32_t kwfex_raw_atomic_store_u64(uint64_t va, uint64_t val);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_add_u32")))
+extern int32_t kwfex_raw_atomic_rmw_add_u32(uint64_t va, uint32_t delta, uint32_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_rmw_add_u64")))
+extern int32_t kwfex_raw_atomic_rmw_add_u64(uint64_t va, uint64_t delta, uint64_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_cmpxchg_u32")))
+extern int32_t kwfex_raw_atomic_cmpxchg_u32(uint64_t va, uint32_t expected, uint32_t desired, uint32_t *out_old);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("atomic_cmpxchg_u64")))
+extern int32_t kwfex_raw_atomic_cmpxchg_u64(uint64_t va, uint64_t expected, uint64_t desired, uint64_t *out_old);
+
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_load_u32(uint64_t va, uint32_t *out_val) {
+  return kwfex_raw_atomic_load_u32(va, out_val);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_load_u64(uint64_t va, uint64_t *out_val) {
+  return kwfex_raw_atomic_load_u64(va, out_val);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_store_u32(uint64_t va, uint32_t val) {
+  return kwfex_raw_atomic_store_u32(va, val);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_store_u64(uint64_t va, uint64_t val) {
+  return kwfex_raw_atomic_store_u64(va, val);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_add_u32(uint64_t va, uint32_t delta, uint32_t *out_old) {
+  return kwfex_raw_atomic_rmw_add_u32(va, delta, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_rmw_add_u64(uint64_t va, uint64_t delta, uint64_t *out_old) {
+  return kwfex_raw_atomic_rmw_add_u64(va, delta, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_cmpxchg_u32(uint64_t va, uint32_t expected, uint32_t desired, uint32_t *out_old) {
+  return kwfex_raw_atomic_cmpxchg_u32(va, expected, desired, out_old);
+}
+__attribute__((unused)) static inline int32_t kwfex_gva_atomic_cmpxchg_u64(uint64_t va, uint64_t expected, uint64_t desired, uint64_t *out_old) {
+  return kwfex_raw_atomic_cmpxchg_u64(va, expected, desired, out_old);
+}
+
 #ifdef __cplusplus
 }
 #endif
