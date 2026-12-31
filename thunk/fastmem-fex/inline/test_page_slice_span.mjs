@@ -363,13 +363,127 @@ for (const [label, layout, isMem64] of [["up64", { ...DEFAULT_TLB_LAYOUT }, true
   };
 }
 
+/* 7. Z3_SPAN_DEPTH_BENCH (1 vs 4 vs 8 vs 16 pages) + Z3_C1_SPAN_UPGRADE_CONTRACT. */
+const spanDepthBench = {};
+let contractChecks = 0;
+const okC = (cond, msg) => { ok(cond, msg); contractChecks++; };
+
+/* Verify safe clamping (0 -> 1, 99 -> 32) and bad-value rejection. */
+okC(emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT }, emitPageSliceHelpers: true, maxSpanPages: 0 }).d.report.maxSpanPages === 1,
+  "maxSpanPages=0 clamps safely to 1");
+okC(emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT }, emitPageSliceHelpers: true, maxSpanPages: 99 }).d.report.maxSpanPages === 32,
+  "maxSpanPages=99 clamps safely to 32");
+okC(emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT }, emitPageSliceHelpers: true }).d.report.maxSpanPages === 8,
+  "maxSpanPages defaults to 8 (backward-compatible)");
+
+for (const [label, layout, isMem64] of [["up64", { ...DEFAULT_TLB_LAYOUT }, true], ["up32", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, false]]) {
+  const h = new MockHost(isMem64, false, 64, null);
+  const vaCD = 0x80_0100_0000n, vaCS = 0x80_0200_0000n;
+  const vaAD = 0x80_0500_0000n, vaAS = 0x80_0600_0000n;
+  const vaSD = 0x80_0300_0000n, vaSS = 0x80_0400_0000n;
+  const cD = h.allocContig(64), cS = h.allocContig(64);
+  for (let p = 0; p < 64; p++) {
+    h.mapPage(vaCD + BigInt(p) * PAGE_SIZE, cD + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaCS + BigInt(p) * PAGE_SIZE, cS + BigInt(p) * PAGE_SIZE, { write: false, fillByte: (p * 5 + 1) & 0xff });
+  }
+  /* Alternating-contiguous: 16 runs of 4 contiguous pages separated by 1-page physical gap */
+  for (let run = 0; run < 16; run++) {
+    const ad = h.allocContig(4); h.allocContig(1);
+    const as = h.allocContig(4); h.allocContig(1);
+    for (let k = 0; k < 4; k++) {
+      const p = run * 4 + k;
+      h.mapPage(vaAD + BigInt(p) * PAGE_SIZE, ad + BigInt(k) * PAGE_SIZE, { write: true });
+      h.mapPage(vaAS + BigInt(p) * PAGE_SIZE, as + BigInt(k) * PAGE_SIZE, { write: false, fillByte: (p * 7 + 3) & 0xff });
+    }
+  }
+  /* Fully scattered: every page separated by 1-page physical gap */
+  for (let p = 0; p < 64; p++) {
+    const sd = h.allocContig(1); h.allocContig(1);
+    const ss = h.allocContig(1); h.allocContig(1);
+    h.mapPage(vaSD + BigInt(p) * PAGE_SIZE, sd, { write: true });
+    h.mapPage(vaSS + BigInt(p) * PAGE_SIZE, ss, { write: false, fillByte: (p * 3) & 0xff });
+  }
+  /* Contract pages: code_flag on p=2, COW_RO on p=2, and 16-page overlap hazard (src = dst + 8 pages) */
+  const vaC1Code = 0x80_0700_0000n, vaC1Cow = 0x80_0800_0000n;
+  const vaOv16D = 0x80_0900_0000n, vaOv16S = 0x80_0a00_0000n;
+  const cfBase = h.allocContig(4), cwBase = h.allocContig(4), ov16Base = h.allocContig(24);
+  for (let p = 0; p < 4; p++) {
+    h.mapPage(vaC1Code + BigInt(p) * PAGE_SIZE, cfBase + BigInt(p) * PAGE_SIZE, { write: true, codeMarked: p === 2, fillByte: 0xaa });
+    h.mapPage(vaC1Cow + BigInt(p) * PAGE_SIZE, cwBase + BigInt(p) * PAGE_SIZE, { write: true, cowRo: p === 2, fillByte: 0xbb });
+  }
+  for (let p = 0; p < 16; p++) {
+    h.mapPage(vaOv16D + BigInt(p) * PAGE_SIZE, ov16Base + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaOv16S + BigInt(p) * PAGE_SIZE, ov16Base + BigInt(p + 8) * PAGE_SIZE, { write: true });
+  }
+
+  spanDepthBench[label] = {};
+  for (const depth of [1, 4, 8, 16]) {
+    const { d } = emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: depth });
+    const mod = new WebAssembly.Module(d.wasm);
+    const fnImps = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
+    okC(fnImps.length === 12, `${label} depth=${depth}: exact 12 default imports (C2 ABI preserved)`);
+    const ex = new WebAssembly.Instance(mod, h.imports()).exports;
+    okC(ex.kwfex_inline_layout_info(7) === 1, `${label} depth=${depth}: layout_info(7)===1`);
+
+    /* Contiguous hits check */
+    ex.kwfex_inline_reset_stats();
+    okC(ex.scan_copy_8p(vaCD, vaCS, 64 * 4096) === 0, `${label} depth=${depth}: contig copy ok`);
+    const cHits = Number(ex.kwfex_inline_stats(PS_H));
+    const cMiss = Number(ex.kwfex_inline_stats(PS_M));
+    okC(cHits === 64 / depth && cMiss === 0, `${label} depth=${depth}: contig hits=${cHits} === ${64 / depth}, misses=0`);
+
+    /* Alternating-contiguous (4-page runs) hits check */
+    ex.kwfex_inline_reset_stats();
+    okC(ex.scan_copy_8p(vaAD, vaAS, 64 * 4096) === 0, `${label} depth=${depth}: alt-contig copy ok`);
+    const expAltHits = Math.max(16, 64 / depth);
+    const aHits = Number(ex.kwfex_inline_stats(PS_H));
+    okC(aHits === expAltHits && Number(ex.kwfex_inline_stats(PS_M)) === 0,
+      `${label} depth=${depth}: alt-contig hits=${aHits} === ${expAltHits}`);
+
+    /* Scattered hits check */
+    ex.kwfex_inline_reset_stats();
+    okC(ex.scan_copy_8p(vaSD, vaSS, 64 * 4096) === 0, `${label} depth=${depth}: scattered copy ok`);
+    const sHits = Number(ex.kwfex_inline_stats(PS_H));
+    okC(sHits === 64 && Number(ex.kwfex_inline_stats(PS_M)) === 0, `${label} depth=${depth}: scattered hits=64`);
+
+    /* Contract: code_flag, COW_RO, alias reject, and 16-page overlap hazard */
+    const expCodeStop = Math.min(depth, 2) * 4096;
+    const expOv16Stop = Math.min(depth, 8) * 4096;
+    ex.kwfex_inline_reset_stats();
+    okC(ex.ps_write_span(vaC1Code, 4 * 4096, 64) === expCodeStop &&
+        ex.ps_rw_span(vaC1Cow, vaCS, 4 * 4096, 64) === expCodeStop &&
+        ex.ps_rw_span(vaOv16D, vaOv16S, 16 * 4096, 64) === expOv16Stop &&
+        h.readPage(vaC1Code + 2n * PAGE_SIZE).every((b) => b === 0xaa) &&
+        h.readPage(vaC1Cow + 2n * PAGE_SIZE).every((b) => b === 0xbb),
+      `${label} depth=${depth}: code_flag/COW_RO stop=${expCodeStop}, ov16 stop=${expOv16Stop}`);
+    ex.kwfex_inline_reset_stats();
+    okC(ex.ps_rw_span(vaOv16D + 4n, vaOv16D, 64, 64) === 0 &&
+        Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+        Number(ex.kwfex_inline_stats(PS_M)) === 1,
+      `${label} depth=${depth}: same-physical-page alias rejected (hits=0, misses=1)`);
+
+    spanDepthBench[label][`d${depth}`] = {
+      contigHits: cHits,
+      contigUs: measure(() => ex.scan_copy_8p(vaCD, vaCS, 64 * 4096), 20, 80).medianUs,
+      altContigHits: aHits,
+      altContigUs: measure(() => ex.scan_copy_8p(vaAD, vaAS, 64 * 4096), 20, 80).medianUs,
+      scatteredHits: sHits,
+      scatteredUs: measure(() => ex.scan_copy_8p(vaSD, vaSS, 64 * 4096), 20, 80).medianUs,
+    };
+  }
+}
+
 const report = {
   schema: "kwfex-z3-page-slice-span-report/v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
   checks,
+  contractChecks,
   variants: summary,
   bench256k: bench,
+  spanDepthBench,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`PASS [Z3_PAGE_SLICE_SPAN] checks=${checks} up64_contig=${bench.up64.contiguous_1p.medianUs}us->${bench.up64.contiguous_8p.medianUs}us (${bench.up64.contiguousSpeedup}x) up32_contig=${bench.up32.contiguous_1p.medianUs}us->${bench.up32.contiguous_8p.medianUs}us (${bench.up32.contiguousSpeedup}x) overlap_stopped=true`);
+console.log(`PASS [Z3_SPAN_DEPTH_BENCH] up64_contig_hits=64/16/8/4 up64_us=${spanDepthBench.up64.d1.contigUs}/${spanDepthBench.up64.d4.contigUs}/${spanDepthBench.up64.d8.contigUs}/${spanDepthBench.up64.d16.contigUs} up32_us=${spanDepthBench.up32.d1.contigUs}/${spanDepthBench.up32.d4.contigUs}/${spanDepthBench.up32.d8.contigUs}/${spanDepthBench.up32.d16.contigUs} alt_d4_hits=${spanDepthBench.up64.d4.altContigHits} scat_hits=${spanDepthBench.up64.d16.scatteredHits}`);
+console.log(`PASS [Z3_C1_SPAN_UPGRADE_CONTRACT] checks=${contractChecks} depths=1,4,8,16 clamp=0->1,99->32 default=8 imports=12 code_flag_violations=0 alias_rejected=true`);

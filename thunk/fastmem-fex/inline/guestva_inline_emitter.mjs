@@ -890,7 +890,7 @@ export function verifyEmittedModule(emittedBytes, spec) {
   };
 }
 
-function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlots = 2, emitPageSliceHelpers = false, emitSafepoint = false, safepointOffset = null, emitWriteProbeImport = false, wrapUserExports }) {
+function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlots = 2, emitPageSliceHelpers = false, maxSpanPages = 8, emitSafepoint = false, safepointOffset = null, emitWriteProbeImport = false, wrapUserExports }) {
   const L = validateTlbLayout(tlbLayout);
   const isD = mode === "D";
   const isMem64 = L.backingMemType === "memory64";
@@ -899,6 +899,11 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   const usePageSlice = Boolean(isD && emitPageSliceHelpers);
   const useSafepoint = Boolean(isD && emitSafepoint);
   const useWriteProbe = Boolean(isD && emitWriteProbeImport);
+  const rawSpanCap = Number(maxSpanPages);
+  if (!Number.isFinite(rawSpanCap)) {
+    throw new RewriteError("REJECT_BAD_MAX_SPAN_PAGES", `invalid maxSpanPages=${maxSpanPages}`);
+  }
+  const spanCapPages = Math.max(1, Math.min(32, Math.trunc(rawSpanCap)));
   const spOff = useSafepoint && safepointOffset !== null && safepointOffset !== undefined ? Number(safepointOffset) : null;
   if (spOff !== null && (!Number.isInteger(spOff) || spOff < 0)) {
     throw new RewriteError("REJECT_BAD_SAFEPOINT_OFFSET", `invalid safepointOffset=${safepointOffset} (expected non-negative integer)`);
@@ -2325,7 +2330,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x41, 0x01, 0x21, 13, /* pages = 1 */
         0x02, 0x40, /* $done */
           0x03, 0x40, /* $next */
-            0x20, 13, 0x41, 0x08, 0x4f, 0x0d, 0x01, /* if pages >=u 8 break $done */
+            0x20, 13, 0x41, ...encS32(spanCapPages), 0x4f, 0x0d, 0x01, /* if pages >=u maxSpanPages break $done */
             0x20, 0x07, 0x20, 10, 0x5a, 0x0d, 0x01, /* if totalN >=u maxB break $done */
             0x20, 0x00, 0x20, 0x07, 0x7c, 0x22, 0x03, /* curVa = va + totalN */
             0x20, 0x00, 0x54, 0x0d, 0x01, /* if curVa <u va (wrap) break $done */
@@ -2494,7 +2499,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x41, 0x01, 0x21, 19, /* pages = 1 */
         0x02, 0x40, /* $done */
           0x03, 0x40, /* $next */
-            0x20, 19, 0x41, 0x08, 0x4f, 0x0d, 0x01, /* pages >=u 8 */
+            0x20, 19, 0x41, ...encS32(spanCapPages), 0x4f, 0x0d, 0x01, /* pages >=u maxSpanPages */
             0x20, 0x08, 0x20, 14, 0x5a, 0x0d, 0x01, /* totalN >=u maxB */
             0x20, 0x00, 0x20, 0x08, 0x7c, 0x22, 15, /* curD */
             0x20, 0x00, 0x54, 0x0d, 0x01,
@@ -2612,7 +2617,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x41, 0x01, 0x21, 18, /* pages = 1 */
         0x02, 0x40, /* $done */
           0x03, 0x40, /* $next */
-            0x20, 18, 0x41, 0x08, 0x4f, 0x0d, 0x01, /* pages >=u 8 */
+            0x20, 18, 0x41, ...encS32(spanCapPages), 0x4f, 0x0d, 0x01, /* pages >=u maxSpanPages */
             0x20, 0x08, 0x20, 12, 0x5a, 0x0d, 0x01, /* totalN >=u maxB */
             0x20, 0x00, 0x20, 0x08, 0x7c, 0x22, 13, 0x20, 0x00, 0x54, 0x0d, 0x01, /* cur0 */
             0x20, 0x01, 0x20, 0x08, 0x7c, 0x22, 14, 0x20, 0x01, 0x54, 0x0d, 0x01, /* cur1 */
@@ -2747,7 +2752,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x41, 0x01, 0x21, 23, /* pages = 1 */
         0x02, 0x40, /* $done */
           0x03, 0x40, /* $next */
-            0x20, 23, 0x41, 0x08, 0x4f, 0x0d, 0x01, /* pages >=u 8 */
+            0x20, 23, 0x41, ...encS32(spanCapPages), 0x4f, 0x0d, 0x01, /* pages >=u maxSpanPages */
             0x20, 11, 0x20, 17, 0x5a, 0x0d, 0x01, /* totalN >=u maxB */
             0x20, 0x00, 0x20, 11, 0x7c, 0x22, 18, 0x20, 0x00, 0x54, 0x0d, 0x01, /* curD */
             0x20, 0x01, 0x20, 11, 0x7c, 0x22, 19, 0x20, 0x01, 0x54, 0x0d, 0x01, /* curS1 */
@@ -3323,7 +3328,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     report: {
       mode, profile: L.profile, backingMemType: L.backingMemType,
       backingMemImport: isD ? `${L.backing_import_module}.${L.backing_import_name}` : null,
-      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: hasPageSlice, emitSafepoint: useSafepoint, safepointMode: useSafepoint ? (spOff !== null ? "inline_backing_load" : "import") : "off", safepointOffset: spOff, emitWriteProbeImport: useWriteProbe, rawPageSliceImportsLowered: rawImportFuncMap.size, backingRawImportsLowered: backingRawImportFuncMap.size, backingRawCallsLowered: backingRawCallsLoweredTotal, pureGuestVaLeavesDetected: pureLeafSet.size,
+      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: hasPageSlice, maxSpanPages: spanCapPages, emitSafepoint: useSafepoint, safepointMode: useSafepoint ? (spOff !== null ? "inline_backing_load" : "import") : "off", safepointOffset: spOff, emitWriteProbeImport: useWriteProbe, rawPageSliceImportsLowered: rawImportFuncMap.size, backingRawImportsLowered: backingRawImportFuncMap.size, backingRawCallsLowered: backingRawCallsLoweredTotal, pureGuestVaLeavesDetected: pureLeafSet.size,
       privateMemIdx, backingMemIdx,
       privateMemSource: hasImportedPrivate ? "imported" : "local_rewritten_0_to_1",
       resolverModule: L.resolverModule, resolverImportsAdded: resolverSpecs.map((s) => s.name),
@@ -3368,14 +3373,21 @@ export function emitGuestVAVariants(wasmBytes, opts = {}) {
       throw new RewriteError("REJECT_BAD_MRU_SLOTS", `unsupported mruSlots=${opts.mruSlots} (expected 0, 1, 2, or 4)`);
     }
   }
-  const cVariant = buildModule({ info, mode: "C", tlbLayout: opts.tlbLayout, emitCounters: false, hoistMru: false, mruReadSlots: 2, emitPageSliceHelpers: false, emitSafepoint: false, safepointOffset: null, emitWriteProbeImport: false, wrapUserExports: opts.wrapUserExports ?? false });
-  const dVariant = buildModule({ info, mode: "D", tlbLayout: opts.tlbLayout, emitCounters: opts.emitCounters ?? true, hoistMru: effHoistMru, mruReadSlots: effMruReadSlots, emitPageSliceHelpers: opts.emitPageSliceHelpers ?? false, emitSafepoint: opts.emitSafepoint ?? false, safepointOffset: opts.safepointOffset ?? null, emitWriteProbeImport: opts.emitWriteProbeImport ?? false, wrapUserExports: opts.wrapUserExports ?? true });
+  const maxSpanPages = opts.maxSpanPages !== undefined && opts.maxSpanPages !== null ? opts.maxSpanPages : 8;
+  const cVariant = buildModule({ info, mode: "C", tlbLayout: opts.tlbLayout, emitCounters: false, hoistMru: false, mruReadSlots: 2, emitPageSliceHelpers: false, maxSpanPages: 8, emitSafepoint: false, safepointOffset: null, emitWriteProbeImport: false, wrapUserExports: opts.wrapUserExports ?? false });
+  const dVariant = buildModule({ info, mode: "D", tlbLayout: opts.tlbLayout, emitCounters: opts.emitCounters ?? true, hoistMru: effHoistMru, mruReadSlots: effMruReadSlots, emitPageSliceHelpers: opts.emitPageSliceHelpers ?? false, maxSpanPages, emitSafepoint: opts.emitSafepoint ?? false, safepointOffset: opts.safepointOffset ?? null, emitWriteProbeImport: opts.emitWriteProbeImport ?? false, wrapUserExports: opts.wrapUserExports ?? true });
   return { c: cVariant, d: dVariant };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
-  const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
+  const opt = (k) => {
+    const i = args.indexOf(k);
+    if (i >= 0) return args[i + 1];
+    const pfx = `${k}=`;
+    const eq = args.find((a) => a.startsWith(pfx));
+    return eq !== undefined ? eq.slice(pfx.length) : undefined;
+  };
   const inPath = args[0];
   const outC = opt("--out-c"), outD = opt("--out-d"), layoutPath = opt("--tlb-layout"), reportPath = opt("--report");
   const privImpArg = opt("--private-memory-import");
@@ -3387,8 +3399,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const safepointOffset = opt("--safepoint-offset") !== undefined ? Number(opt("--safepoint-offset")) : null;
   const mruReadSlots = opt("--mru-read-slots") ? Number(opt("--mru-read-slots")) : 2;
   const mruSlots = opt("--mru-slots") !== undefined ? Number(opt("--mru-slots")) : undefined;
+  const maxSpanPages = opt("--max-span-pages") !== undefined ? Number(opt("--max-span-pages")) : 8;
   if (!inPath || (!outC && !outD)) {
-    throw new Error("usage: guestva_inline_emitter.mjs <raw.wasm> [--tlb-layout json] [--private-memory-import mod.name] [--out-c c.wasm] [--out-d d.wasm] [--report report.json] [--counters] [--hoist-mru] [--mru-read-slots 1|2|4] [--mru-slots 0|1|2|4] [--emit-page-slice] [--emit-safepoint] [--safepoint-offset bytes] [--emit-write-probe-import]");
+    throw new Error("usage: guestva_inline_emitter.mjs <raw.wasm> [--tlb-layout json] [--private-memory-import mod.name] [--out-c c.wasm] [--out-d d.wasm] [--report report.json] [--counters] [--hoist-mru] [--mru-read-slots 1|2|4] [--mru-slots 0|1|2|4] [--emit-page-slice] [--max-span-pages 1..32] [--emit-safepoint] [--safepoint-offset bytes] [--emit-write-probe-import]");
   }
   const baseLayout = layoutPath ? JSON.parse(readFileSync(layoutPath, "utf8")) : { ...DEFAULT_TLB_LAYOUT };
   if (opt("--backing-import-module")) baseLayout.backing_import_module = opt("--backing-import-module");
@@ -3397,9 +3410,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (opt("--backing-min-pages")) baseLayout.backing_min_pages = Number(opt("--backing-min-pages"));
   if (opt("--backing-max-pages")) baseLayout.backing_max_pages = Number(opt("--backing-max-pages"));
   const allowImportedPrivateMem = privImpArg ? { mod: privImpArg.split(".")[0], name: privImpArg.split(".")[1] } : undefined;
-  const res = emitGuestVAVariants(new Uint8Array(readFileSync(inPath)), { tlbLayout: baseLayout, allowImportedPrivateMem, emitCounters: counters, hoistMru, mruReadSlots, mruSlots, emitPageSliceHelpers, emitSafepoint, safepointOffset, emitWriteProbeImport });
+  const res = emitGuestVAVariants(new Uint8Array(readFileSync(inPath)), { tlbLayout: baseLayout, allowImportedPrivateMem, emitCounters: counters, hoistMru, mruReadSlots, mruSlots, emitPageSliceHelpers, maxSpanPages, emitSafepoint, safepointOffset, emitWriteProbeImport });
   if (outC) writeFileSync(outC, res.c.wasm);
   if (outD) writeFileSync(outD, res.d.wasm);
   if (reportPath) writeFileSync(reportPath, `${JSON.stringify({ c: res.c.report, d: res.d.report }, null, 2)}\n`);
-  console.log(`EMIT_OK c_bytes=${res.c.wasm.length} d_bytes=${res.d.wasm.length} shared=${res.d.report.backingShared} mru=${res.d.report.hoistMru} mru_slots=${res.d.report.mruReadSlots} page_slice=${res.d.report.emitPageSliceHelpers} safepoint=${res.d.report.safepointMode} write_probe=${res.d.report.emitWriteProbeImport} fp_ops=${res.d.report.mem1FpOpsLowered}`);
+  console.log(`EMIT_OK c_bytes=${res.c.wasm.length} d_bytes=${res.d.wasm.length} shared=${res.d.report.backingShared} mru=${res.d.report.hoistMru} mru_slots=${res.d.report.mruReadSlots} page_slice=${res.d.report.emitPageSliceHelpers} safepoint=${res.d.report.safepointMode} write_probe=${res.d.report.emitWriteProbeImport} fp_ops=${res.d.report.mem1FpOpsLowered} max_span_pages=${res.d.report.maxSpanPages}`);
 }
