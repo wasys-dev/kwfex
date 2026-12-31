@@ -502,6 +502,6 @@ const report = {
   wine_primitives: wineParity,
   simd_bulk: simdBulkParity,
 };
-writeFileSync(`${outDir}/guestva-c1-z3-cross-check.json`, `${JSON.stringify(report, null, 2)}\n`);
+writeFileSync(`${outDir}/guestva-c1-z3-cross-check.json`, `${JSON.stringify(report, (_, value) => typeof value === "bigint" ? value.toString() : value, 2)}\n`);
 console.log("GUESTVA_C1_Z3_END_TO_END=PASS label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");
 console.log("GUESTVA_SIMD_BULK_Z3_END_TO_END=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label=generated_code_and_mock_tlb_parity_only");
