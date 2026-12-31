@@ -167,7 +167,7 @@ function buildMem1BtreeWasm() {
         0x41, ...encU32(511), 0x21, 0x07,
         0x02, 0x40, /* block break_hit */
           0x03, 0x40, /* loop binsearch */
-            0x20, 0x06, 0x20, 0x07, 0x4e, /* lo <=s hi */
+            0x20, 0x06, 0x20, 0x07, 0x4c, /* lo <=s hi (0x4c = i32.le_s) */
             0x04, 0x40,
               /* mid = (lo + hi) >>s 1 */
               0x20, 0x06, 0x20, 0x07, 0x6a, 0x41, 0x01, 0x75, 0x21, 0x08,
@@ -427,13 +427,15 @@ for (const slots of [0, 1, 2, 4]) {
 
   h.writeBytes(VA_BT_KEYS, new Uint8Array(keysHot.buffer));
   ex.kwfex_inline_reset_stats();
-  ok((ex.btree_mem1_lookup(VA_BT_PAGES, VA_BT_KEYS, N_KEYS) >>> 0) === hotExp, `D${slots} B-Tree hot exact`);
+  const gotHot = ex.btree_mem1_lookup(VA_BT_PAGES, VA_BT_KEYS, N_KEYS) >>> 0;
+  ok(gotHot === hotExp, `D${slots} B-Tree hot exact (got=${gotHot} exp=${hotExp})`);
   const hotMruHits = Number(ex.kwfex_inline_stats(6));
   const hotUs = measureMedianUs(() => ex.btree_mem1_lookup(VA_BT_PAGES, VA_BT_KEYS, N_KEYS));
 
   h.writeBytes(VA_BT_KEYS, new Uint8Array(keysUnif.buffer));
   ex.kwfex_inline_reset_stats();
-  ok((ex.btree_mem1_lookup(VA_BT_PAGES, VA_BT_KEYS, N_KEYS) >>> 0) === unifExp, `D${slots} B-Tree uniform exact`);
+  const gotUnif = ex.btree_mem1_lookup(VA_BT_PAGES, VA_BT_KEYS, N_KEYS) >>> 0;
+  ok(gotUnif === unifExp, `D${slots} B-Tree uniform exact (got=${gotUnif} exp=${unifExp})`);
   const unifMruHits = Number(ex.kwfex_inline_stats(6));
   const unifUs = measureMedianUs(() => ex.btree_mem1_lookup(VA_BT_PAGES, VA_BT_KEYS, N_KEYS));
 
