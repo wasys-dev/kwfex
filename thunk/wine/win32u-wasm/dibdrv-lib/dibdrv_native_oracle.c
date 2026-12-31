@@ -69,6 +69,7 @@ int main(void) {
     read_exact(dst, dst_len);
     const primitive_funcs *df = &funcs_32;
     if (req.variant == KWFEX_WINE_DIB_BLEND_8888) df = &funcs_8888;
+    else if (req.variant == 3u) df = &funcs_24;
     else if (req.variant == 4u) df = &funcs_555;
     else if (req.variant == 5u) df = &funcs_16;
     dib_info dd, sd;

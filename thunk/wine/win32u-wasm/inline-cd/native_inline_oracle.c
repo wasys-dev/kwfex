@@ -207,6 +207,14 @@ int main(void) {
         for (int x = 0; x < w; ++x) {
           d32[x] = (uint32_t)sp[x * 3] | ((uint32_t)sp[x * 3 + 1] << 8) | ((uint32_t)sp[x * 3 + 2] << 16);
         }
+      } else if (req.source_constant_alpha == 3u) {
+        const uint32_t *s32 = (const uint32_t *)sp;
+        for (int x = 0; x < w; ++x) {
+          const uint32_t px = s32[x];
+          dp[x * 3] = (uint8_t)(px & 0xffu);
+          dp[x * 3 + 1] = (uint8_t)((px >> 8) & 0xffu);
+          dp[x * 3 + 2] = (uint8_t)((px >> 16) & 0xffu);
+        }
       } else { rc = 1u; break; }
     }
   }
@@ -540,6 +548,73 @@ int main(void) {
         const uint32_t rg = (sg * ca + ((dpx >> 8) & 0xffu) * ica + 127u) / 255u;
         const uint32_t rr = (sr * ca + ((dpx >> 16) & 0xffu) * ica + 127u) / 255u;
         d32[dx] = rb | (rg << 8) | (rr << 16);
+      }
+    }
+  }
+  else if (req.variant == 22u && req.num_rects == 1u) {
+    /* Exact PlgBlt 3-point affine bilinear oracle matching KWFEX_DIBDRV_OP_EXT_PLG_BLT_32:
+     *   dst={dw,dh,d_stride}, src={sw,sh,s_stride},
+     *   rects[0]={x0,y0,x1,y1}, offset_x=x2, offset_y=y2, sca=oob_mode. */
+    const int dw = req.dst.width, dh = req.dst.height;
+    const int sw = req.src.width, sh = req.src.height;
+    const int32_t x0 = rects[0].left, y0 = rects[0].top;
+    const int32_t x1 = rects[0].right, y1 = rects[0].bottom;
+    const int32_t x2 = req.offset_x, y2 = req.offset_y;
+    const int oob_mode = (int)req.source_constant_alpha;
+    const int64_t ux = (int64_t)x1 - (int64_t)x0;
+    const int64_t uy = (int64_t)y1 - (int64_t)y0;
+    const int64_t vx = (int64_t)x2 - (int64_t)x0;
+    const int64_t vy = (int64_t)y2 - (int64_t)y0;
+    const int64_t det = ux * vy - uy * vx;
+    if (det != 0) {
+      const int32_t dudx_q16 = (int32_t)((vy * (int64_t)sw * INT64_C(65536)) / det);
+      const int32_t dudy_q16 = (int32_t)((-vx * (int64_t)sw * INT64_C(65536)) / det);
+      const int32_t dvdx_q16 = (int32_t)((-uy * (int64_t)sh * INT64_C(65536)) / det);
+      const int32_t dvdy_q16 = (int32_t)((ux * (int64_t)sh * INT64_C(65536)) / det);
+      const int32_t u0_q16 = (int32_t)(-(int64_t)x0 * (int64_t)dudx_q16 - (int64_t)y0 * (int64_t)dudy_q16);
+      const int32_t v0_q16 = (int32_t)(-(int64_t)x0 * (int64_t)dvdx_q16 - (int64_t)y0 * (int64_t)dvdy_q16);
+      for (int y = 0; y < dh; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < dw; ++x) {
+          const int64_t u = (int64_t)u0_q16 + (int64_t)x * (int64_t)dudx_q16 + (int64_t)y * (int64_t)dudy_q16;
+          int32_t sx0 = (int32_t)(u >> 16);
+          uint32_t fx = (uint32_t)((u >> 8) & 255);
+          if (oob_mode == 0) {
+            if (sx0 < 0 || sx0 >= sw) continue;
+          } else {
+            if (sx0 < 0) sx0 = 0;
+            else if (sx0 >= sw) sx0 = sw - 1;
+          }
+          const int32_t sx1 = (sx0 + 1 < sw) ? (sx0 + 1) : sx0;
+          const int64_t v = (int64_t)v0_q16 + (int64_t)x * (int64_t)dvdx_q16 + (int64_t)y * (int64_t)dvdy_q16;
+          int32_t sy0 = (int32_t)(v >> 16);
+          uint32_t fy = (uint32_t)((v >> 8) & 255);
+          if (oob_mode == 0) {
+            if (sy0 < 0 || sy0 >= sh) continue;
+          } else {
+            if (sy0 < 0) sy0 = 0;
+            else if (sy0 >= sh) sy0 = sh - 1;
+          }
+          const int32_t sy1 = (sy0 + 1 < sh) ? (sy0 + 1) : sy0;
+          const uint32_t *sr0 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy0 * req.src.stride);
+          const uint32_t p00 = sr0[sx0];
+          const uint32_t p10 = (sx1 != sx0) ? sr0[sx1] : p00;
+          uint32_t rb = (((p00 & 0x00ff00ffu) * (256u - fx) + (p10 & 0x00ff00ffu) * fx) >> 8) & 0x00ff00ffu;
+          uint32_t ga = (((p00 >> 8) & 0x00ff00ffu) * (256u - fx) + ((p10 >> 8) & 0x00ff00ffu) * fx) & 0xff00ff00u;
+          uint32_t px = rb | ga;
+          if (sy1 != sy0 && fy != 0u) {
+            const uint32_t *sr1 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy1 * req.src.stride);
+            const uint32_t p01 = sr1[sx0];
+            const uint32_t p11 = (sx1 != sx0) ? sr1[sx1] : p01;
+            uint32_t brb = (((p01 & 0x00ff00ffu) * (256u - fx) + (p11 & 0x00ff00ffu) * fx) >> 8) & 0x00ff00ffu;
+            uint32_t bga = (((p01 >> 8) & 0x00ff00ffu) * (256u - fx) + ((p11 >> 8) & 0x00ff00ffu) * fx) & 0xff00ff00u;
+            uint32_t bot = brb | bga;
+            uint32_t frb = (((px & 0x00ff00ffu) * (256u - fy) + (bot & 0x00ff00ffu) * fy) >> 8) & 0x00ff00ffu;
+            uint32_t fga = (((px >> 8) & 0x00ff00ffu) * (256u - fy) + ((bot >> 8) & 0x00ff00ffu) * fy) & 0xff00ff00u;
+            px = frb | fga;
+          }
+          d32[x] = px;
+        }
       }
     }
   }

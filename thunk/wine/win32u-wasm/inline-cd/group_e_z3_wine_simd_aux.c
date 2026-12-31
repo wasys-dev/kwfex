@@ -1832,19 +1832,16 @@ int32_t kwfex_z3e_pattern_8x8_32(
   return 0;
 }
 
-/* 4 px/iter pure-horizontal -msimd128 verbatim Wine 11.0 (db11d0fe) blend_rects_24!
- * Unpacks BGR24 via i8x16.swizzle, blends with exact Wine `|` carry, packs back
- * preserving original trailing bytes [12..15] via v128.bitselect (0 extract/replace_lane!). */
-__attribute__((visibility("default")))
-int32_t kwfex_z3e_blend_24_v128(
+static int32_t blend_24_v128_bsc(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
-    uint8_t const_alpha, uint8_t alpha_fmt) {
+    uint8_t const_alpha, uint8_t alpha_fmt,
+    gva_batch_span_cache_t *bsc) {
   if (w <= 0 || h <= 0 || (s_stride & 3) != 0) return 2;
   const int32_t d_rb = w * 3, s_rb = w * 4;
-  int32_t prc = simd_preflight_w(dst_va_row0, d_rb, h, d_stride);
+  int32_t prc = batch_preflight_w(bsc, dst_va_row0, d_rb, h, d_stride);
   if (prc < 0) return prc;
-  prc = simd_preflight_r(src_va_row0, s_rb, h, s_stride);
+  prc = batch_preflight_r(bsc, src_va_row0, s_rb, h, s_stride);
   if (prc < 0) return prc;
   const v128_t v255 = wasm_i16x8_splat(255);
   const v128_t vca = wasm_i16x8_splat((int16_t)const_alpha);
@@ -1856,7 +1853,7 @@ int32_t kwfex_z3e_blend_24_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   gva_dual_cursor_t dc;
-  gva_dc_init_2d(&dc, dst_va_row0, d_rb, h, d_stride, src_va_row0, s_rb, s_stride);
+  gva_dc_init_2d_bsc(&dc, dst_va_row0, d_rb, h, d_stride, src_va_row0, s_rb, s_stride, bsc);
   for (int32_t y = 0; y < rows; ++y) {
     gva_dc_seek(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
                      src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
@@ -1904,6 +1901,17 @@ int32_t kwfex_z3e_blend_24_v128(
     }
   }
   return 0;
+}
+
+/* 4 px/iter pure-horizontal -msimd128 verbatim Wine 11.0 (db11d0fe) blend_rects_24!
+ * Unpacks BGR24 via i8x16.swizzle, blends with exact Wine `|` carry, packs back
+ * preserving original trailing bytes [12..15] via v128.bitselect (0 extract/replace_lane!). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_blend_24_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  return blend_24_v128_bsc(dst_va_row0, src_va_row0, w, h, d_stride, s_stride, const_alpha, alpha_fmt, NULL);
 }
 
 #define ROP2_V128_2X_LOOP(v_expr, s_expr) \
@@ -10220,6 +10228,26 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return gradient_fill_triangle_32_bsc(dst, d_str, w, h, a0, a1, a2, a3, a4, a5, ca, res0, (uint32_t)a6, bsc);
     case KWFEX_DIBDRV_OP_EXT_BLEND_STR_565:
       return blend_stretch_565_32_bsc(dst, d_str, src, s_str, w, h, sw, sh, ca, bsc);
+    case KWFEX_DIBDRV_OP_EXT_PLG_BLT_32: {
+      if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || (a6 != 0 && a6 != 1)) return 2;
+      const int64_t ux = (int64_t)a2 - (int64_t)a0;
+      const int64_t uy = (int64_t)a3 - (int64_t)a1;
+      const int64_t vx = (int64_t)a4 - (int64_t)a0;
+      const int64_t vy = (int64_t)a5 - (int64_t)a1;
+      const int64_t det = ux * vy - uy * vx;
+      if (det == 0) return 0;
+      const int32_t dudx_q16 = (int32_t)((vy * (int64_t)sw * INT64_C(65536)) / det);
+      const int32_t dudy_q16 = (int32_t)((-vx * (int64_t)sw * INT64_C(65536)) / det);
+      const int32_t dvdx_q16 = (int32_t)((-uy * (int64_t)sh * INT64_C(65536)) / det);
+      const int32_t dvdy_q16 = (int32_t)((ux * (int64_t)sh * INT64_C(65536)) / det);
+      const int32_t u0_q16 = (int32_t)(-(int64_t)a0 * (int64_t)dudx_q16 - (int64_t)a1 * (int64_t)dudy_q16);
+      const int32_t v0_q16 = (int32_t)(-(int64_t)a0 * (int64_t)dvdx_q16 - (int64_t)a1 * (int64_t)dvdy_q16);
+      return kwfex_z3e_blit_bilinear_affine_32(
+          dst, d_str, src, s_str, w, h, sw, sh,
+          u0_q16, v0_q16, dudx_q16, dvdx_q16, dudy_q16, dvdy_q16, a6);
+    }
+    case KWFEX_DIBDRV_OP_EXT_BLEND_24:
+      return blend_24_v128_bsc(dst, src, w, h, d_str, s_str, (uint8_t)ca, (uint8_t)a0, bsc);
     default:
       return KWFEX_Z3E_RC_REJECT_FALLBK;
   }

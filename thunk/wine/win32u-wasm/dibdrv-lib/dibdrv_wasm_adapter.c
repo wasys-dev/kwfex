@@ -66,6 +66,12 @@ static int validate_dst_meta(const kwfex_wine_dib_surface_v1 *s, uint32_t varian
   if (s->compression != KWFEX_WINE_BI_RGB && s->compression != KWFEX_WINE_BI_BITFIELDS) return 0;
   if (s->red_shift > 31u || s->green_shift > 31u || s->blue_shift > 31u) return 0;
   if (s->red_len > 8u || s->green_len > 8u || s->blue_len > 8u) return 0;
+  if (variant == 3u) {
+    if (s->bit_count != 24u || s->stride == 0 || s->stride == INT32_MIN) return 0;
+    const int64_t abs_stride = s->stride < 0 ? -(int64_t)s->stride : (int64_t)s->stride;
+    if (abs_stride < (int64_t)s->width * 3) return 0;
+    return 1;
+  }
   const int is16 = (variant == 4u || variant == 5u);
   if (is16) {
     if (s->bit_count != 16u || s->stride == 0 || s->stride == INT32_MIN || (s->stride & 1) != 0) return 0;
@@ -117,6 +123,7 @@ uint32_t kwfex_dib_dispatch_blend(uint32_t dst_row0_off, uint32_t src_row0_off) 
   }
   if (req->variant != KWFEX_WINE_DIB_BLEND_8888 &&
       req->variant != KWFEX_WINE_DIB_BLEND_32 &&
+      req->variant != 3u &&
       req->variant != 4u &&
       req->variant != 5u) {
     g_lib_last_status = KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED;
@@ -147,6 +154,7 @@ uint32_t kwfex_dib_dispatch_blend(uint32_t dst_row0_off, uint32_t src_row0_off) 
   }
   const primitive_funcs *dst_funcs = &funcs_32;
   if (req->variant == KWFEX_WINE_DIB_BLEND_8888) dst_funcs = &funcs_8888;
+  else if (req->variant == 3u) dst_funcs = &funcs_24;
   else if (req->variant == 4u) dst_funcs = &funcs_555;
   else if (req->variant == 5u) dst_funcs = &funcs_16;
   dib_info dst_dib, src_dib;
