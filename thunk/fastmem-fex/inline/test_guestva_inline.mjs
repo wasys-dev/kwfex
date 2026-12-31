@@ -494,17 +494,17 @@ if (rawPath) {
   };
 
   /* Cold call (populates TLB via C slow path). */
-  const rcC1 = instC.exports.kwfex_ft_vkCmdCopyBuffer(1n, 2n, 3n, 2, vaRegions);
-  const rcD1 = instD.exports.kwfex_ft_vkCmdCopyBuffer(1n, 2n, 3n, 2, vaRegions);
-  ok(rcC1 === 0 && rcD1 === 0, `#92 vkCmdCopyBuffer cold rc C=${rcC1} D=${rcD1}`);
+  const rcC1 = instC.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, vaRegions);
+  const rcD1 = instD.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, vaRegions);
+  ok(rcC1 === 0 && rcD1 === 0, `#92 vk_cmd_copy_buffer cold rc C=${rcC1} D=${rcD1}`);
   const outC1 = readOut(instC), outD1 = readOut(instD);
   ok(outC1.committed === 1 && outD1.committed === 1 && outC1.digest === outD1.digest && outC1.payloadHash === outD1.payloadHash,
-    "#92 vkCmdCopyBuffer cold C/D SHA-256 parity");
+    "#92 vk_cmd_copy_buffer cold C/D SHA-256 parity");
 
   /* Warm call inside same mapped pages -> real inline D hits! */
   hostD.resetCounters();
   instD.exports.kwfex_inline_reset_stats();
-  const rcD2 = instD.exports.kwfex_ft_vkCmdCopyBuffer(1n, 2n, 3n, 2, vaRegions);
+  const rcD2 = instD.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, vaRegions);
   const copyWarmStats = statsVec(instD);
   /* Populate both pages' read TLBs cleanly once on non-straddling call, then measure pure warm hit: */
   const vaAligned = 0x80_0000_0100n;
@@ -514,20 +514,30 @@ if (rawPath) {
     dv.setBigUint64(24, 0x30n, true); dv.setBigUint64(32, 0x40n, true); dv.setBigUint64(40, 64n, true);
     h.writeGuestBytes(vaAligned, new Uint8Array(dv.buffer));
   }
-  instD.exports.kwfex_ft_vkCmdCopyBuffer(1n, 2n, 3n, 2, vaAligned);
+  instD.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, vaAligned);
   hostD.resetCounters();
   instD.exports.kwfex_inline_reset_stats();
-  const rcD3 = instD.exports.kwfex_ft_vkCmdCopyBuffer(1n, 2n, 3n, 2, vaAligned);
+  const rcD3 = instD.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, vaAligned);
   const alignedWarmStats = statsVec(instD);
-  ok(rcD2 === 0 && rcD3 === 0, "#92 vkCmdCopyBuffer warm rc=0");
+  ok(rcD2 === 0 && rcD3 === 0, "#92 vk_cmd_copy_buffer warm rc=0");
   ok(alignedWarmStats.inline_read_hits >= 6 && hostD.cCalls.loads === 0 && hostD.cCalls.status === 0,
-    `#92 vkCmdCopyBuffer warm aligned MUST hit inline D with 0 C imports (got ${JSON.stringify({ alignedWarmStats, cCalls: hostD.cCalls })})`);
+    `#92 vk_cmd_copy_buffer warm aligned MUST hit inline D with 0 C imports (got ${JSON.stringify({ alignedWarmStats, cCalls: hostD.cCalls })})`);
+
+  /* Real #92 store smoke: warm inline write hits -> code-marked write slow edge! */
+  const vaStore = 0x80_0000_0800n;
+  instD.exports.kwfex_ft_guestva_store_smoke(vaStore, 0x0102030405060708n);
+  hostD.resetCounters();
+  instD.exports.kwfex_inline_reset_stats();
+  const rcStWarm = instD.exports.kwfex_ft_guestva_store_smoke(vaStore, 0x1122334455667788n);
+  const storeWarmStats = statsVec(instD);
+  ok(rcStWarm === 0 && storeWarmStats.inline_write_hits >= 4 && hostD.cCalls.stores === 0,
+    `#92 store_smoke warm MUST hit inline D with 0 C store imports (got ${JSON.stringify({ storeWarmStats, cCalls: hostD.cCalls })})`);
 
   /* Fault test: unmapped page -> committed=0, payload_bytes=0, rc=1! */
-  const rcFault = instD.exports.kwfex_ft_vkCmdCopyBuffer(1n, 2n, 3n, 2, 0xdead0000n);
+  const rcFault = instD.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, 0xdead0000n);
   const outFault = readOut(instD);
   ok(rcFault === 1 && outFault.committed === 0 && outFault.payloadBytes === 0,
-    "#92 vkCmdCopyBuffer fault unwinds with zero committed bytes");
+    "#92 vk_cmd_copy_buffer fault unwinds with zero committed bytes");
 
   realFixtureReport = {
     cReport: c.report,
@@ -535,6 +545,7 @@ if (rawPath) {
     copyStraddleWarmStats: copyWarmStats,
     copyAlignedWarmStats: alignedWarmStats,
     copyAlignedWarmCCalls: hostD.cCalls,
+    storeWarmStats,
     parityDigest: outD1.digest,
   };
 }

@@ -52,11 +52,19 @@ jobs:
           node --check thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
           node --check thunk/fastmem-fex/inline/test_guestva_inline.mjs
 
-          clang --target=wasm32-unknown-unknown -O2 -nostdlib \
-            -Wl,--no-entry -Wl,--export-all -Wl,--initial-memory=524288 \
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -Wall -Wextra -Werror -mno-bulk-memory -mno-simd128 -mno-atomics \
             -I vendor/pr92/thunk/fastmem-fex/rewrite \
-            -o out/pr92_clang.wasm \
-            vendor/pr92/thunk/fastmem-fex/rewrite/guestva_call_body.c
+            -c vendor/pr92/thunk/fastmem-fex/rewrite/guestva_call_body.c \
+            -o out/pr92_call_body.o
+          wasm-ld --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_ft_out_base \
+            --export=kwfex_ft_out_cap \
+            --export=kwfex_ft_vk_cmd_copy_buffer \
+            --export=kwfex_ft_vk_update_descriptor_sets \
+            --export=kwfex_ft_guestva_store_smoke \
+            out/pr92_call_body.o \
+            -o out/pr92_clang.wasm
           node vendor/pr92/thunk/fastmem-fex/rewrite/build_raw_guestva_module.mjs \
             out/pr92_clang.wasm out/pr92_raw.wasm
 
