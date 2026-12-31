@@ -1044,7 +1044,8 @@ let simdBulkReport = null;
     instC.exports.gva_copy_g2p(640, vaBulkFast + 256n, 8);
     instD.exports.gva_copy_g2p(640, vaBulkFast + 256n, 8);
     const bpgWarm = statsVec(instD);
-    ok(instD.exports.priv_load_u64(640) === 0xfedcba9876543210n &&
+    ok(BigInt.asUintN(64, instC.exports.priv_load_u64(640)) === 0xfedcba9876543210n &&
+       BigInt.asUintN(64, instD.exports.priv_load_u64(640)) === 0xfedcba9876543210n &&
        bpgWarm.inline_read_hits === 1 && bpgWarm.inline_write_hits === 1 && hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0,
       `${label}: warm same-page p2g/g2p hit fast path with 0 C calls (got ${JSON.stringify({ bpgWarm, cCalls: hostD.cCalls })})`);
 
