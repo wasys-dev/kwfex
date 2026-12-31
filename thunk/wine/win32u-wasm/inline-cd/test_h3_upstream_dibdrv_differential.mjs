@@ -709,6 +709,58 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     }
   }
 
+  /* 1h. Scaled StretchAlphaBlend (8888 + 32) & StretchBlt 16bpp RGB565->8888 (exact Wine DDA!) */
+  {
+    const callOracleStr = (variant, dw, dh, dSt, sw, sh, sSt, dstBuf, srcBuf, ca, af, neg, isBlend32) => {
+      const hdr = Buffer.alloc(136), dv = new DataView(hdr.buffer);
+      dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, variant, true); dv.setUint32(12, 1, true);
+      dv.setUint8(32, isBlend32 ? 1 : 0); dv.setUint8(34, ca & 0xff); dv.setUint8(35, af & 0xff);
+      dv.setInt32(48, dw, true); dv.setInt32(52, dh, true); dv.setInt32(56, neg ? -dSt : dSt, true); dv.setUint32(60, 32, true);
+      dv.setUint8(80, 16); dv.setUint8(81, 8); dv.setUint8(82, 0); dv.setUint8(83, 8); dv.setUint8(84, 8); dv.setUint8(85, 8);
+      dv.setInt32(96, sw, true); dv.setInt32(100, sh, true); dv.setInt32(104, neg ? -sSt : sSt, true);
+      dv.setUint32(108, variant === 18 ? 16 : 32, true);
+      dv.setUint8(128, 16); dv.setUint8(129, 8); dv.setUint8(130, 0); dv.setUint8(131, 8); dv.setUint8(132, 8); dv.setUint8(133, 8);
+      const meta = Buffer.alloc(16);
+      meta.writeUInt32LE(srcBuf.length, 0); meta.writeUInt32LE(dstBuf.length, 4);
+      meta.writeUInt32LE(neg ? (sh - 1) * sSt : 0, 8); meta.writeUInt32LE(neg ? (dh - 1) * dSt : 0, 12);
+      const rbuf = Buffer.alloc(16);
+      rbuf.writeInt32LE(0, 0); rbuf.writeInt32LE(0, 4); rbuf.writeInt32LE(dw, 8); rbuf.writeInt32LE(dh, 12);
+      const res = spawnSync(oracleBin, [], { input: Buffer.concat([hdr, meta, rbuf, srcBuf, dstBuf]), maxBuffer: 16 * 1024 * 1024 });
+      assert.equal(res.status, 0, `oracle stretch failed variant=${variant} ${sw}x${sh}->${dw}x${dh}`);
+      return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
+    };
+    for (const [dw, dh, sw, sh] of [[37, 23, 17, 13], [19, 15, 41, 29], [63, 17, 31, 17], [29, 25, 13, 19]]) {
+      const dSt = dw * 4, dB = dSt * dh, sSt32 = sw * 4, sB32 = sSt32 * sh, sSt16 = sw * 2, sB16 = sSt16 * sh;
+      const dst = new Uint8Array(dB); fillPattern(dst, 0x1122aabb ^ dw);
+      const s32 = new Uint8Array(sB32); fillPattern(s32, 0x77883344 ^ sw);
+      const s16 = new Uint8Array(sB16); fillPattern(s16, 0x55aa1616 ^ sw);
+      for (const neg of [false, true]) {
+        const ds = neg ? -dSt : dSt, ss32 = neg ? -sSt32 : sSt32, ss16 = neg ? -sSt16 : sSt16;
+        const dVa = neg ? (DST_VA + BigInt((dh - 1) * dSt)) : DST_VA;
+        const sVa = neg ? (SRC_VA + BigInt((sh - 1) * sSt32)) : SRC_VA;
+        const s16Va = neg ? (AUX_VA + BigInt((sh - 1) * sSt16)) : AUX_VA;
+        for (const af of [0, 1]) {
+          const ca = af ? 191 : 137;
+          h.writeBytes(DST_VA, dst); h.writeBytes(SRC_VA, s32);
+          assert.equal(x.kwfex_z3e_blend_stretch_8888(dVa, ds, sVa, ss32, dw, dh, sw, sh, ca, af, 0), 0);
+          const exp8 = callOracleStr(17, dw, dh, dSt, sw, sh, sSt32, dst, s32, ca, af, neg, false);
+          assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(exp8), `${profile} bstr8888 ${sw}x${sh}->${dw}x${dh} af=${af} neg=${neg}`);
+
+          h.writeBytes(DST_VA, dst);
+          assert.equal(x.kwfex_z3e_blend_stretch_32(dVa, ds, sVa, ss32, dw, dh, sw, sh, 16, 8, 0, 8, 8, 8, ca, af), 0);
+          const exp32 = callOracleStr(17, dw, dh, dSt, sw, sh, sSt32, dst, s32, ca, af, neg, true);
+          assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(exp32), `${profile} bstr32 ${sw}x${sh}->${dw}x${dh} af=${af} neg=${neg}`);
+          diffChecks += 2;
+        }
+        h.writeBytes(DST_VA, dst); h.writeBytes(AUX_VA, s16);
+        assert.equal(x.kwfex_z3e_stretch_565_to_8888_32(dVa, ds, s16Va, ss16, dw, dh, sw, sh), 0);
+        const exp565s = callOracleStr(18, dw, dh, dSt, sw, sh, sSt16, dst, s16, 0, 0, neg, false);
+        assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(exp565s), `${profile} str565 ${sw}x${sh}->${dw}x${dh} neg=${neg}`);
+        diffChecks++;
+      }
+    }
+  }
+
   /* 2. Multi-clip-rect list (7 disjoint & adjacent rects on 320x240) vs upstream Wine 11.0 GCC oracle */
   {
     const CW = 320, CH = 240, CS = CW * 4, CB = CS * CH;
@@ -873,6 +925,15 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     assert.equal(fx.kwfex_z3e_hatch_brush_tile_32(FRAG_D, FSTR, FW, FH, 0x0f1e2d3c55aa33ccn, 0xff11cc55, 0xff223344, 0, -3, -5), 0);
     const fragHatchHits = Number(fx.kwfex_inline_stats(8));
     assert.ok(fragHatchHits <= Math.ceil(FPAGES * 1.5), `${profile} frag hatch hits=${fragHatchHits}`);
+
+    /* Fragmented-PFN blend_stretch_8888 & stretch_565_to_8888_32 (zero 2x miss storm!) */
+    fh.writeBytes(FRAG_D, fsrc);
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_blend_stretch_8888(FRAG_D, FSTR, FRAG_S, FSTR, FW, FH, 128, 128, 173, 1, 0), 0);
+    const fragBstrHits = Number(fx.kwfex_inline_stats(8));
+    assert.ok(fragBstrHits <= FPAGES * 16, `${profile} frag blend_stretch hits=${fragBstrHits}`);
+    assert.equal(fx.kwfex_z3e_stretch_565_to_8888_32(FRAG_D, FSTR, FRAG_S, 256, FW, FH, 128, 128), 0);
     fx.kwfex_inline_unbind_tlb();
   }
 
@@ -888,6 +949,9 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     const fi = new WebAssembly.Instance(mod, fh.imports()).exports;
     fi.kwfex_inline_reset_stats();
     fi.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fi.kwfex_z3e_blend_stretch_8888(DST_VA, DSTR, OV_VA, DSTR, DW, DH, 320, 240, 173, 1, 0), expRc);
+    assert.equal(fi.kwfex_z3e_blend_stretch_32(DST_VA, DSTR, OV_VA, DSTR, DW, DH, 320, 240, 16, 8, 0, 8, 8, 8, 173, 0), expRc);
+    assert.equal(fi.kwfex_z3e_stretch_565_to_8888_32(DST_VA, DSTR, OV_VA, 640, DW, DH, 320, 240), expRc);
     assert.equal(fi.kwfex_z3e_gradient_fill_rect_32(DST_VA, DSTR, DW, DH, 0xff0f172a, 0xff1d4ed8, 0), expRc);
     assert.equal(fi.kwfex_z3e_draw_bevel_frame_32(DST_VA, DSTR, DW, DH, 2, 0xffffffff, 0xff334155), expRc);
     assert.equal(fi.kwfex_z3e_rop_and_32(DST_VA, OV_VA, DW, DH, DSTR, DSTR), expRc);
@@ -940,7 +1004,7 @@ const report = {
   schema: "kwfex.h3-upstream-dibdrv-differential.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18358766777,
+  pinnedZ3ArtifactId: 18358768654,
   wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
   results,
 };

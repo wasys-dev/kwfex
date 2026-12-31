@@ -267,6 +267,76 @@ int main(void) {
       }
     }
   }
+  else if ((req.variant == 17u || req.variant == 18u) && req.num_rects == 1u) {
+    /* Exact Wine Bresenham DDA (matching z3e_dda_t):
+     *   variant 17u: blend_stretch_8888 (blend_op=0) & blend_stretch_32 (blend_op=1)
+     *   variant 18u: stretch_565_to_8888_32 */
+    const int dw = req.dst.width, dh = req.dst.height;
+    const int sw = req.src.width, sh = req.src.height;
+    typedef struct { int err, a1, a2, len, st, i, s, d; } o_dda_t;
+    o_dda_t vp;
+    if (sh > dh) { vp.err = 3*dh - 2*sh; vp.a1 = 2*dh - 2*sh; vp.a2 = 2*dh; vp.len = sh; vp.st = 0; }
+    else         { vp.err = 3*sh - 2*dh; vp.a1 = 2*sh - 2*dh; vp.a2 = 2*sh; vp.len = dh; vp.st = 1; }
+    vp.i = vp.s = vp.d = 0;
+    const size_t sbpp = (req.variant == 18u) ? 2u : 4u;
+    uint8_t *row_tmp = (uint8_t *)malloc((size_t)dw * sbpp);
+    if (!row_tmp) return 13;
+    for (int dy = 0; dy < dh; ++dy) {
+      int sy = vp.s;
+      if (vp.st) { if (vp.err > 0) { vp.s++; vp.err += vp.a1; } else vp.err += vp.a2; vp.d++; vp.i++; }
+      else {
+        sy = vp.s - 1;
+        while (vp.i < vp.len) {
+          int cs = vp.s++; int last = (vp.i == vp.len - 1); int emit = (vp.err > 0) || last;
+          if (vp.err > 0) { vp.d++; vp.err += vp.a1; } else vp.err += vp.a2;
+          vp.i++;
+          if (emit) { sy = cs; break; }
+        }
+      }
+      if (sy < 0) sy = 0; else if (sy >= sh) sy = sh - 1;
+      const uint8_t *srow = src_buf + src_row0 + (ptrdiff_t)sy * req.src.stride;
+      o_dda_t hp;
+      if (sw > dw) { hp.err = 3*dw - 2*sw; hp.a1 = 2*dw - 2*sw; hp.a2 = 2*dw; hp.len = sw; hp.st = 0; }
+      else         { hp.err = 3*sw - 2*dw; hp.a1 = 2*sw - 2*dw; hp.a2 = 2*sw; hp.len = dw; hp.st = 1; }
+      hp.i = hp.s = hp.d = 0;
+      for (int dx = 0; dx < dw; ++dx) {
+        int sx = hp.s;
+        if (hp.st) { if (hp.err > 0) { hp.s++; hp.err += hp.a1; } else hp.err += hp.a2; hp.d++; hp.i++; }
+        else {
+          sx = hp.s - 1;
+          while (hp.i < hp.len) {
+            int cs = hp.s++; int last = (hp.i == hp.len - 1); int emit = (hp.err > 0) || last;
+            if (hp.err > 0) { hp.d++; hp.err += hp.a1; } else hp.err += hp.a2;
+            hp.i++;
+            if (emit) { sx = cs; break; }
+          }
+        }
+        if (sx < 0) sx = 0; else if (sx >= sw) sx = sw - 1;
+        memcpy(row_tmp + (size_t)dx * sbpp, srow + (size_t)sx * sbpp, sbpp);
+      }
+      uint8_t *drow = dst_buf + dst_row0 + (ptrdiff_t)dy * req.dst.stride;
+      if (req.variant == 18u) {
+        const uint16_t *s16 = (const uint16_t *)row_tmp;
+        uint32_t *d32 = (uint32_t *)drow;
+        for (int dx = 0; dx < dw; ++dx) {
+          const uint32_t v = s16[dx];
+          const uint32_t rs = v >> 11, gs = v >> 5, bs = v;
+          d32[dx] = ((rs << 19) & 0x00f80000u) | ((rs << 14) & 0x00070000u) |
+                    ((gs << 10) & 0x0000fc00u) | ((gs << 4)  & 0x00000300u) |
+                    ((bs << 3)  & 0x000000f8u) | ((bs >> 2)  & 0x00000007u);
+        }
+      } else {
+        dib_info dd = dst_dib, sd = src_dib;
+        dd.bits.ptr = drow; dd.rect.left = 0; dd.rect.top = 0; dd.rect.right = dw; dd.rect.bottom = 1; dd.stride = dw * 4;
+        sd.bits.ptr = row_tmp; sd.rect.left = 0; sd.rect.top = 0; sd.rect.right = dw; sd.rect.bottom = 1; sd.stride = dw * 4;
+        RECT r1 = { 0, 0, dw, 1 };
+        POINT p0 = { 0, 0 };
+        if (req.blend_op == 0u) blend_rects_8888(&dd, 1, &r1, &sd, &p0, bf);
+        else blend_rects_32(&dd, 1, &r1, &sd, &p0, bf);
+      }
+    }
+    free(row_tmp);
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
