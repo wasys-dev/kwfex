@@ -4491,7 +4491,7 @@ static int32_t convolve_3x3_sharpen_edge_32_bsc(
           res = wasm_i16x8_add(wasm_i16x8_abs(gx), wasm_i16x8_abs(gy));
         }
         const v128_t packed = wasm_v128_bitselect(mc_u8, wasm_u8x16_narrow_i16x8(res, res), v_amask);
-        wasm_v128_store64_lane(packed, &out_row[x], 0);
+        wasm_v128_store64_lane(&out_row[x], packed, 0);
       }
       uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride) + (uint64_t)(x0 * 4);
       const uint8_t *rp = (const uint8_t *)out_row;
