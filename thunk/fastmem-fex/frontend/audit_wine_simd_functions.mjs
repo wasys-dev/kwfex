@@ -27,17 +27,47 @@ const wineExports = [
 const exports = requestedExports.length ? requestedExports : wineExports;
 const isWineAudit = requestedExports.length === 0;
 const rows = [];
+
+function reachableInternalFunctions(root) {
+  const maxFunctions = 256;
+  const maxDepth = 64;
+  const queue = [{ name: root, depth: 0 }];
+  const scheduled = new Set([root]);
+  const reachable = [];
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const { name, depth } = queue[cursor];
+    assert(depth <= maxDepth,
+      `${root} internal call graph exceeds audit depth ${maxDepth}`);
+    const body = bodies.get(name);
+    if (!body) continue; // Imported functions are intentionally excluded.
+    reachable.push({ name, body, depth });
+    assert(reachable.length <= maxFunctions,
+      `${root} internal call graph exceeds audit bound ${maxFunctions}`);
+    for (const match of body.matchAll(/\bcall \$([^\s()]+)/g)) {
+      const callee = match[1];
+      if (!bodies.has(callee) || scheduled.has(callee)) continue;
+      scheduled.add(callee);
+      queue.push({ name: callee, depth: depth + 1 });
+    }
+  }
+  return reachable;
+}
+
 for (const name of exports) {
   const wrapper = bodies.get(name);
   assert(wrapper, `WAT missing exported wrapper ${name}`);
   const calls = [...wrapper.matchAll(/\bcall \$([^\s()]+)/g)].map((m) => m[1]);
   const implementation = calls.find((callee) => /^f\d+$/.test(callee) && bodies.has(callee));
   assert(implementation, `WAT wrapper ${name} has no generated implementation call`);
-  const body = bodies.get(implementation);
-  const count = (pattern) => [...body.matchAll(pattern)].length;
+  const reachable = reachableInternalFunctions(name);
+  assert(reachable.some((fn) => fn.name === implementation),
+    `${name} implementation call is missing from its internal call graph`);
+  const count = (pattern) => reachable.reduce((total, fn) =>
+    total + [...fn.body.matchAll(new RegExp(pattern.source, pattern.flags))].length, 0);
   const row = {
     export: name,
     implementation: `$${implementation}`,
+    reachable_functions: reachable.map((fn) => `$${fn.name}`),
     v128_loads: count(/\bv128\.load[a-z0-9_.]*/g),
     v128_stores: count(/\bv128\.store[a-z0-9_.]*/g),
     simd_ops: count(/\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_.]+/g),
@@ -69,7 +99,7 @@ for (const name of exports) {
   }
   rows.push(row);
   const marker = isWineAudit ? "WINE_AUTO_E_SIMD_FUNCTION_WAT" : "GUESTVA_SIMD_FUNCTION_WAT";
-  console.log(`${marker} fn=${name} impl=$${implementation} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane}`);
+  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane}`);
 }
 if (exports.includes("kwfex_guestva_portable_over_u32") &&
     exports.includes("kwfex_guestva_premul_alpha_u32")) {
