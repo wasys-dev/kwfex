@@ -2214,7 +2214,7 @@ function parseZ2LiveWine(root) {
 	const cow = {};
 	const llvmAutoArms = new Set(["e_auto", "e_auto_simd"]);
 	const pageSliceArms = new Set(["z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"]);
-	const pePageSliceArms = new Set(["z3e", "z3e_wp", "z3e_v128"]);
+	const pePageSliceArms = new Set(["z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"]);
 	for (const arm of thunkArms) {
 		const peRow = peResults?.[arm];
 		if (!peRow) throw new Error(`Z2 fair real PE result missing ${arm}`);
