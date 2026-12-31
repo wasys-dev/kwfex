@@ -934,3 +934,94 @@ int32_t kwfex_z3e_convert_1_to_8888_v128(
   }
   return 0;
 }
+
+extern int32_t kwfex_z3e_stretch_32_scalar(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t dst_w, int32_t dst_h, int32_t d_stride,
+    int32_t src_w, int32_t src_h, int32_t s_stride);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap")))
+extern int32_t gva_ps_copy_overlap(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
+
+/* Bit-exact -msimd128 fast path for verbatim Wine 11.0 (db11d0fe) stretch_row_32 / shrink_row_32:
+ *   - 2x horizontal upscale (dst_w == 2*src_w): proven dst[2k]=dst[2k+1]=src[k] via i32x4.shuffle [0,0,1,1]/[2,2,3,3]
+ *   - 0.5x horizontal shrink (src_w == 2*dst_w): proven dst[k]=src[2k+1] via i32x4.shuffle [1,3,5,7]
+ *   - 2x vertical upscale (dst_h == 2*src_h): duplicates previous stretched row via memory.copy 0 0!
+ * Any non-integer ratio or cross-page row falls back verbatim to kwfex_z3e_stretch_32_scalar. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_stretch_32_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t dst_w, int32_t dst_h, int32_t d_stride,
+    int32_t src_w, int32_t src_h, int32_t s_stride) {
+  const int h_2x   = (dst_w == src_w * 2);
+  const int h_half = (src_w == dst_w * 2);
+  const int v_2x   = (dst_h == src_h * 2);
+  const int v_half = (src_h == dst_h * 2);
+  if ((!h_2x && !h_half) || (!v_2x && !v_half) ||
+      dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0) {
+    return kwfex_z3e_stretch_32_scalar(dst_va_row0, src_va_row0, dst_w, dst_h, d_stride, src_w, src_h, s_stride);
+  }
+  const int32_t d_rb = dst_w * 4, s_rb = src_w * 4;
+  int32_t prc = simd_preflight_w(dst_va_row0, d_rb, dst_h, d_stride);
+  if (prc < 0) return prc;
+  prc = simd_preflight_r(src_va_row0, s_rb, src_h, s_stride);
+  if (prc < 0) return prc;
+  for (int32_t dy = 0; dy < (v_2x ? src_h : dst_h); ++dy) {
+    const int32_t dst_y = v_2x ? (dy * 2) : dy;
+    const int32_t src_y = v_half ? (dy * 2 + 1) : dy;
+    const uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)dst_y * (int64_t)d_stride);
+    const uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)src_y * (int64_t)s_stride);
+    uint64_t d_off = 0, s_off = 0;
+    const int32_t d_n = gva_ps_write(d_va, d_rb, &d_off);
+    const int32_t s_n = gva_ps_read(s_va, s_rb, &s_off);
+    if (d_n >= d_rb && s_n >= s_rb) {
+      if (d_off + (uint64_t)(uint32_t)d_n > s_off && s_off + (uint64_t)(uint32_t)s_n > d_off) return 1;
+      if (h_2x) {
+        int32_t k = 0;
+        for (; k + 4 <= src_w; k += 4) {
+          const v128_t sv = back_load_v128(s_off + (uint64_t)(k * 4));
+          back_store_v128(d_off + (uint64_t)(k * 8),      wasm_i32x4_shuffle(sv, sv, 0, 0, 1, 1));
+          back_store_v128(d_off + (uint64_t)(k * 8 + 16), wasm_i32x4_shuffle(sv, sv, 2, 2, 3, 3));
+        }
+        for (; k < src_w; ++k) {
+          const uint32_t px = back_load_u32(s_off + (uint64_t)(k * 4));
+          back_store_u32(d_off + (uint64_t)(k * 8),     px);
+          back_store_u32(d_off + (uint64_t)(k * 8 + 4), px);
+        }
+      } else {
+        int32_t k = 0;
+        for (; k + 4 <= dst_w; k += 4) {
+          const v128_t s0 = back_load_v128(s_off + (uint64_t)(k * 8));
+          const v128_t s1 = back_load_v128(s_off + (uint64_t)(k * 8 + 16));
+          back_store_v128(d_off + (uint64_t)(k * 4), wasm_i32x4_shuffle(s0, s1, 1, 3, 5, 7));
+        }
+        for (; k < dst_w; ++k) {
+          back_store_u32(d_off + (uint64_t)(k * 4), back_load_u32(s_off + (uint64_t)(k * 8 + 4)));
+        }
+      }
+      if (v_2x) {
+        const uint64_t d_va2 = d_va + (uint64_t)(int64_t)d_stride;
+        uint64_t offs2[2];
+        const int32_t cn = gva_ps_copy_overlap(d_va2, d_va, d_rb, offs2);
+        if (cn >= d_rb) {
+          back_copy_b2b(offs2[0], offs2[1], d_rb);
+        } else {
+          /* Cross-page fallback for duplicated row */
+          const int32_t frc = kwfex_z3e_stretch_32_scalar(d_va2, s_va, dst_w, 1, d_stride, src_w, 1, s_stride);
+          if (frc != 0) return frc;
+        }
+      }
+    } else {
+      /* Cross-page row fallback: run exact scalar Wine DDA for this output row(s)! */
+      const int32_t frc = kwfex_z3e_stretch_32_scalar(d_va, s_va, dst_w, 1, d_stride, src_w, 1, s_stride);
+      if (frc != 0) return frc;
+      if (v_2x) {
+        const uint64_t d_va2 = d_va + (uint64_t)(int64_t)d_stride;
+        const int32_t frc2 = kwfex_z3e_stretch_32_scalar(d_va2, s_va, dst_w, 1, d_stride, src_w, 1, s_stride);
+        if (frc2 != 0) return frc2;
+      }
+    }
+  }
+  return 0;
+}

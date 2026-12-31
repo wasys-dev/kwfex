@@ -166,6 +166,10 @@ extern int32_t kwfex_z3e_convert_8888_to_565_v128(
 extern int32_t kwfex_z3e_draw_subpixel_glyph_8888_v128(
     uint64_t dst_va_row0, uint64_t glyph_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t g_stride, uint32_t text_pixel);
+extern int32_t kwfex_z3e_stretch_32_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t dst_w, int32_t dst_h, int32_t d_stride,
+    int32_t src_w, int32_t src_h, int32_t s_stride);
 #endif
 
 __attribute__((visibility("default")))
@@ -697,8 +701,7 @@ static inline int32_t z3e_stretch_row_32(
   return 0;
 }
 
-__attribute__((visibility("default")))
-int32_t kwfex_z3e_stretch_32(
+int32_t kwfex_z3e_stretch_32_scalar(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t dst_w, int32_t dst_h, int32_t d_stride,
     int32_t src_w, int32_t src_h, int32_t s_stride) {
@@ -730,6 +733,20 @@ int32_t kwfex_z3e_stretch_32(
     }
   }
   return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_stretch_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t dst_w, int32_t dst_h, int32_t d_stride,
+    int32_t src_w, int32_t src_h, int32_t s_stride) {
+#ifdef KWFEX_Z3E_V128_DROPIN
+  return kwfex_z3e_stretch_32_v128(
+      dst_va_row0, src_va_row0, dst_w, dst_h, d_stride, src_w, src_h, s_stride);
+#else
+  return kwfex_z3e_stretch_32_scalar(
+      dst_va_row0, src_va_row0, dst_w, dst_h, d_stride, src_w, src_h, s_stride);
+#endif
 }
 
 /* Additive verbatim Wine 11.0 primitives.c convert_to_24 & convert_to_16 (case 32 funcs_8888)

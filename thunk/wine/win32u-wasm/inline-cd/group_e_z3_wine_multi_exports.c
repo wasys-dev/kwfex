@@ -15,11 +15,8 @@ extern int32_t gva_preflight_read_span(uint64_t va, uint64_t len);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
 extern int32_t gva_preflight_write_span(uint64_t va, uint64_t len);
 
-__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read")))
-extern int32_t gva_ps_read(uint64_t va, int32_t max_bytes, uint64_t *out_off);
-
-__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write")))
-extern int32_t gva_ps_write(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap")))
+extern int32_t gva_ps_copy_overlap(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
 
 __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))
 extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
@@ -107,7 +104,7 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
     const uint64_t d_row = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
     const uint64_t s_row = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
     if (d_row > s_row && d_row < s_row + (uint64_t)(uint32_t)row_bytes) {
-      /* Right-to-left chunking for horizontal dst > src overlap across page edges! */
+      /* Right-to-left chunking for horizontal dst > src overlap across page edges via Z3 page_slice_copy_overlap! */
       int32_t rem = row_bytes;
       while (rem > 0) {
         const uint64_t d_end = d_row + (uint64_t)(uint32_t)rem;
@@ -119,25 +116,22 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
         const int32_t s_in = (int32_t)(s_end - s_page);
         if (d_in < chunk) chunk = d_in;
         if (s_in < chunk) chunk = s_in;
-        uint64_t d_off = 0, s_off = 0;
+        uint64_t offs[2];
         const uint64_t d_va = d_end - (uint64_t)(uint32_t)chunk;
         const uint64_t s_va = s_end - (uint64_t)(uint32_t)chunk;
-        const int32_t dn = gva_ps_write(d_va, chunk, &d_off);
-        const int32_t sn = gva_ps_read(s_va, chunk, &s_off);
-        if (dn < chunk || sn < chunk) return 1;
-        back_copy_b2b(d_off, s_off, chunk);
+        const int32_t n = gva_ps_copy_overlap(d_va, s_va, chunk, offs);
+        if (n < chunk) return 1;
+        back_copy_b2b(offs[0], offs[1], chunk);
         rem -= chunk;
       }
     } else {
       uint64_t d_va = d_row, s_va = s_row;
       int32_t rem = row_bytes;
       while (rem > 0) {
-        uint64_t d_off = 0, s_off = 0;
-        const int32_t dn = gva_ps_write(d_va, rem, &d_off);
-        const int32_t sn = gva_ps_read(s_va, rem, &s_off);
-        const int32_t n = dn < sn ? dn : sn;
+        uint64_t offs[2];
+        const int32_t n = gva_ps_copy_overlap(d_va, s_va, rem, offs);
         if (n <= 0) return 1;
-        back_copy_b2b(d_off, s_off, n);
+        back_copy_b2b(offs[0], offs[1], n);
         d_va += (uint64_t)(uint32_t)n;
         s_va += (uint64_t)(uint32_t)n;
         rem -= n;

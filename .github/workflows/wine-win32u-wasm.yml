@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18325563472, 0bf53682: page_slice_hits/misses at stats idx 8/9 + inline cold-write check_write warming + uniform-byte fill_u32 memory.fill!)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18325563472/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18325789219, 0a3828c9: page_slice_read2 + page_slice_copy_overlap + stats idx 8/9 + inline cold-write check_write warming!)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18325789219/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "f62368c60841f3b47524861d9f402ff40560a8c2f10a7283b540a166e78e4739  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"

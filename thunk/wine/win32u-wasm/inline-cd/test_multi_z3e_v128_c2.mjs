@@ -359,17 +359,24 @@ for (const w of widths) {
   assert.equal(host.checkWriteCalls, 0);
 }
 
-/* 2. Stretch up & shrink down parity */
+/* 2. Stretch up & shrink down parity (integer 2x/0.5x v128 + non-integer Wine DDA ratios!) */
 {
-  const srcBig = new Uint8Array(128 * 128 * 4); fillPattern(srcBig, 0x7777);
+  const srcBig = new Uint8Array(256 * 256 * 4); fillPattern(srcBig, 0x7777);
   host.writeBytes(SRC_VA, srcBig);
-  assert.equal(ex.kwfex_z3e_stretch_32(DST_VA, SRC_VA, 256, 256, 1024, 128, 128, 512), 0);
-  assert.equal(sha256(host.readBytes(DST_VA, 256 * 256 * 4)), stretchRef(srcBig, 256, 256, 128, 128), "stretch_up_32 128->256");
-  assert.equal(ex.kwfex_z3e_stretch_32(DST_VA, SRC_VA, 64, 64, 256, 128, 128, 512), 0);
-  assert.equal(sha256(host.readBytes(DST_VA, 64 * 64 * 4)), stretchRef(srcBig, 64, 64, 128, 128), "shrink_dn_32 128->64");
+  for (const [dw, dh, sw, sh, lbl] of [
+    [256, 256, 128, 128, "stretch_up_32 128->256"],
+    [64,  64,  128, 128, "shrink_dn_32 128->64"],
+    [128, 128, 256, 256, "shrink_dn_32 256->128"],
+    [29,  17,  13,  9,   "stretch_dda 13x9->29x17"],
+    [100, 64,  64,  48,  "stretch_dda 64x48->100x64"],
+    [173, 99,  256, 128, "shrink_dda 256x128->173x99"],
+  ]) {
+    assert.equal(ex.kwfex_z3e_stretch_32(DST_VA, SRC_VA, dw, dh, dw * 4, sw, sh, sw * 4), 0, lbl);
+    assert.equal(sha256(host.readBytes(DST_VA, dw * dh * 4)), stretchRef(srcBig.subarray(0, sw * sh * 4), dw, dh, sw, sh), lbl);
+  }
 }
 
-/* 3. Overlapping copy_rect_32_memmove (H +/-4/+/-12, V +/-1 row, diagonal) + strict copy_rect_32 alias reject */
+/* 3. Overlapping copy_rect_32_memmove (H +/-4/+/-12, dst==src, V +/-1 row, diagonal) via Z3 page_slice_copy_overlap! */
 const overlapCases = [];
 {
   const OW = 64, OH = 32, OS = OW * 4, OB = OS * OH;
@@ -377,6 +384,7 @@ const overlapCases = [];
   fillPattern(buf, 0x9999);
   const BASE = DST_VA; /* starts at +0x800 so rows span multiple 4 KiB pages! */
   for (const [label, dOff, sOff] of [
+    ["Self_exact", 0, 0],
     ["H_right_+4", 4, 0],
     ["H_right_+12", 12, 0],
     ["H_left_-4", 0, 4],
@@ -396,9 +404,12 @@ const overlapCases = [];
       ref.copyWithin(ds, ss, ss + dw * 4);
     }
     ex.kwfex_inline_reset_stats();
+    ex.kwfex_inline_bind_tlb(host.tlbRBase, host.tlbWBase, 1);
     assert.equal(ex.kwfex_z3e_copy_rect_32_memmove(BASE + BigInt(dOff), BASE + BigInt(sOff), dw, dh, OS, OS), 0, label);
     assert.equal(sha256(host.readBytes(BASE, buf.length)), sha256(ref), `memmove ${label}`);
-    assert.ok(u64(ex.kwfex_inline_stats(IDX_PS_HITS)) > 0n, `memmove ${label} hits>0`);
+    if (dOff !== sOff) {
+      assert.ok(u64(ex.kwfex_inline_stats(IDX_PS_HITS)) > 0n, `memmove ${label} hits>0`);
+    }
     assert.equal(u64(ex.kwfex_inline_stats(IDX_PS_MISSES)), 0n, `memmove ${label} misses===0`);
     overlapCases.push(label);
   }
@@ -423,6 +434,8 @@ const overlapCases = [];
   hCode.mapScattered(SRC_VA, 4096);
   const iCode = new WebAssembly.Instance(mod, hCode.imports());
   assert.equal(iCode.exports.kwfex_z3e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), -6, "code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_copy_rect_32_memmove(DST_VA + 4n, DST_VA, 8, 1, 32, 32), -6, "memmove code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_stretch_32(DST_VA, SRC_VA, 8, 2, 32, 4, 1, 16), -6, "stretch_32_v128 code_flag returns -6");
   assert.equal(hCode.storeCalls, 0);
 
   const hAlias = new MockHost();
