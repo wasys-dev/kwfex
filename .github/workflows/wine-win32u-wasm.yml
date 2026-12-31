@@ -979,6 +979,34 @@ jobs:
           print(f"EXTRACTED_WINE_CONVERT_SUBSET=1 bytes={len(out)}")
           PY
 
+          # Extract verbatim LGPL-2.1-or-later convert_to_24 & convert_to_16 (case 32 funcs_8888) from Wine 11.0 primitives.c!
+          python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_rev_convert_subset.inc" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text()
+          hdr = src[:src.index("*/") + 2]
+          assert "GNU Lesser General Public" in hdr
+          m24 = re.search(
+              r"static void convert_to_24\(.*?if\(src->funcs == &funcs_8888\).*?src_val = \*src_pixel\+\+;\n(.*?)\n                \}\n                if\(pad_size\)",
+              src, re.S)
+          m16 = re.search(
+              r"static void convert_to_16\(.*?if\(src->funcs == &funcs_8888\).*?\*dst_pixel\+\+ = (rgb_to_pixel_masks\(dst, src_val >> 16, src_val >> 8, src_val\));",
+              src, re.S)
+          assert m24 and m16, "convert_to_24 / convert_to_16 case 32 funcs_8888 not found in upstream primitives.c"
+          out = (
+              hdr + "\n\n/* Verbatim convert_to_24 & convert_to_16 (case 32 funcs_8888) from\n"
+              " * wine-mirror/wine@db11d0fe dlls/win32u/dibdrv/primitives.c (SPDX-License-Identifier: LGPL-2.1-or-later) */\n"
+              "static inline void kwfex_wine_conv_8888_to_24_px(DWORD src_val, BYTE out_bgr[3]) {\n"
+              "    BYTE *dst_pixel = out_bgr;\n"
+              f"{m24.group(1)}\n"
+              "}\n"
+              "static inline WORD kwfex_wine_conv_8888_to_16_px(const dib_info *dst, DWORD src_val) {\n"
+              f"    return (WORD){m16.group(1)};\n"
+              "}\n"
+          )
+          pathlib.Path(sys.argv[2]).write_text(out)
+          print(f"EXTRACTED_WINE_REV_CONVERT_SUBSET=1 bytes={len(out)}")
+          PY
+
           # Extract verbatim LGPL-2.1-or-later stretch_row_32 & shrink_row_32 (STRETCH_DELETESCANS) from Wine 11.0 primitives.c!
           python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_stretch_subset.inc" <<'PY'
           import pathlib, re, sys
@@ -1045,6 +1073,8 @@ jobs:
               --export=kwfex_f_convert_555_to_8888 \
               --export=kwfex_f_convert_565_to_8888 \
               --export=kwfex_f_convert_24_to_8888 \
+              --export=kwfex_f_convert_8888_to_24 \
+              --export=kwfex_f_convert_8888_to_565 \
               --export=kwfex_f_stretch_32 \
               "$RUNNER_TEMP/group_f_${mode}.o" \
               -o "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
@@ -1068,6 +1098,8 @@ jobs:
             --export=kwfex_f_convert_555_to_8888 \
             --export=kwfex_f_convert_565_to_8888 \
             --export=kwfex_f_convert_24_to_8888 \
+            --export=kwfex_f_convert_8888_to_24 \
+            --export=kwfex_f_convert_8888_to_565 \
             --export=kwfex_f_stretch_32 \
             "$RUNNER_TEMP/group_f_bulk.o" \
             -o "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
@@ -1218,6 +1250,8 @@ jobs:
             --export=kwfex_z3e_convert_565_to_8888_v128 \
             --export=kwfex_z3e_convert_16_to_8888 \
             --export=kwfex_z3e_convert_24_to_8888 \
+            --export=kwfex_z3e_convert_8888_to_24 \
+            --export=kwfex_z3e_convert_8888_to_565 \
             --export=kwfex_z3e_stretch_32 \
             "$RUNNER_TEMP/group_e_z3_wine.o" \
             "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o" \

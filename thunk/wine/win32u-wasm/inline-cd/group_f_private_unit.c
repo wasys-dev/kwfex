@@ -51,6 +51,7 @@ extern void *memset(void *dst, int c, size_t n);
 #include "wine_dib_blend_native.inc"
 #include "wine_dib_rop_subset.inc"
 #include "wine_dib_convert_subset.inc"
+#include "wine_dib_rev_convert_subset.inc"
 #include "wine_dib_stretch_subset.inc"
 
 #define R2_BLACK       1
@@ -200,6 +201,29 @@ uint32_t kwfex_f_stretch_32(int32_t dst_w, int32_t dst_h, int32_t d_stride, int3
       if (verr > 0) { dy += vp.dst_inc; verr += vp.err_add_1; }
       else verr += vp.err_add_2;
     }
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_convert_8888_to_24(int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
+  if (w <= 0 || h <= 0 || (uint64_t)d_stride * (uint64_t)h > F_BUF_CAP || (uint64_t)s_stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  for (int32_t y = 0; y < h; ++y) {
+    BYTE *dp = g_f_dst + (size_t)y * (size_t)d_stride;
+    const DWORD *sp = (const DWORD *)(g_f_src + (size_t)y * (size_t)s_stride);
+    for (int32_t x = 0; x < w; ++x) kwfex_wine_conv_8888_to_24_px(sp[x], dp + x * 3);
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_convert_8888_to_565(int32_t w, int32_t h, int32_t d_stride, int32_t s_stride, int32_t r_shift, int32_t g_shift, int32_t b_shift) {
+  if (w <= 0 || h <= 0 || (uint64_t)d_stride * (uint64_t)h > F_BUF_CAP || (uint64_t)s_stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  const dib_info dst_meta = { { g_f_dst }, { 0, 0, w, h }, 16, d_stride, BI_BITFIELDS, r_shift, g_shift, b_shift, 5, 6, 5, NULL, 0 };
+  for (int32_t y = 0; y < h; ++y) {
+    WORD *dp = (WORD *)(g_f_dst + (size_t)y * (size_t)d_stride);
+    const DWORD *sp = (const DWORD *)(g_f_src + (size_t)y * (size_t)s_stride);
+    for (int32_t x = 0; x < w; ++x) dp[x] = kwfex_wine_conv_8888_to_16_px(&dst_meta, sp[x]);
   }
   return 0u;
 }

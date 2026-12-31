@@ -212,7 +212,7 @@ for (const sz of SIZES) {
   const stride = w * 4, bytes = stride * h, pixels = w * h;
   const dstInit = new Uint8Array(bytes), srcInit = new Uint8Array(bytes);
   fillPattern(dstInit, 0x1010 ^ pixels); fillPattern(srcInit, 0x2020 ^ pixels);
-  const ops = { blend_8888: {}, blend_8888_v128: {}, blend_32: {}, blend_32_v128: {}, solid_32: {}, solid_32_v128: {}, copy_rect_32: {}, rop_xor_32: {}, rop_xor_32_v128: {}, conv_555_8888: {}, conv_555_8888_v128: {}, conv_565_8888: {}, conv_565_8888_v128: {}, conv_24_8888: {}, stretch_up_32: {}, shrink_dn_32: {} };
+  const ops = { blend_8888: {}, blend_8888_v128: {}, blend_32: {}, blend_32_v128: {}, solid_32: {}, solid_32_v128: {}, copy_rect_32: {}, rop_xor_32: {}, rop_xor_32_v128: {}, conv_555_8888: {}, conv_555_8888_v128: {}, conv_565_8888: {}, conv_565_8888_v128: {}, conv_24_8888: {}, conv_8888_24: {}, conv_8888_565: {}, stretch_up_32: {}, shrink_dn_32: {} };
   const ref = {};
   const check = (op, digest, armName) => {
     if (!ref[op]) ref[op] = digest;
@@ -267,6 +267,14 @@ for (const sz of SIZES) {
       assert.equal(inst.exports.kwfex_f_convert_24_to_8888(w, h, stride, w * 3), 0);
       check("conv_24_8888", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
       ops.conv_24_8888[arm.name] = measure(() => inst.exports.kwfex_f_convert_24_to_8888(w, h, stride, w * 3), wu, it, pixels);
+
+      assert.equal(inst.exports.kwfex_f_convert_8888_to_24(w, h, w * 3, stride), 0);
+      check("conv_8888_24", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, w * h * 3)), arm.name);
+      ops.conv_8888_24[arm.name] = measure(() => inst.exports.kwfex_f_convert_8888_to_24(w, h, w * 3, stride), wu, it, pixels);
+
+      assert.equal(inst.exports.kwfex_f_convert_8888_to_565(w, h, w * 2, stride, 11, 5, 0), 0);
+      check("conv_8888_565", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, w * h * 2)), arm.name);
+      ops.conv_8888_565[arm.name] = measure(() => inst.exports.kwfex_f_convert_8888_to_565(w, h, w * 2, stride, 11, 5, 0), wu, it, pixels);
 
       const hw = w >> 1, hh = h >> 1;
       assert.equal(inst.exports.kwfex_f_stretch_32(w, h, stride, hw, hh, hw * 4), 0);
@@ -371,6 +379,18 @@ for (const sz of SIZES) {
         assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
         ops.conv_24_8888[arm.name] = measure(() => inst.exports.kwfex_z3e_convert_24_to_8888(DST_VA, SRC_VA, w, h, stride, w * 3), wu, it, pixels);
 
+        host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_convert_8888_to_24(DST_VA, SRC_VA, w, h, w * 3, stride), 0);
+        check("conv_8888_24", sha256(host.readBytes(DST_VA, w * h * 3)), arm.name);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        ops.conv_8888_24[arm.name] = measure(() => inst.exports.kwfex_z3e_convert_8888_to_24(DST_VA, SRC_VA, w, h, w * 3, stride), wu, it, pixels);
+
+        host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_convert_8888_to_565(DST_VA, SRC_VA, w, h, w * 2, stride, 11, 5, 0), 0);
+        check("conv_8888_565", sha256(host.readBytes(DST_VA, w * h * 2)), arm.name);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        ops.conv_8888_565[arm.name] = measure(() => inst.exports.kwfex_z3e_convert_8888_to_565(DST_VA, SRC_VA, w, h, w * 2, stride, 11, 5, 0), wu, it, pixels);
+
         const hw = w >> 1, hh = h >> 1;
         host.cCalls = 0; host.bindCalls = 0;
         assert.equal(inst.exports.kwfex_z3e_stretch_32(DST_VA, SRC_VA, w, h, stride, hw, hh, hw * 4), 0);
@@ -457,4 +477,4 @@ const rep = {
   results,
 };
 writeFileSync(outJson, `${JSON.stringify(rep, null, 2)}\n`);
-console.log("MULTISIZE_WINE_ABLATION_OK=1 sizes=3 ops=16 arms=11");
+console.log("MULTISIZE_WINE_ABLATION_OK=1 sizes=3 ops=18 arms=11");

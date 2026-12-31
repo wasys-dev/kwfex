@@ -534,6 +534,49 @@ for (const cfg of [
           assert.equal(sha256(host.readBytes(DST_VA, dw * dh * 4)), stretchRef(sSlice, dw, dh, sw, sh), `${cfg.name} stretch_32 ${sw}x${sh}->${dw}x${dh} parity`);
         }
       }
+      /* Verify verbatim Wine 11.0 reverse conversions (8888->24, 8888->565 RGB/BGR + exact round-trips!) */
+      {
+        const expTo24 = new Uint8Array(W * H * 3);
+        const expTo565 = new Uint8Array(W * H * 2), expToBgr565 = new Uint8Array(W * H * 2);
+        const dvS = new DataView(srcInit.buffer, srcInit.byteOffset, srcInit.byteLength);
+        const dv24 = new DataView(expTo24.buffer), dv565 = new DataView(expTo565.buffer), dvBgr = new DataView(expToBgr565.buffer);
+        const expRt24 = new Uint8Array(BYTES);
+        const dvRt24 = new DataView(expRt24.buffer);
+        for (let i = 0; i < W * H; i++) {
+          const px = dvS.getUint32(i * 4, true);
+          const b = px & 0xff, g = (px >>> 8) & 0xff, r = (px >>> 16) & 0xff;
+          expTo24[i * 3] = b; expTo24[i * 3 + 1] = g; expTo24[i * 3 + 2] = r;
+          dvRt24.setUint32(i * 4, px & 0x00ffffff, true);
+          dv565.setUint16(i * 2, ((r >>> 3) << 11) | ((g >>> 2) << 5) | (b >>> 3), true);
+          dvBgr.setUint16(i * 2, ((b >>> 3) << 11) | ((g >>> 2) << 5) | (r >>> 3), true);
+        }
+        host.writeBytes(SRC_VA, srcInit); host.writeBytes(DST_VA, dstInit);
+        host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_convert_8888_to_24(DST_VA, SRC_VA, W, H, W * 3, STRIDE), 0);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        const got24 = host.readBytes(DST_VA, W * H * 3);
+        assert.equal(sha256(got24), sha256(expTo24), `${cfg.name} convert_8888_to_24 parity`);
+        /* Round-trip 8888 -> 24 -> 8888 == src & 0x00ffffff */
+        host.writeBytes(SRC_VA, got24); host.writeBytes(DST_VA, dstInit);
+        assert.equal(inst.exports.kwfex_z3e_convert_24_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 3), 0);
+        assert.equal(sha256(host.readBytes(DST_VA, BYTES)), sha256(expRt24), `${cfg.name} 8888->24->8888 round-trip`);
+
+        host.writeBytes(SRC_VA, srcInit); host.writeBytes(DST_VA, dstInit);
+        host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_convert_8888_to_565(DST_VA, SRC_VA, W, H, W * 2, STRIDE, 11, 5, 0), 0);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        assert.equal(sha256(host.readBytes(DST_VA, W * H * 2)), sha256(expTo565), `${cfg.name} convert_8888_to_565 (RGB) parity`);
+        host.writeBytes(DST_VA, dstInit);
+        assert.equal(inst.exports.kwfex_z3e_convert_8888_to_565(DST_VA, SRC_VA, W, H, W * 2, STRIDE, 0, 5, 11), 0);
+        assert.equal(sha256(host.readBytes(DST_VA, W * H * 2)), sha256(expToBgr565), `${cfg.name} convert_8888_to_565 (BGR) parity`);
+        /* Exact 565 -> 8888 -> 565 lossless round-trip across src16! */
+        host.writeBytes(SRC_VA, src16); host.writeBytes(DST_VA, dstInit);
+        assert.equal(inst.exports.kwfex_z3e_convert_565_to_8888_v128(DST_VA, SRC_VA, W, H, STRIDE, W * 2, 11, 5, 0), 0);
+        host.writeBytes(SRC_VA, host.readBytes(DST_VA, BYTES)); host.writeBytes(DST_VA, dstInit);
+        assert.equal(inst.exports.kwfex_z3e_convert_8888_to_565(DST_VA, SRC_VA, W, H, W * 2, STRIDE, 11, 5, 0), 0);
+        assert.equal(sha256(host.readBytes(DST_VA, W * H * 2)), sha256(src16), `${cfg.name} 565->8888->565 lossless round-trip`);
+        host.writeBytes(SRC_VA, srcInit);
+      }
       inst.exports.kwfex_inline_unbind_tlb();
       /* Restore srcInit for subsequent checks! */
       host.writeBytes(SRC_VA, srcInit);
@@ -577,6 +620,8 @@ for (const cfg of [
     assert.equal(iCow.exports.kwfex_z3e_blend_8888_v128(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), -5, `${cfg.name} blend_8888_v128 COW_RO returns -5`);
     assert.equal(iCow.exports.kwfex_z3e_blend_32_v128(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, 16, 8, 0, 8, 8, 8, 173, 1), -5, `${cfg.name} blend_32_v128 COW_RO returns -5`);
     assert.equal(iCow.exports.kwfex_z3e_stretch_32(DST_VA, SRC_VA, W, H, STRIDE, W >> 1, H >> 1, (W >> 1) * 4), -5, `${cfg.name} stretch_32 COW_RO returns -5`);
+    assert.equal(iCow.exports.kwfex_z3e_convert_8888_to_24(DST_VA, SRC_VA, W, H, W * 3, STRIDE), -5, `${cfg.name} convert_8888_to_24 COW_RO returns -5`);
+    assert.equal(iCow.exports.kwfex_z3e_convert_8888_to_565(DST_VA, SRC_VA, W, H, W * 2, STRIDE, 11, 5, 0), -5, `${cfg.name} convert_8888_to_565 COW_RO returns -5`);
 
     const hCode = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hCode.mapScattered(DST_VA, 4096, () => ({ codeMarked: true }));
@@ -588,6 +633,8 @@ for (const cfg of [
     assert.equal(iCode.exports.kwfex_z3e_blend_8888_v128(DST_VA, SRC_VA, 8, 1, 32, 173, 1, 0), -6, `${cfg.name} blend_8888_v128 code_flag returns -6`);
     assert.equal(iCode.exports.kwfex_z3e_blend_32_v128(DST_VA, SRC_VA, 8, 1, 32, 32, 16, 8, 0, 8, 8, 8, 173, 1), -6, `${cfg.name} blend_32_v128 code_flag returns -6`);
     assert.equal(iCode.exports.kwfex_z3e_stretch_32(DST_VA, SRC_VA, 8, 1, 32, 4, 1, 16), -6, `${cfg.name} stretch_32 code_flag returns -6`);
+    assert.equal(iCode.exports.kwfex_z3e_convert_8888_to_24(DST_VA, SRC_VA, 8, 1, 24, 32), -6, `${cfg.name} convert_8888_to_24 code_flag returns -6`);
+    assert.equal(iCode.exports.kwfex_z3e_convert_8888_to_565(DST_VA, SRC_VA, 8, 1, 16, 32, 11, 5, 0), -6, `${cfg.name} convert_8888_to_565 code_flag returns -6`);
 
     const hUnb = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hUnb.mapScattered(DST_VA, 4096); hUnb.tlbValid = 0;
@@ -607,6 +654,8 @@ for (const cfg of [
     assert.equal(iAlias.exports.kwfex_z3e_blend_8888_v128(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 173, 1, 0), 1, `${cfg.name} blend_8888_v128 alias_overlap rejected`);
     assert.equal(iAlias.exports.kwfex_z3e_blend_32_v128(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 32, 16, 8, 0, 8, 8, 8, 173, 1), 1, `${cfg.name} blend_32_v128 alias_overlap rejected`);
     assert.equal(iAlias.exports.kwfex_z3e_stretch_32(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 8, 1, 32), 1, `${cfg.name} stretch_32 alias_overlap rejected`);
+    assert.equal(iAlias.exports.kwfex_z3e_convert_8888_to_24(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 24, 32), 1, `${cfg.name} convert_8888_to_24 alias_overlap rejected`);
+    assert.equal(iAlias.exports.kwfex_z3e_convert_8888_to_565(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 16, 32, 11, 5, 0), 1, `${cfg.name} convert_8888_to_565 alias_overlap rejected`);
 
     /* Non-idempotent 2D Rect Mid-Blit COW & Demand-Page Transparent-Restart Tests! */
     const cowPage = (DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK;
@@ -725,7 +774,7 @@ for (const cfg of [
       assert.equal(inst2.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), -6, `${cfg.name} mid-blit code_flag returns -6`);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} mid-blit code_flag zero_partial_writes`);
     }
-    checks.push(`${cfg.name}:blend8888+blend8888_v128_4br_ca0_255+blend32_888+blend32_bgr+blend32_v128_rgb_bgr_ca0_255_fb+solid32+copy32+conv555_v128+conv565_v128_rgb_bgr+stretch32_5ratios+warm0+cow_ro(-5)+code_flag(-6)+tlb_valid_0(-5)+alias_overlap+c2_abi+midblit_cow_restart+demand_src(-1)_restart+bottom_up_cow+midblit_code_flag(-6)`);
+    checks.push(`${cfg.name}:blend8888+blend8888_v128_4br_ca0_255+blend32_888+blend32_bgr+blend32_v128_rgb_bgr_ca0_255_fb+solid32+copy32+conv555_v128+conv565_v128_rgb_bgr+rev_conv_24_565_rt+stretch32_5ratios+warm0+cow_ro(-5)+code_flag(-6)+tlb_valid_0(-5)+alias_overlap+c2_abi+midblit_cow_restart+demand_src(-1)_restart+bottom_up_cow+midblit_code_flag(-6)`);
   }
 }
 
