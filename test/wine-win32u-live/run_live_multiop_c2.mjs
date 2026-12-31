@@ -147,7 +147,10 @@ try {
   }
   console.log(`Z2_MULTIOP_STARTUP_INIT=PASS arm=${arm} ms=${ir.ms}`);
 
-  // Phase 2: Pure timed/warmup probe run (strictly isolated probePerOp!).
+  // Phase 2: Pure timed/warmup probe run (strictly isolated processInitPerOp vs probePerOp!).
+  if (arm !== "m_stock") {
+    globalThis.__kwfexFastmemHost?.setAutoSplitOnFirstBlend?.(true);
+  }
   const probeCmd = [
     ...envHeader,
     "wine /mnt/z2/gdi_multiop_repeat_probe.exe",
@@ -156,6 +159,9 @@ try {
     "exit $rc",
   ];
   const mr = await runCmd(probeCmd.join("\n"), { user: "user", timeout: timeoutSecs });
+  if (arm !== "m_stock") {
+    globalThis.__kwfexFastmemHost?.setAutoSplitOnFirstBlend?.(false);
+  }
   writeFileSync(join(outDir, `${arm}-stdout.txt`), mr.out);
   writeFileSync(join(outDir, `${arm}-stderr.txt`), mr.err);
   if (mr.code !== 0 || !mr.out.includes("Z2_MULTIOP_PROBE_PASS cases=14")) {

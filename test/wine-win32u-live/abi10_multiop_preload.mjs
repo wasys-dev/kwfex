@@ -50,6 +50,8 @@ const trace = {
   totalDispatchMs: 0,
   pendingFaultKeys: new Set(),
   copyRect32Sizes: {},
+  autoSplitOnFirstBlend: false,
+  processInitSnapshot: null,
 };
 
 function readGuestBytes(kernel, memory, cpu, va, len) {
@@ -164,6 +166,32 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
   }
   const rdv = new DataView(rectsRes.bytes.buffer, rectsRes.bytes.byteOffset, rectsRes.bytes.byteLength);
+  if (trace.autoSplitOnFirstBlend && req.op === 1) {
+    // GDI-ATTRIBUTION-0101-0030: synchronously isolate per-process Wine user32/win32u
+    // 32x32 cursor/icon DIB init calls (before the first probe AlphaBlend op=1)
+    // into processInitPerOp, attributing this call's own metadata bytes to probePerOp.
+    const curMetaBytes = 160 + req.numRects * 16;
+    const initStats = disp.getStats();
+    trace.processInitSnapshot = {
+      ...initStats,
+      copyAccounting: {
+        policy: "PROTON-COUNTERS-1231-2037",
+        pixelStagingBytes: trace.pixelStagingBytes,
+        metadataCopyBytes: Math.max(0, trace.metadataCopyBytes - curMetaBytes),
+        totalHostCopiedBytes: trace.pixelStagingBytes + Math.max(0, trace.metadataCopyBytes - curMetaBytes),
+        source: "measured_copy_from_v1",
+      },
+      copyRect32Sizes: { ...trace.copyRect32Sizes },
+    };
+    disp.resetStats();
+    trace.pixelStagingBytes = 0;
+    trace.metadataCopyBytes = curMetaBytes;
+    trace.pageFaultUnwinds = 0;
+    trace.sameRipRestarts = 0;
+    trace.totalDispatchMs = 0;
+    trace.copyRect32Sizes = {};
+    trace.autoSplitOnFirstBlend = false;
+  }
   const faultKey = `${u64(a1).toString(16)}:${req.op}:${req.dst.bitsVa.toString(16)}`;
   const isRestart = trace.pendingFaultKeys.has(faultKey);
 
@@ -278,11 +306,13 @@ function buildReport(label) {
     x86FallbackCalls: trace.x86FallbackCalls,
     totalDispatchMs: Number(trace.totalDispatchMs.toFixed(4)),
     copyRect32Sizes: { ...trace.copyRect32Sizes },
+    processInitStats: trace.processInitSnapshot,
   };
 }
 
 globalThis.__kwfexFastmemHost = {
   dispatch,
+  setAutoSplitOnFirstBlend: (v) => { trace.autoSplitOnFirstBlend = Boolean(v); },
   snapshotAndReset: (label, path) => {
     if (!path) return;
     mkdirSync(dirname(path), { recursive: true });
@@ -295,6 +325,8 @@ globalThis.__kwfexFastmemHost = {
     trace.totalDispatchMs = 0;
     trace.pendingFaultKeys.clear();
     trace.copyRect32Sizes = {};
+    trace.autoSplitOnFirstBlend = false;
+    trace.processInitSnapshot = null;
   },
 };
 
