@@ -86,7 +86,7 @@ jobs:
           git show "$ref:thunk/fastmem-fex/rewrite/build_raw_guestva_module.mjs" > "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs"
           clang-22 --target=wasm64-unknown-unknown -c "$out/lowered-markers.ll" \
             -o "$RUNNER_TEMP/guestva-lowered.o"
-          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_guestva_frontend_case \
             --export=kwfex_guestva_select \
             --export=kwfex_guestva_phi \
