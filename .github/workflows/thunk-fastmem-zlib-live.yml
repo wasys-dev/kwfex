@@ -79,6 +79,7 @@ jobs:
           test "$(git -C fastmem-mm-reference rev-parse HEAD)" = "$MM_SHA"
           test "$(git -C tooling rev-parse HEAD)" = "$TOOLING_SHA"
           test "$(git -C vendor/fex rev-parse HEAD)" = '77f89219b6ee5ad2b8416ed096a0b2165eea3f5a'
+          head -n 3 vendor/fex/LICENSE | grep -q 'MIT License'
           test "$(gh api repos/wasys-dev/kwfex/actions/runs/$H3_RUN --jq .conclusion)" = success
           test "$(gh api repos/wasys-dev/kwfex/actions/runs/$H3_RUN --jq .head_sha)" = "$H3_SHA"
           test "$(gh api repos/wasys-dev/kwfex/pulls/102 --jq .head.sha)" = "$H3_SHA"
@@ -116,6 +117,7 @@ jobs:
           SUMS
           )
           (cd inputs/h3 && sha256sum -c SHA256SUMS)
+          head -n 3 inputs/h3/FEX-LICENSE.MIT | grep -q 'MIT License'
           jq -e '.fex_commit == "77f89219b6ee5ad2b8416ed096a0b2165eea3f5a" and .envelope_op_id == 3 and .target_call == "int uncompress(uint8_t* dest, uint64_t* destLen, const uint8_t* source, uint64_t sourceLen)"' inputs/h3/provenance.json
           test -s inputs/h3/generated/thunkgen_guest_libz_kwfex.inl
           test -s inputs/h3/generated/thunkgen_host_libz_kwfex.inl

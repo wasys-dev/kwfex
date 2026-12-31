@@ -9,6 +9,13 @@
 
 #include "kwfex_zlib_contract.h"
 
+extern "C" int kwfex_host_dispatch_uncompress(
+    const uint8_t thunk_sha256[32],
+    const kwfex_ft_zlib_uncompress_args_v1 *args,
+    const kwfex_gva_ops_t *mm,
+    kwfex_ft_zlib_result_v1 *out_result,
+    int *out_zlib_rc);
+
 namespace {
 constexpr uint32_t kRequestMagic = UINT32_C(0x31575a4b); /* KZW1 */
 constexpr uint32_t kReplyMagic = UINT32_C(0x31525a4b);   /* KZR1 */

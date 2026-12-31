@@ -48,6 +48,12 @@ function stagePointer(kernel) {
   return asIndex(kernel.kwfex_gva_external_stage_v1(), 'external stage');
 }
 
+function stageArgument(kernel, stage) {
+  return typeof kernel.kwfex_gva_external_stage_v1() === 'bigint'
+    ? BigInt(stage)
+    : stage;
+}
+
 function readGuest(kernel, memory, cpu, va, len) {
   const out = Buffer.alloc(len);
   const stage = stagePointer(kernel);
@@ -55,7 +61,7 @@ function readGuest(kernel, memory, cpu, va, len) {
   while (offset < len) {
     const step = Math.min(CHUNK, len - offset);
     const status = Number(kernel.kwfex_gva_copy_from_v1(
-      cpu, va + BigInt(offset), step, BigInt(stage))) >>> 0;
+      cpu, va + BigInt(offset), step, stageArgument(kernel, stage))) >>> 0;
     if (status !== STATUS_OK)
       return { status: status || lastStatus(kernel), bytes: null };
     out.set(new Uint8Array(memory.buffer, stage, step), offset);
@@ -88,7 +94,7 @@ function writeGuest(kernel, memory, cpu, va, bytes) {
     const step = Math.min(CHUNK, bytes.length - offset);
     new Uint8Array(memory.buffer, stage, step).set(bytes.subarray(offset, offset + step));
     const status = Number(kernel.kwfex_gva_copy_to_v1(
-      cpu, va + BigInt(offset), step, BigInt(stage))) >>> 0;
+      cpu, va + BigInt(offset), step, stageArgument(kernel, stage))) >>> 0;
     if (status !== STATUS_OK)
       return status || lastStatus(kernel);
     offset += step;
@@ -149,8 +155,19 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const sourceVa = asU64(a2);
   const sourceLenBig = asU64(a3);
   const thunkIdVa = asU64(a4);
-  if (asU64(a5) !== 32n || destLenVa === 0n ||
-      destLenVa > U64_MAX - 8n || sourceLenBig > BigInt(MAX_SOURCE) ||
+  const resultAddress = asU64(resultVa);
+  if (asU64(a5) !== 32n) {
+    stats.fallbacks++;
+    stats.calls_still_delegated_to_x86++;
+    return pack(STATUS_FALLBACK, 0);
+  }
+  if (destLenVa === 0n || destLenVa > U64_MAX - 8n ||
+      thunkIdVa > U64_MAX - 64n || resultAddress > U64_MAX - 64n ||
+      (sourceLenBig !== 0n && sourceVa > U64_MAX - sourceLenBig)) {
+    stats.faults++;
+    return pack(STATUS_GUEST_FAULT, 0);
+  }
+  if (sourceLenBig > BigInt(MAX_SOURCE) ||
       sourceLenBig > BigInt(Number.MAX_SAFE_INTEGER)) {
     stats.fallbacks++;
     stats.calls_still_delegated_to_x86++;
@@ -165,11 +182,16 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   }
   stats.read_bytes += 8;
   const destCapBig = asU64(destLenRead);
-  const resultAddress = asU64(resultVa);
-  if (destCapBig > BigInt(MAX_DEST) ||
-      (destCapBig !== 0n && destVa > U64_MAX - destCapBig) ||
-      (sourceLenBig !== 0n && sourceVa > U64_MAX - sourceLenBig) ||
-      resultAddress > U64_MAX - 64n ||
+  if (destCapBig > BigInt(MAX_DEST)) {
+    stats.fallbacks++;
+    stats.calls_still_delegated_to_x86++;
+    return pack(STATUS_FALLBACK, 0);
+  }
+  if (destCapBig !== 0n && destVa > U64_MAX - destCapBig) {
+    stats.faults++;
+    return pack(STATUS_GUEST_FAULT, 0);
+  }
+  if (
       overlaps(destVa, destCapBig, destLenVa, 8n) ||
       overlaps(destVa, destCapBig, resultAddress, 64n) ||
       overlaps(destLenVa, 8n, resultAddress, 64n) ||
