@@ -611,6 +611,11 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/gzip-targz-lto-subword-simd-report.json | tee out/gzip-targz-lto-subword-simd-summary.txt
           cat out/gzip-targz-lto-subword-simd-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_all_mem_simd_opcodes_exhaustive.mjs
+          node thunk/fastmem-fex/inline/test_all_mem_simd_opcodes_exhaustive.mjs \
+            --report out/all-mem-simd-opcodes-report.json | tee out/all-mem-simd-opcodes-summary.txt
+          cat out/all-mem-simd-opcodes-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
