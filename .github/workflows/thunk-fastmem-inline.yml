@@ -408,6 +408,9 @@ jobs:
             --export=portable_dwt53_2d_v128_guestva \
             --export=portable_pbkdf2_aes256_gcm_guestva \
             --export=portable_hash_batch3_guestva \
+            --export=portable_vp9_subpel8_v128_guestva \
+            --export=portable_scrypt_guestva \
+            --export=portable_coldec_delta_zigzag_v128_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -993,6 +996,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/dwt53-aes256gcm-hashbatch-lto-report.json | tee out/dwt53-aes256gcm-hashbatch-lto-summary.txt
           cat out/dwt53-aes256gcm-hashbatch-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_vp9subpel_scrypt_coldec_lto.mjs
+          node thunk/fastmem-fex/inline/test_vp9subpel_scrypt_coldec_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/vp9subpel-scrypt-coldec-lto-report.json | tee out/vp9subpel-scrypt-coldec-lto-summary.txt
+          cat out/vp9subpel-scrypt-coldec-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
