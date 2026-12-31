@@ -45,11 +45,13 @@ _Static_assert(offsetof(dib_info, stride) == 28u, "Wine signed stride ABI");
 // Resolve to the existing LLVM-pass import symbols from the Wine object.
 // Reusing those symbols keeps the emitted module at the existing 12 imports.
 extern int32_t __kwfex_auto_page_slice_read_span(uint64_t va,
-                                                 int32_t max_bytes,
-                                                 uint32_t private_out_offset);
+    int32_t max_bytes, uint32_t private_out_offset)
+    __attribute__((import_module("kwfex_guestva_raw"),
+                   import_name("page_slice_read_span")));
 extern int32_t __kwfex_auto_page_slice_write_span(uint64_t va,
-                                                  int32_t max_bytes,
-                                                  uint32_t private_out_offset);
+    int32_t max_bytes, uint32_t private_out_offset)
+    __attribute__((import_module("kwfex_guestva_raw"),
+                   import_name("page_slice_write_span")));
 
 extern void kwfex_wine_blend_8888(const dib_info *, const RECT *,
                                   const dib_info *, const POINT *);
