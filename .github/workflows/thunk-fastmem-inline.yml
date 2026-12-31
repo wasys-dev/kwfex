@@ -275,6 +275,9 @@ jobs:
             --export=portable_ticket_try_run_guestva \
             --export=portable_pixman_src_over_2d_guestva \
             --export=portable_atomic_queue_run_guestva \
+            --export=portable_dxt1_decode_rgba8888_guestva \
+            --export=portable_pcm_mix_f32_to_s16_guestva \
+            --export=portable_idct8x8_block_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -415,6 +418,11 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/z3-real-libs-summary.json | tee out/z3-real-libs-summary.txt
           cat out/z3-real-libs-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_crosspage_write_atomicity.mjs
+          node thunk/fastmem-fex/inline/test_crosspage_write_atomicity.mjs \
+            --report out/crosspage-write-atomicity-report.json | tee out/crosspage-write-atomicity-summary.txt
+          cat out/crosspage-write-atomicity-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat

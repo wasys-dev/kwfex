@@ -1471,6 +1471,77 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     if (lenLocal === dstLocal) throw new Error("emitChunkMin: lenLocal must differ from dstLocal");
     return [...availExpr, 0x21, ...encU32(dstLocal), ...emitMinI64(lenLocal, dstLocal), 0x21, ...encU32(dstLocal)];
   };
+  const emitBulkWritePreflight = (dstLocal, lenI64Expr, lVpn, lEnd, lEnt, lTag, lSt) => {
+    if (!isD) return [];
+    const refreshTlb = [
+      0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, ...encU32(lSt),
+      0x24, ...encU32(tlbValidGlobalIdx),
+      0x20, ...encU32(lSt),
+      0x04, 0x40,
+        0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x24, ...encU32(tlbRGlobalIdx),
+        0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x24, ...encU32(tlbWGlobalIdx),
+      0x05,
+        0x42, 0x00, 0x24, ...encU32(tlbRGlobalIdx),
+        0x42, 0x00, 0x24, ...encU32(tlbWGlobalIdx),
+      0x0b,
+    ];
+    return [
+      0x20, ...encU32(dstLocal), 0x42, ...encS64(pageShiftBig), 0x88, 0x21, ...encU32(lVpn),
+      0x20, ...encU32(dstLocal), ...lenI64Expr, 0x7c, 0x42, 0x01, 0x7d,
+      0x42, ...encS64(pageShiftBig), 0x88, 0x21, ...encU32(lEnd),
+      /* Cross-page check only (single-page already faults before byte 0). */
+      0x20, ...encU32(lVpn), 0x20, ...encU32(lEnd), 0x54,
+      0x04, 0x40,
+        0x03, 0x40,
+          0x20, ...encU32(lVpn), 0x20, ...encU32(lEnd), 0x58,
+          0x04, 0x40,
+            0x42, 0x00, 0x21, ...encU32(lTag),
+            0x23, ...encU32(tlbValidGlobalIdx),
+            0x23, ...encU32(tlbWGlobalIdx), 0x42, 0x00, 0x52,
+            0x71,
+            0x04, 0x40,
+              0x23, ...encU32(tlbWGlobalIdx), 0x20, ...encU32(lVpn), 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, ...encU32(lEnt),
+              ...(isMem64 ? [] : [...emitWasm32BoundsCheck(lEnt, 16), 0x04, 0x40]),
+              ...emitBackingAddrPrep(lEnt), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, ...encU32(lTag),
+              ...(isMem64 ? [] : [0x0b]),
+            0x0b,
+            0x20, ...encU32(lTag), 0x20, ...encU32(lVpn), 0x52,
+            0x04, 0x40,
+              ...(useWriteProbe ? [
+                ...clearTlbBoundSeq(),
+                0x20, ...encU32(lVpn), 0x42, ...encS64(pageShiftBig), 0x86,
+                0x10, ...encU32(resIdx.check_write), 0x22, ...encU32(lSt),
+                0x04, 0x40,
+                  0x20, ...encU32(lSt), 0x24, ...encU32(faultGlobalIdx),
+                  0x0f,
+                0x0b,
+                ...refreshTlb,
+              ] : [
+                /* Unmasked code_flag check: leave SMC-marked hits to slow path; probe all other misses with load_u8 (0 dummy writes). */
+                0x20, ...encU32(lTag), 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+                0x20, ...encU32(lTag), 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, ...encU32(lVpn), 0x51,
+                0x71,
+                0x45,
+                0x04, 0x40,
+                  ...clearTlbBoundSeq(),
+                  0x20, ...encU32(lVpn), 0x42, ...encS64(pageShiftBig), 0x86,
+                  0x10, ...encU32(resIdx.load_u8), 0x1a,
+                  0x10, ...encU32(resIdx.last_status), 0x22, ...encU32(lSt),
+                  0x04, 0x40,
+                    0x20, ...encU32(lSt), 0x24, ...encU32(faultGlobalIdx),
+                    0x0f,
+                  0x0b,
+                  ...refreshTlb,
+                0x0b,
+              ]),
+            0x0b,
+            0x20, ...encU32(lVpn), 0x42, 0x01, 0x7c, 0x21, ...encU32(lVpn),
+            0x0c, 0x01,
+          0x0b,
+        0x0b,
+      0x0b,
+    ];
+  };
 
   if (info.stats.mem1BulkFill > 0) {
     const tIdx = findOrAddType(types, [VAL_I64, VAL_I32, VAL_I64], []);
@@ -1481,6 +1552,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
       0x20, 0x02, 0x50, 0x04, 0x40, 0x0f, 0x0b,
       ...emitBulkWrapCheck(0, [0x20, 0x02]),
+      ...emitBulkWritePreflight(0, [0x20, 0x02], 10, 11, 12, 13, 14),
     ];
     if (isD) {
       expr.push(
@@ -1532,7 +1604,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       0x0b,
     );
     extraBodies.push({
-      locals: isD ? [{ count: 7, type: VAL_I64 }] : [{ count: 1, type: VAL_I64 }],
+      locals: isD ? [{ count: 11, type: VAL_I64 }, { count: 1, type: VAL_I32 }] : [{ count: 1, type: VAL_I64 }],
       expr,
     });
   }
@@ -1546,6 +1618,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       0x20, 0x02, 0x50, 0x04, 0x40, 0x0f, 0x0b,
       ...emitBulkWrapCheck(0, [0x20, 0x02]),
       ...emitBulkWrapCheck(1, [0x20, 0x02]),
+      ...emitBulkWritePreflight(0, [0x20, 0x02], 18, 19, 20, 21, 22),
       /* overlapBackward = (dst > src) && (dst - src < len) */
       0x20, 0x00, 0x20, 0x01, 0x56,
       0x20, 0x00, 0x20, 0x01, 0x7d, 0x20, 0x02, 0x54,
@@ -1676,7 +1749,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     );
     extraBodies.push({
       locals: isD
-        ? [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }, { count: 13, type: VAL_I64 }]
+        ? [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }, { count: 13, type: VAL_I64 }, { count: 4, type: VAL_I64 }, { count: 1, type: VAL_I32 }]
         : [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }],
       expr,
     });
@@ -1691,6 +1764,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
       0x20, 0x02, 0x45, 0x04, 0x40, 0x0f, 0x0b,
       ...emitBulkWrapCheck(0, [0x20, 0x02, 0xad]),
+      ...(useFastP2G ? emitBulkWritePreflight(0, [0x20, 0x02, 0xad], 11, 12, 13, 14, 15) : []),
     ];
     if (useFastP2G) {
       expr.push(
@@ -1735,7 +1809,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       0x0b,
     );
     extraBodies.push({
-      locals: useFastP2G ? [{ count: 1, type: VAL_I32 }, { count: 7, type: VAL_I64 }] : [{ count: 1, type: VAL_I32 }],
+      locals: useFastP2G ? [{ count: 1, type: VAL_I32 }, { count: 7, type: VAL_I64 }, { count: 4, type: VAL_I64 }, { count: 1, type: VAL_I32 }] : [{ count: 1, type: VAL_I32 }],
       expr,
     });
   }

@@ -4,13 +4,16 @@
  * Z3_REAL_LIBS_SUITE — Real-World Multi-Library Native-C Adoption Proof &
  * Unified Machine-Readable Capability/Performance Matrix (out/z3-real-libs-summary.json):
  *
- * Covers 5 real-world library families compiled from pure portable C11 against ONLY
+ * Covers 8 real-world game/asset/audio/library workloads compiled from pure portable C11 against ONLY
  * kwfex_guestva_group_e.h (exact 12 default imports, --max-span-pages=16, dummy_writes=0):
  *   1. Compression (zlib-style)    : adler32, crc32_ieee, lz_match_copy (64 KiB)
  *   2. Image Codec (libpng-style)  : PNG Sub/Up/Avg/Paeth unfilter + rgba_to_gray (256x256)
  *   3. 2D Compositing (pixman)     : Porter-Duff SRC_OVER + atomic 2D preflight (256x256)
  *   4. Text/Web (utf8/b64/sha/json): UTF-8 validate, Base64 round-trip, JSON scan, SHA-256 (64 KiB)
  *   5. Concurrency (libc/pthread)  : ticket-spinlock + atomic bitmask + bounded lock-free queue
+ *   6. Game Textures (DXT1/BC1)    : S3TC 4x4 block decoder -> RGBA8888 (256x256, 64x64 blocks)
+ *   7. Audio Mixer (mmdevapi/FMOD) : stereo f32 mix + gain -> saturating i16 (SIMD128 + dual cursor)
+ *   8. Video/JPEG (8x8 2D IDCT)    : fixed-point Q10 separable 8x8 IDCT (64 blocks)
  *
  * Across ALL 4 variants (up64, up64_shared, up32, up32_shared):
  *   - Exact SHA-256 / pixel / byte / numeric parity vs scalar & JS reference.
@@ -230,6 +233,82 @@ function queueRef(nOps) {
   return sum >>> 0;
 }
 
+function dxt1Rgb565(c) {
+  const r5 = (c >> 11) & 0x1f, g6 = (c >> 5) & 0x3f, b5 = c & 0x1f;
+  const r = (r5 << 3) | (r5 >> 2), g = (g6 << 2) | (g6 >> 4), b = (b5 << 3) | (b5 >> 2);
+  return (r | (g << 8) | (b << 16) | 0xff000000) >>> 0;
+}
+function dxt1Lerp(c0, c1, w0, w1, div) {
+  const r = Math.floor(((c0 & 0xff) * w0 + (c1 & 0xff) * w1) / div);
+  const g = Math.floor((((c0 >>> 8) & 0xff) * w0 + ((c1 >>> 8) & 0xff) * w1) / div);
+  const b = Math.floor((((c0 >>> 16) & 0xff) * w0 + ((c1 >>> 16) & 0xff) * w1) / div);
+  return (r | (g << 8) | (b << 16) | 0xff000000) >>> 0;
+}
+function dxt1DecodeRef(src, bxCount, byCount) {
+  const stride = bxCount * 16;
+  const out = new Uint8Array(stride * byCount * 4);
+  const dv = new DataView(out.buffer);
+  let si = 0;
+  for (let by = 0; by < byCount; by++) {
+    for (let bx = 0; bx < bxCount; bx++) {
+      const c0 = src[si] | (src[si + 1] << 8);
+      const c1 = src[si + 2] | (src[si + 3] << 8);
+      let bits = (src[si + 4] | (src[si + 5] << 8) | (src[si + 6] << 16) | (src[si + 7] << 24)) >>> 0;
+      si += 8;
+      const p0 = dxt1Rgb565(c0), p1 = dxt1Rgb565(c1);
+      const pal = c0 > c1
+        ? [p0, p1, dxt1Lerp(p0, p1, 2, 1, 3), dxt1Lerp(p0, p1, 1, 2, 3)]
+        : [p0, p1, dxt1Lerp(p0, p1, 1, 1, 2), 0];
+      for (let py = 0; py < 4; py++) {
+        for (let px = 0; px < 4; px++) {
+          dv.setUint32(((by * 4 + py) * stride) + bx * 16 + px * 4, pal[bits & 3], true);
+          bits >>>= 2;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const IDCT_Q10 = [
+   724,   724,   724,   724,   724,   724,   724,   724,
+  1004,   851,   569,   200,  -200,  -569,  -851, -1004,
+   946,   392,  -392,  -946,  -946,  -392,   392,   946,
+   851,  -200, -1004,  -569,   569,  1004,   200,  -851,
+   724,  -724,  -724,   724,   724,  -724,  -724,   724,
+   569, -1004,   200,   851,  -851,  -200,  1004,  -569,
+   392,  -946,   946,  -392,  -392,   946,  -946,   392,
+   200,  -569,   851, -1004,  1004,  -851,   569,  -200,
+];
+function idct8x8Ref(srcBytes, numBlocks) {
+  const sDv = new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
+  const out = new Uint8Array(numBlocks * 128);
+  const dDv = new DataView(out.buffer);
+  const tmp = new Int32Array(64);
+  for (let b = 0; b < numBlocks; b++) {
+    const bo = b * 128;
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
+        let s = 0;
+        for (let u = 0; u < 8; u++) s += sDv.getInt16(bo + (y * 8 + u) * 2, true) * IDCT_Q10[u * 8 + x];
+        tmp[y * 8 + x] = (s + 512) >> 10;
+      }
+    }
+    for (let x = 0; x < 8; x++) {
+      for (let y = 0; y < 8; y++) {
+        let s = 0;
+        for (let v = 0; v < 8; v++) s += tmp[v * 8 + x] * IDCT_Q10[v * 8 + y];
+        let val = ((s + 2048) >> 12) + 128;
+        if (val < 0) val = 0; else if (val > 255) val = 255;
+        dDv.setInt16(bo + (y * 8 + x) * 2, val, true);
+      }
+    }
+  }
+  return out;
+}
+
+const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
+
 /* Deterministic test payloads */
 const data64k = new Uint8Array(65536);
 for (let i = 0; i < data64k.length; i++) data64k[i] = (i * 131 + 17) & 0xff;
@@ -269,6 +348,43 @@ for (let i = 0; i < IMG_BYTES; i += 4) {
 const expPixman = pixmanSrcOverRef(pixDst0, pixSrc0);
 const expQueueSum = queueRef(128);
 
+/* 6. DXT1/BC1 64x64 blocks -> 256x256 RGBA8888 (32 KiB src, 256 KiB dst; tests BOTH c0>c1 and c0<=c1 modes!) */
+const DXT_BX = 64, DXT_BY = 64, DXT_SRC_BYTES = DXT_BX * DXT_BY * 8;
+const dxtSrc = new Uint8Array(DXT_SRC_BYTES);
+for (let i = 0; i < DXT_BX * DXT_BY; i++) {
+  const o = i * 8;
+  const c0 = (i & 1) ? 0xf800 : 0x07e0;
+  const c1 = (i & 1) ? 0x001f : 0xffe0;
+  dxtSrc[o] = c0 & 0xff; dxtSrc[o + 1] = c0 >> 8;
+  dxtSrc[o + 2] = c1 & 0xff; dxtSrc[o + 3] = c1 >> 8;
+  dxtSrc[o + 4] = (i * 29 + 3) & 0xff;
+  dxtSrc[o + 5] = (i * 53 + 7) & 0xff;
+  dxtSrc[o + 6] = (i * 97 + 11) & 0xff;
+  dxtSrc[o + 7] = (i * 131 + 13) & 0xff;
+}
+const expDxtSha = sha256Hex(dxt1DecodeRef(dxtSrc, DXT_BX, DXT_BY));
+
+/* 7. Stereo f32 PCM mixer -> saturating i16 (16384 samples = 8192 stereo frames; 64 KiB + 64 KiB -> 32 KiB) */
+const PCM_SAMPLES = 16384;
+const pcmS0Bytes = new Uint8Array(PCM_SAMPLES * 4);
+const pcmS1Bytes = new Uint8Array(PCM_SAMPLES * 4);
+const pcmS0Dv = new DataView(pcmS0Bytes.buffer);
+const pcmS1Dv = new DataView(pcmS1Bytes.buffer);
+for (let i = 0; i < PCM_SAMPLES; i++) {
+  pcmS0Dv.setFloat32(i * 4, Math.sin(i * 0.03125) * 1.15, true);
+  pcmS1Dv.setFloat32(i * 4, Math.cos(i * 0.047) * 0.85, true);
+}
+
+/* 8. Fixed-point Q10 8x8 2D IDCT (64 blocks = 8192 B src/dst) */
+const IDCT_BLOCKS = 64;
+const idctSrc = new Uint8Array(IDCT_BLOCKS * 128);
+const idctSrcDv = new DataView(idctSrc.buffer);
+for (let i = 0; i < IDCT_BLOCKS * 64; i++) {
+  const v = ((i % 64) === 0) ? ((i * 3) & 0xff) - 64 : (((i * 73) & 0x3f) - 32);
+  idctSrcDv.setInt16(i * 2, v, true);
+}
+const expIdctSha = sha256Hex(idct8x8Ref(idctSrc, IDCT_BLOCKS));
+
 /* Direct-mapped DTLB-safe 1 MiB spacing inside one 64 MiB window */
 const VA_DATA64   = 0x80_0100_0000n;
 const VA_LZ       = 0x80_0110_0000n;
@@ -286,6 +402,13 @@ const VA_LOCK     = 0x80_01c0_0000n;
 const VA_QUEUE    = 0x80_01d0_0000n;
 const VA_COW_RECT = 0x80_01e0_0000n;
 const VA_CODE_RECT = 0x80_01f0_0000n;
+const VA_DXT_SRC  = 0x80_0200_0000n;
+const VA_DXT_DST  = 0x80_0210_0000n;
+const VA_PCM_S0   = 0x80_0220_0000n;
+const VA_PCM_S1   = 0x80_0230_0000n;
+const VA_PCM_DST  = 0x80_0240_0000n;
+const VA_IDCT_SRC = 0x80_0250_0000n;
+const VA_IDCT_DST = 0x80_0260_0000n;
 
 let checks = 0;
 const ok = (c, m) => { assert.ok(c, m); checks++; };
@@ -341,6 +464,17 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     h.mapRange(VA_QUEUE, 4096);
     h.mapRange(VA_COW_RECT, IMG_BYTES, { lastPageFault: "cow", fillByte: 0x11 });
     h.mapRange(VA_CODE_RECT, IMG_BYTES, { lastPageFault: "code", fillByte: 0x22 });
+    h.mapRange(VA_DXT_SRC, DXT_SRC_BYTES);
+    h.writeBytes(VA_DXT_SRC, dxtSrc);
+    h.mapRange(VA_DXT_DST, IMG_BYTES);
+    h.mapRange(VA_PCM_S0, PCM_SAMPLES * 4);
+    h.writeBytes(VA_PCM_S0, pcmS0Bytes);
+    h.mapRange(VA_PCM_S1, PCM_SAMPLES * 4);
+    h.writeBytes(VA_PCM_S1, pcmS1Bytes);
+    h.mapRange(VA_PCM_DST, PCM_SAMPLES * 2);
+    h.mapRange(VA_IDCT_SRC, IDCT_BLOCKS * 128);
+    h.writeBytes(VA_IDCT_SRC, idctSrc);
+    h.mapRange(VA_IDCT_DST, IDCT_BLOCKS * 128);
   }
 
   /* 1. Compression (zlib-style): Adler-32 + CRC-32 + overlapping LZ match copy */
@@ -431,6 +565,45 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     `${label} atomics: queue COW_RO=-5 / code_flag=-6 zero mutation`);
   const qFastUs = measureMedianUs(() => ex.portable_atomic_queue_run_guestva(VA_QUEUE, 8, 128, 64, 68));
 
+  /* 6. Game Textures (DXT1/BC1 -> 256x256 RGBA8888, exact SHA-256 + atomic last-row fault) */
+  ok(ex.portable_dxt1_decode_rgba8888_guestva(VA_DXT_DST, BigInt(DXT_BX * 16), VA_DXT_SRC, DXT_BX, DXT_BY) === 0 &&
+     sha256Hex(h16.readBytes(VA_DXT_DST, IMG_BYTES)) === expDxtSha,
+    `${label} dxt1: 64x64 BC1 blocks -> RGBA8888 SHA-256 exact`);
+  ok(ex.portable_dxt1_decode_rgba8888_guestva(VA_COW_RECT, BigInt(DXT_BX * 16), VA_DXT_SRC, DXT_BX, DXT_BY) === -5 &&
+     ex.portable_dxt1_decode_rgba8888_guestva(VA_CODE_RECT, BigInt(DXT_BX * 16), VA_DXT_SRC, DXT_BX, DXT_BY) === -6 &&
+     h16.readBytes(VA_COW_RECT, 4096).every((b) => b === 0x11) &&
+     h16.readBytes(VA_CODE_RECT, 4096).every((b) => b === 0x22),
+    `${label} dxt1: last-row COW_RO=-5 / code_flag=-6 zero partial mutation`);
+  const dxtBaseUs = measureMedianUs(() => ex1.portable_dxt1_decode_rgba8888_guestva(VA_DXT_DST, BigInt(DXT_BX * 16), VA_DXT_SRC, DXT_BX, DXT_BY));
+  const dxtFastUs = measureMedianUs(() => ex.portable_dxt1_decode_rgba8888_guestva(VA_DXT_DST, BigInt(DXT_BX * 16), VA_DXT_SRC, DXT_BX, DXT_BY));
+
+  /* 7. Audio Mixer (stereo f32 + gain -> saturating i16, SIMD128 == scalar SHA-256 exact + fault) */
+  ok(ex1.portable_pcm_mix_f32_to_s16_guestva(VA_PCM_DST, VA_PCM_S0, VA_PCM_S1, PCM_SAMPLES, 0.75, 0.65, 0) === 0,
+    `${label} pcm_mix: scalar ok`);
+  ok(ex.portable_pcm_mix_f32_to_s16_guestva(VA_PCM_DST, VA_PCM_S0, VA_PCM_S1, PCM_SAMPLES, 0.75, 0.65, 1) === 0,
+    `${label} pcm_mix: v128 span16 ok`);
+  ok(sha256Hex(h16.readBytes(VA_PCM_DST, PCM_SAMPLES * 2)) === sha256Hex(h1.readBytes(VA_PCM_DST, PCM_SAMPLES * 2)),
+    `${label} pcm_mix: 16384 stereo samples v128 == scalar SHA-256 exact`);
+  ok(ex.portable_pcm_mix_f32_to_s16_guestva(VA_COW_RECT + BigInt(IMG_BYTES - 8192), VA_PCM_S0, VA_PCM_S1, 4096, 0.75, 0.65, 1) === -5 &&
+     ex.portable_pcm_mix_f32_to_s16_guestva(VA_CODE_RECT + BigInt(IMG_BYTES - 8192), VA_PCM_S0, VA_PCM_S1, 4096, 0.75, 0.65, 1) === -6 &&
+     h16.readBytes(VA_COW_RECT + BigInt(IMG_BYTES - 8192), 4096).every((b) => b === 0x11) &&
+     h16.readBytes(VA_CODE_RECT + BigInt(IMG_BYTES - 8192), 4096).every((b) => b === 0x22),
+    `${label} pcm_mix: last-page COW_RO=-5 / code_flag=-6 zero partial mutation`);
+  const pcmBaseUs = measureMedianUs(() => ex1.portable_pcm_mix_f32_to_s16_guestva(VA_PCM_DST, VA_PCM_S0, VA_PCM_S1, PCM_SAMPLES, 0.75, 0.65, 0));
+  const pcmFastUs = measureMedianUs(() => ex.portable_pcm_mix_f32_to_s16_guestva(VA_PCM_DST, VA_PCM_S0, VA_PCM_S1, PCM_SAMPLES, 0.75, 0.65, 1));
+
+  /* 8. Video/JPEG (fixed-point Q10 8x8 2D IDCT, 64 blocks, exact SHA-256 + atomic fault) */
+  ok(ex.portable_idct8x8_block_guestva(VA_IDCT_DST, VA_IDCT_SRC, IDCT_BLOCKS) === 0 &&
+     sha256Hex(h16.readBytes(VA_IDCT_DST, IDCT_BLOCKS * 128)) === expIdctSha,
+    `${label} idct8x8: 64 blocks Q10 2D IDCT SHA-256 exact`);
+  ok(ex.portable_idct8x8_block_guestva(VA_COW_RECT + BigInt(IMG_BYTES - 8192), VA_IDCT_SRC, 64) === -5 &&
+     ex.portable_idct8x8_block_guestva(VA_CODE_RECT + BigInt(IMG_BYTES - 8192), VA_IDCT_SRC, 64) === -6 &&
+     h16.readBytes(VA_COW_RECT + BigInt(IMG_BYTES - 8192), 4096).every((b) => b === 0x11) &&
+     h16.readBytes(VA_CODE_RECT + BigInt(IMG_BYTES - 8192), 4096).every((b) => b === 0x22),
+    `${label} idct8x8: last-page COW_RO=-5 / code_flag=-6 zero partial mutation`);
+  const idctBaseUs = measureMedianUs(() => ex1.portable_idct8x8_block_guestva(VA_IDCT_DST, VA_IDCT_SRC, IDCT_BLOCKS));
+  const idctFastUs = measureMedianUs(() => ex.portable_idct8x8_block_guestva(VA_IDCT_DST, VA_IDCT_SRC, IDCT_BLOCKS));
+
   ok(h16.stores === 0 && h1.stores === 0, `${label}: zero host fallback dummy stores`);
   results[label] = {
     shared,
@@ -444,14 +617,18 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
       text_utf8_64k: { span1ScalarUs: utf8BaseUs, span16V128Us: utf8FastUs, speedup: Number((utf8BaseUs / utf8FastUs).toFixed(2)) },
       crypto_sha256_64k: { span16Us: shaFastUs },
       pthread_queue_128ops: { span16Us: qFastUs },
+      dxt1_decode_256x256: { span1Us: dxtBaseUs, span16Us: dxtFastUs, speedup: Number((dxtBaseUs / dxtFastUs).toFixed(2)), sha256: expDxtSha.slice(0, 16) },
+      pcm_mix_f32_to_s16_16k: { span1ScalarUs: pcmBaseUs, span16V128Us: pcmFastUs, speedup: Number((pcmBaseUs / pcmFastUs).toFixed(2)) },
+      idct8x8_64blocks: { span1Us: idctBaseUs, span16Us: idctFastUs, speedup: Number((idctBaseUs / idctFastUs).toFixed(2)), sha256: expIdctSha.slice(0, 16) },
     },
   };
 }
 
 const report = {
-  schema: "kwfex-z3-real-libs-summary/v1",
+  schema: "kwfex-z3-real-libs-summary/v2",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
+  workloadCount: 8,
   maxSpanPages: 16,
   checks,
   variants: results,
@@ -461,11 +638,14 @@ if (reportOut) {
   writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 }
 console.log(
-  `PASS [Z3_REAL_LIBS_SUITE] checks=${checks} imports=12 dummy_writes=0 code_flag_violations=0 ` +
+  `PASS [Z3_REAL_LIBS_SUITE] workloads=8 checks=${checks} imports=12 dummy_writes=0 code_flag_violations=0 ` +
   `zlib_adler=${results.up64.families.zlib_adler32_64k.speedup}x/${results.up32.families.zlib_adler32_64k.speedup}x ` +
   `libpng_gray=${results.up64.families.libpng_gray_256x256.speedup}x/${results.up32.families.libpng_gray_256x256.speedup}x ` +
   `pixman_over=${results.up64.families.pixman_src_over_256x256.speedup}x/${results.up32.families.pixman_src_over_256x256.speedup}x ` +
   `utf8=${results.up64.families.text_utf8_64k.speedup}x/${results.up32.families.text_utf8_64k.speedup}x ` +
+  `dxt1=${results.up64.families.dxt1_decode_256x256.span16Us}us(${results.up64.families.dxt1_decode_256x256.speedup}x) ` +
+  `pcm_mix=${results.up64.families.pcm_mix_f32_to_s16_16k.speedup}x/${results.up32.families.pcm_mix_f32_to_s16_16k.speedup}x ` +
+  `idct8x8=${results.up64.families.idct8x8_64blocks.span16Us}us(${results.up64.families.idct8x8_64blocks.speedup}x) ` +
   `sha256_64k=${results.up64.families.crypto_sha256_64k.span16Us}us ` +
   `queue128=${results.up64.families.pthread_queue_128ops.span16Us}us ` +
   `variants=up64,up64_shared,up32,up32_shared`,

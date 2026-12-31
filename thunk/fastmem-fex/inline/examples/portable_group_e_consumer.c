@@ -3280,3 +3280,255 @@ int32_t portable_atomic_queue_run_guestva(
   *out_full_drops = drops;
   return KWFEX_GVA_ST_OK;
 }
+
+/* ============================================================================
+ * Game-Asset / Audio / Video Library Workloads (Z3_REAL_LIBS_SUITE 5 -> 8):
+ *   6. BC1/S3TC DXT1 4x4 block texture decoder -> RGBA8888
+ *   7. Multi-stream stereo f32 audio mixer -> saturating i16 (SIMD128 + dual cursor)
+ *   8. Fixed-point Q10 separable 8x8 2D IDCT (JPEG/video decode)
+ * ============================================================================ */
+static uint32_t dxt1_rgb565_to_rgba(uint32_t c) {
+  uint32_t r5 = (c >> 11) & 0x1fu;
+  uint32_t g6 = (c >> 5) & 0x3fu;
+  uint32_t b5 = c & 0x1fu;
+  uint32_t r = (r5 << 3) | (r5 >> 2);
+  uint32_t g = (g6 << 2) | (g6 >> 4);
+  uint32_t b = (b5 << 3) | (b5 >> 2);
+  return r | (g << 8) | (b << 16) | 0xff000000u;
+}
+
+static uint32_t dxt1_lerp_rgba(uint32_t c0, uint32_t c1, uint32_t w0, uint32_t w1, uint32_t div) {
+  uint32_t r = ((c0 & 0xffu) * w0 + (c1 & 0xffu) * w1) / div;
+  uint32_t g = (((c0 >> 8) & 0xffu) * w0 + ((c1 >> 8) & 0xffu) * w1) / div;
+  uint32_t b = (((c0 >> 16) & 0xffu) * w0 + ((c1 >> 16) & 0xffu) * w1) / div;
+  return r | (g << 8) | (b << 16) | 0xff000000u;
+}
+
+static int32_t gva_read_bytes_checked(uint64_t va, uint8_t *dst, int32_t len) {
+  int32_t rem = len;
+  uint64_t cur = va;
+  int32_t pos = 0;
+  while (rem > 0) {
+    uint64_t off = 0;
+    int32_t n = kwfex_raw_page_slice_read_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    for (int32_t i = 0; i < n; i++) dst[pos + i] = (uint8_t)kwfex_back_load_u8(off + (uint64_t)(uint32_t)i);
+    cur += (uint64_t)(uint32_t)n;
+    pos += n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+static int32_t gva_write_bytes_checked(uint64_t va, const uint8_t *src, int32_t len) {
+  int32_t rem = len;
+  uint64_t cur = va;
+  int32_t pos = 0;
+  while (rem > 0) {
+    uint64_t off = 0;
+    int32_t n = kwfex_raw_page_slice_write_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    for (int32_t i = 0; i < n; i++) kwfex_back_store_u8(off + (uint64_t)(uint32_t)i, src[pos + i]);
+    cur += (uint64_t)(uint32_t)n;
+    pos += n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_dxt1_decode_rgba8888_guestva(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src_va, int32_t blocks_x, int32_t blocks_y) {
+  if (blocks_x < 0 || blocks_y < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (blocks_x == 0 || blocks_y == 0) return KWFEX_GVA_ST_OK;
+  if (blocks_x > 0x07ffffff || blocks_y > 0x07ffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  uint64_t nblk = (uint64_t)(uint32_t)blocks_x * (uint64_t)(uint32_t)blocks_y;
+  int32_t pf = kwfex_gva_preflight_rect_write(dst_va, dst_stride, blocks_x * 16, blocks_y * 4);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src_va, nblk * 8u);
+  if (pf != 0) return pf;
+
+  uint64_t s_cur = src_va;
+  for (int32_t by = 0; by < blocks_y; by++) {
+    uint64_t row_base = dst_va + (uint64_t)((int64_t)(by * 4) * dst_stride);
+    for (int32_t bx = 0; bx < blocks_x; bx++) {
+      uint8_t blk[8];
+      int32_t rc = gva_read_bytes_checked(s_cur, blk, 8);
+      if (rc != 0) return rc;
+      s_cur += 8u;
+      uint32_t c0 = (uint32_t)blk[0] | ((uint32_t)blk[1] << 8);
+      uint32_t c1 = (uint32_t)blk[2] | ((uint32_t)blk[3] << 8);
+      uint32_t bits = (uint32_t)blk[4] | ((uint32_t)blk[5] << 8) |
+                      ((uint32_t)blk[6] << 16) | ((uint32_t)blk[7] << 24);
+      uint32_t pal[4];
+      pal[0] = dxt1_rgb565_to_rgba(c0);
+      pal[1] = dxt1_rgb565_to_rgba(c1);
+      if (c0 > c1) {
+        pal[2] = dxt1_lerp_rgba(pal[0], pal[1], 2u, 1u, 3u);
+        pal[3] = dxt1_lerp_rgba(pal[0], pal[1], 1u, 2u, 3u);
+      } else {
+        pal[2] = dxt1_lerp_rgba(pal[0], pal[1], 1u, 1u, 2u);
+        pal[3] = 0u;
+      }
+      uint64_t dst_bx = row_base + (uint64_t)(uint32_t)(bx * 16);
+      for (int32_t py = 0; py < 4; py++) {
+        uint32_t px[4];
+        for (int32_t p = 0; p < 4; p++) {
+          px[p] = pal[bits & 3u];
+          bits >>= 2;
+        }
+        uint64_t d_row = dst_bx + (uint64_t)((int64_t)py * dst_stride);
+        uint64_t d_off = 0;
+        int32_t n = kwfex_raw_page_slice_write_span(d_row, 16, &d_off);
+        if (n >= 16) {
+          for (int32_t p = 0; p < 4; p++) kwfex_back_store_u32(d_off + (uint64_t)(uint32_t)(p * 4), px[p]);
+        } else {
+          rc = gva_write_bytes_checked(d_row, (const uint8_t *)px, 16);
+          if (rc != 0) return rc;
+        }
+      }
+    }
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+static int32_t pcm_sat_s16(float x) {
+  if (x != x) return 0; /* NaN -> 0 matching i32x4.trunc_sat_f32x4_s */
+  int32_t q;
+  if (x >= 2147483647.0f) q = 2147483647;
+  else if (x <= -2147483648.0f) q = (-2147483647 - 1);
+  else q = (int32_t)x;
+  if (q > 32767) return 32767;
+  if (q < -32768) return -32768;
+  return q;
+}
+
+int32_t portable_pcm_mix_f32_to_s16_guestva(
+    uint64_t dst_i16_va, uint64_t s0_f32_va, uint64_t s1_f32_va,
+    int32_t sample_count, float gain0, float gain1, int32_t use_v128) {
+  if (sample_count < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (sample_count == 0) return KWFEX_GVA_ST_OK;
+  if (sample_count > 0x0fffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t pf = kwfex_raw_preflight_write_span(dst_i16_va, (uint64_t)(uint32_t)sample_count * 2u);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(s0_f32_va, (uint64_t)(uint32_t)sample_count * 4u);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(s1_f32_va, (uint64_t)(uint32_t)sample_count * 4u);
+  if (pf != 0) return pf;
+
+  kwfex_gva_dual_cursor_t dc;
+  kwfex_gva_dual_cursor_init(&dc, dst_i16_va, sample_count * 2, s0_f32_va, sample_count * 4);
+  uint64_t s1_cur = s1_f32_va, s1_off = 0;
+  int32_t s1_rem = 0, s1_total = sample_count * 4;
+  int32_t rem = sample_count;
+  v128_t g0v = wasm_f32x4_splat(gain0);
+  v128_t g1v = wasm_f32x4_splat(gain1);
+  v128_t scale = wasm_f32x4_splat(32767.0f);
+
+  while (rem > 0) {
+    if (use_v128 && rem >= 8) {
+      int32_t ec = kwfex_gva_dual_cursor_ensure(&dc, 16, 32);
+      if (ec != 0) return ec;
+      if (s1_rem < 32) {
+        int32_t ask = s1_total < KWFEX_GVA_DUAL_CURSOR_MAX_SPAN ? s1_total : KWFEX_GVA_DUAL_CURSOR_MAX_SPAN;
+        int32_t ns = kwfex_raw_page_slice_read_span(s1_cur, ask, &s1_off);
+        if (ns <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+        s1_rem = ns;
+      }
+      if (s1_rem >= 32) {
+        v128_t a0 = kwfex_back_load_v128(dc.src_off);
+        v128_t b0 = kwfex_back_load_v128(s1_off);
+        v128_t a1 = kwfex_back_load_v128(dc.src_off + 16u);
+        v128_t b1 = kwfex_back_load_v128(s1_off + 16u);
+        v128_t m0 = wasm_f32x4_mul(wasm_f32x4_add(wasm_f32x4_mul(a0, g0v), wasm_f32x4_mul(b0, g1v)), scale);
+        v128_t m1 = wasm_f32x4_mul(wasm_f32x4_add(wasm_f32x4_mul(a1, g0v), wasm_f32x4_mul(b1, g1v)), scale);
+        v128_t q0 = wasm_i32x4_trunc_sat_f32x4(m0);
+        v128_t q1 = wasm_i32x4_trunc_sat_f32x4(m1);
+        kwfex_back_store_v128(dc.dst_off, wasm_i16x8_narrow_i32x4(q0, q1));
+        kwfex_gva_dual_cursor_advance(&dc, 16, 32);
+        s1_cur += 32u;
+        s1_off += 32u;
+        s1_rem -= 32;
+        s1_total -= 32;
+        rem -= 8;
+        continue;
+      }
+    }
+    /* Scalar / cross-page tail (1 sample: 4 B + 4 B -> 2 B). */
+    union { uint32_t u; float f; } u0, u1;
+    uint8_t b0[4], b1[4];
+    int32_t rc = gva_read_bytes_checked(dc.src_va, b0, 4);
+    if (rc != 0) return rc;
+    rc = gva_read_bytes_checked(s1_cur, b1, 4);
+    if (rc != 0) return rc;
+    u0.u = (uint32_t)b0[0] | ((uint32_t)b0[1] << 8) | ((uint32_t)b0[2] << 16) | ((uint32_t)b0[3] << 24);
+    u1.u = (uint32_t)b1[0] | ((uint32_t)b1[1] << 8) | ((uint32_t)b1[2] << 16) | ((uint32_t)b1[3] << 24);
+    int32_t q = pcm_sat_s16((u0.f * gain0 + u1.f * gain1) * 32767.0f);
+    uint8_t bo[2] = { (uint8_t)(q & 0xff), (uint8_t)((q >> 8) & 0xff) };
+    rc = gva_write_bytes_checked(dc.dst_va, bo, 2);
+    if (rc != 0) return rc;
+    dc.dst_va += 2u; dc.src_va += 4u;
+    dc.dst_total_rem -= 2; dc.src_total_rem -= 4;
+    dc.dst_rem = 0; dc.src_rem = 0; dc.overlap_checked = 0;
+    s1_cur += 4u; s1_rem = 0; s1_total -= 4;
+    rem -= 1;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+static const int32_t kIdctQ10[64] = {
+   724,   724,   724,   724,   724,   724,   724,   724,
+  1004,   851,   569,   200,  -200,  -569,  -851, -1004,
+   946,   392,  -392,  -946,  -946,  -392,   392,   946,
+   851,  -200, -1004,  -569,   569,  1004,   200,  -851,
+   724,  -724,  -724,   724,   724,  -724,  -724,   724,
+   569, -1004,   200,   851,  -851,  -200,  1004,  -569,
+   392,  -946,   946,  -392,  -392,   946,  -946,   392,
+   200,  -569,   851, -1004,  1004,  -851,   569,  -200,
+};
+
+int32_t portable_idct8x8_block_guestva(
+    uint64_t dst_i16_va, uint64_t src_i16_va, int32_t num_blocks) {
+  if (num_blocks < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (num_blocks == 0) return KWFEX_GVA_ST_OK;
+  if (num_blocks > 0x00ffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t total_bytes = num_blocks * 128;
+  int32_t pf = kwfex_raw_preflight_write_span(dst_i16_va, (uint64_t)(uint32_t)total_bytes);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src_i16_va, (uint64_t)(uint32_t)total_bytes);
+  if (pf != 0) return pf;
+
+  kwfex_gva_dual_cursor_t dc;
+  kwfex_gva_dual_cursor_init(&dc, dst_i16_va, total_bytes, src_i16_va, total_bytes);
+  int16_t in_blk[64];
+  int32_t tmp[64];
+  int16_t out_blk[64];
+  for (int32_t b = 0; b < num_blocks; b++) {
+    int32_t rc = gva_read_bytes_checked(dc.src_va, (uint8_t *)in_blk, 128);
+    if (rc != 0) return rc;
+    for (int32_t y = 0; y < 8; y++) {
+      for (int32_t x = 0; x < 8; x++) {
+        int32_t s = 0;
+        for (int32_t u = 0; u < 8; u++) s += (int32_t)in_blk[y * 8 + u] * kIdctQ10[u * 8 + x];
+        tmp[y * 8 + x] = (s + 512) >> 10;
+      }
+    }
+    for (int32_t x = 0; x < 8; x++) {
+      for (int32_t y = 0; y < 8; y++) {
+        int32_t s = 0;
+        for (int32_t v = 0; v < 8; v++) s += tmp[v * 8 + x] * kIdctQ10[v * 8 + y];
+        int32_t val = ((s + 2048) >> 12) + 128;
+        if (val < 0) val = 0;
+        else if (val > 255) val = 255;
+        out_blk[y * 8 + x] = (int16_t)val;
+      }
+    }
+    rc = gva_write_bytes_checked(dc.dst_va, (const uint8_t *)out_blk, 128);
+    if (rc != 0) return rc;
+    dc.dst_va += 128u;
+    dc.src_va += 128u;
+    dc.dst_total_rem -= 128;
+    dc.src_total_rem -= 128;
+  }
+  return KWFEX_GVA_ST_OK;
+}
