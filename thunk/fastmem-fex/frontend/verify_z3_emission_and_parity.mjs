@@ -44,9 +44,12 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
     tlbLayout: up32Layout, emitCounters: true, emitPageSliceHelpers, maxSpanPages,
   });
   const c = variants64.c;
+  const c32 = variants32.c;
   const d64 = variants64.d;
   const d32 = variants32.d;
   ensure(c.report.mode === "C" && c.report.verification.ok, `${prefix}: Mode C post-emit verification failed`);
+  ensure(c32.report.mode === "C" && c32.report.verification.ok,
+         `${prefix}: UP32 Mode C post-emit verification failed`);
   const cImports = WebAssembly.Module.imports(new WebAssembly.Module(c.wasm));
   ensure(!cImports.some((item) => item.module === "kwfex_guestva_raw" ||
                                 item.module === "kwfex_backing_raw"),
@@ -84,6 +87,26 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
                                    item.module === "kwfex_backing_raw"),
            `${prefix}: ${label} raw imports remain after Z3 lowering`);
   }
+  if (prefix === "wine-auto-hoist" || prefix === "wine-auto-hoist-simd") {
+    const requiredExports = [
+      "kwfex_c1_preflight_rect_rw",
+      "kwfex_c1_preflight_rect_write",
+      "kwfex_c1_atomic_blend_8888",
+      "kwfex_c1_atomic_blend_32",
+      "kwfex_c1_atomic_solid_32",
+      "kwfex_c1_atomic_copy_rect_32",
+    ];
+    for (const [label, bytes] of [["UP64", d64.wasm], ["UP32", d32.wasm]]) {
+      const module = new WebAssembly.Module(bytes);
+      const functionImports = WebAssembly.Module.imports(module)
+        .filter((item) => item.kind === "function");
+      ensure(functionImports.length === 12,
+             `${prefix} ${label}: expected exactly 12 C2 function imports, found ${functionImports.length}`);
+      const exports = new Set(WebAssembly.Module.exports(module).map((item) => item.name));
+      for (const name of requiredExports)
+        ensure(exports.has(name), `${prefix} ${label}: missing fused export ${name}`);
+    }
+  }
   if (emitPageSliceHelpers) {
     ensure(d64.report.verification.backingDirectLoads > 0 &&
            d64.report.verification.backingDirectStores > 0,
@@ -93,8 +116,14 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
            "auto-hoist: UP32 page-slice backing load/store lowering missing");
   }
   writeFileSync(`${outDir}/${prefix}-mode-c.wasm`, c.wasm);
+  writeFileSync(`${outDir}/${prefix}-mode-c-up32.wasm`, c32.wasm);
   writeFileSync(`${outDir}/${prefix}-mode-d-up64.wasm`, d64.wasm);
   writeFileSync(`${outDir}/${prefix}-mode-d-up32.wasm`, d32.wasm);
+  if (prefix === "wine-auto-hoist" || prefix === "wine-auto-hoist-simd") {
+    const variant = prefix === "wine-auto-hoist" ? "scalar" : "simd";
+    writeFileSync(`${outDir}/wine_primitives_group_e_${variant}_up64.wasm`, d64.wasm);
+    writeFileSync(`${outDir}/wine_primitives_group_e_${variant}_up32.wasm`, d32.wasm);
+  }
   const report = {
     schema: "kwfex.c1-z3-guestva-e2e.v1",
     input: prefix,
@@ -111,7 +140,8 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
   };
   writeFileSync(`${outDir}/${prefix}-z3-report.json`, `${JSON.stringify(report, null, 2)}\n`);
   console.log(`GUESTVA_Z3_POST_EMIT_VERIFY=PASS input=${prefix} mode_c=1 mode_d_up64=1 mode_d_up32=1`);
-  return { c: c.wasm, d64: d64.wasm, d32: d32.wasm, d64Report: d64.report, d32Report: d32.report };
+  return { c: c.wasm, c32: c32.wasm, d64: d64.wasm, d32: d32.wasm,
+           d64Report: d64.report, d32Report: d32.report };
 }
 
 function generateC2WineModeD(rawPath, variant = "scalar") {
@@ -198,11 +228,9 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
   const metadata = {
     schema: "kwfex.c1-c2-wine-mode-d.v1",
     variant,
-    z3_artifact_id: 18338241790,
-    z3_artifact_name: "thunk-fastmem-inline-9e9a73a66bae1f2bd958bb05be3734e69543865d",
-    z3_artifact_digest: "sha256:bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7",
-    z3_workflow_run_id: 52985821029,
-    z3_commit: "607de7a49347d0538e9823537eadff469fc6e336",
+    z3_artifact_id: 18339111565,
+    z3_workflow_run_id: 52987605337,
+    z3_commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
     max_span_pages: 16,
     profile: "up64",
     backing_memory: {
@@ -809,7 +837,7 @@ function wineCase(host, instance, negativeStride) {
 }
 
 function prepareWineBlend(host, instance, width, height, exportName,
-                          { contiguous = false } = {}) {
+                          { contiguous = false, negativeStride = false } = {}) {
   const srcBase = 0x92_0000_0000n;
   const byteLength = width * height * 4;
   const rangeSpacing = BigInt(Math.ceil(byteLength / 4096) * 4096 + 0x10000);
@@ -832,10 +860,13 @@ function prepareWineBlend(host, instance, width, height, exportName,
   host.writeGuest(colorVa, new Uint8Array([1, 2, 0x33, 0, 4, 5, 0x66, 0]));
 
   const view = privateView(instance);
-  const stride = width * 4;
-  putDib(view, 2048, srcBase, colorVa, stride, 32,
+  const rowStride = width * 4;
+  const stride = negativeStride ? -rowStride : rowStride;
+  const srcBits = negativeStride ? srcBase + BigInt((height - 1) * rowStride) : srcBase;
+  const dstBits = negativeStride ? dstBase + BigInt((height - 1) * rowStride) : dstBase;
+  putDib(view, 2048, srcBits, colorVa, stride, 32,
          [16, 8, 0], [8, 8, 8], width, height);
-  putDib(view, 2176, dstBase, colorVa, stride, 32,
+  putDib(view, 2176, dstBits, colorVa, stride, 32,
          [16, 8, 0], [8, 8, 8], width, height);
   const rect = new DataView(view.buffer, 2304, 16);
   rect.setInt32(0, 0, true); rect.setInt32(4, 0, true);
@@ -848,21 +879,27 @@ function prepareWineBlend(host, instance, width, height, exportName,
     dstBase,
     byteLength,
     run: () => instance.exports[exportName](2176n, 2304n, 2048n, 2336n),
+    runWith: (name) => instance.exports[name](2176n, 2304n, 2048n, 2336n),
     output: () => host.readGuest(dstBase, byteLength),
     reset: () => host.writeGuest(dstBase, dstBytes),
   };
 }
 
-function prepareWineSolid32(host, instance, width, height) {
+function prepareWineSolid32(host, instance, width, height,
+                            { exportName = "kwfex_wine_solid_32", negativeStride = false,
+                              contiguous = false } = {}) {
   const dstBase = 0x93_0000_0000n;
-  const colorVa = dstBase + 0x2_0000n;
   const byteLength = width * height * 4;
-  host.mapRange(dstBase, byteLength);
+  const colorVa = dstBase + BigInt(Math.ceil(byteLength / 4096) * 4096 + 0x10000);
+  (contiguous ? host.mapContiguousRange.bind(host) : host.mapRange.bind(host))(
+    dstBase, byteLength);
   host.mapRange(colorVa, 4096);
   const dstBytes = Uint8Array.from({ length: byteLength }, (_, i) => (i * 17 + 0x61) & 0xff);
   host.writeGuest(dstBase, dstBytes);
   const view = privateView(instance);
-  putDib(view, 2176, dstBase, colorVa, width * 4, 32,
+  const rowStride = width * 4;
+  const dstBits = negativeStride ? dstBase + BigInt((height - 1) * rowStride) : dstBase;
+  putDib(view, 2176, dstBits, colorVa, negativeStride ? -rowStride : rowStride, 32,
          [16, 8, 0], [8, 8, 8], width, height);
   const rect = new DataView(view.buffer, 2304, 16);
   rect.setInt32(0, 0, true); rect.setInt32(4, 0, true);
@@ -870,23 +907,29 @@ function prepareWineSolid32(host, instance, width, height) {
   return {
     dstBase,
     byteLength,
-    run: () => instance.exports.kwfex_wine_solid_32(2176n, 2304n, 0x7f31a5c9),
+    run: () => instance.exports[exportName](2176n, 2304n, 0x7f31a5c9),
+    runWith: (name) => instance.exports[name](2176n, 2304n, 0x7f31a5c9),
     output: () => host.readGuest(dstBase, byteLength),
     reset: () => host.writeGuest(dstBase, dstBytes),
   };
 }
 
-function prepareWineCopy32(host, instance, width, height, { alias = false } = {}) {
+function prepareWineCopy32(host, instance, width, height,
+                           { alias = false, exportName = "kwfex_wine_copy_rect_32",
+                             negativeStride = false, contiguous = false } = {}) {
   const srcBase = 0x94_0000_0000n;
-  const dstBase = srcBase + 0x1_0000n;
-  const colorVa = srcBase + 0x2_0000n;
   const byteLength = width * height * 4;
+  const rangeSpacing = BigInt(Math.ceil(byteLength / 4096) * 4096 + 0x10000);
+  const dstBase = srcBase + rangeSpacing;
+  const colorVa = dstBase + rangeSpacing;
+  const mapPixelRange = contiguous
+    ? host.mapContiguousRange.bind(host) : host.mapRange.bind(host);
   if (alias) {
     host.mapPage(srcBase);
     host.mapAliasPage(dstBase, srcBase);
   } else {
-    host.mapRange(srcBase, byteLength);
-    host.mapRange(dstBase, byteLength);
+    mapPixelRange(srcBase, byteLength);
+    mapPixelRange(dstBase, byteLength);
   }
   host.mapRange(colorVa, 4096);
   const srcBytes = Uint8Array.from({ length: byteLength }, (_, i) => (i * 23 + 0x37) & 0xff);
@@ -894,9 +937,12 @@ function prepareWineCopy32(host, instance, width, height, { alias = false } = {}
   host.writeGuest(srcBase, srcBytes);
   host.writeGuest(dstBase, dstBytes);
   const view = privateView(instance);
-  putDib(view, 2048, srcBase, colorVa, width * 4, 32,
+  const rowStride = width * 4;
+  const sourceBits = negativeStride ? srcBase + BigInt((height - 1) * rowStride) : srcBase;
+  const destinationBits = negativeStride ? dstBase + BigInt((height - 1) * rowStride) : dstBase;
+  putDib(view, 2048, sourceBits, colorVa, negativeStride ? -rowStride : rowStride, 32,
          [16, 8, 0], [8, 8, 8], width, height);
-  putDib(view, 2176, dstBase, colorVa, width * 4, 32,
+  putDib(view, 2176, destinationBits, colorVa, negativeStride ? -rowStride : rowStride, 32,
          [16, 8, 0], [8, 8, 8], width, height);
   const rect = new DataView(view.buffer, 2304, 16);
   rect.setInt32(0, 0, true); rect.setInt32(4, 0, true);
@@ -907,13 +953,279 @@ function prepareWineCopy32(host, instance, width, height, { alias = false } = {}
     srcBase,
     dstBase,
     byteLength,
-    run: () => instance.exports.kwfex_wine_copy_rect_32(2176n, 2304n, 2048n, 2336n),
+    run: () => instance.exports[exportName](2176n, 2304n, 2048n, 2336n),
+    runWith: (name) => instance.exports[name](2176n, 2304n, 2048n, 2336n),
     output: () => host.readGuest(dstBase, byteLength),
     reset: () => {
       host.writeGuest(srcBase, srcBytes);
       host.writeGuest(dstBase, dstBytes);
     },
   };
+}
+
+function verifyC1AtomicWinePreflight(scalar, simd) {
+  const kernels = [
+    {
+      name: "blend_8888",
+      normal: "kwfex_wine_blend_8888",
+      atomic: "kwfex_c1_atomic_blend_8888",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "blend_32",
+      normal: "kwfex_wine_blend_32",
+      atomic: "kwfex_c1_atomic_blend_32",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "solid_32",
+      normal: "kwfex_wine_solid_32",
+      atomic: "kwfex_c1_atomic_solid_32",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineSolid32(host, instance, width, height, { ...options, exportName }),
+      readsSource: false,
+    },
+    {
+      name: "copy_rect_32",
+      normal: "kwfex_wine_copy_rect_32",
+      atomic: "kwfex_c1_atomic_copy_rect_32",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineCopy32(host, instance, width, height, { ...options, exportName }),
+      readsSource: true,
+    },
+  ];
+  const variants = [
+    ["scalar", scalar, up64Layout, scalar.c, scalar.d64],
+    ["scalar", scalar, up32Layout, scalar.c32, scalar.d32],
+    ["simd", simd, up64Layout, simd.c, simd.d64],
+    ["simd", simd, up32Layout, simd.c32, simd.d32],
+  ];
+  const bindWarmTlb = (host, instance) => {
+    const bind = instance.exports.kwfex_inline_bind_tlb;
+    const unbind = instance.exports.kwfex_inline_unbind_tlb;
+    ensure(typeof bind === "function" && typeof unbind === "function",
+           "Wine Group E module lacks the Z3 bind/unbind TLB exports");
+    bind(host.readBase, host.writeBase, host.tlbValid);
+    host.bindCalls = 0;
+    return unbind;
+  };
+  const fixtureOptions = (negativeStride) => ({
+    negativeStride,
+    contiguous: true,
+  });
+  const primeFixture = (host, prepared, readsSource) => {
+    if (readsSource)
+      host.primeRange(prepared.srcBase, prepared.byteLength,
+                      { read: true, write: false });
+    host.primeRange(prepared.dstBase, prepared.byteLength,
+                    { read: true, write: true });
+  };
+  const run = (wasm, layout, isD, kernel, exportName, width, height,
+               negativeStride) => {
+    const host = new GuestMemory(layout);
+    const instance = instantiate(wasm, host, isD);
+    const unbind = isD ? bindWarmTlb(host, instance) : null;
+    const prepared = kernel.prepare(host, instance, width, height, exportName,
+                                    fixtureOptions(negativeStride));
+    if (isD) primeFixture(host, prepared, kernel.readsSource);
+    const callsBefore = host.loadCalls + host.storeCalls;
+    const status = prepared.run();
+    const callbackDelta = host.loadCalls + host.storeCalls - callsBefore;
+    const bytes = prepared.output();
+    if (unbind) unbind();
+    return { status, bytes, digest: sha256(bytes), callbackDelta };
+  };
+
+  const rows = [];
+  const cReferenceCache = new Map();
+  for (const [variant, _bundle, layout, cWasm, dWasm] of variants) {
+    const widthLabel = layout.backingMemType === "memory64" ? "UP64" : "UP32";
+    for (const kernel of kernels) {
+      for (const [width, height, negativeStride] of [
+        [64, 64, false], [256, 256, false], [64, 64, true], [256, 256, true],
+      ]) {
+        const key = `${variant}:${widthLabel}:${kernel.name}:${width}:${height}:${negativeStride}`;
+        let reference = cReferenceCache.get(key);
+        if (!reference) {
+          reference = run(cWasm, layout, false, kernel, kernel.normal,
+                          width, height, negativeStride);
+          cReferenceCache.set(key, reference);
+        }
+        const ordinary = run(dWasm, layout, true, kernel, kernel.normal,
+                             width, height, negativeStride);
+        const fused = run(dWasm, layout, true, kernel, kernel.atomic,
+                          width, height, negativeStride);
+        same(reference.bytes, ordinary.bytes,
+             `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} Mode C/D kernel parity ${width}x${height} negativeStride=${negativeStride}`);
+        same(reference.bytes, fused.bytes,
+             `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} fused parity ${width}x${height} negativeStride=${negativeStride}`);
+        ensure(fused.status === 0,
+               `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} returned ${fused.status}`);
+        ensure(ordinary.callbackDelta === 0 && fused.callbackDelta === 0,
+               `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} was not warm/zero-C-call: ordinary=${ordinary.callbackDelta} fused=${fused.callbackDelta}`);
+        rows.push({ variant, width: widthLabel, kernel: kernel.name,
+                    rect: `${width}x${height}`, negative_stride: negativeStride,
+                    sha256: fused.digest, warm_0_c_calls: true });
+      }
+    }
+  }
+
+  const spanProbeRows = [];
+  for (const [variant, _bundle, layout, _cWasm, dWasm] of variants) {
+    const host = new GuestMemory(layout);
+    const instance = instantiate(dWasm, host, true);
+    const unbind = bindWarmTlb(host, instance);
+    const prepared = prepareWineBlend(host, instance, 256, 256,
+                                      "kwfex_wine_blend_8888",
+                                      fixtureOptions(false));
+    primeFixture(host, prepared, true);
+    const stats = instance.exports.kwfex_inline_stats;
+    const beforeRw = Number(stats(INLINE_STATS_PAGE_SLICE_HITS));
+    const rwStatus = instance.exports.kwfex_c1_preflight_rect_rw(
+      prepared.dstBase, 1024, prepared.srcBase, 1024, 1024, 256);
+    const rwProbes = Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - beforeRw;
+    const beforeWrite = Number(stats(INLINE_STATS_PAGE_SLICE_HITS));
+    const writeStatus = instance.exports.kwfex_c1_preflight_rect_write(
+      prepared.dstBase, 1024, 1024, 256);
+    const writeProbes = Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - beforeWrite;
+    ensure(rwStatus === 0 && rwProbes <= 8,
+           `C1 256x256 rw span preflight ${variant}: status=${rwStatus} probes=${rwProbes}, expected <=8`);
+    ensure(writeStatus === 0 && writeProbes <= 4,
+           `C1 256x256 write span preflight ${variant}: status=${writeStatus} probes=${writeProbes}, expected <=4`);
+    spanProbeRows.push({ variant,
+      width: layout.backingMemType === "memory64" ? "UP64" : "UP32",
+      rect: "256x256", page_count: 64, rw_span_probes: rwProbes,
+      write_span_probes: writeProbes });
+    unbind();
+  }
+
+  const faultRows = [];
+  const expectedFaults = {
+    "cow-ro": -5,
+    "code-flag": -6,
+    "unmapped-dst": -1,
+    "unmapped-src": -1,
+  };
+  const snapshotGuestRange = (host, base, length) => {
+    const bytes = new Uint8Array(length);
+    const mapped = new Uint8Array(length);
+    for (let offset = 0; offset < length;) {
+      const address = base + BigInt(offset);
+      const pageOffset = Number(address & PAGE_MASK);
+      const chunk = Math.min(length - offset, Number(PAGE) - pageOffset);
+      const entry = host.pages.get(address & ~PAGE_MASK);
+      if (entry) {
+        mapped.fill(1, offset, offset + chunk);
+        const backingStart = Number(entry.host) + pageOffset;
+        bytes.set(host.bytes.subarray(backingStart, backingStart + chunk), offset);
+      }
+      offset += chunk;
+    }
+    return { bytes, mapped };
+  };
+  for (const [variant, _bundle, layout, _cWasm, dWasm] of variants) {
+    const widthLabel = layout.backingMemType === "memory64" ? "UP64" : "UP32";
+    for (const kernel of kernels) {
+      const faults = kernel.readsSource
+        ? ["cow-ro", "code-flag", "unmapped-dst", "unmapped-src"]
+        : ["cow-ro", "code-flag", "unmapped-dst"];
+      for (const fault of faults) {
+        const host = new GuestMemory(layout);
+        const instance = instantiate(dWasm, host, true);
+        const unbind = bindWarmTlb(host, instance);
+        const prepared = kernel.prepare(host, instance, 256, 256, kernel.atomic,
+                                        fixtureOptions(false));
+        const dstLastPage = (prepared.dstBase + BigInt(prepared.byteLength - 4096)) & ~PAGE_MASK;
+        const srcLastPage = kernel.readsSource
+          ? (prepared.srcBase + BigInt(prepared.byteLength - 4096)) & ~PAGE_MASK
+          : 0n;
+        const removedDstEntry = fault === "unmapped-dst"
+          ? host.pages.get(dstLastPage) : null;
+        const removedDstBacking = removedDstEntry
+          ? host.bytes.slice(Number(removedDstEntry.host),
+                             Number(removedDstEntry.host) + 4096)
+          : null;
+        if (fault === "cow-ro") host.setWritable(dstLastPage, false);
+        if (fault === "code-flag") host.markCodePage(dstLastPage);
+        if (fault === "unmapped-dst") host.pages.delete(dstLastPage);
+        if (fault === "unmapped-src") host.pages.delete(srcLastPage);
+        if (kernel.readsSource && fault === "unmapped-src") {
+          host.primeRange(prepared.srcBase, prepared.byteLength - 4096,
+                          { read: true, write: false });
+        } else if (kernel.readsSource) {
+          host.primeRange(prepared.srcBase, prepared.byteLength,
+                          { read: true, write: false });
+        }
+        if (fault === "unmapped-dst") {
+          host.primeRange(prepared.dstBase, prepared.byteLength - 4096,
+                          { read: true, write: true });
+        } else {
+          host.primeRange(prepared.dstBase, prepared.byteLength,
+                          { read: true, write: true });
+        }
+        const before = snapshotGuestRange(host, prepared.dstBase,
+                                          prepared.byteLength);
+        const callsBefore = host.loadCalls + host.storeCalls;
+        const status = prepared.run();
+        const callbackDelta = host.loadCalls + host.storeCalls - callsBefore;
+        const after = snapshotGuestRange(host, prepared.dstBase,
+                                         prepared.byteLength);
+        same(after.bytes, before.bytes,
+             `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} ${fault} changed destination bytes`);
+        same(after.mapped, before.mapped,
+             `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} ${fault} changed destination mapping`);
+        if (removedDstBacking) {
+          same(host.bytes.slice(Number(removedDstEntry.host),
+                                Number(removedDstEntry.host) + 4096),
+               removedDstBacking,
+               `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} unmapped-dst changed detached backing page`);
+        }
+        ensure(status === expectedFaults[fault],
+               `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} ${fault}: status=${status}, expected=${expectedFaults[fault]}`);
+        ensure(callbackDelta === 0,
+               `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} ${fault} called slow host helpers=${callbackDelta}`);
+        faultRows.push({ variant, width: widthLabel, kernel: kernel.name,
+                         fault, status, bytes_mutated: 0, callbacks: callbackDelta,
+                         source_last_page: fault === "unmapped-src" ? srcLastPage.toString() : null });
+        unbind();
+      }
+    }
+  }
+
+  // Public preflight exports reject malformed dimensions before any GuestVA
+  // access, while the packed successful path is exercised by each fused call.
+  for (const [variant, _bundle, layout, _cWasm, dWasm] of variants) {
+    const host = new GuestMemory(layout);
+    const instance = instantiate(dWasm, host, true);
+    const unbind = bindWarmTlb(host, instance);
+    const bad = instance.exports.kwfex_c1_preflight_rect_write(0n, 0, -4, 1);
+    ensure(bad === -1, `C1 preflight ${variant} bad dimensions returned ${bad}`);
+    unbind();
+  }
+
+  const report = {
+    schema: "kwfex.c1.atomic-wine-preflight.v1",
+    evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+    liveLinuxIntegration: false,
+    variants: ["scalar", "simd"],
+    widths: ["UP32", "UP64"],
+    imports: 12,
+    kernels: 4,
+    success_cases: rows,
+    fault_cases: faultRows,
+    fault_codes: expectedFaults,
+    contiguous_256x256_span_probe_cases: spanProbeRows,
+    bytes_mutated_on_fault: 0,
+  };
+  writeFileSync(`${outDir}/c1-atomic-wine-preflight-report.json`,
+                `${JSON.stringify(report, null, 2)}\n`);
+  console.log("KWFEX_C1_ATOMIC_WINE_PREFLIGHT=PASS kernels=4 variants=scalar,simd widths=UP32,UP64 faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 imports=12 extract_lane=0 replace_lane=0 liveLinuxIntegration=false");
+  console.log("KWFEX_C1_ATOMIC_WINE_PREFLIGHT_SPANS=PASS rect=256x256 pages=64 rw_probes_le_8=1 write_probes_le_4=1 max_span_pages=16");
+  return report;
 }
 
 function wineBlendDigest(wasm, layout, width, height, exportName) {
@@ -2258,15 +2570,14 @@ console.log("WINE_AUTO_E_GROUP_E=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label
 const simdBulkParity = parityFor("simd-bulk", simdBulk);
 const autoHoistParity = autoHoistParityFor(autoHoistD0, autoHoistE);
 const c1GuestVaAtomics = verifyC1GuestVaAtomics(atomicRawPath);
+const c1AtomicWinePreflight = verifyC1AtomicWinePreflight(wineAuto, wineAutoSimd);
 const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
     pr: 115,
-    commit: "607de7a49347d0538e9823537eadff469fc6e336",
-    artifact_id: 18338241790,
-    artifact_name: "thunk-fastmem-inline-9e9a73a66bae1f2bd958bb05be3734e69543865d",
-    artifact_digest: "sha256:bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7",
-    workflow_run_id: 52985821029,
+    commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
+    artifact_id: 18339111565,
+    workflow_run_id: 52987605337,
     max_span_pages: 16,
     up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
     up64_layout_sha256: sha256(readFileSync(up64LayoutPath)),
@@ -2350,6 +2661,7 @@ const report = {
     bench_label: "v8_mock_tlb_microbench_only",
     liveLinuxIntegration: false,
   },
+  wine_atomic_preflight: c1AtomicWinePreflight,
   portable_over_auto_hoist_simd: {
     source: "guestva_portable_over_case.c",
     source_sha256: sha256(readFileSync(new URL("./guestva_portable_over_case.c", import.meta.url))),

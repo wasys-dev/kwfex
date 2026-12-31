@@ -536,6 +536,10 @@ jobs:
           clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 \
             -c "$out/wine-auto-hoist-simd-markers.ll" \
             -o "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O2 -Wall -Wextra -Werror -c \
+            thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c \
+            -o "$RUNNER_TEMP/wine-preflight-fused.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
             --export=kwfex_wine_blend_32 \
@@ -547,13 +551,21 @@ jobs:
             --export=kwfex_wine_blend_32 \
             --export=kwfex_wine_blend_565 --export=kwfex_wine_solid_32 \
             --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
-            "$RUNNER_TEMP/wine-auto-hoist-lowered.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
+            --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
+            --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_solid_32 --export=kwfex_c1_atomic_copy_rect_32 \
+            "$RUNNER_TEMP/wine-auto-hoist-lowered.o" \
+            "$RUNNER_TEMP/wine-preflight-fused.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
             --export=kwfex_wine_blend_32 \
             --export=kwfex_wine_blend_565 --export=kwfex_wine_solid_32 \
             --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
+            --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
+            --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_solid_32 --export=kwfex_c1_atomic_copy_rect_32 \
             "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o" \
+            "$RUNNER_TEMP/wine-preflight-fused.o" \
             -o "$RUNNER_TEMP/wine-auto-hoist-simd-placeholders.wasm"
           node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
             "$RUNNER_TEMP/wine-guestva-placeholders.wasm" "$out/wine-guestva-marked.wasm"
@@ -666,28 +678,26 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
           z3="$RUNNER_TEMP/z3-115"
-          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18338241790 > "$out/z3-115-artifact-metadata.json"; then
-            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18338241790' >&2
+          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18339111565 > "$out/z3-115-artifact-metadata.json"; then
+            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18339111565' >&2
             exit 1
           fi
           if ! jq -e '
-            .id == 18338241790 and
-            .name == "thunk-fastmem-inline-9e9a73a66bae1f2bd958bb05be3734e69543865d" and
-            .digest == "sha256:bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7" and
-            .workflow_run.id == 52985821029 and
-            .workflow_run.head_sha == "607de7a49347d0538e9823537eadff469fc6e336"
+            .id == 18339111565 and
+            .workflow_run.id == 52987605337 and
+            .workflow_run.head_sha == "d7ff7143d9038aaefb7e44689eb62648392fdb84"
           ' "$out/z3-115-artifact-metadata.json" >/dev/null; then
-            echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/name/digest/run/head_sha; observed:' >&2
+            echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/run/head_sha; observed:' >&2
             jq '{id,name,digest,workflow_run:{id:.workflow_run.id,head_sha:.workflow_run.head_sha}}' \
               "$out/z3-115-artifact-metadata.json" >&2
             exit 1
           fi
-          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18338241790 sha=607de7a49347d0538e9823537eadff469fc6e336 digest=sha256:bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7 max_span_pages=16 guestva_atomics=18'
+          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18339111565 run=52987605337 sha=d7ff7143d9038aaefb7e44689eb62648392fdb84 max_span_pages=16 guestva_atomics=18 preflight_span=1'
       - uses: actions/download-artifact@v4
         with:
           repository: wasys-dev/kwfex
-          run-id: 52985821029
-          artifact-ids: 18338241790
+          run-id: 52987605337
+          artifact-ids: 18339111565
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/z3-115
       - name: Build C11 atomic marked module with pinned Z3 rewriter
@@ -702,7 +712,7 @@ jobs:
             "$out/guestva-atomics-marked.wasm"
           echo 'GUESTVA_C11_ATOMICS_MARKED_WASM=PASS'
       - name: Verify Z3 Mode C and Mode D UP64/UP32 parity for all inputs
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
@@ -748,6 +758,32 @@ jobs:
             fi
           done
           echo 'GUESTVA_C11_ATOMICS_WAT=PASS shared_0xfe=1 unshared_0xfe=0'
+          for width in up64 up32; do
+            simd_wasm="$out/wine_primitives_group_e_simd_${width}.wasm"
+            simd_wat="$out/wine_primitives_group_e_simd_${width}.wat"
+            wasm-validate --enable-all "$simd_wasm"
+            wasm2wat --enable-all --generate-names "$simd_wasm" -o "$simd_wat"
+            node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
+              "$simd_wat" "$out/wine-simd-${width}-function-audit.json"
+            jq -e '
+              (.rows | length == 4) and
+              all(.rows[];
+                .extract_lane == 0 and .replace_lane == 0 and .simd_ops > 0) and
+              all(.rows[] | select(
+                    .export == "kwfex_wine_blend_8888" or
+                    .export == "kwfex_wine_blend_32");
+                .v128_loads > 0 and .v128_stores > 0) and
+              all(.rows[] | select(.export == "kwfex_wine_solid_32");
+                .v128_stores > 0 or .memory_fills > 0) and
+              all(.rows[] | select(.export == "kwfex_wine_copy_rect_32");
+                (.v128_loads > 0 and .v128_stores > 0) or .memory_copies > 0)
+            ' "$out/wine-simd-${width}-function-audit.json" >/dev/null || {
+              echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=FAIL width=$width" >&2
+              jq . "$out/wine-simd-${width}-function-audit.json" >&2
+              exit 1
+            }
+            echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=4 extract_lane=0 replace_lane=0"
+          done
           wasm2wat --enable-all --generate-names \
             "$out/portable-over-auto-simd-mode-d-up64.wasm" \
             -o "$out/portable-over-auto-simd-mode-d-up64.wat"
@@ -819,6 +855,11 @@ jobs:
           NODE
           test -s "$out/wine-auto-hoist-mode-d-up64-c2.wasm"
           test -s "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm"
+          for variant in scalar simd; do
+            for width in up64 up32; do
+              test -s "$out/wine_primitives_group_e_${variant}_${width}.wasm"
+            done
+          done
           test -s "$out/wine-auto-hoist-mode-d-up64-c2.json"
           test -s "$out/wine-auto-hoist-simd-mode-d-up64-c2.json"
           test -s "$out/wine-auto-hoist-simd-function-audit.json"

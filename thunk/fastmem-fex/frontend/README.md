@@ -43,13 +43,23 @@ pixel cursor declarations. The loop expressions and pixel arithmetic stay
 unchanged; the artifact records source and adapted hashes. The fixture executes
 both signed stride orientations and nested `bits_va` / `color_table_va` fields.
 
-CI downloads the immutable Z3 #115 artifact `18338241790` from run
-`52985821029` / commit `607de7a49347d0538e9823537eadff469fc6e336`, emits Mode C
+CI downloads the immutable Z3 #115 artifact `18339111565` from run
+`52987605337` / commit `d7ff7143d9038aaefb7e44689eb62648392fdb84`, emits Mode C
 and Mode D variants for UP64 and UP32 for the ordinary-C, Wine, SIMD/bulk, and
 C11 atomic fixtures, checks emitted Wasm, and compares executions against a
 deterministic mock TLB. The evidence is labelled
 `generated_code_and_mock_tlb_parity_only`; it is not live Linux integration or
 a guest performance claim.
+
+The Wine Group E scalar and SIMD CI modules also link the C1 preflight boundary
+in `wine_atomic_preflight_guestva.c`. It uses the same page-slice span import
+symbols as the LLVM-hoisted Wine loops, checks every destination-write and
+source-read span before calling the unchanged Wine kernel, and exposes fused
+preflight-plus-kernel entries for the four tested 32-bit pixel operations.
+Negative preflight statuses are returned without entering the kernel; the CI
+mock-TLB suite checks late-page COW, code-guard, and unmapped faults leave the
+entire mapped destination unchanged. These remain generated-code tests, not a
+live Linux integration result.
 
 All compilation, LLVM inspection, validation and Wasm disassembly run in
 GitHub Actions. This frontend artifact is structural input for Z3's inline
