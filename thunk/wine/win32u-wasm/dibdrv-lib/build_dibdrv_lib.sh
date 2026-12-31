@@ -16,6 +16,8 @@ set -euo pipefail
 : "${WINE_SRC_DIR:?WINE_SRC_DIR required}"
 : "${OUT_DIR:?OUT_DIR required}"
 WINE_COMMIT="${WINE_COMMIT:-unknown}"
+ARCHIVE_NAME="${ARCHIVE_NAME:-libwine_dibdrv.a}"
+WASM_NAME="${WASM_NAME:-kwfex_wine_win32u_dibdrv.wasm}"
 CLANG="${CLANG:-clang-22}"
 LLVM_AR="${LLVM_AR:-llvm-ar-22}"
 WASM_LD="${WASM_LD:-wasm-ld-22}"
@@ -133,9 +135,10 @@ for rel in "${CANDIDATES[@]}"; do
   fi
 done
 
-# Build reusable static archive libwine_dibdrv.a from all cleanly compiled unmodified upstream TUs!
-"$LLVM_AR" rcs "$OUT_DIR/libwine_dibdrv.a" "${COMPILED_OBJS[@]}"
-echo "LIBWINE_DIBDRV_A_BYTES=$(wc -c < "$OUT_DIR/libwine_dibdrv.a" | tr -d ' ')"
+# Build reusable static archive from all cleanly compiled unmodified upstream TUs!
+"$LLVM_AR" rcs "$OUT_DIR/$ARCHIVE_NAME" "${COMPILED_OBJS[@]}"
+echo "LIBWINE_DIBDRV_A_BYTES=$(wc -c < "$OUT_DIR/$ARCHIVE_NAME" | tr -d ' ')"
+echo "ARCHIVE_NAME=$ARCHIVE_NAME"
 
 # Check whether dib.c compiled cleanly (gives real get_default_color_table!).
 ADAPTER_EXTRA=()
@@ -150,7 +153,7 @@ fi
   "${INC_FLAGS[@]}" -I"$SCRIPT_DIR/.." "${ADAPTER_EXTRA[@]}" \
   -c "$SCRIPT_DIR/dibdrv_wasm_adapter.c" -o "$OUT_DIR/obj/dibdrv_wasm_adapter.o"
 
-# Note: Link ONLY the required TUs from libwine_dibdrv.a via normal archive resolution + --gc-sections.
+# Note: Link ONLY the required TUs from archive via normal archive resolution + --gc-sections.
 # Strictly report ANY remaining real imports (zero fake success stubs!).
 EXPORT_FLAGS=(
   --export=kwfex_dib_src_ptr
@@ -175,20 +178,21 @@ fi
 "$WASM_LD" --no-entry --gc-sections --export-memory \
   -z stack-size=65536 --initial-memory=2621440 \
   "${EXPORT_FLAGS[@]}" \
-  "$OUT_DIR/obj/dibdrv_wasm_adapter.o" "$OUT_DIR/libwine_dibdrv.a" \
-  -o "$OUT_DIR/kwfex_wine_win32u_dibdrv.wasm"
+  "$OUT_DIR/obj/dibdrv_wasm_adapter.o" "$OUT_DIR/$ARCHIVE_NAME" \
+  -o "$OUT_DIR/$WASM_NAME"
 
-wasm-validate "$OUT_DIR/kwfex_wine_win32u_dibdrv.wasm"
+wasm-validate "$OUT_DIR/$WASM_NAME"
 echo "DIBDRV_WASM_VALIDATE_OK=1"
 
-wasm-objdump -x "$OUT_DIR/kwfex_wine_win32u_dibdrv.wasm" > "$OUT_DIR/dibdrv_objdump.txt"
+wasm-objdump -x "$OUT_DIR/$WASM_NAME" > "$OUT_DIR/dibdrv_objdump.txt"
 echo "=== DIBDRV WASM IMPORTS ==="
 awk '/^Import\[/{f=1} f{print} /^Function\[/{f=0}' "$OUT_DIR/dibdrv_objdump.txt" || true
 
 # Write truthful multi-TU report JSON.
-python3 - "$OUT_DIR" "$WINE_COMMIT" "$WINNT_ORIG_SHA" "$WINNT_PATCHED_SHA" <<'PY'
+python3 - "$OUT_DIR" "$WINE_COMMIT" "$WINNT_ORIG_SHA" "$WINNT_PATCHED_SHA" "$ARCHIVE_NAME" "$WASM_NAME" <<'PY'
 import json, pathlib, re, sys
 out_dir = pathlib.Path(sys.argv[1])
+archive_name, wasm_name = sys.argv[5], sys.argv[6]
 compiled, blocked = [], []
 for line in (out_dir / "tu_results.tsv").read_text().splitlines():
     status, rel, sha, lines, sz, err = line.split("\t", 5)
@@ -224,12 +228,12 @@ report = {
     "tu_compiled": compiled,
     "tu_blocked": blocked,
     "archive": {
-        "file": "libwine_dibdrv.a",
-        "bytes": (out_dir / "libwine_dibdrv.a").stat().st_size,
+        "file": archive_name,
+        "bytes": (out_dir / archive_name).stat().st_size,
     },
     "linked_wasm": {
-        "file": "kwfex_wine_win32u_dibdrv.wasm",
-        "bytes": (out_dir / "kwfex_wine_win32u_dibdrv.wasm").stat().st_size,
+        "file": wasm_name,
+        "bytes": (out_dir / wasm_name).stat().st_size,
         "retained_function_count": len(linked_funcs),
     },
     "linked_subset": linked_funcs,

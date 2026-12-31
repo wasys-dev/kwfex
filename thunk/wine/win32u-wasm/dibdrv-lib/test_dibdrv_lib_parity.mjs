@@ -15,10 +15,11 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [wasmPath, nativeOraclePath, reportOut] = process.argv.slice(2);
+const [wasmPath, nativeOraclePath, reportOut, wineCommitArg] = process.argv.slice(2);
 if (!wasmPath || !nativeOraclePath || !reportOut) {
-  throw new Error("usage: test_dibdrv_lib_parity.mjs <dibdrv.wasm> <dibdrv_oracle> <report.json>");
+  throw new Error("usage: test_dibdrv_lib_parity.mjs <dibdrv.wasm> <dibdrv_oracle> <report.json> [wine_commit]");
 }
+const wineCommit = wineCommitArg || "db11d0fe6a169c457e23d007e20404643d067aa8";
 
 let checks = 0;
 function assert(cond, msg) {
@@ -237,7 +238,7 @@ assert(calls === expectedCalls, `single resident instance reused (${calls} == ${
 
 const report = {
   schema: "kwfex.wine-win32u-dibdrv-lib.parity.v1",
-  wine_commit: "db11d0fe6a169c457e23d007e20404643d067aa8",
+  wine_commit: wineCommit,
   wasm_bytes: wasmBytes.length,
   wasm_sha256: sha256(wasmBytes),
   imported_dependencies: importsList,

@@ -362,3 +362,120 @@ jobs:
           path: ${{ runner.temp }}/dibdrv_out/
           retention-days: 14
           if-no-files-found: warn
+
+  proton-ge11-20-dibdrv-lib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install clang-22/lld-22/llvm-22/wabt/gcc/git/python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc git python3
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
+
+      - name: Sparse-checkout GE-Proton11-20 pinned ValveSoftware/wine + patch repos + wasi-sysroot-25.0
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          GE_COMMIT="328521370a8b98e5771add055d36ce598b2e3f41"
+          WINE_COMMIT="1d4d61c60193012ae453001e4fe90708e13cbd49"
+          STAGING_COMMIT="6cc805ea57132eeaf44764e9213823c9b8d0d300"
+
+          WINE_DIR="$RUNNER_TEMP/ge_wine"
+          git clone --filter=blob:none --no-checkout https://github.com/ValveSoftware/wine.git "$WINE_DIR"
+          git -C "$WINE_DIR" sparse-checkout init --cone
+          git -C "$WINE_DIR" sparse-checkout set include dlls/win32u
+          git -C "$WINE_DIR" checkout --detach "$WINE_COMMIT"
+
+          GE_DIR="$RUNNER_TEMP/ge_proton"
+          git clone --filter=blob:none --no-checkout https://github.com/GloriousEggroll/proton-ge-custom.git "$GE_DIR"
+          git -C "$GE_DIR" sparse-checkout init --cone
+          git -C "$GE_DIR" sparse-checkout set patches
+          git -C "$GE_DIR" checkout --detach "$GE_COMMIT"
+
+          STAGING_DIR="$RUNNER_TEMP/ge_staging"
+          git clone --filter=blob:none --no-checkout https://github.com/wine-staging/wine-staging.git "$STAGING_DIR"
+          git -C "$STAGING_DIR" sparse-checkout init --cone
+          git -C "$STAGING_DIR" sparse-checkout set patches
+          git -C "$STAGING_DIR" checkout --detach "$STAGING_COMMIT"
+
+          curl -fsSL --max-time 120 \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sysroot-25.0.tar.gz" \
+            -o "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+          echo "d09c62c18efcddffe4b2fdd8c5830109cc8e36130cdbc9acdc0bd1b204c942bb  $RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wasi-sysroot"
+          tar -xzf "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" -C "$RUNNER_TEMP/wasi-sysroot" --strip-components=1
+          rm -f "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+
+      - name: Audit GE-Proton/wine-staging patches, build libge_proton11_20_dibdrv.a + Wasm + native parity
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          SRC="thunk/wine/win32u-wasm"
+          OUT="$RUNNER_TEMP/ge_dibdrv_out"
+          WINE="$RUNNER_TEMP/ge_wine"
+          WINE_COMMIT="1d4d61c60193012ae453001e4fe90708e13cbd49"
+          mkdir -p "$OUT/license"
+
+          python3 "$SRC/dibdrv-lib/audit_ge_proton_patches.py" \
+            "$RUNNER_TEMP/ge_proton/patches" \
+            "$RUNNER_TEMP/ge_staging/patches" \
+            "$OUT/ge-proton-patch-audit.json"
+
+          chmod +x "$SRC/dibdrv-lib/build_dibdrv_lib.sh"
+          SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasip1"
+          test -d "$SYS_INC" || SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasi"
+          WINE_SRC_DIR="$WINE" \
+          OUT_DIR="$OUT" \
+          WINE_COMMIT="$WINE_COMMIT" \
+          ARCHIVE_NAME="libge_proton11_20_dibdrv.a" \
+          WASM_NAME="kwfex_ge_proton11_20_win32u_dibdrv.wasm" \
+          SYSROOT_INC="$SYS_INC" \
+          CLANG="clang-22" LLVM_AR="llvm-ar-22" WASM_LD="wasm-ld-22" LLVM_NM="llvm-nm-22" \
+            "$SRC/dibdrv-lib/build_dibdrv_lib.sh"
+
+          # Matched native x86-64 GCC & Clang oracles from the EXACT SAME GE-Proton11-20 TUs!
+          NAT_INC=(-I"$SRC/dibdrv-lib/config_native" -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" -I"$SRC")
+          NAT_SRC=("$WINE/dlls/win32u/dibdrv/primitives.c" "$WINE/dlls/win32u/dibdrv/objects.c" "$WINE/dlls/win32u/dib.c" "$SRC/dibdrv-lib/dibdrv_native_oracle.c")
+          NAT_FLAGS=(-std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all)
+          gcc "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/ge_dibdrv_oracle_gcc"
+          clang-22 "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/ge_dibdrv_oracle_clang"
+
+          node "$SRC/dibdrv-lib/test_dibdrv_lib_parity.mjs" \
+            "$OUT/kwfex_ge_proton11_20_win32u_dibdrv.wasm" \
+            "$RUNNER_TEMP/ge_dibdrv_oracle_gcc" \
+            "$OUT/ge-dibdrv-parity-gcc.json" \
+            "$WINE_COMMIT"
+          node "$SRC/dibdrv-lib/test_dibdrv_lib_parity.mjs" \
+            "$OUT/kwfex_ge_proton11_20_win32u_dibdrv.wasm" \
+            "$RUNNER_TEMP/ge_dibdrv_oracle_clang" \
+            "$OUT/ge-dibdrv-parity-clang.json" \
+            "$WINE_COMMIT"
+
+          # Confirm browser ES loaders remain clean
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' \
+            "$SRC/wine_win32u_wasm_host.mjs" "$SRC/wine_win32u_fastmem_host.mjs"
+          echo "GE_PROTON_BROWSER_ESM_CLEAN_OK=1"
+
+          cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
+          cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/audit_ge_proton_patches.py" \
+             "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" "$SRC/dibdrv-lib/dibdrv_native_oracle.c" \
+             "$SRC/dibdrv-lib/config_native/config.h" "$OUT/"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+
+      - name: Upload GE-Proton11-20 win32u/dibdrv Wasm artifact (LGPL-2.1-or-later + MIT glue)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ge-proton11-20-win32u-dibdrv-wasm-${{ github.sha }}
+          path: ${{ runner.temp }}/ge_dibdrv_out/
+          retention-days: 14
+          if-no-files-found: warn
