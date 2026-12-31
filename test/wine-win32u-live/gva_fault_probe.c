@@ -51,7 +51,8 @@ struct call_res {
     uint64_t reads, writes, faults, read_bytes, write_bytes;
 };
 
-static struct call_res thunk_call(const struct kwfex_wine_blend_req_v1 *req, uint64_t mode)
+static __attribute__((noinline)) struct call_res thunk_call(
+    const struct kwfex_wine_blend_req_v1 *req, uint64_t mode)
 {
     struct call_res out;
     register uint64_t rax __asm__("rax") = KWFEX_WINE_CPUID_LEAF;
@@ -124,29 +125,28 @@ static void init_req(struct kwfex_wine_blend_req_v1 *req,
     init_surface(&req->src, src_va, w, h, src_stride);
 }
 
-/* Exact Wine 11.0 blend_rects_8888 reference check for byte-exact COW parity. */
-static uint32_t wine_blend_pixel_8888(uint32_t d, uint32_t s, uint8_t sca, uint8_t af)
+/* Exact Wine 11.0 db11d0fe primitives.c:4655 blend_argb_alpha formula (with +127 rounding). */
+static uint32_t wine_blend_pixel_8888(uint32_t dst, uint32_t src, uint8_t sca, uint8_t af)
 {
-    uint32_t sr = (s >> 16) & 0xffu;
-    uint32_t sg = (s >> 8) & 0xffu;
-    uint32_t sb = s & 0xffu;
-    uint32_t sa = (s >> 24) & 0xffu;
-    uint32_t dr = (d >> 16) & 0xffu;
-    uint32_t dg = (d >> 8) & 0xffu;
-    uint32_t db = d & 0xffu;
-    uint32_t da = (d >> 24) & 0xffu;
-    if (sca != 255u) {
-        sr = (sr * sca) / 255u;
-        sg = (sg * sca) / 255u;
-        sb = (sb * sca) / 255u;
-        sa = (sa * sca) / 255u;
+    uint32_t alpha = sca;
+    if (af) {
+        uint32_t sb = ((src & 0xffu) * alpha + 127u) / 255u;
+        uint32_t sg = (((src >> 8) & 0xffu) * alpha + 127u) / 255u;
+        uint32_t sr = (((src >> 16) & 0xffu) * alpha + 127u) / 255u;
+        alpha = (((src >> 24) & 0xffu) * alpha + 127u) / 255u;
+        uint32_t inv = 255u - alpha;
+        uint32_t rb = sb + ((dst & 0xffu) * inv + 127u) / 255u;
+        uint32_t rg = sg + (((dst >> 8) & 0xffu) * inv + 127u) / 255u;
+        uint32_t rr = sr + (((dst >> 16) & 0xffu) * inv + 127u) / 255u;
+        uint32_t ra = alpha + (((dst >> 24) & 0xffu) * inv + 127u) / 255u;
+        return rb | (rg << 8) | (rr << 16) | (ra << 24);
     }
-    uint32_t inv = 255u - (af ? sa : sca);
-    uint32_t rr = sr + (dr * inv) / 255u; if (rr > 255u) rr = 255u;
-    uint32_t rg = sg + (dg * inv) / 255u; if (rg > 255u) rg = 255u;
-    uint32_t rb = sb + (db * inv) / 255u; if (rb > 255u) rb = 255u;
-    uint32_t ra = sa + (da * inv) / 255u; if (ra > 255u) ra = 255u;
-    return (ra << 24) | (rr << 16) | (rg << 8) | rb;
+    uint32_t inv = 255u - alpha;
+    uint32_t rb = ((src & 0xffu) * alpha + (dst & 0xffu) * inv + 127u) / 255u;
+    uint32_t rg = (((src >> 8) & 0xffu) * alpha + ((dst >> 8) & 0xffu) * inv + 127u) / 255u;
+    uint32_t rr = (((src >> 16) & 0xffu) * alpha + ((dst >> 16) & 0xffu) * inv + 127u) / 255u;
+    uint32_t ra = (((src >> 24) & 0xffu) * alpha + ((dst >> 24) & 0xffu) * inv + 127u) / 255u;
+    return rb | (rg << 8) | (rr << 16) | (ra << 24);
 }
 
 static int fail(const char *name, const char *msg)
