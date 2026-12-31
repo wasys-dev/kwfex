@@ -265,8 +265,8 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const spCacHits = Number(ex.kwfex_inline_stats(8));
   ok(sha256Hex(h.readBytes(VA_SP_FB2, SP_W * SP_H * 4)) === expSpSha,
     `${label} sprite batch cached SHA-256 === JS ref`);
-  ok(spCacHits <= 128 && spCacHits < spUncHits,
-    `${label} sprite batch cached slice hits (${spCacHits}) <= 128 and < uncached (${spUncHits})`);
+  ok(spCacHits <= 160 && spCacHits < spUncHits && spUncHits >= spCacHits * 20,
+    `${label} sprite batch cached slice hits (${spCacHits}) <= 160 and >=20x below uncached (${spUncHits})`);
 
   /* Fault-before-write on VERY LAST sprite/row inside VA_COW_BUF / VA_CODE_BUF (64x64 FB = 16 KiB) */
   const smallPos = Int32Array.from([0, 0, 16, 0, 32, 0, 48, 48]);
