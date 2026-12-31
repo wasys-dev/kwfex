@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Build-time extractor for pinned Wine 11 DIB primitives.
+"""Build-time adapter for pinned Wine 11 DIB primitives.
 
-This script runs only in GitHub Actions. It copies selected upstream helper and
-blend function blocks byte-for-byte into an artifact-side C translation unit.
-The only added code is the private/GuestVA boundary type layout and the two
-address-calculation adapters needed to express Wine's pointer roots as AS1.
+This script runs only in GitHub Actions. It retains selected upstream helper
+and blend blocks, recording their source hashes. For three blend loops it
+changes only existing pixel-cursor declarations to typed AS1 pointers; all
+arithmetic and loop expressions remain unchanged. The remaining additions are
+the private/GuestVA descriptor layout and address-calculation boundary.
 """
 
 import hashlib
@@ -114,6 +115,37 @@ def find_block(lines, name, is_object=False):
             return start, end
     raise RuntimeError(f"unterminated upstream function {name}")
 
+def qualify_guest_pixel_cursors(name, snippet):
+    """Apply only AS1 type qualifiers to Wine's existing pixel cursor locals."""
+    if name not in ("blend_rects_8888", "blend_rects_555", "blend_rects_16"):
+        return snippet, []
+    edits = []
+    replacements = [
+        (
+            "DWORD *src_ptr = get_pixel_ptr_32( src, rc->left + offset->x, rc->top + offset->y );",
+            "guest_u32_ptr src_ptr = get_pixel_ptr_32( src, rc->left + offset->x, rc->top + offset->y );",
+            "qualify source pixel cursor as GuestVA",
+        ),
+    ]
+    if name == "blend_rects_8888":
+        replacements.append((
+            "DWORD *dst_ptr = get_pixel_ptr_32( dst, rc->left, rc->top );",
+            "guest_u32_ptr dst_ptr = get_pixel_ptr_32( dst, rc->left, rc->top );",
+            "qualify destination pixel cursor as GuestVA",
+        ))
+    else:
+        replacements.append((
+            "WORD *dst_ptr = get_pixel_ptr_16( dst, rc->left, rc->top );",
+            "guest_u16_ptr dst_ptr = get_pixel_ptr_16( dst, rc->left, rc->top );",
+            "qualify destination pixel cursor as GuestVA",
+        ))
+    for old, new, label in replacements:
+        if snippet.count(old) != 1:
+            raise RuntimeError(f"{name}: expected exactly one upstream pointer declaration for {label}")
+        snippet = snippet.replace(old, new)
+        edits.append(label)
+    return snippet, edits
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("usage: extract_wine_primitives_guestva.py primitives.c COPYING.LIB output.c provenance.json")
@@ -143,15 +175,18 @@ def main():
     upstream = []
     for name in FUNCTIONS:
         start, end = find_block(lines, name)
-        snippet = "".join(lines[start:end + 1])
+        original_snippet = "".join(lines[start:end + 1])
+        snippet, type_edits = qualify_guest_pixel_cursors(name, original_snippet)
         upstream.append({
             "symbol": name,
             "first_line": start + 1,
             "last_line": end + 1,
-            "sha256": hashlib.sha256(snippet.encode("utf-8")).hexdigest(),
-            "mode": "verbatim",
+            "sha256": hashlib.sha256(original_snippet.encode("utf-8")).hexdigest(),
+            "adapted_sha256": hashlib.sha256(snippet.encode("utf-8")).hexdigest(),
+            "mode": "verbatim_math_with_boundary_pointer_type_qualification" if type_edits else "verbatim",
+            "type_only_edits": type_edits,
         })
-        output.append(f"\n/* Unchanged upstream {name}, primitives.c:{start + 1}-{end + 1}. */\n")
+        output.append(f"\n/* Wine {name}, primitives.c:{start + 1}-{end + 1}; only declared GuestVA cursor types are qualified. */\n")
         output.append(snippet)
 
     output.append(r'''
@@ -211,8 +246,10 @@ void kwfex_wine_blend_565(const dib_info *dst, const RECT *rect,
         "boundary_changes": [
             "typed address-space-1 pointer fields in the private 80-byte descriptor",
             "typed AS1 get_pixel_ptr_32/get_pixel_ptr_16 address formation",
+            "AS1 pointer type qualification on existing source/destination cursor locals in the three selected blend loops",
             "C wrappers and color-table pointer provenance probe",
         ],
+        "guestva_pointer_type_qualifications_only": True,
         "pixel_math_changes": 0,
         "output_c_sha256": hashlib.sha256(output_text.encode("utf-8")).hexdigest(),
     }

@@ -148,6 +148,7 @@ jobs:
           jq -e '
             .upstream_commit == "db11d0fe6a169c457e23d007e20404643d067aa8" and
             .upstream_license == "LGPL-2.1-or-later" and .pixel_math_changes == 0 and
+            .guestva_pointer_type_qualifications_only == true and
             .boundary_descriptor.size_bytes == 80 and
             .boundary_descriptor.guest_pointer_bits == 64 and
             (.upstream_functions | map(.symbol) | index("blend_rects_8888")) != null and

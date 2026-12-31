@@ -25,7 +25,9 @@ The workflow also fetches Wine 11.0 `dlls/win32u/dibdrv/primitives.c` at
 `blend_rects_8888`, `blend_rects_555`, and `blend_rects_16` code into the CI
 artifact with its LGPL notice and `COPYING.LIB`. The only overlay is the typed
 AS1 pointer boundary and the address calculation needed to expose Wine's pixel
-accesses as GuestVA; pixel blending code stays verbatim. The fixture executes
+accesses as GuestVA, plus AS1 qualifiers on the existing source/destination
+pixel cursor declarations. The loop expressions and pixel arithmetic stay
+unchanged; the artifact records source and adapted hashes. The fixture executes
 both signed stride orientations and nested `bits_va` / `color_table_va` fields.
 
 CI then downloads the immutable Z3 #115 artifact `18297574775` from run
