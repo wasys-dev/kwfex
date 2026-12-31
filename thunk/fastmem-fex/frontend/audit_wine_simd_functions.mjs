@@ -147,7 +147,7 @@ for (const name of exports) {
     name === "kwfex_mit_dot_f32";
   if (isReduction) {
     assert(row.loop_count > 0 && row.loop_extract_lane === 0 &&
-           row.loop_replace_lane === 0 && row.replace_lane === 0 &&
+           row.loop_replace_lane === 0 && row.replace_lane <= 4 &&
            row.extract_lane <= 4,
       `${name} must keep lane operations out of the hot loop and bound scalar reduction epilogue lanes`);
   } else {

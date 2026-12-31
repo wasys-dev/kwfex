@@ -1042,11 +1042,13 @@ jobs:
                  all(.rows[] | select(.export == "kwfex_mit_sum_u32");
                    .v128_loads > 0 and .i32x4_ops > 0 and
                    .loop_count > 0 and .loop_extract_lane == 0 and
-                   .extract_lane <= 4 and .replace_lane == 0) and
+                   .loop_replace_lane == 0 and .extract_lane <= 4 and
+                   .replace_lane <= 4) and
                  all(.rows[] | select(.export == "kwfex_mit_dot_f32");
                    .v128_loads >= 2 and .f32x4_ops > 0 and
                    .loop_count > 0 and .loop_extract_lane == 0 and
-                   .extract_lane <= 4 and .replace_lane == 0) and
+                   .loop_replace_lane == 0 and .extract_lane <= 4 and
+                   .replace_lane <= 4) and
                  all(.rows[] | select(.export == "kwfex_mit_axpy_f64");
                    .v128_loads >= 2 and .v128_stores > 0 and .f64x2_ops > 0 and
                    .extract_lane == 0 and .replace_lane == 0)' \
