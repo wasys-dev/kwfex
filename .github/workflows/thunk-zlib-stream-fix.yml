@@ -1,0 +1,64 @@
+name: Zlib stream lifecycle and windowBits fix (H3)
+
+on:
+  pull_request:
+    paths:
+      - "thunk/zlib-stream-fix/**"
+      - ".github/workflows/thunk-zlib-stream-fix.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  zlib-stream-fix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install gcc/clang/zlib1g-dev if missing
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc clang zlib1g-dev binutils
+          gcc --version | head -n 1
+          clang --version | head -n 1
+
+      - name: Build and test with GCC, Clang, and Clang ASan+UBSan+LSan
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          SRC="thunk/zlib-stream-fix"
+          OUT="$RUNNER_TEMP/zstream_fix_out"
+          mkdir -p "$OUT"
+
+          echo "=== GCC ==="
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow \
+            "$SRC/kwfex_zstream_fix.c" "$SRC/test_zstream_fix.c" -lz -o "$RUNNER_TEMP/test_gcc"
+          "$RUNNER_TEMP/test_gcc" | tee -a "$OUT/test-results.log"
+
+          echo "=== CLANG ==="
+          clang -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow \
+            "$SRC/kwfex_zstream_fix.c" "$SRC/test_zstream_fix.c" -lz -o "$RUNNER_TEMP/test_clang"
+          "$RUNNER_TEMP/test_clang" | tee -a "$OUT/test-results.log"
+
+          echo "=== CLANG ASAN + UBSAN + LSAN ==="
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            "$SRC/kwfex_zstream_fix.c" "$SRC/test_zstream_fix.c" -lz -o "$RUNNER_TEMP/test_san"
+          ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            "$RUNNER_TEMP/test_san" | tee -a "$OUT/test-results.log"
+
+          cp "$SRC/kwfex_zstream_fix.h" "$SRC/kwfex_zstream_fix.c" "$OUT/"
+          (cd "$OUT" && sha256sum kwfex_zstream_fix.h kwfex_zstream_fix.c test-results.log > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload reusable zstream fix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: thunk-zlib-stream-fix-${{ github.sha }}
+          path: ${{ runner.temp }}/zstream_fix_out/
+          retention-days: 14
+          if-no-files-found: error
