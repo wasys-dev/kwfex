@@ -59,7 +59,7 @@ function reachableInternalFunctions(root) {
   return reachable;
 }
 
-function loopBodyRanges(body) {
+function loopFrames(body) {
   const ranges = [];
   for (const match of body.matchAll(/\(loop\b/g)) {
     const start = match.index;
@@ -80,7 +80,7 @@ function loopBodyRanges(body) {
       }
       if (character === "(") depth++;
       else if (character === ")" && --depth === 0) {
-        ranges.push(body.slice(start, index + 1));
+        ranges.push({ start, end: index, body: body.slice(start, index + 1) });
         break;
       }
     }
@@ -91,6 +91,32 @@ function loopBodyRanges(body) {
 
 function matches(text, pattern) {
   return [...text.matchAll(new RegExp(pattern.source, pattern.flags))].length;
+}
+
+function loopFrameStats(body) {
+  const frames = loopFrames(body);
+  return frames.map((frame) => {
+    const nested = frames.filter((candidate) => candidate.start > frame.start &&
+      candidate.end < frame.end);
+    const children = nested.filter((candidate) => !nested.some((middle) =>
+      middle.start > frame.start && middle.start < candidate.start &&
+      middle.end > candidate.end && middle.end < frame.end));
+    let cursor = frame.start;
+    let directBody = "";
+    for (const child of children.sort((a, b) => a.start - b.start)) {
+      directBody += body.slice(cursor, child.start);
+      cursor = child.end + 1;
+    }
+    directBody += body.slice(cursor, frame.end + 1);
+    return {
+      childCount: children.length,
+      extractLane: matches(directBody, /\b[a-z0-9]+\.extract_lane(?:_[su])?\b/g),
+      replaceLane: matches(directBody, /\b[a-z0-9]+\.replace_lane\b/g),
+      vectorOps: matches(directBody,
+        /\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_.]+\b/g),
+      vectorLoads: matches(directBody, /\bv128\.load[a-z0-9_.]*\b/g),
+    };
+  });
 }
 
 for (const name of exports) {
@@ -112,11 +138,22 @@ for (const name of exports) {
       replace_lane: inFunction(/\b[a-z0-9]+\.replace_lane\b/g),
     };
   }).filter((entry) => entry.extract_lane || entry.replace_lane);
-  const loopBodies = reachable.flatMap((fn) => loopBodyRanges(fn.body));
-  const loopExtractLane = loopBodies.reduce((total, body) =>
-    total + matches(body, /\b[a-z0-9]+\.extract_lane(?:_[su])?\b/g), 0);
-  const loopReplaceLane = loopBodies.reduce((total, body) =>
-    total + matches(body, /\b[a-z0-9]+\.replace_lane\b/g), 0);
+  const loopStats = reachable.flatMap((fn) => loopFrameStats(fn.body));
+  const loopExtractLane = loopStats.reduce((total, loop) =>
+    total + loop.extractLane, 0);
+  const loopReplaceLane = loopStats.reduce((total, loop) =>
+    total + loop.replaceLane, 0);
+  const innermostLoops = loopStats.filter((loop) => loop.childCount === 0);
+  const hotVectorLoops = loopStats.filter((loop) =>
+    loop.vectorLoads > 0 || (loop.childCount === 0 && loop.vectorOps > 0));
+  const innermostLoopExtractLane = innermostLoops.reduce((total, loop) =>
+    total + loop.extractLane, 0);
+  const innermostLoopReplaceLane = innermostLoops.reduce((total, loop) =>
+    total + loop.replaceLane, 0);
+  const hotVectorLoopExtractLane = hotVectorLoops.reduce((total, loop) =>
+    total + loop.extractLane, 0);
+  const hotVectorLoopReplaceLane = hotVectorLoops.reduce((total, loop) =>
+    total + loop.replaceLane, 0);
   const row = {
     export: name,
     implementation: `$${implementation}`,
@@ -134,7 +171,13 @@ for (const name of exports) {
     replace_lane: count(/\b[a-z0-9]+\.replace_lane\b/g),
     loop_extract_lane: loopExtractLane,
     loop_replace_lane: loopReplaceLane,
-    loop_count: loopBodies.length,
+    innermost_loop_count: innermostLoops.length,
+    innermost_loop_extract_lane: innermostLoopExtractLane,
+    innermost_loop_replace_lane: innermostLoopReplaceLane,
+    hot_vector_loop_extract_lane: hotVectorLoopExtractLane,
+    hot_vector_loop_replace_lane: hotVectorLoopReplaceLane,
+    hot_vector_loop_count: hotVectorLoops.length,
+    loop_count: loopStats.length,
     memory_copies: count(/\bmemory\.copy\b/g),
     memory_fills: count(/\bmemory\.fill\b/g),
   };
@@ -142,14 +185,19 @@ for (const name of exports) {
   const laneSourceText = laneSources.length
     ? laneSources.map((entry) => `${entry.function}:${entry.extract_lane}/${entry.replace_lane}`).join(",")
     : "none";
-  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} lane_sources=${laneSourceText}`);
+  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} innermost_loop_extract_lane=${row.innermost_loop_extract_lane} innermost_loop_replace_lane=${row.innermost_loop_replace_lane} hot_vector_loop_count=${row.hot_vector_loop_count} hot_vector_loop_extract_lane=${row.hot_vector_loop_extract_lane} hot_vector_loop_replace_lane=${row.hot_vector_loop_replace_lane} lane_sources=${laneSourceText}`);
   const isReduction = name === "kwfex_mit_sum_u32" ||
     name === "kwfex_mit_dot_f32";
   if (isReduction) {
-    assert(row.loop_count > 0 && row.loop_extract_lane === 0 &&
-           row.loop_replace_lane === 0 && row.replace_lane <= 4 &&
-           row.extract_lane <= 4,
-      `${name} must keep lane operations out of the hot loop and bound scalar reduction epilogue lanes`);
+    // Group E's outer page-chunk loop may seed and collapse vector accumulators
+    // between inner loops. Only innermost loop bodies are the SIMD hot loops.
+    assert(row.innermost_loop_count > 0 && row.hot_vector_loop_count > 0 &&
+           row.innermost_loop_extract_lane === 0 &&
+           row.innermost_loop_replace_lane === 0 &&
+           row.hot_vector_loop_extract_lane === 0 &&
+           row.hot_vector_loop_replace_lane === 0 &&
+           row.extract_lane <= 4 && row.replace_lane <= 4,
+      `${name} must keep lane operations out of hot vector loops and bound scalar reduction lanes`);
   } else {
     assert(row.extract_lane === 0 && row.replace_lane === 0,
       `${name} contains scalarized SIMD lane operations`);

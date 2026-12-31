@@ -1041,13 +1041,21 @@ jobs:
           jq -e '(.rows | length == 3) and
                  all(.rows[] | select(.export == "kwfex_mit_sum_u32");
                    .v128_loads > 0 and .i32x4_ops > 0 and
-                   .loop_count > 0 and .loop_extract_lane == 0 and
-                   .loop_replace_lane == 0 and .extract_lane <= 4 and
+                   .innermost_loop_count > 0 and
+                   .innermost_loop_extract_lane == 0 and
+                   .innermost_loop_replace_lane == 0 and
+                   .hot_vector_loop_count > 0 and
+                   .hot_vector_loop_extract_lane == 0 and
+                   .hot_vector_loop_replace_lane == 0 and .extract_lane <= 4 and
                    .replace_lane <= 4) and
                  all(.rows[] | select(.export == "kwfex_mit_dot_f32");
                    .v128_loads >= 2 and .f32x4_ops > 0 and
-                   .loop_count > 0 and .loop_extract_lane == 0 and
-                   .loop_replace_lane == 0 and .extract_lane <= 4 and
+                   .innermost_loop_count > 0 and
+                   .innermost_loop_extract_lane == 0 and
+                   .innermost_loop_replace_lane == 0 and
+                   .hot_vector_loop_count > 0 and
+                   .hot_vector_loop_extract_lane == 0 and
+                   .hot_vector_loop_replace_lane == 0 and .extract_lane <= 4 and
                    .replace_lane <= 4) and
                  all(.rows[] | select(.export == "kwfex_mit_axpy_f64");
                    .v128_loads >= 2 and .v128_stores > 0 and .f64x2_ops > 0 and
@@ -1056,8 +1064,8 @@ jobs:
           test -s "$out/mit-reductions-z3-cross-check.json"
           test -s "$out/mit-reductions-auto-simd-mode-d-up64.wasm"
           test -s "$out/mit-reductions-auto-simd-mode-d-up32.wasm"
-          echo 'KWFEX_C1_REDUCTION_F64_WAT=PASS reductions=u32,f32 loop_lane_ops=0 f64x2=1 widths=UP32,UP64'
-          echo 'KWFEX_C1_REDUCTION_AND_F64_AUTO_HOIST=PASS kernels=3 types=u32,f32,f64 reductions=2 write_probes=0 axpy_faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 widths=UP32,UP64 imports=12 extract_lane=0_in_loop replace_lane=0 liveLinuxIntegration=false'
+          echo 'KWFEX_C1_REDUCTION_F64_WAT=PASS reductions=u32,f32 hot_vector_loop_lane_ops=0 f64x2=1 widths=UP32,UP64'
+          echo 'KWFEX_C1_REDUCTION_AND_F64_AUTO_HOIST=PASS kernels=3 types=u32,f32,f64 reductions=2 write_probes=0 axpy_faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 widths=UP32,UP64 imports=12 hot_vector_loop_extract_lane=0 hot_vector_loop_replace_lane=0 reduction_extract_lane_le_4=1 reduction_replace_lane_le_4=1 liveLinuxIntegration=false'
           atomic_prefix="$out/guestva-c1-atomics-mode-d-"
           for variant in up64 up64_shared up32 up32_shared; do
             wasm-validate --enable-all "${atomic_prefix}${variant}.wasm"

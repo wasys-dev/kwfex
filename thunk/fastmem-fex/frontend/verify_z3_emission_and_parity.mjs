@@ -3083,7 +3083,7 @@ function verifyC1ReductionAndF64(d0, autoSimd) {
     liveLinuxIntegration: false, kernels: rows };
   writeFileSync(`${outDir}/mit-reductions-z3-cross-check.json`,
     `${JSON.stringify(report, null, 2)}\n`);
-  console.log("KWFEX_C1_REDUCTION_AND_F64_AUTO_HOIST=PASS kernels=3 types=u32,f32,f64 reductions=2 write_probes=0 axpy_faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 widths=UP32,UP64 imports=12 extract_lane=0_in_loop replace_lane=0 liveLinuxIntegration=false");
+  console.log("KWFEX_C1_REDUCTION_AND_F64_AUTO_HOIST=PASS kernels=3 types=u32,f32,f64 reductions=2 write_probes=0 axpy_faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 widths=UP32,UP64 imports=12 hot_vector_loop_extract_lane=0 hot_vector_loop_replace_lane=0 reduction_extract_lane_le_4=1 reduction_replace_lane_le_4=1 liveLinuxIntegration=false");
   return report;
 }
 
