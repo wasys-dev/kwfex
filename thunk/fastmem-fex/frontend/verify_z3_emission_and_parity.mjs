@@ -232,8 +232,11 @@ const TLB_CODE_FLAG = 0x8000000000000000n;
 const DTLB_ENTRIES = 16384;
 const DTLB_MASK = BigInt(DTLB_ENTRIES - 1);
 const TLB_INVALID = U64_MASK;
+const INLINE_STATS_READ_HITS = 0;
 const INLINE_STATS_WRITE_HITS = 1;
 const INLINE_STATS_CODE_SLOW_WRITES = 3;
+const INLINE_STATS_PAGE_SLICE_HITS = 8;
+const INLINE_STATS_PAGE_SLICE_MISSES = 9;
 
 class GuestMemory {
   constructor(layout, backingMemory = null) {
@@ -873,6 +876,8 @@ function wineGuardParityFor(wine, wineAuto, exportNames) {
 function wineAuxGuardCase(wasm, layout, forD, which, kind) {
   const host = new GuestMemory(layout);
   const instance = instantiate(wasm, host, forD);
+  const inlineStats = forD ? instance.exports.kwfex_inline_stats : null;
+  if (forD) ensure(typeof inlineStats === "function", `Wine ${kind} D module lacks inline counters`);
   const prepare = kind === "solid_32" ? prepareWineSolid32 : prepareWineCopy32;
   const prepared = prepare(host, instance, 4, 2,
                            { alias: kind === "copy_rect_32" && which === "same-physical-alias" });
@@ -892,19 +897,25 @@ function wineAuxGuardCase(wasm, layout, forD, which, kind) {
   if (which === "code-flag") {
     ensure(host.codeSlowWrites > 0, `Wine ${kind} guarded page bypassed checked write fallback`);
     if (forD) {
-      const stats = instance.exports.kwfex_inline_stats;
-      ensure(typeof stats === "function", `Wine ${kind} D module lacks inline counters`);
-      const inlineSlow = Number(stats(INLINE_STATS_CODE_SLOW_WRITES));
-      const directWrites = Number(stats(INLINE_STATS_WRITE_HITS));
+      const inlineSlow = Number(inlineStats(INLINE_STATS_CODE_SLOW_WRITES));
+      const directWrites = Number(inlineStats(INLINE_STATS_WRITE_HITS));
       ensure(inlineSlow > 0 && directWrites === 0,
              `Wine ${kind} code-flag slow=${inlineSlow} direct=${directWrites}`);
     }
   }
+  const inlineReadHits = forD ? Number(inlineStats(INLINE_STATS_READ_HITS)) : 0;
+  const inlineWriteHits = forD ? Number(inlineStats(INLINE_STATS_WRITE_HITS)) : 0;
+  const pageSliceHits = forD ? Number(inlineStats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
+  const pageSliceMisses = forD ? Number(inlineStats(INLINE_STATS_PAGE_SLICE_MISSES)) : 0;
   return {
     sha256: sha256(output),
     fault,
     callbacks: host.loadCalls + host.storeCalls,
     code_slow_writes: host.codeSlowWrites,
+    inline_read_hits: inlineReadHits,
+    inline_write_hits: inlineWriteHits,
+    page_slice_hits: pageSliceHits,
+    page_slice_misses: pageSliceMisses,
   };
 }
 
@@ -928,9 +939,16 @@ function wineAuxGuardParityFor(wine, wineAuto, wineAutoSimd) {
              JSON.stringify({ sha256: result.sha256, fault: result.fault }),
              `Wine ${kind} ${which} ${label} parity`);
       if (which === "same-physical-alias") {
+        // Mode D's checked per-element fallback is inline, so a zero host
+        // callback count does not distinguish it from an unsafe fast path.
+        // Require the page-slice rejection and observed inline access instead.
         for (const [label, result] of candidates.slice(2))
-          ensure(result.callbacks > 0,
-                 `Wine ${kind} ${label} alias must use checked fallback; callbacks=${result.callbacks}`);
+          ensure(result.page_slice_hits === 0 && result.page_slice_misses > 0 &&
+                 result.inline_read_hits > 0 && result.inline_write_hits > 0,
+                 `Wine ${kind} ${label} alias fallback evidence: page_slice_hits=${result.page_slice_hits} page_slice_misses=${result.page_slice_misses} inline_read_hits=${result.inline_read_hits} inline_write_hits=${result.inline_write_hits} callbacks=${result.callbacks}`);
+        const fallbackEvidence = candidates.slice(2).map(([label, result]) =>
+          `${label.replaceAll(" ", "_")}:hits=${result.page_slice_hits},misses=${result.page_slice_misses},inline_rw=${result.inline_read_hits + result.inline_write_hits}`);
+        console.log(`WINE_COPY_RECT_ALIAS_REJECT=PASS ${fallbackEvidence.join(" ")} output_parity=1`);
       }
       console.log(`WINE_AUTO_E_FALLBACK_PARITY=PASS function=${kind} case=${which} up32=1 up64=1`);
     }
@@ -1429,6 +1447,13 @@ same(wineC2Simd.copyDigest, wineCopyAutoSimdBench.first_digest,
 const wineCopyReport = reportWineAutoESimd("copy_rect_32", wineCopyCDigest,
   wineCopyD0Bench, wineCopyAutoBench, wineCopyAutoSimdBench,
   wineAutoSimdVectorMemoryOps);
+const scalarVsSimdReports = [wine8888Report, wine32Report, wineSolidReport, wineCopyReport];
+ensure(scalarVsSimdReports.every((item) => item.sha256_parity && item.warm_0_c_calls),
+       "Wine scalar/AUTO_E/AUTO_E_SIMD timing rows require exact parity and zero warm callbacks");
+const scalarSimdSpeedup = (item) => item.auto_e_us / item.auto_e_simd_us;
+const scalarSimdRow = (name, item) =>
+  `${name}_scalar_us=${item.auto_e_us.toFixed(3)} ${name}_simd_us=${item.auto_e_simd_us.toFixed(3)} ${name}_simd_speedup=${scalarSimdSpeedup(item).toFixed(3)}`;
+console.log(`WINE_AUTO_E_SCALAR_VS_SIMD_V8_MOCK_TLB label=v8_mock_tlb_only liveLinuxIntegration=false rect=64x64 ${scalarSimdRow("blend_8888", wine8888Report)} ${scalarSimdRow("blend_32", wine32Report)} ${scalarSimdRow("solid_32", wineSolidReport)} ${scalarSimdRow("copy_rect_32", wineCopyReport)} warm_0_c_calls=true all_sha256_parity=true`);
 console.log("WINE_BLEND_32_MODE_C_D0_AUTO_E_PARITY=PASS rect=64x64 up32=1 up64=1 code_flag=1 cow_ro=1 same_physical_alias=1 pixel_math_changes=0");
 console.log("WINE_SOLID_COPY_MODE_C_D0_AUTO_E_SIMD_PARITY=PASS rect=64x64 up32=1 up64=1 code_flag=1 cow_ro=1 copy_alias=1 pixel_math_changes=0");
 console.log("WINE_AUTO_E_GROUP_E=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");
