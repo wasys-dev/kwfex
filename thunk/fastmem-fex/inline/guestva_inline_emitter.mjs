@@ -62,6 +62,7 @@ const BACKING_RAW_SPECS = Object.freeze({
   copy_b2p:   { params: [0x7f, 0x7e, 0x7f], results: [], kind: "copy_b2p" },
   copy_p2b:   { params: [0x7e, 0x7f, 0x7f], results: [], kind: "copy_p2b" },
   fill_b:     { params: [0x7e, 0x7f, 0x7f], results: [], kind: "bfill" },
+  fill_u32:   { params: [0x7e, 0x7f, 0x7f], results: [], kind: "fill_u32" },
 });
 
 export const ALLOWED_MEM1_LOADS = new Map([
@@ -2167,6 +2168,70 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     laneLoadHelperCache.set(key, fnIdx);
     return fnIdx;
   };
+  let fillU32HelperIdx = -1;
+  const getOrAddFillU32Helper = () => {
+    if (fillU32HelperIdx >= 0) return fillU32HelperIdx;
+    const tIdx = findOrAddType(types, [VAL_I64, VAL_I32, VAL_I32], []);
+    const fnIdx = nextFuncIdx();
+    /* Directly writes backingMemIdx via v128.store + i32.store; caller must
+     * hold a validated page_slice_write span (enforced by fail-closed verifier). */
+    if (isD) inlineHelperDefIdxs.push(funcs.length);
+    funcs.push(tIdx);
+    const addrType = isMem64 ? VAL_I64 : VAL_I32;
+    const addOp = isMem64 ? 0x7c : 0x6a;
+    const cAddr = (n) => isMem64 ? [0x42, ...encS64(BigInt(n))] : [0x41, ...encS32(n)];
+    /* params: 0:dst_off(i64) 1:val(i32) 2:count_u32(i32)
+     * locals: 3:ptr(addrType) 4:vec(v128) 5:rem(i32) */
+    extraBodies.push({
+      locals: [
+        { count: 1, type: addrType },
+        { count: 1, type: VAL_V128 },
+        { count: 1, type: VAL_I32 },
+      ],
+      expr: [
+        0x20, 0x02, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x0f, 0x0b,
+        ...(isMem64 ? [0x20, 0x00, 0x21, 0x03] : [0x20, 0x00, 0xa7, 0x21, 0x03]),
+        0x20, 0x02, 0x21, 0x05,
+        0x20, 0x05, 0x41, 0x04, 0x4f,
+        0x04, 0x40,
+          0x20, 0x01, 0xfd, 0x11, 0x21, 0x04,
+          0x03, 0x40,
+            0x20, 0x05, 0x41, 0x10, 0x4f,
+            0x04, 0x40,
+              0x20, 0x03, 0x20, 0x04, 0xfd, 0x0b, ...encMemArg(0, backingMemIdx, 0n),
+              0x20, 0x03, 0x20, 0x04, 0xfd, 0x0b, ...encMemArg(0, backingMemIdx, 16n),
+              0x20, 0x03, 0x20, 0x04, 0xfd, 0x0b, ...encMemArg(0, backingMemIdx, 32n),
+              0x20, 0x03, 0x20, 0x04, 0xfd, 0x0b, ...encMemArg(0, backingMemIdx, 48n),
+              0x20, 0x03, ...cAddr(64), addOp, 0x21, 0x03,
+              0x20, 0x05, 0x41, 0x10, 0x6b, 0x21, 0x05,
+              0x0c, 0x01,
+            0x0b,
+          0x0b,
+          0x03, 0x40,
+            0x20, 0x05, 0x41, 0x04, 0x4f,
+            0x04, 0x40,
+              0x20, 0x03, 0x20, 0x04, 0xfd, 0x0b, ...encMemArg(0, backingMemIdx, 0n),
+              0x20, 0x03, ...cAddr(16), addOp, 0x21, 0x03,
+              0x20, 0x05, 0x41, 0x04, 0x6b, 0x21, 0x05,
+              0x0c, 0x01,
+            0x0b,
+          0x0b,
+        0x0b,
+        0x03, 0x40,
+          0x20, 0x05,
+          0x04, 0x40,
+            0x20, 0x03, 0x20, 0x01, 0x36, ...encMemArg(0, backingMemIdx, 0n),
+            0x20, 0x03, ...cAddr(4), addOp, 0x21, 0x03,
+            0x20, 0x05, 0x41, 0x01, 0x6b, 0x21, 0x05,
+            0x0c, 0x01,
+          0x0b,
+        0x0b,
+        0x0b,
+      ],
+    });
+    fillU32HelperIdx = fnIdx;
+    return fnIdx;
+  };
 
   const remapFuncIdx = (idx) => rawImportFuncMap.has(idx) ? psCIdx[rawImportFuncMap.get(idx)] : (idx - rawFuncImportCount + funcShift);
   const rewriteOpts = {
@@ -2316,6 +2381,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x20, ...encU32(tLen),
           0xfc, 0x0b, ...encU32(backingMemIdx),
         ];
+      }
+      if (sp.kind === "fill_u32") {
+        return [0x10, ...encU32(getOrAddFillU32Helper())];
       }
       return null;
     } : null;

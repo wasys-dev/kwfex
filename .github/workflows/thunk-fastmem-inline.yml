@@ -135,6 +135,7 @@ jobs:
             --export=c_group_e_blend_4stream_v128 \
             --export=c_group_e_copy_b2b \
             --export=c_group_e_fill_b \
+            --export=c_group_e_fill_u32 \
             --export=c_group_e_stream_xor_v128 \
             --export=simd_xor_private \
             out/group_e_c_consumer.o \
@@ -149,8 +150,22 @@ jobs:
           wasm-validate --enable-memory64 --enable-multi-memory out/group_e_c_mode_d_up64_nocnt.wasm
           wasm-validate --enable-memory64 --enable-multi-memory out/group_e_c_mode_d_up64_sp_nocnt.wasm
           wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/group_e_c_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/group_e_c_mode_d_up32.wasm
           wasm-validate --enable-threads --enable-multi-memory out/group_e_c_mode_d_up32_shared.wasm
           wasm-validate --enable-threads --enable-multi-memory out/group_e_c_mode_d_up32_shared_sp.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/group_e_c_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            for tok in 'v128\.load' 'v128\.store' 'i32x4\.splat' 'memory\.copy' 'memory\.fill'; do
+              grep -qE "$tok" "$wat" || { echo "FAIL: missing $tok in $wat"; exit 1; }
+            done
+          done
+          echo "PASS: Group E WAT verified v128.load/v128.store/i32x4.splat/memory.copy/memory.fill across up64,up64_shared,up32,up32_shared" | tee -a out/group-e-c-summary.txt
           cat out/group-e-c-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
           node --check thunk/fastmem-fex/inline/bench_9arm_v8.mjs
@@ -259,6 +274,7 @@ jobs:
             out/group_e_c_mode_d_up64_nocnt.wasm
             out/group_e_c_mode_d_up64_sp_nocnt.wasm
             out/group_e_c_mode_d_up64_shared.wasm
+            out/group_e_c_mode_d_up32.wasm
             out/group_e_c_mode_d_up32_shared.wasm
             out/group_e_c_mode_d_up32_shared_sp.wasm
             out/syn_mode_d_privimp.wasm

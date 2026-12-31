@@ -46,6 +46,9 @@ extern void back_copy_p2b(uint64_t back_dst, const void *priv_src, int32_t len);
 __attribute__((import_module("kwfex_backing_raw"), import_name("fill_b")))
 extern void back_fill_b(uint64_t dst_off, int32_t byte_val, int32_t len);
 
+__attribute__((import_module("kwfex_backing_raw"), import_name("fill_u32")))
+extern void back_fill_u32(uint64_t dst_off, uint32_t val, int32_t count_u32);
+
 __attribute__((export_name("test_ps_read")))
 int32_t test_ps_read(uint64_t va, int32_t max_bytes, uint64_t *out_off) {
     return gva_ps_read(va, max_bytes, out_off);
@@ -313,6 +316,22 @@ int32_t c_group_e_fill_b(uint64_t dst_va, int32_t byte_val, int32_t total_bytes)
         back_fill_b(d_off, byte_val, n);
         dst_va += (uint64_t)(uint32_t)n;
         rem -= n;
+    }
+    return 0;
+}
+
+__attribute__((export_name("c_group_e_fill_u32")))
+int32_t c_group_e_fill_u32(uint64_t dst_va, uint32_t color, int32_t n_u32) {
+    int32_t rem = n_u32 * 4;
+    while (rem > 0) {
+        uint64_t d_off = 0;
+        int32_t n = gva_ps_write(dst_va, rem, &d_off);
+        if (n < 4) return 1;
+        int32_t chunk_px = n >> 2;
+        back_fill_u32(d_off, color, chunk_px);
+        int32_t chunk_b = chunk_px << 2;
+        dst_va += (uint64_t)(uint32_t)chunk_b;
+        rem -= chunk_b;
     }
     return 0;
 }

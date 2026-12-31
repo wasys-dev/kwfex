@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 /*
  * End-to-end test for real Clang-compiled C (-target wasm32 -O2 -msimd128)
- * consuming kwfex_guestva_raw.page_slice_{read,write,rw} AND in-place lowered
- * kwfex_backing_raw.{load_u32,store_u32,load_v128,store_v128,copy_b2b,fill_b}
- * across UP64, UP64_SHARED, and UP32_SHARED.
+ * consuming kwfex_guestva_raw.page_slice_{read,write,rw,rw3} AND in-place lowered
+ * kwfex_backing_raw.{load_u32,store_u32,load_v128,store_v128,copy_b2b,copy_b2p,copy_p2b,fill_b,fill_u32}
+ * across UP64, UP64_SHARED, UP32, and UP32_SHARED.
  *
  * Strictly labeled: generated_code_and_mock_tlb_parity_only (liveLinuxIntegration: false).
  */
@@ -167,9 +167,17 @@ const expXorHash = sha256Hex(expXor);
 const expBlendHash = sha256Hex(expBlend);
 const expBlend4Hash = sha256Hex(expBlend4);
 
+const expFillU32 = new Uint8Array(5 * 4096);
+{
+  const dvF = new DataView(expFillU32.buffer);
+  for (let i = 0; i < 5 * 4096; i += 4) dvF.setUint32(i, 0xdeadbeef, true);
+}
+const expFillU32Hash = sha256Hex(expFillU32);
+
 const variants = [
   ["up64", { ...DEFAULT_TLB_LAYOUT }, true, false, null],
   ["up64_shared", { ...DEFAULT_TLB_LAYOUT, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, true, true, 128],
+  ["up32", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, false, false, null],
   ["up32_shared", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, false, true, 128],
 ];
 
@@ -177,7 +185,11 @@ const summary = {};
 for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const { c, d } = emitGuestVAVariants(rawBytes, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
   ok(d.report.rawPageSliceImportsLowered === 4, `${label}: lowered all 4 page_slice_* imports (incl. rw3)`);
-  ok(d.report.backingRawImportsLowered === 8 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 8 kwfex_backing_raw.* imports inline (incl. copy_b2p/copy_p2b)`);
+  ok(d.report.backingRawImportsLowered === 9 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 9 kwfex_backing_raw.* imports inline (incl. copy_b2p/copy_p2b/fill_u32)`);
+  ok(d.report.verification.backingDirectSimdLoads >= 1 &&
+     d.report.verification.backingDirectSimdStores >= 6 &&
+     d.report.verification.backingDirectBulkOps >= 4,
+    `${label}: verifier confirms direct backing v128.load (${d.report.verification.backingDirectSimdLoads}), v128.store (${d.report.verification.backingDirectSimdStores}), and bulk ops (${d.report.verification.backingDirectBulkOps})`);
   ok(d.report.emitPageSliceHelpers === true, `${label}: emitPageSliceHelpers capability true`);
   ok(d.report.privateMemIdx === 1 && d.report.backingMemIdx === 0, `${label}: Amendment V1.1 (backing=0, private=1)`);
   if (outDir) {
@@ -277,7 +289,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      inst.exports.test_ps_rw3(vaCow, vaSrc, vaB, 64, OUT_OFF) === 0,
     `${label}: page_slice_rw3 rejects code_flag and COW_RO dst pages`);
 
-  /* 3. Real Clang-compiled copy_b2b & fill_b (direct memory.copy 0 0 / memory.fill 0) */
+  /* 3. Real Clang-compiled copy_b2b, fill_b (direct memory.copy/fill on backing=0), and SIMD fill_u32 */
   host.resetCounters();
   ok(inst.exports.c_group_e_copy_b2b(vaDst, vaSrc, 5 * 4096) === 0 &&
      sha256Hex(host.readPages(vaDst, 5)) === sha256Hex(srcABuf) &&
@@ -286,6 +298,43 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(inst.exports.c_group_e_fill_b(vaDst, 0x3c, 5 * 4096) === 0 &&
      host.readPages(vaDst, 5).every((b) => b === 0x3c),
     `${label}: c_group_e_fill_b exact 5-page fill parity`);
+  host.resetCounters();
+  ok(inst.exports.c_group_e_fill_u32(vaDst, 0xdeadbeef, 5 * 1024) === 0 &&
+     host.cCalls.loads === 0 && host.cCalls.stores === 0 &&
+     sha256Hex(host.readPages(vaDst, 5)) === expFillU32Hash,
+    `${label}: c_group_e_fill_u32 exact 5-page SIMD fill parity with 0 C calls`);
+  for (const cntPx of [0, 1, 3, 5, 19]) {
+    inst.exports.c_group_e_fill_b(vaDst, 0x00, 128);
+    ok(inst.exports.c_group_e_fill_u32(vaDst, 0x11223344, cntPx) === 0,
+      `${label}: c_group_e_fill_u32 odd-tail count=${cntPx} ok`);
+    const p0 = host.readPages(vaDst, 1);
+    const dv0 = new DataView(p0.buffer, p0.byteOffset, p0.byteLength);
+    let tailOk = true;
+    for (let k = 0; k < cntPx; k++) if (dv0.getUint32(k * 4, true) !== 0x11223344) tailOk = false;
+    for (let k = cntPx * 4; k < 128; k++) if (p0[k] !== 0x00) tailOk = false;
+    ok(tailOk, `${label}: c_group_e_fill_u32 odd-tail count=${cntPx} exact bytes & sentinel`);
+  }
+  inst.exports.c_group_e_fill_b(vaDst, 0x00, 2 * 4096);
+  ok(inst.exports.c_group_e_fill_u32(vaDst + 4092n, 0xa1b2c3d4, 21) === 0,
+    `${label}: c_group_e_fill_u32 cross-page split returns 0`);
+  {
+    const p01 = host.readPages(vaDst, 2);
+    const dv01 = new DataView(p01.buffer, p01.byteOffset, p01.byteLength);
+    let xpOk = p01[4091] === 0x00 && p01[4096 + 20 * 4] === 0x00;
+    for (let k = 0; k < 21; k++) if (dv01.getUint32(4092 + k * 4, true) !== 0xa1b2c3d4) xpOk = false;
+    ok(xpOk, `${label}: c_group_e_fill_u32 cross-page split exact 1+20 px parity`);
+  }
+  ok(inst.exports.c_group_e_copy_b2b(vaAliasDst + 64n, vaAliasSrc + 80n, 32) > 0 &&
+     inst.exports.c_group_e_copy_b2b(vaCode + 32n, vaSrc + 32n, 64) > 0 &&
+     inst.exports.c_group_e_copy_b2b(vaCow, vaSrc, 64) > 0 &&
+     inst.exports.c_group_e_fill_b(vaCode + 32n, 0x55, 64) > 0 &&
+     inst.exports.c_group_e_fill_b(vaCow, 0x55, 64) > 0 &&
+     inst.exports.c_group_e_fill_u32(vaCode + 32n, 0x55667788, 16) > 0 &&
+     inst.exports.c_group_e_fill_u32(vaCow, 0x55667788, 16) > 0 &&
+     host.readPages(vaAliasDst, 1).every((b) => b === 0xaa) &&
+     host.readPages(vaCode, 1).every((b) => b === 0x77) &&
+     host.readPages(vaCow, 1).every((b) => b === 0xee),
+    `${label}: copy_b2b/fill_b/fill_u32 reject alias, code_flag, and COW_RO with 0 bytes mutated`);
 
   /* 3b. Page-chunked copy_b2p -> private SIMD transform -> copy_p2b over 5 scattered pages */
   host.resetCounters();
@@ -337,8 +386,11 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(inst.exports.test_ps_read(vaSrc, 64, OUT_OFF) === 0 &&
      inst.exports.test_ps_write(vaDst, 64, OUT_OFF) === 0 &&
      inst.exports.test_ps_rw(vaDst, vaSrc, 64, OUT_OFF) === 0 &&
-     inst.exports.c_group_e_copy_xor_u32(vaDst, vaSrc, 16) > 0,
-    `${label}: unbound tlb_valid=0 rejects read/write/rw/copy_xor`);
+     inst.exports.c_group_e_copy_xor_u32(vaDst, vaSrc, 16) > 0 &&
+     inst.exports.c_group_e_copy_b2b(vaDst, vaSrc, 64) > 0 &&
+     inst.exports.c_group_e_fill_b(vaDst, 0x11, 64) > 0 &&
+     inst.exports.c_group_e_fill_u32(vaDst, 0x11223344, 16) > 0,
+    `${label}: unbound tlb_valid=0 rejects read/write/rw/copy_xor/copy_b2b/fill_b/fill_u32`);
   host.tlbValid = 1;
 
   /* 9. Companion Clang -O2 -msimd128 private-memory XOR */
@@ -421,7 +473,18 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
       `${label}: inline backing[0]=0 completes 5/5 chunks with 0 C calls and exact SHA-256 parity`);
   }
 
-  summary[label] = { ok: true, wasmBytes: d.wasm.length, backingRawCallsLowered: d.report.backingRawCallsLowered, fastChunks, fallbacks, pageSliceCap: 1, safepointModesVerified: ["import", "inline_backing_load"] };
+  summary[label] = {
+    ok: true,
+    wasmBytes: d.wasm.length,
+    backingRawCallsLowered: d.report.backingRawCallsLowered,
+    backingDirectSimdLoads: d.report.verification.backingDirectSimdLoads,
+    backingDirectSimdStores: d.report.verification.backingDirectSimdStores,
+    backingDirectBulkOps: d.report.verification.backingDirectBulkOps,
+    fastChunks,
+    fallbacks,
+    pageSliceCap: 1,
+    safepointModesVerified: ["import", "inline_backing_load"],
+  };
 }
 
 const report = {
@@ -432,4 +495,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_GROUP_E_C_CONSUMER] checks=${checks} variants=up64,up64_shared,up32_shared backing_raw_lowered=${summary.up64.backingRawCallsLowered} alias_overlap=rejected code_flag=rejected cow_ro=rejected tlb_valid0=rejected warm_0_c_calls=true`);
+console.log(`PASS [Z3_GROUP_E_C_CONSUMER] checks=${checks} variants=up64,up64_shared,up32,up32_shared backing_raw_lowered=${summary.up64.backingRawCallsLowered} simd_ld=${summary.up64.backingDirectSimdLoads} simd_st=${summary.up64.backingDirectSimdStores} bulk=${summary.up64.backingDirectBulkOps} alias_overlap=rejected code_flag=rejected cow_ro=rejected tlb_valid0=rejected warm_0_c_calls=true`);
