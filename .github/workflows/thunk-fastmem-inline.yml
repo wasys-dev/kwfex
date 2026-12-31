@@ -278,6 +278,8 @@ jobs:
             --export=portable_dxt1_decode_rgba8888_guestva \
             --export=portable_pcm_mix_f32_to_s16_guestva \
             --export=portable_idct8x8_block_guestva \
+            --export=portable_bc3_dxt5_decode_rgba8888_guestva \
+            --export=portable_lz77_inflate_fixed_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs

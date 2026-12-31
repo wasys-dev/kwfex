@@ -4,16 +4,18 @@
  * Z3_REAL_LIBS_SUITE — Real-World Multi-Library Native-C Adoption Proof &
  * Unified Machine-Readable Capability/Performance Matrix (out/z3-real-libs-summary.json):
  *
- * Covers 8 real-world game/asset/audio/library workloads compiled from pure portable C11 against ONLY
+ * Covers 10 real-world game/asset/audio/library workloads compiled from pure portable C11 against ONLY
  * kwfex_guestva_group_e.h (exact 12 default imports, --max-span-pages=16, dummy_writes=0):
  *   1. Compression (zlib-style)    : adler32, crc32_ieee, lz_match_copy (64 KiB)
  *   2. Image Codec (libpng-style)  : PNG Sub/Up/Avg/Paeth unfilter + rgba_to_gray (256x256)
  *   3. 2D Compositing (pixman)     : Porter-Duff SRC_OVER + atomic 2D preflight (256x256)
  *   4. Text/Web (utf8/b64/sha/json): UTF-8 validate, Base64 round-trip, JSON scan, SHA-256 (64 KiB)
  *   5. Concurrency (libc/pthread)  : ticket-spinlock + atomic bitmask + bounded lock-free queue
- *   6. Game Textures (DXT1/BC1)    : S3TC 4x4 block decoder -> RGBA8888 (256x256, 64x64 blocks)
+ *   6. Game Textures (DXT1/BC1)    : S3TC 4x4 block decoder -> RGBA8888 (256x256, hoisted v128)
  *   7. Audio Mixer (mmdevapi/FMOD) : stereo f32 mix + gain -> saturating i16 (SIMD128 + dual cursor)
- *   8. Video/JPEG (8x8 2D IDCT)    : fixed-point Q10 separable 8x8 IDCT (64 blocks)
+ *   8. Video/JPEG (8x8 2D IDCT)    : fixed-point Q10 separable 8x8 IDCT (64 blocks, SIMD128 i32x4)
+ *   9. Game Textures (BC3/DXT5)    : S3TC 8-level + 6-level alpha + RGB -> RGBA8888 (256x256, v128)
+ *  10. Archive Inflate (RFC 1951)  : fixed-Huffman (BTYPE=01) + stored (BTYPE=00) DEFLATE inflate
  *
  * Across ALL 4 variants (up64, up64_shared, up32, up32_shared):
  *   - Exact SHA-256 / pixel / byte / numeric parity vs scalar & JS reference.
@@ -28,6 +30,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
+import { constants as zlibConst, deflateRawSync } from "node:zlib";
 import { DEFAULT_TLB_LAYOUT, emitGuestVAVariants } from "./guestva_inline_emitter.mjs";
 
 const args = process.argv.slice(2);
@@ -309,6 +312,50 @@ function idct8x8Ref(srcBytes, numBlocks) {
 
 const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 
+function bc3DecodeRef(src, bxCount, byCount) {
+  const stride = bxCount * 16;
+  const out = new Uint8Array(stride * byCount * 4);
+  const dv = new DataView(out.buffer);
+  let si = 0;
+  for (let by = 0; by < byCount; by++) {
+    for (let bx = 0; bx < bxCount; bx++) {
+      const a0 = src[si], a1 = src[si + 1];
+      const ap = new Uint32Array(8);
+      ap[0] = a0; ap[1] = a1;
+      if (a0 > a1) {
+        for (let i = 2; i < 8; i++) ap[i] = Math.floor(((8 - i) * a0 + (i - 1) * a1) / 7);
+      } else {
+        for (let i = 2; i < 6; i++) ap[i] = Math.floor(((6 - i) * a0 + (i - 1) * a1) / 5);
+        ap[6] = 0; ap[7] = 255;
+      }
+      let abits = 0n;
+      for (let i = 0; i < 6; i++) abits |= BigInt(src[si + 2 + i]) << BigInt(i * 8);
+      const c0 = src[si + 8] | (src[si + 9] << 8);
+      const c1 = src[si + 10] | (src[si + 11] << 8);
+      let cbits = (src[si + 12] | (src[si + 13] << 8) | (src[si + 14] << 16) | (src[si + 15] << 24)) >>> 0;
+      si += 16;
+      const p0 = dxt1Rgb565(c0) & 0x00ffffff;
+      const p1 = dxt1Rgb565(c1) & 0x00ffffff;
+      const cp = [
+        p0,
+        p1,
+        dxt1Lerp(p0, p1, 2, 1, 3) & 0x00ffffff,
+        dxt1Lerp(p0, p1, 1, 2, 3) & 0x00ffffff,
+      ];
+      for (let py = 0; py < 4; py++) {
+        for (let px = 0; px < 4; px++) {
+          const alpha = ap[Number(abits & 7n)];
+          const rgba = (cp[cbits & 3] | ((alpha << 24) >>> 0)) >>> 0;
+          dv.setUint32(((by * 4 + py) * stride) + bx * 16 + px * 4, rgba, true);
+          cbits >>>= 2;
+          abits >>= 3n;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 /* Deterministic test payloads */
 const data64k = new Uint8Array(65536);
 for (let i = 0; i < data64k.length; i++) data64k[i] = (i * 131 + 17) & 0xff;
@@ -385,6 +432,47 @@ for (let i = 0; i < IDCT_BLOCKS * 64; i++) {
 }
 const expIdctSha = sha256Hex(idct8x8Ref(idctSrc, IDCT_BLOCKS));
 
+/* 9. BC3/DXT5 64x64 blocks -> 256x256 RGBA8888 (64 KiB src, 256 KiB dst; BOTH a0>a1 & a0<=a1 modes!) */
+const BC3_SRC_BYTES = DXT_BX * DXT_BY * 16;
+const bc3Src = new Uint8Array(BC3_SRC_BYTES);
+for (let i = 0; i < DXT_BX * DXT_BY; i++) {
+  const o = i * 16;
+  bc3Src[o] = (i & 1) ? 240 : 40;
+  bc3Src[o + 1] = (i & 1) ? 20 : 210;
+  for (let k = 2; k < 8; k++) bc3Src[o + k] = (i * 41 + k * 19) & 0xff;
+  const c0 = (i & 1) ? 0xf800 : 0x07e0;
+  const c1 = (i & 1) ? 0x001f : 0xffe0;
+  bc3Src[o + 8] = c0 & 0xff; bc3Src[o + 9] = c0 >> 8;
+  bc3Src[o + 10] = c1 & 0xff; bc3Src[o + 11] = c1 >> 8;
+  bc3Src[o + 12] = (i * 29 + 3) & 0xff;
+  bc3Src[o + 13] = (i * 53 + 7) & 0xff;
+  bc3Src[o + 14] = (i * 97 + 11) & 0xff;
+  bc3Src[o + 15] = (i * 131 + 13) & 0xff;
+}
+const expBc3Sha = sha256Hex(bc3DecodeRef(bc3Src, DXT_BX, DXT_BY));
+
+/* 10. RFC 1951 Fixed-Huffman DEFLATE (real node:zlib Z_FIXED stream: literals, RLE, overlapping matches!) */
+const lzPlain = new Uint8Array(32768);
+const lzMotif = Buffer.from("KWFEX-Z3-FAST-MEM-INLINE-PACK-ARCHIVE-ENTRY-0123456789ABCDEF!");
+for (let i = 0; i < lzPlain.length; i++) {
+  if (i >= 4096 && i < 6144) lzPlain[i] = 0x5a; /* dist=1 RLE run */
+  else if (i >= 8192 && i < 12288) lzPlain[i] = (i * 7 + 3) & 0xff; /* high-entropy literals (0..255) */
+  else lzPlain[i] = lzMotif[i % lzMotif.length];
+}
+const lzComp = new Uint8Array(deflateRawSync(lzPlain, { strategy: zlibConst.Z_FIXED, level: 6 }));
+/* Also build a deterministic stored BTYPE=00 block (uncompressed) to verify both block types! */
+const lzStoredPlain = new Uint8Array(lzPlain.subarray(0, 1024));
+const lzStored = new Uint8Array(5 + lzStoredPlain.length);
+lzStored[0] = 0x01; /* BFINAL=1, BTYPE=00 */
+lzStored[1] = lzStoredPlain.length & 0xff;
+lzStored[2] = (lzStoredPlain.length >> 8) & 0xff;
+const lzNlen = (~lzStoredPlain.length) & 0xffff;
+lzStored[3] = lzNlen & 0xff;
+lzStored[4] = (lzNlen >> 8) & 0xff;
+lzStored.set(lzStoredPlain, 5);
+const expLzSha = sha256Hex(lzPlain);
+const expLzStoredSha = sha256Hex(lzStoredPlain);
+
 /* Direct-mapped DTLB-safe 1 MiB spacing inside one 64 MiB window */
 const VA_DATA64   = 0x80_0100_0000n;
 const VA_LZ       = 0x80_0110_0000n;
@@ -409,6 +497,11 @@ const VA_PCM_S1   = 0x80_0230_0000n;
 const VA_PCM_DST  = 0x80_0240_0000n;
 const VA_IDCT_SRC = 0x80_0250_0000n;
 const VA_IDCT_DST = 0x80_0260_0000n;
+const VA_BC3_SRC  = 0x80_0270_0000n;
+const VA_BC3_DST  = 0x80_0280_0000n;
+const VA_LZ_IN    = 0x80_0290_0000n;
+const VA_LZ_OUT   = 0x80_02a0_0000n;
+const VA_LZ_ST_IN = 0x80_02b0_0000n;
 
 let checks = 0;
 const ok = (c, m) => { assert.ok(c, m); checks++; };
@@ -475,6 +568,14 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     h.mapRange(VA_IDCT_SRC, IDCT_BLOCKS * 128);
     h.writeBytes(VA_IDCT_SRC, idctSrc);
     h.mapRange(VA_IDCT_DST, IDCT_BLOCKS * 128);
+    h.mapRange(VA_BC3_SRC, BC3_SRC_BYTES);
+    h.writeBytes(VA_BC3_SRC, bc3Src);
+    h.mapRange(VA_BC3_DST, IMG_BYTES);
+    h.mapRange(VA_LZ_IN, Math.max(4096, lzComp.length));
+    h.writeBytes(VA_LZ_IN, lzComp);
+    h.mapRange(VA_LZ_OUT, 65536);
+    h.mapRange(VA_LZ_ST_IN, Math.max(4096, lzStored.length));
+    h.writeBytes(VA_LZ_ST_IN, lzStored);
   }
 
   /* 1. Compression (zlib-style): Adler-32 + CRC-32 + overlapping LZ match copy */
@@ -604,6 +705,36 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const idctBaseUs = measureMedianUs(() => ex1.portable_idct8x8_block_guestva(VA_IDCT_DST, VA_IDCT_SRC, IDCT_BLOCKS));
   const idctFastUs = measureMedianUs(() => ex.portable_idct8x8_block_guestva(VA_IDCT_DST, VA_IDCT_SRC, IDCT_BLOCKS));
 
+  /* 9. Game Textures (BC3/DXT5 -> 256x256 RGBA8888, 8-level & 6-level alpha + RGB, SHA-256 exact) */
+  ok(ex.portable_bc3_dxt5_decode_rgba8888_guestva(VA_BC3_DST, BigInt(DXT_BX * 16), VA_BC3_SRC, DXT_BX, DXT_BY) === 0 &&
+     sha256Hex(h16.readBytes(VA_BC3_DST, IMG_BYTES)) === expBc3Sha,
+    `${label} bc3_dxt5: 64x64 blocks -> RGBA8888 SHA-256 exact`);
+  ok(ex.portable_bc3_dxt5_decode_rgba8888_guestva(VA_COW_RECT, BigInt(DXT_BX * 16), VA_BC3_SRC, DXT_BX, DXT_BY) === -5 &&
+     ex.portable_bc3_dxt5_decode_rgba8888_guestva(VA_CODE_RECT, BigInt(DXT_BX * 16), VA_BC3_SRC, DXT_BX, DXT_BY) === -6 &&
+     h16.readBytes(VA_COW_RECT, 4096).every((b) => b === 0x11) &&
+     h16.readBytes(VA_CODE_RECT, 4096).every((b) => b === 0x22),
+    `${label} bc3_dxt5: last-row COW_RO=-5 / code_flag=-6 zero partial mutation`);
+  const bc3BaseUs = measureMedianUs(() => ex1.portable_bc3_dxt5_decode_rgba8888_guestva(VA_BC3_DST, BigInt(DXT_BX * 16), VA_BC3_SRC, DXT_BX, DXT_BY));
+  const bc3FastUs = measureMedianUs(() => ex.portable_bc3_dxt5_decode_rgba8888_guestva(VA_BC3_DST, BigInt(DXT_BX * 16), VA_BC3_SRC, DXT_BX, DXT_BY));
+
+  /* 10. Archive Inflate (RFC 1951 fixed-Huffman BTYPE=01 via node:zlib Z_FIXED + stored BTYPE=00!) */
+  ok((lzComp[0] & 6) === 2, `${label} lz77_inflate: node:zlib Z_FIXED produced BTYPE=01`);
+  ok(ex.portable_lz77_inflate_fixed_guestva(VA_LZ_OUT, 65536, VA_LZ_IN, lzComp.length, 64) === 0 &&
+     pDv.getInt32(64, true) === lzPlain.length &&
+     sha256Hex(h16.readBytes(VA_LZ_OUT, lzPlain.length)) === expLzSha,
+    `${label} lz77_inflate: 32 KiB fixed-Huffman (RLE + overlaps + literals) SHA-256 exact`);
+  ok(ex.portable_lz77_inflate_fixed_guestva(VA_LZ_OUT, 65536, VA_LZ_ST_IN, lzStored.length, 64) === 0 &&
+     pDv.getInt32(64, true) === lzStoredPlain.length &&
+     sha256Hex(h16.readBytes(VA_LZ_OUT, lzStoredPlain.length)) === expLzStoredSha,
+    `${label} lz77_inflate: 1 KiB stored BTYPE=00 block SHA-256 exact`);
+  ok(ex.portable_lz77_inflate_fixed_guestva(VA_COW_RECT + BigInt(IMG_BYTES - 8192), 8192, VA_LZ_IN, lzComp.length, 64) === -5 &&
+     ex.portable_lz77_inflate_fixed_guestva(VA_CODE_RECT + BigInt(IMG_BYTES - 8192), 8192, VA_LZ_IN, lzComp.length, 64) === -6 &&
+     h16.readBytes(VA_COW_RECT + BigInt(IMG_BYTES - 8192), 4096).every((b) => b === 0x11) &&
+     h16.readBytes(VA_CODE_RECT + BigInt(IMG_BYTES - 8192), 4096).every((b) => b === 0x22),
+    `${label} lz77_inflate: last-page COW_RO=-5 / code_flag=-6 zero partial mutation`);
+  const lzBaseUs = measureMedianUs(() => ex1.portable_lz77_inflate_fixed_guestva(VA_LZ_OUT, 65536, VA_LZ_IN, lzComp.length, 64));
+  const lzFastUs = measureMedianUs(() => ex.portable_lz77_inflate_fixed_guestva(VA_LZ_OUT, 65536, VA_LZ_IN, lzComp.length, 64));
+
   ok(h16.stores === 0 && h1.stores === 0, `${label}: zero host fallback dummy stores`);
   results[label] = {
     shared,
@@ -617,18 +748,20 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
       text_utf8_64k: { span1ScalarUs: utf8BaseUs, span16V128Us: utf8FastUs, speedup: Number((utf8BaseUs / utf8FastUs).toFixed(2)) },
       crypto_sha256_64k: { span16Us: shaFastUs },
       pthread_queue_128ops: { span16Us: qFastUs },
-      dxt1_decode_256x256: { span1Us: dxtBaseUs, span16Us: dxtFastUs, speedup: Number((dxtBaseUs / dxtFastUs).toFixed(2)), sha256: expDxtSha.slice(0, 16) },
+      dxt1_decode_256x256: { span1Us: dxtBaseUs, span16V128Us: dxtFastUs, speedup: Number((dxtBaseUs / dxtFastUs).toFixed(2)), sha256: expDxtSha.slice(0, 16) },
       pcm_mix_f32_to_s16_16k: { span1ScalarUs: pcmBaseUs, span16V128Us: pcmFastUs, speedup: Number((pcmBaseUs / pcmFastUs).toFixed(2)) },
-      idct8x8_64blocks: { span1Us: idctBaseUs, span16Us: idctFastUs, speedup: Number((idctBaseUs / idctFastUs).toFixed(2)), sha256: expIdctSha.slice(0, 16) },
+      idct8x8_64blocks: { span1Us: idctBaseUs, span16V128Us: idctFastUs, speedup: Number((idctBaseUs / idctFastUs).toFixed(2)), sha256: expIdctSha.slice(0, 16) },
+      bc3_dxt5_decode_256x256: { span1Us: bc3BaseUs, span16V128Us: bc3FastUs, speedup: Number((bc3BaseUs / bc3FastUs).toFixed(2)), sha256: expBc3Sha.slice(0, 16) },
+      lz77_inflate_fixed_32k: { span1Us: lzBaseUs, span16Us: lzFastUs, speedup: Number((lzBaseUs / lzFastUs).toFixed(2)), compressedBytes: lzComp.length, sha256: expLzSha.slice(0, 16) },
     },
   };
 }
 
 const report = {
-  schema: "kwfex-z3-real-libs-summary/v2",
+  schema: "kwfex-z3-real-libs-summary/v3",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  workloadCount: 8,
+  workloadCount: 10,
   maxSpanPages: 16,
   checks,
   variants: results,
@@ -638,14 +771,16 @@ if (reportOut) {
   writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 }
 console.log(
-  `PASS [Z3_REAL_LIBS_SUITE] workloads=8 checks=${checks} imports=12 dummy_writes=0 code_flag_violations=0 ` +
+  `PASS [Z3_REAL_LIBS_SUITE] workloads=10 checks=${checks} imports=12 dummy_writes=0 code_flag_violations=0 ` +
   `zlib_adler=${results.up64.families.zlib_adler32_64k.speedup}x/${results.up32.families.zlib_adler32_64k.speedup}x ` +
   `libpng_gray=${results.up64.families.libpng_gray_256x256.speedup}x/${results.up32.families.libpng_gray_256x256.speedup}x ` +
   `pixman_over=${results.up64.families.pixman_src_over_256x256.speedup}x/${results.up32.families.pixman_src_over_256x256.speedup}x ` +
   `utf8=${results.up64.families.text_utf8_64k.speedup}x/${results.up32.families.text_utf8_64k.speedup}x ` +
-  `dxt1=${results.up64.families.dxt1_decode_256x256.span16Us}us(${results.up64.families.dxt1_decode_256x256.speedup}x) ` +
+  `dxt1=${results.up64.families.dxt1_decode_256x256.span16V128Us}us(${results.up64.families.dxt1_decode_256x256.speedup}x) ` +
+  `bc3=${results.up64.families.bc3_dxt5_decode_256x256.span16V128Us}us(${results.up64.families.bc3_dxt5_decode_256x256.speedup}x) ` +
   `pcm_mix=${results.up64.families.pcm_mix_f32_to_s16_16k.speedup}x/${results.up32.families.pcm_mix_f32_to_s16_16k.speedup}x ` +
-  `idct8x8=${results.up64.families.idct8x8_64blocks.span16Us}us(${results.up64.families.idct8x8_64blocks.speedup}x) ` +
+  `idct8x8=${results.up64.families.idct8x8_64blocks.span16V128Us}us(${results.up64.families.idct8x8_64blocks.speedup}x) ` +
+  `lz77=${results.up64.families.lz77_inflate_fixed_32k.span16Us}us(${results.up64.families.lz77_inflate_fixed_32k.speedup}x) ` +
   `sha256_64k=${results.up64.families.crypto_sha256_64k.span16Us}us ` +
   `queue128=${results.up64.families.pthread_queue_128ops.span16Us}us ` +
   `variants=up64,up64_shared,up32,up32_shared`,
