@@ -2031,8 +2031,10 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
       CachedBytes64, ConstantInt::get(I64, 4), "page.slice.inner.cache.has.element");
   Value *CacheDstMatches = CacheCheckBuilder.CreateICmpEQ(
       CachedDstVA, DstVA, "page.slice.inner.cache.dst.matches");
+  Value *CacheValidAndHasElement = CacheCheckBuilder.CreateAnd(
+      CacheValid, CacheHasElement, "page.slice.inner.cache.valid.and.has.element");
   Value *CacheMatches = CacheCheckBuilder.CreateAnd(
-      CacheValid, CacheHasElement, CacheDstMatches,
+      CacheValidAndHasElement, CacheDstMatches,
       "page.slice.inner.cache.dst.valid");
   if (Shape.Src.valid()) {
     Value *CacheSrcMatches = CacheCheckBuilder.CreateICmpEQ(
