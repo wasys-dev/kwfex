@@ -360,6 +360,9 @@ jobs:
             --export=portable_kdf_sha256_guestva \
             --export=portable_radix_sort_lsd64k_guestva \
             --export=portable_fft1024_v128_guestva \
+            --export=portable_x25519_guestva \
+            --export=portable_gaussian5_rgba_v128_guestva \
+            --export=portable_bitset_ops_v128_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -703,6 +706,12 @@ jobs:
           done
           echo "PASS: backing_v64 WAT verified v128.load64_zero + v128.store64_lane (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/backing-v64-contract-summary.txt
           cat out/backing-v64-contract-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_x25519_conv2d_bitset_lto.mjs
+          node thunk/fastmem-fex/inline/test_x25519_conv2d_bitset_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/x25519-conv2d-bitset-lto-report.json | tee out/x25519-conv2d-bitset-lto-summary.txt
+          cat out/x25519-conv2d-bitset-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
