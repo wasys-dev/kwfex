@@ -64,10 +64,20 @@ for (const name of exports) {
     `${name} implementation call is missing from its internal call graph`);
   const count = (pattern) => reachable.reduce((total, fn) =>
     total + [...fn.body.matchAll(new RegExp(pattern.source, pattern.flags))].length, 0);
+  const laneSources = reachable.map((fn) => {
+    const inFunction = (pattern) => [...fn.body.matchAll(
+      new RegExp(pattern.source, pattern.flags))].length;
+    return {
+      function: `$${fn.name}`,
+      extract_lane: inFunction(/\b[a-z0-9]+\.extract_lane(?:_[su])?\b/g),
+      replace_lane: inFunction(/\b[a-z0-9]+\.replace_lane\b/g),
+    };
+  }).filter((entry) => entry.extract_lane || entry.replace_lane);
   const row = {
     export: name,
     implementation: `$${implementation}`,
     reachable_functions: reachable.map((fn) => `$${fn.name}`),
+    lane_sources: laneSources,
     v128_loads: count(/\bv128\.load[a-z0-9_.]*/g),
     v128_stores: count(/\bv128\.store[a-z0-9_.]*/g),
     simd_ops: count(/\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_.]+/g),
@@ -76,6 +86,11 @@ for (const name of exports) {
     memory_copies: count(/\bmemory\.copy\b/g),
     memory_fills: count(/\bmemory\.fill\b/g),
   };
+  const marker = isWineAudit ? "WINE_AUTO_E_SIMD_FUNCTION_WAT" : "GUESTVA_SIMD_FUNCTION_WAT";
+  const laneSourceText = laneSources.length
+    ? laneSources.map((entry) => `${entry.function}:${entry.extract_lane}/${entry.replace_lane}`).join(",")
+    : "none";
+  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} lane_sources=${laneSourceText}`);
   assert(row.extract_lane === 0 && row.replace_lane === 0,
     `${name} contains scalarized SIMD lane operations`);
   if (name === "kwfex_guestva_portable_copy_u32") {
@@ -98,8 +113,6 @@ for (const name of exports) {
       `${name} must contain vector backing loads and stores`);
   }
   rows.push(row);
-  const marker = isWineAudit ? "WINE_AUTO_E_SIMD_FUNCTION_WAT" : "GUESTVA_SIMD_FUNCTION_WAT";
-  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane}`);
 }
 if (exports.includes("kwfex_guestva_portable_over_u32") &&
     exports.includes("kwfex_guestva_premul_alpha_u32")) {
