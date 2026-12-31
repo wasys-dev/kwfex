@@ -139,11 +139,11 @@ jobs:
             -Wall -Wextra -Werror -S -emit-llvm \
             thunk/fastmem-fex/frontend/guestva_auto_hoist_case.c -o "$out/auto-hoist.ll"
           KWFEX_GUESTVA_REPORT="$out/auto-d0-provenance.json" \
-            opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -passes=kwfex-guestva-lower -S "$out/auto-hoist.ll" \
             -o "$out/auto-d0-markers.ll" 2>"$out/auto-d0.log"
           KWFEX_GUESTVA_REPORT="$out/auto-hoist-provenance.json" \
-          opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -passes=kwfex-guestva-hoist-page-slice,kwfex-guestva-lower \
             -S "$out/auto-hoist.ll" -o "$out/auto-hoist-markers.ll" \
             2>"$out/auto-hoist.log"

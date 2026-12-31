@@ -4,10 +4,13 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Instructions.h"
@@ -475,12 +478,22 @@ bool isZeroGuard(Value *Condition, Argument *&Count, bool &BodyOnTrue) {
   return true;
 }
 
-bool matchRotatedPageSliceLoop(Function &F, PageSliceLoop &Out,
+bool hasConstantByteOffset(const GetElementPtrInst *GEP, const DataLayout &DL,
+                           uint64_t Expected) {
+  if (GEP->getNumIndices() != 1) return false;
+  const unsigned IndexBits = DL.getIndexSizeInBits(GEP->getPointerAddressSpace());
+  APInt Offset(IndexBits, 0);
+  return GEP->accumulateConstantOffset(DL, Offset) &&
+         Offset == APInt(IndexBits, Expected);
+}
+
+bool matchRotatedPageSliceLoop(Function &F, const DataLayout &DL,
+                               PageSliceLoop &Out,
                                std::string &Reason) {
   SmallVector<BasicBlock *, 8> Blocks;
   for (BasicBlock &BB : F) Blocks.push_back(&BB);
-  if (Blocks.size() != 3) {
-    Reason = "rotated_loop_requires_three_blocks";
+  if (Blocks.size() != 3 && Blocks.size() != 4) {
+    Reason = "rotated_loop_requires_three_or_four_blocks";
     return false;
   }
 
@@ -498,8 +511,10 @@ bool matchRotatedPageSliceLoop(Function &F, PageSliceLoop &Out,
     return false;
   }
 
-  BasicBlock *Preheader = nullptr;
+  BasicBlock *Guard = nullptr;
+  BasicBlock *GuardTarget = nullptr;
   BasicBlock *Body = nullptr;
+  BasicBlock *Preheader = nullptr;
   Argument *Count = nullptr;
   for (BasicBlock *BB : Blocks) {
     if (BB == Exit) continue;
@@ -511,17 +526,73 @@ bool matchRotatedPageSliceLoop(Function &F, PageSliceLoop &Out,
       BasicBlock *CandidateBody = Branch->getSuccessor(BodyOnTrue ? 0 : 1);
       BasicBlock *CandidateExit = Branch->getSuccessor(BodyOnTrue ? 1 : 0);
       if (CandidateBody != Exit && CandidateExit == Exit &&
-          CandidateBody != BB) {
-        Preheader = BB;
-        Body = CandidateBody;
+          CandidateBody != BB && BB == &F.getEntryBlock()) {
+        Guard = BB;
+        GuardTarget = CandidateBody;
         Count = GuardCount;
       }
       break;
     }
   }
-  if (!Preheader || !Body || !Count) {
+  if (!Guard || !GuardTarget || !Count) {
     Reason = "missing_count_zero_entry_guard";
     return false;
+  }
+
+  bool HasSetupBlock = Blocks.size() == 4;
+  if (HasSetupBlock) {
+    auto *SetupBranch = dyn_cast<BranchInst>(GuardTarget->getTerminator());
+    if (!SetupBranch || !SetupBranch->isUnconditional()) {
+      Reason = "optional_preheader_must_branch_unconditionally";
+      return false;
+    }
+    Preheader = GuardTarget;
+    Body = SetupBranch->getSuccessor(0);
+    unsigned SetupPredCount = 0;
+    bool GuardIsSetupPred = false;
+    for (BasicBlock *Pred : predecessors(Preheader)) {
+      ++SetupPredCount;
+      GuardIsSetupPred = Pred == Guard;
+    }
+    if (SetupPredCount != 1 || !GuardIsSetupPred || Body == Exit ||
+        Body == Guard || Body == Preheader) {
+      Reason = "optional_preheader_cfg_mismatch";
+      return false;
+    }
+  } else {
+    Preheader = Guard;
+    Body = GuardTarget;
+  }
+
+  unsigned BodyPredCount = 0;
+  bool HasPreheaderPred = false;
+  bool HasBackedgePred = false;
+  for (BasicBlock *Pred : predecessors(Body)) {
+    ++BodyPredCount;
+    HasPreheaderPred |= Pred == Preheader;
+    HasBackedgePred |= Pred == Body;
+  }
+  if (BodyPredCount != 2 || !HasPreheaderPred || !HasBackedgePred) {
+    Reason = "loop_body_cfg_mismatch";
+    return false;
+  }
+
+  for (Instruction &I : *Guard) {
+    if (&I == Guard->getTerminator() || isa<DbgInfoIntrinsic>(&I)) continue;
+    if (!isa<ICmpInst>(&I) && !isa<CastInst>(&I) &&
+        !isa<BinaryOperator>(&I)) {
+      Reason = "entry_guard_contains_memory_or_side_effect";
+      return false;
+    }
+  }
+  if (HasSetupBlock) {
+    for (Instruction &I : *Preheader) {
+      if (&I == Preheader->getTerminator() || isa<DbgInfoIntrinsic>(&I)) continue;
+      if (!isa<CastInst>(&I) && !isa<BinaryOperator>(&I)) {
+        Reason = "preheader_contains_memory_or_side_effect";
+        return false;
+      }
+    }
   }
 
   auto *Latch = dyn_cast<BranchInst>(Body->getTerminator());
@@ -613,14 +684,6 @@ bool matchRotatedPageSliceLoop(Function &F, PageSliceLoop &Out,
     return false;
   }
 
-  for (Instruction &I : *Preheader) {
-    if (&I == Preheader->getTerminator() || isa<DbgInfoIntrinsic>(&I)) continue;
-    if (!isa<ICmpInst>(&I) && !isa<CastInst>(&I) &&
-        !isa<BinaryOperator>(&I)) {
-      Reason = "preheader_contains_memory_or_side_effect";
-      return false;
-    }
-  }
   for (Instruction &I : *Exit)
     if (!isa<ReturnInst>(&I) && !isa<DbgInfoIntrinsic>(&I)) {
       Reason = "exit_block_contains_extra_instruction";
@@ -640,14 +703,7 @@ bool matchRotatedPageSliceLoop(Function &F, PageSliceLoop &Out,
     auto *Root = dyn_cast<Argument>(Phi.getIncomingValue(PreIndex));
     auto *Step = dyn_cast<GetElementPtrInst>(Phi.getIncomingValue(BackIndex));
     if (!Root || pointerAS(Root) != 1 || !Step ||
-        Step->getPointerOperand() != &Phi ||
-        !Step->getSourceElementType()->isIntegerTy(32) ||
-        Step->getNumIndices() != 1) {
-      Reason = "guest_pointer_phi_not_unit_stride";
-      return false;
-    }
-    auto *One = dyn_cast<ConstantInt>(Step->getOperand(1));
-    if (!One || !One->isOne()) {
+        Step->getPointerOperand() != &Phi || !hasConstantByteOffset(Step, DL, 4)) {
       Reason = "guest_pointer_phi_not_unit_stride";
       return false;
     }
@@ -719,9 +775,7 @@ bool matchRotatedPageSliceLoop(Function &F, PageSliceLoop &Out,
   bool HasPointerIv = !PointerRoots.empty();
   if (HasPointerIv) {
     for (GetElementPtrInst *GEP : AccessGEPs) {
-      auto *Zero = GEP->getNumIndices() == 1
-          ? dyn_cast<ConstantInt>(GEP->getOperand(1)) : nullptr;
-      if (!Zero || !Zero->isZero() || !PointerRoots.count(
+      if (!hasConstantByteOffset(GEP, DL, 0) || !PointerRoots.count(
               dyn_cast<PHINode>(GEP->getPointerOperand()))) {
         Reason = "pointer_iv_access_has_nonzero_or_ambiguous_offset";
         return false;
@@ -830,10 +884,11 @@ bool matchRotatedPageSliceLoop(Function &F, PageSliceLoop &Out,
   return true;
 }
 
-bool matchPageSliceLoop(Function &F, PageSliceLoop &Out, std::string &Reason) {
+bool matchPageSliceLoop(Function &F, const DataLayout &DL, PageSliceLoop &Out,
+                        std::string &Reason) {
   if (matchUnrotatedPageSliceLoop(F, Out)) return true;
   Out = PageSliceLoop{};
-  return matchRotatedPageSliceLoop(F, Out, Reason);
+  return matchRotatedPageSliceLoop(F, DL, Out, Reason);
 }
 
 FunctionCallee addWasmImport(Module &M, StringRef Symbol, StringRef ImportModule,
@@ -1009,7 +1064,7 @@ public:
       if (F.isDeclaration()) continue;
       PageSliceLoop Shape;
       std::string SkipReason;
-      if (!matchPageSliceLoop(F, Shape, SkipReason)) {
+      if (!matchPageSliceLoop(F, M.getDataLayout(), Shape, SkipReason)) {
         bool HasGuestStore = false;
         for (Instruction &I : instructions(F))
           if (auto *Store = dyn_cast<StoreInst>(&I))
