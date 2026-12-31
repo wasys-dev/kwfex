@@ -232,6 +232,12 @@ jobs:
             --export=portable_png_avg_rgba_guestva \
             --export=portable_png_paeth_rgba_guestva \
             --export=portable_adler32_v128_guestva \
+            --export=portable_pcm_i16_to_f32_scalar_guestva \
+            --export=portable_pcm_i16_to_f32_v128_guestva \
+            --export=portable_pcm_f32_mix_i16_scalar_guestva \
+            --export=portable_pcm_f32_mix_i16_v128_guestva \
+            --export=portable_ascii_tolower_scalar_guestva \
+            --export=portable_ascii_tolower_v128_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -245,7 +251,7 @@ jobs:
           wasm2wat --enable-memory64 --enable-multi-memory out/portable_group_e_mode_d_up64.wasm > out/portable_group_e_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/portable_group_e_mode_d_up32.wasm > out/portable_group_e_mode_d_up32.wat
           for w in out/portable_group_e_mode_d_up64.wat out/portable_group_e_mode_d_up32.wat; do
-            for tok in 'v128\.load' 'v128\.store' 'v128\.xor' 'v128\.any_true' 'i8x16\.add' 'i8x16\.bitmask' 'i8x16\.eq' 'i8x16\.shuffle' 'i8x16\.avgr_u' 'i16x8\.extadd_pairwise_i8x16_u' 'i32x4\.dot_i16x8_s'; do
+            for tok in 'v128\.load' 'v128\.store' 'v128\.xor' 'v128\.any_true' 'i8x16\.add' 'i8x16\.bitmask' 'i8x16\.eq' 'i8x16\.shuffle' 'i8x16\.avgr_u' 'i8x16\.lt_u' 'i16x8\.extadd_pairwise_i8x16_u' 'i32x4\.dot_i16x8_s' 'f32x4\.convert_i32x4_s' 'i32x4\.trunc_sat_f32x4_s' 'i16x8\.narrow_i32x4_s'; do
               grep -qE "$tok" "$w" || { echo "FAIL: missing $tok in $w"; exit 1; }
             done
           done

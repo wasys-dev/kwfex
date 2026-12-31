@@ -696,6 +696,116 @@ for (const [label, layout, isMem64] of variants) {
   const adlV128 = measure(() => ex.portable_adler32_v128_guestva(vaAd2, 32768, outPtr), 15, 60);
   ex.kwfex_inline_unbind_tlb();
 
+  /* 11. PCM Audio Pipeline (i16->f32, f32 mix->sat i16) & Branchless ASCII tolower (SIMD128). */
+  const vaPcmI16 = 0x80_0170_0000n, vaPcmF32A = 0x80_0180_0000n, vaPcmF32B = 0x80_0190_0000n, vaPcmOutI16 = 0x80_01a0_0000n;
+  const vaTxtSrc = 0x80_01b0_0000n, vaTxtDst = 0x80_01c0_0000n;
+  const pI16Base = h.allocContig(8), pFA = h.allocContig(16), pFB = h.allocContig(16), pOI16 = h.allocContig(8);
+  const txtSBase = h.allocContig(8), txtDBase = h.allocContig(8);
+  for (let p = 0; p < 8; p++) {
+    h.mapPage(vaPcmI16 + BigInt(p) * PAGE_SIZE, pI16Base + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaPcmOutI16 + BigInt(p) * PAGE_SIZE, pOI16 + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaTxtSrc + BigInt(p) * PAGE_SIZE, txtSBase + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaTxtDst + BigInt(p) * PAGE_SIZE, txtDBase + BigInt(p) * PAGE_SIZE, { write: true });
+  }
+  for (let p = 0; p < 16; p++) {
+    h.mapPage(vaPcmF32A + BigInt(p) * PAGE_SIZE, pFA + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaPcmF32B + BigInt(p) * PAGE_SIZE, pFB + BigInt(p) * PAGE_SIZE, { write: true });
+  }
+
+  /* 11a. portable_pcm_i16_to_f32_v128_guestva (exact IEEE-754 parity vs scalar & JS ref) */
+  const nSmp = 16384;
+  const pcmI16 = new Int16Array(nSmp);
+  pcmI16[0] = -32768; pcmI16[1] = -1; pcmI16[2] = 0; pcmI16[3] = 1; pcmI16[4] = 32767;
+  for (let i = 5; i < nSmp; i++) pcmI16[i] = ((i * 25173 + 13849) & 0xffff) - 32768;
+  const pcmF32Exp = new Float32Array(nSmp);
+  for (let i = 0; i < nSmp; i++) pcmF32Exp[i] = Math.fround(pcmI16[i] * (1.0 / 32768.0));
+  h.writeBytes(vaPcmI16, new Uint8Array(pcmI16.buffer));
+  for (const cnt of [1, 7, 8, 15, nSmp]) {
+    ok(ex.portable_pcm_i16_to_f32_v128_guestva(vaPcmF32A, vaPcmI16, cnt) === 0 &&
+       Buffer.compare(h.readBytes(vaPcmF32A, cnt * 4), new Uint8Array(pcmF32Exp.buffer, 0, cnt * 4)) === 0,
+      `${label}: pcm_i16_to_f32_v128 cnt=${cnt} bit-exact IEEE-754`);
+  }
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_pcm_i16_to_f32_v128_guestva(vaPcmI16 + 4n, vaPcmI16, 64) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: pcm_i16_to_f32_v128 alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_pcm_i16_to_f32_v128_guestva(vaSetCow, vaPcmI16, 4 * 1024) === -5 &&
+     ex.portable_pcm_i16_to_f32_v128_guestva(vaSetCode, vaPcmI16, 3 * 1024) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: pcm_i16_to_f32_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  /* 11b. portable_pcm_f32_mix_i16_v128_guestva (incl. clip, NaN->0, +/-Inf, read-read alias) */
+  const mixA = new Float32Array(nSmp), mixB = new Float32Array(nSmp);
+  for (let i = 0; i < nSmp; i++) {
+    mixA[i] = pcmF32Exp[i];
+    mixB[i] = Math.fround(((i % 17) - 8) * 0.25);
+  }
+  mixA[0] = -2.5; mixB[0] = -1.0; /* clip to -32768 */
+  mixA[1] = 2.5;  mixB[1] = 1.0;  /* clip to 32767 */
+  mixA[2] = NaN;  mixB[2] = 0.5;  /* NaN -> 0 */
+  mixA[3] = Infinity; mixB[3] = 0.0; /* +Inf -> 32767 */
+  mixA[4] = -Infinity; mixB[4] = 0.0; /* -Inf -> -32768 */
+  h.writeBytes(vaPcmF32A, new Uint8Array(mixA.buffer));
+  h.writeBytes(vaPcmF32B, new Uint8Array(mixB.buffer));
+  const gaVal = Math.fround(0.75), gbVal = Math.fround(0.5);
+  for (const cnt of [1, 7, 8, 15, nSmp]) {
+    ok(ex.portable_pcm_f32_mix_i16_scalar_guestva(vaPcmOutI16, vaPcmF32A, vaPcmF32B, cnt, gaVal, gbVal) === 0,
+      `${label}: pcm_mix scalar cnt=${cnt} ok`);
+    const scalarMixBytes = h.readBytes(vaPcmOutI16, cnt * 2);
+    ok(ex.portable_pcm_f32_mix_i16_v128_guestva(vaPcmOutI16, vaPcmF32A, vaPcmF32B, cnt, gaVal, gbVal) === 0 &&
+       Buffer.compare(h.readBytes(vaPcmOutI16, cnt * 2), scalarMixBytes) === 0,
+      `${label}: pcm_mix v128 cnt=${cnt} bit-exact vs scalar (incl. NaN/Inf/clip)`);
+  }
+  ok(ex.portable_pcm_f32_mix_i16_v128_guestva(vaPcmOutI16, vaPcmF32A, vaPcmF32A, 128, gaVal, gbVal) === 0,
+    `${label}: pcm_mix read-read alias (a==b) allowed`);
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_pcm_f32_mix_i16_v128_guestva(vaPcmF32A + 4n, vaPcmF32A, vaPcmF32B, 64, gaVal, gbVal) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: pcm_mix dst-vs-src alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_pcm_f32_mix_i16_v128_guestva(vaSetCow, vaPcmF32A, vaPcmF32B, 8 * 1024, gaVal, gbVal) === -5 &&
+     ex.portable_pcm_f32_mix_i16_v128_guestva(vaSetCode, vaPcmF32A, vaPcmF32B, 6 * 1024, gaVal, gbVal) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: pcm_mix COW_RO/code_flag fail-closed (0 mutated)`);
+
+  /* 11c. portable_ascii_tolower_v128_guestva (all 256 byte values + 32 KiB UTF-8/mixed parity + alias) */
+  const txtLen = 32768;
+  const txtSrc = new Uint8Array(txtLen);
+  const txtExp = new Uint8Array(txtLen);
+  for (let i = 0; i < txtLen; i++) {
+    const ch = i & 0xff;
+    txtSrc[i] = ch;
+    txtExp[i] = (ch >= 65 && ch <= 90) ? (ch | 0x20) : ch;
+  }
+  h.writeBytes(vaTxtSrc, txtSrc);
+  for (const len of [1, 15, 16, 63, 64, txtLen]) {
+    ok(ex.portable_ascii_tolower_v128_guestva(vaTxtDst, vaTxtSrc, len) === 0 &&
+       Buffer.compare(h.readBytes(vaTxtDst, len), txtExp.subarray(0, len)) === 0,
+      `${label}: ascii_tolower_v128 len=${len} bit-exact (preserves 0x80..0xff)`);
+  }
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_ascii_tolower_v128_guestva(vaTxtDst + 4n, vaTxtDst, 64) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: ascii_tolower_v128 alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_ascii_tolower_v128_guestva(vaSetCow, vaTxtSrc, 4 * 4096) === -5 &&
+     ex.portable_ascii_tolower_v128_guestva(vaSetCode, vaTxtSrc, 3 * 4096) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: ascii_tolower_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const pcmCvtScalar = measure(() => ex.portable_pcm_i16_to_f32_scalar_guestva(vaPcmF32A, vaPcmI16, nSmp), 15, 60);
+  const pcmCvtV128 = measure(() => ex.portable_pcm_i16_to_f32_v128_guestva(vaPcmF32A, vaPcmI16, nSmp), 15, 60);
+  const pcmMixScalar = measure(() => ex.portable_pcm_f32_mix_i16_scalar_guestva(vaPcmOutI16, vaPcmF32A, vaPcmF32B, nSmp, gaVal, gbVal), 15, 60);
+  const pcmMixV128 = measure(() => ex.portable_pcm_f32_mix_i16_v128_guestva(vaPcmOutI16, vaPcmF32A, vaPcmF32B, nSmp, gaVal, gbVal), 15, 60);
+  const tolScalar = measure(() => ex.portable_ascii_tolower_scalar_guestva(vaTxtDst, vaTxtSrc, txtLen), 15, 60);
+  const tolV128 = measure(() => ex.portable_ascii_tolower_v128_guestva(vaTxtDst, vaTxtSrc, txtLen), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -709,6 +819,9 @@ for (const [label, layout, isMem64] of variants) {
     pngUp256x256: { scalar: pngUpScalar, v128: pngUpSimd, speedup: Number((pngUpScalar.medianUs / pngUpSimd.medianUs).toFixed(2)) },
     ycbcr256x256: { scalar: yuvScalar, v128: yuvV128, speedup: Number((yuvScalar.medianUs / yuvV128.medianUs).toFixed(2)) },
     mip2x2_256x256: { scalar: mipScalar, v128: mipV128, speedup: Number((mipScalar.medianUs / mipV128.medianUs).toFixed(2)) },
+    pcmI16ToF32_16k: { scalar: pcmCvtScalar, v128: pcmCvtV128, speedup: Number((pcmCvtScalar.medianUs / pcmCvtV128.medianUs).toFixed(2)) },
+    pcmMixF32ToI16_16k: { scalar: pcmMixScalar, v128: pcmMixV128, speedup: Number((pcmMixScalar.medianUs / pcmMixV128.medianUs).toFixed(2)) },
+    asciiTolower_32k: { scalar: tolScalar, v128: tolV128, speedup: Number((tolScalar.medianUs / tolV128.medianUs).toFixed(2)) },
   };
 }
 
@@ -720,4 +833,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x crc32_32k=${summary.up64.crc32_32k.medianUs}us/${summary.up32.crc32_32k.medianUs}us adler_v128=${summary.up64.adler32_32k.speedup}x/${summary.up32.adler32_32k.speedup}x png_up256=${summary.up64.pngUp256x256.speedup}x/${summary.up32.pngUp256x256.speedup}x ycbcr256=${summary.up64.ycbcr256x256.speedup}x/${summary.up32.ycbcr256x256.speedup}x mip256=${summary.up64.mip2x2_256x256.speedup}x/${summary.up32.mip2x2_256x256.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} pcm_cvt=${summary.up64.pcmI16ToF32_16k.speedup}x/${summary.up32.pcmI16ToF32_16k.speedup}x pcm_mix=${summary.up64.pcmMixF32ToI16_16k.speedup}x/${summary.up32.pcmMixF32ToI16_16k.speedup}x tolower=${summary.up64.asciiTolower_32k.speedup}x/${summary.up32.asciiTolower_32k.speedup}x adler_v128=${summary.up64.adler32_32k.speedup}x/${summary.up32.adler32_32k.speedup}x png_up256=${summary.up64.pngUp256x256.speedup}x/${summary.up32.pngUp256x256.speedup}x mip256=${summary.up64.mip2x2_256x256.speedup}x/${summary.up32.mip2x2_256x256.speedup}x imports=12 fail_closed=true`);
