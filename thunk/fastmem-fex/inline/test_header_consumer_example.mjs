@@ -531,11 +531,11 @@ for (const [label, layout, isMem64] of variants) {
 
   /* 8. BT.601 YCbCr -> RGBA (page-straddle + widths 1..256 + fail-closed + 256x256 timing). */
   const vaY = 0x80_0100_0000n, vaCb = 0x80_0110_0000n, vaCr = 0x80_0120_0000n, vaRgba = 0x80_0130_0000n, vaMipDst = 0x80_0140_0000n;
-  const yBase = h.allocContig(16), cbBase = h.allocContig(16), crBase = h.allocContig(16), rgBase = h.allocContig(64), mdBase = h.allocContig(16);
+  const yBase = h.allocContig(16), cbPlaneBase = h.allocContig(16), crPlaneBase = h.allocContig(16), rgBase = h.allocContig(64), mdBase = h.allocContig(16);
   for (let p = 0; p < 16; p++) {
     h.mapPage(vaY + BigInt(p) * PAGE_SIZE, yBase + BigInt(p) * PAGE_SIZE, { write: true });
-    h.mapPage(vaCb + BigInt(p) * PAGE_SIZE, cbBase + BigInt(p) * PAGE_SIZE, { write: true });
-    h.mapPage(vaCr + BigInt(p) * PAGE_SIZE, crBase + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaCb + BigInt(p) * PAGE_SIZE, cbPlaneBase + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaCr + BigInt(p) * PAGE_SIZE, crPlaneBase + BigInt(p) * PAGE_SIZE, { write: true });
     h.mapPage(vaMipDst + BigInt(p) * PAGE_SIZE, mdBase + BigInt(p) * PAGE_SIZE, { write: true });
   }
   for (let p = 0; p < 64; p++) h.mapPage(vaRgba + BigInt(p) * PAGE_SIZE, rgBase + BigInt(p) * PAGE_SIZE, { write: true });
