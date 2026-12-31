@@ -849,11 +849,14 @@ jobs:
             -ffp-contract=off -O2 -fno-vectorize -fno-slp-vectorize \
             -fno-unroll-loops -fno-discard-value-names -Wall -Wextra -Werror \
             -S -emit-llvm "$source" -o "$out/mit-reductions.ll"
+          opt_status=0
           KWFEX_GUESTVA_REPORT="$out/mit-reductions-d0-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$plugin" \
             -passes=kwfex-guestva-lower -S "$out/mit-reductions.ll" \
             -o "$out/mit-reductions-d0-markers.ll" \
-            2>"$out/mit-reductions-d0.log"
+            2>"$out/mit-reductions-d0.log" || opt_status=$?
+          cat "$out/mit-reductions-d0.log" >&2
+          test "$opt_status" -eq 0
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/mit-reductions-auto-simd-provenance.json" \
             opt-22 -verify-each -pass-remarks=loop-vectorize \
@@ -864,12 +867,14 @@ jobs:
             2>"$out/mit-reductions-auto-simd.log" || opt_status=$?
           cat "$out/mit-reductions-auto-simd.log" >&2
           test "$opt_status" -eq 0
+          opt_status=0
           KWFEX_GUESTVA_REPORT="$out/mit-reductions-auto-simd-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$plugin" \
             -passes=kwfex-guestva-lower -S "$out/mit-reductions-auto-simd-backing.ll" \
             -o "$out/mit-reductions-auto-simd-markers.ll" \
-            2>"$out/mit-reductions-auto-simd-lower.log"
-          cat "$out/mit-reductions-auto-simd-lower.log"
+            2>"$out/mit-reductions-auto-simd-lower.log" || opt_status=$?
+          cat "$out/mit-reductions-auto-simd-lower.log" >&2
+          test "$opt_status" -eq 0
           grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_mit_sum_u32 ' \
             "$out/mit-reductions-auto-simd.log"
           grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_mit_dot_f32 ' \
