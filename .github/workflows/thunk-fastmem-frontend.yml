@@ -362,13 +362,13 @@ jobs:
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
             -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
           test "$opt_status" -eq 0
           for fn in blend_rects_8888 blend_rects_32; do
-            if ! grep -Fq "KWFEX_NARROW_DIV255_REWRITE fn=$fn " \
+            if ! grep -Eq "KWFEX_NARROW_DIV255_REWRITE fn=${fn}(\\.[^ ]*)? " \
                 "$out/wine-auto-hoist-simd.log"; then
               echo "WINE_NARROW_DIV255=FAIL no proven bounded /255 rewrite in extracted Wine function $fn" >&2
               cat "$out/wine-auto-hoist-simd.log" >&2
@@ -376,7 +376,7 @@ jobs:
             fi
           done
           for fn in blend_rects_8888 blend_rects_32; do
-            if ! grep -Fq "KWFEX_NARROW_DIV255_REWRITE fn=$fn pattern=udiv proven_max=130177 algorithm=byte_split" \
+            if ! grep -Eq "KWFEX_NARROW_DIV255_REWRITE fn=${fn}(\\.[^ ]*)? pattern=udiv proven_max=130177 algorithm=byte_split" \
                 "$out/wine-auto-hoist-simd.log"; then
               echo "WINE_NARROW_DIV255=FAIL no exact source-alpha range rewrite in $fn" >&2
               cat "$out/wine-auto-hoist-simd.log" >&2
@@ -400,6 +400,14 @@ jobs:
             exit 1
           fi
           echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=PASS loops=$vectorized_loops width=4"
+          blend32_hoisted=$(grep -Ec 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) ' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          if [ "$blend32_hoisted" -lt 2 ]; then
+            echo "LLVM_WINE_BLEND_32_AUTO_HOIST=FAIL loops=$blend32_hoisted expected_at_least=2" >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo "LLVM_WINE_BLEND_32_AUTO_HOIST=PASS loops=$blend32_hoisted specialized_dispatch=1 checked_fallback=1"
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-simd-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
