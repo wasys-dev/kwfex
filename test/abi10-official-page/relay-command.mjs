@@ -41,8 +41,24 @@ const output = {
 		display: "preserve upstream DISPLAY=:1 and Xwayland session",
 		input: "keep the upstream page-to-wland input path",
 		audio: "keep the same kw-wine-env ALSA/dmix settings; do not set KW_WINE_SOUND=null",
+		wineTree: "select the immutable #91 wine-opt.ext4 view; ensure the official page's ARM64 app bind mount is not shadowing it",
 		comparison: "both x86 arms must use the same flavour, Wine/DXVK assets, ICD, and relay",
 	},
-	assetAvailability: "not runnable with frozen #91 runtime: live guest inventory in C1 run 52889808641 (artifact 18298967765) found only proton-arm64; wow64 and proton-x86_64 libraries were absent",
+	frozenBundleInventory: {
+		artifactId: "18270370386",
+		protonX8664: "present under immutable GE-Proton11-20 wine-opt.ext4 (1,581 MiB)",
+		wow64: "present under immutable wine-opt.ext4 (530 MiB)",
+		caveat: "a live page ARM64 bind mount can shadow these files; that runtime view is not the frozen bundle inventory",
+	},
+	protonX8664WritableDataOverlay: {
+		optIn: true,
+		producerCommit: "22b3de4b083ab3ec4434bc06fc7e095ee277da20",
+		runId: "52880264292",
+		descriptorArtifactId: "18295665170",
+		dataArtifactId: "18294957493",
+		dataFile: "proton-x64-data.img.zst",
+		prefix: "/home/user/.kw-wine/proton-x86_64",
+		mustRemainSeparateFromOfficialArm64PageBindMount: true,
+	},
 };
 console.log(JSON.stringify(output, null, 2));

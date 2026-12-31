@@ -20,6 +20,11 @@ on:
         description: Full 40-character wasys-dev/kwfex consumer commit SHA
         required: false
         type: string
+      proton_x64_overlay:
+        description: For Z3 only, stage its pinned separate Proton-x86_64 writable data overlay
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -42,6 +47,13 @@ jobs:
       C1_PE_ARTIFACT_NAME: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
       C1_PE_ARTIFACT_DIGEST: sha256:fc0bfb1accaab4f793cec1b254e268f9a8715f2fbe199ab5814f850213eaa7c0
       C1_PE_SHA256: 1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929
+      Z3_PROTON_RUN_ID: '52880264292'
+      Z3_PROTON_DESCRIPTOR_ARTIFACT_ID: '18295665170'
+      Z3_PROTON_DESCRIPTOR_ARTIFACT_NAME: abi10-proton-x64-evidence-52880264292-1
+      Z3_PROTON_DESCRIPTOR_ARTIFACT_DIGEST: sha256:ffa84807a931867b05b0d5d3f297bd9c42a47c84505b8ffb95aa98e7406430fa
+      Z3_PROTON_DATA_ARTIFACT_ID: '18294957493'
+      Z3_PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
+      Z3_PROTON_DATA_ARTIFACT_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -206,6 +218,7 @@ jobs:
         env:
           CONSUMER: ${{ inputs.consumer }}
           CONSUMER_SHA: ${{ inputs.consumer_sha }}
+          PROTON_X64_OVERLAY: ${{ inputs.proton_x64_overlay }}
         run: |
           set -euo pipefail
           test "$CONSUMER" = z3 -o "$CONSUMER" = c1
@@ -213,6 +226,65 @@ jobs:
             echo 'consumer_sha must be a full lowercase 40-character commit SHA' >&2
             exit 1
           fi
+          case "$CONSUMER" in
+            z3) test "$CONSUMER_SHA" = '0bef6613e99681d2e81c61dfee9472b48c1c6791' ;;
+            c1) test "$CONSUMER_SHA" = 'a9ffa5bd54fd52a269cb840a5624662c846866f2' ;;
+          esac
+          if [[ "${PROTON_X64_OVERLAY:-false}" == true && "$CONSUMER" != z3 ]]; then
+            echo 'proton_x64_overlay is valid only with consumer=z3' >&2
+            exit 1
+          fi
+      - name: Verify pinned Z3 #113 overlay artifact identities
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'z3' && inputs.proton_x64_overlay }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_PROTON_RUN_ID/artifacts" > "$RUNNER_TEMP/z3-proton-artifacts.json"
+          jq -e --argjson id "$Z3_PROTON_DESCRIPTOR_ARTIFACT_ID" --arg name "$Z3_PROTON_DESCRIPTOR_ARTIFACT_NAME" --arg digest "$Z3_PROTON_DESCRIPTOR_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/z3-proton-artifacts.json" >/dev/null
+          jq -e --argjson id "$Z3_PROTON_DATA_ARTIFACT_ID" --arg name "$Z3_PROTON_DATA_ARTIFACT_NAME" --arg digest "$Z3_PROTON_DATA_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/z3-proton-artifacts.json" >/dev/null
+
+      - name: Download pinned Z3 #113 Proton-x64 descriptor
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'z3' && inputs.proton_x64_overlay }}
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/kwfex
+          run-id: '52880264292'
+          github-token: ${{ github.token }}
+          name: abi10-proton-x64-evidence-52880264292-1
+          path: out/proton-x64-descriptor
+
+      - name: Download pinned Z3 #113 separate writable overlay
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'z3' && inputs.proton_x64_overlay }}
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/kwfex
+          run-id: '52880264292'
+          github-token: ${{ github.token }}
+          name: abi10-proton-x64-data-overlay-52880264292-1
+          path: out/proton-x64-data
+
+      - name: Verify #113 descriptor and compressed overlay bytes
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'z3' && inputs.proton_x64_overlay }}
+        run: |
+          set -euo pipefail
+          descriptor="$(find out/proton-x64-descriptor -type f -name proton-x64-launch-descriptor.json -print -quit)"
+          overlay="$(find out/proton-x64-data -type f -name proton-x64-data.img.zst -print -quit)"
+          test -s "$descriptor" -a -s "$overlay"
+          jq -e --arg pin "$UNKERNEL_PIN" \
+            '.schema == "kwfex-z3-abi10-proton-x64-launch-descriptor/v1" and .flavour == "proton-x86_64" and .unixElfArch == "x86_64" and .neverCompareWithArm64ProtonFex == true and .immutableBaseBundle.pullRequest == 91 and .immutableBaseBundle.runId == "52817083327" and .immutableBaseBundle.artifactId == "18270370386" and .immutableBaseBundle.components.unkernelWasmSha256 == "e3d76c07ff9efeb4ba1ff2016edd0edd07358f012686aab87d937cf79f22195c" and .separateWritableDataOverlay.file == "proton-x64-data.img" and .separateWritableDataOverlay.compressedFile == "proton-x64-data.img.zst" and .separateWritableDataOverlay.prefixPath == "/home/user/.kw-wine/proton-x86_64"' \
+            "$descriptor" >/dev/null
+          expected="$(jq -r '.separateWritableDataOverlay.compressedSha256' "$descriptor")"
+          test "$expected" != null -a "${#expected}" -eq 64
+          actual="$(sha256sum "$overlay" | cut -d' ' -f1)"
+          test "$actual" = "$expected"
+          echo "C3_Z3_PROTON_X64_OVERLAY_VERIFIED descriptor_artifact=$Z3_PROTON_DESCRIPTOR_ARTIFACT_ID data_artifact=$Z3_PROTON_DATA_ARTIFACT_ID sha256=$actual"
+          echo "PROTON_X64_OVERLAY_PATH=$GITHUB_WORKSPACE/$overlay" >> "$GITHUB_ENV"
+          echo "PROTON_X64_OVERLAY_SHA256=$actual" >> "$GITHUB_ENV"
 
       - name: Check out the pinned read-only consumer revision
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer != 'baseline' }}
@@ -307,8 +379,14 @@ jobs:
           esac
           test -s "$module"
           mkdir -p out/consumer
+          options='{}'
+          if [[ "$CONSUMER" == z3 && "${{ inputs.proton_x64_overlay }}" == true ]]; then
+            options="$(jq -cn --arg path "$PROTON_X64_OVERLAY_PATH" --arg sha "$PROTON_X64_OVERLAY_SHA256" \
+              '{flavour:"proton-x86_64",protonX64DataOverlayPath:$path,protonX64DataOverlaySha256:$sha}')"
+          fi
           node --experimental-strip-types test/abi10-official-page/in-session-runner.mjs \
             --consumer "$module" --kind "$CONSUMER" --runs "$runs" \
+            --options "$options" \
             --out "$GITHUB_WORKSPACE/out/consumer" \
             2>&1 | tee "$GITHUB_WORKSPACE/out/consumer-runner.log"
 
@@ -361,6 +439,8 @@ jobs:
             out/machine-close/**
             out/consumer/**
             out/consumer-runner.log
+            out/proton-x64-descriptor/**
+            out/proton-x64-data/**
             out/c1-pinned-pe-verification.log
             out/summary.json
             test/abi10-official-page/contract.json

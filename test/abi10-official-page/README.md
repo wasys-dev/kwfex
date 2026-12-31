@@ -42,7 +42,7 @@ The runner supplies the frozen V1 `OfficialPageConsumerContext`: a live Playwrig
 
 For Z3, the runner fetches the two exact open-game inputs inside each scenario guest and verifies the pinned ZIP and executable SHA-256s before invoking the consumer. The files remain scenario data; no Debian, kernel, Wine, or graphics image is rebuilt. Each Z3 arm gets its own page VM and its own same-VM halt result.
 
-For C1, the workflow checks out the consumer read-only at the requested full commit SHA and downloads the pinned `pe_scene_probe.exe` from wasys run `52761721730`, artifact `18243874768`. It verifies the artifact identity and PE SHA-256 `1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929` before passing its host path to the consumer. The C1-only browser init overlay instruments the pinned upstream `kw-pcm` AudioWorklet after the first audio snapshot, records its real stereo Float32 output, and returns the samples with the upstream SoundHost and AudioWorklet counters. It does not enable capture in the baseline or Z3 runs. C1 still decides whether the actual dmix route and audible tail pass; missing capture or counters remain blocked/failing evidence.
+For C1, the workflow checks out the consumer read-only at the pinned commit `a9ffa5bd54fd52a269cb840a5624662c846866f2` and downloads the pinned `pe_scene_probe.exe` from wasys run `52761721730`, artifact `18243874768`. It verifies the artifact identity and PE SHA-256 `1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929` before passing its host path to the consumer. When `kw-wine-env` sets `ALSA_CONFIG_PATH` to its generated dmix file, the relay exposes that same file at `/etc/asound.conf` for the pinned consumer's existing route probe; it does not replace or disable the active ALSA route. The C1-only browser init overlay instruments the pinned upstream `kw-pcm` AudioWorklet after the first audio snapshot, records its real stereo Float32 output, and returns the samples with the upstream SoundHost and AudioWorklet counters. It does not enable capture in the baseline or Z3 runs. C1 still decides whether the actual dmix route and audible tail pass; missing capture or counters remain blocked/failing evidence.
 
 Example after Z3's consumer module is published:
 
@@ -51,7 +51,8 @@ gh workflow run abi10-official-page.yml \
   --repo wasys-dev/kwfex \
   --ref codex/c3-abi10-official-page \
   -f consumer=z3 \
-  -f consumer_sha=0bef6613e99681d2e81c61dfee9472b48c1c6791
+  -f consumer_sha=0bef6613e99681d2e81c61dfee9472b48c1c6791 \
+  -f proton_x64_overlay=true
 ```
 
 The `c1` choice accepts the reviewed `C1 #107` head `a9ffa5bd54fd52a269cb840a5624662c846866f2` and the live run uses the exact pinned PE artifact above.
@@ -66,16 +67,18 @@ gh workflow run abi10-official-page.yml \
 
 ## Matched x86-64 desktop-relay contract
 
-For a future x86 Thunk comparison, keep the existing official-page `KW.vm` and its wland/Xwayland and browser input path. The intended `wow64` Unix ELF is x86-64; `kw-wine-env wow64` selects `VK_DRIVER_FILES=/usr/lib/kw/x86_64/kw_icd.json`, which names `/usr/lib/kw/x86_64/libvulkan_kw.so`. The pinned `dxvk-1` payload is DXVK 1.10.3 (`8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6`). However, the live guest inventory in C1 run `52889808641` (artifact `18298967765`) found `/opt/wine/wow64/lib/wine` and `/opt/wine/proton-x86_64/files/lib/wine` absent; only the `proton-arm64` library was present. The x86 command below describes the intended relay invocation, but it cannot launch against frozen #91 as currently packaged. A separately pinned matching x86 Wine asset is required before live x86 use.
+The immutable #91 `wine-opt.ext4` already contains the x86 Wine trees: GE-Proton 11-20 (`/opt/wine/proton-x86_64`, 1,581 MiB) and `wow64` (530 MiB). The old live probe saw only the page's ARM64 application tree because that bind mount covered `/opt/wine`; it did not establish that the immutable disk lacked x86 Wine. The contract now records the bundle inventory separately from the active page mount.
+
+Z3 #113 (`22b3de4b083ab3ec4434bc06fc7e095ee277da20`, run `52880264292`) provides the separate writable Proton-x64 data image. The descriptor is artifact `18295665170` (`sha256:ffa84807a931867b05b0d5d3f297bd9c42a47c84505b8ffb95aa98e7406430fa`); `proton-x64-data.img.zst` is artifact `18294957493` (`sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e`). The explicit `proton_x64_overlay=true` dispatch validates both artifact records and the descriptor's compressed-file checksum, then supplies the overlay to the same-page Z3 runner. The ARM64 official page bind mount remains separate and is not presented as x86 Wine.
 
 After the app page has created the VM, generate the safe guest command for the consumer's program and call it through that same page instance:
 
 ```sh
 node test/abi10-official-page/relay-command.mjs \
-  --flavour wow64 --program /game/your-probe.exe -- --your-argument
+  --flavour proton-x86_64 --program /game/your-probe.exe -- --your-argument
 ```
 
-The JSON result contains a `vmExec.configureDxvk` command and a separate `vmExec.launchProgram` command. If a matching x86 Wine asset is supplied, run setup once on that prefix, then use the launch command in each comparison arm through the same `KW.vm.exec("sh", ["-lc", launchProgram], { timeout: 300000 })` page instance. `vmExec.guestCommand` is the convenience setup-plus-launch sequence for one-off use. Keep the page VM alive while the consumer observes its window and sends input. The helper's `proton-x86_64` option describes the upstream selector and dual x86_64/i386 ICD list. Do not compare the stock `proton-arm64` page timings with an x86 route.
+The JSON result contains a `vmExec.configureDxvk` command and a separate `vmExec.launchProgram` command. Use the #113 writable prefix at `/home/user/.kw-wine/proton-x86_64` with the immutable #91 `wine-opt.ext4` Wine tree and x86_64/i386 ICD selection. Run setup once on that prefix, then use the launch command in each comparison arm through the same `KW.vm.exec("sh", ["-lc", launchProgram], { timeout: 300000 })` page instance. `vmExec.guestCommand` is the convenience setup-plus-launch sequence for one-off use. Keep the page VM alive while the consumer observes its window and sends input. Do not compare the stock `proton-arm64` page timings with an x86 route.
 
 `#94 @ e76bcdbe` remains an optional device-only workaround. If a measured device needs it at `maxVertexAttributes=16`, apply the same workaround to both x86 arms and record its exact input. It is not enabled by this entry.
 

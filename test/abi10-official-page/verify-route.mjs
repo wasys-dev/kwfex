@@ -17,7 +17,10 @@ const contractPath = resolve(dirname(fileURLToPath(import.meta.url)), "contract.
 const contract = JSON.parse(readFileSync(contractPath, "utf8"));
 if (contract.abi !== 10 || contract.unkernelPin !== "242405bba3ba617b63044c03e6d7d8ce53bf82f1" ||
     contract.frozenBundle?.bundleArtifact?.artifactId !== "18270370386" ||
-    contract.matchedX86DesktopRelay?.selectedFlavour !== "wow64") {
+    contract.matchedX86DesktopRelay?.selectedFlavour !== "wow64" ||
+    contract.matchedX86DesktopRelay?.frozenBundleHasFlavour !== "proton-x86_64" ||
+    contract.matchedX86DesktopRelay?.frozenBundleWineInventory?.inventoryArtifactId !== "18295665170" ||
+    contract.matchedX86DesktopRelay?.protonX8664DataOverlay?.dataArtifact?.artifactId !== "18294957493") {
 	throw new Error("published page contract is not pinned to the frozen ABI 10 wow64 bundle");
 }
 const checks = [
@@ -60,14 +63,19 @@ const report = {
 		icdLibraryPath: "/usr/lib/kw/x86_64/libvulkan_kw.so",
 		dxvk: "1.10.3 from the pinned #91 disk",
 		attachTo: "the same active official-page KW.vm through KW.vm.exec",
-		assetAvailability: "blocked: live guest inventory in C1 run 52889808641 (artifact 18298967765) found wow64 and proton-x86_64 Wine libraries absent",
+		frozenBundleInventory: {
+			artifactId: contract.matchedX86DesktopRelay.frozenBundleWineInventory.immutableDiskArtifactId,
+			status: "x86 Wine trees are present in the immutable wine-opt.ext4; do not mistake the official page's ARM64 bind mount for bundle inventory",
+			presentWineTrees: contract.matchedX86DesktopRelay.frozenBundleWineInventory.presentWineTrees,
+		},
+		protonX8664WritableDataOverlay: contract.matchedX86DesktopRelay.protonX8664DataOverlay,
 	},
 	checks: checks.map(([name]) => name),
 	limitations: [
 		"This source-contract check does not claim that a live x86 application was launched by the official page in this workflow.",
-		"The pinned #91 guest probe found /opt/wine/wow64/lib/wine and /opt/wine/proton-x86_64/files/lib/wine absent; only proton-arm64 was present, so this x86 relay command is a launch contract and not a runnable asset claim.",
+		"The #91 immutable wine-opt.ext4 contains x86 Wine trees, while the live official page may bind an ARM64 app tree over /opt/wine; the #113 writable Proton-x64 overlay is a separate opt-in input.",
 	],
 };
 mkdirSync(dirname(out), { recursive: true });
 writeFileSync(out, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`C3_UPSTREAM_ROUTE_CONTRACT_PASS checks=${checks.length} stock=proton-arm64/aarch64+FEX x86=wow64/x86_64 liveAsset=missing-in-frozen-91`);
+console.log(`C3_UPSTREAM_ROUTE_CONTRACT_PASS checks=${checks.length} stock=proton-arm64/aarch64+FEX x86=wow64|proton-x86_64/x86_64 frozen91=x86-present z3Overlay=18294957493`);

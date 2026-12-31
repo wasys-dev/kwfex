@@ -2,7 +2,8 @@
 // Opt-in live consumer runner for the pinned upstream official Wine page.
 // The callback and shutdown oracle run before the page that owns KW.vm closes.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -27,8 +28,11 @@ mkdirSync(outDir, { recursive: true });
 const upstream = resolve(root, "vendor/unkernel");
 const contract = JSON.parse(readFileSync(resolve(root, "test/abi10-official-page/contract.json"), "utf8"));
 const expectedScenarioId = kind === "z3" ? "z3-fteqw-dxvk-official-game" : "c1-stock-dmix-audio-tail";
-const defaultFlavour = kind === "z3" ? "wow64" : "proton-arm64";
+const defaultFlavour = kind === "z3" && scenarioOptions.protonX64DataOverlayPath ? "proton-x86_64" : kind === "z3" ? "wow64" : "proton-arm64";
 const flavour = String(scenarioOptions.flavour ?? defaultFlavour);
+if (kind === "z3" && flavour === "proton-x86_64" && !scenarioOptions.protonX64DataOverlayPath) {
+	throw new Error("proton-x86_64 requires the pinned #113 writable data overlay opt-in");
+}
 const expectedArch = flavour === "proton-arm64" ? "aarch64" : "x86_64";
 const expectedIcd = flavour === "proton-arm64" ? "/usr/lib/kw/libvulkan_kw.so" : "/usr/lib/kw/x86_64/libvulkan_kw.so";
 
@@ -170,10 +174,91 @@ async function prepareOfficialWineApp(page, relay, outFile, flavour) {
 	throw new Error(evidence.error);
 }
 
+async function prepareProtonX64DesktopRelay(relay, outFile, hostOverlayPath, expectedSha256) {
+	if (!hostOverlayPath || !/^[0-9a-f]{64}$/.test(String(expectedSha256 ?? ""))) {
+		throw new Error("pinned #113 Proton-x64 overlay path and compressed SHA-256 are required");
+	}
+	const started = Date.now();
+	const guestCompressed = "/tmp/c3-proton-x64-data.img.zst";
+	const guestImage = "/tmp/c3-proton-x64-data.img";
+	const guestMount = "/mnt/c3-proton-x64-data";
+	const evidence = {
+		producerCommit: "22b3de4b083ab3ec4434bc06fc7e095ee277da20",
+		artifactId: "18294957493",
+		descriptorArtifactId: "18295665170",
+		flavour: "proton-x86_64",
+		hostOverlayPath: resolve(hostOverlayPath),
+		expectedCompressedSha256: expectedSha256,
+		bytesTransferred: 0,
+		guestCompressed,
+		guestImage,
+		guestMount,
+		stages: [],
+	};
+	const record = (name, result) => {
+		evidence.stages.push({ name, exitCode: result.exitCode, elapsedMs: result.elapsedMs, stdout: result.stdout, stderr: result.stderr });
+		writeFileSync(outFile, JSON.stringify(evidence, null, 2) + "\n");
+		if (result.exitCode !== 0) throw new Error("Proton-x64 overlay " + name + " failed: " + (result.stderr || result.stdout));
+	};
+	try {
+		record("prepare-transfer", await relay.exec("set -eu; : > " + shellQuote(guestCompressed), { timeoutMs: 30_000 }));
+		const hash = createHash("sha256");
+		for await (const chunk of createReadStream(resolve(hostOverlayPath), { highWaterMark: 1 << 20 })) {
+			hash.update(chunk);
+			const result = await relay.appendFile(guestCompressed, chunk);
+			if (result.exitCode !== 0) throw new Error("guest overlay transfer failed after " + evidence.bytesTransferred + " bytes: " + result.stderr);
+			evidence.bytesTransferred += chunk.byteLength;
+			if (evidence.bytesTransferred % (64 << 20) === 0) {
+				evidence.elapsedMs = Date.now() - started;
+				writeFileSync(outFile, JSON.stringify(evidence, null, 2) + "\n");
+			}
+		}
+		const actualHostSha256 = hash.digest("hex");
+		evidence.actualHostSha256 = actualHostSha256;
+		if (actualHostSha256 !== expectedSha256) throw new Error("#113 compressed overlay SHA-256 mismatch: expected " + expectedSha256 + ", got " + actualHostSha256);
+		const guestVerify = await relay.exec(
+			"set -eu; printf '%s  %s\\n' " + shellQuote(expectedSha256) + " " + shellQuote(guestCompressed) + " | sha256sum -c -",
+			{ timeoutMs: 120_000 },
+		);
+		record("guest-sha256", guestVerify);
+		const mountCommand = [
+			"set -eu",
+			"command -v zstd",
+			"command -v mount",
+			"zstd -d --sparse --force " + shellQuote(guestCompressed) + " -o " + shellQuote(guestImage),
+			"sudo -n mkdir -p " + shellQuote(guestMount) + " /opt/wine",
+			"sudo -n mount -o loop,rw " + shellQuote(guestImage) + " " + shellQuote(guestMount),
+			"wine_dev=$(sudo -n blkid -L kwwine)",
+			"test -n \"$wine_dev\"",
+			"if mountpoint -q /opt/wine && ! test -e /opt/wine/proton-x86_64/files/lib/wine/x86_64-unix/ntdll.so; then sudo -n umount /opt/wine; fi",
+			"if ! test -e /opt/wine/proton-x86_64/files/lib/wine/x86_64-unix/ntdll.so; then sudo -n mount -o ro \"$wine_dev\" /opt/wine; fi",
+			"test -e /opt/wine/proton-x86_64/files/lib/wine/x86_64-unix/ntdll.so",
+			"test -d " + shellQuote(guestMount + "/home/user/.kw-wine/proton-x86_64"),
+			"readelf -h /opt/wine/proton-x86_64/files/lib/wine/x86_64-unix/ntdll.so | grep -F 'Advanced Micro Devices X86-64'",
+			"printf 'C3_PROTON_X64_OVERLAY_READY\\nWINE_OPT_SOURCE=%s\\nWINE_PREFIX=%s\\n' \"$(findmnt -no SOURCE /opt/wine)\" " + shellQuote(guestMount + "/home/user/.kw-wine/proton-x86_64"),
+		].join("; ");
+		const ready = await relay.exec(mountCommand, { timeoutMs: 240_000 });
+		record("mount-and-identity", ready);
+		if (!ready.stdout.includes("C3_PROTON_X64_OVERLAY_READY")) throw new Error("#113 Proton-x64 overlay mount marker missing");
+		evidence.prefixPath = guestMount + "/home/user/.kw-wine/proton-x86_64";
+		evidence.wineOptSource = ready.stdout.match(/^WINE_OPT_SOURCE=(.*)$/m)?.[1]?.trim() ?? "unknown";
+		evidence.elapsedMs = Date.now() - started;
+		writeFileSync(outFile, JSON.stringify(evidence, null, 2) + "\n");
+		return evidence;
+	} catch (error) {
+		evidence.elapsedMs = Date.now() - started;
+		evidence.error = error?.stack ?? String(error);
+		writeFileSync(outFile, JSON.stringify(evidence, null, 2) + "\n");
+		throw error;
+	}
+}
+
 async function runOne(runIndex) {
 	const runDir = resolve(outDir, "run-" + runIndex);
 	mkdirSync(runDir, { recursive: true });
 	const page = await browserContext.newPage();
+	let x64PrefixPath = "";
+	let x64OverlayMountPath = "";
 	activePage = page;
 	activeShutdown = (opts = {}) => emergencyShutdownPage(page, Number(opts.timeoutMs ?? 120_000));
 	if (kind === "c1") {
@@ -210,6 +295,14 @@ async function runOne(runIndex) {
 			}, { shellCommand: command, base64: bytes.toString("base64") });
 			if (response.exitCode !== 0) throw new Error("guest write failed for " + guestPath + ": " + (response.stderr ?? ""));
 		},
+		async appendFile(guestPath, data) {
+			const bytes = Buffer.from(data);
+			const command = "base64 -d >> " + shellQuote(guestPath);
+			const response = await page.evaluate(async ({ shellCommand, base64 }) => {
+				return window.KW.vm.exec("sh", ["-lc", shellCommand], { input: base64, timeout: 60_000 });
+			}, { shellCommand: command, base64: bytes.toString("base64") });
+			return { exitCode: response.exitCode, stdout: response.stdout ?? "", stderr: response.stderr ?? "" };
+		},
 		async readFile(guestPath) {
 			const result = await this.exec("base64 -w0 -- " + shellQuote(guestPath), { timeoutMs: 30_000 });
 			if (result.exitCode !== 0) throw new Error("guest read failed for " + guestPath + ": " + result.stderr);
@@ -218,7 +311,11 @@ async function runOne(runIndex) {
 		buildWineEnvCommand(innerCmd, opts = {}) {
 			const selected = String(opts.flavour ?? flavour);
 			if (!/^(wow64|amd64|i386|proton-arm64|proton-x86_64)$/.test(selected)) throw new Error("unsupported Wine flavour " + selected);
-			return ". /opt/wine/bin/kw-wine-env " + shellQuote(selected) + "; " + String(innerCmd);
+			const prefix = selected === "proton-x86_64" && x64PrefixPath ? "WINEPREFIX=" + shellQuote(x64PrefixPath) + " " : "";
+			const audioAlias = opts.preserveAudioRoute === true
+				? "; if [ -n \"${ALSA_CONFIG_PATH-}\" ] && [ -r \"$ALSA_CONFIG_PATH\" ] && [ ! -e /etc/asound.conf ]; then sudo -n ln -s -- \"$ALSA_CONFIG_PATH\" /etc/asound.conf || { echo C3_ALSA_CONFIG_PATH_ALIAS_FAILED >&2; return 1; }; fi"
+				: "";
+			return prefix + ". /opt/wine/bin/kw-wine-env " + shellQuote(selected) + audioAlias + "; " + String(innerCmd);
 		},
 	};
 
@@ -240,6 +337,12 @@ async function runOne(runIndex) {
 						for (const node of capture.nodes) node.port.postMessage({ t: "c3-capture-stop" });
 						}
 					});
+				}
+				if (x64OverlayMountPath) {
+					const unmount = await relay.exec("set -e; sudo -n umount " + shellQuote(x64OverlayMountPath) + "; echo C3_PROTON_X64_OVERLAY_UNMOUNTED", { timeoutMs: 60_000 });
+					if (unmount.exitCode !== 0 || !unmount.stdout.includes("C3_PROTON_X64_OVERLAY_UNMOUNTED")) {
+						throw new Error("Proton-x64 data overlay did not unmount cleanly: " + unmount.stderr);
+					}
 				}
 				const sync = await relay.exec("set -e; sync; printf '%s\\n' C3_GUEST_POWERDOWN", { timeoutMs: 60_000 });
 				syncExitCode = Number(sync.exitCode);
@@ -278,8 +381,20 @@ async function runOne(runIndex) {
 	};
 	activeShutdown = shutdownSamePageVm;
 
-	const wineSetup = await prepareOfficialWineApp(page, relay, resolve(runDir, "official-wine-app-setup.json"), flavour);
-	console.log("C3_OFFICIAL_WINE_APP_READY run=" + runIndex + " elapsed_ms=" + wineSetup.elapsedMs);
+	let wineSetup;
+	if (flavour === "proton-x86_64") {
+		wineSetup = await prepareProtonX64DesktopRelay(
+			relay,
+			resolve(runDir, "proton-x64-overlay-stage.json"),
+			String(scenarioOptions.protonX64DataOverlayPath ?? ""),
+			String(scenarioOptions.protonX64DataOverlaySha256 ?? ""),
+		);
+		x64PrefixPath = wineSetup.prefixPath;
+		x64OverlayMountPath = wineSetup.guestMount;
+	} else {
+		wineSetup = await prepareOfficialWineApp(page, relay, resolve(runDir, "official-wine-app-setup.json"), flavour);
+	}
+	console.log("C3_OFFICIAL_WINE_APP_READY run=" + runIndex + " flavour=" + flavour + " elapsed_ms=" + wineSetup.elapsedMs);
 
 	if (kind === "z3") {
 		const stageCommand = [
@@ -322,7 +437,7 @@ async function runOne(runIndex) {
 		". /opt/wine/bin/kw-wine-env " + shellQuote(flavour),
 		"source_status=$?",
 		"printf 'WINE_ENV_SOURCE_STATUS=%s\\n' \"$source_status\"",
-		"printf 'WINE=%s\\nWINE_LIB=%s\\nICD=%s\\nDISPLAY=%s\\n' \"${KW_WINE-}\" \"${KW_WINE_LIB-}\" \"${VK_DRIVER_FILES-}\" \"${DISPLAY-}\"",
+		"printf 'WINE=%s\\nWINE_LIB=%s\\nICD=%s\\nDISPLAY=%s\\nALSA_CONFIG_PATH=%s\\n' \"${KW_WINE-}\" \"${KW_WINE_LIB-}\" \"${VK_DRIVER_FILES-}\" \"${DISPLAY-}\" \"${ALSA_CONFIG_PATH-}\"",
 		"test \"${KW_WINE-}\" = " + shellQuote(flavour) + "; wine_status=$?; printf 'WINE_IDENTITY_STATUS=%s\\n' \"$wine_status\"",
 		"test -d \"${KW_WINE_LIB-}\"; lib_status=$?; printf 'WINE_LIB_DIRECTORY_STATUS=%s\\n' \"$lib_status\"",
 		"for wine_dir in /opt/wine/wow64/lib/wine /opt/wine/proton-arm64/files/lib/wine /opt/wine/proton-x86_64/files/lib/wine; do if test -d \"$wine_dir\"; then printf 'WINE_DIR_PRESENT=%s\\n' \"$wine_dir\"; else printf 'WINE_DIR_MISSING=%s\\n' \"$wine_dir\"; fi; done",
@@ -351,6 +466,7 @@ async function runOne(runIndex) {
 		audioBackend: field("AUDIO_ROUTE") || "unknown",
 		wineLibraryPath: field("WINE_LIB"),
 		icdEnvironment: field("ICD"),
+		audioConfigPath: field("ALSA_CONFIG_PATH"),
 		guestArchitecture: "x86_64",
 	};
 

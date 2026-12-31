@@ -111,18 +111,50 @@
     "dxvkVersion": "1.10.3",
     "dxvkSha256": "8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6",
     "relay": "the same already-running official-page KW.vm, wland, Xwayland, input path, and ALSA/dmix configuration",
-    "frozenBundleHasFlavour": false,
+    "frozenBundleHasFlavour": "proton-x86_64",
     "frozenBundleWineInventory": {
-      "status": "wow64 and proton-x86_64 library directories absent in live #91 guest probe",
-      "evidenceRunId": "52889808641",
-      "evidenceArtifactId": "18298967765",
-      "presentWineLibrary": "/opt/wine/proton-arm64/files/lib/wine",
-      "missingWineLibraries": [
-        "/opt/wine/wow64/lib/wine",
-        "/opt/wine/proton-x86_64/files/lib/wine"
-      ]
+      "status": "present in immutable #91 wine-opt.ext4; a live official-page ARM64 bind mount can shadow this disk",
+      "inventoryRunId": "52880264292",
+      "inventoryJobId": "163706994556",
+      "inventoryArtifactId": "18295665170",
+      "immutableDiskArtifactId": "18270370386",
+      "presentWineTrees": [
+        {
+          "name": "GE-Proton11-20",
+          "path": "/opt/wine/proton-x86_64",
+          "sizeMiB": 1581
+        },
+        {
+          "name": "wow64",
+          "path": "/opt/wine/wow64",
+          "sizeMiB": 530
+        }
+      ],
+      "runtimePageBindMount": "/home/user/.local/share/kw-wine/wine-<ARM_ID> mounted on /opt/wine",
+      "runtimeRule": "Do not infer missing bundle content from a live ARM64 bind mount; unmount or avoid that bind before selecting an x86 flavour.",
+      "verifiedX86Elf": "/opt/wine/proton-x86_64/files/lib/wine/x86_64-unix/ntdll.so"
     },
-    "protonX8664Alternative": "upstream-supported, but not included in frozen #91 wine-opt.ext4; do not select without a separately pinned matching asset",
+    "protonX8664DataOverlay": {
+      "producerPullRequest": 113,
+      "producerCommit": "22b3de4b083ab3ec4434bc06fc7e095ee277da20",
+      "runId": "52880264292",
+      "descriptorArtifact": {
+        "artifactId": "18295665170",
+        "artifactName": "abi10-proton-x64-evidence-52880264292-1",
+        "artifactSha256": "ffa84807a931867b05b0d5d3f297bd9c42a47c84505b8ffb95aa98e7406430fa"
+      },
+      "dataArtifact": {
+        "artifactId": "18294957493",
+        "artifactName": "abi10-proton-x64-data-overlay-52880264292-1",
+        "artifactSha256": "75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e",
+        "file": "proton-x64-data.img.zst"
+      },
+      "flavour": "proton-x86_64",
+      "unixElfArchitecture": "x86_64",
+      "prefixPath": "/home/user/.kw-wine/proton-x86_64",
+      "separateFromOfficialArm64PageBindMount": true,
+      "requiresExplicitOptIn": true
+    },
     "knownFrozen91D3D9Blocker": "DXVK D3D9 on the #91 browser smoke failed: shader location 16 exceeds maxVertexAttributes 16; green triangle readback was the clear color 51,102,204. D3D11 passed; this is not an official-page attachment result.",
     "deviceWorkaround": "#94 @ e76bcdbe is optional only on affected maxVertexAttributes=16 devices and must be identical in both x86 comparison arms"
   },
