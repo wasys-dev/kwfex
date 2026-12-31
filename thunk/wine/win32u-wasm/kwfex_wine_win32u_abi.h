@@ -43,6 +43,33 @@ extern "C" {
 #define KWFEX_WINE_WB_SRC_CAP                 UINT32_C(1048576) /* 1 MiB */
 #define KWFEX_WINE_WB_DST_CAP                 UINT32_C(1048576) /* 1 MiB */
 
+/* Stage 2 scoped FastMem TLB/span table constants (guest pixels ONLY). */
+#define KWFEX_WINE_FM_MAX_TLB                 UINT32_C(64)
+#define KWFEX_WINE_FM_PERM_READ               UINT32_C(1)
+#define KWFEX_WINE_FM_PERM_WRITE              UINT32_C(2)
+#define KWFEX_WINE_FM_PERM_COWRO              UINT32_C(4)
+
+/* Stage 2 FastMem diagnostic reason codes (kwfex_wbfm_last_reason()). */
+#define KWFEX_WINE_FM_REASON_OK               UINT32_C(0)
+#define KWFEX_WINE_FM_REASON_NONCONTIG        UINT32_C(1)
+#define KWFEX_WINE_FM_REASON_UNMAPPED         UINT32_C(2)
+#define KWFEX_WINE_FM_REASON_STALE_EPOCH      UINT32_C(3)
+#define KWFEX_WINE_FM_REASON_PERM_FAULT       UINT32_C(4)
+#define KWFEX_WINE_FM_REASON_OVERLAP_VA       UINT32_C(5)
+#define KWFEX_WINE_FM_REASON_OVERLAP_MEM      UINT32_C(6)
+#define KWFEX_WINE_FM_REASON_UNSUPPORTED      UINT32_C(7)
+#define KWFEX_WINE_FM_REASON_INVALID_ARG      UINT32_C(8)
+#define KWFEX_WINE_FM_REASON_PRIVATE_GUARD    UINT32_C(9)
+
+/* Stage 2 FastMem TLB/span descriptor: 24 bytes fixed layout. */
+typedef struct kwfex_wine_fm_tlb_entry_v1 {
+  uint64_t gva_base; /* +0: 64-bit guest VA start */
+  uint32_t mem_off;  /* +8: byte offset in shared env.memory (>= private_end) */
+  uint32_t len;      /* +12: mapped span length in bytes (> 0) */
+  uint32_t perms;    /* +16: KWFEX_WINE_FM_PERM_* bitmask */
+  uint32_t epoch;    /* +20: mapping epoch/generation */
+} kwfex_wine_fm_tlb_entry_v1;
+
 /* Surface descriptor: 48 bytes fixed layout (Contract §2.3). */
 typedef struct kwfex_wine_dib_surface_v1 {
   uint64_t bits_va;     /* +0: unsigned 64-bit guest VA of DIB row 0 */
