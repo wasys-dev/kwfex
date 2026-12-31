@@ -299,6 +299,9 @@ for (const sym of [
   "kwfex_z3e_alpha_mask_tint_32",
   "kwfex_z3e_preflight_rect_rw", "kwfex_z3e_preflight_rect_write",
   "kwfex_z3e_preflight_rect_read", "kwfex_z3e_preflight_rect_rw3",
+  "kwfex_z3e_stretch_blit_32",
+  "kwfex_z3e_clipped_solid_32", "kwfex_z3e_clipped_copy_rect_32",
+  "kwfex_z3e_clipped_blend_8888", "kwfex_z3e_clipped_blend_32",
   "kwfex_z3e_rop_xor_32", "kwfex_z3e_rop_or_32", "kwfex_z3e_rop_and_32", "kwfex_z3e_rop_not_32",
   "kwfex_z3e_stretch_32", "kwfex_z3e_convert_555_to_8888", "kwfex_z3e_convert_565_to_8888",
   "kwfex_z3e_convert_24_to_8888", "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
@@ -1449,6 +1452,114 @@ let atomicPreflightUs = null;
   console.log(`H3_ATOMIC_2D_PREFLIGHT_CHECK ops=6 zero_partial_mutation=true dummy_writes=0 pf2d=${pf1}us pf_per_row=${pf256}us speedup=${atomicPreflightUs.speedup}x`);
 }
 
+/* 4c. H3_CLIPPED_AND_STRETCH_CHECK: unified stretch_blit_32 + 4 multi-clip-rect atomic GDI ops (50 exports)! */
+let clippedStretchUs = null;
+{
+  const PW = 256, PH = 256, PS = PW * 4, PB = PS * PH;
+  const P_DST = 0x00007ffff0000000n, P_SRC = 0x0000555501235000n, P_CLIPS = 0x0000444400100000n;
+  const LAST_PAGE = P_DST + 63n * PAGE_SIZE;
+  const dInit = new Uint8Array(PB); fillPattern(dInit, 0xfeedbeef);
+  const sInit = new Uint8Array(PB); fillPattern(sInit, 0xcafebabe);
+  const dInitSha = sha256(dInit);
+
+  const h = new MockHost();
+  h.mapScattered(P_DST, PB); h.mapScattered(P_SRC, PB); h.mapScattered(P_CLIPS, 4096);
+  const ins = new WebAssembly.Instance(mod, h.imports());
+  const x = ins.exports;
+  x.kwfex_inline_reset_stats();
+  x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+
+  /* Unified stretch_blit_32 across integer up/down, non-POT DDA (97x53 -> 173x119), and same-size fast path! */
+  for (const [sw, sh, dw, dh] of [[64, 64, 256, 256], [256, 256, 64, 64], [97, 53, 173, 119], [64, 64, 64, 64]]) {
+    const sB = sw * sh * 4, dB = dw * dh * 4;
+    const sBuf = sInit.subarray(0, sB);
+    h.writeBytes(P_SRC, sBuf); h.writeBytes(P_DST, dInit.subarray(0, dB));
+    assert.equal(x.kwfex_z3e_stretch_blit_32(P_DST, dw * 4, P_SRC, sw * 4, dw, dh, sw, sh), 0, `stretch_blit ${sw}x${sh}->${dw}x${dh}`);
+    const expSha = (sw === dw && sh === dh) ? sha256(sBuf) : stretchRef(sBuf, dw, dh, sw, sh);
+    assert.equal(sha256(h.readBytes(P_DST, dB)), expSha, `stretch_blit parity ${sw}x${sh}->${dw}x${dh}`);
+  }
+
+  /* Multi-clip-rect atomic ops: clip_count = 0, 1, 4, 8 (incl. empty + negative/OOB clamping!) */
+  const clips8 = [
+    [-10, -5, 20, 18],      /* clamped to [0,0,20,18] */
+    [5, 5, 5, 10],          /* empty -> skipped */
+    [32, 16, 80, 48],
+    [100, 64, 150, 96],
+    [160, 112, 220, 144],
+    [24, 160, 96, 192],
+    [120, 200, 200, 232],
+    [240, 240, 300, 300],   /* clamped to [240,240,256,256] (hits LAST_PAGE!) */
+  ];
+  const clampR = ([l, t, r, b]) => {
+    const cl = Math.max(0, l), ct = Math.max(0, t), cr = Math.min(PW, r), cb = Math.min(PH, b);
+    return cr > cl && cb > ct ? [cl, ct, cr - cl, cb - ct] : null;
+  };
+  for (const n of [0, 1, 4, 8]) {
+    const sub = clips8.slice(0, n);
+    h.writeBytes(P_CLIPS, packRects(sub));
+    const specs = [
+      ["clipped_solid_32",
+        () => x.kwfex_z3e_clipped_solid_32(P_DST, PS, PW, PH, P_CLIPS, n, 0, 0x336699cc),
+        (cl) => x.kwfex_z3e_solid_32(P_DST + BigInt(cl[1] * PS + cl[0] * 4), cl[2], cl[3], PS, 0, 0x336699cc)],
+      ["clipped_copy_rect_32",
+        () => x.kwfex_z3e_clipped_copy_rect_32(P_DST, PS, P_SRC, PS, PW, PH, P_CLIPS, n),
+        (cl) => x.kwfex_z3e_copy_rect_32(P_DST + BigInt(cl[1] * PS + cl[0] * 4), P_SRC + BigInt(cl[1] * PS + cl[0] * 4), cl[2], cl[3], PS, PS)],
+      ["clipped_blend_8888",
+        () => x.kwfex_z3e_clipped_blend_8888(P_DST, P_SRC, PS, PW, PH, P_CLIPS, n, 173, 1, 0),
+        (cl) => x.kwfex_z3e_blend_8888(P_DST + BigInt(cl[1] * PS + cl[0] * 4), P_SRC + BigInt(cl[1] * PS + cl[0] * 4), cl[2], cl[3], PS, 173, 1, 0)],
+      ["clipped_blend_32",
+        () => x.kwfex_z3e_clipped_blend_32(P_DST, P_SRC, PS, PS, PW, PH, P_CLIPS, n, 16, 8, 0, 8, 8, 8, 173, 1),
+        (cl) => x.kwfex_z3e_blend_32(P_DST + BigInt(cl[1] * PS + cl[0] * 4), P_SRC + BigInt(cl[1] * PS + cl[0] * 4), cl[2], cl[3], PS, PS, 16, 8, 0, 8, 8, 8, 173, 1)],
+    ];
+    for (const [label, fnClip, fnSingle] of specs) {
+      h.writeBytes(P_DST, dInit); h.writeBytes(P_SRC, sInit);
+      for (const r of sub) { const cl = clampR(r); if (cl) assert.equal(fnSingle(cl), 0); }
+      const expSha = sha256(h.readBytes(P_DST, PB));
+      h.writeBytes(P_DST, dInit); h.writeBytes(P_SRC, sInit);
+      assert.equal(fnClip(), 0, `${label} n=${n}`);
+      assert.equal(sha256(h.readBytes(P_DST, PB)), expSha, `${label} parity n=${n}`);
+    }
+  }
+
+  /* Last-clip-rect & stretch_blit_32 COW_RO (-5) and code_flag (-6) zero-partial-mutation proofs! */
+  for (const [faultLabel, ovFn, expRc] of [
+    ["COW_RO", (p) => (p === LAST_PAGE ? { cowRo: true } : {}), -5],
+    ["code_flag", (p) => (p === LAST_PAGE ? { codeMarked: true } : {}), -6],
+  ]) {
+    const hf = new MockHost();
+    hf.mapScattered(P_DST, PB, ovFn); hf.mapScattered(P_SRC, PB); hf.mapScattered(P_CLIPS, 4096);
+    hf.writeBytes(P_DST, dInit); hf.writeBytes(P_SRC, sInit); hf.writeBytes(P_CLIPS, packRects(clips8));
+    const inf = new WebAssembly.Instance(mod, hf.imports());
+    const fx = inf.exports;
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(hf.tlbRBase, hf.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_stretch_blit_32(P_DST, PS, P_SRC, 256, 256, 256, 64, 64), expRc, `stretch_blit ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_clipped_solid_32(P_DST, PS, PW, PH, P_CLIPS, 8, 0, 0x336699cc), expRc, `clipped_solid ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_clipped_copy_rect_32(P_DST, PS, P_SRC, PS, PW, PH, P_CLIPS, 8), expRc, `clipped_copy ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_clipped_blend_8888(P_DST, P_SRC, PS, PW, PH, P_CLIPS, 8, 173, 1, 0), expRc, `clipped_blend_8888 ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_clipped_blend_32(P_DST, P_SRC, PS, PS, PW, PH, P_CLIPS, 8, 16, 8, 0, 8, 8, 8, 173, 1), expRc, `clipped_blend_32 ${faultLabel}`);
+    assert.equal(sha256(hf.readBytes(P_DST, PB)), dInitSha, `clipped/stretch ${faultLabel} 0 bytes mutated`);
+    assert.equal(hf.storeCalls, 0, `clipped/stretch ${faultLabel} dummy_writes=0`);
+  }
+
+  /* Timing: 1 multi-clip call (8 rects) vs 8 separate solid_32 calls (v8_mock_tlb_only!) */
+  const tMed = (f, wu = 100, it = 100) => {
+    for (let i = 0; i < wu; i++) f();
+    const a = [];
+    for (let i = 0; i < it; i++) { const t0 = process.hrtime.bigint(); f(); a.push(Number(process.hrtime.bigint() - t0)); }
+    a.sort((p, q) => p - q);
+    return Number((a[a.length >> 1] / 1e3).toFixed(2));
+  };
+  h.writeBytes(P_CLIPS, packRects(clips8));
+  const clamped8 = clips8.map(clampR).filter(Boolean);
+  const c1Us = tMed(() => x.kwfex_z3e_clipped_solid_32(P_DST, PS, PW, PH, P_CLIPS, 8, 0, 0x336699cc));
+  const c8Us = tMed(() => {
+    for (const cl of clamped8) x.kwfex_z3e_solid_32(P_DST + BigInt(cl[1] * PS + cl[0] * 4), cl[2], cl[3], PS, 0, 0x336699cc);
+  });
+  clippedStretchUs = { clipped_solid_8_one_call_us: c1Us, solid_8_separate_us: c8Us };
+  console.log(`H3_CLIPPED_AND_STRETCH_CHECK stretch_cases=4 clipped_ops=4 zero_partial_mutation=true dummy_writes=0 clip8_1call=${c1Us}us clip8_8calls=${c8Us}us`);
+}
+
 /* 5. V8 mock-TLB report (64x64 & 256x256, clearly labeled v8_mock_tlb_only!) */
 const measure = (fn, wu, it) => {
   for (let i = 0; i < wu; i++) fn();
@@ -1532,6 +1643,7 @@ const report = {
   pinnedZ3ArtifactId: 18336056086,
   maxSpanPages: 16,
   atomicPreflightUs,
+  clippedStretchUs,
   wasmSizeBytes,
   functionImportCount: fnImports.length,
   statsIndices: { page_slice_hits: IDX_PS_HITS, page_slice_misses: IDX_PS_MISSES },

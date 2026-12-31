@@ -1341,6 +1341,11 @@ jobs:
             --export=kwfex_z3e_preflight_rect_write \
             --export=kwfex_z3e_preflight_rect_read \
             --export=kwfex_z3e_preflight_rect_rw3 \
+            --export=kwfex_z3e_stretch_blit_32 \
+            --export=kwfex_z3e_clipped_solid_32 \
+            --export=kwfex_z3e_clipped_copy_rect_32 \
+            --export=kwfex_z3e_clipped_blend_8888 \
+            --export=kwfex_z3e_clipped_blend_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \

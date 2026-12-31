@@ -3789,3 +3789,222 @@ int32_t kwfex_z3e_stretch_32_v128(
   }
   return 0;
 }
+
+extern int32_t kwfex_z3e_solid_32(
+    uint64_t dst_va_row0, int32_t w, int32_t h, int32_t stride,
+    uint32_t rop_and, uint32_t rop_xor);
+
+extern int32_t kwfex_z3e_copy_rect_32_memmove(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride);
+
+/* Unified single-call Wine StretchBlt (arbitrary up/down DDA + 2x/0.5x v128 + same-size memmove).
+ * Atomic upfront 2D preflight guarantees 0 bytes mutated on last-row COW_RO/-5, code_flag/-6, unmapped/-1. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_stretch_blit_32(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t dst_w, int32_t dst_h, int32_t src_w, int32_t src_h) {
+  if (dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
+      (int64_t)dst_w > (INT32_MAX / 4) || (int64_t)src_w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, dst_w * 4, dst_h);
+  if (prc < 0) return prc;
+  prc = gva_preflight_rect_read(src_va, (int64_t)s_stride, src_w * 4, src_h);
+  if (prc < 0) return prc;
+  if (dst_w == src_w && dst_h == src_h) {
+    return kwfex_z3e_copy_rect_32_memmove(dst_va, src_va, dst_w, dst_h, d_stride, s_stride);
+  }
+  return kwfex_z3e_stretch_32_v128(dst_va, src_va, dst_w, dst_h, d_stride, src_w, src_h, s_stride);
+}
+
+static inline int32_t clip_read_rect_16(uint64_t r_va, int32_t out[4]) {
+  uint64_t off = 0;
+  if (gva_ps_read_span(r_va, 16, &off) >= 16) {
+    out[0] = (int32_t)back_load_u32(off);
+    out[1] = (int32_t)back_load_u32(off + 4u);
+    out[2] = (int32_t)back_load_u32(off + 8u);
+    out[3] = (int32_t)back_load_u32(off + 12u);
+    return 0;
+  }
+  uint8_t b[16];
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t k = 0; k < 16; ++k) {
+    uint64_t bo = 0;
+    if (gva_ps_read_span(r_va + (uint64_t)k, 1, &bo) < 1) return -1;
+    b[k] = (uint8_t)back_load_u8(bo);
+  }
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t i = 0; i < 4; ++i) {
+    const int32_t o = i * 4;
+    out[i] = (int32_t)((uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) |
+                       ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24));
+  }
+  return 0;
+}
+
+static inline int clip_clamp_rect(const int32_t r[4], int32_t bw, int32_t bh, int32_t out[4]) {
+  int32_t l = r[0] < 0 ? 0 : r[0];
+  int32_t t = r[1] < 0 ? 0 : r[1];
+  int32_t ri = r[2] > bw ? bw : r[2];
+  int32_t b = r[3] > bh ? bh : r[3];
+  if (ri <= l || b <= t) return 0;
+  out[0] = l; out[1] = t; out[2] = ri - l; out[3] = b - t;
+  return 1;
+}
+
+/* Single-call multi-clip-rect atomic GDI solid fill (PatBlt / SolidRects with RECT[clip_count]). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_clipped_solid_32(
+    uint64_t dst_va, int32_t d_stride,
+    int32_t bounds_w, int32_t bounds_h,
+    uint64_t clips_va, int32_t clip_count,
+    uint32_t rop_and, uint32_t rop_xor) {
+  if (clip_count < 0 || bounds_w < 0 || bounds_h < 0 || (d_stride & 3) != 0) return 2;
+  if (clip_count == 0 || bounds_w == 0 || bounds_h == 0) return 0;
+  int32_t prc = gva_preflight_read_span(clips_va, (uint64_t)(uint32_t)clip_count * UINT64_C(16));
+  if (prc < 0) return prc;
+  /* Phase 1: atomic preflight over ALL clamped non-empty clip rects (0 partial writes!). */
+  for (int32_t i = 0; i < clip_count; ++i) {
+    int32_t r[4], cl[4];
+    const uint64_t rva = clips_va + (uint64_t)(uint32_t)i * UINT64_C(16);
+    prc = clip_read_rect_16(rva, r);
+    if (prc < 0) return prc;
+    if (!clip_clamp_rect(r, bounds_w, bounds_h, cl)) continue;
+    const uint64_t dva = dst_va + (uint64_t)((int64_t)cl[1] * (int64_t)d_stride + (int64_t)cl[0] * 4);
+    prc = gva_preflight_rect_write(dva, (int64_t)d_stride, cl[2] * 4, cl[3]);
+    if (prc < 0) return prc;
+    uint64_t aoffs[2];
+    if (gva_ps_rw_span(dva, rva, cl[2] * 4 < 16 ? cl[2] * 4 : 16, aoffs) <= 0) return 1;
+  }
+  /* Phase 2: render all clip rects inside ONE Wasm call. */
+  for (int32_t i = 0; i < clip_count; ++i) {
+    int32_t r[4], cl[4];
+    const uint64_t rva = clips_va + (uint64_t)(uint32_t)i * UINT64_C(16);
+    prc = clip_read_rect_16(rva, r);
+    if (prc < 0) return prc;
+    if (!clip_clamp_rect(r, bounds_w, bounds_h, cl)) continue;
+    const uint64_t dva = dst_va + (uint64_t)((int64_t)cl[1] * (int64_t)d_stride + (int64_t)cl[0] * 4);
+    const int32_t rc = kwfex_z3e_solid_32(dva, cl[2], cl[3], d_stride, rop_and, rop_xor);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+/* Single-call multi-clip-rect atomic GDI copy (BitBlt / SRCCOPY with overlap-safe memmove). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_clipped_copy_rect_32(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t bounds_w, int32_t bounds_h,
+    uint64_t clips_va, int32_t clip_count) {
+  if (clip_count < 0 || bounds_w < 0 || bounds_h < 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  if (clip_count == 0 || bounds_w == 0 || bounds_h == 0) return 0;
+  int32_t prc = gva_preflight_read_span(clips_va, (uint64_t)(uint32_t)clip_count * UINT64_C(16));
+  if (prc < 0) return prc;
+  for (int32_t i = 0; i < clip_count; ++i) {
+    int32_t r[4], cl[4];
+    const uint64_t rva = clips_va + (uint64_t)(uint32_t)i * UINT64_C(16);
+    prc = clip_read_rect_16(rva, r);
+    if (prc < 0) return prc;
+    if (!clip_clamp_rect(r, bounds_w, bounds_h, cl)) continue;
+    const uint64_t dva = dst_va + (uint64_t)((int64_t)cl[1] * (int64_t)d_stride + (int64_t)cl[0] * 4);
+    const uint64_t sva = src_va + (uint64_t)((int64_t)cl[1] * (int64_t)s_stride + (int64_t)cl[0] * 4);
+    prc = gva_preflight_rect_rw(dva, (int64_t)d_stride, sva, (int64_t)s_stride, cl[2] * 4, cl[3]);
+    if (prc < 0) return prc;
+    uint64_t aoffs[2];
+    if (gva_ps_rw_span(dva, rva, cl[2] * 4 < 16 ? cl[2] * 4 : 16, aoffs) <= 0) return 1;
+  }
+  for (int32_t i = 0; i < clip_count; ++i) {
+    int32_t r[4], cl[4];
+    const uint64_t rva = clips_va + (uint64_t)(uint32_t)i * UINT64_C(16);
+    prc = clip_read_rect_16(rva, r);
+    if (prc < 0) return prc;
+    if (!clip_clamp_rect(r, bounds_w, bounds_h, cl)) continue;
+    const uint64_t dva = dst_va + (uint64_t)((int64_t)cl[1] * (int64_t)d_stride + (int64_t)cl[0] * 4);
+    const uint64_t sva = src_va + (uint64_t)((int64_t)cl[1] * (int64_t)s_stride + (int64_t)cl[0] * 4);
+    const int32_t rc = kwfex_z3e_copy_rect_32_memmove(dva, sva, cl[2], cl[3], d_stride, s_stride);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+/* Single-call multi-clip-rect atomic GDI AlphaBlend 8888 (variant=1). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_clipped_blend_8888(
+    uint64_t dst_va, uint64_t src_va, int32_t stride,
+    int32_t bounds_w, int32_t bounds_h,
+    uint64_t clips_va, int32_t clip_count,
+    uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_compression) {
+  if (clip_count < 0 || bounds_w < 0 || bounds_h < 0 || (stride & 3) != 0) return 2;
+  if (clip_count == 0 || bounds_w == 0 || bounds_h == 0) return 0;
+  int32_t prc = gva_preflight_read_span(clips_va, (uint64_t)(uint32_t)clip_count * UINT64_C(16));
+  if (prc < 0) return prc;
+  for (int32_t i = 0; i < clip_count; ++i) {
+    int32_t r[4], cl[4];
+    const uint64_t rva = clips_va + (uint64_t)(uint32_t)i * UINT64_C(16);
+    prc = clip_read_rect_16(rva, r);
+    if (prc < 0) return prc;
+    if (!clip_clamp_rect(r, bounds_w, bounds_h, cl)) continue;
+    const uint64_t dva = dst_va + (uint64_t)((int64_t)cl[1] * (int64_t)stride + (int64_t)cl[0] * 4);
+    const uint64_t sva = src_va + (uint64_t)((int64_t)cl[1] * (int64_t)stride + (int64_t)cl[0] * 4);
+    prc = gva_preflight_rect_rw(dva, (int64_t)stride, sva, (int64_t)stride, cl[2] * 4, cl[3]);
+    if (prc < 0) return prc;
+    uint64_t aoffs[2];
+    if (gva_ps_rw_span(dva, rva, cl[2] * 4 < 16 ? cl[2] * 4 : 16, aoffs) <= 0) return 1;
+  }
+  for (int32_t i = 0; i < clip_count; ++i) {
+    int32_t r[4], cl[4];
+    const uint64_t rva = clips_va + (uint64_t)(uint32_t)i * UINT64_C(16);
+    prc = clip_read_rect_16(rva, r);
+    if (prc < 0) return prc;
+    if (!clip_clamp_rect(r, bounds_w, bounds_h, cl)) continue;
+    const uint64_t dva = dst_va + (uint64_t)((int64_t)cl[1] * (int64_t)stride + (int64_t)cl[0] * 4);
+    const uint64_t sva = src_va + (uint64_t)((int64_t)cl[1] * (int64_t)stride + (int64_t)cl[0] * 4);
+    const int32_t rc = kwfex_z3e_blend_8888_v128(dva, sva, cl[2], cl[3], stride, const_alpha, alpha_fmt, src_compression);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+/* Single-call multi-clip-rect atomic GDI AlphaBlend 32 (variant=2, RGB888/BGR888). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_clipped_blend_32(
+    uint64_t dst_va, uint64_t src_va, int32_t d_stride, int32_t s_stride,
+    int32_t bounds_w, int32_t bounds_h,
+    uint64_t clips_va, int32_t clip_count,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    int32_t r_len, int32_t g_len, int32_t b_len,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  if (clip_count < 0 || bounds_w < 0 || bounds_h < 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  if (clip_count == 0 || bounds_w == 0 || bounds_h == 0) return 0;
+  int32_t prc = gva_preflight_read_span(clips_va, (uint64_t)(uint32_t)clip_count * UINT64_C(16));
+  if (prc < 0) return prc;
+  for (int32_t i = 0; i < clip_count; ++i) {
+    int32_t r[4], cl[4];
+    const uint64_t rva = clips_va + (uint64_t)(uint32_t)i * UINT64_C(16);
+    prc = clip_read_rect_16(rva, r);
+    if (prc < 0) return prc;
+    if (!clip_clamp_rect(r, bounds_w, bounds_h, cl)) continue;
+    const uint64_t dva = dst_va + (uint64_t)((int64_t)cl[1] * (int64_t)d_stride + (int64_t)cl[0] * 4);
+    const uint64_t sva = src_va + (uint64_t)((int64_t)cl[1] * (int64_t)s_stride + (int64_t)cl[0] * 4);
+    prc = gva_preflight_rect_rw(dva, (int64_t)d_stride, sva, (int64_t)s_stride, cl[2] * 4, cl[3]);
+    if (prc < 0) return prc;
+    uint64_t aoffs[2];
+    if (gva_ps_rw_span(dva, rva, cl[2] * 4 < 16 ? cl[2] * 4 : 16, aoffs) <= 0) return 1;
+  }
+  for (int32_t i = 0; i < clip_count; ++i) {
+    int32_t r[4], cl[4];
+    const uint64_t rva = clips_va + (uint64_t)(uint32_t)i * UINT64_C(16);
+    prc = clip_read_rect_16(rva, r);
+    if (prc < 0) return prc;
+    if (!clip_clamp_rect(r, bounds_w, bounds_h, cl)) continue;
+    const uint64_t dva = dst_va + (uint64_t)((int64_t)cl[1] * (int64_t)d_stride + (int64_t)cl[0] * 4);
+    const uint64_t sva = src_va + (uint64_t)((int64_t)cl[1] * (int64_t)s_stride + (int64_t)cl[0] * 4);
+    const int32_t rc = kwfex_z3e_blend_32_v128(
+        dva, sva, cl[2], cl[3], d_stride, s_stride,
+        r_shift, g_shift, b_shift, r_len, g_len, b_len, const_alpha, alpha_fmt);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}

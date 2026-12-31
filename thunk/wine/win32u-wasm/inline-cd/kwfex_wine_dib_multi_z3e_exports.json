@@ -149,6 +149,26 @@
       "sig": "(dst_va:i64, dst_stride:i64, src1_va:i64, src1_stride:i64, src2_va:i64, src2_stride:i64, rb_dst:i32, rb_s1:i32, rb_s2:i32, h:i32) -> i32",
       "impl": "Wasm-internal page-deduped 3-stream asymmetric 2D strided rect preflight (0 dummy writes, -1/-5/-6 fail-closed)"
     },
+    "kwfex_z3e_stretch_blit_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "unified single-call Wine StretchBlt (arbitrary up/down DDA + 2x/0.5x v128 + same-size overlap-safe memmove, atomic upfront 2D preflight)"
+    },
+    "kwfex_z3e_clipped_solid_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, clips_va:i64, clip_count:i32, rop_and:i32, rop_xor:i32) -> i32",
+      "impl": "single-call multi-clip-rect atomic GDI solid fill (reads RECT[clip_count] from GuestVA, bounds-clamps, Phase-1 atomic preflight, 0 partial writes on -1/-5/-6)"
+    },
+    "kwfex_z3e_clipped_copy_rect_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, bounds_w:i32, bounds_h:i32, clips_va:i64, clip_count:i32) -> i32",
+      "impl": "single-call multi-clip-rect atomic GDI BitBlt copy (overlap-safe memmove, Phase-1 atomic preflight, 0 partial writes)"
+    },
+    "kwfex_z3e_clipped_blend_8888": {
+      "sig": "(dst_va:i64, src_va:i64, stride:i32, bounds_w:i32, bounds_h:i32, clips_va:i64, clip_count:i32, const_alpha:i32, alpha_fmt:i32, src_compression:i32) -> i32",
+      "impl": "single-call multi-clip-rect atomic GDI AlphaBlend 8888 (v128, Phase-1 atomic preflight, 0 partial writes)"
+    },
+    "kwfex_z3e_clipped_blend_32": {
+      "sig": "(dst_va:i64, src_va:i64, d_stride:i32, s_stride:i32, bounds_w:i32, bounds_h:i32, clips_va:i64, clip_count:i32, r_shift:i32, g_shift:i32, b_shift:i32, r_len:i32, g_len:i32, b_len:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "single-call multi-clip-rect atomic GDI AlphaBlend 32 RGB/BGR (v128, Phase-1 atomic preflight, 0 partial writes)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"
