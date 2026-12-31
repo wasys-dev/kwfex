@@ -429,6 +429,10 @@ jobs:
             --export=portable_viterbi_k7_v128_guestva \
             --export=portable_blake2s_256_guestva \
             --export=portable_crc64xz_xxh32_adler32_v128_guestva \
+            --export=portable_jpeg_fdct_idct_quant_v128_guestva \
+            --export=portable_bi_rle8_guestva \
+            --export=portable_shake256_guestva \
+            --export=portable_xchacha12_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1056,6 +1060,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/viterbi-blake2s-crc64-lto-report.json | tee out/viterbi-blake2s-crc64-lto-summary.txt
           cat out/viterbi-blake2s-crc64-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_dct2d_chacha12_rlebmp_lto.mjs
+          node thunk/fastmem-fex/inline/test_dct2d_chacha12_rlebmp_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/dct2d-chacha12-rlebmp-lto-report.json | tee out/dct2d-chacha12-rlebmp-lto-summary.txt
+          cat out/dct2d-chacha12-rlebmp-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
