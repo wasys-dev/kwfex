@@ -132,6 +132,20 @@ extern int32_t kwfex_raw_preflight_read_span(uint64_t va, uint64_t len);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
 extern int32_t kwfex_raw_preflight_write_span(uint64_t va, uint64_t len);
 
+/* Zero-dummy-store 2D strided rectangle TLB preflight (page-deduplicated).
+ * Verifies every distinct 4 KiB page touched by [dst_va + y*dst_stride, +row_bytes) (write,
+ * unmasked code_flag=1<<63) and [src_va + y*src_stride, +row_bytes) (read) for y in [0, h). */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_rw")))
+extern int32_t kwfex_raw_preflight_rect_rw(uint64_t dst_va, int64_t dst_stride,
+                                           uint64_t src_va, int64_t src_stride,
+                                           int32_t row_bytes, int32_t h);
+
+static inline int32_t kwfex_gva_preflight_rect_rw(uint64_t dst_va, int64_t dst_stride,
+                                                  uint64_t src_va, int64_t src_stride,
+                                                  int32_t row_bytes, int32_t h) {
+  return kwfex_raw_preflight_rect_rw(dst_va, dst_stride, src_va, src_stride, row_bytes, h);
+}
+
 /* ============================================================================
  * 5. All 19 kwfex_backing_raw.* in-place lowered backing-memory intrinsics
  *    - Require --emit-page-slice and a validated page_slice_* span.

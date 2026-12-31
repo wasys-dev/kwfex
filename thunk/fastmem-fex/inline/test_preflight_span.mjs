@@ -18,6 +18,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
+import { performance } from "node:perf_hooks";
 import {
   DEFAULT_TLB_LAYOUT,
   RAW_MEM_MODULE,
@@ -352,5 +353,152 @@ const report = {
   checks,
   variants: summary,
 };
+/* 8. Z3_PREFLIGHT_RECT_2D: Wasm-internal page-deduplicated 2D strided rect preflight
+ *    across up64, up64_shared, up32, up32_shared (positive & negative stride, COW/code/unmapped,
+ *    and 256x256 timing vs 256 per-row JS->Wasm preflight calls). */
+function buildRectRaw() {
+  const types = [
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64], [VAL_I64], [VAL_I64], [VAL_I32], [VAL_I32]]), ...encVec([[VAL_I32]])], /* 0: preflight_rect_rw */
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64]]), ...encVec([[VAL_I32]])], /* 1: preflight_{read,write}_span */
+  ];
+  const imports = [
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_rect_rw"), 0x00, ...encU32(0)],    /* f0 */
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_read_span"), 0x00, ...encU32(1)],  /* f1 */
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_write_span"), 0x00, ...encU32(1)], /* f2 */
+  ];
+  const funcs = [encU32(0), encU32(1), encU32(1)];
+  const mems = [[0x00, ...encU32(1)]];
+  const exports = [
+    [...encStr("memory"), 0x02, ...encU32(0)],
+    [...encStr("pf_rect_rw"), 0x00, ...encU32(3)],
+    [...encStr("pf_read_span"), 0x00, ...encU32(4)],
+    [...encStr("pf_write_span"), 0x00, ...encU32(5)],
+  ];
+  const bRect = [0x00, 0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x20, 4, 0x20, 5, 0x10, 0, 0x0b];
+  const bR = [0x00, 0x20, 0, 0x20, 1, 0x10, 1, 0x0b];
+  const bW = [0x00, 0x20, 0, 0x20, 1, 0x10, 2, 0x0b];
+  const encBody = (b) => [...encU32(b.length), ...b];
+  return Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...encSection(1, encVec(types)),
+    ...encSection(2, encVec(imports)),
+    ...encSection(3, encVec(funcs)),
+    ...encSection(5, encVec(mems)),
+    ...encSection(7, encVec(exports)),
+    ...encSection(10, encVec([encBody(bRect), encBody(bR), encBody(bW)])),
+  ]);
+}
+
+function measureUs(fn, warmup = 30, iters = 120) {
+  for (let i = 0; i < warmup; i++) fn();
+  const s = [];
+  for (let i = 0; i < iters; i++) {
+    const t0 = performance.now();
+    fn();
+    s.push((performance.now() - t0) * 1000);
+  }
+  s.sort((a, b) => a - b);
+  return { medianUs: Number(s[s.length >> 1].toFixed(3)), minUs: Number(s[0].toFixed(3)) };
+}
+
+const rectRaw = buildRectRaw();
+const rectVariants = [
+  ["up64", { ...DEFAULT_TLB_LAYOUT }, true, false, null],
+  ["up64_shared", { ...DEFAULT_TLB_LAYOUT, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, true, true, 128],
+  ["up32", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, false, false, null],
+  ["up32_shared", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, false, true, 128],
+];
+let rectChecks = 0;
+const okR = (cond, msg) => { ok(cond, msg); rectChecks++; };
+const rectSummary = {};
+
+for (const [label, layout, isMem64, shared, maxPages] of rectVariants) {
+  const { d } = emitGuestVAVariants(rectRaw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
+  const mod = new WebAssembly.Module(d.wasm);
+  const fnImps = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
+  okR(fnImps.length === 12, `${label} rect2d: exact 12 default imports`);
+  const hr = new MockHost(isMem64, shared, maxPages);
+  const ex = new WebAssembly.Instance(mod, hr.imports()).exports;
+
+  /* Strictly disjoint 1 MiB VA spacing inside one 64 MiB DTLB window */
+  const vaRDst = 0x80_0100_0000n, vaRSrc = 0x80_0110_0000n;
+  const vaRCow = 0x80_0120_0000n, vaRCode = 0x80_0130_0000n, vaRUnmap = 0x80_0140_0000n;
+  for (let p = 0; p < 64; p++) {
+    hr.mapPage(vaRDst + BigInt(p) * PAGE_SIZE, { write: true, fillWrite: true, fill: 0x11 });
+    hr.mapPage(vaRSrc + BigInt(p) * PAGE_SIZE, { read: true, write: false, fillRead: true, fill: 0x22 });
+  }
+  for (let p = 0; p < 4; p++) {
+    hr.mapPage(vaRCow + BigInt(p) * PAGE_SIZE, { write: true, cowRo: p === 2, fillWrite: p !== 2, fill: 0x33 });
+    hr.mapPage(vaRCode + BigInt(p) * PAGE_SIZE, { write: true, codeMarked: p === 2, fillWrite: true, fill: 0x44 });
+  }
+  hr.mapPage(vaRUnmap, { write: true, fillWrite: true, fill: 0x55 });
+
+  /* 1. 64x64 & 256x256 positive stride -> 0, zero C calls, zero stores */
+  hr.resetCounters();
+  okR(ex.pf_rect_rw(vaRDst, 256n, vaRSrc, 256n, 256, 64) === 0 &&
+      hr.cCalls.loads === 0 && hr.cCalls.stores === 0,
+    `${label} rect2d: 64x64 positive stride warm ok (0 C calls, 0 stores)`);
+  hr.resetCounters();
+  okR(ex.pf_rect_rw(vaRDst, 1024n, vaRSrc, 1024n, 1024, 256) === 0 &&
+      hr.cCalls.loads === 0 && hr.cCalls.stores === 0,
+    `${label} rect2d: 256x256 positive stride warm ok (0 C calls, 0 stores)`);
+
+  /* 2. 256x256 negative stride (bottom-up DIB) -> 0, zero C calls, zero stores */
+  hr.resetCounters();
+  okR(ex.pf_rect_rw(vaRDst + 255n * 1024n, -1024n, vaRSrc + 255n * 1024n, -1024n, 1024, 256) === 0 &&
+      hr.cCalls.loads === 0 && hr.cCalls.stores === 0,
+    `${label} rect2d: 256x256 negative stride warm ok (0 C calls, 0 stores)`);
+
+  /* 3. Unaligned start & page-straddling rows (+4080, row_bytes=64, h=8, stride=1024) */
+  hr.resetCounters();
+  okR(ex.pf_rect_rw(vaRDst + 4080n, 1024n, vaRSrc + 4080n, 1024n, 64, 8) === 0 &&
+      hr.cCalls.loads === 0 && hr.cCalls.stores === 0,
+    `${label} rect2d: unaligned page-straddling rows ok`);
+
+  /* 4. Mid-rect COW_RO=-5, code_flag=-6, unmapped=-1 on dst & src (0 dummy stores, 0 mutations!) */
+  hr.resetCounters();
+  okR(ex.pf_rect_rw(vaRCow, 1024n, vaRSrc, 1024n, 1024, 16) === -5 &&
+      hr.cCalls.stores === 0 &&
+      hr.readPage(vaRCow + 2n * PAGE_SIZE).every((b) => b === 0x33),
+    `${label} rect2d: mid-rect COW_RO returns -5 (0 stores, 0 mutated)`);
+  hr.resetCounters();
+  ex.kwfex_inline_reset_stats();
+  okR(ex.pf_rect_rw(vaRCode, 1024n, vaRSrc, 1024n, 1024, 16) === -6 &&
+      hr.cCalls.stores === 0 &&
+      Number(ex.kwfex_inline_stats(3)) === 1 &&
+      hr.readPage(vaRCode + 2n * PAGE_SIZE).every((b) => b === 0x44),
+    `${label} rect2d: mid-rect code_flag returns -6 (0 stores, code_slow=1, 0 mutated)`);
+  hr.resetCounters();
+  okR(ex.pf_rect_rw(vaRDst, 1024n, vaRUnmap, 1024n, 1024, 8) === -1 &&
+      hr.cCalls.stores === 0,
+    `${label} rect2d: mid-rect unmapped src returns -1 (0 stores)`);
+  hr.resetCounters();
+  okR(ex.pf_rect_rw(vaRDst, 1024n, vaRSrc, 1024n, -4, 4) === -3 &&
+      ex.pf_rect_rw(vaRDst, 1024n, vaRSrc, 1024n, 4, -1) === -3 &&
+      ex.pf_rect_rw(vaRDst, 1024n, vaRSrc, 1024n, 0, 16) === 0 &&
+      ex.pf_rect_rw(vaRDst, 1024n, vaRSrc, 1024n, 16, 0) === 0,
+    `${label} rect2d: negative dims return -3, zero dims return 0`);
+
+  /* 5. Timing: 1 Wasm preflight_rect_rw vs 256 per-row JS->Wasm preflight calls (256x256 BGRA) */
+  ex.kwfex_inline_bind_tlb(hr.tlbRBase, hr.tlbWBase, 1);
+  const wasmRect = measureUs(() => ex.pf_rect_rw(vaRDst, 1024n, vaRSrc, 1024n, 1024, 256), 20, 100);
+  const jsRows = measureUs(() => {
+    for (let y = 0; y < 256; y++) {
+      const off = BigInt(y * 1024);
+      ex.pf_write_span(vaRDst + off, 1024n);
+      ex.pf_read_span(vaRSrc + off, 1024n);
+    }
+  }, 20, 100);
+  ex.kwfex_inline_unbind_tlb();
+  rectSummary[label] = {
+    wasmRect2dUs: wasmRect.medianUs,
+    jsPerRowUs: jsRows.medianUs,
+    speedup: Number((jsRows.medianUs / wasmRect.medianUs).toFixed(2)),
+  };
+}
+
+report.checks = checks;
+report.rect2d = { checks: rectChecks, variants: rectSummary };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`PASS [Z3_PREFLIGHT_SPAN] checks=${checks} exact_12_imports=true dummy_writes=0 variants=up64,up64_shared,up32_shared`);
+console.log(`PASS [Z3_PREFLIGHT_RECT_2D] checks=${rectChecks} up64=${rectSummary.up64.jsPerRowUs}us->${rectSummary.up64.wasmRect2dUs}us (${rectSummary.up64.speedup}x) up32=${rectSummary.up32.jsPerRowUs}us->${rectSummary.up32.wasmRect2dUs}us (${rectSummary.up32.speedup}x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);
