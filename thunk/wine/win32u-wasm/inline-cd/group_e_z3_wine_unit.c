@@ -145,6 +145,13 @@ extern int32_t kwfex_z3e_blend_32_v128(
     int32_t r_shift, int32_t g_shift, int32_t b_shift,
     int32_t r_len, int32_t g_len, int32_t b_len,
     uint8_t const_alpha, uint8_t alpha_fmt);
+extern int32_t kwfex_z3e_convert_555_to_8888_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride);
+extern int32_t kwfex_z3e_convert_565_to_8888_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift);
 #endif
 
 __attribute__((visibility("default")))
@@ -417,6 +424,9 @@ __attribute__((visibility("default")))
 int32_t kwfex_z3e_convert_555_to_8888(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
+#ifdef KWFEX_Z3E_V128_DROPIN
+  return kwfex_z3e_convert_555_to_8888_v128(dst_va_row0, src_va_row0, w, h, d_stride, s_stride);
+#else
   if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 1) != 0) return 2;
   const int32_t d_rb = w * 4, s_rb = w * 2;
   int32_t prc = z3e_preflight_write_rows(dst_va_row0, d_rb, h, d_stride);
@@ -454,6 +464,7 @@ int32_t kwfex_z3e_convert_555_to_8888(
     }
   }
   return 0;
+#endif
 }
 
 __attribute__((visibility("default")))
@@ -461,6 +472,10 @@ int32_t kwfex_z3e_convert_565_to_8888(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
     int32_t r_shift, int32_t g_shift, int32_t b_shift) {
+#ifdef KWFEX_Z3E_V128_DROPIN
+  return kwfex_z3e_convert_565_to_8888_v128(
+      dst_va_row0, src_va_row0, w, h, d_stride, s_stride, r_shift, g_shift, b_shift);
+#else
   if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 1) != 0) return 2;
   const int32_t d_rb = w * 4, s_rb = w * 2;
   int32_t prc = z3e_preflight_write_rows(dst_va_row0, d_rb, h, d_stride);
@@ -500,6 +515,7 @@ int32_t kwfex_z3e_convert_565_to_8888(
     }
   }
   return 0;
+#endif
 }
 
 __attribute__((visibility("default")))
