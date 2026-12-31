@@ -2,25 +2,27 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const [checkedPath, inlinePath] = process.argv.slice(2);
-assert.ok(checkedPath && inlinePath && process.argv.length === 4,
-  'usage: verify_quiet_timing.mjs CHECKED_LOG INLINE_LOG');
+const [checkedPath, inlinePath, profile = 'up64'] = process.argv.slice(2);
+assert.ok(checkedPath && inlinePath &&
+  (process.argv.length === 4 || process.argv.length === 5) &&
+  (profile === 'up32' || profile === 'up64'),
+  'usage: verify_quiet_timing.mjs CHECKED_LOG INLINE_LOG [up32|up64]');
 
-function parseLog(path, mode, arm) {
+function parseLog(path, mode, arm, profile) {
   const text = readFileSync(path, 'utf8');
   assert.match(text, new RegExp(
     `KWFEX_FT_LIVE_PASS arm=${arm} cases=146 fallback=3`),
   `${mode}: complete live guest matrix missing`);
   assert.match(text, /kernel exited: halt \(code 0\)/,
     `${mode}: guest did not halt cleanly`);
-  const summaryPrefix = `KWFEX_INLINE_HOST_SUMMARY mode=${mode} profile=up64 `;
+  const summaryPrefix = `KWFEX_INLINE_HOST_SUMMARY mode=${mode} profile=${profile} `;
   const summaryLine = text.split('\n').find((line) =>
     line.startsWith(summaryPrefix));
   assert.ok(summaryLine, `${mode}: host summary missing`);
   const summaryMatch = summaryLine.match(
-    /^KWFEX_INLINE_HOST_SUMMARY mode=(c|d) profile=up64 module_sha256=([0-9a-f]{64}) (\{.*\})$/);
+    new RegExp(`^KWFEX_INLINE_HOST_SUMMARY mode=(c|d) profile=${profile} module_sha256=([0-9a-f]{64}) (\\{.*\\})$`));
   assert.ok(summaryMatch, `${mode}: malformed host summary`);
-  const quietPrefix = `KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=${mode} profile=up64 `;
+  const quietPrefix = `KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=${mode} profile=${profile} `;
   const quietLine = text.split('\n').find((line) => line.startsWith(quietPrefix));
   assert.ok(quietLine, `${mode}: quiet timing summary missing`);
   return {
@@ -38,8 +40,8 @@ function parseLog(path, mode, arm) {
   };
 }
 
-const checked = parseLog(checkedPath, 'c', 'checked');
-const inline = parseLog(inlinePath, 'd', 'inline');
+const checked = parseLog(checkedPath, 'c', 'checked', profile);
+const inline = parseLog(inlinePath, 'd', 'inline', profile);
 assert.equal(Number(checked.stats.quietTimingDispatches), 128,
   'checked quiet run did not suppress diagnostics for all 128 timed dispatches');
 assert.equal(Number(inline.stats.quietTimingDispatches), 128,
@@ -61,6 +63,15 @@ for (const [mode, stats] of [['c', checked.stats], ['d', inline.stats]]) {
     `${mode}: diagnostic full-snapshot checks did not exclude exactly 128 quiet iterations`);
   assert.ok(Number(stats.privateSnapshotPagesChecked) > 0,
     `${mode}: private snapshot pages were not checked`);
+  assert.equal(Number(stats.privateSnapshotBytesCovered),
+    Number(stats.privateSnapshotPagesChecked) * 4096,
+    `${mode}: snapshot-byte accounting differs from checked 4 KiB pages`);
+  assert.equal(Number(stats.privateSnapshotDirtyPages),
+    Number(stats.privateSnapshotPagesRestored),
+    `${mode}: dirty-page and full-page restore counts differ`);
+  assert.ok(Number(stats.privateSnapshotDirtyBlocks) <=
+    Number(stats.privateSnapshotDirtyPages),
+    `${mode}: dirty-block count exceeds dirty-page count`);
   assert.ok(Number(stats.privateSnapshotPagesRestored) <=
     Number(stats.privateSnapshotPagesChecked),
   `${mode}: restored page count exceeds checked page count`);
@@ -107,11 +118,24 @@ for (const op of [1, 2]) {
     for (const field of ['readHits', 'writeHits', 'pageSliceHits', 'pageSliceMisses'])
       assert.match(String(proof[field]), /^\d+$/,
         `${mode}/${name}: quiet summary lacks ${field}`);
+    for (const field of ['snapshotBytesPerReset', 'snapshotBytes',
+      'dirtyBlocks', 'dirtyPages'])
+      assert.match(String(proof[field]), /^\d+$/,
+        `${mode}/${name}: quiet reset summary lacks ${field}`);
+    assert.ok(Number(proof.snapshotBytesPerReset) > 0,
+      `${mode}/${name}: snapshot size was not recorded`);
+    assert.equal(BigInt(proof.snapshotBytes),
+      BigInt(proof.snapshotBytesPerReset) * BigInt(proof.dispatches),
+      `${mode}/${name}: cumulative snapshot bytes do not match dispatches`);
+    assert.ok(Number(proof.dirtyPages) >= Number(proof.dirtyBlocks),
+      `${mode}/${name}: dirty blocks lack a dirty page`);
   }
   assert.equal(c.outputBytes, d.outputBytes,
     `${name} C/D committed output sizes differ`);
   assert.equal(c.outputSha256, d.outputSha256,
     `${name} C/D final committed output digests differ`);
+  assert.equal(c.snapshotBytesPerReset, d.snapshotBytesPerReset,
+    `${name} C/D private snapshot sizes differ`);
   assert.ok(Number(c.operationGuestAccessImports) > 0,
     `${name} checked C did not resolve guest accesses`);
   assert.equal(Number(d.operationGuestAccessImports), 0,
@@ -155,8 +179,9 @@ for (const op of [1, 2]) {
     assert.equal(setupSubphaseTotal, BigInt(proof.instanceSetupNs),
       `${name} ${mode} setup subphases do not add to instanceSetupNs`);
   }
-  console.log(`KWFEX_INLINE_QUIET_TIMING_PARITY profile=up64 op=${name} iterations=64 C_dispatch_wall_ns=${c.dispatchWallNs} D_dispatch_wall_ns=${d.dispatchWallNs} C_wasm_exec_ns=${c.wasmExecNs} D_wasm_exec_ns=${d.wasmExecNs} C_setup_ns=${c.instanceSetupNs} D_setup_ns=${d.instanceSetupNs} C_diagnostic_ns=${c.diagnosticOverheadNs} D_diagnostic_ns=${d.diagnosticOverheadNs} C_other_host_ns=${c.otherHostNs} D_other_host_ns=${d.otherHostNs} D_prebind_host_ns=${d.tlbPrebindHostNs} output_bytes=${c.outputBytes} output_sha256=${c.outputSha256} D_operation_guestva_imports=${d.operationGuestAccessImports} D_operation_tlb_callbacks=${d.operationTlbBindingCallbacks} D_inline_read_hits=${d.readHits} D_inline_write_hits=${d.writeHits} D_full_run_inline_write_hits=${inline.stats.writeHits} D_writeback=checked-kernel-copy D_page_slice_hits=${d.pageSliceHits} D_page_slice_misses=${d.pageSliceMisses}`);
-  console.log(`KWFEX_INLINE_SETUP_PHASE_SUMMARY profile=up64 op=${name} iterations=64 C_adapter_reset_ns=${c.adapterResetNs} D_adapter_reset_ns=${d.adapterResetNs} C_layout_attestation_ns=${c.layoutAttestationNs} D_layout_attestation_ns=${d.layoutAttestationNs} C_private_memory_reset_ns=${c.privateMemoryResetNs} D_private_memory_reset_ns=${d.privateMemoryResetNs} C_guest_fault_reset_ns=${c.guestFaultResetNs} D_guest_fault_reset_ns=${d.guestFaultResetNs} C_inline_stats_setup_ns=${c.inlineStatsSetupNs} D_inline_stats_setup_ns=${d.inlineStatsSetupNs} C_other_setup_ns=${c.otherSetupNs} D_other_setup_ns=${d.otherSetupNs} C_setup_total_ns=${c.instanceSetupNs} D_setup_total_ns=${d.instanceSetupNs}`);
-  console.log(`KWFEX_INLINE_QUIET_RESIDENT_SUMMARY profile=up64 op=${name} iterations=64 quiet_C_elapsed_ns=${cTiming.elapsedNs} quiet_D_elapsed_ns=${dTiming.elapsedNs} quiet_C_over_D=${guestSpeedup.toFixed(2)}x quiet_C_dispatch_wall_ns=${c.dispatchWallNs} quiet_D_dispatch_wall_ns=${d.dispatchWallNs} quiet_wasmExec_C_over_D=${wasmSpeedup.toFixed(2)}x output_bytes=${c.outputBytes} output_sha256=${c.outputSha256}`);
+  console.log(`KWFEX_INLINE_QUIET_TIMING_PARITY profile=${profile} op=${name} iterations=64 C_dispatch_wall_ns=${c.dispatchWallNs} D_dispatch_wall_ns=${d.dispatchWallNs} C_wasm_exec_ns=${c.wasmExecNs} D_wasm_exec_ns=${d.wasmExecNs} C_setup_ns=${c.instanceSetupNs} D_setup_ns=${d.instanceSetupNs} C_diagnostic_ns=${c.diagnosticOverheadNs} D_diagnostic_ns=${d.diagnosticOverheadNs} C_other_host_ns=${c.otherHostNs} D_other_host_ns=${d.otherHostNs} D_prebind_host_ns=${d.tlbPrebindHostNs} output_bytes=${c.outputBytes} output_sha256=${c.outputSha256} D_operation_guestva_imports=${d.operationGuestAccessImports} D_operation_tlb_callbacks=${d.operationTlbBindingCallbacks} D_inline_read_hits=${d.readHits} D_inline_write_hits=${d.writeHits} D_full_run_inline_write_hits=${inline.stats.writeHits} D_writeback=checked-kernel-copy D_page_slice_hits=${d.pageSliceHits} D_page_slice_misses=${d.pageSliceMisses}`);
+  console.log(`KWFEX_INLINE_SETUP_PHASE_SUMMARY profile=${profile} op=${name} iterations=64 C_adapter_reset_ns=${c.adapterResetNs} D_adapter_reset_ns=${d.adapterResetNs} C_layout_attestation_ns=${c.layoutAttestationNs} D_layout_attestation_ns=${d.layoutAttestationNs} C_private_memory_reset_ns=${c.privateMemoryResetNs} D_private_memory_reset_ns=${d.privateMemoryResetNs} C_guest_fault_reset_ns=${c.guestFaultResetNs} D_guest_fault_reset_ns=${d.guestFaultResetNs} C_inline_stats_setup_ns=${c.inlineStatsSetupNs} D_inline_stats_setup_ns=${d.inlineStatsSetupNs} C_other_setup_ns=${c.otherSetupNs} D_other_setup_ns=${d.otherSetupNs} C_setup_total_ns=${c.instanceSetupNs} D_setup_total_ns=${d.instanceSetupNs}`);
+  console.log(`KWFEX_INLINE_RESET_SUMMARY profile=${profile} op=${name} iterations=64 C_snapshot_bytes_per_reset=${c.snapshotBytesPerReset} D_snapshot_bytes_per_reset=${d.snapshotBytesPerReset} C_snapshot_bytes_reset=${c.snapshotBytes} D_snapshot_bytes_reset=${d.snapshotBytes} C_dirty_blocks=${c.dirtyBlocks} D_dirty_blocks=${d.dirtyBlocks} C_dirty_blocks_per_dispatch=${(Number(c.dirtyBlocks) / 64).toFixed(2)} D_dirty_blocks_per_dispatch=${(Number(d.dirtyBlocks) / 64).toFixed(2)} C_dirty_pages=${c.dirtyPages} D_dirty_pages=${d.dirtyPages} C_dirty_pages_per_dispatch=${(Number(c.dirtyPages) / 64).toFixed(2)} D_dirty_pages_per_dispatch=${(Number(d.dirtyPages) / 64).toFixed(2)}`);
+  console.log(`KWFEX_INLINE_QUIET_RESIDENT_SUMMARY profile=${profile} op=${name} iterations=64 quiet_C_elapsed_ns=${cTiming.elapsedNs} quiet_D_elapsed_ns=${dTiming.elapsedNs} quiet_C_over_D=${guestSpeedup.toFixed(2)}x quiet_C_dispatch_wall_ns=${c.dispatchWallNs} quiet_D_dispatch_wall_ns=${d.dispatchWallNs} quiet_wasmExec_C_over_D=${wasmSpeedup.toFixed(2)}x output_bytes=${c.outputBytes} output_sha256=${c.outputSha256}`);
 }
-console.log('KWFEX_INLINE_QUIET_TIMING_PASS profile=up64 checked=64/64 inline=64/64 sha256=matched full_snapshot_reset=verified full_run_inline_read_write=verified halt=0');
+console.log(`KWFEX_INLINE_QUIET_TIMING_PASS profile=${profile} checked=64/64 inline=64/64 sha256=matched full_snapshot_reset=verified full_run_inline_read_write=verified halt=0`);

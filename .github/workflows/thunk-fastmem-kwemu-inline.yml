@@ -383,37 +383,40 @@ jobs:
               echo "KWFEX_INLINE_CLOSED width=$width arm=$reuse_arm resident=1 code=0 kind=halt reason=halt"
             done
           done
-          for quiet_mode in c d; do
-            if [[ "$quiet_mode" == c ]]; then
-              quiet_module="$PWD/inputs/z3/out/pr92_mode_c.wasm"
-              quiet_initrd="$RUNNER_TEMP/init-1.cpio"
-              quiet_arm=checked
-            else
-              quiet_module="$PWD/results/pr92_mode_d-up64.wasm"
-              quiet_initrd="$RUNNER_TEMP/init-2.cpio"
-              quiet_arm=inline
-            fi
-            quiet_log="results/boot-64-$quiet_arm-resident-quiet"
-            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
-            KWFEX_INLINE_MODE="$quiet_mode" \
-            KWFEX_INLINE_REUSE_INSTANCE=1 \
-            KWFEX_INLINE_QUIET_TIMING=1 \
-            KWFEX_INLINE_PROFILE=up64 \
-            KWFEX_INLINE_MODULE_PATH="$quiet_module" \
-            timeout 240 node "$UNKERNEL/js/cli.ts" \
-              --kernel "$OUT/up/kernel64.wasm" --cpus 1 \
-              --initrd "$quiet_initrd" \
-              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
-              </dev/null >"$quiet_log.out" 2>"$quiet_log.err" || {
-                tail -n 100 "$quiet_log.out" "$quiet_log.err"
-                exit 1
-              }
-            cat "$quiet_log.err" >> "$quiet_log.out"
-            grep -F "KWFEX_FT_LIVE_PASS arm=$quiet_arm " "$quiet_log.out"
-            grep -F 'kernel exited: halt (code 0)' "$quiet_log.out"
-            grep -F "KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=$quiet_mode profile=up64 " \
-              "$quiet_log.out"
-            echo "KWFEX_INLINE_CLOSED width=64 arm=$quiet_arm resident=1 quiet=1 code=0 kind=halt reason=halt"
+          for quiet_profile in up64 up32; do
+            quiet_width="${quiet_profile#up}"
+            for quiet_mode in c d; do
+              if [[ "$quiet_mode" == c ]]; then
+                quiet_module="$PWD/inputs/z3/out/pr92_mode_c.wasm"
+                quiet_initrd="$RUNNER_TEMP/init-1.cpio"
+                quiet_arm=checked
+              else
+                quiet_module="$PWD/results/pr92_mode_d-$quiet_profile.wasm"
+                quiet_initrd="$RUNNER_TEMP/init-2.cpio"
+                quiet_arm=inline
+              fi
+              quiet_log="results/boot-$quiet_width-$quiet_arm-resident-quiet"
+              NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+              KWFEX_INLINE_MODE="$quiet_mode" \
+              KWFEX_INLINE_REUSE_INSTANCE=1 \
+              KWFEX_INLINE_QUIET_TIMING=1 \
+              KWFEX_INLINE_PROFILE="$quiet_profile" \
+              KWFEX_INLINE_MODULE_PATH="$quiet_module" \
+              timeout 240 node "$UNKERNEL/js/cli.ts" \
+                --kernel "$OUT/up/kernel$quiet_width.wasm" --cpus 1 \
+                --initrd "$quiet_initrd" \
+                --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+                </dev/null >"$quiet_log.out" 2>"$quiet_log.err" || {
+                  tail -n 100 "$quiet_log.out" "$quiet_log.err"
+                  exit 1
+                }
+              cat "$quiet_log.err" >> "$quiet_log.out"
+              grep -F "KWFEX_FT_LIVE_PASS arm=$quiet_arm " "$quiet_log.out"
+              grep -F 'kernel exited: halt (code 0)' "$quiet_log.out"
+              grep -F "KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=$quiet_mode profile=$quiet_profile " \
+                "$quiet_log.out"
+              echo "KWFEX_INLINE_CLOSED width=$quiet_width arm=$quiet_arm resident=1 quiet=1 code=0 kind=halt reason=halt"
+            done
           done
           node thunk/fastmem-fex/kwemu-inline/verify_live.mjs \
             results/boot-64-checked.out results/boot-64-inline.out \
@@ -425,7 +428,11 @@ jobs:
             results/boot-32-inline-resident.out | tee results/c-vs-d-summary.txt
           node thunk/fastmem-fex/kwemu-inline/verify_quiet_timing.mjs \
             results/boot-64-checked-resident-quiet.out \
-            results/boot-64-inline-resident-quiet.out | tee results/quiet-timing-summary.txt
+            results/boot-64-inline-resident-quiet.out up64 | tee results/quiet-timing-summary.txt
+          node thunk/fastmem-fex/kwemu-inline/verify_quiet_timing.mjs \
+            results/boot-32-checked-resident-quiet.out \
+            results/boot-32-inline-resident-quiet.out up32 \
+            | tee -a results/quiet-timing-summary.txt
           cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/quiet-timing-summary.txt >> "$GITHUB_STEP_SUMMARY"
           sha256sum inputs/stock/kernel*.wasm inputs/z3/out/pr92_raw.wasm \
