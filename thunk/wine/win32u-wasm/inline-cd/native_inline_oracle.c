@@ -738,6 +738,56 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 25u && req.num_rects == 1u) {
+    /* Exact AA Gray8 glyph mask blend (matching draw_gray_glyph_8888_v128_bsc / op 34):
+     *   dst={w,h,d_stride}, src={w,h,m_stride}, dst.red_mask=fg_color (0x00RRGGBB).
+     *   Preserves full dst pixel (incl. byte 3) iff a==0; zeroes byte 3 iff a!=0. */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t fg = req.dst.red_mask;
+    const uint32_t fb = fg & 0xffu, fgr = (fg >> 8) & 0xffu, fr = (fg >> 16) & 0xffu;
+    for (int y = 0; y < h; ++y) {
+      uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+      const uint8_t *mr = src_buf + src_row0 + (ptrdiff_t)y * req.src.stride;
+      for (int x = 0; x < w; ++x) {
+        const uint32_t a = mr[x];
+        if (a == 0u) continue;
+        const uint32_t ia = 255u - a;
+        const uint32_t d = d32[x];
+        const uint32_t ob = (fb * a + (d & 0xffu) * ia + 127u) / 255u;
+        const uint32_t og = (fgr * a + ((d >> 8) & 0xffu) * ia + 127u) / 255u;
+        const uint32_t or_ = (fr * a + ((d >> 16) & 0xffu) * ia + 127u) / 255u;
+        d32[x] = ob | (og << 8) | (or_ << 16);
+      }
+    }
+  }
+  else if (req.variant == 26u && req.num_rects == 1u) {
+    /* Exact ClearType LCD subpixel glyph blend (matching text_lcd_subpixel_32_bsc / op 35):
+     *   dst={w,h,d_stride}, src={w,h,m_stride}, dst.red_mask=fg_color, sca=mask_bpp (3|4).
+     *   Preserves full dst pixel (incl. byte 3) iff mask_px==0; zeroes byte 3 otherwise. */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t fg = req.dst.red_mask;
+    const uint32_t mbpp = (uint32_t)req.source_constant_alpha;
+    const uint32_t fb = fg & 0xffu, fgr = (fg >> 8) & 0xffu, fr = (fg >> 16) & 0xffu;
+    if (mbpp != 3u && mbpp != 4u) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint8_t *mr = src_buf + src_row0 + (ptrdiff_t)y * req.src.stride;
+        for (int x = 0; x < w; ++x) {
+          const uint8_t *mp = mr + (size_t)x * mbpp;
+          const uint32_t mb = mp[0], mg = mp[1], mr_ = mp[2];
+          const uint32_t ma = (mbpp == 4u) ? mp[3] : 0u;
+          if ((mb | mg | mr_ | ma) == 0u) continue;
+          const uint32_t d = d32[x];
+          const uint32_t ob = (fb * mb + (d & 0xffu) * (255u - mb) + 127u) / 255u;
+          const uint32_t og = (fgr * mg + ((d >> 8) & 0xffu) * (255u - mg) + 127u) / 255u;
+          const uint32_t or_ = (fr * mr_ + ((d >> 16) & 0xffu) * (255u - mr_) + 127u) / 255u;
+          d32[x] = ob | (og << 8) | (or_ << 16);
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

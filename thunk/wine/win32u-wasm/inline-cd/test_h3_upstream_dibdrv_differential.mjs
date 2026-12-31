@@ -1215,6 +1215,99 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     }
   }
 
+  /* 1r. AA Gray8 glyph mask blend (batch op 34) & ClearType LCD subpixel (batch op 35, bpp=3 & 4) */
+  const encAaGlyph = (dVa, ds, mVa, ms, bw, bh, fg) => {
+    const b = new Uint8Array(128), dv = new DataView(b.buffer);
+    dv.setUint32(0x00, 0x4b443332, true); dv.setUint32(0x04, 2, true); dv.setUint32(0x08, 34, true);
+    dv.setBigUint64(0x10, dVa, true); dv.setBigUint64(0x18, mVa, true);
+    dv.setInt32(0x30, ds, true); dv.setInt32(0x34, ms, true);
+    dv.setInt32(0x3c, bw, true); dv.setInt32(0x40, bh, true);
+    dv.setUint32(0x50, fg >>> 0, true);
+    return b;
+  };
+  const encClearType = (dVa, ds, mVa, ms, bw, bh, fg, mbpp) => {
+    const b = new Uint8Array(128), dv = new DataView(b.buffer);
+    dv.setUint32(0x00, 0x4b443332, true); dv.setUint32(0x04, 2, true); dv.setUint32(0x08, 35, true);
+    dv.setBigUint64(0x10, dVa, true); dv.setBigUint64(0x18, mVa, true);
+    dv.setInt32(0x30, ds, true); dv.setInt32(0x34, ms, true);
+    dv.setInt32(0x3c, bw, true); dv.setInt32(0x40, bh, true);
+    dv.setUint32(0x50, fg >>> 0, true); dv.setInt32(0x58, mbpp, true);
+    return b;
+  };
+  {
+    const callOracleGlyph = (variant, bw, bh, dSt, mSt, dstBuf, mBuf, fg, mbpp, neg) => {
+      const hdr = Buffer.alloc(136), dv = new DataView(hdr.buffer);
+      dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, variant, true); dv.setUint32(12, 1, true);
+      dv.setUint8(34, mbpp & 0xff);
+      dv.setInt32(48, bw, true); dv.setInt32(52, bh, true); dv.setInt32(56, neg ? -dSt : dSt, true); dv.setUint32(60, 32, true);
+      dv.setUint32(68, fg >>> 0, true);
+      dv.setInt32(96, bw, true); dv.setInt32(100, bh, true); dv.setInt32(104, neg ? -mSt : mSt, true);
+      const meta = Buffer.alloc(16);
+      meta.writeUInt32LE(mBuf.length, 0); meta.writeUInt32LE(dstBuf.length, 4);
+      meta.writeUInt32LE(neg ? (bh - 1) * mSt : 0, 8); meta.writeUInt32LE(neg ? (bh - 1) * dSt : 0, 12);
+      const rbuf = Buffer.alloc(16);
+      const res = spawnSync(oracleBin, [], { input: Buffer.concat([hdr, meta, rbuf, mBuf, dstBuf]), maxBuffer: 16 * 1024 * 1024 });
+      assert.equal(res.status, 0, `oracle glyph variant=${variant} mbpp=${mbpp} w=${bw}`);
+      return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
+    };
+    const TEXT_FG = 0x00f8c040;
+    for (const w of [1, 3, 7, 8, 13, 25, 63]) {
+      const hh = 15, dSt = w * 4, dB = dSt * hh;
+      const dst = new Uint8Array(dB); fillPattern(dst, 0xaa334455 ^ w);
+      const m1 = new Uint8Array(w * hh); fillPattern(m1, 0x11223344 ^ w);
+      for (let i = 0; i < m1.length; i += 5) m1[i] = 0;
+      const m3 = new Uint8Array(w * 3 * hh); fillPattern(m3, 0x55667788 ^ w);
+      for (let i = 0; i + 2 < m3.length; i += 15) { m3[i] = 0; m3[i + 1] = 0; m3[i + 2] = 0; }
+      const m4 = new Uint8Array(w * 4 * hh); fillPattern(m4, 0x99aabbcc ^ w);
+      for (let i = 0; i + 3 < m4.length; i += 16) { m4[i] = 0; m4[i + 1] = 0; m4[i + 2] = 0; m4[i + 3] = 0; }
+      for (const neg of [false, true]) {
+        const ds = neg ? -dSt : dSt;
+        const dVa = neg ? (DST_VA + BigInt((hh - 1) * dSt)) : DST_VA;
+        const ms1 = neg ? -w : w, mVa1 = neg ? (AUX_VA + BigInt((hh - 1) * w)) : AUX_VA;
+        h.writeBytes(DST_VA, dst); h.writeBytes(AUX_VA, m1);
+        h.writeBytes(RECT_VA, encAaGlyph(dVa, ds, mVa1, ms1, w, hh, TEXT_FG));
+        assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 1, 0n), 0);
+        const expG = callOracleGlyph(25, w, hh, dSt, w, dst, m1, TEXT_FG, 0, neg);
+        assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(expG), `${profile} op34 aa_gray8 w=${w} neg=${neg}`);
+        diffChecks++;
+
+        const ms3 = neg ? -(w * 3) : (w * 3), mVa3 = neg ? (SRC_VA + BigInt((hh - 1) * w * 3)) : SRC_VA;
+        h.writeBytes(DST_VA, dst); h.writeBytes(SRC_VA, m3);
+        h.writeBytes(RECT_VA, encClearType(dVa, ds, mVa3, ms3, w, hh, TEXT_FG, 3));
+        assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 1, 0n), 0);
+        const expC3 = callOracleGlyph(26, w, hh, dSt, w * 3, dst, m3, TEXT_FG, 3, neg);
+        assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(expC3), `${profile} op35 lcd3 w=${w} neg=${neg}`);
+        diffChecks++;
+
+        const ms4 = neg ? -(w * 4) : (w * 4), mVa4 = neg ? (OV_VA + BigInt((hh - 1) * w * 4)) : OV_VA;
+        h.writeBytes(DST_VA, dst); h.writeBytes(OV_VA, m4);
+        h.writeBytes(RECT_VA, encClearType(dVa, ds, mVa4, ms4, w, hh, TEXT_FG, 4));
+        assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 1, 0n), 0);
+        const expC4 = callOracleGlyph(26, w, hh, dSt, w * 4, dst, m4, TEXT_FG, 4, neg);
+        assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(expC4), `${profile} op35 lcd4 w=${w} neg=${neg}`);
+        diffChecks++;
+      }
+    }
+    /* Multi-glyph text-run batch mixing op 34 + op 35 (bpp=3 & bpp=4) in ONE dispatch_batch_v2 call */
+    const gw = 19, gh = 15, fSt = 320 * 4, fB = fSt * 32;
+    const fDst = new Uint8Array(fB); fillPattern(fDst, 0x20304050);
+    const gm1 = new Uint8Array(gw * gh); fillPattern(gm1, 0x13572468);
+    const gm3 = new Uint8Array(gw * 3 * gh); fillPattern(gm3, 0x24681357);
+    const gm4 = new Uint8Array(gw * 4 * gh); fillPattern(gm4, 0x77553311);
+    h.writeBytes(DST_VA, fDst); h.writeBytes(AUX_VA, gm1); h.writeBytes(SRC_VA, gm3); h.writeBytes(OV_VA, gm4);
+    const runB = new Uint8Array(6 * 128);
+    for (let i = 0; i < 6; i++) {
+      const dVa = DST_VA + BigInt((4 * fSt) + i * 24 * 4);
+      const desc = (i % 3 === 0) ? encAaGlyph(dVa, fSt, AUX_VA, gw, gw, gh, TEXT_FG)
+                 : (i % 3 === 1) ? encClearType(dVa, fSt, SRC_VA, gw * 3, gw, gh, TEXT_FG, 3)
+                 : encClearType(dVa, fSt, OV_VA, gw * 4, gw, gh, TEXT_FG, 4);
+      runB.set(desc, i * 128);
+    }
+    h.writeBytes(RECT_VA, runB);
+    assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 6, 0n), 0);
+    diffChecks++;
+  }
+
   /* 2. Multi-clip-rect list (7 disjoint & adjacent rects on 320x240) vs upstream Wine 11.0 GCC oracle */
   {
     const CW = 320, CH = 240, CS = CW * 4, CB = CS * CH;
@@ -1462,6 +1555,28 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
     assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil(FPAGES * 1.5), `${profile} frag polybezier hits`);
     diffChecks++;
+    /* Fragmented-PFN op 34 (AA Gray8) & op 35 (ClearType bpp=3 & bpp=4) */
+    fh.writeBytes(FRAG_D, fsrc);
+    fh.writeBytes(FRAG_DESC, encAaGlyph(FRAG_D, FSTR, FRAG_S, FW, FW, FH, 0x00f8c040));
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
+    assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil(FPAGES * 2 * 1.5), `${profile} frag op34 hits`);
+    diffChecks++;
+    fh.writeBytes(FRAG_D, fsrc);
+    fh.writeBytes(FRAG_DESC, encClearType(FRAG_D, FSTR, FRAG_S, FW * 3, FW, FH, 0x00f8c040, 3));
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
+    assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil(FPAGES * 2 * 1.5), `${profile} frag op35 bpp=3 hits`);
+    diffChecks++;
+    fh.writeBytes(FRAG_D, fsrc);
+    fh.writeBytes(FRAG_DESC, encClearType(FRAG_D, FSTR, FRAG_S, FSTR, FW, FH, 0x00f8c040, 4));
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
+    assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil(FPAGES * 2 * 1.5), `${profile} frag op35 bpp=4 hits`);
+    diffChecks++;
     fx.kwfex_inline_unbind_tlb();
   }
 
@@ -1567,11 +1682,28 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
     assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op33 ${fname}`);
     assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op33 ${fname} out_done===1`);
+    /* Mid-batch op 34 (AA Gray8) & op 35 (ClearType bpp=3 & bpp=4) full-bbox fault isolation */
+    const g34FaultB = new Uint8Array(2 * 128);
+    g34FaultB.set(encAaGlyph(AUX_VA, 128, OV_VA, 32, 32, 16, 0x00f8c040), 0);
+    g34FaultB.set(encAaGlyph(DST_VA, DSTR, OV_VA, DW, DW, DH, 0x00f8c040), 128);
+    fh.writeBytes(RECT_VA, g34FaultB);
+    fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
+    assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op34 ${fname}`);
+    assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op34 ${fname} out_done===1`);
+    for (const mbpp of [3, 4]) {
+      const g35FaultB = new Uint8Array(2 * 128);
+      g35FaultB.set(encClearType(AUX_VA, 128, OV_VA, 32 * mbpp, 32, 16, 0x00f8c040, mbpp), 0);
+      g35FaultB.set(encClearType(DST_VA, DSTR, OV_VA, DW * mbpp, DW, DH, 0x00f8c040, mbpp), 128);
+      fh.writeBytes(RECT_VA, g35FaultB);
+      fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
+      assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op35 bpp=${mbpp} ${fname}`);
+      assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op35 bpp=${mbpp} ${fname} out_done===1`);
+    }
     assert.equal(sha256(fh.readBytes(DST_VA, DBYTES)), preHash, `${profile} 640x480 ${fname} bytes_mutated=0`);
     assert.equal(fh.storeCalls, 0, `${profile} 640x480 ${fname} dummy_writes=0`);
   }
 
-  assert.ok(diffChecks >= 660, `${profile} expected >=660 diffChecks, got ${diffChecks}`);
+  assert.ok(diffChecks >= 700, `${profile} expected >=700 diffChecks, got ${diffChecks}`);
   results[profile] = {
     diffChecks,
     exportCount: z3eExports.length,

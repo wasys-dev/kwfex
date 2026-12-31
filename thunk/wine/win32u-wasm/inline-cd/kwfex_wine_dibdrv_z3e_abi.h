@@ -75,7 +75,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_PLG_BLT_32       = 30, /* PlgBlt 3-point affine blit: aux[0..5]=x0,y0,x1,y1,x2,y2, aux[6]=oob_mode */
   KWFEX_DIBDRV_OP_EXT_BLEND_24         = 31, /* blend_rects_24: color_or_alpha=const_alpha, aux[0]=alpha_fmt */
   KWFEX_DIBDRV_OP_EXT_POLYGON_32       = 32, /* Polygon scanline fill: src_va=pts_va, rect_count=n_pts, color_or_alpha=color, aux[0]=mode(0=ALT,1=WIND) */
-  KWFEX_DIBDRV_OP_EXT_POLYBEZIER_32    = 33  /* PolyBezier cubic stroke: color_or_alpha=color, aux[0..7]=x0,y0,x1,y1,x2,y2,x3,y3 */
+  KWFEX_DIBDRV_OP_EXT_POLYBEZIER_32    = 33, /* PolyBezier cubic stroke: color_or_alpha=color, aux[0..7]=x0,y0,x1,y1,x2,y2,x3,y3 */
+  KWFEX_DIBDRV_OP_EXT_AA_GLYPH_GRAY8   = 34, /* aa_glyph_gray8_32_bsc: 8-bit AA glyph mask blend, color_or_alpha=fg_color */
+  KWFEX_DIBDRV_OP_EXT_CLEARTYPE_RGB    = 35  /* cleartype_rgb_glyph_32_bsc: RGB/BGRX subpixel glyph blend, aux[0]=mask_bpp(3|4) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

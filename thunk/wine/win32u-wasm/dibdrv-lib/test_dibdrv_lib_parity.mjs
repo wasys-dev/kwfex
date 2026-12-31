@@ -150,6 +150,11 @@ const blendCases = [
   { name: "555_td_const_odd", variant: 4, w: 21, h: 13, dstStride: 21 * 2 + 2, srcW: 25, srcH: 17, srcStride: 25 * 4 + 4, dstFmt: RGB555_16, srcFmt: BGRA8, sca: 209, af: 0, ox: 2, oy: 1, rects: [{ l: 1, t: 1, r: 20, b: 12 }] },
   { name: "565_bu_const_odd", variant: 5, w: 23, h: 13, dstStride: -(23 * 2 + 4), srcW: 27, srcH: 17, srcStride: -(27 * 4 + 8), dstFmt: RGB565_16, srcFmt: BGRA8, sca: 183, af: 0, ox: 1, oy: 1, rects: [{ l: 1, t: 1, r: 22, b: 12 }] },
   { name: "24_td_src_alpha_odd", variant: 3, w: 27, h: 13, dstStride: 27 * 3 + 3, srcW: 31, srcH: 17, srcStride: 31 * 4 + 8, dstFmt: BGR24, srcFmt: BGRA8, sca: 193, af: 1, ox: 1, oy: 2, rects: [{ l: 1, t: 1, r: 25, b: 12 }] },
+  { name: "8888_bu_const_odd", variant: 1, w: 29, h: 15, dstStride: -(29 * 4 + 4), srcW: 33, srcH: 19, srcStride: -(33 * 4 + 8), dstFmt: BGRA8, srcFmt: BGRA8, sca: 157, af: 0, ox: 2, oy: 1, rects: [{ l: 1, t: 1, r: 27, b: 14 }] },
+  { name: "32_td_src_alpha_multi", variant: 2, w: 27, h: 15, dstStride: 27 * 4 + 12, srcW: 31, srcH: 19, srcStride: 31 * 4 + 4, dstFmt: RGBA8, srcFmt: BGRA8, sca: 189, af: 1, ox: 1, oy: 1, rects: [{ l: 1, t: 1, r: 12, b: 8 }, { l: 14, t: 6, r: 26, b: 14 }] },
+  { name: "555_bu_const_odd", variant: 4, w: 25, h: 13, dstStride: -(25 * 2 + 6), srcW: 29, srcH: 17, srcStride: -(29 * 4 + 4), dstFmt: RGB555_16, srcFmt: BGRA8, sca: 131, af: 0, ox: 1, oy: 2, rects: [{ l: 1, t: 1, r: 24, b: 12 }] },
+  { name: "565_td_alpha_multi", variant: 5, w: 27, h: 15, dstStride: 27 * 2 + 4, srcW: 31, srcH: 19, srcStride: 31 * 4 + 8, dstFmt: RGB565_16, srcFmt: BGRA8, sca: 217, af: 1, ox: 2, oy: 1, rects: [{ l: 0, t: 0, r: 13, b: 8 }, { l: 14, t: 7, r: 27, b: 15 }] },
+  { name: "24_bu_multi_clip_odd", variant: 3, w: 25, h: 15, dstStride: -(25 * 3 + 5), srcW: 29, srcH: 19, srcStride: -(29 * 4 + 4), dstFmt: BGR24, srcFmt: BGRA8, sca: 109, af: 1, ox: 1, oy: 1, rects: [{ l: 1, t: 1, r: 11, b: 7 }, { l: 13, t: 8, r: 24, b: 14 }] },
 ];
 
 for (let idx = 0; idx < blendCases.length; idx++) {
@@ -359,4 +364,4 @@ const report = {
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2));
 console.log(`PASS [H3_WINE_DIBDRV_LIB_PARITY] checks=${checks} blend=${blendCases.length} solid=${solidCases.length + solidBppCases.length} copy=${copyCases.length + copyBppCases.length} rops=${rops.length} pals=${palResults.length} imports=${importsList.length} invoked_imports=0 instances=1 wasm_bytes=${wasmBytes.length}`);
-console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=5 blend_32=5 blend_24=6 blend_555=4 blend_565=5 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} solid_555=3 copy_rect_555=4 solid_16=3 copy_rect_16=4 solid_24=4 copy_rect_24=3 rops=${rops.length} pals=${palResults.length} imports=0`);
+console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=6 blend_32=6 blend_24=7 blend_555=5 blend_565=6 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} solid_555=3 copy_rect_555=4 solid_16=3 copy_rect_16=4 solid_24=4 copy_rect_24=3 rops=${rops.length} pals=${palResults.length} imports=0`);

@@ -1211,15 +1211,16 @@ int32_t kwfex_z3e_rop_not_32_v128(uint64_t dst_va_row0, int32_t w, int32_t h, in
 
 /* 4 px/iter -msimd128 verbatim Wine 11.0 draw_subpixel_glyph_8888 (gamma_ramp == NULL):
  * Preserves full dst pixel (incl. byte 3) when glyph == 0, zeroes byte 3 when glyph != 0! */
-__attribute__((visibility("default")))
-int32_t kwfex_z3e_draw_subpixel_glyph_8888_v128(
+__attribute__((noinline))
+static int32_t draw_subpixel_glyph_8888_v128_bsc(
     uint64_t dst_va_row0, uint64_t glyph_va_row0,
-    int32_t w, int32_t h, int32_t d_stride, int32_t g_stride, uint32_t text_pixel) {
+    int32_t w, int32_t h, int32_t d_stride, int32_t g_stride, uint32_t text_pixel,
+    gva_batch_span_cache_t *bsc) {
   if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (g_stride & 3) != 0) return 2;
   const int32_t row_bytes = w * 4;
-  int32_t prc = simd_preflight_w(dst_va_row0, row_bytes, h, d_stride);
+  int32_t prc = batch_preflight_w(bsc, dst_va_row0, row_bytes, h, d_stride);
   if (prc < 0) return prc;
-  prc = simd_preflight_r(glyph_va_row0, row_bytes, h, g_stride);
+  prc = batch_preflight_r(bsc, glyph_va_row0, row_bytes, h, g_stride);
   if (prc < 0) return prc;
   const v128_t v255 = wasm_i16x8_splat(255);
   const v128_t tv8 = wasm_i32x4_splat((int32_t)(text_pixel & 0x00ffffffu));
@@ -1230,8 +1231,8 @@ int32_t kwfex_z3e_draw_subpixel_glyph_8888_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
   gva_span_cache_t d_sc, g_sc;
-  gva_sc_init(&d_sc, dst_va_row0, row_bytes, h, d_stride);
-  gva_sc_init(&g_sc, glyph_va_row0, row_bytes, h, g_stride);
+  gva_sc_init_bsc(&d_sc, dst_va_row0, row_bytes, h, d_stride, bsc);
+  gva_sc_init_bsc(&g_sc, glyph_va_row0, row_bytes, h, g_stride, bsc);
   for (int32_t y = 0; y < rows; ++y) {
     uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
     uint64_t g_va = glyph_va_row0 + (uint64_t)((int64_t)y * (int64_t)g_stride);
@@ -1290,6 +1291,14 @@ int32_t kwfex_z3e_draw_subpixel_glyph_8888_v128(
     }
   }
   return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_draw_subpixel_glyph_8888_v128(
+    uint64_t dst_va_row0, uint64_t glyph_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t g_stride, uint32_t text_pixel) {
+  return draw_subpixel_glyph_8888_v128_bsc(
+      dst_va_row0, glyph_va_row0, w, h, d_stride, g_stride, text_pixel, NULL);
 }
 
 /* 4 px/iter -msimd128 verbatim Wine 11.0 8-bit grayscale glyph mask compositing
@@ -6463,8 +6472,8 @@ static int32_t text_lcd_subpixel_32_bsc(
     uint32_t fg_color, int32_t mask_bpp,
     gva_batch_span_cache_t *bsc) {
   if (mask_bpp == 4) {
-    return kwfex_z3e_draw_subpixel_glyph_8888_v128(
-        dst_va, src_mask_va, w, h, d_stride, m_stride, fg_color);
+    return draw_subpixel_glyph_8888_v128_bsc(
+        dst_va, src_mask_va, w, h, d_stride, m_stride, fg_color, bsc);
   }
   if (mask_bpp != 3) return 2;
   if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) || (d_stride & 3) != 0) return 2;
@@ -10440,6 +10449,10 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return polygon_fill_32_bsc(dst, d_str, w, h, src, (int32_t)rcnt, ca, a0, bsc);
     case KWFEX_DIBDRV_OP_EXT_POLYBEZIER_32:
       return poly_bezier_stroke_32_bsc(dst, d_str, w, h, ca, buf, bsc);
+    case KWFEX_DIBDRV_OP_EXT_AA_GLYPH_GRAY8:
+      return draw_gray_glyph_8888_v128_bsc(dst, src, w, h, d_str, s_str, ca, bsc);
+    case KWFEX_DIBDRV_OP_EXT_CLEARTYPE_RGB:
+      return text_lcd_subpixel_32_bsc(dst, d_str, src, s_str, w, h, ca, a0, bsc);
     default:
       return KWFEX_Z3E_RC_REJECT_FALLBK;
   }
