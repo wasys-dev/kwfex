@@ -34,7 +34,15 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Verify V1 wire contract layout & build PE, providers, and GVA fault probe
+      - name: Download pinned H3 #111 @ e75803f3 Wine 11.0 inline C/D/Z3E Wasm artifact (18305983613)
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52908545686'
+          name: wine-win32u-inline-cd-0873fffb2d2b41fe474bd59f3b3106aef41aa976
+          path: inputs/h3-inline-cd
+
+      - name: Verify V1 wire contract layout, C2 #118 inline D/Z3E bridge contract & build PE, providers, and GVA fault probe
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
@@ -45,6 +53,10 @@ jobs:
           node --check test/wine-win32u-live/run_abi10_up64.mjs
           node --check test/wine-win32u-live/ge_proton_wasm_host.mjs
           node --check test/wine-win32u-live/run_proton_ge11_20.mjs
+          node --check test/wine-win32u-live/abi10_inline_d_bridge.mjs
+          node --check test/wine-win32u-live/run_abi10_matrix_9arm.mjs
+          node --check test/wine-win32u-live/test_inline_d_bridge_contract.mjs
+          node test/wine-win32u-live/test_inline_d_bridge_contract.mjs inputs/h3-inline-cd
           bash -n thunk/wine/win32u-thunk/wasm-ld-wine-export-wrapper.sh
           python3 -m py_compile thunk/wine/win32u-thunk/abi10_overlay.py
           gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -I thunk/wine/win32u-thunk \
