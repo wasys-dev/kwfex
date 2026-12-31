@@ -341,12 +341,22 @@ int main(void)
 	uint8_t *read_only = mmap(NULL, (size_t)PAGE_BYTES,
 				  PROT_READ | PROT_WRITE,
 				  MAP_PRIVATE | MAP_ANONYMOUS | low_flags, -1, 0);
+	if (read_only == MAP_FAILED)
+		return 45;
+	memset(read_only, 0x6d, (size_t)PAGE_BYTES);
+	if (mprotect(read_only, (size_t)PAGE_BYTES, PROT_READ) != 0)
+		return 46;
+	uint32_t ro_status = 0;
+	const int ro_trapped = faultable_transport(source, read_only + 8u,
+						  32u, KERNEL_U8, 3u, &ro_status);
+	/* A Linux protection fault may flush the current CPU's TLB. Create and
+	 * execute the RWX page only after that probe so its code marker is freshly
+	 * installed in the live write-TLB immediately before the next CPUID call. */
 	uint8_t *code = mmap(NULL, (size_t)PAGE_BYTES,
 			     PROT_READ | PROT_WRITE,
 			     MAP_PRIVATE | MAP_ANONYMOUS | low_flags, -1, 0);
-	if (read_only == MAP_FAILED || code == MAP_FAILED)
+	if (code == MAP_FAILED)
 		return 45;
-	memset(read_only, 0x6d, (size_t)PAGE_BYTES);
 	memset(code, 0x5a, (size_t)PAGE_BYTES);
 	code[0] = 0xc3;
 	if (mprotect(code, (size_t)PAGE_BYTES,
@@ -355,11 +365,8 @@ int main(void)
 	__builtin___clear_cache((char *)(void *)code,
 				(char *)(void *)(code + 1u));
 	((void (*)(void))(uintptr_t)code)();
-	if (mprotect(read_only, (size_t)PAGE_BYTES, PROT_READ) != 0)
-		return 46;
-	uint32_t ro_status = 0;
-	const int ro_trapped = faultable_transport(source, read_only + 8u,
-						  32u, KERNEL_U8, 3u, &ro_status);
+	const volatile uint8_t code_page_touch = code[8];
+	(void)code_page_touch;
 	uint32_t code_status = 0;
 	const int code_trapped = faultable_transport(source, code + 8u,
 						    32u, KERNEL_U8,
@@ -374,6 +381,9 @@ int main(void)
 	    (!code_trapped && code_status == KWFEX_FT_OK) ||
 	    ro_mutated != 0u || code_flag_mutated != 0u)
 		return 47;
+	if (munmap(code, (size_t)PAGE_BYTES) != 0 ||
+	    munmap(read_only, (size_t)PAGE_BYTES) != 0)
+		return 52;
 	printf("KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_PASS arm=c1_auto_simd_inline profile=%s bytes_per_kernel=65536 rounds=64 output_sha256_u8=%s output_sha256_f32=%s output_sha256_u16=%s elapsed_ns=%llu ro_mutated=%u code_flag_mutated=%u ro_rejected=1 code_flag_rejected=1 liveLinuxIntegration=true\n",
 	       KWFEX_GENERIC_MIT_PROFILE, sha_u8, sha_f32, sha_u16,
 	       (unsigned long long)elapsed_ns, ro_mutated, code_flag_mutated);

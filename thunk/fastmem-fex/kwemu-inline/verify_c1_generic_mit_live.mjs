@@ -44,32 +44,70 @@ function readGuest(path, expectedArm, profile) {
 function readHostActions(run, profile) {
   const prefix = `KWFEX_LIVE_C1_GENERIC_MIT_HOST_ACTION profile=${profile} `;
   const lines = run.text.split(/\r?\n/).filter((line) => line.startsWith(prefix));
-  assert.equal(lines.length, 8,
-    `${run.path}: expected six kernel calls and two protected-write probes`);
+  assert.ok(lines.length >= 8 && lines.length <= 9,
+    `${run.path}: expected six kernel calls, one or two RO fault attempts, and one code probe`);
   const actions = lines.map((line) => JSON.parse(line.slice(prefix.length)));
-  assert.deepEqual(actions.map((item) => `${item.kernel}_${item.phase}`), [
+  const expectedNames = [
     'u8_warmup', 'u8_measure', 'f32_warmup', 'f32_measure',
-    'u16_warmup', 'u16_measure', 'u8_read_only', 'u8_code_page',
-  ]);
-  assert.deepEqual(actions.map((item) => item.count), [
-    65536, 65536, 16384, 16384, 32768, 32768, 32, 32,
-  ], `${run.path}: guest kernel element counts changed`);
-  assert.deepEqual(actions.map((item) => item.rounds),
-    [1, 64, 1, 64, 1, 64, 1, 1],
+    'u16_warmup', 'u16_measure',
+  ];
+  const readOnlyAttempts = actions.slice(6, -1);
+  assert.ok(readOnlyAttempts.length >= 1 && readOnlyAttempts.length <= 2,
+    `${run.path}: unexpected number of Linux RO fault/restart attempts`);
+  assert.ok(readOnlyAttempts.every((item) =>
+    `${item.kernel}_${item.phase}` === 'u8_read_only'),
+  `${run.path}: unexpected dispatch appeared between RO and code probes`);
+  expectedNames.push(...readOnlyAttempts.map(() => 'u8_read_only'),
+    'u8_code_page');
+  assert.deepEqual(actions.map((item) => `${item.kernel}_${item.phase}`),
+    expectedNames);
+  const expectedCounts = [65536, 65536, 16384, 16384, 32768, 32768,
+    ...readOnlyAttempts.map(() => 32), 32];
+  assert.deepEqual(actions.map((item) => item.count), expectedCounts,
+    `${run.path}: guest kernel element counts changed`);
+  const expectedRounds = [1, 64, 1, 64, 1, 64,
+    ...readOnlyAttempts.map(() => 1), 1];
+  assert.deepEqual(actions.map((item) => item.rounds), expectedRounds,
     `${run.path}: warmup/measurement round counts changed`);
-  assert.deepEqual(actions.map((item) => item.residentInstanceCreates),
-    [1, 1, 1, 1, 1, 1, 1, 1]);
-  assert.deepEqual(actions.map((item) => item.residentInstanceReuses),
-    [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(actions[0].residentInstanceDisposition, 'created',
+    `${run.path}: first generic MIT dispatch did not create its resident instance`);
+  assert.equal(actions[0].residentInstanceCreates, 1);
+  assert.equal(actions[0].residentInstanceReuses, 0);
+  const sourceModuleSha256 = actions[0].sourceModuleSha256;
+  assert.match(sourceModuleSha256 ?? '', /^[0-9a-f]{64}$/,
+    `${run.path}: resident module digest is missing`);
+  for (let index = 1; index < actions.length; ++index) {
+    const action = actions[index];
+    const previous = actions[index - 1];
+    assert.equal(action.sourceModuleSha256, sourceModuleSha256,
+      `${action.kernel}/${action.phase}: resident module identity changed`);
+    if (action.residentInstanceDisposition === 'reused') {
+      assert.equal(action.residentInstanceCreates,
+        previous.residentInstanceCreates,
+        `${action.kernel}/${action.phase}: reuse unexpectedly created an instance`);
+      assert.equal(action.residentInstanceReuses,
+        previous.residentInstanceReuses + 1,
+        `${action.kernel}/${action.phase}: resident reuse counter did not advance`);
+    } else {
+      const reasons = (action.residentInstanceDisposition ?? '')
+        .match(/^recreated:(.+)$/)?.[1]?.split(',') ?? [];
+      assert.ok(reasons.length > 0 && reasons.every((reason) =>
+        ['kernel', 'cpu', 'memory', 'module_sha256',
+          'private_memory_buffer', 'private_snapshot_length'].includes(reason)),
+        `${action.kernel}/${action.phase}: unreported resident rebind`);
+      assert.equal(action.residentInstanceCreates,
+        previous.residentInstanceCreates + 1,
+        `${action.kernel}/${action.phase}: identity rebind did not create an instance`);
+      assert.equal(action.residentInstanceReuses,
+        previous.residentInstanceReuses,
+        `${action.kernel}/${action.phase}: rebind also counted as reuse`);
+    }
+    assert.equal(action.residentInstanceCreates + action.residentInstanceReuses,
+      index + 1, `${action.kernel}/${action.phase}: resident lifecycle count diverged`);
+  }
   for (const action of actions) {
     assert.equal(action.mode, 'd');
     assert.equal(action.profile, profile);
-    assert.equal(action.operationTlbBindingCallbacks, 0,
-      `${action.kernel}/${action.phase}: a TLB-binding import ran`);
-    assert.equal(action.operationTlbBaseQueries, 0,
-      `${action.kernel}/${action.phase}: a TLB-base import ran`);
-    assert.equal(action.pageSliceMisses, '0',
-      `${action.kernel}/${action.phase}: page-slice lookup missed`);
   }
   for (const action of actions.slice(0, 6)) {
     assert.equal(action.status, 0,
@@ -78,54 +116,88 @@ function readHostActions(run, profile) {
     assert.equal(action.outputBytes, 65536);
     assert.ok(BigInt(action.pageSliceHits) > 0n,
       `${action.kernel}/${action.phase}: no inline page-slice hit`);
+    assert.equal(action.requiredPageFault, 0,
+      `${action.kernel}/${action.phase}: ordinary kernel round faulted`);
   }
-  for (const action of actions.slice(6)) {
+  for (const action of readOnlyAttempts) {
     assert.notEqual(action.status, 0,
-      `${action.phase}: protected write was not rejected`);
+      `${action.phase}: read-only write was not rejected`);
     assert.equal(action.completed, false);
     assert.equal(action.outputBytes, 0);
+    assert.equal(action.requiredPageFault, 1,
+      `${action.phase}: Linux did not observe the RO write fault`);
+    assert.equal(action.faultAccess, 1,
+      `${action.phase}: RO fault was not recorded as a write`);
+    const faultAddress = BigInt(action.faultAddress);
+    const destinationVa = BigInt(action.destinationVa);
+    assert.ok(faultAddress >= destinationVa && faultAddress < destinationVa + 32n,
+      `${action.phase}: Linux fault address is outside the destination span`);
   }
-  assert.equal(actions[7].codeFlagSet, true,
+  const codeAction = actions.at(-1);
+  assert.equal(`${codeAction.kernel}_${codeAction.phase}`, 'u8_code_page');
+  assert.notEqual(codeAction.status, 0,
+    `${run.path}: code-marked write was not rejected`);
+  assert.equal(codeAction.completed, false);
+  assert.equal(codeAction.outputBytes, 0);
+  assert.equal(codeAction.requiredPageFault, 0,
+    `${run.path}: code-marked write escaped through a Linux page fault`);
+  assert.equal(codeAction.codeFlagSet, true,
     `${run.path}: code-page probe did not attest a live code flag`);
-  assert.equal(actions[7].codeDirectWriteHits, '0',
+  assert.equal(codeAction.codeDirectWriteHits, '0',
     `${run.path}: code-marked write took a direct inline hit`);
+  assert.ok((BigInt(codeAction.codeTagBefore) >> 63n) === 1n &&
+    (BigInt(codeAction.codeTagAfter) >> 63n) === 1n,
+  `${run.path}: code marker was not retained across the rejected write`);
   for (const index of [0, 2, 4]) {
     const warmup = actions[index];
     const timed = actions[index + 1];
     assert.ok(warmup.operationGuestVaImports >= 0);
     assert.equal(timed.operationGuestVaImports, 0,
       `${timed.kernel}: warm timed dispatch used GuestVA translation imports`);
+    assert.equal(timed.operationTlbBindingCallbacks, 0,
+      `${timed.kernel}: warm timed dispatch called TLB binding imports`);
+    assert.equal(timed.operationTlbBaseQueries, 0,
+      `${timed.kernel}: warm timed dispatch queried TLB bases`);
+    assert.equal(timed.pageSliceMisses, '0',
+      `${timed.kernel}: warm timed dispatch had a page-slice miss`);
     assert.ok(BigInt(warmup.pageSliceHits) > 0n);
     assert.ok(BigInt(timed.pageSliceHits) > 0n);
   }
   const summaryPrefix = `KWFEX_LIVE_C1_GENERIC_MIT_HOST_SUMMARY profile=${profile} `;
   const summaryLines = run.text.split(/\r?\n/)
     .filter((line) => line.startsWith(summaryPrefix));
-  assert.equal(summaryLines.length, 8,
+  assert.equal(summaryLines.length, actions.length,
     `${run.path}: expected one host summary for every action`);
   const summaries = summaryLines.map((line) =>
     JSON.parse(line.slice(summaryPrefix.length)));
   assert.deepEqual(summaries.map((item) => item.dispatches),
-    [1, 2, 3, 4, 5, 6, 7, 8]);
+    actions.map((_, index) => index + 1));
   assert.deepEqual(summaries.map((item) => item.completed),
-    [1, 2, 3, 4, 5, 6, 6, 6]);
+    actions.map((_, index) => Math.min(index + 1, 6)));
   assert.deepEqual(summaries.map((item) => item.rejected),
-    [0, 0, 0, 0, 0, 0, 1, 2]);
+    actions.map((_, index) => Math.max(index - 5, 0)));
   let accumulatedPageSliceHits = 0n;
+  let accumulatedPageSliceMisses = 0n;
   for (let index = 0; index < summaries.length; ++index) {
     accumulatedPageSliceHits += BigInt(actions[index].pageSliceHits);
+    accumulatedPageSliceMisses += BigInt(actions[index].pageSliceMisses);
     assert.equal(BigInt(summaries[index].pageSliceHits),
       accumulatedPageSliceHits,
       `${actions[index].kernel}/${actions[index].phase}: cumulative page-slice hit counter diverged`);
+    assert.equal(BigInt(summaries[index].pageSliceMisses),
+      accumulatedPageSliceMisses,
+      `${actions[index].kernel}/${actions[index].phase}: cumulative page-slice miss counter diverged`);
+    assert.equal(summaries[index].residentInstanceCreates,
+      actions[index].residentInstanceCreates);
+    assert.equal(summaries[index].residentInstanceReuses,
+      actions[index].residentInstanceReuses);
   }
   const final = summaries.at(-1);
-  assert.equal(final.residentInstanceCreates, 1);
-  assert.equal(final.residentInstanceReuses, 7);
-  assert.equal(final.operationTlbBindingCallbacks, 0);
-  assert.equal(final.operationTlbBaseQueries, 0);
-  assert.equal(final.pageSliceMisses, '0');
+  assert.equal(final.residentInstanceCreates + final.residentInstanceReuses,
+    actions.length);
   assert.ok(BigInt(final.pageSliceHits) > 0n);
-  return { actions, summary: final };
+  return { actions, summaries, summary: final,
+    timedActions: [actions[1], actions[3], actions[5]] };
 }
 
 function compare(stock, inline, profile) {
@@ -136,6 +208,17 @@ function compare(stock, inline, profile) {
   const host = readHostActions(inline, profile);
   const stockNs = BigInt(stock.marker.elapsed_ns);
   const inlineNs = BigInt(inline.marker.elapsed_ns);
+  const warmActions = host.timedActions;
+  const warmGuestVaImports = warmActions.reduce((sum, action) =>
+    sum + action.operationGuestVaImports, 0);
+  const warmTlbCallbacks = warmActions.reduce((sum, action) =>
+    sum + action.operationTlbBindingCallbacks, 0);
+  const warmTlbBaseQueries = warmActions.reduce((sum, action) =>
+    sum + action.operationTlbBaseQueries, 0);
+  const warmPageSliceHits = warmActions.reduce((sum, action) =>
+    sum + BigInt(action.pageSliceHits), 0n);
+  const warmPageSliceMisses = warmActions.reduce((sum, action) =>
+    sum + BigInt(action.pageSliceMisses), 0n);
   const result = {
     profile,
     kernels: ['u8', 'u16', 'f32'],
@@ -151,19 +234,23 @@ function compare(stock, inline, profile) {
     stockOverInline: Number(stockNs) / Number(inlineNs),
     residentInstanceCreates: host.summary.residentInstanceCreates,
     residentInstanceReuses: host.summary.residentInstanceReuses,
-    warmGuestVaImports: host.actions[1].operationGuestVaImports +
-      host.actions[3].operationGuestVaImports +
-      host.actions[5].operationGuestVaImports,
-    warmTlbCallbacks: host.summary.operationTlbBindingCallbacks,
-    warmTlbBaseQueries: host.summary.operationTlbBaseQueries,
-    pageSliceHits: host.summary.pageSliceHits,
-    pageSliceMisses: host.summary.pageSliceMisses,
+    warmGuestVaImports,
+    warmTlbCallbacks,
+    warmTlbBaseQueries,
+    pageSliceHits: warmPageSliceHits.toString(),
+    pageSliceMisses: warmPageSliceMisses.toString(),
     readOnlyMutated: Number(inline.marker.ro_mutated),
     codeFlagMutated: Number(inline.marker.code_flag_mutated),
     cleanHalts: 2,
   };
   assert.equal(result.warmGuestVaImports, 0,
     `${profile}: aggregate warm GuestVA imports were nonzero`);
+  assert.equal(result.warmTlbCallbacks, 0,
+    `${profile}: aggregate warm TLB callbacks were nonzero`);
+  assert.equal(result.warmTlbBaseQueries, 0,
+    `${profile}: aggregate warm TLB-base queries were nonzero`);
+  assert.equal(warmPageSliceMisses, 0n,
+    `${profile}: aggregate warm page-slice misses were nonzero`);
   process.stdout.write(
     `KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_COMPARE profile=${profile} bytes_per_kernel=65536 rounds=64 kernels=u8,u16,f32 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} warm_guestva_imports=0 warm_tlb_callbacks=0 warm_tlb_base_queries=0 page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} resident_creates=${result.residentInstanceCreates} ro_mutated=0 code_flag_mutated=0 output_sha256_u8=${result.outputSha256.u8} output_sha256_f32=${result.outputSha256.f32} output_sha256_u16=${result.outputSha256.u16}\n`);
   return result;

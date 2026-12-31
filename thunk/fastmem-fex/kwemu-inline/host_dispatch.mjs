@@ -331,6 +331,7 @@ const stats = {
 let residentInstance = null;
 let realLibResidentInstance = null;
 let genericMitResidentInstance = null;
+let genericMitLastDisposition = 'none';
 const realLibCounters = {
   dispatches: 0,
   completed: 0,
@@ -1066,24 +1067,49 @@ function instantiateGenericMit(kernel, memory) {
   return body;
 }
 
-function sameGenericMitIdentity(kernel, memory, cpu) {
-  if (!genericMitResidentInstance) return false;
+function genericMitIdentityMismatches(kernel, memory, cpu) {
+  if (!genericMitResidentInstance) return ['no_resident_instance'];
   const entry = genericMitResidentInstance;
-  return entry.kernel === kernel && entry.cpu === cpu &&
-    entry.memory === memory && entry.backingBuffer === memory.buffer &&
-    entry.moduleSha256 === genericMitModuleSha256 &&
-    entry.privateMemory.buffer === entry.privateBuffer &&
-    entry.privateBuffer.byteLength === entry.privateSnapshot.byteLength;
+  const mismatches = [];
+  if (entry.kernel !== kernel) mismatches.push('kernel');
+  if (entry.cpu !== cpu) mismatches.push('cpu');
+  if (entry.memory !== memory) mismatches.push('memory');
+  if (entry.moduleSha256 !== genericMitModuleSha256)
+    mismatches.push('module_sha256');
+  if (entry.privateMemory.buffer !== entry.privateBuffer)
+    mismatches.push('private_memory_buffer');
+  if (entry.privateBuffer.byteLength !== entry.privateSnapshot.byteLength)
+    mismatches.push('private_snapshot_length');
+  return mismatches;
 }
 
 function genericMitBodyForDispatch(kernel, memory, cpu) {
   assert.ok(reuseInstance,
     'C1 generic MIT live arm requires resident instance mode');
-  if (genericMitResidentInstance &&
-      !sameGenericMitIdentity(kernel, memory, cpu)) {
-    timedWasmExec(() =>
-      genericMitResidentInstance.body.exports.kwfex_inline_unbind_tlb());
-    genericMitResidentInstance = null;
+  let disposition = 'created';
+  if (genericMitResidentInstance) {
+    const mismatches = genericMitIdentityMismatches(kernel, memory, cpu);
+    if (mismatches.length !== 0) {
+      process.stderr.write(`KWFEX_C1_GENERIC_MIT_RESIDENT_REBIND profile=${profile} ` +
+        `${JSON.stringify({ reasons: mismatches })}\n`);
+      timedWasmExec(() =>
+        genericMitResidentInstance.body.exports.kwfex_inline_unbind_tlb());
+      genericMitResidentInstance = null;
+      disposition = `recreated:${mismatches.join(',')}`;
+    } else {
+      const entry = genericMitResidentInstance;
+      // The imported WebAssembly.Memory object is the binding identity. A
+      // memory.buffer is a replaceable view; do not retain that view across
+      // dispatches or treat its replacement as a new imported memory.
+      disposition = 'reused';
+      timedWasmExec(() => entry.body.exports.kwfex_inline_unbind_tlb());
+      assert.strictEqual(entry.privateMemory.buffer, entry.privateBuffer,
+        'C1 generic MIT resident private memory identity changed');
+      entry.privateBytes.set(entry.privateSnapshot);
+      genericMitCounters.residentInstanceReuses++;
+      genericMitLastDisposition = disposition;
+      return entry;
+    }
   }
   if (!genericMitResidentInstance) {
     const body = instantiateGenericMit(kernel, memory);
@@ -1092,21 +1118,16 @@ function genericMitBodyForDispatch(kernel, memory, cpu) {
     const privateBuffer = privateMemory.buffer;
     const privateBytes = new Uint8Array(privateBuffer);
     genericMitResidentInstance = {
-      kernel, cpu, memory, backingBuffer: memory.buffer,
+      kernel, cpu, memory,
       moduleSha256: genericMitModuleSha256, body, dLayout: active.dLayout,
       privateMemory, privateBuffer, privateBytes,
       privateSnapshot: privateBytes.slice(),
     };
     genericMitCounters.residentInstanceCreates++;
+    genericMitLastDisposition = disposition;
     return genericMitResidentInstance;
   }
-  const entry = genericMitResidentInstance;
-  timedWasmExec(() => entry.body.exports.kwfex_inline_unbind_tlb());
-  assert.strictEqual(entry.privateMemory.buffer, entry.privateBuffer,
-    'C1 generic MIT resident private memory identity changed');
-  entry.privateBytes.set(entry.privateSnapshot);
-  genericMitCounters.residentInstanceReuses++;
-  return entry;
+  assert.fail('C1 generic MIT resident lifecycle reached an invalid state');
 }
 
 function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
@@ -1193,6 +1214,25 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
     const operationTlbBindingCallbacks = stats.tlbBindingCallbacks - callbacksBefore;
     const operationTlbBaseQueries = stats.tlbBaseQueries - queriesBefore;
     const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+    const faultAddress = requiredPageFault
+      ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
+    const faultAccess = requiredPageFault
+      ? kernel.kwfex_gva_last_fault_access_v1() >>> 0 : 0;
+    if (phaseId <= 2)
+      assert.equal(requiredPageFault, 0,
+        `C1 generic MIT ${phaseNames[phaseId]} unexpectedly faulted`);
+    if (phaseId === 3) {
+      assert.equal(requiredPageFault, 1,
+        'C1 generic MIT read-only probe did not request Linux fault restart');
+      assert.equal(faultAccess, 1,
+        'C1 generic MIT read-only probe fault direction was not write');
+      assert.ok(faultAddress >= destinationVa && faultAddress < destinationVa + 32n,
+        'C1 generic MIT read-only probe faulted outside its output span');
+      status = 1;
+    }
+    if (phaseId === 4)
+      assert.equal(requiredPageFault, 0,
+        'C1 generic MIT code-marked write requested a Linux page fault');
     const pageSliceHits = u64(body.exports.kwfex_inline_stats(8));
     const pageSliceMisses = u64(body.exports.kwfex_inline_stats(9));
     let codeEntryAfter = null;
@@ -1228,6 +1268,8 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
       operationGuestVaImports, operationTlbBindingCallbacks,
       operationTlbBaseQueries, pageSliceHits: pageSliceHits.toString(),
       pageSliceMisses: pageSliceMisses.toString(), requiredPageFault,
+      faultAddress: faultAddress.toString(), faultAccess,
+      destinationVa: destinationVa.toString(),
       codeFlagSet: phaseId === 4 ? true : undefined,
       codeDirectWriteHits: codeDirectWriteDelta?.toString(),
       codeTagBefore: codeEntryBefore?.tag.toString(),
@@ -1235,6 +1277,7 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
       operationWasmExecNs: active.wasmExecNs.toString(),
       residentInstanceCreates: genericMitCounters.residentInstanceCreates,
       residentInstanceReuses: genericMitCounters.residentInstanceReuses,
+      residentInstanceDisposition: genericMitLastDisposition,
       sourceModuleSha256: genericMitModuleSha256,
     };
     process.stderr.write(`KWFEX_LIVE_C1_GENERIC_MIT_HOST_ACTION profile=${profile} ${JSON.stringify(summary)}\n`);
