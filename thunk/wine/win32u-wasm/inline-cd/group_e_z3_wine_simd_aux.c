@@ -9110,3 +9110,200 @@ int32_t kwfex_z3e_blend_multiply_32(
   }
   return 0;
 }
+
+#include "kwfex_wine_dibdrv_z3e_abi.h"
+
+extern int32_t kwfex_z3e_blend_8888(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t stride,
+    uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_compression);
+extern int32_t kwfex_z3e_blend_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    int32_t r_len, int32_t g_len, int32_t b_len,
+    uint8_t const_alpha, uint8_t alpha_fmt);
+extern int32_t kwfex_z3e_solid_rects_32(
+    uint64_t dst_va_row0, int32_t d_stride,
+    uint64_t rects_va, int32_t num_rects,
+    uint32_t rop_and, uint32_t rop_xor);
+extern int32_t kwfex_z3e_copy_rect_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride);
+extern int32_t kwfex_z3e_rop_xor_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride);
+
+static inline uint32_t dibdrv_rd_u32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t dibdrv_rd_u64(const uint8_t *p) {
+  return (uint64_t)dibdrv_rd_u32(p) | ((uint64_t)dibdrv_rd_u32(p + 4) << 32);
+}
+
+__attribute__((noinline))
+static int32_t dibdrv_read_desc_v2(gva_span_cache_t *desc_sc, uint64_t va, uint8_t out[128]) {
+  int32_t got = 0;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  while (got < 128) {
+    uint64_t off = 0;
+    const int32_t n = gva_sc_read(desc_sc, va + (uint64_t)(uint32_t)got, 128 - got, &off);
+    if (n <= 0) return n < 0 ? n : -1;
+    #pragma clang loop vectorize(disable) unroll(disable)
+    for (int32_t i = 0; i < n; ++i) out[got + i] = (uint8_t)back_load_u8(off + (uint64_t)i);
+    got += n;
+  }
+  return 0;
+}
+
+__attribute__((noinline))
+static int32_t dibdrv_write_done_u32(uint64_t out_done_va, uint32_t done) {
+  if (out_done_va == 0u) return 0;
+  uint8_t b[4];
+  b[0] = (uint8_t)(done & 0xffu);
+  b[1] = (uint8_t)((done >> 8) & 0xffu);
+  b[2] = (uint8_t)((done >> 16) & 0xffu);
+  b[3] = (uint8_t)((done >> 24) & 0xffu);
+  int32_t put = 0;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  while (put < 4) {
+    uint64_t off = 0;
+    const int32_t n = gva_ps_write_span(out_done_va + (uint64_t)(uint32_t)put, 4 - put, &off);
+    if (n <= 0) return n < 0 ? n : 1;
+    #pragma clang loop vectorize(disable) unroll(disable)
+    for (int32_t i = 0; i < n; ++i) back_store_u8(off + (uint64_t)i, b[put + i]);
+    put += n;
+  }
+  return 0;
+}
+
+__attribute__((noinline))
+static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128]) {
+  const uint32_t magic = dibdrv_rd_u32(buf + 0x00);
+  const uint32_t ver   = dibdrv_rd_u32(buf + 0x04);
+  if (magic != KWFEX_DIBDRV_DESC_V2_MAGIC || ver != KWFEX_DIBDRV_DESC_V2_VERSION) return KWFEX_Z3E_RC_EINVAL;
+  const uint32_t op    = dibdrv_rd_u32(buf + 0x08);
+  const uint64_t dst   = dibdrv_rd_u64(buf + 0x10);
+  const uint64_t src   = dibdrv_rd_u64(buf + 0x18);
+  const uint64_t mask  = dibdrv_rd_u64(buf + 0x20);
+  const uint64_t rects = dibdrv_rd_u64(buf + 0x28);
+  const int32_t  d_str = (int32_t)dibdrv_rd_u32(buf + 0x30);
+  const int32_t  s_str = (int32_t)dibdrv_rd_u32(buf + 0x34);
+  const int32_t  m_str = (int32_t)dibdrv_rd_u32(buf + 0x38);
+  const int32_t  w     = (int32_t)dibdrv_rd_u32(buf + 0x3c);
+  const int32_t  h     = (int32_t)dibdrv_rd_u32(buf + 0x40);
+  const int32_t  sw    = (int32_t)dibdrv_rd_u32(buf + 0x44);
+  const int32_t  sh    = (int32_t)dibdrv_rd_u32(buf + 0x48);
+  const uint32_t rcnt  = dibdrv_rd_u32(buf + 0x4c);
+  const uint32_t ca    = dibdrv_rd_u32(buf + 0x50);
+  const uint32_t res0  = dibdrv_rd_u32(buf + 0x54);
+  const int32_t  a0    = (int32_t)dibdrv_rd_u32(buf + 0x58);
+  const int32_t  a1    = (int32_t)dibdrv_rd_u32(buf + 0x5c);
+  const int32_t  a2    = (int32_t)dibdrv_rd_u32(buf + 0x60);
+  const int32_t  a3    = (int32_t)dibdrv_rd_u32(buf + 0x64);
+  const int32_t  a4    = (int32_t)dibdrv_rd_u32(buf + 0x68);
+  const int32_t  a5    = (int32_t)dibdrv_rd_u32(buf + 0x6c);
+  const int32_t  a6    = (int32_t)dibdrv_rd_u32(buf + 0x70);
+  const uint64_t auxva = dibdrv_rd_u64(buf + 0x78);
+
+  switch (op) {
+    case KWFEX_DIBDRV_OP_BLEND_8888:
+      return kwfex_z3e_blend_8888(dst, src, w, h, d_str, (uint8_t)ca, (uint8_t)a0, (uint32_t)a1);
+    case KWFEX_DIBDRV_OP_BLEND_32:
+      return kwfex_z3e_blend_32(dst, src, w, h, d_str, s_str, a1, a2, a3, a4, a5, a6, (uint8_t)ca, (uint8_t)a0);
+    case KWFEX_DIBDRV_OP_SOLID_RECTS_32:
+      return kwfex_z3e_solid_rects_32(dst, d_str, rects, (int32_t)rcnt, res0, ca);
+    case KWFEX_DIBDRV_OP_COPY_RECT_32:
+      return kwfex_z3e_copy_rect_32(dst, src, w, h, d_str, s_str);
+    case KWFEX_DIBDRV_OP_COPY_RECT_32_MEMMOVE:
+      return kwfex_z3e_copy_rect_32_memmove(dst, src, w, h, d_str, s_str);
+    case KWFEX_DIBDRV_OP_ROP_XOR_32:
+      return kwfex_z3e_rop_xor_32(dst, src, w, h, d_str, s_str);
+    case KWFEX_DIBDRV_OP_STRETCH_BLIT_32:
+      return kwfex_z3e_stretch_blit_32(dst, d_str, src, s_str, w, h, sw, sh);
+    case KWFEX_DIBDRV_OP_GRADIENT_FILL_H:
+      return kwfex_z3e_gradient_fill_rect_32(dst, d_str, w, h, ca, (uint32_t)a0, 0);
+    case KWFEX_DIBDRV_OP_GRADIENT_FILL_V:
+      return kwfex_z3e_gradient_fill_rect_32(dst, d_str, w, h, ca, (uint32_t)a0, 1);
+    case KWFEX_DIBDRV_OP_TEXT_AA_8_TO_32:
+      return kwfex_z3e_text_aa_8_to_32(dst, d_str, src, s_str, w, h, ca);
+    case KWFEX_DIBDRV_OP_TEXT_LCD_SUBPIXEL_32:
+      return kwfex_z3e_text_lcd_subpixel_32(dst, d_str, src, s_str, w, h, ca, a0);
+    case KWFEX_DIBDRV_OP_ROUNDRECT_FILL_32:
+      return kwfex_z3e_roundrect_fill_32(dst, d_str, w, h, a0, a1, ca);
+    case KWFEX_DIBDRV_OP_LINE_BRESENHAM_32:
+      return kwfex_z3e_line_bresenham_32(dst, d_str, w, h, a0, a1, a2, a3, ca);
+    case KWFEX_DIBDRV_OP_ELLIPSE_FILL_32:
+      return kwfex_z3e_ellipse_fill_32(dst, d_str, w, h, ca);
+    case KWFEX_DIBDRV_OP_BLEND_565_TO_8888_32:
+      return kwfex_z3e_blend_565_to_8888_32(dst, d_str, src, s_str, w, h, ca);
+    case KWFEX_DIBDRV_OP_BLIT_24_TO_32_STR:
+      return kwfex_z3e_blit_24bpp_to_32_stretch(dst, d_str, src, s_str, w, h, sw, sh);
+    case KWFEX_DIBDRV_OP_MASK_BLT_2SRC_32:
+      return kwfex_z3e_mask_blt_2src_32(dst, d_str, src, s_str, auxva, a0, mask, m_str, w, h);
+    case KWFEX_DIBDRV_OP_BLIT_BILINEAR_AFFINE:
+      return kwfex_z3e_blit_bilinear_affine_32(dst, d_str, src, s_str, w, h, sw, sh, a0, a1, a2, a3, a4, a5, a6);
+    case KWFEX_DIBDRV_OP_EXT_HATCH_BRUSH_32: {
+      const uint64_t pat = (uint64_t)(uint32_t)a0 | ((uint64_t)(uint32_t)a1 << 32);
+      return kwfex_z3e_hatch_brush_tile_32(dst, d_str, w, h, pat, ca, (uint32_t)a2, a3, a4, a5);
+    }
+    case KWFEX_DIBDRV_OP_EXT_TRIANGLE_FILL_32:
+      return kwfex_z3e_triangle_fill_flat_32(dst, d_str, w, h, a0, a1, a2, a3, a4, a5, ca);
+    case KWFEX_DIBDRV_OP_EXT_BOX_BLUR_3X3_32:
+      return kwfex_z3e_box_blur_3x3_32(dst, d_str, src, s_str, w, h);
+    case KWFEX_DIBDRV_OP_EXT_BLEND_ADDITIVE:
+      return kwfex_z3e_blend_additive_32(dst, d_str, src, s_str, w, h, ca);
+    case KWFEX_DIBDRV_OP_EXT_BLEND_MULTIPLY:
+      return kwfex_z3e_blend_multiply_32(dst, d_str, src, s_str, w, h);
+    case KWFEX_DIBDRV_OP_EXT_DRAW_BEVEL_32:
+      return kwfex_z3e_draw_bevel_frame_32(dst, d_str, w, h, a0, (uint32_t)a1, (uint32_t)a2);
+    default:
+      return KWFEX_Z3E_RC_REJECT_FALLBK;
+  }
+}
+
+/* Wasm-internal command-stream batch dispatcher (101st export):
+ * Reads `count` 128-byte kwfex_dibdrv_desc_v2_t descriptors via local gva_span_cache_t
+ * and executes all 18 Wine dibdrv hooks (+ 6 HUD composition extensions) inside ONE call.
+ * On fault/reject at descriptor i: stops BEFORE mutating faulting target, writes i to
+ * out_done_va (if non-zero), and returns exact fault code (-1/-5/-6/1/2). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_dibdrv_dispatch_batch_v2(
+    uint64_t descs_va, uint32_t count, uint64_t out_done_va) {
+  if (count > 16777215u) return KWFEX_Z3E_RC_EINVAL;
+  if (out_done_va != 0u) {
+    const int32_t oprc = gva_preflight_write_span(out_done_va, 4u);
+    if (oprc < 0) return oprc;
+  }
+  if (count == 0u) {
+    return dibdrv_write_done_u32(out_done_va, 0u);
+  }
+  const uint64_t total_bytes = (uint64_t)count * UINT64_C(128);
+  const int32_t prc = gva_preflight_read_span(descs_va, total_bytes);
+  if (prc < 0) return prc;
+
+  gva_span_cache_t desc_sc;
+  desc_sc.base_va = 0u;
+  desc_sc.end_va = 0u;
+  desc_sc.back_off = 0u;
+  desc_sc.min_va = descs_va;
+  desc_sc.max_end = descs_va + total_bytes;
+  desc_sc.rev = 0;
+
+  uint8_t buf[128];
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (uint32_t i = 0u; i < count; ++i) {
+    const int32_t rrc = dibdrv_read_desc_v2(&desc_sc, descs_va + (uint64_t)i * UINT64_C(128), buf);
+    if (rrc != 0) {
+      const int32_t wrc = dibdrv_write_done_u32(out_done_va, i);
+      return (wrc < 0) ? wrc : rrc;
+    }
+    const int32_t rc = dibdrv_dispatch_one_v2(buf);
+    if (rc != 0) {
+      const int32_t wrc = dibdrv_write_done_u32(out_done_va, i);
+      return (wrc < 0) ? wrc : rc;
+    }
+  }
+  return dibdrv_write_done_u32(out_done_va, count);
+}

@@ -236,8 +236,8 @@ const packRects = (rects) => {
 
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 assert.equal(manifest.hooks.length, 18, "manifest v2 must have exactly 18 hooks");
-assert.equal(manifest.exportCount, 100, "manifest v2 exportCount must be 100");
-assert.equal(manifest.pinnedZ3ArtifactId, 18352025960, "manifest pinnedZ3ArtifactId");
+assert.equal(manifest.exportCount, 101, "manifest v2 exportCount must be 101");
+assert.equal(manifest.pinnedZ3ArtifactId, 18351164117, "manifest pinnedZ3ArtifactId");
 
 const W = 256, H = 192, STR = W * 4, BYTES = STR * H; /* 196,608 B = 48 pages exact */
 const bu = (base, hh, st) => base + BigInt((hh - 1) * st);
@@ -256,7 +256,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   const fnImports = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
   assert.equal(fnImports.length, 13, `${profile} exact 13 C2 imports`);
   const z3eExports = WebAssembly.Module.exports(mod).filter((e) => e.kind === "function" && e.name.startsWith("kwfex_z3e_"));
-  assert.equal(z3eExports.length, 100, `${profile} exact 100 kwfex_z3e_* exports`);
+  assert.equal(z3eExports.length, 101, `${profile} exact 101 kwfex_z3e_* exports`);
   const exportSet = new Set(z3eExports.map((e) => e.name));
   for (const hk of manifest.hooks) {
     assert.ok(exportSet.has(hk.export), `${profile} missing manifest export ${hk.export}`);
@@ -361,10 +361,58 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     fi.kwfex_inline_unbind_tlb();
   }
 
+  /* Mid-batch fault isolation via kwfex_z3e_dibdrv_dispatch_batch_v2:
+   * stages 0..6 commit onto DST_VA; stage 7 targets faulting FAULT_DST_VA/UNMAPPED_VA ->
+   * exact fault code returned, out_done === 7, FAULT_DST_VA bytes_mutated === 0! */
+  const FAULT_DST_VA = 0x0000555503400000n;
+  const DONE_VA      = 0x0000555503c00000n;
+  let midBatchChecks = 0;
+  for (const [fname, expRc, mode] of [["cow_ro", -5, "cowRo"], ["code_flag", -6, "codeMarked"], ["unmapped", -1, null]]) {
+    const fh = new MockHost(isMem64);
+    fh.mapContig(DST_VA, BYTES);
+    fh.mapContig(SRC_VA, BYTES);
+    fh.mapContig(DESC_VA, 4096);
+    fh.mapContig(DONE_VA, 4096);
+    const lastPage = (FAULT_DST_VA + BigInt(BYTES - 1)) & ~PAGE_MASK;
+    if (mode) fh.mapContig(FAULT_DST_VA, BYTES, (p) => (p === lastPage ? { [mode]: true } : {}));
+    fh.writeBytes(DST_VA, dstInit);
+    fh.writeBytes(SRC_VA, srcInit);
+    if (mode) fh.writeBytes(FAULT_DST_VA, dstInit);
+    const faultPreHash = mode ? sha256(fh.readBytes(FAULT_DST_VA, BYTES)) : null;
+
+    const batch = [
+      { op_id: 8, dst_va: DST_VA, dst_stride: STR, w: W, h: 16, color_or_alpha: 0xff0f172a, aux: [0xff2563eb, 0] },
+      { op_id: 9, dst_va: DST_VA + BigInt(16 * STR), dst_stride: STR, w: 64, h: 32, color_or_alpha: 0xff1e293b, aux: [0xff0ea5e9, 1] },
+      { op_id: 12, dst_va: DST_VA + BigInt(48 * STR), dst_stride: STR, w: 64, h: 32, color_or_alpha: 0xff334155, aux: [6, 6] },
+      { op_id: 13, dst_va: DST_VA, dst_stride: STR, w: W, h: H, color_or_alpha: 0xff38bdf8, aux: [2, 2, 100, 100] },
+      { op_id: 14, dst_va: DST_VA + BigInt((64 * W + 64) * 4), dst_stride: STR, w: 48, h: 32, color_or_alpha: 0xff22c55e },
+      { op_id: 6, dst_va: DST_VA + BigInt(100 * STR), src_va: SRC_VA, dst_stride: STR, src_stride: STR, w: 64, h: 24 },
+      { op_id: 4, dst_va: DST_VA + BigInt(130 * STR), src_va: SRC_VA, dst_stride: STR, src_stride: STR, w: 64, h: 24 },
+      { op_id: 8, dst_va: mode ? FAULT_DST_VA : UNMAPPED_VA, dst_stride: STR, w: W, h: H, color_or_alpha: 0xffef4444, aux: [0xff000000, 0] },
+      { op_id: 14, dst_va: DST_VA, dst_stride: STR, w: 32, h: 32, color_or_alpha: 0xffffffff },
+      { op_id: 14, dst_va: DST_VA, dst_stride: STR, w: 16, h: 16, color_or_alpha: 0xff000000 },
+    ];
+    const packed = new Uint8Array(batch.length * DESC_BYTES);
+    batch.forEach((d, idx) => packed.set(encodeDescV2(d), idx * DESC_BYTES));
+    fh.writeBytes(DESC_VA, packed);
+    const fi = new WebAssembly.Instance(mod, fh.imports()).exports;
+    fi.kwfex_inline_reset_stats();
+    fi.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(DESC_VA, batch.length, DONE_VA), expRc, `${profile} mid-batch ${fname}`);
+    const db = fh.readBytes(DONE_VA, 4);
+    assert.equal(new DataView(db.buffer, db.byteOffset, 4).getUint32(0, true), 7, `${profile} mid-batch ${fname} done===7`);
+    if (mode) assert.equal(sha256(fh.readBytes(FAULT_DST_VA, BYTES)), faultPreHash, `${profile} mid-batch ${fname} bytes_mutated=0`);
+    assert.equal(fh.storeCalls, 0, `${profile} mid-batch ${fname} dummy_writes=0`);
+    assert.notEqual(sha256(fh.readBytes(DST_VA, BYTES)), sha256(dstInit), `${profile} mid-batch ${fname} stages 0..6 committed`);
+    fi.kwfex_inline_unbind_tlb();
+    midBatchChecks++;
+  }
+
   refHashes[profile] = finalHash;
   results[profile] = {
     hooksDispatched: descs.length,
     faultChecks,
+    midBatchChecks,
     exportCount: z3eExports.length,
     imports: 13,
     finalSha256: finalHash,
@@ -381,11 +429,11 @@ const report = {
   schema: "kwfex.h3-wine-real-app-gdi-abi.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18352025960,
+  pinnedZ3ArtifactId: 18351164117,
   abiHeader: "kwfex_wine_dibdrv_z3e_abi.h",
   descriptorBytes: DESC_BYTES,
   hooksVerified: 18,
   results,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
-console.log(`H3_WINE_REAL_APP_GDI_ABI=PASS hooks=18 up64_eq_up32=1 sha256=${refHashes.up64.slice(0, 12)} fault_checks=${results.up64.faultChecks} misses=0 bytes_mutated=0 exports=100`);
+console.log(`H3_WINE_REAL_APP_GDI_ABI=PASS hooks=18 up64_eq_up32=1 sha256=${refHashes.up64.slice(0, 12)} fault_checks=${results.up64.faultChecks} mid_batch_checks=${results.up64.midBatchChecks} misses=0 bytes_mutated=0 exports=101`);

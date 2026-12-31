@@ -59,8 +59,19 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_BLEND_565_TO_8888_32 = 15, /* kwfex_z3e_blend_565_to_8888_32 */
   KWFEX_DIBDRV_OP_BLIT_24_TO_32_STR    = 16, /* kwfex_z3e_blit_24bpp_to_32_stretch */
   KWFEX_DIBDRV_OP_MASK_BLT_2SRC_32     = 17, /* kwfex_z3e_mask_blt_2src_32 */
-  KWFEX_DIBDRV_OP_BLIT_BILINEAR_AFFINE = 18  /* kwfex_z3e_blit_bilinear_affine_32 */
+  KWFEX_DIBDRV_OP_BLIT_BILINEAR_AFFINE = 18, /* kwfex_z3e_blit_bilinear_affine_32 */
+  /* Optional HUD/composition extensions supported by kwfex_z3e_dibdrv_dispatch_batch_v2: */
+  KWFEX_DIBDRV_OP_EXT_HATCH_BRUSH_32   = 19, /* kwfex_z3e_hatch_brush_tile_32: aux[0..1]=pattern lo/hi, aux[2]=bg, aux[3]=opaque, aux[4..5]=org_x/y */
+  KWFEX_DIBDRV_OP_EXT_TRIANGLE_FILL_32 = 20, /* kwfex_z3e_triangle_fill_flat_32: aux[0..5]=x0,y0,x1,y1,x2,y2 */
+  KWFEX_DIBDRV_OP_EXT_BOX_BLUR_3X3_32  = 21, /* kwfex_z3e_box_blur_3x3_32 */
+  KWFEX_DIBDRV_OP_EXT_BLEND_ADDITIVE   = 22, /* kwfex_z3e_blend_additive_32: color_or_alpha=alpha */
+  KWFEX_DIBDRV_OP_EXT_BLEND_MULTIPLY   = 23, /* kwfex_z3e_blend_multiply_32 */
+  KWFEX_DIBDRV_OP_EXT_DRAW_BEVEL_32    = 24  /* kwfex_z3e_draw_bevel_frame_32: aux[0]=bevel_w, aux[1]=hi, aux[2]=lo */
 };
+
+/* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */
+int32_t kwfex_z3e_dibdrv_dispatch_batch_v2(
+    uint64_t descs_va, uint32_t count, uint64_t out_done_va);
 
 /* Win32-compatible 16-byte RECT in GuestVA memory. */
 typedef struct kwfex_dibdrv_rect {

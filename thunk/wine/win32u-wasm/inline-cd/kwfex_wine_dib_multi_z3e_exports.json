@@ -26,8 +26,8 @@
       "kwfex_guestva.last_status",
       "kwfex_guestva.check_write"
     ],
-    "pinnedZ3ArtifactId": 18352025960,
-    "pinnedZ3Sha256": "ddbf0b840d9a364127839cfdd1f22c66079c34751dcbbb6f3621ab02c26fb2e5",
+    "pinnedZ3ArtifactId": 18351164117,
+    "pinnedZ3Sha256": "b7baf2ef32ec9b968db9acb92eefbc95a32986c03379fcf46a5304880fd1e646",
     "maxSpanPages": 16,
     "statsIndices": {
       "safepoint_yields": 7,
@@ -444,6 +444,10 @@
     "kwfex_z3e_convert_1_to_8888_v128": {
       "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, c0:i32, c1:i32) -> i32",
       "impl": "convert_to_8888 case 1 MSB-first monochrome mask/cursor/bitmap expansion (8 px/iter bitselect)"
+    },
+    "kwfex_z3e_dibdrv_dispatch_batch_v2": {
+      "sig": "(descs_va:i64, count:i32, out_done_va:i64) -> i32",
+      "impl": "Wasm-internal command-stream batch dispatcher over 128B kwfex_dibdrv_desc_v2_t[] (local gva_span_cache_t, all 18 Wine dibdrv hooks + 6 HUD extensions, exact mid-batch fault isolation writing done_count=i)"
     }
   }
 }

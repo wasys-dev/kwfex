@@ -343,7 +343,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   const fnImports = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
   assert.equal(fnImports.length, 13, `${profile} exact 13 C2 imports`);
   const z3eExports = WebAssembly.Module.exports(mod).filter((e) => e.kind === "function" && e.name.startsWith("kwfex_z3e_"));
-  assert.equal(z3eExports.length, 100, `${profile} exact 100 kwfex_z3e_* exports`);
+  assert.equal(z3eExports.length, 101, `${profile} exact 101 kwfex_z3e_* exports`);
 
   const h = new MockHost(isMem64);
   h.mapContig(FB_VA, FB_BYTES);
@@ -430,6 +430,61 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   assert.ok(sliceHits < 8000, `${profile} expected cached sliceHits < 8000 (was 32660), got ${sliceHits}`);
   x.kwfex_inline_unbind_tlb();
 
+  /* Run the ENTIRE 12-stage (14-draw) 320x240 HUD frame via ONE kwfex_z3e_dibdrv_dispatch_batch_v2 call! */
+  const BATCH_DESC_VA = 0x000055550a200000n;
+  const BATCH_DONE_VA = 0x000055550b400000n;
+  const encDesc = (d) => {
+    const b = new Uint8Array(128), dv = new DataView(b.buffer);
+    dv.setUint32(0x00, 0x4b443332, true); dv.setUint32(0x04, 2, true); dv.setUint32(0x08, d.op, true);
+    dv.setBigUint64(0x10, d.dst ?? 0n, true); dv.setBigUint64(0x18, d.src ?? 0n, true);
+    dv.setInt32(0x30, d.ds ?? 0, true); dv.setInt32(0x34, d.ss ?? 0, true);
+    dv.setInt32(0x3c, d.w ?? 0, true); dv.setInt32(0x40, d.h ?? 0, true);
+    dv.setInt32(0x44, d.sw ?? 0, true); dv.setInt32(0x48, d.sh ?? 0, true);
+    dv.setUint32(0x50, (d.ca ?? 0) >>> 0, true);
+    const aux = d.aux ?? [];
+    for (let i = 0; i < 8; i++) dv.setInt32(0x58 + i * 4, aux[i] ?? 0, true);
+    return b;
+  };
+  const pxVaB = (px, py) => FB_VA + BigInt((py * W + px) * 4);
+  const hudDescs = [
+    { op: 8,  dst: FB_VA, ds: STRIDE, w: W, h: H, ca: 0xff1e293b, aux: [0xff3b82f6, 0] },
+    { op: 19, dst: FB_VA, ds: STRIDE, w: W, h: H, ca: 0xff284266, aux: [0x10204080, 0x01020408, 0, 0, 0, 0] },
+    { op: 18, dst: pxVaB(20, 20), ds: STRIDE, src: SPRITE_VA, ss: SPR_W * 4, w: 64, h: 64, sw: SPR_W, sh: SPR_H, aux: [-8 << 16, 14 << 16, 46341, 46341, -46341, 46341, 0] },
+    { op: 20, dst: FB_VA, ds: STRIDE, w: W, h: H, ca: 0xfff59e0b, aux: [150, 20, 178, 44, 150, 68] },
+    { op: 12, dst: pxVaB(BLR_X, BLR_Y), ds: STRIDE, w: BLR_W, h: BLR_H, ca: 0xff111827, aux: [10, 10] },
+    { op: 4,  dst: BLUR_TMP_VA, ds: BLR_W * 4, src: pxVaB(BLR_X, BLR_Y), ss: STRIDE, w: BLR_W, h: BLR_H },
+    { op: 21, dst: pxVaB(BLR_X, BLR_Y), ds: STRIDE, src: BLUR_TMP_VA, ss: BLR_W * 4, w: BLR_W, h: BLR_H },
+    { op: 1,  dst: pxVaB(OV_X, OV_Y), ds: STRIDE, src: OVERLAY_VA + 0x100000n, ss: STRIDE, w: OV_W, h: OV_H, ca: 128, aux: [0, 0] },
+    { op: 22, dst: pxVaB(GLOW_X, GLOW_Y), ds: STRIDE, src: GLOW_VA, ss: GLOW_W * 4, w: GLOW_W, h: GLOW_H, ca: 160 },
+    { op: 23, dst: pxVaB(SHD_X, SHD_Y), ds: STRIDE, src: SHADOW_VA, ss: SHD_W * 4, w: SHD_W, h: SHD_H },
+    { op: 24, dst: FB_VA, ds: STRIDE, w: W, h: H, aux: [3, 0xffffffff | 0, 0xff334155 | 0] },
+    { op: 10, dst: pxVaB(AA_X, AA_Y), ds: STRIDE, src: AA_MASK_VA, ss: AA_W, w: AA_W, h: AA_H, ca: 0x00e2e8f0 },
+    { op: 11, dst: pxVaB(LCD_X, LCD_Y), ds: STRIDE, src: LCD_MSK_VA, ss: LCD_W * 3, w: LCD_W, h: LCD_H, ca: 0x0038bdf8, aux: [3] },
+    { op: 6,  dst: pxVaB(CRT_X, CRT_Y), ds: STRIDE, src: CARET_VA, ss: CRT_W * 4, w: CRT_W, h: CRT_H },
+  ];
+  const packedDescs = new Uint8Array(hudDescs.length * 128);
+  hudDescs.forEach((d, idx) => packedDescs.set(encDesc(d), idx * 128));
+  h.mapContig(BATCH_DESC_VA, packedDescs.length);
+  h.mapContig(BATCH_DONE_VA, 4096);
+  h.writeBytes(BATCH_DESC_VA, packedDescs);
+  x.kwfex_inline_reset_stats();
+  x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(BATCH_DESC_VA, hudDescs.length, BATCH_DONE_VA), 0, `${profile} batch_v2 rc=0`);
+  const doneBytes = h.readBytes(BATCH_DONE_VA, 4);
+  assert.equal(new DataView(doneBytes.buffer, doneBytes.byteOffset, 4).getUint32(0, true), hudDescs.length, `${profile} batch_v2 done===14`);
+  assert.equal(sha256(h.readBytes(FB_VA, FB_BYTES)), refHash, `${profile} batch_v2 1-call HUD SHA-256 bit-exact`);
+  x.kwfex_inline_reset_stats();
+  x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const bt0 = performance.now();
+  for (let i = 0; i < 10; i++) {
+    assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(BATCH_DESC_VA, hudDescs.length, BATCH_DONE_VA), 0);
+  }
+  const batchAvgMs = (performance.now() - bt0) / 10;
+  const batchHits = Number(x.kwfex_inline_stats(8));
+  const batchMisses = Number(x.kwfex_inline_stats(9));
+  assert.equal(batchMisses, 0, `${profile} batch_v2 misses===0`);
+  x.kwfex_inline_unbind_tlb();
+
   /* Fault-before-write on final framebuffer page (cow_ro=-5, code_flag=-6) */
   for (const [fname, expRc, mode] of [["cow_ro", -5, "cowRo"], ["code_flag", -6, "codeMarked"]]) {
     const fh = new MockHost(isMem64);
@@ -453,7 +508,9 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     exportCount: z3eExports.length,
     imports: 13,
     avgFrameMs: Number(avgMs.toFixed(3)),
+    batch1CallMs: Number(batchAvgMs.toFixed(3)),
     pageSliceHitsPer10Frames: sliceHits,
+    batchSliceHitsPer10Frames: batchHits,
     pageSliceMisses: sliceMisses,
     bytesMutatedOnFault: 0,
     dummyWrites: 0,
@@ -464,11 +521,11 @@ const report = {
   schema: "kwfex.h3-wine-ui-hud-frame.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18352025960,
+  pinnedZ3ArtifactId: 18351164117,
   frameSize: `${W}x${H}`,
   stages: 12,
   refSha256: refHash,
   results,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
-console.log(`H3_WINE_UI_HUD_FRAME=PASS sha256=${refHash.slice(0, 12)} up64_ms=${results.up64.avgFrameMs} up32_ms=${results.up32.avgFrameMs} up64_hits10=${results.up64.pageSliceHitsPer10Frames} up32_hits10=${results.up32.pageSliceHitsPer10Frames} misses=0 bytes_mutated=0 exports=100`);
+console.log(`H3_WINE_UI_HUD_FRAME=PASS sha256=${refHash.slice(0, 12)} up64_ms=${results.up64.avgFrameMs} up64_batch_ms=${results.up64.batch1CallMs} up32_ms=${results.up32.avgFrameMs} up32_batch_ms=${results.up32.batch1CallMs} up64_hits10=${results.up64.pageSliceHitsPer10Frames} up64_batch_hits10=${results.up64.batchSliceHitsPer10Frames} up32_hits10=${results.up32.pageSliceHitsPer10Frames} misses=0 bytes_mutated=0 exports=101`);

@@ -224,7 +224,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   const fnImports = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
   assert.equal(fnImports.length, 13, `${profile} exact 13 C2 imports`);
   const z3eExports = WebAssembly.Module.exports(mod).filter((e) => e.kind === "function" && e.name.startsWith("kwfex_z3e_"));
-  assert.equal(z3eExports.length, 100, `${profile} exact CENTURY 100 kwfex_z3e_* exports`);
+  assert.equal(z3eExports.length, 101, `${profile} exact 101 kwfex_z3e_* exports`);
 
   const h = new MockHost(isMem64);
   const MAX_B = 256 * 256 * 4;
@@ -345,7 +345,7 @@ const report = {
   schema: "kwfex.h3-100-exports-parity.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18352025960,
+  pinnedZ3ArtifactId: 18351164117,
   exportsTested: [
     "kwfex_z3e_triangle_fill_flat_32",
     "kwfex_z3e_blit_bilinear_affine_32",

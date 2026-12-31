@@ -200,7 +200,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   const fnImports = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
   assert.equal(fnImports.length, 13, `${profile} exact 13 C2 imports`);
   const z3eExports = WebAssembly.Module.exports(mod).filter((e) => e.kind === "function" && e.name.startsWith("kwfex_z3e_"));
-  assert.equal(z3eExports.length, 100, `${profile} exact 100 kwfex_z3e_* exports`);
+  assert.equal(z3eExports.length, 101, `${profile} exact 101 kwfex_z3e_* exports`);
 
   const h = new MockHost(isMem64);
   const DW = 640, DH = 480, DSTR = DW * 4, DBYTES = DSTR * DH; /* 1,228,800 B */
@@ -371,7 +371,7 @@ const report = {
   schema: "kwfex.h3-upstream-dibdrv-differential.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18352025960,
+  pinnedZ3ArtifactId: 18351164117,
   wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
   results,
 };

@@ -2,10 +2,11 @@
   "schema": "kwfex.wine-dibdrv-dispatch-manifest.v2",
   "targetModule": "kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm",
   "targetModuleUp32": "kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm",
-  "exportCount": 100,
+  "exportCount": 101,
+  "batchEntrypoint": "kwfex_z3e_dibdrv_dispatch_batch_v2(descs_va:i64, count:i32, out_done_va:i64) -> i32",
   "functionImportCount": 13,
-  "pinnedZ3ArtifactId": 18352025960,
-  "pinnedZ3Sha256": "ddbf0b840d9a364127839cfdd1f22c66079c34751dcbbb6f3621ab02c26fb2e5",
+  "pinnedZ3ArtifactId": 18351164117,
+  "pinnedZ3Sha256": "b7baf2ef32ec9b968db9acb92eefbc95a32986c03379fcf46a5304880fd1e646",
   "licenseSplit": {
     "wineDerivedKernels": "LGPL-2.1-or-later (wine-mirror/wine@db11d0fe)",
     "glueAndSpecs": "MIT"
