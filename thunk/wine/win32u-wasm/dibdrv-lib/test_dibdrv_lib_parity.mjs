@@ -222,9 +222,11 @@ const solidBppCases = [
   { name: "solid555_td_and",  bpp: 15, w: 29, h: 11, stride: 29 * 2 + 4, andM: 0x3def, xorM: 0x0000, rects: [{ l: 2, t: 1, r: 25, b: 10 }] },
   { name: "solid16_td_copy",  bpp: 16, w: 23, h: 13, stride: 23 * 2 + 6, andM: 0x0000, xorM: 0x3b71, rects: [{ l: 1, t: 1, r: 9, b: 7 }, { l: 11, t: 4, r: 21, b: 12 }] },
   { name: "solid16_bu_xor",   bpp: 16, w: 19, h: 11, stride: -(19 * 2 + 4), andM: 0xffff, xorM: 0x5aa5, rects: [{ l: 0, t: 1, r: 17, b: 10 }] },
+  { name: "solid16_td_and",   bpp: 16, w: 29, h: 11, stride: 29 * 2 + 4, andM: 0x7bef, xorM: 0x0000, rects: [{ l: 1, t: 1, r: 26, b: 9 }] },
   { name: "solid24_td_copy",  bpp: 24, w: 21, h: 13, stride: 21 * 3 + 5, andM: 0x000000, xorM: 0x11aa55, rects: [{ l: 2, t: 1, r: 10, b: 8 }, { l: 11, t: 5, r: 20, b: 12 }] },
   { name: "solid24_bu_xor",   bpp: 24, w: 17, h: 11, stride: -(17 * 3 + 3), andM: 0xffffff, xorM: 0x336699, rects: [{ l: 1, t: 2, r: 16, b: 10 }] },
   { name: "solid24_td_invert",bpp: 24, w: 25, h: 11, stride: 25 * 3 + 1, andM: 0xffffff, xorM: 0x55aa33, rects: [{ l: 1, t: 1, r: 23, b: 9 }] },
+  { name: "solid24_td_and",   bpp: 24, w: 21, h: 11, stride: 21 * 3 + 3, andM: 0x0f0f0f, xorM: 0x000000, rects: [{ l: 2, t: 1, r: 19, b: 10 }] },
 ];
 for (let i = 0; i < solidBppCases.length; i++) {
   const tc = solidBppCases[i];
@@ -248,9 +250,11 @@ const copyBppCases = [
   { name: "copy555_td_srccopy",   bpp: 15, w: 25, h: 15, dstStride: 25 * 2 + 6, srcW: 29, srcH: 19, srcStride: 29 * 2 + 4, l: 2, t: 1, r: 21, b: 13, ox: 2, oy: 1, rop2: 13 },
   { name: "copy555_bu_srcinvert", bpp: 15, w: 21, h: 13, dstStride: -(21 * 2 + 4), srcW: 27, srcH: 17, srcStride: -(27 * 2 + 6), l: 1, t: 2, r: 18, b: 11, ox: 1, oy: 2, rop2: 7 },
   { name: "copy555_td_srcand",    bpp: 15, w: 27, h: 13, dstStride: 27 * 2 + 4, srcW: 31, srcH: 17, srcStride: 31 * 2 + 6, l: 1, t: 1, r: 24, b: 11, ox: 2, oy: 1, rop2: 9 },
+  { name: "copy555_bu_srcand",    bpp: 15, w: 23, h: 11, dstStride: -(23 * 2 + 2), srcW: 27, srcH: 15, srcStride: -(27 * 2 + 4), l: 1, t: 1, r: 21, b: 10, ox: 1, oy: 2, rop2: 9 },
   { name: "copy16_td_srccopy",    bpp: 16, w: 25, h: 15, dstStride: 25 * 2 + 6, srcW: 29, srcH: 19, srcStride: 29 * 2 + 4, l: 2, t: 1, r: 21, b: 13, ox: 2, oy: 1, rop2: 13 },
   { name: "copy16_bu_srcinvert",  bpp: 16, w: 21, h: 13, dstStride: -(21 * 2 + 4), srcW: 27, srcH: 17, srcStride: -(27 * 2 + 6), l: 1, t: 2, r: 18, b: 11, ox: 1, oy: 2, rop2: 7 },
   { name: "copy16_td_srcand",     bpp: 16, w: 29, h: 13, dstStride: 29 * 2 + 4, srcW: 33, srcH: 17, srcStride: 33 * 2 + 6, l: 2, t: 1, r: 26, b: 12, ox: 1, oy: 2, rop2: 9 },
+  { name: "copy16_bu_srcand",     bpp: 16, w: 23, h: 11, dstStride: -(23 * 2 + 2), srcW: 27, srcH: 15, srcStride: -(27 * 2 + 4), l: 1, t: 1, r: 21, b: 10, ox: 1, oy: 2, rop2: 9 },
   { name: "copy24_td_srccopy",    bpp: 24, w: 23, h: 13, dstStride: 23 * 3 + 5, srcW: 27, srcH: 17, srcStride: 27 * 3 + 3, l: 1, t: 1, r: 20, b: 12, ox: 2, oy: 1, rop2: 13 },
   { name: "copy24_td_srcand",     bpp: 24, w: 23, h: 13, dstStride: 23 * 3 + 5, srcW: 27, srcH: 17, srcStride: 27 * 3 + 3, l: 2, t: 1, r: 21, b: 11, ox: 1, oy: 2, rop2: 9 },
   { name: "copy24_bu_srcinvert",  bpp: 24, w: 19, h: 11, dstStride: -(19 * 3 + 3), srcW: 23, srcH: 15, srcStride: -(23 * 3 + 5), l: 0, t: 1, r: 17, b: 10, ox: 1, oy: 1, rop2: 7 },
@@ -343,4 +347,4 @@ const report = {
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2));
 console.log(`PASS [H3_WINE_DIBDRV_LIB_PARITY] checks=${checks} blend=${blendCases.length} solid=${solidCases.length + solidBppCases.length} copy=${copyCases.length + copyBppCases.length} rops=${rops.length} pals=${palResults.length} imports=${importsList.length} invoked_imports=0 instances=1 wasm_bytes=${wasmBytes.length}`);
-console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=4 blend_32=4 blend_555=3 blend_565=4 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} solid_555=3 copy_rect_555=3 solid_16=2 copy_rect_16=3 solid_24=3 copy_rect_24=3 rops=${rops.length} pals=${palResults.length} imports=0`);
+console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=4 blend_32=4 blend_555=3 blend_565=4 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} solid_555=3 copy_rect_555=4 solid_16=3 copy_rect_16=4 solid_24=4 copy_rect_24=3 rops=${rops.length} pals=${palResults.length} imports=0`);

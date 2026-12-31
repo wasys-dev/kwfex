@@ -391,6 +391,158 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 20u && req.num_rects == 1u) {
+    /* Exact GDI MaskBlt 2-source + 1bpp MSB-first monochrome mask (mask_bit==1 ? src_fg : src_bg).
+     * Extra stdin payload after dst_buf: src_bg (src_len bytes) + mask (m_rb * h bytes, m_rb=(w+7)>>3). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int m_rb = (w + 7) >> 3;
+    const uint32_t m_len = (uint32_t)(m_rb * h);
+    uint8_t *bg_buf = (uint8_t *)malloc(src_len ? src_len : 1u);
+    uint8_t *m_buf = (uint8_t *)malloc(m_len ? m_len : 1u);
+    if (!bg_buf || !m_buf) {
+      free(bg_buf);
+      free(m_buf);
+      return 14;
+    }
+    if ((src_len > 0 && fread(bg_buf, 1, src_len, stdin) != src_len) ||
+        (m_len > 0 && fread(m_buf, 1, m_len, stdin) != m_len)) {
+      free(bg_buf);
+      free(m_buf);
+      return 15;
+    }
+    const uint32_t m_r0 = (req.dst.stride < 0) ? (uint32_t)((h - 1) * m_rb) : 0u;
+    const int32_t m_str = (req.dst.stride < 0) ? -m_rb : m_rb;
+    for (int y = 0; y < h; ++y) {
+      uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+      const uint32_t *fg32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+      const uint32_t *bg32 = (const uint32_t *)(bg_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+      const uint8_t *mrow = m_buf + m_r0 + (ptrdiff_t)y * m_str;
+      for (int x = 0; x < w; ++x) {
+        const uint32_t bit = (mrow[x >> 3] >> (7 - (x & 7))) & 1u;
+        d32[x] = bit ? fg32[x] : bg32[x];
+      }
+    }
+    free(bg_buf);
+    free(m_buf);
+  }
+  else if (req.variant == 21u && req.num_rects == 1u) {
+    /* Exact blend_stretch_565 (Wine Bresenham DDA RGB565 -> XRGB8888 constant alpha). */
+    const int dw = req.dst.width, dh = req.dst.height;
+    const int sw = req.src.width, sh = req.src.height;
+    const uint32_t ca = (uint32_t)req.source_constant_alpha;
+    const uint32_t ica = 255u - ca;
+    typedef struct { int err, a1, a2, len, st, i, s, d; } o_dda_t;
+    o_dda_t vp;
+    if (sh > dh) {
+      vp.err = 3 * dh - 2 * sh;
+      vp.a1 = 2 * dh - 2 * sh;
+      vp.a2 = 2 * dh;
+      vp.len = sh;
+      vp.st = 0;
+    } else {
+      vp.err = 3 * sh - 2 * dh;
+      vp.a1 = 2 * sh - 2 * dh;
+      vp.a2 = 2 * sh;
+      vp.len = dh;
+      vp.st = 1;
+    }
+    vp.i = vp.s = vp.d = 0;
+    for (int dy = 0; dy < dh; ++dy) {
+      int sy = vp.s;
+      if (vp.st) {
+        if (vp.err > 0) {
+          vp.s++;
+          vp.err += vp.a1;
+        } else {
+          vp.err += vp.a2;
+        }
+        vp.d++;
+        vp.i++;
+      } else {
+        sy = vp.s - 1;
+        while (vp.i < vp.len) {
+          int cs = vp.s++;
+          int last = (vp.i == vp.len - 1);
+          int emit = (vp.err > 0) || last;
+          if (vp.err > 0) {
+            vp.d++;
+            vp.err += vp.a1;
+          } else {
+            vp.err += vp.a2;
+          }
+          vp.i++;
+          if (emit) {
+            sy = cs;
+            break;
+          }
+        }
+      }
+      if (sy < 0) sy = 0;
+      else if (sy >= sh) sy = sh - 1;
+      const uint16_t *s16 = (const uint16_t *)(src_buf + src_row0 + (ptrdiff_t)sy * req.src.stride);
+      uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)dy * req.dst.stride);
+      o_dda_t hp;
+      if (sw > dw) {
+        hp.err = 3 * dw - 2 * sw;
+        hp.a1 = 2 * dw - 2 * sw;
+        hp.a2 = 2 * dw;
+        hp.len = sw;
+        hp.st = 0;
+      } else {
+        hp.err = 3 * sw - 2 * dw;
+        hp.a1 = 2 * sw - 2 * dw;
+        hp.a2 = 2 * sw;
+        hp.len = dw;
+        hp.st = 1;
+      }
+      hp.i = hp.s = hp.d = 0;
+      for (int dx = 0; dx < dw; ++dx) {
+        int sx = hp.s;
+        if (hp.st) {
+          if (hp.err > 0) {
+            hp.s++;
+            hp.err += hp.a1;
+          } else {
+            hp.err += hp.a2;
+          }
+          hp.d++;
+          hp.i++;
+        } else {
+          sx = hp.s - 1;
+          while (hp.i < hp.len) {
+            int cs = hp.s++;
+            int last = (hp.i == hp.len - 1);
+            int emit = (hp.err > 0) || last;
+            if (hp.err > 0) {
+              hp.d++;
+              hp.err += hp.a1;
+            } else {
+              hp.err += hp.a2;
+            }
+            hp.i++;
+            if (emit) {
+              sx = cs;
+              break;
+            }
+          }
+        }
+        if (sx < 0) sx = 0;
+        else if (sx >= sw) sx = sw - 1;
+        const uint32_t v = s16[sx];
+        const uint32_t r5 = (v >> 11) & 0x1fu;
+        const uint32_t g6 = (v >> 5) & 0x3fu;
+        const uint32_t b5 = v & 0x1fu;
+        const uint32_t sr = (r5 << 3) | (r5 >> 2);
+        const uint32_t sg = (g6 << 2) | (g6 >> 4);
+        const uint32_t sb = (b5 << 3) | (b5 >> 2);
+        const uint32_t dpx = d32[dx];
+        const uint32_t rb = (sb * ca + (dpx & 0xffu) * ica + 127u) / 255u;
+        const uint32_t rg = (sg * ca + ((dpx >> 8) & 0xffu) * ica + 127u) / 255u;
+        const uint32_t rr = (sr * ca + ((dpx >> 16) & 0xffu) * ica + 127u) / 255u;
+        d32[dx] = rb | (rg << 8) | (rr << 16);
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

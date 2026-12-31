@@ -34,7 +34,7 @@ extern uint32_t back_load_u8(uint64_t off);
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_u32")))
 extern uint32_t back_load_u32(uint64_t off);
 
-__attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))
+__attribute__((import_module("kwfex_backing_raw"), import_name("copy")))
 extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
 
 extern int32_t kwfex_z3e_rop_copy_32_v128(
