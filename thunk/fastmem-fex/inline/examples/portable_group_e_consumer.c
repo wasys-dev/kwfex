@@ -8855,21 +8855,29 @@ int32_t portable_gdi_cmd_batch_span2_guestva(
     return -KWFEX_GVA_ST_OVERFLOW;
   }
   if (cmd_count == 0) { *out_done_cmds = 0; return KWFEX_GVA_ST_OK; }
-  int32_t pf = kwfex_raw_preflight_read_span(cmds_va, (uint64_t)(uint32_t)cmd_count * 32u);
+  uint64_t cmd_bytes = (uint64_t)(uint32_t)cmd_count * 32u;
+  int32_t pf = kwfex_raw_preflight_read_span(cmds_va, cmd_bytes);
   if (pf != 0) { *out_done_cmds = 0; return pf; }
 
   uint64_t fb_bytes = (uint64_t)(uint32_t)fb_w * (uint64_t)(uint32_t)fb_h * 4u;
   kwfex_gva_span2_cache_t fb_cache;
   kwfex_gva_span2_cache_init(&fb_cache, fb_va, fb_va + fb_bytes, 131072u);
-  kwfex_gva_surf2d_cache_t src_cache;
+  kwfex_gva_surf2d_cache_t src_cache, cmd_cache;
   kwfex_gva_surf2d_cache_init(&src_cache, 0u);
+  kwfex_gva_surf2d_cache_init(&cmd_cache, cmds_va + cmd_bytes);
   uint64_t cached_src_base = 0u;
 
   _Alignas(16) uint32_t row_d[256], row_s[256];
   for (int32_t ci = 0; ci < cmd_count; ci++) {
     uint8_t cb[32];
-    int32_t rc = gva_read_bytes_checked(cmds_va + (uint64_t)(uint32_t)ci * 32u, cb, 32);
-    if (rc != 0) { *out_done_cmds = ci; return rc; }
+    uint64_t cmd_va = cmds_va + (uint64_t)(uint32_t)ci * 32u;
+    uint64_t cmd_off = 0u;
+    int32_t rc = 0;
+    if (kwfex_gva_surf2d_cache_read(&cmd_cache, cmd_va, 32, &cmd_off) == 32) {
+      kwfex_back_copy_b2p(cb, cmd_off, 32);
+    } else if ((rc = gva_read_bytes_checked(cmd_va, cb, 32)) != 0) {
+      *out_done_cmds = ci; return rc;
+    }
     uint32_t op = load_le32_u8(cb + 0);
     int32_t dx = (int32_t)load_le32_u8(cb + 4);
     int32_t dy = (int32_t)load_le32_u8(cb + 8);
@@ -9007,13 +9015,21 @@ int32_t portable_zbuf_tex_tri_batch_guestva(
   kwfex_gva_span2_cache_init(&c_cache, color_va, color_va + col_bytes, 65536u);
   kwfex_gva_span2_cache_init(&z_cache, zbuf_va, zbuf_va + z_bytes, 65536u);
   kwfex_gva_span2_cache_init(&t_cache, tex_va, tex_va + tex_bytes, 65536u);
+  kwfex_gva_surf2d_cache_t tri_cache;
+  kwfex_gva_surf2d_cache_init(&tri_cache, tris_va + tri_bytes);
   int32_t tw_mask = tex_w - 1, th_mask = tex_h - 1;
   int32_t drawn = 0;
 
   for (int32_t ti = 0; ti < tri_count; ti++) {
     uint8_t tb[64];
-    int32_t rc = gva_read_bytes_checked(tris_va + (uint64_t)(uint32_t)ti * 64u, tb, 64);
-    if (rc != 0) { *out_px_drawn = drawn; return rc; }
+    uint64_t tri_va = tris_va + (uint64_t)(uint32_t)ti * 64u;
+    uint64_t tri_off = 0u;
+    int32_t rc = 0;
+    if (kwfex_gva_surf2d_cache_read(&tri_cache, tri_va, 64, &tri_off) == 64) {
+      kwfex_back_copy_b2p(tb, tri_off, 64);
+    } else if ((rc = gva_read_bytes_checked(tri_va, tb, 64)) != 0) {
+      *out_px_drawn = drawn; return rc;
+    }
     int32_t x0 = (int32_t)load_le32_u8(tb + 0),  y0 = (int32_t)load_le32_u8(tb + 4);
     int32_t z0 = (int32_t)load_le32_u8(tb + 8),  u0 = (int32_t)load_le32_u8(tb + 12), v0 = (int32_t)load_le32_u8(tb + 16);
     int32_t x1 = (int32_t)load_le32_u8(tb + 20), y1 = (int32_t)load_le32_u8(tb + 24);
