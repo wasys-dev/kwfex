@@ -530,6 +530,81 @@ __attribute__((unused)) static inline int32_t kwfex_gva_atomic_cmpxchg_u64(uint6
   return kwfex_raw_atomic_cmpxchg_u64(va, expected, desired, out_old);
 }
 
+/* ============================================================================
+ * 9. Local-Register 2D Surface Page-Slice Cache (Pure Wasm Locals — Zero Globals!)
+ *    Caches a single contiguous coalesced GuestVA read or write span inside a
+ *    caller-local struct for the duration of one function call. Automatically
+ *    discarded on return so SMC/mprotect/COW safety is 100% preserved.
+ *    Eliminates repeated page_slice_* helper calls across consecutive 2D rows
+ *    of small glyphs, icons, and sprites sharing the same 4..64 KiB span.
+ * ============================================================================ */
+typedef struct {
+  uint64_t base_va;
+  uint64_t end_va;
+  uint64_t back_off;
+  uint64_t rem_hint;
+} kwfex_gva_surf2d_cache_t;
+
+__attribute__((unused)) static inline void kwfex_gva_surf2d_cache_init(
+    kwfex_gva_surf2d_cache_t *c, uint64_t surf_end_va) {
+  c->base_va = 0u;
+  c->end_va = 0u;
+  c->back_off = 0u;
+  c->rem_hint = surf_end_va;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_surf2d_cache_write(
+    kwfex_gva_surf2d_cache_t *c, uint64_t row_va, int32_t row_bytes, uint64_t *out_off) {
+  if (row_bytes <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+  uint64_t ulen = (uint64_t)(uint32_t)row_bytes;
+  if (row_va >= c->base_va && row_va < c->end_va && ulen <= (c->end_va - row_va)) {
+    *out_off = c->back_off + (row_va - c->base_va);
+    return row_bytes;
+  }
+  uint64_t ask = ulen;
+  if (c->rem_hint > row_va) {
+    uint64_t left = c->rem_hint - row_va;
+    if (left > ask) ask = left < 65536u ? left : 65536u;
+  }
+  uint64_t off = 0u;
+  int32_t n = kwfex_raw_page_slice_write_span(row_va, (int32_t)ask, &off);
+  if (n <= 0) return 0;
+  c->base_va = row_va;
+  c->end_va = row_va + (uint64_t)(uint32_t)n;
+  c->back_off = off;
+  if (ulen <= (uint64_t)(uint32_t)n) {
+    *out_off = off;
+    return row_bytes;
+  }
+  return 0;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_surf2d_cache_read(
+    kwfex_gva_surf2d_cache_t *c, uint64_t row_va, int32_t row_bytes, uint64_t *out_off) {
+  if (row_bytes <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+  uint64_t ulen = (uint64_t)(uint32_t)row_bytes;
+  if (row_va >= c->base_va && row_va < c->end_va && ulen <= (c->end_va - row_va)) {
+    *out_off = c->back_off + (row_va - c->base_va);
+    return row_bytes;
+  }
+  uint64_t ask = ulen;
+  if (c->rem_hint > row_va) {
+    uint64_t left = c->rem_hint - row_va;
+    if (left > ask) ask = left < 65536u ? left : 65536u;
+  }
+  uint64_t off = 0u;
+  int32_t n = kwfex_raw_page_slice_read_span(row_va, (int32_t)ask, &off);
+  if (n <= 0) return 0;
+  c->base_va = row_va;
+  c->end_va = row_va + (uint64_t)(uint32_t)n;
+  c->back_off = off;
+  if (ulen <= (uint64_t)(uint32_t)n) {
+    *out_off = off;
+    return row_bytes;
+  }
+  return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

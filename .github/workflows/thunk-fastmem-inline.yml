@@ -323,6 +323,9 @@ jobs:
             --export=portable_freetype_pixman_text_lto_guestva \
             --export=portable_utf8_to_utf16le_guestva \
             --export=portable_atomic_cmd_ring_guestva \
+            --export=portable_freetype_pixman_text_cached_lto_guestva \
+            --export=portable_sprite_batch_rgba_guestva \
+            --export=portable_sprite_batch_rgba_cached_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -557,6 +560,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/freetype-lto-utf16-cmdring-report.json | tee out/freetype-lto-utf16-cmdring-summary.txt
           cat out/freetype-lto-utf16-cmdring-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_surf2d_cache_sprite_batch.mjs
+          node thunk/fastmem-fex/inline/test_surf2d_cache_sprite_batch.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/surf2d-cache-sprite-batch-report.json | tee out/surf2d-cache-sprite-batch-summary.txt
+          cat out/surf2d-cache-sprite-batch-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat

@@ -8348,3 +8348,172 @@ int32_t portable_atomic_cmd_ring_guestva(
       (rc = kwfex_gva_atomic_load_u32(ring_va + 16u, out_wraps)) != 0) return rc;
   return KWFEX_GVA_ST_OK;
 }
+
+/* ============================================================================
+ * Local-Register 2D Surface Page-Slice Cache Benchmarks
+ * (Z3_SURF2D_CACHE_SPRITE_BATCH_CHECK):
+ *   1. portable_freetype_pixman_text_cached_lto_guestva
+ *   2. portable_sprite_batch_rgba_guestva (uncached per-row slice lookup)
+ *   3. portable_sprite_batch_rgba_cached_guestva (kwfex_gva_surf2d_cache_t!)
+ * ============================================================================ */
+int32_t portable_freetype_pixman_text_cached_lto_guestva(
+    uint64_t fb_va, int32_t fb_w, int32_t fb_h,
+    int32_t n_glyphs, uint32_t fg_rgba) {
+  if (fb_w <= 0 || fb_h <= 0 || n_glyphs < 0 || n_glyphs > 256) return -KWFEX_GVA_ST_OVERFLOW;
+  if (n_glyphs == 0) return KWFEX_GVA_ST_OK;
+  uint64_t fb_bytes = (uint64_t)(uint32_t)fb_w * (uint64_t)(uint32_t)fb_h * 4u;
+  int32_t pf = kwfex_raw_preflight_write_span(fb_va, fb_bytes);
+  if (pf != 0) return pf;
+
+  kwfex_gva_surf2d_cache_t fb_cache;
+  kwfex_gva_surf2d_cache_init(&fb_cache, fb_va + fb_bytes);
+
+  uint32_t fr = fg_rgba & 0xffu;
+  uint32_t fg = (fg_rgba >> 8) & 0xffu;
+  uint32_t fb = (fg_rgba >> 16) & 0xffu;
+  uint8_t glyph[1024];
+  uint32_t row_px[32];
+
+  for (int32_t g = 0; g < n_glyphs; g++) {
+    z3_raster_glyph_32x32(glyph, (uint32_t)g);
+    int32_t gx = (g & 7) * 32;
+    int32_t gy = ((g >> 3) & 3) * 32;
+    for (int32_t r = 0; r < 32; r++) {
+      int32_t dy = gy + r;
+      if (dy < 0 || dy >= fb_h) continue;
+      int32_t x0 = gx < 0 ? 0 : gx;
+      int32_t x1 = (gx + 32) > fb_w ? fb_w : (gx + 32);
+      int32_t w = x1 - x0;
+      if (w <= 0) continue;
+      uint64_t row_va = fb_va + ((uint64_t)(uint32_t)dy * (uint64_t)(uint32_t)fb_w + (uint64_t)(uint32_t)x0) * 4u;
+      uint64_t ro = 0u;
+      int32_t hit = kwfex_gva_surf2d_cache_write(&fb_cache, row_va, w * 4, &ro);
+      if (hit == w * 4) {
+        kwfex_back_copy_b2p(row_px, ro, w * 4);
+      } else {
+        int32_t rc = gva_read_bytes_checked(row_va, (uint8_t *)row_px, w * 4);
+        if (rc != 0) return rc;
+      }
+      const uint8_t *gp = glyph + r * 32 + (x0 - gx);
+      for (int32_t x = 0; x < w; x++) {
+        uint32_t a = gp[x];
+        if (a == 0u) continue;
+        uint32_t inv = 255u - a;
+        uint32_t dst = row_px[x];
+        uint32_t nr = (fr * a + (dst & 0xffu) * inv + 127u) / 255u;
+        uint32_t ng = (fg * a + ((dst >> 8) & 0xffu) * inv + 127u) / 255u;
+        uint32_t nb = (fb * a + ((dst >> 16) & 0xffu) * inv + 127u) / 255u;
+        row_px[x] = nr | (ng << 8) | (nb << 16) | 0xff000000u;
+      }
+      if (hit == w * 4) {
+        kwfex_back_copy_p2b(ro, row_px, w * 4);
+      } else {
+        int32_t rc = gva_write_bytes_checked(row_va, (const uint8_t *)row_px, w * 4);
+        if (rc != 0) return rc;
+      }
+    }
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+static void z3_blend_sprite_row_16(uint32_t dst_row[16], const uint32_t src_row[16]) {
+#ifdef __wasm_simd128__
+  v128_t c127 = wasm_i16x8_splat(127);
+  v128_t c255 = wasm_i16x8_splat(255);
+  v128_t m_a = wasm_i32x4_splat((int32_t)0xff000000u);
+  for (int32_t p = 0; p < 16; p += 2) {
+    v128_t sv = wasm_v128_load(src_row + p); /* low 2 px used */
+    v128_t dv = wasm_v128_load(dst_row + p);
+    v128_t s16 = wasm_u16x8_extend_low_u8x16(sv);
+    v128_t d16 = wasm_u16x8_extend_low_u8x16(dv);
+    v128_t a16 = wasm_i8x16_shuffle(s16, s16, 6,7,6,7,6,7,6,7, 14,15,14,15,14,15,14,15);
+    v128_t inv = wasm_i16x8_sub(c255, a16);
+    v128_t num = wasm_i16x8_add(wasm_i16x8_add(wasm_i16x8_mul(s16, a16), wasm_i16x8_mul(d16, inv)), c127);
+    /* Exact unsigned divide by 255 for 0 <= num <= 65152: ((num + 1) + ((num + 1) >> 8)) >> 8 */
+    v128_t t = wasm_i16x8_add(num, wasm_i16x8_splat(1));
+    v128_t q = wasm_u16x8_shr(wasm_i16x8_add(t, wasm_u16x8_shr(t, 8)), 8);
+    v128_t out8 = wasm_v128_or(wasm_u8x16_narrow_i16x8(q, q), m_a);
+    _Alignas(16) uint32_t tmp[4];
+    wasm_v128_store(tmp, out8);
+    dst_row[p + 0] = tmp[0];
+    dst_row[p + 1] = tmp[1];
+  }
+#else
+  for (int32_t p = 0; p < 16; p++) {
+    uint32_t s = src_row[p], d = dst_row[p];
+    uint32_t a = (s >> 24) & 0xffu, inv = 255u - a;
+    uint32_t nr = ((s & 0xffu) * a + (d & 0xffu) * inv + 127u) / 255u;
+    uint32_t ng = (((s >> 8) & 0xffu) * a + ((d >> 8) & 0xffu) * inv + 127u) / 255u;
+    uint32_t nb = (((s >> 16) & 0xffu) * a + ((d >> 16) & 0xffu) * inv + 127u) / 255u;
+    dst_row[p] = nr | (ng << 8) | (nb << 16) | 0xff000000u;
+  }
+#endif
+}
+
+static int32_t sprite_batch_impl(
+    uint64_t fb_va, int32_t fb_w, int32_t fb_h,
+    uint64_t atlas_va, int32_t n_sprites,
+    uint64_t pos_va, int32_t use_cache) {
+  if (fb_w < 16 || fb_h < 16 || n_sprites < 0 || n_sprites > 1024) return -KWFEX_GVA_ST_OVERFLOW;
+  if (n_sprites == 0) return KWFEX_GVA_ST_OK;
+  uint64_t fb_bytes = (uint64_t)(uint32_t)fb_w * (uint64_t)(uint32_t)fb_h * 4u;
+  uint64_t at_bytes = (uint64_t)(uint32_t)n_sprites * 1024u;
+  uint64_t pos_bytes = (uint64_t)(uint32_t)n_sprites * 8u;
+  int32_t pf = kwfex_raw_preflight_write_span(fb_va, fb_bytes);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(atlas_va, at_bytes);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(pos_va, pos_bytes);
+  if (pf != 0) return pf;
+
+  kwfex_gva_surf2d_cache_t fb_cache, at_cache;
+  kwfex_gva_surf2d_cache_init(&fb_cache, fb_va + fb_bytes);
+  kwfex_gva_surf2d_cache_init(&at_cache, atlas_va + at_bytes);
+
+  _Alignas(16) uint32_t dst_row[16], src_row[16];
+  for (int32_t s = 0; s < n_sprites; s++) {
+    uint8_t pb[8];
+    int32_t rc = gva_read_bytes_checked(pos_va + (uint64_t)(uint32_t)s * 8u, pb, 8);
+    if (rc != 0) return rc;
+    int32_t sx = (int32_t)load_le32_u8(pb + 0);
+    int32_t sy = (int32_t)load_le32_u8(pb + 4);
+    if (sx < 0 || sy < 0 || sx + 16 > fb_w || sy + 16 > fb_h) return -KWFEX_GVA_ST_OVERFLOW;
+
+    uint64_t sp_base = atlas_va + (uint64_t)(uint32_t)s * 1024u;
+    for (int32_t r = 0; r < 16; r++) {
+      uint64_t s_va = sp_base + (uint64_t)(uint32_t)(r * 64);
+      uint64_t d_va = fb_va + ((uint64_t)(uint32_t)(sy + r) * (uint64_t)(uint32_t)fb_w + (uint64_t)(uint32_t)sx) * 4u;
+      uint64_t so = 0u, d_off = 0u;
+      int32_t sh = 0, dh = 0;
+      if (use_cache) {
+        sh = kwfex_gva_surf2d_cache_read(&at_cache, s_va, 64, &so);
+        dh = kwfex_gva_surf2d_cache_write(&fb_cache, d_va, 64, &d_off);
+      } else {
+        sh = kwfex_raw_page_slice_read_span(s_va, 64, &so);
+        dh = kwfex_raw_page_slice_write_span(d_va, 64, &d_off);
+      }
+      if (sh >= 64) kwfex_back_copy_b2p(src_row, so, 64);
+      else if ((rc = gva_read_bytes_checked(s_va, (uint8_t *)src_row, 64)) != 0) return rc;
+      if (dh >= 64) kwfex_back_copy_b2p(dst_row, d_off, 64);
+      else if ((rc = gva_read_bytes_checked(d_va, (uint8_t *)dst_row, 64)) != 0) return rc;
+
+      z3_blend_sprite_row_16(dst_row, src_row);
+
+      if (dh >= 64) kwfex_back_copy_p2b(d_off, dst_row, 64);
+      else if ((rc = gva_write_bytes_checked(d_va, (const uint8_t *)dst_row, 64)) != 0) return rc;
+    }
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_sprite_batch_rgba_guestva(
+    uint64_t fb_va, int32_t fb_w, int32_t fb_h,
+    uint64_t atlas_va, int32_t n_sprites, uint64_t pos_va) {
+  return sprite_batch_impl(fb_va, fb_w, fb_h, atlas_va, n_sprites, pos_va, 0);
+}
+
+int32_t portable_sprite_batch_rgba_cached_guestva(
+    uint64_t fb_va, int32_t fb_w, int32_t fb_h,
+    uint64_t atlas_va, int32_t n_sprites, uint64_t pos_va) {
+  return sprite_batch_impl(fb_va, fb_w, fb_h, atlas_va, n_sprites, pos_va, 1);
+}
