@@ -225,6 +225,22 @@
       "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, spans_va:i64, count:i32) -> i32",
       "impl": "batched horizontal-span / rasterized-polygon-edge fill ({x,y,len,color} 16B descriptors, stack-cached <=64 + >64 streaming, exact dst/spans alias reject, atomic Phase-1 preflight, pure v128/back_fill_b)"
     },
+    "kwfex_z3e_text_aa_8_to_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_mask_va:i64, m_stride:i32, w:i32, h:i32, fg_color:i32) -> i32",
+      "impl": "8-bit grayscale AA glyph mask -> 32-bit BGRA/XRGB (gva_dual_cursor_t + atomic 2D preflight + 8 px/iter v128, m==0 preserves dst byte 3, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_text_mono_1_to_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_bits_va:i64, b_stride:i32, bit_offset:i32, w:i32, h:i32, fg_color:i32, bg_color:i32, opaque:i32) -> i32",
+      "impl": "1-bit MSB-first monochrome glyph bitmap -> 32-bit dst (opaque/transparent, arbitrary bit_offset, gva_dual_cursor_t + atomic 2D preflight + 8 px/iter v128.bitselect, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_text_lcd_subpixel_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_mask_va:i64, m_stride:i32, w:i32, h:i32, fg_color:i32, mask_bpp:i32) -> i32",
+      "impl": "ClearType/LCD 3-channel RGB subpixel glyph mask -> 32-bit dst (mask_bpp=3 packed BGR via i8x16.swizzle + gva_dual_cursor_t, mask_bpp=4 XRGB via draw_subpixel_glyph_8888_v128, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_gradient_fill_rect_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, c0_bgra:i32, c1_bgra:i32, mode:i32) -> i32",
+      "impl": "Windows GdiGradientFill horizontal (mode=0) & vertical (mode=1) 32-bit linear RGB interpolation (Q16 fixed-point pure v128 / back_fill_b, atomic 2D preflight, 0 extract/replace_lane)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"

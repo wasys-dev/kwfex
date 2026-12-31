@@ -1360,6 +1360,10 @@ jobs:
             --export=kwfex_z3e_copy_rect_24 \
             --export=kwfex_z3e_unpremul_alpha_32 \
             --export=kwfex_z3e_batch_hline_32 \
+            --export=kwfex_z3e_text_aa_8_to_32 \
+            --export=kwfex_z3e_text_mono_1_to_32 \
+            --export=kwfex_z3e_text_lcd_subpixel_32 \
+            --export=kwfex_z3e_gradient_fill_rect_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
@@ -1454,6 +1458,13 @@ jobs:
             --out-d "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
             --report "$OUT/emit-report-multi-z3e-v128-up64-c2.json"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --max-span-pages=16 \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            --report "$OUT/emit-report-multi-z3e-v128-up32-c2.json"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm"
           # Honest WAT SIMD audit directly on unified multi-op C2 binary (proves zero extract_lane/replace_lane scalarization!)
           wasm2wat --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" > "$RUNNER_TEMP/multi_z3e_v128.wat"
           python3 - "$RUNNER_TEMP/multi_z3e_v128.wat" "$OUT/multi-z3e-simd-audit.json" <<'PY'
@@ -1712,6 +1723,11 @@ jobs:
             "$OUT/multi-z3e-v128-c2-report.json" \
             "$RUNNER_TEMP/wine_text_oracle_gcc" \
             "$RUNNER_TEMP/wine_rb_pal4_oracle_gcc"
+          node --check "$ICD/test_h3_text_gradient_parity.mjs"
+          node "$ICD/test_h3_text_gradient_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-text-gradient-parity.json"
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
@@ -1812,6 +1828,7 @@ jobs:
              "$ICD/native_inline_oracle.c" "$ICD/group_f_private_unit.c" \
              "$ICD/group_e_hoisted_unit.c" "$ICD/group_e_z3_wine_unit.c" "$ICD/group_e_z3_wine_simd_aux.c" \
              "$ICD/group_e_z3_wine_multi_exports.c" "$ICD/test_multi_z3e_v128_c2.mjs" \
+             "$ICD/test_h3_text_gradient_parity.mjs" \
              "$ICD/kwfex_wine_dib_multi_z3e_exports.json" \
              "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
              "$ICD/bench_matrix_v8.mjs" "$ICD/test_group_e_z3_wine.mjs" "$ICD/bench_multisize_wine.mjs" \
