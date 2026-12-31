@@ -108,7 +108,15 @@ class MockHost {
         tlb_r_base: () => this.tlbRBase,
         tlb_w_base: () => this.tlbWBase,
         tlb_valid: () => this.tlbValid,
-        load_u8: () => 0, load_u16: () => 0, load_u32: () => 0, load_u64: () => 0n,
+        load_u8: (va) => {
+          const base = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+          const p = this.pages.get(base);
+          if (!p) { this.lastStatus = 1; return 0; }
+          this.fillTlb(base, false);
+          this.lastStatus = 0;
+          return new Uint8Array(this.memory.buffer)[Number(p.off + (BigInt.asUintN(64, BigInt(va)) & PAGE_MASK))];
+        },
+        load_u16: () => 0, load_u32: () => 0, load_u64: () => 0n,
         store_u8: () => { this.storeCalls++; return 1; },
         store_u16: () => { this.storeCalls++; return 1; },
         store_u32: () => { this.storeCalls++; return 1; },
@@ -117,10 +125,11 @@ class MockHost {
         check_write: (va) => {
           const base = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
           const p = this.pages.get(base);
-          if (!p) return -1;
-          if (p.cowRo) return -5;
-          if (p.codeMarked) return -6;
+          if (!p) { this.lastStatus = 1; return 1; }
+          if (p.cowRo) { this.lastStatus = 5; return 5; }
+          if (p.codeMarked) { this.lastStatus = 6; return 6; }
           this.fillTlb(base, true);
+          this.lastStatus = 0;
           return 0;
         },
       },
