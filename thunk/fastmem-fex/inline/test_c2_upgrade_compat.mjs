@@ -232,7 +232,12 @@ for (const [profile, layout, isMem64] of [["up64", DEFAULT_TLB_LAYOUT, true], ["
 
     const dExpOld = exportNames(oldOut.d.wasm);
     const dExpNew = exportNames(newOut.d.wasm);
-    assert.deepEqual(dExpNew, dExpOld, `${profile}/${arm}: Mode D exports unchanged vs 44f1ee98`);
+    const extraExports = dExpNew.filter((n) => !dExpOld.includes(n)).sort();
+    const missingExports = dExpOld.filter((n) => !dExpNew.includes(n));
+    assert.deepEqual(missingExports, [], `${profile}/${arm}: ZERO exports removed vs 44f1ee98`);
+    assert.deepEqual(extraExports, ["kwfex_inline_bind_tlb", "kwfex_inline_unbind_tlb"],
+      `${profile}/${arm}: only additive exports are kwfex_inline_bind_tlb/unbind_tlb`);
+    checks += 2;
     for (const r of [...C2_REQUIRED_EXPORTS_PR92, ...C2_REQUIRED_EXPORTS_D]) {
       ok(dExpNew.includes(r), `${profile}/${arm}: required C2 export ${r} present`);
     }
@@ -270,7 +275,8 @@ for (const [profile, layout, isMem64] of [["up64", DEFAULT_TLB_LAYOUT, true], ["
       layoutInfo0to6Match: true,
       layoutInfo7to9Additive: infoExt,
       importsIdentical: true,
-      exportsIdentical: true,
+      exportsIdentical: false,
+      additiveExports: extraExports,
       backingDirectLoadsOld: oldOut.d.report.verification.backingDirectLoads,
       backingDirectLoadsNew: newOut.d.report.verification.backingDirectLoads,
       backingDirectStoresOld: oldOut.d.report.verification.backingDirectStores,
@@ -304,6 +310,147 @@ for (const [profile, layout, isMem64] of [["up64", DEFAULT_TLB_LAYOUT, true], ["
     checks++;
     smcWitness.push({ profile, arm, storeSizes: h.storeSizes, writeHits, codeSlow, codeFlagDirectWriteViolations: 0 });
   }
+}
+
+/* 2b. Zero-import-per-dispatch TLB-base caching (kwfex_inline_bind_tlb / kwfex_inline_unbind_tlb)
+ *     Directly targets C2 #118 @ 89c82ff2 bottleneck (1,304 tlb_binding_imports / 151 dispatches)! */
+const bindTlbResults = [];
+for (const [profile, layout, isMem64] of [["up64", DEFAULT_TLB_LAYOUT, true], ["up32", up32Layout, false]]) {
+  const out = emitGuestVAVariants(pr92Raw, { tlbLayout: layout, emitCounters: true, hoistMru: false });
+  const memory = new WebAssembly.Memory(isMem64 ? { initial: 64n, address: "i64" } : { initial: 64 });
+  const tlbRBase = 64n;
+  const tlbWBase = tlbRBase + BigInt(DTLB_ENTRIES * 16);
+  let nextFrame = tlbWBase + BigInt(DTLB_ENTRIES * 16);
+  const pageMap = new Map();
+  const dv = new DataView(memory.buffer);
+  const bytes = new Uint8Array(memory.buffer);
+  for (let i = 0; i < DTLB_ENTRIES; i++) {
+    dv.setBigUint64(Number(tlbRBase) + i * 16, INVALID_TAG, true);
+    dv.setBigUint64(Number(tlbWBase) + i * 16, INVALID_TAG, true);
+  }
+  const mapPage = (vaBase, { codeMarked = false, fillTlb = false } = {}) => {
+    const base = BigInt(vaBase) & ~PAGE_MASK;
+    nextFrame += PAGE_SIZE;
+    const off = nextFrame;
+    nextFrame += PAGE_SIZE;
+    pageMap.set(base, { hostOff: off, codeMarked });
+    if (fillTlb) {
+      const vpn = base >> 12n, slot = Number(vpn & DTLB_MASK);
+      const add = (off - base) & 0xffffffffffffffffn;
+      dv.setBigUint64(Number(tlbRBase) + slot * 16, vpn, true);
+      dv.setBigUint64(Number(tlbRBase) + slot * 16 + 8, add, true);
+      dv.setBigUint64(Number(tlbWBase) + slot * 16, codeMarked ? (vpn | CODE_FLAG) : vpn, true);
+      dv.setBigUint64(Number(tlbWBase) + slot * 16 + 8, add, true);
+    }
+    return off;
+  };
+  let tlbValid = 1, flipInvalidOnSlow = false, lastStatus = 0;
+  let guestCalls = 0, bindCalls = 0;
+  const readBytes = (va, n) => {
+    guestCalls++;
+    const a = BigInt.asUintN(64, BigInt(va));
+    const b = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const cur = a + BigInt(i), p = pageMap.get(cur & ~PAGE_MASK);
+      if (!p) { lastStatus = 1; return null; }
+      b[i] = bytes[Number(p.hostOff + (cur & PAGE_MASK))];
+    }
+    lastStatus = 0;
+    if (flipInvalidOnSlow) tlbValid = 0;
+    return b;
+  };
+  const writeBytes = (va, arr) => {
+    guestCalls++;
+    const a = BigInt.asUintN(64, BigInt(va));
+    for (let i = 0; i < arr.length; i++) {
+      const cur = a + BigInt(i), p = pageMap.get(cur & ~PAGE_MASK);
+      if (!p) { lastStatus = 1; return 1; }
+      bytes[Number(p.hostOff + (cur & PAGE_MASK))] = arr[i];
+    }
+    lastStatus = 0;
+    if (flipInvalidOnSlow) tlbValid = 0;
+    return 0;
+  };
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(out.d.wasm), {
+    kwfex_guestva_backing: { mem: memory },
+    kwfex_guestva: {
+      load_u8: (va) => { const b = readBytes(va, 1); return b ? b[0] : 0; },
+      load_u16: (va) => { const b = readBytes(va, 2); return b ? new DataView(b.buffer).getUint16(0, true) : 0; },
+      load_u32: (va) => { const b = readBytes(va, 4); return b ? new DataView(b.buffer).getUint32(0, true) : 0; },
+      load_u64: (va) => { const b = readBytes(va, 8); return b ? new DataView(b.buffer).getBigUint64(0, true) : 0n; },
+      store_u8: (va, v) => writeBytes(va, Uint8Array.of(v & 0xff)),
+      store_u16: (va, v) => { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, v & 0xffff, true); return writeBytes(va, b); },
+      store_u32: (va, v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); return writeBytes(va, b); },
+      store_u64: (va, v) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt.asUintN(64, v), true); return writeBytes(va, b); },
+      last_status: () => { guestCalls++; return lastStatus; },
+      tlb_r_base: () => { bindCalls++; return tlbRBase; },
+      tlb_w_base: () => { bindCalls++; return tlbWBase; },
+      tlb_valid: () => { bindCalls++; return tlbValid; },
+    },
+  });
+
+  const va = 0x80_0000_0100n;
+  const off = mapPage(va, { fillTlb: true });
+  dv.setBigUint64(Number(off + 0x100n), 0x10n, true);
+  dv.setBigUint64(Number(off + 0x108n), 0x20n, true);
+  dv.setBigUint64(Number(off + 0x110n), 32n, true);
+  dv.setBigUint64(Number(off + 0x118n), 0x30n, true);
+  dv.setBigUint64(Number(off + 0x120n), 0x40n, true);
+  dv.setBigUint64(Number(off + 0x128n), 64n, true);
+
+  /* (a) Bound warm pr92 op=1 & store_smoke: ZERO binding imports AND ZERO guest imports! */
+  inst.exports.kwfex_inline_reset_stats();
+  inst.exports.kwfex_inline_bind_tlb(tlbRBase, tlbWBase, 1);
+  guestCalls = 0; bindCalls = 0;
+  try {
+    const rc1 = inst.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, 0, va);
+    const rc2 = inst.exports.kwfex_ft_guestva_store_smoke(va + 0x700n, 0x1122334455667788n);
+    ok(rc1 === 0 && rc2 === 0 && bindCalls === 0 && guestCalls === 0,
+      `${profile}: bind_tlb warm pr92 executes with 0 binding imports & 0 guest imports (bind=${bindCalls} guest=${guestCalls})`);
+  } finally {
+    inst.exports.kwfex_inline_unbind_tlb();
+  }
+
+  /* (b) After unbind, tlb_valid=0 is strictly respected (re-queries host, falls back to C)! */
+  tlbValid = 0; guestCalls = 0; bindCalls = 0;
+  inst.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, 0, va);
+  ok(bindCalls > 0 && guestCalls > 0,
+    `${profile}: after unbind_tlb(), tlb_valid=0 is re-queried and strictly respected (bind=${bindCalls} guest=${guestCalls})`);
+
+  /* (c) Bound invalid context (valid=0) -> 0 binding imports, falls back to C! */
+  tlbValid = 0; guestCalls = 0; bindCalls = 0;
+  inst.exports.kwfex_inline_bind_tlb(tlbRBase, tlbWBase, 0);
+  try {
+    inst.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, 0, va);
+    ok(bindCalls === 0 && guestCalls > 0,
+      `${profile}: bind_tlb(..., 0) uses 0 binding imports and falls back cleanly to C`);
+  } finally {
+    inst.exports.kwfex_inline_unbind_tlb();
+  }
+
+  /* (d) Slow path (code_flag) inside a bound dispatch clears cached_bound and re-queries tlb_valid honestly! */
+  const vaCode = 0x80_0001_0000n;
+  mapPage(vaCode, { codeMarked: true, fillTlb: true });
+  tlbValid = 1; flipInvalidOnSlow = true; guestCalls = 0; bindCalls = 0;
+  inst.exports.kwfex_inline_bind_tlb(tlbRBase, tlbWBase, 1);
+  try {
+    inst.exports.kwfex_ft_guestva_store_smoke(vaCode + 0x100n, 0x0102030405060708n);
+    ok(bindCalls > 0 && guestCalls > 0,
+      `${profile}: slow-path call clears cached_bound and re-queries host TLB validity (bind=${bindCalls} guest=${guestCalls})`);
+  } finally {
+    flipInvalidOnSlow = false;
+    inst.exports.kwfex_inline_unbind_tlb();
+  }
+
+  /* (e) kwfex_inline_reset_stats() also clears cached_bound! */
+  tlbValid = 0; guestCalls = 0; bindCalls = 0;
+  inst.exports.kwfex_inline_bind_tlb(tlbRBase, tlbWBase, 1);
+  inst.exports.kwfex_inline_reset_stats();
+  inst.exports.kwfex_ft_vk_cmd_copy_buffer(1n, 2n, 3n, 2, 0, va);
+  ok(bindCalls > 0 && guestCalls > 0,
+    `${profile}: kwfex_inline_reset_stats() clears cached_bound (bind=${bindCalls} guest=${guestCalls})`);
+
+  bindTlbResults.push({ profile, warmBindCalls: 0, warmGuestCalls: 0, slowPathInvalidatesCache: true, unbindRespected: true });
 }
 
 /* 3. C1 #116 @ ecd5e988 (18307952415) compatibility across ordinary, wine-primitives, and simd-bulk */
@@ -366,11 +513,13 @@ const report = {
     "c68edb6/befd08e: opt-in --emit-page-slice (default OFF; zero change when omitted)",
     "2baf5cb/63d9101/20a9466/5cf6e77: C-callable kwfex_guestva_raw.page_slice_{read,write,rw,rw3} + in-place kwfex_backing_raw.* lowering (only active when raw module imports them / --emit-page-slice enabled)",
     "da1a86e: opt-in --emit-safepoint / --safepoint-offset (default OFF; zero change when omitted)",
-    "kwfex_inline_layout_info appends additive indices 7 (PAGE_SLICE), 8 (SAFEPOINT), 9 (SAFEPOINT_MODE); indices 0..6 unchanged",
+    "kwfex_inline_bind_tlb / kwfex_inline_unbind_tlb additive exports eliminate ~8.6 binding import calls/dispatch on live C2 host",
+    "kwfex_inline_layout_info appends additive indices 7 (PAGE_SLICE), 8 (SAFEPOINT), 9 (SAFEPOINT_MODE), 10 (WRITE_PROBE); indices 0..6 unchanged",
   ],
   c2NoteForSimdBulk: "C2 #118 host_dispatch.mjs currently asserts exact 12 non-memory imports; ordinary & wine-primitives are drop-in compatible. To accept v128.store modules (e.g. C1 simd-bulk-guestva-marked.wasm), C2 must also bind atomic preflighted kwfex_guestva.store_u128(va, lo, hi) -> i32.",
   pr92Deltas,
   smcWitness,
+  bindTlbResults,
   c1Compatibility: c1Results,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);

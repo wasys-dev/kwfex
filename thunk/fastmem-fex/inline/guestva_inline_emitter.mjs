@@ -957,6 +957,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   const tlbRGlobalIdx = isD ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1;
   const tlbWGlobalIdx = isD ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1;
   const tlbValidGlobalIdx = isD ? addGlobal(VAL_I32, [0x41, 0x00, 0x0b]) : -1;
+  const tlbBoundGlobalIdx = isD ? addGlobal(VAL_I32, [0x41, 0x00, 0x0b]) : -1;
   const invalidTagBytes = [0x42, ...encS64(-1n), 0x0b];
   const mruRSlots = useMru
     ? Array.from({ length: readSlotCount }, () => ({
@@ -995,6 +996,20 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   const invalidateMruSeq = () => useMru ? [
     ...mruRSlots.flatMap((sl) => [0x42, ...encS64(-1n), 0x24, ...encU32(sl.vpnG)]),
     0x42, ...encS64(-1n), 0x24, ...encU32(mruWVpnG),
+  ] : [];
+  /* Clear cached_bound on any slow-path host call (may fault/COW/mprotect/invalidate TLB!). */
+  const clearTlbBoundSeq = () => isD ? [0x41, 0x00, 0x24, ...encU32(tlbBoundGlobalIdx)] : [];
+  const refreshTlbAfterSlowSeq = () => isD ? [
+    0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, 0x04,
+    0x24, ...encU32(tlbValidGlobalIdx),
+    0x20, 0x04,
+    0x04, 0x40,
+      0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x24, ...encU32(tlbRGlobalIdx),
+      0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x24, ...encU32(tlbWGlobalIdx),
+    0x05,
+      0x42, 0x00, 0x24, ...encU32(tlbRGlobalIdx),
+      0x42, 0x00, 0x24, ...encU32(tlbWGlobalIdx),
+    0x0b,
   ] : [];
   const emitReadMruCheck = (sizeBytes, loadSeq) => useMru ? mruRSlots.flatMap((sl) => [
     0x23, ...encU32(sl.vpnG), 0x20, 0x06, 0x51,
@@ -1108,9 +1123,11 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       if (useMru) expr.push(...invalidateMruSeq());
     }
     expr.push(
+      ...clearTlbBoundSeq(),
       0x20, 0x02, 0x10, ...encU32(resIdx[lk.imp]), 0x21, 0x03,
       0x10, ...encU32(resIdx.last_status), 0x22, 0x04,
       0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), ...zeroConst, 0x0f, 0x0b,
+      ...refreshTlbAfterSlowSeq(),
       0x20, 0x03, 0x0b,
     );
     extraBodies.push({
@@ -1191,7 +1208,13 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       }
       if (useMru) expr.push(...invalidateMruSeq());
     }
-    expr.push(0x20, 0x03, 0x20, 0x01, 0x10, ...encU32(resIdx[sk.imp]), 0x22, 0x04, 0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), 0x0b, 0x0b);
+    expr.push(
+      ...clearTlbBoundSeq(),
+      0x20, 0x03, 0x20, 0x01, 0x10, ...encU32(resIdx[sk.imp]), 0x22, 0x04,
+      0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), 0x0f, 0x0b,
+      ...refreshTlbAfterSlowSeq(),
+      0x0b,
+    );
     extraBodies.push({
       locals: isD
         ? [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }, { count: 5, type: VAL_I64 }]
@@ -1250,12 +1273,14 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       if (useMru) expr.push(...invalidateMruSeq());
     }
     expr.push(
+      ...clearTlbBoundSeq(),
       0x20, 0x02, 0x10, ...encU32(resIdx.load_u64), 0x21, 0x03,
       0x10, ...encU32(resIdx.last_status), 0x22, 0x04,
       0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), ...zeroV128, 0x0f, 0x0b,
       0x20, 0x02, 0x42, 0x08, 0x7c, 0x10, ...encU32(resIdx.load_u64), 0x21, ...encU32(slowHi),
       0x10, ...encU32(resIdx.last_status), 0x22, 0x04,
       0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), ...zeroV128, 0x0f, 0x0b,
+      ...refreshTlbAfterSlowSeq(),
       0x20, 0x03, 0xfd, 0x12, 0x20, ...encU32(slowHi), 0xfd, 0x1e, 0x01, 0x0b,
     );
     extraBodies.push({
@@ -1333,11 +1358,13 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       if (useMru) expr.push(...invalidateMruSeq());
     }
     expr.push(
+      ...clearTlbBoundSeq(),
       0x20, 0x03,
       0x20, 0x01, 0xfd, 0x1d, 0x00,
       0x20, 0x01, 0xfd, 0x1d, 0x01,
       0x10, ...encU32(resIdx.store_u128), 0x22, 0x04,
-      0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), 0x0b,
+      0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), 0x0f, 0x0b,
+      ...refreshTlbAfterSlowSeq(),
       0x0b,
     );
     extraBodies.push({
@@ -2072,12 +2099,16 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
               /* 1. Inline TLB check: jump to $advance (depth 3 on UP64, depth 4 on UP32 due to entry bounds if!) */
               ...emitInlineTlbProbe(isMem64 ? 3 : 4),
               /* 2. Miss path: opt-in zero-mutation check_write(va) or default zero-extra-import load_u8 probe. */
+              ...clearTlbBoundSeq(),
               ...(isWrite && useWriteProbe ? [
                 0x20, 0x02, 0x10, ...encU32(resIdx.check_write), 0x22, 0x09,
                 0x04, 0x40,
                   0x20, 0x09, 0x24, ...encU32(faultGlobalIdx),
                   0x41, 0x00, 0x20, 0x09, 0x6b, 0x0f,
                 0x0b,
+                ...emitFetchTlb(tlbGlob, tlbImp, 7, 8),
+                0x20, 0x08, 0x24, ...encU32(tlbValidGlobalIdx),
+                0x20, 0x07, 0x24, ...encU32(tlbGlob),
                 ...emitInlineTlbProbe(isMem64 ? 3 : 4),
                 0x41, ...encS32(-5), 0x0f,
               ] : [
@@ -2087,6 +2118,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
                   0x20, 0x09, 0x24, ...encU32(faultGlobalIdx),
                   0x41, 0x00, 0x20, 0x09, 0x6b, 0x0f,
                 0x0b,
+                ...emitFetchTlb(tlbGlob, tlbImp, 7, 8),
+                0x20, 0x08, 0x24, ...encU32(tlbValidGlobalIdx),
+                0x20, 0x07, 0x24, ...encU32(tlbGlob),
                 ...(isWrite ? [
                   /* Refresh/re-check write TLB once after read probe; if still not writable, fail closed -5 (0 dummy writes!). */
                   ...emitInlineTlbProbe(isMem64 ? 3 : 4),
@@ -2301,6 +2335,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     "kwfex_inline_reset_stats",
     "kwfex_inline_stats",
     "kwfex_inline_layout_info",
+    "kwfex_inline_bind_tlb",
+    "kwfex_inline_unbind_tlb",
     "kwfex_gva_page_slice_read",
     "kwfex_gva_page_slice_write",
     "kwfex_gva_page_slice_len",
@@ -2317,16 +2353,23 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     funcs.push(tIdx);
     const callArgs = [];
     for (let p = 0; p < fType.params.length; p++) callArgs.push(0x20, ...encU32(p));
+    /* Reuse host-bound TLB globals with 0 binding import calls when kwfex_inline_bind_tlb() is active! */
     const entryHoist = isD ? [
-      0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x24, ...encU32(tlbRGlobalIdx),
-      0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x24, ...encU32(tlbWGlobalIdx),
-      0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x24, ...encU32(tlbValidGlobalIdx),
+      0x23, ...encU32(tlbBoundGlobalIdx), 0x45,
+      0x04, 0x40,
+        0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x24, ...encU32(tlbRGlobalIdx),
+        0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x24, ...encU32(tlbWGlobalIdx),
+        0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x24, ...encU32(tlbValidGlobalIdx),
+      0x0b,
       ...invalidateMruSeq(),
     ] : [];
     const exitClear = isD ? [
-      0x42, 0x00, 0x24, ...encU32(tlbRGlobalIdx),
-      0x42, 0x00, 0x24, ...encU32(tlbWGlobalIdx),
-      0x41, 0x00, 0x24, ...encU32(tlbValidGlobalIdx),
+      0x23, ...encU32(tlbBoundGlobalIdx), 0x45,
+      0x04, 0x40,
+        0x42, 0x00, 0x24, ...encU32(tlbRGlobalIdx),
+        0x42, 0x00, 0x24, ...encU32(tlbWGlobalIdx),
+        0x41, 0x00, 0x24, ...encU32(tlbValidGlobalIdx),
+      0x0b,
       ...invalidateMruSeq(),
     ] : [];
     if (isFtOut) {
@@ -2365,7 +2408,18 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     const list = [cnt.readHits, cnt.writeHits, cnt.slowFills, cnt.codeSlowWrites, cnt.crossPageOps, cnt.overflowFaults, cnt.mruHits];
     if (cnt.safepointYields >= 0) list.push(cnt.safepointYields);
     const rStatsIdx = nextFuncIdx(); funcs.push(resetT);
-    extraBodies.push({ locals: [], expr: [...list.flatMap((g) => [0x42, 0x00, 0x24, ...encU32(g)]), 0x0b] });
+    extraBodies.push({
+      locals: [],
+      expr: [
+        ...list.flatMap((g) => [0x42, 0x00, 0x24, ...encU32(g)]),
+        0x42, 0x00, 0x24, ...encU32(tlbRGlobalIdx),
+        0x42, 0x00, 0x24, ...encU32(tlbWGlobalIdx),
+        0x41, 0x00, 0x24, ...encU32(tlbValidGlobalIdx),
+        0x41, 0x00, 0x24, ...encU32(tlbBoundGlobalIdx),
+        ...invalidateMruSeq(),
+        0x0b,
+      ],
+    });
     exports.push({ name: "kwfex_inline_reset_stats", kind: 0, idx: rStatsIdx });
     const gStatT = findOrAddType(types, [VAL_I32], [VAL_I64]), gStatIdx = nextFuncIdx(); funcs.push(gStatT);
     const gExpr = [...list.flatMap((g, k) => [0x20, 0x00, 0x41, ...encS32(k), 0x46, 0x04, 0x40, 0x23, ...encU32(g), 0x0f, 0x0b]), 0x42, 0x00, 0x0b];
@@ -2373,6 +2427,39 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     exports.push({ name: "kwfex_inline_stats", kind: 0, idx: gStatIdx });
   }
   if (isD) {
+    /* Optional zero-import-per-dispatch TLB-base binding (eliminates ~8.6 binding import calls/dispatch).
+     * Host calls kwfex_inline_bind_tlb(r, w, valid) on entry and kwfex_inline_unbind_tlb() in finally.
+     * Any slow-path host call automatically clears tlbBoundGlobalIdx=0 and re-queries honestly. */
+    const bindT = findOrAddType(types, [VAL_I64, VAL_I64, VAL_I32], []), bindIdx = nextFuncIdx();
+    funcs.push(bindT);
+    extraBodies.push({
+      locals: [],
+      expr: [
+        0x20, 0x00, 0x24, ...encU32(tlbRGlobalIdx),
+        0x20, 0x01, 0x24, ...encU32(tlbWGlobalIdx),
+        0x20, 0x02, 0x24, ...encU32(tlbValidGlobalIdx),
+        0x41, 0x01, 0x24, ...encU32(tlbBoundGlobalIdx),
+        ...invalidateMruSeq(),
+        0x0b,
+      ],
+    });
+    exports.push({ name: "kwfex_inline_bind_tlb", kind: 0, idx: bindIdx });
+
+    const unbindIdx = nextFuncIdx();
+    funcs.push(resetT);
+    extraBodies.push({
+      locals: [],
+      expr: [
+        0x42, 0x00, 0x24, ...encU32(tlbRGlobalIdx),
+        0x42, 0x00, 0x24, ...encU32(tlbWGlobalIdx),
+        0x41, 0x00, 0x24, ...encU32(tlbValidGlobalIdx),
+        0x41, 0x00, 0x24, ...encU32(tlbBoundGlobalIdx),
+        ...invalidateMruSeq(),
+        0x0b,
+      ],
+    });
+    exports.push({ name: "kwfex_inline_unbind_tlb", kind: 0, idx: unbindIdx });
+
     const infoT = findOrAddType(types, [VAL_I32], [VAL_I32]), infoIdx = nextFuncIdx(); funcs.push(infoT);
     const vals = [
       privateMemIdx, backingMemIdx, isMem64 ? 1 : 0, L.pageShift, L.dtlbEntries,
