@@ -67,6 +67,29 @@ function skipLeb(buf, st, limit = 10) {
   }
   throw new Error("oversized LEB128 immediate");
 }
+function copyMemArg(buf, st, out, label) {
+  const begin = st.p;
+  const flags = readU32(buf, st);
+  if ((flags & ~0x7f) !== 0) throw new Error(`unsupported ${label} memarg flags 0x${flags.toString(16)}`);
+  if ((flags & 0x40) !== 0) {
+    const memidx = readU32(buf, st);
+    if (memidx !== 0) throw new Error(`unexpected ${label} memory index ${memidx}`);
+  }
+  skipLeb(buf, st, 10); // memory64 byte offset
+  // Keep the source memarg encoding consistent with scalar loads/stores above.
+  out.push(...buf.subarray(begin, st.p));
+}
+function copyFixedImmediate(buf, st, out, size, label) {
+  if (st.p + size > buf.length) throw new Error(`truncated ${label} immediate`);
+  out.push(...buf.subarray(st.p, st.p + size));
+  st.p += size;
+}
+function copyLaneImmediate(buf, st, out, maxLane, label) {
+  if (st.p >= buf.length) throw new Error(`truncated ${label} lane immediate`);
+  const lane = buf[st.p++];
+  if (lane > maxLane) throw new Error(`invalid ${label} lane ${lane} (max ${maxLane})`);
+  out.push(lane);
+}
 function readStr(buf, st) {
   const length = readU32(buf, st);
   if (st.p + length > buf.length) throw new Error("truncated import/export name");
@@ -167,10 +190,7 @@ function rewriteBody(body, funcMap) {
     } else if (op >= 0x25 && op <= 0x26) {
       throw new Error("table instruction is unsupported in the auto-hoist fixture");
     } else if (op >= 0x28 && op <= 0x3e) {
-      const begin = st.p;
-      skipLeb(body, st, 5); // alignment
-      skipLeb(body, st);    // wasm64 memarg offset
-      out.push(...body.subarray(begin, st.p));
+      copyMemArg(body, st, out, `memory opcode 0x${op.toString(16)}`);
     } else if (op === 0x3f || op === 0x40) {
       const oldMem = readU32(body, st);
       if (oldMem !== 0) throw new Error(`unexpected original memory index ${oldMem}`);
@@ -211,7 +231,31 @@ function rewriteBody(body, funcMap) {
       } else {
         throw new Error(`table/unsupported 0xfc opcode ${sub} in auto-hoist fixture`);
       }
-    } else if (op === 0xfd || op === 0xfe || op === 0xfb) {
+    } else if (op === 0xfd) {
+      const sub = readU32(body, st);
+      out.push(...encU32(sub));
+      if ((sub >= 0x00 && sub <= 0x0b) ||
+          (sub >= 0x54 && sub <= 0x5d)) {
+        copyMemArg(body, st, out, `SIMD opcode 0xfd ${sub}`);
+        if (sub >= 0x54 && sub <= 0x5b) {
+          const laneMax = (sub === 0x54 || sub === 0x58) ? 15
+            : (sub === 0x55 || sub === 0x59) ? 7
+            : (sub === 0x56 || sub === 0x5a) ? 3 : 1;
+          copyLaneImmediate(body, st, out, laneMax, `SIMD lane opcode 0xfd ${sub}`);
+        }
+      } else if (sub === 0x0c || sub === 0x0d) {
+        copyFixedImmediate(body, st, out, 16, `SIMD opcode 0xfd ${sub}`);
+      } else if (sub >= 0x15 && sub <= 0x22) {
+        const laneMax = sub <= 0x17 ? 15 : sub <= 0x1a ? 7 : sub <= 0x1e ? 3 : 1;
+        copyLaneImmediate(body, st, out, laneMax, `SIMD lane opcode 0xfd ${sub}`);
+      } else if (!((sub >= 0x0e && sub <= 0x14) ||
+                   (sub >= 0x23 && sub <= 0x53) ||
+                   (sub >= 0x5e && sub <= 0xff) ||
+                   (sub >= 0x100 && sub <= 0x113))) {
+        throw new Error(`unsupported SIMD sub-opcode 0xfd ${sub} in auto-hoist fixture`);
+      }
+      // The remaining recognized core/relaxed SIMD opcodes have no immediates.
+    } else if (op === 0xfe || op === 0xfb) {
       throw new Error(`unsupported prefixed opcode 0x${op.toString(16)} in auto-hoist fixture`);
     } else if (op >= 0x45 && op <= 0xc4) {
       // Numeric instructions have no immediates.

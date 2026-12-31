@@ -129,6 +129,11 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
   ensure(d.report.verification.backingDirectLoads > 0 &&
          d.report.verification.backingDirectStores > 0,
          "C2 Wine module lacks in-place page-slice backing lowering");
+  if (variant === "simd") {
+    ensure(d.report.verification.backingDirectSimdLoads > 0 &&
+           d.report.verification.backingDirectSimdStores > 0,
+           "C2 Wine SIMD module lacks direct backing v128 loads/stores");
+  }
   const stem = variant === "simd" ? "wine-auto-hoist-simd" : "wine-auto-hoist";
   const path = `${outDir}/${stem}-mode-d-up64-c2.wasm`;
   writeFileSync(path, d.wasm);
@@ -199,6 +204,10 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
       linked_test_max_pages: 32768,
     },
     c2_wasm_sha256: sha256(d.wasm),
+    backing_simd_memory_ops: variant === "simd" ? {
+      v128_loads: d.report.verification.backingDirectSimdLoads,
+      v128_stores: d.report.verification.backingDirectSimdStores,
+    } : null,
     warm_blend_8888: { rect: "64x64", digest, bindCalls, cCalls, inlineWriteHits },
     warm_blend_32: { rect: "64x64", digest: digest32, bindCalls, cCalls, inlineWriteHits },
     warm_solid_32: { rect: "64x64", digest: solidDigest, bindCalls, cCalls, inlineWriteHits },
@@ -209,6 +218,9 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
   writeFileSync(`${outDir}/${stem}-mode-d-up64-c2.json`,
                 `${JSON.stringify(metadata, null, 2)}\n`);
   console.log(`WINE_C2_NONSHARED_LINK=PASS file=${stem}-mode-d-up64-c2.wasm memory=memory64 shared=false min_pages=46 max_pages=262144 linked_max_pages=32768`);
+  if (variant === "simd") {
+    console.log(`WINE_C2_SIMD_V128=PASS file=${stem}-mode-d-up64-c2.wasm v128_loads=${d.report.verification.backingDirectSimdLoads} v128_stores=${d.report.verification.backingDirectSimdStores}`);
+  }
   console.log(`WINE_C2_BOUND_TLB_HOT_CALL=PASS variant=${variant} bindCalls=${bindCalls} cCalls=${cCalls} inlineWriteHits=${inlineWriteHits} rect=64x64 blend_8888_sha256=${digest} blend_32_sha256=${digest32} solid_32_sha256=${solidDigest} copy_rect_32_sha256=${copyDigest}`);
   return { digest, digest32, solidDigest, copyDigest, metadata };
 }

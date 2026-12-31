@@ -542,6 +542,11 @@ jobs:
           if (process.exitCode) process.exit(process.exitCode);
           console.log("GUESTVA_Z3_V8_VALIDATE=PASS");
           NODE
+          test -s "$out/wine-auto-hoist-mode-d-up64-c2.wasm"
+          test -s "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm"
+          test -s "$out/wine-auto-hoist-mode-d-up64-c2.json"
+          test -s "$out/wine-auto-hoist-simd-mode-d-up64-c2.json"
+          echo 'WINE_C2_SCALAR_SIMD_ARTIFACTS=PASS scalar=1 simd=1'
           (cd "$out" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
           cat "$out/SHA256SUMS"
       - uses: actions/upload-artifact@v4
