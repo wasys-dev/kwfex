@@ -25,9 +25,11 @@ assert.ok(!quietTimingEnabled || reuseInstance,
 const groupEModulePath = process.env.KWFEX_INLINE_GROUP_E_MODULE_PATH ?? null;
 const atomicsModulePath = process.env.KWFEX_INLINE_ATOMICS_MODULE_PATH ?? null;
 const realLibModulePath = process.env.KWFEX_INLINE_REAL_LIB_MODULE_PATH ?? null;
+const genericMitModulePath = process.env.KWFEX_INLINE_GENERIC_MIT_MODULE_PATH ?? null;
 const GROUP_E_COMMAND = 0x4b57464547525045n;
 const C11_ATOMICS_COMMAND = 0x4b57464331314154n;
 const REAL_LIB_COMMAND = 0x4b5746524c544f31n;
+const GENERIC_MIT_COMMAND = 0x4b57464331474d31n;
 
 const moduleBytes = readFileSync(modulePath);
 const moduleSha256 = createHash('sha256').update(moduleBytes).digest('hex');
@@ -166,6 +168,37 @@ const realLibImports = realLibModule
   ? WebAssembly.Module.imports(realLibModule) : [];
 const realLibMemoryImports = realLibModuleBytes
   ? importedMemories(realLibModuleBytes) : [];
+const genericMitModuleBytes = genericMitModulePath
+  ? readFileSync(genericMitModulePath) : null;
+const genericMitModuleSha256 = genericMitModuleBytes
+  ? createHash('sha256').update(genericMitModuleBytes).digest('hex') : null;
+const genericMitModule = genericMitModuleBytes
+  ? new WebAssembly.Module(genericMitModuleBytes) : null;
+const genericMitImports = genericMitModule
+  ? WebAssembly.Module.imports(genericMitModule) : [];
+const genericMitMemoryImports = genericMitModuleBytes
+  ? importedMemories(genericMitModuleBytes) : [];
+const c1GenericMitModuleSha256 = {
+  up32: '2a7585883bb98ce02dc2637c679274f5ea4a9fca4cfe0e7251638a93ad62060c',
+  up64: 'ecdc817a82589367a699b2cdc0be2e35d65e35ac9f913832d634e2b3cf6227b6',
+};
+if (genericMitModule) {
+  assert.equal(mode, 'd', 'C1 generic MIT live workload requires inline D');
+  assert.equal(genericMitModuleSha256, c1GenericMitModuleSha256[profile],
+    `${profile}: C1 generic MIT module SHA-256 pin mismatch`);
+  const names = genericMitImports.filter((item) => item.kind !== 'memory')
+    .map((item) => `${item.module}.${item.name}`);
+  assert.deepEqual([...names].sort(),
+    [...expectedGuestImports, ...expectedTlbImports].sort(),
+    'C1 generic MIT module does not preserve the exact 12-import ABI');
+  for (const name of ['kwfex_mit_png_up_u8', 'kwfex_mit_dsp_mix_f32',
+    'kwfex_mit_pcm_mix_u16', 'memory', 'kwfex_inline_layout_info',
+    'kwfex_inline_bind_tlb', 'kwfex_inline_unbind_tlb',
+    'kwfex_inline_reset_stats', 'kwfex_inline_stats'])
+    assert.ok(WebAssembly.Module.exports(genericMitModule)
+      .some((item) => item.name === name),
+    `C1 generic MIT module lacks ${name}`);
+}
 const atomicModuleBytes = atomicsModulePath ? readFileSync(atomicsModulePath) : null;
 const atomicModuleSha256 = atomicModuleBytes
   ? createHash('sha256').update(atomicModuleBytes).digest('hex') : null;
@@ -297,7 +330,22 @@ const stats = {
 };
 let residentInstance = null;
 let realLibResidentInstance = null;
+let genericMitResidentInstance = null;
 const realLibCounters = {
+  dispatches: 0,
+  completed: 0,
+  rejected: 0,
+  residentInstanceCreates: 0,
+  residentInstanceReuses: 0,
+  guestVaImports: 0,
+  tlbBindingCallbacks: 0,
+  tlbBaseQueries: 0,
+  pageSliceHits: 0n,
+  pageSliceMisses: 0n,
+  wasmExecNs: 0n,
+  dispatchWallNs: 0n,
+};
+const genericMitCounters = {
   dispatches: 0,
   completed: 0,
   rejected: 0,
@@ -929,6 +977,280 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       pageSliceMisses: realLibCounters.pageSliceMisses.toString(),
       wasmExecNs: realLibCounters.wasmExecNs.toString(),
       dispatchWallNs: realLibCounters.dispatchWallNs.toString(),
+    })}\n`);
+    return packed(status, status === 0 ? 65536 : 0);
+  } finally {
+    if (unbindTlb) {
+      const unbind = unbindTlb;
+      unbindTlb = null;
+      timedWasmExec(() => unbind());
+    }
+    active = null;
+  }
+}
+
+function instantiateGenericMit(kernel, memory) {
+  assert.ok(genericMitModule,
+    'C1 generic MIT module path is not configured');
+  assert.equal(mode, 'd', 'C1 generic MIT module requires inline D');
+  const importObject = { kwfex_guestva: makeGuestImports() };
+  const backing = genericMitMemoryImports.find((item) =>
+    `${item.module}.${item.name}` === backingImportName);
+  assert.ok(backing, 'C1 generic MIT module lacks the live backing import');
+  assert.ok(genericMitMemoryImports.length === 1 ||
+    genericMitMemoryImports.length === 2,
+  'C1 generic MIT memory imports are outside approved V1.1 layouts');
+  assert.equal(backing.memory64, profile === 'up64',
+    'C1 generic MIT backing memory width differs from profile');
+  assert.equal(backing.shared, active.layout.backing_shared,
+    'C1 generic MIT backing memory sharedness differs from live kernel');
+  importObject[backing.module] ??= Object.create(null);
+  importObject[backing.module][backing.name] = memory;
+
+  let importedPrivateMemory = null;
+  if (genericMitMemoryImports.length === 2) {
+    const privateImport = genericMitMemoryImports.find((item) => item !== backing);
+    assert.ok(privateImport, 'C1 generic MIT private import is ambiguous');
+    const asMemoryNumber = (value, label) => {
+      const number = Number(value);
+      assert.ok(Number.isSafeInteger(number) && number >= 0,
+        `${label} exceeds WebAssembly.Memory limits`);
+      return number;
+    };
+    importedPrivateMemory = new WebAssembly.Memory({
+      initial: privateImport.memory64 ? privateImport.minimum
+        : asMemoryNumber(privateImport.minimum, 'C1 generic private minimum'),
+      ...(privateImport.maximum === null ? {} : {
+        maximum: privateImport.memory64 ? privateImport.maximum
+          : asMemoryNumber(privateImport.maximum, 'C1 generic private maximum'),
+      }),
+      ...(privateImport.shared ? { shared: true } : {}),
+      ...(privateImport.memory64 ? { address: 'i64' } : {}),
+    });
+    importObject[privateImport.module] ??= Object.create(null);
+    importObject[privateImport.module][privateImport.name] = importedPrivateMemory;
+  }
+
+  const body = new WebAssembly.Instance(genericMitModule, importObject);
+  for (const name of ['kwfex_mit_png_up_u8', 'kwfex_mit_dsp_mix_f32',
+    'kwfex_mit_pcm_mix_u16'])
+    assert.equal(typeof body.exports[name], 'function',
+      `C1 generic MIT export ${name} is missing`);
+  assert.ok(body.exports.memory instanceof WebAssembly.Memory,
+    'C1 generic MIT module does not expose private memory');
+  const info = body.exports.kwfex_inline_layout_info;
+  const privateMemIdx = info(0);
+  const backingMemIdx = info(1);
+  assert.ok((privateMemIdx === 1 && backingMemIdx === 0) ||
+    (privateMemIdx === 0 && backingMemIdx === 1),
+  'C1 generic MIT memory index order is not approved V1.1');
+  assert.equal(info(2), profile === 'up64' ? 1 : 0,
+    'C1 generic MIT backing width differs from profile');
+  assert.equal(info(3), 12, 'C1 generic MIT page shift mismatch');
+  assert.equal(info(4), 16384, 'C1 generic MIT TLB entry count mismatch');
+  assert.equal(info(5), active.layout.backing_shared ? 1 : 0,
+    'C1 generic MIT sharedness differs from live backing memory');
+  assert.equal(backing.index, backingMemIdx,
+    'C1 generic MIT backing import index differs from attestation');
+  assert.notStrictEqual(body.exports.memory, memory,
+    'C1 generic MIT private memory aliases kernel backing memory');
+  if (privateMemIdx === 0)
+    assert.strictEqual(body.exports.memory, importedPrivateMemory,
+      'C1 generic MIT imported-private memory identity mismatch');
+  active.dLayout = {
+    privateMemIdx,
+    backingMemIdx,
+    memory64: info(2) === 1,
+    shared: info(5) === 1,
+  };
+  return body;
+}
+
+function sameGenericMitIdentity(kernel, memory, cpu) {
+  if (!genericMitResidentInstance) return false;
+  const entry = genericMitResidentInstance;
+  return entry.kernel === kernel && entry.cpu === cpu &&
+    entry.memory === memory && entry.backingBuffer === memory.buffer &&
+    entry.moduleSha256 === genericMitModuleSha256 &&
+    entry.privateMemory.buffer === entry.privateBuffer &&
+    entry.privateBuffer.byteLength === entry.privateSnapshot.byteLength;
+}
+
+function genericMitBodyForDispatch(kernel, memory, cpu) {
+  assert.ok(reuseInstance,
+    'C1 generic MIT live arm requires resident instance mode');
+  if (genericMitResidentInstance &&
+      !sameGenericMitIdentity(kernel, memory, cpu)) {
+    timedWasmExec(() =>
+      genericMitResidentInstance.body.exports.kwfex_inline_unbind_tlb());
+    genericMitResidentInstance = null;
+  }
+  if (!genericMitResidentInstance) {
+    const body = instantiateGenericMit(kernel, memory);
+    timedWasmExec(() => body.exports.kwfex_inline_unbind_tlb());
+    const privateMemory = body.exports.memory;
+    const privateBuffer = privateMemory.buffer;
+    const privateBytes = new Uint8Array(privateBuffer);
+    genericMitResidentInstance = {
+      kernel, cpu, memory, backingBuffer: memory.buffer,
+      moduleSha256: genericMitModuleSha256, body, dLayout: active.dLayout,
+      privateMemory, privateBuffer, privateBytes,
+      privateSnapshot: privateBytes.slice(),
+    };
+    genericMitCounters.residentInstanceCreates++;
+    return genericMitResidentInstance;
+  }
+  const entry = genericMitResidentInstance;
+  timedWasmExec(() => entry.body.exports.kwfex_inline_unbind_tlb());
+  assert.strictEqual(entry.privateMemory.buffer, entry.privateBuffer,
+    'C1 generic MIT resident private memory identity changed');
+  entry.privateBytes.set(entry.privateSnapshot);
+  genericMitCounters.residentInstanceReuses++;
+  return entry;
+}
+
+function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
+  destinationVaValue, countValue, roundsValue, actionValue) {
+  assert.ok(genericMitModule,
+    'C1 generic MIT sentinel arrived without a module path');
+  assert.equal(active, null,
+    'C1 generic MIT dispatch reentered a live CPU binding');
+  const sourceVa = address(sourceVaValue);
+  const destinationVa = address(destinationVaValue);
+  const count = u32(countValue);
+  const rounds = u32(roundsValue);
+  const packedAction = address(actionValue);
+  const kernelId = Number(packedAction & 0xffn);
+  const phaseId = Number((packedAction >> 8n) & 0xffn);
+  const names = { 1: 'u8', 2: 'f32', 3: 'u16' };
+  const phaseNames = { 1: 'warmup', 2: 'measure', 3: 'read_only', 4: 'code_page' };
+  assert.ok(names[kernelId], `unknown C1 generic MIT kernel ${kernelId}`);
+  assert.ok(phaseNames[phaseId], `unknown C1 generic MIT phase ${phaseId}`);
+  const expectedCount = phaseId >= 3 ? 32
+    : kernelId === 1 ? 65536 : kernelId === 2 ? 16384 : 32768;
+  assert.equal(count, expectedCount,
+    `C1 generic MIT ${names[kernelId]} element count mismatch`);
+  assert.equal(rounds, phaseId === 2 ? 64 : 1,
+    `C1 generic MIT ${phaseNames[phaseId]} rounds mismatch`);
+
+  const started = process.hrtime.bigint();
+  active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
+    binding: null, outputSha256: null, smcWitness: null,
+    wasmExecNs: 0n, instanceSetupNs: 0n, tlbPrebindHostNs: 0n };
+  let unbindTlb = null;
+  try {
+    kernelExport('kwfex_gva_reset_v1', [cpu]);
+    active.layout = readLayout(kernel, memory);
+    const entry = genericMitBodyForDispatch(kernel, memory, cpu);
+    active.dLayout = entry.dLayout;
+    const body = entry.body;
+    unbindTlb = body.exports.kwfex_inline_unbind_tlb;
+    body.exports.kwfex_inline_reset_stats();
+    assert.equal(prebindCurrentTlb(body), true,
+      'C1 generic MIT current-CPU TLB prebind was not valid');
+
+    const importsBefore = stats.guestAccessImports;
+    const callbacksBefore = stats.tlbBindingCallbacks;
+    const queriesBefore = stats.tlbBaseQueries;
+    let codeEntryBefore = null;
+    let codeWritesBefore = 0n;
+    if (phaseId === 4) {
+      codeEntryBefore = inspectWriteTlbEntry(memory, destinationVa);
+      const codeFlag = u64(active.layout.code_flag);
+      assert.ok(codeEntryBefore.valid &&
+        (codeEntryBefore.tag & codeFlag) !== 0n &&
+        (codeEntryBefore.tag & (codeFlag - 1n)) === (destinationVa >> 12n),
+      `C1 generic MIT code probe lacks live code marker: va=0x${destinationVa.toString(16)} ` +
+        `slot=${codeEntryBefore.slot} tag=0x${codeEntryBefore.tag.toString(16)} ` +
+        `entryHex=${codeEntryBefore.entryHex}`);
+      codeWritesBefore = u64(body.exports.kwfex_inline_stats(1));
+    }
+    let status = 0;
+    const runOne = () => {
+      const fn = kernelId === 1 ? body.exports.kwfex_mit_png_up_u8
+        : kernelId === 2 ? body.exports.kwfex_mit_dsp_mix_f32
+          : body.exports.kwfex_mit_pcm_mix_u16;
+      if (kernelId === 2)
+        fn(destinationVa, sourceVa, count, 0.625, 0.375);
+      else fn(destinationVa, sourceVa, count);
+    };
+    try {
+      const call = () => {
+        for (let round = 0; round < rounds; ++round) runOne();
+      };
+      timedWasmExec(call);
+    } catch (error) {
+      if (!(error instanceof WebAssembly.RuntimeError)) throw error;
+      status = 1;
+    } finally {
+      if (unbindTlb) {
+        const unbind = unbindTlb;
+        unbindTlb = null;
+        timedWasmExec(() => unbind());
+      }
+    }
+    const operationGuestVaImports = stats.guestAccessImports - importsBefore;
+    const operationTlbBindingCallbacks = stats.tlbBindingCallbacks - callbacksBefore;
+    const operationTlbBaseQueries = stats.tlbBaseQueries - queriesBefore;
+    const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+    const pageSliceHits = u64(body.exports.kwfex_inline_stats(8));
+    const pageSliceMisses = u64(body.exports.kwfex_inline_stats(9));
+    let codeEntryAfter = null;
+    let codeDirectWriteDelta = null;
+    if (phaseId === 4) {
+      codeEntryAfter = inspectWriteTlbEntry(memory, destinationVa);
+      const codeFlag = u64(active.layout.code_flag);
+      codeDirectWriteDelta = u64(body.exports.kwfex_inline_stats(1)) -
+        codeWritesBefore;
+      assert.equal(codeDirectWriteDelta, 0n,
+        'C1 generic MIT code-marked write took a direct inline hit');
+      assert.ok(codeEntryAfter.valid &&
+        (codeEntryAfter.tag & codeFlag) !== 0n &&
+        (codeEntryAfter.tag & (codeFlag - 1n)) === (destinationVa >> 12n),
+      'C1 generic MIT code-marked write cleared the live code marker');
+    }
+    genericMitCounters.dispatches++;
+    if (status === 0) genericMitCounters.completed++;
+    else genericMitCounters.rejected++;
+    genericMitCounters.guestVaImports += operationGuestVaImports;
+    genericMitCounters.tlbBindingCallbacks += operationTlbBindingCallbacks;
+    genericMitCounters.tlbBaseQueries += operationTlbBaseQueries;
+    genericMitCounters.pageSliceHits += pageSliceHits;
+    genericMitCounters.pageSliceMisses += pageSliceMisses;
+    genericMitCounters.wasmExecNs += active.wasmExecNs;
+    genericMitCounters.dispatchWallNs += process.hrtime.bigint() - started;
+    if (status === 0) stats.dispatchCompleted++;
+    else stats.statusFailures++;
+    const summary = {
+      mode: 'd', profile, kernel: names[kernelId], phase: phaseNames[phaseId],
+      status, completed: status === 0, count, rounds,
+      outputBytes: status === 0 ? 65536 : 0,
+      operationGuestVaImports, operationTlbBindingCallbacks,
+      operationTlbBaseQueries, pageSliceHits: pageSliceHits.toString(),
+      pageSliceMisses: pageSliceMisses.toString(), requiredPageFault,
+      codeFlagSet: phaseId === 4 ? true : undefined,
+      codeDirectWriteHits: codeDirectWriteDelta?.toString(),
+      codeTagBefore: codeEntryBefore?.tag.toString(),
+      codeTagAfter: codeEntryAfter?.tag.toString(),
+      operationWasmExecNs: active.wasmExecNs.toString(),
+      residentInstanceCreates: genericMitCounters.residentInstanceCreates,
+      residentInstanceReuses: genericMitCounters.residentInstanceReuses,
+      sourceModuleSha256: genericMitModuleSha256,
+    };
+    process.stderr.write(`KWFEX_LIVE_C1_GENERIC_MIT_HOST_ACTION profile=${profile} ${JSON.stringify(summary)}\n`);
+    process.stderr.write(`KWFEX_LIVE_C1_GENERIC_MIT_HOST_SUMMARY profile=${profile} ${JSON.stringify({
+      dispatches: genericMitCounters.dispatches,
+      completed: genericMitCounters.completed,
+      rejected: genericMitCounters.rejected,
+      residentInstanceCreates: genericMitCounters.residentInstanceCreates,
+      residentInstanceReuses: genericMitCounters.residentInstanceReuses,
+      operationGuestVaImports: genericMitCounters.guestVaImports,
+      operationTlbBindingCallbacks: genericMitCounters.tlbBindingCallbacks,
+      operationTlbBaseQueries: genericMitCounters.tlbBaseQueries,
+      pageSliceHits: genericMitCounters.pageSliceHits.toString(),
+      pageSliceMisses: genericMitCounters.pageSliceMisses.toString(),
+      wasmExecNs: genericMitCounters.wasmExecNs.toString(),
+      dispatchWallNs: genericMitCounters.dispatchWallNs.toString(),
     })}\n`);
     return packed(status, status === 0 ? 65536 : 0);
   } finally {
@@ -1770,6 +2092,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     return dispatchGroupE(kernel, memory, cpu, a1, a2, a3, a4);
   if ((op >>> 0) === 1 && address(a0) === REAL_LIB_COMMAND && realLibModule)
     return dispatchRealLib(kernel, memory, cpu, a1, a2, a3, a4, a5);
+  if ((op >>> 0) === 1 && address(a0) === GENERIC_MIT_COMMAND && genericMitModule)
+    return dispatchGenericMit(kernel, memory, cpu, a1, a2, a3, a4, a5);
   const guestArgs = [address(a0), address(a1), address(a2), u32(a3), u32(a4), address(a5)];
   const operation = op >>> 0;
   const key = `${operation}:${address(a0)}:${address(a1)}:${address(a2)}:${address(a3)}:${address(a4)}:${address(a5)}:${address(resultVa)}`;

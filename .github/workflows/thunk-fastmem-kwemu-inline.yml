@@ -37,6 +37,11 @@ jobs:
       C1_ARTIFACT_ID: '18342458170'
       C1_ARTIFACT_NAME: 'guestva-marked-frontend-3bb2c9469f318d0291e9879521dc3d2a1ea16b7a'
       C1_ARTIFACT_DIGEST: 'sha256:0f0bac1d08829069dcde9ab531b231dbe803dd480471781d002fbc9c6790619d'
+      C1_GENERIC_RUN_PIN: '53037290213'
+      C1_GENERIC_HEAD_PIN: 'f6ac91e3573f0a993d366b8085c012bc1a03a3b5'
+      C1_GENERIC_ARTIFACT_ID: '18358149315'
+      C1_GENERIC_ARTIFACT_NAME: 'guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec'
+      C1_GENERIC_ARTIFACT_DIGEST: 'sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,6 +57,13 @@ jobs:
           repository: wasys-dev/kwfex
           ref: 68c381dad47320701a1bb7d0bb6f439f4e0dc3b0
           path: vendor/pr96
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: f6ac91e3573f0a993d366b8085c012bc1a03a3b5
+          path: vendor/c1-generic-source
+          sparse-checkout: thunk/fastmem-fex/frontend
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -80,6 +92,7 @@ jobs:
           test "$(git -C vendor/unkernel rev-parse HEAD)" = "$UNKERNEL_PIN"
           test "$(git -C vendor/pr96 rev-parse HEAD)" = "$PR96_PIN"
           test "$(git -C tooling rev-parse HEAD)" = "$TOOLING_PIN"
+          test "$(git -C vendor/c1-generic-source rev-parse HEAD)" = "$C1_GENERIC_HEAD_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/52771126678" \
             --jq '.conclusion' | grep -Fx success
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN" \
@@ -92,12 +105,19 @@ jobs:
             --jq '.conclusion' | grep -Fx success
           gh api "repos/wasys-dev/kwfex/actions/runs/$C1_RUN_PIN" \
             --jq '.head_sha' | grep -Fx "$C1_HEAD_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_GENERIC_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_GENERIC_RUN_PIN" \
+            --jq '.head_sha' | grep -Fx "$C1_GENERIC_HEAD_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN/artifacts" \
             --jq ".artifacts[] | select(.id == $Z3_ARTIFACT_ID and .name == \"$Z3_ARTIFACT_NAME\") | .digest" |
             grep -Fx "$Z3_ARTIFACT_DIGEST"
           gh api "repos/wasys-dev/kwfex/actions/runs/$C1_RUN_PIN/artifacts" \
             --jq ".artifacts[] | select(.id == $C1_ARTIFACT_ID and .name == \"$C1_ARTIFACT_NAME\") | .digest" |
             grep -Fx "$C1_ARTIFACT_DIGEST"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_GENERIC_RUN_PIN/artifacts" \
+            --jq ".artifacts[] | select(.id == $C1_GENERIC_ARTIFACT_ID and .name == \"$C1_GENERIC_ARTIFACT_NAME\") | .digest" |
+            grep -Fx "$C1_GENERIC_ARTIFACT_DIGEST"
           gh api "repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts" \
             --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a") | .id' |
             grep -Fx '18250663215'
@@ -114,7 +134,12 @@ jobs:
             "c1_run=$C1_RUN_PIN" "c1_head=$C1_HEAD_PIN" \
             "c1_artifact_id=$C1_ARTIFACT_ID" \
             "c1_artifact_name=$C1_ARTIFACT_NAME" \
-            "c1_artifact_digest=$C1_ARTIFACT_DIGEST" > results/input-pins.txt
+            "c1_artifact_digest=$C1_ARTIFACT_DIGEST" \
+            "c1_generic_run=$C1_GENERIC_RUN_PIN" \
+            "c1_generic_head=$C1_GENERIC_HEAD_PIN" \
+            "c1_generic_artifact_id=$C1_GENERIC_ARTIFACT_ID" \
+            "c1_generic_artifact_name=$C1_GENERIC_ARTIFACT_NAME" \
+            "c1_generic_artifact_digest=$C1_GENERIC_ARTIFACT_DIGEST" > results/input-pins.txt
           cat results/input-pins.txt
       - uses: actions/download-artifact@v4
         with:
@@ -134,6 +159,12 @@ jobs:
           run-id: '52995542532'
           name: guestva-marked-frontend-3bb2c9469f318d0291e9879521dc3d2a1ea16b7a
           path: inputs/c1
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53037290213'
+          name: guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec
+          path: inputs/c1-generic
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
         run: |
@@ -159,8 +190,17 @@ jobs:
           f29c9888fe7789352ddbf0417b2ff8ceb265929b47282f8c11b6295cdf3a5b95  guestva-c1-atomics-mode-d-up64.wasm
           SUMS
           )
+          (cd inputs/c1-generic && sha256sum -c <<'SUMS'
+          ecdc817a82589367a699b2cdc0be2e35d65e35ac9f913832d634e2b3cf6227b6  mit-libs-auto-simd-mode-d-up64.wasm
+          2a7585883bb98ce02dc2637c679274f5ea4a9fca4cfe0e7251638a93ad62060c  mit-libs-auto-simd-mode-d-up32.wasm
+          SUMS
+          )
           cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
           cp inputs/stock/kernel64.wasm results/stock-kernel64.wasm
+          cp inputs/c1-generic/mit-libs-auto-simd-mode-d-up32.wasm \
+            results/c1-generic-mit-d-up32.wasm
+          cp inputs/c1-generic/mit-libs-auto-simd-mode-d-up64.wasm \
+            results/c1-generic-mit-d-up64.wasm
       - name: Install LLVM 22 and Linux image tools
         timeout-minutes: 12
         run: |
@@ -346,6 +386,32 @@ jobs:
                 mknod -m 600 dev/console c 5 1
                 find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
               ' > "$RUNNER_TEMP/init-real-lib-$arm-$width.cpio")
+            done
+          done
+          for width in 64 32; do
+            profile="up$width"
+            for arm in stock inline; do
+              app_dir="$RUNNER_TEMP/generic-mit-$arm-$profile-app"
+              mkdir -p "$app_dir/dev"
+              if [[ "$arm" == stock ]]; then
+                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
+                  -Wno-attributes -DKWFEX_GENERIC_MIT_STOCK=1 \
+                  -DKWFEX_GENERIC_MIT_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
+                  vendor/c1-generic-source/thunk/fastmem-fex/frontend/real_mit_libs_corpus.c \
+                  -o "$app_dir/init"
+              else
+                gcc -static -no-pie -O3 -Wall -Wextra -Werror \
+                  -DKWFEX_GENERIC_MIT_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
+                  -o "$app_dir/init"
+              fi
+              (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+                mknod -m 600 dev/console c 5 1
+                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+              ' > "$RUNNER_TEMP/init-generic-mit-$arm-$width.cpio")
             done
           done
           clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
@@ -684,18 +750,71 @@ jobs:
             results/real-lib-64-stock.out results/real-lib-64-inline.out up64 \
             results/real-lib-32-stock.out results/real-lib-32-inline.out up32 \
             results/real-lib-lto-live.json | tee results/real-lib-lto-live-summary.txt
+          for width in 64 32; do
+            profile="up$width"
+            stock_log="results/generic-mit-$width-stock"
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$PWD/inputs/stock/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-generic-mit-stock-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$stock_log.out" 2>"$stock_log.err" || {
+                tail -n 100 "$stock_log.out" "$stock_log.err"
+                exit 1
+              }
+            cat "$stock_log.err" >> "$stock_log.out"
+            grep -F "KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_PASS arm=stock_kwemu profile=$profile " \
+              "$stock_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$stock_log.out"
+
+            inline_log="results/generic-mit-$width-inline"
+            if [[ "$width" == 64 ]]; then
+              generic_module="$PWD/inputs/c1-generic/mit-libs-auto-simd-mode-d-up64.wasm"
+            else
+              generic_module="$PWD/inputs/c1-generic/mit-libs-auto-simd-mode-d-up32.wasm"
+            fi
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=1 \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-$profile.wasm" \
+            KWFEX_INLINE_GENERIC_MIT_MODULE_PATH="$generic_module" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-generic-mit-inline-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$inline_log.out" 2>"$inline_log.err" || {
+                tail -n 100 "$inline_log.out" "$inline_log.err"
+                exit 1
+              }
+            cat "$inline_log.err" >> "$inline_log.out"
+            grep -F "KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_PASS arm=c1_auto_simd_inline profile=$profile " \
+              "$inline_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$inline_log.out"
+            grep -F "KWFEX_LIVE_C1_GENERIC_MIT_HOST_SUMMARY profile=$profile " \
+              "$inline_log.out"
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_c1_generic_mit_live.mjs \
+            results/generic-mit-64-stock.out results/generic-mit-64-inline.out \
+            results/generic-mit-32-stock.out results/generic-mit-32-inline.out \
+            results/c1-generic-mit-live.json | tee results/c1-generic-mit-live-summary.txt
           cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/quiet-timing-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/group-e-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/c11-atomics-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/real-lib-lto-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/c1-generic-mit-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
           sha256sum inputs/stock/kernel*.wasm inputs/z3/out/pr92_raw.wasm \
             inputs/z3/out/pr92_mode_c.wasm results/pr92_mode_c-*.wasm \
             results/pr92_mode_d-*.wasm results/candidate-kernel*.wasm \
             results/group-e-live-d-*.wasm results/group-e-live-checked.wasm \
             inputs/c1/guestva-c1-atomics-mode-d-up32.wasm \
             inputs/c1/guestva-c1-atomics-mode-d-up64.wasm \
+            inputs/c1-generic/mit-libs-auto-simd-mode-d-up32.wasm \
+            inputs/c1-generic/mit-libs-auto-simd-mode-d-up64.wasm \
             results/real-lib-lto-d-*.wasm results/real-lib-lto-report-*.json \
+            vendor/c1-generic-source/thunk/fastmem-fex/frontend/real_mit_libs_corpus.c \
+            thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
+            thunk/fastmem-fex/kwemu-inline/verify_c1_generic_mit_live.mjs \
             thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
             thunk/fastmem-fex/kwemu-inline/real_lib_lto.h \
             thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
