@@ -264,10 +264,6 @@ jobs:
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
             -O1 -fno-discard-value-names -S -emit-llvm \
             "$out/wine-primitives-guestva.c" -o "$out/wine-primitives.ll"
-          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
-            -O2 -fno-unroll-loops -fno-vectorize -fno-slp-vectorize -msimd128 -fno-discard-value-names \
-            -Wall -Wextra -Werror -S -emit-llvm \
-            "$out/wine-primitives-guestva.c" -o "$out/wine-primitives-simd.ll"
           KWFEX_GUESTVA_REPORT="$out/wine-llvm-provenance.json" \
             opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -passes=kwfex-guestva-lower -S "$out/wine-primitives.ll" \
@@ -285,8 +281,9 @@ jobs:
           opt-22 -verify-each -pass-remarks=loop-vectorize \
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,function(loop(licm,loop-idiom)),function(loop-vectorize),function(slp-vectorizer,instcombine)' \
-            -S "$out/wine-primitives-simd.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
+            -mattr=+simd128 \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-enable-simd128,function(loop(licm,loop-idiom)),function(loop-vectorize),function(slp-vectorizer,instcombine)' \
+            -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
           test "$opt_status" -eq 0
@@ -433,7 +430,7 @@ jobs:
             -o "$RUNNER_TEMP/wine-guestva-lowered.o"
           clang-22 --target=wasm64-unknown-unknown -c "$out/wine-auto-hoist-markers.ll" \
             -o "$RUNNER_TEMP/wine-auto-hoist-lowered.o"
-          clang-22 --target=wasm64-unknown-unknown -c "$out/wine-auto-hoist-simd-markers.ll" \
+          clang-22 --target=wasm64-unknown-unknown -msimd128 -c "$out/wine-auto-hoist-simd-markers.ll" \
             -o "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \

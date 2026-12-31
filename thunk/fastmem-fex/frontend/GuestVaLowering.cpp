@@ -2488,6 +2488,44 @@ public:
   }
 };
 
+class GuestVaEnableSIMD128Pass
+    : public PassInfoMixin<GuestVaEnableSIMD128Pass> {
+public:
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    bool Changed = false;
+    for (Function &F : M) {
+      if (F.isDeclaration()) continue;
+
+      StringRef Current;
+      if (F.hasFnAttribute("target-features"))
+        Current = F.getFnAttribute("target-features").getValueAsString();
+
+      SmallVector<StringRef, 16> Features;
+      Current.split(Features, ',', -1, false);
+      std::string Updated;
+      raw_string_ostream OS(Updated);
+      bool HasSIMD128 = false;
+      for (StringRef Feature : Features) {
+        if (Feature == "-simd128") continue;
+        if (Feature == "+simd128") HasSIMD128 = true;
+        if (OS.tell() != 0) OS << ',';
+        OS << Feature;
+      }
+      if (!HasSIMD128) {
+        if (OS.tell() != 0) OS << ',';
+        OS << "+simd128";
+      }
+      OS.flush();
+
+      if (Current != StringRef(Updated)) {
+        F.addFnAttr("target-features", Updated);
+        Changed = true;
+      }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+
 } // namespace
 
 // PassPlugin.h is not shipped by this runner's llvm-22-dev package. Keep the
@@ -2516,6 +2554,10 @@ extern "C" LLVM_ATTRIBUTE_WEAK KwfexPassPluginLibraryInfo llvmGetPassPluginInfo(
                   }
                   if (Name == "kwfex-guestva-hoist-page-slice-vector") {
                     MPM.addPass(GuestVaHoistPageSlicePass(true));
+                    return true;
+                  }
+                  if (Name == "kwfex-guestva-enable-simd128") {
+                    MPM.addPass(GuestVaEnableSIMD128Pass());
                     return true;
                   }
                   return false;
