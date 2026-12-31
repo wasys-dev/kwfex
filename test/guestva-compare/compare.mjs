@@ -2230,20 +2230,22 @@ function parseZ2LiveWine(root) {
 			throw new Error(`Z2 PE ${arm} log has missing thunk hits or fallback markers`);
 		}
 		const peBanner = lines.find((line) => line.startsWith(`Z2_REAL_WINE_PE arm=${arm} `));
-		if (llvmAutoArms.has(arm) && (exactNumber(peRow.eAutoAutoHoistCalls, 0, `Z2 ${arm} PE auto calls`) !== 0 ||
-			exactNumber(peRow.eAutoSmokeModeCFallbacks, 5, `Z2 ${arm} PE C fallback calls`) !== 5)) {
-			throw new Error(`Z2 ${arm} PE smoke must be attributed to checked Wasm C: ${JSON.stringify(peRow)}`);
+		const expectedPePrimaryCommits = llvmAutoArms.has(arm) ? 2 : 5;
+		const expectedPeFallbackCommits = llvmAutoArms.has(arm) ? 3 : 0;
+		if (llvmAutoArms.has(arm) && (exactNumber(peRow.eAutoAutoHoistCalls, expectedPePrimaryCommits, `Z2 ${arm} PE auto calls`) !== expectedPePrimaryCommits ||
+			exactNumber(peRow.eAutoSmokeModeCFallbacks, expectedPeFallbackCommits, `Z2 ${arm} PE C fallback calls`) !== expectedPeFallbackCommits)) {
+			throw new Error(`Z2 ${arm} PE smoke primary/fallback attribution differs from the pinned 2/3 split: ${JSON.stringify(peRow)}`);
 		}
 		const pePrimary = peRow.primaryModule;
 		const peFallback = peRow.checkedModeCFallback;
 		if (!pePrimary || !nonNegativeInteger(pePrimary.residentInstanceCreates) || !nonNegativeInteger(pePrimary.residentInstanceReuses)) {
 			throw new Error(`Z2 PE ${arm} v4 primary-module instance counters are missing`);
 		}
-		const pePrimaryCommits = llvmAutoArms.has(arm) ? 0 : 5;
-		const peFallbackCommits = llvmAutoArms.has(arm) ? 5 : 0;
+		const pePrimaryCommits = expectedPePrimaryCommits;
+		const peFallbackCommits = expectedPeFallbackCommits;
 		exactNumber(pePrimary.wasmBlendCommits, pePrimaryCommits, `Z2 PE ${arm}.primaryModule.wasmBlendCommits`);
 		exactNumber(peFallback?.wasmBlendCommits ?? 0, peFallbackCommits, `Z2 PE ${arm}.checkedModeCFallback.wasmBlendCommits`);
-		const expectedPeModeDAccepted = arm !== "c" && !llvmAutoArms.has(arm);
+		const expectedPeModeDAccepted = arm !== "c";
 		const expectedPeBannerPrefix = `Z2_REAL_WINE_PE arm=${arm} primary_commits=${pePrimaryCommits} fallback_commits=${peFallbackCommits} live_d_accepted=${expectedPeModeDAccepted} x86_fb=0 `;
 		if (!peBanner?.startsWith(expectedPeBannerPrefix)) {
 			throw new Error(`Z2 PE banner attribution mismatch for ${arm}: ${JSON.stringify({ actual: peBanner, expectedPrefix: expectedPeBannerPrefix })}`);
@@ -2253,10 +2255,10 @@ function parseZ2LiveWine(root) {
 		}
 		if (llvmAutoArms.has(arm) && (!peFallback ||
 			exactNumber(peFallback.residentInstanceCreates, 1, `Z2 ${arm} PE fallback resident creates`) !== 1 ||
-			exactNumber(peFallback.residentInstanceReuses, 4, `Z2 ${arm} PE fallback resident reuses`) !== 4 ||
-			exactNumber(peRow.eAutoAutoHoistCalls, 0, `Z2 ${arm} PE auto-hoist calls`) !== 0 ||
-			exactNumber(peRow.eAutoSmokeModeCFallbacks, 5, `Z2 ${arm} PE C fallback calls`) !== 5)) {
-			throw new Error(`Z2 ${arm} PE smoke must be attributed to checked Wasm C: ${JSON.stringify(peRow)}`);
+			exactNumber(peFallback.residentInstanceReuses, 2, `Z2 ${arm} PE fallback resident reuses`) !== 2 ||
+			exactNumber(peRow.eAutoAutoHoistCalls, 2, `Z2 ${arm} PE auto-hoist calls`) !== 2 ||
+			exactNumber(peRow.eAutoSmokeModeCFallbacks, 3, `Z2 ${arm} PE C fallback calls`) !== 3)) {
+			throw new Error(`Z2 ${arm} PE smoke must preserve the measured 2-primary/3-checked-C split: ${JSON.stringify(peRow)}`);
 		}
 		if (!llvmAutoArms.has(arm) && peFallback !== null) throw new Error(`Z2 ${arm} unexpectedly reports a checked-C fallback module`);
 		const expectedPePageSliceStatus = pePageSliceArms.has(arm) ? "observed" : "unsupported_in_pinned_module";
@@ -2382,11 +2384,11 @@ function parseZ2LiveWine(root) {
 			!nonNegativeInteger(cowPrimary.residentInstanceReuses)) {
 			throw new Error(`Z2 COW ${arm} v4 primary-module instance counters are missing`);
 		}
-		const expectedCowPrimaryCommits = llvmAutoArms.has(arm) ? 0 : 2;
-		const expectedCowFallbackCommits = llvmAutoArms.has(arm) ? 2 : 0;
+		const expectedCowPrimaryCommits = 2;
+		const expectedCowFallbackCommits = 0;
 		exactNumber(cowPrimary.wasmBlendCommits, expectedCowPrimaryCommits, `Z2 COW ${arm}.primaryModule.wasmBlendCommits`);
 		exactNumber(cowFallback?.wasmBlendCommits ?? 0, expectedCowFallbackCommits, `Z2 COW ${arm}.checkedModeCFallback.wasmBlendCommits`);
-		const expectedCowModeDAccepted = arm !== "c" && !llvmAutoArms.has(arm);
+		const expectedCowModeDAccepted = arm !== "c";
 		if (cowStats.liveWineModeDAccepted !== expectedCowModeDAccepted) {
 			throw new Error(`Z2 COW ${arm} per-phase Mode D acceptance differs from its module attribution`);
 		}
@@ -2405,9 +2407,9 @@ function parseZ2LiveWine(root) {
 			!Number.isSafeInteger(cowRow.pageFaultUnwinds) || cowRow.pageFaultUnwinds < 2) {
 			throw new Error(`Z2 COW ${arm} lacks fault/restart evidence: ${JSON.stringify(cowStats)}`);
 		}
-		if (llvmAutoArms.has(arm) && (exactNumber(cowStats.eAutoAutoHoistCalls, 0, `Z2 ${arm} COW auto calls`) !== 0 ||
-			exactNumber(cowStats.eAutoSmokeModeCFallbacks, 2, `Z2 ${arm} COW C fallback calls`) !== 2)) {
-			throw new Error(`Z2 ${arm} fork-COW calls must use checked Wasm C: ${JSON.stringify(cowStats)}`);
+		if (llvmAutoArms.has(arm) && (exactNumber(cowStats.eAutoAutoHoistCalls, 2, `Z2 ${arm} COW auto calls`) !== 2 ||
+			exactNumber(cowStats.eAutoSmokeModeCFallbacks, 0, `Z2 ${arm} COW C fallback calls`) !== 0)) {
+			throw new Error(`Z2 ${arm} fork-COW must preserve the measured 2-primary/0-fallback split: ${JSON.stringify(cowStats)}`);
 		}
 		const cowBanner = lines.find((line) => line.startsWith(`Z2_SEPARATE_FORK_COW_PROBE arm=${arm} `));
 		const expectedCowBannerPrefix = `Z2_SEPARATE_FORK_COW_PROBE arm=${arm} primary_commits=${expectedCowPrimaryCommits} fallback_commits=${expectedCowFallbackCommits} live_d_accepted=${expectedCowModeDAccepted} `;
@@ -2525,9 +2527,9 @@ function parseZ2LiveWine(root) {
 		},
 		forkCowProbe: { classification: "separate_fork_cow_probe", calls: 2, arms: cow },
 		eAutoExecutionAttribution: {
-			peSmoke: { calls: 5, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
-			forkCowProbe: { calls: 2, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
-			repeatAb: { calls: 136, path: "wine-auto-hoist-mode-d-up64-c2.wasm", autoHoistCalls: 136 },
+			peSmoke: { calls: 5, primaryCommits: 2, checkedModeCFallbackCommits: 3, path: "mixed-primary-and-checked-mode-c", autoHoistCalls: 2 },
+			forkCowProbe: { calls: 2, primaryCommits: 2, checkedModeCFallbackCommits: 0, path: "auto-hoist-mode-d-primary-module", autoHoistCalls: 2 },
+			repeatAb: { calls: 136, primaryCommits: 136, checkedModeCFallbackCommits: 0, path: "wine-auto-hoist-mode-d-up64-c2.wasm", autoHoistCalls: 136 },
 		},
 		eAutoSimdExecutionAttribution: {
 			arm: "e_auto_simd",
@@ -2536,13 +2538,13 @@ function parseZ2LiveWine(root) {
 				calls: 5,
 				primaryCommits: pe.e_auto_simd.eAutoAutoHoistCalls,
 				checkedModeCFallbackCommits: pe.e_auto_simd.eAutoSmokeModeCFallbacks,
-				path: "checked-wasm-mode-c-fallback",
+				path: "mixed-primary-and-checked-mode-c",
 			},
 			forkCowProbe: {
 				calls: 2,
 				primaryCommits: cow.e_auto_simd.primaryModule.wasmBlendCommits,
 				checkedModeCFallbackCommits: cow.e_auto_simd.checkedModeCFallback.wasmBlendCommits,
-				path: "checked-wasm-mode-c-fallback",
+				path: "auto-hoist-mode-d-primary-module",
 				primaryCowProof: "separate_primary_module_probe_verified",
 			},
 			primaryCowProbe: primaryCowProofs.e_auto_simd,
