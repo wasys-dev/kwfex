@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasys-dev.github.io/kwfex/z2-wine-live-candidate-v1.schema.json",
+  "title": "Optional normalized Z2 live Wine GuestVA arm",
+  "description": "Schema hook for a future pinned #112 artifact normalized to one live arm record. It is not evidence until a green #112 artifact is explicitly supplied and verified.",
+  "allOf": [
+    { "$ref": "./guestva-live-trace.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "liveLinuxIntegration": { "const": true },
+        "profile": { "const": "UP64" },
+        "arm": { "enum": ["A", "stock", "B", "C", "D0", "E"] },
+        "source": {
+          "type": "object",
+          "properties": {
+            "workloadId": { "pattern": "^wine11-win32u-" }
+          },
+          "required": ["workloadId"]
+        }
+      },
+      "required": ["liveLinuxIntegration", "profile", "arm", "source"]
+    }
+  ]
+}

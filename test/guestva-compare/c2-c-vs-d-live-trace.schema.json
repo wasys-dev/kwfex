@@ -79,8 +79,8 @@
             "type": "object",
             "required": ["checked", "inline"],
             "properties": {
-              "checked": { "type": "array" },
-              "inline": { "type": "array" }
+              "checked": { "type": "array", "items": { "$ref": "#/$defs/dispatchEvent" } },
+              "inline": { "type": "array", "items": { "$ref": "#/$defs/dispatchEvent" } }
             },
             "additionalProperties": true
           },
@@ -107,15 +107,36 @@
   "$defs": {
     "armCounters": {
       "type": "object",
-      "required": ["dispatchAttempts", "dispatchCompleted", "guestAccessImports", "tlbBindingImports", "readHits", "writeHits", "codeFlagDirectWriteViolations"],
+      "required": ["dispatchAttempts", "dispatchCompleted", "guestAccessImports", "operationGuestAccessImports", "tlbBindingImports", "outputBytes", "readHits", "writeHits", "codeFlagDirectWriteViolations"],
       "properties": {
         "dispatchAttempts": { "type": "integer", "minimum": 0 },
         "dispatchCompleted": { "type": "integer", "minimum": 0 },
         "guestAccessImports": { "type": "integer", "minimum": 0 },
+        "operationGuestAccessImports": { "type": "integer", "minimum": 0 },
         "tlbBindingImports": { "type": "integer", "minimum": 0 },
+        "outputBytes": { "type": "integer", "minimum": 0 },
         "readHits": { "type": ["integer", "string"], "minimum": 0, "pattern": "^[0-9]+$" },
         "writeHits": { "type": ["integer", "string"], "minimum": 0, "pattern": "^[0-9]+$" },
         "codeFlagDirectWriteViolations": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "dispatchEvent": {
+      "type": "object",
+      "required": ["mode", "profile", "ordinal", "operation", "occurrence", "operation_guest_access_imports", "tlb_binding_imports", "key_sha256", "status", "output_bytes", "output_sha256", "required_page_fault"],
+      "properties": {
+        "mode": { "enum": ["c", "d"] },
+        "profile": { "enum": ["up32", "up64"] },
+        "ordinal": { "type": "integer", "minimum": 1 },
+        "operation": { "type": "integer", "minimum": 1 },
+        "occurrence": { "type": "integer", "minimum": 1 },
+        "operation_guest_access_imports": { "type": "integer", "minimum": 0 },
+        "tlb_binding_imports": { "type": "integer", "minimum": 0 },
+        "key_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "status": { "type": "integer", "minimum": 0 },
+        "output_bytes": { "type": "integer", "minimum": 0 },
+        "output_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "required_page_fault": { "type": "boolean" }
       },
       "additionalProperties": true
     },

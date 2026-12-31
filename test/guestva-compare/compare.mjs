@@ -11,9 +11,10 @@ const candidateDir = resolve(args.get("--candidate-dir") ?? "");
 const candidateManifestPath = args.get("--candidate-manifest") ? resolve(args.get("--candidate-manifest")) : null;
 const outPath = resolve(args.get("--out") ?? "");
 const c2TracePath = args.has("--c2-trace") ? resolve(args.get("--c2-trace")) : null;
+const c2ArtifactDir = args.has("--c2-artifact-dir") ? resolve(args.get("--c2-artifact-dir")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
 if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out"].every((key) => args.has(key))) {
-	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --out FILE [--candidate-manifest FILE] [--c2-trace FILE]");
+	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --out FILE [--candidate-manifest FILE] [--c2-trace FILE --c2-artifact-dir DIR]");
 }
 
 const LIVE_BASELINES = [
@@ -51,6 +52,16 @@ const LATEST_Z2_LIVE = {
 	artifactId: "18301139242",
 	artifactName: "wine-win32u-abi10-up64-2cc4182091a08919691439b5ba65281d94d8fa7a",
 	artifactSha256: "2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8",
+};
+
+const C2_PINNED_TRACE = {
+	owner: "C2",
+	commit: "89c82ff24aba989c79cc000a5c0b7e01ffe2d163",
+	runId: "52933427651",
+	artifactId: "18316168022",
+	artifactName: "kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163",
+	zipBytes: 15884317,
+	zipSha256: "5c272275bcb4a0ac219362ea174418156c03ca4cce543a52e885e55d4327f052",
 };
 
 const STRUCTURAL_ONLY = [
@@ -397,9 +408,83 @@ function traceDecimal(value, label) {
 	throw new Error(`C2 trace ${label} must be a non-negative decimal counter`);
 }
 
-function importC2Trace(trace) {
+function findUniqueArtifactFile(root, name) {
+	const matches = [];
+	const visit = (directory) => {
+		for (const entry of readdirSync(directory, { withFileTypes: true })) {
+			const path = join(directory, entry.name);
+			if (entry.isDirectory()) visit(path);
+			else if (entry.isFile() && entry.name === name) matches.push(path);
+		}
+	};
+	visit(root);
+	if (matches.length !== 1) throw new Error(`C2 artifact must contain exactly one ${name}; found ${matches.length}`);
+	return matches[0];
+}
+
+function validateC2ArtifactHalts(root) {
+	if (!root) throw new Error("C2 live trace import requires the verified artifact directory");
+	const modes = [
+		["UP64", "checked", "boot-64-checked.out"],
+		["UP64", "inline", "boot-64-inline.out"],
+		["UP32", "checked", "boot-32-checked.out"],
+		["UP32", "inline", "boot-32-inline.out"],
+	];
+	return modes.map(([profile, mode, file]) => {
+		const path = findUniqueArtifactFile(root, file);
+		const text = readFileSync(path, "utf8");
+		if (!text.includes("kernel exited: halt (code 0)")) {
+			throw new Error(`C2 ${profile}/${mode} artifact log lacks clean halt 0`);
+		}
+		const arm = mode === "checked" ? "checked" : "inline";
+		const pass = text.match(new RegExp(`KWFEX_FT_LIVE_PASS arm=${arm} cases=(\\d+) fallback=(\\d+)`));
+		if (!pass) throw new Error(`C2 ${profile}/${mode} artifact log lacks its live pass marker`);
+		if (Number(pass[1]) !== 146 || Number(pass[2]) !== 3 ||
+			!text.includes(`KWFEX_INLINE_HOST_SUMMARY mode=${mode === "checked" ? "c" : "d"} profile=${profile.toLowerCase()} `)) {
+			throw new Error(`C2 ${profile}/${mode} artifact log does not match pinned 146-case host summary`);
+		}
+		return { profile, mode, cases: Number(pass[1]), fallback: Number(pass[2]), halt: { code: 0, kind: "halt", reason: "halt" } };
+	});
+}
+
+function timedEventProof(events, timings, mode, profile) {
+	const operationIds = new Map([["vkCmdCopyBuffer", 1], ["vkUpdateDescriptorSets", 2]]);
+	return timings.map((timing) => {
+		const operation = operationIds.get(timing.op);
+		if (operation === undefined) throw new Error(`C2 ${profile}/${mode} has unknown timed operation ${timing.op}`);
+		const baseline = events.find((event) => event.operation === operation && event.occurrence === 1);
+		const timed = baseline ? events.filter((event) => event.operation === operation &&
+			event.key_sha256 === baseline.key_sha256 && event.occurrence >= 2 && event.occurrence <= 65) : [];
+		const occurrences = timed.map((event) => event.occurrence).sort((a, b) => a - b);
+		const expected = Array.from({ length: 64 }, (_, index) => index + 2);
+		const rowsValid = Boolean(baseline && baseline.status === 0 &&
+			timing.iterations === 64 && timing.bytes === baseline.output_bytes &&
+			timed.length === 64 && JSON.stringify(occurrences) === JSON.stringify(expected) &&
+			timed.every((event) => event.status === 0 && event.required_page_fault === false &&
+				event.output_bytes === baseline.output_bytes && event.output_sha256 === baseline.output_sha256));
+		return {
+			op: timing.op,
+			operation,
+			iterations: timing.iterations,
+			dispatches: timed.length,
+			valid: rowsValid,
+			elapsedNs: timing.elapsedNs,
+			bytes: timing.bytes,
+			outputSha256: baseline?.output_sha256 ?? null,
+			operationGuestAccessImports: timed.reduce((sum, event) => sum + Number(event.operation_guest_access_imports ?? 0), 0),
+			tlbBindingImports: timed.reduce((sum, event) => sum + Number(event.tlb_binding_imports ?? 0), 0),
+		};
+	});
+}
+
+function importC2Trace(trace, { artifactHalts = [], provenance = null } = {}) {
 	if (trace?.schema !== "kwfex-c-vs-d-live-trace/v1" || trace?.pins?.unkernel !== "242405bba3ba617b63044c03e6d7d8ce53bf82f1") {
 		throw new Error("C2 trace schema or ABI 10 unkernel pin mismatch");
+	}
+	if (provenance && (provenance.commit !== "89c82ff24aba989c79cc000a5c0b7e01ffe2d163" ||
+		provenance.runId !== "52933427651" || provenance.artifactId !== "18316168022" ||
+		provenance.zipSha256 !== "5c272275bcb4a0ac219362ea174418156c03ca4cce543a52e885e55d4327f052")) {
+		throw new Error("C2 pinned artifact provenance mismatch");
 	}
 	if (!Array.isArray(trace.profiles) || trace.profiles.length !== 2 ||
 		new Set(trace.profiles.map((profile) => profile.profile)).size !== 2 ||
@@ -432,7 +517,9 @@ function importC2Trace(trace) {
 				dispatchAttempts: traceInteger(raw.dispatchAttempts, `${profile.profile}/${arm}.dispatchAttempts`),
 				dispatchCompleted: traceInteger(raw.dispatchCompleted, `${profile.profile}/${arm}.dispatchCompleted`),
 				translationImports: traceInteger(raw.guestAccessImports, `${profile.profile}/${arm}.guestAccessImports`),
+				operationGuestAccessImports: traceInteger(raw.operationGuestAccessImports, `${profile.profile}/${arm}.operationGuestAccessImports`),
 				bindingImports: traceInteger(raw.tlbBindingImports, `${profile.profile}/${arm}.tlbBindingImports`),
+				outputBytes: traceInteger(raw.outputBytes, `${profile.profile}/${arm}.outputBytes`),
 				readHits: traceDecimal(raw.readHits, `${profile.profile}/${arm}.readHits`),
 				writeHits: traceDecimal(raw.writeHits, `${profile.profile}/${arm}.writeHits`),
 				codeFlagDirectWriteViolations: traceInteger(raw.codeFlagDirectWriteViolations, `${profile.profile}/${arm}.codeFlagDirectWriteViolations`),
@@ -458,6 +545,32 @@ function importC2Trace(trace) {
 			readBytes: traceInteger(row.readBytes, `${profile.profile}/inline.readBytes`),
 			writeBytes: traceInteger(row.writeBytes, `${profile.profile}/inline.writeBytes`),
 		}));
+		const eventProof = {
+			checked: timedEventProof(profile.events.checked, checkedTiming, "c", profile.profile),
+			inline: timedEventProof(profile.events.inline, inlineTiming, "d", profile.profile),
+		};
+		for (const [arm, events] of [["checked", profile.events.checked], ["inline", profile.events.inline]]) {
+			const armCounters = counters[arm];
+			const expectedMode = arm === "checked" ? "c" : "d";
+			if (events.some((event, index) => event.mode !== expectedMode || event.profile !== profile.profile ||
+				event.ordinal !== index + 1 || !nonNegativeInteger(event.operation) || !nonNegativeInteger(event.occurrence) ||
+				!nonNegativeInteger(event.operation_guest_access_imports) || !nonNegativeInteger(event.tlb_binding_imports) ||
+				!shaPattern.test(event.key_sha256 ?? "") || !nonNegativeInteger(event.status) || !nonNegativeInteger(event.output_bytes) ||
+				!(event.output_sha256 === null || shaPattern.test(event.output_sha256 ?? "")) || typeof event.required_page_fault !== "boolean")) {
+				throw new Error(`C2 ${profile.profile}/${arm}: malformed dispatch event evidence`);
+			}
+			if (events.length !== armCounters.dispatchAttempts ||
+				events.filter((event) => event.status === 0).length !== armCounters.dispatchCompleted) {
+				throw new Error(`C2 ${profile.profile}/${arm}: dispatch event rows disagree with counters`);
+			}
+			const operationImports = events.reduce((sum, event) => sum + Number(event.operation_guest_access_imports ?? 0), 0);
+			const bindingImports = events.reduce((sum, event) => sum + Number(event.tlb_binding_imports ?? 0), 0);
+			const outputBytes = events.reduce((sum, event) => sum + Number(event.output_bytes ?? 0), 0);
+			if (operationImports !== armCounters.operationGuestAccessImports || bindingImports !== armCounters.bindingImports || outputBytes !== armCounters.outputBytes) {
+				throw new Error(`C2 ${profile.profile}/${arm}: import or output totals disagree with dispatch events`);
+			}
+		}
+		const outputTotalsMatched = counters.checked.outputBytes === counters.inline.outputBytes;
 		const timingShapeValid = checkedTiming.length === 2 && inlineTiming.length === 2 &&
 			[...checkedTiming, ...inlineTiming].every((row) => row.iterations === 64) &&
 			JSON.stringify(checkedTiming.map(({ op, iterations, bytes, readBytes, writeBytes }) => [op, iterations, bytes, readBytes, writeBytes])) ===
@@ -468,21 +581,68 @@ function importC2Trace(trace) {
 			counters.inline.dispatchCompleted > counters.inline.dispatchAttempts;
 		const dispatchEvidencePresent = counters.checked.dispatchAttempts > 0 && counters.inline.dispatchAttempts > 0 &&
 			counters.checked.dispatchCompleted > 0 && counters.inline.dispatchCompleted > 0;
-		const timingComparable = timingShapeValid && !dispatchMismatch && dispatchEvidencePresent;
+		const timedDispatchMismatch = eventProof.checked.some((row, index) =>
+			row.dispatches !== eventProof.inline[index]?.dispatches || row.dispatches !== 64 || eventProof.inline[index]?.dispatches !== 64);
+		const timedOutputParity = eventProof.checked.every((row) => {
+			const inline = eventProof.inline.find((candidate) => candidate.op === row.op);
+			return row.valid && inline?.valid && row.bytes === inline.bytes && row.outputSha256 === inline.outputSha256;
+		});
+		const timingComparable = timingShapeValid && outputTotalsMatched && timedOutputParity &&
+			!dispatchMismatch && !timedDispatchMismatch && dispatchEvidencePresent;
 		const timingReason = timingComparable ? null : dispatchMismatch ? "incomparable_wasm_dispatch_count" :
-			!dispatchEvidencePresent ? "missing_wasm_dispatch_evidence" : "incomparable_timed_phase_shape";
+			timedDispatchMismatch ? "incomparable_wasm_dispatch_count" : !dispatchEvidencePresent ? "missing_wasm_dispatch_evidence" :
+			!timedOutputParity ? "timed_output_parity_failed" : "incomparable_timed_phase_shape";
+		const opPairs = checkedTiming.map((checked) => {
+			const inline = inlineTiming.find((row) => row.op === checked.op);
+			return {
+				op: checked.op,
+				iterations: checked.iterations,
+				checkedElapsedNs: checked.elapsedNs,
+				inlineElapsedNs: inline?.elapsedNs ?? null,
+				checkedNsPerCall: checked.iterations > 0 ? checked.elapsedNs / checked.iterations : null,
+				inlineNsPerCall: inline?.iterations > 0 ? inline.elapsedNs / inline.iterations : null,
+				checkedOutputBytes: checked.bytes,
+				inlineOutputBytes: inline?.bytes ?? null,
+				checkedOutputSha256: eventProof.checked.find((row) => row.op === checked.op)?.outputSha256 ?? null,
+				inlineOutputSha256: eventProof.inline.find((row) => row.op === checked.op)?.outputSha256 ?? null,
+				checkedTimedDispatches: eventProof.checked.find((row) => row.op === checked.op)?.dispatches ?? 0,
+				inlineTimedDispatches: eventProof.inline.find((row) => row.op === checked.op)?.dispatches ?? 0,
+				outputParity: eventProof.checked.find((row) => row.op === checked.op)?.outputSha256 === eventProof.inline.find((row) => row.op === checked.op)?.outputSha256,
+				checkedOverInlineRatio: inline?.elapsedNs > 0 ? checked.elapsedNs / inline.elapsedNs : null,
+			};
+		});
 		const timingComparison = {
 			timingComparable,
 			reason: timingReason,
 			speedupAllowed: timingComparable,
+			outputTotalsMatched,
+			timedOutputParity,
 			timedIterationsPerOp: timingShapeValid ? 64 : null,
-			actualTimedWasmDispatchesPerOp: null,
+			actualTimedWasmDispatchesPerOp: {
+				checked: Object.fromEntries(eventProof.checked.map((row) => [row.op, row.dispatches])),
+				inline: Object.fromEntries(eventProof.inline.map((row) => [row.op, row.dispatches])),
+			},
+			eventProof: { checked: eventProof.checked, inline: eventProof.inline },
+			opPairs,
 			dispatchDelta: {
 				attempts: counters.inline.dispatchAttempts - counters.checked.dispatchAttempts,
 				completed: counters.inline.dispatchCompleted - counters.checked.dispatchCompleted,
 			},
 			imports: { checked: { bindingImports: counters.checked.bindingImports, translationImports: counters.checked.translationImports }, inline: { bindingImports: counters.inline.bindingImports, translationImports: counters.inline.translationImports } },
 		};
+		if (provenance) {
+			const matchesPinnedSummary = counters.checked.dispatchAttempts === 151 && counters.inline.dispatchAttempts === 151 &&
+				counters.checked.dispatchCompleted === 139 && counters.inline.dispatchCompleted === 139 &&
+				counters.checked.operationGuestAccessImports === 4218 && counters.inline.operationGuestAccessImports === 28 &&
+				counters.checked.bindingImports === 139 && counters.inline.bindingImports === 1304 &&
+				counters.inline.readHits === "2650" && counters.inline.writeHits === "559" &&
+				counters.checked.outputBytes === 24144 && counters.inline.outputBytes === 24144 &&
+				counters.checked.codeFlagDirectWriteViolations === 0 && counters.inline.codeFlagDirectWriteViolations === 0;
+			if (!matchesPinnedSummary || !timingComparison.timingComparable ||
+				eventProof.checked.some((row) => row.dispatches !== 64) || eventProof.inline.some((row) => row.dispatches !== 64)) {
+				throw new Error(`Pinned C2 ${profile.profile} summary or timed dispatch proof differs from the reviewed live run`);
+			}
+		}
 		return {
 			profile: profile.profile === "up64" ? "UP64" : "UP32",
 			halt: profile.halt,
@@ -495,6 +655,7 @@ function importC2Trace(trace) {
 			timingComparison,
 			caseEvidence: {
 				count: caseNames.length,
+				outputBytes: Object.values(profile.cases).reduce((sum, row) => sum + Number(row.bytes), 0),
 				cases: profile.cases,
 				independentOfTimingGate: true,
 				parityValidatedBy: "C2 trace producer checks C/D case outputs before writing this trace",
@@ -508,12 +669,18 @@ function importC2Trace(trace) {
 			events: profile.events,
 		};
 	});
+	if (artifactHalts.length && artifactHalts.length !== 4) throw new Error("C2 artifact must prove all four UP32/UP64 C/D clean halts");
 	return {
 		schema: "c3-c2-trace-import/v1",
 		sourceSchema: trace.schema,
 		pins: trace.pins,
+		provenance: provenance ?? C2_PINNED_TRACE,
+		cleanHaltEvidence: artifactHalts.length ? { count: artifactHalts.length, modes: artifactHalts } : null,
+		liveC2KernelInlineD: true,
+		liveWineModeD: false,
+		priorIncomparableRunsQuarantined: ["52918799441", "52921351640"],
 		liveWineEvidence: false,
-		greenC2AcceptanceClaimed: false,
+		greenC2AcceptanceClaimed: Boolean(provenance),
 		profiles,
 	};
 }
@@ -664,32 +831,58 @@ if (candidateContractSelfTest) {
 	if (![mockRecord, wrongMru, missingPageChunks, impureCeiling, probeImposter].every(rejected)) {
 		throw new Error("candidate contract accepted a mock-TLB, wrong-MRU, incomplete-E, non-private-F, or probe-only D fixture");
 	}
-	const c2TraceFixture = (cAttempts, cCompleted, dAttempts, dCompleted) => ({
-		schema: "kwfex-c-vs-d-live-trace/v1",
-		pins: { unkernel: "242405bba3ba617b63044c03e6d7d8ce53bf82f1" },
-		profiles: ["up64", "up32"].map((profile) => ({
-			profile,
-			halt: { code: 0, kind: "halt", reason: "halt" },
-			layout: {},
-			noncontiguousPages: {},
-			moduleSha256: { c: digest, d: digest },
-			counters: {
-				c: { dispatchAttempts: cAttempts, dispatchCompleted: cCompleted, guestAccessImports: 20, tlbBindingImports: 3, readHits: "0", writeHits: "0", codeFlagDirectWriteViolations: 0 },
-				d: { dispatchAttempts: dAttempts, dispatchCompleted: dCompleted, guestAccessImports: 10, tlbBindingImports: 5, readHits: "24", writeHits: "12", codeFlagDirectWriteViolations: 0 },
-			},
-			restartProof: {},
-			exactFaultCases: {},
-			smcCodeFlagWrite: { checked: { codeVa: "4096", pageVa: "4096", witness: { code_marked: true } }, inline: { codeVa: "8192", pageVa: "8192", witness: { code_marked: true } } },
-			warmNoncontiguousHits: {},
-			guestSummary: {},
-			timings: {
-				checked: ["copy", "descriptor"].map((op) => ({ op, iterations: 64, elapsedNs: 1000, bytes: 64, readBytes: 32, writeBytes: 32 })),
-				inline: ["copy", "descriptor"].map((op) => ({ op, iterations: 64, elapsedNs: 800, bytes: 64, readBytes: 32, writeBytes: 32 })),
-			},
-			cases: { "copy-normal": { status: 0, bytes: 16, sha256: digest, fallback: 0 } },
-			events: { checked: [], inline: [] },
-		})),
-	});
+	const c2TraceFixture = (cAttempts, cCompleted, dAttempts, dCompleted) => {
+		const eventsFor = (mode, profile, attempts, completed) => {
+			const seen = new Map();
+			return Array.from({ length: attempts }, (_, index) => {
+				const operation = index % 2 === 0 ? 1 : 2;
+				const occurrence = (seen.get(operation) ?? 0) + 1;
+				seen.set(operation, occurrence);
+				const operationImports = mode === "c" && operation === 1 ? 1 : 0;
+				return {
+					mode, profile, ordinal: index + 1, operation, occurrence,
+					operation_guest_access_imports: operationImports,
+					tlb_binding_imports: index < (mode === "c" ? 3 : 5) ? 1 : 0,
+					key_sha256: operation === 1 ? digest : "b".repeat(64),
+					status: index < completed ? 0 : 1, output_bytes: index < completed ? 64 : 0,
+					output_sha256: index < completed ? digest : null,
+					required_page_fault: false,
+				};
+			});
+		};
+		const makeProfile = (profile) => {
+			const checkedEvents = eventsFor("c", profile, cAttempts, cCompleted);
+			const inlineEvents = eventsFor("d", profile, dAttempts, dCompleted);
+			const operationImports = (events) => events.reduce((sum, event) => sum + event.operation_guest_access_imports, 0);
+			const timings = (elapsedNs) => ["vkCmdCopyBuffer", "vkUpdateDescriptorSets"].map((op) => ({
+				op, iterations: 64, elapsedNs, bytes: 64, readBytes: 32, writeBytes: 32,
+			}));
+			return {
+				profile,
+				halt: { code: 0, kind: "halt", reason: "halt" },
+				layout: {},
+				noncontiguousPages: {},
+				moduleSha256: { c: digest, d: digest },
+				counters: {
+					c: { dispatchAttempts: cAttempts, dispatchCompleted: cCompleted, guestAccessImports: 20, operationGuestAccessImports: operationImports(checkedEvents), tlbBindingImports: Math.min(cAttempts, 3), outputBytes: checkedEvents.reduce((sum, event) => sum + event.output_bytes, 0), readHits: "0", writeHits: "0", codeFlagDirectWriteViolations: 0 },
+					d: { dispatchAttempts: dAttempts, dispatchCompleted: dCompleted, guestAccessImports: 10, operationGuestAccessImports: operationImports(inlineEvents), tlbBindingImports: Math.min(dAttempts, 5), outputBytes: inlineEvents.reduce((sum, event) => sum + event.output_bytes, 0), readHits: "24", writeHits: "12", codeFlagDirectWriteViolations: 0 },
+				},
+				restartProof: {},
+				exactFaultCases: {},
+				smcCodeFlagWrite: { checked: { codeVa: "4096", pageVa: "4096", witness: { code_marked: true } }, inline: { codeVa: "8192", pageVa: "8192", witness: { code_marked: true } } },
+				warmNoncontiguousHits: {},
+				guestSummary: {},
+				timings: { checked: timings(1000), inline: timings(800) },
+				cases: { "copy-normal": { status: 0, bytes: 16, sha256: digest, fallback: 0 } },
+				events: { checked: checkedEvents, inline: inlineEvents },
+			};
+		};
+		return {
+			schema: "kwfex-c-vs-d-live-trace/v1",
+			pins: { unkernel: "242405bba3ba617b63044c03e6d7d8ce53bf82f1" },
+			profiles: [makeProfile("up64"), makeProfile("up32")],
+		};
+	};
 	const quarantinedC2 = importC2Trace(c2TraceFixture(23, 11, 151, 139));
 	const badTiming = quarantinedC2.profiles[0].timingComparison;
 	if (badTiming.timingComparable || badTiming.reason !== "incomparable_wasm_dispatch_count" || badTiming.speedupAllowed ||
@@ -697,16 +890,17 @@ if (candidateContractSelfTest) {
 		!quarantinedC2.profiles[0].caseEvidence.independentOfTimingGate || quarantinedC2.profiles[0].caseEvidence.count !== 1) {
 		throw new Error(`C2 23-vs-151 timing mismatch was not quarantined: ${JSON.stringify(badTiming)}`);
 	}
-	const balancedC2 = importC2Trace(c2TraceFixture(64, 64, 64, 64));
+	const balancedC2 = importC2Trace(c2TraceFixture(151, 139, 151, 139));
 	const goodTiming = balancedC2.profiles[0].timingComparison;
 	if (!goodTiming.timingComparable || !goodTiming.speedupAllowed || goodTiming.timedIterationsPerOp !== 64 ||
-		goodTiming.actualTimedWasmDispatchesPerOp !== null ||
+		goodTiming.actualTimedWasmDispatchesPerOp.checked.vkCmdCopyBuffer !== 64 ||
+		goodTiming.actualTimedWasmDispatchesPerOp.inline.vkUpdateDescriptorSets !== 64 ||
 		goodTiming.imports.checked.bindingImports !== 3 || goodTiming.imports.checked.translationImports !== 20 ||
-		balancedC2.liveWineEvidence || balancedC2.greenC2AcceptanceClaimed) {
+		balancedC2.liveWineEvidence || balancedC2.greenC2AcceptanceClaimed || !balancedC2.liveC2KernelInlineD || balancedC2.liveWineModeD) {
 		throw new Error(`balanced C2 timing trace was not accepted truthfully: ${JSON.stringify(goodTiming)}`);
 	}
 	console.log("GUESTVA_CANDIDATE_CONTRACT_PASS arms=9 parity=8 mockTlbRejected=1 variantChecks=4");
-	console.log("GUESTVA_C2_TIMING_GATE_PASS mismatch=23-vs-151 delta=128 quarantined=1 balanced=64-vs-64 accepted=1");
+	console.log("GUESTVA_C2_TIMING_GATE_PASS mismatch=23-vs-151 delta=128 quarantined=1 balanced=151-139-vs-151-139 per_op=64/64 accepted=1");
 	process.exit(0);
 }
 
@@ -715,7 +909,10 @@ const wine11 = parseWine11(up64Dir);
 const z2CurrentDir = args.get("--z2-current-dir") ? resolve(args.get("--z2-current-dir")) : null;
 const z2Current = z2CurrentDir ? parseWine11(z2CurrentDir, { latestZ2: true }) : null;
 const candidates = loadCandidateRecords(candidateDir);
-const c2TraceImport = c2TracePath ? importC2Trace(parseJson(c2TracePath)) : null;
+const c2TraceImport = c2TracePath ? importC2Trace(parseJson(c2TracePath), {
+	artifactHalts: validateC2ArtifactHalts(c2ArtifactDir),
+	provenance: C2_PINNED_TRACE,
+}) : null;
 
 const candidateArtifactManifest = candidateManifestPath && existsSync(candidateManifestPath)
 	? parseJson(candidateManifestPath) : [];
@@ -749,3 +946,14 @@ const report = {
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`GUESTVA_COMPARE_REPORT_WRITTEN candidates=${candidates.length} accepted=${acceptedCandidates.filter((row) => row.status === "accepted-live-trace").length} liveD=${liveDRecords.length} missingLiveD=${liveDRecords.length === 0} c2Profiles=${c2TraceImport?.profiles.length ?? 0}`);
+if (c2TraceImport) {
+	console.log(`GUESTVA_C2_SCOPE liveC2KernelInlineD=${c2TraceImport.liveC2KernelInlineD} liveWineModeD=${c2TraceImport.liveWineModeD} priorIncomparableRunsQuarantined=${JSON.stringify(c2TraceImport.priorIncomparableRunsQuarantined)} cleanHalts=${c2TraceImport.cleanHaltEvidence.count}/4 artifact=${c2TraceImport.provenance.artifactId} sha256=${c2TraceImport.provenance.zipSha256}`);
+	for (const profile of c2TraceImport.profiles) {
+		const c = profile.counters.checked;
+		const d = profile.counters.inline;
+		for (const timing of profile.timingComparison.opPairs) {
+			console.log(`GUESTVA_C2_TIMING profile=${profile.profile} op=${timing.op} C=${timing.checkedTimedDispatches}/64 D=${timing.inlineTimedDispatches}/64 C_total_ns=${timing.checkedElapsedNs} D_total_ns=${timing.inlineElapsedNs} C_ns_per_call=${timing.checkedNsPerCall} D_ns_per_call=${timing.inlineNsPerCall} C_over_D=${timing.checkedOverInlineRatio}x outputBytes=${timing.checkedOutputBytes}/${timing.inlineOutputBytes} outputParity=${timing.outputParity}`);
+		}
+		console.log(`GUESTVA_C2_COUNTERS profile=${profile.profile} dispatchAttempts=${c.dispatchAttempts}/${d.dispatchAttempts} dispatchCompleted=${c.dispatchCompleted}/${d.dispatchCompleted} operationGuestAccessImports=${c.operationGuestAccessImports}->${d.operationGuestAccessImports} tlbBindingImports=${c.bindingImports}->${d.bindingImports} readHits=${d.readHits} writeHits=${d.writeHits} codeFlagDirectWriteViolations=${c.codeFlagDirectWriteViolations}/${d.codeFlagDirectWriteViolations} cleanHalts=2/2 outputBytes=${c.outputBytes}/${d.outputBytes}`);
+	}
+}
