@@ -15,13 +15,20 @@ if (!options.has("--upstream") || !options.has("--out")) {
 const read = (path) => readFileSync(resolve(upstream, path), "utf8");
 const contractPath = resolve(dirname(fileURLToPath(import.meta.url)), "contract.json");
 const contract = JSON.parse(readFileSync(contractPath, "utf8"));
+const frozenWineInventory = contract.matchedX86DesktopRelay?.frozenBundleWineInventory;
+const presentWineTrees = frozenWineInventory?.presentWineTrees ?? [];
+const hasGeProton11X8664 = presentWineTrees.some((tree) =>
+	tree.name === "GE-Proton11-20" && tree.path === "/opt/wine/proton-x86_64" && tree.sizeMiB === 1581);
+const hasWow64 = presentWineTrees.some((tree) =>
+	tree.name === "wow64" && tree.path === "/opt/wine/wow64" && tree.sizeMiB === 530);
 if (contract.abi !== 10 || contract.unkernelPin !== "242405bba3ba617b63044c03e6d7d8ce53bf82f1" ||
     contract.frozenBundle?.bundleArtifact?.artifactId !== "18270370386" ||
     contract.matchedX86DesktopRelay?.selectedFlavour !== "wow64" ||
     contract.matchedX86DesktopRelay?.frozenBundleHasFlavour !== "proton-x86_64" ||
-    contract.matchedX86DesktopRelay?.frozenBundleWineInventory?.inventoryArtifactId !== "18295665170" ||
+    frozenWineInventory?.inventoryArtifactId !== "18270370386" ||
+    frozenWineInventory?.immutableDiskArtifactId !== "18270370386" || !hasGeProton11X8664 || !hasWow64 ||
     contract.matchedX86DesktopRelay?.protonX8664DataOverlay?.dataArtifact?.artifactId !== "18294957493") {
-	throw new Error("published page contract is not pinned to the frozen ABI 10 wow64 bundle");
+	throw new Error("published page contract is not pinned to the frozen ABI 10 x86 Wine inventory and separate Z3 overlay");
 }
 const checks = [
 	["official page run instructions", read(".agents/wine.md"), "node test/wine/page-check.mjs --gpu"],
