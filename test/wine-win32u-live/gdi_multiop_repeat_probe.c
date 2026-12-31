@@ -2,7 +2,7 @@
  * Staged fair TRACE=0 multi-op real Windows PE GDI benchmark & parity probe:
  *   - Exercises Wine 11.0 dibdrv hot ops across 64x64 and 256x256 (warmup=4, iters=64):
  *       1. AlphaBlend BI_RGB (blend_8888, sca=220, af=0)
- *       2. AlphaBlend BI_BITFIELDS 32-bpp RGB888 (blend_32, sca=220, af=0)
+ *       2. AlphaBlend BI_BITFIELDS 32-bpp BGRX8888 (blend_32, sca=220, af=0)
  *       3. PatBlt PATCOPY solid brush (solid_32)
  *       4. BitBlt SRCCOPY disjoint DIBs (copy_rect_32)
  *       5. BitBlt SRCCOPY self-overlapping scroll (+4,+4 AND -4,-4 memmove check)
@@ -93,9 +93,11 @@ static HBITMAP create_dib32(HDC dc, int w, int h, int bitfields, uint32_t **bits
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = bitfields ? BI_BITFIELDS : BI_RGB;
     if (bitfields) {
-        bmi.bmiColors[0] = 0x00ff0000u;
+        /* BGRX masks so Wine 11.0 actually selects funcs_32 (op=2, blend_32)
+         * instead of normalizing standard RGB888 masks to funcs_8888! */
+        bmi.bmiColors[0] = 0x000000ffu;
         bmi.bmiColors[1] = 0x0000ff00u;
-        bmi.bmiColors[2] = 0x000000ffu;
+        bmi.bmiColors[2] = 0x00ff0000u;
     }
     void *bits = NULL;
     HBITMAP bmp = CreateDIBSection(dc, (BITMAPINFO *)&bmi, DIB_RGB_COLORS, &bits, NULL, 0);
