@@ -10,8 +10,10 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/TypeSize.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdlib>
@@ -39,6 +41,10 @@ struct FunctionStats {
   uint64_t GuestF64Loads = 0;
   uint64_t GuestF32Stores = 0;
   uint64_t GuestF64Stores = 0;
+  uint64_t GuestV128Loads = 0;
+  uint64_t GuestV128Stores = 0;
+  uint64_t GuestBulkCopies = 0;
+  uint64_t GuestBulkFills = 0;
   uint64_t GuestGEPs = 0;
   uint64_t GuestPhis = 0;
   uint64_t GuestSelects = 0;
@@ -52,6 +58,12 @@ struct AccessRewrite {
   Instruction *Inst;
   bool IsLoad;
   std::string Stub;
+};
+
+struct BulkRewrite {
+  MemIntrinsic *Inst;
+  std::string Stub;
+  bool IsFill;
 };
 
 [[noreturn]] void reject(const Instruction *I, const Twine &Why) {
@@ -91,6 +103,7 @@ std::string rawLoadName(unsigned Bits) {
   if (Bits == 16) return "__kwfex_gva_raw_load_u16";
   if (Bits == 32) return "__kwfex_gva_raw_load_u32";
   if (Bits == 64) return "__kwfex_gva_raw_load_u64";
+  if (Bits == 128) return "__kwfex_gva_raw_load_v128";
   return {};
 }
 
@@ -99,6 +112,7 @@ std::string rawStoreName(unsigned Bits) {
   if (Bits == 16) return "__kwfex_gva_raw_store_u16";
   if (Bits == 32) return "__kwfex_gva_raw_store_u32";
   if (Bits == 64) return "__kwfex_gva_raw_store_u64";
+  if (Bits == 128) return "__kwfex_gva_raw_store_v128";
   return {};
 }
 
@@ -122,6 +136,17 @@ unsigned guestValueBits(Type *T, const DataLayout &DL, const Instruction *I) {
   // and signed zero without changing the raw-memory marker contract.
   if (T->isFloatTy()) return 32;
   if (T->isDoubleTy()) return 64;
+  if (auto *VT = dyn_cast<FixedVectorType>(T)) {
+    const TypeSize LaneBits = VT->getElementType()->getPrimitiveSizeInBits();
+    if (LaneBits.isScalable() || VT->getNumElements() * LaneBits.getFixedValue() != 128)
+      reject(I, "UNSUPPORTED_GUEST_VECTOR_WIDTH");
+    Type *LaneTy = VT->getElementType();
+    if (!LaneTy->isIntegerTy(8) && !LaneTy->isIntegerTy(16) &&
+        !LaneTy->isIntegerTy(32) && !LaneTy->isIntegerTy(64) &&
+        !LaneTy->isFloatTy() && !LaneTy->isDoubleTy())
+      reject(I, "UNSUPPORTED_GUEST_VECTOR_ELEMENT_TYPE");
+    return 128;
+  }
   reject(I, "UNSUPPORTED_GUEST_MEMORY_TYPE");
 }
 
@@ -133,6 +158,7 @@ void writeReport(const Module &M, const DataLayout &DL,
   uint64_t PrivateLoads = 0, PrivateStores = 0, GuestLoads = 0, GuestStores = 0;
   uint64_t GuestFpLoads = 0, GuestFpStores = 0;
   uint64_t GuestF32Loads = 0, GuestF64Loads = 0, GuestF32Stores = 0, GuestF64Stores = 0;
+  uint64_t GuestV128Loads = 0, GuestV128Stores = 0, GuestBulkCopies = 0, GuestBulkFills = 0;
   uint64_t GEPs = 0, Phis = 0, Selects = 0, Casts = 0, Calls = 0, Nested = 0;
   std::ostringstream O;
   O << "{\n  \"schema\":\"kwfex.guestva-provenance.v1\",\n"
@@ -161,6 +187,10 @@ void writeReport(const Module &M, const DataLayout &DL,
       << ",\"guest_f64_loads\":" << F.GuestF64Loads
       << ",\"guest_f32_stores\":" << F.GuestF32Stores
       << ",\"guest_f64_stores\":" << F.GuestF64Stores
+      << ",\"guest_v128_loads\":" << F.GuestV128Loads
+      << ",\"guest_v128_stores\":" << F.GuestV128Stores
+      << ",\"guest_bulk_copies\":" << F.GuestBulkCopies
+      << ",\"guest_bulk_fills\":" << F.GuestBulkFills
       << ",\"guest_geps\":" << F.GuestGEPs
       << ",\"guest_phi_merges\":" << F.GuestPhis
       << ",\"guest_select_merges\":" << F.GuestSelects
@@ -178,6 +208,10 @@ void writeReport(const Module &M, const DataLayout &DL,
     GuestF64Loads += F.GuestF64Loads;
     GuestF32Stores += F.GuestF32Stores;
     GuestF64Stores += F.GuestF64Stores;
+    GuestV128Loads += F.GuestV128Loads;
+    GuestV128Stores += F.GuestV128Stores;
+    GuestBulkCopies += F.GuestBulkCopies;
+    GuestBulkFills += F.GuestBulkFills;
     GEPs += F.GuestGEPs;
     Phis += F.GuestPhis;
     Selects += F.GuestSelects;
@@ -195,6 +229,10 @@ void writeReport(const Module &M, const DataLayout &DL,
     << ",\"guest_f64_loads\":" << GuestF64Loads
     << ",\"guest_f32_stores\":" << GuestF32Stores
     << ",\"guest_f64_stores\":" << GuestF64Stores
+    << ",\"guest_v128_loads\":" << GuestV128Loads
+    << ",\"guest_v128_stores\":" << GuestV128Stores
+    << ",\"guest_bulk_copies\":" << GuestBulkCopies
+    << ",\"guest_bulk_fills\":" << GuestBulkFills
     << ",\"guest_geps\":" << GEPs
     << ",\"guest_phi_merges\":" << Phis
     << ",\"guest_select_merges\":" << Selects
@@ -223,6 +261,7 @@ public:
 
     std::vector<FunctionStats> Stats;
     SmallVector<AccessRewrite, 32> Rewrites;
+    SmallVector<BulkRewrite, 8> BulkRewrites;
     for (Function &F : M) {
       if (F.isDeclaration()) continue;
       FunctionStats FS;
@@ -339,7 +378,9 @@ public:
             const unsigned Bits = guestValueBits(LI->getType(), DL, LI);
             Rewrites.push_back({LI, true, rawLoadName(Bits)});
             ++FS.GuestLoads;
-            if (LI->getType()->isFloatingPointTy()) {
+            if (Bits == 128) {
+              ++FS.GuestV128Loads;
+            } else if (LI->getType()->isFloatingPointTy()) {
               ++FS.GuestFpLoads;
               if (LI->getType()->isFloatTy()) ++FS.GuestF32Loads;
               else if (LI->getType()->isDoubleTy()) ++FS.GuestF64Loads;
@@ -356,7 +397,9 @@ public:
             const unsigned Bits = guestValueBits(SI->getValueOperand()->getType(), DL, SI);
             Rewrites.push_back({SI, false, rawStoreName(Bits)});
             ++FS.GuestStores;
-            if (SI->getValueOperand()->getType()->isFloatingPointTy()) {
+            if (Bits == 128) {
+              ++FS.GuestV128Stores;
+            } else if (SI->getValueOperand()->getType()->isFloatingPointTy()) {
               ++FS.GuestFpStores;
               if (SI->getValueOperand()->getType()->isFloatTy()) ++FS.GuestF32Stores;
               else if (SI->getValueOperand()->getType()->isDoubleTy()) ++FS.GuestF64Stores;
@@ -369,15 +412,31 @@ public:
           if (pointerAS(CX->getPointerOperand()) == 1)
             reject(CX, "UNSUPPORTED_GUEST_CMPXCHG");
         } else if (auto *MI = dyn_cast<MemIntrinsic>(&I)) {
-          if (pointerAS(MI->getRawDest()) > 1)
+          const unsigned DestAS = pointerAS(MI->getRawDest());
+          if (DestAS > 1)
             reject(MI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
-          if (pointerAS(MI->getRawDest()) == 1)
-            reject(MI, "UNSUPPORTED_GUEST_BULK_MEMORY_DESTINATION");
-          if (auto *MT = dyn_cast<MemTransferInst>(MI)) {
+          if (DestAS == 1) {
+            if (MI->isVolatile())
+              reject(MI, "UNSUPPORTED_GUEST_VOLATILE_BULK_MEMORY");
+            if (auto *MT = dyn_cast<MemTransferInst>(MI)) {
+              const unsigned SourceAS = pointerAS(MT->getRawSource());
+              if (SourceAS > 1)
+                reject(MI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+              if (SourceAS != 1)
+                reject(MI, "UNSUPPORTED_GUEST_BULK_CROSS_MEMORY");
+              BulkRewrites.push_back({MI, "__kwfex_gva_raw_memcpy_gg", false});
+              ++FS.GuestBulkCopies;
+            } else if (isa<MemSetInst>(MI)) {
+              BulkRewrites.push_back({MI, "__kwfex_gva_raw_memset_g", true});
+              ++FS.GuestBulkFills;
+            } else {
+              reject(MI, "UNSUPPORTED_GUEST_BULK_INTRINSIC");
+            }
+          } else if (auto *MT = dyn_cast<MemTransferInst>(MI)) {
             if (pointerAS(MT->getRawSource()) > 1)
               reject(MI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
             if (pointerAS(MT->getRawSource()) == 1)
-              reject(MI, "UNSUPPORTED_GUEST_BULK_MEMORY_SOURCE");
+              reject(MI, "UNSUPPORTED_GUEST_BULK_CROSS_MEMORY");
           }
         }
       }
@@ -393,6 +452,15 @@ public:
       if (R.IsLoad) {
         auto *LI = cast<LoadInst>(R.Inst);
         Type *ResultTy = LI->getType();
+        if (ResultTy->isVectorTy()) {
+          FunctionType *FT = FunctionType::get(ResultTy, {I64}, false);
+          FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+          Value *VA = B.CreatePtrToInt(LI->getPointerOperand(), I64, "kwfex.gva.addr");
+          Value *Raw = B.CreateCall(Stub, {VA}, "kwfex.gva.raw.load.v128");
+          LI->replaceAllUsesWith(Raw);
+          LI->eraseFromParent();
+          continue;
+        }
         const bool Is64 = R.Stub.find("_u64") != std::string::npos;
         FunctionType *FT = FunctionType::get(Is64 ? I64 : I32,
                                              {I64}, false);
@@ -412,6 +480,14 @@ public:
         auto *SI = cast<StoreInst>(R.Inst);
         Value *ValueToStore = SI->getValueOperand();
         Type *StoreTy = ValueToStore->getType();
+        if (StoreTy->isVectorTy()) {
+          FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, StoreTy}, false);
+          FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+          Value *VA = B.CreatePtrToInt(SI->getPointerOperand(), I64, "kwfex.gva.addr");
+          B.CreateCall(Stub, {VA, ValueToStore});
+          SI->eraseFromParent();
+          continue;
+        }
         unsigned Bits = StoreTy->isPointerTy() ? 64 : 0;
         if (auto *IT = dyn_cast<IntegerType>(StoreTy)) Bits = IT->getBitWidth();
         else if (StoreTy->isFloatTy()) Bits = 32;
@@ -432,9 +508,38 @@ public:
       }
     }
 
+    for (const BulkRewrite &R : BulkRewrites) {
+      MemIntrinsic *MI = R.Inst;
+      IRBuilder<> B(MI);
+      Value *Dest = B.CreatePtrToInt(MI->getRawDest(), I64, "kwfex.gva.bulk.dest");
+      Value *Length = MI->getLength();
+      if (Length->getType() != I64) {
+        auto *LenTy = dyn_cast<IntegerType>(Length->getType());
+        if (!LenTy) reject(MI, "UNSUPPORTED_GUEST_BULK_LENGTH_TYPE");
+        const unsigned Width = LenTy->getBitWidth();
+        if (Width < 64) Length = B.CreateZExt(Length, I64, "kwfex.gva.bulk.length");
+        else if (Width > 64) reject(MI, "UNSUPPORTED_GUEST_BULK_LENGTH_WIDTH");
+      }
+      if (R.IsFill) {
+        auto *MS = cast<MemSetInst>(MI);
+        Value *Fill = B.CreateZExt(MS->getValue(), I32, "kwfex.gva.bulk.fill");
+        FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, I32, I64}, false);
+        FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+        B.CreateCall(Stub, {Dest, Fill, Length});
+      } else {
+        auto *MT = cast<MemTransferInst>(MI);
+        Value *Source = B.CreatePtrToInt(MT->getRawSource(), I64, "kwfex.gva.bulk.source");
+        FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, I64, I64}, false);
+        FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+        B.CreateCall(Stub, {Dest, Source, Length});
+      }
+      MI->eraseFromParent();
+    }
+
     writeReport(M, DL, Stats);
     uint64_t GuestFpLoads = 0, GuestFpStores = 0;
     uint64_t GuestF32Loads = 0, GuestF64Loads = 0, GuestF32Stores = 0, GuestF64Stores = 0;
+    uint64_t GuestV128Loads = 0, GuestV128Stores = 0, GuestBulkCopies = 0, GuestBulkFills = 0;
     for (const FunctionStats &F : Stats) {
       GuestFpLoads += F.GuestFpLoads;
       GuestFpStores += F.GuestFpStores;
@@ -442,13 +547,21 @@ public:
       GuestF64Loads += F.GuestF64Loads;
       GuestF32Stores += F.GuestF32Stores;
       GuestF64Stores += F.GuestF64Stores;
+      GuestV128Loads += F.GuestV128Loads;
+      GuestV128Stores += F.GuestV128Stores;
+      GuestBulkCopies += F.GuestBulkCopies;
+      GuestBulkFills += F.GuestBulkFills;
     }
     errs() << "KWFEX_GUESTVA_LOWERED functions=" << Stats.size()
            << " accesses=" << Rewrites.size() << " guest_pointer_bits=64"
            << " guest_fp_loads=" << GuestFpLoads
            << " guest_fp_stores=" << GuestFpStores
            << " f32_loads=" << GuestF32Loads << " f64_loads=" << GuestF64Loads
-           << " f32_stores=" << GuestF32Stores << " f64_stores=" << GuestF64Stores << "\n";
+           << " f32_stores=" << GuestF32Stores << " f64_stores=" << GuestF64Stores << "\n"
+           << "KWFEX_GUESTVA_EXTENDED v128_loads=" << GuestV128Loads
+           << " v128_stores=" << GuestV128Stores
+           << " memory_copies=" << GuestBulkCopies
+           << " memory_fills=" << GuestBulkFills << "\n";
     return PreservedAnalyses::none();
   }
 };

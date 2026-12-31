@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const [emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, outDir] = process.argv.slice(2);
-if (![emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, outDir].every(Boolean)) {
-  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json ordinary-raw.wasm wine-raw.wasm out-dir");
+const [emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, outDir] = process.argv.slice(2);
+if (![emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, outDir].every(Boolean)) {
+  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm out-dir");
 }
 mkdirSync(outDir, { recursive: true });
 
@@ -39,10 +39,24 @@ function generate(prefix, rawPath) {
   const d64 = variants64.d;
   const d32 = variants32.d;
   ensure(c.report.mode === "C" && c.report.verification.ok, `${prefix}: Mode C post-emit verification failed`);
+  if (prefix === "simd-bulk") {
+    ensure(c.report.mem1SimdLoadsLowered > 0 && c.report.mem1SimdStoresLowered > 0,
+           `${prefix}: Mode C did not lower memory1 v128 loads/stores`);
+    ensure(c.report.mem1BulkOpsLowered > 0, `${prefix}: Mode C did not lower memory1 bulk operations`);
+  }
   for (const [label, d] of [["UP64", d64], ["UP32", d32]]) {
     ensure(d.report.mode === "D" && d.report.verification.ok, `${prefix}: ${label} Mode D post-emit verification failed`);
-    ensure(d.report.verification.backingDirectLoads > 0, `${prefix}: ${label} has no verified direct backing loads`);
-    ensure(d.report.verification.backingDirectStores > 0, `${prefix}: ${label} has no verified direct backing stores`);
+    if (prefix === "simd-bulk") {
+      ensure(d.report.verification.backingDirectSimdLoads > 0,
+             `${prefix}: ${label} has no verified direct backing v128 loads`);
+      ensure(d.report.verification.backingDirectSimdStores > 0,
+             `${prefix}: ${label} has no verified direct backing v128 stores`);
+      ensure(d.report.verification.backingDirectBulkOps > 0,
+             `${prefix}: ${label} has no checked backing memory.copy/fill helper`);
+    } else {
+      ensure(d.report.verification.backingDirectLoads > 0, `${prefix}: ${label} has no verified direct backing loads`);
+      ensure(d.report.verification.backingDirectStores > 0, `${prefix}: ${label} has no verified direct backing stores`);
+    }
     ensure(d.report.verification.privateMemOps > 0, `${prefix}: ${label} private memory operations were not retained`);
   }
   writeFileSync(`${outDir}/${prefix}-mode-c.wasm`, c.wasm);
@@ -199,6 +213,29 @@ class GuestMemory {
       store_u16: (va, value) => { this.storeCalls++; this.access(va, 2, this.encode(va, 2, value)); this.fillTlb(va, true); return 0; },
       store_u32: (va, value) => { this.storeCalls++; this.access(va, 4, this.encode(va, 4, value)); this.fillTlb(va, true); return 0; },
       store_u64: (va, value) => { this.storeCalls++; this.access(va, 8, this.encode(va, 8, value)); this.fillTlb(va, true); return 0; },
+      store_u128: (va, low, high) => {
+        const address = BigInt(va) & U64_MASK;
+        const payload = new Uint8Array(16);
+        const view = new DataView(payload.buffer);
+        view.setBigUint64(0, BigInt.asUintN(64, BigInt(low)), true);
+        view.setBigUint64(8, BigInt.asUintN(64, BigInt(high)), true);
+        const indices = [];
+        for (let i = 0; i < payload.length; i++) {
+          const cur = address + BigInt(i);
+          const page = this.pages.get(cur & ~PAGE_MASK);
+          if (!page || !page.writable) {
+            this.status = 3;
+            return this.status;
+          }
+          indices.push(Number(page.host + (cur & PAGE_MASK)));
+        }
+        this.storeCalls++;
+        for (let i = 0; i < payload.length; i++) this.bytes[indices[i]] = payload[i];
+        this.fillTlb(address, true);
+        this.fillTlb(address + 15n, true);
+        this.status = 0;
+        return 0;
+      },
       last_status: () => this.status,
     };
     const imports = { kwfex_guestva: gva };
@@ -362,6 +399,41 @@ function wineCase(host, instance, negativeStride) {
   return { out8888, out555, out565, tableRed };
 }
 
+function simdBulkCase(host, instance) {
+  const src = 0xa0_0000_0000n;
+  const dst = src + 0x1000n;
+  const fill = src + 0x2000n;
+  host.mapRange(src, 4096);
+  host.mapRange(dst, 4096);
+  host.mapRange(fill, 4096);
+  const sourceBytes = new Uint8Array(384);
+  const destinationBytes = new Uint8Array(384).fill(0xcc);
+  for (let i = 0; i < sourceBytes.length; i++) sourceBytes[i] = (i * 37 + 19) & 0xff;
+  host.writeGuest(src, sourceBytes);
+  host.writeGuest(dst, destinationBytes);
+  host.writeGuest(fill, destinationBytes);
+  const privateMemory = instance.exports.memory;
+  ensure(privateMemory instanceof WebAssembly.Memory, "simd/bulk private memory missing");
+  const heapOffset = 8192;
+  const result = instance.exports.kwfex_guestva_simd_bulk_case(src, dst, fill,
+                                                                BigInt(heapOffset), 37n, 37n);
+  const privateBytes = new Uint8Array(privateMemory.buffer, heapOffset, 2).slice();
+  const vectors = host.readGuest(dst, 96);
+  const copied = host.readGuest(dst + 128n, 37);
+  const filled = host.readGuest(fill + 256n, 37);
+  same(vectors, sourceBytes.slice(0, 96), "GuestVA v128 load/store bytes");
+  same(copied, sourceBytes.slice(128, 165), "GuestVA memory.copy bytes");
+  ensure(filled.every((byte) => byte === 0xa5), "GuestVA memory.fill bytes mismatch");
+  same(privateBytes, new Uint8Array([0x9b, 0xe0]), "private memory0 heap bytes");
+  return {
+    result,
+    vectors,
+    copied,
+    filled,
+    private_heap: privateBytes,
+  };
+}
+
 function parityFor(input, bytes) {
   const cHost = new GuestMemory(up64Layout);
   const d64Host = new GuestMemory(up64Layout);
@@ -371,7 +443,9 @@ function parityFor(input, bytes) {
   const d32Instance = instantiate(bytes.d32, d32Host, true);
   const run = input === "ordinary"
     ? (host, instance) => ({ main: ordinaryInput(host, instance), fp: fpRoundTrip(host, instance) })
-    : (host, instance) => ({
+    : input === "simd-bulk"
+      ? (host, instance) => simdBulkCase(host, instance)
+      : (host, instance) => ({
       top_down_negative_stride: wineCase(host, instance, true),
       bottom_up_positive_stride: wineCase(host, instance, false),
     });
@@ -409,20 +483,25 @@ function parityFor(input, bytes) {
 
 const ordinary = generate("ordinary-c", ordinaryRawPath);
 const wine = generate("wine-primitives", wineRawPath);
+const simdBulk = generate("simd-bulk", simdBulkRawPath);
 const ordinaryParity = parityFor("ordinary", ordinary);
 const wineParity = parityFor("wine", wine);
+const simdBulkParity = parityFor("simd-bulk", simdBulk);
 const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
     pr: 115,
-    commit: "055b8e72161f93a0828a23f649073c341f47e46e",
-    artifact_id: 18297574775,
+    commit: "43a64ec7b03d1243de00565f3131f71a7710cfa4",
+    artifact_id: 18305185926,
+    artifact_digest: "sha256:758b97b26cfa2c29d763d865294f3537e5ab7c92a42735bece01ac80212a79a0",
     up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
   },
   evidenceLabel: "generated_code_and_mock_tlb_parity_only",
   liveLinuxIntegration: false,
   ordinary_c: ordinaryParity,
   wine_primitives: wineParity,
+  simd_bulk: simdBulkParity,
 };
 writeFileSync(`${outDir}/guestva-c1-z3-cross-check.json`, `${JSON.stringify(report, null, 2)}\n`);
 console.log("GUESTVA_C1_Z3_END_TO_END=PASS label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");
+console.log("GUESTVA_SIMD_BULK_Z3_END_TO_END=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label=generated_code_and_mock_tlb_parity_only");

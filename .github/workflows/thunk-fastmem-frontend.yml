@@ -100,9 +100,35 @@ jobs:
           reject_case guestva_reject_inttoptr.c UNROOTED_INTEGER_TO_GUEST_POINTER
           reject_case guestva_reject_volatile.c UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_LOAD
           reject_case guestva_reject_atomic.c UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_LOAD -matomics
-          reject_case guestva_reject_vector.c UNSUPPORTED_GUEST_MEMORY_TYPE
-          reject_case guestva_reject_bulk.c UNSUPPORTED_GUEST_BULK_MEMORY_DESTINATION
+          reject_case guestva_reject_vector.c UNSUPPORTED_GUEST_VECTOR_WIDTH
+          reject_case guestva_reject_bulk.c UNSUPPORTED_GUEST_BULK_CROSS_MEMORY
+          reject_case guestva_reject_bulk_source.c UNSUPPORTED_GUEST_BULK_CROSS_MEMORY
           echo 'GUESTVA_UNSUPPORTED_OPS_FAIL_CLOSED=PASS'
+      - name: Lower ordinary-C GuestVA SIMD and bulk operations
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O2 -msimd128 -fno-discard-value-names -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/guestva_simd_bulk_case.c -o "$out/simd-bulk.ll"
+          KWFEX_GUESTVA_REPORT="$out/simd-bulk-provenance.json" \
+            opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/simd-bulk.ll" -o "$out/simd-bulk-markers.ll" \
+            2>"$out/simd-bulk-lowering.log"
+          cat "$out/simd-bulk-lowering.log"
+          jq -e '
+            .guest_pointer_bits == 64 and
+            .totals.private_loads > 0 and .totals.private_stores > 0 and
+            .totals.guest_v128_loads >= 6 and .totals.guest_v128_stores >= 6 and
+            .totals.guest_bulk_copies >= 1 and .totals.guest_bulk_fills >= 1
+          ' "$out/simd-bulk-provenance.json" >/dev/null || {
+            echo 'GUESTVA_SIMD_BULK_PROVENANCE=FAIL expected private memory0 plus v128 and bulk memory1 operations' >&2
+            jq . "$out/simd-bulk-provenance.json"
+            exit 1
+          }
+          jq -r '"GUESTVA_SIMD_BULK_PROVENANCE=PASS private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) v128_loads=\(.totals.guest_v128_loads) v128_stores=\(.totals.guest_v128_stores) memory_copy=\(.totals.guest_bulk_copies) memory_fill=\(.totals.guest_bulk_fills) pointer_bits=\(.guest_pointer_bits)"' \
+            "$out/simd-bulk-provenance.json"
       - name: Emit #92-compatible ordinary-C and pinned Wine marked Wasm
         timeout-minutes: 5
         run: |
@@ -124,6 +150,23 @@ jobs:
             "$RUNNER_TEMP/guestva-lowered.o" -o "$RUNNER_TEMP/guestva-placeholders.wasm"
           node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
             "$RUNNER_TEMP/guestva-placeholders.wasm" "$out/guestva-marked.wasm"
+          clang-22 --target=wasm64-unknown-unknown -c "$out/simd-bulk-markers.ll" \
+            -o "$RUNNER_TEMP/simd-bulk-lowered.o"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_guestva_simd_bulk_case \
+            "$RUNNER_TEMP/simd-bulk-lowered.o" -o "$RUNNER_TEMP/simd-bulk-placeholders.wasm"
+          node --check thunk/fastmem-fex/frontend/build_raw_guestva_extended.mjs
+          node thunk/fastmem-fex/frontend/build_raw_guestva_extended.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/simd-bulk-placeholders.wasm" "$out/simd-bulk-guestva-marked.wasm"
+          wasm-validate --enable-all "$out/simd-bulk-guestva-marked.wasm"
+          wasm2wat --enable-all --generate-names "$out/simd-bulk-guestva-marked.wasm" \
+            -o "$out/simd-bulk-guestva-marked.wat"
+          grep -Fq 'v128.load' "$out/simd-bulk-guestva-marked.wat"
+          grep -Fq 'v128.store' "$out/simd-bulk-guestva-marked.wat"
+          grep -Fq 'memory.copy 1 1' "$out/simd-bulk-guestva-marked.wat"
+          grep -Fq 'memory.fill 1' "$out/simd-bulk-guestva-marked.wat"
+          echo 'GUESTVA_SIMD_BULK_MARKED_WASM=PASS memory1_v128_load_store=1 memory1_memory_copy_fill=1'
           wasm-validate --enable-all "$out/guestva-marked.wasm"
           wasm2wat --enable-all --generate-names "$out/guestva-marked.wasm" -o "$out/guestva-marked.wat"
           node thunk/fastmem-fex/frontend/verify_marked_module.mjs \
@@ -205,23 +248,31 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
           z3="$RUNNER_TEMP/z3-115"
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18297574775 > "$out/z3-115-artifact-metadata.json"
-          jq -e '
-            .id == 18297574775 and
-            .name == "thunk-fastmem-inline-8cc6202817b38816dccf726a468e4ed9f9a57315" and
-            .digest == "sha256:a54a805aa5601c8cd926f3ccf380e0485d4d293c0adc98098041812e5d0a9cab" and
-            .workflow_run.id == 52889990951 and
-            .workflow_run.head_sha == "055b8e72161f93a0828a23f649073c341f47e46e"
-          ' "$out/z3-115-artifact-metadata.json" >/dev/null
-          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18297574775 sha=055b8e72161f93a0828a23f649073c341f47e46e'
+          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18305185926 > "$out/z3-115-artifact-metadata.json"; then
+            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18305185926' >&2
+            exit 1
+          fi
+          if ! jq -e '
+            .id == 18305185926 and
+            .name == "thunk-fastmem-inline-c13fe77d3dc4a3a0228489da96eb02fd97cff8b0" and
+            .digest == "sha256:758b97b26cfa2c29d763d865294f3537e5ab7c92a42735bece01ac80212a79a0" and
+            .workflow_run.id == 52903664818 and
+            .workflow_run.head_sha == "43a64ec7b03d1243de00565f3131f71a7710cfa4"
+          ' "$out/z3-115-artifact-metadata.json" >/dev/null; then
+            echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/name/digest/run/head_sha; observed:' >&2
+            jq '{id,name,digest,workflow_run:{id:.workflow_run.id,head_sha:.workflow_run.head_sha}}' \
+              "$out/z3-115-artifact-metadata.json" >&2
+            exit 1
+          fi
+          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18305185926 sha=43a64ec7b03d1243de00565f3131f71a7710cfa4'
       - uses: actions/download-artifact@v4
         with:
           repository: wasys-dev/kwfex
-          run-id: 52889990951
-          artifact-ids: 18297574775
+          run-id: 52903664818
+          artifact-ids: 18305185926
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/z3-115
-      - name: Verify Z3 Mode C and Mode D UP64/UP32 parity for both inputs
+      - name: Verify Z3 Mode C and Mode D UP64/UP32 parity for all inputs
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -233,7 +284,7 @@ jobs:
           node --check thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs
           node thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs \
             "$emitter" "$layout32" "$out/guestva-marked.wasm" \
-            "$out/wine-guestva-marked.wasm" "$out"
+            "$out/wine-guestva-marked.wasm" "$out/simd-bulk-guestva-marked.wasm" "$out"
           for wasm in "$out"/*-mode-c.wasm "$out"/*-mode-d-up64.wasm "$out"/*-mode-d-up32.wasm; do
             wasm-validate --enable-all "$wasm"
             wasm2wat --enable-all --generate-names "$wasm" -o "${wasm%.wasm}.wat"
