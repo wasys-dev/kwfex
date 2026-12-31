@@ -153,14 +153,18 @@ int main(void)
 	const uint32_t misaligned_before = UINT32_C(0x91a2b3c4);
 	*(uint32_t *)(void *)(data + 0x100u) = misaligned_before;
 	*(uint32_t *)(void *)(read_only + 0x100u) = UINT32_C(0x55667788);
-	*(uint64_t *)(void *)(code + 8u) = UINT64_C(0x1122334455667788);
 	*unmapped = 0x5a;
-	code[0] = 0xc3; /* x86-64 `ret`; execute the RWX page before the host probe. */
 	if (mprotect(code, (size_t)ATOMICS_PAGE_BYTES,
 		     PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
 		perror("KWFEX_LIVE_C11_ATOMICS_CODE_MPROTECT");
 		return 42;
 	}
+	/* Match the passing Vulkan SMC probe: write the stub while RWX, flush
+	 * instruction visibility, then execute this exact page before dispatch. */
+	*(uint64_t *)(void *)(code + 8u) = UINT64_C(0x1122334455667788);
+	code[0] = 0xc3; /* x86-64 `ret`. */
+	__builtin___clear_cache((char *)(void *)code,
+				(char *)(void *)(code + 1u));
 	((void (*)(void))(uintptr_t)code)();
 	if (mprotect(read_only, (size_t)ATOMICS_PAGE_BYTES, PROT_READ) != 0) {
 		perror("KWFEX_LIVE_C11_ATOMICS_RO_MPROTECT");

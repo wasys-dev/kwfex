@@ -465,6 +465,24 @@ function readWriteTlbTag(memory, guestVa) {
   return view.getBigUint64(offset, true);
 }
 
+function inspectWriteTlbEntry(memory, guestVa) {
+  assert.ok(active, 'write-TLB entry read escaped synchronous dispatch');
+  const base = queryTlbBase(active.kernel, active.cpu, 'write');
+  const slot = (guestVa >> 12n) & 16383n;
+  const offset = toIndex(base + slot * 16n, 'current CPU write-TLB entry');
+  const view = new DataView(memory.buffer);
+  assert.ok(offset + 16 <= view.byteLength,
+    'current CPU write-TLB entry is outside the backing memory');
+  const bytes = new Uint8Array(memory.buffer, offset, 16);
+  const tag = view.getBigUint64(offset, true);
+  return {
+    slot,
+    tag,
+    valid: tag !== BigInt(active.layout.invalid_tag),
+    entryHex: Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+  };
+}
+
 function validateTlbBases(readBase, writeBase) {
   if (readBase === 0n || writeBase === 0n)
     return bindingFailure('null-tlb-base');
@@ -908,29 +926,21 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
         bytesMutated: 0 };
     } else if (action === 3) {
       const codeFlag = BigInt(active.layout.code_flag);
-      // Execution warms the fetch/read side. Mirror the passing Vulkan SMC
-      // probe by doing a checked, same-value kernel copy into this already
-      // executed RWX page so the live write-TLB entry is materialized before
-      // inspecting its real code marker. This does not synthesize or edit the
-      // marker, and the guest bytes remain identical.
+      // The guest wrote this RWX page and then executed it before dispatch,
+      // which lets kwemu's decode path mark the existing write-TLB entry.
+      // Do not prime it with copy_to_v1 here: a checked write into the decoded
+      // 64-byte chunk is an SMC event and may correctly retire the marker,
+      // even when the copied bytes are unchanged.
       const before = u64(kernel.kwfex_gva_load_u64_v1(cpu, probeVa));
-      const stageWirePointer = u64(kernel.kwfex_gva_external_stage_v1());
-      const stagePointer = toIndex(stageWirePointer,
-        'C1 atomics code-page write-TLB staging');
-      const stageView = new DataView(memory.buffer);
-      assert.ok(stagePointer + 8 <= stageView.byteLength,
-        'C1 atomics code-page staging is outside backing memory');
-      stageView.setBigUint64(stagePointer, before, true);
-      const stageStatus = kernel.kwfex_gva_copy_to_v1(
-        cpu, probeVa, 8, stageWirePointer);
-      assert.equal(stageStatus >>> 0, 0,
-        'checked same-value write could not materialize code-page write TLB');
-      assert.equal(u64(kernel.kwfex_gva_load_u64_v1(cpu, probeVa)), before,
-        'checked code-page TLB priming changed guest bytes');
-      const tagBefore = readWriteTlbTag(memory, probeVa);
-      assert.ok((tagBefore & codeFlag) !== 0n &&
-        (tagBefore & (codeFlag - 1n)) === (probeVa >> 12n),
-      'executed C1 atomics code page is not marked in the live TLB');
+      const writeEntryBefore = inspectWriteTlbEntry(memory, probeVa);
+      const tagBefore = writeEntryBefore.tag;
+      const codePageTagMatches = (tagBefore & codeFlag) !== 0n &&
+        (tagBefore & (codeFlag - 1n)) === (probeVa >> 12n);
+      assert.ok(codePageTagMatches,
+        `executed C1 atomics code page is not marked in the live TLB: ` +
+        `va=0x${probeVa.toString(16)} slot=${writeEntryBefore.slot.toString()} ` +
+        `tag=0x${tagBefore.toString(16).padStart(16, '0')} ` +
+        `entryHex=${writeEntryBefore.entryHex} tlbValid=${writeEntryBefore.valid}`);
       const writesBefore = u64(body.exports.kwfex_inline_stats(1));
       expectAtomicTrap(() => atomicExport(body.exports, 'rmw_add', 64)(
         probePointer, 1n), 'code-marked C1 u64 atomic add');
