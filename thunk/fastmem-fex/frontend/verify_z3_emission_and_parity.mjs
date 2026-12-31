@@ -111,9 +111,12 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
 const PAGE = 4096n;
 const PAGE_MASK = PAGE - 1n;
 const U64_MASK = 0xffffffffffffffffn;
+const TLB_CODE_FLAG = 0x8000000000000000n;
 const DTLB_ENTRIES = 16384;
 const DTLB_MASK = BigInt(DTLB_ENTRIES - 1);
 const TLB_INVALID = U64_MASK;
+const INLINE_STATS_WRITE_HITS = 1;
+const INLINE_STATS_CODE_SLOW_WRITES = 3;
 
 class GuestMemory {
   constructor(layout) {
@@ -211,9 +214,11 @@ class GuestMemory {
       this.dv.setBigUint64(off + 8, 0n, true);
       return;
     }
-    this.dv.setBigUint64(off, page >> 12n, true);
+    // kwemu stores code_flag in the write-TLB tag; add remains the plain VA bias.
+    let tag = page >> 12n;
+    if (writing && entry.codeGuard) tag |= TLB_CODE_FLAG;
+    this.dv.setBigUint64(off, tag, true);
     let translated = (entry.host - page) & U64_MASK;
-    if (writing && entry.codeGuard) translated |= 0x8000000000000000n;
     this.dv.setBigUint64(off + 8, translated, true);
   }
 
@@ -668,7 +673,15 @@ function autoFallbackRun(wasm, layout, forD, which) {
     instance.exports.kwfex_guestva_auto_fill(dst, count, 0x01020304);
     const output = host.readGuest(dst, length);
     same(output, u32Pattern(count, 0x01020304), "code-flag checked fallback bytes");
-    result = { sha256: sha256(output), code_slow_writes: host.codeSlowWrites };
+    const inlineStats = forD ? instance.exports.kwfex_inline_stats : null;
+    if (forD) ensure(typeof inlineStats === "function", "code-flag D module lacks inline counters");
+    result = {
+      sha256: sha256(output),
+      code_slow_writes: host.codeSlowWrites,
+      inline_code_slow_writes: forD ? Number(inlineStats(INLINE_STATS_CODE_SLOW_WRITES)) : 0,
+      // In this isolated case, every inline write hit targets the code-marked page.
+      code_flag_direct_write_violations: forD ? Number(inlineStats(INLINE_STATS_WRITE_HITS)) : 0,
+    };
   } else if (which === "cow-ro") {
     const dst = 0xb008000000n;
     const before = Uint8Array.from({ length: 16 }, (_, i) => 0x80 + i);
@@ -753,10 +766,19 @@ function autoHoistParityFor(d0, e) {
     if (name === "cow-ro") ensure(c.fault && c.zero_write, "COW_RO must fault before modifying bytes");
     if (name === "cross-page-cow") ensure(c.fault && c.zero_write, "cross-page COW_RO must fault before any byte changes");
     if (name === "same-physical-alias") ensure(c.callbacks > 0, "Mode C alias must use checked fallback");
-    if (name === "code-flag")
-      ensure(d0u64.code_slow_writes > 0 && eu64.code_slow_writes > 0 &&
-             d0u32.code_slow_writes > 0 && eu32.code_slow_writes > 0,
-             "code_flag must retain checked slow writes in UP32/UP64 D paths");
+    if (name === "code-flag") {
+      const codeFlagD = { d0_up64: d0u64, e_up64: eu64, d0_up32: d0u32, e_up32: eu32 };
+      const safe = Object.values(codeFlagD).every((candidate) =>
+        candidate.code_slow_writes > 0 && candidate.inline_code_slow_writes > 0 &&
+        candidate.code_flag_direct_write_violations === 0);
+      ensure(safe, `code_flag safety mismatch: ${JSON.stringify(Object.fromEntries(
+        Object.entries(codeFlagD).map(([name, candidate]) => [name, {
+          checked_slow_callbacks: candidate.code_slow_writes,
+          inline_code_slow_writes: candidate.inline_code_slow_writes,
+          direct_write_violations: candidate.code_flag_direct_write_violations,
+        }]),
+      ))}`);
+    }
     rows[name] = c;
     console.log(`AUTO_E_FALLBACK_PARITY=PASS case=${name} up32=1 up64=1`);
   }
