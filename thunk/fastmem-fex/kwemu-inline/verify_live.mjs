@@ -210,15 +210,27 @@ function assertCodePageWrite(text, events, mode, profile) {
 }
 
 function assertWarmNoncontiguousHits(text, events, profile) {
-  const highVa = markerVa(text,
-    'KWFEX_FT_HIGH_ALIAS_WARM_READY arm=inline ', 'va');
+  const highBase = BigInt(markerVa(text,
+    'KWFEX_FT_HIGH_ALIAS_WARM_READY arm=inline ', 'va'));
+  const warmRegionsVa = BigInt(markerVa(text,
+    'KWFEX_FT_HIGH_ALIAS_WARM_CALL arm=inline ', 'regions_va'));
+  const warmResultVa = markerVa(text,
+    'KWFEX_FT_HIGH_ALIAS_WARM_CALL arm=inline ', 'result_va');
   const pfnLine = text.match(/KWFEX_INLINE_NONCONTIG_PFNS low=0x([0-9a-f]+) high=0x([0-9a-f]+)/);
   assert.ok(pfnLine, `${profile}: noncontiguous VA marker missing`);
-  assert.equal(`0x${pfnLine[2]}`, `0x${BigInt(highVa).toString(16)}`,
+  assert.equal(`0x${pfnLine[2]}`, `0x${highBase.toString(16)}`,
     `${profile}: warm high alias differs from its PFN mapping marker`);
-  const lowVa = BigInt(`0x${pfnLine[1]}`).toString();
-  const matching = events.filter((event) => event.args[5] === highVa &&
-    event.result_va === lowVa && event.status === 0 &&
+  const lowBase = BigInt(`0x${pfnLine[1]}`);
+  const lowVa = lowBase.toString();
+  assert.ok(warmRegionsVa >= highBase && warmRegionsVa + 48n <= highBase + 8192n,
+    `${profile}: warm region array is outside the 512-GiB alias`);
+  assert.ok((warmRegionsVa & 4095n) + 48n > 4096n,
+    `${profile}: warm region array did not cross the noncontiguous page edge`);
+  assert.equal(warmResultVa, lowVa,
+    `${profile}: warm output marker differs from the mapped low alias`);
+  const matching = events.filter((event) => event.operation === 1 &&
+    event.args.includes(warmRegionsVa.toString()) &&
+    event.result_va === warmResultVa && event.status === 0 &&
     event.required_page_fault === false);
   assert.equal(matching.length, 1,
     `${profile}: warm noncontiguous alias call was not uniquely observed`);
@@ -231,7 +243,8 @@ function assertWarmNoncontiguousHits(text, events, profile) {
     'warm inline dispatch called GuestVA translation imports');
   assert.equal(BigInt(event.inline.overflow_faults), 0n,
     `${profile}: warm noncontiguous access overflowed`);
-  return { high_va: `0x${BigInt(highVa).toString(16)}`,
+  return { high_va: `0x${highBase.toString(16)}`,
+    regions_va: `0x${warmRegionsVa.toString(16)}`,
     low_va: `0x${BigInt(lowVa).toString(16)}`,
     inline: event.inline,
     guest_access_imports: event.guest_access_imports,

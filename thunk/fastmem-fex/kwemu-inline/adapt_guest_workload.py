@@ -355,6 +355,9 @@ fail:
     source = replace_once(
         source,
         "\t(void)run_case(\"copy-cross-high-alias-warm\",\n\t\t\tKWFEX_FT_OP_VK_CMD_COPY_BUFFER, &copy_args,\n\t\t\toutput, CASE_OUTPUT_CAP, 0, 1);\n",
+        "\tprintf(\"KWFEX_FT_HIGH_ALIAS_WARM_CALL arm=%s regions_va=0x%llx result_va=0x%llx\\n\",\n"
+        "\t       arm_names[KWFEX_ARM], (unsigned long long)copy_args.regions_va,\n"
+        "\t       (unsigned long long)(uintptr_t)mapping.low);\n"
         "\t(void)run_case(\"copy-cross-high-alias-warm\",\n\t\t\tKWFEX_FT_OP_VK_CMD_COPY_BUFFER, &copy_args,\n\t\t\tmapping.low, mapping.size, 0, 0);\n",
         "warm noncontiguous alias read and write D-hit witness",
     )
