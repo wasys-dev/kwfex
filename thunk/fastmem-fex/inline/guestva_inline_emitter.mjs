@@ -105,8 +105,11 @@ const BACKING_RAW_SPECS = Object.freeze({
   store_v128: { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 11, align: 0, valType: 0x7b },
   load_v64:   { params: [0x7e], results: [0x7b], kind: "vload",  sub: 93, align: 0 },
   store_v64:  { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 91, align: 0, valType: 0x7b, lane: 0 },
-  load_v32:   { params: [0x7e], results: [0x7b], kind: "vload",  sub: 92, align: 0 },
-  store_v32:  { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 90, align: 0, valType: 0x7b, lane: 0 },
+  load_v32:     { params: [0x7e], results: [0x7b], kind: "vload",  sub: 92, align: 0 },
+  store_v32:    { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 90, align: 0, valType: 0x7b, lane: 0 },
+  load_v8x8_u:  { params: [0x7e], results: [0x7b], kind: "vload",  sub: 2,  align: 0 },
+  load_v16x4_u: { params: [0x7e], results: [0x7b], kind: "vload",  sub: 4,  align: 0 },
+  load_v32x2_u: { params: [0x7e], results: [0x7b], kind: "vload",  sub: 6,  align: 0 },
   copy_b2b:   { params: [0x7e, 0x7e, 0x7f], results: [], kind: "bcopy" },
   copy_b2p:   { params: [0x7f, 0x7e, 0x7f], results: [], kind: "copy_b2p" },
   copy_p2b:   { params: [0x7e, 0x7f, 0x7f], results: [], kind: "copy_p2b" },
@@ -869,11 +872,11 @@ export function verifyEmittedModule(emittedBytes, spec) {
           if (SIMD_MEMARG_OPS.has(sub)) {
             const ma = r.readMemArg();
             if (ma.memidx === spec.backingMemIdx) {
-              if (sub !== 0 && sub !== 11 && sub !== 92 && sub !== 93) {
+              if (sub !== 0 && sub !== 2 && sub !== 4 && sub !== 6 && sub !== 11 && sub !== 92 && sub !== 93) {
                 throw new RewriteError("VERIFY_UNSUPPORTED_BACKING_SIMD", `unsupported SIMD op 0xfd ${sub} targets backing`);
               }
               if (!allowedBacking.has(i)) throw new RewriteError("VERIFY_UNGUARDED_BACKING_ACCESS", `func def[${i}] touches backing via v128`);
-              if (sub === 0 || sub === 92 || sub === 93) backingSimdLoads++; else backingSimdStores++;
+              if (sub === 0 || sub === 2 || sub === 4 || sub === 6 || sub === 92 || sub === 93) backingSimdLoads++; else backingSimdStores++;
             } else if (ma.memidx === spec.privateMemIdx) privateOps++;
             else throw new RewriteError("VERIFY_BAD_MEMIDX", `unexpected SIMD memidx ${ma.memidx}`);
           } else if (SIMD_MEMARG_LANE_OPS.has(sub)) {
