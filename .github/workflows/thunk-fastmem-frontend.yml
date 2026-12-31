@@ -845,7 +845,8 @@ jobs:
             exit 1
           fi
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
-            -ffast-math -ffp-contract=off -O2 -fno-vectorize -fno-slp-vectorize \
+            -fassociative-math -fno-signed-zeros -fno-trapping-math \
+            -ffp-contract=off -O2 -fno-vectorize -fno-slp-vectorize \
             -fno-unroll-loops -fno-discard-value-names -Wall -Wextra -Werror \
             -S -emit-llvm "$source" -o "$out/mit-reductions.ll"
           KWFEX_GUESTVA_REPORT="$out/mit-reductions-d0-provenance.json" \
