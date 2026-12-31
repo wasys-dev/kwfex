@@ -373,6 +373,9 @@ jobs:
             --export=portable_ed25519_verify_guestva \
             --export=portable_utf16le_to_utf8_strict_v128_guestva \
             --export=portable_fse_decode_lto_guestva \
+            --export=portable_rev_memmove_adaptive_guestva \
+            --export=portable_resample_44k1_48k_v128_guestva \
+            --export=portable_zstd_block_decode_lto_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -767,6 +770,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/utf16-to-utf8-dxt5-xxh64-lto-report.json | tee out/utf16-to-utf8-dxt5-xxh64-lto-summary.txt
           cat out/utf16-to-utf8-dxt5-xxh64-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_frag_pfn_resampler_zstd_lto.mjs
+          node thunk/fastmem-fex/inline/test_frag_pfn_resampler_zstd_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/frag-pfn-resampler-zstd-lto-report.json | tee out/frag-pfn-resampler-zstd-lto-summary.txt
+          cat out/frag-pfn-resampler-zstd-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat

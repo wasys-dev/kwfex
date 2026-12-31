@@ -756,6 +756,109 @@ __attribute__((unused)) static inline int32_t kwfex_gva_iovec_preflight_write(
   return KWFEX_GVA_ST_OK;
 }
 
+/* ============================================================================
+ * 12. Adaptive Fragmented-PFN Backward-Anchor Span Cache (kwfex_gva_rev_cache_t):
+ *    On live Linux anonymous heaps, adjacent virtual pages frequently map to
+ *    non-contiguous PFNs. Probing 15 pages backward (va - 60 KiB) returns only
+ *    4 KiB and misses va on every row (2x miss storm).
+ *    Strategy:
+ *      - Starts with contig_ok = 1 and tries a page-aligned 64 KiB backward
+ *        probe (covers 15 full pages backward on contiguous PFNs).
+ *      - On the FIRST shortfall where slice_end <= va, latches contig_ok = 0
+ *        and anchors strictly at va's OWN 4 KiB page start (va & ~4095ULL),
+ *        guaranteeing 1-call coverage on [va, min(va+ulen, page_end)) even on
+ *        100% fragmented non-contiguous Linux PFNs!
+ *    Pure local struct, zero mutable globals, wraparound-safe bounds checks.
+ * ============================================================================ */
+typedef struct {
+  uint64_t base_va;
+  uint64_t end_va;
+  uint64_t back_off;
+  uint64_t min_va;
+  uint32_t contig_ok;
+} kwfex_gva_rev_cache_t;
+
+__attribute__((unused)) static inline void kwfex_gva_rev_cache_init(
+    kwfex_gva_rev_cache_t *c, uint64_t min_va) {
+  c->base_va = 0u;
+  c->end_va = 0u;
+  c->back_off = 0u;
+  c->min_va = min_va;
+  c->contig_ok = 1u;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_rev_cache_lookup(
+    kwfex_gva_rev_cache_t *c, uint64_t va, int32_t len, int32_t is_write, uint64_t *out_off) {
+  if (len <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+  uint64_t ulen = (uint64_t)(uint32_t)len;
+  uint64_t span = c->end_va - c->base_va;
+  if (span > 0u && (va - c->base_va) <= span && ulen <= span - (va - c->base_va)) {
+    *out_off = c->back_off + (va - c->base_va);
+    return len;
+  }
+  uint64_t page_start = va & ~4095ULL;
+  uint64_t safe_min = c->min_va <= va ? c->min_va : va;
+  uint64_t end_va = va + ulen;
+  if (end_va < va) return -KWFEX_GVA_ST_OVERFLOW;
+
+  /* 1. Contiguous fast probe (page-aligned 64 KiB backward window) */
+  if (c->contig_ok) {
+    uint64_t end_page = (end_va + 4095ULL) & ~4095ULL;
+    uint64_t win_start = end_page > 65536ULL ? end_page - 65536ULL : 0u;
+    uint64_t fv = win_start > safe_min ? win_start : safe_min;
+    if (fv > va) fv = va;
+    uint64_t ask = end_va - fv;
+    if (ask > 65536ULL) ask = 65536ULL;
+    uint64_t off = 0u;
+    int32_t n = is_write
+        ? kwfex_raw_page_slice_write_span(fv, (int32_t)ask, &off)
+        : kwfex_raw_page_slice_read_span(fv, (int32_t)ask, &off);
+    if (n > 0) {
+      uint64_t un = (uint64_t)(uint32_t)n;
+      if ((va - fv) < un && ulen <= un - (va - fv)) {
+        c->base_va = fv;
+        c->end_va = fv + un;
+        c->back_off = off;
+        *out_off = off + (va - fv);
+        return len;
+      }
+      /* Shortfall: underlying PFNs are fragmented — latch same-page anchor! */
+      if ((va - fv) >= un) c->contig_ok = 0u;
+    } else {
+      return 0;
+    }
+  }
+
+  /* 2. Fragmented-PFN guaranteed same-page anchor (never starts before va's page) */
+  uint64_t fv = page_start > safe_min ? page_start : safe_min;
+  uint64_t ask = end_va - fv;
+  if (ask > 65536ULL) ask = 65536ULL;
+  uint64_t off = 0u;
+  int32_t n = is_write
+      ? kwfex_raw_page_slice_write_span(fv, (int32_t)ask, &off)
+      : kwfex_raw_page_slice_read_span(fv, (int32_t)ask, &off);
+  if (n <= 0) return 0;
+  uint64_t un = (uint64_t)(uint32_t)n;
+  c->base_va = fv;
+  c->end_va = fv + un;
+  c->back_off = off;
+  if ((va - fv) < un && ulen <= un - (va - fv)) {
+    *out_off = off + (va - fv);
+    return len;
+  }
+  return 0;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_rev_cache_write(
+    kwfex_gva_rev_cache_t *c, uint64_t va, int32_t len, uint64_t *out_off) {
+  return kwfex_gva_rev_cache_lookup(c, va, len, 1, out_off);
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_rev_cache_read(
+    kwfex_gva_rev_cache_t *c, uint64_t va, int32_t len, uint64_t *out_off) {
+  return kwfex_gva_rev_cache_lookup(c, va, len, 0, out_off);
+}
+
 #ifdef __cplusplus
 }
 #endif
