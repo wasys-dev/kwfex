@@ -2011,6 +2011,7 @@ let batchSprite16Us = null;
   {
     const ha = new MockHost();
     ha.mapScattered(0x00007fffff900000n, 4096);
+    ha.mapScattered(P_SRC, 4096);
     const sOff = ha.pages.get(0x00007fffff900000n).off;
     ha.pages.set(0x000055555f900000n, { off: sOff, cowRo: false, codeMarked: false });
     ha.fillTlb(0x000055555f900000n, false);
