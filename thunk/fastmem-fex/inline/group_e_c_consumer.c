@@ -19,6 +19,9 @@ extern int32_t gva_ps_write(uint64_t va, int32_t max_bytes, uint64_t *out_off);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw")))
 extern int32_t gva_ps_rw(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw3")))
+extern int32_t gva_ps_rw3(uint64_t dst_va, uint64_t src1_va, uint64_t src2_va, int32_t max_bytes, uint64_t *out_offs);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_u32")))
 extern uint32_t back_load_u32(uint64_t off);
 
@@ -50,6 +53,11 @@ int32_t test_ps_write(uint64_t va, int32_t max_bytes, uint64_t *out_off) {
 __attribute__((export_name("test_ps_rw")))
 int32_t test_ps_rw(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs) {
     return gva_ps_rw(dst_va, src_va, max_bytes, out_offs);
+}
+
+__attribute__((export_name("test_ps_rw3")))
+int32_t test_ps_rw3(uint64_t dst_va, uint64_t src1_va, uint64_t src2_va, int32_t max_bytes, uint64_t *out_offs) {
+    return gva_ps_rw3(dst_va, src1_va, src2_va, max_bytes, out_offs);
 }
 
 __attribute__((export_name("walk_ps_rw")))
@@ -143,25 +151,21 @@ int32_t c_group_e_copy_xor_v128(uint64_t dst_va, uint64_t src_va, int32_t n_u32)
     return fallbacks;
 }
 
-/* Real Clang-compiled Group E blend_3stream_u32 (scalar). */
+/* Real Clang-compiled Group E blend_3stream_u32 (scalar, single page_slice_rw3 call!). */
 __attribute__((export_name("c_group_e_blend_3stream_u32")))
 int32_t c_group_e_blend_3stream_u32(uint64_t dst_va, uint64_t a_va, uint64_t b_va, int32_t n_u32) {
     int32_t rem = n_u32 * 4;
     while (rem > 0) {
-        uint64_t offs[2];
-        uint64_t b_off = 0;
-        int32_t n = gva_ps_rw(dst_va, a_va, rem, offs);
+        uint64_t offs[3];
+        int32_t n = gva_ps_rw3(dst_va, a_va, b_va, rem, offs);
         if (n < 4) return 1;
-        int32_t nb = gva_ps_read(b_va, n, &b_off);
-        if (nb < 4) return 1;
         uint64_t d = offs[0];
         uint64_t a = offs[1];
-        int32_t chunk = nb & ~3;
-        uint64_t diff_db = d >= b_off ? (d - b_off) : (b_off - d);
-        if (diff_db < (uint64_t)(uint32_t)chunk) return 1;
+        uint64_t b = offs[2];
+        int32_t chunk = n & ~3;
         for (int32_t i = 0; i < chunk; i += 4) {
             uint32_t pa = (back_load_u32(a + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
-            uint32_t pb = (back_load_u32(b_off + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
+            uint32_t pb = (back_load_u32(b + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
             back_store_u32(d + (uint64_t)i, pa + pb);
         }
         dst_va += (uint64_t)(uint32_t)chunk;
@@ -172,38 +176,107 @@ int32_t c_group_e_blend_3stream_u32(uint64_t dst_va, uint64_t a_va, uint64_t b_v
     return 0;
 }
 
-/* Real Clang-compiled Group E blend_3stream_v128 (SIMD 4 px/iter + scalar tail). */
+/* Real Clang-compiled Group E blend_3stream_v128 (SIMD 4 px/iter, single page_slice_rw3 call!). */
 __attribute__((export_name("c_group_e_blend_3stream_v128")))
 int32_t c_group_e_blend_3stream_v128(uint64_t dst_va, uint64_t a_va, uint64_t b_va, int32_t n_u32) {
     int32_t rem = n_u32 * 4;
     const v128_t mask = wasm_i32x4_splat(0x7f7f7f7f);
     while (rem > 0) {
-        uint64_t offs[2];
-        uint64_t b_off = 0;
-        int32_t n = gva_ps_rw(dst_va, a_va, rem, offs);
+        uint64_t offs[3];
+        int32_t n = gva_ps_rw3(dst_va, a_va, b_va, rem, offs);
         if (n < 4) return 1;
-        int32_t nb = gva_ps_read(b_va, n, &b_off);
-        if (nb < 4) return 1;
         uint64_t d = offs[0];
         uint64_t a = offs[1];
-        int32_t chunk = nb & ~3;
-        uint64_t diff_db = d >= b_off ? (d - b_off) : (b_off - d);
-        if (diff_db < (uint64_t)(uint32_t)chunk) return 1;
+        uint64_t b = offs[2];
+        int32_t chunk = n & ~3;
         int32_t vec_end = chunk & ~15;
         int32_t i = 0;
         for (; i < vec_end; i += 16) {
             v128_t pa = wasm_v128_and(wasm_u32x4_shr(back_load_v128(a + (uint64_t)i), 1), mask);
-            v128_t pb = wasm_v128_and(wasm_u32x4_shr(back_load_v128(b_off + (uint64_t)i), 1), mask);
+            v128_t pb = wasm_v128_and(wasm_u32x4_shr(back_load_v128(b + (uint64_t)i), 1), mask);
             back_store_v128(d + (uint64_t)i, wasm_i32x4_add(pa, pb));
         }
         for (; i < chunk; i += 4) {
             uint32_t pa = (back_load_u32(a + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
-            uint32_t pb = (back_load_u32(b_off + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
+            uint32_t pb = (back_load_u32(b + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
             back_store_u32(d + (uint64_t)i, pa + pb);
         }
         dst_va += (uint64_t)(uint32_t)chunk;
         a_va += (uint64_t)(uint32_t)chunk;
         b_va += (uint64_t)(uint32_t)chunk;
+        rem -= chunk;
+    }
+    return 0;
+}
+
+/* Real Clang-compiled Group E blend_4stream_u32 (scalar, page_slice_rw3 + page_slice_read). */
+__attribute__((export_name("c_group_e_blend_4stream_u32")))
+int32_t c_group_e_blend_4stream_u32(uint64_t dst_va, uint64_t a_va, uint64_t b_va, uint64_t m_va, int32_t n_u32) {
+    int32_t rem = n_u32 * 4;
+    while (rem > 0) {
+        uint64_t offs[3];
+        uint64_t m_off = 0;
+        int32_t n = gva_ps_rw3(dst_va, a_va, b_va, rem, offs);
+        if (n < 4) return 1;
+        int32_t nm = gva_ps_read(m_va, n, &m_off);
+        if (nm < 4) return 1;
+        uint64_t d = offs[0];
+        uint64_t a = offs[1];
+        uint64_t b = offs[2];
+        int32_t chunk = nm & ~3;
+        uint64_t diff_dm = d >= m_off ? (d - m_off) : (m_off - d);
+        if (diff_dm < (uint64_t)(uint32_t)chunk) return 1;
+        for (int32_t i = 0; i < chunk; i += 4) {
+            uint32_t pa = (back_load_u32(a + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
+            uint32_t pb = (back_load_u32(b + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
+            uint32_t pm = back_load_u32(m_off + (uint64_t)i);
+            back_store_u32(d + (uint64_t)i, (pa + pb) ^ pm);
+        }
+        dst_va += (uint64_t)(uint32_t)chunk;
+        a_va += (uint64_t)(uint32_t)chunk;
+        b_va += (uint64_t)(uint32_t)chunk;
+        m_va += (uint64_t)(uint32_t)chunk;
+        rem -= chunk;
+    }
+    return 0;
+}
+
+/* Real Clang-compiled Group E blend_4stream_v128 (SIMD 4 px/iter). */
+__attribute__((export_name("c_group_e_blend_4stream_v128")))
+int32_t c_group_e_blend_4stream_v128(uint64_t dst_va, uint64_t a_va, uint64_t b_va, uint64_t m_va, int32_t n_u32) {
+    int32_t rem = n_u32 * 4;
+    const v128_t mask = wasm_i32x4_splat(0x7f7f7f7f);
+    while (rem > 0) {
+        uint64_t offs[3];
+        uint64_t m_off = 0;
+        int32_t n = gva_ps_rw3(dst_va, a_va, b_va, rem, offs);
+        if (n < 4) return 1;
+        int32_t nm = gva_ps_read(m_va, n, &m_off);
+        if (nm < 4) return 1;
+        uint64_t d = offs[0];
+        uint64_t a = offs[1];
+        uint64_t b = offs[2];
+        int32_t chunk = nm & ~3;
+        uint64_t diff_dm = d >= m_off ? (d - m_off) : (m_off - d);
+        if (diff_dm < (uint64_t)(uint32_t)chunk) return 1;
+        int32_t vec_end = chunk & ~15;
+        int32_t i = 0;
+        for (; i < vec_end; i += 16) {
+            v128_t pa = wasm_v128_and(wasm_u32x4_shr(back_load_v128(a + (uint64_t)i), 1), mask);
+            v128_t pb = wasm_v128_and(wasm_u32x4_shr(back_load_v128(b + (uint64_t)i), 1), mask);
+            v128_t pm = back_load_v128(m_off + (uint64_t)i);
+            back_store_v128(d + (uint64_t)i, wasm_v128_xor(wasm_i32x4_add(pa, pb), pm));
+        }
+        for (; i < chunk; i += 4) {
+            uint32_t pa = (back_load_u32(a + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
+            uint32_t pb = (back_load_u32(b + (uint64_t)i) >> 1) & 0x7f7f7f7fu;
+            uint32_t pm = back_load_u32(m_off + (uint64_t)i);
+            back_store_u32(d + (uint64_t)i, (pa + pb) ^ pm);
+        }
+        dst_va += (uint64_t)(uint32_t)chunk;
+        a_va += (uint64_t)(uint32_t)chunk;
+        b_va += (uint64_t)(uint32_t)chunk;
+        m_va += (uint64_t)(uint32_t)chunk;
         rem -= chunk;
     }
     return 0;

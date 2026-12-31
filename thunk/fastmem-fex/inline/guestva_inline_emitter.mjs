@@ -35,6 +35,7 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   page_slice_read:  { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_write: { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_rw:    { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw3:   { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
 });
 
 /* Optional in-place lowered backing-memory intrinsics for authorized Group E C inner loops.
@@ -1869,10 +1870,111 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 10, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
     };
+    const emitPRw3 = () => {
+      const sp = RAW_PAGE_SLICE_SPECS.page_slice_rw3;
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx.page_slice_rw3 = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, 0x00, 0x0b] });
+        return;
+      }
+      /* params: 0:dst_va(i64) 1:src1_va(i64) 2:src2_va(i64) 3:max_bytes(i32) 4:out_offs_ptr(i32)
+       * locals: 5:dOff 6:dSpan 7:s1Off 8:s1Span 9:s2Off 10:s2Span 11:n 12:vpn 13:entry 14:tag 15:tlbR 16:tlbW (i64), 17:valid (i32) */
+      const emitOverlapReject = (dstLoc, srcLoc) => [
+        0x20, dstLoc, 0x20, srcLoc, 0x5a,
+        0x04, VAL_I64, 0x20, dstLoc, 0x20, srcLoc, 0x7d, 0x05, 0x20, srcLoc, 0x20, dstLoc, 0x7d, 0x0b,
+        0x20, 11, 0x54,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.slowFills) : []),
+          0x41, 0x00, 0x0f,
+        0x0b,
+      ];
+      const emitReadStream = (vaLoc, offLoc, spanLoc) => [
+        0x42, ...encS64(pageSizeBig), 0x20, vaLoc, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, spanLoc,
+        0x20, vaLoc, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 12,
+        0x20, 15, 0x20, 12, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 13,
+        ...(isMem64 ? [] : [
+          ...emitWasm32BoundsCheck(13, 16), 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ]),
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+        0x20, 12, 0x52,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.slowFills) : []),
+          0x41, 0x00, 0x0f,
+        0x0b,
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, vaLoc, 0x7c, 0x21, offLoc,
+      ];
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 0x03, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x23, ...encU32(tlbValidGlobalIdx),
+        0x04, 0x40,
+          0x23, ...encU32(tlbRGlobalIdx), 0x21, 15,
+          0x23, ...encU32(tlbWGlobalIdx), 0x21, 16,
+          0x41, 0x01, 0x21, 17,
+        0x05,
+          0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, 17,
+          0x04, 0x40,
+            0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x21, 15,
+            0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x21, 16,
+          0x0b,
+        0x0b,
+        0x20, 17, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 16, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 15, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        /* 1. Translate dst_va (write + unmasked code_flag=1<<63). */
+        0x42, ...encS64(pageSizeBig), 0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x06,
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 12,
+        0x20, 16, 0x20, 12, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 13,
+        ...(isMem64 ? [] : [
+          ...emitWasm32BoundsCheck(13, 16), 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ]),
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 14,
+        0x20, 12, 0x52,
+        0x04, 0x40,
+          ...(cnt ? [
+            0x20, 14, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+            0x20, 14, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 12, 0x51,
+            0x71,
+            0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+          ] : []),
+          0x41, 0x00, 0x0f,
+        0x0b,
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, 0x00, 0x7c, 0x21, 0x05,
+        /* 2. Translate src1_va and src2_va (read). */
+        ...emitReadStream(1, 7, 8),
+        ...emitReadStream(2, 9, 10),
+        /* 3. Clamp n = min_u(min_u(dSpan, s1Span), min_u(s2Span, max_bytes)). */
+        0x20, 0x06, 0x20, 0x08, 0x20, 0x06, 0x20, 0x08, 0x54, 0x1b, 0x21, 11,
+        0x20, 11, 0x20, 10, 0x20, 11, 0x20, 10, 0x54, 0x1b, 0x21, 11,
+        0x20, 11, 0x20, 0x03, 0xad, 0x20, 11, 0x20, 0x03, 0xad, 0x54, 0x1b, 0x21, 11,
+        ...(isMem64 ? [] : [
+          0x20, 0x05, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          0x20, 0x07, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          0x20, 0x09, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ]),
+        /* 4. Reject same-physical-page aliasing overlap: dst vs src1 AND dst vs src2. */
+        ...emitOverlapReject(5, 7),
+        ...emitOverlapReject(5, 9),
+        /* 5. Write [dOff, s1Off, s2Off] to private mem at out_offs_ptr and return n. */
+        ...emitPrivPtr(4, 0),  0x20, 0x05, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...emitPrivPtr(4, 8),  0x20, 0x07, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...emitPrivPtr(4, 16), 0x20, 0x09, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...(cnt ? [...bumpGlobal(cnt.writeHits), ...bumpGlobal(cnt.readHits), ...bumpGlobal(cnt.readHits)] : []),
+        0x20, 11, 0xa7, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 12, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
+    };
     for (const nm of rawImportFuncMap.values()) {
       if (nm === "page_slice_read") emitPSingle(false, nm);
       else if (nm === "page_slice_write") emitPSingle(true, nm);
       else if (nm === "page_slice_rw") emitPRw();
+      else if (nm === "page_slice_rw3") emitPRw3();
     }
   }
 

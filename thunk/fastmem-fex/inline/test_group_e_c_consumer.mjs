@@ -140,22 +140,30 @@ ok(rejNoFlag, "fail-closed: kwfex_backing_raw.* rejected when emitPageSliceHelpe
 
 const srcABuf = makeBuf(0x12345678, 5 * 4096);
 const srcBBuf = makeBuf(0x9abcdef0, 5 * 4096);
+const maskBuf = makeBuf(0x0fedcba9, 5 * 4096);
 const expXor = new Uint8Array(5 * 4096);
 const expBlend = new Uint8Array(5 * 4096);
+const expBlend4 = new Uint8Array(5 * 4096);
 {
   const dvA = new DataView(srcABuf.buffer);
   const dvB = new DataView(srcBBuf.buffer);
+  const dvM = new DataView(maskBuf.buffer);
   const dvX = new DataView(expXor.buffer);
   const dvL = new DataView(expBlend.buffer);
+  const dv4 = new DataView(expBlend4.buffer);
   for (let i = 0; i < 5 * 4096; i += 4) {
     const a = dvA.getUint32(i, true);
     const b = dvB.getUint32(i, true);
+    const m = dvM.getUint32(i, true);
+    const l = (((a >>> 1) & 0x7f7f7f7f) + ((b >>> 1) & 0x7f7f7f7f)) >>> 0;
     dvX.setUint32(i, (a ^ 0x5a5a5a5a) >>> 0, true);
-    dvL.setUint32(i, ((((a >>> 1) & 0x7f7f7f7f) + ((b >>> 1) & 0x7f7f7f7f)) >>> 0), true);
+    dvL.setUint32(i, l, true);
+    dv4.setUint32(i, (l ^ m) >>> 0, true);
   }
 }
 const expXorHash = sha256Hex(expXor);
 const expBlendHash = sha256Hex(expBlend);
+const expBlend4Hash = sha256Hex(expBlend4);
 
 const variants = [
   ["up64", { ...DEFAULT_TLB_LAYOUT }, true, false, null],
@@ -166,7 +174,7 @@ const variants = [
 const summary = {};
 for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const { c, d } = emitGuestVAVariants(rawBytes, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
-  ok(d.report.rawPageSliceImportsLowered === 3, `${label}: lowered all 3 page_slice_* imports`);
+  ok(d.report.rawPageSliceImportsLowered === 4, `${label}: lowered all 4 page_slice_* imports (incl. rw3)`);
   ok(d.report.backingRawImportsLowered === 6 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 6 kwfex_backing_raw.* imports inline`);
   ok(d.report.emitPageSliceHelpers === true, `${label}: emitPageSliceHelpers capability true`);
   ok(d.report.privateMemIdx === 1 && d.report.backingMemIdx === 0, `${label}: Amendment V1.1 (backing=0, private=1)`);
@@ -201,11 +209,13 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const vaDst = 0x80_0000_0000n;
   const vaSrc = 0x80_0001_0000n;
   const vaB   = 0x80_0006_0000n;
+  const vaM   = 0x80_0007_0000n;
   const dstOffs = [], srcOffs = [];
   for (let p = 0; p < 5; p++) {
     dstOffs.push(host.mapPage(vaDst + BigInt(p) * PAGE_SIZE, { write: true }));
     srcOffs.push(host.mapPage(vaSrc + BigInt(p) * PAGE_SIZE, { write: false, init: srcABuf.subarray(p * 4096, (p + 1) * 4096) }));
     host.mapPage(vaB + BigInt(p) * PAGE_SIZE, { write: false, init: srcBBuf.subarray(p * 4096, (p + 1) * 4096) });
+    host.mapPage(vaM + BigInt(p) * PAGE_SIZE, { write: false, init: maskBuf.subarray(p * 4096, (p + 1) * 4096) });
   }
   const vaCode = 0x80_0002_0000n;
   host.mapPage(vaCode, { write: true, codeMarked: true, init: new Uint8Array(4096).fill(0x77) });
@@ -235,12 +245,14 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
       `${label}: chunk[${p}] exact backing offsets & 4096 B span`);
   }
 
-  /* 2. Real Clang-compiled Group E copy_xor (scalar + v128) & blend_3stream (scalar + v128) */
+  /* 2. Real Clang-compiled Group E copy_xor, blend_3stream (rw3), and blend_4stream (scalar + v128) */
   for (const [fnName, argsArr, expHash] of [
     ["c_group_e_copy_xor_u32", [vaDst, vaSrc, 5 * 1024], expXorHash],
     ["c_group_e_copy_xor_v128", [vaDst, vaSrc, 5 * 1024], expXorHash],
     ["c_group_e_blend_3stream_u32", [vaDst, vaSrc, vaB, 5 * 1024], expBlendHash],
     ["c_group_e_blend_3stream_v128", [vaDst, vaSrc, vaB, 5 * 1024], expBlendHash],
+    ["c_group_e_blend_4stream_u32", [vaDst, vaSrc, vaB, vaM, 5 * 1024], expBlend4Hash],
+    ["c_group_e_blend_4stream_v128", [vaDst, vaSrc, vaB, vaM, 5 * 1024], expBlend4Hash],
   ]) {
     host.resetCounters();
     const fb = inst.exports[fnName](...argsArr);
@@ -249,6 +261,17 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     ok(sha256Hex(host.readPages(vaDst, 5)) === expHash,
       `${label}: ${fnName} exact SHA-256 parity across 5 scattered pages`);
   }
+
+  /* 2b. page_slice_rw3 overlap checks (dst vs src1, dst vs src2, non-overlapping same page, code_flag, COW_RO) */
+  ok(inst.exports.test_ps_rw3(vaAliasDst + 64n, vaAliasSrc + 80n, vaSrc + 32n, 32, OUT_OFF) === 0,
+    `${label}: page_slice_rw3 rejects dst vs src1 same-physical-page overlap`);
+  ok(inst.exports.test_ps_rw3(vaAliasDst + 64n, vaSrc + 32n, vaAliasSrc + 80n, 32, OUT_OFF) === 0,
+    `${label}: page_slice_rw3 rejects dst vs src2 same-physical-page overlap`);
+  ok(inst.exports.test_ps_rw3(vaAliasDst + 64n, vaAliasSrc + 96n, vaAliasSrc + 128n, 32, OUT_OFF) === 32,
+    `${label}: page_slice_rw3 allows non-overlapping ranges on same physical page`);
+  ok(inst.exports.test_ps_rw3(vaCode + 32n, vaSrc + 32n, vaB + 32n, 64, OUT_OFF) === 0 &&
+     inst.exports.test_ps_rw3(vaCow, vaSrc, vaB, 64, OUT_OFF) === 0,
+    `${label}: page_slice_rw3 rejects code_flag and COW_RO dst pages`);
 
   /* 3. Real Clang-compiled copy_b2b & fill_b (direct memory.copy 0 0 / memory.fill 0) */
   host.resetCounters();

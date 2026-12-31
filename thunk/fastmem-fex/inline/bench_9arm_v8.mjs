@@ -753,7 +753,7 @@ for (const [layoutName, scattered] of [["contiguous", false], ["scattered_5page"
     runGvaArm("D4", modD4, w.fn, true, 40, 250);
     runGvaArm("E", modE, w.fn, true, 40, 250);
     runGvaArm("E_simd", modE, w.fnSimd, true, 40, 250);
-    if (modCE && (w.name === "copy_xor_u32" || w.name === "blend_3stream_u32")) {
+    if (modCE) {
       runGvaArm("C_E_scalar", modCE, `c_group_e_${w.fn}`, true, 40, 250);
       runGvaArm("C_E_simd", modCE, `c_group_e_${w.fnSimd}`, true, 40, 250);
     }
