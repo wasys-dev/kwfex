@@ -988,8 +988,8 @@ let simdBulkReport = null;
   if (outDSimdBulk) writeFileSync(outDSimdBulk, sbUp64.d.wasm);
   if (outD32SimdBulk) writeFileSync(outD32SimdBulk, sbUp32.d.wasm);
 
-  ok(sbUp64.d.report.mem1SimdLoadsLowered === 1 && sbUp64.d.report.mem1SimdStoresLowered === 1 && sbUp64.d.report.mem1BulkOpsLowered === 4,
-    `expected 1 v128 load, 1 v128 store, 4 bulk ops lowered (got ${JSON.stringify(sbUp64.d.report)})`);
+  ok(sbUp64.d.report.mem1SimdLoadsLowered === 2 && sbUp64.d.report.mem1SimdStoresLowered === 2 && sbUp64.d.report.mem1BulkOpsLowered === 4,
+    `expected 2 v128 loads, 2 v128 stores, 4 bulk ops lowered (got ${JSON.stringify(sbUp64.d.report)})`);
   ok(sbUp64.d.report.verification.backingDirectSimdLoads >= 1 && sbUp64.d.report.verification.backingDirectSimdStores >= 1,
     "expected real direct v128.load/v128.store on backing in D UP64");
   ok(sbUp32.d.report.verification.backingDirectSimdLoads >= 1 && sbUp32.d.report.verification.backingDirectSimdStores >= 1,
