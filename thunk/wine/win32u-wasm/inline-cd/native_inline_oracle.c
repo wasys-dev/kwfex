@@ -85,7 +85,7 @@ int main(void) {
 
   RGBQUAD ct_buf[256];
   int ct_sz = 0;
-  if (req.variant == 6u) {
+  if (req.variant == 6u || req.variant == 8u) {
     uint32_t sz = 0u;
     if (fread(&sz, 4, 1, stdin) != 1 || sz == 0u || sz > 256u) return 11;
     if (fread(ct_buf, sizeof(RGBQUAD), sz, stdin) != sz) return 12;
@@ -106,6 +106,15 @@ int main(void) {
   else if (req.variant == 5u) blend_rects_16(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
   else if (req.variant == 6u) blend_rects_8(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
   else if (req.variant == 7u) solid_rects_32(&dst_dib, (int)req.num_rects, rects, (DWORD)req.offset_x, (DWORD)req.offset_y);
+  else if (req.variant == 8u) blend_rects_4(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
+  else if (req.variant == 9u && req.num_rects == 1u) {
+    /* Exact copy_rect_32 R2_COPYPEN scanline copy. */
+    const int l = rects[0].left, t = rects[0].top, r = rects[0].right, b = rects[0].bottom;
+    const size_t row_bytes = (size_t)(r - l) * 4u;
+    uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 4;
+    const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)(t + req.offset_y) * req.src.stride + (l + req.offset_x) * 4;
+    for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) memmove(dp, sp, row_bytes);
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

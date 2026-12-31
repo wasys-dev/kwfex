@@ -18,12 +18,13 @@ const emitter = await import(pathToFileURL(emitterPath).href);
 const { RAW_MEM_MODULE, RAW_MEM_NAME, encSection, encStr, encU32, encVec, parseSections } = emitter;
 
 const RAW_STUBS = new Map([
-  ["__kwfex_gva_raw_load_u8",   { op: 0x2d, align: 0, offset: 0, isStore: false }],
-  ["__kwfex_gva_raw_load_u16",  { op: 0x2f, align: 1, offset: 0, isStore: false }],
-  ["__kwfex_gva_raw_load_u32",  { op: 0x28, align: 2, offset: 0, isStore: false }],
-  ["__kwfex_gva_raw_store_u8",  { op: 0x3a, align: 0, offset: 0, isStore: true  }],
-  ["__kwfex_gva_raw_store_u16", { op: 0x3b, align: 1, offset: 0, isStore: true  }],
-  ["__kwfex_gva_raw_store_u32", { op: 0x36, align: 2, offset: 0, isStore: true  }],
+  ["__kwfex_gva_raw_load_u8",   { kind: "ld", op: 0x2d, align: 0, offset: 0 }],
+  ["__kwfex_gva_raw_load_u16",  { kind: "ld", op: 0x2f, align: 1, offset: 0 }],
+  ["__kwfex_gva_raw_load_u32",  { kind: "ld", op: 0x28, align: 2, offset: 0 }],
+  ["__kwfex_gva_raw_store_u8",  { kind: "st", op: 0x3a, align: 0, offset: 0 }],
+  ["__kwfex_gva_raw_store_u16", { kind: "st", op: 0x3b, align: 1, offset: 0 }],
+  ["__kwfex_gva_raw_store_u32", { kind: "st", op: 0x36, align: 2, offset: 0 }],
+  ["__kwfex_gva_raw_copy_g2g",  { kind: "copy_g2g" }],
 ]);
 
 function readU32(buf, st) {
@@ -92,9 +93,15 @@ const mem1Import = [
 ];
 
 const stubBodiesRaw = stubSpecs.map((sp) => {
-  const expr = sp.isStore
-    ? [0x20, 0x00, 0x20, 0x01, sp.op, sp.align | 0x40, 0x01, ...encU32(sp.offset), 0x0b]
-    : [0x20, 0x00, sp.op, sp.align | 0x40, 0x01, ...encU32(sp.offset), 0x0b];
+  let expr;
+  if (sp.kind === "copy_g2g") {
+    /* memory.copy dstMem=1 (GuestVA), srcMem=1 (GuestVA): Z3 #115 lowers to bulk inline fast path + checked slow fallback! */
+    expr = [0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x01, 0x01, 0x0b];
+  } else if (sp.kind === "st") {
+    expr = [0x20, 0x00, 0x20, 0x01, sp.op, sp.align | 0x40, 0x01, ...encU32(sp.offset), 0x0b];
+  } else {
+    expr = [0x20, 0x00, sp.op, sp.align | 0x40, 0x01, ...encU32(sp.offset), 0x0b];
+  }
   const body = [0x00, ...expr];
   return [...encU32(body.length), ...body];
 });

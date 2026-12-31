@@ -36,6 +36,8 @@ const FMT_555 = 4;
 const FMT_16 = 5;
 const FMT_8_PAL = 6;
 const FMT_SOLID_32 = 7;
+const FMT_4_PAL = 8;
+const FMT_COPY_32 = 9;
 const BI_RGB = 0;
 const BI_BITFIELDS = 3;
 const AC_SRC_OVER = 0;
@@ -129,13 +131,14 @@ class MockKwemuHost {
     return hostOff;
   }
   mapSurfacePages(row0Va, desc, { gapPages = 1n, overrideFn = null } = {}) {
-    const bppBytes = BigInt((desc.bitCount ?? 32) / 8);
+    const bpp = desc.bitCount ?? 32;
+    const rowBytes = bpp === 4 ? BigInt(Math.ceil(desc.width / 2)) : BigInt(desc.width) * BigInt(bpp / 8);
     const lo = desc.stride >= 0
       ? row0Va
       : row0Va + BigInt(desc.height - 1) * BigInt(desc.stride);
     const hi = desc.stride >= 0
-      ? row0Va + BigInt(desc.height - 1) * BigInt(desc.stride) + BigInt(desc.width) * bppBytes
-      : row0Va + BigInt(desc.width) * bppBytes;
+      ? row0Va + BigInt(desc.height - 1) * BigInt(desc.stride) + rowBytes
+      : row0Va + rowBytes;
     const firstPage = lo & ~PAGE_MASK;
     const lastPage = (hi - 1n) & ~PAGE_MASK;
     let count = 0;
@@ -266,7 +269,9 @@ class MockKwemuHost {
 }
 
 function surfaceSpanBytes(s) {
-  return Math.abs(s.stride) * (s.height - 1) + s.width * ((s.bitCount ?? 32) / 8);
+  const bpp = s.bitCount ?? 32;
+  const rowBytes = bpp === 4 ? Math.ceil(s.width / 2) : s.width * (bpp / 8);
+  return Math.abs(s.stride) * (s.height - 1) + rowBytes;
 }
 function row0Offset(s) {
   return s.stride >= 0 ? 0 : Math.abs(s.stride) * (s.height - 1);
@@ -762,10 +767,138 @@ console.log(
   `solid32_rop_mru=${solidReports[1].metrics.D_UP64_SHARED_MRU.mru_hit_pct}%`
 );
 
+/* Indexed 4-bpp palette AlphaBlend (blend_rects_4): odd-left nibble RMW + dual nested 64-bit GuestVAs! */
+let pal4Report = null;
+{
+  const palCount = 16;
+  const palBytes = new Uint8Array(palCount * 4);
+  const rng = makeRng(0xcafe5678);
+  for (let i = 0; i < palCount; i++) {
+    const v = rng();
+    palBytes[i * 4 + 0] = v & 0xff;
+    palBytes[i * 4 + 1] = (v >>> 8) & 0xff;
+    palBytes[i * 4 + 2] = (v >>> 16) & 0xff;
+    palBytes[i * 4 + 3] = 0;
+  }
+  const c = {
+    name: "4_indexed_palette_dual_nested_gva",
+    variant: FMT_4_PAL,
+    dst: { width: 22, height: 10, stride: -12, bitCount: 4, compression: BI_RGB },
+    src: { width: 22, height: 10, stride: 88, bitCount: 32, compression: BI_RGB },
+    rects: [[1, 1, 19, 9]], /* odd left=1 exercises BOTH odd & even nibble masks! */
+    offsetX: 0, offsetY: 0, constAlpha: 180, alphaFormat: AC_SRC_ALPHA,
+    dstVa: 0x00007fffff630800n, srcVa: 0x000055555f230000n,
+    ctVa: 0x0000600000335000n,
+  };
+  const ds = surfaceSpanBytes(c.dst);
+  const ss = surfaceSpanBytes(c.src);
+  const dstInit = new Uint8Array(ds);
+  const srcInit = new Uint8Array(ss);
+  for (let i = 0; i < ds; i++) dstInit[i] = ((i * 3) & 0x0f) | (((i * 7) & 0x0f) << 4);
+  fillPattern(srcInit, 0x7711);
+  const expected = runNativeOracle(c, dstInit, srcInit, palBytes);
+  const expectedHash = sha256(expected);
+  const dstLo = c.dstVa + BigInt(c.dst.height - 1) * BigInt(c.dst.stride);
+  for (const v of VARIANTS) {
+    const host = new MockKwemuHost({ isMemory64: v.isMem64, shared: v.shared, pages: 96, maxPages: 256 });
+    host.mapSurfacePages(c.dstVa, c.dst, { gapPages: 1n });
+    host.mapSurfacePages(c.srcVa, c.src, { gapPages: 1n });
+    host.mapPage(c.ctVa, { gapPages: 2n, write: false });
+    host.writeGuestBytes(dstLo, dstInit);
+    host.writeGuestBytes(c.srcVa, srcInit);
+    host.writeGuestBytes(c.ctVa, palBytes);
+    const inst = new WebAssembly.Instance(v.mod, host.imports(v.isD));
+    populateWasmReq(inst, c);
+    inst.exports.kwfex_guestva_reset_fault();
+    const rcCold = inst.exports.kwfex_wbi_dispatch_pal4_req(c.dstVa, c.ctVa, palCount, c.srcVa);
+    ok(rcCold === 0 && inst.exports.kwfex_guestva_fault_code() === 0, `pal4 [${v.label}] cold rc/fault`);
+    ok(sha256(host.readGuestBytes(dstLo, ds)) === expectedHash, `pal4 [${v.label}] cold parity`);
+    if (v.isD) {
+      host.writeGuestBytes(dstLo, dstInit);
+      host.resetCounters();
+      inst.exports.kwfex_inline_reset_stats();
+      inst.exports.kwfex_guestva_reset_fault();
+      const rcWarm = inst.exports.kwfex_wbi_dispatch_pal4_req(c.dstVa, c.ctVa, palCount, c.srcVa);
+      const st = statsVec(inst);
+      ok(rcWarm === 0 && inst.exports.kwfex_guestva_fault_code() === 0, `pal4 [${v.label}] warm rc/fault`);
+      ok(sha256(host.readGuestBytes(dstLo, ds)) === expectedHash, `pal4 [${v.label}] warm parity`);
+      ok(st.inline_read_hits > 0 && st.inline_write_hits > 0 && st.slow_path_fills === 0, `pal4 [${v.label}] warm inline hits`);
+      ok(host.cCalls.loads === 0 && host.cCalls.stores === 0 && host.cCalls.status === 0, `pal4 [${v.label}] warm 0 C calls`);
+    }
+  }
+  pal4Report = { name: c.name, palCount, sha256: expectedHash };
+}
+
+/* Real Wine 11.0 copy_rect_32 R2_COPYPEN scanline bulk memory.copy (g2g): same-page 0 C imports + scattered 5-page cross-page fallback! */
+const copyReports = [];
+for (const cc of [
+  {
+    name: "copy_rect_32_bulk_samepage",
+    dst: { width: 32, height: 12, stride: 128, bitCount: 32 },
+    src: { width: 32, height: 12, stride: 128, bitCount: 32 },
+    rects: [[2, 1, 30, 11]],
+    offsetX: 0, offsetY: 0,
+    dstVa: 0x00007fffff810000n, srcVa: 0x000055555f410000n,
+    expectWarmBulkZeroCCalls: true,
+  },
+  {
+    name: "copy_rect_32_bulk_noncontig_5pages",
+    dst: { width: 128, height: 40, stride: 512, bitCount: 32 },
+    src: { width: 128, height: 40, stride: 512, bitCount: 32 },
+    rects: [[0, 0, 128, 40]],
+    offsetX: 0, offsetY: 0,
+    dstVa: 0x00007ffff0200800n, srcVa: 0x0000555501435800n,
+    expectWarmBulkZeroCCalls: false, /* cross-page scanlines cleanly fall back under Z3 #115 d1926a5c! */
+  },
+]) {
+  const c = { ...cc, variant: FMT_COPY_32, constAlpha: 255, alphaFormat: 0 };
+  const ds = surfaceSpanBytes(c.dst);
+  const ss = surfaceSpanBytes(c.src);
+  const dstInit = new Uint8Array(ds);
+  const srcInit = new Uint8Array(ss);
+  fillPattern(dstInit, 0x3344);
+  fillPattern(srcInit, 0x5566);
+  const expected = runNativeOracle(c, dstInit, srcInit);
+  const expectedHash = sha256(expected);
+  let warmSamePageStats = null;
+  for (const v of VARIANTS) {
+    const host = new MockKwemuHost({ isMemory64: v.isMem64, shared: v.shared, pages: 96, maxPages: 256 });
+    host.mapSurfacePages(c.dstVa, c.dst, { gapPages: 1n });
+    host.mapSurfacePages(c.srcVa, c.src, { gapPages: 1n });
+    host.writeGuestBytes(c.dstVa, dstInit);
+    host.writeGuestBytes(c.srcVa, srcInit);
+    const inst = new WebAssembly.Instance(v.mod, host.imports(v.isD));
+    populateWasmReq(inst, c);
+    inst.exports.kwfex_guestva_reset_fault();
+    const rcCold = inst.exports.kwfex_wbi_dispatch_copy_rect_32(c.dstVa, c.srcVa, 0);
+    ok(rcCold === 0 && inst.exports.kwfex_guestva_fault_code() === 0, `${cc.name} [${v.label}] cold rc/fault`);
+    ok(sha256(host.readGuestBytes(c.dstVa, ds)) === expectedHash, `${cc.name} [${v.label}] cold parity`);
+    if (v.isD) {
+      host.writeGuestBytes(c.dstVa, dstInit);
+      host.resetCounters();
+      inst.exports.kwfex_inline_reset_stats();
+      inst.exports.kwfex_guestva_reset_fault();
+      const rcWarm = inst.exports.kwfex_wbi_dispatch_copy_rect_32(c.dstVa, c.srcVa, 0);
+      const st = statsVec(inst);
+      ok(rcWarm === 0 && inst.exports.kwfex_guestva_fault_code() === 0, `${cc.name} [${v.label}] warm rc/fault`);
+      ok(sha256(host.readGuestBytes(c.dstVa, ds)) === expectedHash, `${cc.name} [${v.label}] warm parity`);
+      if (cc.expectWarmBulkZeroCCalls) {
+        ok(st.inline_read_hits > 0 && st.inline_write_hits > 0 && st.slow_path_fills === 0,
+          `${cc.name} [${v.label}] same-page bulk MUST hit inline fast path: ${JSON.stringify(st)}`);
+        ok(host.cCalls.loads === 0 && host.cCalls.stores === 0 && host.cCalls.status === 0,
+          `${cc.name} [${v.label}] same-page bulk warm MUST make 0 C calls: ${JSON.stringify(host.cCalls)}`);
+      }
+      if (v.label === "D_UP64_SHARED_MRU") warmSamePageStats = st;
+    }
+  }
+  copyReports.push({ name: cc.name, sha256: expectedHash, expectWarmBulkZeroCCalls: cc.expectWarmBulkZeroCCalls, warmSamePageStats });
+}
+console.log(`INLINE_BULK_COPY_OK samepage_r=${copyReports[0].warmSamePageStats.inline_read_hits} samepage_w=${copyReports[0].warmSamePageStats.inline_write_hits} noncontig_crosspage_fallback_slow=${copyReports[1].warmSamePageStats.slow_path_fills}`);
+
 const report = {
-  schema: "kwfex.wine-win32u-inline-cd.report.v4",
-  z3EmitterArtifactId: 18299622906,
-  z3EmitterCommit: "be42b50662a8b0d4ef7538c4788e7eb39376e6d7",
+  schema: "kwfex.wine-win32u-inline-cd.report.v5",
+  z3EmitterArtifactId: 18300863400,
+  z3EmitterCommit: "d1926a5c",
   evidenceLabel: "generated_code_and_mock_tlb_parity_only",
   liveLinuxIntegration: false,
   mruSummary: {
@@ -774,12 +907,18 @@ const report = {
     scattered5Up64SharedMru: scat5.metrics.D_UP64_SHARED_MRU,
     scattered5Up32SharedMru: scat5.metrics.D_UP32_SHARED_MRU,
   },
-  formatsCovered: ["blend_rects_8888", "blend_rects_32", "blend_rects_24", "blend_rects_555", "blend_rects_16", "blend_rects_8", "solid_rects_32"],
+  formatsCovered: [
+    "blend_rects_8888", "blend_rects_32", "blend_rects_24",
+    "blend_rects_555", "blend_rects_16", "blend_rects_8",
+    "blend_rects_4", "solid_rects_32", "copy_rect_32_bulk",
+  ],
   variantsVerified: VARIANTS.map((v) => v.label),
   checks,
   cases: caseReports,
   paletteDualNestedCase: palReport,
+  palette4DualNestedCase: pal4Report,
   solid32Cases: solidReports,
+  copyRect32BulkCases: copyReports,
 };
 writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [H3_WINE_DIB_INLINE_CD] checks=${checks} cases=${caseReports.length + 3}/${CASES.length + 3} formats=7 variants=${VARIANTS.length} liveLinuxIntegration=false`);
+console.log(`PASS [H3_WINE_DIB_INLINE_CD] checks=${checks} cases=${caseReports.length + 6}/${CASES.length + 6} formats=9 variants=${VARIANTS.length} liveLinuxIntegration=false`);

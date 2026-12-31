@@ -46,6 +46,7 @@ NATIVE_ONLY_HELPERS = [
     ("get_pixel_ptr_24",        r"^static inline BYTE \*get_pixel_ptr_24\("),
     ("get_pixel_ptr_16",        r"^static inline WORD \*get_pixel_ptr_16\("),
     ("get_pixel_ptr_8",         r"^static inline BYTE \*get_pixel_ptr_8\("),
+    ("get_pixel_ptr_4",         r"^static inline BYTE \*get_pixel_ptr_4\("),
     ("do_rop_32",               r"^static inline void do_rop_32\("),
     ("rgb_to_pixel_colortable", r"^static DWORD rgb_to_pixel_colortable\("),
     ("rgb_lookup_colortable_ctx", r"^struct rgb_lookup_colortable_ctx\b"),
@@ -67,6 +68,7 @@ LOOP_FUNCS = [
     ("blend_rects_555",  r"^static void blend_rects_555\("),
     ("blend_rects_16",   r"^static void blend_rects_16\("),
     ("blend_rects_8",    r"^static void blend_rects_8\("),
+    ("blend_rects_4",    r"^static void blend_rects_4\("),
     ("solid_rects_32",   r"^static void solid_rects_32\("),
 ]
 
@@ -98,7 +100,7 @@ def wrap_loop_guestva(name, snippet):
             raise RuntimeError(f"{name}: expected {expected} matches for {label}, got {n}")
         counts[label] = n
 
-    if name in ("blend_rects_8888", "blend_rects_32", "blend_rects_24", "blend_rects_555", "blend_rects_16", "blend_rects_8"):
+    if name in ("blend_rects_8888", "blend_rects_32", "blend_rects_24", "blend_rects_555", "blend_rects_16", "blend_rects_8", "blend_rects_4"):
         sub_exact(
             r"DWORD \*src_ptr = get_pixel_ptr_32\( src, rc->left \+ offset->x, rc->top \+ offset->y \);",
             r"kwfex_guest_va_t src_va = kwfex_wine_pixel_va_32( src, rc->left + offset->x, rc->top + offset->y );",
@@ -142,6 +144,27 @@ def wrap_loop_guestva(name, snippet):
         sub_exact(
             r"BYTE \*dst_ptr = get_pixel_ptr_8\( dst, rc->left, rc->top \);",
             r"kwfex_guest_va_t dst_va = dst->bits_va + (uint64_t)((int64_t)rc->top * (int64_t)dst->stride + (int64_t)rc->left);",
+            "dst_ptr_init", 1,
+        )
+    elif name == "blend_rects_4":
+        sub_exact(
+            r"const RGBQUAD \*color_table = get_dib_color_table\( dst \);",
+            r"const kwfex_guest_va_t ct_va = dst->color_table_va;",
+            "ct_init", 1,
+        )
+        sub_exact(
+            r"struct rgb_lookup_colortable_ctx lookup_ctx;",
+            r"struct rgb_lookup_colortable_ctx *lookup_ctx_p = &g_lookup_ctx;",
+            "ctx_bss", 1,
+        )
+        sub_exact(
+            r"rgb_lookup_colortable_init\( dst, &lookup_ctx \);",
+            r"rgb_lookup_colortable_init( dst, lookup_ctx_p );",
+            "ctx_init", 1,
+        )
+        sub_exact(
+            r"BYTE \*dst_ptr = get_pixel_ptr_4\( dst, rc->left, rc->top \);",
+            r"kwfex_guest_va_t dst_va = dst->bits_va + (uint64_t)((int64_t)rc->top * (int64_t)dst->stride + (int64_t)(rc->left / 2));",
             "dst_ptr_init", 1,
         )
 
@@ -301,6 +324,40 @@ def wrap_loop_guestva(name, snippet):
             r"                DWORD val = blend_rgb( (BYTE)((q >> 16) & 0xffu), (BYTE)((q >> 8) & 0xffu), (BYTE)(q & 0xffu), spx, blend );\n"
             r"                __kwfex_gva_raw_store_u8( dpx_va, rgb_lookup_colortable( lookup_ctx_p, val >> 16, val >> 8, val ) );",
             "blend_rgb_8_rw", 1,
+        )
+    elif name == "blend_rects_4":
+        sub_exact(
+            r"dst_ptr \+= dst->stride, src_ptr \+= src->stride / 4",
+            r"dst_va += (uint64_t)(int64_t)dst->stride, src_va += (uint64_t)(int64_t)src->stride",
+            "row_advance", 1,
+        )
+        sub_exact(
+            r"for \(j = 0, x = \(dst->rect\.left \+ rc->left\) & 1; j < rc->right - rc->left; j\+\+, x\+\+\)",
+            r"for (j = 0, x = rc->left & 1; j < rc->right - rc->left; j++, x++)",
+            "nibble_start", 1,
+        )
+        sub_exact(
+            r"DWORD val = \(\(x & 1\) \? dst_ptr\[x / 2\] : \(dst_ptr\[x / 2\] >> 4\)\) & 0x0f;\s*"
+            r"RGBQUAD rgb = color_table\[val\];\s*"
+            r"val = blend_rgb\( rgb\.rgbRed, rgb\.rgbGreen, rgb\.rgbBlue, src_ptr\[j\], blend \);\s*"
+            r"val = rgb_lookup_colortable\( &lookup_ctx, val >> 16, val >> 8, val \);\s*"
+            r"if \(x & 1\)\s*"
+            r"dst_ptr\[x / 2\] = val \| \(dst_ptr\[x / 2\] & 0xf0\);\s*"
+            r"else\s*"
+            r"dst_ptr\[x / 2\] = \(val << 4\) \| \(dst_ptr\[x / 2\] & 0x0f\);",
+            r"const kwfex_guest_va_t dpx_va = dst_va + (uint64_t)(int64_t)(x / 2);\n"
+            r"                const kwfex_guest_va_t spx_va = src_va + (uint64_t)((int64_t)j * 4);\n"
+            r"                const BYTE cur_byte = (BYTE)__kwfex_gva_raw_load_u8( dpx_va );\n"
+            r"                DWORD val = ((x & 1) ? cur_byte : (cur_byte >> 4)) & 0x0f;\n"
+            r"                const DWORD q = __kwfex_gva_raw_load_u32( ct_va + (uint64_t)val * 4u );\n"
+            r"                const DWORD spx = __kwfex_gva_raw_load_u32( spx_va );\n"
+            r"                val = blend_rgb( (BYTE)((q >> 16) & 0xffu), (BYTE)((q >> 8) & 0xffu), (BYTE)(q & 0xffu), spx, blend );\n"
+            r"                val = rgb_lookup_colortable( lookup_ctx_p, val >> 16, val >> 8, val );\n"
+            r"                if (x & 1)\n"
+            r"                    __kwfex_gva_raw_store_u8( dpx_va, (uint32_t)(val | (cur_byte & 0xf0u)) );\n"
+            r"                else\n"
+            r"                    __kwfex_gva_raw_store_u8( dpx_va, (uint32_t)((val << 4) | (cur_byte & 0x0fu)) );",
+            "blend_rgb_4_rw", 1,
         )
     elif name == "solid_rects_32":
         sub_exact(

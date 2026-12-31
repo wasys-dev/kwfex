@@ -24,6 +24,7 @@ extern uint32_t __kwfex_gva_raw_load_u32(uint64_t va);
 extern void __kwfex_gva_raw_store_u8(uint64_t va, uint32_t val);
 extern void __kwfex_gva_raw_store_u16(uint64_t va, uint32_t val);
 extern void __kwfex_gva_raw_store_u32(uint64_t va, uint32_t val);
+extern void __kwfex_gva_raw_copy_g2g(uint64_t dst_va, uint64_t src_va, uint64_t len);
 
 typedef uint8_t  BYTE;
 typedef uint16_t WORD;
@@ -83,9 +84,11 @@ static int validate_surface_meta_bpp(const kwfex_wine_dib_surface_v1 *s, uint32_
   if (s->stride == 0 || s->stride == INT32_MIN) return 0;
   const int32_t align_mask = (expected_bpp == 32u) ? 3 : (expected_bpp == 16u ? 1 : 0);
   if ((s->stride & align_mask) != 0) return 0;
-  const int64_t bpp_bytes = (int64_t)(expected_bpp / 8u);
+  const int64_t row_bytes = (expected_bpp == 4u)
+      ? (((int64_t)s->width + 1) / 2)
+      : (int64_t)s->width * (int64_t)(expected_bpp / 8u);
   const int64_t abs_stride = s->stride < 0 ? -(int64_t)s->stride : (int64_t)s->stride;
-  if (abs_stride < (int64_t)s->width * bpp_bytes) return 0;
+  if (abs_stride < row_bytes) return 0;
   return 1;
 }
 
@@ -102,10 +105,12 @@ static int check_rect_va_bounds_bpp(
     int64_t r,
     int64_t b,
     uint32_t bpp) {
-  const int64_t bpp_bytes = (int64_t)(bpp / 8u);
-  const uint64_t width_bytes = (uint64_t)(r - l) * (uint64_t)bpp_bytes;
+  const int64_t start_col_off = (bpp == 4u) ? (l / 2) : l * (int64_t)(bpp / 8u);
+  const uint64_t width_bytes = (bpp == 4u)
+      ? (uint64_t)(((r + 1) / 2) - (l / 2))
+      : (uint64_t)(r - l) * (uint64_t)(bpp / 8u);
   for (int64_t y = t; y < b; ++y) {
-    const int64_t delta = y * (int64_t)s->stride + l * bpp_bytes;
+    const int64_t delta = y * (int64_t)s->stride + start_col_off;
     const uint64_t line_va = row0_va + (uint64_t)delta;
     if (delta >= 0 && line_va < row0_va) return 0;
     if (delta < 0 && line_va > row0_va) return 0;
@@ -364,6 +369,132 @@ uint32_t kwfex_wbi_dispatch_solid_32(uint64_t dst_bits_va, uint32_t rop_and, uin
   fill_guest_dib_info(&dst_dib, dst_bits_va, &req->dst, KWFEX_GVA_ACCESS_RW);
   g_wbi_calls++;
   solid_rects_32(&dst_dib, (int)req->num_rects, wine_rects, rop_and, rop_xor);
+  g_wbi_last_status = KWFEX_WINE_BLEND_OK;
+  return g_wbi_last_status;
+}
+
+/*
+ * Indexed 4-bpp palette AlphaBlend (blend_rects_4): nibble RMW + dual nested
+ * 64-bit guest pointers (`dst->bits_va` + read-only `dst->color_table_va`).
+ */
+__attribute__((visibility("default")))
+uint32_t kwfex_wbi_dispatch_pal4_req(
+    uint64_t dst_bits_va,
+    uint64_t dst_color_table_va,
+    uint32_t color_table_size,
+    uint64_t src_bits_va) {
+  const kwfex_wine_blend_req_v1 *req = &g_wbi_req;
+  if (req->magic != KWFEX_WINE_BLEND_MAGIC || req->version != KWFEX_WINE_BLEND_VERSION) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (color_table_size == 0u || color_table_size > 16u) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (!validate_surface_meta_bpp(&req->dst, 4u) || !validate_surface_meta_bpp(&req->src, 32u)) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (!check_span_no_wrap(dst_color_table_va, (uint64_t)color_table_size * 4u)) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+    return g_wbi_last_status;
+  }
+  if (req->num_rects == 0u) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_OK;
+    return g_wbi_last_status;
+  }
+  RECT wine_rects[KWFEX_WINE_BLEND_MAX_RECTS];
+  for (uint32_t i = 0u; i < req->num_rects; ++i) {
+    const int64_t l = g_wbi_rects[i].left, t = g_wbi_rects[i].top;
+    const int64_t r = g_wbi_rects[i].right, b = g_wbi_rects[i].bottom;
+    if (l < 0 || t < 0 || l >= r || t >= b || r > req->dst.width || b > req->dst.height) {
+      g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+      return g_wbi_last_status;
+    }
+    const int64_t sl = l + (int64_t)req->offset_x, st = t + (int64_t)req->offset_y;
+    const int64_t sr = r + (int64_t)req->offset_x, sb = b + (int64_t)req->offset_y;
+    if (sl < 0 || st < 0 || sr > req->src.width || sb > req->src.height) {
+      g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+      return g_wbi_last_status;
+    }
+    if (!check_rect_va_bounds_bpp(dst_bits_va, &req->dst, l, t, r, b, 4u) ||
+        !check_rect_va_bounds_bpp(src_bits_va, &req->src, sl, st, sr, sb, 32u)) {
+      g_wbi_last_status = KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+      return g_wbi_last_status;
+    }
+    wine_rects[i].left = (LONG)l; wine_rects[i].top = (LONG)t;
+    wine_rects[i].right = (LONG)r; wine_rects[i].bottom = (LONG)b;
+  }
+
+  dib_info dst_dib, src_dib;
+  fill_guest_dib_info(&dst_dib, dst_bits_va, &req->dst, KWFEX_GVA_ACCESS_RW);
+  dst_dib.color_table_va = dst_color_table_va;
+  fill_guest_dib_info(&src_dib, src_bits_va, &req->src, KWFEX_GVA_ACCESS_READ);
+  g_wbi_ct_size = color_table_size;
+
+  POINT off = { req->offset_x, req->offset_y };
+  BLENDFUNCTION bf = { req->blend_op, req->blend_flags, req->source_constant_alpha, req->alpha_format };
+  g_wbi_calls++;
+  blend_rects_4(&dst_dib, (int)req->num_rects, wine_rects, &src_dib, &off, bf);
+  g_wbi_last_status = KWFEX_WINE_BLEND_OK;
+  return g_wbi_last_status;
+}
+
+/*
+ * Wine 11.0 copy_rect_32 R2_COPYPEN (SRCCOPY) scanline bulk copy via GuestVA
+ * memory.copy (`0xfc 0x0a`, g2g) -> hits Z3 #115's same-page inline bulk fast
+ * path with 0 C imports on warm scanlines and cleanly falls back cross-page!
+ */
+__attribute__((visibility("default")))
+uint32_t kwfex_wbi_dispatch_copy_rect_32(uint64_t dst_bits_va, uint64_t src_bits_va, uint32_t overlap_below) {
+  const kwfex_wine_blend_req_v1 *req = &g_wbi_req;
+  if (req->magic != KWFEX_WINE_BLEND_MAGIC || req->version != KWFEX_WINE_BLEND_VERSION) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (!validate_surface_meta_bpp(&req->dst, 32u) || !validate_surface_meta_bpp(&req->src, 32u)) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (req->num_rects != 1u) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  const int64_t l = g_wbi_rects[0].left, t = g_wbi_rects[0].top;
+  const int64_t r = g_wbi_rects[0].right, b = g_wbi_rects[0].bottom;
+  if (l < 0 || t < 0 || l >= r || t >= b || r > req->dst.width || b > req->dst.height) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  const int64_t ox = l + (int64_t)req->offset_x, oy = t + (int64_t)req->offset_y;
+  const int64_t sr = ox + (r - l), sb = oy + (b - t);
+  if (ox < 0 || oy < 0 || sr > req->src.width || sb > req->src.height) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (!check_rect_va_bounds_bpp(dst_bits_va, &req->dst, l, t, r, b, 32u) ||
+      !check_rect_va_bounds_bpp(src_bits_va, &req->src, ox, oy, sr, sb, 32u)) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+    return g_wbi_last_status;
+  }
+  const uint64_t row_bytes = (uint64_t)(r - l) * 4u;
+  int64_t d_stride = req->dst.stride;
+  int64_t s_stride = req->src.stride;
+  uint64_t dst_va, src_va;
+  if (overlap_below) {
+    dst_va = dst_bits_va + (uint64_t)((b - 1) * d_stride + l * 4);
+    src_va = src_bits_va + (uint64_t)((sb - 1) * s_stride + ox * 4);
+    d_stride = -d_stride;
+    s_stride = -s_stride;
+  } else {
+    dst_va = dst_bits_va + (uint64_t)(t * d_stride + l * 4);
+    src_va = src_bits_va + (uint64_t)(oy * s_stride + ox * 4);
+  }
+  g_wbi_calls++;
+  for (int64_t y = t; y < b; ++y, dst_va += (uint64_t)d_stride, src_va += (uint64_t)s_stride) {
+    __kwfex_gva_raw_copy_g2g(dst_va, src_va, row_bytes);
+  }
   g_wbi_last_status = KWFEX_WINE_BLEND_OK;
   return g_wbi_last_status;
 }
