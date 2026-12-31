@@ -30,6 +30,19 @@ export const RESOLVER_MODULE = "kwfex_guestva";
 export const DEFAULT_BACKING_MODULE = "kwfex_guestva_backing";
 export const DEFAULT_BACKING_NAME = "mem";
 
+export const INLINE_STATS_INDICES = Object.freeze({
+  inline_read_hits: 0,
+  inline_write_hits: 1,
+  slow_fills: 2,
+  code_page_slow_writes: 3,
+  cross_page_slow_ops: 4,
+  overflow_faults: 5,
+  mru_hits: 6,
+  safepoint_yields: 7,
+  page_slice_hits: 8,
+  page_slice_misses: 9,
+});
+
 /* Optional C-callable Group E page-slice intrinsics lowered from kwfex_guestva_raw imports. */
 const RAW_PAGE_SLICE_SPECS = Object.freeze({
   page_slice_read:      { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
@@ -977,7 +990,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     crossPageOps: addGlobal(VAL_I64, [0x42, 0x00, 0x0b]),
     overflowFaults: addGlobal(VAL_I64, [0x42, 0x00, 0x0b]),
     mruHits: addGlobal(VAL_I64, [0x42, 0x00, 0x0b]),
-    safepointYields: useSafepoint ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1,
+    safepointYields: (useSafepoint || hasPageSlice) ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1,
+    pageSliceHits: hasPageSlice ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1,
+    pageSliceMisses: hasPageSlice ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1,
   } : null;
 
   const emitSafepointCheck = (retSeq) => {
@@ -1766,6 +1781,13 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     if (isPureGuestVaMemLeaf(info.codeBodies[i].expr)) pureLeafSet.add(rawFuncImportCount + i);
   }
 
+  const psHitBump = cnt && cnt.pageSliceHits >= 0 ? bumpGlobal(cnt.pageSliceHits) : [];
+  const psMissBump = cnt && cnt.pageSliceMisses >= 0 ? bumpGlobal(cnt.pageSliceMisses) : [];
+  const psRet0 = [...psMissBump, 0x41, 0x00, 0x0f];
+  const psSpRet0 = [...psMissBump, 0x41, 0x00];
+  const psRetNeg1 = [...psMissBump, 0x42, ...encS64(-1n), 0x0f];
+  const psSpRetNeg1 = [...psMissBump, 0x42, ...encS64(-1n)];
+
   /* Lower optional C-callable kwfex_guestva_raw.page_slice_{read,write,rw} imports! */
   const psCIdx = {};
   if (hasRawPageSlice) {
@@ -1792,7 +1814,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x71,
         0x04, 0x40,
           ...(cnt ? bumpGlobal(cnt.codeSlowWrites) : []),
-          0x41, 0x00, 0x0f,
+          ...psRet0,
         0x0b,
       ];
       return [
@@ -1806,28 +1828,28 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x04, 0x40,
           0x20, validLoc, 0x24, ...encU32(faultGlobalIdx),
           ...slowBump,
-          0x41, 0x00, 0x0f,
+          ...psRet0,
         0x0b,
         /* 4. Re-query host TLB validity & base(s) into locals (never retain stale cached_bound!). */
         0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, validLoc,
-        0x45, 0x04, 0x40, ...slowBump, 0x41, 0x00, 0x0f, 0x0b,
+        0x45, 0x04, 0x40, ...slowBump, ...psRet0, 0x0b,
         0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x22, tlbWLoc,
-        0x50, 0x04, 0x40, ...slowBump, 0x41, 0x00, 0x0f, 0x0b,
+        0x50, 0x04, 0x40, ...slowBump, ...psRet0, 0x0b,
         ...(tlbRLoc >= 0 ? [
           0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x22, tlbRLoc,
-          0x50, 0x04, 0x40, ...slowBump, 0x41, 0x00, 0x0f, 0x0b,
+          0x50, 0x04, 0x40, ...slowBump, ...psRet0, 0x0b,
         ] : []),
         /* 5. Recompute tlbW slot & verify exact unmasked tag match. */
         0x20, tlbWLoc, 0x20, vpnLoc, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, entryLoc,
         ...(isMem64 ? [] : [
-          ...emitWasm32BoundsCheck(entryLoc, 16), 0x45, 0x04, 0x40, ...slowBump, 0x41, 0x00, 0x0f, 0x0b,
+          ...emitWasm32BoundsCheck(entryLoc, 16), 0x45, 0x04, 0x40, ...slowBump, ...psRet0, 0x0b,
         ]),
         ...emitBackingAddrPrep(entryLoc), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, tagLoc,
         0x20, vpnLoc, 0x52,
         0x04, 0x40,
           ...codeCheck,
           ...slowBump,
-          0x41, 0x00, 0x0f,
+          ...psRet0,
         0x0b,
       ];
     };
@@ -1847,12 +1869,12 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       /* params: 0:va(i64) 1:max_bytes(i32) 2:out_off_ptr(i32)
        * locals: 3:off 4:vpn 5:entry 6:tag/avail 7:span 8:backOff 9:tlbBase (i64), 10:valid (i32) */
       const expr = [
-        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        0x20, 0x01, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        ...emitSafepointCheck([0x41, 0x00]),
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x01, 0x41, 0x00, 0x4c, 0x04, 0x40, ...psRet0, 0x0b,
+        ...emitSafepointCheck(psSpRet0),
         ...emitFetchTlb(tlbGlob, tlbImp, 9, 10),
-        0x20, 10, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        0x20, 9, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 10, 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 9, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
         0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x03,
         0x42, ...encS64(pageSizeBig), 0x20, 0x03, 0x7d, 0x21, 0x06,
         0x20, 0x01, 0xad, 0x22, 0x07, 0x20, 0x06, 0x20, 0x07, 0x20, 0x06, 0x54, 0x1b, 0x21, 0x07,
@@ -1872,6 +1894,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           ]),
           ...emitPrivPtr(2, 0), 0x20, 0x08, 0x37, ...encMemArg(0, privateMemIdx, 0n),
           ...(cnt ? bumpGlobal(isWrite ? cnt.writeHits : cnt.readHits) : []),
+          ...psHitBump,
           0x20, 0x07, 0xa7, 0x0f,
           ...(isMem64 ? [] : [0x0b]),
         0x0b,
@@ -1886,6 +1909,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           ]),
           ...emitPrivPtr(2, 0), 0x20, 0x08, 0x37, ...encMemArg(0, privateMemIdx, 0n),
           ...(cnt ? bumpGlobal(cnt.writeHits) : []),
+          ...psHitBump,
           0x20, 0x07, 0xa7, 0x0f,
           ...(isMem64 ? [] : [0x0b]),
         ] : (cnt ? (isWrite ? [
@@ -1895,7 +1919,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
         ] : bumpGlobal(cnt.slowFills)) : [])),
         ...(isMem64 ? [] : [0x0b]),
-        0x41, 0x00, 0x0b,
+        ...psMissBump, 0x41, 0x00, 0x0b,
       ];
       extraBodies.push({ locals: [{ count: 7, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
     };
@@ -1913,9 +1937,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       /* params: 0:dst_va(i64) 1:src_va(i64) 2:max_bytes(i32) 3:out_offs_ptr(i32)
        * locals: 4:dOff 5:dSpan 6:sOff 7:sSpan 8:n 9:vpn 10:entry 11:tag 12:tlbR 13:tlbW (i64), 14:valid (i32) */
       const expr = [
-        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        0x20, 0x02, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        ...emitSafepointCheck([0x41, 0x00]),
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x02, 0x41, 0x00, 0x4c, 0x04, 0x40, ...psRet0, 0x0b,
+        ...emitSafepointCheck(psSpRet0),
         0x23, ...encU32(tlbValidGlobalIdx),
         0x04, 0x40,
           0x23, ...encU32(tlbRGlobalIdx), 0x21, 12,
@@ -1928,15 +1952,15 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
             0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x21, 13,
           0x0b,
         0x0b,
-        0x20, 14, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        0x20, 13, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        0x20, 12, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 14, 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 13, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 12, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
         /* 1. Translate dst_va (write + unmasked code_flag=1<<63). */
         0x42, ...encS64(pageSizeBig), 0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x05,
         0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
         0x20, 13, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
         ...(isMem64 ? [] : [
-          ...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          ...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b,
         ]),
         ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 11,
         0x20, 9, 0x52,
@@ -1950,7 +1974,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
                 0x71,
                 0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
               ] : []),
-              0x41, 0x00, 0x0f,
+              ...psRet0,
             ]),
         0x0b,
         ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
@@ -1960,13 +1984,13 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x20, 0x01, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
         0x20, 12, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
         ...(isMem64 ? [] : [
-          ...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          ...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b,
         ]),
         ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
         0x20, 9, 0x52,
         0x04, 0x40,
           ...(cnt ? bumpGlobal(cnt.slowFills) : []),
-          0x41, 0x00, 0x0f,
+          ...psRet0,
         0x0b,
         ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
         0x20, 0x01, 0x7c, 0x21, 0x06,
@@ -1975,9 +1999,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x20, 0x02, 0xad, 0x22, 0x05, 0x20, 0x08, 0x20, 0x05, 0x20, 0x08, 0x54, 0x1b, 0x21, 0x08,
         ...(isMem64 ? [] : [
           0x20, 0x04, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56,
-          0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          0x04, 0x40, ...psRet0, 0x0b,
           0x20, 0x06, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56,
-          0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          0x04, 0x40, ...psRet0, 0x0b,
         ]),
         /* 4. Overflow-free same-physical-page overlap rejection!
          *    Reject when |dOff - sOff| <u n (exact match to dOff < sOff + n && sOff < dOff + n). */
@@ -1986,12 +2010,13 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x20, 0x08, 0x54,
         0x04, 0x40,
           ...(cnt ? bumpGlobal(cnt.slowFills) : []),
-          0x41, 0x00, 0x0f,
+          ...psRet0,
         0x0b,
         /* 5. Write [dOff, sOff] to private mem at out_offs_ptr and return n! */
         ...emitPrivPtr(3, 0), 0x20, 0x04, 0x37, ...encMemArg(0, privateMemIdx, 0n),
         ...emitPrivPtr(3, 8), 0x20, 0x06, 0x37, ...encMemArg(0, privateMemIdx, 0n),
         ...(cnt ? [...bumpGlobal(cnt.writeHits), ...bumpGlobal(cnt.readHits)] : []),
+        ...psHitBump,
         0x20, 0x08, 0xa7, 0x0b,
       ];
       extraBodies.push({ locals: [{ count: 10, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
@@ -2015,7 +2040,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x20, 11, 0x54,
         0x04, 0x40,
           ...(cnt ? bumpGlobal(cnt.slowFills) : []),
-          0x41, 0x00, 0x0f,
+          ...psRet0,
         0x0b,
       ];
       const emitReadStream = (vaLoc, offLoc, spanLoc) => [
@@ -2023,21 +2048,21 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x20, vaLoc, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 12,
         0x20, 15, 0x20, 12, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 13,
         ...(isMem64 ? [] : [
-          ...emitWasm32BoundsCheck(13, 16), 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          ...emitWasm32BoundsCheck(13, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b,
         ]),
         ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
         0x20, 12, 0x52,
         0x04, 0x40,
           ...(cnt ? bumpGlobal(cnt.slowFills) : []),
-          0x41, 0x00, 0x0f,
+          ...psRet0,
         0x0b,
         ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
         0x20, vaLoc, 0x7c, 0x21, offLoc,
       ];
       const expr = [
-        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        0x20, 0x03, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        ...emitSafepointCheck([0x41, 0x00]),
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x03, 0x41, 0x00, 0x4c, 0x04, 0x40, ...psRet0, 0x0b,
+        ...emitSafepointCheck(psSpRet0),
         0x23, ...encU32(tlbValidGlobalIdx),
         0x04, 0x40,
           0x23, ...encU32(tlbRGlobalIdx), 0x21, 15,
@@ -2050,15 +2075,15 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
             0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x21, 16,
           0x0b,
         0x0b,
-        0x20, 17, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        0x20, 16, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-        0x20, 15, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 17, 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 16, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 15, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
         /* 1. Translate dst_va (write + unmasked code_flag=1<<63). */
         0x42, ...encS64(pageSizeBig), 0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x06,
         0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 12,
         0x20, 16, 0x20, 12, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 13,
         ...(isMem64 ? [] : [
-          ...emitWasm32BoundsCheck(13, 16), 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          ...emitWasm32BoundsCheck(13, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b,
         ]),
         ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 14,
         0x20, 12, 0x52,
@@ -2072,7 +2097,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
                 0x71,
                 0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
               ] : []),
-              0x41, 0x00, 0x0f,
+              ...psRet0,
             ]),
         0x0b,
         ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
@@ -2085,9 +2110,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x20, 11, 0x20, 10, 0x20, 11, 0x20, 10, 0x54, 0x1b, 0x21, 11,
         0x20, 0x03, 0xad, 0x22, 0x06, 0x20, 11, 0x20, 0x06, 0x20, 11, 0x54, 0x1b, 0x21, 11,
         ...(isMem64 ? [] : [
-          0x20, 0x05, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-          0x20, 0x07, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
-          0x20, 0x09, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          0x20, 0x05, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
+          0x20, 0x07, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
+          0x20, 0x09, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
         ]),
         /* 4. Reject same-physical-page aliasing overlap: dst vs src1 AND dst vs src2. */
         ...emitOverlapReject(5, 7),
@@ -2097,6 +2122,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         ...emitPrivPtr(4, 8),  0x20, 0x07, 0x37, ...encMemArg(0, privateMemIdx, 0n),
         ...emitPrivPtr(4, 16), 0x20, 0x09, 0x37, ...encMemArg(0, privateMemIdx, 0n),
         ...(cnt ? [...bumpGlobal(cnt.writeHits), ...bumpGlobal(cnt.readHits), ...bumpGlobal(cnt.readHits)] : []),
+        ...psHitBump,
         0x20, 11, 0xa7, 0x0b,
       ];
       extraBodies.push({ locals: [{ count: 12, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
@@ -2554,6 +2580,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   if (cnt) {
     const list = [cnt.readHits, cnt.writeHits, cnt.slowFills, cnt.codeSlowWrites, cnt.crossPageOps, cnt.overflowFaults, cnt.mruHits];
     if (cnt.safepointYields >= 0) list.push(cnt.safepointYields);
+    if (cnt.pageSliceHits >= 0) list.push(cnt.pageSliceHits, cnt.pageSliceMisses);
     const rStatsIdx = nextFuncIdx(); funcs.push(resetT);
     extraBodies.push({
       locals: [],
@@ -2635,10 +2662,10 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         /* global pageSliceLenG = 0 */
         0x42, 0x00, 0x24, ...encU32(pageSliceLenG),
         /* if (fault != 0) return -1 */
-        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...psRetNeg1, 0x0b,
         /* if (max_len == 0) return -1 */
-        0x20, 0x01, 0x50, 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
-        ...emitSafepointCheck([0x42, ...encS64(-1n)]),
+        0x20, 0x01, 0x50, 0x04, 0x40, ...psRetNeg1, 0x0b,
+        ...emitSafepointCheck(psSpRetNeg1),
         /* Reuse hoisted TLB globals inside wrapped calls (0 imports), or fetch
          * into LOCALS only on standalone calls (never retain stale globals!). */
         0x23, ...encU32(tlbValidGlobalIdx),
@@ -2651,8 +2678,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
             0x10, ...encU32(resIdx[tlbBaseImport]), 0x21, 0x09,
           0x0b,
         0x0b,
-        0x20, 0x0a, 0x45, 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
-        0x20, 0x09, 0x50, 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
+        0x20, 0x0a, 0x45, 0x04, 0x40, ...psRetNeg1, 0x0b,
+        0x20, 0x09, 0x50, 0x04, 0x40, ...psRetNeg1, 0x0b,
         /* off = va & pageMask; vpn = va >>u pageShift; avail = pageSize - off */
         0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x02,
         0x42, ...encS64(pageSizeBig), 0x20, 0x02, 0x7d, 0x21, 0x06,
@@ -2679,6 +2706,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           ]),
           0x20, 0x08, 0x24, ...encU32(pageSliceLenG),
           ...(cnt ? bumpGlobal(isWrite ? cnt.writeHits : cnt.readHits) : []),
+          ...psHitBump,
           0x20, 0x07, 0x0f,
           ...(isMem64 ? [] : [0x0b]),
         0x0b,
@@ -2689,7 +2717,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
         ] : bumpGlobal(cnt.slowFills)) : []),
         ...(isMem64 ? [] : [0x0b]),
-        0x42, ...encS64(-1n), 0x0b,
+        ...psMissBump, 0x42, ...encS64(-1n), 0x0b,
       ];
       /* Locals: 2..9 = 8 i64 (off, vpn, entry_off, tag, avail, backing_off, span, tlbBase), 10 = i32 valid */
       extraBodies.push({ locals: [{ count: 8, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
@@ -2745,7 +2773,19 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       mem1SimdStoresLowered: info.stats.mem1SimdStores,
       mem1SimdSubOpsLowered: info.stats.mem1SimdSubOps,
       mem1BulkOpsLowered: info.stats.mem1BulkFill + info.stats.mem1BulkCopyG2G + info.stats.mem1BulkCopyP2G + info.stats.mem1BulkCopyG2P,
-      emitCounters: Boolean(cnt), faultGlobalIdx, verification, wasmBytes: wasm.length,
+      emitCounters: Boolean(cnt),
+      statsLayout: cnt ? {
+        inline_read_hits: 0,
+        inline_write_hits: 1,
+        slow_fills: 2,
+        code_page_slow_writes: 3,
+        cross_page_slow_ops: 4,
+        overflow_faults: 5,
+        mru_hits: 6,
+        ...(cnt.safepointYields >= 0 ? { safepoint_yields: 7 } : {}),
+        ...(cnt.pageSliceHits >= 0 ? { page_slice_hits: 8, page_slice_misses: 9 } : {}),
+      } : null,
+      faultGlobalIdx, verification, wasmBytes: wasm.length,
     },
   };
 }

@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import {
   DEFAULT_TLB_LAYOUT,
+  INLINE_STATS_INDICES,
   RewriteError,
   emitGuestVAVariants,
 } from "./guestva_inline_emitter.mjs";
@@ -224,6 +225,11 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const { c, d } = emitGuestVAVariants(rawBytes, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
   ok(d.report.rawPageSliceImportsLowered === 4, `${label}: lowered all 4 page_slice_* imports (incl. rw3)`);
   ok(d.report.backingRawImportsLowered === 19 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 19/19 kwfex_backing_raw.* imports inline`);
+  ok(d.report.statsLayout &&
+     d.report.statsLayout.page_slice_hits === INLINE_STATS_INDICES.page_slice_hits &&
+     d.report.statsLayout.page_slice_misses === INLINE_STATS_INDICES.page_slice_misses &&
+     d.report.statsLayout.safepoint_yields === INLINE_STATS_INDICES.safepoint_yields,
+    `${label}: statsLayout exports additive indices 7/8/9 without shifting 0..6`);
   ok(d.report.verification.backingDirectSimdLoads >= 1 &&
      d.report.verification.backingDirectSimdStores >= 6 &&
      d.report.verification.backingDirectBulkOps >= 4,
@@ -309,9 +315,14 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     ["c_group_e_blend_4stream_v128", [vaDst, vaSrc, vaB, vaM, 5 * 1024], expBlend4Hash],
   ]) {
     host.resetCounters();
+    inst.exports.kwfex_inline_reset_stats();
     const fb = inst.exports[fnName](...argsArr);
+    const psH = Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits));
+    const psM = Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses));
     ok(fb === 0 && host.cCalls.loads === 0 && host.cCalls.stores === 0,
       `${label}: ${fnName} ran 100% fast path with 0 C calls`);
+    ok(psH >= 5 && psM === 0,
+      `${label}: ${fnName} reports page_slice_hits=${psH} (>=5), page_slice_misses=${psM} (===0)`);
     ok(sha256Hex(host.readPages(vaDst, 5)) === expHash,
       `${label}: ${fnName} exact SHA-256 parity across 5 scattered pages`);
   }
@@ -452,10 +463,13 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     `${label}: unaligned cross-page split clamps to 96 B with exact offsets`);
 
   /* 5. Same-physical-page alias overlap -> MUST return 0 / request fallback with 0 bytes mutated! */
+  inst.exports.kwfex_inline_reset_stats();
   ok(inst.exports.test_ps_rw(vaAliasDst + 64n, vaAliasSrc + 80n, 32, OUT_OFF) === 0 &&
      inst.exports.c_group_e_copy_xor_u32(vaAliasDst + 64n, vaAliasSrc + 80n, 8) > 0 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 0 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) >= 2 &&
      host.readPages(vaAliasDst, 1).every((b) => b === 0xaa),
-    `${label}: overlapping same-physical-page alias returns 0 / fallback with 0 bytes mutated`);
+    `${label}: overlapping same-physical-page alias returns 0 / fallback with page_slice_misses>=2, hits=0`);
   ok(inst.exports.test_ps_rw(vaAliasDst + 64n, vaAliasSrc + 96n, 32, OUT_OFF) === 32,
     `${label}: non-overlapping ranges on same physical page succeed (32 B)`);
 
@@ -465,18 +479,24 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      inst.exports.test_ps_rw(vaCode + 32n, vaSrc + 32n, 64, OUT_OFF) === 0 &&
      inst.exports.c_group_e_copy_xor_v128(vaCode + 32n, vaSrc + 32n, 16) > 0 &&
      Number(inst.exports.kwfex_inline_stats(3)) >= 3 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 0 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) >= 3 &&
      host.readPages(vaCode, 1).every((b) => b === 0x77),
-    `${label}: code_flag rejected across write/rw/v128 loop with 0 bytes mutated`);
+    `${label}: code_flag rejected across write/rw/v128 loop with page_slice_misses>=3, hits=0`);
 
   /* 7. COW_RO -> write, rw, and C Group E loops reject with 0 bytes mutated! */
+  inst.exports.kwfex_inline_reset_stats();
   ok(inst.exports.test_ps_write(vaCow, 64, OUT_OFF) === 0 &&
      inst.exports.test_ps_rw(vaCow, vaSrc, 64, OUT_OFF) === 0 &&
      inst.exports.c_group_e_copy_xor_v128(vaCow, vaSrc, 16) > 0 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 0 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) >= 3 &&
      host.readPages(vaCow, 1).every((b) => b === 0xee),
-    `${label}: COW_RO rejected across write/rw/v128 loop with 0 bytes mutated`);
+    `${label}: COW_RO rejected across write/rw/v128 loop with page_slice_misses>=3, hits=0`);
 
   /* 8. tlb_valid=0 -> ALL reject! */
   host.tlbValid = 0;
+  inst.exports.kwfex_inline_reset_stats();
   ok(inst.exports.test_ps_read(vaSrc, 64, OUT_OFF) === 0 &&
      inst.exports.test_ps_write(vaDst, 64, OUT_OFF) === 0 &&
      inst.exports.test_ps_rw(vaDst, vaSrc, 64, OUT_OFF) === 0 &&
@@ -486,8 +506,10 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      inst.exports.c_group_e_fill_u32(vaDst, 0x11223344, 16) > 0 &&
      inst.exports.c_group_e_scale_add_f32(vaDst, vaF32, 1.5, -0.25, 8) > 0 &&
      inst.exports.c_group_e_scale_add_f64(vaDst, vaF64, 1.5, -0.25, 4) > 0 &&
-     inst.exports.c_group_e_rw_u8_u16_u64_unaligned(vaDst + 1n, vaSrc + 3n, 19) > 0,
-    `${label}: unbound tlb_valid=0 rejects read/write/rw/copy_xor/copy_b2b/fill_b/fill_u32/f32/f64/u8-u16-u64`);
+     inst.exports.c_group_e_rw_u8_u16_u64_unaligned(vaDst + 1n, vaSrc + 3n, 19) > 0 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 0 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) >= 10,
+    `${label}: unbound tlb_valid=0 rejects all Group E ops with page_slice_misses>=10, hits=0`);
   host.tlbValid = 1;
 
   /* 9. Companion Clang -O2 -msimd128 private-memory XOR */
@@ -560,8 +582,10 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     iInl.exports.kwfex_inline_reset_stats();
     ok(iInl.exports.c_group_e_copy_xor_v128(vaDst, vaSrc, 5 * 1024) === 1 &&
        Number(iInl.exports.kwfex_inline_stats(7)) === 1 &&
+       Number(iInl.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 0 &&
+       Number(iInl.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) === 1 &&
        hInl.readPages(vaDst, 5).every((b) => b === 0xcc),
-      `${label}: inline backing[0]=1 yields immediately with 0 bytes mutated`);
+      `${label}: inline backing[0]=1 yields immediately with safepoint=1, page_slice_misses=1, hits=0`);
     hInl.dv().setUint32(0, 0, true);
     hInl.resetCounters();
     ok(iInl.exports.c_group_e_copy_xor_v128(vaDst, vaSrc, 5 * 1024) === 0 &&
@@ -591,8 +615,11 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     hWp.mapPage(vaCodeW, { write: true, codeMarked: true, fillWrite: true, init: new Uint8Array(4096).fill(0x77) });
     /* page_slice_write warms cold writable page in 1 call (0 stores), retry is 0 checkWrites! */
     hWp.resetCounters();
-    ok(iWp.exports.test_ps_write(vaCold1, 4096, OUT_OFF) === 4096 && hWp.cCalls.checkWrites === 1 && hWp.cCalls.stores === 0,
-      `${label}: page_slice_write warms cold-writable page via check_write with 0 stores`);
+    iWp.exports.kwfex_inline_reset_stats();
+    ok(iWp.exports.test_ps_write(vaCold1, 4096, OUT_OFF) === 4096 && hWp.cCalls.checkWrites === 1 && hWp.cCalls.stores === 0 &&
+       Number(iWp.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 1 &&
+       Number(iWp.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) === 0,
+      `${label}: page_slice_write warms cold-writable page via check_write (page_slice_hits=1, misses=0, stores=0)`);
     hWp.resetCounters();
     ok(iWp.exports.test_ps_write(vaCold1, 4096, OUT_OFF) === 4096 && hWp.cCalls.checkWrites === 0 && hWp.cCalls.stores === 0,
       `${label}: page_slice_write warm retry has 0 checkWrites & 0 stores`);
@@ -614,15 +641,20 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
        iWp.exports.test_ps_rw(vaCodeW, vaSrcW, 64, OUT_OFF) === 0 &&
        hWp.cCalls.checkWrites === 0 && hWp.cCalls.stores === 0 &&
        Number(iWp.exports.kwfex_inline_stats(3)) >= 2 &&
+       Number(iWp.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 0 &&
+       Number(iWp.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) === 2 &&
        hWp.readPages(vaCodeW, 1).every((b) => b === 0x77),
-      `${label}: write-probe page_slice rejects code_flag BEFORE check_write with 0 bytes mutated`);
+      `${label}: write-probe page_slice rejects code_flag BEFORE check_write (misses=2, hits=0, 0 bytes mutated)`);
     /* COW_RO fails closed with fault_code=5 (ST_COW_RO), 0 stores, 0 bytes mutated! */
     hWp.resetCounters();
+    iWp.exports.kwfex_inline_reset_stats();
     ok(iWp.exports.test_ps_write(vaCowW, 64, OUT_OFF) === 0 &&
        iWp.exports.kwfex_guestva_fault_code() === 5 &&
        hWp.cCalls.checkWrites === 1 && hWp.cCalls.stores === 0 &&
+       Number(iWp.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 0 &&
+       Number(iWp.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) === 1 &&
        hWp.readPages(vaCowW, 1).every((b) => b === 0xee),
-      `${label}: write-probe page_slice_write rejects COW_RO with fault_code=5 and 0 bytes mutated`);
+      `${label}: write-probe page_slice_write rejects COW_RO with fault_code=5, misses=1, hits=0`);
     iWp.exports.kwfex_guestva_reset_fault();
     hWp.resetCounters();
     ok(iWp.exports.test_ps_rw(vaCowW, vaSrcW, 64, OUT_OFF) === 0 &&
