@@ -209,6 +209,22 @@ export async function createWineBlendWasmHost(wasmBytes) {
       rects.push({ l, t, r, b });
     }
 
+    /* Preflight destination writeability across ALL touched clipped spans BEFORE staging or mutating! */
+    const dstRow0Va = toU64(req.dst.bitsVa);
+    const dstStride = BigInt(req.dst.stride);
+    if (typeof mm.preflightWriteSpan === "function") {
+      for (const rc of rects) {
+        const spanLen = (rc.r - rc.l) * 4;
+        for (let y = rc.t; y < rc.b; y++) {
+          const rowVa = dstRow0Va + BigInt(y) * dstStride + BigInt(rc.l * 4);
+          if (mm.preflightWriteSpan(rowVa, spanLen) !== 0) {
+            stats.faults++;
+            return KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+          }
+        }
+      }
+    }
+
     /* Stage source and destination bounding buffers into resident Wasm scratch. */
     const srcLen = Number(sb.len);
     const dstLen = Number(db.len);
@@ -224,7 +240,6 @@ export async function createWineBlendWasmHost(wasmBytes) {
     }
     stats.bytesRead += srcLen + dstLen;
 
-    /* Preflight destination writeability across ALL touched clipped spans BEFORE mutation! */
     const u8 = memU8();
     u8.set(srcRead.bytes, srcPtr);
     u8.set(dstRead.bytes, dstPtr);
@@ -254,11 +269,8 @@ export async function createWineBlendWasmHost(wasmBytes) {
       return status;
     }
 
-    /* Atomic writeback: ONLY touched clipped rectangle rows (guards/padding 100% preserved!).
-     * First preflight ALL spans if mm provides checkWriteSpan, then write them. */
+    /* Atomic writeback: ONLY touched clipped rectangle rows (guards/padding 100% preserved!). */
     const afterU8 = memU8();
-    const dstRow0Va = toU64(req.dst.bitsVa);
-    const dstStride = BigInt(req.dst.stride);
     const writeOps = [];
     for (const rc of rects) {
       const spanLen = (rc.r - rc.l) * 4;
@@ -266,14 +278,6 @@ export async function createWineBlendWasmHost(wasmBytes) {
         const rowVa = dstRow0Va + BigInt(y) * dstStride + BigInt(rc.l * 4);
         const rowOff = Number(rowVa - db.minVa);
         writeOps.push({ va: rowVa, bytes: afterU8.subarray(dstPtr + rowOff, dstPtr + rowOff + spanLen) });
-      }
-    }
-    if (typeof mm.preflightWriteSpan === "function") {
-      for (const op of writeOps) {
-        if (mm.preflightWriteSpan(op.va, op.bytes.length) !== 0) {
-          stats.faults++;
-          return KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
-        }
       }
     }
     for (const op of writeOps) {
