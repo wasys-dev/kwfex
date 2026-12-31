@@ -420,6 +420,9 @@ jobs:
             --export=portable_rs255_223_guestva \
             --export=portable_conv2d_gauss5_64k_v128_guestva \
             --export=portable_multicodec_guestva \
+            --export=portable_aes128_ccm_guestva \
+            --export=portable_morph_otsu_256_v128_guestva \
+            --export=portable_bzip2_rle1_mtf_huff_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1029,6 +1032,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/qr-conv2d-rs-multicodec-lto-report.json | tee out/qr-conv2d-rs-multicodec-lto-summary.txt
           cat out/qr-conv2d-rs-multicodec-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_bzip2_aes128ccm_morph_lto.mjs
+          node thunk/fastmem-fex/inline/test_bzip2_aes128ccm_morph_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/bzip2-aes128ccm-morph-lto-report.json | tee out/bzip2-aes128ccm-morph-lto-summary.txt
+          cat out/bzip2-aes128ccm-morph-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
