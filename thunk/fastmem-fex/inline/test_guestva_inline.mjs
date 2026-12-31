@@ -1248,16 +1248,17 @@ let simdBulkReport = null;
     const vaCowV = 0x80_000a_0000n;
     const parentVOff = hM.mapPage(vaCowV, { read: true, write: true, cowRo: false, fill: 0xaa });
     iM.exports.v128_copy_loop(vaCowV, vaVs, 1); /* warm MRU on writable parent frame */
+    const parentVSnap = Buffer.from(hM.bytes().subarray(Number(parentVOff), Number(parentVOff + 64n)));
     hM.pageMap.get(vaCowV).cowRo = true;
     hM.invalidateVpn(vaCowV >> 12n);
     iM.exports.v128_copy_loop(vaCowV, vaVs, 4);
     ok(iM.exports.kwfex_guestva_fault_code() === ST_COW_RO &&
-       hM.bytes().subarray(Number(parentVOff), Number(parentVOff + 64n)).every((b) => b === 0xaa),
+       Buffer.from(hM.bytes().subarray(Number(parentVOff), Number(parentVOff + 64n))).equals(parentVSnap),
       `${mLabel}: #155 COW-RO v128_copy_loop latches ST_COW_RO with 0 writes to parent frame`);
     const childVOff = hM.remapPage(vaCowV, { read: true, write: true, cowRo: false, fill: 0xaa });
     iM.exports.v128_copy_loop(vaCowV, vaVs, 4);
     ok(iM.exports.kwfex_guestva_fault_code() === ST_OK &&
-       hM.bytes().subarray(Number(parentVOff), Number(parentVOff + 64n)).every((b) => b === 0xaa) &&
+       Buffer.from(hM.bytes().subarray(Number(parentVOff), Number(parentVOff + 64n))).equals(parentVSnap) &&
        Buffer.from(hM.bytes().subarray(Number(childVOff), Number(childVOff + 64n))).equals(Buffer.from(hM.readGuestBytes(vaVs, 64))),
       `${mLabel}: #155 COW-split retry writes strictly to NEW child frame (parent untouched, zero stale MRU)`);
 
@@ -1291,18 +1292,19 @@ let simdBulkReport = null;
     const iSC = new WebAssembly.Instance(new WebAssembly.Module(synUp64Mru.c.wasm), hSC.imports(false));
     const iSM = new WebAssembly.Instance(new WebAssembly.Module(synUp64Mru.d.wasm), hS.imports(true));
     iSM.exports.mru_sum_loop(vaCowS, 1); /* warm MRU on parent frame */
+    const parentSSnap = Buffer.from(hS.bytes().subarray(Number(parentSOff + 512n), Number(parentSOff + 544n)));
     hS.pageMap.get(vaCowS).cowRo = true;
     hS.invalidateVpn(vaCowS >> 12n);
     iSM.exports.mru_sum_loop(vaCowS, 4);
     ok(iSM.exports.kwfex_guestva_fault_code() === ST_COW_RO &&
-       hS.bytes().subarray(Number(parentSOff + 512n), Number(parentSOff + 544n)).every((b) => b === 0xaa),
+       Buffer.from(hS.bytes().subarray(Number(parentSOff + 512n), Number(parentSOff + 544n))).equals(parentSSnap),
       "scalar MRU #155 COW-RO latches ST_COW_RO with 0 writes to parent frame");
     const childSOff = hS.remapPage(vaCowS, { read: true, write: true, cowRo: false, fill: 0xaa });
     hS.writeGuestBytes(vaCowS, new Uint8Array(dvSeed.buffer));
     const sumExp = iSC.exports.mru_sum_loop(vaCowS, 4);
     const sumGot = iSM.exports.mru_sum_loop(vaCowS, 4);
     ok(iSM.exports.kwfex_guestva_fault_code() === ST_OK && sumExp === sumGot &&
-       hS.bytes().subarray(Number(parentSOff + 512n), Number(parentSOff + 544n)).every((b) => b === 0xaa) &&
+       Buffer.from(hS.bytes().subarray(Number(parentSOff + 512n), Number(parentSOff + 544n))).equals(parentSSnap) &&
        Buffer.from(hSC.readGuestBytes(vaCowS + 512n, 32)).equals(Buffer.from(hS.bytes().subarray(Number(childSOff + 512n), Number(childSOff + 544n)))),
       "scalar MRU #155 COW-split retry matches Mode C strictly on NEW child frame (parent untouched)");
   }
