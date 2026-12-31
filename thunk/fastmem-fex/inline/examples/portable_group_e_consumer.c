@@ -1901,19 +1901,34 @@ static int32_t base64_decode_impl(uint64_t dst_va, uint64_t src_va, int32_t src_
   int32_t pf = kwfex_raw_preflight_read_span(src_va, ulen);
   if (pf != 0) return pf;
 
+  int32_t min_out = ((src_len >> 2) * 3) - 2;
+  if (min_out > 0) {
+    pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)(uint32_t)min_out);
+    if (pf != 0) return pf;
+  }
+  uint64_t offs[2] = { 0, 0 };
+  int32_t first_nrw = kwfex_raw_page_slice_rw_span(dst_va, src_va, src_len, offs);
+  if (first_nrw <= 0) return -KWFEX_GVA_ST_OVERFLOW; /* alias/overlap rejected: hits=0, misses=1 */
+
   uint32_t last1 = 0, last2 = 0;
-  int32_t rc = b64_read_u8_checked(src_va + ulen - 1u, &last1); if (rc != 0) return rc;
-  rc = b64_read_u8_checked(src_va + ulen - 2u, &last2); if (rc != 0) return rc;
+  int32_t rc = 0;
+  if (first_nrw >= src_len) {
+    last1 = kwfex_back_load_u8(offs[1] + ulen - 1u);
+    last2 = kwfex_back_load_u8(offs[1] + ulen - 2u);
+  } else {
+    rc = b64_read_u8_checked(src_va + ulen - 1u, &last1); if (rc != 0) return rc;
+    rc = b64_read_u8_checked(src_va + ulen - 2u, &last2); if (rc != 0) return rc;
+  }
   if (last2 == '=' && last1 != '=') return -KWFEX_GVA_ST_PROT;
   int32_t pad = (last1 == '=') ? (last2 == '=' ? 2 : 1) : 0;
   int32_t out_bytes = ((src_len >> 2) * 3) - pad;
-
-  pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)(uint32_t)out_bytes);
-  if (pf != 0) return pf;
+  if (out_bytes > min_out) {
+    pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)(uint32_t)out_bytes);
+    if (pf != 0) return pf;
+  }
 
   int32_t rem_in = src_len;
   uint64_t cd = dst_va, cs = src_va, d_off = 0;
-  uint64_t offs[2] = { 0, 0 };
 #ifdef __wasm_simd128__
   v128_t lut_lo = wasm_i8x16_make(
     0x54, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c, 0x7c,
