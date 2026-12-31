@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: MIT
+# Z3 ABI 10 x86-64 GE-Proton separate writable data/prefix overlay + real PE smoke.
+# Reuses immutable #91 artifact 18270370386 (wine-opt.ext4 read-only; zero repack).
+# Path-filtered pull_request + workflow_dispatch ONLY (no feature-branch push trigger).
+name: ABI 10 x86-64 GE-Proton overlay & PE smoke (Z3)
+
+on:
+  pull_request:
+    paths:
+      - 'test/abi10-proton-x64/**'
+      - '.github/workflows/abi10-proton-x64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  proton-x64-overlay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      UNKERNEL_PIN: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+      FROZEN_RUN_ID: '52817083327'
+      FROZEN_ARTIFACT_ID: '18270370386'
+      FROZEN_ARTIFACT_NAME: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+      FROZEN_ARTIFACT_DIGEST: sha256:4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned unkernel@242405bb read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.14.0
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - name: Syntax-check scripts and compile unchanged upstream x86_64 kwhello.exe
+        run: |
+          set -euo pipefail
+          bash -n test/abi10-proton-x64/verify-opt-inventory.sh
+          node --check test/abi10-proton-x64/prepare-and-smoke.mjs
+          mkdir -p out/pe
+          zig cc -target x86_64-windows-gnu -O2 -s -w \
+            -o out/pe/kwhello.exe vendor/unkernel/test/wine/pe/kwhello.c \
+            -lgdi32 -luser32 -luuid
+          file out/pe/kwhello.exe
+          sha256sum out/pe/kwhello.exe | tee out/pe/kwhello.sha256
+
+      - name: Install pinned upstream Node JS deps
+        timeout-minutes: 15
+        working-directory: vendor/unkernel
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+
+      - name: Verify immutable #91 artifact 18270370386 identity before download
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/wasys-dev/kwfex/actions/runs/$FROZEN_RUN_ID/artifacts" > "$RUNNER_TEMP/frozen-artifacts.json"
+          jq -e --argjson id "$FROZEN_ARTIFACT_ID" --arg name "$FROZEN_ARTIFACT_NAME" --arg digest "$FROZEN_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/frozen-artifacts.json" >/dev/null
+          df -h
+
+      - name: Download immutable #91 bundle 18270370386
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/kwfex
+          run-id: '52817083327'
+          github-token: ${{ github.token }}
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: out/abi10-bundle
+
+      - name: Stage (a) Verify immutable #91 digests & read-only wine-opt.ext4 inventory
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          bash test/abi10-proton-x64/verify-opt-inventory.sh out/abi10-bundle out/opt-inventory.json
+          df -h
+
+      - name: Stages (b)-(e) Prepare separate writable data overlay + fresh-boot PE smoke + dual halt 0
+        timeout-minutes: 50
+        run: |
+          set -euo pipefail
+          mkdir -p out/proton-x64
+          cp --sparse=always out/abi10-bundle/components/wine-data.img out/proton-x64/proton-x64-data.img
+          node --experimental-strip-types test/abi10-proton-x64/prepare-and-smoke.mjs \
+            --bundle out/abi10-bundle \
+            --upstream vendor/unkernel \
+            --pe-dir out/pe \
+            --inventory out/opt-inventory.json \
+            --out out/proton-x64
+          df -h
+
+      - name: Verify #91 immutable disks untouched & compress separate writable overlay
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          (
+            cd out/abi10-bundle
+            sha256sum -c <<'EOF'
+          f865e8e8815359c5d4429aeba4c1dd7e433a9457bc1019d74dbebfd3d51b8996  components/wine-data.img
+          97096adaae7f30470743d83dc878f3c0d578bf3903b2635a768ee4d37e95031d  components/wine-opt.ext4
+          EOF
+          )
+          zstd -T0 -3 -f out/proton-x64/proton-x64-data.img -o out/proton-x64/proton-x64-data.img.zst
+          ls -lh out/proton-x64/proton-x64-data.img out/proton-x64/proton-x64-data.img.zst
+          sha256sum out/proton-x64/proton-x64-data.img.zst | tee out/proton-x64/proton-x64-data.img.zst.sha256
+          zst_sha="$(cut -d' ' -f1 out/proton-x64/proton-x64-data.img.zst.sha256)"
+          zst_bytes="$(stat -c '%s' out/proton-x64/proton-x64-data.img.zst)"
+          jq --arg sha "$zst_sha" --argjson bytes "$zst_bytes" \
+            '.separateWritableDataOverlay.compressedFile = "proton-x64-data.img.zst" | .separateWritableDataOverlay.compressedSha256 = $sha | .separateWritableDataOverlay.compressedBytes = $bytes | .separateWritableDataOverlay.decompressCmd = "zstd -d --sparse proton-x64-data.img.zst -o proton-x64-data.img"' \
+            out/proton-x64/proton-x64-launch-descriptor.json > out/proton-x64/proton-x64-launch-descriptor.tmp.json
+          mv out/proton-x64/proton-x64-launch-descriptor.tmp.json out/proton-x64/proton-x64-launch-descriptor.json
+          cat out/proton-x64/proton-x64-launch-descriptor.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evidence, inventory, smoke logs & launch descriptor
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi10-proton-x64-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/opt-inventory.json
+            out/pe/kwhello.sha256
+            out/proton-x64/proton-x64-launch-descriptor.json
+            out/proton-x64/proton-x64-smoke-result.json
+            out/proton-x64/*.log
+            out/proton-x64/*.txt
+            out/proton-x64/*.tsv
+            out/proton-x64/proton-x64-data.img.zst.sha256
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload reusable separate writable x86-64 Proton data overlay
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi10-proton-x64-data-overlay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/proton-x64/proton-x64-data.img.zst
+            out/proton-x64/proton-x64-data.img.zst.sha256
+            out/proton-x64/proton-x64-launch-descriptor.json
+          retention-days: 14
