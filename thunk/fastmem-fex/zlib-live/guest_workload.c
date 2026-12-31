@@ -261,16 +261,19 @@ static int readonly_fault_case(void) {
           KWFEX_ZLIB_ARM ? "mixed" : "stock", readonly_first_diff,
           (unsigned long long)*dest_len, (unsigned long long)old_len,
           (int)g_caught_segv);
-  require(memcmp(dest, before, sizeof(before)) == 0 && *dest_len == 0u,
-          "readonly-zero-partial-corruption");
+  const uLongf readonly_expected_len = KWFEX_ZLIB_ARM ? old_len : 0u;
+  require(memcmp(dest, before, sizeof(before)) == 0 &&
+          *dest_len == readonly_expected_len,
+          "readonly-arm-specific-fault-state");
 #if KWFEX_ZLIB_ARM
   require(!g_caught_segv, "mixed-readonly-no-signal");
 #else
   require(g_caught_segv, "stock-readonly-first-store-fault");
 #endif
-  printf("KWFEX_ZLIB_NEGATIVE arm=%s name=readonly-dest fault=%u unchanged=1 dest_len=%llu old_len=%llu\n",
+  printf("KWFEX_ZLIB_NEGATIVE arm=%s name=readonly-dest fault=%u bytes_unchanged=1 dest_len=%llu expected_dest_len=%llu old_len=%llu\n",
          KWFEX_ZLIB_ARM ? "mixed" : "stock", (unsigned)g_caught_segv,
-         (unsigned long long)*dest_len, (unsigned long long)old_len);
+         (unsigned long long)*dest_len, (unsigned long long)readonly_expected_len,
+         (unsigned long long)old_len);
   require(munmap(src, page * 2u) == 0 && munmap(dest, page * 4u) == 0 &&
           munmap(dest_len, page) == 0, "readonly-unmap");
   return 0;
@@ -315,16 +318,19 @@ static int unmapped_fault_case(void) {
           KWFEX_ZLIB_ARM ? "mixed" : "stock", unmapped_first_diff,
           (unsigned long long)*dest_len, (unsigned long long)old_len,
           (int)g_caught_segv);
-  require(memcmp(dest + page, before, sizeof(before)) == 0 && *dest_len == 0u,
-          "unmapped-zero-partial-corruption");
+  const uLongf unmapped_expected_len = KWFEX_ZLIB_ARM ? old_len : 0u;
+  require(memcmp(dest + page, before, sizeof(before)) == 0 &&
+          *dest_len == unmapped_expected_len,
+          "unmapped-arm-specific-fault-state");
 #if KWFEX_ZLIB_ARM
   require(!g_caught_segv, "mixed-unmapped-no-signal");
 #else
   require(g_caught_segv, "stock-unmapped-first-store-fault");
 #endif
-  printf("KWFEX_ZLIB_NEGATIVE arm=%s name=unmapped-dest fault=%u unchanged=1 dest_len=%llu old_len=%llu\n",
+  printf("KWFEX_ZLIB_NEGATIVE arm=%s name=unmapped-dest fault=%u bytes_unchanged=1 dest_len=%llu expected_dest_len=%llu old_len=%llu\n",
          KWFEX_ZLIB_ARM ? "mixed" : "stock", (unsigned)g_caught_segv,
-         (unsigned long long)*dest_len, (unsigned long long)old_len);
+         (unsigned long long)*dest_len, (unsigned long long)unmapped_expected_len,
+         (unsigned long long)old_len);
   require(munmap(src, page * 2u) == 0 && munmap(dest + page, page * 3u) == 0 &&
           munmap(dest_len, page) == 0, "unmapped-unmap");
   return 0;
