@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18346338260, c63e9da2: stack-safe >450 KiB emit + 1,848-check cross-page atomicity + 18 atomics + engine/DSP/ring!)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18346338260/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "bf5b015c7ade95d0643f7bb86ac0c7b4a318f6666007963c05467e6166ce6968  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18349745468, ba78a604: stack-safe >450 KiB emit + 1,848-check cross-page atomicity + 18 atomics + AEAD LTO/FFT/QOI!)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18349745468/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "345dff81dd4fd22da4e63f8812768bb09ba8eeaa3aaffc324117861424afeec3  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -1392,6 +1392,10 @@ jobs:
             --export=kwfex_z3e_hatch_brush_tile_32 \
             --export=kwfex_z3e_draw_bevel_frame_32 \
             --export=kwfex_z3e_blit_affine_nn_32 \
+            --export=kwfex_z3e_triangle_fill_flat_32 \
+            --export=kwfex_z3e_blit_bilinear_affine_32 \
+            --export=kwfex_z3e_blend_additive_32 \
+            --export=kwfex_z3e_blend_multiply_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
@@ -1813,6 +1817,11 @@ jobs:
             "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
             "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
             "$OUT/h3-96-exports-parity.json"
+          node --check "$ICD/test_h3_100_exports_parity.mjs"
+          node "$ICD/test_h3_100_exports_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-100-exports-parity.json"
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
@@ -1921,6 +1930,7 @@ jobs:
              "$ICD/test_h3_88_exports_parity.mjs" \
              "$ICD/test_h3_92_exports_parity.mjs" \
              "$ICD/test_h3_96_exports_parity.mjs" \
+             "$ICD/test_h3_100_exports_parity.mjs" \
              "$ICD/kwfex_wine_dib_multi_z3e_exports.json" \
              "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
              "$ICD/bench_matrix_v8.mjs" "$ICD/test_group_e_z3_wine.mjs" "$ICD/bench_multisize_wine.mjs" \

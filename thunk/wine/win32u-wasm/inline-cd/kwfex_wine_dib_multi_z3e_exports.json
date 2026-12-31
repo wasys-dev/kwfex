@@ -26,8 +26,8 @@
       "kwfex_guestva.last_status",
       "kwfex_guestva.check_write"
     ],
-    "pinnedZ3ArtifactId": 18346338260,
-    "pinnedZ3Sha256": "bf5b015c7ade95d0643f7bb86ac0c7b4a318f6666007963c05467e6166ce6968",
+    "pinnedZ3ArtifactId": 18349745468,
+    "pinnedZ3Sha256": "345dff81dd4fd22da4e63f8812768bb09ba8eeaa3aaffc324117861424afeec3",
     "maxSpanPages": 16,
     "statsIndices": {
       "safepoint_yields": 7,
@@ -352,6 +352,22 @@
     "kwfex_z3e_blit_affine_nn_32": {
       "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, u0_q16:i32, v0_q16:i32, dudx_q16:i32, dvdx_q16:i32, dudy_q16:i32, dvdy_q16:i32, oob_mode:i32) -> i32",
       "impl": "2D affine Q16 fixed-point nearest-neighbor sprite warp (PlgBlt/SetWorldTransform rotation/scale/shear, oob skip/clamp, noinline SLP-guarded steppers, atomic upfront 2D preflight)"
+    },
+    "kwfex_z3e_triangle_fill_flat_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, x0:i32, y0:i32, x1:i32, y1:i32, x2:i32, y2:i32, fill_color:i32) -> i32",
+      "impl": "clipped integer flat-colored triangle rasterizer (exact top-left edge-function convention, zero floats, solid_32_v128_nopf horizontal spans, atomic upfront bbox 2D preflight)"
+    },
+    "kwfex_z3e_blit_bilinear_affine_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, u0_q16:i32, v0_q16:i32, dudx_q16:i32, dvdx_q16:i32, dudy_q16:i32, dvdy_q16:i32, oob_mode:i32) -> i32",
+      "impl": "smooth Q8 bilinear-filtered 2D affine sprite rotation/scale/shear (PlgBlt smooth mode, noinline SLP-guarded steppers, reuses bilin_lerp_swar, atomic upfront 2D preflight, alias reject rc=1)"
+    },
+    "kwfex_z3e_blend_additive_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32, alpha:i32) -> i32",
+      "impl": "saturating additive alpha blend (min(255, dst + (src*alpha+127)/255), 8 px/iter pure i16x8 SIMD + u8x16.narrow, in-place & out-of-place via gva_dual_cursor_t)"
+    },
+    "kwfex_z3e_blend_multiply_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "multiplicative shadow/lightmap blend ((dst*src+127)/255, 8 px/iter pure i16x8 div255_round_u16x8 SIMD, in-place & out-of-place via gva_dual_cursor_t)"
     },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
