@@ -43,8 +43,7 @@ jobs:
           actual="$(sha256sum "$pe" | cut -d' ' -f1)"
           test "$actual" = "1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929"
           echo "C1_STOCK_AUDIO_PINNED_PE=PASS sha256=$actual"
-          echo "C1_PE_HOST_PATH=$pe" >> "$GITHUB_ENV"
-          node --test test/abi10-stock-audio-check/test-consumer.mjs 2>&1 | tee out/c1-consumer-tests.log
+          C1_PE_HOST_PATH="$pe" node --test test/abi10-stock-audio-check/test-consumer.mjs 2>&1 | tee out/c1-consumer-tests.log
 
       - name: Upload mock consumer evidence
         if: always()
