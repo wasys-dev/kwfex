@@ -27,6 +27,7 @@ const scalarStubs = new Map([
 const allowedHelpers = new Set([
   "kwfex_guestva_raw.page_slice_write",
   "kwfex_guestva_raw.page_slice_rw",
+  "kwfex_guestva_raw.page_slice_read",
   "kwfex_backing_raw.load_u32",
   "kwfex_backing_raw.store_u32",
 ]);

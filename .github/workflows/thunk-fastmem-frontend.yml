@@ -144,7 +144,7 @@ jobs:
             -o "$out/auto-d0-markers.ll" 2>"$out/auto-d0.log"
           KWFEX_GUESTVA_REPORT="$out/auto-hoist-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
-            -passes=kwfex-guestva-hoist-page-slice,kwfex-guestva-lower \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice,kwfex-guestva-lower' \
             -S "$out/auto-hoist.ll" -o "$out/auto-hoist-markers.ll" \
             2>"$out/auto-hoist.log"
           cat "$out/auto-hoist.log"
@@ -269,16 +269,16 @@ jobs:
           cat "$out/wine-lowering.log"
           KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
-            -passes=kwfex-guestva-hoist-page-slice,kwfex-guestva-lower \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice,kwfex-guestva-lower' \
             -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-markers.ll" \
             2>"$out/wine-auto-hoist.log"
           cat "$out/wine-auto-hoist.log"
           if ! jq -e '
             .guest_pointer_bits == 64 and
-            .totals.auto_hoisted_loops >= 1 and
+            .totals.auto_hoisted_loops >= 2 and
             .totals.guest_loads > 0 and .totals.guest_stores > 0
           ' "$out/wine-auto-hoist-provenance.json" >/dev/null; then
-            echo 'LLVM_WINE_AUTO_HOIST_GROUP_E=FAIL no supported real Wine inner pixel loop was hoisted' >&2
+            echo 'LLVM_WINE_AUTO_HOIST_GROUP_E=FAIL expected both blend_8888 inner pixel loops to be hoisted' >&2
             jq . "$out/wine-auto-hoist-provenance.json" >&2
             echo '--- LoopInfo match/skip diagnostics ---' >&2
             cat "$out/wine-auto-hoist.log" >&2
@@ -286,6 +286,15 @@ jobs:
             cat "$out/wine-primitives.ll" >&2
             exit 1
           fi
+          for loop in for.body85.i for.body122.i; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_8888 loop=$loop " \
+              "$out/wine-auto-hoist.log"; then
+              echo "LLVM_WINE_BLEND_8888_INNER_LOOPS=FAIL missing hoist for $loop" >&2
+              cat "$out/wine-auto-hoist.log" >&2
+              exit 1
+            fi
+          done
+          echo 'LLVM_WINE_BLEND_8888_INNER_LOOPS=PASS loops=2 dst_read_write_permissions=verified pixel_math_changes=0'
           jq -r '"LLVM_WINE_AUTO_HOIST_CANDIDATES=PASS hoisted_loops=\(.totals.auto_hoisted_loops) backing_raw_lowered=load_u32,store_u32 checked_fallback=retained pixel_math_changes=0"' \
             "$out/wine-auto-hoist-provenance.json"
           jq -r '"WINE_SOURCE_PROVENANCE=OBSERVED commit=\(.upstream_commit) source_sha256=\(.source_file_sha256) pixel_math_changes=\(.pixel_math_changes) type_qualifications_only=\(.guestva_pointer_type_qualifications_only) descriptor_bytes=\(.boundary_descriptor.size_bytes) guest_pointer_bits=\(.boundary_descriptor.guest_pointer_bits)"' \

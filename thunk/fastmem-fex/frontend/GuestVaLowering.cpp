@@ -901,13 +901,23 @@ struct NestedPageSliceLoop {
   BasicBlock *Header = nullptr;
   BasicBlock *Preheader = nullptr;
   BasicBlock *Exit = nullptr;
+  struct GuestStream {
+    PHINode *Phi = nullptr;
+    Value *Base = nullptr;
+    bool IndexedByCounter = false;
+
+    bool valid() const { return Phi || Base; }
+  };
   SmallVector<PHINode *, 8> Phis;
   PHINode *Counter = nullptr;
   Value *Bound = nullptr;
   bool CountsDown = false;
-  PHINode *Dst = nullptr;
-  PHINode *Src = nullptr;
+  bool SignedBound = false;
+  GuestStream Dst;
+  GuestStream Src;
+  bool ReadsDst = false;
   SmallVector<LoadInst *, 2> Loads;
+  SmallVector<LoadInst *, 2> DstLoads;
   StoreInst *Store = nullptr;
 };
 
@@ -922,14 +932,95 @@ Value *loopMappedValue(Value *V, DenseMap<Value *, Value *> &Map) {
   return It == Map.end() ? V : It->second;
 }
 
-PHINode *zeroOffsetGuestPhi(Value *Pointer, const DataLayout &DL) {
-  if (auto *Phi = dyn_cast<PHINode>(Pointer))
-    return pointerAS(Phi) == 1 ? Phi : nullptr;
+bool isHoistableTripExpression(Value *V, Loop &L,
+                               SmallPtrSetImpl<Instruction *> &Visited) {
+  if (L.isLoopInvariant(V)) return true;
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || I->getParent() != L.getHeader() ||
+      !I->getType()->isIntegerTy()) return false;
+  if (Visited.contains(I)) return true;
+  if (auto *Load = dyn_cast<LoadInst>(I)) {
+    if (pointerAS(Load->getPointerOperand()) != 0 || Load->isAtomic() ||
+        Load->isVolatile() || !Load->getType()->isIntegerTy() ||
+        !L.isLoopInvariant(Load->getPointerOperand())) return false;
+  } else if (!isa<BinaryOperator>(I) && !isa<CastInst>(I) &&
+             !isa<CmpInst>(I) && !isa<SelectInst>(I)) {
+    return false;
+  }
+  Visited.insert(I);
+  for (Value *Operand : I->operand_values())
+    if (!isHoistableTripExpression(Operand, L, Visited)) return false;
+  return true;
+}
+
+Value *cloneTripExpression(Value *V, Loop &L, IRBuilder<> &B,
+                           DenseMap<Value *, Value *> &Cloned) {
+  if (L.isLoopInvariant(V)) return V;
+  auto It = Cloned.find(V);
+  if (It != Cloned.end()) return It->second;
+  auto *I = cast<Instruction>(V);
+  Instruction *Copy = I->clone();
+  for (unsigned Op = 0; Op != Copy->getNumOperands(); ++Op)
+    Copy->setOperand(Op, cloneTripExpression(Copy->getOperand(Op), L, B, Cloned));
+  B.Insert(Copy);
+  Cloned[V] = Copy;
+  return Copy;
+}
+
+bool sameGuestStream(const NestedPageSliceLoop::GuestStream &A,
+                     const NestedPageSliceLoop::GuestStream &B) {
+  return A.valid() && B.valid() && A.Phi == B.Phi && A.Base == B.Base &&
+         A.IndexedByCounter == B.IndexedByCounter;
+}
+
+bool isSteppedGuestPhi(PHINode *Phi, Loop &L,
+                       const SmallPtrSetImpl<GetElementPtrInst *> &PointerSteps) {
+  if (!Phi || Phi->getParent() != L.getHeader() || pointerAS(Phi) != 1)
+    return false;
+  int BackIndex = Phi->getBasicBlockIndex(L.getHeader());
+  if (BackIndex < 0) return false;
+  auto *Step = dyn_cast<GetElementPtrInst>(Phi->getIncomingValue(BackIndex));
+  return Step && PointerSteps.contains(Step);
+}
+
+bool isCounterIndexedPixelGEP(GetElementPtrInst *GEP, Loop &L,
+                              PHINode *Counter) {
+  return GEP && GEP->getPointerAddressSpace() == 1 &&
+         GEP->getNumIndices() == 1 &&
+         GEP->getSourceElementType()->isIntegerTy(32) &&
+         GEP->getOperand(1) == Counter &&
+         pointerAS(GEP->getPointerOperand()) == 1 &&
+         L.isLoopInvariant(GEP->getPointerOperand());
+}
+
+NestedPageSliceLoop::GuestStream guestStreamForAccess(
+    Value *Pointer, Loop &L, const DataLayout &DL, PHINode *Counter,
+    const SmallPtrSetImpl<GetElementPtrInst *> &PointerSteps) {
+  using GuestStream = NestedPageSliceLoop::GuestStream;
+  if (auto *Phi = dyn_cast<PHINode>(Pointer)) {
+    if (isSteppedGuestPhi(Phi, L, PointerSteps))
+      return GuestStream{Phi, nullptr, false};
+    return {};
+  }
   auto *GEP = dyn_cast<GetElementPtrInst>(Pointer);
-  if (!GEP || GEP->getPointerAddressSpace() != 1 ||
-      !hasConstantByteOffset(GEP, DL, 0)) return nullptr;
-  auto *Phi = dyn_cast<PHINode>(GEP->getPointerOperand());
-  return Phi && pointerAS(Phi) == 1 ? Phi : nullptr;
+  if (!GEP || GEP->getPointerAddressSpace() != 1) return {};
+  if (hasConstantByteOffset(GEP, DL, 0)) {
+    auto *Phi = dyn_cast<PHINode>(GEP->getPointerOperand());
+    if (isSteppedGuestPhi(Phi, L, PointerSteps))
+      return GuestStream{Phi, nullptr, false};
+  }
+  if (isCounterIndexedPixelGEP(GEP, L, Counter))
+    return GuestStream{nullptr, GEP->getPointerOperand(), true};
+  return {};
+}
+
+Value *guestStreamPointerAtState(const NestedPageSliceLoop::GuestStream &Stream,
+                                 DenseMap<PHINode *, PHINode *> &StatePhis,
+                                 PHINode *Counter, IRBuilder<> &B) {
+  if (Stream.Phi) return StatePhis.lookup(Stream.Phi);
+  Value *Index = StatePhis.lookup(Counter);
+  return B.CreateGEP(Type::getInt32Ty(B.getContext()), Stream.Base, Index,
+                     "page.slice.inner.stream.va");
 }
 
 bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
@@ -1046,12 +1137,17 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
       bool HasUpdateCompare = Cmp->getOperand(0) == Update || Cmp->getOperand(1) == Update;
       Value *Bound = HasUpdateCompare
           ? Cmp->getOperand(Cmp->getOperand(0) == Update ? 1 : 0) : nullptr;
+      SmallPtrSet<Instruction *, 8> TripVisited;
+      bool BoundIsHoistable = Bound &&
+          isHoistableTripExpression(Bound, L, TripVisited);
+      bool SignedLess = Cmp->getPredicate() == ICmpInst::ICMP_SLT &&
+          !ExitOnTrue && Cmp->getOperand(0) == Update;
       if (One && One->isOne() && HasUpdateCompare &&
-          L.isLoopInvariant(Bound) && Bound->getType() == Phi->getType() &&
+          BoundIsHoistable && Bound->getType() == Phi->getType() &&
           ((loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ)) ||
            (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE)) ||
            (Cmp->getPredicate() == ICmpInst::ICMP_ULT && !ExitOnTrue &&
-            Cmp->getOperand(0) == Update))) {
+            Cmp->getOperand(0) == Update) || SignedLess)) {
         if (Out.Counter) {
           Reason = "multiple_unit_stride_counters";
           return false;
@@ -1059,6 +1155,7 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
         Out.Counter = Phi;
         Out.Bound = Bound;
         Out.CountsDown = false;
+        Out.SignedBound = SignedLess;
       }
     }
 
@@ -1105,7 +1202,8 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
     if (isa<PHINode>(&I) || &I == Latch || isa<DbgInfoIntrinsic>(&I)) continue;
     if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
       if (GEP->getPointerAddressSpace() == 1 &&
-          !PointerSteps.contains(GEP) && !hasConstantByteOffset(GEP, DL, 0)) {
+          !PointerSteps.contains(GEP) && !hasConstantByteOffset(GEP, DL, 0) &&
+          !isCounterIndexedPixelGEP(GEP, L, Out.Counter)) {
         Reason = "non-unit-or-unrooted-guest-gep_in_inner_loop";
         return false;
       }
@@ -1123,7 +1221,8 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
         }
         Out.Loads.push_back(Load);
       } else if (pointerAS(Load->getPointerOperand()) != 0 ||
-                 Load->getType()->isPointerTy()) {
+                 Load->getType()->isPointerTy() ||
+                 !L.isLoopInvariant(Load->getPointerOperand())) {
         Reason = "unsupported_private_load_in_inner_loop";
         return false;
       }
@@ -1150,28 +1249,30 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
     return false;
   }
 
-  Out.Dst = zeroOffsetGuestPhi(Out.Store->getPointerOperand(), DL);
-  if (!Out.Dst || !PointerSteps.contains(cast<GetElementPtrInst>(
-          Out.Dst->getIncomingValue(Out.Dst->getBasicBlockIndex(Header))))) {
+  Out.Dst = guestStreamForAccess(Out.Store->getPointerOperand(), L, DL,
+                                 Out.Counter, PointerSteps);
+  if (!Out.Dst.valid()) {
     Reason = "destination_not_a_unit_stride_guest_phi";
     return false;
   }
   for (LoadInst *Load : Out.Loads) {
-    PHINode *Stream = zeroOffsetGuestPhi(Load->getPointerOperand(), DL);
-    if (!Stream || !PointerSteps.contains(cast<GetElementPtrInst>(
-            Stream->getIncomingValue(Stream->getBasicBlockIndex(Header))))) {
+    NestedPageSliceLoop::GuestStream Stream = guestStreamForAccess(
+        Load->getPointerOperand(), L, DL, Out.Counter, PointerSteps);
+    if (!Stream.valid()) {
       Reason = "source_not_a_unit_stride_guest_phi";
       return false;
     }
-    if (Stream != Out.Dst) {
-      if (Out.Src && Out.Src != Stream) {
+    if (sameGuestStream(Stream, Out.Dst)) {
+      Out.ReadsDst = true;
+      Out.DstLoads.push_back(Load);
+    } else {
+      if (Out.Src.valid() && !sameGuestStream(Out.Src, Stream)) {
         Reason = "more_than_two_guest_pixel_streams";
         return false;
       }
       Out.Src = Stream;
     }
   }
-  if (!Out.Loads.empty() && !Out.Src) Out.Src = Out.Dst;
 
   for (PHINode *Phi : Out.Phis) {
     for (User *U : Phi->users()) {
@@ -1376,9 +1477,13 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   Type *Void = Type::getVoidTy(C);
   FunctionType *WriteSliceTy = FunctionType::get(I32, {I64, I32, I32}, false);
   FunctionType *RwSliceTy = FunctionType::get(I32, {I64, I64, I32, I32}, false);
+  FunctionCallee ReadSlice = Shape.ReadsDst
+      ? addWasmImport(M, "__kwfex_auto_page_slice_read", "kwfex_guestva_raw",
+                      "page_slice_read", WriteSliceTy)
+      : FunctionCallee();
   FunctionType *LoadTy = FunctionType::get(I32, {I64}, false);
   FunctionType *StoreTy = FunctionType::get(Void, {I64, I32}, false);
-  FunctionCallee Slice = Shape.Loads.empty()
+  FunctionCallee Slice = !Shape.Src.valid()
       ? addWasmImport(M, "__kwfex_auto_page_slice_write", "kwfex_guestva_raw",
                       "page_slice_write", WriteSliceTy)
       : addWasmImport(M, "__kwfex_auto_page_slice_rw", "kwfex_guestva_raw",
@@ -1402,7 +1507,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   BasicBlock *Ready = BasicBlock::Create(C, "page.slice.inner.ready", &F, Header);
 
   IRBuilder<> EntryBuilder(&*F.getEntryBlock().getFirstInsertionPt());
-  ArrayType *OffsetArray = ArrayType::get(I64, 2);
+  ArrayType *OffsetArray = ArrayType::get(I64, 3);
   AllocaInst *Offsets = EntryBuilder.CreateAlloca(OffsetArray, nullptr,
                                                    "page.slice.inner.offsets");
   Value *OutOffsetPtr = EntryBuilder.CreatePtrToInt(
@@ -1418,19 +1523,26 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
                        Preheader);
   }
   PHINode *CounterState = StatePhis.lookup(Shape.Counter);
+  DenseMap<Value *, Value *> TripClones;
+  Value *TripBound = cloneTripExpression(Shape.Bound, *Shape.L, CheckBuilder,
+                                         TripClones);
   Value *Remaining = Shape.CountsDown
       ? static_cast<Value *>(CounterState)
-      : CheckBuilder.CreateSub(Shape.Bound, CounterState,
+      : CheckBuilder.CreateSub(TripBound, CounterState,
                                "page.slice.inner.remaining");
   Value *HasRemaining = Shape.CountsDown
       ? CheckBuilder.CreateICmpNE(CounterState,
                                   ConstantInt::get(CounterState->getType(), 0),
                                   "page.slice.inner.has.remaining")
-      : CheckBuilder.CreateICmpULT(CounterState, Shape.Bound,
+      : CheckBuilder.CreateICmpULT(CounterState, TripBound,
                                    "page.slice.inner.has.remaining");
-  Value *NonzeroTripSeed = CheckBuilder.CreateICmpNE(
-      Shape.Bound, ConstantInt::get(Shape.Bound->getType(), 0),
-      "page.slice.inner.nonzero.trip.seed");
+  Value *NonzeroTripSeed = Shape.SignedBound
+      ? CheckBuilder.CreateICmpSGT(
+            TripBound, ConstantInt::get(TripBound->getType(), 0),
+            "page.slice.inner.positive.trip.bound")
+      : CheckBuilder.CreateICmpNE(
+            TripBound, ConstantInt::get(TripBound->getType(), 0),
+            "page.slice.inner.nonzero.trip.seed");
 
   auto *CounterTy = cast<IntegerType>(CounterState->getType());
   Value *Cap = ConstantInt::get(CounterTy, 1024);
@@ -1443,15 +1555,17 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   Value *MaxBytes = CheckBuilder.CreateShl(CappedI32, ConstantInt::get(I32, 2),
                                             "page.slice.inner.max.bytes");
 
-  auto *DstState = StatePhis.lookup(Shape.Dst);
-  Value *DstVA = CheckBuilder.CreatePtrToInt(DstState, I64,
+  Value *DstPointer = guestStreamPointerAtState(Shape.Dst, StatePhis,
+                                                 Shape.Counter, CheckBuilder);
+  Value *DstVA = CheckBuilder.CreatePtrToInt(DstPointer, I64,
                                               "page.slice.inner.dst.va");
   cast<Instruction>(DstVA)->setMetadata(
       "kwfex.guestva.page_slice", MDNode::get(C, ArrayRef<Metadata *>()));
   Value *SrcVA = nullptr;
-  if (!Shape.Loads.empty()) {
-    auto *SrcState = StatePhis.lookup(Shape.Src);
-    SrcVA = CheckBuilder.CreatePtrToInt(SrcState, I64,
+  if (Shape.Src.valid()) {
+    Value *SrcPointer = guestStreamPointerAtState(Shape.Src, StatePhis,
+                                                   Shape.Counter, CheckBuilder);
+    SrcVA = CheckBuilder.CreatePtrToInt(SrcPointer, I64,
                                         "page.slice.inner.src.va");
     cast<Instruction>(SrcVA)->setMetadata(
         "kwfex.guestva.page_slice", MDNode::get(C, ArrayRef<Metadata *>()));
@@ -1461,14 +1575,60 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   ReadyBuilder.CreateCondBr(HasRemaining, SliceRequest, Exit);
 
   IRBuilder<> SliceBuilder(SliceRequest);
-  Value *SliceBytes = Shape.Loads.empty()
-      ? SliceBuilder.CreateCall(Slice, {DstVA, MaxBytes, OutOffsetPtr},
-                                "page.slice.inner.write.bytes")
-      : SliceBuilder.CreateCall(Slice, {DstVA, SrcVA, MaxBytes, OutOffsetPtr},
-                                "page.slice.inner.rw.bytes");
+  if (Shape.ReadsDst) {
+    Value *DstWriteOut = SliceBuilder.CreateInBoundsGEP(
+        OffsetArray, Offsets,
+        {ConstantInt::get(I32, 0), ConstantInt::get(I32, 0)},
+        "page.slice.inner.dst.write.out.init.ptr");
+    Value *DstReadOut = SliceBuilder.CreateInBoundsGEP(
+        OffsetArray, Offsets,
+        {ConstantInt::get(I32, 0), ConstantInt::get(I32, 2)},
+        "page.slice.inner.dst.read.out.init.ptr");
+    SliceBuilder.CreateStore(ConstantInt::get(I64, 0), DstWriteOut);
+    SliceBuilder.CreateStore(ConstantInt::get(I64, 0), DstReadOut);
+  }
+  Value *SliceBytes = Shape.Src.valid()
+      ? SliceBuilder.CreateCall(Slice, {DstVA, SrcVA, MaxBytes, OutOffsetPtr},
+                                "page.slice.inner.rw.bytes")
+      : SliceBuilder.CreateCall(Slice, {DstVA, MaxBytes, OutOffsetPtr},
+                                "page.slice.inner.write.bytes");
   Value *BoundedBytes = SliceBuilder.CreateSelect(
       SliceBuilder.CreateICmpULE(SliceBytes, MaxBytes), SliceBytes,
       ConstantInt::get(I32, 0), "page.slice.inner.bounded.bytes");
+  if (Shape.ReadsDst) {
+    Value *ReadDstOffsetsPtr = SliceBuilder.CreateInBoundsGEP(
+        OffsetArray, Offsets,
+        {ConstantInt::get(I32, 0), ConstantInt::get(I32, 2)},
+        "page.slice.inner.dst.read.offset.ptr");
+    Value *ReadDstOutPtr = SliceBuilder.CreatePtrToInt(
+        ReadDstOffsetsPtr, I32, "page.slice.inner.dst.read.out.ptr32");
+    Value *ReadDstBytes = SliceBuilder.CreateCall(
+        ReadSlice, {DstVA, MaxBytes, ReadDstOutPtr},
+        "page.slice.inner.dst.read.bytes");
+    Value *ReadDstBounded = SliceBuilder.CreateSelect(
+        SliceBuilder.CreateICmpULE(ReadDstBytes, MaxBytes), ReadDstBytes,
+        ConstantInt::get(I32, 0), "page.slice.inner.dst.read.bounded.bytes");
+    Value *DstWriteOffsetsPtr = SliceBuilder.CreateInBoundsGEP(
+        OffsetArray, Offsets,
+        {ConstantInt::get(I32, 0), ConstantInt::get(I32, 0)},
+        "page.slice.inner.dst.write.offset.ptr");
+    Value *DstWriteBacking = SliceBuilder.CreateLoad(
+        I64, DstWriteOffsetsPtr, "page.slice.inner.dst.write.backing");
+    Value *DstReadBacking = SliceBuilder.CreateLoad(
+        I64, ReadDstOffsetsPtr, "page.slice.inner.dst.read.backing");
+    Value *SameDstBacking = SliceBuilder.CreateICmpEQ(
+        DstWriteBacking, DstReadBacking,
+        "page.slice.inner.dst.read_write_same_backing");
+    Value *BothReadableAndWritable = SliceBuilder.CreateSelect(
+        SameDstBacking,
+        SliceBuilder.CreateSelect(
+            SliceBuilder.CreateICmpULT(ReadDstBounded, BoundedBytes),
+            ReadDstBounded, BoundedBytes,
+            "page.slice.inner.dst.read_write.bytes"),
+        ConstantInt::get(I32, 0),
+        "page.slice.inner.dst.read_write.validated.bytes");
+    BoundedBytes = BothReadableAndWritable;
+  }
   Value *ChunkElems = SliceBuilder.CreateLShr(BoundedBytes,
       ConstantInt::get(I32, 2), "page.slice.inner.chunk.elements");
   SliceBuilder.CreateCondBr(
@@ -1482,7 +1642,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   Value *DstOffset = FastInitBuilder.CreateLoad(I64, DstOffsetsPtr,
                                                  "page.slice.inner.dst.offset");
   Value *SrcOffset = nullptr;
-  if (!Shape.Loads.empty()) {
+  if (Shape.Src.valid()) {
     Value *SrcOffsetsPtr = FastInitBuilder.CreateInBoundsGEP(
         OffsetArray, Offsets,
         {ConstantInt::get(I32, 0), ConstantInt::get(I32, 1)},
@@ -1530,8 +1690,10 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
         ClonedValues[Load] = Clone;
         continue;
       }
-      PHINode *Stream = zeroOffsetGuestPhi(Load->getPointerOperand(), M.getDataLayout());
-      Value *Address = Stream == Shape.Dst ? RawDst : RawSrc;
+      bool IsDstLoad = false;
+      for (LoadInst *DstLoad : Shape.DstLoads)
+        IsDstLoad |= DstLoad == Load;
+      Value *Address = IsDstLoad ? RawDst : RawSrc;
       CallInst *RawValue = FastBodyBuilder.CreateCall(RawLoad, {Address},
                                                        Load->getName() + ".backing");
       ClonedValues[Load] = RawValue;
