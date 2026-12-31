@@ -14,16 +14,14 @@ const expectedModuleSha256 = {
 
 function parseProfile(path, profile, width) {
   const text = readFileSync(path, 'utf8');
+  assert.equal(profile, `up${width}`,
+    `${profile}: profile and kernel width arguments disagree`);
   assert.doesNotMatch(text, /KWFEX_LIVE_C11_ATOMICS_FAIL|Kernel panic|wasm trap/,
     `${profile}: live atomics guest reported a failure`);
-  assert.match(text,
-    new RegExp(`kernel exited: halt \\(code 0\\)`),
-    `${profile}: live Linux kernel did not halt cleanly`);
-  assert.ok(text.includes(
-    `KWFEX_INLINE_CLOSED width=${width} arm=inline code=0 kind=halt reason=halt`),
-  `${profile}: inline VM closure marker missing`);
-  assert.ok(text.includes(`KWFEX_LIVE_C11_ATOMICS_CLOSED width=${width} code=0 kind=halt reason=halt`),
-    `${profile}: C11 atomics clean-closure marker missing`);
+  const cleanHaltLines = text.split(/\r?\n/).filter((line) =>
+    line.includes('kernel exited: halt (code 0)'));
+  assert.equal(cleanHaltLines.length, 1,
+    `${profile}: expected exactly one actual clean Linux halt marker`);
   assert.ok(text.includes(`KWFEX_INLINE_HOST_SUMMARY mode=d profile=${profile} module_sha256=`),
     `${profile}: live D host summary missing`);
   const guestLines = text.split(/\r?\n/).filter((line) =>

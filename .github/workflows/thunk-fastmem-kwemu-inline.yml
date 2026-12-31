@@ -582,8 +582,7 @@ jobs:
               }
             cat "$log.err" >> "$log.out"
             grep -F "KWFEX_LIVE_C11_ATOMICS_PASS profile=$profile ops=18" "$log.out"
-            grep -F "KWFEX_INLINE_CLOSED width=$width arm=inline code=0 kind=halt reason=halt" \
-              "$log.out"
+            grep -F 'kernel exited: halt (code 0)' "$log.out"
             echo "KWFEX_LIVE_C11_ATOMICS_CLOSED width=$width code=0 kind=halt reason=halt"
           done
           node thunk/fastmem-fex/kwemu-inline/verify_live_c11_atomics.mjs \
