@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
 /*
- * V8/Node micro-timing comparison of Arms C, D0 (no MRU), D2 (2-slot MRU),
- * D4 (4-slot MRU), F_SCALAR (pure private memory 0), and F_SIMD (pure private
- * memory 0 -msimd128) on real unmodified Wine 11.0 (db11d0fe) primitives.c:
+ * V8/Node micro-timing comparison of Arms C, D0, D2, D4, E_SCALAR, E_SIMD
+ * (hoisted page-chunked translation outside inner pixel loop!), F_SCALAR,
+ * and F_SIMD (pure private memory 0 ceiling) on real unmodified Wine 11.0
+ * (db11d0fe) primitives.c:
  *   - blend_rects_8888 (128x40 scattered noncontiguous 5-page DIB, 5,120 px)
  *   - solid_rects_32   (128x40 fill and=0, 5,120 px)
  *
  * Strictly labeled `v8_mock_tlb_microbench_only` (`liveLinuxIntegration: false`).
- * Tests empirically whether D0 beats D2/D4 on V8 TurboFan and quantifies the
- * gap between per-pixel GuestVA lowering and the Group F private Wasm ceiling!
+ * Also verifies Group E negative safety invariants: COW_RO stop, code_flag=1<<63
+ * write -> C slow path, unbound tlbValid=0 -> C slow path, warm hit 0 C calls!
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -19,19 +20,20 @@ const [
   cPath,
   d0Up64Path, d2Up64Path, d4Up64Path,
   d0Up32Path, d2Up32Path, d4Up32Path,
+  eScalarPath, eSimdPath,
   fScalarPath, fSimdPath,
   outJson,
 ] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: bench_matrix_v8.mjs <c> <d0_64> <d2_64> <d4_64> <d0_32> <d2_32> <d4_32> <f_scalar> <f_simd> <out.json>");
+  throw new Error("usage: bench_matrix_v8.mjs <c> <d0_64> <d2_64> <d4_64> <d0_32> <d2_32> <d4_32> <e_scalar> <e_simd> <f_scalar> <f_simd> <out.json>");
 }
 
-const W = 128, H = 40, STRIDE = 512, BYTES = STRIDE * H; /* 20,480 B = 5 pages (6 w/ 0x800 off) */
+const W = 128, H = 40, STRIDE = 512, BYTES = STRIDE * H;
 const PIXELS = W * H;
 const MAGIC = 0x44424c4e;
 const PAGE_SIZE = 4096n, PAGE_MASK = 4095n, DTLB_ENTRIES = 16384, DTLB_MASK = 16383n;
-const INVALID_TAG = 0xffffffffffffffffn;
-const WARMUP = 15, ITERS = 40;
+const INVALID_TAG = 0xffffffffffffffffn, CODE_FLAG = 0x8000000000000000n;
+const WARMUP = 50, ITERS = 100;
 const DST_VA = 0x00007ffff0000800n;
 const SRC_VA = 0x0000555501235800n;
 
@@ -54,20 +56,24 @@ class BenchMockHost {
     this.tlbRBase = 64n;
     this.tlbWBase = this.tlbRBase + BigInt(DTLB_ENTRIES * 16);
     this.nextHost = this.tlbWBase + BigInt(DTLB_ENTRIES * 16);
-    this.pages = new Map();
+    this.pages = new Map(); /* base -> { off, cowRo, codeMarked } */
     this.lastStatus = 0;
+    this.tlbValid = 1;
+    this.cCalls = 0;
+    this.writesByPage = new Map();
     const dv = new DataView(this.memory.buffer);
     for (let i = 0; i < DTLB_ENTRIES; i++) {
       dv.setBigUint64(Number(this.tlbRBase) + i * 16, INVALID_TAG, true);
       dv.setBigUint64(Number(this.tlbWBase) + i * 16, INVALID_TAG, true);
     }
   }
-  mapScattered(startVa, len) {
+  mapScattered(startVa, len, overrideFn = null) {
     const first = startVa & ~PAGE_MASK;
     const last = (startVa + BigInt(len) - 1n) & ~PAGE_MASK;
     for (let p = first; p <= last; p += PAGE_SIZE) {
-      this.nextHost += PAGE_SIZE; /* deliberate 1-page gap (noncontiguous!) */
-      this.pages.set(p, this.nextHost);
+      this.nextHost += PAGE_SIZE;
+      const ov = overrideFn ? overrideFn(p) : {};
+      this.pages.set(p, { off: this.nextHost, cowRo: Boolean(ov.cowRo), codeMarked: Boolean(ov.codeMarked) });
       this.nextHost += PAGE_SIZE;
     }
   }
@@ -75,49 +81,64 @@ class BenchMockHost {
     const u8 = new Uint8Array(this.memory.buffer);
     for (let i = 0; i < buf.length; i++) {
       const cur = va + BigInt(i);
-      u8[Number(this.pages.get(cur & ~PAGE_MASK) + (cur & PAGE_MASK))] = buf[i];
+      u8[Number(this.pages.get(cur & ~PAGE_MASK).off + (cur & PAGE_MASK))] = buf[i];
     }
   }
   readBytes(va, len) {
     const u8 = new Uint8Array(this.memory.buffer), out = new Uint8Array(len);
     for (let i = 0; i < len; i++) {
       const cur = va + BigInt(i);
-      out[i] = u8[Number(this.pages.get(cur & ~PAGE_MASK) + (cur & PAGE_MASK))];
+      out[i] = u8[Number(this.pages.get(cur & ~PAGE_MASK).off + (cur & PAGE_MASK))];
     }
     return out;
   }
   fillTlb(base, wr) {
-    const off = this.pages.get(base);
-    if (off === undefined) return;
+    const p = this.pages.get(base);
+    if (!p) return;
+    if (wr && p.cowRo) return;
     const vpn = base >> 12n, slot = Number(vpn & DTLB_MASK);
     const dv = new DataView(this.memory.buffer);
     const tBase = Number(wr ? this.tlbWBase : this.tlbRBase) + slot * 16;
-    dv.setBigUint64(tBase, vpn, true);
-    dv.setBigUint64(tBase + 8, (off - base) & 0xffffffffffffffffn, true);
+    const tag = (wr && p.codeMarked) ? (vpn | CODE_FLAG) : vpn;
+    dv.setBigUint64(tBase, tag, true);
+    dv.setBigUint64(tBase + 8, (p.off - base) & 0xffffffffffffffffn, true);
   }
   _ld(va, n) {
+    this.cCalls++;
     const u8 = new Uint8Array(this.memory.buffer), buf = new Uint8Array(n);
     for (let i = 0; i < n; i++) {
       const cur = BigInt.asUintN(64, BigInt(va)) + BigInt(i);
       const base = cur & ~PAGE_MASK;
-      buf[i] = u8[Number(this.pages.get(base) + (cur & PAGE_MASK))];
+      const p = this.pages.get(base);
+      if (!p) { this.lastStatus = 1; return new Uint8Array(n); }
+      buf[i] = u8[Number(p.off + (cur & PAGE_MASK))];
       this.fillTlb(base, false);
     }
     this.lastStatus = 0;
     return buf;
   }
   _st(va, bytes) {
+    this.cCalls++;
+    const addr = BigInt.asUintN(64, BigInt(va));
+    for (let i = 0; i < bytes.length; i++) {
+      const base = (addr + BigInt(i)) & ~PAGE_MASK;
+      const p = this.pages.get(base);
+      if (!p) { this.lastStatus = 1; return 1; }
+      if (p.cowRo) { this.lastStatus = 4; return 4; }
+    }
     const u8 = new Uint8Array(this.memory.buffer);
     for (let i = 0; i < bytes.length; i++) {
-      const cur = BigInt.asUintN(64, BigInt(va)) + BigInt(i);
+      const cur = addr + BigInt(i);
       const base = cur & ~PAGE_MASK;
-      u8[Number(this.pages.get(base) + (cur & PAGE_MASK))] = bytes[i];
+      const p = this.pages.get(base);
+      u8[Number(p.off + (cur & PAGE_MASK))] = bytes[i];
+      this.writesByPage.set(base, (this.writesByPage.get(base) || 0) + 1);
       this.fillTlb(base, true);
     }
     this.lastStatus = 0;
     return 0;
   }
-  imports(isD) {
+  imports(isD, isE = false) {
     const r = {
       load_u8: (va) => this._ld(va, 1)[0],
       load_u16: (va) => new DataView(this._ld(va, 2).buffer).getUint16(0, true),
@@ -129,10 +150,11 @@ class BenchMockHost {
       store_u64: (va, v) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt.asUintN(64, v), true); return this._st(va, b); },
       last_status: () => this.lastStatus,
     };
-    if (!isD) return { kwfex_guestva: r };
+    if (!isD && !isE) return { kwfex_guestva: r };
     r.tlb_r_base = () => this.tlbRBase;
     r.tlb_w_base = () => this.tlbWBase;
-    r.tlb_valid = () => 1;
+    r.tlb_valid = () => this.tlbValid;
+    if (isE) return { kwfex_guestva: r, env: { memory: this.memory } };
     return { kwfex_guestva: r, kwfex_guestva_backing: { mem: this.memory } };
   }
 }
@@ -174,15 +196,17 @@ const dstInit = new Uint8Array(BYTES), srcInit = new Uint8Array(BYTES);
 fillPattern(dstInit, 0x1010); fillPattern(srcInit, 0x2020);
 
 const ARMS = [
-  { name: "C",             path: cPath,       kind: "gva", isD: false, isMem64: true,  shared: false },
-  { name: "D0_UP64_SH",    path: d0Up64Path,  kind: "gva", isD: true,  isMem64: true,  shared: true  },
-  { name: "D2_UP64_SH",    path: d2Up64Path,  kind: "gva", isD: true,  isMem64: true,  shared: true  },
-  { name: "D4_UP64_SH",    path: d4Up64Path,  kind: "gva", isD: true,  isMem64: true,  shared: true  },
-  { name: "D0_UP32_SH",    path: d0Up32Path,  kind: "gva", isD: true,  isMem64: false, shared: true  },
-  { name: "D2_UP32_SH",    path: d2Up32Path,  kind: "gva", isD: true,  isMem64: false, shared: true  },
-  { name: "D4_UP32_SH",    path: d4Up32Path,  kind: "gva", isD: true,  isMem64: false, shared: true  },
-  { name: "F_SCALAR",      path: fScalarPath, kind: "priv" },
-  { name: "F_SIMD",        path: fSimdPath,   kind: "priv" },
+  { name: "C",          path: cPath,       kind: "gva", isD: false, isMem64: true,  shared: false },
+  { name: "D0_UP64_SH", path: d0Up64Path,  kind: "gva", isD: true,  isMem64: true,  shared: true  },
+  { name: "D2_UP64_SH", path: d2Up64Path,  kind: "gva", isD: true,  isMem64: true,  shared: true  },
+  { name: "D4_UP64_SH", path: d4Up64Path,  kind: "gva", isD: true,  isMem64: true,  shared: true  },
+  { name: "D0_UP32_SH", path: d0Up32Path,  kind: "gva", isD: true,  isMem64: false, shared: true  },
+  { name: "D2_UP32_SH", path: d2Up32Path,  kind: "gva", isD: true,  isMem64: false, shared: true  },
+  { name: "D4_UP32_SH", path: d4Up32Path,  kind: "gva", isD: true,  isMem64: false, shared: true  },
+  { name: "E_SCALAR",   path: eScalarPath, kind: "e" },
+  { name: "E_SIMD",     path: eSimdPath,   kind: "e" },
+  { name: "F_SCALAR",   path: fScalarPath, kind: "priv" },
+  { name: "F_SIMD",     path: fSimdPath,   kind: "priv" },
 ];
 
 const results = { blend_8888: {}, solid_32_fill: {} };
@@ -220,13 +244,47 @@ for (const arm of ARMS) {
       ts.push(Number(process.hrtime.bigint() - t0));
     }
     results.solid_32_fill[arm.name] = summarize(ts);
+  } else if (arm.kind === "e") {
+    const host = new BenchMockHost({ isMemory64: false, shared: true });
+    host.mapScattered(DST_VA, BYTES); host.mapScattered(SRC_VA, BYTES);
+    host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, srcInit);
+    const inst = new WebAssembly.Instance(mod, host.imports(false, true));
+    /* Cold pass fills TLB, then warm pass MUST execute with 0 C calls! */
+    assert.equal(inst.exports.kwfex_e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), 0);
+    const bh = sha256(host.readBytes(DST_VA, BYTES));
+    if (!refBlendHash) refBlendHash = bh;
+    assert.equal(bh, refBlendHash, `${arm.name} blend parity mismatch`);
+    host.cCalls = 0;
+    for (let i = 0; i < WARMUP; i++) inst.exports.kwfex_e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0);
+    assert.equal(host.cCalls, 0, `${arm.name} blend warm MUST make 0 C calls`);
+    const tb = [];
+    for (let i = 0; i < ITERS; i++) {
+      const t0 = process.hrtime.bigint();
+      inst.exports.kwfex_e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0);
+      tb.push(Number(process.hrtime.bigint() - t0));
+    }
+    results.blend_8888[arm.name] = summarize(tb);
+
+    assert.equal(inst.exports.kwfex_e_solid_32(DST_VA, W, H, STRIDE, 0, 0x11223344), 0);
+    const sh = sha256(host.readBytes(DST_VA, BYTES));
+    if (!refSolidHash) refSolidHash = sh;
+    assert.equal(sh, refSolidHash, `${arm.name} solid parity mismatch`);
+    host.cCalls = 0;
+    for (let i = 0; i < WARMUP; i++) inst.exports.kwfex_e_solid_32(DST_VA, W, H, STRIDE, 0, 0x11223344);
+    assert.equal(host.cCalls, 0, `${arm.name} solid warm MUST make 0 C calls`);
+    const ts = [];
+    for (let i = 0; i < ITERS; i++) {
+      const t0 = process.hrtime.bigint();
+      inst.exports.kwfex_e_solid_32(DST_VA, W, H, STRIDE, 0, 0x11223344);
+      ts.push(Number(process.hrtime.bigint() - t0));
+    }
+    results.solid_32_fill[arm.name] = summarize(ts);
   } else {
     const host = new BenchMockHost({ isMemory64: arm.isMem64, shared: arm.shared });
     host.mapScattered(DST_VA, BYTES); host.mapScattered(SRC_VA, BYTES);
     host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, srcInit);
-    const inst = new WebAssembly.Instance(mod, host.imports(arm.isD));
+    const inst = new WebAssembly.Instance(mod, host.imports(arm.isD, false));
     populateReq(inst, 1);
-    /* Single-call parity check before timing loop. */
     inst.exports.kwfex_guestva_reset_fault();
     inst.exports.kwfex_wbi_dispatch_req(DST_VA, SRC_VA);
     const bh = sha256(host.readBytes(DST_VA, BYTES));
@@ -257,15 +315,50 @@ for (const arm of ARMS) {
   }
 }
 
+/* Group E Safety Verification: COW_RO stop, code_flag=1<<63 C fallback, unbound tlbValid=0 fallback! */
+{
+  const eMod = new WebAssembly.Module(readFileSync(eScalarPath));
+  const cowPage = (DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK;
+  const hCow = new BenchMockHost({ isMemory64: false, shared: true });
+  hCow.mapScattered(DST_VA, BYTES, (p) => (p === cowPage ? { cowRo: true } : {}));
+  hCow.mapScattered(SRC_VA, BYTES);
+  hCow.writeBytes(DST_VA, dstInit); hCow.writeBytes(SRC_VA, srcInit);
+  const iCow = new WebAssembly.Instance(eMod, hCow.imports(false, true));
+  const rcCow = iCow.exports.kwfex_e_solid_32(DST_VA, W, H, STRIDE, 0, 0xdeadbeef);
+  assert.equal(rcCow, 4, "Group E COW_RO must return 4");
+  assert.equal(hCow.writesByPage.get(cowPage) || 0, 0, "Group E COW_RO page must have 0 writes");
+
+  const hCode = new BenchMockHost({ isMemory64: false, shared: true });
+  hCode.mapScattered(DST_VA, BYTES, () => ({ codeMarked: true }));
+  hCode.mapScattered(SRC_VA, BYTES);
+  hCode.writeBytes(DST_VA, dstInit);
+  hCode.fillTlb(DST_VA & ~PAGE_MASK, true);
+  const iCode = new WebAssembly.Instance(eMod, hCode.imports(false, true));
+  hCode.cCalls = 0;
+  assert.equal(iCode.exports.kwfex_e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), 0);
+  assert.ok(hCode.cCalls >= 8, `Group E code_flag=1<<63 MUST route all writes through C slow path (got ${hCode.cCalls})`);
+
+  const hUnb = new BenchMockHost({ isMemory64: false, shared: true });
+  hUnb.mapScattered(DST_VA, BYTES);
+  hUnb.writeBytes(DST_VA, dstInit);
+  hUnb.tlbValid = 0;
+  const iUnb = new WebAssembly.Instance(eMod, hUnb.imports(false, true));
+  hUnb.cCalls = 0;
+  assert.equal(iUnb.exports.kwfex_e_solid_32(DST_VA, 8, 1, 32, 0, 0x55667788), 0);
+  assert.ok(hUnb.cCalls >= 8, "Group E unbound tlbValid=0 MUST fall back to C");
+}
+
 const rep = {
-  schema: "kwfex.wine-win32u-matrix-v8.v1",
+  schema: "kwfex.wine-win32u-matrix-v8.v2",
   evidenceLabel: "v8_mock_tlb_microbench_only",
   liveLinuxIntegration: false,
   workload: { width: W, height: H, pixels: PIXELS, bytes: BYTES, scatteredGapPages: 1, warmupIters: WARMUP, timedIters: ITERS },
   parityDigests: { blend_8888: refBlendHash, solid_32_fill: refSolidHash },
+  groupESafetyChecks: ["warm_0_c_calls", "cow_ro_stop_zero_writes", "code_flag_unmasked_slow_path", "unbound_tlb_valid_0_c_fallback"],
   results,
 };
 writeFileSync(outJson, `${JSON.stringify(rep, null, 2)}\n`);
 const fmtRow = (op) => Object.entries(results[op]).map(([k, v]) => `${k}=${v.medianUs}us`).join(" ");
 console.log(`MATRIX_V8_BENCH blend_8888: ${fmtRow("blend_8888")}`);
 console.log(`MATRIX_V8_BENCH solid_32:   ${fmtRow("solid_32_fill")}`);
+console.log("GROUP_E_SAFETY_OK=1");
