@@ -613,6 +613,89 @@ for (const [label, layout, isMem64] of variants) {
   const mipV128 = measure(() => ex.portable_box_downsample_2x2_rgba(vaMipDst, vaPngImg, 256, 256), 15, 60);
   ex.kwfex_inline_unbind_tlb();
 
+  /* 10. Out-of-place PNG Sub/Average/Paeth + same-physical-alias reject + SIMD128 Adler-32. */
+  const vaPngOut = 0x80_0150_0000n, vaPngIn = 0x80_0160_0000n;
+  const pngOutBase = h.allocContig(16), pngInBase = h.allocContig(16);
+  for (let p = 0; p < 16; p++) {
+    h.mapPage(vaPngOut + BigInt(p) * PAGE_SIZE, pngOutBase + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaPngIn + BigInt(p) * PAGE_SIZE, pngInBase + BigInt(p) * PAGE_SIZE, { write: true });
+  }
+  for (const w of [1, 3, 5, 15, 64, 256]) {
+    const rb = w * 4;
+    const rowCur = new Uint8Array(rb), rowPrev = new Uint8Array(rb);
+    for (let i = 0; i < rb; i++) { rowCur[i] = (i * 37 + 19) & 0xff; rowPrev[i] = (i * 71 + 5) & 0xff; }
+    h.writeBytes(vaPngIn, rowCur);
+    h.writeBytes(vaPngFilt, rowPrev);
+    const subExp = pngUnfilterImageRef(rowCur, Uint8Array.from([1]), rb, 1);
+    const avgExp = pngUnfilterImageRef(new Uint8Array([...rowPrev, ...rowCur]), Uint8Array.from([0, 3]), rb, 2).subarray(rb);
+    const paethExp = pngUnfilterImageRef(new Uint8Array([...rowPrev, ...rowCur]), Uint8Array.from([0, 4]), rb, 2).subarray(rb);
+    ok(ex.portable_png_sub_rgba_guestva(vaPngOut, vaPngIn, rb) === 0 &&
+       Buffer.compare(h.readBytes(vaPngOut, rb), subExp) === 0,
+      `${label}: PNG out-of-place Sub w=${w} bit-exact`);
+    ok(ex.portable_png_avg_rgba_guestva(vaPngOut, vaPngIn, vaPngFilt, rb) === 0 &&
+       Buffer.compare(h.readBytes(vaPngOut, rb), avgExp) === 0,
+      `${label}: PNG out-of-place Average w=${w} bit-exact`);
+    ok(ex.portable_png_paeth_rgba_guestva(vaPngOut, vaPngIn, vaPngFilt, rb) === 0 &&
+       Buffer.compare(h.readBytes(vaPngOut, rb), paethExp) === 0,
+      `${label}: PNG out-of-place Paeth w=${w} bit-exact`);
+    /* Read-read alias (src == prev) allowed on Average & Paeth! */
+    const avgAliasExp = pngUnfilterImageRef(new Uint8Array([...rowCur, ...rowCur]), Uint8Array.from([0, 3]), rb, 2).subarray(rb);
+    ok(ex.portable_png_avg_rgba_guestva(vaPngOut, vaPngIn, vaPngIn, rb) === 0 &&
+       Buffer.compare(h.readBytes(vaPngOut, rb), avgAliasExp) === 0,
+      `${label}: PNG Average src==prev alias allowed w=${w}`);
+  }
+  /* Same-physical-alias rejection (hits=0, misses>0, 0 bytes mutated!) */
+  const aliasSeed = new Uint8Array(256).fill(0x55);
+  h.writeBytes(vaPngOut, aliasSeed);
+  for (const [nm, fn] of [
+    ["Sub", () => ex.portable_png_sub_rgba_guestva(vaPngOut + 4n, vaPngOut, 64)],
+    ["Avg", () => ex.portable_png_avg_rgba_guestva(vaPngOut + 4n, vaPngOut, vaPngIn, 64)],
+    ["Paeth", () => ex.portable_png_paeth_rgba_guestva(vaPngOut + 4n, vaPngOut, vaPngIn, 64)],
+  ]) {
+    ex.kwfex_inline_reset_stats();
+    ok(fn() === -3 &&
+       Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+       Number(ex.kwfex_inline_stats(PS_M)) > 0 &&
+       h.readBytes(vaPngOut, 256).every((b) => b === 0x55),
+      `${label}: PNG ${nm} same-physical-alias rejected (hits=0, misses>0, 0 mutated)`);
+  }
+  ok(ex.portable_png_sub_rgba_guestva(vaSetCow, vaPngIn, 4 * 4096) === -5 &&
+     ex.portable_png_avg_rgba_guestva(vaSetCode, vaPngIn, vaPngFilt, 3 * 4096) === -6 &&
+     ex.portable_png_paeth_rgba_guestva(vaSetCow, vaPngIn, vaPngFilt, 4 * 4096) === -5 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: PNG Sub/Avg/Paeth COW_RO/code_flag fail-closed (0 bytes mutated)`);
+
+  /* 10b. SIMD128 Adler-32: empty, Wikipedia, lengths 1..65, 24K & 40K all-0xff overflow stress, 32K timing */
+  ok(ex.portable_adler32_v128_guestva(vaPngIn, 0, outPtr) === 0 && pDv.getUint32(outPtr, true) === 1,
+    `${label}: adler32_v128 empty == 1`);
+  h.writeBytes(vaPngIn, wiki);
+  ok(ex.portable_adler32_v128_guestva(vaPngIn, wiki.length, outPtr) === 0 && pDv.getUint32(outPtr, true) === 0x11e60398,
+    `${label}: adler32_v128("Wikipedia") == 0x11e60398`);
+  const adlBytes = new Uint8Array(65);
+  for (let i = 0; i < adlBytes.length; i++) adlBytes[i] = (i * 43 + 9) & 0xff;
+  h.writeBytes(vaPngIn, adlBytes);
+  for (let l = 1; l <= 65; l++) {
+    ok(ex.portable_adler32_v128_guestva(vaPngIn, l, outPtr) === 0 &&
+       pDv.getUint32(outPtr, true) === adler32Ref(adlBytes.subarray(0, l)),
+      `${label}: adler32_v128 len=${l} exact`);
+  }
+  const adlMaxStress = new Uint8Array(10 * 4096).fill(0xff);
+  h.writeBytes(vaPngIn, adlMaxStress);
+  ok(ex.portable_adler32_v128_guestva(vaPngIn, adlMaxStress.length, outPtr) === 0 &&
+     pDv.getUint32(outPtr, true) === adler32Ref(adlMaxStress),
+    `${label}: adler32_v128 40 KiB all-0xff overflow stress exact`);
+  ok(ex.portable_adler32_v128_guestva(vaAd2, randBuf.length, outPtr) === 0 &&
+     pDv.getUint32(outPtr, true) === adler32Ref(randBuf),
+    `${label}: adler32_v128 40 KiB pseudo-random exact`);
+  ok(ex.portable_adler32_v128_guestva(0x80_0900_0000n, 64, outPtr) === -1,
+    `${label}: adler32_v128 unmapped returns -1`);
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const adlScalar = measure(() => ex.portable_adler32(vaAd2, 32768, outPtr), 15, 60);
+  const adlV128 = measure(() => ex.portable_adler32_v128_guestva(vaAd2, 32768, outPtr), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -622,6 +705,7 @@ for (const [label, layout, isMem64] of variants) {
     memcmp32kScalarVsV128: { scalar: cmpScalar, v128: cmpV128, speedup: Number((cmpScalar.medianUs / cmpV128.medianUs).toFixed(2)) },
     memchr32kScalarVsV128: { scalar: chrScalar, v128: chrV128, speedup: Number((chrScalar.medianUs / chrV128.medianUs).toFixed(2)) },
     crc32_32k: crc32k,
+    adler32_32k: { scalar: adlScalar, v128: adlV128, speedup: Number((adlScalar.medianUs / adlV128.medianUs).toFixed(2)) },
     pngUp256x256: { scalar: pngUpScalar, v128: pngUpSimd, speedup: Number((pngUpScalar.medianUs / pngUpSimd.medianUs).toFixed(2)) },
     ycbcr256x256: { scalar: yuvScalar, v128: yuvV128, speedup: Number((yuvScalar.medianUs / yuvV128.medianUs).toFixed(2)) },
     mip2x2_256x256: { scalar: mipScalar, v128: mipV128, speedup: Number((mipScalar.medianUs / mipV128.medianUs).toFixed(2)) },
@@ -636,4 +720,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x crc32_32k=${summary.up64.crc32_32k.medianUs}us/${summary.up32.crc32_32k.medianUs}us png_up256=${summary.up64.pngUp256x256.speedup}x/${summary.up32.pngUp256x256.speedup}x ycbcr256=${summary.up64.ycbcr256x256.speedup}x/${summary.up32.ycbcr256x256.speedup}x mip256=${summary.up64.mip2x2_256x256.speedup}x/${summary.up32.mip2x2_256x256.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x crc32_32k=${summary.up64.crc32_32k.medianUs}us/${summary.up32.crc32_32k.medianUs}us adler_v128=${summary.up64.adler32_32k.speedup}x/${summary.up32.adler32_32k.speedup}x png_up256=${summary.up64.pngUp256x256.speedup}x/${summary.up32.pngUp256x256.speedup}x ycbcr256=${summary.up64.ycbcr256x256.speedup}x/${summary.up32.ycbcr256x256.speedup}x mip256=${summary.up64.mip2x2_256x256.speedup}x/${summary.up32.mip2x2_256x256.speedup}x imports=12 fail_closed=true`);
