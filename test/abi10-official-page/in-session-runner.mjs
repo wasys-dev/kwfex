@@ -119,9 +119,12 @@ async function emergencyShutdownPage(page, timeoutMs = 120_000) {
 	};
 }
 
-async function prepareOfficialWineApp(page, relay, outFile) {
+async function prepareOfficialWineApp(page, relay, outFile, flavour) {
 	const started = Date.now();
-	const evidence = { entry: "official-page-windows-folder-wine-tile", clicked: false, polls: [], ready: false };
+	const wineLib = flavour.startsWith("proton-")
+		? "/opt/wine/" + flavour + "/files/lib/wine"
+		: "/opt/wine/" + flavour + "/lib/wine";
+	const evidence = { entry: "official-page-windows-folder-wine-tile", flavour, wineLib, clicked: false, polls: [], ready: false };
 	await page.waitForSelector("#dock-launcher", { timeout: 60_000 });
 	await page.evaluate(() => {
 		if (!document.querySelector("#launcher")) document.querySelector("#dock-launcher")?.click();
@@ -141,11 +144,16 @@ async function prepareOfficialWineApp(page, relay, outFile) {
 	const deadline = Date.now() + 420_000;
 	while (Date.now() < deadline) {
 		const probe = await relay.exec(
-			"if test -x /opt/wine/bin/kw-wine-env; then echo C3_OFFICIAL_WINE_ENV_READY; else echo C3_OFFICIAL_WINE_ENV_WAIT; fi",
+			"if test -x /opt/wine/bin/kw-wine-env; then echo C3_OFFICIAL_WINE_ENV_READY; else echo C3_OFFICIAL_WINE_ENV_WAIT; fi; " +
+			"if test -d " + shellQuote(wineLib) + "; then echo C3_OFFICIAL_WINE_LIB_READY; else echo C3_OFFICIAL_WINE_LIB_WAIT; fi",
 			{ timeoutMs: 15_000 },
 		);
-		const marker = probe.exitCode === 0 && probe.stdout.includes("C3_OFFICIAL_WINE_ENV_READY");
-		evidence.polls.push({ elapsedMs: Date.now() - started, exitCode: probe.exitCode, stdout: probe.stdout, stderr: probe.stderr, ready: marker });
+		const wineWindows = await page.evaluate(() => (window.KW?.wayland?.windows?.() ?? []).map((item) => String(item.appId ?? "")));
+		const helperReady = probe.exitCode === 0 && probe.stdout.includes("C3_OFFICIAL_WINE_ENV_READY");
+		const wineLibReady = probe.exitCode === 0 && probe.stdout.includes("C3_OFFICIAL_WINE_LIB_READY");
+		const wineWindowReady = wineWindows.some((appId) => appId.toLowerCase() === "notepad.exe");
+		const marker = helperReady && wineLibReady && wineWindowReady;
+		evidence.polls.push({ elapsedMs: Date.now() - started, exitCode: probe.exitCode, stdout: probe.stdout, stderr: probe.stderr, helperReady, wineLibReady, wineWindowReady, wineWindows, ready: marker });
 		if (evidence.polls.length > 90) evidence.polls.shift();
 		writeFileSync(outFile, JSON.stringify(evidence, null, 2) + "\n");
 		if (marker) {
@@ -157,7 +165,7 @@ async function prepareOfficialWineApp(page, relay, outFile) {
 		await sleep(1_000);
 	}
 	evidence.elapsedMs = Date.now() - started;
-	evidence.error = "official Wine app did not expose kw-wine-env within 420 seconds";
+	evidence.error = "official Wine app readiness timed out: selected flavour library or Notepad window did not become ready within 420 seconds";
 	writeFileSync(outFile, JSON.stringify(evidence, null, 2) + "\n");
 	throw new Error(evidence.error);
 }
@@ -270,7 +278,7 @@ async function runOne(runIndex) {
 	};
 	activeShutdown = shutdownSamePageVm;
 
-	const wineSetup = await prepareOfficialWineApp(page, relay, resolve(runDir, "official-wine-app-setup.json"));
+	const wineSetup = await prepareOfficialWineApp(page, relay, resolve(runDir, "official-wine-app-setup.json"), flavour);
 	console.log("C3_OFFICIAL_WINE_APP_READY run=" + runIndex + " elapsed_ms=" + wineSetup.elapsedMs);
 
 	if (kind === "z3") {
@@ -317,6 +325,8 @@ async function runOne(runIndex) {
 		"printf 'WINE=%s\\nWINE_LIB=%s\\nICD=%s\\nDISPLAY=%s\\n' \"${KW_WINE-}\" \"${KW_WINE_LIB-}\" \"${VK_DRIVER_FILES-}\" \"${DISPLAY-}\"",
 		"test \"${KW_WINE-}\" = " + shellQuote(flavour) + "; wine_status=$?; printf 'WINE_IDENTITY_STATUS=%s\\n' \"$wine_status\"",
 		"test -d \"${KW_WINE_LIB-}\"; lib_status=$?; printf 'WINE_LIB_DIRECTORY_STATUS=%s\\n' \"$lib_status\"",
+		"for wine_dir in /opt/wine/wow64/lib/wine /opt/wine/proton-arm64/files/lib/wine /opt/wine/proton-x86_64/files/lib/wine; do if test -d \"$wine_dir\"; then printf 'WINE_DIR_PRESENT=%s\\n' \"$wine_dir\"; else printf 'WINE_DIR_MISSING=%s\\n' \"$wine_dir\"; fi; done",
+		"if mountpoint -q /opt/wine; then echo WINE_OPT_MOUNT=present; else echo WINE_OPT_MOUNT=absent; fi",
 		"test -n \"${DISPLAY-}\"; display_status=$?; printf 'DISPLAY_STATUS=%s\\n' \"$display_status\"",
 		"if test -e /dev/snd/pcmC0D0p; then echo AUDIO_DEVICE=present; if test -n \"${ALSA_CONFIG_PATH-}\" && grep -q 'type dmix' \"$ALSA_CONFIG_PATH\"; then echo AUDIO_ROUTE=alsa-dmix; else echo AUDIO_ROUTE=alsa-device-default; fi; else echo AUDIO_DEVICE=absent; echo AUDIO_ROUTE=alsa-no-device; fi",
 	].join("; "), { timeoutMs: 120_000 });
