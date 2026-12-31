@@ -313,11 +313,15 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     ok(sDv.getUint32(0, true) === pDv.getUint32(0, true) && sDv.getUint32(4, true) === 0 && sDv.getBigUint64(8, true) === 0n,
       `${label} v128.load32_zero off=${off} exact`);
     sex.sw_ld16x4_u(va);
-    ok([0, 1, 2, 3].every((k) => sDv.getUint32(k * 4, true) === pDv.getUint16(k * 2, true)),
-      `${label} v128.load16x4_u off=${off} exact`);
+    const got16 = [0, 1, 2, 3].map((k) => sDv.getUint32(k * 4, true));
+    const exp16 = [0, 1, 2, 3].map((k) => pDv.getUint16(k * 2, true));
+    ok(got16.every((v, k) => v === exp16[k]),
+      `${label} v128.load16x4_u off=${off} got=${JSON.stringify(got16)} exp=${JSON.stringify(exp16)}`);
     sex.sw_ld8x8_u(va);
-    ok([0, 1, 2, 3, 4, 5, 6, 7].every((k) => sDv.getUint16(k * 2, true) === pat8[k]),
-      `${label} v128.load8x8_u off=${off} exact`);
+    const got8 = [0, 1, 2, 3, 4, 5, 6, 7].map((k) => sDv.getUint16(k * 2, true));
+    const exp8 = Array.from(pat8);
+    ok(got8.every((v, k) => v === exp8[k]),
+      `${label} v128.load8x8_u off=${off} got=${JSON.stringify(got8)} exp=${JSON.stringify(exp8)}`);
   }
   sex.sw_st64_lane(VA_SW_DATA + 64n, 0x1111222233334444n, 0xdeadbeefcafebaben);
   ok(new DataView(sh.readBytes(VA_SW_DATA + 64n, 8).buffer).getBigUint64(0, true) === 0xdeadbeefcafebaben,

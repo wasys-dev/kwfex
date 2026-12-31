@@ -156,11 +156,11 @@ const SIMD_MEMARG_OPS = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 92, 93]);
 const SIMD_MEMARG_LANE_OPS = new Set([84, 85, 86, 87, 88, 89, 90, 91]);
 const SIMD_SUB_LOAD_OPS = new Map([
   [1,  { name: "v128.load8x8_s",   kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0x87)] }],
-  [2,  { name: "v128.load8x8_u",   kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0x88)] }],
+  [2,  { name: "v128.load8x8_u",   kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0x89)] }],
   [3,  { name: "v128.load16x4_s",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xa7)] }],
-  [4,  { name: "v128.load16x4_u",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xa8)] }],
+  [4,  { name: "v128.load16x4_u",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xa9)] }],
   [5,  { name: "v128.load32x2_s",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xc7)] }],
-  [6,  { name: "v128.load32x2_u",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xc8)] }],
+  [6,  { name: "v128.load32x2_u",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xc9)] }],
   [7,  { name: "v128.load8_splat",  kind: "u8",  post: [0xfd, ...encU32(0x0f)] }],
   [8,  { name: "v128.load16_splat", kind: "u16", post: [0xfd, ...encU32(0x10)] }],
   [9,  { name: "v128.load32_splat", kind: "u32", post: [0xfd, ...encU32(0x11)] }],
