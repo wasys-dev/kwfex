@@ -566,10 +566,10 @@ for (const [label, layout, isMem64] of variants) {
   ok(ex.portable_ycbcr_to_rgba(vaRgba + 4094n, vaY + 4095n, vaCb + 4095n, vaCr + 4095n, strCnt) === 0 &&
      Buffer.compare(h.readBytes(vaRgba + 4094n, strCnt * 4), expYStr) === 0,
     `${label}: YCbCr->RGBA page-straddle +4094/+4095 bit-exact`);
-  ok(ex.portable_ycbcr_to_rgba(vaSetCow, vaY, vaCb, vaCr, 1024) === -5 &&
+  ok(ex.portable_ycbcr_to_rgba(vaSetCow, vaY, vaCb, vaCr, 4 * 1024) === -5 &&
      h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33),
     `${label}: YCbCr->RGBA COW_RO returns -5 with 0 bytes mutated`);
-  ok(ex.portable_ycbcr_to_rgba(vaSetCode, vaY, vaCb, vaCr, 1024) === -6 &&
+  ok(ex.portable_ycbcr_to_rgba(vaSetCode, vaY, vaCb, vaCr, 3 * 1024) === -6 &&
      h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
     `${label}: YCbCr->RGBA code_flag returns -6 with 0 bytes mutated`);
   ok(ex.portable_ycbcr_to_rgba(vaRgba, 0x80_0900_0000n, vaCb, vaCr, 16) === -1,
