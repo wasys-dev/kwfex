@@ -131,7 +131,7 @@ uint32_t kwfex_f_rop_copy_32(int32_t w, int32_t h, int32_t stride, int32_t rop2)
   const DWORD *sp = (const DWORD *)g_f_src;
   const int ds = stride / 4;
   switch (rop2) {
-#define LOOP(op) for (int32_t y = 0; y < h; ++y) { for (int32_t x = 0; x < w; ++x) { DWORD *d = dp + y * ds + x; const DWORD *s = sp + y * ds + x; op; } }
+#define LOOP(op) for (int32_t y = 0; y < h; ++y) { for (int32_t x = 0; x < w; ++x) { DWORD *d = dp + y * ds + x; const DWORD *s = sp + y * ds + x; (void)d; (void)s; op; } }
     ROPS_WITHOUT_COPY(d[0], s[0])
 #undef LOOP
     default: return 1u;

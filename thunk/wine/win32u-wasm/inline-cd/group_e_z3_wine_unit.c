@@ -44,6 +44,9 @@ extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
 __attribute__((import_module("kwfex_backing_raw"), import_name("fill_b")))
 extern void back_fill_b(uint64_t dst_off, int32_t byte_val, int32_t len);
 
+__attribute__((import_module("kwfex_backing_raw"), import_name("fill_u32")))
+extern void back_fill_u32(uint64_t dst_off, int32_t val, int32_t count_u32);
+
 typedef uint8_t  BYTE;
 typedef uint16_t WORD;
 typedef uint32_t DWORD;
@@ -170,19 +173,8 @@ int32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t s
       if (uniform_byte) {
         back_fill_b(d, (int32_t)b0, chunk);
       } else if (rop_and == 0u) {
-        /* 64-bit 2x-unrolled store_u64 (16 B/iter) cuts 256x256 fill stores 4x vs u32! */
-        const uint64_t v64 = (uint64_t)rop_xor | ((uint64_t)rop_xor << 32);
-        int32_t i = 0;
-        for (; i + 16 <= chunk; i += 16) {
-          back_store_u64(d + (uint64_t)i, v64);
-          back_store_u64(d + (uint64_t)(i + 8), v64);
-        }
-        for (; i + 8 <= chunk; i += 8) {
-          back_store_u64(d + (uint64_t)i, v64);
-        }
-        for (; i < chunk; i += 4) {
-          back_store_u32(d + (uint64_t)i, rop_xor);
-        }
+        /* Z3 #115 @ d293b2c5 (18321852957) 4x-unrolled v128.store (64 B/iter) directly on backing! */
+        back_fill_u32(d, (int32_t)rop_xor, chunk >> 2);
       } else {
         for (int32_t i = 0; i < chunk; i += 4) {
           const uint64_t addr = d + (uint64_t)i;
@@ -278,6 +270,7 @@ int32_t kwfex_z3e_copy_rect_32(uint64_t dst_va_row0, uint64_t src_va_row0, int32
 /* Additive verbatim Wine 11.0 primitives.c ROPS_WITHOUT_COPY (copy_rect_bits_32)
  * with Phase-1 exact <0 preflight + page_slice_rw! */
 static inline DWORD z3e_apply_rop2(int32_t rop2, DWORD d, DWORD s) {
+  (void)s;
   switch (rop2) {
 #define LOOP(expr) { expr; }
     ROPS_WITHOUT_COPY(d, s)
