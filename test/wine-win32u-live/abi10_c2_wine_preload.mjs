@@ -18,12 +18,14 @@
  * Strictly separates pure 5-call PE smoke, N=64 repeated A/B, and fork-COW probe!
  */
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
+  DTLB_ENTRIES,
   KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
   KWFEX_WINE_BLEND_ERR_INVALID_ARG,
   KWFEX_WINE_BLEND_OK,
+  attestC2V11Module,
   createWineInlineDDispatcher,
   toIndex,
   u64,
@@ -85,6 +87,135 @@ const fallbackModeC = isEAuto
     })
   : null;
 
+// Resident H3 #111 multi-op Wasm preflight helper for d0 / e_auto / e_auto_simd:
+// calls Wasm-internal `kwfex_z3e_preflight_rect_rw` (dummy_writes=0, exact kwemu
+// TLB prebind, -1/-5/-6 fail-closed) to eliminate the ~14.75ms JS BigInt loop
+// in `hostPreflightRects()`. Falls back to `hostPreflightRects()` ONLY on
+// `-5`/`-6`/`-1` (or disallowed binding / absent helper) to latch C2 PageFault.
+// Kept strictly separate from `primaryModule` and `checkedModeCFallback`.
+const needWasmPreflight = arm === "d0" || isEAuto;
+const preflightWasmPath = needWasmPreflight
+  ? resolve(h3Dir, `kwfex_wine_dib_multi_z3e_v128_${profile}_c2.wasm`)
+  : null;
+const preflightHelper = (() => {
+  if (!preflightWasmPath || !existsSync(preflightWasmPath)) return null;
+  const pfBytes = readFileSync(preflightWasmPath);
+  const pfAtt = attestC2V11Module(pfBytes, { profile, requireModeD: true });
+  const pfMod = new WebAssembly.Module(pfBytes);
+  let cachedInst = null;
+  let cachedMem = null;
+  let active = null;
+  const pfStats = { creates: 0, reuses: 0, calls: 0, faults: 0, fallbacks: 0, ms: 0 };
+
+  function bindingBases(kernel, memory, cpu) {
+    if (
+      typeof kernel.kwfex_inline_binding_allowed_v1 !== "function" ||
+      (kernel.kwfex_inline_binding_allowed_v1(cpu) >>> 0) !== 1
+    ) {
+      return null;
+    }
+    const rBase = u64(kernel.kwfex_inline_tlb_read_base_v1(cpu));
+    const wBase = u64(kernel.kwfex_inline_tlb_write_base_v1(cpu));
+    const byteLen = BigInt(memory.buffer.byteLength);
+    const tlbBytes = DTLB_ENTRIES * 16n;
+    if (
+      rBase === 0n || wBase === 0n || rBase === wBase ||
+      (rBase & 7n) !== 0n || (wBase & 7n) !== 0n ||
+      rBase + tlbBytes > byteLen || wBase + tlbBytes > byteLen ||
+      rBase + tlbBytes < rBase || wBase + tlbBytes < wBase
+    ) {
+      return null;
+    }
+    const isShared = typeof SharedArrayBuffer !== "undefined" && memory.buffer instanceof SharedArrayBuffer;
+    if (isShared !== pfAtt.backingShared) return null;
+    return { rBase, wBase };
+  }
+
+  function getInst(memory) {
+    if (useResident && cachedInst && cachedMem === memory) {
+      pfStats.reuses++;
+      return cachedInst;
+    }
+    pfStats.creates++;
+    const guestva = {
+      load_u8: (va) => active.kernel.kwfex_gva_load_u8_v1(active.cpu, u64(va)),
+      load_u16: (va) => active.kernel.kwfex_gva_load_u16_v1(active.cpu, u64(va)),
+      load_u32: (va) => active.kernel.kwfex_gva_load_u32_v1(active.cpu, u64(va)),
+      load_u64: (va) => u64(active.kernel.kwfex_gva_load_u64_v1(active.cpu, u64(va))),
+      store_u8: (va, v) => active.kernel.kwfex_gva_store_u8_v1(active.cpu, u64(va), v >>> 0),
+      store_u16: (va, v) => active.kernel.kwfex_gva_store_u16_v1(active.cpu, u64(va), v >>> 0),
+      store_u32: (va, v) => active.kernel.kwfex_gva_store_u32_v1(active.cpu, u64(va), v >>> 0),
+      store_u64: (va, v) => active.kernel.kwfex_gva_store_u64_v1(active.cpu, u64(va), u64(v)),
+      last_status: () => active.kernel.kwfex_gva_last_status_v1(),
+      tlb_r_base: () => u64(active.kernel.kwfex_inline_tlb_read_base_v1(active.cpu)),
+      tlb_w_base: () => u64(active.kernel.kwfex_inline_tlb_write_base_v1(active.cpu)),
+      tlb_valid: () => (bindingBases(active.kernel, active.memory, active.cpu) ? 1 : 0),
+    };
+    if (pfAtt.hasCheckWriteImport) {
+      guestva.check_write = (va) => active.kernel.kwfex_gva_check_write_v1(active.cpu, u64(va), 1);
+    }
+    const inst = new WebAssembly.Instance(pfMod, {
+      kwfex_guestva: guestva,
+      kwfex_guestva_backing: { mem: memory },
+    });
+    if (useResident) {
+      cachedInst = inst;
+      cachedMem = memory;
+    }
+    return inst;
+  }
+
+  function preflightRects(kernel, memory, cpu, req, rects) {
+    const bases = bindingBases(kernel, memory, cpu);
+    if (!bases) {
+      pfStats.fallbacks++;
+      return { usedWasm: false, ok: false, rc: 0 };
+    }
+    active = { kernel, memory, cpu };
+    const tPf = performance.now();
+    try {
+      kernel.kwfex_gva_reset_v1(cpu);
+      const inst = getInst(memory);
+      const ex = inst.exports;
+      if (
+        typeof ex.kwfex_z3e_preflight_rect_rw !== "function" ||
+        typeof ex.kwfex_inline_bind_tlb !== "function" ||
+        typeof ex.kwfex_inline_unbind_tlb !== "function"
+      ) {
+        pfStats.fallbacks++;
+        return { usedWasm: false, ok: false, rc: 0 };
+      }
+      if (typeof ex.kwfex_guestva_reset_fault === "function") ex.kwfex_guestva_reset_fault();
+      if (typeof ex.kwfex_inline_reset_stats === "function") ex.kwfex_inline_reset_stats();
+      pfStats.calls++;
+      const dstStride = BigInt.asIntN(64, BigInt(req.dst.stride));
+      const srcStride = BigInt.asIntN(64, BigInt(req.src.stride));
+      ex.kwfex_inline_bind_tlb(bases.rBase, bases.wBase, 1);
+      try {
+        for (const r of rects) {
+          const c = clipRect(req, r);
+          if (!c) continue;
+          const dstVa = rowStartVa(req.dst, c.l, c.t);
+          const srcVa = rowStartVa(req.src, c.l + req.offsetX, c.t + req.offsetY);
+          const rc = ex.kwfex_z3e_preflight_rect_rw(dstVa, dstStride, srcVa, srcStride, (c.w * 4) | 0, c.h | 0) | 0;
+          if (rc !== 0) {
+            pfStats.faults++;
+            return { usedWasm: true, ok: false, rc };
+          }
+        }
+      } finally {
+        ex.kwfex_inline_unbind_tlb();
+      }
+      return { usedWasm: true, ok: true, rc: 0 };
+    } finally {
+      pfStats.ms += performance.now() - tPf;
+      active = null;
+    }
+  }
+
+  return { preflightRects, getStats: () => ({ ...pfStats }) };
+})();
+
 function freshTrace() {
   return {
     arm,
@@ -107,6 +238,7 @@ function freshTrace() {
 let trace = freshTrace();
 let statsBaseline = disp.getStats();
 let fbBaseline = fallbackModeC ? fallbackModeC.getStats() : null;
+let pfBaseline = preflightHelper ? preflightHelper.getStats() : null;
 
 function diffNum(cur, base) {
   return Number(cur) - Number(base);
@@ -120,6 +252,8 @@ function buildReport(label) {
   const b = statsBaseline;
   const f = fallbackModeC ? fallbackModeC.getStats() : null;
   const fb = fbBaseline;
+  const pfCur = preflightHelper ? preflightHelper.getStats() : null;
+  const pfBase = pfBaseline;
   const primaryInlineReadHits = BigInt(s.inlineReadHits) - BigInt(b.inlineReadHits);
   const primaryInlineWriteHits = BigInt(s.inlineWriteHits) - BigInt(b.inlineWriteHits);
   const primaryPageSliceHits = s.pageSliceHitsSupported ? (BigInt(s.pageSliceHits) - BigInt(b.pageSliceHits)).toString() : null;
@@ -138,7 +272,7 @@ function buildReport(label) {
     policy: "WINE-METRICS-1231-1918",
     runtimeScope: "unkernel_abi10_up64_linux_live",
     c2KernelRef: "89c82ff2 (18316168022)",
-    h3ArtifactRef: "2df35ac3 (18338701620)",
+    h3ArtifactRef: "f874b30a (18339711677)",
     z3ArtifactRef: "607de7a4 (18338241790)",
     c1ArtifactRef: isEAuto ? "abacba70 (18339002231)" : null,
     arm,
@@ -207,6 +341,12 @@ function buildReport(label) {
     totalDispatchMs: Number(trace.totalDispatchMs.toFixed(4)),
     preflightFastTlbHits: trace.preflightFastTlbHits,
     preflightSlowGvaChecks: trace.preflightSlowGvaChecks,
+    wasmPreflightCalls: pfCur ? diffNum(pfCur.calls, pfBase.calls) : 0,
+    wasmPreflightFaults: pfCur ? diffNum(pfCur.faults, pfBase.faults) : 0,
+    wasmPreflightFallbacks: pfCur ? diffNum(pfCur.fallbacks, pfBase.fallbacks) : 0,
+    wasmPreflightCreates: pfCur ? diffNum(pfCur.creates, pfBase.creates) : 0,
+    wasmPreflightReuses: pfCur ? diffNum(pfCur.reuses, pfBase.reuses) : 0,
+    wasmPreflightMs: pfCur ? Number((pfCur.ms - pfBase.ms).toFixed(4)) : 0,
     pixelStagingBytes: trace.pixelStagingBytes,
     metadataCopyBytes: trace.metadataCopyBytes,
     copyAccounting: {
@@ -417,11 +557,24 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const faultKey = `${u64(a1).toString(16)}:${req.dst.bitsVa.toString(16)}:${req.src.bitsVa.toString(16)}`;
   const isRestart = trace.pendingFaultKeys.has(faultKey);
 
-  // Arms `c`/`d0`/`e_auto`/`e_auto_simd`: Phase-1 page-deduped host preflight guarantees zero
-  // partial-write / double-blend on multi-page fork-COW DIBs (~4.7x fewer kernel
-  // calls than per-row preflight on 256x256, ~16x fewer on 64x64).
+  // Arms `d0`/`e_auto`/`e_auto_simd`: single Wasm-internal `kwfex_z3e_preflight_rect_rw`
+  // call (dummy_writes=0, exact kwemu TLB prebind) eliminates the ~14.75ms JS BigInt
+  // preflight loop; falls back to JS `hostPreflightRects()` ONLY on -5/-6/-1 (or
+  // disallowed binding / absent helper) to latch C2 `error.PageFault` for
+  // same-RIP restart. Arm `c` remains pure checked GuestVA via `hostPreflightRects()`.
   if (arm === "c" || arm === "d0" || isEAuto) {
-    const pf = hostPreflightRects(kernel, memory, cpu, req, rects);
+    let pf = null;
+    if (preflightHelper) {
+      const wpf = preflightHelper.preflightRects(kernel, memory, cpu, req, rects);
+      if (wpf.usedWasm && wpf.ok) {
+        pf = { ok: true };
+      } else if (wpf.usedWasm && (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+        pf = { ok: false, status: wpf.rc };
+      }
+    }
+    if (!pf) {
+      pf = hostPreflightRects(kernel, memory, cpu, req, rects);
+    }
     if (!pf.ok) {
       if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
         trace.pageFaultUnwinds++;
@@ -589,6 +742,7 @@ globalThis.__kwfexFastmemHost = {
     writeReport(label, path);
     statsBaseline = disp.getStats();
     fbBaseline = fallbackModeC ? fallbackModeC.getStats() : null;
+    pfBaseline = preflightHelper ? preflightHelper.getStats() : null;
     trace = freshTrace();
   },
 };

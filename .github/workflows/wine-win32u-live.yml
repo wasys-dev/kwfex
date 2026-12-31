@@ -34,12 +34,12 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ 2df35ac3 Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + 60-op span16 set (18338701620, extract=0/replace=0)
+      - name: Download pinned H3 #111 @ f874b30a Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + 64-op span16 set (18339711677, extract=0/replace=0)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52985781959'
-          name: wine-win32u-inline-cd-96b3eeeb7a08ac73eaa5e2fc622867f5cc11b5c1
+          run-id: '52987559446'
+          name: wine-win32u-inline-cd-3bbd9a53ce0e8c970b4a5d00bb2cb31987b574dc
           path: inputs/h3-inline-cd
 
       - name: Download pinned C1 #116 @ abacba70 LLVM auto-hoisted + span16 auto-SIMD Wine 11.0 artifact (18339002231, extract=0/replace=0)
@@ -942,8 +942,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52985781959'
-          name: wine-win32u-inline-cd-96b3eeeb7a08ac73eaa5e2fc622867f5cc11b5c1
+          run-id: '52987559446'
+          name: wine-win32u-inline-cd-3bbd9a53ce0e8c970b4a5d00bb2cb31987b574dc
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -1004,7 +1004,7 @@ jobs:
             --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
 
           for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18338701620) + C1 #116 (18339002231, span16) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18339711677) + C1 #116 (18339002231, span16) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -1139,7 +1139,7 @@ jobs:
               const fbCreates = (pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.residentInstanceCreates : 0) + (repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.residentInstanceCreates : 0);
               const fbReuses = (pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.residentInstanceReuses : 0) + (repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.residentInstanceReuses : 0) + (cow[a].checkedModeCFallback ? cow[a].checkedModeCFallback.residentInstanceReuses : 0);
               console.log(`Z2_REAL_WINE_PE arm=${a} primary_commits=${pe[a].primaryModule.wasmBlendCommits} fallback_commits=${peFb} live_d_accepted=${pe[a].liveWineModeDAccepted} x86_fb=${pe[a].x86FallbackCalls} ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} page_slice_status=${pe[a].pageSliceStatsStatus} page_slice_hits=${pe[a].pageSliceHits} page_slice_misses=${pe[a].pageSliceMisses} pixel_staging_bytes=${pe[a].pixelStagingBytes} metadata_copy_bytes=${pe[a].metadataCopyBytes} gva_imports=${pe[a].guestAccessImports}`);
-              console.log(`Z2_LIVE_WINE_REPEATED_AB arm=${a} trace=0 qpc_64_ms=${repeatGuest[a].s64.qpc_ms} spd_64=${s64}x qpc_256_ms=${repeatGuest[a].s256.qpc_ms} spd_256=${s256}x host_ms=${repeatAb[a].totalDispatchMs} wasm_ms=${repeatAb[a].wasmOnlyMs} pf_fast_tlb=${repeatAb[a].preflightFastTlbHits} pf_slow_gva=${repeatAb[a].preflightSlowGvaChecks} primary_commits=${repeatAb[a].primaryModule.wasmBlendCommits} fallback_commits=${repFb} live_d_accepted=${repeatAb[a].liveWineModeDAccepted} page_slice_status=${repeatAb[a].pageSliceStatsStatus} page_slice_hits=${repeatAb[a].pageSliceHits} page_slice_misses=${repeatAb[a].pageSliceMisses} pixel_staging_bytes=${repeatAb[a].pixelStagingBytes} metadata_copy_bytes=${repeatAb[a].metadataCopyBytes} gva_imports=${repeatAb[a].guestAccessImports} read_hits=${repeatAb[a].inlineReadHits} write_hits=${repeatAb[a].inlineWriteHits} res_creates=${primaryCreates} res_reuses=${primaryReuses} fb_creates=${fbCreates} fb_reuses=${fbReuses}`);
+              console.log(`Z2_LIVE_WINE_REPEATED_AB arm=${a} trace=0 qpc_64_ms=${repeatGuest[a].s64.qpc_ms} spd_64=${s64}x qpc_256_ms=${repeatGuest[a].s256.qpc_ms} spd_256=${s256}x host_ms=${repeatAb[a].totalDispatchMs} wasm_ms=${repeatAb[a].wasmOnlyMs} wasm_pf_calls=${repeatAb[a].wasmPreflightCalls} wasm_pf_ms=${repeatAb[a].wasmPreflightMs} wasm_pf_faults=${repeatAb[a].wasmPreflightFaults} pf_fast_tlb=${repeatAb[a].preflightFastTlbHits} pf_slow_gva=${repeatAb[a].preflightSlowGvaChecks} primary_commits=${repeatAb[a].primaryModule.wasmBlendCommits} fallback_commits=${repFb} live_d_accepted=${repeatAb[a].liveWineModeDAccepted} page_slice_status=${repeatAb[a].pageSliceStatsStatus} page_slice_hits=${repeatAb[a].pageSliceHits} page_slice_misses=${repeatAb[a].pageSliceMisses} pixel_staging_bytes=${repeatAb[a].pixelStagingBytes} metadata_copy_bytes=${repeatAb[a].metadataCopyBytes} gva_imports=${repeatAb[a].guestAccessImports} read_hits=${repeatAb[a].inlineReadHits} write_hits=${repeatAb[a].inlineWriteHits} res_creates=${primaryCreates} res_reuses=${primaryReuses} fb_creates=${fbCreates} fb_reuses=${fbReuses}`);
               console.log(`Z2_SEPARATE_FORK_COW_PROBE arm=${a} primary_commits=${cow[a].primaryModule.wasmBlendCommits} fallback_commits=${cowFb} live_d_accepted=${cow[a].liveWineModeDAccepted} pf_unwinds=${cow[a].pageFaultUnwinds} same_rip_restarts=${cow[a].sameRipRestarts} x86_fb=${cow[a].x86FallbackCalls} code_flag_violations=${cow[a].codeFlagDirectWriteViolations}`);
             }
             const inlineArmsAccepted =
@@ -1158,7 +1158,7 @@ jobs:
               policy: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18338701620,
+              h3Artifact: 18339711677,
               z3Artifact: 18338241790,
               z3PageSliceStatsArtifact: 18325563472,
               c1Artifact: 18339002231,
@@ -1231,8 +1231,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52985781959'
-          name: wine-win32u-inline-cd-96b3eeeb7a08ac73eaa5e2fc622867f5cc11b5c1
+          run-id: '52987559446'
+          name: wine-win32u-inline-cd-3bbd9a53ce0e8c970b4a5d00bb2cb31987b574dc
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -1369,7 +1369,7 @@ jobs:
               implementation_class: "manual_simd_v128",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18338701620,
+              h3Artifact: 18339711677,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: pe.liveWineModeDAccepted && rep.liveWineModeDAccepted,
               vmHaltTuples: { proton_d_stock: exStock, proton_z3e_v128: exCand },
@@ -1436,8 +1436,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52985781959'
-          name: wine-win32u-inline-cd-96b3eeeb7a08ac73eaa5e2fc622867f5cc11b5c1
+          run-id: '52987559446'
+          name: wine-win32u-inline-cd-3bbd9a53ce0e8c970b4a5d00bb2cb31987b574dc
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -1552,12 +1552,13 @@ jobs:
             const pe = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-stats.json", "utf8"));
             const cow = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-cow-stats.json", "utf8"));
             if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed") throw new Error(`WINE-METRICS-1231-1918 fail: ${JSON.stringify(pe)}`);
-            if (pe.residentInstanceCreates !== 1 || pe.residentInstanceReuses > 1200) throw new Error(`expected single resident instance with <1200 reuses (no 1-row StretchBlt traps!), got creates=${pe.residentInstanceCreates} reuses=${pe.residentInstanceReuses}`);
+            // 952 timed/warmup draws + ~365 Wine startup DIB calls = 1317 (9.0x below pre-guard 11,843)
+            if (pe.residentInstanceCreates !== 1 || pe.residentInstanceReuses > 2000) throw new Error(`expected single resident instance with <=2000 reuses (no 1-row StretchBlt traps!), got creates=${pe.residentInstanceCreates} reuses=${pe.residentInstanceReuses}`);
             if (!pe.perOp.blend_8888 || pe.perOp.blend_8888.commits !== 136 || !pe.perOp.blend_32 || pe.perOp.blend_32.commits !== 136 || !pe.perOp.stretch_blit_32 || pe.perOp.stretch_blit_32.commits !== 136) throw new Error(`expected blend_8888/blend_32/stretch_blit_32=136 in unified module: ${JSON.stringify(pe.perOp)}`);
             if (pe.copyAccounting.metadataCopyBytes <= 0 || cow.copyAccounting.metadataCopyBytes <= 0) throw new Error("PROTON-COUNTERS-1231-2037 missing measured copy bytes");
             if (pe.x86FallbackCalls !== 0 || cow.x86FallbackCalls !== 0) throw new Error("x86 fallback violation");
             if (cow.pageFaultUnwinds < 2 || cow.sameRipRestarts < 2) throw new Error(`expected multiop fork-COW restarts >= 2, got ${JSON.stringify(cow)}`);
-            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v3", policy: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18338701620, rows, peStats: pe, cowStats: cow };
+            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v3", policy: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18339711677, rows, peStats: pe, cowStats: cow };
             fs.writeFileSync("out/evidence-multiop/live-wine-multiop-summary.json", JSON.stringify(summary, null, 2) + "\n");
             console.log(`Z2_LIVE_WINE_MULTIOP_GDI=PASS cases=14/14 res_creates=${pe.residentInstanceCreates} res_reuses=${pe.residentInstanceReuses} pixel_staging_bytes=${pe.copyAccounting.pixelStagingBytes} metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
           ' | tee out/evidence-multiop/summary-banner.txt
