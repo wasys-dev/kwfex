@@ -227,6 +227,20 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       return pack(STATUS_GUEST_FAULT, 0);
     }
   }
+  /* Reject read-only, unmapped, or COW output spans before host inflate starts.
+   * Match uncompress()'s observed destLen=0 state only when that word is writable. */
+  if (destCap !== 0n) {
+    const destinationStatus = preflight(kernel, cpu, destVa, Number(destCap));
+    if (destinationStatus !== STATUS_OK) {
+      const zeroLength = Buffer.alloc(8);
+      const resetStatus = writeGuest(kernel, memory, cpu, destLenVa, zeroLength);
+      if (resetStatus === STATUS_OK)
+        stats.destlen_zero_on_output_fault++;
+      stats.faults++;
+      process.stderr.write(`KWFEX_ZLIB_DEST_PREFLIGHT_FAULT status=${destinationStatus} destlen_reset=${resetStatus === STATUS_OK ? 1 : 0}\n`);
+      return pack(STATUS_GUEST_FAULT, 0);
+    }
+  }
   const hashRead = readGuest(kernel, memory, cpu, thunkIdVa, 32);
   if (hashRead.status !== STATUS_OK) {
     stats.faults++;
