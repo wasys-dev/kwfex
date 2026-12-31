@@ -1166,6 +1166,9 @@ function parseH3MultisizeCeiling(root) {
 	const sizes = ["4x2", "64x64", "256x256"];
 	const operations = ["blend_8888", "blend_8888_v128", "blend_32", "solid_32", "solid_32_v128", "copy_rect_32", "rop_xor_32", "rop_xor_32_v128", "conv_555_8888", "conv_555_8888_v128", "conv_565_8888", "conv_565_8888_v128", "conv_24_8888"];
 	const arms = ["C", "D0_UP64_C2", "D1_UP64_C2", "D2_UP64_C2", "D4_UP64_C2", "Z3E_UP64_C2", "Z3E_UP32_C2", "E_SCALAR", "F_SCALAR", "F_SIMD", "F_BULK"];
+	const referenceOnlyArms = ["F_BULK", "F_SCALAR", "F_SIMD", "Z3E_UP32_C2", "Z3E_UP64_C2"];
+	const fullMatrixOperations = ["blend_8888", "blend_32", "solid_32", "copy_rect_32"];
+	const referenceOnlyOperations = operations.filter((op) => !fullMatrixOperations.includes(op));
 	if (source.schema !== "kwfex.wine-multisize-ablation.v5" ||
 		source.evidenceLabel !== "v8_mock_tlb_and_private_wasm_ceiling_only" ||
 		source.liveLinuxIntegration !== false || !source.results || !source.parityHashes) {
@@ -1183,10 +1186,11 @@ function parseH3MultisizeCeiling(root) {
 		}
 		for (const op of operations) {
 			const row = sizeResults[op];
-			if (!row || JSON.stringify(Object.keys(row).sort()) !== JSON.stringify([...arms].sort())) {
-				throw new Error(`H3 ${size}/${op} ceiling arm inventory differs from the 11-arm contract`);
+			const expectedArms = fullMatrixOperations.includes(op) ? arms : referenceOnlyArms;
+			if (!row || JSON.stringify(Object.keys(row).sort()) !== JSON.stringify([...expectedArms].sort())) {
+				throw new Error(`H3 ${size}/${op} ceiling arm inventory differs from its ${expectedArms.length}-arm contract: ${JSON.stringify({ actual: row ? Object.keys(row).sort() : null, expected: [...expectedArms].sort() })}`);
 			}
-			for (const arm of arms) {
+			for (const arm of expectedArms) {
 				if (!Number.isFinite(Number(row[arm]?.medianUs)) || Number(row[arm].medianUs) <= 0) {
 					throw new Error(`H3 ${size}/${op}/${arm} lacks a positive medianUs`);
 				}
@@ -1196,10 +1200,10 @@ function parseH3MultisizeCeiling(root) {
 			}
 		}
 		const comparisons = Object.fromEntries(["D1_UP64_C2", "D2_UP64_C2", "D4_UP64_C2"].map((arm) => {
-			const fasterOps = operations.filter((op) => Number(sizeResults[op].D0_UP64_C2.medianUs) < Number(sizeResults[op][arm].medianUs));
+			const fasterOps = fullMatrixOperations.filter((op) => Number(sizeResults[op].D0_UP64_C2.medianUs) < Number(sizeResults[op][arm].medianUs));
 			return [arm, { d0FasterOperationCount: fasterOps.length, operations: fasterOps }];
 		}));
-		d0VsMru.push({ size, operationsCompared: operations.length, comparisons });
+		d0VsMru.push({ size, operationsCompared: fullMatrixOperations.length, comparisons });
 	}
 	const highlight = source.results["256x256"].blend_8888_v128;
 	const z3eUp64MedianUs = exactNumber(highlight.Z3E_UP64_C2.medianUs, 85.35, "H3 256x256 blend_8888_v128 Z3E_UP64_C2 medianUs");
@@ -1213,7 +1217,17 @@ function parseH3MultisizeCeiling(root) {
 		liveLinuxIntegration: false,
 		evidenceLabel: source.evidenceLabel,
 		schema: source.schema,
-		shape: { sizes, armCount: arms.length, armNames: arms, operationCount: operations.length, operations },
+		shape: {
+			sizes,
+			armCount: arms.length,
+			armNames: arms,
+			referenceOnlyArmCount: referenceOnlyArms.length,
+			referenceOnlyArmNames: referenceOnlyArms,
+			operationCount: operations.length,
+			operations,
+			fullMatrixOperations,
+			referenceOnlyOperations,
+		},
 		ceilingHighlight: { size: "256x256", operation: "blend_8888_v128", arm: "Z3E_UP64_C2", medianUs: z3eUp64MedianUs, fScalarMedianUs, fasterThanFScalar: Number(z3eOverFScalar.toFixed(2)) },
 		d0VsMru,
 		parityHashes: source.parityHashes,

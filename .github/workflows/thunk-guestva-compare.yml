@@ -294,7 +294,7 @@ jobs:
             "| --- | --- | --- | ---: | ---: | ---: |",
             "| \(.h3MultisizeCeiling.ceilingHighlight.size) | \(.h3MultisizeCeiling.ceilingHighlight.operation) | \(.h3MultisizeCeiling.ceilingHighlight.arm) | \(.h3MultisizeCeiling.ceilingHighlight.medianUs) | \(.h3MultisizeCeiling.ceilingHighlight.fScalarMedianUs) | \(.h3MultisizeCeiling.ceilingHighlight.fasterThanFScalar)x |",
             "",
-            ([.h3MultisizeCeiling.d0VsMru[] | (.size + ": " + ([.comparisons | to_entries[] | (.key + "=" + (.value.d0FasterOperationCount | tostring) + "/13")] | join(", ")))] | join("; ")),
+            ([.h3MultisizeCeiling.d0VsMru[] | (.size + ": " + ([.comparisons | to_entries[] | (.key + "=" + (.value.d0FasterOperationCount | tostring) + "/" + (.operationsCompared | tostring))] | join(", ")))] | join("; ")),
             "",
             "C2 binding counters are reported by bindingModel with callbacks, base queries, and prebinds kept separate from translation imports.",
             "Performance claims: disabled"
