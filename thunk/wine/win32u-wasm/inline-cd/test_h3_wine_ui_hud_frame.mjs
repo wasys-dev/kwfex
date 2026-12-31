@@ -38,15 +38,15 @@ const W = 320, H = 240, STRIDE = W * 4, FB_BYTES = STRIDE * H; /* 307,200 B */
 const PAGE_SIZE = 4096n, PAGE_MASK = 4095n, DTLB_ENTRIES = 16384, DTLB_MASK = 16383n;
 const INVALID_TAG = 0xffffffffffffffffn, CODE_FLAG = 0x8000000000000000n;
 
-const FB_VA      = 0x00007ffff0000000n;
-const SPRITE_VA  = 0x0000555501000000n;
-const OVERLAY_VA = 0x0000555502000000n;
-const GLOW_VA    = 0x0000555503000000n;
-const SHADOW_VA  = 0x0000555504000000n;
-const BLUR_TMP_VA= 0x0000555505000000n;
-const AA_MASK_VA = 0x0000555506000000n;
-const LCD_MSK_VA = 0x0000555507000000n;
-const CARET_VA   = 0x0000555508000000n;
+const FB_VA      = 0x00007ffff0000000n; /* DTLB slots    0..  74 */
+const SPRITE_VA  = 0x0000555501200000n; /* DTLB slots  512.. 514 */
+const OVERLAY_VA = 0x0000555502400000n; /* DTLB slots 1024..1059 */
+const GLOW_VA    = 0x0000555503600000n; /* DTLB slots 1536..1542 */
+const SHADOW_VA  = 0x0000555504800000n; /* DTLB slots 2048..2058 */
+const BLUR_TMP_VA= 0x0000555505a00000n; /* DTLB slots 2560..2569 */
+const AA_MASK_VA = 0x0000555506c00000n; /* DTLB slots 3072..3072 */
+const LCD_MSK_VA = 0x0000555507e00000n; /* DTLB slots 3584..3584 */
+const CARET_VA   = 0x0000555509000000n; /* DTLB slots 4096..4096 */
 
 const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
 const fillPattern = (buf, seed) => {
@@ -392,6 +392,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   for (let y = 0; y < OV_H; y++) ovFullStride.set(overlayBuf.subarray(y * OV_W * 4, (y + 1) * OV_W * 4), y * STRIDE);
   h.mapContig(OVERLAY_VA + 0x100000n, ovFullStride.length);
   h.writeBytes(OVERLAY_VA + 0x100000n, ovFullStride);
+  /* Re-fill FB_VA TLB read entries after mapping assets (all slots disjoint) */
   const runFrameClean = () => {
     const pxVa = (px, py) => FB_VA + BigInt((py * W + px) * 4);
     assert.equal(x.kwfex_z3e_gradient_fill_rect_32(FB_VA, STRIDE, W, H, 0xff1e293b, 0xff3b82f6, 0), 0, `${profile} s1`);
