@@ -394,8 +394,8 @@ jobs:
             "$out/wine-auto-hoist-simd.log" || true)
           width4_loops=$(grep -E -c 'remark: .*vectorized loop \(vectorization width: 4,' \
             "$out/wine-auto-hoist-simd.log" || true)
-          if [ "$vectorized_loops" -lt 10 ] || [ "$vectorized_loops" -ne "$width4_loops" ]; then
-            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops expected_at_least=10" >&2
+          if [ "$vectorized_loops" -lt 12 ] || [ "$vectorized_loops" -ne "$width4_loops" ]; then
+            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops expected_at_least=12" >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
@@ -418,7 +418,7 @@ jobs:
           test "$opt_status" -eq 0
           if ! jq -e '
             .guest_pointer_bits == 64 and
-            .totals.auto_hoisted_loops >= 10 and
+            .totals.auto_hoisted_loops >= 12 and
             .totals.guest_loads > 0 and .totals.guest_stores > 0 and
             .totals.backing_raw_v128_loads > 0 and
             .totals.backing_raw_v128_stores > 0 and
@@ -439,7 +439,7 @@ jobs:
               exit 1
             fi
           done
-          for fn in kwfex_wine_blend_555 kwfex_wine_blend_565; do
+          for fn in blend_rects_555 blend_rects_16; do
             if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " \
               "$out/wine-auto-hoist-simd.log"; then
               echo "LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=FAIL missing mixed-width loop for $fn" >&2
@@ -447,9 +447,9 @@ jobs:
               exit 1
             fi
           done
-          if ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=kwfex_wine_blend_555 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
+          if ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=blend_rects_555 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
               "$out/wine-auto-hoist-simd.log" ||
-             ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=kwfex_wine_blend_565 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
+             ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=blend_rects_16 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
               "$out/wine-auto-hoist-simd.log"; then
             echo 'LLVM_WINE_MIXED_WIDTH_SPANS=FAIL expected exact 2-byte dst and 4-byte src spans' >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
@@ -471,7 +471,7 @@ jobs:
             fi
           done
           echo 'LLVM_WINE_BLEND_8888_INNER_LOOPS=PASS loops=4 const_alpha_and_src_alpha=covered checked_fallback=1'
-          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS vectorized_loops_at_least=10 blend_rects_8888=4 blend_rects_32_at_least=2 mixed_width_blend_exports=6 solid_32=1 copy_rect_32=1 copy_rect_rop=R2_XORPEN'
+          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS vectorized_loops_at_least=12 blend_rects_8888=4 blend_rects_32_at_least=2 mixed_width_blend_exports=6 solid_32=1 copy_rect_32=1 copy_rect_rop=R2_XORPEN'
           echo 'WINE_COPY_RECT_XOR_SEMANTICS=PASS copy_rect_32=checked_xor_loop bulk_copy_fixture=portable_identity'
           vector_memory_ops=$(grep -E -c ' (load|store) <(16 x i8|8 x i16|4 x i32|2 x i64|4 x float|2 x double)>' \
             "$out/wine-auto-hoist-simd-backing.ll" || true)
@@ -487,7 +487,7 @@ jobs:
             "$out/wine-auto-hoist-simd-provenance.json"
           if ! jq -e '
             .guest_pointer_bits == 64 and
-            .totals.auto_hoisted_loops >= 10 and
+            .totals.auto_hoisted_loops >= 12 and
             .totals.guest_loads > 0 and .totals.guest_stores > 0
           ' "$out/wine-auto-hoist-provenance.json" >/dev/null; then
             echo 'LLVM_WINE_AUTO_HOIST_GROUP_E=FAIL expected blend, solid_32, and copy_rect_32 inner loops to be hoisted' >&2
@@ -514,7 +514,7 @@ jobs:
               exit 1
             fi
           done
-          for fn in kwfex_wine_blend_555 kwfex_wine_blend_565; do
+          for fn in blend_rects_555 blend_rects_16; do
             if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " "$out/wine-auto-hoist.log"; then
               echo "LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=FAIL scalar candidate missing $fn" >&2
               cat "$out/wine-auto-hoist.log" >&2
