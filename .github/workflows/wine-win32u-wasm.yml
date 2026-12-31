@@ -1523,14 +1523,16 @@ jobs:
               exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$\S+|\d+)\)\)', wat)}
               culprits = []
               cur_fn = None
+              cur_hdr = ""
               cur_ext = 0
               cur_rep = 0
               for line in wat.splitlines():
                   fm = re.match(r'\s*\(func\s+(\$\S+|\(;(\d+);\))', line)
                   if fm:
                       if cur_fn is not None and (cur_ext or cur_rep):
-                          culprits.append((cur_ext + cur_rep, exp_map.get(cur_fn, cur_fn), cur_ext, cur_rep))
+                          culprits.append((cur_ext + cur_rep, exp_map.get(cur_fn, cur_fn), cur_ext, cur_rep, cur_hdr[:140]))
                       cur_fn = fm.group(2) if fm.group(2) is not None else fm.group(1)
+                      cur_hdr = line.strip()
                       cur_ext = 0
                       cur_rep = 0
                   else:
@@ -1539,7 +1541,7 @@ jobs:
                       if "replace_lane" in line:
                           cur_rep += 1
               if cur_fn is not None and (cur_ext or cur_rep):
-                  culprits.append((cur_ext + cur_rep, exp_map.get(cur_fn, cur_fn), cur_ext, cur_rep))
+                  culprits.append((cur_ext + cur_rep, exp_map.get(cur_fn, cur_fn), cur_ext, cur_rep, cur_hdr[:140]))
               culprits.sort(reverse=True)
               print("MULTI_Z3E_SIMD_AUDIT_CULPRITS " + json.dumps(culprits[:10]))
               raise SystemExit(f"forbidden extract_lane/replace_lane in multi_z3e_v128: {ops}")

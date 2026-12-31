@@ -8538,6 +8538,19 @@ static int32_t affine_read_src_px(uint64_t src_va, int32_t s_stride, int32_t sx,
 }
 
 __attribute__((noinline))
+static int32_t affine_clamp_axis(int64_t q16, int32_t limit, int32_t oob_mode, uint32_t *out_f, int32_t *out_s1) {
+  int32_t s0 = (int32_t)(q16 >> 16);
+  *out_f = (uint32_t)((q16 >> 8) & 255);
+  if (oob_mode == 0) {
+    if (s0 < 0 || s0 >= limit) return -1;
+  } else {
+    if (s0 < 0) s0 = 0; else if (s0 >= limit) s0 = limit - 1;
+  }
+  *out_s1 = (s0 + 1 < limit) ? (s0 + 1) : s0;
+  return s0;
+}
+
+__attribute__((noinline))
 static int32_t affine_sample_row_bilin(
     uint64_t d_off, int32_t c_px, int32_t x0, int32_t y,
     uint64_t src_va, int32_t s_stride, int32_t src_w, int32_t src_h,
@@ -8548,19 +8561,13 @@ static int32_t affine_sample_row_bilin(
   #pragma clang loop vectorize(disable) unroll(disable)
   for (int32_t k = 0; k < c_px; ++k) {
     const int64_t u = affine_axis_q16_raw(u0_q16, dudx_q16, x0 + k, dudy_q16, y);
+    uint32_t fx = 0; int32_t sx1 = 0;
+    const int32_t sx0 = affine_clamp_axis(u, src_w, oob_mode, &fx, &sx1);
+    if (sx0 < 0) continue;
     const int64_t v = affine_axis_q16_raw(v0_q16, dvdx_q16, x0 + k, dvdy_q16, y);
-    int32_t sx0 = (int32_t)(u >> 16);
-    int32_t sy0 = (int32_t)(v >> 16);
-    const uint32_t fx = (uint32_t)((u >> 8) & 255);
-    const uint32_t fy = (uint32_t)((v >> 8) & 255);
-    if (oob_mode == 0) {
-      if (sx0 < 0 || sx0 >= src_w || sy0 < 0 || sy0 >= src_h) continue;
-    } else {
-      if (sx0 < 0) sx0 = 0; else if (sx0 >= src_w) sx0 = src_w - 1;
-      if (sy0 < 0) sy0 = 0; else if (sy0 >= src_h) sy0 = src_h - 1;
-    }
-    const int32_t sx1 = (sx0 + 1 < src_w) ? (sx0 + 1) : sx0;
-    const int32_t sy1 = (sy0 + 1 < src_h) ? (sy0 + 1) : sy0;
+    uint32_t fy = 0; int32_t sy1 = 0;
+    const int32_t sy0 = affine_clamp_axis(v, src_h, oob_mode, &fy, &sy1);
+    if (sy0 < 0) continue;
     uint32_t p00 = 0, p10 = 0, p01 = 0, p11 = 0;
     int32_t rc = affine_read_src_px(src_va, s_stride, sx0, sy0, &p00);
     if (rc != 0) return rc;
