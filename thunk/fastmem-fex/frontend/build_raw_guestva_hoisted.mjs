@@ -86,15 +86,15 @@ function rewriteDataSection(data) {
     const flags = readU32(data, st);
     let segment = [];
     if (flags === 0) {
-      // The original private memory becomes index 1 after raw memory is
-      // imported at index 0. Convert implicit memidx=0 to explicit memidx=1.
-      segment.push(...encU32(2), ...encU32(1), ...readConstExpr(data, st));
+      // Keep the pre-emission contract: active data initializes private
+      // memory 0. Z3 remaps private memory when it emits the final module.
+      segment.push(...encU32(0), ...readConstExpr(data, st));
     } else if (flags === 1) {
       segment.push(...encU32(1)); // passive data has no memory index
     } else if (flags === 2) {
       const oldMemory = readU32(data, st);
       if (oldMemory !== 0) throw new Error(`unexpected active data memory index ${oldMemory}`);
-      segment.push(...encU32(2), ...encU32(1), ...readConstExpr(data, st));
+      segment.push(...encU32(2), ...encU32(0), ...readConstExpr(data, st));
     } else {
       throw new Error(`unsupported data segment flags ${flags}`);
     }
@@ -337,4 +337,4 @@ for (const s of sections) {
   else output.push(...encSection(s.id, [...s.data]));
 }
 writeFileSync(outPath, Uint8Array.from(output));
-console.log(`RAW_GUESTVA_HOISTED_MODULE_BUILT helpers=${retainedImports.length} checked_scalar_stubs=${markerNames.length} imports=${retainedImports.length + 1} data_segments=${dataSection ? readU32(dataSection.data, { p: 0 }) : 0} loops=validated_by_llvm_pass bytes=${output.length}`);
+console.log(`RAW_GUESTVA_HOISTED_MODULE_BUILT helpers=${retainedImports.length} checked_scalar_stubs=${markerNames.length} imports=${retainedImports.length + 1} data_segments=${dataSection ? readU32(dataSection.data, { p: 0 }) : 0} active_data_memidx=0 loops=validated_by_llvm_pass bytes=${output.length}`);
