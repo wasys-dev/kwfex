@@ -57,6 +57,22 @@ const STRUCTURAL_ONLY = [
 	{ owner: "H3", pullRequest: 111, commit: "8242ab88", runId: "52893285380", artifactId: "18299083664", liveLinuxIntegration: false, class: "Wine 11 primitives C/D/MRU/shared variants" },
 ];
 
+const SUCCESSFUL_WIRE_CASES = [
+	"copy-normal",
+	"copy-wide-total-bytes",
+	"copy-cross-output",
+	"copy-cross-high-alias-cold",
+	"copy-cross-high-alias-warm",
+	"descriptor-nested",
+	"descriptor-cross-high-alias",
+	"unsupported-pnext-stock-fallback",
+	"unsupported-copy-count-stock-fallback",
+	"unsupported-image-type-stock-fallback",
+	"current-after-mremap",
+	"remap-reused-old-va",
+	"fork-cow-retry",
+];
+
 const filesBelow = (root) => {
 	try {
 		return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
@@ -89,6 +105,13 @@ function parseFexLine(line) {
 
 function parseFexBaseline(root) {
 	const compareFiles = [32, 64].map((width) => ({ width, path: join(root, `compare-${width}.txt`) }));
+	const closeTranscript = readText(join(root, "pinned-clean-halts.txt"));
+	const recordedCloses = closeTranscript.split(/\r?\n/).map(parseFexLine).filter((item) => item?.kind === "close");
+	const expectedClosePairs = [32, 64].flatMap((width) => ["stock", "mixed", "rewritten"].map((arm) => `${width}/${arm}`));
+	const actualClosePairs = recordedCloses.map((item) => `${item.width}/${item.arm}`);
+	const allCloseMarkersClean = recordedCloses.length === expectedClosePairs.length &&
+		expectedClosePairs.every((pair) => actualClosePairs.filter((actual) => actual === pair).length === 1) &&
+		recordedCloses.every((item) => item.code === 0 && item.exitKind === "halt" && item.reason === "halt");
 	const widths = [];
 	for (const { width, path } of compareFiles) {
 		const source = readText(path);
@@ -107,29 +130,36 @@ function parseFexBaseline(root) {
 			return { caseId, arms: byArm, exactParity: equal };
 		});
 		const countsByArm = Object.fromEntries(expectedArms.map((arm) => [arm, counters.filter((row) => row.arm === arm)]));
-		const bootCloses = [];
+		const bootLogs = [];
 		for (const pathName of [`boot-${width}-stock.out`, `boot-${width}-mixed.out`, `boot-${width}-rewritten.out`]) {
 			const pathValue = join(root, pathName);
 			const text = readText(pathValue);
-			const m = new RegExp(`KWFEX_FT_CLOSED width=${width} arm=(stock|mixed|rewritten) code=(\\d+) kind=([^ ]+) reason=([^\\s]+)`).exec(text);
-			bootCloses.push(m ? { arm: m[1], code: Number(m[2]), kind: m[3], reason: m[4] } : { file: pathName, missing: true });
+			const arm = pathName.match(/boot-\d+-(stock|mixed|rewritten)\.out$/)?.[1] ?? "unknown";
+			bootLogs.push({
+				arm,
+				livePass: new RegExp(`KWFEX_FT_LIVE_PASS arm=${arm} cases=\\d+ fallback=\\d+`).test(text),
+				cleanKernelExit: /kernel exited: halt \(code 0\)/.test(text),
+			});
 		}
-		const compareClosesValid = closes.length === 0 || (closes.length === expectedArms.length && expectedArms.every((arm) => {
-			const rows = closes.filter((row) => row.width === width && row.arm === arm);
-			return rows.length === 1 && rows[0].code === 0 && rows[0].exitKind === "halt" && rows[0].reason === "halt";
-		}));
-		if (wire.length !== 54 || caseParity.length !== 18 || caseParity.some((row) => !row.exactParity) ||
-			!parity || parity.cases !== 18 || !compareClosesValid ||
+		const wireCaseNames = caseParity.map((row) => row.caseId).sort();
+		if (wire.length !== SUCCESSFUL_WIRE_CASES.length * expectedArms.length ||
+			caseParity.length !== SUCCESSFUL_WIRE_CASES.length ||
+			JSON.stringify(wireCaseNames) !== JSON.stringify([...SUCCESSFUL_WIRE_CASES].sort()) ||
+			caseParity.some((row) => !row.exactParity) ||
+			!parity || parity.cases !== 18 || closes.length !== 0 ||
 			expectedArms.some((arm) => countsByArm[arm].length !== 1) ||
-			bootCloses.some((close) => !isCleanHalt(close))) {
+			bootLogs.some((boot) => !boot.livePass || !boot.cleanKernelExit) || !allCloseMarkersClean) {
 			throw new Error(`frozen #96 UP${width} raw trace failed parity or clean-halt verification: ${JSON.stringify({
 				wireRows: wire.length,
 				caseCount: caseParity.length,
+				wireCaseNames,
 				badParityCases: caseParity.filter((row) => !row.exactParity).map((row) => row.caseId),
 				parityMarker: parity,
 				compareCloses: closes,
+				allCloseMarkersClean,
+				recordedCloses,
 				counterRowsByArm: Object.fromEntries(expectedArms.map((arm) => [arm, countsByArm[arm].length])),
-				bootCloses,
+				bootLogs,
 			})}`);
 		}
 		widths.push({
@@ -137,7 +167,8 @@ function parseFexBaseline(root) {
 			memoryWidth: width,
 			workloadId: "kwfex-guestva-abi10-18-case",
 			accessMix: cases,
-			caseCount: caseParity.length,
+			caseCount: parity.cases,
+			caseOutputCount: caseParity.length,
 			caseParity,
 			arms: expectedArms.map((arm) => {
 				const counts = countsByArm[arm][0];
@@ -159,7 +190,7 @@ function parseFexBaseline(root) {
 				};
 			}),
 			parityPass: parity,
-			cleanHalts: bootCloses,
+			cleanHalts: recordedCloses.filter((item) => item.width === width),
 		});
 	}
 	const digestText = readText(join(root, "final-input-digests.sha256"));

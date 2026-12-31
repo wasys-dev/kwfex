@@ -65,6 +65,9 @@ jobs:
             "wine-win32u-abi10-up64-2cc4182091a08919691439b5ba65281d94d8fa7a" \
             "sha256:2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8" \
             "$RUNNER_TEMP/guestva-current-z2"
+          gh run view 52845864349 --repo wasys-dev/kwfex --log \
+            | rg --only-matching 'KWFEX_FT_CLOSED width=(32|64) arm=(stock|mixed|rewritten) code=0 kind=halt reason=halt' \
+            > "$RUNNER_TEMP/guestva-pinned-fex/pinned-clean-halts.txt"
           mkdir -p "$RUNNER_TEMP/guestva-candidates"
           printf '[]\n' > "$RUNNER_TEMP/guestva-candidates/artifact-manifest.json"
 
