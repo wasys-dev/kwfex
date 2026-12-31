@@ -4774,8 +4774,29 @@ int32_t kwfex_z3e_rop3_blit_32(
         }
         break;
       }
-      int32_t i = 0;
-      const int32_t vend = partial_ov ? 0 : (chunk & ~15);
+      if (partial_ov) {
+        /* Forward scalar left-to-right safe overlap (d < s). */
+        #pragma clang loop vectorize(disable) unroll(disable)
+        for (int32_t k = 0; k < chunk; k += 4) {
+          const uint64_t da = d + (uint64_t)k, sa = s + (uint64_t)k;
+          const uint32_t dv = back_load_u32(da), sv = back_load_u32(sa);
+          uint32_t ov = 0;
+          switch (rop3_code) {
+            case 0x11u: ov = ~(dv | sv); break;
+            case 0x33u: ov = ~sv; break;
+            case 0x44u: ov = sv & ~dv; break;
+            case 0x66u: ov = dv ^ sv; break;
+            case 0x88u: ov = dv & sv; break;
+            case 0xBBu: ov = dv | ~sv; break;
+            case 0xC0u: ov = sv & pat_color; break;
+            case 0xEEu: ov = dv | sv; break;
+            default: break;
+          }
+          back_store_u32(da, ov);
+        }
+        done += chunk;
+        continue;
+      }
       switch (rop3_code) {
         case 0x11u: ROP_V128_LOOP(wasm_v128_not(wasm_v128_or(dv, sv)), ~(dv | sv)); break;
         case 0x33u: ROP_V128_LOOP(wasm_v128_not(sv), ~sv); break;
@@ -4787,7 +4808,6 @@ int32_t kwfex_z3e_rop3_blit_32(
         case 0xEEu: ROP_V128_LOOP(wasm_v128_or(dv, sv), dv | sv); break;
         default: break;
       }
-      (void)vend;
       done += chunk;
     }
   }
