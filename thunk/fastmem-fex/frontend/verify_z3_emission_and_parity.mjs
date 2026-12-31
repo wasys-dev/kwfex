@@ -386,9 +386,13 @@ class GuestMemory {
       const cur = (address + BigInt(i)) & U64_MASK;
       const page = cur & ~PAGE_MASK;
       const entry = this.pages.get(page);
-      if (!entry) throw new Error(`unmapped mock GuestVA 0x${cur.toString(16)}`);
-      if (writeBytes && !entry.writable) throw new Error(`mock GuestVA not writable 0x${cur.toString(16)}`);
-      if (!writeBytes && !entry.readable) throw new Error(`mock GuestVA not readable 0x${cur.toString(16)}`);
+      // A failed checked guest-memory callback is a guest fault. Model it as
+      // the same runtime-trap class used by an explicit Wasm `unreachable`.
+      if (!entry) throw new WebAssembly.RuntimeError(`unmapped mock GuestVA 0x${cur.toString(16)}`);
+      if (writeBytes && !entry.writable)
+        throw new WebAssembly.RuntimeError(`mock GuestVA not writable 0x${cur.toString(16)}`);
+      if (!writeBytes && !entry.readable)
+        throw new WebAssembly.RuntimeError(`mock GuestVA not readable 0x${cur.toString(16)}`);
       resolved[i] = Number(entry.host + (cur & PAGE_MASK));
     }
     if (writeBytes) for (let i = 0; i < length; i++) this.bytes[resolved[i]] = writeBytes[i];
@@ -512,7 +516,7 @@ function verifyC1GuestVaAtomics(rawPath) {
     let error = null;
     try { fn(); } catch (caught) { error = caught; }
     ensure(error instanceof WebAssembly.RuntimeError,
-           `${label}: nonzero GuestVA atomic status did not trap cleanly`);
+           `${label}: expected a guest runtime trap, caught ${error?.name ?? "no exception"}: ${error?.message ?? ""}`);
   };
 
   for (const [label, baseLayout, shared] of variants) {
