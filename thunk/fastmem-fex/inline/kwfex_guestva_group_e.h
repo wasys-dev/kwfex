@@ -238,6 +238,14 @@ __attribute__((import_module("kwfex_backing_raw"), import_name("load_v16x4_u")))
 extern v128_t kwfex_back_load_v16x4_u(uint64_t off);
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_v32x2_u")))
 extern v128_t kwfex_back_load_v32x2_u(uint64_t off);
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_v8x8_s")))
+extern v128_t kwfex_back_load_v8x8_s(uint64_t off);
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_v16x4_s")))
+extern v128_t kwfex_back_load_v16x4_s(uint64_t off);
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_v32x2_s")))
+extern v128_t kwfex_back_load_v32x2_s(uint64_t off);
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_v32_splat")))
+extern v128_t kwfex_back_load_v32_splat(uint64_t off);
 #endif
 
 __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))

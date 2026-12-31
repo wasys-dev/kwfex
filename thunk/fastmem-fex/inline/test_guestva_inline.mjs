@@ -1399,7 +1399,7 @@ let simdBulkReport = null;
 
   let rejBackSimd = false;
   try {
-    verifyEmittedModule(buildSingleFuncModule({ isRaw: false, bodyExpr: [0x20, 0x00, 0xfd, 0x09, 0x02, 0x00], results: [VAL_V128] }), {
+    verifyEmittedModule(buildSingleFuncModule({ isRaw: false, bodyExpr: [0x20, 0x00, 0xfd, 0x0a, 0x03, 0x00], results: [VAL_V128] }), {
       mode: "D", privateMemIdx: 1, backingMemIdx: 0,
       backingModule: DEFAULT_TLB_LAYOUT.backing_import_module, backingName: DEFAULT_TLB_LAYOUT.backing_import_name,
       isMem64: true, isShared: false, inlineHelperDefIdxs: [0],

@@ -379,6 +379,9 @@ jobs:
             --export=portable_widening_alpha_rgb565_guestva \
             --export=portable_imdct256_v128_guestva \
             --export=portable_bvh_ray_intersect_guestva \
+            --export=portable_pcm_biquad_i16_v128_guestva \
+            --export=portable_int8_gemm64_s8_guestva \
+            --export=portable_jpeg_idct8x8_s16_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -807,6 +810,34 @@ jobs:
           done
           echo "PASS: backing_widen WAT verified v128.load{8x8,16x4,32x2}_u (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/widening-imdct-bvh-deflate-lto-summary.txt
           cat out/widening-imdct-bvh-deflate-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_signed_widening_biquad_int8gemm_idct_lto.mjs
+          node thunk/fastmem-fex/inline/test_signed_widening_biquad_int8gemm_idct_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/signed-widening-biquad-int8gemm-idct-lto-report.json | tee out/signed-widening-biquad-int8gemm-idct-lto-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_signed_widen_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_signed_widen_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/backing_signed_widen_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/backing_signed_widen_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/backing_signed_widen_mode_d_up32_shared.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/backing_signed_widen_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/backing_signed_widen_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/backing_signed_widen_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/backing_signed_widen_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/backing_signed_widen_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            for tok in 'v128\.load8x8_s' 'v128\.load16x4_s' 'v128\.load32x2_s' 'v128\.load32_splat'; do
+              grep -qE "$tok" "$wat" || { echo "FAIL: missing $tok in $wat"; exit 1; }
+            done
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          echo "PASS: backing_signed_widen WAT verified v128.load{8x8,16x4,32x2}_s + load32_splat (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/signed-widening-biquad-int8gemm-idct-lto-summary.txt
+          cat out/signed-widening-biquad-int8gemm-idct-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
