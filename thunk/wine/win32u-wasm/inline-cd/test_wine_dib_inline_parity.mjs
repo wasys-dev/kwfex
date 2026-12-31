@@ -1,0 +1,585 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * 3-way byte-exact parity & mock-TLB inline paged FastMem (D) verification
+ * for unchanged Wine 11.0 (db11d0fe) blend_rects_8888 & blend_rects_32 emitted
+ * through Z3 #115's generic guestva_inline_emitter.mjs (artifact 18296839906):
+ *   Native GCC/Clang Wine 11.0 == Mode C == Mode D (UP64 memory64 & UP32 wasm32)
+ *
+ * IMPORTANT: Explicitly labeled `generated_code_and_mock_tlb_parity_only`
+ * (`liveLinuxIntegration: false`). Z2/C2 own the live ABI 10 Linux D gate!
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+
+const [modeCPath, modeD64Path, modeD32Path, nativeBin, reportOut] = process.argv.slice(2);
+if (!modeCPath || !modeD64Path || !modeD32Path || !nativeBin || !reportOut) {
+  throw new Error("usage: test_wine_dib_inline_parity.mjs <c.wasm> <d_up64.wasm> <d_up32.wasm> <native_oracle> <report.json>");
+}
+
+const MAGIC = 0x44424c4e; /* "NLBD" LE — matches kwfex_wine_win32u_abi.h */
+const VERSION = 1;
+const VARIANT_8888 = 1;
+const VARIANT_32 = 2;
+const BI_RGB = 0;
+const BI_BITFIELDS = 3;
+const AC_SRC_OVER = 0;
+const AC_SRC_ALPHA = 1;
+
+const PAGE_SIZE = 4096n;
+const PAGE_MASK = 4095n;
+const DTLB_ENTRIES = 16384;
+const DTLB_MASK = 16383n;
+const INVALID_TAG = 0xffffffffffffffffn;
+const CODE_FLAG = 0x8000000000000000n;
+
+const ST_OK = 0;
+const ST_UNMAPPED = 1;
+const ST_PROT = 2;
+const ST_OVERFLOW = 3;
+const ST_COW_RO = 4;
+
+const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
+
+function makeRng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s;
+  };
+}
+function fillPattern(bytes, seed) {
+  const rng = makeRng(seed);
+  for (let i = 0; i < bytes.length; i += 4) {
+    const v = rng();
+    bytes[i] = v & 0xff;
+    bytes[i + 1] = (v >>> 8) & 0xff;
+    bytes[i + 2] = (v >>> 16) & 0xff;
+    bytes[i + 3] = (v >>> 24) & 0xff;
+  }
+}
+
+/* Mock kwemu backing memory + 16-byte {tag: u64, add: u64} TLBs (scattered noncontiguous frames!). */
+class MockKwemuHost {
+  constructor({ isMemory64 = true, pages = 96 } = {}) {
+    this.isMemory64 = isMemory64;
+    this.memory = isMemory64
+      ? new WebAssembly.Memory({ initial: BigInt(pages), address: "i64" })
+      : new WebAssembly.Memory({ initial: pages });
+    this.tlbRBase = 64n;
+    this.tlbWBase = this.tlbRBase + BigInt(DTLB_ENTRIES * 16);
+    this.nextHostFrame = this.tlbWBase + BigInt(DTLB_ENTRIES * 16);
+    this.pageMap = new Map();
+    this.lastStatus = 0;
+    this.tlbValid = 1;
+    this.resetCounters();
+    this.flushAll();
+  }
+  dv() { return new DataView(this.memory.buffer); }
+  bytes() { return new Uint8Array(this.memory.buffer); }
+  resetCounters() {
+    this.cCalls = { loads: 0, stores: 0, status: 0 };
+    this.accessedPages = new Set();
+    this.writesByPage = new Map();
+  }
+  flushAll() {
+    const dv = this.dv();
+    for (let i = 0; i < DTLB_ENTRIES; i++) {
+      dv.setBigUint64(Number(this.tlbRBase) + i * 16, INVALID_TAG, true);
+      dv.setBigUint64(Number(this.tlbRBase) + i * 16 + 8, 0n, true);
+      dv.setBigUint64(Number(this.tlbWBase) + i * 16, INVALID_TAG, true);
+      dv.setBigUint64(Number(this.tlbWBase) + i * 16 + 8, 0n, true);
+    }
+  }
+  allocScatteredFrame(gapPages = 2n) {
+    /* Deliberately insert unmapped gap pages so guest-contiguous != host-contiguous! */
+    this.nextHostFrame += gapPages * PAGE_SIZE;
+    const off = this.nextHostFrame;
+    this.nextHostFrame += PAGE_SIZE;
+    if (Number(this.nextHostFrame) > this.memory.buffer.byteLength) {
+      throw new Error("MockKwemuHost out of backing memory");
+    }
+    return off;
+  }
+  mapPage(vaBase, { read = true, write = true, cowRo = false, codeMarked = false, gapPages = 2n } = {}) {
+    const base = BigInt(vaBase) & ~PAGE_MASK;
+    const hostOff = this.allocScatteredFrame(gapPages);
+    this.pageMap.set(base, { hostOff, read, write, cowRo, codeMarked });
+    this.invalidateVpn(base >> 12n);
+    return hostOff;
+  }
+  mapSurfacePages(row0Va, desc, { gapPages = 1n, overrideFn = null } = {}) {
+    const lo = desc.stride >= 0
+      ? row0Va
+      : row0Va + BigInt(desc.height - 1) * BigInt(desc.stride);
+    const hi = desc.stride >= 0
+      ? row0Va + BigInt(desc.height - 1) * BigInt(desc.stride) + BigInt(desc.width * 4)
+      : row0Va + BigInt(desc.width * 4);
+    const firstPage = lo & ~PAGE_MASK;
+    const lastPage = (hi - 1n) & ~PAGE_MASK;
+    let count = 0;
+    for (let p = firstPage; p <= lastPage; p += PAGE_SIZE) {
+      const ov = overrideFn ? overrideFn(p, count) : {};
+      if (ov !== null) {
+        this.mapPage(p, { gapPages, ...ov });
+      }
+      count++;
+    }
+    return { lo, hi, pages: count, firstPage, lastPage };
+  }
+  markCodePage(vaBase) {
+    const base = BigInt(vaBase) & ~PAGE_MASK;
+    const p = this.pageMap.get(base);
+    if (!p) throw new Error(`markCodePage unmapped 0x${base.toString(16)}`);
+    p.codeMarked = true;
+    const vpn = base >> 12n;
+    const slot = Number(vpn & DTLB_MASK);
+    const dv = this.dv();
+    dv.setBigUint64(Number(this.tlbWBase) + slot * 16, vpn | CODE_FLAG, true);
+    dv.setBigUint64(Number(this.tlbWBase) + slot * 16 + 8, (p.hostOff - base) & 0xffffffffffffffffn, true);
+  }
+  invalidateVpn(vpn) {
+    const slot = Number(vpn & DTLB_MASK);
+    const dv = this.dv();
+    dv.setBigUint64(Number(this.tlbRBase) + slot * 16, INVALID_TAG, true);
+    dv.setBigUint64(Number(this.tlbWBase) + slot * 16, INVALID_TAG, true);
+  }
+  fillTlb(base, writing) {
+    const p = this.pageMap.get(base);
+    if (!p) return;
+    const vpn = base >> 12n;
+    const slot = Number(vpn & DTLB_MASK);
+    const dv = this.dv();
+    const add = (p.hostOff - base) & 0xffffffffffffffffn;
+    if (writing) {
+      if (!p.write || p.cowRo) return;
+      const tag = p.codeMarked ? (vpn | CODE_FLAG) : vpn;
+      dv.setBigUint64(Number(this.tlbWBase) + slot * 16, tag, true);
+      dv.setBigUint64(Number(this.tlbWBase) + slot * 16 + 8, add, true);
+    } else {
+      if (!p.read) return;
+      dv.setBigUint64(Number(this.tlbRBase) + slot * 16, vpn, true);
+      dv.setBigUint64(Number(this.tlbRBase) + slot * 16 + 8, add, true);
+    }
+  }
+  writeGuestBytes(va, buf) {
+    let cur = BigInt(va);
+    for (let i = 0; i < buf.length; i++) {
+      const p = this.pageMap.get(cur & ~PAGE_MASK);
+      if (!p) throw new Error(`setup unmapped 0x${cur.toString(16)}`);
+      this.bytes()[Number(p.hostOff + (cur & PAGE_MASK))] = buf[i];
+      cur++;
+    }
+  }
+  readGuestBytes(va, len) {
+    const out = new Uint8Array(len);
+    let cur = BigInt(va);
+    for (let i = 0; i < len; i++) {
+      const p = this.pageMap.get(cur & ~PAGE_MASK);
+      if (!p) throw new Error(`readback unmapped 0x${cur.toString(16)}`);
+      out[i] = this.bytes()[Number(p.hostOff + (cur & PAGE_MASK))];
+      cur++;
+    }
+    return out;
+  }
+  checkSpan(va, len, writing) {
+    const end = va + BigInt(len) - 1n;
+    if (end < va) { this.lastStatus = ST_OVERFLOW; return null; }
+    const res = [];
+    for (let cur = va; cur <= end; ) {
+      const base = cur & ~PAGE_MASK;
+      this.accessedPages.add(base);
+      const p = this.pageMap.get(base);
+      if (!p) { this.lastStatus = ST_UNMAPPED; return null; }
+      if (!writing && !p.read) { this.lastStatus = ST_PROT; return null; }
+      if (writing && p.cowRo) { this.lastStatus = ST_COW_RO; return null; }
+      if (writing && !p.write) { this.lastStatus = ST_PROT; return null; }
+      res.push({ base, off: cur & PAGE_MASK, p });
+      cur = base + PAGE_SIZE;
+    }
+    this.lastStatus = ST_OK;
+    return res;
+  }
+  imports(isD) {
+    const resolver = {
+      last_status: () => { this.cCalls.status++; return this.lastStatus; },
+      load_u32: (va) => {
+        this.cCalls.loads++;
+        const sp = this.checkSpan(va, 4, false);
+        if (!sp) return 0;
+        const buf = new Uint8Array(4);
+        for (let i = 0; i < 4; i++) {
+          const cur = va + BigInt(i);
+          const e = sp.find((x) => x.base === (cur & ~PAGE_MASK));
+          buf[i] = this.bytes()[Number(e.p.hostOff + (cur & PAGE_MASK))];
+        }
+        this.fillTlb(sp[0].base, false);
+        return new DataView(buf.buffer).getUint32(0, true);
+      },
+      store_u32: (va, v) => {
+        this.cCalls.stores++;
+        const sp = this.checkSpan(va, 4, true);
+        if (!sp) return;
+        const buf = new Uint8Array(4);
+        new DataView(buf.buffer).setUint32(0, v >>> 0, true);
+        for (let i = 0; i < 4; i++) {
+          const cur = va + BigInt(i);
+          const e = sp.find((x) => x.base === (cur & ~PAGE_MASK));
+          this.bytes()[Number(e.p.hostOff + (cur & PAGE_MASK))] = buf[i];
+          this.writesByPage.set(e.base, (this.writesByPage.get(e.base) || 0) + 1);
+        }
+        this.fillTlb(sp[0].base, true);
+      },
+    };
+    if (isD) {
+      resolver.tlb_r_base = () => this.tlbRBase;
+      resolver.tlb_w_base = () => this.tlbWBase;
+      resolver.tlb_valid = () => this.tlbValid;
+      return { kwfex_guestva: resolver, kwfex_guestva_backing: { mem: this.memory } };
+    }
+    return { kwfex_guestva: resolver };
+  }
+}
+
+function surfaceSpanBytes(s) {
+  return Math.abs(s.stride) * (s.height - 1) + s.width * 4;
+}
+function row0Offset(s) {
+  return s.stride >= 0 ? 0 : Math.abs(s.stride) * (s.height - 1);
+}
+function writeSurface(dv, off, s, bitsVa = 0n) {
+  dv.setBigUint64(off + 0, bitsVa, true);
+  dv.setInt32(off + 8, s.width, true);
+  dv.setInt32(off + 12, s.height, true);
+  dv.setInt32(off + 16, s.stride, true);
+  dv.setUint32(off + 20, s.bitCount ?? 32, true);
+  dv.setUint32(off + 24, s.compression ?? BI_RGB, true);
+  dv.setUint32(off + 28, s.redMask ?? 0, true);
+  dv.setUint32(off + 32, s.greenMask ?? 0, true);
+  dv.setUint32(off + 36, s.blueMask ?? 0, true);
+  dv.setUint8(off + 40, s.redShift ?? 16);
+  dv.setUint8(off + 41, s.greenShift ?? 8);
+  dv.setUint8(off + 42, s.blueShift ?? 0);
+  dv.setUint8(off + 43, s.redLen ?? 8);
+  dv.setUint8(off + 44, s.greenLen ?? 8);
+  dv.setUint8(off + 45, s.blueLen ?? 8);
+  dv.setUint16(off + 46, 0, true);
+}
+function writeReqStruct(dv, off, c) {
+  dv.setUint32(off + 0, MAGIC, true);
+  dv.setUint32(off + 4, VERSION, true);
+  dv.setUint32(off + 8, c.variant, true);
+  dv.setUint32(off + 12, c.rects.length, true);
+  dv.setBigUint64(off + 16, 0n, true);
+  dv.setInt32(off + 24, c.offsetX ?? 0, true);
+  dv.setInt32(off + 28, c.offsetY ?? 0, true);
+  dv.setUint8(off + 32, c.blendOp ?? AC_SRC_OVER);
+  dv.setUint8(off + 33, c.blendFlags ?? 0);
+  dv.setUint8(off + 34, c.constAlpha ?? 255);
+  dv.setUint8(off + 35, c.alphaFormat ?? 0);
+  dv.setUint32(off + 36, 0, true);
+  writeSurface(dv, off + 40, c.dst, c.dstVa ?? 0n);
+  writeSurface(dv, off + 88, c.src, c.srcVa ?? 0n);
+}
+function populateWasmReq(inst, c) {
+  const mem = new Uint8Array(inst.exports.memory.buffer);
+  const dv = new DataView(mem.buffer);
+  const reqPtr = inst.exports.kwfex_wbi_req_ptr();
+  writeReqStruct(dv, reqPtr, c);
+  const rp = inst.exports.kwfex_wbi_rects_ptr();
+  for (let i = 0; i < c.rects.length; i++) {
+    dv.setInt32(rp + i * 16 + 0, c.rects[i][0], true);
+    dv.setInt32(rp + i * 16 + 4, c.rects[i][1], true);
+    dv.setInt32(rp + i * 16 + 8, c.rects[i][2], true);
+    dv.setInt32(rp + i * 16 + 12, c.rects[i][3], true);
+  }
+}
+function runNativeOracle(c, dstInit, srcInit) {
+  const ds = surfaceSpanBytes(c.dst);
+  const ss = surfaceSpanBytes(c.src);
+  const header = Buffer.alloc(136);
+  const dv = new DataView(header.buffer, header.byteOffset, header.byteLength);
+  writeReqStruct(dv, 0, c);
+  const rectsBuf = Buffer.alloc(c.rects.length * 16);
+  for (let i = 0; i < c.rects.length; i++) {
+    rectsBuf.writeInt32LE(c.rects[i][0], i * 16 + 0);
+    rectsBuf.writeInt32LE(c.rects[i][1], i * 16 + 4);
+    rectsBuf.writeInt32LE(c.rects[i][2], i * 16 + 8);
+    rectsBuf.writeInt32LE(c.rects[i][3], i * 16 + 12);
+  }
+  const meta = Buffer.alloc(16);
+  meta.writeUInt32LE(ss, 0);
+  meta.writeUInt32LE(ds, 4);
+  meta.writeUInt32LE(row0Offset(c.src), 8);
+  meta.writeUInt32LE(row0Offset(c.dst), 12);
+  const res = spawnSync(nativeBin, [], { input: Buffer.concat([header, meta, rectsBuf, srcInit, dstInit]), maxBuffer: 16 * 1024 * 1024 });
+  if (res.status !== 0) {
+    throw new Error(`native oracle failed rc=${res.status} stderr=${res.stderr?.toString()}`);
+  }
+  const rc = res.stdout.readUInt32LE(0);
+  assert.equal(rc, 0, `native oracle returned ${rc} for ${c.name}`);
+  return new Uint8Array(res.stdout.subarray(4, 4 + ds));
+}
+function statsVec(inst) {
+  return {
+    inline_read_hits: Number(inst.exports.kwfex_inline_stats(0)),
+    inline_write_hits: Number(inst.exports.kwfex_inline_stats(1)),
+    slow_path_fills: Number(inst.exports.kwfex_inline_stats(2)),
+    code_page_slow_writes: Number(inst.exports.kwfex_inline_stats(3)),
+    cross_page_slow_ops: Number(inst.exports.kwfex_inline_stats(4)),
+    overflow_faults: Number(inst.exports.kwfex_inline_stats(5)),
+  };
+}
+
+let checks = 0;
+const ok = (cond, msg) => { assert.ok(cond, msg); checks++; };
+
+const modC = new WebAssembly.Module(readFileSync(modeCPath));
+const modD64 = new WebAssembly.Module(readFileSync(modeD64Path));
+const modD32 = new WebAssembly.Module(readFileSync(modeD32Path));
+
+const CASES = [
+  {
+    name: "8888_td_alpha_255",
+    variant: VARIANT_8888,
+    dst: { width: 32, height: 16, stride: 144 },
+    src: { width: 32, height: 16, stride: 128 },
+    rects: [[2, 1, 20, 9], [10, 8, 30, 15]],
+    offsetX: 1, offsetY: 0, constAlpha: 255, alphaFormat: AC_SRC_ALPHA,
+    dstVa: 0x00007fffff430000n, srcVa: 0x000055555f050000n,
+  },
+  {
+    name: "8888_bu_alpha_137",
+    variant: VARIANT_8888,
+    dst: { width: 28, height: 14, stride: -124 },
+    src: { width: 28, height: 14, stride: -120 },
+    rects: [[1, 2, 18, 12]],
+    offsetX: 3, offsetY: 1, constAlpha: 137, alphaFormat: AC_SRC_ALPHA,
+    dstVa: 0x00007fffff433f00n, srcVa: 0x000055555f058f00n,
+  },
+  {
+    name: "8888_mixed_const_alpha",
+    variant: VARIANT_8888,
+    dst: { width: 24, height: 12, stride: 104 },
+    src: { width: 24, height: 12, stride: 100 },
+    rects: [[0, 0, 24, 12]],
+    offsetX: 0, offsetY: 0, constAlpha: 96, alphaFormat: 0,
+    dstVa: 0x00007fffff440800n, srcVa: 0x000055555f060800n,
+  },
+  {
+    name: "8888_bf_no_src_alpha",
+    variant: VARIANT_8888,
+    dst: { width: 20, height: 10, stride: -84 },
+    src: { width: 20, height: 10, stride: -84, compression: BI_BITFIELDS },
+    rects: [[2, 1, 17, 9]],
+    offsetX: 1, offsetY: 1, constAlpha: 180, alphaFormat: 0,
+    dstVa: 0x00007fffff452000n, srcVa: 0x000055555f072000n,
+  },
+  {
+    name: "32_888_td_alpha",
+    variant: VARIANT_32,
+    dst: { width: 30, height: 12, stride: 132, compression: BI_BITFIELDS, redShift: 16, greenShift: 8, blueShift: 0, redLen: 8, greenLen: 8, blueLen: 8 },
+    src: { width: 30, height: 12, stride: 120, compression: BI_RGB },
+    rects: [[3, 2, 27, 10]],
+    offsetX: 1, offsetY: 0, constAlpha: 200, alphaFormat: AC_SRC_ALPHA,
+    dstVa: 0x00007fffff460000n, srcVa: 0x000055555f080000n,
+  },
+  {
+    name: "32_565_masks_bu",
+    variant: VARIANT_32,
+    dst: { width: 22, height: 10, stride: -96, compression: BI_BITFIELDS, redShift: 11, greenShift: 5, blueShift: 0, redLen: 5, greenLen: 6, blueLen: 5 },
+    src: { width: 22, height: 10, stride: 88, compression: BI_RGB },
+    rects: [[1, 1, 20, 9]],
+    offsetX: 0, offsetY: 0, constAlpha: 160, alphaFormat: AC_SRC_ALPHA,
+    dstVa: 0x00007fffff474000n, srcVa: 0x000055555f094000n,
+  },
+  {
+    name: "32_z2_live_temp_src_neg_off",
+    variant: VARIANT_32,
+    dst: { width: 64, height: 64, stride: 256, compression: BI_BITFIELDS, redShift: 0, greenShift: 8, blueShift: 16, redLen: 8, greenLen: 8, blueLen: 8 },
+    src: { width: 49, height: 51, stride: 196, compression: BI_RGB },
+    rects: [[7, 5, 56, 56]],
+    offsetX: -7, offsetY: -5, constAlpha: 255, alphaFormat: AC_SRC_ALPHA,
+    /* Exact Z2 #112 non-page-aligned high VAs spanning 4+ scattered noncontiguous 4 KiB pages! */
+    dstVa: 0x00007fffff430000n, srcVa: 0x000055555f05e900n,
+  },
+  {
+    name: "8888_noncontig_scattered_5pages_td",
+    variant: VARIANT_8888,
+    dst: { width: 128, height: 40, stride: 512 },
+    src: { width: 128, height: 40, stride: 512 },
+    rects: [[0, 0, 128, 40]],
+    offsetX: 0, offsetY: 0, constAlpha: 173, alphaFormat: AC_SRC_ALPHA,
+    dstVa: 0x00007ffff0000800n, srcVa: 0x0000555500000800n,
+  },
+];
+
+const caseReports = [];
+for (let ci = 0; ci < CASES.length; ci++) {
+  const c = CASES[ci];
+  const ds = surfaceSpanBytes(c.dst);
+  const ss = surfaceSpanBytes(c.src);
+  const dstInit = new Uint8Array(ds);
+  const srcInit = new Uint8Array(ss);
+  fillPattern(dstInit, 0x1001 + ci * 17);
+  fillPattern(srcInit, 0x2003 + ci * 29);
+
+  const expected = runNativeOracle(c, dstInit, srcInit);
+  const expectedHash = sha256(expected);
+
+  const dstBase = c.dstVa;
+  const srcBase = c.srcVa;
+  const dstLo = c.dst.stride >= 0 ? dstBase : dstBase + BigInt(c.dst.height - 1) * BigInt(c.dst.stride);
+  const srcLo = c.src.stride >= 0 ? srcBase : srcBase + BigInt(c.src.height - 1) * BigInt(c.src.stride);
+
+  let warmReadHits = 0, warmWriteHits = 0, pageCountDst = 0, pageCountSrc = 0;
+  for (const [label, mod, isD] of [["C", modC, false], ["D_UP64", modD64, true], ["D_UP32", modD32, true]]) {
+    const host = new MockKwemuHost({ isMemory64: label !== "D_UP32", pages: 96 });
+    const dSpan = host.mapSurfacePages(dstBase, c.dst, { gapPages: 1n });
+    const sSpan = host.mapSurfacePages(srcBase, c.src, { gapPages: 1n });
+    pageCountDst = dSpan.pages;
+    pageCountSrc = sSpan.pages;
+    host.writeGuestBytes(dstLo, dstInit);
+    host.writeGuestBytes(srcLo, srcInit);
+
+    const inst = new WebAssembly.Instance(mod, host.imports(isD));
+    populateWasmReq(inst, c);
+    inst.exports.kwfex_guestva_reset_fault();
+    const rcCold = inst.exports.kwfex_wbi_dispatch_req(dstBase, srcBase);
+    const faultCold = inst.exports.kwfex_guestva_fault_code();
+    ok(rcCold === 0 && faultCold === 0, `${c.name} [${label}] cold rc=${rcCold} fault=${faultCold}`);
+    const outCold = host.readGuestBytes(dstLo, ds);
+    ok(sha256(outCold) === expectedHash, `${c.name} [${label}] cold parity mismatch`);
+
+    if (isD) {
+      /* Warm re-dispatch over the EXACT same scattered noncontiguous pages -> ZERO per-access C imports! */
+      host.writeGuestBytes(dstLo, dstInit);
+      host.resetCounters();
+      inst.exports.kwfex_inline_reset_stats();
+      inst.exports.kwfex_guestva_reset_fault();
+      const rcWarm = inst.exports.kwfex_wbi_dispatch_req(dstBase, srcBase);
+      const faultWarm = inst.exports.kwfex_guestva_fault_code();
+      const st = statsVec(inst);
+      ok(rcWarm === 0 && faultWarm === 0, `${c.name} [${label}] warm rc=${rcWarm} fault=${faultWarm}`);
+      ok(sha256(host.readGuestBytes(dstLo, ds)) === expectedHash, `${c.name} [${label}] warm parity mismatch`);
+      ok(st.inline_read_hits > 0 && st.inline_write_hits > 0, `${c.name} [${label}] expected warm inline hits, got ${JSON.stringify(st)}`);
+      ok(host.cCalls.loads === 0 && host.cCalls.stores === 0 && host.cCalls.status === 0,
+        `${c.name} [${label}] warm hit MUST make 0 C imports (got ${JSON.stringify(host.cCalls)})`);
+      if (label === "D_UP64") { warmReadHits = st.inline_read_hits; warmWriteHits = st.inline_write_hits; }
+    }
+  }
+  caseReports.push({
+    name: c.name,
+    sha256: expectedHash,
+    dstPages: pageCountDst,
+    srcPages: pageCountSrc,
+    warmUp64ReadHits: warmReadHits,
+    warmUp64WriteHits: warmWriteHits,
+  });
+}
+
+/* Safety Test 1: code_flag=1<<63 on destination page MUST route write to C slow path (never masked!). */
+{
+  const c = CASES[0];
+  const host = new MockKwemuHost({ isMemory64: true, pages: 64 });
+  const dstBase = c.dstVa, srcBase = c.srcVa;
+  host.mapSurfacePages(dstBase, c.dst);
+  host.mapSurfacePages(srcBase, c.src);
+  const dstInit = new Uint8Array(surfaceSpanBytes(c.dst));
+  const srcInit = new Uint8Array(surfaceSpanBytes(c.src));
+  fillPattern(dstInit, 0x77); fillPattern(srcInit, 0x88);
+  host.writeGuestBytes(dstBase, dstInit);
+  host.writeGuestBytes(srcBase, srcInit);
+  host.markCodePage(dstBase);
+  /* Pre-warm source read TLB so only destination code-page writes go slow. */
+  host.fillTlb(srcBase & ~PAGE_MASK, false);
+  const inst = new WebAssembly.Instance(modD64, host.imports(true));
+  populateWasmReq(inst, c);
+  inst.exports.kwfex_inline_reset_stats();
+  inst.exports.kwfex_guestva_reset_fault();
+  const rc = inst.exports.kwfex_wbi_dispatch_req(dstBase, srcBase);
+  const st = statsVec(inst);
+  const expected = runNativeOracle(c, dstInit, srcInit);
+  ok(rc === 0 && inst.exports.kwfex_guestva_fault_code() === 0, "code_flag write completes cleanly");
+  ok(st.inline_write_hits === 0 && st.code_page_slow_writes > 0 && host.cCalls.stores > 0,
+    `code_flag write MUST miss inline & route to C slow path (got ${JSON.stringify({ st, cCalls: host.cCalls })})`);
+  ok(sha256(host.readGuestBytes(dstBase, dstInit.length)) === sha256(expected), "code_flag write byte-exact");
+}
+
+/* Safety Test 2: COW_RO destination page stops with 0 writes to COW_RO page and fault code 4. */
+{
+  const c = CASES[7]; /* 5-page surface */
+  const host = new MockKwemuHost({ isMemory64: true, pages: 96 });
+  const dstBase = c.dstVa, srcBase = c.srcVa;
+  const cowPage = (dstBase + 2n * PAGE_SIZE) & ~PAGE_MASK;
+  host.mapSurfacePages(dstBase, c.dst, {
+    overrideFn: (p) => (p === cowPage ? { cowRo: true } : {}),
+  });
+  host.mapSurfacePages(srcBase, c.src);
+  const dstInit = new Uint8Array(surfaceSpanBytes(c.dst));
+  const srcInit = new Uint8Array(surfaceSpanBytes(c.src));
+  fillPattern(dstInit, 0x31); fillPattern(srcInit, 0x42);
+  host.writeGuestBytes(dstBase, dstInit);
+  host.writeGuestBytes(srcBase, srcInit);
+  const inst = new WebAssembly.Instance(modD64, host.imports(true));
+  populateWasmReq(inst, c);
+  inst.exports.kwfex_guestva_reset_fault();
+  inst.exports.kwfex_wbi_dispatch_req(dstBase, srcBase);
+  const fault = inst.exports.kwfex_guestva_fault_code();
+  ok(fault === ST_COW_RO, `COW_RO fault expected ${ST_COW_RO}, got ${fault}`);
+  ok((host.writesByPage.get(cowPage) || 0) === 0, "COW_RO page must receive 0 writes");
+  const lastPage = (dstBase + BigInt(surfaceSpanBytes(c.dst) - 1)) & ~PAGE_MASK;
+  ok((host.writesByPage.get(lastPage) || 0) === 0, "page after COW_RO fault must receive 0 writes");
+}
+
+/* Safety Test 3: Untouched PROT_NONE/unmapped middle pages outside clipped rects -> 0 accesses & byte-exact! */
+{
+  const c = {
+    name: "clipped_untouched_hole",
+    variant: VARIANT_8888,
+    dst: { width: 64, height: 64, stride: 256 },
+    src: { width: 64, height: 64, stride: 256 },
+    rects: [[0, 0, 16, 4]], /* touches ONLY page 0! */
+    offsetX: 0, offsetY: 0, constAlpha: 180, alphaFormat: AC_SRC_ALPHA,
+    dstVa: 0x00007fffff500000n, srcVa: 0x000055555f100000n,
+  };
+  const host = new MockKwemuHost({ isMemory64: true, pages: 64 });
+  const dstInit = new Uint8Array(surfaceSpanBytes(c.dst));
+  const srcInit = new Uint8Array(surfaceSpanBytes(c.src));
+  fillPattern(dstInit, 0x55); fillPattern(srcInit, 0x66);
+  /* Map ONLY page 0 of dst and src; pages 1..3 remain COMPLETELY UNMAPPED! */
+  host.mapPage(c.dstVa);
+  host.mapPage(c.srcVa);
+  host.writeGuestBytes(c.dstVa, dstInit.subarray(0, 4096));
+  host.writeGuestBytes(c.srcVa, srcInit.subarray(0, 4096));
+  const expected = runNativeOracle(c, dstInit, srcInit);
+  const inst = new WebAssembly.Instance(modD64, host.imports(true));
+  populateWasmReq(inst, c);
+  inst.exports.kwfex_guestva_reset_fault();
+  const rc = inst.exports.kwfex_wbi_dispatch_req(c.dstVa, c.srcVa);
+  ok(rc === 0 && inst.exports.kwfex_guestva_fault_code() === 0, "clipped op ignores unmapped untouched pages");
+  ok(sha256(host.readGuestBytes(c.dstVa, 4096)) === sha256(expected.subarray(0, 4096)), "clipped untouched-hole byte-exact");
+  ok(!host.accessedPages.has(c.dstVa + PAGE_SIZE), "untouched page 1 must have 0 accesses");
+}
+
+/* Safety Test 4: Overflow VA rejected with 0 writes. */
+{
+  const c = CASES[0];
+  const host = new MockKwemuHost({ isMemory64: true, pages: 64 });
+  const inst = new WebAssembly.Instance(modD64, host.imports(true));
+  populateWasmReq(inst, c);
+  const rc = inst.exports.kwfex_wbi_dispatch_req(0xfffffffffffffff8n, c.srcVa);
+  ok(rc === 3 && host.cCalls.loads === 0 && host.cCalls.stores === 0, "overflow VA rejected before any access");
+}
+
+const report = {
+  schema: "kwfex.wine-win32u-inline-cd.report.v1",
+  evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+  liveLinuxIntegration: false,
+  checks,
+  cases: caseReports,
+};
+writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
+console.log(`PASS [H3_WINE_DIB_INLINE_CD] checks=${checks} cases=${caseReports.length}/${CASES.length} liveLinuxIntegration=false`);

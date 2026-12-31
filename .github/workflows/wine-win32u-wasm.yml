@@ -435,6 +435,27 @@ jobs:
             "$RUNNER_TEMP/ge_staging/patches" \
             "$OUT/ge-proton-patch-audit.json"
 
+          # Overlay the 3 exact C1 #114 (18296263967) protonprep-patched files (dc.c, dibdrv.h, dib.c)
+          # BEFORE building so ALL 6/6 compiled TUs match C1's GE-Proton11-20 win32u.so 100% verbatim!
+          C1_ZIP="$RUNNER_TEMP/c1_source_overlay.zip"
+          C1_DIR="$RUNNER_TEMP/c1_source_overlay"
+          APPLIED_OVERLAY=0
+          if gh api "repos/wasys-dev/kwfex/actions/artifacts/18296263967/zip" > "$C1_ZIP" 2>"$RUNNER_TEMP/c1_dl.err"; then
+            mkdir -p "$C1_DIR"
+            python3 -m zipfile -e "$C1_ZIP" "$C1_DIR"
+            rm -f "$C1_ZIP"
+            for rel in "dlls/win32u/dibdrv/dc.c" "dlls/win32u/dibdrv/dibdrv.h" "dlls/win32u/dib.c"; do
+              c1_src="$C1_DIR/source-overlay/wine/$rel"
+              test -f "$c1_src"
+              cp "$c1_src" "$WINE/$rel"
+              echo "C1_OVERLAY_APPLIED $rel sha256=$(sha256sum "$WINE/$rel" | awk '{print $1}')"
+            done
+            APPLIED_OVERLAY=3
+          else
+            echo "C1_OVERLAY_DOWNLOAD_FAILED: $(cat "$RUNNER_TEMP/c1_dl.err")"
+            exit 1
+          fi
+
           chmod +x "$SRC/dibdrv-lib/build_dibdrv_lib.sh"
           SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasip1"
           test -d "$SYS_INC" || SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasi"
@@ -481,18 +502,13 @@ jobs:
           python3 -m json.tool "$SRC/wine_dib_guestva_boundary.json" > /dev/null
           echo "GUESTVA_BOUNDARY_SPEC_OK=1"
 
-          # Reconcile against C1 #114 completed GE-Proton11-20 source/pair artifact 18296263967!
-          C1_ZIP="$RUNNER_TEMP/c1_source_overlay.zip"
-          C1_DIR="$RUNNER_TEMP/c1_source_overlay"
-          if gh api "repos/wasys-dev/kwfex/actions/artifacts/18296263967/zip" > "$C1_ZIP" 2>"$RUNNER_TEMP/c1_dl.err"; then
-            mkdir -p "$C1_DIR"
-            python3 -m zipfile -e "$C1_ZIP" "$C1_DIR"
-            rm -f "$C1_ZIP"
-            python3 - "$WINE" "$C1_DIR" "$OUT/ge-proton-c1-reconciliation.json" <<'PY'
+          # Verify 7/7 exact file parity against C1 #114 (18296263967) after applying the 3 protonprep files!
+          python3 - "$WINE" "$C1_DIR" "$OUT/ge-proton-c1-reconciliation.json" "$APPLIED_OVERLAY" <<'PY'
           import hashlib, json, pathlib, sys
-          raw_wine = pathlib.Path(sys.argv[1])
+          wine_dir = pathlib.Path(sys.argv[1])
           c1_dir = pathlib.Path(sys.argv[2])
           out_json = pathlib.Path(sys.argv[3])
+          applied = int(sys.argv[4])
           targets = [
               "dlls/win32u/dibdrv/primitives.c",
               "dlls/win32u/dibdrv/bitblt.c",
@@ -503,51 +519,35 @@ jobs:
               "dlls/win32u/dib.c",
           ]
           def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
-          c1_files = list(c1_dir.rglob("*.c")) + list(c1_dir.rglob("*.h")) + list(c1_dir.rglob("*.diff")) + list(c1_dir.rglob("*.patch"))
-          c1_diff_names = sorted(str(p.relative_to(c1_dir)) for p in c1_dir.rglob("*") if p.is_file() and any(k in p.name.lower() for k in ("diff", "patch", "manifest", "applied")))
+          c1_files = list(c1_dir.rglob("*.c")) + list(c1_dir.rglob("*.h"))
           matches, diffs, missing = [], [], []
           for rel in targets:
-              rp = raw_wine / rel
-              rsha = sha(rp) if rp.exists() else None
+              wp = wine_dir / rel
+              wsha = sha(wp) if wp.exists() else None
               found = [p for p in c1_files if str(p).endswith(rel)]
               if not found:
-                  missing.append({"file": rel, "raw_sha256": rsha})
+                  missing.append({"file": rel, "wine_sha256": wsha})
               else:
-                  cp = found[0]
-                  csha = sha(cp)
-                  entry = {"file": rel, "raw_sha256": rsha, "c1_sha256": csha, "c1_path": str(cp.relative_to(c1_dir))}
-                  if rsha == csha: matches.append(entry)
+                  csha = sha(found[0])
+                  entry = {"file": rel, "wine_sha256": wsha, "c1_sha256": csha, "c1_path": str(found[0].relative_to(c1_dir))}
+                  if wsha == csha: matches.append(entry)
                   else: diffs.append(entry)
-          # Also check any applied diff file mentioning dibdrv/ or dib.c
-          diff_hits = []
-          for p in c1_dir.rglob("*"):
-              if p.is_file() and p.suffix in (".diff", ".patch") and p.stat().st_size < 16_000_000:
-                  txt = p.read_text(errors="replace")
-                  touched = [t for t in targets if t in txt]
-                  if touched:
-                      diff_hits.append({"file": str(p.relative_to(c1_dir)), "sha256": sha(p), "mentions": touched})
           rep = {
               "schema": "kwfex.ge-proton11-20.c1-reconciliation.v1",
               "c1_artifact_id": 18296263967,
-              "status": "reconciled",
+              "dibdrv_patches_applied": applied,
+              "overlaid_files": ["dlls/win32u/dibdrv/dc.c", "dlls/win32u/dibdrv/dibdrv.h", "dlls/win32u/dib.c"],
+              "status": "exact_match" if (len(matches) == len(targets) and not diffs and not missing) else "mismatch",
               "exact_file_matches": matches,
               "exact_file_diffs": diffs,
-              "not_individually_present_in_overlay": missing,
-              "c1_diff_patch_mentions": diff_hits,
-              "c1_index_sample": c1_diff_names[:40],
+              "missing": missing,
           }
           out_json.write_text(json.dumps(rep, indent=2) + "\n")
-          print(f"C1_RECONCILE_OK matches={len(matches)} diffs={len(diffs)} missing={len(missing)} diff_mentions={len(diff_hits)}")
-          for d in diffs:
-              print(f"  DIFF: {d['file']} raw={d['raw_sha256'][:12]} c1={d['c1_sha256'][:12]}")
-          for h in diff_hits:
-              print(f"  DIFF_FILE: {h['file']} -> {h['mentions']}")
+          print(f"C1_RECONCILE_OK matches={len(matches)} diffs={len(diffs)} missing={len(missing)} overlaid={applied}")
+          if rep["status"] != "exact_match":
+              raise SystemExit(f"expected 7/7 exact match with C1 #114, got diffs={diffs} missing={missing}")
           PY
-            rm -rf "$C1_DIR"
-          else
-            echo "C1_RECONCILE_SKIPPED: $(cat "$RUNNER_TEMP/c1_dl.err")"
-            python3 -c 'import json; json.dump({"status":"download_unavailable","c1_artifact_id":18296263967}, open("'"$OUT/ge-proton-c1-reconciliation.json"'","w"))'
-          fi
+          rm -rf "$C1_DIR"
 
           cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/audit_ge_proton_patches.py" \
@@ -562,5 +562,156 @@ jobs:
         with:
           name: ge-proton11-20-win32u-dibdrv-wasm-${{ github.sha }}
           path: ${{ runner.temp }}/ge_dibdrv_out/
+          retention-days: 14
+          if-no-files-found: warn
+
+  wine-win32u-inline-cd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install clang-22/lld-22/wabt/gcc/python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          node -v
+
+      - name: Emit & verify Mode C + Mode D (UP64/UP32) Wine 11.0 DIB Wasm via Z3 #115 (18296839906)
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SRC="thunk/wine/win32u-wasm"
+          ICD="$SRC/inline-cd"
+          OUT="$RUNNER_TEMP/inline_cd_out"
+          WINE_SHA="db11d0fe6a169c457e23d007e20404643d067aa8"
+          mkdir -p "$RUNNER_TEMP/wine_src" "$RUNNER_TEMP/z3_inline" "$OUT/generated" "$OUT/license"
+
+          node --check "$ICD/build_raw_wine_guestva.mjs"
+          node --check "$ICD/test_wine_dib_inline_parity.mjs"
+
+          # 1. Fetch pinned Z3 #115 generic inline paged FastMem (D) emitter artifact (18296839906)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18296839906/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
+          rm -f "$RUNNER_TEMP/z3_inline.zip"
+          Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
+          echo "Z3_EMITTER_DIR=$Z3_DIR"
+          test -f "$Z3_DIR/guestva_inline_emitter.mjs"
+          test -f "$Z3_DIR/tlb_layout_v1.json"
+          test -f "$Z3_DIR/tlb_layout_up32_v1.json"
+
+          # 2. Fetch pinned Wine 11.0 primitives.c + COPYING.LIB and extract verbatim-math GuestVA subset
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/dlls/win32u/dibdrv/primitives.c" \
+            -o "$RUNNER_TEMP/wine_src/primitives.c"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/COPYING.LIB" \
+            -o "$RUNNER_TEMP/wine_src/COPYING.LIB"
+
+          python3 "$ICD/extract_wine_blend_guestva.py" \
+            "$RUNNER_TEMP/wine_src/primitives.c" \
+            "$RUNNER_TEMP/wine_src/COPYING.LIB" \
+            "$OUT/generated/wine_dib_blend_guestva.inc" \
+            "$OUT/inline-provenance.json"
+
+          # Also extract unmodified subset for matched native GCC & Clang ground-truth oracles
+          python3 "$SRC/extract_wine_blend.py" \
+            "$RUNNER_TEMP/wine_src/primitives.c" \
+            "$RUNNER_TEMP/wine_src/COPYING.LIB" \
+            "$OUT/generated/wine_dib_blend_subset.inc" \
+            "$OUT/oracle-provenance.json"
+
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/inline_oracle_gcc"
+          clang-22 -std=c11 -O2 -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/inline_oracle_clang"
+
+          # 3. Compile GuestVA-marked Wine unit -> raw memidx=1 Wasm -> Z3 Mode C & Mode D (UP64 + UP32)
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+            -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC" -I"$OUT/generated" \
+            -c "$ICD/wine_dib_inline_unit.c" -o "$RUNNER_TEMP/wine_dib_inline_unit.o"
+
+          wasm-ld-22 --no-entry --gc-sections --allow-undefined --export-memory \
+            -z stack-size=65536 --initial-memory=524288 \
+            --export=kwfex_wbi_req_ptr \
+            --export=kwfex_wbi_rects_ptr \
+            --export=kwfex_wbi_max_rects \
+            --export=kwfex_wbi_abi_version \
+            --export=kwfex_wbi_call_count \
+            --export=kwfex_wbi_last_status \
+            --export=kwfex_wbi_reset \
+            --export=kwfex_wbi_dispatch_req \
+            "$RUNNER_TEMP/wine_dib_inline_unit.o" \
+            -o "$RUNNER_TEMP/wine_dib_clang.wasm"
+
+          node "$ICD/build_raw_wine_guestva.mjs" \
+            "$Z3_DIR/guestva_inline_emitter.mjs" \
+            "$RUNNER_TEMP/wine_dib_clang.wasm" \
+            "$OUT/wine_dib_raw.wasm"
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --out-c "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            --report "$OUT/emit-report-up64.json" \
+            --counters
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            --report "$OUT/emit-report-up32.json" \
+            --counters
+
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_c.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64.wasm"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32.wasm"
+          echo "INLINE_CD_WASM_VALIDATE_OK=1"
+
+          # 4. Verify 3-way parity (Native GCC/Clang == Mode C == Mode D UP64 & UP32) across scattered noncontiguous pages!
+          node "$ICD/test_wine_dib_inline_parity.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
+            "$OUT/inline-cd-parity-gcc.json"
+
+          node "$ICD/test_wine_dib_inline_parity.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            "$RUNNER_TEMP/inline_oracle_clang" \
+            "$OUT/inline-cd-parity-clang.json"
+
+          cp "$RUNNER_TEMP/wine_src/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
+          cp "$ICD/extract_wine_blend_guestva.py" "$ICD/wine_dib_inline_unit.c" \
+             "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
+             "$SRC/wine_dib_guestva_boundary.h" "$SRC/wine_dib_guestva_boundary.json" "$OUT/"
+          cp "$Z3_DIR/tlb_layout_v1.json" "$Z3_DIR/tlb_layout_up32_v1.json" "$OUT/"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload Wine 11 Mode C & D (inline paged FastMem) Wasm artifact (LGPL-2.1-or-later + MIT glue)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-inline-cd-${{ github.sha }}
+          path: ${{ runner.temp }}/inline_cd_out/
           retention-days: 14
           if-no-files-found: warn
