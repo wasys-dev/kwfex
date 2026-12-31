@@ -231,7 +231,7 @@ function callTextOracle(mode, w, h, textPx, dstBuf, maskBuf) {
 
 function callRbPal4Oracle(mode, w, h, sStride, payloadBuf, palBuf = null) {
   const hdr = Buffer.alloc(16);
-  hdr.writeUInt32LE(mode, 0); hdr.writeInt32LE(w, 4); hdr.writeInt32LE(h, 8); hdr.writeInt32LE(sStride, 12);
+  hdr.writeUInt32LE(mode, 0); hdr.writeInt32LE(w, 4); hdr.writeInt32LE(h, 8); hdr.writeUInt32LE(sStride >>> 0, 12);
   const parts = palBuf ? [hdr, palBuf, payloadBuf] : [hdr, payloadBuf];
   const res = spawnSync(rbPal4OracleBin, [], { input: Buffer.concat(parts), maxBuffer: 16 * 1024 * 1024 });
   assert.equal(res.status, 0, `rb_pal4 oracle failed mode=${mode} w=${w} h=${h}`);
