@@ -876,6 +876,56 @@ for (const [label, layout, isMem64] of variants) {
   const ms32V128 = measure(() => ex.portable_memset32_v128_guestva(vaMset32, msVal, 16384), 15, 60);
   ex.kwfex_inline_unbind_tlb();
 
+  /* 13. SIMD128 i8x16.swizzle Hex & Base64 encoders (0..65, 32 KiB, COW_RO/code_flag, alias). */
+  const encSrc = new Uint8Array(txtLen);
+  for (let i = 0; i < txtLen; i++) encSrc[i] = (i * 53 + (i >> 3) * 11 + 7) & 0xff;
+  h.writeBytes(vaTxtSrc, encSrc);
+  const hexExpFull = Buffer.from(Buffer.from(encSrc).toString("hex"), "ascii");
+  for (const len of [0, 1, 15, 16, 17, 32, 65, txtLen]) {
+    ok(ex.portable_hex_encode_v128_guestva(vaMset32, vaTxtSrc, len) === 0 &&
+       Buffer.compare(h.readBytes(vaMset32, len * 2), hexExpFull.subarray(0, len * 2)) === 0,
+      `${label}: hex_encode_v128 len=${len} bit-exact`);
+  }
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_hex_encode_v128_guestva(vaMset32 + 4n, vaMset32, 64) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: hex_encode_v128 alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_hex_encode_v128_guestva(vaSetCow, vaTxtSrc, 2 * 4096) === -5 &&
+     ex.portable_hex_encode_v128_guestva(vaSetCode, vaTxtSrc, 3 * 2048) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: hex_encode_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  for (const len of [0, 1, 2, 3, 4, 11, 12, 13, 15, 16, 24, 65, txtLen]) {
+    const b64Exp = Buffer.from(Buffer.from(encSrc.subarray(0, len)).toString("base64"), "ascii");
+    ok(ex.portable_base64_encode_v128_guestva(vaMset32, vaTxtSrc, len) === 0 &&
+       Buffer.compare(h.readBytes(vaMset32, b64Exp.length), b64Exp) === 0,
+      `${label}: base64_encode_v128 len=${len} bit-exact`);
+  }
+  const manBytes = new TextEncoder().encode("Man");
+  h.writeBytes(vaUtfStr + 4095n, manBytes);
+  ok(ex.portable_base64_encode_v128_guestva(vaMset32, vaUtfStr + 4095n, 3) === 0 &&
+     new TextDecoder().decode(h.readBytes(vaMset32, 4)) === "TWFu",
+    `${label}: base64_encode_v128 page-split "Man" == "TWFu"`);
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_base64_encode_v128_guestva(vaMset32 + 4n, vaMset32, 64) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: base64_encode_v128 alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_base64_encode_v128_guestva(vaSetCow, vaTxtSrc, 3 * 4096) === -5 &&
+     ex.portable_base64_encode_v128_guestva(vaSetCode, vaTxtSrc, 9 * 1024) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: base64_encode_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const hexScalar = measure(() => ex.portable_hex_encode_scalar_guestva(vaMset32, vaTxtSrc, txtLen), 15, 60);
+  const hexV128 = measure(() => ex.portable_hex_encode_v128_guestva(vaMset32, vaTxtSrc, txtLen), 15, 60);
+  const b64Scalar = measure(() => ex.portable_base64_encode_scalar_guestva(vaMset32, vaTxtSrc, txtLen), 15, 60);
+  const b64V128 = measure(() => ex.portable_base64_encode_v128_guestva(vaMset32, vaTxtSrc, txtLen), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -894,6 +944,8 @@ for (const [label, layout, isMem64] of variants) {
     asciiTolower_32k: { scalar: tolScalar, v128: tolV128, speedup: Number((tolScalar.medianUs / tolV128.medianUs).toFixed(2)) },
     utf8Ascii_32k: { scalar: utfScalar, v128: utfV128, speedup: Number((utfScalar.medianUs / utfV128.medianUs).toFixed(2)) },
     memset32_64k: { scalar: ms32Scalar, v128: ms32V128, speedup: Number((ms32Scalar.medianUs / ms32V128.medianUs).toFixed(2)) },
+    hexEncode_32k: { scalar: hexScalar, v128: hexV128, speedup: Number((hexScalar.medianUs / hexV128.medianUs).toFixed(2)) },
+    base64Encode_32k: { scalar: b64Scalar, v128: b64V128, speedup: Number((b64Scalar.medianUs / b64V128.medianUs).toFixed(2)) },
   };
 }
 
@@ -905,4 +957,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} utf8_32k=${summary.up64.utf8Ascii_32k.speedup}x/${summary.up32.utf8Ascii_32k.speedup}x memset32_64k=${summary.up64.memset32_64k.speedup}x/${summary.up32.memset32_64k.speedup}x pcm_cvt=${summary.up64.pcmI16ToF32_16k.speedup}x/${summary.up32.pcmI16ToF32_16k.speedup}x pcm_mix=${summary.up64.pcmMixF32ToI16_16k.speedup}x/${summary.up32.pcmMixF32ToI16_16k.speedup}x tolower=${summary.up64.asciiTolower_32k.speedup}x/${summary.up32.asciiTolower_32k.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} hex_32k=${summary.up64.hexEncode_32k.speedup}x/${summary.up32.hexEncode_32k.speedup}x b64_32k=${summary.up64.base64Encode_32k.speedup}x/${summary.up32.base64Encode_32k.speedup}x utf8_32k=${summary.up64.utf8Ascii_32k.speedup}x/${summary.up32.utf8Ascii_32k.speedup}x memset32_64k=${summary.up64.memset32_64k.speedup}x/${summary.up32.memset32_64k.speedup}x imports=12 fail_closed=true`);
