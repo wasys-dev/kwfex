@@ -212,7 +212,7 @@ for (const sz of SIZES) {
   const stride = w * 4, bytes = stride * h, pixels = w * h;
   const dstInit = new Uint8Array(bytes), srcInit = new Uint8Array(bytes);
   fillPattern(dstInit, 0x1010 ^ pixels); fillPattern(srcInit, 0x2020 ^ pixels);
-  const ops = { blend_8888: {}, blend_32: {}, solid_32: {}, solid_32_v128: {}, copy_rect_32: {}, rop_xor_32: {}, rop_xor_32_v128: {}, conv_555_8888: {}, conv_24_8888: {} };
+  const ops = { blend_8888: {}, blend_32: {}, solid_32: {}, solid_32_v128: {}, copy_rect_32: {}, rop_xor_32: {}, rop_xor_32_v128: {}, conv_555_8888: {}, conv_555_8888_v128: {}, conv_565_8888: {}, conv_24_8888: {} };
   const ref = {};
   const check = (op, digest, armName) => {
     if (!ref[op]) ref[op] = digest;
@@ -255,6 +255,11 @@ for (const sz of SIZES) {
       assert.equal(inst.exports.kwfex_f_convert_555_to_8888(w, h, stride, w * 2), 0);
       check("conv_555_8888", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
       ops.conv_555_8888[arm.name] = measure(() => inst.exports.kwfex_f_convert_555_to_8888(w, h, stride, w * 2), wu, it, pixels);
+      ops.conv_555_8888_v128[arm.name] = ops.conv_555_8888[arm.name];
+
+      assert.equal(inst.exports.kwfex_f_convert_565_to_8888(w, h, stride, w * 2, 11, 5, 0), 0);
+      check("conv_565_8888", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
+      ops.conv_565_8888[arm.name] = measure(() => inst.exports.kwfex_f_convert_565_to_8888(w, h, stride, w * 2, 11, 5, 0), wu, it, pixels);
 
       assert.equal(inst.exports.kwfex_f_convert_24_to_8888(w, h, stride, w * 3), 0);
       check("conv_24_8888", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
@@ -318,6 +323,18 @@ for (const sz of SIZES) {
         assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
         ops.conv_555_8888[arm.name] = measure(() => inst.exports.kwfex_z3e_convert_555_to_8888(DST_VA, SRC_VA, w, h, stride, w * 2), wu, it, pixels);
 
+        host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_convert_555_to_8888_v128(DST_VA, SRC_VA, w, h, stride, w * 2), 0);
+        check("conv_555_8888", sha256(host.readBytes(DST_VA, bytes)), `${arm.name}_v128`);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        ops.conv_555_8888_v128[arm.name] = measure(() => inst.exports.kwfex_z3e_convert_555_to_8888_v128(DST_VA, SRC_VA, w, h, stride, w * 2), wu, it, pixels);
+
+        host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_convert_565_to_8888(DST_VA, SRC_VA, w, h, stride, w * 2, 11, 5, 0), 0);
+        check("conv_565_8888", sha256(host.readBytes(DST_VA, bytes)), arm.name);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        ops.conv_565_8888[arm.name] = measure(() => inst.exports.kwfex_z3e_convert_565_to_8888(DST_VA, SRC_VA, w, h, stride, w * 2, 11, 5, 0), wu, it, pixels);
+
         host.cCalls = 0; host.bindCalls = 0;
         assert.equal(inst.exports.kwfex_z3e_convert_24_to_8888(DST_VA, SRC_VA, w, h, stride, w * 3), 0);
         check("conv_24_8888", sha256(host.readBytes(DST_VA, bytes)), arm.name);
@@ -374,9 +391,9 @@ for (const sz of SIZES) {
     }
   }
 
-  /* Annotate each arm with % of pure private Wasm ceiling (F_BULK for copy_rect_32, F_SIMD for solid_32_v128, F_SCALAR otherwise). */
+  /* Annotate each arm with % of pure private Wasm ceiling (F_BULK for copy_rect_32, F_SIMD for v128 ops, F_SCALAR otherwise). */
   for (const [op, row] of Object.entries(ops)) {
-    const refArm = op === "copy_rect_32" ? "F_BULK" : (op === "solid_32_v128" || op === "rop_xor_32_v128") ? "F_SIMD" : "F_SCALAR";
+    const refArm = op === "copy_rect_32" ? "F_BULK" : (op === "solid_32_v128" || op === "rop_xor_32_v128" || op === "conv_555_8888_v128") ? "F_SIMD" : "F_SCALAR";
     const refMed = row[refArm].medianUs;
     for (const v of Object.values(row)) {
       v.pctOfF = v.medianUs > 0 ? Number(((refMed / v.medianUs) * 100).toFixed(1)) : 0;
@@ -389,7 +406,7 @@ for (const sz of SIZES) {
 }
 
 const rep = {
-  schema: "kwfex.wine-multisize-ablation.v3",
+  schema: "kwfex.wine-multisize-ablation.v4",
   evidenceLabel: "v8_mock_tlb_and_private_wasm_ceiling_only",
   liveLinuxIntegration: false,
   warm_0_c_calls: true,
@@ -397,4 +414,4 @@ const rep = {
   results,
 };
 writeFileSync(outJson, `${JSON.stringify(rep, null, 2)}\n`);
-console.log("MULTISIZE_WINE_ABLATION_OK=1 sizes=3 ops=9 arms=11");
+console.log("MULTISIZE_WINE_ABLATION_OK=1 sizes=3 ops=11 arms=11");

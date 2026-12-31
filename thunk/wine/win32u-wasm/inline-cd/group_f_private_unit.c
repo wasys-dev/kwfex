@@ -152,6 +152,17 @@ uint32_t kwfex_f_convert_555_to_8888(int32_t w, int32_t h, int32_t d_stride, int
 }
 
 __attribute__((visibility("default")))
+uint32_t kwfex_f_convert_565_to_8888(int32_t w, int32_t h, int32_t d_stride, int32_t s_stride, int32_t r_shift, int32_t g_shift, int32_t b_shift) {
+  if (w <= 0 || h <= 0 || (uint64_t)d_stride * (uint64_t)h > F_BUF_CAP || (uint64_t)s_stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  for (int32_t y = 0; y < h; ++y) {
+    DWORD *dp = (DWORD *)(g_f_dst + (size_t)y * (size_t)d_stride);
+    const WORD *sp = (const WORD *)(g_f_src + (size_t)y * (size_t)s_stride);
+    for (int32_t x = 0; x < w; ++x) dp[x] = kwfex_wine_conv_565_to_8888_px(sp[x], r_shift, g_shift, b_shift);
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
 uint32_t kwfex_f_convert_24_to_8888(int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
   if (w <= 0 || h <= 0 || (uint64_t)d_stride * (uint64_t)h > F_BUF_CAP || (uint64_t)s_stride * (uint64_t)h > F_BUF_CAP) return 1u;
   for (int32_t y = 0; y < h; ++y) {

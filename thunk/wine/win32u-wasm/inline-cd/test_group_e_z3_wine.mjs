@@ -384,14 +384,15 @@ for (const cfg of [
     {
       const src16 = new Uint8Array(W * H * 2); fillPattern(src16, 0x5555);
       const src24 = new Uint8Array(W * H * 3); fillPattern(src24, 0x2424);
-      const exp555 = new Uint8Array(BYTES), exp565 = new Uint8Array(BYTES), exp24 = new Uint8Array(BYTES);
-      const dv16 = new DataView(src16.buffer), dvE555 = new DataView(exp555.buffer), dvE565 = new DataView(exp565.buffer), dvE24 = new DataView(exp24.buffer);
+      const exp555 = new Uint8Array(BYTES), exp565 = new Uint8Array(BYTES), expBgr565 = new Uint8Array(BYTES), exp24 = new Uint8Array(BYTES);
+      const dv16 = new DataView(src16.buffer), dvE555 = new DataView(exp555.buffer), dvE565 = new DataView(exp565.buffer), dvEBgr565 = new DataView(expBgr565.buffer), dvE24 = new DataView(exp24.buffer);
       for (let i = 0; i < W * H; i++) {
         const v = dv16.getUint16(i * 2, true);
         dvE555.setUint32(i * 4, ((v << 9) & 0xf80000) | ((v << 4) & 0x070000) | ((v << 6) & 0x00f800) | ((v << 1) & 0x000700) | ((v << 3) & 0x0000f8) | ((v >> 2) & 0x000007), true);
         const r5 = (v >> 11) & 0x1f, g6 = (v >> 5) & 0x3f, b5 = v & 0x1f;
         const r8 = (r5 << 3) | (r5 >> 2), g8 = (g6 << 2) | (g6 >> 4), b8 = (b5 << 3) | (b5 >> 2);
         dvE565.setUint32(i * 4, (r8 << 16) | (g8 << 8) | b8, true);
+        dvEBgr565.setUint32(i * 4, (b8 << 16) | (g8 << 8) | r8, true);
         dvE24.setUint32(i * 4, (src24[i * 3 + 2] << 16) | (src24[i * 3 + 1] << 8) | src24[i * 3], true);
       }
       host.writeBytes(SRC_VA, src16); host.writeBytes(DST_VA, dstInit);
@@ -400,6 +401,18 @@ for (const cfg of [
       assert.equal(inst.exports.kwfex_z3e_convert_555_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 2), 0);
       assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
       assert.equal(sha256(host.readBytes(DST_VA, BYTES)), sha256(exp555), `${cfg.name} convert_555_to_8888 parity`);
+      host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+      assert.equal(inst.exports.kwfex_z3e_convert_555_to_8888_v128(DST_VA, SRC_VA, W, H, STRIDE, W * 2), 0);
+      assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+      assert.equal(sha256(host.readBytes(DST_VA, BYTES)), sha256(exp555), `${cfg.name} convert_555_to_8888_v128 parity`);
+      host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+      assert.equal(inst.exports.kwfex_z3e_convert_565_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 2, 11, 5, 0), 0);
+      assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+      assert.equal(sha256(host.readBytes(DST_VA, BYTES)), sha256(exp565), `${cfg.name} convert_565_to_8888 (RGB) parity`);
+      host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+      assert.equal(inst.exports.kwfex_z3e_convert_565_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 2, 0, 5, 11), 0);
+      assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+      assert.equal(sha256(host.readBytes(DST_VA, BYTES)), sha256(expBgr565), `${cfg.name} convert_565_to_8888 (BGR) parity`);
       host.writeBytes(DST_VA, dstInit);
       assert.equal(inst.exports.kwfex_z3e_convert_16_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 2, 11, 5, 0, 5, 6, 5), 0);
       assert.equal(sha256(host.readBytes(DST_VA, BYTES)), sha256(exp565), `${cfg.name} convert_16(565)_to_8888 parity`);
@@ -443,11 +456,15 @@ for (const cfg of [
     hCow.mapScattered(DST_VA, BYTES, (p) => (p === ((DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK) ? { cowRo: true } : {}));
     const iCow = new WebAssembly.Instance(mod, hCow.imports(true));
     assert.equal(iCow.exports.kwfex_z3e_solid_32(DST_VA, W, H, STRIDE, 0, 0xdeadbeef), -5, `${cfg.name} COW_RO returns -5`);
+    assert.equal(iCow.exports.kwfex_z3e_convert_555_to_8888_v128(DST_VA, SRC_VA, W, H, STRIDE, W * 2), -5, `${cfg.name} convert_555_v128 COW_RO returns -5`);
+    assert.equal(iCow.exports.kwfex_z3e_convert_565_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 2, 11, 5, 0), -5, `${cfg.name} convert_565 COW_RO returns -5`);
 
     const hCode = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hCode.mapScattered(DST_VA, 4096, () => ({ codeMarked: true }));
     const iCode = new WebAssembly.Instance(mod, hCode.imports(true));
     assert.equal(iCode.exports.kwfex_z3e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), -6, `${cfg.name} code_flag returns -6`);
+    assert.equal(iCode.exports.kwfex_z3e_convert_555_to_8888_v128(DST_VA, SRC_VA, 8, 1, 32, 16), -6, `${cfg.name} convert_555_v128 code_flag returns -6`);
+    assert.equal(iCode.exports.kwfex_z3e_convert_565_to_8888(DST_VA, SRC_VA, 8, 1, 32, 16, 11, 5, 0), -6, `${cfg.name} convert_565 code_flag returns -6`);
 
     const hUnb = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hUnb.mapScattered(DST_VA, 4096); hUnb.tlbValid = 0;
@@ -461,6 +478,8 @@ for (const cfg of [
     hAlias.fillTlb(0x000055555f900000n, false);
     const iAlias = new WebAssembly.Instance(mod, hAlias.imports(true));
     assert.equal(iAlias.exports.kwfex_z3e_copy_rect_32(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 32), 1, `${cfg.name} alias_overlap rejected`);
+    assert.equal(iAlias.exports.kwfex_z3e_convert_555_to_8888_v128(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 16), 1, `${cfg.name} convert_555_v128 alias_overlap rejected`);
+    assert.equal(iAlias.exports.kwfex_z3e_convert_565_to_8888(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 16, 11, 5, 0), 1, `${cfg.name} convert_565 alias_overlap rejected`);
 
     /* Non-idempotent 2D Rect Mid-Blit COW & Demand-Page Transparent-Restart Tests! */
     const cowPage = (DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK;
@@ -579,7 +598,7 @@ for (const cfg of [
       assert.equal(inst2.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), -6, `${cfg.name} mid-blit code_flag returns -6`);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} mid-blit code_flag zero_partial_writes`);
     }
-    checks.push(`${cfg.name}:blend8888+blend32_888+blend32_bgr+solid32+copy32+warm0+cow_ro(-5)+code_flag(-6)+tlb_valid_0(-5)+alias_overlap+c2_abi+midblit_cow_restart+demand_src(-1)_restart+bottom_up_cow+midblit_code_flag(-6)`);
+    checks.push(`${cfg.name}:blend8888+blend32_888+blend32_bgr+solid32+copy32+conv555_v128+conv565_rgb_bgr+warm0+cow_ro(-5)+code_flag(-6)+tlb_valid_0(-5)+alias_overlap+c2_abi+midblit_cow_restart+demand_src(-1)_restart+bottom_up_cow+midblit_code_flag(-6)`);
   }
 }
 

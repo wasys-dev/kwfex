@@ -947,7 +947,7 @@ jobs:
           print(f"EXTRACTED_WINE_ROP_SUBSET=1 bytes={len(out)}")
           PY
 
-          # Extract verbatim LGPL-2.1-or-later convert_to_8888 (case 24 & case 555) pixel expressions from Wine 11.0 primitives.c!
+          # Extract verbatim LGPL-2.1-or-later convert_to_8888 (case 24, case 555 & case 565) pixel expressions from Wine 11.0 primitives.c!
           python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_convert_subset.inc" <<'PY'
           import pathlib, re, sys
           src = pathlib.Path(sys.argv[1]).read_text()
@@ -955,9 +955,11 @@ jobs:
           assert "GNU Lesser General Public" in hdr
           m24 = re.search(r"\*dst_pixel\+\+ = (\(\(rgb\.rgbRed << 16\).*?);", src)
           m555 = re.search(r"\*dst_pixel\+\+ = (\(\(src_val << 9\).*?\(\(src_val >> 2\) & 0x000007\));", src, re.S)
-          assert m24 and m555, "convert_to_8888 case 24/555 expressions not found in upstream primitives.c"
+          m565 = re.search(r"\*dst_pixel\+\+ = (\(\(\(src_val >> src->red_shift\)[^;]*?0x00fc00[^;]*?\(\(src_val >> src->blue_shift\)\s*>>\s*2\) & 0x000007\));", src, re.S)
+          assert m24 and m555 and m565, "convert_to_8888 case 24/555/565 expressions not found in upstream primitives.c"
           e24 = m24.group(1)
           e555 = m555.group(1)
+          e565 = m565.group(1)
           out = (
               hdr + "\n\n/* Verbatim convert_to_8888 pixel expressions from wine-mirror/wine@db11d0fe\n"
               " * dlls/win32u/dibdrv/primitives.c (SPDX-License-Identifier: LGPL-2.1-or-later) */\n"
@@ -967,6 +969,10 @@ jobs:
               "}\n"
               "static inline DWORD kwfex_wine_conv_555_to_8888_px(DWORD src_val) {\n"
               f"    return {e555};\n"
+              "}\n"
+              "static inline DWORD kwfex_wine_conv_565_to_8888_px(DWORD src_val, int r_shift, int g_shift, int b_shift) {\n"
+              "    struct { int red_shift, green_shift, blue_shift; } src_s = { r_shift, g_shift, b_shift }, *src = &src_s;\n"
+              f"    return {e565};\n"
               "}\n"
           )
           pathlib.Path(sys.argv[2]).write_text(out)
@@ -993,6 +999,7 @@ jobs:
               --export=kwfex_f_blend_32 \
               --export=kwfex_f_rop_copy_32 \
               --export=kwfex_f_convert_555_to_8888 \
+              --export=kwfex_f_convert_565_to_8888 \
               --export=kwfex_f_convert_24_to_8888 \
               "$RUNNER_TEMP/group_f_${mode}.o" \
               -o "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
@@ -1014,6 +1021,7 @@ jobs:
             --export=kwfex_f_blend_32 \
             --export=kwfex_f_rop_copy_32 \
             --export=kwfex_f_convert_555_to_8888 \
+            --export=kwfex_f_convert_565_to_8888 \
             --export=kwfex_f_convert_24_to_8888 \
             "$RUNNER_TEMP/group_f_bulk.o" \
             -o "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
@@ -1143,9 +1151,10 @@ jobs:
             -mno-simd128 -mno-atomics -Wall -Wextra -Werror \
             -I"$SRC" -I"$OUT/generated" \
             -c "$ICD/group_e_z3_wine_unit.c" -o "$RUNNER_TEMP/group_e_z3_wine.o"
-          # Per-kernel SIMD aux: keeps blend_8888/blend_32 scalar-optimal while giving solid_32_v128 16 B/iter v128.store!
+          # Per-kernel SIMD aux: keeps blend_8888/blend_32 scalar-optimal while giving solid_32_v128, rop_copy_32_v128, convert_555_to_8888_v128 v128 loops!
           clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
-            -msimd128 -mno-atomics -Wall -Wextra -Werror \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror -Wno-unused-function \
+            -I"$SRC" -I"$OUT/generated" \
             -c "$ICD/group_e_z3_wine_simd_aux.c" -o "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o"
           wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_z3e_blend_8888 \
@@ -1156,6 +1165,8 @@ jobs:
             --export=kwfex_z3e_rop_copy_32 \
             --export=kwfex_z3e_rop_copy_32_v128 \
             --export=kwfex_z3e_convert_555_to_8888 \
+            --export=kwfex_z3e_convert_555_to_8888_v128 \
+            --export=kwfex_z3e_convert_565_to_8888 \
             --export=kwfex_z3e_convert_16_to_8888 \
             --export=kwfex_z3e_convert_24_to_8888 \
             "$RUNNER_TEMP/group_e_z3_wine.o" \

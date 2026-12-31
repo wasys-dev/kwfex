@@ -3,11 +3,18 @@
  * Additive -msimd128 helper linked alongside scalar group_e_z3_wine_unit.c:
  * keeps Wine blend_8888 / blend_32 100% scalar-optimal (avoiding 140
  * extract_lane/replace_lane ops!) while giving:
- *   - kwfex_z3e_solid_32_v128  (16 B/iter v128.store)
- *   - kwfex_z3e_rop_copy_32_v128 (16 B/iter v128.load/op/store for ALL 16 GDI ROP2 ops!)
+ *   - kwfex_z3e_solid_32_v128         (16 B/iter v128.store)
+ *   - kwfex_z3e_rop_copy_32_v128      (16 B/iter v128.load/op/store for ALL 16 GDI ROP2 ops!)
+ *   - kwfex_z3e_convert_555_to_8888_v128 (8 px/iter v128.load -> 2x v128.store, verbatim Wine 555 bit layout!)
  */
 #include <stdint.h>
 #include <wasm_simd128.h>
+
+typedef uint8_t  BYTE;
+typedef uint32_t DWORD;
+typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
+
+#include "wine_dib_convert_subset.inc"
 
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
 extern int32_t gva_preflight_read_span(uint64_t va, uint64_t len);
@@ -15,11 +22,20 @@ extern int32_t gva_preflight_read_span(uint64_t va, uint64_t len);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
 extern int32_t gva_preflight_write_span(uint64_t va, uint64_t len);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read")))
+extern int32_t gva_ps_read(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write")))
 extern int32_t gva_ps_write(uint64_t va, int32_t max_bytes, uint64_t *out_off);
 
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw")))
 extern int32_t gva_ps_rw(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_u8")))
+extern uint32_t back_load_u8(uint64_t off);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_u16")))
+extern uint32_t back_load_u16(uint64_t off);
 
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_u32")))
 extern uint32_t back_load_u32(uint64_t off);
@@ -176,6 +192,77 @@ int32_t kwfex_z3e_rop_copy_32_v128(
       d_va += (uint64_t)(uint32_t)chunk;
       s_va += (uint64_t)(uint32_t)chunk;
       rem -= chunk;
+    }
+  }
+  return 0;
+}
+
+/* Matches verbatim Wine 11.0 (db11d0fe) primitives.c convert_to_8888 case 16 funcs_555:
+ *   ((v << 9) & 0xf80000) | ((v << 4) & 0x070000) |
+ *   ((v << 6) & 0x00f800) | ((v << 1) & 0x000700) |
+ *   ((v << 3) & 0x0000f8) | ((v >> 2) & 0x000007)
+ */
+static inline v128_t expand_555_x4(v128_t v) {
+  const v128_t r = wasm_v128_or(
+      wasm_v128_and(wasm_i32x4_shl(v, 9), wasm_i32x4_splat(0x00f80000)),
+      wasm_v128_and(wasm_i32x4_shl(v, 4), wasm_i32x4_splat(0x00070000)));
+  const v128_t g = wasm_v128_or(
+      wasm_v128_and(wasm_i32x4_shl(v, 6), wasm_i32x4_splat(0x0000f800)),
+      wasm_v128_and(wasm_i32x4_shl(v, 1), wasm_i32x4_splat(0x00000700)));
+  const v128_t b = wasm_v128_or(
+      wasm_v128_and(wasm_i32x4_shl(v, 3), wasm_i32x4_splat(0x000000f8)),
+      wasm_v128_and(wasm_u32x4_shr(v, 2), wasm_i32x4_splat(0x00000007)));
+  return wasm_v128_or(wasm_v128_or(r, g), b);
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_convert_555_to_8888_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 1) != 0) return 2;
+  const int32_t d_rb = w * 4, s_rb = w * 2;
+  int32_t prc = simd_preflight_w(dst_va_row0, d_rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = simd_preflight_r(src_va_row0, s_rb, h, s_stride);
+  if (prc < 0) return prc;
+  const int32_t is_contig = (d_stride == d_rb && s_stride == s_rb && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t rpx = is_contig ? w * h : w;
+  for (int32_t y = 0; y < rows; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem_px = rpx;
+    while (rem_px > 0) {
+      uint64_t offs[2];
+      const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
+      const int32_t n = gva_ps_rw(d_va, s_va, max_b, offs);
+      if (n <= 0) return 1;
+      const int32_t c_px = n >> 2;
+      if (c_px <= 0) {
+        uint64_t d0 = 0, s0 = 0, s1 = 0;
+        if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
+        if (gva_ps_read(s_va, 1, &s0) < 1 || gva_ps_read(s_va + 1u, 1, &s1) < 1) return 1;
+        const DWORD src_val = (DWORD)back_load_u8(s0) | ((DWORD)back_load_u8(s1) << 8);
+        back_store_u32(d0, kwfex_wine_conv_555_to_8888_px(src_val));
+        d_va += 4u; s_va += 2u; rem_px -= 1;
+        continue;
+      }
+      const uint64_t d = offs[0], s = offs[1];
+      int32_t x = 0;
+      for (; x + 8 <= c_px; x += 8) {
+        const v128_t svec = back_load_v128(s + (uint64_t)(x * 2));
+        const v128_t lo = wasm_u32x4_extend_low_u16x8(svec);
+        const v128_t hi = wasm_u32x4_extend_high_u16x8(svec);
+        back_store_v128(d + (uint64_t)(x * 4), expand_555_x4(lo));
+        back_store_v128(d + (uint64_t)(x * 4 + 16), expand_555_x4(hi));
+      }
+      for (; x < c_px; ++x) {
+        const DWORD src_val = back_load_u16(s + (uint64_t)(x * 2));
+        back_store_u32(d + (uint64_t)(x * 4), kwfex_wine_conv_555_to_8888_px(src_val));
+      }
+      d_va += (uint64_t)(uint32_t)(c_px * 4);
+      s_va += (uint64_t)(uint32_t)(c_px * 2);
+      rem_px -= c_px;
     }
   }
   return 0;
