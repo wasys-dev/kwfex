@@ -2858,11 +2858,13 @@ function runReductionCase(wasm, layout, forD, kernel, count, checked = false) {
     kernel.kind === "axpy_f64" && checked ? undefined : status);
   const sliceHits = forD
     ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
+  const readHits = forD
+    ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_READ_HITS)) : 0;
   const writeHits = forD
     ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_WRITE_HITS)) : 0;
   if (unbind) unbind();
   return { status, output, expected: prepared.expected(), callbackDelta,
-    sliceHits, writeHits, storeCalls: host.storeCalls };
+    sliceHits, readHits, writeHits, storeCalls: host.storeCalls };
 }
 
 function snapshotGuestRange(host, base, length) {
@@ -2997,32 +2999,40 @@ function reductionBench(wasm, layout, kernel, count = 4096) {
 function verifyC1ReductionAndF64(d0, autoSimd) {
   const count = 5000;
   const modes = [
-    ["Mode C D0 UP64", d0.c, up64Layout, false],
-    ["Mode C D0 UP32", d0.c32, up32Layout, false],
-    ["Mode C SIMD UP64", autoSimd.c, up64Layout, false],
-    ["Mode C SIMD UP32", autoSimd.c32, up32Layout, false],
-    ["D0 UP64", d0.d64, up64Layout, true],
-    ["D0 UP32", d0.d32, up32Layout, true],
-    ["AUTO_E_SIMD UP64", autoSimd.d64, up64Layout, true],
-    ["AUTO_E_SIMD UP32", autoSimd.d32, up32Layout, true],
+    ["Mode C D0 UP64", d0.c, up64Layout, false, false],
+    ["Mode C D0 UP32", d0.c32, up32Layout, false, false],
+    ["Mode C SIMD UP64", autoSimd.c, up64Layout, false, false],
+    ["Mode C SIMD UP32", autoSimd.c32, up32Layout, false, false],
+    ["D0 UP64", d0.d64, up64Layout, true, false],
+    ["D0 UP32", d0.d32, up32Layout, true, false],
+    ["AUTO_E_SIMD UP64", autoSimd.d64, up64Layout, true, true],
+    ["AUTO_E_SIMD UP32", autoSimd.d32, up32Layout, true, true],
   ];
   const rows = {};
   for (const kernel of REDUCTION_F64_KERNELS) {
     const parity = {};
-    for (const [label, wasm, layout, forD] of modes) {
+    for (const [label, wasm, layout, forD, expectPageSlice] of modes) {
       const result = runReductionCase(wasm, layout, forD, kernel, count);
       same(result.output, result.expected, `${kernel.name} ${label} expected result`);
       if (forD) {
         ensure(result.callbackDelta === 0,
           `${kernel.name} ${label} warm path callbacks=${result.callbackDelta}`);
-        ensure(result.sliceHits > 0,
-          `${kernel.name} ${label} failed to acquire a page slice`);
+        if (expectPageSlice) {
+          ensure(result.sliceHits > 0,
+            `${kernel.name} ${label} failed to acquire a page slice`);
+        } else {
+          ensure(result.sliceHits === 0,
+            `${kernel.name} ${label} D0 unexpectedly acquired page slices=${result.sliceHits}`);
+          ensure(result.readHits > 0,
+            `${kernel.name} ${label} D0 did not use inline TLB reads`);
+        }
         if (kernel.kind !== "axpy_f64")
           ensure(result.writeHits === 0 && result.storeCalls === 0,
             `${kernel.name} read-only loop recorded writes=${result.writeHits}/${result.storeCalls}`);
       }
       parity[label] = { digest: sha256(result.output), callback_delta: result.callbackDelta,
-        page_slice_hits: result.sliceHits, write_hits: result.writeHits };
+        page_slice_hits: result.sliceHits, inline_read_hits: result.readHits,
+        write_hits: result.writeHits };
     }
     const unmapped = [];
     for (const [label, wasm, layout, forD] of modes) {
