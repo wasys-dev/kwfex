@@ -2588,7 +2588,9 @@ static inline int32_t cmat_ashr8_clamp_u8(int32_t acc) {
   return v < 0 ? 0 : (v > 255 ? 255 : v);
 }
 
-static inline uint32_t cmat_px_scalar(uint32_t p, const int16_t m[16]) {
+/* Cold scalar tail/straddle fallback (reads staged mat via volatile ptr so LLVM never SROAs
+ * mat[0..15] into 16 i16x8.extract_lane_s ops from the live m01/m23 SIMD registers). */
+static inline uint32_t cmat_px_scalar(uint32_t p, const volatile int16_t *m) {
   const int32_t b = (int32_t)(p & 0xffu);
   const int32_t g = (int32_t)((p >> 8) & 0xffu);
   const int32_t r = (int32_t)((p >> 16) & 0xffu);
@@ -2659,10 +2661,10 @@ int32_t kwfex_z3e_color_matrix_32(
   }
   const v128_t m01 = wasm_v128_load(&mat[0]);
   const v128_t m23 = wasm_v128_load(&mat[8]);
-  const v128_t row0 = wasm_i32x4_shuffle(m01, m01, 0, 1, 0, 1);
-  const v128_t row1 = wasm_i32x4_shuffle(m01, m01, 2, 3, 2, 3);
-  const v128_t row2 = wasm_i32x4_shuffle(m23, m23, 0, 1, 0, 1);
-  const v128_t row3 = wasm_i32x4_shuffle(m23, m23, 2, 3, 2, 3);
+  const v128_t row0 = wasm_i16x8_shuffle(m01, m01, 0, 1, 2, 3, 0, 1, 2, 3);
+  const v128_t row1 = wasm_i16x8_shuffle(m01, m01, 4, 5, 6, 7, 4, 5, 6, 7);
+  const v128_t row2 = wasm_i16x8_shuffle(m23, m23, 0, 1, 2, 3, 0, 1, 2, 3);
+  const v128_t row3 = wasm_i16x8_shuffle(m23, m23, 4, 5, 6, 7, 4, 5, 6, 7);
 
   const int32_t is_contig = (dst_stride == row_bytes && src_stride == row_bytes &&
                              (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
