@@ -64,8 +64,8 @@ int live_transport(void *, uint32_t op_id, const uint8_t thunk_sha256[32],
   asm volatile("cpuid"
                : "+a"(rax), "+b"(rbx), "+c"(rcx), "+d"(rdx),
                  "+S"(rsi), "+D"(rdi)
-               : "r8", "r9"
-               : "memory");
+               :
+               : "r8", "r9", "memory");
   ++g_calls;
   const int status = static_cast<int>(static_cast<uint32_t>(rax));
   auto *result_after_transport = reinterpret_cast<kwfex_ft_zlib_result_v1 *>(
