@@ -162,6 +162,14 @@ jobs:
           wasm-validate --enable-all "$out/simd-bulk-guestva-marked.wasm"
           wasm2wat --enable-all --generate-names "$out/simd-bulk-guestva-marked.wasm" \
             -o "$out/simd-bulk-guestva-marked.wat"
+          if grep -Eq '\(table([[:space:]]|\))|\(elem([[:space:]]|\))' \
+              "$out/simd-bulk-guestva-marked.wat"; then
+            echo 'GUESTVA_SIMD_BULK_NO_TABLE=FAIL unexpected table or element declaration' >&2
+            grep -nE '\(table([[:space:]]|\))|\(elem([[:space:]]|\))' \
+              "$out/simd-bulk-guestva-marked.wat" >&2
+            exit 1
+          fi
+          echo 'GUESTVA_SIMD_BULK_NO_TABLE=PASS'
           grep -Fq 'v128.load' "$out/simd-bulk-guestva-marked.wat"
           grep -Fq 'v128.store' "$out/simd-bulk-guestva-marked.wat"
           grep -Fq 'memory.copy 1 1' "$out/simd-bulk-guestva-marked.wat"
