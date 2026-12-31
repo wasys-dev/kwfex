@@ -1378,6 +1378,14 @@ unsigned guestIntegerBytes(Type *Ty) {
   }
 }
 
+// The page-slice loop matcher treats f32 as a four-byte stream while keeping
+// the scalar integer marker ABI unchanged. Other floating-point widths remain
+// outside this matcher and continue to fail closed.
+unsigned guestAccessBytes(Type *Ty) {
+  if (Ty && Ty->isFloatTy()) return 4;
+  return guestIntegerBytes(Ty);
+}
+
 bool isUnitGuestPointerStep(GetElementPtrInst *Step, const DataLayout &DL) {
   if (!Step || Step->getPointerAddressSpace() != 1) return false;
   for (unsigned Bytes : {1u, 2u, 4u, 8u})
@@ -1399,7 +1407,7 @@ bool isCounterIndexedGuestGEP(GetElementPtrInst *GEP, Loop &L,
                               PHINode *Counter) {
   return GEP && GEP->getPointerAddressSpace() == 1 &&
          GEP->getNumIndices() == 1 &&
-         guestIntegerBytes(GEP->getSourceElementType()) != 0 &&
+         guestAccessBytes(GEP->getSourceElementType()) != 0 &&
          GEP->getOperand(1) == Counter &&
          pointerAS(GEP->getPointerOperand()) == 1 &&
          L.isLoopInvariant(GEP->getPointerOperand());
@@ -1410,7 +1418,7 @@ NestedPageSliceLoop::GuestStream guestStreamForAccess(
     PHINode *Counter,
     const SmallPtrSetImpl<GetElementPtrInst *> &PointerSteps) {
   using GuestStream = NestedPageSliceLoop::GuestStream;
-  unsigned AccessBytes = guestIntegerBytes(AccessType);
+  unsigned AccessBytes = guestAccessBytes(AccessType);
   if (!AccessBytes) return {};
   if (auto *Phi = dyn_cast<PHINode>(Pointer)) {
     if (isSteppedGuestPhi(Phi, L, PointerSteps)) {
@@ -1433,7 +1441,7 @@ NestedPageSliceLoop::GuestStream guestStreamForAccess(
     }
   }
   if (isCounterIndexedGuestGEP(GEP, L, Counter) &&
-      guestIntegerBytes(GEP->getSourceElementType()) == AccessBytes)
+      guestAccessBytes(GEP->getSourceElementType()) == AccessBytes)
     return GuestStream{nullptr, GEP->getPointerOperand(), true, AccessType,
                        AccessBytes};
   return {};
@@ -1659,7 +1667,7 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
         return false;
       }
       if (pointerAS(Load->getPointerOperand()) == 1) {
-        if (!guestIntegerBytes(Load->getType())) {
+        if (!guestAccessBytes(Load->getType())) {
           Reason = "unsupported_guest_load_in_inner_loop";
           return false;
         }
@@ -1675,7 +1683,7 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
     if (auto *Store = dyn_cast<StoreInst>(&I)) {
       if (pointerAS(Store->getPointerOperand()) != 1 || Store->isAtomic() ||
           Store->isVolatile() ||
-          !guestIntegerBytes(Store->getValueOperand()->getType()) ||
+          !guestAccessBytes(Store->getValueOperand()->getType()) ||
           Out.Store) {
         Reason = "unsupported_guest_store_in_inner_loop";
         return false;
@@ -2020,7 +2028,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   DenseMap<LoadInst *, FunctionCallee> RawLoads;
   if (!VectorizableBacking) {
     for (LoadInst *Load : Shape.Loads) {
-      unsigned Bytes = guestIntegerBytes(Load->getType());
+      unsigned Bytes = guestAccessBytes(Load->getType());
       Type *HelperValueTy = Bytes <= 4 ? I32 : I64;
       FunctionType *LoadTy = FunctionType::get(HelperValueTy, {I64}, false);
       std::string Name = RawImportName("load_u", Bytes);
@@ -2033,7 +2041,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   Type *RawStoreValueTy = nullptr;
   if (!VectorizableBacking) {
     Type *StoreValueTy = Shape.Store->getValueOperand()->getType();
-    unsigned Bytes = guestIntegerBytes(StoreValueTy);
+    unsigned Bytes = guestAccessBytes(StoreValueTy);
     RawStoreValueTy = Bytes <= 4 ? I32 : I64;
     FunctionType *StoreTy = FunctionType::get(Void, {I64, RawStoreValueTy}, false);
     std::string Name = RawImportName("store_u", Bytes);
@@ -2600,10 +2608,15 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
       } else {
         Value *RawValue = FastBodyBuilder.CreateCall(
             RawLoads.lookup(Load), {Address}, Load->getName() + ".backing");
-        ClonedValues[Load] = RawValue->getType() == Load->getType()
-            ? RawValue
-            : FastBodyBuilder.CreateTrunc(RawValue, Load->getType(),
-                                           Load->getName() + ".backing.narrow");
+        if (RawValue->getType() == Load->getType()) {
+          ClonedValues[Load] = RawValue;
+        } else if (Load->getType()->isFloatingPointTy()) {
+          ClonedValues[Load] = FastBodyBuilder.CreateBitCast(
+              RawValue, Load->getType(), Load->getName() + ".backing.bits");
+        } else {
+          ClonedValues[Load] = FastBodyBuilder.CreateTrunc(
+              RawValue, Load->getType(), Load->getName() + ".backing.narrow");
+        }
       }
       continue;
     }
@@ -2615,10 +2628,14 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
         ApplyDisjointScopes(BackingStore, true);
         ClonedValues[Store] = BackingStore;
       } else {
-        if (Stored->getType() != RawStoreValueTy)
+        if (Stored->getType()->isFloatingPointTy()) {
+          Stored = FastBodyBuilder.CreateBitCast(
+              Stored, RawStoreValueTy, Store->getName() + ".backing.bits");
+        } else if (Stored->getType() != RawStoreValueTy) {
           Stored = FastBodyBuilder.CreateZExt(
               Stored, RawStoreValueTy,
               Store->getName() + ".backing.value.extend");
+        }
         CallInst *RawWrite = FastBodyBuilder.CreateCall(RawStore, {RawDst, Stored});
         ClonedValues[Store] = RawWrite;
       }

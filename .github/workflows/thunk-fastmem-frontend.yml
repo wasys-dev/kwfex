@@ -761,6 +761,78 @@ jobs:
           done
           sha256sum "$source" > "$out/portable-over-source.sha256"
           echo 'PORTABLE_OVER_C_AUTO_HOIST_SIMD=PASS source=ordinary_c_compiled_as_checked_in helper_calls=0'
+      - name: Compile ordinary MIT byte, f32, and u16 corpus through C1 Group E SIMD
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          plugin="$RUNNER_TEMP/libKwfexGuestVaFrontend.so"
+          source=thunk/fastmem-fex/frontend/real_mit_libs_corpus.c
+          if grep -Eq 'page_slice|kwfex_backing_raw' "$source"; then
+            echo 'MIT_CORPUS_SOURCE=FAIL handwritten lowering helper found' >&2
+            exit 1
+          fi
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -ffp-contract=off -O2 -fno-vectorize -fno-slp-vectorize -fno-unroll-loops \
+            -fno-discard-value-names -Wall -Wextra -Werror -S -emit-llvm \
+            "$source" -o "$out/mit-libs.ll"
+          KWFEX_GUESTVA_REPORT="$out/mit-libs-d0-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/mit-libs.ll" \
+            -o "$out/mit-libs-d0-markers.ll" 2>"$out/mit-libs-d0.log"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/mit-libs-auto-simd-provenance.json" \
+            opt-22 -verify-each -pass-remarks=loop-vectorize \
+            -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
+            -mattr=+simd128 \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -S "$out/mit-libs.ll" -o "$out/mit-libs-auto-simd-backing.ll" \
+            2>"$out/mit-libs-auto-simd.log" || opt_status=$?
+          cat "$out/mit-libs-auto-simd.log" >&2
+          test "$opt_status" -eq 0
+          KWFEX_GUESTVA_REPORT="$out/mit-libs-auto-simd-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/mit-libs-auto-simd-backing.ll" \
+            -o "$out/mit-libs-auto-simd-markers.ll" \
+            2>"$out/mit-libs-auto-simd-lower.log"
+          cat "$out/mit-libs-auto-simd-lower.log"
+          jq -e '.totals.auto_hoisted_loops >= 3 and
+                 .totals.guest_loads >= 6 and .totals.guest_stores >= 3 and
+                 .totals.backing_raw_v128_loads >= 3 and
+                 .totals.backing_raw_v128_stores >= 3' \
+            "$out/mit-libs-auto-simd-provenance.json" >/dev/null
+          for fn in kwfex_mit_png_up_u8 kwfex_mit_dsp_mix_f32 kwfex_mit_pcm_mix_u16; do
+            grep -F "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " \
+              "$out/mit-libs-auto-simd.log"
+          done
+          grep -Eq 'vectorization width: 16' "$out/mit-libs-auto-simd.log"
+          grep -Eq 'vectorization width: 8' "$out/mit-libs-auto-simd.log"
+          grep -Eq 'vectorization width: 4' "$out/mit-libs-auto-simd.log"
+          for variant in d0 auto-simd; do
+            case "$variant" in
+              d0) markers="$out/mit-libs-d0-markers.ll"; flags='-O2' ;;
+              auto-simd) markers="$out/mit-libs-auto-simd-markers.ll"; flags='-O2 -msimd128' ;;
+            esac
+            # shellcheck disable=SC2086
+            clang-22 --target=wasm64-unknown-unknown $flags -c "$markers" \
+              -o "$RUNNER_TEMP/mit-libs-$variant.o"
+            wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
+              -z stack-size=65536 \
+              --export=kwfex_mit_png_up_u8 \
+              --export=kwfex_mit_dsp_mix_f32 \
+              --export=kwfex_mit_pcm_mix_u16 \
+              "$RUNNER_TEMP/mit-libs-$variant.o" \
+              -o "$RUNNER_TEMP/mit-libs-$variant-placeholders.wasm"
+          done
+          node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
+            "$RUNNER_TEMP/mit-libs-d0-placeholders.wasm" \
+            "$out/mit-libs-d0-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/mit-libs-auto-simd-placeholders.wasm" \
+            "$out/mit-libs-auto-simd-marked.wasm"
+          sha256sum "$source" > "$out/mit-libs-source.sha256"
+          echo 'KWFEX_C1_GENERIC_MIT_LIBS_COMPILE=PASS kernels=3 ordinary_c=1 manual_page_slice_calls=0 pixel_math_changes=not_applicable'
       - name: Download and run pinned Z3 #115 emitter cross-check
         timeout-minutes: 5
         env:
@@ -823,7 +895,32 @@ jobs:
             "$out/portable-over-d0-marked.wasm" \
             "$out/portable-over-auto-marked.wasm" \
             "$out/portable-over-auto-simd-marked.wasm" "$out" \
-            "$out/guestva-atomics-marked.wasm"
+            "$out/guestva-atomics-marked.wasm" \
+            "$out/mit-libs-d0-marked.wasm" \
+            "$out/mit-libs-auto-simd-marked.wasm"
+          for width in up64 up32; do
+            wasm-validate --enable-all "$out/mit-libs-auto-simd-mode-d-${width}.wasm"
+            wasm2wat --enable-all --generate-names \
+              "$out/mit-libs-auto-simd-mode-d-${width}.wasm" \
+              -o "$out/mit-libs-auto-simd-${width}.wat"
+          done
+          node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
+            "$out/mit-libs-auto-simd-up64.wat" \
+            "$out/mit-libs-function-simd-audit.json" \
+            kwfex_mit_png_up_u8 kwfex_mit_dsp_mix_f32 kwfex_mit_pcm_mix_u16
+          jq -e '(.rows | length == 3) and
+                 all(.rows[]; .v128_loads > 0 and .v128_stores > 0 and
+                   .simd_ops > 0 and .extract_lane == 0 and .replace_lane == 0) and
+                 any(.rows[]; .export == "kwfex_mit_png_up_u8" and .i8x16_ops > 0) and
+                 any(.rows[]; .export == "kwfex_mit_dsp_mix_f32" and .f32x4_ops > 0) and
+                 any(.rows[]; .export == "kwfex_mit_pcm_mix_u16" and .i16x8_ops > 0)' \
+            "$out/mit-libs-function-simd-audit.json" >/dev/null
+          test -s "$out/mit-libs-z3-cross-check.json"
+          test -s "$out/mit-libs-auto-simd-mode-d-up64.wasm"
+          test -s "$out/mit-libs-auto-simd-mode-d-up32.wasm"
+          echo 'KWFEX_C1_GENERIC_MIT_LIBS_VECTOR_WIDTH=PASS u8=16 f32=4 u16=8'
+          echo 'KWFEX_C1_GENERIC_MIT_LIBS_WAT=PASS functions=3 vector_loads=1 vector_stores=1 extract_lane=0 replace_lane=0'
+          echo 'KWFEX_C1_GENERIC_MIT_LIBS_AUTO_HOIST=PASS kernels=3 types=u8,u16,f32 auto_simd_v128=1 widths=UP32,UP64 extract_lane=0 replace_lane=0 imports=12 cow_code_alias_exact=1 liveLinuxIntegration=false'
           atomic_prefix="$out/guestva-c1-atomics-mode-d-"
           for variant in up64 up64_shared up32 up32_shared; do
             wasm-validate --enable-all "${atomic_prefix}${variant}.wasm"

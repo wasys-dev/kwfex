@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const [emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath] = process.argv.slice(2);
-if (![emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath].every(Boolean)) {
-  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json up64-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm wine-auto-hoist-raw.wasm wine-auto-hoist-simd-raw.wasm portable-over-d0-raw.wasm portable-over-auto-raw.wasm portable-over-auto-simd-raw.wasm out-dir guestva-atomics-raw.wasm");
+const [emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath, mitLibsD0RawPath, mitLibsAutoSimdRawPath] = process.argv.slice(2);
+if (![emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath, mitLibsD0RawPath, mitLibsAutoSimdRawPath].every(Boolean)) {
+  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json up64-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm wine-auto-hoist-raw.wasm wine-auto-hoist-simd-raw.wasm portable-over-d0-raw.wasm portable-over-auto-raw.wasm portable-over-auto-simd-raw.wasm out-dir guestva-atomics-raw.wasm mit-libs-d0-raw.wasm mit-libs-auto-simd-raw.wasm");
 }
 mkdirSync(outDir, { recursive: true });
 
@@ -35,7 +35,8 @@ function ensure(ok, message) {
 function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
   const raw = new Uint8Array(readFileSync(rawPath));
   const emitPageSliceHelpers = prefix === "auto-hoist" ||
-    prefix.startsWith("wine-auto-hoist") || prefix.startsWith("portable-over-auto");
+    prefix.startsWith("wine-auto-hoist") || prefix.startsWith("portable-over-auto") ||
+    prefix.startsWith("mit-libs-auto");
   const maxSpanPages = emitPageSliceHelpers ? 16 : 8;
   const variants64 = z3.emitGuestVAVariants(raw, {
     tlbLayout: up64Layout, emitCounters: true, emitPageSliceHelpers, maxSpanPages,
@@ -124,6 +125,21 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
       for (const name of requiredExports)
         ensure(exports.has(name), `${prefix} ${label}: missing fused export ${name}`);
     }
+  }
+  if (prefix.startsWith("mit-libs-")) {
+    for (const [label, bytes] of [["UP64", d64.wasm], ["UP32", d32.wasm]]) {
+      const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes))
+        .filter((item) => item.kind === "function");
+      ensure(imports.length === 12,
+        `${prefix} ${label}: expected exactly 12 C2 function imports, found ${imports.length}`);
+    }
+  }
+  if (prefix.startsWith("mit-libs-auto")) {
+    ensure(d64.report.verification.backingDirectSimdLoads > 0 &&
+           d64.report.verification.backingDirectSimdStores > 0 &&
+           d32.report.verification.backingDirectSimdLoads > 0 &&
+           d32.report.verification.backingDirectSimdStores > 0,
+      `${prefix}: SIMD backing memory operations are missing on UP32/UP64`);
   }
   if (emitPageSliceHelpers) {
     ensure(d64.report.verification.backingDirectLoads > 0 &&
@@ -2438,6 +2454,270 @@ function autoHoistParityFor(d0, e) {
            fallbacks: rows, v8_bench: { d0: d0Bench, e: eBench, speedup } };
 }
 
+const MIT_CORPUS_KERNELS = [
+  { name: "kwfex_mit_png_up_u8", kind: "u8", bytes: 1 },
+  { name: "kwfex_mit_dsp_mix_f32", kind: "f32", bytes: 4 },
+  { name: "kwfex_mit_pcm_mix_u16", kind: "u16", bytes: 2 },
+];
+
+function mitCorpusSeeds(kind, count) {
+  const bytes = kind === "u8" ? 1 : kind === "u16" ? 2 : 4;
+  const source = new Uint8Array(count * bytes);
+  const destination = new Uint8Array(count * bytes);
+  const sourceView = new DataView(source.buffer);
+  const destinationView = new DataView(destination.buffer);
+  for (let i = 0; i < count; i++) {
+    if (kind === "u8") {
+      sourceView.setUint8(i, (i * 37 + 11) & 0xff);
+      destinationView.setUint8(i, (i * 19 + 0x53) & 0xff);
+    } else if (kind === "u16") {
+      sourceView.setUint16(i * 2, (i * 977 + 0x321) & 0xffff, true);
+      destinationView.setUint16(i * 2, (i * 613 + 0x713) & 0xffff, true);
+    } else {
+      sourceView.setFloat32(i * 4, ((i % 29) - 14) / 8, true);
+      destinationView.setFloat32(i * 4, ((i % 31) - 15) / 16, true);
+    }
+  }
+  return { source, destination };
+}
+
+function mitCorpusExpected(kind, source, destination) {
+  const output = new Uint8Array(destination.length);
+  const sourceView = new DataView(source.buffer, source.byteOffset, source.byteLength);
+  const destinationView = new DataView(destination.buffer,
+    destination.byteOffset, destination.byteLength);
+  const outputView = new DataView(output.buffer);
+  const count = kind === "u8" ? output.length : output.length / (kind === "u16" ? 2 : 4);
+  for (let i = 0; i < count; i++) {
+    if (kind === "u8") {
+      outputView.setUint8(i, (destinationView.getUint8(i) + sourceView.getUint8(i)) & 0xff);
+    } else if (kind === "u16") {
+      outputView.setUint16(i * 2,
+        (destinationView.getUint16(i * 2, true) + sourceView.getUint16(i * 2, true)) & 0xffff,
+        true);
+    } else {
+      const prior = destinationView.getFloat32(i * 4, true);
+      const input = sourceView.getFloat32(i * 4, true);
+      const left = Math.fround(prior * 0.625);
+      const right = Math.fround(input * 0.375);
+      outputView.setFloat32(i * 4, Math.fround(left + right), true);
+    }
+  }
+  return output;
+}
+
+function prepareMitCorpus(host, instance, kernel, count, scenario = "normal") {
+  const sourceBase = 0xa100000000n;
+  // Keep page-index sets distinct in the mock direct-mapped TLB.
+  const destinationBase = 0xa100100000n;
+  const seeds = mitCorpusSeeds(kernel.kind, count);
+  const alias = scenario === "same-physical-alias";
+  const unmapped = scenario === "unmapped-dst";
+  host.mapRange(sourceBase, seeds.source.length);
+  if (!unmapped && alias) {
+    const pages = Math.ceil(seeds.source.length / Number(PAGE));
+    for (let page = 0; page < pages; page++)
+      host.mapAliasPage(destinationBase + BigInt(page) * PAGE,
+                        sourceBase + BigInt(page) * PAGE);
+  } else if (!unmapped) {
+    host.mapRange(destinationBase, seeds.destination.length);
+  }
+  host.writeGuest(sourceBase, seeds.source);
+  const destination = alias ? seeds.source : seeds.destination;
+  if (!alias && !unmapped) host.writeGuest(destinationBase, destination);
+  const expected = mitCorpusExpected(kernel.kind, seeds.source, destination);
+  if (scenario === "cow-ro") host.setWritable(destinationBase, false);
+  if (scenario === "code-flag") host.markCodePage(destinationBase);
+  host.primeRange(sourceBase, seeds.source.length, { read: true, write: false });
+  if (!unmapped)
+    host.primeRange(destinationBase, destination.length, { read: true, write: true });
+  const run = () => {
+    if (kernel.kind === "f32")
+      instance.exports[kernel.name](destinationBase, sourceBase, count, 0.625, 0.375);
+    else instance.exports[kernel.name](destinationBase, sourceBase, count);
+  };
+  return {
+    sourceBase,
+    destinationBase,
+    source: seeds.source,
+    destination,
+    expected,
+    run,
+    output: () => unmapped ? null : host.readGuest(destinationBase, destination.length),
+  };
+}
+
+function runMitCorpus(wasm, layout, forD, kernel, scenario = "normal", count = 8192,
+                      expectPageSlice = false) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, forD);
+  const prepared = prepareMitCorpus(host, instance, kernel, count, scenario);
+  instance.exports.kwfex_inline_reset_stats?.();
+  let trapped = false;
+  try { prepared.run(); } catch { trapped = true; }
+  const output = prepared.output();
+  const sliceHits = forD
+    ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
+  const sliceMisses = forD
+    ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_MISSES)) : 0;
+  const directWrites = forD
+    ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_WRITE_HITS)) : 0;
+  const result = {
+    output,
+    digest: output ? sha256(output) : null,
+    expected: prepared.expected,
+    trapped,
+    callbacks: host.loadCalls + host.storeCalls,
+    slice_hits: sliceHits,
+    slice_misses: sliceMisses,
+    direct_write_hits: directWrites,
+    code_slow_writes: host.codeSlowWrites,
+    unmapped_destination: !host.pages.has(prepared.destinationBase),
+  };
+  if (scenario === "normal") {
+    same(output, prepared.expected, `${kernel.name} expected output`);
+    ensure(!trapped, `${kernel.name} normal input unexpectedly trapped`);
+  } else if (scenario === "same-physical-alias") {
+    same(output, prepared.expected, `${kernel.name} alias checked fallback output`);
+    ensure(!trapped, `${kernel.name} alias fallback unexpectedly trapped`);
+  } else if (scenario === "code-flag") {
+    same(output, prepared.expected, `${kernel.name} code-flag checked output`);
+    ensure(!trapped && directWrites === 0 && host.storeCalls > 0,
+      `${kernel.name} code-flag fallback evidence: trapped=${trapped} direct=${directWrites} stores=${host.storeCalls}`);
+  } else if (scenario === "cow-ro") {
+    same(output, prepared.destination, `${kernel.name} COW_RO must preserve all bytes`);
+    ensure(trapped, `${kernel.name} COW_RO did not fault`);
+  } else if (scenario === "unmapped-dst") {
+    ensure(trapped && output === null && result.unmapped_destination && host.storeCalls === 0,
+      `${kernel.name} unmapped destination must trap before any store`);
+    same(host.readGuest(prepared.sourceBase, prepared.source.length), prepared.source,
+      `${kernel.name} unmapped destination changed source bytes`);
+  }
+  if (forD && expectPageSlice && scenario !== "normal")
+    ensure(sliceMisses > 0,
+      `${kernel.name} ${scenario} did not reject a page slice: hits=${sliceHits} misses=${sliceMisses}`);
+  if (forD && scenario === "same-physical-alias")
+    ensure(sliceHits === 0,
+      `${kernel.name} alias unexpectedly entered a direct slice: hits=${sliceHits}`);
+  return result;
+}
+
+function mitCorpusBench(wasm, layout, kernel) {
+  const count = 4096;
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, true);
+  const prepared = prepareMitCorpus(host, instance, kernel, count);
+  const invoke = prepared.run;
+  invoke();
+  const first = prepared.output();
+  same(first, prepared.expected, `${kernel.name} benchmark first output`);
+  for (let i = 0; i < 12; i++) invoke();
+  const before = host.loadCalls + host.storeCalls;
+  const samples = [];
+  for (let sample = 0; sample < 5; sample++) {
+    const start = performance.now();
+    for (let iteration = 0; iteration < 12; iteration++) invoke();
+    samples.push(((performance.now() - start) * 1000) / 12);
+  }
+  const sorted = [...samples].sort((a, b) => a - b);
+  return {
+    median_us: sorted[Math.floor(sorted.length / 2)],
+    min_us: sorted[0],
+    warmup_runs: 12,
+    sample_count: 5,
+    iterations_per_sample: 12,
+    callback_delta: host.loadCalls + host.storeCalls - before,
+    first_digest: sha256(first),
+    digest: sha256(prepared.output()),
+  };
+}
+
+function verifyMitCorpus(d0, autoSimd) {
+  const rows = {};
+  const modes = [
+    ["Mode C UP64", d0.c, up64Layout, false],
+    ["Mode C UP32", d0.c32, up32Layout, false],
+    ["SIMD Mode C UP64", autoSimd.c, up64Layout, false],
+    ["SIMD Mode C UP32", autoSimd.c32, up32Layout, false],
+    ["D0 UP64", d0.d64, up64Layout, true],
+    ["D0 UP32", d0.d32, up32Layout, true],
+    ["AUTO_E_SIMD UP64", autoSimd.d64, up64Layout, true],
+    ["AUTO_E_SIMD UP32", autoSimd.d32, up32Layout, true],
+  ];
+  for (const kernel of MIT_CORPUS_KERNELS) {
+    const normal = new Map();
+    for (const [label, wasm, layout, forD] of modes) {
+      const result = runMitCorpus(wasm, layout, forD, kernel);
+      normal.set(label, result);
+      ensure(result.callbacks === 0 || !forD,
+        `${kernel.name} ${label} warm path used host callbacks=${result.callbacks}`);
+      if (label.startsWith("AUTO_E_SIMD"))
+        ensure(result.slice_hits > 0,
+          `${kernel.name} ${label} did not use a validated page slice`);
+      same(normal.get("Mode C UP64").output, result.output,
+        `${kernel.name} ${label} UP32/UP64 Mode C/D byte parity`);
+    }
+
+    const fallbacks = {};
+    for (const scenario of ["code-flag", "cow-ro", "unmapped-dst", "same-physical-alias"]) {
+      const checked = runMitCorpus(d0.c, up64Layout, false, kernel, scenario, 256);
+      const candidates = [
+        ["D0 UP64", d0.d64, up64Layout],
+        ["D0 UP32", d0.d32, up32Layout],
+        ["AUTO_E_SIMD UP64", autoSimd.d64, up64Layout],
+        ["AUTO_E_SIMD UP32", autoSimd.d32, up32Layout],
+      ];
+      const results = {};
+      for (const [label, wasm, layout] of candidates) {
+        const candidate = runMitCorpus(wasm, layout, true, kernel, scenario, 256,
+                                       label.startsWith("AUTO_E_SIMD"));
+        ensure(candidate.trapped === checked.trapped,
+          `${kernel.name} ${scenario} ${label} trap parity mismatch`);
+        if (checked.output) same(checked.output, candidate.output,
+          `${kernel.name} ${scenario} ${label} byte parity`);
+        if (scenario === "same-physical-alias" && label.startsWith("AUTO_E_SIMD"))
+          ensure(candidate.slice_hits === 0 && candidate.slice_misses > 0,
+            `${kernel.name} ${label} alias did not use checked fallback: hits=${candidate.slice_hits} misses=${candidate.slice_misses}`);
+        if (scenario === "code-flag")
+          ensure(candidate.direct_write_hits === 0,
+            `${kernel.name} ${label} wrote code-flag memory directly`);
+        results[label] = {
+          digest: candidate.digest,
+          trapped: candidate.trapped,
+          slice_hits: candidate.slice_hits,
+          slice_misses: candidate.slice_misses,
+          callbacks: candidate.callbacks,
+          direct_write_hits: candidate.direct_write_hits,
+        };
+      }
+      fallbacks[scenario] = { mode_c_trapped: checked.trapped, candidates: results };
+    }
+
+    const d0Bench = mitCorpusBench(d0.d64, up64Layout, kernel);
+    const simdBench = mitCorpusBench(autoSimd.d64, up64Layout, kernel);
+    same(d0Bench.first_digest, simdBench.first_digest,
+      `${kernel.name} D0/AUTO_E_SIMD first-call parity`);
+    same(d0Bench.digest, simdBench.digest,
+      `${kernel.name} D0/AUTO_E_SIMD repeated benchmark parity`);
+    ensure(d0Bench.callback_delta === 0 && simdBench.callback_delta === 0,
+      `${kernel.name} benchmark warm callback count must be zero`);
+    rows[kernel.kind] = { normal: Object.fromEntries([...normal].map(([label, result]) =>
+      [label, { digest: result.digest, callbacks: result.callbacks,
+        page_slice_hits: result.slice_hits }])), fallbacks,
+      benchmark: { d0: d0Bench, auto_e_simd: simdBench } };
+    console.log(`MIT_LIB_${kernel.kind.toUpperCase()}_V8_MOCK_TLB label=v8_mock_tlb_only liveLinuxIntegration=false count=4096 warmup=${d0Bench.warmup_runs} samples=${d0Bench.sample_count} iterations_per_sample=${d0Bench.iterations_per_sample} d0_us=${d0Bench.median_us.toFixed(3)} auto_e_simd_us=${simdBench.median_us.toFixed(3)} speedup=${(d0Bench.median_us / simdBench.median_us).toFixed(3)} warm_0_c_calls=true sha256_parity=true`);
+  }
+  const report = {
+    schema: "kwfex.c1-generic-mit-libs.v1",
+    evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+    liveLinuxIntegration: false,
+    kernels: rows,
+  };
+  writeFileSync(`${outDir}/mit-libs-z3-cross-check.json`,
+    `${JSON.stringify(report, null, 2)}\n`);
+  return report;
+}
+
 const ordinary = generate("ordinary-c", ordinaryRawPath);
 const wine = generate("wine-primitives", wineRawPath);
 const wineAuto = generate("wine-auto-hoist", wineAutoRawPath);
@@ -2450,6 +2730,10 @@ const portableOverAuto = generate("portable-over-auto", portableOverAutoRawPath,
                                   { expectPrivateOps: true });
 const portableOverAutoSimd = generate("portable-over-auto-simd", portableOverAutoSimdRawPath,
                                       { expectPrivateOps: true });
+const mitLibsD0 = generate("mit-libs-d0", mitLibsD0RawPath,
+                           { expectPrivateOps: false });
+const mitLibsAutoSimd = generate("mit-libs-auto-simd", mitLibsAutoSimdRawPath,
+                                 { expectPrivateOps: true });
 for (const [width, report] of [["UP64", portableOverAutoSimd.d64Report],
                                ["UP32", portableOverAutoSimd.d32Report]]) {
   ensure(report.verification.backingDirectSimdLoads > 0 &&
@@ -2745,6 +3029,7 @@ const simdBulkParity = parityFor("simd-bulk", simdBulk);
 const autoHoistParity = autoHoistParityFor(autoHoistD0, autoHoistE);
 const c1GuestVaAtomics = verifyC1GuestVaAtomics(atomicRawPath);
 const c1AtomicWinePreflight = verifyC1AtomicWinePreflight(wineAuto, wineAutoSimd);
+const mitLibsParity = verifyMitCorpus(mitLibsD0, mitLibsAutoSimd);
 const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
@@ -2761,6 +3046,7 @@ const report = {
   liveLinuxIntegration: false,
   ordinary_c: ordinaryParity,
   wine_primitives: wineParity,
+  generic_mit_libraries: mitLibsParity,
   wine_auto_hoist: {
     parity: wineAutoParity,
     fallback_parity: "code_flag,cow_ro,same_physical_alias",

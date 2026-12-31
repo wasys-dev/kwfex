@@ -86,6 +86,9 @@ for (const name of exports) {
     lane_sources: laneSources,
     v128_loads: count(/\bv128\.load[a-z0-9_.]*/g),
     v128_stores: count(/\bv128\.store[a-z0-9_.]*/g),
+    i8x16_ops: count(/\bi8x16\.[a-z0-9_.]+/g),
+    i16x8_ops: count(/\bi16x8\.[a-z0-9_.]+/g),
+    f32x4_ops: count(/\bf32x4\.[a-z0-9_.]+/g),
     simd_ops: count(/\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_.]+/g),
     extract_lane: count(/\b[a-z0-9]+\.extract_lane(?:_[su])?\b/g),
     replace_lane: count(/\b[a-z0-9]+\.replace_lane\b/g),
@@ -110,6 +113,15 @@ for (const name of exports) {
     // vector; requiring a second load would contradict the ordinary-C body.
     assert(row.v128_loads >= 1 && row.v128_stores >= 1 && row.simd_ops >= 30,
       `${name} lacks its vector load/store or SIMD body`);
+  } else if (name === "kwfex_mit_png_up_u8") {
+    assert(row.v128_loads > 0 && row.v128_stores > 0 && row.i8x16_ops > 0,
+      `${name} did not retain i8x16 width-16 SIMD`);
+  } else if (name === "kwfex_mit_dsp_mix_f32") {
+    assert(row.v128_loads > 0 && row.v128_stores > 0 && row.f32x4_ops > 0,
+      `${name} did not retain f32x4 width-4 SIMD`);
+  } else if (name === "kwfex_mit_pcm_mix_u16") {
+    assert(row.v128_loads > 0 && row.v128_stores > 0 && row.i16x8_ops > 0,
+      `${name} did not retain i16x8 width-8 SIMD`);
   } else {
     assert(row.simd_ops > 0, `${name} implementation ${implementation} was not SIMD-vectorized`);
   }
