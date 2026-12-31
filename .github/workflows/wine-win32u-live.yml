@@ -43,6 +43,8 @@ jobs:
           node --check test/wine-win32u-live/resident_wasm_server.mjs
           node --check test/wine-win32u-live/abi10_host_bridge.mjs
           node --check test/wine-win32u-live/run_abi10_up64.mjs
+          node --check test/wine-win32u-live/ge_proton_wasm_host.mjs
+          node --check test/wine-win32u-live/run_proton_ge11_20.mjs
           bash -n thunk/wine/win32u-thunk/wasm-ld-wine-export-wrapper.sh
           python3 -m py_compile thunk/wine/win32u-thunk/abi10_overlay.py
           gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -I thunk/wine/win32u-thunk \
@@ -668,11 +670,176 @@ jobs:
           cat out/evidence-abi10/mixed-gva-probe-stats.json
           cat out/evidence-abi10/mixed-stats.json
 
+      - name: Upload built ABI 10 op=4 kernel64.wasm for matched GE-Proton11-20 job (zero duplicate rebuild)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-abi10-kernel64-${{ github.sha }}
+          path: ${{ runner.temp }}/up-wine-abi10-output/up/kernel64.wasm
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Upload live ABI 10 UP64 3-mode Wine 11.0 evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: wine-win32u-abi10-up64-${{ github.sha }}
           path: out/evidence-abi10
+          retention-days: 14
+          if-no-files-found: warn
+
+  proton-ge11-20-live:
+    needs: [contract-and-pe, abi10-up64-live]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-abi10-kernel64-${{ github.sha }}
+          path: inputs/cand-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52893285380'
+          name: ge-proton11-20-win32u-dibdrv-wasm-9aa70f0003ad1a8593db9ef7b334c030a509affa
+          path: inputs/h3-ge
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880690426'
+          name: proton-source-overlay-646821b9b866f39914de8271a63c88af3938f592
+          path: ${{ runner.temp }}/c1-ge
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880264292'
+          name: abi10-proton-x64-data-overlay-52880264292-1
+          path: ${{ runner.temp }}/z3-ge-data
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Apply opt-in JS import hook & run matched GE-Proton11-20 ABI 10 UP64 pair (Mode B mixed staging)
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends zstd
+          UNKERNEL="$RUNNER_TEMP/unkernel-ge-js"
+          cp -a vendor/unkernel "$UNKERNEL"
+          # Minimal host-side kwfex_wine import hook ONLY (kernel64.wasm already built!).
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_wine = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexWineBlendHost; return h ? h.dispatch(this.exports, this.memory, ...args) : 1n; } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/ge-vm-work"
+          mkdir -p "$wdir" out/evidence-ge-proton
+          fallocate -d "$bdir/components/wine-data.img" 2>/dev/null || true
+          zstd -d --sparse "$RUNNER_TEMP/z3-ge-data/proton-x64-data.img.zst" -o "$wdir/proton-x64-data.img"
+          sha256sum "$RUNNER_TEMP/c1-ge/pair/win32u-stock-x86_64.so" "$RUNNER_TEMP/c1-ge/pair/win32u-z2-modified-x86_64.so" inputs/h3-ge/kwfex_ge_proton11_20_win32u_dibdrv.wasm | tee out/evidence-ge-proton/inputs.sha256
+
+          echo "=== GE-PROTON MODE A: MATCHED STOCK (C1 #114 8ac3e8b5 + #86 stock kernel64) ==="
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20.mjs \
+            --mode proton_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-proton" \
+            --win32u-so "$RUNNER_TEMP/c1-ge/pair/win32u-stock-x86_64.so" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe"
+
+          echo "=== GE-PROTON MODE B: MATCHED MIXED STAGING (C1 #114 a7912af7 + H3 #111 GE-Proton 18299958704) ==="
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_host_bridge.mjs" \
+          KWFEX_WINE_GE_PROTON_WASM="$PWD/inputs/h3-ge/kwfex_ge_proton11_20_win32u_dibdrv.wasm" \
+          KWFEX_WINE_MODE_LABEL="proton_mixed" \
+          KWFEX_WINE_STATS_OUT="$PWD/out/evidence-ge-proton/proton_mixed-stats.json" \
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20.mjs \
+            --mode proton_mixed \
+            --kernel "$PWD/inputs/cand-kernel/kernel64.wasm" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-proton" \
+            --win32u-so "$RUNNER_TEMP/c1-ge/pair/win32u-z2-modified-x86_64.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_abi10_provider.so" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe"
+
+          echo "=== MATCHED GE-PROTON11-20 PARITY, COMMITS, X86_FB=0 & DUAL HALT 0 ==="
+          diff -u out/evidence-ge-proton/proton_stock-stdout.txt out/evidence-ge-proton/proton_mixed-stdout.txt
+          ge_hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-ge-proton/proton_mixed-stderr.txt)
+          ge_fb=$(grep -c "Z2_WINE_BLEND_FALLBACK\|Z2_WINE_BLEND_STOCK_CALL" out/evidence-ge-proton/proton_mixed-stderr.txt || true)
+          test "$ge_hits" -eq 5
+          test "$ge_fb" -eq 0
+          node -e '
+            const fs = require("fs");
+            const s = JSON.parse(fs.readFileSync("out/evidence-ge-proton/proton_mixed-stats.json", "utf8"));
+            for (const m of ["proton_stock", "proton_mixed"]) {
+              const ex = JSON.parse(fs.readFileSync(`out/evidence-ge-proton/${m}-exit.json`, "utf8"));
+              if (ex.code !== 0 || ex.kind !== "halt" || ex.reason !== "halt") {
+                throw new Error(`bad exit tuple for ${m}: ${JSON.stringify(ex)}`);
+              }
+            }
+            if (
+              s.flavor !== "ge_proton11_20_dibdrv_wasm" ||
+              s.dispatchAttempts !== 5 || s.wasmBlendCommits !== 5 ||
+              s.mixedStagingCalls !== 5 || s.x86FallbackCalls !== 0 ||
+              s.variant8888 !== 4 || s.variant32 !== 1
+            ) {
+              throw new Error("GE-Proton mixed stats mismatch: " + JSON.stringify(s));
+            }
+            console.log(`Z2_GE_PROTON11_20_ABI10_UP64_MODE_B=PASS commits=${s.wasmBlendCommits} v8888=${s.variant8888} v32=${s.variant32} x86_fb=${s.x86FallbackCalls} copied_bytes=${s.wasmCopiedBytes} ms=${s.totalDispatchMs} flavor=${s.flavor} vm_halts=2/2`);
+          ' | tee out/evidence-ge-proton/summary-banner.txt
+          cat out/evidence-ge-proton/proton_mixed-stats.json
+
+      - name: Upload matched GE-Proton11-20 ABI 10 UP64 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-ge-proton11-20-${{ github.sha }}
+          path: out/evidence-ge-proton
           retention-days: 14
           if-no-files-found: warn

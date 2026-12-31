@@ -36,28 +36,40 @@ const PAGE_SIZE = 4096n;
 const MASK64 = 0xffffffffffffffffn;
 
 const h3Dir = process.env.KWFEX_WINE_H3_DIR ? resolve(process.env.KWFEX_WINE_H3_DIR) : null;
+const geProtonWasmPath = process.env.KWFEX_WINE_GE_PROTON_WASM ? resolve(process.env.KWFEX_WINE_GE_PROTON_WASM) : null;
 const statsOut = process.env.KWFEX_WINE_STATS_OUT ? resolve(process.env.KWFEX_WINE_STATS_OUT) : null;
 const runLabel = process.env.KWFEX_WINE_MODE_LABEL || "unknown";
 
-assert.ok(h3Dir, "KWFEX_WINE_H3_DIR is required");
+assert.ok(h3Dir || geProtonWasmPath, "KWFEX_WINE_H3_DIR or KWFEX_WINE_GE_PROTON_WASM is required");
 
-const stage1Path = resolve(h3Dir, "kwfex_wine_win32u_blend.wasm");
-const stage2Path = resolve(h3Dir, "kwfex_wine_win32u_blend_fastmem.wasm");
-const stage1Bytes = readFileSync(stage1Path);
-const stage2Bytes = readFileSync(stage2Path);
-const stage1Sha = createHash("sha256").update(stage1Bytes).digest("hex");
-const stage2Sha = createHash("sha256").update(stage2Bytes).digest("hex");
-
-const stage2Mod = new WebAssembly.Module(stage2Bytes);
-const stage2Imports = WebAssembly.Module.imports(stage2Mod);
-
-const stage1HostMod = await import(pathToFileURL(resolve(h3Dir, "wine_win32u_wasm_host.mjs")).href);
-const stage1Host = await stage1HostMod.createWineBlendWasmHost(stage1Bytes);
+let stage1Sha, stage2Sha, stage2Imports, stage1Host, flavorName;
+if (geProtonWasmPath) {
+  const geBytes = readFileSync(geProtonWasmPath);
+  stage1Sha = createHash("sha256").update(geBytes).digest("hex");
+  stage2Sha = null;
+  stage2Imports = [];
+  flavorName = "ge_proton11_20_dibdrv_wasm";
+  const geMod = await import(pathToFileURL(resolve(dirname(new URL(import.meta.url).pathname), "ge_proton_wasm_host.mjs")).href);
+  stage1Host = await geMod.createGeProtonDibdrvWasmHost(geBytes);
+} else {
+  const stage1Path = resolve(h3Dir, "kwfex_wine_win32u_blend.wasm");
+  const stage2Path = resolve(h3Dir, "kwfex_wine_win32u_blend_fastmem.wasm");
+  const stage1Bytes = readFileSync(stage1Path);
+  const stage2Bytes = readFileSync(stage2Path);
+  stage1Sha = createHash("sha256").update(stage1Bytes).digest("hex");
+  stage2Sha = createHash("sha256").update(stage2Bytes).digest("hex");
+  const stage2Mod = new WebAssembly.Module(stage2Bytes);
+  stage2Imports = WebAssembly.Module.imports(stage2Mod);
+  flavorName = "wine11_wow64_blend_wasm";
+  const stage1HostMod = await import(pathToFileURL(resolve(h3Dir, "wine_win32u_wasm_host.mjs")).href);
+  stage1Host = await stage1HostMod.createWineBlendWasmHost(stage1Bytes);
+}
 
 function freshStats(label) {
   return {
     runtimeScope: "unkernel_abi10_up64_linux_live",
     policy: "THUNK-FAULT-RESTART-1231",
+    flavor: flavorName,
     label,
     h3Stage1Sha256: stage1Sha,
     h3Stage2Sha256: stage2Sha,
