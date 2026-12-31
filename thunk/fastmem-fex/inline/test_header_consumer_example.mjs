@@ -806,6 +806,76 @@ for (const [label, layout, isMem64] of variants) {
   const tolV128 = measure(() => ex.portable_ascii_tolower_v128_guestva(vaTxtDst, vaTxtSrc, txtLen), 15, 60);
   ex.kwfex_inline_unbind_tlb();
 
+  /* 12. RFC 3629 UTF-8 Validator (SIMD128 ASCII fast-path) & 64 B/iter memset32. */
+  const vaMset32 = 0x80_01d0_0000n, vaUtfStr = 0x80_01e0_0000n;
+  const ms32Base = h.allocContig(16), utfStrBase = h.allocContig(4);
+  for (let p = 0; p < 16; p++) h.mapPage(vaMset32 + BigInt(p) * PAGE_SIZE, ms32Base + BigInt(p) * PAGE_SIZE, { write: true });
+  for (let p = 0; p < 4; p++) h.mapPage(vaUtfStr + BigInt(p) * PAGE_SIZE, utfStrBase + BigInt(p) * PAGE_SIZE, { write: true });
+
+  /* 12a. UTF-8 valid vectors (empty, 32K pure ASCII, mixed 2/3/4-byte, page-straddling 2/3/4-byte) */
+  ok(ex.portable_utf8_validate_v128_guestva(vaTxtSrc, 0, outPtr) === 0 && pDv.getInt32(outPtr, true) === 1,
+    `${label}: utf8 empty valid`);
+  const asciiBuf = new Uint8Array(txtLen);
+  for (let i = 0; i < txtLen; i++) asciiBuf[i] = 32 + (i % 95);
+  h.writeBytes(vaTxtSrc, asciiBuf);
+  ok(ex.portable_utf8_validate_v128_guestva(vaTxtSrc, txtLen, outPtr) === 0 && pDv.getInt32(outPtr, true) === 1,
+    `${label}: utf8 32 KiB pure ASCII valid`);
+  const utfMixed = new TextEncoder().encode("Hello café 你好世界 🚀😀 — U+D7FF:\uD7FF U+E000:\uE000 U+10FFFF:\u{10FFFF}");
+  h.writeBytes(vaUtfStr + 4095n, utfMixed);
+  ok(ex.portable_utf8_validate_v128_guestva(vaUtfStr + 4095n, utfMixed.length, outPtr) === 0 && pDv.getInt32(outPtr, true) === 1,
+    `${label}: utf8 mixed multibyte valid`);
+  for (const [nm, seq, expValid] of [
+    ["2B_split_valid",   [0xc3, 0xa9], 1],             /* é (U+00E9) */
+    ["3B_split_valid",   [0xe4, 0xb8, 0xad], 1],       /* 中 (U+4E2D) */
+    ["4B_split_valid",   [0xf0, 0x9f, 0x9a, 0x80], 1], /* 🚀 (U+1F680) */
+    ["overlong_2B",      [0xc0, 0x80], 0],
+    ["overlong_2B_c1",   [0xc1, 0xbf], 0],
+    ["overlong_3B",      [0xe0, 0x9f, 0xbf], 0],
+    ["surrogate_d800",   [0xed, 0xa0, 0x80], 0],
+    ["surrogate_dfff",   [0xed, 0xbf, 0xbf], 0],
+    ["overlong_4B",      [0xf0, 0x8f, 0xbf, 0xbf], 0],
+    ["above_10ffff",     [0xf4, 0x90, 0x80, 0x80], 0],
+    ["invalid_f5",       [0xf5, 0x80, 0x80, 0x80], 0],
+    ["lone_cont",        [0x80], 0],
+    ["truncated_3B",     [0xe4, 0xb8], 0],
+    ["truncated_4B",     [0xf0, 0x9f, 0x9a], 0],
+  ]) {
+    const u = Uint8Array.from(seq);
+    h.writeBytes(vaUtfStr + 4095n, u); /* splits right across 4 KiB page boundary! */
+    ok(ex.portable_utf8_validate_v128_guestva(vaUtfStr + 4095n, u.length, outPtr) === 0 &&
+       pDv.getInt32(outPtr, true) === expValid,
+      `${label}: utf8_v128 page-split ${nm} == ${expValid}`);
+    ok(ex.portable_utf8_validate_scalar_guestva(vaUtfStr + 4095n, u.length, outPtr) === 0 &&
+       pDv.getInt32(outPtr, true) === expValid,
+      `${label}: utf8_scalar page-split ${nm} == ${expValid}`);
+  }
+  ok(ex.portable_utf8_validate_v128_guestva(0x80_0900_0000n, 64, outPtr) === -1,
+    `${label}: utf8_v128 unmapped returns -1`);
+
+  /* 12b. portable_memset32_v128_guestva (aligned 64K, mid-word page-split +4094, COW_RO/code_flag) */
+  const msVal = 0x11223344;
+  const msExp = new Uint8Array(16384 * 4);
+  const msExpDv = new DataView(msExp.buffer);
+  for (let i = 0; i < 16384; i++) msExpDv.setUint32(i * 4, msVal, true);
+  ok(ex.portable_memset32_v128_guestva(vaMset32, msVal, 16384) === 0 &&
+     Buffer.compare(h.readBytes(vaMset32, 16384 * 4), msExp) === 0,
+    `${label}: memset32_v128 64 KiB aligned bit-exact`);
+  ok(ex.portable_memset32_v128_guestva(vaUtfStr + 4094n, msVal, 33) === 0 &&
+     Buffer.compare(h.readBytes(vaUtfStr + 4094n, 33 * 4), msExp.subarray(0, 33 * 4)) === 0,
+    `${label}: memset32_v128 mid-word page-split +4094 bit-exact`);
+  ok(ex.portable_memset32_v128_guestva(vaSetCow, msVal, 4 * 1024) === -5 &&
+     ex.portable_memset32_v128_guestva(vaSetCode, msVal, 3 * 1024) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: memset32_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const utfScalar = measure(() => ex.portable_utf8_validate_scalar_guestva(vaTxtSrc, txtLen, outPtr), 15, 60);
+  const utfV128 = measure(() => ex.portable_utf8_validate_v128_guestva(vaTxtSrc, txtLen, outPtr), 15, 60);
+  const ms32Scalar = measure(() => ex.portable_memset32_scalar_guestva(vaMset32, msVal, 16384), 15, 60);
+  const ms32V128 = measure(() => ex.portable_memset32_v128_guestva(vaMset32, msVal, 16384), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -822,6 +892,8 @@ for (const [label, layout, isMem64] of variants) {
     pcmI16ToF32_16k: { scalar: pcmCvtScalar, v128: pcmCvtV128, speedup: Number((pcmCvtScalar.medianUs / pcmCvtV128.medianUs).toFixed(2)) },
     pcmMixF32ToI16_16k: { scalar: pcmMixScalar, v128: pcmMixV128, speedup: Number((pcmMixScalar.medianUs / pcmMixV128.medianUs).toFixed(2)) },
     asciiTolower_32k: { scalar: tolScalar, v128: tolV128, speedup: Number((tolScalar.medianUs / tolV128.medianUs).toFixed(2)) },
+    utf8Ascii_32k: { scalar: utfScalar, v128: utfV128, speedup: Number((utfScalar.medianUs / utfV128.medianUs).toFixed(2)) },
+    memset32_64k: { scalar: ms32Scalar, v128: ms32V128, speedup: Number((ms32Scalar.medianUs / ms32V128.medianUs).toFixed(2)) },
   };
 }
 
@@ -833,4 +905,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} pcm_cvt=${summary.up64.pcmI16ToF32_16k.speedup}x/${summary.up32.pcmI16ToF32_16k.speedup}x pcm_mix=${summary.up64.pcmMixF32ToI16_16k.speedup}x/${summary.up32.pcmMixF32ToI16_16k.speedup}x tolower=${summary.up64.asciiTolower_32k.speedup}x/${summary.up32.asciiTolower_32k.speedup}x adler_v128=${summary.up64.adler32_32k.speedup}x/${summary.up32.adler32_32k.speedup}x png_up256=${summary.up64.pngUp256x256.speedup}x/${summary.up32.pngUp256x256.speedup}x mip256=${summary.up64.mip2x2_256x256.speedup}x/${summary.up32.mip2x2_256x256.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} utf8_32k=${summary.up64.utf8Ascii_32k.speedup}x/${summary.up32.utf8Ascii_32k.speedup}x memset32_64k=${summary.up64.memset32_64k.speedup}x/${summary.up32.memset32_64k.speedup}x pcm_cvt=${summary.up64.pcmI16ToF32_16k.speedup}x/${summary.up32.pcmI16ToF32_16k.speedup}x pcm_mix=${summary.up64.pcmMixF32ToI16_16k.speedup}x/${summary.up32.pcmMixF32ToI16_16k.speedup}x tolower=${summary.up64.asciiTolower_32k.speedup}x/${summary.up32.asciiTolower_32k.speedup}x imports=12 fail_closed=true`);

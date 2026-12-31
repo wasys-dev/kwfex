@@ -238,6 +238,10 @@ jobs:
             --export=portable_pcm_f32_mix_i16_v128_guestva \
             --export=portable_ascii_tolower_scalar_guestva \
             --export=portable_ascii_tolower_v128_guestva \
+            --export=portable_utf8_validate_scalar_guestva \
+            --export=portable_utf8_validate_v128_guestva \
+            --export=portable_memset32_scalar_guestva \
+            --export=portable_memset32_v128_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs

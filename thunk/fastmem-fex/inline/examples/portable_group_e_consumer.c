@@ -1493,3 +1493,152 @@ int32_t portable_ascii_tolower_scalar_guestva(uint64_t dst_va, uint64_t src_va, 
 int32_t portable_ascii_tolower_v128_guestva(uint64_t dst_va, uint64_t src_va, int32_t len) {
   return ascii_tolower_impl(dst_va, src_va, len, 1);
 }
+
+/* ============================================================================
+ * RFC 3629 UTF-8 Validator (SIMD128 64 B/iter ASCII fast-path) &
+ * 64 B/iter 4x-unrolled memset32 (handles mid-word 4 KiB page splits cleanly).
+ * ============================================================================ */
+static int32_t utf8_validate_impl(uint64_t src_va, int32_t len, int32_t *out_valid, int32_t use_simd) {
+  if (out_valid == 0 || len < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (len == 0) {
+    *out_valid = 1;
+    return KWFEX_GVA_ST_OK;
+  }
+  int32_t pf = kwfex_raw_preflight_read_span(src_va, (uint64_t)(uint32_t)len);
+  if (pf != 0) return pf;
+
+  uint32_t need = 0u, cont_min = 0x80u, cont_max = 0xbfu;
+  int32_t rem = len;
+  uint64_t cur = src_va, off = 0;
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_read_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    int32_t i = 0;
+    while (i < n) {
+#ifdef __wasm_simd128__
+      if (use_simd && need == 0u) {
+        while (i + 64 <= n) {
+          uint64_t p = off + (uint64_t)(uint32_t)i;
+          v128_t v = wasm_v128_or(
+            wasm_v128_or(kwfex_back_load_v128(p), kwfex_back_load_v128(p + 16u)),
+            wasm_v128_or(kwfex_back_load_v128(p + 32u), kwfex_back_load_v128(p + 48u)));
+          if (wasm_i8x16_bitmask(v) != 0) break;
+          i += 64;
+        }
+        while (i + 16 <= n) {
+          if (wasm_i8x16_bitmask(kwfex_back_load_v128(off + (uint64_t)(uint32_t)i)) != 0) break;
+          i += 16;
+        }
+        if (i >= n) break;
+      }
+#else
+      (void)use_simd;
+#endif
+      uint32_t b = kwfex_back_load_u8(off + (uint64_t)(uint32_t)i);
+      if (need == 0u) {
+        if (b < 0x80u) {
+          /* pure ASCII */
+        } else if (b >= 0xc2u && b <= 0xdfu) {
+          need = 1u; cont_min = 0x80u; cont_max = 0xbfu;
+        } else if (b == 0xe0u) {
+          need = 2u; cont_min = 0xa0u; cont_max = 0xbfu;
+        } else if ((b >= 0xe1u && b <= 0xecu) || b == 0xeeu || b == 0xefu) {
+          need = 2u; cont_min = 0x80u; cont_max = 0xbfu;
+        } else if (b == 0xedu) {
+          need = 2u; cont_min = 0x80u; cont_max = 0x9fu; /* reject surrogates U+D800..U+DFFF */
+        } else if (b == 0xf0u) {
+          need = 3u; cont_min = 0x90u; cont_max = 0xbfu;
+        } else if (b >= 0xf1u && b <= 0xf3u) {
+          need = 3u; cont_min = 0x80u; cont_max = 0xbfu;
+        } else if (b == 0xf4u) {
+          need = 3u; cont_min = 0x80u; cont_max = 0x8fu; /* reject > U+10FFFF */
+        } else {
+          *out_valid = 0;
+          return KWFEX_GVA_ST_OK;
+        }
+      } else {
+        if (b < cont_min || b > cont_max) {
+          *out_valid = 0;
+          return KWFEX_GVA_ST_OK;
+        }
+        need--;
+        cont_min = 0x80u;
+        cont_max = 0xbfu;
+      }
+      i++;
+    }
+    cur += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  *out_valid = (need == 0u) ? 1 : 0;
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_utf8_validate_scalar_guestva(uint64_t src_va, int32_t len, int32_t *out_valid) {
+  return utf8_validate_impl(src_va, len, out_valid, 0);
+}
+
+int32_t portable_utf8_validate_v128_guestva(uint64_t src_va, int32_t len, int32_t *out_valid) {
+  return utf8_validate_impl(src_va, len, out_valid, 1);
+}
+
+static uint32_t rot_byte_phase_u32(uint32_t v, uint32_t rot) {
+  return rot == 0u ? v : ((v >> (rot * 8u)) | (v << ((4u - rot) * 8u)));
+}
+
+static int32_t memset32_impl(uint64_t dst_va, uint32_t value, int32_t count_u32, int32_t use_simd) {
+  if (count_u32 < 0 || count_u32 > 0x1fffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  if (count_u32 == 0) return KWFEX_GVA_ST_OK;
+  int32_t byte_len = count_u32 * 4;
+  int32_t pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)(uint32_t)byte_len);
+  if (pf != 0) return pf;
+
+  uint32_t rot = 0u;
+  int32_t rem = byte_len;
+  uint64_t cur = dst_va, off = 0;
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_write_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    uint32_t rv = rot_byte_phase_u32(value, rot);
+    int32_t i = 0;
+#ifdef __wasm_simd128__
+    if (use_simd) {
+      v128_t fv = wasm_i32x4_splat((int32_t)rv);
+      while (i + 64 <= n) {
+        uint64_t p = off + (uint64_t)(uint32_t)i;
+        kwfex_back_store_v128(p,       fv);
+        kwfex_back_store_v128(p + 16u, fv);
+        kwfex_back_store_v128(p + 32u, fv);
+        kwfex_back_store_v128(p + 48u, fv);
+        i += 64;
+      }
+      while (i + 16 <= n) {
+        kwfex_back_store_v128(off + (uint64_t)(uint32_t)i, fv);
+        i += 16;
+      }
+    }
+#else
+    (void)use_simd;
+#endif
+    while (i + 4 <= n) {
+      kwfex_back_store_u32(off + (uint64_t)(uint32_t)i, rv);
+      i += 4;
+    }
+    while (i < n) {
+      kwfex_back_store_u8(off + (uint64_t)(uint32_t)i, (value >> (rot * 8u)) & 0xffu);
+      rot = (rot + 1u) & 3u;
+      i++;
+    }
+    cur += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_memset32_scalar_guestva(uint64_t dst_va, uint32_t value, int32_t count_u32) {
+  return memset32_impl(dst_va, value, count_u32, 0);
+}
+
+int32_t portable_memset32_v128_guestva(uint64_t dst_va, uint32_t value, int32_t count_u32) {
+  return memset32_impl(dst_va, value, count_u32, 1);
+}
