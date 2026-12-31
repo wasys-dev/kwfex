@@ -283,10 +283,12 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
 
   /* --- 2. UTF-8 -> UTF-16LE SIMD128 --- */
   h.writeBytes(VA_UTF8, utf8Buf);
-  ok(ex.portable_utf8_to_utf16le_guestva(VA_UTF16, utf16ExpBuf.length, VA_UTF8, utf8Buf.length, 64) === 0 &&
-     pDv.getInt32(64, true) === utf16ExpBuf.length / 2 &&
+  const utf16Units = utf16ExpBuf.length >> 1;
+  const uRc = ex.portable_utf8_to_utf16le_guestva(VA_UTF16, utf16Units, VA_UTF8, utf8Buf.length, 64);
+  const uGot = pDv.getInt32(64, true);
+  ok(uRc === 0 && uGot === utf16Units &&
      sha256Hex(h.readBytes(VA_UTF16, utf16ExpBuf.length)) === utf16ExpSha,
-    `${label} UTF-8->UTF-16LE ${utf8Buf.length}B mixed SHA-256 exact`);
+    `${label} UTF-8->UTF-16LE ${utf8Buf.length}B mixed SHA-256 exact (rc=${uRc} got=${uGot} exp=${utf16Units})`);
   /* +4095 page-boundary emoji + invalid byte -> U+FFFD */
   const splitUtf8 = Buffer.from([0xf0, 0x9f, 0x9a, 0x80, 0xff, 0x41]); /* 🚀 + invalid + 'A' */
   h.writeBytes(VA_UTF8 + 4095n, splitUtf8);
@@ -300,7 +302,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      isFaultBufUntouched(VA_CODE_BUF, 0x22, 0x44),
     `${label} UTF-8->UTF-16LE COW_RO=-5 / code_flag=-6 zero mutation`);
   const utfUs = measureMedianUs(() =>
-    ex.portable_utf8_to_utf16le_guestva(VA_UTF16, utf16ExpBuf.length, VA_UTF8, utf8Buf.length, 64));
+    ex.portable_utf8_to_utf16le_guestva(VA_UTF16, utf16Units, VA_UTF8, utf8Buf.length, 64));
 
   /* --- 3. Lock-Free Atomic Command Ring --- */
   ok(ex.portable_atomic_cmd_ring_guestva(VA_RING, RING_CAP, VA_CMDS, CMD_COUNT, 64, 72) === 0 &&
