@@ -898,7 +898,7 @@ void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
       ? B.CreateSExt(Index, I64, "page.chunk.index64")
       : B.CreateZExt(Index, I64, "page.chunk.index64");
   Value *ByteOffset = B.CreateShl(Index64, ConstantInt::get(I64, 2), "page.chunk.byte_offset");
-  auto HasWrapped = [&B, &Shape, ByteOffset](Value *Base, Value *Address,
+  auto HasWrapped = [&B, &Shape, ByteOffset, I64](Value *Base, Value *Address,
                                              const Twine &Name) {
     if (!Shape.SignedIndex) return B.CreateICmpULT(Address, Base, Name);
     Value *Negative = B.CreateICmpSLT(ByteOffset, ConstantInt::get(I64, 0),
