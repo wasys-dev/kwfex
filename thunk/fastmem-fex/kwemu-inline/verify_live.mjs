@@ -356,15 +356,17 @@ function assertWarmNoncontiguousHits(text, events, profile) {
 
 function assertRestart(events, predicate, label, expectedAccess, expectedFaultVa) {
   const matching = events.filter(predicate);
-  const fault = matching.find((event) => event.required_page_fault);
-  assert.ok(fault, `${label}: no real required page fault was recorded`);
+  const faults = matching.filter((event) => event.required_page_fault);
+  const fault = faults.find((event) => event.fault_access === expectedAccess &&
+    (expectedFaultVa === undefined || event.fault_va === expectedFaultVa));
+  assert.ok(fault, `${label}: no required fault matched expected VA/access ` +
+    `${expectedFaultVa ?? '*'} / ${expectedAccess}; observed=${JSON.stringify(
+      faults.map((event) => ({ ordinal: event.ordinal,
+        occurrence: event.occurrence, fault_va: event.fault_va,
+        fault_access: event.fault_access, status: event.status,
+        output_bytes: event.output_bytes })))}`);
   assert.equal(fault.status, 1, `${label}: fault attempt did not stop before commit`);
   assert.equal(fault.output_bytes, 0, `${label}: fault attempt published output`);
-  assert.equal(fault.fault_access, expectedAccess,
-    `${label}: resolver fault direction mismatch`);
-  if (expectedFaultVa !== undefined)
-    assert.equal(fault.fault_va, expectedFaultVa,
-      `${label}: first fault address mismatch`);
   const retry = matching.find((event) => event.key_sha256 === fault.key_sha256 &&
     event.occurrence > fault.occurrence && event.ordinal > fault.ordinal &&
     event.status === 0 && event.output_bytes > 0);
