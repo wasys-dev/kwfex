@@ -738,6 +738,14 @@ function atomicExport(exports, name, width) {
   return fn;
 }
 
+function atomicGuestPointer(value) {
+  const va = address(value);
+  if (profile === 'up64') return va;
+  assert.ok(va <= 0xffffffffn,
+    `UP32 C1 atomic GuestVA 0x${va.toString(16)} exceeds wasm32 pointer width`);
+  return Number(va);
+}
+
 function expectAtomicTrap(call, label) {
   let caught = null;
   try {
@@ -758,8 +766,10 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
   const dataVa = address(dataVaValue);
   const resultVa = address(resultVaValue);
   const probeVa = address(probeVaValue);
+  const probePointer = atomicGuestPointer(probeVa);
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
-    binding: null, smcWitness: null, outputSha256: null };
+    binding: null, smcWitness: null, outputSha256: null,
+    wasmExecNs: 0n, tlbPrebindHostNs: 0n };
   let unbindTlb = null;
   try {
     kernelExport('kwfex_gva_reset_v1', [cpu]);
@@ -777,8 +787,8 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
       const store32 = atomicExport(body.exports, 'store', 32);
       const load64 = atomicExport(body.exports, 'load', 64);
       const store64 = atomicExport(body.exports, 'store', 64);
-      const va32 = dataVa + 0x100n;
-      const va64 = dataVa + 0x108n;
+      const va32 = atomicGuestPointer(dataVa + 0x100n);
+      const va64 = atomicGuestPointer(dataVa + 0x108n);
       const warmImportsBefore = stats.guestAccessImports;
       const warmCallbacksBefore = stats.tlbBindingCallbacks;
       store32(va32, 10);
@@ -881,13 +891,13 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
       const alignedVa = probeVa - 1n;
       const before = Number(kernel.kwfex_gva_load_u32_v1(cpu, alignedVa)) >>> 0;
       expectAtomicTrap(() => atomicExport(body.exports, 'store', 32)(
-        probeVa, 0xffffffff), 'misaligned C1 u32 store');
+        probePointer, 0xffffffff), 'misaligned C1 u32 store');
       const after = Number(kernel.kwfex_gva_load_u32_v1(cpu, alignedVa)) >>> 0;
       assert.equal(after, before, 'misaligned C1 atomic changed guest bytes');
       detail = { action: 'misaligned', trapped: true, bytesMutated: 0 };
     } else if (action === 2) {
       expectAtomicTrap(() => atomicExport(body.exports, 'rmw_add', 32)(
-        probeVa, 1), 'read-only C1 u32 atomic add');
+        probePointer, 1), 'read-only C1 u32 atomic add');
       const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
       const faultAddress = requiredPageFault
         ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
@@ -905,7 +915,7 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
       const before = u64(kernel.kwfex_gva_load_u64_v1(cpu, probeVa));
       const writesBefore = u64(body.exports.kwfex_inline_stats(1));
       expectAtomicTrap(() => atomicExport(body.exports, 'rmw_add', 64)(
-        probeVa, 1n), 'code-marked C1 u64 atomic add');
+        probePointer, 1n), 'code-marked C1 u64 atomic add');
       const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
       assert.equal(requiredPageFault, 0,
         'code-marked C1 atomic unexpectedly requested a Linux page fault');
@@ -921,7 +931,7 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
       detail = { action: 'code_flag', trapped: true, codeFlagSet: true,
         directWriteHits: '0', bytesMutated: 0, codeFlagViolations: 0 };
     } else if (action === 4) {
-      expectAtomicTrap(() => atomicExport(body.exports, 'load', 32)(probeVa),
+      expectAtomicTrap(() => atomicExport(body.exports, 'load', 32)(probePointer),
         'unmapped C1 u32 atomic load');
       const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
       const faultAddress = requiredPageFault

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Live ABI 10 guest which drives C1's generated atomic module through the
 // existing CPUID/GuestVA transport and checks the resulting Linux memory.
+#define _GNU_SOURCE
 #include <errno.h>
 #include <linux/reboot.h>
 #include <setjmp.h>
@@ -120,9 +121,12 @@ static int fail(const char *check, uint64_t actual, uint64_t expected)
 
 int main(void)
 {
+	/* The UP32 C1 module's external-memory pointers are Wasm i32 values. */
+	const int map_flags = MAP_PRIVATE | MAP_ANONYMOUS |
+		(strcmp(KWFEX_ATOMICS_PROFILE, "up32") == 0 ? MAP_32BIT : 0);
 	const size_t region_bytes = (size_t)(4u * ATOMICS_PAGE_BYTES);
 	uint8_t *region = mmap(NULL, region_bytes, PROT_READ | PROT_WRITE,
-			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			       map_flags, -1, 0);
 	if (region == MAP_FAILED) {
 		perror("KWFEX_LIVE_C11_ATOMICS_MMAP");
 		return 40;
@@ -133,7 +137,7 @@ int main(void)
 	uint8_t *unmapped = region + (size_t)(3u * ATOMICS_PAGE_BYTES);
 	uint64_t *results = mmap(NULL, (size_t)ATOMICS_PAGE_BYTES,
 				 PROT_READ | PROT_WRITE,
-				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				 map_flags, -1, 0);
 	if (results == MAP_FAILED) {
 		perror("KWFEX_LIVE_C11_ATOMICS_RESULTS_MMAP");
 		munmap(region, region_bytes);
