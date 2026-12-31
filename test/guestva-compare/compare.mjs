@@ -21,9 +21,10 @@ const z2ProtonDir = args.has("--z2-proton-dir") ? resolve(args.get("--z2-proton-
 const z2TraceOnDir = args.has("--z2-trace-on-dir") ? resolve(args.get("--z2-trace-on-dir")) : null;
 const h3MultisizeDir = args.has("--h3-multisize-dir") ? resolve(args.get("--h3-multisize-dir")) : null;
 const z3RealLibsSummaryLogPath = args.has("--z3-real-libs-summary-log") ? resolve(args.get("--z3-real-libs-summary-log")) : null;
+const z3CrosspageWriteAtomicityLogPath = args.has("--z3-crosspage-write-atomicity-log") ? resolve(args.get("--z3-crosspage-write-atomicity-log")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
-if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--z2-live-wine-dir", "--z2-multiop-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--c2-trace", "--c2-artifact-dir", "--z3-real-libs-summary-log"].every((key) => args.has(key))) {
-	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --z2-live-wine-dir DIR --z2-multiop-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --c2-trace FILE --c2-artifact-dir DIR --z3-real-libs-summary-log FILE --out FILE [--candidate-manifest FILE]");
+if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--z2-live-wine-dir", "--z2-multiop-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--c2-trace", "--c2-artifact-dir", "--z3-real-libs-summary-log", "--z3-crosspage-write-atomicity-log"].every((key) => args.has(key))) {
+	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --z2-live-wine-dir DIR --z2-multiop-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --c2-trace FILE --c2-artifact-dir DIR --z3-real-libs-summary-log FILE --z3-crosspage-write-atomicity-log FILE --out FILE [--candidate-manifest FILE]");
 }
 
 const LIVE_BASELINES = [
@@ -187,42 +188,42 @@ const H3_MULTISIZE_CEILING = {
 const Z3_GROUP_E_CONSUMER = {
 	owner: "Z3",
 	pullRequest: 115,
-	commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
-	runId: "52987605337",
-	jobId: "164061884192",
-	artifactId: "18339111565",
-	artifactName: "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80",
-	zipBytes: 227198,
-	zipSha256: "a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881",
+	commit: "7afaf469327c4c9e97ca3364744e0b6eebdcb807",
+	runId: "53001520803",
+	jobId: "164108649300",
+	artifactId: "18344942623",
+	artifactName: "thunk-fastmem-inline-5e85b0a523d20df7bb3240f5a205f03ae6725224",
+	zipBytes: 231428,
+	zipSha256: "a659be3361c9e28b253157ef7a4f4a508f48cc0fbcd7df8f5f3f28b2b4528cb3",
 	liveLinuxIntegration: false,
 	classification: "v8_mock_tlb_only_group_e_consumer_lto_guestva_atomics_and_real_libraries",
 };
 
 const Z3_PREFLIGHT_LOG_EVIDENCE = {
 	owner: "Z3",
-	runId: "52987605337",
-	jobId: "164061884192",
-	artifactId: "18339111565",
-	artifactName: "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80",
-	zipBytes: 227198,
-	zipSha256: "a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881",
-	commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
+	runId: "53001520803",
+	jobId: "164108649300",
+	artifactId: "18344942623",
+	artifactName: "thunk-fastmem-inline-5e85b0a523d20df7bb3240f5a205f03ae6725224",
+	zipBytes: 231428,
+	zipSha256: "a659be3361c9e28b253157ef7a4f4a508f48cc0fbcd7df8f5f3f28b2b4528cb3",
+	commit: "7afaf469327c4c9e97ca3364744e0b6eebdcb807",
 	source: "pinned_actions_run_log",
 	liveLinuxIntegration: false,
 	classification: "wasm_internal_preflight_structural_only",
-	rect2d: "PASS [Z3_PREFLIGHT_RECT_2D] checks=36 up64=11.347us->1.932us (5.87x) up32=12.278us->1.722us (7.13x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared",
-	atomicRect2d: "PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=32 mip256_up64=6.32us->7us (+0.68us) mip256_up32=6.219us->6.84us (+0.621us) ycbcr256_up64=71.487us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared",
+	rect2d: "PASS [Z3_PREFLIGHT_RECT_2D] checks=36 up64=21.132us->1.873us (11.28x) up32=23.205us->1.823us (12.73x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared",
+	atomicRect2d: "PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=32 mip256_up64=6.38us->7.05us (+0.67us) mip256_up32=6.149us->6.781us (+0.632us) ycbcr256_up64=71.858us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared",
 };
 
 const Z3_LATEST_STRUCTURAL_EVIDENCE = {
 	owner: "Z3",
-	runId: "52987605337",
-	jobId: "164061884192",
-	artifactId: "18339111565",
-	artifactName: "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80",
-	zipBytes: 227198,
-	zipSha256: "a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881",
-	commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
+	runId: "53001520803",
+	jobId: "164108649300",
+	artifactId: "18344942623",
+	artifactName: "thunk-fastmem-inline-5e85b0a523d20df7bb3240f5a205f03ae6725224",
+	zipBytes: 231428,
+	zipSha256: "a659be3361c9e28b253157ef7a4f4a508f48cc0fbcd7df8f5f3f28b2b4528cb3",
+	commit: "7afaf469327c4c9e97ca3364744e0b6eebdcb807",
 	source: "pinned_ci_acceptance_summary_and_job_log",
 	liveLinuxIntegration: false,
 	classification: "v8_mock_tlb_only_zero_copy_lto_guestva_atomic_and_real_library_structural_evidence",
@@ -247,18 +248,32 @@ const Z3_LATEST_STRUCTURAL_EVIDENCE = {
 	},
 };
 
+const Z3_CROSSPAGE_WRITE_ATOMICITY_PIN = {
+	owner: "Z3",
+	runId: "53001520803",
+	jobId: "164108649300",
+	artifactId: "18344942623",
+	artifactName: "thunk-fastmem-inline-5e85b0a523d20df7bb3240f5a205f03ae6725224",
+	zipBytes: 231428,
+	zipSha256: "a659be3361c9e28b253157ef7a4f4a508f48cc0fbcd7df8f5f3f28b2b4528cb3",
+	commit: "7afaf469327c4c9e97ca3364744e0b6eebdcb807",
+	source: "pinned_actions_job_log",
+	liveLinuxIntegration: false,
+	classification: "v8_mock_tlb_only",
+};
+
 const Z3_REAL_LIBS_SUITE_PIN = {
 	owner: "Z3",
 	pullRequest: 115,
-	commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
-	runId: "52987605337",
-	jobId: "164061884192",
-	artifactId: "18339111565",
-	artifactName: "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80",
-	zipBytes: 227198,
-	zipSha256: "a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881",
+	commit: "7afaf469327c4c9e97ca3364744e0b6eebdcb807",
+	runId: "53001520803",
+	jobId: "164108649300",
+	artifactId: "18344942623",
+	artifactName: "thunk-fastmem-inline-5e85b0a523d20df7bb3240f5a205f03ae6725224",
+	zipBytes: 231428,
+	zipSha256: "a659be3361c9e28b253157ef7a4f4a508f48cc0fbcd7df8f5f3f28b2b4528cb3",
 	producerSummaryFile: "out/z3-real-libs-summary.json",
-	producerSchema: "kwfex-z3-real-libs-summary/v1",
+	producerSchema: "kwfex-z3-real-libs-summary/v2",
 	producerSummaryPackaged: false,
 	evidenceLabel: "v8_mock_tlb_only",
 	liveLinuxIntegration: false,
@@ -357,7 +372,7 @@ function buildFrontendBackendCapabilityMatrix(c1, z3) {
 
 const STRUCTURAL_ONLY = [
 	{ owner: "C1", pullRequest: 116, commit: "5e58a38b734b963b7a48d91630b51afc5a1d8cef", runId: "52995542532", artifactId: "18342458170", liveLinuxIntegration: false, class: "v8_mock_tlb_only 16-page span, LLVM auto-hoist/SIMD provenance, seven-function WAT audit, and 18 C11 atomic operations" },
-	{ owner: "Z3", pullRequest: 115, commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84", runId: "52987605337", artifactId: "18339111565", liveLinuxIntegration: false, class: "v8_mock_tlb_only multi-library LTO, 18 GuestVA atomic operations, 2D preflight, span contract, and five-family real-library suite" },
+	{ owner: "Z3", pullRequest: 115, commit: "7afaf469327c4c9e97ca3364744e0b6eebdcb807", runId: "53001520803", artifactId: "18344942623", liveLinuxIntegration: false, class: "v8_mock_tlb_only multi-library LTO, 18 GuestVA atomic operations, 2D preflight, span contract, eight-workload real-library suite, and 1,848 cross-page write-atomicity checks" },
 	{ owner: "H3", pullRequest: 111, commit: "8242ab88", runId: "52893285380", artifactId: "18299083664", liveLinuxIntegration: false, class: "Wine 11 primitives C/D/MRU/shared variants" },
 	{ owner: "H3", pullRequest: 111, commit: "f874b30ad803f69b8951825b593b3e96b9086874", runId: "52987559446", artifactId: "18339711677", liveLinuxIntegration: false, class: "64-export 11-arm x 3-size x 18-op v8 mock-TLB/private-Wasm ceiling, ROP3/HALFTONE/tile checks, and 2D preflight" },
 	{ ...Z3_GROUP_E_CONSUMER, liveLinuxIntegration: false, class: "pure-MIT Group E consumer artifact; structural parity only" },
@@ -1084,6 +1099,8 @@ function validateC2GroupETrace(trace, logsByModeProfile) {
 		source: trace.source,
 		liveLinuxIntegration: true,
 		classification: "live_abi10_linux",
+		comparisonScope: "64 KiB contiguous fill vs per-u64 checked Mode C imports",
+		scopeCaveat: "not stock kwemu or Wine speedup",
 		profileCount: normalized.length,
 		cleanHalts: 4,
 		parityVerified: true,
@@ -1127,21 +1144,28 @@ function parseZ3RealLibsSuite(logPath) {
 		if (!match) throw new Error(`Z3 ${name} must contain UP64/UP32 positive speedups`);
 		return { up64: positiveNumber(match[1], `${name}.up64`), up32: positiveNumber(match[2], `${name}.up32`), unit: "x" };
 	};
+	const workloads = Number(token("workloads"));
 	const checks = Number(token("checks"));
 	const imports = Number(token("imports"));
 	const dummyWrites = Number(token("dummy_writes"));
 	const codeFlagDirectWriteViolations = Number(token("code_flag_violations"));
 	const variants = token("variants").split(",");
 	const expectedVariants = ["up64", "up64_shared", "up32", "up32_shared"];
-	if (checks !== 84 || imports !== 12 || dummyWrites !== 0 || codeFlagDirectWriteViolations !== 0 ||
+	if (workloads !== 8 || checks !== 116 || imports !== 12 || dummyWrites !== 0 || codeFlagDirectWriteViolations !== 0 ||
 		JSON.stringify(variants) !== JSON.stringify(expectedVariants)) {
-		throw new Error(`Z3 real-libraries suite structural contract mismatch: ${JSON.stringify({ checks, imports, dummyWrites, codeFlagDirectWriteViolations, variants })}`);
+		throw new Error(`Z3 real-libraries suite structural contract mismatch: ${JSON.stringify({ workloads, checks, imports, dummyWrites, codeFlagDirectWriteViolations, variants })}`);
 	}
 	const sha256Span16Us = positiveNumber(token("sha256_64k").replace(/us$/, ""), "sha256_64k");
 	const pthreadQueue128Span16Us = positiveNumber(token("queue128").replace(/us$/, ""), "queue128");
+	const microsecondSample = (name) => {
+		const match = token(name).match(/^((?:\d+(?:\.\d+)?|\.\d+))us\(1x\)$/);
+		if (!match) throw new Error(`Z3 ${name} must be a positive microsecond sample with its 1x reference marker`);
+		return positiveNumber(match[1], `${name}.microseconds`);
+	};
 	return {
 		...Z3_REAL_LIBS_SUITE_PIN,
 		classification: "structuralOnly",
+		workloads,
 		checks,
 		imports,
 		dummyWrites,
@@ -1153,7 +1177,46 @@ function parseZ3RealLibsSuite(logPath) {
 			pixman: { srcOver256x256: pair("pixman_over") },
 			textCrypto: { utf8_64k: pair("utf8"), sha256_64k_span16_us: sha256Span16Us },
 			libcPthread: { queue128_span16_us: pthreadQueue128Span16Us },
+			bc1Dxt1: { decode256x256Span16Us: microsecondSample("dxt1") },
+			audioPcm: { mix16kScalarOverV128: pair("pcm_mix") },
+			idct8x8: { blocks64Span16Us: microsecondSample("idct8x8") },
 		},
+		marker,
+	};
+}
+
+function parseZ3CrosspageWriteAtomicity(logPath) {
+	if (!logPath || !existsSync(logPath)) throw new Error("Z3 cross-page atomicity marker log is missing");
+	const lines = readFileSync(logPath, "utf8").split(/\r?\n/).filter((line) => line.length > 0);
+	if (lines.length !== 1 || !lines[0].startsWith("PASS [Z3_CROSSPAGE_WRITE_ATOMICITY_CHECK] ")) {
+		throw new Error(`Z3 cross-page atomicity log must contain exactly one passing marker: ${JSON.stringify(lines)}`);
+	}
+	const marker = lines[0];
+	const token = (name) => {
+		const matches = [...marker.matchAll(new RegExp(`(?:^|\\s)${name}=([^\\s]+)`, "g"))];
+		if (matches.length !== 1) throw new Error(`Z3 cross-page atomicity marker requires exactly one ${name}= token`);
+		return matches[0][1];
+	};
+	const checks = Number(token("checks"));
+	const bytesMutated = Number(token("bytes_mutated"));
+	const kRange = token("k_range");
+	const faults = token("faults").split(",");
+	const profiles = token("profiles").split(",");
+	const modes = token("modes").split(",");
+	if (checks !== 1848 || bytesMutated !== 0 || kRange !== "1..15" ||
+		JSON.stringify(faults) !== JSON.stringify(["cow", "code", "unmapped"]) ||
+		JSON.stringify(profiles) !== JSON.stringify(["up64", "up32"]) ||
+		JSON.stringify(modes) !== JSON.stringify(["default", "write_probe"])) {
+		throw new Error(`Z3 cross-page atomicity structural contract mismatch: ${JSON.stringify({ checks, bytesMutated, kRange, faults, profiles, modes })}`);
+	}
+	return {
+		...Z3_CROSSPAGE_WRITE_ATOMICITY_PIN,
+		checks,
+		bytesMutated,
+		kRange,
+		faults,
+		profiles,
+		modes,
 		marker,
 	};
 }
@@ -2082,9 +2145,28 @@ function parseZ2LiveWine(root) {
 		eAutoSimdExecutionAttribution: {
 			arm: "e_auto_simd",
 			implementationClass: "unmodified_wine_llvm_auto_simd",
-			peSmoke: { calls: 5, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
-			forkCowProbe: { calls: 2, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
-			repeatAb: { calls: 136, path: "auto-simd-mode-d-primary-module", autoHoistCalls: repeated.e_auto_simd.eAutoAutoHoistCalls },
+			peSmoke: {
+				calls: 5,
+				primaryCommits: pe.e_auto_simd.eAutoAutoHoistCalls,
+				checkedModeCFallbackCommits: pe.e_auto_simd.eAutoSmokeModeCFallbacks,
+				path: "checked-wasm-mode-c-fallback",
+			},
+			forkCowProbe: {
+				calls: 2,
+				primaryCommits: cow.e_auto_simd.primaryModule.wasmBlendCommits,
+				checkedModeCFallbackCommits: cow.e_auto_simd.checkedModeCFallback.wasmBlendCommits,
+				path: "checked-wasm-mode-c-fallback",
+				primaryCowProof: "pending",
+			},
+			repeatAb: {
+				calls: 136,
+				primaryCommits: repeated.e_auto_simd.primaryModule.wasmBlendCommits,
+				checkedModeCFallbackCommits: repeated.e_auto_simd.checkedModeCFallback?.wasmBlendCommits ?? 0,
+				path: "auto-simd-mode-d-primary-module",
+				comparisonReference: "stock kwemu a_stock at matched workload size",
+				scope: "guest QPC-to-QPC 64-iteration probe; not full-game FPS",
+				qpcBySize: qpcRows.e_auto_simd,
+			},
 		},
 		parityBanner: banner,
 	};
@@ -3271,16 +3353,19 @@ if (candidateContractSelfTest) {
 		for (const profile of ["up64", "up32"]) {
 			for (const mode of ["c", "d"]) {
 				const guestVaImports = mode === "c" ? 64 : 0;
+				const elapsedNs = mode === "c" ? "2000" : "1000";
+				const dispatchWallNs = mode === "c" ? "1800" : "900";
+				const operationWasmExecNs = mode === "c" ? "1200" : "600";
 				const operationTlbBindingCallbacks = 0;
 				const operationTlbBaseQueries = 0;
 				const summary = { mode, profile, status: 0, completed: true, bytesPerRound: 65536, rounds: 64, maxSpanPages: 16,
-					dispatchWallNs: "900", operationWasmExecNs: "600", operationGuestVaImports: guestVaImports,
+					dispatchWallNs, operationWasmExecNs, operationGuestVaImports: guestVaImports,
 					operationTlbBindingCallbacks, operationTlbBaseQueries,
 					pageSliceHits: mode === "c" ? "0" : "64", pageSliceHitsPerRound: mode === "c" ? 0 : 1,
 					pageSliceMisses: "0" };
 				logsByModeProfile[`${mode}/${profile}`] = [
 					"kernel exited: halt (code 0)",
-					`KWFEX_GROUP_E_LIVE_PASS rounds=64 bytes_per_round=65536 bytes_total=4194304 contiguous_pages=16 va=4096 pfn=7 sha256=${sha256} elapsed_ns=1000`,
+					`KWFEX_GROUP_E_LIVE_PASS rounds=64 bytes_per_round=65536 bytes_total=4194304 contiguous_pages=16 va=4096 pfn=7 sha256=${sha256} elapsed_ns=${elapsedNs}`,
 					`KWFEX_GROUP_E_HOST_SUMMARY mode=${mode} profile=${profile} ${JSON.stringify(summary)}`,
 			].join("\n");
 			}
@@ -3289,7 +3374,8 @@ if (candidateContractSelfTest) {
 	};
 	const groupEGoodFixture = groupEFixture();
 	const groupEGood = validateC2GroupETrace(groupEGoodFixture.trace, groupEGoodFixture.logsByModeProfile);
-	if (!groupEGood.liveLinuxIntegration || groupEGood.profileCount !== 2 || groupEGood.cleanHalts !== 4 ||
+	if (!groupEGood.liveLinuxIntegration || groupEGood.comparisonScope !== "64 KiB contiguous fill vs per-u64 checked Mode C imports" ||
+		groupEGood.scopeCaveat !== "not stock kwemu or Wine speedup" || groupEGood.profileCount !== 2 || groupEGood.cleanHalts !== 4 ||
 		groupEGood.profiles.some((profile) => profile.arms.d.operationGuestVaImports !== 0 || profile.arms.d.operationTlbBindingCallbacks !== 0 || profile.arms.d.operationTlbBaseQueries !== 0)) {
 		throw new Error("C2 Group E positive UP64/UP32 fixture did not pass strict parity/import/halt checks");
 	}
@@ -3348,6 +3434,8 @@ const c2GroupELive = c2GroupEArtifactDir ? parseC2GroupEArtifact(c2GroupEArtifac
 	status: "not_pinned",
 	liveLinuxIntegration: false,
 	classification: "optional_evidence_absent",
+	comparisonScope: "64 KiB contiguous fill vs per-u64 checked Mode C imports",
+	scopeCaveat: "not stock kwemu or Wine speedup",
 	profileCount: 0,
 	cleanHalts: 0,
 	pendingProducer: { runId: "52995921912", commit: "4d7e752d8a89b0ef3ea027ca6ba8a2d712586fe2", state: "in_progress_at_turn_54_inspection" },
@@ -3360,6 +3448,7 @@ const z2ProtonModeD = z2ProtonDir ? parseZ2ProtonModeD(z2ProtonDir) : null;
 const z2TraceOnQuarantine = z2TraceOnDir ? parseZ2TraceOnQuarantine(z2TraceOnDir) : null;
 const h3MultisizeCeiling = h3MultisizeDir ? parseH3MultisizeCeiling(h3MultisizeDir) : null;
 const z3RealLibsSuite = parseZ3RealLibsSuite(z3RealLibsSummaryLogPath);
+const z3CrosspageWriteAtomicity = parseZ3CrosspageWriteAtomicity(z3CrosspageWriteAtomicityLogPath);
 const frontendBackendCapabilityMatrix = c1MarkedFrontend
 	? buildFrontendBackendCapabilityMatrix(c1MarkedFrontend, Z3_LATEST_STRUCTURAL_EVIDENCE)
 	: null;
@@ -3399,6 +3488,7 @@ const report = {
 	z3PreflightLogEvidence: Z3_PREFLIGHT_LOG_EVIDENCE,
 	z3LatestStructuralEvidence: Z3_LATEST_STRUCTURAL_EVIDENCE,
 	z3RealLibsSuite,
+	z3CrosspageWriteAtomicity,
 	structuralOnly: STRUCTURAL_ONLY,
 	candidateArtifactManifest,
 	additionalCandidateArtifacts: acceptedCandidates,
@@ -3428,8 +3518,8 @@ if (frontendBackendCapabilityMatrix) {
 	console.log(`GUESTVA_FRONTEND_BACKEND_CAPABILITY_MATRIX schema=${frontendBackendCapabilityMatrix.schema} evidenceInventoryOnly=true rows=${frontendBackendCapabilityMatrix.rows.length} c1Class=v8_mock_tlb_only z3Class=v8_mock_tlb_only liveClass=live_abi10_linux`);
 	for (const row of frontendBackendCapabilityMatrix.rows) console.log(`GUESTVA_CAPABILITY capability=${JSON.stringify(row.capability)} C1=${JSON.stringify(row.c1Frontend)} Z3=${JSON.stringify(row.z3Backend)} liveABI10=${JSON.stringify(row.liveAbi10Linux)}`);
 }
-console.log(`GUESTVA_C2_GROUP_E_LIVE status=${c2GroupELive.status ?? "accepted"} liveLinuxIntegration=${c2GroupELive.liveLinuxIntegration} classification=${c2GroupELive.classification} profiles=${c2GroupELive.profileCount} cleanHalts=${c2GroupELive.cleanHalts}`);
-for (const profile of c2GroupELive.profiles) console.log(`GUESTVA_C2_GROUP_E_PROFILE profile=${profile.profile} rounds=${profile.rounds} bytesPerRound=${profile.bytesPerRound} contiguousPages=${profile.contiguousPages} sha256=${profile.sha256} checkedOverInlineWall=${profile.checkedOverInlineWall}x checkedOverInlineWasm=${profile.checkedOverInlineWasm}x D_guestVaImports=${profile.arms.d.operationGuestVaImports} D_tlbBindingCallbacks=${profile.arms.d.operationTlbBindingCallbacks} D_tlbBaseQueries=${profile.arms.d.operationTlbBaseQueries}`);
+console.log(`GUESTVA_C2_GROUP_E_LIVE status=${c2GroupELive.status ?? "accepted"} liveLinuxIntegration=${c2GroupELive.liveLinuxIntegration} classification=${c2GroupELive.classification} comparisonScope=${JSON.stringify(c2GroupELive.comparisonScope)} scopeCaveat=${JSON.stringify(c2GroupELive.scopeCaveat)} profiles=${c2GroupELive.profileCount} cleanHalts=${c2GroupELive.cleanHalts}`);
+for (const profile of c2GroupELive.profiles) console.log(`GUESTVA_C2_GROUP_E_PROFILE profile=${profile.profile} rounds=${profile.rounds} bytesPerRound=${profile.bytesPerRound} contiguousPages=${profile.contiguousPages} sha256=${profile.sha256} checkedOverInlineWall=${profile.checkedOverInlineWall}x checkedOverInlineWasm=${profile.checkedOverInlineWasm}x D_guestVaImports=${profile.arms.d.operationGuestVaImports} D_tlbBindingCallbacks=${profile.arms.d.operationTlbBindingCallbacks} D_tlbBaseQueries=${profile.arms.d.operationTlbBaseQueries} scope=64KiB_contiguous_fill_vs_per_u64_checked_Mode_C_imports_not_stock_or_Wine`);
 if (z2LiveWine) {
 	console.log(`GUESTVA_Z2_WINE_SCOPE liveWineModeD=true classification=${z2LiveWine.classification} peCalls=5 vmHalts=${z2LiveWine.vmHalts.count}/${z2LiveWine.vmHalts.expected} repeatArms=8/8 repeatCallsPerThunkArm=136 performanceScope=${JSON.stringify(z2LiveWine.performanceScope)} artifact=${z2LiveWine.artifactId} sha256=${z2LiveWine.zipSha256}`);
 	console.log(`GUESTVA_Z2_QPC_TIMING status=${z2LiveWine.qpcTiming.status} speedupAllowed=${z2LiveWine.qpcTiming.speedupAllowed} scope=${JSON.stringify(z2LiveWine.qpcTiming.reason)}`);
@@ -3495,5 +3585,7 @@ console.log(`GUESTVA_Z3_PREFLIGHT_LOG_EVIDENCE liveLinuxIntegration=${Z3_PREFLIG
 console.log(Z3_PREFLIGHT_LOG_EVIDENCE.rect2d);
 console.log(Z3_PREFLIGHT_LOG_EVIDENCE.atomicRect2d);
 console.log(`GUESTVA_Z3_LATEST_STRUCTURAL_EVIDENCE liveLinuxIntegration=${Z3_LATEST_STRUCTURAL_EVIDENCE.liveLinuxIntegration} classification=${Z3_LATEST_STRUCTURAL_EVIDENCE.classification} run=${Z3_LATEST_STRUCTURAL_EVIDENCE.runId} artifact=${Z3_LATEST_STRUCTURAL_EVIDENCE.artifactId} maxSpanPages=${Z3_LATEST_STRUCTURAL_EVIDENCE.maxSpanPages} guestVaAtomicOps=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicOps} guestVaAtomicChecks=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicChecks} guestVaAtomicConsumerChecks=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicConsumerChecks} guestVaAtomicStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicStatus} multiLibLtoStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.multiLibLtoStatus} clipRects2dPreflightStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.clipRects2dPreflightStatus} c1PreflightSpanContractStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.c1PreflightSpanContractStatus} imports=${Z3_LATEST_STRUCTURAL_EVIDENCE.imports} codeFlagDirectWriteViolations=${Z3_LATEST_STRUCTURAL_EVIDENCE.codeFlagDirectWriteViolations}`);
-console.log(`GUESTVA_Z3_REAL_LIBS_SUITE liveLinuxIntegration=${z3RealLibsSuite.liveLinuxIntegration} evidenceLabel=${z3RealLibsSuite.evidenceLabel} run=${z3RealLibsSuite.runId} job=${z3RealLibsSuite.jobId} artifact=${z3RealLibsSuite.artifactId} schema=${z3RealLibsSuite.producerSchema} producerSummaryPackaged=${z3RealLibsSuite.producerSummaryPackaged} checks=${z3RealLibsSuite.checks} imports=${z3RealLibsSuite.imports} dummyWrites=${z3RealLibsSuite.dummyWrites} codeFlagDirectWriteViolations=${z3RealLibsSuite.codeFlagDirectWriteViolations}`);
+console.log(`GUESTVA_Z3_REAL_LIBS_SUITE liveLinuxIntegration=${z3RealLibsSuite.liveLinuxIntegration} evidenceLabel=${z3RealLibsSuite.evidenceLabel} run=${z3RealLibsSuite.runId} job=${z3RealLibsSuite.jobId} artifact=${z3RealLibsSuite.artifactId} schema=${z3RealLibsSuite.producerSchema} producerSummaryPackaged=${z3RealLibsSuite.producerSummaryPackaged} workloads=${z3RealLibsSuite.workloads} checks=${z3RealLibsSuite.checks} imports=${z3RealLibsSuite.imports} dummyWrites=${z3RealLibsSuite.dummyWrites} codeFlagDirectWriteViolations=${z3RealLibsSuite.codeFlagDirectWriteViolations}`);
 console.log(z3RealLibsSuite.marker);
+console.log(`GUESTVA_Z3_CROSSPAGE_WRITE_ATOMICITY liveLinuxIntegration=${z3CrosspageWriteAtomicity.liveLinuxIntegration} classification=${z3CrosspageWriteAtomicity.classification} run=${z3CrosspageWriteAtomicity.runId} job=${z3CrosspageWriteAtomicity.jobId} artifact=${z3CrosspageWriteAtomicity.artifactId} checks=${z3CrosspageWriteAtomicity.checks} bytesMutated=${z3CrosspageWriteAtomicity.bytesMutated} kRange=${z3CrosspageWriteAtomicity.kRange} faults=${z3CrosspageWriteAtomicity.faults.join(",")} profiles=${z3CrosspageWriteAtomicity.profiles.join(",")} modes=${z3CrosspageWriteAtomicity.modes.join(",")}`);
+console.log(z3CrosspageWriteAtomicity.marker);

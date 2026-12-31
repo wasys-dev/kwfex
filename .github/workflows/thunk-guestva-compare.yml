@@ -101,9 +101,9 @@ jobs:
             "sha256:f272e3995898f59637eeef35305ce8a0ef2d721afb42d561b6090d4720be24db" \
             "$RUNNER_TEMP/guestva-pinned-proton-ge"
           download_pinned \
-            "52987605337" "18339111565" \
-            "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80" \
-            "sha256:a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881" \
+            "53001520803" "18344942623" \
+            "thunk-fastmem-inline-5e85b0a523d20df7bb3240f5a205f03ae6725224" \
+            "sha256:a659be3361c9e28b253157ef7a4f4a508f48cc0fbcd7df8f5f3f28b2b4528cb3" \
             "$RUNNER_TEMP/guestva-pinned-z3-group-e"
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18342458170" \
             --jq 'select(.size_in_bytes == 382184 and .workflow_run.head_sha == "5e58a38b734b963b7a48d91630b51afc5a1d8cef") | .id' \
@@ -126,9 +126,9 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18342002253" \
             --jq 'select(.size_in_bytes == 15535 and .workflow_run.head_sha == "7c0e3a7edc10ecd9bd92107e159819a41e51cf65") | .id' \
             | grep -Fx '18342002253'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18339111565" \
-            --jq 'select(.size_in_bytes == 227198 and .workflow_run.head_sha == "d7ff7143d9038aaefb7e44689eb62648392fdb84") | .id' \
-            | grep -Fx '18339111565'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18344942623" \
+            --jq 'select(.size_in_bytes == 231428 and .workflow_run.head_sha == "7afaf469327c4c9e97ca3364744e0b6eebdcb807") | .id' \
+            | grep -Fx '18344942623'
           mapfile -t c2_traces < <(find "$RUNNER_TEMP/guestva-pinned-c2" -type f -name c-vs-d-trace.json -print)
           [[ "${#c2_traces[@]}" -eq 1 ]]
           test -s "${c2_traces[0]}"
@@ -155,12 +155,18 @@ jobs:
           mapfile -t z3_group_e_headers < <(find "$RUNNER_TEMP/guestva-pinned-z3-group-e" -type f -name kwfex_guestva_group_e.h -print)
           [[ "${#z3_group_e_headers[@]}" -eq 1 ]]
           test -s "${z3_group_e_headers[0]}"
-          gh run view 52987605337 --repo wasys-dev/kwfex --log \
+          gh run view 53001520803 --repo wasys-dev/kwfex --log \
             | grep -F 'PASS [Z3_REAL_LIBS_SUITE]' \
             | sed -E 's/^.*(PASS \[Z3_REAL_LIBS_SUITE\].*)$/\1/' \
             > "$RUNNER_TEMP/z3-real-libs-suite-marker.txt"
           [[ "$(wc -l < "$RUNNER_TEMP/z3-real-libs-suite-marker.txt")" -eq 1 ]]
           echo "Z3_REAL_LIBS_SUMMARY_LOG=$RUNNER_TEMP/z3-real-libs-suite-marker.txt" >> "$GITHUB_ENV"
+          gh run view 53001520803 --repo wasys-dev/kwfex --log \
+            | grep -F 'PASS [Z3_CROSSPAGE_WRITE_ATOMICITY_CHECK]' \
+            | sed -E 's/^.*(PASS \[Z3_CROSSPAGE_WRITE_ATOMICITY_CHECK\].*)$/\1/' \
+            > "$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt"
+          [[ "$(wc -l < "$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt")" -eq 1 ]]
+          echo "Z3_CROSSPAGE_WRITE_ATOMICITY_LOG=$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt" >> "$GITHUB_ENV"
           mapfile -t z2_summaries < <(find "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" -type f -name live-wine-inline-d-summary.json -print)
           [[ "${#z2_summaries[@]}" -eq 1 ]]
           test -s "${z2_summaries[0]}"
@@ -278,6 +284,7 @@ jobs:
             --z2-trace-on-dir "$RUNNER_TEMP/guestva-quarantined-z2-trace-on" \
             --h3-multisize-dir "$RUNNER_TEMP/guestva-pinned-h3-ceiling" \
             --z3-real-libs-summary-log "$Z3_REAL_LIBS_SUMMARY_LOG" \
+            --z3-crosspage-write-atomicity-log "$Z3_CROSSPAGE_WRITE_ATOMICITY_LOG" \
             --out "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -r '
@@ -308,7 +315,8 @@ jobs:
             "GE-Proton QPC-to-QPC per-size only: 64x64 stock=\(.z2ProtonModeD.qpcTiming.stock64Ms)ms optimized=\(.z2ProtonModeD.qpcTiming.optimized64Ms)ms ratio=\(.z2ProtonModeD.qpcTiming.speedup64)x; 256x256 stock=\(.z2ProtonModeD.qpcTiming.stock256Ms)ms optimized=\(.z2ProtonModeD.qpcTiming.optimized256Ms)ms ratio=\(.z2ProtonModeD.qpcTiming.speedup256)x; speedupAllowed=\(.z2ProtonModeD.qpcTiming.speedupAllowed), scope=\(.z2ProtonModeD.qpcTiming.scopeCaveat)",
             "Manual SIMD and LLVM-auto Mode D evidence remain separate: manual=\(.z2ProtonModeD.manualSimdEvidence), llvm_auto=\(.z2ProtonModeD.llvmAutoEvidence)",
             "Z2 guest QPC timing: \(.z2LiveWine.qpcTiming.status), speedup allowed=\(.z2LiveWine.qpcTiming.speedupAllowed), scope=matched size only",
-            "Z2 LLVM-auto attribution: scalar e_auto and SIMD e_auto_simd each use checked Wasm C for PE 5 and fork-COW 2 calls; repeated 136 calls use their distinct auto-hoisted primary modules",
+            "Z2 LLVM-auto attribution: e_auto and e_auto_simd stay separate; each PE smoke uses checked Mode C for 5 calls, each fork-COW uses checked Mode C for 2 calls, and each repeat workload has its own 136-call primary module.",
+            "Z2 e_auto_simd repeat primary only: commits=\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.primaryCommits)/136; 64x64 QPC=\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"64x64\"].qpcMs)ms vs stock \(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"64x64\"].stockQpcMs)ms (\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"64x64\"].qpcToStockRatio)x); 256x256 QPC=\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"256x256\"].qpcMs)ms vs stock \(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"256x256\"].stockQpcMs)ms (\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"256x256\"].qpcToStockRatio)x). PE primary/fallback=\(.z2LiveWine.eAutoSimdExecutionAttribution.peSmoke.primaryCommits)/\(.z2LiveWine.eAutoSimdExecutionAttribution.peSmoke.checkedModeCFallbackCommits); fork-COW primary/fallback=\(.z2LiveWine.eAutoSimdExecutionAttribution.forkCowProbe.primaryCommits)/\(.z2LiveWine.eAutoSimdExecutionAttribution.forkCowProbe.checkedModeCFallbackCommits); primary automatic-SIMD COW proof=\(.z2LiveWine.eAutoSimdExecutionAttribution.forkCowProbe.primaryCowProof); fallback COW receives no automatic-SIMD credit.",
             "Z2 warm-TLB counters (when emitted; independent of QPC timing):",
             "",
             "| Arm | Fast TLB preflight hits | Slow GVA checks |",
@@ -335,21 +343,26 @@ jobs:
             "",
             "C2 live Group E: status=\(.c2GroupELive.status), liveLinuxIntegration=\(.c2GroupELive.liveLinuxIntegration), profiles=\(.c2GroupELive.profileCount // 0), cleanHalts=\(.c2GroupELive.cleanHalts // 0), pendingProducerRun=\(.c2GroupELive.pendingProducer.runId // "none"); absent evidence does not inherit C1/Z3 structural status.",
             (.c2GroupELive.profiles // [] | .[] as $e | "C2 Group E \($e.profile): SHA-256=\($e.sha256), 64 KiB rounds=\($e.rounds), checked/D wall=\($e.checkedOverInlineWall)x, checked/D Wasm=\($e.checkedOverInlineWasm)x, D GuestVA imports=\($e.arms.d.operationGuestVaImports), callbacks=\($e.arms.d.operationTlbBindingCallbacks), base queries=\($e.arms.d.operationTlbBaseQueries)"),
+            "C2 Group E scope: \(.c2GroupELive.comparisonScope) (\(.c2GroupELive.scopeCaveat)); this compares 64 KiB contiguous fill with per-u64 checked Mode C imports, not stock kwemu or Wine.",
             "Z3 Group E artifact: \(.z3GroupEConsumer.artifactId), commit=\(.z3GroupEConsumer.commit), liveLinuxIntegration=\(.z3GroupEConsumer.liveLinuxIntegration), class=\(.z3GroupEConsumer.classification)",
             "Z3 Wasm-internal 2D rect preflight and atomic COW proof: liveLinuxIntegration=\(.z3PreflightLogEvidence.liveLinuxIntegration), class=\(.z3PreflightLogEvidence.classification), run=\(.z3PreflightLogEvidence.runId), artifact=\(.z3PreflightLogEvidence.artifactId)",
             .z3PreflightLogEvidence.rect2d,
             .z3PreflightLogEvidence.atomicRect2d,
             "Latest Z3 Group E consumer and native GuestVA atomic/LTO evidence: liveLinuxIntegration=\(.z3LatestStructuralEvidence.liveLinuxIntegration), class=\(.z3LatestStructuralEvidence.classification), run=\(.z3LatestStructuralEvidence.runId), artifact=\(.z3LatestStructuralEvidence.artifactId), maxSpanPages=\(.z3LatestStructuralEvidence.maxSpanPages), guestVaAtomicOps=\(.z3LatestStructuralEvidence.guestVaAtomicOps), guestVaAtomicChecks=\(.z3LatestStructuralEvidence.guestVaAtomicChecks), guestVaAtomicConsumerChecks=\(.z3LatestStructuralEvidence.guestVaAtomicConsumerChecks), multiLibLto=\(.z3LatestStructuralEvidence.multiLibLtoStatus), clipRects2d=\(.z3LatestStructuralEvidence.clipRects2dPreflightStatus), c1SpanContract=\(.z3LatestStructuralEvidence.c1PreflightSpanContractStatus), imports=\(.z3LatestStructuralEvidence.imports), codeFlagDirectWriteViolations=\(.z3LatestStructuralEvidence.codeFlagDirectWriteViolations)",
             "Z3 C11 atomic contract: markers=\(.z3LatestStructuralEvidence.guestVaAtomicEvidence.markers | join(",")), operations=\(.z3LatestStructuralEvidence.guestVaAtomicEvidence.operations), checks=\(.z3LatestStructuralEvidence.guestVaAtomicEvidence.checks), consumerChecks=\(.z3LatestStructuralEvidence.guestVaAtomicEvidence.consumerChecks), variants=\(.z3LatestStructuralEvidence.guestVaAtomicEvidence.variants | join(",")), liveLinuxIntegration=\(.z3LatestStructuralEvidence.guestVaAtomicEvidence.liveLinuxIntegration)",
-            "Z3 real-libraries suite: liveLinuxIntegration=\(.z3RealLibsSuite.liveLinuxIntegration), evidence=\(.z3RealLibsSuite.evidenceLabel), producer=\(.z3RealLibsSuite.producerSummaryFile) schema=\(.z3RealLibsSuite.producerSchema), producerSummaryPackaged=\(.z3RealLibsSuite.producerSummaryPackaged), checks=\(.z3RealLibsSuite.checks), imports=\(.z3RealLibsSuite.imports), dummyWrites=\(.z3RealLibsSuite.dummyWrites), codeFlagViolations=\(.z3RealLibsSuite.codeFlagDirectWriteViolations)",
+            "Z3 real-libraries suite: liveLinuxIntegration=\(.z3RealLibsSuite.liveLinuxIntegration), evidence=\(.z3RealLibsSuite.evidenceLabel), producer=\(.z3RealLibsSuite.producerSummaryFile) schema=\(.z3RealLibsSuite.producerSchema), producerSummaryPackaged=\(.z3RealLibsSuite.producerSummaryPackaged), workloads=\(.z3RealLibsSuite.workloads), checks=\(.z3RealLibsSuite.checks), imports=\(.z3RealLibsSuite.imports), dummyWrites=\(.z3RealLibsSuite.dummyWrites), codeFlagViolations=\(.z3RealLibsSuite.codeFlagDirectWriteViolations)",
             "| Z3 structural-only family | UP64 result | UP32 result |",
             "| --- | ---: | ---: |",
             "| zlib Adler32 64 KiB | \(.z3RealLibsSuite.families.zlib.adler32_64k.up64)x | \(.z3RealLibsSuite.families.zlib.adler32_64k.up32)x |",
             "| libpng grayscale 256x256 | \(.z3RealLibsSuite.families.libpng.gray256x256.up64)x | \(.z3RealLibsSuite.families.libpng.gray256x256.up32)x |",
             "| pixman src-over 256x256 | \(.z3RealLibsSuite.families.pixman.srcOver256x256.up64)x | \(.z3RealLibsSuite.families.pixman.srcOver256x256.up32)x |",
             "| UTF-8 64 KiB | \(.z3RealLibsSuite.families.textCrypto.utf8_64k.up64)x | \(.z3RealLibsSuite.families.textCrypto.utf8_64k.up32)x |",
+            "| BC1/DXT1 decode 256x256 (span16) | \(.z3RealLibsSuite.families.bc1Dxt1.decode256x256Span16Us) us | single span16 sample |",
+            "| PCM mix 16k scalar/v128 | \(.z3RealLibsSuite.families.audioPcm.mix16kScalarOverV128.up64)x | \(.z3RealLibsSuite.families.audioPcm.mix16kScalarOverV128.up32)x |",
+            "| IDCT 8x8 64 blocks (span16) | \(.z3RealLibsSuite.families.idct8x8.blocks64Span16Us) us | single span16 sample |",
             "Single-value suite markers, not split by memory width: SHA-256 64 KiB span-16=\(.z3RealLibsSuite.families.textCrypto.sha256_64k_span16_us) us; pthread queue 128 span-16=\(.z3RealLibsSuite.families.libcPthread.queue128_span16_us) us",
             "Producer JSON is not present in the pinned ZIP; suite fields above are parsed from the exact pinned Actions job marker and remain v8 mock-TLB structural evidence only.",
+            "Z3 cross-page write atomicity: liveLinuxIntegration=\(.z3CrosspageWriteAtomicity.liveLinuxIntegration), class=\(.z3CrosspageWriteAtomicity.classification), checks=\(.z3CrosspageWriteAtomicity.checks), bytesMutated=\(.z3CrosspageWriteAtomicity.bytesMutated), k=\(.z3CrosspageWriteAtomicity.kRange), faults=\(.z3CrosspageWriteAtomicity.faults | join(",")), profiles=\(.z3CrosspageWriteAtomicity.profiles | join(",")), modes=\(.z3CrosspageWriteAtomicity.modes | join(",")); structural V8 evidence only.",
             "Prior incomparable C/D timing runs quarantined: \(.c2TraceImport.priorIncomparableRunsQuarantined | join(", "))",
             "C2 clean halt logs: \(.c2TraceImport.cleanHaltEvidence.count)/8 (UP32/UP64, C/D, fresh/resident)",
             "C2 quiet resident UP32+UP64 single-op evidence: status=\(.c2QuietResidentTiming.status // \"not imported\"), measurementObserved=\(.c2QuietResidentTiming.measurementObserved // false), liveLinuxIntegration=\(.c2QuietResidentTiming.liveLinuxIntegration // false)",
