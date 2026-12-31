@@ -695,9 +695,8 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
-          z3="$RUNNER_TEMP/z3-115"
-          rewriter="$(find "$z3" -type f -name guestva_rewriter.mjs -print -quit)"
-          test -n "$rewriter"
+          rewriter="$RUNNER_TEMP/pinned92/guestva_rewriter.mjs"
+          test -f "$rewriter"
           node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
             "$rewriter" "$RUNNER_TEMP/guestva-atomics-placeholders.wasm" \
             "$out/guestva-atomics-marked.wasm"
