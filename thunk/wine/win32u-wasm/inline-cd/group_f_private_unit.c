@@ -82,6 +82,28 @@ uint32_t kwfex_f_solid_32(int32_t w, int32_t h, int32_t stride, uint32_t rop_and
   return 0u;
 }
 
+__attribute__((visibility("default")))
+uint32_t kwfex_f_copy_rect_32(int32_t w, int32_t h, int32_t stride) {
+  if (w <= 0 || h <= 0 || (uint64_t)stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  const size_t row_bytes = (size_t)w * 4u;
+  for (int32_t y = 0; y < h; ++y) {
+    memcpy(g_f_dst + (size_t)y * (size_t)stride, g_f_src + (size_t)y * (size_t)stride, row_bytes);
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_blend_32(int32_t w, int32_t h, int32_t stride, uint8_t const_alpha, uint8_t alpha_fmt) {
+  if (w <= 0 || h <= 0 || (uint64_t)stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  dib_info dst = { { g_f_dst }, { 0, 0, w, h }, 32, stride, BI_BITFIELDS, 16, 8, 0, 8, 8, 8, NULL, 0 };
+  dib_info src = { { g_f_src }, { 0, 0, w, h }, 32, stride, BI_RGB, 16, 8, 0, 8, 8, 8, NULL, 0 };
+  RECT rc = { 0, 0, w, h };
+  POINT off = { 0, 0 };
+  BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  blend_rects_32(&dst, 1, &rc, &src, &off, bf);
+  return 0u;
+}
+
 __attribute__((used))
 void *memcpy(void *dst, const void *src, size_t n) {
   uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;

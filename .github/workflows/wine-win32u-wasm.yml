@@ -947,6 +947,8 @@ jobs:
               --export=kwfex_f_src_ptr \
               --export=kwfex_f_blend_8888 \
               --export=kwfex_f_solid_32 \
+              --export=kwfex_f_copy_rect_32 \
+              --export=kwfex_f_blend_32 \
               "$RUNNER_TEMP/group_f_${mode}.o" \
               -o "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
             wasm-validate "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
@@ -973,6 +975,22 @@ jobs:
             "$RUNNER_TEMP/wine_src/COPYING.LIB" \
             "$OUT/generated/wine_dib_blend_subset.inc" \
             "$OUT/group-e-provenance.json"
+          # Emit field_masks verbatim as a pure-code switch helper so Group E has ZERO .rodata / Data segments on env.memory!
+          python3 - "$OUT/generated/wine_dib_blend_subset.inc" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          text = p.read_text()
+          m = re.search(r"static const (DWORD|BYTE|int|unsigned(?: int)?) field_masks\[[^\]]*\]\s*=\s*\{([^}]*)\};", text, re.S)
+          if m:
+              ty = m.group(1)
+              vals = [v.strip() for v in re.sub(r"/\*.*?\*/", "", m.group(2), flags=re.S).split(",") if v.strip()]
+              cases = " ".join(f"case {i}: return ({ty})({v});" for i, v in enumerate(vals))
+              fn = f"static inline {ty} kwfex_field_masks_fn(int idx) {{ switch (idx) {{ {cases} default: return 0; }} }}"
+              text = text[:m.start()] + fn + text[m.end():]
+              text = re.sub(r"\bfield_masks\[([^\]]+)\]", r"kwfex_field_masks_fn(\1)", text)
+              p.write_text(text)
+              print(f"CONVERTED_FIELD_MASKS_TO_PURE_CODE count={len(vals)}")
+          PY
           for mode in scalar simd; do
             SIMD_FLAG="-mno-simd128"
             if [[ "$mode" == "simd" ]]; then SIMD_FLAG="-msimd128"; fi
@@ -984,11 +1002,22 @@ jobs:
             wasm-ld-22 --no-entry --import-memory --shared-memory --max-memory=16777216 \
               --gc-sections --allow-undefined \
               -z stack-size=0 --initial-memory=6291456 \
+              --export=kwfex_inline_layout_info \
               --export=kwfex_e_blend_8888 \
               --export=kwfex_e_solid_32 \
+              --export=kwfex_e_copy_rect_32 \
+              --export=kwfex_e_blend_32 \
+              --export=kwfex_e_blend_24 \
+              --export=kwfex_e_blend_555 \
+              --export=kwfex_e_blend_16 \
+              --export=kwfex_e_blend_pal8 \
+              --export=kwfex_e_blend_pal4 \
               "$RUNNER_TEMP/group_e_${mode}.o" \
               -o "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
             wasm-validate --enable-threads "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
+            # Amendment V1.1 attestation: ZERO active data segments on imported backing env.memory!
+            ! wasm-objdump -h "$OUT/kwfex_wine_dib_group_e_${mode}.wasm" | grep -qE '^\s+Data '
+            echo "GROUP_E_ZERO_DATA_SEG_OK mode=$mode"
           done
           wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_simd.wasm" > "$RUNNER_TEMP/group_e_simd.wat"
           python3 - "$RUNNER_TEMP/group_e_simd.wat" "$OUT/group-e-simd-audit.json" <<'PY'
@@ -1012,6 +1041,7 @@ jobs:
             "$OUT/kwfex_wine_dib_group_e_simd.wasm" \
             "$OUT/kwfex_wine_dib_group_f_scalar.wasm" \
             "$OUT/kwfex_wine_dib_group_f_simd.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
             "$OUT/bench-matrix-v8.json"
 
           cp "$RUNNER_TEMP/wine_src/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
