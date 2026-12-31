@@ -510,6 +510,32 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   assert.equal(sliceMisses, 0, `${profile} desktop misses===0`);
   x.kwfex_inline_unbind_tlb();
 
+  /* 5b. 256x256 16bpp blend_565 & blend_555 v128/v64 SIMD benchmark (padded & contiguous) */
+  let b565Ms = 0, b555Ms = 0;
+  {
+    const BW = 256, BH = 256, BDSTR = BW * 2, BSSTR = BW * 4;
+    const dst16 = new Uint8Array(BDSTR * BH); fillPattern(dst16, 0x13572468);
+    const src32 = new Uint8Array(BSSTR * BH); fillPattern(src32, 0x9bdf0246);
+    h.writeBytes(AUX_VA, dst16);
+    h.writeBytes(SRC_VA, src32);
+    assert.equal(x.kwfex_z3e_blend_565(AUX_VA, SRC_VA, BW, BH, BDSTR, BSSTR, 11, 5, 0, 173, 1), 0);
+    assert.equal(x.kwfex_z3e_blend_555(AUX_VA, SRC_VA, BW, BH, BDSTR, BSSTR, 173, 1), 0);
+    x.kwfex_inline_reset_stats();
+    x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+    const t565 = performance.now();
+    for (let i = 0; i < 10; i++) {
+      assert.equal(x.kwfex_z3e_blend_565(AUX_VA, SRC_VA, BW, BH, BDSTR, BSSTR, 11, 5, 0, 173, 1), 0);
+    }
+    b565Ms = (performance.now() - t565) / 10;
+    const t555 = performance.now();
+    for (let i = 0; i < 10; i++) {
+      assert.equal(x.kwfex_z3e_blend_555(AUX_VA, SRC_VA, BW, BH, BDSTR, BSSTR, 173, 1), 0);
+    }
+    b555Ms = (performance.now() - t555) / 10;
+    assert.equal(Number(x.kwfex_inline_stats(9)), 0, `${profile} 16bpp bench misses===0`);
+    x.kwfex_inline_unbind_tlb();
+  }
+
   /* Fault-before-write on 640x480 last page */
   for (const [fname, expRc, mode] of [["cow_ro", -5, "cowRo"], ["code_flag", -6, "codeMarked"]]) {
     const fh = new MockHost(isMem64);
@@ -528,6 +554,8 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     assert.equal(fi.kwfex_z3e_rop_or_32(DST_VA, OV_VA, DW, DH, DSTR, DSTR), expRc);
     assert.equal(fi.kwfex_z3e_rop_not_32(DST_VA, DW, DH, DSTR), expRc);
     assert.equal(fi.kwfex_z3e_rop3_blit_32(DST_VA, DSTR, OV_VA, DSTR, DW, DH, ROP_PAT, 0xF0), expRc);
+    assert.equal(fi.kwfex_z3e_blend_555(DST_VA, OV_VA, DW, DH, DSTR, DSTR, 173, 1), expRc);
+    assert.equal(fi.kwfex_z3e_blend_565(DST_VA, OV_VA, DW, DH, DSTR, DSTR, 11, 5, 0, 173, 1), expRc);
     assert.equal(sha256(fh.readBytes(DST_VA, DBYTES)), preHash, `${profile} 640x480 ${fname} bytes_mutated=0`);
     assert.equal(fh.storeCalls, 0, `${profile} 640x480 ${fname} dummy_writes=0`);
   }
@@ -537,6 +565,8 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     exportCount: z3eExports.length,
     imports: 13,
     desktop640x480Ms: Number(desktopMs.toFixed(3)),
+    blend565_256x256Ms: Number(b565Ms.toFixed(3)),
+    blend555_256x256Ms: Number(b555Ms.toFixed(3)),
     pageSliceHitsPer5Frames: sliceHits,
     pageSliceMisses: sliceMisses,
     bytesMutatedOnFault: 0,
@@ -548,9 +578,10 @@ const report = {
   schema: "kwfex.h3-upstream-dibdrv-differential.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18356069211,
+  pinnedZ3ArtifactId: 18357992398,
   wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
   results,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
+console.log(`H3_WINE_16BPP_SIMD_BENCH=PASS up64_565_ms=${results.up64.blend565_256x256Ms} up32_565_ms=${results.up32.blend565_256x256Ms} up64_555_ms=${results.up64.blend555_256x256Ms} up32_555_ms=${results.up32.blend555_256x256Ms} misses=0`);
 console.log(`H3_UPSTREAM_DIBDRV_DIFF=PASS up64_checks=${results.up64.diffChecks} up32_checks=${results.up32.diffChecks} desktop640x480_up64_ms=${results.up64.desktop640x480Ms} desktop640x480_up32_ms=${results.up32.desktop640x480Ms} misses=0 bytes_mutated=0 exports=101`);
