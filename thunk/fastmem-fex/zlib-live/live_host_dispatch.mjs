@@ -1,29 +1,42 @@
 // SPDX-License-Identifier: MIT
-// Synchronous #96 GuestVA bridge for the pinned H3 generated zlib host thunk.
+// Synchronous #96 GuestVA bridge to H3's pinned resident Wasm32 zlib host.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 
 const OP_ZLIB_UNCOMPRESS = 3;
 const STATUS_OK = 0;
 const STATUS_GUEST_FAULT = 1;
+const STATUS_INVALID_ARG = 2;
 const STATUS_FALLBACK = 3;
 const MAX_SOURCE = 262144;
 const MAX_DEST = 1048576;
 const CHUNK = 65536;
 const U64_MAX = 0xffffffffffffffffn;
-const workerPath = process.env.KWFEX_ZLIB_WORKER_PATH;
-assert.ok(workerPath, 'KWFEX_ZLIB_WORKER_PATH is required');
+
+assert.equal(process.env.KWFEX_ZLIB_HOST_MODE, 'resident-wasm',
+  'the resident zlib host is enabled only by the explicit Mixed-MM CI arm');
+const wasmPath = process.env.KWFEX_ZLIB_WASM_PATH;
+const loaderPath = process.env.KWFEX_ZLIB_WASM_LOADER;
+assert.ok(wasmPath && loaderPath, 'pinned H3 Wasm host and loader paths are required');
+const { createZlibWasmHost } = await import(pathToFileURL(loaderPath).href);
+const wasmBytes = new Uint8Array(readFileSync(wasmPath));
+const residentHost = await createZlibWasmHost(wasmBytes);
+assert.equal(residentHost.getStats().instanceCount, 1, 'one resident H3 Wasm instance required');
+process.stderr.write(`KWFEX_ZLIB_RESIDENT_WASM_INIT instances=1 imports=0 wasm_sha256=${createHash('sha256').update(wasmBytes).digest('hex')}\n`);
 
 const stats = {
   replacement_hits: 0,
   calls_still_delegated_to_x86: 0,
   fallbacks: 0,
   faults: 0,
+  rejects: 0,
   read_bytes: 0,
   write_bytes: 0,
   bridge_crossings: 0,
-  host_elapsed_ns: [],
+  resident_wasm_calls: 0,
+  destlen_zero_on_output_fault: 0,
 };
 
 function asU64(value) {
@@ -54,6 +67,15 @@ function stageArgument(kernel, stage) {
     : stage;
 }
 
+function preflight(kernel, cpu, va, len) {
+  if (len === 0)
+    return STATUS_OK;
+  const amount = BigInt(len);
+  if (va > U64_MAX - amount)
+    return STATUS_GUEST_FAULT;
+  return Number(kernel.kwfex_gva_check_write_v1(cpu, va, len)) >>> 0;
+}
+
 function readGuest(kernel, memory, cpu, va, len) {
   const out = Buffer.alloc(len);
   const stage = stagePointer(kernel);
@@ -71,23 +93,10 @@ function readGuest(kernel, memory, cpu, va, len) {
   return { status: STATUS_OK, bytes: out };
 }
 
-function preflight(kernel, cpu, va, len) {
-  if (len === 0)
-    return STATUS_OK;
-  if (va > U64_MAX - BigInt(len))
-    return STATUS_GUEST_FAULT;
-  return Number(kernel.kwfex_gva_check_write_v1(cpu, va, len)) >>> 0;
-}
-
-function overlaps(a, aLen, b, bLen) {
-  if (aLen === 0n || bLen === 0n)
-    return false;
-  if (a > U64_MAX - aLen || b > U64_MAX - bLen)
-    return true;
-  return a < b + bLen && b < a + aLen;
-}
-
 function writeGuest(kernel, memory, cpu, va, bytes) {
+  const rangeStatus = preflight(kernel, cpu, va, bytes.length);
+  if (rangeStatus !== STATUS_OK)
+    return rangeStatus;
   const stage = stagePointer(kernel);
   let offset = 0;
   while (offset < bytes.length) {
@@ -103,47 +112,54 @@ function writeGuest(kernel, memory, cpu, va, bytes) {
   return STATUS_OK;
 }
 
-function put64le(buf, offset, value) {
-  buf.writeBigUInt64LE(asU64(value), offset);
+function makeGuestMm(kernel, memory, cpu, callState) {
+  return {
+    loadU64(va) {
+      const value = kernel.kwfex_gva_load_u64_v1(cpu, va);
+      const status = lastStatus(kernel);
+      if (status !== STATUS_OK)
+        return { status, value: 0n };
+      stats.read_bytes += 8;
+      return { status: STATUS_OK, value: BigInt.asUintN(64, BigInt(value)) };
+    },
+    storeU64(va, value) {
+      const bytes = Buffer.alloc(8);
+      bytes.writeBigUInt64LE(asU64(value), 0);
+      return writeGuest(kernel, memory, cpu, va, bytes);
+    },
+    readSpan(va, len) {
+      return readGuest(kernel, memory, cpu, va, len);
+    },
+    writeSpan(va, bytes) {
+      const status = writeGuest(kernel, memory, cpu, va, bytes);
+      if (status !== STATUS_OK)
+        callState.outputWriteFault = true;
+      return status;
+    },
+  };
 }
 
-function runHost(hash, destVa, destLenVa, sourceVa, source, destCap) {
-  const request = Buffer.alloc(4 + 32 + 40 + source.length);
-  request.writeUInt32LE(0x31575a4b, 0); // KZW1
-  hash.copy(request, 4);
-  const args = 36;
-  put64le(request, args + 0, destVa);
-  put64le(request, args + 8, destLenVa);
-  put64le(request, args + 16, sourceVa);
-  put64le(request, args + 24, source.length);
-  put64le(request, args + 32, destCap);
-  source.copy(request, 76);
-  const started = process.hrtime.bigint();
-  const child = spawnSync(workerPath, [], {
-    input: request,
-    maxBuffer: 2 * 1024 * 1024,
-    timeout: 30000,
-  });
-  const elapsed = process.hrtime.bigint() - started;
-  stats.host_elapsed_ns.push(Number(elapsed));
-  if (child.error || child.status !== 0 || child.signal || child.stdout.length < 96)
-    return null;
-  const reply = child.stdout;
-  if (reply.readUInt32LE(0) !== 0x31525a4b)
-    return null;
-  const transport = reply.readUInt32LE(4);
-  const zlibRc = reply.readInt32LE(8);
-  const destLen = reply.readBigUInt64LE(16);
-  const outputLen = reply.readBigUInt64LE(24);
-  if (outputLen > BigInt(MAX_DEST) || 96 + Number(outputLen) !== reply.length)
-    return null;
-  return {
-    transport,
-    zlibRc,
-    destLen,
-    output: reply.subarray(96),
-    result: reply.subarray(32, 96),
-  };
+function overlaps(a, aLen, b, bLen) {
+  if (aLen === 0n || bLen === 0n)
+    return false;
+  if (a > U64_MAX - aLen || b > U64_MAX - bLen)
+    return true;
+  return a < b + bLen && b < a + aLen;
+}
+
+function encodeResult(result) {
+  const out = Buffer.alloc(64);
+  out.writeUInt32LE(result.committed >>> 0, 0);
+  out.writeUInt32LE(result.payloadBytes >>> 0, 4);
+  out.writeUInt32LE(result.magic >>> 0, 8);
+  out.writeUInt32LE(result.opId >>> 0, 12);
+  out.writeInt32LE(result.countA | 0, 16);
+  out.writeUInt32LE(result.countB >>> 0, 20);
+  out.writeBigUInt64LE(asU64(result.totalBytes), 24);
+  const digest = Buffer.from(result.digestHex, 'hex');
+  assert.equal(digest.length, 32, 'resident zlib result digest has wrong size');
+  digest.copy(out, 32);
+  return out;
 }
 
 function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
@@ -153,7 +169,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const destVa = asU64(a0);
   const destLenVa = asU64(a1);
   const sourceVa = asU64(a2);
-  const sourceLenBig = asU64(a3);
+  const sourceLen = asU64(a3);
   const thunkIdVa = asU64(a4);
   const resultAddress = asU64(resultVa);
   if (asU64(a5) !== 32n) {
@@ -162,114 +178,114 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     return pack(STATUS_FALLBACK, 0);
   }
   if (destLenVa === 0n || destLenVa > U64_MAX - 8n ||
-      thunkIdVa > U64_MAX - 64n || resultAddress > U64_MAX - 64n ||
-      (sourceLenBig !== 0n && sourceVa > U64_MAX - sourceLenBig)) {
+      thunkIdVa > U64_MAX - 32n || resultAddress > U64_MAX - 64n ||
+      (sourceLen !== 0n && sourceVa > U64_MAX - sourceLen)) {
     stats.faults++;
     return pack(STATUS_GUEST_FAULT, 0);
   }
-  if (sourceLenBig > BigInt(MAX_SOURCE) ||
-      sourceLenBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+  if (sourceLen > BigInt(MAX_SOURCE) || sourceLen > BigInt(Number.MAX_SAFE_INTEGER)) {
     stats.fallbacks++;
     stats.calls_still_delegated_to_x86++;
     return pack(STATUS_FALLBACK, 0);
   }
-  const sourceLen = Number(sourceLenBig);
+
   const destLenRead = kernel.kwfex_gva_load_u64_v1(cpu, destLenVa);
-  const statusAfterLen = lastStatus(kernel);
-  if (statusAfterLen !== STATUS_OK) {
+  if (lastStatus(kernel) !== STATUS_OK) {
     stats.faults++;
     return pack(STATUS_GUEST_FAULT, 0);
   }
   stats.read_bytes += 8;
-  const destCapBig = asU64(destLenRead);
-  if (destCapBig > BigInt(MAX_DEST)) {
+  const destCap = asU64(destLenRead);
+  if (destCap > BigInt(MAX_DEST)) {
     stats.fallbacks++;
     stats.calls_still_delegated_to_x86++;
     return pack(STATUS_FALLBACK, 0);
   }
-  if (destCapBig !== 0n && destVa > U64_MAX - destCapBig) {
+  if (destCap !== 0n && (destVa === 0n || destVa > U64_MAX - destCap)) {
     stats.faults++;
     return pack(STATUS_GUEST_FAULT, 0);
   }
-  if (
-      overlaps(destVa, destCapBig, destLenVa, 8n) ||
-      overlaps(destVa, destCapBig, resultAddress, 64n) ||
+  if (overlaps(destVa, destCap, destLenVa, 8n) ||
+      overlaps(destVa, destCap, resultAddress, 64n) ||
       overlaps(destLenVa, 8n, resultAddress, 64n) ||
-      overlaps(destVa, destCapBig, sourceVa, sourceLenBig) ||
-      overlaps(destLenVa, 8n, sourceVa, sourceLenBig) ||
-      overlaps(resultAddress, 64n, sourceVa, sourceLenBig) ||
-      overlaps(destVa, destCapBig, thunkIdVa, 64n) ||
-      overlaps(destLenVa, 8n, thunkIdVa, 64n) ||
-      overlaps(resultAddress, 64n, thunkIdVa, 64n)) {
+      overlaps(destVa, destCap, sourceVa, sourceLen) ||
+      overlaps(destLenVa, 8n, sourceVa, sourceLen) ||
+      overlaps(resultAddress, 64n, sourceVa, sourceLen) ||
+      overlaps(destVa, destCap, thunkIdVa, 32n) ||
+      overlaps(destLenVa, 8n, thunkIdVa, 32n) ||
+      overlaps(resultAddress, 64n, thunkIdVa, 32n)) {
     stats.fallbacks++;
     stats.calls_still_delegated_to_x86++;
     return pack(STATUS_FALLBACK, 0);
+  }
+
+  /* Stock uncompress2 stores zero to *destLen before its first output write.
+   * Preflight that store and the transport result before H3 can commit output. */
+  for (const [va, len] of [[destLenVa, 8], [resultAddress, 64]]) {
+    if (preflight(kernel, cpu, va, len) !== STATUS_OK) {
+      stats.faults++;
+      return pack(STATUS_GUEST_FAULT, 0);
+    }
   }
   const hashRead = readGuest(kernel, memory, cpu, thunkIdVa, 32);
   if (hashRead.status !== STATUS_OK) {
     stats.faults++;
     return pack(STATUS_GUEST_FAULT, 0);
   }
-  const sourceRead = readGuest(kernel, memory, cpu, sourceVa, sourceLen);
-  if (sourceRead.status !== STATUS_OK) {
-    stats.faults++;
-    return pack(STATUS_GUEST_FAULT, 0);
-  }
-  const host = runHost(hashRead.bytes, destVa, destLenVa, sourceVa,
-    sourceRead.bytes, destCapBig);
-  if (!host || host.transport !== STATUS_OK) {
+
+  const callState = { outputWriteFault: false };
+  stats.resident_wasm_calls++;
+  const host = residentHost.dispatch({
+    destVa,
+    destLenVa,
+    sourceVa,
+    sourceLen,
+    thunkId: new Uint8Array(hashRead.bytes),
+  }, makeGuestMm(kernel, memory, cpu, callState));
+  if (host.transportRc === STATUS_FALLBACK || host.transportRc === STATUS_INVALID_ARG) {
     stats.fallbacks++;
     stats.calls_still_delegated_to_x86++;
     return pack(STATUS_FALLBACK, 0);
   }
-  /* H3's v1 host contract commits only Z_OK. Route error results to stock x86
-   * before any guest write so zlib's native error-state semantics stay exact. */
+  if (host.transportRc !== STATUS_OK) {
+    if (callState.outputWriteFault) {
+      const zeroLength = Buffer.alloc(8);
+      if (writeGuest(kernel, memory, cpu, destLenVa, zeroLength) === STATUS_OK)
+        stats.destlen_zero_on_output_fault++;
+    }
+    stats.faults++;
+    return pack(STATUS_GUEST_FAULT, 0);
+  }
   if (host.zlibRc !== 0) {
     stats.fallbacks++;
     stats.calls_still_delegated_to_x86++;
     return pack(STATUS_FALLBACK, 0);
   }
-  const result = Buffer.from(host.result);
-  const output = Buffer.from(host.output);
-  if (result.readUInt32LE(0) !== 1 || result.readUInt32LE(4) !== 0 ||
-      result.readUInt32LE(8) !== 0x5446574b || result.readUInt32LE(12) !== OP_ZLIB_UNCOMPRESS ||
-      result.readInt32LE(16) !== host.zlibRc || result.readUInt32LE(20) !== STATUS_OK ||
-      result.readBigUInt64LE(24) !== BigInt(output.length)) {
-    stats.fallbacks++;
-    stats.calls_still_delegated_to_x86++;
-    return pack(STATUS_FALLBACK, 0);
+
+  const result = host.result;
+  if (!result || result.committed !== 1 || result.magic !== 0x5446574b ||
+      result.opId !== OP_ZLIB_UNCOMPRESS || result.countA !== 0 ||
+      result.countB !== STATUS_OK || result.totalBytes > destCap ||
+      !/^[0-9a-f]{64}$/.test(result.digestHex)) {
+    stats.rejects++;
+    return pack(STATUS_GUEST_FAULT, 0);
   }
-  const outputSha = createHash('sha256').update(output).digest('hex');
-  assert.equal(result.subarray(32, 64).toString('hex'), outputSha,
-    'H3 host result digest does not match staged decompressed bytes');
-  for (const [va, len] of [[destVa, output.length], [destLenVa, 8], [resultAddress, result.length]]) {
-    const check = preflight(kernel, cpu, va, len);
-    if (check !== STATUS_OK) {
-      stats.faults++;
-      return pack(STATUS_GUEST_FAULT, 0);
-    }
-  }
-  let status = writeGuest(kernel, memory, cpu, destVa, output);
-  if (status === STATUS_OK) {
-    const lenBytes = Buffer.alloc(8);
-    lenBytes.writeBigUInt64LE(host.destLen, 0);
-    status = writeGuest(kernel, memory, cpu, destLenVa, lenBytes);
-  }
-  if (status === STATUS_OK)
-    status = writeGuest(kernel, memory, cpu, resultAddress, result);
-  if (status !== STATUS_OK) {
+  const resultBytes = encodeResult(result);
+  const outputSha = result.digestHex;
+  const resultStatus = writeGuest(kernel, memory, cpu, resultAddress, resultBytes);
+  if (resultStatus !== STATUS_OK) {
     stats.faults++;
     return pack(STATUS_GUEST_FAULT, 0);
   }
   stats.replacement_hits++;
-  process.stderr.write(`KWFEX_ZLIB_HOST_RESULT output_bytes=${output.length} sha256=${outputSha} committed=1\n`);
-  return pack(STATUS_OK, result.length);
+  process.stderr.write(`KWFEX_ZLIB_HOST_RESULT output_bytes=${result.totalBytes} sha256=${outputSha} committed=1 host=resident-wasm\n`);
+  return pack(STATUS_OK, resultBytes.length);
 }
 
 globalThis.__kwfexFastmemHost = { dispatch };
 globalThis.__kwfexZlibStats = stats;
 process.on('exit', () => {
-  process.stderr.write(`KWFEX_ZLIB_HOST_SUMMARY replacement_hits=${stats.replacement_hits} calls_still_delegated_to_x86=${stats.calls_still_delegated_to_x86} fallbacks=${stats.fallbacks} faults=${stats.faults} read_bytes=${stats.read_bytes} write_bytes=${stats.write_bytes} bridge_crossings=${stats.bridge_crossings}\n`);
-  for (const elapsed of stats.host_elapsed_ns)
-    process.stderr.write(`KWFEX_ZLIB_HOST_CALL elapsed_ns=${elapsed}\n`);
+  const hostStats = residentHost.getStats();
+  residentHost.destroy();
+  process.stderr.write(`KWFEX_ZLIB_HOST_SUMMARY mode=resident-wasm resident_wasm_instances=${hostStats.instanceCount} resident_wasm_destroyed=${residentHost.getStats().destroyed} resident_wasm_calls=${stats.resident_wasm_calls} resident_wasm_host_hits=${hostStats.hits} replacement_hits=${stats.replacement_hits} calls_still_delegated_to_x86=${stats.calls_still_delegated_to_x86} fallbacks=${stats.fallbacks} faults=${stats.faults} rejects=${stats.rejects} read_bytes=${stats.read_bytes} write_bytes=${stats.write_bytes} bridge_crossings=${stats.bridge_crossings} destlen_zero_on_output_fault=${stats.destlen_zero_on_output_fault}\n`);
 });

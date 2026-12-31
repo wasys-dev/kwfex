@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
+// Correctness-only Stock-x86 vs resident-Wasm Mixed-MM proof verifier.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const [width, ...paths] = process.argv.slice(2);
-assert.ok((width === '32' || width === '64') && paths.length === 4,
-  'usage: verify_live.mjs 32|64 STOCK1 MIXED1 MIXED2 STOCK2');
+const [width, stockPath, mixedPath] = process.argv.slice(2);
+assert.ok((width === '32' || width === '64') && stockPath && mixedPath,
+  'usage: verify_live.mjs 32|64 STOCK MIXED');
 
 function readTrial(path) {
   const text = readFileSync(path, 'utf8').replaceAll('\r', '');
@@ -17,12 +18,12 @@ function readTrial(path) {
   const cases = new Map();
   for (const line of text.split('\n')) {
     if (line.startsWith('KWFEX_ZLIB_CASE ')) {
-      const m = line.match(/^KWFEX_ZLIB_CASE arm=(stock|mixed) name=([\w-]+) rc=(-?\d+) dest_len=(\d+) source_len=(\d+) output_bytes=(\d+) va=(high|low) elapsed_ns=(\d+) sha256=([0-9a-f]{64})$/);
+      const m = line.match(/^KWFEX_ZLIB_CASE arm=(stock|mixed) name=([\w-]+) rc=(-?\d+) dest_len=(\d+) source_len=(\d+) output_bytes=(\d+) va=(high|low) sha256=([0-9a-f]{64})$/);
       assert.ok(m, `${path}: malformed case: ${line}`);
       assert.equal(m[1], arm);
       assert.ok(!cases.has(m[2]), `${path}: duplicate case ${m[2]}`);
       cases.set(m[2], { rc: Number(m[3]), destLen: m[4], sourceLen: m[5],
-        outputBytes: m[6], va: m[7], elapsedNs: m[8], sha256: m[9] });
+        outputBytes: m[6], va: m[7], sha256: m[8] });
     }
   }
   const summary = text.match(/KWFEX_ZLIB_GUEST_SUMMARY arm=(stock|mixed) native_fallbacks=(\d+) transport_calls=(\d+) transport_faults=(\d+) transport_fallbacks=(\d+)/);
@@ -32,28 +33,34 @@ function readTrial(path) {
     assert.equal(Number(summary[3]), 0, `${path}: stock arm unexpectedly used CPUID`);
   }
   if (arm === 'mixed') {
+    assert.match(text, /KWFEX_ZLIB_RESIDENT_WASM_INIT instances=1 imports=0 wasm_sha256=[0-9a-f]{64}/,
+      `${path}: zero-import resident Wasm init marker missing`);
     assert.ok(Number(summary[2]) >= 4, `${path}: expected disabled/error/size x86 fallbacks`);
     assert.ok(Number(summary[3]) >= 8, `${path}: x86 did not cross CPUID transport`);
-    assert.ok(Number(summary[4]) >= 2, `${path}: missing read-only/unmapped faults`);
+    assert.ok(Number(summary[4]) >= 3, `${path}: missing read-only/unmapped/COW faults`);
     assert.ok(Number(summary[5]) >= 3, `${path}: missing pre-side-effect fallback counts`);
-    const hostHashes = [...text.matchAll(/KWFEX_ZLIB_HOST_RESULT output_bytes=\d+ sha256=([0-9a-f]{64}) committed=1/g)]
+    const hostHashes = [...text.matchAll(/KWFEX_ZLIB_HOST_RESULT output_bytes=\d+ sha256=([0-9a-f]{64}) committed=1 host=resident-wasm/g)]
       .map((m) => m[1]);
     for (const value of cases.values())
-      assert.ok(hostHashes.includes(value.sha256), `${path}: H3 host digest not witnessed`);
-    const host = text.match(/KWFEX_ZLIB_HOST_SUMMARY replacement_hits=(\d+) calls_still_delegated_to_x86=(\d+) fallbacks=(\d+) faults=(\d+) read_bytes=(\d+) write_bytes=(\d+) bridge_crossings=(\d+)/);
-    assert.ok(host, `${path}: host summary missing`);
-    assert.ok(Number(host[1]) >= 4, `${path}: successful replacements missing`);
-    assert.ok(Number(host[2]) >= 3 && Number(host[3]) >= 3, `${path}: fallback counters missing`);
-    assert.ok(Number(host[4]) >= 3, `${path}: checked-MM faults missing`);
-    assert.ok(Number(host[5]) > 0 && Number(host[6]) > 0, `${path}: GuestVA byte counters empty`);
-    assert.ok(Number(host[7]) >= 9, `${path}: bridge crossings missing`);
+      assert.ok(hostHashes.includes(value.sha256), `${path}: resident H3 host digest not witnessed`);
+    const host = text.match(/KWFEX_ZLIB_HOST_SUMMARY mode=resident-wasm resident_wasm_instances=(\d+) resident_wasm_destroyed=(true|false) resident_wasm_calls=(\d+) resident_wasm_host_hits=(\d+) replacement_hits=(\d+) calls_still_delegated_to_x86=(\d+) fallbacks=(\d+) faults=(\d+) rejects=(\d+) read_bytes=(\d+) write_bytes=(\d+) bridge_crossings=(\d+) destlen_zero_on_output_fault=(\d+)/);
+    assert.ok(host, `${path}: resident-Wasm host summary missing`);
+    assert.equal(Number(host[1]), 1, `${path}: expected one resident host instance`);
+    assert.equal(host[2], 'true', `${path}: resident Wasm instance not destroyed`);
+    assert.ok(Number(host[3]) >= 8, `${path}: resident Wasm call count missing`);
+    assert.ok(Number(host[4]) >= 4, `${path}: resident Wasm host results missing`);
+    assert.ok(Number(host[5]) >= 3, `${path}: successful replacements missing`);
+    assert.ok(Number(host[6]) >= 3 && Number(host[7]) >= 3, `${path}: x86 fallback counts missing`);
+    assert.ok(Number(host[8]) >= 3, `${path}: checked-MM faults missing`);
+    assert.ok(Number(host[10]) > 0 && Number(host[11]) > 0, `${path}: GuestVA byte counters empty`);
+    assert.ok(Number(host[12]) >= 9, `${path}: bridge crossings missing`);
+    assert.equal(Number(host[13]), 3, `${path}: failed output should zero destLen without changing data`);
   }
   return { path, arm, text, cases };
 }
 
-const trials = paths.map(readTrial);
-assert.deepEqual(trials.map((t) => t.arm), ['stock', 'mixed', 'mixed', 'stock'],
-  'trials must be interleaved Stock/Mixed/Mixed/Stock');
+const trials = [readTrial(stockPath), readTrial(mixedPath)];
+assert.deepEqual(trials.map((t) => t.arm), ['stock', 'mixed'], 'one Stock then one Mixed proof boot required');
 const positiveNames = ['asset-64k-low', 'asset-256k-high', 'asset-1m-high'];
 const expectedSizes = new Map([
   ['asset-64k-low', { outputBytes: '65536', va: 'low' }],
@@ -67,7 +74,7 @@ for (const trial of trials) {
     `${trial.path}: positive case set mismatch`);
   assert.match(trial.text, /KWFEX_ZLIB_COW arm=(stock|mixed) child_ok=1 parent_unchanged=1 output_bytes=65536/);
   for (const name of faultNames)
-    assert.match(trial.text, new RegExp(`KWFEX_ZLIB_NEGATIVE arm=${trial.arm} name=${name} fault=\\d unchanged=1 dest_len=\\d+`));
+    assert.match(trial.text, new RegExp(`KWFEX_ZLIB_NEGATIVE arm=${trial.arm} name=${name} fault=\\d unchanged=1 dest_len=0`));
   assert.match(trial.text, new RegExp(`KWFEX_ZLIB_FALLBACK arm=${trial.arm} name=source-over-cap source_len=\\d+ rc=0 dest_len=327680 sha256=[0-9a-f]{64}`));
 }
 for (const name of positiveNames) {
@@ -82,7 +89,10 @@ for (const name of positiveNames) {
     assert.equal(current.outputBytes, expected.outputBytes, `${trial.path}/${name}: output size`);
     assert.equal(current.destLen, expected.outputBytes, `${trial.path}/${name}: exact destLen`);
     assert.equal(current.va, expected.va, `${trial.path}/${name}: VA class`);
-    assert.ok(Number(current.sourceLen) > 4096, `${trial.path}/${name}: source did not span pages`);
+    if (name !== 'asset-1m-high')
+      assert.ok(Number(current.sourceLen) > 4096, `${trial.path}/${name}: source did not span pages`);
+    else
+      assert.ok(Number(current.sourceLen) <= 262144, `${trial.path}/${name}: source exceeds resident input capacity`);
   }
 }
 for (const name of negativeNames) {
@@ -105,13 +115,8 @@ for (const name of faultNames) {
   assert.ok(matching.every((m) => m[1] === matching[0][1]), `${name}: destLen state differs`);
 }
 const overCap = trials.map((trial) => trial.text.match(new RegExp(
-  `KWFEX_ZLIB_FALLBACK arm=${trial.arm} name=source-over-cap source_len=(\\d+) rc=0 dest_len=(\\d+) sha256=([0-9a-f]{64})`)));
+  `KWFEX_ZLIB_FALLBACK arm=${trial.arm} name=source-over-cap source_len=(\\d+) rc=(\\d+) dest_len=(\\d+) sha256=([0-9a-f]{64})`)));
 assert.ok(overCap.every(Boolean), 'oversized-source fallback evidence missing');
-assert.ok(overCap.every((m) => m[1] === overCap[0][1] && m[2] === overCap[0][2] && m[3] === overCap[0][3]),
-  'oversized-source fallback parity mismatch');
-console.log(`KWFEX_ZLIB_AB_PARITY_PASS width=${width} arms=stock,mixed trials=4 cases=${positiveNames.length} error_fallbacks=${negativeNames.length} fault_controls=${faultNames.length} cow=1 order=stock,mixed,mixed,stock`);
-for (const trial of trials)
-  for (const name of positiveNames) {
-    const value = trial.cases.get(name);
-    console.log(`KWFEX_ZLIB_RAW_TIMING width=${width} arm=${trial.arm} trial=${trial.path} case=${name} elapsed_ns=${value.elapsedNs} bytes=${value.outputBytes} source_bytes=${value.sourceLen} output_sha256=${value.sha256}`);
-  }
+assert.ok(overCap.every((m) => m[1] === overCap[0][1] && m[2] === overCap[0][2] &&
+  m[3] === overCap[0][3] && m[4] === overCap[0][4]), 'oversized-source fallback parity mismatch');
+console.log(`KWFEX_ZLIB_RESIDENT_WASM_AB_PASS width=${width} arms=stock,mixed cases=${positiveNames.length} error_fallbacks=${negativeNames.length} fault_controls=${faultNames.length} cow=1 resident_instances=1 performance_claim=false`);

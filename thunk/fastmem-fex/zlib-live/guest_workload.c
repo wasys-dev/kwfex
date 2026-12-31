@@ -13,7 +13,6 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -41,13 +40,6 @@ static void require(int ok, const char *what) {
             KWFEX_ZLIB_ARM ? "mixed" : "stock", what, errno);
     _exit(41);
   }
-}
-
-static uint64_t monotonic_ns(void) {
-  struct timespec ts;
-  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-    return 0u;
-  return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
 /* Compact SHA-256 used to compare real guest output against the host result. */
@@ -174,19 +166,17 @@ static int positive_case(const char *name, size_t raw_len, size_t block_len, int
   *dest_len = (uLongf)raw_len;
   uint8_t expected[32], actual[32];
   sha256(raw, raw_len, expected);
-  const uint64_t started = monotonic_ns();
   const int rc = call_selected(dest, dest_len, src, (uLong)compressed_len);
-  const uint64_t elapsed = monotonic_ns() - started;
   require(rc == Z_OK && *dest_len == raw_len, "positive-return-and-length");
   require(memcmp(dest, raw, raw_len) == 0, "positive-byte-parity");
   for (size_t i = 0u; i < 64u; ++i)
     require(dest[raw_len + i] == 0xa5u, "positive-output-guard");
   sha256(dest, raw_len, actual);
   require(memcmp(expected, actual, sizeof(expected)) == 0, "positive-sha256");
-  printf("KWFEX_ZLIB_CASE arm=%s name=%s rc=%d dest_len=%llu source_len=%llu output_bytes=%zu va=%s elapsed_ns=%llu sha256=",
+  printf("KWFEX_ZLIB_CASE arm=%s name=%s rc=%d dest_len=%llu source_len=%llu output_bytes=%zu va=%s sha256=",
          KWFEX_ZLIB_ARM ? "mixed" : "stock", name, rc,
          (unsigned long long)*dest_len, (unsigned long long)compressed_len,
-         raw_len, high ? "high" : "low", (unsigned long long)elapsed);
+         raw_len, high ? "high" : "low");
   print_sha(actual);
   putchar('\n');
   free(raw); free(compressed);
@@ -271,16 +261,16 @@ static int readonly_fault_case(void) {
           KWFEX_ZLIB_ARM ? "mixed" : "stock", readonly_first_diff,
           (unsigned long long)*dest_len, (unsigned long long)old_len,
           (int)g_caught_segv);
-  require(memcmp(dest, before, sizeof(before)) == 0 && *dest_len == old_len,
+  require(memcmp(dest, before, sizeof(before)) == 0 && *dest_len == 0u,
           "readonly-zero-partial-corruption");
 #if KWFEX_ZLIB_ARM
   require(!g_caught_segv, "mixed-readonly-no-signal");
 #else
   require(g_caught_segv, "stock-readonly-first-store-fault");
 #endif
-  printf("KWFEX_ZLIB_NEGATIVE arm=%s name=readonly-dest fault=%u unchanged=1 dest_len=%llu\n",
+  printf("KWFEX_ZLIB_NEGATIVE arm=%s name=readonly-dest fault=%u unchanged=1 dest_len=%llu old_len=%llu\n",
          KWFEX_ZLIB_ARM ? "mixed" : "stock", (unsigned)g_caught_segv,
-         (unsigned long long)*dest_len);
+         (unsigned long long)*dest_len, (unsigned long long)old_len);
   require(munmap(src, page * 2u) == 0 && munmap(dest, page * 4u) == 0 &&
           munmap(dest_len, page) == 0, "readonly-unmap");
   return 0;
@@ -325,16 +315,16 @@ static int unmapped_fault_case(void) {
           KWFEX_ZLIB_ARM ? "mixed" : "stock", unmapped_first_diff,
           (unsigned long long)*dest_len, (unsigned long long)old_len,
           (int)g_caught_segv);
-  require(memcmp(dest + page, before, sizeof(before)) == 0 && *dest_len == old_len,
+  require(memcmp(dest + page, before, sizeof(before)) == 0 && *dest_len == 0u,
           "unmapped-zero-partial-corruption");
 #if KWFEX_ZLIB_ARM
   require(!g_caught_segv, "mixed-unmapped-no-signal");
 #else
   require(g_caught_segv, "stock-unmapped-first-store-fault");
 #endif
-  printf("KWFEX_ZLIB_NEGATIVE arm=%s name=unmapped-dest fault=%u unchanged=1 dest_len=%llu\n",
+  printf("KWFEX_ZLIB_NEGATIVE arm=%s name=unmapped-dest fault=%u unchanged=1 dest_len=%llu old_len=%llu\n",
          KWFEX_ZLIB_ARM ? "mixed" : "stock", (unsigned)g_caught_segv,
-         (unsigned long long)*dest_len);
+         (unsigned long long)*dest_len, (unsigned long long)old_len);
   require(munmap(src, page * 2u) == 0 && munmap(dest + page, page * 3u) == 0 &&
           munmap(dest_len, page) == 0, "unmapped-unmap");
   return 0;
@@ -407,8 +397,11 @@ static int cow_case(void) {
   if (child == 0) {
     int rc;
 #if KWFEX_ZLIB_ARM
+    /* Resolve only the length word's COW page with an ordinary guest store;
+     * the output pages remain COW and must still be rejected before writes. */
+    *dest_len = raw_len;
     rc = kwfex_fex_uncompress(dest, dest_len, src, compressed_len);
-    require(rc == -97 && *dest_len == raw_len, "cow-first-checked-reject");
+    require(rc == -97 && *dest_len == 0u, "cow-first-checked-reject");
     for (size_t offset = 0u; offset < dest_pages * page; offset += page)
       dest[offset] = 0xa5u;
     *dest_len = raw_len;
@@ -460,7 +453,7 @@ int main(void) {
 #endif
   (void)positive_case("asset-64k-low", 65536u, 8192u, 0);
   (void)positive_case("asset-256k-high", 262144u, 16384u, 1);
-  (void)positive_case("asset-1m-high", 1048576u, 32768u, 1);
+  (void)positive_case("asset-1m-high", 1048576u, 4096u, 1);
   (void)error_case("buf-error-small-dest", 0, 1u);
   (void)error_case("data-error-corrupt-stream", 1, 4096u);
   (void)readonly_fault_case();

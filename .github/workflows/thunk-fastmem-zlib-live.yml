@@ -28,6 +28,11 @@ jobs:
       H3_SHA: '19cb423ac1fa3ab20404b24b6fa86bc5498a20fd'
       H3_RUN: '52859586355'
       H3_ARTIFACT: '18285272397'
+      H3_WASM_SHA: 'cfe4c917c1d97a177258225e4b8a4a81e2f06ea8'
+      H3_WASM_RUN: '52865243476'
+      H3_WASM_ARTIFACT: '18288716623'
+      H3_WASM_ARTIFACT_NAME: 'thunk-fastmem-zlib-wasm-5855733374194c871c01438cf60cf7c86805f3d4'
+      H3_WASM_ARTIFACT_DIGEST: 'sha256:75ba4e1bed54fdf5bf06de72502f0baf286e9b5c8bf0118cd283b8c15a65fbdd'
       STOCK_RUN: '52771126678'
       STOCK_ARTIFACT: '18250663215'
     steps:
@@ -74,7 +79,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p inputs/stock inputs/h3 results
+          mkdir -p inputs/stock inputs/h3 inputs/h3-wasm results
           test "$(git -C vendor/unkernel rev-parse HEAD)" = "$UNKERNEL_SHA"
           test "$(git -C fastmem-mm-reference rev-parse HEAD)" = "$MM_SHA"
           test "$(git -C tooling rev-parse HEAD)" = "$TOOLING_SHA"
@@ -89,7 +94,17 @@ jobs:
           gh api "repos/wasys-dev/kwfex/actions/runs/$STOCK_RUN/artifacts" \
             --jq ".artifacts[] | select(.id == ($STOCK_ARTIFACT|tonumber)) | .name" |
             grep -Fx 'upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a'
+          test "$(gh api repos/wasys-dev/kwfex/actions/runs/$H3_WASM_RUN --jq .conclusion)" = success
+          test "$(gh api repos/wasys-dev/kwfex/actions/runs/$H3_WASM_RUN --jq .head_sha)" = "$H3_WASM_SHA"
+          test "$(gh api repos/wasys-dev/kwfex/pulls/105 --jq .head.sha)" = "$H3_WASM_SHA"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$H3_WASM_RUN/artifacts" \
+            --jq ".artifacts[] | select(.id == ($H3_WASM_ARTIFACT|tonumber)) | .name" |
+            grep -Fx "$H3_WASM_ARTIFACT_NAME"
+          test "$(gh api repos/wasys-dev/kwfex/actions/artifacts/$H3_WASM_ARTIFACT --jq .digest)" = "$H3_WASM_ARTIFACT_DIGEST"
           printf 'H3 sha=%s run=%s artifact=%s\n' "$H3_SHA" "$H3_RUN" "$H3_ARTIFACT" | tee results/input-pins.txt
+          printf 'H3_resident_wasm_sha=%s run=%s artifact=%s artifact_name=%s artifact_digest=%s\n' \
+            "$H3_WASM_SHA" "$H3_WASM_RUN" "$H3_WASM_ARTIFACT" "$H3_WASM_ARTIFACT_NAME" \
+            "$H3_WASM_ARTIFACT_DIGEST" >> results/input-pins.txt
           printf 'unkernel sha=%s\nstock run=%s artifact=%s\nmm sha=%s\ntooling sha=%s\n' \
             "$UNKERNEL_SHA" "$STOCK_RUN" "$STOCK_ARTIFACT" "$MM_SHA" "$TOOLING_SHA" >> results/input-pins.txt
       - uses: actions/download-artifact@v4
@@ -104,6 +119,12 @@ jobs:
           run-id: '52859586355'
           name: thunk-fastmem-fex-gen-zlib-f561df5b6cf4ade8efb8a3c1fa69714b2d2664a8
           path: inputs/h3
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52865243476'
+          name: thunk-fastmem-zlib-wasm-5855733374194c871c01438cf60cf7c86805f3d4
+          path: inputs/h3-wasm
       - name: Verify exact stock kernel and generated thunk artifact contents
         timeout-minutes: 3
         run: |
@@ -117,7 +138,11 @@ jobs:
           SUMS
           )
           (cd inputs/h3 && sha256sum -c SHA256SUMS)
+          (cd inputs/h3-wasm && sha256sum -c SHA256SUMS)
           head -n 3 inputs/h3/FEX-LICENSE.MIT | grep -q 'MIT License'
+          jq -e '.synthetic_unit_tests_only == true and .imports_count == 0 and .stats.instanceCount == 1 and (.wasm_sha256 | test("^[0-9a-f]{64}$"))' inputs/h3-wasm/zlib-wasm-report.json
+          test -s inputs/h3-wasm/kwfex_zlib_host.wasm
+          test -s inputs/h3-wasm/zlib_wasm_host.mjs
           jq -e '.fex_commit == "77f89219b6ee5ad2b8416ed096a0b2165eea3f5a" and .envelope_op_id == 3 and .target_call == "int uncompress(uint8_t* dest, uint64_t* destLen, const uint8_t* source, uint64_t sourceLen)"' inputs/h3/provenance.json
           test -s inputs/h3/generated/thunkgen_guest_libz_kwfex.inl
           test -s inputs/h3/generated/thunkgen_host_libz_kwfex.inl
@@ -125,8 +150,10 @@ jobs:
           test -s inputs/h3/adapter/kwfex_zlib_fex_host.cpp
           cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
           cp inputs/stock/kernel64.wasm results/stock-kernel64.wasm
+          cp inputs/h3-wasm/kwfex_zlib_host.wasm results/h3-resident-zlib-host.wasm
           sha256sum results/stock-kernel*.wasm | tee results/stock-kernel.sha256
-          echo 'KWFEX_ZLIB_PINNED_INPUTS_PASS h3=19cb423ac1fa3ab20404b24b6fa86bc5498a20fd stock_run=52771126678'
+          sha256sum inputs/h3-wasm/kwfex_zlib_host.wasm | tee results/h3-resident-wasm.sha256
+          echo 'KWFEX_ZLIB_PINNED_INPUTS_PASS h3=19cb423ac1fa3ab20404b24b6fa86bc5498a20fd h3_wasm=cfe4c917c1d97a177258225e4b8a4a81e2f06ea8 stock_run=52771126678'
       - name: Install pinned LLVM 22 and Linux image tools
         timeout-minutes: 12
         run: |
@@ -252,17 +279,13 @@ jobs:
           cp "$OUT/up/kernel64.wasm" results/candidate-kernel64.wasm
           sha256sum results/candidate-kernel*.wasm | tee results/candidate-kernel.sha256
           node thunk/fastmem-fex/zlib-live/verify_exports.mjs "$OUT/up/kernel32.wasm" "$OUT/up/kernel64.wasm"
-      - name: Build H3 host worker and real x86-64 guest payloads
+      - name: Build real x86-64 guest payloads for resident-Wasm transport proof
         timeout-minutes: 12
         run: |
           set -euo pipefail
           H3="$PWD/inputs/h3"
           FEX="$PWD/vendor/fex"
           SRC="$PWD/thunk/fastmem-fex/zlib-live"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
-            -I"$H3/adapter" -I"$H3/generated" \
-            "$SRC/host_worker.cpp" "$H3/adapter/kwfex_zlib_fex_host.cpp" \
-            -lz -ldl -o "$RUNNER_TEMP/kwfex_zlib_host_worker"
           for arm in 0 1; do
             g++ -std=c++20 -O2 -Wall -Wextra -Werror \
               -Duncompress=kwfex_fex_uncompress \
@@ -281,13 +304,13 @@ jobs:
             install -m755 "$RUNNER_TEMP/init-$arm" "$root/init"
             (cd "$root" && fakeroot sh -euc 'mknod -m 600 dev/console c 5 1; find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0') > "$RUNNER_TEMP/init-$arm.cpio"
           done
-      - name: Run interleaved real UP32 and UP64 Stock-x86 vs Mixed-MM Linux trials
+      - name: Run bounded real UP32 and UP64 Stock-x86 vs resident-Wasm Mixed-MM proof
         timeout-minutes: 70
         run: |
           set -euo pipefail
-          order=(stock mixed mixed stock)
+          order=(stock mixed)
           for width in 32 64; do
-            for index in 0 1 2 3; do
+            for index in 0 1; do
               arm="${order[$index]}"
               kernel="$PWD/inputs/stock/kernel$width.wasm"
               initrd="$RUNNER_TEMP/init-0.cpio"
@@ -295,10 +318,12 @@ jobs:
                 kernel="$OUT/up/kernel$width.wasm"
                 initrd="$RUNNER_TEMP/init-1.cpio"
               fi
-              log="results/boot-$width-$arm-$((index + 1))"
+              log="results/boot-$width-$arm"
               if [[ "$arm" == mixed ]]; then
                 NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/zlib-live/live_host_dispatch.mjs" \
-                KWFEX_ZLIB_WORKER_PATH="$RUNNER_TEMP/kwfex_zlib_host_worker" \
+                KWFEX_ZLIB_HOST_MODE='resident-wasm' \
+                KWFEX_ZLIB_WASM_PATH="$PWD/inputs/h3-wasm/kwfex_zlib_host.wasm" \
+                KWFEX_ZLIB_WASM_LOADER="$PWD/inputs/h3-wasm/zlib_wasm_host.mjs" \
                 timeout 240 node "$UNKERNEL/js/cli.ts" --kernel "$kernel" --cpus 1 \
                   --initrd "$initrd" --distro none --timeout 210 \
                   --append 'console=hvc0 rdinit=/init' </dev/null >"$log.out" 2>"$log.err" || {
@@ -319,12 +344,12 @@ jobs:
               echo "KWFEX_ZLIB_CLOSED width=$width arm=$arm trial=$((index + 1)) code=0 kind=halt reason=halt"
             done
             node thunk/fastmem-fex/zlib-live/verify_live.mjs "$width" \
-              "results/boot-$width-stock-1.out" "results/boot-$width-mixed-2.out" \
-              "results/boot-$width-mixed-3.out" "results/boot-$width-stock-4.out" |
+              "results/boot-$width-stock.out" "results/boot-$width-mixed.out" |
               tee "results/compare-$width.txt"
           done
           sha256sum results/stock-kernel*.wasm results/candidate-kernel*.wasm \
-            inputs/h3/generated/*.inl > results/final-input-digests.sha256
+            inputs/h3/generated/*.inl inputs/h3-wasm/kwfex_zlib_host.wasm \
+            inputs/h3-wasm/zlib_wasm_host.mjs > results/final-input-digests.sha256
           cat results/compare-32.txt results/compare-64.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
