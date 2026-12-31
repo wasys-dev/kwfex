@@ -1619,10 +1619,24 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
   // A validated non-overlapping source/destination page slice is enough to
   // replace this exact one-load/one-store identity loop with one backing
   // memcpy. Keep every non-identity loop on the ordinary vectorizer path.
-  Out.BulkCopy = Out.Src.valid() && !Out.ReadsDst && Out.Loads.size() == 1 &&
-                 Out.Store->getValueOperand() == Out.Loads.front() &&
-                 Out.Phis.size() == 1 && Out.Phis.front() == Out.Counter &&
-                 Out.Dst.IndexedByCounter && Out.Src.IndexedByCounter;
+  const bool IdentityCopyBody = Out.Src.valid() && !Out.ReadsDst &&
+      Out.Loads.size() == 1 &&
+      Out.Store->getValueOperand() == Out.Loads.front();
+  bool HasOnlyCopyStatePhis = Out.Counter && Out.Dst.Phi && Out.Src.Phi &&
+      Out.Dst.Phi != Out.Src.Phi && Out.Dst.Phi != Out.Counter &&
+      Out.Src.Phi != Out.Counter && Out.Phis.size() == 3;
+  if (HasOnlyCopyStatePhis) {
+    for (PHINode *Phi : Out.Phis)
+      HasOnlyCopyStatePhis &= Phi == Out.Counter || Phi == Out.Dst.Phi ||
+                              Phi == Out.Src.Phi;
+  }
+  const bool CounterIndexedCopy = Out.Phis.size() == 1 &&
+      Out.Phis.front() == Out.Counter && Out.Dst.IndexedByCounter &&
+      Out.Src.IndexedByCounter;
+  const bool PointerInductionCopy = HasOnlyCopyStatePhis &&
+      !Out.Dst.IndexedByCounter && !Out.Src.IndexedByCounter;
+  Out.BulkCopy = IdentityCopyBody &&
+                 (CounterIndexedCopy || PointerInductionCopy);
 
   Out.L = &L;
   Out.Header = Header;
@@ -2113,17 +2127,26 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
         ConstantInt::get(I64, 2), "page.slice.inner.copy.bytes");
     FastBodyBuilder.CreateMemCpy(DstBackingBase, Align(1), SrcBackingBase,
                                  Align(1), CopyBytes);
-    Value *CounterStep = Shape.Counter->getType()->isIntegerTy(32)
-        ? static_cast<Value *>(ChunkElems)
-        : FastBodyBuilder.CreateZExt(ChunkElems, Shape.Counter->getType(),
-                                     "page.slice.inner.copy.counter.step");
-    Value *CounterStart = FastPhis.lookup(Shape.Counter);
-    Value *CounterNext = Shape.CountsDown
-        ? FastBodyBuilder.CreateSub(CounterStart, CounterStep,
-                                    "page.slice.inner.copy.counter.next")
-        : FastBodyBuilder.CreateAdd(CounterStart, CounterStep,
-                                    "page.slice.inner.copy.counter.next");
-    FastPhis.lookup(Shape.Counter)->addIncoming(CounterNext, FastBody);
+    for (PHINode *Phi : Shape.Phis) {
+      if (Phi == Shape.Counter) {
+        Value *CounterStep = Phi->getType()->isIntegerTy(32)
+            ? static_cast<Value *>(ChunkElems)
+            : FastBodyBuilder.CreateZExt(ChunkElems, Phi->getType(),
+                                         "page.slice.inner.copy.counter.step");
+        Value *CounterStart = FastPhis.lookup(Phi);
+        Value *CounterNext = Shape.CountsDown
+            ? FastBodyBuilder.CreateSub(CounterStart, CounterStep,
+                                        "page.slice.inner.copy.counter.next")
+            : FastBodyBuilder.CreateAdd(CounterStart, CounterStep,
+                                        "page.slice.inner.copy.counter.next");
+        FastPhis.lookup(Phi)->addIncoming(CounterNext, FastBody);
+      } else {
+        Value *PointerNext = FastBodyBuilder.CreateGEP(
+            I32, FastPhis.lookup(Phi), ChunkElems,
+            Phi->getName() + ".page.copy.next");
+        FastPhis.lookup(Phi)->addIncoming(PointerNext, FastBody);
+      }
+    }
     NextFastIndex = ChunkElems;
     errs() << "KWFEX_GUESTVA_AUTO_HOIST_BULK_COPY fn=" << F.getName()
            << " loop=" << Header->getName()
