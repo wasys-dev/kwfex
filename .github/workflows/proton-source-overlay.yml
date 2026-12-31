@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: MIT
+name: C1 GE-Proton x86_64 source overlay
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/wine/proton-source/**'
+      - '.github/workflows/proton-source-overlay.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: proton-source-overlay-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  frozen-bundle-audit:
+    name: Verify #91 artifact, inventory, and packaged win32u ABI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        name: Check out pinned unkernel Wine disk scripts read only
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        name: Check out the exact #91 bundle workflow read only
+        with:
+          repository: wasys-dev/kwfex
+          ref: 5818e352938ab3672dcca3afe51a74030d5cd82c
+          path: vendor/c3-bundle-source
+          sparse-checkout: |
+            .github/workflows/abi10-vk-bundle.yml
+            test/abi10-vk-bundle
+          persist-credentials: false
+
+      - name: Install ext4 and ELF inspection tools
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            binutils ca-certificates curl e2fsprogs jq unzip
+
+      - name: 'Verify #91 archive digest and inspect the packaged Proton tree in CI'
+        timeout-minutes: 70
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash thunk/wine/proton-source/inspect-bundle-ci.sh
+
+      - name: Upload immutable package inventory and prebuilt win32u files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proton-source-bundle-audit-${{ github.sha }}
+          path: out/proton-source/bundle-audit/
+          retention-days: 14
+          if-no-files-found: error
+
+  matched-proton-win32u:
+    name: Configure GE source and build matched win32u pair
+    needs: [frozen-bundle-audit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        name: Check out pinned GE-Proton source tag
+        with:
+          repository: GloriousEggroll/proton-ge-custom
+          ref: 328521370a8b98e5771add055d36ce598b2e3f41
+          path: vendor/proton-ge
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        name: Read the pinned Z2 patch without modifying its branch
+        with:
+          repository: wasys-dev/kwfex
+          ref: 7a8950a53ee62014cf2da85804344f3de66598c6
+          path: vendor/z2-pinned
+          sparse-checkout: thunk/wine/win32u-thunk/win32u-dib-blend-hook.patch
+          persist-credentials: false
+
+      - name: Download the audited #91 prebuilt win32u files
+        uses: actions/download-artifact@v4
+        with:
+          name: proton-source-bundle-audit-${{ github.sha }}
+          path: ${{ runner.temp }}/proton-source-audit
+
+      - name: Install GE source preparation tools
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            ccache fontforge-nox jq patch rsync zstd
+
+      - name: Initialize exact GE submodules and assert all source pins
+        timeout-minutes: 80
+        run: |
+          set -euo pipefail
+          git -C vendor/proton-ge submodule update --init --filter=tree:0 --recursive
+          test "$(git -C vendor/proton-ge rev-parse HEAD)" = 328521370a8b98e5771add055d36ce598b2e3f41
+          test "$(git -C vendor/proton-ge/wine rev-parse HEAD)" = 1d4d61c60193012ae453001e4fe90708e13cbd49
+          test "$(git -C vendor/proton-ge/wine-staging rev-parse HEAD)" = 6cc805ea57132eeaf44764e9213823c9b8d0d300
+          git -C vendor/proton-ge submodule status --recursive > "$RUNNER_TEMP/ge-submodules.txt"
+
+      - name: Configure GE's pinned SteamRT x86_64 toolchain and build stock plus Z2-patched win32u
+        timeout-minutes: 210
+        env:
+          GE_ROOT: ${{ github.workspace }}/vendor/proton-ge
+          Z2_PATCH: ${{ github.workspace }}/vendor/z2-pinned/thunk/wine/win32u-thunk/win32u-dib-blend-hook.patch
+          PREBUILT_WIN32U: ${{ runner.temp }}/proton-source-audit/prebuilt/x86_64-unix/win32u.so
+        run: bash thunk/wine/proton-source/build-pair-ci.sh
+
+      - name: Upload source, generated headers, pair and ELF evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proton-source-overlay-${{ github.sha }}
+          path: out/proton-source/source-build/
+          retention-days: 14
+          if-no-files-found: error
+
+  pr-gate:
+    if: always()
+    needs: [frozen-bundle-audit, matched-proton-win32u]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Require the frozen artifact audit and matched source build
+        env:
+          AUDIT_RESULT: ${{ needs.frozen-bundle-audit.result }}
+          BUILD_RESULT: ${{ needs.matched-proton-win32u.result }}
+          SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          printf 'source=%s\nbase=%s\naudit=%s\nbuild=%s\n' \
+            "$SOURCE" "$BASE" "$AUDIT_RESULT" "$BUILD_RESULT" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$AUDIT_RESULT" = success
+          test "$BUILD_RESULT" = success
