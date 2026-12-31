@@ -775,6 +775,11 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op,
   if (hashOutput)
     active.outputSha256 = createHash('sha256').update(outputSlice).digest('hex');
   if (quietTimed) {
+    // Quiet timed operations publish their output through the checked kernel
+    // copy_to_v1 path above. They intentionally skip the separate guest-side
+    // smoke stores below, so these operation-boundary inline stats prove the
+    // timed guest reads; the diagnostic pass retains the direct-write/SMC
+    // witness independently.
     stats.outputBytes += outputBytes;
     return packed(0, outputBytes);
   }
