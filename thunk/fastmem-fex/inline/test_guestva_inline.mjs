@@ -573,16 +573,19 @@ for (const [label, variant, isMem64] of [
     `${label}: null tlb_r_base=0 falls back cleanly to C`);
   hostD.tlbRBase = savedR;
 
-  /* Scalar FP loads/stores (bit-preserving IEEE-754 parity: -0.0, quiet NaN, subnormal, +Inf, PI!). */
+  /* Scalar FP loads/stores on a fresh non-code writable page (bit-preserving IEEE-754 parity: -0.0, quiet NaN, subnormal, +Inf, PI!). */
+  const vaFp = vaHigh + 2n * PAGE_SIZE;
+  hostC.mapPage(vaFp);
+  hostD.mapPage(vaFp);
   const f32Vals = [f32FromBits(0x80000000), f32FromBits(0x7fc01234), f32FromBits(0x00000001), f32FromBits(0x7f800000), 3.1415927];
   const f64Vals = [f64FromBits(0x8000000000000000n), f64FromBits(0x7ff8000123456789n), f64FromBits(0x0000000000000001n), f64FromBits(0x7ff0000000000000n), Math.PI];
   /* Warm page once via i64 store/load for warm inline FP hit check. */
-  instD.exports.st_i64(vaPage2 + 256n, 0n);
-  instD.exports.ld_i64(vaPage2 + 256n);
+  instD.exports.st_i64(vaFp + 256n, 0n);
+  instD.exports.ld_i64(vaFp + 256n);
   hostD.resetCounters();
   instD.exports.kwfex_inline_reset_stats();
   for (let i = 0; i < f32Vals.length; i++) {
-    const addr = vaPage2 + 256n + BigInt(i * 16);
+    const addr = vaFp + 256n + BigInt(i * 16);
     instC.exports.st_f32(addr, f32Vals[i]);
     instD.exports.st_f32(addr, f32Vals[i]);
     const gotC = instC.exports.ld_f32(addr);
@@ -597,7 +600,7 @@ for (const [label, variant, isMem64] of [
     }
   }
   for (let i = 0; i < f64Vals.length; i++) {
-    const addr = vaPage2 + 384n + BigInt(i * 16);
+    const addr = vaFp + 384n + BigInt(i * 16);
     instC.exports.st_f64(addr, f64Vals[i]);
     instD.exports.st_f64(addr, f64Vals[i]);
     const gotC = instC.exports.ld_f64(addr);
@@ -616,7 +619,7 @@ for (const [label, variant, isMem64] of [
      hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0,
     `${label}: warm scalar FP ops hit inline D with 0 C imports (got ${JSON.stringify({ fpWarmStats, cCalls: hostD.cCalls })})`);
   /* Cold scalar FP reinterpret parity (C slow edge, raw guest memory bytes bypass JS NaN canonicalization!). */
-  const fpColdVa = vaPage2 + 640n;
+  const fpColdVa = vaFp + 640n;
   const rawNanBytes = new Uint8Array(8);
   new DataView(rawNanBytes.buffer).setBigUint64(0, 0x7ff8000fedcba987n, true);
   hostC.writeGuestBytes(fpColdVa, rawNanBytes);
@@ -625,10 +628,10 @@ for (const [label, variant, isMem64] of [
   ok(f64Bits(instD.exports.ld_f64(fpColdVa)) === f64Bits(instC.exports.ld_f64(fpColdVa)),
     `${label}: cold f64 slow-path NaN payload C/D parity`);
   /* Code-marked scalar FP write MUST take C slow path! */
-  hostD.markCodePage(vaPage2);
+  hostD.markCodePage(vaFp);
   hostD.resetCounters();
   instD.exports.kwfex_inline_reset_stats();
-  instD.exports.st_f32(vaPage2 + 256n, 2.5);
+  instD.exports.st_f32(vaFp + 256n, 2.5);
   const fpCodeStats = statsVec(instD);
   ok(fpCodeStats.inline_write_hits === 0 && fpCodeStats.code_page_slow_writes === 1 && hostD.cCalls.stores === 1,
     `${label}: code-marked f32.store MUST miss inline D and take C slow path`);
