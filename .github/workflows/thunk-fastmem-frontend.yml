@@ -844,6 +844,10 @@ jobs:
             echo 'REDUCTION_F64_SOURCE=FAIL handwritten lowering helper found' >&2
             exit 1
           fi
+          if grep -Eq 'ptrtoint|inttoptr|uintptr_t' "$source"; then
+            echo 'REDUCTION_F64_SOURCE=FAIL GuestVA integer cast found' >&2
+            exit 1
+          fi
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
             -fassociative-math -fno-signed-zeros -fno-trapping-math \
             -ffp-contract=off -O2 -fno-vectorize -fno-slp-vectorize \
@@ -857,6 +861,15 @@ jobs:
             2>"$out/mit-reductions-d0.log" || opt_status=$?
           cat "$out/mit-reductions-d0.log" >&2
           test "$opt_status" -eq 0
+          if grep -Fq 'KWFEX_GUESTVA_REJECT' "$out/mit-reductions-d0.log"; then
+            echo 'REDUCTION_F64_D0_LOWER=FAIL provenance rejection found' >&2
+            exit 1
+          fi
+          jq -e '.totals.guest_loads >= 5 and
+                 .totals.guest_f32_loads >= 2 and
+                 .totals.guest_f64_loads >= 2 and
+                 .totals.guest_f64_stores >= 1' \
+            "$out/mit-reductions-d0-provenance.json" >/dev/null
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/mit-reductions-auto-simd-provenance.json" \
             opt-22 -verify-each -pass-remarks=loop-vectorize \
@@ -867,6 +880,10 @@ jobs:
             2>"$out/mit-reductions-auto-simd.log" || opt_status=$?
           cat "$out/mit-reductions-auto-simd.log" >&2
           test "$opt_status" -eq 0
+          if grep -Fq 'KWFEX_GUESTVA_REJECT' "$out/mit-reductions-auto-simd.log"; then
+            echo 'REDUCTION_F64_AUTO_SIMD=FAIL provenance rejection found' >&2
+            exit 1
+          fi
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/mit-reductions-auto-simd-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$plugin" \
@@ -875,6 +892,10 @@ jobs:
             2>"$out/mit-reductions-auto-simd-lower.log" || opt_status=$?
           cat "$out/mit-reductions-auto-simd-lower.log" >&2
           test "$opt_status" -eq 0
+          if grep -Fq 'KWFEX_GUESTVA_REJECT' "$out/mit-reductions-auto-simd-lower.log"; then
+            echo 'REDUCTION_F64_AUTO_SIMD_LOWER=FAIL provenance rejection found' >&2
+            exit 1
+          fi
           grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_mit_sum_u32 ' \
             "$out/mit-reductions-auto-simd.log"
           grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_mit_dot_f32 ' \
@@ -885,6 +906,8 @@ jobs:
           grep -F 'read_only=1 write_probes=0' "$out/mit-reductions-auto-simd.log"
           jq -e '.totals.auto_hoisted_loops == 3 and
                  .totals.guest_loads >= 5 and .totals.guest_stores >= 1 and
+                 .totals.guest_f64_loads >= 2 and
+                 .totals.guest_f64_stores >= 1 and
                  .totals.backing_raw_v128_loads >= 3 and
                  .totals.backing_raw_v128_stores >= 1' \
             "$out/mit-reductions-auto-simd-provenance.json" >/dev/null

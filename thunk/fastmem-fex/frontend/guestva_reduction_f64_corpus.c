@@ -35,23 +35,23 @@ void kwfex_mit_axpy_f64(KWFEX_GUEST_PTR(double) destination,
 // contain no GuestVA page-slice or backing helper calls.
 __attribute__((import_module("kwfex_guestva_raw"),
                import_name("preflight_read_span")))
-extern int32_t kwfex_preflight_read_span(uint64_t va, uint64_t length);
+extern int32_t kwfex_preflight_read_span(KWFEX_GUEST_RO_PTR(double) va,
+                                         uint64_t length);
 __attribute__((import_module("kwfex_guestva_raw"),
                import_name("preflight_write_span")))
-extern int32_t kwfex_preflight_write_span(uint64_t va, uint64_t length);
+extern int32_t kwfex_preflight_write_span(KWFEX_GUEST_PTR(double) va,
+                                          uint64_t length);
 
 __attribute__((noinline, visibility("default")))
 int32_t kwfex_mit_axpy_f64_checked(KWFEX_GUEST_PTR(double) destination,
                                    KWFEX_GUEST_RO_PTR(double) source,
                                    uint32_t count, double scale) {
   uint64_t length = (uint64_t)count * (uint64_t)sizeof(double);
-  int32_t status = kwfex_preflight_write_span(
-      (uint64_t)(uintptr_t)destination, length);
+  int32_t status = kwfex_preflight_write_span(destination, length);
   if (status != 0) return status;
-  status = kwfex_preflight_read_span(
-      (uint64_t)(uintptr_t)destination, length);
+  status = kwfex_preflight_read_span(destination, length);
   if (status != 0) return status;
-  status = kwfex_preflight_read_span((uint64_t)(uintptr_t)source, length);
+  status = kwfex_preflight_read_span(source, length);
   if (status != 0) return status;
   kwfex_mit_axpy_f64(destination, source, count, scale);
   return 0;
