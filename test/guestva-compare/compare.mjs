@@ -819,7 +819,7 @@ function parseC2QuietResidentTiming(root) {
 		const outputBytes = Number(outputBytesText);
 		const cOverDRatio = Number(cOverDText);
 		const wasmExecCOverDRatio = Number(wasmRatioText);
-		if (!expectedOps.has(op) || iterations !== 64 ||
+		if (!expectedOps.includes(op) || iterations !== 64 ||
 			![cElapsedNs, dElapsedNs, cDispatchWallNs, dDispatchWallNs, outputBytes].every((value) => Number.isSafeInteger(value) && value > 0) ||
 			!Number.isFinite(cOverDRatio) || cOverDRatio <= 0 || !Number.isFinite(wasmExecCOverDRatio) || wasmExecCOverDRatio <= 0 ||
 			Number((cElapsedNs / dElapsedNs).toFixed(2)) !== cOverDRatio || !shaPattern.test(outputSha256)) {
