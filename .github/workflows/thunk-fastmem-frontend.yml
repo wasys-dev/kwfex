@@ -265,7 +265,7 @@ jobs:
             -O1 -fno-discard-value-names -S -emit-llvm \
             "$out/wine-primitives-guestva.c" -o "$out/wine-primitives.ll"
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
-            -O3 -fno-unroll-loops -fno-vectorize -fno-slp-vectorize -msimd128 -fno-discard-value-names \
+            -O2 -fno-unroll-loops -fno-vectorize -fno-slp-vectorize -msimd128 -fno-discard-value-names \
             -Wall -Wextra -Werror -S -emit-llvm \
             "$out/wine-primitives-guestva.c" -o "$out/wine-primitives-simd.ll"
           KWFEX_GUESTVA_REPORT="$out/wine-llvm-provenance.json" \
@@ -319,6 +319,21 @@ jobs:
               exit 1
             fi
           done
+          for loop in for.body85.i for.body122.i; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_8888 loop=$loop " \
+              "$out/wine-auto-hoist-simd.log"; then
+              echo "LLVM_WINE_AUTO_HOIST_SIMD=FAIL missing blend_8888 loop $loop" >&2
+              cat "$out/wine-auto-hoist-simd.log" >&2
+              exit 1
+            fi
+          done
+          if ! grep -Fq 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_32 ' \
+            "$out/wine-auto-hoist-simd.log"; then
+            echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL missing blend_32 inner loop' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS loops=5 blend_8888=2 blend_32=1 solid_32=1 copy_rect_32=1'
           vector_memory_ops=$(grep -E -c ' (load|store) <(16 x i8|8 x i16|4 x i32|2 x i64|4 x float|2 x double)>' \
             "$out/wine-auto-hoist-simd-backing.ll" || true)
           printf '%s\n' "$vector_memory_ops" > "$out/wine-auto-hoist-simd-vector-memory-ops.txt"
