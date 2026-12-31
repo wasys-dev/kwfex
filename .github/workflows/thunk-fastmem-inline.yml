@@ -357,6 +357,9 @@ jobs:
             --export=portable_chacha20_poly1305_guestva \
             --export=portable_base64_v128_guestva \
             --export=portable_memmem_v128_guestva \
+            --export=portable_kdf_sha256_guestva \
+            --export=portable_radix_sort_u32_guestva \
+            --export=portable_fft1024_v128_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -668,6 +671,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/chacha20-base64-memmem-lto-report.json | tee out/chacha20-base64-memmem-lto-summary.txt
           cat out/chacha20-base64-memmem-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_kdf_radixsort_fft1024_lto.mjs
+          node thunk/fastmem-fex/inline/test_kdf_radixsort_fft1024_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/kdf-radixsort-fft1024-lto-report.json | tee out/kdf-radixsort-fft1024-lto-summary.txt
+          cat out/kdf-radixsort-fft1024-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
