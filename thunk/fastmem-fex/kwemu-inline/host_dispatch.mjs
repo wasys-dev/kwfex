@@ -908,11 +908,29 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
         bytesMutated: 0 };
     } else if (action === 3) {
       const codeFlag = BigInt(active.layout.code_flag);
+      // Execution warms the fetch/read side. Mirror the passing Vulkan SMC
+      // probe by doing a checked, same-value kernel copy into this already
+      // executed RWX page so the live write-TLB entry is materialized before
+      // inspecting its real code marker. This does not synthesize or edit the
+      // marker, and the guest bytes remain identical.
+      const before = u64(kernel.kwfex_gva_load_u64_v1(cpu, probeVa));
+      const stageWirePointer = u64(kernel.kwfex_gva_external_stage_v1());
+      const stagePointer = toIndex(stageWirePointer,
+        'C1 atomics code-page write-TLB staging');
+      const stageView = new DataView(memory.buffer);
+      assert.ok(stagePointer + 8 <= stageView.byteLength,
+        'C1 atomics code-page staging is outside backing memory');
+      stageView.setBigUint64(stagePointer, before, true);
+      const stageStatus = kernel.kwfex_gva_copy_to_v1(
+        cpu, probeVa, 8, stageWirePointer);
+      assert.equal(stageStatus >>> 0, 0,
+        'checked same-value write could not materialize code-page write TLB');
+      assert.equal(u64(kernel.kwfex_gva_load_u64_v1(cpu, probeVa)), before,
+        'checked code-page TLB priming changed guest bytes');
       const tagBefore = readWriteTlbTag(memory, probeVa);
       assert.ok((tagBefore & codeFlag) !== 0n &&
         (tagBefore & (codeFlag - 1n)) === (probeVa >> 12n),
       'executed C1 atomics code page is not marked in the live TLB');
-      const before = u64(kernel.kwfex_gva_load_u64_v1(cpu, probeVa));
       const writesBefore = u64(body.exports.kwfex_inline_stats(1));
       expectAtomicTrap(() => atomicExport(body.exports, 'rmw_add', 64)(
         probePointer, 1n), 'code-marked C1 u64 atomic add');

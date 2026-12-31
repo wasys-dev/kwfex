@@ -155,7 +155,7 @@ int main(void)
 	*(uint32_t *)(void *)(read_only + 0x100u) = UINT32_C(0x55667788);
 	*(uint64_t *)(void *)(code + 8u) = UINT64_C(0x1122334455667788);
 	*unmapped = 0x5a;
-	code[0] = 0xc3; /* x86-64 `ret`; executing it arms the real TLB code marker. */
+	code[0] = 0xc3; /* x86-64 `ret`; execute the RWX page before the host probe. */
 	if (mprotect(code, (size_t)ATOMICS_PAGE_BYTES,
 		     PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
 		perror("KWFEX_LIVE_C11_ATOMICS_CODE_MPROTECT");
