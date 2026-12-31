@@ -3,7 +3,7 @@
 """Build-time adapter for pinned Wine 11 DIB primitives.
 
 This script runs only in GitHub Actions. It retains selected upstream helper
-and blend blocks, recording their source hashes. For three blend loops it
+and blend blocks, recording their source hashes. For four blend loops it
 changes only existing pixel-cursor declarations to typed AS1 pointers; all
 arithmetic and loop expressions remain unchanged. The remaining additions are
 the private/GuestVA descriptor layout and address-calculation boundary.
@@ -27,6 +27,7 @@ FUNCTIONS = (
     "blend_argb_alpha",
     "blend_rgb",
     "blend_rects_8888",
+    "blend_rects_32",
     "blend_rects_555",
     "blend_rects_16",
 )
@@ -117,7 +118,7 @@ def find_block(lines, name, is_object=False):
 
 def qualify_guest_pixel_cursors(name, snippet):
     """Apply only AS1 type qualifiers to Wine's existing pixel cursor locals."""
-    if name not in ("blend_rects_8888", "blend_rects_555", "blend_rects_16"):
+    if name not in ("blend_rects_8888", "blend_rects_32", "blend_rects_555", "blend_rects_16"):
         return snippet, []
     edits = []
     replacements = [
@@ -127,7 +128,7 @@ def qualify_guest_pixel_cursors(name, snippet):
             "qualify source pixel cursor as GuestVA",
         ),
     ]
-    if name == "blend_rects_8888":
+    if name in ("blend_rects_8888", "blend_rects_32"):
         replacements.append((
             "DWORD *dst_ptr = get_pixel_ptr_32( dst, rc->left, rc->top );",
             "guest_u32_ptr dst_ptr = get_pixel_ptr_32( dst, rc->left, rc->top );",
@@ -205,6 +206,12 @@ void kwfex_wine_blend_8888(const dib_info *dst, const RECT *rect,
   blend_rects_8888(dst, 1, rect, src, offset, blend);
 }
 __attribute__((visibility("default")))
+void kwfex_wine_blend_32(const dib_info *dst, const RECT *rect,
+                         const dib_info *src, const POINT *offset) {
+  const BLENDFUNCTION blend = {0, 0, 220, 0};
+  blend_rects_32(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
 void kwfex_wine_blend_555(const dib_info *dst, const RECT *rect,
                           const dib_info *src, const POINT *offset) {
   const BLENDFUNCTION blend = {0, 0, 220, 0};
@@ -246,7 +253,7 @@ void kwfex_wine_blend_565(const dib_info *dst, const RECT *rect,
         "boundary_changes": [
             "typed address-space-1 pointer fields in the private 80-byte descriptor",
             "typed AS1 get_pixel_ptr_32/get_pixel_ptr_16 address formation",
-            "AS1 pointer type qualification on existing source/destination cursor locals in the three selected blend loops",
+            "AS1 pointer type qualification on existing source/destination cursor locals in the four selected blend loops",
             "C wrappers and color-table pointer provenance probe",
         ],
         "guestva_pointer_type_qualifications_only": True,

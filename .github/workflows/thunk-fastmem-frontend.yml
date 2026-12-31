@@ -279,10 +279,10 @@ jobs:
           test "$opt_status" -eq 0
           if ! jq -e '
             .guest_pointer_bits == 64 and
-            .totals.auto_hoisted_loops >= 2 and
+            .totals.auto_hoisted_loops >= 3 and
             .totals.guest_loads > 0 and .totals.guest_stores > 0
           ' "$out/wine-auto-hoist-provenance.json" >/dev/null; then
-            echo 'LLVM_WINE_AUTO_HOIST_GROUP_E=FAIL expected both blend_8888 inner pixel loops to be hoisted' >&2
+            echo 'LLVM_WINE_AUTO_HOIST_GROUP_E=FAIL expected blend_8888 and blend_32 inner pixel loops to be hoisted' >&2
             jq . "$out/wine-auto-hoist-provenance.json" >&2
             echo '--- LoopInfo match/skip diagnostics ---' >&2
             cat "$out/wine-auto-hoist.log" >&2
@@ -299,6 +299,13 @@ jobs:
             fi
           done
           echo 'LLVM_WINE_BLEND_8888_INNER_LOOPS=PASS loops=2 dst_read_write_permissions=verified pixel_math_changes=0'
+          if ! grep -Fq 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_32 ' \
+            "$out/wine-auto-hoist.log"; then
+            echo 'LLVM_WINE_BLEND_32_INNER_LOOP=FAIL missing auto-hoist diagnostic' >&2
+            cat "$out/wine-auto-hoist.log" >&2
+            exit 1
+          fi
+          echo 'LLVM_WINE_BLEND_32_INNER_LOOP=PASS guestva_cursors=source,destination pixel_math_changes=0'
           jq -r '"LLVM_WINE_AUTO_HOIST_CANDIDATES=PASS hoisted_loops=\(.totals.auto_hoisted_loops) backing_raw_lowered=load_u32,store_u32 checked_fallback=retained pixel_math_changes=0"' \
             "$out/wine-auto-hoist-provenance.json"
           jq -r '"WINE_SOURCE_PROVENANCE=OBSERVED commit=\(.upstream_commit) source_sha256=\(.source_file_sha256) pixel_math_changes=\(.pixel_math_changes) type_qualifications_only=\(.guestva_pointer_type_qualifications_only) descriptor_bytes=\(.boundary_descriptor.size_bytes) guest_pointer_bits=\(.boundary_descriptor.guest_pointer_bits)"' \
@@ -322,6 +329,7 @@ jobs:
             .boundary_descriptor.size_bytes == 80 and
             .boundary_descriptor.guest_pointer_bits == 64 and
             (.upstream_functions | map(.symbol) | index("blend_rects_8888")) != null and
+            (.upstream_functions | map(.symbol) | index("blend_rects_32")) != null and
             (.upstream_functions | map(.symbol) | index("blend_rects_555")) != null and
             (.upstream_functions | map(.symbol) | index("blend_rects_16")) != null
           ' "$out/wine-source-provenance.json" >/dev/null; then
@@ -348,10 +356,12 @@ jobs:
             -o "$RUNNER_TEMP/wine-auto-hoist-lowered.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
+            --export=kwfex_wine_blend_32 \
             --export=kwfex_wine_blend_565 --export=kwfex_wine_color_table_probe \
             "$RUNNER_TEMP/wine-guestva-lowered.o" -o "$RUNNER_TEMP/wine-guestva-placeholders.wasm"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
+            --export=kwfex_wine_blend_32 \
             --export=kwfex_wine_blend_565 --export=kwfex_wine_color_table_probe \
             "$RUNNER_TEMP/wine-auto-hoist-lowered.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
           node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
@@ -378,28 +388,28 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
           z3="$RUNNER_TEMP/z3-115"
-          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18306502647 > "$out/z3-115-artifact-metadata.json"; then
-            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18306502647' >&2
+          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18316608008 > "$out/z3-115-artifact-metadata.json"; then
+            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18316608008' >&2
             exit 1
           fi
           if ! jq -e '
-            .id == 18306502647 and
-            .name == "thunk-fastmem-inline-86f778598c0bda70f5cb73924616b1ecbb26dffc" and
-            .digest == "sha256:a164bbe63a610aac308f36e775d5ed38c76c2551944c0b689ba7fc3c9a023877" and
-            .workflow_run.id == 52907795003 and
-            .workflow_run.head_sha == "5cf6e77147ee87a375707c18e89dda583b62447b"
+            .id == 18316608008 and
+            .name == "thunk-fastmem-inline-dd632018a9cf8ff96c2fab061c7aa83a150e40a6" and
+            .digest == "sha256:09c1892b236cf14cdca0172398106bffded5159334998d813f107503678f8e5c" and
+            .workflow_run.id == 52935475108 and
+            .workflow_run.head_sha == "436fe21aa80a92e3b1f0795489891ba01cbf009a"
           ' "$out/z3-115-artifact-metadata.json" >/dev/null; then
             echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/name/digest/run/head_sha; observed:' >&2
             jq '{id,name,digest,workflow_run:{id:.workflow_run.id,head_sha:.workflow_run.head_sha}}' \
               "$out/z3-115-artifact-metadata.json" >&2
             exit 1
           fi
-          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18306502647 sha=5cf6e77147ee87a375707c18e89dda583b62447b'
+          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18316608008 sha=436fe21aa80a92e3b1f0795489891ba01cbf009a digest=sha256:09c1892b236cf14cdca0172398106bffded5159334998d813f107503678f8e5c'
       - uses: actions/download-artifact@v4
         with:
           repository: wasys-dev/kwfex
-          run-id: 52907795003
-          artifact-ids: 18306502647
+          run-id: 52935475108
+          artifact-ids: 18316608008
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/z3-115
       - name: Verify Z3 Mode C and Mode D UP64/UP32 parity for all inputs
@@ -410,10 +420,11 @@ jobs:
           z3="$RUNNER_TEMP/z3-115"
           emitter="$(find "$z3" -type f -name guestva_inline_emitter.mjs -print -quit)"
           layout32="$(find "$z3" -type f -name tlb_layout_up32_v1.json -print -quit)"
-          test -n "$emitter" && test -n "$layout32"
+          layout64="$(find "$z3" -type f -name tlb_layout_v1.json -print -quit)"
+          test -n "$emitter" && test -n "$layout32" && test -n "$layout64"
           node --check thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs
           node thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs \
-            "$emitter" "$layout32" "$out/guestva-marked.wasm" \
+            "$emitter" "$layout32" "$layout64" "$out/guestva-marked.wasm" \
             "$out/wine-guestva-marked.wasm" "$out/simd-bulk-guestva-marked.wasm" \
             "$out/auto-d0-guestva-marked.wasm" "$out/auto-hoist-guestva-marked.wasm" \
             "$out/wine-auto-hoist-guestva-marked.wasm" "$out"
