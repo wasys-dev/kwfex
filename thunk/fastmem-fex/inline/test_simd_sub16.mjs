@@ -154,6 +154,13 @@ class MockKwemuHost {
       store_u16: (va, v) => { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, v & 0xffff, true); return this._store(va, b); },
       store_u32: (va, v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); return this._store(va, b); },
       store_u64: (va, v) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt.asUintN(64, v), true); return this._store(va, b); },
+      store_u128: (va, lo, hi) => {
+        const b = new Uint8Array(16);
+        const dv = new DataView(b.buffer);
+        dv.setBigUint64(0, BigInt.asUintN(64, lo), true);
+        dv.setBigUint64(8, BigInt.asUintN(64, hi), true);
+        return this._store(va, b);
+      },
       last_status: () => { this.cCalls.status++; return this.lastStatus; },
     };
     if (!includeTlb) return { kwfex_guestva: gva };
@@ -371,10 +378,10 @@ for (const [label, variant, hOpts] of [
   hD.resetCounters();
   iD.exports.kwfex_inline_reset_stats();
   iD.exports.load8_splat(vaDst + 832n, vaSrc + 16n);
-  ok(hD.cCalls.loads === 1 && hD.cCalls.stores === 2 &&
+  ok(hD.cCalls.loads === 1 && hD.cCalls.stores === 1 &&
      statsVec(iD).inline_read_hits === 0 && statsVec(iD).inline_write_hits === 0 &&
      hD.readGuestBytes(vaDst + 832n, 16).every((b) => b === 0xfe),
-    `${label}: unbound (tlbValid=0) falls back cleanly to C (1 u8 load + 2 u64 stores)`);
+    `${label}: unbound (tlbValid=0) falls back cleanly to C (1 u8 load + 1 atomic u128 store)`);
   hD.tlbValid = 1;
 }
 

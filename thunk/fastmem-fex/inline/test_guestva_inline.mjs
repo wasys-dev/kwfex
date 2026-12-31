@@ -248,6 +248,13 @@ class MockKwemuHost {
       store_u16: (va, v) => { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, v & 0xffff, true); return this._storeBytes(va, b); },
       store_u32: (va, v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); return this._storeBytes(va, b); },
       store_u64: (va, v) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt.asUintN(64, v), true); return this._storeBytes(va, b); },
+      store_u128: (va, lo, hi) => {
+        const b = new Uint8Array(16);
+        const dv = new DataView(b.buffer);
+        dv.setBigUint64(0, BigInt.asUintN(64, lo), true);
+        dv.setBigUint64(8, BigInt.asUintN(64, hi), true);
+        return this._storeBytes(va, b);
+      },
       last_status: () => { this.cCalls.status++; return this.lastStatus; },
     };
     if (!includeTlb) return { kwfex_guestva: gva, ...extraImports };
@@ -1046,8 +1053,34 @@ let simdBulkReport = null;
     instD.exports.kwfex_inline_reset_stats();
     instD.exports.v128_copy(vaB + 64n, vaA + 32n);
     const v128Code = statsVec(instD);
-    ok(v128Code.inline_write_hits === 0 && v128Code.code_page_slow_writes === 1 && hostD.cCalls.stores === 2,
-      `${label}: code-marked v128.store MUST miss inline D and call C`);
+    ok(v128Code.inline_write_hits === 0 && v128Code.code_page_slow_writes === 1 && hostD.cCalls.stores === 1,
+      `${label}: code-marked v128.store MUST miss inline D and call atomic store_u128`);
+
+    /* Cross-page v128.store zero-partial-write guarantee (#155 + #7186)! */
+    const vaXp0 = 0x80_000d_0000n, vaXp1 = vaXp0 + PAGE_SIZE;
+    hostD.mapPage(vaXp0, { read: true, write: true, cowRo: false, fill: 0xaa });
+    hostD.mapPage(vaXp1, { read: true, write: true, cowRo: true, fill: 0xbb });
+    instD.exports.v128_copy(vaXp0 + 4088n, vaA + 32n);
+    ok(instD.exports.kwfex_guestva_fault_code() === ST_COW_RO &&
+       hostD.readGuestBytes(vaXp0 + 4088n, 8).every((b) => b === 0xaa) &&
+       hostD.readGuestBytes(vaXp1, 8).every((b) => b === 0xbb),
+      `${label}: cross-page v128.store (writable P0 -> COW_RO P1) commits 0 bytes on BOTH pages`);
+
+    const vaXpU = 0x80_000e_0000n; /* vaXpU + PAGE_SIZE intentionally UNMAPPED! */
+    hostD.mapPage(vaXpU, { read: true, write: true, cowRo: false, fill: 0xaa });
+    instD.exports.v128_copy(vaXpU + 4088n, vaA + 32n);
+    ok(instD.exports.kwfex_guestva_fault_code() === ST_UNMAPPED &&
+       hostD.readGuestBytes(vaXpU + 4088n, 8).every((b) => b === 0xaa),
+      `${label}: cross-page v128.store (writable P0 -> UNMAPPED P1) commits 0 bytes on P0`);
+
+    const vaXpR0 = 0x80_000f_0000n, vaXpR1 = vaXpR0 + PAGE_SIZE;
+    hostD.mapPage(vaXpR0, { read: true, write: true, cowRo: true, fill: 0xcc });
+    hostD.mapPage(vaXpR1, { read: true, write: true, cowRo: false, fill: 0xdd });
+    instD.exports.v128_copy(vaXpR0 + 4088n, vaA + 32n);
+    ok(instD.exports.kwfex_guestva_fault_code() === ST_COW_RO &&
+       hostD.readGuestBytes(vaXpR0 + 4088n, 8).every((b) => b === 0xcc) &&
+       hostD.readGuestBytes(vaXpR1, 8).every((b) => b === 0xdd),
+      `${label}: cross-page v128.store (COW_RO P0 -> writable P1) commits 0 bytes on BOTH pages`);
 
     /* Bulk memory.fill across noncontiguous vaA -> vaB page boundary! */
     instC.exports.gva_fill(vaA + 4080n, 0x5a, 32n);
@@ -1241,8 +1274,8 @@ let simdBulkReport = null;
     iM.exports.kwfex_inline_reset_stats();
     iM.exports.v128_copy(vaVd + 16n, vaVs + 16n);
     const vcStats = statsVec(iM);
-    ok(vcStats.inline_write_hits === 0 && vcStats.code_page_slow_writes === 1 && hM.cCalls.stores === 2,
-      `${mLabel}: code-marked v128.store MUST miss MRU & TLB and hit C`);
+    ok(vcStats.inline_write_hits === 0 && vcStats.code_page_slow_writes === 1 && hM.cCalls.stores === 1,
+      `${mLabel}: code-marked v128.store MUST miss MRU & TLB and call atomic store_u128`);
 
     /* #155 COW-split exact-retry parity (v128_copy_loop): NO stale MRU from old parent frame! */
     const vaCowV = 0x80_000a_0000n;

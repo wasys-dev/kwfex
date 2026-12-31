@@ -819,6 +819,11 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     { name: "store_u64",   params: [VAL_I64, VAL_I64], results: [VAL_I32] },
     { name: "last_status", params: [],                 results: [VAL_I32] },
   ];
+  if (info.stats.mem1SimdStores > 0) {
+    /* Atomic 16-byte preflighted slow-path store (emitted ONLY when v128.store is used!).
+     * Guarantees zero partial writes across cross-page faults (Page 0 writable / Page 1 COW_RO or unmapped). */
+    resolverSpecs.push({ name: "store_u128", params: [VAL_I64, VAL_I64, VAL_I64], results: [VAL_I32] });
+  }
   if (isD) {
     resolverSpecs.push(
       { name: L.tlbReadBaseImport,     params: [], results: [VAL_I64] },
@@ -1200,9 +1205,10 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       if (useMru) expr.push(...invalidateMruSeq());
     }
     expr.push(
-      0x20, 0x03, 0x20, 0x01, 0xfd, 0x1d, 0x00, 0x10, ...encU32(resIdx.store_u64), 0x22, 0x04,
-      0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), 0x0f, 0x0b,
-      0x20, 0x03, 0x42, 0x08, 0x7c, 0x20, 0x01, 0xfd, 0x1d, 0x01, 0x10, ...encU32(resIdx.store_u64), 0x22, 0x04,
+      0x20, 0x03,
+      0x20, 0x01, 0xfd, 0x1d, 0x00,
+      0x20, 0x01, 0xfd, 0x1d, 0x01,
+      0x10, ...encU32(resIdx.store_u128), 0x22, 0x04,
       0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), 0x0b,
       0x0b,
     );
