@@ -60,6 +60,14 @@
       "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
       "impl": "blend_565_v128 (8 px/iter pure-horizontal v128 verbatim Wine 11.0 blend_rects_16 RGB565/BGR565, exact | carry, 0 extract/replace_lane)"
     },
+    "kwfex_z3e_blend_24": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "blend_24_v128 (4 px/iter pure-horizontal v128 i8x16.swizzle + v128.bitselect tail preserve, verbatim Wine 11.0 blend_rects_24, exact | carry, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_rop2_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32, rop2:i32) -> i32",
+      "impl": "unified 16-ROP2 binary blitter R2_BLACK(1)..R2_WHITE(16) (8 px/iter pure-horizontal v128 on 8-page page_slice_{write,rw}_span, dst-only BLACK/WHITE/NOT skip src, R2_NOP zero-mutation)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"

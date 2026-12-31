@@ -1315,11 +1315,13 @@ jobs:
             --export=kwfex_z3e_blend_32 \
             --export=kwfex_z3e_blend_555 \
             --export=kwfex_z3e_blend_565 \
+            --export=kwfex_z3e_blend_24 \
             --export=kwfex_z3e_solid_32 \
             --export=kwfex_z3e_solid_rects_32 \
             --export=kwfex_z3e_pattern_8x8_32 \
             --export=kwfex_z3e_copy_rect_32 \
             --export=kwfex_z3e_copy_rect_32_memmove \
+            --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
             --export=kwfex_z3e_rop_and_32 \

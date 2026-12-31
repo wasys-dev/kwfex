@@ -470,6 +470,9 @@ extern uint32_t kwfex_z3e_blend_565_tail_px(
     uint32_t dpx, uint32_t spx,
     int32_t r_shift, int32_t g_shift, int32_t b_shift,
     uint8_t const_alpha, uint8_t alpha_fmt);
+extern uint32_t kwfex_z3e_blend_24_tail_px(
+    uint8_t d_b, uint8_t d_g, uint8_t d_r, uint32_t spx,
+    uint8_t const_alpha, uint8_t alpha_fmt);
 
 /* Bit-exact 4-px/iter -msimd128 Wine 11.0 (db11d0fe) blend_rects_32 for RGB888 (16,8,0)
  * & BGR888 (0,8,16), masking byte 3 to 0x00 and preserving exact B->G->R `|` carries!
@@ -1243,6 +1246,179 @@ int32_t kwfex_z3e_pattern_8x8_32(
       }
       px_off += chunk_px;
       d_va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0;
+}
+
+/* 4 px/iter pure-horizontal -msimd128 verbatim Wine 11.0 (db11d0fe) blend_rects_24!
+ * Unpacks BGR24 via i8x16.swizzle, blends with exact Wine `|` carry, packs back
+ * preserving original trailing bytes [12..15] via v128.bitselect (0 extract/replace_lane!). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_blend_24_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  if (w <= 0 || h <= 0 || (s_stride & 3) != 0) return 2;
+  const int32_t d_rb = w * 3, s_rb = w * 4;
+  int32_t prc = simd_preflight_w(dst_va_row0, d_rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = simd_preflight_r(src_va_row0, s_rb, h, s_stride);
+  if (prc < 0) return prc;
+  const v128_t v255 = wasm_i16x8_splat(255);
+  const v128_t vca = wasm_i16x8_splat((int16_t)const_alpha);
+  const v128_t vinv_ca = wasm_i16x8_splat((int16_t)(255 - const_alpha));
+  const v128_t swz_24_to_32 = wasm_i8x16_make(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+  const v128_t swz_32_to_24 = wasm_i8x16_make(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+  const v128_t keep_tail = wasm_i8x16_make(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1);
+  const int32_t is_contig = (d_stride == d_rb && s_stride == s_rb && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t rpx = is_contig ? w * h : w;
+  for (int32_t y = 0; y < rows; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem_px = rpx;
+    while (rem_px > 0) {
+      uint64_t offs[2];
+      const int32_t max_b = rem_px > 8192 ? 32768 : rem_px * 4;
+      const int32_t n = gva_ps_rw_span(d_va, s_va, max_b, offs);
+      if (n <= 0) return 1;
+      const int32_t c_px = n >> 2;
+      if (c_px <= 0) {
+        uint64_t s0 = 0, d0 = 0, d1 = 0, d2 = 0;
+        if (gva_ps_read(s_va, 4, &s0) < 4) return 1;
+        if (gva_ps_write(d_va, 1, &d0) < 1 || gva_ps_write(d_va + 1u, 1, &d1) < 1 || gva_ps_write(d_va + 2u, 1, &d2) < 1) return 1;
+        if ((d0 + 1u > s0 && s0 + 4u > d0) || (d1 + 1u > s0 && s0 + 4u > d1) || (d2 + 1u > s0 && s0 + 4u > d2)) return 1;
+        const uint32_t out = kwfex_z3e_blend_24_tail_px(
+            (uint8_t)back_load_u8(d0), (uint8_t)back_load_u8(d1), (uint8_t)back_load_u8(d2),
+            back_load_u32(s0), const_alpha, alpha_fmt);
+        back_store_u8(d0, out & 0xffu); back_store_u8(d1, (out >> 8) & 0xffu); back_store_u8(d2, (out >> 16) & 0xffu);
+        d_va += 3u; s_va += 4u; rem_px -= 1;
+        continue;
+      }
+      const uint64_t d = offs[0], s = offs[1];
+      const int32_t d_bytes = c_px * 3;
+      int32_t x = 0;
+      for (; x + 4 <= c_px && x * 3 + 16 <= d_bytes; x += 4) {
+        const uint64_t da = d + (uint64_t)(x * 3);
+        const v128_t dv_raw = back_load_v128(da);
+        const v128_t dv32 = wasm_i8x16_swizzle(dv_raw, swz_24_to_32);
+        const v128_t blended = blend_4px_val(dv32, back_load_v128(s + (uint64_t)(x * 4)), const_alpha, alpha_fmt, v255, vca, vinv_ca);
+        const v128_t packed = wasm_i8x16_swizzle(blended, swz_32_to_24);
+        back_store_v128(da, wasm_v128_bitselect(dv_raw, packed, keep_tail));
+      }
+      for (; x < c_px; ++x) {
+        const uint64_t da = d + (uint64_t)(x * 3);
+        const uint32_t out = kwfex_z3e_blend_24_tail_px(
+            (uint8_t)back_load_u8(da), (uint8_t)back_load_u8(da + 1u), (uint8_t)back_load_u8(da + 2u),
+            back_load_u32(s + (uint64_t)(x * 4)), const_alpha, alpha_fmt);
+        back_store_u8(da, out & 0xffu); back_store_u8(da + 1u, (out >> 8) & 0xffu); back_store_u8(da + 2u, (out >> 16) & 0xffu);
+      }
+      d_va += (uint64_t)(uint32_t)(c_px * 3); s_va += (uint64_t)(uint32_t)(c_px * 4); rem_px -= c_px;
+    }
+  }
+  return 0;
+}
+
+#define ROP2_V128_2X_LOOP(v_expr, s_expr) \
+  do { \
+    int32_t i = 0; \
+    for (; i + 32 <= chunk; i += 32) { \
+      const uint64_t da0 = d + (uint64_t)i, sa0 = s + (uint64_t)i; \
+      const uint64_t da1 = da0 + 16u, sa1 = sa0 + 16u; \
+      { const v128_t dv = back_load_v128(da0), sv = back_load_v128(sa0); (void)dv; (void)sv; back_store_v128(da0, (v_expr)); } \
+      { const v128_t dv = back_load_v128(da1), sv = back_load_v128(sa1); (void)dv; (void)sv; back_store_v128(da1, (v_expr)); } \
+    } \
+    for (; i + 16 <= chunk; i += 16) { \
+      const uint64_t da = d + (uint64_t)i, sa = s + (uint64_t)i; \
+      const v128_t dv = back_load_v128(da), sv = back_load_v128(sa); (void)dv; (void)sv; \
+      back_store_v128(da, (v_expr)); \
+    } \
+    for (; i < chunk; i += 4) { \
+      const uint64_t da = d + (uint64_t)i, sa = s + (uint64_t)i; \
+      const uint32_t dv = back_load_u32(da), sv = back_load_u32(sa); (void)dv; (void)sv; \
+      back_store_u32(da, (s_expr)); \
+    } \
+  } while (0)
+
+/* Unified 16-ROP2 binary blitter (8 px/iter = 32 B/iter pure-horizontal v128, 0 extract/replace_lane):
+ * Covers Win32 R2_BLACK (1) .. R2_WHITE (16) on 8-page page_slice_{write,rw}_span.
+ * Dst-only modes (BLACK/WHITE/NOT) never dereference src_va; R2_NOP validates args with 0 writes. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_rop2_32(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t src_va, int32_t src_stride,
+    int32_t w, int32_t h, int32_t rop2) {
+  if (w <= 0 || h <= 0 || (dst_stride & 3) != 0 || (src_stride & 3) != 0 || rop2 < 1 || rop2 > 16) return 2;
+  if (rop2 == R2_NOP) return 0;
+  const int32_t row_bytes = w * 4;
+  if (rop2 == R2_BLACK || rop2 == R2_WHITE || rop2 == R2_NOT) {
+    const int32_t prc = simd_preflight_w(dst_va, row_bytes, h, dst_stride);
+    if (prc < 0) return prc;
+    const int32_t is_contig = (dst_stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
+    const int32_t rows = is_contig ? 1 : h;
+    const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
+    for (int32_t y = 0; y < rows; ++y) {
+      uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride);
+      int32_t rem = rlen;
+      while (rem > 0) {
+        uint64_t d = 0;
+        const int32_t n = gva_ps_write_span(d_va, rem, &d);
+        if (n < 4) return 1;
+        const int32_t chunk = n & ~3;
+        if (rop2 == R2_BLACK) back_fill_b(d, 0, chunk);
+        else if (rop2 == R2_WHITE) back_fill_b(d, 0xff, chunk);
+        else {
+          int32_t i = 0;
+          for (; i + 32 <= chunk; i += 32) {
+            const uint64_t a0 = d + (uint64_t)i, a1 = a0 + 16u;
+            back_store_v128(a0, wasm_v128_not(back_load_v128(a0)));
+            back_store_v128(a1, wasm_v128_not(back_load_v128(a1)));
+          }
+          for (; i + 16 <= chunk; i += 16) back_store_v128(d + (uint64_t)i, wasm_v128_not(back_load_v128(d + (uint64_t)i)));
+          for (; i < chunk; i += 4) back_store_u32(d + (uint64_t)i, ~back_load_u32(d + (uint64_t)i));
+        }
+        d_va += (uint64_t)(uint32_t)chunk;
+        rem -= chunk;
+      }
+    }
+    return 0;
+  }
+  int32_t prc = simd_preflight_w(dst_va, row_bytes, h, dst_stride);
+  if (prc < 0) return prc;
+  prc = simd_preflight_r(src_va, row_bytes, h, src_stride);
+  if (prc < 0) return prc;
+  const int32_t is_contig = (dst_stride == row_bytes && src_stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
+  for (int32_t y = 0; y < rows; ++y) {
+    uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride);
+    uint64_t s_va = src_va + (uint64_t)((int64_t)y * (int64_t)src_stride);
+    int32_t rem = rlen;
+    while (rem > 0) {
+      uint64_t offs[2];
+      const int32_t n = gva_ps_rw_span(d_va, s_va, rem, offs);
+      if (n < 4) return 1;
+      const int32_t chunk = n & ~3;
+      const uint64_t d = offs[0], s = offs[1];
+      switch (rop2) {
+        case R2_NOTMERGEPEN: ROP2_V128_2X_LOOP(wasm_v128_not(wasm_v128_or(dv, sv)), ~(dv | sv)); break;
+        case R2_MASKNOTPEN:  ROP2_V128_2X_LOOP(wasm_v128_andnot(dv, sv), dv & ~sv); break;
+        case R2_NOTCOPYPEN:  ROP2_V128_2X_LOOP(wasm_v128_not(sv), ~sv); break;
+        case R2_MASKPENNOT:  ROP2_V128_2X_LOOP(wasm_v128_andnot(sv, dv), ~dv & sv); break;
+        case R2_XORPEN:      ROP2_V128_2X_LOOP(wasm_v128_xor(dv, sv), dv ^ sv); break;
+        case R2_NOTMASKPEN:  ROP2_V128_2X_LOOP(wasm_v128_not(wasm_v128_and(dv, sv)), ~(dv & sv)); break;
+        case R2_MASKPEN:     ROP2_V128_2X_LOOP(wasm_v128_and(dv, sv), dv & sv); break;
+        case R2_NOTXORPEN:   ROP2_V128_2X_LOOP(wasm_v128_not(wasm_v128_xor(dv, sv)), ~(dv ^ sv)); break;
+        case R2_MERGENOTPEN: ROP2_V128_2X_LOOP(wasm_v128_or(dv, wasm_v128_not(sv)), dv | ~sv); break;
+        case R2_COPYPEN:     back_copy_b2b(d, s, chunk); break;
+        case R2_MERGEPENNOT: ROP2_V128_2X_LOOP(wasm_v128_or(wasm_v128_not(dv), sv), ~dv | sv); break;
+        case R2_MERGEPEN:    ROP2_V128_2X_LOOP(wasm_v128_or(dv, sv), dv | sv); break;
+        default: break;
+      }
+      d_va += (uint64_t)(uint32_t)chunk;
+      s_va += (uint64_t)(uint32_t)chunk;
       rem -= chunk;
     }
   }
