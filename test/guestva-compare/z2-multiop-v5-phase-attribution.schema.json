@@ -3,10 +3,30 @@
   "$id": "https://wasys-dev.github.io/kwfex/z2-multiop-v5-phase-attribution.schema.json",
   "title": "Z2 live Wine multi-op v5 startup, process-init, and probe attribution",
   "type": "object",
-  "required": ["schema", "policy", "startupPerOp", "processInitPerOp", "probePerOp", "peStats"],
+  "required": ["schema", "policy", "ops", "cases", "rows", "startupPerOp", "processInitPerOp", "probePerOp", "peStats"],
   "properties": {
     "schema": { "const": "z2.abi10.live_wine_multiop.summary.v5" },
     "policy": { "const": "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" },
+    "ops": { "const": 11 },
+    "cases": { "const": 22 },
+    "rows": {
+      "type": "array",
+      "minItems": 22,
+      "maxItems": 22,
+      "items": {
+        "type": "object",
+        "required": ["op", "size", "stock_ms", "multi_ms", "speedup", "sha"],
+        "properties": {
+          "op": { "enum": ["blend_8888", "blend_32", "solid_32", "copy_rect_32_disjoint", "copy_rect_32_overlap", "rop_xor_32", "stretch_up_32", "gradient_fill_h_32", "gradient_fill_v_32", "blend_565", "blend_555"] },
+          "size": { "enum": ["64x64", "256x256"] },
+          "stock_ms": { "type": "number", "exclusiveMinimum": 0 },
+          "multi_ms": { "type": "number", "exclusiveMinimum": 0 },
+          "speedup": { "type": "string", "pattern": "^[0-9]+\\.[0-9]{2}x$" },
+          "sha": { "type": "string", "pattern": "^[0-9a-f]{12}$" }
+        },
+        "additionalProperties": true
+      }
+    },
     "startupPerOp": {
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/perOpRecord" }
@@ -17,7 +37,7 @@
     },
     "probePerOp": {
       "type": "object",
-      "required": ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32"],
+      "required": ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32", "gradient_rect_32", "blend_565", "blend_555"],
       "properties": {
         "blend_8888": { "$ref": "#/$defs/probe136" },
         "blend_32": { "$ref": "#/$defs/probe136" },
@@ -25,7 +45,10 @@
         "rop_xor_32": { "$ref": "#/$defs/probe136" },
         "copy_rect_32": { "$ref": "#/$defs/probe272" },
         "copy_rect_32_memmove": { "$ref": "#/$defs/probe272" },
-        "stretch_blit_32": { "$ref": "#/$defs/probe136" }
+        "stretch_blit_32": { "$ref": "#/$defs/probe136" },
+        "gradient_rect_32": { "$ref": "#/$defs/probe272" },
+        "blend_565": { "$ref": "#/$defs/probe136" },
+        "blend_555": { "$ref": "#/$defs/probe136" }
       },
       "additionalProperties": false
     },

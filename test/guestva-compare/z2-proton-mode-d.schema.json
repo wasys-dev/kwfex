@@ -26,7 +26,7 @@
     "implementation_class": { "const": "manual_simd_v128" },
     "traceInTimedLoop": { "const": false },
     "c2KernelArtifact": { "const": 18316168022 },
-    "h3Artifact": { "const": 18339711677 },
+    "h3Artifact": { "const": 18356512306 },
     "liveLinuxIntegration": { "const": true },
     "liveWineModeDAccepted": { "const": true },
     "vmHaltTuples": {
@@ -116,7 +116,7 @@
         "wasmBlendCommits": { "const": 136 },
         "liveWineModeDAccepted": { "const": true },
         "pageSliceStatsStatus": { "const": "observed" },
-        "pageSliceHits": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$", "const": "4624" },
+        "pageSliceHits": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$", "const": "9180" },
         "pageSliceMisses": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$", "const": "0" },
         "x86FallbackCalls": { "const": 0 },
         "codeFlagDirectWriteViolations": { "const": 0 },
