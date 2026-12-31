@@ -785,7 +785,9 @@ export function verifyEmittedModule(emittedBytes, spec) {
       if (ex.kind === 2 && ex.idx !== spec.privateMemIdx) throw new RewriteError("VERIFY_EXPORT_BACKING", `exported memory targets mem ${ex.idx}`);
     }
     const allowedBacking = new Set(spec.inlineHelperDefIdxs);
-    let backingLoads = 0, backingStores = 0, backingSimdLoads = 0, backingSimdStores = 0, backingBulkOps = 0, privateOps = 0;
+    const allowedBackingAtomic = new Set(spec.atomicHelperDefIdxs || []);
+    const allowedBackingAtomicOps = new Set([0x10, 0x11, 0x17, 0x18, 0x1e, 0x1f, 0x48, 0x49]);
+    let backingLoads = 0, backingStores = 0, backingSimdLoads = 0, backingSimdStores = 0, backingBulkOps = 0, backingAtomicOps = 0, privateOps = 0;
     for (let i = 0; i < codeBodies.length; i++) {
       const r = new Reader(codeBodies[i].expr);
       while (!r.eof()) {
@@ -861,9 +863,11 @@ export function verifyEmittedModule(emittedBytes, spec) {
           else if (ATOMIC_MEMARG_OPS.has(sub)) {
             const ma = r.readMemArg();
             if (ma.memidx === spec.backingMemIdx) {
-              throw new RewriteError("VERIFY_BACKING_ATOMIC", `atomic op 0xfe 0x${sub.toString(16)} targets backing directly`);
-            }
-            if (ma.memidx === spec.privateMemIdx) privateOps++;
+              if (!spec.isShared || !allowedBackingAtomic.has(i) || !allowedBackingAtomicOps.has(sub)) {
+                throw new RewriteError("VERIFY_BACKING_ATOMIC", `atomic op 0xfe 0x${sub.toString(16)} targets backing directly`);
+              }
+              backingAtomicOps++;
+            } else if (ma.memidx === spec.privateMemIdx) privateOps++;
             else throw new RewriteError("VERIFY_BAD_MEMIDX", `unexpected atomic memidx ${ma.memidx}`);
           } else {
             throw new RewriteError("VERIFY_BAD_OPCODE", `unknown atomic sub-opcode 0x${sub.toString(16)}`);
@@ -882,6 +886,7 @@ export function verifyEmittedModule(emittedBytes, spec) {
       backingDirectSimdLoads: backingSimdLoads,
       backingDirectSimdStores: backingSimdStores,
       backingDirectBulkOps: backingBulkOps,
+      backingDirectAtomicOps: backingAtomicOps,
       privateMemOps: privateOps,
       backingShared: spec.isShared,
     };
@@ -897,6 +902,7 @@ export function verifyEmittedModule(emittedBytes, spec) {
     backingDirectSimdLoads: 0,
     backingDirectSimdStores: 0,
     backingDirectBulkOps: 0,
+    backingDirectAtomicOps: 0,
     privateMemOps: null,
     backingShared: false,
   };
@@ -1085,6 +1091,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   const nextFuncIdx = () => funcShift + funcs.length;
   const extraBodies = [];
   const inlineHelperDefIdxs = [];
+  const atomicHelperDefIdxs = [];
   const hIdx = {};
 
   const codeFlagSigned = BigInt.asIntN(64, BigInt(L.codeFlag));
@@ -2832,7 +2839,10 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       const sp = RAW_PAGE_SLICE_SPECS[name];
       const tIdx = findOrAddType(types, sp.params, sp.results);
       const fnIdx = nextFuncIdx();
-      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      if (isD) {
+        inlineHelperDefIdxs.push(funcs.length);
+        if (isShared) atomicHelperDefIdxs.push(funcs.length);
+      }
       funcs.push(tIdx);
       psCIdx[name] = fnIdx;
       const isWrite = kind !== "load";
@@ -4030,7 +4040,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
 
   const wasm = Uint8Array.from(outBytes);
   const verification = verifyEmittedModule(wasm, {
-    mode, privateMemIdx, backingMemIdx, inlineHelperDefIdxs,
+    mode, privateMemIdx, backingMemIdx, inlineHelperDefIdxs, atomicHelperDefIdxs,
     backingModule: L.backing_import_module, backingName: L.backing_import_name, isMem64, isShared,
   });
   return {
