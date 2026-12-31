@@ -51,6 +51,32 @@
       },
       "additionalProperties": false
     },
+    "timing": {
+      "type": "object",
+      "required": ["dispatchAttempts", "dispatchCompleted", "timedWasmDispatchesPerOp", "bindingImports", "translationImports", "phases"],
+      "properties": {
+        "dispatchAttempts": { "type": "integer", "minimum": 1 },
+        "dispatchCompleted": { "type": "integer", "minimum": 1 },
+        "timedWasmDispatchesPerOp": { "type": "integer", "minimum": 1 },
+        "bindingImports": { "type": "integer", "minimum": 0 },
+        "translationImports": { "type": "integer", "minimum": 0 },
+        "phases": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["op", "wasmDispatches"],
+            "properties": {
+              "op": { "type": "string", "minLength": 1 },
+              "wasmDispatches": { "type": "integer", "minimum": 1 },
+              "elapsedNs": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "exit": {
       "type": "object",
       "required": ["code", "kind", "reason"],

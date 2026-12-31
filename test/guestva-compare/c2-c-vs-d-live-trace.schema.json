@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasys-dev.github.io/kwfex/c2-c-vs-d-live-trace-v1.schema.json",
+  "title": "C2 live ABI 10 checked C versus inline D trace",
+  "type": "object",
+  "required": ["schema", "pins", "profiles"],
+  "properties": {
+    "schema": { "const": "kwfex-c-vs-d-live-trace/v1" },
+    "pins": {
+      "type": "object",
+      "required": ["unkernel"],
+      "properties": {
+        "unkernel": { "const": "242405bba3ba617b63044c03e6d7d8ce53bf82f1" }
+      },
+      "additionalProperties": true
+    },
+    "profiles": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "required": ["profile", "halt", "layout", "noncontiguousPages", "moduleSha256", "counters", "restartProof", "exactFaultCases", "smcCodeFlagWrite", "warmNoncontiguousHits", "cases", "guestSummary", "timings", "events"],
+        "properties": {
+          "profile": { "enum": ["up32", "up64"] },
+          "halt": {
+            "type": "object",
+            "required": ["code", "kind", "reason"],
+            "properties": {
+              "code": { "const": 0 },
+              "kind": { "const": "halt" },
+              "reason": { "const": "halt" }
+            },
+            "additionalProperties": true
+          },
+          "moduleSha256": {
+            "type": "object",
+            "required": ["c", "d"],
+            "properties": {
+              "c": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "d": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            },
+            "additionalProperties": true
+          },
+          "layout": { "type": "object" },
+          "noncontiguousPages": { "type": "object" },
+          "counters": {
+            "type": "object",
+            "required": ["c", "d"],
+            "properties": {
+              "c": { "$ref": "#/$defs/armCounters" },
+              "d": { "$ref": "#/$defs/armCounters" }
+            },
+            "additionalProperties": true
+          },
+          "restartProof": { "type": "object" },
+          "exactFaultCases": { "type": "object" },
+          "smcCodeFlagWrite": {
+            "type": "object",
+            "required": ["checked", "inline"],
+            "properties": {
+              "checked": { "$ref": "#/$defs/smcWitness" },
+              "inline": { "$ref": "#/$defs/smcWitness" }
+            },
+            "additionalProperties": true
+          },
+          "warmNoncontiguousHits": { "type": "object" },
+          "guestSummary": { "type": "object" },
+          "timings": {
+            "type": "object",
+            "required": ["checked", "inline"],
+            "properties": {
+              "checked": { "$ref": "#/$defs/timingPhases" },
+              "inline": { "$ref": "#/$defs/timingPhases" }
+            },
+            "additionalProperties": true
+          },
+          "events": {
+            "type": "object",
+            "required": ["checked", "inline"],
+            "properties": {
+              "checked": { "type": "array" },
+              "inline": { "type": "array" }
+            },
+            "additionalProperties": true
+          },
+          "cases": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "object",
+              "required": ["status", "bytes", "sha256", "fallback"],
+              "properties": {
+                "status": { "type": "integer", "minimum": 0 },
+                "bytes": { "type": "integer", "minimum": 0 },
+                "sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+                "fallback": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "$defs": {
+    "armCounters": {
+      "type": "object",
+      "required": ["dispatchAttempts", "dispatchCompleted", "guestAccessImports", "tlbBindingImports", "readHits", "writeHits", "codeFlagDirectWriteViolations"],
+      "properties": {
+        "dispatchAttempts": { "type": "integer", "minimum": 0 },
+        "dispatchCompleted": { "type": "integer", "minimum": 0 },
+        "guestAccessImports": { "type": "integer", "minimum": 0 },
+        "tlbBindingImports": { "type": "integer", "minimum": 0 },
+        "readHits": { "type": ["integer", "string"], "minimum": 0, "pattern": "^[0-9]+$" },
+        "writeHits": { "type": ["integer", "string"], "minimum": 0, "pattern": "^[0-9]+$" },
+        "codeFlagDirectWriteViolations": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "smcWitness": {
+      "type": "object",
+      "required": ["codeVa", "pageVa", "witness"],
+      "properties": {
+        "codeVa": { "type": "string" },
+        "pageVa": { "type": "string" },
+        "witness": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "timingPhases": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "required": ["op", "iterations", "elapsedNs", "bytes", "readBytes", "writeBytes"],
+        "properties": {
+          "op": { "type": "string", "minLength": 1 },
+          "iterations": { "type": "integer", "minimum": 1 },
+          "elapsedNs": { "type": "integer", "minimum": 0 },
+          "bytes": { "type": "integer", "minimum": 0 },
+          "readBytes": { "type": "integer", "minimum": 0 },
+          "writeBytes": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

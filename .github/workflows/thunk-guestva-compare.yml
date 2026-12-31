@@ -115,6 +115,7 @@ jobs:
         run: |
           node --check test/guestva-compare/compare.mjs
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema"' test/guestva-compare/guestva-live-trace.schema.json
+          jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.schema.const == "kwfex-c-vs-d-live-trace/v1"' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
           node test/guestva-compare/compare.mjs --candidate-contract-self-test
 
       - name: Build comparison report

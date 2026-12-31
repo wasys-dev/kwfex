@@ -10,9 +10,10 @@ const up64Dir = resolve(args.get("--up64-dir") ?? "");
 const candidateDir = resolve(args.get("--candidate-dir") ?? "");
 const candidateManifestPath = args.get("--candidate-manifest") ? resolve(args.get("--candidate-manifest")) : null;
 const outPath = resolve(args.get("--out") ?? "");
+const c2TracePath = args.has("--c2-trace") ? resolve(args.get("--c2-trace")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
 if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out"].every((key) => args.has(key))) {
-	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --out FILE [--candidate-manifest FILE]");
+	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --out FILE [--candidate-manifest FILE] [--c2-trace FILE]");
 }
 
 const LIVE_BASELINES = [
@@ -308,6 +309,7 @@ function validateCandidate(record, source) {
 	if (!Number.isInteger(record?.output?.bytes) || record.output.bytes < 0 || !shaPattern.test(record?.output?.sha256 ?? "")) errors.push("byte-exact output length and SHA-256 are required");
 	if (!isCleanHalt(record?.exit)) errors.push("guest must report {code:0,kind:halt,reason:halt}");
 	if (record?.x86Fallback?.reported !== true || record?.x86Fallback?.count !== 0) errors.push("explicit zero x86 fallback evidence is required");
+	if (record?.timing !== undefined && !validCandidateTiming(record.timing)) errors.push("timing evidence must include matched-dispatch counters, separate binding/translation imports, and per-phase Wasm dispatch counts");
 	const mem = record?.memory ?? {};
 	if (!Number.isInteger(mem.staged?.calls) || mem.staged.calls < 0 || !Number.isInteger(mem.staged?.bytes) || mem.staged.bytes < 0) errors.push("B staged calls and bytes must be explicit non-negative integers");
 	if (!mem.inlinePaged || !Number.isInteger(mem.inlinePaged.reportedHits) || mem.inlinePaged.reportedHits < 0 ||
@@ -341,6 +343,181 @@ function loadCandidateRecords(root) {
 	return results;
 }
 
+const nonNegativeInteger = (value) => Number.isSafeInteger(value) && value >= 0;
+
+function validCandidateTiming(timing) {
+	return timing && Number.isSafeInteger(timing.dispatchAttempts) && timing.dispatchAttempts > 0 &&
+		Number.isSafeInteger(timing.dispatchCompleted) && timing.dispatchCompleted > 0 && timing.dispatchCompleted <= timing.dispatchAttempts &&
+		Number.isSafeInteger(timing.timedWasmDispatchesPerOp) && timing.timedWasmDispatchesPerOp > 0 &&
+		nonNegativeInteger(timing.bindingImports) &&
+		nonNegativeInteger(timing.translationImports) &&
+		Array.isArray(timing.phases) && timing.phases.length > 0 &&
+		timing.phases.every((phase) => typeof phase.op === "string" && phase.op.length > 0 &&
+			Number.isSafeInteger(phase.wasmDispatches) && phase.wasmDispatches > 0 &&
+			(phase.elapsedNs === undefined || nonNegativeInteger(phase.elapsedNs)));
+}
+
+function compareTimingArms(arms, functionalParity) {
+	const evidence = arms.map(({ arm, timing }) => ({
+		arm,
+		available: validCandidateTiming(timing),
+		dispatchAttempts: timing?.dispatchAttempts ?? null,
+		dispatchCompleted: timing?.dispatchCompleted ?? null,
+		timedWasmDispatchesPerOp: timing?.timedWasmDispatchesPerOp ?? null,
+		bindingImports: timing?.bindingImports ?? null,
+		translationImports: timing?.translationImports ?? null,
+		phases: timing?.phases ?? null,
+	}));
+	const result = (timingComparable, reason) => ({
+		timingComparable,
+		reason,
+		speedupAllowed: timingComparable && functionalParity,
+		speedupBlockedReason: !timingComparable ? reason : functionalParity ? null : "functional_output_parity_failed",
+		arms: evidence,
+	});
+	if (evidence.length < 2 || evidence.some((row) => !row.available)) return result(false, "missing_wasm_dispatch_evidence");
+	const baseline = arms[0].timing;
+	const baselinePhases = JSON.stringify(baseline.phases.map(({ op, wasmDispatches }) => [op, wasmDispatches]));
+	const dispatchMismatch = arms.slice(1).some(({ timing }) =>
+		timing.dispatchAttempts !== baseline.dispatchAttempts ||
+		timing.dispatchCompleted !== baseline.dispatchCompleted ||
+		timing.timedWasmDispatchesPerOp !== baseline.timedWasmDispatchesPerOp ||
+		JSON.stringify(timing.phases.map(({ op, wasmDispatches }) => [op, wasmDispatches])) !== baselinePhases);
+	return dispatchMismatch ? result(false, "incomparable_wasm_dispatch_count") : result(true, null);
+}
+
+function traceInteger(value, label) {
+	if (!nonNegativeInteger(value)) throw new Error(`C2 trace ${label} must be a non-negative safe integer`);
+	return value;
+}
+
+function traceDecimal(value, label) {
+	if (typeof value === "number" && nonNegativeInteger(value)) return String(value);
+	if (typeof value === "string" && /^\d+$/.test(value)) return value;
+	throw new Error(`C2 trace ${label} must be a non-negative decimal counter`);
+}
+
+function importC2Trace(trace) {
+	if (trace?.schema !== "kwfex-c-vs-d-live-trace/v1" || trace?.pins?.unkernel !== "242405bba3ba617b63044c03e6d7d8ce53bf82f1") {
+		throw new Error("C2 trace schema or ABI 10 unkernel pin mismatch");
+	}
+	if (!Array.isArray(trace.profiles) || trace.profiles.length !== 2 ||
+		new Set(trace.profiles.map((profile) => profile.profile)).size !== 2 ||
+		!(["up32", "up64"].every((profile) => trace.profiles.some((row) => row.profile === profile)))) {
+		throw new Error("C2 trace must contain exactly one UP32 and one UP64 profile");
+	}
+	const profiles = trace.profiles.map((profile) => {
+		if (!isCleanHalt(profile.halt)) throw new Error(`C2 ${profile.profile} trace lacks clean halt 0`);
+		if (!shaPattern.test(profile.moduleSha256?.c ?? "") || !shaPattern.test(profile.moduleSha256?.d ?? "") ||
+			!profile.smcCodeFlagWrite?.checked?.witness || !profile.smcCodeFlagWrite?.inline?.witness) {
+			throw new Error(`C2 ${profile.profile} trace is missing module or SMC witness data`);
+		}
+		if (!profile.counters?.c || !profile.counters?.d || !profile.timings?.checked || !profile.timings?.inline ||
+			!profile.cases || typeof profile.cases !== "object" || Array.isArray(profile.cases) ||
+			!profile.layout || !profile.noncontiguousPages || !profile.restartProof || !profile.exactFaultCases ||
+			!profile.warmNoncontiguousHits || !profile.guestSummary ||
+			!Array.isArray(profile.events?.checked) || !Array.isArray(profile.events?.inline)) {
+			throw new Error(`C2 ${profile.profile} trace is missing C/D counters, timings, or case evidence`);
+		}
+		const caseNames = Object.keys(profile.cases);
+		if (caseNames.length === 0 || caseNames.some((name) => {
+			const row = profile.cases[name];
+			return !row || !nonNegativeInteger(row.status) || !nonNegativeInteger(row.bytes) ||
+				!(row.sha256 === null || (typeof row.sha256 === "string" && shaPattern.test(row.sha256))) || !nonNegativeInteger(row.fallback);
+		})) throw new Error(`C2 ${profile.profile} trace has malformed case evidence`);
+		const arms = ["c", "d"];
+		const counters = Object.fromEntries(arms.map((arm) => {
+			const raw = profile.counters[arm];
+			const row = {
+				dispatchAttempts: traceInteger(raw.dispatchAttempts, `${profile.profile}/${arm}.dispatchAttempts`),
+				dispatchCompleted: traceInteger(raw.dispatchCompleted, `${profile.profile}/${arm}.dispatchCompleted`),
+				translationImports: traceInteger(raw.guestAccessImports, `${profile.profile}/${arm}.guestAccessImports`),
+				bindingImports: traceInteger(raw.tlbBindingImports, `${profile.profile}/${arm}.tlbBindingImports`),
+				readHits: traceDecimal(raw.readHits, `${profile.profile}/${arm}.readHits`),
+				writeHits: traceDecimal(raw.writeHits, `${profile.profile}/${arm}.writeHits`),
+				codeFlagDirectWriteViolations: traceInteger(raw.codeFlagDirectWriteViolations, `${profile.profile}/${arm}.codeFlagDirectWriteViolations`),
+			};
+			return [arm === "c" ? "checked" : "inline", row];
+		}));
+		if (counters.checked.codeFlagDirectWriteViolations !== 0 || counters.inline.codeFlagDirectWriteViolations !== 0) {
+			throw new Error(`C2 ${profile.profile} trace reports a code-flag direct-write violation`);
+		}
+		const checkedTiming = profile.timings.checked.map((row) => ({
+			op: row.op,
+			iterations: traceInteger(row.iterations, `${profile.profile}/checked.iterations`),
+			elapsedNs: traceInteger(row.elapsedNs, `${profile.profile}/checked.elapsedNs`),
+			bytes: traceInteger(row.bytes, `${profile.profile}/checked.bytes`),
+			readBytes: traceInteger(row.readBytes, `${profile.profile}/checked.readBytes`),
+			writeBytes: traceInteger(row.writeBytes, `${profile.profile}/checked.writeBytes`),
+		}));
+		const inlineTiming = profile.timings.inline.map((row) => ({
+			op: row.op,
+			iterations: traceInteger(row.iterations, `${profile.profile}/inline.iterations`),
+			elapsedNs: traceInteger(row.elapsedNs, `${profile.profile}/inline.elapsedNs`),
+			bytes: traceInteger(row.bytes, `${profile.profile}/inline.bytes`),
+			readBytes: traceInteger(row.readBytes, `${profile.profile}/inline.readBytes`),
+			writeBytes: traceInteger(row.writeBytes, `${profile.profile}/inline.writeBytes`),
+		}));
+		const timingShapeValid = checkedTiming.length === 2 && inlineTiming.length === 2 &&
+			[...checkedTiming, ...inlineTiming].every((row) => row.iterations === 64) &&
+			JSON.stringify(checkedTiming.map(({ op, iterations, bytes, readBytes, writeBytes }) => [op, iterations, bytes, readBytes, writeBytes])) ===
+			JSON.stringify(inlineTiming.map(({ op, iterations, bytes, readBytes, writeBytes }) => [op, iterations, bytes, readBytes, writeBytes]));
+		const dispatchMismatch = counters.checked.dispatchAttempts !== counters.inline.dispatchAttempts ||
+			counters.checked.dispatchCompleted !== counters.inline.dispatchCompleted ||
+			counters.checked.dispatchCompleted > counters.checked.dispatchAttempts ||
+			counters.inline.dispatchCompleted > counters.inline.dispatchAttempts;
+		const dispatchEvidencePresent = counters.checked.dispatchAttempts > 0 && counters.inline.dispatchAttempts > 0 &&
+			counters.checked.dispatchCompleted > 0 && counters.inline.dispatchCompleted > 0;
+		const timingComparable = timingShapeValid && !dispatchMismatch && dispatchEvidencePresent;
+		const timingReason = timingComparable ? null : dispatchMismatch ? "incomparable_wasm_dispatch_count" :
+			!dispatchEvidencePresent ? "missing_wasm_dispatch_evidence" : "incomparable_timed_phase_shape";
+		const timingComparison = {
+			timingComparable,
+			reason: timingReason,
+			speedupAllowed: timingComparable,
+			timedIterationsPerOp: timingShapeValid ? 64 : null,
+			actualTimedWasmDispatchesPerOp: null,
+			dispatchDelta: {
+				attempts: counters.inline.dispatchAttempts - counters.checked.dispatchAttempts,
+				completed: counters.inline.dispatchCompleted - counters.checked.dispatchCompleted,
+			},
+			imports: { checked: { bindingImports: counters.checked.bindingImports, translationImports: counters.checked.translationImports }, inline: { bindingImports: counters.inline.bindingImports, translationImports: counters.inline.translationImports } },
+		};
+		return {
+			profile: profile.profile === "up64" ? "UP64" : "UP32",
+			halt: profile.halt,
+			moduleSha256: profile.moduleSha256,
+			counters,
+			modes: { c: profile.counters.c, d: profile.counters.d },
+			smcCodeFlagWrite: profile.smcCodeFlagWrite,
+			timings: { checked: checkedTiming, inline: inlineTiming },
+			sourceTimingModes: { c: checkedTiming, d: inlineTiming },
+			timingComparison,
+			caseEvidence: {
+				count: caseNames.length,
+				cases: profile.cases,
+				independentOfTimingGate: true,
+				parityValidatedBy: "C2 trace producer checks C/D case outputs before writing this trace",
+			},
+			layout: profile.layout,
+			noncontiguousPages: profile.noncontiguousPages,
+			restartProof: profile.restartProof,
+			exactFaultCases: profile.exactFaultCases,
+			warmNoncontiguousHits: profile.warmNoncontiguousHits,
+			guestSummary: profile.guestSummary,
+			events: profile.events,
+		};
+	});
+	return {
+		schema: "c3-c2-trace-import/v1",
+		sourceSchema: trace.schema,
+		pins: trace.pins,
+		liveWineEvidence: false,
+		greenC2AcceptanceClaimed: false,
+		profiles,
+	};
+}
+
 function classifyCandidate(validated) {
 	if (!validated.valid) return { status: "rejected", reasons: validated.errors };
 	const memory = validated.record.memory ?? {};
@@ -351,6 +528,7 @@ function classifyCandidate(validated) {
 		record: validated.record, canonicalArm: validated.canonicalArm,
 		profile: validated.record.profile,
 		arm: validated.canonicalArm,
+		timing: validated.record.timing ?? null,
 		reportedArm: validated.record.arm,
 		armDetails: validated.record.armDetails ?? null,
 		comparisonId: validated.record.comparisonId,
@@ -381,7 +559,7 @@ function compareCandidateGroups(rows) {
 		const key = [record.comparisonId, record.profile, record.source.commit, record.source.workloadId,
 			record.source.binarySha256, record.source.accessMixSha256].join("|");
 		const group = groups.get(key) ?? { key, comparisonId: record.comparisonId, profile: record.profile, source: record.source, arms: [] };
-		group.arms.push({ arm: item.canonicalArm, reportedArm: record.arm, armDetails: record.armDetails ?? null, bytes: record.output.bytes, sha256: record.output.sha256, categories: item.categories });
+		group.arms.push({ arm: item.canonicalArm, reportedArm: record.arm, armDetails: record.armDetails ?? null, bytes: record.output.bytes, sha256: record.output.sha256, categories: item.categories, timing: item.timing });
 		groups.set(key, group);
 	}
 	return [...groups.values()].map((group) => {
@@ -393,6 +571,8 @@ function compareCandidateGroups(rows) {
 			exactOutputParityWithA: Boolean(baseline && baseline.bytes === byArm[arm].bytes && baseline.sha256 === byArm[arm].sha256),
 			categories: byArm[arm].categories,
 		}));
+		const functionalParity = Boolean(baseline) && compared.length > 0 && compared.every((row) => row.exactOutputParityWithA);
+		const timingComparison = compareTimingArms(group.arms, functionalParity);
 		const missingMatrixArms = NINE_ARM_MATRIX.filter((arm) => !byArm[arm]);
 		return {
 			comparisonId: group.comparisonId,
@@ -400,7 +580,13 @@ function compareCandidateGroups(rows) {
 			source: group.source,
 			arms: group.arms,
 			comparisons: compared,
-			comparable: Boolean(baseline) && compared.every((row) => row.exactOutputParityWithA),
+			comparable: functionalParity,
+			functionalParity,
+			timingComparable: timingComparison.timingComparable,
+			timingReason: timingComparison.reason,
+			speedupAllowed: timingComparison.speedupAllowed,
+			speedupBlockedReason: timingComparison.speedupBlockedReason,
+			timingArms: timingComparison.arms,
 			baselineReferenceArm: baseline ? "A" : null,
 			missingBaselineReference: !baseline,
 			missingMatrixArms,
@@ -446,6 +632,24 @@ if (candidateContractSelfTest) {
 	if (groups.length !== 1 || !groups[0].completeNineArmMatrix || !groups[0].comparable || groups[0].comparisons.length !== 8) {
 		throw new Error(`nine-arm fixture did not produce one complete parity group: ${JSON.stringify(groups)}`);
 	}
+	if (groups[0].timingComparable || groups[0].speedupAllowed || groups[0].timingReason !== "missing_wasm_dispatch_evidence") {
+		throw new Error("candidate group without actual timing dispatch evidence was not quarantined");
+	}
+	const timedCandidate = (arm, dispatchAttempts, dispatchCompleted) => {
+		const record = fixtureFor(arm);
+		record.timing = {
+			dispatchAttempts, dispatchCompleted, timedWasmDispatchesPerOp: 64, bindingImports: 4, translationImports: 12,
+			phases: [{ op: "copy", wasmDispatches: 64 }, { op: "descriptor", wasmDispatches: 64 }],
+		};
+		return classifyCandidate(validateCandidate(record, `timed-${arm}`));
+	};
+	const timedGroup = compareCandidateGroups([
+		timedCandidate("A", 23, 11), timedCandidate("C", 23, 11), timedCandidate("D0", 151, 139),
+	])[0];
+	if (timedGroup.timingComparable || timedGroup.timingReason !== "incomparable_wasm_dispatch_count" || timedGroup.speedupAllowed ||
+		!timedGroup.functionalParity || !timedGroup.comparable) {
+		throw new Error(`generic candidate group failed to quarantine mismatched dispatch counts: ${JSON.stringify(timedGroup)}`);
+	}
 	const rejected = (record) => !validateCandidate(record, "negative-fixture").valid;
 	const mockRecord = fixtureFor("D0");
 	mockRecord.liveLinuxIntegration = false;
@@ -460,7 +664,49 @@ if (candidateContractSelfTest) {
 	if (![mockRecord, wrongMru, missingPageChunks, impureCeiling, probeImposter].every(rejected)) {
 		throw new Error("candidate contract accepted a mock-TLB, wrong-MRU, incomplete-E, non-private-F, or probe-only D fixture");
 	}
+	const c2TraceFixture = (cAttempts, cCompleted, dAttempts, dCompleted) => ({
+		schema: "kwfex-c-vs-d-live-trace/v1",
+		pins: { unkernel: "242405bba3ba617b63044c03e6d7d8ce53bf82f1" },
+		profiles: ["up64", "up32"].map((profile) => ({
+			profile,
+			halt: { code: 0, kind: "halt", reason: "halt" },
+			layout: {},
+			noncontiguousPages: {},
+			moduleSha256: { c: digest, d: digest },
+			counters: {
+				c: { dispatchAttempts: cAttempts, dispatchCompleted: cCompleted, guestAccessImports: 20, tlbBindingImports: 3, readHits: "0", writeHits: "0", codeFlagDirectWriteViolations: 0 },
+				d: { dispatchAttempts: dAttempts, dispatchCompleted: dCompleted, guestAccessImports: 10, tlbBindingImports: 5, readHits: "24", writeHits: "12", codeFlagDirectWriteViolations: 0 },
+			},
+			restartProof: {},
+			exactFaultCases: {},
+			smcCodeFlagWrite: { checked: { codeVa: "4096", pageVa: "4096", witness: { code_marked: true } }, inline: { codeVa: "8192", pageVa: "8192", witness: { code_marked: true } } },
+			warmNoncontiguousHits: {},
+			guestSummary: {},
+			timings: {
+				checked: ["copy", "descriptor"].map((op) => ({ op, iterations: 64, elapsedNs: 1000, bytes: 64, readBytes: 32, writeBytes: 32 })),
+				inline: ["copy", "descriptor"].map((op) => ({ op, iterations: 64, elapsedNs: 800, bytes: 64, readBytes: 32, writeBytes: 32 })),
+			},
+			cases: { "copy-normal": { status: 0, bytes: 16, sha256: digest, fallback: 0 } },
+			events: { checked: [], inline: [] },
+		})),
+	});
+	const quarantinedC2 = importC2Trace(c2TraceFixture(23, 11, 151, 139));
+	const badTiming = quarantinedC2.profiles[0].timingComparison;
+	if (badTiming.timingComparable || badTiming.reason !== "incomparable_wasm_dispatch_count" || badTiming.speedupAllowed ||
+		badTiming.dispatchDelta.attempts !== 128 || badTiming.dispatchDelta.completed !== 128 ||
+		!quarantinedC2.profiles[0].caseEvidence.independentOfTimingGate || quarantinedC2.profiles[0].caseEvidence.count !== 1) {
+		throw new Error(`C2 23-vs-151 timing mismatch was not quarantined: ${JSON.stringify(badTiming)}`);
+	}
+	const balancedC2 = importC2Trace(c2TraceFixture(64, 64, 64, 64));
+	const goodTiming = balancedC2.profiles[0].timingComparison;
+	if (!goodTiming.timingComparable || !goodTiming.speedupAllowed || goodTiming.timedIterationsPerOp !== 64 ||
+		goodTiming.actualTimedWasmDispatchesPerOp !== null ||
+		goodTiming.imports.checked.bindingImports !== 3 || goodTiming.imports.checked.translationImports !== 20 ||
+		balancedC2.liveWineEvidence || balancedC2.greenC2AcceptanceClaimed) {
+		throw new Error(`balanced C2 timing trace was not accepted truthfully: ${JSON.stringify(goodTiming)}`);
+	}
 	console.log("GUESTVA_CANDIDATE_CONTRACT_PASS arms=9 parity=8 mockTlbRejected=1 variantChecks=4");
+	console.log("GUESTVA_C2_TIMING_GATE_PASS mismatch=23-vs-151 delta=128 quarantined=1 balanced=64-vs-64 accepted=1");
 	process.exit(0);
 }
 
@@ -469,6 +715,7 @@ const wine11 = parseWine11(up64Dir);
 const z2CurrentDir = args.get("--z2-current-dir") ? resolve(args.get("--z2-current-dir")) : null;
 const z2Current = z2CurrentDir ? parseWine11(z2CurrentDir, { latestZ2: true }) : null;
 const candidates = loadCandidateRecords(candidateDir);
+const c2TraceImport = c2TracePath ? importC2Trace(parseJson(c2TracePath)) : null;
 
 const candidateArtifactManifest = candidateManifestPath && existsSync(candidateManifestPath)
 	? parseJson(candidateManifestPath) : [];
@@ -487,6 +734,7 @@ const report = {
 	frozenFexMm: { liveLinuxIntegration: true, ...fex },
 	frozenWine11Diagnostic: { liveLinuxIntegration: true, ...wine11 },
 	latestZ2Post155Live: z2Current ? { liveLinuxIntegration: true, artifact: LATEST_Z2_LIVE, ...z2Current } : null,
+	c2TraceImport,
 	structuralOnly: STRUCTURAL_ONLY,
 	candidateArtifactManifest,
 	additionalCandidateArtifacts: acceptedCandidates,
@@ -500,4 +748,4 @@ const report = {
 };
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`GUESTVA_COMPARE_REPORT_WRITTEN candidates=${candidates.length} accepted=${acceptedCandidates.filter((row) => row.status === "accepted-live-trace").length} liveD=${liveDRecords.length} missingLiveD=${liveDRecords.length === 0}`);
+console.log(`GUESTVA_COMPARE_REPORT_WRITTEN candidates=${candidates.length} accepted=${acceptedCandidates.filter((row) => row.status === "accepted-live-trace").length} liveD=${liveDRecords.length} missingLiveD=${liveDRecords.length === 0} c2Profiles=${c2TraceImport?.profiles.length ?? 0}`);
