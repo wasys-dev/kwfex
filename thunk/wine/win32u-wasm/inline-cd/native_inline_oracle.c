@@ -134,6 +134,7 @@ int main(void) {
           else if (rop3 == 0x66u) d32[x] = d ^ s;
           else if (rop3 == 0x33u) d32[x] = ~s;
           else if (rop3 == 0x55u) d32[x] = ~d;
+          else if (rop3 == 0xC0u) d32[x] = s & pat;
           else if (rop3 == 0xF0u) d32[x] = pat;
           else { rc = 1u; break; }
         }
@@ -336,6 +337,53 @@ int main(void) {
       }
     }
     free(row_tmp);
+  }
+  else if (req.variant == 19u && req.num_rects == 1u) {
+    /* Exact GRADIENT_FILL_TRIANGLE integer barycentric oracle matching gradient_fill_triangle_32_bsc:
+     *   dst.width=bounds_w, dst.height=bounds_h, dst.stride=d_stride,
+     *   dst.red_mask=c0, dst.green_mask=c1, dst.blue_mask=c2,
+     *   rects[0]={x0,y0,x1,y1}, offset_x=x2, offset_y=y2. */
+    const int bw = req.dst.width, bh = req.dst.height;
+    int32_t x0 = rects[0].left, y0 = rects[0].top;
+    int32_t x1 = rects[0].right, y1 = rects[0].bottom;
+    int32_t x2 = req.offset_x, y2 = req.offset_y;
+    uint32_t c0 = req.dst.red_mask, c1 = req.dst.green_mask, c2 = req.dst.blue_mask;
+    if (bw > 0 && bh > 0) {
+      int64_t area = (int64_t)(x1 - x0) * (int64_t)(y2 - y0) - (int64_t)(y1 - y0) * (int64_t)(x2 - x0);
+      if (area != 0) {
+        if (area < 0) {
+          int32_t tx = x1, ty = y1; uint32_t tc = c1;
+          x1 = x2; y1 = y2; c1 = c2;
+          x2 = tx; y2 = ty; c2 = tc;
+          area = -area;
+        }
+        int32_t min_x = x0, max_x = x0, min_y = y0, max_y = y0;
+        if (x1 < min_x) min_x = x1; if (x1 > max_x) max_x = x1;
+        if (x2 < min_x) min_x = x2; if (x2 > max_x) max_x = x2;
+        if (y1 < min_y) min_y = y1; if (y1 > max_y) max_y = y1;
+        if (y2 < min_y) min_y = y2; if (y2 > max_y) max_y = y2;
+        if (min_x < 0) min_x = 0; if (max_x >= bw) max_x = bw - 1;
+        if (min_y < 0) min_y = 0; if (max_y >= bh) max_y = bh - 1;
+        int64_t b01 = ((y1 - y0) < 0 || ((y1 - y0) == 0 && (x1 - x0) > 0)) ? 0 : -1;
+        int64_t b12 = ((y2 - y1) < 0 || ((y2 - y1) == 0 && (x2 - x1) > 0)) ? 0 : -1;
+        int64_t b20 = ((y0 - y2) < 0 || ((y0 - y2) == 0 && (x0 - x2) > 0)) ? 0 : -1;
+        for (int32_t y = min_y; y <= max_y; ++y) {
+          uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+          for (int32_t x = min_x; x <= max_x; ++x) {
+            int64_t w0 = (int64_t)(x2 - x1) * (int64_t)(y - y1) - (int64_t)(y2 - y1) * (int64_t)(x - x1);
+            int64_t w1 = (int64_t)(x0 - x2) * (int64_t)(y - y2) - (int64_t)(y0 - y2) * (int64_t)(x - x2);
+            int64_t w2 = (int64_t)(x1 - x0) * (int64_t)(y - y0) - (int64_t)(y1 - y0) * (int64_t)(x - x0);
+            if (w2 + b01 >= 0 && w0 + b12 >= 0 && w1 + b20 >= 0) {
+              uint32_t pb = (uint32_t)((w0 * (int64_t)(c0 & 0xffu) + w1 * (int64_t)(c1 & 0xffu) + w2 * (int64_t)(c2 & 0xffu)) / area);
+              uint32_t pg = (uint32_t)((w0 * (int64_t)((c0 >> 8) & 0xffu) + w1 * (int64_t)((c1 >> 8) & 0xffu) + w2 * (int64_t)((c2 >> 8) & 0xffu)) / area);
+              uint32_t pr = (uint32_t)((w0 * (int64_t)((c0 >> 16) & 0xffu) + w1 * (int64_t)((c1 >> 16) & 0xffu) + w2 * (int64_t)((c2 >> 16) & 0xffu)) / area);
+              uint32_t pa = (uint32_t)((w0 * (int64_t)((c0 >> 24) & 0xffu) + w1 * (int64_t)((c1 >> 24) & 0xffu) + w2 * (int64_t)((c2 >> 24) & 0xffu)) / area);
+              d32[x] = pb | (pg << 8) | (pr << 16) | (pa << 24);
+            }
+          }
+        }
+      }
+    }
   }
   else rc = 1u;
 
