@@ -35,6 +35,23 @@ static v128_t s_rgba8_to_y16(v128_t p0, v128_t p1,
     wasm_i16x8_add(wasm_i16x8_mul(b16, wB), c128));
   return wasm_u16x8_shr(sum, 8);
 }
+
+/* Pure register-level LTO-inlinable stage kernels (zero memory copies!). */
+v128_t stage1_rgba16_to_gray_v128(v128_t p0, v128_t p1, v128_t p2, v128_t p3) {
+  v128_t wR = wasm_i16x8_splat(77);
+  v128_t wG = wasm_i16x8_splat(150);
+  v128_t wB = wasm_i16x8_splat(29);
+  v128_t c128 = wasm_i16x8_splat(128);
+  return wasm_u8x16_narrow_i16x8(
+    s_rgba8_to_y16(p0, p1, wR, wG, wB, c128),
+    s_rgba8_to_y16(p2, p3, wR, wG, wB, c128));
+}
+
+v128_t stage2_blur1d_16_v128(v128_t v_prev, v128_t v_cur, v128_t v_next) {
+  v128_t left  = wasm_i8x16_shuffle(v_prev, v_cur, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+  v128_t right = wasm_i8x16_shuffle(v_cur, v_next,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15, 16);
+  return wasm_u8x16_avgr(wasm_u8x16_avgr(left, right), v_cur);
+}
 #endif
 
 void stage1_rgba_to_gray_priv(uint8_t *dst, const uint8_t *src, int32_t px) {
