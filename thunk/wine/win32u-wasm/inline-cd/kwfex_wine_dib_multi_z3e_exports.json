@@ -337,6 +337,22 @@
       "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32, amount:i32, tint_xrgb:i32) -> i32",
       "impl": "disabled-UI desaturation + optional tint (byte 3 alpha preserved, in-place & out-of-place via hoisted 16-page spans, 4 px/iter pure i16x8/i32x4 SIMD)"
     },
+    "kwfex_z3e_yuy2_to_xrgb8888_bt709": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "packed 4:2:2 YUY2 (Y0 U Y1 V) -> 32-bit XRGB8888 BT.709 limited-range via gva_dual_cursor_t (2:1) + 4 px/iter pure i32x4 SIMD (zero extract/replace_lane)"
+    },
+    "kwfex_z3e_hatch_brush_tile_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, pattern_8x8:i64, fg_color:i32, bg_color:i32, opaque:i32, brush_org_x:i32, brush_org_y:i32) -> i32",
+      "impl": "arbitrary 8x8 monochrome bitmask hatch brush tile fill (opaque & transparent, signed brush_org_x/y, 8 px/iter pure v128.bitselect, atomic upfront 2D preflight)"
+    },
+    "kwfex_z3e_draw_bevel_frame_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, border_w:i32, tl_color:i32, br_color:i32) -> i32",
+      "impl": "1-call 4-edge UI border/bevel (zero interior overwrite, reuses solid_32_v128_nopf top/bottom spans + left/right strips, atomic upfront 2D preflight)"
+    },
+    "kwfex_z3e_blit_affine_nn_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, u0_q16:i32, v0_q16:i32, dudx_q16:i32, dvdx_q16:i32, dudy_q16:i32, dvdy_q16:i32, oob_mode:i32) -> i32",
+      "impl": "2D affine Q16 fixed-point nearest-neighbor sprite warp (PlgBlt/SetWorldTransform rotation/scale/shear, oob skip/clamp, noinline SLP-guarded steppers, atomic upfront 2D preflight)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"
