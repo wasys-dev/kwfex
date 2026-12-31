@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   frozen-bundle-audit:
-    name: Verify #91 artifact, inventory, and packaged win32u ABI
+    name: 'Verify #91 artifact, inventory, and packaged win32u ABI'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

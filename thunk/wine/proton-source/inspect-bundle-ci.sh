@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs in GitHub Actions only. Downloads/verifies #91 and inspects its ext4 disk.
 set -euo pipefail
+trap 'status=$?; printf "CI_AUDIT_FAILURE line=%s status=%s command=%s\\n" "$LINENO" "$status" "$BASH_COMMAND" >&2; exit "$status"' ERR
 
 repo_root="${GITHUB_WORKSPACE:?}"
 work="${RUNNER_TEMP:?}/c1-proton-bundle-audit"
