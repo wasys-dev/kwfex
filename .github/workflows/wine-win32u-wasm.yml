@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18316608008, 436fe21a: kwfex_inline_bind_tlb/unbind_tlb + --emit-write-probe-import + preflight_{read,write}_span exact <0 codes)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18316608008/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "09c1892b236cf14cdca0172398106bffded5159334998d813f107503678f8e5c  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18321714090, e0aedf34: --mru-slots <0|1|2|4> + 5/5 cross-page v128.store straddle + bind_tlb/unbind_tlb + write-probe)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18321714090/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "e8cb8852547499097bd1cf2b8c0c02faf350d814438f9ad61928ddb5fad7aba6  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -931,6 +931,22 @@ jobs:
             "$RUNNER_TEMP/inline_oracle_clang" \
             "$OUT/inline-cd-parity-simd-clang.json"
 
+          # Extract verbatim LGPL-2.1-or-later ROPS_WITHOUT_COPY macro from pinned Wine 11.0 primitives.c!
+          python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_rop_subset.inc" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text()
+          hdr = src[:src.index("*/") + 2]
+          assert "GNU Lesser General Public" in hdr
+          m = re.search(r"#define ROPS_WITHOUT_COPY\(.*?case R2_WHITE:[^\n]*", src, re.S)
+          assert m, "ROPS_WITHOUT_COPY macro not found in upstream primitives.c"
+          out = (
+              hdr + "\n\n/* Verbatim extract from wine-mirror/wine@db11d0fe dlls/win32u/dibdrv/primitives.c\n"
+              " * SPDX-License-Identifier: LGPL-2.1-or-later */\n" + m.group(0) + "\n"
+          )
+          pathlib.Path(sys.argv[2]).write_text(out)
+          print(f"EXTRACTED_WINE_ROP_SUBSET=1 bytes={len(out)}")
+          PY
+
           # 6. Group F (Pure Private-Memory Wasm Ceiling, scalar -O2 & -O2 -msimd128, zero GuestVA wrappers!) + V8 Matrix Benchmark (C/D0/D2/D4/F)
           node --check "$ICD/bench_matrix_v8.mjs"
           for mode in scalar simd; do
@@ -949,6 +965,7 @@ jobs:
               --export=kwfex_f_solid_32 \
               --export=kwfex_f_copy_rect_32 \
               --export=kwfex_f_blend_32 \
+              --export=kwfex_f_rop_copy_32 \
               "$RUNNER_TEMP/group_f_${mode}.o" \
               -o "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
             wasm-validate "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
@@ -967,6 +984,7 @@ jobs:
             --export=kwfex_f_solid_32 \
             --export=kwfex_f_copy_rect_32 \
             --export=kwfex_f_blend_32 \
+            --export=kwfex_f_rop_copy_32 \
             "$RUNNER_TEMP/group_f_bulk.o" \
             -o "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
           wasm-validate "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
@@ -1095,12 +1113,19 @@ jobs:
             -mno-simd128 -mno-atomics -Wall -Wextra -Werror \
             -I"$SRC" -I"$OUT/generated" \
             -c "$ICD/group_e_z3_wine_unit.c" -o "$RUNNER_TEMP/group_e_z3_wine.o"
+          # Per-kernel SIMD aux: keeps blend_8888/blend_32 scalar-optimal while giving solid_32_v128 16 B/iter v128.store!
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror \
+            -c "$ICD/group_e_z3_wine_simd_aux.c" -o "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o"
           wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_z3e_blend_8888 \
             --export=kwfex_z3e_blend_32 \
             --export=kwfex_z3e_solid_32 \
+            --export=kwfex_z3e_solid_32_v128 \
             --export=kwfex_z3e_copy_rect_32 \
+            --export=kwfex_z3e_rop_copy_32 \
             "$RUNNER_TEMP/group_e_z3_wine.o" \
+            "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o" \
             -o "$RUNNER_TEMP/group_e_z3_wine_raw.wasm"
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
@@ -1135,12 +1160,22 @@ jobs:
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
-            --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --counters --mru-slots 0 --backing-min-pages 46 --backing-max-pages 262144 \
             --out-d "$OUT/kwfex_wine_dib_d0_up64_c2.wasm" \
             --report "$OUT/emit-report-d0-up64-c2.json"
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
-            --counters --hoist-mru --mru-read-slots 4 --backing-min-pages 46 --backing-max-pages 262144 \
+            --counters --mru-slots 1 --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_d1_up64_c2.wasm" \
+            --report "$OUT/emit-report-d1-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --counters --mru-slots 2 --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_d2_up64_c2.wasm" \
+            --report "$OUT/emit-report-d2-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --counters --mru-slots 4 --backing-min-pages 46 --backing-max-pages 262144 \
             --out-d "$OUT/kwfex_wine_dib_d4_up64_c2.wasm" \
             --report "$OUT/emit-report-d4-up64-c2.json"
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
@@ -1171,6 +1206,8 @@ jobs:
             --report "$OUT/emit-report-z3e-wp-up32-c2.json"
 
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d0_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d1_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d2_up64_c2.wasm"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d4_up64_c2.wasm"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_c2.wasm"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up64_c2.wasm"
@@ -1208,11 +1245,13 @@ jobs:
           console.log("C2_NON_SHARED_LIVE_SET_LINK_OK=1 count=6 mem64_max=32768 mem32_max=32768");
           JS
 
-          # 6e. Multi-size controlled Wine 11.0 ablation (4x2, 64x64, 256x256): C vs D0 vs D4 vs Z3E vs E vs F ceiling!
+          # 6e. Multi-size controlled Wine 11.0 ablation (4x2, 64x64, 256x256): C vs D0/D1/D2/D4 vs Z3E (incl. solid_32_v128 + rop_copy_32) vs E vs F ceiling!
           node --check "$ICD/bench_multisize_wine.mjs"
           node "$ICD/bench_multisize_wine.mjs" \
             "$OUT/kwfex_wine_dib_mode_c.wasm" \
             "$OUT/kwfex_wine_dib_d0_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_d1_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_d2_up64_c2.wasm" \
             "$OUT/kwfex_wine_dib_d4_up64_c2.wasm" \
             "$OUT/kwfex_wine_dib_z3e_up64_c2.wasm" \
             "$OUT/kwfex_wine_dib_z3e_up32_c2.wasm" \
@@ -1238,7 +1277,7 @@ jobs:
           cp "$RUNNER_TEMP/wine_src/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$ICD/extract_wine_blend_guestva.py" "$ICD/wine_dib_inline_unit.c" \
              "$ICD/native_inline_oracle.c" "$ICD/group_f_private_unit.c" \
-             "$ICD/group_e_hoisted_unit.c" "$ICD/group_e_z3_wine_unit.c" \
+             "$ICD/group_e_hoisted_unit.c" "$ICD/group_e_z3_wine_unit.c" "$ICD/group_e_z3_wine_simd_aux.c" \
              "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
              "$ICD/bench_matrix_v8.mjs" "$ICD/test_group_e_z3_wine.mjs" "$ICD/bench_multisize_wine.mjs" \
              "$SRC/wine_dib_guestva_boundary.h" "$SRC/wine_dib_guestva_boundary.json" "$OUT/"

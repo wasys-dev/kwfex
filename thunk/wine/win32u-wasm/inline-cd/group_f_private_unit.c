@@ -49,6 +49,24 @@ extern void *memcpy(void *dst, const void *src, size_t n);
 extern void *memset(void *dst, int c, size_t n);
 
 #include "wine_dib_blend_native.inc"
+#include "wine_dib_rop_subset.inc"
+
+#define R2_BLACK       1
+#define R2_NOTMERGEPEN 2
+#define R2_MASKNOTPEN  3
+#define R2_NOTCOPYPEN  4
+#define R2_MASKPENNOT  5
+#define R2_NOT         6
+#define R2_XORPEN      7
+#define R2_NOTMASKPEN  8
+#define R2_MASKPEN     9
+#define R2_NOTXORPEN   10
+#define R2_NOP         11
+#define R2_MERGENOTPEN 12
+#define R2_COPYPEN     13
+#define R2_MERGEPENNOT 14
+#define R2_MERGEPEN    15
+#define R2_WHITE       16
 
 /* Bounded private memory 0 buffers (256x256x4 = 262,144 B per surface for multi-size ablation!). */
 #define F_BUF_CAP 262144u
@@ -101,6 +119,23 @@ uint32_t kwfex_f_blend_32(int32_t w, int32_t h, int32_t stride, uint8_t const_al
   POINT off = { 0, 0 };
   BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
   blend_rects_32(&dst, 1, &rc, &src, &off, bf);
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_rop_copy_32(int32_t w, int32_t h, int32_t stride, int32_t rop2) {
+  if (w <= 0 || h <= 0 || (uint64_t)stride * (uint64_t)h > F_BUF_CAP || rop2 < 1 || rop2 > 16) return 1u;
+  if (rop2 == R2_COPYPEN) return kwfex_f_copy_rect_32(w, h, stride);
+  if (rop2 == R2_NOP) return 0u;
+  DWORD *dp = (DWORD *)g_f_dst;
+  const DWORD *sp = (const DWORD *)g_f_src;
+  const int ds = stride / 4;
+  switch (rop2) {
+#define LOOP(op) for (int32_t y = 0; y < h; ++y) { for (int32_t x = 0; x < w; ++x) { DWORD *d = dp + y * ds + x; const DWORD *s = sp + y * ds + x; op; } }
+    ROPS_WITHOUT_COPY(d[0], s[0])
+#undef LOOP
+    default: return 1u;
+  }
   return 0u;
 }
 

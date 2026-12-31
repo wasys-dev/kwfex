@@ -17,14 +17,14 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
 const [
-  cPath, d0Up64C2Path, d4Up64C2Path,
+  cPath, d0Up64C2Path, d1Up64C2Path, d2Up64C2Path, d4Up64C2Path,
   z3eUp64C2Path, z3eUp32C2Path,
   eScalarPath,
   fScalarPath, fSimdPath, fBulkPath,
   outJson,
 ] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: bench_multisize_wine.mjs <c> <d0_64_c2> <d4_64_c2> <z3e_64_c2> <z3e_32_c2> <e_scalar> <f_scalar> <f_simd> <f_bulk> <out.json>");
+  throw new Error("usage: bench_multisize_wine.mjs <c> <d0> <d1> <d2> <d4> <z3e_64> <z3e_32> <e_scalar> <f_scalar> <f_simd> <f_bulk> <out.json>");
 }
 
 const MAGIC = 0x44424c4e;
@@ -192,6 +192,8 @@ function measure(fn, warmup, iters, pixels) {
 const ARMS = [
   { name: "C",           path: cPath,         kind: "c",    isMem64: true,  shared: false },
   { name: "D0_UP64_C2",  path: d0Up64C2Path,  kind: "d",    isMem64: true,  shared: false },
+  { name: "D1_UP64_C2",  path: d1Up64C2Path,  kind: "d",    isMem64: true,  shared: false },
+  { name: "D2_UP64_C2",  path: d2Up64C2Path,  kind: "d",    isMem64: true,  shared: false },
   { name: "D4_UP64_C2",  path: d4Up64C2Path,  kind: "d",    isMem64: true,  shared: false },
   { name: "Z3E_UP64_C2", path: z3eUp64C2Path, kind: "z3e",  isMem64: true,  shared: false },
   { name: "Z3E_UP32_C2", path: z3eUp32C2Path, kind: "z3e",  isMem64: false, shared: false },
@@ -210,7 +212,7 @@ for (const sz of SIZES) {
   const stride = w * 4, bytes = stride * h, pixels = w * h;
   const dstInit = new Uint8Array(bytes), srcInit = new Uint8Array(bytes);
   fillPattern(dstInit, 0x1010 ^ pixels); fillPattern(srcInit, 0x2020 ^ pixels);
-  const ops = { blend_8888: {}, blend_32: {}, solid_32: {}, copy_rect_32: {} };
+  const ops = { blend_8888: {}, blend_32: {}, solid_32: {}, solid_32_v128: {}, copy_rect_32: {}, rop_xor_32: {} };
   const ref = {};
   const check = (op, digest, armName) => {
     if (!ref[op]) ref[op] = digest;
@@ -238,10 +240,16 @@ for (const sz of SIZES) {
       inst.exports.kwfex_f_solid_32(w, h, stride, 0, 0x11223344);
       check("solid_32", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
       ops.solid_32[arm.name] = measure(() => inst.exports.kwfex_f_solid_32(w, h, stride, 0, 0x11223344), wu, it, pixels);
+      ops.solid_32_v128[arm.name] = ops.solid_32[arm.name];
 
       inst.exports.kwfex_f_copy_rect_32(w, h, stride);
       check("copy_rect_32", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
       ops.copy_rect_32[arm.name] = measure(() => inst.exports.kwfex_f_copy_rect_32(w, h, stride), wu, it, pixels);
+
+      u8.set(dstInit, dstOff);
+      assert.equal(inst.exports.kwfex_f_rop_copy_32(w, h, stride, 7 /* R2_XORPEN */), 0);
+      check("rop_xor_32", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
+      ops.rop_xor_32[arm.name] = measure(() => inst.exports.kwfex_f_rop_copy_32(w, h, stride, 7), wu, it, pixels);
     } else {
       const host = new BenchHost({ isMemory64: arm.isMem64, shared: arm.shared });
       host.mapScattered(DST_VA, bytes); host.mapScattered(SRC_VA, bytes);
@@ -271,11 +279,23 @@ for (const sz of SIZES) {
         assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
         ops.solid_32[arm.name] = measure(() => inst.exports.kwfex_z3e_solid_32(DST_VA, w, h, stride, 0, 0x11223344), wu, it, pixels);
 
+        host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_solid_32_v128(DST_VA, w, h, stride, 0x11223344), 0);
+        check("solid_32", sha256(host.readBytes(DST_VA, bytes)), `${arm.name}_v128`);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        ops.solid_32_v128[arm.name] = measure(() => inst.exports.kwfex_z3e_solid_32_v128(DST_VA, w, h, stride, 0x11223344), wu, it, pixels);
+
         host.cCalls = 0; host.bindCalls = 0;
         assert.equal(inst.exports.kwfex_z3e_copy_rect_32(DST_VA, SRC_VA, w, h, stride, stride), 0);
         check("copy_rect_32", sha256(host.readBytes(DST_VA, bytes)), arm.name);
         assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
         ops.copy_rect_32[arm.name] = measure(() => inst.exports.kwfex_z3e_copy_rect_32(DST_VA, SRC_VA, w, h, stride, stride), wu, it, pixels);
+
+        host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_rop_copy_32(DST_VA, SRC_VA, w, h, stride, stride, 7 /* R2_XORPEN */), 0);
+        check("rop_xor_32", sha256(host.readBytes(DST_VA, bytes)), arm.name);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        ops.rop_xor_32[arm.name] = measure(() => inst.exports.kwfex_z3e_rop_copy_32(DST_VA, SRC_VA, w, h, stride, stride, 7), wu, it, pixels);
       } else if (arm.kind === "e") {
         host.cCalls = 0;
         assert.equal(inst.exports.kwfex_e_blend_8888(DST_VA, SRC_VA, w, h, stride, 173, 1, 0), 0);
@@ -327,9 +347,9 @@ for (const sz of SIZES) {
     }
   }
 
-  /* Annotate each arm with % of pure private Wasm ceiling (F_BULK for copy_rect_32, F_SCALAR otherwise). */
+  /* Annotate each arm with % of pure private Wasm ceiling (F_BULK for copy_rect_32, F_SIMD for solid_32_v128, F_SCALAR otherwise). */
   for (const [op, row] of Object.entries(ops)) {
-    const refArm = op === "copy_rect_32" ? "F_BULK" : "F_SCALAR";
+    const refArm = op === "copy_rect_32" ? "F_BULK" : op === "solid_32_v128" ? "F_SIMD" : "F_SCALAR";
     const refMed = row[refArm].medianUs;
     for (const v of Object.values(row)) {
       v.pctOfF = v.medianUs > 0 ? Number(((refMed / v.medianUs) * 100).toFixed(1)) : 0;
@@ -342,7 +362,7 @@ for (const sz of SIZES) {
 }
 
 const rep = {
-  schema: "kwfex.wine-multisize-ablation.v1",
+  schema: "kwfex.wine-multisize-ablation.v2",
   evidenceLabel: "v8_mock_tlb_and_private_wasm_ceiling_only",
   liveLinuxIntegration: false,
   warm_0_c_calls: true,
@@ -350,4 +370,4 @@ const rep = {
   results,
 };
 writeFileSync(outJson, `${JSON.stringify(rep, null, 2)}\n`);
-console.log("MULTISIZE_WINE_ABLATION_OK=1 sizes=3 ops=4 arms=9");
+console.log("MULTISIZE_WINE_ABLATION_OK=1 sizes=3 ops=6 arms=11");

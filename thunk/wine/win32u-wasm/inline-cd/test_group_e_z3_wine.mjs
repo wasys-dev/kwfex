@@ -350,6 +350,33 @@ for (const cfg of [
   timings.copy_rect_32[cfg.name] = bench(() => fnCopy(DST_VA, SRC_VA, W, H, STRIDE, STRIDE));
 
   if (cfg.isZ3) {
+    /* Verify additive solid_32_v128 (16 B/iter v128.store) & rop_copy_32 (6 GDI ROP2 ops from verbatim Wine 11.0 ROPS_WITHOUT_COPY)! */
+    host.writeBytes(DST_VA, dstInit);
+    assert.equal(inst.exports.kwfex_z3e_solid_32_v128(DST_VA, W, H, STRIDE, 0x11223344), 0, `${cfg.name} solid_32_v128 ok`);
+    assert.equal(sha256(host.readBytes(DST_VA, BYTES)), expSolid, `${cfg.name} solid_32_v128 oracle parity`);
+    const ropRef = (rop2, dBuf, sBuf) => {
+      const out = new Uint8Array(dBuf.length);
+      const dvD = new DataView(dBuf.buffer, dBuf.byteOffset, dBuf.byteLength);
+      const dvS = new DataView(sBuf.buffer, sBuf.byteOffset, sBuf.byteLength);
+      const dvO = new DataView(out.buffer);
+      for (let i = 0; i < dBuf.length; i += 4) {
+        const d = dvD.getUint32(i, true), s = dvS.getUint32(i, true);
+        let r = d;
+        if (rop2 === 2) r = (~(d | s)) >>> 0;
+        else if (rop2 === 4) r = (~s) >>> 0;
+        else if (rop2 === 6) r = (~d) >>> 0;
+        else if (rop2 === 7) r = (d ^ s) >>> 0;
+        else if (rop2 === 9) r = (d & s) >>> 0;
+        else if (rop2 === 15) r = (d | s) >>> 0;
+        dvO.setUint32(i, r, true);
+      }
+      return sha256(out);
+    };
+    for (const rop2 of [2, 4, 6, 7, 9, 15]) {
+      host.writeBytes(DST_VA, dstInit);
+      assert.equal(inst.exports.kwfex_z3e_rop_copy_32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, rop2), 0, `${cfg.name} rop_copy_32 rop2=${rop2} ok`);
+      assert.equal(sha256(host.readBytes(DST_VA, BYTES)), ropRef(rop2, dstInit, srcInit), `${cfg.name} rop_copy_32 rop2=${rop2} parity`);
+    }
     const statsAfter = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => u64(inst.exports.kwfex_inline_stats(i)).toString());
     c2Compat[cfg.name].statsAfterRun0to7 = statsAfter;
     inst.exports.kwfex_inline_reset_stats();

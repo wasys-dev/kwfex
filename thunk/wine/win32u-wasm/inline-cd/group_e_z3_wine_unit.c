@@ -35,6 +35,9 @@ extern uint32_t back_load_u32(uint64_t off);
 __attribute__((import_module("kwfex_backing_raw"), import_name("store_u32")))
 extern void back_store_u32(uint64_t off, uint32_t val);
 
+__attribute__((import_module("kwfex_backing_raw"), import_name("store_u64")))
+extern void back_store_u64(uint64_t off, uint64_t val);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))
 extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
 
@@ -60,7 +63,26 @@ typedef struct {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "wine_dib_blend_subset.inc"
+#include "wine_dib_rop_subset.inc"
 #pragma clang diagnostic pop
+
+/* Standard Win32 GDI R2_* binary raster-op constants (wingdi.h values). */
+#define R2_BLACK       1
+#define R2_NOTMERGEPEN 2
+#define R2_MASKNOTPEN  3
+#define R2_NOTCOPYPEN  4
+#define R2_MASKPENNOT  5
+#define R2_NOT         6
+#define R2_XORPEN      7
+#define R2_NOTMASKPEN  8
+#define R2_MASKPEN     9
+#define R2_NOTXORPEN   10
+#define R2_NOP         11
+#define R2_MERGENOTPEN 12
+#define R2_COPYPEN     13
+#define R2_MERGEPENNOT 14
+#define R2_MERGEPEN    15
+#define R2_WHITE       16
 
 /* Phase-1 row-span preflight via Z3 #115 preflight_{read,write}_span (exact 12
  * C2 #118 imports, ZERO extra imports, ZERO dummy writes!). Supports BOTH
@@ -148,8 +170,19 @@ int32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t s
       if (uniform_byte) {
         back_fill_b(d, (int32_t)b0, chunk);
       } else if (rop_and == 0u) {
-        for (int32_t i = 0; i < chunk; i += 4)
+        /* 64-bit 2x-unrolled store_u64 (16 B/iter) cuts 256x256 fill stores 4x vs u32! */
+        const uint64_t v64 = (uint64_t)rop_xor | ((uint64_t)rop_xor << 32);
+        int32_t i = 0;
+        for (; i + 16 <= chunk; i += 16) {
+          back_store_u64(d + (uint64_t)i, v64);
+          back_store_u64(d + (uint64_t)(i + 8), v64);
+        }
+        for (; i + 8 <= chunk; i += 8) {
+          back_store_u64(d + (uint64_t)i, v64);
+        }
+        for (; i < chunk; i += 4) {
           back_store_u32(d + (uint64_t)i, rop_xor);
+        }
       } else {
         for (int32_t i = 0; i < chunk; i += 4) {
           const uint64_t addr = d + (uint64_t)i;
@@ -240,4 +273,52 @@ int32_t kwfex_z3e_copy_rect_32(uint64_t dst_va_row0, uint64_t src_va_row0, int32
     }
   }
   return 0u;
+}
+
+/* Additive verbatim Wine 11.0 primitives.c ROPS_WITHOUT_COPY (copy_rect_bits_32)
+ * with Phase-1 exact <0 preflight + page_slice_rw! */
+static inline DWORD z3e_apply_rop2(int32_t rop2, DWORD d, DWORD s) {
+  switch (rop2) {
+#define LOOP(expr) { expr; }
+    ROPS_WITHOUT_COPY(d, s)
+#undef LOOP
+    default: return s;
+  }
+  return d;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_rop_copy_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride, int32_t rop2) {
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  if (rop2 < 1 || rop2 > 16) return 2;
+  if (rop2 == R2_COPYPEN) return kwfex_z3e_copy_rect_32(dst_va_row0, src_va_row0, w, h, d_stride, s_stride);
+  if (rop2 == R2_NOP) return 0;
+  const int32_t row_bytes = w * 4;
+  int32_t prc = z3e_preflight_write_rows(dst_va_row0, row_bytes, h, d_stride);
+  if (prc < 0) return prc;
+  prc = z3e_preflight_read_rows(src_va_row0, row_bytes, h, s_stride);
+  if (prc < 0) return prc;
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem = row_bytes;
+    while (rem > 0) {
+      uint64_t offs[2];
+      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      if (n < 4) return 1;
+      const int32_t chunk = n & ~3;
+      const uint64_t d = offs[0], s = offs[1];
+      for (int32_t i = 0; i < chunk; i += 4) {
+        const DWORD dpx = back_load_u32(d + (uint64_t)i);
+        const DWORD spx = back_load_u32(s + (uint64_t)i);
+        back_store_u32(d + (uint64_t)i, z3e_apply_rop2(rop2, dpx, spx));
+      }
+      d_va += (uint64_t)(uint32_t)chunk;
+      s_va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0;
 }
