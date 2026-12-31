@@ -84,8 +84,10 @@ function readGuest(kernel, memory, cpu, va, len) {
     const step = Math.min(CHUNK, len - offset);
     const status = Number(kernel.kwfex_gva_copy_from_v1(
       cpu, va + BigInt(offset), step, stageArgument(kernel, stage))) >>> 0;
-    if (status !== STATUS_OK)
+    if (status !== STATUS_OK) {
+      process.stderr.write(`KWFEX_ZLIB_GVA_READ_FAULT va=0x${(va + BigInt(offset)).toString(16)} len=${step} status=${status || lastStatus(kernel)}\n`);
       return { status: status || lastStatus(kernel), bytes: null };
+    }
     out.set(new Uint8Array(memory.buffer, stage, step), offset);
     offset += step;
   }
@@ -93,10 +95,12 @@ function readGuest(kernel, memory, cpu, va, len) {
   return { status: STATUS_OK, bytes: out };
 }
 
-function writeGuest(kernel, memory, cpu, va, bytes) {
+function writeGuest(kernel, memory, cpu, va, bytes, label = 'span') {
   const rangeStatus = preflight(kernel, cpu, va, bytes.length);
-  if (rangeStatus !== STATUS_OK)
+  if (rangeStatus !== STATUS_OK) {
+    process.stderr.write(`KWFEX_ZLIB_GVA_WRITE_FAULT label=${label} phase=preflight va=0x${va.toString(16)} len=${bytes.length} status=${rangeStatus}\n`);
     return rangeStatus;
+  }
   const stage = stagePointer(kernel);
   let offset = 0;
   while (offset < bytes.length) {
@@ -104,8 +108,10 @@ function writeGuest(kernel, memory, cpu, va, bytes) {
     new Uint8Array(memory.buffer, stage, step).set(bytes.subarray(offset, offset + step));
     const status = Number(kernel.kwfex_gva_copy_to_v1(
       cpu, va + BigInt(offset), step, stageArgument(kernel, stage))) >>> 0;
-    if (status !== STATUS_OK)
+    if (status !== STATUS_OK) {
+      process.stderr.write(`KWFEX_ZLIB_GVA_WRITE_FAULT label=${label} phase=copy va=0x${(va + BigInt(offset)).toString(16)} len=${step} offset=${offset} status=${status || lastStatus(kernel)}\n`);
       return status || lastStatus(kernel);
+    }
     offset += step;
   }
   stats.write_bytes += bytes.length;
@@ -125,13 +131,13 @@ function makeGuestMm(kernel, memory, cpu, callState) {
     storeU64(va, value) {
       const bytes = Buffer.alloc(8);
       bytes.writeBigUInt64LE(asU64(value), 0);
-      return writeGuest(kernel, memory, cpu, va, bytes);
+      return writeGuest(kernel, memory, cpu, va, bytes, 'destlen');
     },
     readSpan(va, len) {
       return readGuest(kernel, memory, cpu, va, len);
     },
     writeSpan(va, bytes) {
-      const status = writeGuest(kernel, memory, cpu, va, bytes);
+      const status = writeGuest(kernel, memory, cpu, va, bytes, 'output');
       if (status !== STATUS_OK)
         callState.outputWriteFault = true;
       return status;
@@ -261,7 +267,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   if (host.transportRc !== STATUS_OK) {
     if (callState.outputWriteFault) {
       const zeroLength = Buffer.alloc(8);
-      if (writeGuest(kernel, memory, cpu, destLenVa, zeroLength) === STATUS_OK)
+      if (writeGuest(kernel, memory, cpu, destLenVa, zeroLength, 'destlen-reset') === STATUS_OK)
         stats.destlen_zero_on_output_fault++;
     }
     stats.faults++;
@@ -283,7 +289,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   }
   const resultBytes = encodeResult(result);
   const outputSha = result.digestHex;
-  const resultStatus = writeGuest(kernel, memory, cpu, resultAddress, resultBytes);
+  const resultStatus = writeGuest(kernel, memory, cpu, resultAddress, resultBytes, 'result-header');
   if (resultStatus !== STATUS_OK) {
     stats.faults++;
     return pack(STATUS_GUEST_FAULT, 0);

@@ -409,8 +409,9 @@ static int cow_case(void) {
     rc = kwfex_fex_uncompress(dest, dest_len, src, compressed_len);
     require(rc == -97 && *dest_len == raw_len,
             "cow-first-checked-reject-preserves-destlen");
+    volatile uint8_t *cow_touch = dest;
     for (size_t offset = 0u; offset < dest_pages * page; offset += page)
-      dest[offset] = 0xa5u;
+      cow_touch[offset] = 0x5au;
     *dest_len = raw_len;
     rc = kwfex_fex_uncompress(dest, dest_len, src, compressed_len);
 #else
