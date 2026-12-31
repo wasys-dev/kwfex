@@ -305,6 +305,22 @@
       "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, x0:i32, y0:i32, x1:i32, y1:i32, x2:i32, y2:i32, x3:i32, y3:i32, color:i32) -> i32",
       "impl": "clipped cubic Bezier curve stroke (fixed 32-step exact integer evaluation -> clipped Bresenham segments reusing kwfex_z3e_line_bresenham_32) with atomic 2D bbox preflight"
     },
+    "kwfex_z3e_blit_32_to_16bpp_555_convert": {
+      "sig": "(dst16_va:i64, d_stride:i32, src32_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "fast 32-bit XRGB8888 -> 15-bit RGB555 conversion via gva_dual_cursor_t (1:2) + 8 px/iter pure v128 (pack_8888_to_555_x4 + u16x8.narrow_i32x4)"
+    },
+    "kwfex_z3e_gamma_lut_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, lut_r_va:i64, lut_g_va:i64, lut_b_va:i64, w:i32, h:i32) -> i32",
+      "impl": "per-channel 256-entry RGB gamma/color-grading LUT transform (byte 3 alpha preserved, stack-staged LUTs, in-place & out-of-place via hoisted 16-page spans, atomic upfront preflight)"
+    },
+    "kwfex_z3e_convolve_3x3_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, kernel_va:i64, div_shift:i32, bias:i32, w:i32, h:i32) -> i32",
+      "impl": "generic 3x3 signed int16_t[9] convolution kernel (clamp-to-edge, div_shift 0..16, bias, overflow-proof i32x4 SIMD 4 px/iter, 3-row 12 KiB stack ring, alias reject rc=1)"
+    },
+    "kwfex_z3e_flood_fill_scanline_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, seed_x:i32, seed_y:i32, fill_color:i32) -> i32",
+      "impl": "non-recursive bounded-stack (1024-seg 16 KiB) scanline flood fill (GDI ExtFloodFill FLOODFILLSURFACE, atomic upfront 2D preflight, solid_32_v128_nopf runs, -1 if seed OOB)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"
