@@ -101,13 +101,13 @@ const Z2_LIVE_WINE = {
 
 const Z2_PROTON_MODE_D = {
 	owner: "Z2",
-	commit: "c6815db95ad876a4d648eddfd2a097927be2e3a7",
-	runId: "52958427702",
-	jobId: "163974112953",
-	artifactId: "18328197908",
-	artifactName: "wine-win32u-ge-proton11-20-31f18c8bd0ceb580ab67e63678e0277b620788a7",
-	zipBytes: 9398,
-	zipSha256: "59ede9c543fc53df4c0df59ab1999722a117222aea6e39c023e92080afc32d22",
+	commit: "3de5ed5b3494672c3ef0279647a4568b6bdf1bcd",
+	runId: "52968567954",
+	jobId: "163998950215",
+	artifactId: "18330734325",
+	artifactName: "wine-win32u-ge-proton11-20-mode-d-b795f4fb7ac83d7e1dbeeeb4515d4081f1b28939",
+	zipBytes: 15385,
+	zipSha256: "d97e9cc82f4390370b15e5fbcf148d4079aaa6fc1226a8c1262568995d46be72",
 };
 
 const Z2_TRACE_ON_QUARANTINE = {
@@ -736,7 +736,7 @@ function validateProtonModeDEvidence(record, label = "Z2 Proton Mode D") {
 		record.evidenceStatus !== "observed_mode_d" || record.mode !== "D" ||
 		record.modeDAccepted !== true ||
 		record.comparisonScope !== "stock_vs_optimized_config_single_op" ||
-		!["manual_simd", "llvm_auto"].includes(record.implementationClass) ||
+		!["manual_simd_v128", "llvm_auto"].includes(record.implementationClass) ||
 		record.traceInTimedLoop !== false || !shaPattern.test(record.dstSha256 ?? "") ||
 		record.x86FallbackCalls !== 0 || record.codeFlagDirectWriteViolations !== 0 || record.vmHaltCount !== 2 ||
 		record.counterGranularity !== "split_observed" || record.copyCounterSource !== "separate_runtime_counters" ||
@@ -755,59 +755,153 @@ function validateProtonModeDEvidence(record, label = "Z2 Proton Mode D") {
 	};
 }
 
+function observedProtonCounter(value, label) {
+	const parsed = typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value) ? Number(value) : value;
+	if (!nonNegativeInteger(parsed)) throw new Error(`${label} is not a non-negative safe integer: ${JSON.stringify(value)}`);
+	return parsed;
+}
+
 function parseZ2ProtonModeD(root) {
-	const modeDPath = optionalArtifactFile(root, "proton-mode-d-summary.json", "Z2 GE-Proton");
-	if (modeDPath) return { ...Z2_PROTON_MODE_D, ...validateProtonModeDEvidence(parseJson(modeDPath)) };
-	const stats = parseJson(findUniqueArtifactFile(root, "proton_mixed-stats.json", "Z2 GE-Proton legacy Mode B"));
-	const stockExit = parseJson(findUniqueArtifactFile(root, "proton_stock-exit.json", "Z2 GE-Proton stock"));
-	const mixedExit = parseJson(findUniqueArtifactFile(root, "proton_mixed-exit.json", "Z2 GE-Proton Mode B"));
-	if (!cleanHaltTuple(stockExit) || !cleanHaltTuple(mixedExit)) {
-		throw new Error(`Z2 GE-Proton Mode B artifact lacks the two exact clean halt tuples: ${JSON.stringify({ stockExit, mixedExit })}`);
-	}
-	const stockOut = readText(findUniqueArtifactFile(root, "proton_stock-stdout.txt", "Z2 GE-Proton stock"));
-	const mixedOut = readText(findUniqueArtifactFile(root, "proton_mixed-stdout.txt", "Z2 GE-Proton Mode B"));
-	if (!stockOut.includes("Z2_ALPHABLEND_PROBE_PASS cases=6") || !mixedOut.includes("Z2_ALPHABLEND_PROBE_PASS cases=6")) {
-		throw new Error("Z2 GE-Proton stock/Mode B PE output markers are missing");
-	}
-	if (stats.flavor !== "ge_proton11_20_dibdrv_wasm") {
-		throw new Error(`Z2 GE-Proton Mode B flavor mismatch: actual=${JSON.stringify(stats.flavor)}`);
-	}
+	const summaryPath = findUniqueArtifactFile(root, "ge-proton-mode-d-summary.json", "Z2 GE-Proton Mode D");
+	const raw = parseJson(summaryPath);
+	const pe = raw.peStats;
+	const repeat = raw.repeatStats;
+	const cow = raw.cowStats;
+	const stock = raw.guestRepeatResults?.proton_d_stock;
+	const optimized = raw.guestRepeatResults?.proton_z3e_v128;
+	const stock64 = stock?.s64;
+	const stock256 = stock?.s256;
+	const optimized64 = optimized?.s64;
+	const optimized256 = optimized?.s256;
+
 	for (const [field, expected] of [
-		["dispatchAttempts", 5], ["wasmBlendCommits", 5],
-		["variant8888", 4], ["variant32", 1], ["x86FallbackCalls", 0], ["wasmCopiedBytes", 150020],
-	]) exactNumber(stats[field], expected, `Z2 GE-Proton Mode B ${field}`);
-	const dispatchMs = exactNumber(stats.totalDispatchMs, 3.3739, "Z2 GE-Proton Mode B totalDispatchMs");
+		["schema", "z2.abi10.ge_proton_mode_d.summary.v1"],
+		["policy", "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918"],
+		["comparison_scope", "stock_vs_optimized_config_single_op"],
+		["implementation_class", "manual_simd_v128"],
+		["traceInTimedLoop", false], ["c2KernelArtifact", 18316168022],
+		["liveLinuxIntegration", true], ["liveWineModeDAccepted", true],
+	]) {
+		if (raw[field] !== expected) throw new Error(`Z2 GE-Proton Mode D ${field} mismatch: actual=${JSON.stringify(raw[field])} expected=${JSON.stringify(expected)}`);
+	}
+	if (!pe || !repeat || !cow || !stock64 || !stock256 || !optimized64 || !optimized256) {
+		throw new Error("Z2 GE-Proton Mode D summary is missing a required stats or repeat-results object");
+	}
+	for (const [label, stats, expected] of [
+		["PE dispatchAttempts", pe.dispatchAttempts, 5], ["PE wasmBlendCommits", pe.wasmBlendCommits, 5],
+		["PE variant8888", pe.variant8888, 4], ["PE variant32", pe.variant32, 1],
+		["repeat dispatchAttempts", repeat.dispatchAttempts, 136], ["repeat wasmBlendCommits", repeat.wasmBlendCommits, 136],
+		["PE pixelStagingBytes", pe.pixelStagingBytes, 0], ["PE metadataCopyBytes", pe.metadataCopyBytes, 760],
+		["repeat pixelStagingBytes", repeat.pixelStagingBytes, 0], ["repeat metadataCopyBytes", repeat.metadataCopyBytes, 20672],
+		["repeat x86FallbackCalls", repeat.x86FallbackCalls, 0], ["PE x86FallbackCalls", pe.x86FallbackCalls, 0],
+		["COW x86FallbackCalls", cow.x86FallbackCalls, 0],
+		["PE codeFlagDirectWriteViolations", pe.codeFlagDirectWriteViolations, 0],
+		["repeat codeFlagDirectWriteViolations", repeat.codeFlagDirectWriteViolations, 0],
+		["COW codeFlagDirectWriteViolations", cow.codeFlagDirectWriteViolations, 0],
+		["COW sameRipRestarts", cow.sameRipRestarts, 2],
+	]) {
+		if (typeof stats !== "number" || !Number.isSafeInteger(stats) || stats !== expected) {
+			throw new Error(`Z2 GE-Proton Mode D ${label} mismatch: actual=${JSON.stringify(stats)} expected=${expected}`);
+		}
+	}
+	if (repeat.pageSliceStatsStatus !== "observed") {
+		throw new Error(`Z2 GE-Proton Mode D pageSliceStatsStatus mismatch: actual=${JSON.stringify(repeat.pageSliceStatsStatus)} expected="observed"`);
+	}
+	const pageSliceHits = observedProtonCounter(repeat.pageSliceHits, "Z2 GE-Proton Mode D repeat.pageSliceHits");
+	const pageSliceMisses = observedProtonCounter(repeat.pageSliceMisses, "Z2 GE-Proton Mode D repeat.pageSliceMisses");
+	if (pageSliceHits !== 4624 || pageSliceMisses !== 0) {
+		throw new Error(`Z2 GE-Proton Mode D page-slice counters mismatch: hits=${pageSliceHits} expected=4624 misses=${pageSliceMisses} expected=0`);
+	}
+	if (pe.liveWineModeDAccepted !== true || repeat.liveWineModeDAccepted !== true ||
+		!nonNegativeInteger(cow.pageFaultUnwinds) || cow.pageFaultUnwinds < 2 || !nonNegativeInteger(cow.sameRipRestarts)) {
+		throw new Error(`Z2 GE-Proton Mode D phase acceptance or COW witness is invalid: ${JSON.stringify({ peAccepted: pe.liveWineModeDAccepted, repeatAccepted: repeat.liveWineModeDAccepted, pageFaultUnwinds: cow.pageFaultUnwinds, sameRipRestarts: cow.sameRipRestarts })}`);
+	}
+	for (const [label, object] of [
+		["stock", raw.vmHaltTuples?.proton_d_stock],
+		["optimized", raw.vmHaltTuples?.proton_z3e_v128],
+	]) {
+		if (!cleanHaltTuple(object)) throw new Error(`Z2 GE-Proton Mode D ${label} VM lacks exact halt 0: ${JSON.stringify(object)}`);
+	}
+	for (const [size, baseline, candidate] of [
+		["64x64", stock64, optimized64], ["256x256", stock256, optimized256],
+	]) {
+		if (!shaPattern.test(baseline.dst_sha256 ?? "") || baseline.dst_sha256 !== candidate.dst_sha256) {
+			throw new Error(`Z2 GE-Proton Mode D ${size} stock/optimized output digest mismatch: ${JSON.stringify({ stock: baseline.dst_sha256, optimized: candidate.dst_sha256 })}`);
+		}
+	}
+	const exactQpc = [
+		["stock 64x64 QPC", stock64.qpc_ms, 13.714], ["optimized 64x64 QPC", optimized64.qpc_ms, 4.879],
+		["stock 256x256 QPC", stock256.qpc_ms, 59.2058], ["optimized 256x256 QPC", optimized256.qpc_ms, 11.7405],
+	];
+	for (const [label, actual, expected] of exactQpc) {
+		if (typeof actual !== "number" || actual !== expected) {
+			throw new Error(`Z2 GE-Proton Mode D ${label} mismatch: actual=${JSON.stringify(actual)} expected=${expected}`);
+		}
+	}
+	if (pe.copyAccounting?.policy !== "PROTON-COUNTERS-1231-2037" ||
+		repeat.copyAccounting?.policy !== "PROTON-COUNTERS-1231-2037" ||
+		pe.copyAccounting?.source !== "measured_copy_from_v1" ||
+		repeat.copyAccounting?.source !== "measured_copy_from_v1" ||
+		pe.copyAccounting.pixelStagingBytes !== pe.pixelStagingBytes ||
+		pe.copyAccounting.metadataCopyBytes !== pe.metadataCopyBytes ||
+		pe.copyAccounting.totalHostCopiedBytes !== pe.pixelStagingBytes + pe.metadataCopyBytes ||
+		repeat.copyAccounting.pixelStagingBytes !== repeat.pixelStagingBytes ||
+		repeat.copyAccounting.metadataCopyBytes !== repeat.metadataCopyBytes ||
+		repeat.copyAccounting.totalHostCopiedBytes !== repeat.pixelStagingBytes + repeat.metadataCopyBytes) {
+		throw new Error("Z2 GE-Proton Mode D lacks separate measured pixel-staging and metadata-copy accounting");
+	}
+	const normalized = validateProtonModeDEvidence({
+		schema: "c3.z2-proton-mode-d-evidence.v1",
+		evidenceStatus: "observed_mode_d",
+		comparisonScope: raw.comparison_scope,
+		mode: "D",
+		modeDAccepted: raw.liveWineModeDAccepted,
+		implementationClass: raw.implementation_class,
+		manualSimdEvidence: "observed manual SIMD v128 in proton_z3e_v128 only",
+		llvmAutoEvidence: "not present in this GE-Proton artifact; kept separate from LLVM-auto e_auto evidence",
+		peCommitCount: pe.wasmBlendCommits,
+		repeatExpectedCommits: 136,
+		repeatCommitCount: repeat.wasmBlendCommits,
+		traceInTimedLoop: raw.traceInTimedLoop,
+		dstSha256: optimized256.dst_sha256,
+		pageSliceHits,
+		pageSliceMisses,
+		x86FallbackCalls: 0,
+		codeFlagDirectWriteViolations: 0,
+		vmHaltCount: 2,
+		vmHaltTuples: { stock: raw.vmHaltTuples.proton_d_stock, optimized: raw.vmHaltTuples.proton_z3e_v128 },
+		cowRestarts: cow.sameRipRestarts,
+		pixelStagingBytes: repeat.pixelStagingBytes,
+		metadataCopyBytes: repeat.metadataCopyBytes,
+		counterGranularity: "split_observed",
+		copyCounterSource: "separate_runtime_counters",
+		zeroCopyClaimRejected: repeat.pixelStagingBytes !== 0 || repeat.metadataCopyBytes !== 0,
+		zeroCopyObserved: repeat.pixelStagingBytes === 0 && repeat.metadataCopyBytes === 0,
+	}, "Z2 GE-Proton Mode D");
 	return {
 		...Z2_PROTON_MODE_D,
-		schema: "c3.z2-proton-mode-d-evidence.v1",
-		evidenceStatus: "legacy_mode_b_only",
-		comparisonScope: "stock_vs_optimized_config_single_op",
-		mode: "B",
-		modeDAccepted: false,
-		implementationClass: "mixed_staging",
-		manualSimdEvidence: "not_observed",
-		llvmAutoEvidence: "not_observed",
-		peCommitCount: 5,
-		repeatExpectedCommits: "unknown",
-		repeatCommitCount: "unknown",
-		traceInTimedLoop: "unknown",
-		dstSha256: "unknown",
-		pageSliceHits: "unknown",
-		pageSliceMisses: "unknown",
-		x86FallbackCalls: 0,
-		codeFlagDirectWriteViolations: "unknown",
-		vmHaltCount: 2,
-		vmHaltTuples: { stock: stockExit, optimized: mixedExit },
-		cowRestarts: "unknown",
-		pixelStagingBytes: "unknown",
-		metadataCopyBytes: "unknown",
-		reportedAggregateCopiedBytes: stats.wasmCopiedBytes,
-		counterGranularity: "legacy_unmeasured_literal",
-		copyCounterSource: "legacy_aggregate_only",
-		zeroCopyClaimRejected: true,
-		zeroCopyObserved: false,
-		dispatchMs,
-		flavor: stats.flavor,
+		...normalized,
+		sourceSchema: raw.schema,
+		policy: raw.policy,
+		c2KernelArtifact: raw.c2KernelArtifact,
+		h3Artifact: raw.h3Artifact,
+		pePixelStagingBytes: pe.pixelStagingBytes,
+		peMetadataCopyBytes: pe.metadataCopyBytes,
+		repeatPixelStagingBytes: repeat.pixelStagingBytes,
+		repeatMetadataCopyBytes: repeat.metadataCopyBytes,
+		qpcTiming: {
+			comparisonScope: "matched_guest_qpc_trace0_per_size",
+			stock64Ms: stock64.qpc_ms,
+			optimized64Ms: optimized64.qpc_ms,
+			speedup64: Number((stock64.qpc_ms / optimized64.qpc_ms).toFixed(2)),
+			stock256Ms: stock256.qpc_ms,
+			optimized256Ms: optimized256.qpc_ms,
+			speedup256: Number((stock256.qpc_ms / optimized256.qpc_ms).toFixed(2)),
+			dstSha256_64: optimized64.dst_sha256,
+			dstSha256_256: optimized256.dst_sha256,
+			speedupAllowed: true,
+			scopeCaveat: "single-op stock-versus-optimized configuration; not full-game FPS and not an isolated SIMD-only comparison",
+		},
 	};
 }
 
@@ -1066,17 +1160,18 @@ function parseZ2LiveWine(root) {
 	};
 	const expectedMarkers = { halt: 7, pe: 6, repeat: 7, cow: 6, parity: 1 };
 	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v4" ||
-		summary.policy !== "BIND-PHASE-1231-1726" || summary.traceInTimedLoop !== false ||
+		summary.policy !== "WINE-METRICS-1231-1918" || summary.traceInTimedLoop !== false ||
 		summary.liveLinuxIntegration !== true || summary.liveWineModeDAccepted !== true ||
 		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18324197637 ||
 		summary.z3Artifact !== 18316608008 || summary.c1Artifact !== 18322366371 ||
-		JSON.stringify(markerCounts) !== JSON.stringify(expectedMarkers) || lines.length !== 27) {
+		Object.keys(markerCounts).length !== Object.keys(expectedMarkers).length ||
+		Object.entries(expectedMarkers).some(([marker, expected]) => markerCounts[marker] !== expected) || lines.length !== 27) {
 		throw new Error(`Z2 fair TRACE=0 seven-arm summary/banner contract mismatch: ${JSON.stringify({
 			schema: summary.schema, policy: summary.policy, traceInTimedLoop: summary.traceInTimedLoop,
 			liveLinuxIntegration: summary.liveLinuxIntegration, liveWineModeDAccepted: summary.liveWineModeDAccepted,
 			c2KernelArtifact: summary.c2KernelArtifact, h3Artifact: summary.h3Artifact,
 			z3Artifact: summary.z3Artifact, c1Artifact: summary.c1Artifact,
-			bannerLineCount: lines.length, expectedBannerLineCount: 27, markerCounts,
+			bannerLineCount: lines.length, expectedBannerLineCount: 27, markerCounts, expectedMarkers,
 		})}`);
 	}
 	const parityLine = lines.find((line) => line.startsWith("Z2_LIVE_WINE_FAIR_7ARM_AB="));
@@ -2358,7 +2453,7 @@ if (candidateContractSelfTest) {
 		comparisonScope: "stock_vs_optimized_config_single_op",
 		mode: "D",
 		modeDAccepted: true,
-		implementationClass: "manual_simd",
+		implementationClass: "manual_simd_v128",
 		peCommitCount: 5,
 		repeatExpectedCommits: 64,
 		repeatCommitCount: 64,

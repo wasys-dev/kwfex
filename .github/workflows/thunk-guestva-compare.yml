@@ -91,9 +91,9 @@ jobs:
             "sha256:cbff5f498533ec900a138efda51a7f7b70abecf97a625d28d19e563847ed4274" \
             "$RUNNER_TEMP/guestva-pinned-h3-ceiling"
           download_pinned \
-            "52958427702" "18328197908" \
-            "wine-win32u-ge-proton11-20-31f18c8bd0ceb580ab67e63678e0277b620788a7" \
-            "sha256:59ede9c543fc53df4c0df59ab1999722a117222aea6e39c023e92080afc32d22" \
+            "52968567954" "18330734325" \
+            "wine-win32u-ge-proton11-20-mode-d-b795f4fb7ac83d7e1dbeeeb4515d4081f1b28939" \
+            "sha256:d97e9cc82f4390370b15e5fbcf148d4079aaa6fc1226a8c1262568995d46be72" \
             "$RUNNER_TEMP/guestva-pinned-proton-ge"
           download_pinned \
             "52965825411" "18330825059" \
@@ -115,9 +115,9 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18324884834" \
             --jq 'select(.size_in_bytes == 16184448 and .workflow_run.head_sha == "d8a9c96a7a6fcd1e9781c24d9065e020f8383a7a") | .id' \
             | grep -Fx '18324884834'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18328197908" \
-            --jq 'select(.size_in_bytes == 9398 and .workflow_run.head_sha == "c6815db95ad876a4d648eddfd2a097927be2e3a7") | .id' \
-            | grep -Fx '18328197908'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18330734325" \
+            --jq 'select(.size_in_bytes == 15385 and .workflow_run.head_sha == "3de5ed5b3494672c3ef0279647a4568b6bdf1bcd") | .id' \
+            | grep -Fx '18330734325'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18330825059" \
             --jq 'select(.size_in_bytes == 197547 and .workflow_run.head_sha == "48e37df2b872d3ffb9e353fdf678d164dc4eed75") | .id' \
             | grep -Fx '18330825059'
@@ -138,14 +138,9 @@ jobs:
           [[ "${#h3_simd_audits[@]}" -eq 1 ]]
           test -s "${h3_simd_audits[0]}"
           echo "H3_MULTISIZE_PATH=${h3_reports[0]}" >> "$GITHUB_ENV"
-          mapfile -t proton_stats < <(find "$RUNNER_TEMP/guestva-pinned-proton-ge" -type f -name proton_mixed-stats.json -print)
-          [[ "${#proton_stats[@]}" -eq 1 ]]
-          test -s "${proton_stats[0]}"
-          mapfile -t proton_mode_d < <(find "$RUNNER_TEMP/guestva-pinned-proton-ge" -type f -name proton-mode-d-summary.json -print)
-          [[ "${#proton_mode_d[@]}" -le 1 ]]
-          if [[ "${#proton_mode_d[@]}" -eq 1 ]]; then
-            test -s "${proton_mode_d[0]}"
-          fi
+          mapfile -t proton_mode_d < <(find "$RUNNER_TEMP/guestva-pinned-proton-ge" -type f -name ge-proton-mode-d-summary.json -print)
+          [[ "${#proton_mode_d[@]}" -eq 1 ]]
+          test -s "${proton_mode_d[0]}"
           mapfile -t z3_group_e_headers < <(find "$RUNNER_TEMP/guestva-pinned-z3-group-e" -type f -name kwfex_guestva_group_e.h -print)
           [[ "${#z3_group_e_headers[@]}" -eq 1 ]]
           test -s "${z3_group_e_headers[0]}"
@@ -205,7 +200,7 @@ jobs:
         run: |
           node --check test/guestva-compare/compare.mjs
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema"' test/guestva-compare/guestva-live-trace.schema.json
-          jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.comparisonScope.const == "stock_vs_optimized_config_single_op" and (.oneOf | length == 2) and .oneOf[0].properties.evidenceStatus.const == "legacy_mode_b_only" and .oneOf[0].properties.zeroCopyClaimRejected.const == true and .oneOf[1].properties.evidenceStatus.const == "observed_mode_d" and .oneOf[1].properties.pixelStagingBytes.type == "integer" and .oneOf[1].properties.metadataCopyBytes.type == "integer" and .oneOf[1].properties.traceInTimedLoop.const == false' test/guestva-compare/z2-proton-mode-d.schema.json
+          jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.schema.const == "z2.abi10.ge_proton_mode_d.summary.v1" and .properties.policy.const == "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" and .properties.comparison_scope.const == "stock_vs_optimized_config_single_op" and .properties.implementation_class.const == "manual_simd_v128" and .properties.traceInTimedLoop.const == false and .properties.peStats."$ref" == "#/$defs/peStats" and .properties.repeatStats."$ref" == "#/$defs/repeatStats" and .properties.cowStats."$ref" == "#/$defs/cowStats" and ."$defs".repeatStats.properties.metadataCopyBytes.const == 20672 and ."$defs".peStats.properties.metadataCopyBytes.const == 760 and ."$defs".repeatStats.properties.pageSliceHits.const == "4624" and ."$defs".repeatStats.properties.pageSliceMisses.const == "0"' test/guestva-compare/z2-proton-mode-d.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.schema.const == "kwfex-c-vs-d-live-trace/v1"' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.residentInstanceProfiles.type == "array" and ( ."$defs".armCounters.anyOf | length == 2 ) and ( ."$defs".dispatchEvent.anyOf | length == 2 )' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
           jq -e '.required | index("hostPhaseAttribution") != null' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
@@ -247,7 +242,9 @@ jobs:
             "Live Wine implementation classes remain separate: manual SIMD arm=z3e_v128; LLVM-auto arm=e_auto",
             "GE-Proton Mode D accepted: \(.liveProtonModeD), evidence=\(.z2ProtonModeD.evidenceStatus), mode=\(.z2ProtonModeD.mode), scope=\(.z2ProtonModeD.comparisonScope), implementation=\(.z2ProtonModeD.implementationClass)",
             "GE-Proton split-copy counters: pixelStagingBytes=\(.z2ProtonModeD.pixelStagingBytes), metadataCopyBytes=\(.z2ProtonModeD.metadataCopyBytes), granularity=\(.z2ProtonModeD.counterGranularity), zeroCopyClaimRejected=\(.z2ProtonModeD.zeroCopyClaimRejected), legacyAggregateCopiedBytes=\(.z2ProtonModeD.reportedAggregateCopiedBytes // "not emitted")",
+            "GE-Proton phase copy counters: PE pixelStagingBytes=\(.z2ProtonModeD.pePixelStagingBytes), metadataCopyBytes=\(.z2ProtonModeD.peMetadataCopyBytes); repeat pixelStagingBytes=\(.z2ProtonModeD.repeatPixelStagingBytes), metadataCopyBytes=\(.z2ProtonModeD.repeatMetadataCopyBytes)",
             "GE-Proton Mode D gate: PE=\(.z2ProtonModeD.peCommitCount)/5, repeat=\(.z2ProtonModeD.repeatCommitCount)/\(.z2ProtonModeD.repeatExpectedCommits), TRACE=0=\(.z2ProtonModeD.traceInTimedLoop == false), page slices=\(.z2ProtonModeD.pageSliceHits)/\(.z2ProtonModeD.pageSliceMisses), x86 fallback=\(.z2ProtonModeD.x86FallbackCalls), code-flag violations=\(.z2ProtonModeD.codeFlagDirectWriteViolations), halts=\(.z2ProtonModeD.vmHaltCount)/2, COW restarts=\(.z2ProtonModeD.cowRestarts)",
+            "GE-Proton QPC-to-QPC per-size only: 64x64 stock=\(.z2ProtonModeD.qpcTiming.stock64Ms)ms optimized=\(.z2ProtonModeD.qpcTiming.optimized64Ms)ms ratio=\(.z2ProtonModeD.qpcTiming.speedup64)x; 256x256 stock=\(.z2ProtonModeD.qpcTiming.stock256Ms)ms optimized=\(.z2ProtonModeD.qpcTiming.optimized256Ms)ms ratio=\(.z2ProtonModeD.qpcTiming.speedup256)x; speedupAllowed=\(.z2ProtonModeD.qpcTiming.speedupAllowed), scope=\(.z2ProtonModeD.qpcTiming.scopeCaveat)",
             "Manual SIMD and LLVM-auto Mode D evidence remain separate: manual=\(.z2ProtonModeD.manualSimdEvidence), llvm_auto=\(.z2ProtonModeD.llvmAutoEvidence)",
             "Z2 guest QPC timing: \(.z2LiveWine.qpcTiming.status), speedup allowed=\(.z2LiveWine.qpcTiming.speedupAllowed), scope=matched size only",
             "Z2 e_auto attribution: PE 5 and fork-COW 2 calls use checked Wasm C fallback; repeated 136 calls use the auto-hoisted Wasm module",
