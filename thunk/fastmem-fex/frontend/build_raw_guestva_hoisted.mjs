@@ -23,6 +23,8 @@ const scalarStubs = new Map([
   ["__kwfex_gva_raw_store_u16", { op: 0x3b, align: 1, result: "store" }],
   ["__kwfex_gva_raw_store_u32", { op: 0x36, align: 2, result: "store" }],
   ["__kwfex_gva_raw_store_u64", { op: 0x37, align: 3, result: "store" }],
+  ["__kwfex_gva_raw_load_v64", { align: 3, result: "load_v64" }],
+  ["__kwfex_gva_raw_store_v64", { align: 3, result: "store_v64" }],
 ]);
 const allowedHelpers = new Set([
   "kwfex_guestva_raw.page_slice_write",
@@ -361,6 +363,23 @@ function rewriteBody(body, funcMap) {
 }
 
 function scalarStubBody(spec) {
+  if (spec.result === "load_v64") {
+    // v128.load64_zero is SIMD subopcode 0x5d. The 0x40 memarg bit
+    // carries the explicit memory index; raw backing memory is memory 1.
+    const body = [
+      0x00, 0x20, 0x00, 0xfd, ...encU32(0x5d),
+      ...encU32(spec.align | 0x40), ...encU32(1), ...encU32(0), 0x0b,
+    ];
+    return [...encU32(body.length), ...body];
+  }
+  if (spec.result === "store_v64") {
+    // v128.store64_lane is subopcode 0x5b; the lane byte follows memarg.
+    const body = [
+      0x00, 0x20, 0x00, 0x20, 0x01, 0xfd, ...encU32(0x5b),
+      ...encU32(spec.align | 0x40), ...encU32(1), ...encU32(0), 0x00, 0x0b,
+    ];
+    return [...encU32(body.length), ...body];
+  }
   const expr = spec.result === "load"
     ? [0x20, 0x00, spec.op, spec.align | 0x40, 0x01, 0x00, 0x0b]
     : [0x20, 0x00, 0x20, 0x01, spec.op, spec.align | 0x40, 0x01, 0x00, 0x0b];

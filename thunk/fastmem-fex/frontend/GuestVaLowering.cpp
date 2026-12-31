@@ -60,6 +60,8 @@ struct FunctionStats {
   uint64_t BackingStores = 0;
   uint64_t BackingV128Loads = 0;
   uint64_t BackingV128Stores = 0;
+  uint64_t BackingV64VectorLoads = 0;
+  uint64_t BackingV64VectorStores = 0;
   uint64_t BackingBulkCopies = 0;
   uint64_t BackingBulkFills = 0;
   uint64_t GuestGEPs = 0;
@@ -468,7 +470,8 @@ std::string valueLabel(const Value *V) {
   return V->hasName() ? V->getName().str() : "<unnamed>";
 }
 
-unsigned guestValueBits(Type *T, const DataLayout &DL, const Instruction *I) {
+unsigned guestValueBits(Type *T, const DataLayout &DL, const Instruction *I,
+                        bool AllowV64 = false) {
   if (auto *IT = dyn_cast<IntegerType>(T)) {
     const unsigned Bits = IT->getBitWidth();
     if (Bits == 8 || Bits == 16 || Bits == 32 || Bits == 64) return Bits;
@@ -486,14 +489,18 @@ unsigned guestValueBits(Type *T, const DataLayout &DL, const Instruction *I) {
   if (T->isDoubleTy()) return 64;
   if (auto *VT = dyn_cast<FixedVectorType>(T)) {
     const TypeSize LaneBits = VT->getElementType()->getPrimitiveSizeInBits();
-    if (LaneBits.isScalable() || VT->getNumElements() * LaneBits.getFixedValue() != 128)
+    const uint64_t VectorBits = LaneBits.isScalable()
+                                    ? 0
+                                    : VT->getNumElements() * LaneBits.getFixedValue();
+    if (LaneBits.isScalable() ||
+        (VectorBits != 128 && !(AllowV64 && VectorBits == 64)))
       reject(I, "UNSUPPORTED_GUEST_VECTOR_WIDTH");
     Type *LaneTy = VT->getElementType();
     if (!LaneTy->isIntegerTy(8) && !LaneTy->isIntegerTy(16) &&
         !LaneTy->isIntegerTy(32) && !LaneTy->isIntegerTy(64) &&
         !LaneTy->isFloatTy() && !LaneTy->isDoubleTy())
       reject(I, "UNSUPPORTED_GUEST_VECTOR_ELEMENT_TYPE");
-    return 128;
+    return static_cast<unsigned>(VectorBits);
   }
   reject(I, "UNSUPPORTED_GUEST_MEMORY_TYPE");
 }
@@ -509,6 +516,7 @@ void writeReport(const Module &M, const DataLayout &DL,
   uint64_t GuestV128Loads = 0, GuestV128Stores = 0, GuestBulkCopies = 0, GuestBulkFills = 0;
   uint64_t BackingLoads = 0, BackingStores = 0;
   uint64_t BackingV128Loads = 0, BackingV128Stores = 0;
+  uint64_t BackingV64VectorLoads = 0, BackingV64VectorStores = 0;
   uint64_t BackingBulkCopies = 0, BackingBulkFills = 0;
   uint64_t GEPs = 0, Phis = 0, Selects = 0, Casts = 0, Calls = 0, Nested = 0;
   auto ModuleFlagCount = [&M](StringRef Name) -> uint64_t {
@@ -554,6 +562,8 @@ void writeReport(const Module &M, const DataLayout &DL,
       << ",\"backing_raw_stores\":" << F.BackingStores
       << ",\"backing_raw_v128_loads\":" << F.BackingV128Loads
       << ",\"backing_raw_v128_stores\":" << F.BackingV128Stores
+      << ",\"backing_raw_v64_vector_loads\":" << F.BackingV64VectorLoads
+      << ",\"backing_raw_v64_vector_stores\":" << F.BackingV64VectorStores
       << ",\"backing_raw_memory_copies\":" << F.BackingBulkCopies
       << ",\"backing_raw_memory_fills\":" << F.BackingBulkFills
       << ",\"guest_geps\":" << F.GuestGEPs
@@ -581,6 +591,8 @@ void writeReport(const Module &M, const DataLayout &DL,
     BackingStores += F.BackingStores;
     BackingV128Loads += F.BackingV128Loads;
     BackingV128Stores += F.BackingV128Stores;
+    BackingV64VectorLoads += F.BackingV64VectorLoads;
+    BackingV64VectorStores += F.BackingV64VectorStores;
     BackingBulkCopies += F.BackingBulkCopies;
     BackingBulkFills += F.BackingBulkFills;
     GEPs += F.GuestGEPs;
@@ -608,6 +620,8 @@ void writeReport(const Module &M, const DataLayout &DL,
     << ",\"backing_raw_stores\":" << BackingStores
     << ",\"backing_raw_v128_loads\":" << BackingV128Loads
     << ",\"backing_raw_v128_stores\":" << BackingV128Stores
+    << ",\"backing_raw_v64_vector_loads\":" << BackingV64VectorLoads
+    << ",\"backing_raw_v64_vector_stores\":" << BackingV64VectorStores
     << ",\"backing_raw_memory_copies\":" << BackingBulkCopies
     << ",\"backing_raw_memory_fills\":" << BackingBulkFills
     << ",\"guest_geps\":" << GEPs
@@ -3055,12 +3069,16 @@ public:
               reject(LI, "UNROOTED_BACKING_SLICE_LOAD");
             if (LI->isAtomic() || LI->isVolatile())
               reject(LI, "UNSUPPORTED_BACKING_ATOMIC_OR_VOLATILE_LOAD");
-            const unsigned Bits = guestValueBits(LI->getType(), DL, LI);
-            const std::string Stub = rawBackingLoadName(Bits);
+            const unsigned Bits = guestValueBits(LI->getType(), DL, LI, true);
+            const bool IsV64Vector = LI->getType()->isVectorTy() && Bits == 64;
+            const std::string Stub = IsV64Vector
+                                         ? "__kwfex_gva_raw_load_v64"
+                                         : rawBackingLoadName(Bits);
             if (Stub.empty()) reject(LI, "UNSUPPORTED_BACKING_LOAD_WIDTH");
             Rewrites.push_back({LI, true, Stub, true});
             ++FS.BackingLoads;
             if (Bits == 128) ++FS.BackingV128Loads;
+            if (IsV64Vector) ++FS.BackingV64VectorLoads;
           }
         } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
           const unsigned AS = pointerAS(SI->getPointerOperand());
@@ -3093,12 +3111,18 @@ public:
               reject(SI, "UNROOTED_BACKING_SLICE_STORE");
             if (SI->isAtomic() || SI->isVolatile())
               reject(SI, "UNSUPPORTED_BACKING_ATOMIC_OR_VOLATILE_STORE");
-            const unsigned Bits = guestValueBits(SI->getValueOperand()->getType(), DL, SI);
-            const std::string Stub = rawBackingStoreName(Bits);
+            const unsigned Bits = guestValueBits(SI->getValueOperand()->getType(), DL,
+                                                 SI, true);
+            const bool IsV64Vector = SI->getValueOperand()->getType()->isVectorTy() &&
+                                     Bits == 64;
+            const std::string Stub = IsV64Vector
+                                         ? "__kwfex_gva_raw_store_v64"
+                                         : rawBackingStoreName(Bits);
             if (Stub.empty()) reject(SI, "UNSUPPORTED_BACKING_STORE_WIDTH");
             Rewrites.push_back({SI, false, Stub, true});
             ++FS.BackingStores;
             if (Bits == 128) ++FS.BackingV128Stores;
+            if (IsV64Vector) ++FS.BackingV64VectorStores;
           }
         } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
           const unsigned AS = pointerAS(RMW->getPointerOperand());
@@ -3189,9 +3213,26 @@ public:
         auto *LI = cast<LoadInst>(R.Inst);
         Type *ResultTy = LI->getType();
         if (ResultTy->isVectorTy()) {
-          FunctionType *FT = FunctionType::get(ResultTy, {I64}, false);
+          const bool Low64BackingVector =
+              R.Backing && R.Stub == "__kwfex_gva_raw_load_v64";
+          Type *RawVectorTy = ResultTy;
+          FixedVectorType *WideVectorTy = nullptr;
+          if (Low64BackingVector) {
+            auto *NarrowVectorTy = cast<FixedVectorType>(ResultTy);
+            const unsigned LaneBits = static_cast<unsigned>(
+                NarrowVectorTy->getElementType()->getPrimitiveSizeInBits().getFixedValue());
+            if (LaneBits == 0 || 128 % LaneBits != 0 ||
+                NarrowVectorTy->getNumElements() * LaneBits != 64)
+              reject(LI, "INVALID_BACKING_V64_VECTOR_SHAPE");
+            WideVectorTy = FixedVectorType::get(
+                NarrowVectorTy->getElementType(), 128 / LaneBits);
+            RawVectorTy = FixedVectorType::get(I64, 2);
+          }
+          FunctionType *FT = FunctionType::get(RawVectorTy, {I64}, false);
           FunctionCallee Stub;
-          if (R.Backing) {
+          if (Low64BackingVector) {
+            Stub = M.getOrInsertFunction(R.Stub, FT);
+          } else if (R.Backing) {
             StringRef ImportName = backingImportName(R.Stub);
             if (ImportName.empty()) reject(LI, "INVALID_BACKING_RAW_IMPORT_NAME");
             Stub = addWasmImport(M, R.Stub, "kwfex_backing_raw", ImportName, FT);
@@ -3200,6 +3241,16 @@ public:
           }
           Value *VA = B.CreatePtrToInt(LI->getPointerOperand(), I64, "kwfex.gva.addr");
           Value *Raw = B.CreateCall(Stub, {VA}, "kwfex.gva.raw.load.v128");
+          if (Low64BackingVector) {
+            Value *Wide = B.CreateBitCast(Raw, WideVectorTy,
+                                          "kwfex.backing.load.v64.wide");
+            SmallVector<int, 8> Mask;
+            auto *NarrowVectorTy = cast<FixedVectorType>(ResultTy);
+            for (unsigned Lane = 0; Lane < NarrowVectorTy->getNumElements(); ++Lane)
+              Mask.push_back(static_cast<int>(Lane));
+            Raw = B.CreateShuffleVector(Wide, PoisonValue::get(WideVectorTy),
+                                        Mask, "kwfex.backing.load.v64.low");
+          }
           LI->replaceAllUsesWith(Raw);
           LI->eraseFromParent();
           continue;
@@ -3231,9 +3282,34 @@ public:
         Value *ValueToStore = SI->getValueOperand();
         Type *StoreTy = ValueToStore->getType();
         if (StoreTy->isVectorTy()) {
+          const bool Low64BackingVector =
+              R.Backing && R.Stub == "__kwfex_gva_raw_store_v64";
+          if (Low64BackingVector) {
+            auto *NarrowVectorTy = cast<FixedVectorType>(StoreTy);
+            const unsigned LaneBits = static_cast<unsigned>(
+                NarrowVectorTy->getElementType()->getPrimitiveSizeInBits().getFixedValue());
+            if (LaneBits == 0 || 128 % LaneBits != 0 ||
+                NarrowVectorTy->getNumElements() * LaneBits != 64)
+              reject(SI, "INVALID_BACKING_V64_VECTOR_SHAPE");
+            auto *WideVectorTy = FixedVectorType::get(
+                NarrowVectorTy->getElementType(), 128 / LaneBits);
+            SmallVector<int, 8> Mask;
+            for (unsigned Lane = 0; Lane < WideVectorTy->getNumElements(); ++Lane)
+              Mask.push_back(Lane < NarrowVectorTy->getNumElements()
+                                 ? static_cast<int>(Lane)
+                                 : -1);
+            Value *Wide = B.CreateShuffleVector(
+                ValueToStore, PoisonValue::get(StoreTy), Mask,
+                "kwfex.backing.store.v64.wide");
+            ValueToStore = B.CreateBitCast(Wide, FixedVectorType::get(I64, 2),
+                                           "kwfex.backing.store.v64.bits");
+            StoreTy = ValueToStore->getType();
+          }
           FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, StoreTy}, false);
           FunctionCallee Stub;
-          if (R.Backing) {
+          if (Low64BackingVector) {
+            Stub = M.getOrInsertFunction(R.Stub, FT);
+          } else if (R.Backing) {
             StringRef ImportName = backingImportName(R.Stub);
             if (ImportName.empty()) reject(SI, "INVALID_BACKING_RAW_IMPORT_NAME");
             Stub = addWasmImport(M, R.Stub, "kwfex_backing_raw", ImportName, FT);
@@ -3433,6 +3509,7 @@ public:
     uint64_t GuestV128Loads = 0, GuestV128Stores = 0, GuestBulkCopies = 0, GuestBulkFills = 0;
     uint64_t BackingLoads = 0, BackingStores = 0;
     uint64_t BackingV128Loads = 0, BackingV128Stores = 0;
+    uint64_t BackingV64VectorLoads = 0, BackingV64VectorStores = 0;
     uint64_t BackingBulkCopies = 0, BackingBulkFills = 0;
     for (const FunctionStats &F : Stats) {
       GuestFpLoads += F.GuestFpLoads;
@@ -3449,6 +3526,8 @@ public:
       BackingStores += F.BackingStores;
       BackingV128Loads += F.BackingV128Loads;
       BackingV128Stores += F.BackingV128Stores;
+      BackingV64VectorLoads += F.BackingV64VectorLoads;
+      BackingV64VectorStores += F.BackingV64VectorStores;
       BackingBulkCopies += F.BackingBulkCopies;
       BackingBulkFills += F.BackingBulkFills;
     }
@@ -3466,6 +3545,8 @@ public:
            << " stores=" << BackingStores
            << " v128_loads=" << BackingV128Loads
            << " v128_stores=" << BackingV128Stores
+           << " v64_vector_loads=" << BackingV64VectorLoads
+           << " v64_vector_stores=" << BackingV64VectorStores
            << " memory_copies=" << BackingBulkCopies
            << " memory_fills=" << BackingBulkFills << "\n";
     return PreservedAnalyses::none();

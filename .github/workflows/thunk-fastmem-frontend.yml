@@ -421,7 +421,9 @@ jobs:
             .totals.auto_hoisted_loops >= 10 and
             .totals.guest_loads > 0 and .totals.guest_stores > 0 and
             .totals.backing_raw_v128_loads > 0 and
-            .totals.backing_raw_v128_stores > 0
+            .totals.backing_raw_v128_stores > 0 and
+            .totals.backing_raw_v64_vector_loads > 0 and
+            .totals.backing_raw_v64_vector_stores > 0
           ' "$out/wine-auto-hoist-simd-provenance.json" >/dev/null; then
             echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL vector backing accesses missing' >&2
             jq . "$out/wine-auto-hoist-simd-provenance.json" >&2
@@ -895,8 +897,8 @@ jobs:
               "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat" | wc -l | tr -d '[:space:]' || true)
             printf '%s' "${count:-0}"
           }
-          wat_v128_loads=$(count_wat_ops 'v128\.load([[:space:]]|$)')
-          wat_v128_stores=$(count_wat_ops 'v128\.store([[:space:]]|$)')
+          wat_v128_loads=$(count_wat_ops 'v128\.load[[:alnum:]_]*([[:space:]]|$)')
+          wat_v128_stores=$(count_wat_ops 'v128\.store[[:alnum:]_]*([[:space:]]|$)')
           wat_extract_lanes=$(count_wat_ops '[[:alnum:]_]+\.extract_lane(_[su])?')
           wat_replace_lanes=$(count_wat_ops '[[:alnum:]_]+\.replace_lane')
           echo "WINE_AUTO_E_SIMD_WAT_AUDIT v128_loads=$wat_v128_loads v128_stores=$wat_v128_stores extract_lane=$wat_extract_lanes replace_lane=$wat_replace_lanes"
