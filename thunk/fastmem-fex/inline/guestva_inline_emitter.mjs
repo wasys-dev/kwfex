@@ -32,10 +32,12 @@ export const DEFAULT_BACKING_NAME = "mem";
 
 /* Optional C-callable Group E page-slice intrinsics lowered from kwfex_guestva_raw imports. */
 const RAW_PAGE_SLICE_SPECS = Object.freeze({
-  page_slice_read:  { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
-  page_slice_write: { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
-  page_slice_rw:    { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
-  page_slice_rw3:   { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_read:      { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_write:     { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw:        { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw3:       { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  preflight_read_span:  { params: [0x7e, 0x7e], results: [0x7f] },
+  preflight_write_span: { params: [0x7e, 0x7e], results: [0x7f] },
 });
 
 /* Optional in-place lowered backing-memory intrinsics for authorized Group E C inner loops.
@@ -1999,11 +2001,101 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 12, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
     };
+    const emitPreflightSpan = (isWrite, name) => {
+      /* Zero-extra-import multi-page TLB preflight (preserves C2 #118's exact 12 imports!).
+       * NEVER masks code_flag (1<<63), NEVER performs a racy dummy write/store_u8 probe.
+       * Returns 0 if every 4 KiB page in [va, va+len) is authorized, else negative fault code:
+       *   -1 = ST_UNMAPPED, -2 = ST_PROT, -3 = ST_OVERFLOW, -5 = ST_COW_RO / write-not-in-tlbW,
+       *   -6 = code_flag=1<<63 (SMC slow path required; zero bytes mutated). */
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, ...encS32(isWrite ? -5 : -1), 0x0b] });
+        return;
+      }
+      const tlbGlob = isWrite ? tlbWGlobalIdx : tlbRGlobalIdx;
+      const tlbImp = isWrite ? L.tlbWriteBaseImport : L.tlbReadBaseImport;
+      const notPageMask = ~pageMask;
+      /* params: 0:va(i64) 1:len(i64)
+       * locals: 2:curPage 3:endPage 4:vpn 5:entry 6:tag 7:tlbBase (i64), 8:valid 9:st (i32) */
+      const emitInlineTlbProbe = (onHitBranchDepth) => [
+        0x20, 0x08,
+        0x04, 0x40,
+          0x20, 0x07, 0x42, 0x00, 0x52,
+          0x04, 0x40,
+            0x20, 0x07, 0x20, 0x04, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x05,
+            ...(isMem64 ? [] : [...emitWasm32BoundsCheck(5, 16), 0x04, 0x40]),
+            ...emitBackingAddrPrep(5), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 0x06,
+            0x20, 0x04, 0x51,
+            0x04, 0x40,
+              0x0c, onHitBranchDepth,
+            0x0b,
+            ...(isWrite ? [
+              /* Unmasked code_flag check: NEVER mask bit 63, NEVER write a dummy byte! */
+              0x20, 0x06, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+              0x20, 0x06, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 0x04, 0x51,
+              0x71,
+              0x04, 0x40,
+                ...(cnt ? bumpGlobal(cnt.codeSlowWrites) : []),
+                0x41, ...encS32(-6), 0x0f,
+              0x0b,
+            ] : []),
+            ...(isMem64 ? [] : [0x0b]),
+          0x0b,
+        0x0b,
+      ];
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x23, ...encU32(faultGlobalIdx), 0x6b, 0x0f, 0x0b,
+        0x20, 0x01, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        /* Overflow check: endVa = va + (len - 1); if endVa <u va -> -ST_OVERFLOW (-3) */
+        0x20, 0x00, 0x20, 0x01, 0x42, 0x01, 0x7d, 0x7c, 0x22, 0x03, 0x20, 0x00, 0x54,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+        0x20, 0x00, 0x42, ...encS64(notPageMask), 0x83, 0x21, 0x02,
+        0x20, 0x03, 0x42, ...encS64(notPageMask), 0x83, 0x21, 0x03,
+        ...emitFetchTlb(tlbGlob, tlbImp, 7, 8),
+        0x02, 0x40, /* $done */
+          0x03, 0x40, /* $next */
+            0x02, 0x40, /* $advance */
+              0x20, 0x02, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x04,
+              /* 1. Inline TLB check: jump to $advance (depth 3 on UP64, depth 4 on UP32 due to entry bounds if!) */
+              ...emitInlineTlbProbe(isMem64 ? 3 : 4),
+              /* 2. Miss: read-probe via existing load_u8 (0 extra imports, 0 bytes mutated!) */
+              0x20, 0x02, 0x10, ...encU32(resIdx.load_u8), 0x1a,
+              0x10, ...encU32(resIdx.last_status), 0x22, 0x09,
+              0x04, 0x40,
+                0x20, 0x09, 0x24, ...encU32(faultGlobalIdx),
+                0x41, 0x00, 0x20, 0x09, 0x6b, 0x0f,
+              0x0b,
+              ...(isWrite ? [
+                /* Refresh/re-check write TLB once after read probe; if still not writable, fail closed -5 (0 dummy writes!). */
+                ...emitInlineTlbProbe(isMem64 ? 3 : 4),
+                0x41, ...encS32(-5), 0x0f,
+              ] : []),
+            0x0b, /* end $advance */
+            0x20, 0x02, 0x20, 0x03, 0x51, 0x0d, 0x01, /* if curPage == endPage break $done */
+            0x20, 0x02, 0x42, ...encS64(pageSizeBig), 0x7c, 0x21, 0x02,
+            0x0c, 0x00, /* continue $next */
+          0x0b, /* end $next */
+        0x0b, /* end $done */
+        0x41, 0x00, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 6, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
+    };
     for (const nm of rawImportFuncMap.values()) {
       if (nm === "page_slice_read") emitPSingle(false, nm);
       else if (nm === "page_slice_write") emitPSingle(true, nm);
       else if (nm === "page_slice_rw") emitPRw();
       else if (nm === "page_slice_rw3") emitPRw3();
+      else if (nm === "preflight_read_span") emitPreflightSpan(false, nm);
+      else if (nm === "preflight_write_span") emitPreflightSpan(true, nm);
     }
   }
 
