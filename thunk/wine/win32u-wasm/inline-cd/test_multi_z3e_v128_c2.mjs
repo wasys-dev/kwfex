@@ -1560,6 +1560,138 @@ let clippedStretchUs = null;
   console.log(`H3_CLIPPED_AND_STRETCH_CHECK stretch_cases=4 clipped_ops=4 zero_partial_mutation=true dummy_writes=0 clip8_1call=${c1Us}us clip8_8calls=${c8Us}us`);
 }
 
+/* 4d. H3_SCALED_ALPHA_TRANSPARENT_CHECK: scaled AlphaBlend 8888/32 + scaled TransparentBlt 32 (53 exports)! */
+let scaledAlphaTransOk = false;
+{
+  const PW = 256, PH = 256, PS = PW * 4, PB = PS * PH;
+  const P_DST = 0x00007ffff0000000n, P_SRC = 0x0000555501235000n;
+  const LAST_PAGE = P_DST + 63n * PAGE_SIZE;
+  const dInit = new Uint8Array(PB); fillPattern(dInit, 0x10293847);
+  const sInit = new Uint8Array(PB); fillPattern(sInit, 0x56473829);
+  const dInitSha = sha256(dInit);
+
+  /* Exact Wine DDA winning-source-index helper for verification (matches stretchRef!). */
+  const ddaMap = (dl, sl) => {
+    const p = bresParams(dl, sl);
+    const out = new Int32Array(dl);
+    let d = 0, s = 0, e = p.es;
+    for (let i = 0; i < p.len; i++) {
+      out[d] = s;
+      if (p.st) { d++; if (e > 0) { s++; e += p.a1; } else e += p.a2; }
+      else { s++; if (e > 0) { d++; e += p.a1; } else e += p.a2; }
+    }
+    return out;
+  };
+  const sampleSrcScaled = (srcBuf, sw, sh, dw, dh) => {
+    const xm = ddaMap(dw, sw), ym = ddaMap(dh, sh);
+    const out = new Uint8Array(dw * dh * 4);
+    const s32 = new Uint32Array(srcBuf.buffer, srcBuf.byteOffset, sw * sh);
+    const o32 = new Uint32Array(out.buffer);
+    for (let dy = 0; dy < dh; dy++) {
+      const sy = ym[dy] * sw;
+      const doff = dy * dw;
+      for (let dx = 0; dx < dw; dx++) o32[doff + dx] = s32[sy + xm[dx]];
+    }
+    return out;
+  };
+  const transKey = 0x00a55a3c;
+  const transRef = (dstBuf, srcBuf, npx, key) => {
+    const out = dstBuf.slice();
+    const o32 = new Uint32Array(out.buffer);
+    const s32 = new Uint32Array(srcBuf.buffer, srcBuf.byteOffset, npx);
+    const k = key & 0x00ffffff;
+    for (let i = 0; i < npx; i++) {
+      if ((s32[i] & 0x00ffffff) !== k) o32[i] = s32[i];
+    }
+    return out;
+  };
+
+  const h = new MockHost();
+  h.mapScattered(P_DST, PB); h.mapScattered(P_SRC, PB);
+  const ins = new WebAssembly.Instance(mod, h.imports());
+  const x = ins.exports;
+  x.kwfex_inline_reset_stats();
+  x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+
+  const scaleCases = [
+    [64, 64, 192, 128, "up_64x64_192x128"],
+    [192, 128, 64, 64, "dn_192x128_64x64"],
+    [73, 41, 131, 89, "npot_73x41_131x89"],
+    [64, 64, 64, 64, "eq_64x64"],
+  ];
+  for (const [sw, sh, dw, dh, lbl] of scaleCases) {
+    const sB = sw * sh * 4, dB = dw * dh * 4;
+    const sRaw = sInit.subarray(0, sB).slice();
+    /* Inject explicit transparent color-key pixels inside sRaw (with varying byte 3!). */
+    const s32 = new Uint32Array(sRaw.buffer);
+    for (let i = 0; i < sw * sh; i += 7) s32[i] = (transKey | (((i * 37) & 0xff) << 24)) >>> 0;
+    const dRaw = dInit.subarray(0, dB);
+    const sScaled = (sw === dw && sh === dh) ? sRaw : sampleSrcScaled(sRaw, sw, sh, dw, dh);
+
+    /* 1. blend_stretch_8888 (all 4 branches: AC_SRC_ALPHA ca=255/173, BI_RGB, BI_BITFIELDS!) */
+    for (const [ca, af, comp] of [[255, 1, 0], [173, 1, 0], [173, 0, 0], [173, 0, 3]]) {
+      h.writeBytes(P_DST, dRaw); h.writeBytes(P_SRC, sScaled);
+      assert.equal(x.kwfex_z3e_blend_8888(P_DST, P_SRC, dw, dh, dw * 4, ca, af, comp), 0);
+      const expSha = sha256(h.readBytes(P_DST, dB));
+      h.writeBytes(P_DST, dRaw); h.writeBytes(P_SRC, sRaw);
+      assert.equal(x.kwfex_z3e_blend_stretch_8888(P_DST, dw * 4, P_SRC, sw * 4, dw, dh, sw, sh, ca, af, comp), 0, `blend_stretch_8888 ${lbl} ca=${ca} af=${af} c=${comp}`);
+      assert.equal(sha256(h.readBytes(P_DST, dB)), expSha, `blend_stretch_8888 parity ${lbl} ca=${ca} af=${af} c=${comp}`);
+    }
+
+    /* 2. blend_stretch_32 (RGB888 & BGR888!) */
+    for (const [rs, gs, bs, ca, af] of [[16, 8, 0, 173, 1], [0, 8, 16, 255, 1], [16, 8, 0, 129, 0]]) {
+      h.writeBytes(P_DST, dRaw); h.writeBytes(P_SRC, sScaled);
+      assert.equal(x.kwfex_z3e_blend_32(P_DST, P_SRC, dw, dh, dw * 4, dw * 4, rs, gs, bs, 8, 8, 8, ca, af), 0);
+      const expSha = sha256(h.readBytes(P_DST, dB));
+      h.writeBytes(P_DST, dRaw); h.writeBytes(P_SRC, sRaw);
+      assert.equal(x.kwfex_z3e_blend_stretch_32(P_DST, dw * 4, P_SRC, sw * 4, dw, dh, sw, sh, rs, gs, bs, 8, 8, 8, ca, af), 0, `blend_stretch_32 ${lbl} rs=${rs}`);
+      assert.equal(sha256(h.readBytes(P_DST, dB)), expSha, `blend_stretch_32 parity ${lbl} rs=${rs}`);
+    }
+
+    /* 3. transparent_stretch_32 */
+    const expTrans = sha256(transRef(dRaw, sScaled, dw * dh, transKey));
+    h.writeBytes(P_DST, dRaw); h.writeBytes(P_SRC, sRaw);
+    assert.equal(x.kwfex_z3e_transparent_stretch_32(P_DST, dw * 4, P_SRC, sw * 4, dw, dh, sw, sh, transKey), 0, `transparent_stretch_32 ${lbl}`);
+    assert.equal(sha256(h.readBytes(P_DST, dB)), expTrans, `transparent_stretch_32 parity ${lbl}`);
+  }
+
+  /* Last-row y=255 COW_RO (-5) & code_flag (-6) zero-partial-mutation proofs! */
+  for (const [faultLabel, ovFn, expRc] of [
+    ["COW_RO", (p) => (p === LAST_PAGE ? { cowRo: true } : {}), -5],
+    ["code_flag", (p) => (p === LAST_PAGE ? { codeMarked: true } : {}), -6],
+  ]) {
+    const hf = new MockHost();
+    hf.mapScattered(P_DST, PB, ovFn); hf.mapScattered(P_SRC, PB);
+    hf.writeBytes(P_DST, dInit); hf.writeBytes(P_SRC, sInit);
+    const inf = new WebAssembly.Instance(mod, hf.imports());
+    const fx = inf.exports;
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(hf.tlbRBase, hf.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_blend_stretch_8888(P_DST, PS, P_SRC, 256, 256, 256, 64, 64, 173, 1, 0), expRc, `blend_stretch_8888 ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_blend_stretch_32(P_DST, PS, P_SRC, 256, 256, 256, 64, 64, 16, 8, 0, 8, 8, 8, 173, 1), expRc, `blend_stretch_32 ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_transparent_stretch_32(P_DST, PS, P_SRC, 256, 256, 256, 64, 64, transKey), expRc, `transparent_stretch_32 ${faultLabel}`);
+    assert.equal(sha256(hf.readBytes(P_DST, PB)), dInitSha, `scaled alpha/transparent ${faultLabel} 0 bytes mutated`);
+    assert.equal(hf.storeCalls, 0, `scaled alpha/transparent ${faultLabel} dummy_writes=0`);
+  }
+
+  /* Verify 13-import strict alias rejection on the 3 new scaled ops */
+  const ha = new MockHost();
+  ha.mapScattered(0x00007fffff900000n, 4096);
+  const sOff = ha.pages.get(0x00007fffff900000n).off;
+  ha.pages.set(0x000055555f900000n, { off: sOff, cowRo: false, codeMarked: false });
+  ha.fillTlb(0x000055555f900000n, false);
+  const ia = new WebAssembly.Instance(mod, ha.imports());
+  const ax = ia.exports;
+  ax.kwfex_inline_reset_stats();
+  ax.kwfex_inline_bind_tlb(ha.tlbRBase, ha.tlbWBase, 1);
+  assert.equal(ax.kwfex_z3e_blend_stretch_8888(0x00007fffff900000n, 32, 0x000055555f900010n, 16, 8, 1, 4, 1, 173, 1, 0), 1, "blend_stretch_8888 alias");
+  assert.equal(ax.kwfex_z3e_blend_stretch_32(0x00007fffff900000n, 32, 0x000055555f900010n, 16, 8, 1, 4, 1, 16, 8, 0, 8, 8, 8, 173, 1), 1, "blend_stretch_32 alias");
+  assert.equal(ax.kwfex_z3e_transparent_stretch_32(0x00007fffff900000n, 32, 0x000055555f900010n, 16, 8, 1, 4, 1, transKey), 1, "transparent_stretch_32 alias");
+
+  scaledAlphaTransOk = true;
+  console.log("H3_SCALED_ALPHA_TRANSPARENT_CHECK cases=4 ops=3 zero_partial_mutation=true dummy_writes=0 liveLinuxIntegration=false");
+}
+
 /* 5. V8 mock-TLB report (64x64 & 256x256, clearly labeled v8_mock_tlb_only!) */
 const measure = (fn, wu, it) => {
   for (let i = 0; i < wu; i++) fn();
@@ -1644,6 +1776,7 @@ const report = {
   maxSpanPages: 16,
   atomicPreflightUs,
   clippedStretchUs,
+  scaledAlphaTransOk,
   wasmSizeBytes,
   functionImportCount: fnImports.length,
   statsIndices: { page_slice_hits: IDX_PS_HITS, page_slice_misses: IDX_PS_MISSES },

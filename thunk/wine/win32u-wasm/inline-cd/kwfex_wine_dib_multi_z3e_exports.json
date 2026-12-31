@@ -167,7 +167,19 @@
     },
     "kwfex_z3e_clipped_blend_32": {
       "sig": "(dst_va:i64, src_va:i64, d_stride:i32, s_stride:i32, bounds_w:i32, bounds_h:i32, clips_va:i64, clip_count:i32, r_shift:i32, g_shift:i32, b_shift:i32, r_len:i32, g_len:i32, b_len:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
-      "impl": "single-call multi-clip-rect atomic GDI AlphaBlend 32 RGB/BGR (v128, Phase-1 atomic preflight, 0 partial writes)"
+      "impl": "single-call multi-clip-rect atomic GDI AlphaBlend 32 RGB/BGR (stack-cached <=64 rects, zero duplicate preflight, v128, 0 partial writes)"
+    },
+    "kwfex_z3e_blend_stretch_8888": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, const_alpha:i32, alpha_fmt:i32, src_compression:i32) -> i32",
+      "impl": "scaled GDI AlphaBlend 8888 (exact Wine Bresenham DDA + 256-px stack strip v128 + 1:1 fast path, atomic 2D preflight, 0 partial writes, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blend_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, r_shift:i32, g_shift:i32, b_shift:i32, r_len:i32, g_len:i32, b_len:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "scaled GDI AlphaBlend 32 RGB/BGR (exact Wine Bresenham DDA + 256-px stack strip v128 + 1:1 fast path, atomic 2D preflight, 0 partial writes, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_transparent_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, transparent_color:i32) -> i32",
+      "impl": "scaled GDI TransparentBlt 32 (exact Wine Bresenham DDA + 256-px stack strip v128.bitselect + 1:1 fast path, atomic 2D preflight, 0 partial writes, 0 extract/replace_lane)"
     },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
