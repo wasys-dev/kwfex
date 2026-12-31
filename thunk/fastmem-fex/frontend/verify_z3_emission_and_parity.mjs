@@ -1255,6 +1255,148 @@ function portableOverBench(wasm, layout) {
   };
 }
 
+const PREMUL_COUNT = 1024;
+
+function premulSeed() {
+  const source = new Uint8Array(PREMUL_COUNT * 4);
+  const destination = new Uint8Array(PREMUL_COUNT * 4);
+  const src = new DataView(source.buffer);
+  const dst = new DataView(destination.buffer);
+  for (let i = 0; i < PREMUL_COUNT; i++) {
+    const alpha = (i * 43 + 19) & 0xff;
+    const blue = (i * 17 + 251) & 0xff;
+    const green = (i * 31 + 137) & 0xff;
+    const red = (i * 47 + 73) & 0xff;
+    src.setUint32(i * 4, blue | (green << 8) | (red << 16) | (alpha << 24), true);
+    dst.setUint32(i * 4, (i * 0x9e3779b9) >>> 0, true);
+  }
+  return { source, destination };
+}
+
+function premulExpected(source) {
+  const input = new DataView(source.buffer, source.byteOffset, source.byteLength);
+  const expected = new Uint8Array(source.length);
+  const output = new DataView(expected.buffer);
+  for (let i = 0; i < PREMUL_COUNT; i++) {
+    const pixel = input.getUint32(i * 4, true);
+    const alpha = pixel >>> 24;
+    const channel = (shift) => Math.floor((((pixel >>> shift) & 255) * alpha + 127) / 255);
+    output.setUint32(i * 4,
+      (channel(0) | (channel(8) << 8) | (channel(16) << 16) | (alpha << 24)) >>> 0,
+      true);
+  }
+  return expected;
+}
+
+function preparePremul(host, instance, { alias = false } = {}) {
+  const srcBase = 0x97_0000_0000n;
+  const dstBase = 0x97_0001_0000n;
+  const { source, destination } = premulSeed();
+  host.mapRange(srcBase, source.length);
+  if (alias) {
+    host.mapPage(srcBase);
+    host.mapAliasPage(dstBase, srcBase);
+  } else {
+    host.mapRange(dstBase, destination.length);
+  }
+  host.writeGuest(srcBase, source);
+  if (!alias) host.writeGuest(dstBase, destination);
+  return {
+    srcBase,
+    dstBase,
+    source,
+    destination: alias ? source : destination,
+    expected: premulExpected(source),
+    run: () => instance.exports.kwfex_guestva_premul_alpha_u32(
+      dstBase, srcBase, PREMUL_COUNT),
+    output: () => host.readGuest(dstBase, source.length),
+    reset: () => {
+      host.writeGuest(srcBase, source);
+      if (!alias) host.writeGuest(dstBase, destination);
+    },
+  };
+}
+
+function premulRun(wasm, layout, forD, scenario = "normal") {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, forD);
+  const prepared = preparePremul(host, instance,
+    { alias: scenario === "same-physical-alias" });
+  if (scenario === "code-flag") host.markCodePage(prepared.dstBase);
+  if (scenario === "cow-ro") host.setWritable(prepared.dstBase, false);
+  host.primeRange(prepared.srcBase, prepared.source.length,
+                  { read: true, write: false });
+  host.primeRange(prepared.dstBase, prepared.destination.length,
+                  { read: true, write: true });
+  instance.exports.kwfex_inline_reset_stats?.();
+  let trapped = false;
+  try { prepared.run(); } catch { trapped = true; }
+  const output = prepared.output();
+  const sliceHits = forD ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
+  const sliceMisses = forD ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_MISSES)) : 0;
+  const directWrites = forD ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_WRITE_HITS)) : 0;
+  const codeSlow = forD ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_CODE_SLOW_WRITES)) : 0;
+  if (scenario === "normal") {
+    same(output, prepared.expected, "ordinary-C premul-alpha expected output");
+  } else if (scenario === "same-physical-alias") {
+    same(output, prepared.expected, "premul-alpha same-physical-alias checked fallback");
+    ensure(sliceHits === 0 && sliceMisses > 0,
+      `premul alias must reject page slice: hits=${sliceHits} misses=${sliceMisses}`);
+  } else if (scenario === "code-flag") {
+    same(output, prepared.expected, "premul-alpha code-flag checked fallback");
+    ensure(sliceHits === 0 && sliceMisses > 0 && codeSlow > 0 && directWrites === 0,
+      `premul code-flag evidence: hits=${sliceHits} misses=${sliceMisses} codeSlow=${codeSlow} directWrites=${directWrites}`);
+  } else if (scenario === "cow-ro") {
+    same(output, prepared.destination, "premul-alpha COW_RO preserves bytes");
+    ensure(trapped && sliceHits === 0 && sliceMisses > 0,
+      `premul COW_RO must fault without slice: trapped=${trapped} hits=${sliceHits} misses=${sliceMisses}`);
+  }
+  return {
+    digest: sha256(output),
+    callbacks: host.loadCalls + host.storeCalls,
+    page_slice_hits: sliceHits,
+    page_slice_misses: sliceMisses,
+    code_slow_writes: codeSlow,
+    direct_write_hits: directWrites,
+  };
+}
+
+function premulBench(wasm, layout) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, true);
+  const prepared = preparePremul(host, instance);
+  host.primeRange(prepared.srcBase, prepared.source.length,
+                  { read: true, write: false });
+  host.primeRange(prepared.dstBase, prepared.destination.length,
+                  { read: true, write: true });
+  const warmupRuns = 30;
+  const sampleCount = 9;
+  const iterationsPerSample = 20;
+  prepared.run();
+  const firstDigest = sha256(prepared.output());
+  same(prepared.output(), prepared.expected, "premul-alpha first-call expected output");
+  prepared.reset();
+  for (let i = 0; i < warmupRuns; i++) prepared.run();
+  const before = host.loadCalls + host.storeCalls;
+  const samples = [];
+  for (let sample = 0; sample < sampleCount; sample++) {
+    const start = performance.now();
+    for (let iteration = 0; iteration < iterationsPerSample; iteration++) prepared.run();
+    samples.push(((performance.now() - start) * 1000) / iterationsPerSample);
+  }
+  const sorted = [...samples].sort((a, b) => a - b);
+  return {
+    median_us: sorted[Math.floor(sorted.length / 2)],
+    min_us: sorted[0],
+    warmup_runs: warmupRuns,
+    sample_count: sampleCount,
+    iterations_per_sample: iterationsPerSample,
+    callback_delta: host.loadCalls + host.storeCalls - before,
+    first_digest: firstDigest,
+    digest: sha256(prepared.output()),
+  };
+}
+
 function autoMainRun(wasm, layout, forD) {
   const host = new GuestMemory(layout);
   const instance = instantiate(wasm, host, forD);
@@ -1673,7 +1815,56 @@ same(portableD0Bench.digest, portableAutoBench.digest,
 same(portableD0Bench.digest, portableSimdBench.digest,
      "portable D0/AUTO_E_SIMD repeated-composition parity");
 console.log(`PORTABLE_OVER_V8_MOCK_TLB label=v8_mock_tlb_only liveLinuxIntegration=false pixels=${PORTABLE_OVER_COUNT} warmup=${portableD0Bench.warmup_runs} samples=${portableD0Bench.sample_count} iterations_per_sample=${portableD0Bench.iterations_per_sample} d0_us=${portableD0Bench.median_us.toFixed(3)} auto_e_scalar_us=${portableAutoBench.median_us.toFixed(3)} auto_e_simd_us=${portableSimdBench.median_us.toFixed(3)} scalar_speedup=${(portableD0Bench.median_us / portableAutoBench.median_us).toFixed(3)} simd_speedup=${(portableD0Bench.median_us / portableSimdBench.median_us).toFixed(3)} warm_0_c_calls=true all_sha256_parity=true`);
+const portableSimdVsScalar = portableAutoBench.median_us / portableSimdBench.median_us;
+console.log(`PORTABLE_OVER_AUTO_SIMD_VS_SCALAR=OBSERVED speedup=${portableSimdVsScalar.toFixed(3)} lane_scalarization=audited_after_emit`);
 console.log("PORTABLE_OVER_C_AUTO_HOIST_SIMD=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 remaining_raw_imports=0 fail_closed=1 v8_mock_tlb_only=1 liveLinuxIntegration=false");
+
+const premulC = premulRun(portableOverD0.c, up64Layout, false);
+const premulD0_64 = premulRun(portableOverD0.d64, up64Layout, true);
+const premulD0_32 = premulRun(portableOverD0.d32, up32Layout, true);
+const premulE64 = premulRun(portableOverAuto.d64, up64Layout, true);
+const premulE32 = premulRun(portableOverAuto.d32, up32Layout, true);
+const premulSimd64 = premulRun(portableOverAutoSimd.d64, up64Layout, true);
+const premulSimd32 = premulRun(portableOverAutoSimd.d32, up32Layout, true);
+for (const [label, result] of [
+  ["premul Mode C", premulC], ["premul D0 UP64", premulD0_64],
+  ["premul D0 UP32", premulD0_32], ["premul AUTO_E UP64", premulE64],
+  ["premul AUTO_E UP32", premulE32], ["premul AUTO_E_SIMD UP64", premulSimd64],
+  ["premul AUTO_E_SIMD UP32", premulSimd32],
+]) {
+  same(premulC.digest, result.digest, `${label} bit-exact parity`);
+  ensure(result.callbacks === 0 || label === "premul Mode C",
+    `${label} warmed path unexpectedly called host callbacks`);
+}
+for (const [label, result] of [["AUTO_E UP64", premulE64], ["AUTO_E UP32", premulE32],
+                               ["AUTO_E_SIMD UP64", premulSimd64],
+                               ["AUTO_E_SIMD UP32", premulSimd32]]) {
+  ensure(result.page_slice_hits > 0,
+    `premul ${label} did not execute a successful page slice`);
+}
+const premulFallbackRows = [];
+for (const [variant, moduleBytes] of [["auto", portableOverAuto],
+                                      ["auto-simd", portableOverAutoSimd]]) {
+  for (const [width, layout] of [["UP64", up64Layout], ["UP32", up32Layout]]) {
+    for (const scenario of ["code-flag", "cow-ro", "same-physical-alias"]) {
+      premulFallbackRows.push({ variant, width, scenario,
+        ...premulRun(moduleBytes[`d${width === "UP64" ? 64 : 32}`], layout, true, scenario) });
+    }
+  }
+}
+console.log("PORTABLE_PREMUL_ALPHA_AUTO_E_FALLBACK=PASS variants=scalar,simd widths=UP32,UP64 cases=code_flag,cow_ro,same_physical_alias slice_alias_hits=0");
+const premulD0Bench = premulBench(portableOverD0.d64, up64Layout);
+const premulAutoBench = premulBench(portableOverAuto.d64, up64Layout);
+const premulSimdBench = premulBench(portableOverAutoSimd.d64, up64Layout);
+for (const [label, bench] of [["D0", premulD0Bench], ["AUTO_E", premulAutoBench],
+                              ["AUTO_E_SIMD", premulSimdBench]]) {
+  same(premulC.digest, bench.first_digest, `premul ${label} first output parity`);
+  ensure(bench.callback_delta === 0, `premul ${label} warm benchmark callbacks must be zero`);
+}
+same(premulD0Bench.digest, premulAutoBench.digest, "premul repeated D0/AUTO_E parity");
+same(premulD0Bench.digest, premulSimdBench.digest, "premul repeated D0/AUTO_E_SIMD parity");
+console.log(`PORTABLE_PREMUL_ALPHA_V8_MOCK_TLB label=v8_mock_tlb_only liveLinuxIntegration=false pixels=${PREMUL_COUNT} warmup=${premulD0Bench.warmup_runs} samples=${premulD0Bench.sample_count} iterations_per_sample=${premulD0Bench.iterations_per_sample} d0_us=${premulD0Bench.median_us.toFixed(3)} auto_e_scalar_us=${premulAutoBench.median_us.toFixed(3)} auto_e_simd_us=${premulSimdBench.median_us.toFixed(3)} scalar_speedup=${(premulD0Bench.median_us / premulAutoBench.median_us).toFixed(3)} simd_speedup=${(premulD0Bench.median_us / premulSimdBench.median_us).toFixed(3)} warm_0_c_calls=true all_sha256_parity=true`);
+console.log("PORTABLE_PREMUL_ALPHA_C_AUTO_HOIST_SIMD=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 remaining_raw_imports=0 fail_closed=1 v8_mock_tlb_only=1 liveLinuxIntegration=false");
 console.log("WINE_BLEND_32_MODE_C_D0_AUTO_E_PARITY=PASS rect=64x64 up32=1 up64=1 code_flag=1 cow_ro=1 same_physical_alias=1 pixel_math_changes=0");
 console.log("WINE_SOLID_COPY_MODE_C_D0_AUTO_E_SIMD_PARITY=PASS rect=64x64 up32=1 up64=1 code_flag=1 cow_ro=1 copy_alias=1 pixel_math_changes=0");
 console.log("WINE_AUTO_E_GROUP_E=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");
@@ -1781,9 +1972,37 @@ const report = {
       auto_e_simd_us: portableSimdBench.median_us,
       scalar_speedup: portableD0Bench.median_us / portableAutoBench.median_us,
       simd_speedup: portableD0Bench.median_us / portableSimdBench.median_us,
+      simd_vs_scalar_speedup: portableSimdVsScalar,
       warmup_runs: portableD0Bench.warmup_runs,
       sample_count: portableD0Bench.sample_count,
       iterations_per_sample: portableD0Bench.iterations_per_sample,
+      warm_0_c_calls: true,
+      sha256_parity: true,
+    },
+  },
+  portable_premul_alpha_auto_hoist_simd: {
+    source: "guestva_portable_over_case.c",
+    source_sha256: sha256(readFileSync(new URL("./guestva_portable_over_case.c", import.meta.url))),
+    pixel_count: PREMUL_COUNT,
+    mode_c_sha256: premulC.digest,
+    mode_d0_up64_sha256: premulD0_64.digest,
+    mode_d0_up32_sha256: premulD0_32.digest,
+    auto_e_up64_sha256: premulE64.digest,
+    auto_e_up32_sha256: premulE32.digest,
+    auto_e_simd_up64_sha256: premulSimd64.digest,
+    auto_e_simd_up32_sha256: premulSimd32.digest,
+    fallback_cases: premulFallbackRows,
+    v8_mock_tlb_microbench_only: {
+      label: "v8_mock_tlb_only",
+      liveLinuxIntegration: false,
+      d0_us: premulD0Bench.median_us,
+      auto_e_scalar_us: premulAutoBench.median_us,
+      auto_e_simd_us: premulSimdBench.median_us,
+      scalar_speedup: premulD0Bench.median_us / premulAutoBench.median_us,
+      simd_speedup: premulD0Bench.median_us / premulSimdBench.median_us,
+      warmup_runs: premulD0Bench.warmup_runs,
+      sample_count: premulD0Bench.sample_count,
+      iterations_per_sample: premulD0Bench.iterations_per_sample,
       warm_0_c_calls: true,
       sha256_parity: true,
     },

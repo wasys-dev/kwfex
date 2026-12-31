@@ -335,9 +335,10 @@ jobs:
             .totals.auto_hoisted_loops >= 5 and
             .totals.guest_loads > 0 and .totals.guest_stores > 0 and
             .totals.backing_raw_v128_loads > 0 and
-            .totals.backing_raw_v128_stores > 0
+            .totals.backing_raw_v128_stores > 0 and
+            .totals.backing_raw_memory_copies > 0
           ' "$out/wine-auto-hoist-simd-provenance.json" >/dev/null; then
-            echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL Group E did not hoist and lower vector backing accesses' >&2
+            echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL vector backing accesses or pure-copy bulk lowering missing' >&2
             jq . "$out/wine-auto-hoist-simd-provenance.json" >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
             cat "$out/wine-auto-hoist-simd-lower.log" >&2
@@ -351,6 +352,12 @@ jobs:
               exit 1
             fi
           done
+          if ! grep -Fq 'KWFEX_GUESTVA_AUTO_HOIST_BULK_COPY fn=kwfex_wine_copy_rect_32 ' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'WINE_COPY_BULK_LOWERING=FAIL validated pure-copy loop was not lowered to backing bulk copy' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
           for loop in for.body85.i for.body122.i; do
             if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_8888 loop=$loop " \
               "$out/wine-auto-hoist-simd.log"; then
@@ -372,7 +379,7 @@ jobs:
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
-          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS loops=5 blend_8888=2 blend_32=1 solid_32=1 copy_rect_32=1'
+          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS loops=5 blend_8888=2 blend_32=1 solid_32=1 copy_rect_32=1 copy_bulk=1'
           vector_memory_ops=$(grep -E -c ' (load|store) <(16 x i8|8 x i16|4 x i32|2 x i64|4 x float|2 x double)>' \
             "$out/wine-auto-hoist-simd-backing.ll" || true)
           printf '%s\n' "$vector_memory_ops" > "$out/wine-auto-hoist-simd-vector-memory-ops.txt"
@@ -578,6 +585,7 @@ jobs:
               -o "$RUNNER_TEMP/portable-over-$variant.o"
             wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
               -z stack-size=65536 --export=kwfex_guestva_portable_over_u32 \
+              --export=kwfex_guestva_premul_alpha_u32 \
               "$RUNNER_TEMP/portable-over-$variant.o" \
               -o "$RUNNER_TEMP/portable-over-$variant-placeholders.wasm"
           done
@@ -645,6 +653,24 @@ jobs:
             "$out/portable-over-auto-marked.wasm" \
             "$out/portable-over-auto-simd-marked.wasm" "$out"
           wasm2wat --enable-all --generate-names \
+            "$out/portable-over-auto-simd-mode-d-up64.wasm" \
+            -o "$out/portable-over-auto-simd-mode-d-up64.wat"
+          node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
+            "$out/portable-over-auto-simd-mode-d-up64.wat" \
+            "$out/portable-over-function-simd-audit.json" \
+            kwfex_guestva_portable_over_u32 kwfex_guestva_premul_alpha_u32
+          if ! jq -e '
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.simd_vs_scalar_speedup >= 1.5 and
+            .wine_auto_hoist.copy_rect_32_v8_mock_tlb_microbench_only.auto_e_simd_us <=
+              .wine_auto_hoist.copy_rect_32_v8_mock_tlb_microbench_only.auto_e_us
+          ' "$out/guestva-c1-z3-cross-check.json" >/dev/null; then
+            echo 'GUESTVA_SIMD_PERF_GATE=FAIL portable-over must reach 1.5x scalar and copy must not regress scalar' >&2
+            jq '{portable_over: .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only, copy_rect_32: .wine_auto_hoist.copy_rect_32_v8_mock_tlb_microbench_only}' \
+              "$out/guestva-c1-z3-cross-check.json" >&2
+            exit 1
+          fi
+          echo 'GUESTVA_SIMD_PERF_GATE=PASS portable_over_scalar_speedup_ge_1_5=1 copy_rect_32_simd_not_slower=1'
+          wasm2wat --enable-all --generate-names \
             "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm" \
             -o "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat"
           node --check thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs
@@ -688,6 +714,7 @@ jobs:
           test -s "$out/wine-auto-hoist-mode-d-up64-c2.json"
           test -s "$out/wine-auto-hoist-simd-mode-d-up64-c2.json"
           test -s "$out/wine-auto-hoist-simd-function-audit.json"
+          test -s "$out/portable-over-function-simd-audit.json"
           test -s "$out/portable-over-auto-simd-mode-d-up64.wasm"
           test -s "$out/portable-over-auto-simd-mode-d-up32.wasm"
           test -s "$out/portable-over-auto-mode-d-up64.wasm"
