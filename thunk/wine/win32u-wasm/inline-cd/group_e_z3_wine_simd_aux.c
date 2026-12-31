@@ -5862,3 +5862,359 @@ int32_t kwfex_z3e_gradient_fill_rect_32(
   if (mode != 0 && mode != 1) return 2;
   return kwfex_z3e_gradient_rect_32(dst_va, d_stride, w, h, c0_bgra, c1_bgra, mode);
 }
+
+/* Clipped integer Bresenham line segment onto 32-bit dst (exact H/V fast paths +
+ * two-phase page-deduped atomic fault-before-write on general diagonal/steep lines!). */
+static inline int32_t cs_outcode(int64_t x, int64_t y, int64_t max_x, int64_t max_y) {
+  int32_t c = 0;
+  if (x < 0) c |= 1; else if (x > max_x) c |= 2;
+  if (y < 0) c |= 4; else if (y > max_y) c |= 8;
+  return c;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_line_bresenham_32(
+    uint64_t dst_va, int32_t d_stride,
+    int32_t bounds_w, int32_t bounds_h,
+    int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+    uint32_t color) {
+  if (bounds_w < 0 || bounds_h < 0 || (d_stride & 3) != 0) return 2;
+  if (bounds_w == 0 || bounds_h == 0) return 0;
+  const int64_t max_x = (int64_t)bounds_w - 1;
+  const int64_t max_y = (int64_t)bounds_h - 1;
+  if ((x0 < 0 && x1 < 0) || (x0 > max_x && x1 > max_x) ||
+      (y0 < 0 && y1 < 0) || (y0 > max_y && y1 > max_y)) return 0;
+
+  /* Fast path 1: horizontal segment -> full v128 / back_fill_b span */
+  if (y0 == y1) {
+    if (y0 < 0 || y0 > max_y) return 0;
+    int64_t lx = x0 < x1 ? (int64_t)x0 : (int64_t)x1;
+    int64_t rx = x0 > x1 ? (int64_t)x0 : (int64_t)x1;
+    if (lx < 0) lx = 0;
+    if (rx > max_x) rx = max_x;
+    if (lx > rx) return 0;
+    const int32_t len = (int32_t)(rx - lx + 1);
+    const uint64_t dva = dst_va + (uint64_t)((int64_t)y0 * (int64_t)d_stride + lx * 4);
+    const int32_t prc = gva_preflight_rect_write(dva, (int64_t)d_stride, len * 4, 1);
+    if (prc < 0) return prc;
+    return solid_32_v128_nopf(dva, len, 1, d_stride, color);
+  }
+  /* Fast path 2: vertical segment */
+  if (x0 == x1) {
+    if (x0 < 0 || x0 > max_x) return 0;
+    int64_t ty = y0 < y1 ? (int64_t)y0 : (int64_t)y1;
+    int64_t by = y0 > y1 ? (int64_t)y0 : (int64_t)y1;
+    if (ty < 0) ty = 0;
+    if (by > max_y) by = max_y;
+    if (ty > by) return 0;
+    const int32_t len = (int32_t)(by - ty + 1);
+    const uint64_t dva = dst_va + (uint64_t)(ty * (int64_t)d_stride + (int64_t)x0 * 4);
+    const int32_t prc = gva_preflight_rect_write(dva, (int64_t)d_stride, 4, len);
+    if (prc < 0) return prc;
+    for (int32_t y = 0; y < len; ++y) {
+      uint64_t doff = 0;
+      const uint64_t pva = dva + (uint64_t)((int64_t)y * (int64_t)d_stride);
+      if (gva_ps_write_span(pva, 4, &doff) < 4) return 1;
+      back_store_u32(doff, color);
+    }
+    return 0;
+  }
+
+  /* Cohen-Sutherland trivial reject/clip only when endpoints lie outside bounds
+   * (keeps in-bounds lines 100% untouched & guards huge out-of-range coordinates!). */
+  int64_t cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;
+  int32_t c0 = cs_outcode(cx0, cy0, max_x, max_y);
+  int32_t c1 = cs_outcode(cx1, cy1, max_x, max_y);
+  if ((c0 | c1) != 0) {
+    for (int iter = 0; iter < 16; ++iter) {
+      if ((c0 | c1) == 0) break;
+      if ((c0 & c1) != 0) return 0;
+      const int32_t out = c0 ? c0 : c1;
+      int64_t nx = 0, ny = 0;
+      const int64_t ddx = cx1 - cx0, ddy = cy1 - cy0;
+      if (out & 8) { nx = cx0 + (ddx * (max_y - cy0)) / ddy; ny = max_y; }
+      else if (out & 4) { nx = cx0 + (ddx * (0 - cy0)) / ddy; ny = 0; }
+      else if (out & 2) { ny = cy0 + (ddy * (max_x - cx0)) / ddx; nx = max_x; }
+      else { ny = cy0 + (ddy * (0 - cx0)) / ddx; nx = 0; }
+      if (out == c0) { cx0 = nx; cy0 = ny; c0 = cs_outcode(cx0, cy0, max_x, max_y); }
+      else { cx1 = nx; cy1 = ny; c1 = cs_outcode(cx1, cy1, max_x, max_y); }
+    }
+    if ((c0 | c1) != 0) return 0;
+  }
+
+  const int64_t dx = cx1 >= cx0 ? (cx1 - cx0) : (cx0 - cx1);
+  const int64_t dy = cy1 >= cy0 ? (cy1 - cy0) : (cy0 - cy1);
+  const int64_t sx = cx0 < cx1 ? 1 : -1;
+  const int64_t sy = cy0 < cy1 ? 1 : -1;
+
+  /* Phase 1: page-deduped atomic write preflight across exact Bresenham path (0 partial writes!). */
+  {
+    int64_t px = cx0, py = cy0, err = dx - dy;
+    uint64_t last_vpn = UINT64_MAX;
+    for (;;) {
+      if (px >= 0 && px <= max_x && py >= 0 && py <= max_y) {
+        const uint64_t pva = dst_va + (uint64_t)(py * (int64_t)d_stride + px * 4);
+        const uint64_t vpn = pva >> 12;
+        if (vpn != last_vpn) {
+          const int32_t prc = gva_preflight_write_span(pva, 4);
+          if (prc < 0) return prc;
+          last_vpn = vpn;
+        }
+      }
+      if (px == cx1 && py == cy1) break;
+      const int64_t e2 = err * 2;
+      if (e2 > -dy) { err -= dy; px += sx; }
+      if (e2 < dx) { err += dx; py += sy; }
+    }
+  }
+
+  /* Phase 2: render exact Bresenham path with single-page cached translation. */
+  {
+    int64_t px = cx0, py = cy0, err = dx - dy;
+    uint64_t cached_vpn = UINT64_MAX, cached_base = 0;
+    for (;;) {
+      if (px >= 0 && px <= max_x && py >= 0 && py <= max_y) {
+        const uint64_t pva = dst_va + (uint64_t)(py * (int64_t)d_stride + px * 4);
+        const uint64_t vpn = pva >> 12;
+        const uint64_t page_off = pva & UINT64_C(0xfff);
+        if (vpn != cached_vpn || page_off > UINT64_C(0xffc)) {
+          uint64_t off = 0;
+          if (gva_ps_write_span(pva, 4, &off) < 4) return 1;
+          back_store_u32(off, color);
+          if (page_off <= UINT64_C(0xffc)) {
+            cached_vpn = vpn;
+            cached_base = off - page_off;
+          }
+        } else {
+          back_store_u32(cached_base + page_off, color);
+        }
+      }
+      if (px == cx1 && py == cy1) break;
+      const int64_t e2 = err * 2;
+      if (e2 > -dy) { err -= dy; px += sx; }
+      if (e2 < dx) { err += dx; py += sy; }
+    }
+  }
+  return 0;
+}
+
+/* Filled rounded rectangle (w, h, rx, ry, fill_color) using exact int64 ellipse insets +
+ * pure v128/back_fill_b horizontal spans + upfront atomic 2D preflight. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_roundrect_fill_32(
+    uint64_t dst_va, int32_t d_stride,
+    int32_t w, int32_t h, int32_t rx, int32_t ry,
+    uint32_t fill_color) {
+  if (w <= 0 || h <= 0 || rx < 0 || ry < 0 ||
+      (int64_t)w > (INT32_MAX / 4) || (d_stride & 3) != 0) return 2;
+  const int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, w * 4, h);
+  if (prc < 0) return prc;
+  if (rx > w / 2) rx = w / 2;
+  if (ry > h / 2) ry = h / 2;
+  if (rx == 0 || ry == 0) {
+    return solid_32_v128_nopf(dst_va, w, h, d_stride, fill_color);
+  }
+  const int64_t rx2 = (int64_t)rx * (int64_t)rx;
+  const int64_t ry2 = (int64_t)ry * (int64_t)ry;
+  const int64_t rhs = rx2 * ry2;
+  for (int32_t y = 0; y < h; ++y) {
+    int32_t dy = 0;
+    if (y < ry) dy = ry - y;
+    else if (y >= h - ry) dy = y - (h - 1 - ry);
+    int32_t inset = 0;
+    if (dy > 0) {
+      const int64_t dy2_rx2 = (int64_t)dy * (int64_t)dy * rx2;
+      while (inset < rx) {
+        const int64_t dx = (int64_t)(rx - inset);
+        if (dx * dx * ry2 + dy2_rx2 <= rhs) break;
+        ++inset;
+      }
+    }
+    const int32_t span_w = w - 2 * inset;
+    if (span_w > 0) {
+      const uint64_t dva = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride + (int64_t)inset * 4);
+      const int32_t rc = solid_32_v128_nopf(dva, span_w, 1, d_stride, fill_color);
+      if (rc != 0) return rc;
+    }
+  }
+  return 0;
+}
+
+static inline uint32_t blend_565_ca_scalar(uint32_t dpx, uint32_t s16, uint32_t ca) {
+  const uint32_t r5 = (s16 >> 11) & 0x1fu, g6 = (s16 >> 5) & 0x3fu, b5 = s16 & 0x1fu;
+  const uint32_t sr = (r5 << 3) | (r5 >> 2), sg = (g6 << 2) | (g6 >> 4), sb = (b5 << 3) | (b5 >> 2);
+  const uint32_t ica = 255u - ca;
+  const uint32_t rb = (sb * ca + (dpx & 0xffu) * ica + 127u) / 255u;
+  const uint32_t rg = (sg * ca + ((dpx >> 8) & 0xffu) * ica + 127u) / 255u;
+  const uint32_t rr = (sr * ca + ((dpx >> 16) & 0xffu) * ica + 127u) / 255u;
+  return rb | (rg << 8) | (rr << 16);
+}
+
+/* Direct RGB565 16-bit source + constant alpha (0..255) blended onto 32-bit XRGB8888 dst.
+ * Uses canonical gva_dual_cursor_t (2:1) + 8 px/iter pure i16x8 SIMD (zero intermediate buffer!). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_blend_565_to_8888_32(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src565_va, int32_t s_stride,
+    int32_t w, int32_t h, uint32_t const_alpha) {
+  if (w <= 0 || h <= 0 || const_alpha > 255u ||
+      (int64_t)w > (INT32_MAX / 4) || (d_stride & 3) != 0 || (s_stride & 1) != 0) return 2;
+  const int32_t d_rb = w * 4, s_rb = w * 2;
+  int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, d_rb, h);
+  if (prc < 0) return prc;
+  prc = gva_preflight_rect_read(src565_va, (int64_t)s_stride, s_rb, h);
+  if (prc < 0) return prc;
+  const v128_t vca = wasm_i16x8_splat((int16_t)const_alpha);
+  const v128_t vica = wasm_i16x8_splat((int16_t)(255u - const_alpha));
+  const v128_t vmask_rgb = wasm_i32x4_splat(0x00ffffff);
+  const int32_t is_contig = (d_stride == d_rb && s_stride == s_rb && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t rpx = is_contig ? w * h : w;
+  for (int32_t y = 0; y < rows; ++y) {
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src565_va + (uint64_t)((int64_t)y * (int64_t)s_stride));
+    int32_t rem_px = rpx;
+    while (rem_px > 0) {
+      const int32_t d_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t s_req = rem_px > 32768 ? 65536 : rem_px * 2;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 4, s_req, 2);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
+        uint64_t d0 = 0, s0 = 0, s1 = 0;
+        if (gva_ps_write(dc.d_va, 4, &d0) < 4) return 1;
+        if (gva_ps_read(dc.s_va, 1, &s0) < 1 || gva_ps_read(dc.s_va + 1u, 1, &s1) < 1) return 1;
+        if ((d0 + 4u > s0 && s0 + 1u > d0) || (d0 + 4u > s1 && s1 + 1u > d0)) return 1;
+        const uint32_t s16 = back_load_u8(s0) | (back_load_u8(s1) << 8);
+        back_store_u32(d0, blend_565_ca_scalar(back_load_u32(d0), s16, const_alpha));
+        dc.d_va += 4u; dc.s_va += 2u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
+        continue;
+      }
+      int32_t c_px = dc.d_rem >> 2;
+      if ((dc.s_rem >> 1) < c_px) c_px = dc.s_rem >> 1;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
+      int32_t x = 0;
+      for (; x + 8 <= c_px; x += 8) {
+        const v128_t svec = back_load_v128(s + (uint64_t)(x * 2));
+        const v128_t s03 = expand_565_x4(wasm_u32x4_extend_low_u16x8(svec), 11, 5, 0);
+        const v128_t s47 = expand_565_x4(wasm_u32x4_extend_high_u16x8(svec), 11, 5, 0);
+        const uint64_t da0 = d + (uint64_t)(x * 4), da1 = da0 + 16u;
+        const v128_t d03 = back_load_v128(da0), d47 = back_load_v128(da1);
+        const v128_t r01 = div255_round_u16x8(wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(s03), vca),
+            wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(d03), vica)));
+        const v128_t r23 = div255_round_u16x8(wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(s03), vca),
+            wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(d03), vica)));
+        const v128_t r45 = div255_round_u16x8(wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(s47), vca),
+            wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(d47), vica)));
+        const v128_t r67 = div255_round_u16x8(wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(s47), vca),
+            wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(d47), vica)));
+        back_store_v128(da0, wasm_v128_and(wasm_u8x16_narrow_i16x8(r01, r23), vmask_rgb));
+        back_store_v128(da1, wasm_v128_and(wasm_u8x16_narrow_i16x8(r45, r67), vmask_rgb));
+      }
+      for (; x < c_px; ++x) {
+        const uint64_t da = d + (uint64_t)(x * 4);
+        back_store_u32(da, blend_565_ca_scalar(back_load_u32(da), back_load_u16(s + (uint64_t)(x * 2)), const_alpha));
+      }
+      gva_dc_advance(&dc, c_px * 4, c_px * 2);
+      rem_px -= c_px;
+    }
+  }
+  return 0;
+}
+
+__attribute__((noinline))
+static int32_t dda_sample_row16_chunk(
+    uint64_t s_row_va, int32_t src_w, z3e_dda_t *hp,
+    uint16_t *out, int32_t count,
+    uint64_t d_off, uint64_t d_end) {
+  uint64_t cur_va = 0, cur_off = 0;
+  int32_t cur_len = 0;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t k = 0; k < count; ++k) {
+    int32_t sx = z3e_dda_next_src(hp);
+    if (sx < 0) sx = 0;
+    else if (sx >= src_w) sx = src_w - 1;
+    const uint64_t pva = s_row_va + (uint64_t)(uint32_t)sx * UINT64_C(2);
+    if (cur_len == 0 || pva < cur_va || pva + 2u > cur_va + (uint64_t)(uint32_t)cur_len) {
+      const int32_t rem_b = (src_w - sx) * 2;
+      const int32_t req = rem_b > 65536 ? 65536 : rem_b;
+      uint64_t off = 0;
+      const int32_t got = gva_ps_read_span(pva, req, &off);
+      if (got >= 2) {
+        if (d_end > off && off + (uint64_t)(uint32_t)got > d_off) return 1;
+        cur_va = pva; cur_off = off; cur_len = got;
+      } else {
+        uint64_t b0 = 0, b1 = 0;
+        if (gva_ps_read_span(pva, 1, &b0) < 1 || gva_ps_read_span(pva + 1u, 1, &b1) < 1) return -1;
+        if ((d_end > b0 && b0 + 1u > d_off) || (d_end > b1 && b1 + 1u > d_off)) return 1;
+        out[k] = (uint16_t)(back_load_u8(b0) | (back_load_u8(b1) << 8));
+        continue;
+      }
+    }
+    out[k] = (uint16_t)back_load_u16(cur_off + (pva - cur_va));
+  }
+  return 0;
+}
+
+/* Direct nearest-neighbor scaled RGB565 16-bit source -> 32-bit XRGB8888 dst.
+ * Uses exact Wine Bresenham DDA + 256-px stack strip + 8 px/iter expand_565_x4 v128. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_stretch_565_to_8888_32(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src565_va, int32_t s_stride,
+    int32_t dst_w, int32_t dst_h, int32_t src_w, int32_t src_h) {
+  if (dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
+      (int64_t)dst_w > (INT32_MAX / 4) || (int64_t)src_w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 1) != 0) return 2;
+  int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, dst_w * 4, dst_h);
+  if (prc < 0) return prc;
+  prc = gva_preflight_rect_read(src565_va, (int64_t)s_stride, src_w * 2, src_h);
+  if (prc < 0) return prc;
+  if (dst_w == src_w && dst_h == src_h) {
+    return kwfex_z3e_convert_565_to_8888_v128(dst_va, src565_va, dst_w, dst_h, d_stride, s_stride, 11, 5, 0);
+  }
+  _Alignas(16) uint16_t srow[256];
+  z3e_dda_t vp;
+  z3e_dda_init(&vp, dst_h, src_h);
+  for (int32_t dy = 0; dy < dst_h; ++dy) {
+    int32_t sy = z3e_dda_next_src(&vp);
+    if (sy < 0) sy = 0;
+    else if (sy >= src_h) sy = src_h - 1;
+    const uint64_t d_row_va = dst_va + (uint64_t)((int64_t)dy * (int64_t)d_stride);
+    const uint64_t s_row_va = src565_va + (uint64_t)((int64_t)sy * (int64_t)s_stride);
+    z3e_dda_t hp;
+    z3e_dda_init(&hp, dst_w, src_w);
+    int32_t x = 0;
+    while (x < dst_w) {
+      const uint64_t dva = d_row_va + (uint64_t)(uint32_t)x * UINT64_C(4);
+      const int32_t rem_px = dst_w - x;
+      uint64_t d_off = 0;
+      const int32_t d_n = gva_ps_write_span(dva, rem_px > 256 ? 1024 : rem_px * 4, &d_off);
+      if (d_n < 0) return d_n;
+      if (d_n < 4) return 1;
+      int32_t c_px = d_n >> 2;
+      if (c_px > 256) c_px = 256;
+      if (c_px > rem_px) c_px = rem_px;
+      const int32_t src_rc = dda_sample_row16_chunk(
+          s_row_va, src_w, &hp, srow, c_px, d_off, d_off + (uint64_t)(uint32_t)c_px * UINT64_C(4));
+      if (src_rc != 0) return src_rc;
+      int32_t k = 0;
+      for (; k + 8 <= c_px; k += 8) {
+        const v128_t svec = wasm_v128_load((const uint8_t *)(srow + k));
+        back_store_v128(d_off + (uint64_t)(k * 4), expand_565_x4(wasm_u32x4_extend_low_u16x8(svec), 11, 5, 0));
+        back_store_v128(d_off + (uint64_t)(k * 4 + 16), expand_565_x4(wasm_u32x4_extend_high_u16x8(svec), 11, 5, 0));
+      }
+      for (; k < c_px; ++k) {
+        back_store_u32(d_off + (uint64_t)(k * 4), kwfex_wine_conv_565_to_8888_px((DWORD)srow[k], 11, 5, 0));
+      }
+      x += c_px;
+    }
+  }
+  return 0;
+}

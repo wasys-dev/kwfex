@@ -26,8 +26,8 @@
       "kwfex_guestva.last_status",
       "kwfex_guestva.check_write"
     ],
-    "pinnedZ3ArtifactId": 18338241790,
-    "pinnedZ3Sha256": "bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7",
+    "pinnedZ3ArtifactId": 18344942623,
+    "pinnedZ3Sha256": "a659be3361c9e28b253157ef7a4f4a508f48cc0fbcd7df8f5f3f28b2b4528cb3",
     "maxSpanPages": 16,
     "statsIndices": {
       "safepoint_yields": 7,
@@ -240,6 +240,22 @@
     "kwfex_z3e_gradient_fill_rect_32": {
       "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, c0_bgra:i32, c1_bgra:i32, mode:i32) -> i32",
       "impl": "Windows GdiGradientFill horizontal (mode=0) & vertical (mode=1) 32-bit linear RGB interpolation (Q16 fixed-point pure v128 / back_fill_b, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_line_bresenham_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, x0:i32, y0:i32, x1:i32, y1:i32, color:i32) -> i32",
+      "impl": "clipped integer Bresenham line segment (H/V fast paths + Cohen-Sutherland clip + page-deduped atomic fault-before-write + cached-page render, 0 partial writes)"
+    },
+    "kwfex_z3e_roundrect_fill_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, rx:i32, ry:i32, fill_color:i32) -> i32",
+      "impl": "filled rounded rectangle (exact int64 ellipse insets + pure v128/back_fill_b horizontal spans + upfront atomic 2D preflight, 0 partial writes)"
+    },
+    "kwfex_z3e_blend_565_to_8888_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src565_va:i64, s_stride:i32, w:i32, h:i32, const_alpha:i32) -> i32",
+      "impl": "direct RGB565 16-bit source + constant alpha (0..255) blended onto 32-bit XRGB8888 dst via gva_dual_cursor_t + 8 px/iter i16x8 SIMD (zero intermediate buffer, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_stretch_565_to_8888_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src565_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "direct nearest-neighbor scaled RGB565 16-bit source -> 32-bit XRGB8888 dst via Wine Bresenham DDA + 256-px stack strip + 8 px/iter expand_565_x4 v128 (0 extract/replace_lane)"
     },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
