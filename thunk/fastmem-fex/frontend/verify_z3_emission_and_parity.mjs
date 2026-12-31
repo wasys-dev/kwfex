@@ -277,9 +277,10 @@ const INLINE_STATS_PAGE_SLICE_HITS = 8;
 const INLINE_STATS_PAGE_SLICE_MISSES = 9;
 
 class GuestMemory {
-  constructor(layout, backingMemory = null) {
+  constructor(layout, backingMemory = null, { trapOnUnmapped = true } = {}) {
     this.layout = layout;
     this.is64 = layout.backingMemType === "memory64";
+    this.trapOnUnmapped = trapOnUnmapped;
     this.memory = backingMemory ?? (this.is64
       ? new WebAssembly.Memory({ initial: 64n, address: "i64" })
       : new WebAssembly.Memory({ initial: 64 }));
@@ -408,15 +409,22 @@ class GuestMemory {
   access(va, length, writeBytes = null) {
     const address = BigInt(va) & U64_MASK;
     if (writeBytes && writeBytes.length !== length) throw new Error("mock write width mismatch");
+    if (!writeBytes) this.status = 0;
     const out = writeBytes ? null : new Uint8Array(length);
     const resolved = new Array(length);
     for (let i = 0; i < length; i++) {
       const cur = (address + BigInt(i)) & U64_MASK;
       const page = cur & ~PAGE_MASK;
       const entry = this.pages.get(page);
-      // A failed checked guest-memory callback is a guest fault. Model it as
-      // the same runtime-trap class used by an explicit Wasm `unreachable`.
-      if (!entry) throw new WebAssembly.RuntimeError(`unmapped mock GuestVA 0x${cur.toString(16)}`);
+      // The preflight ABI reports unmapped reads through last_status and a
+      // zero value; ordinary checked accesses retain the guest-trap behavior.
+      if (!entry) {
+        if (!writeBytes && !this.trapOnUnmapped) {
+          this.status = 1; // FAULT_UNMAPPED
+          return out;
+        }
+        throw new WebAssembly.RuntimeError(`unmapped mock GuestVA 0x${cur.toString(16)}`);
+      }
       if (writeBytes && !entry.writable)
         throw new WebAssembly.RuntimeError(`mock GuestVA not writable 0x${cur.toString(16)}`);
       if (!writeBytes && !entry.readable)
@@ -1134,7 +1142,7 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
         ? ["cow-ro", "code-flag", "unmapped-dst", "unmapped-src"]
         : ["cow-ro", "code-flag", "unmapped-dst"];
       for (const fault of faults) {
-        const host = new GuestMemory(layout);
+        const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
         const instance = instantiate(dWasm, host, true);
         const unbind = bindWarmTlb(host, instance);
         const prepared = kernel.prepare(host, instance, 256, 256, kernel.atomic,
