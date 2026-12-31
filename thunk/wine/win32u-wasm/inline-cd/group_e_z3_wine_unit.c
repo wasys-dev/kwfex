@@ -17,8 +17,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read")))
-extern int32_t gva_ps_read(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
+extern int32_t gva_preflight_read_span(uint64_t va, uint64_t len);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
+extern int32_t gva_preflight_write_span(uint64_t va, uint64_t len);
 
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write")))
 extern int32_t gva_ps_write(uint64_t va, int32_t max_bytes, uint64_t *out_off);
@@ -59,49 +62,40 @@ typedef struct {
 #include "wine_dib_blend_subset.inc"
 #pragma clang diagnostic pop
 
-/* Phase-1 row-span preflight: supports BOTH positive top-down and negative
- * bottom-up DIB strides. Zero dst bytes are mutated if ANY row hits COW_RO,
- * unmapped src, code_flag=1<<63, or unbound tlb_valid=0 — preventing
- * double-blending on non-idempotent AlphaBlend restart! */
-static inline uint32_t z3e_preflight_read_rows(uint64_t va_row0, int32_t row_bytes, int32_t h, int32_t stride) {
+/* Phase-1 row-span preflight via Z3 #115 preflight_{read,write}_span (exact 12
+ * C2 #118 imports, ZERO extra imports, ZERO dummy writes!). Supports BOTH
+ * positive top-down and negative bottom-up DIB strides and propagates exact
+ * negative fault codes (-1 UNMAPPED, -2 PROT, -3 OVERFLOW, -5 COW_RO/cold,
+ * -6 code_flag=1<<63) with zero dst bytes mutated! */
+static inline int32_t z3e_preflight_read_rows(uint64_t va_row0, int32_t row_bytes, int32_t h, int32_t stride) {
   for (int32_t y = 0; y < h; ++y) {
-    uint64_t va = va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
-    int32_t rem = row_bytes;
-    while (rem > 0) {
-      uint64_t off = 0;
-      const int32_t n = gva_ps_read(va, rem, &off);
-      if (n <= 0) return 1u;
-      va += (uint64_t)(uint32_t)n;
-      rem -= n;
-    }
+    const uint64_t va = va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
+    const int32_t rc = gva_preflight_read_span(va, (uint64_t)(uint32_t)row_bytes);
+    if (rc < 0) return rc;
   }
-  return 0u;
+  return 0;
 }
 
-static inline uint32_t z3e_preflight_write_rows(uint64_t va_row0, int32_t row_bytes, int32_t h, int32_t stride) {
+static inline int32_t z3e_preflight_write_rows(uint64_t va_row0, int32_t row_bytes, int32_t h, int32_t stride) {
   for (int32_t y = 0; y < h; ++y) {
-    uint64_t va = va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
-    int32_t rem = row_bytes;
-    while (rem > 0) {
-      uint64_t off = 0;
-      const int32_t n = gva_ps_write(va, rem, &off);
-      if (n <= 0) return 1u;
-      va += (uint64_t)(uint32_t)n;
-      rem -= n;
-    }
+    const uint64_t va = va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
+    const int32_t rc = gva_preflight_write_span(va, (uint64_t)(uint32_t)row_bytes);
+    if (rc < 0) return rc;
   }
-  return 0u;
+  return 0;
 }
 
 __attribute__((visibility("default")))
-uint32_t kwfex_z3e_blend_8888(
+int32_t kwfex_z3e_blend_8888(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t stride,
     uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_compression) {
-  if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2u;
+  if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2;
   const int32_t row_bytes = w * 4;
-  if (z3e_preflight_write_rows(dst_va_row0, row_bytes, h, stride) ||
-      z3e_preflight_read_rows(src_va_row0, row_bytes, h, stride)) return 1u;
+  int32_t prc = z3e_preflight_write_rows(dst_va_row0, row_bytes, h, stride);
+  if (prc < 0) return prc;
+  prc = z3e_preflight_read_rows(src_va_row0, row_bytes, h, stride);
+  if (prc < 0) return prc;
   for (int32_t y = 0; y < h; ++y) {
     uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
     uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
@@ -136,10 +130,11 @@ uint32_t kwfex_z3e_blend_8888(
 }
 
 __attribute__((visibility("default")))
-uint32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t stride, uint32_t rop_and, uint32_t rop_xor) {
-  if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2u;
+int32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t stride, uint32_t rop_and, uint32_t rop_xor) {
+  if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2;
   const int32_t row_bytes = w * 4;
-  if (z3e_preflight_write_rows(dst_va_row0, row_bytes, h, stride)) return 1u;
+  const int32_t prc = z3e_preflight_write_rows(dst_va_row0, row_bytes, h, stride);
+  if (prc < 0) return prc;
   const uint32_t b0 = rop_xor & 0xffu;
   const int uniform_byte = (rop_and == 0u) && (rop_xor == b0 * UINT32_C(0x01010101));
   for (int32_t y = 0; y < h; ++y) {
@@ -169,16 +164,18 @@ uint32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t 
 }
 
 __attribute__((visibility("default")))
-uint32_t kwfex_z3e_blend_32(
+int32_t kwfex_z3e_blend_32(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
     int32_t r_shift, int32_t g_shift, int32_t b_shift,
     int32_t r_len, int32_t g_len, int32_t b_len,
     uint8_t const_alpha, uint8_t alpha_fmt) {
-  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2u;
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
   const int32_t row_bytes = w * 4;
-  if (z3e_preflight_write_rows(dst_va_row0, row_bytes, h, d_stride) ||
-      z3e_preflight_read_rows(src_va_row0, row_bytes, h, s_stride)) return 1u;
+  int32_t prc = z3e_preflight_write_rows(dst_va_row0, row_bytes, h, d_stride);
+  if (prc < 0) return prc;
+  prc = z3e_preflight_read_rows(src_va_row0, row_bytes, h, s_stride);
+  if (prc < 0) return prc;
   const BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
   const dib_info dst_meta = { { NULL }, { 0, 0, w, h }, d_stride, BI_BITFIELDS, r_shift, g_shift, b_shift, r_len, g_len, b_len };
   const int is_888 = (r_len == 8 && g_len == 8 && b_len == 8);
@@ -221,11 +218,13 @@ uint32_t kwfex_z3e_blend_32(
 }
 
 __attribute__((visibility("default")))
-uint32_t kwfex_z3e_copy_rect_32(uint64_t dst_va_row0, uint64_t src_va_row0, int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
-  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2u;
+int32_t kwfex_z3e_copy_rect_32(uint64_t dst_va_row0, uint64_t src_va_row0, int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
   const int32_t row_bytes = w * 4;
-  if (z3e_preflight_write_rows(dst_va_row0, row_bytes, h, d_stride) ||
-      z3e_preflight_read_rows(src_va_row0, row_bytes, h, s_stride)) return 1u;
+  int32_t prc = z3e_preflight_write_rows(dst_va_row0, row_bytes, h, d_stride);
+  if (prc < 0) return prc;
+  prc = z3e_preflight_read_rows(src_va_row0, row_bytes, h, s_stride);
+  if (prc < 0) return prc;
   for (int32_t y = 0; y < h; ++y) {
     uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
     uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);

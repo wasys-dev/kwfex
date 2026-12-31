@@ -121,6 +121,7 @@ class MockHost {
     this.nextHost = this.tlbWBase + BigInt(DTLB_ENTRIES * 16);
     this.pages = new Map();
     this.tlbValid = 1;
+    this.lastStatus = 0;
     this.cCalls = 0;
     const dv = new DataView(this.memory.buffer);
     for (let i = 0; i < DTLB_ENTRIES; i++) {
@@ -164,20 +165,30 @@ class MockHost {
     }
     return out;
   }
+  _ld1(va) {
+    this.cCalls++;
+    const addr = BigInt.asUintN(64, BigInt(va));
+    const base = addr & ~PAGE_MASK;
+    const p = this.pages.get(base);
+    if (!p) { this.lastStatus = 1; return 0; }
+    this.fillTlb(base, false);
+    this.lastStatus = 0;
+    return new Uint8Array(this.memory.buffer)[Number(p.off + (addr & PAGE_MASK))];
+  }
   imports(isZ3) {
     const r = {
       tlb_r_base: () => this.tlbRBase,
       tlb_w_base: () => this.tlbWBase,
       tlb_valid: () => this.tlbValid,
-      load_u8: () => { this.cCalls++; return 0; },
-      load_u16: () => { this.cCalls++; return 0; },
-      load_u32: () => { this.cCalls++; return 0; },
-      load_u64: () => { this.cCalls++; return 0n; },
+      load_u8: (va) => this._ld1(va),
+      load_u16: (va) => { this._ld1(va); return 0; },
+      load_u32: (va) => { this._ld1(va); return 0; },
+      load_u64: (va) => { this._ld1(va); return 0n; },
       store_u8: () => { this.cCalls++; return 1; },
       store_u16: () => { this.cCalls++; return 1; },
       store_u32: () => { this.cCalls++; return 1; },
       store_u64: () => { this.cCalls++; return 1; },
-      last_status: () => 0,
+      last_status: () => this.lastStatus,
     };
     return isZ3
       ? { kwfex_guestva: r, kwfex_guestva_backing: { mem: this.memory } }
@@ -329,21 +340,21 @@ for (const cfg of [
     inst.exports.kwfex_inline_reset_stats();
     assert.equal(u64(inst.exports.kwfex_inline_stats(0)), 0n, `${cfg.name} reset_stats zeroes counter 0`);
 
-    /* Negative safety checks on Z3-lowered zero-TLB Wine binaries! */
+    /* Negative safety checks on Z3-lowered zero-TLB Wine binaries (exact <0 fault codes from Z3 18311334910!). */
     const hCow = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hCow.mapScattered(DST_VA, BYTES, (p) => (p === ((DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK) ? { cowRo: true } : {}));
     const iCow = new WebAssembly.Instance(mod, hCow.imports(true));
-    assert.equal(iCow.exports.kwfex_z3e_solid_32(DST_VA, W, H, STRIDE, 0, 0xdeadbeef), 1, `${cfg.name} COW_RO rejected`);
+    assert.equal(iCow.exports.kwfex_z3e_solid_32(DST_VA, W, H, STRIDE, 0, 0xdeadbeef), -5, `${cfg.name} COW_RO returns -5`);
 
     const hCode = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hCode.mapScattered(DST_VA, 4096, () => ({ codeMarked: true }));
     const iCode = new WebAssembly.Instance(mod, hCode.imports(true));
-    assert.equal(iCode.exports.kwfex_z3e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), 1, `${cfg.name} code_flag rejected`);
+    assert.equal(iCode.exports.kwfex_z3e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), -6, `${cfg.name} code_flag returns -6`);
 
     const hUnb = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hUnb.mapScattered(DST_VA, 4096); hUnb.tlbValid = 0;
     const iUnb = new WebAssembly.Instance(mod, hUnb.imports(true));
-    assert.equal(iUnb.exports.kwfex_z3e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), 1, `${cfg.name} tlb_valid=0 rejected`);
+    assert.equal(iUnb.exports.kwfex_z3e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), -5, `${cfg.name} tlb_valid=0 returns -5`);
 
     const hAlias = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hAlias.mapScattered(0x00007fffff900000n, 4096);
@@ -379,7 +390,7 @@ for (const cfg of [
       const inst2 = new WebAssembly.Instance(mod, h.imports(true));
       const before = sha256(h.readBytes(DST_VA, BYTES));
       const rc1 = inst2.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0);
-      assert.equal(rc1, 1, `${cfg.name} blend_8888 mid-blit COW must reject`);
+      assert.equal(rc1, -5, `${cfg.name} blend_8888 mid-blit COW returns -5`);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} blend_8888 mid-blit COW zero_partial_writes`);
       const parentOff = h.pages.get(cowPage).off;
       const parentBefore = sha256(snapshotPage(h, parentOff));
@@ -396,7 +407,7 @@ for (const cfg of [
       h.writeBytes(DST_VA, dstInit); h.writeBytes(SRC_VA, srcInit);
       const inst2 = new WebAssembly.Instance(mod, h.imports(true));
       const before = sha256(h.readBytes(DST_VA, BYTES));
-      assert.equal(inst2.exports.kwfex_z3e_blend_32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, 16, 8, 0, 8, 8, 8, 173, 1), 1);
+      assert.equal(inst2.exports.kwfex_z3e_blend_32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, 16, 8, 0, 8, 8, 8, 173, 1), -5, `${cfg.name} blend_32 mid-blit COW returns -5`);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} blend_32 mid-blit COW zero_partial_writes`);
       const parentOff = h.pages.get(cowPage).off;
       const parentBefore = sha256(snapshotPage(h, parentOff));
@@ -405,25 +416,27 @@ for (const cfg of [
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), expBlend32, `${cfg.name} blend_32 restart oracle parity`);
       assert.equal(sha256(snapshotPage(h, parentOff)), parentBefore, `${cfg.name} blend_32 parent COW frame untouched`);
     }
-    /* 3. blend_8888 mid-blit unmapped src page (demand paging) + transparent restart */
+    /* 3. blend_8888 mid-blit unmapped src page (demand paging) returns -1 + transparent restart */
     {
       const h = new MockHost({ isMemory64: cfg.isMem64, shared: true });
       h.mapScattered(DST_VA, BYTES);
       h.mapScattered(SRC_VA, BYTES);
-      /* Invalidate TLB read entry for page k to simulate unmapped demand-paged src page. */
+      h.writeBytes(DST_VA, dstInit); h.writeBytes(SRC_VA, srcInit);
+      const savedPage = h.pages.get(unmappedSrcPage);
+      h.pages.delete(unmappedSrcPage);
       const dv = new DataView(h.memory.buffer);
       const slotK = Number((unmappedSrcPage >> 12n) & DTLB_MASK);
       dv.setBigUint64(Number(h.tlbRBase) + slotK * 16, INVALID_TAG, true);
-      h.writeBytes(DST_VA, dstInit); h.writeBytes(SRC_VA, srcInit);
       const inst2 = new WebAssembly.Instance(mod, h.imports(true));
       const before = sha256(h.readBytes(DST_VA, BYTES));
-      assert.equal(inst2.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), 1);
+      assert.equal(inst2.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), -1, `${cfg.name} unmapped src returns -1`);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} unmapped src zero_partial_writes`);
+      h.pages.set(unmappedSrcPage, savedPage);
       h.fillTlb(unmappedSrcPage, false);
       assert.equal(inst2.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), 0);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), expBlend, `${cfg.name} demand-paged src restart oracle parity`);
     }
-    /* 4. solid_32 & copy_rect_32 mid-blit COW dst page zero_partial_writes + restart */
+    /* 4. solid_32 & copy_rect_32 mid-blit COW dst page returns -5 + zero_partial_writes + restart */
     {
       const h = new MockHost({ isMemory64: cfg.isMem64, shared: true });
       h.mapScattered(DST_VA, BYTES, (p) => (p === cowPage ? { cowRo: true } : {}));
@@ -431,9 +444,9 @@ for (const cfg of [
       h.writeBytes(DST_VA, dstInit); h.writeBytes(SRC_VA, srcInit);
       const inst2 = new WebAssembly.Instance(mod, h.imports(true));
       const before = sha256(h.readBytes(DST_VA, BYTES));
-      assert.equal(inst2.exports.kwfex_z3e_solid_32(DST_VA, W, H, STRIDE, 0, 0x11223344), 1);
+      assert.equal(inst2.exports.kwfex_z3e_solid_32(DST_VA, W, H, STRIDE, 0, 0x11223344), -5);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} solid_32 mid-blit COW zero_partial_writes`);
-      assert.equal(inst2.exports.kwfex_z3e_copy_rect_32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE), 1);
+      assert.equal(inst2.exports.kwfex_z3e_copy_rect_32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE), -5);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} copy_rect_32 mid-blit COW zero_partial_writes`);
       simulateCowCopy(h, cowPage);
       assert.equal(inst2.exports.kwfex_z3e_solid_32(DST_VA, W, H, STRIDE, 0, 0x11223344), 0);
@@ -441,7 +454,7 @@ for (const cfg of [
       assert.equal(inst2.exports.kwfex_z3e_copy_rect_32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE), 0);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), expCopy, `${cfg.name} copy_rect_32 restart oracle parity`);
     }
-    /* 5. Negative bottom-up stride (-STRIDE) blend_8888 mid-blit COW + restart */
+    /* 5. Negative bottom-up stride (-STRIDE) blend_8888 mid-blit COW returns -5 + restart */
     {
       const h = new MockHost({ isMemory64: cfg.isMem64, shared: true });
       h.mapScattered(DST_VA, BYTES, (p) => (p === cowPage ? { cowRo: true } : {}));
@@ -451,13 +464,24 @@ for (const cfg of [
       const srcBottom = SRC_VA + BigInt((H - 1) * STRIDE);
       const inst2 = new WebAssembly.Instance(mod, h.imports(true));
       const before = sha256(h.readBytes(DST_VA, BYTES));
-      assert.equal(inst2.exports.kwfex_z3e_blend_8888(dstBottom, srcBottom, W, H, -STRIDE, 173, 1, 0), 1);
+      assert.equal(inst2.exports.kwfex_z3e_blend_8888(dstBottom, srcBottom, W, H, -STRIDE, 173, 1, 0), -5);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} bottom-up blend_8888 mid-blit COW zero_partial_writes`);
       simulateCowCopy(h, cowPage);
       assert.equal(inst2.exports.kwfex_z3e_blend_8888(dstBottom, srcBottom, W, H, -STRIDE, 173, 1, 0), 0);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), expBlend, `${cfg.name} bottom-up blend_8888 restart oracle parity`);
     }
-    checks.push(`${cfg.name}:blend8888+blend32_888+blend32_bgr+solid32+copy32+warm0+cow_ro+code_flag+tlb_valid_0+alias_overlap+c2_abi+midblit_cow_restart+demand_src_restart+bottom_up_cow`);
+    /* 6. Mid-blit code_flag=1<<63 on dst row k returns -6 with zero_partial_writes */
+    {
+      const h = new MockHost({ isMemory64: cfg.isMem64, shared: true });
+      h.mapScattered(DST_VA, BYTES, (p) => (p === cowPage ? { codeMarked: true } : {}));
+      h.mapScattered(SRC_VA, BYTES);
+      h.writeBytes(DST_VA, dstInit); h.writeBytes(SRC_VA, srcInit);
+      const inst2 = new WebAssembly.Instance(mod, h.imports(true));
+      const before = sha256(h.readBytes(DST_VA, BYTES));
+      assert.equal(inst2.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), -6, `${cfg.name} mid-blit code_flag returns -6`);
+      assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} mid-blit code_flag zero_partial_writes`);
+    }
+    checks.push(`${cfg.name}:blend8888+blend32_888+blend32_bgr+solid32+copy32+warm0+cow_ro(-5)+code_flag(-6)+tlb_valid_0(-5)+alias_overlap+c2_abi+midblit_cow_restart+demand_src(-1)_restart+bottom_up_cow+midblit_code_flag(-6)`);
   }
 }
 
@@ -465,7 +489,7 @@ const rep = {
   schema: "kwfex.wine-group-e-z3.v2",
   evidenceLabel: "v8_mock_tlb_microbench_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18306502647,
+  pinnedZ3ArtifactId: 18311334910,
   warmupIters: WARMUP,
   timedIters: ITERS,
   checks,
