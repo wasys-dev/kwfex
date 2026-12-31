@@ -1169,6 +1169,7 @@ function parseH3MultisizeCeiling(root) {
 	const referenceOnlyArms = ["F_BULK", "F_SCALAR", "F_SIMD", "Z3E_UP32_C2", "Z3E_UP64_C2"];
 	const fullMatrixOperations = ["blend_8888", "blend_32", "solid_32", "copy_rect_32"];
 	const referenceOnlyOperations = operations.filter((op) => !fullMatrixOperations.includes(op));
+	const parityOperations = operations.filter((op) => !op.endsWith("_v128"));
 	if (source.schema !== "kwfex.wine-multisize-ablation.v5" ||
 		source.evidenceLabel !== "v8_mock_tlb_and_private_wasm_ceiling_only" ||
 		source.liveLinuxIntegration !== false || !source.results || !source.parityHashes) {
@@ -1181,8 +1182,12 @@ function parseH3MultisizeCeiling(root) {
 	const d0VsMru = [];
 	for (const size of sizes) {
 		const sizeResults = source.results[size];
+		const sizeParityHashes = source.parityHashes[size];
 		if (!sizeResults || JSON.stringify(Object.keys(sizeResults).sort()) !== JSON.stringify([...operations].sort())) {
 			throw new Error(`H3 ${size} ceiling operation inventory differs from the 13-op contract`);
+		}
+		if (!sizeParityHashes || JSON.stringify(Object.keys(sizeParityHashes).sort()) !== JSON.stringify([...parityOperations].sort())) {
+			throw new Error(`H3 ${size} parity digest inventory differs from the eight base-operation contract: ${JSON.stringify({ actual: sizeParityHashes ? Object.keys(sizeParityHashes).sort() : null, expected: [...parityOperations].sort() })}`);
 		}
 		for (const op of operations) {
 			const row = sizeResults[op];
@@ -1195,8 +1200,9 @@ function parseH3MultisizeCeiling(root) {
 					throw new Error(`H3 ${size}/${op}/${arm} lacks a positive medianUs`);
 				}
 			}
-			if (!shaPattern.test(source.parityHashes[size]?.[op] ?? "")) {
-				throw new Error(`H3 ${size}/${op} lacks its parity digest`);
+			const parityOperation = op.endsWith("_v128") ? op.slice(0, -5) : op;
+			if (!shaPattern.test(sizeParityHashes[parityOperation] ?? "")) {
+				throw new Error(`H3 ${size}/${op} lacks its parity digest for base operation ${parityOperation}`);
 			}
 		}
 		const comparisons = Object.fromEntries(["D1_UP64_C2", "D2_UP64_C2", "D4_UP64_C2"].map((arm) => {
@@ -1225,6 +1231,8 @@ function parseH3MultisizeCeiling(root) {
 			referenceOnlyArmNames: referenceOnlyArms,
 			operationCount: operations.length,
 			operations,
+			parityOperationCount: parityOperations.length,
+			parityOperations,
 			fullMatrixOperations,
 			referenceOnlyOperations,
 		},
