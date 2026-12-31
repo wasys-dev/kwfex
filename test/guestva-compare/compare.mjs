@@ -342,6 +342,7 @@ function classifyCandidate(validated) {
 	const staged = memory.staged ?? {};
 	return {
 		status: "accepted-live-trace",
+		record: validated.record, canonicalArm: validated.canonicalArm,
 		profile: validated.record.profile,
 		arm: validated.canonicalArm,
 		reportedArm: validated.record.arm,
