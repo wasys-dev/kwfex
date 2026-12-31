@@ -2402,14 +2402,21 @@ function parseZ2LiveWine(root) {
 			sameRipRestarts: exactNumber(cowStats.sameRipRestarts, 2, `Z2 COW ${arm}.sameRipRestarts`),
 			x86FallbackCalls: exactNumber(cowStats.x86FallbackCalls, 0, `Z2 COW ${arm}.x86FallbackCalls`),
 			codeFlagDirectWriteViolations: exactNumber(cowStats.codeFlagDirectWriteViolations, 0, `Z2 COW ${arm}.codeFlagDirectWriteViolations`),
+			eAutoAutoHoistCalls: cowStats.eAutoAutoHoistCalls ?? null,
+			eAutoSmokeModeCFallbacks: cowStats.eAutoSmokeModeCFallbacks ?? null,
 		};
 		if (!Number.isSafeInteger(cowRow.dispatchAttempts) || cowRow.dispatchAttempts < 2 ||
 			!Number.isSafeInteger(cowRow.pageFaultUnwinds) || cowRow.pageFaultUnwinds < 2) {
 			throw new Error(`Z2 COW ${arm} lacks fault/restart evidence: ${JSON.stringify(cowStats)}`);
 		}
-		if (llvmAutoArms.has(arm) && (exactNumber(cowStats.eAutoAutoHoistCalls, 2, `Z2 ${arm} COW auto calls`) !== 2 ||
-			exactNumber(cowStats.eAutoSmokeModeCFallbacks, 0, `Z2 ${arm} COW C fallback calls`) !== 0)) {
-			throw new Error(`Z2 ${arm} fork-COW must preserve the measured 2-primary/0-fallback split: ${JSON.stringify(cowStats)}`);
+		if (llvmAutoArms.has(arm)) {
+			const expectedCowPageFaultUnwinds = 14;
+			const expectedCowAutoCalls = expectedCowPrimaryCommits + expectedCowPageFaultUnwinds;
+			if (cowRow.pageFaultUnwinds !== expectedCowPageFaultUnwinds ||
+				exactNumber(cowStats.eAutoAutoHoistCalls, expectedCowAutoCalls, `Z2 ${arm} COW auto calls`) !== expectedCowAutoCalls ||
+				exactNumber(cowStats.eAutoSmokeModeCFallbacks, 0, `Z2 ${arm} COW C fallback calls`) !== 0) {
+				throw new Error(`Z2 ${arm} fork-COW must preserve ${expectedCowPrimaryCommits} primary commits, ${expectedCowPageFaultUnwinds} page-fault unwinds, ${expectedCowAutoCalls} auto calls, and zero C fallbacks: ${JSON.stringify(cowStats)}`);
+			}
 		}
 		const cowBanner = lines.find((line) => line.startsWith(`Z2_SEPARATE_FORK_COW_PROBE arm=${arm} `));
 		const expectedCowBannerPrefix = `Z2_SEPARATE_FORK_COW_PROBE arm=${arm} primary_commits=${expectedCowPrimaryCommits} fallback_commits=${expectedCowFallbackCommits} live_d_accepted=${expectedCowModeDAccepted} `;
@@ -2528,7 +2535,15 @@ function parseZ2LiveWine(root) {
 		forkCowProbe: { classification: "separate_fork_cow_probe", calls: 2, arms: cow },
 		eAutoExecutionAttribution: {
 			peSmoke: { calls: 5, primaryCommits: 2, checkedModeCFallbackCommits: 3, path: "mixed-primary-and-checked-mode-c", autoHoistCalls: 2 },
-			forkCowProbe: { calls: 2, primaryCommits: 2, checkedModeCFallbackCommits: 0, path: "auto-hoist-mode-d-primary-module", autoHoistCalls: 2 },
+			forkCowProbe: {
+				calls: 2,
+				primaryCommits: cow.e_auto.primaryModule.wasmBlendCommits,
+				checkedModeCFallbackCommits: cow.e_auto.checkedModeCFallback?.wasmBlendCommits ?? 0,
+				autoHoistCalls: cow.e_auto.eAutoAutoHoistCalls,
+				pageFaultUnwinds: cow.e_auto.pageFaultUnwinds,
+				autoHoistCallsIncludeFaultUnwindRetries: true,
+				path: "auto-hoist-mode-d-primary-module",
+			},
 			repeatAb: { calls: 136, primaryCommits: 136, checkedModeCFallbackCommits: 0, path: "wine-auto-hoist-mode-d-up64-c2.wasm", autoHoistCalls: 136 },
 		},
 		eAutoSimdExecutionAttribution: {
@@ -2543,7 +2558,10 @@ function parseZ2LiveWine(root) {
 			forkCowProbe: {
 				calls: 2,
 				primaryCommits: cow.e_auto_simd.primaryModule.wasmBlendCommits,
-				checkedModeCFallbackCommits: cow.e_auto_simd.checkedModeCFallback.wasmBlendCommits,
+				checkedModeCFallbackCommits: cow.e_auto_simd.checkedModeCFallback?.wasmBlendCommits ?? 0,
+				autoHoistCalls: cow.e_auto_simd.eAutoAutoHoistCalls,
+				pageFaultUnwinds: cow.e_auto_simd.pageFaultUnwinds,
+				autoHoistCallsIncludeFaultUnwindRetries: true,
 				path: "auto-hoist-mode-d-primary-module",
 				primaryCowProof: "separate_primary_module_probe_verified",
 			},
