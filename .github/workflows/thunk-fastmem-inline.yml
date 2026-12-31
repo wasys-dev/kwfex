@@ -182,6 +182,17 @@ jobs:
             --report out/page-slice-read2-overlap-report.json | tee out/page-slice-read2-overlap-summary.txt
           cat out/page-slice-read2-overlap-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
+          node --check thunk/fastmem-fex/inline/verify_fastmem_invariants.mjs
+          node thunk/fastmem-fex/inline/verify_fastmem_invariants.mjs \
+            --raw out/pr92_raw.wasm \
+            --raw out/group_e_c_consumer.wasm \
+            --wat out/group_e_c_mode_d_up64.wat \
+            --wat out/group_e_c_mode_d_up64_shared.wat \
+            --wat out/group_e_c_mode_d_up32.wat \
+            --wat out/group_e_c_mode_d_up32_shared.wat \
+            --report out/fastmem-invariants-report.json | tee out/fastmem-invariants-summary.txt
+          cat out/fastmem-invariants-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
           node --check thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs
           node thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs \
             --up64 out/group_e_c_mode_d_up64.wasm \
@@ -344,6 +355,7 @@ jobs:
             out/group-e-c-report.json
             out/group-e-adversarial-report.json
             out/page-slice-read2-overlap-report.json
+            out/fastmem-invariants-report.json
             out/c1-simd-bulk-contract.json
             out/preflight-span-report.json
             out/c2-upgrade-compat-diff.json
@@ -355,6 +367,7 @@ jobs:
             out/group-e-c-summary.txt
             out/group-e-adversarial-summary.txt
             out/page-slice-read2-overlap-summary.txt
+            out/fastmem-invariants-summary.txt
             out/c1-simd-bulk-summary.txt
             out/preflight-span-summary.txt
             out/c2-upgrade-compat-summary.txt

@@ -327,13 +327,20 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
       `${label}: ${fnName} exact SHA-256 parity across 5 scattered pages`);
   }
 
-  /* 2b. page_slice_rw3 overlap checks (dst vs src1, dst vs src2, non-overlapping same page, code_flag, COW_RO) */
-  ok(inst.exports.test_ps_rw3(vaAliasDst + 64n, vaAliasSrc + 80n, vaSrc + 32n, 32, OUT_OFF) === 0,
-    `${label}: page_slice_rw3 rejects dst vs src1 same-physical-page overlap`);
-  ok(inst.exports.test_ps_rw3(vaAliasDst + 64n, vaSrc + 32n, vaAliasSrc + 80n, 32, OUT_OFF) === 0,
-    `${label}: page_slice_rw3 rejects dst vs src2 same-physical-page overlap`);
-  ok(inst.exports.test_ps_rw3(vaAliasDst + 64n, vaAliasSrc + 96n, vaAliasSrc + 128n, 32, OUT_OFF) === 32,
-    `${label}: page_slice_rw3 allows non-overlapping ranges on same physical page`);
+  /* 2b. page_slice_rw3 overlap checks: write-read rejected, read-read aliasing ALLOWED! */
+  inst.exports.kwfex_inline_reset_stats();
+  ok(inst.exports.test_ps_rw3(vaAliasDst + 64n, vaAliasSrc + 80n, vaSrc + 32n, 32, OUT_OFF) === 0 &&
+     inst.exports.test_ps_rw3(vaAliasDst + 64n, vaSrc + 32n, vaAliasSrc + 80n, 32, OUT_OFF) === 0 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 0 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) === 2,
+    `${label}: page_slice_rw3 rejects dst vs src1 & dst vs src2 same-physical-page overlap (misses=2, hits=0)`);
+  inst.exports.kwfex_inline_reset_stats();
+  ok(inst.exports.test_ps_rw3(vaAliasDst + 64n, vaAliasSrc + 96n, vaAliasSrc + 128n, 32, OUT_OFF) === 32 &&
+     inst.exports.test_ps_rw3(vaDst + 64n, vaSrc + 32n, vaSrc + 32n, 32, OUT_OFF) === 32 &&
+     inst.exports.test_ps_rw3(vaDst + 64n, vaAliasSrc + 64n, vaAliasSrc + 68n, 64, OUT_OFF) === 64 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_hits)) === 3 &&
+     Number(inst.exports.kwfex_inline_stats(INLINE_STATS_INDICES.page_slice_misses)) === 0,
+    `${label}: page_slice_rw3 allows non-overlapping dst & read-read aliasing (src1==src2 and overlapping src1/src2)`);
   ok(inst.exports.test_ps_rw3(vaCode + 32n, vaSrc + 32n, vaB + 32n, 64, OUT_OFF) === 0 &&
      inst.exports.test_ps_rw3(vaCow, vaSrc, vaB, 64, OUT_OFF) === 0,
     `${label}: page_slice_rw3 rejects code_flag and COW_RO dst pages`);
