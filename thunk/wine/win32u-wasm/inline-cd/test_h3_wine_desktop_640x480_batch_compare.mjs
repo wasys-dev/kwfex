@@ -338,7 +338,46 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
 
   const x = new WebAssembly.Instance(mod, h.imports()).exports;
 
+  /* Per-op hit breakdown on a clean frame (UP64 & UP32) */
+  const opCalls = [
+    ["0:str", () => x.kwfex_z3e_stretch_blit_32(FB_VA, STRIDE, BG_VA, BG_W * 4, W, H, BG_W, BG_H)],
+    ["1:rrA", () => x.kwfex_z3e_roundrect_fill_32(px(FB_VA, 24, 24), STRIDE, 320, 240, 10, 10, 0xff1e293b)],
+    ["2:grA", () => x.kwfex_z3e_gradient_fill_rect_32(px(FB_VA, 24, 24), STRIDE, 320, 28, 0xff0f172a, 0xff2563eb, 0)],
+    ["3:bvA", () => x.kwfex_z3e_draw_bevel_frame_32(px(FB_VA, 24, 24), STRIDE, 320, 240, 2, 0xffffffff, 0xff475569)],
+    ["4:blA", () => x.kwfex_z3e_blend_8888(px(FB_VA, 32, 60), WIN_A_VA, 304, 196, STRIDE, 210, 1, 0)],
+    ["5:aaA", () => x.kwfex_z3e_text_aa_8_to_32(px(FB_VA, 36, 30), STRIDE, AA_MASK_VA, AA_W, AA_W, AA_H, 0x00f8fafc)],
+    ["6:lcA", () => x.kwfex_z3e_text_lcd_subpixel_32(px(FB_VA, 40, 220), STRIDE, LCD_MSK_VA, LCD_W * 3, LCD_W, LCD_H, 0x0038bdf8, 3)],
+    ["7:grT", () => x.kwfex_z3e_gradient_fill_rect_32(px(FB_VA, 0, 440), STRIDE, W, 40, 0xff0f172a, 0xff1e293b, 1)],
+    ["8:sol", () => x.kwfex_z3e_solid_rects_32(FB_VA, STRIDE, RECTS_VA, rects.length, 0, 0x00334155)],
+    ["9:xor", () => x.kwfex_z3e_rop_xor_32(px(FB_VA, 40, 80), XOR_VA, XOR_W, XOR_H, STRIDE, XOR_W * 4)],
+    ["10:mvA", () => x.kwfex_z3e_copy_rect_32_memmove(px(FB_VA, 56, 92), px(FB_VA, 40, 80), 120, 56, STRIDE, STRIDE)],
+    ["11:ell", () => x.kwfex_z3e_ellipse_fill_32(px(FB_VA, 580, 450), STRIDE, 20, 20, 0xff22c55e)],
+    ["12:rrB", () => x.kwfex_z3e_roundrect_fill_32(px(FB_VA, 220, 120), STRIDE, 340, 260, 12, 12, 0xff111827)],
+    ["13:grB", () => x.kwfex_z3e_gradient_fill_rect_32(px(FB_VA, 220, 120), STRIDE, 340, 30, 0xff1e1b4b, 0xff7c3aed, 0)],
+    ["14:bvB", () => x.kwfex_z3e_draw_bevel_frame_32(px(FB_VA, 220, 120), STRIDE, 340, 260, 2, 0xffe2e8f0, 0xff334155)],
+    ["15:blB", () => x.kwfex_z3e_blend_8888(px(FB_VA, 230, 158), WIN_B_VA, 320, 196, STRIDE, 185, 1, 0)],
+    ["16:aaB", () => x.kwfex_z3e_text_aa_8_to_32(px(FB_VA, 236, 126), STRIDE, AA_MASK_VA, AA_W, AA_W, AA_H, 0x00ffffff)],
+    ["17:lcB", () => x.kwfex_z3e_text_lcd_subpixel_32(px(FB_VA, 236, 356), STRIDE, LCD_MSK_VA, LCD_W * 3, LCD_W, LCD_H, 0x00facc15, 3)],
+    ["18:lnH", () => x.kwfex_z3e_line_bresenham_32(FB_VA, STRIDE, W, H, 230, 150, 550, 150, 0xff38bdf8)],
+    ["19:add", () => x.kwfex_z3e_blend_additive_32(px(FB_VA, 260, 180), STRIDE, XOR_VA, XOR_W * 4, XOR_W, XOR_H, 140)],
+    ["20:mul", () => x.kwfex_z3e_blend_multiply_32(px(FB_VA, 410, 210), STRIDE, XOR_VA, XOR_W * 4, XOR_W, XOR_H)],
+    ["21:mvB", () => x.kwfex_z3e_copy_rect_32_memmove(px(FB_VA, 240, 280), px(FB_VA, 230, 270), 160, 64, STRIDE, STRIDE)],
+    ["22:bvT", () => x.kwfex_z3e_draw_bevel_frame_32(px(FB_VA, 8, 444), STRIDE, 104, 32, 1, 0xff94a3b8, 0xff0f172a)],
+    ["23:trs", () => x.kwfex_z3e_transparent_stretch_32(px(FB_VA, 300, 220), STRIDE, CURSOR_VA, CUR_W * 4, 48, 48, CUR_W, CUR_H, TRANS_KEY)],
+  ];
+  const indivOpHits = {};
+  for (const [label, fn] of opCalls) {
+    x.kwfex_inline_reset_stats();
+    x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+    fn();
+    indivOpHits[label] = Number(x.kwfex_inline_stats(8));
+  }
+  if (profile === "up64") {
+    console.log("H3_WINE_DESKTOP_OP_HITS " + Object.entries(indivOpHits).map(([k, v]) => `${k}=${v}`).join(" "));
+  }
+
   /* Parity check: 24 individual calls vs 1-call dispatch_batch_v2 */
+  h.writeBytes(FB_VA, new Uint8Array(FB_BYTES));
   x.kwfex_inline_reset_stats();
   x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
   run24Indiv(x, FB_VA);
@@ -432,6 +471,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     speedup: Number((indMed / Math.max(0.001, batMed)).toFixed(2)),
     indivHits10: indHits10,
     batchHits10: batHits10,
+    indivOpHits,
     misses: 0,
     cowResumeDone: 12,
     parentIntact: 1,
@@ -449,7 +489,7 @@ const report = {
   schema: "kwfex.h3-wine-desktop-640x480-batch-compare.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18353977279,
+  pinnedZ3ArtifactId: 18354806956,
   frameSize: `${W}x${H}`,
   draws: 24,
   results,
