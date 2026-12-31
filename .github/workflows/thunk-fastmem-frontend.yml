@@ -904,6 +904,8 @@ jobs:
             "$out/mit-reductions-auto-simd.log"
           grep -F 'helper=page_slice_read_span' "$out/mit-reductions-auto-simd.log"
           grep -F 'read_only=1 write_probes=0' "$out/mit-reductions-auto-simd.log"
+          grep -F 'reduction_latch=bottom_tested_update' \
+            "$out/mit-reductions-auto-simd.log"
           jq -e '.totals.auto_hoisted_loops == 3 and
                  .totals.guest_loads >= 5 and .totals.guest_stores >= 1 and
                  .totals.guest_f64_loads >= 2 and

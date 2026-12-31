@@ -2578,9 +2578,15 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     FastPhis[Phi] = FastPhi;
     FastPhi->addIncoming(StatePhis.lookup(Phi), FastLoopPreheader);
   }
-  Value *HasFastElement = FastHeaderBuilder.CreateICmpULT(
-      FastIndex, ChunkElems, "page.slice.inner.has.fast.element");
-  FastHeaderBuilder.CreateCondBr(HasFastElement, FastBody, FastDone);
+  if (Shape.ReadOnly) {
+    // A positive chunk is guaranteed by FastInit. Use a bottom-tested loop so
+    // the reduction update, rather than the header PHI, is the loop live-out.
+    FastHeaderBuilder.CreateBr(FastBody);
+  } else {
+    Value *HasFastElement = FastHeaderBuilder.CreateICmpULT(
+        FastIndex, ChunkElems, "page.slice.inner.has.fast.element");
+    FastHeaderBuilder.CreateCondBr(HasFastElement, FastBody, FastDone);
+  }
 
   const bool UseBackingBulkCopy = VectorizableBacking && Shape.BulkCopy;
   DenseMap<Value *, Value *> ClonedValues;
@@ -2622,6 +2628,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   Value *RawDst = nullptr;
   Value *RawSrc = nullptr;
   Value *NextFastIndex = nullptr;
+  DenseMap<PHINode *, Value *> FastBackValues;
   if (UseBackingBulkCopy) {
     Value *CopyBytes = FastBodyBuilder.CreateMul(
         FastBodyBuilder.CreateZExt(ChunkElems, I64,
@@ -2767,20 +2774,38 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     FastBodyBuilder.Insert(Clone);
     ClonedValues[&I] = Clone;
   }
-  if (!UseBackingBulkCopy)
+  if (!UseBackingBulkCopy) {
     NextFastIndex = FastBodyBuilder.CreateAdd(
         FastIndex, ConstantInt::get(I32, 1), "page.slice.inner.index.next");
-  FastBodyBuilder.CreateBr(FastHeader);
+    if (Shape.ReadOnly) {
+      Value *FinishedChunk = FastBodyBuilder.CreateICmpEQ(
+          NextFastIndex, ChunkElems, "page.slice.inner.chunk.finished");
+      FastBodyBuilder.CreateCondBr(FinishedChunk, FastDone, FastHeader);
+    } else {
+      FastBodyBuilder.CreateBr(FastHeader);
+    }
+  } else {
+    FastBodyBuilder.CreateBr(FastHeader);
+  }
   setLoopVectorization(FastBody->getTerminator(), !UseBackingBulkCopy,
                        UseBackingBulkCopy);
 
+  // For the bottom-tested reduction loop FastBody is the sole predecessor of
+  // FastDone. Its mapped backedge values represent the completed chunk; using
+  // the header PHIs here would expose the accumulator one element too early.
   for (PHINode *Phi : Shape.Phis) {
     Value *Back = Phi->getIncomingValue(Phi->getBasicBlockIndex(Header));
     if (!UseBackingBulkCopy) {
-      FastPhis.lookup(Phi)->addIncoming(loopMappedValue(Back, ClonedValues), FastBody);
+      Value *FastBack = loopMappedValue(Back, ClonedValues);
+      FastBackValues[Phi] = FastBack;
+      FastPhis.lookup(Phi)->addIncoming(FastBack, FastBody);
     }
     StatePhis.lookup(Phi)->addIncoming(Back, Header);
-    StatePhis.lookup(Phi)->addIncoming(FastPhis.lookup(Phi), FastDone);
+    Value *ChunkExitValue = Shape.ReadOnly
+        ? FastBackValues.lookup(Phi) : static_cast<Value *>(FastPhis.lookup(Phi));
+    if (Shape.ReadOnly && !ChunkExitValue)
+      reject(Phi, "READ_ONLY_FAST_LOOP_MISSING_UPDATE_LIVEOUT");
+    StatePhis.lookup(Phi)->addIncoming(ChunkExitValue, FastDone);
   }
   FastIndex->addIncoming(NextFastIndex, FastBody);
   IRBuilder<> FastDoneBuilder(FastDone);
@@ -2932,6 +2957,8 @@ public:
                << " mixed_width=" << (Inner.Src.valid() &&
                       Inner.Dst.ElementBytes != Inner.Src.ElementBytes ? 1 : 0)
                << " read_only=" << (Inner.ReadOnly ? 1 : 0)
+               << " reduction_latch="
+               << (Inner.ReadOnly ? "bottom_tested_update" : "not_applicable")
                << " page_chunked=1 checked_fallback=1\n";
       }
       if (MatchedLoops.empty()) {
