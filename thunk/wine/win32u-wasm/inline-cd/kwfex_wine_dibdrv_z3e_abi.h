@@ -89,7 +89,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_CONVERT_PAL8_TO_32 = 44, /* convert_pal8_to_32_bsc: 8bpp indexed->32bpp, mask_va=pal256(1KB), aux[0]=alpha(0=0x00,1=keep,2=0xff) */
   KWFEX_DIBDRV_OP_EXT_PREMUL_UNPREMUL_32 = 45, /* premul/unpremul_alpha_32_bsc: v128 BGRA32 alpha convert, aux[0]=mode(0=premul,1=unpremul) */
   KWFEX_DIBDRV_OP_EXT_CONVERT_PAL4_TO_32 = 46, /* convert_pal4_to_32_bsc: 4bpp indexed->32bpp i8x16.swizzle, mask_va=pal16(64B), aux[0]=alpha(0|1|2) */
-  KWFEX_DIBDRV_OP_EXT_SWIZZLE_RGBA_32    = 47  /* swizzle_rgba_32_bsc: v128 i8x16.swizzle channel permutation, aux[0]=mode(0:BGRA<->RGBA,1:->RGBX,2:ARGB->BGRA,3:ABGR->BGRA) */
+  KWFEX_DIBDRV_OP_EXT_SWIZZLE_RGBA_32    = 47, /* swizzle_rgba_32_bsc: v128 i8x16.swizzle channel permutation, aux[0]=mode(0:BGRA<->RGBA,1:->RGBX,2:ARGB->BGRA,3:ABGR->BGRA) */
+  KWFEX_DIBDRV_OP_EXT_CONVERT_MONO1_TO_32 = 48, /* convert_mono1_to_32_bsc: 1bpp MSB-first->32bpp bitselect, color_or_alpha=c0, reserved0=c1, aux[0]=bit_off(0..7) */
+  KWFEX_DIBDRV_OP_EXT_BOX_BLUR_32        = 49  /* box_blur_32_bsc: v128 separable 3x3 (r=1) / 5x5 (r=2) edge-clamped BGRA32 box blur, aux[0]=radius(1|2) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

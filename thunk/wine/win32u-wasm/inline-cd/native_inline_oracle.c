@@ -1368,6 +1368,66 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 39u && req.num_rects == 1u) {
+    /* Exact 1bpp MSB-first monochrome -> 32bpp oracle
+     * (matching convert_mono1_to_32_bsc / op 48):
+     *   dst.red_mask=c0, dst.green_mask=c1, sca=bit_off(0..7). */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t c0 = req.dst.red_mask, c1 = req.dst.green_mask;
+    const int bit_off = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || bit_off < 0 || bit_off > 7) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint8_t *sr = src_buf + src_row0 + (ptrdiff_t)y * req.src.stride;
+        for (int x = 0; x < w; ++x) {
+          const int bp = bit_off + x;
+          const uint32_t b = sr[bp >> 3];
+          d32[x] = (b & (0x80u >> (uint32_t)(bp & 7))) ? c1 : c0;
+        }
+      }
+    }
+  }
+  else if (req.variant == 40u && req.num_rects == 1u) {
+    /* Exact separable edge-clamped 3x3 (r=1) / 5x5 (r=2) BGRA32 box blur oracle
+     * (matching box_blur_3x3_32_bsc / box_blur_5x5_32_bsc / op 49):
+     *   sca=radius(1|2). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int r = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || (r != 1 && r != 2)) {
+      rc = 1u;
+    } else {
+      const uint32_t k = (uint32_t)((2 * r + 1) * (2 * r + 1));
+      const uint32_t half = k >> 1;
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          uint32_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
+          for (int ky = -r; ky <= r; ++ky) {
+            int sy = y + ky;
+            if (sy < 0) sy = 0;
+            if (sy >= h) sy = h - 1;
+            const uint32_t *sr = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy * req.src.stride);
+            for (int kx = -r; kx <= r; ++kx) {
+              int sx = x + kx;
+              if (sx < 0) sx = 0;
+              if (sx >= w) sx = w - 1;
+              const uint32_t p = sr[sx];
+              s0 += p & 0xffu;
+              s1 += (p >> 8) & 0xffu;
+              s2 += (p >> 16) & 0xffu;
+              s3 += (p >> 24) & 0xffu;
+            }
+          }
+          d32[x] = ((s0 + half) / k) |
+                   (((s1 + half) / k) << 8) |
+                   (((s2 + half) / k) << 16) |
+                   (((s3 + half) / k) << 24);
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
