@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Synchronous C/D host bridge. D instances are created per call so neither a
-// CPU base nor a bound backing-memory view survives dispatch unwind.
+// Synchronous C/D host bridge. Fresh instances are the default; the opt-in
+// resident diagnostic restores private memory and unbinds after every call.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -12,6 +12,10 @@ assert.ok(mode === 'c' || mode === 'd', 'KWFEX_INLINE_MODE must be c or d');
 assert.ok(profile === 'up32' || profile === 'up64',
   'KWFEX_INLINE_PROFILE must be up32 or up64');
 assert.ok(modulePath, 'KWFEX_INLINE_MODULE_PATH is required');
+const reuseInstanceSetting = process.env.KWFEX_INLINE_REUSE_INSTANCE ?? '0';
+assert.ok(reuseInstanceSetting === '0' || reuseInstanceSetting === '1',
+  'KWFEX_INLINE_REUSE_INSTANCE must be 0 or 1');
+const reuseInstance = reuseInstanceSetting === '1';
 
 const moduleBytes = readFileSync(modulePath);
 const moduleSha256 = createHash('sha256').update(moduleBytes).digest('hex');
@@ -163,8 +167,18 @@ const stats = {
   postOperationGuestAccessImports: 0,
   checkedTransportCalls: 0,
   adapterResets: 0,
+  residentInstanceMode: reuseInstance,
+  residentInstanceCreates: 0,
+  residentInstanceReuses: 0,
+  residentInstanceEvictions: 0,
+  reentrancyRejects: 0,
   tlbPrebinds: 0,
-  tlbBindingImports: 0,
+  tlbBindingCallbacks: 0,
+  operationTlbBindingCallbacks: 0,
+  postOperationTlbBindingCallbacks: 0,
+  tlbBaseQueries: 0,
+  operationTlbBaseQueries: 0,
+  postOperationTlbBaseQueries: 0,
   tlbValid: 0,
   tlbInvalid: 0,
   bindingReasons: {},
@@ -188,6 +202,7 @@ const stats = {
   crossPageOps: 0n,
   overflowFaults: 0n,
 };
+let residentInstance = null;
 const dispatchKeys = new Map();
 const dispatchEvents = [];
 const guestAccessNames = new Set([
@@ -303,7 +318,7 @@ function queryTlbBase(kernel, cpu, kind) {
 
 function currentTlbBase(kind) {
   assert.ok(active, `${kind} TLB base requested without a current CPU`);
-  stats.tlbBindingImports++;
+  stats.tlbBaseQueries++;
   return queryTlbBase(active.kernel, active.cpu, kind);
 }
 
@@ -401,9 +416,16 @@ function makeGuestImports() {
     last_status: () => kernelExport('kwfex_gva_last_status_v1', []),
   };
   if (mode === 'd') {
-    guestva.tlb_r_base = () => currentTlbBase('read');
-    guestva.tlb_w_base = () => currentTlbBase('write');
+    guestva.tlb_r_base = () => {
+      stats.tlbBindingCallbacks++;
+      return currentTlbBase('read');
+    };
+    guestva.tlb_w_base = () => {
+      stats.tlbBindingCallbacks++;
+      return currentTlbBase('write');
+    };
     guestva.tlb_valid = () => {
+      stats.tlbBindingCallbacks++;
       const valid = bindingValid();
       if (valid) stats.tlbValid++;
       else stats.tlbInvalid++;
@@ -494,6 +516,48 @@ function instantiateForDispatch(kernel, memory) {
     };
   }
   return body;
+}
+
+function instantiateOrReuse(kernel, memory, cpu) {
+  if (!reuseInstance) return instantiateForDispatch(kernel, memory);
+  const sameIdentity = residentInstance && residentInstance.cpu === cpu &&
+    residentInstance.memory === memory &&
+    residentInstance.moduleSha256 === moduleSha256 &&
+    residentInstance.privateMemory.buffer.byteLength ===
+      residentInstance.privateSnapshot.byteLength;
+  if (!sameIdentity && residentInstance) {
+    if (mode === 'd') residentInstance.body.exports.kwfex_inline_unbind_tlb();
+    residentInstance = null;
+    stats.residentInstanceEvictions++;
+  }
+  if (!residentInstance) {
+    const body = instantiateForDispatch(kernel, memory);
+    if (mode === 'd') body.exports.kwfex_inline_unbind_tlb();
+    const privateMemory = body.exports.memory;
+    assert.ok(privateMemory instanceof WebAssembly.Memory,
+      'resident module must export its private memory');
+    residentInstance = {
+      cpu,
+      memory,
+      moduleSha256,
+      body,
+      dLayout: active.dLayout,
+      privateMemory,
+      privateSnapshot: new Uint8Array(privateMemory.buffer).slice(),
+    };
+    stats.residentInstanceCreates++;
+    return body;
+  }
+
+  const cached = residentInstance;
+  if (mode === 'd') cached.body.exports.kwfex_inline_unbind_tlb();
+  active.dLayout = cached.dLayout;
+  const privateBytes = new Uint8Array(cached.privateMemory.buffer);
+  assert.equal(privateBytes.byteLength, cached.privateSnapshot.byteLength,
+    'resident private memory changed size during dispatch reset');
+  privateBytes.set(cached.privateSnapshot);
+  stats.residentInstanceReuses++;
+  return cached.body;
 }
 
 function collectInlineStats(exports) {
@@ -669,13 +733,17 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
 
 function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   stats.dispatchAttempts++;
-  assert.equal(active, null, 'nested dispatch invalidates the current CPU binding');
+  if (active !== null) {
+    stats.reentrancyRejects++;
+    throw new Error('reentrant dispatch rejected while a CPU binding is active');
+  }
   const guestArgs = [address(a0), address(a1), address(a2), u32(a3), u32(a4), address(a5)];
   const key = `${op >>> 0}:${address(a0)}:${address(a1)}:${address(a2)}:${address(a3)}:${address(a4)}:${address(a5)}:${address(resultVa)}`;
   const occurrence = (dispatchKeys.get(key) ?? 0) + 1;
   dispatchKeys.set(key, occurrence);
   const accessImportsBefore = stats.guestAccessImports;
-  const bindingImportsBefore = stats.tlbBindingImports;
+  const bindingCallbacksBefore = stats.tlbBindingCallbacks;
+  const baseQueriesBefore = stats.tlbBaseQueries;
   const prebindsBefore = stats.tlbPrebinds;
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
     binding: null, smcWitness: null, outputSha256: null };
@@ -688,7 +756,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       process.stderr.write(`KWFEX_INLINE_LAYOUT profile=${profile} ${JSON.stringify(layout)}\n`);
       layoutPrinted = true;
     }
-    const body = instantiateForDispatch(kernel, memory);
+    const body = instantiateOrReuse(kernel, memory, cpu);
     body.exports.kwfex_guestva_reset_fault();
     if (mode === 'd') body.exports.kwfex_inline_reset_stats();
     if (mode === 'd') {
@@ -710,6 +778,11 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       stats.statusFailures++;
       return packed(3, 0);
     }
+    const operationTlbBindingCallbacks =
+      stats.tlbBindingCallbacks - bindingCallbacksBefore;
+    const operationTlbBaseQueries = stats.tlbBaseQueries - baseQueriesBefore;
+    stats.operationTlbBindingCallbacks += operationTlbBindingCallbacks;
+    stats.operationTlbBaseQueries += operationTlbBaseQueries;
     // Separate the real thunk operation from output publication and the
     // post-call smoke witness below. The aggregate counter remains intact.
     const operationGuestAccessImports =
@@ -753,7 +826,15 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     const guestAccessImports = stats.guestAccessImports - accessImportsBefore;
     const postOperationGuestAccessImports =
       guestAccessImports - operationGuestAccessImports;
+    const tlbBindingCallbacks =
+      stats.tlbBindingCallbacks - bindingCallbacksBefore;
+    const tlbBaseQueries = stats.tlbBaseQueries - baseQueriesBefore;
+    const postOperationTlbBindingCallbacks =
+      tlbBindingCallbacks - operationTlbBindingCallbacks;
+    const postOperationTlbBaseQueries = tlbBaseQueries - operationTlbBaseQueries;
     stats.postOperationGuestAccessImports += postOperationGuestAccessImports;
+    stats.postOperationTlbBindingCallbacks += postOperationTlbBindingCallbacks;
+    stats.postOperationTlbBaseQueries += postOperationTlbBaseQueries;
     if (dispatchStatus === 0)
       stats.dispatchCompleted++;
     const outputSha256 = dispatchStatus === 0 ? active.outputSha256 : null;
@@ -769,7 +850,12 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       guest_access_imports: guestAccessImports,
       operation_guest_access_imports: operationGuestAccessImports,
       post_operation_guest_access_imports: postOperationGuestAccessImports,
-      tlb_binding_imports: stats.tlbBindingImports - bindingImportsBefore,
+      tlb_binding_callbacks: tlbBindingCallbacks,
+      operation_tlb_binding_callbacks: operationTlbBindingCallbacks,
+      post_operation_tlb_binding_callbacks: postOperationTlbBindingCallbacks,
+      tlb_base_queries: tlbBaseQueries,
+      operation_tlb_base_queries: operationTlbBaseQueries,
+      post_operation_tlb_base_queries: postOperationTlbBaseQueries,
       tlb_prebinds: stats.tlbPrebinds - prebindsBefore,
       inline: inlineCall,
       key_sha256: createHash('sha256').update(key).digest('hex'),

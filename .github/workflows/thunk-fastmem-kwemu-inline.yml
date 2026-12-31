@@ -277,6 +277,7 @@ jobs:
             c_log="results/boot-$width-checked"
             NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
             KWFEX_INLINE_MODE=c \
+            KWFEX_INLINE_REUSE_INSTANCE=0 \
             KWFEX_INLINE_PROFILE="$profile" \
             KWFEX_INLINE_MODULE_PATH="$PWD/inputs/z3/out/pr92_mode_c.wasm" \
             timeout 240 node "$UNKERNEL/js/cli.ts" \
@@ -328,6 +329,7 @@ jobs:
             d_log="results/boot-$width-inline"
             NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
             KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=0 \
             KWFEX_INLINE_PROFILE="$profile" \
             KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-$profile.wasm" \
             timeout 240 node "$UNKERNEL/js/cli.ts" \
@@ -344,11 +346,51 @@ jobs:
             grep -F "KWFEX_INLINE_HOST_SUMMARY mode=d profile=$profile " "$d_log.out"
             grep -F "KWFEX_INLINE_SMC_CODEFLAG_WITNESS mode=d profile=$profile " "$d_log.out"
             echo "KWFEX_INLINE_CLOSED width=$width arm=inline code=0 kind=halt reason=halt"
+
+            for reuse_mode in c d; do
+              reuse_log="results/boot-$width-$reuse_mode-resident"
+              if [[ "$reuse_mode" == c ]]; then
+                reuse_module="$PWD/inputs/z3/out/pr92_mode_c.wasm"
+                reuse_initrd="$RUNNER_TEMP/init-1.cpio"
+                reuse_arm=checked
+              else
+                reuse_module="$PWD/results/pr92_mode_d-$profile.wasm"
+                reuse_initrd="$RUNNER_TEMP/init-2.cpio"
+                reuse_arm=inline
+              fi
+              NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+              KWFEX_INLINE_MODE="$reuse_mode" \
+              KWFEX_INLINE_REUSE_INSTANCE=1 \
+              KWFEX_INLINE_PROFILE="$profile" \
+              KWFEX_INLINE_MODULE_PATH="$reuse_module" \
+              timeout 240 node "$UNKERNEL/js/cli.ts" \
+                --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+                --initrd "$reuse_initrd" \
+                --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+                </dev/null >"$reuse_log.out" 2>"$reuse_log.err" || {
+                  tail -n 100 "$reuse_log.out" "$reuse_log.err"
+                  exit 1
+                }
+              cat "$reuse_log.err" >> "$reuse_log.out"
+              grep -F "KWFEX_FT_LIVE_PASS arm=$reuse_arm " "$reuse_log.out"
+              grep -F 'kernel exited: halt (code 0)' "$reuse_log.out"
+              grep -F "KWFEX_INLINE_HOST_SUMMARY mode=$reuse_mode profile=$profile " \
+                "$reuse_log.out"
+              if [[ "$reuse_mode" == d ]]; then
+                grep -F "KWFEX_INLINE_SMC_CODEFLAG_WITNESS mode=d profile=$profile " \
+                  "$reuse_log.out"
+              fi
+              echo "KWFEX_INLINE_CLOSED width=$width arm=$reuse_arm resident=1 code=0 kind=halt reason=halt"
+            done
           done
           node thunk/fastmem-fex/kwemu-inline/verify_live.mjs \
             results/boot-64-checked.out results/boot-64-inline.out \
             results/boot-32-checked.out results/boot-32-inline.out \
-            results/c-vs-d-trace.json | tee results/c-vs-d-summary.txt
+            results/c-vs-d-trace.json \
+            results/boot-64-checked-resident.out \
+            results/boot-64-inline-resident.out \
+            results/boot-32-checked-resident.out \
+            results/boot-32-inline-resident.out | tee results/c-vs-d-summary.txt
           cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
           sha256sum inputs/stock/kernel*.wasm inputs/z3/out/pr92_raw.wasm \
             inputs/z3/out/pr92_mode_c.wasm results/pr92_mode_c-*.wasm \

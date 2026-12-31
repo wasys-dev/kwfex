@@ -4,9 +4,18 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
-assert.equal(args.length, 5,
-  'usage: verify_live.mjs C64_LOG D64_LOG C32_LOG D32_LOG TRACE_JSON');
-const [c64Path, d64Path, c32Path, d32Path, tracePath] = args;
+assert.ok(args.length === 5 || args.length === 9,
+  'usage: verify_live.mjs C64_LOG D64_LOG C32_LOG D32_LOG TRACE_JSON [C64_RESIDENT_LOG D64_RESIDENT_LOG C32_RESIDENT_LOG D32_RESIDENT_LOG]');
+const [c64Path, d64Path, c32Path, d32Path, tracePath,
+  c64ResidentPath, d64ResidentPath, c32ResidentPath, d32ResidentPath] = args;
+
+function reportWarmEventFailure(event, profile, reason) {
+  console.error(`KWFEX_INLINE_WARM_ASSERT_FAILURE ${JSON.stringify({
+    profile,
+    reason,
+    event,
+  })}`);
+}
 
 function parseSummary(text, mode, profile) {
   const prefix = `KWFEX_INLINE_HOST_SUMMARY mode=${mode} profile=${profile} `;
@@ -72,12 +81,30 @@ function assertTimedDispatches(events, stats, timings, mode, profile) {
       assert.equal(event.output_sha256, baseline.output_sha256,
         `${profile}/${mode}/${item.op}: timed output bytes differ from baseline`);
       if (mode === 'd') {
+        if (Number(event.operation_guest_access_imports) !== 0)
+          reportWarmEventFailure(event, profile,
+            `${item.op}: timed D operation used GuestVA translation imports`);
         assert.equal(Number(event.operation_guest_access_imports), 0,
           `${profile}/${item.op}: warm D thunk operation used GuestVA translation imports`);
-        assert.equal(Number(event.tlb_binding_imports), 0,
-          `${profile}/${item.op}: warm D thunk operation used TLB-binding imports`);
+        if (Number(event.operation_tlb_binding_callbacks) !== 0)
+          reportWarmEventFailure(event, profile,
+            `${item.op}: warm D thunk operation used TLB-binding callbacks`);
+        assert.equal(Number(event.operation_tlb_binding_callbacks), 0,
+          `${profile}/${item.op}: warm D thunk operation used TLB-binding callbacks`);
+        if (Number(event.operation_tlb_base_queries) !== 0)
+          reportWarmEventFailure(event, profile,
+            `${item.op}: warm D thunk operation queried current TLB bases`);
+        assert.equal(Number(event.operation_tlb_base_queries), 0,
+          `${profile}/${item.op}: warm D thunk operation queried current TLB bases`);
+        if (Number(event.tlb_prebinds) !== 1)
+          reportWarmEventFailure(event, profile,
+            `${item.op}: timed D dispatch did not pre-bind exactly once`);
         assert.equal(Number(event.tlb_prebinds), 1,
           `${profile}/${item.op}: warm D dispatch did not use exactly one host pre-bind`);
+        if (!event.inline || BigInt(event.inline.read_hits) === 0n ||
+            BigInt(event.inline.write_hits) === 0n)
+          reportWarmEventFailure(event, profile,
+            `${item.op}: timed D dispatch lacked inline read/write hits`);
         assert.ok(event.inline && BigInt(event.inline.read_hits) > 0n &&
           BigInt(event.inline.write_hits) > 0n,
         `${profile}/${item.op}: warm D timing lacked inline read/write hits`);
@@ -95,8 +122,10 @@ function assertTimedDispatches(events, stats, timings, mode, profile) {
         sum + Number(event.operation_guest_access_imports), 0),
       post_operation_guestva_imports: timed.reduce((sum, event) =>
         sum + Number(event.post_operation_guest_access_imports), 0),
-      tlb_binding_imports: timed.reduce((sum, event) =>
-        sum + Number(event.tlb_binding_imports ?? 0), 0),
+      tlb_binding_callbacks: timed.reduce((sum, event) =>
+        sum + Number(event.operation_tlb_binding_callbacks ?? 0), 0),
+      tlb_base_queries: timed.reduce((sum, event) =>
+        sum + Number(event.operation_tlb_base_queries ?? 0), 0),
       tlb_prebinds: timed.reduce((sum, event) =>
         sum + Number(event.tlb_prebinds ?? 0), 0) });
   }
@@ -326,32 +355,34 @@ function assertWarmNoncontiguousHits(text, events, profile) {
   assert.equal(matching.length, 1,
     `${profile}: warm noncontiguous alias call was not uniquely observed`);
   const event = matching[0];
+  if (!event.inline || BigInt(event.inline.read_hits) === 0n ||
+      BigInt(event.inline.write_hits) === 0n ||
+      Number(event.operation_guest_access_imports) !== 0 ||
+      Number(event.operation_tlb_binding_callbacks) !== 0 ||
+      Number(event.operation_tlb_base_queries) !== 0 ||
+      Number(event.tlb_prebinds) !== 1 || BigInt(event.inline.overflow_faults) !== 0n) {
+    reportWarmEventFailure(event, profile,
+      'warm noncontiguous event violated an inline/import/prebind/overflow invariant');
+  }
   assert.ok(event.inline && BigInt(event.inline.read_hits) > 0n,
     `${profile}: warm noncontiguous pages had no inline D read hits`);
   assert.ok(BigInt(event.inline.write_hits) > 0n,
     `${profile}: warm noncontiguous alias output had no inline D write hits`);
-  if (Number(event.operation_guest_access_imports) !== 0) {
-    console.error(`KWFEX_INLINE_WARM_ASSERT_FAILURE ${JSON.stringify({
-      profile,
-      reason: 'warm inline thunk operation called GuestVA translation imports',
-      index: event.ordinal,
-      op: event.operation,
-      guestAccessImports: Number(event.guest_access_imports),
-      operationGuestAccessImports: Number(event.operation_guest_access_imports),
-      postOperationGuestAccessImports:
-        Number(event.post_operation_guest_access_imports),
-      tlbBindingImports: Number(event.tlb_binding_imports),
-      readHits: event.inline?.read_hits ?? null,
-      writeHits: event.inline?.write_hits ?? null,
-      crossPageOps: event.inline?.cross_page_ops ?? null,
-      slowFills: event.inline?.slow_fills ?? null,
-      full_event: event,
-    })}`);
-  }
+  if (Number(event.operation_guest_access_imports) !== 0)
+    reportWarmEventFailure(event, profile,
+      'warm inline thunk operation called GuestVA translation imports');
   assert.equal(Number(event.operation_guest_access_imports), 0,
     'warm inline thunk operation called GuestVA translation imports');
-  assert.equal(Number(event.tlb_binding_imports), 0,
-    `${profile}: warm noncontiguous dispatch called TLB-binding imports`);
+  if (Number(event.operation_tlb_binding_callbacks) !== 0)
+    reportWarmEventFailure(event, profile,
+      'warm inline thunk operation called TLB-binding callbacks');
+  assert.equal(Number(event.operation_tlb_binding_callbacks), 0,
+    `${profile}: warm noncontiguous operation called TLB-binding callbacks`);
+  if (Number(event.operation_tlb_base_queries) !== 0)
+    reportWarmEventFailure(event, profile,
+      'warm inline thunk operation queried current TLB bases');
+  assert.equal(Number(event.operation_tlb_base_queries), 0,
+    `${profile}: warm noncontiguous operation queried current TLB bases`);
   assert.equal(Number(event.tlb_prebinds), 1,
     `${profile}: warm noncontiguous dispatch did not use exactly one host pre-bind`);
   assert.equal(BigInt(event.inline.overflow_faults), 0n,
@@ -384,7 +415,7 @@ function assertRestart(events, predicate, label, expectedAccess, expectedFaultVa
   return { fault, retry };
 }
 
-function parseProfile(profile, cPath, dPath) {
+function parseProfile(profile, cPath, dPath, reuseExpected = false) {
   const cText = readFileSync(cPath, 'utf8').replaceAll('\r', '');
   const dText = readFileSync(dPath, 'utf8').replaceAll('\r', '');
   assert.match(cText, /KWFEX_FT_HIGH_ALIAS_COLD arm=checked path=linux-same-rip-restart no_manual_pretouch=1/);
@@ -466,12 +497,44 @@ function parseProfile(profile, cPath, dPath) {
 
   const cs = cSummary.stats;
   const ds = dSummary.stats;
+  for (const [mode, summary] of [['c', cs], ['d', ds]]) {
+    assert.equal(summary.residentInstanceMode, reuseExpected,
+      `${profile}/${mode}: resident-instance mode differs from requested arm`);
+    if (reuseExpected) {
+      assert.equal(Number(summary.residentInstanceCreates), 1,
+        `${profile}/${mode}: expected one resident instance creation`);
+      assert.equal(Number(summary.residentInstanceReuses),
+        Number(summary.dispatchAttempts) - 1,
+      `${profile}/${mode}: resident instance was not reused for every later dispatch`);
+      assert.equal(Number(summary.residentInstanceEvictions), 0,
+        `${profile}/${mode}: resident instance identity unexpectedly changed`);
+    } else {
+      assert.equal(Number(summary.residentInstanceCreates), 0,
+        `${profile}/${mode}: fresh baseline unexpectedly cached an instance`);
+      assert.equal(Number(summary.residentInstanceReuses), 0,
+        `${profile}/${mode}: fresh baseline unexpectedly reused an instance`);
+    }
+    assert.equal(Number(summary.reentrancyRejects), 0,
+      `${profile}/${mode}: dispatch reentrancy was observed`);
+  }
   assert.equal(Number(cs.tlbPrebinds), 0,
     `${profile}: checked C unexpectedly pre-bound the inline D TLB`);
   assert.equal(Number(ds.tlbPrebinds), dEvents.length,
     `${profile}: D host pre-bind count differs from dispatch count`);
   assert.ok(dEvents.every((event) => Number(event.tlb_prebinds) === 1),
     `${profile}: one or more D dispatches did not perform exactly one host pre-bind`);
+  for (const [name, field] of [
+    ['tlbBindingCallbacks', 'tlb_binding_callbacks'],
+    ['operationTlbBindingCallbacks', 'operation_tlb_binding_callbacks'],
+    ['postOperationTlbBindingCallbacks', 'post_operation_tlb_binding_callbacks'],
+    ['tlbBaseQueries', 'tlb_base_queries'],
+    ['operationTlbBaseQueries', 'operation_tlb_base_queries'],
+    ['postOperationTlbBaseQueries', 'post_operation_tlb_base_queries'],
+  ]) {
+    assert.equal(Number(ds[name]), dEvents.reduce((sum, event) =>
+      sum + Number(event[field]), 0),
+    `${profile}: D summary ${name} differs from event accounting`);
+  }
   assert.ok(Number(cs.dispatchCompleted) > 0 && Number(ds.dispatchCompleted) > 0);
   // This harness enters the Wasm GuestVA import ABI directly. The legacy
   // copy_from/copy_to checked-transport counter must remain zero in both arms.
@@ -595,11 +658,20 @@ function parseProfile(profile, cPath, dPath) {
   result.importBreakdown = {
     checked: {
       guestva_translation_imports: Number(cs.guestAccessImports),
-      tlb_binding_imports: Number(cs.tlbBindingImports),
+      tlb_binding_callbacks: Number(cs.tlbBindingCallbacks),
+      tlb_base_queries: Number(cs.tlbBaseQueries),
+      host_prebinds: Number(cs.tlbPrebinds),
     },
     inline: {
       guestva_translation_imports: Number(ds.guestAccessImports),
-      tlb_binding_imports: Number(ds.tlbBindingImports),
+      tlb_binding_callbacks: Number(ds.tlbBindingCallbacks),
+      operation_tlb_binding_callbacks: Number(ds.operationTlbBindingCallbacks),
+      post_operation_tlb_binding_callbacks:
+        Number(ds.postOperationTlbBindingCallbacks),
+      tlb_base_queries: Number(ds.tlbBaseQueries),
+      operation_tlb_base_queries: Number(ds.operationTlbBaseQueries),
+      post_operation_tlb_base_queries: Number(ds.postOperationTlbBaseQueries),
+      host_prebinds: Number(ds.tlbPrebinds),
     },
   };
   return result;
@@ -609,6 +681,29 @@ const profiles = [
   parseProfile('up64', c64Path, d64Path),
   parseProfile('up32', c32Path, d32Path),
 ];
+const residentProfiles = c64ResidentPath ? [
+  parseProfile('up64', c64ResidentPath, d64ResidentPath, true),
+  parseProfile('up32', c32ResidentPath, d32ResidentPath, true),
+] : [];
+for (const residentProfile of residentProfiles) {
+  const fresh = profiles.find((item) => item.profile === residentProfile.profile);
+  assert.deepEqual(residentProfile.cases, fresh.cases,
+    `${residentProfile.profile} resident C/D changed case output from fresh baseline`);
+  for (const mode of ['checked', 'inline']) {
+    const key = mode === 'checked' ? 'c' : 'd';
+    assert.equal(residentProfile.counters[key].dispatchAttempts,
+      fresh.counters[key].dispatchAttempts,
+      `resident ${residentProfile.profile}/${mode}: dispatch attempts differ from fresh baseline`);
+    assert.equal(residentProfile.counters[key].dispatchCompleted,
+      fresh.counters[key].dispatchCompleted,
+      `resident ${residentProfile.profile}/${mode}: completed dispatches differ from fresh baseline`);
+    const proofShape = (rows) => rows.map((row) => [row.op, row.dispatches,
+      row.output_bytes, row.output_sha256]);
+    assert.deepEqual(proofShape(residentProfile.timedDispatchProof[key]),
+      proofShape(fresh.timedDispatchProof[key]),
+      `resident ${residentProfile.profile}/${mode}: timed output proof differs from fresh baseline`);
+  }
+}
 const trace = {
   schema: 'kwfex-c-vs-d-live-trace/v1',
   pins: {
@@ -622,12 +717,13 @@ const trace = {
     z3ArtifactSha256: '09c1892b236cf14cdca0172398106bffded5159334998d813f107503678f8e5c',
   },
   profiles,
+  residentInstanceProfiles: residentProfiles,
 };
 writeFileSync(tracePath, `${JSON.stringify(trace, null, 2)}\n`);
 for (const profile of profiles) {
   const { c, d } = profile.counters;
-  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=c guestva_translation_imports=${c.guestAccessImports} tlb_binding_imports=${c.tlbBindingImports}`);
-  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.guestAccessImports} tlb_binding_imports=${d.tlbBindingImports} tlb_host_prebinds=${d.tlbPrebinds}`);
+  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=c guestva_translation_imports=${c.guestAccessImports} tlb_binding_callbacks=${c.tlbBindingCallbacks} tlb_base_queries=${c.tlbBaseQueries} tlb_host_prebinds=${c.tlbPrebinds}`);
+  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.guestAccessImports} tlb_binding_callbacks=${d.tlbBindingCallbacks} operation_tlb_binding_callbacks=${d.operationTlbBindingCallbacks} post_operation_tlb_binding_callbacks=${d.postOperationTlbBindingCallbacks} tlb_base_queries=${d.tlbBaseQueries} operation_tlb_base_queries=${d.operationTlbBaseQueries} post_operation_tlb_base_queries=${d.postOperationTlbBaseQueries} tlb_host_prebinds=${d.tlbPrebinds}`);
   console.log(`KWFEX_INLINE_OPERATION_IMPORT_SUMMARY profile=${profile.profile} mode=c guestva_translation_imports=${c.operationGuestAccessImports} post_operation_guestva_imports=${c.postOperationGuestAccessImports}`);
   console.log(`KWFEX_INLINE_OPERATION_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.operationGuestAccessImports} post_operation_guestva_imports=${d.postOperationGuestAccessImports}`);
   console.log(`KWFEX_INLINE_TIMED_DISPATCHES profile=${profile.profile} C_attempts=${c.dispatchAttempts} C_completed=${c.dispatchCompleted} D_attempts=${d.dispatchAttempts} D_completed=${d.dispatchCompleted} op1=64/64 op2=64/64`);
@@ -639,9 +735,23 @@ for (const profile of profiles) {
     console.log(`KWFEX_FT_TIMING profile=${profile.profile} arm=checked op=${op} iterations=${checked.iterations} elapsed_ns=${checked.elapsedNs} bytes=${checked.bytes}`);
     console.log(`KWFEX_FT_TIMING profile=${profile.profile} arm=inline op=${op} iterations=${inline.iterations} elapsed_ns=${inline.elapsedNs} bytes=${inline.bytes}`);
     const speedup = checked.elapsedNs / inline.elapsedNs;
-    console.log(`KWFEX_INLINE_TIMING_PARITY profile=${profile.profile} op=${op} C_dispatches=${checkedProof.dispatches}/64 D_dispatches=${inlineProof.dispatches}/64 C_elapsed_ns=${checked.elapsedNs} D_elapsed_ns=${inline.elapsedNs} speedup=${speedup.toFixed(2)}x C_bytes=${checkedProof.output_bytes} D_bytes=${inlineProof.output_bytes} output_sha256=${checkedProof.output_sha256} C_guestva_operation_imports=${checkedProof.guestva_translation_imports} D_guestva_operation_imports=${inlineProof.guestva_translation_imports} D_tlb_binding_imports=${inlineProof.tlb_binding_imports} D_tlb_host_prebinds=${inlineProof.tlb_prebinds} D_post_operation_imports=${inlineProof.post_operation_guestva_imports}`);
+    console.log(`KWFEX_INLINE_TIMING_PARITY profile=${profile.profile} op=${op} C_dispatches=${checkedProof.dispatches}/64 D_dispatches=${inlineProof.dispatches}/64 C_elapsed_ns=${checked.elapsedNs} D_elapsed_ns=${inline.elapsedNs} speedup=${speedup.toFixed(2)}x C_bytes=${checkedProof.output_bytes} D_bytes=${inlineProof.output_bytes} output_sha256=${checkedProof.output_sha256} C_guestva_operation_imports=${checkedProof.guestva_translation_imports} D_guestva_operation_imports=${inlineProof.guestva_translation_imports} D_operation_tlb_binding_callbacks=${inlineProof.tlb_binding_callbacks} D_operation_tlb_base_queries=${inlineProof.tlb_base_queries} D_tlb_host_prebinds=${inlineProof.tlb_prebinds} D_post_operation_imports=${inlineProof.post_operation_guestva_imports}`);
   }
   console.log(`KWFEX_C_VS_D_PROFILE_PASS profile=${profile.profile} C_guest_access_imports=${c.guestAccessImports} D_guest_access_imports=${d.guestAccessImports} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_slow_fills=${d.slowFills} D_cross_page=${d.crossPageOps} D_faults=${d.requiredPageFaults} backing_memory_bits=${profile.layout.backing_memory_bits} adapter_pointer_bits=${profile.layout.adapter_pointer_bits} halt=0`);
   console.log(`KWFEX_INLINE_NONCONTIG_HITS profile=${profile.profile} D_read_hits=${profile.warmNoncontiguousHits.inline.read_hits} D_write_hits=${profile.warmNoncontiguousHits.inline.write_hits} dispatch=${profile.warmNoncontiguousHits.dispatch_ordinal} guest_access_imports=${profile.warmNoncontiguousHits.guest_access_imports}`);
+}
+for (const residentProfile of residentProfiles) {
+  const fresh = profiles.find((item) => item.profile === residentProfile.profile);
+  for (const op of ['vkCmdCopyBuffer', 'vkUpdateDescriptorSets']) {
+    const freshC = fresh.timings.checked.find((row) => row.op === op);
+    const freshD = fresh.timings.inline.find((row) => row.op === op);
+    const residentC = residentProfile.timings.checked.find((row) => row.op === op);
+    const residentD = residentProfile.timings.inline.find((row) => row.op === op);
+    console.log(`KWFEX_INLINE_INSTANCE_REUSE_TIMING profile=${residentProfile.profile} op=${op} iterations=64 fresh_C_ns=${freshC.elapsedNs} resident_C_ns=${residentC.elapsedNs} fresh_D_ns=${freshD.elapsedNs} resident_D_ns=${residentD.elapsedNs} fresh_C_over_D=${(freshC.elapsedNs / freshD.elapsedNs).toFixed(2)}x resident_C_over_D=${(residentC.elapsedNs / residentD.elapsedNs).toFixed(2)}x C_bytes=${residentC.bytes} D_bytes=${residentD.bytes}`);
+  }
+  for (const mode of ['c', 'd']) {
+    const counters = residentProfile.counters[mode];
+    console.log(`KWFEX_INLINE_INSTANCE_REUSE_PASS profile=${residentProfile.profile} mode=${mode} creates=${counters.residentInstanceCreates} reuses=${counters.residentInstanceReuses} evictions=${counters.residentInstanceEvictions} reentrancy_rejects=${counters.reentrancyRejects} attempts=${counters.dispatchAttempts} completed=${counters.dispatchCompleted} halt=0`);
+  }
 }
 console.log(`KWFEX_C_VS_D_LIVE_PASS profiles=2 trace=${tracePath}`);
