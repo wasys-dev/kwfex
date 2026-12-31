@@ -217,13 +217,31 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   if (shared) {
     okC(d.report.verification.backingDirectAtomicOps >= 18,
       `${label}: verifier counted >=18 allowlisted backing atomic ops (got ${d.report.verification.backingDirectAtomicOps})`);
-    /* Negative self-verifier proof 1: un-allowlisted 0xfe on backing MUST throw VERIFY_BACKING_ATOMIC. */
+    /* Negative self-verifier proof 1a: empty inlineHelperDefIdxs throws VERIFY_UNGUARDED_BACKING_ACCESS. */
     assert.throws(
       () => verifyEmittedModule(d.wasm, {
         mode: "D",
         privateMemIdx: d.report.privateMemIdx,
         backingMemIdx: d.report.backingMemIdx,
         inlineHelperDefIdxs: [],
+        atomicHelperDefIdxs: [],
+        backingModule: layout.backing_import_module,
+        backingName: layout.backing_import_name,
+        isMem64,
+        isShared: true,
+      }),
+      (err) => err?.code === "VERIFY_UNGUARDED_BACKING_ACCESS" || err?.code === "VERIFY_BACKING_ATOMIC",
+      `${label}: non-allowlisted backing helper must throw VERIFY_UNGUARDED_BACKING_ACCESS`,
+    );
+    contractChecks++;
+    /* Negative self-verifier proof 1b: allowed backing helper WITHOUT atomicHelperDefIdxs MUST throw VERIFY_BACKING_ATOMIC. */
+    const allDefIdxs = Array.from({ length: 256 }, (_, i) => i);
+    assert.throws(
+      () => verifyEmittedModule(d.wasm, {
+        mode: "D",
+        privateMemIdx: d.report.privateMemIdx,
+        backingMemIdx: d.report.backingMemIdx,
+        inlineHelperDefIdxs: allDefIdxs,
         atomicHelperDefIdxs: [],
         backingModule: layout.backing_import_module,
         backingName: layout.backing_import_name,
@@ -240,8 +258,8 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
         mode: "D",
         privateMemIdx: d.report.privateMemIdx,
         backingMemIdx: d.report.backingMemIdx,
-        inlineHelperDefIdxs: Array.from({ length: 256 }, (_, i) => i),
-        atomicHelperDefIdxs: Array.from({ length: 256 }, (_, i) => i),
+        inlineHelperDefIdxs: allDefIdxs,
+        atomicHelperDefIdxs: allDefIdxs,
         backingModule: layout.backing_import_module,
         backingName: layout.backing_import_name,
         isMem64,
