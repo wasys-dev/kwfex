@@ -1,0 +1,156 @@
+{
+  "schema": "kwfex.wine-dibdrv-dispatch-manifest.v2",
+  "targetModule": "kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm",
+  "targetModuleUp32": "kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm",
+  "exportCount": 100,
+  "functionImportCount": 13,
+  "pinnedZ3ArtifactId": 18348339124,
+  "pinnedZ3Sha256": "14111f4135194174fb2579ee1fc096b107088f8a2a3071d0b8c0754d2ee9dd0e",
+  "licenseSplit": {
+    "wineDerivedKernels": "LGPL-2.1-or-later (wine-mirror/wine@db11d0fe)",
+    "glueAndSpecs": "MIT"
+  },
+  "abiContract": {
+    "backingImport": "kwfex_guestva_backing.mem",
+    "maxSpanPages": 16,
+    "returnCodes": {
+      "0": "ok (complete, zero partial writes)",
+      "1": "non-fatal reject (alias overlap or page slice < min bytes) — fall back to Mode C / host",
+      "2": "invalid arguments",
+      "-1": "unmapped guest page — zero partial writes",
+      "-5": "COW_RO / non-writable dst page or tlb_valid=0 — zero partial writes, safe same-RIP restart",
+      "-6": "code_flag=1<<63 SMC-marked dst page — zero partial writes, route to slow path"
+    },
+    "bindOrdering": "call kwfex_inline_bind_tlb(rBase, wBase, valid) AFTER kwfex_inline_reset_stats(); unbind in finally"
+  },
+  "hooks": [
+    {
+      "wineHook": "dibdrv_BlendImage (blend_rects_8888)",
+      "export": "kwfex_z3e_blend_8888",
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, stride:i32, const_alpha:i32, alpha_fmt:i32, src_compression:i32) -> i32",
+      "preflight": "atomic 2D rw (dst write + src read)",
+      "aliasPolicy": "reject rc=1 on overlap"
+    },
+    {
+      "wineHook": "dibdrv_BlendImage (blend_rects_32)",
+      "export": "kwfex_z3e_blend_32",
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32, r_len:i32, g_len:i32, b_len:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "preflight": "atomic 2D rw (dst write + src read)",
+      "aliasPolicy": "reject rc=1 on overlap"
+    },
+    {
+      "wineHook": "dibdrv_solid_rects (32bpp)",
+      "export": "kwfex_z3e_solid_rects_32",
+      "sig": "(dst_va_row0:i64, d_stride:i32, rects_va:i64, num_rects:i32, rop_and:i32, rop_xor:i32) -> i32",
+      "preflight": "Phase-1 atomic write preflight over all non-empty rects",
+      "aliasPolicy": "dst only"
+    },
+    {
+      "wineHook": "dibdrv_copy_rect (32bpp disjoint SRCCOPY)",
+      "export": "kwfex_z3e_copy_rect_32",
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "preflight": "atomic 2D rw",
+      "aliasPolicy": "reject rc=1 on overlap"
+    },
+    {
+      "wineHook": "dibdrv_copy_rect (32bpp overlapping SRCCOPY)",
+      "export": "kwfex_z3e_copy_rect_32_memmove",
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "preflight": "atomic 2D rw",
+      "aliasPolicy": "overlap-safe (H/V/diagonal memmove)"
+    },
+    {
+      "wineHook": "dibdrv_rop (32bpp R2_XORPEN)",
+      "export": "kwfex_z3e_rop_xor_32",
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "preflight": "atomic 2D rw",
+      "aliasPolicy": "reject rc=1 on overlap"
+    },
+    {
+      "wineHook": "dibdrv_StretchBlt (32bpp nearest-neighbor)",
+      "export": "kwfex_z3e_stretch_blit_32",
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "preflight": "atomic 2D rw",
+      "aliasPolicy": "same-size memmove; scaled rejects overlap rc=1"
+    },
+    {
+      "wineHook": "GdiGradientFill (GRADIENT_FILL_RECT_H)",
+      "export": "kwfex_z3e_gradient_fill_rect_32",
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, c0_bgra:i32, c1_bgra:i32, mode:i32) -> i32",
+      "mode": 0,
+      "preflight": "atomic 2D write",
+      "aliasPolicy": "dst only"
+    },
+    {
+      "wineHook": "GdiGradientFill (GRADIENT_FILL_RECT_V)",
+      "export": "kwfex_z3e_gradient_fill_rect_32",
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, c0_bgra:i32, c1_bgra:i32, mode:i32) -> i32",
+      "mode": 1,
+      "preflight": "atomic 2D write",
+      "aliasPolicy": "dst only"
+    },
+    {
+      "wineHook": "dibdrv_DrawGlyph (8-bit grayscale AA)",
+      "export": "kwfex_z3e_text_aa_8_to_32",
+      "sig": "(dst_va:i64, d_stride:i32, src_mask_va:i64, m_stride:i32, w:i32, h:i32, fg_color:i32) -> i32",
+      "preflight": "atomic 2D rw (dst write + mask read)",
+      "aliasPolicy": "reject rc=1 on overlap"
+    },
+    {
+      "wineHook": "dibdrv_DrawGlyph (ClearType LCD subpixel)",
+      "export": "kwfex_z3e_text_lcd_subpixel_32",
+      "sig": "(dst_va:i64, d_stride:i32, src_mask_va:i64, m_stride:i32, w:i32, h:i32, fg_color:i32, mask_bpp:i32) -> i32",
+      "preflight": "atomic 2D rw (dst write + mask read)",
+      "aliasPolicy": "reject rc=1 on overlap"
+    },
+    {
+      "wineHook": "dibdrv_RoundRect (filled)",
+      "export": "kwfex_z3e_roundrect_fill_32",
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, rx:i32, ry:i32, fill_color:i32) -> i32",
+      "preflight": "atomic 2D write",
+      "aliasPolicy": "dst only"
+    },
+    {
+      "wineHook": "dibdrv_LineTo (solid 1px Bresenham)",
+      "export": "kwfex_z3e_line_bresenham_32",
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, x0:i32, y0:i32, x1:i32, y1:i32, color:i32) -> i32",
+      "preflight": "page-deduped atomic Phase-1 write preflight",
+      "aliasPolicy": "dst only"
+    },
+    {
+      "wineHook": "dibdrv_Ellipse (filled)",
+      "export": "kwfex_z3e_ellipse_fill_32",
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, fill_color:i32) -> i32",
+      "preflight": "atomic 2D write (w,h <= 32768)",
+      "aliasPolicy": "dst only"
+    },
+    {
+      "wineHook": "dibdrv_BlendImage (RGB565 -> XRGB8888)",
+      "export": "kwfex_z3e_blend_565_to_8888_32",
+      "sig": "(dst_va:i64, d_stride:i32, src565_va:i64, s_stride:i32, w:i32, h:i32, const_alpha:i32) -> i32",
+      "preflight": "atomic 2D rw",
+      "aliasPolicy": "reject rc=1 on overlap"
+    },
+    {
+      "wineHook": "dibdrv_StretchBlt (24bpp BGR -> XRGB8888)",
+      "export": "kwfex_z3e_blit_24bpp_to_32_stretch",
+      "sig": "(dst_va:i64, d_stride:i32, src24_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "preflight": "atomic 2D rw",
+      "aliasPolicy": "reject rc=1 on overlap"
+    },
+    {
+      "wineHook": "dibdrv_MaskBlt (2-source 1bpp MSB mask)",
+      "export": "kwfex_z3e_mask_blt_2src_32",
+      "sig": "(dst_va:i64, d_stride:i32, src_fg_va:i64, fg_stride:i32, src_bg_va:i64, bg_stride:i32, mask_va:i64, m_stride:i32, w:i32, h:i32) -> i32",
+      "preflight": "atomic 4-rect preflight (dst write + fg/bg/mask read)",
+      "aliasPolicy": "reject rc=1 on dst overlap; src_fg==src_bg allowed"
+    },
+    {
+      "wineHook": "dibdrv_PlgBlt (smooth bilinear affine)",
+      "export": "kwfex_z3e_blit_bilinear_affine_32",
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, u0_q16:i32, v0_q16:i32, dudx_q16:i32, dvdx_q16:i32, dudy_q16:i32, dvdy_q16:i32, oob_mode:i32) -> i32",
+      "preflight": "atomic 2D rw",
+      "aliasPolicy": "reject rc=1 on overlap"
+    }
+  ]
+}
