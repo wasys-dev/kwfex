@@ -20,10 +20,10 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
-const [cPath, d64Path, d64MruPath, d64ShPath, d32Path, d32ShPath, nativeBin, reportOut] = args;
+const [cPath, d64Path, d64MruPath, d64ShPath, d64ShMruPath, d32Path, d32ShPath, d32ShMruPath, nativeBin, reportOut] = args;
 if (!reportOut) {
   throw new Error(
-    "usage: test_wine_dib_inline_parity.mjs <c.wasm> <d64.wasm> <d64_mru.wasm> <d64_shared.wasm> <d32.wasm> <d32_shared.wasm> <native_oracle> <report.json>"
+    "usage: test_wine_dib_inline_parity.mjs <c.wasm> <d64.wasm> <d64_mru.wasm> <d64_shared.wasm> <d64_shared_mru.wasm> <d32.wasm> <d32_shared.wasm> <d32_shared_mru.wasm> <native_oracle> <report.json>"
   );
 }
 
@@ -353,12 +353,14 @@ let checks = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); checks++; };
 
 const VARIANTS = [
-  { label: "C",             mod: new WebAssembly.Module(readFileSync(cPath)),      isD: false, isMem64: true,  shared: false, mru: false },
-  { label: "D_UP64",        mod: new WebAssembly.Module(readFileSync(d64Path)),    isD: true,  isMem64: true,  shared: false, mru: false },
-  { label: "D_UP64_MRU",    mod: new WebAssembly.Module(readFileSync(d64MruPath)), isD: true,  isMem64: true,  shared: false, mru: true  },
-  { label: "D_UP64_SHARED", mod: new WebAssembly.Module(readFileSync(d64ShPath)),  isD: true,  isMem64: true,  shared: true,  mru: false },
-  { label: "D_UP32",        mod: new WebAssembly.Module(readFileSync(d32Path)),    isD: true,  isMem64: false, shared: false, mru: false },
-  { label: "D_UP32_SHARED", mod: new WebAssembly.Module(readFileSync(d32ShPath)),  isD: true,  isMem64: false, shared: true,  mru: false },
+  { label: "C",                 mod: new WebAssembly.Module(readFileSync(cPath)),        isD: false, isMem64: true,  shared: false, mru: false },
+  { label: "D_UP64",            mod: new WebAssembly.Module(readFileSync(d64Path)),      isD: true,  isMem64: true,  shared: false, mru: false },
+  { label: "D_UP64_MRU",        mod: new WebAssembly.Module(readFileSync(d64MruPath)),   isD: true,  isMem64: true,  shared: false, mru: true  },
+  { label: "D_UP64_SHARED",     mod: new WebAssembly.Module(readFileSync(d64ShPath)),    isD: true,  isMem64: true,  shared: true,  mru: false },
+  { label: "D_UP64_SHARED_MRU", mod: new WebAssembly.Module(readFileSync(d64ShMruPath)), isD: true,  isMem64: true,  shared: true,  mru: true  },
+  { label: "D_UP32",            mod: new WebAssembly.Module(readFileSync(d32Path)),      isD: true,  isMem64: false, shared: false, mru: false },
+  { label: "D_UP32_SHARED",     mod: new WebAssembly.Module(readFileSync(d32ShPath)),    isD: true,  isMem64: false, shared: true,  mru: false },
+  { label: "D_UP32_SHARED_MRU", mod: new WebAssembly.Module(readFileSync(d32ShMruPath)), isD: true,  isMem64: false, shared: true,  mru: true  },
 ];
 
 const CASES = [
@@ -521,13 +523,13 @@ for (let ci = 0; ci < CASES.length; ci++) {
       ok(host.cCalls.loads === 0 && host.cCalls.stores === 0 && host.cCalls.status === 0,
         `${c.name} [${v.label}] warm hit MUST make 0 C imports: ${JSON.stringify(host.cCalls)}`);
       if (v.mru) {
-        /* Truthful check: Z3 #115 055b8e72 invalidates MRU before every call opcode
-         * (including raw memidx=1 stub wrappers), and uses a 1-slot read MRU.
-         * Assert strict warm inline-hit correctness with 0 slow fills, and report exact mru_hits honestly. */
+        /* Z3 #115 @ be42b506 (18299622906): 2-slot read MRU + strict isPureGuestVaMemLeaf! */
         ok(st.slow_path_fills === 0, `${c.name} [${v.label}] warm MRU run must have 0 slow fills: ${JSON.stringify(st)}`);
+        ok(st.mru_hits > 0, `${c.name} [${v.label}] expected mru_hits > 0 with 2-slot MRU + pure leaf stubs, got ${JSON.stringify(st)}`);
       }
-      if (v.label === "D_UP64" || v.label === "D_UP64_MRU" || v.label === "D_UP64_SHARED") {
-        metrics[v.label] = st;
+      if (v.label === "D_UP64" || v.label === "D_UP64_MRU" || v.label === "D_UP64_SHARED_MRU" || v.label === "D_UP32_SHARED_MRU") {
+        const totalOps = st.inline_read_hits + st.inline_write_hits;
+        metrics[v.label] = { ...st, mru_hit_pct: totalOps > 0 ? Number(((100 * st.mru_hits) / totalOps).toFixed(2)) : 0 };
       }
     }
   }
@@ -621,17 +623,25 @@ for (let ci = 0; ci < CASES.length; ci++) {
 
 const contig5 = caseReports.find((r) => r.name === "8888_contig_5pages_td");
 const scat5 = caseReports.find((r) => r.name === "8888_noncontig_scattered_5pages_td");
-console.log(`INLINE_MRU_SUMMARY contig_read=${contig5.metrics.D_UP64.inline_read_hits} contig_write=${contig5.metrics.D_UP64.inline_write_hits} contig_mru=${contig5.metrics.D_UP64_MRU.mru_hits} scat_read=${scat5.metrics.D_UP64.inline_read_hits} scat_write=${scat5.metrics.D_UP64.inline_write_hits} scat_mru=${scat5.metrics.D_UP64_MRU.mru_hits}`);
+console.log(
+  `INLINE_MRU_SUMMARY ` +
+  `contig_hits=${contig5.metrics.D_UP64_MRU.mru_hits}/${contig5.metrics.D_UP64_MRU.inline_read_hits + contig5.metrics.D_UP64_MRU.inline_write_hits} (${contig5.metrics.D_UP64_MRU.mru_hit_pct}%) ` +
+  `scat_hits=${scat5.metrics.D_UP64_MRU.mru_hits}/${scat5.metrics.D_UP64_MRU.inline_read_hits + scat5.metrics.D_UP64_MRU.inline_write_hits} (${scat5.metrics.D_UP64_MRU.mru_hit_pct}%) ` +
+  `up64_sh_mru=${scat5.metrics.D_UP64_SHARED_MRU.mru_hit_pct}% ` +
+  `up32_sh_mru=${scat5.metrics.D_UP32_SHARED_MRU.mru_hit_pct}%`
+);
 
 const report = {
-  schema: "kwfex.wine-win32u-inline-cd.report.v2",
-  z3EmitterArtifactId: 18297574775,
+  schema: "kwfex.wine-win32u-inline-cd.report.v3",
+  z3EmitterArtifactId: 18299622906,
+  z3EmitterCommit: "be42b50662a8b0d4ef7538c4788e7eb39376e6d7",
   evidenceLabel: "generated_code_and_mock_tlb_parity_only",
   liveLinuxIntegration: false,
-  mruObservation: {
-    contigMruHits: contig5.metrics.D_UP64_MRU.mru_hits,
-    scatteredMruHits: scat5.metrics.D_UP64_MRU.mru_hits,
-    rootCause: "Z3 #115 @ 055b8e72 emits invalidateMruSeq() before every guest call opcode (including build_raw_wine_guestva.mjs 1-instruction memidx=1 leaf stub wrappers) and uses a 1-slot read MRU (2-stream src/dst ping-pong).",
+  mruSummary: {
+    contig5: contig5.metrics.D_UP64_MRU,
+    scattered5: scat5.metrics.D_UP64_MRU,
+    scattered5Up64SharedMru: scat5.metrics.D_UP64_SHARED_MRU,
+    scattered5Up32SharedMru: scat5.metrics.D_UP32_SHARED_MRU,
   },
   formatsCovered: ["blend_rects_8888", "blend_rects_32", "blend_rects_24", "blend_rects_555", "blend_rects_16"],
   variantsVerified: VARIANTS.map((v) => v.label),
@@ -639,4 +649,4 @@ const report = {
   cases: caseReports,
 };
 writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [H3_WINE_DIB_INLINE_CD] checks=${checks} cases=${caseReports.length}/${CASES.length} formats=5 variants=6 liveLinuxIntegration=false`);
+console.log(`PASS [H3_WINE_DIB_INLINE_CD] checks=${checks} cases=${caseReports.length}/${CASES.length} formats=5 variants=${VARIANTS.length} liveLinuxIntegration=false`);

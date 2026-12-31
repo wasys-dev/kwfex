@@ -594,7 +594,7 @@ jobs:
           wasm-ld-22 --version | head -n 1
           node -v
 
-      - name: Emit & verify Mode C + Mode D (UP64/UP32/shared/MRU) Wine 11.0 DIB Wasm via Z3 #115 (18297574775)
+      - name: Emit & verify Mode C + Mode D (8 variants, 2-slot MRU + shared) Wine 11.0 DIB Wasm via Z3 #115 (18299622906)
         timeout-minutes: 6
         env:
           GH_TOKEN: ${{ github.token }}
@@ -609,8 +609,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 generic inline paged FastMem (D) emitter artifact (18297574775, C2-KWEMU-TLB-BINDING-V1 aligned)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18297574775/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          # 1. Fetch pinned Z3 #115 emitter artifact (18299622906, be42b506: 2-slot read MRU + strict pure leaf detection)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18299622906/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "23766ed952c6361a3a4a398d70247bb66d097013eb4815cc9c8239026170fd14  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -693,6 +694,13 @@ jobs:
             --counters
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm" \
+            --report "$OUT/emit-report-up64-shared-mru.json" \
+            --counters --hoist-mru
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
             --out-d "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
             --report "$OUT/emit-report-up32.json" \
@@ -705,22 +713,33 @@ jobs:
             --report "$OUT/emit-report-up32-shared.json" \
             --counters
 
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm" \
+            --report "$OUT/emit-report-up32-shared-mru.json" \
+            --counters --hoist-mru
+
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_c.wasm"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64.wasm"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm"
           wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm"
           wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32.wasm"
           wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm"
           echo "INLINE_CD_WASM_VALIDATE_OK=1"
 
-          # 4. Verify 3-way parity across 5 formats x 6 variants (incl. shared, --hoist-mru, contiguous vs scattered noncontiguous 5-page DIBs!)
+          # 4. Verify 3-way parity across 5 formats x 8 variants (incl. combined shared+MRU, contiguous vs scattered noncontiguous 5-page DIBs!)
           node "$ICD/test_wine_dib_inline_parity.mjs" \
             "$OUT/kwfex_wine_dib_mode_c.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm" \
             "$RUNNER_TEMP/inline_oracle_gcc" \
             "$OUT/inline-cd-parity-gcc.json"
 
@@ -729,8 +748,10 @@ jobs:
             "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm" \
             "$RUNNER_TEMP/inline_oracle_clang" \
             "$OUT/inline-cd-parity-clang.json"
 
