@@ -220,10 +220,16 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const fusSha = sha256Hex(h.readBytes(VA_OUT_FUS, DST_FRAMES * 4));
   ok(fusSha === unfSha, `${label} audio fused === unfused SHA-256 bit-exact`);
   ok(fusHits < unfHits, `${label} audio fused TLB hits (${fusHits}) < unfused (${unfHits})`);
+  const isFaultBufUntouched = (va, p0Fill, lastFill) => {
+    const b = h.readBytes(va, 16384);
+    for (let i = 0; i < 12288; i++) if (b[i] !== p0Fill) return false;
+    for (let i = 12288; i < 16384; i++) if (b[i] !== lastFill) return false;
+    return true;
+  };
   ok(ex.portable_audio_dsp_fused_guestva(VA_COW_BUF, 4096, VA_AUD_SRC, SRC_FRAMES, VA_COEFFS, 0.85) === -5 &&
      ex.portable_audio_dsp_fused_guestva(VA_CODE_BUF, 4096, VA_AUD_SRC, SRC_FRAMES, VA_COEFFS, 0.85) === -6 &&
-     h.readBytes(VA_COW_BUF, 16384).every((b) => b === 0x11) &&
-     h.readBytes(VA_CODE_BUF, 16384).every((b) => b === 0x22),
+     isFaultBufUntouched(VA_COW_BUF, 0x11, 0x33) &&
+     isFaultBufUntouched(VA_CODE_BUF, 0x22, 0x44),
     `${label} audio fused last-page COW_RO=-5 / code_flag=-6 zero mutation`);
   const unfUs = measureMedianUs(() => {
     ex.portable_resample_stereo_f32_guestva(VA_TMP1, DST_FRAMES, VA_AUD_SRC, SRC_FRAMES);
@@ -261,8 +267,8 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   /* Fault atomicity on COW_RO / code_flag (12288 B raw -> 16384 B b64 hits page 3) */
   ok(ex.portable_base64_encode_v128_guestva(VA_COW_BUF, VA_B64_RAW, 12288) === -5 &&
      ex.portable_base64_encode_v128_guestva(VA_CODE_BUF, VA_B64_RAW, 12288) === -6 &&
-     h.readBytes(VA_COW_BUF, 16384).every((b) => b === 0x11) &&
-     h.readBytes(VA_CODE_BUF, 16384).every((b) => b === 0x22),
+     isFaultBufUntouched(VA_COW_BUF, 0x11, 0x33) &&
+     isFaultBufUntouched(VA_CODE_BUF, 0x22, 0x44),
     `${label} base64 encode COW_RO=-5 / code_flag=-6 zero mutation`);
   const b64EncScUs = measureMedianUs(() => ex.portable_base64_encode_scalar_guestva(VA_B64_ENC, VA_B64_RAW, 65536));
   const b64EncV128Us = measureMedianUs(() => ex.portable_base64_encode_v128_guestva(VA_B64_ENC, VA_B64_RAW, 65536));
