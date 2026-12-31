@@ -1,0 +1,93 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Group F (Pure Private-Memory Wasm Ceiling) for unmodified Wine 11.0 (db11d0fe)
+ * primitives.c blend_rects_8888 & solid_rects_32 — zero GuestVA wrappers,
+ * compiled BOTH scalar (-O2) AND auto-vectorized (-O2 -msimd128) so CI
+ * measures honestly how many real v128 pixel ops Clang emits when loops are
+ * NOT blocked by per-pixel helper calls.
+ */
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../kwfex_wine_win32u_abi.h"
+
+typedef uint8_t  BYTE;
+typedef uint16_t WORD;
+typedef uint32_t DWORD;
+typedef int32_t  BOOL;
+typedef int32_t  LONG;
+
+#define BI_RGB       KWFEX_WINE_BI_RGB
+#define BI_BITFIELDS KWFEX_WINE_BI_BITFIELDS
+#define AC_SRC_ALPHA KWFEX_WINE_AC_SRC_ALPHA
+
+typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
+typedef struct { LONG left, top, right, bottom; } RECT;
+typedef struct { LONG x, y; } POINT;
+typedef struct { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; } BLENDFUNCTION;
+typedef struct { void *ptr; } dib_bits_t;
+typedef struct {
+  dib_bits_t bits;
+  RECT rect;
+  int32_t bit_count;
+  int32_t stride;
+  uint32_t compression;
+  int red_shift, green_shift, blue_shift;
+  int red_len, green_len, blue_len;
+  const RGBQUAD *color_table;
+  int color_table_size;
+} dib_info;
+
+static inline int IsRectEmpty(const RECT *r) { return r->left >= r->right || r->top >= r->bottom; }
+static inline const RGBQUAD *get_dib_color_table(const dib_info *d) { return d->color_table; }
+static inline void memset_32(DWORD *start, DWORD val, DWORD size) {
+  for (DWORD i = 0u; i < size; ++i) start[i] = val;
+}
+#define assert(cond) ((void)0)
+
+#include "wine_dib_blend_native.inc"
+
+/* Bounded private memory 0 buffers (128x40x4 = 20,480 B fits easily in 32 KiB each). */
+#define F_BUF_CAP 32768u
+static _Alignas(16) uint8_t g_f_dst[F_BUF_CAP];
+static _Alignas(16) uint8_t g_f_src[F_BUF_CAP];
+
+__attribute__((visibility("default")))
+uint8_t *kwfex_f_dst_ptr(void) { return g_f_dst; }
+
+__attribute__((visibility("default")))
+uint8_t *kwfex_f_src_ptr(void) { return g_f_src; }
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_blend_8888(int32_t w, int32_t h, int32_t stride, uint8_t const_alpha, uint8_t alpha_fmt) {
+  if (w <= 0 || h <= 0 || (uint64_t)stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  dib_info dst = { { g_f_dst }, { 0, 0, w, h }, 32, stride, BI_RGB, 16, 8, 0, 8, 8, 8, NULL, 0 };
+  dib_info src = { { g_f_src }, { 0, 0, w, h }, 32, stride, BI_RGB, 16, 8, 0, 8, 8, 8, NULL, 0 };
+  RECT rc = { 0, 0, w, h };
+  POINT off = { 0, 0 };
+  BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  blend_rects_8888(&dst, 1, &rc, &src, &off, bf);
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_solid_32(int32_t w, int32_t h, int32_t stride, uint32_t rop_and, uint32_t rop_xor) {
+  if (w <= 0 || h <= 0 || (uint64_t)stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  dib_info dst = { { g_f_dst }, { 0, 0, w, h }, 32, stride, BI_RGB, 16, 8, 0, 8, 8, 8, NULL, 0 };
+  RECT rc = { 0, 0, w, h };
+  solid_rects_32(&dst, 1, &rc, rop_and, rop_xor);
+  return 0u;
+}
+
+__attribute__((used))
+void *memcpy(void *dst, const void *src, size_t n) {
+  uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
+  for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+  return dst;
+}
+__attribute__((used))
+void *memset(void *dst, int c, size_t n) {
+  uint8_t *d = (uint8_t *)dst; const uint8_t b = (uint8_t)(unsigned int)c;
+  for (size_t i = 0u; i < n; ++i) d[i] = b;
+  return dst;
+}
