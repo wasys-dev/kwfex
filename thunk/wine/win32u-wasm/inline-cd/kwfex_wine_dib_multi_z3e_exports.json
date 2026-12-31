@@ -26,8 +26,8 @@
       "kwfex_guestva.last_status",
       "kwfex_guestva.check_write"
     ],
-    "pinnedZ3ArtifactId": 18346475113,
-    "pinnedZ3Sha256": "a03dc36592e7571591092f0df972c48e4f4cda6a5a2b4b94820fd244798dc605",
+    "pinnedZ3ArtifactId": 18346338260,
+    "pinnedZ3Sha256": "bf5b015c7ade95d0643f7bb86ac0c7b4a318f6666007963c05467e6166ce6968",
     "maxSpanPages": 16,
     "statsIndices": {
       "safepoint_yields": 7,
@@ -272,6 +272,22 @@
     "kwfex_z3e_polygon_scanline_fill_32": {
       "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, pts_va:i64, n_pts:i32, color:i32) -> i32",
       "impl": "concave/convex N-vertex (3<=n<=64) integer polygon scanline fill (even-odd winding rule, bounded stack buffers, atomic bbox 2D preflight, v128/back_fill_b spans, noinline SLP-guarded helpers)"
+    },
+    "kwfex_z3e_ellipse_fill_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, fill_color:i32) -> i32",
+      "impl": "filled integer ellipse using exact doubled-coord int64 scanline insets (noinline SLP-guarded helper, w/h<=32768 overflow-proof) + solid_32_v128_nopf horizontal spans + atomic upfront 2D write preflight"
+    },
+    "kwfex_z3e_blit_24bpp_to_32_stretch": {
+      "sig": "(dst_va:i64, d_stride:i32, src24_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "nearest-neighbor scaled 24-bit BGR DIB -> 32-bit XRGB8888 (rgbReserved->0x00, Wine DDA + 256-px stack strip + 4x-unrolled v128 stores, cross-page byte fallback, atomic upfront preflight)"
+    },
+    "kwfex_z3e_gaussian_blur5_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "exact 2-pass separable [1,4,6,4,1]^T*[1,4,6,4,1]/256 5-tap Gaussian blur (clamp-to-edge, w<=512, 5-row uint16 stack ring with zero intermediate rounding error, 4 px/iter pure i16x8 vertical pass, alias reject rc=1)"
+    },
+    "kwfex_z3e_bilinear_alpha_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, const_alpha:i32) -> i32",
+      "impl": "Q8 bilinear-filtered scaled premultiplied AlphaBlend (AC_SRC_ALPHA + const_alpha, dst_w/src_w<=1024, reuses bilin_lerp_swar + 1-row swap cache + 4 px/iter pure i16x8 SRC_OVER, alias reject rc=1, 0 extract/replace_lane)"
     },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
