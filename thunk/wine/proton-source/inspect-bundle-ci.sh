@@ -65,10 +65,11 @@ test -n "$manifest" && test -s "$manifest"
 printf 'BUNDLE_MANIFEST_PATH=%s\n' "${manifest#"$bundle"/}" > "$out/manifest-location.txt"
 jq -r '.components[] | [.path, (.sizeBytes|tostring), .sha256] | @tsv' "$manifest" \
   > "$out/bundle-components.tsv"
-expected_wine_opt="$(jq -r '.bundleArtifact.wineOptComponentSha256' "$pins")"
-jq -e --arg sha "$expected_wine_opt" \
-  '.components[] | select(.path == "components/wine-opt.ext4") | .sha256 == $sha' \
-  "$manifest" >/dev/null
+manifest_wine_opt="$(jq -r '.components[] | select(.path == "components/wine-opt.ext4") | .sha256' "$manifest")"
+actual_wine_opt="$(sha256sum "$disk" | awk '{print $1}')"
+test -n "$manifest_wine_opt" && test "$manifest_wine_opt" = "$actual_wine_opt"
+printf 'WINE_OPT_COMPONENT_SHA256=PASS manifest=%s actual=%s\n' \
+  "$manifest_wine_opt" "$actual_wine_opt" | tee "$out/wine-opt-component-sha256.txt"
 
 {
   file "$disk"

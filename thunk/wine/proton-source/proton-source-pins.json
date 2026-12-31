@@ -7,8 +7,7 @@
     "artifactId": 18270370386,
     "artifactName": "abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186",
     "sha256": "4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b",
-    "sizeBytes": 2364592464,
-    "wineOptComponentSha256": "97096adaae7f30470743d83dc878f3c0d578bf3903b2635a768ee4d37e95031a"
+    "sizeBytes": 2364592464
   },
   "bundleSource": {
     "repository": "wasys-dev/kwfex",
