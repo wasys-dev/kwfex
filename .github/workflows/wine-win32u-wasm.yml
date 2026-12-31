@@ -1,0 +1,125 @@
+name: Wine 11 win32u DIB AlphaBlend Wasm component (H3)
+
+on:
+  pull_request:
+    paths:
+      - "thunk/wine/win32u-wasm/**"
+      - ".github/workflows/wine-win32u-wasm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wine-win32u-wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install clang-22/lld-22/wabt/gcc/python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          gcc --version | head -n 1
+          node -v
+
+      - name: Fetch pinned Wine 11.0 primitives.c + COPYING.LIB (db11d0fe) and extract verbatim LGPL subset
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          WINE_SHA="db11d0fe6a169c457e23d007e20404643d067aa8"
+          mkdir -p "$RUNNER_TEMP/wine_src" "$RUNNER_TEMP/wine_out/generated" "$RUNNER_TEMP/wine_out/license"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/dlls/win32u/dibdrv/primitives.c" \
+            -o "$RUNNER_TEMP/wine_src/primitives.c"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/COPYING.LIB" \
+            -o "$RUNNER_TEMP/wine_src/COPYING.LIB"
+          python3 thunk/wine/win32u-wasm/extract_wine_blend.py \
+            "$RUNNER_TEMP/wine_src/primitives.c" \
+            "$RUNNER_TEMP/wine_src/COPYING.LIB" \
+            "$RUNNER_TEMP/wine_out/generated/wine_dib_blend_subset.inc" \
+            "$RUNNER_TEMP/wine_out/provenance.json"
+          cp "$RUNNER_TEMP/wine_src/COPYING.LIB" "$RUNNER_TEMP/wine_out/license/WINE-COPYING.LIB"
+          echo "WINE_EXTRACT_OK=1"
+
+      - name: Compile native oracle + zero-import resident wasm32 component and verify byte-exact parity
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          SRC="thunk/wine/win32u-wasm"
+          GEN="$RUNNER_TEMP/wine_out/generated"
+          OUT="$RUNNER_TEMP/wine_out"
+
+          # 1. Native ground-truth oracle (GCC & Clang compile identical Wine 11.0 code!)
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"$SRC" -I"$GEN" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/native_blend_gcc"
+          clang-22 -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"$SRC" -I"$GEN" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/native_blend_clang"
+
+          # 2. Freestanding zero-import resident wasm32 component (section GC, no WASI/libc!)
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+            -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC" -I"$GEN" \
+            -c "$SRC/wine_dib_blend_unit.c" -o "$RUNNER_TEMP/wine_dib_blend_unit.o"
+
+          # Strictly NO --allow-undefined: proves ZERO external/WASI/Node imports!
+          wasm-ld-22 --no-entry --gc-sections --export-memory -z stack-size=65536 --initial-memory=2621440 \
+            --export=kwfex_wb_src_ptr \
+            --export=kwfex_wb_src_cap \
+            --export=kwfex_wb_dst_ptr \
+            --export=kwfex_wb_dst_cap \
+            --export=kwfex_wb_rects_ptr \
+            --export=kwfex_wb_req_ptr \
+            --export=kwfex_wb_max_rects \
+            --export=kwfex_wb_abi_version \
+            --export=kwfex_wb_call_count \
+            --export=kwfex_wb_last_status \
+            --export=kwfex_wb_reset \
+            --export=kwfex_wb_dispatch_req \
+            "$RUNNER_TEMP/wine_dib_blend_unit.o" \
+            -o "$OUT/kwfex_wine_win32u_blend.wasm"
+
+          wasm-validate "$OUT/kwfex_wine_win32u_blend.wasm"
+          echo "WASM_VALIDATE_OK=1"
+
+          # 3. Verify byte-for-byte parity against BOTH GCC & Clang native Wine 11.0 oracles
+          node "$SRC/test_wine_win32u_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_blend.wasm" \
+            "$RUNNER_TEMP/native_blend_gcc" \
+            "$OUT/parity-gcc.json"
+          node "$SRC/test_wine_win32u_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_blend.wasm" \
+            "$RUNNER_TEMP/native_blend_clang" \
+            "$OUT/parity-clang.json"
+
+          # Confirm browser ES loader has ZERO Node-only imports
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' "$SRC/wine_win32u_wasm_host.mjs"
+          echo "BROWSER_ESM_CLEAN_OK=1"
+
+          cp "$SRC/kwfex_wine_win32u_abi.h" "$SRC/wine_win32u_wasm_host.mjs" \
+             "$SRC/wine_dib_blend_unit.c" "$SRC/extract_wine_blend.py" "$OUT/"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload reusable Wine 11 win32u Wasm artifact (LGPL-2.1-or-later + MIT glue)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-alphablend-wasm-${{ github.sha }}
+          path: ${{ runner.temp }}/wine_out/
+          retention-days: 14
+          if-no-files-found: error
