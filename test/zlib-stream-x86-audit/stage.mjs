@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { readFileSync as read, writeFileSync as write } from "node:fs";
+import { mkdirSync, readFileSync as read, writeFileSync as write } from "node:fs";
 import assert from "node:assert/strict";
 import { parseNewcCpio, writeReproducibleNewcCpio, sha256Hex } from
   "../../vendor/wasys/integration/upstream-distro/elf-and-cpio.mjs";
@@ -22,6 +22,7 @@ assert.ok(initEntry);
 initEntry.data = read("test/zlib-stream-x86-audit/init");
 initEntry.size = initEntry.data.length;
 
+mkdirSync("results", { recursive: true });
 const bytes = writeReproducibleNewcCpio(image.entries);
 write("results/python.cpio", bytes);
 console.log("Z2_STREAM_STAGE_OK initrd_sha256=" + sha256Hex(bytes) + " initrd_bytes=" + bytes.length);
