@@ -28,6 +28,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   DEFAULT_TLB_LAYOUT,
+  RAW_MEM_MODULE,
+  RAW_MEM_NAME,
   TYPE_FUNC,
   VAL_F32,
   VAL_F64,
@@ -67,7 +69,7 @@ function buildRawAtomicityModuleOrdered() {
     [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I32]]), ...encVec([[VAL_V128]])], /* 8: make_v128(lo, seed) helper? Use priv mem! */
   ];
   const imports = [
-    [...encStr("env"), ...encStr("guestva"), 0x02, 0x04, ...encU32(1)],
+    [...encStr(RAW_MEM_MODULE), ...encStr(RAW_MEM_NAME), 0x02, 0x04, 0x00],
   ];
   /* Store v128 loaded from private mem0[srcOff] to guestva mem1[dstVa] */
   const funcSpec = [
