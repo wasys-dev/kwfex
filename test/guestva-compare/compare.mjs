@@ -86,23 +86,23 @@ const C2_PINNED_TRACE = {
 const C1_MARKED_FRONTEND = {
 	owner: "C1",
 	branch: "codex/c1-fastmem-frontend",
-	commit: "cc2b531d7a730f9d9c0c997ddbd6af050f9727a4",
-	runId: "53034895889",
-	jobId: "164220041893",
-	artifactId: "18358656661",
-	artifactName: "guestva-marked-frontend-a8509af00fe8e86bb2827a9020542b3f401b171c",
-	zipBytes: 704614,
-	zipSha256: "9824bdce095c4bb3bd8f5ed186bb745c1d1514f230d45c477e4a6c561b95b812",
+	commit: "f6ac91e3573f0a993d366b8085c012bc1a03a3b5",
+	runId: "53037290213",
+	jobId: "164227966682",
+	artifactId: "18358149315",
+	artifactName: "guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec",
+	zipBytes: 757056,
+	zipSha256: "990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b",
 	provenanceReportSha256: "33a56709e727b0f937098fe4715fd29359b3ab493d430f900dc7ae30b28ece84",
-	crossCheckSha256: "f7da2ff1e828a790845e93f4153cb39d004c1b8828d6d8ef678dd42b6b9665a8",
+	crossCheckSha256: "3beef276fa51c9fb1ede20b4fc1693bb437c390a3ee0d2b3c4cc8a3ba78d9ece",
 };
 
 const C1_MULTI_PAGE_SPAN_EVIDENCE = {
 	owner: "C1",
-	runId: "53034895889",
-	jobId: "164220041893",
-	artifactId: "18358656661",
-	commit: "cc2b531d7a730f9d9c0c997ddbd6af050f9727a4",
+	runId: "53037290213",
+	jobId: "164227966682",
+	artifactId: "18358149315",
+	commit: "f6ac91e3573f0a993d366b8085c012bc1a03a3b5",
 	source: "pinned_actions_run_log",
 	liveLinuxIntegration: false,
 	classification: "v8_mock_tlb_only",
@@ -114,10 +114,10 @@ const C1_MULTI_PAGE_SPAN_EVIDENCE = {
 
 const C1_C11_ATOMICS_EVIDENCE = {
 	owner: "C1",
-	runId: "53034895889",
-	jobId: "164220041893",
-	artifactId: "18358656661",
-	commit: "cc2b531d7a730f9d9c0c997ddbd6af050f9727a4",
+	runId: "53037290213",
+	jobId: "164227966682",
+	artifactId: "18358149315",
+	commit: "f6ac91e3573f0a993d366b8085c012bc1a03a3b5",
 	source: "pinned_actions_run_log_and_artifact_provenance",
 	liveLinuxIntegration: false,
 	classification: "v8_mock_tlb_only",
@@ -130,53 +130,64 @@ const C1_C11_ATOMICS_EVIDENCE = {
 
 const C1_ATOMIC_WINE_PREFLIGHT_EVIDENCE = {
 	owner: "C1",
-	runId: "53034895889",
-	jobId: "164220041893",
-	artifactId: "18358656661",
-	commit: "cc2b531d7a730f9d9c0c997ddbd6af050f9727a4",
+	runId: "53037290213",
+	jobId: "164227966682",
+	artifactId: "18358149315",
+	commit: "f6ac91e3573f0a993d366b8085c012bc1a03a3b5",
 	source: "pinned_actions_run_log",
 	liveLinuxIntegration: false,
 	classification: "v8_mock_tlb_only",
+};
+
+const C1_GENERIC_MIT_LIBS_EVIDENCE = {
+	owner: "C1",
+	runId: "53037290213",
+	jobId: "164227966682",
+	artifactId: "18358149315",
+	commit: "f6ac91e3573f0a993d366b8085c012bc1a03a3b5",
+	liveLinuxIntegration: false,
+	classification: "v8_mock_tlb_only",
+	marker: "KWFEX_C1_GENERIC_MIT_LIBS_AUTO_HOIST=PASS kernels=3 types=u8,u16,f32 auto_simd_v128=1 widths=UP32,UP64 extract_lane=0 replace_lane=0 imports=12 cow_code_alias_exact=1 liveLinuxIntegration=false",
 };
 
 const Z2_LIVE_WINE = {
 	owner: "Z2",
 	pullRequest: 112,
 	branch: "codex/z2-wine-win32u-thunk",
-	commit: "19f4c9bdef7b9f4bf54ab3147f5259fe9f128d7b",
-	runId: "53032554997",
-	jobId: "164213065371",
-	artifactId: "18359516453",
-	artifactName: "wine-win32u-live-inline-d-7f934bae5ba73af26755460bb673b3f88e9dbb85",
-	zipBytes: 71324,
-	zipSha256: "d7b19d81445ff6ca3e38ca485b2aff243057fb7e319ee9141321e6ec1855902e",
+	commit: "fbf6b0cf15082f7d71309bac9346d7afd923b02f",
+	runId: "53039058003",
+	jobId: "164234404565",
+	artifactId: "18361553540",
+	artifactName: "wine-win32u-live-inline-d-7d09eb6c917c75784a2b88899985f4d621c36572",
+	zipBytes: 71532,
+	zipSha256: "941e325eda45ece6a4087b7aa5ba5eff8402eaca0362bcbd3cacac2d3bf21c2f",
 	c2KernelArtifact: "18316168022",
-	h3Artifact: "18356512306",
+	h3Artifact: "18359717727",
 	z3Artifact: "18338241790",
 	z3PageSliceStatsArtifact: "18325563472",
-	c1Artifact: "18350267951",
+	c1Artifact: "18358149315",
 };
 
 const Z2_PROTON_MODE_D = {
 	owner: "Z2",
-	commit: "19f4c9bdef7b9f4bf54ab3147f5259fe9f128d7b",
-	runId: "53032554997",
-	jobId: "164212571878",
-	artifactId: "18358071311",
-	artifactName: "wine-win32u-ge-proton11-20-mode-d-7f934bae5ba73af26755460bb673b3f88e9dbb85",
-	zipBytes: 15549,
-	zipSha256: "1c3dc2af78834e8551dd869dac4eef6172eda250de60415d21d9ff4ab2a2ef89",
+	commit: "fbf6b0cf15082f7d71309bac9346d7afd923b02f",
+	runId: "53039058003",
+	jobId: "164234021702",
+	artifactId: "18360682914",
+	artifactName: "wine-win32u-ge-proton11-20-mode-d-7d09eb6c917c75784a2b88899985f4d621c36572",
+	zipBytes: 15565,
+	zipSha256: "3f7e886ec8452dad5ddafb5fec607240261611e65f3f1139a178c616fa54545d",
 };
 
 const Z2_WINE_MULTIOP = {
 	owner: "Z2",
-	commit: "19f4c9bdef7b9f4bf54ab3147f5259fe9f128d7b",
-	runId: "53032554997",
-	jobId: "164212571935",
-	artifactId: "18357967012",
-	artifactName: "wine-win32u-live-multiop-7f934bae5ba73af26755460bb673b3f88e9dbb85",
-	zipBytes: 15446,
-	zipSha256: "8a29ec424658023ba22c3493bd4e55f8ada653c5dbc6bb71be27ce68e50fff8e",
+	commit: "fbf6b0cf15082f7d71309bac9346d7afd923b02f",
+	runId: "53039058003",
+	jobId: "164234021790",
+	artifactId: "18359593875",
+	artifactName: "wine-win32u-live-multiop-7d09eb6c917c75784a2b88899985f4d621c36572",
+	zipBytes: 15345,
+	zipSha256: "9b07232fdfc7ba84393b992c81a8fba35a35cd7db053f7f5932e803fc6496607",
 	classification: "live_linux_wine_multiop_gdi_three_phase_attribution_and_qpc_probe",
 };
 
@@ -194,57 +205,58 @@ const Z2_TRACE_ON_QUARANTINE = {
 const H3_MULTISIZE_CEILING = {
 	owner: "H3",
 	pullRequest: 111,
-	commit: "0bd4d5a7491140413c998341feaee4b41554882f",
-	runId: "53036379689",
-	jobId: "164224942154",
-	artifactId: "18359141850",
-	artifactName: "wine-win32u-inline-cd-17c5e4366a45ad7eb4e0aae51cbd34f25737f5f1",
-	zipBytes: 887209,
-	zipSha256: "b877101b7eb70413cb065e1c42d0e40d3da824aa42cc9d166892e7559ee35bb2",
+	commit: "d370b18c141edb50f5976be0a28c45df27e9915c",
+	runId: "53043728457",
+	jobId: "164249166921",
+	artifactId: "18362272915",
+	artifactName: "wine-win32u-inline-cd-76914406a0b6a1ef3b44743477ddc93c04564b95",
+	zipBytes: 908150,
+	zipSha256: "1d46d9ac7da44d2b975899d380fe76cad5589f50c877b13889e47b46a5fabe8a",
 	exportCount: 101,
-	dispatchManifestSha256: "d91757932ba6dee8e5fa868c4f92720732614685cd2de3212a1527c4eba0d3da",
+	dispatchManifestSha256: "f246986f58b565f56e929cfae65740e6d25549b7014266c680bc630ffbaab977",
+	simdAuditSha256: "1bad39b9eec5f51a723e16276ec4ac3f18d1f08634f919bdb8e6a62ea408ec58",
 	classification: "v8_mock_tlb_and_private_wasm_ceiling_only",
 };
 
 const Z3_GROUP_E_CONSUMER = {
 	owner: "Z3",
 	pullRequest: 115,
-	commit: "dd6ef297596336e9ac45bbb96464faf4b08456bd",
-	runId: "53035989786",
-	jobId: "164223648982",
-	artifactId: "18359212858",
-	artifactName: "thunk-fastmem-inline-625a79e1526f478f54c20fe686f45118205f46ec",
-	zipBytes: 314842,
-	zipSha256: "c64d05362ffd5295e219b2f67a6fe82c927156149f74e292177a26b030137354",
+	commit: "73144452de6e77cbe6634bd6434fdc25b3a94c00",
+	runId: "53043880361",
+	jobId: "164249667027",
+	artifactId: "18361508086",
+	artifactName: "thunk-fastmem-inline-a10f10ebffddc78ed97e2ea61d1a9d401699a95c",
+	zipBytes: 330758,
+	zipSha256: "0747fcdad0d9133be999c158b45b4e44dead1b0863942210bbf214433eb7ed40",
 	liveLinuxIntegration: false,
 	classification: "v8_mock_tlb_only_group_e_consumer_lto_guestva_atomics_and_real_libraries",
 };
 
 const Z3_PREFLIGHT_LOG_EVIDENCE = {
 	owner: "Z3",
-	runId: "53035989786",
-	jobId: "164223648982",
-	artifactId: "18359212858",
-	artifactName: "thunk-fastmem-inline-625a79e1526f478f54c20fe686f45118205f46ec",
-	zipBytes: 314842,
-	zipSha256: "c64d05362ffd5295e219b2f67a6fe82c927156149f74e292177a26b030137354",
-	commit: "dd6ef297596336e9ac45bbb96464faf4b08456bd",
+	runId: "53043880361",
+	jobId: "164249667027",
+	artifactId: "18361508086",
+	artifactName: "thunk-fastmem-inline-a10f10ebffddc78ed97e2ea61d1a9d401699a95c",
+	zipBytes: 330758,
+	zipSha256: "0747fcdad0d9133be999c158b45b4e44dead1b0863942210bbf214433eb7ed40",
+	commit: "73144452de6e77cbe6634bd6434fdc25b3a94c00",
 	source: "pinned_actions_run_log",
 	liveLinuxIntegration: false,
 	classification: "wasm_internal_preflight_structural_only",
-	rect2d: "PASS [Z3_PREFLIGHT_RECT_2D] checks=36 up64=10.776us->1.762us (6.12x) up32=11.798us->0.962us (12.26x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared",
-	atomicRect2d: "PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=32 mip256_up64=6.67us->7.301us (+0.631us) mip256_up32=6.44us->7.061us (+0.621us) ycbcr256_up64=74.513us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared",
+	rect2d: "PASS [Z3_PREFLIGHT_CLIP_RECTS_2D] checks=40 up64=11.517us->2.381us (4.84x) up32=11.094us->3.798us (2.92x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared",
+	atomicRect2d: "PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=32 mip256_up64=10.384us->11.638us (+1.254us) mip256_up32=10.261us->11.519us (+1.258us) ycbcr256_up64=165.144us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared",
 };
 
 const Z3_LATEST_STRUCTURAL_EVIDENCE = {
 	owner: "Z3",
-	runId: "53035989786",
-	jobId: "164223648982",
-	artifactId: "18359212858",
-	artifactName: "thunk-fastmem-inline-625a79e1526f478f54c20fe686f45118205f46ec",
-	zipBytes: 314842,
-	zipSha256: "c64d05362ffd5295e219b2f67a6fe82c927156149f74e292177a26b030137354",
-	commit: "dd6ef297596336e9ac45bbb96464faf4b08456bd",
+	runId: "53043880361",
+	jobId: "164249667027",
+	artifactId: "18361508086",
+	artifactName: "thunk-fastmem-inline-a10f10ebffddc78ed97e2ea61d1a9d401699a95c",
+	zipBytes: 330758,
+	zipSha256: "0747fcdad0d9133be999c158b45b4e44dead1b0863942210bbf214433eb7ed40",
+	commit: "73144452de6e77cbe6634bd6434fdc25b3a94c00",
 	source: "pinned_ci_acceptance_summary_and_job_log",
 	liveLinuxIntegration: false,
 	classification: "v8_mock_tlb_only_zero_copy_lto_guestva_atomic_and_real_library_structural_evidence",
@@ -276,18 +288,20 @@ const Z3_LATEST_STRUCTURAL_EVIDENCE = {
 		"Z3_RADIX_RLE_HMAC_CHECK",
 		"Z3_VIDEO_LTO_AES_HIST_CHECK",
 		"Z3_AUDIO_LTO_BASE64_CHECK",
+		"Z3_BULK_BACKING_SHA3_BILINEAR_LTO_CHECK",
+		"Z3_NARROW_STORE_BLAKE3_HMAC_PIXFMT_LTO_CHECK",
 	],
 };
 
 const Z3_CROSSPAGE_WRITE_ATOMICITY_PIN = {
 	owner: "Z3",
-	runId: "53035989786",
-	jobId: "164223648982",
-	artifactId: "18359212858",
-	artifactName: "thunk-fastmem-inline-625a79e1526f478f54c20fe686f45118205f46ec",
-	zipBytes: 314842,
-	zipSha256: "c64d05362ffd5295e219b2f67a6fe82c927156149f74e292177a26b030137354",
-	commit: "dd6ef297596336e9ac45bbb96464faf4b08456bd",
+	runId: "53043880361",
+	jobId: "164249667027",
+	artifactId: "18361508086",
+	artifactName: "thunk-fastmem-inline-a10f10ebffddc78ed97e2ea61d1a9d401699a95c",
+	zipBytes: 330758,
+	zipSha256: "0747fcdad0d9133be999c158b45b4e44dead1b0863942210bbf214433eb7ed40",
+	commit: "73144452de6e77cbe6634bd6434fdc25b3a94c00",
 	source: "pinned_actions_job_log",
 	liveLinuxIntegration: false,
 	classification: "v8_mock_tlb_only",
@@ -296,13 +310,13 @@ const Z3_CROSSPAGE_WRITE_ATOMICITY_PIN = {
 const Z3_REAL_LIBS_SUITE_PIN = {
 	owner: "Z3",
 	pullRequest: 115,
-	commit: "dd6ef297596336e9ac45bbb96464faf4b08456bd",
-	runId: "53035989786",
-	jobId: "164223648982",
-	artifactId: "18359212858",
-	artifactName: "thunk-fastmem-inline-625a79e1526f478f54c20fe686f45118205f46ec",
-	zipBytes: 314842,
-	zipSha256: "c64d05362ffd5295e219b2f67a6fe82c927156149f74e292177a26b030137354",
+	commit: "73144452de6e77cbe6634bd6434fdc25b3a94c00",
+	runId: "53043880361",
+	jobId: "164249667027",
+	artifactId: "18361508086",
+	artifactName: "thunk-fastmem-inline-a10f10ebffddc78ed97e2ea61d1a9d401699a95c",
+	zipBytes: 330758,
+	zipSha256: "0747fcdad0d9133be999c158b45b4e44dead1b0863942210bbf214433eb7ed40",
 	producerSummaryFile: "out/z3-real-libs-summary.json",
 	producerSchema: "kwfex-z3-real-libs-summary/v3",
 	producerSummaryPackaged: false,
@@ -312,10 +326,10 @@ const Z3_REAL_LIBS_SUITE_PIN = {
 
 const C1_SIMD_WAT_LOG_EVIDENCE = {
 	owner: "C1",
-	runId: "53034895889",
-	jobId: "164220041893",
-	artifactId: "18358656661",
-	commit: "cc2b531d7a730f9d9c0c997ddbd6af050f9727a4",
+	runId: "53037290213",
+	jobId: "164227966682",
+	artifactId: "18358149315",
+	commit: "f6ac91e3573f0a993d366b8085c012bc1a03a3b5",
 	source: "pinned_actions_run_log",
 	liveLinuxIntegration: false,
 	classification: "v8_mock_tlb_only_generated_wasm_wat_audit_structural_only",
@@ -682,10 +696,10 @@ function buildFrontendBackendCapabilityMatrix(c1, z3, c2C11AtomicsLive = null) {
 }
 
 const STRUCTURAL_ONLY = [
-		{ owner: "C1", pullRequest: 116, commit: "cc2b531d7a730f9d9c0c997ddbd6af050f9727a4", runId: "53034895889", artifactId: "18358656661", liveLinuxIntegration: false, class: "v8_mock_tlb_only unmodified Wine loops, 16-page span carry, C11 atomics, and six-kernel Wine atomic preflight" },
-		{ owner: "Z3", pullRequest: 115, commit: "dd6ef297596336e9ac45bbb96464faf4b08456bd", runId: "53035989786", artifactId: "18359212858", liveLinuxIntegration: false, class: "v8_mock_tlb_only 10-workload real-library suite, 1,848 cross-page atomicity checks, and crypto/media/audio markers" },
+		{ owner: "C1", pullRequest: 116, commit: "f6ac91e3573f0a993d366b8085c012bc1a03a3b5", runId: "53037290213", artifactId: "18358149315", liveLinuxIntegration: false, class: "v8_mock_tlb_only unmodified Wine loops, 16-page span carry, C11 atomics, six-kernel Wine atomic preflight, and generic MIT library auto-hoist" },
+		{ owner: "Z3", pullRequest: 115, commit: "73144452de6e77cbe6634bd6434fdc25b3a94c00", runId: "53043880361", artifactId: "18361508086", liveLinuxIntegration: false, class: "v8_mock_tlb_only 10-workload real-library suite, 1,848 cross-page atomicity checks, and bulk-backing/narrow-store LTO markers" },
 	{ owner: "H3", pullRequest: 111, commit: "8242ab88", runId: "52893285380", artifactId: "18299083664", liveLinuxIntegration: false, class: "Wine 11 primitives C/D/MRU/shared variants" },
-		{ owner: "H3", pullRequest: 111, commit: "0bd4d5a7491140413c998341feaee4b41554882f", runId: "53036379689", artifactId: "18359141850", liveLinuxIntegration: false, class: "v8_mock_tlb_only 101-export Group F ceiling, HUD frame, 60-frame/840-op COW-resume stress, and SIMD audit" },
+		{ owner: "H3", pullRequest: 111, commit: "d370b18c141edb50f5976be0a28c45df27e9915c", runId: "53043728457", artifactId: "18362272915", liveLinuxIntegration: false, class: "v8_mock_tlb_only 101-export Group F ceiling, 558/558 upstream and 145/145 Proton DIBDRV parity, HUD frame, and COW-resume stress" },
 	{ ...Z3_GROUP_E_CONSUMER, liveLinuxIntegration: false, class: "pure-MIT Group E consumer artifact; structural parity only" },
 ];
 const NINE_ARM_MATRIX = ["A", "B", "C", "D0", "D1", "D2", "D4", "E", "F"];
@@ -1177,10 +1191,12 @@ function parsePinnedMarker(marker, prefix, label) {
 function parseC1AtomicWinePreflight(logPath) {
 	if (!logPath || !existsSync(logPath)) throw new Error("C1 atomic Wine preflight marker log is missing");
 	const lines = readFileSync(logPath, "utf8").split(/\r?\n/).filter((line) => line.length > 0);
-	if (lines.length !== 3) throw new Error(`C1 atomic/Wine preflight requires exactly three markers: ${JSON.stringify(lines)}`);
+	if (lines.length !== 4) throw new Error(`C1 atomic/Wine/generic-MIT preflight requires exactly four markers: ${JSON.stringify(lines)}`);
 	const atomic = parsePinnedMarker(lines.find((line) => line.startsWith("KWFEX_C1_ATOMIC_WINE_PREFLIGHT=PASS")), "KWFEX_C1_ATOMIC_WINE_PREFLIGHT=PASS", "C1 atomic Wine preflight");
 	const srcAlpha = parsePinnedMarker(lines.find((line) => line.startsWith("KWFEX_C1_WINE_AC_SRC_ALPHA=PASS")), "KWFEX_C1_WINE_AC_SRC_ALPHA=PASS", "C1 Wine source-alpha preflight");
 	const spans = parsePinnedMarker(lines.find((line) => line.startsWith("KWFEX_C1_ATOMIC_WINE_PREFLIGHT_SPANS=PASS")), "KWFEX_C1_ATOMIC_WINE_PREFLIGHT_SPANS=PASS", "C1 atomic Wine preflight spans");
+	const genericMitLibs = parsePinnedMarker(lines.find((line) => line.startsWith("KWFEX_C1_GENERIC_MIT_LIBS_AUTO_HOIST=PASS")),
+		"KWFEX_C1_GENERIC_MIT_LIBS_AUTO_HOIST=PASS", "C1 generic MIT library auto-hoist");
 	if (Number(atomic.kernels) !== 6 || Number(atomic.kernel_entries) !== 14 ||
 		atomic.variants !== "scalar,simd" || atomic.widths !== "UP32,UP64" ||
 		atomic.faults !== "cow_ro,code_flag,unmapped_dst,unmapped_src" || Number(atomic.bytes_mutated) !== 0 ||
@@ -1190,6 +1206,11 @@ function parseC1AtomicWinePreflight(logPath) {
 		Number(srcAlpha.extract_lane) !== 0 || Number(srcAlpha.replace_lane) !== 0 ||
 		Number(srcAlpha.imports) !== 12 || Number(srcAlpha.pixel_math_changes) !== 0 ||
 		srcAlpha.liveLinuxIntegration !== "false" ||
+		Number(genericMitLibs.kernels) !== 3 || genericMitLibs.types !== "u8,u16,f32" ||
+		Number(genericMitLibs.auto_simd_v128) !== 1 || genericMitLibs.widths !== "UP32,UP64" ||
+		Number(genericMitLibs.extract_lane) !== 0 || Number(genericMitLibs.replace_lane) !== 0 ||
+		Number(genericMitLibs.imports) !== 12 || Number(genericMitLibs.cow_code_alias_exact) !== 1 ||
+		genericMitLibs.liveLinuxIntegration !== "false" ||
 		atomic.liveLinuxIntegration !== "false" || spans.rect !== "256x256" || Number(spans.pages) !== 64 ||
 		Number(spans.rw_probes_le_8) !== 1 || Number(spans.write_probes_le_4) !== 1 || Number(spans.max_span_pages) !== 16) {
 		throw new Error(`C1 atomic Wine preflight structural contract mismatch: ${JSON.stringify({ atomic, spans })}`);
@@ -1219,6 +1240,17 @@ function parseC1AtomicWinePreflight(logPath) {
 			rwProbesLe8: Number(spans.rw_probes_le_8),
 			writeProbesLe4: Number(spans.write_probes_le_4),
 			maxSpanPages: Number(spans.max_span_pages),
+		},
+		genericMitLibs: {
+			...C1_GENERIC_MIT_LIBS_EVIDENCE,
+			kernels: Number(genericMitLibs.kernels),
+			types: genericMitLibs.types.split(","),
+			autoSimdV128: Number(genericMitLibs.auto_simd_v128),
+			widths: genericMitLibs.widths.split(","),
+			extractLane: Number(genericMitLibs.extract_lane),
+			replaceLane: Number(genericMitLibs.replace_lane),
+			imports: Number(genericMitLibs.imports),
+			cowCodeAliasExact: Number(genericMitLibs.cow_code_alias_exact),
 		},
 		markers: lines,
 	};
@@ -1627,8 +1659,14 @@ function parseZ3AdditionalSuiteMarkers(logPath) {
 		}
 		const fields = Object.fromEntries([...match[2].matchAll(/(?:^|\s)([A-Za-z0-9_]+)=([^\s]+)/g)]
 			.map((field) => [field[1], field[2]]));
+		const newBulkBacking = match[1] === "Z3_BULK_BACKING_SHA3_BILINEAR_LTO_CHECK";
+		const newNarrowStore = match[1] === "Z3_NARROW_STORE_BLAKE3_HMAC_PIXFMT_LTO_CHECK";
+		const safetyFieldsValid = (newBulkBacking || newNarrowStore)
+			? fields.dummy_writes === undefined && fields.code_flag_violations === undefined
+			: fields.dummy_writes === "0" && fields.code_flag_violations === "0";
 		if (!nonNegativeInteger(Number(fields.checks)) || Number(fields.checks) <= 0 ||
-			fields.imports !== "12" || fields.dummy_writes !== "0" || fields.code_flag_violations !== "0" ||
+			fields.imports !== "12" || !safetyFieldsValid ||
+			(newBulkBacking && Number(fields.checks) !== 192) || (newNarrowStore && Number(fields.checks) !== 122) ||
 			fields.variants !== "up64,up64_shared,up32,up32_shared") {
 			throw new Error(`Z3 additional suite marker failed structural contract: ${JSON.stringify({ marker: match[1], fields })}`);
 		}
@@ -1850,7 +1888,7 @@ function parseZ2ProtonModeD(root) {
 		["comparison_scope", "stock_vs_optimized_config_single_op"],
 		["implementation_class", "manual_simd_v128"],
 		["traceInTimedLoop", false], ["c2KernelArtifact", 18316168022],
-		["h3Artifact", 18356512306],
+		["h3Artifact", 18359717727],
 		["liveLinuxIntegration", true], ["liveWineModeDAccepted", true],
 	]) {
 		if (raw[field] !== expected) throw new Error(`Z2 GE-Proton Mode D ${field} mismatch: actual=${JSON.stringify(raw[field])} expected=${JSON.stringify(expected)}`);
@@ -2242,9 +2280,9 @@ function parseZ2LiveWine(root) {
 	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v7" ||
 		summary.policy !== "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" || summary.traceInTimedLoop !== false ||
 		summary.liveLinuxIntegration !== true || summary.liveWineModeDAccepted !== true ||
-		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18356512306 ||
+		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18359717727 ||
 		summary.z3Artifact !== 18338241790 || summary.z3PageSliceStatsArtifact !== 18325563472 ||
-		summary.c1Artifact !== 18350267951 ||
+		summary.c1Artifact !== 18358149315 ||
 		Object.keys(markerCounts).length !== Object.keys(expectedMarkers).length ||
 		Object.entries(expectedMarkers).some(([marker, expected]) => markerCounts[marker] !== expected) || lines.length !== 34) {
 		throw new Error(`Z2 fair TRACE=0 eight-arm summary/banner contract mismatch: ${JSON.stringify({
@@ -2701,7 +2739,7 @@ function parseZ2WineMultiOp(root) {
 	const expectedPolicy = isV5
 		? "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918"
 		: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918";
-	const expectedH3Artifact = isV5 ? 18356512306 : 18332166783;
+	const expectedH3Artifact = isV5 ? 18359717727 : 18332166783;
 	if (summary.schema !== expectedSchema || summary.policy !== expectedPolicy ||
 		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== expectedH3Artifact ||
 		!Array.isArray(summary.rows) || summary.rows.length !== expectedPairs.size ||
@@ -2953,15 +2991,16 @@ function parseH3MultisizeCeiling(root) {
 	const simdAudit = parseJson(auditPath);
 	const simdAuditSha256 = createHash("sha256").update(readFileSync(auditPath)).digest("hex");
 	const expectedSimdOps = {
-		v128_any: 4231, extract_lane: 0, replace_lane: 0, v128_load: 417, v128_store: 423,
-		load32_zero: 36, load64_zero: 2, store64_lane: 2,
-		i16x8_mul: 235, u8x16_narrow: 89, i8x16_shuffle: 182, i8x16_swizzle: 9, v128_bitselect: 31,
+		v128_any: 4332, extract_lane: 0, replace_lane: 0, v128_load: 419, v128_store: 438,
+		load32_zero: 34, load64_zero: 0, store64_lane: 2,
+		i16x8_mul: 243, u8x16_narrow: 91, i8x16_shuffle: 186, i8x16_swizzle: 9, v128_bitselect: 31,
+		memory_copy: 11, memory_fill: 12,
 	};
 	const simdAuditMismatches = Object.fromEntries(Object.entries(expectedSimdOps)
 		.filter(([name, expected]) => simdAudit?.ops?.[name] !== expected)
 		.map(([name, expected]) => [name, { actual: simdAudit?.ops?.[name] ?? null, expected }]));
 	if (simdAudit.schema !== "kwfex.multi-z3e-simd-audit.v1" ||
-		simdAuditSha256 !== "236c3fdb44be578d1c12b978ccb5a3785f7190adcbf249ab13111c3511223303" ||
+		simdAuditSha256 !== H3_MULTISIZE_CEILING.simdAuditSha256 ||
 		Object.keys(simdAuditMismatches).length > 0 || !Array.isArray(simdAudit.ops?.top15)) {
 		throw new Error(`H3 unified SIMD instruction audit differs from the pinned WAT report: ${JSON.stringify({
 			schema: simdAudit.schema, sha256: simdAuditSha256,
@@ -3011,11 +3050,15 @@ function parseH3MultisizeCeiling(root) {
 function parseH3CenturyUiEvidence(logPath) {
 	if (!logPath || !existsSync(logPath)) throw new Error("H3 century-export/UI-frame marker log is missing");
 	const lines = readFileSync(logPath, "utf8").split(/\r?\n/).filter((line) => line.length > 0);
-	if (lines.length !== 3) throw new Error(`H3 century-export/UI-frame/COW evidence requires exactly three markers: ${JSON.stringify(lines)}`);
+	if (lines.length !== 5) throw new Error(`H3 century-export/UI-frame/DIBDRV/COW evidence requires exactly five markers: ${JSON.stringify(lines)}`);
 	const century = parsePinnedMarker(lines.find((line) => line.startsWith("H3_CENTURY_100_EXPORTS_CHECK=PASS")),
 		"H3_CENTURY_100_EXPORTS_CHECK=PASS", "H3 century exports");
 	const hud = parsePinnedMarker(lines.find((line) => line.startsWith("H3_WINE_UI_HUD_FRAME=PASS")),
 		"H3_WINE_UI_HUD_FRAME=PASS", "H3 Wine UI HUD frame");
+	const upstream = parsePinnedMarker(lines.find((line) => line.startsWith("H3_UPSTREAM_DIBDRV_DIFF=PASS")),
+		"H3_UPSTREAM_DIBDRV_DIFF=PASS", "H3 upstream DIBDRV parity");
+	const proton = parsePinnedMarker(lines.find((line) => line.startsWith("H3_PROTON_DIBDRV_DIFF=PASS")),
+		"H3_PROTON_DIBDRV_DIFF=PASS", "H3 GE-Proton DIBDRV parity");
 	const stress = parsePinnedMarker(lines.find((line) => line.startsWith("H3_WINE_STRESS_60FPS_COW_RESUME=PASS")),
 		"H3_WINE_STRESS_60FPS_COW_RESUME=PASS", "H3 Wine stress COW resume");
 	const positiveMillis = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
@@ -3024,14 +3067,18 @@ function parseH3CenturyUiEvidence(logPath) {
 		Number(century.bytes_mutated) !== 0 || Number(century.dummy_writes) !== 0 ||
 		!/^[0-9a-f]{12}$/.test(hud.sha256 ?? "") || !positiveMillis(hud.up64_ms) || !positiveMillis(hud.up64_batch_ms) ||
 		!positiveMillis(hud.up32_ms) || !positiveMillis(hud.up32_batch_ms) ||
-		Number(hud.up64_hits10) !== 520 || Number(hud.up64_batch_hits10) !== 320 || Number(hud.up32_hits10) !== 520 ||
+		Number(hud.up64_hits10) !== 520 || Number(hud.up64_batch_hits10) !== 250 || Number(hud.up32_hits10) !== 520 ||
 		Number(hud.misses) !== 0 || Number(hud.bytes_mutated) !== 0 || Number(hud.exports) !== H3_MULTISIZE_CEILING.exportCount ||
+		Number(upstream.up64_checks) !== 558 || Number(upstream.up32_checks) !== 558 ||
+		Number(upstream.misses) !== 0 || Number(upstream.bytes_mutated) !== 0 ||
+		Number(upstream.exports) !== H3_MULTISIZE_CEILING.exportCount ||
+		Number(proton.checks) !== 145 || Number(proton.imports) !== 0 ||
 		Number(stress.frames) !== 60 || Number(stress.ops) !== 840 || !positiveMillis(stress.up64_p50_ms) ||
 		!positiveMillis(stress.up64_p99_ms) || !positiveMillis(stress.up32_p50_ms) || !positiveMillis(stress.up32_p99_ms) ||
 		Number(stress.up64_eq_up32) !== 1 || Number(stress.cow_resume_exact) !== 1 || Number(stress.parent_intact) !== 1 ||
 		Number(stress.code_flag_rc) !== -6 || Number(stress.misses) !== 0 || Number(stress.bytes_mutated) !== 0 ||
 		Number(stress.exports) !== H3_MULTISIZE_CEILING.exportCount) {
-		throw new Error(`H3 101-export/UI-frame/COW-resume marker contract mismatch: ${JSON.stringify({ century, hud, stress })}`);
+		throw new Error(`H3 101-export/UI-frame/DIBDRV/COW-resume marker contract mismatch: ${JSON.stringify({ century, hud, upstream, proton, stress })}`);
 	}
 	return {
 		schema: "c3.h3-century-ui-evidence.v1",
@@ -3049,6 +3096,13 @@ function parseH3CenturyUiEvidence(logPath) {
 			up64BatchHits10: Number(hud.up64_batch_hits10),
 			misses: Number(hud.misses), bytesMutated: Number(hud.bytes_mutated), exports: Number(hud.exports),
 		},
+		upstreamDibdrvDiff: {
+			checksUp64: Number(upstream.up64_checks), checksUp32: Number(upstream.up32_checks),
+			desktop640x480Up64Ms: Number(upstream.desktop640x480_up64_ms),
+			desktop640x480Up32Ms: Number(upstream.desktop640x480_up32_ms),
+			misses: Number(upstream.misses), bytesMutated: Number(upstream.bytes_mutated),
+		},
+		protonDibdrvDiff: { checks: Number(proton.checks), imports: Number(proton.imports) },
 		stressCowResume: {
 			frames: Number(stress.frames), ops: Number(stress.ops),
 			up64P50Ms: Number(stress.up64_p50_ms), up64P99Ms: Number(stress.up64_p99_ms),
@@ -4010,8 +4064,8 @@ if (candidateContractSelfTest) {
 	}
 	const c2C11AtomicsFixture = () => ({
 		schema: "kwfex.live-abi10-c11-atomics.v1",
-		c1Run: "53015756176", c1Head: "f8927703fec70febdbef756e58ca745af663a531",
-		c1Artifact: "18350267951", c1ArtifactDigest: `sha256:${"b".repeat(64)}`,
+		c1Run: "53037290213", c1Head: "f6ac91e3573f0a993d366b8085c012bc1a03a3b5",
+		c1Artifact: "18358149315", c1ArtifactDigest: "sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b",
 		operationsPerProfile: 18,
 		profiles: [
 			{ profile: "up64", width: 64, liveLinuxIntegration: true, operations: 18,
@@ -4298,7 +4352,7 @@ if (candidateContractSelfTest) {
 	console.log("GUESTVA_C1_C11_ATOMICS_CONTRACT_PASS ops=18 variants=up64,up64_shared,up32,up32_shared imports=12 bytes_mutated=0 shared_0xfe=1 unshared_0xfe=0 liveLinuxIntegration=false z3Ops=18 z3Checks=60");
 	console.log(`GUESTVA_C2_C11_ATOMICS_IMPORT_PASS profiles=${c2C11PinnedFixture.profiles.length} opsPerProfile=18 zeroWarmImportsCallbacksBaseQueries=1 faults=ro,code_flag,unmapped,misaligned halt0=1 pinnedMatrixFlip=1 negativeCases=${c2C11NegativeMutations.length}`);
 	console.log(`GUESTVA_C2_REAL_LIB_LTO_IMPORT_PASS profiles=${c2RealLibLtoPinnedFixture.profiles.length} scope=stock_kwemu_vs_live_abi10_inline_D cleanHalts=4 zeroWarmImportsCallbacksBaseQueries=1 MIT=1 negativeCases=${c2RealLibLtoNegativeMutations.length}`);
-	console.log("GUESTVA_Z2_MULTIOP_PHASE_IMPORT_PASS v4=compatible v5=startup+processInit+probe bannerLines=28 rows=22 ops=11 startupReuses=32 processInitReuses=6 probeReuses=1830 totalReuses=1868 copyRect32=272 gradientRect32=272 blend565=136 blend555=136 copyRect32Sizes=136,136 rejectedMissingBlend32=1 rejectedStretchDrift=1 rejectedCopySizeDrift=1 rejected32x32ProbeLeak=1 rejectedUnexpectedV4Op=1 pinnedV5Artifact=18357967012");
+	console.log("GUESTVA_Z2_MULTIOP_PHASE_IMPORT_PASS v4=compatible v5=startup+processInit+probe bannerLines=28 rows=22 ops=11 startupReuses=32 processInitReuses=6 probeReuses=1830 totalReuses=1868 copyRect32=272 gradientRect32=272 blend565=136 blend555=136 copyRect32Sizes=136,136 rejectedMissingBlend32=1 rejectedStretchDrift=1 rejectedCopySizeDrift=1 rejected32x32ProbeLeak=1 rejectedUnexpectedV4Op=1 pinnedV5Artifact=18359593875");
 	console.log("GUESTVA_CAPABILITY_MATRIX_CONTRACT_PASS rows=7 c1_atomic_preflight_kernels=6 structural_only=1");
 	console.log("GUESTVA_Z3_REAL_LIBS_SCHEMA_COMPAT_PASS v2=8/116 v3=10/140 extendedFamilies=bc3,lz77");
 	console.log("GUESTVA_C2_GROUP_E_SCHEMA_CONTRACT_PASS schema=kwfex-group-e-live-c-d-v1 profiles=up64,up32 rounds=64 inlineImports=0 callbacks=0 baseQueries=0 halts=4 negativeChecks=7 pinned=1");
@@ -4449,6 +4503,8 @@ if (c1MarkedFrontend) {
 	console.log("GUESTVA_C1_STRUCTURAL_FRONTEND liveLinuxIntegration=false artifact=" + c1MarkedFrontend.artifactId + " run=" + c1MarkedFrontend.runId + " zipSha256=" + c1MarkedFrontend.zipSha256 + " provenanceSha256=" + c1MarkedFrontend.report.provenanceReportSha256 + " markedWasmSha256=" + c1MarkedFrontend.report.markedWasm.sha256);
 	const atomicWine = c1MarkedFrontend.atomicWinePreflight;
 	console.log("GUESTVA_C1_ATOMIC_WINE_PREFLIGHT liveLinuxIntegration=" + atomicWine.liveLinuxIntegration + " artifact=" + atomicWine.artifactId + " kernels=" + atomicWine.kernels + " variants=" + atomicWine.variants.join(",") + " widths=" + atomicWine.widths.join(",") + " faults=" + atomicWine.faults.join(",") + " bytesMutated=" + atomicWine.bytesMutated + " imports=" + atomicWine.imports + " pages=" + atomicWine.spans.pages + " maxSpanPages=" + atomicWine.spans.maxSpanPages);
+	const genericMitLibs = atomicWine.genericMitLibs;
+	console.log(`GUESTVA_C1_GENERIC_MIT_LIBS liveLinuxIntegration=${genericMitLibs.liveLinuxIntegration} classification=${genericMitLibs.classification} kernels=${genericMitLibs.kernels} types=${genericMitLibs.types.join(",")} autoSimdV128=${genericMitLibs.autoSimdV128} widths=${genericMitLibs.widths.join(",")} extractLane=${genericMitLibs.extractLane} replaceLane=${genericMitLibs.replaceLane} imports=${genericMitLibs.imports} cowCodeAliasExact=${genericMitLibs.cowCodeAliasExact}`);
 	console.log(`GUESTVA_C1_WINE_AC_SRC_ALPHA liveLinuxIntegration=false modes=${atomicWine.sourceAlpha.modes.join(",")} widths=${atomicWine.sourceAlpha.widths.join(",")} atomicPreflight=${atomicWine.sourceAlpha.atomicPreflight} bytesMutated=${atomicWine.sourceAlpha.bytesMutated} pixelMathChanges=${atomicWine.sourceAlpha.pixelMathChanges}`);
 	console.log(`GUESTVA_C1_C11_ATOMICS liveLinuxIntegration=${c1MarkedFrontend.c11Atomics.liveLinuxIntegration} classification=${c1MarkedFrontend.c11Atomics.classification} artifact=${c1MarkedFrontend.c11Atomics.artifactId} ops=${c1MarkedFrontend.c11Atomics.operations} variants=${c1MarkedFrontend.c11Atomics.variants.join(",")} imports=${c1MarkedFrontend.c11Atomics.imports} faultTraps=${c1MarkedFrontend.c11Atomics.faultTraps.join(",")} bytesMutated=${c1MarkedFrontend.c11Atomics.bytesMutated} shared_0xfe=${c1MarkedFrontend.c11Atomics.sharedFeOpcodeCount} unshared_0xfe=${c1MarkedFrontend.c11Atomics.unsharedFeOpcodeCount} provenanceSha256=${c1MarkedFrontend.c11Atomics.provenanceSha256}`);
 	console.log(`GUESTVA_C1_SIMD_WAT_EVIDENCE liveLinuxIntegration=${C1_SIMD_WAT_LOG_EVIDENCE.liveLinuxIntegration} classification=${C1_SIMD_WAT_LOG_EVIDENCE.classification} run=${C1_SIMD_WAT_LOG_EVIDENCE.runId} artifact=${C1_SIMD_WAT_LOG_EVIDENCE.artifactId}`);
@@ -4511,7 +4567,9 @@ if (h3MultisizeCeiling) {
 	}
 }
 console.log(`GUESTVA_H3_CENTURY_UI liveLinuxIntegration=${h3CenturyUiEvidence.liveLinuxIntegration} classification=${h3CenturyUiEvidence.classification} exports=${h3CenturyUiEvidence.exports.up64}/${h3CenturyUiEvidence.exports.up32} checks=${h3CenturyUiEvidence.exports.checksUp64}/${h3CenturyUiEvidence.exports.checksUp32} hudSha256Prefix=${h3CenturyUiEvidence.hudFrame.sha256Prefix} hudMs=${h3CenturyUiEvidence.hudFrame.up64Ms}/${h3CenturyUiEvidence.hudFrame.up32Ms} misses=${h3CenturyUiEvidence.hudFrame.misses} dispatchManifestSha256=${h3CenturyUiEvidence.dispatchManifestSha256}`);
+console.log(`GUESTVA_H3_DIBDRV_PARITY liveLinuxIntegration=false upstreamChecks=${h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp64}/${h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp32} upstreamMisses=${h3CenturyUiEvidence.upstreamDibdrvDiff.misses} upstreamBytesMutated=${h3CenturyUiEvidence.upstreamDibdrvDiff.bytesMutated} protonChecks=${h3CenturyUiEvidence.protonDibdrvDiff.checks} protonImports=${h3CenturyUiEvidence.protonDibdrvDiff.imports}`);
 console.log(`GUESTVA_H3_STRESS_COW_RESUME liveLinuxIntegration=${h3CenturyUiEvidence.liveLinuxIntegration} classification=${h3CenturyUiEvidence.classification} frames=${h3CenturyUiEvidence.stressCowResume.frames} ops=${h3CenturyUiEvidence.stressCowResume.ops} up64P50Ms=${h3CenturyUiEvidence.stressCowResume.up64P50Ms} up64P99Ms=${h3CenturyUiEvidence.stressCowResume.up64P99Ms} up32P50Ms=${h3CenturyUiEvidence.stressCowResume.up32P50Ms} up32P99Ms=${h3CenturyUiEvidence.stressCowResume.up32P99Ms} cowResumeExact=${h3CenturyUiEvidence.stressCowResume.cowResumeExact} parentIntact=${h3CenturyUiEvidence.stressCowResume.parentIntact} codeFlagRc=${h3CenturyUiEvidence.stressCowResume.codeFlagRc} misses=${h3CenturyUiEvidence.stressCowResume.misses} bytesMutated=${h3CenturyUiEvidence.stressCowResume.bytesMutated}`);
+console.log(`GUESTVA_H3_SIMD_WAT_AUDIT liveLinuxIntegration=false sha256=${h3MultisizeCeiling.simdInstructionAudit.sha256} v128_any=${h3MultisizeCeiling.simdInstructionAudit.ops.v128_any} v128_load=${h3MultisizeCeiling.simdInstructionAudit.ops.v128_load} v128_store=${h3MultisizeCeiling.simdInstructionAudit.ops.v128_store} i16x8_mul=${h3MultisizeCeiling.simdInstructionAudit.ops.i16x8_mul} u8x16_narrow=${h3MultisizeCeiling.simdInstructionAudit.ops.u8x16_narrow} i8x16_shuffle=${h3MultisizeCeiling.simdInstructionAudit.ops.i8x16_shuffle} memory_copy=${h3MultisizeCeiling.simdInstructionAudit.ops.memory_copy} memory_fill=${h3MultisizeCeiling.simdInstructionAudit.ops.memory_fill} extract_lane=${h3MultisizeCeiling.simdInstructionAudit.ops.extract_lane} replace_lane=${h3MultisizeCeiling.simdInstructionAudit.ops.replace_lane}`);
 if (c2TraceImport) {
 	console.log(`GUESTVA_C2_SCOPE liveC2KernelInlineD=${c2TraceImport.liveC2KernelInlineD} liveWineModeD=${c2TraceImport.liveWineModeD} priorIncomparableRunsQuarantined=${JSON.stringify(c2TraceImport.priorIncomparableRunsQuarantined)} cleanHalts=${c2TraceImport.cleanHaltEvidence.count}/8 artifact=${c2TraceImport.provenance.artifactId} sha256=${c2TraceImport.provenance.zipSha256}`);
 	for (const profile of c2TraceImport.profiles) {
