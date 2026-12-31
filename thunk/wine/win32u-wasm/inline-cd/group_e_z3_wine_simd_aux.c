@@ -4671,3 +4671,323 @@ int32_t kwfex_z3e_transparent_stretch_32(
   }
   return 0;
 }
+
+/* Unified ternary BitBlt ROP3 dispatcher (top 14 Win32 GDI ROP3 codes in pure v128 bitwise SIMD).
+ * Supports exact solid pat_color, dst-only ops (src_va ignored), overlap-safe SRCCOPY/binary ops,
+ * atomic upfront 2D preflight (dummy_writes=0), and fail-closed rc=1 for unsupported ROP3 codes. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_rop3_blit_32(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t w, int32_t h,
+    uint32_t pat_color, uint32_t rop3_code) {
+  if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) || (d_stride & 3) != 0) return 2;
+  switch (rop3_code) {
+    case 0x00u: case 0x55u: case 0x5Au: case 0xF0u: case 0xFFu: {
+      const int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, w * 4, h);
+      if (prc < 0) return prc;
+      if (rop3_code == 0x00u) return solid_32_v128_nopf(dst_va, w, h, d_stride, 0u);
+      if (rop3_code == 0xFFu) return solid_32_v128_nopf(dst_va, w, h, d_stride, 0xffffffffu);
+      if (rop3_code == 0xF0u) return solid_32_v128_nopf(dst_va, w, h, d_stride, pat_color);
+      const int32_t row_bytes = w * 4;
+      const int32_t is_contig = (d_stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
+      const int32_t rows = is_contig ? 1 : h;
+      const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
+      const v128_t vp = wasm_i32x4_splat((int32_t)pat_color);
+      for (int32_t y = 0; y < rows; ++y) {
+        uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+        int32_t rem = rlen;
+        while (rem > 0) {
+          uint64_t d = 0;
+          const int32_t n = gva_ps_write_span(d_va, rem, &d);
+          if (n < 4) return 1;
+          const int32_t chunk = n & ~3;
+          int32_t i = 0;
+          const int32_t vend = chunk & ~15;
+          if (rop3_code == 0x55u) {
+            for (; i < vend; i += 16) back_store_v128(d + (uint64_t)i, wasm_v128_not(back_load_v128(d + (uint64_t)i)));
+            for (; i < chunk; i += 4) back_store_u32(d + (uint64_t)i, ~back_load_u32(d + (uint64_t)i));
+          } else {
+            for (; i < vend; i += 16) back_store_v128(d + (uint64_t)i, wasm_v128_xor(back_load_v128(d + (uint64_t)i), vp));
+            for (; i < chunk; i += 4) back_store_u32(d + (uint64_t)i, back_load_u32(d + (uint64_t)i) ^ pat_color);
+          }
+          d_va += (uint64_t)(uint32_t)chunk;
+          rem -= chunk;
+        }
+      }
+      return 0;
+    }
+    case 0x11u: case 0x33u: case 0x44u: case 0x66u:
+    case 0x88u: case 0xBBu: case 0xC0u: case 0xCCu: case 0xEEu:
+      break;
+    default:
+      return 1; /* Unsupported ROP3: fail-closed with zero writes */
+  }
+  if ((s_stride & 3) != 0) return 2;
+  const int32_t row_bytes = w * 4;
+  int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, row_bytes, h);
+  if (prc < 0) return prc;
+  prc = gva_preflight_rect_read(src_va, (int64_t)s_stride, row_bytes, h);
+  if (prc < 0) return prc;
+  if (rop3_code == 0xCCu) {
+    return kwfex_z3e_copy_rect_32_memmove(dst_va, src_va, w, h, d_stride, s_stride);
+  }
+  const v128_t vp = wasm_i32x4_splat((int32_t)pat_color);
+  const int rev_y = (dst_va > src_va);
+  for (int32_t yi = 0; yi < h; ++yi) {
+    const int32_t y = rev_y ? (h - 1 - yi) : yi;
+    const uint64_t d_row = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    const uint64_t s_row = src_va + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t done = 0;
+    while (done < row_bytes) {
+      const int32_t rem = row_bytes - done;
+      const uint64_t d_va = d_row + (uint64_t)(uint32_t)done;
+      const uint64_t s_va = s_row + (uint64_t)(uint32_t)done;
+      uint64_t offs[2];
+      const int32_t n = gva_ps_copy_overlap(d_va, s_va, rem, offs);
+      if (n < 4) return 1;
+      const int32_t chunk = n & ~3;
+      const uint64_t d = offs[0], s = offs[1];
+      const int partial_ov = (d != s && d + (uint64_t)(uint32_t)chunk > s && s + (uint64_t)(uint32_t)chunk > d);
+      if (partial_ov && d > s) {
+        /* Exact right-to-left safe overlap across [done, row_bytes) (handles cross-page straddles). */
+        #pragma clang loop vectorize(disable) unroll(disable)
+        for (int32_t x = row_bytes - 4; x >= done; x -= 4) {
+          uint64_t r_offs[2];
+          const uint64_t rx_d = d_row + (uint64_t)(uint32_t)x;
+          const uint64_t rx_s = s_row + (uint64_t)(uint32_t)x;
+          if (gva_ps_copy_overlap(rx_d, rx_s, 4, r_offs) < 4) return 1;
+          const uint32_t dv = back_load_u32(r_offs[0]), sv = back_load_u32(r_offs[1]);
+          uint32_t ov = 0;
+          switch (rop3_code) {
+            case 0x11u: ov = ~(dv | sv); break;
+            case 0x33u: ov = ~sv; break;
+            case 0x44u: ov = sv & ~dv; break;
+            case 0x66u: ov = dv ^ sv; break;
+            case 0x88u: ov = dv & sv; break;
+            case 0xBBu: ov = dv | ~sv; break;
+            case 0xC0u: ov = sv & pat_color; break;
+            case 0xEEu: ov = dv | sv; break;
+            default: break;
+          }
+          back_store_u32(r_offs[0], ov);
+        }
+        break;
+      }
+      int32_t i = 0;
+      const int32_t vend = partial_ov ? 0 : (chunk & ~15);
+      switch (rop3_code) {
+        case 0x11u: ROP_V128_LOOP(wasm_v128_not(wasm_v128_or(dv, sv)), ~(dv | sv)); break;
+        case 0x33u: ROP_V128_LOOP(wasm_v128_not(sv), ~sv); break;
+        case 0x44u: ROP_V128_LOOP(wasm_v128_andnot(sv, dv), sv & ~dv); break;
+        case 0x66u: ROP_V128_LOOP(wasm_v128_xor(dv, sv), dv ^ sv); break;
+        case 0x88u: ROP_V128_LOOP(wasm_v128_and(dv, sv), dv & sv); break;
+        case 0xBBu: ROP_V128_LOOP(wasm_v128_or(dv, wasm_v128_not(sv)), dv | ~sv); break;
+        case 0xC0u: ROP_V128_LOOP(wasm_v128_and(sv, vp), sv & pat_color); break;
+        case 0xEEu: ROP_V128_LOOP(wasm_v128_or(dv, sv), dv | sv); break;
+        default: break;
+      }
+      (void)vend;
+      done += chunk;
+    }
+  }
+  return 0;
+}
+
+/* HALFTONE / bilinear 32-bpp StretchBlt (upscaling & downscaling, 1:1 fast path to memmove).
+ * Reuses exact 8.8 fixed-point i16x8 SIMD bilinear_stretch_32 with upfront atomic 2D preflight. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_halftone_stretch_32(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t dst_w, int32_t dst_h, int32_t src_w, int32_t src_h) {
+  if (dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
+      (int64_t)dst_w > (INT32_MAX / 4) || (int64_t)src_w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, dst_w * 4, dst_h);
+  if (prc < 0) return prc;
+  prc = gva_preflight_rect_read(src_va, (int64_t)s_stride, src_w * 4, src_h);
+  if (prc < 0) return prc;
+  if (dst_w == src_w && dst_h == src_h) {
+    return kwfex_z3e_copy_rect_32_memmove(dst_va, src_va, dst_w, dst_h, d_stride, s_stride);
+  }
+  return kwfex_z3e_bilinear_stretch_32(dst_va, d_stride, src_va, s_stride, dst_w, dst_h, src_w, src_h);
+}
+
+static inline int32_t z3e_pos_mod(int32_t a, int32_t m) {
+  const int32_t r = a % m;
+  return r < 0 ? r + m : r;
+}
+
+__attribute__((noinline))
+static int32_t tile_read_pat_row(
+    uint64_t p_row_va, int32_t pat_w, uint32_t *out, uint64_t d_off, uint64_t d_end) {
+  uint64_t cur_va = 0, cur_off = 0;
+  int32_t cur_len = 0;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t px = 0; px < pat_w; ++px) {
+    const uint64_t pva = p_row_va + (uint64_t)(uint32_t)px * UINT64_C(4);
+    if (cur_len == 0 || pva < cur_va || pva + 4u > cur_va + (uint64_t)(uint32_t)cur_len) {
+      const int32_t rem_b = (pat_w - px) * 4;
+      const int32_t req = rem_b > 65536 ? 65536 : rem_b;
+      uint64_t off = 0;
+      const int32_t got = gva_ps_read_span(pva, req, &off);
+      if (got >= 4) {
+        if (d_end > off && off + (uint64_t)(uint32_t)got > d_off) return 1;
+        cur_va = pva; cur_off = off; cur_len = got;
+      } else {
+        uint32_t val = 0;
+        #pragma clang loop vectorize(disable) unroll(disable)
+        for (uint32_t b = 0; b < 4u; ++b) {
+          uint64_t bo = 0;
+          if (gva_ps_read_span(pva + b, 1, &bo) < 1) return -1;
+          if (d_end > bo && bo + 1u > d_off) return 1;
+          val |= (back_load_u8(bo) << (b * 8u));
+        }
+        out[px] = val;
+        continue;
+      }
+    }
+    out[px] = back_load_u32(cur_off + (pva - cur_va));
+  }
+  return 0;
+}
+
+__attribute__((noinline))
+static void tile_expand_row(const uint32_t *raw, int32_t pat_w, int32_t start_px, uint32_t *tile, int32_t count) {
+  int32_t p = start_px;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t k = 0; k < count; ++k) {
+    tile[k] = raw[p++];
+    if (p == pat_w) p = 0;
+  }
+}
+
+/* Arbitrary pat_w x pat_h CreatePatternBrush 32-bpp tiler with signed (org_x, org_y) & rop_mode 0..3.
+ * Supports negative strides, non-POT dimensions (e.g. 13x7, 32x32), atomic upfront 2D preflight. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_tile_pattern_32(
+    uint64_t dst_va, int32_t d_stride,
+    int32_t w, int32_t h,
+    uint64_t pat_va, int32_t p_stride,
+    int32_t pat_w, int32_t pat_h,
+    int32_t org_x, int32_t org_y,
+    int32_t rop_mode) {
+  if (w <= 0 || h <= 0 || pat_w <= 0 || pat_h <= 0 ||
+      (int64_t)w > (INT32_MAX / 4) || (int64_t)pat_w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (p_stride & 3) != 0 ||
+      rop_mode < 0 || rop_mode > 3) return 2;
+  int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, w * 4, h);
+  if (prc < 0) return prc;
+  prc = gva_preflight_rect_read(pat_va, (int64_t)p_stride, pat_w * 4, pat_h);
+  if (prc < 0) return prc;
+  const int32_t ox0 = z3e_pos_mod(org_x, pat_w);
+  const int32_t oy0 = z3e_pos_mod(org_y, pat_h);
+  if (pat_w <= 256) {
+    uint32_t raw[256];
+    _Alignas(16) uint32_t tile[256];
+    int32_t py = oy0;
+    for (int32_t y = 0; y < h; ++y) {
+      const uint64_t d_row = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+      const uint64_t p_row = pat_va + (uint64_t)((int64_t)py * (int64_t)p_stride);
+      int32_t cached_py = 0;
+      int32_t x = 0, px_mod = ox0;
+      while (x < w) {
+        const uint64_t dva = d_row + (uint64_t)(uint32_t)x * UINT64_C(4);
+        const int32_t rem_px = w - x;
+        uint64_t d_off = 0;
+        const int32_t d_n = gva_ps_write_span(dva, rem_px > 256 ? 1024 : rem_px * 4, &d_off);
+        if (d_n < 0) return d_n;
+        if (d_n < 4) {
+          uint64_t bo[4] = {0, 0, 0, 0};
+          #pragma clang loop vectorize(disable) unroll(disable)
+          for (uint32_t b = 0; b < 4u; ++b) {
+            if (gva_ps_write(dva + b, 1, &bo[b]) < 1) return -1;
+          }
+          if (!cached_py) {
+            const int32_t trc = tile_read_pat_row(p_row, pat_w, raw, bo[0], bo[0] + 1u);
+            if (trc != 0) return trc;
+            cached_py = 1;
+          }
+          const uint32_t ppx = raw[px_mod];
+          if (rop_mode == 0) {
+            #pragma clang loop vectorize(disable) unroll(disable)
+            for (uint32_t b = 0; b < 4u; ++b) back_store_u8(bo[b], (ppx >> (b * 8u)) & 0xffu);
+          } else {
+            uint32_t dpx = 0;
+            #pragma clang loop vectorize(disable) unroll(disable)
+            for (uint32_t b = 0; b < 4u; ++b) dpx |= (back_load_u8(bo[b]) << (b * 8u));
+            const uint32_t out = (rop_mode == 1) ? (dpx ^ ppx) : (rop_mode == 2) ? (dpx | ppx) : (dpx & ppx);
+            #pragma clang loop vectorize(disable) unroll(disable)
+            for (uint32_t b = 0; b < 4u; ++b) back_store_u8(bo[b], (out >> (b * 8u)) & 0xffu);
+          }
+          if (++px_mod == pat_w) px_mod = 0;
+          x += 1;
+          continue;
+        }
+        int32_t c_px = d_n >> 2;
+        if (c_px > 256) c_px = 256;
+        if (c_px > rem_px) c_px = rem_px;
+        if (!cached_py) {
+          const int32_t trc = tile_read_pat_row(
+              p_row, pat_w, raw, d_off, d_off + (uint64_t)(uint32_t)c_px * UINT64_C(4));
+          if (trc != 0) return trc;
+          cached_py = 1;
+        }
+        tile_expand_row(raw, pat_w, px_mod, tile, c_px);
+        const uint8_t *tb = (const uint8_t *)tile;
+        const int32_t chunk = c_px * 4;
+        int32_t i = 0;
+        if (rop_mode == 0) {
+          for (; i + 16 <= chunk; i += 16) back_store_v128(d_off + (uint64_t)i, wasm_v128_load(tb + i));
+          for (; i < chunk; i += 4) back_store_u32(d_off + (uint64_t)i, tile[i >> 2]);
+        } else if (rop_mode == 1) {
+          for (; i + 16 <= chunk; i += 16) {
+            const uint64_t da = d_off + (uint64_t)i;
+            back_store_v128(da, wasm_v128_xor(back_load_v128(da), wasm_v128_load(tb + i)));
+          }
+          for (; i < chunk; i += 4) back_store_u32(d_off + (uint64_t)i, back_load_u32(d_off + (uint64_t)i) ^ tile[i >> 2]);
+        } else if (rop_mode == 2) {
+          for (; i + 16 <= chunk; i += 16) {
+            const uint64_t da = d_off + (uint64_t)i;
+            back_store_v128(da, wasm_v128_or(back_load_v128(da), wasm_v128_load(tb + i)));
+          }
+          for (; i < chunk; i += 4) back_store_u32(d_off + (uint64_t)i, back_load_u32(d_off + (uint64_t)i) | tile[i >> 2]);
+        } else {
+          for (; i + 16 <= chunk; i += 16) {
+            const uint64_t da = d_off + (uint64_t)i;
+            back_store_v128(da, wasm_v128_and(back_load_v128(da), wasm_v128_load(tb + i)));
+          }
+          for (; i < chunk; i += 4) back_store_u32(d_off + (uint64_t)i, back_load_u32(d_off + (uint64_t)i) & tile[i >> 2]);
+        }
+        px_mod = (px_mod + c_px) % pat_w;
+        x += c_px;
+      }
+      if (++py == pat_h) py = 0;
+    }
+    return 0;
+  }
+  /* Huge-brush fallback (pat_w > 256): exact per-pixel checked read/write. */
+  int32_t py = oy0;
+  for (int32_t y = 0; y < h; ++y) {
+    const uint64_t d_row = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    const uint64_t p_row = pat_va + (uint64_t)((int64_t)py * (int64_t)p_stride);
+    int32_t px = ox0;
+    for (int32_t x = 0; x < w; ++x) {
+      uint64_t d_off = 0, p_off = 0;
+      const uint64_t dva = d_row + (uint64_t)(uint32_t)x * UINT64_C(4);
+      const uint64_t pva = p_row + (uint64_t)(uint32_t)px * UINT64_C(4);
+      if (gva_ps_write_span(dva, 4, &d_off) < 4 || gva_ps_read_span(pva, 4, &p_off) < 4) return 1;
+      if (d_off + 4u > p_off && p_off + 4u > d_off) return 1;
+      const uint32_t ppx = back_load_u32(p_off);
+      const uint32_t out = (rop_mode == 0) ? ppx
+                         : (rop_mode == 1) ? (back_load_u32(d_off) ^ ppx)
+                         : (rop_mode == 2) ? (back_load_u32(d_off) | ppx)
+                                           : (back_load_u32(d_off) & ppx);
+      back_store_u32(d_off, out);
+      if (++px == pat_w) px = 0;
+    }
+    if (++py == pat_h) py = 0;
+  }
+  return 0;
+}

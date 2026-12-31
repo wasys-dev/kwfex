@@ -181,6 +181,18 @@
       "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, transparent_color:i32) -> i32",
       "impl": "scaled GDI TransparentBlt 32 (exact Wine Bresenham DDA + 256-px stack strip v128.bitselect + 1:1 fast path, atomic 2D preflight, 0 partial writes, 0 extract/replace_lane)"
     },
+    "kwfex_z3e_rop3_blit_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32, pat_color:i32, rop3_code:i32) -> i32",
+      "impl": "ternary BitBlt ROP3 dispatcher (14 Win32 ROP3 codes in pure v128 bitwise SIMD, solid pat_color, overlap-safe SRCCOPY/binary ops, fail-closed rc=1 for unsupported, atomic 2D preflight)"
+    },
+    "kwfex_z3e_halftone_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "HALFTONE / bilinear 32-bpp StretchBlt (1:1 memmove fast path + exact 8.8 fixed-point i16x8 SIMD bilinear_stretch_32, upscaling & downscaling, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_tile_pattern_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, pat_va:i64, p_stride:i32, pat_w:i32, pat_h:i32, org_x:i32, org_y:i32, rop_mode:i32) -> i32",
+      "impl": "arbitrary pat_w x pat_h CreatePatternBrush 32-bpp tiler (signed org_x/org_y, negative strides, rop_mode 0..3, 256-px stack tile v128 loop, atomic 2D preflight, 0 extract/replace_lane)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"

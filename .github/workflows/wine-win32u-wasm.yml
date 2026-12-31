@@ -1349,6 +1349,9 @@ jobs:
             --export=kwfex_z3e_blend_stretch_8888 \
             --export=kwfex_z3e_blend_stretch_32 \
             --export=kwfex_z3e_transparent_stretch_32 \
+            --export=kwfex_z3e_rop3_blit_32 \
+            --export=kwfex_z3e_halftone_stretch_32 \
+            --export=kwfex_z3e_tile_pattern_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \

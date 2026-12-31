@@ -1692,6 +1692,169 @@ let scaledAlphaTransOk = false;
   console.log("H3_SCALED_ALPHA_TRANSPARENT_CHECK cases=4 ops=3 zero_partial_mutation=true dummy_writes=0 liveLinuxIntegration=false");
 }
 
+/* 4e. H3_ROP3_HALFTONE_TILE_CHECK: ROP3 (14 codes), HALFTONE stretch, arbitrary CreatePatternBrush tiling (56 exports)! */
+let rop3HalftoneTileOk = false;
+{
+  const PW = 256, PH = 256, PS = PW * 4, PB = PS * PH;
+  const P_DST = 0x00007ffff0000000n, P_SRC = 0x0000555501235000n, P_PAT = 0x0000444400100000n;
+  const LAST_PAGE = P_DST + 63n * PAGE_SIZE;
+  const dInit = new Uint8Array(PB); fillPattern(dInit, 0x22446688);
+  const sInit = new Uint8Array(PB); fillPattern(sInit, 0x99775533);
+  const dInitSha = sha256(dInit);
+
+  const h = new MockHost();
+  h.mapScattered(P_DST, PB); h.mapScattered(P_SRC, PB); h.mapScattered(P_PAT, 16384);
+  const ins = new WebAssembly.Instance(mod, h.imports());
+  const x = ins.exports;
+  x.kwfex_inline_reset_stats();
+  x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+
+  /* 1. All 14 Windows GDI ROP3 codes + unsupported fail-closed rc=1 + overlap! */
+  const patCol = 0x33aa55cc >>> 0;
+  const rop3Ops = [
+    [0x00, () => 0],
+    [0x11, (d, s) => ~(d | s)],
+    [0x33, (d, s) => ~s],
+    [0x44, (d, s) => s & ~d],
+    [0x55, (d) => ~d],
+    [0x5A, (d, s, p) => d ^ p],
+    [0x66, (d, s) => d ^ s],
+    [0x88, (d, s) => d & s],
+    [0xBB, (d, s) => d | ~s],
+    [0xC0, (d, s, p) => s & p],
+    [0xCC, (d, s) => s],
+    [0xEE, (d, s) => d | s],
+    [0xF0, (d, s, p) => p],
+    [0xFF, () => 0xffffffff],
+  ];
+  const rw = 67, rh = 31, rs = rw * 4, rb = rs * rh;
+  const dR = dInit.subarray(0, rb), sR = sInit.subarray(0, rb);
+  const dR32 = new Uint32Array(dR.slice().buffer), sR32 = new Uint32Array(sR.slice().buffer);
+  for (const [code, fn] of rop3Ops) {
+    const exp = new Uint8Array(rb), e32 = new Uint32Array(exp.buffer);
+    for (let i = 0; i < rw * rh; i++) e32[i] = fn(dR32[i], sR32[i], patCol) >>> 0;
+    const isDstOnly = (code === 0x00 || code === 0x55 || code === 0x5A || code === 0xF0 || code === 0xFF);
+    h.writeBytes(P_DST, dR); h.writeBytes(P_SRC, sR);
+    assert.equal(x.kwfex_z3e_rop3_blit_32(P_DST, rs, isDstOnly ? 0n : P_SRC, rs, rw, rh, patCol, code), 0, `rop3 0x${code.toString(16)}`);
+    assert.equal(sha256(h.readBytes(P_DST, rb)), sha256(exp), `rop3 parity 0x${code.toString(16)}`);
+  }
+  /* Unsupported ROP3 fails closed (rc=1, 0 bytes mutated) */
+  h.writeBytes(P_DST, dR);
+  assert.equal(x.kwfex_z3e_rop3_blit_32(P_DST, rs, P_SRC, rs, rw, rh, patCol, 0x99), 1, "rop3 unsupported 0x99");
+  assert.equal(sha256(h.readBytes(P_DST, rb)), sha256(dR), "rop3 unsupported 0 bytes mutated");
+  /* Overlapping ROP3: SRCCOPY (0xCC) H+4 & V+1row, plus SRCINVERT (0x66) H+4 & H-4 & self! */
+  {
+    const ow = 60, oh = 24, os = 64 * 4, ob = os * 28;
+    const base = dInit.subarray(0, ob);
+    for (const [code, dOff, sOff, lbl] of [
+      [0xCC, 4, 0, "0xCC_H+4"],
+      [0xCC, os, 0, "0xCC_V+1"],
+      [0x66, 4, 0, "0x66_H+4"],
+      [0x66, 0, 4, "0x66_H-4"],
+      [0x66, 0, 0, "0x66_self"],
+    ]) {
+      h.writeBytes(P_DST, base);
+      const ref = base.slice(), r32 = new Uint32Array(ref.buffer);
+      const revY = dOff > sOff;
+      for (let yi = 0; yi < oh; yi++) {
+        const y = revY ? (oh - 1 - yi) : yi;
+        const revX = (y * os + dOff) > (y * os + sOff);
+        for (let xi = 0; xi < ow; xi++) {
+          const xx = revX ? (ow - 1 - xi) : xi;
+          const di = (dOff + y * os) / 4 + xx, si = (sOff + y * os) / 4 + xx;
+          r32[di] = code === 0xCC ? r32[si] : (r32[di] ^ r32[si]) >>> 0;
+        }
+      }
+      assert.equal(x.kwfex_z3e_rop3_blit_32(P_DST + BigInt(dOff), os, P_DST + BigInt(sOff), os, ow, oh, patCol, code), 0, `rop3 ov ${lbl}`);
+      assert.equal(sha256(h.readBytes(P_DST, ob)), sha256(ref), `rop3 ov parity ${lbl}`);
+    }
+  }
+
+  /* 2. HALFTONE / bilinear 32-bpp stretch parity (64x64->192x128, 192x128->64x64, 73x41->131x89, 1:1)! */
+  const htLerp = (a, b, ifw, fw) => (
+    (((a & 0xff) * ifw + (b & 0xff) * fw) >>> 8) |
+    (((((a >>> 8) & 0xff) * ifw + ((b >>> 8) & 0xff) * fw) >>> 8) << 8) |
+    (((((a >>> 16) & 0xff) * ifw + ((b >>> 16) & 0xff) * fw) >>> 8) << 16) |
+    (((((a >>> 24) & 0xff) * ifw + ((b >>> 24) & 0xff) * fw) >>> 8) << 24)
+  ) >>> 0;
+  const htRef = (src, dw, dh, sw, sh) => {
+    if (dw === sw && dh === sh) return sha256(src);
+    const sU = new Uint32Array(src.buffer, src.byteOffset, sw * sh);
+    const out = new Uint8Array(dw * dh * 4), oU = new Uint32Array(out.buffer);
+    const uStep = (sw > 1 && dw > 1) ? Math.trunc(((sw - 1) * 256) / (dw - 1)) : 0;
+    const vStep = (sh > 1 && dh > 1) ? Math.trunc(((sh - 1) * 256) / (dh - 1)) : 0;
+    for (let dy = 0; dy < dh; dy++) {
+      const v = dy * vStep, sy0 = v >> 8, fy = v & 255, ify = 256 - fy, sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
+      for (let dx = 0; dx < dw; dx++) {
+        const u = dx * uStep, sx0 = u >> 8, fx = u & 255, ifx = 256 - fx, sx1 = sx0 + 1 < sw ? sx0 + 1 : sx0;
+        const top = htLerp(sU[sy0 * sw + sx0], sU[sy0 * sw + sx1], ifx, fx);
+        const bot = htLerp(sU[sy1 * sw + sx0], sU[sy1 * sw + sx1], ifx, fx);
+        oU[dy * dw + dx] = (sy1 !== sy0 && fy !== 0) ? htLerp(top, bot, ify, fy) : top;
+      }
+    }
+    return sha256(out);
+  };
+  for (const [sw, sh, dw, dh] of [[64, 64, 192, 128], [192, 128, 64, 64], [73, 41, 131, 89], [64, 64, 64, 64]]) {
+    const sBuf = sInit.subarray(0, sw * sh * 4);
+    h.writeBytes(P_SRC, sBuf); h.writeBytes(P_DST, dInit.subarray(0, dw * dh * 4));
+    assert.equal(x.kwfex_z3e_halftone_stretch_32(P_DST, dw * 4, P_SRC, sw * 4, dw, dh, sw, sh), 0, `halftone ${sw}x${sh}->${dw}x${dh}`);
+    assert.equal(sha256(h.readBytes(P_DST, dw * dh * 4)), htRef(sBuf, dw, dh, sw, sh), `halftone parity ${sw}x${sh}->${dw}x${dh}`);
+  }
+
+  /* 3. Arbitrary CreatePatternBrush tile_pattern_32 (13x7 & 32x32, signed org, rop_mode 0..3, negative stride)! */
+  const posMod = (a, m) => ((a % m) + m) % m;
+  for (const [pw, ph, ox, oy, mode, negStr] of [
+    [13, 7, 5, 3, 0, false],
+    [13, 7, -3, -5, 1, false],
+    [13, 7, 9, -2, 2, true],
+    [32, 32, -11, 19, 0, false],
+    [32, 32, 7, -13, 3, false],
+  ]) {
+    const tw = 97, th = 43, ts = tw * 4, tb = ts * th;
+    const pBuf = new Uint8Array(pw * ph * 4); fillPattern(pBuf, 0xabcdef01 ^ (pw * 13 + ph));
+    const p32 = new Uint32Array(pBuf.buffer);
+    const dstBase = dInit.subarray(0, tb);
+    const exp = dstBase.slice(), e32 = new Uint32Array(exp.buffer);
+    for (let y = 0; y < th; y++) {
+      const py = posMod(y + oy, ph);
+      const rowIdx = negStr ? (th - 1 - y) : y;
+      for (let x0 = 0; x0 < tw; x0++) {
+        const px = posMod(x0 + ox, pw);
+        const ppx = p32[py * pw + px], di = rowIdx * tw + x0;
+        e32[di] = (mode === 0 ? ppx : mode === 1 ? (e32[di] ^ ppx) : mode === 2 ? (e32[di] | ppx) : (e32[di] & ppx)) >>> 0;
+      }
+    }
+    h.writeBytes(P_DST, dstBase); h.writeBytes(P_PAT, pBuf);
+    const dVa = negStr ? (P_DST + BigInt((th - 1) * ts)) : P_DST;
+    const dSt = negStr ? -ts : ts;
+    assert.equal(x.kwfex_z3e_tile_pattern_32(dVa, dSt, tw, th, P_PAT, pw * 4, pw, ph, ox, oy, mode), 0, `tile ${pw}x${ph} mode=${mode} neg=${negStr}`);
+    assert.equal(sha256(h.readBytes(P_DST, tb)), sha256(exp), `tile parity ${pw}x${ph} mode=${mode} neg=${negStr}`);
+  }
+
+  /* 4. Last-row y=255 COW_RO (-5) & code_flag (-6) zero-partial-mutation proofs! */
+  for (const [faultLabel, ovFn, expRc] of [
+    ["COW_RO", (p) => (p === LAST_PAGE ? { cowRo: true } : {}), -5],
+    ["code_flag", (p) => (p === LAST_PAGE ? { codeMarked: true } : {}), -6],
+  ]) {
+    const hf = new MockHost();
+    hf.mapScattered(P_DST, PB, ovFn); hf.mapScattered(P_SRC, PB); hf.mapScattered(P_PAT, 16384);
+    hf.writeBytes(P_DST, dInit); hf.writeBytes(P_SRC, sInit);
+    const inf = new WebAssembly.Instance(mod, hf.imports());
+    const fx = inf.exports;
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(hf.tlbRBase, hf.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_rop3_blit_32(P_DST, PS, P_SRC, PS, PW, PH, patCol, 0x66), expRc, `rop3 0x66 ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_rop3_blit_32(P_DST, PS, 0n, 0, PW, PH, patCol, 0x5A), expRc, `rop3 0x5A ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_halftone_stretch_32(P_DST, PS, P_SRC, 256, 256, 256, 64, 64), expRc, `halftone ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_tile_pattern_32(P_DST, PS, PW, PH, P_PAT, 52, 13, 7, 3, 2, 0), expRc, `tile ${faultLabel}`);
+    assert.equal(sha256(hf.readBytes(P_DST, PB)), dInitSha, `rop3/halftone/tile ${faultLabel} 0 bytes mutated`);
+    assert.equal(hf.storeCalls, 0, `rop3/halftone/tile ${faultLabel} dummy_writes=0`);
+  }
+
+  rop3HalftoneTileOk = true;
+  console.log("H3_ROP3_HALFTONE_TILE_CHECK rop3_codes=14 halftone_cases=4 tile_cases=5 zero_partial_mutation=true dummy_writes=0 liveLinuxIntegration=false");
+}
+
 /* 5. V8 mock-TLB report (64x64 & 256x256, clearly labeled v8_mock_tlb_only!) */
 const measure = (fn, wu, it) => {
   for (let i = 0; i < wu; i++) fn();
@@ -1777,6 +1940,7 @@ const report = {
   atomicPreflightUs,
   clippedStretchUs,
   scaledAlphaTransOk,
+  rop3HalftoneTileOk,
   wasmSizeBytes,
   functionImportCount: fnImports.length,
   statsIndices: { page_slice_hits: IDX_PS_HITS, page_slice_misses: IDX_PS_MISSES },
