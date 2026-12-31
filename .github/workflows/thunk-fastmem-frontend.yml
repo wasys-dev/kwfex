@@ -57,7 +57,7 @@ jobs:
             2>"$out/lowering.log" || opt_status=$?
           cat "$out/lowering.log"
           test "$opt_status" -eq 0
-          rg -q 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$out/lowering.log"
+          grep -Eq 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$out/lowering.log"
       - name: Reject ambiguous private/GuestVA pointer merge
         timeout-minutes: 3
         run: |
@@ -73,7 +73,7 @@ jobs:
             exit 1
           fi
           cat "$out/ambiguous.log"
-          rg -q 'KWFEX_GUESTVA_REJECT (AMBIGUOUS_PRIVATE_GUEST_ADDRESS_SPACE_CAST|UNROOTED_INTEGER_TO_GUEST_POINTER)' "$out/ambiguous.log"
+          grep -Eq 'KWFEX_GUESTVA_REJECT (AMBIGUOUS_PRIVATE_GUEST_ADDRESS_SPACE_CAST|UNROOTED_INTEGER_TO_GUEST_POINTER)' "$out/ambiguous.log"
           echo 'GUESTVA_AMBIGUOUS_MERGE_REJECT=PASS'
       - name: Emit #92-compatible marked Wasm and provenance artifact
         timeout-minutes: 5
