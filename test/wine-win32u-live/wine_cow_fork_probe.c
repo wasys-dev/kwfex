@@ -93,7 +93,10 @@ static int run_cow_case(uint32_t variant, const char *label) {
             _exit(20);
         }
 
+        /* Real Wine 11.0 blend_rects_32 (rgb_to_pixel_masks) writes
+         * (r<<r_shift)|(g<<g_shift)|(b<<b_shift) with top byte 0x00 (no alpha mask). */
         uint32_t exp = expected_blend_8888(init_dst, init_src);
+        if (variant == KWFEX_WINE_DIB_BLEND_32) exp &= 0x00ffffffu;
         for (int y = 0; y < 3; ++y) {
             for (int x = 0; x < 16; ++x) {
                 uint32_t got = dst[(size_t)y * 1024u + (size_t)x];
