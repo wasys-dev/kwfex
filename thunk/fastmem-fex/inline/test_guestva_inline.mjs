@@ -21,6 +21,7 @@ import {
   VAL_F64,
   VAL_I32,
   VAL_I64,
+  VAL_V128,
   emitGuestVAVariants,
   encSection,
   encStr,
@@ -40,6 +41,8 @@ const outDShared = opt("--out-d-shared");
 const outD32Shared = opt("--out-d32-shared");
 const outDMru = opt("--out-d-mru");
 const outDPrivImp = opt("--out-d-privimp");
+const outDSimdBulk = opt("--out-d-simd-bulk");
+const outD32SimdBulk = opt("--out-d32-simd-bulk");
 const reportOut = opt("--report");
 
 const PAGE_SIZE = 4096n;
@@ -786,6 +789,212 @@ let sharedCheckReport = null;
   };
 }
 
+// 1d. SIMD v128.load/v128.store inline FastMem + checked bulk memory.fill/copy + explicit atomic rejection!
+function buildSyntheticSimdBulkModule() {
+  const types = [
+    /* 0: (i64, i64) -> () */ [TYPE_FUNC, 0x02, VAL_I64, VAL_I64, 0x00],
+    /* 1: (i64, i32, i64) -> () */ [TYPE_FUNC, 0x03, VAL_I64, VAL_I32, VAL_I64, 0x00],
+    /* 2: (i64, i64, i64) -> () */ [TYPE_FUNC, 0x03, VAL_I64, VAL_I64, VAL_I64, 0x00],
+    /* 3: (i64, i32, i32) -> () */ [TYPE_FUNC, 0x03, VAL_I64, VAL_I32, VAL_I32, 0x00],
+    /* 4: (i32, i64, i32) -> () */ [TYPE_FUNC, 0x03, VAL_I32, VAL_I64, VAL_I32, 0x00],
+    /* 5: (i32, i64) -> () */ [TYPE_FUNC, 0x02, VAL_I32, VAL_I64, 0x00],
+    /* 6: (i32) -> (i64) */ [TYPE_FUNC, 0x01, VAL_I32, 0x01, VAL_I64],
+  ];
+  const funcs = [0, 1, 2, 3, 4, 5, 6];
+  const bodies = [
+    /* 0: v128_copy(dst, src) */
+    [0x00, 0x20, 0x00, 0x20, 0x01, 0xfd, 0x00, 0x40, 0x01, 0x00, 0xfd, 0x0b, 0x40, 0x01, 0x00, 0x0b],
+    /* 1: gva_fill(dst, val, len) */
+    [0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0b, 0x01, 0x0b],
+    /* 2: gva_copy_g2g(dst, src, len) */
+    [0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x01, 0x01, 0x0b],
+    /* 3: gva_copy_p2g(dst, src, len) */
+    [0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x01, 0x00, 0x0b],
+    /* 4: gva_copy_g2p(dst, src, len) */
+    [0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x00, 0x01, 0x0b],
+    /* 5: priv_store_u64(off, val) */
+    [0x00, 0x20, 0x00, 0x20, 0x01, 0x37, 0x03, 0x00, 0x0b],
+    /* 6: priv_load_u64(off) */
+    [0x00, 0x20, 0x00, 0x29, 0x03, 0x00, 0x0b],
+  ];
+  const rawMemImport = [...encStr(RAW_MEM_MODULE), ...encStr(RAW_MEM_NAME), 0x02, 0x04, 0x00];
+  const names = ["v128_copy", "gva_fill", "gva_copy_g2g", "gva_copy_p2g", "gva_copy_g2p", "priv_store_u64", "priv_load_u64"];
+  const exports = [
+    ...names.map((n, i) => [...encStr(n), 0x00, ...encU32(i)]),
+    [...encStr("memory"), 0x02, 0x00],
+  ];
+  const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+  out.push(...encSection(1, encVec(types)));
+  out.push(...encSection(2, encVec([rawMemImport])));
+  out.push(...encSection(3, encVec(funcs.map(encU32))));
+  out.push(...encSection(5, encVec([[0x00, 0x01]])));
+  out.push(...encSection(7, encVec(exports)));
+  out.push(...encSection(10, encVec(bodies.map((b) => [...encU32(b.length), ...b]))));
+  return Uint8Array.from(out);
+}
+
+function buildSingleFuncModule({ isRaw, bodyExpr, results = [VAL_I32] }) {
+  const types = [[TYPE_FUNC, 0x01, VAL_I64, ...encVec(results.map((r) => [r]))]];
+  const memImp = isRaw
+    ? [...encStr(RAW_MEM_MODULE), ...encStr(RAW_MEM_NAME), 0x02, 0x04, 0x00]
+    : [...encStr(DEFAULT_TLB_LAYOUT.backing_import_module), ...encStr(DEFAULT_TLB_LAYOUT.backing_import_name), 0x02, 0x04, 0x00];
+  const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+  out.push(...encSection(1, encVec(types)));
+  out.push(...encSection(2, encVec([memImp])));
+  out.push(...encSection(3, encVec([encU32(0)])));
+  out.push(...encSection(5, encVec([[0x00, 0x01]])));
+  const body = [0x00, ...bodyExpr, 0x0b];
+  out.push(...encSection(10, encVec([[...encU32(body.length), ...body]])));
+  return Uint8Array.from(out);
+}
+
+let simdBulkReport = null;
+{
+  const simdBulkRaw = buildSyntheticSimdBulkModule();
+  const sbUp64 = emitGuestVAVariants(simdBulkRaw, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true });
+  const sbUp32 = emitGuestVAVariants(simdBulkRaw, { tlbLayout: up32Layout, emitCounters: true });
+  if (outDSimdBulk) writeFileSync(outDSimdBulk, sbUp64.d.wasm);
+  if (outD32SimdBulk) writeFileSync(outD32SimdBulk, sbUp32.d.wasm);
+
+  ok(sbUp64.d.report.mem1SimdLoadsLowered === 1 && sbUp64.d.report.mem1SimdStoresLowered === 1 && sbUp64.d.report.mem1BulkOpsLowered === 4,
+    `expected 1 v128 load, 1 v128 store, 4 bulk ops lowered (got ${JSON.stringify(sbUp64.d.report)})`);
+  ok(sbUp64.d.report.verification.backingDirectSimdLoads >= 1 && sbUp64.d.report.verification.backingDirectSimdStores >= 1,
+    "expected real direct v128.load/v128.store on backing in D UP64");
+  ok(sbUp32.d.report.verification.backingDirectSimdLoads >= 1 && sbUp32.d.report.verification.backingDirectSimdStores >= 1,
+    "expected real direct v128.load/v128.store on backing in D UP32");
+  ok(synUp64.d.report.verification.backingDirectSimdLoads === 0 && synUp64.d.report.verification.backingDirectSimdStores === 0,
+    "non-SIMD module stays strictly free of v128 ops");
+
+  for (const [label, variant, isMem64] of [
+    ["simd_bulk_up64", sbUp64, true],
+    ["simd_bulk_up32", sbUp32, false],
+  ]) {
+    const hostC = new MockKwemuHost({ isMemory64: isMem64 });
+    const hostD = new MockKwemuHost({ isMemory64: isMem64 });
+    const vaA = 0x80_0002_0000n;
+    const vaB = vaA + PAGE_SIZE;
+    const vaC = vaA + 2n * PAGE_SIZE;
+    for (const h of [hostC, hostD]) {
+      h.mapPage(vaA);
+      h.mapPage(vaB);
+      h.mapPage(vaC);
+      const pat = Uint8Array.from({ length: 24 }, (_, i) => 0xa0 + i);
+      h.writeGuestBytes(vaA + 32n, pat);
+      h.writeGuestBytes(vaA + 4088n, pat.subarray(0, 16)); /* crosses vaA -> vaB boundary! */
+    }
+    const instC = new WebAssembly.Instance(new WebAssembly.Module(variant.c.wasm), hostC.imports(false));
+    const instD = new WebAssembly.Instance(new WebAssembly.Module(variant.d.wasm), hostD.imports(true));
+
+    /* v128 cold miss -> warm aligned hit (0 C imports!). */
+    instC.exports.v128_copy(vaB + 64n, vaA + 32n);
+    instD.exports.v128_copy(vaB + 64n, vaA + 32n);
+    ok(Buffer.from(hostC.readGuestBytes(vaB + 64n, 16)).equals(Buffer.from(hostD.readGuestBytes(vaB + 64n, 16))),
+      `${label}: v128 cold copy parity`);
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instD.exports.v128_copy(vaB + 64n, vaA + 32n);
+    const v128Warm = statsVec(instD);
+    ok(v128Warm.inline_read_hits === 1 && v128Warm.inline_write_hits === 1 && hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0,
+      `${label}: v128 warm aligned hit MUST execute 0 C imports (got ${JSON.stringify({ v128Warm, cCalls: hostD.cCalls })})`);
+
+    /* v128 cross-page 16-byte span -> C slow edge + exact byte parity! */
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instC.exports.v128_copy(vaB + 128n, vaA + 4088n);
+    instD.exports.v128_copy(vaB + 128n, vaA + 4088n);
+    const v128Cross = statsVec(instD);
+    ok(Buffer.from(hostC.readGuestBytes(vaB + 128n, 16)).equals(Buffer.from(hostD.readGuestBytes(vaB + 128n, 16))),
+      `${label}: v128 cross-page read parity`);
+    ok(v128Cross.cross_page_slow_ops >= 1 && hostD.cCalls.loads === 2,
+      `${label}: v128 cross-page read takes C slow path via 2 u64 loads (got ${JSON.stringify({ v128Cross, cCalls: hostD.cCalls })})`);
+
+    /* v128 code-marked store MUST hit C slow path (never mask bit 63!). */
+    hostD.markCodePage(vaB);
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instD.exports.v128_copy(vaB + 64n, vaA + 32n);
+    const v128Code = statsVec(instD);
+    ok(v128Code.inline_write_hits === 0 && v128Code.code_page_slow_writes === 1 && hostD.cCalls.stores === 2,
+      `${label}: code-marked v128.store MUST miss inline D and call C`);
+
+    /* Bulk memory.fill across noncontiguous vaA -> vaB page boundary! */
+    instC.exports.gva_fill(vaA + 4080n, 0x5a, 32n);
+    instD.exports.gva_fill(vaA + 4080n, 0x5a, 32n);
+    ok(Buffer.from(hostC.readGuestBytes(vaA + 4080n, 16)).equals(Buffer.from(hostD.readGuestBytes(vaA + 4080n, 16))) &&
+       Buffer.from(hostC.readGuestBytes(vaB, 16)).equals(Buffer.from(hostD.readGuestBytes(vaB, 16))) &&
+       hostD.readGuestBytes(vaB, 1)[0] === 0x5a,
+      `${label}: bulk memory.fill across noncontiguous pages matches C`);
+
+    /* Bulk memory.copy guest->guest overlapping forward & backward! */
+    instC.exports.gva_copy_g2g(vaC + 20n, vaA + 32n, 24n);
+    instD.exports.gva_copy_g2g(vaC + 20n, vaA + 32n, 24n);
+    instC.exports.gva_copy_g2g(vaC + 28n, vaC + 20n, 16n); /* dst > src overlap -> backward! */
+    instD.exports.gva_copy_g2g(vaC + 28n, vaC + 20n, 16n);
+    ok(Buffer.from(hostC.readGuestBytes(vaC + 20n, 24)).equals(Buffer.from(hostD.readGuestBytes(vaC + 20n, 24))),
+      `${label}: bulk memory.copy overlapping g2g parity`);
+
+    /* Bulk memory.copy private->guest and guest->private! */
+    instC.exports.priv_store_u64(128, 0x0102030405060708n);
+    instD.exports.priv_store_u64(128, 0x0102030405060708n);
+    instC.exports.gva_copy_p2g(vaC + 256n, 128, 8);
+    instD.exports.gva_copy_p2g(vaC + 256n, 128, 8);
+    instC.exports.gva_copy_g2p(256, vaC + 256n, 8);
+    instD.exports.gva_copy_g2p(256, vaC + 256n, 8);
+    ok(instC.exports.priv_load_u64(256) === 0x0102030405060708n && instD.exports.priv_load_u64(256) === 0x0102030405060708n,
+      `${label}: bulk memory.copy private<->guest round-trip parity`);
+
+    /* Bulk memory.fill stops immediately on first fault (COW_RO page -> 0 bytes mutated!). */
+    const vaCow = 0x9000_5000n;
+    hostD.mapPage(vaCow, { read: true, write: true, cowRo: true, fill: 0xee });
+    instD.exports.gva_fill(vaCow, 0x11, 16n);
+    ok(instD.exports.kwfex_guestva_fault_code() === ST_COW_RO && hostD.readGuestBytes(vaCow, 1)[0] === 0xee,
+      `${label}: bulk memory.fill latches ST_COW_RO and stops with 0 writes`);
+  }
+
+  /* Explicit fail-closed rejections for unsupported SIMD & atomic GuestVA / raw backing ops! */
+  let rejSimdGva = false;
+  try {
+    emitGuestVAVariants(buildSingleFuncModule({ isRaw: true, bodyExpr: [0x20, 0x00, 0xfd, 0x09, 0x40, 0x01, 0x00], results: [VAL_V128] }));
+  } catch (e) { rejSimdGva = e instanceof RewriteError && e.code === "REJECT_UNSUPPORTED_SIMD_GUESTVA"; }
+  ok(rejSimdGva, "unsupported SIMD GuestVA op (v128.load32_splat) rejected explicitly");
+
+  let rejAtomGva = false;
+  try {
+    emitGuestVAVariants(buildSingleFuncModule({ isRaw: true, bodyExpr: [0x20, 0x00, 0xfe, 0x10, 0x42, 0x01, 0x00], results: [VAL_I32] }));
+  } catch (e) { rejAtomGva = e instanceof RewriteError && e.code === "REJECT_UNSUPPORTED_ATOMIC_GUESTVA"; }
+  ok(rejAtomGva, "GuestVA atomic op (i32.atomic.load) rejected fail-closed");
+
+  let rejBackAtom = false;
+  try {
+    verifyEmittedModule(buildSingleFuncModule({ isRaw: false, bodyExpr: [0x20, 0x00, 0xfe, 0x10, 0x02, 0x00], results: [VAL_I32] }), {
+      mode: "D", privateMemIdx: 1, backingMemIdx: 0,
+      backingModule: DEFAULT_TLB_LAYOUT.backing_import_module, backingName: DEFAULT_TLB_LAYOUT.backing_import_name,
+      isMem64: true, isShared: false, inlineHelperDefIdxs: [0],
+    });
+  } catch (e) { rejBackAtom = e instanceof RewriteError && e.code === "VERIFY_BACKING_ATOMIC"; }
+  ok(rejBackAtom, "verifier rejects raw atomic targeting backing memory directly");
+
+  let rejBackSimd = false;
+  try {
+    verifyEmittedModule(buildSingleFuncModule({ isRaw: false, bodyExpr: [0x20, 0x00, 0xfd, 0x09, 0x02, 0x00], results: [VAL_V128] }), {
+      mode: "D", privateMemIdx: 1, backingMemIdx: 0,
+      backingModule: DEFAULT_TLB_LAYOUT.backing_import_module, backingName: DEFAULT_TLB_LAYOUT.backing_import_name,
+      isMem64: true, isShared: false, inlineHelperDefIdxs: [0],
+    });
+  } catch (e) { rejBackSimd = e instanceof RewriteError && e.code === "VERIFY_UNSUPPORTED_BACKING_SIMD"; }
+  ok(rejBackSimd, "verifier rejects unsupported SIMD op targeting backing memory directly");
+
+  simdBulkReport = {
+    up64DirectSimdLoads: sbUp64.d.report.verification.backingDirectSimdLoads,
+    up64DirectSimdStores: sbUp64.d.report.verification.backingDirectSimdStores,
+    bulkOpsLowered: sbUp64.d.report.mem1BulkOpsLowered,
+    rejectUnsupportedSimdGuestVA: rejSimdGva,
+    rejectUnsupportedAtomicGuestVA: rejAtomGva,
+    verifyRejectsBackingAtomic: rejBackAtom,
+    verifyRejectsUnsupportedBackingSimd: rejBackSimd,
+  };
+}
+
 // 2. Negative post-emit verifier test: reject unguarded raw backing access!
 let rejectedUnguarded = false;
 try {
@@ -941,7 +1150,8 @@ const finalReport = {
   syntheticUp32Report: synUp32.d.report,
   mruComparison,
   sharedCheckReport,
+  simdBulkReport,
   realFixture92: realFixtureReport,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(finalReport, null, 2)}\n`);
-console.log(`PASS [Z3_FASTMEM_INLINE_MOCK_TLB] checks=${checks} real92=${Boolean(realFixtureReport)} fp_ops=${synUp64.d.report.mem1FpOpsLowered} mru_hits=${mruComparison.mruStats.mru_hits} up32_shared=${sharedCheckReport.up32SharedRuntimeOk} priv_imp=${sharedCheckReport.importedPrivateMemOk} up64_direct_loads=${synUp64.d.report.verification.backingDirectLoads} up64_direct_stores=${synUp64.d.report.verification.backingDirectStores}`);
+console.log(`PASS [Z3_FASTMEM_INLINE_MOCK_TLB] checks=${checks} real92=${Boolean(realFixtureReport)} fp_ops=${synUp64.d.report.mem1FpOpsLowered} simd_v128=${simdBulkReport.up64DirectSimdLoads}/${simdBulkReport.up64DirectSimdStores} bulk_ops=${simdBulkReport.bulkOpsLowered} mru_hits=${mruComparison.mruStats.mru_hits} up32_shared=${sharedCheckReport.up32SharedRuntimeOk} priv_imp=${sharedCheckReport.importedPrivateMemOk} up64_direct_loads=${synUp64.d.report.verification.backingDirectLoads} up64_direct_stores=${synUp64.d.report.verification.backingDirectStores}`);

@@ -77,6 +77,8 @@ jobs:
             --out-d32-shared out/pr92_mode_d_up32_shared.wasm \
             --out-d-mru out/pr92_mode_d_up64_mru.wasm \
             --out-d-privimp out/syn_mode_d_privimp.wasm \
+            --out-d-simd-bulk out/syn_mode_d_up64_simd_bulk.wasm \
+            --out-d32-simd-bulk out/syn_mode_d_up32_simd_bulk.wasm \
             --report out/inline-report.json | tee out/test-summary.txt
 
           wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm
@@ -86,6 +88,8 @@ jobs:
           wasm-validate --enable-threads --enable-multi-memory out/pr92_mode_d_up32_shared.wasm
           wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_mru.wasm
           wasm-validate --enable-memory64 --enable-multi-memory out/syn_mode_d_privimp.wasm
+          wasm-validate --enable-simd --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_bulk.wasm
+          wasm-validate --enable-simd --enable-threads --enable-multi-memory out/syn_mode_d_up32_simd_bulk.wasm
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
@@ -93,6 +97,8 @@ jobs:
           wasm2wat --enable-threads --enable-multi-memory out/pr92_mode_d_up32_shared.wasm > out/pr92_mode_d_up32_shared.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_mru.wasm > out/pr92_mode_d_up64_mru.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/syn_mode_d_privimp.wasm > out/syn_mode_d_privimp.wat
+          wasm2wat --enable-simd --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_bulk.wasm > out/syn_mode_d_up64_simd_bulk.wat
+          wasm2wat --enable-simd --enable-threads --enable-multi-memory out/syn_mode_d_up32_simd_bulk.wasm > out/syn_mode_d_up32_simd_bulk.wat
           cat out/test-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
           echo "=== D UP64 WAT EXCERPT (imports, memories, data, direct backing load/store) ==="
@@ -101,6 +107,8 @@ jobs:
           grep -nE '\(import .*memory' out/pr92_mode_d_up64_shared.wat || true
           echo "=== D PRIVIMP MEMORY IMPORTS ==="
           grep -nE '\(import .*memory' out/syn_mode_d_privimp.wat || true
+          echo "=== D UP64 SIMD/BULK DIRECT v128 LINES ==="
+          grep -nE 'v128\.(load|store)' out/syn_mode_d_up64_simd_bulk.wat | head -n 20 || true
 
       - name: Upload reusable inline emitter, transformed C/D Wasm, WAT & report
         uses: actions/upload-artifact@v4
@@ -119,6 +127,8 @@ jobs:
             out/pr92_mode_d_up32_shared.wasm
             out/pr92_mode_d_up64_mru.wasm
             out/syn_mode_d_privimp.wasm
+            out/syn_mode_d_up64_simd_bulk.wasm
+            out/syn_mode_d_up32_simd_bulk.wasm
             out/pr92_mode_c.wat
             out/pr92_mode_d_up64.wat
             out/pr92_mode_d_up32.wat
@@ -126,6 +136,8 @@ jobs:
             out/pr92_mode_d_up32_shared.wat
             out/pr92_mode_d_up64_mru.wat
             out/syn_mode_d_privimp.wat
+            out/syn_mode_d_up64_simd_bulk.wat
+            out/syn_mode_d_up32_simd_bulk.wat
             out/inline-report.json
             out/test-summary.txt
           retention-days: 14

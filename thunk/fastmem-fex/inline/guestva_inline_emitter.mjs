@@ -69,7 +69,15 @@ export const VAL_I32 = 0x7f;
 export const VAL_I64 = 0x7e;
 export const VAL_F32 = 0x7d;
 export const VAL_F64 = 0x7c;
+export const VAL_V128 = 0x7b;
 export const TYPE_FUNC = 0x60;
+
+const SIMD_MEMARG_OPS = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 92, 93]);
+const SIMD_MEMARG_LANE_OPS = new Set([84, 85, 86, 87, 88, 89, 90, 91]);
+const ATOMIC_MEMARG_OPS = new Set([
+  0x00, 0x01, 0x02,
+  ...Array.from({ length: 0x4e - 0x10 + 1 }, (_, i) => 0x10 + i),
+]);
 
 export const DEFAULT_TLB_LAYOUT = Object.freeze({
   schema: "kwfex-kwemu-tlb-layout/v1",
@@ -320,7 +328,18 @@ function processExpr(expr, funcIdx, opts) {
   const r = new Reader(expr);
   const out = opts ? [] : null;
   const emit = (arr) => { if (out) for (const b of arr) out.push(b); };
-  const stats = { mem0Ops: 0, mem1Loads: 0, mem1Stores: 0, mem1FpOps: 0 };
+  const stats = {
+    mem0Ops: 0,
+    mem1Loads: 0,
+    mem1Stores: 0,
+    mem1FpOps: 0,
+    mem1SimdLoads: 0,
+    mem1SimdStores: 0,
+    mem1BulkFill: 0,
+    mem1BulkCopyG2G: 0,
+    mem1BulkCopyP2G: 0,
+    mem1BulkCopyG2P: 0,
+  };
 
   while (!r.eof()) {
     const op = r.u8();
@@ -388,19 +407,95 @@ function processExpr(expr, funcIdx, opts) {
       } else if (sub === 9) emit([0xfc, ...encU32(sub), ...encU32(r.u32())]);
       else if (sub === 10) {
         const d = r.u32(), s = r.u32();
-        if (d !== 0 || s !== 0) throw new RewriteError("REJECT_UNSUPPORTED_OP", `memory.copy involving ${d}/${s} rejected`);
-        stats.mem0Ops++;
-        if (opts) emit([0xfc, ...encU32(sub), ...encU32(opts.privateMemIdx), ...encU32(opts.privateMemIdx)]);
+        if (d > 1 || s > 1) throw new RewriteError("REJECT_UNSUPPORTED_OP", `memory.copy involving ${d}/${s} rejected`);
+        if (d === 0 && s === 0) {
+          stats.mem0Ops++;
+          if (opts) emit([0xfc, ...encU32(sub), ...encU32(opts.privateMemIdx), ...encU32(opts.privateMemIdx)]);
+        } else if (d === 1 && s === 1) {
+          stats.mem1BulkCopyG2G++;
+          if (opts) {
+            if (opts.invalidateMru) emit(opts.invalidateMru());
+            emit([0x10, ...encU32(opts.bulkIdx.copyG2G)]);
+          }
+        } else if (d === 1 && s === 0) {
+          stats.mem1BulkCopyP2G++;
+          if (opts) {
+            if (opts.invalidateMru) emit(opts.invalidateMru());
+            emit([0x10, ...encU32(opts.bulkIdx.copyP2G)]);
+          }
+        } else {
+          stats.mem1BulkCopyG2P++;
+          if (opts) {
+            if (opts.invalidateMru) emit(opts.invalidateMru());
+            emit([0x10, ...encU32(opts.bulkIdx.copyG2P)]);
+          }
+        }
       } else if (sub === 11) {
         const m = r.u32();
-        if (m !== 0) throw new RewriteError("REJECT_UNSUPPORTED_OP", `memory.fill on memory ${m} rejected`);
-        stats.mem0Ops++;
-        if (opts) emit([0xfc, ...encU32(sub), ...encU32(opts.privateMemIdx)]);
+        if (m > 1) throw new RewriteError("REJECT_UNSUPPORTED_OP", `memory.fill on memory ${m} rejected`);
+        if (m === 0) {
+          stats.mem0Ops++;
+          if (opts) emit([0xfc, ...encU32(sub), ...encU32(opts.privateMemIdx)]);
+        } else {
+          stats.mem1BulkFill++;
+          if (opts) {
+            if (opts.invalidateMru) emit(opts.invalidateMru());
+            emit([0x10, ...encU32(opts.bulkIdx.fill)]);
+          }
+        }
       } else if (sub === 12 || sub === 14) emit([0xfc, ...encU32(sub), ...encU32(r.u32()), ...encU32(r.u32())]);
       else if (sub === 13 || (sub >= 15 && sub <= 17)) emit([0xfc, ...encU32(sub), ...encU32(r.u32())]);
       else throw new RewriteError("REJECT_UNSUPPORTED_OP", `unsupported 0xfc sub-opcode ${sub}`);
-    } else if (op === 0xfd) throw new RewriteError("REJECT_UNSUPPORTED_OP", `SIMD opcode 0xfd ${r.u32()} rejected before load`);
-    else if (op === 0xfe) throw new RewriteError("REJECT_UNSUPPORTED_OP", `atomic opcode 0xfe ${r.u32()} rejected before load`);
+    } else if (op === 0xfd) {
+      const sub = r.u32();
+      if (SIMD_MEMARG_OPS.has(sub)) {
+        const ma = r.readMemArg();
+        if (ma.memidx > 1) throw new RewriteError("REJECT_UNSUPPORTED_OP", `SIMD memidx ${ma.memidx} >= 2 unsupported`);
+        if (ma.memidx === 0) {
+          stats.mem0Ops++;
+          if (opts) emit([0xfd, ...encU32(sub), ...encMemArg(ma.align, opts.privateMemIdx, ma.offset)]);
+        } else if (sub === 0) {
+          stats.mem1SimdLoads++;
+          if (opts) emit(opts.emitV128Load(ma.offset));
+        } else if (sub === 11) {
+          stats.mem1SimdStores++;
+          if (opts) emit(opts.emitV128Store(ma.offset));
+        } else {
+          throw new RewriteError("REJECT_UNSUPPORTED_SIMD_GUESTVA", `unsupported SIMD load/store 0xfd ${sub} on GuestVA memory 1`, { sub, funcIdx });
+        }
+      } else if (SIMD_MEMARG_LANE_OPS.has(sub)) {
+        const ma = r.readMemArg();
+        const lane = r.u8();
+        if (ma.memidx > 1) throw new RewriteError("REJECT_UNSUPPORTED_OP", `SIMD lane memidx ${ma.memidx} >= 2 unsupported`);
+        if (ma.memidx === 0) {
+          stats.mem0Ops++;
+          if (opts) emit([0xfd, ...encU32(sub), ...encMemArg(ma.align, opts.privateMemIdx, ma.offset), lane]);
+        } else {
+          throw new RewriteError("REJECT_UNSUPPORTED_SIMD_GUESTVA", `unsupported SIMD lane op 0xfd ${sub} on GuestVA memory 1`, { sub, funcIdx });
+        }
+      } else if (sub === 12 || sub === 13) {
+        emit([0xfd, ...encU32(sub), ...r.bytes(16)]);
+      } else if (sub >= 21 && sub <= 34) {
+        emit([0xfd, ...encU32(sub), r.u8()]);
+      } else {
+        emit([0xfd, ...encU32(sub)]);
+      }
+    } else if (op === 0xfe) {
+      const sub = r.u32();
+      if (sub === 0x03) {
+        emit([0xfe, ...encU32(sub), r.u8()]);
+      } else if (ATOMIC_MEMARG_OPS.has(sub)) {
+        const ma = r.readMemArg();
+        if (ma.memidx === 1) {
+          throw new RewriteError("REJECT_UNSUPPORTED_ATOMIC_GUESTVA", `atomic op 0xfe 0x${sub.toString(16)} on GuestVA memory 1 rejected (requires checked atomic C ABI)`, { sub, funcIdx });
+        }
+        if (ma.memidx !== 0) throw new RewriteError("REJECT_UNSUPPORTED_OP", `atomic memidx ${ma.memidx} unsupported`);
+        stats.mem0Ops++;
+        if (opts) emit([0xfe, ...encU32(sub), ...encMemArg(ma.align, opts.privateMemIdx, ma.offset)]);
+      } else {
+        throw new RewriteError("REJECT_UNSUPPORTED_OP", `unsupported atomic opcode 0xfe 0x${sub.toString(16)} rejected`);
+      }
+    }
     else throw new RewriteError("REJECT_UNSUPPORTED_OP", `unsupported opcode 0x${op.toString(16)} rejected before load`);
   }
   return { expr: out ? Uint8Array.from(out) : null, stats };
@@ -447,13 +542,21 @@ export function validateAndInspect(wasmBytes, opts = {}) {
   }
   if (funcs.length !== codeBodies.length) throw new RewriteError("REJECT_MALFORMED_WASM", "function/code count mismatch");
 
-  const totalStats = { mem0Ops: 0, mem1Loads: 0, mem1Stores: 0, mem1FpOps: 0 };
+  const totalStats = {
+    mem0Ops: 0,
+    mem1Loads: 0,
+    mem1Stores: 0,
+    mem1FpOps: 0,
+    mem1SimdLoads: 0,
+    mem1SimdStores: 0,
+    mem1BulkFill: 0,
+    mem1BulkCopyG2G: 0,
+    mem1BulkCopyP2G: 0,
+    mem1BulkCopyG2P: 0,
+  };
   for (let i = 0; i < codeBodies.length; i++) {
     const res = processExpr(codeBodies[i].expr, i, null);
-    totalStats.mem0Ops += res.stats.mem0Ops;
-    totalStats.mem1Loads += res.stats.mem1Loads;
-    totalStats.mem1Stores += res.stats.mem1Stores;
-    totalStats.mem1FpOps += res.stats.mem1FpOps;
+    for (const k of Object.keys(totalStats)) totalStats[k] += res.stats[k];
   }
   return { sections, types, imports, funcs, globals, exports, elements, dataSegs, codeBodies, rawMem1ImportIdx, importedPrivateMem, localMemCount, stats: totalStats };
 }
@@ -512,7 +615,7 @@ export function verifyEmittedModule(emittedBytes, spec) {
       if (ex.kind === 2 && ex.idx !== spec.privateMemIdx) throw new RewriteError("VERIFY_EXPORT_BACKING", `exported memory targets mem ${ex.idx}`);
     }
     const allowedBacking = new Set(spec.inlineHelperDefIdxs);
-    let backingLoads = 0, backingStores = 0, privateOps = 0;
+    let backingLoads = 0, backingStores = 0, backingSimdLoads = 0, backingSimdStores = 0, privateOps = 0;
     for (let i = 0; i < codeBodies.length; i++) {
       const r = new Reader(codeBodies[i].expr);
       while (!r.eof()) {
@@ -542,12 +645,74 @@ export function verifyEmittedModule(emittedBytes, spec) {
           else if (sub === 10) { if (r.u32() !== spec.privateMemIdx || r.u32() !== spec.privateMemIdx) throw new RewriteError("VERIFY_BACKING_BULK", "memory.copy targets backing"); privateOps++; }
           else if (sub === 11) { if (r.u32() !== spec.privateMemIdx) throw new RewriteError("VERIFY_BACKING_BULK", "memory.fill targets backing"); privateOps++; }
           else if (sub === 12 || sub === 14) { r.u32(); r.u32(); }
+        } else if (op === 0xfd) {
+          const sub = r.u32();
+          if (SIMD_MEMARG_OPS.has(sub)) {
+            const ma = r.readMemArg();
+            if (ma.memidx === spec.backingMemIdx) {
+              if (sub !== 0 && sub !== 11) {
+                throw new RewriteError("VERIFY_UNSUPPORTED_BACKING_SIMD", `unsupported SIMD op 0xfd ${sub} targets backing`);
+              }
+              if (!allowedBacking.has(i)) throw new RewriteError("VERIFY_UNGUARDED_BACKING_ACCESS", `func def[${i}] touches backing via v128`);
+              if (sub === 0) backingSimdLoads++; else backingSimdStores++;
+            } else if (ma.memidx === spec.privateMemIdx) privateOps++;
+            else throw new RewriteError("VERIFY_BAD_MEMIDX", `unexpected SIMD memidx ${ma.memidx}`);
+          } else if (SIMD_MEMARG_LANE_OPS.has(sub)) {
+            const ma = r.readMemArg();
+            r.u8();
+            if (ma.memidx === spec.backingMemIdx) {
+              throw new RewriteError("VERIFY_UNSUPPORTED_BACKING_SIMD", `unsupported SIMD lane op 0xfd ${sub} targets backing`);
+            }
+            if (ma.memidx === spec.privateMemIdx) privateOps++;
+            else throw new RewriteError("VERIFY_BAD_MEMIDX", `unexpected SIMD lane memidx ${ma.memidx}`);
+          } else if (sub === 12 || sub === 13) {
+            r.bytes(16);
+          } else if (sub >= 21 && sub <= 34) {
+            r.u8();
+          }
+        } else if (op === 0xfe) {
+          const sub = r.u32();
+          if (sub === 0x03) { r.u8(); }
+          else if (ATOMIC_MEMARG_OPS.has(sub)) {
+            const ma = r.readMemArg();
+            if (ma.memidx === spec.backingMemIdx) {
+              throw new RewriteError("VERIFY_BACKING_ATOMIC", `atomic op 0xfe 0x${sub.toString(16)} targets backing directly`);
+            }
+            if (ma.memidx === spec.privateMemIdx) privateOps++;
+            else throw new RewriteError("VERIFY_BAD_MEMIDX", `unexpected atomic memidx ${ma.memidx}`);
+          } else {
+            throw new RewriteError("VERIFY_BAD_OPCODE", `unknown atomic sub-opcode 0x${sub.toString(16)}`);
+          }
         }
       }
     }
-    return { ok: true, importedMemCount: memImports.length, localMemCount, importedFuncCount, definedFuncCount: funcs.length, backingDirectLoads: backingLoads, backingDirectStores: backingStores, privateMemOps: privateOps, backingShared: spec.isShared };
+    return {
+      ok: true,
+      importedMemCount: memImports.length,
+      localMemCount,
+      importedFuncCount,
+      definedFuncCount: funcs.length,
+      backingDirectLoads: backingLoads,
+      backingDirectStores: backingStores,
+      backingDirectSimdLoads: backingSimdLoads,
+      backingDirectSimdStores: backingSimdStores,
+      privateMemOps: privateOps,
+      backingShared: spec.isShared,
+    };
   }
-  return { ok: true, importedMemCount: memImports.length, localMemCount, importedFuncCount, definedFuncCount: funcs.length, backingDirectLoads: 0, backingDirectStores: 0, privateMemOps: null, backingShared: false };
+  return {
+    ok: true,
+    importedMemCount: memImports.length,
+    localMemCount,
+    importedFuncCount,
+    definedFuncCount: funcs.length,
+    backingDirectLoads: 0,
+    backingDirectStores: 0,
+    backingDirectSimdLoads: 0,
+    backingDirectSimdStores: 0,
+    privateMemOps: null,
+    backingShared: false,
+  };
 }
 
 function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserExports }) {
@@ -819,10 +984,277 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
     });
   }
 
+  /* Optional SIMD v128.load / v128.store inline paged FastMem D helpers (emitted ONLY when used!). */
+  const zeroV128 = [0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  if (info.stats.mem1SimdLoads > 0) {
+    const tIdx = findOrAddType(types, [VAL_I64, VAL_I64], [VAL_V128]);
+    hIdx.ld_v128 = nextFuncIdx();
+    if (isD) inlineHelperDefIdxs.push(funcs.length);
+    funcs.push(tIdx);
+    const slowHi = isD ? 10 : 5;
+    const expr = [
+      0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...zeroV128, 0x0f, 0x0b,
+      0x20, 0x00, 0x20, 0x01, 0x7c, 0x22, 0x02, 0x20, 0x00, 0x54,
+      0x04, 0x40, ...(cnt ? bumpGlobal(cnt.overflowFaults) : []), 0x41, 0x03, 0x24, ...encU32(faultGlobalIdx), ...zeroV128, 0x0f, 0x0b,
+      0x20, 0x02, 0x42, ...encS64(15n), 0x7c, 0x20, 0x02, 0x54,
+      0x04, 0x40, ...(cnt ? bumpGlobal(cnt.overflowFaults) : []), 0x41, 0x03, 0x24, ...encU32(faultGlobalIdx), ...zeroV128, 0x0f, 0x0b,
+    ];
+    if (isD) {
+      expr.push(
+        0x20, 0x02, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x05,
+        0x20, 0x02, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x06,
+        0x23, ...encU32(tlbValidGlobalIdx),
+        0x04, 0x40,
+          0x23, ...encU32(tlbRGlobalIdx), 0x42, 0x00, 0x52,
+          0x04, 0x40,
+            0x20, 0x05, 0x42, ...encS64(16n), 0x7c, 0x42, ...encS64(pageSizeBig), 0x58,
+            0x04, 0x40,
+              ...(useMru ? [
+                0x23, ...encU32(mruRVpnG), 0x20, 0x06, 0x51,
+                0x04, 0x40,
+                  0x20, 0x02, 0x23, ...encU32(mruRAddG), 0x7c, 0x21, 0x09,
+                  ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, 16), 0x04, 0x40]),
+                  ...(cnt ? [...bumpGlobal(cnt.mruHits), ...bumpGlobal(cnt.readHits)] : []),
+                  ...emitBackingAddrPrep(9), 0xfd, 0x00, ...encMemArg(0, backingMemIdx, 0n), 0x0f,
+                  ...(isMem64 ? [] : [0x0b]),
+                0x0b,
+              ] : []),
+              0x23, ...encU32(tlbRGlobalIdx), 0x20, 0x06, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x07,
+              ...(isMem64 ? [] : [...emitWasm32BoundsCheck(7, 16), 0x04, 0x40]),
+              ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, 0x08,
+              0x20, 0x08, 0x20, 0x06, 0x51,
+              0x04, 0x40,
+                ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+                ...(useMru ? [0x22, 0x08, 0x20, 0x06, 0x24, ...encU32(mruRVpnG), 0x20, 0x08, 0x24, ...encU32(mruRAddG)] : []),
+                0x20, 0x02, 0x7c, 0x21, 0x09,
+                ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, 16), 0x04, 0x40]),
+                ...(cnt ? bumpGlobal(cnt.readHits) : []),
+                ...emitBackingAddrPrep(9), 0xfd, 0x00, ...encMemArg(0, backingMemIdx, 0n), 0x0f,
+                ...(isMem64 ? [] : [0x0b]),
+              0x0b,
+              ...(isMem64 ? [] : [0x0b]),
+            0x0b,
+          0x0b,
+        0x0b,
+      );
+      if (cnt) {
+        expr.push(0x20, 0x05, 0x42, ...encS64(16n), 0x7c, 0x42, ...encS64(pageSizeBig), 0x56, 0x04, 0x40, ...bumpGlobal(cnt.crossPageOps), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b);
+      }
+      if (useMru) expr.push(...invalidateMruSeq());
+    }
+    expr.push(
+      0x20, 0x02, 0x10, ...encU32(resIdx.load_u64), 0x21, 0x03,
+      0x10, ...encU32(resIdx.last_status), 0x22, 0x04,
+      0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), ...zeroV128, 0x0f, 0x0b,
+      0x20, 0x02, 0x42, 0x08, 0x7c, 0x10, ...encU32(resIdx.load_u64), 0x21, ...encU32(slowHi),
+      0x10, ...encU32(resIdx.last_status), 0x22, 0x04,
+      0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), ...zeroV128, 0x0f, 0x0b,
+      0x20, 0x03, 0xfd, 0x12, 0x20, ...encU32(slowHi), 0xfd, 0x1e, 0x01, 0x0b,
+    );
+    extraBodies.push({
+      locals: isD
+        ? [{ count: 2, type: VAL_I64 }, { count: 1, type: VAL_I32 }, { count: 6, type: VAL_I64 }]
+        : [{ count: 2, type: VAL_I64 }, { count: 1, type: VAL_I32 }, { count: 1, type: VAL_I64 }],
+      expr,
+    });
+  }
+
+  if (info.stats.mem1SimdStores > 0) {
+    const tIdx = findOrAddType(types, [VAL_I64, VAL_V128, VAL_I64], []);
+    hIdx.st_v128 = nextFuncIdx();
+    if (isD) inlineHelperDefIdxs.push(funcs.length);
+    funcs.push(tIdx);
+    const expr = [
+      0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+      0x20, 0x00, 0x20, 0x02, 0x7c, 0x22, 0x03, 0x20, 0x00, 0x54,
+      0x04, 0x40, ...(cnt ? bumpGlobal(cnt.overflowFaults) : []), 0x41, 0x03, 0x24, ...encU32(faultGlobalIdx), 0x0f, 0x0b,
+      0x20, 0x03, 0x42, ...encS64(15n), 0x7c, 0x20, 0x03, 0x54,
+      0x04, 0x40, ...(cnt ? bumpGlobal(cnt.overflowFaults) : []), 0x41, 0x03, 0x24, ...encU32(faultGlobalIdx), 0x0f, 0x0b,
+    ];
+    if (isD) {
+      expr.push(
+        0x20, 0x03, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x05,
+        0x20, 0x03, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x06,
+        0x42, 0x00, 0x21, 0x08,
+        0x23, ...encU32(tlbValidGlobalIdx),
+        0x04, 0x40,
+          0x23, ...encU32(tlbWGlobalIdx), 0x42, 0x00, 0x52,
+          0x04, 0x40,
+            0x20, 0x05, 0x42, ...encS64(16n), 0x7c, 0x42, ...encS64(pageSizeBig), 0x58,
+            0x04, 0x40,
+              ...(useMru ? [
+                0x23, ...encU32(mruWVpnG), 0x20, 0x06, 0x51,
+                0x04, 0x40,
+                  0x20, 0x03, 0x23, ...encU32(mruWAddG), 0x7c, 0x21, 0x09,
+                  ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, 16), 0x04, 0x40]),
+                  ...(cnt ? [...bumpGlobal(cnt.mruHits), ...bumpGlobal(cnt.writeHits)] : []),
+                  ...emitBackingAddrPrep(9), 0x20, 0x01, 0xfd, 0x0b, ...encMemArg(0, backingMemIdx, 0n), 0x0f,
+                  ...(isMem64 ? [] : [0x0b]),
+                0x0b,
+              ] : []),
+              0x23, ...encU32(tlbWGlobalIdx), 0x20, 0x06, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x07,
+              ...(isMem64 ? [] : [...emitWasm32BoundsCheck(7, 16), 0x04, 0x40]),
+              ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, 0x08,
+              /* NEVER mask off code_flag (1<<63)! */
+              0x20, 0x08, 0x20, 0x06, 0x51,
+              0x04, 0x40,
+                ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+                ...(useMru ? [0x22, 0x08, 0x20, 0x06, 0x24, ...encU32(mruWVpnG), 0x20, 0x08, 0x24, ...encU32(mruWAddG)] : []),
+                0x20, 0x03, 0x7c, 0x21, 0x09,
+                ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, 16), 0x04, 0x40]),
+                ...(cnt ? bumpGlobal(cnt.writeHits) : []),
+                ...emitBackingAddrPrep(9), 0x20, 0x01, 0xfd, 0x0b, ...encMemArg(0, backingMemIdx, 0n), 0x0f,
+                ...(isMem64 ? [] : [0x0b]),
+              0x0b,
+              ...(isMem64 ? [] : [0x0b]),
+            0x0b,
+          0x0b,
+        0x0b,
+      );
+      if (cnt) {
+        expr.push(
+          0x20, 0x05, 0x42, ...encS64(16n), 0x7c, 0x42, ...encS64(pageSizeBig), 0x56,
+          0x04, 0x40, ...bumpGlobal(cnt.crossPageOps),
+          0x05,
+            0x20, 0x08, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+            0x20, 0x08, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 0x06, 0x51,
+            0x71,
+            0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+          0x0b,
+        );
+      }
+      if (useMru) expr.push(...invalidateMruSeq());
+    }
+    expr.push(
+      0x20, 0x03, 0x20, 0x01, 0xfd, 0x1d, 0x00, 0x10, ...encU32(resIdx.store_u64), 0x22, 0x04,
+      0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), 0x0f, 0x0b,
+      0x20, 0x03, 0x42, 0x08, 0x7c, 0x20, 0x01, 0xfd, 0x1d, 0x01, 0x10, ...encU32(resIdx.store_u64), 0x22, 0x04,
+      0x04, 0x40, 0x20, 0x04, 0x24, ...encU32(faultGlobalIdx), 0x0b,
+      0x0b,
+    );
+    extraBodies.push({
+      locals: isD
+        ? [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }, { count: 5, type: VAL_I64 }]
+        : [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }],
+      expr,
+    });
+  }
+
+  /* Optional checked bulk GuestVA helpers (NEVER touch backing directly; stop on first fault!). */
+  const bulkIdx = {};
+  if (info.stats.mem1BulkFill > 0) {
+    const tIdx = findOrAddType(types, [VAL_I64, VAL_I32, VAL_I64], []);
+    bulkIdx.fill = nextFuncIdx();
+    funcs.push(tIdx);
+    extraBodies.push({
+      locals: [{ count: 1, type: VAL_I64 }],
+      expr: [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+        0x03, 0x40,
+          0x20, 0x03, 0x20, 0x02, 0x54,
+          0x04, 0x40,
+            0x20, 0x03, 0x20, 0x01, 0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
+            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+            0x20, 0x03, 0x42, 0x01, 0x7c, 0x21, 0x03,
+            0x0c, 0x01,
+          0x0b,
+        0x0b,
+        0x0b,
+      ],
+    });
+  }
+  if (info.stats.mem1BulkCopyG2G > 0) {
+    const tIdx = findOrAddType(types, [VAL_I64, VAL_I64, VAL_I64], []);
+    bulkIdx.copyG2G = nextFuncIdx();
+    funcs.push(tIdx);
+    extraBodies.push({
+      locals: [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }],
+      expr: [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+        0x20, 0x00, 0x20, 0x01, 0x58, /* dst <= src: forward */
+        0x04, 0x40,
+          0x03, 0x40,
+            0x20, 0x03, 0x20, 0x02, 0x54,
+            0x04, 0x40,
+              0x20, 0x03, 0x20, 0x01, 0x10, ...encU32(hIdx.ld_u8), 0x21, 0x04,
+              0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+              0x20, 0x03, 0x20, 0x04, 0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
+              0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+              0x20, 0x03, 0x42, 0x01, 0x7c, 0x21, 0x03,
+              0x0c, 0x01,
+            0x0b,
+          0x0b,
+        0x05,
+          0x20, 0x02, 0x21, 0x03, /* backward: i = len; while (i > 0) */
+          0x03, 0x40,
+            0x20, 0x03, 0x42, 0x00, 0x56,
+            0x04, 0x40,
+              0x20, 0x03, 0x42, 0x01, 0x7d, 0x21, 0x03,
+              0x20, 0x03, 0x20, 0x01, 0x10, ...encU32(hIdx.ld_u8), 0x21, 0x04,
+              0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+              0x20, 0x03, 0x20, 0x04, 0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
+              0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+              0x0c, 0x01,
+            0x0b,
+          0x0b,
+        0x0b,
+        0x0b,
+      ],
+    });
+  }
+  if (info.stats.mem1BulkCopyP2G > 0) {
+    const tIdx = findOrAddType(types, [VAL_I64, VAL_I32, VAL_I32], []);
+    bulkIdx.copyP2G = nextFuncIdx();
+    funcs.push(tIdx);
+    extraBodies.push({
+      locals: [{ count: 1, type: VAL_I32 }],
+      expr: [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+        0x03, 0x40,
+          0x20, 0x03, 0x20, 0x02, 0x49,
+          0x04, 0x40,
+            0x20, 0x03, 0xad,
+            0x20, 0x01, 0x20, 0x03, 0x6a, 0x2d, ...encMemArg(0, privateMemIdx, 0n),
+            0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
+            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+            0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,
+            0x0c, 0x01,
+          0x0b,
+        0x0b,
+        0x0b,
+      ],
+    });
+  }
+  if (info.stats.mem1BulkCopyG2P > 0) {
+    const tIdx = findOrAddType(types, [VAL_I32, VAL_I64, VAL_I32], []);
+    bulkIdx.copyG2P = nextFuncIdx();
+    funcs.push(tIdx);
+    extraBodies.push({
+      locals: [{ count: 2, type: VAL_I32 }],
+      expr: [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+        0x03, 0x40,
+          0x20, 0x03, 0x20, 0x02, 0x49,
+          0x04, 0x40,
+            0x20, 0x03, 0xad, 0x20, 0x01, 0x10, ...encU32(hIdx.ld_u8), 0x21, 0x04,
+            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+            0x20, 0x00, 0x20, 0x03, 0x6a, 0x20, 0x04, 0x3a, ...encMemArg(0, privateMemIdx, 0n),
+            0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,
+            0x0c, 0x01,
+          0x0b,
+        0x0b,
+        0x0b,
+      ],
+    });
+  }
+
   const rewriteOpts = {
     privateMemIdx,
+    bulkIdx,
     remapFuncIdx: (idx) => idx + funcShift,
     invalidateMru: useMru ? invalidateMruSeq : null,
+    emitV128Load: (offset) => [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx.ld_v128)],
+    emitV128Store: (offset) => [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx.st_v128)],
     emitLoad: (ld, offset) => {
       const seq = [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx["ld_" + ld.kind])];
       if (ld.ext === "i32_8s") seq.push(0x41, 24, 0x74, 0x41, 24, 0x75);
@@ -957,7 +1389,13 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
       privateMemIdx, backingMemIdx,
       privateMemSource: hasImportedPrivate ? "imported" : "local_rewritten_0_to_1",
       resolverModule: L.resolverModule, resolverImportsAdded: resolverSpecs.map((s) => s.name),
-      mem0PrivateOpsRewritten: info.stats.mem0Ops, mem1LoadsLowered: info.stats.mem1Loads, mem1StoresLowered: info.stats.mem1Stores, mem1FpOpsLowered: info.stats.mem1FpOps,
+      mem0PrivateOpsRewritten: info.stats.mem0Ops,
+      mem1LoadsLowered: info.stats.mem1Loads,
+      mem1StoresLowered: info.stats.mem1Stores,
+      mem1FpOpsLowered: info.stats.mem1FpOps,
+      mem1SimdLoadsLowered: info.stats.mem1SimdLoads,
+      mem1SimdStoresLowered: info.stats.mem1SimdStores,
+      mem1BulkOpsLowered: info.stats.mem1BulkFill + info.stats.mem1BulkCopyG2G + info.stats.mem1BulkCopyP2G + info.stats.mem1BulkCopyG2P,
       emitCounters: Boolean(cnt), faultGlobalIdx, verification, wasmBytes: wasm.length,
     },
   };
