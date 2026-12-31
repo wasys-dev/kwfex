@@ -240,10 +240,16 @@ int main(void)
     if (mprotect(dst, SZ, PROT_READ | PROT_WRITE) != 0) return fail("ro_dst_sigsegv", "restore");
     printf("Z2_ABI10_GVA_TEST name=ro_dst_sigsegv sig=SIGSEGV mutated=0 PASS\n");
 
-    /* 3. True unmapped destination VA -> real Linux SIGSEGV (NOT swallowed!) */
-    init_req(&req, &rect, 1, 0x0000deadbeef0000ULL, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
+    /* 3. True unmapped canonical user-space destination VA (mmap + munmap) ->
+     *    real error.PageFault -> Linux SIGSEGV (NOT swallowed into INVALID_ARG!). */
+    uint8_t *unm = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (unm == MAP_FAILED) return fail("unmapped_dst_sigsegv", "mmap");
+    uint64_t unm_va = (uint64_t)(uintptr_t)unm;
+    if (munmap(unm, SZ) != 0) return fail("unmapped_dst_sigsegv", "munmap");
+    init_req(&req, &rect, 1, unm_va, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
     if (expect_sigsegv("unmapped_dst_sigsegv", &req) != 0) return 1;
-    printf("Z2_ABI10_GVA_TEST name=unmapped_dst_sigsegv sig=SIGSEGV mutated=0 PASS\n");
+    printf("Z2_ABI10_GVA_TEST name=unmapped_dst_sigsegv va=0x%llx sig=SIGSEGV mutated=0 PASS\n",
+           (unsigned long long)unm_va);
 
     /* 4. Noncanonical VA -> explicit INVALID_ARG (2), NO synthetic PageFault, NO SIGSEGV! */
     init_req(&req, &rect, 1, 0x0001000000000000ULL, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
