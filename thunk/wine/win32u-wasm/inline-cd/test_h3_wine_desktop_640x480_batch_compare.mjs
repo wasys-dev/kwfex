@@ -449,10 +449,10 @@ const report = {
   schema: "kwfex.h3-wine-desktop-640x480-batch-compare.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18354705282,
+  pinnedZ3ArtifactId: 18353977279,
   frameSize: `${W}x${H}`,
   draws: 24,
   results,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
-console.log(`H3_WINE_DESKTOP_640X480_BATCH_COMPARE=PASS draws=24 up64_indiv_ms=${results.up64.indivMedianMs} up64_batch_ms=${results.up64.batchMedianMs} up64_speedup=${results.up64.speedup}x up32_indiv_ms=${results.up32.indivMedianMs} up32_batch_ms=${results.up32.batchMedianMs} up32_speedup=${results.up32.speedup}x up64_hits10=${results.up64.batchHits10} cow_done=12 parent_intact=1 code_flag_rc=-6 sha256=${refHashes.up64.slice(0, 12)} exports=101`);
+console.log(`H3_WINE_DESKTOP_640X480_BATCH_COMPARE=PASS draws=24 up64_indiv_ms=${results.up64.indivMedianMs} up64_batch_ms=${results.up64.batchMedianMs} up64_speedup=${results.up64.speedup}x up32_indiv_ms=${results.up32.indivMedianMs} up32_batch_ms=${results.up32.batchMedianMs} up32_speedup=${results.up32.speedup}x up64_ind_hits10=${results.up64.indivHits10} up64_batch_hits10=${results.up64.batchHits10} up32_ind_hits10=${results.up32.indivHits10} up32_batch_hits10=${results.up32.batchHits10} cow_done=12 parent_intact=1 code_flag_rc=-6 sha256=${refHashes.up64.slice(0, 12)} exports=101`);

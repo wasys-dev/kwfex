@@ -118,8 +118,10 @@ const ropOutPtr = ex.kwfex_dib_rop_out_ptr() >>> 0;
 const BGRA8 = { compression: 0, redMask: 0x00ff0000, greenMask: 0x0000ff00, blueMask: 0x000000ff, redShift: 16, greenShift: 8, blueShift: 0, redLen: 8, greenLen: 8, blueLen: 8, bitCount: 32, reserved: 0 };
 const RGBA8 = { compression: 3, redMask: 0x000000ff, greenMask: 0x0000ff00, blueMask: 0x00ff0000, redShift: 0, greenShift: 8, blueShift: 16, redLen: 8, greenLen: 8, blueLen: 8, bitCount: 32, reserved: 0 };
 const RGB565_32 = { compression: 3, redMask: 0x0000f800, greenMask: 0x000007e0, blueMask: 0x0000001f, redShift: 11, greenShift: 5, blueShift: 0, redLen: 5, greenLen: 6, blueLen: 5, bitCount: 32, reserved: 0 };
+const RGB555_16 = { compression: 0, redMask: 0x00007c00, greenMask: 0x000003e0, blueMask: 0x0000001f, redShift: 10, greenShift: 5, blueShift: 0, redLen: 5, greenLen: 5, blueLen: 5, bitCount: 16, reserved: 0 };
+const RGB565_16 = { compression: 3, redMask: 0x0000f800, greenMask: 0x000007e0, blueMask: 0x0000001f, redShift: 11, greenShift: 5, blueShift: 0, redLen: 5, greenLen: 6, blueLen: 5, bitCount: 16, reserved: 0 };
 
-/* ---------- 1. blend_rects_8888 & blend_rects_32 (8/8 cases incl. Z2 #112 live 49x51) ---------- */
+/* ---------- 1. blend_rects_8888, blend_rects_32, blend_rects_555 & blend_rects_16 (565) ---------- */
 const blendCases = [
   { name: "8888_td_alpha_255", variant: 1, w: 32, h: 20, dstStride: 32 * 4 + 16, srcW: 40, srcH: 24, srcStride: 40 * 4 + 12, dstFmt: BGRA8, srcFmt: BGRA8, sca: 255, af: 1, ox: 3, oy: 2, rects: [{ l: 2, t: 1, r: 15, b: 9 }, { l: 17, t: 10, r: 30, b: 19 }] },
   { name: "8888_bu_alpha_137", variant: 1, w: 28, h: 18, dstStride: -(28 * 4 + 12), srcW: 36, srcH: 22, srcStride: -(36 * 4 + 8), dstFmt: BGRA8, srcFmt: BGRA8, sca: 137, af: 1, ox: 4, oy: 1, rects: [{ l: 0, t: 0, r: 12, b: 10 }, { l: 14, t: 8, r: 27, b: 17 }] },
@@ -129,11 +131,16 @@ const blendCases = [
   { name: "32_888_bu_const", variant: 2, w: 26, h: 14, dstStride: -(26 * 4 + 16), srcW: 30, srcH: 18, srcStride: -(30 * 4 + 12), dstFmt: BGRA8, srcFmt: BGRA8, sca: 73, af: 0, ox: 3, oy: 2, rects: [{ l: 0, t: 2, r: 11, b: 12 }, { l: 13, t: 0, r: 26, b: 14 }] },
   { name: "32_565_masks_bu", variant: 2, w: 22, h: 15, dstStride: -(22 * 4 + 8), srcW: 26, srcH: 18, srcStride: 26 * 4 + 8, dstFmt: RGB565_32, srcFmt: BGRA8, sca: 160, af: 1, ox: 2, oy: 1, rects: [{ l: 2, t: 2, r: 20, b: 13 }] },
   { name: "32_z2_live_temp_src_neg_off", variant: 2, w: 64, h: 64, dstStride: 256, srcW: 49, srcH: 51, srcStride: 196, dstFmt: RGBA8, srcFmt: BGRA8, sca: 200, af: 0, ox: -7, oy: -5, rects: [{ l: 7, t: 5, r: 56, b: 56 }] },
+  { name: "555_td_const_alpha", variant: 4, w: 27, h: 15, dstStride: 27 * 2 + 6, srcW: 31, srcH: 19, srcStride: 31 * 4 + 8, dstFmt: RGB555_16, srcFmt: BGRA8, sca: 173, af: 0, ox: 2, oy: 1, rects: [{ l: 1, t: 1, r: 25, b: 14 }] },
+  { name: "555_bu_src_alpha", variant: 4, w: 19, h: 13, dstStride: -(19 * 2 + 4), srcW: 23, srcH: 17, srcStride: -(23 * 4 + 4), dstFmt: RGB555_16, srcFmt: BGRA8, sca: 199, af: 1, ox: 1, oy: 2, rects: [{ l: 0, t: 0, r: 17, b: 11 }] },
+  { name: "565_td_const_alpha", variant: 5, w: 29, h: 17, dstStride: 29 * 2 + 8, srcW: 33, srcH: 21, srcStride: 33 * 4 + 12, dstFmt: RGB565_16, srcFmt: BGRA8, sca: 149, af: 0, ox: 2, oy: 2, rects: [{ l: 2, t: 1, r: 27, b: 16 }] },
+  { name: "565_bu_src_alpha", variant: 5, w: 21, h: 15, dstStride: -(21 * 2 + 6), srcW: 25, srcH: 19, srcStride: -(25 * 4 + 8), dstFmt: RGB565_16, srcFmt: BGRA8, sca: 211, af: 1, ox: 1, oy: 1, rects: [{ l: 1, t: 2, r: 20, b: 14 }] },
 ];
 
 for (let idx = 0; idx < blendCases.length; idx++) {
   const tc = blendCases[idx];
-  const dstLen = (tc.h - 1) * Math.abs(tc.dstStride) + tc.w * 4;
+  const dstBpp = tc.dstFmt.bitCount >> 3;
+  const dstLen = (tc.h - 1) * Math.abs(tc.dstStride) + tc.w * dstBpp;
   const srcLen = (tc.srcH - 1) * Math.abs(tc.srcStride) + tc.srcW * 4;
   const dstR0 = tc.dstStride > 0 ? 0 : (tc.h - 1) * Math.abs(tc.dstStride);
   const srcR0 = tc.srcStride > 0 ? 0 : (tc.srcH - 1) * Math.abs(tc.srcStride);
@@ -246,6 +253,8 @@ const report = {
   actually_executed_coverage: [
     "primitives.c:funcs_8888.blend_rects",
     "primitives.c:funcs_32.blend_rects",
+    "primitives.c:funcs_555.blend_rects",
+    "primitives.c:funcs_16.blend_rects",
     "primitives.c:funcs_8888.solid_rects",
     "primitives.c:funcs_8888.copy_rect",
     "objects.c:get_rop_codes",
@@ -261,3 +270,4 @@ const report = {
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2));
 console.log(`PASS [H3_WINE_DIBDRV_LIB_PARITY] checks=${checks} blend=${blendCases.length} solid=${solidCases.length} copy=${copyCases.length} rops=${rops.length} pals=${palResults.length} imports=${importsList.length} invoked_imports=0 instances=1 wasm_bytes=${wasmBytes.length}`);
+console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=4 blend_32=4 blend_555=2 blend_565=2 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} rops=${rops.length} pals=${palResults.length} imports=0`);

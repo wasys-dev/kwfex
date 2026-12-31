@@ -375,7 +375,7 @@ const report = {
   schema: "kwfex.h3-88-exports-parity.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18354705282,
+  pinnedZ3ArtifactId: 18353977279,
   exportsTested: [
     "kwfex_z3e_blit_32_to_16bpp_555_convert",
     "kwfex_z3e_gamma_lut_32",

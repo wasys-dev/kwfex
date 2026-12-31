@@ -404,7 +404,7 @@ const report = {
   schema: "kwfex.h3-wine-stress-60fps-cow-resume.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18354705282,
+  pinnedZ3ArtifactId: 18353977279,
   frames: FRAMES,
   opsPerFrame: 14,
   totalOps: FRAMES * 14,

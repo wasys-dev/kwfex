@@ -323,7 +323,7 @@ const report = {
   schema: "kwfex.h3-96-exports-parity.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18354705282,
+  pinnedZ3ArtifactId: 18353977279,
   exportsTested: [
     "kwfex_z3e_yuy2_to_xrgb8888_bt709",
     "kwfex_z3e_hatch_brush_tile_32",

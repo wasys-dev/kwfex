@@ -61,16 +61,26 @@ static void fill_real_dib_info(
   d->funcs = funcs;
 }
 
-static int validate_surface_meta(const kwfex_wine_dib_surface_v1 *s) {
-  if (s->width <= 0 || s->height <= 0) return 0;
-  if (s->bit_count != 32u || s->reserved != 0u) return 0;
+static int validate_dst_meta(const kwfex_wine_dib_surface_v1 *s, uint32_t variant) {
+  if (s->width <= 0 || s->height <= 0 || s->reserved != 0u) return 0;
   if (s->compression != KWFEX_WINE_BI_RGB && s->compression != KWFEX_WINE_BI_BITFIELDS) return 0;
   if (s->red_shift > 31u || s->green_shift > 31u || s->blue_shift > 31u) return 0;
   if (s->red_len > 8u || s->green_len > 8u || s->blue_len > 8u) return 0;
-  if (s->stride == 0 || s->stride == INT32_MIN || (s->stride & 3) != 0) return 0;
+  const int is16 = (variant == 4u || variant == 5u);
+  if (is16) {
+    if (s->bit_count != 16u || s->stride == 0 || s->stride == INT32_MIN || (s->stride & 1) != 0) return 0;
+    const int64_t abs_stride = s->stride < 0 ? -(int64_t)s->stride : (int64_t)s->stride;
+    if (abs_stride < (int64_t)s->width * 2) return 0;
+    return 1;
+  }
+  if (s->bit_count != 32u || s->stride == 0 || s->stride == INT32_MIN || (s->stride & 3) != 0) return 0;
   const int64_t abs_stride = s->stride < 0 ? -(int64_t)s->stride : (int64_t)s->stride;
   if (abs_stride < (int64_t)s->width * 4) return 0;
   return 1;
+}
+
+static int validate_surface_meta(const kwfex_wine_dib_surface_v1 *s) {
+  return validate_dst_meta(s, KWFEX_WINE_DIB_BLEND_8888);
 }
 
 __attribute__((visibility("default")))
@@ -105,11 +115,14 @@ uint32_t kwfex_dib_dispatch_blend(uint32_t dst_row0_off, uint32_t src_row0_off) 
     g_lib_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
     return g_lib_last_status;
   }
-  if (req->variant != KWFEX_WINE_DIB_BLEND_8888 && req->variant != KWFEX_WINE_DIB_BLEND_32) {
+  if (req->variant != KWFEX_WINE_DIB_BLEND_8888 &&
+      req->variant != KWFEX_WINE_DIB_BLEND_32 &&
+      req->variant != 4u &&
+      req->variant != 5u) {
     g_lib_last_status = KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED;
     return g_lib_last_status;
   }
-  if (!validate_surface_meta(&req->dst) || !validate_surface_meta(&req->src) ||
+  if (!validate_dst_meta(&req->dst, req->variant) || !validate_surface_meta(&req->src) ||
       req->num_rects > KWFEX_WINE_BLEND_MAX_RECTS) {
     g_lib_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
     return g_lib_last_status;
@@ -132,7 +145,10 @@ uint32_t kwfex_dib_dispatch_blend(uint32_t dst_row0_off, uint32_t src_row0_off) 
     wine_rects[i].right = (LONG)r;
     wine_rects[i].bottom = (LONG)b;
   }
-  const primitive_funcs *dst_funcs = (req->variant == KWFEX_WINE_DIB_BLEND_8888) ? &funcs_8888 : &funcs_32;
+  const primitive_funcs *dst_funcs = &funcs_32;
+  if (req->variant == KWFEX_WINE_DIB_BLEND_8888) dst_funcs = &funcs_8888;
+  else if (req->variant == 4u) dst_funcs = &funcs_555;
+  else if (req->variant == 5u) dst_funcs = &funcs_16;
   dib_info dst_dib, src_dib;
   fill_real_dib_info(&dst_dib, g_lib_dst + dst_row0_off, &req->dst, dst_funcs);
   fill_real_dib_info(&src_dib, g_lib_src + src_row0_off, &req->src, &funcs_8888);

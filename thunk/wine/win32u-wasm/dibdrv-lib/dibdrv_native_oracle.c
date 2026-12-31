@@ -67,7 +67,10 @@ int main(void) {
     uint8_t *src = malloc(src_len), *dst = malloc(dst_len);
     read_exact(src, src_len);
     read_exact(dst, dst_len);
-    const primitive_funcs *df = (req.variant == KWFEX_WINE_DIB_BLEND_8888) ? &funcs_8888 : &funcs_32;
+    const primitive_funcs *df = &funcs_32;
+    if (req.variant == KWFEX_WINE_DIB_BLEND_8888) df = &funcs_8888;
+    else if (req.variant == 4u) df = &funcs_555;
+    else if (req.variant == 5u) df = &funcs_16;
     dib_info dd, sd;
     fill_dib(&dd, dst + dst_r0, &req.dst, df);
     fill_dib(&sd, src + src_r0, &req.src, &funcs_8888);
