@@ -1550,10 +1550,12 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op31 ${fname} out_done===1`);
     /* Mid-batch op 32 (Polygon) & op 33 (PolyBezier) fault isolation */
     const fStarPts = packPts([[16, 1], [22, 24], [2, 8], [30, 8], [10, 24]]);
+    const fBigPoly = packPts([[DW >> 1, 0], [DW - 1, DH - 1], [0, (DH / 3) | 0], [DW - 1, (DH / 3) | 0], [0, DH - 1]]);
     fh.writeBytes(OV_VA, fStarPts);
+    fh.writeBytes(OV_VA + 128n, fBigPoly);
     const polyFaultB = new Uint8Array(2 * 128);
     polyFaultB.set(encPolygon(AUX_VA, 128, 32, 32, OV_VA, 5, 0xff22cc88, 1), 0);
-    polyFaultB.set(encPolygon(DST_VA, DSTR, DW, DH, OV_VA, 5, 0xff22cc88, 1), 128);
+    polyFaultB.set(encPolygon(DST_VA, DSTR, DW, DH, OV_VA + 128n, 5, 0xff22cc88, 1), 128);
     fh.writeBytes(RECT_VA, polyFaultB);
     fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
     assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op32 ${fname}`);
