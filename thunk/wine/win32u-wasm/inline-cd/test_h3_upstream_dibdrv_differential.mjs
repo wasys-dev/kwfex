@@ -2013,7 +2013,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
       assert.equal(res.status, 0, `oracle box_blur ${w}x${h_} r=${radius}`);
       return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
     };
-    for (const [bw, bh] of [[1, 1], [2, 2], [5, 3], [9, 7], [17, 13], [33, 19]]) {
+    for (const [bw, bh] of [[1, 1], [2, 2], [5, 3], [9, 7], [17, 13], [33, 19], [23, 11]]) {
       const dSt = bw * 4, sSt = bw * 4 + 4;
       const dB = dSt * bh, sB = sSt * bh;
       const dst = new Uint8Array(dB); fillPattern(dst, 0xaa33cc11 ^ bw);
