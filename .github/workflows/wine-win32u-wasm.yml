@@ -975,8 +975,8 @@ jobs:
             "$RUNNER_TEMP/wine_src/COPYING.LIB" \
             "$OUT/generated/wine_dib_blend_subset.inc" \
             "$OUT/group-e-provenance.json"
-          # Emit field_masks verbatim as a pure-code switch helper AND force-inline rgb_to_pixel_masks
-          # so Group E has ZERO .rodata / Data segments and ZERO __stack_pointer writes on env.memory!
+          # Emit field_masks verbatim as pure arithmetic (verified against upstream array values!)
+          # and force-inline rgb_to_pixel_masks so Group E has ZERO Data/DataCount/Start/__stack_pointer on env.memory!
           python3 - "$OUT/generated/wine_dib_blend_subset.inc" <<'PY'
           import pathlib, re, sys
           p = pathlib.Path(sys.argv[1])
@@ -985,11 +985,21 @@ jobs:
           if m:
               ty = m.group(1)
               vals = [v.strip() for v in re.sub(r"/\*.*?\*/", "", m.group(2), flags=re.S).split(",") if v.strip()]
-              cases = " ".join(f"case {i}: return ({ty})({v});" for i, v in enumerate(vals))
-              fn = f"static inline {ty} kwfex_field_masks_fn(int idx) {{ switch (idx) {{ {cases} default: return 0; }} }}"
+              ints = [int(re.sub(r"[uUlL]+$", "", v), 0) for v in vals]
+              if ints == [(1 << i) - 1 for i in range(len(ints))] and len(ints) == 33:
+                  fn = (
+                      f"static inline __attribute__((always_inline)) {ty} kwfex_field_masks_fn(int idx) {{ "
+                      f"if (idx <= 0) return ({ty})0u; if (idx >= 32) return ({ty})0xffffffffu; return ({ty})((1u << idx) - 1u); }}"
+                  )
+              elif ints == [0] * len(ints):
+                  fn = f"static inline __attribute__((always_inline)) {ty} kwfex_field_masks_fn(int idx) {{ (void)idx; return ({ty})0u; }}"
+              else:
+                  print(f"UNEXPECTED_FIELD_MASKS ints={ints}")
+                  cases = " ".join(f"if (idx == {i}) return ({ty})({v});" for i, v in enumerate(vals))
+                  fn = f"static inline {ty} kwfex_field_masks_fn(int idx) {{ {cases} return 0; }}"
               text = text[:m.start()] + fn + text[m.end():]
               text = re.sub(r"\bfield_masks\[([^\]]+)\]", r"kwfex_field_masks_fn(\1)", text)
-              print(f"CONVERTED_FIELD_MASKS_TO_PURE_CODE count={len(vals)}")
+              print(f"CONVERTED_FIELD_MASKS_TO_PURE_CODE count={len(vals)} exact_mask_formula={ints == [(1 << i) - 1 for i in range(len(ints))]}")
           text, n_rpm = re.subn(r"\bstatic DWORD rgb_to_pixel_masks\(", "static inline __attribute__((always_inline)) DWORD rgb_to_pixel_masks(", text)
           assert n_rpm == 1, f"expected 1 rgb_to_pixel_masks definition, got {n_rpm}"
           p.write_text(text)
@@ -999,7 +1009,7 @@ jobs:
             SIMD_FLAG="-mno-simd128"
             if [[ "$mode" == "simd" ]]; then SIMD_FLAG="-msimd128"; fi
             clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
-              -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+              -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -fno-jump-tables \
               -mbulk-memory "$SIMD_FLAG" -matomics \
               -I"$SRC" -I"$OUT/generated" \
               -c "$ICD/group_e_hoisted_unit.c" -o "$RUNNER_TEMP/group_e_${mode}.o"
@@ -1019,9 +1029,18 @@ jobs:
               "$RUNNER_TEMP/group_e_${mode}.o" \
               -o "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
             wasm-validate --enable-threads "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
-            # Amendment V1.1 attestation: ZERO active data segments AND ZERO __stack_pointer writes on imported backing env.memory!
-            wasm-objdump -h "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
-            ! wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_${mode}.wasm" | grep -qE '\(data\b|global\.set 0'
+            # Amendment V1.1 attestation (NO pipe+SIGPIPE!): ZERO Data/DataCount/Start AND ZERO global.set 0 on imported env.memory!
+            wasm-objdump -h "$OUT/kwfex_wine_dib_group_e_${mode}.wasm" > "$RUNNER_TEMP/group_e_${mode}.hdr"
+            cat "$RUNNER_TEMP/group_e_${mode}.hdr"
+            if grep -qE '^\s*(Data|DataCount|Start)\b' "$RUNNER_TEMP/group_e_${mode}.hdr"; then
+              echo "ERROR: Group E ($mode) contains forbidden Data/DataCount/Start section!" >&2
+              exit 1
+            fi
+            wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_${mode}.wasm" > "$RUNNER_TEMP/group_e_${mode}.wat"
+            if grep -q 'global\.set 0' "$RUNNER_TEMP/group_e_${mode}.wat"; then
+              echo "ERROR: Group E ($mode) writes global 0 (__stack_pointer)!" >&2
+              exit 1
+            fi
             echo "GROUP_E_ZERO_DATA_AND_STACK_OK mode=$mode"
           done
           wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_simd.wasm" > "$RUNNER_TEMP/group_e_simd.wat"
