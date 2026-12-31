@@ -16100,3 +16100,339 @@ int32_t portable_sobel3x3_v128_guestva(
   }
   return KWFEX_GVA_ST_OK;
 }
+
+/* ============================================================================
+ * Z3_SHA384_MP3SUBBAND_LZMA_LTO_CHECK:
+ *   1. portable_sha384_guestva:
+ *        FIPS 180-4 SHA-384 reusing existing sha512_compress (48-byte digest).
+ *   2. portable_mp3_subband32_v128_guestva:
+ *        MPEG-1 Layer III 32-band polyphase synthesis filterbank in f32x4 v128
+ *        SIMD (512-sample sliding window + DCT-32 matrixing).
+ *   3. portable_lzma_rep_decode_guestva:
+ *        LZMA-style binary adaptive range-coded literal + rep0..rep3 match
+ *        stream decoder (64 KiB output, overlapping RLE, corrupt/trunc -> -8).
+ * ============================================================================ */
+int32_t portable_sha384_guestva(uint64_t out48_va, uint64_t src_va, int32_t len) {
+  if (len < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t pf = kwfex_raw_preflight_write_span(out48_va, 48u);
+  if (pf != 0) return pf;
+  if (len > 0 && (pf = kwfex_raw_preflight_read_span(src_va, (uint64_t)(uint32_t)len)) != 0) return pf;
+
+  /* Exact FIPS 180-4 / RFC 6234 SHA-384 initial hash values */
+  uint64_t st[8] = {
+    0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL,
+    0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+    0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL,
+    0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL,
+  };
+  uint8_t blk[128];
+  uint32_t blen = 0u;
+  uint64_t cur = src_va;
+  int32_t rem = len;
+
+  while (rem > 0) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_read_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    int32_t p = 0;
+    if (blen > 0u) {
+      uint32_t need = 128u - blen;
+      uint32_t take = (uint32_t)n < need ? (uint32_t)n : need;
+      kwfex_back_copy_b2p(blk + blen, off, (int32_t)take);
+      blen += take;
+      p += (int32_t)take;
+      if (blen == 128u) { sha512_compress(st, blk); blen = 0u; }
+    }
+    while (p + 128 <= n) {
+      kwfex_back_copy_b2p(blk, off + (uint64_t)(uint32_t)p, 128);
+      sha512_compress(st, blk);
+      p += 128;
+    }
+    if (p < n) {
+      uint32_t tail = (uint32_t)(n - p);
+      kwfex_back_copy_b2p(blk, off + (uint64_t)(uint32_t)p, (int32_t)tail);
+      blen = tail;
+    }
+    cur += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+
+  uint64_t bit_len = (uint64_t)(uint32_t)len * 8u;
+  blk[blen++] = 0x80u;
+  if (blen > 112u) {
+    while (blen < 128u) blk[blen++] = 0u;
+    sha512_compress(st, blk);
+    blen = 0u;
+  }
+  while (blen < 120u) blk[blen++] = 0u;
+  for (int32_t i = 0; i < 8; i++) {
+    blk[120 + i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xffu);
+  }
+  sha512_compress(st, blk);
+
+  uint8_t dig[48];
+  for (int32_t i = 0; i < 6; i++) {
+    for (int32_t j = 0; j < 8; j++) {
+      dig[i * 8 + j] = (uint8_t)((st[i] >> (56 - j * 8)) & 0xffu);
+    }
+  }
+  uint64_t od = 0u;
+  if (kwfex_raw_page_slice_write_span(out48_va, 48, &od) == 48) {
+    kwfex_back_copy_p2b(od, dig, 48);
+    return KWFEX_GVA_ST_OK;
+  }
+  return gva_write_bytes_checked(out48_va, dig, 48);
+}
+
+static float z3_mp3_cos[64 * 32];
+static float z3_mp3_win[512];
+static float z3_mp3_v[1024];
+static float z3_mp3_u[512];
+static float z3_mp3_w[512];
+static float z3_mp3_sb[256 * 32];
+static float z3_mp3_pcm[256 * 32];
+
+int32_t portable_mp3_subband32_v128_guestva(
+    uint64_t dst_pcm_va, uint64_t src_sb_va, uint64_t cos_va, uint64_t win_va, int32_t n_frames) {
+  if (n_frames < 0 || n_frames > 256) return -KWFEX_GVA_ST_OVERFLOW;
+  if (n_frames == 0) return KWFEX_GVA_ST_OK;
+  uint32_t io_bytes = (uint32_t)n_frames * 32u * 4u;
+  int32_t pf;
+  if ((pf = kwfex_raw_preflight_write_span(dst_pcm_va, (uint64_t)io_bytes)) != 0) return pf;
+  if ((pf = kwfex_raw_preflight_read_span(src_sb_va, (uint64_t)io_bytes)) != 0) return pf;
+  if ((pf = kwfex_raw_preflight_read_span(cos_va, 8192u)) != 0) return pf;
+  if ((pf = kwfex_raw_preflight_read_span(win_va, 2048u)) != 0) return pf;
+
+  /* Co-located cos+win table page(s) share 1 read cache -> 1 hit */
+  kwfex_gva_surf2d_cache_t tc;
+  uint64_t tmax = (cos_va + 8192u > win_va + 2048u) ? (cos_va + 8192u) : (win_va + 2048u);
+  kwfex_gva_surf2d_cache_init(&tc, tmax);
+  uint64_t oc = 0u, ow = 0u;
+  if (kwfex_gva_surf2d_cache_read(&tc, cos_va, 8192, &oc) == 8192) {
+    kwfex_back_copy_b2p(z3_mp3_cos, oc, 8192);
+  } else {
+    int32_t rc = gva_read_bytes_checked(cos_va, (uint8_t *)z3_mp3_cos, 8192);
+    if (rc != 0) return rc;
+  }
+  if (kwfex_gva_surf2d_cache_read(&tc, win_va, 2048, &ow) == 2048) {
+    kwfex_back_copy_b2p(z3_mp3_win, ow, 2048);
+  } else {
+    int32_t rc = gva_read_bytes_checked(win_va, (uint8_t *)z3_mp3_win, 2048);
+    if (rc != 0) return rc;
+  }
+
+  int32_t pos = 0;
+  while (pos < (int32_t)io_bytes) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_read_span(src_sb_va + (uint64_t)(uint32_t)pos, (int32_t)io_bytes - pos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    kwfex_back_copy_b2p((uint8_t *)z3_mp3_sb + pos, off, n);
+    pos += n;
+  }
+
+  for (int32_t i = 0; i < 1024; i++) z3_mp3_v[i] = 0.0f;
+
+  for (int32_t f = 0; f < n_frames; f++) {
+    for (int32_t i = 1023; i >= 64; i--) z3_mp3_v[i] = z3_mp3_v[i - 64];
+    const float *sb = z3_mp3_sb + f * 32;
+    /* DCT-32 matrixing -> V[0..63] in f32x4 */
+    for (int32_t i = 0; i < 64; i++) {
+      const float *crow = z3_mp3_cos + i * 32;
+#ifdef __wasm_simd128__
+      v128_t acc = wasm_f32x4_splat(0.0f);
+      for (int32_t k = 0; k < 32; k += 4) {
+        acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(crow + k), wasm_v128_load(sb + k)));
+      }
+      float lanes[4];
+      wasm_v128_store(lanes, acc);
+      z3_mp3_v[i] = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+#else
+      float sum = 0.0f;
+      for (int32_t k = 0; k < 32; k++) sum += crow[k] * sb[k];
+      z3_mp3_v[i] = sum;
+#endif
+    }
+    /* Build 512-sample vector U */
+    for (int32_t i = 0; i < 8; i++) {
+      for (int32_t j = 0; j < 32; j++) {
+        z3_mp3_u[i * 64 + j] = z3_mp3_v[i * 128 + j];
+        z3_mp3_u[i * 64 + 32 + j] = z3_mp3_v[i * 128 + 96 + j];
+      }
+    }
+    /* Window W = U * D in f32x4 */
+#ifdef __wasm_simd128__
+    for (int32_t i = 0; i < 512; i += 4) {
+      wasm_v128_store(z3_mp3_w + i, wasm_f32x4_mul(wasm_v128_load(z3_mp3_u + i), wasm_v128_load(z3_mp3_win + i)));
+    }
+    /* Fold & sum -> 32 PCM samples */
+    float *outp = z3_mp3_pcm + f * 32;
+    for (int32_t j = 0; j < 32; j += 4) {
+      v128_t acc = wasm_f32x4_splat(0.0f);
+      for (int32_t i = 0; i < 16; i++) acc = wasm_f32x4_add(acc, wasm_v128_load(z3_mp3_w + i * 32 + j));
+      wasm_v128_store(outp + j, acc);
+    }
+#else
+    for (int32_t i = 0; i < 512; i++) z3_mp3_w[i] = z3_mp3_u[i] * z3_mp3_win[i];
+    float *outp = z3_mp3_pcm + f * 32;
+    for (int32_t j = 0; j < 32; j++) {
+      float sum = 0.0f;
+      for (int32_t i = 0; i < 16; i++) sum += z3_mp3_w[i * 32 + j];
+      outp[j] = sum;
+    }
+#endif
+  }
+
+  pos = 0;
+  while (pos < (int32_t)io_bytes) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_write_span(dst_pcm_va + (uint64_t)(uint32_t)pos, (int32_t)io_bytes - pos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    kwfex_back_copy_p2b(off, (const uint8_t *)z3_mp3_pcm + pos, n);
+    pos += n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+static uint8_t z3_lzma_src[66048];
+static uint8_t z3_lzma_dst[65536];
+
+typedef struct {
+  uint32_t range;
+  uint32_t code;
+  int32_t  ipos;
+  int32_t  src_len;
+  int32_t  err;
+} z3_lzma_rc_t;
+
+static int32_t z3_lzma_bit(z3_lzma_rc_t *rc, uint16_t *prob) {
+  if (rc->range < (1u << 24)) {
+    if (rc->ipos >= rc->src_len) { rc->err = -8; return 0; }
+    rc->code = (rc->code << 8) | (uint32_t)z3_lzma_src[rc->ipos++];
+    rc->range <<= 8;
+  }
+  uint32_t bound = (rc->range >> 11) * (uint32_t)(*prob);
+  if (rc->code < bound) {
+    rc->range = bound;
+    *prob = (uint16_t)(*prob + ((2048u - (uint32_t)(*prob)) >> 5));
+    return 0;
+  }
+  rc->range -= bound;
+  rc->code -= bound;
+  *prob = (uint16_t)(*prob - ((uint32_t)(*prob) >> 5));
+  return 1;
+}
+
+static uint32_t z3_lzma_tree(z3_lzma_rc_t *rc, uint16_t *probs, int32_t nbits) {
+  uint32_t m = 1u;
+  for (int32_t i = 0; i < nbits; i++) {
+    m = (m << 1) | (uint32_t)z3_lzma_bit(rc, &probs[m]);
+  }
+  return m - (1u << nbits);
+}
+
+static uint32_t z3_lzma_direct(z3_lzma_rc_t *rc, int32_t nbits) {
+  uint32_t res = 0u;
+  for (int32_t i = 0; i < nbits; i++) {
+    if (rc->range < (1u << 24)) {
+      if (rc->ipos >= rc->src_len) { rc->err = -8; return 0u; }
+      rc->code = (rc->code << 8) | (uint32_t)z3_lzma_src[rc->ipos++];
+      rc->range <<= 8;
+    }
+    rc->range >>= 1;
+    uint32_t t = (rc->code - rc->range) >> 31;
+    rc->code -= rc->range & (t - 1u);
+    res = (res << 1) | (1u - t);
+  }
+  return res;
+}
+
+int32_t portable_lzma_rep_decode_guestva(
+    uint64_t dst_va, int32_t dst_cap, uint64_t src_va, int32_t src_len) {
+  if (dst_cap < 0 || dst_cap > 65536 || src_len < 0 || src_len > 66048) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  if (src_len < 9) return -8;
+  int32_t pf;
+  if (dst_cap > 0 && (pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)(uint32_t)dst_cap)) != 0) return pf;
+  if ((pf = kwfex_raw_preflight_read_span(src_va, (uint64_t)(uint32_t)src_len)) != 0) return pf;
+
+  int32_t pos = 0;
+  while (pos < src_len) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_read_span(src_va + (uint64_t)(uint32_t)pos, src_len - pos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    kwfex_back_copy_b2p(z3_lzma_src + pos, off, n);
+    pos += n;
+  }
+
+  uint32_t orig_len = (uint32_t)z3_lzma_src[0] | ((uint32_t)z3_lzma_src[1] << 8) |
+                      ((uint32_t)z3_lzma_src[2] << 16) | ((uint32_t)z3_lzma_src[3] << 24);
+  if (orig_len > (uint32_t)dst_cap) return -8;
+
+  z3_lzma_rc_t rc = { 0xffffffffu, 0u, 4, src_len, 0 };
+  for (int32_t i = 0; i < 5; i++) {
+    rc.code = (rc.code << 8) | (uint32_t)z3_lzma_src[rc.ipos++];
+  }
+
+  uint16_t p_is_match[16], p_is_rep, p_rep_idx[2];
+  uint16_t p_lit[256], p_len[16], p_rlen[16], p_dslot[16];
+  for (int32_t i = 0; i < 16; i++) {
+    p_is_match[i] = 1024u;
+    p_len[i] = 1024u;
+    p_rlen[i] = 1024u;
+    p_dslot[i] = 1024u;
+  }
+  p_is_rep = 1024u;
+  p_rep_idx[0] = 1024u;
+  p_rep_idx[1] = 1024u;
+  for (int32_t i = 0; i < 256; i++) p_lit[i] = 1024u;
+
+  uint32_t rep[4] = { 1u, 1u, 1u, 1u };
+  uint32_t out_pos = 0u;
+  while (out_pos < orig_len) {
+    int32_t is_match = z3_lzma_bit(&rc, &p_is_match[out_pos & 15u]);
+    if (rc.err != 0) return -8;
+    if (!is_match) {
+      uint32_t sym = z3_lzma_tree(&rc, p_lit, 8);
+      if (rc.err != 0) return -8;
+      z3_lzma_dst[out_pos++] = (uint8_t)sym;
+    } else {
+      int32_t is_rep = z3_lzma_bit(&rc, &p_is_rep);
+      uint32_t dist, mlen;
+      if (!is_rep) {
+        mlen = z3_lzma_tree(&rc, p_len, 4) + 2u;
+        uint32_t dslot = z3_lzma_tree(&rc, p_dslot, 4);
+        if (dslot < 4u) {
+          dist = dslot + 1u;
+        } else {
+          int32_t eb = (int32_t)((dslot >> 1) - 1u);
+          dist = ((2u | (dslot & 1u)) << eb) + z3_lzma_direct(&rc, eb) + 1u;
+        }
+        rep[3] = rep[2]; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = dist;
+      } else {
+        int32_t b0 = z3_lzma_bit(&rc, &p_rep_idx[0]);
+        int32_t b1 = z3_lzma_bit(&rc, &p_rep_idx[1]);
+        uint32_t ridx = (uint32_t)((b0 << 1) | b1);
+        dist = rep[ridx];
+        for (uint32_t j = ridx; j > 0u; j--) rep[j] = rep[j - 1u];
+        rep[0] = dist;
+        mlen = z3_lzma_tree(&rc, p_rlen, 4) + 2u;
+      }
+      if (rc.err != 0 || dist == 0u || dist > out_pos || out_pos + mlen > orig_len) return -8;
+      for (uint32_t k = 0u; k < mlen; k++) {
+        z3_lzma_dst[out_pos] = z3_lzma_dst[out_pos - dist];
+        out_pos++;
+      }
+    }
+  }
+
+  pos = 0;
+  while (pos < (int32_t)orig_len) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_write_span(dst_va + (uint64_t)(uint32_t)pos, (int32_t)orig_len - pos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    kwfex_back_copy_p2b(off, z3_lzma_dst + pos, n);
+    pos += n;
+  }
+  return (int32_t)orig_len;
+}
