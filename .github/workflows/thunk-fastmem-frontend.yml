@@ -265,7 +265,7 @@ jobs:
             -O1 -fno-discard-value-names -S -emit-llvm \
             "$out/wine-primitives-guestva.c" -o "$out/wine-primitives.ll"
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
-            -O3 -fno-vectorize -fno-slp-vectorize -msimd128 -fno-discard-value-names \
+            -O3 -fno-unroll-loops -fno-vectorize -fno-slp-vectorize -msimd128 -fno-discard-value-names \
             -Wall -Wextra -Werror -S -emit-llvm \
             "$out/wine-primitives-guestva.c" -o "$out/wine-primitives-simd.ll"
           KWFEX_GUESTVA_REPORT="$out/wine-llvm-provenance.json" \
@@ -282,23 +282,33 @@ jobs:
           cat "$out/wine-auto-hoist.log" >&2
           test "$opt_status" -eq 0
           opt_status=0
-          KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-simd-provenance.json" \
-            opt-22 -verify-each -pass-remarks=loop-vectorize \
+          opt-22 -verify-each -pass-remarks=loop-vectorize \
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice,function(loop-vectorize),kwfex-guestva-lower' \
-            -S "$out/wine-primitives-simd.ll" -o "$out/wine-auto-hoist-simd-markers.ll" \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,function(loop(licm,loop-idiom)),function(loop-vectorize),function(slp-vectorizer,instcombine)' \
+            -S "$out/wine-primitives-simd.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
+          test "$opt_status" -eq 0
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-simd-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-auto-hoist-simd-backing.ll" \
+            -o "$out/wine-auto-hoist-simd-markers.ll" \
+            2>"$out/wine-auto-hoist-simd-lower.log" || opt_status=$?
+          cat "$out/wine-auto-hoist-simd-lower.log" >&2
           test "$opt_status" -eq 0
           if ! jq -e '
             .guest_pointer_bits == 64 and
             .totals.auto_hoisted_loops >= 5 and
-            .totals.guest_loads > 0 and .totals.guest_stores > 0
+            .totals.guest_loads > 0 and .totals.guest_stores > 0 and
+            .totals.backing_raw_v128_loads > 0 and
+            .totals.backing_raw_v128_stores > 0
           ' "$out/wine-auto-hoist-simd-provenance.json" >/dev/null; then
-            echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL Group E loop lowering did not retain the Wine cases' >&2
+            echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL Group E did not hoist and lower vector backing accesses' >&2
             jq . "$out/wine-auto-hoist-simd-provenance.json" >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
+            cat "$out/wine-auto-hoist-simd-lower.log" >&2
             exit 1
           fi
           for fn in kwfex_wine_solid_32 kwfex_wine_copy_rect_32; do
@@ -310,7 +320,7 @@ jobs:
             fi
           done
           vector_memory_ops=$(grep -E -c ' (load|store) <(16 x i8|8 x i16|4 x i32|2 x i64|4 x float|2 x double)>' \
-            "$out/wine-auto-hoist-simd-markers.ll" || true)
+            "$out/wine-auto-hoist-simd-backing.ll" || true)
           printf '%s\n' "$vector_memory_ops" > "$out/wine-auto-hoist-simd-vector-memory-ops.txt"
           if [ "$vector_memory_ops" -gt 0 ]; then
             echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTORIZE=PASS vector_memory_ops=$vector_memory_ops target=wasm-simd128"
@@ -319,6 +329,8 @@ jobs:
             grep -E 'remark: (loop not vectorized|vectorized loop)' \
               "$out/wine-auto-hoist-simd.log" || true
           fi
+          jq -r '"WINE_AUTO_E_SIMD_BACKING_LOWERING=PASS v128_loads=\(.totals.backing_raw_v128_loads) v128_stores=\(.totals.backing_raw_v128_stores) memory_copies=\(.totals.backing_raw_memory_copies) memory_fills=\(.totals.backing_raw_memory_fills)"' \
+            "$out/wine-auto-hoist-simd-provenance.json"
           if ! jq -e '
             .guest_pointer_bits == 64 and
             .totals.auto_hoisted_loops >= 5 and
@@ -461,28 +473,28 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
           z3="$RUNNER_TEMP/z3-115"
-          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18321714090 > "$out/z3-115-artifact-metadata.json"; then
-            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18321714090' >&2
+          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18324027521 > "$out/z3-115-artifact-metadata.json"; then
+            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18324027521' >&2
             exit 1
           fi
           if ! jq -e '
-            .id == 18321714090 and
-            .name == "thunk-fastmem-inline-772a95476b98b777157da3aaadce3d9740f9e072" and
-            .digest == "sha256:e8cb8852547499097bd1cf2b8c0c02faf350d814438f9ad61928ddb5fad7aba6" and
-            .workflow_run.id == 52946385981 and
-            .workflow_run.head_sha == "e0aedf34ed56ec34eb1c4afa00113ab0c4a5b658"
+            .id == 18324027521 and
+            .name == "thunk-fastmem-inline-1f54d825eb5ae4e198d2f8f7a1fb99be40fa3f59" and
+            .digest == "sha256:e853834d2f85df42398168847caad10e405afea72321f58b19889f37e7fef422" and
+            .workflow_run.id == 52951929897 and
+            .workflow_run.head_sha == "88315f9c7ef63ff4f9c2424b720166a758e92af3"
           ' "$out/z3-115-artifact-metadata.json" >/dev/null; then
             echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/name/digest/run/head_sha; observed:' >&2
             jq '{id,name,digest,workflow_run:{id:.workflow_run.id,head_sha:.workflow_run.head_sha}}' \
               "$out/z3-115-artifact-metadata.json" >&2
             exit 1
           fi
-          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18321714090 sha=e0aedf34ed56ec34eb1c4afa00113ab0c4a5b658 digest=sha256:e8cb8852547499097bd1cf2b8c0c02faf350d814438f9ad61928ddb5fad7aba6'
+          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18324027521 sha=88315f9c7ef63ff4f9c2424b720166a758e92af3 digest=sha256:e853834d2f85df42398168847caad10e405afea72321f58b19889f37e7fef422'
       - uses: actions/download-artifact@v4
         with:
           repository: wasys-dev/kwfex
-          run-id: 52946385981
-          artifact-ids: 18321714090
+          run-id: 52951929897
+          artifact-ids: 18324027521
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/z3-115
       - name: Verify Z3 Mode C and Mode D UP64/UP32 parity for all inputs

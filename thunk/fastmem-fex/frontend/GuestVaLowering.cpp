@@ -15,6 +15,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -52,6 +53,12 @@ struct FunctionStats {
   uint64_t GuestV128Stores = 0;
   uint64_t GuestBulkCopies = 0;
   uint64_t GuestBulkFills = 0;
+  uint64_t BackingLoads = 0;
+  uint64_t BackingStores = 0;
+  uint64_t BackingV128Loads = 0;
+  uint64_t BackingV128Stores = 0;
+  uint64_t BackingBulkCopies = 0;
+  uint64_t BackingBulkFills = 0;
   uint64_t GuestGEPs = 0;
   uint64_t GuestPhis = 0;
   uint64_t GuestSelects = 0;
@@ -65,12 +72,14 @@ struct AccessRewrite {
   Instruction *Inst;
   bool IsLoad;
   std::string Stub;
+  bool Backing = false;
 };
 
 struct BulkRewrite {
   MemIntrinsic *Inst;
   std::string Stub;
   bool IsFill;
+  bool Backing = false;
 };
 
 [[noreturn]] void reject(const Instruction *I, const Twine &Why) {
@@ -105,6 +114,26 @@ unsigned pointerAS(const Value *V) {
   return PT ? PT->getAddressSpace() : 0;
 }
 
+bool isBackingSlicePointer(Value *V, SmallPtrSetImpl<const Value *> &Seen) {
+  if (!V || pointerAS(V) != 2) return false;
+  if (!Seen.insert(V).second) return false;
+  if (auto *I2P = dyn_cast<IntToPtrInst>(V))
+    return I2P->getMetadata("kwfex.backing.slice.root") != nullptr;
+  if (auto *GEP = dyn_cast<GetElementPtrInst>(V))
+    return isBackingSlicePointer(GEP->getPointerOperand(), Seen);
+  if (auto *BC = dyn_cast<BitCastInst>(V))
+    return isBackingSlicePointer(BC->getOperand(0), Seen);
+  if (auto *ASC = dyn_cast<AddrSpaceCastInst>(V))
+    return pointerAS(ASC->getOperand(0)) == 2 &&
+           isBackingSlicePointer(ASC->getOperand(0), Seen);
+  return false;
+}
+
+bool isBackingSlicePointer(Value *V) {
+  SmallPtrSet<const Value *, 16> Seen;
+  return isBackingSlicePointer(V, Seen);
+}
+
 std::string rawLoadName(unsigned Bits) {
   if (Bits == 8) return "__kwfex_gva_raw_load_u8";
   if (Bits == 16) return "__kwfex_gva_raw_load_u16";
@@ -121,6 +150,29 @@ std::string rawStoreName(unsigned Bits) {
   if (Bits == 64) return "__kwfex_gva_raw_store_u64";
   if (Bits == 128) return "__kwfex_gva_raw_store_v128";
   return {};
+}
+
+std::string rawBackingLoadName(unsigned Bits) {
+  if (Bits == 8) return "__kwfex_backing_raw_load_u8";
+  if (Bits == 16) return "__kwfex_backing_raw_load_u16";
+  if (Bits == 32) return "__kwfex_backing_raw_load_u32";
+  if (Bits == 64) return "__kwfex_backing_raw_load_u64";
+  if (Bits == 128) return "__kwfex_backing_raw_load_v128";
+  return {};
+}
+
+std::string rawBackingStoreName(unsigned Bits) {
+  if (Bits == 8) return "__kwfex_backing_raw_store_u8";
+  if (Bits == 16) return "__kwfex_backing_raw_store_u16";
+  if (Bits == 32) return "__kwfex_backing_raw_store_u32";
+  if (Bits == 64) return "__kwfex_backing_raw_store_u64";
+  if (Bits == 128) return "__kwfex_backing_raw_store_v128";
+  return {};
+}
+
+StringRef backingImportName(StringRef Symbol) {
+  constexpr StringLiteral Prefix("__kwfex_backing_raw_");
+  return Symbol.consume_front(Prefix) ? Symbol : StringRef();
 }
 
 std::string valueLabel(const Value *V) {
@@ -166,6 +218,9 @@ void writeReport(const Module &M, const DataLayout &DL,
   uint64_t GuestFpLoads = 0, GuestFpStores = 0;
   uint64_t GuestF32Loads = 0, GuestF64Loads = 0, GuestF32Stores = 0, GuestF64Stores = 0;
   uint64_t GuestV128Loads = 0, GuestV128Stores = 0, GuestBulkCopies = 0, GuestBulkFills = 0;
+  uint64_t BackingLoads = 0, BackingStores = 0;
+  uint64_t BackingV128Loads = 0, BackingV128Stores = 0;
+  uint64_t BackingBulkCopies = 0, BackingBulkFills = 0;
   uint64_t GEPs = 0, Phis = 0, Selects = 0, Casts = 0, Calls = 0, Nested = 0;
   auto ModuleFlagCount = [&M](StringRef Name) -> uint64_t {
     auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(M.getModuleFlag(Name));
@@ -206,6 +261,12 @@ void writeReport(const Module &M, const DataLayout &DL,
       << ",\"guest_v128_stores\":" << F.GuestV128Stores
       << ",\"guest_bulk_copies\":" << F.GuestBulkCopies
       << ",\"guest_bulk_fills\":" << F.GuestBulkFills
+      << ",\"backing_raw_loads\":" << F.BackingLoads
+      << ",\"backing_raw_stores\":" << F.BackingStores
+      << ",\"backing_raw_v128_loads\":" << F.BackingV128Loads
+      << ",\"backing_raw_v128_stores\":" << F.BackingV128Stores
+      << ",\"backing_raw_memory_copies\":" << F.BackingBulkCopies
+      << ",\"backing_raw_memory_fills\":" << F.BackingBulkFills
       << ",\"guest_geps\":" << F.GuestGEPs
       << ",\"guest_phi_merges\":" << F.GuestPhis
       << ",\"guest_select_merges\":" << F.GuestSelects
@@ -227,6 +288,12 @@ void writeReport(const Module &M, const DataLayout &DL,
     GuestV128Stores += F.GuestV128Stores;
     GuestBulkCopies += F.GuestBulkCopies;
     GuestBulkFills += F.GuestBulkFills;
+    BackingLoads += F.BackingLoads;
+    BackingStores += F.BackingStores;
+    BackingV128Loads += F.BackingV128Loads;
+    BackingV128Stores += F.BackingV128Stores;
+    BackingBulkCopies += F.BackingBulkCopies;
+    BackingBulkFills += F.BackingBulkFills;
     GEPs += F.GuestGEPs;
     Phis += F.GuestPhis;
     Selects += F.GuestSelects;
@@ -248,6 +315,12 @@ void writeReport(const Module &M, const DataLayout &DL,
     << ",\"guest_v128_stores\":" << GuestV128Stores
     << ",\"guest_bulk_copies\":" << GuestBulkCopies
     << ",\"guest_bulk_fills\":" << GuestBulkFills
+    << ",\"backing_raw_loads\":" << BackingLoads
+    << ",\"backing_raw_stores\":" << BackingStores
+    << ",\"backing_raw_v128_loads\":" << BackingV128Loads
+    << ",\"backing_raw_v128_stores\":" << BackingV128Stores
+    << ",\"backing_raw_memory_copies\":" << BackingBulkCopies
+    << ",\"backing_raw_memory_fills\":" << BackingBulkFills
     << ",\"guest_geps\":" << GEPs
     << ",\"guest_phi_merges\":" << Phis
     << ",\"guest_select_merges\":" << Selects
@@ -967,6 +1040,19 @@ Value *cloneTripExpression(Value *V, Loop &L, IRBuilder<> &B,
   return Copy;
 }
 
+Value *narrowBackingLength(Value *Length, IRBuilder<> &B, Instruction *At) {
+  if (Length->getType()->isIntegerTy(32)) return Length;
+  if (auto *ZExt = dyn_cast<ZExtInst>(Length)) {
+    if (ZExt->getSrcTy()->isIntegerTy(32)) return ZExt->getOperand(0);
+  }
+  if (auto *CI = dyn_cast<ConstantInt>(Length)) {
+    if (CI->getValue().getActiveBits() <= 32)
+      return ConstantInt::get(Type::getInt32Ty(B.getContext()),
+                              CI->getZExtValue());
+  }
+  reject(At, "BACKING_BULK_LENGTH_NOT_PROVEN_I32");
+}
+
 bool sameGuestStream(const NestedPageSliceLoop::GuestStream &A,
                      const NestedPageSliceLoop::GuestStream &B) {
   return A.valid() && B.valid() && A.Phi == B.Phi && A.Base == B.Base &&
@@ -1316,13 +1402,18 @@ FunctionCallee addWasmImport(Module &M, StringRef Symbol, StringRef ImportModule
   return Callee;
 }
 
-void setLoopVectorization(Instruction *Terminator, bool Enabled) {
+void setLoopVectorization(Instruction *Terminator, bool Enabled,
+                          bool DisableNonforced = false) {
   LLVMContext &C = Terminator->getContext();
   Metadata *Property[] = {
       MDString::get(C, "llvm.loop.vectorize.enable"),
       ConstantAsMetadata::get(ConstantInt::get(Type::getInt1Ty(C), Enabled)),
   };
-  Metadata *Operands[] = {nullptr, MDNode::get(C, Property)};
+  SmallVector<Metadata *, 3> Operands = {nullptr, MDNode::get(C, Property)};
+  if (!Enabled && DisableNonforced) {
+    Metadata *DisableProperty[] = {MDString::get(C, "llvm.loop.disable_nonforced")};
+    Operands.push_back(MDNode::get(C, DisableProperty));
+  }
   MDNode *LoopID = MDNode::getDistinct(C, Operands);
   LoopID->replaceOperandWith(0, LoopID);
   Terminator->setMetadata(LLVMContext::MD_loop, LoopID);
@@ -1482,7 +1573,8 @@ void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
   B.CreateRetVoid();
 }
 
-void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
+void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
+                              bool VectorizableBacking) {
   Module &M = *F.getParent();
   LLVMContext &C = M.getContext();
   Type *I32 = Type::getInt32Ty(C);
@@ -1501,12 +1593,14 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
                       "page_slice_write", WriteSliceTy)
       : addWasmImport(M, "__kwfex_auto_page_slice_rw", "kwfex_guestva_raw",
                       "page_slice_rw", RwSliceTy);
-  FunctionCallee RawLoad = Shape.Loads.empty()
+  FunctionCallee RawLoad = VectorizableBacking || Shape.Loads.empty()
       ? FunctionCallee()
       : addWasmImport(M, "__kwfex_auto_backing_load_u32",
                       "kwfex_backing_raw", "load_u32", LoadTy);
-  FunctionCallee RawStore = addWasmImport(M, "__kwfex_auto_backing_store_u32",
-                                          "kwfex_backing_raw", "store_u32", StoreTy);
+  FunctionCallee RawStore = VectorizableBacking
+      ? FunctionCallee()
+      : addWasmImport(M, "__kwfex_auto_backing_store_u32",
+                      "kwfex_backing_raw", "store_u32", StoreTy);
 
   BasicBlock *Header = Shape.Header;
   BasicBlock *Preheader = Shape.Preheader;
@@ -1655,6 +1749,8 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   Value *DstOffset = FastInitBuilder.CreateLoad(I64, DstOffsetsPtr,
                                                  "page.slice.inner.dst.offset");
   Value *SrcOffset = nullptr;
+  Value *DstBackingBase = nullptr;
+  Value *SrcBackingBase = nullptr;
   if (Shape.Src.valid()) {
     Value *SrcOffsetsPtr = FastInitBuilder.CreateInBoundsGEP(
         OffsetArray, Offsets,
@@ -1662,6 +1758,21 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
         "page.slice.inner.src.offset.ptr");
     SrcOffset = FastInitBuilder.CreateLoad(I64, SrcOffsetsPtr,
                                             "page.slice.inner.src.offset");
+  }
+  if (VectorizableBacking) {
+    PointerType *BackingPtrTy = PointerType::get(C, 2);
+    auto *DstRoot = cast<Instruction>(FastInitBuilder.CreateIntToPtr(
+        DstOffset, BackingPtrTy, "page.slice.inner.dst.backing.root"));
+    DstRoot->setMetadata("kwfex.backing.slice.root",
+                         MDNode::get(C, ArrayRef<Metadata *>()));
+    DstBackingBase = DstRoot;
+    if (SrcOffset) {
+      auto *SrcRoot = cast<Instruction>(FastInitBuilder.CreateIntToPtr(
+          SrcOffset, BackingPtrTy, "page.slice.inner.src.backing.root"));
+      SrcRoot->setMetadata("kwfex.backing.slice.root",
+                           MDNode::get(C, ArrayRef<Metadata *>()));
+      SrcBackingBase = SrcRoot;
+    }
   }
   FastInitBuilder.CreateBr(FastHeader);
 
@@ -1718,10 +1829,42 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
       FastIndex, I64, "page.slice.inner.index64");
   Value *FastByteOffset = FastBodyBuilder.CreateShl(
       FastIndex64, ConstantInt::get(I64, 2), "page.slice.inner.byte.offset");
-  Value *RawDst = FastBodyBuilder.CreateAdd(DstOffset, FastByteOffset,
-                                             "page.slice.inner.raw.dst");
-  Value *RawSrc = SrcOffset ? FastBodyBuilder.CreateAdd(
-      SrcOffset, FastByteOffset, "page.slice.inner.raw.src") : nullptr;
+  Value *RawDst = nullptr;
+  Value *RawSrc = nullptr;
+  if (VectorizableBacking) {
+    RawDst = FastBodyBuilder.CreateGEP(I32, DstBackingBase, FastIndex64,
+                                       "page.slice.inner.backing.dst");
+    if (SrcBackingBase)
+      RawSrc = FastBodyBuilder.CreateGEP(I32, SrcBackingBase, FastIndex64,
+                                         "page.slice.inner.backing.src");
+  } else {
+    RawDst = FastBodyBuilder.CreateAdd(DstOffset, FastByteOffset,
+                                        "page.slice.inner.raw.dst");
+    if (SrcOffset)
+      RawSrc = FastBodyBuilder.CreateAdd(SrcOffset, FastByteOffset,
+                                         "page.slice.inner.raw.src");
+  }
+
+  MDNode *DstScopeList = nullptr;
+  MDNode *SrcScopeList = nullptr;
+  if (VectorizableBacking && SrcBackingBase) {
+    MDBuilder MDB(C);
+    MDNode *Domain = MDB.createAnonymousAliasScopeDomain(
+        "kwfex validated non-overlapping page slice");
+    MDNode *DstScope = MDB.createAnonymousAliasScope(Domain, "destination");
+    MDNode *SrcScope = MDB.createAnonymousAliasScope(Domain, "source");
+    Metadata *DstScopeItems[] = {DstScope};
+    Metadata *SrcScopeItems[] = {SrcScope};
+    DstScopeList = MDNode::get(C, DstScopeItems);
+    SrcScopeList = MDNode::get(C, SrcScopeItems);
+  }
+  auto ApplyDisjointScopes = [&](Instruction *Mem, bool IsDestination) {
+    if (!DstScopeList || !SrcScopeList) return;
+    Mem->setMetadata(LLVMContext::MD_alias_scope,
+                     IsDestination ? DstScopeList : SrcScopeList);
+    Mem->setMetadata(LLVMContext::MD_noalias,
+                     IsDestination ? SrcScopeList : DstScopeList);
+  };
   for (Instruction &I : *Header) {
     if (!FastNeeded.contains(&I) || isa<PHINode>(&I) ||
         &I == Header->getTerminator() ||
@@ -1739,15 +1882,30 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
       for (LoadInst *DstLoad : Shape.DstLoads)
         IsDstLoad |= DstLoad == Load;
       Value *Address = IsDstLoad ? RawDst : RawSrc;
-      CallInst *RawValue = FastBodyBuilder.CreateCall(RawLoad, {Address},
-                                                       Load->getName() + ".backing");
-      ClonedValues[Load] = RawValue;
+      if (VectorizableBacking) {
+        auto *BackingLoad = FastBodyBuilder.CreateLoad(
+            Load->getType(), Address, Load->getName() + ".backing");
+        BackingLoad->setAlignment(Load->getAlign());
+        ApplyDisjointScopes(BackingLoad, IsDstLoad);
+        ClonedValues[Load] = BackingLoad;
+      } else {
+        CallInst *RawValue = FastBodyBuilder.CreateCall(
+            RawLoad, {Address}, Load->getName() + ".backing");
+        ClonedValues[Load] = RawValue;
+      }
       continue;
     }
     if (auto *Store = dyn_cast<StoreInst>(&I)) {
       Value *Stored = loopMappedValue(Store->getValueOperand(), ClonedValues);
-      CallInst *RawWrite = FastBodyBuilder.CreateCall(RawStore, {RawDst, Stored});
-      ClonedValues[Store] = RawWrite;
+      if (VectorizableBacking) {
+        auto *BackingStore = FastBodyBuilder.CreateStore(Stored, RawDst);
+        BackingStore->setAlignment(Store->getAlign());
+        ApplyDisjointScopes(BackingStore, true);
+        ClonedValues[Store] = BackingStore;
+      } else {
+        CallInst *RawWrite = FastBodyBuilder.CreateCall(RawStore, {RawDst, Stored});
+        ClonedValues[Store] = RawWrite;
+      }
       continue;
     }
     Instruction *Clone = I.clone();
@@ -1784,13 +1942,17 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   auto *Latch = cast<BranchInst>(Header->getTerminator());
   for (unsigned I = 0; I != 2; ++I)
     if (Latch->getSuccessor(I) == Header) Latch->setSuccessor(I, Check);
-  setLoopVectorization(Latch, false);
+  setLoopVectorization(Latch, false, VectorizableBacking);
   auto *PreBranch = cast<BranchInst>(Preheader->getTerminator());
   PreBranch->setSuccessor(0, Check);
 }
 
 class GuestVaHoistPageSlicePass : public PassInfoMixin<GuestVaHoistPageSlicePass> {
+  bool VectorizableBacking;
 public:
+  explicit GuestVaHoistPageSlicePass(bool VectorizableBacking = false)
+      : VectorizableBacking(VectorizableBacking) {}
+
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     if (M.getDataLayout().getPointerSizeInBits(1) != 64)
       reject(nullptr, "PAGE_SLICE_REQUIRES_64BIT_GUEST_ADDRESS_SPACE");
@@ -1807,7 +1969,8 @@ public:
       while (!PolicyWorklist.empty()) {
         Loop *L = PolicyWorklist.pop_back_val();
         if (BasicBlock *Latch = L->getLoopLatch())
-          setLoopVectorization(Latch->getTerminator(), false);
+          setLoopVectorization(Latch->getTerminator(), false,
+                               VectorizableBacking);
         for (Loop *Sub : *L) PolicyWorklist.push_back(Sub);
       }
       PageSliceLoop Shape;
@@ -1843,7 +2006,7 @@ public:
         MatchedLoops.push_back(std::move(Inner));
       }
       for (const NestedPageSliceLoop &Inner : MatchedLoops) {
-        buildNestedPageSliceLoop(F, Inner);
+        buildNestedPageSliceLoop(F, Inner, VectorizableBacking);
         ++Hoisted;
         if (Inner.Loads.empty()) ++Writes;
         else ++ReadWrite;
@@ -1903,15 +2066,29 @@ public:
         if (auto *ASC = dyn_cast<AddrSpaceCastInst>(&I)) {
           if (pointerAS(ASC->getOperand(0)) != pointerAS(ASC))
             reject(ASC, "AMBIGUOUS_PRIVATE_GUEST_ADDRESS_SPACE_CAST");
+          if (pointerAS(ASC) == 2 && !isBackingSlicePointer(ASC))
+            reject(ASC, "UNROOTED_BACKING_SLICE_ADDRESS_SPACE_CAST");
         }
         if (auto *I2P = dyn_cast<IntToPtrInst>(&I)) {
           if (pointerAS(I2P) == 1)
             reject(I2P, "UNROOTED_INTEGER_TO_GUEST_POINTER");
+          if (pointerAS(I2P) == 2) {
+            if (DL.getPointerSizeInBits(2) != 64)
+              reject(I2P, "BACKING_SLICE_POINTER_WIDTH_MUST_BE_64");
+            if (!isBackingSlicePointer(I2P))
+              reject(I2P, "UNROOTED_INTEGER_TO_BACKING_SLICE_POINTER");
+          }
         }
         if (auto *P2I = dyn_cast<PtrToIntInst>(&I)) {
           if (pointerAS(P2I->getPointerOperand()) == 1 &&
               !P2I->getMetadata("kwfex.guestva.page_slice"))
             reject(P2I, "GUEST_POINTER_INTEGER_CAST_LOSES_PROVENANCE");
+          if (pointerAS(P2I->getPointerOperand()) == 2 &&
+              DL.getPointerSizeInBits(2) != 64)
+            reject(P2I, "BACKING_SLICE_POINTER_WIDTH_MUST_BE_64");
+          if (pointerAS(P2I->getPointerOperand()) == 2 &&
+              !isBackingSlicePointer(P2I->getPointerOperand()))
+            reject(P2I, "UNROOTED_BACKING_SLICE_INTEGER_CAST");
         }
         if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
           if (GEP->getPointerAddressSpace() == 1) {
@@ -1922,7 +2099,10 @@ public:
                               "\",\"result\":\"" + jsonEscape(valueLabel(GEP)) +
                               "\",\"address_space\":1,\"pointer_bits\":64}");
           }
-          else if (GEP->getPointerAddressSpace() > 1)
+          else if (GEP->getPointerAddressSpace() == 2 &&
+                   !isBackingSlicePointer(GEP))
+            reject(GEP, "UNROOTED_BACKING_SLICE_GEP");
+          else if (GEP->getPointerAddressSpace() > 2)
             reject(GEP, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
         }
         if (auto *P = dyn_cast<PHINode>(&I)) {
@@ -1934,7 +2114,9 @@ public:
                               std::to_string(P->getNumIncomingValues()) +
                               ",\"address_space\":1,\"pointer_bits\":64}");
           }
-          else if (pointerAS(P) > 1) reject(P, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          else if (pointerAS(P) == 2 && !isBackingSlicePointer(P))
+            reject(P, "UNROOTED_BACKING_SLICE_PHI");
+          else if (pointerAS(P) > 2) reject(P, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
         }
         if (auto *S = dyn_cast<SelectInst>(&I)) {
           if (pointerAS(S) == 1) {
@@ -1945,7 +2127,9 @@ public:
                               jsonEscape(valueLabel(S->getFalseValue())) +
                               "\",\"address_space\":1,\"pointer_bits\":64}");
           }
-          else if (pointerAS(S) > 1) reject(S, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          else if (pointerAS(S) == 2 && !isBackingSlicePointer(S))
+            reject(S, "UNROOTED_BACKING_SLICE_SELECT");
+          else if (pointerAS(S) > 2) reject(S, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
         }
         if (auto *BC = dyn_cast<BitCastInst>(&I)) {
           if (pointerAS(BC) == 1) {
@@ -1953,9 +2137,13 @@ public:
             FS.Flow.push_back("{\"function\":\"" + jsonEscape(FS.Name) +
                               "\",\"kind\":\"guest_same_space_cast\",\"address_space\":1,\"pointer_bits\":64}");
           }
-          else if (pointerAS(BC) > 1) reject(BC, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          else if (pointerAS(BC) == 2 && !isBackingSlicePointer(BC))
+            reject(BC, "UNROOTED_BACKING_SLICE_BITCAST");
+          else if (pointerAS(BC) > 2) reject(BC, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
         }
         if (auto *CB = dyn_cast<CallBase>(&I)) {
+          if (pointerAS(CB) > 1)
+            reject(CB, "UNSUPPORTED_POINTER_ADDRESS_SPACE_CALL_RESULT");
           bool HasGuestArg = false;
           const bool HasGuestResult = pointerAS(CB) == 1;
           std::string GuestArgIndexes;
@@ -1966,7 +2154,9 @@ public:
               if (!GuestArgIndexes.empty()) GuestArgIndexes += ',';
               GuestArgIndexes += std::to_string(ArgIndex);
             }
-            else if (pointerAS(Arg) > 1) reject(CB, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+            else if (pointerAS(Arg) > 2 ||
+                     (pointerAS(Arg) == 2 && !isa<MemIntrinsic>(CB)))
+              reject(CB, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
             ++ArgIndex;
           }
           if (HasGuestArg || HasGuestResult) {
@@ -1982,7 +2172,7 @@ public:
         }
         if (auto *LI = dyn_cast<LoadInst>(&I)) {
           const unsigned AS = pointerAS(LI->getPointerOperand());
-          if (AS > 1) reject(LI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          if (AS > 2) reject(LI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
           if (AS == 0) {
             ++FS.PrivateLoads;
             if (auto *PT = dyn_cast<PointerType>(LI->getType())) {
@@ -1995,7 +2185,7 @@ public:
                                   jsonEscape(valueLabel(LI)) + "\"}");
               }
             }
-          } else {
+          } else if (AS == 1) {
             if (LI->isAtomic() || LI->isVolatile())
               reject(LI, "UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_LOAD");
             const unsigned Bits = guestValueBits(LI->getType(), DL, LI);
@@ -2008,13 +2198,24 @@ public:
               if (LI->getType()->isFloatTy()) ++FS.GuestF32Loads;
               else if (LI->getType()->isDoubleTy()) ++FS.GuestF64Loads;
             }
+          } else {
+            if (!isBackingSlicePointer(LI->getPointerOperand()))
+              reject(LI, "UNROOTED_BACKING_SLICE_LOAD");
+            if (LI->isAtomic() || LI->isVolatile())
+              reject(LI, "UNSUPPORTED_BACKING_ATOMIC_OR_VOLATILE_LOAD");
+            const unsigned Bits = guestValueBits(LI->getType(), DL, LI);
+            const std::string Stub = rawBackingLoadName(Bits);
+            if (Stub.empty()) reject(LI, "UNSUPPORTED_BACKING_LOAD_WIDTH");
+            Rewrites.push_back({LI, true, Stub, true});
+            ++FS.BackingLoads;
+            if (Bits == 128) ++FS.BackingV128Loads;
           }
         } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
           const unsigned AS = pointerAS(SI->getPointerOperand());
-          if (AS > 1) reject(SI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          if (AS > 2) reject(SI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
           if (AS == 0) {
             ++FS.PrivateStores;
-          } else {
+          } else if (AS == 1) {
             if (SI->isAtomic() || SI->isVolatile())
               reject(SI, "UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_STORE");
             const unsigned Bits = guestValueBits(SI->getValueOperand()->getType(), DL, SI);
@@ -2027,38 +2228,67 @@ public:
               if (SI->getValueOperand()->getType()->isFloatTy()) ++FS.GuestF32Stores;
               else if (SI->getValueOperand()->getType()->isDoubleTy()) ++FS.GuestF64Stores;
             }
+          } else {
+            if (!isBackingSlicePointer(SI->getPointerOperand()))
+              reject(SI, "UNROOTED_BACKING_SLICE_STORE");
+            if (SI->isAtomic() || SI->isVolatile())
+              reject(SI, "UNSUPPORTED_BACKING_ATOMIC_OR_VOLATILE_STORE");
+            const unsigned Bits = guestValueBits(SI->getValueOperand()->getType(), DL, SI);
+            const std::string Stub = rawBackingStoreName(Bits);
+            if (Stub.empty()) reject(SI, "UNSUPPORTED_BACKING_STORE_WIDTH");
+            Rewrites.push_back({SI, false, Stub, true});
+            ++FS.BackingStores;
+            if (Bits == 128) ++FS.BackingV128Stores;
           }
         } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
-          if (pointerAS(RMW->getPointerOperand()) == 1)
+          if (pointerAS(RMW->getPointerOperand()) == 1 ||
+              pointerAS(RMW->getPointerOperand()) == 2)
             reject(RMW, "UNSUPPORTED_GUEST_ATOMIC_RMW");
         } else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
-          if (pointerAS(CX->getPointerOperand()) == 1)
+          if (pointerAS(CX->getPointerOperand()) == 1 ||
+              pointerAS(CX->getPointerOperand()) == 2)
             reject(CX, "UNSUPPORTED_GUEST_CMPXCHG");
         } else if (auto *MI = dyn_cast<MemIntrinsic>(&I)) {
           const unsigned DestAS = pointerAS(MI->getRawDest());
-          if (DestAS > 1)
+          if (DestAS > 2)
             reject(MI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
-          if (DestAS == 1) {
+          if (DestAS == 1 || DestAS == 2) {
             if (MI->isVolatile())
-              reject(MI, "UNSUPPORTED_GUEST_VOLATILE_BULK_MEMORY");
+              reject(MI, DestAS == 2 ? "UNSUPPORTED_BACKING_VOLATILE_BULK_MEMORY"
+                                    : "UNSUPPORTED_GUEST_VOLATILE_BULK_MEMORY");
+            if (DestAS == 2 && !isBackingSlicePointer(MI->getRawDest()))
+              reject(MI, "UNROOTED_BACKING_SLICE_BULK_DESTINATION");
             if (auto *MT = dyn_cast<MemTransferInst>(MI)) {
               const unsigned SourceAS = pointerAS(MT->getRawSource());
-              if (SourceAS > 1)
+              if (SourceAS > 2)
                 reject(MI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
-              if (SourceAS != 1)
+              if (SourceAS != DestAS)
                 reject(MI, "UNSUPPORTED_GUEST_BULK_CROSS_MEMORY");
-              BulkRewrites.push_back({MI, "__kwfex_gva_raw_memcpy_gg", false});
-              ++FS.GuestBulkCopies;
+              if (DestAS == 2 && !isBackingSlicePointer(MT->getRawSource()))
+                reject(MI, "UNROOTED_BACKING_SLICE_BULK_SOURCE");
+              if (DestAS == 2) {
+                BulkRewrites.push_back({MI, "__kwfex_backing_raw_copy_b2b", false, true});
+                ++FS.BackingBulkCopies;
+              } else {
+                BulkRewrites.push_back({MI, "__kwfex_gva_raw_memcpy_gg", false});
+                ++FS.GuestBulkCopies;
+              }
             } else if (isa<MemSetInst>(MI)) {
-              BulkRewrites.push_back({MI, "__kwfex_gva_raw_memset_g", true});
-              ++FS.GuestBulkFills;
+              if (DestAS == 2) {
+                BulkRewrites.push_back({MI, "__kwfex_backing_raw_fill_b", true, true});
+                ++FS.BackingBulkFills;
+              } else {
+                BulkRewrites.push_back({MI, "__kwfex_gva_raw_memset_g", true});
+                ++FS.GuestBulkFills;
+              }
             } else {
               reject(MI, "UNSUPPORTED_GUEST_BULK_INTRINSIC");
             }
           } else if (auto *MT = dyn_cast<MemTransferInst>(MI)) {
-            if (pointerAS(MT->getRawSource()) > 1)
+            if (pointerAS(MT->getRawSource()) > 2)
               reject(MI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
-            if (pointerAS(MT->getRawSource()) == 1)
+            if (pointerAS(MT->getRawSource()) == 1 ||
+                pointerAS(MT->getRawSource()) == 2)
               reject(MI, "UNSUPPORTED_GUEST_BULK_CROSS_MEMORY");
           }
         }
@@ -2077,7 +2307,14 @@ public:
         Type *ResultTy = LI->getType();
         if (ResultTy->isVectorTy()) {
           FunctionType *FT = FunctionType::get(ResultTy, {I64}, false);
-          FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+          FunctionCallee Stub;
+          if (R.Backing) {
+            StringRef ImportName = backingImportName(R.Stub);
+            if (ImportName.empty()) reject(LI, "INVALID_BACKING_RAW_IMPORT_NAME");
+            Stub = addWasmImport(M, R.Stub, "kwfex_backing_raw", ImportName, FT);
+          } else {
+            Stub = M.getOrInsertFunction(R.Stub, FT);
+          }
           Value *VA = B.CreatePtrToInt(LI->getPointerOperand(), I64, "kwfex.gva.addr");
           Value *Raw = B.CreateCall(Stub, {VA}, "kwfex.gva.raw.load.v128");
           LI->replaceAllUsesWith(Raw);
@@ -2087,7 +2324,14 @@ public:
         const bool Is64 = R.Stub.find("_u64") != std::string::npos;
         FunctionType *FT = FunctionType::get(Is64 ? I64 : I32,
                                              {I64}, false);
-        FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+        FunctionCallee Stub;
+        if (R.Backing) {
+          StringRef ImportName = backingImportName(R.Stub);
+          if (ImportName.empty()) reject(LI, "INVALID_BACKING_RAW_IMPORT_NAME");
+          Stub = addWasmImport(M, R.Stub, "kwfex_backing_raw", ImportName, FT);
+        } else {
+          Stub = M.getOrInsertFunction(R.Stub, FT);
+        }
         Value *VA = B.CreatePtrToInt(LI->getPointerOperand(), I64, "kwfex.gva.addr");
         Value *Raw = B.CreateCall(Stub, {VA}, "kwfex.gva.raw.load");
         Value *Replacement = Raw;
@@ -2105,7 +2349,14 @@ public:
         Type *StoreTy = ValueToStore->getType();
         if (StoreTy->isVectorTy()) {
           FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, StoreTy}, false);
-          FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+          FunctionCallee Stub;
+          if (R.Backing) {
+            StringRef ImportName = backingImportName(R.Stub);
+            if (ImportName.empty()) reject(SI, "INVALID_BACKING_RAW_IMPORT_NAME");
+            Stub = addWasmImport(M, R.Stub, "kwfex_backing_raw", ImportName, FT);
+          } else {
+            Stub = M.getOrInsertFunction(R.Stub, FT);
+          }
           Value *VA = B.CreatePtrToInt(SI->getPointerOperand(), I64, "kwfex.gva.addr");
           B.CreateCall(Stub, {VA, ValueToStore});
           SI->eraseFromParent();
@@ -2124,7 +2375,14 @@ public:
         else if (Bits < 32)
           ValueToStore = B.CreateZExt(ValueToStore, I32, "kwfex.gva.store.extend");
         FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, ArgTy}, false);
-        FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+        FunctionCallee Stub;
+        if (R.Backing) {
+          StringRef ImportName = backingImportName(R.Stub);
+          if (ImportName.empty()) reject(SI, "INVALID_BACKING_RAW_IMPORT_NAME");
+          Stub = addWasmImport(M, R.Stub, "kwfex_backing_raw", ImportName, FT);
+        } else {
+          Stub = M.getOrInsertFunction(R.Stub, FT);
+        }
         Value *VA = B.CreatePtrToInt(SI->getPointerOperand(), I64, "kwfex.gva.addr");
         B.CreateCall(Stub, {VA, ValueToStore});
         SI->eraseFromParent();
@@ -2135,6 +2393,32 @@ public:
       MemIntrinsic *MI = R.Inst;
       IRBuilder<> B(MI);
       Value *Dest = B.CreatePtrToInt(MI->getRawDest(), I64, "kwfex.gva.bulk.dest");
+      if (R.Backing) {
+        Value *Length32 = narrowBackingLength(MI->getLength(), B, MI);
+        StringRef ImportName = backingImportName(R.Stub);
+        if (ImportName.empty()) reject(MI, "INVALID_BACKING_BULK_IMPORT_NAME");
+        if (R.IsFill) {
+          auto *MS = cast<MemSetInst>(MI);
+          Value *Fill = B.CreateZExt(MS->getValue(), I32,
+                                     "kwfex.backing.bulk.fill");
+          FunctionType *FT = FunctionType::get(Type::getVoidTy(C),
+                                                {I64, I32, I32}, false);
+          FunctionCallee Stub = addWasmImport(
+              M, R.Stub, "kwfex_backing_raw", ImportName, FT);
+          B.CreateCall(Stub, {Dest, Fill, Length32});
+        } else {
+          auto *MT = cast<MemTransferInst>(MI);
+          Value *Source = B.CreatePtrToInt(MT->getRawSource(), I64,
+                                           "kwfex.backing.bulk.source");
+          FunctionType *FT = FunctionType::get(Type::getVoidTy(C),
+                                                {I64, I64, I32}, false);
+          FunctionCallee Stub = addWasmImport(
+              M, R.Stub, "kwfex_backing_raw", ImportName, FT);
+          B.CreateCall(Stub, {Dest, Source, Length32});
+        }
+        MI->eraseFromParent();
+        continue;
+      }
       Value *Length = MI->getLength();
       if (Length->getType() != I64) {
         auto *LenTy = dyn_cast<IntegerType>(Length->getType());
@@ -2163,6 +2447,9 @@ public:
     uint64_t GuestFpLoads = 0, GuestFpStores = 0;
     uint64_t GuestF32Loads = 0, GuestF64Loads = 0, GuestF32Stores = 0, GuestF64Stores = 0;
     uint64_t GuestV128Loads = 0, GuestV128Stores = 0, GuestBulkCopies = 0, GuestBulkFills = 0;
+    uint64_t BackingLoads = 0, BackingStores = 0;
+    uint64_t BackingV128Loads = 0, BackingV128Stores = 0;
+    uint64_t BackingBulkCopies = 0, BackingBulkFills = 0;
     for (const FunctionStats &F : Stats) {
       GuestFpLoads += F.GuestFpLoads;
       GuestFpStores += F.GuestFpStores;
@@ -2174,6 +2461,12 @@ public:
       GuestV128Stores += F.GuestV128Stores;
       GuestBulkCopies += F.GuestBulkCopies;
       GuestBulkFills += F.GuestBulkFills;
+      BackingLoads += F.BackingLoads;
+      BackingStores += F.BackingStores;
+      BackingV128Loads += F.BackingV128Loads;
+      BackingV128Stores += F.BackingV128Stores;
+      BackingBulkCopies += F.BackingBulkCopies;
+      BackingBulkFills += F.BackingBulkFills;
     }
     errs() << "KWFEX_GUESTVA_LOWERED functions=" << Stats.size()
            << " accesses=" << Rewrites.size() << " guest_pointer_bits=64"
@@ -2184,7 +2477,13 @@ public:
            << "KWFEX_GUESTVA_EXTENDED v128_loads=" << GuestV128Loads
            << " v128_stores=" << GuestV128Stores
            << " memory_copies=" << GuestBulkCopies
-           << " memory_fills=" << GuestBulkFills << "\n";
+           << " memory_fills=" << GuestBulkFills << "\n"
+           << "KWFEX_GUESTVA_BACKING_LOWERED loads=" << BackingLoads
+           << " stores=" << BackingStores
+           << " v128_loads=" << BackingV128Loads
+           << " v128_stores=" << BackingV128Stores
+           << " memory_copies=" << BackingBulkCopies
+           << " memory_fills=" << BackingBulkFills << "\n";
     return PreservedAnalyses::none();
   }
 };
@@ -2212,7 +2511,11 @@ extern "C" LLVM_ATTRIBUTE_WEAK KwfexPassPluginLibraryInfo llvmGetPassPluginInfo(
                     return true;
                   }
                   if (Name == "kwfex-guestva-hoist-page-slice") {
-                    MPM.addPass(GuestVaHoistPageSlicePass());
+                    MPM.addPass(GuestVaHoistPageSlicePass(false));
+                    return true;
+                  }
+                  if (Name == "kwfex-guestva-hoist-page-slice-vector") {
+                    MPM.addPass(GuestVaHoistPageSlicePass(true));
                     return true;
                   }
                   return false;

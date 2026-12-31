@@ -187,8 +187,8 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
   const metadata = {
     schema: "kwfex.c1-c2-wine-mode-d.v1",
     variant,
-    z3_artifact_id: 18321714090,
-    z3_commit: "e0aedf34ed56ec34eb1c4afa00113ab0c4a5b658",
+    z3_artifact_id: 18324027521,
+    z3_commit: "88315f9c7ef63ff4f9c2424b720166a758e92af3",
     profile: "up64",
     backing_memory: {
       address: "i64",
@@ -1300,6 +1300,17 @@ const wineAutoSimdVectorMemoryOps = Number(readFileSync(
   `${outDir}/wine-auto-hoist-simd-vector-memory-ops.txt`, "utf8").trim());
 ensure(Number.isSafeInteger(wineAutoSimdVectorMemoryOps) && wineAutoSimdVectorMemoryOps >= 0,
        "Wine SIMD vector-memory-op count is missing or invalid");
+const wineAutoSimdLowering = JSON.parse(readFileSync(
+  `${outDir}/wine-auto-hoist-simd-provenance.json`, "utf8"));
+const wineAutoSimdBackingCounts = {
+  v128_loads: wineAutoSimdLowering.totals.backing_raw_v128_loads,
+  v128_stores: wineAutoSimdLowering.totals.backing_raw_v128_stores,
+  memory_copies: wineAutoSimdLowering.totals.backing_raw_memory_copies,
+  memory_fills: wineAutoSimdLowering.totals.backing_raw_memory_fills,
+};
+ensure(Object.values(wineAutoSimdBackingCounts).every((count) =>
+  Number.isSafeInteger(count) && count >= 0),
+  "Wine SIMD backing lowering counts are missing or invalid");
 if (wineAutoSimdVectorMemoryOps > 0) {
   for (const [label, report] of [["UP64", wineAutoSimd.d64Report],
                                  ["UP32", wineAutoSimd.d32Report]]) {
@@ -1417,9 +1428,9 @@ const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
     pr: 115,
-    commit: "e0aedf34ed56ec34eb1c4afa00113ab0c4a5b658",
-    artifact_id: 18321714090,
-    artifact_digest: "sha256:e8cb8852547499097bd1cf2b8c0c02faf350d814438f9ad61928ddb5fad7aba6",
+    commit: "88315f9c7ef63ff4f9c2424b720166a758e92af3",
+    artifact_id: 18324027521,
+    artifact_digest: "sha256:e853834d2f85df42398168847caad10e405afea72321f58b19889f37e7fef422",
     up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
     up64_layout_sha256: sha256(readFileSync(up64LayoutPath)),
   },
@@ -1489,6 +1500,7 @@ const report = {
   wine_auto_hoist_simd: {
     parity: wineAutoSimdParity,
     vector_memory_ops: wineAutoSimdVectorMemoryOps,
+    backing_raw_lowering: wineAutoSimdBackingCounts,
     vectorization_status: wineAutoSimdVectorMemoryOps > 0 ? "emitted" : "not_emitted",
     fallback_parity: "code_flag,cow_ro,same_physical_alias",
     bench_label: "v8_mock_tlb_microbench_only",
