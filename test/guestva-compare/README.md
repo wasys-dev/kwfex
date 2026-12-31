@@ -12,14 +12,15 @@ This directory contains a CI-only verifier for pinned live Linux traces and late
 
 ## Frozen live inputs
 
-The workflow pins two same-repository `wasys-dev/kwfex` artifacts by run, artifact ID, name, and ZIP digest:
+The workflow pins three same-repository `wasys-dev/kwfex` artifacts by run, artifact ID, name, and ZIP digest:
 
 | Evidence | Commit | Run / job | Artifact | Classification |
 | --- | --- | --- | --- | --- |
 | PR #96 A/B/C GuestVA baseline | `68c381dad47320701a1bb7d0bb6f439f4e0dc3b0` | `52845864349` / `163590893259` | `18280791247`, `fastmem-fex-mm-c37115ba5e157d4e27be8b53678d4a52a2740a6d`, `sha256:3ff98b0d5944671b45de7732cd199d580ee69fc0550f55688f67c1a9e17fd924` | live UP32 and UP64; stock/mixed/rewritten byte parity |
-| PR #112 Wine 11 diagnostic control | `4eef34f922d7fb99e064cb055da6c283bef3079a` | `52882072724` / `163713492126` | `18296491824`, `wine-win32u-abi10-up64-b28a81f74a2928da9c2d589c2feeea62e80489ac`, `sha256:39d1951f6584da1d4a335e2c88eb805316e57dff65526ab8eaa9d7c045de86c8` | live UP64; five exact-output cases; 5 staged calls, 0 direct inline hits |
+| PR #112 Wine 11 diagnostic control | `4eef34f922d7fb99e064cb055da6c283bef3079a` | `52882072724` / `163713492126` | `18296491824`, `wine-win32u-abi10-up64-b28a81f74a2928da9c2d589c2feeea62e80489ac`, `sha256:39d1951f6584da1d4a335e2c88eb805316e57dff65526ab8eaa9d7c045de86c8` | live UP64; six result markers (five successful dispatches plus one expected overlap rejection); 5 staged calls, 0 direct inline hits |
+| PR #112 current post-fault-restart trace | `0bb32f53c0c9ca4dae86ac1ae181df8b6aedbc29` | `52895116776` / `163756988811` | `18301139242`, `wine-win32u-abi10-up64-2cc4182091a08919691439b5ba65281d94d8fa7a`, `sha256:2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8` | live UP64; 5 successful dispatches, explicit 0 x86 fallback calls, 0 direct inline hits |
 
-The #112 `stageChunkCrossings=275` field stays separate. It is not treated as C. Its five reported hits are staged results because the direct view was unavailable for the memory64 kernel and wasm32 probe module.
+The frozen #112 `stageChunkCrossings=275` field stays separate. It is not treated as C. Its five reported hits are staged results because the direct view was unavailable for the memory64 kernel and wasm32 probe module. The current post-fault-restart trace is parsed independently; it reports six result markers (five successful dispatches plus one expected overlap rejection), five staging calls, five probe calls, `x86FallbackCalls=0`, `fastmemDirectViewAvailable=false`, `fastmemSpanHits=0`, and 775 stage chunk crossings (also not C). That artifact has no genuine D evidence.
 
 Structural-only references are included in the generated report but never merged into `liveLinuxBaselines`: C1 #116 artifact `18298883939`, Z3 #115 artifact `18299622906`, and H3 #111 artifact `18299083664`.
 

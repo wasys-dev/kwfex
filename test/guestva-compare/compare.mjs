@@ -39,6 +39,18 @@ const LIVE_BASELINES = [
 	},
 ];
 
+const LATEST_Z2_LIVE = {
+	name: "z2-post-fault-restart-live",
+	repository: "wasys-dev/kwfex",
+	pullRequest: 112,
+	commit: "0bb32f53c0c9ca4dae86ac1ae181df8b6aedbc29",
+	runId: "52895116776",
+	jobId: "163756988811",
+	artifactId: "18301139242",
+	artifactName: "wine-win32u-abi10-up64-2cc4182091a08919691439b5ba65281d94d8fa7a",
+	artifactSha256: "2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8",
+};
+
 const STRUCTURAL_ONLY = [
 	{ owner: "C1", pullRequest: 116, commit: "b596d620892515538e179551776f87c0a03420f3", artifactId: "18298883939", liveLinuxIntegration: false, class: "ordinary-C LLVM-marked Wasm and provenance report" },
 	{ owner: "Z3", pullRequest: 115, commit: "be42b506", artifactId: "18299622906", liveLinuxIntegration: false, class: "generic inline-paged FastMem D emitter and two-slot MRU" },
@@ -146,7 +158,7 @@ function parseFexBaseline(root) {
 	return { widths, inputDigests: digests };
 }
 
-function parseWine11(root) {
+function parseWine11(root, { latestZ2 = false } = {}) {
 	const statsByArm = Object.fromEntries(["stock", "mixed", "fastmem_probe"].map((arm) => [arm, parseJson(join(root, `${arm}-stats.json`))]));
 	const exits = Object.fromEntries(["stock", "mixed", "fastmem_probe"].map((arm) => [arm, parseJson(join(root, `${arm}-exit.json`))]));
 	const outputs = {};
@@ -169,14 +181,20 @@ function parseWine11(root) {
 		return [arm, { exactCaseOutputParity: parity, cases: paired.length }];
 	}));
 	const cleanHalts = Object.fromEntries(Object.entries(exits).map(([arm, exit]) => [arm, isCleanHalt(exit)]));
-	const outputValid = Object.values(outputs).every((rows) => rows.length === 5 && rows.every((row) => row.ok === true && row.expected === true && shaPattern.test(row.bytesDigest ?? "")));
+	const outputValid = Object.values(outputs).every((rows) => rows.length === 6 && rows.every((row) => row.ok === row.expected && shaPattern.test(row.bytesDigest ?? "")));
 	const probe = statsByArm.fastmem_probe;
+	const dispatchCalls = Number(probe.calls ?? probe.dispatchAttempts ?? 0);
+	const stagedCalls = Number(probe.mixedStagedFallbacks ?? probe.mixedStagingCalls ?? 0);
 	if (Object.values(cleanHalts).some((halted) => !halted) || !outputValid || Object.values(outputParity).some((row) => !row.exactCaseOutputParity) ||
-		probe.calls !== 5 || probe.fastmemProbeCalls !== 5 || probe.fastmemDirectViewAvailable !== false || probe.fastmemSpanHits !== 0 || probe.mixedStagedFallbacks !== 5) {
-		throw new Error("frozen #112 Wine 11 artifact failed five-case byte-output parity or clean-halt verification");
+		dispatchCalls !== 5 || probe.fastmemProbeCalls !== 5 || probe.fastmemDirectViewAvailable !== false || probe.fastmemSpanHits !== 0 || stagedCalls !== 5 ||
+		(latestZ2 && probe.x86FallbackCalls !== 0)) {
+		throw new Error("#112 Wine 11 artifact failed six-marker expected-result parity or clean-halt verification");
 	}
 	return {
 		profile: "UP64",
+		sourceRevision: latestZ2 ? LATEST_Z2_LIVE.commit : LIVE_BASELINES[1].commit,
+		policy: probe.policy ?? null,
+		guestFlavor: probe.flavor ?? null,
 		memoryWidth: probe.kernelMemoryKind === "memory64" ? 64 : probe.kernelMemoryKind === "memory32" ? 32 : null,
 		workloadId: "wine11-win32u-alphablend-probe",
 		runtimeScope: probe.runtimeScope,
@@ -190,18 +208,20 @@ function parseWine11(root) {
 				arm,
 				cleanHalt: isCleanHalt(exit),
 				exit,
-				calls: stats.calls,
-				reportedHits: stats.hits,
+				dispatchCalls: stats.calls ?? stats.dispatchAttempts ?? null,
+				reportedHitsAreNotD: stats.hits ?? null,
 				fastmemDirectViewAvailable: stats.fastmemDirectViewAvailable,
 				fastmemDirectViewReason: stats.fastmemDirectViewReason ?? null,
 				fastmemProbeCalls: stats.fastmemProbeCalls,
 				fastmemSpanHits: stats.fastmemSpanHits,
-				stagedFallbackCalls: stats.mixedStagedFallbacks,
+				stagedFallbackCalls: stats.mixedStagedFallbacks ?? stats.mixedStagingCalls ?? null,
 				stagedGuestVaBytes: Number(stats.gvaReadBytes ?? 0) + Number(stats.gvaWriteBytes ?? 0),
 				checkedCrossings: { value: null, reason: "stageChunkCrossings is not a checked-crossing counter" },
 				genuineInlinePagedHits: stats.fastmemDirectViewAvailable === true ? Number(stats.fastmemSpanHits ?? 0) : 0,
 				inlineHitClassification: stats.fastmemDirectViewAvailable === true && Number(stats.fastmemSpanHits ?? 0) > 0 ? "direct-view counter present" : "no genuine inline paged hits evidenced",
 				stageChunkCrossingsReportedSeparately: stats.stageChunkCrossings ?? null,
+				x86FallbackCalls: stats.x86FallbackCalls ?? null,
+				wasmBlendCommits: stats.wasmBlendCommits ?? null,
 				gvaReadCalls: stats.gvaReadCalls ?? null,
 				gvaWriteCalls: stats.gvaWriteCalls ?? null,
 				gvaFaultCalls: stats.gvaFaultCalls ?? null,
@@ -311,6 +331,8 @@ function compareCandidateGroups(rows) {
 
 const fex = parseFexBaseline(fexDir);
 const wine11 = parseWine11(up64Dir);
+const z2CurrentDir = args.get("--z2-current-dir") ? resolve(args.get("--z2-current-dir")) : null;
+const z2Current = z2CurrentDir ? parseWine11(z2CurrentDir, { latestZ2: true }) : null;
 const candidates = loadCandidateRecords(candidateDir);
 
 const candidateArtifactManifest = candidateManifestPath && existsSync(candidateManifestPath)
@@ -327,6 +349,7 @@ const report = {
 	liveLinuxBaselines: LIVE_BASELINES,
 	frozenFexMm: { liveLinuxIntegration: true, ...fex },
 	frozenWine11Diagnostic: { liveLinuxIntegration: true, ...wine11 },
+	latestZ2Post155Live: z2Current ? { liveLinuxIntegration: true, artifact: LATEST_Z2_LIVE, ...z2Current } : null,
 	structuralOnly: STRUCTURAL_ONLY,
 	candidateArtifactManifest,
 	additionalCandidateArtifacts: acceptedCandidates,

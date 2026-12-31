@@ -60,6 +60,11 @@ jobs:
             "wine-win32u-abi10-up64-b28a81f74a2928da9c2d589c2feeea62e80489ac" \
             "sha256:39d1951f6584da1d4a335e2c88eb805316e57dff65526ab8eaa9d7c045de86c8" \
             "$RUNNER_TEMP/guestva-pinned-wine11"
+          download_pinned \
+            "52895116776" "18301139242" \
+            "wine-win32u-abi10-up64-2cc4182091a08919691439b5ba65281d94d8fa7a" \
+            "sha256:2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8" \
+            "$RUNNER_TEMP/guestva-current-z2"
           mkdir -p "$RUNNER_TEMP/guestva-candidates"
           printf '[]\n' > "$RUNNER_TEMP/guestva-candidates/artifact-manifest.json"
 
@@ -113,6 +118,7 @@ jobs:
           node test/guestva-compare/compare.mjs \
             --fex-dir "$RUNNER_TEMP/guestva-pinned-fex" \
             --up64-dir "$RUNNER_TEMP/guestva-pinned-wine11" \
+            --z2-current-dir "$RUNNER_TEMP/guestva-current-z2" \
             --candidate-dir "$RUNNER_TEMP/guestva-candidates" \
             --candidate-manifest "$RUNNER_TEMP/guestva-candidates/artifact-manifest.json" \
             --out "$RUNNER_TEMP/guestva-compare-report/report.json"
