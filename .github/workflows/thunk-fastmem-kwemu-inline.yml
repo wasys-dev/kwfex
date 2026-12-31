@@ -26,12 +26,12 @@ jobs:
       UNKERNEL_PIN: '242405bba3ba617b63044c03e6d7d8ce53bf82f1'
       PR96_PIN: '68c381dad47320701a1bb7d0bb6f439f4e0dc3b0'
       TOOLING_PIN: '7ea1185f44b91742163440ef03e5a167420c6adb'
-      Z3_RUN_PIN: '52956291865'
-      Z3_RUN_MERGE_PIN: '0bf5368253d92c24eeb7bfbc68bc820405507337'
-      Z3_ADAPTER_RUN_PIN: '52956291859'
-      Z3_ARTIFACT_ID: '18325563472'
-      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-c06ebe4198805c560467a3dcade64912d2662f6d'
-      Z3_ARTIFACT_DIGEST: 'sha256:d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b'
+      Z3_RUN_PIN: '52981641371'
+      Z3_RUN_MERGE_PIN: 'd9eafff577f49c307198161d9bc6495befc7d81d'
+      Z3_ADAPTER_RUN_PIN: '52981641471'
+      Z3_ARTIFACT_ID: '18337550362'
+      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-c1632a29c5f53451825423cf7be06d18b075b0cb'
+      Z3_ARTIFACT_DIGEST: 'sha256:5aeae4d40df43d272f165f254c96f5a9334205b6a78c573876ce7010b7c2499f'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -109,8 +109,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52956291865'
-          name: thunk-fastmem-inline-c06ebe4198805c560467a3dcade64912d2662f6d
+          run-id: '52981641371'
+          name: thunk-fastmem-inline-c1632a29c5f53451825423cf7be06d18b075b0cb
           path: inputs/z3
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
@@ -126,6 +126,7 @@ jobs:
           )
           test -s inputs/z3/out/pr92_raw.wasm
           test -s inputs/z3/out/pr92_mode_c.wasm
+          test -s inputs/z3/thunk/fastmem-fex/inline/kwfex_guestva_group_e.h
           test -s inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
           test -s inputs/z3/thunk/fastmem-fex/inline/tlb_layout_v1.json
           test -s inputs/z3/thunk/fastmem-fex/inline/tlb_layout_up32_v1.json
@@ -268,6 +269,35 @@ jobs:
           }
           build_guest 1
           build_guest 2
+          gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I vendor/pr96/thunk/fastmem-fex/mm \
+            thunk/fastmem-fex/kwemu-inline/group_e_live_guest.c \
+            -o "$RUNNER_TEMP/group-e-init"
+          mkdir -p "$RUNNER_TEMP/group-e-app/dev"
+          install -m755 "$RUNNER_TEMP/group-e-init" "$RUNNER_TEMP/group-e-app/init"
+          (cd "$RUNNER_TEMP/group-e-app" && fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > "$RUNNER_TEMP/init-group-e.cpio")
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror -DKWFEX_GROUP_E_CHECKED=1 \
+            -c thunk/fastmem-fex/kwemu-inline/group_e_live.c \
+            -o "$RUNNER_TEMP/group-e-live-checked.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 --export=kwfex_group_e_fill_u32 \
+            "$RUNNER_TEMP/group-e-live-checked.o" \
+            -o results/group-e-live-checked.wasm
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror \
+            -I inputs/z3/thunk/fastmem-fex/inline \
+            -c thunk/fastmem-fex/kwemu-inline/group_e_live.c \
+            -o "$RUNNER_TEMP/group-e-live.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 --export=kwfex_group_e_fill_u32 \
+            "$RUNNER_TEMP/group-e-live.o" \
+            -o "$RUNNER_TEMP/group-e-live-raw.wasm"
       - name: Boot checked C and real current-CPU inline D (UP64 first, UP32 independent)
         timeout-minutes: 75
         run: |
@@ -305,6 +335,24 @@ jobs:
               "$PWD/inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs" \
               "$layout_template" "$RUNNER_TEMP/emitted-$profile" |
               tee "results/layout-$profile.txt"
+            node inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs \
+              "$RUNNER_TEMP/group-e-live-raw.wasm" \
+              --tlb-layout "$RUNNER_TEMP/emitted-$profile/$profile-tlb-layout.json" \
+              --emit-page-slice --max-span-pages 16 --counters \
+              --out-d "results/group-e-live-d-$profile.wasm" \
+              --report "results/group-e-live-report-$profile.json" |
+              tee "results/group-e-live-emit-$profile.txt"
+            jq -e '.d.mode == "D" and .d.emitPageSliceHelpers == true and .d.maxSpanPages == 16 and .d.rawPageSliceImportsLowered >= 2 and .d.backingRawImportsLowered >= 1' \
+              "results/group-e-live-report-$profile.json" >/dev/null
+            jq -e '.c.mode == "C"' \
+              "results/group-e-live-report-$profile.json" >/dev/null
+            if [[ "$width" == 64 ]]; then
+              wasm-validate --enable-memory64 --enable-multi-memory \
+                "results/group-e-live-d-$profile.wasm"
+            else
+              wasm-validate --enable-multi-memory \
+                "results/group-e-live-d-$profile.wasm"
+            fi
             cp "$RUNNER_TEMP/emitted-$profile/pr92_mode_c.wasm" \
               "results/pr92_mode_c-$profile.wasm"
             cp "$RUNNER_TEMP/emitted-$profile/pr92_mode_d.wasm" \
@@ -433,11 +481,51 @@ jobs:
             results/boot-32-checked-resident-quiet.out \
             results/boot-32-inline-resident-quiet.out up32 \
             | tee -a results/quiet-timing-summary.txt
+          for width in 64 32; do
+            profile="up$width"
+            for mode in c d; do
+              if [[ "$mode" == c ]]; then
+                main_module="$PWD/inputs/z3/out/pr92_mode_c.wasm"
+                group_module="$PWD/results/group-e-live-checked.wasm"
+                arm=checked
+              else
+                main_module="$PWD/results/pr92_mode_d-$profile.wasm"
+                group_module="$PWD/results/group-e-live-d-$profile.wasm"
+                arm=inline
+              fi
+              log="results/group-e-$width-$arm"
+              NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+              KWFEX_INLINE_MODE="$mode" \
+              KWFEX_INLINE_REUSE_INSTANCE=0 \
+              KWFEX_INLINE_PROFILE="$profile" \
+              KWFEX_INLINE_MODULE_PATH="$main_module" \
+              KWFEX_INLINE_GROUP_E_MODULE_PATH="$group_module" \
+              timeout 240 node "$UNKERNEL/js/cli.ts" \
+                --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+                --initrd "$RUNNER_TEMP/init-group-e.cpio" \
+                --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+                </dev/null >"$log.out" 2>"$log.err" || {
+                  tail -n 100 "$log.out" "$log.err"
+                  exit 1
+                }
+              cat "$log.err" >> "$log.out"
+              grep -F 'KWFEX_GROUP_E_LIVE_PASS rounds=64 bytes_per_round=65536' "$log.out"
+              grep -F 'kernel exited: halt (code 0)' "$log.out"
+              grep -F "KWFEX_GROUP_E_HOST_SUMMARY mode=$mode profile=$profile " "$log.out"
+              echo "KWFEX_GROUP_E_CLOSED width=$width arm=$arm code=0 kind=halt reason=halt"
+            done
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_group_e_live.mjs \
+            results/group-e-64-checked.out results/group-e-64-inline.out up64 \
+            results/group-e-32-checked.out results/group-e-32-inline.out up32 \
+            results/group-e-live-trace.json | tee results/group-e-live-summary.txt
           cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/quiet-timing-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/group-e-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
           sha256sum inputs/stock/kernel*.wasm inputs/z3/out/pr92_raw.wasm \
             inputs/z3/out/pr92_mode_c.wasm results/pr92_mode_c-*.wasm \
             results/pr92_mode_d-*.wasm results/candidate-kernel*.wasm \
+            results/group-e-live-d-*.wasm results/group-e-live-checked.wasm \
             > results/all-kernel-module-sha256.txt
       - uses: actions/upload-artifact@v4
         if: always()

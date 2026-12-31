@@ -22,6 +22,8 @@ assert.ok(quietTimingSetting === '0' || quietTimingSetting === '1',
 const quietTimingEnabled = quietTimingSetting === '1';
 assert.ok(!quietTimingEnabled || reuseInstance,
   'quiet timing requires the resident-instance path');
+const groupEModulePath = process.env.KWFEX_INLINE_GROUP_E_MODULE_PATH ?? null;
+const GROUP_E_COMMAND = 0x4b57464547525045n;
 
 const moduleBytes = readFileSync(modulePath);
 const moduleSha256 = createHash('sha256').update(moduleBytes).digest('hex');
@@ -145,6 +147,12 @@ else {
 const dBackingImport = mode === 'd'
   ? memoryImports.find((item) => `${item.module}.${item.name}` === backingImportName)
   : null;
+const groupEModule = groupEModulePath
+  ? new WebAssembly.Module(readFileSync(groupEModulePath)) : null;
+const groupEImports = groupEModule
+  ? WebAssembly.Module.imports(groupEModule) : [];
+const groupEMemoryImports = groupEModule
+  ? importedMemories(readFileSync(groupEModulePath)) : [];
 
 const requiredExports = [
   'memory',
@@ -236,6 +244,8 @@ const dispatchEvents = [];
 const quietTimingProof = Object.fromEntries([1, 2].map((op) => [String(op), {
   dispatches: 0,
   completed: 0,
+  outputPublishes: 0,
+  intermediateOutputPublishesSkipped: 0,
   lastOccurrence: 0,
   inlineStatsBefore: null,
   outputBytes: 0,
@@ -270,6 +280,7 @@ const quietTimingProof = Object.fromEntries([1, 2].map((op) => [String(op), {
   tlbPrebindHostNs: 0n,
 }]));
 const guestAccessNames = new Set([
+  'kwfex_gva_check_write_v1',
   'kwfex_gva_load_u8_v1', 'kwfex_gva_load_u16_v1',
   'kwfex_gva_load_u32_v1', 'kwfex_gva_load_u64_v1',
   'kwfex_gva_store_u8_v1', 'kwfex_gva_store_u16_v1',
@@ -478,6 +489,8 @@ function bindingFailure(reason) {
 
 function makeGuestImports() {
   const guestva = {
+    check_write: (va, length) => kernelExport('kwfex_gva_check_write_v1',
+      [active.cpu, address(va), u32(length)]),
     load_u8: (va) => kernelExport('kwfex_gva_load_u8_v1',
       [active.cpu, address(va)]),
     load_u16: (va) => kernelExport('kwfex_gva_load_u16_v1',
@@ -514,6 +527,176 @@ function makeGuestImports() {
     };
   }
   return guestva;
+}
+
+function instantiateGroupE(kernel, memory) {
+  assert.ok(groupEModule, 'Group E module path is not configured');
+  const importNames = groupEImports.map((item) => `${item.module}.${item.name}`);
+  assert.ok(!importNames.some((name) => name.startsWith('kwfex_guestva_raw.') ||
+    name.startsWith('kwfex_backing_raw.')),
+  'Group E raw imports were not lowered by the pinned emitter');
+  if (mode === 'c') {
+    assert.ok(importNames.includes('kwfex_guestva.check_write') &&
+      importNames.includes('kwfex_guestva.store_u64'),
+    'Group E C module lacks checked preflight or checked stores');
+  }
+  const importObject = { kwfex_guestva: makeGuestImports() };
+  let privateMemory = null;
+  if (mode === 'd') {
+    const backing = groupEMemoryImports.find((item) =>
+      `${item.module}.${item.name}` === backingImportName);
+    assert.ok(backing, 'Group E D module lacks the pinned kernel backing import');
+    assert.ok(groupEMemoryImports.length === 1 || groupEMemoryImports.length === 2,
+      'Group E D memory import count is outside approved V1.1 layouts');
+    assert.equal(backing.memory64, profile === 'up64',
+      'Group E D backing memory width differs from live kernel');
+    assert.equal(backing.shared, active.layout.backing_shared,
+      'Group E D backing memory sharedness differs from live kernel');
+    importObject[backing.module] ??= Object.create(null);
+    importObject[backing.module][backing.name] = memory;
+    if (groupEMemoryImports.length === 2) {
+      const privateImport = groupEMemoryImports.find((item) => item !== backing);
+      assert.ok(privateImport, 'Group E D private memory import is ambiguous');
+      const asMemoryNumber = (value, label) => {
+        const number = Number(value);
+        assert.ok(Number.isSafeInteger(number) && number >= 0,
+          `${label} exceeds WebAssembly.Memory limits`);
+        return number;
+      };
+      privateMemory = new WebAssembly.Memory({
+        initial: privateImport.memory64 ? privateImport.minimum
+          : asMemoryNumber(privateImport.minimum, 'Group E private minimum'),
+        ...(privateImport.maximum === null ? {} : {
+          maximum: privateImport.memory64 ? privateImport.maximum
+            : asMemoryNumber(privateImport.maximum, 'Group E private maximum'),
+        }),
+        ...(privateImport.shared ? { shared: true } : {}),
+        ...(privateImport.memory64 ? { address: 'i64' } : {}),
+      });
+      importObject[privateImport.module] ??= Object.create(null);
+      importObject[privateImport.module][privateImport.name] = privateMemory;
+    }
+  }
+  const body = new WebAssembly.Instance(groupEModule, importObject);
+  assert.equal(typeof body.exports.kwfex_group_e_fill_u32, 'function',
+    'Group E module lacks the live fill export');
+  assert.ok(body.exports.memory instanceof WebAssembly.Memory,
+    'Group E module does not expose private memory');
+  if (mode === 'd') {
+    for (const name of ['kwfex_inline_layout_info', 'kwfex_inline_bind_tlb',
+      'kwfex_inline_unbind_tlb', 'kwfex_inline_reset_stats',
+      'kwfex_inline_stats'])
+      assert.equal(typeof body.exports[name], 'function',
+        `Group E D module lacks ${name}`);
+    const info = body.exports.kwfex_inline_layout_info;
+    const privateMemIdx = info(0);
+    const backingMemIdx = info(1);
+    assert.ok((privateMemIdx === 1 && backingMemIdx === 0) ||
+      (privateMemIdx === 0 && backingMemIdx === 1),
+    'Group E D memory index order is not an approved V1.1 layout');
+    assert.equal(info(2), profile === 'up64' ? 1 : 0,
+      'Group E D backing width differs from kernel profile');
+    assert.equal(info(3), 12, 'Group E D page shift mismatch');
+    assert.equal(info(4), 16384, 'Group E D TLB entry count mismatch');
+    assert.equal(info(5), active.layout.backing_shared ? 1 : 0,
+      'Group E D sharedness differs from live backing memory');
+    const backing = groupEMemoryImports.find((item) =>
+      `${item.module}.${item.name}` === backingImportName);
+    assert.ok(backing && backing.index === backingMemIdx,
+      'Group E D binary backing-memory index differs from attestation');
+    assert.notStrictEqual(body.exports.memory, memory,
+      'Group E D private memory aliases kernel backing memory');
+    if (privateMemIdx === 0)
+      assert.strictEqual(body.exports.memory, privateMemory,
+        'Group E D imported-private memory identity mismatch');
+    active.dLayout = {
+      privateMemIdx,
+      backingMemIdx,
+      memory64: info(2) === 1,
+      shared: info(5) === 1,
+    };
+  }
+  return body;
+}
+
+function dispatchGroupE(kernel, memory, cpu, dstVaValue, fillValue,
+  wordCount, rounds) {
+  assert.ok(groupEModule, 'Group E sentinel arrived without a module path');
+  assert.equal(active, null, 'Group E dispatch reentered a live CPU binding');
+  const started = process.hrtime.bigint();
+  active = {
+    kernel, memory, backingMemory: memory, cpu, dLayout: null,
+    binding: null, outputSha256: null, smcWitness: null,
+    wasmExecNs: 0n, instanceSetupNs: 0n, tlbPrebindHostNs: 0n,
+  };
+  let unbindTlb = null;
+  try {
+    kernelExport('kwfex_gva_reset_v1', [cpu]);
+    active.layout = readLayout(kernel, memory);
+    const groupEBody = instantiateGroupE(kernel, memory);
+    if (mode === 'd') {
+      unbindTlb = groupEBody.exports.kwfex_inline_unbind_tlb;
+      prebindCurrentTlb(groupEBody);
+      groupEBody.exports.kwfex_inline_reset_stats();
+    }
+    const importsBefore = stats.guestAccessImports;
+    const bindingCallbacksBefore = stats.tlbBindingCallbacks;
+    const baseQueriesBefore = stats.tlbBaseQueries;
+    const wasmBeforeCall = active.wasmExecNs;
+    let status;
+    let operationWasmExecNs;
+    try {
+      status = timedWasmExec(() => groupEBody.exports.kwfex_group_e_fill_u32(
+        address(dstVaValue), u32(fillValue), u32(wordCount), u32(rounds))) >>> 0;
+      operationWasmExecNs = active.wasmExecNs - wasmBeforeCall;
+    } finally {
+      // The binding is dispatch-scoped even if an import throws or the Wasm
+      // operation rejects its preflight.
+      if (unbindTlb) {
+        const unbind = unbindTlb;
+        unbindTlb = null;
+        timedWasmExec(() => unbind());
+      }
+    }
+    const operationGuestVaImports = stats.guestAccessImports - importsBefore;
+    const operationTlbBindingCallbacks =
+      stats.tlbBindingCallbacks - bindingCallbacksBefore;
+    const operationTlbBaseQueries = stats.tlbBaseQueries - baseQueriesBefore;
+    const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+    assert.equal(requiredPageFault, 0,
+      'Group E dispatch unexpectedly requested a Linux page-fault restart');
+    const inlineStats = mode === 'd' ? {
+      pageSliceHits: u64(groupEBody.exports.kwfex_inline_stats(8)).toString(),
+      pageSliceMisses: u64(groupEBody.exports.kwfex_inline_stats(9)).toString(),
+    } : { pageSliceHits: '0', pageSliceMisses: '0' };
+    if (status === 0) stats.dispatchCompleted++;
+    else stats.statusFailures++;
+    const pageSliceHits = BigInt(inlineStats.pageSliceHits);
+    const summary = {
+      mode, profile, status, completed: status === 0,
+      bytesPerRound: 65536, rounds: u32(rounds),
+      pageSliceHits: inlineStats.pageSliceHits,
+      pageSliceHitsPerRound: u32(rounds) === 0 ? 0 :
+        Number(pageSliceHits) / u32(rounds),
+      pageSliceMisses: inlineStats.pageSliceMisses,
+      operationGuestVaImports,
+      operationTlbBindingCallbacks,
+      operationTlbBaseQueries,
+      operationWasmExecNs: operationWasmExecNs.toString(),
+      dispatchWasmExecNs: active.wasmExecNs.toString(),
+      dispatchWallNs: (process.hrtime.bigint() - started).toString(),
+      maxSpanPages: 16,
+    };
+    process.stderr.write(`KWFEX_GROUP_E_HOST_SUMMARY mode=${mode} profile=${profile} ${JSON.stringify(summary)}\n`);
+    return packed(status, status === 0 ? 65536 : 0);
+  } finally {
+    if (unbindTlb) {
+      const unbind = unbindTlb;
+      unbindTlb = null;
+      timedWasmExec(() => unbind());
+    }
+    active = null;
+  }
 }
 
 function instantiateForDispatch(kernel, memory) {
@@ -778,7 +961,7 @@ function collectInlineStats(exports) {
 }
 
 function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op,
-  { quietTimed = false, hashOutput = true } = {}) {
+  { quietTimed = false, hashOutput = true, publishOutput = true } = {}) {
   const outputBase = toIndex(bodyExports.kwfex_ft_out_base(), 'private output base');
   const capacity = bodyExports.kwfex_ft_out_cap() >>> 0;
   assert.ok(capacity >= 64 && capacity <= 0x100000,
@@ -806,6 +989,14 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op,
     'test output overlaps the disjoint inline store/read witness');
   assert.ok(outputBase + outputBytes <= bodyBytes.length,
     'private output outside private memory');
+  if (quietTimed && !publishOutput) {
+    // The guest timing loop reads only the final result header after all 64
+    // calls. Keep validating every private result, but avoid staging and
+    // copying 63 intermediate outputs that the guest cannot observe.
+    stats.outputBytes += outputBytes;
+    quietTimingProof[String(op)].intermediateOutputPublishesSkipped++;
+    return packed(0, outputBytes);
+  }
   const outputSlice = bodyBytes.subarray(outputBase, outputBase + outputBytes);
 
   const stagingWirePointer = u64(kernel.kwfex_gva_external_stage_v1());
@@ -818,6 +1009,7 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op,
     cpu, address(resultVa), outputBytes, stagingWirePointer);
   if ((status >>> 0) !== 0)
     return packed(GUEST_FAULT, 0);
+  if (quietTimed) quietTimingProof[String(op)].outputPublishes++;
   // Hash the exact private bytes just staged and synchronously committed by
   // copy_to_v1. resultVa is a guest VA, not an offset into memory.buffer.
   if (hashOutput)
@@ -948,6 +1140,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     stats.reentrancyRejects++;
     throw new Error('reentrant dispatch rejected while a CPU binding is active');
   }
+  if ((op >>> 0) === 1 && address(a0) === GROUP_E_COMMAND && groupEModule)
+    return dispatchGroupE(kernel, memory, cpu, a1, a2, a3, a4);
   const guestArgs = [address(a0), address(a1), address(a2), u32(a3), u32(a4), address(a5)];
   const operation = op >>> 0;
   const key = `${operation}:${address(a0)}:${address(a1)}:${address(a2)}:${address(a3)}:${address(a4)}:${address(a5)}:${address(resultVa)}`;
@@ -1095,7 +1289,11 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       result = packed(status, 0);
     } else {
       result = writeOutput(kernel, memory, cpu, resultVa, body.exports,
-        op >>> 0, { quietTimed, hashOutput: !quietTimed || occurrence === 65 });
+        op >>> 0, {
+          quietTimed,
+          hashOutput: !quietTimed || occurrence === 65,
+          publishOutput: !quietTimed || occurrence === 65,
+        });
     }
     const dispatchStatus = Number(result & 0xffffffffn);
     const dispatchOutputBytes = Number(result >> 32n);
