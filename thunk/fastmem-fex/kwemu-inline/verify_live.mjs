@@ -171,10 +171,28 @@ function assertCodePageWrite(text, events, mode, profile) {
   assert.equal(BigInt(event.smc_witness.code_byte_va), codeVa,
     'write witness addressed another code byte');
   if (mode === 'd') {
-    assert.ok(BigInt(event.smc_witness.code_slow_delta) > 0n,
+    const codeFlag = 1n << 63n;
+    const tagBeforeCodeByteWrite = BigInt(event.smc_witness.tag);
+    assert.notEqual(tagBeforeCodeByteWrite & codeFlag, 0n,
+      profile + ': write-TLB tag lacked the code marker before the code-byte store');
+    assert.equal(tagBeforeCodeByteWrite & (codeFlag - 1n), pageVa >> 12n,
+      profile + ': pre-write code marker referred to another page');
+    assert.equal(event.smc_witness.code_marked_before_code_byte_write, true,
+      `${profile}: code flag was not attested before the executable-byte store`);
+    assert.ok(BigInt(event.smc_witness.code_byte_slow_delta) > 0n,
       `${profile}: code-marked write did not route through the checked slow path`);
-    assert.equal(BigInt(event.smc_witness.direct_write_hit_delta), 0n,
+    assert.equal(BigInt(event.smc_witness.code_byte_direct_write_hit_delta), 0n,
       `${profile}: code-marked write took an inline D write hit`);
+    const tagAfterCodeByteWrite = BigInt(event.smc_witness.tag_after_code_byte_write);
+    const codeFlagStillMarksPage =
+      (tagAfterCodeByteWrite & codeFlag) !== 0n &&
+      (tagAfterCodeByteWrite & (codeFlag - 1n)) === pageVa >> 12n;
+    assert.equal(event.smc_witness.code_flag_after_code_byte_write,
+      codeFlagStillMarksPage,
+      'post-write code marker attestation disagrees with its TLB tag');
+    if (BigInt(event.smc_witness.post_code_byte_smoke_direct_write_hit_delta) > 0n)
+      assert.equal(event.smc_witness.code_flag_after_code_byte_write, false,
+        `${profile}: later ordinary write hit D while the code marker remained set`);
   }
   return { codeVa: codeVa.toString(), pageVa: pageVa.toString(),
     witness: event.smc_witness };

@@ -120,7 +120,7 @@ static void print_hex(const uint8_t *bytes, uint32_t count)
     source = replace_once(
         source,
         "\t\trequire(get32(output) == 1u && get32(output + 8u) == KWFEX_FT_OUT_MAGIC,\n\t\t\t\"canonical-committed-header\");\n",
-        "\t\trequire(get32(output) == 1u && get32(output + 8u) == KWFEX_FT_OUT_MAGIC,\n\t\t\t\"canonical-committed-header\");\n\t\tif (KWFEX_ARM == 2u)\n\t\t\trequire(inline_smoke_matches(output + 512u),\n\t\t\t\t\"C/D inline write/read smoke witness\");\n",
+        "\t\trequire(get32(output) == 1u && get32(output + 8u) == KWFEX_FT_OUT_MAGIC,\n\t\t\t\"canonical-committed-header\");\n\t\tif (KWFEX_ARM == 2u &&\n\t\t    metrics.fast_status == KWFEX_FT_OK &&\n\t\t    metrics.fallback_count == 0u)\n\t\t\trequire(inline_smoke_matches(output + 512u),\n\t\t\t\t\"C/D inline write/read smoke witness\");\n",
         "live C/D write witness",
     )
     source = replace_once(

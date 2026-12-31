@@ -536,33 +536,51 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
     const codeByteVa = smokeVa + 512n;
     if (codeByteVa > 0xffffffffffffffffn - 16n)
       return packed(2, 0);
-    const writeHitsBefore = u64(bodyExports.kwfex_inline_stats(1));
-    const codeSlowBefore = u64(bodyExports.kwfex_inline_stats(3));
-    const smokeStatus = bodyExports.kwfex_ft_guestva_store_smoke(
-      smokeVa, 0x9a7bc6d5e4f31201n);
-    stats.smokeCalls++;
-    if ((smokeStatus >>> 0) !== 0)
-      return packed(GUEST_FAULT, 0);
+    const codeByteWriteHitsBefore = u64(bodyExports.kwfex_inline_stats(1));
+    const codeByteSlowBefore = u64(bodyExports.kwfex_inline_stats(3));
     const smcStatus = bodyExports.kwfex_ft_guestva_store_smoke(
       codeByteVa, 0x9a7bc6d5e4f31201n);
     stats.smokeCalls++;
     if ((smcStatus >>> 0) !== 0)
       return packed(GUEST_FAULT, 0);
-    const writeHitsAfter = u64(bodyExports.kwfex_inline_stats(1));
-    const codeSlowAfter = u64(bodyExports.kwfex_inline_stats(3));
-    const directWriteDelta = u64(writeHitsAfter - writeHitsBefore);
-    const codeSlowDelta = u64(codeSlowAfter - codeSlowBefore);
+    const codeByteDirectWriteDelta = u64(
+      u64(bodyExports.kwfex_inline_stats(1)) - codeByteWriteHitsBefore);
+    const codeByteSlowDelta = u64(
+      u64(bodyExports.kwfex_inline_stats(3)) - codeByteSlowBefore);
+    const writeTagAfterCodeByte = readWriteTlbTag(memory, codeByteVa);
+    const codeFlagAfterCodeByte =
+      (writeTagAfterCodeByte & codeFlag) !== 0n &&
+      (writeTagAfterCodeByte & (codeFlag - 1n)) === (codeByteVa >> 12n);
+    const smokeWriteHitsBefore = u64(bodyExports.kwfex_inline_stats(1));
+    const smokeSlowBefore = u64(bodyExports.kwfex_inline_stats(3));
+    const smokeStatus = bodyExports.kwfex_ft_guestva_store_smoke(
+      smokeVa, 0x9a7bc6d5e4f31201n);
+    stats.smokeCalls++;
+    if ((smokeStatus >>> 0) !== 0)
+      return packed(GUEST_FAULT, 0);
+    const postCodeByteSmokeDirectWriteDelta = u64(
+      u64(bodyExports.kwfex_inline_stats(1)) - smokeWriteHitsBefore);
+    const postCodeByteSmokeSlowDelta = u64(
+      u64(bodyExports.kwfex_inline_stats(3)) - smokeSlowBefore);
     stats.codeFlagWitnesses++;
-    if (directWriteDelta !== 0n) stats.codeFlagDirectWriteViolations++;
-    if (codeSlowDelta > 0n) stats.codeSlowWriteWitnesses++;
+    if (codeByteDirectWriteDelta !== 0n ||
+        (codeFlagAfterCodeByte && postCodeByteSmokeDirectWriteDelta !== 0n))
+      stats.codeFlagDirectWriteViolations++;
+    if (codeByteSlowDelta > 0n) stats.codeSlowWriteWitnesses++;
     smcWitness = {
       code_marked: true,
       tag: writeTag.toString(),
       page_va: `0x${(smokeVa & ~4095n).toString(16)}`,
       code_byte_va: `0x${codeByteVa.toString(16)}`,
       code_byte_written: true,
-      code_slow_delta: codeSlowDelta.toString(),
-      direct_write_hit_delta: directWriteDelta.toString(),
+      code_marked_before_code_byte_write: true,
+      code_byte_slow_delta: codeByteSlowDelta.toString(),
+      code_byte_direct_write_hit_delta: codeByteDirectWriteDelta.toString(),
+      code_flag_after_code_byte_write: codeFlagAfterCodeByte,
+      tag_after_code_byte_write: writeTagAfterCodeByte.toString(),
+      post_code_byte_smoke_direct_write_hit_delta:
+        postCodeByteSmokeDirectWriteDelta.toString(),
+      post_code_byte_smoke_slow_delta: postCodeByteSmokeSlowDelta.toString(),
     };
     process.stderr.write(`KWFEX_INLINE_SMC_CODEFLAG_WITNESS mode=d profile=${profile} ${JSON.stringify(smcWitness)}\n`);
   } else {
