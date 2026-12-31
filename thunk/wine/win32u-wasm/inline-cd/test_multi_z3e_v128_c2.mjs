@@ -281,6 +281,7 @@ for (const sym of [
   "kwfex_z3e_solid_32", "kwfex_z3e_solid_rects_32", "kwfex_z3e_pattern_8x8_32",
   "kwfex_z3e_copy_rect_32", "kwfex_z3e_copy_rect_32_memmove", "kwfex_z3e_rop2_32",
   "kwfex_z3e_transparent_blit_32", "kwfex_z3e_gradient_rect_32",
+  "kwfex_z3e_mask_blit_32", "kwfex_z3e_bilinear_stretch_32",
   "kwfex_z3e_rop_xor_32", "kwfex_z3e_rop_or_32", "kwfex_z3e_rop_and_32", "kwfex_z3e_rop_not_32",
   "kwfex_z3e_stretch_32", "kwfex_z3e_convert_555_to_8888", "kwfex_z3e_convert_565_to_8888",
   "kwfex_z3e_convert_24_to_8888", "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
@@ -402,6 +403,23 @@ for (const w of widths) {
     host.writeBytes(DST_VA, dstInit);
     assert.equal(ex.kwfex_z3e_gradient_rect_32(DST_VA, stride, w, h, c0, c1, vertical), 0, `gradient v=${vertical} w=${w}`);
     assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expG), `gradient v=${vertical} w=${w}`);
+  }
+
+  /* Win32 MaskBlt 32-bpp dst/src + 1-bpp MSB-first mask (over Z3 page_slice_rw3_span!) */
+  {
+    const mStride = (w + 7) >> 3;
+    const mask = new Uint8Array(mStride * h); fillPattern(mask, 0x3c5a ^ w);
+    const expM = dstInit.slice(), mU32 = new Uint32Array(expM.buffer);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (mask[y * mStride + (x >> 3)] & (0x80 >>> (x & 7))) mU32[y * w + x] = sU32[y * w + x];
+      }
+    }
+    const MASK_VA = 0x0000444400200000n; /* DTLB slot 512: disjoint from DST/SRC/RECTS! */
+    if (!host.pages.has(MASK_VA)) host.mapScattered(MASK_VA, 256 * 256);
+    host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, srcInit); host.writeBytes(MASK_VA, mask);
+    assert.equal(ex.kwfex_z3e_mask_blit_32(DST_VA, stride, SRC_VA, stride, MASK_VA, mStride, w, h), 0, `mask_blit w=${w}`);
+    assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expM), `mask_blit w=${w}`);
   }
 
   host.writeBytes(DST_VA, dstInit);
@@ -560,6 +578,41 @@ for (const w of widths) {
   ]) {
     assert.equal(ex.kwfex_z3e_stretch_32(DST_VA, SRC_VA, dw, dh, dw * 4, sw, sh, sw * 4), 0, lbl);
     assert.equal(sha256(host.readBytes(DST_VA, dw * dh * 4)), stretchRef(srcBig.subarray(0, sw * sh * 4), dw, dh, sw, sh), lbl);
+  }
+
+  /* 2b. 2x2 bilinear 32-bpp BGRA stretch (8.8 fixed-point exact parity!) */
+  const bilinLerp = (a, b, ifw, fw) => (
+    (((a & 0xff) * ifw + (b & 0xff) * fw) >>> 8) |
+    (((((a >>> 8) & 0xff) * ifw + ((b >>> 8) & 0xff) * fw) >>> 8) << 8) |
+    (((((a >>> 16) & 0xff) * ifw + ((b >>> 16) & 0xff) * fw) >>> 8) << 16) |
+    (((((a >>> 24) & 0xff) * ifw + ((b >>> 24) & 0xff) * fw) >>> 8) << 24)
+  ) >>> 0;
+  const bilinRef = (src, dw, dh, sw, sh) => {
+    const sU = new Uint32Array(src.buffer, src.byteOffset, sw * sh);
+    const out = new Uint8Array(dw * dh * 4), oU = new Uint32Array(out.buffer);
+    const uStep = (sw > 1 && dw > 1) ? Math.trunc(((sw - 1) * 256) / (dw - 1)) : 0;
+    const vStep = (sh > 1 && dh > 1) ? Math.trunc(((sh - 1) * 256) / (dh - 1)) : 0;
+    for (let dy = 0; dy < dh; dy++) {
+      const v = dy * vStep, sy0 = v >> 8, fy = v & 255, ify = 256 - fy, sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
+      for (let dx = 0; dx < dw; dx++) {
+        const u = dx * uStep, sx0 = u >> 8, fx = u & 255, ifx = 256 - fx, sx1 = sx0 + 1 < sw ? sx0 + 1 : sx0;
+        const top = bilinLerp(sU[sy0 * sw + sx0], sU[sy0 * sw + sx1], ifx, fx);
+        const bot = bilinLerp(sU[sy1 * sw + sx0], sU[sy1 * sw + sx1], ifx, fx);
+        oU[dy * dw + dx] = (sy1 !== sy0 && fy !== 0) ? bilinLerp(top, bot, ify, fy) : top;
+      }
+    }
+    return sha256(out);
+  };
+  for (const [dw, dh, sw, sh, lbl] of [
+    [5, 4, 1, 1, "bilin 1x1->5x4"],
+    [29, 17, 13, 9, "bilin 13x9->29x17"],
+    [100, 64, 64, 48, "bilin 64x48->100x64"],
+    [173, 99, 256, 128, "bilin 256x128->173x99"],
+    [256, 256, 128, 128, "bilin 128->256"],
+    [128, 128, 256, 256, "bilin 256->128"],
+  ]) {
+    assert.equal(ex.kwfex_z3e_bilinear_stretch_32(DST_VA, dw * 4, SRC_VA, sw * 4, dw, dh, sw, sh), 0, lbl);
+    assert.equal(sha256(host.readBytes(DST_VA, dw * dh * 4)), bilinRef(srcBig.subarray(0, sw * sh * 4), dw, dh, sw, sh), lbl);
   }
 }
 
@@ -772,6 +825,8 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   assert.equal(iCode.exports.kwfex_z3e_transparent_blit_32(codePage, 32, SRC_VA, 32, 8, 1, 0x00123456), -6, "transparent_blit code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_gradient_rect_32(codePage, 32, 8, 2, 0x00112233, 0x00ccbbaa, 0), -6, "gradient_h code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_gradient_rect_32(codePage, 32, 8, 2, 0x00112233, 0x00ccbbaa, 1), -6, "gradient_v code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_mask_blit_32(codePage, 32, SRC_VA, 32, RECTS_VA, 1, 8, 1), -6, "mask_blit code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_bilinear_stretch_32(codePage, 32, SRC_VA, 16, 8, 2, 4, 2), -6, "bilinear_stretch code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_pattern_8x8_32(codePage, 8, 1, 32, RECTS_VA, 0, 0, 0), -6, "pattern_8x8 code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_solid_rects_32(DST_VA, 256, RECTS_VA, midBatch.length, 0, 0x11223344), -6, "solid_rects_32 mid-batch code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_pattern_8x8_32(DST_VA, 8, 1, 32, 0x0000333300000000n, 0, 0, 0), -1, "pattern_8x8 unmapped pat_va returns -1");
@@ -788,6 +843,9 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   assert.equal(iAlias.exports.kwfex_z3e_copy_rect_32(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 32), 1, "strict copy_rect_32 alias reject");
   assert.equal(u64(iAlias.exports.kwfex_inline_stats(IDX_PS_HITS)), 0n, "alias reject hits===0");
   assert.ok(u64(iAlias.exports.kwfex_inline_stats(IDX_PS_MISSES)) > 0n, "alias reject misses>0");
+  /* mask_blit_32: dst vs src same-physical-page alias rejected (rc=1) while src==mask read-read alias allowed! */
+  assert.equal(iAlias.exports.kwfex_z3e_mask_blit_32(0x00007fffff900000n, 32, 0x000055555f900010n, 32, 0x000055555f900010n, 1, 8, 1), 1, "mask_blit dst alias reject");
+  assert.equal(iAlias.exports.kwfex_z3e_bilinear_stretch_32(0x00007fffff900000n, 32, 0x000055555f900010n, 16, 8, 1, 4, 1), 1, "bilinear dst alias reject");
 
   /* Cold-writable dst page resolved in-place via check_write */
   const hCold = new MockHost();
@@ -831,6 +889,8 @@ for (const [label, w, h, wu, it] of [["64x64", 64, 64, 100, 100], ["256x256", 25
     transparent_blit_32: measure(() => ex.kwfex_z3e_transparent_blit_32(DST_VA, s, SRC_VA, s, w, h, 0x00123456), wu, it),
     gradient_h_32: measure(() => ex.kwfex_z3e_gradient_rect_32(DST_VA, s, w, h, 0x1020e005, 0xfe8811fa, 0), wu, it),
     gradient_v_32: measure(() => ex.kwfex_z3e_gradient_rect_32(DST_VA, s, w, h, 0x1020e005, 0xfe8811fa, 1), wu, it),
+    mask_blit_32: measure(() => ex.kwfex_z3e_mask_blit_32(DST_VA, s, SRC_VA, s, 0x0000444400200000n, (w + 7) >> 3, w, h), wu, it),
+    bilinear_up_32: measure(() => ex.kwfex_z3e_bilinear_stretch_32(DST_VA, s, SRC_VA, hw * 4, w, h, hw, hh), wu, it),
     pattern_8x8_32: measure(() => ex.kwfex_z3e_pattern_8x8_32(DST_VA, w, h, s, RECTS_VA + 512n, 0, 0, 0), wu, it),
     solid_32: measure(() => ex.kwfex_z3e_solid_32(DST_VA, w, h, s, 0, 0x11223344), wu, it),
     copy_rect_32: measure(() => ex.kwfex_z3e_copy_rect_32(DST_VA, SRC_VA, w, h, s, s), wu, it),

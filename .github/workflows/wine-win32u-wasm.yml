@@ -1323,6 +1323,8 @@ jobs:
             --export=kwfex_z3e_copy_rect_32_memmove \
             --export=kwfex_z3e_transparent_blit_32 \
             --export=kwfex_z3e_gradient_rect_32 \
+            --export=kwfex_z3e_mask_blit_32 \
+            --export=kwfex_z3e_bilinear_stretch_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
