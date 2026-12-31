@@ -52,7 +52,7 @@ text = p.read_text()
 changed = False
 
 slist_anchor = "NTSYSAPI PSLIST_ENTRY WINAPI RtlFirstEntrySList"
-if "typedef struct _SLIST_ENTRY" in text and slist_anchor in text and "/* WASYS_WASM32_SLIST */" not in text:
+if slist_anchor in text and "/* WASYS_WASM32_SLIST */" not in text:
     slist_block = (
         "#if defined(__wasm32__) /* WASYS_WASM32_SLIST */\n"
         "#ifndef _SLIST_HEADER_\n"
