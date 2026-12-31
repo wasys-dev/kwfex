@@ -73,6 +73,38 @@ function paethRef(a, b, c) {
   return c;
 }
 
+function ycbcrToRgbaRef(yBuf, cbBuf, crBuf) {
+  const out = new Uint8Array(yBuf.length * 4);
+  const clamp = (v) => v < 0 ? 0 : (v > 255 ? 255 : v);
+  for (let i = 0; i < yBuf.length; i++) {
+    const y = yBuf[i], cb = cbBuf[i] - 128, cr = crBuf[i] - 128;
+    out[i * 4 + 0] = clamp(y + ((22970 * cr + 8192) >> 14));
+    out[i * 4 + 1] = clamp(y - ((5638 * cb + 11700 * cr + 8192) >> 14));
+    out[i * 4 + 2] = clamp(y + ((29032 * cb + 8192) >> 14));
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
+function boxDownsample2x2Ref(src, w, h) {
+  const dw = w >> 1, dh = h >> 1;
+  const out = new Uint8Array(dw * dh * 4);
+  const avgr = (a, b) => (a + b + 1) >> 1;
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      const i00 = ((y * 2) * w + x * 2) * 4;
+      const i01 = i00 + 4;
+      const i10 = i00 + w * 4;
+      const i11 = i10 + 4;
+      const di = (y * dw + x) * 4;
+      for (let ch = 0; ch < 4; ch++) {
+        out[di + ch] = avgr(avgr(src[i00 + ch], src[i01 + ch]), avgr(src[i10 + ch], src[i11 + ch]));
+      }
+    }
+  }
+  return out;
+}
+
 function pngUnfilterImageRef(buf, filters, rowBytes, height) {
   const out = buf.slice();
   for (let y = 0; y < height; y++) {
@@ -497,6 +529,90 @@ for (const [label, layout, isMem64] of variants) {
   }, 15, 60);
   ex.kwfex_inline_unbind_tlb();
 
+  /* 8. BT.601 YCbCr -> RGBA (page-straddle + widths 1..256 + fail-closed + 256x256 timing). */
+  const vaY = 0x80_0100_0000n, vaCb = 0x80_0110_0000n, vaCr = 0x80_0120_0000n, vaRgba = 0x80_0130_0000n, vaMipDst = 0x80_0140_0000n;
+  const yBase = h.allocContig(16), cbBase = h.allocContig(16), crBase = h.allocContig(16), rgBase = h.allocContig(64), mdBase = h.allocContig(16);
+  for (let p = 0; p < 16; p++) {
+    h.mapPage(vaY + BigInt(p) * PAGE_SIZE, yBase + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaCb + BigInt(p) * PAGE_SIZE, cbBase + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaCr + BigInt(p) * PAGE_SIZE, crBase + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaMipDst + BigInt(p) * PAGE_SIZE, mdBase + BigInt(p) * PAGE_SIZE, { write: true });
+  }
+  for (let p = 0; p < 64; p++) h.mapPage(vaRgba + BigInt(p) * PAGE_SIZE, rgBase + BigInt(p) * PAGE_SIZE, { write: true });
+
+  const fullCnt = 256 * 256;
+  const yFull = new Uint8Array(fullCnt), cbFull = new Uint8Array(fullCnt), crFull = new Uint8Array(fullCnt);
+  for (let i = 0; i < fullCnt; i++) {
+    yFull[i] = (i * 29 + (i >> 8) * 11) & 0xff;
+    cbFull[i] = (i * 43 + 17) & 0xff;
+    crFull[i] = (i * 61 + 53) & 0xff;
+  }
+  h.writeBytes(vaY, yFull);
+  h.writeBytes(vaCb, cbFull);
+  h.writeBytes(vaCr, crFull);
+  for (const w of [1, 3, 5, 15, 64, 256]) {
+    const cnt = w === 256 ? fullCnt : w;
+    const exp = ycbcrToRgbaRef(yFull.subarray(0, cnt), cbFull.subarray(0, cnt), crFull.subarray(0, cnt));
+    ok(ex.portable_ycbcr_to_rgba(vaRgba, vaY, vaCb, vaCr, cnt) === 0 &&
+       Buffer.compare(h.readBytes(vaRgba, cnt * 4), exp) === 0,
+      `${label}: YCbCr->RGBA SIMD128 cnt=${cnt} bit-exact`);
+  }
+  /* Mid-pixel page-straddle check (+4094 on dst, +4095 on Y/Cb/Cr) */
+  const strCnt = 19;
+  const expYStr = ycbcrToRgbaRef(yFull.subarray(0, strCnt), cbFull.subarray(0, strCnt), crFull.subarray(0, strCnt));
+  h.writeBytes(vaY + 4095n, yFull.subarray(0, strCnt));
+  h.writeBytes(vaCb + 4095n, cbFull.subarray(0, strCnt));
+  h.writeBytes(vaCr + 4095n, crFull.subarray(0, strCnt));
+  ok(ex.portable_ycbcr_to_rgba(vaRgba + 4094n, vaY + 4095n, vaCb + 4095n, vaCr + 4095n, strCnt) === 0 &&
+     Buffer.compare(h.readBytes(vaRgba + 4094n, strCnt * 4), expYStr) === 0,
+    `${label}: YCbCr->RGBA page-straddle +4094/+4095 bit-exact`);
+  ok(ex.portable_ycbcr_to_rgba(vaSetCow, vaY, vaCb, vaCr, 1024) === -5 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33),
+    `${label}: YCbCr->RGBA COW_RO returns -5 with 0 bytes mutated`);
+  ok(ex.portable_ycbcr_to_rgba(vaSetCode, vaY, vaCb, vaCr, 1024) === -6 &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: YCbCr->RGBA code_flag returns -6 with 0 bytes mutated`);
+  ok(ex.portable_ycbcr_to_rgba(vaRgba, 0x80_0900_0000n, vaCb, vaCr, 16) === -1,
+    `${label}: YCbCr->RGBA unmapped returns -1`);
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const yuvScalar = measure(() => ex.portable_ycbcr_to_rgba_scalar(vaRgba, vaY, vaCb, vaCr, fullCnt), 15, 60);
+  const yuvV128 = measure(() => ex.portable_ycbcr_to_rgba(vaRgba, vaY, vaCb, vaCr, fullCnt), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
+  /* 9. 2x2 Box-Filter RGBA mipmap downsampler (page_slice_rw3_span + wasm_u8x16_avgr). */
+  for (const [sw, sh] of [[1, 1], [3, 3], [5, 5], [15, 15], [64, 64], [256, 256]]) {
+    const srcImg = new Uint8Array(sw * sh * 4);
+    for (let i = 0; i < srcImg.length; i++) srcImg[i] = (i * 47 + (i >> 2) * 19 + 3) & 0xff;
+    h.writeBytes(vaPngImg, srcImg);
+    const dw = sw >> 1, dh = sh >> 1;
+    const expMip = boxDownsample2x2Ref(srcImg, sw, sh);
+    ok(ex.portable_box_downsample_2x2_rgba(vaMipDst, vaPngImg, sw, sh) === 0 &&
+       (dw === 0 || Buffer.compare(h.readBytes(vaMipDst, expMip.length), expMip) === 0),
+      `${label}: box_downsample_2x2 ${sw}x${sh}->${dw}x${dh} SIMD128 bit-exact`);
+  }
+  /* Page-straddle check on dst (+4094) and src (+4093) */
+  const strSrc = new Uint8Array(10 * 4 * 4);
+  for (let i = 0; i < strSrc.length; i++) strSrc[i] = (i * 83 + 21) & 0xff;
+  h.writeBytes(vaPngStr + 4093n, strSrc);
+  const expMipStr = boxDownsample2x2Ref(strSrc, 10, 4);
+  ok(ex.portable_box_downsample_2x2_rgba(vaMipDst + 4094n, vaPngStr + 4093n, 10, 4) === 0 &&
+     Buffer.compare(h.readBytes(vaMipDst + 4094n, expMipStr.length), expMipStr) === 0,
+    `${label}: box_downsample_2x2 page-straddle +4094/+4093 bit-exact`);
+  ok(ex.portable_box_downsample_2x2_rgba(vaSetCow, vaPngImg, 128, 128) === -5 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33),
+    `${label}: box_downsample_2x2 COW_RO returns -5 with 0 bytes mutated`);
+  ok(ex.portable_box_downsample_2x2_rgba(vaSetCode, vaPngImg, 128, 128) === -6 &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: box_downsample_2x2 code_flag returns -6 with 0 bytes mutated`);
+  ok(ex.portable_box_downsample_2x2_rgba(vaMipDst, 0x80_0900_0000n, 16, 16) === -1,
+    `${label}: box_downsample_2x2 unmapped returns -1`);
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const mipScalar = measure(() => ex.portable_box_downsample_2x2_rgba_scalar(vaMipDst, vaPngImg, 256, 256), 15, 60);
+  const mipV128 = measure(() => ex.portable_box_downsample_2x2_rgba(vaMipDst, vaPngImg, 256, 256), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -507,6 +623,8 @@ for (const [label, layout, isMem64] of variants) {
     memchr32kScalarVsV128: { scalar: chrScalar, v128: chrV128, speedup: Number((chrScalar.medianUs / chrV128.medianUs).toFixed(2)) },
     crc32_32k: crc32k,
     pngUp256x256: { scalar: pngUpScalar, v128: pngUpSimd, speedup: Number((pngUpScalar.medianUs / pngUpSimd.medianUs).toFixed(2)) },
+    ycbcr256x256: { scalar: yuvScalar, v128: yuvV128, speedup: Number((yuvScalar.medianUs / yuvV128.medianUs).toFixed(2)) },
+    mip2x2_256x256: { scalar: mipScalar, v128: mipV128, speedup: Number((mipScalar.medianUs / mipV128.medianUs).toFixed(2)) },
   };
 }
 
@@ -518,4 +636,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x crc32_32k=${summary.up64.crc32_32k.medianUs}us/${summary.up32.crc32_32k.medianUs}us png_up256=${summary.up64.pngUp256x256.speedup}x/${summary.up32.pngUp256x256.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x crc32_32k=${summary.up64.crc32_32k.medianUs}us/${summary.up32.crc32_32k.medianUs}us png_up256=${summary.up64.pngUp256x256.speedup}x/${summary.up32.pngUp256x256.speedup}x ycbcr256=${summary.up64.ycbcr256x256.speedup}x/${summary.up32.ycbcr256x256.speedup}x mip256=${summary.up64.mip2x2_256x256.speedup}x/${summary.up32.mip2x2_256x256.speedup}x imports=12 fail_closed=true`);
