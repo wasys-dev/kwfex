@@ -88,6 +88,14 @@
       "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
       "impl": "straight-to-premultiplied BGRA32 alpha conversion (8 px/iter pure-horizontal v128, exact (c*a+127)/255, preserves byte 3, in-place & out-of-place, 0 extract/replace_lane)"
     },
+    "kwfex_z3e_convert_8_to_8888": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, pal_va:i64, w:i32, h:i32) -> i32",
+      "impl": "8-bpp indexed palette -> BGRA8888 (rgbReserved masked to 0x00, stages 1024B palette once via page_slice_read_span, rejects dst vs src/pal alias, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_flip_y_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "vertical top-down <-> bottom-up 32-bpp DIB flip (64 B/iter 4x-unrolled v128, out-of-place page_slice_rw_span + in-place row swap, 0 extract/replace_lane)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"

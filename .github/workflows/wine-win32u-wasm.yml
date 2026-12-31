@@ -1326,6 +1326,8 @@ jobs:
             --export=kwfex_z3e_mask_blit_32 \
             --export=kwfex_z3e_bilinear_stretch_32 \
             --export=kwfex_z3e_premul_alpha_32 \
+            --export=kwfex_z3e_convert_8_to_8888 \
+            --export=kwfex_z3e_flip_y_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
