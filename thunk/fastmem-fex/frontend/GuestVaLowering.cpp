@@ -15,6 +15,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
@@ -82,6 +83,12 @@ struct BulkRewrite {
   std::string Stub;
   bool IsFill;
   bool Backing = false;
+};
+
+struct AtomicRewrite {
+  Instruction *Inst;
+  std::string ImportName;
+  Type *ValueTy;
 };
 
 [[noreturn]] void reject(const Instruction *I, const Twine &Why) {
@@ -381,6 +388,29 @@ std::string rawStoreName(unsigned Bits) {
   if (Bits == 64) return "__kwfex_gva_raw_store_u64";
   if (Bits == 128) return "__kwfex_gva_raw_store_v128";
   return {};
+}
+
+unsigned guestAtomicBits(Type *Ty, const Instruction *I) {
+  auto *IntTy = dyn_cast<IntegerType>(Ty);
+  if (!IntTy || (IntTy->getBitWidth() != 32 && IntTy->getBitWidth() != 64))
+    reject(I, "UNSUPPORTED_GUEST_ATOMIC_WIDTH");
+  return IntTy->getBitWidth();
+}
+
+std::string guestAtomicImportName(StringRef Operation, unsigned Bits) {
+  return "atomic_" + Operation.str() + "_u" + std::to_string(Bits);
+}
+
+StringRef guestAtomicRmwOperation(AtomicRMWInst::BinOp Op) {
+  switch (Op) {
+  case AtomicRMWInst::Add: return "rmw_add";
+  case AtomicRMWInst::Sub: return "rmw_sub";
+  case AtomicRMWInst::And: return "rmw_and";
+  case AtomicRMWInst::Or: return "rmw_or";
+  case AtomicRMWInst::Xor: return "rmw_xor";
+  case AtomicRMWInst::Xchg: return "rmw_xchg";
+  default: return {};
+  }
 }
 
 std::string rawBackingLoadName(unsigned Bits) {
@@ -2637,6 +2667,7 @@ public:
     std::vector<FunctionStats> Stats;
     SmallVector<AccessRewrite, 32> Rewrites;
     SmallVector<BulkRewrite, 8> BulkRewrites;
+    SmallVector<AtomicRewrite, 32> AtomicRewrites;
     for (Function &F : M) {
       if (F.isDeclaration()) continue;
       FunctionStats FS;
@@ -2776,17 +2807,25 @@ public:
               }
             }
           } else if (AS == 1) {
-            if (LI->isAtomic() || LI->isVolatile())
-              reject(LI, "UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_LOAD");
-            const unsigned Bits = guestValueBits(LI->getType(), DL, LI);
-            Rewrites.push_back({LI, true, rawLoadName(Bits)});
-            ++FS.GuestLoads;
-            if (Bits == 128) {
-              ++FS.GuestV128Loads;
-            } else if (LI->getType()->isFloatingPointTy()) {
-              ++FS.GuestFpLoads;
-              if (LI->getType()->isFloatTy()) ++FS.GuestF32Loads;
-              else if (LI->getType()->isDoubleTy()) ++FS.GuestF64Loads;
+            if (LI->isAtomic()) {
+              if (LI->isVolatile())
+                reject(LI, "UNSUPPORTED_GUEST_VOLATILE_ATOMIC_LOAD");
+              const unsigned Bits = guestAtomicBits(LI->getType(), LI);
+              AtomicRewrites.push_back(
+                  {LI, guestAtomicImportName("load", Bits), LI->getType()});
+            } else {
+              if (LI->isVolatile())
+                reject(LI, "UNSUPPORTED_GUEST_VOLATILE_LOAD");
+              const unsigned Bits = guestValueBits(LI->getType(), DL, LI);
+              Rewrites.push_back({LI, true, rawLoadName(Bits)});
+              ++FS.GuestLoads;
+              if (Bits == 128) {
+                ++FS.GuestV128Loads;
+              } else if (LI->getType()->isFloatingPointTy()) {
+                ++FS.GuestFpLoads;
+                if (LI->getType()->isFloatTy()) ++FS.GuestF32Loads;
+                else if (LI->getType()->isDoubleTy()) ++FS.GuestF64Loads;
+              }
             }
           } else {
             if (!isBackingSlicePointer(LI->getPointerOperand()))
@@ -2806,17 +2845,25 @@ public:
           if (AS == 0) {
             ++FS.PrivateStores;
           } else if (AS == 1) {
-            if (SI->isAtomic() || SI->isVolatile())
-              reject(SI, "UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_STORE");
-            const unsigned Bits = guestValueBits(SI->getValueOperand()->getType(), DL, SI);
-            Rewrites.push_back({SI, false, rawStoreName(Bits)});
-            ++FS.GuestStores;
-            if (Bits == 128) {
-              ++FS.GuestV128Stores;
-            } else if (SI->getValueOperand()->getType()->isFloatingPointTy()) {
-              ++FS.GuestFpStores;
-              if (SI->getValueOperand()->getType()->isFloatTy()) ++FS.GuestF32Stores;
-              else if (SI->getValueOperand()->getType()->isDoubleTy()) ++FS.GuestF64Stores;
+            if (SI->isAtomic()) {
+              if (SI->isVolatile())
+                reject(SI, "UNSUPPORTED_GUEST_VOLATILE_ATOMIC_STORE");
+              const unsigned Bits = guestAtomicBits(SI->getValueOperand()->getType(), SI);
+              AtomicRewrites.push_back(
+                  {SI, guestAtomicImportName("store", Bits), SI->getValueOperand()->getType()});
+            } else {
+              if (SI->isVolatile())
+                reject(SI, "UNSUPPORTED_GUEST_VOLATILE_STORE");
+              const unsigned Bits = guestValueBits(SI->getValueOperand()->getType(), DL, SI);
+              Rewrites.push_back({SI, false, rawStoreName(Bits)});
+              ++FS.GuestStores;
+              if (Bits == 128) {
+                ++FS.GuestV128Stores;
+              } else if (SI->getValueOperand()->getType()->isFloatingPointTy()) {
+                ++FS.GuestFpStores;
+                if (SI->getValueOperand()->getType()->isFloatTy()) ++FS.GuestF32Stores;
+                else if (SI->getValueOperand()->getType()->isDoubleTy()) ++FS.GuestF64Stores;
+              }
             }
           } else {
             if (!isBackingSlicePointer(SI->getPointerOperand()))
@@ -2831,13 +2878,36 @@ public:
             if (Bits == 128) ++FS.BackingV128Stores;
           }
         } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
-          if (pointerAS(RMW->getPointerOperand()) == 1 ||
-              pointerAS(RMW->getPointerOperand()) == 2)
-            reject(RMW, "UNSUPPORTED_GUEST_ATOMIC_RMW");
+          const unsigned AS = pointerAS(RMW->getPointerOperand());
+          if (AS == 1) {
+            if (RMW->isVolatile())
+              reject(RMW, "UNSUPPORTED_GUEST_VOLATILE_ATOMIC_RMW");
+            const unsigned Bits = guestAtomicBits(RMW->getValOperand()->getType(), RMW);
+            StringRef Operation = guestAtomicRmwOperation(RMW->getOperation());
+            if (Operation.empty())
+              reject(RMW, "UNSUPPORTED_GUEST_ATOMIC_RMW_OPERATION");
+            AtomicRewrites.push_back(
+                {RMW, guestAtomicImportName(Operation, Bits), RMW->getValOperand()->getType()});
+          } else if (AS == 2) {
+            reject(RMW, "UNSUPPORTED_BACKING_ATOMIC_RMW");
+          } else if (AS > 2) {
+            reject(RMW, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          }
         } else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
-          if (pointerAS(CX->getPointerOperand()) == 1 ||
-              pointerAS(CX->getPointerOperand()) == 2)
-            reject(CX, "UNSUPPORTED_GUEST_CMPXCHG");
+          const unsigned AS = pointerAS(CX->getPointerOperand());
+          if (AS == 1) {
+            if (CX->isVolatile())
+              reject(CX, "UNSUPPORTED_GUEST_VOLATILE_ATOMIC_CMPXCHG");
+            const unsigned Bits = guestAtomicBits(CX->getCompareOperand()->getType(), CX);
+            AtomicRewrites.push_back(
+                {CX, guestAtomicImportName("cmpxchg", Bits), CX->getCompareOperand()->getType()});
+          } else if (AS == 2) {
+            reject(CX, "UNSUPPORTED_BACKING_CMPXCHG");
+          } else if (AS > 2) {
+            reject(CX, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          }
+        } else if (isa<FenceInst>(&I)) {
+          reject(&I, "UNSUPPORTED_GUEST_ATOMIC_FENCE");
         } else if (auto *MI = dyn_cast<MemIntrinsic>(&I)) {
           const unsigned DestAS = pointerAS(MI->getRawDest());
           if (DestAS > 2)
@@ -2978,6 +3048,107 @@ public:
         SI->eraseFromParent();
       }
     }
+
+    for (const AtomicRewrite &R : AtomicRewrites) {
+      Instruction *At = R.Inst;
+      Type *ValueTy = R.ValueTy;
+      auto *Load = dyn_cast<LoadInst>(At);
+      auto *Store = dyn_cast<StoreInst>(At);
+      auto *RMW = dyn_cast<AtomicRMWInst>(At);
+      auto *CmpXchg = dyn_cast<AtomicCmpXchgInst>(At);
+      if (!Load && !Store && !RMW && !CmpXchg)
+        reject(At, "INVALID_GUEST_ATOMIC_REWRITE_KIND");
+
+      const bool NeedsOld = !Store;
+      SmallVector<Type *, 4> ParamTypes = {I64};
+      if (Store) {
+        ParamTypes.push_back(ValueTy);
+      } else if (Load) {
+        ParamTypes.push_back(I32); // private-memory out-value offset
+      } else if (RMW) {
+        ParamTypes.push_back(ValueTy);
+        ParamTypes.push_back(I32); // private-memory out-old offset
+      } else {
+        ParamTypes.push_back(ValueTy); // expected
+        ParamTypes.push_back(ValueTy); // desired
+        ParamTypes.push_back(I32); // private-memory out-old offset
+      }
+      FunctionType *FT = FunctionType::get(I32, ParamTypes, false);
+      const std::string Symbol = "__kwfex_gva_raw_" + R.ImportName;
+      FunctionCallee Stub = addWasmImport(M, Symbol, "kwfex_guestva_raw",
+                                          R.ImportName, FT);
+      Value *Pointer = Load ? Load->getPointerOperand()
+                            : Store ? Store->getPointerOperand()
+                                    : RMW ? RMW->getPointerOperand()
+                                          : CmpXchg->getPointerOperand();
+
+      AllocaInst *OldSlot = nullptr;
+      if (NeedsOld) {
+        Function *F = At->getFunction();
+        IRBuilder<> EntryBuilder(&*F->getEntryBlock().getFirstInsertionPt());
+        OldSlot = EntryBuilder.CreateAlloca(ValueTy, nullptr,
+                                            "kwfex.atomic.old.value");
+      }
+      IRBuilder<> B(At);
+      Value *VA = B.CreatePtrToInt(Pointer, I64, "kwfex.atomic.guestva");
+      SmallVector<Value *, 4> Args = {VA};
+      if (Store) {
+        Args.push_back(Store->getValueOperand());
+      } else if (Load) {
+        Args.push_back(B.CreatePtrToInt(OldSlot, I32, "kwfex.atomic.out.offset"));
+      } else if (RMW) {
+        Args.push_back(RMW->getValOperand());
+        Args.push_back(B.CreatePtrToInt(OldSlot, I32, "kwfex.atomic.out.offset"));
+      } else {
+        Args.push_back(CmpXchg->getCompareOperand());
+        Args.push_back(CmpXchg->getNewValOperand());
+        Args.push_back(B.CreatePtrToInt(OldSlot, I32, "kwfex.atomic.out.offset"));
+      }
+      Value *Status = B.CreateCall(Stub, Args, "kwfex.atomic.status");
+
+      // The ABI reports faults as nonzero status. Never consume an out-value
+      // or continue the guest operation after a failed/misaligned access.
+      BasicBlock *Current = At->getParent();
+      Function *F = Current->getParent();
+      BasicBlock *Continue = Current->splitBasicBlock(At, "kwfex.atomic.cont");
+      Current->getTerminator()->eraseFromParent();
+      BasicBlock *Fault = BasicBlock::Create(M.getContext(), "kwfex.atomic.fault",
+                                             F, Continue);
+      IRBuilder<> Guard(Current);
+      Value *Succeeded = Guard.CreateICmpEQ(Status, ConstantInt::get(I32, 0),
+                                            "kwfex.atomic.succeeded");
+      Guard.CreateCondBr(Succeeded, Continue, Fault);
+      IRBuilder<> FaultBuilder(Fault);
+      FaultBuilder.CreateCall(Intrinsic::getDeclaration(&M, Intrinsic::trap));
+      FaultBuilder.CreateUnreachable();
+
+      if (Store) {
+        Store->eraseFromParent();
+        continue;
+      }
+      IRBuilder<> ResultBuilder(At);
+      Value *OldValue = ResultBuilder.CreateLoad(ValueTy, OldSlot,
+                                                 "kwfex.atomic.old.result");
+      if (Load) {
+        Load->replaceAllUsesWith(OldValue);
+        Load->eraseFromParent();
+      } else if (RMW) {
+        RMW->replaceAllUsesWith(OldValue);
+        RMW->eraseFromParent();
+      } else {
+        Value *SucceededCompare = ResultBuilder.CreateICmpEQ(
+            OldValue, CmpXchg->getCompareOperand(), "kwfex.atomic.compare.succeeded");
+        Value *Aggregate = UndefValue::get(CmpXchg->getType());
+        Aggregate = ResultBuilder.CreateInsertValue(Aggregate, OldValue, 0,
+                                                    "kwfex.atomic.cmpxchg.old");
+        Aggregate = ResultBuilder.CreateInsertValue(Aggregate, SucceededCompare, 1,
+                                                    "kwfex.atomic.cmpxchg.success");
+        CmpXchg->replaceAllUsesWith(Aggregate);
+        CmpXchg->eraseFromParent();
+      }
+    }
+    errs() << "KWFEX_GUESTVA_ATOMICS_LOWERED operations=" << AtomicRewrites.size()
+           << " widths=i32,i64 fault_policy=trap_on_nonzero_status\n";
 
     for (const BulkRewrite &R : BulkRewrites) {
       MemIntrinsic *MI = R.Inst;

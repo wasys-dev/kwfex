@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const [emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir] = process.argv.slice(2);
-if (![emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir].every(Boolean)) {
-  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json up64-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm wine-auto-hoist-raw.wasm wine-auto-hoist-simd-raw.wasm portable-over-d0-raw.wasm portable-over-auto-raw.wasm portable-over-auto-simd-raw.wasm out-dir");
+const [emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath] = process.argv.slice(2);
+if (![emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath].every(Boolean)) {
+  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json up64-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm wine-auto-hoist-raw.wasm wine-auto-hoist-simd-raw.wasm portable-over-d0-raw.wasm portable-over-auto-raw.wasm portable-over-auto-simd-raw.wasm out-dir guestva-atomics-raw.wasm");
 }
 mkdirSync(outDir, { recursive: true });
 
@@ -198,11 +198,11 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
   const metadata = {
     schema: "kwfex.c1-c2-wine-mode-d.v1",
     variant,
-    z3_artifact_id: 18336056086,
-    z3_artifact_name: "thunk-fastmem-inline-9659ceb920f0127fcbe650033d0ce0d644eb724c",
-    z3_artifact_digest: "sha256:aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb",
-    z3_workflow_run_id: 52978766531,
-    z3_commit: "298c5e941348021ba2fa8e5954513b9ef2dbcdad",
+    z3_artifact_id: 18338241790,
+    z3_artifact_name: "thunk-fastmem-inline-9e9a73a66bae1f2bd958bb05be3734e69543865d",
+    z3_artifact_digest: "sha256:bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7",
+    z3_workflow_run_id: 52985821029,
+    z3_commit: "607de7a49347d0538e9823537eadff469fc6e336",
     max_span_pages: 16,
     profile: "up64",
     backing_memory: {
@@ -492,6 +492,161 @@ class GuestMemory {
 
 function instantiate(bytes, host, forD) {
   return new WebAssembly.Instance(new WebAssembly.Module(bytes), host.imports(forD));
+}
+
+function verifyC1GuestVaAtomics(rawPath) {
+  const raw = new Uint8Array(readFileSync(rawPath));
+  const variants = [
+    ["up64", up64Layout, false],
+    ["up64_shared", up64Layout, true],
+    ["up32", up32Layout, false],
+    ["up32_shared", up32Layout, true],
+  ];
+  const summaries = {};
+  const exported = (ex, operation, width) => {
+    const fn = ex[`kwfex_guestva_atomic_${operation}_u${width}`];
+    ensure(typeof fn === "function", `C1 atomics missing ${operation} u${width} export`);
+    return fn;
+  };
+  const expectTrap = (fn, label) => {
+    let error = null;
+    try { fn(); } catch (caught) { error = caught; }
+    ensure(error instanceof WebAssembly.RuntimeError,
+           `${label}: nonzero GuestVA atomic status did not trap cleanly`);
+  };
+
+  for (const [label, baseLayout, shared] of variants) {
+    const isMem64 = baseLayout.backingMemType === "memory64";
+    const layout = shared
+      ? { ...baseLayout, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }
+      : { ...baseLayout, backing_shared: false };
+    const { d } = z3.emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true });
+    const module = new WebAssembly.Module(d.wasm);
+    const functionImports = WebAssembly.Module.imports(module).filter((item) => item.kind === "function");
+    ensure(functionImports.length === 12,
+           `${label}: expected exactly 12 default imports, found ${functionImports.length}`);
+    ensure(!functionImports.some((item) => item.module === "kwfex_guestva_raw" ||
+                                           item.module === "kwfex_backing_raw"),
+           `${label}: raw atomic imports remained after Z3 lowering`);
+    if (shared) {
+      ensure(d.report.verification.backingDirectAtomicOps >= 18,
+             `${label}: missing direct shared-memory atomic instructions`);
+    } else {
+      ensure(d.report.verification.backingDirectAtomicOps === 0,
+             `${label}: unshared module unexpectedly contains Wasm atomic instructions`);
+    }
+
+    const memory = isMem64
+      ? new WebAssembly.Memory({ initial: 64n, address: "i64", ...(shared ? { maximum: 128n, shared: true } : {}) })
+      : new WebAssembly.Memory({ initial: 64, ...(shared ? { maximum: 128, shared: true } : {}) });
+    const host = new GuestMemory(layout, memory);
+    const ex = instantiate(d.wasm, host, true).exports;
+    const base = isMem64 ? 0x80_0100_0000n : 0x8001_0000n;
+    host.mapRange(base, 4096);
+    host.primeRange(base, 4096, { read: true, write: true });
+
+    const load32 = exported(ex, "load", 32);
+    const store32 = exported(ex, "store", 32);
+    const add32 = exported(ex, "rmw_add", 32);
+    const sub32 = exported(ex, "rmw_sub", 32);
+    const and32 = exported(ex, "rmw_and", 32);
+    const or32 = exported(ex, "rmw_or", 32);
+    const xor32 = exported(ex, "rmw_xor", 32);
+    const xchg32 = exported(ex, "rmw_xchg", 32);
+    const cas32 = exported(ex, "cmpxchg", 32);
+    const va32 = base + 0x100n;
+    store32(va32, 10);
+    ensure(load32(va32) === 10 && add32(va32, 5) === 10 && load32(va32) === 15,
+           `${label}: u32 load/store/add old-value behavior mismatch`);
+    ensure(sub32(va32, 3) === 15 && or32(va32, 0x80) === 12 &&
+           and32(va32, 0x7f) === 0x8c && xor32(va32, 3) === 0x0c &&
+           xchg32(va32, 0xa5) === 0x0f && load32(va32) === 0xa5,
+           `${label}: u32 sub/and/or/xor/xchg behavior mismatch`);
+    ensure(cas32(va32, 0x77, 0x99) === 0xa5 && load32(va32) === 0xa5 &&
+           cas32(va32, 0xa5, 0x1234) === 0xa5 && load32(va32) === 0x1234,
+           `${label}: u32 cmpxchg mismatch/failure old values mismatch`);
+
+    const load64 = exported(ex, "load", 64);
+    const store64 = exported(ex, "store", 64);
+    const add64 = exported(ex, "rmw_add", 64);
+    const sub64 = exported(ex, "rmw_sub", 64);
+    const and64 = exported(ex, "rmw_and", 64);
+    const or64 = exported(ex, "rmw_or", 64);
+    const xor64 = exported(ex, "rmw_xor", 64);
+    const xchg64 = exported(ex, "rmw_xchg", 64);
+    const cas64 = exported(ex, "cmpxchg", 64);
+    const va64 = base + 0x108n;
+    store64(va64, 0x1_0000_0000n);
+    ensure(load64(va64) === 0x1_0000_0000n &&
+           add64(va64, 5n) === 0x1_0000_0000n && load64(va64) === 0x1_0000_0005n &&
+           sub64(va64, 2n) === 0x1_0000_0005n && load64(va64) === 0x1_0000_0003n,
+           `${label}: u64 load/store/add/sub behavior mismatch`);
+    ensure(or64(va64, 0x100n) === 0x1_0000_0003n &&
+           and64(va64, 0x1_0000_00ffn) === 0x1_0000_0103n &&
+           xor64(va64, 3n) === 0x1_0000_0003n &&
+           xchg64(va64, 0xdeadbeefcafebaben) === 0x1_0000_0000n &&
+           load64(va64) === 0xdeadbeefcafebaben,
+           `${label}: u64 and/or/xor/xchg behavior mismatch`);
+    ensure(cas64(va64, 1n, 2n) === 0xdeadbeefcafebaben &&
+           load64(va64) === 0xdeadbeefcafebaben &&
+           cas64(va64, 0xdeadbeefcafebaben, 0x123456789abcdef0n) === 0xdeadbeefcafebaben &&
+           load64(va64) === 0x123456789abcdef0n,
+           `${label}: u64 cmpxchg mismatch/failure old values mismatch`);
+
+    const beforeMisaligned = host.readGuest(va32, 32);
+    expectTrap(() => store32(va32 + 1n, 0xffffffff), `${label} misaligned u32`);
+    expectTrap(() => add64(va64 + 4n, 1n), `${label} misaligned u64`);
+    same(host.readGuest(va32, 32), beforeMisaligned,
+         `${label}: misaligned atomic operation mutated guest bytes`);
+
+    const cow = base + 0x2000n;
+    host.mapRange(cow, 4096);
+    host.setWritable(cow, false);
+    host.fillTlb(cow, false);
+    host.fillTlb(cow, true);
+    const cowBefore = host.readGuest(cow, 16);
+    expectTrap(() => store32(cow, 0x55), `${label} COW_RO u32`);
+    same(host.readGuest(cow, 16), cowBefore, `${label}: COW_RO atomic mutated bytes`);
+
+    const code = base + 0x3000n;
+    host.mapRange(code, 4096);
+    host.markCodePage(code);
+    host.fillTlb(code, false);
+    host.fillTlb(code, true);
+    const codeBefore = host.readGuest(code, 16);
+    expectTrap(() => add64(code, 1n), `${label} code_flag u64`);
+    same(host.readGuest(code, 16), codeBefore, `${label}: code_flag atomic mutated bytes`);
+
+    const unmapped = base + 0x5000n;
+    ensure(!host.pages.has(unmapped), `${label}: unmapped test address was unexpectedly mapped`);
+    const beforeUnmapped = host.readGuest(va32, 32);
+    expectTrap(() => load32(unmapped), `${label} unmapped u32 load`);
+    expectTrap(() => store64(unmapped, 1n), `${label} unmapped u64 store`);
+    same(host.readGuest(va32, 32), beforeUnmapped,
+         `${label}: unmapped atomic fault changed mapped guest bytes`);
+
+    const wasmPath = `${outDir}/guestva-c1-atomics-mode-d-${label}.wasm`;
+    writeFileSync(wasmPath, d.wasm);
+    summaries[label] = {
+      shared,
+      operations: 18,
+      default_function_imports: functionImports.length,
+      backing_direct_atomic_ops: d.report.verification.backingDirectAtomicOps,
+      output_sha256: sha256(d.wasm),
+      fail_closed: { misaligned: "trap/-3/0-bytes", cow_ro: "trap/-5/0-bytes",
+                     code_flag: "trap/-6/0-bytes", unmapped: "trap/-1/0-bytes" },
+    };
+  }
+  const report = {
+    schema: "kwfex.c1-guestva-atomics.v1",
+    evidenceLabel: "generated_code_and_mock_tlb_only",
+    liveLinuxIntegration: false,
+    operations: 18,
+    variants: summaries,
+  };
+  writeFileSync(`${outDir}/guestva-c1-atomics-report.json`, `${JSON.stringify(report, null, 2)}\n`);
+  console.log("KWFEX_GUESTVA_C11_ATOMICS_E2E=PASS ops=18 variants=up64,up64_shared,up32,up32_shared imports=12 fault_traps=misaligned,cow_ro,code_flag,unmapped bytes_mutated=0 liveLinuxIntegration=false");
+  return report;
 }
 
 function setPrivateBytes(instance, offset, bytes) {
@@ -2094,15 +2249,16 @@ console.log("WINE_SOLID_COPY_MODE_C_D0_AUTO_E_SIMD_PARITY=PASS rect=64x64 up32=1
 console.log("WINE_AUTO_E_GROUP_E=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");
 const simdBulkParity = parityFor("simd-bulk", simdBulk);
 const autoHoistParity = autoHoistParityFor(autoHoistD0, autoHoistE);
+const c1GuestVaAtomics = verifyC1GuestVaAtomics(atomicRawPath);
 const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
     pr: 115,
-    commit: "298c5e941348021ba2fa8e5954513b9ef2dbcdad",
-    artifact_id: 18336056086,
-    artifact_name: "thunk-fastmem-inline-9659ceb920f0127fcbe650033d0ce0d644eb724c",
-    artifact_digest: "sha256:aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb",
-    workflow_run_id: 52978766531,
+    commit: "607de7a49347d0538e9823537eadff469fc6e336",
+    artifact_id: 18338241790,
+    artifact_name: "thunk-fastmem-inline-9e9a73a66bae1f2bd958bb05be3734e69543865d",
+    artifact_digest: "sha256:bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7",
+    workflow_run_id: 52985821029,
     max_span_pages: 16,
     up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
     up64_layout_sha256: sha256(readFileSync(up64LayoutPath)),
@@ -2265,6 +2421,7 @@ const report = {
   },
   simd_bulk: simdBulkParity,
   auto_hoist_group_e: autoHoistParity,
+  c1_guestva_atomics: c1GuestVaAtomics,
 };
 writeFileSync(`${outDir}/guestva-c1-z3-cross-check.json`, `${JSON.stringify(report, (_, value) => typeof value === "bigint" ? value.toString() : value, 2)}\n`);
 console.log("GUESTVA_C1_Z3_END_TO_END=PASS label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");

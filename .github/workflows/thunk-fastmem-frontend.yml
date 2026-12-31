@@ -124,12 +124,64 @@ jobs:
             echo "GUESTVA_REJECT_${name#guestva_reject_}=PASS"
           }
           reject_case guestva_reject_inttoptr.c UNROOTED_INTEGER_TO_GUEST_POINTER
-          reject_case guestva_reject_volatile.c UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_LOAD
-          reject_case guestva_reject_atomic.c UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_LOAD -matomics
+          reject_case guestva_reject_volatile.c UNSUPPORTED_GUEST_VOLATILE_LOAD
+          reject_case guestva_reject_atomic_width.c UNSUPPORTED_GUEST_ATOMIC_WIDTH -matomics
           reject_case guestva_reject_vector.c UNSUPPORTED_GUEST_VECTOR_WIDTH
           reject_case guestva_reject_bulk.c UNSUPPORTED_GUEST_BULK_CROSS_MEMORY
           reject_case guestva_reject_bulk_source.c UNSUPPORTED_GUEST_BULK_CROSS_MEMORY
+          if opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+              -passes=kwfex-guestva-lower -disable-output \
+              thunk/fastmem-fex/frontend/guestva_reject_atomic_max.ll \
+              >"$out/guestva_reject_atomic_max.stdout" \
+              2>"$out/guestva_reject_atomic_max.log"; then
+            echo 'unsupported atomicrmw umax unexpectedly passed GuestVA validation' >&2
+            exit 1
+          fi
+          cat "$out/guestva_reject_atomic_max.log"
+          grep -Fq 'KWFEX_GUESTVA_REJECT UNSUPPORTED_GUEST_ATOMIC_RMW_OPERATION' \
+            "$out/guestva_reject_atomic_max.log"
+          echo 'GUESTVA_REJECT_atomic_max=PASS'
           echo 'GUESTVA_UNSUPPORTED_OPS_FAIL_CLOSED=PASS'
+      - name: Lower ordinary C11 GuestVA atomic operations
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O1 -matomics -fno-discard-value-names -Wall -Wextra -Werror \
+            -S -emit-llvm thunk/fastmem-fex/frontend/guestva_atomics_c11.c \
+            -o "$out/guestva-atomics-c11.ll"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/guestva-atomics-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/guestva-atomics-c11.ll" \
+            -o "$out/guestva-atomics-markers.ll" \
+            2>"$out/guestva-atomics-lowering.log" || opt_status=$?
+          cat "$out/guestva-atomics-lowering.log"
+          test "$opt_status" -eq 0
+          grep -Fq 'KWFEX_GUESTVA_ATOMICS_LOWERED operations=18 widths=i32,i64 fault_policy=trap_on_nonzero_status' \
+            "$out/guestva-atomics-lowering.log"
+          grep -Fq 'atomic_cmpxchg_u32' "$out/guestva-atomics-markers.ll"
+          grep -Fq 'atomic_cmpxchg_u64' "$out/guestva-atomics-markers.ll"
+          clang-22 --target=wasm64-unknown-unknown -matomics -O1 -c \
+            "$out/guestva-atomics-markers.ll" -o "$RUNNER_TEMP/guestva-atomics.o"
+          atomic_exports=(
+            kwfex_guestva_atomic_load_u32 kwfex_guestva_atomic_store_u32
+            kwfex_guestva_atomic_rmw_add_u32 kwfex_guestva_atomic_rmw_sub_u32
+            kwfex_guestva_atomic_rmw_and_u32 kwfex_guestva_atomic_rmw_or_u32
+            kwfex_guestva_atomic_rmw_xor_u32 kwfex_guestva_atomic_rmw_xchg_u32
+            kwfex_guestva_atomic_cmpxchg_u32 kwfex_guestva_atomic_load_u64
+            kwfex_guestva_atomic_store_u64 kwfex_guestva_atomic_rmw_add_u64
+            kwfex_guestva_atomic_rmw_sub_u64 kwfex_guestva_atomic_rmw_and_u64
+            kwfex_guestva_atomic_rmw_or_u64 kwfex_guestva_atomic_rmw_xor_u64
+            kwfex_guestva_atomic_rmw_xchg_u64 kwfex_guestva_atomic_cmpxchg_u64
+          )
+          link_args=()
+          for symbol in "${atomic_exports[@]}"; do link_args+=("--export=$symbol"); done
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 "${link_args[@]}" "$RUNNER_TEMP/guestva-atomics.o" \
+            -o "$RUNNER_TEMP/guestva-atomics-placeholders.wasm"
+          echo 'GUESTVA_C11_ATOMICS_LLVM_LOWERING=PASS ops=18 widths=i32,i64 fail_closed=1'
       - name: Lower ordinary-C GuestVA SIMD and bulk operations
         timeout-minutes: 5
         run: |
@@ -614,30 +666,42 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
           z3="$RUNNER_TEMP/z3-115"
-          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18336056086 > "$out/z3-115-artifact-metadata.json"; then
-            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18336056086' >&2
+          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18338241790 > "$out/z3-115-artifact-metadata.json"; then
+            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18338241790' >&2
             exit 1
           fi
           if ! jq -e '
-            .id == 18336056086 and
-            .name == "thunk-fastmem-inline-9659ceb920f0127fcbe650033d0ce0d644eb724c" and
-            .digest == "sha256:aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb" and
-            .workflow_run.id == 52978766531 and
-            .workflow_run.head_sha == "298c5e941348021ba2fa8e5954513b9ef2dbcdad"
+            .id == 18338241790 and
+            .name == "thunk-fastmem-inline-9e9a73a66bae1f2bd958bb05be3734e69543865d" and
+            .digest == "sha256:bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7" and
+            .workflow_run.id == 52985821029 and
+            .workflow_run.head_sha == "607de7a49347d0538e9823537eadff469fc6e336"
           ' "$out/z3-115-artifact-metadata.json" >/dev/null; then
             echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/name/digest/run/head_sha; observed:' >&2
             jq '{id,name,digest,workflow_run:{id:.workflow_run.id,head_sha:.workflow_run.head_sha}}' \
               "$out/z3-115-artifact-metadata.json" >&2
             exit 1
           fi
-          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18336056086 sha=298c5e941348021ba2fa8e5954513b9ef2dbcdad digest=sha256:aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb max_span_pages=16'
+          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18338241790 sha=607de7a49347d0538e9823537eadff469fc6e336 digest=sha256:bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7 max_span_pages=16 guestva_atomics=18'
       - uses: actions/download-artifact@v4
         with:
           repository: wasys-dev/kwfex
-          run-id: 52978766531
-          artifact-ids: 18336056086
+          run-id: 52985821029
+          artifact-ids: 18338241790
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/z3-115
+      - name: Build C11 atomic marked module with pinned Z3 rewriter
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          z3="$RUNNER_TEMP/z3-115"
+          rewriter="$(find "$z3" -type f -name guestva_rewriter.mjs -print -quit)"
+          test -n "$rewriter"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$rewriter" "$RUNNER_TEMP/guestva-atomics-placeholders.wasm" \
+            "$out/guestva-atomics-marked.wasm"
+          echo 'GUESTVA_C11_ATOMICS_MARKED_WASM=PASS'
       - name: Verify Z3 Mode C and Mode D UP64/UP32 parity for all inputs
         timeout-minutes: 5
         run: |
@@ -657,7 +721,37 @@ jobs:
             "$out/wine-auto-hoist-simd-guestva-marked.wasm" \
             "$out/portable-over-d0-marked.wasm" \
             "$out/portable-over-auto-marked.wasm" \
-            "$out/portable-over-auto-simd-marked.wasm" "$out"
+            "$out/portable-over-auto-simd-marked.wasm" "$out" \
+            "$out/guestva-atomics-marked.wasm"
+          atomic_prefix="$out/guestva-c1-atomics-mode-d-"
+          wasm2wat --enable-memory64 --enable-multi-memory \
+            "${atomic_prefix}up64.wasm" -o "${atomic_prefix}up64.wat"
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory \
+            "${atomic_prefix}up64_shared.wasm" -o "${atomic_prefix}up64_shared.wat"
+          wasm2wat --enable-multi-memory \
+            "${atomic_prefix}up32.wasm" -o "${atomic_prefix}up32.wat"
+          wasm2wat --enable-threads --enable-multi-memory \
+            "${atomic_prefix}up32_shared.wasm" -o "${atomic_prefix}up32_shared.wat"
+          for wat in "${atomic_prefix}up64_shared.wat" "${atomic_prefix}up32_shared.wat"; do
+            for token in 'i32\.atomic\.load' 'i64\.atomic\.load' \
+              'i32\.atomic\.store' 'i64\.atomic\.store' \
+              'i32\.atomic\.rmw\.add' 'i64\.atomic\.rmw\.add' \
+              'i32\.atomic\.rmw\.sub' 'i64\.atomic\.rmw\.sub' \
+              'i32\.atomic\.rmw\.and' 'i64\.atomic\.rmw\.and' \
+              'i32\.atomic\.rmw\.or' 'i64\.atomic\.rmw\.or' \
+              'i32\.atomic\.rmw\.xor' 'i64\.atomic\.rmw\.xor' \
+              'i32\.atomic\.rmw\.xchg' 'i64\.atomic\.rmw\.xchg' \
+              'i32\.atomic\.rmw\.cmpxchg' 'i64\.atomic\.rmw\.cmpxchg'; do
+              grep -qE "$token" "$wat" || { echo "missing $token in $wat" >&2; exit 1; }
+            done
+          done
+          for wat in "${atomic_prefix}up64.wat" "${atomic_prefix}up32.wat"; do
+            if grep -qE '\.atomic\.' "$wat"; then
+              echo "unexpected atomic opcode in unshared $wat" >&2
+              exit 1
+            fi
+          done
+          echo 'GUESTVA_C11_ATOMICS_WAT=PASS shared_0xfe=1 unshared_0xfe=0'
           wasm2wat --enable-all --generate-names \
             "$out/portable-over-auto-simd-mode-d-up64.wasm" \
             -o "$out/portable-over-auto-simd-mode-d-up64.wat"

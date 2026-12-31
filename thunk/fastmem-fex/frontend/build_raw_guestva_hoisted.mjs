@@ -31,6 +31,24 @@ const allowedHelpers = new Set([
   "kwfex_guestva_raw.page_slice_rw_span",
   "kwfex_guestva_raw.page_slice_write_span",
   "kwfex_guestva_raw.page_slice_read_span",
+  "kwfex_guestva_raw.atomic_load_u32",
+  "kwfex_guestva_raw.atomic_load_u64",
+  "kwfex_guestva_raw.atomic_store_u32",
+  "kwfex_guestva_raw.atomic_store_u64",
+  "kwfex_guestva_raw.atomic_rmw_add_u32",
+  "kwfex_guestva_raw.atomic_rmw_add_u64",
+  "kwfex_guestva_raw.atomic_rmw_sub_u32",
+  "kwfex_guestva_raw.atomic_rmw_sub_u64",
+  "kwfex_guestva_raw.atomic_rmw_and_u32",
+  "kwfex_guestva_raw.atomic_rmw_and_u64",
+  "kwfex_guestva_raw.atomic_rmw_or_u32",
+  "kwfex_guestva_raw.atomic_rmw_or_u64",
+  "kwfex_guestva_raw.atomic_rmw_xor_u32",
+  "kwfex_guestva_raw.atomic_rmw_xor_u64",
+  "kwfex_guestva_raw.atomic_rmw_xchg_u32",
+  "kwfex_guestva_raw.atomic_rmw_xchg_u64",
+  "kwfex_guestva_raw.atomic_cmpxchg_u32",
+  "kwfex_guestva_raw.atomic_cmpxchg_u64",
   "kwfex_backing_raw.load_u8",
   "kwfex_backing_raw.load_u16",
   "kwfex_backing_raw.load_u32",
@@ -62,6 +80,20 @@ const spanHelperSignatures = new Map([
     params: [0x7e, 0x7f, 0x7f], results: [0x7f],
   }],
 ]);
+const atomicStatus = [0x7f];
+const atomicHelperSignatures = new Map([
+  ["kwfex_guestva_raw.atomic_load_u32", { params: [0x7e, 0x7f], results: atomicStatus }],
+  ["kwfex_guestva_raw.atomic_load_u64", { params: [0x7e, 0x7f], results: atomicStatus }],
+  ["kwfex_guestva_raw.atomic_store_u32", { params: [0x7e, 0x7f], results: atomicStatus }],
+  ["kwfex_guestva_raw.atomic_store_u64", { params: [0x7e, 0x7e], results: atomicStatus }],
+  ...["add", "sub", "and", "or", "xor", "xchg"].flatMap((op) => [
+    [`kwfex_guestva_raw.atomic_rmw_${op}_u32`, { params: [0x7e, 0x7f, 0x7f], results: atomicStatus }],
+    [`kwfex_guestva_raw.atomic_rmw_${op}_u64`, { params: [0x7e, 0x7e, 0x7f], results: atomicStatus }],
+  ]),
+  ["kwfex_guestva_raw.atomic_cmpxchg_u32", { params: [0x7e, 0x7f, 0x7f, 0x7f], results: atomicStatus }],
+  ["kwfex_guestva_raw.atomic_cmpxchg_u64", { params: [0x7e, 0x7e, 0x7e, 0x7f], results: atomicStatus }],
+]);
+const helperSignatures = new Map([...spanHelperSignatures, ...atomicHelperSignatures]);
 
 function readU32(buf, st) {
   let value = 0;
@@ -355,7 +387,7 @@ for (let i = 0; i < oldImportCount; i++) {
       markerNames.push(name);
       oldFuncImports.push({ kind: "marker", stub: markerTypes.length - 1 });
     } else if (allowedHelpers.has(helperKey)) {
-      const expectedSignature = spanHelperSignatures.get(helperKey);
+      const expectedSignature = helperSignatures.get(helperKey);
       if (expectedSignature) {
         const actualSignature = functionTypes[typeIdx];
         const matches = actualSignature &&
