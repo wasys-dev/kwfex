@@ -1332,6 +1332,8 @@ jobs:
             --export=kwfex_z3e_convert_4_to_8888 \
             --export=kwfex_z3e_blend_const_alpha_32 \
             --export=kwfex_z3e_color_matrix_32 \
+            --export=kwfex_z3e_porter_duff_32 \
+            --export=kwfex_z3e_rotate90_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
@@ -1582,6 +1584,42 @@ jobs:
                     op |= ((uint32_t)v << (r * 8));
                   }
                   dst[(size_t)y * (size_t)w + (size_t)x] = op;
+                }
+              }
+              free(src);
+            } else if (mode == 4u) {
+              /* porter_duff_32: s_stride encodes mode (0..3) */
+              uint32_t pmode = (uint32_t)s_stride;
+              size_t n = out_n * 4u;
+              uint8_t *d = (uint8_t *)malloc(n);
+              uint8_t *s = (uint8_t *)malloc(n);
+              if (!d || !s) { free(d); free(s); free(dst); return 3; }
+              if (fread(d, 1, n, stdin) != n || fread(s, 1, n, stdin) != n) { free(d); free(s); free(dst); return 4; }
+              uint8_t *o = (uint8_t *)dst;
+              for (size_t i = 0; i < out_n; ++i) {
+                uint32_t sa = s[i * 4u + 3u], da = d[i * 4u + 3u];
+                for (size_t c = 0; c < 4u; ++c) {
+                  uint32_t sc = s[i * 4u + c], dc = d[i * 4u + c], oc, t;
+                  if (pmode == 0u) { t = dc * (255u - sa) + 1u; oc = sc + ((t + (t >> 8)) >> 8); }
+                  else if (pmode == 1u) { t = sc * (255u - da) + 1u; oc = dc + ((t + (t >> 8)) >> 8); }
+                  else if (pmode == 2u) { t = sc * da + 1u; oc = (t + (t >> 8)) >> 8; }
+                  else { t = sc * (255u - da) + 1u; oc = (t + (t >> 8)) >> 8; }
+                  o[i * 4u + c] = (uint8_t)(oc > 255u ? 255u : oc);
+                }
+              }
+              free(d); free(s);
+            } else if (mode == 5u || mode == 6u) {
+              /* rotate90_32: mode==5 CW, mode==6 CCW; src is w x h, dst is h x w */
+              int32_t cw = (mode == 5u) ? 1 : 0;
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) { free(dst); return 3; }
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) { free(src); free(dst); return 4; }
+              for (int32_t y = 0; y < h; ++y) {
+                const uint32_t *sr = (const uint32_t *)(src + (size_t)y * (size_t)s_stride);
+                for (int32_t x = 0; x < w; ++x) {
+                  int32_t dy = cw ? x : (w - 1 - x);
+                  int32_t dx = cw ? (h - 1 - y) : y;
+                  dst[(size_t)dy * (size_t)h + (size_t)dx] = sr[x];
                 }
               }
               free(src);
