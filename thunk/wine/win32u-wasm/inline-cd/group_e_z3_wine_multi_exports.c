@@ -137,6 +137,7 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
   const int rev_y = (d_stride > 0 && s_stride > 0 && dst_va_row0 > src_va_row0);
   const int d_rev = (rev_y || d_stride < 0);
   const int s_rev = (rev_y || s_stride < 0);
+  int d_contig_ok = 1, s_contig_ok = 1;
   uint64_t d_base = 0u, d_end = 0u, d_back = 0u;
   uint64_t s_base = 0u, s_end = 0u, s_back = 0u;
   const int64_t d_last = (int64_t)(h - 1) * (int64_t)d_stride;
@@ -183,12 +184,17 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
         } else {
           uint64_t fv = d_va;
           if (d_rev && d_va > d_min && rem < 65536) {
-            const uint64_t end_va = d_va + (uint64_t)(uint32_t)rem;
-            const uint64_t end_page = (end_va + UINT64_C(4095)) & ~UINT64_C(4095);
-            if (end_page > UINT64_C(65536)) {
-              const uint64_t win_start = end_page - UINT64_C(65536);
-              fv = (win_start > d_min) ? win_start : d_min;
-              if (fv > d_va) fv = d_va;
+            if (d_contig_ok) {
+              const uint64_t end_va = d_va + (uint64_t)(uint32_t)rem;
+              const uint64_t end_page = (end_va + UINT64_C(4095)) & ~UINT64_C(4095);
+              if (end_page > UINT64_C(65536)) {
+                const uint64_t win_start = end_page - UINT64_C(65536);
+                fv = (win_start > d_min) ? win_start : d_min;
+                if (fv > d_va) fv = d_va;
+              }
+            } else {
+              const uint64_t page_start = d_va & ~UINT64_C(4095);
+              fv = (page_start > d_min) ? page_start : d_min;
             }
           }
           uint64_t rq = (d_max_end > fv) ? (d_max_end - fv) : (uint64_t)(uint32_t)rem;
@@ -204,11 +210,24 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
             d_off = fo + (d_va - fv);
             dn = (av >= (uint64_t)(uint32_t)rem) ? rem : (int32_t)av;
           } else {
-            fn = gva_ps_write_span(d_va, rem, &fo);
-            if (fn <= 0) return 1;
-            d_base = d_va; d_end = d_va + (uint64_t)(uint32_t)fn; d_back = fo;
-            d_off = fo;
-            dn = (fn >= rem) ? rem : fn;
+            /* Fragmented non-contiguous PFNs: lock to va's own 4 KiB page start! */
+            if (d_rev) d_contig_ok = 0;
+            const uint64_t ps = d_va & ~UINT64_C(4095);
+            const uint64_t pfv = (ps > d_min) ? ps : d_min;
+            const uint64_t prq = (d_va - pfv) + (uint64_t)(uint32_t)rem;
+            fn = gva_ps_write_span(pfv, (int32_t)(prq > UINT64_C(65536) ? UINT64_C(65536) : prq), &fo);
+            if (fn > 0 && pfv + (uint64_t)(uint32_t)fn > d_va) {
+              d_base = pfv; d_end = pfv + (uint64_t)(uint32_t)fn; d_back = fo;
+              const uint64_t av = d_end - d_va;
+              d_off = fo + (d_va - pfv);
+              dn = (av >= (uint64_t)(uint32_t)rem) ? rem : (int32_t)av;
+            } else {
+              fn = gva_ps_write_span(d_va, rem, &fo);
+              if (fn <= 0) return 1;
+              d_base = d_va; d_end = d_va + (uint64_t)(uint32_t)fn; d_back = fo;
+              d_off = fo;
+              dn = (fn >= rem) ? rem : fn;
+            }
           }
         }
         if (s_end > s_base && (s_va - s_base) < (s_end - s_base)) {
@@ -218,12 +237,17 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
         } else {
           uint64_t fv = s_va;
           if (s_rev && s_va > s_min && rem < 65536) {
-            const uint64_t end_va = s_va + (uint64_t)(uint32_t)rem;
-            const uint64_t end_page = (end_va + UINT64_C(4095)) & ~UINT64_C(4095);
-            if (end_page > UINT64_C(65536)) {
-              const uint64_t win_start = end_page - UINT64_C(65536);
-              fv = (win_start > s_min) ? win_start : s_min;
-              if (fv > s_va) fv = s_va;
+            if (s_contig_ok) {
+              const uint64_t end_va = s_va + (uint64_t)(uint32_t)rem;
+              const uint64_t end_page = (end_va + UINT64_C(4095)) & ~UINT64_C(4095);
+              if (end_page > UINT64_C(65536)) {
+                const uint64_t win_start = end_page - UINT64_C(65536);
+                fv = (win_start > s_min) ? win_start : s_min;
+                if (fv > s_va) fv = s_va;
+              }
+            } else {
+              const uint64_t page_start = s_va & ~UINT64_C(4095);
+              fv = (page_start > s_min) ? page_start : s_min;
             }
           }
           uint64_t rq = (s_max_end > fv) ? (s_max_end - fv) : (uint64_t)(uint32_t)rem;
@@ -239,11 +263,24 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
             s_off = fo + (s_va - fv);
             sn = (av >= (uint64_t)(uint32_t)rem) ? rem : (int32_t)av;
           } else {
-            fn = gva_ps_read_span(s_va, rem, &fo);
-            if (fn <= 0) return 1;
-            s_base = s_va; s_end = s_va + (uint64_t)(uint32_t)fn; s_back = fo;
-            s_off = fo;
-            sn = (fn >= rem) ? rem : fn;
+            /* Fragmented non-contiguous PFNs: lock to va's own 4 KiB page start! */
+            if (s_rev) s_contig_ok = 0;
+            const uint64_t ps = s_va & ~UINT64_C(4095);
+            const uint64_t pfv = (ps > s_min) ? ps : s_min;
+            const uint64_t prq = (s_va - pfv) + (uint64_t)(uint32_t)rem;
+            fn = gva_ps_read_span(pfv, (int32_t)(prq > UINT64_C(65536) ? UINT64_C(65536) : prq), &fo);
+            if (fn > 0 && pfv + (uint64_t)(uint32_t)fn > s_va) {
+              s_base = pfv; s_end = pfv + (uint64_t)(uint32_t)fn; s_back = fo;
+              const uint64_t av = s_end - s_va;
+              s_off = fo + (s_va - pfv);
+              sn = (av >= (uint64_t)(uint32_t)rem) ? rem : (int32_t)av;
+            } else {
+              fn = gva_ps_read_span(s_va, rem, &fo);
+              if (fn <= 0) return 1;
+              s_base = s_va; s_end = s_va + (uint64_t)(uint32_t)fn; s_back = fo;
+              s_off = fo;
+              sn = (fn >= rem) ? rem : fn;
+            }
           }
         }
         const int32_t step = (dn < sn) ? dn : sn;

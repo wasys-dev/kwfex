@@ -371,7 +371,7 @@ const report = {
   schema: "kwfex.h3-wine-text-paragraph-batch.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18358092394,
+  pinnedZ3ArtifactId: 18358766777,
   glyphs: GLYPHS,
   results,
 };

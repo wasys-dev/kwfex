@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18358092394, 2e34c3ba: Z3_PNGENC_DELTAVARINT_SGEMM_LTO_CHECK)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18358092394/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "ca907e0e5e786d549a46e62051ff2b6569dd9e584343bb9964ddb0fd5b7bdcd0  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18358766777, f449cf51: load_v32/store_v32 + Z3_BACKING_V32_AND_ALPHA8_ED25519_CHECK)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18358766777/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "b2c91babc3df8fc6276b2273eb3c2b508cb8170ce692b719c1149ebe0d9f9a77  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -1511,6 +1511,7 @@ jobs:
               "replace_lane": sum(v for k, v in cnt.items() if "replace_lane" in k),
               "v128_load": sum(v for k, v in cnt.items() if k.startswith("v128.load")),
               "v128_store": sum(v for k, v in cnt.items() if k.startswith("v128.store")),
+              "load32_zero": cnt.get("v128.load32_zero", 0),
               "load64_zero": cnt.get("v128.load64_zero", 0),
               "store64_lane": cnt.get("v128.store64_lane", 0),
               "i16x8_mul": cnt.get("i16x8.mul", 0),
@@ -1522,8 +1523,8 @@ jobs:
           }
           pathlib.Path(sys.argv[2]).write_text(json.dumps({"schema": "kwfex.multi-z3e-simd-audit.v1", "ops": ops}, indent=2) + "\n")
           print("MULTI_Z3E_SIMD_AUDIT " + json.dumps(ops))
-          if ops["load64_zero"] < 1 or ops["store64_lane"] < 1:
-              raise SystemExit(f"expected v128.load64_zero and v128.store64_lane in multi_z3e_v128: {ops}")
+          if ops["load32_zero"] < 1 or ops["load64_zero"] < 1 or ops["store64_lane"] < 1:
+              raise SystemExit(f"expected v128.load32_zero, load64_zero and store64_lane in multi_z3e_v128: {ops}")
           if ops["extract_lane"] != 0 or ops["replace_lane"] != 0:
               exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$\S+|\d+)\)\)', wat)}
               culprits = []

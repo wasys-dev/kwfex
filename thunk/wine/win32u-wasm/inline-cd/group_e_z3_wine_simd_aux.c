@@ -97,6 +97,9 @@ extern void back_store_u16(uint64_t off, uint32_t val);
 __attribute__((import_module("kwfex_backing_raw"), import_name("store_u32")))
 extern void back_store_u32(uint64_t off, uint32_t val);
 
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_v32")))
+extern v128_t back_load_v32(uint64_t off);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_v64")))
 extern v128_t back_load_v64(uint64_t off);
 
@@ -329,6 +332,7 @@ typedef struct {
   uint64_t min_va;
   uint64_t max_end;
   int32_t  rev;
+  int32_t  contig_ok;
   gva_batch_span_cache_t *bsc;
 } gva_span_cache_t;
 
@@ -339,6 +343,7 @@ static inline void gva_sc_init_bsc(
   c->base_va = 0u;
   c->end_va = 0u;
   c->back_off = 0u;
+  c->contig_ok = 1;
   c->bsc = bsc;
   if (stride >= 0) {
     c->min_va = row0_va;
@@ -378,12 +383,17 @@ static inline int32_t gva_sc_fetch(
   }
   uint64_t fetch_va = va;
   if (c->rev && va > c->min_va && max_bytes < 65536) {
-    const uint64_t end_va = va + (uint64_t)(uint32_t)max_bytes;
-    const uint64_t end_page = (end_va + UINT64_C(4095)) & ~UINT64_C(4095);
-    if (end_page > UINT64_C(65536)) {
-      const uint64_t win_start = end_page - UINT64_C(65536);
-      fetch_va = (win_start > c->min_va) ? win_start : c->min_va;
-      if (fetch_va > va) fetch_va = va;
+    if (c->contig_ok) {
+      const uint64_t end_va = va + (uint64_t)(uint32_t)max_bytes;
+      const uint64_t end_page = (end_va + UINT64_C(4095)) & ~UINT64_C(4095);
+      if (end_page > UINT64_C(65536)) {
+        const uint64_t win_start = end_page - UINT64_C(65536);
+        fetch_va = (win_start > c->min_va) ? win_start : c->min_va;
+        if (fetch_va > va) fetch_va = va;
+      }
+    } else {
+      const uint64_t page_start = va & ~UINT64_C(4095);
+      fetch_va = (page_start > c->min_va) ? page_start : c->min_va;
     }
   } else if (c->bsc != NULL && !c->rev) {
     /* Inside dispatch_batch_v2, align to 4 KiB page and pull up to 16 contiguous TLB-valid
@@ -411,6 +421,23 @@ static inline int32_t gva_sc_fetch(
     return (avail >= (uint64_t)(uint32_t)max_bytes) ? max_bytes : (int32_t)avail;
   }
   if (fetch_va != va) {
+    /* Fragmented non-contiguous PFNs: lock backward anchor to va's own 4 KiB page start! */
+    if (c->rev) c->contig_ok = 0;
+    const uint64_t ps = va & ~UINT64_C(4095);
+    const uint64_t pfv = (ps > c->min_va) ? ps : c->min_va;
+    const uint64_t prq = (va - pfv) + (uint64_t)(uint32_t)max_bytes;
+    n = is_write
+        ? gva_ps_write_span(pfv, (int32_t)(prq > UINT64_C(65536) ? UINT64_C(65536) : prq), &foff)
+        : gva_ps_read_span(pfv, (int32_t)(prq > UINT64_C(65536) ? UINT64_C(65536) : prq), &foff);
+    if (n > 0 && pfv + (uint64_t)(uint32_t)n > va) {
+      c->base_va = pfv;
+      c->end_va = pfv + (uint64_t)(uint32_t)n;
+      c->back_off = foff;
+      if (c->bsc != NULL) gva_bsc_insert(is_write ? &c->bsc->w : &c->bsc->r, pfv, n, foff);
+      const uint64_t avail = c->end_va - va;
+      *out_off = foff + (va - pfv);
+      return (avail >= (uint64_t)(uint32_t)max_bytes) ? max_bytes : (int32_t)avail;
+    }
     n = is_write
         ? gva_ps_write_span(va, max_bytes, &foff)
         : gva_ps_read_span(va, max_bytes, &foff);
@@ -1305,12 +1332,11 @@ static int32_t draw_gray_glyph_8888_v128_bsc(
       const uint64_t d = dc.d_off, m = dc.s_off;
       int32_t x = 0;
       for (; x + 8 <= c_px; x += 8) {
-        const uint32_t m4a = back_load_u32(m + (uint64_t)x);
-        const uint32_t m4b = back_load_u32(m + (uint64_t)(x + 4));
-        if (m4a != 0u) {
+        const v128_t mva = back_load_v32(m + (uint64_t)x);
+        const v128_t mvb = back_load_v32(m + (uint64_t)(x + 4));
+        if (wasm_v128_any_true(mva)) {
           const v128_t dv = back_load_v128(d + (uint64_t)(x * 4));
-          const v128_t mv = wasm_i32x4_splat((int32_t)m4a);
-          const v128_t av = wasm_i8x16_shuffle(mv, mv, 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+          const v128_t av = wasm_i8x16_shuffle(mva, mva, 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
           const v128_t a01 = wasm_u16x8_extend_low_u8x16(av);
           const v128_t a23 = wasm_u16x8_extend_high_u8x16(av);
           const v128_t r01 = div255_round_u16x8(wasm_i16x8_add(
@@ -1322,10 +1348,9 @@ static int32_t draw_gray_glyph_8888_v128_bsc(
           const v128_t blended = wasm_v128_and(wasm_u8x16_narrow_i16x8(r01, r23), vmask_rgb);
           back_store_v128(d + (uint64_t)(x * 4), wasm_v128_bitselect(dv, blended, wasm_i32x4_eq(av, vzero)));
         }
-        if (m4b != 0u) {
+        if (wasm_v128_any_true(mvb)) {
           const v128_t dv = back_load_v128(d + (uint64_t)((x + 4) * 4));
-          const v128_t mv = wasm_i32x4_splat((int32_t)m4b);
-          const v128_t av = wasm_i8x16_shuffle(mv, mv, 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+          const v128_t av = wasm_i8x16_shuffle(mvb, mvb, 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
           const v128_t a01 = wasm_u16x8_extend_low_u8x16(av);
           const v128_t a23 = wasm_u16x8_extend_high_u8x16(av);
           const v128_t r01 = div255_round_u16x8(wasm_i16x8_add(
@@ -1339,10 +1364,9 @@ static int32_t draw_gray_glyph_8888_v128_bsc(
         }
       }
       for (; x + 4 <= c_px; x += 4) {
-        const uint32_t m4 = back_load_u32(m + (uint64_t)x);
-        if (m4 == 0u) continue;
+        const v128_t mv = back_load_v32(m + (uint64_t)x);
+        if (!wasm_v128_any_true(mv)) continue;
         const v128_t dv = back_load_v128(d + (uint64_t)(x * 4));
-        const v128_t mv = wasm_i32x4_splat((int32_t)m4);
         const v128_t av = wasm_i8x16_shuffle(mv, mv, 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
         const v128_t a01 = wasm_u16x8_extend_low_u8x16(av);
         const v128_t a23 = wasm_u16x8_extend_high_u8x16(av);

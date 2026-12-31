@@ -729,6 +729,51 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     x.kwfex_inline_unbind_tlb();
   }
 
+  /* 5c. Fragmented non-contiguous PFN regression test for copy_rect_32_memmove (mirrors real Linux mmap!) */
+  let fragRev0Hits = 0, fragRev1Hits = 0;
+  {
+    const FW = 256, FH = 256, FSTR = FW * 4, FBYTES = FSTR * FH, FPAGES = FBYTES / 4096; /* 64 pages */
+    const FRAG_D = 0x0000555505400000n, FRAG_S = 0x0000555505800000n;
+    const fh = new MockHost(isMem64);
+    const mapFrag = (baseVa) => {
+      const poolBase = fh.nextHost;
+      fh.nextHost += BigInt(FPAGES * 3) * PAGE_SIZE;
+      for (let i = 0; i < FPAGES; i++) {
+        const va = baseVa + BigInt(i) * PAGE_SIZE;
+        const pfnOff = poolBase + BigInt((FPAGES - 1 - i) * 3) * PAGE_SIZE; /* reversed & gapped: ZERO adjacent PFNs! */
+        fh.pages.set(va, { off: pfnOff, cowRo: false, codeMarked: false });
+        fh.fillTlb(va, false);
+        fh.fillTlb(va, true);
+      }
+    };
+    mapFrag(FRAG_D);
+    mapFrag(FRAG_S);
+    const fsrc = new Uint8Array(FBYTES); fillPattern(fsrc, 0x77112233);
+    fh.writeBytes(FRAG_S, fsrc);
+    fh.writeBytes(FRAG_D, fsrc);
+    const fx = new WebAssembly.Instance(mod, fh.imports()).exports;
+
+    /* rev_y = 0 (FRAG_D < FRAG_S) */
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_copy_rect_32_memmove(FRAG_D, FRAG_S, FW, FH, FSTR, FSTR), 0);
+    fragRev0Hits = Number(fx.kwfex_inline_stats(8));
+    assert.equal(sha256(fh.readBytes(FRAG_D, FBYTES)), sha256(fsrc), `${profile} frag memmove rev0 parity`);
+    assert.ok(fragRev0Hits <= Math.ceil(FPAGES * 2 * 1.5), `${profile} frag rev0 hits=${fragRev0Hits} > 1.5x*${FPAGES * 2}`);
+
+    /* rev_y = 1 (overlapping downward shift on SAME fragmented buffer!) */
+    const expDown = fsrc.slice();
+    expDown.copyWithin(4 * FSTR, 0, (FH - 4) * FSTR);
+    fh.writeBytes(FRAG_D, fsrc);
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_copy_rect_32_memmove(FRAG_D + BigInt(4 * FSTR), FRAG_D, FW, FH - 4, FSTR, FSTR), 0);
+    fragRev1Hits = Number(fx.kwfex_inline_stats(8));
+    assert.equal(sha256(fh.readBytes(FRAG_D, FBYTES)), sha256(expDown), `${profile} frag memmove rev1 overlap parity`);
+    assert.ok(fragRev1Hits <= Math.ceil(FPAGES * 2 * 1.5), `${profile} frag rev1 hits=${fragRev1Hits} > 1.5x*${FPAGES * 2}`);
+    fx.kwfex_inline_unbind_tlb();
+  }
+
   /* Fault-before-write on 640x480 last page */
   for (const [fname, expRc, mode] of [["cow_ro", -5, "cowRo"], ["code_flag", -6, "codeMarked"]]) {
     const fh = new MockHost(isMem64);
@@ -778,6 +823,8 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     desktop640x480Ms: Number(desktopMs.toFixed(3)),
     blend565_256x256Ms: Number(b565Ms.toFixed(3)),
     blend555_256x256Ms: Number(b555Ms.toFixed(3)),
+    fragRev0Hits,
+    fragRev1Hits,
     pageSliceHitsPer5Frames: sliceHits,
     pageSliceMisses: sliceMisses,
     bytesMutatedOnFault: 0,
@@ -789,10 +836,11 @@ const report = {
   schema: "kwfex.h3-upstream-dibdrv-differential.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18358092394,
+  pinnedZ3ArtifactId: 18358766777,
   wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
   results,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
+console.log(`H3_FRAGMENTED_PFN_MEMMOVE_CHECK=PASS up64_rev0_hits=${results.up64.fragRev0Hits} up64_rev1_hits=${results.up64.fragRev1Hits} up32_rev0_hits=${results.up32.fragRev0Hits} up32_rev1_hits=${results.up32.fragRev1Hits} pages=64 max_ratio=${Math.max(results.up64.fragRev0Hits, results.up64.fragRev1Hits, results.up32.fragRev0Hits, results.up32.fragRev1Hits) / 128}`);
 console.log(`H3_WINE_16BPP_SIMD_BENCH=PASS up64_565_ms=${results.up64.blend565_256x256Ms} up32_565_ms=${results.up32.blend565_256x256Ms} up64_555_ms=${results.up64.blend555_256x256Ms} up32_555_ms=${results.up32.blend555_256x256Ms} misses=0`);
 console.log(`H3_UPSTREAM_DIBDRV_DIFF=PASS up64_checks=${results.up64.diffChecks} up32_checks=${results.up32.diffChecks} desktop640x480_up64_ms=${results.up64.desktop640x480Ms} desktop640x480_up32_ms=${results.up32.desktop640x480Ms} misses=0 bytes_mutated=0 exports=101`);
