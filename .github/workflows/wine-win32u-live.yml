@@ -23,7 +23,7 @@ permissions:
 jobs:
   contract-and-pe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,27 +34,27 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ 22405d50 Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + 16bpp v128 SIMD (18357589139, extract=0/replace=0)
+      - name: Download pinned H3 #111 @ fa8cda92 Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + 16bpp v128 + frag-PFN memmove (18359717727, extract=0/replace=0)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53035692277'
-          name: wine-win32u-inline-cd-0da5f2a08c8acf278a70fe558c78f16a22ea15d5
+          run-id: '53037013722'
+          name: wine-win32u-inline-cd-b26e894f1e60ce9e3293f6081bc700b8140c36b6
           path: inputs/h3-inline-cd
 
-      - name: Download pinned C1 #116 @ cc2b531d LLVM auto-hoisted 12/12 + 16-page span carry + fused atomic (18358656661, extract=0/replace=0)
+      - name: Download pinned C1 #116 @ f6ac91e3 LLVM auto-hoisted 12/12 + 16-page span carry + fused atomic (18358149315, extract=0/replace=0)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53034895889'
-          name: guestva-marked-frontend-a8509af00fe8e86bb2827a9020542b3f401b171c
+          run-id: '53037290213'
+          name: guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec
           path: inputs/c1-frontend
 
       - name: Verify V1 wire contract layout, C2 #118 inline D/Z3E bridge contract & build PE, providers, and GVA fault probe
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends \
             gcc clang g++-mingw-w64-x86-64-posix
           node --check test/wine-win32u-live/resident_wasm_server.mjs
           node --check test/wine-win32u-live/abi10_host_bridge.mjs
@@ -942,15 +942,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53035692277'
-          name: wine-win32u-inline-cd-0da5f2a08c8acf278a70fe558c78f16a22ea15d5
+          run-id: '53037013722'
+          name: wine-win32u-inline-cd-b26e894f1e60ce9e3293f6081bc700b8140c36b6
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53034895889'
-          name: guestva-marked-frontend-a8509af00fe8e86bb2827a9020542b3f401b171c
+          run-id: '53037290213'
+          name: guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec
           path: inputs/c1-frontend
 
       - uses: actions/download-artifact@v4
@@ -1004,7 +1004,7 @@ jobs:
             --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
 
           for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18357589139, 16bpp v128) + C1 #116 (18358656661, 12/12 + span-carry) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18359717727, 16bpp v128 + frag-PFN memmove) + C1 #116 (18358149315, 12/12 + span-carry) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -1184,10 +1184,10 @@ jobs:
               policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18357589139,
+              h3Artifact: 18359717727,
               z3Artifact: 18338241790,
               z3PageSliceStatsArtifact: 18325563472,
-              c1Artifact: 18358656661,
+              c1Artifact: 18358149315,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: inlineArmsAccepted,
               eAutoPhaseAttribution: {
@@ -1259,8 +1259,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53035692277'
-          name: wine-win32u-inline-cd-0da5f2a08c8acf278a70fe558c78f16a22ea15d5
+          run-id: '53037013722'
+          name: wine-win32u-inline-cd-b26e894f1e60ce9e3293f6081bc700b8140c36b6
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -1397,7 +1397,7 @@ jobs:
               implementation_class: "manual_simd_v128",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18357589139,
+              h3Artifact: 18359717727,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: pe.liveWineModeDAccepted && rep.liveWineModeDAccepted,
               vmHaltTuples: { proton_d_stock: exStock, proton_z3e_v128: exCand },
@@ -1464,8 +1464,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53035692277'
-          name: wine-win32u-inline-cd-0da5f2a08c8acf278a70fe558c78f16a22ea15d5
+          run-id: '53037013722'
+          name: wine-win32u-inline-cd-b26e894f1e60ce9e3293f6081bc700b8140c36b6
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -1628,7 +1628,7 @@ jobs:
             if (pe.copyAccounting.metadataCopyBytes <= 0 || cow.copyAccounting.metadataCopyBytes <= 0) throw new Error("PROTON-COUNTERS-1231-2037 missing measured copy bytes");
             if (pe.x86FallbackCalls !== 0 || cow.x86FallbackCalls !== 0) throw new Error("x86 fallback violation");
             if (cow.pageFaultUnwinds < 2 || cow.sameRipRestarts < 2) throw new Error(`expected multiop fork-COW restarts >= 2, got ${JSON.stringify(cow)}`);
-            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v5", policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18357589139, ops: 11, cases: 22, rows, startupPerOp: startup.perOp, processInitPerOp: procInit.perOp, probePerOp: pe.perOp, startupStats: startup, processInitStats: procInit, peStats: pe, cowStats: cow };
+            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v5", policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18359717727, ops: 11, cases: 22, rows, startupPerOp: startup.perOp, processInitPerOp: procInit.perOp, probePerOp: pe.perOp, startupStats: startup, processInitStats: procInit, peStats: pe, cowStats: cow };
             fs.writeFileSync("out/evidence-multiop/live-wine-multiop-summary.json", JSON.stringify(summary, null, 2) + "\n");
             console.log(`Z2_LIVE_WINE_MULTIOP_GDI=PASS cases=22/22 ops=11 startup_reuses=${startup.residentInstanceReuses} proc_init_reuses=${procInit.residentInstanceReuses} probe_reuses=${pe.residentInstanceReuses} res_creates=${totalCreates} res_reuses=${totalReuses} pixel_staging_bytes=${pe.copyAccounting.pixelStagingBytes} metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
           ' | tee out/evidence-multiop/summary-banner.txt
