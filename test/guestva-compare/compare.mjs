@@ -15,10 +15,11 @@ const c2TracePath = args.has("--c2-trace") ? resolve(args.get("--c2-trace")) : n
 const c2ArtifactDir = args.has("--c2-artifact-dir") ? resolve(args.get("--c2-artifact-dir")) : null;
 const c1FrontendDir = args.has("--c1-frontend-dir") ? resolve(args.get("--c1-frontend-dir")) : null;
 const z2LiveWineDir = args.has("--z2-live-wine-dir") ? resolve(args.get("--z2-live-wine-dir")) : null;
+const z2TraceOnDir = args.has("--z2-trace-on-dir") ? resolve(args.get("--z2-trace-on-dir")) : null;
 const h3MultisizeDir = args.has("--h3-multisize-dir") ? resolve(args.get("--h3-multisize-dir")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
-if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--z2-live-wine-dir", "--h3-multisize-dir", "--c2-trace", "--c2-artifact-dir"].every((key) => args.has(key))) {
-	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --z2-live-wine-dir DIR --h3-multisize-dir DIR --c2-trace FILE --c2-artifact-dir DIR --out FILE [--candidate-manifest FILE]");
+if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--z2-live-wine-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--c2-trace", "--c2-artifact-dir"].every((key) => args.has(key))) {
+	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --z2-live-wine-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --c2-trace FILE --c2-artifact-dir DIR --out FILE [--candidate-manifest FILE]");
 }
 
 const LIVE_BASELINES = [
@@ -60,13 +61,13 @@ const LATEST_Z2_LIVE = {
 
 const C2_PINNED_TRACE = {
 	owner: "C2",
-	commit: "117a2ddbf1e29a6f5f81f691f0004964a3c48916",
-	runId: "52950703847",
-	jobId: "163939371584",
-	artifactId: "18324682250",
-	artifactName: "kwemu-inline-c-d-117a2ddbf1e29a6f5f81f691f0004964a3c48916",
-	zipBytes: 16168331,
-	zipSha256: "4161aaa668881cc9464f4e273ddd13fb6c94a60967292561bec0cb64756043f6",
+	commit: "538336dde9e3cb1f842c441878a018373066affe",
+	runId: "52953389716",
+	jobId: "163948265232",
+	artifactId: "18324949622",
+	artifactName: "kwemu-inline-c-d-538336dde9e3cb1f842c441878a018373066affe",
+	zipBytes: 16165156,
+	zipSha256: "b39d8ce8620c767aa67581b905805328d536e0b9cf97d7cac58bc654c3614fea",
 };
 
 const C1_MARKED_FRONTEND = {
@@ -86,6 +87,21 @@ const Z2_LIVE_WINE = {
 	owner: "Z2",
 	pullRequest: 112,
 	branch: "codex/z2-wine-win32u-thunk",
+	commit: "3675f55fbd8e14c18d060876bd8e1aa5a8f5a9fc",
+	runId: "52952935084",
+	jobId: "163947924627",
+	artifactId: "18325604974",
+	artifactName: "wine-win32u-live-inline-d-602fad37323c642cab855c889228a3452575ef1e",
+	zipBytes: 51124,
+	zipSha256: "6f6c6d9b8880d85307bb2f5d78da169c1d0e3c7fe8ecc7b1bfe04151299493b6",
+	c2KernelArtifact: "18316168022",
+	h3Artifact: "18324612325",
+	z3Artifact: "18316608008",
+	c1Artifact: "18322366371",
+};
+
+const Z2_TRACE_ON_QUARANTINE = {
+	owner: "Z2",
 	commit: "5ea4a89b25cddbc7883ca3e2d15605b8ad2c2f3e",
 	runId: "52948545854",
 	jobId: "163932757991",
@@ -93,10 +109,6 @@ const Z2_LIVE_WINE = {
 	artifactName: "wine-win32u-live-inline-d-d3e23f923ba54dcb1baa31cce1421b3a3a1537e3",
 	zipBytes: 45142,
 	zipSha256: "a9005c63832fda828467ee6afd7d189f8fa87fcf8dc3debeee5b7be540766637",
-	c2KernelArtifact: "18316168022",
-	h3Artifact: "18320240341",
-	z3Artifact: "18316608008",
-	c1Artifact: "18322366371",
 };
 
 const H3_MULTISIZE_CEILING = {
@@ -447,8 +459,17 @@ function compareTimingArms(arms, functionalParity) {
 }
 
 function traceInteger(value, label) {
-	if (!nonNegativeInteger(value)) throw new Error(`C2 trace ${label} must be a non-negative safe integer`);
-	return value;
+	const exact = traceBigInteger(value, label);
+	if (exact > BigInt(Number.MAX_SAFE_INTEGER)) {
+		throw new Error(`C2 trace ${label} exceeds the safe integer range for report output`);
+	}
+	return Number(exact);
+}
+
+function traceBigInteger(value, label) {
+	if (typeof value === "number" && nonNegativeInteger(value)) return BigInt(value);
+	if (typeof value === "string" && /^(0|[1-9]\d*)$/.test(value)) return BigInt(value);
+	throw new Error(`C2 trace ${label} must be a non-negative safe integer or canonical decimal integer string`);
 }
 
 function traceDecimal(value, label) {
@@ -465,17 +486,19 @@ const C2_HOST_PHASE_EVENT_FIELDS = [
 ];
 
 function normalizeC2HostPhase(row, label) {
-	const phase = Object.fromEntries(C2_HOST_PHASE_FIELDS.map((field) => [field, traceInteger(row?.[field], `${label}.${field}`)]));
-	const accounted = BigInt(phase.wasmExecNs) + BigInt(phase.instanceSetupNs) +
-		BigInt(phase.diagnosticOverheadNs) + BigInt(phase.otherHostNs);
-	if (BigInt(phase.dispatchWallNs) !== accounted) {
+	const exact = Object.fromEntries(C2_HOST_PHASE_FIELDS.map((field) => [field, traceBigInteger(row?.[field], `${label}.${field}`)]));
+	const accounted = exact.wasmExecNs + exact.instanceSetupNs + exact.diagnosticOverheadNs + exact.otherHostNs;
+	if (exact.dispatchWallNs !== accounted) {
 		throw new Error(`C2 ${label}: dispatch wall phase accounting mismatch ${JSON.stringify({
-			dispatchWallNs: phase.dispatchWallNs,
+			dispatchWallNs: exact.dispatchWallNs.toString(),
 			accountedNs: accounted.toString(),
-			phases: phase,
+			phases: Object.fromEntries(C2_HOST_PHASE_FIELDS.map((field) => [field, exact[field].toString()])),
 		})}`);
 	}
-	return phase;
+	if (C2_HOST_PHASE_FIELDS.some((field) => exact[field] > BigInt(Number.MAX_SAFE_INTEGER))) {
+		throw new Error(`C2 ${label}: phase value exceeds safe report output range`);
+	}
+	return Object.fromEntries(C2_HOST_PHASE_FIELDS.map((field) => [field, Number(exact[field])]));
 }
 
 function validateC2HostPhaseEvents(summary, events, label) {
@@ -484,19 +507,21 @@ function validateC2HostPhaseEvents(summary, events, label) {
 	const totals = Object.fromEntries(C2_HOST_PHASE_FIELDS.map((field) => [field, 0n]));
 	for (const [index, event] of events.entries()) {
 		const eventPhase = Object.fromEntries(C2_HOST_PHASE_EVENT_FIELDS.map(([summaryField, eventField]) =>
-			[summaryField, traceInteger(event?.[eventField], `${label}.events[${index}].${eventField}`)]));
-		const accounted = BigInt(eventPhase.wasmExecNs) + BigInt(eventPhase.instanceSetupNs) +
-			BigInt(eventPhase.diagnosticOverheadNs) + BigInt(eventPhase.otherHostNs);
-		if (BigInt(eventPhase.dispatchWallNs) !== accounted) {
+			[summaryField, traceBigInteger(event?.[eventField], `${label}.events[${index}].${eventField}`)]));
+		const accounted = eventPhase.wasmExecNs + eventPhase.instanceSetupNs +
+			eventPhase.diagnosticOverheadNs + eventPhase.otherHostNs;
+		if (eventPhase.dispatchWallNs !== accounted) {
 			throw new Error(`C2 ${label}.events[${index}]: dispatch wall phase accounting mismatch ${JSON.stringify({
-				dispatchWallNs: eventPhase.dispatchWallNs, accountedNs: accounted.toString(), phases: eventPhase,
+				dispatchWallNs: eventPhase.dispatchWallNs.toString(), accountedNs: accounted.toString(),
+				phases: Object.fromEntries(C2_HOST_PHASE_FIELDS.map((field) => [field, eventPhase[field].toString()])),
 			})}`);
 		}
-		for (const field of C2_HOST_PHASE_FIELDS) totals[field] += BigInt(eventPhase[field]);
+		for (const field of C2_HOST_PHASE_FIELDS) totals[field] += eventPhase[field];
 	}
+	const exactSummary = Object.fromEntries(C2_HOST_PHASE_FIELDS.map((field) => [field, traceBigInteger(summary?.[field], `${label}.summary.${field}`)]));
 	const mismatches = Object.fromEntries(C2_HOST_PHASE_FIELDS
-		.filter((field) => totals[field] !== BigInt(phase[field]))
-		.map((field) => [field, { eventTotal: totals[field].toString(), summary: phase[field] }]));
+		.filter((field) => totals[field] !== exactSummary[field])
+		.map((field) => [field, { eventTotal: totals[field].toString(), summary: exactSummary[field].toString() }]));
 	if (Object.keys(mismatches).length > 0) {
 		throw new Error(`C2 ${label}: phase event totals differ from arm summary ${JSON.stringify(mismatches)}`);
 	}
@@ -621,7 +646,7 @@ function exactNumber(actual, expected, label) {
 	return value;
 }
 
-function parseZ2LiveWine(root) {
+function parseZ2TraceOnQuarantine(root) {
 	const summaryPath = findUniqueArtifactFile(root, "live-wine-inline-d-summary.json", "Z2");
 	const bannerPath = findUniqueArtifactFile(root, "summary-banner.txt", "Z2");
 	const summary = parseJson(summaryPath);
@@ -814,11 +839,11 @@ function parseZ2LiveWine(root) {
 		traceCallCount: stockTraceCallCount,
 	};
 	return {
-		...Z2_LIVE_WINE,
+		...Z2_TRACE_ON_QUARANTINE,
 		liveLinuxIntegration: true,
 		liveWineModeD: true,
-		classification: "real_live_wine_pe_smoke_parity",
-		performanceScope: "five-call real Wine PE parity plus separate 64-iteration repeated-arm parity; not full-game FPS",
+		classification: "trace_on_correctness_only_quarantined_qpc",
+		performanceScope: "correctness evidence only; repeat QPC comparison is invalid under asymmetric trace logging",
 		vmHaltTuples: summary.vmHaltTuples,
 		vmHalts: { count: 6, expected: 6 },
 		outputParity: { arms: allArms, sha256: refHash },
@@ -834,6 +859,262 @@ function parseZ2LiveWine(root) {
 			classification: "separate_fork_cow_probe",
 			calls: 2,
 			arms: cow,
+		},
+		parityBanner: banner,
+	};
+}
+
+function parseZ2LiveWine(root) {
+	const summaryPath = findUniqueArtifactFile(root, "live-wine-inline-d-summary.json", "Z2 fair TRACE=0");
+	const bannerPath = findUniqueArtifactFile(root, "summary-banner.txt", "Z2 fair TRACE=0");
+	const summary = parseJson(summaryPath);
+	const banner = readText(bannerPath).trim();
+	const lines = banner.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	const allArms = ["a_stock", "c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto"];
+	const thunkArms = allArms.filter((arm) => arm !== "a_stock");
+	const markerCounts = {
+		halt: lines.filter((line) => line.startsWith("Z2_VM_HALT ")).length,
+		pe: lines.filter((line) => line.startsWith("Z2_REAL_WINE_PE ")).length,
+		repeat: lines.filter((line) => line.startsWith("Z2_LIVE_WINE_REPEATED_AB ")).length,
+		cow: lines.filter((line) => line.startsWith("Z2_SEPARATE_FORK_COW_PROBE ")).length,
+		parity: lines.filter((line) => line.startsWith("Z2_LIVE_WINE_FAIR_7ARM_AB=")).length,
+	};
+	const expectedMarkers = { halt: 7, pe: 6, repeat: 7, cow: 6, parity: 1 };
+	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v3" ||
+		summary.policy !== "BIND-PHASE-1231-1726" || summary.traceInTimedLoop !== false ||
+		summary.liveLinuxIntegration !== true || summary.liveWineModeDAccepted !== true ||
+		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18324612325 ||
+		summary.z3Artifact !== 18316608008 || summary.c1Artifact !== 18322366371 ||
+		JSON.stringify(markerCounts) !== JSON.stringify(expectedMarkers) || lines.length !== 27) {
+		throw new Error(`Z2 fair TRACE=0 seven-arm summary/banner contract mismatch: ${JSON.stringify({
+			schema: summary.schema, policy: summary.policy, traceInTimedLoop: summary.traceInTimedLoop,
+			liveLinuxIntegration: summary.liveLinuxIntegration, liveWineModeDAccepted: summary.liveWineModeDAccepted,
+			c2KernelArtifact: summary.c2KernelArtifact, h3Artifact: summary.h3Artifact,
+			z3Artifact: summary.z3Artifact, c1Artifact: summary.c1Artifact,
+			bannerLineCount: lines.length, expectedBannerLineCount: 27, markerCounts,
+		})}`);
+	}
+	const parityLine = lines.find((line) => line.startsWith("Z2_LIVE_WINE_FAIR_7ARM_AB="));
+	if (!/^Z2_LIVE_WINE_FAIR_7ARM_AB=PASS arms=7\/7 trace=0 pe_commits=5\/5 repeat_iters=64 sha64=[0-9a-f]{12} sha256=[0-9a-f]{12} stock64=\S+ stock256=\S+ z3e_wp64=\S+ z3e_wp256=\S+ z3e_v128_64=\S+ z3e_v128_256=\S+ e_auto64=\S+ e_auto256=\S+ code_flag_violations=0 vm_halts=7\/7$/.test(parityLine ?? "")) {
+		throw new Error(`Z2 fair seven-arm parity banner malformed: ${JSON.stringify(parityLine)}`);
+	}
+	const haltTuples = summary.vmHaltTuples;
+	for (const arm of allArms) {
+		if (!cleanHaltTuple(haltTuples?.[arm]) || !lines.includes(`Z2_VM_HALT arm=${arm} code=0 kind=halt reason=halt`)) {
+			throw new Error(`Z2 fair artifact lacks exact clean halt tuple for ${arm}`);
+		}
+		const exit = parseJson(findUniqueArtifactFile(root, `${arm}-exit.json`, "Z2 fair TRACE=0"));
+		if (!cleanHaltTuple(exit) || !cleanHaltTuple(haltTuples[arm])) {
+			throw new Error(`Z2 ${arm} exit JSON differs from the pinned clean halt tuple: ${JSON.stringify({ exit, summary: haltTuples[arm] })}`);
+		}
+	}
+	const stdout = Object.fromEntries(allArms.map((arm) => [arm,
+		readText(findUniqueArtifactFile(root, `${arm}-stdout.txt`, "Z2 fair TRACE=0"))]));
+	if (!stdout.a_stock.includes("Z2_ALPHABLEND_PROBE_PASS cases=6") ||
+		thunkArms.some((arm) => stdout[arm] !== stdout.a_stock)) {
+		throw new Error("Z2 fair seven-arm real Wine PE stdout differs from a_stock");
+	}
+	const expectedQpc = {
+		a_stock: { "64x64": 5.7508, "256x256": 27.9283 },
+		c: { "64x64": 30.2567, "256x256": 372.1187 },
+		d0: { "64x64": 7.878, "256x256": 46.1595 },
+		e_auto: { "64x64": 8.6533, "256x256": 31.4703 },
+		z3e: { "64x64": 4.6756, "256x256": 19.9831 },
+		z3e_wp: { "64x64": 4.7216, "256x256": 20.1656 },
+		z3e_v128: { "64x64": 4.6002, "256x256": 5.7749 },
+	};
+	const expectedHost = {
+		c: [420.8017, 410.7566], d0: [53.0741, 44.1201], e_auto: [35.5054, 21.8944],
+		z3e: [22.2998, 19.792], z3e_wp: [22.0009, 19.7635], z3e_v128: [6.2361, 3.5739],
+	};
+	const guestResults = summary.repeatedAbGuestResults;
+	const hostResults = summary.repeatedAbHostResults;
+	const peResults = summary.realWinePeResults;
+	const cowResults = summary.separateForkCowProbeResults;
+	const referenceHashes = {};
+	for (const [size, key] of [["64x64", "s64"], ["256x256", "s256"]]) {
+		const row = guestResults?.a_stock?.[key];
+		if (!row || row.w !== Number(size.split("x")[0]) || row.h !== Number(size.split("x")[1]) ||
+			exactNumber(row.ok_count, 64, `Z2 a_stock ${size}.ok_count`) !== 64 ||
+			!shaPattern.test(row.dst_sha256 ?? "")) {
+			throw new Error(`Z2 stock ${size} guest result malformed: ${JSON.stringify(row)}`);
+		}
+		referenceHashes[size] = row.dst_sha256;
+	}
+	const pe = {};
+	const repeated = {};
+	const cow = {};
+	for (const arm of thunkArms) {
+		const peRow = peResults?.[arm];
+		if (!peRow) throw new Error(`Z2 fair real PE result missing ${arm}`);
+		for (const [field, value] of [["dispatchAttempts", 5], ["wasmBlendCommits", 5], ["variant8888", 4], ["variant32", 1], ["x86FallbackCalls", 0], ["codeFlagDirectWriteViolations", 0]]) {
+			exactNumber(peRow[field], value, `Z2 PE ${arm}.${field}`);
+		}
+		if (!Number.isFinite(Number(peRow.totalDispatchMs)) || Number(peRow.totalDispatchMs) <= 0) {
+			throw new Error(`Z2 PE ${arm} lacks positive dispatcher phase time`);
+		}
+		const peOut = readText(findUniqueArtifactFile(root, `${arm}-stderr.txt`, "Z2 fair TRACE=0"));
+		if ((peOut.match(/Z2_WINE_BLEND_THUNK_HIT/g) ?? []).length !== 5 ||
+			(peOut.match(/Z2_WINE_BLEND_STOCK_CALL|Z2_WINE_BLEND_THUNK_ERROR/g) ?? []).length !== 0) {
+			throw new Error(`Z2 PE ${arm} log has missing thunk hits or fallback markers`);
+		}
+		const peBanner = lines.find((line) => line.startsWith(`Z2_REAL_WINE_PE arm=${arm} `));
+		if (!peBanner?.includes("attempts=5 commits=5 x86_fb=0 ")) throw new Error(`Z2 PE banner lacks 5/5 clean evidence for ${arm}`);
+		if (arm === "e_auto" && (exactNumber(peRow.eAutoAutoHoistCalls, 0, "Z2 e_auto PE auto calls") !== 0 ||
+			exactNumber(peRow.eAutoSmokeModeCFallbacks, 5, "Z2 e_auto PE C fallback calls") !== 5)) {
+			throw new Error(`Z2 e_auto PE smoke must be attributed to checked Wasm C: ${JSON.stringify(peRow)}`);
+		}
+		pe[arm] = peRow;
+
+		const guest = guestResults?.[arm];
+		const host = hostResults?.[arm];
+		if (!guest || !host) throw new Error(`Z2 fair repeated guest/host rows missing for ${arm}`);
+		const sizeRows = {};
+		for (const [size, key] of [["64x64", "s64"], ["256x256", "s256"]]) {
+			const item = guest[key];
+			if (!item || item.w !== Number(size.split("x")[0]) || item.h !== Number(size.split("x")[1]) ||
+				exactNumber(item.ok_count, 64, `Z2 ${arm} ${size}.ok_count`) !== 64 ||
+				item.dst_sha256 !== referenceHashes[size]) {
+				throw new Error(`Z2 ${arm} ${size} guest output parity differs: ${JSON.stringify(item)}`);
+			}
+			const qpcMs = exactNumber(item.qpc_ms, expectedQpc[arm][size], `Z2 ${arm} ${size}.qpc_ms`);
+			const stockQpcMs = expectedQpc.a_stock[size];
+			sizeRows[size] = {
+				iterations: 64,
+				qpcMs,
+				stockQpcMs,
+				qpcToStockRatio: Number((stockQpcMs / qpcMs).toFixed(2)),
+				dstSha256: item.dst_sha256,
+				clockScope: "guest QPC-to-QPC, matched size",
+			};
+		}
+		for (const [field, value] of [["dispatchAttempts", 136], ["wasmBlendCommits", 136], ["x86FallbackCalls", 0], ["codeFlagDirectWriteViolations", 0]]) {
+			exactNumber(host[field], value, `Z2 repeated ${arm}.${field}`);
+		}
+		const creates = exactNumber(peRow.residentInstanceCreates, 0, `Z2 ${arm} PE resident creates`) +
+			exactNumber(host.residentInstanceCreates, 1, `Z2 ${arm} repeat resident creates`);
+		const reuse = Number(host.residentInstanceReuses);
+		if (!Number.isSafeInteger(reuse) || reuse < 0) throw new Error(`Z2 ${arm} repeat resident reuse count is malformed`);
+		if (creates !== 1 || reuse < 135) throw new Error(`Z2 ${arm} resident instance attribution mismatch: creates=${creates} reuses=${reuse}`);
+		if (arm === "e_auto" && (exactNumber(host.eAutoAutoHoistCalls, 136, "Z2 e_auto repeat auto-hoist calls") !== 136 ||
+			exactNumber(host.eAutoSmokeModeCFallbacks, 0, "Z2 e_auto repeat C fallback calls") !== 0 ||
+			host.wasmFile !== "wine-auto-hoist-mode-d-up64-c2.wasm")) {
+			throw new Error(`Z2 e_auto repeated 136 calls were not exclusively auto-hoisted: ${JSON.stringify(host)}`);
+		}
+		const expectedHostRow = expectedHost[arm];
+		if (!expectedHostRow || exactNumber(host.totalDispatchMs, expectedHostRow[0], `Z2 ${arm}.host_ms`) !== expectedHostRow[0] ||
+			exactNumber(host.wasmOnlyMs, expectedHostRow[1], `Z2 ${arm}.wasm_ms`) !== expectedHostRow[1]) {
+			throw new Error(`Z2 ${arm} host/Wasm phase timing differs from reviewed trace-zero output`);
+		}
+		const repeatStderr = readText(findUniqueArtifactFile(root, `${arm}-repeat-stderr.txt`, "Z2 fair TRACE=0"));
+		const repeatStdout = readText(findUniqueArtifactFile(root, `${arm}-repeat-stdout.txt`, "Z2 fair TRACE=0"));
+		if (!repeatStdout.includes("Z2_ALPHABLEND_REPEAT_PASS cases=2 iters=64")) {
+			throw new Error(`Z2 ${arm} repeat guest completion marker is missing`);
+		}
+		const traceCalls = (repeatStderr.match(/Z2_WINE_BLEND_CALL /g) ?? []).length;
+		if (traceCalls !== 0) throw new Error(`Z2 ${arm} timed loop contains trace logging: count=${traceCalls}`);
+		const repeatBanner = lines.find((line) => line.startsWith(`Z2_LIVE_WINE_REPEATED_AB arm=${arm} `));
+		if (!repeatBanner?.includes("trace=0 ") || !repeatBanner.includes("host_ms=") || !repeatBanner.includes("wasm_ms=")) {
+			throw new Error(`Z2 ${arm} fair repeat banner is malformed`);
+		}
+		repeated[arm] = {
+			sizes: sizeRows,
+			hostDispatchMs: Number(host.totalDispatchMs),
+			wasmOnlyMs: Number(host.wasmOnlyMs),
+			dispatchAttempts: 136,
+			wasmBlendCommits: 136,
+			x86FallbackCalls: 0,
+			residentInstanceCreates: creates,
+			residentInstanceReuses: reuse,
+			eAutoAutoHoistCalls: host.eAutoAutoHoistCalls ?? 0,
+			traceCallCount: traceCalls,
+		};
+
+		const cowStats = cowResults?.[arm];
+		if (!cowStats) throw new Error(`Z2 fair fork-COW result missing ${arm}`);
+		const cowRow = {
+			dispatchAttempts: Number(cowStats.dispatchAttempts),
+			wasmBlendCommits: exactNumber(cowStats.wasmBlendCommits, 2, `Z2 COW ${arm}.wasmBlendCommits`),
+			pageFaultUnwinds: Number(cowStats.pageFaultUnwinds),
+			sameRipRestarts: exactNumber(cowStats.sameRipRestarts, 2, `Z2 COW ${arm}.sameRipRestarts`),
+			x86FallbackCalls: exactNumber(cowStats.x86FallbackCalls, 0, `Z2 COW ${arm}.x86FallbackCalls`),
+			codeFlagDirectWriteViolations: exactNumber(cowStats.codeFlagDirectWriteViolations, 0, `Z2 COW ${arm}.codeFlagDirectWriteViolations`),
+		};
+		if (!Number.isSafeInteger(cowRow.dispatchAttempts) || cowRow.dispatchAttempts < 2 ||
+			!Number.isSafeInteger(cowRow.pageFaultUnwinds) || cowRow.pageFaultUnwinds < 2) {
+			throw new Error(`Z2 COW ${arm} lacks fault/restart evidence: ${JSON.stringify(cowStats)}`);
+		}
+		if (arm === "e_auto" && (exactNumber(cowStats.eAutoAutoHoistCalls, 0, "Z2 e_auto COW auto calls") !== 0 ||
+			exactNumber(cowStats.eAutoSmokeModeCFallbacks, 2, "Z2 e_auto COW C fallback calls") !== 2)) {
+			throw new Error(`Z2 e_auto fork-COW calls must use checked Wasm C: ${JSON.stringify(cowStats)}`);
+		}
+		const cowBanner = lines.find((line) => line.startsWith(`Z2_SEPARATE_FORK_COW_PROBE arm=${arm} `));
+		if (!cowBanner?.includes("commits=2 ") || !cowBanner.includes("same_rip_restarts=2 ") ||
+			!cowBanner.includes("x86_fb=0 code_flag_violations=0")) throw new Error(`Z2 COW banner mismatch for ${arm}`);
+		cow[arm] = cowRow;
+	}
+	for (const arm of allArms) {
+		const stock = guestResults?.[arm];
+		if (!stock?.s64 || !stock?.s256 || stock.s64.dst_sha256 !== referenceHashes["64x64"] ||
+			stock.s256.dst_sha256 !== referenceHashes["256x256"]) {
+			throw new Error(`Z2 ${arm} per-size pixel hash parity failed`);
+		}
+	}
+	const parityBannerTokens = [
+		`sha64=${referenceHashes["64x64"].slice(0, 12)}`,
+		`sha256=${referenceHashes["256x256"].slice(0, 12)}`,
+		`stock64=${expectedQpc.a_stock["64x64"]}`,
+		`stock256=${expectedQpc.a_stock["256x256"]}`,
+		`z3e_wp64=${expectedQpc.z3e_wp["64x64"]}`,
+		`z3e_wp256=${expectedQpc.z3e_wp["256x256"]}`,
+		`z3e_v128_64=${expectedQpc.z3e_v128["64x64"]}`,
+		`z3e_v128_256=${expectedQpc.z3e_v128["256x256"]}`,
+		`e_auto64=${expectedQpc.e_auto["64x64"]}`,
+		`e_auto256=${expectedQpc.e_auto["256x256"]}`,
+	];
+	if (parityBannerTokens.some((token) => !parityLine.includes(token))) {
+		throw new Error(`Z2 fair parity banner differs from per-size trace data: ${JSON.stringify({ parityLine, parityBannerTokens })}`);
+	}
+	const stockGuest = guestResults.a_stock;
+	for (const [size, key] of [["64x64", "s64"], ["256x256", "s256"]]) {
+		exactNumber(stockGuest[key].qpc_ms, expectedQpc.a_stock[size], `Z2 a_stock ${size}.qpc_ms`);
+	}
+	const parityHashes = referenceHashes;
+	const qpcRows = Object.fromEntries(allArms.map((arm) => [arm, Object.fromEntries(
+		[["64x64", "s64"], ["256x256", "s256"]].map(([size, key]) => {
+			const qpcMs = expectedQpc[arm][size];
+			return [size, {
+				qpcMs,
+				stockQpcMs: expectedQpc.a_stock[size],
+				qpcToStockRatio: Number((expectedQpc.a_stock[size] / qpcMs).toFixed(2)),
+				dstSha256: guestResults[arm][key].dst_sha256,
+				clockScope: "guest QPC-to-QPC, matched size",
+			}];
+		}),
+	)]));
+	return {
+		...Z2_LIVE_WINE,
+		liveLinuxIntegration: true,
+		liveWineModeD: true,
+		classification: "real_live_wine_pe_smoke_parity_and_fair_repeat_qpc",
+		performanceScope: "same-scope guest QPC-to-QPC by 64x64 and 256x256 workload; not full-game FPS",
+		vmHaltTuples: haltTuples,
+		vmHalts: { count: 7, expected: 7 },
+		outputParity: { arms: allArms, sha256BySize: parityHashes },
+		peArms: pe,
+		repeatedArms: repeated,
+		qpcTiming: {
+			status: "accepted_same_scope_qpc_to_qpc_trace_zero",
+			speedupAllowed: true,
+			reason: "matched guest QPC measurements per image size with TRACE=0 in all arms; scope is the 64-iteration probe, not full-game FPS",
+			byArmAndSize: qpcRows,
+			phaseTimingScope: "host_ms and wasm_ms are separate dispatcher phase counters and are not divided by stock guest QPC",
+		},
+		forkCowProbe: { classification: "separate_fork_cow_probe", calls: 2, arms: cow },
+		eAutoExecutionAttribution: {
+			peSmoke: { calls: 5, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
+			forkCowProbe: { calls: 2, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
+			repeatAb: { calls: 136, path: "wine-auto-hoist-mode-d-up64-c2.wasm", autoHoistCalls: 136 },
 		},
 		parityBanner: banner,
 	};
@@ -1079,11 +1360,11 @@ function importC2Trace(trace, { artifactHalts = [], provenance = null } = {}) {
 	if (trace?.schema !== "kwfex-c-vs-d-live-trace/v1" || trace?.pins?.unkernel !== "242405bba3ba617b63044c03e6d7d8ce53bf82f1") {
 		throw new Error("C2 trace schema or ABI 10 unkernel pin mismatch");
 	}
-	if (provenance && (provenance.commit !== "117a2ddbf1e29a6f5f81f691f0004964a3c48916" ||
-		provenance.runId !== "52950703847" || provenance.artifactId !== "18324682250" ||
-		provenance.jobId !== "163939371584" || provenance.artifactName !== "kwemu-inline-c-d-117a2ddbf1e29a6f5f81f691f0004964a3c48916" ||
-		provenance.zipBytes !== 16168331 ||
-		provenance.zipSha256 !== "4161aaa668881cc9464f4e273ddd13fb6c94a60967292561bec0cb64756043f6")) {
+	if (provenance && (provenance.commit !== "538336dde9e3cb1f842c441878a018373066affe" ||
+		provenance.runId !== "52953389716" || provenance.artifactId !== "18324949622" ||
+		provenance.jobId !== "163948265232" || provenance.artifactName !== "kwemu-inline-c-d-538336dde9e3cb1f842c441878a018373066affe" ||
+		provenance.zipBytes !== 16165156 ||
+		provenance.zipSha256 !== "b39d8ce8620c767aa67581b905805328d536e0b9cf97d7cac58bc654c3614fea")) {
 		throw new Error("C2 pinned artifact provenance mismatch");
 	}
 	if (!Array.isArray(trace.profiles) || trace.profiles.length !== 2 ||
@@ -1110,22 +1391,22 @@ function importC2Trace(trace, { artifactHalts = [], provenance = null } = {}) {
 		const expected = {
 			up64: {
 				fresh: {
-					c: { dispatchWallNs: 46189157, wasmExecNs: 7883470, instanceSetupNs: 21157373, diagnosticOverheadNs: 16336343, otherHostNs: 811971 },
-					d: { dispatchWallNs: 44674121, wasmExecNs: 3186394, instanceSetupNs: 25791784, diagnosticOverheadNs: 13549642, otherHostNs: 2146301 },
+					c: { dispatchWallNs: 37230057, wasmExecNs: 4650641, instanceSetupNs: 18287694, diagnosticOverheadNs: 13826825, otherHostNs: 464897 },
+					d: { dispatchWallNs: 28239354, wasmExecNs: 2249018, instanceSetupNs: 15566488, diagnosticOverheadNs: 9022631, otherHostNs: 1401217 },
 				},
 				resident: {
-					c: { dispatchWallNs: 25281636, wasmExecNs: 4327484, instanceSetupNs: 9444224, diagnosticOverheadNs: 11015628, otherHostNs: 494300 },
-					d: { dispatchWallNs: 24807526, wasmExecNs: 2333272, instanceSetupNs: 10221281, diagnosticOverheadNs: 10470484, otherHostNs: 1782489 },
+					c: { dispatchWallNs: 16076695, wasmExecNs: 3906413, instanceSetupNs: 4335887, diagnosticOverheadNs: 7468423, otherHostNs: 365972 },
+					d: { dispatchWallNs: 14422192, wasmExecNs: 1503276, instanceSetupNs: 4878251, diagnosticOverheadNs: 6767221, otherHostNs: 1273444 },
 				},
 			},
 			up32: {
 				fresh: {
-					c: { dispatchWallNs: 57481063, wasmExecNs: 8840266, instanceSetupNs: 32301559, diagnosticOverheadNs: 15506890, otherHostNs: 832348 },
-					d: { dispatchWallNs: 53609611, wasmExecNs: 3963385, instanceSetupNs: 30609213, diagnosticOverheadNs: 16131242, otherHostNs: 2905771 },
+					c: { dispatchWallNs: 39012027, wasmExecNs: 7733934, instanceSetupNs: 18788059, diagnosticOverheadNs: 11953547, otherHostNs: 536487 },
+					d: { dispatchWallNs: 37672915, wasmExecNs: 2992251, instanceSetupNs: 20964571, diagnosticOverheadNs: 11753379, otherHostNs: 1962714 },
 				},
 				resident: {
-					c: { dispatchWallNs: 40135697, wasmExecNs: 8585469, instanceSetupNs: 11336576, diagnosticOverheadNs: 19543186, otherHostNs: 670466 },
-					d: { dispatchWallNs: 35442322, wasmExecNs: 2932095, instanceSetupNs: 14022009, diagnosticOverheadNs: 15768585, otherHostNs: 2719633 },
+					c: { dispatchWallNs: 28269572, wasmExecNs: 9000541, instanceSetupNs: 5217886, diagnosticOverheadNs: 13379280, otherHostNs: 671865 },
+					d: { dispatchWallNs: 35261196, wasmExecNs: 5216040, instanceSetupNs: 5489887, diagnosticOverheadNs: 16541524, otherHostNs: 8013745 },
 				},
 			},
 		};
@@ -1606,8 +1887,8 @@ if (candidateContractSelfTest) {
 				return {
 					mode, profile, ordinal: index + 1, operation, occurrence,
 					operation_guest_access_imports: operationImports,
-					dispatch_wall_ns: 10, wasm_exec_ns: 2, instance_setup_ns: 3,
-					diagnostic_overhead_ns: 4, other_host_ns: 1,
+					dispatch_wall_ns: "10", wasm_exec_ns: "2", instance_setup_ns: "3",
+					diagnostic_overhead_ns: "4", other_host_ns: "1",
 					tlb_binding_imports: index < (mode === "c" ? 3 : 5) ? 1 : 0,
 					key_sha256: operation === 1 ? digest : "b".repeat(64),
 					status: index < completed ? 0 : 1, output_bytes: index < completed ? 64 : 0,
@@ -1679,6 +1960,22 @@ if (candidateContractSelfTest) {
 		balancedC2.liveWineEvidence || balancedC2.greenC2AcceptanceClaimed || !balancedC2.liveC2KernelInlineD || balancedC2.liveWineModeD) {
 		throw new Error(`balanced C2 timing trace was not accepted truthfully: ${JSON.stringify(goodTiming)}`);
 	}
+	const decimalStringC2 = c2TraceFixture(151, 139, 151, 139);
+	for (const profile of decimalStringC2.profiles) {
+		for (const arm of ["c", "d"]) for (const field of C2_HOST_PHASE_FIELDS) profile.counters[arm][field] = String(profile.counters[arm][field]);
+	}
+	for (const profile of decimalStringC2.hostPhaseAttribution.freshInstance) {
+		for (const arm of ["c", "d"]) for (const field of C2_HOST_PHASE_FIELDS) profile[arm][field] = String(profile[arm][field]);
+	}
+	const parsedDecimalStringC2 = importC2Trace(decimalStringC2);
+	if (parsedDecimalStringC2.hostPhaseAttribution.freshInstance[0].c.dispatchWallNs !== 1510) {
+		throw new Error("C2 canonical decimal-string phase totals did not normalize exactly");
+	}
+	const nonCanonicalPhase = c2TraceFixture(151, 139, 151, 139);
+	nonCanonicalPhase.profiles[0].events.checked[0].dispatch_wall_ns = "010";
+	let rejectedNonCanonicalPhase = false;
+	try { importC2Trace(nonCanonicalPhase); } catch (error) { rejectedNonCanonicalPhase = String(error).includes("canonical decimal integer string"); }
+	if (!rejectedNonCanonicalPhase) throw new Error("C2 phase parser accepted a non-canonical decimal string");
 	const differentAccessTraffic = c2TraceFixture(151, 139, 151, 139);
 	for (const profile of differentAccessTraffic.profiles) {
 		profile.timings.inline.forEach((row, index) => {
@@ -1767,6 +2064,7 @@ const c2TraceImport = c2TracePath ? importC2Trace(parseJson(c2TracePath), {
 }) : null;
 const c1MarkedFrontend = c1FrontendDir ? parseC1MarkedFrontend(c1FrontendDir) : null;
 const z2LiveWine = z2LiveWineDir ? parseZ2LiveWine(z2LiveWineDir) : null;
+const z2TraceOnQuarantine = z2TraceOnDir ? parseZ2TraceOnQuarantine(z2TraceOnDir) : null;
 const h3MultisizeCeiling = h3MultisizeDir ? parseH3MultisizeCeiling(h3MultisizeDir) : null;
 
 const candidateArtifactManifest = candidateManifestPath && existsSync(candidateManifestPath)
@@ -1789,6 +2087,7 @@ const report = {
 	c2TraceImport,
 	c1MarkedFrontend,
 	z2LiveWine,
+	z2TraceOnQuarantine,
 	liveWineModeD: z2LiveWine?.liveWineModeD === true,
 	h3MultisizeCeiling,
 	structuralOnly: STRUCTURAL_ONLY,
@@ -1810,17 +2109,23 @@ if (c1MarkedFrontend) {
 	console.log(`GUESTVA_C1_STRUCTURAL_FRONTEND liveLinuxIntegration=false artifact=${c1MarkedFrontend.artifactId} run=${c1MarkedFrontend.runId} job=${c1MarkedFrontend.jobId} zipSha256=${c1MarkedFrontend.zipSha256} provenanceSha256=${c1MarkedFrontend.report.provenanceReportSha256} markedWasmSha256=${c1MarkedFrontend.report.markedWasm.sha256}`);
 }
 if (z2LiveWine) {
-	console.log(`GUESTVA_Z2_WINE_SCOPE liveWineModeD=true classification=${z2LiveWine.classification} peCalls=5 vmHalts=${z2LiveWine.vmHalts.count}/${z2LiveWine.vmHalts.expected} repeatedParityArms=6/6 repeatedCallsPerThunkArm=68 performanceScope=${JSON.stringify(z2LiveWine.performanceScope)} artifact=${z2LiveWine.artifactId} zipSha256=${z2LiveWine.zipSha256}`);
-	console.log(`GUESTVA_Z2_QPC_TIMING status=${z2LiveWine.qpcTiming.status} speedupAllowed=${z2LiveWine.qpcTiming.speedupAllowed} reason=${JSON.stringify(z2LiveWine.qpcTiming.reason)} rawGuestQpcMs=${JSON.stringify(z2LiveWine.qpcTiming.rawGuestQpcMs)}`);
+	console.log(`GUESTVA_Z2_WINE_SCOPE liveWineModeD=true classification=${z2LiveWine.classification} peCalls=5 vmHalts=${z2LiveWine.vmHalts.count}/${z2LiveWine.vmHalts.expected} repeatArms=7/7 repeatCallsPerThunkArm=136 performanceScope=${JSON.stringify(z2LiveWine.performanceScope)} artifact=${z2LiveWine.artifactId} sha256=${z2LiveWine.zipSha256}`);
+	console.log(`GUESTVA_Z2_QPC_TIMING status=${z2LiveWine.qpcTiming.status} speedupAllowed=${z2LiveWine.qpcTiming.speedupAllowed} scope=${JSON.stringify(z2LiveWine.qpcTiming.reason)}`);
 	for (const [arm, stats] of Object.entries(z2LiveWine.peArms)) {
 		console.log(`GUESTVA_Z2_WINE_PE arm=${arm} attempts=${stats.dispatchAttempts} commits=${stats.wasmBlendCommits} hostDispatchMs=${stats.totalDispatchMs} guestAccessImports=${stats.guestAccessImports ?? "n/a"} readHits=${stats.inlineReadHits ?? "not-instrumented"} writeHits=${stats.inlineWriteHits ?? "not-instrumented"} tlbValid=${stats.tlbValid ?? "not-instrumented"} checkWrite=${stats.checkWriteCalls ?? "not-instrumented"} eAutoHoistCalls=${stats.eAutoAutoHoistCalls ?? "n/a"} eAutoSmokeCFallbacks=${stats.eAutoSmokeModeCFallbacks ?? "n/a"} x86FallbackCalls=${stats.x86FallbackCalls}`);
 	}
 	for (const [arm, stats] of Object.entries(z2LiveWine.repeatedArms)) {
-		console.log(`GUESTVA_Z2_REPEAT_PARITY arm=${arm} iterations=${stats.iterations} digest=${stats.dstSha256} hostDispatchMs=${stats.hostDispatchMs ?? "not-instrumented"} residentReuses=${stats.residentInstanceReuses ?? "not-instrumented"} traceCalls=${stats.traceCallCount} eAutoHoistCalls=${stats.eAutoAutoHoistCalls} qpcMs=${stats.qpcMs} qpcClassification=${z2LiveWine.qpcTiming.status}`);
+		for (const [size, qpc] of Object.entries(z2LiveWine.qpcTiming.byArmAndSize[arm])) {
+			console.log(`GUESTVA_Z2_REPEAT_QPC arm=${arm} size=${size} qpcMs=${qpc.qpcMs} stockOverArm=${qpc.qpcToStockRatio}x sha256=${qpc.dstSha256} scope=matched_guest_qpc_trace0`);
+		}
+		if (arm !== "a_stock") console.log(`GUESTVA_Z2_REPEAT_PHASE arm=${arm} calls=${stats.wasmBlendCommits} hostDispatchMs=${stats.hostDispatchMs} wasmOnlyMs=${stats.wasmOnlyMs} residentReuses=${stats.residentInstanceReuses} traceCalls=${stats.traceCallCount} eAutoHoistCalls=${stats.eAutoAutoHoistCalls}`);
 	}
 	for (const [arm, stats] of Object.entries(z2LiveWine.forkCowProbe.arms)) {
 		console.log(`GUESTVA_Z2_FORK_COW arm=${arm} logicalCalls=2 attempts=${stats.dispatchAttempts} commits=${stats.wasmBlendCommits} pageFaultUnwinds=${stats.pageFaultUnwinds} sameRipRestarts=${stats.sameRipRestarts} x86FallbackCalls=${stats.x86FallbackCalls} codeFlagDirectWriteViolations=${stats.codeFlagDirectWriteViolations}`);
 	}
+}
+if (z2TraceOnQuarantine) {
+	console.log(`GUESTVA_Z2_TRACE_ON_QUARANTINE status=${z2TraceOnQuarantine.qpcTiming.status} speedupAllowed=false artifact=${z2TraceOnQuarantine.artifactId} reason=${JSON.stringify(z2TraceOnQuarantine.qpcTiming.reason)}`);
 }
 if (h3MultisizeCeiling) {
 	console.log(`GUESTVA_H3_GROUP_F_CEILING liveLinuxIntegration=false classification=${h3MultisizeCeiling.classification} evidenceLabel=${h3MultisizeCeiling.evidenceLabel} sizes=${h3MultisizeCeiling.shape.sizes.length} arms=${h3MultisizeCeiling.shape.armCount} operations=${h3MultisizeCeiling.shape.operationCount} artifact=${h3MultisizeCeiling.artifactId} zipSha256=${h3MultisizeCeiling.zipSha256}`);
