@@ -1091,6 +1091,130 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     }
   }
 
+  /* 1p. Real Win32 / Wine Polygon scanline fill (batch op 32: ALTERNATE even-odd & WINDING non-zero!) */
+  const encPolygon = (dVa, ds, bw, bh, ptsVa, nPts, color, mode) => {
+    const b = new Uint8Array(128), dv = new DataView(b.buffer);
+    dv.setUint32(0x00, 0x4b443332, true); dv.setUint32(0x04, 2, true); dv.setUint32(0x08, 32, true);
+    dv.setBigUint64(0x10, dVa, true); dv.setBigUint64(0x18, ptsVa, true);
+    dv.setInt32(0x30, ds, true);
+    dv.setInt32(0x3c, bw, true); dv.setInt32(0x40, bh, true);
+    dv.setUint32(0x4c, nPts >>> 0, true);
+    dv.setUint32(0x50, color >>> 0, true);
+    dv.setInt32(0x58, mode, true);
+    return b;
+  };
+  const packPts = (pts) => {
+    const b = new Uint8Array(pts.length * 8), dv = new DataView(b.buffer);
+    pts.forEach(([px, py], i) => {
+      dv.setInt32(i * 8, px, true);
+      dv.setInt32(i * 8 + 4, py, true);
+    });
+    return b;
+  };
+  {
+    const callOraclePoly = (bw, bh, st, dstBuf, ptsBuf, nPts, color, mode, neg) => {
+      const hdr = Buffer.alloc(136), dv = new DataView(hdr.buffer);
+      dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, 23, true); dv.setUint32(12, 1, true);
+      dv.setInt32(24, nPts, true);
+      dv.setInt32(48, bw, true); dv.setInt32(52, bh, true);
+      dv.setInt32(56, neg ? -st : st, true); dv.setUint32(60, 32, true);
+      dv.setUint32(68, color >>> 0, true); dv.setUint32(72, mode >>> 0, true);
+      const meta = Buffer.alloc(16);
+      meta.writeUInt32LE(ptsBuf.length, 0); meta.writeUInt32LE(dstBuf.length, 4);
+      meta.writeUInt32LE(0, 8); meta.writeUInt32LE(neg ? (bh - 1) * st : 0, 12);
+      const rbuf = Buffer.alloc(16);
+      const res = spawnSync(oracleBin, [], { input: Buffer.concat([hdr, meta, rbuf, ptsBuf, dstBuf]), maxBuffer: 16 * 1024 * 1024 });
+      assert.equal(res.status, 0, `oracle polygon failed mode=${mode}`);
+      return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
+    };
+    const PWp = 65, PHp = 53, PSp = PWp * 4, PBp = PSp * PHp;
+    const pBase = new Uint8Array(PBp); fillPattern(pBase, 0x44556677);
+    const polyShapes = [
+      ["pentagon",  [[32, 3], [59, 22], [49, 49], [15, 49], [5, 22]]],
+      ["concave",   [[6, 8], [58, 8], [40, 26], [58, 44], [6, 44], [22, 26]]],
+      ["star5",     [[32, 2], [42, 48], [6, 18], [58, 18], [22, 48]]],
+      ["bowtie",    [[8, 6], [56, 46], [56, 6], [8, 46]]],
+      ["clip_neg",  [[-10, -8], [48, 4], [52, 40], [8, 60]]],
+      ["l_shape",   [[8, 6], [26, 6], [26, 30], [56, 30], [56, 46], [8, 46]]],
+      ["dbl_same",  [[6, 6], [58, 6], [58, 46], [6, 46], [6, 6], [18, 16], [46, 16], [46, 36], [18, 36], [18, 16]]],
+      ["dbl_opp",   [[6, 6], [58, 6], [58, 46], [6, 46], [6, 6], [18, 16], [18, 36], [46, 36], [46, 16], [18, 16]]],
+    ];
+    for (const [label, pts] of polyShapes) {
+      const ptsBuf = packPts(pts);
+      h.writeBytes(SRC_VA, ptsBuf);
+      for (const mode of [0, 1]) {
+        for (const neg of [false, true]) {
+          const ds = neg ? -PSp : PSp;
+          const dVa = neg ? (DST_VA + BigInt((PHp - 1) * PSp)) : DST_VA;
+          h.writeBytes(DST_VA, pBase);
+          h.writeBytes(RECT_VA, encPolygon(dVa, ds, PWp, PHp, SRC_VA, pts.length, 0xff22cc88, mode));
+          assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 1, 0n), 0);
+          const expP = callOraclePoly(PWp, PHp, PSp, pBase, ptsBuf, pts.length, 0xff22cc88, mode, neg);
+          assert.equal(sha256(h.readBytes(DST_VA, PBp)), sha256(expP), `${profile} polygon ${label} mode=${mode} neg=${neg}`);
+          diffChecks++;
+        }
+      }
+    }
+  }
+
+  /* 1q. Real Win32 / Wine PolyBezier cubic curve stroke (batch op 33) */
+  const encPolyBezier = (dVa, ds, bw, bh, x0, y0, x1, y1, x2, y2, x3, y3, color) => {
+    const b = new Uint8Array(128), dv = new DataView(b.buffer);
+    dv.setUint32(0x00, 0x4b443332, true); dv.setUint32(0x04, 2, true); dv.setUint32(0x08, 33, true);
+    dv.setBigUint64(0x10, dVa, true);
+    dv.setInt32(0x30, ds, true);
+    dv.setInt32(0x3c, bw, true); dv.setInt32(0x40, bh, true);
+    dv.setUint32(0x50, color >>> 0, true);
+    dv.setInt32(0x58, x0, true); dv.setInt32(0x5c, y0, true);
+    dv.setInt32(0x60, x1, true); dv.setInt32(0x64, y1, true);
+    dv.setInt32(0x68, x2, true); dv.setInt32(0x6c, y2, true);
+    dv.setInt32(0x70, x3, true); dv.setInt32(0x74, y3, true);
+    return b;
+  };
+  {
+    const callOracleBz = (bw, bh, st, dstBuf, x0, y0, x1, y1, x2, y2, x3, y3, color, neg) => {
+      const hdr = Buffer.alloc(136), dv = new DataView(hdr.buffer);
+      dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, 24, true); dv.setUint32(12, 1, true);
+      dv.setInt32(24, x2, true); dv.setInt32(28, y2, true);
+      dv.setInt32(48, bw, true); dv.setInt32(52, bh, true);
+      dv.setInt32(56, neg ? -st : st, true); dv.setUint32(60, 32, true);
+      dv.setUint32(68, color >>> 0, true);
+      dv.setUint32(116, x3 >>> 0, true); dv.setUint32(120, y3 >>> 0, true);
+      const meta = Buffer.alloc(16);
+      meta.writeUInt32LE(0, 0); meta.writeUInt32LE(dstBuf.length, 4);
+      meta.writeUInt32LE(0, 8); meta.writeUInt32LE(neg ? (bh - 1) * st : 0, 12);
+      const rbuf = Buffer.alloc(16);
+      rbuf.writeInt32LE(x0, 0); rbuf.writeInt32LE(y0, 4); rbuf.writeInt32LE(x1, 8); rbuf.writeInt32LE(y1, 12);
+      const res = spawnSync(oracleBin, [], { input: Buffer.concat([hdr, meta, rbuf, dstBuf]), maxBuffer: 16 * 1024 * 1024 });
+      assert.equal(res.status, 0, `oracle polybezier failed`);
+      return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
+    };
+    const BWb = 65, BHb = 53, BSb = BWb * 4, BBb = BSb * BHb;
+    const bBase = new Uint8Array(BBb); fillPattern(bBase, 0x88776655);
+    const bzCases = [
+      ["s_curve",  4, 40, 20,  2, 44, 50, 60, 12],
+      ["arch",     4, 44, 16,  2, 48,  2, 60, 44],
+      ["loop",    10, 42, 62,  4,  2,  4, 54, 42],
+      ["clip_neg", -8, -4, 30, 56, 40, -10, 72, 48],
+      ["horiz",    2, 26, 20, 26, 42, 26, 62, 26],
+      ["vert",    32,  2, 32, 18, 32, 34, 32, 50],
+      ["diag",     3,  3, 21, 18, 43, 35, 61, 49],
+      ["point",   20, 20, 20, 20, 20, 20, 20, 20],
+    ];
+    for (const [label, x0, y0, x1, y1, x2, y2, x3, y3] of bzCases) {
+      for (const neg of [false, true]) {
+        const ds = neg ? -BSb : BSb;
+        const dVa = neg ? (DST_VA + BigInt((BHb - 1) * BSb)) : DST_VA;
+        h.writeBytes(DST_VA, bBase);
+        h.writeBytes(RECT_VA, encPolyBezier(dVa, ds, BWb, BHb, x0, y0, x1, y1, x2, y2, x3, y3, 0xffffaa11));
+        assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 1, 0n), 0);
+        const expBz = callOracleBz(BWb, BHb, BSb, bBase, x0, y0, x1, y1, x2, y2, x3, y3, 0xffffaa11, neg);
+        assert.equal(sha256(h.readBytes(DST_VA, BBb)), sha256(expBz), `${profile} polybezier ${label} neg=${neg}`);
+        diffChecks++;
+      }
+    }
+  }
+
   /* 2. Multi-clip-rect list (7 disjoint & adjacent rects on 320x240) vs upstream Wine 11.0 GCC oracle */
   {
     const CW = 320, CH = 240, CS = CW * 4, CB = CS * CH;
@@ -1321,6 +1445,23 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     const fragBs565Hits = Number(fx.kwfex_inline_stats(8));
     assert.ok(fragBs565Hits <= FPAGES * 16, `${profile} frag bstr565 hits=${fragBs565Hits}`);
     diffChecks++;
+    /* Fragmented-PFN Polygon (op 32, WINDING) & PolyBezier (op 33) */
+    const fpts = packPts([[10, 12], [230, 40], [180, 220], [30, 190], [120, 90]]);
+    fh.writeBytes(FRAG_S, fpts);
+    fh.writeBytes(FRAG_D, fsrc);
+    fh.writeBytes(FRAG_DESC, encPolygon(FRAG_D, FSTR, FW, FH, FRAG_S, 5, 0xff22cc88, 1));
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
+    assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil(FPAGES * 1.5), `${profile} frag polygon hits`);
+    diffChecks++;
+    fh.writeBytes(FRAG_D, fsrc);
+    fh.writeBytes(FRAG_DESC, encPolyBezier(FRAG_D, FSTR, FW, FH, 10, 200, 80, 10, 180, 240, 245, 30, 0xffffaa11));
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
+    assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil(FPAGES * 1.5), `${profile} frag polybezier hits`);
+    diffChecks++;
     fx.kwfex_inline_unbind_tlb();
   }
 
@@ -1407,11 +1548,28 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
     assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op31 ${fname}`);
     assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op31 ${fname} out_done===1`);
+    /* Mid-batch op 32 (Polygon) & op 33 (PolyBezier) fault isolation */
+    const fStarPts = packPts([[16, 1], [22, 24], [2, 8], [30, 8], [10, 24]]);
+    fh.writeBytes(OV_VA, fStarPts);
+    const polyFaultB = new Uint8Array(2 * 128);
+    polyFaultB.set(encPolygon(AUX_VA, 128, 32, 32, OV_VA, 5, 0xff22cc88, 1), 0);
+    polyFaultB.set(encPolygon(DST_VA, DSTR, DW, DH, OV_VA, 5, 0xff22cc88, 1), 128);
+    fh.writeBytes(RECT_VA, polyFaultB);
+    fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
+    assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op32 ${fname}`);
+    assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op32 ${fname} out_done===1`);
+    const bzFaultB = new Uint8Array(2 * 128);
+    bzFaultB.set(encPolyBezier(AUX_VA, 128, 32, 32, 2, 2, 10, 28, 22, 4, 30, 30, 0xffffaa11), 0);
+    bzFaultB.set(encPolyBezier(DST_VA, DSTR, DW, DH, 0, 0, 200, DH - 1, 400, 0, DW - 1, DH - 1, 0xffffaa11), 128);
+    fh.writeBytes(RECT_VA, bzFaultB);
+    fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
+    assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op33 ${fname}`);
+    assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op33 ${fname} out_done===1`);
     assert.equal(sha256(fh.readBytes(DST_VA, DBYTES)), preHash, `${profile} 640x480 ${fname} bytes_mutated=0`);
     assert.equal(fh.storeCalls, 0, `${profile} 640x480 ${fname} dummy_writes=0`);
   }
 
-  assert.ok(diffChecks >= 600, `${profile} expected >=600 diffChecks, got ${diffChecks}`);
+  assert.ok(diffChecks >= 660, `${profile} expected >=660 diffChecks, got ${diffChecks}`);
   results[profile] = {
     diffChecks,
     exportCount: z3eExports.length,
@@ -1432,7 +1590,7 @@ const report = {
   schema: "kwfex.h3-upstream-dibdrv-differential.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18361508086,
+  pinnedZ3ArtifactId: 18363321506,
   wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
   results,
 };

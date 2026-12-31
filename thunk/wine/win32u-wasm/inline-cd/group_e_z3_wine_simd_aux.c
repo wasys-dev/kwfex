@@ -10146,6 +10146,178 @@ static int32_t plg_blt_32_bsc(
 }
 
 __attribute__((noinline))
+static int32_t poly_scan_intersections_winding(
+    const int32_t *vx, const int32_t *vy, int32_t n_pts, int32_t y,
+    int32_t *xs, int32_t *ds) {
+  int32_t nx = 0;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t i = 0; i < n_pts; ++i) {
+    const int32_t j = (i + 1 == n_pts) ? 0 : (i + 1);
+    const int32_t x0 = vx[i], y0 = vy[i], x1 = vx[j], y1 = vy[j];
+    if (y0 == y1) continue;
+    if ((y0 <= y && y < y1) || (y1 <= y && y < y0)) {
+      const int64_t num = (int64_t)(y - y0) * (int64_t)(x1 - x0);
+      const int64_t den = (int64_t)(y1 - y0);
+      int64_t ix = (int64_t)x0 + (num / den);
+      if (ix < (int64_t)INT32_MIN) ix = INT32_MIN;
+      if (ix > (int64_t)INT32_MAX) ix = INT32_MAX;
+      xs[nx] = (int32_t)ix;
+      ds[nx] = (y1 > y0) ? 1 : -1;
+      ++nx;
+    }
+  }
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t i = 1; i < nx; ++i) {
+    const int32_t key = xs[i];
+    const int32_t kd = ds[i];
+    int32_t k = i - 1;
+    #pragma clang loop vectorize(disable) unroll(disable)
+    while (k >= 0 && xs[k] > key) {
+      xs[k + 1] = xs[k];
+      ds[k + 1] = ds[k];
+      --k;
+    }
+    xs[k + 1] = key;
+    ds[k + 1] = kd;
+  }
+  return nx;
+}
+
+/* Concave/self-intersecting N-vertex (3 <= n <= 64) Polygon scanline fill supporting BOTH
+ * Win32 GDI fill modes: mode=0 (ALTERNATE even-odd) and mode=1 (WINDING non-zero). */
+__attribute__((noinline))
+static int32_t polygon_fill_32_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    int32_t bounds_w, int32_t bounds_h,
+    uint64_t pts_va, int32_t n_pts,
+    uint32_t color, int32_t fill_mode,
+    gva_batch_span_cache_t *bsc) {
+  if (bounds_w < 0 || bounds_h < 0 || (d_stride & 3) != 0 ||
+      n_pts < 3 || n_pts > 64 || (fill_mode != 0 && fill_mode != 1)) return 2;
+  if (bounds_w == 0 || bounds_h == 0) return 0;
+  int32_t prc = batch_preflight_r(bsc, pts_va, n_pts * 8, 1, 0);
+  if (prc < 0) return prc;
+
+  int32_t vx[64], vy[64], bbox[4] = {0, 0, -1, -1};
+  prc = poly_load_vertices_i32(pts_va, n_pts, vx, vy, bounds_w, bounds_h, bbox);
+  if (prc < 0) return prc;
+  const int32_t min_x = bbox[0], min_y = bbox[1], max_x = bbox[2], max_y = bbox[3];
+  if (min_x > max_x || min_y > max_y) return 0;
+
+  const uint64_t bb_va = dst_va + (uint64_t)((int64_t)min_y * (int64_t)d_stride + (int64_t)min_x * 4);
+  prc = batch_preflight_w(bsc, bb_va, (max_x - min_x + 1) * 4, (max_y - min_y + 1), d_stride);
+  if (prc < 0) return prc;
+
+  gva_span_cache_t d_sc;
+  gva_sc_init_bsc(&d_sc, bb_va, (max_x - min_x + 1) * 4, (max_y - min_y + 1), d_stride, bsc);
+
+  int32_t xs[64], ds[64];
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t y = min_y; y <= max_y; ++y) {
+    const uint64_t row_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    if (fill_mode == 0) {
+      const int32_t nx = poly_scan_intersections(vx, vy, n_pts, y, xs);
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (int32_t p = 0; p + 1 < nx; p += 2) {
+        int32_t lx = xs[p];
+        int32_t rx = xs[p + 1] - 1;
+        if (lx < min_x) lx = min_x;
+        if (rx > max_x) rx = max_x;
+        if (lx <= rx) {
+          const uint64_t dva = row_va + (uint64_t)((int64_t)lx * 4);
+          const int32_t rc = fill_rect_sc(&d_sc, dva, rx - lx + 1, 1, d_stride, color);
+          if (rc != 0) return rc;
+        }
+      }
+    } else {
+      const int32_t nx = poly_scan_intersections_winding(vx, vy, n_pts, y, xs, ds);
+      int32_t wind = 0;
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (int32_t p = 0; p + 1 < nx; ++p) {
+        wind += ds[p];
+        if (wind != 0) {
+          int32_t lx = xs[p];
+          int32_t rx = xs[p + 1] - 1;
+          if (lx < min_x) lx = min_x;
+          if (rx > max_x) rx = max_x;
+          if (lx <= rx) {
+            const uint64_t dva = row_va + (uint64_t)((int64_t)lx * 4);
+            const int32_t rc = fill_rect_sc(&d_sc, dva, rx - lx + 1, 1, d_stride, color);
+            if (rc != 0) return rc;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/* Clipped Bresenham line rasterizer over a hoisted gva_span_cache_t (used by poly_bezier_stroke_32_bsc). */
+__attribute__((noinline))
+static int32_t line_bresenham_sc(
+    gva_span_cache_t *d_sc, uint64_t dst_va, int32_t d_stride,
+    int32_t bounds_w, int32_t bounds_h,
+    int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+    uint32_t color) {
+  int32_t dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+  int32_t dy = (y1 >= y0) ? (y1 - y0) : (y0 - y1);
+  const int32_t sx = (x0 < x1) ? 1 : -1;
+  const int32_t sy = (y0 < y1) ? 1 : -1;
+  int32_t err = dx - dy;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (;;) {
+    if (x0 >= 0 && x0 < bounds_w && y0 >= 0 && y0 < bounds_h) {
+      const uint64_t pva = dst_va + (uint64_t)((int64_t)y0 * (int64_t)d_stride + (int64_t)x0 * 4);
+      uint64_t off = 0;
+      const int32_t got = gva_sc_write(d_sc, pva, 4, &off);
+      if (got < 4) return got < 0 ? got : 1;
+      back_store_u32(off, color);
+    }
+    if (x0 == x1 && y0 == y1) break;
+    const int32_t e2 = err * 2;
+    if (e2 > -dy) { err -= dy; x0 += sx; }
+    if (e2 < dx)  { err += dx; y0 += sy; }
+  }
+  return 0;
+}
+
+__attribute__((noinline))
+static int32_t poly_bezier_stroke_32_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    int32_t bounds_w, int32_t bounds_h,
+    uint32_t color, const uint8_t buf[128],
+    gva_batch_span_cache_t *bsc) {
+  if (bounds_w < 0 || bounds_h < 0 || (d_stride & 3) != 0) return 2;
+  if (bounds_w == 0 || bounds_h == 0) return 0;
+  const volatile int32_t x0 = (int32_t)dibdrv_rd_u32(buf + 0x58);
+  const volatile int32_t y0 = (int32_t)dibdrv_rd_u32(buf + 0x5c);
+  const volatile int32_t x1 = (int32_t)dibdrv_rd_u32(buf + 0x60);
+  const volatile int32_t y1 = (int32_t)dibdrv_rd_u32(buf + 0x64);
+  const volatile int32_t x2 = (int32_t)dibdrv_rd_u32(buf + 0x68);
+  const volatile int32_t y2 = (int32_t)dibdrv_rd_u32(buf + 0x6c);
+  const volatile int32_t x3 = (int32_t)dibdrv_rd_u32(buf + 0x70);
+  const volatile int32_t y3 = (int32_t)dibdrv_rd_u32(buf + 0x74);
+
+  int32_t px[33], py[33], bbox[4] = {0, 0, -1, -1};
+  bezier_eval_32_i64(x0, y0, x1, y1, x2, y2, x3, y3, bounds_w, bounds_h, px, py, bbox);
+  const int32_t min_x = bbox[0], min_y = bbox[1], max_x = bbox[2], max_y = bbox[3];
+  if (min_x > max_x || min_y > max_y) return 0;
+
+  const uint64_t bb_va = dst_va + (uint64_t)((int64_t)min_y * (int64_t)d_stride + (int64_t)min_x * 4);
+  const int32_t prc = batch_preflight_w(bsc, bb_va, (max_x - min_x + 1) * 4, (max_y - min_y + 1), d_stride);
+  if (prc < 0) return prc;
+
+  gva_span_cache_t d_sc;
+  gva_sc_init_bsc(&d_sc, bb_va, (max_x - min_x + 1) * 4, (max_y - min_y + 1), d_stride, bsc);
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t i = 0; i < 32; ++i) {
+    const int32_t rc = line_bresenham_sc(&d_sc, dst_va, d_stride, bounds_w, bounds_h, px[i], py[i], px[i + 1], py[i + 1], color);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+__attribute__((noinline))
 static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cache_t *bsc) {
   const uint32_t magic = dibdrv_rd_u32(buf + 0x00);
   const uint32_t ver   = dibdrv_rd_u32(buf + 0x04);
@@ -10263,6 +10435,10 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return plg_blt_32_bsc(dst, d_str, src, s_str, w, h, sw, sh, buf);
     case KWFEX_DIBDRV_OP_EXT_BLEND_24:
       return blend_24_v128_bsc(dst, src, w, h, d_str, s_str, (uint8_t)ca, (uint8_t)a0, bsc);
+    case KWFEX_DIBDRV_OP_EXT_POLYGON_32:
+      return polygon_fill_32_bsc(dst, d_str, w, h, src, (int32_t)rcnt, ca, a0, bsc);
+    case KWFEX_DIBDRV_OP_EXT_POLYBEZIER_32:
+      return poly_bezier_stroke_32_bsc(dst, d_str, w, h, ca, buf, bsc);
     default:
       return KWFEX_Z3E_RC_REJECT_FALLBK;
   }

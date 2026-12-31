@@ -618,6 +618,126 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 23u && req.num_rects == 1u) {
+    /* Exact Polygon scanline fill oracle matching KWFEX_DIBDRV_OP_EXT_POLYGON_32:
+     *   dst={bw,bh,d_stride}, dst.red_mask=color, dst.green_mask=fill_mode (0=ALT, 1=WIND),
+     *   offset_x=n_pts, src_buf holds n_pts pairs of int32_t (x, y). */
+    const int bw = req.dst.width, bh = req.dst.height;
+    const int n_pts = req.offset_x;
+    const uint32_t color = req.dst.red_mask;
+    const int fill_mode = (int)req.dst.green_mask;
+    if (bw > 0 && bh > 0 && n_pts >= 3 && n_pts <= 64 && src_len >= (uint32_t)(n_pts * 8)) {
+      int32_t vx[64], vy[64];
+      int32_t min_x = bw, max_x = -1, min_y = bh, max_y = -1;
+      for (int i = 0; i < n_pts; ++i) {
+        int32_t pt[2];
+        memcpy(pt, src_buf + i * 8, 8);
+        vx[i] = pt[0];
+        vy[i] = pt[1];
+        if (pt[0] < min_x) min_x = pt[0];
+        if (pt[0] > max_x) max_x = pt[0];
+        if (pt[1] < min_y) min_y = pt[1];
+        if (pt[1] > max_y) max_y = pt[1];
+      }
+      if (min_x < 0) min_x = 0;
+      if (min_y < 0) min_y = 0;
+      if (max_x >= bw) max_x = bw - 1;
+      if (max_y >= bh) max_y = bh - 1;
+      for (int32_t y = min_y; y <= max_y; ++y) {
+        int32_t xs[64], ds[64], nx = 0;
+        for (int i = 0; i < n_pts; ++i) {
+          int j = (i + 1 == n_pts) ? 0 : (i + 1);
+          int32_t x0 = vx[i], y0 = vy[i], x1 = vx[j], y1 = vy[j];
+          if (y0 == y1) continue;
+          if ((y0 <= y && y < y1) || (y1 <= y && y < y0)) {
+            int64_t num = (int64_t)(y - y0) * (int64_t)(x1 - x0);
+            int64_t den = (int64_t)(y1 - y0);
+            int64_t ix = (int64_t)x0 + (num / den);
+            if (ix < (int64_t)INT32_MIN) ix = INT32_MIN;
+            if (ix > (int64_t)INT32_MAX) ix = INT32_MAX;
+            xs[nx] = (int32_t)ix;
+            ds[nx] = (y1 > y0) ? 1 : -1;
+            ++nx;
+          }
+        }
+        for (int i = 1; i < nx; ++i) {
+          int32_t key = xs[i], kd = ds[i], k = i - 1;
+          while (k >= 0 && xs[k] > key) {
+            xs[k + 1] = xs[k];
+            ds[k + 1] = ds[k];
+            --k;
+          }
+          xs[k + 1] = key;
+          ds[k + 1] = kd;
+        }
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        if (fill_mode == 0) {
+          for (int p = 0; p + 1 < nx; p += 2) {
+            int32_t lx = xs[p] < min_x ? min_x : xs[p];
+            int32_t rx = (xs[p + 1] - 1) > max_x ? max_x : (xs[p + 1] - 1);
+            for (int32_t x = lx; x <= rx; ++x) d32[x] = color;
+          }
+        } else {
+          int32_t wind = 0;
+          for (int p = 0; p + 1 < nx; ++p) {
+            wind += ds[p];
+            if (wind != 0) {
+              int32_t lx = xs[p] < min_x ? min_x : xs[p];
+              int32_t rx = (xs[p + 1] - 1) > max_x ? max_x : (xs[p + 1] - 1);
+              for (int32_t x = lx; x <= rx; ++x) d32[x] = color;
+            }
+          }
+        }
+      }
+    }
+  }
+  else if (req.variant == 24u && req.num_rects == 1u) {
+    /* Exact PolyBezier 32-step cubic Bezier + clipped Bresenham stroke oracle:
+     *   dst={bw,bh,d_stride}, dst.red_mask=color,
+     *   rects[0]={x0,y0,x1,y1}, offset_x=x2, offset_y=y2,
+     *   src.red_mask=x3, src.green_mask=y3. */
+    const int bw = req.dst.width, bh = req.dst.height;
+    const uint32_t color = req.dst.red_mask;
+    const int32_t bx0 = rects[0].left, by0 = rects[0].top;
+    const int32_t bx1 = rects[0].right, by1 = rects[0].bottom;
+    const int32_t bx2 = req.offset_x, by2 = req.offset_y;
+    const int32_t bx3 = (int32_t)req.src.red_mask, by3 = (int32_t)req.src.green_mask;
+    if (bw > 0 && bh > 0) {
+      int32_t px[33], py[33];
+      for (int i = 0; i <= 32; ++i) {
+        int64_t t = i, u = 32 - i;
+        int64_t w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+        int64_t nx = w0 * bx0 + w1 * bx1 + w2 * bx2 + w3 * bx3;
+        int64_t ny = w0 * by0 + w1 * by1 + w2 * by2 + w3 * by3;
+        px[i] = (int32_t)((nx + (nx >= 0 ? 16384 : -16384)) / 32768);
+        py[i] = (int32_t)((ny + (ny >= 0 ? 16384 : -16384)) / 32768);
+      }
+      for (int i = 0; i < 32; ++i) {
+        int32_t x0 = px[i], y0 = py[i], x1 = px[i + 1], y1 = py[i + 1];
+        int32_t dx = x1 >= x0 ? x1 - x0 : x0 - x1;
+        int32_t dy = y1 >= y0 ? y1 - y0 : y0 - y1;
+        int32_t sx = x0 < x1 ? 1 : -1;
+        int32_t sy = y0 < y1 ? 1 : -1;
+        int32_t err = dx - dy;
+        for (;;) {
+          if (x0 >= 0 && x0 < bw && y0 >= 0 && y0 < bh) {
+            uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y0 * req.dst.stride);
+            d32[x0] = color;
+          }
+          if (x0 == x1 && y0 == y1) break;
+          int32_t e2 = err * 2;
+          if (e2 > -dy) {
+            err -= dy;
+            x0 += sx;
+          }
+          if (e2 < dx) {
+            err += dx;
+            y0 += sy;
+          }
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
