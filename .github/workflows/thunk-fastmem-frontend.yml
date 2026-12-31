@@ -77,14 +77,16 @@ jobs:
             "$out/div255-narrow.log"
           grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_wine_channel pattern=udiv proven_max=65152' \
             "$out/div255-narrow.log"
-          grep -Fq 'KWFEX_NARROW_DIV255_SKIP fn=wide_udiv pattern=udiv reason=range_not_proven_u16 max=131071' \
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_src_alpha pattern=udiv proven_max=130177 algorithm=byte_split' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_SKIP fn=wide_udiv pattern=udiv reason=range_not_proven_exact_div255 max=131071' \
             "$out/div255-narrow.log"
           test "$(grep -Ec 'udiv i32' "$out/div255-narrowed.ll")" -eq 1
           grep -Fq 'udiv i32 %wide_input, 255' "$out/div255-narrowed.ll"
-          test "$(grep -Fc 'ret i32 %kwfex.div255.q' "$out/div255-narrowed.ll")" -eq 4
-          grep -Fq 'KWFEX_NARROW_DIV255_SUMMARY udiv=2 magic_i32=1 magic_i64=1 rejected_range=1' \
+          test "$(grep -Fc 'ret i32 %kwfex.div255.q' "$out/div255-narrowed.ll")" -eq 5
+          grep -Fq 'KWFEX_NARROW_DIV255_SUMMARY udiv=3 magic_i32=1 magic_i64=1 rejected_range=1' \
             "$out/div255-narrow.log"
-          echo 'KWFEX_NARROW_DIV255_TEST=PASS u16_exact=4 upper_bound_131071_rejected=1'
+          echo 'KWFEX_NARROW_DIV255_TEST=PASS u16_and_src_alpha_exact=5 upper_bound_131071_rejected=1'
       - name: Reject ambiguous private/GuestVA pointer merge
         timeout-minutes: 3
         run: |
@@ -365,15 +367,23 @@ jobs:
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
           test "$opt_status" -eq 0
-          for fn in kwfex_wine_blend_8888 kwfex_wine_blend_32; do
+          for fn in blend_rects_8888 blend_rects_32; do
             if ! grep -Fq "KWFEX_NARROW_DIV255_REWRITE fn=$fn " \
                 "$out/wine-auto-hoist-simd.log"; then
-              echo "WINE_NARROW_DIV255=FAIL no proven bounded /255 rewrite in $fn" >&2
+              echo "WINE_NARROW_DIV255=FAIL no proven bounded /255 rewrite in extracted Wine function $fn" >&2
               cat "$out/wine-auto-hoist-simd.log" >&2
               exit 1
             fi
           done
-          echo 'WINE_NARROW_DIV255=PASS blend_8888=1 blend_32=1 range_proof=u16'
+          for fn in blend_rects_8888 blend_rects_32; do
+            if ! grep -Fq "KWFEX_NARROW_DIV255_REWRITE fn=$fn pattern=udiv proven_max=130177 algorithm=byte_split" \
+                "$out/wine-auto-hoist-simd.log"; then
+              echo "WINE_NARROW_DIV255=FAIL no exact source-alpha range rewrite in $fn" >&2
+              cat "$out/wine-auto-hoist-simd.log" >&2
+              exit 1
+            fi
+          done
+          echo 'WINE_NARROW_DIV255=PASS blend_8888=1 blend_32=1 source_alpha_max=130177 exact_byte_split=1'
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-simd-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \

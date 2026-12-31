@@ -289,19 +289,44 @@ bool computeUnsignedUpperBound(Value *V, Instruction *At,
   return true;
 }
 
-bool provenUnsigned16(Value *V, Instruction *At, const DataLayout &DL,
-                      APInt &Maximum) {
+bool provenUnsignedDiv255(Value *V, Instruction *At, const DataLayout &DL,
+                          APInt &Maximum) {
+  // The byte-split identity below is exact through 130177: for
+  // X = 256*H + L, floor(X/255) = H + floor((H+L)/255), and at this bound
+  // H+L <= 763, so the correction is at most two.
   return V && V->getType()->isIntegerTy(32) &&
          computeUnsignedUpperBound(V, At, DL, Maximum) &&
-         Maximum.ule(APInt(32, 65535));
+         Maximum.ule(APInt(32, 130177));
 }
 
-Value *buildExactDiv255(Value *X, IRBuilder<> &B) {
+Value *buildExactDiv255(Value *X, IRBuilder<> &B, bool UseByteSplit) {
+  Type *I32 = Type::getInt32Ty(B.getContext());
+  if (UseByteSplit) {
+    // X = 256*H + L = 255*H + (H+L). For X <= 130177,
+    // H+L <= 763, so two unsigned threshold corrections are sufficient.
+    Value *H = B.CreateLShr(X, ConstantInt::get(I32, 8),
+                            "kwfex.div255.high");
+    Value *L = B.CreateAnd(X, ConstantInt::get(I32, 255),
+                           "kwfex.div255.low");
+    Value *R = B.CreateAdd(H, L, "kwfex.div255.remainder");
+    cast<BinaryOperator>(R)->setHasNoUnsignedWrap();
+    Value *AtLeast255 = B.CreateICmpUGE(R, ConstantInt::get(I32, 255),
+                                        "kwfex.div255.ge255");
+    Value *AtLeast510 = B.CreateICmpUGE(R, ConstantInt::get(I32, 510),
+                                        "kwfex.div255.ge510");
+    Value *C1 = B.CreateZExt(AtLeast255, I32, "kwfex.div255.c1");
+    Value *C2 = B.CreateZExt(AtLeast510, I32, "kwfex.div255.c2");
+    Value *Q1 = B.CreateAdd(H, C1, "kwfex.div255.q1");
+    cast<BinaryOperator>(Q1)->setHasNoUnsignedWrap();
+    Value *Q = B.CreateAdd(Q1, C2, "kwfex.div255.q");
+    cast<BinaryOperator>(Q)->setHasNoUnsignedWrap();
+    return Q;
+  }
+
   // If 0 <= X <= 65535, q = floor(X / 255) equals
   // floor((X + 1 + ((X + 1) >> 8)) / 256). Both additions fit in i32
   // (the largest intermediate is 65792), so these NUW flags follow from
   // the range proof performed by GuestVaNarrowDiv255Pass.
-  Type *I32 = Type::getInt32Ty(B.getContext());
   Value *T = B.CreateAdd(X, ConstantInt::get(I32, 1),
                          "kwfex.div255.t");
   cast<BinaryOperator>(T)->setHasNoUnsignedWrap();
@@ -340,17 +365,19 @@ public:
           continue;
 
         APInt Maximum(32, 0);
-        if (!provenUnsigned16(Numerator, I, DL, Maximum)) {
+        if (!provenUnsignedDiv255(Numerator, I, DL, Maximum)) {
           ++RejectedRange;
           errs() << "KWFEX_NARROW_DIV255_SKIP fn=" << F.getName()
-                 << " pattern=" << Pattern << " reason=range_not_proven_u16 max=";
+                 << " pattern=" << Pattern
+                 << " reason=range_not_proven_exact_div255 max=";
           Maximum.print(errs(), false);
           errs() << "\n";
           continue;
         }
 
         IRBuilder<> B(I);
-        Value *Quotient = buildExactDiv255(Numerator, B);
+        const bool UseByteSplit = Maximum.ugt(APInt(32, 65535));
+        Value *Quotient = buildExactDiv255(Numerator, B, UseByteSplit);
         I->replaceAllUsesWith(Quotient);
         I->eraseFromParent();
         if (Pattern == "udiv") ++RewrittenUDiv;
@@ -359,6 +386,7 @@ public:
         errs() << "KWFEX_NARROW_DIV255_REWRITE fn=" << F.getName()
                << " pattern=" << Pattern << " proven_max=";
         Maximum.print(errs(), false);
+        if (UseByteSplit) errs() << " algorithm=byte_split";
         errs() << "\n";
       }
     }

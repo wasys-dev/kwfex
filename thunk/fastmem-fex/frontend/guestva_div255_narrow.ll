@@ -39,6 +39,13 @@ entry:
   ret i32 %q
 }
 
+define i32 @bounded_src_alpha(i32 %x) {
+entry:
+  %bounded_input = and i32 %x, 130177
+  %q = udiv i32 %bounded_input, 255
+  ret i32 %q
+}
+
 define i32 @wide_udiv(i17 %x) {
 entry:
   %wide_input = zext i17 %x to i32
