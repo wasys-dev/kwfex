@@ -282,7 +282,7 @@ jobs:
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-enable-simd128,function(loop(licm,loop-idiom)),function(loop-vectorize),function(slp-vectorizer,instcombine)' \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-enable-simd128,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
             -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
@@ -485,28 +485,28 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
           z3="$RUNNER_TEMP/z3-115"
-          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18324027521 > "$out/z3-115-artifact-metadata.json"; then
-            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18324027521' >&2
+          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18325563472 > "$out/z3-115-artifact-metadata.json"; then
+            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18325563472' >&2
             exit 1
           fi
           if ! jq -e '
-            .id == 18324027521 and
-            .name == "thunk-fastmem-inline-1f54d825eb5ae4e198d2f8f7a1fb99be40fa3f59" and
-            .digest == "sha256:e853834d2f85df42398168847caad10e405afea72321f58b19889f37e7fef422" and
-            .workflow_run.id == 52951929897 and
-            .workflow_run.head_sha == "88315f9c7ef63ff4f9c2424b720166a758e92af3"
+            .id == 18325563472 and
+            .name == "thunk-fastmem-inline-c06ebe4198805c560467a3dcade64912d2662f6d" and
+            .digest == "sha256:d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b" and
+            .workflow_run.id == 52956291865 and
+            .workflow_run.head_sha == "0bf5368253d92c24eeb7bfbc68bc820405507337"
           ' "$out/z3-115-artifact-metadata.json" >/dev/null; then
             echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/name/digest/run/head_sha; observed:' >&2
             jq '{id,name,digest,workflow_run:{id:.workflow_run.id,head_sha:.workflow_run.head_sha}}' \
               "$out/z3-115-artifact-metadata.json" >&2
             exit 1
           fi
-          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18324027521 sha=88315f9c7ef63ff4f9c2424b720166a758e92af3 digest=sha256:e853834d2f85df42398168847caad10e405afea72321f58b19889f37e7fef422'
+          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18325563472 sha=0bf5368253d92c24eeb7bfbc68bc820405507337 digest=sha256:d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b'
       - uses: actions/download-artifact@v4
         with:
           repository: wasys-dev/kwfex
-          run-id: 52951929897
-          artifact-ids: 18324027521
+          run-id: 52956291865
+          artifact-ids: 18325563472
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/z3-115
       - name: Verify Z3 Mode C and Mode D UP64/UP32 parity for all inputs

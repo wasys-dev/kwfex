@@ -187,8 +187,8 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
   const metadata = {
     schema: "kwfex.c1-c2-wine-mode-d.v1",
     variant,
-    z3_artifact_id: 18324027521,
-    z3_commit: "88315f9c7ef63ff4f9c2424b720166a758e92af3",
+    z3_artifact_id: 18325563472,
+    z3_commit: "0bf5368253d92c24eeb7bfbc68bc820405507337",
     profile: "up64",
     backing_memory: {
       address: "i64",
@@ -1311,17 +1311,15 @@ const wineAutoSimdBackingCounts = {
 ensure(Object.values(wineAutoSimdBackingCounts).every((count) =>
   Number.isSafeInteger(count) && count >= 0),
   "Wine SIMD backing lowering counts are missing or invalid");
-if (wineAutoSimdVectorMemoryOps > 0) {
-  for (const [label, report] of [["UP64", wineAutoSimd.d64Report],
-                                 ["UP32", wineAutoSimd.d32Report]]) {
-    ensure(report.verification.backingDirectSimdLoads > 0 &&
-           report.verification.backingDirectSimdStores > 0,
-           `Wine AUTO_E_SIMD ${label} vector memory ops did not lower to checked backing v128 accesses`);
-  }
-  console.log(`WINE_AUTO_E_SIMD_Z3_BACKING=PASS vector_loads=${wineAutoSimd.d64Report.verification.backingDirectSimdLoads}/${wineAutoSimd.d32Report.verification.backingDirectSimdLoads} vector_stores=${wineAutoSimd.d64Report.verification.backingDirectSimdStores}/${wineAutoSimd.d32Report.verification.backingDirectSimdStores}`);
-} else {
-  console.log("WINE_AUTO_E_SIMD_Z3_BACKING=OBSERVED vector_memory_ops=0 reason=no_LLVM_v128_memory_ops_in_hoisted_fast_loops");
+ensure(wineAutoSimdVectorMemoryOps > 0,
+       "Wine AUTO_E_SIMD must contain vector memory operations in hoisted backing loops");
+for (const [label, report] of [["UP64", wineAutoSimd.d64Report],
+                               ["UP32", wineAutoSimd.d32Report]]) {
+  ensure(report.verification.backingDirectSimdLoads > 0 &&
+         report.verification.backingDirectSimdStores > 0,
+         `Wine AUTO_E_SIMD ${label} vector memory ops did not lower to checked backing v128 accesses`);
 }
+console.log(`WINE_AUTO_E_SIMD_Z3_BACKING=PASS vector_memory_ops=${wineAutoSimdVectorMemoryOps} vector_loads=${wineAutoSimd.d64Report.verification.backingDirectSimdLoads}/${wineAutoSimd.d32Report.verification.backingDirectSimdLoads} vector_stores=${wineAutoSimd.d64Report.verification.backingDirectSimdStores}/${wineAutoSimd.d32Report.verification.backingDirectSimdStores}`);
 const ordinaryParity = parityFor("ordinary", ordinary);
 const wineParity = parityFor("wine", wine);
 const wineAutoParity = parityFor("wine-auto-hoist", wineAuto);
@@ -1428,9 +1426,9 @@ const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
     pr: 115,
-    commit: "88315f9c7ef63ff4f9c2424b720166a758e92af3",
-    artifact_id: 18324027521,
-    artifact_digest: "sha256:e853834d2f85df42398168847caad10e405afea72321f58b19889f37e7fef422",
+    commit: "0bf5368253d92c24eeb7bfbc68bc820405507337",
+    artifact_id: 18325563472,
+    artifact_digest: "sha256:d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b",
     up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
     up64_layout_sha256: sha256(readFileSync(up64LayoutPath)),
   },
