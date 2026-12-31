@@ -6505,10 +6505,10 @@ static int32_t text_lcd_subpixel_32_bsc(
       if (erc < 0) return erc;
       if (erc == 2) {
         uint64_t d0 = 0, m0 = 0, m1 = 0, m2 = 0;
-        if (gva_ps_write(dc.d_va, 4, &d0) < 4) return 1;
-        if (gva_ps_read(dc.s_va, 1, &m0) < 1 ||
-            gva_ps_read(dc.s_va + 1u, 1, &m1) < 1 ||
-            gva_ps_read(dc.s_va + 2u, 1, &m2) < 1) return 1;
+        if (gva_sc_write(&dc.d_sc, dc.d_va, 4, &d0) < 4) return 1;
+        if (gva_sc_read(&dc.s_sc, dc.s_va, 1, &m0) < 1 ||
+            gva_sc_read(&dc.s_sc, dc.s_va + 1u, 1, &m1) < 1 ||
+            gva_sc_read(&dc.s_sc, dc.s_va + 2u, 1, &m2) < 1) return 1;
         if ((d0 + 4u > m0 && m0 + 1u > d0) ||
             (d0 + 4u > m1 && m1 + 1u > d0) ||
             (d0 + 4u > m2 && m2 + 1u > d0)) return 1;
