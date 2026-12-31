@@ -2085,3 +2085,260 @@ int32_t portable_json_scan_scalar_guestva(uint64_t src_va, int32_t len, int32_t 
 int32_t portable_json_scan_v128_guestva(uint64_t src_va, int32_t len, int32_t *out_counts) {
   return json_scan_impl(src_va, len, out_counts, 1);
 }
+
+/* ============================================================================
+ * RFC 8439 ChaCha20 Stream Cipher (v128 i32x4 ARX quarter-rounds) &
+ * 64 B/iter SIMD128 Bitmap Popcount (i8x16.popcnt + pairwise extadd).
+ * ============================================================================ */
+static uint32_t rotl32(uint32_t x, uint32_t n) { return (x << n) | (x >> (32u - n)); }
+
+static void chacha20_qr_scalar(uint32_t s[16], int a, int b, int c, int d) {
+  s[a] += s[b]; s[d] ^= s[a]; s[d] = rotl32(s[d], 16u);
+  s[c] += s[d]; s[b] ^= s[c]; s[b] = rotl32(s[b], 12u);
+  s[a] += s[b]; s[d] ^= s[a]; s[d] = rotl32(s[d], 8u);
+  s[c] += s[d]; s[b] ^= s[c]; s[b] = rotl32(s[b], 7u);
+}
+
+static void chacha20_block_scalar(const uint32_t key[8], const uint32_t nonce[3],
+                                  uint32_t counter, uint8_t out[64]) {
+  uint32_t init[16] = {
+    0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+    key[0], key[1], key[2], key[3],
+    key[4], key[5], key[6], key[7],
+    counter, nonce[0], nonce[1], nonce[2]
+  };
+  uint32_t s[16];
+  for (int i = 0; i < 16; i++) s[i] = init[i];
+  for (int r = 0; r < 10; r++) {
+    chacha20_qr_scalar(s, 0, 4,  8, 12);
+    chacha20_qr_scalar(s, 1, 5,  9, 13);
+    chacha20_qr_scalar(s, 2, 6, 10, 14);
+    chacha20_qr_scalar(s, 3, 7, 11, 15);
+    chacha20_qr_scalar(s, 0, 5, 10, 15);
+    chacha20_qr_scalar(s, 1, 6, 11, 12);
+    chacha20_qr_scalar(s, 2, 7,  8, 13);
+    chacha20_qr_scalar(s, 3, 4,  9, 14);
+  }
+  for (int i = 0; i < 16; i++) {
+    uint32_t w = s[i] + init[i];
+    out[i * 4 + 0] = (uint8_t)(w & 0xffu);
+    out[i * 4 + 1] = (uint8_t)((w >> 8) & 0xffu);
+    out[i * 4 + 2] = (uint8_t)((w >> 16) & 0xffu);
+    out[i * 4 + 3] = (uint8_t)((w >> 24) & 0xffu);
+  }
+}
+
+#ifdef __wasm_simd128__
+static v128_t vrotl32(v128_t x, int32_t n) {
+  return wasm_v128_or(wasm_i32x4_shl(x, n), wasm_u32x4_shr(x, 32 - n));
+}
+
+static void chacha20_block_v128(const uint32_t key[8], const uint32_t nonce[3],
+                                uint32_t counter, v128_t out[4]) {
+  v128_t init0 = wasm_i32x4_make(0x61707865, 0x3320646e, 0x79622d32, 0x6b206574);
+  v128_t init1 = wasm_v128_load(&key[0]);
+  v128_t init2 = wasm_v128_load(&key[4]);
+  v128_t init3 = wasm_i32x4_make((int32_t)counter, (int32_t)nonce[0], (int32_t)nonce[1], (int32_t)nonce[2]);
+  v128_t r0 = init0, r1 = init1, r2 = init2, r3 = init3;
+  for (int i = 0; i < 10; i++) {
+    /* Column round */
+    r0 = wasm_i32x4_add(r0, r1); r3 = vrotl32(wasm_v128_xor(r3, r0), 16);
+    r2 = wasm_i32x4_add(r2, r3); r1 = vrotl32(wasm_v128_xor(r1, r2), 12);
+    r0 = wasm_i32x4_add(r0, r1); r3 = vrotl32(wasm_v128_xor(r3, r0), 8);
+    r2 = wasm_i32x4_add(r2, r3); r1 = vrotl32(wasm_v128_xor(r1, r2), 7);
+    /* Diagonalize */
+    r1 = wasm_i32x4_shuffle(r1, r1, 1, 2, 3, 0);
+    r2 = wasm_i32x4_shuffle(r2, r2, 2, 3, 0, 1);
+    r3 = wasm_i32x4_shuffle(r3, r3, 3, 0, 1, 2);
+    /* Diagonal round */
+    r0 = wasm_i32x4_add(r0, r1); r3 = vrotl32(wasm_v128_xor(r3, r0), 16);
+    r2 = wasm_i32x4_add(r2, r3); r1 = vrotl32(wasm_v128_xor(r1, r2), 12);
+    r0 = wasm_i32x4_add(r0, r1); r3 = vrotl32(wasm_v128_xor(r3, r0), 8);
+    r2 = wasm_i32x4_add(r2, r3); r1 = vrotl32(wasm_v128_xor(r1, r2), 7);
+    /* Undiagonalize */
+    r1 = wasm_i32x4_shuffle(r1, r1, 3, 0, 1, 2);
+    r2 = wasm_i32x4_shuffle(r2, r2, 2, 3, 0, 1);
+    r3 = wasm_i32x4_shuffle(r3, r3, 1, 2, 3, 0);
+  }
+  out[0] = wasm_i32x4_add(r0, init0);
+  out[1] = wasm_i32x4_add(r1, init1);
+  out[2] = wasm_i32x4_add(r2, init2);
+  out[3] = wasm_i32x4_add(r3, init3);
+}
+#endif
+
+static int32_t chacha20_read_u32_le(uint64_t va, uint32_t *out) {
+  uint32_t v = 0u;
+  for (uint32_t b = 0; b < 4u; b++) {
+    uint64_t ro = 0;
+    if (kwfex_raw_page_slice_read(va + b, 1, &ro) <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    v |= kwfex_back_load_u8(ro) << (b * 8u);
+  }
+  *out = v;
+  return KWFEX_GVA_ST_OK;
+}
+
+static int32_t chacha20_xor_impl(uint64_t dst_va, uint64_t src_va, uint64_t key_va,
+                                 uint64_t nonce_va, uint32_t counter, int32_t len, int32_t use_simd) {
+  if (len < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (len == 0) return KWFEX_GVA_ST_OK;
+  uint64_t ulen = (uint64_t)(uint32_t)len;
+  int32_t pf = kwfex_raw_preflight_write_span(dst_va, ulen);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src_va, ulen);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(key_va, 32u);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(nonce_va, 12u);
+  if (pf != 0) return pf;
+
+  int32_t in_place = (dst_va == src_va);
+  uint64_t offs[2] = { 0, 0 };
+  /* Validate first data slice BEFORE reading key/nonce so partial-overlap alias yields hits=0, misses>0. */
+  int32_t n = in_place
+    ? kwfex_raw_page_slice_write_span(dst_va, len, &offs[0])
+    : kwfex_raw_page_slice_rw_span(dst_va, src_va, len, offs);
+  if (n <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (in_place) offs[1] = offs[0];
+
+  _Alignas(16) uint32_t key[8];
+  uint32_t nonce[3];
+  for (int i = 0; i < 8; i++) {
+    int32_t rc = chacha20_read_u32_le(key_va + (uint64_t)(i * 4), &key[i]);
+    if (rc != 0) return rc;
+  }
+  for (int i = 0; i < 3; i++) {
+    int32_t rc = chacha20_read_u32_le(nonce_va + (uint64_t)(i * 4), &nonce[i]);
+    if (rc != 0) return rc;
+  }
+
+  int32_t rem = len;
+  uint64_t cd = dst_va, cs = src_va;
+  uint32_t blk_ctr = counter;
+  _Alignas(16) uint8_t ks[64];
+  uint32_t ks_pos = 64u;
+  int32_t have_first = 1;
+
+  while (rem > 0) {
+    if (!have_first) {
+      n = in_place
+        ? kwfex_raw_page_slice_write_span(cd, rem, &offs[0])
+        : kwfex_raw_page_slice_rw_span(cd, cs, rem, offs);
+      if (n <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+      if (in_place) offs[1] = offs[0];
+    }
+    have_first = 0;
+    int32_t i = 0;
+#ifdef __wasm_simd128__
+    if (use_simd && ks_pos == 64u) {
+      while (i + 64 <= n) {
+        v128_t k[4];
+        chacha20_block_v128(key, nonce, blk_ctr++, k);
+        uint64_t d = offs[0] + (uint64_t)(uint32_t)i;
+        uint64_t s = offs[1] + (uint64_t)(uint32_t)i;
+        kwfex_back_store_v128(d,       wasm_v128_xor(kwfex_back_load_v128(s),       k[0]));
+        kwfex_back_store_v128(d + 16u, wasm_v128_xor(kwfex_back_load_v128(s + 16u), k[1]));
+        kwfex_back_store_v128(d + 32u, wasm_v128_xor(kwfex_back_load_v128(s + 32u), k[2]));
+        kwfex_back_store_v128(d + 48u, wasm_v128_xor(kwfex_back_load_v128(s + 48u), k[3]));
+        i += 64;
+      }
+    }
+#endif
+    while (i < n) {
+      if (ks_pos == 64u) {
+#ifdef __wasm_simd128__
+        if (use_simd) {
+          v128_t k[4];
+          chacha20_block_v128(key, nonce, blk_ctr++, k);
+          wasm_v128_store(&ks[0],  k[0]);
+          wasm_v128_store(&ks[16], k[1]);
+          wasm_v128_store(&ks[32], k[2]);
+          wasm_v128_store(&ks[48], k[3]);
+        } else {
+          chacha20_block_scalar(key, nonce, blk_ctr++, ks);
+        }
+#else
+        (void)use_simd;
+        chacha20_block_scalar(key, nonce, blk_ctr++, ks);
+#endif
+        ks_pos = 0u;
+      }
+      uint32_t b = kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)i);
+      kwfex_back_store_u8(offs[0] + (uint64_t)(uint32_t)i, b ^ ks[ks_pos++]);
+      i++;
+    }
+    cd += (uint64_t)(uint32_t)n;
+    cs += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_chacha20_xor_scalar_guestva(uint64_t dst_va, uint64_t src_va, uint64_t key_va,
+                                             uint64_t nonce_va, uint32_t counter, int32_t len) {
+  return chacha20_xor_impl(dst_va, src_va, key_va, nonce_va, counter, len, 0);
+}
+
+int32_t portable_chacha20_xor_v128_guestva(uint64_t dst_va, uint64_t src_va, uint64_t key_va,
+                                           uint64_t nonce_va, uint32_t counter, int32_t len) {
+  return chacha20_xor_impl(dst_va, src_va, key_va, nonce_va, counter, len, 1);
+}
+
+/* 64 B/iter SIMD128 bitmap popcount using i8x16.popcnt + pairwise extadd. */
+static int32_t bitmap_popcnt_impl(uint64_t src_va, int32_t len, uint32_t *out_count, int32_t use_simd) {
+  if (out_count == 0 || len < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (len == 0) {
+    *out_count = 0u;
+    return KWFEX_GVA_ST_OK;
+  }
+  int32_t pf = kwfex_raw_preflight_read_span(src_va, (uint64_t)(uint32_t)len);
+  if (pf != 0) return pf;
+
+  uint32_t total = 0u;
+  int32_t rem = len;
+  uint64_t cur = src_va, off = 0;
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_read_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    int32_t i = 0;
+#ifdef __wasm_simd128__
+    if (use_simd) {
+      v128_t acc32 = wasm_i32x4_splat(0);
+      while (i + 64 <= n) {
+        uint64_t p = off + (uint64_t)(uint32_t)i;
+        v128_t s0 = wasm_i8x16_add(wasm_i8x16_popcnt(kwfex_back_load_v128(p)),
+                                   wasm_i8x16_popcnt(kwfex_back_load_v128(p + 16u)));
+        v128_t s1 = wasm_i8x16_add(wasm_i8x16_popcnt(kwfex_back_load_v128(p + 32u)),
+                                   wasm_i8x16_popcnt(kwfex_back_load_v128(p + 48u)));
+        v128_t p16 = wasm_u16x8_extadd_pairwise_u8x16(wasm_i8x16_add(s0, s1));
+        acc32 = wasm_i32x4_add(acc32, wasm_u32x4_extadd_pairwise_u16x8(p16));
+        i += 64;
+      }
+      while (i + 16 <= n) {
+        v128_t p16 = wasm_u16x8_extadd_pairwise_u8x16(wasm_i8x16_popcnt(kwfex_back_load_v128(off + (uint64_t)(uint32_t)i)));
+        acc32 = wasm_i32x4_add(acc32, wasm_u32x4_extadd_pairwise_u16x8(p16));
+        i += 16;
+      }
+      total += hsum_u32x4(acc32);
+    }
+#else
+    (void)use_simd;
+#endif
+    while (i < n) {
+      total += (uint32_t)__builtin_popcount(kwfex_back_load_u8(off + (uint64_t)(uint32_t)i));
+      i++;
+    }
+    cur += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  *out_count = total;
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_bitmap_popcnt_scalar_guestva(uint64_t src_va, int32_t len, uint32_t *out_count) {
+  return bitmap_popcnt_impl(src_va, len, out_count, 0);
+}
+
+int32_t portable_bitmap_popcnt_v128_guestva(uint64_t src_va, int32_t len, uint32_t *out_count) {
+  return bitmap_popcnt_impl(src_va, len, out_count, 1);
+}

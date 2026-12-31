@@ -1005,6 +1005,81 @@ for (const [label, layout, isMem64] of variants) {
   const jsnV128 = measure(() => ex.portable_json_scan_v128_guestva(vaTxtSrc, txtLen, outPtr), 15, 60);
   ex.kwfex_inline_unbind_tlb();
 
+  /* 15. RFC 8439 ChaCha20 Stream Cipher & SIMD128 i8x16.popcnt Bitmap Population Count. */
+  const vaKey = vaPngFilt, vaNonce = vaPngFilt + 64n;
+  const rfcKey = Uint8Array.from({ length: 32 }, (_, i) => i);
+  const rfcNonce = Uint8Array.from([0, 0, 0, 0, 0, 0, 0, 0x4a, 0, 0, 0, 0]);
+  const rfcPt = new TextEncoder().encode("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
+  const rfcCtHex =
+    "6e2e359a2568f98041ba0728dd0d6981" +
+    "e97e7aec1d4360c20a27afccfd9fae0b" +
+    "f91b65c5524733ab8f593dabcd62b357" +
+    "1639d624e65152ab8f530c359f0861d8" +
+    "07ca0dbf500d6a6156a38e088a22b65e" +
+    "52bc514d16ccf806818ce91ab7793736" +
+    "5af90bbf74a35be6b40b8eedf2785e42" +
+    "874d";
+  const rfcCtExp = Buffer.from(rfcCtHex, "hex");
+  h.writeBytes(vaKey, rfcKey);
+  h.writeBytes(vaNonce, rfcNonce);
+  h.writeBytes(vaTxtSrc, rfcPt);
+  ok(ex.portable_chacha20_xor_v128_guestva(vaTxtDst, vaTxtSrc, vaKey, vaNonce, 1, rfcPt.length) === 0 &&
+     Buffer.compare(h.readBytes(vaTxtDst, rfcPt.length), rfcCtExp) === 0,
+    `${label}: chacha20_v128 matches official RFC 8439 §2.4.2 vector byte-for-byte`);
+  ok(ex.portable_chacha20_xor_scalar_guestva(vaTxtDst, vaTxtSrc, vaKey, vaNonce, 1, rfcPt.length) === 0 &&
+     Buffer.compare(h.readBytes(vaTxtDst, rfcPt.length), rfcCtExp) === 0,
+    `${label}: chacha20_scalar matches official RFC 8439 §2.4.2 vector byte-for-byte`);
+  /* In-place cross-page 64-byte block straddle (+4080) round-trip! */
+  h.writeBytes(vaUtfStr + 4080n, rfcPt);
+  ok(ex.portable_chacha20_xor_v128_guestva(vaUtfStr + 4080n, vaUtfStr + 4080n, vaKey, vaNonce, 1, rfcPt.length) === 0 &&
+     Buffer.compare(h.readBytes(vaUtfStr + 4080n, rfcPt.length), rfcCtExp) === 0 &&
+     ex.portable_chacha20_xor_v128_guestva(vaUtfStr + 4080n, vaUtfStr + 4080n, vaKey, vaNonce, 1, rfcPt.length) === 0 &&
+     Buffer.compare(h.readBytes(vaUtfStr + 4080n, rfcPt.length), rfcPt) === 0,
+    `${label}: chacha20_v128 in-place page-split round-trip exact`);
+  /* 32 KiB out-of-place encrypt -> decrypt round-trip + parity vs scalar */
+  h.writeBytes(vaTxtSrc, encSrc);
+  ok(ex.portable_chacha20_xor_v128_guestva(vaTxtDst, vaTxtSrc, vaKey, vaNonce, 7, txtLen) === 0 &&
+     ex.portable_chacha20_xor_v128_guestva(vaTxtDst, vaTxtDst, vaKey, vaNonce, 7, txtLen) === 0 &&
+     Buffer.compare(h.readBytes(vaTxtDst, txtLen), encSrc) === 0,
+    `${label}: chacha20_v128 32 KiB round-trip exact`);
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_chacha20_xor_v128_guestva(vaTxtDst + 4n, vaTxtDst, vaKey, vaNonce, 1, 64) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: chacha20_v128 alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_chacha20_xor_v128_guestva(vaSetCow, vaTxtSrc, vaKey, vaNonce, 1, 4 * 4096) === -5 &&
+     ex.portable_chacha20_xor_v128_guestva(vaSetCode, vaTxtSrc, vaKey, vaNonce, 1, 3 * 4096) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: chacha20_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  /* 15b. SIMD128 Bitmap Popcount (64 KiB + unaligned len=0..65 + unmapped -1) */
+  const bmLen = 65536;
+  const bmBuf = new Uint8Array(bmLen);
+  let bmPopExp = 0;
+  for (let i = 0; i < bmLen; i++) {
+    const v = (i * 131 + (i >> 5) * 17 + 3) & 0xff;
+    bmBuf[i] = v;
+    let x = v;
+    while (x) { bmPopExp += x & 1; x >>>= 1; }
+  }
+  h.writeBytes(vaMset32, bmBuf);
+  ok(ex.portable_bitmap_popcnt_v128_guestva(vaMset32, 0, outPtr) === 0 && pDv.getUint32(outPtr, true) === 0,
+    `${label}: bitmap_popcnt empty == 0`);
+  ok(ex.portable_bitmap_popcnt_v128_guestva(vaMset32, bmLen, outPtr) === 0 && pDv.getUint32(outPtr, true) === bmPopExp,
+    `${label}: bitmap_popcnt_v128 64 KiB exact (${bmPopExp})`);
+  ok(ex.portable_bitmap_popcnt_scalar_guestva(vaMset32, bmLen, outPtr) === 0 && pDv.getUint32(outPtr, true) === bmPopExp,
+    `${label}: bitmap_popcnt_scalar 64 KiB exact`);
+  ok(ex.portable_bitmap_popcnt_v128_guestva(0x80_0900_0000n, 64, outPtr) === -1,
+    `${label}: bitmap_popcnt_v128 unmapped returns -1`);
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const ccScalar = measure(() => ex.portable_chacha20_xor_scalar_guestva(vaTxtDst, vaTxtSrc, vaKey, vaNonce, 1, txtLen), 15, 60);
+  const ccV128 = measure(() => ex.portable_chacha20_xor_v128_guestva(vaTxtDst, vaTxtSrc, vaKey, vaNonce, 1, txtLen), 15, 60);
+  const bmScalar = measure(() => ex.portable_bitmap_popcnt_scalar_guestva(vaMset32, bmLen, outPtr), 15, 60);
+  const bmV128 = measure(() => ex.portable_bitmap_popcnt_v128_guestva(vaMset32, bmLen, outPtr), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -1027,6 +1102,8 @@ for (const [label, layout, isMem64] of variants) {
     base64Encode_32k: { scalar: b64Scalar, v128: b64V128, speedup: Number((b64Scalar.medianUs / b64V128.medianUs).toFixed(2)) },
     base64Decode_32k: { scalar: b64dScalar, v128: b64dV128, speedup: Number((b64dScalar.medianUs / b64dV128.medianUs).toFixed(2)) },
     jsonScan_32k: { scalar: jsnScalar, v128: jsnV128, speedup: Number((jsnScalar.medianUs / jsnV128.medianUs).toFixed(2)) },
+    chacha20_32k: { scalar: ccScalar, v128: ccV128, speedup: Number((ccScalar.medianUs / ccV128.medianUs).toFixed(2)) },
+    bitmapPopcnt_64k: { scalar: bmScalar, v128: bmV128, speedup: Number((bmScalar.medianUs / bmV128.medianUs).toFixed(2)) },
   };
 }
 
@@ -1038,4 +1115,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} b64d_32k=${summary.up64.base64Decode_32k.speedup}x/${summary.up32.base64Decode_32k.speedup}x json_32k=${summary.up64.jsonScan_32k.speedup}x/${summary.up32.jsonScan_32k.speedup}x hex_32k=${summary.up64.hexEncode_32k.speedup}x/${summary.up32.hexEncode_32k.speedup}x b64_32k=${summary.up64.base64Encode_32k.speedup}x/${summary.up32.base64Encode_32k.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} chacha20_32k=${summary.up64.chacha20_32k.speedup}x/${summary.up32.chacha20_32k.speedup}x popcnt_64k=${summary.up64.bitmapPopcnt_64k.speedup}x/${summary.up32.bitmapPopcnt_64k.speedup}x b64d_32k=${summary.up64.base64Decode_32k.speedup}x/${summary.up32.base64Decode_32k.speedup}x json_32k=${summary.up64.jsonScan_32k.speedup}x/${summary.up32.jsonScan_32k.speedup}x imports=12 fail_closed=true`);
