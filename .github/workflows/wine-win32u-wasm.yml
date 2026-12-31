@@ -171,3 +171,74 @@ jobs:
           path: ${{ runner.temp }}/wine_out/
           retention-days: 14
           if-no-files-found: error
+
+  wine-win32u-full-tu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install clang-22/lld-22/llvm-22/wabt/gcc/git/python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc git python3
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+
+      - name: Sparse-checkout pinned Wine 11.0 (db11d0fe) include/ + dlls/win32u/ + COPYING.LIB
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          WINE_SHA="db11d0fe6a169c457e23d007e20404643d067aa8"
+          WINE_DIR="$RUNNER_TEMP/wine_full"
+          git clone --filter=blob:none --no-checkout https://github.com/wine-mirror/wine.git "$WINE_DIR"
+          git -C "$WINE_DIR" sparse-checkout init --cone
+          git -C "$WINE_DIR" sparse-checkout set include dlls/win32u
+          git -C "$WINE_DIR" checkout --detach "$WINE_SHA"
+          test -f "$WINE_DIR/dlls/win32u/dibdrv/primitives.c"
+          test -f "$WINE_DIR/COPYING.LIB"
+          echo "WINE_SPARSE_OK=1"
+
+      - name: Fetch pinned wasi-sysroot-25.0 (real musl C headers + libc.a/libm.a)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 120 \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sysroot-25.0.tar.gz" \
+            -o "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+          sha256sum "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+          mkdir -p "$RUNNER_TEMP/wasi-sysroot"
+          tar -xzf "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" -C "$RUNNER_TEMP/wasi-sysroot" --strip-components=1
+          rm -f "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+          ls -la "$RUNNER_TEMP/wasi-sysroot/include"
+
+      - name: Compile COMPLETE original Wine 11.0 primitives.c TU (zero hand-picked subset)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/full_tu_out"
+          chmod +x thunk/wine/win32u-wasm/full-tu/build_primitives_tu.sh
+          SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasip1"
+          test -d "$SYS_INC" || SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasi"
+          WINE_SRC_DIR="$RUNNER_TEMP/wine_full" \
+          OUT_DIR="$RUNNER_TEMP/full_tu_out" \
+          WINE_COMMIT="db11d0fe6a169c457e23d007e20404643d067aa8" \
+          SYSROOT_INC="$SYS_INC" \
+          CLANG="clang-22" WASM_LD="wasm-ld-22" LLVM_NM="llvm-nm-22" \
+            thunk/wine/win32u-wasm/full-tu/build_primitives_tu.sh
+
+      - name: Upload Wine 11 full-TU report and object
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-full-tu-${{ github.sha }}
+          path: ${{ runner.temp }}/full_tu_out/
+          retention-days: 14
+          if-no-files-found: warn
