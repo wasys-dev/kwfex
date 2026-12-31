@@ -259,9 +259,18 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      h.readPage(vaCode + PAGE_SIZE).every((b) => b === 0x22),
     `${label}: code_flag=1<<63 returns -6 with 0 dummy stores and code_page_slow_writes=1`);
 
-  /* 5. Unmapped page 1 in preflight_write_span -> -1 (-ST_UNMAPPED) */
-  ok(inst.exports.check_write(vaUnmap, 2n * PAGE_SIZE) === -ST_UNMAPPED && h.cCalls.stores === 0,
-    `${label}: unmapped page 1 returns -1 (-ST_UNMAPPED) with 0 stores`);
+  /* 5. Cold writable page (no tlbW entry) fails closed -5 with 0 dummy stores. */
+  h.resetCounters();
+  const rcColdW = inst.exports.check_write(vaUnmap, PAGE_SIZE);
+  ok(rcColdW === -5 && h.cCalls.stores === 0,
+    `${label}: cold write TLB returns -5 with 0 dummy stores (rc=${rcColdW} stores=${h.cCalls.stores} last=${h.lastStatus})`);
+
+  /* 6. Warm page 0 + unmapped page 1 in preflight_write_span -> -1 (-ST_UNMAPPED) */
+  h.fillTlb(vaUnmap, true);
+  h.resetCounters();
+  const rcUnmapW = inst.exports.check_write(vaUnmap, 2n * PAGE_SIZE);
+  ok(rcUnmapW === -ST_UNMAPPED && h.cCalls.stores === 0,
+    `${label}: unmapped page 1 returns -1 (-ST_UNMAPPED) with 0 stores (rc=${rcUnmapW} stores=${h.cCalls.stores} last=${h.lastStatus})`);
 
   summary[label] = { ok: true, wasmBytes: d.wasm.length, nonMemoryImports: 12 };
 }
