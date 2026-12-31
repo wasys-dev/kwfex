@@ -266,6 +266,7 @@ const dTargets = [
   { file: "kwfex_wine_dib_d0_up64_c2.wasm", profile: "up64", mode: "d", expectWp: false },
   { file: "kwfex_wine_dib_z3e_up64_c2.wasm", profile: "up64", mode: "z3e", expectWp: false },
   { file: "kwfex_wine_dib_z3e_wp_up64_c2.wasm", profile: "up64", mode: "z3e", expectWp: true },
+  { file: "kwfex_wine_dib_z3e_v128_wp_up64_c2.wasm", profile: "up64", mode: "z3e", expectWp: true, expectV128: true },
 ];
 
 for (const t of dTargets) {
@@ -323,7 +324,17 @@ for (const t of dTargets) {
     compression: 0,
   });
 
-  const disp = createWineInlineDDispatcher({ moduleBytes: bytes, profile: t.profile, mode: t.mode });
+  const disp = createWineInlineDDispatcher({
+    moduleBytes: bytes,
+    profile: t.profile,
+    mode: t.mode,
+    preferZ3EV128: Boolean(t.expectV128),
+  });
+  if (t.expectV128) {
+    assert.equal(att.hasZ3EBlend8888V128, true, `${t.file} must export kwfex_z3e_blend_8888_v128`);
+    assert.equal(att.hasZ3EBlend32V128, true, `${t.file} must export kwfex_z3e_blend_32_v128`);
+    checks += 2;
+  }
   assert.equal(disp.getStats().liveWineModeDAccepted, false);
   const res = disp.dispatchBlend({
     kernel: mock.kernel,

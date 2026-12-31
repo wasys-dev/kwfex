@@ -363,6 +363,7 @@ export function attestC2V11Module(wasmBytes, { profile, expectedMemory = null, r
     hasZ3EBlend8888: parsed.exportedNames.has("kwfex_z3e_blend_8888"),
     hasZ3EBlend8888V128: parsed.exportedNames.has("kwfex_z3e_blend_8888_v128"),
     hasZ3EBlend32: parsed.exportedNames.has("kwfex_z3e_blend_32"),
+    hasZ3EBlend32V128: parsed.exportedNames.has("kwfex_z3e_blend_32_v128"),
     hasEAutoBlend8888: parsed.exportedNames.has("kwfex_wine_blend_8888"),
     hasEAutoBlend32: parsed.exportedNames.has("kwfex_wine_blend_32"),
     hasWbiDispatchReq: parsed.exportedNames.has("kwfex_wbi_dispatch_req"),
@@ -513,6 +514,9 @@ export function createWineInlineDDispatcher({
     codeSlowWrites: 0n,
     crossPageOps: 0n,
     overflowFaults: 0n,
+    pageSliceHitsSupported: false,
+    pageSliceHits: 0n,
+    pageSliceMisses: 0n,
     wasmOnlyMs: 0,
   };
 
@@ -520,6 +524,8 @@ export function createWineInlineDDispatcher({
   let currentActive = null;
   let cachedInst = null;
   let cachedMemory = null;
+  let cachedPrivBuf = null;
+  let cachedPrivDv = null;
   let inFlight = false;
 
   function validateBinding(active) {
@@ -672,14 +678,19 @@ export function createWineInlineDDispatcher({
           assert.ok(eAutoArgs, "e_auto mode requires eAutoArgs");
           const fn = variant === KWFEX_WINE_VARIANT_32 ? ex.kwfex_wine_blend_32 : ex.kwfex_wine_blend_8888;
           assert.equal(typeof fn, "function", "e_auto missing kwfex_wine_blend export");
-          const privLen = ex.memory.buffer.byteLength;
+          const privBuf = ex.memory.buffer;
+          const privLen = privBuf.byteLength;
           assert.ok(privLen >= 512, "e_auto private memory too small for scratch descriptors");
           const base = privLen - 512;
           const srcOff = base;
           const dstOff = base + 128;
           const rectOff = base + 256;
           const ptOff = base + 288;
-          const dv = new DataView(ex.memory.buffer);
+          if (cachedPrivBuf !== privBuf) {
+            cachedPrivBuf = privBuf;
+            cachedPrivDv = new DataView(privBuf);
+          }
+          const dv = cachedPrivDv;
           writeC1Dib80(dv, srcOff, eAutoArgs.src, 1); // R
           writeC1Dib80(dv, dstOff, eAutoArgs.dst, 3); // RW
           dv.setInt32(rectOff + 0, eAutoArgs.rect.left | 0, true);
@@ -694,11 +705,15 @@ export function createWineInlineDDispatcher({
         } else if (mode === "z3e") {
           assert.ok(z3eArgs, "z3e mode requires z3eArgs");
           if (variant === KWFEX_WINE_VARIANT_32) {
-            if (typeof ex.kwfex_z3e_blend_32 !== "function") {
+            const blend32Fn =
+              preferZ3EV128 && typeof ex.kwfex_z3e_blend_32_v128 === "function"
+                ? ex.kwfex_z3e_blend_32_v128
+                : ex.kwfex_z3e_blend_32;
+            if (typeof blend32Fn !== "function") {
               stats.z3eUnsupportedV32Fallbacks++;
               return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, reason: "z3e_missing_blend_32", layout };
             }
-            status = ex.kwfex_z3e_blend_32(
+            status = blend32Fn(
               u64(dstBitsVa),
               u64(srcBitsVa),
               z3eArgs.w | 0,
@@ -755,6 +770,25 @@ export function createWineInlineDDispatcher({
         stats.codeSlowWrites += u64(ex.kwfex_inline_stats(3));
         stats.crossPageOps += u64(ex.kwfex_inline_stats(4));
         stats.overflowFaults += u64(ex.kwfex_inline_stats(5));
+        // WINE-METRICS-1231-1918: Z3 #115 @ 0bf53682+ exposes page_slice_hits (8) &
+        // page_slice_misses (9). Only claim observed when layout_info(11) >= 10
+        // (or non-zero stats read); older pinned modules report null honestly.
+        const layoutStatsLen = typeof ex.kwfex_inline_layout_info === "function"
+          ? Number(ex.kwfex_inline_layout_info(11) | 0)
+          : 0;
+        if (layoutStatsLen >= 10) {
+          stats.pageSliceHitsSupported = true;
+          stats.pageSliceHits += u64(ex.kwfex_inline_stats(8));
+          stats.pageSliceMisses += u64(ex.kwfex_inline_stats(9));
+        } else {
+          const h = u64(ex.kwfex_inline_stats(8));
+          const m = u64(ex.kwfex_inline_stats(9));
+          if (h > 0n || m > 0n) {
+            stats.pageSliceHitsSupported = true;
+            stats.pageSliceHits += h;
+            stats.pageSliceMisses += m;
+          }
+        }
       }
       const pendingFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
       if (pendingFault === 1) {
@@ -790,6 +824,9 @@ export function createWineInlineDDispatcher({
       codeSlowWrites: stats.codeSlowWrites.toString(),
       crossPageOps: stats.crossPageOps.toString(),
       overflowFaults: stats.overflowFaults.toString(),
+      pageSliceHitsSupported: stats.pageSliceHitsSupported,
+      pageSliceHits: stats.pageSliceHits.toString(),
+      pageSliceMisses: stats.pageSliceMisses.toString(),
     }),
   };
 }

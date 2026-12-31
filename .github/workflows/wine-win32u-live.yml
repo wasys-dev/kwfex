@@ -34,12 +34,12 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ 3e6b8abe Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128 + C2 live set (18324612325)
+      - name: Download pinned H3 #111 @ 5b24667a Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + C2 live set (18324197637)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52951819777'
-          name: wine-win32u-inline-cd-c22d4ee2da70194a609e8507bd64af1828b5ae45
+          run-id: '52952773563'
+          name: wine-win32u-inline-cd-ff2ef67fc7f4b3d2fc126fa126e0d2c9266f6bb4
           path: inputs/h3-inline-cd
 
       - name: Download pinned C1 #116 @ 4ca3415d LLVM auto-hoisted Wine 11.0 frontend artifact (18322366371)
@@ -926,8 +926,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52951819777'
-          name: wine-win32u-inline-cd-c22d4ee2da70194a609e8507bd64af1828b5ae45
+          run-id: '52952773563'
+          name: wine-win32u-inline-cd-ff2ef67fc7f4b3d2fc126fa126e0d2c9266f6bb4
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -971,6 +971,7 @@ jobs:
             inputs/h3-inline-cd/kwfex_wine_dib_d0_up64_c2.wasm \
             inputs/h3-inline-cd/kwfex_wine_dib_z3e_up64_c2.wasm \
             inputs/h3-inline-cd/kwfex_wine_dib_z3e_wp_up64_c2.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_z3e_v128_wp_up64_c2.wasm \
             inputs/c1-frontend/wine-auto-hoist-mode-d-up64-c2.wasm \
             | tee out/evidence-live-d/inputs.sha256
 
@@ -986,7 +987,7 @@ jobs:
             --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
 
           for arm in c d0 z3e z3e_wp z3e_v128 e_auto; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18324612325) + C1 #116 (18322366371) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18324197637) + C1 #116 (18322366371) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -1066,14 +1067,42 @@ jobs:
               if (repeatAb[a].dispatchAttempts !== 136 || repeatAb[a].wasmBlendCommits !== 136 || repeatAb[a].x86FallbackCalls !== 0) {
                 throw new Error(`REPEATED A/B count mismatch on ${a}: ${JSON.stringify(repeatAb[a])}`);
               }
-              const totalCreates = pe[a].residentInstanceCreates + repeatAb[a].residentInstanceCreates;
-              if (totalCreates !== 1 || repeatAb[a].residentInstanceReuses < 135) {
-                throw new Error(`Resident instance reuse failed on ${a}: totalCreates=${totalCreates} repeatReuses=${repeatAb[a].residentInstanceReuses}`);
+              const primaryCreates = pe[a].primaryModule.residentInstanceCreates + repeatAb[a].primaryModule.residentInstanceCreates;
+              const primaryReuses = repeatAb[a].primaryModule.residentInstanceReuses;
+              if (primaryCreates !== 1 || primaryReuses < 135) {
+                throw new Error(`Primary resident instance reuse failed on ${a}: primaryCreates=${primaryCreates} repeatPrimaryReuses=${primaryReuses}`);
               }
-              if (a === "e_auto" && repeatAb[a].eAutoAutoHoistCalls !== 136) {
-                throw new Error(`e_auto must run all 136 repeated calls through C1 auto-hoisted Wasm, got ${repeatAb[a].eAutoAutoHoistCalls}`);
+              if (a === "c") {
+                if (pe.c.liveWineModeDAccepted !== false || repeatAb.c.liveWineModeDAccepted !== false || cow.c.liveWineModeDAccepted !== false) {
+                  throw new Error(`Mode C must never claim liveWineModeDAccepted=true`);
+                }
+              } else if (a === "e_auto") {
+                // WINE-METRICS-1231-1918: explicit per-module, per-phase accounting for e_auto!
+                if (pe.e_auto.liveWineModeDAccepted !== false || pe.e_auto.primaryModule.wasmBlendCommits !== 0 || pe.e_auto.checkedModeCFallback.wasmBlendCommits !== 5) {
+                  throw new Error(`e_auto PE phase must honestly report checked Mode C fallback (5/5): ${JSON.stringify(pe.e_auto)}`);
+                }
+                if (pe.e_auto.checkedModeCFallback.residentInstanceCreates !== 1 || pe.e_auto.checkedModeCFallback.residentInstanceReuses !== 4) {
+                  throw new Error(`e_auto fallback Mode C PE resident reuse mismatch: ${JSON.stringify(pe.e_auto.checkedModeCFallback)}`);
+                }
+                if (repeatAb.e_auto.liveWineModeDAccepted !== true || repeatAb.e_auto.eAutoAutoHoistCalls !== 136 || repeatAb.e_auto.primaryModule.wasmBlendCommits !== 136 || repeatAb.e_auto.checkedModeCFallback.wasmBlendCommits !== 0) {
+                  throw new Error(`e_auto repeat_ab must run all 136 calls in C1 auto-hoisted Wasm with observed inline hits: ${JSON.stringify(repeatAb.e_auto)}`);
+                }
+                if (cow.e_auto.liveWineModeDAccepted !== false || cow.e_auto.primaryModule.wasmBlendCommits !== 0 || cow.e_auto.checkedModeCFallback.wasmBlendCommits !== 2) {
+                  throw new Error(`e_auto fork_cow_probe must honestly report checked Mode C fallback (2/2): ${JSON.stringify(cow.e_auto)}`);
+                }
+              } else {
+                if (pe[a].liveWineModeDAccepted !== true || repeatAb[a].liveWineModeDAccepted !== true || pe[a].checkedModeCFallback !== null) {
+                  throw new Error(`Inline arm ${a} missing observed inline hits or unexpected fallback: pe=${pe[a].liveWineModeDAccepted} rep=${repeatAb[a].liveWineModeDAccepted}`);
+                }
               }
-              if (pe[a].x86FallbackCalls !== 0 || cow[a].codeFlagDirectWriteViolations !== 0 || cow[a].x86FallbackCalls !== 0) {
+              if (
+                pe[a].x86FallbackCalls !== 0 ||
+                repeatAb[a].x86FallbackCalls !== 0 ||
+                cow[a].x86FallbackCalls !== 0 ||
+                pe[a].codeFlagDirectWriteViolations !== 0 ||
+                repeatAb[a].codeFlagDirectWriteViolations !== 0 ||
+                cow[a].codeFlagDirectWriteViolations !== 0
+              ) {
                 throw new Error(`Safety violation on ${a}`);
               }
               if (cow[a].pageFaultUnwinds < 2 || cow[a].sameRipRestarts < 2) {
@@ -1081,20 +1110,41 @@ jobs:
               }
               const s64 = repeatGuest[a].s64.qpc_ms > 0 ? (stock64 / repeatGuest[a].s64.qpc_ms).toFixed(2) : "n/a";
               const s256 = repeatGuest[a].s256.qpc_ms > 0 ? (stock256 / repeatGuest[a].s256.qpc_ms).toFixed(2) : "n/a";
-              console.log(`Z2_REAL_WINE_PE arm=${a} attempts=${pe[a].dispatchAttempts} commits=${pe[a].wasmBlendCommits} x86_fb=${pe[a].x86FallbackCalls} ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} gva_imports=${pe[a].guestAccessImports}`);
-              console.log(`Z2_LIVE_WINE_REPEATED_AB arm=${a} trace=0 qpc_64_ms=${repeatGuest[a].s64.qpc_ms} spd_64=${s64}x qpc_256_ms=${repeatGuest[a].s256.qpc_ms} spd_256=${s256}x host_ms=${repeatAb[a].totalDispatchMs} wasm_ms=${repeatAb[a].wasmOnlyMs} gva_imports=${repeatAb[a].guestAccessImports} read_hits=${repeatAb[a].inlineReadHits} write_hits=${repeatAb[a].inlineWriteHits} res_creates=${totalCreates} res_reuses=${repeatAb[a].residentInstanceReuses}`);
-              console.log(`Z2_SEPARATE_FORK_COW_PROBE arm=${a} attempts=${cow[a].dispatchAttempts} commits=${cow[a].wasmBlendCommits} pf_unwinds=${cow[a].pageFaultUnwinds} same_rip_restarts=${cow[a].sameRipRestarts} x86_fb=${cow[a].x86FallbackCalls} code_flag_violations=${cow[a].codeFlagDirectWriteViolations}`);
+              const peFb = pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.wasmBlendCommits : 0;
+              const repFb = repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.wasmBlendCommits : 0;
+              const cowFb = cow[a].checkedModeCFallback ? cow[a].checkedModeCFallback.wasmBlendCommits : 0;
+              const fbCreates = (pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.residentInstanceCreates : 0) + (repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.residentInstanceCreates : 0);
+              const fbReuses = (pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.residentInstanceReuses : 0) + (repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.residentInstanceReuses : 0) + (cow[a].checkedModeCFallback ? cow[a].checkedModeCFallback.residentInstanceReuses : 0);
+              console.log(`Z2_REAL_WINE_PE arm=${a} primary_commits=${pe[a].primaryModule.wasmBlendCommits} fallback_commits=${peFb} live_d_accepted=${pe[a].liveWineModeDAccepted} x86_fb=${pe[a].x86FallbackCalls} ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} page_slice_status=${pe[a].pageSliceStatsStatus} page_slice_hits=${pe[a].pageSliceHits} page_slice_misses=${pe[a].pageSliceMisses} gva_imports=${pe[a].guestAccessImports}`);
+              console.log(`Z2_LIVE_WINE_REPEATED_AB arm=${a} trace=0 qpc_64_ms=${repeatGuest[a].s64.qpc_ms} spd_64=${s64}x qpc_256_ms=${repeatGuest[a].s256.qpc_ms} spd_256=${s256}x host_ms=${repeatAb[a].totalDispatchMs} wasm_ms=${repeatAb[a].wasmOnlyMs} primary_commits=${repeatAb[a].primaryModule.wasmBlendCommits} fallback_commits=${repFb} live_d_accepted=${repeatAb[a].liveWineModeDAccepted} page_slice_status=${repeatAb[a].pageSliceStatsStatus} page_slice_hits=${repeatAb[a].pageSliceHits} page_slice_misses=${repeatAb[a].pageSliceMisses} gva_imports=${repeatAb[a].guestAccessImports} read_hits=${repeatAb[a].inlineReadHits} write_hits=${repeatAb[a].inlineWriteHits} res_creates=${primaryCreates} res_reuses=${primaryReuses} fb_creates=${fbCreates} fb_reuses=${fbReuses}`);
+              console.log(`Z2_SEPARATE_FORK_COW_PROBE arm=${a} primary_commits=${cow[a].primaryModule.wasmBlendCommits} fallback_commits=${cowFb} live_d_accepted=${cow[a].liveWineModeDAccepted} pf_unwinds=${cow[a].pageFaultUnwinds} same_rip_restarts=${cow[a].sameRipRestarts} x86_fb=${cow[a].x86FallbackCalls} code_flag_violations=${cow[a].codeFlagDirectWriteViolations}`);
+            }
+            const inlineArmsAccepted =
+              ["d0", "z3e", "z3e_wp", "z3e_v128"].every(
+                (a) => pe[a].liveWineModeDAccepted === true && repeatAb[a].liveWineModeDAccepted === true,
+              ) &&
+              repeatAb.e_auto.liveWineModeDAccepted === true &&
+              pe.e_auto.liveWineModeDAccepted === false &&
+              cow.e_auto.liveWineModeDAccepted === false &&
+              pe.c.liveWineModeDAccepted === false;
+            if (!inlineArmsAccepted) {
+              throw new Error("WINE-METRICS-1231-1918 observed inline evidence check failed");
             }
             const summary = {
-              schema: "z2.abi10.live_wine_inline_d.summary.v3",
-              policy: "BIND-PHASE-1231-1726",
+              schema: "z2.abi10.live_wine_inline_d.summary.v4",
+              policy: "WINE-METRICS-1231-1918",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18324612325,
+              h3Artifact: 18324197637,
               z3Artifact: 18316608008,
               c1Artifact: 18322366371,
               liveLinuxIntegration: true,
-              liveWineModeDAccepted: true,
+              liveWineModeDAccepted: inlineArmsAccepted,
+              eAutoPhaseAttribution: {
+                pe_smoke: "checked_mode_c_fallback",
+                repeat_ab_136: "c1_auto_hoist_mode_d",
+                fork_cow_probe: "checked_mode_c_fallback",
+              },
               vmHaltTuples,
               realWinePeResults: pe,
               repeatedAbGuestResults: repeatGuest,
@@ -1102,7 +1152,7 @@ jobs:
               separateForkCowProbeResults: cow,
             };
             fs.writeFileSync("out/evidence-live-d/live-wine-inline-d-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_LIVE_WINE_FAIR_7ARM_AB=PASS arms=7/7 trace=0 pe_commits=5/5 repeat_iters=64 sha64=${ref64.slice(0,12)} sha256=${ref256.slice(0,12)} stock64=${stock64} stock256=${stock256} z3e_wp64=${repeatGuest.z3e_wp.s64.qpc_ms} z3e_wp256=${repeatGuest.z3e_wp.s256.qpc_ms} z3e_v128_64=${repeatGuest.z3e_v128.s64.qpc_ms} z3e_v128_256=${repeatGuest.z3e_v128.s256.qpc_ms} e_auto64=${repeatGuest.e_auto.s64.qpc_ms} e_auto256=${repeatGuest.e_auto.s256.qpc_ms} code_flag_violations=0 vm_halts=7/7`);
+            console.log(`Z2_LIVE_WINE_FAIR_7ARM_AB=PASS policy=WINE-METRICS-1231-1918 arms=7/7 trace=0 pe_commits=5/5 repeat_iters=64 sha64=${ref64.slice(0,12)} sha256=${ref256.slice(0,12)} stock64=${stock64} stock256=${stock256} z3e_wp64=${repeatGuest.z3e_wp.s64.qpc_ms} z3e_wp256=${repeatGuest.z3e_wp.s256.qpc_ms} z3e_v128_64=${repeatGuest.z3e_v128.s64.qpc_ms} z3e_v128_256=${repeatGuest.z3e_v128.s256.qpc_ms} e_auto64=${repeatGuest.e_auto.s64.qpc_ms} e_auto256=${repeatGuest.e_auto.s256.qpc_ms} code_flag_violations=0 vm_halts=7/7`);
           ' | tee out/evidence-live-d/summary-banner.txt
 
       - name: Upload live ABI 10 UP64 Wine 11.0 inline D / Z3E / COW evidence (for C3 #117)
