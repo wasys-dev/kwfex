@@ -4337,21 +4337,30 @@ static int32_t box_blur_5x5_32_bsc(
   for (int32_t x0 = 0; x0 < w; x0 += BLUR_STRIP) {
     const int32_t sw = (w - x0) < BLUR_STRIP ? (w - x0) : BLUR_STRIP;
     const int32_t s_pad = (sw + 7) & ~3;
+    /* Pre-stage rows 0..min(2, h-1) once; roll 1 new row (y+3) into slot ((y+3)%5) per iteration. */
+    const int32_t pre_h = h < 3 ? h : 3;
+    for (int32_t py = 0; py < pre_h; ++py) {
+      const int32_t rc = blur_stage_row_r2_sc(&s_sc, rows[py],
+          src_va + (uint64_t)((int64_t)py * (int64_t)src_stride), w, x0, sw);
+      if (rc != 0) return rc;
+    }
     for (int32_t y = 0; y < h; ++y) {
-      for (int32_t ky = -2; ky <= 2; ++ky) {
-        int32_t sy = y + ky;
-        if (sy < 0) sy = 0;
-        else if (sy >= h) sy = h - 1;
-        const int32_t rc = blur_stage_row_r2_sc(&s_sc, rows[ky + 2],
-            src_va + (uint64_t)((int64_t)sy * (int64_t)src_stride), w, x0, sw);
-        if (rc != 0) return rc;
-      }
+      int32_t sy0 = y - 2; if (sy0 < 0) sy0 = 0;
+      int32_t sy1 = y - 1; if (sy1 < 0) sy1 = 0;
+      int32_t sy2 = y;
+      int32_t sy3 = y + 1; if (sy3 >= h) sy3 = h - 1;
+      int32_t sy4 = y + 2; if (sy4 >= h) sy4 = h - 1;
+      const uint32_t *p0 = rows[sy0 % 5];
+      const uint32_t *p1 = rows[sy1 % 5];
+      const uint32_t *p2 = rows[sy2 % 5];
+      const uint32_t *p3 = rows[sy3 % 5];
+      const uint32_t *p4 = rows[sy4 % 5];
       for (int32_t x = 0; x < s_pad; x += 4) {
-        const v128_t r0 = wasm_v128_load(&rows[0][x]);
-        const v128_t r1 = wasm_v128_load(&rows[1][x]);
-        const v128_t r2 = wasm_v128_load(&rows[2][x]);
-        const v128_t r3 = wasm_v128_load(&rows[3][x]);
-        const v128_t r4 = wasm_v128_load(&rows[4][x]);
+        const v128_t r0 = wasm_v128_load(&p0[x]);
+        const v128_t r1 = wasm_v128_load(&p1[x]);
+        const v128_t r2 = wasm_v128_load(&p2[x]);
+        const v128_t r3 = wasm_v128_load(&p3[x]);
+        const v128_t r4 = wasm_v128_load(&p4[x]);
         const v128_t lo = wasm_i16x8_add(
             wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(r0), wasm_u16x8_extend_low_u8x16(r1)),
             wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(r2),
@@ -4390,6 +4399,12 @@ static int32_t box_blur_5x5_32_bsc(
         rp += n;
         d_va += (uint64_t)(uint32_t)n;
         rem -= n;
+      }
+      if (y + 3 < h) {
+        const int32_t ny = y + 3;
+        const int32_t rc = blur_stage_row_r2_sc(&s_sc, rows[ny % 5],
+            src_va + (uint64_t)((int64_t)ny * (int64_t)src_stride), w, x0, sw);
+        if (rc != 0) return rc;
       }
     }
   }
