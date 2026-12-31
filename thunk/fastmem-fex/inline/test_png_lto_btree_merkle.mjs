@@ -299,6 +299,7 @@ const VA_DEF_UNF  = 0x80_0120_0000n;
 const VA_DEF_FUS  = 0x80_0130_0000n;
 const VA_BT_PAGES = 0x80_0140_0000n;
 const VA_BT_KEYS  = 0x80_0150_0000n;
+const VA_BT_RO    = 0x80_01a0_0000n;
 const VA_MERKLE   = 0x80_0160_0000n;
 const VA_M_OUT    = 0x80_0170_0000n;
 const VA_COW_BUF  = 0x80_0180_0000n;
@@ -330,6 +331,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   h.mapRange(VA_DEF_UNF, 131072);
   h.mapRange(VA_DEF_FUS, 131072);
   h.mapRange(VA_BT_PAGES, 65536); h.writeBytes(VA_BT_PAGES, btreePages);
+  h.mapRange(VA_BT_RO, 65536, { write: false }); h.writeBytes(VA_BT_RO, btreePages);
   h.mapRange(VA_BT_KEYS, N_KEYS * 4);
   h.mapRange(VA_MERKLE, 65536); h.writeBytes(VA_MERKLE, merkleLeaves);
   h.mapRange(VA_M_OUT, 4096);
@@ -385,9 +387,10 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      (pDv.getUint32(64, true) >>> 0) === unifExp,
     `${label} B-Tree Group E uniform checksum exact`);
   const eUnifUs = measureMedianUs(() => ex.portable_btree_batch_lookup_guestva(VA_BT_PAGES, VA_BT_KEYS, N_KEYS, 64));
-  ok(ex.portable_btree_batch_lookup_guestva(VA_COW_BUF, VA_BT_KEYS, 16, 64) === 0 &&
-     ex.portable_btree_batch_lookup_guestva(VA_BT_PAGES, VA_BT_KEYS, 16, 64) === 0,
-    `${label} B-Tree read-only handles COW_RO buffer cleanly`);
+  ok(ex.portable_btree_batch_lookup_guestva(VA_BT_RO, VA_BT_KEYS, N_KEYS, 64) === 0 &&
+     (pDv.getUint32(64, true) >>> 0) === unifExp &&
+     ex.portable_btree_batch_lookup_guestva(VA_COW_BUF, VA_BT_KEYS, 16, 64) === -1,
+    `${label} B-Tree read-only 16-page RO ok & short 4-page buf returns -1`);
 
   /* --- 3. 64-Leaf SHA-256 Merkle Tree --- */
   ok(ex.portable_merkle_sha256_64_guestva(VA_M_OUT, VA_MERKLE) === 0 &&
@@ -419,6 +422,7 @@ for (const slots of [0, 1, 2, 4]) {
   const h = new MockHost(true, false, null);
   const ex = new WebAssembly.Instance(mod, h.imports()).exports;
   h.mapRange(VA_BT_PAGES, 65536); h.writeBytes(VA_BT_PAGES, btreePages);
+  h.mapRange(VA_BT_RO, 65536, { write: false }); h.writeBytes(VA_BT_RO, btreePages);
   h.mapRange(VA_BT_KEYS, N_KEYS * 4);
 
   h.writeBytes(VA_BT_KEYS, new Uint8Array(keysHot.buffer));
