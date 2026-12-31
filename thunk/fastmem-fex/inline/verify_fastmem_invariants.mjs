@@ -23,6 +23,7 @@ import {
   DEFAULT_TLB_LAYOUT,
   INLINE_STATS_INDICES,
   emitGuestVAVariants,
+  parseSections,
 } from "./guestva_inline_emitter.mjs";
 
 const args = process.argv.slice(2);
@@ -103,13 +104,19 @@ const variants = [
   ["up32_shared", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }],
 ];
 
+function rawUsesPageSlice(rawBytes) {
+  const impSec = parseSections(rawBytes).find((s) => s.id === 2);
+  if (!impSec) return false;
+  const text = new TextDecoder("latin1").decode(impSec.data);
+  return text.includes("page_slice_") || text.includes("preflight_") || text.includes("kwfex_backing_raw");
+}
+
 for (const rp of rawPaths) {
   const raw = new Uint8Array(readFileSync(rp));
-  const imps = WebAssembly.Module.imports(new WebAssembly.Module(raw));
-  const usesPs = imps.some((i) =>
-    (i.module === "kwfex_guestva_raw" && (i.name.startsWith("page_slice_") || i.name.startsWith("preflight_"))) ||
-    i.module === "kwfex_backing_raw"
-  );
+  /* Pre-rewrite raw IR may pair a memory64 import at memidx=0 with i32 active data
+   * offsets before Z3 remaps data to privateMemIdx=1, so inspect the import section
+   * directly instead of compiling raw via WebAssembly.Module(raw). */
+  const usesPs = rawUsesPageSlice(raw);
   const perVariant = {};
   for (const [label, layout] of variants) {
     const { d } = emitGuestVAVariants(raw, {
