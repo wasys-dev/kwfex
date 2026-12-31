@@ -354,8 +354,8 @@ function processExpr(expr, funcIdx, opts) {
       emit([op, ...encU32(n), ...targets.flatMap(encU32), ...encU32(r.u32())]);
     } else if (op === 0x10) {
       const idx = r.u32();
-      /* Invalidate intra-loop MRU cache before ANY call! */
-      if (opts?.invalidateMru) emit(opts.invalidateMru());
+      /* Preserve MRU across provably pure GuestVA leaf stubs (no nested calls/globals/side effects); invalidate on ALL other calls! */
+      if (opts?.invalidateMru && !opts.pureLeafSet?.has(idx)) emit(opts.invalidateMru());
       emit([op, ...encU32(opts ? opts.remapFuncIdx(idx) : idx)]);
     } else if (op === 0x11) {
       const t = r.u32(), tbl = r.u32();
@@ -778,8 +778,10 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
   const tlbWGlobalIdx = isD ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1;
   const tlbValidGlobalIdx = isD ? addGlobal(VAL_I32, [0x41, 0x00, 0x0b]) : -1;
   const invalidTagBytes = [0x42, ...encS64(-1n), 0x0b];
-  const mruRVpnG = useMru ? addGlobal(VAL_I64, invalidTagBytes) : -1;
-  const mruRAddG = useMru ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1;
+  const mruRVpn0G = useMru ? addGlobal(VAL_I64, invalidTagBytes) : -1;
+  const mruRAdd0G = useMru ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1;
+  const mruRVpn1G = useMru ? addGlobal(VAL_I64, invalidTagBytes) : -1;
+  const mruRAdd1G = useMru ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1;
   const mruWVpnG = useMru ? addGlobal(VAL_I64, invalidTagBytes) : -1;
   const mruWAddG = useMru ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1;
   const cnt = isD && emitCounters ? {
@@ -793,8 +795,36 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
   } : null;
 
   const invalidateMruSeq = () => useMru ? [
-    0x42, ...encS64(-1n), 0x24, ...encU32(mruRVpnG),
+    0x42, ...encS64(-1n), 0x24, ...encU32(mruRVpn0G),
+    0x42, ...encS64(-1n), 0x24, ...encU32(mruRVpn1G),
     0x42, ...encS64(-1n), 0x24, ...encU32(mruWVpnG),
+  ] : [];
+  const emitReadMruCheck = (sizeBytes, loadSeq) => useMru ? [
+    /* 2-slot read MRU fast-path: eliminates 2-stream src/dst ping-pong! */
+    0x23, ...encU32(mruRVpn0G), 0x20, 0x06, 0x51,
+    0x04, 0x40,
+      0x20, 0x02, 0x23, ...encU32(mruRAdd0G), 0x7c, 0x21, 0x09,
+      ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, sizeBytes), 0x04, 0x40]),
+      ...(cnt ? [...bumpGlobal(cnt.mruHits), ...bumpGlobal(cnt.readHits)] : []),
+      ...loadSeq, 0x0f,
+      ...(isMem64 ? [] : [0x0b]),
+    0x0b,
+    0x23, ...encU32(mruRVpn1G), 0x20, 0x06, 0x51,
+    0x04, 0x40,
+      0x20, 0x02, 0x23, ...encU32(mruRAdd1G), 0x7c, 0x21, 0x09,
+      ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, sizeBytes), 0x04, 0x40]),
+      ...(cnt ? [...bumpGlobal(cnt.mruHits), ...bumpGlobal(cnt.readHits)] : []),
+      ...loadSeq, 0x0f,
+      ...(isMem64 ? [] : [0x0b]),
+    0x0b,
+  ] : [];
+  const emitReadMruStore = () => useMru ? [
+    0x21, 0x08,
+    0x23, ...encU32(mruRVpn0G), 0x24, ...encU32(mruRVpn1G),
+    0x23, ...encU32(mruRAdd0G), 0x24, ...encU32(mruRAdd1G),
+    0x20, 0x06, 0x24, ...encU32(mruRVpn0G),
+    0x20, 0x08, 0x24, ...encU32(mruRAdd0G),
+    0x20, 0x08,
   ] : [];
 
   const funcs = [...info.funcs];
@@ -856,24 +886,14 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
           0x04, 0x40,
             0x20, 0x05, 0x42, ...encS64(BigInt(lk.size)), 0x7c, 0x42, ...encS64(pageSizeBig), 0x58,
             0x04, 0x40,
-              ...(useMru ? [
-                /* Optional intra-loop single-entry same-page MRU read fast-path */
-                0x23, ...encU32(mruRVpnG), 0x20, 0x06, 0x51,
-                0x04, 0x40,
-                  0x20, 0x02, 0x23, ...encU32(mruRAddG), 0x7c, 0x21, 0x09,
-                  ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, lk.size), 0x04, 0x40]),
-                  ...(cnt ? [...bumpGlobal(cnt.mruHits), ...bumpGlobal(cnt.readHits)] : []),
-                  ...emitBackingAddrPrep(9), lk.op, ...encMemArg(lk.align, backingMemIdx, 0n), 0x0f,
-                  ...(isMem64 ? [] : [0x0b]),
-                0x0b,
-              ] : []),
+              ...emitReadMruCheck(lk.size, [...emitBackingAddrPrep(9), lk.op, ...encMemArg(lk.align, backingMemIdx, 0n)]),
               0x23, ...encU32(tlbRGlobalIdx), 0x20, 0x06, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x07,
               ...(isMem64 ? [] : [...emitWasm32BoundsCheck(7, 16), 0x04, 0x40]),
               ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, 0x08,
               0x20, 0x08, 0x20, 0x06, 0x51,
               0x04, 0x40,
                 ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
-                ...(useMru ? [0x22, 0x08, 0x20, 0x06, 0x24, ...encU32(mruRVpnG), 0x20, 0x08, 0x24, ...encU32(mruRAddG)] : []),
+                ...emitReadMruStore(),
                 0x20, 0x02, 0x7c, 0x21, 0x09,
                 ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, lk.size), 0x04, 0x40]),
                 ...(cnt ? bumpGlobal(cnt.readHits) : []),
@@ -1009,23 +1029,14 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
           0x04, 0x40,
             0x20, 0x05, 0x42, ...encS64(16n), 0x7c, 0x42, ...encS64(pageSizeBig), 0x58,
             0x04, 0x40,
-              ...(useMru ? [
-                0x23, ...encU32(mruRVpnG), 0x20, 0x06, 0x51,
-                0x04, 0x40,
-                  0x20, 0x02, 0x23, ...encU32(mruRAddG), 0x7c, 0x21, 0x09,
-                  ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, 16), 0x04, 0x40]),
-                  ...(cnt ? [...bumpGlobal(cnt.mruHits), ...bumpGlobal(cnt.readHits)] : []),
-                  ...emitBackingAddrPrep(9), 0xfd, 0x00, ...encMemArg(0, backingMemIdx, 0n), 0x0f,
-                  ...(isMem64 ? [] : [0x0b]),
-                0x0b,
-              ] : []),
+              ...emitReadMruCheck(16, [...emitBackingAddrPrep(9), 0xfd, 0x00, ...encMemArg(0, backingMemIdx, 0n)]),
               0x23, ...encU32(tlbRGlobalIdx), 0x20, 0x06, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x07,
               ...(isMem64 ? [] : [...emitWasm32BoundsCheck(7, 16), 0x04, 0x40]),
               ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, 0x08,
               0x20, 0x08, 0x20, 0x06, 0x51,
               0x04, 0x40,
                 ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
-                ...(useMru ? [0x22, 0x08, 0x20, 0x06, 0x24, ...encU32(mruRVpnG), 0x20, 0x08, 0x24, ...encU32(mruRAddG)] : []),
+                ...emitReadMruStore(),
                 0x20, 0x02, 0x7c, 0x21, 0x09,
                 ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, 16), 0x04, 0x40]),
                 ...(cnt ? bumpGlobal(cnt.readHits) : []),
@@ -1248,9 +1259,45 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
     });
   }
 
+  const isPureGuestVaMemLeaf = (expr) => {
+    const r = new Reader(expr);
+    let mem1Ops = 0;
+    while (!r.eof()) {
+      const op = r.u8();
+      if (op === 0x0b || op === 0x0f || op === 0x01 || op === 0x1a) continue;
+      if (op === 0x20) { r.u32(); continue; }
+      if (op === 0x41) { r.s33(); continue; }
+      if (op === 0x42) { r.u64(); continue; }
+      if (op >= 0x45 && op <= 0xc4) continue;
+      if (ALL_MEM_LOAD_STORE_OPS.has(op)) {
+        const ma = r.readMemArg();
+        if (ma.memidx !== 1) return false;
+        mem1Ops++;
+        continue;
+      }
+      if (op === 0xfd) {
+        const sub = r.u32();
+        if (sub === 0 || sub === 11) {
+          const ma = r.readMemArg();
+          if (ma.memidx !== 1) return false;
+          mem1Ops++;
+          continue;
+        }
+        return false;
+      }
+      return false;
+    }
+    return mem1Ops > 0;
+  };
+  const pureLeafSet = new Set();
+  for (let i = 0; i < info.codeBodies.length; i++) {
+    if (isPureGuestVaMemLeaf(info.codeBodies[i].expr)) pureLeafSet.add(i);
+  }
+
   const rewriteOpts = {
     privateMemIdx,
     bulkIdx,
+    pureLeafSet,
     remapFuncIdx: (idx) => idx + funcShift,
     invalidateMru: useMru ? invalidateMruSeq : null,
     emitV128Load: (offset) => [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx.ld_v128)],
@@ -1393,7 +1440,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
     report: {
       mode, profile: L.profile, backingMemType: L.backingMemType,
       backingMemImport: isD ? `${L.backing_import_module}.${L.backing_import_name}` : null,
-      backingShared: isShared, hoistMru: useMru,
+      backingShared: isShared, hoistMru: useMru, mruReadSlots: useMru ? 2 : 0, pureGuestVaLeavesDetected: pureLeafSet.size,
       privateMemIdx, backingMemIdx,
       privateMemSource: hasImportedPrivate ? "imported" : "local_rewritten_0_to_1",
       resolverModule: L.resolverModule, resolverImportsAdded: resolverSpecs.map((s) => s.name),

@@ -279,6 +279,7 @@ function buildSyntheticRaw19Module() {
     /* 7: (i64, f64) -> () */ [TYPE_FUNC, 0x02, VAL_I64, VAL_F64, 0x00],
     /* 8: (i64, i32) -> (i64) */ [TYPE_FUNC, 0x02, VAL_I64, VAL_I32, 0x01, VAL_I64],
     /* 9: () -> () */ [TYPE_FUNC, 0x00, 0x00],
+    /* 10: (i64, i64, i32) -> (i64) */ [TYPE_FUNC, 0x03, VAL_I64, VAL_I64, VAL_I32, 0x01, VAL_I64],
   ];
   const funcs = [
     0, /* 0: ld_i32_8s */ 0, /* 1: ld_i32_8u */ 0, /* 2: ld_i32_16s */ 0, /* 3: ld_i32_16u */
@@ -296,6 +297,7 @@ function buildSyntheticRaw19Module() {
     9, /* 26: noop_callee */
     8, /* 27: mru_sum_loop(baseVa, count) -> sum */
     0, /* 28: mru_call_inval(va) -> val */
+    10, /* 29: two_stream_read_sum(vaA, vaB, count) -> sum */
   ];
   const loadOps = [
     [0x2c, 0, true], [0x2d, 0, true], [0x2e, 1, true], [0x2f, 1, true], [0x28, 2, true],
@@ -367,6 +369,23 @@ function buildSyntheticRaw19Module() {
     0x20, 0x00, 0x29, 0x03 | 0x40, 0x01, 0x00,
     0x0b,
   ]);
+  /* 29: two_stream_read_sum(vaA, vaB, count) -> sum (locals: 3=acc:i64, 4=i:i32) */
+  bodies.push([
+    0x02, 0x01, VAL_I64, 0x01, VAL_I32,
+    0x03, 0x40,
+      0x20, 0x04, 0x20, 0x02, 0x49,
+      0x04, 0x40,
+        0x20, 0x03,
+        0x20, 0x00, 0x20, 0x04, 0xad, 0x42, 0x03, 0x86, 0x7c, 0x29, 0x03 | 0x40, 0x01, 0x00, 0x7c,
+        0x20, 0x01, 0x20, 0x04, 0xad, 0x42, 0x03, 0x86, 0x7c, 0x29, 0x03 | 0x40, 0x01, 0x00, 0x7c,
+        0x21, 0x03,
+        0x20, 0x04, 0x41, 0x01, 0x6a, 0x21, 0x04,
+        0x0c, 0x01,
+      0x0b,
+    0x0b,
+    0x20, 0x03,
+    0x0b,
+  ]);
 
   const rawMemImport = [...encStr(RAW_MEM_MODULE), ...encStr(RAW_MEM_NAME), 0x02, 0x04, 0x00];
   const names = [
@@ -375,7 +394,7 @@ function buildSyntheticRaw19Module() {
     "st_i32_8", "st_i32_16", "st_i32", "st_i64_8", "st_i64_16", "st_i64_32", "st_i64",
     "priv_roundtrip", "fault_then_write_both", "st_i64_off8",
     "ld_f32", "ld_f64", "st_f32", "st_f64",
-    "noop_callee", "mru_sum_loop", "mru_call_inval",
+    "noop_callee", "mru_sum_loop", "mru_call_inval", "two_stream_read_sum",
   ];
   const exports = [
     ...names.map((n, i) => [...encStr(n), 0x00, ...encU32(i)]),
@@ -696,7 +715,24 @@ let mruComparison = null;
   ok(stMruCode.mru_hits === 0 && stMruCode.code_page_slow_writes === 1 && hostMru.cCalls.stores === 1,
     "MRU D code-marked write MUST still miss and hit C slow path");
 
-  mruComparison = { nonMruStats: stBase, mruStats: stMru, callInvalStats: stCallInval, nonMruBytes: synUp64.d.wasm.length, mruBytes: synUp64Mru.d.wasm.length };
+  /* 2-slot read MRU: alternating 2-page read stream MUST NOT ping-pong (14/16 MRU hits!). */
+  const vaStreamB = vaBase + PAGE_SIZE;
+  for (const h of [hostC, hostBase, hostMru]) {
+    h.mapPage(vaStreamB);
+    const dvB = new DataView(new ArrayBuffer(64));
+    for (let i = 0; i < 8; i++) dvB.setBigUint64(i * 8, BigInt(1000 + i * 11), true);
+    h.writeGuestBytes(vaStreamB, new Uint8Array(dvB.buffer));
+  }
+  instMru.exports.two_stream_read_sum(vaBase, vaStreamB, 1);
+  hostMru.resetCounters();
+  instMru.exports.kwfex_inline_reset_stats();
+  const tsC = instC.exports.two_stream_read_sum(vaBase, vaStreamB, 8);
+  const tsMru = instMru.exports.two_stream_read_sum(vaBase, vaStreamB, 8);
+  const stTwoStream = statsVec(instMru);
+  ok(tsC === tsMru && stTwoStream.inline_read_hits === 16 && stTwoStream.mru_hits === 14 && hostMru.cCalls.loads === 0,
+    `2-slot read MRU expected 14/16 mru_hits with 0 C loads (got ${JSON.stringify(stTwoStream)})`);
+
+  mruComparison = { nonMruStats: stBase, mruStats: stMru, twoStreamStats: stTwoStream, callInvalStats: stCallInval, nonMruBytes: synUp64.d.wasm.length, mruBytes: synUp64Mru.d.wasm.length };
 }
 
 // 1c. Shared backing memory (C2-KWEMU-TLB-BINDING-V1.md) & imported private memory (env.priv_mem=0, env.memory=1)!

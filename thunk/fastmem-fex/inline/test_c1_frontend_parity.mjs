@@ -256,6 +256,10 @@ for (const [label, v, isMem64] of variants) {
   ok(warmStats.inline_read_hits >= 5 && warmStats.inline_write_hits >= 2 &&
      hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0,
     `${label}: warm C1 frontend case hits inline D with 0 C imports (got ${JSON.stringify({ warmStats, cCalls: hostD.cCalls })})`);
+  if (label === "up64_mru") {
+    ok(warmStats.mru_hits >= 4,
+      `up64_mru: pure GuestVA leaf calls MUST preserve MRU (got mru_hits=${warmStats.mru_hits}, stats=${JSON.stringify(warmStats)})`);
+  }
 
   /* Verify code_flag safety on C1-emitted store! */
   setupCase(hostD, instD, { allocate: false });

@@ -16,8 +16,8 @@ Pure MIT, zero-dependency Wasm-to-Wasm rewriter derived from frozen `#92 @ 0edab
   - 2 SIMD ops (emitted on demand — non-SIMD modules stay non-SIMD): `v128.load` (`0xfd 0x00`) and `v128.store` (`0xfd 0x0b`) with inline paged FastMem D hit (`(va + 15) >> 12 == va >> 12`, unmasked `code_flag=1<<63`) + checked C slow edge via two `i64` calls (zero new imports). Unsupported SIMD GuestVA ops reject explicitly (`REJECT_UNSUPPORTED_SIMD_GUESTVA` / `VERIFY_UNSUPPORTED_BACKING_SIMD`).
   - 4 bulk ops (emitted on demand): GuestVA `memory.fill` (`0xfc 0x0b`) and `memory.copy` (`0xfc 0x0a`: guest->guest overlap-safe, private->guest, guest->private) lowered to checked loops via `ld_u8`/`st_u8` (zero raw backing bulk ops; stop immediately on first fault).
   - Atomics (`0xfe`): explicitly audited — GuestVA atomics reject fail-closed (`REJECT_UNSUPPORTED_ATOMIC_GUESTVA`) and any raw atomic targeting backing memory is rejected by the post-emit verifier (`VERIFY_BACKING_ATOMIC`).
-- **Optional `--hoist-mru` intra-loop single-entry same-page fast-path**:
-  - Caches last-hit read/write `(vpn, add)` across consecutive same-page accesses inside a single function invocation.
-  - Invalidated immediately before every `call`, `call_indirect`, slow-path exit, wrapper entry, and wrapper exit.
+- **Optional `--hoist-mru` intra-loop 2-slot read + 1-slot write same-page fast-path**:
+  - 2-slot read MRU eliminates 2-stream `src`/`dst` page ping-pong on pixel/copy loops (e.g., real Wine `blend_rects_*`).
+  - Preserved across provably pure GuestVA leaf stubs (containing only `memidx=1` loads/stores + numeric/local ops, e.g., `C1 #116` `$f0..$f5` and `H3 #111` `__kwfex_gva_raw_*`); invalidated immediately before every other `call`, `call_indirect`, bulk op, slow-path exit, wrapper entry, and wrapper exit.
 - **End-to-end `C1 #116` integration (`test_c1_frontend_parity.mjs`)**: CI downloads pinned `C1 #116` (`18298883939`, `guestva-marked.wasm` `sha256:7073db184a7e...`) read-only, emits Mode C + Mode D (`UP64`, `UP32`, `--backing-shared`, `--hoist-mru`), validates all binaries, and verifies cold/warm/code-flag mock-TLB parity (zero C1 source copied into Z3).
 - **Evidence label**: Standalone CI tests in this directory are **`generated-code & mock-TLB parity`** ONLY (NOT live Linux D integration — `C2` owns the live Linux gate).
