@@ -55,6 +55,9 @@ class MockHost {
     this.tlbW = this.tlbR + BigInt(DTLB_ENTRIES * 16);
     this.nextFrame = this.tlbW + BigInt(DTLB_ENTRIES * 16);
     this.pages = new Map();
+    this.lastSt = 0;
+    this.loadU8Calls = 0;
+    this.stores = 0;
     const dv = new DataView(this.mem.buffer);
     for (let i = 0; i < DTLB_ENTRIES; i++) {
       dv.setBigUint64(Number(this.tlbR) + i * 16, INVALID_TAG, true);
@@ -115,20 +118,20 @@ class MockHost {
     return {
       kwfex_guestva_backing: { mem: this.mem },
       kwfex_guestva: {
-        load_u8: fail("load_u8"), load_u16: fail("load_u16"), load_u32: fail("load_u32"), load_u64: fail("load_u64"),
-        store_u8: fail("store_u8"), store_u16: fail("store_u16"), store_u32: fail("store_u32"), store_u64: fail("store_u64"),
-        last_status: () => 0,
+        load_u8: (va) => {
+          this.loadU8Calls++;
+          const p = this.pages.get(BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK);
+          if (!p) { this.lastSt = 1; return 0; }
+          this.lastSt = 0;
+          return this.bytes()[Number(p.off) + Number(BigInt.asUintN(64, BigInt(va)) & PAGE_MASK)];
+        },
+        load_u16: fail("load_u16"), load_u32: fail("load_u32"), load_u64: fail("load_u64"),
+        store_u8: () => { this.stores++; throw new Error("unexpected slow store_u8"); },
+        store_u16: fail("store_u16"), store_u32: fail("store_u32"), store_u64: fail("store_u64"),
+        last_status: () => this.lastSt,
         tlb_r_base: () => this.tlbR,
         tlb_w_base: () => this.tlbW,
         tlb_valid: () => 1,
-        check_write: (va) => {
-          const p = this.pages.get(BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK);
-          if (!p) return 1;
-          if (!p.write) return 2;
-          if (p.cowRo) return 5;
-          if (p.codeMarked) return 6;
-          return 0;
-        },
       },
     };
   }
@@ -308,7 +311,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      sha256Hex(h.readBytes(VA_YUV_DST, 262144)) === expYuv256Sha,
     `${label} YUV420P 256x256 BT.709 exact`);
   const yuvHits = Number(ex.kwfex_inline_stats(8));
-  ok(yuvHits <= 8, `${label} YUV420P 256x256 slice hits (${yuvHits}) <= 8`);
+  ok(yuvHits <= 8 && h.loadU8Calls === 0, `${label} YUV420P 256x256 slice hits (${yuvHits}) <= 8, load_u8=0`);
   ok(ex.portable_yuv420_to_rgba_v128_guestva(VA_YUV_DST, VA_YUV_Y, VA_YUV_U, VA_YUV_V, 34, 18) === 0 &&
      sha256Hex(h.readBytes(VA_YUV_DST, 34 * 18 * 4)) === expYuv34Sha,
     `${label} YUV420P odd 34x18 exact`);
@@ -319,6 +322,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     `${label} YUV420P COW_RO=-5 / code_flag=-6 zero mutation`);
 
   /* --- 2. Snappy + Fused Masked CRC32C LTO --- */
+  h.loadU8Calls = 0;
   ex.kwfex_inline_reset_stats();
   const decLen = ex.portable_snappy_crc32c_lto_guestva(VA_SNAP_DST, 65536, VA_SNAP_SRC, snappy.compU8.length, VA_SNAP_CRC);
   const gotCrc = new DataView(h.readBytes(VA_SNAP_CRC, 4).buffer).getUint32(0, true);
@@ -327,7 +331,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      sha256Hex(h.readBytes(VA_SNAP_DST, 65536)) === expSnappySha &&
      gotCrc === snappy.maskedCrc,
     `${label} Snappy 64KiB + masked CRC32C exact (len=${decLen}, crc=0x${gotCrc.toString(16)})`);
-  ok(snapHits <= 6, `${label} Snappy 64KiB slice hits (${snapHits}) <= 6`);
+  ok(snapHits <= 6 && h.loadU8Calls === 0, `${label} Snappy 64KiB slice hits (${snapHits}) <= 6, load_u8=0`);
   h.writeBytes(VA_SNAP_SRC, snappyTrunc);
   ok(ex.portable_snappy_crc32c_lto_guestva(VA_SNAP_DST, 65536, VA_SNAP_SRC, snappyTrunc.length, VA_SNAP_CRC) === -8,
     `${label} Snappy truncated stream rejected (-8)`);
@@ -342,6 +346,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     `${label} Snappy COW_RO=-5 / code_flag=-6 zero mutation`);
 
   /* --- 3. FIPS 180-4 SHA-512 --- */
+  h.loadU8Calls = 0;
   let sha64kHits = 0;
   for (const [name, buf, expHex] of sha512Cases) {
     ex.kwfex_inline_reset_stats();
@@ -350,7 +355,8 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
       `${label} SHA-512 ${name} === node:crypto`);
     if (name === "64KiB") sha64kHits = Number(ex.kwfex_inline_stats(8));
   }
-  ok(sha64kHits <= 3, `${label} SHA-512 64KiB slice hits (${sha64kHits}) <= 3`);
+  ok(sha64kHits <= 3 && h.loadU8Calls === 0 && h.stores === 0,
+    `${label} SHA-512 64KiB slice hits (${sha64kHits}) <= 3, load_u8=0, stores=0`);
   ok(ex.portable_sha512_guestva(VA_SHA_SRC, 128, VA_COW_BUF + 12288n) === -5 &&
      ex.portable_sha512_guestva(VA_SHA_SRC, 128, VA_CODE_BUF + 12288n) === -6 &&
      isFaultBufUntouched(VA_COW_BUF, 0x11, 0x33) &&
