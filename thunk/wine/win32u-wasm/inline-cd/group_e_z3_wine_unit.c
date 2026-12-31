@@ -170,6 +170,17 @@ int32_t kwfex_z3e_blend_8888(
   return 0u;
 }
 
+/* Internal scalar-tail helper shared with -msimd128 kwfex_z3e_blend_8888_v128 (verbatim Wine 11.0 math!). */
+uint32_t kwfex_z3e_blend_8888_tail_px(
+    uint32_t dpx, uint32_t spx, uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_compression) {
+  if (alpha_fmt & AC_SRC_ALPHA) {
+    if (const_alpha == 255u) return blend_argb(dpx, spx);
+    return blend_argb_alpha(dpx, spx, const_alpha);
+  }
+  if (src_compression == BI_RGB) return blend_argb_constant_alpha(dpx, spx, const_alpha);
+  return blend_argb_no_src_alpha(dpx, spx, const_alpha);
+}
+
 __attribute__((visibility("default")))
 int32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t stride, uint32_t rop_and, uint32_t rop_xor) {
   if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2;

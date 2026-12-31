@@ -1151,13 +1151,14 @@ jobs:
             -mno-simd128 -mno-atomics -Wall -Wextra -Werror \
             -I"$SRC" -I"$OUT/generated" \
             -c "$ICD/group_e_z3_wine_unit.c" -o "$RUNNER_TEMP/group_e_z3_wine.o"
-          # Per-kernel SIMD aux: keeps blend_8888/blend_32 scalar-optimal while giving solid_32_v128, rop_copy_32_v128, convert_555_to_8888_v128 v128 loops!
+          # Per-kernel SIMD aux: keeps blend_8888/blend_32 scalar-optimal while giving solid_32_v128, rop_copy_32_v128, blend_8888_v128, convert_{555,565}_to_8888_v128 v128 loops!
           clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
             -msimd128 -mno-atomics -Wall -Wextra -Werror -Wno-unused-function \
             -I"$SRC" -I"$OUT/generated" \
             -c "$ICD/group_e_z3_wine_simd_aux.c" -o "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o"
           wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_z3e_blend_8888 \
+            --export=kwfex_z3e_blend_8888_v128 \
             --export=kwfex_z3e_blend_32 \
             --export=kwfex_z3e_solid_32 \
             --export=kwfex_z3e_solid_32_v128 \
@@ -1167,6 +1168,7 @@ jobs:
             --export=kwfex_z3e_convert_555_to_8888 \
             --export=kwfex_z3e_convert_555_to_8888_v128 \
             --export=kwfex_z3e_convert_565_to_8888 \
+            --export=kwfex_z3e_convert_565_to_8888_v128 \
             --export=kwfex_z3e_convert_16_to_8888 \
             --export=kwfex_z3e_convert_24_to_8888 \
             "$RUNNER_TEMP/group_e_z3_wine.o" \
