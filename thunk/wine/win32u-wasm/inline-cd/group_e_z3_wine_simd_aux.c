@@ -856,7 +856,26 @@ int32_t kwfex_z3e_draw_subpixel_glyph_8888_v128(
     while (rem > 0) {
       uint64_t offs[2];
       const int32_t n = gva_ps_rw_span(d_va, g_va, rem, offs);
-      if (n < 4) return 1;
+      if (n < 4) {
+        /* Unaligned cross-page 4-byte glyph pixel straddle fallback (alias-checked!). */
+        uint64_t d0 = 0, g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+        if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
+        if (gva_ps_read(g_va, 1, &g0) < 1 ||
+            gva_ps_read(g_va + 1u, 1, &g1) < 1 ||
+            gva_ps_read(g_va + 2u, 1, &g2) < 1 ||
+            gva_ps_read(g_va + 3u, 1, &g3) < 1) return 1;
+        if ((d0 + 4u > g0 && g0 + 1u > d0) ||
+            (d0 + 4u > g1 && g1 + 1u > d0) ||
+            (d0 + 4u > g2 && g2 + 1u > d0) ||
+            (d0 + 4u > g3 && g3 + 1u > d0)) return 1;
+        const uint32_t gpx = back_load_u8(g0) | (back_load_u8(g1) << 8) |
+                             (back_load_u8(g2) << 16) | (back_load_u8(g3) << 24);
+        if (gpx != 0u) back_store_u32(d0, kwfex_z3e_subpixel_tail_px(back_load_u32(d0), gpx, text_pixel));
+        d_va += 4u;
+        g_va += 4u;
+        rem -= 4;
+        continue;
+      }
       const int32_t chunk = n & ~3;
       const uint64_t d = offs[0], g = offs[1];
       int32_t i = 0;
