@@ -226,11 +226,11 @@ jobs:
             > out/evidence/overlay-trace-stdout.txt 2> out/evidence/overlay-trace-stderr.txt
           grep "Z2_WINE_BLEND_CALL" out/evidence/overlay-trace-stderr.txt
 
-          echo "=== 2. OVERLAY FALLBACK (THUNK=1, no provider) ==="
+          echo "=== 2. OVERLAY PRE-ACCEPT STOCK (THUNK=1, no provider) ==="
           KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=1 \
             timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
             > out/evidence/overlay-fallback-stdout.txt 2> out/evidence/overlay-fallback-stderr.txt
-          grep "Z2_WINE_BLEND_FALLBACK" out/evidence/overlay-fallback-stderr.txt
+          grep "Z2_WINE_BLEND_STOCK_CALL reason=provider_unavailable" out/evidence/overlay-fallback-stderr.txt
 
           echo "=== 3. STAGE 1 MIXED MM (H3 #111 kwfex_wine_win32u_blend.wasm, imports=0, instances=1) ==="
           SOCK1="$RUNNER_TEMP/kwfex-blend-mixed.sock"
@@ -541,8 +541,11 @@ jobs:
             const req = [
               "kwfex_wine_stage_ptr_v1", "kwfex_wine_stage_cap_v1",
               "kwfex_wine_page_info_buf_v1", "kwfex_wine_gva_reset_v1",
+              "kwfex_wine_gva_check_read_v1",
               "kwfex_wine_gva_copy_from_v1", "kwfex_wine_gva_copy_to_v1",
               "kwfex_wine_gva_check_write_v1", "kwfex_wine_gva_page_info_v1",
+              "kwfex_wine_gva_pf_pending_v1", "kwfex_wine_gva_pf_addr_v1",
+              "kwfex_wine_gva_pf_access_v1", "kwfex_wine_gva_cur_rip_v1",
               "kwfex_wine_gva_read_calls_v1", "kwfex_wine_gva_write_calls_v1",
               "kwfex_wine_gva_fault_calls_v1", "kwfex_wine_gva_read_bytes_v1",
               "kwfex_wine_gva_write_bytes_v1",
@@ -608,9 +611,15 @@ jobs:
           diff -u out/evidence-abi10/stock-stdout.txt out/evidence-abi10/fastmem_probe-stdout.txt
           mixed_wine_hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-abi10/mixed-stderr.txt)
           fm_wine_hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-abi10/fastmem_probe-stderr.txt)
-          echo "mixed_wine_hits=$mixed_wine_hits fm_wine_hits=$fm_wine_hits"
+          mixed_stock_calls=$(grep -c "Z2_WINE_BLEND_STOCK_CALL" out/evidence-abi10/mixed-stderr.txt || true)
+          mixed_err_calls=$(grep -c "Z2_WINE_BLEND_THUNK_ERROR" out/evidence-abi10/mixed-stderr.txt || true)
+          fm_stock_calls=$(grep -c "Z2_WINE_BLEND_STOCK_CALL" out/evidence-abi10/fastmem_probe-stderr.txt || true)
+          echo "mixed_wine_hits=$mixed_wine_hits mixed_stock_calls=$mixed_stock_calls mixed_err_calls=$mixed_err_calls fm_wine_hits=$fm_wine_hits fm_stock_calls=$fm_stock_calls"
           test "$mixed_wine_hits" -eq 5
+          test "$mixed_stock_calls" -eq 0
+          test "$mixed_err_calls" -eq 0
           test "$fm_wine_hits" -eq 5
+          test "$fm_stock_calls" -eq 0
           node -e '
             const fs = require("fs");
             const sp = JSON.parse(fs.readFileSync("out/evidence-abi10/mixed-gva-probe-stats.json", "utf8"));
@@ -622,29 +631,33 @@ jobs:
                 throw new Error(`bad exit tuple for ${m}: ${JSON.stringify(ex)}`);
               }
             }
-            // Separate probe counts vs pure real Wine PE counts (WINE-COW-BOUNDARY-1231).
-            if (sp.faults < 4 || sp.rejects < 1 || sp.hits < 35 || sp.writePreflightGranularity !== "clipped_rows_only") {
-              throw new Error("mixed gva probe unexpected counts: " + JSON.stringify(sp));
+            // THUNK-FAULT-RESTART-1231: verify genuine fault -> same-RIP restart -> commit=1 trace!
+            const hasWriteFault = sp.faultTrace.some((e) => e.event === "page_fault_unwind" && e.faultAccess === "write");
+            const hasRestartCommit = sp.faultTrace.some((e) => e.event === "same_rip_restart_commit" && e.committed === true);
+            if (!hasWriteFault || !hasRestartCommit || sp.pageFaultUnwinds < 3 || sp.sameRipRestarts < 1 || sp.x86FallbackCalls !== 0 || sp.invalidArgRejects < 1 || sp.unsupportedRejects < 1) {
+              throw new Error("probe fault-restart contract failed: " + JSON.stringify(sp));
             }
+            // Pure real Wine PE counts (strictly separated from probe fixture!).
             if (
-              sm.calls !== 5 || sm.hits !== 5 || sm.variant8888 !== 4 || sm.variant32 !== 1 ||
-              sm.faults !== 0 || sm.rejects !== 0 || sm.writePreflightGranularity !== "clipped_rows_only"
+              sm.dispatchAttempts !== 5 || sm.wasmBlendCommits !== 5 || sm.mixedStagingCalls !== 5 ||
+              sm.variant8888 !== 4 || sm.variant32 !== 1 || sm.pageFaultUnwinds !== 0 ||
+              sm.x86FallbackCalls !== 0 || sm.invalidArgRejects !== 0 || sm.unsupportedRejects !== 0
             ) {
               throw new Error("mixed real-PE unexpected counts: " + JSON.stringify(sm));
             }
             if (
-              sf.calls !== 5 || sf.hits !== 5 || sf.variant8888 !== 4 || sf.variant32 !== 1 ||
-              sf.fastmemProbeCalls !== 5 || sf.fastmemSpanHits !== 0 ||
-              sf.mixedStagedFallbacks !== 5 || sf.fastmemDirectViewAvailable !== false ||
-              sf.writePreflightGranularity !== "clipped_rows_only"
+              sf.dispatchAttempts !== 5 || sf.wasmBlendCommits !== 5 || sf.mixedStagingCalls !== 5 ||
+              sf.variant8888 !== 4 || sf.variant32 !== 1 || sf.fastmemProbeCalls !== 5 ||
+              sf.fastmemSpanHits !== 0 || sf.fastmemDirectViewAvailable !== false ||
+              sf.pageFaultUnwinds !== 0 || sf.x86FallbackCalls !== 0
             ) {
               throw new Error("fastmem_probe unexpected counts: " + JSON.stringify(sf));
             }
-            console.log(`Z2_ABI10_UP64_WINE11_3MODE_PARITY=PASS pe_mixed_hits=${sm.hits} pe_mixed_v8888=${sm.variant8888} pe_mixed_v32=${sm.variant32} pe_mixed_faults=${sm.faults} pe_mixed_ms=${sm.totalDispatchMs} probe_hits=${sp.hits} probe_faults=${sp.faults} probe_rejects=${sp.rejects} probe_high_va=${sp.highVaCalls} fm_probes=${sf.fastmemProbeCalls} fm_hits=${sf.fastmemSpanHits} fm_mixed_fb=${sf.mixedStagedFallbacks} fm_direct_view=${sf.fastmemDirectViewAvailable} fm_ms=${sf.totalDispatchMs} preflight=clipped_rows_only vm_halts=3/3`);
+            console.log(`Z2_ABI10_UP64_FAULT_RESTART_PARITY=PASS pe_commits=${sm.wasmBlendCommits} pe_x86_fb=${sm.x86FallbackCalls} pe_ms=${sm.totalDispatchMs} probe_commits=${sp.wasmBlendCommits} probe_pf_unwinds=${sp.pageFaultUnwinds} probe_same_rip_restarts=${sp.sameRipRestarts} probe_invalid=${sp.invalidArgRejects} probe_unsup=${sp.unsupportedRejects} fm_commits=${sf.wasmBlendCommits} fm_mixed_staging=${sf.mixedStagingCalls} fm_hits=${sf.fastmemSpanHits} vm_halts=3/3`);
           ' | tee out/evidence-abi10/summary-banner.txt
           cat out/evidence-abi10/mixed-gva-probe.log
+          cat out/evidence-abi10/mixed-gva-probe-stats.json
           cat out/evidence-abi10/mixed-stats.json
-          cat out/evidence-abi10/fastmem_probe-stats.json
 
       - name: Upload live ABI 10 UP64 3-mode Wine 11.0 evidence
         if: always()

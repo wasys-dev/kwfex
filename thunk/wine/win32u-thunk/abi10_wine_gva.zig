@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: MIT
 // CI-only opt-in ABI 10 Linux MM bridge for Wine 11.0 win32u DIB AlphaBlend
 // (KWFEX_FT_OP_WINE_DIB_BLEND_RECTS = 4u).
-// Deliberately keeps NO GuestVA or host translation between calls.
+//
+// THUNK-FAULT-RESTART-1231:
+//   - Deliberately keeps NO GuestVA or host translation between calls.
+//   - Captures the FIRST genuine required access failure (error.PageFault ONLY
+//     — NEVER from checkAccessRange, invalid range, overflow, noncanonical VA,
+//     staging limit, or optional page_info probe!) into a call-local record.
+//   - On genuine error.PageFault confirmed by host unwind (bit 63 of return):
+//     discards transient state, preserves ALL guest CPUID request GPRs,
+//     restores saved fault_addr/fault_access, and returns error.PageFault
+//     so decode.zig does NOT advance RIP and Linux x86_do_user_fault /
+//     handle_mm_fault resolves COW / demand paging (or delivers real SIGSEGV)
+//     and restarts the exact same CPUID instruction transparently!
 const c = @import("state.zig");
 const std = @import("std");
 
@@ -10,6 +21,7 @@ const page_mask: u64 = page_size - 1;
 const max_copy_pages: usize = 256;
 const stage_cap: u32 = 262144; // 256 KiB chunked staging inside kernel linear memory
 const reply_magic: u64 = 0x57424c44; // "WBLD"
+const want_pf_bit: u64 = @as(u64, 1) << 63;
 
 extern fn kwfex_wine_host_dispatch_v1(
     cpu_state: *const c.St,
@@ -27,21 +39,40 @@ var gva_writes: u64 = 0;
 var gva_faults: u64 = 0;
 var gva_read_bytes: u64 = 0;
 var gva_write_bytes: u64 = 0;
-var gva_last_fault_addr: u64 = 0;
-var gva_last_fault_access: u32 = 0;
+
+// Call-local genuine error.PageFault record (reset at entry to every submit()).
+var gva_pf_pending: bool = false;
+var gva_pf_addr: u64 = 0;
+var gva_pf_access: u32 = 0;
+var gva_cur_rip: u64 = 0;
 
 fn bump(value: *u64) void {
     value.* +|= 1;
 }
 
-fn failed(s: *const c.St, status: u32, saved_addr: u64, saved_access: u32) u32 {
-    gva_status = status;
+// Non-page-fault error (invalid range, noncanonical, overflow, unsupported ctx).
+// MUST NOT synthesize error.PageFault!
+fn failedNonPf(s: *const c.St, status: u32, saved_addr: u64, saved_access: u32) u32 {
+    if (gva_status == 0) gva_status = status;
     bump(&gva_faults);
-    gva_last_fault_addr = s.m.priv.fault_addr;
-    gva_last_fault_access = s.m.priv.fault_access;
     s.m.priv.fault_addr = saved_addr;
     s.m.priv.fault_access = saved_access;
-    return status;
+    return gva_status;
+}
+
+// Genuine required access error.PageFault from s.m.probe / readHost / writeHost.
+// Preserves the FIRST genuine failure until submit() unwinds.
+fn failedPageFault(s: *const c.St, status: u32, saved_addr: u64, saved_access: u32) u32 {
+    if (!gva_pf_pending) {
+        gva_pf_pending = true;
+        gva_pf_addr = s.m.priv.fault_addr;
+        gva_pf_access = s.m.priv.fault_access;
+    }
+    if (gva_status == 0) gva_status = status;
+    bump(&gva_faults);
+    s.m.priv.fault_addr = saved_addr;
+    s.m.priv.fault_access = saved_access;
+    return gva_status;
 }
 
 fn supported_context(s: *const c.St) bool {
@@ -58,6 +89,7 @@ fn preflight(s: *const c.St, va: u64, len: u32, writing: bool) u32 {
     if (len == 0) return 0;
     const bytes: u64 = len;
     if (bytes > std.math.maxInt(u64) - va) {
+        // Overflow: NEVER synthesize a page fault!
         gva_status = 3;
         bump(&gva_faults);
         return gva_status;
@@ -67,20 +99,27 @@ fn preflight(s: *const c.St, va: u64, len: u32, writing: bool) u32 {
     const saved_access = s.m.priv.fault_access;
     var cursor = va;
     var remaining = bytes;
+    // Noncanonical / invalid user range: NOT a Linux page fault!
     _ = c.checkAccessRange(s.*, va, bytes) catch
-        return failed(s, 2, saved_addr, saved_access);
+        return failedNonPf(s, 6, saved_addr, saved_access);
 
     while (remaining != 0) {
         const page_left = page_size - (cursor & page_mask);
         const step = @min(remaining, page_left);
         _ = c.checkAccessRange(s.*, cursor, step) catch
-            return failed(s, 2, saved_addr, saved_access);
+            return failedNonPf(s, 6, saved_addr, saved_access);
         if (writing) {
-            s.m.probe(cursor, .write) catch
-                return failed(s, 2, saved_addr, saved_access);
+            s.m.probe(cursor, .write) catch |err| {
+                if (err == error.PageFault)
+                    return failedPageFault(s, 2, saved_addr, saved_access);
+                return failedNonPf(s, 6, saved_addr, saved_access);
+            };
         } else {
-            s.m.probe(cursor, .read) catch
-                return failed(s, 1, saved_addr, saved_access);
+            s.m.probe(cursor, .read) catch |err| {
+                if (err == error.PageFault)
+                    return failedPageFault(s, 1, saved_addr, saved_access);
+                return failedNonPf(s, 6, saved_addr, saved_access);
+            };
         }
         cursor += step;
         remaining -= step;
@@ -107,9 +146,20 @@ export fn kwfex_wine_gva_reset_v1(_: ?*const anyopaque) u32 {
     gva_faults = 0;
     gva_read_bytes = 0;
     gva_write_bytes = 0;
-    gva_last_fault_addr = 0;
-    gva_last_fault_access = 0;
+    gva_pf_pending = false;
+    gva_pf_addr = 0;
+    gva_pf_access = 0;
     return 0;
+}
+
+export fn kwfex_wine_gva_check_read_v1(
+    cpu_state: *const c.St,
+    guest_va: u64,
+    length: u32,
+) u32 {
+    if (gva_status != 0) return gva_status;
+    bump(&gva_reads);
+    return preflight(cpu_state, guest_va, length, false);
 }
 
 export fn kwfex_wine_gva_copy_from_v1(
@@ -131,11 +181,13 @@ export fn kwfex_wine_gva_copy_from_v1(
     var dst_off: u32 = 0;
     while (remaining != 0) {
         const n: u32 = @intCast(@min(@as(u64, remaining), page_size - (cursor & page_mask)));
-        const host_addr = cpu_state.m.readHost(cursor) catch {
-            return failed(cpu_state, 1, saved_addr, saved_access);
+        const host_addr = cpu_state.m.readHost(cursor) catch |err| {
+            if (err == error.PageFault)
+                return failedPageFault(cpu_state, 1, saved_addr, saved_access);
+            return failedNonPf(cpu_state, 6, saved_addr, saved_access);
         };
         if (host_addr > std.math.maxInt(usize)) {
-            return failed(cpu_state, 5, saved_addr, saved_access);
+            return failedNonPf(cpu_state, 5, saved_addr, saved_access);
         }
         const src_ptr: [*]const allowzero u8 = @ptrFromInt(@as(usize, @intCast(host_addr)));
         var j: u32 = 0;
@@ -188,13 +240,15 @@ export fn kwfex_wine_gva_copy_to_v1(
     // Resolve EVERY destination page BEFORE mutating byte 0.
     while (remaining != 0) {
         const n: u32 = @intCast(@min(@as(u64, remaining), page_size - (cursor & page_mask)));
-        const host_addr = cpu_state.m.writeHost(cursor, n) catch {
+        const host_addr = cpu_state.m.writeHost(cursor, n) catch |err| {
             cpu_state.m.finishSmc();
-            return failed(cpu_state, 2, saved_addr, saved_access);
+            if (err == error.PageFault)
+                return failedPageFault(cpu_state, 2, saved_addr, saved_access);
+            return failedNonPf(cpu_state, 6, saved_addr, saved_access);
         };
         if (host_addr > std.math.maxInt(usize)) {
             cpu_state.m.finishSmc();
-            return failed(cpu_state, 5, saved_addr, saved_access);
+            return failedNonPf(cpu_state, 5, saved_addr, saved_access);
         }
         host_page[page_count] = @intCast(host_addr);
         page_bytes[page_count] = n;
@@ -217,8 +271,8 @@ export fn kwfex_wine_gva_copy_to_v1(
     return 0;
 }
 
-// Read-only Linux PTE & physical offset inspection for FastMem eligibility telemetry.
-// Does NOT poison gva_status and does NOT mutate any guest memory or code cache.
+// Optional read-only Linux PTE & physical offset inspection for FastMem eligibility telemetry.
+// NEVER sets gva_pf_pending, NEVER poisons gva_status, NEVER mutates guest memory.
 export fn kwfex_wine_gva_page_info_v1(
     cpu_state: *const c.St,
     guest_va: u64,
@@ -233,8 +287,8 @@ export fn kwfex_wine_gva_page_info_v1(
     _ = c.checkAccessRange(cpu_state.*, page_va, 1) catch {
         cpu_state.m.priv.fault_addr = saved_addr;
         cpu_state.m.priv.fault_access = saved_access;
-        g_page_info[0] = 2;
-        return 2;
+        g_page_info[0] = 6;
+        return 6;
     };
     if (writing != 0) {
         cpu_state.m.probe(page_va, .write) catch {
@@ -265,6 +319,18 @@ export fn kwfex_wine_gva_page_info_v1(
 export fn kwfex_wine_gva_last_status_v1() u32 {
     return gva_status;
 }
+export fn kwfex_wine_gva_pf_pending_v1() u32 {
+    return if (gva_pf_pending) 1 else 0;
+}
+export fn kwfex_wine_gva_pf_addr_v1() u64 {
+    return gva_pf_addr;
+}
+export fn kwfex_wine_gva_pf_access_v1() u32 {
+    return gva_pf_access;
+}
+export fn kwfex_wine_gva_cur_rip_v1() u64 {
+    return gva_cur_rip;
+}
 export fn kwfex_wine_gva_read_calls_v1() u64 {
     return gva_reads;
 }
@@ -281,18 +347,31 @@ export fn kwfex_wine_gva_write_bytes_v1() u64 {
     return gva_write_bytes;
 }
 
-pub fn submit(s: c.St) void {
+pub fn submit(s: c.St) c.Error!c.Exit {
     const g = &s.r.gpr;
     _ = kwfex_wine_gva_reset_v1(&s);
+    gva_cur_rip = s.r.rip;
     const op_id: u32 = @truncate(g[c.RBX]);
     const req_va: u64 = g[c.RDX];
     const mode_flags: u64 = g[c.RSI];
     const packed_res = kwfex_wine_host_dispatch_v1(&s, op_id, req_va, mode_flags);
-    g[c.RAX] = packed_res;
+    const wants_pf = (packed_res & want_pf_bit) != 0;
+
+    if (gva_pf_pending and wants_pf) {
+        // Restore the exact FIRST genuine required access fault record,
+        // preserve ALL guest CPUID request GPRs, and do NOT advance RIP!
+        s.m.priv.fault_addr = gva_pf_addr;
+        s.m.priv.fault_access = gva_pf_access;
+        gva_pf_pending = false;
+        return error.PageFault;
+    }
+
+    g[c.RAX] = packed_res & ~want_pf_bit;
     g[c.RBX] = gva_reads;
     g[c.RDX] = gva_writes;
     g[c.RCX] = gva_faults;
     g[8] = gva_read_bytes;
     g[9] = gva_write_bytes;
     g[10] = reply_magic;
+    return .next;
 }

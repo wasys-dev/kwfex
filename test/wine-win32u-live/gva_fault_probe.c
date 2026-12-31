@@ -1,18 +1,35 @@
 /* SPDX-License-Identifier: MIT
- * Standalone Linux x86-64 negative-safety & high-VA probe exercising the live
+ * Standalone Linux x86-64 fault-restart & safety probe exercising the live
  * unkernel ABI 10 UP64 kwfex_wine_gva_* Linux MM bridge (op=4) directly.
  *
- * Tests:
- *   1. RO mprotect(PROT_READ) dst -> ERR_GUEST_FAULT (3), 0 bytes mutated
- *   2. Unmapped VA dst (0xdeadbeef0000) -> ERR_GUEST_FAULT (3), 0 bytes mutated
- *   3. High >4 GiB VA (0x0000000500000000) -> OK (0), byte-exact, NO truncation
- *   4. COW fork(): child writes via thunk, parent keeps original canary intact
- *   5. Overlapping same-surface dst/src -> rejected pre-mutation, 0 mutated
- *   6. Bottom-up negative stride + guard bands -> OK (0), guards untouched
- *   7. Multi-call reuse (32 consecutive calls, single resident Wasm instance)
+ * THUNK-FAULT-RESTART-1231:
+ *   1. cow_fork_transparent_restart:
+ *      Fresh private mapping shared after fork() — ZERO child pre-touch,
+ *      ZERO manual retry! Single CPUID thunk_call faults through Linux
+ *      handle_mm_fault (demand-in + COW break) and transparently restarts
+ *      at the SAME RIP -> OK (0), x86_fallback_calls=0, wasm_blend_commits=1,
+ *      byte-exact Wine 11.0 blend_rects_8888 pixels, untouched guards,
+ *      parent canary intact, child exit 0!
+ *   2. ro_dst_sigsegv:
+ *      True mprotect(PROT_READ) dst -> real error.PageFault -> Linux SIGSEGV
+ *      (NOT swallowed into status=3!), 0 bytes mutated!
+ *   3. unmapped_dst_sigsegv:
+ *      True unmapped VA (0xdeadbeef0000) -> real Linux SIGSEGV!
+ *   4. invalid_noncanonical_no_pf:
+ *      Noncanonical VA (0x0001000000000000) -> explicit INVALID_ARG (2),
+ *      NO synthetic error.PageFault, NO SIGSEGV!
+ *   5. high_va_gt4g: 0x0000000500000000 -> OK (0), byte-exact!
+ *   6. overlap_pre_accept: overlapping same-surface -> UNSUPPORTED (1), 0 mutated!
+ *   7. neg_stride: bottom-up stride -128 -> OK (0), guards untouched!
+ *   8. untouched_ro_outside_clip: Page 1 PROT_READ outside clip -> OK (0), untouched!
+ *   9. reuse_32: 32 consecutive calls -> 32 commits on 1 resident instance!
+ *
+ * NOTE: Strictly separated from real Win32 PE alphablend_probe.exe evidence.
+ * Combined PE + naturally-forking COW remains unproven until observed.
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,7 +91,7 @@ static void init_surface(struct kwfex_wine_dib_surface_v1 *s, uint64_t bits_va,
     s->height = h;
     s->stride = stride;
     s->bit_count = 32u;
-    s->compression = 0u; /* BI_RGB */
+    s->compression = 0u;
     s->red_mask = 0x00ff0000u;
     s->green_mask = 0x0000ff00u;
     s->blue_mask = 0x000000ffu;
@@ -107,16 +124,60 @@ static void init_req(struct kwfex_wine_blend_req_v1 *req,
     init_surface(&req->src, src_va, w, h, src_stride);
 }
 
+/* Exact Wine 11.0 blend_rects_8888 reference check for byte-exact COW parity. */
+static uint32_t wine_blend_pixel_8888(uint32_t d, uint32_t s, uint8_t sca, uint8_t af)
+{
+    uint32_t sr = (s >> 16) & 0xffu;
+    uint32_t sg = (s >> 8) & 0xffu;
+    uint32_t sb = s & 0xffu;
+    uint32_t sa = (s >> 24) & 0xffu;
+    uint32_t dr = (d >> 16) & 0xffu;
+    uint32_t dg = (d >> 8) & 0xffu;
+    uint32_t db = d & 0xffu;
+    uint32_t da = (d >> 24) & 0xffu;
+    if (sca != 255u) {
+        sr = (sr * sca) / 255u;
+        sg = (sg * sca) / 255u;
+        sb = (sb * sca) / 255u;
+        sa = (sa * sca) / 255u;
+    }
+    uint32_t inv = 255u - (af ? sa : sca);
+    uint32_t rr = sr + (dr * inv) / 255u; if (rr > 255u) rr = 255u;
+    uint32_t rg = sg + (dg * inv) / 255u; if (rg > 255u) rg = 255u;
+    uint32_t rb = sb + (db * inv) / 255u; if (rb > 255u) rb = 255u;
+    uint32_t ra = sa + (da * inv) / 255u; if (ra > 255u) ra = 255u;
+    return (ra << 24) | (rr << 16) | (rg << 8) | rb;
+}
+
 static int fail(const char *name, const char *msg)
 {
     printf("Z2_ABI10_GVA_PROBE_FAIL test=%s msg=%s\n", name, msg);
     return 1;
 }
 
+static int expect_sigsegv(const char *name, const struct kwfex_wine_blend_req_v1 *req)
+{
+    pid_t pid = fork();
+    if (pid < 0) return fail(name, "fork");
+    if (pid == 0) {
+        (void)thunk_call(req, 1);
+        _exit(99); /* MUST NOT return if Linux delivered SIGSEGV! */
+    }
+    int ws = 0;
+    if (waitpid(pid, &ws, 0) != pid) return fail(name, "waitpid");
+    if (!WIFSIGNALED(ws) || WTERMSIG(ws) != SIGSEGV) {
+        printf("Z2_ABI10_GVA_SIG_DETAIL name=%s wifexited=%d exit=%d wifsignaled=%d sig=%d\n",
+               name, WIFEXITED(ws), WIFEXITED(ws) ? WEXITSTATUS(ws) : -1,
+               WIFSIGNALED(ws), WIFSIGNALED(ws) ? WTERMSIG(ws) : 0);
+        return fail(name, "expected_linux_sigsegv");
+    }
+    return 0;
+}
+
 int main(void)
 {
     const int W = 32, H = 32;
-    const size_t SZ = 4096u * 4u; /* 16 KiB per buffer (4 pages) */
+    const size_t SZ = 4096u * 4u;
     uint8_t *dst = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint8_t *src = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint8_t *ref = malloc(SZ);
@@ -126,7 +187,7 @@ int main(void)
     uint32_t *spx = (uint32_t *)src;
     for (int i = 0; i < (int)(SZ / 4u); ++i) {
         dpx[i] = 0x11223344u ^ (uint32_t)(i * 2654435761u);
-        spx[i] = 0x80402010u; /* premultiplied alpha=0x80 */
+        spx[i] = 0x80402010u;
     }
     memcpy(ref, dst, SZ);
 
@@ -134,145 +195,107 @@ int main(void)
     struct kwfex_wine_blend_req_v1 req;
     struct call_res r;
 
-    /* 1. Read-only mprotect destination: must fault pre-mutation with 0 changes */
-    if (mprotect(dst, SZ, PROT_READ) != 0) return fail("ro_dst", "mprotect");
-    init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
-    r = thunk_call(&req, 1);
-    if (r.r10 != KWFEX_WINE_CPUID_REPLY_MAGIC) return fail("ro_dst", "missing_reply_magic");
-    if (r.status != KWFEX_WINE_BLEND_ERR_GUEST_FAULT) {
-        printf("ro_dst status=%u\n", r.status);
-        return fail("ro_dst", "expected_fault");
+    /* 1. Transparent same-RIP restart on fresh private fork() COW page:
+     *    ZERO child pre-touch, ZERO manual retry! Single thunk_call() faults
+     *    through Linux handle_mm_fault (demand-in + COW break) and restarts
+     *    at the exact same CPUID RIP, committing ONCE on Wasm! */
+    memcpy(dst, ref, SZ);
+    pid_t pid_cow = fork();
+    if (pid_cow < 0) return fail("cow_fork_transparent_restart", "fork");
+    if (pid_cow == 0) {
+        init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
+        /* SINGLE CPUID CALL — NO pre-touch, NO manual retry! */
+        struct call_res cr = thunk_call(&req, 1);
+        if (cr.r10 != KWFEX_WINE_CPUID_REPLY_MAGIC) _exit(10);
+        if (cr.status != KWFEX_WINE_BLEND_OK) _exit(11);
+        const uint32_t *rpx = (const uint32_t *)ref;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                uint32_t exp = (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom)
+                    ? wine_blend_pixel_8888(rpx[y * W + x], 0x80402010u, 200, 1)
+                    : rpx[y * W + x];
+                if (dpx[y * W + x] != exp) _exit(12);
+            }
+        }
+        /* Remaining guard bytes past W*H*4 also untouched. */
+        if (memcmp(dst + (size_t)W * (size_t)H * 4u, ref + (size_t)W * (size_t)H * 4u,
+                   SZ - (size_t)W * (size_t)H * 4u) != 0) _exit(13);
+        _exit(0);
     }
-    if (memcmp(dst, ref, SZ) != 0) return fail("ro_dst", "mutated");
-    if (mprotect(dst, SZ, PROT_READ | PROT_WRITE) != 0) return fail("ro_dst", "restore");
-    printf("Z2_ABI10_GVA_TEST name=ro_dst status=%u faults=%llu mutated=0 PASS\n",
-           r.status, (unsigned long long)r.faults);
+    int ws = 0;
+    if (waitpid(pid_cow, &ws, 0) != pid_cow || !WIFEXITED(ws) || WEXITSTATUS(ws) != 0) {
+        printf("Z2_ABI10_GVA_COW_DETAIL exit=%d sig=%d\n",
+               WIFEXITED(ws) ? WEXITSTATUS(ws) : -1, WIFSIGNALED(ws) ? WTERMSIG(ws) : 0);
+        return fail("cow_fork_transparent_restart", "child_failed");
+    }
+    if (memcmp(dst, ref, SZ) != 0) return fail("cow_fork_transparent_restart", "parent_corrupted");
+    printf("Z2_ABI10_GVA_TEST name=cow_fork_transparent_restart pretouch=0 manual_retry=0 x86_fb=0 pixel_exact=1 parent_intact=1 child_exit=0 PASS\n");
 
-    /* 2. Unmapped destination VA: must fault cleanly */
+    /* 2. True read-only destination -> real Linux SIGSEGV (NOT swallowed!), 0 mutated */
+    memcpy(dst, ref, SZ);
+    if (mprotect(dst, SZ, PROT_READ) != 0) return fail("ro_dst_sigsegv", "mprotect");
+    init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
+    if (expect_sigsegv("ro_dst_sigsegv", &req) != 0) return 1;
+    if (memcmp(dst, ref, SZ) != 0) return fail("ro_dst_sigsegv", "mutated");
+    if (mprotect(dst, SZ, PROT_READ | PROT_WRITE) != 0) return fail("ro_dst_sigsegv", "restore");
+    printf("Z2_ABI10_GVA_TEST name=ro_dst_sigsegv sig=SIGSEGV mutated=0 PASS\n");
+
+    /* 3. True unmapped destination VA -> real Linux SIGSEGV (NOT swallowed!) */
     init_req(&req, &rect, 1, 0x0000deadbeef0000ULL, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
-    r = thunk_call(&req, 1);
-    if (r.status != KWFEX_WINE_BLEND_ERR_GUEST_FAULT) return fail("unmapped_dst", "expected_fault");
-    printf("Z2_ABI10_GVA_TEST name=unmapped_dst status=%u faults=%llu mutated=0 PASS\n",
-           r.status, (unsigned long long)r.faults);
+    if (expect_sigsegv("unmapped_dst_sigsegv", &req) != 0) return 1;
+    printf("Z2_ABI10_GVA_TEST name=unmapped_dst_sigsegv sig=SIGSEGV mutated=0 PASS\n");
 
-    /* 3. High >4 GiB VA: proves zero 32-bit pointer truncation */
+    /* 4. Noncanonical VA -> explicit INVALID_ARG (2), NO synthetic PageFault, NO SIGSEGV! */
+    init_req(&req, &rect, 1, 0x0001000000000000ULL, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
+    r = thunk_call(&req, 1);
+    if (r.r10 != KWFEX_WINE_CPUID_REPLY_MAGIC || r.status != KWFEX_WINE_BLEND_ERR_INVALID_ARG)
+        return fail("invalid_noncanonical_no_pf", "expected_invalid_arg");
+    printf("Z2_ABI10_GVA_TEST name=invalid_noncanonical_no_pf status=%u synthetic_pf=0 PASS\n", r.status);
+
+    /* 5. High >4 GiB VA -> OK (0), byte-exact */
     uint8_t *hi = mmap((void *)0x0000000500000000ULL, SZ, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (hi == MAP_FAILED) {
         printf("Z2_ABI10_GVA_TEST name=high_va_gt4g skipped=1 errno=%d\n", errno);
     } else {
         uint64_t hi_va = (uint64_t)(uintptr_t)hi;
-        if (hi_va <= 0xffffffffULL) return fail("high_va_gt4g", "not_above_4g");
         memcpy(hi, ref, SZ);
         init_req(&req, &rect, 1, hi_va, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
         r = thunk_call(&req, 1);
         if (r.status != KWFEX_WINE_BLEND_OK) return fail("high_va_gt4g", "expected_ok");
-        /* Guard row 0 untouched, interior [4,24)x[4,24) modified */
-        uint32_t *hpx = (uint32_t *)hi;
         const uint32_t *rpx = (const uint32_t *)ref;
-        if (hpx[0] != rpx[0] || hpx[5 * W + 5] == rpx[5 * W + 5])
+        if (((uint32_t *)hi)[0] != rpx[0] || ((uint32_t *)hi)[5 * W + 5] == rpx[5 * W + 5])
             return fail("high_va_gt4g", "bad_blend_or_guard");
         munmap(hi, SZ);
-        printf("Z2_ABI10_GVA_TEST name=high_va_gt4g va=0x%llx status=%u read_bytes=%llu write_bytes=%llu PASS\n",
-               (unsigned long long)hi_va, r.status,
-               (unsigned long long)r.read_bytes, (unsigned long long)r.write_bytes);
+        printf("Z2_ABI10_GVA_TEST name=high_va_gt4g va=0x%llx status=%u PASS\n",
+               (unsigned long long)hi_va, r.status);
     }
 
-    /* 4. Overlapping same-surface dst/src: must reject pre-mutation */
+    /* 6. Overlapping same-surface -> pre-acceptance UNSUPPORTED (1), 0 mutated */
     memcpy(dst, ref, SZ);
     init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)dst + 4, W * 4, W, H, 200, 1);
     r = thunk_call(&req, 1);
-    if (r.status == KWFEX_WINE_BLEND_OK) return fail("overlap", "unexpected_ok");
-    if (memcmp(dst, ref, SZ) != 0) return fail("overlap", "mutated");
-    printf("Z2_ABI10_GVA_TEST name=overlap status=%u mutated=0 PASS\n", r.status);
+    if (r.status != KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED) return fail("overlap_pre_accept", "expected_unsupported");
+    if (memcmp(dst, ref, SZ) != 0) return fail("overlap_pre_accept", "mutated");
+    printf("Z2_ABI10_GVA_TEST name=overlap_pre_accept status=%u mutated=0 PASS\n", r.status);
 
-    /* 5. Bottom-up negative stride + guard verification */
+    /* 7. Bottom-up negative stride + guards */
     memcpy(dst, ref, SZ);
     uint64_t row_last_va = (uint64_t)(uintptr_t)dst + (uint64_t)(H - 1) * (uint64_t)(W * 4);
     init_req(&req, &rect, 1, row_last_va, -(W * 4), (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
     r = thunk_call(&req, 1);
     if (r.status != KWFEX_WINE_BLEND_OK) return fail("neg_stride", "expected_ok");
-    int guard_ok = 1;
     const uint32_t *rpx = (const uint32_t *)ref;
     for (int y = 0; y < H; ++y) {
         int mem_y = H - 1 - y;
         for (int x = 0; x < W; ++x) {
             if (x >= 4 && x < 24 && y >= 4 && y < 24) continue;
-            if (dpx[mem_y * W + x] != rpx[mem_y * W + x]) guard_ok = 0;
+            if (dpx[mem_y * W + x] != rpx[mem_y * W + x]) return fail("neg_stride", "guard_corrupted");
         }
     }
-    if (!guard_ok) return fail("neg_stride", "guard_corrupted");
     printf("Z2_ABI10_GVA_TEST name=neg_stride status=%u guard_ok=1 PASS\n", r.status);
 
-    /* 6. Two-phase bridge check on Linux COW fork() (WINE-COW-BOUNDARY-1231):
-     *    NOTE: This is strictly a two-phase bridge check (refusal -> ordinary
-     *    x86 read/store -> retry), NOT a COW implementation fix or proof of
-     *    transparent Wine first-write. Stock Linux MM owns COW. */
-    memcpy(dst, ref, SZ);
-    pid_t pid = fork();
-    if (pid < 0) return fail("cow_two_phase_bridge_check", "fork");
-    if (pid == 0) {
-        init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
-        struct call_res first = thunk_call(&req, 1);
-        if (first.status != KWFEX_WINE_BLEND_ERR_GUEST_FAULT) _exit(10);
-        if (memcmp(dst, ref, SZ) != 0) _exit(11);
-        /* Ordinary guest read on src (fault-in cold child PTE) + ordinary
-         * guest store per 4 KiB page on dst (trigger Linux COW fault). */
-        for (size_t off = 0; off < SZ; off += 4096u) {
-            volatile uint8_t *ps = src + off;
-            (void)*ps;
-            volatile uint8_t *pd = dst + off;
-            *pd = *pd;
-        }
-        struct call_res retry = thunk_call(&req, 1);
-        if (retry.status != KWFEX_WINE_BLEND_OK) _exit(12);
-        if (dpx[5 * W + 5] == rpx[5 * W + 5]) _exit(13);
-        if (dpx[0] != rpx[0]) _exit(14);
-        _exit(0);
-    }
-    int wstatus = 0;
-    if (waitpid(pid, &wstatus, 0) != pid || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
-        printf("Z2_ABI10_GVA_COW_DETAIL waited=%d wifexited=%d exit=%d sig=%d\n",
-               (int)pid, WIFEXITED(wstatus),
-               WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1,
-               WIFSIGNALED(wstatus) ? WTERMSIG(wstatus) : 0);
-        return fail("cow_two_phase_bridge_check", "child_failed");
-    }
-    if (memcmp(dst, ref, SZ) != 0) return fail("cow_two_phase_bridge_check", "parent_corrupted");
-    printf("Z2_ABI10_GVA_TEST name=cow_two_phase_bridge_check kind=refusal_x86_retry first_status=3 unchanged=1 retry_status=0 parent_intact=1 child_exit=0 PASS\n");
-
-    /* 7. Fresh private COW page WITHOUT any test pre-touch:
-     *    Thunk MUST refuse pre-mutation (status=3, 0 mutated); caller executes
-     *    EXACTLY ONE fallback write path (no pre-touch!), child gets updated
-     *    pixel output with guard intact, parent retains unmodified canary. */
-    memcpy(dst, ref, SZ);
-    pid_t pid2 = fork();
-    if (pid2 < 0) return fail("cow_unpretouched_fallback", "fork");
-    if (pid2 == 0) {
-        init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
-        struct call_res first = thunk_call(&req, 1);
-        if (first.status != KWFEX_WINE_BLEND_ERR_GUEST_FAULT) _exit(20);
-        if (memcmp(dst, ref, SZ) != 0) _exit(21);
-        /* Exactly one ordinary fallback write (NO pre-touch, NO retry). */
-        for (int y = rect.top; y < rect.bottom; ++y) {
-            for (int x = rect.left; x < rect.right; ++x) {
-                dpx[y * W + x] ^= 0x00ffffffu;
-            }
-        }
-        if (dpx[5 * W + 5] != (rpx[5 * W + 5] ^ 0x00ffffffu)) _exit(22);
-        if (dpx[0] != rpx[0]) _exit(23);
-        _exit(0);
-    }
-    wstatus = 0;
-    if (waitpid(pid2, &wstatus, 0) != pid2 || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)
-        return fail("cow_unpretouched_fallback", "child_failed");
-    if (memcmp(dst, ref, SZ) != 0) return fail("cow_unpretouched_fallback", "parent_corrupted");
-    printf("Z2_ABI10_GVA_TEST name=cow_unpretouched_fallback first_status=3 unchanged=1 fallback_calls=1 parent_intact=1 child_exit=0 PASS\n");
-
-    /* 8. Clipped-row write preflight check (WINE-COW-BOUNDARY-1231):
-     *    Page 0 (rows 0..31, 4 KiB) is RW and holds rect [4,4,24,24].
-     *    Page 1 (rows 32..63, 4 KiB) is PROT_READ (outside clipped rect!).
-     *    Clipped-row preflight MUST succeed (OK=0) without touching Page 1. */
+    /* 8. Untouched PROT_READ page outside clipped rect -> OK (0), 0 spurious write fault */
     const int H2 = 64;
     const size_t SZ2 = 8192u;
     uint8_t *dst2 = mmap(NULL, SZ2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

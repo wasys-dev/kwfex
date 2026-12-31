@@ -12,7 +12,7 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -588,15 +592,135 @@
+@@ -588,15 +592,155 @@
  static DWORD blend_rect( dib_info *dst, const RECT *dst_rect, const dib_info *src, const RECT *src_rect,
                           HRGN clip, BLENDFUNCTION blend )
  {
@@ -40,6 +40,7 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +    const char *thunk_env = getenv( "KWFEX_WINE_DIB_BLEND_THUNK" );
 +    unsigned int variant = 0;
 +    int overlap = 0;
++    const char *stock_reason = "thunk_disabled";
  
      if (!get_clipped_rects( dst, dst_rect, clip, &clipped_rects )) return ERROR_SUCCESS;
  
@@ -83,66 +84,88 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +                 (unsigned long long)(uintptr_t)src->bits.ptr );
 +    }
 +
-+    if (thunk_env && thunk_env[0] == '1' && variant && !overlap &&
-+        dst->bit_count == 32 && src->bit_count == 32 &&
-+        clipped_rects.count > 0 && clipped_rects.count <= 256 &&
-+        sizeof(struct kwfex_req_wire) == 136)
++    /* THUNK-FAULT-RESTART-1231:
++     * Select stock x86 BEFORE acceptance ONLY for disabled/unavailable component
++     * or genuinely unsupported operation. Once accepted, NO catch-all x86 fallthrough! */
++    if (thunk_env && thunk_env[0] == '1')
 +    {
-+        if (!kwfex_init_done)
++        if (!variant) stock_reason = "unsupported_variant";
++        else if (overlap) stock_reason = "unsupported_overlap_alias";
++        else if (dst->bit_count != 32 || src->bit_count != 32) stock_reason = "unsupported_bpp";
++        else if (clipped_rects.count <= 0 || clipped_rects.count > 256) stock_reason = "unsupported_rect_count";
++        else if (sizeof(struct kwfex_req_wire) != 136) stock_reason = "invalid_wire_size";
++        else
 +        {
-+            const char *prov = getenv( "KWFEX_WINE_DIB_BLEND_PROVIDER" );
-+            kwfex_init_done = 1;
-+            if (prov && prov[0])
++            if (!kwfex_init_done)
 +            {
-+                void *h = dlopen( prov, RTLD_NOW | RTLD_LOCAL );
-+                if (h) kwfex_dispatch = dlsym( h, "kwfex_wine_dib_blend_dispatch_v1" );
++                const char *prov = getenv( "KWFEX_WINE_DIB_BLEND_PROVIDER" );
++                kwfex_init_done = 1;
++                if (prov && prov[0])
++                {
++                    void *h = dlopen( prov, RTLD_NOW | RTLD_LOCAL );
++                    if (h) kwfex_dispatch = dlsym( h, "kwfex_wine_dib_blend_dispatch_v1" );
++                }
 +            }
-+        }
-+        if (kwfex_dispatch)
-+        {
-+            struct kwfex_req_wire req = {0};
-+            uint32_t status = 1;
-+            const char *fm_env = getenv( "KWFEX_WINE_DIB_BLEND_FASTMEM" );
-+            req.magic = 0x44424c4eu;
-+            req.version = 1u;
-+            req.variant = variant;
-+            req.num_rects = (uint32_t)clipped_rects.count;
-+            req.rects_va = (uint64_t)(uintptr_t)clipped_rects.rects;
-+            req.offset_x = offset.x;
-+            req.offset_y = offset.y;
-+            req.blend_op = blend.BlendOp;
-+            req.blend_flags = blend.BlendFlags;
-+            req.source_constant_alpha = blend.SourceConstantAlpha;
-+            req.alpha_format = blend.AlphaFormat;
-+            req.flags = (fm_env && fm_env[0] == '1') ? 1u : 0u;
-+            req.dst.bits_va = (uint64_t)(uintptr_t)dst->bits.ptr;
-+            req.dst.width = dst->width; req.dst.height = dst->height; req.dst.stride = dst->stride;
-+            req.dst.bit_count = (uint32_t)dst->bit_count; req.dst.compression = (uint32_t)dst->compression;
-+            req.dst.red_mask = dst->red_mask; req.dst.green_mask = dst->green_mask; req.dst.blue_mask = dst->blue_mask;
-+            req.dst.red_shift = (uint8_t)dst->red_shift; req.dst.green_shift = (uint8_t)dst->green_shift; req.dst.blue_shift = (uint8_t)dst->blue_shift;
-+            req.dst.red_len = (uint8_t)dst->red_len; req.dst.green_len = (uint8_t)dst->green_len; req.dst.blue_len = (uint8_t)dst->blue_len;
-+            req.src.bits_va = (uint64_t)(uintptr_t)src->bits.ptr;
-+            req.src.width = src->width; req.src.height = src->height; req.src.stride = src->stride;
-+            req.src.bit_count = (uint32_t)src->bit_count; req.src.compression = (uint32_t)src->compression;
-+            req.src.red_mask = src->red_mask; req.src.green_mask = src->green_mask; req.src.blue_mask = src->blue_mask;
-+            req.src.red_shift = (uint8_t)src->red_shift; req.src.green_shift = (uint8_t)src->green_shift; req.src.blue_shift = (uint8_t)src->blue_shift;
-+            req.src.red_len = (uint8_t)src->red_len; req.src.green_len = (uint8_t)src->green_len; req.src.blue_len = (uint8_t)src->blue_len;
-+            if (kwfex_dispatch( &req, &status ) == 0 && status == 0)
++            if (!kwfex_dispatch)
 +            {
-+                if (trace_env && trace_env[0] == '1')
-+                    fprintf( stderr, "Z2_WINE_BLEND_THUNK_HIT variant=%u flags=%u\n", variant, req.flags );
-+                free_clipped_rects( &clipped_rects );
-+                return ERROR_SUCCESS;
++                stock_reason = "provider_unavailable";
 +            }
-+            if (trace_env && trace_env[0] == '1')
-+                fprintf( stderr, "Z2_WINE_BLEND_FALLBACK reason=dispatch_status_%u variant=%u\n", status, variant );
-+        }
-+        else if (trace_env && trace_env[0] == '1')
-+        {
-+            fprintf( stderr, "Z2_WINE_BLEND_FALLBACK reason=provider_unavailable_or_unsupported variant=%u\n", variant );
++            else
++            {
++                struct kwfex_req_wire req = {0};
++                uint32_t status = 1;
++                const char *fm_env = getenv( "KWFEX_WINE_DIB_BLEND_FASTMEM" );
++                req.magic = 0x44424c4eu;
++                req.version = 1u;
++                req.variant = variant;
++                req.num_rects = (uint32_t)clipped_rects.count;
++                req.rects_va = (uint64_t)(uintptr_t)clipped_rects.rects;
++                req.offset_x = offset.x;
++                req.offset_y = offset.y;
++                req.blend_op = blend.BlendOp;
++                req.blend_flags = blend.BlendFlags;
++                req.source_constant_alpha = blend.SourceConstantAlpha;
++                req.alpha_format = blend.AlphaFormat;
++                req.flags = (fm_env && fm_env[0] == '1') ? 1u : 0u;
++                req.dst.bits_va = (uint64_t)(uintptr_t)dst->bits.ptr;
++                req.dst.width = dst->width; req.dst.height = dst->height; req.dst.stride = dst->stride;
++                req.dst.bit_count = (uint32_t)dst->bit_count; req.dst.compression = (uint32_t)dst->compression;
++                req.dst.red_mask = dst->red_mask; req.dst.green_mask = dst->green_mask; req.dst.blue_mask = dst->blue_mask;
++                req.dst.red_shift = (uint8_t)dst->red_shift; req.dst.green_shift = (uint8_t)dst->green_shift; req.dst.blue_shift = (uint8_t)dst->blue_shift;
++                req.dst.red_len = (uint8_t)dst->red_len; req.dst.green_len = (uint8_t)dst->green_len; req.dst.blue_len = (uint8_t)dst->blue_len;
++                req.src.bits_va = (uint64_t)(uintptr_t)src->bits.ptr;
++                req.src.width = src->width; req.src.height = src->height; req.src.stride = src->stride;
++                req.src.bit_count = (uint32_t)src->bit_count; req.src.compression = (uint32_t)src->compression;
++                req.src.red_mask = src->red_mask; req.src.green_mask = src->green_mask; req.src.blue_mask = src->blue_mask;
++                req.src.red_shift = (uint8_t)src->red_shift; req.src.green_shift = (uint8_t)src->green_shift; req.src.blue_shift = (uint8_t)src->blue_shift;
++                req.src.red_len = (uint8_t)src->red_len; req.src.green_len = (uint8_t)src->green_len; req.src.blue_len = (uint8_t)src->blue_len;
++                if (kwfex_dispatch( &req, &status ) == 0 && status == 0)
++                {
++                    if (trace_env && trace_env[0] == '1')
++                        fprintf( stderr, "Z2_WINE_BLEND_THUNK_HIT variant=%u flags=%u\n", variant, req.flags );
++                    free_clipped_rects( &clipped_rects );
++                    return ERROR_SUCCESS;
++                }
++                if (status == 1u)
++                {
++                    /* Explicit pre-acceptance unsupported decision only. */
++                    stock_reason = "pre_accept_unsupported";
++                }
++                else
++                {
++                    /* NO catch-all x86 fallthrough on invalid/fault/internal error! */
++                    if (trace_env && trace_env[0] == '1')
++                        fprintf( stderr, "Z2_WINE_BLEND_THUNK_ERROR status=%u variant=%u\n", status, variant );
++                    free_clipped_rects( &clipped_rects );
++                    return ERROR_INVALID_PARAMETER;
++                }
++            }
 +        }
 +    }
 +
++    if (trace_env && trace_env[0] == '1')
++        fprintf( stderr, "Z2_WINE_BLEND_STOCK_CALL reason=%s variant=%u\n", stock_reason, variant );
+ 
      dst->funcs->blend_rects( dst, clipped_rects.count, clipped_rects.rects, src, &offset, blend );
  
      free_clipped_rects( &clipped_rects );

@@ -4,18 +4,21 @@
  * H3 #111's frozen resident Wine 11.0 win32u AlphaBlend Wasm component
  * (artifact 18291548083).
  *
- * Bridges real kernel64.wasm kwfex_wine_gva_* Linux MM exports into:
- *   - mode 1 ("mixed"):   H3 #111 Stage 1 zero-import resident Wasm
- *                         (kwfex_wine_win32u_blend.wasm, imports=[], instances=1)
- *   - mode 2 ("fastmem"): REAL Linux PTE contiguity & permission probe across
- *                         src/dst 4 KiB pages + HONEST Stage 2 compatibility
- *                         check (kernel64.wasm is memory64 while H3 #111's
- *                         pinned 18291548083 FastMem binary is wasm32 with
- *                         privateEnd=131072). NEVER relabels Mixed as FastMem!
+ * THUNK-FAULT-RESTART-1231:
+ *   - Preflights touched source reads and clipped destination reads/writes
+ *     strictly before first commit (mm.preflightReadSpan + mm.preflightWriteSpan).
+ *   - On a genuine required access error.PageFault recorded by kwfex_wine_gva_*
+ *     (NEVER from optional span probe, invalid range, overflow, noncanonical VA,
+ *     or staging limit), unwinds cleanly with ZERO post-fault stores and sets
+ *     bit 63 (WANT_PAGE_FAULT) so abi10_wine_gva.zig returns error.PageFault
+ *     without advancing RIP -> Linux handle_mm_fault -> same-RIP re-entry!
+ *   - Keeps separate counters: dispatchAttempts, pageFaultUnwinds,
+ *     sameRipRestarts, fastmemSpanHits, mixedStagingCalls, wasmBlendCommits,
+ *     x86FallbackCalls (0), invalidArgRejects, unsupportedRejects, internalErrors.
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -24,9 +27,11 @@ const KWFEX_WINE_BLEND_OK = 0;
 const KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED = 1;
 const KWFEX_WINE_BLEND_ERR_INVALID_ARG = 2;
 const KWFEX_WINE_BLEND_ERR_GUEST_FAULT = 3;
+const KWFEX_WINE_BLEND_ERR_INTERNAL = 4;
 const KWFEX_WINE_BLEND_MAGIC = 0x44424c4e;
 const KWFEX_WINE_BLEND_VERSION = 1;
 const KWFEX_WINE_BLEND_MAX_RECTS = 256;
+const WANT_PAGE_FAULT = 1n << 63n;
 const PAGE_SIZE = 4096n;
 const MASK64 = 0xffffffffffffffffn;
 
@@ -43,7 +48,6 @@ const stage2Bytes = readFileSync(stage2Path);
 const stage1Sha = createHash("sha256").update(stage1Bytes).digest("hex");
 const stage2Sha = createHash("sha256").update(stage2Bytes).digest("hex");
 
-// Inspect Stage 2 FastMem imports & memory type honestly without lying.
 const stage2Mod = new WebAssembly.Module(stage2Bytes);
 const stage2Imports = WebAssembly.Module.imports(stage2Mod);
 
@@ -53,6 +57,7 @@ const stage1Host = await stage1HostMod.createWineBlendWasmHost(stage1Bytes);
 function freshStats(label) {
   return {
     runtimeScope: "unkernel_abi10_up64_linux_live",
+    policy: "THUNK-FAULT-RESTART-1231",
     label,
     h3Stage1Sha256: stage1Sha,
     h3Stage2Sha256: stage2Sha,
@@ -65,16 +70,20 @@ function freshStats(label) {
     fastmemDirectViewReason:
       "kernel64.wasm uses memory64 while pinned H3 #111 artifact 18291548083 FastMem module is wasm32 (imports=[env.memory], privateEnd=131072)",
     writePreflightGranularity: "clipped_rows_only",
-    calls: 0,
-    hits: 0,
-    fallbacks: 0,
-    faults: 0,
-    rejects: 0,
-    variant8888: 0,
-    variant32: 0,
+    // Separate accounting (THUNK-FAULT-RESTART-1231)
+    dispatchAttempts: 0,
+    pageFaultUnwinds: 0,
+    sameRipRestarts: 0,
     fastmemProbeCalls: 0,
     fastmemSpanHits: 0,
-    mixedStagedFallbacks: 0,
+    mixedStagingCalls: 0,
+    wasmBlendCommits: 0,
+    x86FallbackCalls: 0,
+    invalidArgRejects: 0,
+    unsupportedRejects: 0,
+    internalErrors: 0,
+    variant8888: 0,
+    variant32: 0,
     highVaCalls: 0,
     gvaReadCalls: 0,
     gvaWriteCalls: 0,
@@ -85,16 +94,22 @@ function freshStats(label) {
     wasmCopiedBytes: 0,
     totalDispatchMs: 0,
     surfacePageTelemetry: [],
+    faultTrace: [],
   };
 }
 
 let stats = freshStats(runLabel);
 let stage1Base = stage1Host.getStats();
+let lastFaultKey = null;
 
 function toNum(v) {
   const b = typeof v === "bigint" ? v : BigInt(v);
   assert.ok(b >= 0n && b <= BigInt(Number.MAX_SAFE_INTEGER), `index out of range: ${b}`);
   return Number(b);
+}
+
+function hex64(v) {
+  return `0x${BigInt(v).toString(16)}`;
 }
 
 function decodeSurface(buf, off) {
@@ -156,13 +171,13 @@ function surfaceBounds(s) {
   let minVa, maxVa;
   if (s.stride > 0) {
     if (spanDown > MASK64 - s.bitsVa || rowBytes > MASK64 - (s.bitsVa + spanDown)) {
-      return { err: KWFEX_WINE_BLEND_ERR_GUEST_FAULT };
+      return { err: KWFEX_WINE_BLEND_ERR_INVALID_ARG };
     }
     minVa = s.bitsVa;
     maxVa = s.bitsVa + spanDown + rowBytes;
   } else {
     if (s.bitsVa < spanDown || rowBytes > MASK64 - s.bitsVa) {
-      return { err: KWFEX_WINE_BLEND_ERR_GUEST_FAULT };
+      return { err: KWFEX_WINE_BLEND_ERR_INVALID_ARG };
     }
     minVa = s.bitsVa - spanDown;
     maxVa = s.bitsVa + rowBytes;
@@ -176,6 +191,11 @@ function makeMm(kernel, memory, cpu) {
   const stageCap = Number(kernel.kwfex_wine_stage_cap_v1()) >>> 0;
 
   return {
+    preflightReadSpan(va, len) {
+      const length = len >>> 0;
+      if (length === 0) return 0;
+      return Number(kernel.kwfex_wine_gva_check_read_v1(cpu, BigInt(va), length)) >>> 0;
+    },
     preflightWriteSpan(va, len) {
       const length = len >>> 0;
       if (length === 0) return 0;
@@ -217,7 +237,7 @@ function makeMm(kernel, memory, cpu) {
   };
 }
 
-function inspectSurfacePages(kernel, memory, cpu, minVa, maxVa, writing) {
+function inspectSurfacePages(kernel, memory, cpu, minVa, maxVa) {
   const bufPtr = toNum(kernel.kwfex_wine_page_info_buf_v1());
   const firstPage = minVa & ~(PAGE_SIZE - 1n);
   const lastPage = (maxVa - 1n) & ~(PAGE_SIZE - 1n);
@@ -227,7 +247,7 @@ function inspectSurfacePages(kernel, memory, cpu, minVa, maxVa, writing) {
   let allBelow4g = true;
   let prevOff = null;
   for (let p = firstPage; p <= lastPage; p += PAGE_SIZE) {
-    const st = Number(kernel.kwfex_wine_gva_page_info_v1(cpu, p, writing ? 1 : 0)) >>> 0;
+    const st = Number(kernel.kwfex_wine_gva_page_info_v1(cpu, p, 0)) >>> 0;
     pages++;
     if (st !== 0) {
       allMapped = false;
@@ -251,22 +271,57 @@ function accumulateGva(kernel) {
   stats.gvaWriteBytes += Number(kernel.kwfex_wine_gva_write_bytes_v1());
 }
 
+function unwindIfPageFault(kernel, rip, reqVa, phase, attempt) {
+  const pending = Number(kernel.kwfex_wine_gva_pf_pending_v1()) !== 0;
+  if (!pending) return null;
+  const faultVa = BigInt(kernel.kwfex_wine_gva_pf_addr_v1());
+  const faultAccess = Number(kernel.kwfex_wine_gva_pf_access_v1()) === 1 ? "write" : "read";
+  stats.pageFaultUnwinds++;
+  lastFaultKey = `${hex64(rip)}:${hex64(reqVa)}`;
+  if (stats.faultTrace.length < 64) {
+    stats.faultTrace.push({
+      attempt,
+      event: "page_fault_unwind",
+      rip: hex64(rip),
+      reqVa: hex64(reqVa),
+      phase,
+      faultVa: hex64(faultVa),
+      faultAccess,
+      committed: false,
+    });
+  }
+  accumulateGva(kernel);
+  return WANT_PAGE_FAULT | BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+}
+
 function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
   const t0 = performance.now();
   const op = Number(opId) >>> 0;
   const mode = Number(modeFlags) >>> 0;
-  stats.calls++;
+  const rip = BigInt(kernel.kwfex_wine_gva_cur_rip_v1());
+  const attempt = ++stats.dispatchAttempts;
+  const callKey = `${hex64(rip)}:${hex64(reqVa)}`;
+  const isRestart = lastFaultKey !== null && lastFaultKey === callKey;
+  if (isRestart) {
+    stats.sameRipRestarts++;
+    lastFaultKey = null;
+  }
+
   if (op !== OP_WINE_DIB_BLEND_RECTS) {
-    stats.rejects++;
+    stats.invalidArgRejects++;
     return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
   }
+
   const mm = makeMm(kernel, memory, cpu);
   const reqRes = mm.readSpan(BigInt(reqVa), 136);
   if (reqRes.status !== 0) {
-    stats.faults++;
+    const pf = unwindIfPageFault(kernel, rip, reqVa, "read_req", attempt);
+    if (pf !== null) return pf;
+    stats.invalidArgRejects++;
     accumulateGva(kernel);
-    return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+    return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
   }
+
   const req = decodeReq(reqRes.bytes);
   if (
     req.magic !== KWFEX_WINE_BLEND_MAGIC ||
@@ -274,7 +329,7 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
     (req.variant !== 1 && req.variant !== 2) ||
     req.numRects > KWFEX_WINE_BLEND_MAX_RECTS
   ) {
-    stats.rejects++;
+    stats.invalidArgRejects++;
     accumulateGva(kernel);
     return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
   }
@@ -282,36 +337,36 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
   const dstB = surfaceBounds(req.dst);
   const srcB = surfaceBounds(req.src);
   if (dstB.err !== 0 || srcB.err !== 0) {
-    if (dstB.err === KWFEX_WINE_BLEND_ERR_GUEST_FAULT || srcB.err === KWFEX_WINE_BLEND_ERR_GUEST_FAULT) {
-      stats.faults++;
-    } else {
-      stats.rejects++;
-    }
+    stats.invalidArgRejects++;
     accumulateGva(kernel);
-    return BigInt(dstB.err || srcB.err);
+    return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
   }
 
-  // Reject overlapping same-surface VA spans pre-mutation.
+  // Explicitly unsupported pre-acceptance alias/overlap.
   if (dstB.minVa < srcB.maxVa && srcB.minVa < dstB.maxVa) {
-    stats.rejects++;
+    stats.unsupportedRejects++;
     accumulateGva(kernel);
     return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
+  }
+
+  // Exact noncanonical check (must return INVALID_ARG, NEVER synthetic error.PageFault!).
+  const CANONICAL_LIMIT = 0x0000800000000000n;
+  if (dstB.maxVa > CANONICAL_LIMIT || srcB.maxVa > CANONICAL_LIMIT) {
+    stats.invalidArgRejects++;
+    accumulateGva(kernel);
+    return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
   }
 
   if (req.dst.bitsVa > 0xffffffffn || req.src.bitsVa > 0xffffffffn) {
     stats.highVaCalls++;
   }
 
-  // Clipped-row destination write preflight is executed strictly BEFORE staging
-  // reads or mutating byte 0 via mm.preflightWriteSpan inside H3 #111's
-  // wine_win32u_wasm_host.mjs (WINE-COW-BOUNDARY-1231: an untouched RO/COW page
-  // outside the clipped rectangle must NOT force fallback!).
   let resultFlags = 0n;
   if (mode === 2) {
     stats.fastmemProbeCalls++;
-    // Read-only PTE & physical-contiguity telemetry (does not fail or poison gva_status).
-    const dstInfo = inspectSurfacePages(kernel, memory, cpu, dstB.minVa, dstB.maxVa, false);
-    const srcInfo = inspectSurfacePages(kernel, memory, cpu, srcB.minVa, srcB.maxVa, false);
+    // Optional read-only PTE contiguity telemetry: NEVER sets gva_pf_pending!
+    const dstInfo = inspectSurfacePages(kernel, memory, cpu, dstB.minVa, dstB.maxVa);
+    const srcInfo = inspectSurfacePages(kernel, memory, cpu, srcB.minVa, srcB.maxVa);
     if (stats.surfacePageTelemetry.length < 32) {
       stats.surfacePageTelemetry.push({
         variant: req.variant,
@@ -329,8 +384,8 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
         fallbackReason: stats.fastmemDirectViewReason,
       });
     }
-    // Honestly fall back to Stage 1 Mixed MM; NEVER relabel Mixed as FastMem!
-    resultFlags = 1n; // bit 0 = mixed_staged_fallback
+    // FastMem miss selects checked Mixed MM staging on the SAME Wasm component!
+    resultFlags = 1n;
   }
 
   const before = stage1Host.getStats();
@@ -339,21 +394,35 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
   stats.wasmCopiedBytes += (after.bytesRead - before.bytesRead) + (after.bytesWritten - before.bytesWritten);
   stats.totalDispatchMs += performance.now() - t0;
 
-  if (st === KWFEX_WINE_BLEND_OK) {
-    stats.hits++;
-    if (req.variant === 1) stats.variant8888++;
-    else if (req.variant === 2) stats.variant32++;
-    if (mode === 2) stats.mixedStagedFallbacks++;
-  } else if (st === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED) {
-    stats.fallbacks++;
-  } else if (st === KWFEX_WINE_BLEND_ERR_GUEST_FAULT) {
-    stats.faults++;
-  } else {
-    stats.rejects++;
+  if (st !== KWFEX_WINE_BLEND_OK) {
+    const pf = unwindIfPageFault(kernel, rip, reqVa, "wasm_host_preflight_or_stage", attempt);
+    if (pf !== null) return pf;
+    if (st === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED) stats.unsupportedRejects++;
+    else if (st === KWFEX_WINE_BLEND_ERR_INVALID_ARG) stats.invalidArgRejects++;
+    else stats.internalErrors++;
+    accumulateGva(kernel);
+    return BigInt(st === KWFEX_WINE_BLEND_ERR_GUEST_FAULT ? KWFEX_WINE_BLEND_ERR_INTERNAL : st);
+  }
+
+  stats.mixedStagingCalls++;
+  stats.wasmBlendCommits++;
+  if (req.variant === 1) stats.variant8888++;
+  else if (req.variant === 2) stats.variant32++;
+  if (isRestart && stats.faultTrace.length < 64) {
+    stats.faultTrace.push({
+      attempt,
+      event: "same_rip_restart_commit",
+      rip: hex64(rip),
+      reqVa: hex64(reqVa),
+      phase: "commit_complete",
+      faultVa: null,
+      faultAccess: null,
+      committed: true,
+    });
   }
 
   accumulateGva(kernel);
-  return (resultFlags << 32n) | BigInt(st >>> 0);
+  return (resultFlags << 32n) | BigInt(KWFEX_WINE_BLEND_OK);
 }
 
 function finalizeSnapshot() {
@@ -385,6 +454,7 @@ function snapshotAndReset(nextLabel, outPath) {
     writeFileSync(abs, `${JSON.stringify(snap, null, 2)}\n`);
   }
   stage1Base = stage1Host.getStats();
+  lastFaultKey = null;
   stats = freshStats(nextLabel || runLabel);
   return snap;
 }
@@ -398,11 +468,12 @@ process.on("exit", () => {
     writeFileSync(statsOut, `${JSON.stringify(snap, null, 2)}\n`);
   }
   process.stderr.write(
-    `Z2_ABI10_WINE_HOST label=${snap.label} calls=${snap.calls} hits=${snap.hits} ` +
-    `v8888=${snap.variant8888} v32=${snap.variant32} faults=${snap.faults} rejects=${snap.rejects} ` +
+    `Z2_ABI10_WINE_HOST label=${snap.label} attempts=${snap.dispatchAttempts} ` +
+    `pf_unwinds=${snap.pageFaultUnwinds} same_rip_restarts=${snap.sameRipRestarts} ` +
+    `mixed_staging=${snap.mixedStagingCalls} commits=${snap.wasmBlendCommits} ` +
+    `x86_fb=${snap.x86FallbackCalls} v8888=${snap.variant8888} v32=${snap.variant32} ` +
+    `invalid=${snap.invalidArgRejects} unsupported=${snap.unsupportedRejects} ` +
     `fm_probes=${snap.fastmemProbeCalls} fm_hits=${snap.fastmemSpanHits} ` +
-    `mixed_fb=${snap.mixedStagedFallbacks} high_va=${snap.highVaCalls} ` +
-    `gva_r=${snap.gvaReadBytes} gva_w=${snap.gvaWriteBytes} chunks=${snap.stageChunkCrossings} ` +
-    `ms=${snap.totalDispatchMs}\n`,
+    `high_va=${snap.highVaCalls} ms=${snap.totalDispatchMs}\n`,
   );
 });

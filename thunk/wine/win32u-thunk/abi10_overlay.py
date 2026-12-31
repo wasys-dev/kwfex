@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Apply the opt-in Wine win32u ABI 10 GuestVA overlay to a disposable
-pinned unkernel checkout strictly under RUNNER_TEMP."""
+pinned unkernel checkout strictly under RUNNER_TEMP.
+
+THUNK-FAULT-RESTART-1231:
+  Intercepts ONLY the private CPUID leaf inside src/x64/decode.zig execInsn
+  (which returns c.Error!c.Exit), keeping ctrl.execCpuid untouched so a
+  genuine error.PageFault unwinds without advancing RIP and restarts cleanly
+  after Linux x86_do_user_fault / handle_mm_fault!
+"""
 from pathlib import Path
 import os
 import subprocess
@@ -49,18 +56,16 @@ def main() -> None:
         '    _ = addHarnesses(b, hl, "kwemu-harness", harness_a64);',
     )
 
-    ctrl_path = root / "src/x64/ctrl.zig"
-    anchor = "pub fn execCpuid(s: c.St) c.Exit {\n"
-    hook = """pub fn execCpuid(s: c.St) c.Exit {
-    if (!c.smp and s.r.is_compat == 0 and
-        s.r.gpr[c.RAX] == 0x40004b57 and s.r.gpr[c.RCX] == 0x4b564b32 and
-        s.r.gpr[c.RBX] == 4)
-    {
-        @import("kwfex_wine_gva.zig").submit(s);
-        return .next;
-    }
+    decode_path = root / "src/x64/decode.zig"
+    decode_anchor = "            0xa2 => return ctrl.execCpuid(s),\n"
+    decode_hook = """            0xa2 => return if (!c.smp and s.r.is_compat == 0 and
+                s.r.gpr[c.RAX] == 0x40004b57 and s.r.gpr[c.RCX] == 0x4b564b32 and
+                s.r.gpr[c.RBX] == 4)
+                @import("kwfex_wine_gva.zig").submit(s)
+            else
+                ctrl.execCpuid(s),
 """
-    replace_once(ctrl_path, anchor, hook)
+    replace_once(decode_path, decode_anchor, decode_hook)
 
     (root / "src/x64/kwfex_wine_gva.zig").write_text(
         (Path(__file__).parent / "abi10_wine_gva.zig").read_text()

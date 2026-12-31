@@ -26,11 +26,16 @@ if [[ "$output" == *vmlinux.unstripped && "$relocatable" == 0 ]]; then
     --export=kwfex_wine_stage_cap_v1 \
     --export=kwfex_wine_page_info_buf_v1 \
     --export=kwfex_wine_gva_reset_v1 \
+    --export=kwfex_wine_gva_check_read_v1 \
     --export=kwfex_wine_gva_copy_from_v1 \
     --export=kwfex_wine_gva_copy_to_v1 \
     --export=kwfex_wine_gva_check_write_v1 \
     --export=kwfex_wine_gva_page_info_v1 \
     --export=kwfex_wine_gva_last_status_v1 \
+    --export=kwfex_wine_gva_pf_pending_v1 \
+    --export=kwfex_wine_gva_pf_addr_v1 \
+    --export=kwfex_wine_gva_pf_access_v1 \
+    --export=kwfex_wine_gva_cur_rip_v1 \
     --export=kwfex_wine_gva_read_calls_v1 \
     --export=kwfex_wine_gva_write_calls_v1 \
     --export=kwfex_wine_gva_fault_calls_v1 \
