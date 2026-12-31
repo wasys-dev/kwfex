@@ -123,6 +123,7 @@ class MockHost {
     this.tlbValid = 1;
     this.lastStatus = 0;
     this.cCalls = 0;
+    this.bindCalls = 0;
     this.checkWriteCalls = 0;
     this.storeCalls = 0;
     const dv = new DataView(this.memory.buffer);
@@ -179,9 +180,9 @@ class MockHost {
   }
   imports(isZ3, includeCheckWrite = false) {
     const r = {
-      tlb_r_base: () => this.tlbRBase,
-      tlb_w_base: () => this.tlbWBase,
-      tlb_valid: () => this.tlbValid,
+      tlb_r_base: () => { this.bindCalls++; return this.tlbRBase; },
+      tlb_w_base: () => { this.bindCalls++; return this.tlbWBase; },
+      tlb_valid: () => { this.bindCalls++; return this.tlbValid; },
       load_u8: (va) => this._ld1(va),
       load_u16: (va) => { this._ld1(va); return 0; },
       load_u32: (va) => { this._ld1(va); return 0; },
@@ -353,6 +354,29 @@ for (const cfg of [
     c2Compat[cfg.name].statsAfterRun0to7 = statsAfter;
     inst.exports.kwfex_inline_reset_stats();
     assert.equal(u64(inst.exports.kwfex_inline_stats(0)), 0n, `${cfg.name} reset_stats zeroes counter 0`);
+
+    /* Z3 #115 @ 436fe21a (18316608008) cached TLB binding: ZERO bindCalls & ZERO cCalls inside dispatch! */
+    assert.equal(typeof inst.exports.kwfex_inline_bind_tlb, "function", `${cfg.name} missing kwfex_inline_bind_tlb`);
+    assert.equal(typeof inst.exports.kwfex_inline_unbind_tlb, "function", `${cfg.name} missing kwfex_inline_unbind_tlb`);
+    inst.exports.kwfex_inline_bind_tlb(host.tlbRBase, host.tlbWBase, 1);
+    host.writeBytes(DST_VA, dstInit);
+    host.bindCalls = 0; host.cCalls = 0;
+    assert.equal(fnBlend(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), 0, `${cfg.name} bind_tlb blend_8888 ok`);
+    assert.equal(host.bindCalls, 0, `${cfg.name} bind_tlb blend_8888 ZERO bindCalls`);
+    assert.equal(host.cCalls, 0, `${cfg.name} bind_tlb blend_8888 ZERO cCalls`);
+    assert.equal(sha256(host.readBytes(DST_VA, BYTES)), expBlend, `${cfg.name} bind_tlb blend_8888 parity`);
+    host.writeBytes(DST_VA, dstInit);
+    host.bindCalls = 0; host.cCalls = 0;
+    assert.equal(fnBlend32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, 16, 8, 0, 8, 8, 8, 173, 1), 0, `${cfg.name} bind_tlb blend_32 ok`);
+    assert.equal(host.bindCalls, 0, `${cfg.name} bind_tlb blend_32 ZERO bindCalls`);
+    assert.equal(host.cCalls, 0, `${cfg.name} bind_tlb blend_32 ZERO cCalls`);
+    assert.equal(sha256(host.readBytes(DST_VA, BYTES)), expBlend32, `${cfg.name} bind_tlb blend_32 parity`);
+    /* unbind_tlb clears cache -> subsequent call re-queries host binding imports! */
+    inst.exports.kwfex_inline_unbind_tlb();
+    host.bindCalls = 0; host.cCalls = 0;
+    assert.equal(fnBlend(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), 0, `${cfg.name} post-unbind blend_8888 ok`);
+    assert.ok(host.bindCalls > 0, `${cfg.name} unbind_tlb cleared cache (bindCalls > 0)`);
+    assert.equal(host.cCalls, 0, `${cfg.name} post-unbind warm TLB still 0 cCalls`);
 
     /* Negative safety checks on Z3-lowered zero-TLB Wine binaries (exact <0 fault codes from Z3 18311334910!). */
     const hCow = new MockHost({ isMemory64: cfg.isMem64, shared: true });
@@ -542,11 +566,17 @@ if (z3WpUp64Path && z3WpUp32Path) {
       assert.ok(h.checkWriteCalls > 0, `${cfg.name} check_write resolved cold pages`);
       assert.equal(h.storeCalls, 0, `${cfg.name} 0 dummy store calls`);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), expBlend, `${cfg.name} cold writable blend_8888 parity`);
-      /* Warm retry: 0 check_write calls! */
-      h.checkWriteCalls = 0; h.writeBytes(DST_VA, dstInit);
+      /* Warm retry with bind_tlb: 0 check_write calls AND 0 bindCalls AND 0 cCalls! */
+      assert.equal(typeof inst.exports.kwfex_inline_bind_tlb, "function", `${cfg.name} missing kwfex_inline_bind_tlb`);
+      assert.equal(typeof inst.exports.kwfex_inline_unbind_tlb, "function", `${cfg.name} missing kwfex_inline_unbind_tlb`);
+      inst.exports.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+      h.checkWriteCalls = 0; h.bindCalls = 0; h.cCalls = 0; h.writeBytes(DST_VA, dstInit);
       assert.equal(inst.exports.kwfex_z3e_blend_32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, 16, 8, 0, 8, 8, 8, 173, 1), 0);
       assert.equal(h.checkWriteCalls, 0, `${cfg.name} warm blend_32 0 check_write calls`);
+      assert.equal(h.bindCalls, 0, `${cfg.name} bind_tlb warm blend_32 0 bindCalls`);
+      assert.equal(h.cCalls, 0, `${cfg.name} bind_tlb warm blend_32 0 cCalls`);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), expBlend32, `${cfg.name} warm blend_32 parity`);
+      inst.exports.kwfex_inline_unbind_tlb();
     }
     /* 2. Genuine COW-RO dst row k STILL returns -5 with 0 partial writes & parent untouched -> restart byte-exact! */
     {
@@ -579,16 +609,16 @@ if (z3WpUp64Path && z3WpUp32Path) {
       assert.equal(h.storeCalls, 0, `${cfg.name} code_flag 0 direct/dummy stores`);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} code_flag zero_partial_writes`);
     }
-    wpChecks.push(`${cfg.name}:13_imports+layout10=1+cold_resolve_inplace+cow_ro(-5)_restart+code_flag(-6)_before_check_write`);
+    wpChecks.push(`${cfg.name}:13_imports+layout10=1+bind_tlb_0_calls+cold_resolve_inplace+cow_ro(-5)_restart+code_flag(-6)_before_check_write`);
   }
   console.log(`Z3E_WRITE_PROBE_OK=1 checks=${wpChecks.length}`);
 }
 
 const rep = {
-  schema: "kwfex.wine-group-e-z3.v3",
+  schema: "kwfex.wine-group-e-z3.v4",
   evidenceLabel: "v8_mock_tlb_microbench_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18312378713,
+  pinnedZ3ArtifactId: 18316608008,
   warmupIters: WARMUP,
   timedIters: ITERS,
   checks,
