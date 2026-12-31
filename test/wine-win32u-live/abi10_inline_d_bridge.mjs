@@ -592,52 +592,76 @@ export function createWineInlineDDispatcher({
     if (typeof ex.kwfex_guestva_reset_fault === "function") ex.kwfex_guestva_reset_fault();
     if (typeof ex.kwfex_inline_reset_stats === "function") ex.kwfex_inline_reset_stats();
 
-    let status;
-    if (mode === "z3e") {
-      assert.ok(z3eArgs, "z3e mode requires z3eArgs");
-      if (variant === KWFEX_WINE_VARIANT_32) {
-        if (typeof ex.kwfex_z3e_blend_32 !== "function") {
-          stats.z3eUnsupportedV32Fallbacks++;
-          return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, reason: "z3e_missing_blend_32", layout };
-        }
-        status = ex.kwfex_z3e_blend_32(
-          u64(dstBitsVa),
-          u64(srcBitsVa),
-          z3eArgs.w | 0,
-          z3eArgs.h | 0,
-          (z3eArgs.dStride ?? z3eArgs.stride) | 0,
-          (z3eArgs.sStride ?? z3eArgs.stride) | 0,
-          (z3eArgs.rShift ?? 16) | 0,
-          (z3eArgs.gShift ?? 8) | 0,
-          (z3eArgs.bShift ?? 0) | 0,
-          (z3eArgs.rLen ?? 8) | 0,
-          (z3eArgs.gLen ?? 8) | 0,
-          (z3eArgs.bLen ?? 8) | 0,
-          z3eArgs.constAlpha & 0xff,
-          z3eArgs.alphaFmt & 0xff,
-        ) | 0;
+    // Z3 #115 @ 436fe21a (18316608008) / H3 #111 @ 85d96ad9 (18316583388):
+    // bind validated TLB bases once per dispatch when exported, eliminating
+    // per-access tlb_r_base/tlb_w_base/tlb_valid host calls (always unbound in finally!).
+    const canBindTlb =
+      requireModeD &&
+      typeof ex.kwfex_inline_bind_tlb === "function" &&
+      typeof ex.kwfex_inline_unbind_tlb === "function";
+    if (canBindTlb) {
+      const ok = validateBinding(active);
+      if (ok) {
+        stats.tlbValid++;
+        const rBase = u64(active.kernel.kwfex_inline_tlb_read_base_v1(active.cpu));
+        const wBase = u64(active.kernel.kwfex_inline_tlb_write_base_v1(active.cpu));
+        ex.kwfex_inline_bind_tlb(rBase, wBase, 1);
       } else {
-        status = ex.kwfex_z3e_blend_8888(
-          u64(dstBitsVa),
-          u64(srcBitsVa),
-          z3eArgs.w | 0,
-          z3eArgs.h | 0,
-          z3eArgs.stride | 0,
-          z3eArgs.constAlpha & 0xff,
-          z3eArgs.alphaFmt & 0xff,
-          z3eArgs.srcCompression >>> 0,
-        ) | 0;
+        stats.tlbInvalid++;
+        ex.kwfex_inline_bind_tlb(0n, 0n, 0);
       }
-    } else {
-      assert.ok(reqBytes && reqBytes.byteLength === 136, "reqBytes must be exact 136-byte V1 request");
-      const priv = new Uint8Array(ex.memory.buffer);
-      const reqPtr = toIndex(ex.kwfex_wbi_req_ptr(), "kwfex_wbi_req_ptr");
-      priv.set(reqBytes, reqPtr);
-      if (rectsBytes && rectsBytes.byteLength > 0) {
-        const rectsPtr = toIndex(ex.kwfex_wbi_rects_ptr(), "kwfex_wbi_rects_ptr");
-        priv.set(rectsBytes, rectsPtr);
+    }
+
+    let status;
+    try {
+      if (mode === "z3e") {
+        assert.ok(z3eArgs, "z3e mode requires z3eArgs");
+        if (variant === KWFEX_WINE_VARIANT_32) {
+          if (typeof ex.kwfex_z3e_blend_32 !== "function") {
+            stats.z3eUnsupportedV32Fallbacks++;
+            return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, reason: "z3e_missing_blend_32", layout };
+          }
+          status = ex.kwfex_z3e_blend_32(
+            u64(dstBitsVa),
+            u64(srcBitsVa),
+            z3eArgs.w | 0,
+            z3eArgs.h | 0,
+            (z3eArgs.dStride ?? z3eArgs.stride) | 0,
+            (z3eArgs.sStride ?? z3eArgs.stride) | 0,
+            (z3eArgs.rShift ?? 16) | 0,
+            (z3eArgs.gShift ?? 8) | 0,
+            (z3eArgs.bShift ?? 0) | 0,
+            (z3eArgs.rLen ?? 8) | 0,
+            (z3eArgs.gLen ?? 8) | 0,
+            (z3eArgs.bLen ?? 8) | 0,
+            z3eArgs.constAlpha & 0xff,
+            z3eArgs.alphaFmt & 0xff,
+          ) | 0;
+        } else {
+          status = ex.kwfex_z3e_blend_8888(
+            u64(dstBitsVa),
+            u64(srcBitsVa),
+            z3eArgs.w | 0,
+            z3eArgs.h | 0,
+            z3eArgs.stride | 0,
+            z3eArgs.constAlpha & 0xff,
+            z3eArgs.alphaFmt & 0xff,
+            z3eArgs.srcCompression >>> 0,
+          ) | 0;
+        }
+      } else {
+        assert.ok(reqBytes && reqBytes.byteLength === 136, "reqBytes must be exact 136-byte V1 request");
+        const priv = new Uint8Array(ex.memory.buffer);
+        const reqPtr = toIndex(ex.kwfex_wbi_req_ptr(), "kwfex_wbi_req_ptr");
+        priv.set(reqBytes, reqPtr);
+        if (rectsBytes && rectsBytes.byteLength > 0) {
+          const rectsPtr = toIndex(ex.kwfex_wbi_rects_ptr(), "kwfex_wbi_rects_ptr");
+          priv.set(rectsBytes, rectsPtr);
+        }
+        status = ex.kwfex_wbi_dispatch_req(u64(dstBitsVa), u64(srcBitsVa)) >>> 0;
       }
-      status = ex.kwfex_wbi_dispatch_req(u64(dstBitsVa), u64(srcBitsVa)) >>> 0;
+    } finally {
+      if (canBindTlb) ex.kwfex_inline_unbind_tlb();
     }
 
     const gvaFault = typeof ex.kwfex_guestva_fault_code === "function" ? ex.kwfex_guestva_fault_code() >>> 0 : 0;

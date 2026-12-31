@@ -34,12 +34,12 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ 436fa37c Wine 11.0 inline C/D/Z3E/Z3E_WP Wasm artifact (18312398100)
+      - name: Download pinned H3 #111 @ 85d96ad9 Wine 11.0 inline C/D/Z3E/Z3E_WP Wasm artifact (18316583388)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52923964215'
-          name: wine-win32u-inline-cd-f23c36243092664628ae67f33a0acba2ecfc2165
+          run-id: '52935768469'
+          name: wine-win32u-inline-cd-99dd9ec722dae9ba0793291870cbda7905a56678
           path: inputs/h3-inline-cd
 
       - name: Verify V1 wire contract layout, C2 #118 inline D/Z3E bridge contract & build PE, providers, and GVA fault probe
@@ -915,8 +915,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52923964215'
-          name: wine-win32u-inline-cd-f23c36243092664628ae67f33a0acba2ecfc2165
+          run-id: '52935768469'
+          name: wine-win32u-inline-cd-99dd9ec722dae9ba0793291870cbda7905a56678
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -966,7 +966,7 @@ jobs:
             --pe "$PWD/inputs/pe/alphablend_probe.exe"
 
           for arm in c d0 z3e z3e_wp; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18312398100) + real fork-COW probe ==="
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18316583388) + real fork-COW probe ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -1026,8 +1026,8 @@ jobs:
             const summary = {
               schema: "z2.abi10.live_wine_inline_d.summary.v1",
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18312398100,
-              z3Artifact: 18312378713,
+              h3Artifact: 18316583388,
+              z3Artifact: 18316608008,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: true,
               pe,

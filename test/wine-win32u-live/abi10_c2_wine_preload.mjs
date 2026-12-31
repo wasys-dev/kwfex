@@ -93,7 +93,7 @@ function buildReport(label) {
     schema: "z2.abi10.live_wine_c2.stats.v1",
     runtimeScope: "unkernel_abi10_up64_linux_live",
     c2KernelRef: "89c82ff2 (18316168022)",
-    h3ArtifactRef: "436fa37c (18312398100)",
+    h3ArtifactRef: "85d96ad9 (18316583388)",
     arm,
     label,
     mode: s.mode,
@@ -177,11 +177,9 @@ function decodeReq(buf) {
 }
 
 function rowStartVa(surf, x, y) {
-  const stride = BigInt(surf.stride);
-  const rowOff = stride < 0n
-    ? BigInt(surf.height - 1) * (-stride) + BigInt(y) * stride
-    : BigInt(y) * stride;
-  return BigInt.asUintN(64, surf.bitsVa + rowOff + BigInt(x) * 4n);
+  // Wine 11.0 bits_va ALREADY points to row 0 for BOTH top-down (+stride)
+  // and bottom-up (-stride) DIBs (e.g. 0x7fffff433f00 with stride=-256, h=64).
+  return BigInt.asUintN(64, surf.bitsVa + BigInt(y) * BigInt(surf.stride) + BigInt(x) * 4n);
 }
 
 function clipRect(req, r) {
