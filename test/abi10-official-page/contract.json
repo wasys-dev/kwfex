@@ -114,9 +114,11 @@
     "frozenBundleHasFlavour": "proton-x86_64",
     "frozenBundleWineInventory": {
       "status": "present in immutable #91 wine-opt.ext4; a live official-page ARM64 bind mount can shadow this disk",
-      "inventoryRunId": "52880264292",
-      "inventoryJobId": "163706994556",
-      "inventoryArtifactId": "18295665170",
+      "inventoryRunId": "52817083327",
+      "inventoryJobId": "163493131111",
+      "inventoryArtifactId": "18270370386",
+      "inventoryArtifactName": "abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186",
+      "inventoryArtifactSha256": "4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b",
       "immutableDiskArtifactId": "18270370386",
       "presentWineTrees": [
         {
@@ -132,7 +134,8 @@
       ],
       "runtimePageBindMount": "/home/user/.local/share/kw-wine/wine-<ARM_ID> mounted on /opt/wine",
       "runtimeRule": "Do not infer missing bundle content from a live ARM64 bind mount; unmount or avoid that bind before selecting an x86 flavour.",
-      "verifiedX86Elf": "/opt/wine/proton-x86_64/files/lib/wine/x86_64-unix/ntdll.so"
+      "verifiedX86Elf": "/opt/wine/proton-x86_64/files/lib/wine/x86_64-unix/ntdll.so",
+      "verifiedWow64Elf": "/opt/wine/wow64/lib/wine/x86_64-unix/ntdll.so"
     },
     "protonX8664DataOverlay": {
       "producerPullRequest": 113,

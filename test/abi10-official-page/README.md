@@ -7,6 +7,7 @@ This entry reuses the immutable ABI 10 assets from kwfex PR #91 and the official
 - Upstream: `242405bba3ba617b63044c03e6d7d8ce53bf82f1` (ABI 10).
 - CPU artifact: run `52771126678`, artifact `18250663215`, `UP` kernels from the same upstream pin.
 - Frozen bundle: PR #91, commit `5818e352938ab3672dcca3afe51a74030d5cd82c`, run `52817083327`, artifact `18270370386`, digest `sha256:4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b`.
+- Its inventory is from job `163493131111`: immutable `wine-opt.ext4` contains GE-Proton 11-20 (`/opt/wine/proton-x86_64`, 1,581 MiB) and `wow64` (`/opt/wine/wow64`, 530 MiB). Do not infer absence from the later ARM64 runtime bind mounted at `/opt/wine`.
 - The earlier #91 bundle `18263729044` (run `52806943942`) is superseded and not consumed. Its artifact digest is recorded in `contract.json`.
 - Z2's read-only ABI 10 validator is pinned to `wasys@5a7c21213a81c88c4e3b17be309466998909e0a5`, artifact `18248628645`.
 
@@ -70,6 +71,8 @@ gh workflow run abi10-official-page.yml \
 The immutable #91 `wine-opt.ext4` already contains the x86 Wine trees: GE-Proton 11-20 (`/opt/wine/proton-x86_64`, 1,581 MiB) and `wow64` (530 MiB). The old live probe saw only the page's ARM64 application tree because that bind mount covered `/opt/wine`; it did not establish that the immutable disk lacked x86 Wine. The contract now records the bundle inventory separately from the active page mount.
 
 Z3 #113 (`22b3de4b083ab3ec4434bc06fc7e095ee277da20`, run `52880264292`) provides the separate writable Proton-x64 data image. The descriptor is artifact `18295665170` (`sha256:ffa84807a931867b05b0d5d3f297bd9c42a47c84505b8ffb95aa98e7406430fa`); `proton-x64-data.img.zst` is artifact `18294957493` (`sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e`). The explicit `proton_x64_overlay=true` dispatch validates both artifact records and the descriptor's compressed-file checksum, then supplies the overlay to the same-page Z3 runner. The ARM64 official page bind mount remains separate and is not presented as x86 Wine.
+
+For a distinct Wine 11 `wow64` lane from frozen #91, dispatch the same pinned Z3 consumer with `proton_x64_overlay=false`. The runner verifies the x86-64 `wow64` Unix `ntdll.so`, remounts the existing read-only `kwwine` disk at `/opt/wine` only when the official ARM64 page mount masks it, then invokes the consumer in that same page VM with `kw-wine-env wow64`. This lane does not consume the #113 overlay and must be recorded as `wow64`, not as GE-Proton `proton-x86_64` or an ARM64 comparison.
 
 After the app page has created the VM, generate the safe guest command for the consumer's program and call it through that same page instance:
 

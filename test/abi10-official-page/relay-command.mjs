@@ -45,7 +45,11 @@ const output = {
 		comparison: "both x86 arms must use the same flavour, Wine/DXVK assets, ICD, and relay",
 	},
 	frozenBundleInventory: {
+		runId: "52817083327",
+		jobId: "163493131111",
 		artifactId: "18270370386",
+		artifactName: "abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186",
+		artifactSha256: "4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b",
 		protonX8664: "present under immutable GE-Proton11-20 wine-opt.ext4 (1,581 MiB)",
 		wow64: "present under immutable wine-opt.ext4 (530 MiB)",
 		caveat: "a live page ARM64 bind mount can shadow these files; that runtime view is not the frozen bundle inventory",

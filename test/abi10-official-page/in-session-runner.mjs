@@ -174,6 +174,29 @@ async function prepareOfficialWineApp(page, relay, outFile, flavour) {
 	throw new Error(evidence.error);
 }
 
+async function prepareWow64DesktopRelay(relay, outFile) {
+	const started = Date.now();
+	const expectedElf = "/opt/wine/wow64/lib/wine/x86_64-unix/ntdll.so";
+	const evidence = { entry: "frozen-91-wow64-desktop-relay", flavour: "wow64", expectedElf, stages: [] };
+	const command = [
+		"set -eu",
+		"wine_dev=$(sudo -n blkid -L kwwine)",
+		"test -n \"$wine_dev\"",
+		"if ! test -e " + shellQuote(expectedElf) + "; then if mountpoint -q /opt/wine; then sudo -n umount /opt/wine; fi; sudo -n mkdir -p /opt/wine; sudo -n mount -o ro \"$wine_dev\" /opt/wine; fi",
+		"test -e " + shellQuote(expectedElf),
+		"readelf -h " + shellQuote(expectedElf) + " | grep -F 'Advanced Micro Devices X86-64'",
+		"printf 'C3_WOW64_FROZEN91_READY\\nWINE_OPT_SOURCE=%s\\n' \"$(findmnt -no SOURCE /opt/wine)\"",
+	].join("; ");
+	const result = await relay.exec(command, { timeoutMs: 120_000 });
+	evidence.stages.push({ name: "mount-and-identity", exitCode: result.exitCode, elapsedMs: result.elapsedMs, stdout: result.stdout, stderr: result.stderr });
+	evidence.elapsedMs = Date.now() - started;
+	evidence.ready = result.exitCode === 0 && result.stdout.includes("C3_WOW64_FROZEN91_READY");
+	evidence.wineOptSource = result.stdout.match(/^WINE_OPT_SOURCE=(.*)$/m)?.[1]?.trim() ?? "unknown";
+	writeFileSync(outFile, JSON.stringify(evidence, null, 2) + "\n");
+	if (!evidence.ready) throw new Error("frozen #91 wow64 desktop relay is unavailable: " + (result.stderr || result.stdout));
+	return evidence;
+}
+
 async function prepareProtonX64DesktopRelay(relay, outFile, hostOverlayPath, expectedSha256) {
 	if (!hostOverlayPath || !/^[0-9a-f]{64}$/.test(String(expectedSha256 ?? ""))) {
 		throw new Error("pinned #113 Proton-x64 overlay path and compressed SHA-256 are required");
@@ -391,6 +414,8 @@ async function runOne(runIndex) {
 		);
 		x64PrefixPath = wineSetup.prefixPath;
 		x64OverlayMountPath = wineSetup.guestMount;
+	} else if (kind === "z3" && flavour === "wow64") {
+		wineSetup = await prepareWow64DesktopRelay(relay, resolve(runDir, "wow64-desktop-relay.json"));
 	} else {
 		wineSetup = await prepareOfficialWineApp(page, relay, resolve(runDir, "official-wine-app-setup.json"), flavour);
 	}
