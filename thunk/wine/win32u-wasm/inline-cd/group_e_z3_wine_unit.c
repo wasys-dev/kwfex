@@ -121,8 +121,15 @@ typedef struct {
  * negative fault codes (-1 UNMAPPED, -2 PROT, -3 OVERFLOW, -5 COW_RO/cold,
  * -6 code_flag=1<<63) with zero dst bytes mutated! */
 static inline int32_t z3e_preflight_read_rows(uint64_t va_row0, int32_t row_bytes, int32_t h, int32_t stride) {
-  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
-    return gva_preflight_read_span(va_row0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
+  if (h > 0 && row_bytes > 0) {
+    const int64_t s64 = (int64_t)stride;
+    const int64_t abs_s = (s64 >= 0) ? s64 : -s64;
+    if (abs_s >= (int64_t)row_bytes && abs_s - (int64_t)row_bytes <= 4095) {
+      const uint64_t off_total = (uint64_t)(int64_t)(h - 1) * (uint64_t)abs_s;
+      const uint64_t span = off_total + (uint64_t)(uint32_t)row_bytes;
+      if (s64 >= 0) return gva_preflight_read_span(va_row0, span);
+      if (va_row0 >= off_total) return gva_preflight_read_span(va_row0 - off_total, span);
+    }
   }
   for (int32_t y = 0; y < h; ++y) {
     const uint64_t va = va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
@@ -133,8 +140,15 @@ static inline int32_t z3e_preflight_read_rows(uint64_t va_row0, int32_t row_byte
 }
 
 static inline int32_t z3e_preflight_write_rows(uint64_t va_row0, int32_t row_bytes, int32_t h, int32_t stride) {
-  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
-    return gva_preflight_write_span(va_row0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
+  if (h > 0 && row_bytes > 0) {
+    const int64_t s64 = (int64_t)stride;
+    const int64_t abs_s = (s64 >= 0) ? s64 : -s64;
+    if (abs_s >= (int64_t)row_bytes && abs_s - (int64_t)row_bytes <= 4095) {
+      const uint64_t off_total = (uint64_t)(int64_t)(h - 1) * (uint64_t)abs_s;
+      const uint64_t span = off_total + (uint64_t)(uint32_t)row_bytes;
+      if (s64 >= 0) return gva_preflight_write_span(va_row0, span);
+      if (va_row0 >= off_total) return gva_preflight_write_span(va_row0 - off_total, span);
+    }
   }
   for (int32_t y = 0; y < h; ++y) {
     const uint64_t va = va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
