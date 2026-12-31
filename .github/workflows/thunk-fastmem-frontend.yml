@@ -723,14 +723,11 @@ jobs:
             "$out/portable-over-auto-simd-marked.wasm" "$out" \
             "$out/guestva-atomics-marked.wasm"
           atomic_prefix="$out/guestva-c1-atomics-mode-d-"
-          wasm2wat --enable-memory64 --enable-multi-memory \
-            "${atomic_prefix}up64.wasm" -o "${atomic_prefix}up64.wat"
-          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory \
-            "${atomic_prefix}up64_shared.wasm" -o "${atomic_prefix}up64_shared.wat"
-          wasm2wat --enable-multi-memory \
-            "${atomic_prefix}up32.wasm" -o "${atomic_prefix}up32.wat"
-          wasm2wat --enable-threads --enable-multi-memory \
-            "${atomic_prefix}up32_shared.wasm" -o "${atomic_prefix}up32_shared.wat"
+          for variant in up64 up64_shared up32 up32_shared; do
+            wasm-validate --enable-all "${atomic_prefix}${variant}.wasm"
+            wasm2wat --enable-all --generate-names \
+              "${atomic_prefix}${variant}.wasm" -o "${atomic_prefix}${variant}.wat"
+          done
           for wat in "${atomic_prefix}up64_shared.wat" "${atomic_prefix}up32_shared.wat"; do
             for token in 'i32\.atomic\.load' 'i64\.atomic\.load' \
               'i32\.atomic\.store' 'i64\.atomic\.store' \
