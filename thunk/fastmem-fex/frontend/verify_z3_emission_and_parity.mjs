@@ -1756,7 +1756,30 @@ function parityFor(input, bytes) {
   const cFirst = run(cHost, cInstance);
   const cSecond = run(cHost, cInstance);
   const d64Before = d64Host.loadCalls + d64Host.storeCalls;
-  const d64First = run(d64Host, d64Instance);
+  let d64First;
+  try {
+    d64First = run(d64Host, d64Instance);
+  } catch (error) {
+    if (input === "wine-auto-hoist-simd") {
+      const unmapped = /unmapped mock GuestVA 0x([0-9a-f]+)/i.exec(
+        String(error?.message ?? error));
+      if (unmapped) {
+        const address = BigInt(`0x${unmapped[1]}`);
+        const owner = [...d64Host.pages.entries()].find(([, entry]) =>
+          address >= entry.host && address < entry.host + PAGE);
+        if (owner) {
+          const [guestPage, entry] = owner;
+          console.error(
+            `C1_Z3_V64_BACKING_OFFSET_MISROUTE=CONFIRMED ` +
+            `resolver_address=0x${address.toString(16)} ` +
+            `backing_base=0x${entry.host.toString(16)} ` +
+            `owner_guest_page=0x${guestPage.toString(16)} ` +
+            "mode=UP64-D expected=backing-memory-access");
+        }
+      }
+    }
+    throw error;
+  }
   const d64AfterFirst = d64Host.loadCalls + d64Host.storeCalls;
   const d64Second = run(d64Host, d64Instance);
   const d32Before = d32Host.loadCalls + d32Host.storeCalls;
