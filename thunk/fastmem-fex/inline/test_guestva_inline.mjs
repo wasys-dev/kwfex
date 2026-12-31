@@ -793,6 +793,10 @@ try {
     mode: "D",
     privateMemIdx: 1,
     backingMemIdx: 0,
+    backingModule: DEFAULT_TLB_LAYOUT.backing_import_module,
+    backingName: DEFAULT_TLB_LAYOUT.backing_import_name,
+    isMem64: true,
+    isShared: false,
     inlineHelperDefIdxs: [], /* forbid every function from touching backing! */
   });
 } catch (e) {
