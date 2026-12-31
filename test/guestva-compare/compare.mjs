@@ -132,7 +132,7 @@ function parseFexBaseline(root) {
 					x86FallbackEvidence: "not separately instrumented in this artifact",
 					genuineInlinePagedHits: { value: null, reason: "#96 has no direct inline-page counter" },
 					checkedCrossings: { value: null, reason: "#96 logs GuestVA calls/faults but no checked-crossing count" },
-				},
+				};
 			}),
 			parityPass: parity,
 			cleanHalts: bootCloses,
