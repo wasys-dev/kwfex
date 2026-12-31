@@ -28,7 +28,11 @@ extern int32_t kwfex_z3e_rop_copy_32_v128(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride, int32_t rop2);
 
-#define R2_XORPEN 7
+#define R2_XORPEN   7
+#define R2_MASKPEN  9
+#define R2_MERGEPEN 15
+
+extern int32_t kwfex_z3e_rop_not_32_v128(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t d_stride);
 
 static inline int32_t multi_preflight_w(uint64_t va0, int32_t row_bytes, int32_t h, int32_t stride) {
   if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
@@ -52,12 +56,31 @@ static inline int32_t multi_preflight_r(uint64_t va0, int32_t row_bytes, int32_t
   return 0;
 }
 
-/* Convenience shortcut for R2_XORPEN using -msimd128 rop_copy_32_v128! */
+/* Convenience shortcuts for common icon/cursor mask ROP2 ops using -msimd128! */
 __attribute__((visibility("default")))
 int32_t kwfex_z3e_rop_xor_32(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
   return kwfex_z3e_rop_copy_32_v128(dst_va_row0, src_va_row0, w, h, d_stride, s_stride, R2_XORPEN);
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_rop_or_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
+  return kwfex_z3e_rop_copy_32_v128(dst_va_row0, src_va_row0, w, h, d_stride, s_stride, R2_MERGEPEN);
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_rop_and_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
+  return kwfex_z3e_rop_copy_32_v128(dst_va_row0, src_va_row0, w, h, d_stride, s_stride, R2_MASKPEN);
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_rop_not_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t d_stride) {
+  return kwfex_z3e_rop_not_32_v128(dst_va_row0, w, h, d_stride);
 }
 
 /* Overlap-safe (memmove) BitBlt 32bpp copy:

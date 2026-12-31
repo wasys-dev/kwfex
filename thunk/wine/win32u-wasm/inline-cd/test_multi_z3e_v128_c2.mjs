@@ -212,15 +212,15 @@ assert.equal(ex.kwfex_inline_layout_info(10), 1, "writeProbe=1");
 
 for (const sym of [
   "kwfex_z3e_blend_8888", "kwfex_z3e_blend_32", "kwfex_z3e_solid_32",
-  "kwfex_z3e_copy_rect_32", "kwfex_z3e_copy_rect_32_memmove", "kwfex_z3e_rop_xor_32",
+  "kwfex_z3e_copy_rect_32", "kwfex_z3e_copy_rect_32_memmove",
+  "kwfex_z3e_rop_xor_32", "kwfex_z3e_rop_or_32", "kwfex_z3e_rop_and_32", "kwfex_z3e_rop_not_32",
   "kwfex_z3e_stretch_32", "kwfex_z3e_convert_555_to_8888", "kwfex_z3e_convert_565_to_8888",
-  "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
+  "kwfex_z3e_convert_24_to_8888", "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
+  "kwfex_z3e_draw_subpixel_glyph_8888",
   "kwfex_inline_bind_tlb", "kwfex_inline_unbind_tlb", "kwfex_inline_stats", "kwfex_inline_reset_stats",
 ]) {
   assert.equal(typeof ex[sym], "function", `missing export ${sym}`);
 }
-
-ex.kwfex_inline_bind_tlb(host.tlbRBase, host.tlbWBase, 1);
 
 /* 1. Unaligned widths/tails parity sweep: w = [1, 3, 5, 7, 15, 64, 256] */
 const widths = [1, 3, 5, 7, 15, 64, 256];
@@ -231,7 +231,9 @@ for (const w of widths) {
   fillPattern(dstInit, 0x1111 ^ w); fillPattern(srcInit, 0x2222 ^ w);
   const src16 = new Uint8Array(w * h * 2); fillPattern(src16, 0x5555 ^ w);
 
+  /* Note: Z3 kwfex_inline_reset_stats() resets tlbBound=0, so always bind_tlb AFTER reset_stats! */
   ex.kwfex_inline_reset_stats();
+  ex.kwfex_inline_bind_tlb(host.tlbRBase, host.tlbWBase, 1);
   host.cCalls = 0; host.bindCalls = 0; host.checkWriteCalls = 0;
 
   host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, srcInit);
@@ -252,9 +254,49 @@ for (const w of widths) {
 
   host.writeBytes(DST_VA, dstInit);
   assert.equal(ex.kwfex_z3e_rop_xor_32(DST_VA, SRC_VA, w, h, stride, stride), 0);
-  const expXor = new Uint8Array(bytes);
-  for (let i = 0; i < bytes; i++) expXor[i] = dstInit[i] ^ srcInit[i];
+  const expXor = new Uint8Array(bytes), expOr = new Uint8Array(bytes), expAnd = new Uint8Array(bytes), expNot = new Uint8Array(bytes);
+  for (let i = 0; i < bytes; i++) {
+    expXor[i] = dstInit[i] ^ srcInit[i];
+    expOr[i]  = dstInit[i] | srcInit[i];
+    expAnd[i] = dstInit[i] & srcInit[i];
+    expNot[i] = (~dstInit[i]) & 0xff;
+  }
   assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expXor), `rop_xor_32 w=${w}`);
+  host.writeBytes(DST_VA, dstInit);
+  assert.equal(ex.kwfex_z3e_rop_or_32(DST_VA, SRC_VA, w, h, stride, stride), 0);
+  assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expOr), `rop_or_32 w=${w}`);
+  host.writeBytes(DST_VA, dstInit);
+  assert.equal(ex.kwfex_z3e_rop_and_32(DST_VA, SRC_VA, w, h, stride, stride), 0);
+  assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expAnd), `rop_and_32 w=${w}`);
+  host.writeBytes(DST_VA, dstInit);
+  assert.equal(ex.kwfex_z3e_rop_not_32(DST_VA, w, h, stride), 0);
+  assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expNot), `rop_not_32 w=${w}`);
+
+  /* Verbatim Wine 11.0 draw_subpixel_glyph_8888 (ClearType RGB mask, byte 3 preserved iff glyph==0!) */
+  {
+    const textPx = 0x0012a8e4;
+    const tr = (textPx >>> 16) & 0xff, tg = (textPx >>> 8) & 0xff, tb = textPx & 0xff;
+    const glyph = srcInit.slice();
+    const gdv = new DataView(glyph.buffer);
+    if (w * h >= 2) gdv.setUint32(0, 0, true); /* explicit glyph == 0 sentinel */
+    const expTxt = dstInit.slice();
+    const edv = new DataView(expTxt.buffer), ddv = new DataView(dstInit.buffer);
+    for (let i = 0; i < w * h; i++) {
+      const gpx = gdv.getUint32(i * 4, true);
+      if (gpx === 0) continue;
+      const dpx = ddv.getUint32(i * 4, true);
+      const ab = gpx & 0xff, ag = (gpx >>> 8) & 0xff, ar = (gpx >>> 16) & 0xff;
+      const db = dpx & 0xff, dg = (dpx >>> 8) & 0xff, dr = (dpx >>> 16) & 0xff;
+      const rb = Math.floor((tb * ab + db * (255 - ab) + 127) / 255);
+      const rg = Math.floor((tg * ag + dg * (255 - ag) + 127) / 255);
+      const rr = Math.floor((tr * ar + dr * (255 - ar) + 127) / 255);
+      edv.setUint32(i * 4, (rr << 16) | (rg << 8) | rb, true);
+    }
+    host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, glyph);
+    assert.equal(ex.kwfex_z3e_draw_subpixel_glyph_8888(DST_VA, SRC_VA, w, h, stride, stride, textPx), 0);
+    assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expTxt), `draw_subpixel_glyph_8888 w=${w}`);
+    host.writeBytes(SRC_VA, srcInit);
+  }
 
   /* conv_555 & conv_565 */
   const exp555 = new Uint8Array(bytes), exp565 = new Uint8Array(bytes);
@@ -420,6 +462,10 @@ for (const [label, w, h, wu, it] of [["64x64", 64, 64, 100, 100], ["256x256", 25
     conv_565_8888: measure(() => ex.kwfex_z3e_convert_565_to_8888(DST_VA, SRC_VA, w, h, s, w * 2, 11, 5, 0), wu, it),
     conv_8888_24: measure(() => ex.kwfex_z3e_convert_8888_to_24(DST_VA, SRC_VA, w, h, w * 3, s), wu, it),
     conv_8888_565: measure(() => ex.kwfex_z3e_convert_8888_to_565(DST_VA, SRC_VA, w, h, w * 2, s, 11, 5, 0), wu, it),
+    subpixel_glyph_8888: measure(() => ex.kwfex_z3e_draw_subpixel_glyph_8888(DST_VA, SRC_VA, w, h, s, s, 0x0012a8e4), wu, it),
+    rop_or_32: measure(() => ex.kwfex_z3e_rop_or_32(DST_VA, SRC_VA, w, h, s, s), wu, it),
+    rop_and_32: measure(() => ex.kwfex_z3e_rop_and_32(DST_VA, SRC_VA, w, h, s, s), wu, it),
+    rop_not_32: measure(() => ex.kwfex_z3e_rop_not_32(DST_VA, w, h, s), wu, it),
   };
   console.log(`MULTI_Z3E_V128 ${label}: ` + Object.entries(timingsUs[label]).map(([k, v]) => `${k}=${v}us`).join(" "));
 }

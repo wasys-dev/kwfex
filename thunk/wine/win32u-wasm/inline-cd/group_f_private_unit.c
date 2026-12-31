@@ -52,6 +52,7 @@ extern void *memset(void *dst, int c, size_t n);
 #include "wine_dib_rop_subset.inc"
 #include "wine_dib_convert_subset.inc"
 #include "wine_dib_rev_convert_subset.inc"
+#include "wine_dib_text_subset.inc"
 #include "wine_dib_stretch_subset.inc"
 
 #define R2_BLACK       1
@@ -224,6 +225,20 @@ uint32_t kwfex_f_convert_8888_to_565(int32_t w, int32_t h, int32_t d_stride, int
     WORD *dp = (WORD *)(g_f_dst + (size_t)y * (size_t)d_stride);
     const DWORD *sp = (const DWORD *)(g_f_src + (size_t)y * (size_t)s_stride);
     for (int32_t x = 0; x < w; ++x) dp[x] = kwfex_wine_conv_8888_to_16_px(&dst_meta, sp[x]);
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_draw_subpixel_glyph_8888(int32_t w, int32_t h, int32_t d_stride, int32_t g_stride, uint32_t text_pixel) {
+  if (w <= 0 || h <= 0 || (uint64_t)d_stride * (uint64_t)h > F_BUF_CAP || (uint64_t)g_stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  for (int32_t y = 0; y < h; ++y) {
+    DWORD *dp = (DWORD *)(g_f_dst + (size_t)y * (size_t)d_stride);
+    const DWORD *gp = (const DWORD *)(g_f_src + (size_t)y * (size_t)g_stride);
+    for (int32_t x = 0; x < w; ++x) {
+      if (gp[x] == 0u) continue;
+      dp[x] = kwfex_wine_blend_subpixel_linear((BYTE)(dp[x] >> 16), (BYTE)(dp[x] >> 8), (BYTE)dp[x], text_pixel, gp[x]);
+    }
   }
   return 0u;
 }
