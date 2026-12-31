@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Z3 ABI 10 official-page game scenario contract & C3 #104 wiring checks.
-# Reads C3's published contract.json + relay-command.mjs from wasys-dev/kwfex#104
-# read-only (zero edits to C3 files, zero image/bundle rebuilds, zero Xvfb bridge).
+# Z3 ABI 10 official-page game scenario contract, C3 #104 wiring, and executable
+# consumer callback behavioral tests (mock ctx — zero duplicate image/page boots).
 # Path-filtered pull_request + workflow_dispatch only (no push auto-trigger).
 name: ABI 10 official-page game contract (Z3)
 
@@ -38,13 +37,15 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Generate FTEQW relay JSON via C3 #104 helper and verify wiring
+      - name: Verify C3 #104 wiring and run behavioral mock-ctx consumer suite
         run: |
           set -euo pipefail
           mkdir -p out
           node --check test/abi10-official-game/official-game-contract.mjs
           node --check test/abi10-official-game/official-game-plan.mjs
+          node --check test/abi10-official-game/run-official-game-consumer.mjs
           node --check test/abi10-official-game/test-official-game-contract.mjs
+          node --check test/abi10-official-game/test-official-game-consumer.mjs
           node vendor/c3-official-page/test/abi10-official-page/relay-command.mjs \
             --flavour wow64 --program /tmp/fteqw/fteqw64.exe -- \
             -basedir 'Z:\tmp\fteqw' -window -width 480 -height 360 -nosplash \
@@ -53,18 +54,22 @@ jobs:
           node test/abi10-official-game/test-official-game-contract.mjs \
             --c3-contract vendor/c3-official-page/test/abi10-official-page/contract.json \
             --relay-json out/fteqw-relay-command.json | tee out/contract.txt
+          node test/abi10-official-game/test-official-game-consumer.mjs \
+            --c3-contract vendor/c3-official-page/test/abi10-official-page/contract.json \
+            | tee out/consumer-mock.txt
           node test/abi10-official-game/official-game-plan.mjs \
             --c3-contract vendor/c3-official-page/test/abi10-official-page/contract.json \
             --relay-json out/fteqw-relay-command.json \
             --out out/official-game-relay-plan.json
-          cat out/contract.txt >> "$GITHUB_STEP_SUMMARY"
+          cat out/contract.txt out/consumer-mock.txt >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload C3 #104 wiring & relay plan JSON
+      - name: Upload C3 #104 wiring, consumer test & relay plan JSON
         uses: actions/upload-artifact@v4
         with:
           name: abi10-official-game-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             out/contract.txt
+            out/consumer-mock.txt
             out/fteqw-relay-command.json
             out/official-game-relay-plan.json
           retention-days: 14

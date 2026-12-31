@@ -1,6 +1,17 @@
-# Z3 ABI 10 Official Page Game Scenario Contract (`test/abi10-official-game/`)
+# Z3 ABI 10 Official Page Game Scenario Consumer (`test/abi10-official-game/`)
 
-App-specific scenario driver, config generator, relay plan emitter, and fail-closed verifier for running **one real open-source 3D game** (`FTEQW 2025-09-27 c781d13` + `LibreQuake v0.09-beta lite`, map `lq_e0m1`, DXVK `1.10.3` D3D11) on **`C3`'s shared official web page path** (`wasys-dev/kwfex#104`, `codex/c3-abi10-official-page @ b9a1e9ee6f19dd80e1f1a3faaf6fb4f19b87e72b`, upstream `wland`/`Xwayland` + normal `kw-wine-env` + official browser input path).
+Executable in-session consumer module (`run-official-game-consumer.mjs`), config generator, relay plan emitter, and fail-closed verifier for running **one real open-source 3D game** (`FTEQW 2025-09-27 c781d13` + `LibreQuake v0.09-beta lite`, map `lq_e0m1`, DXVK `1.10.3` D3D11) inside **`C3`'s shared official web page runner** (`wasys-dev/kwfex#104`, `codex/c3-abi10-official-page`, upstream `wland`/`Xwayland` + normal `kw-wine-env` + official browser input path) per **`OFFICIAL-PAGE-CONSUMER-CONTRACT-V1.md`**.
+
+## Consumer Callback Entry (`run-official-game-consumer.mjs`)
+- `CONSUMER_CONTRACT_VERSION = "official-page-consumer-v1"`
+- `CONSUMER_SCENARIO_ID = "z3-fteqw-dxvk-official-game"`
+- `async function runOfficialPageScenario(ctx)`:
+  - `runIndex === 1` (`mode: "idle"`): 0 browser key events, offline update-dialog suppression (`installed.lst` + `-updatesrc ''`), captures `<mode>-{a,b,c}.png`, `.sav`, console/DXVK/Wine logs, verifies DXVK D3D11 / zero GL fallback, verifies idle stability, halts **this same `KW.vm`** via `await ctx.shutdownSamePageVm()`.
+  - `runIndex === 2` (`mode: "input"`): focuses official-page canvas (`ctx.page.mouse.click`), sends real Playwright `ctx.page.keyboard.down/up` for stock `LibreQuake` `default.cfg` keys (`KeyW`, `KeyD`, `Space`), writes `z3_go_b.cfg` strictly after observed key-up ack, checks causal pose/ammo delta (vs `ci_a.sav` and optional `idle-result.json`), checks zero stuck keys after release, confirms `wineWmKeyCount` when Wine trace enabled, halts **this same `KW.vm`** via `await ctx.shutdownSamePageVm()`.
+  - Always calls `ctx.shutdownSamePageVm()` inside `finally` and writes `<mode>-result.json` + `result.json` to `ctx.outDir`.
+
+## Behavioral Verification (`test-official-game-consumer.mjs`)
+- Tests `runOfficialPageScenario(ctx)` end-to-end in Actions CI against a realistic mock `ctx` (in-memory guest FS, PNG signature I/O, Playwright keyboard/mouse/screenshot, telemetry, `shutdownSamePageVm`) covering 2-boot positive pass + 16 negative fail-closed cases (stuck key, zero delta, spawn-Z-only, GL fallback, separate-boot shutdown fallback, forced stop, timeout, ARM64-vs-x86 mismatch, cross-flavour mismatch, obstructed update dialog, missing save C, `KW_WINE_SOUND=null`, bad contract version, superseded `#91` bundle `18263729044`, idle drift, and shutdown-called-on-throw).
 
 ## Design Rules (per `GAME-THUNKS-20261230.md` 06:56–07:38 CST)
 - **Wired directly to `C3 #104` (read-only)**: consumes `test/abi10-official-page/contract.json` and executes `test/abi10-official-page/relay-command.mjs` with `--flavour wow64 --program /tmp/fteqw/fteqw64.exe` against frozen `#91` bundle artifact **`18270370386`** (explicitly rejecting superseded `18263729044` and absent `proton-x86_64`). ZERO edits to `C3` files, ZERO image/bundle rebuilds, ZERO Xvfb/XTEST bridge. Live game launches remain gated on `C3 #104`'s official-page entry run turning green.
