@@ -2450,13 +2450,13 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     diffChecks++;
     /* Fragmented-PFN op 48 (mono1->32 bit_off=0 & 3) & op 49 (box_blur r=1 & r=2) */
     fh.writeBytes(FRAG_D, fsrc);
-    fh.writeBytes(FRAG_DESC, encMono1To32(FRAG_D, FSTR, FRAG_S, FW >> 3, FW, FH, M_C0, M_C1, 0));
+    fh.writeBytes(FRAG_DESC, encMono1To32(FRAG_D, FSTR, FRAG_S, FW >> 3, FW, FH, 0xff112233, 0xffeecc44, 0));
     fx.kwfex_inline_reset_stats();
     fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
     assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
     assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil((FPAGES + 4) * 1.5), `${profile} frag op48 bo=0 hits`);
     diffChecks++;
-    fh.writeBytes(FRAG_DESC, encMono1To32(FRAG_D, FSTR, FRAG_S, (FW >> 3) + 1, FW, FH, M_C0, M_C1, 3));
+    fh.writeBytes(FRAG_DESC, encMono1To32(FRAG_D, FSTR, FRAG_S, (FW >> 3) + 1, FW, FH, 0xff112233, 0xffeecc44, 3));
     fx.kwfex_inline_reset_stats();
     fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
     assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
