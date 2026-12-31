@@ -111,6 +111,12 @@ jobs:
             --emit-page-slice --counters --out-d out/pr92_mode_d_up64_page_slice.wasm
           wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_page_slice.wasm
 
+          for slots in 0 1 2 4; do
+            node thunk/fastmem-fex/inline/guestva_inline_emitter.mjs out/pr92_raw.wasm \
+              --mru-slots "$slots" --counters --out-d "out/pr92_mode_d_up64_mru${slots}.wasm"
+            wasm-validate --enable-memory64 --enable-multi-memory "out/pr92_mode_d_up64_mru${slots}.wasm"
+          done
+
           clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
             -msimd128 -mno-atomics -Wall -Wextra -Werror \
             -c thunk/fastmem-fex/inline/group_e_c_consumer.c \

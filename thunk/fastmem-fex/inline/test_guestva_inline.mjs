@@ -1082,6 +1082,30 @@ let simdBulkReport = null;
        hostD.readGuestBytes(vaXpR1, 8).every((b) => b === 0xdd),
       `${label}: cross-page v128.store (COW_RO P0 -> writable P1) commits 0 bytes on BOTH pages`);
 
+    const vaXpP0 = 0x80_0010_0000n, vaXpP1 = vaXpP0 + PAGE_SIZE;
+    hostD.mapPage(vaXpP0, { read: true, write: true, cowRo: false, fill: 0xaa });
+    hostD.mapPage(vaXpP1, { read: true, write: false, cowRo: false, fill: 0xee });
+    hostD.resetCounters();
+    instD.exports.v128_copy(vaXpP0 + 4088n, vaA + 32n);
+    ok(instD.exports.kwfex_guestva_fault_code() === ST_PROT &&
+       hostD.cCalls.stores === 1 &&
+       hostD.readGuestBytes(vaXpP0 + 4088n, 8).every((b) => b === 0xaa) &&
+       hostD.readGuestBytes(vaXpP1, 8).every((b) => b === 0xee),
+      `${label}: cross-page v128.store (writable P0 -> RO/PROT P1) commits 0 bytes on BOTH pages`);
+
+    const vaXpC0 = 0x80_0011_0000n, vaXpC1 = vaXpC0 + PAGE_SIZE;
+    hostD.mapPage(vaXpC0, { read: true, write: true, cowRo: false, fill: 0xaa });
+    hostD.mapPage(vaXpC1, { read: true, write: true, cowRo: false, fill: 0xbb });
+    hostD.markCodePage(vaXpC1);
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instD.exports.v128_copy(vaXpC0 + 4088n, vaA + 32n);
+    const xpCodeStats = statsVec(instD);
+    ok(instD.exports.kwfex_guestva_fault_code() === ST_OK &&
+       xpCodeStats.inline_write_hits === 0 && xpCodeStats.cross_page_slow_ops >= 1 &&
+       hostD.cCalls.stores === 1,
+      `${label}: cross-page v128.store (writable P0 -> code_flag P1) uses single atomic store_u128 with 0 direct writes`);
+
     /* Bulk memory.fill across noncontiguous vaA -> vaB page boundary! */
     instC.exports.gva_fill(vaA + 4080n, 0x5a, 32n);
     instD.exports.gva_fill(vaA + 4080n, 0x5a, 32n);
@@ -1469,6 +1493,40 @@ for (const [label, layout, isMem64] of [
   host.tlbValid = 1;
 
   pageSliceReport[label] = { ok: true, wasmBytes: out.d.wasm.length, backingDirectLoads: out.d.report.verification.backingDirectLoads };
+}
+
+// 1c. Controlled --mru-slots <0|1|2|4> ablation parity check (D0 / D1 / D2 / D4).
+{
+  let badSlotsRejected = false;
+  try {
+    emitGuestVAVariants(synRaw, { tlbLayout: DEFAULT_TLB_LAYOUT, mruSlots: 3 });
+  } catch (e) {
+    badSlotsRejected = e instanceof RewriteError && e.code === "REJECT_BAD_MRU_SLOTS";
+  }
+  ok(badSlotsRejected, "mruSlots=3 rejected fail-closed with REJECT_BAD_MRU_SLOTS");
+
+  let refSum = null;
+  for (const slots of [0, 1, 2, 4]) {
+    const out = emitGuestVAVariants(synRaw, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true, mruSlots: slots });
+    ok(out.d.report.hoistMru === (slots > 0) && out.d.report.mruReadSlots === slots,
+      `mruSlots=${slots}: report reflects hoistMru=${slots > 0} mruReadSlots=${slots}`);
+    const h = new MockKwemuHost({ isMemory64: true });
+    const vaA = 0x80_0030_0000n, vaB = 0x80_0031_0000n, vaC = 0x80_0032_0000n;
+    h.mapPage(vaA, { fill: 0x11 });
+    h.mapPage(vaB, { fill: 0x22 });
+    h.mapPage(vaC, { fill: 0x33 });
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(out.d.wasm), h.imports(true));
+    inst.exports.three_stream_read_sum(vaA, vaB, vaC, 1); /* warm TLB */
+    h.resetCounters();
+    inst.exports.kwfex_inline_reset_stats();
+    const gotSum = BigInt.asUintN(64, inst.exports.three_stream_read_sum(vaA, vaB, vaC, 16));
+    const st = statsVec(inst);
+    if (refSum === null) refSum = gotSum;
+    else ok(gotSum === refSum, `mruSlots=${slots}: bit-exact three_stream_read_sum parity vs D0`);
+    ok(h.cCalls.loads === 0 && h.cCalls.stores === 0 &&
+       (slots === 0 ? st.mru_hits === 0 : slots === 4 ? st.mru_hits > 0 : st.mru_hits >= 0),
+      `mruSlots=${slots}: warm three_stream_read_sum executes 0 C imports (mru_hits=${st.mru_hits})`);
+  }
 }
 
 // 2. Negative post-emit verifier test: reject unguarded raw backing access!

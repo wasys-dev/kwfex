@@ -2605,8 +2605,22 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
 
 export function emitGuestVAVariants(wasmBytes, opts = {}) {
   const info = validateAndInspect(wasmBytes, opts);
+  let effHoistMru = opts.hoistMru ?? false;
+  let effMruReadSlots = opts.mruReadSlots ?? 2;
+  if (opts.mruSlots !== undefined && opts.mruSlots !== null) {
+    const s = Number(opts.mruSlots);
+    if (s === 0) {
+      effHoistMru = false;
+      effMruReadSlots = 0;
+    } else if (s === 1 || s === 2 || s === 4) {
+      effHoistMru = true;
+      effMruReadSlots = s;
+    } else {
+      throw new RewriteError("REJECT_BAD_MRU_SLOTS", `unsupported mruSlots=${opts.mruSlots} (expected 0, 1, 2, or 4)`);
+    }
+  }
   const cVariant = buildModule({ info, mode: "C", tlbLayout: opts.tlbLayout, emitCounters: false, hoistMru: false, mruReadSlots: 2, emitPageSliceHelpers: false, emitSafepoint: false, safepointOffset: null, emitWriteProbeImport: false, wrapUserExports: opts.wrapUserExports ?? false });
-  const dVariant = buildModule({ info, mode: "D", tlbLayout: opts.tlbLayout, emitCounters: opts.emitCounters ?? true, hoistMru: opts.hoistMru ?? false, mruReadSlots: opts.mruReadSlots ?? 2, emitPageSliceHelpers: opts.emitPageSliceHelpers ?? false, emitSafepoint: opts.emitSafepoint ?? false, safepointOffset: opts.safepointOffset ?? null, emitWriteProbeImport: opts.emitWriteProbeImport ?? false, wrapUserExports: opts.wrapUserExports ?? true });
+  const dVariant = buildModule({ info, mode: "D", tlbLayout: opts.tlbLayout, emitCounters: opts.emitCounters ?? true, hoistMru: effHoistMru, mruReadSlots: effMruReadSlots, emitPageSliceHelpers: opts.emitPageSliceHelpers ?? false, emitSafepoint: opts.emitSafepoint ?? false, safepointOffset: opts.safepointOffset ?? null, emitWriteProbeImport: opts.emitWriteProbeImport ?? false, wrapUserExports: opts.wrapUserExports ?? true });
   return { c: cVariant, d: dVariant };
 }
 
@@ -2623,8 +2637,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const emitWriteProbeImport = args.includes("--emit-write-probe-import");
   const safepointOffset = opt("--safepoint-offset") !== undefined ? Number(opt("--safepoint-offset")) : null;
   const mruReadSlots = opt("--mru-read-slots") ? Number(opt("--mru-read-slots")) : 2;
+  const mruSlots = opt("--mru-slots") !== undefined ? Number(opt("--mru-slots")) : undefined;
   if (!inPath || (!outC && !outD)) {
-    throw new Error("usage: guestva_inline_emitter.mjs <raw.wasm> [--tlb-layout json] [--private-memory-import mod.name] [--out-c c.wasm] [--out-d d.wasm] [--report report.json] [--counters] [--hoist-mru] [--mru-read-slots 1|2|4] [--emit-page-slice] [--emit-safepoint] [--safepoint-offset bytes] [--emit-write-probe-import]");
+    throw new Error("usage: guestva_inline_emitter.mjs <raw.wasm> [--tlb-layout json] [--private-memory-import mod.name] [--out-c c.wasm] [--out-d d.wasm] [--report report.json] [--counters] [--hoist-mru] [--mru-read-slots 1|2|4] [--mru-slots 0|1|2|4] [--emit-page-slice] [--emit-safepoint] [--safepoint-offset bytes] [--emit-write-probe-import]");
   }
   const baseLayout = layoutPath ? JSON.parse(readFileSync(layoutPath, "utf8")) : { ...DEFAULT_TLB_LAYOUT };
   if (opt("--backing-import-module")) baseLayout.backing_import_module = opt("--backing-import-module");
@@ -2633,7 +2648,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (opt("--backing-min-pages")) baseLayout.backing_min_pages = Number(opt("--backing-min-pages"));
   if (opt("--backing-max-pages")) baseLayout.backing_max_pages = Number(opt("--backing-max-pages"));
   const allowImportedPrivateMem = privImpArg ? { mod: privImpArg.split(".")[0], name: privImpArg.split(".")[1] } : undefined;
-  const res = emitGuestVAVariants(new Uint8Array(readFileSync(inPath)), { tlbLayout: baseLayout, allowImportedPrivateMem, emitCounters: counters, hoistMru, mruReadSlots, emitPageSliceHelpers, emitSafepoint, safepointOffset, emitWriteProbeImport });
+  const res = emitGuestVAVariants(new Uint8Array(readFileSync(inPath)), { tlbLayout: baseLayout, allowImportedPrivateMem, emitCounters: counters, hoistMru, mruReadSlots, mruSlots, emitPageSliceHelpers, emitSafepoint, safepointOffset, emitWriteProbeImport });
   if (outC) writeFileSync(outC, res.c.wasm);
   if (outD) writeFileSync(outD, res.d.wasm);
   if (reportPath) writeFileSync(reportPath, `${JSON.stringify({ c: res.c.report, d: res.d.report }, null, 2)}\n`);
