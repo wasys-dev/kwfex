@@ -108,6 +108,16 @@ class MockHost {
     }
     return out;
   }
+  _ld1(va) {
+    this.cCalls++;
+    const addr = BigInt.asUintN(64, BigInt(va));
+    const base = addr & ~PAGE_MASK;
+    const p = this.pages.get(base);
+    if (!p) { this.lastStatus = 1; return 0; }
+    this.fillTlb(base, false);
+    this.lastStatus = 0;
+    return new Uint8Array(this.memory.buffer)[Number(p.off + (addr & PAGE_MASK))];
+  }
   imports() {
     return {
       kwfex_guestva_backing: { mem: this.memory },
@@ -115,10 +125,10 @@ class MockHost {
         tlb_r_base: () => { this.bindCalls++; return this.tlbRBase; },
         tlb_w_base: () => { this.bindCalls++; return this.tlbWBase; },
         tlb_valid: () => { this.bindCalls++; return this.tlbValid; },
-        load_u8: () => { this.cCalls++; return 0; },
-        load_u16: () => { this.cCalls++; return 0; },
-        load_u32: () => { this.cCalls++; return 0; },
-        load_u64: () => { this.cCalls++; return 0n; },
+        load_u8: (va) => this._ld1(va),
+        load_u16: (va) => { this._ld1(va); return 0; },
+        load_u32: (va) => { this._ld1(va); return 0; },
+        load_u64: (va) => { this._ld1(va); return 0n; },
         store_u8: () => { this.cCalls++; this.storeCalls++; return 1; },
         store_u16: () => { this.cCalls++; this.storeCalls++; return 1; },
         store_u32: () => { this.cCalls++; this.storeCalls++; return 1; },
