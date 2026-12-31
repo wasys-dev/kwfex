@@ -164,6 +164,14 @@ const rawBytes = new Uint8Array(readFileSync(inPath));
 const rawSha = sha256(rawBytes);
 
 const up32Layout = { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 };
+const up32SharedLayout = {
+  ...up32Layout,
+  backing_import_module: "env",
+  backing_import_name: "memory",
+  backing_shared: true,
+  backing_min_pages: 0,
+  backing_max_pages: 65536,
+};
 const up64SharedLayout = {
   ...DEFAULT_TLB_LAYOUT,
   backing_import_module: "env",
@@ -176,13 +184,19 @@ const up64SharedLayout = {
 const outUp64 = emitGuestVAVariants(rawBytes, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true });
 const outUp32 = emitGuestVAVariants(rawBytes, { tlbLayout: up32Layout, emitCounters: true });
 const outUp64Mru = emitGuestVAVariants(rawBytes, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true, hoistMru: true });
+const outUp32Mru = emitGuestVAVariants(rawBytes, { tlbLayout: up32Layout, emitCounters: true, hoistMru: true });
+const outUp32SharedMru = emitGuestVAVariants(rawBytes, { tlbLayout: up32SharedLayout, emitCounters: true, hoistMru: true });
 const outUp64Shared = emitGuestVAVariants(rawBytes, { tlbLayout: up64SharedLayout, emitCounters: true });
+const outUp64SharedMru = emitGuestVAVariants(rawBytes, { tlbLayout: up64SharedLayout, emitCounters: true, hoistMru: true });
 
 writeFileSync(`${outDir}/c1_mode_c.wasm`, outUp64.c.wasm);
 writeFileSync(`${outDir}/c1_mode_d_up64.wasm`, outUp64.d.wasm);
 writeFileSync(`${outDir}/c1_mode_d_up32.wasm`, outUp32.d.wasm);
 writeFileSync(`${outDir}/c1_mode_d_up64_mru.wasm`, outUp64Mru.d.wasm);
+writeFileSync(`${outDir}/c1_mode_d_up32_mru.wasm`, outUp32Mru.d.wasm);
+writeFileSync(`${outDir}/c1_mode_d_up32_shared_mru.wasm`, outUp32SharedMru.d.wasm);
 writeFileSync(`${outDir}/c1_mode_d_up64_shared.wasm`, outUp64Shared.d.wasm);
+writeFileSync(`${outDir}/c1_mode_d_up64_shared_mru.wasm`, outUp64SharedMru.d.wasm);
 
 const statsVec = (inst) => ({
   inline_read_hits: Number(inst.exports.kwfex_inline_stats(0)),
@@ -228,13 +242,15 @@ const retC = instC.exports.kwfex_guestva_frontend_case(ctxC.vaRoot, ctxC.privCtx
 const snapC = Buffer.from(hostC.readGuestBytes(ctxC.vaRoot, 128));
 
 const variants = [
-  ["up64", outUp64.d, true],
-  ["up32", outUp32.d, false],
-  ["up64_mru", outUp64Mru.d, true],
+  ["up64", outUp64.d, { isMemory64: true }],
+  ["up32", outUp32.d, { isMemory64: false }],
+  ["up64_mru", outUp64Mru.d, { isMemory64: true }],
+  ["up32_mru", outUp32Mru.d, { isMemory64: false }],
+  ["up32_shared_mru", outUp32SharedMru.d, { isMemory64: false, shared: true, maxPages: 65536, backingModule: "env", backingName: "memory" }],
 ];
 const results = {};
-for (const [label, v, isMem64] of variants) {
-  const hostD = new MockKwemuHost({ isMemory64: isMem64 });
+for (const [label, v, hostOpts] of variants) {
+  const hostD = new MockKwemuHost(hostOpts);
   const instD = new WebAssembly.Instance(new WebAssembly.Module(v.wasm), hostD.imports(true));
   const ctxD = setupCase(hostD, instD);
 
@@ -256,9 +272,9 @@ for (const [label, v, isMem64] of variants) {
   ok(warmStats.inline_read_hits >= 5 && warmStats.inline_write_hits >= 2 &&
      hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0,
     `${label}: warm C1 frontend case hits inline D with 0 C imports (got ${JSON.stringify({ warmStats, cCalls: hostD.cCalls })})`);
-  if (label === "up64_mru") {
+  if (label.endsWith("_mru")) {
     ok(warmStats.mru_hits >= 4,
-      `up64_mru: pure GuestVA leaf calls MUST preserve MRU (got mru_hits=${warmStats.mru_hits}, stats=${JSON.stringify(warmStats)})`);
+      `${label}: pure GuestVA leaf calls MUST preserve MRU (got mru_hits=${warmStats.mru_hits}, stats=${JSON.stringify(warmStats)})`);
   }
 
   /* Verify code_flag safety on C1-emitted store! */
@@ -283,7 +299,8 @@ const report = {
   modeCRet: String(retC),
   modeCBytes: outUp64.c.wasm.length,
   up64SharedValidatedBytes: outUp64Shared.d.wasm.length,
+  up64SharedMruValidatedBytes: outUp64SharedMru.d.wasm.length,
   variants: results,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_C1_FRONTEND_PARITY] checks=${checks} c1_sha=${rawSha.slice(0, 12)} up64_r=${results.up64.warmStats.inline_read_hits} up64_w=${results.up64.warmStats.inline_write_hits} mru_hits=${results.up64_mru.warmStats.mru_hits}`);
+console.log(`PASS [Z3_C1_FRONTEND_PARITY] checks=${checks} c1_sha=${rawSha.slice(0, 12)} up64_r=${results.up64.warmStats.inline_read_hits} up64_w=${results.up64.warmStats.inline_write_hits} up64_mru=${results.up64_mru.warmStats.mru_hits} up32_mru=${results.up32_mru.warmStats.mru_hits} up32_sh_mru=${results.up32_shared_mru.warmStats.mru_hits}`);

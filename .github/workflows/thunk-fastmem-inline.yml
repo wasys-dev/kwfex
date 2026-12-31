@@ -132,7 +132,10 @@ jobs:
           wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up64.wasm
           wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up32.wasm
           wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up64_mru.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up32_mru.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/c1_mode_d_up32_shared_mru.wasm
           wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/c1_mode_d_up64_shared.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/c1_mode_d_up64_shared_mru.wasm
           cat out/c1-test-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload reusable inline emitter, transformed C/D Wasm, WAT & report
@@ -158,7 +161,10 @@ jobs:
             out/c1_mode_d_up64.wasm
             out/c1_mode_d_up32.wasm
             out/c1_mode_d_up64_mru.wasm
+            out/c1_mode_d_up32_mru.wasm
+            out/c1_mode_d_up32_shared_mru.wasm
             out/c1_mode_d_up64_shared.wasm
+            out/c1_mode_d_up64_shared_mru.wasm
             out/pr92_mode_c.wat
             out/pr92_mode_d_up64.wat
             out/pr92_mode_d_up32.wat

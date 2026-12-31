@@ -505,12 +505,16 @@ export function validateAndInspect(wasmBytes, opts = {}) {
   const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
   const sections = parseSections(bytes);
   let types = [], imports = [], funcs = [], globals = [], exports = [], elements = [], dataSegs = [], codeBodies = [];
-  let hasStart = false, localMemCount = 0;
+  let hasStart = false, localMemCount = 0, localMemIs64 = false;
   for (const s of sections) {
     if (s.id === 1) types = parseTypes(s.data);
     else if (s.id === 2) imports = parseImports(s.data);
     else if (s.id === 3) funcs = parseFuncs(s.data);
-    else if (s.id === 5) localMemCount = new Reader(s.data).u32();
+    else if (s.id === 5) {
+      const mr = new Reader(s.data);
+      localMemCount = mr.u32();
+      if (localMemCount > 0) localMemIs64 = readLimits(mr).is64;
+    }
     else if (s.id === 6) globals = parseGlobals(s.data);
     else if (s.id === 7) exports = parseExports(s.data);
     else if (s.id === 8) hasStart = true;
@@ -558,7 +562,8 @@ export function validateAndInspect(wasmBytes, opts = {}) {
     const res = processExpr(codeBodies[i].expr, i, null);
     for (const k of Object.keys(totalStats)) totalStats[k] += res.stats[k];
   }
-  return { sections, types, imports, funcs, globals, exports, elements, dataSegs, codeBodies, rawMem1ImportIdx, importedPrivateMem, localMemCount, stats: totalStats };
+  const privateMemIs64 = importedPrivateMem ? Boolean(importedPrivateMem.desc.limits.is64) : localMemIs64;
+  return { sections, types, imports, funcs, globals, exports, elements, dataSegs, codeBodies, rawMem1ImportIdx, importedPrivateMem, localMemCount, privateMemIs64, stats: totalStats };
 }
 
 function findOrAddType(types, params, results) {
@@ -615,7 +620,7 @@ export function verifyEmittedModule(emittedBytes, spec) {
       if (ex.kind === 2 && ex.idx !== spec.privateMemIdx) throw new RewriteError("VERIFY_EXPORT_BACKING", `exported memory targets mem ${ex.idx}`);
     }
     const allowedBacking = new Set(spec.inlineHelperDefIdxs);
-    let backingLoads = 0, backingStores = 0, backingSimdLoads = 0, backingSimdStores = 0, privateOps = 0;
+    let backingLoads = 0, backingStores = 0, backingSimdLoads = 0, backingSimdStores = 0, backingBulkOps = 0, privateOps = 0;
     for (let i = 0; i < codeBodies.length; i++) {
       const r = new Reader(codeBodies[i].expr);
       while (!r.eof()) {
@@ -642,8 +647,23 @@ export function verifyEmittedModule(emittedBytes, spec) {
           const sub = r.u32();
           if (sub === 8) { r.u32(); if (r.u32() !== spec.privateMemIdx) throw new RewriteError("VERIFY_BACKING_BULK", "memory.init targets backing"); privateOps++; }
           else if (sub === 9 || sub === 13 || (sub >= 15 && sub <= 17)) r.u32();
-          else if (sub === 10) { if (r.u32() !== spec.privateMemIdx || r.u32() !== spec.privateMemIdx) throw new RewriteError("VERIFY_BACKING_BULK", "memory.copy targets backing"); privateOps++; }
-          else if (sub === 11) { if (r.u32() !== spec.privateMemIdx) throw new RewriteError("VERIFY_BACKING_BULK", "memory.fill targets backing"); privateOps++; }
+          else if (sub === 10) {
+            const d = r.u32(), s = r.u32();
+            if (d === spec.backingMemIdx || s === spec.backingMemIdx) {
+              if (!allowedBacking.has(i)) throw new RewriteError("VERIFY_BACKING_BULK", "memory.copy targets backing");
+              backingBulkOps++;
+            } else if (d !== spec.privateMemIdx || s !== spec.privateMemIdx) {
+              throw new RewriteError("VERIFY_BACKING_BULK", "memory.copy targets unexpected memory");
+            } else privateOps++;
+          } else if (sub === 11) {
+            const m = r.u32();
+            if (m === spec.backingMemIdx) {
+              if (!allowedBacking.has(i)) throw new RewriteError("VERIFY_BACKING_BULK", "memory.fill targets backing");
+              backingBulkOps++;
+            } else if (m !== spec.privateMemIdx) {
+              throw new RewriteError("VERIFY_BACKING_BULK", "memory.fill targets unexpected memory");
+            } else privateOps++;
+          }
           else if (sub === 12 || sub === 14) { r.u32(); r.u32(); }
         } else if (op === 0xfd) {
           const sub = r.u32();
@@ -696,6 +716,7 @@ export function verifyEmittedModule(emittedBytes, spec) {
       backingDirectStores: backingStores,
       backingDirectSimdLoads: backingSimdLoads,
       backingDirectSimdStores: backingSimdStores,
+      backingDirectBulkOps: backingBulkOps,
       privateMemOps: privateOps,
       backingShared: spec.isShared,
     };
@@ -710,6 +731,7 @@ export function verifyEmittedModule(emittedBytes, spec) {
     backingDirectStores: 0,
     backingDirectSimdLoads: 0,
     backingDirectSimdStores: 0,
+    backingDirectBulkOps: 0,
     privateMemOps: null,
     backingShared: false,
   };
@@ -1151,111 +1173,319 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
     });
   }
 
-  /* Optional checked bulk GuestVA helpers (NEVER touch backing directly; stop on first fault!). */
+  /* Optional checked bulk GuestVA helpers with guarded same-page inline fast path!
+   * Outside these guarded helpers, raw backing memory.copy/memory.fill remain STRICTLY forbidden (VERIFY_BACKING_BULK). */
+  const emitWasm32RangeCheck = (addrLocal, lenI64Local) => {
+    if (isMem64) return [];
+    return [
+      0x20, ...encU32(addrLocal),
+      0x42, ...encS64(0xffffffffn), 0x20, ...encU32(lenI64Local), 0x42, 0x01, 0x7d, 0x7d,
+      0x58,
+    ];
+  };
   const bulkIdx = {};
   if (info.stats.mem1BulkFill > 0) {
     const tIdx = findOrAddType(types, [VAL_I64, VAL_I32, VAL_I64], []);
     bulkIdx.fill = nextFuncIdx();
+    if (isD) inlineHelperDefIdxs.push(funcs.length);
     funcs.push(tIdx);
-    extraBodies.push({
-      locals: [{ count: 1, type: VAL_I64 }],
-      expr: [
-        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-        0x03, 0x40,
-          0x20, 0x03, 0x20, 0x02, 0x54,
+    const expr = [
+      0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+      0x20, 0x02, 0x50, 0x04, 0x40, 0x0f, 0x0b, /* len == 0 -> no-op */
+    ];
+    if (isD) {
+      expr.push(
+        0x42, 0x00, 0x21, 0x07, /* tag = 0 */
+        0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x04, /* pageOff = dst & 4095 */
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x05, /* vpn = dst >> 12 */
+        0x20, 0x02, 0x42, ...encS64(pageSizeBig), 0x58, /* len <= 4096 */
+        0x04, 0x40,
+          0x20, 0x04, 0x20, 0x02, 0x7c, 0x42, ...encS64(pageSizeBig), 0x58, /* pageOff + len <= 4096 */
+          0x20, 0x00, 0x20, 0x02, 0x42, 0x01, 0x7d, 0x7c, 0x20, 0x00, 0x5a, /* dst + (len - 1) >= dst (no u64 wrap) */
+          0x71,
           0x04, 0x40,
-            0x20, 0x03, 0x20, 0x01, 0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
-            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-            0x20, 0x03, 0x42, 0x01, 0x7c, 0x21, 0x03,
-            0x0c, 0x01,
+            0x23, ...encU32(tlbValidGlobalIdx),
+            0x23, ...encU32(tlbWGlobalIdx), 0x42, 0x00, 0x52,
+            0x71,
+            0x04, 0x40,
+              0x23, ...encU32(tlbWGlobalIdx), 0x20, 0x05, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x06,
+              ...(isMem64 ? [] : [...emitWasm32BoundsCheck(6, 16), 0x04, 0x40]),
+              ...emitBackingAddrPrep(6), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, 0x07,
+              /* NEVER mask off code_flag (1<<63)! */
+              0x20, 0x07, 0x20, 0x05, 0x51,
+              0x04, 0x40,
+                ...emitBackingAddrPrep(6), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+                0x20, 0x00, 0x7c, 0x21, 0x08,
+                ...(isMem64 ? [] : [...emitWasm32RangeCheck(8, 2), 0x04, 0x40]),
+                ...(cnt ? bumpGlobal(cnt.writeHits) : []),
+                ...emitBackingAddrPrep(8), 0x20, 0x01, ...emitBackingAddrPrep(2), 0xfc, 11, ...encU32(backingMemIdx), 0x0f,
+                ...(isMem64 ? [] : [0x0b]),
+              0x0b,
+              ...(isMem64 ? [] : [0x0b]),
+            0x0b,
           0x0b,
         0x0b,
+      );
+      if (cnt) {
+        expr.push(
+          0x20, 0x02, 0x42, ...encS64(pageSizeBig), 0x56,
+          0x20, 0x04, 0x20, 0x02, 0x7c, 0x42, ...encS64(pageSizeBig), 0x56,
+          0x72,
+          0x04, 0x40, ...bumpGlobal(cnt.crossPageOps),
+          0x05,
+            0x20, 0x07, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+            0x20, 0x07, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 0x05, 0x51,
+            0x71,
+            0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+          0x0b,
+        );
+      }
+    }
+    expr.push(
+      0x03, 0x40,
+        0x20, 0x03, 0x20, 0x02, 0x54,
+        0x04, 0x40,
+          0x20, 0x03, 0x20, 0x01, 0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
+          0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+          0x20, 0x03, 0x42, 0x01, 0x7c, 0x21, 0x03,
+          0x0c, 0x01,
         0x0b,
-      ],
+      0x0b,
+      0x0b,
+    );
+    extraBodies.push({
+      locals: isD ? [{ count: 6, type: VAL_I64 }] : [{ count: 1, type: VAL_I64 }],
+      expr,
     });
   }
   if (info.stats.mem1BulkCopyG2G > 0) {
     const tIdx = findOrAddType(types, [VAL_I64, VAL_I64, VAL_I64], []);
     bulkIdx.copyG2G = nextFuncIdx();
+    if (isD) inlineHelperDefIdxs.push(funcs.length);
     funcs.push(tIdx);
-    extraBodies.push({
-      locals: [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }],
-      expr: [
-        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-        0x20, 0x00, 0x20, 0x01, 0x58, /* dst <= src: forward */
+    const expr = [
+      0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+      0x20, 0x02, 0x50, 0x04, 0x40, 0x0f, 0x0b,
+    ];
+    if (isD) {
+      expr.push(
+        0x42, 0x00, 0x21, 0x0b, /* wTag = 0 */
+        0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x05, /* dstOff */
+        0x20, 0x01, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x06, /* srcOff */
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x07, /* dstVpn */
+        0x20, 0x01, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x08, /* srcVpn */
+        0x20, 0x02, 0x42, ...encS64(pageSizeBig), 0x58,
         0x04, 0x40,
-          0x03, 0x40,
-            0x20, 0x03, 0x20, 0x02, 0x54,
+          0x20, 0x05, 0x20, 0x02, 0x7c, 0x42, ...encS64(pageSizeBig), 0x58,
+          0x20, 0x06, 0x20, 0x02, 0x7c, 0x42, ...encS64(pageSizeBig), 0x58,
+          0x71,
+          0x20, 0x00, 0x20, 0x02, 0x42, 0x01, 0x7d, 0x7c, 0x20, 0x00, 0x5a,
+          0x71,
+          0x20, 0x01, 0x20, 0x02, 0x42, 0x01, 0x7d, 0x7c, 0x20, 0x01, 0x5a,
+          0x71,
+          0x04, 0x40,
+            0x23, ...encU32(tlbValidGlobalIdx),
+            0x23, ...encU32(tlbWGlobalIdx), 0x42, 0x00, 0x52,
+            0x71,
+            0x23, ...encU32(tlbRGlobalIdx), 0x42, 0x00, 0x52,
+            0x71,
             0x04, 0x40,
-              0x20, 0x03, 0x20, 0x01, 0x10, ...encU32(hIdx.ld_u8), 0x21, 0x04,
-              0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-              0x20, 0x03, 0x20, 0x04, 0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
-              0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-              0x20, 0x03, 0x42, 0x01, 0x7c, 0x21, 0x03,
-              0x0c, 0x01,
-            0x0b,
-          0x0b,
-        0x05,
-          0x20, 0x02, 0x21, 0x03, /* backward: i = len; while (i > 0) */
-          0x03, 0x40,
-            0x20, 0x03, 0x42, 0x00, 0x56,
-            0x04, 0x40,
-              0x20, 0x03, 0x42, 0x01, 0x7d, 0x21, 0x03,
-              0x20, 0x03, 0x20, 0x01, 0x10, ...encU32(hIdx.ld_u8), 0x21, 0x04,
-              0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-              0x20, 0x03, 0x20, 0x04, 0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
-              0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-              0x0c, 0x01,
+              0x23, ...encU32(tlbWGlobalIdx), 0x20, 0x07, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x09,
+              0x23, ...encU32(tlbRGlobalIdx), 0x20, 0x08, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x0a,
+              ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, 16), ...emitWasm32BoundsCheck(10, 16), 0x71, 0x04, 0x40]),
+              ...emitBackingAddrPrep(9), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, 0x0b,
+              ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, 0x0c,
+              /* NEVER mask off code_flag (1<<63) on dst write tag! */
+              0x20, 0x0b, 0x20, 0x07, 0x51,
+              0x20, 0x0c, 0x20, 0x08, 0x51,
+              0x71,
+              0x04, 0x40,
+                ...emitBackingAddrPrep(9), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)), 0x20, 0x00, 0x7c, 0x21, 0x0d,
+                ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)), 0x20, 0x01, 0x7c, 0x21, 0x0e,
+                ...(isMem64 ? [] : [...emitWasm32RangeCheck(13, 2), ...emitWasm32RangeCheck(14, 2), 0x71, 0x04, 0x40]),
+                ...(cnt ? [...bumpGlobal(cnt.readHits), ...bumpGlobal(cnt.writeHits)] : []),
+                ...emitBackingAddrPrep(13), ...emitBackingAddrPrep(14), ...emitBackingAddrPrep(2), 0xfc, 10, ...encU32(backingMemIdx), ...encU32(backingMemIdx), 0x0f,
+                ...(isMem64 ? [] : [0x0b]),
+              0x0b,
+              ...(isMem64 ? [] : [0x0b]),
             0x0b,
           0x0b,
         0x0b,
+      );
+      if (cnt) {
+        expr.push(
+          0x20, 0x02, 0x42, ...encS64(pageSizeBig), 0x56,
+          0x20, 0x05, 0x20, 0x02, 0x7c, 0x42, ...encS64(pageSizeBig), 0x56, 0x72,
+          0x20, 0x06, 0x20, 0x02, 0x7c, 0x42, ...encS64(pageSizeBig), 0x56, 0x72,
+          0x04, 0x40, ...bumpGlobal(cnt.crossPageOps),
+          0x05,
+            0x20, 0x0b, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+            0x20, 0x0b, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 0x07, 0x51,
+            0x71,
+            0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+          0x0b,
+        );
+      }
+    }
+    expr.push(
+      0x20, 0x00, 0x20, 0x01, 0x58, /* dst <= src: forward */
+      0x04, 0x40,
+        0x03, 0x40,
+          0x20, 0x03, 0x20, 0x02, 0x54,
+          0x04, 0x40,
+            0x20, 0x03, 0x20, 0x01, 0x10, ...encU32(hIdx.ld_u8), 0x21, 0x04,
+            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+            0x20, 0x03, 0x20, 0x04, 0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
+            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+            0x20, 0x03, 0x42, 0x01, 0x7c, 0x21, 0x03,
+            0x0c, 0x01,
+          0x0b,
         0x0b,
-      ],
+      0x05,
+        0x20, 0x02, 0x21, 0x03, /* backward: i = len; while (i > 0) */
+        0x03, 0x40,
+          0x20, 0x03, 0x42, 0x00, 0x56,
+          0x04, 0x40,
+            0x20, 0x03, 0x42, 0x01, 0x7d, 0x21, 0x03,
+            0x20, 0x03, 0x20, 0x01, 0x10, ...encU32(hIdx.ld_u8), 0x21, 0x04,
+            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+            0x20, 0x03, 0x20, 0x04, 0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
+            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+            0x0c, 0x01,
+          0x0b,
+        0x0b,
+      0x0b,
+      0x0b,
+    );
+    extraBodies.push({
+      locals: isD
+        ? [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }, { count: 10, type: VAL_I64 }]
+        : [{ count: 1, type: VAL_I64 }, { count: 1, type: VAL_I32 }],
+      expr,
     });
   }
   if (info.stats.mem1BulkCopyP2G > 0) {
     const tIdx = findOrAddType(types, [VAL_I64, VAL_I32, VAL_I32], []);
     bulkIdx.copyP2G = nextFuncIdx();
+    const useFastP2G = isD && !info.privateMemIs64;
+    if (useFastP2G) inlineHelperDefIdxs.push(funcs.length);
     funcs.push(tIdx);
-    extraBodies.push({
-      locals: [{ count: 1, type: VAL_I32 }],
-      expr: [
-        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-        0x03, 0x40,
-          0x20, 0x03, 0x20, 0x02, 0x49,
+    const expr = [
+      0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+      0x20, 0x02, 0x45, 0x04, 0x40, 0x0f, 0x0b,
+    ];
+    if (useFastP2G) {
+      expr.push(
+        0x20, 0x02, 0xad, 0x21, 0x04, /* len64 */
+        0x42, 0x00, 0x21, 0x08, /* tag = 0 */
+        0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x05,
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x06,
+        0x20, 0x04, 0x42, ...encS64(pageSizeBig), 0x58,
+        0x04, 0x40,
+          0x20, 0x05, 0x20, 0x04, 0x7c, 0x42, ...encS64(pageSizeBig), 0x58,
+          0x20, 0x00, 0x20, 0x04, 0x42, 0x01, 0x7d, 0x7c, 0x20, 0x00, 0x5a,
+          0x71,
           0x04, 0x40,
-            0x20, 0x03, 0xad,
-            0x20, 0x01, 0x20, 0x03, 0x6a, 0x2d, ...encMemArg(0, privateMemIdx, 0n),
-            0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
-            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-            0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,
-            0x0c, 0x01,
+            0x23, ...encU32(tlbValidGlobalIdx),
+            0x23, ...encU32(tlbWGlobalIdx), 0x42, 0x00, 0x52,
+            0x71,
+            0x04, 0x40,
+              0x23, ...encU32(tlbWGlobalIdx), 0x20, 0x06, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x07,
+              ...(isMem64 ? [] : [...emitWasm32BoundsCheck(7, 16), 0x04, 0x40]),
+              ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, 0x08,
+              0x20, 0x08, 0x20, 0x06, 0x51,
+              0x04, 0x40,
+                ...emitBackingAddrPrep(7), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+                0x20, 0x00, 0x7c, 0x21, 0x09,
+                ...(isMem64 ? [] : [...emitWasm32RangeCheck(9, 4), 0x04, 0x40]),
+                ...(cnt ? bumpGlobal(cnt.writeHits) : []),
+                ...emitBackingAddrPrep(9), 0x20, 0x01, 0x20, 0x02, 0xfc, 10, ...encU32(backingMemIdx), ...encU32(privateMemIdx), 0x0f,
+                ...(isMem64 ? [] : [0x0b]),
+              0x0b,
+              ...(isMem64 ? [] : [0x0b]),
+            0x0b,
           0x0b,
         0x0b,
+      );
+    }
+    expr.push(
+      0x03, 0x40,
+        0x20, 0x03, 0x20, 0x02, 0x49,
+        0x04, 0x40,
+          0x20, 0x03, 0xad,
+          0x20, 0x01, 0x20, 0x03, 0x6a, 0x2d, ...encMemArg(0, privateMemIdx, 0n),
+          0x20, 0x00, 0x10, ...encU32(hIdx.st_u8),
+          0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+          0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,
+          0x0c, 0x01,
         0x0b,
-      ],
+      0x0b,
+      0x0b,
+    );
+    extraBodies.push({
+      locals: useFastP2G ? [{ count: 1, type: VAL_I32 }, { count: 6, type: VAL_I64 }] : [{ count: 1, type: VAL_I32 }],
+      expr,
     });
   }
   if (info.stats.mem1BulkCopyG2P > 0) {
     const tIdx = findOrAddType(types, [VAL_I32, VAL_I64, VAL_I32], []);
     bulkIdx.copyG2P = nextFuncIdx();
+    const useFastG2P = isD && !info.privateMemIs64;
+    if (useFastG2P) inlineHelperDefIdxs.push(funcs.length);
     funcs.push(tIdx);
-    extraBodies.push({
-      locals: [{ count: 2, type: VAL_I32 }],
-      expr: [
-        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-        0x03, 0x40,
-          0x20, 0x03, 0x20, 0x02, 0x49,
+    const expr = [
+      0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+      0x20, 0x02, 0x45, 0x04, 0x40, 0x0f, 0x0b,
+    ];
+    if (useFastG2P) {
+      expr.push(
+        0x20, 0x02, 0xad, 0x21, 0x05, /* len64 */
+        0x20, 0x01, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x06,
+        0x20, 0x01, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x07,
+        0x20, 0x05, 0x42, ...encS64(pageSizeBig), 0x58,
+        0x04, 0x40,
+          0x20, 0x06, 0x20, 0x05, 0x7c, 0x42, ...encS64(pageSizeBig), 0x58,
+          0x20, 0x01, 0x20, 0x05, 0x42, 0x01, 0x7d, 0x7c, 0x20, 0x01, 0x5a,
+          0x71,
           0x04, 0x40,
-            0x20, 0x03, 0xad, 0x20, 0x01, 0x10, ...encU32(hIdx.ld_u8), 0x21, 0x04,
-            0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
-            0x20, 0x00, 0x20, 0x03, 0x6a, 0x20, 0x04, 0x3a, ...encMemArg(0, privateMemIdx, 0n),
-            0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,
-            0x0c, 0x01,
+            0x23, ...encU32(tlbValidGlobalIdx),
+            0x23, ...encU32(tlbRGlobalIdx), 0x42, 0x00, 0x52,
+            0x71,
+            0x04, 0x40,
+              0x23, ...encU32(tlbRGlobalIdx), 0x20, 0x07, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x08,
+              ...(isMem64 ? [] : [...emitWasm32BoundsCheck(8, 16), 0x04, 0x40]),
+              ...emitBackingAddrPrep(8), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x21, 0x09,
+              0x20, 0x09, 0x20, 0x07, 0x51,
+              0x04, 0x40,
+                ...emitBackingAddrPrep(8), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+                0x20, 0x01, 0x7c, 0x21, 0x0a,
+                ...(isMem64 ? [] : [...emitWasm32RangeCheck(10, 5), 0x04, 0x40]),
+                ...(cnt ? bumpGlobal(cnt.readHits) : []),
+                0x20, 0x00, ...emitBackingAddrPrep(10), 0x20, 0x02, 0xfc, 10, ...encU32(privateMemIdx), ...encU32(backingMemIdx), 0x0f,
+                ...(isMem64 ? [] : [0x0b]),
+              0x0b,
+              ...(isMem64 ? [] : [0x0b]),
+            0x0b,
           0x0b,
         0x0b,
+      );
+    }
+    expr.push(
+      0x03, 0x40,
+        0x20, 0x03, 0x20, 0x02, 0x49,
+        0x04, 0x40,
+          0x20, 0x03, 0xad, 0x20, 0x01, 0x10, ...encU32(hIdx.ld_u8), 0x21, 0x04,
+          0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
+          0x20, 0x00, 0x20, 0x03, 0x6a, 0x20, 0x04, 0x3a, ...encMemArg(0, privateMemIdx, 0n),
+          0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,
+          0x0c, 0x01,
         0x0b,
-      ],
+      0x0b,
+      0x0b,
+    );
+    extraBodies.push({
+      locals: useFastG2P ? [{ count: 2, type: VAL_I32 }, { count: 6, type: VAL_I64 }] : [{ count: 2, type: VAL_I32 }],
+      expr,
     });
   }
 

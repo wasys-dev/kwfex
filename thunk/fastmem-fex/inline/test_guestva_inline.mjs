@@ -768,6 +768,26 @@ let sharedCheckReport = null;
   hostSh32.resetCounters();
   ok(instSh32.exports.ld_i32_8u(0x80_0000_0000n) === 0x42n && hostSh32.cCalls.loads === 0, "UP32 shared backing warm inline hit works");
 
+  /* Combined D_UP32_SHARED_MRU: 2-slot read MRU over shared wasm32 backing! */
+  const sharedUp32Mru = emitGuestVAVariants(synRaw, { tlbLayout: sharedUp32Layout, emitCounters: true, hoistMru: true });
+  const hostSh32Mru = new MockKwemuHost({ isMemory64: false, shared: true, pages: 64, maxPages: 65536, backingModule: "env", backingName: "memory" });
+  const vaS0 = 0x80_0001_0000n, vaS1 = vaS0 + PAGE_SIZE;
+  hostSh32Mru.mapPage(vaS0); hostSh32Mru.mapPage(vaS1);
+  const dvS = new DataView(new ArrayBuffer(64));
+  for (let i = 0; i < 8; i++) dvS.setBigUint64(i * 8, BigInt(10 + i), true);
+  hostSh32Mru.writeGuestBytes(vaS0, new Uint8Array(dvS.buffer));
+  hostSh32Mru.writeGuestBytes(vaS1, new Uint8Array(dvS.buffer));
+  const instSh32Mru = new WebAssembly.Instance(new WebAssembly.Module(sharedUp32Mru.d.wasm), hostSh32Mru.imports(true));
+  ok(instSh32Mru.exports.kwfex_inline_layout_info(5) === 1 && instSh32Mru.exports.kwfex_inline_layout_info(6) === 1,
+    "UP32 shared MRU layout info reports isShared=1, useMru=1");
+  instSh32Mru.exports.two_stream_read_sum(vaS0, vaS1, 1);
+  hostSh32Mru.resetCounters();
+  instSh32Mru.exports.kwfex_inline_reset_stats();
+  const tsSh32 = instSh32Mru.exports.two_stream_read_sum(vaS0, vaS1, 8);
+  const stSh32Mru = statsVec(instSh32Mru);
+  ok(tsSh32 === 216n && stSh32Mru.inline_read_hits === 16 && stSh32Mru.mru_hits === 14 && hostSh32Mru.cCalls.loads === 0,
+    `UP32 shared MRU 2-stream expected sum=216 mru_hits=14/16 (got sum=${tsSh32}, stats=${JSON.stringify(stSh32Mru)})`);
+
   const sharedUp64Layout = {
     ...DEFAULT_TLB_LAYOUT,
     backing_import_module: "env",
@@ -777,6 +797,9 @@ let sharedCheckReport = null;
     backing_max_pages: 65536,
   };
   const sharedUp64 = emitGuestVAVariants(synRaw, { tlbLayout: sharedUp64Layout, emitCounters: true });
+  const sharedUp64Mru = emitGuestVAVariants(synRaw, { tlbLayout: sharedUp64Layout, emitCounters: true, hoistMru: true });
+  ok(sharedUp64Mru.d.report.backingShared === true && sharedUp64Mru.d.report.hoistMru === true && sharedUp64Mru.d.report.mruReadSlots === 2,
+    "UP64 shared MRU D emits shared + 2-slot read MRU");
   ok(sharedUp64.d.report.backingShared === true && sharedUp64.d.report.backingMemImport === "env.memory",
     "UP64 shared D uses custom env.memory import");
   let nodeMem64SharedOk = false;
@@ -985,7 +1008,71 @@ let simdBulkReport = null;
     instD.exports.gva_fill(vaCow, 0x11, 16n);
     ok(instD.exports.kwfex_guestva_fault_code() === ST_COW_RO && hostD.readGuestBytes(vaCow, 1)[0] === 0xee,
       `${label}: bulk memory.fill latches ST_COW_RO and stops with 0 writes`);
+
+    /* Same-page inline bulk fast path: 0 C import calls on warm hits! */
+    const vaBulkFast = 0x80_0004_0000n;
+    hostC.mapPage(vaBulkFast);
+    hostD.mapPage(vaBulkFast);
+    instD.exports.gva_fill(vaBulkFast, 0x33, 8n); /* warm write TLB */
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instC.exports.gva_fill(vaBulkFast + 64n, 0x7a, 32n);
+    instD.exports.gva_fill(vaBulkFast + 64n, 0x7a, 32n);
+    const bfWarm = statsVec(instD);
+    ok(Buffer.from(hostC.readGuestBytes(vaBulkFast + 64n, 32)).equals(Buffer.from(hostD.readGuestBytes(vaBulkFast + 64n, 32))) &&
+       bfWarm.inline_write_hits === 1 && hostD.cCalls.stores === 0,
+      `${label}: warm same-page bulk memory.fill hits fast path with 0 C stores (got ${JSON.stringify({ bfWarm, cCalls: hostD.cCalls })})`);
+
+    /* Warm same-page bulk g2g overlapping copy (dst > src) hits fast path with 0 C calls! */
+    instD.exports.gva_copy_g2g(vaBulkFast + 128n, vaBulkFast + 64n, 16n); /* warm read+write TLBs */
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instC.exports.gva_copy_g2g(vaBulkFast + 72n, vaBulkFast + 64n, 24n);
+    instD.exports.gva_copy_g2g(vaBulkFast + 72n, vaBulkFast + 64n, 24n);
+    const bgWarm = statsVec(instD);
+    ok(Buffer.from(hostC.readGuestBytes(vaBulkFast + 64n, 40)).equals(Buffer.from(hostD.readGuestBytes(vaBulkFast + 64n, 40))) &&
+       bgWarm.inline_read_hits === 1 && bgWarm.inline_write_hits === 1 && hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0,
+      `${label}: warm same-page bulk memory.copy g2g hits fast path with 0 C calls (got ${JSON.stringify({ bgWarm, cCalls: hostD.cCalls })})`);
+
+    /* Warm same-page bulk p2g & g2p hit fast path with 0 C calls! */
+    instC.exports.priv_store_u64(512, 0xfedcba9876543210n);
+    instD.exports.priv_store_u64(512, 0xfedcba9876543210n);
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instC.exports.gva_copy_p2g(vaBulkFast + 256n, 512, 8);
+    instD.exports.gva_copy_p2g(vaBulkFast + 256n, 512, 8);
+    instC.exports.gva_copy_g2p(640, vaBulkFast + 256n, 8);
+    instD.exports.gva_copy_g2p(640, vaBulkFast + 256n, 8);
+    const bpgWarm = statsVec(instD);
+    ok(instD.exports.priv_load_u64(640) === 0xfedcba9876543210n &&
+       bpgWarm.inline_read_hits === 1 && bpgWarm.inline_write_hits === 1 && hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0,
+      `${label}: warm same-page p2g/g2p hit fast path with 0 C calls (got ${JSON.stringify({ bpgWarm, cCalls: hostD.cCalls })})`);
+
+    /* Code-marked same-page bulk memory.fill MUST miss fast path & hit C slow path! */
+    hostD.markCodePage(vaBulkFast);
+    hostD.resetCounters();
+    instD.exports.kwfex_inline_reset_stats();
+    instD.exports.gva_fill(vaBulkFast + 64n, 0x99, 16n);
+    const bfCode = statsVec(instD);
+    ok(bfCode.inline_write_hits === 0 && bfCode.code_page_slow_writes >= 1 && hostD.cCalls.stores > 0,
+      `${label}: code-marked bulk memory.fill MUST miss fast path and call C`);
+
+    /* 64-bit unsigned wrap on bulk memory.fill latches ST_OVERFLOW (never takes fast path)! */
+    instD.exports.kwfex_inline_reset_stats();
+    instD.exports.gva_fill(0xfffffffffffffff8n, 0xaa, 16n);
+    ok(instD.exports.kwfex_guestva_fault_code() === ST_OVERFLOW,
+      `${label}: 64-bit wrap bulk memory.fill latches ST_OVERFLOW`);
   }
+
+  let rejBackBulk = false;
+  try {
+    verifyEmittedModule(buildSingleFuncModule({ isRaw: false, bodyExpr: [0x20, 0x00, 0x41, 0x00, 0x42, 0x08, 0xfc, 11, 0x00], results: [] }), {
+      mode: "D", privateMemIdx: 1, backingMemIdx: 0,
+      backingModule: DEFAULT_TLB_LAYOUT.backing_import_module, backingName: DEFAULT_TLB_LAYOUT.backing_import_name,
+      isMem64: true, isShared: false, inlineHelperDefIdxs: [],
+    });
+  } catch (e) { rejBackBulk = e instanceof RewriteError && e.code === "VERIFY_BACKING_BULK"; }
+  ok(rejBackBulk, "verifier STILL rejects raw memory.fill on backing outside guarded bulk helpers");
 
   /* Explicit fail-closed rejections for unsupported SIMD & atomic GuestVA / raw backing ops! */
   let rejSimdGva = false;
