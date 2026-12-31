@@ -62,10 +62,10 @@ extern void back_store_u32(uint64_t off, uint32_t val);
 __attribute__((import_module("kwfex_backing_raw"), import_name("store_u64")))
 extern void back_store_u64(uint64_t off, uint64_t val);
 
-__attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))
+__attribute__((import_module("kwfex_backing_raw"), import_name("copy")))
 extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
 
-__attribute__((import_module("kwfex_backing_raw"), import_name("fill_b")))
+__attribute__((import_module("kwfex_backing_raw"), import_name("fill")))
 extern void back_fill_b(uint64_t dst_off, int32_t byte_val, int32_t len);
 
 __attribute__((import_module("kwfex_backing_raw"), import_name("fill_u32")))
