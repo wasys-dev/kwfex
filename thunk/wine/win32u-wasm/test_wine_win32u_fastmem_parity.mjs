@@ -394,10 +394,13 @@ fmHost.setTlbEntries([
   ...buildPageTlb(dstVa, DST_MEM_BASE, numP, KWFEX_WINE_FM_PERM_READ | KWFEX_WINE_FM_PERM_WRITE, 10),
 ], 10);
 fmHost.invalidateEpoch(11);
+function fmt(v) {
+  return JSON.stringify(v, (_k, val) => (typeof val === "bigint" ? `0x${val.toString(16)}` : val));
+}
 const staleRes = fmHost.dispatch(baseReq, null, { rectsBytes: rectBytes, allowMixedFallback: false });
 assert(staleRes.status === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED && staleRes.reason === KWFEX_WINE_FM_REASON_STALE_EPOCH &&
        staleRes.faultKind === "unsupported" && staleRes.faultVa === null && staleRes.committed === false,
-       `stale epoch reject: ${JSON.stringify(staleRes)}`);
+       `stale epoch reject: ${fmt(staleRes)}`);
 assert(Buffer.from(new Uint8Array(guestMemory.buffer, DST_MEM_BASE, len)).equals(dstInit), "stale epoch zero mutation");
 
 /* Test 2: COW_RO destination page on middle page -> FAULT before mutation (0 fallback!) */
