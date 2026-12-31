@@ -204,6 +204,9 @@ int32_t kwfex_z3e_preflight_rect_rw3(
  * NEVER collide. Wraparound-proof lookup: (va - base) < cap. */
 enum { GVA_BSC_SLOTS = 128 };
 typedef struct {
+  uint64_t last_base;
+  uint64_t last_cap;
+  uint64_t last_off;
   uint64_t base[GVA_BSC_SLOTS];
   uint64_t cap[GVA_BSC_SLOTS];
   uint64_t off[GVA_BSC_SLOTS];
@@ -215,6 +218,8 @@ typedef struct {
 } gva_batch_span_cache_t;
 
 static inline void gva_bsc_init(gva_batch_span_cache_t *b) {
+  b->w.last_cap = 0u;
+  b->r.last_cap = 0u;
   const v128_t z = wasm_i64x2_splat(0);
   for (uint32_t i = 0u; i < GVA_BSC_SLOTS; i += 2u) {
     wasm_v128_store(&b->w.cap[i], z);
@@ -226,13 +231,20 @@ static inline uint32_t gva_bsc_idx(uint64_t va) {
   return (uint32_t)(((va >> 16) ^ ((va >> 22) * 23u)) & (GVA_BSC_SLOTS - 1));
 }
 
-static inline int32_t gva_bsc_lookup(const gva_bsc_bank_t *bk, uint64_t va, uint64_t *bva, uint64_t *cap, uint64_t *boff) {
+static inline int32_t gva_bsc_lookup(gva_bsc_bank_t *bk, uint64_t va, uint64_t *bva, uint64_t *cap, uint64_t *boff) {
+  const uint64_t lc = bk->last_cap;
+  if (lc != 0u && (va - bk->last_base) < lc) {
+    *bva = bk->last_base;
+    *cap = lc;
+    *boff = bk->last_off;
+    return 1;
+  }
   const uint32_t h = gva_bsc_idx(va);
   const uint64_t c = bk->cap[h];
   if (c != 0u && (va - bk->base[h]) < c) {
-    *bva = bk->base[h];
-    *cap = c;
-    *boff = bk->off[h];
+    bk->last_base = *bva = bk->base[h];
+    bk->last_cap  = *cap = c;
+    bk->last_off  = *boff = bk->off[h];
     return 1;
   }
   return 0;
@@ -254,16 +266,16 @@ static inline void gva_bsc_store_one(gva_bsc_bank_t *bk, uint32_t h, uint64_t va
         const uint64_t m_va = (va < bv) ? va : bv;
         const uint64_t m_bo = (va < bv) ? back_off : bo;
         const uint64_t m_end = (new_end > old_end) ? new_end : old_end;
-        bk->base[h] = m_va;
-        bk->cap[h] = m_end - m_va;
-        bk->off[h] = m_bo;
+        bk->base[h] = bk->last_base = m_va;
+        bk->cap[h]  = bk->last_cap  = m_end - m_va;
+        bk->off[h]  = bk->last_off  = m_bo;
         return;
       }
     }
   }
-  bk->base[h] = va;
-  bk->cap[h] = ulen;
-  bk->off[h] = back_off;
+  bk->base[h] = bk->last_base = va;
+  bk->cap[h]  = bk->last_cap  = ulen;
+  bk->off[h]  = bk->last_off  = back_off;
 }
 
 static inline void gva_bsc_insert(gva_bsc_bank_t *bk, uint64_t va, int32_t len, uint64_t back_off) {
@@ -278,6 +290,11 @@ static inline void gva_bsc_insert(gva_bsc_bank_t *bk, uint64_t va, int32_t len, 
 static inline int32_t gva_bsc_covers(const gva_bsc_bank_t *bk, uint64_t min_va, uint64_t span) {
   if (span == 0u) return 1;
   if (min_va + span < min_va) return 0;
+  const uint64_t lc = bk->last_cap;
+  if (lc != 0u) {
+    const uint64_t ld = min_va - bk->last_base;
+    if (ld < lc && span <= lc - ld) return 1;
+  }
   const uint64_t max_end = min_va + span;
   uint64_t cur = min_va;
   #pragma clang loop vectorize(disable) unroll(disable)
@@ -8894,16 +8911,16 @@ int32_t kwfex_z3e_yuy2_to_xrgb8888_bt709(
 
 /* Windows GDI CreateHatchBrush / PatBlt arbitrary 8x8 monochrome bitmask pattern tile fill.
  * Supports opaque & transparent bg, signed brush_org_x/y, 8 px/iter pure v128.bitselect. */
-__attribute__((visibility("default")))
-int32_t kwfex_z3e_hatch_brush_tile_32(
+static int32_t hatch_brush_tile_32_bsc(
     uint64_t dst_va, int32_t d_stride,
     int32_t w, int32_t h,
     uint64_t pattern_8x8,
     uint32_t fg_color, uint32_t bg_color,
     int32_t opaque,
-    int32_t brush_org_x, int32_t brush_org_y) {
+    int32_t brush_org_x, int32_t brush_org_y,
+    gva_batch_span_cache_t *bsc) {
   if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) || (d_stride & 3) != 0) return 2;
-  const int32_t prc = simd_preflight_w(dst_va, w * 4, h, d_stride);
+  const int32_t prc = batch_preflight_w(bsc, dst_va, w * 4, h, d_stride);
   if (prc < 0) return prc;
 
   const v128_t vzero = wasm_i32x4_splat(0);
@@ -8914,7 +8931,7 @@ int32_t kwfex_z3e_hatch_brush_tile_32(
   const uint32_t ox = (uint32_t)((-brush_org_x) & 7);
 
   gva_span_cache_t d_sc;
-  gva_sc_init(&d_sc, dst_va, w * 4, h, d_stride);
+  gva_sc_init_bsc(&d_sc, dst_va, w * 4, h, d_stride, bsc);
   for (int32_t y = 0; y < h; ++y) {
     const uint32_t ry = (uint32_t)((y - brush_org_y) & 7);
     const uint32_t row_mask = (uint32_t)((pattern_8x8 >> (ry * 8u)) & 0xffu);
@@ -8965,6 +8982,18 @@ int32_t kwfex_z3e_hatch_brush_tile_32(
     }
   }
   return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_hatch_brush_tile_32(
+    uint64_t dst_va, int32_t d_stride,
+    int32_t w, int32_t h,
+    uint64_t pattern_8x8,
+    uint32_t fg_color, uint32_t bg_color,
+    int32_t opaque,
+    int32_t brush_org_x, int32_t brush_org_y) {
+  return hatch_brush_tile_32_bsc(
+      dst_va, d_stride, w, h, pattern_8x8, fg_color, bg_color, opaque, brush_org_x, brush_org_y, NULL);
 }
 
 /* Windows DrawEdge / FrameRect 1-call 4-edge UI border/bevel with ZERO interior overwrite.
@@ -9848,7 +9877,7 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return kwfex_z3e_blit_bilinear_affine_32(dst, d_str, src, s_str, w, h, sw, sh, a0, a1, a2, a3, a4, a5, a6);
     case KWFEX_DIBDRV_OP_EXT_HATCH_BRUSH_32: {
       const uint64_t pat = (uint64_t)(uint32_t)a0 | ((uint64_t)(uint32_t)a1 << 32);
-      return kwfex_z3e_hatch_brush_tile_32(dst, d_str, w, h, pat, ca, (uint32_t)a2, a3, a4, a5);
+      return hatch_brush_tile_32_bsc(dst, d_str, w, h, pat, ca, (uint32_t)a2, a3, a4, a5, bsc);
     }
     case KWFEX_DIBDRV_OP_EXT_TRIANGLE_FILL_32:
       return kwfex_z3e_triangle_fill_flat_32(dst, d_str, w, h, a0, a1, a2, a3, a4, a5, ca);
@@ -9906,6 +9935,7 @@ int32_t kwfex_z3e_dibdrv_dispatch_batch_v2(
   desc_sc.min_va = descs_va;
   desc_sc.max_end = descs_va + total_bytes;
   desc_sc.rev = 0;
+  desc_sc.contig_ok = 1;
   desc_sc.bsc = &bsc;
 
   _Alignas(16) uint8_t buf[128];

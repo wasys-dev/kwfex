@@ -206,12 +206,12 @@ uint32_t kwfex_dib_copy_rect_8888(
   return KWFEX_WINE_BLEND_OK;
 }
 
-/* 3b. Solid fill for 16bpp/24bpp via unmodified upstream funcs_16 / funcs_24 */
+/* 3b. Solid fill for 15bpp (RGB555) / 16bpp (RGB565) / 24bpp via unmodified upstream funcs_{555,16,24} */
 __attribute__((visibility("default")))
 uint32_t kwfex_dib_solid_rects_bpp(
     uint32_t dst_row0_off, int32_t width, int32_t height, int32_t stride,
     int32_t bpp, uint32_t num_rects, uint32_t and_mask, uint32_t xor_mask) {
-  if (width <= 0 || height <= 0 || (bpp != 16 && bpp != 24) || num_rects > KWFEX_WINE_BLEND_MAX_RECTS) {
+  if (width <= 0 || height <= 0 || (bpp != 15 && bpp != 16 && bpp != 24) || num_rects > KWFEX_WINE_BLEND_MAX_RECTS) {
     return KWFEX_WINE_BLEND_ERR_INVALID_ARG;
   }
   RECT wine_rects[KWFEX_WINE_BLEND_MAX_RECTS];
@@ -221,10 +221,15 @@ uint32_t kwfex_dib_solid_rects_bpp(
     wine_rects[i].right = g_lib_rects[i].right;
     wine_rects[i].bottom = g_lib_rects[i].bottom;
   }
-  const primitive_funcs *df = (bpp == 16) ? &funcs_16 : &funcs_24;
+  const primitive_funcs *df = (bpp == 15) ? &funcs_555 : ((bpp == 16) ? &funcs_16 : &funcs_24);
   kwfex_wine_dib_surface_v1 s = { 0 };
-  s.width = width; s.height = height; s.stride = stride; s.bit_count = (uint32_t)bpp;
-  if (bpp == 16) {
+  s.width = width; s.height = height; s.stride = stride; s.bit_count = (bpp == 15) ? 16u : (uint32_t)bpp;
+  if (bpp == 15) {
+    s.compression = KWFEX_WINE_BI_RGB;
+    s.red_mask = 0x7c00u; s.green_mask = 0x03e0u; s.blue_mask = 0x001fu;
+    s.red_shift = 10u; s.green_shift = 5u; s.blue_shift = 0u;
+    s.red_len = 5u; s.green_len = 5u; s.blue_len = 5u;
+  } else if (bpp == 16) {
     s.compression = KWFEX_WINE_BI_BITFIELDS;
     s.red_mask = 0xf800u; s.green_mask = 0x07e0u; s.blue_mask = 0x001fu;
     s.red_shift = 11u; s.green_shift = 5u; s.blue_shift = 0u;
@@ -242,18 +247,19 @@ uint32_t kwfex_dib_solid_rects_bpp(
   return KWFEX_WINE_BLEND_OK;
 }
 
-/* 3c. ROP BitBlt copy for 16bpp/24bpp via unmodified upstream funcs_16 / funcs_24 */
+/* 3c. ROP BitBlt copy for 15bpp (RGB555) / 16bpp (RGB565) / 24bpp via unmodified upstream funcs_{555,16,24} */
 __attribute__((visibility("default")))
 uint32_t kwfex_dib_copy_rect_bpp(
     uint32_t dst_row0_off, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
     uint32_t src_row0_off, int32_t src_w, int32_t src_h, int32_t src_stride,
     int32_t bpp, int32_t l, int32_t t, int32_t r, int32_t b,
     int32_t origin_x, int32_t origin_y, int32_t rop2) {
-  if (bpp != 16 && bpp != 24) return KWFEX_WINE_BLEND_ERR_INVALID_ARG;
-  const primitive_funcs *df = (bpp == 16) ? &funcs_16 : &funcs_24;
+  if (bpp != 15 && bpp != 16 && bpp != 24) return KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+  const primitive_funcs *df = (bpp == 15) ? &funcs_555 : ((bpp == 16) ? &funcs_16 : &funcs_24);
+  const uint32_t bc = (bpp == 15) ? 16u : (uint32_t)bpp;
   kwfex_wine_dib_surface_v1 ds = { 0 }, ss = { 0 };
-  ds.width = dst_w; ds.height = dst_h; ds.stride = dst_stride; ds.bit_count = (uint32_t)bpp;
-  ss.width = src_w; ss.height = src_h; ss.stride = src_stride; ss.bit_count = (uint32_t)bpp;
+  ds.width = dst_w; ds.height = dst_h; ds.stride = dst_stride; ds.bit_count = bc;
+  ss.width = src_w; ss.height = src_h; ss.stride = src_stride; ss.bit_count = bc;
   dib_info dst_dib, src_dib;
   fill_real_dib_info(&dst_dib, g_lib_dst + dst_row0_off, &ds, df);
   fill_real_dib_info(&src_dib, g_lib_src + src_row0_off, &ss, df);

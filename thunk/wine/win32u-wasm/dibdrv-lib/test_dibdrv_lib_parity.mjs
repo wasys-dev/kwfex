@@ -211,16 +211,18 @@ for (let i = 0; i < copyCases.length; i++) {
   assert(got.equals(nat.data) && !got.equals(dstInit), `${tc.name}: copy_rect parity`);
 }
 
-/* ---------- 3b. funcs_16 / funcs_24 solid_rects & copy_rect (GE-Proton11-20 & Wine 11.0!) ---------- */
+/* ---------- 3b. funcs_555 / funcs_16 / funcs_24 solid_rects & copy_rect (GE-Proton11-20 & Wine 11.0!) ---------- */
 const solidBppCases = [
-  { name: "solid16_td_copy", bpp: 16, w: 23, h: 13, stride: 23 * 2 + 6, andM: 0x0000, xorM: 0x3b71, rects: [{ l: 1, t: 1, r: 9, b: 7 }, { l: 11, t: 4, r: 21, b: 12 }] },
-  { name: "solid16_bu_xor",  bpp: 16, w: 19, h: 11, stride: -(19 * 2 + 4), andM: 0xffff, xorM: 0x5aa5, rects: [{ l: 0, t: 1, r: 17, b: 10 }] },
-  { name: "solid24_td_copy", bpp: 24, w: 21, h: 13, stride: 21 * 3 + 5, andM: 0x000000, xorM: 0x11aa55, rects: [{ l: 2, t: 1, r: 10, b: 8 }, { l: 11, t: 5, r: 20, b: 12 }] },
-  { name: "solid24_bu_xor",  bpp: 24, w: 17, h: 11, stride: -(17 * 3 + 3), andM: 0xffffff, xorM: 0x336699, rects: [{ l: 1, t: 2, r: 16, b: 10 }] },
+  { name: "solid555_td_copy", bpp: 15, w: 23, h: 13, stride: 23 * 2 + 6, andM: 0x0000, xorM: 0x2a55, rects: [{ l: 1, t: 1, r: 9, b: 7 }, { l: 11, t: 4, r: 21, b: 12 }] },
+  { name: "solid555_bu_xor",  bpp: 15, w: 19, h: 11, stride: -(19 * 2 + 4), andM: 0xffff, xorM: 0x15aa, rects: [{ l: 0, t: 1, r: 17, b: 10 }] },
+  { name: "solid16_td_copy",  bpp: 16, w: 23, h: 13, stride: 23 * 2 + 6, andM: 0x0000, xorM: 0x3b71, rects: [{ l: 1, t: 1, r: 9, b: 7 }, { l: 11, t: 4, r: 21, b: 12 }] },
+  { name: "solid16_bu_xor",   bpp: 16, w: 19, h: 11, stride: -(19 * 2 + 4), andM: 0xffff, xorM: 0x5aa5, rects: [{ l: 0, t: 1, r: 17, b: 10 }] },
+  { name: "solid24_td_copy",  bpp: 24, w: 21, h: 13, stride: 21 * 3 + 5, andM: 0x000000, xorM: 0x11aa55, rects: [{ l: 2, t: 1, r: 10, b: 8 }, { l: 11, t: 5, r: 20, b: 12 }] },
+  { name: "solid24_bu_xor",   bpp: 24, w: 17, h: 11, stride: -(17 * 3 + 3), andM: 0xffffff, xorM: 0x336699, rects: [{ l: 1, t: 2, r: 16, b: 10 }] },
 ];
 for (let i = 0; i < solidBppCases.length; i++) {
   const tc = solidBppCases[i];
-  const B = tc.bpp >> 3;
+  const B = tc.bpp === 15 ? 2 : (tc.bpp >> 3);
   const dstLen = (tc.h - 1) * Math.abs(tc.stride) + tc.w * B;
   const dstR0 = tc.stride > 0 ? 0 : (tc.h - 1) * Math.abs(tc.stride);
   const dstInit = makePattern(dstLen, 800 + i);
@@ -237,14 +239,16 @@ for (let i = 0; i < solidBppCases.length; i++) {
 }
 
 const copyBppCases = [
-  { name: "copy16_td_srccopy",   bpp: 16, w: 25, h: 15, dstStride: 25 * 2 + 6, srcW: 29, srcH: 19, srcStride: 29 * 2 + 4, l: 2, t: 1, r: 21, b: 13, ox: 2, oy: 1, rop2: 13 },
-  { name: "copy16_bu_srcinvert", bpp: 16, w: 21, h: 13, dstStride: -(21 * 2 + 4), srcW: 27, srcH: 17, srcStride: -(27 * 2 + 6), l: 1, t: 2, r: 18, b: 11, ox: 1, oy: 2, rop2: 7 },
-  { name: "copy24_td_srccopy",   bpp: 24, w: 23, h: 13, dstStride: 23 * 3 + 5, srcW: 27, srcH: 17, srcStride: 27 * 3 + 3, l: 1, t: 1, r: 20, b: 12, ox: 2, oy: 1, rop2: 13 },
-  { name: "copy24_bu_srcinvert", bpp: 24, w: 19, h: 11, dstStride: -(19 * 3 + 3), srcW: 23, srcH: 15, srcStride: -(23 * 3 + 5), l: 0, t: 1, r: 17, b: 10, ox: 1, oy: 1, rop2: 7 },
+  { name: "copy555_td_srccopy",   bpp: 15, w: 25, h: 15, dstStride: 25 * 2 + 6, srcW: 29, srcH: 19, srcStride: 29 * 2 + 4, l: 2, t: 1, r: 21, b: 13, ox: 2, oy: 1, rop2: 13 },
+  { name: "copy555_bu_srcinvert", bpp: 15, w: 21, h: 13, dstStride: -(21 * 2 + 4), srcW: 27, srcH: 17, srcStride: -(27 * 2 + 6), l: 1, t: 2, r: 18, b: 11, ox: 1, oy: 2, rop2: 7 },
+  { name: "copy16_td_srccopy",    bpp: 16, w: 25, h: 15, dstStride: 25 * 2 + 6, srcW: 29, srcH: 19, srcStride: 29 * 2 + 4, l: 2, t: 1, r: 21, b: 13, ox: 2, oy: 1, rop2: 13 },
+  { name: "copy16_bu_srcinvert",  bpp: 16, w: 21, h: 13, dstStride: -(21 * 2 + 4), srcW: 27, srcH: 17, srcStride: -(27 * 2 + 6), l: 1, t: 2, r: 18, b: 11, ox: 1, oy: 2, rop2: 7 },
+  { name: "copy24_td_srccopy",    bpp: 24, w: 23, h: 13, dstStride: 23 * 3 + 5, srcW: 27, srcH: 17, srcStride: 27 * 3 + 3, l: 1, t: 1, r: 20, b: 12, ox: 2, oy: 1, rop2: 13 },
+  { name: "copy24_bu_srcinvert",  bpp: 24, w: 19, h: 11, dstStride: -(19 * 3 + 3), srcW: 23, srcH: 15, srcStride: -(23 * 3 + 5), l: 0, t: 1, r: 17, b: 10, ox: 1, oy: 1, rop2: 7 },
 ];
 for (let i = 0; i < copyBppCases.length; i++) {
   const tc = copyBppCases[i];
-  const B = tc.bpp >> 3;
+  const B = tc.bpp === 15 ? 2 : (tc.bpp >> 3);
   const dstLen = (tc.h - 1) * Math.abs(tc.dstStride) + tc.w * B;
   const srcLen = (tc.srcH - 1) * Math.abs(tc.srcStride) + tc.srcW * B;
   const dstR0 = tc.dstStride > 0 ? 0 : (tc.h - 1) * Math.abs(tc.dstStride);
@@ -311,6 +315,8 @@ const report = {
     "primitives.c:funcs_16.blend_rects",
     "primitives.c:funcs_8888.solid_rects",
     "primitives.c:funcs_8888.copy_rect",
+    "primitives.c:funcs_555.solid_rects",
+    "primitives.c:funcs_555.copy_rect",
     "primitives.c:funcs_16.solid_rects",
     "primitives.c:funcs_16.copy_rect",
     "primitives.c:funcs_24.solid_rects",
@@ -328,4 +334,4 @@ const report = {
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2));
 console.log(`PASS [H3_WINE_DIBDRV_LIB_PARITY] checks=${checks} blend=${blendCases.length} solid=${solidCases.length + solidBppCases.length} copy=${copyCases.length + copyBppCases.length} rops=${rops.length} pals=${palResults.length} imports=${importsList.length} invoked_imports=0 instances=1 wasm_bytes=${wasmBytes.length}`);
-console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=4 blend_32=4 blend_555=2 blend_565=2 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} solid_16=2 copy_rect_16=2 solid_24=2 copy_rect_24=2 rops=${rops.length} pals=${palResults.length} imports=0`);
+console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=4 blend_32=4 blend_555=2 blend_565=2 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} solid_555=2 copy_rect_555=2 solid_16=2 copy_rect_16=2 solid_24=2 copy_rect_24=2 rops=${rops.length} pals=${palResults.length} imports=0`);

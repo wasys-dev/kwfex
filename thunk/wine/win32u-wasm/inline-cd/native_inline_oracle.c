@@ -232,6 +232,41 @@ int main(void) {
       } else { rc = 1u; break; }
     }
   }
+  else if (req.variant == 15u && req.num_rects == 1u) {
+    /* Exact PatBlt 8x8 monochrome hatch brush (fg in offset_x, bg in offset_y, opaque=sca,
+     * pat_lo32 in dst.red_mask, pat_hi32 in dst.green_mask, ox=src.red_mask, oy=src.green_mask). */
+    const int l = rects[0].left, t = rects[0].top, r = rects[0].right, b = rects[0].bottom;
+    const uint64_t pat = (uint64_t)req.dst.red_mask | ((uint64_t)req.dst.green_mask << 32);
+    const uint32_t fg = (uint32_t)req.offset_x, bg = (uint32_t)req.offset_y;
+    const int opaque = (int)req.source_constant_alpha;
+    const int32_t ox = (int32_t)req.src.red_mask, oy = (int32_t)req.src.green_mask;
+    uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 4;
+    for (int y = t; y < b; ++y, dp += req.dst.stride) {
+      const uint32_t ry = (uint32_t)((y - oy) & 7);
+      const uint32_t rm = (uint32_t)((pat >> (ry * 8u)) & 0xffu);
+      uint32_t *d32 = (uint32_t *)dp;
+      for (int x = 0; x < (r - l); ++x) {
+        const uint32_t cx = (uint32_t)((x - ox) & 7);
+        if ((rm >> (7u - cx)) & 1u) d32[x] = fg;
+        else if (opaque) d32[x] = bg;
+      }
+    }
+  }
+  else if (req.variant == 16u && req.num_rects == 1u) {
+    /* Exact GdiTransparentBlt 32bpp color-key (key RGB in offset_x, byte3 preserved on match). */
+    const int l = rects[0].left, t = rects[0].top, r = rects[0].right, b = rects[0].bottom;
+    const uint32_t key = (uint32_t)req.offset_x & 0x00ffffffu;
+    uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 4;
+    const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)t * req.src.stride + l * 4;
+    for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) {
+      uint32_t *d32 = (uint32_t *)dp;
+      const uint32_t *s32 = (const uint32_t *)sp;
+      for (int x = 0; x < (r - l); ++x) {
+        const uint32_t px = s32[x];
+        if ((px & 0x00ffffffu) != key) d32[x] = px;
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
