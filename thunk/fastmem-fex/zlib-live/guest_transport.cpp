@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 
 #include "guest_transport.h"
 #include "kwfex_zlib_contract.h"
@@ -60,6 +61,22 @@ int live_transport(void *, uint32_t op_id, const uint8_t thunk_sha256[32],
                : "memory");
   ++g_calls;
   const int status = static_cast<int>(static_cast<uint32_t>(rax));
+  std::fprintf(stderr,
+               "KWFEX_ZLIB_GUEST_CPUID_RETURN status=%d result_ptr=%p zlib_rc_ptr=%p\n",
+               status, static_cast<void *>(out_result), static_cast<void *>(out_zlib_rc));
+  if (status == static_cast<int>(KWFEX_FT_OK)) {
+    uint32_t committed = 0u;
+    uint32_t magic = 0u;
+    uint32_t op_id = 0u;
+    int32_t count_a = 0;
+    std::memcpy(&committed, reinterpret_cast<const uint8_t *>(out_result) + 0u, sizeof(committed));
+    std::memcpy(&magic, reinterpret_cast<const uint8_t *>(out_result) + 8u, sizeof(magic));
+    std::memcpy(&op_id, reinterpret_cast<const uint8_t *>(out_result) + 12u, sizeof(op_id));
+    std::memcpy(&count_a, reinterpret_cast<const uint8_t *>(out_result) + 16u, sizeof(count_a));
+    std::fprintf(stderr,
+                 "KWFEX_ZLIB_GUEST_RESULT committed=%u magic=%08x op=%u count_a=%d\n",
+                 committed, magic, op_id, count_a);
+  }
   if (status == static_cast<int>(KWFEX_FT_ERR_GUEST_FAULT))
     ++g_faults;
   if (status == static_cast<int>(KWFEX_FT_ERR_FALLBACK_UNSUPPORTED))
