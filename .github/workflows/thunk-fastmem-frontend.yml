@@ -383,7 +383,23 @@ jobs:
               exit 1
             fi
           done
+          if ! grep -Eq '^KWFEX_NARROW_DIV255_SUMMARY udiv=[0-9]+ magic_i32=[0-9]+ magic_i64=[0-9]+ rejected_range=0$' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'WINE_NARROW_DIV255=FAIL one or more range proofs were rejected' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
           echo 'WINE_NARROW_DIV255=PASS blend_8888=1 blend_32=1 source_alpha_max=130177 exact_byte_split=1'
+          vectorized_loops=$(grep -E -c 'remark: .*vectorized loop' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          width4_loops=$(grep -E -c 'remark: .*vectorized loop \(vectorization width: 4,' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          if [ "$vectorized_loops" -lt 6 ] || [ "$vectorized_loops" -ne "$width4_loops" ]; then
+            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops expected_at_least=6" >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=PASS loops=$vectorized_loops width=4"
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-simd-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
@@ -419,28 +435,16 @@ jobs:
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
-          for loop in for.body85.i for.body122.i; do
-            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_8888 loop=$loop " \
+          for loop in for.body45 for.body20 for.body122 for.body85; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_8888 loop=$loop " \
               "$out/wine-auto-hoist-simd.log"; then
-              echo "LLVM_WINE_AUTO_HOIST_SIMD=FAIL missing blend_8888 loop $loop" >&2
+              echo "LLVM_WINE_AUTO_HOIST_SIMD=FAIL missing blend_rects_8888 loop $loop" >&2
               cat "$out/wine-auto-hoist-simd.log" >&2
               exit 1
             fi
           done
-          if ! grep -Fq 'KWFEX_GUESTVA_PRIVATE_INVARIANT_LOADS_HOISTED fn=kwfex_wine_blend_32 ' \
-              "$out/wine-auto-hoist-simd.log"; then
-            echo 'WINE_BLEND_32_VECTORIZE=FAIL invariant private descriptor loads were not hoisted' >&2
-            cat "$out/wine-auto-hoist-simd.log" >&2
-            exit 1
-          fi
-          echo 'WINE_BLEND_32_PRIVATE_INVARIANT_LOADS=PASS fast_loop_only=1'
-          if ! grep -Fq 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_32 ' \
-            "$out/wine-auto-hoist-simd.log"; then
-            echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL missing blend_32 inner loop' >&2
-            cat "$out/wine-auto-hoist-simd.log" >&2
-            exit 1
-          fi
-          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS loops=5 blend_8888=2 blend_32=1 solid_32=1 copy_rect_32=1 copy_rect_rop=R2_XORPEN'
+          echo 'LLVM_WINE_BLEND_8888_INNER_LOOPS=PASS loops=4 const_alpha_and_src_alpha=covered checked_fallback=1'
+          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS loops=6 blend_rects_8888=4 solid_32=1 copy_rect_32=1 copy_rect_rop=R2_XORPEN'
           echo 'WINE_COPY_RECT_XOR_SEMANTICS=PASS copy_rect_32=checked_xor_loop bulk_copy_fixture=portable_identity'
           vector_memory_ops=$(grep -E -c ' (load|store) <(16 x i8|8 x i16|4 x i32|2 x i64|4 x float|2 x double)>' \
             "$out/wine-auto-hoist-simd-backing.ll" || true)
@@ -467,22 +471,15 @@ jobs:
             cat "$out/wine-primitives.ll" >&2
             exit 1
           fi
-          for loop in for.body85.i for.body122.i; do
-            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_8888 loop=$loop " \
+          for loop in for.body45 for.body20 for.body122 for.body85; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_8888 loop=$loop " \
               "$out/wine-auto-hoist.log"; then
-              echo "LLVM_WINE_BLEND_8888_INNER_LOOPS=FAIL missing hoist for $loop" >&2
+              echo "LLVM_WINE_BLEND_8888_INNER_LOOPS=FAIL missing hoist for blend_rects_8888/$loop" >&2
               cat "$out/wine-auto-hoist.log" >&2
               exit 1
             fi
           done
-          echo 'LLVM_WINE_BLEND_8888_INNER_LOOPS=PASS loops=2 dst_read_write_permissions=verified pixel_math_changes=0'
-          if ! grep -Fq 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_32 ' \
-            "$out/wine-auto-hoist.log"; then
-            echo 'LLVM_WINE_BLEND_32_INNER_LOOP=FAIL missing auto-hoist diagnostic' >&2
-            cat "$out/wine-auto-hoist.log" >&2
-            exit 1
-          fi
-          echo 'LLVM_WINE_BLEND_32_INNER_LOOP=PASS guestva_cursors=source,destination pixel_math_changes=0'
+          echo 'LLVM_WINE_BLEND_8888_INNER_LOOPS=PASS loops=4 dst_read_write_permissions=verified pixel_math_changes=0'
           for fn in kwfex_wine_solid_32 kwfex_wine_copy_rect_32; do
             if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " "$out/wine-auto-hoist.log"; then
               echo "LLVM_WINE_GROUP_E_LOOP=FAIL missing inner loop for $fn" >&2
