@@ -157,8 +157,9 @@ static int run_case(const char *name, int w, int h, int top_down, int use_bf,
     char hex[65];
     sha_hex(&sc, hex);
 
-    printf("Z2_ALPHABLEND_CASE {\"case\":\"%s\",\"ok\":%s,\"guard_ok\":%s,\"w\":%d,\"h\":%d,\"top_down\":%s,\"bf\":%s,\"sca\":%u,\"af\":%u,\"overlap\":%s,\"dst_sha256\":\"%s\"}\n",
-           name, ok ? "true" : "false", guard_ok ? "true" : "false",
+    BOOL expect_ok = overlap ? FALSE : TRUE;
+    printf("Z2_ALPHABLEND_CASE {\"case\":\"%s\",\"ok\":%s,\"expect_ok\":%s,\"guard_ok\":%s,\"w\":%d,\"h\":%d,\"top_down\":%s,\"bf\":%s,\"sca\":%u,\"af\":%u,\"overlap\":%s,\"dst_sha256\":\"%s\"}\n",
+           name, ok ? "true" : "false", expect_ok ? "true" : "false", guard_ok ? "true" : "false",
            w, h, top_down ? "true" : "false", use_bf ? "true" : "false",
            (unsigned)sca, (unsigned)af, overlap ? "true" : "false", hex);
     fflush(stdout);
@@ -172,7 +173,7 @@ static int run_case(const char *name, int w, int h, int top_down, int use_bf,
     }
     DeleteObject(dst_bmp);
     DeleteDC(dst_dc);
-    return (ok && guard_ok) ? 0 : 1;
+    return (ok == expect_ok && guard_ok) ? 0 : 1;
 }
 
 int main(void) {
