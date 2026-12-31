@@ -123,6 +123,8 @@ function importedMemories(bytes) {
 }
 
 const memoryImports = importedMemories(moduleBytes);
+const PRIVATE_PAGE_BYTES = 4096;
+const PRIVATE_RESET_BLOCK_BYTES = 64 * 1024;
 const nonMemoryImportNames = moduleImports
   .filter((item) => item.kind !== 'memory')
   .map((item) => `${item.module}.${item.name}`);
@@ -622,11 +624,25 @@ function instantiateOrReuse(kernel, memory, cpu) {
     const privateSnapshotBuffer = Buffer.from(privateSnapshot.buffer,
       privateSnapshot.byteOffset, privateSnapshot.byteLength);
     const privatePages = [];
-    for (let offset = 0; offset < privateBytes.byteLength; offset += 4096) {
-      const end = Math.min(offset + 4096, privateBytes.byteLength);
+    for (let offset = 0; offset < privateBytes.byteLength;
+      offset += PRIVATE_PAGE_BYTES) {
+      const end = Math.min(offset + PRIVATE_PAGE_BYTES, privateBytes.byteLength);
       privatePages.push({
         current: privateBufferView.subarray(offset, end),
         initial: privateSnapshotBuffer.subarray(offset, end),
+      });
+    }
+    const privateResetBlocks = [];
+    for (let offset = 0; offset < privateBytes.byteLength;
+      offset += PRIVATE_RESET_BLOCK_BYTES) {
+      const end = Math.min(offset + PRIVATE_RESET_BLOCK_BYTES,
+        privateBytes.byteLength);
+      const firstPage = Math.floor(offset / PRIVATE_PAGE_BYTES);
+      privateResetBlocks.push({
+        current: privateBufferView.subarray(offset, end),
+        initial: privateSnapshotBuffer.subarray(offset, end),
+        firstPage,
+        pageCount: Math.ceil(end / PRIVATE_PAGE_BYTES) - firstPage,
       });
     }
     residentInstance = {
@@ -646,6 +662,7 @@ function instantiateOrReuse(kernel, memory, cpu) {
       privateSnapshot,
       privateSnapshotBuffer,
       privatePages,
+      privateResetBlocks,
     };
     stats.residentInstanceCreates++;
     return body;
@@ -659,20 +676,29 @@ function instantiateOrReuse(kernel, memory, cpu) {
   const privateBytes = cached.privateBytes;
   assert.equal(privateBytes.byteLength, cached.privateSnapshot.byteLength,
     'resident private memory changed size during dispatch reset');
-  // Check every byte against the retained full snapshot. Only pages that
-  // actually differ are copied back, and each copied page is checked again.
-  // Quiet timing skips the redundant whole-buffer comparison because this
-  // exhaustive page walk already checked/restored every byte. Diagnostic
-  // runs retain the independent whole-buffer equivalence assertion.
-  for (const page of cached.privatePages) {
-    stats.privateSnapshotPagesChecked++;
-    if (!page.current.equals(page.initial)) {
-      page.current.set(page.initial);
-      stats.privateSnapshotPagesRestored++;
-      stats.privateSnapshotBytesRestored += page.current.byteLength;
-      assert.ok(page.current.equals(page.initial),
-        'resident private-memory page did not restore to its snapshot');
+  // Native Buffer equality checks every byte in clean 64 KiB blocks with far
+  // fewer JS calls. A changed block is narrowed to cached 4 KiB page views;
+  // each changed page is restored in full and compared again. This gives
+  // quiet and diagnostic C/D the same complete snapshot restoration.
+  for (const block of cached.privateResetBlocks) {
+    if (block.current.equals(block.initial)) {
+      stats.privateSnapshotPagesChecked += block.pageCount;
+      continue;
     }
+    const pageEnd = block.firstPage + block.pageCount;
+    for (let pageIndex = block.firstPage; pageIndex < pageEnd; pageIndex++) {
+      const page = cached.privatePages[pageIndex];
+      stats.privateSnapshotPagesChecked++;
+      if (!page.current.equals(page.initial)) {
+        page.current.set(page.initial);
+        stats.privateSnapshotPagesRestored++;
+        stats.privateSnapshotBytesRestored += page.current.byteLength;
+        assert.ok(page.current.equals(page.initial),
+          'resident private-memory page did not restore to its snapshot');
+      }
+    }
+    assert.ok(block.current.equals(block.initial),
+      'resident private-memory block did not restore to its snapshot');
   }
   if (!active?.quietTimed) {
     assert.equal(Buffer.compare(cached.privateBufferView,
@@ -715,23 +741,6 @@ function collectInlineStats(exports) {
     overflow_faults: values[5].toString(),
     page_slice_hits: pageSliceHits.toString(),
     page_slice_misses: pageSliceMisses.toString(),
-  };
-}
-
-function readQuietInlineStats(exports) {
-  const optionalStat = (index) => {
-    try {
-      return u64(exports.kwfex_inline_stats(index));
-    } catch (error) {
-      if (index === 8 || index === 9) return 0n;
-      throw error;
-    }
-  };
-  return {
-    readHits: optionalStat(0),
-    writeHits: optionalStat(1),
-    pageSliceHits: optionalStat(8),
-    pageSliceMisses: optionalStat(9),
   };
 }
 
@@ -977,7 +986,15 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         const quiet = quietTimingProof[String(operation)];
         assert.ok(quiet, `quiet timing received unsupported operation ${operation}`);
         if (quiet.dispatches === 0 && quiet.inlineStatsBefore === null)
-          quiet.inlineStatsBefore = readQuietInlineStats(body.exports);
+          // reset_stats ran immediately above on the first timed occurrence.
+          // All four counters used by the quiet proof therefore start at 0;
+          // avoid four extra Wasm export calls in setup.
+          quiet.inlineStatsBefore = {
+            readHits: 0n,
+            writeHits: 0n,
+            pageSliceHits: 0n,
+            pageSliceMisses: 0n,
+          };
       }
       if (quietTimed)
         active.setupPhases.inlineStatsSetupNs += process.hrtime.bigint() - phaseStarted;
