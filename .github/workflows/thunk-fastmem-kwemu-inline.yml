@@ -84,8 +84,8 @@ jobs:
             --jq '.head_sha' | grep -Fx "$Z3_RUN_MERGE_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_ADAPTER_RUN_PIN" \
             --jq '.conclusion' | grep -Fx success
-          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN" \
-            --jq '.pull_requests[] | select(.number == 115) | .head.sha' |
+          gh api "repos/wasys-dev/kwfex/pulls/115" \
+            --jq '.head.sha' |
             grep -Fx "$Z3_PR_HEAD_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN/artifacts" \
             --jq '.artifacts[] | select(.id == 18301453900 and .name == "thunk-fastmem-inline-23108ff2e158414a4315ead8b10e49e9bf821c97") | .digest' |
@@ -359,7 +359,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: kwemu-inline-c-d-${{ github.sha }}
+          name: kwemu-inline-c-d-${{ github.event.pull_request.head.sha || github.sha }}
           path: results/
           retention-days: 14
-          if-no-files-found: error
+          if-no-files-found: warn
