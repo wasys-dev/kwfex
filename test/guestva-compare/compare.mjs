@@ -210,10 +210,14 @@ function parseFexBaseline(root) {
 }
 
 function parseWine11(root, { latestZ2 = false } = {}) {
-	const statsByArm = Object.fromEntries(["stock", "mixed", "fastmem_probe"].map((arm) => [arm, parseJson(join(root, `${arm}-stats.json`))]));
+	const statsByArm = Object.fromEntries(["stock", "mixed", "fastmem_probe"].map((arm) => {
+		const path = join(root, `${arm}-stats.json`);
+		return [arm, existsSync(path) ? parseJson(path) : null];
+	}));
+	if (!statsByArm.mixed || !statsByArm.fastmem_probe) throw new Error("#112 artifact is missing required mixed or fastmem_probe stats JSON");
 	const exits = Object.fromEntries(["stock", "mixed", "fastmem_probe"].map((arm) => [arm, parseJson(join(root, `${arm}-exit.json`))]));
 	const outputs = {};
-	for (const arm of Object.keys(statsByArm)) {
+	for (const arm of Object.keys(exits)) {
 		const path = join(root, `${arm}-stdout.txt`);
 		const rows = [];
 		for (const line of readText(path).split(/\r?\n/)) {
@@ -252,11 +256,13 @@ function parseWine11(root, { latestZ2 = false } = {}) {
 		inputDigests: readText(join(root, "inputs.sha256")).split(/\r?\n/).filter(Boolean),
 		outputs,
 		outputParity,
-		arms: Object.keys(statsByArm).map((arm) => {
-			const stats = statsByArm[arm];
+		arms: Object.keys(exits).map((arm) => {
+			const availableStats = statsByArm[arm];
+			const stats = availableStats ?? {};
 			const exit = exits[arm];
 			return {
 				arm,
+				statsAvailable: availableStats !== null,
 				cleanHalt: isCleanHalt(exit),
 				exit,
 				dispatchCalls: stats.calls ?? stats.dispatchAttempts ?? null,
