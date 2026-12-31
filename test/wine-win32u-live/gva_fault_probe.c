@@ -204,23 +204,36 @@ int main(void)
     if (!guard_ok) return fail("neg_stride", "guard_corrupted");
     printf("Z2_ABI10_GVA_TEST name=neg_stride status=%u guard_ok=1 PASS\n", r.status);
 
-    /* 6. Real Linux COW fork(): child writes via thunk, parent keeps canary intact */
+    /* 6. Real Linux COW fork() matching #96's two-phase contract:
+     *    - Phase 1 (unresolved COW PTE with !pte_w): thunk MUST refuse
+     *      pre-mutation (ERR_GUEST_FAULT=3, 0 bytes mutated).
+     *    - Phase 2 (ordinary guest store per page breaks Linux COW cleanly):
+     *      retry MUST succeed (OK=0), child gets blended pixels with guard
+     *      intact, and parent retains 100% unmodified snapshot. */
     memcpy(dst, ref, SZ);
     pid_t pid = fork();
     if (pid < 0) return fail("cow_fork", "fork");
     if (pid == 0) {
         init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
-        struct call_res cr = thunk_call(&req, 1);
-        if (cr.status != KWFEX_WINE_BLEND_OK) _exit(10);
-        if (dpx[5 * W + 5] == rpx[5 * W + 5]) _exit(11);
-        if (dpx[0] != rpx[0]) _exit(12);
+        struct call_res first = thunk_call(&req, 1);
+        if (first.status != KWFEX_WINE_BLEND_ERR_GUEST_FAULT) _exit(10);
+        if (memcmp(dst, ref, SZ) != 0) _exit(11);
+        /* Ordinary guest store per 4 KiB page triggers Linux COW fault. */
+        for (size_t off = 0; off < SZ; off += 4096u) {
+            volatile uint8_t *p = dst + off;
+            *p = *p;
+        }
+        struct call_res retry = thunk_call(&req, 1);
+        if (retry.status != KWFEX_WINE_BLEND_OK) _exit(12);
+        if (dpx[5 * W + 5] == rpx[5 * W + 5]) _exit(13);
+        if (dpx[0] != rpx[0]) _exit(14);
         _exit(0);
     }
     int wstatus = 0;
     if (waitpid(pid, &wstatus, 0) != pid || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)
         return fail("cow_fork", "child_failed");
     if (memcmp(dst, ref, SZ) != 0) return fail("cow_fork", "parent_corrupted");
-    printf("Z2_ABI10_GVA_TEST name=cow_fork parent_intact=1 child_exit=0 PASS\n");
+    printf("Z2_ABI10_GVA_TEST name=cow_fork first_status=3 unchanged=1 retry_status=0 parent_intact=1 child_exit=0 PASS\n");
 
     /* 7. Multi-call reuse (32 consecutive calls, single resident Wasm instance) */
     memcpy(dst, ref, SZ);
