@@ -42,8 +42,8 @@ _Static_assert(offsetof(dib_info, bits_va) == 0u, "Wine bits_va ABI");
 _Static_assert(offsetof(dib_info, color_table_va) == 8u, "Wine color_table_va ABI");
 _Static_assert(offsetof(dib_info, stride) == 28u, "Wine signed stride ABI");
 
-// Resolve to the existing LLVM-pass import symbols from the Wine object.
-// Reusing those symbols keeps the emitted module at the existing 12 imports.
+// The page-slice helpers provide efficient spans; the preflight helpers
+// distinguish faults when a slice miss returns zero, without dummy writes.
 extern int32_t __kwfex_auto_page_slice_read_span(uint64_t va,
     int32_t max_bytes, uint32_t private_out_offset)
     __attribute__((import_module("kwfex_guestva_raw"),
@@ -52,6 +52,10 @@ extern int32_t __kwfex_auto_page_slice_write_span(uint64_t va,
     int32_t max_bytes, uint32_t private_out_offset)
     __attribute__((import_module("kwfex_guestva_raw"),
                    import_name("page_slice_write_span")));
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
+extern int32_t kwfex_raw_preflight_read_span(uint64_t va, uint64_t len);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
+extern int32_t kwfex_raw_preflight_write_span(uint64_t va, uint64_t len);
 
 extern void kwfex_wine_blend_8888(const dib_info *, const RECT *,
                                   const dib_info *, const POINT *);
@@ -60,8 +64,6 @@ extern void kwfex_wine_blend_32(const dib_info *, const RECT *,
 extern void kwfex_wine_solid_32(const dib_info *, const RECT *, uint32_t);
 extern void kwfex_wine_copy_rect_32(const dib_info *, const RECT *,
                                     const dib_info *, const POINT *);
-
-enum { C1_SPAN_READ = 0, C1_SPAN_WRITE = 1, C1_MAX_SPAN_BYTES = 65536 };
 
 static int add_signed_va(uint64_t base, int64_t delta, uint64_t *result) {
   if (delta >= 0) {
@@ -75,6 +77,8 @@ static int add_signed_va(uint64_t base, int64_t delta, uint64_t *result) {
   *result = base - amount;
   return 1;
 }
+
+enum { C1_SPAN_READ = 0, C1_SPAN_WRITE = 1, C1_MAX_SPAN_BYTES = 65536 };
 
 static uint32_t private_offset_pointer(uint64_t *offset) {
   return (uint32_t)(uintptr_t)offset;
@@ -93,7 +97,18 @@ static int32_t probe_region(uint64_t va, uint64_t bytes, int access) {
       if (accepted == -5 || accepted == -6) return accepted;
       return -1;
     }
-    if (accepted == 0 || accepted > request) return -1;
+    if (accepted == 0) {
+      int32_t status = access == C1_SPAN_WRITE
+          ? kwfex_raw_preflight_write_span(va, (uint64_t)(uint32_t)request)
+          : kwfex_raw_preflight_read_span(va, (uint64_t)(uint32_t)request);
+      if (status != 0) return status;
+      // A status preflight can refresh a cold TLB. Retry slice acquisition
+      // once after that refresh; retain fail-closed behavior if it still misses.
+      accepted = access == C1_SPAN_WRITE
+          ? __kwfex_auto_page_slice_write_span(va, request, out)
+          : __kwfex_auto_page_slice_read_span(va, request, out);
+    }
+    if (accepted <= 0 || accepted > request) return -1;
     if (va > UINT64_MAX - (uint32_t)accepted) return -1;
     va += (uint32_t)accepted;
     bytes -= (uint32_t)accepted;
@@ -112,7 +127,7 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
       ? (uint64_t)(-(int64_t)stride) : (uint64_t)(uint32_t)stride;
 
   // A packed rectangle is one checked address interval even with a negative
-  // DIB stride. This lets the 16-page helper cover 256 KiB in four probes.
+  // DIB stride. Span probes keep the contiguous case bounded to 16-page chunks.
   if (stride_magnitude == row) {
     uint64_t length = row * rows;
     uint64_t low_va = first_row_va;

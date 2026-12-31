@@ -31,6 +31,8 @@ const allowedHelpers = new Set([
   "kwfex_guestva_raw.page_slice_rw_span",
   "kwfex_guestva_raw.page_slice_write_span",
   "kwfex_guestva_raw.page_slice_read_span",
+  "kwfex_guestva_raw.preflight_read_span",
+  "kwfex_guestva_raw.preflight_write_span",
   "kwfex_guestva_raw.atomic_load_u32",
   "kwfex_guestva_raw.atomic_load_u64",
   "kwfex_guestva_raw.atomic_store_u32",
@@ -80,6 +82,14 @@ const spanHelperSignatures = new Map([
     params: [0x7e, 0x7f, 0x7f], results: [0x7f],
   }],
 ]);
+const preflightSpanHelperSignatures = new Map([
+  ["kwfex_guestva_raw.preflight_read_span", {
+    params: [0x7e, 0x7e], results: [0x7f],
+  }],
+  ["kwfex_guestva_raw.preflight_write_span", {
+    params: [0x7e, 0x7e], results: [0x7f],
+  }],
+]);
 const atomicStatus = [0x7f];
 const atomicHelperSignatures = new Map([
   ["kwfex_guestva_raw.atomic_load_u32", { params: [0x7e, 0x7f], results: atomicStatus }],
@@ -93,7 +103,10 @@ const atomicHelperSignatures = new Map([
   ["kwfex_guestva_raw.atomic_cmpxchg_u32", { params: [0x7e, 0x7f, 0x7f, 0x7f], results: atomicStatus }],
   ["kwfex_guestva_raw.atomic_cmpxchg_u64", { params: [0x7e, 0x7e, 0x7e, 0x7f], results: atomicStatus }],
 ]);
-const helperSignatures = new Map([...spanHelperSignatures, ...atomicHelperSignatures]);
+const helperSignatures = new Map([
+  ...spanHelperSignatures, ...preflightSpanHelperSignatures,
+  ...atomicHelperSignatures,
+]);
 
 function readU32(buf, st) {
   let value = 0;
