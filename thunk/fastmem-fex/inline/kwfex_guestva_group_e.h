@@ -717,6 +717,37 @@ __attribute__((unused)) static inline int32_t kwfex_gva_span2_cache_read(
   return kwfex_gva_span2_cache_lookup(c, va, len, 0, out_off);
 }
 
+/* ============================================================================
+ * 11. Scatter-Gather GuestVA iovec DMA Helpers (kwfex_gva_iovec_t):
+ *    Two-phase atomic preflight across N { va, len } segments so a COW_RO (-5),
+ *    code_flag (-6), unmapped (-1), or 64-bit wraparound (-3) fault on segment
+ *    k aborts BEFORE writing a single byte to segments 0..k-1.
+ * ============================================================================ */
+typedef struct {
+  uint64_t va;
+  uint64_t len;
+} kwfex_gva_iovec_t;
+
+__attribute__((unused)) static inline int32_t kwfex_gva_iovec_preflight_read(
+    const kwfex_gva_iovec_t *iov, int32_t count) {
+  if (count < 0 || (count > 0 && iov == 0)) return -KWFEX_GVA_ST_OVERFLOW;
+  for (int32_t i = 0; i < count; i++) {
+    int32_t pf = kwfex_raw_preflight_read_span(iov[i].va, iov[i].len);
+    if (pf != 0) return pf;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_iovec_preflight_write(
+    const kwfex_gva_iovec_t *iov, int32_t count) {
+  if (count < 0 || (count > 0 && iov == 0)) return -KWFEX_GVA_ST_OVERFLOW;
+  for (int32_t i = 0; i < count; i++) {
+    int32_t pf = kwfex_raw_preflight_write_span(iov[i].va, iov[i].len);
+    if (pf != 0) return pf;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
 #ifdef __cplusplus
 }
 #endif
