@@ -34,6 +34,36 @@ The page-check result is kept distinct from the machine-close proof. The latter 
 
 On Actions' software renderer, report `rendererClass: "swiftshader_functional_only"` and `perfClaimAllowed: false`. No renderer timing is an acceptance result.
 
+## Opt-in in-session consumer
+
+`in-session-runner.mjs` is an isolated runner overlay for the pinned upstream page. Ordinary PR checks still run the unmodified `test/wine/page-check.mjs`. A `workflow_dispatch` with `consumer=z3` or `consumer=c1` checks out the selected consumer commit read-only, skips the unrelated Notepad page-check and separate close-only VM, opens the same pinned ABI 10 page, and calls `runOfficialPageScenario(ctx)` before closing that page.
+
+The runner supplies the frozen V1 `OfficialPageConsumerContext`: a live Playwright page, the parsed `contract.json`, same-page `KW.vm` relay helpers, renderer/audio/runtime metadata snapshots, per-run evidence directory, run indexes, and an idempotent `shutdownSamePageVm()`. Shutdown runs `sync`, captures `C3_GUEST_POWERDOWN`, issues `sudo poweroff` on that exact `KW.vm`, then awaits that VM's `{ code: 0, kind: "halt", reason: "halt" }` result with a bounded timeout. It never invokes `vm.stop()` and never substitutes another boot. Failure screenshots, consumer outputs, browser/server logs, and close records are uploaded even when the job fails.
+
+For Z3, the runner fetches the two exact open-game inputs inside each scenario guest and verifies the pinned ZIP and executable SHA-256s before invoking the consumer. The files remain scenario data; no Debian, kernel, Wine, or graphics image is rebuilt. Each Z3 arm gets its own page VM and its own same-VM halt result.
+
+For C1, the workflow checks out the consumer read-only at the requested full commit SHA and downloads the pinned `pe_scene_probe.exe` from wasys run `52761721730`, artifact `18243874768`. It verifies the artifact identity and PE SHA-256 `1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929` before passing its host path to the consumer. The C1-only browser init overlay instruments the pinned upstream `kw-pcm` AudioWorklet after the first audio snapshot, records its real stereo Float32 output, and returns the samples with the upstream SoundHost and AudioWorklet counters. It does not enable capture in the baseline or Z3 runs. C1 still decides whether the actual dmix route and audible tail pass; missing capture or counters remain blocked/failing evidence.
+
+Example after Z3's consumer module is published:
+
+```sh
+gh workflow run abi10-official-page.yml \
+  --repo wasys-dev/kwfex \
+  --ref codex/c3-abi10-official-page \
+  -f consumer=z3 \
+  -f consumer_sha=0bef6613e99681d2e81c61dfee9472b48c1c6791
+```
+
+The `c1` choice accepts the reviewed `C1 #107` head `a9ffa5bd54fd52a269cb840a5624662c846866f2` and the live run uses the exact pinned PE artifact above.
+
+```sh
+gh workflow run abi10-official-page.yml \
+  --repo wasys-dev/kwfex \
+  --ref codex/c3-abi10-official-page \
+  -f consumer=c1 \
+  -f consumer_sha=a9ffa5bd54fd52a269cb840a5624662c846866f2
+```
+
 ## Matched x86-64 desktop-relay contract
 
 For an x86 Thunk comparison, keep the existing official-page `KW.vm` and its wland/Xwayland, browser input, and ALSA route. Use the same x86 flavour, DXVK, ICD, and page VM in both arms. The selected ready asset is `wow64` from #91: its Unix ELF is x86-64, `kw-wine-env wow64` selects `VK_DRIVER_FILES=/usr/lib/kw/x86_64/kw_icd.json`, and that JSON names `/usr/lib/kw/x86_64/libvulkan_kw.so`. The pinned `dxvk-1` payload is DXVK 1.10.3 (`8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6`).

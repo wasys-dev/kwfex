@@ -6,6 +6,20 @@ on:
       - '.github/workflows/abi10-official-page.yml'
       - 'test/abi10-official-page/**'
   workflow_dispatch:
+    inputs:
+      consumer:
+        description: Pinned in-session consumer to run before its page VM shuts down
+        required: true
+        default: baseline
+        type: choice
+        options:
+          - baseline
+          - z3
+          - c1
+      consumer_sha:
+        description: Full 40-character wasys-dev/kwfex consumer commit SHA
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -23,6 +37,11 @@ jobs:
       FROZEN_ARTIFACT_DIGEST: sha256:4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b
       MANIFEST_SHA256: d6f149c5137733168c3650c5f759cea474eab6b7b761027ae7c01f7d8713a250
       Z2_WASYS_PIN: 5a7c21213a81c88c4e3b17be309466998909e0a5
+      C1_PE_RUN_ID: '52761721730'
+      C1_PE_ARTIFACT_ID: '18243874768'
+      C1_PE_ARTIFACT_NAME: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
+      C1_PE_ARTIFACT_DIGEST: sha256:fc0bfb1accaab4f793cec1b254e268f9a8715f2fbe199ab5814f850213eaa7c0
+      C1_PE_SHA256: 1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -166,6 +185,12 @@ jobs:
           cat out/route-contract.json
           cat out/x86-relay-launch-contract.json
 
+      - name: Syntax-check the opt-in in-session runner on Actions
+        timeout-minutes: 2
+        run: |
+          node --check test/abi10-official-page/in-session-runner.mjs
+          node --check test/abi10-official-page/audio-capture-overlay.js
+
       - name: Prepare the pinned upstream Wine page programs before Vite starts
         timeout-minutes: 30
         working-directory: vendor/unkernel
@@ -176,7 +201,62 @@ jobs:
           sha256sum vendor/build/wine/wine-programs.bin \
             > "$GITHUB_WORKSPACE/out/wine-programs.sha256"
 
+      - name: Validate selected consumer revision
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer != 'baseline' }}
+        env:
+          CONSUMER: ${{ inputs.consumer }}
+          CONSUMER_SHA: ${{ inputs.consumer_sha }}
+        run: |
+          set -euo pipefail
+          test "$CONSUMER" = z3 -o "$CONSUMER" = c1
+          if ! [[ "$CONSUMER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'consumer_sha must be a full lowercase 40-character commit SHA' >&2
+            exit 1
+          fi
+
+      - name: Check out the pinned read-only consumer revision
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer != 'baseline' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/kwfex
+          ref: ${{ inputs.consumer_sha }}
+          path: vendor/consumer
+          persist-credentials: false
+
+      - name: Verify the pinned C1 PE artifact identity
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'c1' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/wasys-dev/wasys/actions/runs/$C1_PE_RUN_ID/artifacts" > "$RUNNER_TEMP/c1-pe-artifacts.json"
+          jq -e --argjson id "$C1_PE_ARTIFACT_ID" --arg name "$C1_PE_ARTIFACT_NAME" --arg digest "$C1_PE_ARTIFACT_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/c1-pe-artifacts.json" >/dev/null
+
+      - name: Download the pinned C1 PE artifact from wasys
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'c1' }}
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/wasys
+          run-id: '52761721730'
+          github-token: ${{ github.token }}
+          name: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
+          path: out/c1-pinned-pe
+
+      - name: Verify the exact C1 PE input
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer == 'c1' }}
+        run: |
+          set -euo pipefail
+          pe="$(find out/c1-pinned-pe -type f -name pe_scene_probe.exe -print -quit)"
+          test -n "$pe"
+          actual="$(sha256sum "$pe" | cut -d' ' -f1)"
+          test "$actual" = "$C1_PE_SHA256"
+          echo "C1_PE_HOST_PATH=$GITHUB_WORKSPACE/$pe" >> "$GITHUB_ENV"
+          echo "C1_PINNED_PE=PASS sha256=$actual" | tee out/c1-pinned-pe-verification.log
+
       - name: Run the unmodified official upstream Wine page check
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.consumer == 'baseline' }}
         timeout-minutes: 130
         working-directory: vendor/unkernel
         env:
@@ -201,8 +281,39 @@ jobs:
           fi
           grep -F 'all passed' "$GITHUB_WORKSPACE/out/official-page.log"
 
+      - name: Run selected consumer in the live official-page VM
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.consumer != 'baseline' }}
+        timeout-minutes: 130
+        env:
+          CONSUMER: ${{ inputs.consumer }}
+          KW_KERNEL: ${{ github.workspace }}/vendor/unkernel/vendor/build/bundle/unkernel.wasm
+          KW_DISTROS: ${{ github.workspace }}/vendor/unkernel/vendor/build/distro
+          KW_WINE_PROGRAMS: ${{ github.workspace }}/vendor/unkernel/vendor/build/wine/wine-programs.bin
+        run: |
+          set -euo pipefail
+          case "$CONSUMER" in
+            z3)
+              module=vendor/consumer/test/abi10-official-game/run-official-game-consumer.mjs
+              runs=2
+              ;;
+            c1)
+              module=vendor/consumer/test/abi10-stock-audio-check/run-stock-audio-consumer.mjs
+              runs=1
+              ;;
+            *)
+              echo "unsupported consumer $CONSUMER" >&2
+              exit 1
+              ;;
+          esac
+          test -s "$module"
+          mkdir -p out/consumer
+          node --experimental-strip-types test/abi10-official-page/in-session-runner.mjs \
+            --consumer "$module" --kind "$CONSUMER" --runs "$runs" \
+            --out "$GITHUB_WORKSPACE/out/consumer" \
+            2>&1 | tee "$GITHUB_WORKSPACE/out/consumer-runner.log"
+
       - name: Reuse #91 strict guest machine-close oracle
-        if: always() && steps.download-bundle.outcome == 'success'
+        if: ${{ always() && steps.download-bundle.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.consumer == 'baseline') }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -231,7 +342,8 @@ jobs:
             --arg rendererClass "$renderer" \
             --arg pageLogPresent "$(test -f out/official-page.log && echo true || echo false)" \
             --arg closeReportPresent "$(test -f out/machine-close/report.json && echo true || echo false)" \
-            '{abi:10, upstreamPin:$upstream, bundleArtifactId:$bundleArtifactId, bundleArtifactDigest:$bundleArtifactDigest, rendererClass:$rendererClass, perfClaimAllowed:false, officialPageLogPresent:($pageLogPresent == "true"), machineCloseReportPresent:($closeReportPresent == "true")}' \
+            --arg consumerSummaryPresent "$(test -f out/consumer/summary.json && echo true || echo false)" \
+            '{abi:10, upstreamPin:$upstream, bundleArtifactId:$bundleArtifactId, bundleArtifactDigest:$bundleArtifactDigest, rendererClass:$rendererClass, perfClaimAllowed:false, officialPageLogPresent:($pageLogPresent == "true"), machineCloseReportPresent:($closeReportPresent == "true"), consumerSummaryPresent:($consumerSummaryPresent == "true")}' \
             > out/summary.json
 
       - name: Upload page, x86 relay contract, asset provenance, and close logs
@@ -247,6 +359,9 @@ jobs:
             out/staged-assets.sha256
             out/wine-programs.sha256
             out/machine-close/**
+            out/consumer/**
+            out/consumer-runner.log
+            out/c1-pinned-pe-verification.log
             out/summary.json
             test/abi10-official-page/contract.json
             test/abi10-official-page/README.md
