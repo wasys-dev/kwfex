@@ -1124,6 +1124,7 @@ jobs:
             --export=kwfex_z3e_solid_32_v128 \
             --export=kwfex_z3e_copy_rect_32 \
             --export=kwfex_z3e_rop_copy_32 \
+            --export=kwfex_z3e_rop_copy_32_v128 \
             "$RUNNER_TEMP/group_e_z3_wine.o" \
             "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o" \
             -o "$RUNNER_TEMP/group_e_z3_wine_raw.wasm"

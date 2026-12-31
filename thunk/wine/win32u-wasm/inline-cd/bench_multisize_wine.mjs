@@ -212,7 +212,7 @@ for (const sz of SIZES) {
   const stride = w * 4, bytes = stride * h, pixels = w * h;
   const dstInit = new Uint8Array(bytes), srcInit = new Uint8Array(bytes);
   fillPattern(dstInit, 0x1010 ^ pixels); fillPattern(srcInit, 0x2020 ^ pixels);
-  const ops = { blend_8888: {}, blend_32: {}, solid_32: {}, solid_32_v128: {}, copy_rect_32: {}, rop_xor_32: {} };
+  const ops = { blend_8888: {}, blend_32: {}, solid_32: {}, solid_32_v128: {}, copy_rect_32: {}, rop_xor_32: {}, rop_xor_32_v128: {} };
   const ref = {};
   const check = (op, digest, armName) => {
     if (!ref[op]) ref[op] = digest;
@@ -250,6 +250,7 @@ for (const sz of SIZES) {
       assert.equal(inst.exports.kwfex_f_rop_copy_32(w, h, stride, 7 /* R2_XORPEN */), 0);
       check("rop_xor_32", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
       ops.rop_xor_32[arm.name] = measure(() => inst.exports.kwfex_f_rop_copy_32(w, h, stride, 7), wu, it, pixels);
+      ops.rop_xor_32_v128[arm.name] = ops.rop_xor_32[arm.name];
     } else {
       const host = new BenchHost({ isMemory64: arm.isMem64, shared: arm.shared });
       host.mapScattered(DST_VA, bytes); host.mapScattered(SRC_VA, bytes);
@@ -296,6 +297,12 @@ for (const sz of SIZES) {
         check("rop_xor_32", sha256(host.readBytes(DST_VA, bytes)), arm.name);
         assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
         ops.rop_xor_32[arm.name] = measure(() => inst.exports.kwfex_z3e_rop_copy_32(DST_VA, SRC_VA, w, h, stride, stride, 7), wu, it, pixels);
+
+        host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_rop_copy_32_v128(DST_VA, SRC_VA, w, h, stride, stride, 7 /* R2_XORPEN */), 0);
+        check("rop_xor_32", sha256(host.readBytes(DST_VA, bytes)), `${arm.name}_v128`);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        ops.rop_xor_32_v128[arm.name] = measure(() => inst.exports.kwfex_z3e_rop_copy_32_v128(DST_VA, SRC_VA, w, h, stride, stride, 7), wu, it, pixels);
       } else if (arm.kind === "e") {
         host.cCalls = 0;
         assert.equal(inst.exports.kwfex_e_blend_8888(DST_VA, SRC_VA, w, h, stride, 173, 1, 0), 0);
@@ -349,7 +356,7 @@ for (const sz of SIZES) {
 
   /* Annotate each arm with % of pure private Wasm ceiling (F_BULK for copy_rect_32, F_SIMD for solid_32_v128, F_SCALAR otherwise). */
   for (const [op, row] of Object.entries(ops)) {
-    const refArm = op === "copy_rect_32" ? "F_BULK" : op === "solid_32_v128" ? "F_SIMD" : "F_SCALAR";
+    const refArm = op === "copy_rect_32" ? "F_BULK" : (op === "solid_32_v128" || op === "rop_xor_32_v128") ? "F_SIMD" : "F_SCALAR";
     const refMed = row[refArm].medianUs;
     for (const v of Object.values(row)) {
       v.pctOfF = v.medianUs > 0 ? Number(((refMed / v.medianUs) * 100).toFixed(1)) : 0;

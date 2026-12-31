@@ -376,6 +376,9 @@ for (const cfg of [
       host.writeBytes(DST_VA, dstInit);
       assert.equal(inst.exports.kwfex_z3e_rop_copy_32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, rop2), 0, `${cfg.name} rop_copy_32 rop2=${rop2} ok`);
       assert.equal(sha256(host.readBytes(DST_VA, BYTES)), ropRef(rop2, dstInit, srcInit), `${cfg.name} rop_copy_32 rop2=${rop2} parity`);
+      host.writeBytes(DST_VA, dstInit);
+      assert.equal(inst.exports.kwfex_z3e_rop_copy_32_v128(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, rop2), 0, `${cfg.name} rop_copy_32_v128 rop2=${rop2} ok`);
+      assert.equal(sha256(host.readBytes(DST_VA, BYTES)), ropRef(rop2, dstInit, srcInit), `${cfg.name} rop_copy_32_v128 rop2=${rop2} parity`);
     }
     const statsAfter = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => u64(inst.exports.kwfex_inline_stats(i)).toString());
     c2Compat[cfg.name].statsAfterRun0to7 = statsAfter;

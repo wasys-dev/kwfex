@@ -2,11 +2,15 @@
 /*
  * Additive -msimd128 helper linked alongside scalar group_e_z3_wine_unit.c:
  * keeps Wine blend_8888 / blend_32 100% scalar-optimal (avoiding 140
- * extract_lane/replace_lane ops!) while giving solid_32_v128 real 128-bit
- * v128.store (16 B/iter) via Z3 #115 kwfex_backing_raw.store_v128!
+ * extract_lane/replace_lane ops!) while giving:
+ *   - kwfex_z3e_solid_32_v128  (16 B/iter v128.store)
+ *   - kwfex_z3e_rop_copy_32_v128 (16 B/iter v128.load/op/store for ALL 16 GDI ROP2 ops!)
  */
 #include <stdint.h>
 #include <wasm_simd128.h>
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
+extern int32_t gva_preflight_read_span(uint64_t va, uint64_t len);
 
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
 extern int32_t gva_preflight_write_span(uint64_t va, uint64_t len);
@@ -14,30 +18,81 @@ extern int32_t gva_preflight_write_span(uint64_t va, uint64_t len);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write")))
 extern int32_t gva_ps_write(uint64_t va, int32_t max_bytes, uint64_t *out_off);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw")))
+extern int32_t gva_ps_rw(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_u32")))
+extern uint32_t back_load_u32(uint64_t off);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("store_u32")))
 extern void back_store_u32(uint64_t off, uint32_t val);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_v128")))
+extern v128_t back_load_v128(uint64_t off);
 
 __attribute__((import_module("kwfex_backing_raw"), import_name("store_v128")))
 extern void back_store_v128(uint64_t off, v128_t val);
 
+__attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))
+extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("fill_b")))
 extern void back_fill_b(uint64_t dst_off, int32_t byte_val, int32_t len);
+
+#define R2_BLACK       1
+#define R2_NOTMERGEPEN 2
+#define R2_MASKNOTPEN  3
+#define R2_NOTCOPYPEN  4
+#define R2_MASKPENNOT  5
+#define R2_NOT         6
+#define R2_XORPEN      7
+#define R2_NOTMASKPEN  8
+#define R2_MASKPEN     9
+#define R2_NOTXORPEN   10
+#define R2_NOP         11
+#define R2_MERGENOTPEN 12
+#define R2_COPYPEN     13
+#define R2_MERGEPENNOT 14
+#define R2_MERGEPEN    15
+#define R2_WHITE       16
+
+static inline int32_t simd_preflight_w(uint64_t va0, int32_t row_bytes, int32_t h, int32_t stride) {
+  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
+    return gva_preflight_write_span(va0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
+  }
+  for (int32_t y = 0; y < h; ++y) {
+    const int32_t rc = gva_preflight_write_span(va0 + (uint64_t)((int64_t)y * (int64_t)stride), (uint64_t)(uint32_t)row_bytes);
+    if (rc < 0) return rc;
+  }
+  return 0;
+}
+
+static inline int32_t simd_preflight_r(uint64_t va0, int32_t row_bytes, int32_t h, int32_t stride) {
+  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
+    return gva_preflight_read_span(va0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
+  }
+  for (int32_t y = 0; y < h; ++y) {
+    const int32_t rc = gva_preflight_read_span(va0 + (uint64_t)((int64_t)y * (int64_t)stride), (uint64_t)(uint32_t)row_bytes);
+    if (rc < 0) return rc;
+  }
+  return 0;
+}
 
 __attribute__((visibility("default")))
 int32_t kwfex_z3e_solid_32_v128(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t stride, uint32_t rop_xor) {
   if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2;
   const int32_t row_bytes = w * 4;
-  for (int32_t y = 0; y < h; ++y) {
-    const uint64_t va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
-    const int32_t rc = gva_preflight_write_span(va, (uint64_t)(uint32_t)row_bytes);
-    if (rc < 0) return rc;
-  }
+  const int32_t prc = simd_preflight_w(dst_va_row0, row_bytes, h, stride);
+  if (prc < 0) return prc;
   const uint32_t b0 = rop_xor & 0xffu;
   const int uniform_byte = (rop_xor == b0 * UINT32_C(0x01010101));
   const v128_t vec = wasm_i32x4_splat((int32_t)rop_xor);
-  for (int32_t y = 0; y < h; ++y) {
+  const int32_t is_contig = (stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
+  for (int32_t y = 0; y < rows; ++y) {
     uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
-    int32_t rem = row_bytes;
+    int32_t rem = rlen;
     while (rem > 0) {
       uint64_t d = 0;
       const int32_t n = gva_ps_write(d_va, rem, &d);
@@ -48,14 +103,78 @@ int32_t kwfex_z3e_solid_32_v128(uint64_t dst_va_row0, int32_t w, int32_t h, int3
       } else {
         int32_t i = 0;
         const int32_t vend = chunk & ~15;
-        for (; i < vend; i += 16) {
-          back_store_v128(d + (uint64_t)i, vec);
-        }
-        for (; i < chunk; i += 4) {
-          back_store_u32(d + (uint64_t)i, rop_xor);
-        }
+        for (; i < vend; i += 16) back_store_v128(d + (uint64_t)i, vec);
+        for (; i < chunk; i += 4) back_store_u32(d + (uint64_t)i, rop_xor);
       }
       d_va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0;
+}
+
+#define ROP_V128_LOOP(v_expr, s_expr) \
+  do { \
+    int32_t i = 0; \
+    const int32_t vend = chunk & ~15; \
+    for (; i < vend; i += 16) { \
+      const uint64_t da = d + (uint64_t)i, sa = s + (uint64_t)i; \
+      const v128_t dv = back_load_v128(da), sv = back_load_v128(sa); \
+      (void)dv; (void)sv; \
+      back_store_v128(da, (v_expr)); \
+    } \
+    for (; i < chunk; i += 4) { \
+      const uint64_t da = d + (uint64_t)i, sa = s + (uint64_t)i; \
+      const uint32_t dv = back_load_u32(da), sv = back_load_u32(sa); \
+      (void)dv; (void)sv; \
+      back_store_u32(da, (s_expr)); \
+    } \
+  } while (0)
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_rop_copy_32_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride, int32_t rop2) {
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0 || rop2 < 1 || rop2 > 16) return 2;
+  if (rop2 == R2_NOP) return 0;
+  const int32_t row_bytes = w * 4;
+  int32_t prc = simd_preflight_w(dst_va_row0, row_bytes, h, d_stride);
+  if (prc < 0) return prc;
+  prc = simd_preflight_r(src_va_row0, row_bytes, h, s_stride);
+  if (prc < 0) return prc;
+  const int32_t is_contig = (d_stride == row_bytes && s_stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
+  for (int32_t y = 0; y < rows; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem = rlen;
+    while (rem > 0) {
+      uint64_t offs[2];
+      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      if (n < 4) return 1;
+      const int32_t chunk = n & ~3;
+      const uint64_t d = offs[0], s = offs[1];
+      switch (rop2) {
+        case R2_BLACK:       back_fill_b(d, 0, chunk); break;
+        case R2_WHITE:       back_fill_b(d, 0xff, chunk); break;
+        case R2_COPYPEN:     back_copy_b2b(d, s, chunk); break;
+        case R2_NOTMERGEPEN: ROP_V128_LOOP(wasm_v128_not(wasm_v128_or(dv, sv)), ~(dv | sv)); break;
+        case R2_MASKNOTPEN:  ROP_V128_LOOP(wasm_v128_andnot(dv, sv), dv & ~sv); break;
+        case R2_NOTCOPYPEN:  ROP_V128_LOOP(wasm_v128_not(sv), ~sv); break;
+        case R2_MASKPENNOT:  ROP_V128_LOOP(wasm_v128_andnot(sv, dv), ~dv & sv); break;
+        case R2_NOT:         ROP_V128_LOOP(wasm_v128_not(dv), ~dv); break;
+        case R2_XORPEN:      ROP_V128_LOOP(wasm_v128_xor(dv, sv), dv ^ sv); break;
+        case R2_NOTMASKPEN:  ROP_V128_LOOP(wasm_v128_not(wasm_v128_and(dv, sv)), ~(dv & sv)); break;
+        case R2_MASKPEN:     ROP_V128_LOOP(wasm_v128_and(dv, sv), dv & sv); break;
+        case R2_NOTXORPEN:   ROP_V128_LOOP(wasm_v128_not(wasm_v128_xor(dv, sv)), ~(dv ^ sv)); break;
+        case R2_MERGENOTPEN: ROP_V128_LOOP(wasm_v128_or(dv, wasm_v128_not(sv)), dv | ~sv); break;
+        case R2_MERGEPENNOT: ROP_V128_LOOP(wasm_v128_or(wasm_v128_not(dv), sv), ~dv | sv); break;
+        case R2_MERGEPEN:    ROP_V128_LOOP(wasm_v128_or(dv, sv), dv | sv); break;
+        default: break;
+      }
+      d_va += (uint64_t)(uint32_t)chunk;
+      s_va += (uint64_t)(uint32_t)chunk;
       rem -= chunk;
     }
   }

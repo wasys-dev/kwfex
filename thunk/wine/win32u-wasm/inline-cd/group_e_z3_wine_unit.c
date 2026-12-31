@@ -93,6 +93,9 @@ typedef struct {
  * negative fault codes (-1 UNMAPPED, -2 PROT, -3 OVERFLOW, -5 COW_RO/cold,
  * -6 code_flag=1<<63) with zero dst bytes mutated! */
 static inline int32_t z3e_preflight_read_rows(uint64_t va_row0, int32_t row_bytes, int32_t h, int32_t stride) {
+  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
+    return gva_preflight_read_span(va_row0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
+  }
   for (int32_t y = 0; y < h; ++y) {
     const uint64_t va = va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
     const int32_t rc = gva_preflight_read_span(va, (uint64_t)(uint32_t)row_bytes);
@@ -102,6 +105,9 @@ static inline int32_t z3e_preflight_read_rows(uint64_t va_row0, int32_t row_byte
 }
 
 static inline int32_t z3e_preflight_write_rows(uint64_t va_row0, int32_t row_bytes, int32_t h, int32_t stride) {
+  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
+    return gva_preflight_write_span(va_row0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
+  }
   for (int32_t y = 0; y < h; ++y) {
     const uint64_t va = va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
     const int32_t rc = gva_preflight_write_span(va, (uint64_t)(uint32_t)row_bytes);
@@ -250,6 +256,22 @@ int32_t kwfex_z3e_copy_rect_32(uint64_t dst_va_row0, uint64_t src_va_row0, int32
   if (prc < 0) return prc;
   prc = z3e_preflight_read_rows(src_va_row0, row_bytes, h, s_stride);
   if (prc < 0) return prc;
+  /* Full-width contiguous scanline coalescing: 256x256 copy uses 64x 4 KiB
+   * memory.copy instead of 256x 1 KiB rows (4x fewer page_slice_rw calls!). */
+  if (d_stride == row_bytes && s_stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX) {
+    uint64_t d_va = dst_va_row0, s_va = src_va_row0;
+    int32_t rem = row_bytes * h;
+    while (rem > 0) {
+      uint64_t offs[2];
+      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      if (n <= 0) return 1;
+      back_copy_b2b(offs[0], offs[1], n);
+      d_va += (uint64_t)(uint32_t)n;
+      s_va += (uint64_t)(uint32_t)n;
+      rem -= n;
+    }
+    return 0;
+  }
   for (int32_t y = 0; y < h; ++y) {
     uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
     uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
