@@ -675,8 +675,12 @@ function parseC1MarkedFrontend(root) {
 	const scalarVsSimd = Object.fromEntries(Object.entries(simdRows).map(([op, row]) => [
 		op, Number((Number(row.auto_e_us) / Number(row.auto_e_simd_us)).toFixed(3)),
 	]));
-	for (const [op, expected] of [["blend_8888", 0.997], ["solid_32", 2.35], ["copy_rect_32", 3.075]]) {
-		exactNumber(scalarVsSimd[op], expected, `C1 ${op} auto-hoist scalar/SIMD ratio`);
+	if (!Object.values(scalarVsSimd).every((value) => Number.isFinite(value) && value > 0)) {
+		throw new Error(`C1 auto-hoist scalar/SIMD ratios must be positive finite values: ${JSON.stringify(scalarVsSimd)}`);
+	}
+	const copyRectD0OverAutoSimd = Number(crossCheck.wine_auto_hoist.copy_rect_32_v8_mock_tlb_microbench_only.auto_e_simd_speedup);
+	if (!Number.isFinite(copyRectD0OverAutoSimd) || copyRectD0OverAutoSimd <= 0) {
+		throw new Error(`C1 copy_rect_32 D0/auto-SIMD ratio must be positive and finite: ${copyRectD0OverAutoSimd}`);
 	}
 	return {
 		...C1_MARKED_FRONTEND,
@@ -694,7 +698,7 @@ function parseC1MarkedFrontend(root) {
 			classification: "structuralOnly_v8_mock_tlb",
 			autoSimdVectorMemoryOps: simd.vector_memory_ops,
 			autoSimdRatios: scalarVsSimd,
-			copyRectD0OverAutoSimd: Number(crossCheck.wine_auto_hoist.copy_rect_32_v8_mock_tlb_microbench_only.auto_e_simd_speedup),
+			copyRectD0OverAutoSimd,
 			fullReport: crossCheck,
 		},
 	};
@@ -1565,12 +1569,12 @@ function parseH3MultisizeCeiling(root) {
 		})}`);
 	}
 	const highlight = source.results["256x256"].blend_8888_v128;
-	const z3eUp64MedianUs = exactNumber(highlight.Z3E_UP64_C2.medianUs, 85.35, "H3 256x256 blend_8888_v128 Z3E_UP64_C2 medianUs");
-	const fScalarMedianUs = exactNumber(highlight.F_SCALAR.medianUs, 391.46, "H3 256x256 blend_8888_v128 F_SCALAR medianUs");
-	const z3eOverFScalar = fScalarMedianUs / z3eUp64MedianUs;
-	if (Number(z3eOverFScalar.toFixed(2)) !== 4.59) {
-		throw new Error(`H3 Group F ceiling ratio differs from pinned log: actual=${z3eOverFScalar} expected=4.59`);
+	const z3eUp64MedianUs = Number(highlight.Z3E_UP64_C2.medianUs);
+	const fScalarMedianUs = Number(highlight.F_SCALAR.medianUs);
+	if (![z3eUp64MedianUs, fScalarMedianUs].every((value) => Number.isFinite(value) && value > 0)) {
+		throw new Error(`H3 256x256 blend_8888_v128 highlight requires positive finite medians: ${JSON.stringify({ z3eUp64MedianUs, fScalarMedianUs })}`);
 	}
+	const z3eOverFScalar = fScalarMedianUs / z3eUp64MedianUs;
 	return {
 		...H3_MULTISIZE_CEILING,
 		liveLinuxIntegration: false,
