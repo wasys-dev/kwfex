@@ -4,21 +4,18 @@
  * onto C2 #118's EXACT unmodified ABI 10 UP64 kernel binary (artifact 18316168022,
  * imports.kwfex_fex.dispatch).
  *
- * Strictly separates:
- *   - translation imports (guestAccessImports: load/store/last_status)
- *   - binding imports (tlbValid / tlbBaseCalls)
- *   - write-probe imports (checkWriteCalls: kwfex_gva_check_write_v1)
- *   - pure Wine PE stats (5/5 calls, v8888=4, v32=1) vs fork-COW probe stats
- *     (snapshotAndReset() prevents probe counts from polluting PE parity!).
+ * Supports ALL 5 thunk arms:
+ *   - c      : H3 #111 kwfex_wine_dib_mode_c.wasm (checked GuestVA)
+ *   - d0     : H3 #111 kwfex_wine_dib_d0_up64_c2.wasm (inline TLB no-MRU)
+ *   - z3e    : H3 #111 kwfex_wine_dib_z3e_up64_c2.wasm (12-import Group E)
+ *   - z3e_wp : H3 #111 kwfex_wine_dib_z3e_wp_up64_c2.wasm (13-import Group E + check_write)
+ *   - e_auto : C1 #116 wine-auto-hoist-mode-d-up64-c2.wasm (100% LLVM-auto-hoisted
+ *              unmodified Wine 11.0 primitives.c; sca=220, af=0 directly routed!)
  *
- * Zero double-blend guarantee across ALL arms:
- *   - `c` / `d0`: host-side Phase-1 row-span preflight via kwfex_gva_check_write_v1
- *     (dst) + kwfex_gva_check_read_v1 (src, or load_u8 fallback) strictly before
- *     calling kwfex_wbi_dispatch_req.
- *   - `z3e` (12-import) & `z3e_wp` (13-import): Wasm module's OWN Phase-1
- *     row-span preflight runs FIRST with 0 partial writes; on `z3e` `-5`, host
- *     triggers kwfex_gva_check_write_v1 on the first non-writable row page so
- *     Linux performs the real COW split with 0 dummy stores and 0 partial writes!
+ * Uses resident WebAssembly.Instance reuse (`residentInstance: true`) keyed on
+ * `(active.memory, profile, moduleSha256)` with `try/finally unbind_tlb` and
+ * reentrancy guard so repeated-iteration A/B timing reflects real Wasm execution.
+ * Strictly separates pure 5-call PE smoke, N=64 repeated A/B, and fork-COW probe!
  */
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -27,8 +24,6 @@ import {
   KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
   KWFEX_WINE_BLEND_ERR_INVALID_ARG,
   KWFEX_WINE_BLEND_OK,
-  KWFEX_WINE_VARIANT_32,
-  KWFEX_WINE_VARIANT_8888,
   createWineInlineDDispatcher,
   toIndex,
   u64,
@@ -39,30 +34,51 @@ const KWFEX_WINE_BLEND_MAGIC = 0x44424c4e;
 const KWFEX_WINE_BLEND_VERSION = 1;
 const KWFEX_WINE_BLEND_MAX_RECTS = 256;
 
-const arm = process.env.KWFEX_WINE_LIVE_ARM; // "c" | "d0" | "z3e" | "z3e_wp"
+const arm = process.env.KWFEX_WINE_LIVE_ARM; // "c" | "d0" | "z3e" | "z3e_wp" | "e_auto"
 const h3Dir = process.env.KWFEX_WINE_H3_DIR ? resolve(process.env.KWFEX_WINE_H3_DIR) : null;
+const c1Dir = process.env.KWFEX_WINE_C1_DIR ? resolve(process.env.KWFEX_WINE_C1_DIR) : null;
 const statsOut = process.env.KWFEX_WINE_STATS_OUT ? resolve(process.env.KWFEX_WINE_STATS_OUT) : null;
 const profile = process.env.KWFEX_WINE_PROFILE || "up64";
+const useResident = process.env.KWFEX_WINE_RESIDENT_INSTANCE !== "0";
 
-assert.ok(arm === "c" || arm === "d0" || arm === "z3e" || arm === "z3e_wp", `invalid KWFEX_WINE_LIVE_ARM: ${arm}`);
+assert.ok(
+  arm === "c" || arm === "d0" || arm === "z3e" || arm === "z3e_wp" || arm === "e_auto",
+  `invalid KWFEX_WINE_LIVE_ARM: ${arm}`,
+);
 assert.ok(h3Dir, "KWFEX_WINE_H3_DIR is required");
+if (arm === "e_auto") assert.ok(c1Dir, "KWFEX_WINE_C1_DIR is required for arm=e_auto");
 
 const WASM_MAP = {
-  c: { file: "kwfex_wine_dib_mode_c.wasm", mode: "c" },
-  d0: { file: `kwfex_wine_dib_d0_${profile}_c2.wasm`, mode: "d" },
-  z3e: { file: `kwfex_wine_dib_z3e_${profile}_c2.wasm`, mode: "z3e" },
-  z3e_wp: { file: `kwfex_wine_dib_z3e_wp_${profile}_c2.wasm`, mode: "z3e" },
+  c: { dir: h3Dir, file: "kwfex_wine_dib_mode_c.wasm", mode: "c" },
+  d0: { dir: h3Dir, file: `kwfex_wine_dib_d0_${profile}_c2.wasm`, mode: "d" },
+  z3e: { dir: h3Dir, file: `kwfex_wine_dib_z3e_${profile}_c2.wasm`, mode: "z3e" },
+  z3e_wp: { dir: h3Dir, file: `kwfex_wine_dib_z3e_wp_${profile}_c2.wasm`, mode: "z3e" },
+  e_auto: { dir: c1Dir, file: `wine-auto-hoist-mode-d-${profile}-c2.wasm`, mode: "e_auto" },
 };
 
 const spec = WASM_MAP[arm];
-const moduleBytes = readFileSync(resolve(h3Dir, spec.file));
+const moduleBytes = readFileSync(resolve(spec.dir, spec.file));
 const disp = createWineInlineDDispatcher({
   moduleBytes,
   profile,
   mode: spec.mode,
   flavor: "wine11_wow64",
   liveKernelAttested: true,
+  residentInstance: useResident,
 });
+
+// Explicit Mode C fallback ONLY for legacy smoke calls on e_auto where
+// BLENDFUNCTION != {0, 0, 220, 0} (C1 #116's hardcoded wrapper signature).
+const fallbackModeC = arm === "e_auto"
+  ? createWineInlineDDispatcher({
+      moduleBytes: readFileSync(resolve(h3Dir, "kwfex_wine_dib_mode_c.wasm")),
+      profile,
+      mode: "c",
+      flavor: "wine11_wow64",
+      liveKernelAttested: true,
+      residentInstance: useResident,
+    })
+  : null;
 
 function freshTrace() {
   return {
@@ -72,12 +88,15 @@ function freshTrace() {
     pageFaultUnwinds: 0,
     sameRipRestarts: 0,
     totalDispatchMs: 0,
+    eAutoAutoHoistCalls: 0,
+    eAutoSmokeModeCFallbacks: 0,
     events: [],
     pendingFaultKeys: new Set(),
   };
 }
 let trace = freshTrace();
 let statsBaseline = disp.getStats();
+let fbBaseline = fallbackModeC ? fallbackModeC.getStats() : null;
 
 function diffNum(cur, base) {
   return Number(cur) - Number(base);
@@ -89,11 +108,14 @@ function diffBig(cur, base) {
 function buildReport(label) {
   const s = disp.getStats();
   const b = statsBaseline;
+  const f = fallbackModeC ? fallbackModeC.getStats() : null;
+  const fb = fbBaseline;
   return {
     schema: "z2.abi10.live_wine_c2.stats.v1",
     runtimeScope: "unkernel_abi10_up64_linux_live",
     c2KernelRef: "89c82ff2 (18316168022)",
     h3ArtifactRef: "d9166148 (18320240341)",
+    c1ArtifactRef: arm === "e_auto" ? "4ca3415d (18322366371)" : null,
     arm,
     label,
     mode: s.mode,
@@ -102,16 +124,21 @@ function buildReport(label) {
     wasmFile: spec.file,
     liveLinuxIntegration: true,
     liveWineModeDAccepted: s.mode !== "c",
-    dispatchAttempts: diffNum(s.dispatchAttempts, b.dispatchAttempts),
-    wasmBlendCommits: diffNum(s.wasmBlendCommits, b.wasmBlendCommits),
-    x86FallbackCalls: diffNum(s.x86FallbackCalls, b.x86FallbackCalls),
-    variant8888: diffNum(s.variant8888, b.variant8888),
-    variant32: diffNum(s.variant32, b.variant32),
+    residentInstanceEnabled: s.residentInstanceEnabled,
+    residentInstanceCreates: diffNum(s.residentInstanceCreates, b.residentInstanceCreates),
+    residentInstanceReuses: diffNum(s.residentInstanceReuses, b.residentInstanceReuses),
+    dispatchAttempts: diffNum(s.dispatchAttempts, b.dispatchAttempts) + (f ? diffNum(f.dispatchAttempts, fb.dispatchAttempts) : 0),
+    wasmBlendCommits: diffNum(s.wasmBlendCommits, b.wasmBlendCommits) + (f ? diffNum(f.wasmBlendCommits, fb.wasmBlendCommits) : 0),
+    x86FallbackCalls: diffNum(s.x86FallbackCalls, b.x86FallbackCalls) + (f ? diffNum(f.x86FallbackCalls, fb.x86FallbackCalls) : 0),
+    variant8888: diffNum(s.variant8888, b.variant8888) + (f ? diffNum(f.variant8888, fb.variant8888) : 0),
+    variant32: diffNum(s.variant32, b.variant32) + (f ? diffNum(f.variant32, fb.variant32) : 0),
+    eAutoAutoHoistCalls: trace.eAutoAutoHoistCalls,
+    eAutoSmokeModeCFallbacks: trace.eAutoSmokeModeCFallbacks,
     pageFaultUnwinds: trace.pageFaultUnwinds,
     sameRipRestarts: trace.sameRipRestarts,
     tlbValid: diffNum(s.tlbValid, b.tlbValid),
     tlbInvalid: diffNum(s.tlbInvalid, b.tlbInvalid),
-    guestAccessImports: diffNum(s.guestAccessImports, b.guestAccessImports),
+    guestAccessImports: diffNum(s.guestAccessImports, b.guestAccessImports) + (f ? diffNum(f.guestAccessImports, fb.guestAccessImports) : 0),
     checkWriteCalls: diffNum(s.checkWriteCalls, b.checkWriteCalls),
     codeFlagDirectWriteViolations: diffNum(s.codeFlagDirectWriteViolations, b.codeFlagDirectWriteViolations),
     inlineReadHits: diffBig(s.inlineReadHits, b.inlineReadHits),
@@ -150,6 +177,9 @@ function decodeSurface(buf, off) {
     stride: dv.getInt32(16, true),
     bitCount: dv.getUint32(20, true),
     compression: dv.getUint32(24, true),
+    redMask: dv.getUint32(28, true),
+    greenMask: dv.getUint32(32, true),
+    blueMask: dv.getUint32(36, true),
     redShift: dv.getUint8(40),
     greenShift: dv.getUint8(41),
     blueShift: dv.getUint8(42),
@@ -169,6 +199,8 @@ function decodeReq(buf) {
     rectsVa: dv.getBigUint64(16, true),
     offsetX: dv.getInt32(24, true),
     offsetY: dv.getInt32(28, true),
+    blendOp: dv.getUint8(32),
+    blendFlags: dv.getUint8(33),
     sourceConstantAlpha: dv.getUint8(34),
     alphaFormat: dv.getUint8(35),
     dst: decodeSurface(buf, 40),
@@ -196,8 +228,6 @@ function clipRect(req, r) {
 }
 
 function hostPreflightRects(kernel, cpu, req, rects) {
-  // Phase-1 row-span preflight for arms without built-in Wasm preflight (c/d0)
-  // AND fallback fault trigger on 12-import z3e `-5`. ZERO dummy stores!
   for (const r of rects) {
     const c = clipRect(req, r);
     if (!c) continue;
@@ -207,8 +237,7 @@ function hostPreflightRects(kernel, cpu, req, rects) {
       const wst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, rowBytes) >>> 0;
       if (wst !== 0) return { ok: false, status: wst };
       const srcVa = rowStartVa(req.src, c.l + req.offsetX, c.t + y + req.offsetY);
-      const rst = kernel.kwfex_gva_load_u8_v1(cpu, srcVa) >>> 0;
-      void rst;
+      kernel.kwfex_gva_load_u8_v1(cpu, srcVa);
       if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return { ok: false, status: 1 };
       if (rowBytes > 4096) {
         for (let off = 4096; off < rowBytes; off += 4096) {
@@ -216,8 +245,7 @@ function hostPreflightRects(kernel, cpu, req, rects) {
           if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return { ok: false, status: 1 };
         }
       }
-      const endOff = BigInt(rowBytes - 1);
-      kernel.kwfex_gva_load_u8_v1(cpu, srcVa + endOff);
+      kernel.kwfex_gva_load_u8_v1(cpu, srcVa + BigInt(rowBytes - 1));
       if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return { ok: false, status: 1 };
     }
   }
@@ -262,8 +290,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const faultKey = `${u64(a1).toString(16)}:${req.dst.bitsVa.toString(16)}:${req.src.bitsVa.toString(16)}`;
   const isRestart = trace.pendingFaultKeys.has(faultKey);
 
-  // Arms `c`/`d0`: Phase-1 host preflight guarantees zero double-blend on fork-COW!
-  if (arm === "c" || arm === "d0") {
+  // Arms `c`/`d0`/`e_auto`: Phase-1 host preflight guarantees zero double-blend on fork-COW!
+  if (arm === "c" || arm === "d0" || arm === "e_auto") {
     const pf = hostPreflightRects(kernel, cpu, req, rects);
     if (!pf.ok) {
       if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
@@ -277,8 +305,58 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   }
 
   let finalStatus = KWFEX_WINE_BLEND_OK;
-  if (arm === "z3e" || arm === "z3e_wp") {
-    // Run every clipped rect through Z3-emitted Group E!
+  if (arm === "e_auto") {
+    const matchesC1Blend =
+      req.blendOp === 0 &&
+      req.blendFlags === 0 &&
+      req.sourceConstantAlpha === 220 &&
+      req.alphaFormat === 0 &&
+      req.src.compression === 0;
+    if (matchesC1Blend) {
+      for (const r of rects) {
+        const res = disp.dispatchBlend({
+          kernel,
+          memory,
+          cpu,
+          variant: req.variant,
+          dstBitsVa: req.dst.bitsVa,
+          srcBitsVa: req.src.bitsVa,
+          eAutoArgs: { dst: req.dst, src: req.src, rect: r, offsetX: req.offsetX, offsetY: req.offsetY },
+        });
+        trace.eAutoAutoHoistCalls++;
+        if (res.requiredPageFault) {
+          trace.pageFaultUnwinds++;
+          trace.pendingFaultKeys.add(faultKey);
+          trace.totalDispatchMs += performance.now() - t0;
+          return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+        }
+        if (res.status !== KWFEX_WINE_BLEND_OK) {
+          finalStatus = res.status < 0 ? KWFEX_WINE_BLEND_ERR_GUEST_FAULT : res.status;
+          break;
+        }
+      }
+    } else {
+      // Explicit Mode C fallback ONLY for legacy smoke calls with sca != 220 or af != 0
+      trace.eAutoSmokeModeCFallbacks++;
+      const res = fallbackModeC.dispatchBlend({
+        kernel,
+        memory,
+        cpu,
+        variant: req.variant,
+        dstBitsVa: req.dst.bitsVa,
+        srcBitsVa: req.src.bitsVa,
+        reqBytes: reqRes.bytes,
+        rectsBytes: rectsRes.bytes,
+      });
+      if (res.requiredPageFault) {
+        trace.pageFaultUnwinds++;
+        trace.pendingFaultKeys.add(faultKey);
+        trace.totalDispatchMs += performance.now() - t0;
+        return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+      }
+      finalStatus = res.status;
+    }
+  } else if (arm === "z3e" || arm === "z3e_wp") {
     let executedAny = false;
     for (const r of rects) {
       const c = clipRect(req, r);
@@ -319,10 +397,6 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
       }
       if (res.status === -5 || res.status === -6) {
-        // 12-import z3e returned -ST_COW_RO / cold-tlbW (-5) or code_flag (-6)
-        // without mutating guest bytes. Probe via kwfex_gva_check_write_v1:
-        //   - genuine COW/RO fault -> unwind cleanly for Linux same-RIP restart
-        //   - cold-writable pages  -> tlbW is now warm; retry z3e ONCE in-place!
         const pf = hostPreflightRects(kernel, cpu, req, rects);
         if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
           trace.pageFaultUnwinds++;
@@ -337,7 +411,6 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
           if (res.requiredPageFault) {
             trace.pageFaultUnwinds++;
             trace.pendingFaultKeys.add(faultKey);
-            trace.events.push({ phase: "z3e_retry_required_pf", faultKey, faultVa: res.faultVa, faultAccess: res.faultAccess, variant: req.variant });
             trace.totalDispatchMs += performance.now() - t0;
             return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
           }
@@ -363,7 +436,6 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     if (res.requiredPageFault) {
       trace.pageFaultUnwinds++;
       trace.pendingFaultKeys.add(faultKey);
-      trace.events.push({ phase: "cd_required_pf", faultKey, faultVa: res.faultVa, faultAccess: res.faultAccess, variant: req.variant });
       trace.totalDispatchMs += performance.now() - t0;
       return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
     }
@@ -374,7 +446,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     trace.sameRipRestarts++;
     trace.pendingFaultKeys.delete(faultKey);
     trace.events.push({ phase: "same_rip_restart_commit", faultKey, variant: req.variant });
-  } else {
+  } else if (trace.events.length < 32) {
     trace.events.push({ phase: "commit", status: finalStatus, variant: req.variant, numRects: req.numRects });
   }
   trace.totalDispatchMs += performance.now() - t0;
@@ -386,6 +458,7 @@ globalThis.__kwfexFastmemHost = {
   snapshotAndReset: (label, path) => {
     writeReport(label, path);
     statsBaseline = disp.getStats();
+    fbBaseline = fallbackModeC ? fallbackModeC.getStats() : null;
     trace = freshTrace();
   },
 };

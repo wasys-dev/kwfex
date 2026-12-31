@@ -33,6 +33,7 @@ import {
 import { ARM_DEFS, ARM_ORDER } from "./run_abi10_matrix_9arm.mjs";
 
 const h3Dir = resolve(process.argv[2] || "inputs/h3-inline-cd");
+const c1Dir = process.argv[3] ? resolve(process.argv[3]) : null;
 
 function makeMockC2Kernel(memory, profile) {
   const is64 = profile === "up64";
@@ -426,6 +427,64 @@ for (const t of dTargets) {
   }
 }
 
+// Optional C1 #116 @ 4ca3415d (18322366371) wine-auto-hoist-mode-d-up64-c2.wasm contract + resident reuse check!
+if (c1Dir) {
+  const autoBytes = readFileSync(resolve(c1Dir, "wine-auto-hoist-mode-d-up64-c2.wasm"));
+  const autoMem = makeBackingMemory(autoBytes);
+  const autoAtt = attestC2V11Module(autoBytes, {
+    profile: "up64",
+    expectedMemory: { shared: autoMem.buffer instanceof SharedArrayBuffer, byteLength: autoMem.buffer.byteLength },
+    requireModeD: true,
+  });
+  assert.equal(autoAtt.hasEAutoBlend8888, true, "e_auto missing kwfex_wine_blend_8888");
+  assert.equal(autoAtt.hasEAutoBlend32, true, "e_auto missing kwfex_wine_blend_32");
+  const autoMock = makeMockC2Kernel(autoMem, "up64");
+  const adv = new DataView(autoMem.buffer);
+  for (let i = 0; i < 8; i++) {
+    adv.setUint32(autoMock.dstOff + i * 4, 0xff204060, true);
+    adv.setUint32(autoMock.srcOff + i * 4, 0x80a05020, true);
+  }
+  const autoDisp = createWineInlineDDispatcher({
+    moduleBytes: autoBytes,
+    profile: "up64",
+    mode: "e_auto",
+    residentInstance: true,
+  });
+  const autoSurf = (va) => ({
+    bitsVa: va, bitCount: 32, width: 4, height: 2, stride: 16, compression: 0,
+    redMask: 0x00ff0000, greenMask: 0x0000ff00, blueMask: 0x000000ff,
+    redShift: 16, greenShift: 8, blueShift: 0, redLen: 8, greenLen: 8, blueLen: 8,
+  });
+  const autoArgs = {
+    kernel: autoMock.kernel,
+    memory: autoMem,
+    cpu: 1n,
+    variant: KWFEX_WINE_VARIANT_8888,
+    dstBitsVa: autoMock.dstVa,
+    srcBitsVa: autoMock.srcVa,
+    eAutoArgs: { dst: autoSurf(autoMock.dstVa), src: autoSurf(autoMock.srcVa), rect: { left: 0, top: 0, right: 4, bottom: 2 }, offsetX: 0, offsetY: 0 },
+  };
+  const r1 = autoDisp.dispatchBlend(autoArgs);
+  assert.equal(r1.status, KWFEX_WINE_BLEND_OK);
+  const autoOut = Array.from({ length: 8 }, (_, i) => adv.getUint32(autoMock.dstOff + i * 4, true));
+  const r2 = autoDisp.dispatchBlend(autoArgs);
+  assert.equal(r2.status, KWFEX_WINE_BLEND_OK);
+  assert.equal(autoDisp.getStats().residentInstanceCreates, 1);
+  assert.equal(autoDisp.getStats().residentInstanceReuses, 1);
+
+  // Exact parity vs Mode C with matching BLENDFUNCTION={0, 0, 220, 0}
+  const cDisp2 = createWineInlineDDispatcher({ moduleBytes: modeCBytes, profile: "up64", mode: "c" });
+  for (let i = 0; i < 8; i++) adv.setUint32(autoMock.dstOff + i * 4, 0xff204060, true);
+  const { reqBytes: req220, rectsBytes: rects220 } = buildReq136({
+    variant: KWFEX_WINE_VARIANT_8888, dstVa: autoMock.dstVa, srcVa: autoMock.srcVa,
+    w: 4, h: 2, stride: 16, constAlpha: 220, alphaFmt: 0, compression: 0,
+  });
+  assert.equal(cDisp2.dispatchBlend({ kernel: autoMock.kernel, memory: autoMem, cpu: 1n, variant: KWFEX_WINE_VARIANT_8888, dstBitsVa: autoMock.dstVa, srcBitsVa: autoMock.srcVa, reqBytes: req220, rectsBytes: rects220 }).status, KWFEX_WINE_BLEND_OK);
+  const cOut220 = Array.from({ length: 8 }, (_, i) => adv.getUint32(autoMock.dstOff + i * 4, true));
+  assert.deepEqual(autoOut, cOut220, "C1 e_auto blend_8888 (sca=220, af=0) diverged from Mode C");
+  checks += 8;
+}
+
 console.log(
-  `Z2_INLINE_D_BRIDGE_CONTRACT=PASS checks=${checks} targets=${dTargets.length} liveLinuxIntegration=false liveWineModeDAccepted=false`,
+  `Z2_INLINE_D_BRIDGE_CONTRACT=PASS checks=${checks} targets=${dTargets.length} e_auto=${Boolean(c1Dir)} liveLinuxIntegration=false liveWineModeDAccepted=false`,
 );

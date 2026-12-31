@@ -362,6 +362,8 @@ export function attestC2V11Module(wasmBytes, { profile, expectedMemory = null, r
     hasCheckWriteImport: funcSet.has("kwfex_guestva.check_write"),
     hasZ3EBlend8888: parsed.exportedNames.has("kwfex_z3e_blend_8888"),
     hasZ3EBlend32: parsed.exportedNames.has("kwfex_z3e_blend_32"),
+    hasEAutoBlend8888: parsed.exportedNames.has("kwfex_wine_blend_8888"),
+    hasEAutoBlend32: parsed.exportedNames.has("kwfex_wine_blend_32"),
     hasWbiDispatchReq: parsed.exportedNames.has("kwfex_wbi_dispatch_req"),
   };
 }
@@ -465,11 +467,12 @@ export function assertComparableArmStats(baseStats, candStats, { allowFallback =
 export function createWineInlineDDispatcher({
   moduleBytes,
   profile,
-  mode, // "c" | "d" | "z3e"
+  mode, // "c" | "d" | "z3e" | "e_auto"
   flavor = "wine11_wow64",
   liveKernelAttested = false,
+  residentInstance = false,
 }) {
-  assert.ok(mode === "c" || mode === "d" || mode === "z3e", `invalid mode: ${mode}`);
+  assert.ok(mode === "c" || mode === "d" || mode === "z3e" || mode === "e_auto", `invalid mode: ${mode}`);
   assert.ok(profile === "up32" || profile === "up64", `invalid profile: ${profile}`);
   const bytes = moduleBytes instanceof Uint8Array ? moduleBytes : new Uint8Array(moduleBytes);
   const moduleSha256 = createHash("sha256").update(bytes).digest("hex");
@@ -485,6 +488,9 @@ export function createWineInlineDDispatcher({
     moduleSha256,
     liveLinuxIntegration: Boolean(liveKernelAttested),
     liveWineModeDAccepted: false, // flipped ONLY by live CI runner after C2 #118 pinned kernel + halt 0
+    residentInstanceEnabled: Boolean(residentInstance),
+    residentInstanceCreates: 0,
+    residentInstanceReuses: 0,
     dispatchAttempts: 0,
     wasmBlendCommits: 0,
     x86FallbackCalls: 0,
@@ -506,6 +512,12 @@ export function createWineInlineDDispatcher({
     crossPageOps: 0n,
     overflowFaults: 0n,
   };
+
+  // Resident instance state (ONLY active synchronously inside dispatchBlend!)
+  let currentActive = null;
+  let cachedInst = null;
+  let cachedMemory = null;
+  let inFlight = false;
 
   function validateBinding(active) {
     const allowed = active.kernel.kwfex_inline_binding_allowed_v1(active.cpu) >>> 0;
@@ -533,24 +545,29 @@ export function createWineInlineDDispatcher({
     return true;
   }
 
-  function instantiateForCall(active) {
+  function getInstanceForCall(active) {
+    if (residentInstance && cachedInst && cachedMemory === active.memory) {
+      stats.residentInstanceReuses++;
+      return cachedInst;
+    }
+    stats.residentInstanceCreates++;
     const guestva = {
-      load_u8: (va) => { stats.guestAccessImports++; return active.kernel.kwfex_gva_load_u8_v1(active.cpu, u64(va)); },
-      load_u16: (va) => { stats.guestAccessImports++; return active.kernel.kwfex_gva_load_u16_v1(active.cpu, u64(va)); },
-      load_u32: (va) => { stats.guestAccessImports++; return active.kernel.kwfex_gva_load_u32_v1(active.cpu, u64(va)); },
-      load_u64: (va) => { stats.guestAccessImports++; return u64(active.kernel.kwfex_gva_load_u64_v1(active.cpu, u64(va))); },
-      store_u8: (va, v) => { stats.guestAccessImports++; return active.kernel.kwfex_gva_store_u8_v1(active.cpu, u64(va), v >>> 0); },
-      store_u16: (va, v) => { stats.guestAccessImports++; return active.kernel.kwfex_gva_store_u16_v1(active.cpu, u64(va), v >>> 0); },
-      store_u32: (va, v) => { stats.guestAccessImports++; return active.kernel.kwfex_gva_store_u32_v1(active.cpu, u64(va), v >>> 0); },
-      store_u64: (va, v) => { stats.guestAccessImports++; return active.kernel.kwfex_gva_store_u64_v1(active.cpu, u64(va), u64(v)); },
-      last_status: () => { stats.guestAccessImports++; return active.kernel.kwfex_gva_last_status_v1(); },
+      load_u8: (va) => { stats.guestAccessImports++; return currentActive.kernel.kwfex_gva_load_u8_v1(currentActive.cpu, u64(va)); },
+      load_u16: (va) => { stats.guestAccessImports++; return currentActive.kernel.kwfex_gva_load_u16_v1(currentActive.cpu, u64(va)); },
+      load_u32: (va) => { stats.guestAccessImports++; return currentActive.kernel.kwfex_gva_load_u32_v1(currentActive.cpu, u64(va)); },
+      load_u64: (va) => { stats.guestAccessImports++; return u64(currentActive.kernel.kwfex_gva_load_u64_v1(currentActive.cpu, u64(va))); },
+      store_u8: (va, v) => { stats.guestAccessImports++; return currentActive.kernel.kwfex_gva_store_u8_v1(currentActive.cpu, u64(va), v >>> 0); },
+      store_u16: (va, v) => { stats.guestAccessImports++; return currentActive.kernel.kwfex_gva_store_u16_v1(currentActive.cpu, u64(va), v >>> 0); },
+      store_u32: (va, v) => { stats.guestAccessImports++; return currentActive.kernel.kwfex_gva_store_u32_v1(currentActive.cpu, u64(va), v >>> 0); },
+      store_u64: (va, v) => { stats.guestAccessImports++; return currentActive.kernel.kwfex_gva_store_u64_v1(currentActive.cpu, u64(va), u64(v)); },
+      last_status: () => { stats.guestAccessImports++; return currentActive.kernel.kwfex_gva_last_status_v1(); },
     };
     const importObject = { kwfex_guestva: guestva };
     if (requireModeD) {
-      guestva.tlb_r_base = () => u64(active.kernel.kwfex_inline_tlb_read_base_v1(active.cpu));
-      guestva.tlb_w_base = () => u64(active.kernel.kwfex_inline_tlb_write_base_v1(active.cpu));
+      guestva.tlb_r_base = () => u64(currentActive.kernel.kwfex_inline_tlb_read_base_v1(currentActive.cpu));
+      guestva.tlb_w_base = () => u64(currentActive.kernel.kwfex_inline_tlb_write_base_v1(currentActive.cpu));
       guestva.tlb_valid = () => {
-        const ok = validateBinding(active);
+        const ok = validateBinding(currentActive);
         if (ok) stats.tlbValid++;
         else stats.tlbInvalid++;
         return ok ? 1 : 0;
@@ -561,7 +578,7 @@ export function createWineInlineDDispatcher({
         // kwfex_gva_check_write_v1(cpu, va, 1) with zero dummy stores!
         guestva.check_write = (va) => {
           stats.checkWriteCalls++;
-          return active.kernel.kwfex_gva_check_write_v1(active.cpu, u64(va), 1);
+          return currentActive.kernel.kwfex_gva_check_write_v1(currentActive.cpu, u64(va), 1);
         };
       }
       importObject[BACKING_IMPORT_MODULE] = { [BACKING_IMPORT_NAME]: active.memory };
@@ -580,119 +597,177 @@ export function createWineInlineDDispatcher({
       }
       assert.notEqual(inst.exports.memory, active.memory, "private memory must stay separate from kernel backing");
     }
+    if (residentInstance) {
+      cachedInst = inst;
+      cachedMemory = active.memory;
+    }
     return inst;
   }
 
-  function dispatchBlend({ kernel, memory, cpu, variant, dstBitsVa, srcBitsVa, reqBytes = null, rectsBytes = null, z3eArgs = null, isRetry = false }) {
+  function writeC1Dib80(dv, off, surf, perms) {
+    dv.setBigUint64(off + 0, u64(surf.bitsVa), true);
+    dv.setBigUint64(off + 8, 0n, true); // color_table_va = NULL
+    dv.setInt32(off + 16, surf.bitCount ?? 32, true);
+    dv.setInt32(off + 20, surf.width | 0, true);
+    dv.setInt32(off + 24, surf.height | 0, true);
+    dv.setInt32(off + 28, surf.stride | 0, true);
+    dv.setUint32(off + 32, surf.compression >>> 0, true);
+    dv.setUint32(off + 36, (surf.redMask ?? 0x00ff0000) >>> 0, true);
+    dv.setUint32(off + 40, (surf.greenMask ?? 0x0000ff00) >>> 0, true);
+    dv.setUint32(off + 44, (surf.blueMask ?? 0x000000ff) >>> 0, true);
+    dv.setInt32(off + 48, (surf.redShift ?? 16) | 0, true);
+    dv.setInt32(off + 52, (surf.greenShift ?? 8) | 0, true);
+    dv.setInt32(off + 56, (surf.blueShift ?? 0) | 0, true);
+    dv.setInt32(off + 60, (surf.redLen ?? 8) | 0, true);
+    dv.setInt32(off + 64, (surf.greenLen ?? 8) | 0, true);
+    dv.setInt32(off + 68, (surf.blueLen ?? 8) | 0, true);
+    dv.setUint32(off + 72, perms >>> 0, true);
+    dv.setUint32(off + 76, 0, true);
+  }
+
+  const parsedPrivMem = parseWasmMemorySections(bytes).definedMemories[0];
+  const eAutoPtrIs64 = Boolean(parsedPrivMem?.memory64);
+
+  function dispatchBlend({ kernel, memory, cpu, variant, dstBitsVa, srcBitsVa, reqBytes = null, rectsBytes = null, z3eArgs = null, eAutoArgs = null, isRetry = false }) {
+    assert.equal(inFlight, false, "reentrant inline dispatch forbidden");
+    inFlight = true;
     if (!isRetry) stats.dispatchAttempts++;
     else stats.z3eColdWarmRetries++;
     const active = { kernel, memory, cpu };
-    const layout = readC2Layout(kernel, memory, profile);
-    kernel.kwfex_gva_reset_v1(cpu);
-    const inst = instantiateForCall(active);
-    const ex = inst.exports;
-    if (typeof ex.kwfex_guestva_reset_fault === "function") ex.kwfex_guestva_reset_fault();
-    if (typeof ex.kwfex_inline_reset_stats === "function") ex.kwfex_inline_reset_stats();
-
-    // Z3 #115 @ 436fe21a (18316608008) / H3 #111 @ 85d96ad9 (18316583388):
-    // bind validated TLB bases once per dispatch when exported, eliminating
-    // per-access tlb_r_base/tlb_w_base/tlb_valid host calls (always unbound in finally!).
-    const canBindTlb =
-      requireModeD &&
-      typeof ex.kwfex_inline_bind_tlb === "function" &&
-      typeof ex.kwfex_inline_unbind_tlb === "function";
-    if (canBindTlb) {
-      const ok = validateBinding(active);
-      if (ok) {
-        stats.tlbValid++;
-        const rBase = u64(active.kernel.kwfex_inline_tlb_read_base_v1(active.cpu));
-        const wBase = u64(active.kernel.kwfex_inline_tlb_write_base_v1(active.cpu));
-        ex.kwfex_inline_bind_tlb(rBase, wBase, 1);
-      } else {
-        stats.tlbInvalid++;
-        ex.kwfex_inline_bind_tlb(0n, 0n, 0);
-      }
-    }
-
-    let status;
+    currentActive = active;
     try {
-      if (mode === "z3e") {
-        assert.ok(z3eArgs, "z3e mode requires z3eArgs");
-        if (variant === KWFEX_WINE_VARIANT_32) {
-          if (typeof ex.kwfex_z3e_blend_32 !== "function") {
-            stats.z3eUnsupportedV32Fallbacks++;
-            return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, reason: "z3e_missing_blend_32", layout };
-          }
-          status = ex.kwfex_z3e_blend_32(
-            u64(dstBitsVa),
-            u64(srcBitsVa),
-            z3eArgs.w | 0,
-            z3eArgs.h | 0,
-            (z3eArgs.dStride ?? z3eArgs.stride) | 0,
-            (z3eArgs.sStride ?? z3eArgs.stride) | 0,
-            (z3eArgs.rShift ?? 16) | 0,
-            (z3eArgs.gShift ?? 8) | 0,
-            (z3eArgs.bShift ?? 0) | 0,
-            (z3eArgs.rLen ?? 8) | 0,
-            (z3eArgs.gLen ?? 8) | 0,
-            (z3eArgs.bLen ?? 8) | 0,
-            z3eArgs.constAlpha & 0xff,
-            z3eArgs.alphaFmt & 0xff,
-          ) | 0;
-        } else {
-          status = ex.kwfex_z3e_blend_8888(
-            u64(dstBitsVa),
-            u64(srcBitsVa),
-            z3eArgs.w | 0,
-            z3eArgs.h | 0,
-            z3eArgs.stride | 0,
-            z3eArgs.constAlpha & 0xff,
-            z3eArgs.alphaFmt & 0xff,
-            z3eArgs.srcCompression >>> 0,
-          ) | 0;
-        }
-      } else {
-        assert.ok(reqBytes && reqBytes.byteLength === 136, "reqBytes must be exact 136-byte V1 request");
-        const priv = new Uint8Array(ex.memory.buffer);
-        const reqPtr = toIndex(ex.kwfex_wbi_req_ptr(), "kwfex_wbi_req_ptr");
-        priv.set(reqBytes, reqPtr);
-        if (rectsBytes && rectsBytes.byteLength > 0) {
-          const rectsPtr = toIndex(ex.kwfex_wbi_rects_ptr(), "kwfex_wbi_rects_ptr");
-          priv.set(rectsBytes, rectsPtr);
-        }
-        status = ex.kwfex_wbi_dispatch_req(u64(dstBitsVa), u64(srcBitsVa)) >>> 0;
-      }
-    } finally {
-      if (canBindTlb) ex.kwfex_inline_unbind_tlb();
-    }
+      const layout = readC2Layout(kernel, memory, profile);
+      kernel.kwfex_gva_reset_v1(cpu);
+      const inst = getInstanceForCall(active);
+      const ex = inst.exports;
+      if (typeof ex.kwfex_guestva_reset_fault === "function") ex.kwfex_guestva_reset_fault();
+      if (typeof ex.kwfex_inline_reset_stats === "function") ex.kwfex_inline_reset_stats();
 
-    const gvaFault = typeof ex.kwfex_guestva_fault_code === "function" ? ex.kwfex_guestva_fault_code() >>> 0 : 0;
-    if (gvaFault !== 0) status = gvaFault;
-    if (typeof ex.kwfex_inline_stats === "function") {
-      stats.inlineReadHits += u64(ex.kwfex_inline_stats(0));
-      stats.inlineWriteHits += u64(ex.kwfex_inline_stats(1));
-      stats.slowFills += u64(ex.kwfex_inline_stats(2));
-      stats.codeSlowWrites += u64(ex.kwfex_inline_stats(3));
-      stats.crossPageOps += u64(ex.kwfex_inline_stats(4));
-      stats.overflowFaults += u64(ex.kwfex_inline_stats(5));
+      // Z3 #115 @ 436fe21a (18316608008) / H3 #111 @ 85d96ad9 (18316583388):
+      // bind validated TLB bases once per dispatch when exported (always unbound in finally!).
+      const canBindTlb =
+        requireModeD &&
+        typeof ex.kwfex_inline_bind_tlb === "function" &&
+        typeof ex.kwfex_inline_unbind_tlb === "function";
+      if (canBindTlb) {
+        const ok = validateBinding(active);
+        if (ok) {
+          stats.tlbValid++;
+          const rBase = u64(active.kernel.kwfex_inline_tlb_read_base_v1(active.cpu));
+          const wBase = u64(active.kernel.kwfex_inline_tlb_write_base_v1(active.cpu));
+          ex.kwfex_inline_bind_tlb(rBase, wBase, 1);
+        } else {
+          stats.tlbInvalid++;
+          ex.kwfex_inline_bind_tlb(0n, 0n, 0);
+        }
+      }
+
+      let status;
+      try {
+        if (mode === "e_auto") {
+          assert.ok(eAutoArgs, "e_auto mode requires eAutoArgs");
+          const fn = variant === KWFEX_WINE_VARIANT_32 ? ex.kwfex_wine_blend_32 : ex.kwfex_wine_blend_8888;
+          assert.equal(typeof fn, "function", "e_auto missing kwfex_wine_blend export");
+          const privLen = ex.memory.buffer.byteLength;
+          assert.ok(privLen >= 512, "e_auto private memory too small for scratch descriptors");
+          const base = privLen - 512;
+          const srcOff = base;
+          const dstOff = base + 128;
+          const rectOff = base + 256;
+          const ptOff = base + 288;
+          const dv = new DataView(ex.memory.buffer);
+          writeC1Dib80(dv, srcOff, eAutoArgs.src, 1); // R
+          writeC1Dib80(dv, dstOff, eAutoArgs.dst, 3); // RW
+          dv.setInt32(rectOff + 0, eAutoArgs.rect.left | 0, true);
+          dv.setInt32(rectOff + 4, eAutoArgs.rect.top | 0, true);
+          dv.setInt32(rectOff + 8, eAutoArgs.rect.right | 0, true);
+          dv.setInt32(rectOff + 12, eAutoArgs.rect.bottom | 0, true);
+          dv.setInt32(ptOff + 0, eAutoArgs.offsetX | 0, true);
+          dv.setInt32(ptOff + 4, eAutoArgs.offsetY | 0, true);
+          const ptr = (v) => (eAutoPtrIs64 ? BigInt(v) : v);
+          fn(ptr(dstOff), ptr(rectOff), ptr(srcOff), ptr(ptOff));
+          status = KWFEX_WINE_BLEND_OK;
+        } else if (mode === "z3e") {
+          assert.ok(z3eArgs, "z3e mode requires z3eArgs");
+          if (variant === KWFEX_WINE_VARIANT_32) {
+            if (typeof ex.kwfex_z3e_blend_32 !== "function") {
+              stats.z3eUnsupportedV32Fallbacks++;
+              return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, reason: "z3e_missing_blend_32", layout };
+            }
+            status = ex.kwfex_z3e_blend_32(
+              u64(dstBitsVa),
+              u64(srcBitsVa),
+              z3eArgs.w | 0,
+              z3eArgs.h | 0,
+              (z3eArgs.dStride ?? z3eArgs.stride) | 0,
+              (z3eArgs.sStride ?? z3eArgs.stride) | 0,
+              (z3eArgs.rShift ?? 16) | 0,
+              (z3eArgs.gShift ?? 8) | 0,
+              (z3eArgs.bShift ?? 0) | 0,
+              (z3eArgs.rLen ?? 8) | 0,
+              (z3eArgs.gLen ?? 8) | 0,
+              (z3eArgs.bLen ?? 8) | 0,
+              z3eArgs.constAlpha & 0xff,
+              z3eArgs.alphaFmt & 0xff,
+            ) | 0;
+          } else {
+            status = ex.kwfex_z3e_blend_8888(
+              u64(dstBitsVa),
+              u64(srcBitsVa),
+              z3eArgs.w | 0,
+              z3eArgs.h | 0,
+              z3eArgs.stride | 0,
+              z3eArgs.constAlpha & 0xff,
+              z3eArgs.alphaFmt & 0xff,
+              z3eArgs.srcCompression >>> 0,
+            ) | 0;
+          }
+        } else {
+          assert.ok(reqBytes && reqBytes.byteLength === 136, "reqBytes must be exact 136-byte V1 request");
+          const priv = new Uint8Array(ex.memory.buffer);
+          const reqPtr = toIndex(ex.kwfex_wbi_req_ptr(), "kwfex_wbi_req_ptr");
+          priv.set(reqBytes, reqPtr);
+          if (rectsBytes && rectsBytes.byteLength > 0) {
+            const rectsPtr = toIndex(ex.kwfex_wbi_rects_ptr(), "kwfex_wbi_rects_ptr");
+            priv.set(rectsBytes, rectsPtr);
+          }
+          status = ex.kwfex_wbi_dispatch_req(u64(dstBitsVa), u64(srcBitsVa)) >>> 0;
+        }
+      } finally {
+        if (canBindTlb) ex.kwfex_inline_unbind_tlb();
+      }
+
+      const gvaFault = typeof ex.kwfex_guestva_fault_code === "function" ? ex.kwfex_guestva_fault_code() >>> 0 : 0;
+      if (gvaFault !== 0) status = gvaFault;
+      if (typeof ex.kwfex_inline_stats === "function") {
+        stats.inlineReadHits += u64(ex.kwfex_inline_stats(0));
+        stats.inlineWriteHits += u64(ex.kwfex_inline_stats(1));
+        stats.slowFills += u64(ex.kwfex_inline_stats(2));
+        stats.codeSlowWrites += u64(ex.kwfex_inline_stats(3));
+        stats.crossPageOps += u64(ex.kwfex_inline_stats(4));
+        stats.overflowFaults += u64(ex.kwfex_inline_stats(5));
+      }
+      const pendingFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+      if (pendingFault === 1) {
+        stats.requiredPageFaults++;
+        return {
+          status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
+          requiredPageFault: true,
+          faultVa: u64(kernel.kwfex_gva_last_fault_addr_v1()).toString(),
+          faultAccess: kernel.kwfex_gva_last_fault_access_v1() >>> 0,
+          layout,
+        };
+      }
+      if (status === KWFEX_WINE_BLEND_OK) {
+        stats.wasmBlendCommits++;
+        if (variant === KWFEX_WINE_VARIANT_8888) stats.variant8888++;
+        else if (variant === KWFEX_WINE_VARIANT_32) stats.variant32++;
+      }
+      return { status, requiredPageFault: false, layout };
+    } finally {
+      currentActive = null;
+      inFlight = false;
     }
-    const pendingFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
-    if (pendingFault === 1) {
-      stats.requiredPageFaults++;
-      return {
-        status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
-        requiredPageFault: true,
-        faultVa: u64(kernel.kwfex_gva_last_fault_addr_v1()).toString(),
-        faultAccess: kernel.kwfex_gva_last_fault_access_v1() >>> 0,
-        layout,
-      };
-    }
-    if (status === KWFEX_WINE_BLEND_OK) {
-      stats.wasmBlendCommits++;
-      if (variant === KWFEX_WINE_VARIANT_8888) stats.variant8888++;
-      else if (variant === KWFEX_WINE_VARIANT_32) stats.variant32++;
-    }
-    return { status, requiredPageFault: false, layout };
   }
 
   return {

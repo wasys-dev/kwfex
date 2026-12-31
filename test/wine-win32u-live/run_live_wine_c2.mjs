@@ -29,6 +29,7 @@ const outDir = resolve(opt("--out"));
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
 const pePath = resolve(opt("--pe"));
+const repeatPePath = opt("--repeat-pe") ? resolve(opt("--repeat-pe")) : null;
 const cowProbePath = opt("--cow-probe") ? resolve(opt("--cow-probe")) : null;
 const timeoutSecs = Number(opt("--timeout", "360"));
 
@@ -62,6 +63,7 @@ const cpAsset = (src, dst) => {
   }
 };
 cpAsset(pePath, "alphablend_probe.exe");
+if (repeatPePath) cpAsset(repeatPePath, "alphablend_repeat_probe.exe");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u.so");
 if (providerSo) cpAsset(providerSo, "win32u_blend_c2_provider.so");
 if (cowProbePath) cpAsset(cowProbePath, "wine_cow_fork_probe");
@@ -157,7 +159,42 @@ try {
   }
   console.log(`Z2_C2_WINE_RUN=PASS arm=${arm} ms=${wr.ms}`);
 
-  // 2. Run real Linux fork-COW Wine AlphaBlend probe (isolated stats file).
+  // 2. Run controlled repeated-iteration real Windows PE A/B benchmark (isolated stats file!).
+  if (repeatPePath) {
+    const repEnv = [
+      "set -euo pipefail",
+      "export PATH=/opt/wine/wow64/bin:$PATH",
+      "export WINEARCH=win64",
+      "export WINEPREFIX=/tmp/z2-wineprefix",
+      "export WINEDEBUG=-all",
+      "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
+    ];
+    if (arm !== "a_stock") {
+      repEnv.push(
+        "export KWFEX_WINE_DIB_BLEND_TRACE=1",
+        "export KWFEX_WINE_DIB_BLEND_THUNK=1",
+        "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/z2-c2/provider.so",
+      );
+    }
+    repEnv.push(
+      "wine /mnt/z2/alphablend_repeat_probe.exe",
+      "rc=$?",
+      "wineserver -k || true",
+      "exit $rc",
+    );
+    const rr = await runCmd(repEnv.join("\n"), { user: "user", timeout: timeoutSecs });
+    writeFileSync(join(outDir, `${arm}-repeat-stdout.txt`), rr.out);
+    writeFileSync(join(outDir, `${arm}-repeat-stderr.txt`), rr.err);
+    if (rr.code !== 0 || !rr.out.includes("Z2_ALPHABLEND_REPEAT_PASS iters=64")) {
+      throw new Error(`alphablend_repeat_probe failed for ${arm}: code=${rr.code}\n${rr.out}\n${rr.err}`);
+    }
+    if (arm !== "a_stock") {
+      globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_repeat_ab`, join(outDir, `${arm}-repeat-stats.json`));
+    }
+    console.log(`Z2_C2_REPEAT_AB=PASS arm=${arm} ms=${rr.ms}`);
+  }
+
+  // 3. Run real Linux fork-COW Wine AlphaBlend probe (isolated stats file).
   if (cowProbePath && arm !== "a_stock") {
     const cr = await runCmd("/tmp/z2-c2/cow_probe", { user: "user", timeout: 60 });
     writeFileSync(join(outDir, `${arm}-cow-probe.log`), `code=${cr.code}\n---stdout---\n${cr.out}\n---stderr---\n${cr.err}\n`);
