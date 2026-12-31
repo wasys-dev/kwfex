@@ -52,8 +52,8 @@ jobs:
             thunk/fastmem-fex/frontend/guestva_frontend_case.c -o "$out/ordinary-c.ll"
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/llvm-provenance.json" \
-            opt-22 -enable-new-pm=0 -load "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
-            -kwfex-guestva-lower -S "$out/ordinary-c.ll" -o "$out/lowered-markers.ll" \
+            opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/ordinary-c.ll" -o "$out/lowered-markers.ll" \
             2>"$out/lowering.log" || opt_status=$?
           cat "$out/lowering.log"
           test "$opt_status" -eq 0
@@ -66,8 +66,8 @@ jobs:
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
             -O0 -fno-discard-value-names -S -emit-llvm \
             thunk/fastmem-fex/frontend/guestva_ambiguous.c -o "$out/ambiguous.ll"
-          if opt-22 -enable-new-pm=0 -load "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
-              -kwfex-guestva-lower -disable-output "$out/ambiguous.ll" \
+          if opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+              -passes=kwfex-guestva-lower -disable-output "$out/ambiguous.ll" \
               >"$out/ambiguous.stdout" 2>"$out/ambiguous.log"; then
             echo "ambiguous private/GuestVA merge unexpectedly accepted" >&2
             exit 1

@@ -9,7 +9,9 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
-#include "llvm/Pass.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/Compiler.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdlib>
@@ -181,12 +183,9 @@ void writeReport(const Module &M, const DataLayout &DL,
   if (!File) reject(nullptr, "FAILED_WRITING_PROVENANCE_REPORT");
 }
 
-class GuestVaFrontendPass : public ModulePass {
+class GuestVaFrontendPass : public PassInfoMixin<GuestVaFrontendPass> {
 public:
-  static char ID;
-  GuestVaFrontendPass() : ModulePass(ID) {}
-
-  bool runOnModule(Module &M) override {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     const DataLayout &DL = M.getDataLayout();
     if (DL.getPointerSizeInBits(1) != 64)
       reject(nullptr, "GUEST_ADDRESS_SPACE_1_MUST_HAVE_64BIT_POINTERS");
@@ -387,13 +386,30 @@ public:
     writeReport(M, DL, Stats);
     errs() << "KWFEX_GUESTVA_LOWERED functions=" << Stats.size()
            << " accesses=" << Rewrites.size() << " guest_pointer_bits=64\n";
-    return true;
+    return PreservedAnalyses::none();
   }
 };
 
-char GuestVaFrontendPass::ID = 0;
-RegisterPass<GuestVaFrontendPass> X("kwfex-guestva-lower",
-                                    "C1 GuestVA provenance and scalar lowering",
-                                    false, false);
-
 } // namespace
+
+// PassPlugin.h is not shipped by this runner's llvm-22-dev package. Keep the
+// documented, versioned loader ABI declaration local; opt-22 provides the ABI.
+struct KwfexPassPluginLibraryInfo {
+  uint32_t APIVersion;
+  const char *PluginName;
+  const char *PluginVersion;
+  void (*RegisterPassBuilderCallbacks)(PassBuilder &);
+};
+
+extern "C" LLVM_ATTRIBUTE_WEAK KwfexPassPluginLibraryInfo llvmGetPassPluginInfo() {
+  return {1, "KwfexGuestVaFrontend", LLVM_VERSION_STRING,
+          [](PassBuilder &PB) {
+            PB.registerPipelineParsingCallback(
+                [](StringRef Name, ModulePassManager &MPM,
+                   ArrayRef<PassBuilder::PipelineElement>) {
+                  if (Name != "kwfex-guestva-lower") return false;
+                  MPM.addPass(GuestVaFrontendPass());
+                  return true;
+                });
+          }};
+}
