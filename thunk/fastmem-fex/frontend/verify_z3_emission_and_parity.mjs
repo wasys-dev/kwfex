@@ -17,7 +17,7 @@ const up64Layout = { ...z3.DEFAULT_TLB_LAYOUT };
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const same = (a, b, label) => assert.deepEqual(Buffer.from(a), Buffer.from(b), label);
 ensure(up32Layout.unkernelPin === "242405bba3ba617b63044c03e6d7d8ce53bf82f1" &&
-       up32Layout.profile === "up32" && up32Layout.backingMemType === "memory32" &&
+       up32Layout.profile === "up32" && up32Layout.backingMemType === "wasm32" &&
        up32Layout.pageSize === 4096 && up32Layout.entryBytes === 16 &&
        up32Layout.dtlbEntries === 16384,
        "downloaded Z3 UP32 layout does not match the pinned ABI10 GuestVA contract");
