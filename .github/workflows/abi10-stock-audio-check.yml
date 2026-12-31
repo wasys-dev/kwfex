@@ -1,0 +1,93 @@
+name: ABI 10 stock-page audio consumer checks (C1)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/abi10-stock-audio-check.yml'
+      - 'test/abi10-stock-audio-check/**'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  consumer-mocks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Download the immutable unchanged PE artifact
+        uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/wasys
+          run-id: '52761721730'
+          name: wine64-pe-baseline-b3edd4aef0fdc3ab23f268d7ab71f870fa408b7a
+          github-token: ${{ github.token }}
+          path: out/pinned-pe
+
+      - name: Verify the exact PE and run executable consumer mocks
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          pe="$(find out/pinned-pe -type f -name pe_scene_probe.exe -print -quit)"
+          test -n "$pe"
+          actual="$(sha256sum "$pe" | cut -d' ' -f1)"
+          test "$actual" = "1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929"
+          echo "C1_STOCK_AUDIO_PINNED_PE=PASS sha256=$actual"
+          C1_PE_HOST_PATH="$pe" node --test test/abi10-stock-audio-check/test-consumer.mjs 2>&1 | tee out/c1-consumer-tests.log
+
+      - name: Upload mock consumer evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: c1-stock-audio-consumer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/c1-consumer-tests.log
+          retention-days: 14
+          if-no-files-found: error
+
+  c3-interface:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the published C3 interface read only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 7b58f54c316aa85a021d67a67ee58b53987900b2
+          path: vendor/c3
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Verify C3 ABI 10 contract and same-page relay command
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          node test/abi10-stock-audio-check/verify-c3-interface.mjs \
+            --c3-root vendor/c3 \
+            --out out/c1-stock-audio-relay-contract.json
+
+      - name: Upload the interface check report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: c1-stock-audio-interface-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/c1-stock-audio-relay-contract.json
+          retention-days: 14
+          if-no-files-found: warn
