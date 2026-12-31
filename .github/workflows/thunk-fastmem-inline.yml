@@ -399,6 +399,9 @@ jobs:
             --export=portable_sha384_guestva \
             --export=portable_mp3_subband32_v128_guestva \
             --export=portable_lzma_rep_decode_guestva \
+            --export=portable_h264_deblock_luma_v128_guestva \
+            --export=portable_sha1_guestva \
+            --export=portable_deflate_dynamic_compress_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -966,6 +969,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/sha384-mp3subband-lzma-lto-report.json | tee out/sha384-mp3subband-lzma-lto-summary.txt
           cat out/sha384-mp3subband-lzma-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_h264deblock_sha1_deflate_lto.mjs
+          node thunk/fastmem-fex/inline/test_h264deblock_sha1_deflate_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/h264deblock-sha1-deflate-lto-report.json | tee out/h264deblock-sha1-deflate-lto-summary.txt
+          cat out/h264deblock-sha1-deflate-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
