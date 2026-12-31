@@ -27,7 +27,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import {
   DEFAULT_TLB_LAYOUT,
@@ -49,6 +49,7 @@ import {
 const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
 const reportOut = opt("--report");
+const groupECWasmPath = opt("--group-e-c-wasm");
 
 const PAGE_SIZE = 4096n;
 const PAGE_MASK = PAGE_SIZE - 1n;
@@ -683,6 +684,7 @@ const modD2 = new WebAssembly.Module(emitGuestVAVariants(rawBytes, { tlbLayout: 
 const modD4 = new WebAssembly.Module(emitGuestVAVariants(rawBytes, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: false, hoistMru: true, mruReadSlots: 4 }).d.wasm);
 const modE = new WebAssembly.Module(groupEBytes);
 const modF = new WebAssembly.Module(groupFBytes);
+const modCE = groupECWasmPath ? new WebAssembly.Module(new Uint8Array(readFileSync(groupECWasmPath))) : null;
 
 /* Counter-enabled variants solely for reporting MRU/TLB hit statistics (never timed!). */
 const cntModD0 = new WebAssembly.Module(emitGuestVAVariants(rawBytes, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true, hoistMru: false }).d.wasm);
@@ -751,6 +753,10 @@ for (const [layoutName, scattered] of [["contiguous", false], ["scattered_5page"
     runGvaArm("D4", modD4, w.fn, true, 40, 250);
     runGvaArm("E", modE, w.fn, true, 40, 250);
     runGvaArm("E_simd", modE, w.fnSimd, true, 40, 250);
+    if (modCE && (w.name === "copy_xor_u32" || w.name === "blend_3stream_u32")) {
+      runGvaArm("C_E_scalar", modCE, `c_group_e_${w.fn}`, true, 40, 250);
+      runGvaArm("C_E_simd", modCE, `c_group_e_${w.fnSimd}`, true, 40, 250);
+    }
 
     /* Pure private memory 0 ceiling (F & F_simd).
      * Contiguous: single call over 5 contiguous pages.
@@ -839,14 +845,14 @@ if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 const lines = [
   `### Z3 9-Arm V8 Microbench (\`v8_mock_tlb_microbench_only\`, \`liveLinuxIntegration: false\`, Node \`${process.version}\`, ${N_PIXELS} px / ${NUM_PAGES} pages)`,
   "",
-  "| Layout | Workload | C | D0 (no MRU) | D1 | D2 | D4 | E (hoisted) | E_simd | F (ceil) | F_simd | E/F | D0<D4? |",
-  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+  "| Layout | Workload | C | D0 (no MRU) | D1 | D2 | D4 | E (hoisted) | E_simd | C_E_scalar | C_E_simd | F (ceil) | F_simd | E/F | D0<D4? |",
+  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
 ];
 for (const layoutName of ["contiguous", "scattered_5page"]) {
   for (const w of workloads) {
     const row = results[layoutName][w.name];
     const n = row.nsPerPixel;
-    lines.push(`| \`${layoutName}\` | \`${w.name}\` | ${n.C} | ${n.D0} | ${n.D1} | ${n.D2} | ${n.D4} | ${n.E} | ${n.E_simd} | ${n.F} | ${n.F_simd} | ${row.ratioEtoF}x | ${row.d0BeatsD4 ? "YES" : "no"} |`);
+    lines.push(`| \`${layoutName}\` | \`${w.name}\` | ${n.C} | ${n.D0} | ${n.D1} | ${n.D2} | ${n.D4} | ${n.E} | ${n.E_simd} | ${n.C_E_scalar ?? "-"} | ${n.C_E_simd ?? "-"} | ${n.F} | ${n.F_simd} | ${row.ratioEtoF}x | ${row.d0BeatsD4 ? "YES" : "no"} |`);
   }
 }
 lines.push("", "| Layout | Workload | D1 MRU% | D2 MRU% | D4 MRU% |");

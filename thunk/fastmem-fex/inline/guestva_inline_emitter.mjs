@@ -37,6 +37,28 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   page_slice_rw:    { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
 });
 
+/* Optional in-place lowered backing-memory intrinsics for authorized Group E C inner loops.
+ * Requires --emit-page-slice (emitPageSliceHelpers: true). */
+export const BACKING_RAW_MODULE = "kwfex_backing_raw";
+const BACKING_RAW_SPECS = Object.freeze({
+  load_u8:    { params: [0x7e], results: [0x7f], kind: "load",  op: 0x2d, align: 0 },
+  load_u16:   { params: [0x7e], results: [0x7f], kind: "load",  op: 0x2f, align: 1 },
+  load_u32:   { params: [0x7e], results: [0x7f], kind: "load",  op: 0x28, align: 2 },
+  load_u64:   { params: [0x7e], results: [0x7e], kind: "load",  op: 0x29, align: 3 },
+  load_f32:   { params: [0x7e], results: [0x7d], kind: "load",  op: 0x2a, align: 2 },
+  load_f64:   { params: [0x7e], results: [0x7c], kind: "load",  op: 0x2b, align: 3 },
+  store_u8:   { params: [0x7e, 0x7f], results: [], kind: "store", op: 0x3a, align: 0, valType: 0x7f },
+  store_u16:  { params: [0x7e, 0x7f], results: [], kind: "store", op: 0x3b, align: 1, valType: 0x7f },
+  store_u32:  { params: [0x7e, 0x7f], results: [], kind: "store", op: 0x36, align: 2, valType: 0x7f },
+  store_u64:  { params: [0x7e, 0x7e], results: [], kind: "store", op: 0x37, align: 3, valType: 0x7e },
+  store_f32:  { params: [0x7e, 0x7d], results: [], kind: "store", op: 0x38, align: 2, valType: 0x7d },
+  store_f64:  { params: [0x7e, 0x7c], results: [], kind: "store", op: 0x39, align: 3, valType: 0x7c },
+  load_v128:  { params: [0x7e], results: [0x7b], kind: "vload",  sub: 0,  align: 0 },
+  store_v128: { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 11, align: 0, valType: 0x7b },
+  copy_b2b:   { params: [0x7e, 0x7e, 0x7f], results: [], kind: "bcopy" },
+  fill_b:     { params: [0x7e, 0x7f, 0x7f], results: [], kind: "bfill" },
+});
+
 export const ALLOWED_MEM1_LOADS = new Map([
   [0x28, { name: "i32.load",     kind: "u32", size: 4, op: 0x28, align: 2, out: "i32", ext: null }],
   [0x29, { name: "i64.load",     kind: "u64", size: 8, op: 0x29, align: 3, out: "i64", ext: null }],
@@ -388,6 +410,14 @@ function processExpr(expr, funcIdx, opts) {
       emit([op, ...encU32(n), ...targets.flatMap(encU32), ...encU32(r.u32())]);
     } else if (op === 0x10) {
       const idx = r.u32();
+      if (opts?.tryLowerBackingRaw) {
+        const lowered = opts.tryLowerBackingRaw(idx);
+        if (lowered) {
+          stats.backingRawCallsLowered = (stats.backingRawCallsLowered || 0) + 1;
+          emit(lowered);
+          continue;
+        }
+      }
       /* Preserve MRU across provably pure GuestVA leaf stubs (no nested calls/globals/side effects); invalidate on ALL other calls! */
       if (opts?.invalidateMru && !opts.pureLeafSet?.has(idx)) emit(opts.invalidateMru());
       emit([op, ...encU32(opts ? opts.remapFuncIdx(idx) : idx)]);
@@ -569,8 +599,10 @@ export function validateAndInspect(wasmBytes, opts = {}) {
 
   let rawMem1ImportIdx = -1, importedPrivateMem = null;
   const rawImportFuncMap = new Map();
+  const backingRawImportFuncMap = new Map();
   let rawFuncImportCount = 0;
   const seenRawPageSlices = new Set();
+  const seenBackingRaw = new Set();
   for (let i = 0; i < imports.length; i++) {
     const imp = imports[i];
     if (imp.kind === 2 && imp.mod === RAW_MEM_MODULE && imp.name === RAW_MEM_NAME) {
@@ -593,6 +625,22 @@ export function validateAndInspect(wasmBytes, opts = {}) {
       }
       seenRawPageSlices.add(imp.name);
       rawImportFuncMap.set(rawFuncImportCount, imp.name);
+      rawFuncImportCount++;
+    } else if (imp.kind === 0 && imp.mod === BACKING_RAW_MODULE && Object.hasOwn(BACKING_RAW_SPECS, imp.name)) {
+      if (!opts.emitPageSliceHelpers) {
+        throw new RewriteError("REJECT_BACKING_RAW_REQUIRES_PAGE_SLICE", `${BACKING_RAW_MODULE}.${imp.name} requires --emit-page-slice`);
+      }
+      if (seenBackingRaw.has(imp.name)) {
+        throw new RewriteError("REJECT_UNEXPECTED_IMPORT", `duplicate ${BACKING_RAW_MODULE}.${imp.name} import`);
+      }
+      const sp = BACKING_RAW_SPECS[imp.name];
+      const ft = types[imp.desc.typeIdx];
+      if (!ft || ft.params.length !== sp.params.length || ft.results.length !== sp.results.length ||
+          !ft.params.every((v, k) => v === sp.params[k]) || !ft.results.every((v, k) => v === sp.results[k])) {
+        throw new RewriteError("REJECT_BAD_BACKING_RAW_SIG", `${BACKING_RAW_MODULE}.${imp.name} has invalid signature`);
+      }
+      seenBackingRaw.add(imp.name);
+      backingRawImportFuncMap.set(rawFuncImportCount, imp.name);
       rawFuncImportCount++;
     } else {
       throw new RewriteError("REJECT_UNEXPECTED_IMPORT", `unexpected import "${imp.mod}"."${imp.name}" (kind=${imp.kind})`);
@@ -637,7 +685,7 @@ export function validateAndInspect(wasmBytes, opts = {}) {
     for (const k of Object.keys(totalStats)) totalStats[k] += res.stats[k];
   }
   const privateMemIs64 = importedPrivateMem ? Boolean(importedPrivateMem.desc.limits.is64) : localMemIs64;
-  return { sections, types, imports, funcs, globals, exports, elements, dataSegs, codeBodies, rawMem1ImportIdx, importedPrivateMem, localMemCount, privateMemIs64, rawImportFuncMap, rawFuncImportCount, stats: totalStats };
+  return { sections, types, imports, funcs, globals, exports, elements, dataSegs, codeBodies, rawMem1ImportIdx, importedPrivateMem, localMemCount, privateMemIs64, rawImportFuncMap, backingRawImportFuncMap, rawFuncImportCount, stats: totalStats };
 }
 
 function findOrAddType(types, params, results) {
@@ -677,7 +725,9 @@ export function verifyEmittedModule(emittedBytes, spec) {
   }
   const memImports = imports.filter((i) => i.kind === 2);
   const importedFuncCount = imports.filter((i) => i.kind === 0).length;
-  if (imports.some((i) => i.mod === RAW_MEM_MODULE)) throw new RewriteError("VERIFY_RAW_IMPORT_REMAINS", "kwfex_guestva_raw import leaked");
+  if (imports.some((i) => i.mod === RAW_MEM_MODULE || i.mod === BACKING_RAW_MODULE)) {
+    throw new RewriteError("VERIFY_RAW_IMPORT_REMAINS", "kwfex_guestva_raw / kwfex_backing_raw import leaked");
+  }
   if (spec.mode === "D") {
     if (memImports.length + localMemCount !== 2) throw new RewriteError("VERIFY_MEM_COUNT", `D expects 2 memories, got ${memImports.length}+${localMemCount}`);
     const bImp = memImports[spec.backingMemIdx];
@@ -820,8 +870,10 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   const usePageSlice = Boolean(isD && emitPageSliceHelpers);
   const rawFuncImportCount = info.rawFuncImportCount || 0;
   const rawImportFuncMap = info.rawImportFuncMap || new Map();
-  const hasRawPageSlice = rawFuncImportCount > 0;
-  const hasPageSlice = Boolean(isD && (usePageSlice || hasRawPageSlice));
+  const backingRawImportFuncMap = info.backingRawImportFuncMap || new Map();
+  const hasRawPageSlice = rawImportFuncMap.size > 0;
+  const hasBackingRaw = backingRawImportFuncMap.size > 0;
+  const hasPageSlice = Boolean(isD && (usePageSlice || hasRawPageSlice || hasBackingRaw));
   const readSlotCount = useMru ? Number(mruReadSlots) : 0;
   if (useMru && (readSlotCount !== 2 && readSlotCount !== 4 && readSlotCount !== 1)) {
     throw new RewriteError("REJECT_BAD_MRU_SLOTS", `unsupported mruReadSlots=${mruReadSlots} (expected 1, 2, or 4)`);
@@ -1886,7 +1938,71 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       return seq;
     },
   };
-  const rewrittenBodies = info.codeBodies.map((cb) => ({ locals: cb.locals, expr: processExpr(cb.expr, -1, rewriteOpts).expr }));
+  let backingRawCallsLoweredTotal = 0;
+  const rewrittenBodies = info.codeBodies.map((cb, bodyIdx) => {
+    const bodyLocals = cb.locals.map((l) => ({ ...l }));
+    let nextLocal = types[info.funcs[bodyIdx]].params.length + bodyLocals.reduce((s, l) => s + l.count, 0);
+    const allocLocal = (type) => {
+      const idx = nextLocal++;
+      bodyLocals.push({ count: 1, type });
+      return idx;
+    };
+    const tmpByType = new Map();
+    const getTmp = (type, slotKey = String(type)) => {
+      if (!tmpByType.has(slotKey)) tmpByType.set(slotKey, allocLocal(type));
+      return tmpByType.get(slotKey);
+    };
+    let touchedBackingRaw = false;
+    const tryLowerBackingRaw = hasBackingRaw ? (idx) => {
+      if (!backingRawImportFuncMap.has(idx)) return null;
+      touchedBackingRaw = true;
+      if (!isD) return [0x00]; /* Mode C: safe unreachable trap (page_slice_* returns 0) */
+      const sp = BACKING_RAW_SPECS[backingRawImportFuncMap.get(idx)];
+      if (sp.kind === "load") {
+        return [...(isMem64 ? [] : [0xa7]), sp.op, ...encMemArg(0, backingMemIdx, 0n)];
+      }
+      if (sp.kind === "vload") {
+        return [...(isMem64 ? [] : [0xa7]), 0xfd, ...encU32(sp.sub), ...encMemArg(0, backingMemIdx, 0n)];
+      }
+      if (sp.kind === "store" || sp.kind === "vstore") {
+        const memOp = sp.kind === "store" ? [sp.op, ...encMemArg(0, backingMemIdx, 0n)] : [0xfd, ...encU32(sp.sub), ...encMemArg(0, backingMemIdx, 0n)];
+        if (isMem64) return memOp;
+        const tv = getTmp(sp.valType);
+        return [0x21, ...encU32(tv), 0xa7, 0x20, ...encU32(tv), ...memOp];
+      }
+      if (sp.kind === "bcopy") {
+        if (isMem64) return [0xad, 0xfc, 0x0a, ...encU32(backingMemIdx), ...encU32(backingMemIdx)];
+        const tLen = getTmp(VAL_I32, "i32_len");
+        const tSrc = getTmp(VAL_I64, "i64_src");
+        return [
+          0x21, ...encU32(tLen),
+          0x21, ...encU32(tSrc),
+          0xa7,
+          0x20, ...encU32(tSrc), 0xa7,
+          0x20, ...encU32(tLen),
+          0xfc, 0x0a, ...encU32(backingMemIdx), ...encU32(backingMemIdx),
+        ];
+      }
+      if (sp.kind === "bfill") {
+        if (isMem64) return [0xad, 0xfc, 0x0b, ...encU32(backingMemIdx)];
+        const tLen = getTmp(VAL_I32, "i32_len");
+        const tVal = getTmp(VAL_I32, "i32_val");
+        return [
+          0x21, ...encU32(tLen),
+          0x21, ...encU32(tVal),
+          0xa7,
+          0x20, ...encU32(tVal),
+          0x20, ...encU32(tLen),
+          0xfc, 0x0b, ...encU32(backingMemIdx),
+        ];
+      }
+      return null;
+    } : null;
+    const res = processExpr(cb.expr, bodyIdx, { ...rewriteOpts, tryLowerBackingRaw });
+    if (isD && touchedBackingRaw) inlineHelperDefIdxs.push(bodyIdx);
+    backingRawCallsLoweredTotal += res.stats.backingRawCallsLowered || 0;
+    return { locals: bodyLocals, expr: res.expr };
+  });
 
   const exports = info.exports.map((e) => ({ name: e.name, kind: e.kind, idx: e.kind === 0 ? remapFuncIdx(e.idx) : e.kind === 2 ? privateMemIdx : e.idx }));
   const outBaseExp = exports.find((e) => e.name === "kwfex_ft_out_base" && e.kind === 0);
@@ -2089,7 +2205,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     report: {
       mode, profile: L.profile, backingMemType: L.backingMemType,
       backingMemImport: isD ? `${L.backing_import_module}.${L.backing_import_name}` : null,
-      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: hasPageSlice, rawPageSliceImportsLowered: rawFuncImportCount, pureGuestVaLeavesDetected: pureLeafSet.size,
+      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: hasPageSlice, rawPageSliceImportsLowered: rawImportFuncMap.size, backingRawImportsLowered: backingRawImportFuncMap.size, backingRawCallsLowered: backingRawCallsLoweredTotal, pureGuestVaLeavesDetected: pureLeafSet.size,
       privateMemIdx, backingMemIdx,
       privateMemSource: hasImportedPrivate ? "imported" : "local_rewritten_0_to_1",
       resolverModule: L.resolverModule, resolverImportsAdded: resolverSpecs.map((s) => s.name),

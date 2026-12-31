@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: MIT
 /*
  * End-to-end test for real Clang-compiled C (-target wasm32 -O2 -msimd128)
- * consuming kwfex_guestva_raw.page_slice_{read,write,rw} lowered by
- * guestva_inline_emitter.mjs across UP64, UP64_SHARED, and UP32_SHARED.
+ * consuming kwfex_guestva_raw.page_slice_{read,write,rw} AND in-place lowered
+ * kwfex_backing_raw.{load_u32,store_u32,load_v128,store_v128,copy_b2b,fill_b}
+ * across UP64, UP64_SHARED, and UP32_SHARED.
  *
  * Strictly labeled: generated_code_and_mock_tlb_parity_only (liveLinuxIntegration: false).
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import {
   DEFAULT_TLB_LAYOUT,
+  RewriteError,
   emitGuestVAVariants,
 } from "./guestva_inline_emitter.mjs";
 
@@ -27,6 +30,7 @@ const DTLB_ENTRIES = 16384;
 const DTLB_MASK = BigInt(DTLB_ENTRIES - 1);
 const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
+const sha256Hex = (u8) => createHash("sha256").update(u8).digest("hex");
 
 class MockHost {
   constructor({ isMemory64 = true, shared = false, pages = 64, maxPages = null } = {}) {
@@ -46,9 +50,10 @@ class MockHost {
       dv.setBigUint64(Number(this.tlbWBase) + i * 16, INVALID_TAG, true);
     }
   }
+  bytes() { return new Uint8Array(this.memory.buffer); }
   dv() { return new DataView(this.memory.buffer); }
   resetCounters() { this.cCalls = { loads: 0, stores: 0, status: 0 }; }
-  mapPage(vaBase, { hostOff = null, write = true, cowRo = false, codeMarked = false, fillRead = true, fillWrite = true } = {}) {
+  mapPage(vaBase, { hostOff = null, write = true, cowRo = false, codeMarked = false, fillRead = true, fillWrite = true, init = null } = {}) {
     const base = BigInt(vaBase) & ~PAGE_MASK;
     let off = hostOff;
     if (off === null) {
@@ -56,6 +61,7 @@ class MockHost {
       off = this.nextFrame;
       this.nextFrame += PAGE_SIZE;
     }
+    if (init) this.bytes().set(init, Number(off));
     this.pageMap.set(base, { hostOff: off, write, cowRo, codeMarked });
     const vpn = base >> 12n;
     const slot = Number(vpn & DTLB_MASK);
@@ -73,6 +79,14 @@ class MockHost {
       dv.setBigUint64(Number(this.tlbWBase) + slot * 16, INVALID_TAG, true);
     }
     return off;
+  }
+  readPages(vaBase, count) {
+    const out = new Uint8Array(count * 4096);
+    for (let p = 0; p < count; p++) {
+      const off = this.pageMap.get((vaBase + BigInt(p) * PAGE_SIZE) & ~PAGE_MASK).hostOff;
+      out.set(this.bytes().subarray(Number(off), Number(off + PAGE_SIZE)), p * 4096);
+    }
+    return out;
   }
   imports(includeTlb = true) {
     const gva = {
@@ -99,10 +113,50 @@ class MockHost {
   }
 }
 
+function makeBuf(seed, bytesLen) {
+  const b = new Uint8Array(bytesLen);
+  const dv = new DataView(b.buffer);
+  let x = seed >>> 0;
+  for (let i = 0; i < bytesLen; i += 4) {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+    dv.setUint32(i, x, true);
+  }
+  return b;
+}
+
 let checks = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); checks++; };
 
 const rawBytes = new Uint8Array(readFileSync(inputPath));
+
+/* Fail-closed test: kwfex_backing_raw.* WITHOUT --emit-page-slice MUST reject! */
+let rejNoFlag = false;
+try {
+  emitGuestVAVariants(rawBytes, { tlbLayout: DEFAULT_TLB_LAYOUT, emitPageSliceHelpers: false });
+} catch (e) {
+  rejNoFlag = e instanceof RewriteError && e.code === "REJECT_BACKING_RAW_REQUIRES_PAGE_SLICE";
+}
+ok(rejNoFlag, "fail-closed: kwfex_backing_raw.* rejected when emitPageSliceHelpers=false");
+
+const srcABuf = makeBuf(0x12345678, 5 * 4096);
+const srcBBuf = makeBuf(0x9abcdef0, 5 * 4096);
+const expXor = new Uint8Array(5 * 4096);
+const expBlend = new Uint8Array(5 * 4096);
+{
+  const dvA = new DataView(srcABuf.buffer);
+  const dvB = new DataView(srcBBuf.buffer);
+  const dvX = new DataView(expXor.buffer);
+  const dvL = new DataView(expBlend.buffer);
+  for (let i = 0; i < 5 * 4096; i += 4) {
+    const a = dvA.getUint32(i, true);
+    const b = dvB.getUint32(i, true);
+    dvX.setUint32(i, (a ^ 0x5a5a5a5a) >>> 0, true);
+    dvL.setUint32(i, ((((a >>> 1) & 0x7f7f7f7f) + ((b >>> 1) & 0x7f7f7f7f)) >>> 0), true);
+  }
+}
+const expXorHash = sha256Hex(expXor);
+const expBlendHash = sha256Hex(expBlend);
+
 const variants = [
   ["up64", { ...DEFAULT_TLB_LAYOUT }, true, false, null],
   ["up64_shared", { ...DEFAULT_TLB_LAYOUT, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, true, true, 128],
@@ -111,13 +165,18 @@ const variants = [
 
 const summary = {};
 for (const [label, layout, isMem64, shared, maxPages] of variants) {
-  const { c, d } = emitGuestVAVariants(rawBytes, { tlbLayout: layout, emitCounters: true });
+  const { c, d } = emitGuestVAVariants(rawBytes, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
   ok(d.report.rawPageSliceImportsLowered === 3, `${label}: lowered all 3 page_slice_* imports`);
+  ok(d.report.backingRawImportsLowered === 6 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 6 kwfex_backing_raw.* imports inline`);
   ok(d.report.emitPageSliceHelpers === true, `${label}: emitPageSliceHelpers capability true`);
   ok(d.report.privateMemIdx === 1 && d.report.backingMemIdx === 0, `${label}: Amendment V1.1 (backing=0, private=1)`);
   if (outDir) {
     writeFileSync(`${outDir}/group_e_c_mode_d_${label}.wasm`, d.wasm);
-    if (label === "up64") writeFileSync(`${outDir}/group_e_c_mode_c.wasm`, c.wasm);
+    if (label === "up64") {
+      const dNoCnt = emitGuestVAVariants(rawBytes, { tlbLayout: layout, emitCounters: false, emitPageSliceHelpers: true });
+      writeFileSync(`${outDir}/group_e_c_mode_d_up64_nocnt.wasm`, dNoCnt.d.wasm);
+      writeFileSync(`${outDir}/group_e_c_mode_c.wasm`, c.wasm);
+    }
   }
 
   /* Mode C always returns 0 (safe checked fallback) */
@@ -127,6 +186,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     ok(iC.exports.test_ps_read(0x80_0000_0000n, 64, 1024) === 0, "mode C test_ps_read returns 0");
     ok(iC.exports.test_ps_write(0x80_0000_0000n, 64, 1024) === 0, "mode C test_ps_write returns 0");
     ok(iC.exports.test_ps_rw(0x80_0000_0000n, 0x80_0001_0000n, 64, 1024) === 0, "mode C test_ps_rw returns 0");
+    ok(iC.exports.c_group_e_copy_xor_u32(0x80_0000_0000n, 0x80_0001_0000n, 16) > 0, "mode C c_group_e_copy_xor_u32 requests fallback");
   }
 
   const host = new MockHost({ isMemory64: isMem64, shared, maxPages });
@@ -137,25 +197,25 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   /* Advertises PAGE_SLICE capability bit at index 7 of kwfex_inline_layout_info */
   ok(inst.exports.kwfex_inline_layout_info(7) === 1, `${label}: kwfex_inline_layout_info(7) advertises PAGE_SLICE=1`);
 
-  /* Map 5 scattered noncontiguous dst & src pages + alias + code + COW_RO */
+  /* Map 5 scattered noncontiguous dst, srcA, srcB pages + alias + code + COW_RO */
   const vaDst = 0x80_0000_0000n;
   const vaSrc = 0x80_0001_0000n;
+  const vaB   = 0x80_0006_0000n;
   const dstOffs = [], srcOffs = [];
   for (let p = 0; p < 5; p++) {
     dstOffs.push(host.mapPage(vaDst + BigInt(p) * PAGE_SIZE, { write: true }));
-    srcOffs.push(host.mapPage(vaSrc + BigInt(p) * PAGE_SIZE, { write: false }));
+    srcOffs.push(host.mapPage(vaSrc + BigInt(p) * PAGE_SIZE, { write: false, init: srcABuf.subarray(p * 4096, (p + 1) * 4096) }));
+    host.mapPage(vaB + BigInt(p) * PAGE_SIZE, { write: false, init: srcBBuf.subarray(p * 4096, (p + 1) * 4096) });
   }
   const vaCode = 0x80_0002_0000n;
-  host.mapPage(vaCode, { write: true, codeMarked: true });
+  host.mapPage(vaCode, { write: true, codeMarked: true, init: new Uint8Array(4096).fill(0x77) });
   const vaCow = 0x80_0003_0000n;
-  host.mapPage(vaCow, { write: true, cowRo: true });
-  /* Two DIFFERENT guest VAs aliasing the EXACT SAME physical backing frame! */
+  host.mapPage(vaCow, { write: true, cowRo: true, init: new Uint8Array(4096).fill(0xee) });
   const vaAliasDst = 0x80_0004_0000n;
   const vaAliasSrc = 0x80_0005_0000n;
-  const sharedPhysOff = host.mapPage(vaAliasDst, { write: true });
+  const sharedPhysOff = host.mapPage(vaAliasDst, { write: true, init: new Uint8Array(4096).fill(0xaa) });
   host.mapPage(vaAliasSrc, { hostOff: sharedPhysOff, write: false });
 
-  /* Use scratch offsets well below default 64 KiB stack top (1024..4096) */
   const OUT_OFF = 1024;
   const LOG_BUF = 1280;
   const COUNTS = 2048;
@@ -166,57 +226,81 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const entries = inst.exports.walk_ps_rw(vaDst, vaSrc, 5 * 4096, LOG_BUF, 16, COUNTS);
   const fastChunks = privDv().getInt32(COUNTS, true);
   const fallbacks = privDv().getInt32(COUNTS + 4, true);
-  ok(entries === 5 && fastChunks === 5 && fallbacks === 0,
-    `${label}: scattered 5-page walk_ps_rw hit 5/5 fast chunks with 0 fallbacks`);
-  ok(host.cCalls.loads === 0 && host.cCalls.stores === 0 && host.cCalls.status === 0,
-    `${label}: warm_0_c_calls on walk_ps_rw`);
+  ok(entries === 5 && fastChunks === 5 && fallbacks === 0, `${label}: scattered 5-page walk_ps_rw 5/5 fast chunks`);
+  ok(host.cCalls.loads === 0 && host.cCalls.stores === 0 && host.cCalls.status === 0, `${label}: warm_0_c_calls on walk_ps_rw`);
   for (let p = 0; p < 5; p++) {
-    const dO = privDv().getBigUint64(LOG_BUF + p * 24, true);
-    const sO = privDv().getBigUint64(LOG_BUF + p * 24 + 8, true);
-    const n  = privDv().getBigUint64(LOG_BUF + p * 24 + 16, true);
-    ok(dO === dstOffs[p] && sO === srcOffs[p] && n === 4096n,
+    ok(privDv().getBigUint64(LOG_BUF + p * 24, true) === dstOffs[p] &&
+       privDv().getBigUint64(LOG_BUF + p * 24 + 8, true) === srcOffs[p] &&
+       privDv().getBigUint64(LOG_BUF + p * 24 + 16, true) === 4096n,
       `${label}: chunk[${p}] exact backing offsets & 4096 B span`);
   }
 
-  /* 2. Unaligned mid-page start + cross-page split */
+  /* 2. Real Clang-compiled Group E copy_xor (scalar + v128) & blend_3stream (scalar + v128) */
+  for (const [fnName, argsArr, expHash] of [
+    ["c_group_e_copy_xor_u32", [vaDst, vaSrc, 5 * 1024], expXorHash],
+    ["c_group_e_copy_xor_v128", [vaDst, vaSrc, 5 * 1024], expXorHash],
+    ["c_group_e_blend_3stream_u32", [vaDst, vaSrc, vaB, 5 * 1024], expBlendHash],
+    ["c_group_e_blend_3stream_v128", [vaDst, vaSrc, vaB, 5 * 1024], expBlendHash],
+  ]) {
+    host.resetCounters();
+    const fb = inst.exports[fnName](...argsArr);
+    ok(fb === 0 && host.cCalls.loads === 0 && host.cCalls.stores === 0,
+      `${label}: ${fnName} ran 100% fast path with 0 C calls`);
+    ok(sha256Hex(host.readPages(vaDst, 5)) === expHash,
+      `${label}: ${fnName} exact SHA-256 parity across 5 scattered pages`);
+  }
+
+  /* 3. Real Clang-compiled copy_b2b & fill_b (direct memory.copy 0 0 / memory.fill 0) */
+  host.resetCounters();
+  ok(inst.exports.c_group_e_copy_b2b(vaDst, vaSrc, 5 * 4096) === 0 &&
+     sha256Hex(host.readPages(vaDst, 5)) === sha256Hex(srcABuf) &&
+     host.cCalls.loads === 0 && host.cCalls.stores === 0,
+    `${label}: c_group_e_copy_b2b exact 5-page parity with 0 C calls`);
+  ok(inst.exports.c_group_e_fill_b(vaDst, 0x3c, 5 * 4096) === 0 &&
+     host.readPages(vaDst, 5).every((b) => b === 0x3c),
+    `${label}: c_group_e_fill_b exact 5-page fill parity`);
+
+  /* 4. Unaligned mid-page start + cross-page split */
   const nSplit = inst.exports.test_ps_rw(vaDst + 4000n, vaSrc + 13n, 512, OUT_OFF);
   ok(nSplit === 96 &&
      privDv().getBigUint64(OUT_OFF, true) === dstOffs[0] + 4000n &&
      privDv().getBigUint64(OUT_OFF + 8, true) === srcOffs[0] + 13n,
     `${label}: unaligned cross-page split clamps to 96 B with exact offsets`);
 
-  /* 3. Same-physical-page alias overlap -> MUST return 0! */
-  ok(inst.exports.test_ps_rw(vaAliasDst + 64n, vaAliasSrc + 80n, 32, OUT_OFF) === 0,
-    `${label}: overlapping same-physical-page alias returns 0 (safe C fallback)`);
-  ok(inst.exports.test_ps_rw(vaAliasDst + 64n, vaAliasSrc + 64n, 16, OUT_OFF) === 0,
-    `${label}: exact same-physical-page alias returns 0`);
+  /* 5. Same-physical-page alias overlap -> MUST return 0 / request fallback with 0 bytes mutated! */
+  ok(inst.exports.test_ps_rw(vaAliasDst + 64n, vaAliasSrc + 80n, 32, OUT_OFF) === 0 &&
+     inst.exports.c_group_e_copy_xor_u32(vaAliasDst + 64n, vaAliasSrc + 80n, 8) > 0 &&
+     host.readPages(vaAliasDst, 1).every((b) => b === 0xaa),
+    `${label}: overlapping same-physical-page alias returns 0 / fallback with 0 bytes mutated`);
   ok(inst.exports.test_ps_rw(vaAliasDst + 64n, vaAliasSrc + 96n, 32, OUT_OFF) === 32,
     `${label}: non-overlapping ranges on same physical page succeed (32 B)`);
 
-  /* 4. code_flag=1<<63 -> BOTH write and rw MUST return 0! */
+  /* 6. code_flag=1<<63 -> write, rw, and C Group E loops reject with 0 bytes mutated! */
   inst.exports.kwfex_inline_reset_stats();
-  ok(inst.exports.test_ps_write(vaCode + 32n, 64, OUT_OFF) === 0,
-    `${label}: code_flag page_slice_write returns 0`);
-  ok(inst.exports.test_ps_rw(vaCode + 32n, vaSrc + 32n, 64, OUT_OFF) === 0,
-    `${label}: code_flag page_slice_rw returns 0`);
-  ok(Number(inst.exports.kwfex_inline_stats(3)) >= 2,
-    `${label}: code_flag rejections recorded in code_page_slow_writes`);
+  ok(inst.exports.test_ps_write(vaCode + 32n, 64, OUT_OFF) === 0 &&
+     inst.exports.test_ps_rw(vaCode + 32n, vaSrc + 32n, 64, OUT_OFF) === 0 &&
+     inst.exports.c_group_e_copy_xor_v128(vaCode + 32n, vaSrc + 32n, 16) > 0 &&
+     Number(inst.exports.kwfex_inline_stats(3)) >= 3 &&
+     host.readPages(vaCode, 1).every((b) => b === 0x77),
+    `${label}: code_flag rejected across write/rw/v128 loop with 0 bytes mutated`);
 
-  /* 5. COW_RO -> BOTH write and rw MUST return 0! */
-  ok(inst.exports.test_ps_write(vaCow, 64, OUT_OFF) === 0,
-    `${label}: COW_RO page_slice_write returns 0`);
-  ok(inst.exports.test_ps_rw(vaCow, vaSrc, 64, OUT_OFF) === 0,
-    `${label}: COW_RO page_slice_rw returns 0`);
+  /* 7. COW_RO -> write, rw, and C Group E loops reject with 0 bytes mutated! */
+  ok(inst.exports.test_ps_write(vaCow, 64, OUT_OFF) === 0 &&
+     inst.exports.test_ps_rw(vaCow, vaSrc, 64, OUT_OFF) === 0 &&
+     inst.exports.c_group_e_copy_xor_v128(vaCow, vaSrc, 16) > 0 &&
+     host.readPages(vaCow, 1).every((b) => b === 0xee),
+    `${label}: COW_RO rejected across write/rw/v128 loop with 0 bytes mutated`);
 
-  /* 6. tlb_valid=0 -> ALL 3 MUST return 0! */
+  /* 8. tlb_valid=0 -> ALL reject! */
   host.tlbValid = 0;
   ok(inst.exports.test_ps_read(vaSrc, 64, OUT_OFF) === 0 &&
      inst.exports.test_ps_write(vaDst, 64, OUT_OFF) === 0 &&
-     inst.exports.test_ps_rw(vaDst, vaSrc, 64, OUT_OFF) === 0,
-    `${label}: unbound tlb_valid=0 rejects read/write/rw (returns 0)`);
+     inst.exports.test_ps_rw(vaDst, vaSrc, 64, OUT_OFF) === 0 &&
+     inst.exports.c_group_e_copy_xor_u32(vaDst, vaSrc, 16) > 0,
+    `${label}: unbound tlb_valid=0 rejects read/write/rw/copy_xor`);
   host.tlbValid = 1;
 
-  /* 7. Companion Clang -O2 -msimd128 private-memory XOR */
+  /* 9. Companion Clang -O2 -msimd128 private-memory XOR */
   const srcPtr = 4096, dstPtr = 8192;
   privU32()[srcPtr / 4] = 0x12345678;
   privU32()[srcPtr / 4 + 1] = 0xa5a5a5a5;
@@ -225,7 +309,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      privU32()[dstPtr / 4 + 1] === (0xa5a5a5a5 ^ 0x5a5a5a5a) >>> 0,
     `${label}: companion clang -O2 -msimd128 private kernel parity`);
 
-  summary[label] = { ok: true, wasmBytes: d.wasm.length, fastChunks, fallbacks, pageSliceCap: 1 };
+  summary[label] = { ok: true, wasmBytes: d.wasm.length, backingRawCallsLowered: d.report.backingRawCallsLowered, fastChunks, fallbacks, pageSliceCap: 1 };
 }
 
 const report = {
@@ -236,4 +320,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_GROUP_E_C_CONSUMER] checks=${checks} variants=up64,up64_shared,up32_shared alias_overlap=rejected code_flag=rejected cow_ro=rejected tlb_valid0=rejected warm_0_c_calls=true`);
+console.log(`PASS [Z3_GROUP_E_C_CONSUMER] checks=${checks} variants=up64,up64_shared,up32_shared backing_raw_lowered=${summary.up64.backingRawCallsLowered} alias_overlap=rejected code_flag=rejected cow_ro=rejected tlb_valid0=rejected warm_0_c_calls=true`);
