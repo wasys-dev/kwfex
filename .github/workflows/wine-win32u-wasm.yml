@@ -219,20 +219,54 @@ jobs:
           rm -f "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
           ls -la "$RUNNER_TEMP/wasi-sysroot/include"
 
-      - name: Compile COMPLETE original Wine 11.0 primitives.c TU (zero hand-picked subset)
+      - name: Compile & link COMPLETE original Wine 11.0 primitives.c TU + verify parity vs GCC/Clang native oracles
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/full_tu_out"
-          chmod +x thunk/wine/win32u-wasm/full-tu/build_primitives_tu.sh
+          SRC="thunk/wine/win32u-wasm"
+          OUT="$RUNNER_TEMP/full_tu_out"
+          mkdir -p "$OUT/generated" "$OUT/license"
+          chmod +x "$SRC/full-tu/build_primitives_tu.sh"
           SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasip1"
           test -d "$SYS_INC" || SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasi"
           WINE_SRC_DIR="$RUNNER_TEMP/wine_full" \
-          OUT_DIR="$RUNNER_TEMP/full_tu_out" \
+          OUT_DIR="$OUT" \
           WINE_COMMIT="db11d0fe6a169c457e23d007e20404643d067aa8" \
           SYSROOT_INC="$SYS_INC" \
           CLANG="clang-22" WASM_LD="wasm-ld-22" LLVM_NM="llvm-nm-22" \
-            thunk/wine/win32u-wasm/full-tu/build_primitives_tu.sh
+            "$SRC/full-tu/build_primitives_tu.sh"
+
+          # Build matched native GCC & Clang oracles from pinned Wine 11.0 primitives.c
+          python3 "$SRC/extract_wine_blend.py" \
+            "$RUNNER_TEMP/wine_full/dlls/win32u/dibdrv/primitives.c" \
+            "$RUNNER_TEMP/wine_full/COPYING.LIB" \
+            "$OUT/generated/wine_dib_blend_subset.inc" \
+            "$OUT/oracle-provenance.json"
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"$SRC" -I"$OUT/generated" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/fulltu_oracle_gcc"
+          clang-22 -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"$SRC" -I"$OUT/generated" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/fulltu_oracle_clang"
+
+          # Verify byte-for-byte parity (incl. exact Z2 #112 temp-src negative-offset live case!)
+          node "$SRC/full-tu/test_full_tu_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_full_tu.wasm" \
+            "$RUNNER_TEMP/fulltu_oracle_gcc" \
+            "$OUT/full-tu-parity-gcc.json"
+          node "$SRC/full-tu/test_full_tu_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_full_tu.wasm" \
+            "$RUNNER_TEMP/fulltu_oracle_clang" \
+            "$OUT/full-tu-parity-clang.json"
+
+          cp "$RUNNER_TEMP/wine_full/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
+          cp "$SRC/full-tu/build_primitives_tu.sh" "$SRC/full-tu/config.h" \
+             "$SRC/full-tu/primitives_tu_adapter.c" "$OUT/"
+          cp "$SRC/full-tu/syscompat/setjmp.h" "$OUT/syscompat-setjmp.h"
+          rm -rf "$OUT/generated"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
 
       - name: Upload Wine 11 full-TU report and object
         if: always()

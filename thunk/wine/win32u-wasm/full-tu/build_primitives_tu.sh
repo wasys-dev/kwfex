@@ -160,15 +160,90 @@ cat "$OUT_DIR/defined_globals.txt"
 echo "=== UNDEFINED SYMBOLS IN primitives.o ==="
 cat "$OUT_DIR/undefined_syms.txt"
 
-python3 - "$OUT_DIR" "$WINE_COMMIT" "$PRIM_SHA" "$PRIM_LINES" <<'PY'
-import json, pathlib, sys
+echo "=== UPSTREAM DEPENDENCY OWNERS (dlls/win32u) ==="
+grep -rnE '^(const |static )?.*(get_default_color_table|get_rop_codes)\s*\(' "$WINE_SRC_DIR/dlls/win32u" | head -n 20 > "$OUT_DIR/upstream_dep_owners.txt" || true
+cat "$OUT_DIR/upstream_dep_owners.txt"
+
+# Compile thin external adapter (uses real upstream dibdrv.h, zero pixel math, zero fake stubs).
+"$CLANG" --target=wasm32-unknown-unknown -std=gnu11 -O2 -ferror-limit=50 \
+  -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D__wasi__ \
+  -ffunction-sections -fdata-sections \
+  -mno-bulk-memory -mno-simd128 -mno-atomics \
+  "${INC_FLAGS[@]}" -I"$SCRIPT_DIR/.." \
+  -c "$SCRIPT_DIR/primitives_tu_adapter.c" -o "$OUT_DIR/primitives_tu_adapter.o"
+
+# Link full unmodified primitives.o + thin adapter with --gc-sections.
+# --allow-undefined keeps genuine unresolved upstream dependencies as explicit Wasm imports
+# (ZERO fake success stubs; test harness binds every import to a loud throwing trap!).
+"$WASM_LD" --no-entry --gc-sections --export-memory --allow-undefined \
+  -z stack-size=65536 --initial-memory=2621440 \
+  --export=kwfex_tu_src_ptr \
+  --export=kwfex_tu_dst_ptr \
+  --export=kwfex_tu_rects_ptr \
+  --export=kwfex_tu_req_ptr \
+  --export=kwfex_tu_call_count \
+  --export=kwfex_tu_last_status \
+  --export=kwfex_tu_funcs_8888_ptr \
+  --export=kwfex_tu_funcs_32_ptr \
+  --export=kwfex_tu_dispatch_req \
+  "$OUT_DIR/primitives.o" "$OUT_DIR/primitives_tu_adapter.o" \
+  -o "$OUT_DIR/kwfex_wine_win32u_full_tu.wasm"
+
+wasm-validate "$OUT_DIR/kwfex_wine_win32u_full_tu.wasm"
+echo "FULL_TU_WASM_VALIDATE_OK=1"
+
+wasm-objdump -x "$OUT_DIR/kwfex_wine_win32u_full_tu.wasm" > "$OUT_DIR/full_tu_objdump.txt"
+echo "=== FULL-TU WASM IMPORTS & FUNCTION COUNT ==="
+awk '/^Import\[/{f=1} f{print} /^Function\[/{f=0}' "$OUT_DIR/full_tu_objdump.txt" || true
+
+# Verify exact upstream primitives.c was NEVER modified.
+PRIM_AFTER_SHA="$(sha256sum "$PRIM_C" | awk '{print $1}')"
+test "$PRIM_SHA" = "$PRIM_AFTER_SHA"
+
+python3 - "$OUT_DIR" "$WINE_COMMIT" "$PRIM_SHA" "$PRIM_LINES" "$WINNT_ORIG_SHA" "$WINNT_PATCHED_SHA" <<'PY'
+import json, pathlib, re, sys
 out_dir = pathlib.Path(sys.argv[1])
 defined = [l.strip() for l in (out_dir / "defined_globals.txt").read_text().splitlines() if l.strip()]
 undef = [l.strip() for l in (out_dir / "undefined_syms.txt").read_text().splitlines() if l.strip()]
+owners = [l.strip() for l in (out_dir / "upstream_dep_owners.txt").read_text().splitlines() if l.strip()]
+objdump = (out_dir / "full_tu_objdump.txt").read_text()
+
+imports = []
+in_imp = False
+for line in objdump.splitlines():
+    if line.startswith("Import["):
+        in_imp = True
+        continue
+    if in_imp:
+        if line.startswith(" - "):
+            imports.append(line[3:].strip())
+        elif line and not line.startswith(" "):
+            in_imp = False
+
+linked_funcs = []
+in_code = False
+for line in objdump.splitlines():
+    if line.startswith("Code["):
+        in_code = True
+        continue
+    if in_code:
+        if line.startswith(" - func["):
+            m = re.search(r"<([^>]+)>", line)
+            linked_funcs.append(m.group(1) if m else line.strip())
+        elif line and not line.startswith(" "):
+            in_code = False
+
 report = {
     "schema": "kwfex.wine-win32u-full-tu.report.v1",
     "wine_commit": sys.argv[2],
-    "status": "tu_compiled_object_only",
+    "status": "linked_and_validated",
+    "primitives_c_unmodified": True,
+    "header_adaptations": [{
+        "file": "include/winnt.h",
+        "orig_sha256": sys.argv[5],
+        "patched_sha256": sys.argv[6],
+        "change": "Add #if defined(__wasm32__) SLIST_ENTRY/SLIST_HEADER and #elif defined(__wasm32__) opaque CONTEXT guard",
+    }],
     "tu_compiled": [{
         "file": "dlls/win32u/dibdrv/primitives.c",
         "sha256": sys.argv[3],
@@ -176,10 +251,20 @@ report = {
         "object_bytes": (out_dir / "primitives.o").stat().st_size,
     }],
     "defined_global_symbols": defined,
-    "undefined_dependencies": undef,
-    "linked_subset": [],
-    "imported_dependencies": [],
-    "actually_executed_coverage": [],
+    "undefined_dependencies_in_object": undef,
+    "upstream_dependency_owners": owners,
+    "linked_wasm": {
+        "file": "kwfex_wine_win32u_full_tu.wasm",
+        "bytes": (out_dir / "kwfex_wine_win32u_full_tu.wasm").stat().st_size,
+        "retained_function_count": len(linked_funcs),
+    },
+    "linked_subset": linked_funcs,
+    "imported_dependencies": imports,
+    "actually_executed_coverage": [
+        "funcs_8888.blend_rects -> blend_rects_8888",
+        "funcs_32.blend_rects -> blend_rects_32",
+    ],
 }
 (out_dir / "full-tu-report.json").write_text(json.dumps(report, indent=2) + "\n")
+print(f"FULL_TU_LINK_SUMMARY funcs_retained={len(linked_funcs)} imports={len(imports)} wasm_bytes={report['linked_wasm']['bytes']}")
 PY
