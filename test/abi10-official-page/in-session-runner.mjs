@@ -307,17 +307,28 @@ async function runOne(runIndex) {
 	}
 
 	const metaProbe = await relay.exec([
-		"set -e",
+		"set +e",
+		"printf 'C3_WINE_META_BEGIN\\n'",
 		". /opt/wine/bin/kw-wine-env " + shellQuote(flavour),
-		"test \"$KW_WINE\" = " + shellQuote(flavour),
-		"test -d \"$KW_WINE_LIB\"",
-		"printf 'WINE=%s\\nWINE_LIB=%s\\nICD=%s\\nDISPLAY=%s\\n' \"$KW_WINE\" \"$KW_WINE_LIB\" \"$VK_DRIVER_FILES\" \"$DISPLAY\"",
-		"if test -e /dev/snd/pcmC0D0p; then echo AUDIO_DEVICE=present; if test -n \"$ALSA_CONFIG_PATH\" && grep -q 'type dmix' \"$ALSA_CONFIG_PATH\"; then echo AUDIO_ROUTE=alsa-dmix; else echo AUDIO_ROUTE=alsa-device-default; fi; else echo AUDIO_DEVICE=absent; echo AUDIO_ROUTE=alsa-no-device; fi",
-	].join("; "), { timeoutMs: 30_000 });
+		"source_status=$?",
+		"printf 'WINE_ENV_SOURCE_STATUS=%s\\n' \"$source_status\"",
+		"printf 'WINE=%s\\nWINE_LIB=%s\\nICD=%s\\nDISPLAY=%s\\n' \"${KW_WINE-}\" \"${KW_WINE_LIB-}\" \"${VK_DRIVER_FILES-}\" \"${DISPLAY-}\"",
+		"test \"${KW_WINE-}\" = " + shellQuote(flavour) + "; wine_status=$?; printf 'WINE_IDENTITY_STATUS=%s\\n' \"$wine_status\"",
+		"test -d \"${KW_WINE_LIB-}\"; lib_status=$?; printf 'WINE_LIB_DIRECTORY_STATUS=%s\\n' \"$lib_status\"",
+		"test -n \"${DISPLAY-}\"; display_status=$?; printf 'DISPLAY_STATUS=%s\\n' \"$display_status\"",
+		"if test -e /dev/snd/pcmC0D0p; then echo AUDIO_DEVICE=present; if test -n \"${ALSA_CONFIG_PATH-}\" && grep -q 'type dmix' \"$ALSA_CONFIG_PATH\"; then echo AUDIO_ROUTE=alsa-dmix; else echo AUDIO_ROUTE=alsa-device-default; fi; else echo AUDIO_DEVICE=absent; echo AUDIO_ROUTE=alsa-no-device; fi",
+	].join("; "), { timeoutMs: 120_000 });
+	writeFileSync(resolve(runDir, "wine-relay-meta.json"), JSON.stringify(metaProbe, null, 2) + "\n");
 	const metaText = String(metaProbe.stdout ?? "") + "\n" + String(metaProbe.stderr ?? "");
 	const field = (name) => new RegExp("^" + name + "=(.*)$", "m").exec(metaText)?.[1]?.trim() ?? "";
-	if (metaProbe.exitCode !== 0 || field("WINE") !== flavour || !field("DISPLAY")) {
-		throw new Error("Wine/display relay identity probe failed for " + flavour + ": " + metaText);
+	if (metaProbe.exitCode !== 0 || field("WINE") !== flavour || !field("DISPLAY") ||
+		field("WINE_IDENTITY_STATUS") !== "0" || field("WINE_LIB_DIRECTORY_STATUS") !== "0" || field("DISPLAY_STATUS") !== "0") {
+		throw new Error("Wine/display relay identity probe failed for " + flavour + ": " + JSON.stringify({
+			exitCode: metaProbe.exitCode,
+			elapsedMs: metaProbe.elapsedMs,
+			stdout: metaProbe.stdout,
+			stderr: metaProbe.stderr,
+		}));
 	}
 	const runtimeMeta = {
 		wineFlavour: flavour,
