@@ -56,6 +56,15 @@ function adler32Ref(u8) {
   return ((s2 << 16) | s1) >>> 0;
 }
 
+function crc32Ref(u8, init = 0) {
+  let c = (~init) >>> 0;
+  for (let i = 0; i < u8.length; i++) {
+    c ^= u8[i];
+    for (let k = 0; k < 8; k++) c = (c & 1) ? ((0xedb88320 ^ (c >>> 1)) >>> 0) : (c >>> 1);
+  }
+  return (~c) >>> 0;
+}
+
 function measure(fn, warmup = 30, iters = 120) {
   for (let i = 0; i < warmup; i++) fn();
   const s = [];
@@ -342,6 +351,61 @@ for (const [label, layout, isMem64] of variants) {
   const chrV128 = measure(() => ex.portable_memchr_v128(vaSimdA, 0x7e, simdLen, outPtr));
   ex.kwfex_inline_unbind_tlb();
 
+  /* 6. LZ77 match copy (dist=1 RLE, dist>=len non-overlap, 1<dist<len doubling) + CRC-32 IEEE slicing-by-4. */
+  const vaLz = 0x80_00c0_0000n;
+  const lzBase = h.allocContig(10);
+  for (let p = 0; p < 10; p++) h.mapPage(vaLz + BigInt(p) * PAGE_SIZE, lzBase + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0x00 });
+  /* 6a. dist == 1 (RLE repeat across 3 pages) */
+  h.writeBytes(vaLz, Uint8Array.from([0xa5]));
+  ok(ex.portable_lz_match_copy(vaLz + 1n, 1, 12000) === 0 &&
+     h.readBytes(vaLz, 12001).every((b) => b === 0xa5),
+    `${label}: portable_lz_match_copy dist=1 RLE exact across pages`);
+  /* 6b. dist >= len (non-overlapping 8 KiB back-reference) */
+  const lzSeed = new Uint8Array(8192);
+  for (let i = 0; i < lzSeed.length; i++) lzSeed[i] = (i * 41 + 9) & 0xff;
+  h.writeBytes(vaLz, lzSeed);
+  ok(ex.portable_lz_match_copy(vaLz + 12288n, 12288, 8192) === 0 &&
+     Buffer.compare(h.readBytes(vaLz + 12288n, 8192), lzSeed) === 0,
+    `${label}: portable_lz_match_copy dist>=len exact`);
+  /* 6c. 1 < dist < len (period-3, period-10, period-257 across multiple pages!) */
+  for (const dist of [3, 10, 257]) {
+    const pat = new Uint8Array(dist);
+    for (let i = 0; i < dist; i++) pat[i] = (i * 53 + 17) & 0xff;
+    h.bytes().fill(0, Number(lzBase), Number(lzBase + 10n * PAGE_SIZE));
+    h.writeBytes(vaLz, pat);
+    const copyLen = 12345;
+    const exp = new Uint8Array(dist + copyLen);
+    exp.set(pat, 0);
+    for (let i = 0; i < copyLen; i++) exp[dist + i] = exp[i];
+    ok(ex.portable_lz_match_copy(vaLz + BigInt(dist), dist, copyLen) === 0 &&
+       Buffer.compare(h.readBytes(vaLz, dist + copyLen), exp) === 0,
+      `${label}: portable_lz_match_copy dist=${dist} len=${copyLen} bit-exact`);
+  }
+  ok(ex.portable_lz_match_copy(vaSetCow + 16n, 8, 4 * 4096 - 16) === -5 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33),
+    `${label}: portable_lz_match_copy COW_RO returns -5 with 0 bytes mutated`);
+  ok(ex.portable_lz_match_copy(vaSetCode + 16n, 8, 3 * 4096 - 16) === -6 &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: portable_lz_match_copy code_flag returns -6 with 0 bytes mutated`);
+
+  /* 6d. portable_crc32_ieee: empty, canonical "123456789" == 0xcbf43926, unaligned 32 KiB+13, unmapped -1 */
+  ok(ex.portable_crc32_ieee(vaLz, 0, 0x12345678, outPtr) === 0 && pDv.getUint32(outPtr, true) === 0x12345678,
+    `${label}: portable_crc32_ieee empty preserves init`);
+  const digits = new TextEncoder().encode("123456789");
+  h.writeBytes(vaLz, digits);
+  ok(ex.portable_crc32_ieee(vaLz, digits.length, 0, outPtr) === 0 && pDv.getUint32(outPtr, true) === 0xcbf43926,
+    `${label}: portable_crc32_ieee("123456789") == 0xcbf43926`);
+  const crcBuf = new Uint8Array(32781);
+  for (let i = 0; i < crcBuf.length; i++) crcBuf[i] = (i * 97 + (i >> 4) * 23 + 1) & 0xff;
+  h.writeBytes(vaLz + 13n, crcBuf);
+  ok(ex.portable_crc32_ieee(vaLz + 13n, crcBuf.length, 0, outPtr) === 0 && pDv.getUint32(outPtr, true) === crc32Ref(crcBuf),
+    `${label}: portable_crc32_ieee 32 KiB+13 unaligned cross-page bit-exact`);
+  ok(ex.portable_crc32_ieee(0x80_0900_0000n, 64, 0, outPtr) === -1,
+    `${label}: portable_crc32_ieee unmapped returns -1`);
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const crc32k = measure(() => ex.portable_crc32_ieee(vaLz, 32768, 0, outPtr));
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -350,6 +414,7 @@ for (const [label, layout, isMem64] of variants) {
     backingRawImportsLowered: d.report.backingRawImportsLowered,
     memcmp32kScalarVsV128: { scalar: cmpScalar, v128: cmpV128, speedup: Number((cmpScalar.medianUs / cmpV128.medianUs).toFixed(2)) },
     memchr32kScalarVsV128: { scalar: chrScalar, v128: chrV128, speedup: Number((chrScalar.medianUs / chrV128.medianUs).toFixed(2)) },
+    crc32_32k: crc32k,
   };
 }
 
@@ -361,4 +426,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x crc32_32k=${summary.up64.crc32_32k.medianUs}us/${summary.up32.crc32_32k.medianUs}us imports=12 fail_closed=true`);

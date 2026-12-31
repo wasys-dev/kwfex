@@ -219,6 +219,8 @@ jobs:
             --export=portable_memchr_v128 \
             --export=portable_memmove \
             --export=portable_adler32 \
+            --export=portable_lz_match_copy \
+            --export=portable_crc32_ieee \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs

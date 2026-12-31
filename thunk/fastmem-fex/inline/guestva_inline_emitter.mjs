@@ -55,7 +55,8 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   page_slice_write_span:   { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_rw_span:           { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_copy_overlap_span: { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
-  page_slice_rw3:          { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw3:               { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw3_span:          { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   preflight_read_span:     { params: [0x7e, 0x7e], results: [0x7f] },
   preflight_write_span:    { params: [0x7e, 0x7e], results: [0x7f] },
 });
@@ -2640,6 +2641,151 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 13, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
     };
+    const emitPRw3Span = () => {
+      /* Opportunistic multi-page contiguous 3-stream (dst, src1, src2) slice (max 8 pages = 32 KiB).
+       * Allows read-read aliasing (src1 vs src2); strictly rejects dst vs src1 and dst vs src2
+       * across the ENTIRE coalesced span. Unmasked code_flag=1<<63 enforced on every dst page. */
+      const name = "page_slice_rw3_span";
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, 0x00, 0x0b] });
+        return;
+      }
+      /* params: 0:dst_va(i64) 1:src1_va(i64) 2:src2_va(i64) 3:max_bytes(i32) 4:out_offs_ptr(i32)
+       * locals: 5:dOff 6:dSpan/candLen/rem 7:s1Off 8:s1Span 9:s2Off 10:s2Span 11:totalN 12:vpn 13:entry 14:tag
+       *         15:tlbR 16:tlbW 17:maxB 18:curD 19:curS1 20:curS2 21:addLen (i64),
+       *         22:valid 23:pages (i32) */
+      const emitOverlapCond = (dstLoc, srcLoc, lenLoc) => [
+        0x20, dstLoc, 0x20, srcLoc, 0x5a,
+        0x04, VAL_I64, 0x20, dstLoc, 0x20, srcLoc, 0x7d, 0x05, 0x20, srcLoc, 0x20, dstLoc, 0x7d, 0x0b,
+        0x20, lenLoc, 0x54,
+      ];
+      const emitReadStream0 = (vaLoc, offLoc, spanLoc) => [
+        0x42, ...encS64(pageSizeBig), 0x20, vaLoc, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, spanLoc,
+        0x20, vaLoc, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 12,
+        0x20, 15, 0x20, 12, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 13,
+        ...(isMem64 ? [] : [...emitWasm32BoundsCheck(13, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b]),
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+        0x20, 12, 0x52,
+        0x04, 0x40, ...(cnt ? bumpGlobal(cnt.slowFills) : []), ...psRet0, 0x0b,
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, vaLoc, 0x7c, 0x21, offLoc,
+      ];
+      const emitCheckNext = (curLoc, tlbLoc, baseOffLoc) => [
+        0x20, curLoc, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 12,
+        0x20, tlbLoc, 0x20, 12, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 13,
+        ...(isMem64 ? [] : [...emitWasm32BoundsCheck(13, 16), 0x45, 0x0d, 0x01]),
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+        0x20, 12, 0x52, 0x0d, 0x01,
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, curLoc, 0x7c,
+        0x20, baseOffLoc, 0x20, 11, 0x7c,
+        0x52, 0x0d, 0x01,
+      ];
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x03, 0x41, 0x00, 0x4c, 0x04, 0x40, ...psRet0, 0x0b,
+        ...emitSafepointCheck(psSpRet0),
+        0x23, ...encU32(tlbValidGlobalIdx),
+        0x04, 0x40,
+          0x23, ...encU32(tlbRGlobalIdx), 0x21, 15,
+          0x23, ...encU32(tlbWGlobalIdx), 0x21, 16,
+          0x41, 0x01, 0x21, 22,
+        0x05,
+          0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, 22,
+          0x04, 0x40,
+            0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x21, 15,
+            0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x21, 16,
+          0x0b,
+        0x0b,
+        0x20, 22, 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 16, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 15, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x03, 0xad, 0x21, 17, /* maxB */
+        /* 1. Translate first dst page (write + unmasked code_flag=1<<63). */
+        0x42, ...encS64(pageSizeBig), 0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x06,
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 12,
+        0x20, 16, 0x20, 12, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 13,
+        ...(isMem64 ? [] : [...emitWasm32BoundsCheck(13, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b]),
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 14,
+        0x20, 12, 0x52,
+        0x04, 0x40,
+          ...(useWriteProbe
+            ? emitTryWarmWriteViaProbe(0, 12, 13, 14, 16, 22, 15)
+            : [
+              ...(cnt ? [
+                0x20, 14, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+                0x20, 14, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 12, 0x51,
+                0x71,
+                0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+              ] : []),
+              ...psRet0,
+            ]),
+        0x0b,
+        ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, 0x00, 0x7c, 0x21, 0x05,
+        /* 2. Translate first src1 and src2 pages (read). */
+        ...emitReadStream0(1, 7, 8),
+        ...emitReadStream0(2, 9, 10),
+        /* 3. Clamp page 0 & reject dst vs src1 / dst vs src2 overlap. */
+        0x20, 0x06, 0x20, 0x08, 0x20, 0x06, 0x20, 0x08, 0x54, 0x1b, 0x21, 11,
+        0x20, 11, 0x20, 10, 0x20, 11, 0x20, 10, 0x54, 0x1b, 0x21, 11,
+        0x20, 11, 0x20, 17, 0x20, 11, 0x20, 17, 0x54, 0x1b, 0x21, 11,
+        ...(isMem64 ? [] : [
+          0x20, 0x05, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
+          0x20, 0x07, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
+          0x20, 0x09, 0x42, ...encS64(0xffffffffn), 0x20, 11, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
+        ]),
+        ...emitOverlapCond(5, 7, 11), 0x04, 0x40, ...(cnt ? bumpGlobal(cnt.slowFills) : []), ...psRet0, 0x0b,
+        ...emitOverlapCond(5, 9, 11), 0x04, 0x40, ...(cnt ? bumpGlobal(cnt.slowFills) : []), ...psRet0, 0x0b,
+        /* 4. Extend up to 8 pages (32 KiB) while contiguous & dst non-overlapping with src1/src2. */
+        0x41, 0x01, 0x21, 23, /* pages = 1 */
+        0x02, 0x40, /* $done */
+          0x03, 0x40, /* $next */
+            0x20, 23, 0x41, 0x08, 0x4f, 0x0d, 0x01, /* pages >=u 8 */
+            0x20, 11, 0x20, 17, 0x5a, 0x0d, 0x01, /* totalN >=u maxB */
+            0x20, 0x00, 0x20, 11, 0x7c, 0x22, 18, 0x20, 0x00, 0x54, 0x0d, 0x01, /* curD */
+            0x20, 0x01, 0x20, 11, 0x7c, 0x22, 19, 0x20, 0x01, 0x54, 0x0d, 0x01, /* curS1 */
+            0x20, 0x02, 0x20, 11, 0x7c, 0x22, 20, 0x20, 0x02, 0x54, 0x0d, 0x01, /* curS2 */
+            0x42, ...encS64(pageSizeBig), 0x20, 18, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x06,
+            0x42, ...encS64(pageSizeBig), 0x20, 19, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x08,
+            0x42, ...encS64(pageSizeBig), 0x20, 20, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 10,
+            0x20, 0x06, 0x20, 0x08, 0x20, 0x06, 0x20, 0x08, 0x54, 0x1b, 0x21, 21,
+            0x20, 21, 0x20, 10, 0x20, 21, 0x20, 10, 0x54, 0x1b, 0x21, 21,
+            0x20, 17, 0x20, 11, 0x7d, 0x21, 0x06, /* rem */
+            0x20, 21, 0x20, 0x06, 0x20, 21, 0x20, 0x06, 0x54, 0x1b, 0x21, 21, /* addLen */
+            0x20, 11, 0x20, 21, 0x7c, 0x21, 0x06, /* candLen = totalN + addLen */
+            /* Reject full coalesced span overlap BEFORE extending! */
+            ...emitOverlapCond(5, 7, 6), 0x0d, 0x01,
+            ...emitOverlapCond(5, 9, 6), 0x0d, 0x01,
+            ...(isMem64 ? [] : [
+              0x20, 0x05, 0x42, ...encS64(0xffffffffn), 0x20, 0x06, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x0d, 0x01,
+              0x20, 0x07, 0x42, ...encS64(0xffffffffn), 0x20, 0x06, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x0d, 0x01,
+              0x20, 0x09, 0x42, ...encS64(0xffffffffn), 0x20, 0x06, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x0d, 0x01,
+            ]),
+            ...emitCheckNext(18, 16, 5), /* dst (unmasked code_flag == 0!) */
+            ...emitCheckNext(19, 15, 7), /* src1 */
+            ...emitCheckNext(20, 15, 9), /* src2 */
+            0x20, 0x06, 0x21, 11, /* totalN = candLen */
+            0x20, 23, 0x41, 0x01, 0x6a, 0x21, 23, /* pages++ */
+            0x0c, 0x00,
+          0x0b,
+        0x0b,
+        /* 5. Write [dOff, s1Off, s2Off] and return totalN. */
+        ...emitPrivPtr(4, 0), 0x20, 0x05, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...emitPrivPtr(4, 8), 0x20, 0x07, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...emitPrivPtr(4, 16), 0x20, 0x09, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...(cnt ? [...bumpGlobal(cnt.writeHits), ...bumpGlobal(cnt.readHits), ...bumpGlobal(cnt.readHits)] : []),
+        ...psHitBump,
+        0x20, 11, 0xa7, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 17, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
+    };
     for (const nm of rawImportFuncMap.values()) {
       if (nm === "page_slice_read") emitPSingle(false, nm);
       else if (nm === "page_slice_write") emitPSingle(true, nm);
@@ -2652,6 +2798,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       else if (nm === "page_slice_rw_span") emitPRwSpanImpl(nm, false);
       else if (nm === "page_slice_copy_overlap_span") emitPRwSpanImpl(nm, true);
       else if (nm === "page_slice_rw3") emitPRw3();
+      else if (nm === "page_slice_rw3_span") emitPRw3Span();
       else if (nm === "preflight_read_span") emitPreflightSpan(false, nm);
       else if (nm === "preflight_write_span") emitPreflightSpan(true, nm);
     }
