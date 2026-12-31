@@ -1,0 +1,179 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Portable non-Wine C11 consumer example showcasing kwfex_guestva_group_e.h.
+ * Compiles with zero custom Wasm glue against ONLY #include "../kwfex_guestva_group_e.h":
+ *
+ *   clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+ *         -O2 -msimd128 -mno-atomics -Wall -Wextra -Werror \
+ *         -c thunk/fastmem-fex/inline/examples/portable_group_e_consumer.c \
+ *         -o out/portable_group_e_consumer.o
+ *
+ * Exported library primitives:
+ *   - portable_memset  : preflight_write_span + page_slice_write_span + fill_b
+ *   - portable_memcmp  : preflight_read_span  + page_slice_read2 (alias-safe)
+ *   - portable_memmove : preflight_{write,read}_span + page_slice_copy_overlap + copy_b2b
+ *   - portable_adler32 : preflight_read_span  + page_slice_read_span + load_u8
+ *
+ * All functions fail closed (zero partial mutation on COW_RO=-5, CODE_PAGE=-6,
+ * UNMAPPED=-1, PROT=-2, or OVERFLOW=-3).
+ */
+#include "../kwfex_guestva_group_e.h"
+
+static uint32_t min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
+
+/* Fill [dst, dst+len) with (byte_val & 0xff). Returns 0 on ok, negative -ST_* on fault. */
+int32_t portable_memset(uint64_t dst, uint32_t byte_val, int32_t len) {
+  if (len < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (len == 0) return KWFEX_GVA_ST_OK;
+
+  int32_t pf = kwfex_raw_preflight_write_span(dst, (uint64_t)(uint32_t)len);
+  if (pf != 0) return pf;
+
+  int32_t rem = len;
+  uint64_t cur = dst;
+  uint64_t off = 0;
+  int32_t b = (int32_t)(byte_val & 0xffu);
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_write_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    kwfex_back_fill_b(off, b, n);
+    cur += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+/* Unsigned-byte memcmp over [a, a+len) vs [b, b+len).
+ * Writes -1 / 0 / +1 to *out_cmp and returns 0 on ok, negative -ST_* on fault. */
+int32_t portable_memcmp(uint64_t a, uint64_t b, int32_t len, int32_t *out_cmp) {
+  if (out_cmp == 0 || len < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (len == 0) {
+    *out_cmp = 0;
+    return KWFEX_GVA_ST_OK;
+  }
+
+  int32_t pf = kwfex_raw_preflight_read_span(a, (uint64_t)(uint32_t)len);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(b, (uint64_t)(uint32_t)len);
+  if (pf != 0) return pf;
+
+  int32_t rem = len;
+  uint64_t cur_a = a;
+  uint64_t cur_b = b;
+  uint64_t offs[2] = { 0, 0 };
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_read2(cur_a, cur_b, rem, offs);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    int32_t i = 0;
+    while (i + 8 <= n) {
+      uint64_t wa = kwfex_back_load_u64(offs[0] + (uint64_t)(uint32_t)i);
+      uint64_t wb = kwfex_back_load_u64(offs[1] + (uint64_t)(uint32_t)i);
+      if (wa != wb) break;
+      i += 8;
+    }
+    while (i < n) {
+      uint32_t ba = kwfex_back_load_u8(offs[0] + (uint64_t)(uint32_t)i);
+      uint32_t bb = kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)i);
+      if (ba != bb) {
+        *out_cmp = ba < bb ? -1 : 1;
+        return KWFEX_GVA_ST_OK;
+      }
+      i++;
+    }
+    cur_a += (uint64_t)(uint32_t)n;
+    cur_b += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  *out_cmp = 0;
+  return KWFEX_GVA_ST_OK;
+}
+
+/* Overlap-safe memmove over [dst, dst+len) <- [src, src+len).
+ * Uses preflight_{write,read}_span (zero partial mutation on fault) and
+ * page_slice_copy_overlap + copy_b2b (Wasm memory.copy). */
+int32_t portable_memmove(uint64_t dst, uint64_t src, int32_t len) {
+  if (len < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (len == 0) return KWFEX_GVA_ST_OK;
+
+  uint64_t ulen = (uint64_t)(uint32_t)len;
+  int32_t pf = kwfex_raw_preflight_write_span(dst, ulen);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src, ulen);
+  if (pf != 0) return pf;
+  if (dst == src) return KWFEX_GVA_ST_OK;
+
+  uint64_t offs[2] = { 0, 0 };
+  if (dst > src && (dst - src) < ulen) {
+    /* Backward overlapping copy: step from tail so each call stays within 1 page
+     * on both dst and src, letting copy_b2b handle same-page overlap safely. */
+    uint32_t rem = (uint32_t)len;
+    while (rem > 0) {
+      uint64_t tail_d = dst + (uint64_t)(rem - 1u);
+      uint64_t tail_s = src + (uint64_t)(rem - 1u);
+      uint32_t d_avail = (uint32_t)(tail_d & 4095u) + 1u;
+      uint32_t s_avail = (uint32_t)(tail_s & 4095u) + 1u;
+      uint32_t chunk = min_u32(rem, min_u32(d_avail, s_avail));
+      uint64_t sub_d = dst + (uint64_t)(rem - chunk);
+      uint64_t sub_s = src + (uint64_t)(rem - chunk);
+      int32_t n = kwfex_raw_page_slice_copy_overlap(sub_d, sub_s, (int32_t)chunk, offs);
+      if (n <= 0 || (uint32_t)n != chunk) return -KWFEX_GVA_ST_COW_RO;
+      kwfex_back_copy_b2b(offs[0], offs[1], n);
+      rem -= chunk;
+    }
+    return KWFEX_GVA_ST_OK;
+  }
+
+  /* Forward copy (safe even under same-physical-page VA aliasing via copy_b2b). */
+  int32_t rem = len;
+  uint64_t cur_d = dst;
+  uint64_t cur_s = src;
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_copy_overlap(cur_d, cur_s, rem, offs);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    kwfex_back_copy_b2b(offs[0], offs[1], n);
+    cur_d += (uint64_t)(uint32_t)n;
+    cur_s += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+/* RFC 1950 Adler-32 checksum over [src, src+len) using page_slice_read_span.
+ * Writes checksum to *out_sum and returns 0 on ok, negative -ST_* on fault. */
+int32_t portable_adler32(uint64_t src, int32_t len, uint32_t *out_sum) {
+  if (out_sum == 0 || len < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (len == 0) {
+    *out_sum = 1u;
+    return KWFEX_GVA_ST_OK;
+  }
+
+  int32_t pf = kwfex_raw_preflight_read_span(src, (uint64_t)(uint32_t)len);
+  if (pf != 0) return pf;
+
+  uint32_t s1 = 1u;
+  uint32_t s2 = 0u;
+  int32_t rem = len;
+  uint64_t cur = src;
+  uint64_t off = 0;
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_read_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    uint32_t span_rem = (uint32_t)n;
+    uint64_t pos = off;
+    while (span_rem > 0) {
+      uint32_t step = min_u32(span_rem, 5552u);
+      for (uint32_t i = 0; i < step; i++) {
+        s1 += kwfex_back_load_u8(pos + (uint64_t)i);
+        s2 += s1;
+      }
+      s1 %= 65521u;
+      s2 %= 65521u;
+      pos += (uint64_t)step;
+      span_rem -= step;
+    }
+    cur += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  *out_sum = (s2 << 16) | s1;
+  return KWFEX_GVA_ST_OK;
+}

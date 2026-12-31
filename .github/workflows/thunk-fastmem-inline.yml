@@ -207,6 +207,34 @@ jobs:
             --report out/page-slice-span-report.json | tee out/page-slice-span-summary.txt
           cat out/page-slice-span-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror \
+            -c thunk/fastmem-fex/inline/examples/portable_group_e_consumer.c \
+            -o out/portable_group_e_consumer.o
+          wasm-ld --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=portable_memset \
+            --export=portable_memcmp \
+            --export=portable_memmove \
+            --export=portable_adler32 \
+            out/portable_group_e_consumer.o \
+            -o out/portable_group_e_consumer.wasm
+          node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
+          node thunk/fastmem-fex/inline/test_header_consumer_example.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/header-consumer-report.json | tee out/header-consumer-summary.txt
+          cat out/header-consumer-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          wasm-validate --enable-memory64 --enable-multi-memory out/portable_group_e_mode_d_up64.wasm
+          wasm-validate --enable-multi-memory out/portable_group_e_mode_d_up32.wasm
+          wasm2wat --enable-memory64 --enable-multi-memory out/portable_group_e_mode_d_up64.wasm > out/portable_group_e_mode_d_up64.wat
+          wasm2wat --enable-multi-memory out/portable_group_e_mode_d_up32.wasm > out/portable_group_e_mode_d_up32.wat
+          node thunk/fastmem-fex/inline/verify_fastmem_invariants.mjs \
+            --raw out/portable_group_e_consumer.wasm \
+            --wat out/portable_group_e_mode_d_up64.wat \
+            --wat out/portable_group_e_mode_d_up32.wat \
+            --report out/header-consumer-invariants-report.json | tee out/header-consumer-invariants-summary.txt
+          cat out/header-consumer-invariants-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
           node --check thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs
           node thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs \
             --up64 out/group_e_c_mode_d_up64.wasm \
@@ -321,6 +349,7 @@ jobs:
           path: |
             thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
             thunk/fastmem-fex/inline/kwfex_guestva_group_e.h
+            thunk/fastmem-fex/inline/examples/portable_group_e_consumer.c
             thunk/fastmem-fex/inline/tlb_layout_v1.json
             thunk/fastmem-fex/inline/tlb_layout_up32_v1.json
             thunk/fastmem-fex/inline/README.md
@@ -373,6 +402,8 @@ jobs:
             out/fastmem-invariants-report.json
             out/page-slice-safepoint-report.json
             out/page-slice-span-report.json
+            out/header-consumer-report.json
+            out/header-consumer-invariants-report.json
             out/c1-simd-bulk-contract.json
             out/preflight-span-report.json
             out/c2-upgrade-compat-diff.json
@@ -387,6 +418,8 @@ jobs:
             out/fastmem-invariants-summary.txt
             out/page-slice-safepoint-summary.txt
             out/page-slice-span-summary.txt
+            out/header-consumer-summary.txt
+            out/header-consumer-invariants-summary.txt
             out/c1-simd-bulk-summary.txt
             out/preflight-span-summary.txt
             out/c2-upgrade-compat-summary.txt

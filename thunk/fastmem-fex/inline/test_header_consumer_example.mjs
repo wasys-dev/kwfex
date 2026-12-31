@@ -1,0 +1,303 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Verification Test for Portable Header Consumer Example:
+ *   thunk/fastmem-fex/inline/examples/portable_group_e_consumer.c
+ *
+ * Proves that a non-Wine C11 library compiled solely against
+ *   #include "../kwfex_guestva_group_e.h"
+ * (zero custom Wasm glue):
+ *   1. Rewrites cleanly via guestva_inline_emitter.mjs across up64 & up32.
+ *   2. Preserves the exact default 12-import ABI (0 kwfex_guestva_raw.* /
+ *      0 kwfex_backing_raw.* imports remaining).
+ *   3. Passes bit-exact parity for portable_memset (incl. 10-page span loop),
+ *      portable_memcmp (incl. unsigned high-byte sign & VA aliasing),
+ *      portable_memmove (incl. same-page & cross-page backward overlap), and
+ *      portable_adler32 (RFC 1950 + 24 KiB all-0xff overflow stress).
+ *   4. Fails closed with zero partial mutation on COW_RO (-5), code_flag (-6),
+ *      and unmapped (-1) pages.
+ *
+ * Strictly labeled: v8_mock_tlb_only (liveLinuxIntegration: false).
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  DEFAULT_TLB_LAYOUT,
+  INLINE_STATS_INDICES,
+  emitGuestVAVariants,
+} from "./guestva_inline_emitter.mjs";
+
+const args = process.argv.slice(2);
+const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
+const inputPath = opt("--input");
+const outDir = opt("--out-dir");
+const reportOut = opt("--report");
+if (!inputPath) {
+  throw new Error("usage: test_header_consumer_example.mjs --input portable_group_e_consumer.wasm [--out-dir dir] [--report out.json]");
+}
+
+const PAGE_SIZE = 4096n;
+const PAGE_MASK = 4095n;
+const DTLB_ENTRIES = 16384;
+const DTLB_MASK = BigInt(DTLB_ENTRIES - 1);
+const INVALID_TAG = 0xffffffffffffffffn;
+const CODE_FLAG = 1n << 63n;
+const PS_H = INLINE_STATS_INDICES.page_slice_hits;
+const PS_M = INLINE_STATS_INDICES.page_slice_misses;
+
+function adler32Ref(u8) {
+  let s1 = 1, s2 = 0;
+  for (let i = 0; i < u8.length; i++) {
+    s1 = (s1 + u8[i]) % 65521;
+    s2 = (s2 + s1) % 65521;
+  }
+  return ((s2 << 16) | s1) >>> 0;
+}
+
+class MockHost {
+  constructor(isMem64, pages) {
+    const opts = isMem64 ? { initial: BigInt(pages), address: "i64" } : { initial: pages };
+    this.memory = new WebAssembly.Memory(opts);
+    this.tlbRBase = 64n;
+    this.tlbWBase = this.tlbRBase + BigInt(DTLB_ENTRIES * 16);
+    this.nextFrame = this.tlbWBase + BigInt(DTLB_ENTRIES * 16);
+    this.pageMap = new Map();
+    this.lastSt = 0;
+    const dv = new DataView(this.memory.buffer);
+    for (let i = 0; i < DTLB_ENTRIES; i++) {
+      dv.setBigUint64(Number(this.tlbRBase) + i * 16, INVALID_TAG, true);
+      dv.setBigUint64(Number(this.tlbWBase) + i * 16, INVALID_TAG, true);
+    }
+  }
+  bytes() { return new Uint8Array(this.memory.buffer); }
+  dv() { return new DataView(this.memory.buffer); }
+  allocContig(nPages) {
+    const base = this.nextFrame;
+    this.nextFrame += BigInt(nPages) * PAGE_SIZE;
+    return base;
+  }
+  mapPage(vaBase, hostOff, { write = true, cowRo = false, codeMarked = false, fillByte = null } = {}) {
+    const base = BigInt(vaBase) & ~PAGE_MASK;
+    if (fillByte !== null) this.bytes().fill(fillByte, Number(hostOff), Number(hostOff + PAGE_SIZE));
+    this.pageMap.set(base, hostOff);
+    const vpn = base >> 12n;
+    const slot = Number(vpn & DTLB_MASK);
+    const dv = this.dv();
+    const add = (hostOff - base) & 0xffffffffffffffffn;
+    dv.setBigUint64(Number(this.tlbRBase) + slot * 16, vpn, true);
+    dv.setBigUint64(Number(this.tlbRBase) + slot * 16 + 8, add, true);
+    if (write && !cowRo) {
+      dv.setBigUint64(Number(this.tlbWBase) + slot * 16, codeMarked ? (vpn | CODE_FLAG) : vpn, true);
+      dv.setBigUint64(Number(this.tlbWBase) + slot * 16 + 8, add, true);
+    } else {
+      dv.setBigUint64(Number(this.tlbWBase) + slot * 16, INVALID_TAG, true);
+    }
+  }
+  writeBytes(va, u8) {
+    const b = this.bytes();
+    for (let i = 0; i < u8.length; i++) {
+      const a = BigInt(va) + BigInt(i);
+      const off = this.pageMap.get(a & ~PAGE_MASK);
+      assert.ok(off !== undefined, `writeBytes unmapped VA 0x${a.toString(16)}`);
+      b[Number(off + (a & PAGE_MASK))] = u8[i];
+    }
+  }
+  readBytes(va, len) {
+    const out = new Uint8Array(len);
+    const b = this.bytes();
+    for (let i = 0; i < len; i++) {
+      const a = BigInt(va) + BigInt(i);
+      const off = this.pageMap.get(a & ~PAGE_MASK);
+      assert.ok(off !== undefined, `readBytes unmapped VA 0x${a.toString(16)}`);
+      out[i] = b[Number(off + (a & PAGE_MASK))];
+    }
+    return out;
+  }
+  imports() {
+    const readHostByte = (va) => {
+      const a = BigInt(va);
+      const off = this.pageMap.get(a & ~PAGE_MASK);
+      if (off === undefined) { this.lastSt = 1; return 0; }
+      this.lastSt = 0;
+      return this.bytes()[Number(off + (a & PAGE_MASK))];
+    };
+    return {
+      kwfex_guestva_backing: { mem: this.memory },
+      kwfex_guestva: {
+        load_u8: readHostByte,
+        load_u16: () => 0, load_u32: () => 0, load_u64: () => 0n,
+        store_u8: () => 0, store_u16: () => 0, store_u32: () => 0, store_u64: () => 0,
+        last_status: () => this.lastSt,
+        tlb_r_base: () => this.tlbRBase,
+        tlb_w_base: () => this.tlbWBase,
+        tlb_valid: () => 1,
+      },
+    };
+  }
+}
+
+const raw = new Uint8Array(readFileSync(inputPath));
+if (outDir) mkdirSync(outDir, { recursive: true });
+
+let checks = 0;
+const ok = (cond, msg) => { assert.ok(cond, msg); checks++; };
+const variants = [
+  ["up64", { ...DEFAULT_TLB_LAYOUT }, true],
+  ["up32", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, false],
+];
+const summary = {};
+
+for (const [label, layout, isMem64] of variants) {
+  const { d } = emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
+  if (outDir) writeFileSync(join(outDir, `portable_group_e_mode_d_${label}.wasm`), d.wasm);
+
+  const mod = new WebAssembly.Module(d.wasm);
+  const imps = WebAssembly.Module.imports(mod);
+  const fnImps = imps.filter((i) => i.kind === "function");
+  ok(fnImps.length === 12, `${label}: exact 12 default function imports`);
+  ok(imps.every((i) => i.module !== "kwfex_guestva_raw" && i.module !== "kwfex_backing_raw"),
+    `${label}: zero raw imports remaining`);
+
+  const h = new MockHost(isMem64, 64);
+  const ex = new WebAssembly.Instance(mod, h.imports()).exports;
+  const pMem = new Uint8Array(ex.memory.buffer);
+  const pDv = new DataView(ex.memory.buffer);
+  const outPtr = 64; /* safely inside private mem */
+
+  /* 1. portable_memset: 10-page contiguous (>8-page cap!), unaligned, zero-len, COW_RO, code_flag */
+  const vaSet = 0x80_0000_0000n;
+  const setBase = h.allocContig(10);
+  for (let p = 0; p < 10; p++) h.mapPage(vaSet + BigInt(p) * PAGE_SIZE, setBase + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0x00 });
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_memset(vaSet, 0xab, 10 * 4096) === 0 &&
+     h.readBytes(vaSet, 10 * 4096).every((b) => b === 0xab),
+    `${label}: portable_memset 10-page span loop exact`);
+  ok(Number(ex.kwfex_inline_stats(PS_H)) === 2 && Number(ex.kwfex_inline_stats(PS_M)) === 0,
+    `${label}: portable_memset 40 KiB coalesced into exactly 2 page_slice_write_span calls`);
+  ok(ex.portable_memset(vaSet + 13n, 0x5c, 12345) === 0 &&
+     h.readBytes(vaSet + 12n, 1)[0] === 0xab &&
+     h.readBytes(vaSet + 13n, 12345).every((b) => b === 0x5c) &&
+     h.readBytes(vaSet + 13n + 12345n, 1)[0] === 0xab,
+    `${label}: portable_memset unaligned cross-page boundaries exact`);
+  ok(ex.portable_memset(vaSet, 0xff, 0) === 0, `${label}: portable_memset len=0 ok`);
+
+  const vaSetCow = 0x80_0010_0000n;
+  const scBase = h.allocContig(4);
+  for (let p = 0; p < 4; p++) {
+    h.mapPage(vaSetCow + BigInt(p) * PAGE_SIZE, scBase + BigInt(p) * PAGE_SIZE, { write: true, cowRo: p === 3, fillByte: 0x33 });
+  }
+  ok(ex.portable_memset(vaSetCow, 0x99, 4 * 4096) === -5 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33),
+    `${label}: portable_memset COW_RO on page 3 returns -5 with zero bytes mutated`);
+
+  const vaSetCode = 0x80_0020_0000n;
+  const sdBase = h.allocContig(3);
+  for (let p = 0; p < 3; p++) {
+    h.mapPage(vaSetCode + BigInt(p) * PAGE_SIZE, sdBase + BigInt(p) * PAGE_SIZE, { write: true, codeMarked: p === 2, fillByte: 0x44 });
+  }
+  ok(ex.portable_memset(vaSetCode, 0x88, 3 * 4096) === -6 &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: portable_memset code_flag on page 2 returns -6 with zero bytes mutated`);
+
+  /* 2. portable_memcmp: equal, <, >, unsigned 0xfe > 0x01, VA alias, unmapped */
+  const vaCmpA = 0x80_0030_0000n, vaCmpB = 0x80_0040_0000n, vaCmpAlias = 0x80_0050_0000n;
+  const caBase = h.allocContig(4), cbBase = h.allocContig(4);
+  for (let p = 0; p < 4; p++) {
+    h.mapPage(vaCmpA + BigInt(p) * PAGE_SIZE, caBase + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaCmpB + BigInt(p) * PAGE_SIZE, cbBase + BigInt(p) * PAGE_SIZE, { write: true });
+  }
+  h.mapPage(vaCmpAlias, caBase, { write: false });
+  const cmpPat = new Uint8Array(12288);
+  for (let i = 0; i < cmpPat.length; i++) cmpPat[i] = (i * 37 + 11) & 0xff;
+  h.writeBytes(vaCmpA + 17n, cmpPat);
+  h.writeBytes(vaCmpB + 17n, cmpPat);
+  ok(ex.portable_memcmp(vaCmpA + 17n, vaCmpB + 17n, cmpPat.length, outPtr) === 0 && pDv.getInt32(outPtr, true) === 0,
+    `${label}: portable_memcmp equal 12 KiB unaligned cross-page`);
+  h.writeBytes(vaCmpB + 17n + 12287n, Uint8Array.from([(cmpPat[12287] + 1) & 0xff]));
+  const expSign = cmpPat[12287] < ((cmpPat[12287] + 1) & 0xff) ? -1 : 1;
+  ok(ex.portable_memcmp(vaCmpA + 17n, vaCmpB + 17n, cmpPat.length, outPtr) === 0 && pDv.getInt32(outPtr, true) === expSign,
+    `${label}: portable_memcmp last-byte mismatch sign exact`);
+  h.writeBytes(vaCmpA, Uint8Array.from([0xfe]));
+  h.writeBytes(vaCmpB, Uint8Array.from([0x01]));
+  ok(ex.portable_memcmp(vaCmpA, vaCmpB, 1, outPtr) === 0 && pDv.getInt32(outPtr, true) === 1,
+    `${label}: portable_memcmp unsigned high-byte 0xfe > 0x01`);
+  ok(ex.portable_memcmp(vaCmpA, vaCmpAlias, 4096, outPtr) === 0 && pDv.getInt32(outPtr, true) === 0,
+    `${label}: portable_memcmp same-physical-page VA alias allowed`);
+  ok(ex.portable_memcmp(vaCmpA, 0x80_0900_0000n, 64, outPtr) === -1,
+    `${label}: portable_memcmp unmapped returns -1`);
+
+  /* 3. portable_memmove: non-overlapping, same-page fwd/bwd overlap, cross-page bwd overlap, COW_RO, code_flag */
+  const vaMv = 0x80_0060_0000n;
+  const mvBase = h.allocContig(5);
+  for (let p = 0; p < 5; p++) h.mapPage(vaMv + BigInt(p) * PAGE_SIZE, mvBase + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0x00 });
+  const pat5 = new Uint8Array(5 * 4096);
+  for (let i = 0; i < pat5.length; i++) pat5[i] = (i * 13 + 7) & 0xff;
+  h.writeBytes(vaMv, pat5);
+  const expSameFwd = pat5.slice();
+  expSameFwd.copyWithin(100, 117, 117 + 1024);
+  ok(ex.portable_memmove(vaMv + 100n, vaMv + 117n, 1024) === 0 &&
+     Buffer.compare(h.readBytes(vaMv, pat5.length), expSameFwd) === 0,
+    `${label}: portable_memmove same-page forward overlap bit-exact`);
+  const expSameBwd = expSameFwd.slice();
+  expSameBwd.copyWithin(117, 100, 100 + 1024);
+  ok(ex.portable_memmove(vaMv + 117n, vaMv + 100n, 1024) === 0 &&
+     Buffer.compare(h.readBytes(vaMv, pat5.length), expSameBwd) === 0,
+    `${label}: portable_memmove same-page backward overlap bit-exact`);
+  const expCrossBwd = expSameBwd.slice();
+  expCrossBwd.copyWithin(4096 + 37, 0, 12288);
+  ok(ex.portable_memmove(vaMv + 4096n + 37n, vaMv, 12288) === 0 &&
+     Buffer.compare(h.readBytes(vaMv, pat5.length), expCrossBwd) === 0,
+    `${label}: portable_memmove cross-page backward overlap 12 KiB bit-exact`);
+  ok(ex.portable_memmove(vaSetCow, vaMv, 4 * 4096) === -5 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33),
+    `${label}: portable_memmove COW_RO returns -5 with zero bytes mutated`);
+  ok(ex.portable_memmove(vaSetCode, vaMv, 3 * 4096) === -6 &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: portable_memmove code_flag returns -6 with zero bytes mutated`);
+
+  /* 4. portable_adler32: empty, "Wikipedia", 24 KiB all-0xff overflow stress, 10-page pseudo-random */
+  ok(ex.portable_adler32(vaMv, 0, outPtr) === 0 && pDv.getUint32(outPtr, true) === 1,
+    `${label}: portable_adler32 empty == 1`);
+  const wiki = new TextEncoder().encode("Wikipedia");
+  h.writeBytes(vaMv, wiki);
+  ok(ex.portable_adler32(vaMv, wiki.length, outPtr) === 0 && pDv.getUint32(outPtr, true) === 0x11e60398,
+    `${label}: portable_adler32("Wikipedia") == 0x11e60398`);
+
+  const vaAd = 0x80_0070_0000n;
+  const adBase = h.allocContig(10);
+  for (let p = 0; p < 10; p++) h.mapPage(vaAd + BigInt(p) * PAGE_SIZE, adBase + BigInt(p) * PAGE_SIZE, { write: false, fillByte: 0xff });
+  const stressLen = 24576;
+  const stressRef = adler32Ref(new Uint8Array(stressLen).fill(0xff));
+  ok(ex.portable_adler32(vaAd + 19n, stressLen, outPtr) === 0 && pDv.getUint32(outPtr, true) === stressRef,
+    `${label}: portable_adler32 24 KiB unaligned all-0xff overflow stress exact`);
+
+  const vaAd2 = 0x80_0080_0000n;
+  const ad2Base = h.allocContig(10);
+  const randBuf = new Uint8Array(10 * 4096);
+  for (let i = 0; i < randBuf.length; i++) randBuf[i] = (i * 73 + (i >> 3) * 19 + 5) & 0xff;
+  for (let p = 0; p < 10; p++) h.mapPage(vaAd2 + BigInt(p) * PAGE_SIZE, ad2Base + BigInt(p) * PAGE_SIZE, { write: false });
+  h.writeBytes(vaAd2, randBuf);
+  ok(ex.portable_adler32(vaAd2, randBuf.length, outPtr) === 0 && pDv.getUint32(outPtr, true) === adler32Ref(randBuf),
+    `${label}: portable_adler32 10-page 40 KiB buffer bit-exact`);
+  ok(Number(ex.kwfex_inline_stats(PS_H)) > 0 && Number(ex.kwfex_inline_stats(PS_M)) === 0,
+    `${label}: page_slice_hits > 0 && page_slice_misses == 0`);
+
+  void pMem;
+  summary[label] = {
+    ok: true,
+    wasmBytes: d.wasm.length,
+    rawPageSliceImportsLowered: d.report.rawPageSliceImportsLowered,
+    backingRawImportsLowered: d.report.backingRawImportsLowered,
+  };
+}
+
+const report = {
+  schema: "kwfex-z3-header-consumer-example-report/v1",
+  evidenceLabel: "v8_mock_tlb_only",
+  liveLinuxIntegration: false,
+  checks,
+  variants: summary,
+};
+if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} imports=12 fail_closed=true`);
