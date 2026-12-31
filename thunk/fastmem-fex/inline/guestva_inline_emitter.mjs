@@ -107,6 +107,8 @@ const BACKING_RAW_SPECS = Object.freeze({
   store_v64:  { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 91, align: 0, valType: 0x7b, lane: 0 },
   load_v32:     { params: [0x7e], results: [0x7b], kind: "vload",  sub: 92, align: 0 },
   store_v32:    { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 90, align: 0, valType: 0x7b, lane: 0 },
+  store_v16:    { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 89, align: 0, valType: 0x7b, lane: 0 },
+  store_v8:     { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 88, align: 0, valType: 0x7b, lane: 0 },
   load_v8x8_u:   { params: [0x7e], results: [0x7b], kind: "vload",  sub: 2,  align: 0 },
   load_v16x4_u:  { params: [0x7e], results: [0x7b], kind: "vload",  sub: 4,  align: 0 },
   load_v32x2_u:  { params: [0x7e], results: [0x7b], kind: "vload",  sub: 6,  align: 0 },
@@ -889,7 +891,7 @@ export function verifyEmittedModule(emittedBytes, spec) {
             const ma = r.readMemArg();
             const lane = r.u8();
             if (ma.memidx === spec.backingMemIdx) {
-              if ((sub !== 90 && sub !== 91) || lane !== 0) {
+              if ((sub !== 88 && sub !== 89 && sub !== 90 && sub !== 91) || lane !== 0) {
                 throw new RewriteError("VERIFY_UNSUPPORTED_BACKING_SIMD", `unsupported SIMD lane op 0xfd ${sub} lane=${lane} targets backing`);
               }
               if (!allowedBacking.has(i)) throw new RewriteError("VERIFY_UNGUARDED_BACKING_ACCESS", `func def[${i}] touches backing via v128 lane`);
