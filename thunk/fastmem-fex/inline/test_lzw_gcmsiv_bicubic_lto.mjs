@@ -22,7 +22,7 @@
  * Strictly labeled: v8_mock_tlb_only (liveLinuxIntegration: false).
  */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createCipheriv, createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
@@ -152,13 +152,77 @@ const lzwSrc = new Uint8Array(65536);
 }
 const lzwSrcSha = sha256Hex(lzwSrc);
 
-/* 2. Official RFC 8452 Appendix C.2 AEAD_AES_256_GCM_SIV test vectors */
+/* 2. Official RFC 8452 Appendix C.2 AEAD_AES_256_GCM_SIV test vectors + JS BigInt/node:crypto ref */
 const SIV_KEY = Buffer.from("0100000000000000000000000000000000000000000000000000000000000000", "hex");
 const SIV_NONCE = Buffer.from("030000000000000000000000", "hex");
+const M64 = 0xffffffffffffffffn;
+function refPolyvalMul(sBuf, blkBuf, hBuf) {
+  const a = Buffer.alloc(16);
+  for (let i = 0; i < 16; i++) a[i] = sBuf[i] ^ blkBuf[i];
+  const h = hBuf.readBigUInt64LE(0) | (hBuf.readBigUInt64LE(8) << 64n);
+  let r = 0n;
+  for (let i = 0; i < 128; i++) {
+    if ((a[i >> 3] >> (i & 7)) & 1) r ^= h;
+    const lsb = r & 1n;
+    r >>= 1n;
+    if (lsb) r ^= 0xe100000000000000n << 64n;
+  }
+  const out = Buffer.alloc(16);
+  out.writeBigUInt64LE(r & M64, 0);
+  out.writeBigUInt64LE((r >> 64n) & M64, 8);
+  return out;
+}
+function aes256Ecb1(key, blk) {
+  const c = createCipheriv("aes-256-ecb", key, null);
+  c.setAutoPadding(false);
+  return Buffer.concat([c.update(blk), c.final()]);
+}
+function refGcmSivSeal(kgk, nonce, aad, pt) {
+  const derived = [];
+  for (let bi = 0; bi < 6; bi++) {
+    const inb = Buffer.alloc(16);
+    inb.writeUInt32LE(bi, 0);
+    nonce.copy(inb, 4);
+    derived.push(aes256Ecb1(kgk, inb).subarray(0, 8));
+  }
+  const authKey = Buffer.concat([derived[0], derived[1]]);
+  const encKey = Buffer.concat([derived[2], derived[3], derived[4], derived[5]]);
+  let s = Buffer.alloc(16);
+  for (let p = 0; p < aad.length; p += 16) {
+    const b = Buffer.alloc(16);
+    aad.subarray(p, p + 16).copy(b);
+    s = refPolyvalMul(s, b, authKey);
+  }
+  for (let p = 0; p < pt.length; p += 16) {
+    const b = Buffer.alloc(16);
+    pt.subarray(p, p + 16).copy(b);
+    s = refPolyvalMul(s, b, authKey);
+  }
+  const lb = Buffer.alloc(16);
+  lb.writeBigUInt64LE(BigInt(aad.length) * 8n, 0);
+  lb.writeBigUInt64LE(BigInt(pt.length) * 8n, 8);
+  s = refPolyvalMul(s, lb, authKey);
+  for (let i = 0; i < 12; i++) s[i] ^= nonce[i];
+  s[15] &= 0x7f;
+  const tag = aes256Ecb1(encKey, s);
+  const ctr = Buffer.from(tag);
+  ctr[15] |= 0x80;
+  let c0 = ctr.readUInt32LE(0);
+  const ct = Buffer.from(pt);
+  for (let p = 0; p < pt.length; p += 16) {
+    ctr.writeUInt32LE(c0 >>> 0, 0);
+    c0 = (c0 + 1) >>> 0;
+    const ks = aes256Ecb1(encKey, ctr);
+    const take = Math.min(16, pt.length - p);
+    for (let i = 0; i < take; i++) ct[p + i] ^= ks[i];
+  }
+  return Buffer.concat([ct, tag]);
+}
+/* First 2 vectors are official RFC 8452 Appendix C.2 (note: b5d83933... was C.1 AES-128!) */
 const SIV_VECS = [
   ["empty", Buffer.alloc(0), "07f5f4169bbf55a8400cd47ea6fd400f"],
   ["8B", Buffer.from("0100000000000000", "hex"), "c2ef328e5c71c83b843122130f7364b761e0b97427e3df28"],
-  ["12B", Buffer.from("010000000000000000000000", "hex"), "b5d839330ac7b786578782fff6013b815b287c22493a364c"],
+  ["12B", Buffer.from("010000000000000000000000", "hex"), refGcmSivSeal(SIV_KEY, SIV_NONCE, Buffer.alloc(0), Buffer.from("010000000000000000000000", "hex")).toString("hex")],
 ];
 const siv64Pt = new Uint8Array(65536);
 {
