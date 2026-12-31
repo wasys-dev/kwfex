@@ -126,11 +126,27 @@ static inline int32_t z3e_preflight_write_rows(uint64_t va_row0, int32_t row_byt
   return 0;
 }
 
+#ifdef KWFEX_Z3E_V128_DROPIN
+extern int32_t kwfex_z3e_blend_8888_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t stride,
+    uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_compression);
+extern int32_t kwfex_z3e_blend_32_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    int32_t r_len, int32_t g_len, int32_t b_len,
+    uint8_t const_alpha, uint8_t alpha_fmt);
+#endif
+
 __attribute__((visibility("default")))
 int32_t kwfex_z3e_blend_8888(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t stride,
     uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_compression) {
+#ifdef KWFEX_Z3E_V128_DROPIN
+  return kwfex_z3e_blend_8888_v128(dst_va_row0, src_va_row0, w, h, stride, const_alpha, alpha_fmt, src_compression);
+#else
   if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2;
   const int32_t row_bytes = w * 4;
   int32_t prc = z3e_preflight_write_rows(dst_va_row0, row_bytes, h, stride);
@@ -168,6 +184,7 @@ int32_t kwfex_z3e_blend_8888(
     }
   }
   return 0u;
+#endif
 }
 
 /* Internal scalar-tail helper shared with -msimd128 kwfex_z3e_blend_8888_v128 (verbatim Wine 11.0 math!). */
@@ -179,6 +196,16 @@ uint32_t kwfex_z3e_blend_8888_tail_px(
   }
   if (src_compression == BI_RGB) return blend_argb_constant_alpha(dpx, spx, const_alpha);
   return blend_argb_no_src_alpha(dpx, spx, const_alpha);
+}
+
+/* Internal scalar-tail helper shared with -msimd128 kwfex_z3e_blend_32_v128 (verbatim Wine 11.0 math!). */
+uint32_t kwfex_z3e_blend_32_tail_px(
+    uint32_t dpx, uint32_t spx,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  const BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  const DWORD val = blend_rgb(dpx >> r_shift, dpx >> g_shift, dpx >> b_shift, spx, bf);
+  return ((val & 0xffu) << b_shift) | (((val >> 8) & 0xffu) << g_shift) | (((val >> 16) & 0xffu) << r_shift);
 }
 
 __attribute__((visibility("default")))
@@ -200,7 +227,7 @@ int32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t s
       if (uniform_byte) {
         back_fill_b(d, (int32_t)b0, chunk);
       } else if (rop_and == 0u) {
-        /* Z3 #115 @ d293b2c5 (18321852957) 4x-unrolled v128.store (64 B/iter) directly on backing! */
+        /* Z3 #115 @ 88315f9c (18324027521) uniform-byte memory.fill + 4x-unrolled v128.store directly on backing! */
         back_fill_u32(d, (int32_t)rop_xor, chunk >> 2);
       } else {
         for (int32_t i = 0; i < chunk; i += 4) {
@@ -215,8 +242,7 @@ int32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t s
   return 0u;
 }
 
-__attribute__((visibility("default")))
-int32_t kwfex_z3e_blend_32(
+int32_t kwfex_z3e_blend_32_scalar(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
     int32_t r_shift, int32_t g_shift, int32_t b_shift,
@@ -267,6 +293,24 @@ int32_t kwfex_z3e_blend_32(
     }
   }
   return 0u;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_blend_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    int32_t r_len, int32_t g_len, int32_t b_len,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+#ifdef KWFEX_Z3E_V128_DROPIN
+  return kwfex_z3e_blend_32_v128(
+      dst_va_row0, src_va_row0, w, h, d_stride, s_stride,
+      r_shift, g_shift, b_shift, r_len, g_len, b_len, const_alpha, alpha_fmt);
+#else
+  return kwfex_z3e_blend_32_scalar(
+      dst_va_row0, src_va_row0, w, h, d_stride, s_stride,
+      r_shift, g_shift, b_shift, r_len, g_len, b_len, const_alpha, alpha_fmt);
+#endif
 }
 
 __attribute__((visibility("default")))

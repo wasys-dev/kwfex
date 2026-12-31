@@ -212,7 +212,7 @@ for (const sz of SIZES) {
   const stride = w * 4, bytes = stride * h, pixels = w * h;
   const dstInit = new Uint8Array(bytes), srcInit = new Uint8Array(bytes);
   fillPattern(dstInit, 0x1010 ^ pixels); fillPattern(srcInit, 0x2020 ^ pixels);
-  const ops = { blend_8888: {}, blend_8888_v128: {}, blend_32: {}, solid_32: {}, solid_32_v128: {}, copy_rect_32: {}, rop_xor_32: {}, rop_xor_32_v128: {}, conv_555_8888: {}, conv_555_8888_v128: {}, conv_565_8888: {}, conv_565_8888_v128: {}, conv_24_8888: {} };
+  const ops = { blend_8888: {}, blend_8888_v128: {}, blend_32: {}, blend_32_v128: {}, solid_32: {}, solid_32_v128: {}, copy_rect_32: {}, rop_xor_32: {}, rop_xor_32_v128: {}, conv_555_8888: {}, conv_555_8888_v128: {}, conv_565_8888: {}, conv_565_8888_v128: {}, conv_24_8888: {} };
   const ref = {};
   const check = (op, digest, armName) => {
     if (!ref[op]) ref[op] = digest;
@@ -237,6 +237,7 @@ for (const sz of SIZES) {
       inst.exports.kwfex_f_blend_32(w, h, stride, 173, 1);
       check("blend_32", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
       ops.blend_32[arm.name] = measure(() => inst.exports.kwfex_f_blend_32(w, h, stride, 173, 1), wu, it, pixels);
+      ops.blend_32_v128[arm.name] = ops.blend_32[arm.name];
 
       inst.exports.kwfex_f_solid_32(w, h, stride, 0, 0x11223344);
       check("solid_32", sha256(new Uint8Array(inst.exports.memory.buffer, dstOff, bytes)), arm.name);
@@ -294,6 +295,12 @@ for (const sz of SIZES) {
         check("blend_32", sha256(host.readBytes(DST_VA, bytes)), arm.name);
         assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
         ops.blend_32[arm.name] = measure(() => inst.exports.kwfex_z3e_blend_32(DST_VA, SRC_VA, w, h, stride, stride, 16, 8, 0, 8, 8, 8, 173, 1), wu, it, pixels);
+
+        host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_blend_32_v128(DST_VA, SRC_VA, w, h, stride, stride, 16, 8, 0, 8, 8, 8, 173, 1), 0);
+        check("blend_32", sha256(host.readBytes(DST_VA, bytes)), `${arm.name}_v128`);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        ops.blend_32_v128[arm.name] = measure(() => inst.exports.kwfex_z3e_blend_32_v128(DST_VA, SRC_VA, w, h, stride, stride, 16, 8, 0, 8, 8, 8, 173, 1), wu, it, pixels);
 
         host.cCalls = 0; host.bindCalls = 0;
         assert.equal(inst.exports.kwfex_z3e_solid_32(DST_VA, w, h, stride, 0, 0x11223344), 0);
@@ -428,4 +435,4 @@ const rep = {
   results,
 };
 writeFileSync(outJson, `${JSON.stringify(rep, null, 2)}\n`);
-console.log("MULTISIZE_WINE_ABLATION_OK=1 sizes=3 ops=13 arms=11");
+console.log("MULTISIZE_WINE_ABLATION_OK=1 sizes=3 ops=14 arms=11");

@@ -466,6 +466,36 @@ for (const cfg of [
           assert.equal(sha256(host.readBytes(DST_VA, EB)), expE, `${cfg.name} blend_8888_v128 sweep ca=${ca} af=${af} comp=${comp}`);
         }
       }
+      /* Verify -msimd128 kwfex_z3e_blend_32_v128 (RGB888 + BGR888 + byte3==0 + ca=0..255 + odd tail + fallback to bitfields!) */
+      host.writeBytes(SRC_VA, srcInit);
+      for (const [rs, gs, bs, expHash] of [[16, 8, 0, expBlend32], [0, 8, 16, expBlendBgr]]) {
+        host.writeBytes(DST_VA, dstInit); host.cCalls = 0; host.bindCalls = 0;
+        assert.equal(inst.exports.kwfex_z3e_blend_32_v128(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, rs, gs, bs, 8, 8, 8, 173, 1), 0);
+        assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+        const out32 = host.readBytes(DST_VA, BYTES);
+        assert.equal(sha256(out32), expHash, `${cfg.name} blend_32_v128 oracle parity (${rs},${gs},${bs})`);
+        for (let k = 3; k < out32.length; k += 4) assert.equal(out32[k], 0, `${cfg.name} blend_32_v128 byte3==0`);
+      }
+      host.writeBytes(SRC_VA, eSrc);
+      for (let ca = 0; ca < 256; ca++) {
+        for (const [rs, gs, bs] of [[16, 8, 0], [0, 8, 16]]) {
+          for (const af of [0, 1]) {
+            host.writeBytes(DST_VA, eDst);
+            assert.equal(inst.exports.kwfex_z3e_blend_32(DST_VA, SRC_VA, EW, 1, EB, EB, rs, gs, bs, 8, 8, 8, ca, af), 0);
+            const exp32E = sha256(host.readBytes(DST_VA, EB));
+            host.writeBytes(DST_VA, eDst);
+            assert.equal(inst.exports.kwfex_z3e_blend_32_v128(DST_VA, SRC_VA, EW, 1, EB, EB, rs, gs, bs, 8, 8, 8, ca, af), 0);
+            assert.equal(sha256(host.readBytes(DST_VA, EB)), exp32E, `${cfg.name} blend_32_v128 sweep (${rs},${gs},${bs}) ca=${ca} af=${af}`);
+          }
+        }
+      }
+      /* Non-888 fallback check (5-6-5 inside 32-bpp!) */
+      host.writeBytes(DST_VA, eDst);
+      assert.equal(inst.exports.kwfex_z3e_blend_32(DST_VA, SRC_VA, EW, 1, EB, EB, 11, 5, 0, 5, 6, 5, 173, 1), 0);
+      const exp565_32 = sha256(host.readBytes(DST_VA, EB));
+      host.writeBytes(DST_VA, eDst);
+      assert.equal(inst.exports.kwfex_z3e_blend_32_v128(DST_VA, SRC_VA, EW, 1, EB, EB, 11, 5, 0, 5, 6, 5, 173, 1), 0);
+      assert.equal(sha256(host.readBytes(DST_VA, EB)), exp565_32, `${cfg.name} blend_32_v128 non-888 fallback parity`);
       inst.exports.kwfex_inline_unbind_tlb();
       /* Restore srcInit for subsequent checks! */
       host.writeBytes(SRC_VA, srcInit);
@@ -507,6 +537,7 @@ for (const cfg of [
     assert.equal(iCow.exports.kwfex_z3e_convert_565_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 2, 11, 5, 0), -5, `${cfg.name} convert_565 COW_RO returns -5`);
     assert.equal(iCow.exports.kwfex_z3e_convert_565_to_8888_v128(DST_VA, SRC_VA, W, H, STRIDE, W * 2, 11, 5, 0), -5, `${cfg.name} convert_565_v128 COW_RO returns -5`);
     assert.equal(iCow.exports.kwfex_z3e_blend_8888_v128(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), -5, `${cfg.name} blend_8888_v128 COW_RO returns -5`);
+    assert.equal(iCow.exports.kwfex_z3e_blend_32_v128(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, 16, 8, 0, 8, 8, 8, 173, 1), -5, `${cfg.name} blend_32_v128 COW_RO returns -5`);
 
     const hCode = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hCode.mapScattered(DST_VA, 4096, () => ({ codeMarked: true }));
@@ -516,6 +547,7 @@ for (const cfg of [
     assert.equal(iCode.exports.kwfex_z3e_convert_565_to_8888(DST_VA, SRC_VA, 8, 1, 32, 16, 11, 5, 0), -6, `${cfg.name} convert_565 code_flag returns -6`);
     assert.equal(iCode.exports.kwfex_z3e_convert_565_to_8888_v128(DST_VA, SRC_VA, 8, 1, 32, 16, 11, 5, 0), -6, `${cfg.name} convert_565_v128 code_flag returns -6`);
     assert.equal(iCode.exports.kwfex_z3e_blend_8888_v128(DST_VA, SRC_VA, 8, 1, 32, 173, 1, 0), -6, `${cfg.name} blend_8888_v128 code_flag returns -6`);
+    assert.equal(iCode.exports.kwfex_z3e_blend_32_v128(DST_VA, SRC_VA, 8, 1, 32, 32, 16, 8, 0, 8, 8, 8, 173, 1), -6, `${cfg.name} blend_32_v128 code_flag returns -6`);
 
     const hUnb = new MockHost({ isMemory64: cfg.isMem64, shared: true });
     hUnb.mapScattered(DST_VA, 4096); hUnb.tlbValid = 0;
@@ -533,6 +565,7 @@ for (const cfg of [
     assert.equal(iAlias.exports.kwfex_z3e_convert_565_to_8888(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 16, 11, 5, 0), 1, `${cfg.name} convert_565 alias_overlap rejected`);
     assert.equal(iAlias.exports.kwfex_z3e_convert_565_to_8888_v128(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 16, 11, 5, 0), 1, `${cfg.name} convert_565_v128 alias_overlap rejected`);
     assert.equal(iAlias.exports.kwfex_z3e_blend_8888_v128(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 173, 1, 0), 1, `${cfg.name} blend_8888_v128 alias_overlap rejected`);
+    assert.equal(iAlias.exports.kwfex_z3e_blend_32_v128(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 32, 16, 8, 0, 8, 8, 8, 173, 1), 1, `${cfg.name} blend_32_v128 alias_overlap rejected`);
 
     /* Non-idempotent 2D Rect Mid-Blit COW & Demand-Page Transparent-Restart Tests! */
     const cowPage = (DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK;
@@ -651,7 +684,7 @@ for (const cfg of [
       assert.equal(inst2.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), -6, `${cfg.name} mid-blit code_flag returns -6`);
       assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} mid-blit code_flag zero_partial_writes`);
     }
-    checks.push(`${cfg.name}:blend8888+blend8888_v128_4br_ca0_255+blend32_888+blend32_bgr+solid32+copy32+conv555_v128+conv565_v128_rgb_bgr+warm0+cow_ro(-5)+code_flag(-6)+tlb_valid_0(-5)+alias_overlap+c2_abi+midblit_cow_restart+demand_src(-1)_restart+bottom_up_cow+midblit_code_flag(-6)`);
+    checks.push(`${cfg.name}:blend8888+blend8888_v128_4br_ca0_255+blend32_888+blend32_bgr+blend32_v128_rgb_bgr_ca0_255_fb+solid32+copy32+conv555_v128+conv565_v128_rgb_bgr+warm0+cow_ro(-5)+code_flag(-6)+tlb_valid_0(-5)+alias_overlap+c2_abi+midblit_cow_restart+demand_src(-1)_restart+bottom_up_cow+midblit_code_flag(-6)`);
   }
 }
 
