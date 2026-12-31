@@ -31,7 +31,7 @@ function ensure(ok, message) {
   if (!ok) throw new Error(message);
 }
 
-function generate(prefix, rawPath) {
+function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
   const raw = new Uint8Array(readFileSync(rawPath));
   const emitPageSliceHelpers = prefix === "auto-hoist";
   const variants64 = z3.emitGuestVAVariants(raw, {
@@ -66,7 +66,13 @@ function generate(prefix, rawPath) {
       ensure(d.report.verification.backingDirectLoads > 0, `${prefix}: ${label} has no verified direct backing loads`);
       ensure(d.report.verification.backingDirectStores > 0, `${prefix}: ${label} has no verified direct backing stores`);
     }
-    ensure(d.report.verification.privateMemOps > 0, `${prefix}: ${label} private memory operations were not retained`);
+    if (expectPrivateOps) {
+      ensure(d.report.verification.privateMemOps > 0,
+             `${prefix}: ${label} private memory operations were not retained`);
+    } else {
+      ensure(d.report.verification.privateMemOps === 0,
+             `${prefix}: ${label} unexpectedly contains private memory operations`);
+    }
     const imported = WebAssembly.Module.imports(new WebAssembly.Module(d.wasm));
     ensure(!imported.some((item) => item.module === "kwfex_guestva_raw" ||
                                    item.module === "kwfex_backing_raw"),
@@ -770,8 +776,8 @@ function autoHoistParityFor(d0, e) {
 const ordinary = generate("ordinary-c", ordinaryRawPath);
 const wine = generate("wine-primitives", wineRawPath);
 const simdBulk = generate("simd-bulk", simdBulkRawPath);
-const autoHoistD0 = generate("auto-hoist-d0", autoD0RawPath);
-const autoHoistE = generate("auto-hoist", autoHoistRawPath);
+const autoHoistD0 = generate("auto-hoist-d0", autoD0RawPath, { expectPrivateOps: false });
+const autoHoistE = generate("auto-hoist", autoHoistRawPath, { expectPrivateOps: false });
 const ordinaryParity = parityFor("ordinary", ordinary);
 const wineParity = parityFor("wine", wine);
 const simdBulkParity = parityFor("simd-bulk", simdBulk);
