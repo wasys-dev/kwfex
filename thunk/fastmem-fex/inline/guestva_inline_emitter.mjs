@@ -1183,6 +1183,14 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
       0x58,
     ];
   };
+  const emitBulkWrapCheck = (baseLocal, lenI64Expr) => [
+    ...lenI64Expr, 0x42, 0x01, 0x7d, 0x20, ...encU32(baseLocal), 0x7c, 0x20, ...encU32(baseLocal), 0x54,
+    0x04, 0x40,
+      ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+      0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+      0x0f,
+    0x0b,
+  ];
   const bulkIdx = {};
   if (info.stats.mem1BulkFill > 0) {
     const tIdx = findOrAddType(types, [VAL_I64, VAL_I32, VAL_I64], []);
@@ -1192,6 +1200,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
     const expr = [
       0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
       0x20, 0x02, 0x50, 0x04, 0x40, 0x0f, 0x0b, /* len == 0 -> no-op */
+      ...emitBulkWrapCheck(0, [0x20, 0x02]), /* reject [dst, dst+len) 64-bit wrap BEFORE fast or slow path! */
     ];
     if (isD) {
       expr.push(
@@ -1266,6 +1275,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
     const expr = [
       0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
       0x20, 0x02, 0x50, 0x04, 0x40, 0x0f, 0x0b,
+      ...emitBulkWrapCheck(0, [0x20, 0x02]),
+      ...emitBulkWrapCheck(1, [0x20, 0x02]),
     ];
     if (isD) {
       expr.push(
@@ -1373,6 +1384,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
     const expr = [
       0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
       0x20, 0x02, 0x45, 0x04, 0x40, 0x0f, 0x0b,
+      ...emitBulkWrapCheck(0, [0x20, 0x02, 0xad]),
     ];
     if (useFastP2G) {
       expr.push(
@@ -1436,6 +1448,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
     const expr = [
       0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x0f, 0x0b,
       0x20, 0x02, 0x45, 0x04, 0x40, 0x0f, 0x0b,
+      ...emitBulkWrapCheck(1, [0x20, 0x02, 0xad]),
     ];
     if (useFastG2P) {
       expr.push(
