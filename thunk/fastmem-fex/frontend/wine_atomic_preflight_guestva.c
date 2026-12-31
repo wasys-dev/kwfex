@@ -69,6 +69,10 @@ extern void kwfex_wine_blend_32_src_alpha_255(const dib_info *, const RECT *,
                                               const dib_info *, const POINT *);
 extern void kwfex_wine_blend_32_src_alpha_200(const dib_info *, const RECT *,
                                               const dib_info *, const POINT *);
+extern void kwfex_wine_blend_555(const dib_info *, const RECT *,
+                                 const dib_info *, const POINT *);
+extern void kwfex_wine_blend_565(const dib_info *, const RECT *,
+                                 const dib_info *, const POINT *);
 extern void kwfex_wine_solid_32(const dib_info *, const RECT *, uint32_t);
 extern void kwfex_wine_copy_rect_32(const dib_info *, const RECT *,
                                     const dib_info *, const POINT *);
@@ -156,26 +160,41 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
   return 0;
 }
 
-static int rect_geometry(const RECT *rect, int32_t *row_bytes,
-                         int32_t *height) {
-  if (!rect || !row_bytes || !height) return -1;
-  int64_t width = (int64_t)rect->right - (int64_t)rect->left;
+static int rect_dimensions(const RECT *rect, int32_t *width,
+                           int32_t *height) {
+  if (!rect || !width || !height) return -1;
+  int64_t width64 = (int64_t)rect->right - (int64_t)rect->left;
   int64_t rows = (int64_t)rect->bottom - (int64_t)rect->top;
-  if (width < 0 || rows < 0 || width > (int64_t)(INT32_MAX / 4) ||
+  if (width64 < 0 || rows < 0 || width64 > (int64_t)(INT32_MAX / 4) ||
       rows > INT32_MAX)
     return -1;
-  *row_bytes = (int32_t)(width * 4);
+  *width = (int32_t)width64;
   *height = (int32_t)rows;
-  return width == 0 || rows == 0 ? 0 : 1;
+  return width64 == 0 || rows == 0 ? 0 : 1;
+}
+
+static int rect_geometry(const RECT *rect, int32_t *row_bytes,
+                         int32_t *height) {
+  int32_t width;
+  int shape = rect_dimensions(rect, &width, height);
+  if (shape < 0) return shape;
+  *row_bytes = width * 4;
+  return shape;
+}
+
+static int32_t pixel_rect_start_bytes(const dib_info *dib, int32_t x,
+                                      int32_t y, int32_t pixel_bytes,
+                                      uint64_t *va) {
+  if (!dib || !va) return -1;
+  uint64_t bits = (uint64_t)(uintptr_t)dib->bits_va;
+  int64_t row_delta = (int64_t)y * (int64_t)dib->stride;
+  int64_t pixel_delta = (int64_t)x * pixel_bytes;
+  return add_signed_va(bits, row_delta + pixel_delta, va) ? 0 : -1;
 }
 
 static int32_t pixel_rect_start(const dib_info *dib, int32_t x, int32_t y,
                                 uint64_t *va) {
-  if (!dib || !va) return -1;
-  uint64_t bits = (uint64_t)(uintptr_t)dib->bits_va;
-  int64_t row_delta = (int64_t)y * (int64_t)dib->stride;
-  int64_t pixel_delta = (int64_t)x * 4;
-  return add_signed_va(bits, row_delta + pixel_delta, va) ? 0 : -1;
+  return pixel_rect_start_bytes(dib, x, y, 4, va);
 }
 
 static int32_t checked_coordinate_add(int32_t value, int32_t offset,
@@ -231,6 +250,32 @@ static int32_t blend_preflight(const dib_info *dst, const RECT *rect,
   return status == 0 ? 1 : status;
 }
 
+static int32_t blend_preflight_16(const dib_info *dst, const RECT *rect,
+                                  const dib_info *src, const POINT *offset,
+                                  int32_t *dst_row_bytes, int32_t *height,
+                                  uint64_t *dst_va, uint64_t *src_va) {
+  int32_t width;
+  int32_t shape = rect_dimensions(rect, &width, height);
+  if (shape <= 0) return shape;
+  if (!dst || !src || !offset || width > INT32_MAX / 4) return -1;
+  *dst_row_bytes = width * 2;
+  int32_t src_row_bytes = width * 4;
+  int32_t source_x, source_y;
+  if (checked_coordinate_add(rect->left, offset->x, &source_x) != 0 ||
+      checked_coordinate_add(rect->top, offset->y, &source_y) != 0 ||
+      pixel_rect_start_bytes(dst, rect->left, rect->top, 2, dst_va) != 0 ||
+      pixel_rect_start_bytes(src, source_x, source_y, 4, src_va) != 0)
+    return -1;
+  int32_t status = preflight_rect_plane(
+      *dst_va, dst->stride, *dst_row_bytes, *height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  status = preflight_rect_plane(*src_va, src->stride, src_row_bytes, *height,
+                                C1_SPAN_READ);
+  if (status != 0) return status;
+  return preflight_rect_plane(*dst_va, dst->stride, *dst_row_bytes, *height,
+                              C1_SPAN_READ);
+}
+
 __attribute__((visibility("default")))
 int32_t kwfex_c1_atomic_blend_8888(const dib_info *dst, const RECT *rect,
                                    const dib_info *src, const POINT *offset) {
@@ -254,6 +299,32 @@ int32_t kwfex_c1_atomic_blend_32(const dib_info *dst, const RECT *rect,
   if (status < 0) return status;
   if (status == 0) return 0;
   kwfex_wine_blend_32(dst, rect, src, offset);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_555(const dib_info *dst, const RECT *rect,
+                                  const dib_info *src, const POINT *offset) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_555(dst, rect, src, offset);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_565(const dib_info *dst, const RECT *rect,
+                                  const dib_info *src, const POINT *offset) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_565(dst, rect, src, offset);
   return 0;
 }
 

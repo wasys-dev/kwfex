@@ -90,6 +90,20 @@ const preflightSpanHelperSignatures = new Map([
     params: [0x7e, 0x7e], results: [0x7f],
   }],
 ]);
+const backingScalarHelperSignatures = new Map([
+  ...["u8", "u16", "u32"].map((width) => [
+    `kwfex_backing_raw.load_${width}`, {
+      params: [0x7e], results: [0x7f],
+    },
+  ]),
+  ["kwfex_backing_raw.load_u64", { params: [0x7e], results: [0x7e] }],
+  ...["u8", "u16", "u32"].map((width) => [
+    `kwfex_backing_raw.store_${width}`, {
+      params: [0x7e, 0x7f], results: [],
+    },
+  ]),
+  ["kwfex_backing_raw.store_u64", { params: [0x7e, 0x7e], results: [] }],
+]);
 const atomicStatus = [0x7f];
 const atomicHelperSignatures = new Map([
   ["kwfex_guestva_raw.atomic_load_u32", { params: [0x7e, 0x7f], results: atomicStatus }],
@@ -105,7 +119,7 @@ const atomicHelperSignatures = new Map([
 ]);
 const helperSignatures = new Map([
   ...spanHelperSignatures, ...preflightSpanHelperSignatures,
-  ...atomicHelperSignatures,
+  ...backingScalarHelperSignatures, ...atomicHelperSignatures,
 ]);
 
 function readU32(buf, st) {

@@ -394,8 +394,8 @@ jobs:
             "$out/wine-auto-hoist-simd.log" || true)
           width4_loops=$(grep -E -c 'remark: .*vectorized loop \(vectorization width: 4,' \
             "$out/wine-auto-hoist-simd.log" || true)
-          if [ "$vectorized_loops" -lt 6 ] || [ "$vectorized_loops" -ne "$width4_loops" ]; then
-            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops expected_at_least=6" >&2
+          if [ "$vectorized_loops" -lt 10 ] || [ "$vectorized_loops" -ne "$width4_loops" ]; then
+            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops expected_at_least=10" >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
@@ -418,7 +418,7 @@ jobs:
           test "$opt_status" -eq 0
           if ! jq -e '
             .guest_pointer_bits == 64 and
-            .totals.auto_hoisted_loops >= 5 and
+            .totals.auto_hoisted_loops >= 10 and
             .totals.guest_loads > 0 and .totals.guest_stores > 0 and
             .totals.backing_raw_v128_loads > 0 and
             .totals.backing_raw_v128_stores > 0
@@ -437,6 +437,23 @@ jobs:
               exit 1
             fi
           done
+          for fn in blend_rects_555 blend_rects_16; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " \
+              "$out/wine-auto-hoist-simd.log"; then
+              echo "LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=FAIL missing mixed-width loop for $fn" >&2
+              cat "$out/wine-auto-hoist-simd.log" >&2
+              exit 1
+            fi
+          done
+          if ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=blend_rects_555 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
+              "$out/wine-auto-hoist-simd.log" ||
+             ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=blend_rects_16 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'LLVM_WINE_MIXED_WIDTH_SPANS=FAIL expected exact 2-byte dst and 4-byte src spans' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo 'LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=PASS functions=blend_555,blend_565 dst_bytes=2 src_bytes=4 min_element_capacity=1 checked_fallback=1'
           if ! grep -Eq 'KWFEX_BULK_COPY_CANDIDATE fn=kwfex_wine_copy_rect_32 .* matched=0 reason=destination_read_modify_write' \
               "$out/wine-auto-hoist-simd.log"; then
             echo 'WINE_COPY_LOOP_SEMANTICS=FAIL expected R2_XORPEN copy_rect_32 read-modify-write diagnostic' >&2
@@ -452,7 +469,7 @@ jobs:
             fi
           done
           echo 'LLVM_WINE_BLEND_8888_INNER_LOOPS=PASS loops=4 const_alpha_and_src_alpha=covered checked_fallback=1'
-          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS loops=6 blend_rects_8888=4 solid_32=1 copy_rect_32=1 copy_rect_rop=R2_XORPEN'
+          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS vectorized_loops_at_least=10 blend_rects_8888=4 blend_rects_32_at_least=2 blend_rects_555=1 blend_rects_16=1 solid_32=1 copy_rect_32=1 copy_rect_rop=R2_XORPEN'
           echo 'WINE_COPY_RECT_XOR_SEMANTICS=PASS copy_rect_32=checked_xor_loop bulk_copy_fixture=portable_identity'
           vector_memory_ops=$(grep -E -c ' (load|store) <(16 x i8|8 x i16|4 x i32|2 x i64|4 x float|2 x double)>' \
             "$out/wine-auto-hoist-simd-backing.ll" || true)
@@ -468,7 +485,7 @@ jobs:
             "$out/wine-auto-hoist-simd-provenance.json"
           if ! jq -e '
             .guest_pointer_bits == 64 and
-            .totals.auto_hoisted_loops >= 5 and
+            .totals.auto_hoisted_loops >= 10 and
             .totals.guest_loads > 0 and .totals.guest_stores > 0
           ' "$out/wine-auto-hoist-provenance.json" >/dev/null; then
             echo 'LLVM_WINE_AUTO_HOIST_GROUP_E=FAIL expected blend, solid_32, and copy_rect_32 inner loops to be hoisted' >&2
@@ -495,8 +512,15 @@ jobs:
               exit 1
             fi
           done
+          for fn in blend_rects_555 blend_rects_16; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " "$out/wine-auto-hoist.log"; then
+              echo "LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=FAIL scalar candidate missing $fn" >&2
+              cat "$out/wine-auto-hoist.log" >&2
+              exit 1
+            fi
+          done
           echo 'LLVM_WINE_SOLID_COPY_INNER_LOOPS=PASS solid_32=1 copy_rect_32=1 pixel_math_changes=0'
-          jq -r '"LLVM_WINE_AUTO_HOIST_CANDIDATES=PASS hoisted_loops=\(.totals.auto_hoisted_loops) backing_raw_lowered=load_u32,store_u32 checked_fallback=retained pixel_math_changes=0"' \
+          jq -r '"LLVM_WINE_AUTO_HOIST_CANDIDATES=PASS hoisted_loops=\(.totals.auto_hoisted_loops) backing_raw_lowered=load_u8,u16,u32,u64,store_u8,u16,u32,u64 checked_fallback=retained pixel_math_changes=0"' \
             "$out/wine-auto-hoist-provenance.json"
           jq -r '"WINE_SOURCE_PROVENANCE=OBSERVED commit=\(.upstream_commit) source_sha256=\(.source_file_sha256) pixel_math_changes=\(.pixel_math_changes) type_qualifications_only=\(.guestva_pointer_type_qualifications_only) descriptor_bytes=\(.boundary_descriptor.size_bytes) guest_pointer_bits=\(.boundary_descriptor.guest_pointer_bits)"' \
             "$out/wine-source-provenance.json"
@@ -576,6 +600,7 @@ jobs:
             --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
             --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
             --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_blend_555 --export=kwfex_c1_atomic_blend_565 \
             --export=kwfex_c1_atomic_blend_8888_src_alpha_255 \
             --export=kwfex_c1_atomic_blend_8888_src_alpha_200 \
             --export=kwfex_c1_atomic_blend_32_src_alpha_255 \
@@ -594,6 +619,7 @@ jobs:
             --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
             --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
             --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_blend_555 --export=kwfex_c1_atomic_blend_565 \
             --export=kwfex_c1_atomic_blend_8888_src_alpha_255 \
             --export=kwfex_c1_atomic_blend_8888_src_alpha_200 \
             --export=kwfex_c1_atomic_blend_32_src_alpha_255 \
@@ -801,12 +827,14 @@ jobs:
             node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
               "$simd_wat" "$out/wine-simd-${width}-function-audit.json"
             jq -e '
-              (.rows | length == 8) and
+              (.rows | length == 10) and
               all(.rows[];
                 .extract_lane == 0 and .replace_lane == 0 and .simd_ops > 0) and
               all(.rows[] | select(
                     .export == "kwfex_wine_blend_8888" or
                     .export == "kwfex_wine_blend_32" or
+                    .export == "kwfex_wine_blend_555" or
+                    .export == "kwfex_wine_blend_565" or
                     .export == "kwfex_wine_blend_8888_src_alpha_255" or
                     .export == "kwfex_wine_blend_8888_src_alpha_200" or
                     .export == "kwfex_wine_blend_32_src_alpha_255" or
@@ -821,7 +849,7 @@ jobs:
               jq . "$out/wine-simd-${width}-function-audit.json" >&2
               exit 1
             }
-            echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=8 extract_lane=0 replace_lane=0"
+            echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=10 extract_lane=0 replace_lane=0"
           done
           wasm2wat --enable-all --generate-names \
             "$out/portable-over-auto-simd-mode-d-up64.wasm" \

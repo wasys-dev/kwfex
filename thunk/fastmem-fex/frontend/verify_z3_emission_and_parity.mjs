@@ -93,6 +93,8 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
       "kwfex_c1_preflight_rect_write",
       "kwfex_c1_atomic_blend_8888",
       "kwfex_c1_atomic_blend_32",
+      "kwfex_c1_atomic_blend_555",
+      "kwfex_c1_atomic_blend_565",
       "kwfex_wine_blend_8888_src_alpha_255",
       "kwfex_wine_blend_8888_src_alpha_200",
       "kwfex_wine_blend_32_src_alpha_255",
@@ -855,7 +857,10 @@ function wineCase(host, instance, negativeStride) {
 function prepareWineBlend(host, instance, width, height, exportName,
                           { contiguous = false, negativeStride = false } = {}) {
   const srcBase = 0x92_0000_0000n;
-  const byteLength = width * height * 4;
+  const dstBytesPerPixel = /blend_(?:555|565)/.test(exportName) ? 2 : 4;
+  const srcByteLength = width * height * 4;
+  const dstByteLength = width * height * dstBytesPerPixel;
+  const byteLength = Math.max(srcByteLength, dstByteLength);
   const rangeSpacing = BigInt(Math.ceil(byteLength / 4096) * 4096 + 0x10000);
   const dstBase = srcBase + rangeSpacing;
   const colorVa = dstBase + rangeSpacing;
@@ -876,14 +881,20 @@ function prepareWineBlend(host, instance, width, height, exportName,
   host.writeGuest(colorVa, new Uint8Array([1, 2, 0x33, 0, 4, 5, 0x66, 0]));
 
   const view = privateView(instance);
-  const rowStride = width * 4;
-  const stride = negativeStride ? -rowStride : rowStride;
-  const srcBits = negativeStride ? srcBase + BigInt((height - 1) * rowStride) : srcBase;
-  const dstBits = negativeStride ? dstBase + BigInt((height - 1) * rowStride) : dstBase;
-  putDib(view, 2048, srcBits, colorVa, stride, 32,
+  const srcRowStride = width * 4;
+  const dstRowStride = width * dstBytesPerPixel;
+  const srcStride = negativeStride ? -srcRowStride : srcRowStride;
+  const dstStride = negativeStride ? -dstRowStride : dstRowStride;
+  const srcBits = negativeStride ? srcBase + BigInt((height - 1) * srcRowStride) : srcBase;
+  const dstBits = negativeStride ? dstBase + BigInt((height - 1) * dstRowStride) : dstBase;
+  putDib(view, 2048, srcBits, colorVa, srcStride, 32,
          [16, 8, 0], [8, 8, 8], width, height);
-  putDib(view, 2176, dstBits, colorVa, stride, 32,
-         [16, 8, 0], [8, 8, 8], width, height);
+  const is565 = /blend_565/.test(exportName);
+  putDib(view, 2176, dstBits, colorVa, dstStride, dstBytesPerPixel * 8,
+         dstBytesPerPixel === 2
+           ? (is565 ? [11, 5, 0] : [10, 5, 0]) : [16, 8, 0],
+         dstBytesPerPixel === 2
+           ? (is565 ? [5, 6, 5] : [5, 5, 5]) : [8, 8, 8], width, height);
   const rect = new DataView(view.buffer, 2304, 16);
   rect.setInt32(0, 0, true); rect.setInt32(4, 0, true);
   rect.setInt32(8, width, true); rect.setInt32(12, height, true);
@@ -894,6 +905,8 @@ function prepareWineBlend(host, instance, width, height, exportName,
     srcBase,
     dstBase,
     byteLength,
+    srcByteLength,
+    dstByteLength,
     run: () => instance.exports[exportName](2176n, 2304n, 2048n, 2336n),
     runWith: (name) => instance.exports[name](2176n, 2304n, 2048n, 2336n),
     output: () => host.readGuest(dstBase, byteLength),
@@ -1000,6 +1013,24 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
       readsSource: true,
     },
     {
+      name: "blend_555",
+      mode: "mixed_width_16_32",
+      normal: "kwfex_wine_blend_555",
+      atomic: "kwfex_c1_atomic_blend_555",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "blend_565",
+      mode: "mixed_width_16_32",
+      normal: "kwfex_wine_blend_565",
+      atomic: "kwfex_c1_atomic_blend_565",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
       name: "blend_8888_src_alpha_255",
       mode: "src_alpha_255",
       normal: "kwfex_wine_blend_8888_src_alpha_255",
@@ -1073,9 +1104,9 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
   });
   const primeFixture = (host, prepared, readsSource) => {
     if (readsSource)
-      host.primeRange(prepared.srcBase, prepared.byteLength,
+      host.primeRange(prepared.srcBase, prepared.srcByteLength ?? prepared.byteLength,
                       { read: true, write: false });
-    host.primeRange(prepared.dstBase, prepared.byteLength,
+    host.primeRange(prepared.dstBase, prepared.dstByteLength ?? prepared.byteLength,
                     { read: true, write: true });
   };
   const run = (wasm, layout, isD, kernel, exportName, width, height,
@@ -1194,9 +1225,11 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
         const unbind = bindWarmTlb(host, instance);
         const prepared = kernel.prepare(host, instance, 256, 256, kernel.atomic,
                                         fixtureOptions(false));
-        const dstLastPage = (prepared.dstBase + BigInt(prepared.byteLength - 4096)) & ~PAGE_MASK;
+        const dstExtent = prepared.dstByteLength ?? prepared.byteLength;
+        const srcExtent = prepared.srcByteLength ?? prepared.byteLength;
+        const dstLastPage = (prepared.dstBase + BigInt(dstExtent - 4096)) & ~PAGE_MASK;
         const srcLastPage = kernel.readsSource
-          ? (prepared.srcBase + BigInt(prepared.byteLength - 4096)) & ~PAGE_MASK
+          ? (prepared.srcBase + BigInt(srcExtent - 4096)) & ~PAGE_MASK
           : 0n;
         const removedDstEntry = fault === "unmapped-dst"
           ? host.pages.get(dstLastPage) : null;
@@ -1209,17 +1242,17 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
         if (fault === "unmapped-dst") host.pages.delete(dstLastPage);
         if (fault === "unmapped-src") host.pages.delete(srcLastPage);
         if (kernel.readsSource && fault === "unmapped-src") {
-          host.primeRange(prepared.srcBase, prepared.byteLength - 4096,
+          host.primeRange(prepared.srcBase, srcExtent - 4096,
                           { read: true, write: false });
         } else if (kernel.readsSource) {
-          host.primeRange(prepared.srcBase, prepared.byteLength,
+          host.primeRange(prepared.srcBase, srcExtent,
                           { read: true, write: false });
         }
         if (fault === "unmapped-dst") {
-          host.primeRange(prepared.dstBase, prepared.byteLength - 4096,
+          host.primeRange(prepared.dstBase, dstExtent - 4096,
                           { read: true, write: true });
         } else {
-          host.primeRange(prepared.dstBase, prepared.byteLength,
+          host.primeRange(prepared.dstBase, dstExtent,
                           { read: true, write: true });
         }
         const before = snapshotGuestRange(host, prepared.dstBase,
@@ -1276,7 +1309,8 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
     variants: ["scalar", "simd"],
     widths: ["UP32", "UP64"],
     imports: 12,
-    kernels: 4,
+    kernels: 6,
+    kernel_entries: kernels.length,
     success_cases: rows,
     fault_cases: faultRows,
     fault_codes: expectedFaults,
@@ -1285,7 +1319,8 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
   };
   writeFileSync(`${outDir}/c1-atomic-wine-preflight-report.json`,
                 `${JSON.stringify(report, null, 2)}\n`);
-  console.log("KWFEX_C1_ATOMIC_WINE_PREFLIGHT=PASS kernels=4 kernel_entries=8 variants=scalar,simd widths=UP32,UP64 faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 imports=12 extract_lane=0 replace_lane=0 liveLinuxIntegration=false");
+  console.log(`KWFEX_C1_ATOMIC_WINE_PREFLIGHT=PASS kernels=6 kernel_entries=${kernels.length} variants=scalar,simd widths=UP32,UP64 faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 imports=12 extract_lane=0 replace_lane=0 liveLinuxIntegration=false`);
+  console.log("KWFEX_C1_MIXED_WIDTH_WINE=PASS functions=blend_555,blend_565 dst_bytes=2 src_bytes=4 min_element_capacity=1 widths=UP32,UP64 fault_before_write=1 bytes_mutated=0 dummy_writes=0 imports=12 liveLinuxIntegration=false");
   console.log("KWFEX_C1_WINE_AC_SRC_ALPHA=PASS modes=const_alpha,src_alpha_255,src_alpha_const widths=UP32,UP64 atomic_preflight=1 bytes_mutated=0 extract_lane=0 replace_lane=0 imports=12 pixel_math_changes=0 liveLinuxIntegration=false");
   console.log("KWFEX_C1_ATOMIC_WINE_PREFLIGHT_SPANS=PASS rect=256x256 pages=64 rw_probes_le_8=1 write_probes_le_4=1 max_span_pages=16");
   return report;
