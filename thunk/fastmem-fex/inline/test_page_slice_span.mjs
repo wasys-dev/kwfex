@@ -378,9 +378,9 @@ okC(emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT }, emitPageSli
 
 for (const [label, layout, isMem64] of [["up64", { ...DEFAULT_TLB_LAYOUT }, true], ["up32", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, false]]) {
   const h = new MockHost(isMem64, false, 64, null);
-  const vaCD = 0x80_0100_0000n, vaCS = 0x80_0200_0000n;
-  const vaAD = 0x80_0500_0000n, vaAS = 0x80_0600_0000n;
-  const vaSD = 0x80_0300_0000n, vaSS = 0x80_0400_0000n;
+  const vaCD = 0x80_0100_0000n, vaCS = 0x80_0110_0000n;
+  const vaAD = 0x80_0120_0000n, vaAS = 0x80_0130_0000n;
+  const vaSD = 0x80_0140_0000n, vaSS = 0x80_0150_0000n;
   const cD = h.allocContig(64), cS = h.allocContig(64);
   for (let p = 0; p < 64; p++) {
     h.mapPage(vaCD + BigInt(p) * PAGE_SIZE, cD + BigInt(p) * PAGE_SIZE, { write: true });
@@ -404,8 +404,8 @@ for (const [label, layout, isMem64] of [["up64", { ...DEFAULT_TLB_LAYOUT }, true
     h.mapPage(vaSS + BigInt(p) * PAGE_SIZE, ss, { write: false, fillByte: (p * 3) & 0xff });
   }
   /* Contract pages: code_flag on p=2, COW_RO on p=2, and 16-page overlap hazard (src = dst + 8 pages) */
-  const vaC1Code = 0x80_0700_0000n, vaC1Cow = 0x80_0800_0000n;
-  const vaOv16D = 0x80_0900_0000n, vaOv16S = 0x80_0a00_0000n;
+  const vaC1Code = 0x80_0160_0000n, vaC1Cow = 0x80_0170_0000n;
+  const vaOv16D = 0x80_0180_0000n, vaOv16S = 0x80_0190_0000n;
   const cfBase = h.allocContig(4), cwBase = h.allocContig(4), ov16Base = h.allocContig(24);
   for (let p = 0; p < 4; p++) {
     h.mapPage(vaC1Code + BigInt(p) * PAGE_SIZE, cfBase + BigInt(p) * PAGE_SIZE, { write: true, codeMarked: p === 2, fillByte: 0xaa });
