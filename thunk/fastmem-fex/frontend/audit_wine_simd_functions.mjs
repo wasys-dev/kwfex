@@ -19,6 +19,10 @@ const wineExports = [
   "kwfex_wine_blend_32",
   "kwfex_wine_blend_555",
   "kwfex_wine_blend_565",
+  "kwfex_wine_blend_555_src_alpha_255",
+  "kwfex_wine_blend_555_src_alpha_200",
+  "kwfex_wine_blend_565_src_alpha_255",
+  "kwfex_wine_blend_565_src_alpha_200",
   "kwfex_wine_blend_8888_src_alpha_255",
   "kwfex_wine_blend_8888_src_alpha_200",
   "kwfex_wine_blend_32_src_alpha_255",
@@ -111,8 +115,8 @@ for (const name of exports) {
   }
   if (name.startsWith("kwfex_wine_blend_8888") ||
       name.startsWith("kwfex_wine_blend_32") ||
-      name === "kwfex_wine_blend_555" ||
-      name === "kwfex_wine_blend_565") {
+      name.startsWith("kwfex_wine_blend_555") ||
+      name.startsWith("kwfex_wine_blend_565")) {
     assert(row.v128_loads > 0 && row.v128_stores > 0,
       `${name} must contain vector backing loads and stores`);
   }

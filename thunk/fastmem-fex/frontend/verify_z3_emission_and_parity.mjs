@@ -95,6 +95,14 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
       "kwfex_c1_atomic_blend_32",
       "kwfex_c1_atomic_blend_555",
       "kwfex_c1_atomic_blend_565",
+      "kwfex_wine_blend_555_src_alpha_255",
+      "kwfex_wine_blend_555_src_alpha_200",
+      "kwfex_wine_blend_565_src_alpha_255",
+      "kwfex_wine_blend_565_src_alpha_200",
+      "kwfex_c1_atomic_blend_555_src_alpha_255",
+      "kwfex_c1_atomic_blend_555_src_alpha_200",
+      "kwfex_c1_atomic_blend_565_src_alpha_255",
+      "kwfex_c1_atomic_blend_565_src_alpha_200",
       "kwfex_wine_blend_8888_src_alpha_255",
       "kwfex_wine_blend_8888_src_alpha_200",
       "kwfex_wine_blend_32_src_alpha_255",
@@ -238,9 +246,10 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
   const metadata = {
     schema: "kwfex.c1-c2-wine-mode-d.v1",
     variant,
-    z3_artifact_id: 18339111565,
-    z3_workflow_run_id: 52987605337,
-    z3_commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
+    z3_artifact_id: 18354705282,
+    z3_artifact_digest: "sha256:d5252913cbb956f3a767008028f08a598d7dd0034360d72aa405b35b9f8607bb",
+    z3_workflow_run_id: 53023772555,
+    z3_commit: "b80d899bb63dcd9bb602e99f951eced809b4105a",
     max_span_pages: 16,
     profile: "up64",
     backing_memory: {
@@ -1031,6 +1040,42 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
       readsSource: true,
     },
     {
+      name: "blend_555_src_alpha_255",
+      mode: "src_alpha_255",
+      normal: "kwfex_wine_blend_555_src_alpha_255",
+      atomic: "kwfex_c1_atomic_blend_555_src_alpha_255",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "blend_555_src_alpha_200",
+      mode: "src_alpha_const",
+      normal: "kwfex_wine_blend_555_src_alpha_200",
+      atomic: "kwfex_c1_atomic_blend_555_src_alpha_200",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "blend_565_src_alpha_255",
+      mode: "src_alpha_255",
+      normal: "kwfex_wine_blend_565_src_alpha_255",
+      atomic: "kwfex_c1_atomic_blend_565_src_alpha_255",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "blend_565_src_alpha_200",
+      mode: "src_alpha_const",
+      normal: "kwfex_wine_blend_565_src_alpha_200",
+      atomic: "kwfex_c1_atomic_blend_565_src_alpha_200",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
       name: "blend_8888_src_alpha_255",
       mode: "src_alpha_255",
       normal: "kwfex_wine_blend_8888_src_alpha_255",
@@ -1130,9 +1175,12 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
   for (const [variant, _bundle, layout, cWasm, dWasm] of variants) {
     const widthLabel = layout.backingMemType === "memory64" ? "UP64" : "UP32";
     for (const kernel of kernels) {
-      for (const [width, height, negativeStride] of [
+      const rectCases = [
         [64, 64, false], [256, 256, false], [64, 64, true], [256, 256, true],
-      ]) {
+      ];
+      if (kernel.name.startsWith("blend_"))
+        rectCases.push([63, 17, false], [63, 17, true]);
+      for (const [width, height, negativeStride] of rectCases) {
         const key = `${variant}:${widthLabel}:${kernel.name}:${width}:${height}:${negativeStride}`;
         let reference = cReferenceCache.get(key);
         if (!reference) {
@@ -1320,7 +1368,7 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
   writeFileSync(`${outDir}/c1-atomic-wine-preflight-report.json`,
                 `${JSON.stringify(report, null, 2)}\n`);
   console.log(`KWFEX_C1_ATOMIC_WINE_PREFLIGHT=PASS kernels=6 kernel_entries=${kernels.length} variants=scalar,simd widths=UP32,UP64 faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 imports=12 extract_lane=0 replace_lane=0 liveLinuxIntegration=false`);
-  console.log("KWFEX_C1_MIXED_WIDTH_WINE=PASS functions=blend_555,blend_565 dst_bytes=2 src_bytes=4 min_element_capacity=1 widths=UP32,UP64 fault_before_write=1 bytes_mutated=0 dummy_writes=0 imports=12 liveLinuxIntegration=false");
+  console.log("KWFEX_C1_MIXED_WIDTH_WINE=PASS functions=blend_555,blend_565 dst_bytes=2 src_bytes=4 modes=const_alpha,src_alpha_255,src_alpha_const odd_width=63 negative_stride=1 widths=UP32,UP64 fault_before_write=1 bytes_mutated=0 dummy_writes=0 imports=12 liveLinuxIntegration=false");
   console.log("KWFEX_C1_WINE_AC_SRC_ALPHA=PASS modes=const_alpha,src_alpha_255,src_alpha_const widths=UP32,UP64 atomic_preflight=1 bytes_mutated=0 extract_lane=0 replace_lane=0 imports=12 pixel_math_changes=0 liveLinuxIntegration=false");
   console.log("KWFEX_C1_ATOMIC_WINE_PREFLIGHT_SPANS=PASS rect=256x256 pages=64 rw_probes_le_8=1 write_probes_le_4=1 max_span_pages=16");
   return report;
@@ -2673,9 +2721,10 @@ const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
     pr: 115,
-    commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
-    artifact_id: 18339111565,
-    workflow_run_id: 52987605337,
+    commit: "b80d899bb63dcd9bb602e99f951eced809b4105a",
+    artifact_id: 18354705282,
+    artifact_digest: "sha256:d5252913cbb956f3a767008028f08a598d7dd0034360d72aa405b35b9f8607bb",
+    workflow_run_id: 53023772555,
     max_span_pages: 16,
     up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
     up64_layout_sha256: sha256(readFileSync(up64LayoutPath)),

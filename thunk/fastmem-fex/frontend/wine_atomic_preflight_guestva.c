@@ -73,6 +73,14 @@ extern void kwfex_wine_blend_555(const dib_info *, const RECT *,
                                  const dib_info *, const POINT *);
 extern void kwfex_wine_blend_565(const dib_info *, const RECT *,
                                  const dib_info *, const POINT *);
+extern void kwfex_wine_blend_555_src_alpha_255(const dib_info *, const RECT *,
+                                               const dib_info *, const POINT *);
+extern void kwfex_wine_blend_555_src_alpha_200(const dib_info *, const RECT *,
+                                               const dib_info *, const POINT *);
+extern void kwfex_wine_blend_565_src_alpha_255(const dib_info *, const RECT *,
+                                               const dib_info *, const POINT *);
+extern void kwfex_wine_blend_565_src_alpha_200(const dib_info *, const RECT *,
+                                               const dib_info *, const POINT *);
 extern void kwfex_wine_solid_32(const dib_info *, const RECT *, uint32_t);
 extern void kwfex_wine_copy_rect_32(const dib_info *, const RECT *,
                                     const dib_info *, const POINT *);
@@ -325,6 +333,62 @@ int32_t kwfex_c1_atomic_blend_565(const dib_info *dst, const RECT *rect,
   if (status < 0) return status;
   if (status == 0) return 0;
   kwfex_wine_blend_565(dst, rect, src, offset);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_555_src_alpha_255(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_555_src_alpha_255(dst, rect, src, offset);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_555_src_alpha_200(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_555_src_alpha_200(dst, rect, src, offset);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_565_src_alpha_255(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_565_src_alpha_255(dst, rect, src, offset);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_565_src_alpha_200(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_565_src_alpha_200(dst, rect, src, offset);
   return 0;
 }
 
