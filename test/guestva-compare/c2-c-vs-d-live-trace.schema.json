@@ -102,28 +102,87 @@
         },
         "additionalProperties": true
       }
-    }
+    },
+    "residentInstanceProfiles": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 2,
+      "description": "Optional fresh-versus-resident instance attribution; absent in the pinned 89c82ff2 trace.",
+      "items": {
+        "type": "object",
+        "required": ["profile", "counters", "timings", "events", "cases"],
+        "properties": {
+          "profile": { "enum": ["up32", "up64"] },
+          "counters": {
+            "type": "object",
+            "required": ["c", "d"],
+            "properties": {
+              "c": { "$ref": "#/$defs/armCounters" },
+              "d": { "$ref": "#/$defs/armCounters" }
+            },
+            "additionalProperties": true
+          },
+          "timings": {
+            "type": "object",
+            "required": ["checked", "inline"],
+            "properties": {
+              "checked": { "$ref": "#/$defs/timingPhases" },
+              "inline": { "$ref": "#/$defs/timingPhases" }
+            },
+            "additionalProperties": true
+          },
+          "events": {
+            "type": "object",
+            "required": ["checked", "inline"],
+            "properties": {
+              "checked": { "type": "array", "items": { "$ref": "#/$defs/dispatchEvent" } },
+              "inline": { "type": "array", "items": { "$ref": "#/$defs/dispatchEvent" } }
+            },
+            "additionalProperties": true
+          },
+          "cases": { "type": "object", "minProperties": 1 }
+        },
+        "additionalProperties": true
+      }
+    },
+    "additionalProperties": true
   },
   "$defs": {
     "armCounters": {
       "type": "object",
-      "required": ["dispatchAttempts", "dispatchCompleted", "guestAccessImports", "operationGuestAccessImports", "tlbBindingImports", "outputBytes", "readHits", "writeHits", "codeFlagDirectWriteViolations"],
+      "required": ["dispatchAttempts", "dispatchCompleted", "guestAccessImports", "operationGuestAccessImports", "outputBytes", "readHits", "writeHits", "codeFlagDirectWriteViolations"],
       "properties": {
         "dispatchAttempts": { "type": "integer", "minimum": 0 },
         "dispatchCompleted": { "type": "integer", "minimum": 0 },
         "guestAccessImports": { "type": "integer", "minimum": 0 },
         "operationGuestAccessImports": { "type": "integer", "minimum": 0 },
         "tlbBindingImports": { "type": "integer", "minimum": 0 },
+        "tlbBindingCallbacks": { "type": "integer", "minimum": 0 },
+        "operationTlbBindingCallbacks": { "type": "integer", "minimum": 0 },
+        "postOperationTlbBindingCallbacks": { "type": "integer", "minimum": 0 },
+        "tlbBaseQueries": { "type": "integer", "minimum": 0 },
+        "operationTlbBaseQueries": { "type": "integer", "minimum": 0 },
+        "postOperationTlbBaseQueries": { "type": "integer", "minimum": 0 },
+        "tlbPrebinds": { "type": "integer", "minimum": 0 },
+        "residentInstanceMode": { "type": "boolean" },
+        "residentInstanceCreates": { "type": "integer", "minimum": 0 },
+        "residentInstanceReuses": { "type": "integer", "minimum": 0 },
+        "residentInstanceEvictions": { "type": "integer", "minimum": 0 },
+        "reentrancyRejects": { "type": "integer", "minimum": 0 },
         "outputBytes": { "type": "integer", "minimum": 0 },
         "readHits": { "type": ["integer", "string"], "minimum": 0, "pattern": "^[0-9]+$" },
         "writeHits": { "type": ["integer", "string"], "minimum": 0, "pattern": "^[0-9]+$" },
         "codeFlagDirectWriteViolations": { "type": "integer", "minimum": 0 }
       },
+      "anyOf": [
+        { "required": ["tlbBindingImports"] },
+        { "required": ["tlbBindingCallbacks", "operationTlbBindingCallbacks", "postOperationTlbBindingCallbacks", "tlbBaseQueries", "operationTlbBaseQueries", "postOperationTlbBaseQueries", "tlbPrebinds"] }
+      ],
       "additionalProperties": true
     },
     "dispatchEvent": {
       "type": "object",
-      "required": ["mode", "profile", "ordinal", "operation", "occurrence", "operation_guest_access_imports", "tlb_binding_imports", "key_sha256", "status", "output_bytes", "output_sha256", "required_page_fault"],
+      "required": ["mode", "profile", "ordinal", "operation", "occurrence", "operation_guest_access_imports", "key_sha256", "status", "output_bytes", "output_sha256", "required_page_fault"],
       "properties": {
         "mode": { "enum": ["c", "d"] },
         "profile": { "enum": ["up32", "up64"] },
@@ -132,12 +191,23 @@
         "occurrence": { "type": "integer", "minimum": 1 },
         "operation_guest_access_imports": { "type": "integer", "minimum": 0 },
         "tlb_binding_imports": { "type": "integer", "minimum": 0 },
+        "tlb_binding_callbacks": { "type": "integer", "minimum": 0 },
+        "operation_tlb_binding_callbacks": { "type": "integer", "minimum": 0 },
+        "post_operation_tlb_binding_callbacks": { "type": "integer", "minimum": 0 },
+        "tlb_base_queries": { "type": "integer", "minimum": 0 },
+        "operation_tlb_base_queries": { "type": "integer", "minimum": 0 },
+        "post_operation_tlb_base_queries": { "type": "integer", "minimum": 0 },
+        "tlb_prebinds": { "type": "integer", "minimum": 0 },
         "key_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "status": { "type": "integer", "minimum": 0 },
         "output_bytes": { "type": "integer", "minimum": 0 },
         "output_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
         "required_page_fault": { "type": "boolean" }
       },
+      "anyOf": [
+        { "required": ["tlb_binding_imports"] },
+        { "required": ["tlb_binding_callbacks", "operation_tlb_binding_callbacks", "post_operation_tlb_binding_callbacks", "tlb_base_queries", "operation_tlb_base_queries", "post_operation_tlb_base_queries", "tlb_prebinds"] }
+      ],
       "additionalProperties": true
     },
     "smcWitness": {

@@ -70,6 +70,22 @@ jobs:
             "kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163" \
             "sha256:5c272275bcb4a0ac219362ea174418156c03ca4cce543a52e885e55d4327f052" \
             "$RUNNER_TEMP/guestva-pinned-c2"
+          download_pinned \
+            "52941771919" "18319927526" \
+            "guestva-marked-frontend-1b771609e1efa602767c5175a228028acaa0d363" \
+            "sha256:6e9b2f251f2594f46e90256517a3ec38514facf7734031b6f3d2b489e46a0ec6" \
+            "$RUNNER_TEMP/guestva-pinned-c1"
+          download_pinned \
+            "52943319505" "18321647074" \
+            "wine-win32u-live-inline-d-18600b9713165d64ca2649d070497e55d01b36e9" \
+            "sha256:f2f00378709f2ca32d866e2cf7f8da67e744d3c630b0b92c7fb79d87731dc8ff" \
+            "$RUNNER_TEMP/guestva-pinned-z2-live-wine"
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18319927526" \
+            --jq 'select(.size_in_bytes == 154648 and .workflow_run.head_sha == "70983d4816a44df8565019fb378415cea1170734") | .id' \
+            | grep -Fx '18319927526'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18321647074" \
+            --jq 'select(.size_in_bytes == 28416 and .workflow_run.head_sha == "8e0401e7521ab7f252ee4f9759c60dbdea20d50e") | .id' \
+            | grep -Fx '18321647074'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18316168022" \
             --jq 'select(.size_in_bytes == 15884317 and .workflow_run.head_sha == "89c82ff24aba989c79cc000a5c0b7e01ffe2d163") | .id' \
             | grep -Fx '18316168022'
@@ -77,6 +93,12 @@ jobs:
           [[ "${#c2_traces[@]}" -eq 1 ]]
           test -s "${c2_traces[0]}"
           echo "C2_TRACE_PATH=${c2_traces[0]}" >> "$GITHUB_ENV"
+          mapfile -t c1_reports < <(find "$RUNNER_TEMP/guestva-pinned-c1" -type f -name provenance-report.json -print)
+          [[ "${#c1_reports[@]}" -eq 1 ]]
+          test -s "${c1_reports[0]}"
+          mapfile -t z2_summaries < <(find "$RUNNER_TEMP/guestva-pinned-z2-live-wine" -type f -name live-wine-inline-d-summary.json -print)
+          [[ "${#z2_summaries[@]}" -eq 1 ]]
+          test -s "${z2_summaries[0]}"
           gh run view 52845864349 --repo wasys-dev/kwfex --log \
             | grep -Eo 'KWFEX_FT_CLOSED width=(32|64) arm=(stock|mixed|rewritten) code=0 kind=halt reason=halt' \
             > "$RUNNER_TEMP/guestva-pinned-fex/pinned-clean-halts.txt"
@@ -128,6 +150,7 @@ jobs:
           node --check test/guestva-compare/compare.mjs
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema"' test/guestva-compare/guestva-live-trace.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.schema.const == "kwfex-c-vs-d-live-trace/v1"' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
+          jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.residentInstanceProfiles.type == "array" and ( ."$defs".armCounters.anyOf | length == 2 ) and ( ."$defs".dispatchEvent.anyOf | length == 2 )' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .allOf[0]."$ref" == "./guestva-live-trace.schema.json" and .allOf[1].properties.arm.enum == ["A", "stock", "B", "C", "D0", "E"]' test/guestva-compare/z2-wine-live-candidate.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .allOf[0]."$ref" == "./guestva-live-trace.schema.json" and .allOf[1].properties.arm.enum == ["A", "stock", "B", "C", "D0", "E"]' test/guestva-compare/z2-wine-live-candidate.schema.json
           node test/guestva-compare/compare.mjs --candidate-contract-self-test
@@ -142,6 +165,8 @@ jobs:
             --candidate-manifest "$RUNNER_TEMP/guestva-candidates/artifact-manifest.json" \
             --c2-trace "$C2_TRACE_PATH" \
             --c2-artifact-dir "$RUNNER_TEMP/guestva-pinned-c2" \
+            --c1-frontend-dir "$RUNNER_TEMP/guestva-pinned-c1" \
+            --z2-live-wine-dir "$RUNNER_TEMP/guestva-pinned-z2-live-wine" \
             --out "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -r '
@@ -152,9 +177,11 @@ jobs:
             "Candidate groups: \(.candidateGroups | length)",
             "Complete nine-arm groups: \([.candidateGroups[] | select(.completeNineArmMatrix)] | length)",
             "Verified genuine live D records: \([.additionalCandidateArtifacts[] | select(.categories.D_genuineInlinePagedHits > 0)] | length)",
-            "Missing live D evidence: \(.missingLiveDEvidence)",
+            "Missing generic candidate D records: \(.missingGenericCandidateLiveDEvidence)",
             "Live C2 kernel inline-D trace: \(.c2TraceImport.liveC2KernelInlineD)",
-            "Live Wine Mode D: \(.c2TraceImport.liveWineModeD) (not established by the kernel microbenchmark)",
+            "Live Wine Mode D: \(.liveWineModeD) (five-call real PE smoke parity; not a full-game FPS or steady-state benchmark)",
+            "Separate fork-COW probe: \(.z2LiveWine.forkCowProbe.calls) logical calls; reported independently from PE timings",
+            "C1 marked frontend: structural-only, liveLinuxIntegration=\(.c1MarkedFrontend.liveLinuxIntegration), artifact \(.c1MarkedFrontend.artifactId)",
             "Prior incomparable C/D timing runs quarantined: \(.c2TraceImport.priorIncomparableRunsQuarantined | join(", "))",
             "C2 clean halt logs: \(.c2TraceImport.cleanHaltEvidence.count)/4",
             "Timing ratio is C elapsed divided by D elapsed (a value above 1 means D completed faster for that operation).",
@@ -165,6 +192,18 @@ jobs:
               "| \($p.profile) | \($t.op) | \($t.checkedTimedDispatches)/64 vs \($t.inlineTimedDispatches)/64 | \($t.checkedElapsedNs) | \($t.inlineElapsedNs) | \($t.checkedNsPerCall) | \($t.inlineNsPerCall) | \($t.checkedOverInlineRatio)x | \($t.outputParity) | \($p.counters.checked.operationGuestAccessImports) to \($p.counters.inline.operationGuestAccessImports) | \($p.counters.checked.bindingImports) to \($p.counters.inline.bindingImports) | \($p.counters.inline.readHits)/\($p.counters.inline.writeHits) | \($p.counters.checked.codeFlagDirectWriteViolations)/\($p.counters.inline.codeFlagDirectWriteViolations) |"),
             "",
             "C/D committed output bytes by profile: \([.c2TraceImport.profiles[] | "\(.profile)=\(.counters.checked.outputBytes)/\(.counters.inline.outputBytes)"] | join(", "))",
+            "Z2 PE smoke C/D0/Z3E/Z3E_WP imports: \(.z2LiveWine.peArms.c.guestAccessImports) to \(.z2LiveWine.peArms.d0.guestAccessImports) to \(.z2LiveWine.peArms.z3e.guestAccessImports) to \(.z2LiveWine.peArms.z3e_wp.guestAccessImports)",
+            "Z2 PE smoke C/D0/Z3E_WP dispatch ms: \(.z2LiveWine.peArms.c.totalDispatchMs) to \(.z2LiveWine.peArms.d0.totalDispatchMs) to \(.z2LiveWine.peArms.z3e_wp.totalDispatchMs)",
+            "",
+            "| Z2 real Wine PE arm | Calls | Dispatch ms | GuestVA imports | Read hits | Write hits | x86 fallback |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            (.z2LiveWine.peArms | to_entries[] | "| \(.key) | \(.value.wasmBlendCommits) | \(.value.totalDispatchMs) | \(.value.guestAccessImports) | \(.value.inlineReadHits // \"not instrumented\") | \(.value.inlineWriteHits // \"not instrumented\") | \(.value.x86FallbackCalls) |"),
+            "",
+            "| Separate fork-COW arm | Attempts | Commits | Page-fault unwinds | Same-RIP restarts | x86 fallback | Code-flag violations |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            (.z2LiveWine.forkCowProbe.arms | to_entries[] | "| \(.key) | \(.value.dispatchAttempts) | \(.value.wasmBlendCommits) | \(.value.pageFaultUnwinds) | \(.value.sameRipRestarts) | \(.value.x86FallbackCalls) | \(.value.codeFlagDirectWriteViolations) |"),
+            "",
+            "C2 binding counters are reported by bindingModel with callbacks, base queries, and prebinds kept separate from translation imports.",
             "Performance claims: disabled"
           ' "$RUNNER_TEMP/guestva-compare-report/report.json" | tee -a "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/guestva-compare-report/summary.md"
 
