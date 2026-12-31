@@ -7,7 +7,7 @@
  *   - funcs_8888.blend_rects / funcs_32.blend_rects (primitives.c)
  *   - funcs_8888.solid_rects (primitives.c)
  *   - funcs_8888.copy_rect   (primitives.c)
- *   - get_rop_codes          (bitblt.c — resolves the primitives.c import!)
+ *   - get_rop_codes          (objects.c:92 — resolves the primitives.c import!)
  *   - get_default_color_table (dib.c when cleanly linked; otherwise explicit Wasm import)
  *
  * ZERO pixel math here. ZERO fake success stubs.
@@ -190,7 +190,7 @@ uint32_t kwfex_dib_copy_rect_8888(
   return KWFEX_WINE_BLEND_OK;
 }
 
-/* 4. Real upstream get_rop_codes() from dlls/win32u/dibdrv/bitblt.c! */
+/* 4. Real upstream get_rop_codes() from dlls/win32u/dibdrv/objects.c:92! */
 static _Alignas(16) uint32_t g_lib_rop_out[4];
 
 __attribute__((visibility("default")))

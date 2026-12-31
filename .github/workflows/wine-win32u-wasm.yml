@@ -334,7 +334,7 @@ jobs:
 
           # Build native x86-64 GCC & Clang oracles from the EXACT SAME unmodified Wine 11.0 TUs!
           NAT_INC=(-I"$SRC/dibdrv-lib/config_native" -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" -I"$SRC")
-          NAT_SRC=("$WINE/dlls/win32u/dibdrv/primitives.c" "$WINE/dlls/win32u/dibdrv/bitblt.c" "$WINE/dlls/win32u/dib.c" "$SRC/dibdrv-lib/dibdrv_native_oracle.c")
+          NAT_SRC=("$WINE/dlls/win32u/dibdrv/primitives.c" "$WINE/dlls/win32u/dibdrv/objects.c" "$WINE/dlls/win32u/dib.c" "$SRC/dibdrv-lib/dibdrv_native_oracle.c")
           NAT_FLAGS=(-std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all)
           gcc "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/dibdrv_oracle_gcc"
           clang-22 "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/dibdrv_oracle_clang"

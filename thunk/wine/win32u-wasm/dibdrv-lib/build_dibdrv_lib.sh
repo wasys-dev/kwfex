@@ -171,7 +171,8 @@ if [[ -f "$OUT_DIR/obj/dib.o" ]]; then
   EXPORT_FLAGS+=(--export=kwfex_dib_get_default_color_table)
 fi
 
-"$WASM_LD" --no-entry --gc-sections --export-memory --allow-undefined \
+# Strictly NO --allow-undefined: proves ZERO external imports for linked multi-TU dibdrv ops!
+"$WASM_LD" --no-entry --gc-sections --export-memory \
   -z stack-size=65536 --initial-memory=2621440 \
   "${EXPORT_FLAGS[@]}" \
   "$OUT_DIR/obj/dibdrv_wasm_adapter.o" "$OUT_DIR/libwine_dibdrv.a" \

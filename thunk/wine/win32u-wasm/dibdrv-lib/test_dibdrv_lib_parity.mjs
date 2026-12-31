@@ -6,7 +6,7 @@
  *   1. funcs_8888.blend_rects & funcs_32.blend_rects (primitives.c, 8/8 cases incl. Z2 #112 live 49x51)
  *   2. funcs_8888.solid_rects (primitives.c, top-down + bottom-up + multi-rect + PATCOPY/PATINVERT)
  *   3. funcs_8888.copy_rect   (primitives.c, SRCCOPY/SRCINVERT/SRCAND, top-down + bottom-up)
- *   4. get_rop_codes          (bitblt.c:92 — resolves primitives.c import!)
+ *   4. get_rop_codes          (objects.c:92 — resolves primitives.c import! ROP2 1..16)
  *   5. get_default_color_table (dib.c:1067 — resolves primitives.c import!)
  *
  * ZERO fake success stubs: EVERY remaining unresolved Wasm import is bound to a loud throw!
@@ -203,15 +203,15 @@ for (let i = 0; i < copyCases.length; i++) {
   assert(got.equals(nat.data) && !got.equals(dstInit), `${tc.name}: copy_rect parity`);
 }
 
-/* ---------- 4. get_rop_codes (real dlls/win32u/dibdrv/bitblt.c:92!) ---------- */
-const rops = [0x00CC0020, 0x00F00021, 0x00660046, 0x00000042, 0x00FF0062, 0x00550009];
+/* ---------- 4. get_rop_codes (real dlls/win32u/dibdrv/objects.c:92 — ROP2 1..16!) ---------- */
+const rops = [1, 2, 4, 6, 7, 9, 11, 13, 15, 16];
 const ropResults = [];
 for (const rop of rops) {
   const nat = callNative([u32le(4), i32le(rop)]);
   ex.kwfex_dib_get_rop_codes(rop);
   const got = Buffer.from(new Uint8Array(ex.memory.buffer, ropOutPtr, 16));
-  assert(got.equals(nat.data), `get_rop_codes(0x${rop.toString(16)}) parity`);
-  ropResults.push(`0x${rop.toString(16)}`);
+  assert(got.equals(nat.data), `get_rop_codes(R2=${rop}) parity`);
+  ropResults.push(rop);
 }
 
 /* ---------- 5. get_default_color_table (real dlls/win32u/dib.c:1067!) ---------- */
@@ -229,6 +229,7 @@ if (typeof ex.kwfex_dib_get_default_color_table === "function") {
   }
 }
 
+assert(importsList.length === 0, `expected ZERO imports in multi-TU dibdrv wasm, got ${importsList.length}`);
 assert(invokedImports.length === 0, "executed multi-TU ops invoked zero unresolved external imports");
 const calls = ex.kwfex_dib_call_count() >>> 0;
 const expectedCalls = blendCases.length + solidCases.length + copyCases.length + rops.length + palResults.length;
@@ -246,7 +247,7 @@ const report = {
     "primitives.c:funcs_32.blend_rects",
     "primitives.c:funcs_8888.solid_rects",
     "primitives.c:funcs_8888.copy_rect",
-    "bitblt.c:get_rop_codes",
+    "objects.c:get_rop_codes",
     ...(palResults.length ? ["dib.c:get_default_color_table"] : []),
   ],
   checks,
