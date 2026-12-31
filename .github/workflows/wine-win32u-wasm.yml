@@ -1334,6 +1334,8 @@ jobs:
             --export=kwfex_z3e_color_matrix_32 \
             --export=kwfex_z3e_porter_duff_32 \
             --export=kwfex_z3e_rotate90_32 \
+            --export=kwfex_z3e_poly_span_fill_32 \
+            --export=kwfex_z3e_box_blur_3x3_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
@@ -1620,6 +1622,30 @@ jobs:
                   int32_t dy = cw ? x : (w - 1 - x);
                   int32_t dx = cw ? (h - 1 - y) : y;
                   dst[(size_t)dy * (size_t)h + (size_t)dx] = sr[x];
+                }
+              }
+              free(src);
+            } else if (mode == 7u) {
+              /* box_blur_3x3_32: exact (sum_9 + 4) / 9 clamp-to-edge RGBA box blur */
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) { free(dst); return 3; }
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) { free(src); free(dst); return 4; }
+              uint8_t *o = (uint8_t *)dst;
+              for (int32_t y = 0; y < h; ++y) {
+                for (int32_t x = 0; x < w; ++x) {
+                  uint32_t s[4] = {0, 0, 0, 0};
+                  for (int32_t dy = -1; dy <= 1; ++dy) {
+                    int32_t sy = y + dy;
+                    if (sy < 0) sy = 0; else if (sy >= h) sy = h - 1;
+                    for (int32_t dx = -1; dx <= 1; ++dx) {
+                      int32_t sx = x + dx;
+                      if (sx < 0) sx = 0; else if (sx >= w) sx = w - 1;
+                      const uint8_t *p = src + (size_t)sy * (size_t)s_stride + (size_t)sx * 4u;
+                      for (int c = 0; c < 4; ++c) s[c] += p[c];
+                    }
+                  }
+                  uint8_t *dp = o + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+                  for (int c = 0; c < 4; ++c) dp[c] = (uint8_t)((s[c] + 4u) / 9u);
                 }
               }
               free(src);
