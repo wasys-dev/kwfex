@@ -402,7 +402,8 @@ struct KwfexPassPluginLibraryInfo {
 };
 
 extern "C" LLVM_ATTRIBUTE_WEAK KwfexPassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {1, "KwfexGuestVaFrontend", LLVM_VERSION_STRING,
+  const uint32_t ApiVersion = LLVM_VERSION_MAJOR >= 22 ? 2 : 1;
+  return {ApiVersion, "KwfexGuestVaFrontend", LLVM_VERSION_STRING,
           [](PassBuilder &PB) {
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager &MPM,
