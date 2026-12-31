@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
-# Real x86-64 Wine 11.0 (db11d0fe / Kron4ek wow64) win32u DIB AlphaBlend live trace,
-# minimal opt-in function-table dispatch overlay, and H3 #111 Stage 1 (Mixed MM) +
-# Stage 2 (Scoped FastMem) resident Wasm end-to-end byte-exact parity CI (Z2).
+# Real x86-64 Wine 11.0 (db11d0fe / Kron4ek wow64) win32u DIB AlphaBlend:
+#   1. Contract & PE + ABI 10 provider + negative-safety probe build
+#   2. Host Wine 11.0 5-way live parity (regression gate)
+#   3. REAL unkernel ABI 10 UP64 Linux 3-mode live parity (#91 wow64 bundle 18270370386
+#      + #86 stock kernel64 18250663215 + isolated kwfex_wine_gva_* MM overlay +
+#      frozen H3 #111 18291548083 Stage 1 Mixed & honest Stage 2 FastMem eligibility probe)
 # Path-filtered pull_request + workflow_dispatch ONLY (no feature-branch push trigger).
 name: Z2 Wine 11 win32u AlphaBlend live trace & hook
 
@@ -31,13 +34,17 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Verify V1 wire contract layout (GCC + Clang -Werror -Wpedantic) & build PE + provider
+      - name: Verify V1 wire contract layout & build PE, providers, and GVA fault probe
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
             gcc clang g++-mingw-w64-x86-64-posix
           node --check test/wine-win32u-live/resident_wasm_server.mjs
+          node --check test/wine-win32u-live/abi10_host_bridge.mjs
+          node --check test/wine-win32u-live/run_abi10_up64.mjs
+          bash -n thunk/wine/win32u-thunk/wasm-ld-wine-export-wrapper.sh
+          python3 -m py_compile thunk/wine/win32u-thunk/abi10_overlay.py
           gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -I thunk/wine/win32u-thunk \
             test/wine-win32u-live/contract_check.c -o /tmp/cc_gcc
           /tmp/cc_gcc
@@ -54,8 +61,16 @@ jobs:
             -I thunk/wine/win32u-thunk \
             -o out/pe/libkwfex_wine_blend_provider.so \
             thunk/wine/win32u-thunk/win32u_blend_provider.c -lpthread
-          file out/pe/alphablend_probe.exe out/pe/libkwfex_wine_blend_provider.so
-          sha256sum out/pe/alphablend_probe.exe out/pe/libkwfex_wine_blend_provider.so | tee out/pe/SHA256SUMS
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/libkwfex_wine_blend_abi10_provider.so \
+            thunk/wine/win32u-thunk/win32u_blend_abi10_provider.c
+          gcc -std=c11 -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/gva_fault_probe \
+            test/wine-win32u-live/gva_fault_probe.c
+          file out/pe/*
+          sha256sum out/pe/* | tee out/pe/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
@@ -267,11 +282,365 @@ jobs:
             console.log(`Z2_WINE11_RESIDENT_WASM_5WAY_PARITY=PASS stage1_hits=${s1.hits} v8888=${s1.variant8888} v32=${s1.variant32} stage1_bridge_bytes=${s1.hostBridgeCopiedBytes} stage1_ms=${s1.totalDispatchMs} stage2_fm_hits=${s2.hostStats.fastmemSpanHits} stage2_wasm_copied_px=${s2.hostStats.copiedPixelBytes} stage2_bridge_bytes=${s2.hostBridgeCopiedBytes} stage2_ms=${s2.totalDispatchMs}`);
           '
 
+      - name: Upload built win32u.so overlay for ABI 10 UP64 job (reuse, zero duplicate compile)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-overlay-${{ github.sha }}
+          path: out/win32u-overlay
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Upload Wine 11.0 win32u 5-way live parity evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: wine-win32u-live-${{ github.sha }}
           path: out/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  abi10-up64-live:
+    needs: [contract-and-pe, wine11-live-trace]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      JOBS: '3'
+      BINARYEN_CORES: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/kwfex
+          ref: 7ea1185f44b91742163440ef03e5a167420c6adb
+          path: tooling
+          sparse-checkout: |
+            upstream.lock
+            upstream/build-cpu.sh
+            upstream/link.sh
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: '0.16.0'
+
+      - name: Verify pinned upstream artifacts (#86 stock, #91 wow64 bundle, #111 H3 Wasm)
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          df -h
+          mkdir -p out/evidence-abi10
+          gh api repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts \
+            --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a" and .expired == false) | .id' |
+            grep -Fx '18250663215'
+          gh api repos/wasys-dev/kwfex/actions/runs/52817083327/artifacts \
+            --jq '.artifacts[] | select(.id == 18270370386 and .name == "abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186" and .expired == false) | {id, size_in_bytes, digest}' |
+            tee out/evidence-abi10/pin-bundle-91.json
+          gh api repos/wasys-dev/kwfex/actions/runs/52874097074/artifacts \
+            --jq '.artifacts[] | select(.id == 18291548083 and .expired == false) | {id, name, size_in_bytes, digest}' |
+            tee out/evidence-abi10/pin-h3-111.json
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-overlay-${{ github.sha }}
+          path: inputs/win32u-overlay
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52874097074'
+          name: wine-win32u-alphablend-wasm-5b38420ae23e5acfad4cd0a144889aff8ec8a8a5
+          path: inputs/h3-wasm
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Verify #86 stock kernel64, #111 H3 Wasm, and #91 bundle manifest digests
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          (cd inputs/stock && sha256sum -c <<'SUMS'
+          53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  kernel64.wasm
+          SUMS
+          )
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          cp "$bdir/abi10-bundle-manifest.json" out/evidence-abi10/abi10-bundle-manifest.json
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (m.abi !== 10 || m.guestArch !== "x86_64") throw new Error("unexpected bundle manifest");
+            console.log(JSON.stringify({
+              abi: m.abi,
+              guestArch: m.guestArch,
+              unkernel: m.hostRuntime?.unkernelPin,
+              kernel: m.assets.kernel.sha256,
+              debianErofs: m.assets.debianErofs.sha256,
+              wineOpt: m.assets.wineOpt.sha256,
+              wineData: m.assets.wineData.sha256,
+            }, null, 2));
+          ' "$bdir/abi10-bundle-manifest.json" | tee out/evidence-abi10/bundle-91-summary.json
+          # Check disk usage & keep wine-data.img sparse before copying per VM.
+          ls -lh "$bdir/components/"
+          fallocate -d "$bdir/components/wine-data.img" 2>/dev/null || true
+          du -sh "$bdir/components/"* | tee out/evidence-abi10/bundle-91-sizes.txt
+          sha256sum inputs/h3-wasm/*.wasm inputs/win32u-overlay/win32u.so inputs/pe/* | tee out/evidence-abi10/inputs.sha256
+          # Verify critical small bundle components directly against manifest SHA-256.
+          for key in kernel debianErofs wineOpt; do
+            rel=$(jq -r ".assets.${key}.path" "$bdir/abi10-bundle-manifest.json")
+            exp=$(jq -r ".assets.${key}.sha256" "$bdir/abi10-bundle-manifest.json")
+            act=$(sha256sum "$bdir/$rel" | awk '{print $1}')
+            echo "digest $key: expected=$exp actual=$act"
+            test "$act" = "$exp"
+          done
+          df -h
+
+      - name: Install LLVM 22 and Linux build tools
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" |
+            grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22 \
+            llvm-22-dev libunwind-22-dev cmake ninja-build flex bison bc m4 \
+            binutils libelf-dev libssl-dev libxml2-dev libzstd-dev fakeroot cpio
+          echo '/usr/lib/llvm-22/bin' >> "$GITHUB_PATH"
+
+      - name: Configure isolated source and output paths
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          {
+            echo "UNKERNEL=$RUNNER_TEMP/unkernel-wine-abi10"
+            echo "OUT=$RUNNER_TEMP/up-wine-abi10-output"
+            echo "TOOLCHAIN=$RUNNER_TEMP/toolchain"
+          } >> "$GITHUB_ENV"
+
+      - name: Build disposable ABI 10 UP64 GuestVA transport (op=4 Wine win32u)
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          cp -a vendor/unkernel "$UNKERNEL"
+          python3 thunk/wine/win32u-thunk/abi10_overlay.py "$UNKERNEL"
+          prefix="$RUNNER_TEMP/kwemu-wine-abi10-prefix"
+          mkdir -p "$prefix" "$OUT/up"
+          (cd "$UNKERNEL" && zig build -j"$JOBS" \
+            -Dkwemu-x86=true -Dkwemu-jit=true -Dkwemu-atomics=false \
+            --prefix "$prefix")
+          install -m644 "$prefix/lib/libkwemu.a" "$OUT/up/libkwfex.a"
+          install -m644 "$UNKERNEL/include/kw_emu.h" "$OUT/up/kw_emu.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
+            -Wall -Wextra -Werror \
+            -c thunk/wine/win32u-thunk/abi10_wine_dispatch_shim.c \
+            -o "$RUNNER_TEMP/abi10_wine_dispatch_shim.o"
+          llvm-ar-22 r "$OUT/up/libkwfex.a" "$RUNNER_TEMP/abi10_wine_dispatch_shim.o"
+          llvm-ranlib-22 "$OUT/up/libkwfex.a"
+          cat > "$OUT/up/build.txt" <<'EOF'
+          unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          profile=up
+          zig=0.16.0
+          abi=10
+          x86=true
+          jit=true
+          atomics=false
+          wine_win32u_gva=1
+          EOF
+          (cd "$OUT/up" && sha256sum libkwfex.a kw_emu.h build.txt > SHA256SUMS)
+
+      - uses: actions/cache/restore@v4
+        id: linker
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: lld22-up-abi10-wine-win32u-${{ hashFiles('vendor/unkernel/kernel/patches/llvm/*.patch', 'scripts/hybrid/prepare-lld.sh') }}
+
+      - name: Prepare standalone linker & Wine export wrapper
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          bash scripts/hybrid/prepare-lld.sh
+          mkdir -p "$UNKERNEL/vendor/toolchain"
+          ln -sfn "$TOOLCHAIN/lld22/bin" "$UNKERNEL/vendor/toolchain/bin"
+          install -m755 thunk/wine/win32u-thunk/wasm-ld-wine-export-wrapper.sh \
+            "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper"
+          ln -sfn "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper" \
+            "$TOOLCHAIN/lld22/bin/wasm-ld"
+          echo "KWFEX_REAL_WASM_LD=$TOOLCHAIN/lld22/bin/lld" >> "$GITHUB_ENV"
+
+      - uses: actions/cache/save@v4
+        if: steps.linker.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: ${{ steps.linker.outputs.cache-primary-key }}
+
+      - name: Link the ABI 10 UP64 kernel64.wasm with opt-in kwfex_wine_gva_* exports
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          host_bin="$UNKERNEL/vendor/toolchain/host-bin"
+          host_ld="$(command -v ld)"
+          host_lld="$(command -v ld.lld-22 || command -v ld.lld)"
+          host_cc="$(command -v gcc)"
+          mkdir -p "$host_bin"
+          ln -sfn "$host_ld" "$host_bin/ld"
+          ln -sfn "$host_lld" "$host_bin/ld.lld"
+          wrapper_dir="$RUNNER_TEMP/kwfex-host-tools"
+          mkdir -p "$wrapper_dir"
+          printf '#!/bin/sh\nexec %s -B%s/ "$@"\n' "$host_cc" "$host_bin" > "$wrapper_dir/gcc"
+          chmod +x "$wrapper_dir/gcc"
+          export PATH="$wrapper_dir:$host_bin:$PATH"
+          export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
+          export HOSTLD="$host_ld"
+          bash tooling/upstream/link.sh up
+          sha256sum "$OUT/up/kernel64.wasm" | tee out/evidence-abi10/candidate-kernel64.sha256
+          node -e '
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+            const ex = new Set(WebAssembly.Module.exports(mod).map((e) => e.name));
+            const req = [
+              "kwfex_wine_stage_ptr_v1", "kwfex_wine_stage_cap_v1",
+              "kwfex_wine_page_info_buf_v1", "kwfex_wine_gva_reset_v1",
+              "kwfex_wine_gva_copy_from_v1", "kwfex_wine_gva_copy_to_v1",
+              "kwfex_wine_gva_check_write_v1", "kwfex_wine_gva_page_info_v1",
+              "kwfex_wine_gva_read_calls_v1", "kwfex_wine_gva_write_calls_v1",
+              "kwfex_wine_gva_fault_calls_v1", "kwfex_wine_gva_read_bytes_v1",
+              "kwfex_wine_gva_write_bytes_v1",
+            ];
+            const missing = req.filter((n) => !ex.has(n));
+            if (missing.length) throw new Error("missing exports: " + missing.join(", "));
+            console.log(`Z2_ABI10_WINE_KERNEL_EXPORTS=PASS count=${req.length}`);
+          ' "$OUT/up/kernel64.wasm"
+
+      - name: Boot 3 live ABI 10 UP64 Linux VMs (stock, opt-in mixed, honest fastmem_probe) & assert parity + halt 0
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/abi10-vm-work"
+          mkdir -p "$wdir"
+
+          echo "=== MODE A: STOCK (unmodified #86 kernel64.wasm + unmodified #91 wow64 win32u.so) ==="
+          node --experimental-strip-types test/wine-win32u-live/run_abi10_up64.mjs \
+            --mode stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-abi10" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe"
+
+          echo "=== MODE B: OPT-IN MIXED MM (kwfex_wine_gva_* + H3 #111 Stage 1 + gva_fault_probe) ==="
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_host_bridge.mjs" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-wasm" \
+          KWFEX_WINE_MODE_LABEL="mixed" \
+          KWFEX_WINE_STATS_OUT="$PWD/out/evidence-abi10/mixed-stats.json" \
+          node --experimental-strip-types test/wine-win32u-live/run_abi10_up64.mjs \
+            --mode mixed \
+            --kernel "$OUT/up/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-abi10" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+            --overlay-win32u "$PWD/inputs/win32u-overlay/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_abi10_provider.so" \
+            --gva-probe "$PWD/inputs/pe/gva_fault_probe"
+
+          echo "=== MODE C: HONEST SCOPED FASTMEM ELIGIBILITY PROBE (real Linux PTE contiguity + Stage 1 fallback) ==="
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_host_bridge.mjs" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-wasm" \
+          KWFEX_WINE_MODE_LABEL="fastmem_probe" \
+          KWFEX_WINE_STATS_OUT="$PWD/out/evidence-abi10/fastmem_probe-stats.json" \
+          node --experimental-strip-types test/wine-win32u-live/run_abi10_up64.mjs \
+            --mode fastmem_probe \
+            --kernel "$OUT/up/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-abi10" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+            --overlay-win32u "$PWD/inputs/win32u-overlay/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_abi10_provider.so"
+
+          echo "=== 3-MODE BYTE-EXACT PARITY, HIT COUNTS, FAULT CHECKS & CLEAN HALT 0 ==="
+          diff -u out/evidence-abi10/stock-stdout.txt out/evidence-abi10/mixed-stdout.txt
+          diff -u out/evidence-abi10/stock-stdout.txt out/evidence-abi10/fastmem_probe-stdout.txt
+          mixed_wine_hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-abi10/mixed-stderr.txt)
+          fm_wine_hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-abi10/fastmem_probe-stderr.txt)
+          echo "mixed_wine_hits=$mixed_wine_hits fm_wine_hits=$fm_wine_hits"
+          test "$mixed_wine_hits" -eq 5
+          test "$fm_wine_hits" -eq 5
+          node -e '
+            const fs = require("fs");
+            const sm = JSON.parse(fs.readFileSync("out/evidence-abi10/mixed-stats.json", "utf8"));
+            const sf = JSON.parse(fs.readFileSync("out/evidence-abi10/fastmem_probe-stats.json", "utf8"));
+            for (const m of ["stock", "mixed", "fastmem_probe"]) {
+              const ex = JSON.parse(fs.readFileSync(`out/evidence-abi10/${m}-exit.json`, "utf8"));
+              if (ex.code !== 0 || ex.kind !== "halt" || ex.reason !== "halt") {
+                throw new Error(`bad exit tuple for ${m}: ${JSON.stringify(ex)}`);
+              }
+            }
+            if (sm.variant32 !== 1 || sm.variant8888 < 38 || sm.faults < 2) {
+              throw new Error("mixed mode unexpected counts: " + JSON.stringify(sm));
+            }
+            if (
+              sf.calls !== 5 || sf.hits !== 5 || sf.variant8888 !== 4 || sf.variant32 !== 1 ||
+              sf.fastmemProbeCalls !== 5 || sf.fastmemSpanHits !== 0 ||
+              sf.mixedStagedFallbacks !== 5 || sf.fastmemDirectViewAvailable !== false
+            ) {
+              throw new Error("fastmem_probe unexpected counts: " + JSON.stringify(sf));
+            }
+            console.log(`Z2_ABI10_UP64_WINE11_3MODE_PARITY=PASS mixed_hits=${sm.hits} mixed_v8888=${sm.variant8888} mixed_v32=${sm.variant32} mixed_faults=${sm.faults} mixed_high_va=${sm.highVaCalls} fm_probes=${sf.fastmemProbeCalls} fm_hits=${sf.fastmemSpanHits} fm_mixed_fb=${sf.mixedStagedFallbacks} fm_direct_view=${sf.fastmemDirectViewAvailable} fm_ms=${sf.totalDispatchMs} vm_halts=3/3`);
+          ' | tee out/evidence-abi10/summary-banner.txt
+          cat out/evidence-abi10/mixed-gva-probe.log
+          cat out/evidence-abi10/fastmem_probe-stats.json
+
+      - name: Upload live ABI 10 UP64 3-mode Wine 11.0 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-abi10-up64-${{ github.sha }}
+          path: out/evidence-abi10
           retention-days: 14
           if-no-files-found: warn
