@@ -26,12 +26,12 @@ jobs:
       UNKERNEL_PIN: '242405bba3ba617b63044c03e6d7d8ce53bf82f1'
       PR96_PIN: '68c381dad47320701a1bb7d0bb6f439f4e0dc3b0'
       TOOLING_PIN: '7ea1185f44b91742163440ef03e5a167420c6adb'
-      Z3_RUN_PIN: '52953312697'
-      Z3_RUN_MERGE_PIN: '66008a5d662939997491c5dd16be8104b0417914'
-      Z3_ADAPTER_RUN_PIN: '52953312714'
-      Z3_ARTIFACT_ID: '18325610363'
-      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-c23b22cdca6e3d63bb5c9e127b3fcd0c075f16da'
-      Z3_ARTIFACT_DIGEST: 'sha256:b9e60282c63f96cb8b2c809bf43250086c52c1d002996a7646cfdb6599d3ce74'
+      Z3_RUN_PIN: '52956291865'
+      Z3_RUN_MERGE_PIN: '0bf5368253d92c24eeb7bfbc68bc820405507337'
+      Z3_ADAPTER_RUN_PIN: '52956291859'
+      Z3_ARTIFACT_ID: '18325563472'
+      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-c06ebe4198805c560467a3dcade64912d2662f6d'
+      Z3_ARTIFACT_DIGEST: 'sha256:d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,8 +84,8 @@ jobs:
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_ADAPTER_RUN_PIN" \
             --jq '.conclusion' | grep -Fx success
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN/artifacts" \
-            --jq '.artifacts[] | select(.id == 18325610363 and .name == "thunk-fastmem-inline-c23b22cdca6e3d63bb5c9e127b3fcd0c075f16da") | .digest' |
-            grep -Fx 'sha256:b9e60282c63f96cb8b2c809bf43250086c52c1d002996a7646cfdb6599d3ce74'
+            --jq ".artifacts[] | select(.id == $Z3_ARTIFACT_ID and .name == \"$Z3_ARTIFACT_NAME\") | .digest" |
+            grep -Fx "$Z3_ARTIFACT_DIGEST"
           gh api "repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts" \
             --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a") | .id' |
             grep -Fx '18250663215'
@@ -109,8 +109,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52953312697'
-          name: thunk-fastmem-inline-c23b22cdca6e3d63bb5c9e127b3fcd0c075f16da
+          run-id: '52956291865'
+          name: thunk-fastmem-inline-c06ebe4198805c560467a3dcade64912d2662f6d
           path: inputs/z3
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
@@ -383,6 +383,38 @@ jobs:
               echo "KWFEX_INLINE_CLOSED width=$width arm=$reuse_arm resident=1 code=0 kind=halt reason=halt"
             done
           done
+          for quiet_mode in c d; do
+            if [[ "$quiet_mode" == c ]]; then
+              quiet_module="$PWD/inputs/z3/out/pr92_mode_c.wasm"
+              quiet_initrd="$RUNNER_TEMP/init-1.cpio"
+              quiet_arm=checked
+            else
+              quiet_module="$PWD/results/pr92_mode_d-up64.wasm"
+              quiet_initrd="$RUNNER_TEMP/init-2.cpio"
+              quiet_arm=inline
+            fi
+            quiet_log="results/boot-64-$quiet_arm-resident-quiet"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE="$quiet_mode" \
+            KWFEX_INLINE_REUSE_INSTANCE=1 \
+            KWFEX_INLINE_QUIET_TIMING=1 \
+            KWFEX_INLINE_PROFILE=up64 \
+            KWFEX_INLINE_MODULE_PATH="$quiet_module" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel64.wasm" --cpus 1 \
+              --initrd "$quiet_initrd" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$quiet_log.out" 2>"$quiet_log.err" || {
+                tail -n 100 "$quiet_log.out" "$quiet_log.err"
+                exit 1
+              }
+            cat "$quiet_log.err" >> "$quiet_log.out"
+            grep -F "KWFEX_FT_LIVE_PASS arm=$quiet_arm " "$quiet_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$quiet_log.out"
+            grep -F "KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=$quiet_mode profile=up64 " \
+              "$quiet_log.out"
+            echo "KWFEX_INLINE_CLOSED width=64 arm=$quiet_arm resident=1 quiet=1 code=0 kind=halt reason=halt"
+          done
           node thunk/fastmem-fex/kwemu-inline/verify_live.mjs \
             results/boot-64-checked.out results/boot-64-inline.out \
             results/boot-32-checked.out results/boot-32-inline.out \
@@ -391,7 +423,11 @@ jobs:
             results/boot-64-inline-resident.out \
             results/boot-32-checked-resident.out \
             results/boot-32-inline-resident.out | tee results/c-vs-d-summary.txt
+          node thunk/fastmem-fex/kwemu-inline/verify_quiet_timing.mjs \
+            results/boot-64-checked-resident-quiet.out \
+            results/boot-64-inline-resident-quiet.out | tee results/quiet-timing-summary.txt
           cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/quiet-timing-summary.txt >> "$GITHUB_STEP_SUMMARY"
           sha256sum inputs/stock/kernel*.wasm inputs/z3/out/pr92_raw.wasm \
             inputs/z3/out/pr92_mode_c.wasm results/pr92_mode_c-*.wasm \
             results/pr92_mode_d-*.wasm results/candidate-kernel*.wasm \

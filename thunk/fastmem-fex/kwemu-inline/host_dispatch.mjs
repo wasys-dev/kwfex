@@ -16,6 +16,12 @@ const reuseInstanceSetting = process.env.KWFEX_INLINE_REUSE_INSTANCE ?? '0';
 assert.ok(reuseInstanceSetting === '0' || reuseInstanceSetting === '1',
   'KWFEX_INLINE_REUSE_INSTANCE must be 0 or 1');
 const reuseInstance = reuseInstanceSetting === '1';
+const quietTimingSetting = process.env.KWFEX_INLINE_QUIET_TIMING ?? '0';
+assert.ok(quietTimingSetting === '0' || quietTimingSetting === '1',
+  'KWFEX_INLINE_QUIET_TIMING must be 0 or 1');
+const quietTimingEnabled = quietTimingSetting === '1';
+assert.ok(!quietTimingEnabled || reuseInstance,
+  'quiet timing requires the resident-instance path');
 
 const moduleBytes = readFileSync(modulePath);
 const moduleSha256 = createHash('sha256').update(moduleBytes).digest('hex');
@@ -178,6 +184,11 @@ const stats = {
   diagnosticOverheadNs: 0n,
   otherHostNs: 0n,
   tlbPrebindHostNs: 0n,
+  privateSnapshotPagesChecked: 0,
+  privateSnapshotPagesRestored: 0,
+  privateSnapshotBytesRestored: 0,
+  privateSnapshotFullChecks: 0,
+  quietTimingDispatches: 0,
   tlbPrebinds: 0,
   tlbBindingCallbacks: 0,
   operationTlbBindingCallbacks: 0,
@@ -207,10 +218,34 @@ const stats = {
   codeFlagDirectWriteViolations: 0,
   crossPageOps: 0n,
   overflowFaults: 0n,
+  pageSliceHits: 0n,
+  pageSliceMisses: 0n,
 };
 let residentInstance = null;
 const dispatchKeys = new Map();
 const dispatchEvents = [];
+const quietTimingProof = Object.fromEntries([1, 2].map((op) => [String(op), {
+  dispatches: 0,
+  completed: 0,
+  lastOccurrence: 0,
+  outputBytes: 0,
+  outputSha256: null,
+  operationGuestAccessImports: 0,
+  postOperationGuestAccessImports: 0,
+  operationTlbBindingCallbacks: 0,
+  operationTlbBaseQueries: 0,
+  tlbPrebinds: 0,
+  readHits: 0n,
+  writeHits: 0n,
+  pageSliceHits: 0n,
+  pageSliceMisses: 0n,
+  dispatchWallNs: 0n,
+  wasmExecNs: 0n,
+  instanceSetupNs: 0n,
+  diagnosticOverheadNs: 0n,
+  otherHostNs: 0n,
+  tlbPrebindHostNs: 0n,
+}]));
 const guestAccessNames = new Set([
   'kwfex_gva_load_u8_v1', 'kwfex_gva_load_u16_v1',
   'kwfex_gva_load_u32_v1', 'kwfex_gva_load_u64_v1',
@@ -574,6 +609,18 @@ function instantiateOrReuse(kernel, memory, cpu) {
       'resident module must export its private memory');
     const privateBuffer = privateMemory.buffer;
     const privateBytes = new Uint8Array(privateBuffer);
+    const privateSnapshot = privateBytes.slice();
+    const privateBufferView = Buffer.from(privateBuffer);
+    const privateSnapshotBuffer = Buffer.from(privateSnapshot.buffer,
+      privateSnapshot.byteOffset, privateSnapshot.byteLength);
+    const privatePages = [];
+    for (let offset = 0; offset < privateBytes.byteLength; offset += 4096) {
+      const end = Math.min(offset + 4096, privateBytes.byteLength);
+      privatePages.push({
+        current: privateBufferView.subarray(offset, end),
+        initial: privateSnapshotBuffer.subarray(offset, end),
+      });
+    }
     residentInstance = {
       kernel,
       cpu,
@@ -586,7 +633,11 @@ function instantiateOrReuse(kernel, memory, cpu) {
       privateMemory,
       privateBuffer,
       privateBytes,
-      privateSnapshot: privateBytes.slice(),
+      privateDataView: new DataView(privateBuffer),
+      privateBufferView,
+      privateSnapshot,
+      privateSnapshotBuffer,
+      privatePages,
     };
     stats.residentInstanceCreates++;
     return body;
@@ -600,9 +651,24 @@ function instantiateOrReuse(kernel, memory, cpu) {
   const privateBytes = cached.privateBytes;
   assert.equal(privateBytes.byteLength, cached.privateSnapshot.byteLength,
     'resident private memory changed size during dispatch reset');
-  // Retain a full deterministic private-memory reset; no dirty-window
-  // assumption is made about guest writes between dispatches.
-  privateBytes.set(cached.privateSnapshot);
+  // Check every byte against the retained full snapshot. Only pages that
+  // actually differ are copied back, and each copied page is checked again.
+  // The final whole-buffer comparison preserves an explicit full-snapshot
+  // equivalence assertion; no guest dirty-window assumption is used.
+  for (const page of cached.privatePages) {
+    stats.privateSnapshotPagesChecked++;
+    if (!page.current.equals(page.initial)) {
+      page.current.set(page.initial);
+      stats.privateSnapshotPagesRestored++;
+      stats.privateSnapshotBytesRestored += page.current.byteLength;
+      assert.ok(page.current.equals(page.initial),
+        'resident private-memory page did not restore to its snapshot');
+    }
+  }
+  assert.equal(Buffer.compare(cached.privateBufferView,
+    cached.privateSnapshotBuffer), 0,
+  'resident private-memory full-snapshot verification failed');
+  stats.privateSnapshotFullChecks++;
   stats.residentInstanceReuses++;
   return cached.body;
 }
@@ -611,12 +677,24 @@ function collectInlineStats(exports) {
   if (mode !== 'd') return null;
   const values = [0, 1, 2, 3, 4, 5].map((index) =>
     u64(exports.kwfex_inline_stats(index)));
+  const optionalStat = (index) => {
+    try {
+      return u64(exports.kwfex_inline_stats(index));
+    } catch (error) {
+      if (index === 8 || index === 9) return 0n;
+      throw error;
+    }
+  };
+  const pageSliceHits = optionalStat(8);
+  const pageSliceMisses = optionalStat(9);
   stats.readHits += values[0];
   stats.writeHits += values[1];
   stats.slowFills += values[2];
   stats.codeSlowWrites += values[3];
   stats.crossPageOps += values[4];
   stats.overflowFaults += values[5];
+  stats.pageSliceHits += pageSliceHits;
+  stats.pageSliceMisses += pageSliceMisses;
   return {
     read_hits: values[0].toString(),
     write_hits: values[1].toString(),
@@ -624,17 +702,23 @@ function collectInlineStats(exports) {
     code_slow_writes: values[3].toString(),
     cross_page_ops: values[4].toString(),
     overflow_faults: values[5].toString(),
+    page_slice_hits: pageSliceHits.toString(),
+    page_slice_misses: pageSliceMisses.toString(),
   };
 }
 
-function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
+function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op,
+  { quietTimed = false, hashOutput = true } = {}) {
   const outputBase = toIndex(bodyExports.kwfex_ft_out_base(), 'private output base');
   const capacity = bodyExports.kwfex_ft_out_cap() >>> 0;
   assert.ok(capacity >= 64 && capacity <= 0x100000,
     'unexpected private result capacity');
-  const bodyBytes = new Uint8Array(bodyExports.memory.buffer);
-  const bodyView = new DataView(bodyBytes.buffer, bodyBytes.byteOffset,
-    bodyBytes.byteLength);
+  const cached = reuseInstance && residentInstance?.body.exports === bodyExports
+    ? residentInstance : null;
+  const bodyBytes = cached?.privateBytes ??
+    new Uint8Array(bodyExports.memory.buffer);
+  const bodyView = cached?.privateDataView ?? new DataView(bodyBytes.buffer,
+    bodyBytes.byteOffset, bodyBytes.byteLength);
   assert.ok(outputBase + 64 <= bodyBytes.length,
     'private result header outside private memory');
   const committed = bodyView.getUint32(outputBase, true);
@@ -666,7 +750,12 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
     return packed(GUEST_FAULT, 0);
   // Hash the exact private bytes just staged and synchronously committed by
   // copy_to_v1. resultVa is a guest VA, not an offset into memory.buffer.
-  active.outputSha256 = createHash('sha256').update(outputSlice).digest('hex');
+  if (hashOutput)
+    active.outputSha256 = createHash('sha256').update(outputSlice).digest('hex');
+  if (quietTimed) {
+    stats.outputBytes += outputBytes;
+    return packed(0, outputBytes);
+  }
 
   // The frozen #92 export is used identically in C and D to exercise a real
   // guest write/read. The output has already committed; the test's mapped
@@ -788,6 +877,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const key = `${op >>> 0}:${address(a0)}:${address(a1)}:${address(a2)}:${address(a3)}:${address(a4)}:${address(a5)}:${address(resultVa)}`;
   const occurrence = (dispatchKeys.get(key) ?? 0) + 1;
   dispatchKeys.set(key, occurrence);
+  const quietTimed = quietTimingEnabled && (op >>> 0) >= 1 &&
+    (op >>> 0) <= 2 && occurrence >= 2 && occurrence <= 65;
   const accessImportsBefore = stats.guestAccessImports;
   const bindingCallbacksBefore = stats.tlbBindingCallbacks;
   const baseQueriesBefore = stats.tlbBaseQueries;
@@ -812,7 +903,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       }
       body = instantiateOrReuse(kernel, memory, cpu);
       body.exports.kwfex_guestva_reset_fault();
-      if (mode === 'd') body.exports.kwfex_inline_reset_stats();
+      if (mode === 'd' && (!quietTimed || occurrence === 2))
+        body.exports.kwfex_inline_reset_stats();
     } finally {
       const setupElapsed = process.hrtime.bigint() - setupStarted;
       const setupWasmElapsed = active.wasmExecNs - setupWasmBefore;
@@ -860,10 +952,15 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       stats.statusFailures++;
       result = packed(status, 0);
     } else {
-      result = writeOutput(kernel, memory, cpu, resultVa, body.exports, op >>> 0);
+      result = writeOutput(kernel, memory, cpu, resultVa, body.exports,
+        op >>> 0, { quietTimed, hashOutput: !quietTimed || occurrence === 65 });
     }
-    const inlineCall = collectInlineStats(body.exports);
+    const inlineCall = quietTimed && occurrence < 65
+      ? null : collectInlineStats(body.exports);
     const pendingFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+    if (quietTimed)
+      assert.equal(pendingFault, 0,
+        `quiet timed operation ${op >>> 0} unexpectedly requested a Linux page-fault restart`);
     const faultAddress = pendingFault === 1
       ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
     const faultAccess = pendingFault === 1
@@ -873,18 +970,22 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       process.stderr.write(
         `KWFEX_INLINE_REQUIRED_FAULT mode=${mode} profile=${profile} op=${op >>> 0} occurrence=${occurrence} va=0x${faultAddress.toString(16)} access=${faultAccess}\n`);
     }
-    const resolver = {
+    const resolver = quietTimed ? {
+      reads: 0n, writes: 0n, faults: 0n, readBytes: 0n, writeBytes: 0n,
+    } : {
       reads: u64(kernel.kwfex_gva_read_calls_v1()),
       writes: u64(kernel.kwfex_gva_write_calls_v1()),
       faults: u64(kernel.kwfex_gva_fault_calls_v1()),
       readBytes: u64(kernel.kwfex_gva_read_bytes_v1()),
       writeBytes: u64(kernel.kwfex_gva_write_bytes_v1()),
     };
-    stats.resolverReads += resolver.reads;
-    stats.resolverWrites += resolver.writes;
-    stats.resolverFaults += resolver.faults;
-    stats.resolverReadBytes += resolver.readBytes;
-    stats.resolverWriteBytes += resolver.writeBytes;
+    if (!quietTimed) {
+      stats.resolverReads += resolver.reads;
+      stats.resolverWrites += resolver.writes;
+      stats.resolverFaults += resolver.faults;
+      stats.resolverReadBytes += resolver.readBytes;
+      stats.resolverWriteBytes += resolver.writeBytes;
+    }
     const dispatchStatus = Number(result & 0xffffffffn);
     const dispatchOutputBytes = Number(result >> 32n);
     const guestAccessImports = stats.guestAccessImports - accessImportsBefore;
@@ -903,7 +1004,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       stats.dispatchCompleted++;
     const outputSha256 = dispatchStatus === 0 ? active.outputSha256 : null;
     if (dispatchStatus === 0)
-      assert.match(outputSha256 ?? '', /^[0-9a-f]{64}$/,
+      assert.ok(quietTimed || /^[0-9a-f]{64}$/.test(outputSha256 ?? ''),
         'successful guest output lacks a committed-byte digest');
     const diagnosticBeforeUnbindNs = process.hrtime.bigint() - diagnosticStarted;
     if (unbindTlb) {
@@ -912,7 +1013,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       timedWasmExec(() => unbind());
     }
     const traceRecordStarted = process.hrtime.bigint();
-    const event = {
+    const event = quietTimed ? null : {
       mode,
       profile,
       ordinal: stats.dispatchAttempts,
@@ -952,9 +1053,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       } : null,
       smc_witness: active.smcWitness,
     };
-    dispatchEvents.push(event);
     const diagnosticOverheadNs = diagnosticBeforeUnbindNs +
-      (process.hrtime.bigint() - traceRecordStarted);
+      (quietTimed ? 0n : process.hrtime.bigint() - traceRecordStarted);
     const dispatchWallNs = process.hrtime.bigint() - dispatchStarted;
     const otherHostNs = dispatchWallNs - active.wasmExecNs -
       active.instanceSetupNs - diagnosticOverheadNs;
@@ -965,15 +1065,46 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     stats.instanceSetupNs += active.instanceSetupNs;
     stats.diagnosticOverheadNs += diagnosticOverheadNs;
     stats.otherHostNs += otherHostNs;
-    Object.assign(event, {
-      dispatch_wall_ns: dispatchWallNs.toString(),
-      wasm_exec_ns: active.wasmExecNs.toString(),
-      instance_setup_ns: active.instanceSetupNs.toString(),
-      diagnostic_overhead_ns: diagnosticOverheadNs.toString(),
-      other_host_ns: otherHostNs.toString(),
-      tlb_prebind_host_ns: active.tlbPrebindHostNs.toString(),
-    });
-    process.stderr.write(`KWFEX_INLINE_DISPATCH ${JSON.stringify(event)}\n`);
+    if (quietTimed) {
+      const quiet = quietTimingProof[String(op >>> 0)];
+      assert.ok(quiet, `quiet timing received unsupported operation ${op >>> 0}`);
+      if (quiet.dispatches === 0) quiet.outputBytes = dispatchOutputBytes;
+      else assert.equal(dispatchOutputBytes, quiet.outputBytes,
+        'quiet timing output byte count changed within an operation');
+      quiet.dispatches++;
+      if (dispatchStatus === 0) quiet.completed++;
+      quiet.lastOccurrence = occurrence;
+      quiet.operationGuestAccessImports += operationGuestAccessImports;
+      quiet.postOperationGuestAccessImports += postOperationGuestAccessImports;
+      quiet.operationTlbBindingCallbacks += operationTlbBindingCallbacks;
+      quiet.operationTlbBaseQueries += operationTlbBaseQueries;
+      quiet.tlbPrebinds += stats.tlbPrebinds - prebindsBefore;
+      if (outputSha256) quiet.outputSha256 = outputSha256;
+      if (inlineCall) {
+        quiet.readHits = BigInt(inlineCall.read_hits);
+        quiet.writeHits = BigInt(inlineCall.write_hits);
+        quiet.pageSliceHits = BigInt(inlineCall.page_slice_hits);
+        quiet.pageSliceMisses = BigInt(inlineCall.page_slice_misses);
+      }
+      quiet.dispatchWallNs += dispatchWallNs;
+      quiet.wasmExecNs += active.wasmExecNs;
+      quiet.instanceSetupNs += active.instanceSetupNs;
+      quiet.diagnosticOverheadNs += diagnosticOverheadNs;
+      quiet.otherHostNs += otherHostNs;
+      quiet.tlbPrebindHostNs += active.tlbPrebindHostNs;
+      stats.quietTimingDispatches++;
+    } else {
+      dispatchEvents.push(event);
+      Object.assign(event, {
+        dispatch_wall_ns: dispatchWallNs.toString(),
+        wasm_exec_ns: active.wasmExecNs.toString(),
+        instance_setup_ns: active.instanceSetupNs.toString(),
+        diagnostic_overhead_ns: diagnosticOverheadNs.toString(),
+        other_host_ns: otherHostNs.toString(),
+        tlb_prebind_host_ns: active.tlbPrebindHostNs.toString(),
+      });
+      process.stderr.write(`KWFEX_INLINE_DISPATCH ${JSON.stringify(event)}\n`);
+    }
     return result;
   } finally {
     try {
@@ -986,11 +1117,20 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
 
 globalThis.__kwfexFastmemHost = { dispatch };
 process.on('exit', () => {
-  const serialize = (value) => typeof value === 'bigint' ? value.toString() : value;
+  const serialize = (value) => {
+    if (typeof value === 'bigint') return value.toString();
+    if (Array.isArray(value)) return value.map(serialize);
+    if (value && typeof value === 'object')
+      return Object.fromEntries(Object.entries(value)
+        .map(([key, item]) => [key, serialize(item)]));
+    return value;
+  };
   const report = Object.fromEntries(Object.entries(stats)
     .map(([key, value]) => [key, serialize(value)]));
   process.stderr.write(
     `KWFEX_INLINE_HOST_SUMMARY mode=${mode} profile=${profile} module_sha256=${moduleSha256} ${JSON.stringify(report)}\n`);
   process.stderr.write(
     `KWFEX_INLINE_DISPATCH_TRACE mode=${mode} profile=${profile} events=${JSON.stringify(dispatchEvents)}\n`);
+  if (quietTimingEnabled)
+    process.stderr.write(`KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=${mode} profile=${profile} ${JSON.stringify(serialize(quietTimingProof))}\n`);
 });

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+const [checkedPath, inlinePath] = process.argv.slice(2);
+assert.ok(checkedPath && inlinePath && process.argv.length === 4,
+  'usage: verify_quiet_timing.mjs CHECKED_LOG INLINE_LOG');
+
+function parseLog(path, mode, arm) {
+  const text = readFileSync(path, 'utf8');
+  assert.match(text, new RegExp(
+    `KWFEX_FT_LIVE_PASS arm=${arm} cases=146 fallback=3`),
+  `${mode}: complete live guest matrix missing`);
+  assert.match(text, /kernel exited: halt \(code 0\)/,
+    `${mode}: guest did not halt cleanly`);
+  const summaryPrefix = `KWFEX_INLINE_HOST_SUMMARY mode=${mode} profile=up64 `;
+  const summaryLine = text.split('\n').find((line) =>
+    line.startsWith(summaryPrefix));
+  assert.ok(summaryLine, `${mode}: host summary missing`);
+  const summaryMatch = summaryLine.match(
+    /^KWFEX_INLINE_HOST_SUMMARY mode=(c|d) profile=up64 module_sha256=([0-9a-f]{64}) (\{.*\})$/);
+  assert.ok(summaryMatch, `${mode}: malformed host summary`);
+  const quietPrefix = `KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=${mode} profile=up64 `;
+  const quietLine = text.split('\n').find((line) => line.startsWith(quietPrefix));
+  assert.ok(quietLine, `${mode}: quiet timing summary missing`);
+  return {
+    text,
+    stats: JSON.parse(summaryMatch[3]),
+    quiet: JSON.parse(quietLine.slice(quietPrefix.length)),
+  };
+}
+
+const checked = parseLog(checkedPath, 'c', 'checked');
+const inline = parseLog(inlinePath, 'd', 'inline');
+assert.equal(Number(checked.stats.quietTimingDispatches), 128,
+  'checked quiet run did not suppress diagnostics for all 128 timed dispatches');
+assert.equal(Number(inline.stats.quietTimingDispatches), 128,
+  'inline quiet run did not suppress diagnostics for all 128 timed dispatches');
+assert.equal(checked.stats.residentInstanceMode, true);
+assert.equal(inline.stats.residentInstanceMode, true);
+for (const [mode, stats] of [['c', checked.stats], ['d', inline.stats]]) {
+  assert.equal(Number(stats.residentInstanceCreates), 1,
+    `${mode}: quiet resident instance was not created exactly once`);
+  assert.equal(Number(stats.residentInstanceReuses), 150,
+    `${mode}: quiet resident instance reuse count changed`);
+  assert.equal(Number(stats.residentInstanceEvictions), 0,
+    `${mode}: quiet resident instance was unexpectedly evicted`);
+  assert.equal(Number(stats.reentrancyRejects), 0,
+    `${mode}: quiet dispatch reentrancy was observed`);
+  assert.equal(Number(stats.dispatchCompleted), 139,
+    `${mode}: full live dispatch completion count changed`);
+  assert.equal(Number(stats.privateSnapshotFullChecks), 150,
+    `${mode}: full private snapshot verification did not run on each reuse`);
+  assert.ok(Number(stats.privateSnapshotPagesChecked) > 0,
+    `${mode}: private snapshot pages were not checked`);
+  assert.ok(Number(stats.privateSnapshotPagesRestored) <=
+    Number(stats.privateSnapshotPagesChecked),
+  `${mode}: restored page count exceeds checked page count`);
+}
+for (const name of ['pageSliceHits', 'pageSliceMisses'])
+  assert.match(String(inline.stats[name]), /^\d+$/,
+    `inline quiet host summary lacks ${name}`);
+assert.equal(Number(checked.stats.codeFlagDirectWriteViolations ?? 0), 0);
+assert.equal(Number(inline.stats.codeFlagDirectWriteViolations), 0,
+  'quiet inline run observed a code-marked direct write');
+assert.ok(Number(inline.stats.codeFlagWitnesses) > 0,
+  'quiet inline run did not retain the code-page witness');
+assert.ok(Number(inline.stats.codeSlowWriteWitnesses) > 0,
+  'quiet inline run did not retain checked SMC slow-write evidence');
+assert.ok(Number(checked.stats.operationGuestAccessImports) > 0,
+  'quiet checked C did not use checked GuestVA imports');
+
+const names = new Map([[1, 'vkCmdCopyBuffer'], [2, 'vkUpdateDescriptorSets']]);
+for (const op of [1, 2]) {
+  const key = String(op);
+  const c = checked.quiet[key];
+  const d = inline.quiet[key];
+  assert.ok(c && d, `${names.get(op)} quiet timing proof missing`);
+  for (const [mode, proof] of [['c', c], ['d', d]]) {
+    assert.equal(Number(proof.dispatches), 64,
+      `${mode}/${names.get(op)}: quiet timed dispatch count changed`);
+    assert.equal(Number(proof.completed), 64,
+      `${mode}/${names.get(op)}: a quiet timed dispatch failed`);
+    assert.equal(Number(proof.lastOccurrence), 65,
+      `${mode}/${names.get(op)}: final timed occurrence was not observed`);
+    assert.ok(Number(proof.outputBytes) > 0,
+      `${mode}/${names.get(op)}: no committed output bytes`);
+    assert.match(proof.outputSha256 ?? '', /^[0-9a-f]{64}$/,
+      `${mode}/${names.get(op)}: final output digest missing`);
+  }
+  assert.equal(c.outputBytes, d.outputBytes,
+    `${names.get(op)} C/D committed output sizes differ`);
+  assert.equal(c.outputSha256, d.outputSha256,
+    `${names.get(op)} C/D final committed output digests differ`);
+  assert.ok(Number(c.operationGuestAccessImports) > 0,
+    `${names.get(op)} checked C did not resolve guest accesses`);
+  assert.equal(Number(d.operationGuestAccessImports), 0,
+    `${names.get(op)} warm D called GuestVA translation imports`);
+  assert.equal(Number(d.operationTlbBindingCallbacks), 0,
+    `${names.get(op)} warm D called TLB binding imports`);
+  assert.equal(Number(d.operationTlbBaseQueries), 0,
+    `${names.get(op)} warm D queried TLB bases`);
+  assert.equal(Number(d.tlbPrebinds), 64,
+    `${names.get(op)} D host pre-bind count differs from timed dispatches`);
+  assert.ok(BigInt(d.readHits) > 0n && BigInt(d.writeHits) > 0n,
+    `${names.get(op)} D did not exercise inline reads and writes`);
+  assert.equal(BigInt(c.dispatchWallNs), BigInt(c.wasmExecNs) +
+    BigInt(c.instanceSetupNs) + BigInt(c.diagnosticOverheadNs) +
+    BigInt(c.otherHostNs), `${names.get(op)} C phase buckets do not add`);
+  assert.equal(BigInt(d.dispatchWallNs), BigInt(d.wasmExecNs) +
+    BigInt(d.instanceSetupNs) + BigInt(d.diagnosticOverheadNs) +
+    BigInt(d.otherHostNs), `${names.get(op)} D phase buckets do not add`);
+  console.log(`KWFEX_INLINE_QUIET_TIMING_PARITY profile=up64 op=${names.get(op)} iterations=64 C_dispatch_wall_ns=${c.dispatchWallNs} D_dispatch_wall_ns=${d.dispatchWallNs} C_wasm_exec_ns=${c.wasmExecNs} D_wasm_exec_ns=${d.wasmExecNs} C_setup_ns=${c.instanceSetupNs} D_setup_ns=${d.instanceSetupNs} C_diagnostic_ns=${c.diagnosticOverheadNs} D_diagnostic_ns=${d.diagnosticOverheadNs} C_other_host_ns=${c.otherHostNs} D_other_host_ns=${d.otherHostNs} D_prebind_host_ns=${d.tlbPrebindHostNs} output_bytes=${c.outputBytes} output_sha256=${c.outputSha256} D_operation_guestva_imports=${d.operationGuestAccessImports} D_operation_tlb_callbacks=${d.operationTlbBindingCallbacks} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_page_slice_hits=${d.pageSliceHits} D_page_slice_misses=${d.pageSliceMisses}`);
+}
+console.log('KWFEX_INLINE_QUIET_TIMING_PASS profile=up64 checked=64/64 inline=64/64 sha256=matched full_snapshot_reset=verified halt=0');

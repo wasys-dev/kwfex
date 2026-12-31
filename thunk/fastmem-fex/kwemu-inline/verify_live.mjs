@@ -563,11 +563,21 @@ function parseProfile(profile, cPath, dPath, reuseExpected = false) {
       `${profile}/${mode}: resident instance was not reused for every later dispatch`);
       assert.equal(Number(summary.residentInstanceEvictions), 0,
         `${profile}/${mode}: resident instance identity unexpectedly changed`);
+      assert.equal(Number(summary.privateSnapshotFullChecks),
+        Number(summary.dispatchAttempts) - 1,
+      `${profile}/${mode}: exact private snapshot verification missed a reuse`);
+      assert.ok(Number(summary.privateSnapshotPagesChecked) > 0,
+        `${profile}/${mode}: no private snapshot pages were checked`);
+      assert.ok(Number(summary.privateSnapshotPagesRestored) <=
+        Number(summary.privateSnapshotPagesChecked),
+      `${profile}/${mode}: private snapshot restore accounting is invalid`);
     } else {
       assert.equal(Number(summary.residentInstanceCreates), 0,
         `${profile}/${mode}: fresh baseline unexpectedly cached an instance`);
       assert.equal(Number(summary.residentInstanceReuses), 0,
         `${profile}/${mode}: fresh baseline unexpectedly reused an instance`);
+      assert.equal(Number(summary.privateSnapshotFullChecks), 0,
+        `${profile}/${mode}: fresh baseline unexpectedly ran resident reset checks`);
     }
     assert.equal(Number(summary.reentrancyRejects), 0,
       `${profile}/${mode}: dispatch reentrancy was observed`);
@@ -727,6 +737,8 @@ function parseProfile(profile, cPath, dPath, reuseExpected = false) {
       operation_tlb_base_queries: Number(ds.operationTlbBaseQueries),
       post_operation_tlb_base_queries: Number(ds.postOperationTlbBaseQueries),
       host_prebinds: Number(ds.tlbPrebinds),
+      page_slice_hits: String(ds.pageSliceHits ?? 0),
+      page_slice_misses: String(ds.pageSliceMisses ?? 0),
     },
   };
   return result;
@@ -775,12 +787,12 @@ const trace = {
   pins: {
     unkernel: '242405bba3ba617b63044c03e6d7d8ce53bf82f1',
     checkedRewrite: '0edab6353ebd22477ebb108de4b6d5d0e436b138',
-    z3Head: '66008a5d662939997491c5dd16be8104b0417914',
-    z3Run: '52953312697',
-    z3RunMerge: '66008a5d662939997491c5dd16be8104b0417914',
-    z3AdapterRun: '52953312714',
-    z3Artifact: '18325610363',
-    z3ArtifactSha256: 'b9e60282c63f96cb8b2c809bf43250086c52c1d002996a7646cfdb6599d3ce74',
+    z3Head: '0bf5368253d92c24eeb7bfbc68bc820405507337',
+    z3Run: '52956291865',
+    z3RunMerge: '0bf5368253d92c24eeb7bfbc68bc820405507337',
+    z3AdapterRun: '52956291859',
+    z3Artifact: '18325563472',
+    z3ArtifactSha256: 'd26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b',
   },
   profiles,
   residentInstanceProfiles: residentProfiles,
@@ -814,7 +826,7 @@ for (const profile of profiles) {
   printHostPhaseSummary(profile, 'fresh');
   const { c, d } = profile.counters;
   console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=c guestva_translation_imports=${c.guestAccessImports} tlb_binding_callbacks=${c.tlbBindingCallbacks} tlb_base_queries=${c.tlbBaseQueries} tlb_host_prebinds=${c.tlbPrebinds}`);
-  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.guestAccessImports} tlb_binding_callbacks=${d.tlbBindingCallbacks} operation_tlb_binding_callbacks=${d.operationTlbBindingCallbacks} post_operation_tlb_binding_callbacks=${d.postOperationTlbBindingCallbacks} tlb_base_queries=${d.tlbBaseQueries} operation_tlb_base_queries=${d.operationTlbBaseQueries} post_operation_tlb_base_queries=${d.postOperationTlbBaseQueries} tlb_host_prebinds=${d.tlbPrebinds}`);
+  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.guestAccessImports} tlb_binding_callbacks=${d.tlbBindingCallbacks} operation_tlb_binding_callbacks=${d.operationTlbBindingCallbacks} post_operation_tlb_binding_callbacks=${d.postOperationTlbBindingCallbacks} tlb_base_queries=${d.tlbBaseQueries} operation_tlb_base_queries=${d.operationTlbBaseQueries} post_operation_tlb_base_queries=${d.postOperationTlbBaseQueries} tlb_host_prebinds=${d.tlbPrebinds} page_slice_hits=${d.pageSliceHits} page_slice_misses=${d.pageSliceMisses}`);
   console.log(`KWFEX_INLINE_OPERATION_IMPORT_SUMMARY profile=${profile.profile} mode=c guestva_translation_imports=${c.operationGuestAccessImports} post_operation_guestva_imports=${c.postOperationGuestAccessImports}`);
   console.log(`KWFEX_INLINE_OPERATION_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.operationGuestAccessImports} post_operation_guestva_imports=${d.postOperationGuestAccessImports}`);
   console.log(`KWFEX_INLINE_TIMED_DISPATCHES profile=${profile.profile} C_attempts=${c.dispatchAttempts} C_completed=${c.dispatchCompleted} D_attempts=${d.dispatchAttempts} D_completed=${d.dispatchCompleted} op1=64/64 op2=64/64`);
