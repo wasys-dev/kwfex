@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 /*
  * End-to-end test for real Clang-compiled C (-target wasm32 -O2 -msimd128)
- * consuming kwfex_guestva_raw.page_slice_{read,write,rw,rw3} AND in-place lowered
- * kwfex_backing_raw.{load_u32,store_u32,load_f32,store_f32,load_f64,store_f64,load_v128,store_v128,copy_b2b,copy_b2p,copy_p2b,fill_b,fill_u32}
+ * consuming kwfex_guestva_raw.page_slice_{read,write,rw,rw3} AND all 19 in-place lowered
+ * kwfex_backing_raw.* ops (u8/u16/u32/u64/f32/f64/v128/copy_b2b/copy_b2p/copy_p2b/fill_b/fill_u32)
  * across UP64, UP64_SHARED, UP32, and UP32_SHARED.
  *
  * Strictly labeled: generated_code_and_mock_tlb_parity_only (liveLinuxIntegration: false).
@@ -223,7 +223,7 @@ const summary = {};
 for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const { c, d } = emitGuestVAVariants(rawBytes, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
   ok(d.report.rawPageSliceImportsLowered === 4, `${label}: lowered all 4 page_slice_* imports (incl. rw3)`);
-  ok(d.report.backingRawImportsLowered === 13 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 13 kwfex_backing_raw.* imports inline (incl. f32/f64/copy_b2p/copy_p2b/fill_u32)`);
+  ok(d.report.backingRawImportsLowered === 19 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 19/19 kwfex_backing_raw.* imports inline`);
   ok(d.report.verification.backingDirectSimdLoads >= 1 &&
      d.report.verification.backingDirectSimdStores >= 6 &&
      d.report.verification.backingDirectBulkOps >= 4,
@@ -423,6 +423,27 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      host.readPages(vaCow, 1).every((b) => b === 0xee),
     `${label}: scale_add_f32/f64 reject alias, code_flag, and COW_RO with 0 bytes mutated`);
 
+  /* 3d. All remaining integer widths (u8/u16/u64) at unaligned offsets +1/+2/+3 & cross-page split */
+  for (const [dOff, sOff, nBytes] of [[1, 1, 99], [2, 3, 100], [3, 1, 99], [4093, 4091, 64]]) {
+    inst.exports.c_group_e_fill_b(vaDst, 0x00, 2 * 4096);
+    host.resetCounters();
+    ok(inst.exports.c_group_e_rw_u8_u16_u64_unaligned(vaDst + BigInt(dOff), vaSrc + BigInt(sOff), nBytes) === 0 &&
+       host.cCalls.loads === 0 && host.cCalls.stores === 0,
+      `${label}: rw_u8_u16_u64_unaligned d+${dOff} s+${sOff} len=${nBytes} warm 0 C calls`);
+    const dstAll = host.readPages(vaDst, 2);
+    const expSlice = srcABuf.subarray(sOff, sOff + nBytes).map((b) => b ^ 0x5a);
+    ok(sha256Hex(dstAll.subarray(dOff, dOff + nBytes)) === sha256Hex(expSlice) &&
+       dstAll[dOff - 1] === 0x00 && dstAll[dOff + nBytes] === 0x00,
+      `${label}: rw_u8_u16_u64_unaligned d+${dOff} s+${sOff} len=${nBytes} exact SHA-256 & sentinels`);
+  }
+  ok(inst.exports.c_group_e_rw_u8_u16_u64_unaligned(vaAliasDst + 65n, vaAliasSrc + 81n, 19) > 0 &&
+     inst.exports.c_group_e_rw_u8_u16_u64_unaligned(vaCode + 33n, vaSrc + 33n, 19) > 0 &&
+     inst.exports.c_group_e_rw_u8_u16_u64_unaligned(vaCow + 1n, vaSrc + 1n, 19) > 0 &&
+     host.readPages(vaAliasDst, 1).every((b) => b === 0xaa) &&
+     host.readPages(vaCode, 1).every((b) => b === 0x77) &&
+     host.readPages(vaCow, 1).every((b) => b === 0xee),
+    `${label}: rw_u8_u16_u64_unaligned rejects alias, code_flag, and COW_RO with 0 bytes mutated`);
+
   /* 4. Unaligned mid-page start + cross-page split */
   const nSplit = inst.exports.test_ps_rw(vaDst + 4000n, vaSrc + 13n, 512, OUT_OFF);
   ok(nSplit === 96 &&
@@ -464,8 +485,9 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      inst.exports.c_group_e_fill_b(vaDst, 0x11, 64) > 0 &&
      inst.exports.c_group_e_fill_u32(vaDst, 0x11223344, 16) > 0 &&
      inst.exports.c_group_e_scale_add_f32(vaDst, vaF32, 1.5, -0.25, 8) > 0 &&
-     inst.exports.c_group_e_scale_add_f64(vaDst, vaF64, 1.5, -0.25, 4) > 0,
-    `${label}: unbound tlb_valid=0 rejects read/write/rw/copy_xor/copy_b2b/fill_b/fill_u32/f32/f64`);
+     inst.exports.c_group_e_scale_add_f64(vaDst, vaF64, 1.5, -0.25, 4) > 0 &&
+     inst.exports.c_group_e_rw_u8_u16_u64_unaligned(vaDst + 1n, vaSrc + 3n, 19) > 0,
+    `${label}: unbound tlb_valid=0 rejects read/write/rw/copy_xor/copy_b2b/fill_b/fill_u32/f32/f64/u8-u16-u64`);
   host.tlbValid = 1;
 
   /* 9. Companion Clang -O2 -msimd128 private-memory XOR */

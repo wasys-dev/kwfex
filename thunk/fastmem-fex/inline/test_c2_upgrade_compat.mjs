@@ -35,6 +35,8 @@ const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[
 const rawPath = opt("--raw");
 const oldEmitterPath = opt("--old-emitter");
 const c1Dir = opt("--c1-dir");
+const h3RawPath = opt("--h3-raw");
+const outDir = opt("--out-dir");
 const reportOut = opt("--report");
 if (!rawPath || !oldEmitterPath) {
   throw new Error("usage: test_c2_upgrade_compat.mjs --raw <pr92_raw.wasm> --old-emitter <44f1ee98/guestva_inline_emitter.mjs> [--c1-dir <dir>] [--report <json>]");
@@ -546,6 +548,50 @@ if (c1Dir && existsSync(c1Dir)) {
   ok(Object.keys(c1Results).length >= 1, `C1 artifact ${c1Dir} contained at least 1 raw GuestVA module`);
 }
 
+/* 4. H3 #111 @ 5b24667a (18324197637) live Wine SIMD drop-in regression gate */
+const h3Results = {};
+if (h3RawPath && existsSync(h3RawPath)) {
+  const h3Raw = new Uint8Array(readFileSync(h3RawPath));
+  const expected13 = [...C2_EXPECTED_GUEST_IMPORTS, ...C2_EXPECTED_TLB_IMPORTS, "kwfex_guestva.check_write"].sort();
+  const stubGva = {
+    load_u8: () => 0, load_u16: () => 0, load_u32: () => 0, load_u64: () => 0n,
+    store_u8: () => 0, store_u16: () => 0, store_u32: () => 0, store_u64: () => 0,
+    last_status: () => 0, tlb_r_base: () => 0n, tlb_w_base: () => 0n, tlb_valid: () => 0,
+    check_write: () => 5,
+  };
+  for (const [vl, layout, memOpts] of [
+    ["up64", DEFAULT_TLB_LAYOUT, { initial: 46n, maximum: 32768n, address: "i64", shared: false }],
+    ["up32", up32Layout, { initial: 46, maximum: 32768, shared: false }],
+  ]) {
+    const out = emitGuestVAVariants(h3Raw, {
+      tlbLayout: layout,
+      emitCounters: true,
+      hoistMru: false,
+      emitPageSliceHelpers: true,
+      emitWriteProbeImport: true,
+    });
+    assert.deepEqual(fnImportNames(out.d.wasm), expected13, `H3/v128_wp/${vl}: exact 13 C2+check_write imports`);
+    checks++;
+    const v = out.d.report.verification;
+    ok(v.backingDirectSimdLoads > 0 && v.backingDirectSimdStores > 0 && v.backingDirectBulkOps > 0,
+      `H3/v128_wp/${vl}: direct backing SIMD/bulk verified (ld=${v.backingDirectSimdLoads} st=${v.backingDirectSimdStores} bulk=${v.backingDirectBulkOps})`);
+    const c2Mem = new WebAssembly.Memory(memOpts);
+    new WebAssembly.Instance(new WebAssembly.Module(out.d.wasm), {
+      kwfex_guestva_backing: { mem: c2Mem },
+      kwfex_guestva: stubGva,
+    });
+    ok(true, `H3/v128_wp/${vl}: links cleanly in V8 against C2 Memory(46, 32768, shared=false)`);
+    if (outDir) writeFileSync(`${outDir}/h3_v128_wp_${vl}.wasm`, out.d.wasm);
+    h3Results[vl] = {
+      wasmBytes: out.d.wasm.length,
+      nonMemoryImports: 13,
+      backingDirectSimdLoads: v.backingDirectSimdLoads,
+      backingDirectSimdStores: v.backingDirectSimdStores,
+      backingDirectBulkOps: v.backingDirectBulkOps,
+    };
+  }
+}
+
 const report = {
   schema: "kwfex-z3-c2-upgrade-compat-diff/v1",
   evidenceLabel: "generated_code_and_mock_tlb_parity_only",
@@ -571,6 +617,8 @@ const report = {
   smcWitness,
   bindTlbResults,
   c1Compatibility: c1Results,
+  h3WineV128WpPinnedArtifactId: 18324197637,
+  h3WineV128WpCompatibility: h3Results,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_C2_UPGRADE_COMPAT] checks=${checks} breaking_for_c2_pr92=false smc_violations=0 c1_inputs=${Object.keys(c1Results).join(",") || "none"}`);
+console.log(`PASS [Z3_C2_UPGRADE_COMPAT] checks=${checks} breaking_for_c2_pr92=false smc_violations=0 c1_inputs=${Object.keys(c1Results).join(",") || "none"} h3_v128_wp=${Object.keys(h3Results).join(",") || "none"}`);

@@ -138,6 +138,7 @@ jobs:
             --export=c_group_e_fill_u32 \
             --export=c_group_e_scale_add_f32 \
             --export=c_group_e_scale_add_f64 \
+            --export=c_group_e_rw_u8_u16_u64_unaligned \
             --export=c_group_e_stream_xor_v128 \
             --export=simd_xor_private \
             out/group_e_c_consumer.o \
@@ -163,11 +164,11 @@ jobs:
               up32)        wasm2wat --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
               up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
             esac
-            for tok in 'v128\.load' 'v128\.store' 'i32x4\.splat' 'memory\.copy' 'memory\.fill' 'f32\.load' 'f32\.store' 'f64\.load' 'f64\.store'; do
+            for tok in 'v128\.load' 'v128\.store' 'i32x4\.splat' 'memory\.copy' 'memory\.fill' 'f32\.load' 'f32\.store' 'f64\.load' 'f64\.store' 'i32\.load8_u' 'i32\.store8' 'i32\.load16_u' 'i32\.store16' 'i64\.load' 'i64\.store'; do
               grep -qE "$tok" "$wat" || { echo "FAIL: missing $tok in $wat"; exit 1; }
             done
           done
-          echo "PASS: Group E WAT verified v128/splat/bulk/f32/f64 across up64,up64_shared,up32,up32_shared" | tee -a out/group-e-c-summary.txt
+          echo "PASS: Group E WAT verified all 19 backing ops (u8/u16/u32/u64/f32/f64/v128/splat/bulk) across up64,up64_shared,up32,up32_shared" | tee -a out/group-e-c-summary.txt
           cat out/group-e-c-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
           node --check thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs
@@ -231,17 +232,31 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: vendor/c1-4ca3415d
 
+      - name: Download pinned H3 #111 @ 5b24667a artifact (18324197637) read-only
+        uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-inline-cd-ff2ef67fc7f4b3d2fc126fa126e0d2c9266f6bb4
+          run-id: 52952773563
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: vendor/h3-5b24667a
+
       - name: C2/C1/H3 upgrade compatibility gate (44f1ee98 -> HEAD)
         run: |
           set -euo pipefail
           ls -la vendor/c1-4ca3415d
+          ls -la vendor/h3-5b24667a
           if [ -f vendor/c1-4ca3415d/SHA256SUMS ]; then (cd vendor/c1-4ca3415d && sha256sum -c SHA256SUMS); fi
+          test -f vendor/h3-5b24667a/kwfex_wine_dib_z3e_v128_wp_raw.wasm
           node --check thunk/fastmem-fex/inline/test_c2_upgrade_compat.mjs
           node thunk/fastmem-fex/inline/test_c2_upgrade_compat.mjs \
             --raw out/pr92_raw.wasm \
             --old-emitter vendor/z3-44f1ee98/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs \
             --c1-dir vendor/c1-4ca3415d \
+            --h3-raw vendor/h3-5b24667a/kwfex_wine_dib_z3e_v128_wp_raw.wasm \
+            --out-dir out \
             --report out/c2-upgrade-compat-diff.json | tee out/c2-upgrade-compat-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/h3_v128_wp_up64.wasm
+          wasm-validate --enable-multi-memory out/h3_v128_wp_up32.wasm
           cat out/c2-upgrade-compat-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
       - name: End-to-end C1 #116 ordinary-C marked Wasm -> Z3 #115 Mode C/D parity
