@@ -52,6 +52,18 @@
       "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32, r_len:i32, g_len:i32, b_len:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
       "impl": "blend_32_v128 (4 px/iter RGB888/BGR888, byte3==0) with verbatim scalar fallback for non-888 bitfields"
     },
+    "kwfex_z3e_blend_555": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "blend_555_v128 (8 px/iter pure-horizontal v128 verbatim Wine 11.0 blend_rects_555, exact | carry, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blend_565": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "blend_565_v128 (8 px/iter pure-horizontal v128 verbatim Wine 11.0 blend_rects_16 RGB565/BGR565, exact | carry, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_pattern_8x8_32": {
+      "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
+      "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"
+    },
     "kwfex_z3e_solid_32": {
       "sig": "(dst_va:i64, w:i32, h:i32, stride:i32, rop_and:i32, rop_xor:i32) -> i32",
       "impl": "uniform-byte memory.fill + Z3 fill_u32 4x-unrolled v128.store + scalar ROP mask/xor"

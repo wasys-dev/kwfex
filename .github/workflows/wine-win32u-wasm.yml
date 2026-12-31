@@ -1313,8 +1313,11 @@ jobs:
           wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_z3e_blend_8888 \
             --export=kwfex_z3e_blend_32 \
+            --export=kwfex_z3e_blend_555 \
+            --export=kwfex_z3e_blend_565 \
             --export=kwfex_z3e_solid_32 \
             --export=kwfex_z3e_solid_rects_32 \
+            --export=kwfex_z3e_pattern_8x8_32 \
             --export=kwfex_z3e_copy_rect_32 \
             --export=kwfex_z3e_copy_rect_32_memmove \
             --export=kwfex_z3e_rop_xor_32 \
@@ -1431,6 +1434,8 @@ jobs:
           }
           pathlib.Path(sys.argv[2]).write_text(json.dumps({"schema": "kwfex.multi-z3e-simd-audit.v1", "ops": ops}, indent=2) + "\n")
           print("MULTI_Z3E_SIMD_AUDIT " + json.dumps(ops))
+          if ops["extract_lane"] != 0 or ops["replace_lane"] != 0:
+              raise SystemExit(f"forbidden extract_lane/replace_lane in multi_z3e_v128: {ops}")
           PY
           # Build dedicated native GCC oracle from verbatim Wine 11.0 primitives.c blend_color + blend_subpixel!
           cat > "$RUNNER_TEMP/wine_text_oracle.c" <<'C'

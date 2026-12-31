@@ -152,6 +152,15 @@ extern int32_t kwfex_z3e_blend_32_v128(
     int32_t r_shift, int32_t g_shift, int32_t b_shift,
     int32_t r_len, int32_t g_len, int32_t b_len,
     uint8_t const_alpha, uint8_t alpha_fmt);
+extern int32_t kwfex_z3e_blend_555_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    uint8_t const_alpha, uint8_t alpha_fmt);
+extern int32_t kwfex_z3e_blend_565_v128(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    uint8_t const_alpha, uint8_t alpha_fmt);
 extern int32_t kwfex_z3e_convert_555_to_8888_v128(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride);
@@ -248,6 +257,31 @@ uint32_t kwfex_z3e_blend_32_tail_px(
   const BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
   const DWORD val = blend_rgb(dpx >> r_shift, dpx >> g_shift, dpx >> b_shift, spx, bf);
   return ((val & 0xffu) << b_shift) | (((val >> 8) & 0xffu) << g_shift) | (((val >> 16) & 0xffu) << r_shift);
+}
+
+/* Internal scalar-tail helpers for verbatim Wine 11.0 blend_rects_555 / blend_rects_16 (565). */
+uint32_t kwfex_z3e_blend_555_tail_px(uint32_t dpx, uint32_t spx, uint8_t const_alpha, uint8_t alpha_fmt) {
+  const BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  const DWORD val = blend_rgb(
+      ((dpx >> 7) & 0xf8u) | ((dpx >> 12) & 0x07u),
+      ((dpx >> 2) & 0xf8u) | ((dpx >>  7) & 0x07u),
+      ((dpx << 3) & 0xf8u) | ((dpx >>  2) & 0x07u),
+      spx, bf);
+  return ((val >> 9) & 0x7c00u) | ((val >> 6) & 0x03e0u) | ((val >> 3) & 0x001fu);
+}
+
+uint32_t kwfex_z3e_blend_565_tail_px(
+    uint32_t dpx, uint32_t spx,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  const BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  const dib_info dst_meta = { { NULL }, { 0, 0, 1, 1 }, 2, BI_BITFIELDS, r_shift, g_shift, b_shift, 5, 6, 5 };
+  const DWORD val = blend_rgb(
+      get_field(dpx, r_shift, 5),
+      get_field(dpx, g_shift, 6),
+      get_field(dpx, b_shift, 5),
+      spx, bf);
+  return (uint32_t)rgb_to_pixel_masks(&dst_meta, val >> 16, val >> 8, val);
 }
 
 __attribute__((visibility("default")))
@@ -355,6 +389,102 @@ int32_t kwfex_z3e_blend_32(
   return kwfex_z3e_blend_32_scalar(
       dst_va_row0, src_va_row0, w, h, d_stride, s_stride,
       r_shift, g_shift, b_shift, r_len, g_len, b_len, const_alpha, alpha_fmt);
+#endif
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_blend_555(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+#ifdef KWFEX_Z3E_V128_DROPIN
+  return kwfex_z3e_blend_555_v128(dst_va_row0, src_va_row0, w, h, d_stride, s_stride, const_alpha, alpha_fmt);
+#else
+  if (w <= 0 || h <= 0 || (d_stride & 1) != 0 || (s_stride & 3) != 0) return 2;
+  const int32_t d_rb = w * 2, s_rb = w * 4;
+  int32_t prc = z3e_preflight_write_rows(dst_va_row0, d_rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = z3e_preflight_read_rows(src_va_row0, s_rb, h, s_stride);
+  if (prc < 0) return prc;
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem_px = w;
+    while (rem_px > 0) {
+      uint64_t offs[2];
+      const int32_t n = gva_ps_rw_span(d_va, s_va, rem_px > 8192 ? 32768 : rem_px * 4, offs);
+      if (n <= 0) return 1;
+      const int32_t c_px = n >> 2;
+      if (c_px <= 0) {
+        uint64_t s0 = 0, d0 = 0, d1 = 0;
+        if (gva_ps_read(s_va, 4, &s0) < 4) return 1;
+        if (gva_ps_write(d_va, 1, &d0) < 1 || gva_ps_write(d_va + 1u, 1, &d1) < 1) return 1;
+        if ((d0 + 1u > s0 && s0 + 4u > d0) || (d1 + 1u > s0 && s0 + 4u > d1)) return 1;
+        const uint32_t dpx = back_load_u8(d0) | (back_load_u8(d1) << 8);
+        const uint32_t out = kwfex_z3e_blend_555_tail_px(dpx, back_load_u32(s0), const_alpha, alpha_fmt);
+        back_store_u8(d0, out & 0xffu); back_store_u8(d1, (out >> 8) & 0xffu);
+        d_va += 2u; s_va += 4u; rem_px -= 1;
+        continue;
+      }
+      const uint64_t d = offs[0], s = offs[1];
+      for (int32_t x = 0; x < c_px; ++x) {
+        const uint64_t da = d + (uint64_t)(x * 2);
+        back_store_u16(da, kwfex_z3e_blend_555_tail_px(back_load_u16(da), back_load_u32(s + (uint64_t)(x * 4)), const_alpha, alpha_fmt));
+      }
+      d_va += (uint64_t)(uint32_t)(c_px * 2); s_va += (uint64_t)(uint32_t)(c_px * 4); rem_px -= c_px;
+    }
+  }
+  return 0;
+#endif
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_blend_565(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+#ifdef KWFEX_Z3E_V128_DROPIN
+  return kwfex_z3e_blend_565_v128(
+      dst_va_row0, src_va_row0, w, h, d_stride, s_stride, r_shift, g_shift, b_shift, const_alpha, alpha_fmt);
+#else
+  if (w <= 0 || h <= 0 || (d_stride & 1) != 0 || (s_stride & 3) != 0 ||
+      r_shift < 0 || r_shift > 11 || g_shift < 0 || g_shift > 10 || b_shift < 0 || b_shift > 11) return 2;
+  const int32_t d_rb = w * 2, s_rb = w * 4;
+  int32_t prc = z3e_preflight_write_rows(dst_va_row0, d_rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = z3e_preflight_read_rows(src_va_row0, s_rb, h, s_stride);
+  if (prc < 0) return prc;
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem_px = w;
+    while (rem_px > 0) {
+      uint64_t offs[2];
+      const int32_t n = gva_ps_rw_span(d_va, s_va, rem_px > 8192 ? 32768 : rem_px * 4, offs);
+      if (n <= 0) return 1;
+      const int32_t c_px = n >> 2;
+      if (c_px <= 0) {
+        uint64_t s0 = 0, d0 = 0, d1 = 0;
+        if (gva_ps_read(s_va, 4, &s0) < 4) return 1;
+        if (gva_ps_write(d_va, 1, &d0) < 1 || gva_ps_write(d_va + 1u, 1, &d1) < 1) return 1;
+        if ((d0 + 1u > s0 && s0 + 4u > d0) || (d1 + 1u > s0 && s0 + 4u > d1)) return 1;
+        const uint32_t dpx = back_load_u8(d0) | (back_load_u8(d1) << 8);
+        const uint32_t out = kwfex_z3e_blend_565_tail_px(dpx, back_load_u32(s0), r_shift, g_shift, b_shift, const_alpha, alpha_fmt);
+        back_store_u8(d0, out & 0xffu); back_store_u8(d1, (out >> 8) & 0xffu);
+        d_va += 2u; s_va += 4u; rem_px -= 1;
+        continue;
+      }
+      const uint64_t d = offs[0], s = offs[1];
+      for (int32_t x = 0; x < c_px; ++x) {
+        const uint64_t da = d + (uint64_t)(x * 2);
+        back_store_u16(da, kwfex_z3e_blend_565_tail_px(
+            back_load_u16(da), back_load_u32(s + (uint64_t)(x * 4)), r_shift, g_shift, b_shift, const_alpha, alpha_fmt));
+      }
+      d_va += (uint64_t)(uint32_t)(c_px * 2); s_va += (uint64_t)(uint32_t)(c_px * 4); rem_px -= c_px;
+    }
+  }
+  return 0;
 #endif
 }
 
