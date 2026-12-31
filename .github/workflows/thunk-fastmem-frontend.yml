@@ -929,7 +929,8 @@ jobs:
               "$RUNNER_TEMP/mit-reductions-$variant.o" \
               -o "$RUNNER_TEMP/mit-reductions-$variant-placeholders.wasm"
           done
-          node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
             "$RUNNER_TEMP/mit-reductions-d0-placeholders.wasm" \
             "$out/mit-reductions-d0-marked.wasm"
           node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
