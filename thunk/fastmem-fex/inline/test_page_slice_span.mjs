@@ -85,17 +85,20 @@ function buildRaw() {
     [...encStr(RAW_MEM_MODULE), ...encStr("page_slice_rw_span"), 0x00, 1],
     [...encStr(RAW_MEM_MODULE), ...encStr("page_slice_rw"), 0x00, 1],
     [...encStr(BACKING_RAW_MODULE), ...encStr("copy_b2b"), 0x00, 2],
+    [...encStr(RAW_MEM_MODULE), ...encStr("page_slice_copy_overlap_span"), 0x00, 1],
   ];
-  const funcs = [encU32(0), encU32(0), encU32(1), encU32(1), encU32(3), encU32(3)];
+  const funcs = [encU32(0), encU32(0), encU32(1), encU32(1), encU32(3), encU32(3), encU32(1), encU32(3)];
   const mems = [[0x00, ...encU32(1)]];
   const exports = [
     [...encStr("memory"), 0x02, 0],
-    [...encStr("ps_read_span"), 0x00, 5],
-    [...encStr("ps_write_span"), 0x00, 6],
-    [...encStr("ps_rw_span"), 0x00, 7],
-    [...encStr("ps_rw"), 0x00, 8],
-    [...encStr("scan_copy_1p"), 0x00, 9],
-    [...encStr("scan_copy_8p"), 0x00, 10],
+    [...encStr("ps_read_span"), 0x00, 6],
+    [...encStr("ps_write_span"), 0x00, 7],
+    [...encStr("ps_rw_span"), 0x00, 8],
+    [...encStr("ps_rw"), 0x00, 9],
+    [...encStr("scan_copy_1p"), 0x00, 10],
+    [...encStr("scan_copy_8p"), 0x00, 11],
+    [...encStr("ps_copy_overlap_span"), 0x00, 12],
+    [...encStr("copy_overlap_8p"), 0x00, 13],
   ];
   const makeScanBody = (psIdx) => encBody([{ count: 1, type: VAL_I32 }], [
     0x03, 0x40,
@@ -121,6 +124,8 @@ function buildRaw() {
     encBody([], [0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x10, 3, 0x0b]),
     makeScanBody(3), /* scan_copy_1p uses page_slice_rw */
     makeScanBody(2), /* scan_copy_8p uses page_slice_rw_span */
+    encBody([], [0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x10, 5, 0x0b]),
+    makeScanBody(5), /* copy_overlap_8p uses page_slice_copy_overlap_span */
   ];
   return Uint8Array.from([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -206,8 +211,8 @@ const variants = [
 const summary = {};
 for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const { d } = emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
-  ok(d.report.rawPageSliceImportsLowered === 4 && d.report.backingRawImportsLowered === 1,
-    `${label}: lowered all 3 *_span + rw + copy_b2b`);
+  ok(d.report.rawPageSliceImportsLowered === 5 && d.report.backingRawImportsLowered === 1,
+    `${label}: lowered all 4 *_span + rw + copy_b2b`);
   const fnImps = WebAssembly.Module.imports(new WebAssembly.Module(d.wasm)).filter((i) => i.kind === "function");
   ok(fnImps.length === 12, `${label}: exact 12-import ABI preserved`);
 
@@ -260,10 +265,35 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const ovBase = h.allocContig(5);
   for (let p = 0; p < 4; p++) {
     h.mapPage(vaOvD + BigInt(p) * PAGE_SIZE, ovBase + BigInt(p) * PAGE_SIZE, { write: true });
-    h.mapPage(vaOvS + BigInt(p) * PAGE_SIZE, ovBase + BigInt(p + 1) * PAGE_SIZE, { write: false });
+    h.mapPage(vaOvS + BigInt(p) * PAGE_SIZE, ovBase + BigInt(p + 1) * PAGE_SIZE, { write: true });
   }
   ok(ex.ps_rw_span(vaOvD, vaOvS, 4 * 4096, 64) === 4096,
     `${label}: coalesced overlap hazard (src = dst + 4 KiB) stops cleanly at 4096 B!`);
+  /* page_slice_copy_overlap_span permits full coalesced overlap for memory.copy (fwd & bwd)! */
+  ok(ex.ps_copy_overlap_span(vaOvD, vaOvS, 4 * 4096, 64) === 4 * 4096 &&
+     ex.ps_copy_overlap_span(vaOvS, vaOvD, 4 * 4096, 64) === 4 * 4096 &&
+     ex.ps_copy_overlap_span(vaOvD + 4n, vaOvD, 1024, 64) === 1024,
+    `${label}: page_slice_copy_overlap_span coalesces fwd/bwd/same-page overlap!`);
+  const initOv = new Uint8Array(5 * 4096);
+  for (let i = 0; i < initOv.length; i++) initOv[i] = (i * 17 + 3) & 0xff;
+  h.bytes().set(initOv, Number(ovBase));
+  const expFwd = initOv.slice();
+  expFwd.copyWithin(0, 4096, 5 * 4096);
+  ok(ex.copy_overlap_8p(vaOvD, vaOvS, 4 * 4096) === 0 &&
+     Buffer.compare(h.bytes().subarray(Number(ovBase), Number(ovBase + 5n * PAGE_SIZE)), expFwd) === 0,
+    `${label}: copy_overlap_8p forward 16 KiB overlap bit-exact!`);
+  h.bytes().set(initOv, Number(ovBase));
+  const expBwd = initOv.slice();
+  expBwd.copyWithin(4096, 0, 4 * 4096);
+  ok(ex.copy_overlap_8p(vaOvS, vaOvD, 4 * 4096) === 0 &&
+     Buffer.compare(h.bytes().subarray(Number(ovBase), Number(ovBase + 5n * PAGE_SIZE)), expBwd) === 0,
+    `${label}: copy_overlap_8p backward 16 KiB overlap bit-exact!`);
+  ok(ex.ps_copy_overlap_span(vaCode2, vaSrc, 2 * 4096, 64) === 4096 &&
+     ex.ps_copy_overlap_span(vaCow2, vaSrc, 2 * 4096, 64) === 4096 &&
+     ex.ps_copy_overlap_span(vaGap, vaSrc, 4 * 4096, 64) === 3 * 4096 &&
+     h.readPage(vaCode2 + PAGE_SIZE).every((b) => b === 0x77) &&
+     h.readPage(vaCow2 + PAGE_SIZE).every((b) => b === 0xee),
+    `${label}: copy_overlap_span stops cleanly on code_flag/COW_RO page 2 & gap page 3 (0 violations)!`);
   ex.kwfex_inline_reset_stats();
   ok(ex.ps_rw_span(vaOvD + 4n, vaOvD, 64, 64) === 0 &&
      Number(ex.kwfex_inline_stats(PS_H)) === 0 &&

@@ -52,7 +52,8 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   page_slice_copy_overlap: { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_read_span:    { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_write_span:   { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
-  page_slice_rw_span:      { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw_span:           { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_copy_overlap_span: { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_rw3:          { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   preflight_read_span:     { params: [0x7e, 0x7e], results: [0x7f] },
   preflight_write_span:    { params: [0x7e, 0x7e], results: [0x7f] },
@@ -2405,8 +2406,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 9, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
     };
-    const emitPRwSpan = () => {
-      const name = "page_slice_rw_span";
+    const emitPRwSpanImpl = (name, allowOverlap) => {
       const sp = RAW_PAGE_SLICE_SPECS[name];
       const tIdx = findOrAddType(types, sp.params, sp.results);
       const fnIdx = nextFuncIdx();
@@ -2484,8 +2484,10 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x20, 0x04, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
           0x20, 0x06, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
         ]),
-        ...emitOverlapCheck(8),
-        0x04, 0x40, ...(cnt ? bumpGlobal(cnt.slowFills) : []), ...psRet0, 0x0b,
+        ...(allowOverlap ? [] : [
+          ...emitOverlapCheck(8),
+          0x04, 0x40, ...(cnt ? bumpGlobal(cnt.slowFills) : []), ...psRet0, 0x0b,
+        ]),
         /* 4. Opportunistically coalesce up to 7 additional contiguous non-overlapping pages (max 8 pages = 32 KiB). */
         0x41, 0x01, 0x21, 19, /* pages = 1 */
         0x02, 0x40, /* $done */
@@ -2501,9 +2503,10 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
             0x20, 0x05, 0x20, 0x07, 0x20, 0x05, 0x20, 0x07, 0x54, 0x1b, 0x21, 17, /* min(dAvail, sAvail) */
             0x20, 14, 0x20, 0x08, 0x7d, 0x21, 0x05, /* rem */
             0x20, 17, 0x20, 0x05, 0x20, 17, 0x20, 0x05, 0x54, 0x1b, 0x21, 17, /* addLen */
-            /* Check full coalesced span non-overlap BEFORE extending! */
+            /* Check full coalesced span non-overlap BEFORE extending (skipped ONLY for
+             * page_slice_copy_overlap_span, where caller uses memmove-safe memory.copy!). */
             0x20, 0x08, 0x20, 17, 0x7c, 0x21, 0x05, /* candLen = totalN + addLen */
-            ...emitOverlapCheck(5), 0x0d, 0x01,
+            ...(allowOverlap ? [] : [...emitOverlapCheck(5), 0x0d, 0x01]),
             /* Check UP32 bounds for full candLen */
             ...(isMem64 ? [] : [
               0x20, 0x04, 0x42, ...encS64(0xffffffffn), 0x20, 0x05, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x0d, 0x01,
@@ -2552,7 +2555,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       else if (nm === "page_slice_copy_overlap") emitPRwImpl(nm, true);
       else if (nm === "page_slice_read_span") emitPSingleSpan(false, nm);
       else if (nm === "page_slice_write_span") emitPSingleSpan(true, nm);
-      else if (nm === "page_slice_rw_span") emitPRwSpan();
+      else if (nm === "page_slice_rw_span") emitPRwSpanImpl(nm, false);
+      else if (nm === "page_slice_copy_overlap_span") emitPRwSpanImpl(nm, true);
       else if (nm === "page_slice_rw3") emitPRw3();
       else if (nm === "preflight_read_span") emitPreflightSpan(false, nm);
       else if (nm === "preflight_write_span") emitPreflightSpan(true, nm);

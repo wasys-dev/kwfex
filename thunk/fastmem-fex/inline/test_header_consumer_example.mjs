@@ -22,6 +22,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   DEFAULT_TLB_LAYOUT,
   INLINE_STATS_INDICES,
@@ -53,6 +54,18 @@ function adler32Ref(u8) {
     s2 = (s2 + s1) % 65521;
   }
   return ((s2 << 16) | s1) >>> 0;
+}
+
+function measure(fn, warmup = 30, iters = 120) {
+  for (let i = 0; i < warmup; i++) fn();
+  const s = [];
+  for (let i = 0; i < iters; i++) {
+    const t0 = performance.now();
+    fn();
+    s.push((performance.now() - t0) * 1000);
+  }
+  s.sort((a, b) => a - b);
+  return { medianUs: Number(s[s.length >> 1].toFixed(3)), minUs: Number(s[0].toFixed(3)) };
 }
 
 class MockHost {
@@ -283,12 +296,60 @@ for (const [label, layout, isMem64] of variants) {
   ok(Number(ex.kwfex_inline_stats(PS_H)) > 0 && Number(ex.kwfex_inline_stats(PS_M)) === 0,
     `${label}: page_slice_hits > 0 && page_slice_misses == 0`);
 
+  /* 5. SIMD128 portable_memcmp_v128 & portable_memchr_v128 parity + mock-TLB timing vs scalar. */
+  const vaSimdA = 0x80_00a0_0000n, vaSimdB = 0x80_00b0_0000n;
+  const sABase = h.allocContig(8), sBBase = h.allocContig(8);
+  const simdLen = 8 * 4096;
+  const sBuf = new Uint8Array(simdLen).fill(0x2a);
+  for (let p = 0; p < 8; p++) {
+    h.mapPage(vaSimdA + BigInt(p) * PAGE_SIZE, sABase + BigInt(p) * PAGE_SIZE, { write: true });
+    h.mapPage(vaSimdB + BigInt(p) * PAGE_SIZE, sBBase + BigInt(p) * PAGE_SIZE, { write: true });
+  }
+  h.writeBytes(vaSimdA, sBuf);
+  h.writeBytes(vaSimdB, sBuf);
+  ok(ex.portable_memcmp_v128(vaSimdA, vaSimdB, simdLen, outPtr) === 0 && pDv.getInt32(outPtr, true) === 0,
+    `${label}: portable_memcmp_v128 equal 32 KiB`);
+  ok(ex.portable_memcmp_v128(vaCmpA, vaCmpAlias, 4096, outPtr) === 0 && pDv.getInt32(outPtr, true) === 0,
+    `${label}: portable_memcmp_v128 same-physical-page VA alias allowed`);
+  ok(ex.portable_memcmp_v128(vaSimdA, 0x80_0900_0000n, 64, outPtr) === -1,
+    `${label}: portable_memcmp_v128 unmapped returns -1`);
+  for (const lane of [0, 1, 7, 15, 4095, 4096, simdLen - 1]) {
+    h.writeBytes(vaSimdB + BigInt(lane), Uint8Array.from([0xfe]));
+    ok(ex.portable_memcmp_v128(vaSimdA, vaSimdB, simdLen, outPtr) === 0 && pDv.getInt32(outPtr, true) === -1,
+      `${label}: portable_memcmp_v128 first-diff lane ${lane} < 0`);
+    ok(ex.portable_memcmp_v128(vaSimdB, vaSimdA, simdLen, outPtr) === 0 && pDv.getInt32(outPtr, true) === 1,
+      `${label}: portable_memcmp_v128 first-diff lane ${lane} > 0`);
+    h.writeBytes(vaSimdB + BigInt(lane), Uint8Array.from([0x2a]));
+  }
+  ok(ex.portable_memchr_v128(vaSimdA, 0x7e, 0, outPtr) === 0 && pDv.getInt32(outPtr, true) === -1,
+    `${label}: portable_memchr_v128 empty == -1`);
+  ok(ex.portable_memchr_v128(vaSimdA, 0x7e, simdLen, outPtr) === 0 && pDv.getInt32(outPtr, true) === -1,
+    `${label}: portable_memchr_v128 not-found 32 KiB == -1`);
+  ok(ex.portable_memchr_v128(0x80_0900_0000n, 0x7e, 64, outPtr) === -1,
+    `${label}: portable_memchr_v128 unmapped returns -1`);
+  for (const pos of [0, 1, 15, 16, 4095, 4096, 20003, simdLen - 1]) {
+    h.writeBytes(vaSimdA + BigInt(pos), Uint8Array.from([0x7e]));
+    ok(ex.portable_memchr_v128(vaSimdA, 0x7e, simdLen, outPtr) === 0 && pDv.getInt32(outPtr, true) === pos,
+      `${label}: portable_memchr_v128 hit at ${pos}`);
+    ok(ex.portable_memchr(vaSimdA, 0x7e, simdLen, outPtr) === 0 && pDv.getInt32(outPtr, true) === pos,
+      `${label}: portable_memchr scalar hit at ${pos}`);
+    h.writeBytes(vaSimdA + BigInt(pos), Uint8Array.from([0x2a]));
+  }
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const cmpScalar = measure(() => ex.portable_memcmp(vaSimdA, vaSimdB, simdLen, outPtr));
+  const cmpV128 = measure(() => ex.portable_memcmp_v128(vaSimdA, vaSimdB, simdLen, outPtr));
+  const chrScalar = measure(() => ex.portable_memchr(vaSimdA, 0x7e, simdLen, outPtr));
+  const chrV128 = measure(() => ex.portable_memchr_v128(vaSimdA, 0x7e, simdLen, outPtr));
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
     wasmBytes: d.wasm.length,
     rawPageSliceImportsLowered: d.report.rawPageSliceImportsLowered,
     backingRawImportsLowered: d.report.backingRawImportsLowered,
+    memcmp32kScalarVsV128: { scalar: cmpScalar, v128: cmpV128, speedup: Number((cmpScalar.medianUs / cmpV128.medianUs).toFixed(2)) },
+    memchr32kScalarVsV128: { scalar: chrScalar, v128: chrV128, speedup: Number((chrScalar.medianUs / chrV128.medianUs).toFixed(2)) },
   };
 }
 
@@ -300,4 +361,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x imports=12 fail_closed=true`);

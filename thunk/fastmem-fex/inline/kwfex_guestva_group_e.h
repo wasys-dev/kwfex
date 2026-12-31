@@ -110,6 +110,11 @@ __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw_sp
 extern int32_t kwfex_raw_page_slice_rw_span(uint64_t dst_va, uint64_t src_va,
                                             int32_t max_bytes, uint64_t *out_offs);
 
+/* Multi-page physically-contiguous memmove-safe span (allows physical overlap; up to 8 pages). */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap_span")))
+extern int32_t kwfex_raw_page_slice_copy_overlap_span(uint64_t dst_va, uint64_t src_va,
+                                                      int32_t max_bytes, uint64_t *out_offs);
+
 /* Zero-dummy-store multi-page TLB preflight (0 ok, negative -KWFEX_GVA_ST_* on fault). */
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
 extern int32_t kwfex_raw_preflight_read_span(uint64_t va, uint64_t len);
