@@ -1492,6 +1492,28 @@ jobs:
           pathlib.Path(sys.argv[2]).write_text(json.dumps({"schema": "kwfex.multi-z3e-simd-audit.v1", "ops": ops}, indent=2) + "\n")
           print("MULTI_Z3E_SIMD_AUDIT " + json.dumps(ops))
           if ops["extract_lane"] != 0 or ops["replace_lane"] != 0:
+              exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$\S+|\d+)\)\)', wat)}
+              culprits = []
+              cur_fn = None
+              cur_ext = 0
+              cur_rep = 0
+              for line in wat.splitlines():
+                  fm = re.match(r'\s*\(func\s+(\$\S+|\(;(\d+);\))', line)
+                  if fm:
+                      if cur_fn is not None and (cur_ext or cur_rep):
+                          culprits.append((cur_ext + cur_rep, exp_map.get(cur_fn, cur_fn), cur_ext, cur_rep))
+                      cur_fn = fm.group(2) if fm.group(2) is not None else fm.group(1)
+                      cur_ext = 0
+                      cur_rep = 0
+                  else:
+                      if "extract_lane" in line:
+                          cur_ext += 1
+                      if "replace_lane" in line:
+                          cur_rep += 1
+              if cur_fn is not None and (cur_ext or cur_rep):
+                  culprits.append((cur_ext + cur_rep, exp_map.get(cur_fn, cur_fn), cur_ext, cur_rep))
+              culprits.sort(reverse=True)
+              print("MULTI_Z3E_SIMD_AUDIT_CULPRITS " + json.dumps(culprits[:10]))
               raise SystemExit(f"forbidden extract_lane/replace_lane in multi_z3e_v128: {ops}")
           PY
           # Build dedicated native GCC oracle from verbatim Wine 11.0 primitives.c blend_color + blend_subpixel!

@@ -5926,12 +5926,15 @@ int32_t kwfex_z3e_line_bresenham_32(
   int32_t c0 = cs_outcode(cx0, cy0, max_x, max_y);
   int32_t c1 = cs_outcode(cx1, cy1, max_x, max_y);
   if ((c0 | c1) != 0) {
+    #pragma clang loop vectorize(disable) unroll(disable)
     for (int iter = 0; iter < 16; ++iter) {
       if ((c0 | c1) == 0) break;
       if ((c0 & c1) != 0) return 0;
       const int32_t out = c0 ? c0 : c1;
       int64_t nx = 0, ny = 0;
-      const int64_t ddx = cx1 - cx0, ddy = cy1 - cy0;
+      volatile int64_t c0x_v = cx0, c0y_v = cy0, c1x_v = cx1, c1y_v = cy1;
+      const int64_t ddx = c1x_v - c0x_v;
+      const int64_t ddy = c1y_v - c0y_v;
       if (out & 8) { nx = cx0 + (ddx * (max_y - cy0)) / ddy; ny = max_y; }
       else if (out & 4) { nx = cx0 + (ddx * (0 - cy0)) / ddy; ny = 0; }
       else if (out & 2) { ny = cy0 + (ddy * (max_x - cx0)) / ddx; nx = max_x; }
@@ -5942,10 +5945,12 @@ int32_t kwfex_z3e_line_bresenham_32(
     if ((c0 | c1) != 0) return 0;
   }
 
-  const int64_t dx = cx1 >= cx0 ? (cx1 - cx0) : (cx0 - cx1);
-  const int64_t dy = cy1 >= cy0 ? (cy1 - cy0) : (cy0 - cy1);
-  const int64_t sx = cx0 < cx1 ? 1 : -1;
-  const int64_t sy = cy0 < cy1 ? 1 : -1;
+  /* Keep scalar setup out of LLVM SLP (prevents i64x2 replace_lane/extract_lane pairs). */
+  volatile int64_t lx0_v = cx0, ly0_v = cy0, lx1_v = cx1, ly1_v = cy1;
+  const int64_t dx = lx1_v >= lx0_v ? (lx1_v - lx0_v) : (lx0_v - lx1_v);
+  const int64_t dy = ly1_v >= ly0_v ? (ly1_v - ly0_v) : (ly0_v - ly1_v);
+  const int64_t sx = lx0_v < lx1_v ? 1 : -1;
+  const int64_t sy = ly0_v < ly1_v ? 1 : -1;
 
   /* Phase 1: page-deduped atomic write preflight across exact Bresenham path (0 partial writes!). */
   {
@@ -5998,6 +6003,12 @@ int32_t kwfex_z3e_line_bresenham_32(
   return 0;
 }
 
+__attribute__((noinline))
+static int64_t z3e_scalar_sq_i64(int64_t v) {
+  volatile int64_t t = v;
+  return t * t;
+}
+
 /* Filled rounded rectangle (w, h, rx, ry, fill_color) using exact int64 ellipse insets +
  * pure v128/back_fill_b horizontal spans + upfront atomic 2D preflight. */
 __attribute__((visibility("default")))
@@ -6014,8 +6025,9 @@ int32_t kwfex_z3e_roundrect_fill_32(
   if (rx == 0 || ry == 0) {
     return solid_32_v128_nopf(dst_va, w, h, d_stride, fill_color);
   }
-  const int64_t rx2 = (int64_t)rx * (int64_t)rx;
-  const int64_t ry2 = (int64_t)ry * (int64_t)ry;
+  /* Guard scalar square pair against Clang SLP i64x2 splat/replace_lane/mul/extract_lane. */
+  const int64_t rx2 = z3e_scalar_sq_i64((int64_t)rx);
+  const int64_t ry2 = z3e_scalar_sq_i64((int64_t)ry);
   const int64_t rhs = rx2 * ry2;
   for (int32_t y = 0; y < h; ++y) {
     int32_t dy = 0;
