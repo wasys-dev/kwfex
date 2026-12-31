@@ -49,6 +49,7 @@ const trace = {
   x86FallbackCalls: 0,
   totalDispatchMs: 0,
   pendingFaultKeys: new Set(),
+  copyRect32Sizes: {},
 };
 
 function readGuestBytes(kernel, memory, cpu, va, len) {
@@ -215,6 +216,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         ];
       } else if (req.op === 4) {
         opId = req.overlap !== 0 ? 18 : 4;
+        if (opId === 4) {
+          const sk = `${w}x${h}`;
+          trace.copyRect32Sizes[sk] = (trace.copyRect32Sizes[sk] ?? 0) + 1;
+        }
         args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0];
       } else if (req.op === 5) {
         args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0];
@@ -272,6 +277,7 @@ function buildReport(label) {
     sameRipRestarts: trace.sameRipRestarts,
     x86FallbackCalls: trace.x86FallbackCalls,
     totalDispatchMs: Number(trace.totalDispatchMs.toFixed(4)),
+    copyRect32Sizes: { ...trace.copyRect32Sizes },
   };
 }
 
@@ -288,6 +294,7 @@ globalThis.__kwfexFastmemHost = {
     trace.sameRipRestarts = 0;
     trace.totalDispatchMs = 0;
     trace.pendingFaultKeys.clear();
+    trace.copyRect32Sizes = {};
   },
 };
 

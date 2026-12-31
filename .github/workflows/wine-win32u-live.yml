@@ -1578,6 +1578,7 @@ jobs:
             if (totalCreates !== 1 || totalReuses > 2000) throw new Error(`expected single resident instance with <=2000 total reuses, got creates=${totalCreates} reuses=${totalReuses}`);
             console.log(`Z2_MULTIOP_STARTUP_PEROP=${JSON.stringify(startup.perOp)}`);
             console.log(`Z2_MULTIOP_PROBE_PEROP=${JSON.stringify(pe.perOp)}`);
+            console.log(`Z2_MULTIOP_PROBE_COPY_RECT_SIZES=${JSON.stringify(pe.copyRect32Sizes ?? {})}`);
             const exactProbeExpect = {
               blend_8888: 136,
               blend_32: 136,

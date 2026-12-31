@@ -168,11 +168,14 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     emit_result("blend_8888", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
     if (ok != ITERS) return 11;
 
-    /* 2. AlphaBlend BI_BITFIELDS 32-bpp (blend_32) */
+    /* 2. AlphaBlend BI_RGB src -> BI_BITFIELDS 32-bpp BGRX dst (blend_32).
+     * Note: Wine 11.0 dibdrv_BlendImage rejects BI_BITFIELDS src masks != 0xff0000/0x00ff00/0x0000ff
+     * and converts via BitBlt/copy_rect_32 on every call; using BI_RGB src_dc -> BGRX bf_dst_dc
+     * hits funcs_32 (op=2) directly with zero hidden copy_rect_32 format conversions! */
     seed_patterns(bdpx, bspx, W, H);
-    for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(bf_dst_dc, 0, 0, W, H, bf_src_dc, 0, 0, W, H, bf)) return 12;
+    for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(bf_dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 12;
     GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(bf_dst_dc, 0, 0, W, H, bf_src_dc, 0, 0, W, H, bf)) ok++;
+    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(bf_dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok++;
     GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
     emit_result("blend_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), bdpx);
     if (ok != ITERS) return 13;
@@ -257,7 +260,7 @@ int main(int argc, char **argv) {
         if (mem) DeleteDC(mem);
         if (screen) ReleaseDC(NULL, screen);
         GdiFlush();
-        Sleep(100);
+        Sleep(500);
         printf("Z2_MULTIOP_INIT_ONLY=PASS\n");
         fflush(stdout);
         return 0;
