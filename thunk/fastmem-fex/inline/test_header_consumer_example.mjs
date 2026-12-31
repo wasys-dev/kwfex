@@ -1219,6 +1219,115 @@ for (const [label, layout, isMem64] of variants) {
   const blurV128 = measure(() => ex.portable_box_blur_1d_u8_v128_guestva(vaTxtDst, vaTxtSrc, txtLen), 15, 60);
   ex.kwfex_inline_unbind_tlb();
 
+  /* 18. BLAS / DSP / libc Primitives: f32_dot (read2_span), f32_axpy (rw_span), memrchr (reverse scan). */
+  const f32Count = 8192; /* 32 KiB */
+  const f32A = new Float32Array(f32Count);
+  const f32B = new Float32Array(f32Count);
+  let dotIntExp = 0;
+  for (let i = 0; i < f32Count; i++) {
+    f32A[i] = ((i % 17) - 8);
+    f32B[i] = ((i % 13) - 6);
+    dotIntExp += f32A[i] * f32B[i];
+  }
+  const dotSelfExp = f32A.reduce((s, x) => s + x * x, 0);
+  h.writeBytes(vaTxtSrc, new Uint8Array(f32A.buffer));
+  h.writeBytes(vaTxtDst, new Uint8Array(f32B.buffer));
+  const vaF32Out = vaPngFilt + 256n;
+  ok(ex.portable_f32_dot_v128_guestva(vaTxtSrc, vaTxtDst, f32Count, vaF32Out) === 0 &&
+     new DataView(h.readBytes(vaF32Out, 4).buffer).getFloat32(0, true) === dotIntExp,
+    `${label}: f32_dot_v128 exact integer-float parity (${dotIntExp})`);
+  ok(ex.portable_f32_dot_scalar_guestva(vaTxtSrc, vaTxtDst, f32Count, vaF32Out) === 0 &&
+     new DataView(h.readBytes(vaF32Out, 4).buffer).getFloat32(0, true) === dotIntExp,
+    `${label}: f32_dot_scalar exact integer-float parity`);
+  ok(ex.portable_f32_dot_v128_guestva(vaTxtSrc, vaTxtSrc, f32Count, vaF32Out) === 0 &&
+     new DataView(h.readBytes(vaF32Out, 4).buffer).getFloat32(0, true) === dotSelfExp,
+    `${label}: f32_dot_v128 a==b read-read alias allowed (${dotSelfExp})`);
+  /* Fractional dot product with bounded relative tolerance + page-split out_f32_va at +4094 */
+  const f32AF = new Float32Array(f32Count);
+  const f32BF = new Float32Array(f32Count);
+  let dotFRef = 0;
+  for (let i = 0; i < f32Count; i++) {
+    f32AF[i] = Math.fround(((i % 29) - 14) * 0.125);
+    f32BF[i] = Math.fround(((i % 23) - 11) * 0.25);
+    dotFRef += f32AF[i] * f32BF[i];
+  }
+  h.writeBytes(vaTxtSrc, new Uint8Array(f32AF.buffer));
+  h.writeBytes(vaTxtDst, new Uint8Array(f32BF.buffer));
+  ok(ex.portable_f32_dot_v128_guestva(vaTxtSrc, vaTxtDst, f32Count, vaUtfStr + 4094n) === 0 &&
+     Math.abs(new DataView(h.readBytes(vaUtfStr + 4094n, 4).buffer).getFloat32(0, true) - dotFRef) <= 1e-3,
+    `${label}: f32_dot_v128 fractional + page-split out_f32_va exact within tolerance`);
+  ok(ex.portable_f32_dot_v128_guestva(vaTxtSrc, vaTxtDst, 16, vaSetCow + 3n * 4096n) === -5 &&
+     ex.portable_f32_dot_v128_guestva(vaTxtSrc, vaTxtDst, 16, vaSetCode + 2n * 4096n) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: f32_dot_v128 COW_RO/code_flag on out_f32_va fail-closed (0 mutated)`);
+
+  /* 18b. BLAS f32_axpy: dst[i] = alpha * src[i] + dst[i] */
+  const alpha = 2.5;
+  const axpyExp = new Float32Array(f32Count);
+  for (let i = 0; i < f32Count; i++) axpyExp[i] = Math.fround(alpha * f32AF[i] + f32BF[i]);
+  h.writeBytes(vaTxtSrc, new Uint8Array(f32AF.buffer));
+  h.writeBytes(vaTxtDst, new Uint8Array(f32BF.buffer));
+  ok(ex.portable_f32_axpy_v128_guestva(vaTxtDst, vaTxtSrc, f32Count, alpha) === 0 &&
+     Buffer.compare(h.readBytes(vaTxtDst, f32Count * 4), new Uint8Array(axpyExp.buffer)) === 0,
+    `${label}: f32_axpy_v128 8192 floats bit-exact`);
+  h.writeBytes(vaTxtDst, new Uint8Array(f32BF.buffer));
+  ok(ex.portable_f32_axpy_scalar_guestva(vaTxtDst, vaTxtSrc, f32Count, alpha) === 0 &&
+     Buffer.compare(h.readBytes(vaTxtDst, f32Count * 4), new Uint8Array(axpyExp.buffer)) === 0,
+    `${label}: f32_axpy_scalar 8192 floats bit-exact`);
+  /* Mid-float page split +4094 (in-place dst == src: dst = (alpha+1)*dst) */
+  const axpyInExp = new Float32Array(33);
+  for (let i = 0; i < 33; i++) axpyInExp[i] = Math.fround(alpha * f32AF[i] + f32AF[i]);
+  h.writeBytes(vaUtfStr + 4094n, new Uint8Array(f32AF.buffer, 0, 33 * 4));
+  ok(ex.portable_f32_axpy_v128_guestva(vaUtfStr + 4094n, vaUtfStr + 4094n, 33, alpha) === 0 &&
+     Buffer.compare(h.readBytes(vaUtfStr + 4094n, 33 * 4), new Uint8Array(axpyInExp.buffer)) === 0,
+    `${label}: f32_axpy_v128 in-place mid-float page-split +4094 exact`);
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_f32_axpy_v128_guestva(vaTxtDst + 4n, vaTxtDst, 64, alpha) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: f32_axpy_v128 alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_f32_axpy_v128_guestva(vaSetCow, vaTxtSrc, 4 * 1024, alpha) === -5 &&
+     ex.portable_f32_axpy_v128_guestva(vaSetCode, vaTxtSrc, 3 * 1024, alpha) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: f32_axpy_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  /* 18c. libc reverse memrchr across 32 KiB + page boundaries */
+  const mrBuf = new Uint8Array(txtLen).fill(0x22);
+  h.writeBytes(vaTxtSrc, mrBuf);
+  ok(ex.portable_memrchr_v128_guestva(vaTxtSrc, txtLen, 0xee, outPtr) === 0 && pDv.getInt32(outPtr, true) === -1,
+    `${label}: memrchr_v128 32 KiB miss returns -1`);
+  ok(ex.portable_memrchr_v128_guestva(vaTxtSrc, 0, 0x22, outPtr) === 0 && pDv.getInt32(outPtr, true) === -1,
+    `${label}: memrchr_v128 len=0 returns -1`);
+  for (const pos of [0, 1, 15, 16, 4095, 4096, 16383, txtLen - 1]) {
+    h.writeBytes(vaTxtSrc + BigInt(pos), Uint8Array.from([0xee]));
+    ok(ex.portable_memrchr_v128_guestva(vaTxtSrc, txtLen, 0xee, outPtr) === 0 && pDv.getInt32(outPtr, true) === pos,
+      `${label}: memrchr_v128 finds last hit at ${pos}`);
+    ok(ex.portable_memrchr_scalar_guestva(vaTxtSrc, txtLen, 0xee, outPtr) === 0 && pDv.getInt32(outPtr, true) === pos,
+      `${label}: memrchr_scalar finds last hit at ${pos}`);
+  }
+  /* Cross-page slice unaligned end (+4095, len=131, needle at index 0 & 130) */
+  const mrSmall = new Uint8Array(131).fill(0x11);
+  mrSmall[0] = 0xdd;
+  h.writeBytes(vaUtfStr + 4095n, mrSmall);
+  ok(ex.portable_memrchr_v128_guestva(vaUtfStr + 4095n, 131, 0xdd, outPtr) === 0 && pDv.getInt32(outPtr, true) === 0,
+    `${label}: memrchr_v128 unaligned cross-page hit at index 0`);
+  ok(ex.portable_memrchr_v128_guestva(0x80_0900_0000n, 64, 0xdd, outPtr) === -1,
+    `${label}: memrchr_v128 unmapped returns -1`);
+  /* Restore miss pattern for worst-case full-32-KiB reverse scan timing */
+  h.writeBytes(vaTxtSrc, mrBuf);
+  h.writeBytes(vaTxtSrc, Uint8Array.from([0xee])); /* hit at index 0 -> forces full scan */
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const dotScalar = measure(() => ex.portable_f32_dot_scalar_guestva(vaTxtSrc, vaTxtDst, f32Count, vaF32Out), 15, 60);
+  const dotV128 = measure(() => ex.portable_f32_dot_v128_guestva(vaTxtSrc, vaTxtDst, f32Count, vaF32Out), 15, 60);
+  const axpyScalar = measure(() => ex.portable_f32_axpy_scalar_guestva(vaTxtDst, vaTxtSrc, f32Count, alpha), 15, 60);
+  const axpyV128 = measure(() => ex.portable_f32_axpy_v128_guestva(vaTxtDst, vaTxtSrc, f32Count, alpha), 15, 60);
+  const mrScalar = measure(() => ex.portable_memrchr_scalar_guestva(vaTxtSrc, txtLen, 0xee, outPtr), 15, 60);
+  const mrV128 = measure(() => ex.portable_memrchr_v128_guestva(vaTxtSrc, txtLen, 0xee, outPtr), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -1247,6 +1356,9 @@ for (const [label, layout, isMem64] of variants) {
     wsUnmask_32k: { scalar: wsScalar, v128: wsV128, speedup: Number((wsScalar.medianUs / wsV128.medianUs).toFixed(2)) },
     rgbaToGray_32kpx: { scalar: grayScalar, v128: grayV128, speedup: Number((grayScalar.medianUs / grayV128.medianUs).toFixed(2)) },
     boxBlur1d_32k: { scalar: blurScalar, v128: blurV128, speedup: Number((blurScalar.medianUs / blurV128.medianUs).toFixed(2)) },
+    f32Dot_8k: { scalar: dotScalar, v128: dotV128, speedup: Number((dotScalar.medianUs / dotV128.medianUs).toFixed(2)) },
+    f32Axpy_8k: { scalar: axpyScalar, v128: axpyV128, speedup: Number((axpyScalar.medianUs / axpyV128.medianUs).toFixed(2)) },
+    memrchr_32k: { scalar: mrScalar, v128: mrV128, speedup: Number((mrScalar.medianUs / mrV128.medianUs).toFixed(2)) },
   };
 }
 
@@ -1258,4 +1370,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} gray_32kpx=${summary.up64.rgbaToGray_32kpx.speedup}x/${summary.up32.rgbaToGray_32kpx.speedup}x blur1d_32k=${summary.up64.boxBlur1d_32k.speedup}x/${summary.up32.boxBlur1d_32k.speedup}x sha256_32k=${summary.up64.sha256_32k.medianUs}us/${summary.up32.sha256_32k.medianUs}us ws_unmask_32k=${summary.up64.wsUnmask_32k.speedup}x/${summary.up32.wsUnmask_32k.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} dot_8k=${summary.up64.f32Dot_8k.speedup}x/${summary.up32.f32Dot_8k.speedup}x axpy_8k=${summary.up64.f32Axpy_8k.speedup}x/${summary.up32.f32Axpy_8k.speedup}x memrchr_32k=${summary.up64.memrchr_32k.speedup}x/${summary.up32.memrchr_32k.speedup}x blur1d_32k=${summary.up64.boxBlur1d_32k.speedup}x/${summary.up32.boxBlur1d_32k.speedup}x gray_32kpx=${summary.up64.rgbaToGray_32kpx.speedup}x/${summary.up32.rgbaToGray_32kpx.speedup}x imports=12 fail_closed=true`);

@@ -261,6 +261,12 @@ jobs:
             --export=portable_rgba_to_gray_v128_guestva \
             --export=portable_box_blur_1d_u8_scalar_guestva \
             --export=portable_box_blur_1d_u8_v128_guestva \
+            --export=portable_f32_dot_scalar_guestva \
+            --export=portable_f32_dot_v128_guestva \
+            --export=portable_f32_axpy_scalar_guestva \
+            --export=portable_f32_axpy_v128_guestva \
+            --export=portable_memrchr_scalar_guestva \
+            --export=portable_memrchr_v128_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
