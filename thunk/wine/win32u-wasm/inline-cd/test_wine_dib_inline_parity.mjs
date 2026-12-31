@@ -435,7 +435,8 @@ const CASES = [
     src: { width: 128, height: 40, stride: 512 },
     rects: [[0, 0, 128, 40]],
     offsetX: 0, offsetY: 0, constAlpha: 173, alphaFormat: AC_SRC_ALPHA,
-    dstVa: 0x00007ffff0000800n, srcVa: 0x0000555500000800n,
+    /* Non-aliasing direct-mapped dtlb_n=16384 slots (0x000..0x005 vs 0x1235..0x123a). */
+    dstVa: 0x00007ffff0000800n, srcVa: 0x0000555501235800n,
   },
 ];
 
