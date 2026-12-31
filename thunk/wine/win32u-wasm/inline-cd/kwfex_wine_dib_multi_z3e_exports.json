@@ -26,8 +26,9 @@
       "kwfex_guestva.last_status",
       "kwfex_guestva.check_write"
     ],
-    "pinnedZ3ArtifactId": 18329645803,
-    "pinnedZ3Sha256": "35148ef30ab0f50730754532b64a79303c90dbb403d37b5181ced1dadfafb64b",
+    "pinnedZ3ArtifactId": 18332429252,
+    "pinnedZ3Sha256": "c4b99491c142c8959fa4b526b140160c9cb4d05b9580df8e537f11a9414c6706",
+    "maxSpanPages": 16,
     "statsIndices": {
       "safepoint_yields": 7,
       "page_slice_hits": 8,
@@ -127,6 +128,10 @@
     "kwfex_z3e_box_blur_3x3_32": {
       "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
       "impl": "exact 3x3 RGBA box blur ((sum_9+4)/9, clamp-to-edge, 3-row rolling stack ring, pure i16x8 sum + u32x4.extmul ((x*7282)>>16), zero scalar blur tail, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_alpha_mask_tint_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, mask_va:i64, mask_stride:i32, w:i32, h:i32, color_argb:i32) -> i32",
+      "impl": "colored 8-bpp alpha-mask glyph/icon tinting onto BGRA32 (exact ((x+1)+((x+1)>>8))>>8, 8 px/iter pure i16x8 over page_slice_rw_span, alias reject rc=1, 0 extract/replace_lane)"
     },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",

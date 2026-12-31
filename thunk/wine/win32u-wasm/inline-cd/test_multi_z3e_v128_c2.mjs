@@ -296,6 +296,7 @@ for (const sym of [
   "kwfex_z3e_blend_const_alpha_32", "kwfex_z3e_color_matrix_32",
   "kwfex_z3e_porter_duff_32", "kwfex_z3e_rotate90_32",
   "kwfex_z3e_poly_span_fill_32", "kwfex_z3e_box_blur_3x3_32",
+  "kwfex_z3e_alpha_mask_tint_32",
   "kwfex_z3e_rop_xor_32", "kwfex_z3e_rop_or_32", "kwfex_z3e_rop_and_32", "kwfex_z3e_rop_not_32",
   "kwfex_z3e_stretch_32", "kwfex_z3e_convert_555_to_8888", "kwfex_z3e_convert_565_to_8888",
   "kwfex_z3e_convert_24_to_8888", "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
@@ -907,6 +908,47 @@ for (const [bw, bh] of [[1, 1], [2, 2], [3, 5], [7, 4], [15, 9], [64, 64], [256,
   }
 }
 
+/* Colored 8-bpp alpha-mask glyph/icon tinting onto BGRA32 (native GCC oracle mode 8!) */
+for (const [tw, th, colorArgb] of [
+  [1, 1, 0xff12a8e4], [3, 5, 0x80ff4422], [7, 4, 0x00112233],
+  [15, 9, 0xffe09010], [64, 64, 0xcc22bb88], [256, 256, 0xff3366cc],
+]) {
+  const ds = tw * 4, dBytes = ds * th;
+  const dstT = new Uint8Array(dBytes); fillPattern(dstT, 0x13579bdf ^ tw);
+  const maskT = new Uint8Array(tw * th); fillPattern(maskT, 0x2468ace0 ^ th);
+  const expT = rbPal4OracleBin
+    ? callRbPal4Oracle(8, tw, th, colorArgb, maskT, dstT)
+    : (() => {
+        const out = dstT.slice(), ca = colorArgb >>> 24;
+        const tint = [colorArgb & 0xff, (colorArgb >>> 8) & 0xff, (colorArgb >>> 16) & 0xff, 255];
+        for (let i = 0; i < tw * th; i++) {
+          const ta = maskT[i] * ca + 1, a = (ta + (ta >> 8)) >> 8, ia = 255 - a;
+          for (let c = 0; c < 4; c++) {
+            const t = tint[c] * a + dstT[i * 4 + c] * ia + 1;
+            out[i * 4 + c] = (t + (t >> 8)) >> 8;
+          }
+        }
+        return out;
+      })();
+  host.writeBytes(DST_VA, dstT); host.writeBytes(SRC_VA, maskT);
+  ex.kwfex_inline_reset_stats();
+  ex.kwfex_inline_bind_tlb(host.tlbRBase, host.tlbWBase, 1);
+  assert.equal(ex.kwfex_z3e_alpha_mask_tint_32(DST_VA, ds, SRC_VA, tw, tw, th, colorArgb >>> 0), 0, `alpha_mask_tint ${tw}x${th}`);
+  assert.equal(sha256(host.readBytes(DST_VA, dBytes)), sha256(expT), `alpha_mask_tint ${tw}x${th}`);
+  if (tw === 256 && th === 256) {
+    /* Prove 16-page span coalescing on 64-page (256 KiB) contiguous dst: hits <= 6 (vs 9 @ depth=8, 65 @ depth=1)! */
+    const hits256 = u64(ex.kwfex_inline_stats(IDX_PS_HITS));
+    assert.ok(hits256 > 0n && hits256 <= 6n, `16-page span coalescing hits=${hits256} expected <=6`);
+    console.log(`MULTI_Z3E_SPAN16_CHECK alpha_mask_tint_256x256_hits=${hits256}`);
+  }
+  if (tw === 15 && th === 9) {
+    const dP = DST_VA + 0x7fdn, mP = SRC_VA + 0x7ffn;
+    host.writeBytes(dP, dstT); host.writeBytes(mP, maskT);
+    assert.equal(ex.kwfex_z3e_alpha_mask_tint_32(dP, ds, mP, tw, tw, th, colorArgb >>> 0), 0, "alpha_mask_tint straddle");
+    assert.equal(sha256(host.readBytes(dP, dBytes)), sha256(expT), "alpha_mask_tint straddle");
+  }
+}
+
 /* 2. Stretch up & shrink down parity (integer 2x/0.5x v128 + non-integer Wine DDA ratios!) */
 {
   const srcBig = new Uint8Array(256 * 256 * 4); fillPattern(srcBig, 0x7777);
@@ -1149,7 +1191,8 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   assert.equal(iNeg.exports.kwfex_z3e_rotate90_32(cowPage, 32, SRC_VA, 32, 8, 8, 1), -5, "rotate90 COW_RO returns -5");
   assert.equal(iNeg.exports.kwfex_z3e_poly_span_fill_32(DST_VA, 256, RECTS_VA + 256n, 4, 0x11223344), -5, "poly_span mid-batch COW_RO returns -5");
   assert.equal(iNeg.exports.kwfex_z3e_box_blur_3x3_32(cowPage, 32, SRC_VA, 32, 8, 8), -5, "box_blur COW_RO returns -5");
-  assert.equal(sha256(hNeg.readBytes(DST_VA, dst64.length)), before, "swap_rb/conv_4_8888/blend_const_alpha/color_matrix/porter_duff/rotate90/poly_span/box_blur COW_RO 0 bytes mutated");
+  assert.equal(iNeg.exports.kwfex_z3e_alpha_mask_tint_32(cowPage, 32, SRC_VA, 8, 8, 1, 0xff12a8e4), -5, "alpha_mask_tint COW_RO returns -5");
+  assert.equal(sha256(hNeg.readBytes(DST_VA, dst64.length)), before, "swap_rb/conv_4_8888/blend_const_alpha/color_matrix/porter_duff/rotate90/poly_span/box_blur/alpha_mask_tint COW_RO 0 bytes mutated");
   assert.equal(iNeg.exports.kwfex_z3e_solid_rects_32(DST_VA, 256, RECTS_VA, midBatch.length, 0, 0x11223344), -5, "solid_rects_32 mid-batch COW_RO returns -5");
   assert.equal(sha256(hNeg.readBytes(DST_VA, dst64.length)), before, "solid_rects_32 mid-batch COW_RO 0 bytes mutated (incl. rect 0 & rect 3!)");
   /* Unmapped rects[] page returns -1 with 0 bytes mutated */
@@ -1198,6 +1241,7 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   assert.equal(iCode.exports.kwfex_z3e_rotate90_32(codePage, 32, SRC_VA, 32, 8, 8, 1), -6, "rotate90 code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_poly_span_fill_32(DST_VA, 256, RECTS_VA + 256n, 4, 0x11223344), -6, "poly_span mid-batch code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_box_blur_3x3_32(codePage, 32, SRC_VA, 32, 8, 8), -6, "box_blur code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_alpha_mask_tint_32(codePage, 32, SRC_VA, 8, 8, 1, 0xff12a8e4), -6, "alpha_mask_tint code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_pattern_8x8_32(codePage, 8, 1, 32, RECTS_VA, 0, 0, 0), -6, "pattern_8x8 code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_solid_rects_32(DST_VA, 256, RECTS_VA, midBatch.length, 0, 0x11223344), -6, "solid_rects_32 mid-batch code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_pattern_8x8_32(DST_VA, 8, 1, 32, 0x0000333300000000n, 0, 0, 0), -1, "pattern_8x8 unmapped pat_va returns -1");
@@ -1231,6 +1275,7 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   hAlias.writeBytes(0x000055555f900000n, packSpans([[0, 0, 8], [0, 0, 0]]));
   assert.equal(iAlias.exports.kwfex_z3e_poly_span_fill_32(0x00007fffff900000n, 32, 0x000055555f900000n, 2, 0x11223344), 1, "poly_span dst/spans alias reject");
   assert.equal(iAlias.exports.kwfex_z3e_box_blur_3x3_32(0x00007fffff900000n, 32, 0x000055555f900010n, 32, 8, 8), 1, "box_blur alias reject");
+  assert.equal(iAlias.exports.kwfex_z3e_alpha_mask_tint_32(0x00007fffff900000n, 32, 0x000055555f900010n, 8, 8, 1, 0xff12a8e4), 1, "alpha_mask_tint alias reject");
 
   /* Cold-writable dst page resolved in-place via check_write */
   const hCold = new MockHost();
@@ -1287,6 +1332,7 @@ for (const [label, w, h, wu, it] of [["64x64", 64, 64, 100, 100], ["256x256", 25
     porter_duff_src_over_32: measure(() => ex.kwfex_z3e_porter_duff_32(DST_VA, s, SRC_VA, s, w, h, 0), wu, it),
     rotate90_cw_32: measure(() => ex.kwfex_z3e_rotate90_32(DST_VA, h * 4, SRC_VA, s, w, h, 1), wu, it),
     box_blur_3x3_32: measure(() => ex.kwfex_z3e_box_blur_3x3_32(DST_VA, s, SRC_VA, s, w, h), wu, it),
+    alpha_mask_tint_32: measure(() => ex.kwfex_z3e_alpha_mask_tint_32(DST_VA, s, SRC_VA, w, w, h, 0xff12a8e4), wu, it),
     pattern_8x8_32: measure(() => ex.kwfex_z3e_pattern_8x8_32(DST_VA, w, h, s, RECTS_VA + 512n, 0, 0, 0), wu, it),
     solid_32: measure(() => ex.kwfex_z3e_solid_32(DST_VA, w, h, s, 0, 0x11223344), wu, it),
     copy_rect_32: measure(() => ex.kwfex_z3e_copy_rect_32(DST_VA, SRC_VA, w, h, s, s), wu, it),
@@ -1330,7 +1376,8 @@ const report = {
   schema: "kwfex.wine-multi-z3e-v128-c2.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18329645803,
+  pinnedZ3ArtifactId: 18332429252,
+  maxSpanPages: 16,
   wasmSizeBytes,
   functionImportCount: fnImports.length,
   statsIndices: { page_slice_hits: IDX_PS_HITS, page_slice_misses: IDX_PS_MISSES },

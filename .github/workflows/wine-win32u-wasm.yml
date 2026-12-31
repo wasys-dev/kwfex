@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18329645803, 0b4f1932: 8-page page_slice_{read,write,rw,read2,rw3,copy_overlap}_span + stats idx 8/9 + inline check_write warming!)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18329645803/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "35148ef30ab0f50730754532b64a79303c90dbb403d37b5181ced1dadfafb64b  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18332429252, 851d25e9: --max-span-pages=1..32 + stats idx 8/9 + inline check_write warming!)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18332429252/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "c4b99491c142c8959fa4b526b140160c9cb4d05b9580df8e537f11a9414c6706  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -1336,6 +1336,7 @@ jobs:
             --export=kwfex_z3e_rotate90_32 \
             --export=kwfex_z3e_poly_span_fill_32 \
             --export=kwfex_z3e_box_blur_3x3_32 \
+            --export=kwfex_z3e_alpha_mask_tint_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
@@ -1422,9 +1423,10 @@ jobs:
             --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 262144 \
             --out-d "$OUT/kwfex_wine_dib_z3e_v128_wp_up64_c2.wasm" \
             --report "$OUT/emit-report-z3e-v128-wp-up64-c2.json"
-          # Single unified multi-op drop-in live ABI 10 binary (ALL 11+ Wine 11.0 hot ops + stats idx 8/9!)
+          # Single unified multi-op drop-in live ABI 10 binary (41 Wine 11.0 ops, 16-page span coalescing + stats idx 8/9!)
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --max-span-pages=16 \
             --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 262144 \
             --out-d "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
             --report "$OUT/emit-report-multi-z3e-v128-up64-c2.json"
@@ -1649,6 +1651,27 @@ jobs:
                 }
               }
               free(src);
+            } else if (mode == 8u) {
+              /* alpha_mask_tint_32: s_stride encodes color_argb */
+              uint32_t color = (uint32_t)s_stride;
+              uint32_t ca = color >> 24;
+              uint32_t tint[4] = { color & 0xffu, (color >> 8) & 0xffu, (color >> 16) & 0xffu, 255u };
+              size_t n = out_n * 4u;
+              uint8_t *d = (uint8_t *)malloc(n);
+              uint8_t *m = (uint8_t *)malloc(out_n);
+              if (!d || !m) { free(d); free(m); free(dst); return 3; }
+              if (fread(d, 1, n, stdin) != n || fread(m, 1, out_n, stdin) != out_n) { free(d); free(m); free(dst); return 4; }
+              uint8_t *o = (uint8_t *)dst;
+              for (size_t i = 0; i < out_n; ++i) {
+                uint32_t ta = (uint32_t)m[i] * ca + 1u;
+                uint32_t a = (ta + (ta >> 8)) >> 8;
+                uint32_t ia = 255u - a;
+                for (size_t c = 0; c < 4u; ++c) {
+                  uint32_t t = tint[c] * a + (uint32_t)d[i * 4u + c] * ia + 1u;
+                  o[i * 4u + c] = (uint8_t)((t + (t >> 8)) >> 8);
+                }
+              }
+              free(d); free(m);
             } else {
               free(dst); return 6;
             }
