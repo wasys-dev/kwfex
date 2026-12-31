@@ -348,7 +348,6 @@ jobs:
             echo "KWFEX_INLINE_CLOSED width=$width arm=inline code=0 kind=halt reason=halt"
 
             for reuse_mode in c d; do
-              reuse_log="results/boot-$width-$reuse_mode-resident"
               if [[ "$reuse_mode" == c ]]; then
                 reuse_module="$PWD/inputs/z3/out/pr92_mode_c.wasm"
                 reuse_initrd="$RUNNER_TEMP/init-1.cpio"
@@ -358,6 +357,7 @@ jobs:
                 reuse_initrd="$RUNNER_TEMP/init-2.cpio"
                 reuse_arm=inline
               fi
+              reuse_log="results/boot-$width-$reuse_arm-resident"
               NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
               KWFEX_INLINE_MODE="$reuse_mode" \
               KWFEX_INLINE_REUSE_INSTANCE=1 \
