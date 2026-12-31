@@ -1020,8 +1020,8 @@ jobs:
               -o "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
             wasm-validate --enable-threads "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
             # Amendment V1.1 attestation: ZERO active data segments AND ZERO __stack_pointer writes on imported backing env.memory!
-            ! wasm-objdump -h "$OUT/kwfex_wine_dib_group_e_${mode}.wasm" | grep -qE '^\s+Data '
-            ! wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_${mode}.wasm" | grep -q 'global\.set 0'
+            wasm-objdump -h "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
+            ! wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_${mode}.wasm" | grep -qE '\(data\b|global\.set 0'
             echo "GROUP_E_ZERO_DATA_AND_STACK_OK mode=$mode"
           done
           wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_simd.wasm" > "$RUNNER_TEMP/group_e_simd.wat"

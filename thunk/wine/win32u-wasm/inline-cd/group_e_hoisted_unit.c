@@ -76,20 +76,15 @@ typedef struct {
 #include "wine_dib_blend_subset.inc"
 #pragma clang diagnostic pop
 
-/* Capability metadata matching Z3 #115 / C2 #118 Amendment V1.1 layout info. */
+/* Capability metadata matching Z3 #115 / C2 #118 Amendment V1.1 layout info.
+ * Written as pure ternary (zero lookup table / zero .rodata / zero Data seg!). */
 __attribute__((visibility("default")))
 int32_t kwfex_inline_layout_info(int32_t idx) {
-  switch (idx) {
-    case 0: return -1;     /* no private memory required (zero data segments!) */
-    case 1: return 0;      /* backingMemIdx = 0 (imported env.memory) */
-    case 2: return 0;      /* UP32 wasm32 backing */
-    case 3: return 12;     /* pageShift */
-    case 4: return 16384;  /* dtlbEntries */
-    case 5: return 1;      /* backingShared = true */
-    case 6: return 0;      /* useMru = 0 (hoisted page-chunked Group E) */
-    case 7: return 1;      /* pageSliceCap = 1 (Group E hoisted!) */
-    default: return -1;
-  }
+  return (idx == 1 || idx == 2 || idx == 6) ? 0
+       : (idx == 5 || idx == 7) ? 1
+       : (idx == 3) ? 12
+       : (idx == 4) ? 16384
+       : -1;
 }
 
 static inline uint32_t e_min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }

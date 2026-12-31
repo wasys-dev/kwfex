@@ -175,7 +175,9 @@ for (const cfg of [
   host.mapScattered(DST_VA, BYTES); host.mapScattered(SRC_VA, BYTES);
   host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, srcInit);
   const inst = new WebAssembly.Instance(mod, host.imports(cfg.isZ3));
-  assert.equal(inst.exports.kwfex_inline_layout_info(7), 1, `${cfg.name} PAGE_SLICE capability bit=1`);
+  const li = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => inst.exports.kwfex_inline_layout_info(i));
+  console.log(`LAYOUT_INFO ${cfg.name}=${JSON.stringify(li)}`);
+  assert.equal(li[7], 1, `${cfg.name} PAGE_SLICE capability bit=1`);
   const fnBlend = cfg.isZ3 ? inst.exports.kwfex_z3e_blend_8888 : inst.exports.kwfex_e_blend_8888;
   const fnSolid = cfg.isZ3 ? inst.exports.kwfex_z3e_solid_32   : inst.exports.kwfex_e_solid_32;
   const fnCopy  = cfg.isZ3 ? inst.exports.kwfex_z3e_copy_rect_32 : inst.exports.kwfex_e_copy_rect_32;
