@@ -495,3 +495,233 @@ int32_t portable_crc32_ieee(uint64_t src_va, int32_t len, uint32_t init, uint32_
   *out_crc = ~crc;
   return KWFEX_GVA_ST_OK;
 }
+
+/* ============================================================================
+ * RFC 2083 PNG Scanline Unfilter Kernels (bpp=4 RGBA, modulo 256)
+ *   - 0 = None
+ *   - 1 = Sub     (fast u32 + unaligned byte carry across mid-pixel page splits)
+ *   - 2 = Up      (page_slice_rw_span + 4x unrolled SIMD128 wasm_i8x16_add)
+ *   - 3 = Average (exact floor((a + b) / 2))
+ *   - 4 = Paeth   (exact RFC 2083 tie-breaking predictor)
+ * All functions fail closed via preflight_{write,read}_span (0 bytes mutated).
+ * ============================================================================ */
+static uint32_t paeth_predictor(uint32_t a, uint32_t b, uint32_t c) {
+  int32_t p = (int32_t)a + (int32_t)b - (int32_t)c;
+  int32_t pa = p - (int32_t)a; if (pa < 0) pa = -pa;
+  int32_t pb = p - (int32_t)b; if (pb < 0) pb = -pb;
+  int32_t pc = p - (int32_t)c; if (pc < 0) pc = -pc;
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+int32_t portable_png_unfilter_up_scalar(uint64_t row_va, uint64_t prev_va, int32_t row_bytes) {
+  if (row_bytes < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (row_bytes == 0 || prev_va == 0) return KWFEX_GVA_ST_OK;
+  uint64_t ulen = (uint64_t)(uint32_t)row_bytes;
+  int32_t pf = kwfex_raw_preflight_write_span(row_va, ulen);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(prev_va, ulen);
+  if (pf != 0) return pf;
+
+  int32_t rem = row_bytes;
+  uint64_t cur_r = row_va, cur_p = prev_va;
+  uint64_t offs[2] = { 0, 0 };
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_rw_span(cur_r, cur_p, rem, offs);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    for (int32_t i = 0; i < n; i++) {
+      uint32_t rv = kwfex_back_load_u8(offs[0] + (uint64_t)(uint32_t)i);
+      uint32_t pv = kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)i);
+      kwfex_back_store_u8(offs[0] + (uint64_t)(uint32_t)i, (rv + pv) & 0xffu);
+    }
+    cur_r += (uint64_t)(uint32_t)n;
+    cur_p += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_png_unfilter_row(uint64_t row_va, uint64_t prev_va,
+                                  int32_t row_bytes, int32_t filter) {
+  if (row_bytes < 0 || filter < 0 || filter > 4) return -KWFEX_GVA_ST_OVERFLOW;
+  if (row_bytes == 0 || filter == 0) return KWFEX_GVA_ST_OK;
+  uint64_t ulen = (uint64_t)(uint32_t)row_bytes;
+
+  int32_t pf = kwfex_raw_preflight_write_span(row_va, ulen);
+  if (pf != 0) return pf;
+  if (filter >= 2 && prev_va != 0) {
+    pf = kwfex_raw_preflight_read_span(prev_va, ulen);
+    if (pf != 0) return pf;
+  }
+
+  if (filter == 1) { /* Sub */
+    uint32_t a[4] = { 0, 0, 0, 0 };
+    uint32_t rot = 0;
+    int32_t rem = row_bytes;
+    uint64_t cur = row_va, off = 0;
+    while (rem > 0) {
+      int32_t n = kwfex_raw_page_slice_write_span(cur, rem, &off);
+      if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+      int32_t i = 0;
+      if (rot == 0) {
+        while (i + 4 <= n) {
+          uint32_t v = kwfex_back_load_u32(off + (uint64_t)(uint32_t)i);
+          a[0] = (a[0] + (v & 0xffu)) & 0xffu;
+          a[1] = (a[1] + ((v >> 8) & 0xffu)) & 0xffu;
+          a[2] = (a[2] + ((v >> 16) & 0xffu)) & 0xffu;
+          a[3] = (a[3] + (v >> 24)) & 0xffu;
+          kwfex_back_store_u32(off + (uint64_t)(uint32_t)i,
+                               a[0] | (a[1] << 8) | (a[2] << 16) | (a[3] << 24));
+          i += 4;
+        }
+      }
+      while (i < n) {
+        uint32_t b = kwfex_back_load_u8(off + (uint64_t)(uint32_t)i);
+        a[rot] = (a[rot] + b) & 0xffu;
+        kwfex_back_store_u8(off + (uint64_t)(uint32_t)i, a[rot]);
+        rot = (rot + 1u) & 3u;
+        i++;
+      }
+      cur += (uint64_t)(uint32_t)n;
+      rem -= n;
+    }
+    return KWFEX_GVA_ST_OK;
+  }
+
+  if (filter == 2) { /* Up (SIMD128 64 B/iter) */
+    if (prev_va == 0) return KWFEX_GVA_ST_OK;
+    int32_t rem = row_bytes;
+    uint64_t cur_r = row_va, cur_p = prev_va;
+    uint64_t offs[2] = { 0, 0 };
+    while (rem > 0) {
+      int32_t n = kwfex_raw_page_slice_rw_span(cur_r, cur_p, rem, offs);
+      if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+      int32_t i = 0;
+#ifdef __wasm_simd128__
+      while (i + 64 <= n) {
+        uint64_t dr = offs[0] + (uint64_t)(uint32_t)i;
+        uint64_t dp = offs[1] + (uint64_t)(uint32_t)i;
+        kwfex_back_store_v128(dr,      wasm_i8x16_add(kwfex_back_load_v128(dr),      kwfex_back_load_v128(dp)));
+        kwfex_back_store_v128(dr + 16, wasm_i8x16_add(kwfex_back_load_v128(dr + 16), kwfex_back_load_v128(dp + 16)));
+        kwfex_back_store_v128(dr + 32, wasm_i8x16_add(kwfex_back_load_v128(dr + 32), kwfex_back_load_v128(dp + 32)));
+        kwfex_back_store_v128(dr + 48, wasm_i8x16_add(kwfex_back_load_v128(dr + 48), kwfex_back_load_v128(dp + 48)));
+        i += 64;
+      }
+      while (i + 16 <= n) {
+        uint64_t dr = offs[0] + (uint64_t)(uint32_t)i;
+        uint64_t dp = offs[1] + (uint64_t)(uint32_t)i;
+        kwfex_back_store_v128(dr, wasm_i8x16_add(kwfex_back_load_v128(dr), kwfex_back_load_v128(dp)));
+        i += 16;
+      }
+#endif
+      while (i < n) {
+        uint32_t rv = kwfex_back_load_u8(offs[0] + (uint64_t)(uint32_t)i);
+        uint32_t pv = kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)i);
+        kwfex_back_store_u8(offs[0] + (uint64_t)(uint32_t)i, (rv + pv) & 0xffu);
+        i++;
+      }
+      cur_r += (uint64_t)(uint32_t)n;
+      cur_p += (uint64_t)(uint32_t)n;
+      rem -= n;
+    }
+    return KWFEX_GVA_ST_OK;
+  }
+
+  if (filter == 3) { /* Average */
+    uint32_t a[4] = { 0, 0, 0, 0 };
+    uint32_t rot = 0;
+    int32_t rem = row_bytes;
+    uint64_t cur_r = row_va, cur_p = prev_va;
+    uint64_t offs[2] = { 0, 0 };
+    while (rem > 0) {
+      int32_t n = prev_va != 0
+        ? kwfex_raw_page_slice_rw_span(cur_r, cur_p, rem, offs)
+        : kwfex_raw_page_slice_write_span(cur_r, rem, &offs[0]);
+      if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+      for (int32_t i = 0; i < n; i++) {
+        uint32_t f = kwfex_back_load_u8(offs[0] + (uint64_t)(uint32_t)i);
+        uint32_t b = prev_va != 0 ? kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)i) : 0u;
+        uint32_t out = (f + ((a[rot] + b) >> 1)) & 0xffu;
+        kwfex_back_store_u8(offs[0] + (uint64_t)(uint32_t)i, out);
+        a[rot] = out;
+        rot = (rot + 1u) & 3u;
+      }
+      cur_r += (uint64_t)(uint32_t)n;
+      if (prev_va != 0) cur_p += (uint64_t)(uint32_t)n;
+      rem -= n;
+    }
+    return KWFEX_GVA_ST_OK;
+  }
+
+  /* filter == 4: Paeth */
+  uint32_t a[4] = { 0, 0, 0, 0 };
+  uint32_t c[4] = { 0, 0, 0, 0 };
+  uint32_t rot = 0;
+  int32_t rem = row_bytes;
+  uint64_t cur_r = row_va, cur_p = prev_va;
+  uint64_t offs[2] = { 0, 0 };
+  while (rem > 0) {
+    int32_t n = prev_va != 0
+      ? kwfex_raw_page_slice_rw_span(cur_r, cur_p, rem, offs)
+      : kwfex_raw_page_slice_write_span(cur_r, rem, &offs[0]);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    for (int32_t i = 0; i < n; i++) {
+      uint32_t f = kwfex_back_load_u8(offs[0] + (uint64_t)(uint32_t)i);
+      uint32_t b = prev_va != 0 ? kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)i) : 0u;
+      uint32_t out = (f + paeth_predictor(a[rot], b, c[rot])) & 0xffu;
+      kwfex_back_store_u8(offs[0] + (uint64_t)(uint32_t)i, out);
+      a[rot] = out;
+      c[rot] = b;
+      rot = (rot + 1u) & 3u;
+    }
+    cur_r += (uint64_t)(uint32_t)n;
+    if (prev_va != 0) cur_p += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_png_unfilter_image(uint64_t img_va, uint64_t filters_va,
+                                    int32_t row_bytes, int32_t height) {
+  if (row_bytes < 0 || height < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (row_bytes == 0 || height == 0) return KWFEX_GVA_ST_OK;
+  uint64_t total_bytes = (uint64_t)(uint32_t)row_bytes * (uint64_t)(uint32_t)height;
+
+  /* Phase-1 atomic preflight: image writable + filters readable + all filter bytes in 0..4. */
+  int32_t pf = kwfex_raw_preflight_write_span(img_va, total_bytes);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(filters_va, (uint64_t)(uint32_t)height);
+  if (pf != 0) return pf;
+  int32_t frem = height;
+  uint64_t fcur = filters_va, foff = 0;
+  while (frem > 0) {
+    int32_t n = kwfex_raw_page_slice_read_span(fcur, frem, &foff);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    for (int32_t i = 0; i < n; i++) {
+      if (kwfex_back_load_u8(foff + (uint64_t)(uint32_t)i) > 4u) return -KWFEX_GVA_ST_OVERFLOW;
+    }
+    fcur += (uint64_t)(uint32_t)n;
+    frem -= n;
+  }
+
+  /* Phase-2: unfilter rows sequentially (row 0 has prev_va = 0). */
+  int32_t y = 0;
+  fcur = filters_va;
+  frem = height;
+  while (frem > 0) {
+    int32_t n = kwfex_raw_page_slice_read_span(fcur, frem, &foff);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    for (int32_t i = 0; i < n; i++) {
+      int32_t flt = (int32_t)kwfex_back_load_u8(foff + (uint64_t)(uint32_t)i);
+      uint64_t r_va = img_va + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)row_bytes;
+      uint64_t p_va = y == 0 ? 0 : (r_va - (uint64_t)(uint32_t)row_bytes);
+      int32_t rc = portable_png_unfilter_row(r_va, p_va, row_bytes, flt);
+      if (rc != 0) return rc;
+      y++;
+    }
+    fcur += (uint64_t)(uint32_t)n;
+    frem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}

@@ -65,6 +65,34 @@ function crc32Ref(u8, init = 0) {
   return (~c) >>> 0;
 }
 
+function paethRef(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function pngUnfilterImageRef(buf, filters, rowBytes, height) {
+  const out = buf.slice();
+  for (let y = 0; y < height; y++) {
+    const f = filters[y];
+    const row = y * rowBytes;
+    const prev = row - rowBytes;
+    for (let x = 0; x < rowBytes; x++) {
+      const a = x >= 4 ? out[row + x - 4] : 0;
+      const b = y > 0 ? out[prev + x] : 0;
+      const c = (y > 0 && x >= 4) ? out[prev + x - 4] : 0;
+      const v = out[row + x];
+      if (f === 1) out[row + x] = (v + a) & 0xff;
+      else if (f === 2) out[row + x] = (v + b) & 0xff;
+      else if (f === 3) out[row + x] = (v + ((a + b) >> 1)) & 0xff;
+      else if (f === 4) out[row + x] = (v + paethRef(a, b, c)) & 0xff;
+    }
+  }
+  return out;
+}
+
 function measure(fn, warmup = 30, iters = 120) {
   for (let i = 0; i < warmup; i++) fn();
   const s = [];
@@ -406,6 +434,69 @@ for (const [label, layout, isMem64] of variants) {
   const crc32k = measure(() => ex.portable_crc32_ieee(vaLz, 32768, 0, outPtr));
   ex.kwfex_inline_unbind_tlb();
 
+  /* 7. RFC 2083 PNG scanline unfilter (Sub/Up/Average/Paeth, bpp=4, widths 1..256 + page straddle + fail-closed + 256x256 timing). */
+  const vaPngImg = 0x80_00d0_0000n, vaPngFilt = 0x80_00e0_0000n, vaPngStr = 0x80_00f0_0000n;
+  const pngBase = h.allocContig(64), filtBase = h.allocContig(1), strBase = h.allocContig(4);
+  for (let p = 0; p < 64; p++) h.mapPage(vaPngImg + BigInt(p) * PAGE_SIZE, pngBase + BigInt(p) * PAGE_SIZE, { write: true });
+  h.mapPage(vaPngFilt, filtBase, { write: true });
+  for (let p = 0; p < 4; p++) h.mapPage(vaPngStr + BigInt(p) * PAGE_SIZE, strBase + BigInt(p) * PAGE_SIZE, { write: true });
+
+  for (const w of [1, 3, 5, 15, 64, 256]) {
+    const rb = w * 4;
+    const rows = w === 256 ? 256 : 10;
+    const imgBuf = new Uint8Array(rb * rows);
+    for (let i = 0; i < imgBuf.length; i++) imgBuf[i] = (i * 31 + (i >> 3) * 13 + 7) & 0xff;
+    const fltBuf = new Uint8Array(rows);
+    for (let y = 0; y < rows; y++) fltBuf[y] = y % 5; /* None, Sub, Up, Average, Paeth */
+    const expPng = pngUnfilterImageRef(imgBuf, fltBuf, rb, rows);
+    h.writeBytes(vaPngImg, imgBuf);
+    h.writeBytes(vaPngFilt, fltBuf);
+    ok(ex.portable_png_unfilter_image(vaPngImg, vaPngFilt, rb, rows) === 0 &&
+       Buffer.compare(h.readBytes(vaPngImg, imgBuf.length), expPng) === 0,
+      `${label}: PNG unfilter w=${w} rows=${rows} all 5 filters bit-exact`);
+  }
+  /* Page-straddling scanline starting at +4094 (mid-pixel 4 KiB split across all 4 filters!) */
+  for (let f = 1; f <= 4; f++) {
+    const rb = 60, rows = 3;
+    const imgBuf = new Uint8Array(rb * rows);
+    for (let i = 0; i < imgBuf.length; i++) imgBuf[i] = (i * 59 + f * 17) & 0xff;
+    const fltBuf = Uint8Array.from([f, f, f]);
+    const expStr = pngUnfilterImageRef(imgBuf, fltBuf, rb, rows);
+    h.writeBytes(vaPngStr + 4094n, imgBuf);
+    h.writeBytes(vaPngFilt, fltBuf);
+    ok(ex.portable_png_unfilter_image(vaPngStr + 4094n, vaPngFilt, rb, rows) === 0 &&
+       Buffer.compare(h.readBytes(vaPngStr + 4094n, imgBuf.length), expStr) === 0,
+      `${label}: PNG unfilter page-straddle +4094 filter=${f} bit-exact`);
+  }
+  /* Fail-closed checks: COW_RO=-5, code_flag=-6, unmapped=-1, invalid filter byte -> -3 (0 bytes mutated!) */
+  ok(ex.portable_png_unfilter_image(vaSetCow, vaPngFilt, 1024, 16) === -5 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33),
+    `${label}: PNG unfilter COW_RO returns -5 with 0 bytes mutated`);
+  ok(ex.portable_png_unfilter_image(vaSetCode, vaPngFilt, 1024, 12) === -6 &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: PNG unfilter code_flag returns -6 with 0 bytes mutated`);
+  ok(ex.portable_png_unfilter_image(0x80_0900_0000n, vaPngFilt, 64, 2) === -1,
+    `${label}: PNG unfilter unmapped returns -1`);
+  h.writeBytes(vaPngImg, new Uint8Array(256).fill(0x21));
+  h.writeBytes(vaPngFilt, Uint8Array.from([0, 9]));
+  ok(ex.portable_png_unfilter_image(vaPngImg, vaPngFilt, 128, 2) === -3 &&
+     h.readBytes(vaPngImg, 256).every((b) => b === 0x21),
+    `${label}: PNG unfilter invalid filter byte=9 returns -3 with 0 bytes mutated`);
+
+  /* 256x256 RGBA Up-filter mock-TLB timing: SIMD128 (i8x16.add) vs scalar */
+  const upFlt = new Uint8Array(256).fill(2);
+  upFlt[0] = 0;
+  h.writeBytes(vaPngFilt, upFlt);
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const pngUpSimd = measure(() => ex.portable_png_unfilter_image(vaPngImg, vaPngFilt, 1024, 256), 15, 60);
+  const pngUpScalar = measure(() => {
+    for (let y = 1; y < 256; y++) {
+      const r = vaPngImg + BigInt(y * 1024);
+      ex.portable_png_unfilter_up_scalar(r, r - 1024n, 1024);
+    }
+  }, 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -415,6 +506,7 @@ for (const [label, layout, isMem64] of variants) {
     memcmp32kScalarVsV128: { scalar: cmpScalar, v128: cmpV128, speedup: Number((cmpScalar.medianUs / cmpV128.medianUs).toFixed(2)) },
     memchr32kScalarVsV128: { scalar: chrScalar, v128: chrV128, speedup: Number((chrScalar.medianUs / chrV128.medianUs).toFixed(2)) },
     crc32_32k: crc32k,
+    pngUp256x256: { scalar: pngUpScalar, v128: pngUpSimd, speedup: Number((pngUpScalar.medianUs / pngUpSimd.medianUs).toFixed(2)) },
   };
 }
 
@@ -426,4 +518,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x crc32_32k=${summary.up64.crc32_32k.medianUs}us/${summary.up32.crc32_32k.medianUs}us imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} memcmp_v128=${summary.up64.memcmp32kScalarVsV128.speedup}x/${summary.up32.memcmp32kScalarVsV128.speedup}x memchr_v128=${summary.up64.memchr32kScalarVsV128.speedup}x/${summary.up32.memchr32kScalarVsV128.speedup}x crc32_32k=${summary.up64.crc32_32k.medianUs}us/${summary.up32.crc32_32k.medianUs}us png_up256=${summary.up64.pngUp256x256.speedup}x/${summary.up32.pngUp256x256.speedup}x imports=12 fail_closed=true`);
