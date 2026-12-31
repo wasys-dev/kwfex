@@ -335,10 +335,9 @@ jobs:
             .totals.auto_hoisted_loops >= 5 and
             .totals.guest_loads > 0 and .totals.guest_stores > 0 and
             .totals.backing_raw_v128_loads > 0 and
-            .totals.backing_raw_v128_stores > 0 and
-            .totals.backing_raw_memory_copies > 0
+            .totals.backing_raw_v128_stores > 0
           ' "$out/wine-auto-hoist-simd-provenance.json" >/dev/null; then
-            echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL vector backing accesses or pure-copy bulk lowering missing' >&2
+            echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL vector backing accesses missing' >&2
             jq . "$out/wine-auto-hoist-simd-provenance.json" >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
             cat "$out/wine-auto-hoist-simd-lower.log" >&2
@@ -352,9 +351,9 @@ jobs:
               exit 1
             fi
           done
-          if ! grep -Fq 'KWFEX_GUESTVA_AUTO_HOIST_BULK_COPY fn=kwfex_wine_copy_rect_32 ' \
+          if ! grep -Eq 'KWFEX_BULK_COPY_CANDIDATE fn=kwfex_wine_copy_rect_32 .* matched=0 reason=destination_read_modify_write' \
               "$out/wine-auto-hoist-simd.log"; then
-            echo 'WINE_COPY_BULK_LOWERING=FAIL validated pure-copy loop was not lowered to backing bulk copy' >&2
+            echo 'WINE_COPY_LOOP_SEMANTICS=FAIL expected R2_XORPEN copy_rect_32 read-modify-write diagnostic' >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
@@ -379,7 +378,8 @@ jobs:
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
-          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS loops=5 blend_8888=2 blend_32=1 solid_32=1 copy_rect_32=1 copy_bulk=1'
+          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS loops=5 blend_8888=2 blend_32=1 solid_32=1 copy_rect_32=1 copy_rect_rop=R2_XORPEN'
+          echo 'WINE_COPY_RECT_XOR_SEMANTICS=PASS copy_rect_32=checked_xor_loop bulk_copy_fixture=portable_identity'
           vector_memory_ops=$(grep -E -c ' (load|store) <(16 x i8|8 x i16|4 x i32|2 x i64|4 x float|2 x double)>' \
             "$out/wine-auto-hoist-simd-backing.ll" || true)
           printf '%s\n' "$vector_memory_ops" > "$out/wine-auto-hoist-simd-vector-memory-ops.txt"
@@ -568,8 +568,13 @@ jobs:
             "$out/portable-over-auto-provenance.json" >/dev/null
           jq -e '.totals.auto_hoisted_loops >= 1 and
                  .totals.backing_raw_v128_loads > 0 and
-                 .totals.backing_raw_v128_stores > 0' \
+                 .totals.backing_raw_v128_stores > 0 and
+                 .totals.backing_raw_memory_copies > 0' \
             "$out/portable-over-simd-provenance.json" >/dev/null
+          grep -Eq 'KWFEX_BULK_COPY_CANDIDATE fn=kwfex_guestva_portable_copy_u32 .* matched=1 reason=validated_identity_copy' \
+            "$out/portable-over-simd.log"
+          grep -F 'KWFEX_GUESTVA_AUTO_HOIST_BULK_COPY fn=kwfex_guestva_portable_copy_u32 ' \
+            "$out/portable-over-simd.log"
           grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_guestva_portable_over_u32 ' \
             "$out/portable-over-simd.log"
           grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_guestva_portable_over_u32 ' \
@@ -586,6 +591,7 @@ jobs:
             wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
               -z stack-size=65536 --export=kwfex_guestva_portable_over_u32 \
               --export=kwfex_guestva_premul_alpha_u32 \
+              --export=kwfex_guestva_portable_copy_u32 \
               "$RUNNER_TEMP/portable-over-$variant.o" \
               -o "$RUNNER_TEMP/portable-over-$variant-placeholders.wasm"
           done
@@ -658,7 +664,8 @@ jobs:
           node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
             "$out/portable-over-auto-simd-mode-d-up64.wat" \
             "$out/portable-over-function-simd-audit.json" \
-            kwfex_guestva_portable_over_u32 kwfex_guestva_premul_alpha_u32
+            kwfex_guestva_portable_over_u32 kwfex_guestva_premul_alpha_u32 \
+            kwfex_guestva_portable_copy_u32
           if ! jq -e '
             .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.simd_vs_scalar_speedup >= 1.5 and
             .wine_auto_hoist.copy_rect_32_v8_mock_tlb_microbench_only.auto_e_simd_us <=

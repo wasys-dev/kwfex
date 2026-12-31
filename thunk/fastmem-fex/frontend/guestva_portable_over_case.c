@@ -50,3 +50,14 @@ void kwfex_guestva_premul_alpha_u32(guest_u32_ptr dst, guest_u32_ptr src,
     dst[i] = blue | (green << 8) | (red << 16) | (alpha << 24);
   }
 }
+
+/* A separate identity-copy loop exercises guarded backing memory.copy. */
+__attribute__((noinline, visibility("default")))
+void kwfex_guestva_portable_copy_u32(guest_u32_ptr dst, guest_u32_ptr src,
+                                     uint32_t width, uint32_t rows) {
+  for (uint32_t y = 0; y < rows; ++y) {
+    for (uint32_t x = 0; x < width; ++x) dst[x] = src[x];
+    dst += width;
+    src += width;
+  }
+}

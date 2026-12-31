@@ -44,9 +44,9 @@ for (const name of exports) {
   };
   assert(row.extract_lane === 0 && row.replace_lane === 0,
     `${name} contains scalarized SIMD lane operations`);
-  if (name === "kwfex_wine_copy_rect_32") {
+  if (name === "kwfex_guestva_portable_copy_u32") {
     assert(row.memory_copies > 0,
-      `${name} should lower its validated pure-copy loop to memory.copy`);
+      `${name} should lower its validated identity loop to memory.copy`);
   } else {
     assert(row.simd_ops > 0, `${name} implementation ${implementation} was not SIMD-vectorized`);
   }

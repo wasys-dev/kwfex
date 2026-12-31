@@ -1343,6 +1343,25 @@ Value *guestStreamPointerAtState(const NestedPageSliceLoop::GuestStream &Stream,
 
 bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
                               NestedPageSliceLoop &Out, std::string &Reason) {
+  struct BulkCopyCandidateTrace {
+    Function &F;
+    Loop &L;
+    const std::string &MatchReason;
+    bool Matched = false;
+    const char *ResultReason = nullptr;
+
+    ~BulkCopyCandidateTrace() {
+      if (!F.getName().contains("copy")) return;
+      errs() << "KWFEX_BULK_COPY_CANDIDATE fn=" << F.getName()
+             << " loop=" << L.getHeader()->getName()
+             << " matched=" << (Matched ? 1 : 0) << " reason=";
+      if (ResultReason) errs() << ResultReason;
+      else if (!MatchReason.empty()) errs() << MatchReason;
+      else errs() << "unsupported_copy_candidate_shape";
+      errs() << "\n";
+    }
+  } CopyTrace{*L.getHeader()->getParent(), L, Reason};
+
   Out = NestedPageSliceLoop{};
   if (!L.isInnermost()) {
     Reason = "loop_not_innermost";
@@ -1619,8 +1638,10 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
   // A validated non-overlapping source/destination page slice is enough to
   // replace this exact one-load/one-store identity loop with one backing
   // memcpy. Keep every non-identity loop on the ordinary vectorizer path.
-  const bool IdentityCopyBody = Out.Src.valid() && !Out.ReadsDst &&
-      Out.Loads.size() == 1 &&
+  const bool HasCopyStreamCandidate = Out.Src.valid() && Out.Store;
+  const bool DirectSourceCopyCandidate = HasCopyStreamCandidate &&
+      !Out.ReadsDst && Out.Loads.size() == 1;
+  const bool IdentityCopyBody = DirectSourceCopyCandidate &&
       Out.Store->getValueOperand() == Out.Loads.front();
   bool HasOnlyCopyStatePhis = Out.Counter && Out.Dst.Phi && Out.Src.Phi &&
       Out.Dst.Phi != Out.Src.Phi && Out.Dst.Phi != Out.Counter &&
@@ -1637,6 +1658,18 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
       !Out.Dst.IndexedByCounter && !Out.Src.IndexedByCounter;
   Out.BulkCopy = IdentityCopyBody &&
                  (CounterIndexedCopy || PointerInductionCopy);
+  if (HasCopyStreamCandidate) {
+    CopyTrace.Matched = Out.BulkCopy;
+    CopyTrace.ResultReason = Out.ReadsDst
+        ? "destination_read_modify_write"
+        : (Out.Loads.size() != 1
+               ? "source_load_count_not_one"
+               : (!IdentityCopyBody
+                      ? "store_value_not_direct_source_load"
+                      : (!CounterIndexedCopy && !PointerInductionCopy
+                             ? "unsupported_copy_state_shape"
+                             : "validated_identity_copy")));
+  }
 
   Out.L = &L;
   Out.Header = Header;

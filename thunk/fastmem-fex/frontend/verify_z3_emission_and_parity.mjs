@@ -1096,6 +1096,9 @@ function u32Pattern(count, value) {
 }
 
 const PORTABLE_OVER_COUNT = 1024;
+const PORTABLE_COPY_WIDTH = 64;
+const PORTABLE_COPY_ROWS = 16;
+const PORTABLE_COPY_COUNT = PORTABLE_COPY_WIDTH * PORTABLE_COPY_ROWS;
 
 function portableOverSeed() {
   const source = new Uint8Array(PORTABLE_OVER_COUNT * 4);
@@ -1216,6 +1219,97 @@ function portableOverRun(wasm, layout, forD, scenario = "normal") {
     page_slice_misses: sliceMisses,
     code_slow_writes: codeSlow,
     direct_write_hits: directWrites,
+  };
+}
+
+function portableCopySeed() {
+  const source = new Uint8Array(PORTABLE_COPY_COUNT * 4);
+  const destination = new Uint8Array(PORTABLE_COPY_COUNT * 4);
+  const src = new DataView(source.buffer);
+  const dst = new DataView(destination.buffer);
+  for (let i = 0; i < PORTABLE_COPY_COUNT; i++) {
+    src.setUint32(i * 4, (i * 0x9e3779b9 + 0x13579bdf) >>> 0, true);
+    dst.setUint32(i * 4, (i * 0x85ebca6b + 0x2468ace0) >>> 0, true);
+  }
+  return { source, destination };
+}
+
+function preparePortableCopy(host, instance, { alias = false } = {}) {
+  const srcBase = 0x98_0000_0000n;
+  const dstBase = 0x98_0001_0000n;
+  const { source, destination } = portableCopySeed();
+  host.mapRange(srcBase, source.length);
+  if (alias) {
+    host.mapPage(srcBase);
+    host.mapAliasPage(dstBase, srcBase);
+  } else {
+    host.mapRange(dstBase, destination.length);
+  }
+  host.writeGuest(srcBase, source);
+  if (!alias) host.writeGuest(dstBase, destination);
+  return {
+    srcBase,
+    dstBase,
+    source,
+    destination: alias ? source : destination,
+    run: () => instance.exports.kwfex_guestva_portable_copy_u32(
+      dstBase, srcBase, PORTABLE_COPY_WIDTH, PORTABLE_COPY_ROWS),
+    output: () => host.readGuest(dstBase, source.length),
+    reset: () => {
+      host.writeGuest(srcBase, source);
+      if (!alias) host.writeGuest(dstBase, destination);
+    },
+  };
+}
+
+function portableCopyRun(wasm, layout, forD, scenario = "normal") {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, forD);
+  const prepared = preparePortableCopy(host, instance,
+    { alias: scenario === "same-physical-alias" });
+  if (scenario === "code-flag") host.markCodePage(prepared.dstBase);
+  if (scenario === "cow-ro") host.setWritable(prepared.dstBase, false);
+  host.primeRange(prepared.srcBase, prepared.source.length,
+                  { read: true, write: false });
+  host.primeRange(prepared.dstBase, prepared.destination.length,
+                  { read: true, write: true });
+  instance.exports.kwfex_inline_reset_stats?.();
+  let trapped = false;
+  try { prepared.run(); } catch { trapped = true; }
+  const output = prepared.output();
+  const pageSliceHits = forD
+      ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
+  const pageSliceMisses = forD
+      ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_MISSES)) : 0;
+  const directWriteHits = forD
+      ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_WRITE_HITS)) : 0;
+  const codeSlowWrites = forD
+      ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_CODE_SLOW_WRITES)) : 0;
+  if (scenario === "normal") {
+    same(output, prepared.source, "portable identity-copy exact output");
+  } else if (scenario === "same-physical-alias") {
+    same(output, prepared.source, "portable identity-copy alias fallback output");
+    ensure(pageSliceHits === 0 && pageSliceMisses > 0,
+      `portable identity-copy alias must reject slice: hits=${pageSliceHits} misses=${pageSliceMisses}`);
+  } else if (scenario === "code-flag") {
+    same(output, prepared.source, "portable identity-copy code-flag fallback output");
+    ensure(pageSliceHits === 0 && pageSliceMisses > 0 &&
+           codeSlowWrites > 0 && directWriteHits === 0,
+      `portable identity-copy code-flag evidence: hits=${pageSliceHits} misses=${pageSliceMisses} codeSlow=${codeSlowWrites} directWrites=${directWriteHits}`);
+  } else if (scenario === "cow-ro") {
+    same(output, prepared.destination, "portable identity-copy COW_RO preserves destination");
+    ensure(trapped && pageSliceHits === 0 && pageSliceMisses > 0,
+      `portable identity-copy COW_RO evidence: trapped=${trapped} hits=${pageSliceHits} misses=${pageSliceMisses}`);
+  }
+  return {
+    digest: sha256(output),
+    expected_digest: sha256(scenario === "cow-ro" ? prepared.destination : prepared.source),
+    trapped,
+    callbacks: host.loadCalls + host.storeCalls,
+    page_slice_hits: pageSliceHits,
+    page_slice_misses: pageSliceMisses,
+    code_slow_writes: codeSlowWrites,
+    direct_write_hits: directWriteHits,
   };
 }
 
@@ -1819,6 +1913,43 @@ const portableSimdVsScalar = portableAutoBench.median_us / portableSimdBench.med
 console.log(`PORTABLE_OVER_AUTO_SIMD_VS_SCALAR=OBSERVED speedup=${portableSimdVsScalar.toFixed(3)} lane_scalarization=audited_after_emit`);
 console.log("PORTABLE_OVER_C_AUTO_HOIST_SIMD=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 remaining_raw_imports=0 fail_closed=1 v8_mock_tlb_only=1 liveLinuxIntegration=false");
 
+const portableCopyC = portableCopyRun(portableOverD0.c, up64Layout, false);
+const portableCopyD0_64 = portableCopyRun(portableOverD0.d64, up64Layout, true);
+const portableCopyD0_32 = portableCopyRun(portableOverD0.d32, up32Layout, true);
+const portableCopyE64 = portableCopyRun(portableOverAuto.d64, up64Layout, true);
+const portableCopyE32 = portableCopyRun(portableOverAuto.d32, up32Layout, true);
+const portableCopySimd64 = portableCopyRun(portableOverAutoSimd.d64, up64Layout, true);
+const portableCopySimd32 = portableCopyRun(portableOverAutoSimd.d32, up32Layout, true);
+for (const [label, result] of [
+  ["D0 UP64", portableCopyD0_64], ["D0 UP32", portableCopyD0_32],
+  ["AUTO_E UP64", portableCopyE64], ["AUTO_E UP32", portableCopyE32],
+  ["AUTO_E_SIMD UP64", portableCopySimd64], ["AUTO_E_SIMD UP32", portableCopySimd32],
+]) {
+  same(portableCopyC.digest, result.digest, `portable identity-copy ${label} parity`);
+  ensure(result.callbacks === 0,
+    `portable identity-copy ${label} unexpectedly used host callbacks`);
+}
+for (const [label, result] of [
+  ["AUTO_E UP64", portableCopyE64], ["AUTO_E UP32", portableCopyE32],
+  ["AUTO_E_SIMD UP64", portableCopySimd64], ["AUTO_E_SIMD UP32", portableCopySimd32],
+]) {
+  ensure(result.page_slice_hits > 0,
+    `portable identity-copy ${label} did not enter validated page-slice bulk path`);
+}
+const portableCopyFallbackRows = [];
+for (const [variant, moduleBytes] of [["auto", portableOverAuto],
+                                      ["auto-simd", portableOverAutoSimd]]) {
+  for (const [width, layout] of [["UP64", up64Layout], ["UP32", up32Layout]]) {
+    for (const scenario of ["code-flag", "cow-ro", "same-physical-alias"]) {
+      portableCopyFallbackRows.push({ variant, width, scenario,
+        ...portableCopyRun(moduleBytes[`d${width === "UP64" ? 64 : 32}`],
+                           layout, true, scenario) });
+    }
+  }
+}
+console.log("PORTABLE_COPY_BULK=PASS mode_c=1 mode_d0_up64=1 mode_d0_up32=1 auto_e=1 auto_e_simd=1 backing_memory_copy=1 exact_output=1");
+console.log("PORTABLE_COPY_AUTO_E_FALLBACK=PASS variants=scalar,simd widths=UP32,UP64 cases=code_flag,cow_ro,same_physical_alias slice_alias_hits=0");
+
 const premulC = premulRun(portableOverD0.c, up64Layout, false);
 const premulD0_64 = premulRun(portableOverD0.d64, up64Layout, true);
 const premulD0_32 = premulRun(portableOverD0.d32, up32Layout, true);
@@ -1979,6 +2110,21 @@ const report = {
       warm_0_c_calls: true,
       sha256_parity: true,
     },
+  },
+  portable_copy_identity_auto_hoist: {
+    source: "guestva_portable_over_case.c",
+    pixel_count: PORTABLE_COPY_COUNT,
+    mode_c_sha256: portableCopyC.digest,
+    mode_d0_up64_sha256: portableCopyD0_64.digest,
+    mode_d0_up32_sha256: portableCopyD0_32.digest,
+    auto_e_up64_sha256: portableCopyE64.digest,
+    auto_e_up32_sha256: portableCopyE32.digest,
+    auto_e_simd_up64_sha256: portableCopySimd64.digest,
+    auto_e_simd_up32_sha256: portableCopySimd32.digest,
+    fallback_cases: portableCopyFallbackRows,
+    validated_bulk_memory_copy: true,
+    evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+    liveLinuxIntegration: false,
   },
   portable_premul_alpha_auto_hoist_simd: {
     source: "guestva_portable_over_case.c",
