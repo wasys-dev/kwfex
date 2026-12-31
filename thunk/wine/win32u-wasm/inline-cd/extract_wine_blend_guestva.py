@@ -29,6 +29,7 @@ WINE_COMMIT = "db11d0fe6a169c457e23d007e20404643d067aa8"
 
 VERBATIM_HELPERS = [
     ("field_masks",               r"^static const (?:DWORD|BYTE|int|unsigned(?: int)?) field_masks\["),
+    ("pixel_masks_1",             r"^static const BYTE pixel_masks_1\[8\]"),
     ("get_field",                 r"^static inline DWORD get_field\("),
     ("put_field",                 r"^static inline DWORD put_field\("),
     ("rgb_to_pixel_masks",        r"^static DWORD rgb_to_pixel_masks\("),
@@ -40,10 +41,23 @@ VERBATIM_HELPERS = [
     ("blend_rgb",                 r"^static inline DWORD blend_rgb\("),
 ]
 
-NATIVE_PTR_HELPERS = [
-    ("get_pixel_ptr_32", r"^static inline DWORD \*get_pixel_ptr_32\("),
-    ("get_pixel_ptr_24", r"^static inline BYTE \*get_pixel_ptr_24\("),
-    ("get_pixel_ptr_16", r"^static inline WORD \*get_pixel_ptr_16\("),
+NATIVE_ONLY_HELPERS = [
+    ("get_pixel_ptr_32",        r"^static inline DWORD \*get_pixel_ptr_32\("),
+    ("get_pixel_ptr_24",        r"^static inline BYTE \*get_pixel_ptr_24\("),
+    ("get_pixel_ptr_16",        r"^static inline WORD \*get_pixel_ptr_16\("),
+    ("get_pixel_ptr_8",         r"^static inline BYTE \*get_pixel_ptr_8\("),
+    ("do_rop_32",               r"^static inline void do_rop_32\("),
+    ("rgb_to_pixel_colortable", r"^static DWORD rgb_to_pixel_colortable\("),
+    ("rgb_lookup_colortable_ctx", r"^struct rgb_lookup_colortable_ctx\b"),
+    ("rgb_lookup_colortable_init", r"^static void rgb_lookup_colortable_init\("),
+    ("rgb_lookup_colortable",   r"^static inline BYTE rgb_lookup_colortable\("),
+]
+
+PALETTE_GVA_HELPERS = [
+    ("rgb_to_pixel_colortable",    r"^static DWORD rgb_to_pixel_colortable\("),
+    ("rgb_lookup_colortable_ctx",  r"^struct rgb_lookup_colortable_ctx\b"),
+    ("rgb_lookup_colortable_init", r"^static void rgb_lookup_colortable_init\("),
+    ("rgb_lookup_colortable",      r"^static inline BYTE rgb_lookup_colortable\("),
 ]
 
 LOOP_FUNCS = [
@@ -52,6 +66,8 @@ LOOP_FUNCS = [
     ("blend_rects_24",   r"^static void blend_rects_24\("),
     ("blend_rects_555",  r"^static void blend_rects_555\("),
     ("blend_rects_16",   r"^static void blend_rects_16\("),
+    ("blend_rects_8",    r"^static void blend_rects_8\("),
+    ("solid_rects_32",   r"^static void solid_rects_32\("),
 ]
 
 
@@ -82,11 +98,12 @@ def wrap_loop_guestva(name, snippet):
             raise RuntimeError(f"{name}: expected {expected} matches for {label}, got {n}")
         counts[label] = n
 
-    sub_exact(
-        r"DWORD \*src_ptr = get_pixel_ptr_32\( src, rc->left \+ offset->x, rc->top \+ offset->y \);",
-        r"kwfex_guest_va_t src_va = kwfex_wine_pixel_va_32( src, rc->left + offset->x, rc->top + offset->y );",
-        "src_ptr_init", 1,
-    )
+    if name in ("blend_rects_8888", "blend_rects_32", "blend_rects_24", "blend_rects_555", "blend_rects_16", "blend_rects_8"):
+        sub_exact(
+            r"DWORD \*src_ptr = get_pixel_ptr_32\( src, rc->left \+ offset->x, rc->top \+ offset->y \);",
+            r"kwfex_guest_va_t src_va = kwfex_wine_pixel_va_32( src, rc->left + offset->x, rc->top + offset->y );",
+            "src_ptr_init", 1,
+        )
 
     if name in ("blend_rects_8888", "blend_rects_32"):
         sub_exact(
@@ -104,6 +121,27 @@ def wrap_loop_guestva(name, snippet):
         sub_exact(
             r"WORD \*dst_ptr = get_pixel_ptr_16\( dst, rc->left, rc->top \);",
             r"kwfex_guest_va_t dst_va = dst->bits_va + (uint64_t)((int64_t)rc->top * (int64_t)dst->stride + (int64_t)rc->left * 2);",
+            "dst_ptr_init", 1,
+        )
+    elif name == "blend_rects_8":
+        sub_exact(
+            r"const RGBQUAD \*color_table = get_dib_color_table\( dst \);",
+            r"const kwfex_guest_va_t ct_va = dst->color_table_va;",
+            "ct_init", 1,
+        )
+        sub_exact(
+            r"struct rgb_lookup_colortable_ctx lookup_ctx;",
+            r"struct rgb_lookup_colortable_ctx *lookup_ctx_p = &g_lookup_ctx;",
+            "ctx_bss", 1,
+        )
+        sub_exact(
+            r"rgb_lookup_colortable_init\( dst, &lookup_ctx \);",
+            r"rgb_lookup_colortable_init( dst, lookup_ctx_p );",
+            "ctx_init", 1,
+        )
+        sub_exact(
+            r"BYTE \*dst_ptr = get_pixel_ptr_8\( dst, rc->left, rc->top \);",
+            r"kwfex_guest_va_t dst_va = dst->bits_va + (uint64_t)((int64_t)rc->top * (int64_t)dst->stride + (int64_t)rc->left);",
             "dst_ptr_init", 1,
         )
 
@@ -245,6 +283,59 @@ def wrap_loop_guestva(name, snippet):
             "blend_rgb_16_rw", 1,
         )
 
+    elif name == "blend_rects_8":
+        sub_exact(
+            r"dst_ptr \+= dst->stride, src_ptr \+= src->stride / 4",
+            r"dst_va += (uint64_t)(int64_t)dst->stride, src_va += (uint64_t)(int64_t)src->stride",
+            "row_advance", 1,
+        )
+        sub_exact(
+            r"RGBQUAD rgb = color_table\[dst_ptr\[x\]\];\s*"
+            r"DWORD val = blend_rgb\( rgb\.rgbRed, rgb\.rgbGreen, rgb\.rgbBlue, src_ptr\[x\], blend \);\s*"
+            r"dst_ptr\[x\] = rgb_lookup_colortable\( &lookup_ctx, val >> 16, val >> 8, val \);",
+            r"const kwfex_guest_va_t dpx_va = dst_va + (uint64_t)(int64_t)x;\n"
+            r"                const kwfex_guest_va_t spx_va = src_va + (uint64_t)((int64_t)x * 4);\n"
+            r"                const BYTE idx = (BYTE)__kwfex_gva_raw_load_u8( dpx_va );\n"
+            r"                const DWORD q = __kwfex_gva_raw_load_u32( ct_va + (uint64_t)idx * 4u );\n"
+            r"                const DWORD spx = __kwfex_gva_raw_load_u32( spx_va );\n"
+            r"                DWORD val = blend_rgb( (BYTE)((q >> 16) & 0xffu), (BYTE)((q >> 8) & 0xffu), (BYTE)(q & 0xffu), spx, blend );\n"
+            r"                __kwfex_gva_raw_store_u8( dpx_va, rgb_lookup_colortable( lookup_ctx_p, val >> 16, val >> 8, val ) );",
+            "blend_rgb_8_rw", 1,
+        )
+    elif name == "solid_rects_32":
+        sub_exact(
+            r"DWORD \*ptr, \*start;",
+            r"kwfex_guest_va_t ptr_va, start_va;",
+            "ptr_decl", 1,
+        )
+        sub_exact(
+            r"assert\( !IsRectEmpty\( rc \)\);",
+            r"/* validated by caller */",
+            "assert_strip", 1,
+        )
+        sub_exact(
+            r"start = get_pixel_ptr_32\(dib, rc->left, rc->top\);",
+            r"start_va = kwfex_wine_pixel_va_32( dib, rc->left, rc->top );",
+            "start_init", 1,
+        )
+        sub_exact(
+            r"for\(y = rc->top; y < rc->bottom; y\+\+, start \+= dib->stride / 4\)\s*"
+            r"for\(x = rc->left, ptr = start; x < rc->right; x\+\+\)\s*"
+            r"do_rop_32\(ptr\+\+, and, xor\);",
+            r"for(y = rc->top; y < rc->bottom; y++, start_va += (uint64_t)(int64_t)dib->stride)\n"
+            r"                for(x = rc->left, ptr_va = start_va; x < rc->right; x++, ptr_va += 4u)\n"
+            r"                    __kwfex_gva_raw_store_u32( ptr_va, (__kwfex_gva_raw_load_u32( ptr_va ) & and) ^ xor );",
+            "solid_rop_32", 1,
+        )
+        sub_exact(
+            r"for\(y = rc->top; y < rc->bottom; y\+\+, start \+= dib->stride / 4\)\s*"
+            r"memset_32\( start, xor, rc->right - rc->left \);",
+            r"for(y = rc->top; y < rc->bottom; y++, start_va += (uint64_t)(int64_t)dib->stride)\n"
+            r"                for(x = 0; x < rc->right - rc->left; x++)\n"
+            r"                    __kwfex_gva_raw_store_u32( start_va + (uint64_t)((int64_t)x * 4), xor );",
+            "solid_fill_32", 1,
+        )
+
     if "dst_ptr" in snippet or "src_ptr" in snippet:
         raise RuntimeError(f"{name}: residual raw pointer dereference remained:\n{snippet}")
     return snippet, {
@@ -286,7 +377,7 @@ def main():
     ]
 
     meta_helpers = []
-    helper_list = VERBATIM_HELPERS + (NATIVE_PTR_HELPERS if native_mode else [])
+    helper_list = VERBATIM_HELPERS + (NATIVE_ONLY_HELPERS if native_mode else PALETTE_GVA_HELPERS)
     for name, pat in helper_list:
         rx = re.compile(pat)
         matches = [i for i, ln in enumerate(lines) if rx.match(ln)]
@@ -295,13 +386,44 @@ def main():
         s = matches[0]
         e = extract_block(lines, s)
         snippet = "".join(lines[s : e + 1])
-        out_parts.append(f"/* verbatim upstream primitives.c:{s + 1}-{e + 1} ({name}) */\n")
+        if (not native_mode) and name == "rgb_to_pixel_colortable":
+            # ONLY wrap color_table pointer read into GuestVA marker (color_table_va);
+            # keep exact RGB squared-distance matching math 100% verbatim!
+            snippet_new = snippet.replace(
+                "const RGBQUAD *color_table = get_dib_color_table( dib );",
+                "const kwfex_guest_va_t ct_va = dib->color_table_va;",
+            ).replace(
+                "int size = dib->color_table ? dib->color_table_size : 1 << dib->bit_count;",
+                "int size = (int)g_wbi_ct_size;",
+            ).replace(
+                "const RGBQUAD *cur = color_table + i;\n"
+                "        diff = (r - cur->rgbRed)   * (r - cur->rgbRed)\n"
+                "            +  (g - cur->rgbGreen) * (g - cur->rgbGreen)\n"
+                "            +  (b - cur->rgbBlue)  * (b - cur->rgbBlue);",
+                "const DWORD q = __kwfex_gva_raw_load_u32( ct_va + (uint64_t)i * 4u );\n"
+                "        const int cr = (int)((q >> 16) & 0xffu);\n"
+                "        const int cg = (int)((q >> 8) & 0xffu);\n"
+                "        const int cb = (int)(q & 0xffu);\n"
+                "        diff = (DWORD)((r - cr) * (r - cr) + (g - cg) * (g - cg) + (b - cb) * (b - cb));",
+            )
+            if "color_table +" in snippet_new or "get_dib_color_table" in snippet_new:
+                raise RuntimeError("rgb_to_pixel_colortable GuestVA wrap incomplete:\n" + snippet_new)
+            snippet = snippet_new
+            mode_tag = "guestva_pointer_wrapped_verbatim_math"
+        else:
+            mode_tag = "verbatim"
+        if (not native_mode) and name == "rgb_lookup_colortable_init":
+            # Emit global BSS instance right after ctx struct is declared (after loop uses it? No, declare in C unit!).
+            pass
+        out_parts.append(f"/* upstream primitives.c:{s + 1}-{e + 1} ({name}, {mode_tag}) */\n")
         out_parts.append(snippet + "\n")
+        if (not native_mode) and name == "rgb_lookup_colortable_ctx":
+            out_parts.append("static _Alignas(16) struct rgb_lookup_colortable_ctx g_lookup_ctx;\n\n")
         meta_helpers.append({
             "symbol": name,
             "start_line": s + 1,
             "end_line": e + 1,
-            "mode": "verbatim",
+            "mode": mode_tag,
             "sha256": hashlib.sha256(snippet.encode("utf-8")).hexdigest(),
         })
 

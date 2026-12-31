@@ -34,6 +34,8 @@ const FMT_32 = 2;
 const FMT_24 = 3;
 const FMT_555 = 4;
 const FMT_16 = 5;
+const FMT_8_PAL = 6;
+const FMT_SOLID_32 = 7;
 const BI_RGB = 0;
 const BI_BITFIELDS = 3;
 const AC_SRC_OVER = 0;
@@ -315,7 +317,7 @@ function populateWasmReq(inst, c) {
     dv.setInt32(rp + i * 16 + 12, c.rects[i][3], true);
   }
 }
-function runNativeOracle(c, dstInit, srcInit) {
+function runNativeOracle(c, dstInit, srcInit, palBuf = null) {
   const ds = surfaceSpanBytes(c.dst);
   const ss = surfaceSpanBytes(c.src);
   const header = Buffer.alloc(136);
@@ -332,7 +334,13 @@ function runNativeOracle(c, dstInit, srcInit) {
   meta.writeUInt32LE(ds, 4);
   meta.writeUInt32LE(row0Offset(c.src), 8);
   meta.writeUInt32LE(row0Offset(c.dst), 12);
-  const res = spawnSync(nativeBin, [], { input: Buffer.concat([header, meta, rectsBuf, srcInit, dstInit]), maxBuffer: 16 * 1024 * 1024 });
+  const chunks = [header, meta, rectsBuf, srcInit, dstInit];
+  if (palBuf) {
+    const szBuf = Buffer.alloc(4);
+    szBuf.writeUInt32LE(palBuf.length / 4, 0);
+    chunks.push(szBuf, palBuf);
+  }
+  const res = spawnSync(nativeBin, [], { input: Buffer.concat(chunks), maxBuffer: 16 * 1024 * 1024 });
   if (res.status !== 0) throw new Error(`native oracle failed rc=${res.status} stderr=${res.stderr?.toString()}`);
   assert.equal(res.stdout.readUInt32LE(0), 0, `native oracle returned nonzero for ${c.name}`);
   return new Uint8Array(res.stdout.subarray(4, 4 + ds));
@@ -623,16 +631,139 @@ for (let ci = 0; ci < CASES.length; ci++) {
 
 const contig5 = caseReports.find((r) => r.name === "8888_contig_5pages_td");
 const scat5 = caseReports.find((r) => r.name === "8888_noncontig_scattered_5pages_td");
+
+/* Dual nested 64-bit guest pointer test: blend_rects_8 (dst->bits_va + dst->color_table_va + src->bits_va on 3 disjoint non-aliasing pages!). */
+let palReport = null;
+{
+  const palCount = 64;
+  const palBytes = new Uint8Array(palCount * 4);
+  const rng = makeRng(0xbeef1234);
+  for (let i = 0; i < palCount; i++) {
+    const v = rng();
+    palBytes[i * 4 + 0] = v & 0xff;          /* rgbBlue */
+    palBytes[i * 4 + 1] = (v >>> 8) & 0xff;  /* rgbGreen */
+    palBytes[i * 4 + 2] = (v >>> 16) & 0xff; /* rgbRed */
+    palBytes[i * 4 + 3] = 0;                 /* rgbReserved */
+  }
+  const c = {
+    name: "8_indexed_palette_dual_nested_gva",
+    variant: FMT_8_PAL,
+    dst: { width: 20, height: 10, stride: -24, bitCount: 8, compression: BI_RGB },
+    src: { width: 20, height: 10, stride: 80, bitCount: 32, compression: BI_RGB },
+    rects: [[1, 1, 18, 9]],
+    offsetX: 0, offsetY: 0, constAlpha: 192, alphaFormat: AC_SRC_ALPHA,
+    dstVa: 0x00007fffff610f00n, srcVa: 0x000055555f210000n,
+    ctVa: 0x0000600000315000n, /* 3rd distinct non-aliasing 4 KiB page! */
+  };
+  const ds = surfaceSpanBytes(c.dst);
+  const ss = surfaceSpanBytes(c.src);
+  const dstInit = new Uint8Array(ds);
+  const srcInit = new Uint8Array(ss);
+  for (let i = 0; i < ds; i++) dstInit[i] = i % palCount;
+  fillPattern(srcInit, 0x9988);
+  const expected = runNativeOracle(c, dstInit, srcInit, palBytes);
+  const expectedHash = sha256(expected);
+  const dstLo = c.dstVa + BigInt(c.dst.height - 1) * BigInt(c.dst.stride);
+  const mruMetrics = {};
+  for (const v of VARIANTS) {
+    const host = new MockKwemuHost({ isMemory64: v.isMem64, shared: v.shared, pages: 96, maxPages: 256 });
+    host.mapSurfacePages(c.dstVa, c.dst, { gapPages: 1n });
+    host.mapSurfacePages(c.srcVa, c.src, { gapPages: 1n });
+    host.mapPage(c.ctVa, { gapPages: 2n, write: false }); /* read-only color_table! */
+    host.writeGuestBytes(dstLo, dstInit);
+    host.writeGuestBytes(c.srcVa, srcInit);
+    host.writeGuestBytes(c.ctVa, palBytes);
+    const inst = new WebAssembly.Instance(v.mod, host.imports(v.isD));
+    populateWasmReq(inst, c);
+    inst.exports.kwfex_guestva_reset_fault();
+    const rcCold = inst.exports.kwfex_wbi_dispatch_pal_req(c.dstVa, c.ctVa, palCount, c.srcVa);
+    ok(rcCold === 0 && inst.exports.kwfex_guestva_fault_code() === 0, `pal [${v.label}] cold rc/fault`);
+    ok(sha256(host.readGuestBytes(dstLo, ds)) === expectedHash, `pal [${v.label}] cold parity`);
+    if (v.isD) {
+      host.writeGuestBytes(dstLo, dstInit);
+      host.resetCounters();
+      inst.exports.kwfex_inline_reset_stats();
+      inst.exports.kwfex_guestva_reset_fault();
+      const rcWarm = inst.exports.kwfex_wbi_dispatch_pal_req(c.dstVa, c.ctVa, palCount, c.srcVa);
+      const st = statsVec(inst);
+      ok(rcWarm === 0 && inst.exports.kwfex_guestva_fault_code() === 0, `pal [${v.label}] warm rc/fault`);
+      ok(sha256(host.readGuestBytes(dstLo, ds)) === expectedHash, `pal [${v.label}] warm parity`);
+      ok(st.inline_read_hits > 0 && st.inline_write_hits > 0 && st.slow_path_fills === 0, `pal [${v.label}] warm inline hits`);
+      ok(host.cCalls.loads === 0 && host.cCalls.stores === 0 && host.cCalls.status === 0, `pal [${v.label}] warm 0 C calls`);
+      if (v.label === "D_UP64_SHARED_MRU" || v.label === "D_UP32_SHARED_MRU") {
+        const tot = st.inline_read_hits + st.inline_write_hits;
+        mruMetrics[v.label] = { ...st, mru_hit_pct: Number(((100 * st.mru_hits) / tot).toFixed(2)) };
+      }
+    }
+  }
+  palReport = { name: c.name, palCount, sha256: expectedHash, metrics: mruMetrics };
+}
+
+/* Real high-traffic Wine 11.0 GDI fill primitive: solid_rects_32 (fill and=0 + ROP and!=0). */
+const solidReports = [];
+for (const sc of [
+  { name: "solid_32_fill_noncontig", ropAnd: 0x00000000, ropXor: 0x11223344 },
+  { name: "solid_32_rop_noncontig",  ropAnd: 0x00ff00ff, ropXor: 0x55aa33cc },
+]) {
+  const c = {
+    name: sc.name,
+    variant: FMT_SOLID_32,
+    dst: { width: 64, height: 32, stride: 256, bitCount: 32, compression: BI_RGB },
+    src: { width: 1, height: 1, stride: 4, bitCount: 32, compression: BI_RGB },
+    rects: [[2, 1, 60, 29]],
+    offsetX: sc.ropAnd, offsetY: sc.ropXor, constAlpha: 255, alphaFormat: 0,
+    dstVa: 0x00007fffff710000n, srcVa: 0x000055555f310000n,
+  };
+  const ds = surfaceSpanBytes(c.dst);
+  const dstInit = new Uint8Array(ds);
+  const srcInit = new Uint8Array(4);
+  fillPattern(dstInit, 0x4455 + sc.ropAnd);
+  const expected = runNativeOracle(c, dstInit, srcInit);
+  const expectedHash = sha256(expected);
+  const mruMetrics = {};
+  for (const v of VARIANTS) {
+    const host = new MockKwemuHost({ isMemory64: v.isMem64, shared: v.shared, pages: 96, maxPages: 256 });
+    host.mapSurfacePages(c.dstVa, c.dst, { gapPages: 1n });
+    host.writeGuestBytes(c.dstVa, dstInit);
+    const inst = new WebAssembly.Instance(v.mod, host.imports(v.isD));
+    populateWasmReq(inst, c);
+    inst.exports.kwfex_guestva_reset_fault();
+    const rcCold = inst.exports.kwfex_wbi_dispatch_solid_32(c.dstVa, sc.ropAnd >>> 0, sc.ropXor >>> 0);
+    ok(rcCold === 0 && inst.exports.kwfex_guestva_fault_code() === 0, `${sc.name} [${v.label}] cold rc/fault`);
+    ok(sha256(host.readGuestBytes(c.dstVa, ds)) === expectedHash, `${sc.name} [${v.label}] cold parity`);
+    if (v.isD) {
+      host.writeGuestBytes(c.dstVa, dstInit);
+      host.resetCounters();
+      inst.exports.kwfex_inline_reset_stats();
+      inst.exports.kwfex_guestva_reset_fault();
+      const rcWarm = inst.exports.kwfex_wbi_dispatch_solid_32(c.dstVa, sc.ropAnd >>> 0, sc.ropXor >>> 0);
+      const st = statsVec(inst);
+      ok(rcWarm === 0 && inst.exports.kwfex_guestva_fault_code() === 0, `${sc.name} [${v.label}] warm rc/fault`);
+      ok(sha256(host.readGuestBytes(c.dstVa, ds)) === expectedHash, `${sc.name} [${v.label}] warm parity`);
+      ok(st.inline_write_hits > 0 && st.slow_path_fills === 0, `${sc.name} [${v.label}] warm inline hits`);
+      ok(host.cCalls.loads === 0 && host.cCalls.stores === 0 && host.cCalls.status === 0, `${sc.name} [${v.label}] warm 0 C calls`);
+      if (v.label === "D_UP64_SHARED_MRU" || v.label === "D_UP32_SHARED_MRU") {
+        const tot = st.inline_read_hits + st.inline_write_hits;
+        mruMetrics[v.label] = { ...st, mru_hit_pct: Number(((100 * st.mru_hits) / tot).toFixed(2)) };
+      }
+    }
+  }
+  solidReports.push({ name: sc.name, sha256: expectedHash, metrics: mruMetrics });
+}
+
 console.log(
   `INLINE_MRU_SUMMARY ` +
   `contig_hits=${contig5.metrics.D_UP64_MRU.mru_hits}/${contig5.metrics.D_UP64_MRU.inline_read_hits + contig5.metrics.D_UP64_MRU.inline_write_hits} (${contig5.metrics.D_UP64_MRU.mru_hit_pct}%) ` +
   `scat_hits=${scat5.metrics.D_UP64_MRU.mru_hits}/${scat5.metrics.D_UP64_MRU.inline_read_hits + scat5.metrics.D_UP64_MRU.inline_write_hits} (${scat5.metrics.D_UP64_MRU.mru_hit_pct}%) ` +
   `up64_sh_mru=${scat5.metrics.D_UP64_SHARED_MRU.mru_hit_pct}% ` +
-  `up32_sh_mru=${scat5.metrics.D_UP32_SHARED_MRU.mru_hit_pct}%`
+  `up32_sh_mru=${scat5.metrics.D_UP32_SHARED_MRU.mru_hit_pct}% ` +
+  `pal8_mru=${palReport.metrics.D_UP64_SHARED_MRU.mru_hit_pct}% ` +
+  `solid32_fill_mru=${solidReports[0].metrics.D_UP64_SHARED_MRU.mru_hit_pct}% ` +
+  `solid32_rop_mru=${solidReports[1].metrics.D_UP64_SHARED_MRU.mru_hit_pct}%`
 );
 
 const report = {
-  schema: "kwfex.wine-win32u-inline-cd.report.v3",
+  schema: "kwfex.wine-win32u-inline-cd.report.v4",
   z3EmitterArtifactId: 18299622906,
   z3EmitterCommit: "be42b50662a8b0d4ef7538c4788e7eb39376e6d7",
   evidenceLabel: "generated_code_and_mock_tlb_parity_only",
@@ -643,10 +774,12 @@ const report = {
     scattered5Up64SharedMru: scat5.metrics.D_UP64_SHARED_MRU,
     scattered5Up32SharedMru: scat5.metrics.D_UP32_SHARED_MRU,
   },
-  formatsCovered: ["blend_rects_8888", "blend_rects_32", "blend_rects_24", "blend_rects_555", "blend_rects_16"],
+  formatsCovered: ["blend_rects_8888", "blend_rects_32", "blend_rects_24", "blend_rects_555", "blend_rects_16", "blend_rects_8", "solid_rects_32"],
   variantsVerified: VARIANTS.map((v) => v.label),
   checks,
   cases: caseReports,
+  paletteDualNestedCase: palReport,
+  solid32Cases: solidReports,
 };
 writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [H3_WINE_DIB_INLINE_CD] checks=${checks} cases=${caseReports.length}/${CASES.length} formats=5 variants=${VARIANTS.length} liveLinuxIntegration=false`);
+console.log(`PASS [H3_WINE_DIB_INLINE_CD] checks=${checks} cases=${caseReports.length + 3}/${CASES.length + 3} formats=7 variants=${VARIANTS.length} liveLinuxIntegration=false`);

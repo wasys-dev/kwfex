@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * Native ground-truth oracle for all 5 unmodified Wine 11.0 (db11d0fe)
- * blend_rects_{8888,32,24,555,16} loops emitted by
- * extract_wine_blend_guestva.py --native.
+ * Native ground-truth oracle for all 7 unmodified Wine 11.0 (db11d0fe)
+ * primitives.c loops emitted by extract_wine_blend_guestva.py --native:
+ *   1 = blend_rects_8888, 2 = blend_rects_32, 3 = blend_rects_24,
+ *   4 = blend_rects_555,  5 = blend_rects_16,
+ *   6 = blend_rects_8 (indexed palette), 7 = solid_rects_32 (fill/ROP).
  */
+#include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../kwfex_wine_win32u_abi.h"
 
@@ -20,6 +24,7 @@ typedef int32_t  LONG;
 #define BI_BITFIELDS KWFEX_WINE_BI_BITFIELDS
 #define AC_SRC_ALPHA KWFEX_WINE_AC_SRC_ALPHA
 
+typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
 typedef struct { LONG left, top, right, bottom; } RECT;
 typedef struct { LONG x, y; } POINT;
 typedef struct { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; } BLENDFUNCTION;
@@ -27,20 +32,35 @@ typedef struct { void *ptr; } dib_bits_t;
 typedef struct {
   dib_bits_t bits;
   RECT rect;
+  int32_t bit_count;
   int32_t stride;
   uint32_t compression;
   int red_shift, green_shift, blue_shift;
   int red_len, green_len, blue_len;
+  const RGBQUAD *color_table;
+  int color_table_size;
 } dib_info;
+
+static inline int IsRectEmpty(const RECT *r) {
+  return r->left >= r->right || r->top >= r->bottom;
+}
+static inline const RGBQUAD *get_dib_color_table(const dib_info *d) {
+  return d->color_table;
+}
+static inline void memset_32(DWORD *start, DWORD val, DWORD size) {
+  while (size--) *start++ = val;
+}
 
 #include "wine_dib_blend_native.inc"
 
-static void fill_dib(dib_info *d, uint8_t *row0, const kwfex_wine_dib_surface_v1 *s) {
+static void fill_dib(dib_info *d, uint8_t *row0, const kwfex_wine_dib_surface_v1 *s, const RGBQUAD *ct, int ct_sz) {
   d->bits.ptr = row0;
   d->rect.left = 0; d->rect.top = 0; d->rect.right = s->width; d->rect.bottom = s->height;
+  d->bit_count = (int32_t)s->bit_count;
   d->stride = s->stride; d->compression = s->compression;
   d->red_shift = (int)s->red_shift; d->green_shift = (int)s->green_shift; d->blue_shift = (int)s->blue_shift;
   d->red_len = (int)s->red_len; d->green_len = (int)s->green_len; d->blue_len = (int)s->blue_len;
+  d->color_table = ct; d->color_table_size = ct_sz;
 }
 
 int main(void) {
@@ -63,9 +83,18 @@ int main(void) {
   if (src_len > 0 && fread(src_buf, 1, src_len, stdin) != src_len) return 7;
   if (dst_len > 0 && fread(dst_buf, 1, dst_len, stdin) != dst_len) return 8;
 
+  RGBQUAD ct_buf[256];
+  int ct_sz = 0;
+  if (req.variant == 6u) {
+    uint32_t sz = 0u;
+    if (fread(&sz, 4, 1, stdin) != 1 || sz == 0u || sz > 256u) return 11;
+    if (fread(ct_buf, sizeof(RGBQUAD), sz, stdin) != sz) return 12;
+    ct_sz = (int)sz;
+  }
+
   dib_info dst_dib, src_dib;
-  fill_dib(&dst_dib, dst_buf + dst_row0, &req.dst);
-  fill_dib(&src_dib, src_buf + src_row0, &req.src);
+  fill_dib(&dst_dib, dst_buf + dst_row0, &req.dst, ct_sz ? ct_buf : NULL, ct_sz);
+  fill_dib(&src_dib, src_buf + src_row0, &req.src, NULL, 0);
   POINT off = { req.offset_x, req.offset_y };
   BLENDFUNCTION bf = { req.blend_op, req.blend_flags, req.source_constant_alpha, req.alpha_format };
 
@@ -75,6 +104,8 @@ int main(void) {
   else if (req.variant == 3u) blend_rects_24(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
   else if (req.variant == 4u) blend_rects_555(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
   else if (req.variant == 5u) blend_rects_16(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
+  else if (req.variant == 6u) blend_rects_8(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
+  else if (req.variant == 7u) solid_rects_32(&dst_dib, (int)req.num_rects, rects, (DWORD)req.offset_x, (DWORD)req.offset_y);
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

@@ -45,6 +45,16 @@ jobs:
           curl -fsSL --max-time 60 \
             "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/COPYING.LIB" \
             -o "$RUNNER_TEMP/wine_src/COPYING.LIB"
+
+          # Prove GE-Proton11-20 (ValveSoftware/wine @ 1d4d61c6) primitives.c is BYTE-IDENTICAL to Wine 11.0 db11d0fe!
+          GE_WINE_SHA="1d4d61c60193012ae453001e4fe90708e13cbd49"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/ValveSoftware/wine/${GE_WINE_SHA}/dlls/win32u/dibdrv/primitives.c" \
+            -o "$RUNNER_TEMP/wine_src/ge_primitives.c"
+          W11_PRIM_SHA="$(sha256sum "$RUNNER_TEMP/wine_src/primitives.c" | awk '{print $1}')"
+          GE_PRIM_SHA="$(sha256sum "$RUNNER_TEMP/wine_src/ge_primitives.c" | awk '{print $1}')"
+          test "$W11_PRIM_SHA" = "$GE_PRIM_SHA"
+          echo "GE_PROTON_PRIMITIVES_BYTE_IDENTICAL=1 sha256=$W11_PRIM_SHA"
           python3 thunk/wine/win32u-wasm/extract_wine_blend.py \
             "$RUNNER_TEMP/wine_src/primitives.c" \
             "$RUNNER_TEMP/wine_src/COPYING.LIB" \
@@ -628,6 +638,16 @@ jobs:
             "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/COPYING.LIB" \
             -o "$RUNNER_TEMP/wine_src/COPYING.LIB"
 
+          # Prove GE-Proton11-20 (ValveSoftware/wine @ 1d4d61c6) primitives.c is BYTE-IDENTICAL to Wine 11.0 db11d0fe!
+          GE_WINE_SHA="1d4d61c60193012ae453001e4fe90708e13cbd49"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/ValveSoftware/wine/${GE_WINE_SHA}/dlls/win32u/dibdrv/primitives.c" \
+            -o "$RUNNER_TEMP/wine_src/ge_primitives.c"
+          W11_PRIM_SHA="$(sha256sum "$RUNNER_TEMP/wine_src/primitives.c" | awk '{print $1}')"
+          GE_PRIM_SHA="$(sha256sum "$RUNNER_TEMP/wine_src/ge_primitives.c" | awk '{print $1}')"
+          test "$W11_PRIM_SHA" = "$GE_PRIM_SHA"
+          echo "GE_PROTON_PRIMITIVES_BYTE_IDENTICAL=1 sha256=$W11_PRIM_SHA"
+
           python3 "$ICD/extract_wine_blend_guestva.py" \
             "$RUNNER_TEMP/wine_src/primitives.c" \
             "$RUNNER_TEMP/wine_src/COPYING.LIB" \
@@ -665,6 +685,8 @@ jobs:
             --export=kwfex_wbi_reset \
             --export=kwfex_wbi_dispatch_req \
             --export=kwfex_wbi_dispatch_fmt_req \
+            --export=kwfex_wbi_dispatch_pal_req \
+            --export=kwfex_wbi_dispatch_solid_32 \
             "$RUNNER_TEMP/wine_dib_inline_unit.o" \
             -o "$RUNNER_TEMP/wine_dib_clang.wasm"
 

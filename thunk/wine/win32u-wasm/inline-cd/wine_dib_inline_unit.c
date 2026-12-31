@@ -62,6 +62,11 @@ typedef struct {
 
 typedef kwfex_wine_dib_guest_info_v1 dib_info;
 
+/* Forward declaration for verbatim rgb_lookup_colortable_init memset() call. */
+extern void *memset(void *dst, int c, size_t n);
+/* Private palette-length parameter used by GuestVA-wrapped rgb_to_pixel_colortable. */
+static uint32_t g_wbi_ct_size = 0u;
+
 #include "wine_dib_blend_guestva.inc"
 
 static _Alignas(16) kwfex_wine_blend_req_v1 g_wbi_req;
@@ -253,6 +258,114 @@ uint32_t kwfex_wbi_dispatch_fmt_req(uint32_t fmt, uint64_t dst_bits_va, uint64_t
 __attribute__((visibility("default")))
 uint32_t kwfex_wbi_dispatch_req(uint64_t dst_bits_va, uint64_t src_bits_va) {
   return kwfex_wbi_dispatch_fmt_req(g_wbi_req.variant, dst_bits_va, src_bits_va);
+}
+
+/*
+ * Indexed 8-bpp palette AlphaBlend (blend_rects_8): exercises TWO DISTINCT
+ * nested 64-bit guest pointers (`dst->bits_va` AND `dst->color_table_va`)
+ * inside the canonical 80 B private `kwfex_wine_dib_guest_info_v1` container!
+ */
+__attribute__((visibility("default")))
+uint32_t kwfex_wbi_dispatch_pal_req(
+    uint64_t dst_bits_va,
+    uint64_t dst_color_table_va,
+    uint32_t color_table_size,
+    uint64_t src_bits_va) {
+  const kwfex_wine_blend_req_v1 *req = &g_wbi_req;
+  if (req->magic != KWFEX_WINE_BLEND_MAGIC || req->version != KWFEX_WINE_BLEND_VERSION) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (color_table_size == 0u || color_table_size > 256u) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (!validate_surface_meta_bpp(&req->dst, 8u) || !validate_surface_meta_bpp(&req->src, 32u)) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (!check_span_no_wrap(dst_color_table_va, (uint64_t)color_table_size * 4u)) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+    return g_wbi_last_status;
+  }
+  if (req->num_rects == 0u) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_OK;
+    return g_wbi_last_status;
+  }
+  RECT wine_rects[KWFEX_WINE_BLEND_MAX_RECTS];
+  for (uint32_t i = 0u; i < req->num_rects; ++i) {
+    const int64_t l = g_wbi_rects[i].left, t = g_wbi_rects[i].top;
+    const int64_t r = g_wbi_rects[i].right, b = g_wbi_rects[i].bottom;
+    if (l < 0 || t < 0 || l >= r || t >= b || r > req->dst.width || b > req->dst.height) {
+      g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+      return g_wbi_last_status;
+    }
+    const int64_t sl = l + (int64_t)req->offset_x, st = t + (int64_t)req->offset_y;
+    const int64_t sr = r + (int64_t)req->offset_x, sb = b + (int64_t)req->offset_y;
+    if (sl < 0 || st < 0 || sr > req->src.width || sb > req->src.height) {
+      g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+      return g_wbi_last_status;
+    }
+    if (!check_rect_va_bounds_bpp(dst_bits_va, &req->dst, l, t, r, b, 8u) ||
+        !check_rect_va_bounds_bpp(src_bits_va, &req->src, sl, st, sr, sb, 32u)) {
+      g_wbi_last_status = KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+      return g_wbi_last_status;
+    }
+    wine_rects[i].left = (LONG)l; wine_rects[i].top = (LONG)t;
+    wine_rects[i].right = (LONG)r; wine_rects[i].bottom = (LONG)b;
+  }
+
+  dib_info dst_dib, src_dib;
+  fill_guest_dib_info(&dst_dib, dst_bits_va, &req->dst, KWFEX_GVA_ACCESS_RW);
+  dst_dib.color_table_va = dst_color_table_va;
+  fill_guest_dib_info(&src_dib, src_bits_va, &req->src, KWFEX_GVA_ACCESS_READ);
+  g_wbi_ct_size = color_table_size;
+
+  POINT off = { req->offset_x, req->offset_y };
+  BLENDFUNCTION bf = { req->blend_op, req->blend_flags, req->source_constant_alpha, req->alpha_format };
+  g_wbi_calls++;
+  blend_rects_8(&dst_dib, (int)req->num_rects, wine_rects, &src_dib, &off, bf);
+  g_wbi_last_status = KWFEX_WINE_BLEND_OK;
+  return g_wbi_last_status;
+}
+
+/* Real high-traffic Wine 11.0 GDI fill primitive: solid_rects_32 (fill + ROP). */
+__attribute__((visibility("default")))
+uint32_t kwfex_wbi_dispatch_solid_32(uint64_t dst_bits_va, uint32_t rop_and, uint32_t rop_xor) {
+  const kwfex_wine_blend_req_v1 *req = &g_wbi_req;
+  if (req->magic != KWFEX_WINE_BLEND_MAGIC || req->version != KWFEX_WINE_BLEND_VERSION) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (!validate_surface_meta_bpp(&req->dst, 32u)) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+    return g_wbi_last_status;
+  }
+  if (req->num_rects == 0u) {
+    g_wbi_last_status = KWFEX_WINE_BLEND_OK;
+    return g_wbi_last_status;
+  }
+  RECT wine_rects[KWFEX_WINE_BLEND_MAX_RECTS];
+  for (uint32_t i = 0u; i < req->num_rects; ++i) {
+    const int64_t l = g_wbi_rects[i].left, t = g_wbi_rects[i].top;
+    const int64_t r = g_wbi_rects[i].right, b = g_wbi_rects[i].bottom;
+    if (l < 0 || t < 0 || l >= r || t >= b || r > req->dst.width || b > req->dst.height) {
+      g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+      return g_wbi_last_status;
+    }
+    if (!check_rect_va_bounds_bpp(dst_bits_va, &req->dst, l, t, r, b, 32u)) {
+      g_wbi_last_status = KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+      return g_wbi_last_status;
+    }
+    wine_rects[i].left = (LONG)l; wine_rects[i].top = (LONG)t;
+    wine_rects[i].right = (LONG)r; wine_rects[i].bottom = (LONG)b;
+  }
+  dib_info dst_dib;
+  fill_guest_dib_info(&dst_dib, dst_bits_va, &req->dst, KWFEX_GVA_ACCESS_RW);
+  g_wbi_calls++;
+  solid_rects_32(&dst_dib, (int)req->num_rects, wine_rects, rop_and, rop_xor);
+  g_wbi_last_status = KWFEX_WINE_BLEND_OK;
+  return g_wbi_last_status;
 }
 
 __attribute__((used))
