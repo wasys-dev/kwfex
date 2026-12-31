@@ -260,5 +260,11 @@ export function createMultiOpResidentDispatcher({
     };
   }
 
-  return { staticAttestation, dispatchOp, getStats };
+  function resetStats() {
+    residentCreates = 0;
+    residentReuses = 0;
+    for (const k of Object.keys(perOp)) delete perOp[k];
+  }
+
+  return { staticAttestation, dispatchOp, getStats, resetStats };
 }

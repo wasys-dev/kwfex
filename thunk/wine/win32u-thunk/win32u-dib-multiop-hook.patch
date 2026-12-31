@@ -52,7 +52,9 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +        dst->rect.left == 0 && dst->rect.top == 0 &&
 +        src->rect.left == 0 && src->rect.top == 0 &&
 +        (rop2 == R2_COPYPEN || rop2 == R2_XORPEN) &&
-+        count > 0 && count <= 256)
++        count > 0 && count <= 256 &&
++        (rects[0].bottom - rects[0].top) >= 4 &&
++        ((int64_t)(rects[0].right - rects[0].left) * (rects[0].bottom - rects[0].top)) >= 256)
 +    {
 +        struct {
 +            uint32_t magic, version, op, num_rects;
@@ -101,7 +103,87 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
      if (overlap & OVERLAP_BELOW)
      {
          if (overlap & OVERLAP_RIGHT)  /* right to left, bottom to top */
-diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
+@@ -588,15 +654,77 @@
+ static DWORD blend_rect( dib_info *dst, const RECT *dst_rect, const dib_info *src, const RECT *src_rect,
+                          HRGN clip, BLENDFUNCTION blend )
+ {
++    static int (*kwfex_multi_dispatch)( const void *req, uint32_t *status ) = NULL;
++    static int kwfex_blend_init = 0;
++    static int kwfex_blend_on = 0;
++    static int kwfex_blend_trace = 0;
+     POINT offset;
+     struct clipped_rects clipped_rects;
++    unsigned int op = 0;
++    if (!kwfex_blend_init)
++    {
++        const char *m = getenv( "KWFEX_WINE_DIB_MULTIOP" );
++        const char *t = getenv( "KWFEX_WINE_DIB_BLEND_TRACE" );
++        const char *p = getenv( "KWFEX_WINE_DIB_BLEND_PROVIDER" );
++        kwfex_blend_on = (m && m[0] == '1');
++        kwfex_blend_trace = (t && t[0] == '1');
++        kwfex_blend_init = 1;
++        if (kwfex_blend_on && p && p[0])
++        {
++            void *h = dlopen( p, RTLD_NOW | RTLD_LOCAL );
++            if (h) kwfex_multi_dispatch = dlsym( h, "kwfex_wine_dib_multiop_dispatch_v1" );
++        }
++    }
+ 
+     if (!get_clipped_rects( dst, dst_rect, clip, &clipped_rects )) return ERROR_SUCCESS;
+ 
+     offset.x = src_rect->left - dst_rect->left;
+     offset.y = src_rect->top  - dst_rect->top;
++    if (dst->funcs == &funcs_8888) op = 1u;
++    else if (dst->funcs == &funcs_32) op = 2u;
++    if (kwfex_blend_on && kwfex_multi_dispatch && op &&
++        dst->bit_count == 32 && src->bit_count == 32 &&
++        clipped_rects.count > 0 && clipped_rects.count <= 256)
++    {
++        struct {
++            uint32_t magic, version, op, num_rects;
++            uint64_t rects_va;
++            int32_t  offset_x, offset_y;
++            uint32_t rop_and, rop_xor;
++            int32_t  rop2;
++            uint32_t overlap;
++            uint8_t  blend_op, blend_flags, source_constant_alpha, alpha_format;
++            uint32_t flags, src_w_override, src_h_override;
++            struct { uint64_t bits_va; int32_t w, h, stride; uint32_t bpp, comp, rm, gm, bm; uint8_t rs, gs, bs, rl, gl, bl; uint16_t res; } dst, src;
++        } req = {0};
++        uint32_t status = 1;
++        req.magic = 0x4d424c4eu; req.version = 1u; req.op = op;
++        req.num_rects = (uint32_t)clipped_rects.count;
++        req.rects_va = (uint64_t)(uintptr_t)clipped_rects.rects;
++        req.offset_x = offset.x; req.offset_y = offset.y;
++        req.blend_op = blend.BlendOp; req.blend_flags = blend.BlendFlags;
++        req.source_constant_alpha = blend.SourceConstantAlpha;
++        req.alpha_format = blend.AlphaFormat;
++        req.dst.bits_va = (uint64_t)(uintptr_t)dst->bits.ptr;
++        req.dst.w = dst->width; req.dst.h = dst->height; req.dst.stride = dst->stride;
++        req.dst.bpp = (uint32_t)dst->bit_count; req.dst.comp = (uint32_t)dst->compression;
++        req.dst.rm = dst->red_mask; req.dst.gm = dst->green_mask; req.dst.bm = dst->blue_mask;
++        req.dst.rs = (uint8_t)dst->red_shift; req.dst.gs = (uint8_t)dst->green_shift; req.dst.bs = (uint8_t)dst->blue_shift;
++        req.dst.rl = (uint8_t)dst->red_len; req.dst.gl = (uint8_t)dst->green_len; req.dst.bl = (uint8_t)dst->blue_len;
++        req.src.bits_va = (uint64_t)(uintptr_t)src->bits.ptr;
++        req.src.w = src->width; req.src.h = src->height; req.src.stride = src->stride;
++        req.src.bpp = (uint32_t)src->bit_count; req.src.comp = (uint32_t)src->compression;
++        req.src.rm = src->red_mask; req.src.gm = src->green_mask; req.src.bm = src->blue_mask;
++        req.src.rs = (uint8_t)src->red_shift; req.src.gs = (uint8_t)src->green_shift; req.src.bs = (uint8_t)src->blue_shift;
++        req.src.rl = (uint8_t)src->red_len; req.src.gl = (uint8_t)src->green_len; req.src.bl = (uint8_t)src->blue_len;
++        if (kwfex_multi_dispatch( &req, &status ) == 0 && status == 0)
++        {
++            if (kwfex_blend_trace) fprintf( stderr, "Z2_WINE_MULTIOP_HIT op=%u\n", op );
++            free_clipped_rects( &clipped_rects );
++            return ERROR_SUCCESS;
++        }
++        if (status != 1u) { free_clipped_rects( &clipped_rects ); return ERROR_INVALID_PARAMETER; }
++    }
+     dst->funcs->blend_rects( dst, clipped_rects.count, clipped_rects.rects, src, &offset, blend );
+ 
+     free_clipped_rects( &clipped_rects );
+     return ERROR_SUCCESS;
+ }
+ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 --- a/dlls/win32u/dibdrv/primitives.c
 +++ b/dlls/win32u/dibdrv/primitives.c
 @@ -23,6 +23,10 @@

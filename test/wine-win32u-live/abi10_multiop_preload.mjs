@@ -200,7 +200,18 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       const sVa = rowStartVa(req.src, l + req.offsetX, t + req.offsetY);
       let opId = req.op;
       let args;
-      if (req.op === 4) {
+      if (req.op === 1) {
+        opId = 1;
+        args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.sourceConstantAlpha & 0xff, req.alphaFormat & 0xff, req.src.compression >>> 0];
+      } else if (req.op === 2) {
+        opId = 2;
+        args = [
+          dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0,
+          req.dst.redShift | 0, req.dst.greenShift | 0, req.dst.blueShift | 0,
+          req.dst.redLen | 0, req.dst.greenLen | 0, req.dst.blueLen | 0,
+          req.sourceConstantAlpha & 0xff, req.alphaFormat & 0xff,
+        ];
+      } else if (req.op === 4) {
         opId = req.overlap !== 0 ? 18 : 4;
         args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0];
       } else if (req.op === 5) {
@@ -264,6 +275,7 @@ globalThis.__kwfexFastmemHost = {
     if (!path) return;
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, `${JSON.stringify(buildReport(label), null, 2)}\n`);
+    disp.resetStats();
     trace.pixelStagingBytes = 0;
     trace.metadataCopyBytes = 0;
     trace.pageFaultUnwinds = 0;
