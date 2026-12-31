@@ -146,6 +146,16 @@ __attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_rw(uint64
   return kwfex_raw_preflight_rect_rw(dst_va, dst_stride, src_va, src_stride, row_bytes, h);
 }
 
+/* Zero-dummy-store 1-stream read-only 2D strided rectangle TLB preflight (page-dedup). */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_read")))
+extern int32_t kwfex_raw_preflight_rect_read(uint64_t src_va, int64_t src_stride,
+                                             int32_t row_bytes, int32_t h);
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_read(uint64_t src_va, int64_t src_stride,
+                                                                            int32_t row_bytes, int32_t h) {
+  return kwfex_raw_preflight_rect_read(src_va, src_stride, row_bytes, h);
+}
+
 /* Zero-dummy-store 1-stream write-only 2D strided rectangle TLB preflight (page-dedup). */
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_write")))
 extern int32_t kwfex_raw_preflight_rect_write(uint64_t dst_va, int64_t dst_stride,

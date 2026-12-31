@@ -630,7 +630,74 @@ for (const [label, layout, isMem64, shared, maxPages] of rectVariants) {
 
 report.checks = checks;
 report.rectW3 = { checks: w3Checks, variants: w3Summary };
+
+/* 10. Z3_PREFLIGHT_RECT_READ_2D: 1-stream read-only 2D strided rect preflight. */
+function buildRectReadRaw() {
+  const types = [
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64], [VAL_I32], [VAL_I32]]), ...encVec([[VAL_I32]])],
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64]]), ...encVec([[VAL_I32]])],
+  ];
+  const imports = [
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_rect_read"), 0x00, ...encU32(0)],
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_read_span"), 0x00, ...encU32(1)],
+  ];
+  const funcs = [encU32(0), encU32(1)];
+  const mems = [[0x00, ...encU32(1)]];
+  const exports = [
+    [...encStr("memory"), 0x02, ...encU32(0)],
+    [...encStr("pf_rect_r"), 0x00, ...encU32(2)],
+    [...encStr("pf_r_span2"), 0x00, ...encU32(3)],
+  ];
+  const bR = [0x00, 0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x10, 0, 0x0b];
+  const bS = [0x00, 0x20, 0, 0x20, 1, 0x10, 1, 0x0b];
+  const encBody = (b) => [...encU32(b.length), ...b];
+  return Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...encSection(1, encVec(types)),
+    ...encSection(2, encVec(imports)),
+    ...encSection(3, encVec(funcs)),
+    ...encSection(5, encVec(mems)),
+    ...encSection(7, encVec(exports)),
+    ...encSection(10, encVec([encBody(bR), encBody(bS)])),
+  ]);
+}
+const rrRaw = buildRectReadRaw();
+let rrChecks = 0;
+const okRR = (cond, msg) => { ok(cond, msg); rrChecks++; };
+const rrSummary = {};
+for (const [label, layout, isMem64, shared, maxPages] of rectVariants) {
+  const { d } = emitGuestVAVariants(rrRaw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
+  const mod = new WebAssembly.Module(d.wasm);
+  okRR(WebAssembly.Module.imports(mod).filter((i) => i.kind === "function").length === 12, `${label} rect_read: exact 12 imports`);
+  const hr = new MockHost(isMem64, shared, maxPages);
+  const ex = new WebAssembly.Instance(mod, hr.imports()).exports;
+  const vaRR = 0x80_0100_0000n, vaRRU = 0x80_0110_0000n;
+  for (let p = 0; p < 64; p++) hr.mapPage(vaRR + BigInt(p) * PAGE_SIZE, { read: true, write: false, fillRead: true, fill: 0x22 });
+  hr.mapPage(vaRRU, { read: true, write: false, fillRead: true, fill: 0x33 });
+  hr.resetCounters();
+  okRR(ex.pf_rect_r(vaRR, 1024n, 1024, 256) === 0 &&
+       ex.pf_rect_r(vaRR + 255n * 1024n, -1024n, 1024, 256) === 0 &&
+       ex.pf_rect_r(vaRR + 4080n, 1024n, 64, 8) === 0 &&
+       ex.pf_rect_r(vaRR, 1024n, 0, 16) === 0 &&
+       ex.pf_rect_r(vaRR, 1024n, 16, 0) === 0 &&
+       hr.cCalls.loads === 0 && hr.cCalls.stores === 0,
+    `${label} rect_read: pos/neg/straddle/zero ok (0 C calls, 0 stores)`);
+  okRR(ex.pf_rect_r(vaRRU, 1024n, 1024, 8) === -1 &&
+       ex.pf_rect_r(vaRR, 1024n, -4, 4) === -3 &&
+       ex.pf_rect_r(vaRR, 1024n, 4, -1) === -3,
+    `${label} rect_read: unmapped=-1, neg=-3`);
+  ex.kwfex_inline_bind_tlb(hr.tlbRBase, hr.tlbWBase, 1);
+  const rrWasm = measureUs(() => ex.pf_rect_r(vaRR, 1024n, 1024, 256), 20, 100);
+  const rrJs = measureUs(() => {
+    for (let y = 0; y < 256; y++) ex.pf_r_span2(vaRR + BigInt(y * 1024), 1024n);
+  }, 20, 100);
+  ex.kwfex_inline_unbind_tlb();
+  rrSummary[label] = { wasmUs: rrWasm.medianUs, jsUs: rrJs.medianUs, speedup: Number((rrJs.medianUs / rrWasm.medianUs).toFixed(2)) };
+}
+report.checks = checks;
+report.rectRead = { checks: rrChecks, variants: rrSummary };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`PASS [Z3_PREFLIGHT_SPAN] checks=${checks} exact_12_imports=true dummy_writes=0 variants=up64,up64_shared,up32_shared`);
 console.log(`PASS [Z3_PREFLIGHT_RECT_2D] checks=${rectChecks} up64=${rectSummary.up64.jsPerRowUs}us->${rectSummary.up64.wasmRect2dUs}us (${rectSummary.up64.speedup}x) up32=${rectSummary.up32.jsPerRowUs}us->${rectSummary.up32.wasmRect2dUs}us (${rectSummary.up32.speedup}x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);
 console.log(`PASS [Z3_PREFLIGHT_RECT_WRITE_AND_RW3] checks=${w3Checks} w_up64=${w3Summary.up64.rectW.jsUs}us->${w3Summary.up64.rectW.wasmUs}us (${w3Summary.up64.rectW.speedup}x) w_up32=${w3Summary.up32.rectW.speedup}x rw3_up64=${w3Summary.up64.rectRw3.jsUs}us->${w3Summary.up64.rectRw3.wasmUs}us (${w3Summary.up64.rectRw3.speedup}x) rw3_up32=${w3Summary.up32.rectRw3.speedup}x dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);
+console.log(`PASS [Z3_PREFLIGHT_RECT_READ_2D] checks=${rrChecks} up64=${rrSummary.up64.jsUs}us->${rrSummary.up64.wasmUs}us (${rrSummary.up64.speedup}x) up32=${rrSummary.up32.jsUs}us->${rrSummary.up32.wasmUs}us (${rrSummary.up32.speedup}x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);

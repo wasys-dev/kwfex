@@ -139,8 +139,10 @@ function measure(fn, warmup = 30, iters = 120) {
 }
 
 class MockHost {
-  constructor(isMem64, pages) {
-    const opts = isMem64 ? { initial: BigInt(pages), address: "i64" } : { initial: pages };
+  constructor(isMem64, pages, shared = false, maxPages = null) {
+    const opts = isMem64
+      ? { initial: BigInt(pages), address: "i64", ...(maxPages !== null ? { maximum: BigInt(maxPages) } : {}), ...(shared ? { shared: true } : {}) }
+      : { initial: pages, ...(maxPages !== null ? { maximum: maxPages } : {}), ...(shared ? { shared: true } : {}) };
     this.memory = new WebAssembly.Memory(opts);
     this.tlbRBase = 64n;
     this.tlbWBase = this.tlbRBase + BigInt(DTLB_ENTRIES * 16);
@@ -1362,12 +1364,115 @@ for (const [label, layout, isMem64] of variants) {
   };
 }
 
+/* 19. Z3_ATOMIC_2D_PREFLIGHT_PROOF: all-or-nothing restartability on last-row COW_RO / code_flag / unmapped
+ *     across up64, up64_shared, up32, up32_shared. */
+const sha256Hex = (u8) => createHash("sha256").update(u8).digest("hex");
+const atomicVariants = [
+  ["up64", { ...DEFAULT_TLB_LAYOUT }, true, false, null],
+  ["up64_shared", { ...DEFAULT_TLB_LAYOUT, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, true, true, 128],
+  ["up32", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, false, false, null],
+  ["up32_shared", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, false, true, 128],
+];
+let atomicChecks = 0;
+const okA = (cond, msg) => { ok(cond, msg); atomicChecks++; };
+const atomicSummary = {};
+
+const aw = 256, ah = 256;
+const ayLen = aw * ah;
+const ayBuf = new Uint8Array(ayLen), acbBuf = new Uint8Array(ayLen), acrBuf = new Uint8Array(ayLen);
+for (let i = 0; i < ayLen; i++) {
+  ayBuf[i] = (i * 29 + (i >> 8) * 7 + 3) & 0xff;
+  acbBuf[i] = (i * 13 + (i >> 8) * 19 + 5) & 0xff;
+  acrBuf[i] = (i * 41 + (i >> 8) * 11 + 9) & 0xff;
+}
+const ayExp = ycbcrToRgbaRef(ayBuf, acbBuf, acrBuf);
+const ayExpHash = sha256Hex(ayExp);
+const amipExp = boxDownsample2x2Ref(ayExp, aw, ah);
+const amipExpHash = sha256Hex(amipExp);
+
+for (const [label, layout, isMem64, shared, maxPages] of atomicVariants) {
+  const { d } = emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
+  const mod = new WebAssembly.Module(d.wasm);
+  okA(WebAssembly.Module.imports(mod).filter((i) => i.kind === "function").length === 12,
+    `${label} atomic2d: exact 12 default imports`);
+  const ha = new MockHost(isMem64, 64, shared, maxPages);
+  const ex = new WebAssembly.Instance(mod, ha.imports()).exports;
+
+  const vaADst = 0x80_0100_0000n, vaAY = 0x80_0110_0000n, vaACb = 0x80_0120_0000n, vaACr = 0x80_0130_0000n;
+  const vaAMipDst = 0x80_0140_0000n;
+  const aDstBase = ha.allocContig(64), aYBase = ha.allocContig(16), aCbBase = ha.allocContig(16), aCrBase = ha.allocContig(16);
+  const aMipBase = ha.allocContig(16);
+  for (let p = 0; p < 64; p++) ha.mapPage(vaADst + BigInt(p) * PAGE_SIZE, aDstBase + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0xa5 });
+  for (let p = 0; p < 16; p++) {
+    ha.mapPage(vaAY + BigInt(p) * PAGE_SIZE, aYBase + BigInt(p) * PAGE_SIZE, { write: true });
+    ha.mapPage(vaACb + BigInt(p) * PAGE_SIZE, aCbBase + BigInt(p) * PAGE_SIZE, { write: true });
+    ha.mapPage(vaACr + BigInt(p) * PAGE_SIZE, aCrBase + BigInt(p) * PAGE_SIZE, { write: true });
+    ha.mapPage(vaAMipDst + BigInt(p) * PAGE_SIZE, aMipBase + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0x5a });
+  }
+  ha.writeBytes(vaAY, ayBuf);
+  ha.writeBytes(vaACb, acbBuf);
+  ha.writeBytes(vaACr, acrBuf);
+  const dstInitHash = sha256Hex(ha.readBytes(vaADst, aw * ah * 4));
+  const mipInitHash = sha256Hex(ha.readBytes(vaAMipDst, (aw >> 1) * (ah >> 1) * 4));
+
+  /* 1. YCbCr atomic: last-row (page 63) COW_RO=-5 -> 0 bytes mutated across ALL 256 KiB! */
+  ha.mapPage(vaADst + 63n * PAGE_SIZE, aDstBase + 63n * PAGE_SIZE, { write: true, cowRo: true, fillByte: 0xa5 });
+  okA(ex.portable_2d_ycbcr_atomic_v128_guestva(vaADst, BigInt(aw * 4), vaAY, BigInt(aw), vaACb, BigInt(aw), vaACr, BigInt(aw), aw, ah) === -5 &&
+      sha256Hex(ha.readBytes(vaADst, aw * ah * 4)) === dstInitHash,
+    `${label} atomic2d ycbcr: last-row COW_RO=-5 leaves ALL 256 KiB unchanged (0 mutated)`);
+  /* 2. YCbCr atomic: last-row (page 63) code_flag=-6 -> 0 bytes mutated across ALL 256 KiB! */
+  ha.mapPage(vaADst + 63n * PAGE_SIZE, aDstBase + 63n * PAGE_SIZE, { write: true, codeMarked: true, fillByte: 0xa5 });
+  okA(ex.portable_2d_ycbcr_atomic_v128_guestva(vaADst, BigInt(aw * 4), vaAY, BigInt(aw), vaACb, BigInt(aw), vaACr, BigInt(aw), aw, ah) === -6 &&
+      sha256Hex(ha.readBytes(vaADst, aw * ah * 4)) === dstInitHash,
+    `${label} atomic2d ycbcr: last-row code_flag=-6 leaves ALL 256 KiB unchanged (0 mutated)`);
+  /* 3. Simulate Linux COW resolution -> retry at exact same args succeeds with bit-exact SHA-256! */
+  ha.mapPage(vaADst + 63n * PAGE_SIZE, aDstBase + 63n * PAGE_SIZE, { write: true, fillByte: 0xa5 });
+  okA(ex.portable_2d_ycbcr_atomic_v128_guestva(vaADst, BigInt(aw * 4), vaAY, BigInt(aw), vaACb, BigInt(aw), vaACr, BigInt(aw), aw, ah) === 0 &&
+      sha256Hex(ha.readBytes(vaADst, aw * ah * 4)) === ayExpHash,
+    `${label} atomic2d ycbcr: post-COW restart succeeds bit-exact SHA-256`);
+
+  /* 4. Mipmap atomic: last-row (page 15) COW_RO=-5 & code_flag=-6 -> 0 bytes mutated across ALL 64 KiB! */
+  ha.mapPage(vaAMipDst + 15n * PAGE_SIZE, aMipBase + 15n * PAGE_SIZE, { write: true, cowRo: true, fillByte: 0x5a });
+  okA(ex.portable_2d_mip_atomic_v128_guestva(vaAMipDst, BigInt((aw >> 1) * 4), vaADst, BigInt(aw * 4), aw, ah) === -5 &&
+      sha256Hex(ha.readBytes(vaAMipDst, (aw >> 1) * (ah >> 1) * 4)) === mipInitHash,
+    `${label} atomic2d mip: last-row COW_RO=-5 leaves ALL 64 KiB unchanged (0 mutated)`);
+  ha.mapPage(vaAMipDst + 15n * PAGE_SIZE, aMipBase + 15n * PAGE_SIZE, { write: true, codeMarked: true, fillByte: 0x5a });
+  okA(ex.portable_2d_mip_atomic_v128_guestva(vaAMipDst, BigInt((aw >> 1) * 4), vaADst, BigInt(aw * 4), aw, ah) === -6 &&
+      sha256Hex(ha.readBytes(vaAMipDst, (aw >> 1) * (ah >> 1) * 4)) === mipInitHash,
+    `${label} atomic2d mip: last-row code_flag=-6 leaves ALL 64 KiB unchanged (0 mutated)`);
+  ha.mapPage(vaAMipDst + 15n * PAGE_SIZE, aMipBase + 15n * PAGE_SIZE, { write: true, fillByte: 0x5a });
+  okA(ex.portable_2d_mip_atomic_v128_guestva(vaAMipDst, BigInt((aw >> 1) * 4), vaADst, BigInt(aw * 4), aw, ah) === 0 &&
+      sha256Hex(ha.readBytes(vaAMipDst, (aw >> 1) * (ah >> 1) * 4)) === amipExpHash,
+    `${label} atomic2d mip: post-COW restart succeeds bit-exact SHA-256`);
+
+  /* 5. Unmapped last-row src (y=255 -> 256th row) -> -1 with 0 dst bytes mutated! */
+  ha.writeBytes(vaAMipDst, new Uint8Array((aw >> 1) * (ah >> 1) * 4).fill(0x7c));
+  const mipUnmapHash = sha256Hex(ha.readBytes(vaAMipDst, (aw >> 1) * (ah >> 1) * 4));
+  okA(ex.portable_2d_mip_atomic_v128_guestva(vaAMipDst, BigInt((aw >> 1) * 4), vaADst + 4096n, BigInt(aw * 4), aw, ah) === -1 &&
+      sha256Hex(ha.readBytes(vaAMipDst, (aw >> 1) * (ah >> 1) * 4)) === mipUnmapHash,
+    `${label} atomic2d mip: unmapped last-row src=-1 leaves ALL 64 KiB unchanged`);
+
+  ex.kwfex_inline_bind_tlb(ha.tlbRBase, ha.tlbWBase, 1);
+  const mipBaseUs = measure(() => ex.portable_box_downsample_2x2_rgba(vaAMipDst, vaADst, aw, ah), 15, 60).medianUs;
+  const mipAtomUs = measure(() => ex.portable_2d_mip_atomic_v128_guestva(vaAMipDst, BigInt((aw >> 1) * 4), vaADst, BigInt(aw * 4), aw, ah), 15, 60).medianUs;
+  const yuvAtomUs = measure(() => ex.portable_2d_ycbcr_atomic_v128_guestva(vaADst, BigInt(aw * 4), vaAY, BigInt(aw), vaACb, BigInt(aw), vaACr, BigInt(aw), aw, ah), 15, 60).medianUs;
+  ex.kwfex_inline_unbind_tlb();
+  atomicSummary[label] = {
+    mipBaseUs,
+    mipAtomicUs: mipAtomUs,
+    mipPreflightOverheadUs: Number((mipAtomUs - mipBaseUs).toFixed(3)),
+    ycbcrAtomicUs: yuvAtomUs,
+  };
+}
+
 const report = {
   schema: "kwfex-z3-header-consumer-example-report/v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
   checks,
   variants: summary,
+  atomic2dProof: { checks: atomicChecks, variants: atomicSummary },
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} dot_8k=${summary.up64.f32Dot_8k.speedup}x/${summary.up32.f32Dot_8k.speedup}x axpy_8k=${summary.up64.f32Axpy_8k.speedup}x/${summary.up32.f32Axpy_8k.speedup}x memrchr_32k=${summary.up64.memrchr_32k.speedup}x/${summary.up32.memrchr_32k.speedup}x blur1d_32k=${summary.up64.boxBlur1d_32k.speedup}x/${summary.up32.boxBlur1d_32k.speedup}x gray_32kpx=${summary.up64.rgbaToGray_32kpx.speedup}x/${summary.up32.rgbaToGray_32kpx.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=${atomicChecks} mip256_up64=${atomicSummary.up64.mipBaseUs}us->${atomicSummary.up64.mipAtomicUs}us (+${atomicSummary.up64.mipPreflightOverheadUs}us) mip256_up32=${atomicSummary.up32.mipBaseUs}us->${atomicSummary.up32.mipAtomicUs}us (+${atomicSummary.up32.mipPreflightOverheadUs}us) ycbcr256_up64=${atomicSummary.up64.ycbcrAtomicUs}us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared`);

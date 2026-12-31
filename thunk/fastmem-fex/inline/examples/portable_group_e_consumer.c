@@ -3003,3 +3003,58 @@ int32_t portable_memrchr_scalar_guestva(uint64_t src_va, int32_t len, uint32_t n
 int32_t portable_memrchr_v128_guestva(uint64_t src_va, int32_t len, uint32_t needle, int32_t *out_index) {
   return memrchr_impl(src_va, len, needle, out_index, 1);
 }
+
+/* ============================================================================
+ * Atomic 2D Restartable Consumers (Z3_ATOMIC_2D_PREFLIGHT_PROOF):
+ *   Verify ALL rows/pages across ALL streams inside Wasm BEFORE row 0 writes
+ *   a single byte! On last-row COW_RO (-5), code_flag (-6), or unmapped (-1),
+ *   0 bytes are mutated across the entire 2D destination buffer.
+ * ============================================================================ */
+int32_t portable_2d_ycbcr_atomic_v128_guestva(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t y_va, int64_t y_stride,
+    uint64_t cb_va, int64_t cb_stride,
+    uint64_t cr_va, int64_t cr_stride,
+    int32_t w, int32_t h) {
+  if (w < 0 || h < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (w == 0 || h == 0) return KWFEX_GVA_ST_OK;
+  if (w > 0x1fffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t pf = kwfex_gva_preflight_rect_rw3(dst_va, dst_stride, cb_va, cb_stride,
+                                            cr_va, cr_stride, w * 4, w, w, h);
+  if (pf != 0) return pf;
+  pf = kwfex_gva_preflight_rect_read(y_va, y_stride, w, h);
+  if (pf != 0) return pf;
+  for (int32_t y = 0; y < h; y++) {
+    int32_t rc = portable_ycbcr_to_rgba(
+      dst_va + (uint64_t)((int64_t)y * dst_stride),
+      y_va   + (uint64_t)((int64_t)y * y_stride),
+      cb_va  + (uint64_t)((int64_t)y * cb_stride),
+      cr_va  + (uint64_t)((int64_t)y * cr_stride),
+      w);
+    if (rc != 0) return rc;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_2d_mip_atomic_v128_guestva(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src_va, int64_t src_stride,
+    int32_t src_w, int32_t src_h) {
+  if (src_w < 0 || src_h < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t dst_w = src_w >> 1;
+  int32_t dst_h = src_h >> 1;
+  if (dst_w == 0 || dst_h == 0) return KWFEX_GVA_ST_OK;
+  if (src_w > 0x1fffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t pf = kwfex_gva_preflight_rect_write(dst_va, dst_stride, dst_w * 4, dst_h);
+  if (pf != 0) return pf;
+  pf = kwfex_gva_preflight_rect_read(src_va, src_stride, src_w * 4, src_h);
+  if (pf != 0) return pf;
+  for (int32_t y = 0; y < dst_h; y++) {
+    uint64_t r0 = src_va + (uint64_t)((int64_t)(y * 2) * src_stride);
+    uint64_t r1 = r0 + (uint64_t)src_stride;
+    uint64_t dy = dst_va + (uint64_t)((int64_t)y * dst_stride);
+    int32_t rc = box_downsample_row_impl(dy, r0, r1, dst_w, 1);
+    if (rc != 0) return rc;
+  }
+  return KWFEX_GVA_ST_OK;
+}
