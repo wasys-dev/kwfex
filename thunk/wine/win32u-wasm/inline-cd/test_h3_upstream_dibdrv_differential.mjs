@@ -397,6 +397,37 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     }
   }
 
+  /* 1e. Real Win32 GDI StretchDIBits cross-depth v128 SIMD conversions (16bpp RGB555/RGB565
+   *     & 24bpp BGR888 -> 32bpp XRGB8888) vs Wine 11.0 bit-replication oracle */
+  for (const w of [1, 3, 5, 7, 13, 63]) {
+    const hh = 15, st16 = w * 2, b16 = st16 * hh, st24 = w * 3, b24 = st24 * hh, st32 = w * 4, b32 = st32 * hh;
+    const s16 = new Uint8Array(b16); fillPattern(s16, 0x16165555 ^ w);
+    const s24 = new Uint8Array(b24); fillPattern(s24, 0x2424aaaa ^ (w * 5));
+    const d32 = new Uint8Array(b32);
+    for (const neg of [false, true]) {
+      const dVa = neg ? (DST_VA + BigInt((hh - 1) * st32)) : DST_VA;
+      const s16Va = neg ? (AUX_VA + BigInt((hh - 1) * st16)) : AUX_VA;
+      const s24Va = neg ? (SRC_VA + BigInt((hh - 1) * st24)) : SRC_VA;
+      const ds32 = neg ? -st32 : st32, ss16 = neg ? -st16 : st16, ss24 = neg ? -st24 : st24;
+
+      h.writeBytes(AUX_VA, s16);
+      assert.equal(x.kwfex_z3e_convert_555_to_8888_v128(dVa, s16Va, w, hh, ds32, ss16), 0);
+      const exp555 = callOracle(13, w, hh, st32, st16, d32, s16, [[0, 0, w, hh]], 0, 0, 0, 0, neg, neg);
+      assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(exp555), `${profile} conv_555->8888 w=${w} neg=${neg}`);
+
+      assert.equal(x.kwfex_z3e_convert_565_to_8888_v128(dVa, s16Va, w, hh, ds32, ss16, 11, 5, 0), 0);
+      const exp565 = callOracle(13, w, hh, st32, st16, d32, s16, [[0, 0, w, hh]], 0, 0, 1, 0, neg, neg);
+      assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(exp565), `${profile} conv_565->8888 w=${w} neg=${neg}`);
+
+      h.writeBytes(SRC_VA, s24);
+      assert.equal(x.kwfex_z3e_convert_24_to_8888_v128(dVa, s24Va, w, hh, ds32, ss24), 0);
+      const exp24 = callOracle(13, w, hh, st32, st24, d32, s24, [[0, 0, w, hh]], 0, 0, 2, 0, neg, neg);
+      assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(exp24), `${profile} conv_24->8888 w=${w} neg=${neg}`);
+
+      diffChecks += 3;
+    }
+  }
+
   /* 2. Multi-clip-rect list (7 disjoint & adjacent rects on 320x240) vs upstream Wine 11.0 GCC oracle */
   {
     const CW = 320, CH = 240, CS = CW * 4, CB = CS * CH;

@@ -189,74 +189,79 @@ int32_t kwfex_z3e_preflight_rect_rw3(
                                 row_bytes_dst, row_bytes_src1, row_bytes_src2, h);
 }
 
-/* Pure stack-local batch-scoped O(1) direct-mapped 128-slot W + 128-slot R span cache
- * (6 KiB stack, ZERO mutable globals!). Lives strictly inside one synchronous
- * kwfex_z3e_dibdrv_dispatch_batch_v2 call (host MM cannot remap pages mid-call),
- * discarded on return. Hash mixes bits [16..31] so 4 MiB-spaced buffers NEVER collide!
- * Wraparound-proof lookup: (va - base) < cap. */
-typedef struct {
-  uint64_t base_va;
-  uint64_t cap;
-  uint64_t back_off;
-} gva_bsc_slot_t;
-
+/* Pure stack-local batch-scoped O(1) direct-mapped 128-slot W + 128-slot R SoA span cache
+ * (ZERO mutable globals!). Only w_cap/r_cap are zeroed on entry via v128.store (128 u64 = 64
+ * v128 stores vs 768 scalar i64 stores!). Hash mixes bits [16..28] so 4 MiB-spaced buffers
+ * NEVER collide. Wraparound-proof lookup: (va - base) < cap. */
 enum { GVA_BSC_SLOTS = 128 };
 typedef struct {
-  gva_bsc_slot_t w[GVA_BSC_SLOTS];
-  gva_bsc_slot_t r[GVA_BSC_SLOTS];
+  uint64_t base[GVA_BSC_SLOTS];
+  uint64_t cap[GVA_BSC_SLOTS];
+  uint64_t off[GVA_BSC_SLOTS];
+} gva_bsc_bank_t;
+
+typedef struct {
+  gva_bsc_bank_t w;
+  gva_bsc_bank_t r;
 } gva_batch_span_cache_t;
 
 static inline void gva_bsc_init(gva_batch_span_cache_t *b) {
-  #pragma clang loop vectorize(disable) unroll(disable)
-  for (uint32_t i = 0u; i < GVA_BSC_SLOTS; ++i) {
-    b->w[i].base_va = 0u; b->w[i].cap = 0u; b->w[i].back_off = 0u;
-    b->r[i].base_va = 0u; b->r[i].cap = 0u; b->r[i].back_off = 0u;
+  const v128_t z = wasm_i64x2_splat(0);
+  for (uint32_t i = 0u; i < GVA_BSC_SLOTS; i += 2u) {
+    wasm_v128_store(&b->w.cap[i], z);
+    wasm_v128_store(&b->r.cap[i], z);
   }
 }
 
 static inline uint32_t gva_bsc_idx(uint64_t va) {
-  return (uint32_t)(((va >> 16) ^ ((va >> 22) * 23u) ^ (va >> 28)) & (GVA_BSC_SLOTS - 1));
+  return (uint32_t)(((va >> 16) ^ ((va >> 22) * 23u)) & (GVA_BSC_SLOTS - 1));
 }
 
-static inline const gva_bsc_slot_t *gva_bsc_lookup_slot(const gva_bsc_slot_t *slots, uint64_t va) {
-  const gva_bsc_slot_t *s = &slots[gva_bsc_idx(va)];
-  if (s->cap != 0u && (va - s->base_va) < s->cap) return s;
-  return NULL;
-}
-
-static inline void gva_bsc_store_one(gva_bsc_slot_t *s, uint64_t va, uint64_t ulen, uint64_t back_off) {
-  if (s->cap != 0u) {
-    const uint64_t d = va - s->base_va;
-    if (d < s->cap && ulen <= s->cap - d) return;
+static inline int32_t gva_bsc_lookup(const gva_bsc_bank_t *bk, uint64_t va, uint64_t *bva, uint64_t *cap, uint64_t *boff) {
+  const uint32_t h = gva_bsc_idx(va);
+  const uint64_t c = bk->cap[h];
+  if (c != 0u && (va - bk->base[h]) < c) {
+    *bva = bk->base[h];
+    *cap = c;
+    *boff = bk->off[h];
+    return 1;
   }
-  s->base_va = va;
-  s->cap = ulen;
-  s->back_off = back_off;
+  return 0;
 }
 
-static inline void gva_bsc_insert(gva_bsc_slot_t *slots, uint64_t va, int32_t len, uint64_t back_off) {
+static inline void gva_bsc_store_one(gva_bsc_bank_t *bk, uint32_t h, uint64_t va, uint64_t ulen, uint64_t back_off) {
+  const uint64_t c = bk->cap[h];
+  if (c != 0u) {
+    const uint64_t d = va - bk->base[h];
+    if (d < c && ulen <= c - d) return;
+  }
+  bk->base[h] = va;
+  bk->cap[h] = ulen;
+  bk->off[h] = back_off;
+}
+
+static inline void gva_bsc_insert(gva_bsc_bank_t *bk, uint64_t va, int32_t len, uint64_t back_off) {
   if (len <= 0) return;
   const uint64_t ulen = (uint64_t)(uint32_t)len;
   const uint32_t h0 = gva_bsc_idx(va);
-  gva_bsc_store_one(&slots[h0], va, ulen, back_off);
-  /* A single 64 KiB span can straddle at most 2 distinct 64 KiB buckets; mirror into end bucket. */
+  gva_bsc_store_one(bk, h0, va, ulen, back_off);
   const uint32_t h1 = gva_bsc_idx(va + ulen - 1u);
-  if (h1 != h0) gva_bsc_store_one(&slots[h1], va, ulen, back_off);
+  if (h1 != h0) gva_bsc_store_one(bk, h1, va, ulen, back_off);
 }
 
-static inline int32_t gva_bsc_covers(
-    const gva_bsc_slot_t *slots, uint64_t min_va, uint64_t span) {
+static inline int32_t gva_bsc_covers(const gva_bsc_bank_t *bk, uint64_t min_va, uint64_t span) {
   if (span == 0u) return 1;
   if (min_va + span < min_va) return 0;
   const uint64_t max_end = min_va + span;
   uint64_t cur = min_va;
   #pragma clang loop vectorize(disable) unroll(disable)
   for (uint32_t steps = 0u; steps < 64u && cur < max_end; ++steps) {
-    const gva_bsc_slot_t *s = &slots[gva_bsc_idx(cur)];
-    if (s->cap == 0u) return 0;
-    const uint64_t d = cur - s->base_va;
-    if (d >= s->cap) return 0;
-    cur = s->base_va + s->cap;
+    const uint32_t h = gva_bsc_idx(cur);
+    const uint64_t c = bk->cap[h];
+    if (c == 0u) return 0;
+    const uint64_t bv = bk->base[h];
+    if ((cur - bv) >= c) return 0;
+    cur = bv + c;
   }
   return (cur >= max_end);
 }
@@ -269,8 +274,8 @@ static inline int32_t batch_preflight_w(
     if (abs_s >= (int64_t)row_bytes && abs_s - (int64_t)row_bytes <= 4095) {
       const uint64_t off_total = (uint64_t)(int64_t)(h - 1) * (uint64_t)abs_s;
       const uint64_t span = off_total + (uint64_t)(uint32_t)row_bytes;
-      if (s64 >= 0 && gva_bsc_covers(bsc->w, va0, span)) return 0;
-      if (s64 < 0 && va0 >= off_total && gva_bsc_covers(bsc->w, va0 - off_total, span)) return 0;
+      if (s64 >= 0 && gva_bsc_covers(&bsc->w, va0, span)) return 0;
+      if (s64 < 0 && va0 >= off_total && gva_bsc_covers(&bsc->w, va0 - off_total, span)) return 0;
     }
   }
   return simd_preflight_w(va0, row_bytes, h, stride);
@@ -284,8 +289,8 @@ static inline int32_t batch_preflight_r(
     if (abs_s >= (int64_t)row_bytes && abs_s - (int64_t)row_bytes <= 4095) {
       const uint64_t off_total = (uint64_t)(int64_t)(h - 1) * (uint64_t)abs_s;
       const uint64_t span = off_total + (uint64_t)(uint32_t)row_bytes;
-      if (s64 >= 0 && gva_bsc_covers(bsc->r, va0, span)) return 0;
-      if (s64 < 0 && va0 >= off_total && gva_bsc_covers(bsc->r, va0 - off_total, span)) return 0;
+      if (s64 >= 0 && gva_bsc_covers(&bsc->r, va0, span)) return 0;
+      if (s64 < 0 && va0 >= off_total && gva_bsc_covers(&bsc->r, va0 - off_total, span)) return 0;
     }
   }
   return simd_preflight_r(va0, row_bytes, h, stride);
@@ -337,14 +342,14 @@ static inline int32_t gva_sc_fetch(
     return (avail >= (uint64_t)(uint32_t)max_bytes) ? max_bytes : (int32_t)avail;
   }
   if (c->bsc != NULL) {
-    const gva_bsc_slot_t *s = gva_bsc_lookup_slot(is_write ? c->bsc->w : c->bsc->r, va);
-    if (s != NULL) {
-      const uint64_t delta = va - s->base_va;
-      const uint64_t avail = s->cap - delta;
-      c->base_va = s->base_va;
-      c->end_va = s->base_va + s->cap;
-      c->back_off = s->back_off;
-      *out_off = s->back_off + delta;
+    uint64_t bv = 0u, cap = 0u, bo = 0u;
+    if (gva_bsc_lookup(is_write ? &c->bsc->w : &c->bsc->r, va, &bv, &cap, &bo)) {
+      const uint64_t delta = va - bv;
+      const uint64_t avail = cap - delta;
+      c->base_va = bv;
+      c->end_va = bv + cap;
+      c->back_off = bo;
+      *out_off = bo + delta;
       return (avail >= (uint64_t)(uint32_t)max_bytes) ? max_bytes : (int32_t)avail;
     }
   }
@@ -371,7 +376,7 @@ static inline int32_t gva_sc_fetch(
     c->base_va = fetch_va;
     c->end_va = fetch_va + (uint64_t)(uint32_t)n;
     c->back_off = foff;
-    if (c->bsc != NULL) gva_bsc_insert(is_write ? c->bsc->w : c->bsc->r, fetch_va, n, foff);
+    if (c->bsc != NULL) gva_bsc_insert(is_write ? &c->bsc->w : &c->bsc->r, fetch_va, n, foff);
     const uint64_t avail = c->end_va - va;
     *out_off = foff + (va - fetch_va);
     return (avail >= (uint64_t)(uint32_t)max_bytes) ? max_bytes : (int32_t)avail;
@@ -384,7 +389,7 @@ static inline int32_t gva_sc_fetch(
     c->base_va = va;
     c->end_va = va + (uint64_t)(uint32_t)n;
     c->back_off = foff;
-    if (c->bsc != NULL) gva_bsc_insert(is_write ? c->bsc->w : c->bsc->r, va, n, foff);
+    if (c->bsc != NULL) gva_bsc_insert(is_write ? &c->bsc->w : &c->bsc->r, va, n, foff);
     *out_off = foff;
     return (n >= max_bytes) ? max_bytes : n;
   }
@@ -9548,10 +9553,26 @@ static inline uint64_t dibdrv_rd_u64(const uint8_t *p) {
 
 __attribute__((noinline))
 static int32_t dibdrv_read_desc_v2(gva_span_cache_t *desc_sc, uint64_t va, uint8_t out[128]) {
-  int32_t got = 0;
+  uint64_t off = 0;
+  const int32_t first = gva_sc_read(desc_sc, va, 128, &off);
+  if (first >= 128) {
+    wasm_v128_store(out + 0,   back_load_v128(off + 0u));
+    wasm_v128_store(out + 16,  back_load_v128(off + 16u));
+    wasm_v128_store(out + 32,  back_load_v128(off + 32u));
+    wasm_v128_store(out + 48,  back_load_v128(off + 48u));
+    wasm_v128_store(out + 64,  back_load_v128(off + 64u));
+    wasm_v128_store(out + 80,  back_load_v128(off + 80u));
+    wasm_v128_store(out + 96,  back_load_v128(off + 96u));
+    wasm_v128_store(out + 112, back_load_v128(off + 112u));
+    return 0;
+  }
+  if (first <= 0) return first < 0 ? first : -1;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t i = 0; i < first; ++i) out[i] = (uint8_t)back_load_u8(off + (uint64_t)i);
+  int32_t got = first;
   #pragma clang loop vectorize(disable) unroll(disable)
   while (got < 128) {
-    uint64_t off = 0;
+    off = 0;
     const int32_t n = gva_sc_read(desc_sc, va + (uint64_t)(uint32_t)got, 128 - got, &off);
     if (n <= 0) return n < 0 ? n : -1;
     #pragma clang loop vectorize(disable) unroll(disable)
@@ -9795,7 +9816,7 @@ int32_t kwfex_z3e_dibdrv_dispatch_batch_v2(
   desc_sc.rev = 0;
   desc_sc.bsc = &bsc;
 
-  uint8_t buf[128];
+  _Alignas(16) uint8_t buf[128];
   #pragma clang loop vectorize(disable) unroll(disable)
   for (uint32_t i = 0u; i < count; ++i) {
     const int32_t rrc = dibdrv_read_desc_v2(&desc_sc, descs_va + (uint64_t)i * UINT64_C(128), buf);

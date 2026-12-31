@@ -169,6 +169,41 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 13u && req.num_rects == 1u) {
+    /* Exact Wine 11.0 primitives.c convert_to_8888 cross-depth conversions:
+     *   sca=0: 16bpp RGB555 -> XRGB8888
+     *   sca=1: 16bpp RGB565 -> XRGB8888
+     *   sca=2: 24bpp BGR888 -> XRGB8888 */
+    const int w = rects[0].right - rects[0].left;
+    const int h = rects[0].bottom - rects[0].top;
+    uint8_t *dp = dst_buf + dst_row0;
+    const uint8_t *sp = src_buf + src_row0;
+    for (int y = 0; y < h; ++y, dp += req.dst.stride, sp += req.src.stride) {
+      uint32_t *d32 = (uint32_t *)dp;
+      if (req.source_constant_alpha == 0u) {
+        const uint16_t *s16 = (const uint16_t *)sp;
+        for (int x = 0; x < w; ++x) {
+          const uint32_t v = s16[x];
+          d32[x] = ((v << 9) & 0x00f80000u) | ((v << 4) & 0x00070000u) |
+                   ((v << 6) & 0x0000f800u) | ((v << 1) & 0x00000700u) |
+                   ((v << 3) & 0x000000f8u) | ((v >> 2) & 0x00000007u);
+        }
+      } else if (req.source_constant_alpha == 1u) {
+        const uint16_t *s16 = (const uint16_t *)sp;
+        for (int x = 0; x < w; ++x) {
+          const uint32_t v = s16[x];
+          const uint32_t rs = v >> 11, gs = v >> 5, bs = v;
+          d32[x] = ((rs << 19) & 0x00f80000u) | ((rs << 14) & 0x00070000u) |
+                   ((gs << 10) & 0x0000fc00u) | ((gs << 4)  & 0x00000300u) |
+                   ((bs << 3)  & 0x000000f8u) | ((bs >> 2)  & 0x00000007u);
+        }
+      } else if (req.source_constant_alpha == 2u) {
+        for (int x = 0; x < w; ++x) {
+          d32[x] = (uint32_t)sp[x * 3] | ((uint32_t)sp[x * 3 + 1] << 8) | ((uint32_t)sp[x * 3 + 2] << 16);
+        }
+      } else { rc = 1u; break; }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
