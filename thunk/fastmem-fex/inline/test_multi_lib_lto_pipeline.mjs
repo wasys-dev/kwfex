@@ -22,6 +22,7 @@
  * Strictly labeled: v8_mock_tlb_only (liveLinuxIntegration: false).
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -71,8 +72,10 @@ function measure(fn, warmup = 30, iters = 120) {
 }
 
 class MockHost {
-  constructor(isMem64, pages) {
-    const opts = isMem64 ? { initial: BigInt(pages), address: "i64" } : { initial: pages };
+  constructor(isMem64, pages, shared = false, maxPages = null) {
+    const opts = isMem64
+      ? { initial: BigInt(pages), address: "i64", ...(maxPages !== null ? { maximum: BigInt(maxPages) } : {}), ...(shared ? { shared: true } : {}) }
+      : { initial: pages, ...(maxPages !== null ? { maximum: maxPages } : {}), ...(shared ? { shared: true } : {}) };
     this.memory = new WebAssembly.Memory(opts);
     this.tlbRBase = 64n;
     this.tlbWBase = this.tlbRBase + BigInt(DTLB_ENTRIES * 16);
@@ -166,17 +169,22 @@ class MockHost {
 const raw = new Uint8Array(readFileSync(inputPath));
 if (outDir) mkdirSync(outDir, { recursive: true });
 
+const sha256Hex = (u8) => createHash("sha256").update(u8).digest("hex");
 let checks = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); checks++; };
 const variants = [
-  ["up64", { ...DEFAULT_TLB_LAYOUT }, true],
-  ["up32", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, false],
+  ["up64", { ...DEFAULT_TLB_LAYOUT }, true, false, null],
+  ["up64_shared", { ...DEFAULT_TLB_LAYOUT, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, true, true, 128],
+  ["up32", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, false, false, null],
+  ["up32_shared", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, false, true, 128],
 ];
 const summary = {};
 
-for (const [label, layout, isMem64] of variants) {
-  const { d } = emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
-  if (outDir) writeFileSync(join(outDir, `multi_lib_lto_mode_d_${label}.wasm`), d.wasm);
+for (const [label, layout, isMem64, shared, maxPages] of variants) {
+  const { d } = emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 });
+  if (outDir && (label === "up64" || label === "up32")) {
+    writeFileSync(join(outDir, `multi_lib_lto_mode_d_${label}.wasm`), d.wasm);
+  }
 
   const mod = new WebAssembly.Module(d.wasm);
   const imps = WebAssembly.Module.imports(mod);
@@ -185,7 +193,7 @@ for (const [label, layout, isMem64] of variants) {
   ok(imps.every((i) => i.module !== "kwfex_guestva_raw" && i.module !== "kwfex_backing_raw"),
     `${label}: zero raw imports remaining`);
 
-  const h = new MockHost(isMem64, 64);
+  const h = new MockHost(isMem64, 64, shared, maxPages);
   const ex = new WebAssembly.Instance(mod, h.imports()).exports;
   const pDv = new DataView(ex.memory.buffer);
   const cmpPtr = 64, sumPtr = 72;
@@ -263,8 +271,75 @@ for (const [label, layout, isMem64] of variants) {
   ok(ex.pipeline_compose_and_verify(0x80_0090_0000n, vaStage, vaGuard, 64, 0x5a, cmpPtr, sumPtr) === -1,
     `${label}: unmapped (-1) propagates cleanly`);
 
-  /* 4. Mock-TLB timing: 1 composed LTO Wasm call vs 4 separate host-dispatched calls. */
+  /* 4. Genuine 3-library LTO fusion benchmark (65536 px: 256 KiB RGBA -> 64 KiB gray -> blur1d -> Adler-32):
+   *    Fused 1-call private-memory tile pipeline vs Unfused 3-call GuestVA pipeline! */
+  const fPx = 65536;
+  const vaFusedSrc  = 0x80_0070_0000n; /* 64 pages = 256 KiB */
+  const vaFusedTmp1 = 0x80_0080_0000n; /* 16 pages = 64 KiB (only needed by unfused!) */
+  const vaFusedOut  = 0x80_0090_0000n; /* 16 pages = 64 KiB */
+  const vaFusedCow  = 0x80_00a0_0000n; /* 16 pages, cowRo on p=15 */
+  const vaFusedCode = 0x80_00b0_0000n; /* 16 pages, codeMarked on p=15 */
+  const fSrcB = h.allocContig(64), fTmpB = h.allocContig(16), fOutB = h.allocContig(16);
+  const fCowB = h.allocContig(16), fCodeB = h.allocContig(16);
+  for (let p = 0; p < 64; p++) {
+    h.mapPage(vaFusedSrc + BigInt(p) * PAGE_SIZE, fSrcB + BigInt(p) * PAGE_SIZE, { write: false });
+  }
+  for (let p = 0; p < 16; p++) {
+    h.mapPage(vaFusedTmp1 + BigInt(p) * PAGE_SIZE, fTmpB + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0x00 });
+    h.mapPage(vaFusedOut  + BigInt(p) * PAGE_SIZE, fOutB + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0x00 });
+    h.mapPage(vaFusedCow  + BigInt(p) * PAGE_SIZE, fCowB + BigInt(p) * PAGE_SIZE, { write: true, cowRo: p === 15, fillByte: 0x33 });
+    h.mapPage(vaFusedCode + BigInt(p) * PAGE_SIZE, fCodeB + BigInt(p) * PAGE_SIZE, { write: true, codeMarked: p === 15, fillByte: 0x44 });
+  }
+  const fRgba = new Uint8Array(fPx * 4);
+  for (let i = 0; i < fRgba.length; i++) fRgba[i] = (i * 43 + (i >> 7) * 19 + 11) & 0xff;
+  h.writeBytes(vaFusedSrc, fRgba);
+
+  /* Run unfused 3-call pipeline and capture SHA-256 + Adler-32 + hits */
+  ex.kwfex_inline_reset_stats();
   ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  ok(ex.portable_rgba_to_gray_v128_guestva(vaFusedTmp1, vaFusedSrc, fPx) === 0 &&
+     ex.portable_box_blur_1d_u8_v128_guestva(vaFusedOut, vaFusedTmp1, fPx) === 0 &&
+     ex.portable_adler32_v128_guestva(vaFusedOut, fPx, sumPtr) === 0,
+    `${label}: unfused 3-call GuestVA pipeline succeeded`);
+  const unfusedHits = Number(ex.kwfex_inline_stats(PS_H));
+  const unfusedAdler = pDv.getUint32(sumPtr, true);
+  const unfusedBytes = h.readBytes(vaFusedOut, fPx);
+  const unfusedHash = sha256Hex(unfusedBytes);
+
+  /* Run LTO-fused 1-call pipeline (0 intermediate GuestVA traffic, 0 host calls!) */
+  h.writeBytes(vaFusedOut, new Uint8Array(fPx).fill(0));
+  ex.kwfex_inline_reset_stats();
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  h.resetCalls();
+  const rcF = ex.pipeline_fused_gray_blur_adler32_guestva(vaFusedOut, vaFusedSrc, fPx, sumPtr);
+  const fusedHits = Number(ex.kwfex_inline_stats(PS_H));
+  const fusedAdler = pDv.getUint32(sumPtr, true);
+  const fusedHash = sha256Hex(h.readBytes(vaFusedOut, fPx));
+  ok(rcF === 0 &&
+     fusedAdler === unfusedAdler &&
+     fusedAdler === adler32Ref(unfusedBytes) &&
+     fusedHash === unfusedHash &&
+     h.cCalls.total === 0,
+    `${label}: LTO-fused 3-lib pipeline bit-exact SHA-256 & Adler-32 (${fusedAdler}) with 0 host calls`);
+  ok(fusedHits <= unfusedHits, `${label}: fused hits=${fusedHits} <= unfused hits=${unfusedHits}`);
+
+  /* Atomic last-page COW_RO / code_flag / unmapped fault safety (0 bytes mutated!) */
+  ex.kwfex_inline_unbind_tlb();
+  ok(ex.pipeline_fused_gray_blur_adler32_guestva(vaFusedCow, vaFusedSrc, fPx, sumPtr) === -5 &&
+     ex.pipeline_fused_gray_blur_adler32_guestva(vaFusedCode, vaFusedSrc, fPx, sumPtr) === -6 &&
+     ex.pipeline_fused_gray_blur_adler32_guestva(vaFusedOut, 0x80_0900_0000n, fPx, sumPtr) === -1 &&
+     h.readBytes(vaFusedCow, fPx).every((b) => b === 0x33) &&
+     h.readBytes(vaFusedCode, fPx).every((b) => b === 0x44),
+    `${label}: LTO-fused last-page COW_RO=-5 / code_flag=-6 / unmapped=-1 leave 0 bytes mutated`);
+
+  /* 5. Mock-TLB timing: LTO-fused 1-call vs Unfused 3-call GuestVA pipeline (+ legacy compose) */
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const tFused = measure(() => ex.pipeline_fused_gray_blur_adler32_guestva(vaFusedOut, vaFusedSrc, fPx, sumPtr), 20, 80);
+  const tUnfused = measure(() => {
+    ex.portable_rgba_to_gray_v128_guestva(vaFusedTmp1, vaFusedSrc, fPx);
+    ex.portable_box_blur_1d_u8_v128_guestva(vaFusedOut, vaFusedTmp1, fPx);
+    ex.portable_adler32_v128_guestva(vaFusedOut, fPx, sumPtr);
+  }, 20, 80);
   const tComposed = measure(() => ex.pipeline_compose_and_verify(vaSrc, vaStage, vaGuard, len32k, 0x5a, cmpPtr, sumPtr));
   const tFourCalls = measure(() => {
     ex.portable_memmove(vaStage, vaSrc, len32k);
@@ -277,6 +352,13 @@ for (const [label, layout, isMem64] of variants) {
   summary[label] = {
     ok: true,
     wasmBytes: d.wasm.length,
+    fused1Call: tFused,
+    unfused3Calls: tUnfused,
+    fusionSpeedup: Number((tUnfused.medianUs / tFused.medianUs).toFixed(3)),
+    fusedHits,
+    unfusedHits,
+    guestVaBytesFused: fPx * 5,
+    guestVaBytesUnfused: fPx * 8,
     composed1Call: tComposed,
     separate4Calls: tFourCalls,
     speedupRatio: Number((tFourCalls.medianUs / tComposed.medianUs).toFixed(3)),
@@ -291,4 +373,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_MULTI_LIB_LTO_PIPELINE] checks=${checks} up64=${summary.up64.separate4Calls.medianUs}us->${summary.up64.composed1Call.medianUs}us (${summary.up64.speedupRatio}x) up32=${summary.up32.separate4Calls.medianUs}us->${summary.up32.composed1Call.medianUs}us (${summary.up32.speedupRatio}x) imports=12 host_calls=0`);
+console.log(`PASS [Z3_MULTI_LIB_LTO_PIPELINE] checks=${checks} fused_up64=${summary.up64.unfused3Calls.medianUs}us->${summary.up64.fused1Call.medianUs}us (${summary.up64.fusionSpeedup}x, hits:${summary.up64.unfusedHits}->${summary.up64.fusedHits}) fused_up32=${summary.up32.unfused3Calls.medianUs}us->${summary.up32.fused1Call.medianUs}us (${summary.up32.fusionSpeedup}x) gva_bytes=512K->320K imports=12 host_calls=0 variants=up64,up64_shared,up32,up32_shared`);

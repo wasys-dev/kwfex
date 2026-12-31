@@ -74,3 +74,125 @@ int32_t pipeline_fill_u32_and_hash(uint64_t dst, uint32_t word, int32_t count_u3
 
   return portable_adler32(dst, byte_len, out_sum);
 }
+
+/* Imported directly from lib_stage_kernels.a (TU 2, fused inside Wasm by LTO). */
+extern void stage1_rgba_to_gray_priv(uint8_t *dst, const uint8_t *src, int32_t px);
+extern void stage2_blur1d_u8_priv(uint8_t *dst, const uint8_t *src, int32_t len,
+                                  uint8_t left_halo, uint8_t right_halo);
+extern uint32_t stage3_adler32_update_priv(uint32_t adler, const uint8_t *buf, int32_t len);
+
+/* Private-memory LTO fusion buffers (64 KiB RGBA tile + 64 KiB gray + 64 KiB blur). */
+#define FUSED_TILE_PX 16384
+#define FUSED_FULL_MAX_PX 65536
+static _Alignas(16) uint8_t g_fused_rgba[FUSED_TILE_PX * 4];
+static _Alignas(16) uint8_t g_fused_gray[FUSED_FULL_MAX_PX];
+static _Alignas(16) uint8_t g_fused_blur[FUSED_FULL_MAX_PX];
+
+static int32_t fused_peek_gray_px(uint64_t rgba_va, uint8_t *out_y) {
+  uint64_t ro = 0;
+  uint32_t rgb[3] = { 0, 0, 0 };
+  if (kwfex_raw_page_slice_read(rgba_va, 3, &ro) >= 3) {
+    rgb[0] = kwfex_back_load_u8(ro);
+    rgb[1] = kwfex_back_load_u8(ro + 1u);
+    rgb[2] = kwfex_back_load_u8(ro + 2u);
+  } else {
+    for (uint32_t k = 0; k < 3u; k++) {
+      if (kwfex_raw_page_slice_read(rgba_va + k, 1, &ro) <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+      rgb[k] = kwfex_back_load_u8(ro);
+    }
+  }
+  *out_y = (uint8_t)((77u * rgb[0] + 150u * rgb[1] + 29u * rgb[2] + 128u) >> 8);
+  return KWFEX_GVA_ST_OK;
+}
+
+static int32_t fused_pull_bytes(uint8_t *priv_dst, uint64_t src_va, int32_t len) {
+  int32_t rem = len;
+  uint64_t cur = src_va, off = 0;
+  uint8_t *pd = priv_dst;
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_read_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    kwfex_back_copy_b2p(pd, off, n);
+    pd += n;
+    cur += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+static int32_t fused_push_bytes(uint64_t dst_va, const uint8_t *priv_src, int32_t len) {
+  int32_t rem = len;
+  uint64_t cur = dst_va, off = 0;
+  const uint8_t *ps = priv_src;
+  while (rem > 0) {
+    int32_t n = kwfex_raw_page_slice_write_span(cur, rem, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    kwfex_back_copy_p2b(off, ps, n);
+    ps += n;
+    cur += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+/* Genuine 3-library LTO-fused pipeline:
+ *   Reads GuestVA RGBA ONCE -> stage1 (RGBA->gray) -> stage2 (3-tap 1D blur w/ 1-px halo)
+ *   -> stage3 (Adler-32) purely in Wasm private memory -> writes GuestVA output ONCE.
+ * Zero intermediate GuestVA round-trips; upfront atomic preflight guarantees 0 bytes mutated
+ * on last-page COW_RO (-5), code_flag (-6), or unmapped (-1). */
+int32_t pipeline_fused_gray_blur_adler32_guestva(
+    uint64_t out_va, uint64_t src_rgba_va, int32_t pixel_count, uint32_t *out_adler) {
+  if (out_adler == 0 || pixel_count < 0 || pixel_count > 0x1fffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  if (pixel_count == 0) {
+    *out_adler = 1u;
+    return KWFEX_GVA_ST_OK;
+  }
+  uint64_t dst_bytes = (uint64_t)(uint32_t)pixel_count;
+  uint64_t src_bytes = dst_bytes * 4u;
+  int32_t pf = kwfex_raw_preflight_write_span(out_va, dst_bytes);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src_rgba_va, src_bytes);
+  if (pf != 0) return pf;
+
+  /* Fast path: stage entire <=64K-px gray buffer in private memory -> 0 halo peeks, 1 push! */
+  if (pixel_count <= FUSED_FULL_MAX_PX) {
+    int32_t pos = 0;
+    while (pos < pixel_count) {
+      int32_t chunk = pixel_count - pos;
+      if (chunk > FUSED_TILE_PX) chunk = FUSED_TILE_PX;
+      int32_t rc = fused_pull_bytes(g_fused_rgba, src_rgba_va + (uint64_t)(uint32_t)(pos * 4), chunk * 4);
+      if (rc != 0) return rc;
+      stage1_rgba_to_gray_priv(g_fused_gray + pos, g_fused_rgba, chunk);
+      pos += chunk;
+    }
+    stage2_blur1d_u8_priv(g_fused_blur, g_fused_gray, pixel_count,
+                          g_fused_gray[0], g_fused_gray[pixel_count - 1]);
+    *out_adler = stage3_adler32_update_priv(1u, g_fused_blur, pixel_count);
+    return fused_push_bytes(out_va, g_fused_blur, pixel_count);
+  }
+
+  uint32_t adler = 1u;
+  int32_t pos = 0;
+  uint8_t prev_gray = 0u;
+  while (pos < pixel_count) {
+    int32_t chunk = pixel_count - pos;
+    if (chunk > FUSED_TILE_PX) chunk = FUSED_TILE_PX;
+    int32_t rc = fused_pull_bytes(g_fused_rgba, src_rgba_va + (uint64_t)(uint32_t)(pos * 4), chunk * 4);
+    if (rc != 0) return rc;
+    stage1_rgba_to_gray_priv(g_fused_gray, g_fused_rgba, chunk);
+    uint8_t left_halo = (pos == 0) ? g_fused_gray[0] : prev_gray;
+    uint8_t right_halo = g_fused_gray[chunk - 1];
+    if (pos + chunk < pixel_count) {
+      rc = fused_peek_gray_px(src_rgba_va + (uint64_t)(uint32_t)((pos + chunk) * 4), &right_halo);
+      if (rc != 0) return rc;
+    }
+    stage2_blur1d_u8_priv(g_fused_blur, g_fused_gray, chunk, left_halo, right_halo);
+    prev_gray = g_fused_gray[chunk - 1];
+    adler = stage3_adler32_update_priv(adler, g_fused_blur, chunk);
+    rc = fused_push_bytes(out_va + (uint64_t)(uint32_t)pos, g_fused_blur, chunk);
+    if (rc != 0) return rc;
+    pos += chunk;
+  }
+  *out_adler = adler;
+  return KWFEX_GVA_ST_OK;
+}

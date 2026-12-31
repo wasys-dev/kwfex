@@ -303,6 +303,11 @@ jobs:
           "$AR_BIN" rcs out/libportable_group_e.a out/portable_group_e_consumer_lto.o
           clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
             -msimd128 -mno-atomics -flto -Wall -Wextra -Werror \
+            -c thunk/fastmem-fex/inline/examples/lib_stage_kernels.c \
+            -o out/lib_stage_kernels_lto.o
+          "$AR_BIN" rcs out/lib_stage_kernels.a out/lib_stage_kernels_lto.o
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -flto -Wall -Wextra -Werror \
             -c thunk/fastmem-fex/inline/examples/multi_lib_pipeline.c \
             -o out/multi_lib_pipeline_lto.o
           wasm-ld --lto-O2 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
@@ -310,9 +315,14 @@ jobs:
             --export=portable_memcmp \
             --export=portable_memmove \
             --export=portable_adler32 \
+            --export=portable_rgba_to_gray_v128_guestva \
+            --export=portable_box_blur_1d_u8_v128_guestva \
+            --export=portable_adler32_v128_guestva \
             --export=pipeline_compose_and_verify \
             --export=pipeline_fill_u32_and_hash \
+            --export=pipeline_fused_gray_blur_adler32_guestva \
             out/multi_lib_pipeline_lto.o \
+            out/lib_stage_kernels.a \
             out/libportable_group_e.a \
             -o out/multi_lib_lto_raw.wasm
           node --check thunk/fastmem-fex/inline/test_multi_lib_lto_pipeline.mjs
