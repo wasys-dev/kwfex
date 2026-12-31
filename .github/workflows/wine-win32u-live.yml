@@ -102,12 +102,12 @@ jobs:
           name: wine-win32u-pe-${{ github.sha }}
           path: out/pe
 
-      - name: Download frozen H3 #111 Stage 1 + Stage 2 resident Wasm artifact (18291548083)
+      - name: Download pinned H3 #111 Stage 1 + Stage 2 resident Wasm artifact (18296248730)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52874097074
-          name: wine-win32u-alphablend-wasm-5b38420ae23e5acfad4cd0a144889aff8ec8a8a5
+          run-id: 52885294758
+          name: wine-win32u-alphablend-wasm-3ca22a45b0e9bbcaf1d3ac234db723fffc6c7d2f
           path: out/h3-wasm
 
       - name: Fetch pinned Kron4ek Wine 11.0 wow64 (matching unkernel 242405bb pins.sh)
@@ -352,8 +352,8 @@ jobs:
           gh api repos/wasys-dev/kwfex/actions/runs/52817083327/artifacts \
             --jq '.artifacts[] | select(.id == 18270370386 and .name == "abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186" and .expired == false) | {id, size_in_bytes, digest}' |
             tee out/evidence-abi10/pin-bundle-91.json
-          gh api repos/wasys-dev/kwfex/actions/runs/52874097074/artifacts \
-            --jq '.artifacts[] | select(.id == 18291548083 and .expired == false) | {id, name, size_in_bytes, digest}' |
+          gh api repos/wasys-dev/kwfex/actions/runs/52885294758/artifacts \
+            --jq '.artifacts[] | select(.id == 18296248730 and .expired == false) | {id, name, size_in_bytes, digest}' |
             tee out/evidence-abi10/pin-h3-111.json
 
       - uses: actions/download-artifact@v4
@@ -376,8 +376,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52874097074'
-          name: wine-win32u-alphablend-wasm-5b38420ae23e5acfad4cd0a144889aff8ec8a8a5
+          run-id: '52885294758'
+          name: wine-win32u-alphablend-wasm-3ca22a45b0e9bbcaf1d3ac234db723fffc6c7d2f
           path: inputs/h3-wasm
 
       - uses: actions/download-artifact@v4

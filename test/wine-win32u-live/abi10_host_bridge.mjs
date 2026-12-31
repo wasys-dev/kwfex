@@ -193,13 +193,33 @@ function makeMm(kernel, memory, cpu) {
   return {
     preflightReadSpan(va, len) {
       const length = len >>> 0;
-      if (length === 0) return 0;
-      return Number(kernel.kwfex_wine_gva_check_read_v1(cpu, BigInt(va), length)) >>> 0;
+      if (length === 0) return { ok: true, status: 0, faultKind: "none", mmStatus: 0 };
+      const st = Number(kernel.kwfex_wine_gva_check_read_v1(cpu, BigInt(va), length)) >>> 0;
+      if (st === 0) return { ok: true, status: 0, faultKind: "none", mmStatus: 0 };
+      const pending = Number(kernel.kwfex_wine_gva_pf_pending_v1()) !== 0;
+      return {
+        ok: false,
+        status: st,
+        faultKind: pending ? "page_fault" : "invalid_arg",
+        faultVa: pending ? BigInt(kernel.kwfex_wine_gva_pf_addr_v1()) : BigInt(va),
+        faultAccess: "read",
+        mmStatus: st,
+      };
     },
     preflightWriteSpan(va, len) {
       const length = len >>> 0;
-      if (length === 0) return 0;
-      return Number(kernel.kwfex_wine_gva_check_write_v1(cpu, BigInt(va), length)) >>> 0;
+      if (length === 0) return { ok: true, status: 0, faultKind: "none", mmStatus: 0 };
+      const st = Number(kernel.kwfex_wine_gva_check_write_v1(cpu, BigInt(va), length)) >>> 0;
+      if (st === 0) return { ok: true, status: 0, faultKind: "none", mmStatus: 0 };
+      const pending = Number(kernel.kwfex_wine_gva_pf_pending_v1()) !== 0;
+      return {
+        ok: false,
+        status: st,
+        faultKind: pending ? "page_fault" : "invalid_arg",
+        faultVa: pending ? BigInt(kernel.kwfex_wine_gva_pf_addr_v1()) : BigInt(va),
+        faultAccess: "write",
+        mmStatus: st,
+      };
     },
     readSpan(va, len) {
       const length = len >>> 0;
@@ -389,19 +409,32 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
   }
 
   const before = stage1Host.getStats();
-  const st = stage1Host.dispatch(req, mm);
+  const res = typeof stage1Host.dispatchDetailed === "function"
+    ? stage1Host.dispatchDetailed(req, mm)
+    : { status: stage1Host.dispatch(req, mm), faultKind: "none", faultPhase: "legacy" };
+  const st = res.status >>> 0;
   const after = stage1Host.getStats();
   stats.wasmCopiedBytes += (after.bytesRead - before.bytesRead) + (after.bytesWritten - before.bytesWritten);
   stats.totalDispatchMs += performance.now() - t0;
 
   if (st !== KWFEX_WINE_BLEND_OK) {
-    const pf = unwindIfPageFault(kernel, rip, reqVa, "wasm_host_preflight_or_stage", attempt);
-    if (pf !== null) return pf;
-    if (st === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED) stats.unsupportedRejects++;
-    else if (st === KWFEX_WINE_BLEND_ERR_INVALID_ARG) stats.invalidArgRejects++;
-    else stats.internalErrors++;
+    if (res.faultKind === "page_fault" || Number(kernel.kwfex_wine_gva_pf_pending_v1()) !== 0) {
+      const pf = unwindIfPageFault(kernel, rip, reqVa, res.faultPhase || "wasm_host_preflight_or_stage", attempt);
+      if (pf !== null) return pf;
+    }
+    if (st === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED || res.faultKind === "unsupported") {
+      stats.unsupportedRejects++;
+      accumulateGva(kernel);
+      return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
+    }
+    if (st === KWFEX_WINE_BLEND_ERR_INVALID_ARG || res.faultKind === "invalid_arg") {
+      stats.invalidArgRejects++;
+      accumulateGva(kernel);
+      return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
+    }
+    stats.internalErrors++;
     accumulateGva(kernel);
-    return BigInt(st === KWFEX_WINE_BLEND_ERR_GUEST_FAULT ? KWFEX_WINE_BLEND_ERR_INTERNAL : st);
+    return BigInt(KWFEX_WINE_BLEND_ERR_INTERNAL);
   }
 
   stats.mixedStagingCalls++;

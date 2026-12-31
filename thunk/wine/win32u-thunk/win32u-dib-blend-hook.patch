@@ -165,7 +165,6 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +
 +    if (trace_env && trace_env[0] == '1')
 +        fprintf( stderr, "Z2_WINE_BLEND_STOCK_CALL reason=%s variant=%u\n", stock_reason, variant );
- 
      dst->funcs->blend_rects( dst, clipped_rects.count, clipped_rects.rects, src, &offset, blend );
  
      free_clipped_rects( &clipped_rects );
