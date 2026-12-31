@@ -756,12 +756,14 @@ function atomicExport(exports, name, width) {
   return fn;
 }
 
-function atomicGuestPointer(value) {
+function atomicGuestVa(value) {
   const va = address(value);
+  // GuestVA is a u64/i64 wire argument in both C1 modules. UP32 only narrows
+  // the backing-memory index, not this guest virtual address argument.
   if (profile === 'up64') return va;
   assert.ok(va <= 0xffffffffn,
-    `UP32 C1 atomic GuestVA 0x${va.toString(16)} exceeds wasm32 pointer width`);
-  return Number(va);
+    `UP32 C1 atomic GuestVA 0x${va.toString(16)} is outside the test mapping range`);
+  return va;
 }
 
 function expectAtomicTrap(call, label) {
@@ -784,7 +786,7 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
   const dataVa = address(dataVaValue);
   const resultVa = address(resultVaValue);
   const probeVa = address(probeVaValue);
-  const probePointer = atomicGuestPointer(probeVa);
+  const probeGuestVa = atomicGuestVa(probeVa);
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
     binding: null, smcWitness: null, outputSha256: null,
     wasmExecNs: 0n, tlbPrebindHostNs: 0n };
@@ -805,8 +807,8 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
       const store32 = atomicExport(body.exports, 'store', 32);
       const load64 = atomicExport(body.exports, 'load', 64);
       const store64 = atomicExport(body.exports, 'store', 64);
-      const va32 = atomicGuestPointer(dataVa + 0x100n);
-      const va64 = atomicGuestPointer(dataVa + 0x108n);
+      const va32 = atomicGuestVa(dataVa + 0x100n);
+      const va64 = atomicGuestVa(dataVa + 0x108n);
       const warmImportsBefore = stats.guestAccessImports;
       const warmCallbacksBefore = stats.tlbBindingCallbacks;
       store32(va32, 10);
@@ -909,13 +911,13 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
       const alignedVa = probeVa - 1n;
       const before = Number(kernel.kwfex_gva_load_u32_v1(cpu, alignedVa)) >>> 0;
       expectAtomicTrap(() => atomicExport(body.exports, 'store', 32)(
-        probePointer, 0xffffffff), 'misaligned C1 u32 store');
+        probeGuestVa, 0xffffffff), 'misaligned C1 u32 store');
       const after = Number(kernel.kwfex_gva_load_u32_v1(cpu, alignedVa)) >>> 0;
       assert.equal(after, before, 'misaligned C1 atomic changed guest bytes');
       detail = { action: 'misaligned', trapped: true, bytesMutated: 0 };
     } else if (action === 2) {
       expectAtomicTrap(() => atomicExport(body.exports, 'rmw_add', 32)(
-        probePointer, 1), 'read-only C1 u32 atomic add');
+        probeGuestVa, 1), 'read-only C1 u32 atomic add');
       const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
       const faultAddress = requiredPageFault
         ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
@@ -943,7 +945,7 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
         `entryHex=${writeEntryBefore.entryHex} tlbValid=${writeEntryBefore.valid}`);
       const writesBefore = u64(body.exports.kwfex_inline_stats(1));
       expectAtomicTrap(() => atomicExport(body.exports, 'rmw_add', 64)(
-        probePointer, 1n), 'code-marked C1 u64 atomic add');
+        probeGuestVa, 1n), 'code-marked C1 u64 atomic add');
       const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
       assert.equal(requiredPageFault, 0,
         'code-marked C1 atomic unexpectedly requested a Linux page fault');
@@ -959,7 +961,7 @@ function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
       detail = { action: 'code_flag', trapped: true, codeFlagSet: true,
         directWriteHits: '0', bytesMutated: 0, codeFlagViolations: 0 };
     } else if (action === 4) {
-      expectAtomicTrap(() => atomicExport(body.exports, 'load', 32)(probePointer),
+      expectAtomicTrap(() => atomicExport(body.exports, 'load', 32)(probeGuestVa),
         'unmapped C1 u32 atomic load');
       const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
       const faultAddress = requiredPageFault
