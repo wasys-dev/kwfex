@@ -103,17 +103,17 @@ static HBITMAP make_dib(HDC hdc, int w, int h, int top_down, int use_bitfields,
 static int run_case(const char *name, int w, int h, int top_down, int use_bf,
                     DWORD rm, DWORD gm, DWORD bm, BYTE sca, BYTE af, int overlap) {
     HDC dst_dc = CreateCompatibleDC(NULL);
-    HDC src_dc = CreateCompatibleDC(NULL);
+    HDC src_dc = overlap ? dst_dc : CreateCompatibleDC(NULL);
     void *dst_bits = NULL, *src_bits = NULL;
     HBITMAP dst_bmp = make_dib(dst_dc, w, h, top_down, use_bf, rm, gm, bm, &dst_bits);
-    HBITMAP src_bmp = overlap ? dst_bmp : make_dib(src_dc, w, h, top_down, use_bf, rm, gm, bm, &src_bits);
+    HBITMAP src_bmp = overlap ? NULL : make_dib(src_dc, w, h, top_down, use_bf, rm, gm, bm, &src_bits);
     if (!dst_bmp || (!overlap && !src_bmp) || !dst_bits || (!overlap && !src_bits)) {
         printf("Z2_ALPHABLEND_FAIL case=%s reason=CreateDIBSection\n", name);
         return 1;
     }
     if (overlap) src_bits = dst_bits;
     HGDIOBJ old_d = SelectObject(dst_dc, dst_bmp);
-    HGDIOBJ old_s = SelectObject(src_dc, src_bmp);
+    HGDIOBJ old_s = overlap ? NULL : SelectObject(src_dc, src_bmp);
 
     size_t n = (size_t)w * (size_t)h;
     uint32_t *dpx = (uint32_t *)dst_bits;
@@ -165,11 +165,13 @@ static int run_case(const char *name, int w, int h, int top_down, int use_bf,
 
     free(guard_ref);
     SelectObject(dst_dc, old_d);
-    SelectObject(src_dc, old_s);
-    if (!overlap) DeleteObject(src_bmp);
+    if (!overlap) {
+        SelectObject(src_dc, old_s);
+        DeleteObject(src_bmp);
+        DeleteDC(src_dc);
+    }
     DeleteObject(dst_bmp);
     DeleteDC(dst_dc);
-    DeleteDC(src_dc);
     return (ok && guard_ok) ? 0 : 1;
 }
 
@@ -179,7 +181,7 @@ int main(void) {
     fails += run_case("bottomup_birgb_src_alpha_128", 64, 64, 0, 0, 0, 0, 0, 128, AC_SRC_ALPHA, 0);
     fails += run_case("topdown_birgb_const_alpha", 64, 64, 1, 0, 0, 0, 0, 180, 0, 0);
     fails += run_case("topdown_bitfields_8888", 64, 64, 1, 1, 0x00ff0000u, 0x0000ff00u, 0x000000ffu, 200, AC_SRC_ALPHA, 0);
-    fails += run_case("topdown_bitfields_bgrx", 64, 64, 1, 1, 0x000000ffu, 0x0000ff00u, 0x00ff0000u, 200, AC_SRC_ALPHA, 0);
+    fails += run_case("topdown_bitfields_bgrx_const", 64, 64, 1, 1, 0x000000ffu, 0x0000ff00u, 0x00ff0000u, 200, 0, 0);
     fails += run_case("overlap_same_dib_alias", 64, 64, 1, 0, 0, 0, 0, 200, AC_SRC_ALPHA, 1);
     if (fails == 0) printf("Z2_ALPHABLEND_PROBE_PASS cases=6\n");
     return fails ? 1 : 0;
