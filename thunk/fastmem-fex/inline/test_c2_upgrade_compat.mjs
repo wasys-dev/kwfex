@@ -507,10 +507,28 @@ if (c1Dir && existsSync(c1Dir)) {
       new WebAssembly.Module(out.d.wasm);
       ok(true, `C1/${file}: ${vl} D0 module compiles cleanly in V8`);
     }
+    let writeProbeVerified = false;
+    if (usesPageSlice && !expectStoreU128) {
+      const wpOpts = { emitCounters: true, hoistMru: false, emitPageSliceHelpers: true, emitWriteProbeImport: true };
+      const wp64 = emitGuestVAVariants(raw, { tlbLayout: DEFAULT_TLB_LAYOUT, ...wpOpts });
+      const wp64Sh = emitGuestVAVariants(raw, { tlbLayout: up64SharedLayout, ...wpOpts });
+      const wp32 = emitGuestVAVariants(raw, { tlbLayout: up32Layout, ...wpOpts });
+      const wp32Sh = emitGuestVAVariants(raw, { tlbLayout: up32SharedLayout, ...wpOpts });
+      const expected13 = [...C2_EXPECTED_GUEST_IMPORTS, ...C2_EXPECTED_TLB_IMPORTS, "kwfex_guestva.check_write"].sort();
+      for (const [vl, out] of [["up64", wp64], ["up64_shared", wp64Sh], ["up32", wp32], ["up32_shared", wp32Sh]]) {
+        assert.deepEqual(fnImportNames(out.d.wasm), expected13, `C1/${file}/${vl}: exact 13 write-probe imports`);
+        checks++;
+        ok(out.d.report.emitWriteProbeImport === true, `C1/${file}/${vl}: emitWriteProbeImport=true`);
+        new WebAssembly.Module(out.d.wasm);
+        ok(true, `C1/${file}/${vl}: write-probe D0 module compiles cleanly in V8`);
+      }
+      writeProbeVerified = true;
+    }
     c1Results[file] = {
       file,
       rawBytes: raw.length,
       usesPageSlice,
+      writeProbeVerified,
       up64DBytes: up64.d.wasm.length,
       up64SharedDBytes: up64Sh.d.wasm.length,
       up32DBytes: up32.d.wasm.length,

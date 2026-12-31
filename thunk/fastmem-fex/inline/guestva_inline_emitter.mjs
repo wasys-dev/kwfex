@@ -1784,6 +1784,53 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x0b,
       0x0b,
     ];
+    const emitTryWarmWriteViaProbe = (vaLoc, vpnLoc, entryLoc, tagLoc, tlbWLoc, validLoc, tlbRLoc) => {
+      const slowBump = cnt ? bumpGlobal(cnt.slowFills) : [];
+      const codeCheck = [
+        0x20, tagLoc, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+        0x20, tagLoc, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, vpnLoc, 0x51,
+        0x71,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.codeSlowWrites) : []),
+          0x41, 0x00, 0x0f,
+        0x0b,
+      ];
+      return [
+        /* 1. Unmasked code_flag MUST fail closed BEFORE calling check_write (0 checkWrites, 0 stores). */
+        ...codeCheck,
+        /* 2. Clear cached bind flag honestly before calling into host. */
+        ...clearTlbBoundSeq(),
+        /* 3. Zero-mutation write probe: check_write(va & ~pageMask) -> st (0 ok, else fault code). */
+        0x20, vaLoc, 0x42, ...encS64(~pageMask), 0x83,
+        0x10, ...encU32(resIdx.check_write), 0x22, validLoc,
+        0x04, 0x40,
+          0x20, validLoc, 0x24, ...encU32(faultGlobalIdx),
+          ...slowBump,
+          0x41, 0x00, 0x0f,
+        0x0b,
+        /* 4. Re-query host TLB validity & base(s) into locals (never retain stale cached_bound!). */
+        0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, validLoc,
+        0x45, 0x04, 0x40, ...slowBump, 0x41, 0x00, 0x0f, 0x0b,
+        0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x22, tlbWLoc,
+        0x50, 0x04, 0x40, ...slowBump, 0x41, 0x00, 0x0f, 0x0b,
+        ...(tlbRLoc >= 0 ? [
+          0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x22, tlbRLoc,
+          0x50, 0x04, 0x40, ...slowBump, 0x41, 0x00, 0x0f, 0x0b,
+        ] : []),
+        /* 5. Recompute tlbW slot & verify exact unmasked tag match. */
+        0x20, tlbWLoc, 0x20, vpnLoc, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, entryLoc,
+        ...(isMem64 ? [] : [
+          ...emitWasm32BoundsCheck(entryLoc, 16), 0x45, 0x04, 0x40, ...slowBump, 0x41, 0x00, 0x0f, 0x0b,
+        ]),
+        ...emitBackingAddrPrep(entryLoc), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, tagLoc,
+        0x20, vpnLoc, 0x52,
+        0x04, 0x40,
+          ...codeCheck,
+          ...slowBump,
+          0x41, 0x00, 0x0f,
+        0x0b,
+      ];
+    };
     const emitPSingle = (isWrite, name) => {
       const sp = RAW_PAGE_SLICE_SPECS[name];
       const tIdx = findOrAddType(types, sp.params, sp.results);
@@ -1828,12 +1875,25 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x20, 0x07, 0xa7, 0x0f,
           ...(isMem64 ? [] : [0x0b]),
         0x0b,
-        ...(cnt ? (isWrite ? [
+        ...(isWrite && useWriteProbe ? [
+          ...emitTryWarmWriteViaProbe(0, 4, 5, 6, 9, 10, -1),
+          ...emitBackingAddrPrep(5), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+          0x20, 0x00, 0x7c, 0x21, 0x08,
+          ...(isMem64 ? [] : [
+            0x20, 0x08,
+            0x42, ...encS64(0xffffffffn), 0x20, 0x07, 0x42, 0x01, 0x7d, 0x7d,
+            0x58, 0x04, 0x40,
+          ]),
+          ...emitPrivPtr(2, 0), 0x20, 0x08, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+          ...(cnt ? bumpGlobal(cnt.writeHits) : []),
+          0x20, 0x07, 0xa7, 0x0f,
+          ...(isMem64 ? [] : [0x0b]),
+        ] : (cnt ? (isWrite ? [
           0x20, 0x06, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
           0x20, 0x06, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 0x04, 0x51,
           0x71,
           0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
-        ] : bumpGlobal(cnt.slowFills)) : []),
+        ] : bumpGlobal(cnt.slowFills)) : [])),
         ...(isMem64 ? [] : [0x0b]),
         0x41, 0x00, 0x0b,
       ];
@@ -1881,13 +1941,17 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 11,
         0x20, 9, 0x52,
         0x04, 0x40,
-          ...(cnt ? [
-            0x20, 11, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
-            0x20, 11, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 9, 0x51,
-            0x71,
-            0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
-          ] : []),
-          0x41, 0x00, 0x0f,
+          ...(useWriteProbe
+            ? emitTryWarmWriteViaProbe(0, 9, 10, 11, 13, 14, 12)
+            : [
+              ...(cnt ? [
+                0x20, 11, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+                0x20, 11, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 9, 0x51,
+                0x71,
+                0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+              ] : []),
+              0x41, 0x00, 0x0f,
+            ]),
         0x0b,
         ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
         0x20, 0x00, 0x7c, 0x21, 0x04,
@@ -1999,13 +2063,17 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 14,
         0x20, 12, 0x52,
         0x04, 0x40,
-          ...(cnt ? [
-            0x20, 14, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
-            0x20, 14, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 12, 0x51,
-            0x71,
-            0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
-          ] : []),
-          0x41, 0x00, 0x0f,
+          ...(useWriteProbe
+            ? emitTryWarmWriteViaProbe(0, 12, 13, 14, 16, 17, 15)
+            : [
+              ...(cnt ? [
+                0x20, 14, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+                0x20, 14, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 12, 0x51,
+                0x71,
+                0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+              ] : []),
+              0x41, 0x00, 0x0f,
+            ]),
         0x0b,
         ...emitBackingAddrPrep(13), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
         0x20, 0x00, 0x7c, 0x21, 0x05,
