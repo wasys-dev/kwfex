@@ -1202,10 +1202,10 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     0x1b,
   ];
   const emitPageAvail = (offLocal) => [0x42, ...encS64(pageSizeBig), 0x20, ...encU32(offLocal), 0x7d];
-  const emitChunkMin = (lenLocal, availExpr, dstLocal) => [
-    ...availExpr, 0x21, ...encU32(dstLocal),
-    ...emitMinI64(lenLocal, dstLocal), 0x21, ...encU32(dstLocal),
-  ];
+  const emitChunkMin = (lenLocal, availExpr, dstLocal) => {
+    if (lenLocal === dstLocal) throw new Error("emitChunkMin: lenLocal must differ from dstLocal");
+    return [...availExpr, 0x21, ...encU32(dstLocal), ...emitMinI64(lenLocal, dstLocal), 0x21, ...encU32(dstLocal)];
+  };
 
   if (info.stats.mem1BulkFill > 0) {
     const tIdx = findOrAddType(types, [VAL_I64, VAL_I32, VAL_I64], []);
@@ -1300,7 +1300,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
             0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x07,
             0x20, 0x01, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x08,
             ...emitChunkMin(2, emitPageAvail(5), 15),
-            ...emitChunkMin(15, emitPageAvail(6), 15),
+            ...emitPageAvail(6), 0x21, 16,
+            ...emitMinI64(15, 16), 0x21, 15,
             0x23, ...encU32(tlbValidGlobalIdx),
             0x23, ...encU32(tlbWGlobalIdx), 0x42, 0x00, 0x52, 0x71,
             0x23, ...encU32(tlbRGlobalIdx), 0x42, 0x00, 0x52, 0x71,
