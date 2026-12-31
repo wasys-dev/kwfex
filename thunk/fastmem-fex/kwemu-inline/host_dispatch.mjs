@@ -158,6 +158,8 @@ const stats = {
   dispatchAttempts: 0,
   dispatchCompleted: 0,
   guestAccessImports: 0,
+  operationGuestAccessImports: 0,
+  postOperationGuestAccessImports: 0,
   checkedTransportCalls: 0,
   adapterResets: 0,
   tlbBindingImports: 0,
@@ -671,6 +673,11 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       stats.statusFailures++;
       return packed(3, 0);
     }
+    // Separate the real thunk operation from output publication and the
+    // post-call smoke witness below. The aggregate counter remains intact.
+    const operationGuestAccessImports =
+      stats.guestAccessImports - accessImportsBefore;
+    stats.operationGuestAccessImports += operationGuestAccessImports;
     const guestFault = body.exports.kwfex_guestva_fault_code() >>> 0;
     if (guestFault !== 0) status = guestFault;
     status >>>= 0;
@@ -706,6 +713,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     stats.resolverWriteBytes += resolver.writeBytes;
     const dispatchStatus = Number(result & 0xffffffffn);
     const dispatchOutputBytes = Number(result >> 32n);
+    const guestAccessImports = stats.guestAccessImports - accessImportsBefore;
+    const postOperationGuestAccessImports =
+      guestAccessImports - operationGuestAccessImports;
+    stats.postOperationGuestAccessImports += postOperationGuestAccessImports;
     if (dispatchStatus === 0)
       stats.dispatchCompleted++;
     const outputSha256 = dispatchStatus === 0 ? active.outputSha256 : null;
@@ -718,7 +729,9 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       ordinal: stats.dispatchAttempts,
       operation: op >>> 0,
       occurrence,
-      guest_access_imports: stats.guestAccessImports - accessImportsBefore,
+      guest_access_imports: guestAccessImports,
+      operation_guest_access_imports: operationGuestAccessImports,
+      post_operation_guest_access_imports: postOperationGuestAccessImports,
       tlb_binding_imports: stats.tlbBindingImports - bindingImportsBefore,
       inline: inlineCall,
       key_sha256: createHash('sha256').update(key).digest('hex'),
