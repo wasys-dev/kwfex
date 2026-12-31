@@ -573,8 +573,8 @@ function importC2Trace(trace, { artifactHalts = [], provenance = null } = {}) {
 		const outputTotalsMatched = counters.checked.outputBytes === counters.inline.outputBytes;
 		const timingShapeValid = checkedTiming.length === 2 && inlineTiming.length === 2 &&
 			[...checkedTiming, ...inlineTiming].every((row) => row.iterations === 64) &&
-			JSON.stringify(checkedTiming.map(({ op, iterations, bytes, readBytes, writeBytes }) => [op, iterations, bytes, readBytes, writeBytes])) ===
-			JSON.stringify(inlineTiming.map(({ op, iterations, bytes, readBytes, writeBytes }) => [op, iterations, bytes, readBytes, writeBytes]));
+			JSON.stringify(checkedTiming.map(({ op, iterations, bytes }) => [op, iterations, bytes])) ===
+			JSON.stringify(inlineTiming.map(({ op, iterations, bytes }) => [op, iterations, bytes]));
 		const dispatchMismatch = counters.checked.dispatchAttempts !== counters.inline.dispatchAttempts ||
 			counters.checked.dispatchCompleted !== counters.inline.dispatchCompleted ||
 			counters.checked.dispatchCompleted > counters.checked.dispatchAttempts ||
@@ -603,6 +603,10 @@ function importC2Trace(trace, { artifactHalts = [], provenance = null } = {}) {
 				inlineNsPerCall: inline?.iterations > 0 ? inline.elapsedNs / inline.iterations : null,
 				checkedOutputBytes: checked.bytes,
 				inlineOutputBytes: inline?.bytes ?? null,
+				checkedReadBytes: checked.readBytes,
+				inlineReadBytes: inline?.readBytes ?? null,
+				checkedWriteBytes: checked.writeBytes,
+				inlineWriteBytes: inline?.writeBytes ?? null,
 				checkedOutputSha256: eventProof.checked.find((row) => row.op === checked.op)?.outputSha256 ?? null,
 				inlineOutputSha256: eventProof.inline.find((row) => row.op === checked.op)?.outputSha256 ?? null,
 				checkedTimedDispatches: eventProof.checked.find((row) => row.op === checked.op)?.dispatches ?? 0,
@@ -631,16 +635,41 @@ function importC2Trace(trace, { artifactHalts = [], provenance = null } = {}) {
 			imports: { checked: { bindingImports: counters.checked.bindingImports, translationImports: counters.checked.translationImports }, inline: { bindingImports: counters.inline.bindingImports, translationImports: counters.inline.translationImports } },
 		};
 		if (provenance) {
-			const matchesPinnedSummary = counters.checked.dispatchAttempts === 151 && counters.inline.dispatchAttempts === 151 &&
-				counters.checked.dispatchCompleted === 139 && counters.inline.dispatchCompleted === 139 &&
-				counters.checked.operationGuestAccessImports === 4218 && counters.inline.operationGuestAccessImports === 28 &&
-				counters.checked.bindingImports === 139 && counters.inline.bindingImports === 1304 &&
-				counters.inline.readHits === "2650" && counters.inline.writeHits === "559" &&
-				counters.checked.outputBytes === 24144 && counters.inline.outputBytes === 24144 &&
-				counters.checked.codeFlagDirectWriteViolations === 0 && counters.inline.codeFlagDirectWriteViolations === 0;
-			if (!matchesPinnedSummary || !timingComparison.timingComparable ||
-				eventProof.checked.some((row) => row.dispatches !== 64) || eventProof.inline.some((row) => row.dispatches !== 64)) {
-				throw new Error(`Pinned C2 ${profile.profile} summary or timed dispatch proof differs from the reviewed live run`);
+			const pinnedExpected = {
+				"checked.dispatchAttempts": 151, "inline.dispatchAttempts": 151,
+				"checked.dispatchCompleted": 139, "inline.dispatchCompleted": 139,
+				"checked.operationGuestAccessImports": 4218, "inline.operationGuestAccessImports": 28,
+				"checked.bindingImports": 139, "inline.bindingImports": 1304,
+				"inline.readHits": "2650", "inline.writeHits": "559",
+				"checked.outputBytes": 24144, "inline.outputBytes": 24144,
+				"checked.codeFlagDirectWriteViolations": 0, "inline.codeFlagDirectWriteViolations": 0,
+			};
+			const pinnedActual = Object.fromEntries(Object.keys(pinnedExpected).map((key) => {
+				const [arm, field] = key.split(".");
+				return [key, counters[arm][field]];
+			}));
+			const pinnedMismatches = Object.fromEntries(Object.entries(pinnedExpected)
+				.filter(([key, expected]) => pinnedActual[key] !== expected)
+				.map(([key, expected]) => [key, { actual: pinnedActual[key], expected }]));
+			const timedDispatches = {
+				checked: eventProof.checked.map(({ op, dispatches }) => ({ op, actual: dispatches, expected: 64 })),
+				inline: eventProof.inline.map(({ op, dispatches }) => ({ op, actual: dispatches, expected: 64 })),
+			};
+			const timingProofValid = timingComparison.timingComparable &&
+				eventProof.checked.every((row) => row.dispatches === 64) &&
+				eventProof.inline.every((row) => row.dispatches === 64);
+			if (Object.keys(pinnedMismatches).length > 0 || !timingProofValid) {
+				throw new Error(`Pinned C2 ${profile.profile} evidence mismatch ${JSON.stringify({
+					pinnedMismatches,
+					timingComparable: { actual: timingComparison.timingComparable, expected: true, reason: timingComparison.reason },
+					timingShape: {
+						checked: checkedTiming.map(({ op, iterations, bytes, readBytes, writeBytes }) => ({ op, iterations, bytes, readBytes, writeBytes })),
+						inline: inlineTiming.map(({ op, iterations, bytes, readBytes, writeBytes }) => ({ op, iterations, bytes, readBytes, writeBytes })),
+						comparedFields: ["op", "iterations", "bytes"],
+						readWriteByteCountersArePerArm: true,
+					},
+					timedDispatches,
+				})}`);
 			}
 		}
 		return {
@@ -899,8 +928,24 @@ if (candidateContractSelfTest) {
 		balancedC2.liveWineEvidence || balancedC2.greenC2AcceptanceClaimed || !balancedC2.liveC2KernelInlineD || balancedC2.liveWineModeD) {
 		throw new Error(`balanced C2 timing trace was not accepted truthfully: ${JSON.stringify(goodTiming)}`);
 	}
+	const differentAccessTraffic = c2TraceFixture(151, 139, 151, 139);
+	for (const profile of differentAccessTraffic.profiles) {
+		profile.timings.inline.forEach((row, index) => {
+			row.readBytes += 100 + index;
+			row.writeBytes += 200 + index;
+		});
+	}
+	const differentAccessTrafficC2 = importC2Trace(differentAccessTraffic);
+	if (!differentAccessTrafficC2.profiles[0].timingComparison.timingComparable ||
+		differentAccessTrafficC2.profiles[0].timingComparison.opPairs[0].checkedReadBytes ===
+		differentAccessTrafficC2.profiles[0].timingComparison.opPairs[0].inlineReadBytes ||
+		differentAccessTrafficC2.profiles[0].timingComparison.opPairs[0].checkedWriteBytes ===
+		differentAccessTrafficC2.profiles[0].timingComparison.opPairs[0].inlineWriteBytes) {
+		throw new Error("per-arm resolver byte counters incorrectly blocked otherwise matched C2 timing evidence");
+	}
 	console.log("GUESTVA_CANDIDATE_CONTRACT_PASS arms=9 parity=8 mockTlbRejected=1 variantChecks=4");
 	console.log("GUESTVA_C2_TIMING_GATE_PASS mismatch=23-vs-151 delta=128 quarantined=1 balanced=151-139-vs-151-139 per_op=64/64 accepted=1");
+	console.log("GUESTVA_C2_ACCESS_TRAFFIC_PASS resolverBytes=retained-per-arm timingShape=op-iterations-output-bytes");
 	process.exit(0);
 }
 

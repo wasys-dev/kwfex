@@ -162,8 +162,16 @@
           "iterations": { "type": "integer", "minimum": 1 },
           "elapsedNs": { "type": "integer", "minimum": 0 },
           "bytes": { "type": "integer", "minimum": 0 },
-          "readBytes": { "type": "integer", "minimum": 0 },
-          "writeBytes": { "type": "integer", "minimum": 0 }
+          "readBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Per-arm GuestVA resolver read-byte count; retained as evidence and not required to match across checked C and inline D access paths."
+          },
+          "writeBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Per-arm GuestVA resolver write-byte count; retained as evidence and not required to match across checked C and inline D access paths."
+          }
         },
         "additionalProperties": true
       }
