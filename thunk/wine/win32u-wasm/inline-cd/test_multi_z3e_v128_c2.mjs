@@ -297,6 +297,8 @@ for (const sym of [
   "kwfex_z3e_porter_duff_32", "kwfex_z3e_rotate90_32",
   "kwfex_z3e_poly_span_fill_32", "kwfex_z3e_box_blur_3x3_32",
   "kwfex_z3e_alpha_mask_tint_32",
+  "kwfex_z3e_preflight_rect_rw", "kwfex_z3e_preflight_rect_write",
+  "kwfex_z3e_preflight_rect_read", "kwfex_z3e_preflight_rect_rw3",
   "kwfex_z3e_rop_xor_32", "kwfex_z3e_rop_or_32", "kwfex_z3e_rop_and_32", "kwfex_z3e_rop_not_32",
   "kwfex_z3e_stretch_32", "kwfex_z3e_convert_555_to_8888", "kwfex_z3e_convert_565_to_8888",
   "kwfex_z3e_convert_24_to_8888", "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
@@ -1340,6 +1342,113 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   assert.equal(sha256(hCold.readBytes(DST_VA, dst64.length)), sha256(callOracle(1, 64, 64, dst64, src64)));
 }
 
+/* 4b. H3_ATOMIC_2D_PREFLIGHT_CHECK: 256x256 (64-page) last-row y=255 COW_RO / code_flag / unmapped proof! */
+let atomicPreflightUs = null;
+{
+  const PW = 256, PH = 256, PS = PW * 4, PB = PS * PH; /* 262,144 B = exact 64 pages */
+  const P_DST = 0x00007ffff0000000n, P_SRC = 0x0000555501235000n, P_MASK = 0x0000444400200000n;
+  const LAST_PAGE = P_DST + 63n * PAGE_SIZE; /* exact page holding row y=255! */
+  const dInit = new Uint8Array(PB); fillPattern(dInit, 0xaaaa5555);
+  const sInit = new Uint8Array(PB); fillPattern(sInit, 0x5555aaaa);
+  const mInit = new Uint8Array(PW * PH); fillPattern(mInit, 0x13572468);
+  const dInitSha = sha256(dInit);
+
+  /* Clean reference hashes for post-COW restart verification */
+  const hRef = new MockHost();
+  hRef.mapScattered(P_DST, PB); hRef.mapScattered(P_SRC, PB); hRef.mapScattered(P_MASK, PW * PH);
+  const iRef = new WebAssembly.Instance(mod, hRef.imports());
+  const rx = iRef.exports;
+  rx.kwfex_inline_reset_stats();
+  rx.kwfex_inline_bind_tlb(hRef.tlbRBase, hRef.tlbWBase, 1);
+  const cleanOps = [
+    ["blend_8888", (e) => e.kwfex_z3e_blend_8888(P_DST, P_SRC, PW, PH, PS, 173, 1, 0)],
+    ["solid_32", (e) => e.kwfex_z3e_solid_32(P_DST, PW, PH, PS, 0, 0x11223344)],
+    ["copy_rect_32", (e) => e.kwfex_z3e_copy_rect_32(P_DST, P_SRC, PW, PH, PS, PS)],
+    ["stretch_up_32", (e) => e.kwfex_z3e_stretch_32(P_DST, P_SRC, PW, PH, PS, 128, 128, 512)],
+    ["alpha_mask_tint_32", (e) => e.kwfex_z3e_alpha_mask_tint_32(P_DST, PS, P_MASK, PW, PW, PH, 0xff12a8e4)],
+    ["mask_blit_32", (e) => e.kwfex_z3e_mask_blit_32(P_DST, PS, P_SRC, PS, P_MASK, 32, PW, PH)],
+  ];
+  const refShas = {};
+  for (const [name, fn] of cleanOps) {
+    hRef.writeBytes(P_DST, dInit); hRef.writeBytes(P_SRC, sInit); hRef.writeBytes(P_MASK, mInit);
+    assert.equal(fn(rx), 0, `atomic ref ${name}`);
+    refShas[name] = sha256(hRef.readBytes(P_DST, PB));
+  }
+
+  /* Case A: last-row y=255 COW_RO (-5) -> 0 bytes mutated, then flip writable & prove same-call restart parity! */
+  for (const [name, fn] of cleanOps) {
+    const h = new MockHost();
+    h.mapScattered(P_DST, PB, (p) => (p === LAST_PAGE ? { cowRo: true } : {}));
+    h.mapScattered(P_SRC, PB); h.mapScattered(P_MASK, PW * PH);
+    h.writeBytes(P_DST, dInit); h.writeBytes(P_SRC, sInit); h.writeBytes(P_MASK, mInit);
+    const ins = new WebAssembly.Instance(mod, h.imports());
+    ins.exports.kwfex_inline_reset_stats();
+    ins.exports.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+    assert.equal(fn(ins.exports), -5, `atomic last-row COW_RO ${name}`);
+    assert.equal(sha256(h.readBytes(P_DST, PB)), dInitSha, `atomic COW_RO 0 bytes mutated ${name}`);
+    assert.equal(h.storeCalls, 0, `atomic COW_RO dummy_writes=0 ${name}`);
+    /* Simulate Linux MM resolving COW on LAST_PAGE, then restart exact same call! */
+    h.pages.get(LAST_PAGE).cowRo = false;
+    h.fillTlb(LAST_PAGE, true);
+    assert.equal(fn(ins.exports), 0, `atomic COW restart ${name}`);
+    assert.equal(sha256(h.readBytes(P_DST, PB)), refShas[name], `atomic COW restart parity ${name}`);
+  }
+
+  /* Case B: last-row y=255 code_flag (-6) -> 0 bytes mutated, dummy_writes=0 */
+  const hCf = new MockHost();
+  hCf.mapScattered(P_DST, PB, (p) => (p === LAST_PAGE ? { codeMarked: true } : {}));
+  hCf.mapScattered(P_SRC, PB); hCf.mapScattered(P_MASK, PW * PH);
+  hCf.writeBytes(P_DST, dInit); hCf.writeBytes(P_SRC, sInit); hCf.writeBytes(P_MASK, mInit);
+  const iCf = new WebAssembly.Instance(mod, hCf.imports());
+  iCf.exports.kwfex_inline_reset_stats();
+  iCf.exports.kwfex_inline_bind_tlb(hCf.tlbRBase, hCf.tlbWBase, 1);
+  assert.equal(iCf.exports.kwfex_z3e_preflight_rect_write(P_DST, BigInt(PS), PS, PH), -6, "pf_rect_write code_flag");
+  assert.equal(iCf.exports.kwfex_z3e_preflight_rect_rw(P_DST, BigInt(PS), P_SRC, BigInt(PS), PS, PH), -6, "pf_rect_rw code_flag");
+  assert.equal(iCf.exports.kwfex_z3e_preflight_rect_rw3(P_DST, BigInt(PS), P_SRC, BigInt(PS), P_MASK, 32n, PS, PS, 32, PH), -6, "pf_rect_rw3 code_flag");
+  for (const [name, fn] of cleanOps) {
+    assert.equal(fn(iCf.exports), -6, `atomic last-row code_flag ${name}`);
+  }
+  assert.equal(sha256(hCf.readBytes(P_DST, PB)), dInitSha, "atomic code_flag 0 bytes mutated");
+  assert.equal(hCf.storeCalls, 0, "atomic code_flag dummy_writes=0");
+
+  /* Case C: last-row y=255 unmapped (-1) -> 0 bytes mutated, dummy_writes=0 */
+  const hUn = new MockHost();
+  hUn.mapScattered(P_DST, PB - 4096); /* pages 0..62 mapped, page 63 (y=255) unmapped! */
+  hUn.mapScattered(P_SRC, PB); hUn.mapScattered(P_MASK, PW * PH);
+  hUn.writeBytes(P_DST, dInit.subarray(0, PB - 4096)); hUn.writeBytes(P_SRC, sInit); hUn.writeBytes(P_MASK, mInit);
+  const dUnSha = sha256(hUn.readBytes(P_DST, PB - 4096));
+  const iUn = new WebAssembly.Instance(mod, hUn.imports());
+  iUn.exports.kwfex_inline_reset_stats();
+  iUn.exports.kwfex_inline_bind_tlb(hUn.tlbRBase, hUn.tlbWBase, 1);
+  assert.equal(iUn.exports.kwfex_z3e_preflight_rect_read(P_DST, BigInt(PS), PS, PH), -1, "pf_rect_read unmapped");
+  assert.equal(iUn.exports.kwfex_z3e_preflight_rect_write(P_DST, BigInt(PS), PS, PH), -1, "pf_rect_write unmapped");
+  assert.equal(iUn.exports.kwfex_z3e_preflight_rect_rw(P_DST, BigInt(PS), P_SRC, BigInt(PS), PS, PH), -1, "pf_rect_rw unmapped");
+  assert.equal(iUn.exports.kwfex_z3e_preflight_rect_rw3(P_DST, BigInt(PS), P_SRC, BigInt(PS), P_MASK, 32n, PS, PS, 32, PH), -1, "pf_rect_rw3 unmapped");
+  for (const [name, fn] of cleanOps) {
+    assert.equal(fn(iUn.exports), -1, `atomic last-row unmapped ${name}`);
+  }
+  assert.equal(sha256(hUn.readBytes(P_DST, PB - 4096)), dUnSha, "atomic unmapped 0 bytes mutated");
+  assert.equal(hUn.storeCalls, 0, "atomic unmapped dummy_writes=0");
+
+  /* Warm timing: 1 Wasm 2D preflight call vs 256 per-row JS->Wasm preflight calls (v8_mock_tlb_only!) */
+  const tMed = (f, wu = 100, it = 100) => {
+    for (let i = 0; i < wu; i++) f();
+    const a = [];
+    for (let i = 0; i < it; i++) { const t0 = process.hrtime.bigint(); f(); a.push(Number(process.hrtime.bigint() - t0)); }
+    a.sort((x, y) => x - y);
+    return Number((a[a.length >> 1] / 1e3).toFixed(2));
+  };
+  assert.equal(rx.kwfex_z3e_preflight_rect_rw(P_DST, BigInt(PS), P_SRC, BigInt(PS), PS, PH), 0);
+  const pf1 = tMed(() => rx.kwfex_z3e_preflight_rect_rw(P_DST, BigInt(PS), P_SRC, BigInt(PS), PS, PH));
+  const pf256 = tMed(() => {
+    for (let y = 0; y < PH; y++) {
+      rx.kwfex_z3e_preflight_rect_rw(P_DST + BigInt(y * PS), BigInt(PS), P_SRC + BigInt(y * PS), BigInt(PS), PS, 1);
+    }
+  });
+  atomicPreflightUs = { pf_rect_2d_256x256_us: pf1, pf_per_row_256_us: pf256, speedup: Number((pf256 / Math.max(0.01, pf1)).toFixed(2)) };
+  console.log(`H3_ATOMIC_2D_PREFLIGHT_CHECK ops=6 zero_partial_mutation=true dummy_writes=0 pf2d=${pf1}us pf_per_row=${pf256}us speedup=${atomicPreflightUs.speedup}x`);
+}
+
 /* 5. V8 mock-TLB report (64x64 & 256x256, clearly labeled v8_mock_tlb_only!) */
 const measure = (fn, wu, it) => {
   for (let i = 0; i < wu; i++) fn();
@@ -1420,8 +1529,9 @@ const report = {
   schema: "kwfex.wine-multi-z3e-v128-c2.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18332429252,
+  pinnedZ3ArtifactId: 18336056086,
   maxSpanPages: 16,
+  atomicPreflightUs,
   wasmSizeBytes,
   functionImportCount: fnImports.length,
   statsIndices: { page_slice_hits: IDX_PS_HITS, page_slice_misses: IDX_PS_MISSES },

@@ -30,6 +30,30 @@ extern int32_t gva_preflight_read_span(uint64_t va, uint64_t len);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
 extern int32_t gva_preflight_write_span(uint64_t va, uint64_t len);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_rw")))
+extern int32_t gva_preflight_rect_rw(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src_va, int64_t src_stride,
+    int32_t row_bytes, int32_t h);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_read")))
+extern int32_t gva_preflight_rect_read(
+    uint64_t src_va, int64_t src_stride,
+    int32_t row_bytes, int32_t h);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_write")))
+extern int32_t gva_preflight_rect_write(
+    uint64_t dst_va, int64_t dst_stride,
+    int32_t row_bytes, int32_t h);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_rw3")))
+extern int32_t gva_preflight_rect_rw3(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src1_va, int64_t src1_stride,
+    uint64_t src2_va, int64_t src2_stride,
+    int32_t row_bytes_dst, int32_t row_bytes_src1,
+    int32_t row_bytes_src2, int32_t h);
+
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read")))
 extern int32_t gva_ps_read(uint64_t va, int32_t max_bytes, uint64_t *out_off);
 
@@ -102,25 +126,46 @@ extern void back_fill_b(uint64_t dst_off, int32_t byte_val, int32_t len);
 #define R2_WHITE       16
 
 static inline int32_t simd_preflight_w(uint64_t va0, int32_t row_bytes, int32_t h, int32_t stride) {
-  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
-    return gva_preflight_write_span(va0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
-  }
-  for (int32_t y = 0; y < h; ++y) {
-    const int32_t rc = gva_preflight_write_span(va0 + (uint64_t)((int64_t)y * (int64_t)stride), (uint64_t)(uint32_t)row_bytes);
-    if (rc < 0) return rc;
-  }
-  return 0;
+  return gva_preflight_rect_write(va0, (int64_t)stride, row_bytes, h);
 }
 
 static inline int32_t simd_preflight_r(uint64_t va0, int32_t row_bytes, int32_t h, int32_t stride) {
-  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
-    return gva_preflight_read_span(va0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
-  }
-  for (int32_t y = 0; y < h; ++y) {
-    const int32_t rc = gva_preflight_read_span(va0 + (uint64_t)((int64_t)y * (int64_t)stride), (uint64_t)(uint32_t)row_bytes);
-    if (rc < 0) return rc;
-  }
-  return 0;
+  return gva_preflight_rect_read(va0, (int64_t)stride, row_bytes, h);
+}
+
+/* Direct Wasm-internal 2D rect preflight entrypoints for zero-JS-overhead Z2/C1 callers.
+ * Zero dummy writes, exact unmasked CODE_FLAG (-6), COW_RO (-5), unmapped (-1). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_preflight_rect_rw(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src_va, int64_t src_stride,
+    int32_t row_bytes, int32_t h) {
+  return gva_preflight_rect_rw(dst_va, dst_stride, src_va, src_stride, row_bytes, h);
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_preflight_rect_write(
+    uint64_t dst_va, int64_t dst_stride,
+    int32_t row_bytes, int32_t h) {
+  return gva_preflight_rect_write(dst_va, dst_stride, row_bytes, h);
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_preflight_rect_read(
+    uint64_t src_va, int64_t src_stride,
+    int32_t row_bytes, int32_t h) {
+  return gva_preflight_rect_read(src_va, src_stride, row_bytes, h);
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_preflight_rect_rw3(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src1_va, int64_t src1_stride,
+    uint64_t src2_va, int64_t src2_stride,
+    int32_t row_bytes_dst, int32_t row_bytes_src1,
+    int32_t row_bytes_src2, int32_t h) {
+  return gva_preflight_rect_rw3(dst_va, dst_stride, src1_va, src1_stride, src2_va, src2_stride,
+                                row_bytes_dst, row_bytes_src1, row_bytes_src2, h);
 }
 
 /* Independent dual-cursor span tracker eliminating Zeno (r)^k decay on asymmetric

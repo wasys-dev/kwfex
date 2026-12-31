@@ -26,8 +26,8 @@
       "kwfex_guestva.last_status",
       "kwfex_guestva.check_write"
     ],
-    "pinnedZ3ArtifactId": 18332429252,
-    "pinnedZ3Sha256": "c4b99491c142c8959fa4b526b140160c9cb4d05b9580df8e537f11a9414c6706",
+    "pinnedZ3ArtifactId": 18336056086,
+    "pinnedZ3Sha256": "aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb",
     "maxSpanPages": 16,
     "statsIndices": {
       "safepoint_yields": 7,
@@ -131,7 +131,23 @@
     },
     "kwfex_z3e_alpha_mask_tint_32": {
       "sig": "(dst_va:i64, dst_stride:i32, mask_va:i64, mask_stride:i32, w:i32, h:i32, color_argb:i32) -> i32",
-      "impl": "colored 8-bpp alpha-mask glyph/icon tinting onto BGRA32 (exact ((x+1)+((x+1)>>8))>>8, 8 px/iter pure i16x8 over page_slice_rw_span, alias reject rc=1, 0 extract/replace_lane)"
+      "impl": "colored 8-bpp alpha-mask glyph/icon tinting onto BGRA32 (exact ((x+1)+((x+1)>>8))>>8, 8 px/iter pure i16x8 over dual-cursor write_span/read_span, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_preflight_rect_rw": {
+      "sig": "(dst_va:i64, dst_stride:i64, src_va:i64, src_stride:i64, row_bytes:i32, h:i32) -> i32",
+      "impl": "Wasm-internal page-deduped 2D strided rect RW preflight (0 dummy writes, -1/-5/-6 fail-closed)"
+    },
+    "kwfex_z3e_preflight_rect_write": {
+      "sig": "(dst_va:i64, dst_stride:i64, row_bytes:i32, h:i32) -> i32",
+      "impl": "Wasm-internal page-deduped 2D strided rect write-only preflight (0 dummy writes, -1/-5/-6 fail-closed)"
+    },
+    "kwfex_z3e_preflight_rect_read": {
+      "sig": "(src_va:i64, src_stride:i64, row_bytes:i32, h:i32) -> i32",
+      "impl": "Wasm-internal page-deduped 2D strided rect read-only preflight (0 dummy writes, -1 fail-closed)"
+    },
+    "kwfex_z3e_preflight_rect_rw3": {
+      "sig": "(dst_va:i64, dst_stride:i64, src1_va:i64, src1_stride:i64, src2_va:i64, src2_stride:i64, rb_dst:i32, rb_s1:i32, rb_s2:i32, h:i32) -> i32",
+      "impl": "Wasm-internal page-deduped 3-stream asymmetric 2D strided rect preflight (0 dummy writes, -1/-5/-6 fail-closed)"
     },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",

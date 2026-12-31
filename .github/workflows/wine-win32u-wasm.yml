@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18332429252, 851d25e9: --max-span-pages=1..32 + stats idx 8/9 + inline check_write warming!)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18332429252/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "c4b99491c142c8959fa4b526b140160c9cb4d05b9580df8e537f11a9414c6706  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18336056086, 298c5e94: --max-span-pages=16 + dual-cursor + 4x 2D rect preflight!)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18336056086/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -1337,6 +1337,10 @@ jobs:
             --export=kwfex_z3e_poly_span_fill_32 \
             --export=kwfex_z3e_box_blur_3x3_32 \
             --export=kwfex_z3e_alpha_mask_tint_32 \
+            --export=kwfex_z3e_preflight_rect_rw \
+            --export=kwfex_z3e_preflight_rect_write \
+            --export=kwfex_z3e_preflight_rect_read \
+            --export=kwfex_z3e_preflight_rect_rw3 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
