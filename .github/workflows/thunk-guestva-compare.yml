@@ -111,7 +111,7 @@ jobs:
       - name: Check verifier source and trace schema
         run: |
           node --check test/guestva-compare/compare.mjs
-          jq -e '.schema == "https://json-schema.org/draft/2020-12/schema"' test/guestva-compare/guestva-live-trace.schema.json
+          jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema"' test/guestva-compare/guestva-live-trace.schema.json
 
       - name: Build comparison report
         run: |
