@@ -914,8 +914,9 @@ function buildSyntheticSimdBulkModule() {
     /* 4: (i32, i64, i32) -> () */ [TYPE_FUNC, 0x03, VAL_I32, VAL_I64, VAL_I32, 0x00],
     /* 5: (i32, i64) -> () */ [TYPE_FUNC, 0x02, VAL_I32, VAL_I64, 0x00],
     /* 6: (i32) -> (i64) */ [TYPE_FUNC, 0x01, VAL_I32, 0x01, VAL_I64],
+    /* 7: (i64, i64, i32) -> () */ [TYPE_FUNC, 0x03, VAL_I64, VAL_I64, VAL_I32, 0x00],
   ];
-  const funcs = [0, 1, 2, 3, 4, 5, 6];
+  const funcs = [0, 1, 2, 3, 4, 5, 6, 7];
   const bodies = [
     /* 0: v128_copy(dst, src) */
     [0x00, 0x20, 0x00, 0x20, 0x01, 0xfd, 0x00, 0x40, 0x01, 0x00, 0xfd, 0x0b, 0x40, 0x01, 0x00, 0x0b],
@@ -931,9 +932,25 @@ function buildSyntheticSimdBulkModule() {
     [0x00, 0x20, 0x00, 0x20, 0x01, 0x37, 0x03, 0x00, 0x0b],
     /* 6: priv_load_u64(off) */
     [0x00, 0x20, 0x00, 0x29, 0x03, 0x00, 0x0b],
+    /* 7: v128_copy_loop(dst, src, count) (local 3=i:i32) */
+    [
+      0x01, 0x01, VAL_I32,
+      0x03, 0x40,
+        0x20, 0x03, 0x20, 0x02, 0x49,
+        0x04, 0x40,
+          0x20, 0x00, 0x20, 0x03, 0xad, 0x42, 0x04, 0x86, 0x7c,
+          0x20, 0x01, 0x20, 0x03, 0xad, 0x42, 0x04, 0x86, 0x7c,
+          0xfd, 0x00, 0x40, 0x01, 0x00,
+          0xfd, 0x0b, 0x40, 0x01, 0x00,
+          0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,
+          0x0c, 0x01,
+        0x0b,
+      0x0b,
+      0x0b,
+    ],
   ];
   const rawMemImport = [...encStr(RAW_MEM_MODULE), ...encStr(RAW_MEM_NAME), 0x02, 0x04, 0x00];
-  const names = ["v128_copy", "gva_fill", "gva_copy_g2g", "gva_copy_p2g", "gva_copy_g2p", "priv_store_u64", "priv_load_u64"];
+  const names = ["v128_copy", "gva_fill", "gva_copy_g2g", "gva_copy_p2g", "gva_copy_g2p", "priv_store_u64", "priv_load_u64", "v128_copy_loop"];
   const exports = [
     ...names.map((n, i) => [...encStr(n), 0x00, ...encU32(i)]),
     [...encStr("memory"), 0x02, 0x00],
@@ -1177,6 +1194,117 @@ let simdBulkReport = null;
        hostD.readGuestBytes(vaP0 + 4088n, 8).every((b) => b === 0x77) &&
        hostD.readGuestBytes(vaP1, 8).every((b) => b === 0xdd),
       `${label}: chunked bulk fill commits P0 and stops with ST_COW_RO and 0 writes on P1`);
+  }
+
+  /* SIMD v128.load/v128.store MRU integration (UP64 MRU + UP32 SHARED MRU) + #155 COW-split exact-retry suite! */
+  const sbUp64Mru = emitGuestVAVariants(simdBulkRaw, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true, hoistMru: true });
+  const sbUp32ShMru = emitGuestVAVariants(simdBulkRaw, {
+    tlbLayout: {
+      ...up32Layout,
+      backing_import_module: "env",
+      backing_import_name: "memory",
+      backing_shared: true,
+      backing_min_pages: 0,
+      backing_max_pages: 65536,
+    },
+    emitCounters: true,
+    hoistMru: true,
+  });
+  for (const [mLabel, mVar, hOpts] of [
+    ["v128_mru_up64", sbUp64Mru, { isMemory64: true }],
+    ["v128_mru_up32_shared", sbUp32ShMru, { isMemory64: false, shared: true, maxPages: 65536, backingModule: "env", backingName: "memory" }],
+  ]) {
+    const hC = new MockKwemuHost({ isMemory64: hOpts.isMemory64 });
+    const hM = new MockKwemuHost(hOpts);
+    const vaVs = 0x80_0008_0000n, vaVd = 0x80_0009_0000n;
+    for (const h of [hC, hM]) {
+      h.mapPage(vaVs);
+      h.mapPage(vaVd);
+      h.writeGuestBytes(vaVs, Uint8Array.from({ length: 128 }, (_, i) => i + 1));
+    }
+    const iC = new WebAssembly.Instance(new WebAssembly.Module(mVar.c.wasm), hC.imports(false));
+    const iM = new WebAssembly.Instance(new WebAssembly.Module(mVar.d.wasm), hM.imports(true));
+    iM.exports.v128_copy_loop(vaVd, vaVs, 1); /* warm TLBs */
+    hM.resetCounters();
+    iM.exports.kwfex_inline_reset_stats();
+    iC.exports.v128_copy_loop(vaVd, vaVs, 8);
+    iM.exports.v128_copy_loop(vaVd, vaVs, 8);
+    const vmStats = statsVec(iM);
+    ok(Buffer.from(hC.readGuestBytes(vaVd, 128)).equals(Buffer.from(hM.readGuestBytes(vaVd, 128))) &&
+       vmStats.inline_read_hits === 8 && vmStats.inline_write_hits === 8 && vmStats.mru_hits === 14 &&
+       hM.cCalls.loads === 0 && hM.cCalls.stores === 0,
+      `${mLabel}: v128 loop hits 14/16 MRU (7R+7W) with 0 C calls (got ${JSON.stringify({ vmStats, cCalls: hM.cCalls })})`);
+
+    /* Code-marked v128.store on MRU build MUST still miss MRU & TLB and call C! */
+    hM.markCodePage(vaVd);
+    hM.resetCounters();
+    iM.exports.kwfex_inline_reset_stats();
+    iM.exports.v128_copy(vaVd + 16n, vaVs + 16n);
+    const vcStats = statsVec(iM);
+    ok(vcStats.inline_write_hits === 0 && vcStats.code_page_slow_writes === 1 && hM.cCalls.stores === 2,
+      `${mLabel}: code-marked v128.store MUST miss MRU & TLB and hit C`);
+
+    /* #155 COW-split exact-retry parity (v128_copy_loop): NO stale MRU from old parent frame! */
+    const vaCowV = 0x80_000a_0000n;
+    const parentVOff = hM.mapPage(vaCowV, { read: true, write: true, cowRo: false, fill: 0xaa });
+    iM.exports.v128_copy_loop(vaCowV, vaVs, 1); /* warm MRU on writable parent frame */
+    hM.pageMap.get(vaCowV).cowRo = true;
+    hM.invalidateVpn(vaCowV >> 12n);
+    iM.exports.v128_copy_loop(vaCowV, vaVs, 4);
+    ok(iM.exports.kwfex_guestva_fault_code() === ST_COW_RO &&
+       hM.bytes().subarray(Number(parentVOff), Number(parentVOff + 64n)).every((b) => b === 0xaa),
+      `${mLabel}: #155 COW-RO v128_copy_loop latches ST_COW_RO with 0 writes to parent frame`);
+    const childVOff = hM.remapPage(vaCowV, { read: true, write: true, cowRo: false, fill: 0xaa });
+    iM.exports.v128_copy_loop(vaCowV, vaVs, 4);
+    ok(iM.exports.kwfex_guestva_fault_code() === ST_OK &&
+       hM.bytes().subarray(Number(parentVOff), Number(parentVOff + 64n)).every((b) => b === 0xaa) &&
+       Buffer.from(hM.bytes().subarray(Number(childVOff), Number(childVOff + 64n))).equals(Buffer.from(hM.readGuestBytes(vaVs, 64))),
+      `${mLabel}: #155 COW-split retry writes strictly to NEW child frame (parent untouched, zero stale MRU)`);
+
+    /* #155 COW-split exact-retry parity (multi-page chunked bulk copyG2G across writable P0 -> COW_RO P1)! */
+    const vaBp0 = 0x80_000b_0000n, vaBp1 = vaBp0 + PAGE_SIZE;
+    hM.mapPage(vaBp0, { fill: 0x00 });
+    const parentP1Off = hM.mapPage(vaBp1, { read: true, write: true, cowRo: true, fill: 0xcc });
+    iM.exports.gva_copy_g2g(vaBp0 + 4088n, vaVs, 16n);
+    ok(iM.exports.kwfex_guestva_fault_code() === ST_COW_RO &&
+       hM.bytes().subarray(Number(parentP1Off), Number(parentP1Off + 8n)).every((b) => b === 0xcc),
+      `${mLabel}: #155 chunked bulk copyG2G latches ST_COW_RO with 0 writes to parent P1`);
+    const childP1Off = hM.remapPage(vaBp1, { read: true, write: true, cowRo: false, fill: 0xcc });
+    iM.exports.gva_copy_g2g(vaBp0 + 4088n, vaVs, 16n);
+    ok(iM.exports.kwfex_guestva_fault_code() === ST_OK &&
+       hM.bytes().subarray(Number(parentP1Off), Number(parentP1Off + 8n)).every((b) => b === 0xcc) &&
+       Buffer.from(hM.bytes().subarray(Number(childP1Off), Number(childP1Off + 8n))).equals(Buffer.from(hM.readGuestBytes(vaVs + 8n, 8))),
+      `${mLabel}: #155 chunked bulk copyG2G retry commits strictly to NEW child P1 frame`);
+  }
+
+  /* #155 scalar mru_sum_loop COW-split exact-retry parity (zero stale MRU)! */
+  {
+    const hS = new MockKwemuHost({ isMemory64: true });
+    const hSC = new MockKwemuHost({ isMemory64: true });
+    const vaCowS = 0x80_000c_0000n;
+    const parentSOff = hS.mapPage(vaCowS, { fill: 0xaa });
+    hSC.mapPage(vaCowS, { fill: 0xaa });
+    const dvSeed = new DataView(new ArrayBuffer(32));
+    for (let i = 0; i < 4; i++) dvSeed.setBigUint64(i * 8, BigInt(50 + i), true);
+    hS.writeGuestBytes(vaCowS, new Uint8Array(dvSeed.buffer));
+    hSC.writeGuestBytes(vaCowS, new Uint8Array(dvSeed.buffer));
+    const iSC = new WebAssembly.Instance(new WebAssembly.Module(synUp64Mru.c.wasm), hSC.imports(false));
+    const iSM = new WebAssembly.Instance(new WebAssembly.Module(synUp64Mru.d.wasm), hS.imports(true));
+    iSM.exports.mru_sum_loop(vaCowS, 1); /* warm MRU on parent frame */
+    hS.pageMap.get(vaCowS).cowRo = true;
+    hS.invalidateVpn(vaCowS >> 12n);
+    iSM.exports.mru_sum_loop(vaCowS, 4);
+    ok(iSM.exports.kwfex_guestva_fault_code() === ST_COW_RO &&
+       hS.bytes().subarray(Number(parentSOff + 512n), Number(parentSOff + 544n)).every((b) => b === 0xaa),
+      "scalar MRU #155 COW-RO latches ST_COW_RO with 0 writes to parent frame");
+    const childSOff = hS.remapPage(vaCowS, { read: true, write: true, cowRo: false, fill: 0xaa });
+    hS.writeGuestBytes(vaCowS, new Uint8Array(dvSeed.buffer));
+    const sumExp = iSC.exports.mru_sum_loop(vaCowS, 4);
+    const sumGot = iSM.exports.mru_sum_loop(vaCowS, 4);
+    ok(iSM.exports.kwfex_guestva_fault_code() === ST_OK && sumExp === sumGot &&
+       hS.bytes().subarray(Number(parentSOff + 512n), Number(parentSOff + 544n)).every((b) => b === 0xaa) &&
+       Buffer.from(hSC.readGuestBytes(vaCowS + 512n, 32)).equals(Buffer.from(hS.bytes().subarray(Number(childSOff + 512n), Number(childSOff + 544n)))),
+      "scalar MRU #155 COW-split retry matches Mode C strictly on NEW child frame (parent untouched)");
   }
 
   let rejBackBulk = false;
