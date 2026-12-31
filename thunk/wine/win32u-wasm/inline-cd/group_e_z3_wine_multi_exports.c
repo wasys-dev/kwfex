@@ -183,8 +183,13 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
         } else {
           uint64_t fv = d_va;
           if (d_rev && d_va > d_min && rem < 65536) {
-            const uint64_t mb = (uint64_t)(uint32_t)(65536 - rem), dist = d_va - d_min;
-            fv = d_va - (dist < mb ? dist : mb);
+            const uint64_t end_va = d_va + (uint64_t)(uint32_t)rem;
+            const uint64_t end_page = (end_va + UINT64_C(4095)) & ~UINT64_C(4095);
+            if (end_page > UINT64_C(65536)) {
+              const uint64_t win_start = end_page - UINT64_C(65536);
+              fv = (win_start > d_min) ? win_start : d_min;
+              if (fv > d_va) fv = d_va;
+            }
           }
           uint64_t rq = (d_max_end > fv) ? (d_max_end - fv) : (uint64_t)(uint32_t)rem;
           if (rq > UINT64_C(65536)) rq = UINT64_C(65536);
@@ -213,8 +218,13 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
         } else {
           uint64_t fv = s_va;
           if (s_rev && s_va > s_min && rem < 65536) {
-            const uint64_t mb = (uint64_t)(uint32_t)(65536 - rem), dist = s_va - s_min;
-            fv = s_va - (dist < mb ? dist : mb);
+            const uint64_t end_va = s_va + (uint64_t)(uint32_t)rem;
+            const uint64_t end_page = (end_va + UINT64_C(4095)) & ~UINT64_C(4095);
+            if (end_page > UINT64_C(65536)) {
+              const uint64_t win_start = end_page - UINT64_C(65536);
+              fv = (win_start > s_min) ? win_start : s_min;
+              if (fv > s_va) fv = s_va;
+            }
           }
           uint64_t rq = (s_max_end > fv) ? (s_max_end - fv) : (uint64_t)(uint32_t)rem;
           if (rq > UINT64_C(65536)) rq = UINT64_C(65536);

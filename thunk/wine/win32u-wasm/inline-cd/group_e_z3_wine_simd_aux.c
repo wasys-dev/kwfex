@@ -350,9 +350,13 @@ static inline int32_t gva_sc_fetch(
   }
   uint64_t fetch_va = va;
   if (c->rev && va > c->min_va && max_bytes < 65536) {
-    const uint64_t max_back = (uint64_t)(uint32_t)(65536 - max_bytes);
-    const uint64_t dist = va - c->min_va;
-    fetch_va = va - (dist < max_back ? dist : max_back);
+    const uint64_t end_va = va + (uint64_t)(uint32_t)max_bytes;
+    const uint64_t end_page = (end_va + UINT64_C(4095)) & ~UINT64_C(4095);
+    if (end_page > UINT64_C(65536)) {
+      const uint64_t win_start = end_page - UINT64_C(65536);
+      fetch_va = (win_start > c->min_va) ? win_start : c->min_va;
+      if (fetch_va > va) fetch_va = va;
+    }
   }
   uint64_t req64 = (c->max_end > fetch_va) ? (c->max_end - fetch_va) : (uint64_t)(uint32_t)max_bytes;
   if (req64 > UINT64_C(65536)) req64 = UINT64_C(65536);

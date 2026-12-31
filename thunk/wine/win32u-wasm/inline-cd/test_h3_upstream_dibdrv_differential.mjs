@@ -329,6 +329,74 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     }
   }
 
+  /* 1d. Complete ALL 4 Win32 DIB color depths: 24bpp BGR888 (blend_24/solid_24/copy_rect_24)
+   *     & 8bpp PAL8 -> 32bpp XRGB8888 across odd widths 1,3,7,13,63 + top-down/bottom-up strides */
+  const pal8 = new Uint8Array(256 * 4);
+  fillPattern(pal8, 0x13579bdf);
+  const PAL_VA = 0x0000555501c00000n;
+  h.mapContig(PAL_VA, 4096);
+  h.writeBytes(PAL_VA, pal8);
+  const callOraclePal = (variant, w, hh, dStride, sStride, dstBuf, srcBuf, dstNeg, srcNeg, srcBpp) => {
+    const hdr = Buffer.alloc(136), dv = new DataView(hdr.buffer);
+    dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, variant, true); dv.setUint32(12, 1, true);
+    for (const [off, st, bpp] of [[40, dstNeg ? -dStride : dStride, 32], [88, srcNeg ? -sStride : sStride, srcBpp]]) {
+      dv.setInt32(off + 8, w, true); dv.setInt32(off + 12, hh, true);
+      dv.setInt32(off + 16, st, true); dv.setUint32(off + 20, bpp, true);
+    }
+    const meta = Buffer.alloc(16);
+    meta.writeUInt32LE(srcBuf.length, 0); meta.writeUInt32LE(dstBuf.length, 4);
+    meta.writeUInt32LE(srcNeg ? (hh - 1) * sStride : 0, 8); meta.writeUInt32LE(dstNeg ? (hh - 1) * dStride : 0, 12);
+    const rbuf = Buffer.alloc(16);
+    rbuf.writeInt32LE(0, 0); rbuf.writeInt32LE(0, 4); rbuf.writeInt32LE(w, 8); rbuf.writeInt32LE(hh, 12);
+    const palSz = Buffer.alloc(4); palSz.writeUInt32LE(256, 0);
+    const res = spawnSync(oracleBin, [], { input: Buffer.concat([hdr, meta, rbuf, srcBuf, dstBuf, palSz, pal8]), maxBuffer: 16 * 1024 * 1024 });
+    assert.equal(res.status, 0, `oracle pal failed variant=${variant} w=${w}`);
+    return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
+  };
+  for (const w of [1, 3, 7, 13, 63]) {
+    const hh = 15, st24 = w * 3, b24 = st24 * hh, st32 = w * 4, b32 = st32 * hh, b8 = w * hh;
+    const d24 = new Uint8Array(b24); fillPattern(d24, 0x24242400 ^ w);
+    const s24 = new Uint8Array(b24); fillPattern(s24, 0x42424200 ^ (w * 3));
+    const s32 = new Uint8Array(b32); fillPattern(s32, 0x32323200 ^ (w * 7));
+    const d32 = new Uint8Array(b32); fillPattern(d32, 0x88880000 ^ w);
+    const s8 = new Uint8Array(b8); for (let i = 0; i < b8; i++) s8[i] = (i * 37 + w * 13) & 0xff;
+    for (const neg of [false, true]) {
+      const d24Va = neg ? (AUX_VA + BigInt((hh - 1) * st24)) : AUX_VA;
+      const s24Va = neg ? (SRC_VA + BigInt((hh - 1) * st24)) : SRC_VA;
+      const s32Va = neg ? (SRC_VA + BigInt((hh - 1) * st32)) : SRC_VA;
+      const d32Va = neg ? (DST_VA + BigInt((hh - 1) * st32)) : DST_VA;
+      const s8Va  = neg ? (OV_VA  + BigInt((hh - 1) * w))    : OV_VA;
+      const ds24 = neg ? -st24 : st24, ds32 = neg ? -st32 : st32, ds8 = neg ? -w : w;
+
+      /* 24bpp blend_rects_24 (variant=3) */
+      h.writeBytes(AUX_VA, d24); h.writeBytes(SRC_VA, s32);
+      assert.equal(x.kwfex_z3e_blend_24(d24Va, s32Va, w, hh, ds24, ds32, 163, 1), 0);
+      const expB24 = callOracle(3, w, hh, st24, st32, d24, s32, [[0, 0, w, hh]], 0, 0, 163, 1, neg, neg, 24, 0, [16, 8, 0, 8, 8, 8]);
+      assert.equal(sha256(h.readBytes(AUX_VA, b24)), sha256(expB24), `${profile} blend_24 w=${w} neg=${neg}`);
+
+      /* 24bpp solid_24 (variant=11, sca=0) */
+      const col24 = 0x0011aa55;
+      h.writeBytes(AUX_VA, d24);
+      assert.equal(x.kwfex_z3e_solid_24(d24Va, ds24, w, hh, col24), 0);
+      const expS24 = callOracle(11, w, hh, st24, st24, d24, s24, [[0, 0, w, hh]], col24, 0, 0, 0, neg, neg, 24, 0, [16, 8, 0, 8, 8, 8]);
+      assert.equal(sha256(h.readBytes(AUX_VA, b24)), sha256(expS24), `${profile} solid_24 w=${w} neg=${neg}`);
+
+      /* 24bpp copy_rect_24 (variant=11, sca=1) */
+      h.writeBytes(AUX_VA, d24); h.writeBytes(SRC_VA, s24);
+      assert.equal(x.kwfex_z3e_copy_rect_24(d24Va, ds24, s24Va, ds24, w, hh), 0);
+      const expC24 = callOracle(11, w, hh, st24, st24, d24, s24, [[0, 0, w, hh]], 0, 0, 1, 0, neg, neg, 24, 0, [16, 8, 0, 8, 8, 8]);
+      assert.equal(sha256(h.readBytes(AUX_VA, b24)), sha256(expC24), `${profile} copy_rect_24 w=${w} neg=${neg}`);
+
+      /* 8bpp PAL8 -> 32bpp XRGB8888 (variant=12) */
+      h.writeBytes(DST_VA, d32); h.writeBytes(OV_VA, s8);
+      assert.equal(x.kwfex_z3e_blit_8bpp_pal_to_32_stretch(d32Va, ds32, s8Va, ds8, PAL_VA, w, hh, w, hh), 0);
+      const expP8 = callOraclePal(12, w, hh, st32, w, d32, s8, neg, neg, 8);
+      assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(expP8), `${profile} pal8_to_32 w=${w} neg=${neg}`);
+
+      diffChecks += 4;
+    }
+  }
+
   /* 2. Multi-clip-rect list (7 disjoint & adjacent rects on 320x240) vs upstream Wine 11.0 GCC oracle */
   {
     const CW = 320, CH = 240, CS = CW * 4, CB = CS * CH;

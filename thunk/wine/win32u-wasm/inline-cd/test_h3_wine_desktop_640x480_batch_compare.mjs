@@ -375,6 +375,8 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   if (profile === "up64") {
     console.log("H3_WINE_DESKTOP_OP_HITS " + Object.entries(indivOpHits).map(([k, v]) => `${k}=${v}`).join(" "));
   }
+  assert.ok(indivOpHits["10:mvA"] <= 16, `${profile} standalone mvA hits=${indivOpHits["10:mvA"]} must be <= 16`);
+  assert.ok(indivOpHits["21:mvB"] <= 16, `${profile} standalone mvB hits=${indivOpHits["21:mvB"]} must be <= 16`);
 
   /* Parity check: 24 individual calls vs 1-call dispatch_batch_v2 */
   h.writeBytes(FB_VA, new Uint8Array(FB_BYTES));
