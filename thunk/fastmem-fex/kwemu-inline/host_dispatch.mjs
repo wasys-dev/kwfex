@@ -190,9 +190,12 @@ const stats = {
   privateSnapshotPagesRestored: 0,
   privateSnapshotDirtyBlocks: 0,
   privateSnapshotDirtyPages: 0,
+  privateSnapshotDirtyPageOffsets: Object.create(null),
   privateSnapshotBytesCovered: 0,
   privateSnapshotBytesRestored: 0,
   privateSnapshotFullChecks: 0,
+  privateSnapshotFullResetDispatches: 0,
+  privateSnapshotFullResetBytes: 0,
   quietTimingDispatches: 0,
   tlbPrebinds: 0,
   tlbBindingCallbacks: 0,
@@ -251,8 +254,11 @@ const quietTimingProof = Object.fromEntries([1, 2].map((op) => [String(op), {
   instanceSetupNs: 0n,
   snapshotBytesPerReset: 0,
   snapshotBytes: 0,
-  dirtyBlocks: 0,
-  dirtyPages: 0,
+  dirtyBlocks: null,
+  dirtyPages: null,
+  dirtyPagesMeasured: false,
+  fullResetDispatches: 0,
+  fullResetBytes: 0,
   adapterResetNs: 0n,
   layoutAttestationNs: 0n,
   privateMemoryResetNs: 0n,
@@ -684,41 +690,50 @@ function instantiateOrReuse(kernel, memory, cpu) {
   assert.equal(privateBytes.byteLength, cached.privateSnapshot.byteLength,
     'resident private memory changed size during dispatch reset');
   active.privateMemorySnapshotBytes = privateBytes.byteLength;
-  stats.privateSnapshotBytesCovered += privateBytes.byteLength;
-  // Native Buffer equality checks every byte in clean 64 KiB blocks with far
-  // fewer JS calls. A changed block is narrowed to cached 4 KiB page views;
-  // each changed page is restored in full. Diagnostic runs independently
-  // verify the restored pages and complete memory image; quiet runs rely on
-  // the exact synchronous TypedArray.set copy after checking its span.
-  for (const block of cached.privateResetBlocks) {
-    if (block.current.equals(block.initial)) {
-      stats.privateSnapshotPagesChecked += block.pageCount;
-      continue;
-    }
-    active.privateMemoryDirtyBlocks++;
-    stats.privateSnapshotDirtyBlocks++;
-    const pageEnd = block.firstPage + block.pageCount;
-    for (let pageIndex = block.firstPage; pageIndex < pageEnd; pageIndex++) {
-      const page = cached.privatePages[pageIndex];
-      stats.privateSnapshotPagesChecked++;
-      if (!page.current.equals(page.initial)) {
-        active.privateMemoryDirtyPages++;
-        stats.privateSnapshotDirtyPages++;
-        assert.equal(page.current.byteLength, page.initial.byteLength,
-          'resident private-memory page snapshot length changed');
-        page.current.set(page.initial);
-        stats.privateSnapshotPagesRestored++;
-        stats.privateSnapshotBytesRestored += page.current.byteLength;
-        if (!active?.quietTimed)
+  if (active?.quietTimed) {
+    // Quiet timing never infers a write footprint from earlier dispatches.
+    // Restore every private byte with one native typed-array copy, which is
+    // exact even if this dispatch touches a previously clean page.
+    privateBytes.set(cached.privateSnapshot);
+    active.privateMemoryFullResetBytes = privateBytes.byteLength;
+    stats.privateSnapshotFullResetDispatches++;
+    stats.privateSnapshotFullResetBytes += privateBytes.byteLength;
+  } else {
+    stats.privateSnapshotBytesCovered += privateBytes.byteLength;
+    // Diagnostic runs locate changed 4 KiB pages, restore each whole page,
+    // and verify the complete image. Observed offsets are never used to skip
+    // bytes during a quiet reset.
+    for (const block of cached.privateResetBlocks) {
+      if (block.current.equals(block.initial)) {
+        stats.privateSnapshotPagesChecked += block.pageCount;
+        continue;
+      }
+      active.privateMemoryDirtyBlocks++;
+      stats.privateSnapshotDirtyBlocks++;
+      const pageEnd = block.firstPage + block.pageCount;
+      for (let pageIndex = block.firstPage; pageIndex < pageEnd; pageIndex++) {
+        const page = cached.privatePages[pageIndex];
+        stats.privateSnapshotPagesChecked++;
+        if (!page.current.equals(page.initial)) {
+          active.privateMemoryDirtyPages++;
+          stats.privateSnapshotDirtyPages++;
+          const pageOffset = pageIndex * PRIVATE_PAGE_BYTES;
+          active.privateMemoryDirtyPageOffsets.push(pageOffset);
+          const offsetKey = String(pageOffset);
+          stats.privateSnapshotDirtyPageOffsets[offsetKey] =
+            (stats.privateSnapshotDirtyPageOffsets[offsetKey] ?? 0) + 1;
+          assert.equal(page.current.byteLength, page.initial.byteLength,
+            'resident private-memory page snapshot length changed');
+          page.current.set(page.initial);
+          stats.privateSnapshotPagesRestored++;
+          stats.privateSnapshotBytesRestored += page.current.byteLength;
           assert.ok(page.current.equals(page.initial),
             'resident private-memory page did not restore to its snapshot');
+        }
       }
-    }
-    if (!active?.quietTimed)
       assert.ok(block.current.equals(block.initial),
         'resident private-memory block did not restore to its snapshot');
-  }
-  if (!active?.quietTimed) {
+    }
     assert.equal(Buffer.compare(cached.privateBufferView,
       cached.privateSnapshotBuffer), 0,
     'resident private-memory full-snapshot verification failed');
@@ -952,6 +967,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     privateMemorySnapshotBytes: 0,
     privateMemoryDirtyBlocks: 0,
     privateMemoryDirtyPages: 0,
+    privateMemoryDirtyPageOffsets: [],
+    privateMemoryFullResetBytes: 0,
     quietTimed,
     wasmExecNs: 0n, instanceSetupNs: 0n, tlbPrebindHostNs: 0n,
     setupPhases: {
@@ -1181,6 +1198,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         backing_shared: active.binding.shared ?? null,
       } : null,
       smc_witness: active.smcWitness,
+      private_memory_dirty_page_offsets: active.privateMemoryDirtyPageOffsets,
     };
     const diagnosticOverheadNs = diagnosticBeforeUnbindNs +
       (recordQuietTimed ? 0n : process.hrtime.bigint() - traceRecordStarted);
@@ -1214,8 +1232,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         quiet.snapshotBytesPerReset,
         'resident private snapshot size changed during quiet timing');
       quiet.snapshotBytes += active.privateMemorySnapshotBytes;
-      quiet.dirtyBlocks += active.privateMemoryDirtyBlocks;
-      quiet.dirtyPages += active.privateMemoryDirtyPages;
+      if (active.privateMemoryFullResetBytes > 0) {
+        quiet.fullResetDispatches++;
+        quiet.fullResetBytes += active.privateMemoryFullResetBytes;
+      }
       if (outputSha256) quiet.outputSha256 = outputSha256;
       if (inlineCall) {
         assert.ok(quiet.inlineStatsBefore,
