@@ -414,6 +414,9 @@ jobs:
             --export=portable_x25519_batch_guestva \
             --export=portable_simdjson_index_v128_guestva \
             --export=portable_hevc_idst4_idct8_v128_guestva \
+            --export=portable_fft1024_batch8_v128_guestva \
+            --export=portable_ima_adpcm_stereo_64k_guestva \
+            --export=portable_aes256_cbc_hmac_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1011,6 +1014,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/jsonscan-x25519-hevc4x4-lto-report.json | tee out/jsonscan-x25519-hevc4x4-lto-summary.txt
           cat out/jsonscan-x25519-hevc4x4-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_fft1024_adpcm_aes256cbc_lto.mjs
+          node thunk/fastmem-fex/inline/test_fft1024_adpcm_aes256cbc_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/fft1024-adpcm-aes256cbc-lto-report.json | tee out/fft1024-adpcm-aes256cbc-lto-summary.txt
+          cat out/fft1024-adpcm-aes256cbc-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
