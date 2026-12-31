@@ -200,7 +200,36 @@ jobs:
         run: |
           node --check test/guestva-compare/compare.mjs
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema"' test/guestva-compare/guestva-live-trace.schema.json
-          jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.schema.const == "z2.abi10.ge_proton_mode_d.summary.v1" and .properties.policy.const == "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" and .properties.comparison_scope.const == "stock_vs_optimized_config_single_op" and .properties.implementation_class.const == "manual_simd_v128" and .properties.traceInTimedLoop.const == false and .properties.peStats."$ref" == "#/$defs/peStats" and .properties.repeatStats."$ref" == "#/$defs/repeatStats" and .properties.cowStats."$ref" == "#/$defs/cowStats" and ."$defs".repeatStats.properties.metadataCopyBytes.const == 20672 and ."$defs".peStats.properties.metadataCopyBytes.const == 760 and ."$defs".repeatStats.properties.pageSliceHits.const == "4624" and ."$defs".repeatStats.properties.pageSliceMisses.const == "0"' test/guestva-compare/z2-proton-mode-d.schema.json
+          jq -e '
+            ."$schema" == "https://json-schema.org/draft/2020-12/schema" and
+            .properties.schema.const == "z2.abi10.ge_proton_mode_d.summary.v1" and
+            .properties.policy.const == "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" and
+            .properties.comparison_scope.const == "stock_vs_optimized_config_single_op" and
+            .properties.implementation_class.const == "manual_simd_v128" and
+            .properties.traceInTimedLoop.const == false and
+            .properties.c2KernelArtifact.const == 18316168022 and
+            .properties.h3Artifact.const == 18330652815 and
+            (.required | index("h3Artifact") != null) and
+            .properties.peStats."$ref" == "#/$defs/peStats" and
+            .properties.repeatStats."$ref" == "#/$defs/repeatStats" and
+            .properties.cowStats."$ref" == "#/$defs/cowStats" and
+            .properties.vmHaltTuples.required == ["proton_d_stock", "proton_z3e_v128"] and
+            .properties.vmHaltTuples.properties.proton_d_stock."$ref" == "#/$defs/cleanHalt" and
+            .properties.vmHaltTuples.properties.proton_z3e_v128."$ref" == "#/$defs/cleanHalt" and
+            .properties.guestRepeatResults.required == ["proton_d_stock", "proton_z3e_v128"] and
+            .properties.guestRepeatResults.properties.proton_d_stock."$ref" == "#/$defs/repeatSizesStock" and
+            .properties.guestRepeatResults.properties.proton_z3e_v128."$ref" == "#/$defs/repeatSizesOptimized" and
+            ."$defs".repeatSizesStock.required == ["s64", "s256"] and
+            ."$defs".repeatSizesStock.properties.s64."$ref" == "#/$defs/repeatResult" and
+            ."$defs".repeatSizesStock.properties.s256."$ref" == "#/$defs/repeatResult" and
+            ."$defs".repeatSizesOptimized.required == ["z64", "z256"] and
+            ."$defs".repeatSizesOptimized.properties.z64."$ref" == "#/$defs/repeatResult" and
+            ."$defs".repeatSizesOptimized.properties.z256."$ref" == "#/$defs/repeatResult" and
+            ."$defs".repeatStats.properties.metadataCopyBytes.const == 20672 and
+            ."$defs".peStats.properties.metadataCopyBytes.const == 760 and
+            ."$defs".repeatStats.properties.pageSliceHits.const == "4624" and
+            ."$defs".repeatStats.properties.pageSliceMisses.const == "0"
+          ' test/guestva-compare/z2-proton-mode-d.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.schema.const == "kwfex-c-vs-d-live-trace/v1"' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.residentInstanceProfiles.type == "array" and ( ."$defs".armCounters.anyOf | length == 2 ) and ( ."$defs".dispatchEvent.anyOf | length == 2 )' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
           jq -e '.required | index("hostPhaseAttribution") != null' test/guestva-compare/c2-c-vs-d-live-trace.schema.json

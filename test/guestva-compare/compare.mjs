@@ -761,18 +761,24 @@ function observedProtonCounter(value, label) {
 	return parsed;
 }
 
+function protonRepeatResults(raw) {
+	const stock = raw?.guestRepeatResults?.proton_d_stock;
+	const optimized = raw?.guestRepeatResults?.proton_z3e_v128;
+	return {
+		stock64: stock?.s64,
+		stock256: stock?.s256,
+		optimized64: optimized?.z64,
+		optimized256: optimized?.z256,
+	};
+}
+
 function parseZ2ProtonModeD(root) {
 	const summaryPath = findUniqueArtifactFile(root, "ge-proton-mode-d-summary.json", "Z2 GE-Proton Mode D");
 	const raw = parseJson(summaryPath);
 	const pe = raw.peStats;
 	const repeat = raw.repeatStats;
 	const cow = raw.cowStats;
-	const stock = raw.guestRepeatResults?.proton_d_stock;
-	const optimized = raw.guestRepeatResults?.proton_z3e_v128;
-	const stock64 = stock?.s64;
-	const stock256 = stock?.s256;
-	const optimized64 = optimized?.s64;
-	const optimized256 = optimized?.s256;
+	const { stock64, stock256, optimized64, optimized256 } = protonRepeatResults(raw);
 
 	for (const [field, expected] of [
 		["schema", "z2.abi10.ge_proton_mode_d.summary.v1"],
@@ -780,12 +786,20 @@ function parseZ2ProtonModeD(root) {
 		["comparison_scope", "stock_vs_optimized_config_single_op"],
 		["implementation_class", "manual_simd_v128"],
 		["traceInTimedLoop", false], ["c2KernelArtifact", 18316168022],
+		["h3Artifact", 18330652815],
 		["liveLinuxIntegration", true], ["liveWineModeDAccepted", true],
 	]) {
 		if (raw[field] !== expected) throw new Error(`Z2 GE-Proton Mode D ${field} mismatch: actual=${JSON.stringify(raw[field])} expected=${JSON.stringify(expected)}`);
 	}
-	if (!pe || !repeat || !cow || !stock64 || !stock256 || !optimized64 || !optimized256) {
-		throw new Error("Z2 GE-Proton Mode D summary is missing a required stats or repeat-results object");
+	const missingPaths = [
+		["peStats", pe], ["repeatStats", repeat], ["cowStats", cow],
+		["guestRepeatResults.proton_d_stock.s64", stock64],
+		["guestRepeatResults.proton_d_stock.s256", stock256],
+		["guestRepeatResults.proton_z3e_v128.z64", optimized64],
+		["guestRepeatResults.proton_z3e_v128.z256", optimized256],
+	].filter(([, value]) => !value).map(([path]) => path);
+	if (missingPaths.length > 0) {
+		throw new Error(`Z2 GE-Proton Mode D summary is missing producer paths: ${missingPaths.join(", ")}`);
 	}
 	for (const [label, stats, expected] of [
 		["PE dispatchAttempts", pe.dispatchAttempts, 5], ["PE wasmBlendCommits", pe.wasmBlendCommits, 5],
@@ -2483,6 +2497,16 @@ if (candidateContractSelfTest) {
 		zeroCopyClaimRejected: false,
 		zeroCopyObserved: true,
 	};
+	const producerRepeatShape = protonRepeatResults({
+		guestRepeatResults: {
+			proton_d_stock: { s64: { qpc_ms: 1 }, s256: { qpc_ms: 2 } },
+			proton_z3e_v128: { z64: { qpc_ms: 3 }, z256: { qpc_ms: 4 } },
+		},
+	});
+	if (producerRepeatShape.stock64?.qpc_ms !== 1 || producerRepeatShape.stock256?.qpc_ms !== 2 ||
+		producerRepeatShape.optimized64?.qpc_ms !== 3 || producerRepeatShape.optimized256?.qpc_ms !== 4) {
+		throw new Error(`Z2 Proton producer repeat-result paths differ from the pinned shape: ${JSON.stringify(producerRepeatShape)}`);
+	}
 	const protonManual = validateProtonModeDEvidence(protonModeDBase, "Proton Mode D self-test/manual");
 	const protonAuto = validateProtonModeDEvidence({ ...protonModeDBase, implementationClass: "llvm_auto" }, "Proton Mode D self-test/auto");
 	if (!protonManual.zeroCopyObserved || protonManual.implementationClass === protonAuto.implementationClass) {
@@ -2533,7 +2557,7 @@ if (candidateContractSelfTest) {
 	console.log("GUESTVA_C2_TIMING_GATE_PASS mismatch=23-vs-151 delta=128 quarantined=1 balanced=151-139-vs-151-139 per_op=64/64 accepted=1");
 	console.log("GUESTVA_C2_ACCESS_TRAFFIC_PASS resolverBytes=retained-per-arm timingShape=op-iterations-output-bytes");
 	console.log("GUESTVA_C2_FORWARD_SCHEMA_PASS legacy=preserved splitCallbacksBaseQueries=accepted freshResidentPairs=2 parity=verified");
-	console.log("GUESTVA_PROTON_MODE_D_CONTRACT_PASS splitCounters=required legacyLiteralZero=rejected manualSimdSeparateFromLlvmAuto=1 negativeCases=" + protonRejectedCases.length);
+	console.log("GUESTVA_PROTON_MODE_D_CONTRACT_PASS splitCounters=required legacyLiteralZero=rejected manualSimdSeparateFromLlvmAuto=1 producerRepeatPaths=stock.s64,s256-optimized.z64,z256 negativeCases=" + protonRejectedCases.length);
 	process.exit(0);
 }
 

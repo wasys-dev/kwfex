@@ -10,6 +10,7 @@
     "implementation_class",
     "traceInTimedLoop",
     "c2KernelArtifact",
+    "h3Artifact",
     "liveLinuxIntegration",
     "liveWineModeDAccepted",
     "vmHaltTuples",
@@ -25,6 +26,7 @@
     "implementation_class": { "const": "manual_simd_v128" },
     "traceInTimedLoop": { "const": false },
     "c2KernelArtifact": { "const": 18316168022 },
+    "h3Artifact": { "const": 18330652815 },
     "liveLinuxIntegration": { "const": true },
     "liveWineModeDAccepted": { "const": true },
     "vmHaltTuples": {
@@ -75,10 +77,10 @@
     },
     "repeatSizesOptimized": {
       "type": "object",
-      "required": ["s64", "s256"],
+      "required": ["z64", "z256"],
       "properties": {
-        "s64": { "$ref": "#/$defs/repeatResult" },
-        "s256": { "$ref": "#/$defs/repeatResult" }
+        "z64": { "$ref": "#/$defs/repeatResult" },
+        "z256": { "$ref": "#/$defs/repeatResult" }
       }
     },
     "peStats": {
