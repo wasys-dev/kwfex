@@ -45,6 +45,9 @@ extern int32_t gva_ps_write_span(uint64_t va, int32_t max_bytes, uint64_t *out_o
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw_span")))
 extern int32_t gva_ps_rw_span(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap")))
+extern int32_t gva_ps_copy_overlap(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_u8")))
 extern uint32_t back_load_u8(uint64_t off);
 
@@ -1738,9 +1741,6 @@ extern int32_t kwfex_z3e_stretch_32_scalar(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t dst_w, int32_t dst_h, int32_t d_stride,
     int32_t src_w, int32_t src_h, int32_t s_stride);
-
-__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap")))
-extern int32_t gva_ps_copy_overlap(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
 
 /* Bit-exact -msimd128 fast path for verbatim Wine 11.0 (db11d0fe) stretch_row_32 / shrink_row_32:
  *   - 2x horizontal upscale (dst_w == 2*src_w): proven dst[2k]=dst[2k+1]=src[k] via i32x4.shuffle [0,0,1,1]/[2,2,3,3]
