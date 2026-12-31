@@ -9951,7 +9951,10 @@ static int32_t solid_rects_32_bsc(
     const int32_t got = gva_sc_read(&r_sc, rva, 16, &roff);
     int32_t r[4];
     if (got >= 16) {
-      wasm_v128_store(r, back_load_v128(roff));
+      r[0] = (int32_t)back_load_u32(roff + 0u);
+      r[1] = (int32_t)back_load_u32(roff + 4u);
+      r[2] = (int32_t)back_load_u32(roff + 8u);
+      r[3] = (int32_t)back_load_u32(roff + 12u);
     } else if (got > 0) {
       uint8_t rb[16];
       int32_t put = 0;
@@ -9962,7 +9965,10 @@ static int32_t solid_rects_32_bsc(
         for (int32_t j = 0; j < n; ++j) rb[put + j] = (uint8_t)back_load_u8(roff + (uint64_t)j);
         put += n; cva += (uint64_t)(uint32_t)n;
       }
-      wasm_v128_store(r, wasm_v128_load(rb));
+      r[0] = (int32_t)dibdrv_rd_u32(rb + 0);
+      r[1] = (int32_t)dibdrv_rd_u32(rb + 4);
+      r[2] = (int32_t)dibdrv_rd_u32(rb + 8);
+      r[3] = (int32_t)dibdrv_rd_u32(rb + 12);
     } else {
       return got < 0 ? got : -1;
     }
