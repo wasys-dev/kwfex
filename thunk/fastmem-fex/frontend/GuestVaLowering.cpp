@@ -3072,7 +3072,7 @@ public:
             const unsigned Bits = guestValueBits(LI->getType(), DL, LI, true);
             const bool IsV64Vector = LI->getType()->isVectorTy() && Bits == 64;
             const std::string Stub = IsV64Vector
-                                         ? "__kwfex_gva_raw_load_v64"
+                                         ? "__kwfex_backing_raw_load_v64"
                                          : rawBackingLoadName(Bits);
             if (Stub.empty()) reject(LI, "UNSUPPORTED_BACKING_LOAD_WIDTH");
             Rewrites.push_back({LI, true, Stub, true});
@@ -3116,7 +3116,7 @@ public:
             const bool IsV64Vector = SI->getValueOperand()->getType()->isVectorTy() &&
                                      Bits == 64;
             const std::string Stub = IsV64Vector
-                                         ? "__kwfex_gva_raw_store_v64"
+                                         ? "__kwfex_backing_raw_store_v64"
                                          : rawBackingStoreName(Bits);
             if (Stub.empty()) reject(SI, "UNSUPPORTED_BACKING_STORE_WIDTH");
             Rewrites.push_back({SI, false, Stub, true});
@@ -3214,7 +3214,7 @@ public:
         Type *ResultTy = LI->getType();
         if (ResultTy->isVectorTy()) {
           const bool Low64BackingVector =
-              R.Backing && R.Stub == "__kwfex_gva_raw_load_v64";
+              R.Backing && R.Stub == "__kwfex_backing_raw_load_v64";
           Type *RawVectorTy = ResultTy;
           FixedVectorType *WideVectorTy = nullptr;
           if (Low64BackingVector) {
@@ -3230,9 +3230,7 @@ public:
           }
           FunctionType *FT = FunctionType::get(RawVectorTy, {I64}, false);
           FunctionCallee Stub;
-          if (Low64BackingVector) {
-            Stub = M.getOrInsertFunction(R.Stub, FT);
-          } else if (R.Backing) {
+          if (R.Backing) {
             StringRef ImportName = backingImportName(R.Stub);
             if (ImportName.empty()) reject(LI, "INVALID_BACKING_RAW_IMPORT_NAME");
             Stub = addWasmImport(M, R.Stub, "kwfex_backing_raw", ImportName, FT);
@@ -3283,7 +3281,7 @@ public:
         Type *StoreTy = ValueToStore->getType();
         if (StoreTy->isVectorTy()) {
           const bool Low64BackingVector =
-              R.Backing && R.Stub == "__kwfex_gva_raw_store_v64";
+              R.Backing && R.Stub == "__kwfex_backing_raw_store_v64";
           if (Low64BackingVector) {
             auto *NarrowVectorTy = cast<FixedVectorType>(StoreTy);
             const unsigned LaneBits = static_cast<unsigned>(
@@ -3307,9 +3305,7 @@ public:
           }
           FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, StoreTy}, false);
           FunctionCallee Stub;
-          if (Low64BackingVector) {
-            Stub = M.getOrInsertFunction(R.Stub, FT);
-          } else if (R.Backing) {
+          if (R.Backing) {
             StringRef ImportName = backingImportName(R.Stub);
             if (ImportName.empty()) reject(SI, "INVALID_BACKING_RAW_IMPORT_NAME");
             Stub = addWasmImport(M, R.Stub, "kwfex_backing_raw", ImportName, FT);

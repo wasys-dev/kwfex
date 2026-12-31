@@ -246,10 +246,10 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
   const metadata = {
     schema: "kwfex.c1-c2-wine-mode-d.v1",
     variant,
-    z3_artifact_id: 18354705282,
-    z3_artifact_digest: "sha256:d5252913cbb956f3a767008028f08a598d7dd0034360d72aa405b35b9f8607bb",
-    z3_workflow_run_id: 53023772555,
-    z3_commit: "b80d899bb63dcd9bb602e99f951eced809b4105a",
+    z3_artifact_id: 18356069211,
+    z3_artifact_digest: "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1",
+    z3_workflow_run_id: 53032268612,
+    z3_commit: "cab9dcb72203d8d272fdd285e645e56ad4e88662",
     max_span_pages: 16,
     profile: "up64",
     backing_memory: {
@@ -2468,12 +2468,17 @@ const wineAutoSimdLowering = JSON.parse(readFileSync(
 const wineAutoSimdBackingCounts = {
   v128_loads: wineAutoSimdLowering.totals.backing_raw_v128_loads,
   v128_stores: wineAutoSimdLowering.totals.backing_raw_v128_stores,
+  v64_vector_loads: wineAutoSimdLowering.totals.backing_raw_v64_vector_loads,
+  v64_vector_stores: wineAutoSimdLowering.totals.backing_raw_v64_vector_stores,
   memory_copies: wineAutoSimdLowering.totals.backing_raw_memory_copies,
   memory_fills: wineAutoSimdLowering.totals.backing_raw_memory_fills,
 };
 ensure(Object.values(wineAutoSimdBackingCounts).every((count) =>
   Number.isSafeInteger(count) && count >= 0),
   "Wine SIMD backing lowering counts are missing or invalid");
+ensure(wineAutoSimdBackingCounts.v64_vector_loads > 0 &&
+       wineAutoSimdBackingCounts.v64_vector_stores > 0,
+       "Wine mixed-width SIMD must retain backing-aware v64 loads and stores");
 ensure(wineAutoSimdVectorMemoryOps > 0,
        "Wine AUTO_E_SIMD must contain vector memory operations in hoisted backing loops");
 for (const [label, report] of [["UP64", wineAutoSimd.d64Report],
@@ -2482,7 +2487,7 @@ for (const [label, report] of [["UP64", wineAutoSimd.d64Report],
          report.verification.backingDirectSimdStores > 0,
          `Wine AUTO_E_SIMD ${label} vector memory ops did not lower to checked backing v128 accesses`);
 }
-console.log(`WINE_AUTO_E_SIMD_Z3_BACKING=PASS vector_memory_ops=${wineAutoSimdVectorMemoryOps} vector_loads=${wineAutoSimd.d64Report.verification.backingDirectSimdLoads}/${wineAutoSimd.d32Report.verification.backingDirectSimdLoads} vector_stores=${wineAutoSimd.d64Report.verification.backingDirectSimdStores}/${wineAutoSimd.d32Report.verification.backingDirectSimdStores}`);
+console.log(`WINE_AUTO_E_SIMD_Z3_BACKING=PASS vector_memory_ops=${wineAutoSimdVectorMemoryOps} vector_loads=${wineAutoSimd.d64Report.verification.backingDirectSimdLoads}/${wineAutoSimd.d32Report.verification.backingDirectSimdLoads} vector_stores=${wineAutoSimd.d64Report.verification.backingDirectSimdStores}/${wineAutoSimd.d32Report.verification.backingDirectSimdStores} v64_loads=${wineAutoSimdBackingCounts.v64_vector_loads} v64_stores=${wineAutoSimdBackingCounts.v64_vector_stores}`);
 const ordinaryParity = parityFor("ordinary", ordinary);
 const wineParity = parityFor("wine", wine);
 const wineAutoParity = parityFor("wine-auto-hoist", wineAuto);
@@ -2744,10 +2749,10 @@ const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
     pr: 115,
-    commit: "b80d899bb63dcd9bb602e99f951eced809b4105a",
-    artifact_id: 18354705282,
-    artifact_digest: "sha256:d5252913cbb956f3a767008028f08a598d7dd0034360d72aa405b35b9f8607bb",
-    workflow_run_id: 53023772555,
+    commit: "cab9dcb72203d8d272fdd285e645e56ad4e88662",
+    artifact_id: 18356069211,
+    artifact_digest: "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1",
+    workflow_run_id: 53032268612,
     max_span_pages: 16,
     up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
     up64_layout_sha256: sha256(readFileSync(up64LayoutPath)),

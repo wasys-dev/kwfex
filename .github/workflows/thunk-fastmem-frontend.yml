@@ -769,27 +769,27 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
           z3="$RUNNER_TEMP/z3-115"
-          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18354705282 > "$out/z3-115-artifact-metadata.json"; then
-            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18354705282' >&2
+          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18356069211 > "$out/z3-115-artifact-metadata.json"; then
+            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18356069211' >&2
             exit 1
           fi
           if ! jq -e '
-            .id == 18354705282 and
-            .digest == "sha256:d5252913cbb956f3a767008028f08a598d7dd0034360d72aa405b35b9f8607bb" and
-            .workflow_run.id == 53023772555 and
-            .workflow_run.head_sha == "b80d899bb63dcd9bb602e99f951eced809b4105a"
+            .id == 18356069211 and
+            .digest == "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1" and
+            .workflow_run.id == 53032268612 and
+            .workflow_run.head_sha == "cab9dcb72203d8d272fdd285e645e56ad4e88662"
           ' "$out/z3-115-artifact-metadata.json" >/dev/null; then
             echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/run/head_sha; observed:' >&2
             jq '{id,name,digest,workflow_run:{id:.workflow_run.id,head_sha:.workflow_run.head_sha}}' \
               "$out/z3-115-artifact-metadata.json" >&2
             exit 1
           fi
-          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18354705282 digest=sha256:d5252913cbb956f3a767008028f08a598d7dd0034360d72aa405b35b9f8607bb run=53023772555 sha=b80d899bb63dcd9bb602e99f951eced809b4105a max_span_pages=16 guestva_atomics=18 preflight_span=1'
+          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18356069211 digest=sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1 run=53032268612 sha=cab9dcb72203d8d272fdd285e645e56ad4e88662 max_span_pages=16 guestva_atomics=18 preflight_span=1 backing_v64=1'
       - uses: actions/download-artifact@v4
         with:
           repository: wasys-dev/kwfex
-          run-id: 53023772555
-          artifact-ids: 18354705282
+          run-id: 53032268612
+          artifact-ids: 18356069211
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/z3-115
       - name: Build C11 atomic marked module with pinned Z3 rewriter
@@ -932,10 +932,13 @@ jobs:
           }
           wat_v128_loads=$(count_wat_ops 'v128\.load[[:alnum:]_]*([[:space:]]|$)')
           wat_v128_stores=$(count_wat_ops 'v128\.store[[:alnum:]_]*([[:space:]]|$)')
+          wat_v64_loads=$(count_wat_ops 'v128\.load64_zero([[:space:]]|$)')
+          wat_v64_stores=$(count_wat_ops 'v128\.store64_lane([[:space:]]|$)')
           wat_extract_lanes=$(count_wat_ops '[[:alnum:]_]+\.extract_lane(_[su])?')
           wat_replace_lanes=$(count_wat_ops '[[:alnum:]_]+\.replace_lane')
-          echo "WINE_AUTO_E_SIMD_WAT_AUDIT v128_loads=$wat_v128_loads v128_stores=$wat_v128_stores extract_lane=$wat_extract_lanes replace_lane=$wat_replace_lanes"
+          echo "WINE_AUTO_E_SIMD_WAT_AUDIT v128_loads=$wat_v128_loads v128_stores=$wat_v128_stores v64_load64_zero=$wat_v64_loads v64_store64_lane=$wat_v64_stores extract_lane=$wat_extract_lanes replace_lane=$wat_replace_lanes"
           test "$wat_v128_loads" -gt 0 && test "$wat_v128_stores" -gt 0
+          test "$wat_v64_loads" -gt 0 && test "$wat_v64_stores" -gt 0
           test "$wat_extract_lanes" -eq 0 && test "$wat_replace_lanes" -eq 0
           echo 'WINE_AUTO_E_SIMD_WAT_AUDIT=PASS'
           echo 'WINE_BLEND_LANE_SCALARIZATION=PASS extract_lane=0 replace_lane=0'

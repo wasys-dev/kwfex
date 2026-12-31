@@ -43,8 +43,9 @@ pixel cursor declarations. The loop expressions and pixel arithmetic stay
 unchanged; the artifact records source and adapted hashes. The fixture executes
 both signed stride orientations and nested `bits_va` / `color_table_va` fields.
 
-CI downloads the immutable Z3 #115 artifact `18339111565` from run
-`52987605337` / commit `d7ff7143d9038aaefb7e44689eb62648392fdb84`, emits Mode C
+CI downloads the immutable Z3 #115 artifact `18356069211` (digest
+`sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1`)
+from run `53032268612` / commit `cab9dcb72203d8d272fdd285e645e56ad4e88662`, emits Mode C
 and Mode D variants for UP64 and UP32 for the ordinary-C, Wine, SIMD/bulk, and
 C11 atomic fixtures, checks emitted Wasm, and compares executions against a
 deterministic mock TLB. The evidence is labelled
