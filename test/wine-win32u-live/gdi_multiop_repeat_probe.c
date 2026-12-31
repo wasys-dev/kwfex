@@ -8,6 +8,10 @@
  *       5. BitBlt SRCCOPY self-overlapping scroll (+4,+4 AND -4,-4 memmove check)
  *       6. BitBlt SRCINVERT XOR (rop_xor_32)
  *       7. StretchBlt SRCCOPY COLORONCOLOR 2x upscale (32x32->64x64, 128x128->256x256)
+ *       8. GradientFill GRADIENT_FILL_RECT_H (gradient_fill_h_32)
+ *       9. GradientFill GRADIENT_FILL_RECT_V (gradient_fill_v_32)
+ *      10. AlphaBlend BI_RGB src -> 16-bpp RGB565 dst (blend_565, sca=220, af=0)
+ *      11. AlphaBlend BI_RGB src -> 16-bpp RGB555 dst (blend_555, sca=220, af=0)
  *   - Measures guest-side QueryPerformanceCounter & GetTickCount64 per op & size.
  *   - Emits bit-exact dst SHA-256 per (op, size) for cross-arm parity gates.
  */
@@ -105,6 +109,26 @@ static HBITMAP create_dib32(HDC dc, int w, int h, int bitfields, uint32_t **bits
     return bmp;
 }
 
+static HBITMAP create_dib16(HDC dc, int w, int h, int is565, uint16_t **bits_out) {
+    BITMAPINFO_BF32 bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; /* top-down */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 16;
+    bmi.bmiHeader.biCompression = is565 ? BI_BITFIELDS : BI_RGB;
+    if (is565) {
+        bmi.bmiColors[0] = 0x0000f800u;
+        bmi.bmiColors[1] = 0x000007e0u;
+        bmi.bmiColors[2] = 0x0000001fu;
+    }
+    void *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(dc, (BITMAPINFO *)&bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    *bits_out = (uint16_t *)bits;
+    return bmp;
+}
+
 static void seed_patterns(uint32_t *dpx, uint32_t *spx, int W, int H) {
     const size_t N = (size_t)W * (size_t)H;
     for (size_t i = 0; i < N; ++i) {
@@ -116,15 +140,19 @@ static void seed_patterns(uint32_t *dpx, uint32_t *spx, int W, int H) {
     }
 }
 
-static void emit_result(const char *op, int W, int H, int warmup, int iters, int ok, double qpc_ms, double gtc_ms, const uint32_t *dpx) {
+static void emit_result_bytes(const char *op, int W, int H, int warmup, int iters, int ok, double qpc_ms, double gtc_ms, const void *dpx, size_t nbytes) {
     sha256_ctx sc;
     sha_init(&sc);
-    sha_update(&sc, dpx, (size_t)W * (size_t)H * 4u);
+    sha_update(&sc, dpx, nbytes);
     char hex[65];
     sha_hex(&sc, hex);
     printf("Z2_MULTIOP_RESULT {\"op\":\"%s\",\"w\":%d,\"h\":%d,\"warmup\":%d,\"iters\":%d,\"ok_count\":%d,\"qpc_ms\":%.4f,\"gtc_ms\":%.4f,\"dst_sha256\":\"%s\"}\n",
            op, W, H, warmup, iters, ok, qpc_ms, gtc_ms, hex);
     fflush(stdout);
+}
+
+static void emit_result(const char *op, int W, int H, int warmup, int iters, int ok, double qpc_ms, double gtc_ms, const uint32_t *dpx) {
+    emit_result_bytes(op, W, H, warmup, iters, ok, qpc_ms, gtc_ms, dpx, (size_t)W * (size_t)H * 4u);
 }
 
 static int run_size(int W, int H, int WARMUP, int ITERS) {
@@ -236,6 +264,59 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     emit_result("stretch_up_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
     if (ok != ITERS) return 23;
 
+    /* 8. GradientFill GRADIENT_FILL_RECT_H (gradient_fill_h_32) */
+    TRIVERTEX gv[2] = {
+        { 0, 0, 0x1000, 0x2000, 0x3000, 0x0000 },
+        { W, H, 0xe000, 0xd000, 0xc000, 0x0000 },
+    };
+    GRADIENT_RECT g_rect = { 0, 1 };
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_H)) return 24;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_H)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("gradient_fill_h_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 25;
+
+    /* 9. GradientFill GRADIENT_FILL_RECT_V (gradient_fill_v_32) */
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_V)) return 26;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_V)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("gradient_fill_v_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 27;
+
+    /* 10. AlphaBlend BI_RGB src -> 16-bpp RGB565 dst (blend_565) */
+    HDC d565_dc = CreateCompatibleDC(NULL);
+    HDC d555_dc = CreateCompatibleDC(NULL);
+    uint16_t *p565 = NULL, *p555 = NULL;
+    HBITMAP b565 = d565_dc ? create_dib16(d565_dc, W, H, 1, &p565) : NULL;
+    HBITMAP b555 = d555_dc ? create_dib16(d555_dc, W, H, 0, &p555) : NULL;
+    if (!d565_dc || !d555_dc || !b565 || !b555) return 28;
+    HGDIOBJ o565 = SelectObject(d565_dc, b565);
+    HGDIOBJ o555 = SelectObject(d555_dc, b555);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; ++i) p565[i] = (uint16_t)(0x3184u ^ (uint16_t)(i * 17u));
+    for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(d565_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 29;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(d565_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result_bytes("blend_565", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p565, (size_t)W * (size_t)H * 2u);
+    if (ok != ITERS) return 30;
+
+    /* 11. AlphaBlend BI_RGB src -> 16-bpp RGB555 dst (blend_555) */
+    for (size_t i = 0; i < (size_t)W * (size_t)H; ++i) p555[i] = (uint16_t)(0x18c3u ^ (uint16_t)(i * 23u));
+    for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(d555_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 31;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(d555_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result_bytes("blend_555", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p555, (size_t)W * (size_t)H * 2u);
+    if (ok != ITERS) return 32;
+
+    SelectObject(d565_dc, o565); SelectObject(d555_dc, o555);
+    DeleteObject(b565); DeleteObject(b555);
+    DeleteDC(d565_dc); DeleteDC(d555_dc);
+
     SelectObject(dst_dc, ob);
     DeleteObject(brush);
     SelectObject(dst_dc, od); SelectObject(src_dc, os);
@@ -269,7 +350,7 @@ int main(int argc, char **argv) {
     if (rc != 0) return rc;
     rc = run_size(256, 256, 4, 64);
     if (rc != 0) return rc;
-    printf("Z2_MULTIOP_PROBE_PASS cases=14 iters=64\n");
+    printf("Z2_MULTIOP_PROBE_PASS cases=22 iters=64\n");
     fflush(stdout);
     return 0;
 }

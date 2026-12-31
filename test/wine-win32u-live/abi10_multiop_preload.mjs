@@ -108,12 +108,14 @@ function decodeMultiReq(bytes) {
 }
 
 function rowStartVa(surf, x, y) {
-  return BigInt.asUintN(64, surf.bitsVa + BigInt(y) * BigInt(surf.stride) + BigInt(x) * 4n);
+  const pxBytes = surf.bitCount === 16 ? 2n : 4n;
+  return BigInt.asUintN(64, surf.bitsVa + BigInt(y) * BigInt(surf.stride) + BigInt(x) * pxBytes);
 }
 
 function triggerCowFaultForRects(kernel, cpu, req, rdv) {
   let lastDstPage = -1n;
   let lastSrcPage = -1n;
+  const dstPxBytes = req.dst.bitCount === 16 ? 2 : 4;
   for (let i = 0; i < req.numRects; i++) {
     const l = rdv.getInt32(i * 16 + 0, true);
     const t = rdv.getInt32(i * 16 + 4, true);
@@ -122,18 +124,19 @@ function triggerCowFaultForRects(kernel, cpu, req, rdv) {
     const w = ri - l;
     const h = b - t;
     if (w <= 0 || h <= 0) continue;
-    const rowBytes = BigInt(w * 4);
+    const dstRowBytes = BigInt(w * dstPxBytes);
+    const srcRowBytes = BigInt(w * 4);
     for (let y = 0; y < h; y++) {
       const dstVa = rowStartVa(req.dst, l, t + y);
-      for (let p = dstVa >> 12n; p <= (dstVa + rowBytes - 1n) >> 12n; p++) {
+      for (let p = dstVa >> 12n; p <= (dstVa + dstRowBytes - 1n) >> 12n; p++) {
         if (p === lastDstPage) continue;
         lastDstPage = p;
         const probeVa = p === (dstVa >> 12n) ? dstVa : (p << 12n);
         if ((kernel.kwfex_gva_check_write_v1(cpu, probeVa, 1) >>> 0) !== 0) return;
       }
-      if (req.op !== 3 && req.src.bitsVa !== 0n) {
+      if (req.op !== 3 && req.op !== 7 && req.src.bitsVa !== 0n) {
         const srcVa = rowStartVa(req.src, l + req.offsetX, t + y + req.offsetY);
-        for (let p = srcVa >> 12n; p <= (srcVa + rowBytes - 1n) >> 12n; p++) {
+        for (let p = srcVa >> 12n; p <= (srcVa + srcRowBytes - 1n) >> 12n; p++) {
           if (p === lastSrcPage) continue;
           lastSrcPage = p;
           const probeVa = p === (srcVa >> 12n) ? srcVa : (p << 12n);
@@ -255,6 +258,22 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         // Single-call Wine StretchBlt -> kwfex_z3e_stretch_blit_32 (opId=6)
         opId = 6;
         args = [dVa, req.dst.stride | 0, sVa, req.src.stride | 0, w | 0, h | 0, req.srcWOverride | 0, req.srcHOverride | 0];
+      } else if (req.op === 7) {
+        // Win32 GdiGradientFill GRADIENT_FILL_RECT_H/V -> kwfex_z3e_gradient_rect_32 (opId=23)
+        opId = 23;
+        args = [dVa, req.dst.stride | 0, w | 0, h | 0, req.ropAnd >>> 0, req.ropXor >>> 0, req.flags | 0];
+      } else if (req.op === 8) {
+        // 16-bpp RGB555 AlphaBlend -> kwfex_z3e_blend_555 (opId=24)
+        opId = 24;
+        args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0, req.sourceConstantAlpha & 0xff, req.alphaFormat & 0xff];
+      } else if (req.op === 9) {
+        // 16-bpp RGB565 AlphaBlend -> kwfex_z3e_blend_565 (opId=25)
+        opId = 25;
+        args = [
+          dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0,
+          req.dst.redShift | 0, req.dst.greenShift | 0, req.dst.blueShift | 0,
+          req.sourceConstantAlpha & 0xff, req.alphaFormat & 0xff,
+        ];
       } else {
         trace.totalDispatchMs += performance.now() - t0;
         return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
