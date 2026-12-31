@@ -2140,8 +2140,9 @@ function parseZ2LiveWine(root) {
 		parity: lines.filter((line) => line.startsWith("Z2_LIVE_WINE_FAIR_8ARM_AB=")).length,
 		eAutoPrimaryCow: lines.filter((line) => line.startsWith("Z2_E_AUTO_PRIMARY_COW=")).length,
 		eAutoSimdPrimaryCow: lines.filter((line) => line.startsWith("Z2_E_AUTO_SIMD_PRIMARY_COW=")).length,
+		eAutoSimdAcSrcAlphaCow: lines.filter((line) => line.startsWith("Z2_E_AUTO_SIMD_AC_SRC_ALPHA_COW=")).length,
 	};
-	const expectedMarkers = { halt: 8, pe: 7, repeat: 8, cow: 7, parity: 1, eAutoPrimaryCow: 1, eAutoSimdPrimaryCow: 1 };
+	const expectedMarkers = { halt: 8, pe: 7, repeat: 8, cow: 7, parity: 1, eAutoPrimaryCow: 1, eAutoSimdPrimaryCow: 1, eAutoSimdAcSrcAlphaCow: 1 };
 	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v7" ||
 		summary.policy !== "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" || summary.traceInTimedLoop !== false ||
 		summary.liveLinuxIntegration !== true || summary.liveWineModeDAccepted !== true ||
@@ -2149,14 +2150,14 @@ function parseZ2LiveWine(root) {
 		summary.z3Artifact !== 18338241790 || summary.z3PageSliceStatsArtifact !== 18325563472 ||
 		summary.c1Artifact !== 18350267951 ||
 		Object.keys(markerCounts).length !== Object.keys(expectedMarkers).length ||
-		Object.entries(expectedMarkers).some(([marker, expected]) => markerCounts[marker] !== expected) || lines.length !== 33) {
+		Object.entries(expectedMarkers).some(([marker, expected]) => markerCounts[marker] !== expected) || lines.length !== 34) {
 		throw new Error(`Z2 fair TRACE=0 eight-arm summary/banner contract mismatch: ${JSON.stringify({
 			schema: summary.schema, policy: summary.policy, traceInTimedLoop: summary.traceInTimedLoop,
 			liveLinuxIntegration: summary.liveLinuxIntegration, liveWineModeDAccepted: summary.liveWineModeDAccepted,
 			c2KernelArtifact: summary.c2KernelArtifact, h3Artifact: summary.h3Artifact,
 			z3Artifact: summary.z3Artifact, z3PageSliceStatsArtifact: summary.z3PageSliceStatsArtifact,
 			c1Artifact: summary.c1Artifact,
-			bannerLineCount: lines.length, expectedBannerLineCount: 33, markerCounts, expectedMarkers,
+			bannerLineCount: lines.length, expectedBannerLineCount: 34, markerCounts, expectedMarkers,
 		})}`);
 	}
 	const parityLine = lines.find((line) => line.startsWith("Z2_LIVE_WINE_FAIR_8ARM_AB="));
@@ -2447,6 +2448,28 @@ function parseZ2LiveWine(root) {
 			codeFlagDirectWriteViolations: 0,
 		};
 	}
+	const eAutoSimdAcSrcAlphaMarker = parsePinnedMarker(
+		lines.find((line) => line.startsWith("Z2_E_AUTO_SIMD_AC_SRC_ALPHA_COW=PASS ")),
+		"Z2_E_AUTO_SIMD_AC_SRC_ALPHA_COW=PASS",
+		"Z2 e_auto_simd source-alpha primary COW",
+	);
+	const eAutoSimdAcSrcAlphaCow = {
+		primaryCommits: exactNumber(eAutoSimdAcSrcAlphaMarker.primary_commits, 2, "Z2 e_auto_simd source-alpha COW primary commits"),
+		checkedModeCFallbackCommits: exactNumber(eAutoSimdAcSrcAlphaMarker.fallback_commits, 0, "Z2 e_auto_simd source-alpha COW fallback commits"),
+		liveWineModeDAccepted: eAutoSimdAcSrcAlphaMarker.live_d_accepted === "true",
+		pageFaultUnwinds: exactNumber(eAutoSimdAcSrcAlphaMarker.pf_unwinds, 14, "Z2 e_auto_simd source-alpha COW page-fault unwinds"),
+		sameRipRestarts: exactNumber(eAutoSimdAcSrcAlphaMarker.same_rip_restarts, 2, "Z2 e_auto_simd source-alpha COW same-RIP restarts"),
+		parentIntact: exactNumber(eAutoSimdAcSrcAlphaMarker.parent_intact, 1, "Z2 e_auto_simd source-alpha COW parent intact") === 1,
+		pixelExact: exactNumber(eAutoSimdAcSrcAlphaMarker.pixel_exact, 1, "Z2 e_auto_simd source-alpha COW pixel exact") === 1,
+		x86FallbackCalls: exactNumber(eAutoSimdAcSrcAlphaMarker.x86_fb, 0, "Z2 e_auto_simd source-alpha COW x86 fallback calls"),
+		codeFlagDirectWriteViolations: exactNumber(eAutoSimdAcSrcAlphaMarker.code_flag_violations, 0, "Z2 e_auto_simd source-alpha COW code-flag violations"),
+	};
+	if (!eAutoSimdAcSrcAlphaCow.liveWineModeDAccepted ||
+		eAutoSimdAcSrcAlphaCow.primaryCommits <= 0 || eAutoSimdAcSrcAlphaCow.checkedModeCFallbackCommits !== 0 ||
+		eAutoSimdAcSrcAlphaCow.parentIntact !== true || eAutoSimdAcSrcAlphaCow.pixelExact !== true ||
+		eAutoSimdAcSrcAlphaCow.x86FallbackCalls !== 0 || eAutoSimdAcSrcAlphaCow.codeFlagDirectWriteViolations !== 0) {
+		throw new Error(`Z2 e_auto_simd source-alpha primary COW marker is not clean: ${JSON.stringify(eAutoSimdAcSrcAlphaCow)}`);
+	}
 	for (const arm of allArms) {
 		const stock = guestResults?.[arm];
 		if (!stock?.s64 || !stock?.s256 || stock.s64.dst_sha256 !== referenceHashes["64x64"] ||
@@ -2523,6 +2546,7 @@ function parseZ2LiveWine(root) {
 				primaryCowProof: "separate_primary_module_probe_verified",
 			},
 			primaryCowProbe: primaryCowProofs.e_auto_simd,
+			acSrcAlphaCow: eAutoSimdAcSrcAlphaCow,
 			repeatAb: {
 				calls: 136,
 				primaryCommits: repeated.e_auto_simd.primaryModule.wasmBlendCommits,
