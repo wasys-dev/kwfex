@@ -699,8 +699,8 @@ for (const residentProfile of residentProfiles) {
       `resident ${residentProfile.profile}/${mode}: completed dispatches differ from fresh baseline`);
     const proofShape = (rows) => rows.map((row) => [row.op, row.dispatches,
       row.output_bytes, row.output_sha256]);
-    assert.deepEqual(proofShape(residentProfile.timedDispatchProof[key]),
-      proofShape(fresh.timedDispatchProof[key]),
+    assert.deepEqual(proofShape(residentProfile.timedDispatchProof[mode]),
+      proofShape(fresh.timedDispatchProof[mode]),
       `resident ${residentProfile.profile}/${mode}: timed output proof differs from fresh baseline`);
   }
 }
