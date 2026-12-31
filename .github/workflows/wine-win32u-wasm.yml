@@ -1376,6 +1376,10 @@ jobs:
             --export=kwfex_z3e_blit_24bpp_to_32_stretch \
             --export=kwfex_z3e_gaussian_blur5_32 \
             --export=kwfex_z3e_bilinear_alpha_stretch_32 \
+            --export=kwfex_z3e_blit_16bpp_555_to_32_stretch \
+            --export=kwfex_z3e_blit_32_to_24bpp_convert \
+            --export=kwfex_z3e_radial_gradient_32 \
+            --export=kwfex_z3e_poly_bezier_stroke_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
@@ -1777,6 +1781,11 @@ jobs:
             "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
             "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
             "$OUT/h3-80-exports-parity.json"
+          node --check "$ICD/test_h3_84_exports_parity.mjs"
+          node "$ICD/test_h3_84_exports_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-84-exports-parity.json"
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
@@ -1881,6 +1890,7 @@ jobs:
              "$ICD/test_h3_ui_565_parity.mjs" \
              "$ICD/test_h3_overlay_pal_poly_parity.mjs" \
              "$ICD/test_h3_80_exports_parity.mjs" \
+             "$ICD/test_h3_84_exports_parity.mjs" \
              "$ICD/kwfex_wine_dib_multi_z3e_exports.json" \
              "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
              "$ICD/bench_matrix_v8.mjs" "$ICD/test_group_e_z3_wine.mjs" "$ICD/bench_multisize_wine.mjs" \

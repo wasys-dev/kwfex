@@ -289,6 +289,22 @@
       "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, const_alpha:i32) -> i32",
       "impl": "Q8 bilinear-filtered scaled premultiplied AlphaBlend (AC_SRC_ALPHA + const_alpha, dst_w/src_w<=1024, reuses bilin_lerp_swar + 1-row swap cache + 4 px/iter pure i16x8 SRC_OVER, alias reject rc=1, 0 extract/replace_lane)"
     },
+    "kwfex_z3e_blit_16bpp_555_to_32_stretch": {
+      "sig": "(dst_va:i64, d_stride:i32, src555_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "nearest-neighbor scaled 15-bit RGB555 DIB -> 32-bit XRGB8888 (reuses dda_sample_row16_chunk + expand_555_x4 8 px/iter v128 + 1:1 fast path)"
+    },
+    "kwfex_z3e_blit_32_to_24bpp_convert": {
+      "sig": "(dst24_va:i64, d_stride:i32, src32_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "32-bit XRGB8888 -> 24-bit packed BGR conversion (DWORD-padded strides, forwards to kwfex_z3e_convert_8888_to_24_v128 gva_dual_cursor_t + i8x16.swizzle 4px->12B)"
+    },
+    "kwfex_z3e_radial_gradient_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, cx:i32, cy:i32, radius:i32, inner_color:i32, outer_color:i32) -> i32",
+      "impl": "smooth radial gradient fill via exact integer isqrt (noinline SLP-guarded) + Q8 color lerp over hoisted 16-page write spans + atomic upfront 2D preflight"
+    },
+    "kwfex_z3e_poly_bezier_stroke_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, x0:i32, y0:i32, x1:i32, y1:i32, x2:i32, y2:i32, x3:i32, y3:i32, color:i32) -> i32",
+      "impl": "clipped cubic Bezier curve stroke (fixed 32-step exact integer evaluation -> clipped Bresenham segments reusing kwfex_z3e_line_bresenham_32) with atomic 2D bbox preflight"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"

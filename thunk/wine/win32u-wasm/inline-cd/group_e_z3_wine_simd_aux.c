@@ -7047,3 +7047,226 @@ int32_t kwfex_z3e_bilinear_alpha_stretch_32(
   }
   return 0;
 }
+
+/* Nearest-neighbor scaled 15-bit RGB555 DIB -> 32-bit XRGB8888.
+ * Reuses dda_sample_row16_chunk + expand_555_x4 (8 px/iter v128) + 1:1 fast path. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_blit_16bpp_555_to_32_stretch(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src555_va, int32_t s_stride,
+    int32_t dst_w, int32_t dst_h, int32_t src_w, int32_t src_h) {
+  if (dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
+      (int64_t)dst_w > (INT32_MAX / 4) || (int64_t)src_w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 1) != 0) return 2;
+  int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, dst_w * 4, dst_h);
+  if (prc < 0) return prc;
+  prc = gva_preflight_rect_read(src555_va, (int64_t)s_stride, src_w * 2, src_h);
+  if (prc < 0) return prc;
+  if (dst_w == src_w && dst_h == src_h) {
+    return kwfex_z3e_convert_555_to_8888_v128(dst_va, src555_va, dst_w, dst_h, d_stride, s_stride);
+  }
+  _Alignas(16) uint16_t srow[256];
+  z3e_dda_t vp;
+  z3e_dda_init(&vp, dst_h, src_h);
+  for (int32_t dy = 0; dy < dst_h; ++dy) {
+    int32_t sy = z3e_dda_next_src(&vp);
+    if (sy < 0) sy = 0;
+    else if (sy >= src_h) sy = src_h - 1;
+    const uint64_t d_row_va = dst_va + (uint64_t)((int64_t)dy * (int64_t)d_stride);
+    const uint64_t s_row_va = src555_va + (uint64_t)((int64_t)sy * (int64_t)s_stride);
+    z3e_dda_t hp;
+    z3e_dda_init(&hp, dst_w, src_w);
+    int32_t x = 0;
+    while (x < dst_w) {
+      const uint64_t dva = d_row_va + (uint64_t)(uint32_t)x * UINT64_C(4);
+      const int32_t rem_px = dst_w - x;
+      uint64_t d_off = 0;
+      const int32_t d_n = gva_ps_write_span(dva, rem_px > 256 ? 1024 : rem_px * 4, &d_off);
+      if (d_n < 0) return d_n;
+      if (d_n < 4) return 1;
+      int32_t c_px = d_n >> 2;
+      if (c_px > 256) c_px = 256;
+      if (c_px > rem_px) c_px = rem_px;
+      const int32_t src_rc = dda_sample_row16_chunk(
+          s_row_va, src_w, &hp, srow, c_px, d_off, d_off + (uint64_t)(uint32_t)c_px * UINT64_C(4));
+      if (src_rc != 0) return src_rc;
+      int32_t k = 0;
+      for (; k + 8 <= c_px; k += 8) {
+        const v128_t svec = wasm_v128_load((const uint8_t *)(srow + k));
+        back_store_v128(d_off + (uint64_t)(k * 4), expand_555_x4(wasm_u32x4_extend_low_u16x8(svec)));
+        back_store_v128(d_off + (uint64_t)(k * 4 + 16), expand_555_x4(wasm_u32x4_extend_high_u16x8(svec)));
+      }
+      for (; k < c_px; ++k) {
+        back_store_u32(d_off + (uint64_t)(k * 4), kwfex_wine_conv_555_to_8888_px((DWORD)srow[k]));
+      }
+      x += c_px;
+    }
+  }
+  return 0;
+}
+
+/* Fast 32-bit XRGB8888 -> 24-bit packed BGR conversion (DWORD-padded strides supported).
+ * Reuses kwfex_z3e_convert_8888_to_24_v128 (gva_dual_cursor_t + i8x16.swizzle 4px->12B). */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_blit_32_to_24bpp_convert(
+    uint64_t dst24_va, int32_t d_stride,
+    uint64_t src32_va, int32_t s_stride,
+    int32_t w, int32_t h) {
+  return kwfex_z3e_convert_8888_to_24_v128(dst24_va, src32_va, w, h, d_stride, s_stride);
+}
+
+__attribute__((noinline))
+static uint64_t z3e_isqrt_u64(uint64_t n) {
+  if (n < 2u) return n;
+  uint64_t bit = UINT64_C(1) << 62;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  while (bit > n) bit >>= 2;
+  uint64_t res = 0;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  while (bit != 0u) {
+    if (n >= res + bit) {
+      n -= res + bit;
+      res = (res >> 1) + bit;
+    } else {
+      res >>= 1;
+    }
+    bit >>= 2;
+  }
+  return res;
+}
+
+/* Smooth radial gradient fill using exact integer isqrt (noinline SLP-guarded) +
+ * Q8 color lerp over hoisted 16-page write spans + atomic upfront 2D preflight. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_radial_gradient_32(
+    uint64_t dst_va, int32_t d_stride,
+    int32_t w, int32_t h, int32_t cx, int32_t cy, int32_t radius,
+    uint32_t inner_color, uint32_t outer_color) {
+  if (w <= 0 || h <= 0 || radius <= 0 || radius > 16777215 ||
+      (int64_t)w > (INT32_MAX / 4) || (d_stride & 3) != 0) return 2;
+  const int32_t prc = gva_preflight_rect_write(dst_va, (int64_t)d_stride, w * 4, h);
+  if (prc < 0) return prc;
+
+  const uint64_t r = (uint64_t)(uint32_t)radius;
+  const uint64_t r2 = (uint64_t)z3e_scalar_sq_i64((int64_t)radius);
+  const uint32_t ib = inner_color & 0xffu, ig = (inner_color >> 8) & 0xffu,
+                 ir = (inner_color >> 16) & 0xffu, ia = (inner_color >> 24) & 0xffu;
+  const uint32_t ob = outer_color & 0xffu, og = (outer_color >> 8) & 0xffu,
+                 or_ = (outer_color >> 16) & 0xffu, oa = (outer_color >> 24) & 0xffu;
+
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t y = 0; y < h; ++y) {
+    const uint64_t dy2 = (uint64_t)z3e_scalar_sq_i64((int64_t)y - (int64_t)cy);
+    uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    int32_t x = 0, rem_px = w;
+    #pragma clang loop vectorize(disable) unroll(disable)
+    while (rem_px > 0) {
+      const int32_t req = rem_px > 16384 ? 65536 : rem_px * 4;
+      uint64_t d_off = 0;
+      const int32_t dn = gva_ps_write_span(d_va, req, &d_off);
+      if (dn < 0) return dn;
+      if (dn < 4) return 1;
+      int32_t c_px = dn >> 2;
+      if (c_px > rem_px) c_px = rem_px;
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (int32_t k = 0; k < c_px; ++k) {
+        const uint64_t dx2 = (uint64_t)z3e_scalar_sq_i64((int64_t)(x + k) - (int64_t)cx);
+        uint32_t px;
+        if (dx2 >= r2 || dy2 >= r2 || dx2 + dy2 >= r2) {
+          px = outer_color;
+        } else {
+          const uint64_t d2 = dx2 + dy2;
+          if (d2 == 0u) {
+            px = inner_color;
+          } else {
+            uint32_t t = (uint32_t)(z3e_isqrt_u64(d2 << 16) / r);
+            if (t > 256u) t = 256u;
+            const uint32_t it = 256u - t;
+            const uint32_t b = (ib * it + ob * t) >> 8;
+            const uint32_t g = (ig * it + og * t) >> 8;
+            const uint32_t rc = (ir * it + or_ * t) >> 8;
+            const uint32_t a = (ia * it + oa * t) >> 8;
+            px = b | (g << 8) | (rc << 16) | (a << 24);
+          }
+        }
+        back_store_u32(d_off + (uint64_t)(k * 4), px);
+      }
+      x += c_px;
+      d_va += (uint64_t)(uint32_t)(c_px * 4);
+      rem_px -= c_px;
+    }
+  }
+  return 0;
+}
+
+__attribute__((noinline))
+static int32_t bezier_axis_eval_i32(
+    int64_t w0, int64_t w1, int64_t w2, int64_t w3,
+    int32_t a0, int32_t a1, int32_t a2, int32_t a3) {
+  const int64_t n = w0 * (int64_t)a0 + w1 * (int64_t)a1 + w2 * (int64_t)a2 + w3 * (int64_t)a3;
+  return (int32_t)((n + (n >= 0 ? 16384 : -16384)) / 32768);
+}
+
+__attribute__((noinline))
+static void bezier_eval_32_i64(
+    int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+    int32_t x2, int32_t y2, int32_t x3, int32_t y3,
+    int32_t bounds_w, int32_t bounds_h,
+    int32_t *px, int32_t *py, int32_t *out_bbox) {
+  int32_t min_x = bounds_w, max_x = -1, min_y = bounds_h, max_y = -1;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t i = 0; i <= 32; ++i) {
+    const int64_t t = (int64_t)i;
+    const int64_t u = (int64_t)(32 - i);
+    const int64_t w0 = u * u * u;
+    const int64_t w1 = 3 * u * u * t;
+    const int64_t w2 = 3 * u * t * t;
+    const int64_t w3 = t * t * t;
+    const int32_t ix = bezier_axis_eval_i32(w0, w1, w2, w3, x0, x1, x2, x3);
+    const int32_t iy = bezier_axis_eval_i32(w0, w1, w2, w3, y0, y1, y2, y3);
+    px[i] = ix;
+    py[i] = iy;
+    if (ix < min_x) min_x = ix;
+    if (ix > max_x) max_x = ix;
+    if (iy < min_y) min_y = iy;
+    if (iy > max_y) max_y = iy;
+  }
+  if (min_x < 0) min_x = 0;
+  if (min_y < 0) min_y = 0;
+  if (max_x >= bounds_w) max_x = bounds_w - 1;
+  if (max_y >= bounds_h) max_y = bounds_h - 1;
+  out_bbox[0] = min_x;
+  out_bbox[1] = min_y;
+  out_bbox[2] = max_x;
+  out_bbox[3] = max_y;
+}
+
+/* Clipped cubic Bezier curve stroke (fixed 32-step exact integer evaluation ->
+ * clipped Bresenham segments reusing kwfex_z3e_line_bresenham_32) with atomic 2D bbox preflight. */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_poly_bezier_stroke_32(
+    uint64_t dst_va, int32_t d_stride,
+    int32_t bounds_w, int32_t bounds_h,
+    int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+    int32_t x2, int32_t y2, int32_t x3, int32_t y3,
+    uint32_t color) {
+  if (bounds_w < 0 || bounds_h < 0 || (d_stride & 3) != 0) return 2;
+  if (bounds_w == 0 || bounds_h == 0) return 0;
+
+  int32_t px[33], py[33], bbox[4] = {0, 0, -1, -1};
+  bezier_eval_32_i64(x0, y0, x1, y1, x2, y2, x3, y3, bounds_w, bounds_h, px, py, bbox);
+  const int32_t min_x = bbox[0], min_y = bbox[1], max_x = bbox[2], max_y = bbox[3];
+  if (min_x > max_x || min_y > max_y) return 0;
+
+  const uint64_t bb_va = dst_va + (uint64_t)((int64_t)min_y * (int64_t)d_stride + (int64_t)min_x * 4);
+  const int32_t prc = gva_preflight_rect_write(bb_va, (int64_t)d_stride, (max_x - min_x + 1) * 4, (max_y - min_y + 1));
+  if (prc < 0) return prc;
+
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t i = 0; i < 32; ++i) {
+    const int32_t rc = kwfex_z3e_line_bresenham_32(
+        dst_va, d_stride, bounds_w, bounds_h, px[i], py[i], px[i + 1], py[i + 1], color);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
