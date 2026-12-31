@@ -1467,7 +1467,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     stats.reentrancyRejects++;
     throw new Error('reentrant dispatch rejected while a CPU binding is active');
   }
-  if ((op >>> 0) === 1 && address(a0) === C11_ATOMICS_COMMAND && atomicsModule)
+  if ((op >>> 0) === 1 && address(a0) === C11_ATOMICS_COMMAND && atomicModule)
     return dispatchC11Atomics(kernel, memory, cpu, a1, a2, a3, a5);
   if ((op >>> 0) === 1 && address(a0) === GROUP_E_COMMAND && groupEModule)
     return dispatchGroupE(kernel, memory, cpu, a1, a2, a3, a4);
