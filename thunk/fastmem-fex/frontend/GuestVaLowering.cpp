@@ -1567,7 +1567,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   // performs the original GuestVA accesses, so page-slice rejection preserves
   // COW, code-guard, alias, cross-page and fault-restart semantics.
   for (PHINode *Phi : Shape.Phis) {
-    while (Phi->getNumIncomingValues()) Phi->removeIncomingValue(0, false);
+    while (Phi->getNumIncomingValues()) Phi->removeIncomingValue(0u, false);
     Phi->addIncoming(StatePhis.lookup(Phi), SliceRequest);
   }
   auto *Latch = cast<BranchInst>(Header->getTerminator());
