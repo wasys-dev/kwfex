@@ -2530,3 +2530,209 @@ int32_t portable_ws_unmask_scalar_guestva(uint64_t dst_va, uint64_t src_va, int3
 int32_t portable_ws_unmask_v128_guestva(uint64_t dst_va, uint64_t src_va, int32_t len, uint32_t mask32) {
   return ws_unmask_impl(dst_va, src_va, len, mask32, 1);
 }
+
+/* ============================================================================
+ * Image / Computer Vision / Browser Canvas Primitives:
+ *   1. BT.601 RGBA -> u8 grayscale (4:1 narrowing, 16 px/iter pure SIMD128)
+ *   2. 3-tap [1, 2, 1] / 4 horizontal box/Gaussian blur (avgr_u + shuffle)
+ * ============================================================================ */
+/* Reuses existing avgr_u8(uint32_t, uint32_t) above. */
+
+static int32_t read_u8_gva(uint64_t va, uint8_t *out) {
+  uint64_t ro = 0;
+  if (kwfex_raw_page_slice_read(va, 1, &ro) <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+  *out = (uint8_t)kwfex_back_load_u8(ro);
+  return KWFEX_GVA_ST_OK;
+}
+
+#ifdef __wasm_simd128__
+static v128_t rgba8_to_y16_v128(v128_t p0, v128_t p1,
+                                v128_t wR, v128_t wG, v128_t wB, v128_t c128) {
+  v128_t r8 = wasm_i8x16_shuffle(p0, p1, 0, 4, 8, 12, 16, 20, 24, 28, 0, 0, 0, 0, 0, 0, 0, 0);
+  v128_t g8 = wasm_i8x16_shuffle(p0, p1, 1, 5, 9, 13, 17, 21, 25, 29, 0, 0, 0, 0, 0, 0, 0, 0);
+  v128_t b8 = wasm_i8x16_shuffle(p0, p1, 2, 6, 10, 14, 18, 22, 26, 30, 0, 0, 0, 0, 0, 0, 0, 0);
+  v128_t r16 = wasm_u16x8_extend_low_u8x16(r8);
+  v128_t g16 = wasm_u16x8_extend_low_u8x16(g8);
+  v128_t b16 = wasm_u16x8_extend_low_u8x16(b8);
+  v128_t sum = wasm_i16x8_add(
+    wasm_i16x8_add(wasm_i16x8_mul(r16, wR), wasm_i16x8_mul(g16, wG)),
+    wasm_i16x8_add(wasm_i16x8_mul(b16, wB), c128));
+  return wasm_u16x8_shr(sum, 8);
+}
+#endif
+
+static int32_t rgba_to_gray_impl(uint64_t dst_va, uint64_t src_va,
+                                 int32_t pixel_count, int32_t use_simd) {
+  if (pixel_count < 0 || pixel_count > 0x1fffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  if (pixel_count == 0) return KWFEX_GVA_ST_OK;
+  uint64_t dst_bytes = (uint64_t)(uint32_t)pixel_count;
+  uint64_t src_bytes = dst_bytes * 4u;
+  int32_t pf = kwfex_raw_preflight_write_span(dst_va, dst_bytes);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src_va, src_bytes);
+  if (pf != 0) return pf;
+
+  int32_t rem_px = pixel_count;
+  uint64_t cd = dst_va, cs = src_va;
+  uint64_t offs[2] = { 0, 0 };
+#ifdef __wasm_simd128__
+  v128_t wR = wasm_i16x8_splat(77);
+  v128_t wG = wasm_i16x8_splat(150);
+  v128_t wB = wasm_i16x8_splat(29);
+  v128_t c128 = wasm_i16x8_splat(128);
+#endif
+
+  while (rem_px > 0) {
+    int32_t ask = rem_px > 8192 ? 32768 : (rem_px * 4);
+    int32_t n = kwfex_raw_page_slice_rw_span(cd, cs, ask, offs);
+    if (n <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+    int32_t px_chunk = n >> 2;
+    if (px_chunk == 0) {
+      /* Split 4-byte pixel right across a page boundary. */
+      uint8_t r = 0, g = 0, b = 0;
+      if (read_u8_gva(cs, &r) != 0 ||
+          read_u8_gva(cs + 1u, &g) != 0 ||
+          read_u8_gva(cs + 2u, &b) != 0) {
+        return -KWFEX_GVA_ST_UNMAPPED;
+      }
+      uint64_t wo = 0;
+      if (kwfex_raw_page_slice_write(cd, 1, &wo) <= 0) return -KWFEX_GVA_ST_COW_RO;
+      kwfex_back_store_u8(wo, (77u * r + 150u * g + 29u * b + 128u) >> 8);
+      cd += 1u;
+      cs += 4u;
+      rem_px -= 1;
+      continue;
+    }
+
+    int32_t i = 0;
+#ifdef __wasm_simd128__
+    if (use_simd) {
+      while (i + 16 <= px_chunk) {
+        uint64_t s = offs[1] + (uint64_t)(uint32_t)(i * 4);
+        v128_t y_lo = rgba8_to_y16_v128(kwfex_back_load_v128(s),
+                                        kwfex_back_load_v128(s + 16u),
+                                        wR, wG, wB, c128);
+        v128_t y_hi = rgba8_to_y16_v128(kwfex_back_load_v128(s + 32u),
+                                        kwfex_back_load_v128(s + 48u),
+                                        wR, wG, wB, c128);
+        kwfex_back_store_v128(offs[0] + (uint64_t)(uint32_t)i,
+                              wasm_u8x16_narrow_i16x8(y_lo, y_hi));
+        i += 16;
+      }
+    }
+#else
+    (void)use_simd;
+#endif
+    while (i < px_chunk) {
+      uint64_t s = offs[1] + (uint64_t)(uint32_t)(i * 4);
+      uint32_t r = kwfex_back_load_u8(s);
+      uint32_t g = kwfex_back_load_u8(s + 1u);
+      uint32_t b = kwfex_back_load_u8(s + 2u);
+      kwfex_back_store_u8(offs[0] + (uint64_t)(uint32_t)i,
+                          (77u * r + 150u * g + 29u * b + 128u) >> 8);
+      i++;
+    }
+    cd += (uint64_t)(uint32_t)px_chunk;
+    cs += (uint64_t)(uint32_t)(px_chunk * 4);
+    rem_px -= px_chunk;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_rgba_to_gray_scalar_guestva(uint64_t dst_va, uint64_t src_va, int32_t pixel_count) {
+  return rgba_to_gray_impl(dst_va, src_va, pixel_count, 0);
+}
+
+int32_t portable_rgba_to_gray_v128_guestva(uint64_t dst_va, uint64_t src_va, int32_t pixel_count) {
+  return rgba_to_gray_impl(dst_va, src_va, pixel_count, 1);
+}
+
+/* 3-tap horizontal [1, 2, 1] / 4 blur: avgr_u(avgr_u(L, R), C), clamp-to-edge.
+ * SIMD128 slides 3-vector window with wasm_i8x16_shuffle + wasm_u8x16_avgr. */
+static int32_t box_blur_1d_u8_impl(uint64_t dst_va, uint64_t src_va,
+                                   int32_t len, int32_t use_simd) {
+  if (len < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (len == 0) return KWFEX_GVA_ST_OK;
+  uint64_t ulen = (uint64_t)(uint32_t)len;
+  int32_t pf = kwfex_raw_preflight_write_span(dst_va, ulen);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src_va, ulen);
+  if (pf != 0) return pf;
+
+  uint64_t pos = 0;
+  int32_t rem = len;
+  uint64_t cd = dst_va, cs = src_va;
+  uint64_t offs[2] = { 0, 0 };
+
+  while (rem > 0) {
+    /* Validate span BEFORE any separate neighbor read so alias reject yields hits=0, misses>0. */
+    int32_t n = kwfex_raw_page_slice_rw_span(cd, cs, rem, offs);
+    if (n <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+    int32_t i = 0;
+    int32_t simd_start = n;
+#ifdef __wasm_simd128__
+    if (use_simd && n >= 48) simd_start = 16;
+#else
+    (void)use_simd;
+#endif
+    while (i < simd_start) {
+      uint64_t g = pos + (uint64_t)(uint32_t)i;
+      uint8_t c = (uint8_t)kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)i);
+      uint8_t l = c, r = c;
+      if (i > 0) {
+        l = (uint8_t)kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)(i - 1));
+      } else if (g > 0) {
+        if (read_u8_gva(src_va + g - 1u, &l) != 0) return -KWFEX_GVA_ST_UNMAPPED;
+      }
+      if (i + 1 < n) {
+        r = (uint8_t)kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)(i + 1));
+      } else if (g + 1u < ulen) {
+        if (read_u8_gva(src_va + g + 1u, &r) != 0) return -KWFEX_GVA_ST_UNMAPPED;
+      }
+      kwfex_back_store_u8(offs[0] + (uint64_t)(uint32_t)i, avgr_u8(avgr_u8(l, r), c));
+      i++;
+    }
+#ifdef __wasm_simd128__
+    if (use_simd && n >= 48) {
+      v128_t v_prev = kwfex_back_load_v128(offs[1]);
+      v128_t v_cur  = kwfex_back_load_v128(offs[1] + 16u);
+      while (i + 32 <= n) {
+        v128_t v_next = kwfex_back_load_v128(offs[1] + (uint64_t)(uint32_t)i + 16u);
+        v128_t left  = wasm_i8x16_shuffle(v_prev, v_cur, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+        v128_t right = wasm_i8x16_shuffle(v_cur, v_next,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15, 16);
+        v128_t out = wasm_u8x16_avgr(wasm_u8x16_avgr(left, right), v_cur);
+        kwfex_back_store_v128(offs[0] + (uint64_t)(uint32_t)i, out);
+        v_prev = v_cur;
+        v_cur = v_next;
+        i += 16;
+      }
+      while (i < n) {
+        uint64_t g = pos + (uint64_t)(uint32_t)i;
+        uint8_t c = (uint8_t)kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)i);
+        uint8_t l = (uint8_t)kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)(i - 1));
+        uint8_t r = c;
+        if (i + 1 < n) {
+          r = (uint8_t)kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)(i + 1));
+        } else if (g + 1u < ulen) {
+          if (read_u8_gva(src_va + g + 1u, &r) != 0) return -KWFEX_GVA_ST_UNMAPPED;
+        }
+        kwfex_back_store_u8(offs[0] + (uint64_t)(uint32_t)i, avgr_u8(avgr_u8(l, r), c));
+        i++;
+      }
+    }
+#endif
+    cd += (uint64_t)(uint32_t)n;
+    cs += (uint64_t)(uint32_t)n;
+    pos += (uint64_t)(uint32_t)n;
+    rem -= n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_box_blur_1d_u8_scalar_guestva(uint64_t dst_va, uint64_t src_va, int32_t len) {
+  return box_blur_1d_u8_impl(dst_va, src_va, len, 0);
+}
+
+int32_t portable_box_blur_1d_u8_v128_guestva(uint64_t dst_va, uint64_t src_va, int32_t len) {
+  return box_blur_1d_u8_impl(dst_va, src_va, len, 1);
+}

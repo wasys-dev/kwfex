@@ -1141,6 +1141,84 @@ for (const [label, layout, isMem64] of variants) {
   const wsV128 = measure(() => ex.portable_ws_unmask_v128_guestva(vaTxtDst, vaTxtSrc, txtLen, wsMask), 15, 60);
   ex.kwfex_inline_unbind_tlb();
 
+  /* 17. Image / Canvas Primitives: BT.601 RGBA->u8 grayscale (4:1) & 3-tap [1,2,1]/4 horizontal blur. */
+  const grayPxCount = 32768;
+  const rgbaSrcBuf = new Uint8Array(grayPxCount * 4);
+  for (let i = 0; i < rgbaSrcBuf.length; i++) rgbaSrcBuf[i] = (i * 53 + (i >> 5) * 19 + 11) & 0xff;
+  const grayExp = new Uint8Array(grayPxCount);
+  for (let i = 0; i < grayPxCount; i++) {
+    const r = rgbaSrcBuf[i * 4], g = rgbaSrcBuf[i * 4 + 1], b = rgbaSrcBuf[i * 4 + 2];
+    grayExp[i] = (77 * r + 150 * g + 29 * b + 128) >> 8;
+  }
+  h.writeBytes(vaPngImg, rgbaSrcBuf);
+  for (const n of [0, 1, 3, 7, 15, 16, 17, 31, 32, 33, 131, grayPxCount]) {
+    ok(ex.portable_rgba_to_gray_v128_guestva(vaTxtDst, vaPngImg, n) === 0 &&
+       Buffer.compare(h.readBytes(vaTxtDst, n), grayExp.subarray(0, n)) === 0,
+      `${label}: rgba_to_gray_v128 len=${n} exact`);
+  }
+  ok(ex.portable_rgba_to_gray_scalar_guestva(vaTxtDst, vaPngImg, grayPxCount) === 0 &&
+     Buffer.compare(h.readBytes(vaTxtDst, grayPxCount), grayExp) === 0,
+    `${label}: rgba_to_gray_scalar 32K px exact`);
+  h.writeBytes(vaUtfStr + 4094n, rgbaSrcBuf.subarray(0, 131 * 4));
+  ok(ex.portable_rgba_to_gray_v128_guestva(vaTxtDst, vaUtfStr + 4094n, 131) === 0 &&
+     Buffer.compare(h.readBytes(vaTxtDst, 131), grayExp.subarray(0, 131)) === 0,
+    `${label}: rgba_to_gray_v128 mid-pixel page-split +4094 exact`);
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_rgba_to_gray_v128_guestva(vaPngImg + 4n, vaPngImg, 64) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: rgba_to_gray_v128 alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_rgba_to_gray_v128_guestva(vaSetCow, vaPngImg, 4 * 4096) === -5 &&
+     ex.portable_rgba_to_gray_v128_guestva(vaSetCode, vaPngImg, 3 * 4096) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: rgba_to_gray_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  /* 17b. 3-tap [1, 2, 1] / 4 horizontal box blur: avgr(avgr(L, R), C), clamp-to-edge. */
+  const avgrBlur = (a, b) => (a + b + 1) >> 1;
+  const blur1dRef = (src) => {
+    const out = new Uint8Array(src.length);
+    for (let i = 0; i < src.length; i++) {
+      const c = src[i];
+      const l = i > 0 ? src[i - 1] : c;
+      const r = i + 1 < src.length ? src[i + 1] : c;
+      out[i] = avgrBlur(avgrBlur(l, r), c);
+    }
+    return out;
+  };
+  h.writeBytes(vaTxtSrc, encSrc);
+  for (const n of [0, 1, 2, 3, 15, 16, 17, 31, 47, 48, 49, 64, 131, txtLen]) {
+    const bExp = blur1dRef(encSrc.subarray(0, n));
+    ok(ex.portable_box_blur_1d_u8_v128_guestva(vaTxtDst, vaTxtSrc, n) === 0 &&
+       Buffer.compare(h.readBytes(vaTxtDst, n), bExp) === 0,
+      `${label}: box_blur_1d_u8_v128 len=${n} exact`);
+  }
+  const blurExp32k = blur1dRef(encSrc);
+  ok(ex.portable_box_blur_1d_u8_scalar_guestva(vaTxtDst, vaTxtSrc, txtLen) === 0 &&
+     Buffer.compare(h.readBytes(vaTxtDst, txtLen), blurExp32k) === 0,
+    `${label}: box_blur_1d_u8_scalar 32 KiB exact`);
+  h.writeBytes(vaUtfStr + 4090n, encSrc.subarray(0, 131));
+  ok(ex.portable_box_blur_1d_u8_v128_guestva(vaTxtDst + 4090n, vaUtfStr + 4090n, 131) === 0 &&
+     Buffer.compare(h.readBytes(vaTxtDst + 4090n, 131), blur1dRef(encSrc.subarray(0, 131))) === 0,
+    `${label}: box_blur_1d_u8_v128 dual page-split +4090 exact`);
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_box_blur_1d_u8_v128_guestva(vaTxtDst + 4n, vaTxtDst, 64) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: box_blur_1d_u8_v128 alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_box_blur_1d_u8_v128_guestva(vaSetCow, vaTxtSrc, 4 * 4096) === -5 &&
+     ex.portable_box_blur_1d_u8_v128_guestva(vaSetCode, vaTxtSrc, 3 * 4096) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: box_blur_1d_u8_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const grayScalar = measure(() => ex.portable_rgba_to_gray_scalar_guestva(vaTxtDst, vaPngImg, grayPxCount), 15, 60);
+  const grayV128 = measure(() => ex.portable_rgba_to_gray_v128_guestva(vaTxtDst, vaPngImg, grayPxCount), 15, 60);
+  const blurScalar = measure(() => ex.portable_box_blur_1d_u8_scalar_guestva(vaTxtDst, vaTxtSrc, txtLen), 15, 60);
+  const blurV128 = measure(() => ex.portable_box_blur_1d_u8_v128_guestva(vaTxtDst, vaTxtSrc, txtLen), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -1167,6 +1245,8 @@ for (const [label, layout, isMem64] of variants) {
     bitmapPopcnt_64k: { scalar: bmScalar, v128: bmV128, speedup: Number((bmScalar.medianUs / bmV128.medianUs).toFixed(2)) },
     sha256_32k: sha32k,
     wsUnmask_32k: { scalar: wsScalar, v128: wsV128, speedup: Number((wsScalar.medianUs / wsV128.medianUs).toFixed(2)) },
+    rgbaToGray_32kpx: { scalar: grayScalar, v128: grayV128, speedup: Number((grayScalar.medianUs / grayV128.medianUs).toFixed(2)) },
+    boxBlur1d_32k: { scalar: blurScalar, v128: blurV128, speedup: Number((blurScalar.medianUs / blurV128.medianUs).toFixed(2)) },
   };
 }
 
@@ -1178,4 +1258,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} sha256_32k=${summary.up64.sha256_32k.medianUs}us/${summary.up32.sha256_32k.medianUs}us ws_unmask_32k=${summary.up64.wsUnmask_32k.speedup}x/${summary.up32.wsUnmask_32k.speedup}x chacha20_32k=${summary.up64.chacha20_32k.speedup}x/${summary.up32.chacha20_32k.speedup}x popcnt_64k=${summary.up64.bitmapPopcnt_64k.speedup}x/${summary.up32.bitmapPopcnt_64k.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} gray_32kpx=${summary.up64.rgbaToGray_32kpx.speedup}x/${summary.up32.rgbaToGray_32kpx.speedup}x blur1d_32k=${summary.up64.boxBlur1d_32k.speedup}x/${summary.up32.boxBlur1d_32k.speedup}x sha256_32k=${summary.up64.sha256_32k.medianUs}us/${summary.up32.sha256_32k.medianUs}us ws_unmask_32k=${summary.up64.wsUnmask_32k.speedup}x/${summary.up32.wsUnmask_32k.speedup}x imports=12 fail_closed=true`);
