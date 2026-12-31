@@ -25,6 +25,7 @@ import {
   createWineBlendWasmHost,
 } from "./wine_win32u_wasm_host.mjs";
 
+export const KWFEX_WINE_BLEND_FLAG_FASTMEM = 1;
 export const KWFEX_WINE_FM_PERM_READ = 1;
 export const KWFEX_WINE_FM_PERM_WRITE = 2;
 export const KWFEX_WINE_FM_PERM_COWRO = 4;

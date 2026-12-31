@@ -10,7 +10,6 @@ import { readFileSync, writeFileSync } from "node:fs";
 import {
   KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
   KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED,
-  KWFEX_WINE_BLEND_FLAG_FASTMEM,
   KWFEX_WINE_BLEND_MAGIC,
   KWFEX_WINE_BLEND_OK,
   KWFEX_WINE_BLEND_VERSION,
@@ -19,6 +18,7 @@ import {
   createWineBlendWasmHost,
 } from "./wine_win32u_wasm_host.mjs";
 import {
+  KWFEX_WINE_BLEND_FLAG_FASTMEM,
   KWFEX_WINE_FM_PERM_COWRO,
   KWFEX_WINE_FM_PERM_READ,
   KWFEX_WINE_FM_PERM_WRITE,
