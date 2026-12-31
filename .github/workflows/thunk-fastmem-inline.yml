@@ -368,6 +368,9 @@ jobs:
             --export=portable_png_encode_lto_guestva \
             --export=portable_delta_varint_lto_guestva \
             --export=portable_sgemm64_v128_guestva \
+            --export=portable_alpha8_blend_v32_guestva \
+            --export=portable_rgba_to_gray8_v32_guestva \
+            --export=portable_ed25519_verify_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -729,6 +732,33 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/pngenc-deltavarint-sgemm-lto-report.json | tee out/pngenc-deltavarint-sgemm-lto-summary.txt
           cat out/pngenc-deltavarint-sgemm-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_backing_v32_alpha8_ed25519.mjs
+          node thunk/fastmem-fex/inline/test_backing_v32_alpha8_ed25519.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/backing-v32-alpha8-ed25519-report.json | tee out/backing-v32-alpha8-ed25519-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_v32_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_v32_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/backing_v32_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/backing_v32_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/backing_v32_mode_d_up32_shared.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/backing_v32_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/backing_v32_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/backing_v32_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/backing_v32_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/backing_v32_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            grep -qE 'v128\.load32_zero' "$wat" || { echo "FAIL: missing v128.load32_zero in $wat"; exit 1; }
+            grep -qE 'v128\.store32_lane' "$wat" || { echo "FAIL: missing v128.store32_lane in $wat"; exit 1; }
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          echo "PASS: backing_v32 WAT verified v128.load32_zero + v128.store32_lane (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/backing-v32-alpha8-ed25519-summary.txt
+          cat out/backing-v32-alpha8-ed25519-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
