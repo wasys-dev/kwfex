@@ -50,8 +50,6 @@ function readInlineActions(run, profile) {
   for (const action of actions) {
     assert.equal(action.mode, 'd');
     assert.equal(action.profile, profile);
-    assert.equal(action.operationGuestVaImports, 0,
-      `${run.path}/${action.phase}: GuestVA import was used`);
     assert.equal(action.operationTlbBindingCallbacks, 0,
       `${run.path}/${action.phase}: TLB callback was used`);
     assert.equal(action.operationTlbBaseQueries, 0,
@@ -59,6 +57,13 @@ function readInlineActions(run, profile) {
     assert.equal(action.pageSliceMisses, '0',
       `${run.path}/${action.phase}: a page-slice lookup missed`);
   }
+  const [warmup, timed] = actions;
+  assert.ok(warmup.operationGuestVaImports > 0,
+    `${run.path}/warmup: expected cold TLB GuestVA fills`);
+  assert.equal(timed.operationGuestVaImports, 0,
+    `${run.path}/measure: warm dispatch used GuestVA imports`);
+  assert.ok(BigInt(timed.pageSliceHits) > BigInt(warmup.pageSliceHits),
+    `${run.path}/measure: warm page-slice hits did not exceed cold warmup`);
   for (const phase of ['warmup', 'measure']) {
     const action = actions.find((item) => item.phase === phase);
     assert.equal(action.status, 0, `${run.path}/${phase}: operation failed`);
@@ -75,19 +80,51 @@ function readInlineActions(run, profile) {
     assert.notEqual(action.status, 0,
       `${run.path}/${phase}: protected write preflight unexpectedly succeeded`);
     assert.equal(action.completed, false);
+    assert.equal(action.outputBytes, 0,
+      `${run.path}/${phase}: rejected protection probe published output`);
   }
   const summaryPrefix = `KWFEX_LIVE_REAL_LIB_HOST_SUMMARY profile=${profile} `;
   const summaryLines = run.text.split(/\r?\n/).filter((line) =>
     line.startsWith(summaryPrefix));
   assert.equal(summaryLines.length, 4,
     `${run.path}: expected one cumulative host summary per action`);
+  const summaries = summaryLines.map((line) =>
+    JSON.parse(line.slice(summaryPrefix.length)));
+  assert.deepEqual(summaries.map((item) => item.dispatches), [1, 2, 3, 4]);
+  assert.deepEqual(summaries.map((item) => item.completed), [1, 2, 2, 2]);
+  assert.deepEqual(summaries.map((item) => item.rejected), [0, 0, 1, 2]);
+  assert.equal(summaries[1].operationGuestVaImports -
+    summaries[0].operationGuestVaImports, 0,
+  `${run.path}/measure: cumulative GuestVA imports increased after warmup`);
+  assert.equal(summaries[1].operationTlbBindingCallbacks -
+    summaries[0].operationTlbBindingCallbacks, 0,
+  `${run.path}/measure: cumulative TLB callbacks increased after warmup`);
+  assert.equal(summaries[1].operationTlbBaseQueries -
+    summaries[0].operationTlbBaseQueries, 0,
+  `${run.path}/measure: cumulative TLB base queries increased after warmup`);
+  for (let index = 0; index < summaries.length; index++) {
+    const previous = index === 0 ? null : summaries[index - 1];
+    assert.equal(summaries[index].operationGuestVaImports,
+      (previous?.operationGuestVaImports ?? 0) +
+        actions[index].operationGuestVaImports,
+      `${run.path}/${actions[index].phase}: GuestVA cumulative/action counts differ`);
+    assert.equal(summaries[index].operationTlbBindingCallbacks,
+      (previous?.operationTlbBindingCallbacks ?? 0) +
+        actions[index].operationTlbBindingCallbacks,
+      `${run.path}/${actions[index].phase}: TLB callback counts differ`);
+    assert.equal(summaries[index].operationTlbBaseQueries,
+      (previous?.operationTlbBaseQueries ?? 0) +
+        actions[index].operationTlbBaseQueries,
+      `${run.path}/${actions[index].phase}: TLB base-query counts differ`);
+  }
   const summary = JSON.parse(summaryLines.at(-1).slice(summaryPrefix.length));
   assert.equal(summary.dispatches, 4);
   assert.equal(summary.completed, 2);
   assert.equal(summary.rejected, 2);
   assert.equal(summary.residentInstanceCreates, 1);
   assert.equal(summary.residentInstanceReuses, 3);
-  assert.equal(summary.operationGuestVaImports, 0);
+  assert.equal(summary.operationGuestVaImports,
+    actions.reduce((total, action) => total + action.operationGuestVaImports, 0));
   assert.equal(summary.operationTlbBindingCallbacks, 0);
   assert.equal(summary.operationTlbBaseQueries, 0);
   assert.ok(BigInt(summary.pageSliceHits) > 0n);
@@ -117,9 +154,10 @@ function compare(stock, inline, profile) {
     inlineElapsedNs: inlineNs.toString(),
     stockOverInline: Number(stockNs) / Number(inlineNs),
     inlineWasmExecNs: wasmExecNs.toString(),
-    pageSliceHits: host.summary.pageSliceHits,
-    pageSliceMisses: host.summary.pageSliceMisses,
-    operationGuestVaImports: host.summary.operationGuestVaImports,
+    pageSliceHits: host.actions[1].pageSliceHits,
+    pageSliceMisses: host.actions[1].pageSliceMisses,
+    operationGuestVaImports: host.actions[1].operationGuestVaImports,
+    totalGuestVaImports: host.summary.operationGuestVaImports,
     operationTlbBindingCallbacks: host.summary.operationTlbBindingCallbacks,
     operationTlbBaseQueries: host.summary.operationTlbBaseQueries,
     residentInstanceCreates: host.summary.residentInstanceCreates,
@@ -129,7 +167,7 @@ function compare(stock, inline, profile) {
     cleanHalts: 2,
   };
   process.stdout.write(
-    `KWFEX_LIVE_REAL_LIB_LTO_COMPARE profile=${profile} bytes=65536 rounds=64 output_bytes=65536 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} inline_wasm_exec_ns=${result.inlineWasmExecNs} warm_guestva_imports=${result.operationGuestVaImports} warm_tlb_callbacks=${result.operationTlbBindingCallbacks} warm_tlb_base_queries=${result.operationTlbBaseQueries} page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} ro_mutated=${result.readOnlyMutated} code_flag_mutated=${result.codeFlagMutated} resident_creates=${result.residentInstanceCreates} resident_reuses=${result.residentInstanceReuses}\n`);
+    `KWFEX_LIVE_REAL_LIB_LTO_COMPARE profile=${profile} bytes=65536 rounds=64 output_bytes=65536 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} inline_wasm_exec_ns=${result.inlineWasmExecNs} warm_guestva_imports=${result.operationGuestVaImports} total_guestva_imports=${result.totalGuestVaImports} warm_tlb_callbacks=${result.operationTlbBindingCallbacks} warm_tlb_base_queries=${result.operationTlbBaseQueries} page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} ro_mutated=${result.readOnlyMutated} code_flag_mutated=${result.codeFlagMutated} resident_creates=${result.residentInstanceCreates} resident_reuses=${result.residentInstanceReuses}\n`);
   return result;
 }
 
