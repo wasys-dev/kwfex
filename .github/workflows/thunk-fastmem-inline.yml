@@ -290,6 +290,9 @@ jobs:
             --export=portable_mat4_transform_vec4_batch_guestva \
             --export=portable_biquad_iir_stereo_f32_guestva \
             --export=portable_lockfree_ring_enqueue_dequeue_guestva \
+            --export=portable_resample_stereo_f32_guestva \
+            --export=portable_f32_gain_to_s16_guestva \
+            --export=portable_audio_dsp_fused_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -464,6 +467,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/engine-dsp-ring-report.json | tee out/engine-dsp-ring-summary.txt
           cat out/engine-dsp-ring-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_audio_lto_base64.mjs
+          node thunk/fastmem-fex/inline/test_audio_lto_base64.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/audio-lto-base64-report.json | tee out/audio-lto-base64-summary.txt
+          cat out/audio-lto-base64-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat

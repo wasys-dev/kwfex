@@ -4968,3 +4968,208 @@ int32_t portable_lockfree_ring_enqueue_dequeue_guestva(
       (rc = kwfex_gva_atomic_load_u32(ring_va + 12u, out_empty_misses)) != 0) return rc;
   return KWFEX_GVA_ST_OK;
 }
+
+/* ============================================================================
+ * Zero-Copy 3-Stage Fused Audio DSP LTO Pipeline (Z3_AUDIO_LTO_BASE64_CHECK):
+ *   Stage 1: linear_resample_stereo_f32 (44.1 kHz -> 48 kHz)
+ *   Stage 2: biquad_iir_stereo_f32 (exact L/R order)
+ *   Stage 3: gain + saturating f32 -> s16
+ *   Fused variant streams 128-frame strips through a 1 KiB private L1 buffer,
+ *   eliminating BOTH intermediate GuestVA f32 buffers + 2 thunk crossings.
+ * ============================================================================ */
+static int32_t read_stereo_frame_checked(uint64_t base_va, int32_t idx, float out[2]) {
+  uint8_t b[8];
+  int32_t rc = gva_read_bytes_checked(base_va + (uint64_t)(uint32_t)idx * 8u, b, 8);
+  if (rc != 0) return rc;
+  out[0] = bits_to_f32((uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24));
+  out[1] = bits_to_f32((uint32_t)b[4] | ((uint32_t)b[5] << 8) | ((uint32_t)b[6] << 16) | ((uint32_t)b[7] << 24));
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_resample_stereo_f32_guestva(
+    uint64_t dst_va, int32_t dst_frames, uint64_t src_va, int32_t src_frames) {
+  if (dst_frames < 0 || src_frames < 0 || dst_frames > 0x0fffffff || src_frames > 0x0fffffff) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  if (dst_frames == 0) return KWFEX_GVA_ST_OK;
+  if (src_frames == 0) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)(uint32_t)dst_frames * 8u);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src_va, (uint64_t)(uint32_t)src_frames * 8u);
+  if (pf != 0) return pf;
+
+  const float inv48k = 1.0f / 48000.0f;
+  uint64_t d_cur = dst_va, d_off = 0;
+  int32_t d_rem = 0;
+  for (int32_t i = 0; i < dst_frames; i++) {
+    uint64_t pos = (uint64_t)(uint32_t)i * 44100u;
+    int32_t idx0 = (int32_t)(pos / 48000u);
+    if (idx0 >= src_frames) idx0 = src_frames - 1;
+    int32_t idx1 = (idx0 + 1 < src_frames) ? (idx0 + 1) : idx0;
+    float frac = (float)(pos % 48000u) * inv48k;
+    float f0[2], f1[2], o[2];
+    int32_t rc = read_stereo_frame_checked(src_va, idx0, f0);
+    if (rc != 0) return rc;
+    rc = read_stereo_frame_checked(src_va, idx1, f1);
+    if (rc != 0) return rc;
+    o[0] = f0[0] + (f1[0] - f0[0]) * frac;
+    o[1] = f0[1] + (f1[1] - f0[1]) * frac;
+    if (d_rem < 8) {
+      int32_t nd = kwfex_raw_page_slice_write_span(d_cur, (dst_frames - i) * 8, &d_off);
+      if (nd <= 0) return -KWFEX_GVA_ST_COW_RO;
+      d_rem = nd;
+    }
+    if (d_rem >= 8) {
+      kwfex_back_store_u32(d_off, f32_to_bits(o[0]));
+      kwfex_back_store_u32(d_off + 4u, f32_to_bits(o[1]));
+      d_off += 8u; d_rem -= 8;
+    } else {
+      rc = gva_write_bytes_checked(d_cur, (const uint8_t *)o, 8);
+      if (rc != 0) return rc;
+      d_rem = 0;
+    }
+    d_cur += 8u;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_f32_gain_to_s16_guestva(
+    uint64_t dst_s16_va, uint64_t src_f32_va, int32_t frames, float gain) {
+  if (frames < 0 || frames > 0x0fffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  if (frames == 0) return KWFEX_GVA_ST_OK;
+  int32_t pf = kwfex_raw_preflight_write_span(dst_s16_va, (uint64_t)(uint32_t)frames * 4u);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src_f32_va, (uint64_t)(uint32_t)frames * 8u);
+  if (pf != 0) return pf;
+
+  float scale = gain * 32767.0f;
+  uint64_t s_cur = src_f32_va, s_off = 0, d_cur = dst_s16_va, d_off = 0;
+  int32_t s_rem = 0, d_rem = 0;
+  for (int32_t i = 0; i < frames; i++) {
+    if (s_rem < 8) {
+      int32_t ns = kwfex_raw_page_slice_read_span(s_cur, (frames - i) * 8, &s_off);
+      if (ns <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+      s_rem = ns;
+    }
+    float fl, fr;
+    if (s_rem >= 8) {
+      fl = bits_to_f32(kwfex_back_load_u32(s_off));
+      fr = bits_to_f32(kwfex_back_load_u32(s_off + 4u));
+      s_off += 8u; s_rem -= 8;
+    } else {
+      float f2[2];
+      int32_t rc = read_stereo_frame_checked(s_cur, 0, f2);
+      if (rc != 0) return rc;
+      fl = f2[0]; fr = f2[1]; s_rem = 0;
+    }
+    s_cur += 8u;
+    int32_t ql = pcm_sat_s16(fl * scale);
+    int32_t qr = pcm_sat_s16(fr * scale);
+    if (d_rem < 4) {
+      int32_t nd = kwfex_raw_page_slice_write_span(d_cur, (frames - i) * 4, &d_off);
+      if (nd <= 0) return -KWFEX_GVA_ST_COW_RO;
+      d_rem = nd;
+    }
+    if (d_rem >= 4) {
+      kwfex_back_store_u16(d_off, (uint32_t)(ql & 0xffff));
+      kwfex_back_store_u16(d_off + 2u, (uint32_t)(qr & 0xffff));
+      d_off += 4u; d_rem -= 4;
+    } else {
+      uint8_t b4[4] = { (uint8_t)ql, (uint8_t)(ql >> 8), (uint8_t)qr, (uint8_t)(qr >> 8) };
+      int32_t rc = gva_write_bytes_checked(d_cur, b4, 4);
+      if (rc != 0) return rc;
+      d_rem = 0;
+    }
+    d_cur += 4u;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_audio_dsp_fused_guestva(
+    uint64_t dst_s16_va, int32_t dst_frames,
+    uint64_t src_f32_va, int32_t src_frames,
+    uint64_t coeffs_va, float gain) {
+  if (dst_frames < 0 || src_frames < 0 || dst_frames > 0x0fffffff || src_frames > 0x0fffffff) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  if (dst_frames == 0) return KWFEX_GVA_ST_OK;
+  if (src_frames == 0) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t pf = kwfex_raw_preflight_write_span(dst_s16_va, (uint64_t)(uint32_t)dst_frames * 4u);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(src_f32_va, (uint64_t)(uint32_t)src_frames * 8u);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(coeffs_va, 20u);
+  if (pf != 0) return pf;
+
+  float cf[5];
+  int32_t rc = gva_read_bytes_checked(coeffs_va, (uint8_t *)cf, 20);
+  if (rc != 0) return rc;
+  float b0 = cf[0], b1 = cf[1], b2 = cf[2], a1 = cf[3], a2 = cf[4];
+  float sx1[2] = { 0.0f, 0.0f }, sx2[2] = { 0.0f, 0.0f };
+  float sy1[2] = { 0.0f, 0.0f }, sy2[2] = { 0.0f, 0.0f };
+  const float inv48k = 1.0f / 48000.0f;
+  const float scale = gain * 32767.0f;
+
+  /* 128-frame private L1 scratch strip (zero GuestVA intermediate buffers!). */
+  _Alignas(16) int16_t strip_s16[128 * 2];
+  uint64_t s_cur = src_f32_va, s_off = 0;
+  int32_t s_span_start = 0, s_span_frames = 0;
+  uint64_t d_cur = dst_s16_va, d_off = 0;
+  int32_t d_rem = 0;
+
+  for (int32_t base = 0; base < dst_frames; base += 128) {
+    int32_t chunk = (dst_frames - base) < 128 ? (dst_frames - base) : 128;
+    for (int32_t k = 0; k < chunk; k++) {
+      int32_t i = base + k;
+      uint64_t pos = (uint64_t)(uint32_t)i * 44100u;
+      int32_t idx0 = (int32_t)(pos / 48000u);
+      if (idx0 >= src_frames) idx0 = src_frames - 1;
+      int32_t idx1 = (idx0 + 1 < src_frames) ? (idx0 + 1) : idx0;
+      float frac = (float)(pos % 48000u) * inv48k;
+      float f0[2], f1[2];
+      if (idx0 < s_span_start || idx1 >= s_span_start + s_span_frames) {
+        int32_t ns = kwfex_raw_page_slice_read_span(
+          s_cur + (uint64_t)(uint32_t)idx0 * 8u, (src_frames - idx0) * 8, &s_off);
+        if (ns >= 16) { s_span_start = idx0; s_span_frames = ns >> 3; }
+        else { s_span_frames = 0; }
+      }
+      if (idx0 >= s_span_start && idx1 < s_span_start + s_span_frames) {
+        uint64_t o0 = s_off + (uint64_t)(uint32_t)(idx0 - s_span_start) * 8u;
+        uint64_t o1 = s_off + (uint64_t)(uint32_t)(idx1 - s_span_start) * 8u;
+        f0[0] = bits_to_f32(kwfex_back_load_u32(o0));
+        f0[1] = bits_to_f32(kwfex_back_load_u32(o0 + 4u));
+        f1[0] = bits_to_f32(kwfex_back_load_u32(o1));
+        f1[1] = bits_to_f32(kwfex_back_load_u32(o1 + 4u));
+      } else {
+        if ((rc = read_stereo_frame_checked(s_cur, idx0, f0)) != 0 ||
+            (rc = read_stereo_frame_checked(s_cur, idx1, f1)) != 0) return rc;
+      }
+      for (int32_t ch = 0; ch < 2; ch++) {
+        float x0 = f0[ch] + (f1[ch] - f0[ch]) * frac;
+        float ff = (b0 * x0 + b1 * sx1[ch]) + b2 * sx2[ch];
+        float fb = a1 * sy1[ch] + a2 * sy2[ch];
+        float y0 = ff - fb;
+        sx2[ch] = sx1[ch]; sx1[ch] = x0;
+        sy2[ch] = sy1[ch]; sy1[ch] = y0;
+        strip_s16[k * 2 + ch] = (int16_t)pcm_sat_s16(y0 * scale);
+      }
+    }
+    int32_t c_bytes = chunk * 4;
+    const uint8_t *sp = (const uint8_t *)strip_s16;
+    int32_t pos_b = 0;
+    while (pos_b < c_bytes) {
+      if (d_rem <= 0) {
+        int32_t nd = kwfex_raw_page_slice_write_span(d_cur, (dst_frames - base) * 4 - pos_b, &d_off);
+        if (nd <= 0) return -KWFEX_GVA_ST_COW_RO;
+        d_rem = nd;
+      }
+      int32_t take = (c_bytes - pos_b) < d_rem ? (c_bytes - pos_b) : d_rem;
+      kwfex_back_copy_p2b(d_off, sp + pos_b, take);
+      d_off += (uint64_t)(uint32_t)take;
+      d_cur += (uint64_t)(uint32_t)take;
+      d_rem -= take;
+      pos_b += take;
+    }
+  }
+  return KWFEX_GVA_ST_OK;
+}
