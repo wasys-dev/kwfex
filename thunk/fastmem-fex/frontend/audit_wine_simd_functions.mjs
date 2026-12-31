@@ -80,7 +80,7 @@ function loopFrames(body) {
       }
       if (character === "(") depth++;
       else if (character === ")" && --depth === 0) {
-        ranges.push({ start, end: index, body: body.slice(start, index + 1) });
+        ranges.push({ start, end: index });
         break;
       }
     }
@@ -93,7 +93,7 @@ function matches(text, pattern) {
   return [...text.matchAll(new RegExp(pattern.source, pattern.flags))].length;
 }
 
-function loopFrameStats(body) {
+function loopFrameStats(body, vectorMemoryFunctions) {
   const frames = loopFrames(body);
   return frames.map((frame) => {
     const nested = frames.filter((candidate) => candidate.start > frame.start &&
@@ -108,13 +108,17 @@ function loopFrameStats(body) {
       cursor = child.end + 1;
     }
     directBody += body.slice(cursor, frame.end + 1);
+    const callsVectorMemoryHelper = [...directBody.matchAll(/\bcall \$([^\s()]+)/g)]
+      .some((match) => vectorMemoryFunctions.has(match[1]));
+    const vectorOps = matches(directBody,
+      /\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.(?!(?:extract_lane(?:_[su])?|replace_lane)\b)[a-z0-9_.]+\b/g);
+    const vectorMemoryOps = matches(directBody, /\bv128\.(?:load|store)[a-z0-9_.]*\b/g);
     return {
       childCount: children.length,
       extractLane: matches(directBody, /\b[a-z0-9]+\.extract_lane(?:_[su])?\b/g),
       replaceLane: matches(directBody, /\b[a-z0-9]+\.replace_lane\b/g),
-      vectorOps: matches(directBody,
-        /\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_.]+\b/g),
-      vectorLoads: matches(directBody, /\bv128\.load[a-z0-9_.]*\b/g),
+      vectorOps,
+      isHotVectorLoop: vectorOps > 0 || vectorMemoryOps > 0 || callsVectorMemoryHelper,
     };
   });
 }
@@ -138,14 +142,17 @@ for (const name of exports) {
       replace_lane: inFunction(/\b[a-z0-9]+\.replace_lane\b/g),
     };
   }).filter((entry) => entry.extract_lane || entry.replace_lane);
-  const loopStats = reachable.flatMap((fn) => loopFrameStats(fn.body));
+  const vectorMemoryFunctions = new Set(reachable.filter((fn) =>
+    matches(fn.body, /\bv128\.(?:load|store)[a-z0-9_.]*\b/g) > 0)
+    .map((fn) => fn.name));
+  const loopStats = reachable.flatMap((fn) =>
+    loopFrameStats(fn.body, vectorMemoryFunctions));
   const loopExtractLane = loopStats.reduce((total, loop) =>
     total + loop.extractLane, 0);
   const loopReplaceLane = loopStats.reduce((total, loop) =>
     total + loop.replaceLane, 0);
   const innermostLoops = loopStats.filter((loop) => loop.childCount === 0);
-  const hotVectorLoops = loopStats.filter((loop) =>
-    loop.vectorLoads > 0 || (loop.childCount === 0 && loop.vectorOps > 0));
+  const hotVectorLoops = loopStats.filter((loop) => loop.isHotVectorLoop);
   const innermostLoopExtractLane = innermostLoops.reduce((total, loop) =>
     total + loop.extractLane, 0);
   const innermostLoopReplaceLane = innermostLoops.reduce((total, loop) =>
