@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18303972547, bb2e9486: 22/22 SIMD opcodes + atomic store_u128 + chunked bulk + 4-slot MRU)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18303972547/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "0d539f4907b550ac8310d9b28992a1678dbea15ac095861c253e73ce77f089e5  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18305690518, 20a9466a: page_slice_{read,write,rw,rw3} + in-place kwfex_backing_raw.* + 22/22 SIMD + atomic store_u128)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18305690518/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "1e08b395b9426e7a0cef445f5c875368f6ff1f801e0e6a17f8257b08e2ccbbfa  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -1049,12 +1049,48 @@ jobs:
             "$RUNNER_TEMP/inline_oracle_gcc" \
             "$OUT/bench-matrix-v8.json"
 
+          # Verify handwritten Group E copy_rect_32 lowered __builtin_memcpy -> memory.copy!
+          wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_scalar.wasm" | grep -q 'memory\.copy'
+          echo "GROUP_E_BULK_MEMORY_COPY_OK=1"
+
+          # 6c. Zero-TLB-code Wine 11.0 Group E powered by Z3 #115 (--emit-page-slice + kwfex_backing_raw.*)
+          node --check "$ICD/test_group_e_z3_wine.mjs"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -mno-simd128 -mno-atomics -Wall -Wextra -Werror \
+            -I"$SRC" -I"$OUT/generated" \
+            -c "$ICD/group_e_z3_wine_unit.c" -o "$RUNNER_TEMP/group_e_z3_wine.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_z3e_blend_8888 \
+            --export=kwfex_z3e_solid_32 \
+            --export=kwfex_z3e_copy_rect_32 \
+            "$RUNNER_TEMP/group_e_z3_wine.o" \
+            -o "$RUNNER_TEMP/group_e_z3_wine_raw.wasm"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --emit-page-slice --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm" \
+            --report "$OUT/emit-report-z3e-up64-shared.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --emit-page-slice --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm" \
+            --report "$OUT/emit-report-z3e-up32-shared.json"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm"
+          node "$ICD/test_group_e_z3_wine.mjs" \
+            "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_group_e_scalar.wasm" \
+            "$OUT/kwfex_wine_dib_group_e_simd.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
+            "$OUT/group-e-z3-wine.json"
+
           cp "$RUNNER_TEMP/wine_src/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$ICD/extract_wine_blend_guestva.py" "$ICD/wine_dib_inline_unit.c" \
              "$ICD/native_inline_oracle.c" "$ICD/group_f_private_unit.c" \
-             "$ICD/group_e_hoisted_unit.c" \
+             "$ICD/group_e_hoisted_unit.c" "$ICD/group_e_z3_wine_unit.c" \
              "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
-             "$ICD/bench_matrix_v8.mjs" \
+             "$ICD/bench_matrix_v8.mjs" "$ICD/test_group_e_z3_wine.mjs" \
              "$SRC/wine_dib_guestva_boundary.h" "$SRC/wine_dib_guestva_boundary.json" "$OUT/"
           cp "$Z3_DIR/tlb_layout_v1.json" "$Z3_DIR/tlb_layout_up32_v1.json" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)

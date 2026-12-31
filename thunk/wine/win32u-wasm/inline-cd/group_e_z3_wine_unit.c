@@ -1,0 +1,149 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Zero-TLB-code Wine 11.0 (db11d0fe) Group E unit powered by Z3 #115's generic
+ * C-callable page-slice & in-place backing-memory emitter (--emit-page-slice):
+ *   - kwfex_z3e_blend_8888  (unmodified Wine 11.0 blend_argb*)
+ *   - kwfex_z3e_solid_32    (32-bpp fill + ROP)
+ *   - kwfex_z3e_copy_rect_32 (32-bpp R2_COPYPEN via kwfex_backing_raw.copy_b2b -> memory.copy 0 0)
+ *
+ * ZERO hand-written TLB lookup, ZERO hand-written code_flag mask, ZERO
+ * hand-written physical-page alias overlap check! Z3 #115 lowers all of those
+ * automatically across UP64/UP64_SHARED/UP32_SHARED (Amendment V1.1).
+ * On any reject (alias overlap, code_flag=1<<63, COW_RO, unmapped, unbound
+ * tlb_valid=0), returns 1u with zero partial write to the rejected chunk so
+ * the caller runs checked Mode C / host fallback.
+ */
+#include <stddef.h>
+#include <stdint.h>
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write")))
+extern int32_t gva_ps_write(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw")))
+extern int32_t gva_ps_rw(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_u32")))
+extern uint32_t back_load_u32(uint64_t off);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("store_u32")))
+extern void back_store_u32(uint64_t off, uint32_t val);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))
+extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("fill_b")))
+extern void back_fill_b(uint64_t dst_off, int32_t byte_val, int32_t len);
+
+typedef uint8_t  BYTE;
+typedef uint16_t WORD;
+typedef uint32_t DWORD;
+typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
+typedef struct { int32_t left, top, right, bottom; } RECT;
+typedef struct { int32_t x, y; } POINT;
+typedef struct { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; } BLENDFUNCTION;
+typedef struct { void *ptr; } kwfex_z3e_bits;
+typedef struct {
+  kwfex_z3e_bits bits; RECT rect; int32_t stride; uint32_t compression;
+  int red_shift, green_shift, blue_shift, red_len, green_len, blue_len;
+} dib_info;
+#define BI_RGB       UINT32_C(0)
+#define BI_BITFIELDS UINT32_C(3)
+#define AC_SRC_ALPHA UINT8_C(1)
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "wine_dib_blend_subset.inc"
+#pragma clang diagnostic pop
+
+__attribute__((visibility("default")))
+uint32_t kwfex_z3e_blend_8888(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t stride,
+    uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_compression) {
+  if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2u;
+  const int32_t row_bytes = w * 4;
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
+    int32_t rem = row_bytes;
+    while (rem > 0) {
+      uint64_t offs[2];
+      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      if (n < 4) return 1u;
+      const int32_t chunk = n & ~3;
+      const uint64_t d = offs[0], s = offs[1];
+      if (alpha_fmt & AC_SRC_ALPHA) {
+        if (const_alpha == 255u) {
+          for (int32_t i = 0; i < chunk; i += 4)
+            back_store_u32(d + (uint64_t)i, blend_argb(back_load_u32(d + (uint64_t)i), back_load_u32(s + (uint64_t)i)));
+        } else {
+          for (int32_t i = 0; i < chunk; i += 4)
+            back_store_u32(d + (uint64_t)i, blend_argb_alpha(back_load_u32(d + (uint64_t)i), back_load_u32(s + (uint64_t)i), const_alpha));
+        }
+      } else if (src_compression == BI_RGB) {
+        for (int32_t i = 0; i < chunk; i += 4)
+          back_store_u32(d + (uint64_t)i, blend_argb_constant_alpha(back_load_u32(d + (uint64_t)i), back_load_u32(s + (uint64_t)i), const_alpha));
+      } else {
+        for (int32_t i = 0; i < chunk; i += 4)
+          back_store_u32(d + (uint64_t)i, blend_argb_no_src_alpha(back_load_u32(d + (uint64_t)i), back_load_u32(s + (uint64_t)i), const_alpha));
+      }
+      d_va += (uint64_t)(uint32_t)chunk;
+      s_va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t stride, uint32_t rop_and, uint32_t rop_xor) {
+  if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2u;
+  const int32_t row_bytes = w * 4;
+  const uint32_t b0 = rop_xor & 0xffu;
+  const int uniform_byte = (rop_and == 0u) && (rop_xor == b0 * UINT32_C(0x01010101));
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
+    int32_t rem = row_bytes;
+    while (rem > 0) {
+      uint64_t d = 0;
+      const int32_t n = gva_ps_write(d_va, rem, &d);
+      if (n < 4) return 1u;
+      const int32_t chunk = n & ~3;
+      if (uniform_byte) {
+        back_fill_b(d, (int32_t)b0, chunk);
+      } else if (rop_and == 0u) {
+        for (int32_t i = 0; i < chunk; i += 4)
+          back_store_u32(d + (uint64_t)i, rop_xor);
+      } else {
+        for (int32_t i = 0; i < chunk; i += 4) {
+          const uint64_t addr = d + (uint64_t)i;
+          back_store_u32(addr, (back_load_u32(addr) & rop_and) ^ rop_xor);
+        }
+      }
+      d_va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_z3e_copy_rect_32(uint64_t dst_va_row0, uint64_t src_va_row0, int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2u;
+  const int32_t row_bytes = w * 4;
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem = row_bytes;
+    while (rem > 0) {
+      uint64_t offs[2];
+      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      if (n <= 0) return 1u;
+      back_copy_b2b(offs[0], offs[1], n);
+      d_va += (uint64_t)(uint32_t)n;
+      s_va += (uint64_t)(uint32_t)n;
+      rem -= n;
+    }
+  }
+  return 0u;
+}

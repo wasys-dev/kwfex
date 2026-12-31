@@ -1,0 +1,240 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Verifies & micro-benchmarks the zero-TLB-code Wine 11.0 (db11d0fe) Group E
+ * binaries lowered automatically by Z3 #115's --emit-page-slice emitter
+ * (kwfex_guestva_raw.page_slice_{write,rw} + in-place kwfex_backing_raw.*)
+ * across BOTH Amendment V1.1 variants: UP64_SHARED & UP32_SHARED.
+ *
+ * Verifies:
+ *   - zero kwfex_guestva_raw / kwfex_backing_raw imports remain
+ *   - kwfex_inline_layout_info(7) === 1 (PAGE_SLICE capability)
+ *   - byte-exact SHA-256 parity vs native GCC Wine 11.0 oracle
+ *   - warm_0_c_calls on scattered 5-page DIBs
+ *   - alias_overlap=rejected, code_flag=rejected, COW_RO=rejected, tlb_valid=0=rejected
+ *   - V8 timing comparison vs handwritten Group E (evidenceLabel: v8_mock_tlb_microbench_only)
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+
+const [z3Up64Path, z3Up32Path, eScalarPath, eSimdPath, nativeOracleBin, outJson] = process.argv.slice(2);
+if (!outJson) {
+  throw new Error("usage: test_group_e_z3_wine.mjs <z3e_up64_sh> <z3e_up32_sh> <e_scalar> <e_simd> <native_oracle> <out.json>");
+}
+
+const W = 128, H = 40, STRIDE = 512, BYTES = STRIDE * H;
+const MAGIC = 0x44424c4e;
+const PAGE_SIZE = 4096n, PAGE_MASK = 4095n, DTLB_ENTRIES = 16384, DTLB_MASK = 16383n;
+const INVALID_TAG = 0xffffffffffffffffn, CODE_FLAG = 0x8000000000000000n;
+const DST_VA = 0x00007ffff0000800n;
+const SRC_VA = 0x0000555501235800n;
+const WARMUP = 50, ITERS = 100;
+
+const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
+function fillPattern(bytes, seed) {
+  let s = seed >>> 0;
+  for (let i = 0; i < bytes.length; i += 4) {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    bytes[i] = s & 0xff; bytes[i + 1] = (s >>> 8) & 0xff;
+    bytes[i + 2] = (s >>> 16) & 0xff; bytes[i + 3] = (s >>> 24) & 0xff;
+  }
+}
+
+class MockHost {
+  constructor({ isMemory64, shared }) {
+    const desc = isMemory64
+      ? { initial: 96n, address: "i64", ...(shared ? { maximum: 256n, shared: true } : {}) }
+      : { initial: 96, ...(shared ? { maximum: 256, shared: true } : {}) };
+    this.memory = new WebAssembly.Memory(desc);
+    this.tlbRBase = 64n;
+    this.tlbWBase = this.tlbRBase + BigInt(DTLB_ENTRIES * 16);
+    this.nextHost = this.tlbWBase + BigInt(DTLB_ENTRIES * 16);
+    this.pages = new Map();
+    this.tlbValid = 1;
+    this.cCalls = 0;
+    const dv = new DataView(this.memory.buffer);
+    for (let i = 0; i < DTLB_ENTRIES; i++) {
+      dv.setBigUint64(Number(this.tlbRBase) + i * 16, INVALID_TAG, true);
+      dv.setBigUint64(Number(this.tlbWBase) + i * 16, INVALID_TAG, true);
+    }
+  }
+  mapScattered(startVa, len, ovFn = null) {
+    const first = startVa & ~PAGE_MASK, last = (startVa + BigInt(len) - 1n) & ~PAGE_MASK;
+    for (let p = first; p <= last; p += PAGE_SIZE) {
+      this.nextHost += PAGE_SIZE;
+      const ov = ovFn ? ovFn(p) : {};
+      this.pages.set(p, { off: this.nextHost, cowRo: Boolean(ov.cowRo), codeMarked: Boolean(ov.codeMarked) });
+      this.nextHost += PAGE_SIZE;
+      this.fillTlb(p, false);
+      if (!ov.cowRo) this.fillTlb(p, true);
+    }
+  }
+  fillTlb(base, wr) {
+    const p = this.pages.get(base);
+    if (!p || (wr && p.cowRo)) return;
+    const vpn = base >> 12n, slot = Number(vpn & DTLB_MASK);
+    const dv = new DataView(this.memory.buffer);
+    const tBase = Number(wr ? this.tlbWBase : this.tlbRBase) + slot * 16;
+    const tag = (wr && p.codeMarked) ? (vpn | CODE_FLAG) : vpn;
+    dv.setBigUint64(tBase, tag, true);
+    dv.setBigUint64(tBase + 8, (p.off - base) & 0xffffffffffffffffn, true);
+  }
+  writeBytes(va, buf) {
+    const u8 = new Uint8Array(this.memory.buffer);
+    for (let i = 0; i < buf.length; i++) {
+      const cur = va + BigInt(i);
+      u8[Number(this.pages.get(cur & ~PAGE_MASK).off + (cur & PAGE_MASK))] = buf[i];
+    }
+  }
+  readBytes(va, len) {
+    const u8 = new Uint8Array(this.memory.buffer), out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      const cur = va + BigInt(i);
+      out[i] = u8[Number(this.pages.get(cur & ~PAGE_MASK).off + (cur & PAGE_MASK))];
+    }
+    return out;
+  }
+  imports(isZ3) {
+    const r = {
+      tlb_r_base: () => this.tlbRBase,
+      tlb_w_base: () => this.tlbWBase,
+      tlb_valid: () => this.tlbValid,
+      load_u8: () => { this.cCalls++; return 0; },
+      load_u16: () => { this.cCalls++; return 0; },
+      load_u32: () => { this.cCalls++; return 0; },
+      store_u8: () => { this.cCalls++; return 1; },
+      store_u16: () => { this.cCalls++; return 1; },
+      store_u32: () => { this.cCalls++; return 1; },
+      last_status: () => 0,
+    };
+    return isZ3
+      ? { kwfex_guestva: r, kwfex_guestva_backing: { mem: this.memory } }
+      : { kwfex_guestva: r, env: { memory: this.memory } };
+  }
+}
+
+function callOracle(variant, dstBuf, srcBuf, ox = 0, oy = 0) {
+  const hdr = Buffer.alloc(136);
+  const dv = new DataView(hdr.buffer);
+  dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, variant, true); dv.setUint32(12, 1, true);
+  dv.setInt32(24, ox, true); dv.setInt32(28, oy, true);
+  dv.setUint8(32, 0); dv.setUint8(33, 0); dv.setUint8(34, 173); dv.setUint8(35, 1);
+  for (const off of [40, 88]) {
+    dv.setInt32(off + 8, W, true); dv.setInt32(off + 12, H, true);
+    dv.setInt32(off + 16, STRIDE, true); dv.setUint32(off + 20, 32, true);
+    dv.setUint8(off + 40, 16); dv.setUint8(off + 41, 8); dv.setUint8(off + 42, 0);
+    dv.setUint8(off + 43, 8); dv.setUint8(off + 44, 8); dv.setUint8(off + 45, 8);
+  }
+  const meta = Buffer.alloc(16);
+  meta.writeUInt32LE(srcBuf.length, 0); meta.writeUInt32LE(dstBuf.length, 4);
+  const rb = Buffer.alloc(16);
+  rb.writeInt32LE(0, 0); rb.writeInt32LE(0, 4); rb.writeInt32LE(W, 8); rb.writeInt32LE(H, 12);
+  const res = spawnSync(nativeOracleBin, [], { input: Buffer.concat([hdr, meta, rb, srcBuf, dstBuf]), maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(res.status, 0, `oracle failed for variant=${variant}`);
+  return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
+}
+
+function bench(fn) {
+  for (let i = 0; i < WARMUP; i++) fn();
+  const times = [];
+  for (let i = 0; i < ITERS; i++) {
+    const t0 = process.hrtime.bigint();
+    fn();
+    times.push(Number(process.hrtime.bigint() - t0));
+  }
+  times.sort((a, b) => a - b);
+  return Number((times[Math.floor(times.length / 2)] / 1e3).toFixed(2));
+}
+
+const dstInit = new Uint8Array(BYTES), srcInit = new Uint8Array(BYTES);
+fillPattern(dstInit, 0x1010); fillPattern(srcInit, 0x2020);
+const expBlend = sha256(callOracle(1, dstInit, srcInit));
+const expSolid = sha256(callOracle(7, dstInit, srcInit, 0, 0x11223344));
+const expCopy  = sha256(callOracle(9, dstInit, srcInit));
+
+const timings = { blend_8888: {}, solid_32: {}, copy_rect_32: {} };
+const checks = [];
+
+for (const cfg of [
+  { name: "Z3E_UP64_SH", path: z3Up64Path, isMem64: true,  isZ3: true },
+  { name: "Z3E_UP32_SH", path: z3Up32Path, isMem64: false, isZ3: true },
+  { name: "E_SCALAR",    path: eScalarPath, isMem64: false, isZ3: false },
+  { name: "E_SIMD",      path: eSimdPath,   isMem64: false, isZ3: false },
+]) {
+  const bytes = readFileSync(cfg.path);
+  const mod = new WebAssembly.Module(bytes);
+  for (const imp of WebAssembly.Module.imports(mod)) {
+    assert.notEqual(imp.module, "kwfex_guestva_raw", `${cfg.name} leaked kwfex_guestva_raw`);
+    assert.notEqual(imp.module, "kwfex_backing_raw", `${cfg.name} leaked kwfex_backing_raw`);
+  }
+  const host = new MockHost({ isMemory64: cfg.isMem64, shared: true });
+  host.mapScattered(DST_VA, BYTES); host.mapScattered(SRC_VA, BYTES);
+  host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, srcInit);
+  const inst = new WebAssembly.Instance(mod, host.imports(cfg.isZ3));
+  assert.equal(inst.exports.kwfex_inline_layout_info(7), 1, `${cfg.name} PAGE_SLICE capability bit=1`);
+  const fnBlend = cfg.isZ3 ? inst.exports.kwfex_z3e_blend_8888 : inst.exports.kwfex_e_blend_8888;
+  const fnSolid = cfg.isZ3 ? inst.exports.kwfex_z3e_solid_32   : inst.exports.kwfex_e_solid_32;
+  const fnCopy  = cfg.isZ3 ? inst.exports.kwfex_z3e_copy_rect_32 : inst.exports.kwfex_e_copy_rect_32;
+
+  host.cCalls = 0;
+  assert.equal(fnBlend(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), 0);
+  assert.equal(sha256(host.readBytes(DST_VA, BYTES)), expBlend, `${cfg.name} blend_8888 oracle parity`);
+  assert.equal(host.cCalls, 0, `${cfg.name} blend_8888 warm 0 C calls`);
+  timings.blend_8888[cfg.name] = bench(() => fnBlend(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0));
+
+  host.cCalls = 0;
+  assert.equal(fnSolid(DST_VA, W, H, STRIDE, 0, 0x11223344), 0);
+  assert.equal(sha256(host.readBytes(DST_VA, BYTES)), expSolid, `${cfg.name} solid_32 oracle parity`);
+  assert.equal(host.cCalls, 0, `${cfg.name} solid_32 warm 0 C calls`);
+  timings.solid_32[cfg.name] = bench(() => fnSolid(DST_VA, W, H, STRIDE, 0, 0x11223344));
+
+  host.cCalls = 0;
+  assert.equal(fnCopy(DST_VA, SRC_VA, W, H, STRIDE, STRIDE), 0);
+  assert.equal(sha256(host.readBytes(DST_VA, BYTES)), expCopy, `${cfg.name} copy_rect_32 oracle parity`);
+  assert.equal(host.cCalls, 0, `${cfg.name} copy_rect_32 warm 0 C calls`);
+  timings.copy_rect_32[cfg.name] = bench(() => fnCopy(DST_VA, SRC_VA, W, H, STRIDE, STRIDE));
+
+  if (cfg.isZ3) {
+    /* Negative safety checks on Z3-lowered zero-TLB Wine binaries! */
+    const hCow = new MockHost({ isMemory64: cfg.isMem64, shared: true });
+    hCow.mapScattered(DST_VA, BYTES, (p) => (p === ((DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK) ? { cowRo: true } : {}));
+    const iCow = new WebAssembly.Instance(mod, hCow.imports(true));
+    assert.equal(iCow.exports.kwfex_z3e_solid_32(DST_VA, W, H, STRIDE, 0, 0xdeadbeef), 1, `${cfg.name} COW_RO rejected`);
+
+    const hCode = new MockHost({ isMemory64: cfg.isMem64, shared: true });
+    hCode.mapScattered(DST_VA, 4096, () => ({ codeMarked: true }));
+    const iCode = new WebAssembly.Instance(mod, hCode.imports(true));
+    assert.equal(iCode.exports.kwfex_z3e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), 1, `${cfg.name} code_flag rejected`);
+
+    const hUnb = new MockHost({ isMemory64: cfg.isMem64, shared: true });
+    hUnb.mapScattered(DST_VA, 4096); hUnb.tlbValid = 0;
+    const iUnb = new WebAssembly.Instance(mod, hUnb.imports(true));
+    assert.equal(iUnb.exports.kwfex_z3e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), 1, `${cfg.name} tlb_valid=0 rejected`);
+
+    const hAlias = new MockHost({ isMemory64: cfg.isMem64, shared: true });
+    hAlias.mapScattered(0x00007fffff900000n, 4096);
+    const sharedOff = hAlias.pages.get(0x00007fffff900000n).off;
+    hAlias.pages.set(0x000055555f900000n, { off: sharedOff, cowRo: false, codeMarked: false });
+    hAlias.fillTlb(0x000055555f900000n, false);
+    const iAlias = new WebAssembly.Instance(mod, hAlias.imports(true));
+    assert.equal(iAlias.exports.kwfex_z3e_copy_rect_32(0x00007fffff900000n, 0x000055555f900010n, 8, 1, 32, 32), 1, `${cfg.name} alias_overlap rejected`);
+    checks.push(`${cfg.name}:parity+warm0+cow_ro+code_flag+tlb_valid_0+alias_overlap`);
+  }
+}
+
+const rep = {
+  schema: "kwfex.wine-group-e-z3.v1",
+  evidenceLabel: "v8_mock_tlb_microbench_only",
+  liveLinuxIntegration: false,
+  pinnedZ3ArtifactId: 18305690518,
+  checks,
+  timingsUs: timings,
+};
+writeFileSync(outJson, `${JSON.stringify(rep, null, 2)}\n`);
+const f = (op) => Object.entries(timings[op]).map(([k, v]) => `${k}=${v}us`).join(" ");
+console.log(`Z3E_WINE_BENCH blend_8888:   ${f("blend_8888")}`);
+console.log(`Z3E_WINE_BENCH solid_32:     ${f("solid_32")}`);
+console.log(`Z3E_WINE_BENCH copy_rect_32: ${f("copy_rect_32")}`);
+console.log("Z3E_WINE_GROUP_E_OK=1");

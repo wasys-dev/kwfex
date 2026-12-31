@@ -269,9 +269,7 @@ uint32_t kwfex_e_copy_rect_32(uint64_t dst_va_row0, uint64_t src_va_row0, int32_
       const uint32_t d_ok = (chunk > 0u) ? e_tlb_lookup(tlb_w, tlb_ok, d_va, chunk, mem_bytes, &d_off) : 0u;
       const uint32_t s_ok = (chunk > 0u) ? e_tlb_lookup(tlb_r, tlb_ok, s_va, chunk, mem_bytes, &s_off) : 0u;
       if (d_ok && s_ok && !e_ranges_overlap(d_off, chunk, s_off, chunk)) {
-        uint8_t * __restrict dp = (uint8_t *)(uintptr_t)d_off;
-        const uint8_t * __restrict sp = (const uint8_t *)(uintptr_t)s_off;
-        for (uint32_t i = 0u; i < chunk; ++i) dp[i] = sp[i];
+        __builtin_memcpy((uint8_t *)(uintptr_t)d_off, (const uint8_t *)(uintptr_t)s_off, chunk);
         d_va += chunk; s_va += chunk; rem -= chunk;
       } else if (d_ok && s_ok && d_off > s_off) {
         /* Same-physical-page overlap with dst > src: copy backward via checked C! */
