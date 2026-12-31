@@ -19,9 +19,10 @@ const z2MultiOpDir = args.has("--z2-multiop-dir") ? resolve(args.get("--z2-multi
 const z2ProtonDir = args.has("--z2-proton-dir") ? resolve(args.get("--z2-proton-dir")) : null;
 const z2TraceOnDir = args.has("--z2-trace-on-dir") ? resolve(args.get("--z2-trace-on-dir")) : null;
 const h3MultisizeDir = args.has("--h3-multisize-dir") ? resolve(args.get("--h3-multisize-dir")) : null;
+const z3RealLibsSummaryLogPath = args.has("--z3-real-libs-summary-log") ? resolve(args.get("--z3-real-libs-summary-log")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
-if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--z2-live-wine-dir", "--z2-multiop-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--c2-trace", "--c2-artifact-dir"].every((key) => args.has(key))) {
-	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --z2-live-wine-dir DIR --z2-multiop-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --c2-trace FILE --c2-artifact-dir DIR --out FILE [--candidate-manifest FILE]");
+if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--z2-live-wine-dir", "--z2-multiop-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--c2-trace", "--c2-artifact-dir", "--z3-real-libs-summary-log"].every((key) => args.has(key))) {
+	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --z2-live-wine-dir DIR --z2-multiop-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --c2-trace FILE --c2-artifact-dir DIR --z3-real-libs-summary-log FILE --out FILE [--candidate-manifest FILE]");
 }
 
 const LIVE_BASELINES = [
@@ -75,13 +76,29 @@ const C2_PINNED_TRACE = {
 const C1_MARKED_FRONTEND = {
 	owner: "C1",
 	branch: "codex/c1-fastmem-frontend",
-	commit: "f0bff28794987fd308aeca95433bb16d410e1635",
-	runId: "52971549466",
-	artifactId: "18331974844",
-	artifactName: "guestva-marked-frontend-71eb5216f97ecb5f309e08e5cb4c1e581d668d01",
-	zipBytes: 294171,
-	zipSha256: "ded25a65ec12ba65170315fff4b3c3ed785c758f2ed5da1d3856927819ca0995",
+	commit: "abacba70f5bed42f3078acda1ad50cebf56b3e59",
+	runId: "52986797420",
+	jobId: "164059198228",
+	artifactId: "18339002231",
+	artifactName: "guestva-marked-frontend-f7674752e2b459142b7ff80c983ffc6862d93259",
+	zipBytes: 345591,
+	zipSha256: "60910be4b01a251ae4fbb6edfb944ca0e82de7fde2a6d0c249788ab5f6a1bb32",
 	provenanceReportSha256: "c5d455dbf5747f121b8f0faa2474553eb20aa0517bad99dc6f9bc32ad495fe6a",
+};
+
+const C1_MULTI_PAGE_SPAN_EVIDENCE = {
+	owner: "C1",
+	runId: "52986797420",
+	jobId: "164059198228",
+	artifactId: "18339002231",
+	commit: "abacba70f5bed42f3078acda1ad50cebf56b3e59",
+	source: "pinned_actions_run_log",
+	liveLinuxIntegration: false,
+	classification: "v8_mock_tlb_only",
+	maxSpanPages: 16,
+	hitsLe8: 1,
+	marker: "GUESTVA_MULTI_PAGE_SPAN=PASS wine_blend_8888_256x256 max_span_pages=16 hits_le_8=1 exact_sha256=1",
+	coalescingMarker: "WINE_MULTI_PAGE_SPAN_COALESCING=PASS target=blend_8888 rect=256x256 pages=64 bytes=262144 scalar_hits=8 simd_hits=8 max_span_pages=16 misses=0 exact_sha256=1 warm_0_c_calls=true",
 };
 
 const Z2_LIVE_WINE = {
@@ -138,59 +155,63 @@ const Z2_TRACE_ON_QUARANTINE = {
 const H3_MULTISIZE_CEILING = {
 	owner: "H3",
 	pullRequest: 111,
-	commit: "24afbbf1614834b9545980fd87151b4bcba74b00",
-	runId: "52983484679",
-	jobId: "164048129422",
-	artifactId: "18337368501",
-	artifactName: "wine-win32u-inline-cd-fa3904c1f7eeb7e37a80570d1a6ff09edbac6f59",
-	zipBytes: 569238,
-	zipSha256: "f7362402933a60d5a4c06075a31ea0176e20e8d89b193fe493d6dd7ac35ea177",
-	exportCount: 56,
+	commit: "f874b30ad803f69b8951825b593b3e96b9086874",
+	runId: "52987559446",
+	jobId: "164061728794",
+	artifactId: "18339711677",
+	artifactName: "wine-win32u-inline-cd-3bbd9a53ce0e8c970b4a5d00bb2cb31987b574dc",
+	zipBytes: 583613,
+	zipSha256: "91f8aa13d633705c470df9fd3f4bfe08e08462e6040f82788480abaaf272319a",
+	exportCount: 64,
 	classification: "v8_mock_tlb_and_private_wasm_ceiling_only",
 };
 
 const Z3_GROUP_E_CONSUMER = {
 	owner: "Z3",
 	pullRequest: 115,
-	commit: "6101bd7e5ac484356f02b4c4ac4ff993b54f730c",
-	runId: "52983091102",
-	jobId: "164046810329",
-	artifactId: "18338100033",
-	artifactName: "thunk-fastmem-inline-eeb6994978c78c122edff93eb03d61217384dee0",
-	zipBytes: 224495,
-	zipSha256: "57462c0e989788319d1b176b0d1a7d185bad6f790989f3fbd4310cc9015f58f8",
+	commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
+	runId: "52987605337",
+	jobId: "164061884192",
+	artifactId: "18339111565",
+	artifactName: "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80",
+	zipBytes: 227198,
+	zipSha256: "a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881",
 	liveLinuxIntegration: false,
-	classification: "structural_group_e_consumer_lto_and_native_guestva_atomics_artifact",
+	classification: "v8_mock_tlb_only_group_e_consumer_lto_guestva_atomics_and_real_libraries",
 };
 
 const Z3_PREFLIGHT_LOG_EVIDENCE = {
 	owner: "Z3",
-	runId: "52983091102",
-	jobId: "164046810329",
-	artifactId: "18338100033",
-	artifactName: "thunk-fastmem-inline-eeb6994978c78c122edff93eb03d61217384dee0",
-	zipBytes: 224495,
-	zipSha256: "57462c0e989788319d1b176b0d1a7d185bad6f790989f3fbd4310cc9015f58f8",
-	commit: "6101bd7e5ac484356f02b4c4ac4ff993b54f730c",
+	runId: "52987605337",
+	jobId: "164061884192",
+	artifactId: "18339111565",
+	artifactName: "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80",
+	zipBytes: 227198,
+	zipSha256: "a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881",
+	commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
 	source: "pinned_actions_run_log",
 	liveLinuxIntegration: false,
 	classification: "wasm_internal_preflight_structural_only",
-	rect2d: "PASS [Z3_PREFLIGHT_RECT_2D] checks=36 up64=18.949us->1.853us (10.23x) up32=20.02us->1.843us (10.86x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared",
-	atomicRect2d: "PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=32 mip256_up64=6.921us->7.491us (+0.57us) mip256_up32=6.59us->7.181us (+0.591us) ycbcr256_up64=76.736us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared",
+	rect2d: "PASS [Z3_PREFLIGHT_RECT_2D] checks=36 up64=11.347us->1.932us (5.87x) up32=12.278us->1.722us (7.13x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared",
+	atomicRect2d: "PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=32 mip256_up64=6.32us->7us (+0.68us) mip256_up32=6.219us->6.84us (+0.621us) ycbcr256_up64=71.487us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared",
 };
 
 const Z3_LATEST_STRUCTURAL_EVIDENCE = {
 	owner: "Z3",
-	runId: "52983091102",
-	jobId: "164046810329",
-	artifactId: "18338100033",
-	commit: "6101bd7e5ac484356f02b4c4ac4ff993b54f730c",
-	source: "pinned_ci_acceptance_summary",
+	runId: "52987605337",
+	jobId: "164061884192",
+	artifactId: "18339111565",
+	artifactName: "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80",
+	zipBytes: 227198,
+	zipSha256: "a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881",
+	commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
+	source: "pinned_ci_acceptance_summary_and_job_log",
 	liveLinuxIntegration: false,
-	classification: "zero_copy_lto_and_guestva_atomic_structural_evidence",
-	exports: 57,
+	classification: "v8_mock_tlb_only_zero_copy_lto_guestva_atomic_and_real_library_structural_evidence",
 	maxSpanPages: 16,
-	guestVaAtomicChecks: 64,
+	guestVaAtomicOps: 18,
+	guestVaAtomicChecks: 60,
+	guestVaAtomicConsumerChecks: 20,
 	guestVaAtomicStatus: "PASS",
 	multiLibLtoStatus: "PASS",
 	clipRects2dPreflightStatus: "PASS",
@@ -199,28 +220,53 @@ const Z3_LATEST_STRUCTURAL_EVIDENCE = {
 	codeFlagDirectWriteViolations: 0,
 };
 
+const Z3_REAL_LIBS_SUITE_PIN = {
+	owner: "Z3",
+	pullRequest: 115,
+	commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84",
+	runId: "52987605337",
+	jobId: "164061884192",
+	artifactId: "18339111565",
+	artifactName: "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80",
+	zipBytes: 227198,
+	zipSha256: "a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881",
+	producerSummaryFile: "out/z3-real-libs-summary.json",
+	producerSchema: "kwfex-z3-real-libs-summary/v1",
+	producerSummaryPackaged: false,
+	evidenceLabel: "v8_mock_tlb_only",
+	liveLinuxIntegration: false,
+};
+
 const C1_SIMD_WAT_LOG_EVIDENCE = {
 	owner: "C1",
-	runId: "52971549466",
-	artifactId: "18331974844",
-	commit: "f0bff28794987fd308aeca95433bb16d410e1635",
+	runId: "52986797420",
+	jobId: "164059198228",
+	artifactId: "18339002231",
+	commit: "abacba70f5bed42f3078acda1ad50cebf56b3e59",
 	source: "pinned_actions_run_log",
 	liveLinuxIntegration: false,
-	classification: "generated_wasm_wat_audit_structural_only",
+	classification: "v8_mock_tlb_only_generated_wasm_wat_audit_structural_only",
 	functions: [
+		"GUESTVA_SIMD_FUNCTION_WAT fn=kwfex_guestva_portable_over_u32 impl=$f12 v128_loads=2 v128_stores=1 simd_ops=47 memory_copies=0 memory_fills=0 extract_lane=0 replace_lane=0",
+		"GUESTVA_SIMD_FUNCTION_WAT fn=kwfex_guestva_premul_alpha_u32 impl=$f13 v128_loads=1 v128_stores=1 simd_ops=33 memory_copies=0 memory_fills=0 extract_lane=0 replace_lane=0",
+		"GUESTVA_SIMD_FUNCTION_WAT fn=kwfex_guestva_portable_copy_u32 impl=$f14 v128_loads=0 v128_stores=0 simd_ops=0 memory_copies=1 memory_fills=0 extract_lane=0 replace_lane=0",
 		"WINE_AUTO_E_SIMD_FUNCTION_WAT fn=kwfex_wine_blend_8888 impl=$f13 v128_loads=4 v128_stores=2 simd_ops=108 extract_lane=0 replace_lane=0",
 		"WINE_AUTO_E_SIMD_FUNCTION_WAT fn=kwfex_wine_blend_32 impl=$f14 v128_loads=2 v128_stores=1 simd_ops=44 extract_lane=0 replace_lane=0",
 		"WINE_AUTO_E_SIMD_FUNCTION_WAT fn=kwfex_wine_solid_32 impl=$f17 v128_loads=0 v128_stores=1 simd_ops=2 extract_lane=0 replace_lane=0",
 		"WINE_AUTO_E_SIMD_FUNCTION_WAT fn=kwfex_wine_copy_rect_32 impl=$f18 v128_loads=2 v128_stores=1 simd_ops=4 extract_lane=0 replace_lane=0",
+	],
+	auditMarkers: [
+		"GUESTVA_SIMD_FUNCTION_WAT_AUDIT=PASS functions=3",
+		"WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS functions=4",
 		"WINE_AUTO_E_SIMD_WAT_AUDIT v128_loads=8 v128_stores=5 extract_lane=0 replace_lane=0",
 	],
 };
 
 const STRUCTURAL_ONLY = [
-	{ owner: "C1", pullRequest: 116, commit: "f0bff28794987fd308aeca95433bb16d410e1635", runId: "52971549466", artifactId: "18331974844", liveLinuxIntegration: false, class: "LLVM auto-hoisted and auto-SIMD frontend provenance plus C/Z3 structural parity; no live Linux timing claim" },
-	{ owner: "Z3", pullRequest: 115, commit: "6101bd7e5ac484356f02b4c4ac4ff993b54f730c", runId: "52983091102", artifactId: "18338100033", liveLinuxIntegration: false, class: "zero-copy multi-library LTO, 64 GuestVA atomic checks, 2D clip preflight, and C1 span-contract evidence" },
+	{ owner: "C1", pullRequest: 116, commit: "abacba70f5bed42f3078acda1ad50cebf56b3e59", runId: "52986797420", artifactId: "18339002231", liveLinuxIntegration: false, class: "v8_mock_tlb_only 16-page span, LLVM auto-hoist/SIMD provenance, and seven-function WAT audit" },
+	{ owner: "Z3", pullRequest: 115, commit: "d7ff7143d9038aaefb7e44689eb62648392fdb84", runId: "52987605337", artifactId: "18339111565", liveLinuxIntegration: false, class: "v8_mock_tlb_only multi-library LTO, 18 GuestVA atomic operations, 2D preflight, span contract, and five-family real-library suite" },
 	{ owner: "H3", pullRequest: 111, commit: "8242ab88", runId: "52893285380", artifactId: "18299083664", liveLinuxIntegration: false, class: "Wine 11 primitives C/D/MRU/shared variants" },
-	{ owner: "H3", pullRequest: 111, commit: "24afbbf1614834b9545980fd87151b4bcba74b00", runId: "52983484679", artifactId: "18337368501", liveLinuxIntegration: false, class: "56-export 11-arm x 3-size x 18-op v8 mock-TLB/private-Wasm ceiling, ROP3/HALFTONE/tile checks, and 2D preflight" },
+	{ owner: "H3", pullRequest: 111, commit: "f874b30ad803f69b8951825b593b3e96b9086874", runId: "52987559446", artifactId: "18339711677", liveLinuxIntegration: false, class: "64-export 11-arm x 3-size x 18-op v8 mock-TLB/private-Wasm ceiling, ROP3/HALFTONE/tile checks, and 2D preflight" },
 	{ ...Z3_GROUP_E_CONSUMER, liveLinuxIntegration: false, class: "pure-MIT Group E consumer artifact; structural parity only" },
 ];
 const NINE_ARM_MATRIX = ["A", "B", "C", "D0", "D1", "D2", "D4", "E", "F"];
@@ -770,6 +816,61 @@ function parseC1MarkedFrontend(root) {
 			copyRectD0OverAutoSimd,
 			fullReport: crossCheck,
 		},
+		multiPageSpan: C1_MULTI_PAGE_SPAN_EVIDENCE,
+	};
+}
+
+function parseZ3RealLibsSuite(logPath) {
+	if (!logPath || !existsSync(logPath)) throw new Error("Z3 real-libraries suite marker log is missing");
+	const lines = readFileSync(logPath, "utf8").split(/\r?\n/).filter((line) => line.length > 0);
+	if (lines.length !== 1 || !lines[0].startsWith("PASS [Z3_REAL_LIBS_SUITE] ")) {
+		throw new Error(`Z3 real-libraries suite log must contain exactly one passing marker: ${JSON.stringify(lines)}`);
+	}
+	const marker = lines[0];
+	const token = (name) => {
+		const matches = [...marker.matchAll(new RegExp(`(?:^|\\s)${name}=([^\\s]+)`, "g"))];
+		if (matches.length !== 1) throw new Error(`Z3 real-libraries marker requires exactly one ${name}= token`);
+		return matches[0][1];
+	};
+	const positiveNumber = (value, label) => {
+		if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(value)) throw new Error(`Z3 ${label} is not a decimal number: ${value}`);
+		const number = Number(value);
+		if (!Number.isFinite(number) || number <= 0) throw new Error(`Z3 ${label} must be positive and finite: ${value}`);
+		return number;
+	};
+	const pair = (name) => {
+		const match = token(name).match(/^((?:\d+(?:\.\d+)?|\.\d+))x\/((?:\d+(?:\.\d+)?|\.\d+))x$/);
+		if (!match) throw new Error(`Z3 ${name} must contain UP64/UP32 positive speedups`);
+		return { up64: positiveNumber(match[1], `${name}.up64`), up32: positiveNumber(match[2], `${name}.up32`), unit: "x" };
+	};
+	const checks = Number(token("checks"));
+	const imports = Number(token("imports"));
+	const dummyWrites = Number(token("dummy_writes"));
+	const codeFlagDirectWriteViolations = Number(token("code_flag_violations"));
+	const variants = token("variants").split(",");
+	const expectedVariants = ["up64", "up64_shared", "up32", "up32_shared"];
+	if (checks !== 84 || imports !== 12 || dummyWrites !== 0 || codeFlagDirectWriteViolations !== 0 ||
+		JSON.stringify(variants) !== JSON.stringify(expectedVariants)) {
+		throw new Error(`Z3 real-libraries suite structural contract mismatch: ${JSON.stringify({ checks, imports, dummyWrites, codeFlagDirectWriteViolations, variants })}`);
+	}
+	const sha256Span16Us = positiveNumber(token("sha256_64k").replace(/us$/, ""), "sha256_64k");
+	const pthreadQueue128Span16Us = positiveNumber(token("queue128").replace(/us$/, ""), "queue128");
+	return {
+		...Z3_REAL_LIBS_SUITE_PIN,
+		classification: "structuralOnly",
+		checks,
+		imports,
+		dummyWrites,
+		codeFlagDirectWriteViolations,
+		variants,
+		families: {
+			zlib: { adler32_64k: pair("zlib_adler") },
+			libpng: { gray256x256: pair("libpng_gray") },
+			pixman: { srcOver256x256: pair("pixman_over") },
+			textCrypto: { utf8_64k: pair("utf8"), sha256_64k_span16_us: sha256Span16Us },
+			libcPthread: { queue128_span16_us: pthreadQueue128Span16Us },
+		},
+		marker,
 	};
 }
 
@@ -1842,8 +1943,8 @@ function parseH3MultisizeCeiling(root) {
 	const simdAudit = parseJson(auditPath);
 	const simdAuditSha256 = createHash("sha256").update(readFileSync(auditPath)).digest("hex");
 	const expectedSimdOps = {
-		v128_any: 2690, extract_lane: 0, replace_lane: 0, v128_load: 282, v128_store: 231,
-		i16x8_mul: 175, u8x16_narrow: 64, i8x16_shuffle: 163, i8x16_swizzle: 9, v128_bitselect: 16,
+		v128_any: 2745, extract_lane: 0, replace_lane: 0, v128_load: 286, v128_store: 236,
+		i16x8_mul: 175, u8x16_narrow: 64, i8x16_shuffle: 163, i8x16_swizzle: 9, v128_bitselect: 18,
 	};
 	const simdAuditMismatches = Object.fromEntries(Object.entries(expectedSimdOps)
 		.filter(([name, expected]) => simdAudit?.ops?.[name] !== expected)
@@ -2834,6 +2935,7 @@ const z2WineMultiOp = z2MultiOpDir ? parseZ2WineMultiOp(z2MultiOpDir) : null;
 const z2ProtonModeD = z2ProtonDir ? parseZ2ProtonModeD(z2ProtonDir) : null;
 const z2TraceOnQuarantine = z2TraceOnDir ? parseZ2TraceOnQuarantine(z2TraceOnDir) : null;
 const h3MultisizeCeiling = h3MultisizeDir ? parseH3MultisizeCeiling(h3MultisizeDir) : null;
+const z3RealLibsSuite = parseZ3RealLibsSuite(z3RealLibsSummaryLogPath);
 
 const candidateArtifactManifest = candidateManifestPath && existsSync(candidateManifestPath)
 	? parseJson(candidateManifestPath) : [];
@@ -2855,6 +2957,7 @@ const report = {
 	c2TraceImport,
 	c2QuietResidentTiming,
 	c1MarkedFrontend,
+	c1MultiPageSpanEvidence: c1MarkedFrontend?.multiPageSpan ?? null,
 	c1SimdWatLogEvidence: C1_SIMD_WAT_LOG_EVIDENCE,
 	z2LiveWine,
 	z2WineMultiOp,
@@ -2866,6 +2969,7 @@ const report = {
 	z3GroupEConsumer: Z3_GROUP_E_CONSUMER,
 	z3PreflightLogEvidence: Z3_PREFLIGHT_LOG_EVIDENCE,
 	z3LatestStructuralEvidence: Z3_LATEST_STRUCTURAL_EVIDENCE,
+	z3RealLibsSuite,
 	structuralOnly: STRUCTURAL_ONLY,
 	candidateArtifactManifest,
 	additionalCandidateArtifacts: acceptedCandidates,
@@ -2885,6 +2989,10 @@ if (c1MarkedFrontend) {
 	console.log("GUESTVA_C1_STRUCTURAL_FRONTEND liveLinuxIntegration=false artifact=" + c1MarkedFrontend.artifactId + " run=" + c1MarkedFrontend.runId + " zipSha256=" + c1MarkedFrontend.zipSha256 + " provenanceSha256=" + c1MarkedFrontend.report.provenanceReportSha256 + " markedWasmSha256=" + c1MarkedFrontend.report.markedWasm.sha256);
 	console.log(`GUESTVA_C1_SIMD_WAT_EVIDENCE liveLinuxIntegration=${C1_SIMD_WAT_LOG_EVIDENCE.liveLinuxIntegration} classification=${C1_SIMD_WAT_LOG_EVIDENCE.classification} run=${C1_SIMD_WAT_LOG_EVIDENCE.runId} artifact=${C1_SIMD_WAT_LOG_EVIDENCE.artifactId}`);
 	for (const line of C1_SIMD_WAT_LOG_EVIDENCE.functions) console.log(line);
+	for (const line of C1_SIMD_WAT_LOG_EVIDENCE.auditMarkers) console.log(line);
+	console.log(`GUESTVA_C1_MULTI_PAGE_SPAN liveLinuxIntegration=${C1_MULTI_PAGE_SPAN_EVIDENCE.liveLinuxIntegration} classification=${C1_MULTI_PAGE_SPAN_EVIDENCE.classification} run=${C1_MULTI_PAGE_SPAN_EVIDENCE.runId} artifact=${C1_MULTI_PAGE_SPAN_EVIDENCE.artifactId} maxSpanPages=${C1_MULTI_PAGE_SPAN_EVIDENCE.maxSpanPages} hitsLe8=${C1_MULTI_PAGE_SPAN_EVIDENCE.hitsLe8}`);
+	console.log(C1_MULTI_PAGE_SPAN_EVIDENCE.marker);
+	console.log(C1_MULTI_PAGE_SPAN_EVIDENCE.coalescingMarker);
 }
 if (z2LiveWine) {
 	console.log(`GUESTVA_Z2_WINE_SCOPE liveWineModeD=true classification=${z2LiveWine.classification} peCalls=5 vmHalts=${z2LiveWine.vmHalts.count}/${z2LiveWine.vmHalts.expected} repeatArms=8/8 repeatCallsPerThunkArm=136 performanceScope=${JSON.stringify(z2LiveWine.performanceScope)} artifact=${z2LiveWine.artifactId} sha256=${z2LiveWine.zipSha256}`);
@@ -2950,4 +3058,6 @@ if (c2QuietResidentTiming) {
 console.log(`GUESTVA_Z3_PREFLIGHT_LOG_EVIDENCE liveLinuxIntegration=${Z3_PREFLIGHT_LOG_EVIDENCE.liveLinuxIntegration} classification=${Z3_PREFLIGHT_LOG_EVIDENCE.classification} run=${Z3_PREFLIGHT_LOG_EVIDENCE.runId} artifact=${Z3_PREFLIGHT_LOG_EVIDENCE.artifactId}`);
 console.log(Z3_PREFLIGHT_LOG_EVIDENCE.rect2d);
 console.log(Z3_PREFLIGHT_LOG_EVIDENCE.atomicRect2d);
-console.log(`GUESTVA_Z3_LATEST_STRUCTURAL_EVIDENCE liveLinuxIntegration=${Z3_LATEST_STRUCTURAL_EVIDENCE.liveLinuxIntegration} classification=${Z3_LATEST_STRUCTURAL_EVIDENCE.classification} run=${Z3_LATEST_STRUCTURAL_EVIDENCE.runId} artifact=${Z3_LATEST_STRUCTURAL_EVIDENCE.artifactId} exports=${Z3_LATEST_STRUCTURAL_EVIDENCE.exports} maxSpanPages=${Z3_LATEST_STRUCTURAL_EVIDENCE.maxSpanPages} guestVaAtomicChecks=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicChecks} guestVaAtomicStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicStatus} multiLibLtoStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.multiLibLtoStatus} clipRects2dPreflightStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.clipRects2dPreflightStatus} c1PreflightSpanContractStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.c1PreflightSpanContractStatus} imports=${Z3_LATEST_STRUCTURAL_EVIDENCE.imports} codeFlagDirectWriteViolations=${Z3_LATEST_STRUCTURAL_EVIDENCE.codeFlagDirectWriteViolations}`);
+console.log(`GUESTVA_Z3_LATEST_STRUCTURAL_EVIDENCE liveLinuxIntegration=${Z3_LATEST_STRUCTURAL_EVIDENCE.liveLinuxIntegration} classification=${Z3_LATEST_STRUCTURAL_EVIDENCE.classification} run=${Z3_LATEST_STRUCTURAL_EVIDENCE.runId} artifact=${Z3_LATEST_STRUCTURAL_EVIDENCE.artifactId} maxSpanPages=${Z3_LATEST_STRUCTURAL_EVIDENCE.maxSpanPages} guestVaAtomicOps=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicOps} guestVaAtomicChecks=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicChecks} guestVaAtomicConsumerChecks=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicConsumerChecks} guestVaAtomicStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.guestVaAtomicStatus} multiLibLtoStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.multiLibLtoStatus} clipRects2dPreflightStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.clipRects2dPreflightStatus} c1PreflightSpanContractStatus=${Z3_LATEST_STRUCTURAL_EVIDENCE.c1PreflightSpanContractStatus} imports=${Z3_LATEST_STRUCTURAL_EVIDENCE.imports} codeFlagDirectWriteViolations=${Z3_LATEST_STRUCTURAL_EVIDENCE.codeFlagDirectWriteViolations}`);
+console.log(`GUESTVA_Z3_REAL_LIBS_SUITE liveLinuxIntegration=${z3RealLibsSuite.liveLinuxIntegration} evidenceLabel=${z3RealLibsSuite.evidenceLabel} run=${z3RealLibsSuite.runId} job=${z3RealLibsSuite.jobId} artifact=${z3RealLibsSuite.artifactId} schema=${z3RealLibsSuite.producerSchema} producerSummaryPackaged=${z3RealLibsSuite.producerSummaryPackaged} checks=${z3RealLibsSuite.checks} imports=${z3RealLibsSuite.imports} dummyWrites=${z3RealLibsSuite.dummyWrites} codeFlagDirectWriteViolations=${z3RealLibsSuite.codeFlagDirectWriteViolations}`);
+console.log(z3RealLibsSuite.marker);

@@ -71,9 +71,9 @@ jobs:
             "sha256:18ceb42c7c6801cd3f319514a440ce5b03a59d4aa307e4af4f3848df608f00fb" \
             "$RUNNER_TEMP/guestva-pinned-c2"
           download_pinned \
-            "52971549466" "18331974844" \
-            "guestva-marked-frontend-71eb5216f97ecb5f309e08e5cb4c1e581d668d01" \
-            "sha256:ded25a65ec12ba65170315fff4b3c3ed785c758f2ed5da1d3856927819ca0995" \
+            "52986797420" "18339002231" \
+            "guestva-marked-frontend-f7674752e2b459142b7ff80c983ffc6862d93259" \
+            "sha256:60910be4b01a251ae4fbb6edfb944ca0e82de7fde2a6d0c249788ab5f6a1bb32" \
             "$RUNNER_TEMP/guestva-pinned-c1"
           download_pinned \
             "52948545854" "18325125439" \
@@ -91,9 +91,9 @@ jobs:
             "sha256:e5b78032ab5005114aec0ac6d28a0fb7db7e2370a9026ccb4bcb2b3c94e61d3b" \
             "$RUNNER_TEMP/guestva-pinned-z2-multiop"
           download_pinned \
-            "52983484679" "18337368501" \
-            "wine-win32u-inline-cd-fa3904c1f7eeb7e37a80570d1a6ff09edbac6f59" \
-            "sha256:f7362402933a60d5a4c06075a31ea0176e20e8d89b193fe493d6dd7ac35ea177" \
+            "52987559446" "18339711677" \
+            "wine-win32u-inline-cd-3bbd9a53ce0e8c970b4a5d00bb2cb31987b574dc" \
+            "sha256:91f8aa13d633705c470df9fd3f4bfe08e08462e6040f82788480abaaf272319a" \
             "$RUNNER_TEMP/guestva-pinned-h3-ceiling"
           download_pinned \
             "52977219839" "18335462505" \
@@ -101,13 +101,13 @@ jobs:
             "sha256:54387c87048acdbbe0c43681e7ced964a208b56397bbc727d141b8a7e967e2e1" \
             "$RUNNER_TEMP/guestva-pinned-proton-ge"
           download_pinned \
-            "52983091102" "18338100033" \
-            "thunk-fastmem-inline-eeb6994978c78c122edff93eb03d61217384dee0" \
-            "sha256:57462c0e989788319d1b176b0d1a7d185bad6f790989f3fbd4310cc9015f58f8" \
+            "52987605337" "18339111565" \
+            "thunk-fastmem-inline-e0bb4037b70a7081e19a8573919d0e9a01563c80" \
+            "sha256:a12a1ea52428cc8fd2d27797cf3548c1f12bc3f9272c371a3b0101ecf036d881" \
             "$RUNNER_TEMP/guestva-pinned-z3-group-e"
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18331974844" \
-            --jq 'select(.size_in_bytes == 294171 and .workflow_run.head_sha == "f0bff28794987fd308aeca95433bb16d410e1635") | .id' \
-            | grep -Fx '18331974844'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18339002231" \
+            --jq 'select(.size_in_bytes == 345591 and .workflow_run.head_sha == "abacba70f5bed42f3078acda1ad50cebf56b3e59") | .id' \
+            | grep -Fx '18339002231'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18325125439" \
             --jq 'select(.size_in_bytes == 45142 and .workflow_run.head_sha == "5ea4a89b25cddbc7883ca3e2d15605b8ad2c2f3e") | .id' \
             | grep -Fx '18325125439'
@@ -117,18 +117,18 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18333849385" \
             --jq 'select(.size_in_bytes == 11139 and .workflow_run.head_sha == "a83230f039b4944b77cc381633171065cab2a728") | .id' \
             | grep -Fx '18333849385'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18337368501" \
-            --jq 'select(.size_in_bytes == 569238 and .workflow_run.head_sha == "24afbbf1614834b9545980fd87151b4bcba74b00") | .id' \
-            | grep -Fx '18337368501'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18339711677" \
+            --jq 'select(.size_in_bytes == 583613 and .workflow_run.head_sha == "f874b30ad803f69b8951825b593b3e96b9086874") | .id' \
+            | grep -Fx '18339711677'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18336471471" \
             --jq 'select(.size_in_bytes == 16261355 and .workflow_run.head_sha == "373dea51746d92eed59d539673a783f2eba79d5b") | .id' \
             | grep -Fx '18336471471'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18335462505" \
             --jq 'select(.size_in_bytes == 15489 and .workflow_run.head_sha == "a83230f039b4944b77cc381633171065cab2a728") | .id' \
             | grep -Fx '18335462505'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18338100033" \
-            --jq 'select(.size_in_bytes == 224495 and .workflow_run.head_sha == "6101bd7e5ac484356f02b4c4ac4ff993b54f730c") | .id' \
-            | grep -Fx '18338100033'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18339111565" \
+            --jq 'select(.size_in_bytes == 227198 and .workflow_run.head_sha == "d7ff7143d9038aaefb7e44689eb62648392fdb84") | .id' \
+            | grep -Fx '18339111565'
           mapfile -t c2_traces < <(find "$RUNNER_TEMP/guestva-pinned-c2" -type f -name c-vs-d-trace.json -print)
           [[ "${#c2_traces[@]}" -eq 1 ]]
           test -s "${c2_traces[0]}"
@@ -152,6 +152,12 @@ jobs:
           mapfile -t z3_group_e_headers < <(find "$RUNNER_TEMP/guestva-pinned-z3-group-e" -type f -name kwfex_guestva_group_e.h -print)
           [[ "${#z3_group_e_headers[@]}" -eq 1 ]]
           test -s "${z3_group_e_headers[0]}"
+          gh run view 52987605337 --repo wasys-dev/kwfex --log \
+            | grep -F 'PASS [Z3_REAL_LIBS_SUITE]' \
+            | sed -E 's/^.*(PASS \[Z3_REAL_LIBS_SUITE\].*)$/\1/' \
+            > "$RUNNER_TEMP/z3-real-libs-suite-marker.txt"
+          [[ "$(wc -l < "$RUNNER_TEMP/z3-real-libs-suite-marker.txt")" -eq 1 ]]
+          echo "Z3_REAL_LIBS_SUMMARY_LOG=$RUNNER_TEMP/z3-real-libs-suite-marker.txt" >> "$GITHUB_ENV"
           mapfile -t z2_summaries < <(find "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" -type f -name live-wine-inline-d-summary.json -print)
           [[ "${#z2_summaries[@]}" -eq 1 ]]
           test -s "${z2_summaries[0]}"
@@ -266,6 +272,7 @@ jobs:
             --z2-proton-dir "$RUNNER_TEMP/guestva-pinned-proton-ge" \
             --z2-trace-on-dir "$RUNNER_TEMP/guestva-quarantined-z2-trace-on" \
             --h3-multisize-dir "$RUNNER_TEMP/guestva-pinned-h3-ceiling" \
+            --z3-real-libs-summary-log "$Z3_REAL_LIBS_SUMMARY_LOG" \
             --out "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -r '
@@ -308,11 +315,24 @@ jobs:
             "C1 auto-SIMD structural ratios scalar/SIMD: blend_8888=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.blend_8888), blend_32=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.blend_32), solid_32=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.solid_32), copy_rect_32=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.copy_rect_32), copy_rect_32 D0/SIMD=\(.c1MarkedFrontend.crossCheck.copyRectD0OverAutoSimd) (structural-only)",
             "C1 SIMD WAT audit: liveLinuxIntegration=\(.c1SimdWatLogEvidence.liveLinuxIntegration), class=\(.c1SimdWatLogEvidence.classification), run=\(.c1SimdWatLogEvidence.runId), artifact=\(.c1SimdWatLogEvidence.artifactId)",
             (.c1SimdWatLogEvidence.functions[]),
+            (.c1SimdWatLogEvidence.auditMarkers[]),
+            "C1 16-page span marker: liveLinuxIntegration=\(.c1MultiPageSpanEvidence.liveLinuxIntegration), classification=\(.c1MultiPageSpanEvidence.classification), maxSpanPages=\(.c1MultiPageSpanEvidence.maxSpanPages), hits_le_8=\(.c1MultiPageSpanEvidence.hitsLe8)",
+            .c1MultiPageSpanEvidence.marker,
+            .c1MultiPageSpanEvidence.coalescingMarker,
             "Z3 Group E artifact: \(.z3GroupEConsumer.artifactId), commit=\(.z3GroupEConsumer.commit), liveLinuxIntegration=\(.z3GroupEConsumer.liveLinuxIntegration), class=\(.z3GroupEConsumer.classification)",
             "Z3 Wasm-internal 2D rect preflight and atomic COW proof: liveLinuxIntegration=\(.z3PreflightLogEvidence.liveLinuxIntegration), class=\(.z3PreflightLogEvidence.classification), run=\(.z3PreflightLogEvidence.runId), artifact=\(.z3PreflightLogEvidence.artifactId)",
             .z3PreflightLogEvidence.rect2d,
             .z3PreflightLogEvidence.atomicRect2d,
-            "Latest Z3 Group E consumer and native GuestVA atomic/LTO evidence: liveLinuxIntegration=\(.z3LatestStructuralEvidence.liveLinuxIntegration), run=\(.z3LatestStructuralEvidence.runId), artifact=\(.z3LatestStructuralEvidence.artifactId), exports=\(.z3LatestStructuralEvidence.exports), maxSpanPages=\(.z3LatestStructuralEvidence.maxSpanPages), guestVaAtomicChecks=\(.z3LatestStructuralEvidence.guestVaAtomicChecks), multiLibLto=\(.z3LatestStructuralEvidence.multiLibLtoStatus), clipRects2d=\(.z3LatestStructuralEvidence.clipRects2dPreflightStatus), c1SpanContract=\(.z3LatestStructuralEvidence.c1PreflightSpanContractStatus), imports=\(.z3LatestStructuralEvidence.imports), codeFlagDirectWriteViolations=\(.z3LatestStructuralEvidence.codeFlagDirectWriteViolations)",
+            "Latest Z3 Group E consumer and native GuestVA atomic/LTO evidence: liveLinuxIntegration=\(.z3LatestStructuralEvidence.liveLinuxIntegration), class=\(.z3LatestStructuralEvidence.classification), run=\(.z3LatestStructuralEvidence.runId), artifact=\(.z3LatestStructuralEvidence.artifactId), maxSpanPages=\(.z3LatestStructuralEvidence.maxSpanPages), guestVaAtomicOps=\(.z3LatestStructuralEvidence.guestVaAtomicOps), guestVaAtomicChecks=\(.z3LatestStructuralEvidence.guestVaAtomicChecks), guestVaAtomicConsumerChecks=\(.z3LatestStructuralEvidence.guestVaAtomicConsumerChecks), multiLibLto=\(.z3LatestStructuralEvidence.multiLibLtoStatus), clipRects2d=\(.z3LatestStructuralEvidence.clipRects2dPreflightStatus), c1SpanContract=\(.z3LatestStructuralEvidence.c1PreflightSpanContractStatus), imports=\(.z3LatestStructuralEvidence.imports), codeFlagDirectWriteViolations=\(.z3LatestStructuralEvidence.codeFlagDirectWriteViolations)",
+            "Z3 real-libraries suite: liveLinuxIntegration=\(.z3RealLibsSuite.liveLinuxIntegration), evidence=\(.z3RealLibsSuite.evidenceLabel), producer=\(.z3RealLibsSuite.producerSummaryFile) schema=\(.z3RealLibsSuite.producerSchema), producerSummaryPackaged=\(.z3RealLibsSuite.producerSummaryPackaged), checks=\(.z3RealLibsSuite.checks), imports=\(.z3RealLibsSuite.imports), dummyWrites=\(.z3RealLibsSuite.dummyWrites), codeFlagViolations=\(.z3RealLibsSuite.codeFlagDirectWriteViolations)",
+            "| Z3 structural-only family | UP64 result | UP32 result |",
+            "| --- | ---: | ---: |",
+            "| zlib Adler32 64 KiB | \(.z3RealLibsSuite.families.zlib.adler32_64k.up64)x | \(.z3RealLibsSuite.families.zlib.adler32_64k.up32)x |",
+            "| libpng grayscale 256x256 | \(.z3RealLibsSuite.families.libpng.gray256x256.up64)x | \(.z3RealLibsSuite.families.libpng.gray256x256.up32)x |",
+            "| pixman src-over 256x256 | \(.z3RealLibsSuite.families.pixman.srcOver256x256.up64)x | \(.z3RealLibsSuite.families.pixman.srcOver256x256.up32)x |",
+            "| UTF-8 64 KiB | \(.z3RealLibsSuite.families.textCrypto.utf8_64k.up64)x | \(.z3RealLibsSuite.families.textCrypto.utf8_64k.up32)x |",
+            "Single-value suite markers, not split by memory width: SHA-256 64 KiB span-16=\(.z3RealLibsSuite.families.textCrypto.sha256_64k_span16_us) us; pthread queue 128 span-16=\(.z3RealLibsSuite.families.libcPthread.queue128_span16_us) us",
+            "Producer JSON is not present in the pinned ZIP; suite fields above are parsed from the exact pinned Actions job marker and remain v8 mock-TLB structural evidence only.",
             "Prior incomparable C/D timing runs quarantined: \(.c2TraceImport.priorIncomparableRunsQuarantined | join(", "))",
             "C2 clean halt logs: \(.c2TraceImport.cleanHaltEvidence.count)/8 (UP32/UP64, C/D, fresh/resident)",
             "C2 quiet resident UP32+UP64 single-op evidence: status=\(.c2QuietResidentTiming.status // \"not imported\"), measurementObserved=\(.c2QuietResidentTiming.measurementObserved // false), liveLinuxIntegration=\(.c2QuietResidentTiming.liveLinuxIntegration // false)",
@@ -400,6 +420,7 @@ jobs:
             "",
             "H3 Group F ceiling is structural-only mock-TLB/private-Wasm evidence (`liveLinuxIntegration=false`); it is never counted as live D.",
             "",
+            "H3 export inventory: \(.h3MultisizeCeiling.exportCount); source artifact \(.h3MultisizeCeiling.artifactId), commit \(.h3MultisizeCeiling.commit)",
             "H3 unified SIMD WAT audit (structural-only): v128_any=\(.h3MultisizeCeiling.simdInstructionAudit.ops.v128_any), extract_lane=\(.h3MultisizeCeiling.simdInstructionAudit.ops.extract_lane), replace_lane=\(.h3MultisizeCeiling.simdInstructionAudit.ops.replace_lane), v128_load=\(.h3MultisizeCeiling.simdInstructionAudit.ops.v128_load), v128_store=\(.h3MultisizeCeiling.simdInstructionAudit.ops.v128_store)",
             "| Size | Operation | Arm | Median us | F_SCALAR us | Relative ceiling ratio |",
             "| --- | --- | --- | ---: | ---: | ---: |",
