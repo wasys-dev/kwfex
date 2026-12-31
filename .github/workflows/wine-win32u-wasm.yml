@@ -1330,6 +1330,8 @@ jobs:
             --export=kwfex_z3e_flip_y_32 \
             --export=kwfex_z3e_swap_rb_32 \
             --export=kwfex_z3e_convert_4_to_8888 \
+            --export=kwfex_z3e_blend_const_alpha_32 \
+            --export=kwfex_z3e_color_matrix_32 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
@@ -1540,6 +1542,46 @@ jobs:
                   uint8_t b = sr[x >> 1];
                   uint32_t idx = (x & 1) ? (b & 0xfu) : ((b >> 4) & 0xfu);
                   dst[(size_t)y * (size_t)w + (size_t)x] = pal[idx];
+                }
+              }
+              free(src);
+            } else if (mode == 2u) {
+              /* blend_const_alpha_32: dst = ((s*sca + d*(255-sca) + 1) + ((... + 1) >> 8)) >> 8 */
+              uint32_t sca = (uint32_t)s_stride & 0xffu;
+              uint32_t ia = 255u - sca;
+              size_t n = out_n * 4u;
+              uint8_t *d = (uint8_t *)malloc(n);
+              uint8_t *s = (uint8_t *)malloc(n);
+              if (!d || !s) { free(d); free(s); free(dst); return 3; }
+              if (fread(d, 1, n, stdin) != n || fread(s, 1, n, stdin) != n) { free(d); free(s); free(dst); return 4; }
+              uint8_t *o = (uint8_t *)dst;
+              for (size_t i = 0; i < n; ++i) {
+                uint32_t t = (uint32_t)s[i] * sca + (uint32_t)d[i] * ia + 1u;
+                o[i] = (uint8_t)((t + (t >> 8)) >> 8);
+              }
+              free(d); free(s);
+            } else if (mode == 3u) {
+              /* color_matrix_32: 32B row-major int16_t[16] 8.8 fixed-point BGRA transform */
+              int16_t m[16];
+              if (fread(m, 2, 16, stdin) != 16) { free(dst); return 4; }
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) { free(dst); return 3; }
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) { free(src); free(dst); return 4; }
+              for (int32_t y = 0; y < h; ++y) {
+                const uint32_t *sr = (const uint32_t *)(src + (size_t)y * (size_t)s_stride);
+                for (int32_t x = 0; x < w; ++x) {
+                  uint32_t p = sr[x];
+                  int32_t c[4] = { (int32_t)(p & 0xffu), (int32_t)((p >> 8) & 0xffu),
+                                   (int32_t)((p >> 16) & 0xffu), (int32_t)(p >> 24) };
+                  uint32_t op = 0;
+                  for (int r = 0; r < 4; ++r) {
+                    int32_t acc = (int32_t)m[r * 4 + 0] * c[0] + (int32_t)m[r * 4 + 1] * c[1] +
+                                  (int32_t)m[r * 4 + 2] * c[2] + (int32_t)m[r * 4 + 3] * c[3];
+                    int32_t v = acc >= 0 ? (acc >> 8) : -(((-acc) + 255) >> 8);
+                    if (v < 0) v = 0; else if (v > 255) v = 255;
+                    op |= ((uint32_t)v << (r * 8));
+                  }
+                  dst[(size_t)y * (size_t)w + (size_t)x] = op;
                 }
               }
               free(src);
