@@ -14937,13 +14937,13 @@ static const uint32_t z3_b3_perm[16] = {
   2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8
 };
 
-static inline uint32_t z3_b3_rotr32(uint32_t x, uint32_t s) {
-  return (x >> s) | (x << (32u - s));
-}
-
 #ifdef __wasm_simd128__
 static inline v128_t z3_b3_rotr32_v(v128_t x, int32_t s) {
   return wasm_v128_or(wasm_u32x4_shr(x, s), wasm_i32x4_shl(x, 32 - s));
+}
+#else
+static inline uint32_t z3_b3_rotr32(uint32_t x, uint32_t s) {
+  return (x >> s) | (x << (32u - s));
 }
 #endif
 
