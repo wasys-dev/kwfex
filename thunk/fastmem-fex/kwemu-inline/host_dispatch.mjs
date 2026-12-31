@@ -193,8 +193,14 @@ const guestAccessNames = new Set([
 let active = null;
 let layoutPrinted = false;
 
+function u64(value) {
+  // JS exposes Wasm i64 results as signed BigInts; retain the wire bits.
+  const integer = typeof value === 'bigint' ? value : BigInt(value);
+  return BigInt.asUintN(64, integer);
+}
+
 function address(value) {
-  return typeof value === 'bigint' ? value : BigInt(value);
+  return u64(value);
 }
 
 function u32(value) {
@@ -206,14 +212,14 @@ function packed(status, bytes = 0) {
 }
 
 function toIndex(value, label) {
-  const number = typeof value === 'bigint' ? Number(value) : Number(value);
+  const number = Number(u64(value));
   assert.ok(Number.isSafeInteger(number) && number >= 0,
     `${label} is outside the supported linear-memory index range`);
   return number;
 }
 
 function layoutValue(kernel, index) {
-  return BigInt(kernel.kwfex_inline_layout_value_v1(index));
+  return u64(kernel.kwfex_inline_layout_value_v1(index));
 }
 
 function readLayout(kernel, memory) {
@@ -328,8 +334,8 @@ function makeGuestImports() {
       [active.cpu, address(va)]),
     load_u32: (va) => kernelExport('kwfex_gva_load_u32_v1',
       [active.cpu, address(va)]),
-    load_u64: (va) => kernelExport('kwfex_gva_load_u64_v1',
-      [active.cpu, address(va)]),
+    load_u64: (va) => u64(kernelExport('kwfex_gva_load_u64_v1',
+      [active.cpu, address(va)])),
     store_u8: (va, value) => kernelExport('kwfex_gva_store_u8_v1',
       [active.cpu, address(va), value >>> 0]),
     store_u16: (va, value) => kernelExport('kwfex_gva_store_u16_v1',
@@ -434,7 +440,7 @@ function instantiateForDispatch(kernel, memory) {
 function collectInlineStats(exports) {
   if (mode !== 'd') return null;
   const values = [0, 1, 2, 3, 4, 5].map((index) =>
-    BigInt(exports.kwfex_inline_stats(index)));
+    u64(exports.kwfex_inline_stats(index)));
   stats.readHits += values[0];
   stats.writeHits += values[1];
   stats.slowFills += values[2];
@@ -477,7 +483,7 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
   assert.ok(outputBase + outputBytes <= bodyBytes.length,
     'private output outside private memory');
 
-  const stagingWirePointer = kernel.kwfex_gva_external_stage_v1();
+  const stagingWirePointer = u64(kernel.kwfex_gva_external_stage_v1());
   const stagingPointer = toIndex(stagingWirePointer, 'kwemu private stage');
   const kernelBytes = new Uint8Array(memory.buffer);
   assert.ok(stagingPointer + outputBytes <= kernelBytes.length,
@@ -504,8 +510,8 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
     const codeByteVa = smokeVa + 512n;
     if (codeByteVa > 0xffffffffffffffffn - 16n)
       return packed(2, 0);
-    const writeHitsBefore = BigInt(bodyExports.kwfex_inline_stats(1));
-    const codeSlowBefore = BigInt(bodyExports.kwfex_inline_stats(3));
+    const writeHitsBefore = u64(bodyExports.kwfex_inline_stats(1));
+    const codeSlowBefore = u64(bodyExports.kwfex_inline_stats(3));
     const smokeStatus = bodyExports.kwfex_ft_guestva_store_smoke(
       smokeVa, 0x9a7bc6d5e4f31201n);
     stats.smokeCalls++;
@@ -516,10 +522,10 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
     stats.smokeCalls++;
     if ((smcStatus >>> 0) !== 0)
       return packed(GUEST_FAULT, 0);
-    const writeHitsAfter = BigInt(bodyExports.kwfex_inline_stats(1));
-    const codeSlowAfter = BigInt(bodyExports.kwfex_inline_stats(3));
-    const directWriteDelta = writeHitsAfter - writeHitsBefore;
-    const codeSlowDelta = codeSlowAfter - codeSlowBefore;
+    const writeHitsAfter = u64(bodyExports.kwfex_inline_stats(1));
+    const codeSlowAfter = u64(bodyExports.kwfex_inline_stats(3));
+    const directWriteDelta = u64(writeHitsAfter - writeHitsBefore);
+    const codeSlowDelta = u64(codeSlowAfter - codeSlowBefore);
     stats.codeFlagWitnesses++;
     if (directWriteDelta !== 0n) stats.codeFlagDirectWriteViolations++;
     if (codeSlowDelta > 0n) stats.codeSlowWriteWitnesses++;
@@ -613,7 +619,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     const inlineCall = collectInlineStats(body.exports);
     const pendingFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
     const faultAddress = pendingFault === 1
-      ? BigInt(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
+      ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
     const faultAccess = pendingFault === 1
       ? kernel.kwfex_gva_last_fault_access_v1() >>> 0 : 0;
     if (pendingFault === 1) {
@@ -622,11 +628,11 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         `KWFEX_INLINE_REQUIRED_FAULT mode=${mode} profile=${profile} op=${op >>> 0} occurrence=${occurrence} va=0x${faultAddress.toString(16)} access=${faultAccess}\n`);
     }
     const resolver = {
-      reads: BigInt(kernel.kwfex_gva_read_calls_v1()),
-      writes: BigInt(kernel.kwfex_gva_write_calls_v1()),
-      faults: BigInt(kernel.kwfex_gva_fault_calls_v1()),
-      readBytes: BigInt(kernel.kwfex_gva_read_bytes_v1()),
-      writeBytes: BigInt(kernel.kwfex_gva_write_bytes_v1()),
+      reads: u64(kernel.kwfex_gva_read_calls_v1()),
+      writes: u64(kernel.kwfex_gva_write_calls_v1()),
+      faults: u64(kernel.kwfex_gva_fault_calls_v1()),
+      readBytes: u64(kernel.kwfex_gva_read_bytes_v1()),
+      writeBytes: u64(kernel.kwfex_gva_write_bytes_v1()),
     };
     stats.resolverReads += resolver.reads;
     stats.resolverWrites += resolver.writes;
