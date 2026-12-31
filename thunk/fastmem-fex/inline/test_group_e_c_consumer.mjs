@@ -324,6 +324,13 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      host.cCalls.loads === 0 && host.cCalls.stores === 0 &&
      sha256Hex(host.readPages(vaDst, 5)) === expFillU32Hash,
     `${label}: c_group_e_fill_u32 exact 5-page SIMD fill parity with 0 C calls`);
+  for (const [uniVal, uniByte] of [[0x00000000, 0x00], [0xffffffff, 0xff], [0x3c3c3c3c, 0x3c]]) {
+    host.resetCounters();
+    ok(inst.exports.c_group_e_fill_u32(vaDst, uniVal, 5 * 1024) === 0 &&
+       host.cCalls.loads === 0 && host.cCalls.stores === 0 &&
+       host.readPages(vaDst, 5).every((b) => b === uniByte),
+      `${label}: c_group_e_fill_u32 uniform-byte fast path 0x${uniVal.toString(16).padStart(8, "0")} exact 5-page parity`);
+  }
   for (const cntPx of [0, 1, 3, 5, 19]) {
     inst.exports.c_group_e_fill_b(vaDst, 0x00, 128);
     ok(inst.exports.c_group_e_fill_u32(vaDst, 0x11223344, cntPx) === 0,

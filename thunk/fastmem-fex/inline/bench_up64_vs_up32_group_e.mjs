@@ -86,12 +86,14 @@ function buildControlWasm(isMem64) {
   const memImp = isMem64
     ? [...encStr("env"), ...encStr("mem"), 0x02, 0x04, ...encU64(8n)]
     : [...encStr("env"), ...encStr("mem"), 0x02, 0x00, ...encU32(8)];
-  const funcs = [encU32(0), encU32(1), encU32(0), encU32(2)];
+  const funcs = [encU32(0), encU32(1), encU32(0), encU32(2), encU32(2), encU32(1)];
   const exports = [
     [...encStr("ctrl_copy"), 0x00, 0],
     [...encStr("ctrl_fill"), 0x00, 1],
     [...encStr("ctrl_xor_v128"), 0x00, 2],
     [...encStr("ctrl_fill_u32"), 0x00, 3],
+    [...encStr("ctrl_fill_u32_ptr_inc"), 0x00, 4],
+    [...encStr("ctrl_fill_u32_64x4k_mfill"), 0x00, 5],
   ];
   const bodies = [
     /* ctrl_copy(dst, src, len) */
@@ -134,6 +136,34 @@ function buildControlWasm(isMem64) {
           0x20, 0, 0x20, 3, 0xfd, 0x0b, 0x00, 0x00,
           0x20, 0, ...cAddr(16), addOp, 0x21, 0,
           0x20, 2, 0x41, 0x04, 0x6b, 0x21, 2,
+          0x0c, 1,
+        0x0b,
+      0x0b,
+      0x0b,
+    ]),
+    /* ctrl_fill_u32_ptr_inc(dst, val, count_u32) — offset=0 only, ptr += 16 */
+    encBody([{ count: 1, type: VAL_V128 }], [
+      0x20, 1, 0xfd, 0x11, 0x21, 3,
+      0x03, 0x40,
+        0x20, 2, 0x41, 0x04, 0x4f,
+        0x04, 0x40,
+          0x20, 0, 0x20, 3, 0xfd, 0x0b, 0x00, 0x00,
+          0x20, 0, ...cAddr(16), addOp, 0x21, 0,
+          0x20, 2, 0x41, 0x04, 0x6b, 0x21, 2,
+          0x0c, 1,
+        0x0b,
+      0x0b,
+      0x0b,
+    ]),
+    /* ctrl_fill_u32_64x4k_mfill(dst, val, len) — 64 calls x 4 KiB memory.fill */
+    encBody([{ count: 1, type: VAL_I32 }], [
+      0x41, ...encS32(64), 0x21, 3,
+      0x03, 0x40,
+        0x20, 3,
+        0x04, 0x40,
+          0x20, 0, 0x20, 1, ...cAddr(4096), 0xfc, 0x0b, 0x00,
+          0x20, 0, ...cAddr(4096), addOp, 0x21, 0,
+          0x20, 3, 0x41, 0x01, 0x6b, 0x21, 3,
           0x0c, 1,
         0x0b,
       0x0b,
@@ -282,6 +312,15 @@ addRow("ctrl_xor_v128_256k", "pure_mem_control",
 addRow("ctrl_fill_u32_256k", "pure_mem_control",
   measure(() => c64.ctrl_fill_u32(BigInt(BUF_BYTES), 0xdeadbeef, BUF_U32)),
   measure(() => c32.ctrl_fill_u32(BUF_BYTES, 0xdeadbeef, BUF_U32)));
+addRow("ctrl_fill_u32_64x4k_4x_off", "fill_u32_ablation",
+  measure(() => { for (let p = 0; p < BUF_PAGES; p++) c64.ctrl_fill_u32(BigInt(BUF_BYTES + p * 4096), 0xdeadbeef, 1024); }),
+  measure(() => { for (let p = 0; p < BUF_PAGES; p++) c32.ctrl_fill_u32(BUF_BYTES + p * 4096, 0xdeadbeef, 1024); }));
+addRow("ctrl_fill_u32_64x4k_ptr_inc", "fill_u32_ablation",
+  measure(() => { for (let p = 0; p < BUF_PAGES; p++) c64.ctrl_fill_u32_ptr_inc(BigInt(BUF_BYTES + p * 4096), 0xdeadbeef, 1024); }),
+  measure(() => { for (let p = 0; p < BUF_PAGES; p++) c32.ctrl_fill_u32_ptr_inc(BUF_BYTES + p * 4096, 0xdeadbeef, 1024); }));
+addRow("ctrl_fill_u32_64x4k_mfill", "fill_u32_ablation",
+  measure(() => c64.ctrl_fill_u32_64x4k_mfill(BigInt(BUF_BYTES), 0xff, BigInt(BUF_BYTES))),
+  measure(() => c32.ctrl_fill_u32_64x4k_mfill(BUF_BYTES, 0xff, BUF_BYTES)));
 
 /* 2. Full Group E scattered 256 KiB (64 pages each, 256x256 RGBA32 equivalent) */
 const h64 = new MockHost(true);
@@ -307,6 +346,7 @@ for (const [name, fn64, fn32] of [
   ["group_e_copy_b2b_256k", () => i64.c_group_e_copy_b2b(vaDst, vaSrc, BUF_BYTES), () => i32.c_group_e_copy_b2b(vaDst, vaSrc, BUF_BYTES)],
   ["group_e_fill_b_256k", () => i64.c_group_e_fill_b(vaDst, 0x3c, BUF_BYTES), () => i32.c_group_e_fill_b(vaDst, 0x3c, BUF_BYTES)],
   ["group_e_fill_u32_256k", () => i64.c_group_e_fill_u32(vaDst, 0xdeadbeef, BUF_U32), () => i32.c_group_e_fill_u32(vaDst, 0xdeadbeef, BUF_U32)],
+  ["group_e_fill_u32_uniform_256k", () => i64.c_group_e_fill_u32(vaDst, 0xffffffff, BUF_U32), () => i32.c_group_e_fill_u32(vaDst, 0xffffffff, BUF_U32)],
   ["group_e_copy_xor_v128_256k", () => i64.c_group_e_copy_xor_v128(vaDst, vaSrc, BUF_U32), () => i32.c_group_e_copy_xor_v128(vaDst, vaSrc, BUF_U32)],
   ["group_e_blend_3stream_v128_256k", () => i64.c_group_e_blend_3stream_v128(vaDst, vaSrc, vaB, BUF_U32), () => i32.c_group_e_blend_3stream_v128(vaDst, vaSrc, vaB, BUF_U32)],
   ["group_e_scale_add_f32_256k", () => i64.c_group_e_scale_add_f32(vaDst, vaF32, 1.5, -0.25, BUF_U32), () => i32.c_group_e_scale_add_f32(vaDst, vaF32, 1.5, -0.25, BUF_U32)],
