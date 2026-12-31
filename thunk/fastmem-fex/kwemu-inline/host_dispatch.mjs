@@ -223,7 +223,7 @@ const stats = {
 };
 let residentInstance = null;
 const dispatchKeys = new Map();
-const successfulBaselineKeys = new Set();
+const firstSuccessfulKeyByOp = new Map();
 const dispatchEvents = [];
 const quietTimingProof = Object.fromEntries([1, 2].map((op) => [String(op), {
   dispatches: 0,
@@ -878,11 +878,13 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     throw new Error('reentrant dispatch rejected while a CPU binding is active');
   }
   const guestArgs = [address(a0), address(a1), address(a2), u32(a3), u32(a4), address(a5)];
-  const key = `${op >>> 0}:${address(a0)}:${address(a1)}:${address(a2)}:${address(a3)}:${address(a4)}:${address(a5)}:${address(resultVa)}`;
+  const operation = op >>> 0;
+  const key = `${operation}:${address(a0)}:${address(a1)}:${address(a2)}:${address(a3)}:${address(a4)}:${address(a5)}:${address(resultVa)}`;
   const occurrence = (dispatchKeys.get(key) ?? 0) + 1;
   dispatchKeys.set(key, occurrence);
-  const quietTimed = quietTimingEnabled && successfulBaselineKeys.has(key) &&
-    (op >>> 0) >= 1 && (op >>> 0) <= 2 &&
+  const quietTimed = quietTimingEnabled &&
+    firstSuccessfulKeyByOp.get(operation) === key &&
+    operation >= 1 && operation <= 2 &&
     occurrence >= 2 && occurrence <= 65;
   const accessImportsBefore = stats.guestAccessImports;
   const bindingCallbacksBefore = stats.tlbBindingCallbacks;
@@ -961,10 +963,16 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       result = writeOutput(kernel, memory, cpu, resultVa, body.exports,
         op >>> 0, { quietTimed, hashOutput: !quietTimed || occurrence === 65 });
     }
-    const inlineCall = quietTimed && occurrence < 65
+    const dispatchStatus = Number(result & 0xffffffffn);
+    const dispatchOutputBytes = Number(result >> 32n);
+    if (!firstSuccessfulKeyByOp.has(operation) && occurrence === 1 &&
+        dispatchStatus === 0 && operation >= 1 && operation <= 2)
+      firstSuccessfulKeyByOp.set(operation, key);
+    const recordQuietTimed = quietTimed && dispatchStatus === 0;
+    const inlineCall = recordQuietTimed && occurrence < 65
       ? null : collectInlineStats(body.exports);
     const pendingFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
-    if (quietTimed)
+    if (recordQuietTimed)
       assert.equal(pendingFault, 0,
         `quiet timed operation ${op >>> 0} unexpectedly requested a Linux page-fault restart`);
     const faultAddress = pendingFault === 1
@@ -976,7 +984,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       process.stderr.write(
         `KWFEX_INLINE_REQUIRED_FAULT mode=${mode} profile=${profile} op=${op >>> 0} occurrence=${occurrence} va=0x${faultAddress.toString(16)} access=${faultAccess}\n`);
     }
-    const resolver = quietTimed ? {
+    const resolver = recordQuietTimed ? {
       reads: 0n, writes: 0n, faults: 0n, readBytes: 0n, writeBytes: 0n,
     } : {
       reads: u64(kernel.kwfex_gva_read_calls_v1()),
@@ -985,18 +993,13 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       readBytes: u64(kernel.kwfex_gva_read_bytes_v1()),
       writeBytes: u64(kernel.kwfex_gva_write_bytes_v1()),
     };
-    if (!quietTimed) {
+    if (!recordQuietTimed) {
       stats.resolverReads += resolver.reads;
       stats.resolverWrites += resolver.writes;
       stats.resolverFaults += resolver.faults;
       stats.resolverReadBytes += resolver.readBytes;
       stats.resolverWriteBytes += resolver.writeBytes;
     }
-    const dispatchStatus = Number(result & 0xffffffffn);
-    const dispatchOutputBytes = Number(result >> 32n);
-    if (!quietTimed && occurrence === 1 && dispatchStatus === 0 &&
-        (op >>> 0) >= 1 && (op >>> 0) <= 2)
-      successfulBaselineKeys.add(key);
     const guestAccessImports = stats.guestAccessImports - accessImportsBefore;
     const postOperationGuestAccessImports =
       guestAccessImports - operationGuestAccessImports;
@@ -1013,7 +1016,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       stats.dispatchCompleted++;
     const outputSha256 = dispatchStatus === 0 ? active.outputSha256 : null;
     if (dispatchStatus === 0)
-      assert.ok(quietTimed || /^[0-9a-f]{64}$/.test(outputSha256 ?? ''),
+      assert.ok(recordQuietTimed || /^[0-9a-f]{64}$/.test(outputSha256 ?? ''),
         'successful guest output lacks a committed-byte digest');
     const diagnosticBeforeUnbindNs = process.hrtime.bigint() - diagnosticStarted;
     if (unbindTlb) {
@@ -1022,7 +1025,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       timedWasmExec(() => unbind());
     }
     const traceRecordStarted = process.hrtime.bigint();
-    const event = quietTimed ? null : {
+    const event = recordQuietTimed ? null : {
       mode,
       profile,
       ordinal: stats.dispatchAttempts,
@@ -1063,7 +1066,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       smc_witness: active.smcWitness,
     };
     const diagnosticOverheadNs = diagnosticBeforeUnbindNs +
-      (quietTimed ? 0n : process.hrtime.bigint() - traceRecordStarted);
+      (recordQuietTimed ? 0n : process.hrtime.bigint() - traceRecordStarted);
     const dispatchWallNs = process.hrtime.bigint() - dispatchStarted;
     const otherHostNs = dispatchWallNs - active.wasmExecNs -
       active.instanceSetupNs - diagnosticOverheadNs;
@@ -1074,7 +1077,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     stats.instanceSetupNs += active.instanceSetupNs;
     stats.diagnosticOverheadNs += diagnosticOverheadNs;
     stats.otherHostNs += otherHostNs;
-    if (quietTimed) {
+    if (recordQuietTimed) {
       const quiet = quietTimingProof[String(op >>> 0)];
       assert.ok(quiet, `quiet timing received unsupported operation ${op >>> 0}`);
       if (quiet.dispatches === 0) quiet.outputBytes = dispatchOutputBytes;
