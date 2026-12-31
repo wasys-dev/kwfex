@@ -59,25 +59,72 @@ function reachableInternalFunctions(root) {
   return reachable;
 }
 
+function stripWatComments(body) {
+  const chars = body.split("");
+  let lineComment = false;
+  let blockDepth = 0;
+  let quoted = false;
+  let escaped = false;
+  const blank = (index) => {
+    if (chars[index] !== "\n" && chars[index] !== "\r") chars[index] = " ";
+  };
+  for (let index = 0; index < chars.length; index++) {
+    const current = chars[index];
+    const next = chars[index + 1];
+    if (lineComment) {
+      if (current === "\n") lineComment = false;
+      else blank(index);
+      continue;
+    }
+    if (blockDepth > 0) {
+      if (current === "(" && next === ";") {
+        blank(index);
+        blank(index + 1);
+        blockDepth++;
+        index++;
+      } else if (current === ";" && next === ")") {
+        blank(index);
+        blank(index + 1);
+        blockDepth--;
+        index++;
+      } else {
+        blank(index);
+      }
+      continue;
+    }
+    if (quoted) {
+      blank(index);
+      if (escaped) escaped = false;
+      else if (current === "\\") escaped = true;
+      else if (current === '"') quoted = false;
+      continue;
+    }
+    if (current === '"') {
+      blank(index);
+      quoted = true;
+    } else if (current === ";" && next === ";") {
+      blank(index);
+      blank(index + 1);
+      lineComment = true;
+      index++;
+    } else if (current === "(" && next === ";") {
+      blank(index);
+      blank(index + 1);
+      blockDepth = 1;
+      index++;
+    }
+  }
+  return chars.join("");
+}
+
 function loopFrames(body) {
+  const code = stripWatComments(body);
   const ranges = [];
-  for (const match of body.matchAll(/\(loop\b/g)) {
+  for (const match of code.matchAll(/\(loop\b/g)) {
     const start = match.index;
     let depth = 0;
-    let quoted = false;
-    let escaped = false;
-    for (let index = start; index < body.length; index++) {
-      const character = body[index];
-      if (quoted) {
-        if (escaped) escaped = false;
-        else if (character === "\\") escaped = true;
-        else if (character === '"') quoted = false;
-        continue;
-      }
-      if (character === '"') {
-        quoted = true;
-        continue;
-      }
+    for (let index = start; index < code.length; index++) {
+      const character = code[index];
       if (character === "(") depth++;
       else if (character === ")" && --depth === 0) {
         ranges.push({ start, end: index });
@@ -86,6 +133,22 @@ function loopFrames(body) {
     }
     assert(depth === 0, "unterminated WAT loop while auditing vector lanes");
   }
+  const controlStack = [];
+  for (const match of code.matchAll(/^[\t ]*([a-z_][a-z0-9_.]*)\b/gm)) {
+    const opcode = match[1];
+    if (["block", "loop", "if", "try", "try_table"].includes(opcode)) {
+      controlStack.push({ kind: opcode, start: match.index + match[0].lastIndexOf(opcode) });
+    } else if (opcode === "end") {
+      const frame = controlStack.pop();
+      assert(frame, "unmatched end while auditing flat WAT control flow");
+      if (frame.kind === "loop") {
+        const lineEnd = code.indexOf("\n", match.index);
+        ranges.push({ start: frame.start, end: lineEnd < 0 ? code.length : lineEnd });
+      }
+    }
+  }
+  assert(controlStack.length === 0, "unterminated flat WAT control flow while auditing vector lanes");
+  ranges.sort((left, right) => left.start - right.start);
   return ranges;
 }
 
@@ -94,7 +157,8 @@ function matches(text, pattern) {
 }
 
 function loopFrameStats(body, vectorMemoryFunctions) {
-  const frames = loopFrames(body);
+  const code = stripWatComments(body);
+  const frames = loopFrames(code);
   return frames.map((frame) => {
     const nested = frames.filter((candidate) => candidate.start > frame.start &&
       candidate.end < frame.end);
@@ -104,10 +168,10 @@ function loopFrameStats(body, vectorMemoryFunctions) {
     let cursor = frame.start;
     let directBody = "";
     for (const child of children.sort((a, b) => a.start - b.start)) {
-      directBody += body.slice(cursor, child.start);
+      directBody += code.slice(cursor, child.start);
       cursor = child.end + 1;
     }
-    directBody += body.slice(cursor, frame.end + 1);
+    directBody += code.slice(cursor, frame.end + 1);
     const callsVectorMemoryHelper = [...directBody.matchAll(/\bcall \$([^\s()]+)/g)]
       .some((match) => vectorMemoryFunctions.has(match[1]));
     const vectorOps = matches(directBody,
