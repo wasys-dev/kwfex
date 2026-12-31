@@ -16,11 +16,13 @@ This entry reuses the immutable ABI 10 assets from kwfex PR #91 and the official
 
 The upstream page at this pin selects `proton-arm64` and FEX. Its Wine Unix ELF is AArch64 and the guest ICD is the arm64 build with library path `/usr/lib/kw/libvulkan_kw.so`. The page uses wland and its Xwayland relay (`DISPLAY=:1`, `winex11.drv` by default); the unmodified page checker exercises browser typing, a mouse-opened menu, and Save As. `kw-wine-env` retains the normal ALSA setup and configures `dmix` when the guest sound device is present. The run does not set `KW_WINE_SOUND=null` or claim that the browser test measured audio output.
 
-The workflow points the upstream page source selector at the already-staged #91 ABI 10 files. This matters because the pinned upstream source checkout's latest public release advertises ABI 7; allowing its default release selection would reject the ABI 10 checkout before the page starts. No kernel or distro is rebuilt. From the `vendor/unkernel` repository root, run the upstream page check with the staged bundle selected explicitly, using one CPU because the frozen #91 artifact is the UP profile and asking the page checker to relaunch its first tile:
+The workflow points the upstream page source selector at the already-staged #91 ABI 10 files. This matters because the pinned upstream source checkout's latest public release advertises ABI 7; allowing its default release selection would reject the ABI 10 checkout before the page starts. No kernel or distro is rebuilt. The page's optional Wine-app archive is generated from the pinned upstream source before Vite starts, then supplied explicitly; this prevents its first-run generation from causing a dev-server reload during the UI test. From the `vendor/unkernel` repository root, the reusable sequence is:
 
 ```sh
+bash guest/wine/programs.sh vendor/build/wine/wine-programs.bin
 KW_KERNEL="$PWD/vendor/build/bundle/unkernel.wasm" \
 KW_DISTROS="$PWD/vendor/build/distro" \
+KW_WINE_PROGRAMS="$PWD/vendor/build/wine/wine-programs.bin" \
 node --experimental-strip-types test/wine/page-check.mjs \
   --gpu --cpus 1 --mem 2048 --tiles wine --again \
   --shots "$RUNNER_TEMP/official-page-shots" --timeout 1800 --verbose

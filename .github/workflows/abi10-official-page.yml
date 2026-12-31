@@ -166,12 +166,23 @@ jobs:
           cat out/route-contract.json
           cat out/x86-relay-launch-contract.json
 
+      - name: Prepare the pinned upstream Wine page programs before Vite starts
+        timeout-minutes: 30
+        working-directory: vendor/unkernel
+        run: |
+          set -euo pipefail
+          bash guest/wine/programs.sh vendor/build/wine/wine-programs.bin
+          test -s vendor/build/wine/wine-programs.bin
+          sha256sum vendor/build/wine/wine-programs.bin \
+            > "$GITHUB_WORKSPACE/out/wine-programs.sha256"
+
       - name: Run the unmodified official upstream Wine page check
         timeout-minutes: 130
         working-directory: vendor/unkernel
         env:
           KW_KERNEL: ${{ github.workspace }}/vendor/unkernel/vendor/build/bundle/unkernel.wasm
           KW_DISTROS: ${{ github.workspace }}/vendor/unkernel/vendor/build/distro
+          KW_WINE_PROGRAMS: ${{ github.workspace }}/vendor/unkernel/vendor/build/wine/wine-programs.bin
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/out/official-page-shots"
@@ -183,6 +194,11 @@ jobs:
           grep -F 'PASS wine menu by mouse' "$GITHUB_WORKSPACE/out/official-page.log"
           grep -F 'PASS wine Save As' "$GITHUB_WORKSPACE/out/official-page.log"
           grep -F 'wine again' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'Windows programs: yes (KW_WINE_PROGRAMS=' "$GITHUB_WORKSPACE/out/official-page.log"
+          if grep -Fq 'building the Windows programs of the Wine apps' "$GITHUB_WORKSPACE/out/official-page.log"; then
+            echo 'Vite unexpectedly invoked the Wine program builder after startup' >&2
+            exit 1
+          fi
           grep -F 'all passed' "$GITHUB_WORKSPACE/out/official-page.log"
 
       - name: Reuse #91 strict guest machine-close oracle
@@ -229,6 +245,7 @@ jobs:
             out/route-contract.json
             out/x86-relay-launch-contract.json
             out/staged-assets.sha256
+            out/wine-programs.sha256
             out/machine-close/**
             out/summary.json
             test/abi10-official-page/contract.json
