@@ -211,6 +211,60 @@ for (let i = 0; i < copyCases.length; i++) {
   assert(got.equals(nat.data) && !got.equals(dstInit), `${tc.name}: copy_rect parity`);
 }
 
+/* ---------- 3b. funcs_16 / funcs_24 solid_rects & copy_rect (GE-Proton11-20 & Wine 11.0!) ---------- */
+const solidBppCases = [
+  { name: "solid16_td_copy", bpp: 16, w: 23, h: 13, stride: 23 * 2 + 6, andM: 0x0000, xorM: 0x3b71, rects: [{ l: 1, t: 1, r: 9, b: 7 }, { l: 11, t: 4, r: 21, b: 12 }] },
+  { name: "solid16_bu_xor",  bpp: 16, w: 19, h: 11, stride: -(19 * 2 + 4), andM: 0xffff, xorM: 0x5aa5, rects: [{ l: 0, t: 1, r: 17, b: 10 }] },
+  { name: "solid24_td_copy", bpp: 24, w: 21, h: 13, stride: 21 * 3 + 5, andM: 0x000000, xorM: 0x11aa55, rects: [{ l: 2, t: 1, r: 10, b: 8 }, { l: 11, t: 5, r: 20, b: 12 }] },
+  { name: "solid24_bu_xor",  bpp: 24, w: 17, h: 11, stride: -(17 * 3 + 3), andM: 0xffffff, xorM: 0x336699, rects: [{ l: 1, t: 2, r: 16, b: 10 }] },
+];
+for (let i = 0; i < solidBppCases.length; i++) {
+  const tc = solidBppCases[i];
+  const B = tc.bpp >> 3;
+  const dstLen = (tc.h - 1) * Math.abs(tc.stride) + tc.w * B;
+  const dstR0 = tc.stride > 0 ? 0 : (tc.h - 1) * Math.abs(tc.stride);
+  const dstInit = makePattern(dstLen, 800 + i);
+  const nat = callNative([
+    u32le(6), i32le(tc.w), i32le(tc.h), i32le(tc.stride), i32le(tc.bpp), u32le(tc.rects.length),
+    u32le(tc.andM), u32le(tc.xorM), u32le(dstR0), u32le(dstLen), encodeRects(tc.rects), dstInit,
+  ]);
+  assert(nat.rc === 0, `${tc.name}: native rc`);
+  const u8 = new Uint8Array(ex.memory.buffer);
+  u8.set(dstInit, dstPtr); u8.set(encodeRects(tc.rects), rectsPtr);
+  assert((ex.kwfex_dib_solid_rects_bpp(dstR0 >>> 0, tc.w, tc.h, tc.stride, tc.bpp, tc.rects.length, tc.andM >>> 0, tc.xorM >>> 0) >>> 0) === 0, `${tc.name}: wasm rc`);
+  const got = Buffer.from(new Uint8Array(ex.memory.buffer, dstPtr, dstLen));
+  assert(got.equals(nat.data) && !got.equals(dstInit), `${tc.name}: solid_rects_bpp parity`);
+}
+
+const copyBppCases = [
+  { name: "copy16_td_srccopy",   bpp: 16, w: 25, h: 15, dstStride: 25 * 2 + 6, srcW: 29, srcH: 19, srcStride: 29 * 2 + 4, l: 2, t: 1, r: 21, b: 13, ox: 2, oy: 1, rop2: 13 },
+  { name: "copy16_bu_srcinvert", bpp: 16, w: 21, h: 13, dstStride: -(21 * 2 + 4), srcW: 27, srcH: 17, srcStride: -(27 * 2 + 6), l: 1, t: 2, r: 18, b: 11, ox: 1, oy: 2, rop2: 7 },
+  { name: "copy24_td_srccopy",   bpp: 24, w: 23, h: 13, dstStride: 23 * 3 + 5, srcW: 27, srcH: 17, srcStride: 27 * 3 + 3, l: 1, t: 1, r: 20, b: 12, ox: 2, oy: 1, rop2: 13 },
+  { name: "copy24_bu_srcinvert", bpp: 24, w: 19, h: 11, dstStride: -(19 * 3 + 3), srcW: 23, srcH: 15, srcStride: -(23 * 3 + 5), l: 0, t: 1, r: 17, b: 10, ox: 1, oy: 1, rop2: 7 },
+];
+for (let i = 0; i < copyBppCases.length; i++) {
+  const tc = copyBppCases[i];
+  const B = tc.bpp >> 3;
+  const dstLen = (tc.h - 1) * Math.abs(tc.dstStride) + tc.w * B;
+  const srcLen = (tc.srcH - 1) * Math.abs(tc.srcStride) + tc.srcW * B;
+  const dstR0 = tc.dstStride > 0 ? 0 : (tc.h - 1) * Math.abs(tc.dstStride);
+  const srcR0 = tc.srcStride > 0 ? 0 : (tc.srcH - 1) * Math.abs(tc.srcStride);
+  const srcInit = makePattern(srcLen, 900 + i);
+  const dstInit = makePattern(dstLen, 1000 + i);
+  const nat = callNative([
+    u32le(7), i32le(tc.w), i32le(tc.h), i32le(tc.dstStride), u32le(dstR0), u32le(dstLen),
+    i32le(tc.srcW), i32le(tc.srcH), i32le(tc.srcStride), u32le(srcR0), u32le(srcLen),
+    i32le(tc.bpp), i32le(tc.l), i32le(tc.t), i32le(tc.r), i32le(tc.b), i32le(tc.ox), i32le(tc.oy), i32le(tc.rop2),
+    srcInit, dstInit,
+  ]);
+  assert(nat.rc === 0, `${tc.name}: native rc`);
+  const u8 = new Uint8Array(ex.memory.buffer);
+  u8.set(srcInit, srcPtr); u8.set(dstInit, dstPtr);
+  assert((ex.kwfex_dib_copy_rect_bpp(dstR0 >>> 0, tc.w, tc.h, tc.dstStride, srcR0 >>> 0, tc.srcW, tc.srcH, tc.srcStride, tc.bpp, tc.l, tc.t, tc.r, tc.b, tc.ox, tc.oy, tc.rop2) >>> 0) === 0, `${tc.name}: wasm rc`);
+  const got = Buffer.from(new Uint8Array(ex.memory.buffer, dstPtr, dstLen));
+  assert(got.equals(nat.data) && !got.equals(dstInit), `${tc.name}: copy_rect_bpp parity`);
+}
+
 /* ---------- 4. get_rop_codes (real dlls/win32u/dibdrv/objects.c:92 — ROP2 1..16!) ---------- */
 const rops = [1, 2, 4, 6, 7, 9, 11, 13, 15, 16];
 const ropResults = [];
@@ -240,7 +294,7 @@ if (typeof ex.kwfex_dib_get_default_color_table === "function") {
 assert(importsList.length === 0, `expected ZERO imports in multi-TU dibdrv wasm, got ${importsList.length}`);
 assert(invokedImports.length === 0, "executed multi-TU ops invoked zero unresolved external imports");
 const calls = ex.kwfex_dib_call_count() >>> 0;
-const expectedCalls = blendCases.length + solidCases.length + copyCases.length + rops.length + palResults.length;
+const expectedCalls = blendCases.length + solidCases.length + copyCases.length + solidBppCases.length + copyBppCases.length + rops.length + palResults.length;
 assert(calls === expectedCalls, `single resident instance reused (${calls} == ${expectedCalls})`);
 
 const report = {
@@ -257,17 +311,21 @@ const report = {
     "primitives.c:funcs_16.blend_rects",
     "primitives.c:funcs_8888.solid_rects",
     "primitives.c:funcs_8888.copy_rect",
+    "primitives.c:funcs_16.solid_rects",
+    "primitives.c:funcs_16.copy_rect",
+    "primitives.c:funcs_24.solid_rects",
+    "primitives.c:funcs_24.copy_rect",
     "objects.c:get_rop_codes",
     ...(palResults.length ? ["dib.c:get_default_color_table"] : []),
   ],
   checks,
   blend_cases: blendCases.length,
-  solid_cases: solidCases.length,
-  copy_cases: copyCases.length,
+  solid_cases: solidCases.length + solidBppCases.length,
+  copy_cases: copyCases.length + copyBppCases.length,
   rop_codes_tested: ropResults,
   color_tables_tested_bpp: palResults,
   calls,
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2));
-console.log(`PASS [H3_WINE_DIBDRV_LIB_PARITY] checks=${checks} blend=${blendCases.length} solid=${solidCases.length} copy=${copyCases.length} rops=${rops.length} pals=${palResults.length} imports=${importsList.length} invoked_imports=0 instances=1 wasm_bytes=${wasmBytes.length}`);
-console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=4 blend_32=4 blend_555=2 blend_565=2 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} rops=${rops.length} pals=${palResults.length} imports=0`);
+console.log(`PASS [H3_WINE_DIBDRV_LIB_PARITY] checks=${checks} blend=${blendCases.length} solid=${solidCases.length + solidBppCases.length} copy=${copyCases.length + copyBppCases.length} rops=${rops.length} pals=${palResults.length} imports=${importsList.length} invoked_imports=0 instances=1 wasm_bytes=${wasmBytes.length}`);
+console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=4 blend_32=4 blend_555=2 blend_565=2 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} solid_16=2 copy_rect_16=2 solid_24=2 copy_rect_24=2 rops=${rops.length} pals=${palResults.length} imports=0`);

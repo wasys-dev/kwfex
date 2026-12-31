@@ -650,9 +650,10 @@ int32_t kwfex_z3e_convert_555_to_8888_v128(
   const int32_t is_contig = (d_stride == d_rb && s_stride == s_rb && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
+  gva_dual_cursor_t dc;
+  gva_dc_init_2d(&dc, dst_va_row0, d_rb, h, d_stride, src_va_row0, s_rb, s_stride);
   for (int32_t y = 0; y < rows; ++y) {
-    gva_dual_cursor_t dc;
-    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+    gva_dc_seek(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
                      src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
@@ -1064,9 +1065,10 @@ int32_t kwfex_z3e_convert_565_to_8888_v128(
   const int32_t is_contig = (d_stride == d_rb && s_stride == s_rb && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
+  gva_dual_cursor_t dc;
+  gva_dc_init_2d(&dc, dst_va_row0, d_rb, h, d_stride, src_va_row0, s_rb, s_stride);
   for (int32_t y = 0; y < rows; ++y) {
-    gva_dual_cursor_t dc;
-    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+    gva_dc_seek(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
                      src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
@@ -1366,9 +1368,10 @@ int32_t kwfex_z3e_convert_24_to_8888_v128(
   const int32_t is_contig = (d_stride == d_rb && s_stride == s_rb && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
+  gva_dual_cursor_t dc;
+  gva_dc_init_2d(&dc, dst_va_row0, d_rb, h, d_stride, src_va_row0, s_rb, s_stride);
   for (int32_t y = 0; y < rows; ++y) {
-    gva_dual_cursor_t dc;
-    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+    gva_dc_seek(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
                      src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
@@ -1422,9 +1425,10 @@ int32_t kwfex_z3e_convert_8888_to_24_v128(
   const int32_t is_contig = (d_stride == d_rb && s_stride == s_rb && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
+  gva_dual_cursor_t dc;
+  gva_dc_init_2d(&dc, dst_va_row0, d_rb, h, d_stride, src_va_row0, s_rb, s_stride);
   for (int32_t y = 0; y < rows; ++y) {
-    gva_dual_cursor_t dc;
-    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+    gva_dc_seek(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
                      src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
@@ -1793,9 +1797,10 @@ int32_t kwfex_z3e_blend_24_v128(
   const int32_t is_contig = (d_stride == d_rb && s_stride == s_rb && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
+  gva_dual_cursor_t dc;
+  gva_dc_init_2d(&dc, dst_va_row0, d_rb, h, d_stride, src_va_row0, s_rb, s_stride);
   for (int32_t y = 0; y < rows; ++y) {
-    gva_dual_cursor_t dc;
-    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+    gva_dc_seek(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
                      src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
@@ -4040,9 +4045,10 @@ int32_t kwfex_z3e_convert_8888_to_565_v128(
   const int32_t is_contig = (d_stride == d_rb && s_stride == s_rb && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
+  gva_dual_cursor_t dc;
+  gva_dc_init_2d(&dc, dst_va_row0, d_rb, h, d_stride, src_va_row0, s_rb, s_stride);
   for (int32_t y = 0; y < rows; ++y) {
-    gva_dual_cursor_t dc;
-    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+    gva_dc_seek(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
                      src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
@@ -5584,12 +5590,18 @@ int32_t kwfex_z3e_tile_pattern_32(
 }
 
 /* Overlap-safe arbitrary-byte-width 2D rect copy (no preflight; caller preflights!).
- * Handles H+/H-/V+/self/diagonal overlaps, negative strides, and cross-page straddles. */
+ * Hoisted directional-anchor span caches (d_sc/s_sc) accelerate copy_rect_16, copy_rect_24,
+ * and batch_copy_32 across H+/H-/V+/self/diagonal overlaps, negative strides, and straddles. */
 static int32_t copy_rect_memmove_bytes_nopf(
     uint64_t dst_va, uint64_t src_va,
     int32_t row_bytes, int32_t h, int32_t d_stride, int32_t s_stride) {
   if (d_stride == row_bytes && s_stride == row_bytes && dst_va == src_va) return 0;
   const int rev_y = (d_stride < 0) ? (dst_va < src_va) : (dst_va > src_va);
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init(&d_sc, dst_va, row_bytes, h, d_stride);
+  gva_sc_init(&s_sc, src_va, row_bytes, h, s_stride);
+  d_sc.rev = ((d_stride < 0) != (rev_y != 0));
+  s_sc.rev = ((s_stride < 0) != (rev_y != 0));
   for (int32_t yi = 0; yi < h; ++yi) {
     const int32_t y = rev_y ? (h - 1 - yi) : yi;
     const uint64_t d_row = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
@@ -5598,14 +5610,17 @@ static int32_t copy_rect_memmove_bytes_nopf(
     int32_t done = 0;
     while (done < row_bytes) {
       const int32_t rem = row_bytes - done;
-      uint64_t offs[2];
-      const int32_t n = gva_ps_copy_overlap(
-          d_row + (uint64_t)(uint32_t)done,
-          s_row + (uint64_t)(uint32_t)done,
-          rem, offs);
-      if (n <= 0) return n < 0 ? n : 1;
-      const uint64_t d = offs[0], s = offs[1];
-      if (n < rem && d > s && s + (uint64_t)(uint32_t)rem > d) {
+      const uint64_t dva = d_row + (uint64_t)(uint32_t)done;
+      const uint64_t sva = s_row + (uint64_t)(uint32_t)done;
+      uint64_t d = 0, s = 0;
+      const int32_t dn = gva_sc_write(&d_sc, dva, rem, &d);
+      if (dn <= 0) return dn < 0 ? dn : 1;
+      const int32_t sn = gva_sc_read(&s_sc, sva, rem, &s);
+      if (sn <= 0) return sn < 0 ? sn : 1;
+      const int32_t n = (dn < sn) ? dn : sn;
+      if (n < rem &&
+          ((d_row > s_row && s_row + (uint64_t)(uint32_t)row_bytes > d_row) ||
+           (d > s && s + (uint64_t)(uint32_t)rem > d))) {
         /* Cross-page right-to-left overlap fallback: copy remaining [done, row_bytes) backward. */
         #pragma clang loop vectorize(disable) unroll(disable)
         for (int32_t x = row_bytes - 1; x >= done; --x) {
@@ -5862,12 +5877,14 @@ int32_t kwfex_z3e_solid_16(
   const int32_t is_contig = (d_stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
+  gva_span_cache_t d_sc;
+  gva_sc_init(&d_sc, dst_va, row_bytes, h, d_stride);
   for (int32_t y = 0; y < rows; ++y) {
     uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
     int32_t rem = rlen;
     while (rem > 0) {
       uint64_t d = 0;
-      const int32_t n = gva_ps_write_span(d_va, rem, &d);
+      const int32_t n = gva_sc_write(&d_sc, d_va, rem, &d);
       if (n < 0) return n;
       if (n < 2) {
         uint64_t p0 = 0, p1 = 0;
@@ -5938,13 +5955,15 @@ int32_t kwfex_z3e_solid_24(
   const v128_t v0 = wasm_v128_load(pat);
   const v128_t v1 = wasm_v128_load(pat + 16);
   const v128_t v2 = wasm_v128_load(pat + 32);
+  gva_span_cache_t d_sc;
+  gva_sc_init(&d_sc, dst_va, row_bytes, h, d_stride);
   for (int32_t y = 0; y < h; ++y) {
     uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
     int32_t row_off = 0;
     while (row_off < row_bytes) {
       const int32_t rem = row_bytes - row_off;
       uint64_t d = 0;
-      const int32_t n = gva_ps_write_span(d_va, rem, &d);
+      const int32_t n = gva_sc_write(&d_sc, d_va, rem, &d);
       if (n <= 0) return n < 0 ? n : 1;
       if (uniform_byte) {
         back_fill_b(d, (int32_t)b, n);

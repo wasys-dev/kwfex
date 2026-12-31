@@ -204,6 +204,27 @@ int main(void) {
       } else { rc = 1u; break; }
     }
   }
+  else if (req.variant == 14u && req.num_rects == 1u) {
+    /* Exact 16bpp solid_16 (sca=0, color16 in offset_x) & copy_rect_16 (sca=1, memmove overlap-safe with offset_x/y). */
+    const int l = rects[0].left, t = rects[0].top, r = rects[0].right, b = rects[0].bottom;
+    const int w = r - l;
+    uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 2;
+    if (req.source_constant_alpha == 0u) {
+      const uint16_t col = (uint16_t)((uint32_t)req.offset_x & 0xffffu);
+      for (int y = t; y < b; ++y, dp += req.dst.stride) {
+        uint16_t *d16 = (uint16_t *)dp;
+        for (int x = 0; x < w; ++x) d16[x] = col;
+      }
+    } else if (req.source_constant_alpha == 1u) {
+      const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)(t + req.offset_y) * req.src.stride + (l + req.offset_x) * 2;
+      const int rev_y = (req.dst.stride < 0) ? (dp < sp) : (dp > sp);
+      const size_t rb = (size_t)w * 2u;
+      for (int yi = 0; yi < (b - t); ++yi) {
+        const int y = rev_y ? (b - t - 1 - yi) : yi;
+        memmove(dp + (ptrdiff_t)y * req.dst.stride, sp + (ptrdiff_t)y * req.src.stride, rb);
+      }
+    } else rc = 1u;
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

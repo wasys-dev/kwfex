@@ -167,6 +167,8 @@ EXPORT_FLAGS=(
   --export=kwfex_dib_dispatch_blend
   --export=kwfex_dib_solid_rects_8888
   --export=kwfex_dib_copy_rect_8888
+  --export=kwfex_dib_solid_rects_bpp
+  --export=kwfex_dib_copy_rect_bpp
   --export=kwfex_dib_rop_out_ptr
   --export=kwfex_dib_get_rop_codes
 )

@@ -158,5 +158,70 @@ int main(void) {
     return 0;
   }
 
+  if (op == 6u) {
+    int32_t hdr[9];
+    read_exact(hdr, sizeof(hdr));
+    int32_t w = hdr[0], h = hdr[1], stride = hdr[2], bpp = hdr[3];
+    uint32_t nrects = (uint32_t)hdr[4], and_m = (uint32_t)hdr[5], xor_m = (uint32_t)hdr[6];
+    uint32_t dst_r0 = (uint32_t)hdr[7], dst_len = (uint32_t)hdr[8];
+    if (bpp != 16 && bpp != 24) return 4;
+    RECT rc[KWFEX_WINE_BLEND_MAX_RECTS];
+    for (uint32_t i = 0; i < nrects; ++i) {
+      kwfex_wine_rect_v1 r;
+      read_exact(&r, sizeof(r));
+      rc[i].left = r.left; rc[i].top = r.top; rc[i].right = r.right; rc[i].bottom = r.bottom;
+    }
+    uint8_t *dst = malloc(dst_len);
+    read_exact(dst, dst_len);
+    const primitive_funcs *df = (bpp == 16) ? &funcs_16 : &funcs_24;
+    kwfex_wine_dib_surface_v1 s = { 0 };
+    s.width = w; s.height = h; s.stride = stride; s.bit_count = (uint32_t)bpp;
+    if (bpp == 16) {
+      s.compression = KWFEX_WINE_BI_BITFIELDS;
+      s.red_mask = 0xf800u; s.green_mask = 0x07e0u; s.blue_mask = 0x001fu;
+      s.red_shift = 11; s.green_shift = 5; s.blue_shift = 0;
+      s.red_len = 5; s.green_len = 6; s.blue_len = 5;
+    } else {
+      s.compression = KWFEX_WINE_BI_RGB;
+      s.red_mask = 0x00ff0000u; s.green_mask = 0x0000ff00u; s.blue_mask = 0x000000ffu;
+      s.red_shift = 16; s.green_shift = 8; s.blue_shift = 0;
+      s.red_len = 8; s.green_len = 8; s.blue_len = 8;
+    }
+    dib_info dd;
+    fill_dib(&dd, dst + dst_r0, &s, df);
+    df->solid_rects(&dd, (int)nrects, rc, and_m, xor_m);
+    uint32_t ok = 0u;
+    fwrite(&ok, 4, 1, stdout);
+    fwrite(dst, 1, dst_len, stdout);
+    free(dst);
+    return 0;
+  }
+
+  if (op == 7u) {
+    int32_t hdr[18];
+    read_exact(hdr, sizeof(hdr));
+    int32_t bpp = hdr[10];
+    if (bpp != 16 && bpp != 24) return 4;
+    uint32_t dst_len = (uint32_t)hdr[4], src_len = (uint32_t)hdr[9];
+    uint8_t *src = malloc(src_len), *dst = malloc(dst_len);
+    read_exact(src, src_len);
+    read_exact(dst, dst_len);
+    const primitive_funcs *df = (bpp == 16) ? &funcs_16 : &funcs_24;
+    kwfex_wine_dib_surface_v1 ds = { 0 }, ss = { 0 };
+    ds.width = hdr[0]; ds.height = hdr[1]; ds.stride = hdr[2]; ds.bit_count = (uint32_t)bpp;
+    ss.width = hdr[5]; ss.height = hdr[6]; ss.stride = hdr[7]; ss.bit_count = (uint32_t)bpp;
+    dib_info dd, sd;
+    fill_dib(&dd, dst + (uint32_t)hdr[3], &ds, df);
+    fill_dib(&sd, src + (uint32_t)hdr[8], &ss, df);
+    RECT rc = { hdr[11], hdr[12], hdr[13], hdr[14] };
+    POINT org = { hdr[15], hdr[16] };
+    df->copy_rect(&dd, &rc, &sd, &org, hdr[17], 0);
+    uint32_t ok = 0u;
+    fwrite(&ok, 4, 1, stdout);
+    fwrite(dst, 1, dst_len, stdout);
+    free(src); free(dst);
+    return 0;
+  }
+
   return 3;
 }

@@ -368,11 +368,16 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
       const s8Va  = neg ? (OV_VA  + BigInt((hh - 1) * w))    : OV_VA;
       const ds24 = neg ? -st24 : st24, ds32 = neg ? -st32 : st32, ds8 = neg ? -w : w;
 
-      /* 24bpp blend_rects_24 (variant=3) */
+      /* 24bpp blend_rects_24 (variant=3, AC_SRC_ALPHA & const_alpha) */
       h.writeBytes(AUX_VA, d24); h.writeBytes(SRC_VA, s32);
       assert.equal(x.kwfex_z3e_blend_24(d24Va, s32Va, w, hh, ds24, ds32, 163, 1), 0);
       const expB24 = callOracle(3, w, hh, st24, st32, d24, s32, [[0, 0, w, hh]], 0, 0, 163, 1, neg, neg, 24, 0, [16, 8, 0, 8, 8, 8]);
       assert.equal(sha256(h.readBytes(AUX_VA, b24)), sha256(expB24), `${profile} blend_24 w=${w} neg=${neg}`);
+
+      h.writeBytes(AUX_VA, d24);
+      assert.equal(x.kwfex_z3e_blend_24(d24Va, s32Va, w, hh, ds24, ds32, 173, 0), 0);
+      const expB24c = callOracle(3, w, hh, st24, st32, d24, s32, [[0, 0, w, hh]], 0, 0, 173, 0, neg, neg, 24, 0, [16, 8, 0, 8, 8, 8]);
+      assert.equal(sha256(h.readBytes(AUX_VA, b24)), sha256(expB24c), `${profile} blend_24 const w=${w} neg=${neg}`);
 
       /* 24bpp solid_24 (variant=11, sca=0) */
       const col24 = 0x0011aa55;
@@ -393,7 +398,51 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
       const expP8 = callOraclePal(12, w, hh, st32, w, d32, s8, neg, neg, 8);
       assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(expP8), `${profile} pal8_to_32 w=${w} neg=${neg}`);
 
-      diffChecks += 4;
+      diffChecks += 5;
+    }
+  }
+
+  /* 1d2. 16bpp solid_16 & copy_rect_16 (disjoint + odd widths + negative strides + overlapping memmove!) */
+  for (const w of [1, 3, 5, 7, 13, 63]) {
+    const hh = 15, st16 = w * 2, b16 = st16 * hh;
+    const d16 = new Uint8Array(b16); fillPattern(d16, 0x161600aa ^ w);
+    const s16 = new Uint8Array(b16); fillPattern(s16, 0xaa001616 ^ (w * 3));
+    for (const neg of [false, true]) {
+      const d16Va = neg ? (AUX_VA + BigInt((hh - 1) * st16)) : AUX_VA;
+      const s16Va = neg ? (SRC_VA + BigInt((hh - 1) * st16)) : SRC_VA;
+      const ds16 = neg ? -st16 : st16;
+      const col16 = (0x3b71 ^ w) & 0xffff;
+
+      h.writeBytes(AUX_VA, d16);
+      assert.equal(x.kwfex_z3e_solid_16(d16Va, ds16, w, hh, col16), 0);
+      const expS16 = callOracle(14, w, hh, st16, st16, d16, s16, [[0, 0, w, hh]], col16, 0, 0, 0, neg, neg, 16, 3, [11, 5, 0, 5, 6, 5]);
+      assert.equal(sha256(h.readBytes(AUX_VA, b16)), sha256(expS16), `${profile} solid_16 w=${w} neg=${neg}`);
+
+      h.writeBytes(AUX_VA, d16); h.writeBytes(SRC_VA, s16);
+      assert.equal(x.kwfex_z3e_copy_rect_16(d16Va, ds16, s16Va, ds16, w, hh), 0);
+      const expC16 = callOracle(14, w, hh, st16, st16, d16, s16, [[0, 0, w, hh]], 0, 0, 1, 0, neg, neg, 16, 3, [11, 5, 0, 5, 6, 5]);
+      assert.equal(sha256(h.readBytes(AUX_VA, b16)), sha256(expC16), `${profile} copy_rect_16 w=${w} neg=${neg}`);
+
+      diffChecks += 2;
+    }
+  }
+  {
+    const SW = 96, SH = 64, SS = SW * 2, SB = SS * SH;
+    const base16 = new Uint8Array(SB); fillPattern(base16, 0xcafebabe);
+    for (const [dx, dy, sx, sy, rw, rh, label] of [
+      [8, 0, 8, 12, 60, 44, "up"],
+      [8, 12, 8, 0, 60, 44, "down"],
+      [0, 6, 9, 6, 60, 44, "left"],
+      [9, 6, 0, 6, 60, 44, "right"],
+      [7, 5, 0, 0, 60, 44, "diag_dr"],
+      [5, 8, 0, 8, 71, 1, "same_row_r"],
+    ]) {
+      h.writeBytes(AUX_VA, base16);
+      const dOff = BigInt((dy * SW + dx) * 2), sOff = BigInt((sy * SW + sx) * 2);
+      assert.equal(x.kwfex_z3e_copy_rect_16(AUX_VA + dOff, SS, AUX_VA + sOff, SS, rw, rh), 0, `${profile} copy16 ov ${label}`);
+      const exp = callOracle(14, SW, SH, SS, SS, base16, base16, [[dx, dy, dx + rw, dy + rh]], sx - dx, sy - dy, 1, 0, false, false, 16, 3, [11, 5, 0, 5, 6, 5]);
+      assert.equal(sha256(h.readBytes(AUX_VA, SB)), sha256(exp), `${profile} copy16 ov parity ${label}`);
+      diffChecks++;
     }
   }
 
@@ -556,6 +605,11 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     assert.equal(fi.kwfex_z3e_rop3_blit_32(DST_VA, DSTR, OV_VA, DSTR, DW, DH, ROP_PAT, 0xF0), expRc);
     assert.equal(fi.kwfex_z3e_blend_555(DST_VA, OV_VA, DW, DH, DSTR, DSTR, 173, 1), expRc);
     assert.equal(fi.kwfex_z3e_blend_565(DST_VA, OV_VA, DW, DH, DSTR, DSTR, 11, 5, 0, 173, 1), expRc);
+    assert.equal(fi.kwfex_z3e_solid_16(DST_VA, DSTR, DW, DH, 0x3b71), expRc);
+    assert.equal(fi.kwfex_z3e_copy_rect_16(DST_VA, DSTR, OV_VA, DSTR, DW, DH), expRc);
+    assert.equal(fi.kwfex_z3e_solid_24(DST_VA, DSTR, DW, DH, 0x0011aa55), expRc);
+    assert.equal(fi.kwfex_z3e_copy_rect_24(DST_VA, DSTR, OV_VA, DSTR, DW, DH), expRc);
+    assert.equal(fi.kwfex_z3e_blend_24(DST_VA, OV_VA, DW, DH, DSTR, DSTR, 173, 0), expRc);
     assert.equal(sha256(fh.readBytes(DST_VA, DBYTES)), preHash, `${profile} 640x480 ${fname} bytes_mutated=0`);
     assert.equal(fh.storeCalls, 0, `${profile} 640x480 ${fname} dummy_writes=0`);
   }
