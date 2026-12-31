@@ -254,6 +254,9 @@ jobs:
             --export=portable_chacha20_xor_v128_guestva \
             --export=portable_bitmap_popcnt_scalar_guestva \
             --export=portable_bitmap_popcnt_v128_guestva \
+            --export=portable_sha256_guestva \
+            --export=portable_ws_unmask_scalar_guestva \
+            --export=portable_ws_unmask_v128_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
