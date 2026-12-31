@@ -867,20 +867,23 @@ export function verifyEmittedModule(emittedBytes, spec) {
           if (SIMD_MEMARG_OPS.has(sub)) {
             const ma = r.readMemArg();
             if (ma.memidx === spec.backingMemIdx) {
-              if (sub !== 0 && sub !== 11) {
+              if (sub !== 0 && sub !== 11 && sub !== 93) {
                 throw new RewriteError("VERIFY_UNSUPPORTED_BACKING_SIMD", `unsupported SIMD op 0xfd ${sub} targets backing`);
               }
               if (!allowedBacking.has(i)) throw new RewriteError("VERIFY_UNGUARDED_BACKING_ACCESS", `func def[${i}] touches backing via v128`);
-              if (sub === 0) backingSimdLoads++; else backingSimdStores++;
+              if (sub === 0 || sub === 93) backingSimdLoads++; else backingSimdStores++;
             } else if (ma.memidx === spec.privateMemIdx) privateOps++;
             else throw new RewriteError("VERIFY_BAD_MEMIDX", `unexpected SIMD memidx ${ma.memidx}`);
           } else if (SIMD_MEMARG_LANE_OPS.has(sub)) {
             const ma = r.readMemArg();
-            r.u8();
+            const lane = r.u8();
             if (ma.memidx === spec.backingMemIdx) {
-              throw new RewriteError("VERIFY_UNSUPPORTED_BACKING_SIMD", `unsupported SIMD lane op 0xfd ${sub} targets backing`);
-            }
-            if (ma.memidx === spec.privateMemIdx) privateOps++;
+              if (sub !== 91 || lane !== 0) {
+                throw new RewriteError("VERIFY_UNSUPPORTED_BACKING_SIMD", `unsupported SIMD lane op 0xfd ${sub} lane=${lane} targets backing`);
+              }
+              if (!allowedBacking.has(i)) throw new RewriteError("VERIFY_UNGUARDED_BACKING_ACCESS", `func def[${i}] touches backing via v128 lane`);
+              backingSimdStores++;
+            } else if (ma.memidx === spec.privateMemIdx) privateOps++;
             else throw new RewriteError("VERIFY_BAD_MEMIDX", `unexpected SIMD lane memidx ${ma.memidx}`);
           } else if (sub === 12 || sub === 13) {
             r.bytes(16);
