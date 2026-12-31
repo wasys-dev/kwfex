@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
-# Real x86-64 Wine 11.0 (db11d0fe / Kron4ek wow64) win32u DIB AlphaBlend trace,
-# minimal opt-in function-table dispatch overlay, and byte-exact parity CI (Z2).
+# Real x86-64 Wine 11.0 (db11d0fe / Kron4ek wow64) win32u DIB AlphaBlend live trace,
+# minimal opt-in function-table dispatch overlay, and H3 #111 Stage 1 (Mixed MM) +
+# Stage 2 (Scoped FastMem) resident Wasm end-to-end byte-exact parity CI (Z2).
 # Path-filtered pull_request + workflow_dispatch ONLY (no feature-branch push trigger).
 name: Z2 Wine 11 win32u AlphaBlend live trace & hook
 
@@ -25,12 +26,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify V1 wire contract layout (GCC + Clang -Werror -Wpedantic) & build x86-64 AlphaBlend PE
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Verify V1 wire contract layout (GCC + Clang -Werror -Wpedantic) & build PE + provider
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
             gcc clang g++-mingw-w64-x86-64-posix
+          node --check test/wine-win32u-live/resident_wasm_server.mjs
           gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -I thunk/wine/win32u-thunk \
             test/wine-win32u-live/contract_check.c -o /tmp/cc_gcc
           /tmp/cc_gcc
@@ -43,8 +50,12 @@ jobs:
           "$CXX" -std=c11 -O2 -Wall -Wextra -s -static \
             -o out/pe/alphablend_probe.exe test/wine-win32u-live/alphablend_probe.c \
             -lmsimg32 -lgdi32 -luser32
-          file out/pe/alphablend_probe.exe
-          sha256sum out/pe/alphablend_probe.exe | tee out/pe/alphablend_probe.sha256
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/libkwfex_wine_blend_provider.so \
+            thunk/wine/win32u-thunk/win32u_blend_provider.c -lpthread
+          file out/pe/alphablend_probe.exe out/pe/libkwfex_wine_blend_provider.so
+          sha256sum out/pe/alphablend_probe.exe out/pe/libkwfex_wine_blend_provider.so | tee out/pe/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
@@ -66,10 +77,23 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
       - uses: actions/download-artifact@v4
         with:
           name: wine-win32u-pe-${{ github.sha }}
           path: out/pe
+
+      - name: Download frozen H3 #111 Stage 1 + Stage 2 resident Wasm artifact (18291548083)
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52874097074
+          name: wine-win32u-alphablend-wasm-5b38420ae23e5acfad4cd0a144889aff8ec8a8a5
+          path: out/h3-wasm
 
       - name: Fetch pinned Kron4ek Wine 11.0 wow64 (matching unkernel 242405bb pins.sh)
         run: |
@@ -107,7 +131,7 @@ jobs:
           cat out/evidence/stock-stdout.txt
           grep -q "Z2_ALPHABLEND_PROBE_PASS cases=6" out/evidence/stock-stdout.txt
 
-      - name: Build minimal opt-in win32u.so overlay from wine-mirror/wine @ db11d0fe (cached)
+      - name: Compute win32u.so cache key from wine pin + patch SHA-256
         id: win32u-build
         run: |
           set -euo pipefail
@@ -150,17 +174,18 @@ jobs:
           test -n "$BUILT_SO"
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-overlay/win32u.so"
           cp /tmp/wine-src/COPYING.LIB "$GITHUB_WORKSPACE/out/win32u-overlay/COPYING.LIB" 2>/dev/null || true
-          echo "BUILT_SO=$BUILT_SO"
           sha256sum "$GITHUB_WORKSPACE/out/win32u-overlay/win32u.so"
 
-      - name: Swap ONLY win32u.so in isolated copy, trace executed blend_rects variant, verify byte-exact parity
+      - name: Run 5-way live Wine 11.0 parity (stock, trace, fallback, H3 Stage 1 Mixed, H3 Stage 2 FastMem)
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           cp out/win32u-overlay/exact-upstream.diff out/evidence/exact-upstream.diff
           OVL_SO="out/win32u-overlay/win32u.so"
+          PROV_SO="$PWD/out/pe/libkwfex_wine_blend_provider.so"
           {
             echo "=== OVERLAY win32u.so ==="
-            sha256sum "$OVL_SO"
+            sha256sum "$OVL_SO" "$PROV_SO"
             file "$OVL_SO"
             readelf -d "$OVL_SO" | grep -E "NEEDED|SONAME"
           } | tee out/evidence/win32u-overlay-meta.txt
@@ -172,33 +197,77 @@ jobs:
           export DISPLAY=:99
           Xvfb :99 -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb2.log 2>&1 &
           xvpid=$!
-          trap 'out/wine-wow64-ovl/bin/wineserver -k 2>/dev/null || true; kill $xvpid 2>/dev/null || true' EXIT
+          srvpid=""
+          trap 'if [ -n "$srvpid" ]; then kill "$srvpid" 2>/dev/null || true; wait "$srvpid" 2>/dev/null || true; fi; out/wine-wow64-ovl/bin/wineserver -k 2>/dev/null || true; kill $xvpid 2>/dev/null || true' EXIT
           sleep 1
 
           export WINEPREFIX="$RUNNER_TEMP/wpfx-ovl"
           export WINEDEBUG=-all
           export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d
-          echo "=== OVERLAY TRACE (THUNK=0) ==="
+
+          echo "=== 1. OVERLAY TRACE (THUNK=0) ==="
           KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=0 \
             timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
             > out/evidence/overlay-trace-stdout.txt 2> out/evidence/overlay-trace-stderr.txt
-          cat out/evidence/overlay-trace-stdout.txt
-          grep "Z2_WINE_BLEND_" out/evidence/overlay-trace-stderr.txt || true
+          grep "Z2_WINE_BLEND_CALL" out/evidence/overlay-trace-stderr.txt
 
-          echo "=== OVERLAY FALLBACK (THUNK=1, no provider -> pre-mutation x86 fallback) ==="
+          echo "=== 2. OVERLAY FALLBACK (THUNK=1, no provider) ==="
           KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=1 \
             timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
             > out/evidence/overlay-fallback-stdout.txt 2> out/evidence/overlay-fallback-stderr.txt
-          cat out/evidence/overlay-fallback-stdout.txt
           grep "Z2_WINE_BLEND_FALLBACK" out/evidence/overlay-fallback-stderr.txt
-          out/wine-wow64-ovl/bin/wineserver -k 2>/dev/null || true
 
-          echo "=== BYTE-EXACT SHA-256 PARITY CHECK (stock vs overlay-trace vs overlay-fallback) ==="
+          echo "=== 3. STAGE 1 MIXED MM (H3 #111 kwfex_wine_win32u_blend.wasm, imports=0, instances=1) ==="
+          SOCK1="$RUNNER_TEMP/kwfex-blend-mixed.sock"
+          node test/wine-win32u-live/resident_wasm_server.mjs \
+            --mode mixed --sock "$SOCK1" --h3-dir out/h3-wasm \
+            --stats-out out/evidence/stage1-mixed-stats.json > out/evidence/stage1-server.log 2>&1 &
+          srvpid=$!
+          for _ in $(seq 1 50); do [ -S "$SOCK1" ] && break; sleep 0.1; done
+          test -S "$SOCK1"
+          KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=1 KWFEX_WINE_DIB_BLEND_FASTMEM=0 \
+            KWFEX_WINE_DIB_BLEND_PROVIDER="$PROV_SO" KWFEX_WINE_DIB_BLEND_SOCK="$SOCK1" \
+            timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/stage1-mixed-stdout.txt 2> out/evidence/stage1-mixed-stderr.txt
+          kill -TERM "$srvpid"; wait "$srvpid"; srvpid=""
+          cat out/evidence/stage1-mixed-stats.json
+          grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence/stage1-mixed-stderr.txt
+
+          echo "=== 4. STAGE 2 SCOPED FASTMEM (H3 #111 kwfex_wine_win32u_blend_fastmem.wasm, env.memory, instances=1) ==="
+          SOCK2="$RUNNER_TEMP/kwfex-blend-fastmem.sock"
+          node test/wine-win32u-live/resident_wasm_server.mjs \
+            --mode fastmem --sock "$SOCK2" --h3-dir out/h3-wasm \
+            --stats-out out/evidence/stage2-fastmem-stats.json > out/evidence/stage2-server.log 2>&1 &
+          srvpid=$!
+          for _ in $(seq 1 50); do [ -S "$SOCK2" ] && break; sleep 0.1; done
+          test -S "$SOCK2"
+          KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=1 KWFEX_WINE_DIB_BLEND_FASTMEM=1 \
+            KWFEX_WINE_DIB_BLEND_PROVIDER="$PROV_SO" KWFEX_WINE_DIB_BLEND_SOCK="$SOCK2" \
+            timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/stage2-fastmem-stdout.txt 2> out/evidence/stage2-fastmem-stderr.txt
+          kill -TERM "$srvpid"; wait "$srvpid"; srvpid=""
+          cat out/evidence/stage2-fastmem-stats.json
+          grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence/stage2-fastmem-stderr.txt
+
+          echo "=== 5-WAY BYTE-EXACT SHA-256 PARITY & HIT-COUNT ASSERTIONS ==="
           diff -u out/evidence/stock-stdout.txt out/evidence/overlay-trace-stdout.txt
           diff -u out/evidence/stock-stdout.txt out/evidence/overlay-fallback-stdout.txt
-          echo "Z2_WINE11_WIN32U_TRACE_AND_PARITY=PASS"
+          diff -u out/evidence/stock-stdout.txt out/evidence/stage1-mixed-stdout.txt
+          diff -u out/evidence/stock-stdout.txt out/evidence/stage2-fastmem-stdout.txt
+          node -e '
+            const fs = require("fs");
+            const s1 = JSON.parse(fs.readFileSync("out/evidence/stage1-mixed-stats.json", "utf8"));
+            const s2 = JSON.parse(fs.readFileSync("out/evidence/stage2-fastmem-stats.json", "utf8"));
+            if (s1.hits !== 5 || s1.variant8888 !== 4 || s1.variant32 !== 1 || s1.fallbacks !== 0 || s1.faults !== 0) {
+              throw new Error("Stage 1 Mixed MM bad counts: " + JSON.stringify(s1));
+            }
+            if (s2.hits !== 5 || s2.variant8888 !== 4 || s2.variant32 !== 1 || s2.hostStats.fastmemSpanHits !== 5 || s2.hostStats.copiedPixelBytes !== 0) {
+              throw new Error("Stage 2 FastMem bad counts: " + JSON.stringify(s2));
+            }
+            console.log(`Z2_WINE11_RESIDENT_WASM_5WAY_PARITY=PASS stage1_hits=${s1.hits} v8888=${s1.variant8888} v32=${s1.variant32} stage1_bridge_bytes=${s1.hostBridgeCopiedBytes} stage1_ms=${s1.totalDispatchMs} stage2_fm_hits=${s2.hostStats.fastmemSpanHits} stage2_wasm_copied_px=${s2.hostStats.copiedPixelBytes} stage2_bridge_bytes=${s2.hostBridgeCopiedBytes} stage2_ms=${s2.totalDispatchMs}`);
+          '
 
-      - name: Upload Wine 11.0 win32u trace & parity evidence
+      - name: Upload Wine 11.0 win32u 5-way live parity evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
