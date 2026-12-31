@@ -331,8 +331,18 @@ for (const t of dTargets) {
     preferZ3EV128: Boolean(t.expectV128),
   });
   if (t.expectV128) {
-    assert.equal(att.hasZ3EBlend8888V128, true, `${t.file} must export kwfex_z3e_blend_8888_v128`);
-    assert.equal(att.hasZ3EBlend32V128, true, `${t.file} must export kwfex_z3e_blend_32_v128`);
+    // H3 18324197637 builds z3e_v128_wp_up64_c2.wasm with KWFEX_Z3E_V128_DROPIN=1,
+    // exporting SIMD-compiled drop-in kwfex_z3e_blend_{8888,32} (or optional *_v128).
+    assert.equal(
+      att.hasZ3EBlend8888V128 || att.hasZ3EBlend8888,
+      true,
+      `${t.file} must export kwfex_z3e_blend_8888_v128 or drop-in kwfex_z3e_blend_8888`,
+    );
+    assert.equal(
+      att.hasZ3EBlend32V128 || att.hasZ3EBlend32,
+      true,
+      `${t.file} must export kwfex_z3e_blend_32_v128 or drop-in kwfex_z3e_blend_32`,
+    );
     checks += 2;
   }
   assert.equal(disp.getStats().liveWineModeDAccepted, false);
