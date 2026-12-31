@@ -315,6 +315,9 @@ jobs:
             --export=portable_png_paeth_deflate_lto_guestva \
             --export=portable_btree_batch_lookup_guestva \
             --export=portable_merkle_sha256_64_guestva \
+            --export=portable_resumable_copy_xor_guestva \
+            --export=portable_resumable_crc32c_guestva \
+            --export=portable_resumable_paeth_filter_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -537,6 +540,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/png-lto-btree-merkle-report.json | tee out/png-lto-btree-merkle-summary.txt
           cat out/png-lto-btree-merkle-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_safepoint_cancel_resume.mjs
+          node thunk/fastmem-fex/inline/test_safepoint_cancel_resume.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/safepoint-cancel-resume-report.json | tee out/safepoint-cancel-resume-summary.txt
+          cat out/safepoint-cancel-resume-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
