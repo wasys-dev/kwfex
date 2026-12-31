@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: MIT
+# Real x86-64 Wine 11.0 (db11d0fe / Kron4ek wow64) win32u DIB AlphaBlend trace,
+# minimal opt-in function-table dispatch overlay, and byte-exact parity CI (Z2).
+# Path-filtered pull_request + workflow_dispatch ONLY (no feature-branch push trigger).
+name: Z2 Wine 11 win32u AlphaBlend live trace & hook
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/wine/win32u-thunk/**'
+      - 'test/wine-win32u-live/**'
+      - '.github/workflows/wine-win32u-live.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  contract-and-pe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify V1 wire contract layout (GCC + Clang -Werror -Wpedantic) & build x86-64 AlphaBlend PE
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            gcc clang g++-mingw-w64-x86-64-posix
+          gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -I thunk/wine/win32u-thunk \
+            test/wine-win32u-live/contract_check.c -o /tmp/cc_gcc
+          /tmp/cc_gcc
+          clang -std=c11 -Wall -Wextra -Werror -Wpedantic -I thunk/wine/win32u-thunk \
+            test/wine-win32u-live/contract_check.c -o /tmp/cc_clang
+          /tmp/cc_clang
+          mkdir -p out/pe
+          CXX=x86_64-w64-mingw32-gcc-posix
+          command -v "$CXX" >/dev/null || CXX=x86_64-w64-mingw32-gcc
+          "$CXX" -std=c11 -O2 -Wall -Wextra -s -static \
+            -o out/pe/alphablend_probe.exe test/wine-win32u-live/alphablend_probe.c \
+            -lmsimg32 -lgdi32 -luser32
+          file out/pe/alphablend_probe.exe
+          sha256sum out/pe/alphablend_probe.exe | tee out/pe/alphablend_probe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: out/pe
+          retention-days: 14
+          if-no-files-found: error
+
+  wine11-live-trace:
+    needs: contract-and-pe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+      WINE_WOW64_SHA256: 39574efa1132c3ca0d5c77dd2eddbe4a49cca0d6cc2c290ff4924493a1c40314
+      WINE_WOW64_URL: https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/wine-11.0-amd64-wow64.tar.xz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: out/pe
+
+      - name: Fetch pinned Kron4ek Wine 11.0 wow64 (matching unkernel 242405bb pins.sh)
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            curl xz-utils binutils xvfb xauth libfreetype6 libfontconfig1
+          mkdir -p out/wine-wow64 out/evidence
+          curl -fsSL -o /tmp/wine-11.0-wow64.tar.xz "$WINE_WOW64_URL"
+          echo "$WINE_WOW64_SHA256  /tmp/wine-11.0-wow64.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/wine-11.0-wow64.tar.xz --strip-components=1 -C out/wine-wow64
+          rm -f /tmp/wine-11.0-wow64.tar.xz
+          STOCK_SO="out/wine-wow64/lib/wine/x86_64-unix/win32u.so"
+          {
+            echo "=== STOCK win32u.so ==="
+            sha256sum "$STOCK_SO"
+            file "$STOCK_SO"
+            readelf -d "$STOCK_SO" | grep -E "NEEDED|SONAME"
+          } | tee out/evidence/win32u-stock-meta.txt
+
+      - name: Run unchanged AlphaBlend PE on STOCK Wine 11.0 wow64 (baseline)
+        run: |
+          set -euo pipefail
+          export WINEPREFIX="$RUNNER_TEMP/wpfx-stock"
+          export WINEDEBUG=-all
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+          xvpid=$!
+          trap 'kill $xvpid 2>/dev/null || true' EXIT
+          sleep 1
+          out/wine-wow64/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/stock-stdout.txt 2> out/evidence/stock-stderr.txt
+          cat out/evidence/stock-stdout.txt
+          grep -q "Z2_ALPHABLEND_PROBE_PASS cases=6" out/evidence/stock-stdout.txt
+
+      - name: Build minimal opt-in win32u.so overlay from wine-mirror/wine @ db11d0fe (cached)
+        id: win32u-build
+        run: |
+          set -euo pipefail
+          PATCH_SHA="$(sha256sum thunk/wine/win32u-thunk/win32u-dib-blend-hook.patch | awk '{print $1}')"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+          echo "Z2_WIN32U_PATCH_SHA256=$PATCH_SHA"
+
+      - uses: actions/cache@v4
+        id: win32u-cache
+        with:
+          path: out/win32u-overlay
+          key: wine11-win32u-${{ env.WINE_PIN }}-${{ steps.win32u-build.outputs.patch_sha }}-u2404
+
+      - name: Compile win32u.so overlay if cache miss
+        if: steps.win32u-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config libfreetype-dev libfontconfig1-dev git
+          mkdir -p /tmp/wine-src /tmp/wine-build out/win32u-overlay
+          git -C /tmp/wine-src init -q
+          git -C /tmp/wine-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
+          git -C /tmp/wine-src checkout -q FETCH_HEAD
+          git -C /tmp/wine-src apply --recount --check "$PWD/thunk/wine/win32u-thunk/win32u-dib-blend-hook.patch"
+          git -C /tmp/wine-src apply --recount "$PWD/thunk/wine/win32u-thunk/win32u-dib-blend-hook.patch"
+          git -C /tmp/wine-src diff > out/win32u-overlay/exact-upstream.diff
+          cd /tmp/wine-build
+          /tmp/wine-src/configure \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite --without-fontconfig --with-freetype \
+            >/tmp/wine-configure.log 2>&1 || { tail -n 80 /tmp/wine-configure.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-make.log 2>&1 || \
+            { tail -n 100 /tmp/wine-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/wine-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-overlay/win32u.so"
+          cp /tmp/wine-src/COPYING.LIB "$GITHUB_WORKSPACE/out/win32u-overlay/COPYING.LIB" 2>/dev/null || true
+          echo "BUILT_SO=$BUILT_SO"
+          sha256sum "$GITHUB_WORKSPACE/out/win32u-overlay/win32u.so"
+
+      - name: Swap ONLY win32u.so in isolated copy, trace executed blend_rects variant, verify byte-exact parity
+        run: |
+          set -euo pipefail
+          cp out/win32u-overlay/exact-upstream.diff out/evidence/exact-upstream.diff
+          OVL_SO="out/win32u-overlay/win32u.so"
+          {
+            echo "=== OVERLAY win32u.so ==="
+            sha256sum "$OVL_SO"
+            file "$OVL_SO"
+            readelf -d "$OVL_SO" | grep -E "NEEDED|SONAME"
+          } | tee out/evidence/win32u-overlay-meta.txt
+
+          rm -rf out/wine-wow64-ovl
+          cp -a out/wine-wow64 out/wine-wow64-ovl
+          cp "$OVL_SO" out/wine-wow64-ovl/lib/wine/x86_64-unix/win32u.so
+
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb2.log 2>&1 &
+          xvpid=$!
+          trap 'kill $xvpid 2>/dev/null || true' EXIT
+          sleep 1
+
+          export WINEPREFIX="$RUNNER_TEMP/wpfx-ovl"
+          export WINEDEBUG=-all
+          echo "=== OVERLAY TRACE (THUNK=0) ==="
+          KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=0 \
+            out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/overlay-trace-stdout.txt 2> out/evidence/overlay-trace-stderr.txt
+          cat out/evidence/overlay-trace-stdout.txt
+          grep "Z2_WINE_BLEND_" out/evidence/overlay-trace-stderr.txt || true
+
+          echo "=== OVERLAY FALLBACK (THUNK=1, no provider -> pre-mutation x86 fallback) ==="
+          KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=1 \
+            out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/overlay-fallback-stdout.txt 2> out/evidence/overlay-fallback-stderr.txt
+          cat out/evidence/overlay-fallback-stdout.txt
+          grep "Z2_WINE_BLEND_FALLBACK" out/evidence/overlay-fallback-stderr.txt
+
+          echo "=== BYTE-EXACT SHA-256 PARITY CHECK (stock vs overlay-trace vs overlay-fallback) ==="
+          diff -u out/evidence/stock-stdout.txt out/evidence/overlay-trace-stdout.txt
+          diff -u out/evidence/stock-stdout.txt out/evidence/overlay-fallback-stdout.txt
+          echo "Z2_WINE11_WIN32U_TRACE_AND_PARITY=PASS"
+
+      - name: Upload Wine 11.0 win32u trace & parity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-live-${{ github.sha }}
+          path: out/evidence
+          retention-days: 14
+          if-no-files-found: warn

@@ -1,0 +1,91 @@
+diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
+--- a/dlls/win32u/dibdrv/bitblt.c
++++ b/dlls/win32u/dibdrv/bitblt.c
+@@ -23,6 +23,9 @@
+ #endif
+ 
+ #include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "ntgdi_private.h"
+ #include "dibdrv.h"
+@@ -588,15 +591,78 @@
+ static DWORD blend_rect( dib_info *dst, const RECT *dst_rect, const dib_info *src, const RECT *src_rect,
+                          HRGN clip, BLENDFUNCTION blend )
+ {
++    static uint32_t (*kwfex_dispatch)( const void *req, uint32_t *status ) = NULL;
++    static int kwfex_init_done = 0;
+     POINT offset;
+     struct clipped_rects clipped_rects;
++    const char *trace_env = getenv( "KWFEX_WINE_DIB_BLEND_TRACE" );
++    const char *thunk_env = getenv( "KWFEX_WINE_DIB_BLEND_THUNK" );
++    unsigned int variant = 0;
++    int overlap = 0;
+ 
+     if (!get_clipped_rects( dst, dst_rect, clip, &clipped_rects )) return ERROR_SUCCESS;
+ 
+     offset.x = src_rect->left - dst_rect->left;
+     offset.y = src_rect->top  - dst_rect->top;
++
++    if (dst->funcs == &funcs_8888) variant = 1;
++    else if (dst->funcs == &funcs_32) variant = 2;
++
++    if (dst->bits.ptr && src->bits.ptr)
++    {
++        uint64_t dst_abs = (uint64_t)(dst->stride < 0 ? -(int64_t)dst->stride : dst->stride);
++        uint64_t src_abs = (uint64_t)(src->stride < 0 ? -(int64_t)src->stride : src->stride);
++        uint64_t dst_lo = (uint64_t)(uintptr_t)dst->bits.ptr;
++        uint64_t src_lo = (uint64_t)(uintptr_t)src->bits.ptr;
++        uint64_t dst_span = dst_abs * (uint64_t)(dst->height > 0 ? dst->height : 0);
++        uint64_t src_span = src_abs * (uint64_t)(src->height > 0 ? src->height : 0);
++        if (dst->stride < 0) dst_lo -= dst_abs * (uint64_t)(dst->height > 1 ? dst->height - 1 : 0);
++        if (src->stride < 0) src_lo -= src_abs * (uint64_t)(src->height > 1 ? src->height - 1 : 0);
++        overlap = (dst_lo < src_lo + src_span) && (src_lo < dst_lo + dst_span);
++    }
++
++    if (trace_env && trace_env[0] == '1')
++    {
++        fprintf( stderr,
++                 "Z2_WINE_BLEND_CALL {\"variant\":%u,\"fn\":\"%s\",\"dst_w\":%d,\"dst_h\":%d,"
++                 "\"dst_stride\":%d,\"dst_bpp\":%d,\"dst_comp\":%d,"
++                 "\"dst_rm\":\"%06x\",\"dst_gm\":\"%06x\",\"dst_bm\":\"%06x\","
++                 "\"src_bpp\":%d,\"src_comp\":%d,\"src_stride\":%d,"
++                 "\"num_rects\":%d,\"ox\":%d,\"oy\":%d,\"op\":%u,\"af\":%u,\"sca\":%u,"
++                 "\"overlap\":%d,\"dst_va\":\"0x%llx\",\"src_va\":\"0x%llx\"}\n",
++                 variant,
++                 variant == 1 ? "blend_rects_8888" : (variant == 2 ? "blend_rects_32" : "other"),
++                 dst->width, dst->height, dst->stride, dst->bit_count, dst->compression,
++                 (unsigned)dst->red_mask, (unsigned)dst->green_mask, (unsigned)dst->blue_mask,
++                 src->bit_count, src->compression, src->stride,
++                 clipped_rects.count, offset.x, offset.y,
++                 (unsigned)blend.BlendOp, (unsigned)blend.AlphaFormat, (unsigned)blend.SourceConstantAlpha,
++                 overlap,
++                 (unsigned long long)(uintptr_t)dst->bits.ptr,
++                 (unsigned long long)(uintptr_t)src->bits.ptr );
++    }
++
++    if (thunk_env && thunk_env[0] == '1' && variant && !overlap &&
++        dst->bit_count == 32 && src->bit_count == 32 &&
++        clipped_rects.count > 0 && clipped_rects.count <= 256)
++    {
++        if (!kwfex_init_done) kwfex_init_done = 1;
++        if (kwfex_dispatch)
++        {
++            uint32_t status = 1;
++            if (kwfex_dispatch( NULL, &status ) == 0 && status == 0)
++            {
++                free_clipped_rects( &clipped_rects );
++                return ERROR_SUCCESS;
++            }
++        }
++        if (trace_env && trace_env[0] == '1')
++            fprintf( stderr, "Z2_WINE_BLEND_FALLBACK reason=provider_unavailable_or_unsupported variant=%u\n", variant );
++    }
++
+     dst->funcs->blend_rects( dst, clipped_rects.count, clipped_rects.rects, src, &offset, blend );
+ 
+     free_clipped_rects( &clipped_rects );
+     return ERROR_SUCCESS;
+ }
