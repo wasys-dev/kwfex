@@ -26,8 +26,8 @@
       "kwfex_guestva.last_status",
       "kwfex_guestva.check_write"
     ],
-    "pinnedZ3ArtifactId": 18336056086,
-    "pinnedZ3Sha256": "aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb",
+    "pinnedZ3ArtifactId": 18338241790,
+    "pinnedZ3Sha256": "bc23345fa46e952314de028ad70775a170878c3533f16c8d8eaf9592858a3cb7",
     "maxSpanPages": 16,
     "statsIndices": {
       "safepoint_yields": 7,
@@ -208,6 +208,22 @@
     "kwfex_z3e_copy_rect_16": {
       "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
       "impl": "16-bpp overlap-safe memmove copy (H+/H-/V+/self/diagonal, odd widths, negative stride, back_copy_b2b, atomic 2D preflight)"
+    },
+    "kwfex_z3e_solid_24": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, color_bgr:i32) -> i32",
+      "impl": "24-bpp RGB/BGR fast fill (48 B = 16-px repeating 3xv128 pattern / uniform back_fill_b, arbitrary stride & mid-pixel page straddles, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_copy_rect_24": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "24-bpp overlap-safe memmove copy (H+/H-/V+/self/diagonal, odd widths, negative stride, back_copy_b2b, atomic 2D preflight)"
+    },
+    "kwfex_z3e_unpremul_alpha_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "4 px/iter pure-horizontal f32x4.div unpremultiply BGRA32 (exact for all [0..255]x[0..255], a==0->0, a==255->unchanged, in-place & out-of-place, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_batch_hline_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, spans_va:i64, count:i32) -> i32",
+      "impl": "batched horizontal-span / rasterized-polygon-edge fill ({x,y,len,color} 16B descriptors, stack-cached <=64 + >64 streaming, exact dst/spans alias reject, atomic Phase-1 preflight, pure v128/back_fill_b)"
     },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",

@@ -2050,6 +2050,177 @@ let batchSprite16Us = null;
   console.log(`H3_BATCH_SPRITE_AND_16BPP_CHECK sprites=32 blend32_1call=${b1}us blend32_32calls=${b32}us copy32_1call=${c1}us copy32_32calls=${c32}us zero_partial_mutation=true dummy_writes=0 liveLinuxIntegration=false`);
 }
 
+/* 4g. H3_24BPP_UNPREMUL_HLINE_CHECK: solid_24, copy_rect_24, unpremul_alpha_32, batch_hline_32 (64 exports)! */
+let hline24UnpremulOk = false;
+{
+  const PW = 256, PH = 256, PS = PW * 4, PB = PS * PH;
+  const P_DST = 0x00007ffff0000000n, P_SRC = 0x0000555501235000n, P_SPAN = 0x0000444400100000n;
+  const LAST_PAGE = P_DST + 63n * PAGE_SIZE;
+  const dInit = new Uint8Array(PB); fillPattern(dInit, 0x1a2b3c4d);
+  const sInit = new Uint8Array(PB); fillPattern(sInit, 0x4d3c2b1a);
+  const dInitSha = sha256(dInit);
+
+  const h = new MockHost();
+  h.mapScattered(P_DST, PB); h.mapScattered(P_SRC, PB); h.mapScattered(P_SPAN, 16384);
+  const ins = new WebAssembly.Instance(mod, h.imports());
+  const x = ins.exports;
+  x.kwfex_inline_reset_stats();
+  x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+
+  /* 1. solid_24 (odd widths, uniform & non-uniform, page-straddling dst, negative stride!) */
+  for (const [w, hh, col, off, neg] of [
+    [1, 1, 0x112233, 0, false],
+    [3, 5, 0x555555, 0, false],
+    [17, 7, 0xaa55cc, 0, false],
+    [64, 16, 0x123456, 0xffdn, false], /* splits mid-pixel across 4 KiB page! */
+    [19, 9, 0x778899, 0, true],
+  ]) {
+    const s24 = w * 3, b24 = s24 * hh;
+    const exp = new Uint8Array(b24);
+    for (let i = 0; i < w * hh; i++) {
+      exp[i * 3] = col & 0xff; exp[i * 3 + 1] = (col >> 8) & 0xff; exp[i * 3 + 2] = (col >> 16) & 0xff;
+    }
+    const base = P_DST + BigInt(off);
+    h.writeBytes(base, dInit.subarray(0, b24));
+    const dVa = neg ? (base + BigInt((hh - 1) * s24)) : base;
+    assert.equal(x.kwfex_z3e_solid_24(dVa, neg ? -s24 : s24, w, hh, col), 0, `solid_24 ${w}x${hh} neg=${neg}`);
+    assert.equal(sha256(h.readBytes(base, b24)), sha256(exp), `solid_24 parity ${w}x${hh} neg=${neg}`);
+  }
+
+  /* 2. copy_rect_24 (disjoint, H+3, H-3, V+1, self, negative stride!) */
+  {
+    const cw = 61, ch = 19, s24 = 64 * 3, b24 = s24 * 24;
+    const buf = dInit.subarray(0, b24);
+    for (const [lbl, dOff, sOff, neg] of [
+      ["disjoint", -1, -1, false],
+      ["H+3", 3, 0, false],
+      ["H-3", 0, 3, false],
+      ["V+1", s24, 0, false],
+      ["self", 0, 0, false],
+      ["neg_V+1", 0, s24, true],
+    ]) {
+      if (lbl === "disjoint") {
+        h.writeBytes(P_DST, buf); h.writeBytes(P_SRC, sInit.subarray(0, b24));
+        assert.equal(x.kwfex_z3e_copy_rect_24(P_DST, s24, P_SRC, s24, cw, ch), 0, "copy_rect_24 disjoint");
+        const exp = buf.slice();
+        for (let y = 0; y < ch; y++) exp.set(sInit.subarray(y * s24, y * s24 + cw * 3), y * s24);
+        assert.equal(sha256(h.readBytes(P_DST, b24)), sha256(exp), "copy_rect_24 disjoint parity");
+      } else {
+        h.writeBytes(P_DST, buf);
+        const ref = buf.slice();
+        const revY = neg ? (dOff < sOff) : (dOff > sOff);
+        for (let yi = 0; yi < ch; yi++) {
+          const y = revY ? (ch - 1 - yi) : yi;
+          const rowBase = neg ? ((ch - 1 - y) * s24) : (y * s24);
+          ref.copyWithin(dOff + rowBase, sOff + rowBase, sOff + rowBase + cw * 3);
+        }
+        const dBase = P_DST + BigInt(dOff + (neg ? (ch - 1) * s24 : 0));
+        const sBase = P_DST + BigInt(sOff + (neg ? (ch - 1) * s24 : 0));
+        assert.equal(x.kwfex_z3e_copy_rect_24(dBase, neg ? -s24 : s24, sBase, neg ? -s24 : s24, cw, ch), 0, `copy_rect_24 ${lbl}`);
+        assert.equal(sha256(h.readBytes(P_DST, b24)), sha256(ref), `copy_rect_24 parity ${lbl}`);
+      }
+    }
+  }
+
+  /* 3. unpremul_alpha_32 (exact parity across edge alphas 0,1,127,128,254,255 + in-place + out-of-place!) */
+  {
+    const uw = 67, uh = 13, us = uw * 4, ub = us * uh;
+    const srcU = sInit.subarray(0, ub).slice();
+    const s32 = new Uint32Array(srcU.buffer);
+    const edgeA = [0, 1, 127, 128, 254, 255];
+    for (let i = 0; i < edgeA.length; i++) {
+      s32[i] = ((edgeA[i] << 24) | ((i * 41 + 17) << 16) | (127 << 8) | 255) >>> 0;
+    }
+    const expU = new Uint8Array(ub), e32 = new Uint32Array(expU.buffer);
+    for (let i = 0; i < uw * uh; i++) {
+      const p = s32[i], a = p >>> 24;
+      if (a === 0) { e32[i] = 0; continue; }
+      if (a === 255) { e32[i] = p; continue; }
+      const half = a >>> 1;
+      const b = Math.min(255, Math.floor(((p & 0xff) * 255 + half) / a));
+      const g = Math.min(255, Math.floor((((p >>> 8) & 0xff) * 255 + half) / a));
+      const r = Math.min(255, Math.floor((((p >>> 16) & 0xff) * 255 + half) / a));
+      e32[i] = (b | (g << 8) | (r << 16) | (a << 24)) >>> 0;
+    }
+    h.writeBytes(P_SRC, srcU); h.writeBytes(P_DST, dInit.subarray(0, ub));
+    assert.equal(x.kwfex_z3e_unpremul_alpha_32(P_DST, us, P_SRC, us, uw, uh), 0, "unpremul out-of-place");
+    assert.equal(sha256(h.readBytes(P_DST, ub)), sha256(expU), "unpremul out-of-place parity");
+    h.writeBytes(P_DST, srcU);
+    assert.equal(x.kwfex_z3e_unpremul_alpha_32(P_DST, us, P_DST, us, uw, uh), 0, "unpremul in-place");
+    assert.equal(sha256(h.readBytes(P_DST, ub)), sha256(expU), "unpremul in-place parity");
+  }
+
+  /* 4. batch_hline_32 (count=0,1,16,64, clipping, off-bounds, last-span LAST_PAGE!) */
+  const packHlines = (list) => {
+    const b = new Uint8Array(list.length * 16), dv = new DataView(b.buffer);
+    for (let i = 0; i < list.length; i++) {
+      dv.setInt32(i * 16, list[i][0], true);
+      dv.setInt32(i * 16 + 4, list[i][1], true);
+      dv.setInt32(i * 16 + 8, list[i][2], true);
+      dv.setUint32(i * 16 + 12, list[i][3] >>> 0, true);
+    }
+    return b;
+  };
+  const hlines64 = [];
+  for (let i = 0; i < 64; i++) {
+    if (i === 2) hlines64.push([10, -1, 20, 0xdeadbeef]);          /* y<0 skipped */
+    else if (i === 3) hlines64.push([10, 5, 0, 0xdeadbeef]);      /* len=0 skipped */
+    else if (i === 4) hlines64.push([-8, 6, 24, 0x55555555]);     /* left-clipped uniform */
+    else if (i === 63) hlines64.push([220, 255, 80, 0x11223344]); /* right-clipped & hits LAST_PAGE! */
+    else hlines64.push([(i * 7) % 240, (i * 4) % 254, 24 + (i % 19), (0x10203040 + i * 0x01030507) >>> 0]);
+  }
+  for (const n of [0, 1, 16, 64]) {
+    const sub = hlines64.slice(0, n);
+    const exp = dInit.slice(), e32 = new Uint32Array(exp.buffer);
+    for (const [sx, sy, len, col] of sub) {
+      if (sy < 0 || sy >= PH || len <= 0) continue;
+      const x0 = Math.max(0, sx), x1 = Math.min(PW, sx + len);
+      for (let xx = x0; xx < x1; xx++) e32[sy * PW + xx] = col >>> 0;
+    }
+    h.writeBytes(P_DST, dInit); h.writeBytes(P_SPAN, packHlines(sub));
+    assert.equal(x.kwfex_z3e_batch_hline_32(P_DST, PS, PW, PH, P_SPAN, n), 0, `batch_hline n=${n}`);
+    assert.equal(sha256(h.readBytes(P_DST, PB)), sha256(exp), `batch_hline parity n=${n}`);
+  }
+
+  /* 5. Last-row / last-span COW_RO (-5) & code_flag (-6) zero-partial-mutation proofs! */
+  for (const [faultLabel, ovFn, expRc] of [
+    ["COW_RO", (p) => (p === LAST_PAGE ? { cowRo: true } : {}), -5],
+    ["code_flag", (p) => (p === LAST_PAGE ? { codeMarked: true } : {}), -6],
+  ]) {
+    const hf = new MockHost();
+    hf.mapScattered(P_DST, PB, ovFn); hf.mapScattered(P_SRC, PB); hf.mapScattered(P_SPAN, 16384);
+    hf.writeBytes(P_DST, dInit); hf.writeBytes(P_SRC, sInit); hf.writeBytes(P_SPAN, packHlines(hlines64));
+    const inf = new WebAssembly.Instance(mod, hf.imports());
+    const fx = inf.exports;
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(hf.tlbRBase, hf.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_solid_24(P_DST, PS, 256, 256, 0x112233), expRc, `solid_24 ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_copy_rect_24(P_DST, PS, P_SRC, PS, 256, 256), expRc, `copy_rect_24 ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_unpremul_alpha_32(P_DST, PS, P_SRC, PS, 256, 256), expRc, `unpremul ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_batch_hline_32(P_DST, PS, PW, PH, P_SPAN, 64), expRc, `batch_hline ${faultLabel}`);
+    assert.equal(sha256(hf.readBytes(P_DST, PB)), dInitSha, `24bpp/unpremul/hline ${faultLabel} 0 bytes mutated`);
+    assert.equal(hf.storeCalls, 0, `24bpp/unpremul/hline ${faultLabel} dummy_writes=0`);
+  }
+
+  /* 6. dst vs spans_va alias overlap reject (rc=1) */
+  {
+    const ha = new MockHost();
+    ha.mapScattered(0x00007fffff900000n, 4096);
+    const sOff = ha.pages.get(0x00007fffff900000n).off;
+    ha.pages.set(0x000055555f900000n, { off: sOff, cowRo: false, codeMarked: false });
+    ha.fillTlb(0x000055555f900000n, false);
+    ha.writeBytes(0x000055555f900000n, packHlines([[0, 0, 8, 0x11223344]]));
+    const ia = new WebAssembly.Instance(mod, ha.imports());
+    const ax = ia.exports;
+    ax.kwfex_inline_reset_stats();
+    ax.kwfex_inline_bind_tlb(ha.tlbRBase, ha.tlbWBase, 1);
+    assert.equal(ax.kwfex_z3e_batch_hline_32(0x00007fffff900000n, 32, 8, 1, 0x000055555f900000n, 1), 1, "batch_hline dst/spans alias");
+  }
+
+  hline24UnpremulOk = true;
+  console.log("H3_24BPP_UNPREMUL_HLINE_CHECK solid24=5 copy24=6 unpremul_edges=6 hline_counts=4 zero_partial_mutation=true dummy_writes=0 liveLinuxIntegration=false");
+}
+
 /* 5. V8 mock-TLB report (64x64 & 256x256, clearly labeled v8_mock_tlb_only!) */
 const measure = (fn, wu, it) => {
   for (let i = 0; i < wu; i++) fn();
@@ -2130,13 +2301,14 @@ const report = {
   schema: "kwfex.wine-multi-z3e-v128-c2.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18336056086,
+  pinnedZ3ArtifactId: 18338241790,
   maxSpanPages: 16,
   atomicPreflightUs,
   clippedStretchUs,
   scaledAlphaTransOk,
   rop3HalftoneTileOk,
   batchSprite16Us,
+  hline24UnpremulOk,
   wasmSizeBytes,
   functionImportCount: fnImports.length,
   statsIndices: { page_slice_hits: IDX_PS_HITS, page_slice_misses: IDX_PS_MISSES },
