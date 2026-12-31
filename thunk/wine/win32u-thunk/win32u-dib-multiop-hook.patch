@@ -183,7 +183,77 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
      free_clipped_rects( &clipped_rects );
      return ERROR_SUCCESS;
  }
- diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
+@@ -1224,6 +1290,56 @@
+         dst_dib.funcs->halftone( &dst_dib, dst, &src_dib, src );
+         goto done;
+     }
++
++    /* STAGED MULTIOP StretchBlt HOOK (Wine 11.0 db11d0fe bitblt.c:1228):
++     * Dispatches unclipped 32-bpp COLORONCOLOR/STRETCH_DELETESCANS StretchBlt
++     * directly to single-call kwfex_z3e_stretch_blit_32 (op=6), skipping
++     * per-row stretch_row + 1-row copy_rect loops entirely! */
++    {
++        static int (*kwfex_st_dispatch)( const void *req, uint32_t *status ) = NULL;
++        static int kwfex_st_init = 0, kwfex_st_on = 0, kwfex_st_trace = 0;
++        if (!kwfex_st_init)
++        {
++            const char *m = getenv( "KWFEX_WINE_DIB_MULTIOP" );
++            const char *t = getenv( "KWFEX_WINE_DIB_BLEND_TRACE" );
++            const char *p = getenv( "KWFEX_WINE_DIB_BLEND_PROVIDER" );
++            kwfex_st_on = (m && m[0] == '1');
++            kwfex_st_trace = (t && t[0] == '1');
++            kwfex_st_init = 1;
++            if (kwfex_st_on && p && p[0])
++            {
++                void *h = dlopen( p, RTLD_NOW | RTLD_LOCAL );
++                if (h) kwfex_st_dispatch = dlsym( h, "kwfex_wine_dib_multiop_dispatch_v1" );
++            }
++        }
++        if (kwfex_st_on && kwfex_st_dispatch &&
++            dst_dib.bit_count == 32 && src_dib.bit_count == 32 &&
++            dst_dib.bits.ptr && src_dib.bits.ptr &&
++            dst->width > 0 && dst->height > 0 && src->width > 0 && src->height > 0 &&
++            ((int64_t)dst->width * dst->height) >= 256 &&
++            dst->visrect.left <= dst->x && dst->visrect.top <= dst->y &&
++            dst->visrect.right >= dst->x + dst->width && dst->visrect.bottom >= dst->y + dst->height &&
++            src->visrect.left <= src->x && src->visrect.top <= src->y &&
++            src->visrect.right >= src->x + src->width && src->visrect.bottom >= src->y + src->height)
++        {
++            RECT rc = { dst->x, dst->y, dst->x + dst->width, dst->y + dst->height };
++            struct {
++                uint32_t magic, version, op, num_rects;
++                uint64_t rects_va;
++                int32_t  offset_x, offset_y;
++                uint32_t rop_and, rop_xor;
++                int32_t  rop2;
++                uint32_t overlap;
++                uint8_t  blend_op, blend_flags, source_constant_alpha, alpha_format;
++                uint32_t flags, src_w_override, src_h_override;
++                struct { uint64_t bits_va; int32_t w, h, stride; uint32_t bpp, comp, rm, gm, bm; uint8_t rs, gs, bs, rl, gl, bl; uint16_t res; } dst, src;
++            } req = {0};
++            uint32_t status = 1;
++            req.magic = 0x4d424c4eu; req.version = 1u; req.op = 6u; req.num_rects = 1u;
++            req.rects_va = (uint64_t)(uintptr_t)&rc;
++            req.offset_x = src->x - dst->x; req.offset_y = src->y - dst->y;
++            req.src_w_override = (uint32_t)src->width; req.src_h_override = (uint32_t)src->height;
++            req.dst.bits_va = (uint64_t)(uintptr_t)dst_dib.bits.ptr;
++            req.dst.w = dst_dib.width; req.dst.h = dst_dib.height; req.dst.stride = dst_dib.stride;
++            req.dst.bpp = 32u; req.dst.comp = (uint32_t)dst_dib.compression;
++            req.src.bits_va = (uint64_t)(uintptr_t)src_dib.bits.ptr;
++            req.src.w = src_dib.width; req.src.h = src_dib.height; req.src.stride = src_dib.stride;
++            req.src.bpp = 32u; req.src.comp = (uint32_t)src_dib.compression;
++            if (kwfex_st_dispatch( &req, &status ) == 0 && status == 0)
++            {
++                if (kwfex_st_trace) fprintf( stderr, "Z2_WINE_MULTIOP_HIT op=6 %dx%d->%dx%d\n", src->width, src->height, dst->width, dst->height );
++                goto done;
++            }
++            if (status != 1u) { ret = ERROR_INVALID_PARAMETER; return ret; }
++        }
++    }
+ 
+     /* v */
+     ret = calc_1d_stretch_params( dst->y, dst->height, dst->visrect.top, dst->visrect.bottom,
+diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 --- a/dlls/win32u/dibdrv/primitives.c
 +++ b/dlls/win32u/dibdrv/primitives.c
 @@ -23,6 +23,10 @@

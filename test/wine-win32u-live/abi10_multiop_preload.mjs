@@ -97,6 +97,8 @@ function decodeMultiReq(bytes) {
     sourceConstantAlpha: dv.getUint8(50),
     alphaFormat: dv.getUint8(51),
     flags: dv.getUint32(52, true),
+    srcWOverride: dv.getUint32(56, true),
+    srcHOverride: dv.getUint32(60, true),
     dst: decodeSurface(bytes, 64),
     src: decodeSurface(bytes, 112),
   };
@@ -216,6 +218,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0];
       } else if (req.op === 5) {
         args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0];
+      } else if (req.op === 6) {
+        // Single-call Wine StretchBlt -> kwfex_z3e_stretch_blit_32 (opId=6)
+        opId = 6;
+        args = [dVa, req.dst.stride | 0, sVa, req.src.stride | 0, w | 0, h | 0, req.srcWOverride | 0, req.srcHOverride | 0];
       } else {
         trace.totalDispatchMs += performance.now() - t0;
         return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);

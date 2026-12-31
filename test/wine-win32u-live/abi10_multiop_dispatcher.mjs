@@ -34,7 +34,7 @@ export const MULTIOP_EXPORTS = Object.freeze({
   3: { name: "solid_32", primary: "kwfex_z3e_solid_32", fallback: null },
   4: { name: "copy_rect_32", primary: "kwfex_z3e_copy_rect_32", fallback: "kwfex_z3e_copy_rect_32_memmove" },
   5: { name: "rop_xor_32", primary: "kwfex_z3e_rop_xor_32", fallback: null },
-  6: { name: "stretch_32", primary: "kwfex_z3e_stretch_32", fallback: null },
+  6: { name: "stretch_blit_32", primary: "kwfex_z3e_stretch_blit_32", fallback: "kwfex_z3e_stretch_32" },
   7: { name: "solid_rects_32", primary: "kwfex_z3e_solid_rects_32", fallback: null },
   8: { name: "conv_555_8888", primary: "kwfex_z3e_convert_555_to_8888", fallback: null },
   9: { name: "conv_565_8888", primary: "kwfex_z3e_convert_565_to_8888", fallback: null },
@@ -47,6 +47,10 @@ export const MULTIOP_EXPORTS = Object.freeze({
   16: { name: "draw_subpixel_glyph_8888", primary: "kwfex_z3e_draw_subpixel_glyph_8888", fallback: null },
   17: { name: "draw_gray_glyph_8888", primary: "kwfex_z3e_draw_gray_glyph_8888", fallback: null },
   18: { name: "copy_rect_32_memmove", primary: "kwfex_z3e_copy_rect_32_memmove", fallback: null },
+  19: { name: "preflight_rect_rw", primary: "kwfex_z3e_preflight_rect_rw", fallback: null },
+  20: { name: "preflight_rect_write", primary: "kwfex_z3e_preflight_rect_write", fallback: null },
+  21: { name: "preflight_rect_read", primary: "kwfex_z3e_preflight_rect_read", fallback: null },
+  22: { name: "preflight_rect_rw3", primary: "kwfex_z3e_preflight_rect_rw3", fallback: null },
 });
 
 /* Ready-to-wire arm slot for C1 #116's 2-stage auto-hoist + auto-SIMD artifact */
