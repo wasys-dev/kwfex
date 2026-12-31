@@ -102,7 +102,7 @@ class MockHost {
     this.nextFrame = this.tlbWBase + BigInt(DTLB_ENTRIES * 16);
     this.pageMap = new Map();
     this.lastStatus = ST_OK;
-    this.cCalls = { loads: 0, stores: 0, status: 0 };
+    this.cCalls = { loads: 0, stores: 0, status: 0, checkWrites: 0 };
     const dv = new DataView(this.memory.buffer);
     for (let i = 0; i < DTLB_ENTRIES; i++) {
       dv.setBigUint64(Number(this.tlbRBase) + i * 16, INVALID_TAG, true);
@@ -111,7 +111,7 @@ class MockHost {
   }
   bytes() { return new Uint8Array(this.memory.buffer); }
   dv() { return new DataView(this.memory.buffer); }
-  resetCounters() { this.cCalls = { loads: 0, stores: 0, status: 0 }; }
+  resetCounters() { this.cCalls = { loads: 0, stores: 0, status: 0, checkWrites: 0 }; }
   mapPage(vaBase, { read = true, write = true, cowRo = false, codeMarked = false, fillRead = false, fillWrite = false, fill = 0 } = {}) {
     const base = BigInt(vaBase) & ~PAGE_MASK;
     this.nextFrame += 2n * PAGE_SIZE; /* noncontiguous gap */
@@ -172,6 +172,18 @@ class MockHost {
         store_u32: () => { this.cCalls.stores++; return 0; },
         store_u64: () => { this.cCalls.stores++; return 0; },
         last_status: () => { this.cCalls.status++; return this.lastStatus; },
+        check_write: (va) => {
+          this.cCalls.checkWrites++;
+          const base = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+          const p = this.pageMap.get(base);
+          if (!p) { this.lastStatus = ST_UNMAPPED; return ST_UNMAPPED; }
+          if (!p.read && !p.write) { this.lastStatus = ST_PROT; return ST_PROT; }
+          if (p.cowRo) { this.lastStatus = 5; return 5; }
+          if (!p.write) { this.lastStatus = ST_PROT; return ST_PROT; }
+          this.fillTlb(base, true);
+          this.lastStatus = ST_OK;
+          return ST_OK;
+        },
         tlb_r_base: () => this.tlbRBase,
         tlb_w_base: () => this.tlbWBase,
         tlb_valid: () => 1,
@@ -272,7 +284,62 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(rcUnmapW === -ST_UNMAPPED && h.cCalls.stores === 0,
     `${label}: unmapped page 1 returns -1 (-ST_UNMAPPED) with 0 stores (rc=${rcUnmapW} stores=${h.cCalls.stores} last=${h.lastStatus})`);
 
-  summary[label] = { ok: true, wasmBytes: d.wasm.length, nonMemoryImports: 12 };
+  /* 7. Opt-in --emit-write-probe-import (13 imports, wired to C2 kwfex_gva_check_write_v1!) */
+  ok(inst.exports.kwfex_inline_layout_info(10) === 0, `${label}: default WRITE_PROBE capability bit (10) = 0`);
+  const wpOut = emitGuestVAVariants(raw, {
+    tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true, emitWriteProbeImport: true,
+  });
+  const wpFnImports = WebAssembly.Module.imports(new WebAssembly.Module(wpOut.d.wasm)).filter((i) => i.kind === "function");
+  ok(wpFnImports.length === 13 && wpFnImports.some((i) => i.name === "check_write"),
+    `${label}: --emit-write-probe-import emits exact 13 imports incl. check_write`);
+  ok(wpOut.d.report.emitWriteProbeImport === true, `${label}: emitWriteProbeImport reflected in report`);
+
+  const hWp = new MockHost(isMem64, shared, maxPages);
+  const iWp = new WebAssembly.Instance(new WebAssembly.Module(wpOut.d.wasm), hWp.imports());
+  ok(iWp.exports.kwfex_inline_layout_info(10) === 1, `${label}: kwfex_inline_layout_info(10) advertises WRITE_PROBE=1`);
+
+  /* 7a. Cold writable page resolves in-place via check_write with 0 stores and leaves TLB warm! */
+  const vaWpCold = 0x80_0005_0000n;
+  hWp.mapPage(vaWpCold, { write: true, fillWrite: false, fill: 0x33 });
+  hWp.mapPage(vaWpCold + PAGE_SIZE, { write: true, fillWrite: false, fill: 0x44 });
+  hWp.resetCounters();
+  ok(iWp.exports.preflight_then_slice(vaWpCold, 2n * PAGE_SIZE) === 4096 &&
+     hWp.cCalls.checkWrites === 2 && hWp.cCalls.stores === 0,
+    `${label}: write-probe resolves 2 cold writable pages via check_write with 0 stores`);
+  hWp.resetCounters();
+  ok(iWp.exports.preflight_then_slice(vaWpCold, 2n * PAGE_SIZE) === 4096 &&
+     hWp.cCalls.checkWrites === 0 && hWp.cCalls.stores === 0,
+    `${label}: retry after check_write hits warm TLB with 0 check_write / 0 store calls`);
+
+  /* 7b. COW-RO page 1 returns -5 with 0 stores & 0 bytes mutated; post-COW retry succeeds! */
+  const vaWpCow = 0x80_0006_0000n;
+  hWp.mapPage(vaWpCow, { write: true, fillWrite: false, fill: 0xaa });
+  const wpParentOff = hWp.mapPage(vaWpCow + PAGE_SIZE, { write: true, cowRo: true, fill: 0xdd });
+  const wpParentHash = sha256Hex(hWp.bytes().subarray(Number(wpParentOff), Number(wpParentOff + PAGE_SIZE)));
+  hWp.resetCounters();
+  ok(iWp.exports.check_write(vaWpCow, 2n * PAGE_SIZE) === -5 &&
+     hWp.cCalls.stores === 0 &&
+     hWp.readPage(vaWpCow).every((b) => b === 0xaa) &&
+     sha256Hex(hWp.bytes().subarray(Number(wpParentOff), Number(wpParentOff + PAGE_SIZE))) === wpParentHash,
+    `${label}: write-probe COW_RO returns -5 with 0 stores and 0 bytes mutated`);
+  hWp.mapPage(vaWpCow + PAGE_SIZE, { write: true, cowRo: false, fillWrite: false, fill: 0xdd });
+  hWp.resetCounters();
+  ok(iWp.exports.check_write(vaWpCow, 2n * PAGE_SIZE) === 0 &&
+     hWp.cCalls.checkWrites === 1 && hWp.cCalls.stores === 0 &&
+     sha256Hex(hWp.bytes().subarray(Number(wpParentOff), Number(wpParentOff + PAGE_SIZE))) === wpParentHash,
+    `${label}: write-probe resolves COW page after Linux copy without touching parent frame`);
+
+  /* 7c. code_flag=1<<63 STILL caught inline before check_write (0 checkWrites, 0 stores, -6)! */
+  const vaWpCode = 0x80_0007_0000n;
+  hWp.mapPage(vaWpCode, { write: true, codeMarked: true, fillWrite: true, fill: 0x77 });
+  hWp.resetCounters();
+  iWp.exports.kwfex_inline_reset_stats();
+  ok(iWp.exports.check_write(vaWpCode, PAGE_SIZE) === -6 &&
+     hWp.cCalls.checkWrites === 0 && hWp.cCalls.stores === 0 &&
+     Number(iWp.exports.kwfex_inline_stats(3)) === 1,
+    `${label}: write-probe preserves unmasked code_flag=-6 before calling check_write`);
+
+  summary[label] = { ok: true, wasmBytes: d.wasm.length, nonMemoryImports: 12, writeProbeImports: 13 };
 }
 
 const report = {
