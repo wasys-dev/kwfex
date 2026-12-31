@@ -979,6 +979,50 @@ jobs:
           print(f"EXTRACTED_WINE_CONVERT_SUBSET=1 bytes={len(out)}")
           PY
 
+          # Extract verbatim LGPL-2.1-or-later stretch_row_32 & shrink_row_32 (STRETCH_DELETESCANS) from Wine 11.0 primitives.c!
+          python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_stretch_subset.inc" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text()
+          hdr = src[:src.index("*/") + 2]
+          assert "GNU Lesser General Public" in hdr
+          m_st = re.search(r"static void stretch_row_32\(.*?if \(mode == STRETCH_DELETESCANS \|\| !keep_dst\)\s*\{\n(.*?)\n    \}\n    else", src, re.S)
+          m_sh = re.search(r"static void shrink_row_32\(.*?if \(mode == STRETCH_DELETESCANS\)\s*\{\n(.*?)\n    \}\n    else", src, re.S)
+          assert m_st and m_sh, "stretch_row_32 / shrink_row_32 STRETCH_DELETESCANS blocks not found in upstream primitives.c"
+          st_body, sh_body = m_st.group(1), m_sh.group(1)
+          out = (
+              hdr + "\n\n/* Verbatim stretch_row_32 & shrink_row_32 STRETCH_DELETESCANS bodies from\n"
+              " * wine-mirror/wine@db11d0fe dlls/win32u/dibdrv/primitives.c (SPDX-License-Identifier: LGPL-2.1-or-later)\n"
+              " * + Bresenham setup from bitblt.c lines 1166-1182 (m=0, n=0). */\n"
+              "struct kwfex_wine_stretch_params { int err_start, err_add_1, err_add_2; unsigned int length; int dst_inc, src_inc; };\n"
+              "static inline void kwfex_wine_init_stretch_params(int dst_len, int src_len, struct kwfex_wine_stretch_params *p, int *is_stretch) {\n"
+              "    p->dst_inc = 1; p->src_inc = 1;\n"
+              "    if (src_len > dst_len) {\n"
+              "        p->err_start = 3 * dst_len - 2 * src_len;\n"
+              "        p->err_add_1 = 2 * dst_len - 2 * src_len;\n"
+              "        p->err_add_2 = 2 * dst_len;\n"
+              "        p->length = (unsigned int)src_len;\n"
+              "        *is_stretch = 0;\n"
+              "    } else {\n"
+              "        p->err_start = 3 * src_len - 2 * dst_len;\n"
+              "        p->err_add_1 = 2 * src_len - 2 * dst_len;\n"
+              "        p->err_add_2 = 2 * src_len;\n"
+              "        p->length = (unsigned int)dst_len;\n"
+              "        *is_stretch = 1;\n"
+              "    }\n"
+              "}\n"
+              "static inline void kwfex_wine_stretch_row_32(DWORD *dst_ptr, const DWORD *src_ptr, const struct kwfex_wine_stretch_params *params) {\n"
+              "    int err = params->err_start; unsigned int width;\n"
+              f"{st_body}\n"
+              "}\n"
+              "static inline void kwfex_wine_shrink_row_32(DWORD *dst_ptr, const DWORD *src_ptr, const struct kwfex_wine_stretch_params *params) {\n"
+              "    int err = params->err_start; unsigned int width;\n"
+              f"{sh_body}\n"
+              "}\n"
+          )
+          pathlib.Path(sys.argv[2]).write_text(out)
+          print(f"EXTRACTED_WINE_STRETCH_SUBSET=1 bytes={len(out)}")
+          PY
+
           # 6. Group F (Pure Private-Memory Wasm Ceiling, scalar -O2 & -O2 -msimd128, zero GuestVA wrappers!) + V8 Matrix Benchmark (C/D0/D2/D4/F)
           node --check "$ICD/bench_matrix_v8.mjs"
           for mode in scalar simd; do
@@ -1001,6 +1045,7 @@ jobs:
               --export=kwfex_f_convert_555_to_8888 \
               --export=kwfex_f_convert_565_to_8888 \
               --export=kwfex_f_convert_24_to_8888 \
+              --export=kwfex_f_stretch_32 \
               "$RUNNER_TEMP/group_f_${mode}.o" \
               -o "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
             wasm-validate "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
@@ -1023,6 +1068,7 @@ jobs:
             --export=kwfex_f_convert_555_to_8888 \
             --export=kwfex_f_convert_565_to_8888 \
             --export=kwfex_f_convert_24_to_8888 \
+            --export=kwfex_f_stretch_32 \
             "$RUNNER_TEMP/group_f_bulk.o" \
             -o "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
           wasm-validate "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
@@ -1172,6 +1218,7 @@ jobs:
             --export=kwfex_z3e_convert_565_to_8888_v128 \
             --export=kwfex_z3e_convert_16_to_8888 \
             --export=kwfex_z3e_convert_24_to_8888 \
+            --export=kwfex_z3e_stretch_32 \
             "$RUNNER_TEMP/group_e_z3_wine.o" \
             "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o" \
             -o "$RUNNER_TEMP/group_e_z3_wine_raw.wasm"

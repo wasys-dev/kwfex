@@ -51,6 +51,7 @@ extern void *memset(void *dst, int c, size_t n);
 #include "wine_dib_blend_native.inc"
 #include "wine_dib_rop_subset.inc"
 #include "wine_dib_convert_subset.inc"
+#include "wine_dib_stretch_subset.inc"
 
 #define R2_BLACK       1
 #define R2_NOTMERGEPEN 2
@@ -169,6 +170,36 @@ uint32_t kwfex_f_convert_24_to_8888(int32_t w, int32_t h, int32_t d_stride, int3
     DWORD *dp = (DWORD *)(g_f_dst + (size_t)y * (size_t)d_stride);
     const BYTE *sp = (const BYTE *)(g_f_src + (size_t)y * (size_t)s_stride);
     for (int32_t x = 0; x < w; ++x) dp[x] = kwfex_wine_conv_24_to_8888_px(sp[x * 3 + 2], sp[x * 3 + 1], sp[x * 3]);
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_stretch_32(int32_t dst_w, int32_t dst_h, int32_t d_stride, int32_t src_w, int32_t src_h, int32_t s_stride) {
+  if (dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0 ||
+      (uint64_t)d_stride * (uint64_t)dst_h > F_BUF_CAP ||
+      (uint64_t)s_stride * (uint64_t)src_h > F_BUF_CAP) return 1u;
+  struct kwfex_wine_stretch_params hp, vp;
+  int h_stretch = 0, v_stretch = 0;
+  kwfex_wine_init_stretch_params(dst_w, src_w, &hp, &h_stretch);
+  kwfex_wine_init_stretch_params(dst_h, src_h, &vp, &v_stretch);
+  int32_t dy = 0, sy = 0;
+  int verr = vp.err_start;
+  for (unsigned int i = 0; i < vp.length; ++i) {
+    DWORD *dp = (DWORD *)(g_f_dst + (size_t)dy * (size_t)d_stride);
+    const DWORD *sp = (const DWORD *)(g_f_src + (size_t)sy * (size_t)s_stride);
+    if (h_stretch) kwfex_wine_stretch_row_32(dp, sp, &hp);
+    else kwfex_wine_shrink_row_32(dp, sp, &hp);
+    if (v_stretch) {
+      if (verr > 0) { sy += vp.src_inc; verr += vp.err_add_1; }
+      else verr += vp.err_add_2;
+      dy += vp.dst_inc;
+    } else {
+      sy += vp.src_inc;
+      if (verr > 0) { dy += vp.dst_inc; verr += vp.err_add_1; }
+      else verr += vp.err_add_2;
+    }
   }
   return 0u;
 }

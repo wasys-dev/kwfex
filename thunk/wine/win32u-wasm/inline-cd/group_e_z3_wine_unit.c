@@ -77,6 +77,7 @@ typedef struct {
 #include "wine_dib_blend_subset.inc"
 #include "wine_dib_rop_subset.inc"
 #include "wine_dib_convert_subset.inc"
+#include "wine_dib_stretch_subset.inc"
 #pragma clang diagnostic pop
 
 /* Standard Win32 GDI R2_* binary raster-op constants (wingdi.h values). */
@@ -583,6 +584,108 @@ int32_t kwfex_z3e_convert_24_to_8888(
       d_va += (uint64_t)(uint32_t)(c_px * 4);
       s_va += (uint64_t)(uint32_t)(c_px * 3);
       rem_px -= c_px;
+    }
+  }
+  return 0;
+}
+
+static inline int32_t z3e_stretch_row_32(
+    uint64_t d_va_row, uint64_t s_va_row,
+    int32_t dst_w, int32_t src_w,
+    const struct kwfex_wine_stretch_params *hp, int h_stretch) {
+  const int32_t d_rb = dst_w * 4, s_rb = src_w * 4;
+  uint64_t d_off = 0, s_off = 0;
+  const int32_t d_n = gva_ps_write(d_va_row, d_rb, &d_off);
+  const int32_t s_n = gva_ps_read(s_va_row, s_rb, &s_off);
+  if (d_n <= 0 || s_n <= 0) return 1;
+  if (d_n >= d_rb && s_n >= s_rb) {
+    /* Fast single-page row path with exact backing-offset alias-overlap rejection! */
+    if (d_off + (uint64_t)(uint32_t)d_n > s_off && s_off + (uint64_t)(uint32_t)s_n > d_off) return 1;
+    int err = hp->err_start;
+    int32_t di = 0, si = 0;
+    if (h_stretch) {
+      for (unsigned int width = hp->length; width; --width) {
+        back_store_u32(d_off + (uint64_t)(di * 4), back_load_u32(s_off + (uint64_t)(si * 4)));
+        di += hp->dst_inc;
+        if (err > 0) { si += hp->src_inc; err += hp->err_add_1; }
+        else err += hp->err_add_2;
+      }
+    } else {
+      for (unsigned int width = hp->length; width; --width) {
+        back_store_u32(d_off + (uint64_t)(di * 4), back_load_u32(s_off + (uint64_t)(si * 4)));
+        si += hp->src_inc;
+        if (err > 0) { di += hp->dst_inc; err += hp->err_add_1; }
+        else err += hp->err_add_2;
+      }
+    }
+    return 0;
+  }
+  /* Cross-page row path: re-slice on page boundary with exact backing-offset alias check! */
+  uint64_t d_cur_va = d_va_row, d_cur_off = d_off; int32_t d_cur_n = d_n;
+  uint64_t s_cur_va = s_va_row, s_cur_off = s_off; int32_t s_cur_n = s_n;
+  int err = hp->err_start;
+  int32_t di = 0, si = 0;
+  for (unsigned int width = hp->length; width; --width) {
+    const uint64_t dva = d_va_row + (uint64_t)(di * 4);
+    const uint64_t sva = s_va_row + (uint64_t)(si * 4);
+    if (dva < d_cur_va || dva + 4u > d_cur_va + (uint64_t)(uint32_t)d_cur_n) {
+      d_cur_va = dva;
+      d_cur_n = gva_ps_write(dva, d_rb - di * 4, &d_cur_off);
+      if (d_cur_n < 4) return 1;
+    }
+    if (sva < s_cur_va || sva + 4u > s_cur_va + (uint64_t)(uint32_t)s_cur_n) {
+      s_cur_va = sva;
+      s_cur_n = gva_ps_read(sva, s_rb - si * 4, &s_cur_off);
+      if (s_cur_n < 4) return 1;
+    }
+    const uint64_t doff = d_cur_off + (dva - d_cur_va);
+    const uint64_t soff = s_cur_off + (sva - s_cur_va);
+    if (d_cur_off + (uint64_t)(uint32_t)d_cur_n > s_cur_off &&
+        s_cur_off + (uint64_t)(uint32_t)s_cur_n > d_cur_off) return 1;
+    back_store_u32(doff, back_load_u32(soff));
+    if (h_stretch) {
+      di += hp->dst_inc;
+      if (err > 0) { si += hp->src_inc; err += hp->err_add_1; }
+      else err += hp->err_add_2;
+    } else {
+      si += hp->src_inc;
+      if (err > 0) { di += hp->dst_inc; err += hp->err_add_1; }
+      else err += hp->err_add_2;
+    }
+  }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_stretch_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t dst_w, int32_t dst_h, int32_t d_stride,
+    int32_t src_w, int32_t src_h, int32_t s_stride) {
+  if (dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  int32_t prc = z3e_preflight_write_rows(dst_va_row0, dst_w * 4, dst_h, d_stride);
+  if (prc < 0) return prc;
+  prc = z3e_preflight_read_rows(src_va_row0, src_w * 4, src_h, s_stride);
+  if (prc < 0) return prc;
+  struct kwfex_wine_stretch_params hp, vp;
+  int h_stretch = 0, v_stretch = 0;
+  kwfex_wine_init_stretch_params(dst_w, src_w, &hp, &h_stretch);
+  kwfex_wine_init_stretch_params(dst_h, src_h, &vp, &v_stretch);
+  int32_t dy = 0, sy = 0;
+  int verr = vp.err_start;
+  for (unsigned int i = 0; i < vp.length; ++i) {
+    const uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)dy * (int64_t)d_stride);
+    const uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)sy * (int64_t)s_stride);
+    const int32_t rc = z3e_stretch_row_32(d_va, s_va, dst_w, src_w, &hp, h_stretch);
+    if (rc != 0) return rc;
+    if (v_stretch) {
+      if (verr > 0) { sy += vp.src_inc; verr += vp.err_add_1; }
+      else verr += vp.err_add_2;
+      dy += vp.dst_inc;
+    } else {
+      sy += vp.src_inc;
+      if (verr > 0) { dy += vp.dst_inc; verr += vp.err_add_1; }
+      else verr += vp.err_add_2;
     }
   }
   return 0;
