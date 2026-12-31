@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18311334910, 8df63b1b: preflight_{read,write}_span exact <0 codes + copy_b2p/copy_p2b + safepoint + page_slice_*)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18311334910/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "2e26cf82bcba931ce19081e827e368462d625751cf17e96af398a507e952f869  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18312378713, 262feedb: opt-in --emit-write-probe-import + preflight_{read,write}_span exact <0 codes + copy_b2p/copy_p2b)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18312378713/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "97fc54d962fb40770c8c8bde49207198fdba8b15050aba6dc5977727de26dff5  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -1095,8 +1095,21 @@ jobs:
             --emit-page-slice --counters --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
             --out-d "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm" \
             --report "$OUT/emit-report-z3e-up32-shared.json"
+          # Additive write-probe pair (13 imports: kwfex_guestva.check_write -> C2 #118 kwfex_gva_check_write_v1!)
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --emit-page-slice --emit-write-probe-import --counters --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_wp_up64_shared.wasm" \
+            --report "$OUT/emit-report-z3e-wp-up64-shared.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --emit-page-slice --emit-write-probe-import --counters --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_wp_up32_shared.wasm" \
+            --report "$OUT/emit-report-z3e-wp-up32-shared.json"
           wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm"
           wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up64_shared.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up32_shared.wasm"
           # Log kwfex_z3e_solid_32 WAT excerpt (up64 vs up32) to diagnose any i32.wrap_i64 loop delta
           wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm" > "$RUNNER_TEMP/z3e_up64.wat"
           wasm2wat --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm" > "$RUNNER_TEMP/z3e_up32.wat"
@@ -1107,7 +1120,9 @@ jobs:
             "$OUT/kwfex_wine_dib_group_e_scalar.wasm" \
             "$OUT/kwfex_wine_dib_group_e_simd.wasm" \
             "$RUNNER_TEMP/inline_oracle_gcc" \
-            "$OUT/group-e-z3-wine.json"
+            "$OUT/group-e-z3-wine.json" \
+            "$OUT/kwfex_wine_dib_z3e_wp_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_z3e_wp_up32_shared.wasm"
 
           cp "$RUNNER_TEMP/wine_src/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$ICD/extract_wine_blend_guestva.py" "$ICD/wine_dib_inline_unit.c" \

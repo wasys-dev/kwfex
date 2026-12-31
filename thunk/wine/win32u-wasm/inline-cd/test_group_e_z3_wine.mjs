@@ -22,9 +22,9 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [z3Up64Path, z3Up32Path, eScalarPath, eSimdPath, nativeOracleBin, outJson] = process.argv.slice(2);
+const [z3Up64Path, z3Up32Path, eScalarPath, eSimdPath, nativeOracleBin, outJson, z3WpUp64Path, z3WpUp32Path] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: test_group_e_z3_wine.mjs <z3e_up64_sh> <z3e_up32_sh> <e_scalar> <e_simd> <native_oracle> <out.json>");
+  throw new Error("usage: test_group_e_z3_wine.mjs <z3e_up64_sh> <z3e_up32_sh> <e_scalar> <e_simd> <native_oracle> <out.json> [z3e_wp_up64_sh] [z3e_wp_up32_sh]");
 }
 
 const W = 128, H = 40, STRIDE = 512, BYTES = STRIDE * H;
@@ -123,6 +123,8 @@ class MockHost {
     this.tlbValid = 1;
     this.lastStatus = 0;
     this.cCalls = 0;
+    this.checkWriteCalls = 0;
+    this.storeCalls = 0;
     const dv = new DataView(this.memory.buffer);
     for (let i = 0; i < DTLB_ENTRIES; i++) {
       dv.setBigUint64(Number(this.tlbRBase) + i * 16, INVALID_TAG, true);
@@ -175,7 +177,7 @@ class MockHost {
     this.lastStatus = 0;
     return new Uint8Array(this.memory.buffer)[Number(p.off + (addr & PAGE_MASK))];
   }
-  imports(isZ3) {
+  imports(isZ3, includeCheckWrite = false) {
     const r = {
       tlb_r_base: () => this.tlbRBase,
       tlb_w_base: () => this.tlbWBase,
@@ -184,12 +186,24 @@ class MockHost {
       load_u16: (va) => { this._ld1(va); return 0; },
       load_u32: (va) => { this._ld1(va); return 0; },
       load_u64: (va) => { this._ld1(va); return 0n; },
-      store_u8: () => { this.cCalls++; return 1; },
-      store_u16: () => { this.cCalls++; return 1; },
-      store_u32: () => { this.cCalls++; return 1; },
-      store_u64: () => { this.cCalls++; return 1; },
+      store_u8: () => { this.cCalls++; this.storeCalls++; return 1; },
+      store_u16: () => { this.cCalls++; this.storeCalls++; return 1; },
+      store_u32: () => { this.cCalls++; this.storeCalls++; return 1; },
+      store_u64: () => { this.cCalls++; this.storeCalls++; return 1; },
       last_status: () => this.lastStatus,
     };
+    if (includeCheckWrite) {
+      r.check_write = (va) => {
+        this.checkWriteCalls++;
+        const base = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+        const p = this.pages.get(base);
+        if (!p) { this.lastStatus = 1; return 1; }
+        if (p.cowRo) { this.lastStatus = 5; return 5; }
+        this.fillTlb(base, true);
+        this.lastStatus = 0;
+        return 0;
+      };
+    }
     return isZ3
       ? { kwfex_guestva: r, kwfex_guestva_backing: { mem: this.memory } }
       : { kwfex_guestva: r, env: { memory: this.memory } };
@@ -485,14 +499,100 @@ for (const cfg of [
   }
 }
 
+/* Optional additive --emit-write-probe-import (13 imports: check_write -> C2 kwfex_gva_check_write_v1) checks! */
+const wpChecks = [];
+if (z3WpUp64Path && z3WpUp32Path) {
+  const cowPage = (DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK;
+  const simulateCowCopy = (h, pageVa) => {
+    const oldOff = h.pages.get(pageVa).off;
+    h.nextHost += PAGE_SIZE;
+    const newOff = h.nextHost;
+    h.nextHost += PAGE_SIZE;
+    new Uint8Array(h.memory.buffer).copyWithin(Number(newOff), Number(oldOff), Number(oldOff + PAGE_SIZE));
+    h.pages.set(pageVa, { off: newOff, cowRo: false, codeMarked: false });
+    h.fillTlb(pageVa, false);
+    h.fillTlb(pageVa, true);
+    return oldOff;
+  };
+  const snap = (h, off) => new Uint8Array(new Uint8Array(h.memory.buffer).subarray(Number(off), Number(off + PAGE_SIZE)));
+
+  for (const cfg of [
+    { name: "Z3E_WP_UP64_SH", path: z3WpUp64Path, isMem64: true },
+    { name: "Z3E_WP_UP32_SH", path: z3WpUp32Path, isMem64: false },
+  ]) {
+    const mod = new WebAssembly.Module(readFileSync(cfg.path));
+    const fnImps = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
+    assert.equal(fnImps.length, 13, `${cfg.name} must have exact 13 function imports`);
+    assert.ok(fnImps.some((i) => i.module === "kwfex_guestva" && i.name === "check_write"), `${cfg.name} missing check_write import`);
+
+    /* 1. Cold writable dst pages resolve IN-PLACE via check_write with 0 restarts & 0 dummy stores! */
+    {
+      const h = new MockHost({ isMemory64: cfg.isMem64, shared: true });
+      h.mapScattered(DST_VA, BYTES);
+      h.mapScattered(SRC_VA, BYTES);
+      h.writeBytes(DST_VA, dstInit); h.writeBytes(SRC_VA, srcInit);
+      const dv = new DataView(h.memory.buffer);
+      const first = DST_VA & ~PAGE_MASK, last = (DST_VA + BigInt(BYTES) - 1n) & ~PAGE_MASK;
+      for (let p = first; p <= last; p += PAGE_SIZE) {
+        dv.setBigUint64(Number(h.tlbWBase) + Number((p >> 12n) & DTLB_MASK) * 16, INVALID_TAG, true);
+      }
+      const inst = new WebAssembly.Instance(mod, h.imports(true, true));
+      assert.equal(inst.exports.kwfex_inline_layout_info(10), 1, `${cfg.name} layout_info(10)=1`);
+      assert.equal(inst.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), 0, `${cfg.name} cold writable blend_8888 ok on 1st call`);
+      assert.ok(h.checkWriteCalls > 0, `${cfg.name} check_write resolved cold pages`);
+      assert.equal(h.storeCalls, 0, `${cfg.name} 0 dummy store calls`);
+      assert.equal(sha256(h.readBytes(DST_VA, BYTES)), expBlend, `${cfg.name} cold writable blend_8888 parity`);
+      /* Warm retry: 0 check_write calls! */
+      h.checkWriteCalls = 0; h.writeBytes(DST_VA, dstInit);
+      assert.equal(inst.exports.kwfex_z3e_blend_32(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, 16, 8, 0, 8, 8, 8, 173, 1), 0);
+      assert.equal(h.checkWriteCalls, 0, `${cfg.name} warm blend_32 0 check_write calls`);
+      assert.equal(sha256(h.readBytes(DST_VA, BYTES)), expBlend32, `${cfg.name} warm blend_32 parity`);
+    }
+    /* 2. Genuine COW-RO dst row k STILL returns -5 with 0 partial writes & parent untouched -> restart byte-exact! */
+    {
+      const h = new MockHost({ isMemory64: cfg.isMem64, shared: true });
+      h.mapScattered(DST_VA, BYTES, (p) => (p === cowPage ? { cowRo: true } : {}));
+      h.mapScattered(SRC_VA, BYTES);
+      h.writeBytes(DST_VA, dstInit); h.writeBytes(SRC_VA, srcInit);
+      const inst = new WebAssembly.Instance(mod, h.imports(true, true));
+      const before = sha256(h.readBytes(DST_VA, BYTES));
+      const pOff = h.pages.get(cowPage).off;
+      const pBefore = sha256(snap(h, pOff));
+      assert.equal(inst.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), -5, `${cfg.name} COW_RO returns -5`);
+      assert.equal(h.storeCalls, 0, `${cfg.name} COW_RO 0 dummy stores`);
+      assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} COW_RO zero_partial_writes`);
+      simulateCowCopy(h, cowPage);
+      assert.equal(inst.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), 0);
+      assert.equal(sha256(h.readBytes(DST_VA, BYTES)), expBlend, `${cfg.name} COW_RO restart parity`);
+      assert.equal(sha256(snap(h, pOff)), pBefore, `${cfg.name} parent COW frame untouched`);
+    }
+    /* 3. code_flag=1<<63 dst row k STILL returns -6 inline BEFORE calling check_write! */
+    {
+      const h = new MockHost({ isMemory64: cfg.isMem64, shared: true });
+      h.mapScattered(DST_VA, BYTES, (p) => (p === cowPage ? { codeMarked: true } : {}));
+      h.mapScattered(SRC_VA, BYTES);
+      h.writeBytes(DST_VA, dstInit); h.writeBytes(SRC_VA, srcInit);
+      const inst = new WebAssembly.Instance(mod, h.imports(true, true));
+      const before = sha256(h.readBytes(DST_VA, BYTES));
+      assert.equal(inst.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, W, H, STRIDE, 173, 1, 0), -6, `${cfg.name} code_flag returns -6`);
+      assert.equal(h.checkWriteCalls, 0, `${cfg.name} code_flag rejected inline BEFORE check_write`);
+      assert.equal(h.storeCalls, 0, `${cfg.name} code_flag 0 direct/dummy stores`);
+      assert.equal(sha256(h.readBytes(DST_VA, BYTES)), before, `${cfg.name} code_flag zero_partial_writes`);
+    }
+    wpChecks.push(`${cfg.name}:13_imports+layout10=1+cold_resolve_inplace+cow_ro(-5)_restart+code_flag(-6)_before_check_write`);
+  }
+  console.log(`Z3E_WRITE_PROBE_OK=1 checks=${wpChecks.length}`);
+}
+
 const rep = {
-  schema: "kwfex.wine-group-e-z3.v2",
+  schema: "kwfex.wine-group-e-z3.v3",
   evidenceLabel: "v8_mock_tlb_microbench_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18311334910,
+  pinnedZ3ArtifactId: 18312378713,
   warmupIters: WARMUP,
   timedIters: ITERS,
   checks,
+  wpChecks,
   c2Compat,
   timingsUs: timings,
 };
