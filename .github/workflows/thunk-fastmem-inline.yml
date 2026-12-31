@@ -35,6 +35,13 @@ jobs:
           path: vendor/pr92
           persist-credentials: false
 
+      - name: Check out C2 pinned Z3 emitter baseline (44f1ee98 / 18301453900) read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 44f1ee985e1b4ea476128db22da188dde3d904c1
+          path: vendor/z3-44f1ee98
+          persist-credentials: false
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26'
@@ -179,6 +186,26 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: vendor/c1-frontend
 
+      - name: Download pinned C1 #116 @ ecd5e988 artifact (18307952415) read-only
+        uses: actions/download-artifact@v4
+        with:
+          name: guestva-marked-frontend-670b9947b177d6cc507a3193f592aaae2f916604
+          run-id: 52912824626
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: vendor/c1-ecd5e988
+
+      - name: C2/C1/H3 upgrade compatibility gate (44f1ee98 -> HEAD)
+        run: |
+          set -euo pipefail
+          (cd vendor/c1-ecd5e988 && sha256sum -c SHA256SUMS)
+          node --check thunk/fastmem-fex/inline/test_c2_upgrade_compat.mjs
+          node thunk/fastmem-fex/inline/test_c2_upgrade_compat.mjs \
+            --raw out/pr92_raw.wasm \
+            --old-emitter vendor/z3-44f1ee98/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs \
+            --c1-dir vendor/c1-ecd5e988 \
+            --report out/c2-upgrade-compat-diff.json | tee out/c2-upgrade-compat-summary.txt
+          cat out/c2-upgrade-compat-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
       - name: End-to-end C1 #116 ordinary-C marked Wasm -> Z3 #115 Mode C/D parity
         run: |
           set -euo pipefail
@@ -250,11 +277,13 @@ jobs:
             out/bench-9arm-v8-report.json
             out/group-e-c-report.json
             out/c1-simd-bulk-contract.json
+            out/c2-upgrade-compat-diff.json
             out/c1-parity-report.json
             out/test-summary.txt
             out/simd-sub16-summary.txt
             out/bench-9arm-v8-summary.txt
             out/group-e-c-summary.txt
             out/c1-simd-bulk-summary.txt
+            out/c2-upgrade-compat-summary.txt
             out/c1-test-summary.txt
           retention-days: 14
