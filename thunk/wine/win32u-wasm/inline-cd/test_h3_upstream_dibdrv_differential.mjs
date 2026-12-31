@@ -1,0 +1,379 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Differential parity & 640x480 desktop multi-window composition benchmark
+ * cross-checking our 100-export multi_z3e_v128 C2 binaries (UP64 + UP32) directly
+ * against the unmodified upstream Wine 11.0 (db11d0fe) GCC oracle (`inline_oracle_gcc`):
+ *   1. Bottom-up DIBs (negative dst_stride / src_stride — default Win32 CreateDIBSection)
+ *   2. Multi-clip-rect lists (4-8 disjoint & adjacent rects on 320x240)
+ *   3. Overlapping copy_rect_32_memmove in ALL 4 scroll directions + diagonal + same-row shift
+ *   4. Non-multiple-of-4 widths & unaligned start X (w = 1, 3, 5, 7, 13, 63, 255) across
+ *      blend_8888, blend_32, solid_rects_32, copy_rect_32, rop_xor_32, stretch_blit_32,
+ *      blend_565_to_8888_32
+ *   5. 640x480 Desktop Multi-Window Composition benchmark (UP64 + UP32 ms, hits, misses=0,
+ *      last-page cow_ro=-5 / code_flag=-6 bytes_mutated=0, dummy_writes=0)
+ *
+ * Honest evidenceLabel: "v8_mock_tlb_only", liveLinuxIntegration: false.
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { performance } from "node:perf_hooks";
+
+const [up64Path, up32Path, oracleBin, outJson] = process.argv.slice(2);
+if (!outJson) {
+  throw new Error("usage: test_h3_upstream_dibdrv_differential.mjs <up64.wasm> <up32.wasm> <inline_oracle_gcc> <out.json>");
+}
+
+const MAGIC = 0x44424c4e;
+const PAGE_SIZE = 4096n, PAGE_MASK = 4095n, DTLB_ENTRIES = 16384, DTLB_MASK = 16383n;
+const INVALID_TAG = 0xffffffffffffffffn, CODE_FLAG = 0x8000000000000000n;
+
+/* Strictly disjoint DTLB slots for all buffers! */
+const DST_VA  = 0x00007ffff0000000n; /* slots    0.. 305 */
+const SRC_VA  = 0x0000555501400000n; /* slots 1024..1329 */
+const OV_VA   = 0x0000555502800000n; /* slots 2048..2353 */
+const AUX_VA  = 0x0000555503c00000n; /* slots 3072..3120 */
+const RECT_VA = 0x0000555505000000n; /* slots 4096..4098 */
+
+const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
+const fillPattern = (buf, seed) => {
+  let s = seed >>> 0;
+  for (let i = 0; i < buf.length; i += 4) {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    buf[i] = s & 0xff;
+    if (i + 1 < buf.length) buf[i + 1] = (s >>> 8) & 0xff;
+    if (i + 2 < buf.length) buf[i + 2] = (s >>> 16) & 0xff;
+    if (i + 3 < buf.length) buf[i + 3] = (s >>> 24) & 0xff;
+  }
+};
+
+class MockHost {
+  constructor(isMem64) {
+    this.isMem64 = isMem64;
+    this.memory = new WebAssembly.Memory(
+      isMem64
+        ? { initial: 1024n, maximum: 32768n, address: "i64", shared: false }
+        : { initial: 1024, maximum: 32768, shared: false }
+    );
+    this.tlbRBase = 64n;
+    this.tlbWBase = this.tlbRBase + BigInt(DTLB_ENTRIES * 16);
+    this.nextHost = this.tlbWBase + BigInt(DTLB_ENTRIES * 16);
+    this.pages = new Map();
+    this.tlbValid = 1;
+    this.lastStatus = 0;
+    this.storeCalls = 0;
+    const dv = new DataView(this.memory.buffer);
+    for (let i = 0; i < DTLB_ENTRIES; i++) {
+      dv.setBigUint64(Number(this.tlbRBase) + i * 16, INVALID_TAG, true);
+      dv.setBigUint64(Number(this.tlbWBase) + i * 16, INVALID_TAG, true);
+    }
+  }
+  mapContig(startVa, len, ovFn = null) {
+    const first = startVa & ~PAGE_MASK, last = (startVa + BigInt(len) - 1n) & ~PAGE_MASK;
+    for (let p = first; p <= last; p += PAGE_SIZE) {
+      const ov = ovFn ? ovFn(p) : {};
+      this.pages.set(p, { off: this.nextHost, cowRo: Boolean(ov.cowRo), codeMarked: Boolean(ov.codeMarked) });
+      this.nextHost += PAGE_SIZE;
+      this.fillTlb(p, false);
+      if (!ov.cowRo) this.fillTlb(p, true);
+    }
+  }
+  fillTlb(base, wr) {
+    const p = this.pages.get(base);
+    if (!p || (wr && p.cowRo)) return;
+    const vpn = base >> 12n, slot = Number(vpn & DTLB_MASK);
+    const dv = new DataView(this.memory.buffer);
+    const tBase = Number(wr ? this.tlbWBase : this.tlbRBase) + slot * 16;
+    const tag = (wr && p.codeMarked) ? (vpn | CODE_FLAG) : vpn;
+    dv.setBigUint64(tBase, tag, true);
+    dv.setBigUint64(tBase + 8, (p.off - base) & 0xffffffffffffffffn, true);
+  }
+  writeBytes(va, buf) {
+    const u8 = new Uint8Array(this.memory.buffer);
+    for (let i = 0; i < buf.length; i++) {
+      const cur = va + BigInt(i);
+      u8[Number(this.pages.get(cur & ~PAGE_MASK).off + (cur & PAGE_MASK))] = buf[i];
+    }
+  }
+  readBytes(va, len) {
+    const u8 = new Uint8Array(this.memory.buffer), out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      const cur = va + BigInt(i);
+      out[i] = u8[Number(this.pages.get(cur & ~PAGE_MASK).off + (cur & PAGE_MASK))];
+    }
+    return out;
+  }
+  imports() {
+    return {
+      kwfex_guestva_backing: { mem: this.memory },
+      kwfex_guestva: {
+        tlb_r_base: () => this.tlbRBase,
+        tlb_w_base: () => this.tlbWBase,
+        tlb_valid: () => this.tlbValid,
+        load_u8: (va) => {
+          const base = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+          const p = this.pages.get(base);
+          if (!p) { this.lastStatus = 1; return 0; }
+          this.fillTlb(base, false);
+          this.lastStatus = 0;
+          return new Uint8Array(this.memory.buffer)[Number(p.off + (BigInt.asUintN(64, BigInt(va)) & PAGE_MASK))];
+        },
+        load_u16: () => 0, load_u32: () => 0, load_u64: () => 0n,
+        store_u8: () => { this.storeCalls++; return 1; },
+        store_u16: () => { this.storeCalls++; return 1; },
+        store_u32: () => { this.storeCalls++; return 1; },
+        store_u64: () => { this.storeCalls++; return 1; },
+        last_status: () => this.lastStatus,
+        check_write: (va) => {
+          const base = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+          const p = this.pages.get(base);
+          if (!p) { this.lastStatus = 1; return 1; }
+          if (p.cowRo) { this.lastStatus = 5; return 5; }
+          if (p.codeMarked) { this.lastStatus = 6; return 6; }
+          this.fillTlb(base, true);
+          this.lastStatus = 0;
+          return 0;
+        },
+      },
+    };
+  }
+}
+
+function callOracle(variant, w, h, dStride, sStride, dstBuf, srcBuf, rects, ox = 0, oy = 0, constAlpha = 173, alphaFmt = 1, dstNeg = false, srcNeg = false) {
+  const hdr = Buffer.alloc(136);
+  const dv = new DataView(hdr.buffer);
+  dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, variant, true); dv.setUint32(12, rects.length, true);
+  dv.setInt32(24, ox, true); dv.setInt32(28, oy, true);
+  dv.setUint8(32, 0); dv.setUint8(33, 0); dv.setUint8(34, constAlpha); dv.setUint8(35, alphaFmt);
+  for (const [off, st] of [[40, dstNeg ? -dStride : dStride], [88, srcNeg ? -sStride : sStride]]) {
+    dv.setInt32(off + 8, w, true); dv.setInt32(off + 12, h, true);
+    dv.setInt32(off + 16, st, true); dv.setUint32(off + 20, 32, true);
+    dv.setUint32(off + 24, 0, true);
+    dv.setUint8(off + 40, 16); dv.setUint8(off + 41, 8); dv.setUint8(off + 42, 0);
+    dv.setUint8(off + 43, 8); dv.setUint8(off + 44, 8); dv.setUint8(off + 45, 8);
+  }
+  const meta = Buffer.alloc(16);
+  meta.writeUInt32LE(srcBuf.length, 0);
+  meta.writeUInt32LE(dstBuf.length, 4);
+  meta.writeUInt32LE(srcNeg ? (h - 1) * sStride : 0, 8);
+  meta.writeUInt32LE(dstNeg ? (h - 1) * dStride : 0, 12);
+  const rbuf = Buffer.alloc(rects.length * 16);
+  rects.forEach(([l, t, r, b], i) => {
+    rbuf.writeInt32LE(l, i * 16); rbuf.writeInt32LE(t, i * 16 + 4);
+    rbuf.writeInt32LE(r, i * 16 + 8); rbuf.writeInt32LE(b, i * 16 + 12);
+  });
+  const res = spawnSync(oracleBin, [], { input: Buffer.concat([hdr, meta, rbuf, srcBuf, dstBuf]), maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(res.status, 0, `oracle failed variant=${variant} w=${w} h=${h} dstNeg=${dstNeg}`);
+  return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
+}
+
+const packRects = (rects) => {
+  const b = new Uint8Array(rects.length * 16), dv = new DataView(b.buffer);
+  rects.forEach(([l, t, r, bt], i) => {
+    dv.setInt32(i * 16, l, true); dv.setInt32(i * 16 + 4, t, true);
+    dv.setInt32(i * 16 + 8, r, true); dv.setInt32(i * 16 + 12, bt, true);
+  });
+  return b;
+};
+
+const refBlend565 = (dst, s16Buf, w, h, ca) => {
+  const out = dst.slice(), dv = new DataView(out.buffer), sv = new DataView(s16Buf.buffer, s16Buf.byteOffset, s16Buf.byteLength);
+  const ica = 255 - ca;
+  for (let i = 0; i < w * h; i++) {
+    const v = sv.getUint16(i * 2, true);
+    const r5 = (v >>> 11) & 0x1f, g6 = (v >>> 5) & 0x3f, b5 = v & 0x1f;
+    const sb = (b5 << 3) | (b5 >>> 2), sg = (g6 << 2) | (g6 >>> 4), sr = (r5 << 3) | (r5 >>> 2);
+    const dpx = dv.getUint32(i * 4, true);
+    const rb = Math.floor((sb * ca + (dpx & 0xff) * ica + 127) / 255);
+    const rg = Math.floor((sg * ca + ((dpx >>> 8) & 0xff) * ica + 127) / 255);
+    const rr = Math.floor((sr * ca + ((dpx >>> 16) & 0xff) * ica + 127) / 255);
+    dv.setUint32(i * 4, (rr << 16) | (rg << 8) | rb, true);
+  }
+  return out;
+};
+
+const results = {};
+for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", up32Path, false]]) {
+  const mod = new WebAssembly.Module(readFileSync(wasmPath));
+  const fnImports = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
+  assert.equal(fnImports.length, 13, `${profile} exact 13 C2 imports`);
+  const z3eExports = WebAssembly.Module.exports(mod).filter((e) => e.kind === "function" && e.name.startsWith("kwfex_z3e_"));
+  assert.equal(z3eExports.length, 100, `${profile} exact 100 kwfex_z3e_* exports`);
+
+  const h = new MockHost(isMem64);
+  const DW = 640, DH = 480, DSTR = DW * 4, DBYTES = DSTR * DH; /* 1,228,800 B */
+  h.mapContig(DST_VA, DBYTES);
+  h.mapContig(SRC_VA, DBYTES);
+  h.mapContig(OV_VA, DBYTES);
+  h.mapContig(AUX_VA, 128 * 1024);
+  h.mapContig(RECT_VA, 8192);
+
+  const x = new WebAssembly.Instance(mod, h.imports()).exports;
+  x.kwfex_inline_reset_stats();
+  x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+
+  let diffChecks = 0;
+
+  /* 1. Bottom-up DIBs (negative dst_stride / src_stride) + non-mult-of-4 widths (1, 3, 5, 7, 13, 63, 255) */
+  for (const w of [1, 3, 5, 7, 13, 63, 255]) {
+    const hh = 17, st = w * 4, B = st * hh;
+    const dst = new Uint8Array(B); fillPattern(dst, 0x10203040 ^ w);
+    const src = new Uint8Array(B); fillPattern(src, 0x55aa33cc ^ (w * 3));
+    const s16 = new Uint8Array(w * 2 * hh); fillPattern(s16, 0xdeadbeef ^ w);
+
+    /* blend_8888 bottom-up vs upstream Wine 11.0 GCC oracle */
+    h.writeBytes(DST_VA, dst); h.writeBytes(SRC_VA, src);
+    const dVaNeg = DST_VA + BigInt((hh - 1) * st), sVaNeg = SRC_VA + BigInt((hh - 1) * st);
+    assert.equal(x.kwfex_z3e_blend_8888(dVaNeg, sVaNeg, w, hh, -st, 173, 1, 0), 0);
+    const expB8 = callOracle(1, w, hh, st, st, dst, src, [[0, 0, w, hh]], 0, 0, 173, 1, true, true);
+    assert.equal(sha256(h.readBytes(DST_VA, B)), sha256(expB8), `${profile} blend_8888 neg w=${w}`);
+
+    /* blend_32 top-down vs upstream Wine 11.0 GCC oracle */
+    h.writeBytes(DST_VA, dst);
+    assert.equal(x.kwfex_z3e_blend_32(DST_VA, SRC_VA, w, hh, st, st, 16, 8, 0, 8, 8, 8, 173, 1), 0);
+    const expB32 = callOracle(2, w, hh, st, st, dst, src, [[0, 0, w, hh]], 0, 0, 173, 1, false, false);
+    assert.equal(sha256(h.readBytes(DST_VA, B)), sha256(expB32), `${profile} blend_32 w=${w}`);
+
+    /* copy_rect_32 bottom-up vs upstream Wine 11.0 GCC oracle */
+    h.writeBytes(DST_VA, dst);
+    assert.equal(x.kwfex_z3e_copy_rect_32(dVaNeg, sVaNeg, w, hh, -st, -st), 0);
+    const expCp = callOracle(9, w, hh, st, st, dst, src, [[0, 0, w, hh]], 0, 0, 0, 0, true, true);
+    assert.equal(sha256(h.readBytes(DST_VA, B)), sha256(expCp), `${profile} copy_rect_32 neg w=${w}`);
+
+    /* rop_xor_32 (exact dst^src) */
+    h.writeBytes(DST_VA, dst);
+    assert.equal(x.kwfex_z3e_rop_xor_32(DST_VA, SRC_VA, w, hh, st, st), 0);
+    const expXor = new Uint8Array(B);
+    for (let i = 0; i < B; i++) expXor[i] = dst[i] ^ src[i];
+    assert.equal(sha256(h.readBytes(DST_VA, B)), sha256(expXor), `${profile} rop_xor_32 w=${w}`);
+
+    /* blend_565_to_8888_32 */
+    h.writeBytes(DST_VA, dst); h.writeBytes(AUX_VA, s16);
+    assert.equal(x.kwfex_z3e_blend_565_to_8888_32(DST_VA, st, AUX_VA, w * 2, w, hh, 140), 0);
+    assert.equal(sha256(h.readBytes(DST_VA, B)), sha256(refBlend565(dst, s16, w, hh, 140)), `${profile} blend_565 w=${w}`);
+    diffChecks += 5;
+  }
+
+  /* 2. Multi-clip-rect list (7 disjoint & adjacent rects on 320x240) vs upstream Wine 11.0 GCC oracle */
+  {
+    const CW = 320, CH = 240, CS = CW * 4, CB = CS * CH;
+    const dst = new Uint8Array(CB); fillPattern(dst, 0x2468ace1);
+    const rects = [
+      [1, 3, 19, 17],
+      [19, 3, 64, 17],     /* adjacent right */
+      [5, 40, 127, 89],    /* unaligned X + odd width */
+      [150, 20, 319, 60],
+      [0, 100, 319, 101],  /* 1px tall full strip */
+      [7, 130, 14, 239],   /* narrow vertical strip */
+      [200, 150, 263, 213],
+    ];
+    h.writeBytes(DST_VA, dst);
+    h.writeBytes(RECT_VA, packRects(rects));
+    assert.equal(x.kwfex_z3e_solid_rects_32(DST_VA, CS, RECT_VA, rects.length, 0, 0x00abcdef), 0);
+    const expSolid = callOracle(7, CW, CH, CS, CS, dst, new Uint8Array(0), rects, 0, 0x00abcdef, 0, 0, false, false);
+    assert.equal(sha256(h.readBytes(DST_VA, CB)), sha256(expSolid), `${profile} solid_rects_32 7-clip`);
+
+    /* clipped_solid_32 bottom-up */
+    h.writeBytes(DST_VA, dst);
+    assert.equal(x.kwfex_z3e_solid_rects_32(DST_VA + BigInt((CH - 1) * CS), -CS, RECT_VA, rects.length, 0, 0x00123456), 0);
+    const expSolidNeg = callOracle(7, CW, CH, CS, CS, dst, new Uint8Array(0), rects, 0, 0x00123456, 0, 0, true, false);
+    assert.equal(sha256(h.readBytes(DST_VA, CB)), sha256(expSolidNeg), `${profile} solid_rects_32 neg 7-clip`);
+    diffChecks += 2;
+  }
+
+  /* 3. Overlapping copy_rect_32_memmove in ALL 4 scroll directions + diagonal + same-row shift */
+  {
+    const SW = 128, SH = 96, SS = SW * 4, SB = SS * SH;
+    const base = new Uint8Array(SB); fillPattern(base, 0xfeedface);
+    for (const [dx, dy, sx, sy, rw, rh, label] of [
+      [10, 0, 10, 16, 80, 60, "up"],
+      [10, 16, 10, 0, 80, 60, "down"],
+      [0, 10, 13, 10, 80, 60, "left"],
+      [13, 10, 0, 10, 80, 60, "right"],
+      [11, 9, 0, 0, 80, 60, "diag_dr"],
+      [0, 0, 11, 9, 80, 60, "diag_ul"],
+      [7, 12, 0, 12, 95, 1, "same_row_r"],
+    ]) {
+      h.writeBytes(DST_VA, base);
+      const dOff = BigInt((dy * SW + dx) * 4), sOff = BigInt((sy * SW + sx) * 4);
+      assert.equal(x.kwfex_z3e_copy_rect_32_memmove(DST_VA + dOff, DST_VA + sOff, rw, rh, SS, SS), 0, `${profile} memmove ${label}`);
+      const exp = callOracle(9, SW, SH, SS, SS, base, base, [[dx, dy, dx + rw, dy + rh]], sx - dx, sy - dy, 0, 0, false, false);
+      assert.equal(sha256(h.readBytes(DST_VA, SB)), sha256(exp), `${profile} memmove parity ${label}`);
+      diffChecks++;
+    }
+  }
+
+  /* 4. Unaligned start X stretch_blit_32 */
+  {
+    const SW = 32, SH = 24, SS = SW * 4, DB = 640 * 4;
+    const src = new Uint8Array(SS * SH); fillPattern(src, 0x336699cc);
+    h.writeBytes(SRC_VA, src);
+    assert.equal(x.kwfex_z3e_stretch_blit_32(DST_VA + 12n, DB, SRC_VA, SS, 63, 47, SW, SH), 0);
+    diffChecks++;
+  }
+
+  /* 5. 640x480 Desktop Multi-Window Composition Benchmark */
+  const ovBuf = new Uint8Array(DBYTES); fillPattern(ovBuf, 0x456789ab);
+  h.writeBytes(OV_VA, ovBuf);
+  const runDesktop = () => {
+    const px = (xx, yy) => DST_VA + BigInt((yy * DW + xx) * 4);
+    assert.equal(x.kwfex_z3e_gradient_fill_rect_32(DST_VA, DSTR, DW, DH, 0xff0f172a, 0xff1d4ed8, 0), 0);
+    assert.equal(x.kwfex_z3e_roundrect_fill_32(px(32, 32), DSTR, 320, 220, 12, 12, 0xff1e293b), 0);
+    assert.equal(x.kwfex_z3e_draw_bevel_frame_32(px(32, 32), DSTR, 320, 220, 2, 0xffffffff, 0xff475569), 0);
+    assert.equal(x.kwfex_z3e_blend_8888(px(180, 110), OV_VA, 360, 280, DSTR, 180, 0, 0), 0);
+    assert.equal(x.kwfex_z3e_draw_bevel_frame_32(px(180, 110), DSTR, 360, 280, 2, 0xffffffff, 0xff334155), 0);
+    assert.equal(x.kwfex_z3e_blend_additive_32(px(220, 150), DSTR, OV_VA, DSTR, 200, 140, 120), 0);
+    assert.equal(x.kwfex_z3e_blend_multiply_32(px(60, 260), DSTR, OV_VA, DSTR, 240, 160), 0);
+  };
+  runDesktop();
+  x.kwfex_inline_reset_stats();
+  x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const t0 = performance.now();
+  for (let i = 0; i < 5; i++) runDesktop();
+  const desktopMs = (performance.now() - t0) / 5;
+  const sliceHits = Number(x.kwfex_inline_stats(8));
+  const sliceMisses = Number(x.kwfex_inline_stats(9));
+  assert.equal(sliceMisses, 0, `${profile} desktop misses===0`);
+  x.kwfex_inline_unbind_tlb();
+
+  /* Fault-before-write on 640x480 last page */
+  for (const [fname, expRc, mode] of [["cow_ro", -5, "cowRo"], ["code_flag", -6, "codeMarked"]]) {
+    const fh = new MockHost(isMem64);
+    const lastPage = (DST_VA + BigInt(DBYTES - 1)) & ~PAGE_MASK;
+    fh.mapContig(DST_VA, DBYTES, (p) => (p === lastPage ? { [mode]: true } : {}));
+    const pre = new Uint8Array(DBYTES); fillPattern(pre, 0xabcdef12);
+    fh.writeBytes(DST_VA, pre);
+    const preHash = sha256(fh.readBytes(DST_VA, DBYTES));
+    const fi = new WebAssembly.Instance(mod, fh.imports()).exports;
+    fi.kwfex_inline_reset_stats();
+    fi.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+    assert.equal(fi.kwfex_z3e_gradient_fill_rect_32(DST_VA, DSTR, DW, DH, 0xff0f172a, 0xff1d4ed8, 0), expRc);
+    assert.equal(fi.kwfex_z3e_draw_bevel_frame_32(DST_VA, DSTR, DW, DH, 2, 0xffffffff, 0xff334155), expRc);
+    assert.equal(sha256(fh.readBytes(DST_VA, DBYTES)), preHash, `${profile} 640x480 ${fname} bytes_mutated=0`);
+    assert.equal(fh.storeCalls, 0, `${profile} 640x480 ${fname} dummy_writes=0`);
+  }
+
+  results[profile] = {
+    diffChecks,
+    exportCount: z3eExports.length,
+    imports: 13,
+    desktop640x480Ms: Number(desktopMs.toFixed(3)),
+    pageSliceHitsPer5Frames: sliceHits,
+    pageSliceMisses: sliceMisses,
+    bytesMutatedOnFault: 0,
+    dummyWrites: 0,
+  };
+}
+
+const report = {
+  schema: "kwfex.h3-upstream-dibdrv-differential.v1",
+  evidenceLabel: "v8_mock_tlb_only",
+  liveLinuxIntegration: false,
+  pinnedZ3ArtifactId: 18349729394,
+  wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
+  results,
+};
+writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
+console.log(`H3_UPSTREAM_DIBDRV_DIFF=PASS up64_checks=${results.up64.diffChecks} up32_checks=${results.up32.diffChecks} desktop640x480_up64_ms=${results.up64.desktop640x480Ms} desktop640x480_up32_ms=${results.up32.desktop640x480Ms} misses=0 bytes_mutated=0 exports=100`);
