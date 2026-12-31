@@ -10151,3 +10151,90 @@ int32_t portable_targz_sha256_manifest_lto_guestva(
   *out_count = count;
   return KWFEX_GVA_ST_OK;
 }
+
+/* ============================================================================
+ * Z3_PERSISTENT_INVALIDATION_AND_FENCE_CHECK:
+ *   Cross-instance shared-backing SPSC producer/consumer using checked
+ *   kwfex_gva_atomic_* ops (lowered to real Wasm 0xfe atomics in shared mode)
+ *   + __atomic_thread_fence(__ATOMIC_SEQ_CST).
+ *   Ring header (16B): [0]=head(u32), [4]=tail(u32), [8]=reserved(u64).
+ *   Slots: [16 + (idx & mask)*8] (u64 command).
+ * ============================================================================ */
+int32_t portable_spsc_produce_fence_guestva(
+    uint64_t ring_va, uint32_t cap,
+    uint64_t tx_va, int32_t count,
+    uint32_t *out_pushed) {
+  if ((ring_va & 7u) != 0u || (tx_va & 7u) != 0u) return -KWFEX_GVA_ST_OVERFLOW;
+  if (cap < 2u || cap > 64u || (cap & (cap - 1u)) != 0u || count < 0 || out_pushed == 0) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  uint64_t ring_bytes = 16u + (uint64_t)cap * 8u;
+  int32_t pf = kwfex_raw_preflight_write_span(ring_va, ring_bytes);
+  if (pf != 0) { *out_pushed = 0u; return pf; }
+  if (count > 0) {
+    pf = kwfex_raw_preflight_read_span(tx_va, (uint64_t)(uint32_t)count * 8u);
+    if (pf != 0) { *out_pushed = 0u; return pf; }
+  }
+  uint32_t mask = cap - 1u, head = 0u, tail = 0u, pushed = 0u;
+  int32_t rc;
+  if ((rc = kwfex_gva_atomic_load_u32(ring_va + 0u, &head)) != 0 ||
+      (rc = kwfex_gva_atomic_load_u32(ring_va + 4u, &tail)) != 0) {
+    *out_pushed = 0u; return rc;
+  }
+  for (int32_t i = 0; i < count; i++) {
+    if (head - tail >= cap) break;
+    uint64_t cmd = 0u;
+    if ((rc = kwfex_gva_atomic_load_u64(tx_va + (uint64_t)(uint32_t)i * 8u, &cmd)) != 0) {
+      *out_pushed = pushed; return rc;
+    }
+    uint64_t slot_va = ring_va + 16u + (uint64_t)(head & mask) * 8u;
+    if ((rc = kwfex_gva_atomic_store_u64(slot_va, cmd)) != 0) {
+      *out_pushed = pushed; return rc;
+    }
+    head++;
+    pushed++;
+  }
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if ((rc = kwfex_gva_atomic_store_u32(ring_va + 0u, head)) != 0) {
+    *out_pushed = pushed; return rc;
+  }
+  *out_pushed = pushed;
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_spsc_consume_fence_guestva(
+    uint64_t ring_va, uint32_t cap,
+    uint64_t *out_checksum, uint32_t *out_popped) {
+  if ((ring_va & 7u) != 0u) return -KWFEX_GVA_ST_OVERFLOW;
+  if (cap < 2u || cap > 64u || (cap & (cap - 1u)) != 0u || out_checksum == 0 || out_popped == 0) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  uint64_t ring_bytes = 16u + (uint64_t)cap * 8u;
+  int32_t pf = kwfex_raw_preflight_write_span(ring_va, ring_bytes);
+  if (pf != 0) { *out_checksum = 0u; *out_popped = 0u; return pf; }
+  uint32_t mask = cap - 1u, head = 0u, tail = 0u, popped = 0u;
+  uint64_t sum = 0u;
+  int32_t rc;
+  if ((rc = kwfex_gva_atomic_load_u32(ring_va + 0u, &head)) != 0 ||
+      (rc = kwfex_gva_atomic_load_u32(ring_va + 4u, &tail)) != 0) {
+    *out_checksum = 0u; *out_popped = 0u; return rc;
+  }
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  while (tail != head) {
+    uint64_t cmd = 0u;
+    uint64_t slot_va = ring_va + 16u + (uint64_t)(tail & mask) * 8u;
+    if ((rc = kwfex_gva_atomic_load_u64(slot_va, &cmd)) != 0) {
+      *out_checksum = sum; *out_popped = popped; return rc;
+    }
+    sum += cmd;
+    tail++;
+    popped++;
+  }
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if ((rc = kwfex_gva_atomic_store_u32(ring_va + 4u, tail)) != 0) {
+    *out_checksum = sum; *out_popped = popped; return rc;
+  }
+  *out_checksum = sum;
+  *out_popped = popped;
+  return KWFEX_GVA_ST_OK;
+}
