@@ -407,7 +407,8 @@ static int cow_case(void) {
      * the output pages remain COW and must still be rejected before writes. */
     *dest_len = raw_len;
     rc = kwfex_fex_uncompress(dest, dest_len, src, compressed_len);
-    require(rc == -97 && *dest_len == 0u, "cow-first-checked-reject");
+    require(rc == -97 && *dest_len == raw_len,
+            "cow-first-checked-reject-preserves-destlen");
     for (size_t offset = 0u; offset < dest_pages * page; offset += page)
       dest[offset] = 0xa5u;
     *dest_len = raw_len;

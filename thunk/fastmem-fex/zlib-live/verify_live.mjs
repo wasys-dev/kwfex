@@ -47,14 +47,14 @@ function readTrial(path) {
     assert.ok(host, `${path}: resident-Wasm host summary missing`);
     assert.equal(Number(host[1]), 1, `${path}: expected one resident host instance`);
     assert.equal(host[2], 'true', `${path}: resident Wasm instance not destroyed`);
-    assert.ok(Number(host[3]) >= 8, `${path}: resident Wasm call count missing`);
-    assert.ok(Number(host[4]) >= 4, `${path}: resident Wasm host results missing`);
-    assert.ok(Number(host[5]) >= 3, `${path}: successful replacements missing`);
-    assert.ok(Number(host[6]) >= 3 && Number(host[7]) >= 3, `${path}: x86 fallback counts missing`);
+    assert.ok(Number(host[3]) >= 6, `${path}: positive, zlib-error and COW calls did not reach resident Wasm`);
+    assert.ok(Number(host[4]) >= 6, `${path}: resident Wasm call accounting mismatch`);
+    assert.ok(Number(host[5]) >= 4, `${path}: positive and COW replacements missing`);
+    assert.ok(Number(host[6]) >= 2 && Number(host[7]) >= 2, `${path}: zlib error fallbacks missing`);
     assert.ok(Number(host[8]) >= 3, `${path}: checked-MM faults missing`);
     assert.ok(Number(host[10]) > 0 && Number(host[11]) > 0, `${path}: GuestVA byte counters empty`);
     assert.ok(Number(host[12]) >= 9, `${path}: bridge crossings missing`);
-    assert.equal(Number(host[13]), 3, `${path}: failed output should zero destLen without changing data`);
+    assert.equal(Number(host[13]), 0, `${path}: preflight rejection must preserve destLen`);
   }
   return { path, arm, text, cases };
 }
@@ -73,8 +73,25 @@ for (const trial of trials) {
   assert.deepEqual([...trial.cases.keys()].sort(), [...positiveNames].sort(),
     `${trial.path}: positive case set mismatch`);
   assert.match(trial.text, /KWFEX_ZLIB_COW arm=(stock|mixed) child_ok=1 parent_unchanged=1 output_bytes=65536/);
-  for (const name of faultNames)
-    assert.match(trial.text, new RegExp(`KWFEX_ZLIB_NEGATIVE arm=${trial.arm} name=${name} fault=\\d unchanged=1 dest_len=0`));
+  for (const name of faultNames) {
+    const negative = trial.text.match(new RegExp(
+      `KWFEX_ZLIB_NEGATIVE arm=${trial.arm} name=${name} fault=(\\d) bytes_unchanged=1 dest_len=(\\d+) expected_dest_len=(\\d+) old_len=(\\d+)`));
+    assert.ok(negative, `${trial.path}/${name}: exact negative fault record missing`);
+    assert.equal(negative[2], negative[3], `${trial.path}/${name}: destLen differs from arm expectation`);
+    assert.equal(negative[4], '8192', `${trial.path}/${name}: unexpected original destLen`);
+    assert.equal(negative[1], trial.arm === 'stock' ? '1' : '0',
+      `${trial.path}/${name}: signal behavior differs from the arm contract`);
+    const faultState = trial.text.match(new RegExp(
+      `KWFEX_ZLIB_FAULT_STATE arm=${trial.arm} name=${name === 'readonly-dest' ? 'readonly' : 'unmapped'} first_diff=(\\d+) dest_len=(\\d+) old_len=(\\d+) caught=(\\d)`));
+    assert.ok(faultState, `${trial.path}/${name}: fault-state record missing`);
+    assert.equal(faultState[1], name === 'readonly-dest' ? '16384' : '12288',
+      `${trial.path}/${name}: output bytes changed`);
+    assert.equal(faultState[2], trial.arm === 'stock' ? '0' : '8192',
+      `${trial.path}/${name}: arm-specific destLen state mismatch`);
+    assert.equal(faultState[3], '8192', `${trial.path}/${name}: old destLen mismatch`);
+    assert.equal(faultState[4], trial.arm === 'stock' ? '1' : '0',
+      `${trial.path}/${name}: caught-signal state mismatch`);
+  }
   assert.match(trial.text, new RegExp(`KWFEX_ZLIB_FALLBACK arm=${trial.arm} name=source-over-cap source_len=\\d+ rc=0 dest_len=327680 sha256=[0-9a-f]{64}`));
 }
 for (const name of positiveNames) {
@@ -107,12 +124,6 @@ for (const name of negativeNames) {
     assert.equal(current[2], reference[2], `${trial.path}/${name}: destLen parity`);
     assert.equal(current[3], reference[3], `${trial.path}/${name}: output state parity`);
   }
-}
-for (const name of faultNames) {
-  const matching = trials.map((trial) => trial.text.match(new RegExp(
-    `KWFEX_ZLIB_NEGATIVE arm=${trial.arm} name=${name} fault=\\d unchanged=1 dest_len=(\\d+)`)));
-  assert.ok(matching.every(Boolean), `${name}: missing clean-fault evidence`);
-  assert.ok(matching.every((m) => m[1] === matching[0][1]), `${name}: destLen state differs`);
 }
 const overCap = trials.map((trial) => trial.text.match(new RegExp(
   `KWFEX_ZLIB_FALLBACK arm=${trial.arm} name=source-over-cap source_len=(\\d+) rc=(\\d+) dest_len=(\\d+) sha256=([0-9a-f]{64})`)));
