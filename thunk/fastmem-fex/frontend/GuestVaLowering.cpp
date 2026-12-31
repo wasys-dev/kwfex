@@ -3119,7 +3119,7 @@ public:
                                             "kwfex.atomic.succeeded");
       Guard.CreateCondBr(Succeeded, Continue, Fault);
       IRBuilder<> FaultBuilder(Fault);
-      FaultBuilder.CreateCall(Intrinsic::getDeclaration(&M, Intrinsic::trap));
+      FaultBuilder.CreateCall(Intrinsic::getOrInsertDeclaration(&M, Intrinsic::trap));
       FaultBuilder.CreateUnreachable();
 
       if (Store) {
