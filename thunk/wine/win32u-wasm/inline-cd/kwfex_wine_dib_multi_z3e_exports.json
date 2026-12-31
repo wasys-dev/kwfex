@@ -257,6 +257,22 @@
       "sig": "(dst_va:i64, d_stride:i32, src565_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
       "impl": "direct nearest-neighbor scaled RGB565 16-bit source -> 32-bit XRGB8888 dst via Wine Bresenham DDA + 256-px stack strip + 8 px/iter expand_565_x4 v128 (0 extract/replace_lane)"
     },
+    "kwfex_z3e_alpha_fill_rect_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, fg_argb:i32) -> i32",
+      "impl": "constant-color semi-transparent RGBA rectangle overlay (fg_argb over dst, 8 px/iter pure i16x8 over 16-page write spans, upfront atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blit_colorkey_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, colorkey:i32) -> i32",
+      "impl": "nearest-neighbor scaled 32-bit sprite blit with transparent colorkey (TransparentBlt via Wine DDA + 256-px stack strip + v128.bitselect, forwards to kwfex_z3e_transparent_stretch_32)"
+    },
+    "kwfex_z3e_blit_8bpp_pal_to_32_stretch": {
+      "sig": "(dst_va:i64, d_stride:i32, src8_va:i64, s_stride:i32, palette_va:i64, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "nearest-neighbor scaled 8-bit paletted DIB + 256-entry u32 palette -> 32-bit XRGB8888 (rgbReserved->0x00, stack-staged palette, Wine DDA + 256-px strip + 4x-unrolled v128 stores)"
+    },
+    "kwfex_z3e_polygon_scanline_fill_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, pts_va:i64, n_pts:i32, color:i32) -> i32",
+      "impl": "concave/convex N-vertex (3<=n<=64) integer polygon scanline fill (even-odd winding rule, bounded stack buffers, atomic bbox 2D preflight, v128/back_fill_b spans, noinline SLP-guarded helpers)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"
