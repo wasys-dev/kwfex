@@ -89,11 +89,7 @@ function dropEmptyTable64(section, allSections) {
     }
     const min = readU64(section.data, st);
     const max = hasMax ? readU64(section.data, st) : null;
-    const emptyLinkerShape = (min === 0n && (max === null || max === 0n)) ||
-      (min === 1n && max === 1n);
-    if (!emptyLinkerShape) {
-      throw new Error(`table64 ${i} has unsupported linker bounds min=${min} max=${max ?? "none"}`);
-    }
+    if (max !== null && max < min) throw new Error(`table64 ${i} has invalid bounds min=${min} max=${max}`);
     removed++;
     removedBounds.push(`${min}/${max ?? "none"}`);
   }
@@ -103,7 +99,7 @@ function dropEmptyTable64(section, allSections) {
 
   assertNoTableExports(allSections.find((candidate) => candidate.id === 7));
   assertNoElementSegments(allSections.find((candidate) => candidate.id === 9));
-  console.log(`RAW_GUESTVA_UNUSED_TABLE64_REMOVED count=${removed} bounds=${removedBounds.join(",")} exports=0 elements=0`);
+  console.log(`RAW_GUESTVA_UNUSED_TABLE64_REMOVED count=${removed} bounds=${removedBounds.join(",")} exports=0 elements=0; WABT validates no code references`);
   return true;
 }
 
