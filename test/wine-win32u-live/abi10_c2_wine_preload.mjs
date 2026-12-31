@@ -87,13 +87,12 @@ const fallbackModeC = isEAuto
     })
   : null;
 
-// Resident H3 #111 multi-op Wasm preflight helper for d0 / e_auto / e_auto_simd:
+// Resident H3 #111 multi-op Wasm preflight helper ONLY for `d0`:
 // calls Wasm-internal `kwfex_z3e_preflight_rect_rw` (dummy_writes=0, exact kwemu
-// TLB prebind, -1/-5/-6 fail-closed) to eliminate the ~14.75ms JS BigInt loop
-// in `hostPreflightRects()`. Falls back to `hostPreflightRects()` ONLY on
-// `-5`/`-6`/`-1` (or disallowed binding / absent helper) to latch C2 PageFault.
-// Kept strictly separate from `primaryModule` and `checkedModeCFallback`.
-const needWasmPreflight = arm === "d0" || isEAuto;
+// TLB prebind, -1/-5/-6 fail-closed). `e_auto` / `e_auto_simd` now use C1 #116
+// `18350267951` self-contained fused `kwfex_c1_atomic_*` exports (zero separate
+// H3 preflight helper crossing!).
+const needWasmPreflight = arm === "d0";
 const preflightWasmPath = needWasmPreflight
   ? resolve(h3Dir, `kwfex_wine_dib_multi_z3e_v128_${profile}_c2.wasm`)
   : null;
@@ -274,7 +273,7 @@ function buildReport(label) {
     c2KernelRef: "89c82ff2 (18316168022)",
     h3ArtifactRef: "f874b30a (18339711677)",
     z3ArtifactRef: "607de7a4 (18338241790)",
-    c1ArtifactRef: isEAuto ? "abacba70 (18339002231)" : null,
+    c1ArtifactRef: isEAuto ? "f8927703 (18350267951)" : null,
     arm,
     label,
     mode: s.mode,
@@ -557,12 +556,31 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const faultKey = `${u64(a1).toString(16)}:${req.dst.bitsVa.toString(16)}:${req.src.bitsVa.toString(16)}`;
   const isRestart = trace.pendingFaultKeys.has(faultKey);
 
-  // Arms `d0`/`e_auto`/`e_auto_simd`: single Wasm-internal `kwfex_z3e_preflight_rect_rw`
-  // call (dummy_writes=0, exact kwemu TLB prebind) eliminates the ~14.75ms JS BigInt
-  // preflight loop; falls back to JS `hostPreflightRects()` ONLY on -5/-6/-1 (or
-  // disallowed binding / absent helper) to latch C2 `error.PageFault` for
-  // same-RIP restart. Arm `c` remains pure checked GuestVA via `hostPreflightRects()`.
-  if (arm === "c" || arm === "d0" || isEAuto) {
+function selectC1AtomicExport(req) {
+  if (req.blendOp !== 0 || req.blendFlags !== 0) return null;
+  const is32 = req.variant === 2;
+  const af = req.alphaFormat & 1;
+  if (af === 1) {
+    // Wine 11.0 db11d0fe primitives.c:4695: AC_SRC_ALPHA ignores src->compression.
+    if (req.sourceConstantAlpha === 255) {
+      return is32 ? "kwfex_c1_atomic_blend_32_src_alpha_255" : "kwfex_c1_atomic_blend_8888_src_alpha_255";
+    }
+    if (req.sourceConstantAlpha === 200) {
+      return is32 ? "kwfex_c1_atomic_blend_32_src_alpha_200" : "kwfex_c1_atomic_blend_8888_src_alpha_200";
+    }
+    return null;
+  }
+  if (req.sourceConstantAlpha === 220 && req.src.compression === 0) {
+    return is32 ? "kwfex_c1_atomic_blend_32" : "kwfex_c1_atomic_blend_8888";
+  }
+  return null;
+}
+
+  // Arms `c`/`d0`: Phase-1 preflight (`d0` via H3 Wasm `kwfex_z3e_preflight_rect_rw`,
+  // `c` via pure checked GuestVA `hostPreflightRects()`).
+  // `e_auto` / `e_auto_simd` use C1 #116 `18350267951` self-contained fused
+  // `kwfex_c1_atomic_*` (preflight runs inside the single Wasm call itself!).
+  if (arm === "c" || arm === "d0") {
     let pf = null;
     if (preflightHelper) {
       const wpf = preflightHelper.preflightRects(kernel, memory, cpu, req, rects);
@@ -588,23 +606,19 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
 
   let finalStatus = KWFEX_WINE_BLEND_OK;
   if (isEAuto) {
-    const matchesC1Blend =
-      req.blendOp === 0 &&
-      req.blendFlags === 0 &&
-      req.sourceConstantAlpha === 220 &&
-      req.alphaFormat === 0 &&
-      req.src.compression === 0;
-    if (matchesC1Blend) {
+    const fnName = selectC1AtomicExport(req);
+    if (fnName) {
       for (const r of rects) {
-        const res = disp.dispatchBlend({
+        const callArgs = {
           kernel,
           memory,
           cpu,
           variant: req.variant,
           dstBitsVa: req.dst.bitsVa,
           srcBitsVa: req.src.bitsVa,
-          eAutoArgs: { dst: req.dst, src: req.src, rect: r, offsetX: req.offsetX, offsetY: req.offsetY },
-        });
+          eAutoArgs: { dst: req.dst, src: req.src, rect: r, offsetX: req.offsetX, offsetY: req.offsetY, fnName },
+        };
+        let res = disp.dispatchBlend(callArgs);
         trace.eAutoAutoHoistCalls++;
         if (res.requiredPageFault) {
           trace.pageFaultUnwinds++;
@@ -612,13 +626,46 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
           trace.totalDispatchMs += performance.now() - t0;
           return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
         }
+        if (res.status === -5 || res.status === -6 || res.status === -1) {
+          // Fused C1 atomic preflight rejected with 0 bytes mutated; run JS preflight
+          // ONLY to latch C2 error.PageFault (COW-RO) or warm cold-but-writable TLB!
+          const pf = hostPreflightRects(kernel, memory, cpu, req, rects);
+          if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            trace.pageFaultUnwinds++;
+            trace.pendingFaultKeys.add(faultKey);
+            trace.events.push({ phase: "e_auto_atomic_cow_pf_trigger", faultKey, status: res.status, fnName, variant: req.variant });
+            trace.totalDispatchMs += performance.now() - t0;
+            return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+          }
+          if (pf.ok) {
+            trace.events.push({ phase: "e_auto_atomic_cold_tlb_warm_retry", faultKey, status: res.status, fnName, variant: req.variant });
+            res = disp.dispatchBlend({ ...callArgs, isRetry: true });
+            if (res.requiredPageFault) {
+              trace.pageFaultUnwinds++;
+              trace.pendingFaultKeys.add(faultKey);
+              trace.totalDispatchMs += performance.now() - t0;
+              return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+            }
+          }
+        }
         if (res.status !== KWFEX_WINE_BLEND_OK) {
           finalStatus = res.status < 0 ? KWFEX_WINE_BLEND_ERR_GUEST_FAULT : res.status;
           break;
         }
       }
     } else {
-      // Explicit Mode C fallback ONLY for legacy smoke calls with sca != 220 or af != 0
+      // Honest checked Mode C fallback ONLY for specializations not exported by C1 #116
+      // (e.g. sca=128/af=1, sca=180/af=0, 32/sca=200/af=0).
+      const pf = hostPreflightRects(kernel, memory, cpu, req, rects);
+      if (!pf.ok) {
+        if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+          trace.pageFaultUnwinds++;
+          trace.pendingFaultKeys.add(faultKey);
+        }
+        trace.events.push({ phase: "host_preflight_fault", faultKey, variant: req.variant });
+        trace.totalDispatchMs += performance.now() - t0;
+        return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+      }
       trace.eAutoSmokeModeCFallbacks++;
       const res = fallbackModeC.dispatchBlend({
         kernel,

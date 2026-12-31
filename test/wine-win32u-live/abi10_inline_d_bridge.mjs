@@ -366,6 +366,12 @@ export function attestC2V11Module(wasmBytes, { profile, expectedMemory = null, r
     hasZ3EBlend32V128: parsed.exportedNames.has("kwfex_z3e_blend_32_v128"),
     hasEAutoBlend8888: parsed.exportedNames.has("kwfex_wine_blend_8888"),
     hasEAutoBlend32: parsed.exportedNames.has("kwfex_wine_blend_32"),
+    hasC1AtomicBlend8888: parsed.exportedNames.has("kwfex_c1_atomic_blend_8888"),
+    hasC1AtomicBlend32: parsed.exportedNames.has("kwfex_c1_atomic_blend_32"),
+    hasC1AtomicBlend8888SrcAlpha255: parsed.exportedNames.has("kwfex_c1_atomic_blend_8888_src_alpha_255"),
+    hasC1AtomicBlend8888SrcAlpha200: parsed.exportedNames.has("kwfex_c1_atomic_blend_8888_src_alpha_200"),
+    hasC1AtomicBlend32SrcAlpha255: parsed.exportedNames.has("kwfex_c1_atomic_blend_32_src_alpha_255"),
+    hasC1AtomicBlend32SrcAlpha200: parsed.exportedNames.has("kwfex_c1_atomic_blend_32_src_alpha_200"),
     hasWbiDispatchReq: parsed.exportedNames.has("kwfex_wbi_dispatch_req"),
   };
 }
@@ -676,8 +682,10 @@ export function createWineInlineDDispatcher({
       try {
         if (mode === "e_auto") {
           assert.ok(eAutoArgs, "e_auto mode requires eAutoArgs");
-          const fn = variant === KWFEX_WINE_VARIANT_32 ? ex.kwfex_wine_blend_32 : ex.kwfex_wine_blend_8888;
-          assert.equal(typeof fn, "function", "e_auto missing kwfex_wine_blend export");
+          const defaultFnName = variant === KWFEX_WINE_VARIANT_32 ? "kwfex_wine_blend_32" : "kwfex_wine_blend_8888";
+          const fnName = eAutoArgs.fnName || defaultFnName;
+          const fn = ex[fnName];
+          assert.equal(typeof fn, "function", `e_auto missing export ${fnName}`);
           const privBuf = ex.memory.buffer;
           const privLen = privBuf.byteLength;
           assert.ok(privLen >= 512, "e_auto private memory too small for scratch descriptors");
@@ -700,8 +708,12 @@ export function createWineInlineDDispatcher({
           dv.setInt32(ptOff + 0, eAutoArgs.offsetX | 0, true);
           dv.setInt32(ptOff + 4, eAutoArgs.offsetY | 0, true);
           const ptr = (v) => (eAutoPtrIs64 ? BigInt(v) : v);
-          fn(ptr(dstOff), ptr(rectOff), ptr(srcOff), ptr(ptOff));
-          status = KWFEX_WINE_BLEND_OK;
+          if (fnName.startsWith("kwfex_c1_atomic_")) {
+            status = fn(ptr(dstOff), ptr(rectOff), ptr(srcOff), ptr(ptOff)) | 0;
+          } else {
+            fn(ptr(dstOff), ptr(rectOff), ptr(srcOff), ptr(ptOff));
+            status = KWFEX_WINE_BLEND_OK;
+          }
         } else if (mode === "z3e") {
           assert.ok(z3eArgs, "z3e mode requires z3eArgs");
           if (variant === KWFEX_WINE_VARIANT_32) {

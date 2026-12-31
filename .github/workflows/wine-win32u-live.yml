@@ -42,12 +42,12 @@ jobs:
           name: wine-win32u-inline-cd-3bbd9a53ce0e8c970b4a5d00bb2cb31987b574dc
           path: inputs/h3-inline-cd
 
-      - name: Download pinned C1 #116 @ abacba70 LLVM auto-hoisted + span16 auto-SIMD Wine 11.0 artifact (18339002231, extract=0/replace=0)
+      - name: Download pinned C1 #116 @ f8927703 LLVM auto-hoisted + fused atomic 2D preflight Wine 11.0 artifact (18350267951, extract=0/replace=0)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52986797420'
-          name: guestva-marked-frontend-f7674752e2b459142b7ff80c983ffc6862d93259
+          run-id: '53015756176'
+          name: guestva-marked-frontend-8e8b3e5bc24b376896321698561290d1a543ceac
           path: inputs/c1-frontend
 
       - name: Verify V1 wire contract layout, C2 #118 inline D/Z3E bridge contract & build PE, providers, and GVA fault probe
@@ -949,8 +949,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52986797420'
-          name: guestva-marked-frontend-f7674752e2b459142b7ff80c983ffc6862d93259
+          run-id: '53015756176'
+          name: guestva-marked-frontend-8e8b3e5bc24b376896321698561290d1a543ceac
           path: inputs/c1-frontend
 
       - uses: actions/download-artifact@v4
@@ -1004,7 +1004,7 @@ jobs:
             --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
 
           for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18339711677) + C1 #116 (18339002231, span16) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18339711677) + C1 #116 (18350267951, fused atomic) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -1096,33 +1096,41 @@ jobs:
                   throw new Error(`Mode C must never claim liveWineModeDAccepted=true`);
                 }
               } else if (a === "e_auto" || a === "e_auto_simd") {
-                // WINE-METRICS-1231-1918: explicit per-module, per-phase accounting for e_auto / e_auto_simd!
-                if (pe[a].liveWineModeDAccepted !== false || pe[a].primaryModule.wasmBlendCommits !== 0 || pe[a].checkedModeCFallback.wasmBlendCommits !== 5) {
-                  throw new Error(`${a} PE phase must honestly report checked Mode C fallback (5/5): ${JSON.stringify(pe[a])}`);
+                // C1 #116 @ f8927703 (18350267951): self-contained fused kwfex_c1_atomic_* exports!
+                // PE smoke: 2/5 (src_alpha_255 + src_alpha_200) run directly on primary fused atomic;
+                // remaining 3/5 (sca=128/af=1, sca=180/af=0, 32/sca=200/af=0) honestly report Mode C fallback.
+                if (pe[a].liveWineModeDAccepted !== true || pe[a].primaryModule.wasmBlendCommits !== 2 || pe[a].checkedModeCFallback.wasmBlendCommits !== 3) {
+                  throw new Error(`${a} PE phase must report 2/5 primary fused atomic + 3/5 Mode C fallback: ${JSON.stringify(pe[a])}`);
                 }
-                if (pe[a].checkedModeCFallback.residentInstanceCreates !== 1 || pe[a].checkedModeCFallback.residentInstanceReuses !== 4) {
+                if (pe[a].checkedModeCFallback.residentInstanceCreates !== 1 || pe[a].checkedModeCFallback.residentInstanceReuses !== 2) {
                   throw new Error(`${a} fallback Mode C PE resident reuse mismatch: ${JSON.stringify(pe[a].checkedModeCFallback)}`);
                 }
-                if (repeatAb[a].liveWineModeDAccepted !== true || repeatAb[a].eAutoAutoHoistCalls !== 136 || repeatAb[a].primaryModule.wasmBlendCommits !== 136 || repeatAb[a].checkedModeCFallback.wasmBlendCommits !== 0) {
-                  throw new Error(`${a} repeat_ab must run all 136 calls in C1 auto-hoisted Wasm with observed inline hits: ${JSON.stringify(repeatAb[a])}`);
+                // Fair repeat A/B (136/136): 100% self-contained single-call fused C1 atomic (ZERO H3 preflight helper!).
+                if (repeatAb[a].liveWineModeDAccepted !== true || repeatAb[a].eAutoAutoHoistCalls !== 136 || repeatAb[a].primaryModule.wasmBlendCommits !== 136 || repeatAb[a].checkedModeCFallback.wasmBlendCommits !== 0 || repeatAb[a].wasmPreflightCalls !== 0) {
+                  throw new Error(`${a} repeat_ab must run all 136 calls in self-contained C1 fused atomic (wasmPreflightCalls=0): ${JSON.stringify(repeatAb[a])}`);
                 }
-                if (cow[a].liveWineModeDAccepted !== false || cow[a].primaryModule.wasmBlendCommits !== 0 || cow[a].checkedModeCFallback.wasmBlendCommits !== 2) {
-                  throw new Error(`${a} fork_cow_probe must honestly report checked Mode C fallback (2/2): ${JSON.stringify(cow[a])}`);
+                // BOTH AC_SRC_ALPHA (af=1, 2/2) AND const_alpha (sca=220, af=0, 1/1) fork-COW probes
+                // must pass directly on primary e_auto / e_auto_simd with ZERO Mode C fallback!
+                if (cow[a].liveWineModeDAccepted !== true || cow[a].primaryModule.wasmBlendCommits !== 2 || cow[a].checkedModeCFallback.wasmBlendCommits !== 0) {
+                  throw new Error(`${a} AC_SRC_ALPHA fork_cow_probe must run 2/2 on primary fused atomic (fallback=0): ${JSON.stringify(cow[a])}`);
                 }
-                // GDI-ATTRIBUTION-0101-0030: ALSO prove real Linux fork-COW handled directly by the
-                // PRIMARY e_auto / e_auto_simd module itself (sca=220, af=0, fallback_commits=0)!
+                if (a === "e_auto_simd") {
+                  console.log(`Z2_E_AUTO_SIMD_AC_SRC_ALPHA_COW=PASS primary_commits=${cow[a].primaryModule.wasmBlendCommits} fallback_commits=${cow[a].checkedModeCFallback.wasmBlendCommits} live_d_accepted=${cow[a].liveWineModeDAccepted} pf_unwinds=${cow[a].pageFaultUnwinds} same_rip_restarts=${cow[a].sameRipRestarts} parent_intact=1 pixel_exact=1 x86_fb=${cow[a].x86FallbackCalls} code_flag_violations=${cow[a].codeFlagDirectWriteViolations}`);
+                }
+                // Also prove const_alpha (sca=220, af=0) primary fork-COW!
                 eautoCow[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-eauto-cow-stats.json`, "utf8"));
                 const ec = eautoCow[a];
                 if (
                   ec.primaryModule.wasmBlendCommits !== 1 ||
                   ec.checkedModeCFallback.wasmBlendCommits !== 0 ||
                   ec.liveWineModeDAccepted !== true ||
+                  ec.wasmPreflightCalls !== 0 ||
                   ec.pageFaultUnwinds < 1 ||
                   ec.sameRipRestarts < 1 ||
                   ec.x86FallbackCalls !== 0 ||
                   ec.codeFlagDirectWriteViolations !== 0
                 ) {
-                  throw new Error(`${a} primary fork-COW check failed: ${JSON.stringify(ec)}`);
+                  throw new Error(`${a} const_alpha primary fork-COW check failed: ${JSON.stringify(ec)}`);
                 }
                 const ecTag = a === "e_auto_simd" ? "Z2_E_AUTO_SIMD_PRIMARY_COW" : "Z2_E_AUTO_PRIMARY_COW";
                 console.log(`${ecTag}=PASS primary_commits=${ec.primaryModule.wasmBlendCommits} fallback_commits=${ec.checkedModeCFallback.wasmBlendCommits} live_d_accepted=${ec.liveWineModeDAccepted} pf_unwinds=${ec.pageFaultUnwinds} same_rip_restarts=${ec.sameRipRestarts} parent_intact=1 pixel_exact=1 x86_fb=${ec.x86FallbackCalls} code_flag_violations=${ec.codeFlagDirectWriteViolations}`);
@@ -1165,27 +1173,28 @@ jobs:
                 (a) => pe[a].liveWineModeDAccepted === true && repeatAb[a].liveWineModeDAccepted === true,
               ) &&
               ["e_auto", "e_auto_simd"].every(
-                (a) => repeatAb[a].liveWineModeDAccepted === true && pe[a].liveWineModeDAccepted === false && cow[a].liveWineModeDAccepted === false,
+                (a) => pe[a].liveWineModeDAccepted === true && repeatAb[a].liveWineModeDAccepted === true && cow[a].liveWineModeDAccepted === true,
               ) &&
               pe.c.liveWineModeDAccepted === false;
             if (!inlineArmsAccepted) {
               throw new Error("WINE-METRICS-1231-1918 observed inline evidence check failed");
             }
             const summary = {
-              schema: "z2.abi10.live_wine_inline_d.summary.v6",
-              policy: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
+              schema: "z2.abi10.live_wine_inline_d.summary.v7",
+              policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
               h3Artifact: 18339711677,
               z3Artifact: 18338241790,
               z3PageSliceStatsArtifact: 18325563472,
-              c1Artifact: 18339002231,
+              c1Artifact: 18350267951,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: inlineArmsAccepted,
               eAutoPhaseAttribution: {
-                pe_smoke: "checked_mode_c_fallback",
-                repeat_ab_136: "c1_auto_hoist_mode_d",
-                fork_cow_probe: "checked_mode_c_fallback",
+                pe_smoke: "c1_atomic_2_of_5_plus_mode_c_3_of_5",
+                repeat_ab_136: "c1_atomic_fused_self_contained",
+                fork_cow_src_alpha_255: "c1_atomic_primary_2_of_2",
+                fork_cow_const_alpha_220: "c1_atomic_primary_1_of_1",
               },
               vmHaltTuples,
               realWinePeResults: pe,
