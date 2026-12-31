@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: MIT
+// Synchronous C/D host bridge. D instances are created per call so neither a
+// CPU base nor a bound backing-memory view survives dispatch unwind.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+const mode = process.env.KWFEX_INLINE_MODE;
+const profile = process.env.KWFEX_INLINE_PROFILE;
+const modulePath = process.env.KWFEX_INLINE_MODULE_PATH;
+assert.ok(mode === 'c' || mode === 'd', 'KWFEX_INLINE_MODE must be c or d');
+assert.ok(profile === 'up32' || profile === 'up64',
+  'KWFEX_INLINE_PROFILE must be up32 or up64');
+assert.ok(modulePath, 'KWFEX_INLINE_MODULE_PATH is required');
+
+const moduleBytes = readFileSync(modulePath);
+const moduleSha256 = createHash('sha256').update(moduleBytes).digest('hex');
+const bodyModule = new WebAssembly.Module(moduleBytes);
+const moduleImports = WebAssembly.Module.imports(bodyModule);
+const backingImportName = 'kwfex_guestva_backing.mem';
+const GUEST_FAULT = 1;
+const expectedGuestImports = [
+  'kwfex_guestva.load_u8',
+  'kwfex_guestva.load_u16',
+  'kwfex_guestva.load_u32',
+  'kwfex_guestva.load_u64',
+  'kwfex_guestva.store_u8',
+  'kwfex_guestva.store_u16',
+  'kwfex_guestva.store_u32',
+  'kwfex_guestva.store_u64',
+  'kwfex_guestva.last_status',
+];
+const expectedTlbImports = [
+  'kwfex_guestva.tlb_r_base',
+  'kwfex_guestva.tlb_w_base',
+  'kwfex_guestva.tlb_valid',
+];
+
+function readUleb(bytes, state, bits = 32) {
+  let value = 0n;
+  let shift = 0n;
+  for (let i = 0; i < Math.ceil(bits / 7) + 1; i++) {
+    assert.ok(state.pos < state.end, 'truncated Wasm ULEB');
+    const byte = bytes[state.pos++];
+    value |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      assert.ok(value < (1n << BigInt(bits)), 'Wasm ULEB width overflow');
+      return value;
+    }
+    shift += 7n;
+  }
+  throw new Error('unterminated Wasm ULEB');
+}
+
+function readName(bytes, state) {
+  const length = Number(readUleb(bytes, state));
+  assert.ok(state.pos + length <= state.end, 'truncated Wasm import name');
+  const value = new TextDecoder('utf-8', { fatal: true })
+    .decode(bytes.subarray(state.pos, state.pos + length));
+  state.pos += length;
+  return value;
+}
+
+function readMemoryLimits(bytes, state) {
+  const flags = Number(readUleb(bytes, state));
+  assert.equal(flags & ~7, 0, 'unsupported imported memory flags');
+  const memory64 = (flags & 4) !== 0;
+  const shared = (flags & 2) !== 0;
+  const hasMaximum = (flags & 1) !== 0;
+  const width = memory64 ? 64 : 32;
+  const minimum = readUleb(bytes, state, width);
+  const maximum = hasMaximum ? readUleb(bytes, state, width) : null;
+  if (shared) assert.notEqual(maximum, null, 'shared memory import needs a maximum');
+  if (maximum !== null) assert.ok(maximum >= minimum, 'invalid memory limits');
+  return { memory64, shared, minimum, maximum };
+}
+
+function importedMemories(bytes) {
+  const memories = [];
+  let pos = 8;
+  while (pos < bytes.length) {
+    const id = bytes[pos++];
+    const sectionHead = { pos, end: bytes.length };
+    const sectionLength = Number(readUleb(bytes, sectionHead));
+    const end = sectionHead.pos + sectionLength;
+    assert.ok(end <= bytes.length, 'Wasm section exceeds module');
+    const state = { pos: sectionHead.pos, end };
+    if (id === 2) {
+      const count = Number(readUleb(bytes, state));
+      for (let i = 0; i < count; i++) {
+        const module = readName(bytes, state);
+        const name = readName(bytes, state);
+        const kind = bytes[state.pos++];
+        if (kind === 0) readUleb(bytes, state);
+        else if (kind === 1) {
+          state.pos++; // reference type
+          const flags = Number(readUleb(bytes, state));
+          readUleb(bytes, state);
+          if (flags & 1) readUleb(bytes, state);
+        } else if (kind === 2) {
+          memories.push({ index: memories.length, module, name,
+            ...readMemoryLimits(bytes, state) });
+        } else if (kind === 3) state.pos += 2;
+        else if (kind === 4) { state.pos++; readUleb(bytes, state); }
+        else throw new Error(`unsupported Wasm import kind ${kind}`);
+        assert.ok(state.pos <= state.end, 'truncated Wasm import descriptor');
+      }
+    }
+    if (id === 2) assert.equal(state.pos, end, 'malformed Wasm import section');
+    pos = end;
+  }
+  return memories;
+}
+
+const memoryImports = importedMemories(moduleBytes);
+const nonMemoryImportNames = moduleImports
+  .filter((item) => item.kind !== 'memory')
+  .map((item) => `${item.module}.${item.name}`);
+const expectedNonMemoryImports = mode === 'd'
+  ? [...expectedGuestImports, ...expectedTlbImports]
+  : expectedGuestImports;
+assert.deepEqual([...nonMemoryImportNames].sort(),
+  [...expectedNonMemoryImports].sort(), `${mode}: exact C/D function import shape mismatch`);
+if (mode === 'c') assert.equal(memoryImports.length, 0,
+  'C must not import raw backing memory');
+else {
+  assert.ok(memoryImports.length === 1 || memoryImports.length === 2,
+    'D must have one backing import and at most one private import');
+  assert.equal(memoryImports.filter((item) =>
+    `${item.module}.${item.name}` === backingImportName).length, 1,
+  'D must import exactly one pinned kernel backing memory');
+}
+
+const requiredExports = [
+  'memory',
+  'kwfex_ft_out_base',
+  'kwfex_ft_out_cap',
+  'kwfex_ft_vk_cmd_copy_buffer',
+  'kwfex_ft_vk_update_descriptor_sets',
+  'kwfex_ft_guestva_store_smoke',
+  'kwfex_guestva_reset_fault',
+  'kwfex_guestva_fault_code',
+];
+const exportNames = new Set(WebAssembly.Module.exports(bodyModule)
+  .map((item) => item.name));
+for (const name of requiredExports)
+  assert.ok(exportNames.has(name), `${mode}: missing Wasm export ${name}`);
+if (mode === 'd') {
+  for (const name of ['kwfex_inline_reset_stats', 'kwfex_inline_stats',
+    'kwfex_inline_layout_info'])
+    assert.ok(exportNames.has(name), `D module missing proof export ${name}`);
+}
+
+const stats = {
+  dispatchAttempts: 0,
+  dispatchCompleted: 0,
+  guestAccessImports: 0,
+  checkedTransportCalls: 0,
+  adapterResets: 0,
+  tlbBindingImports: 0,
+  tlbValid: 0,
+  tlbInvalid: 0,
+  bindingReasons: {},
+  requiredPageFaults: 0,
+  statusFailures: 0,
+  outputBytes: 0,
+  smokeCalls: 0,
+  smokeBytes: 0,
+  resolverReads: 0n,
+  resolverWrites: 0n,
+  resolverFaults: 0n,
+  resolverReadBytes: 0n,
+  resolverWriteBytes: 0n,
+  readHits: 0n,
+  writeHits: 0n,
+  slowFills: 0n,
+  codeSlowWrites: 0n,
+  codeFlagWitnesses: 0,
+  codeSlowWriteWitnesses: 0,
+  codeFlagDirectWriteViolations: 0,
+  crossPageOps: 0n,
+  overflowFaults: 0n,
+};
+const dispatchKeys = new Map();
+const dispatchEvents = [];
+const guestAccessNames = new Set([
+  'kwfex_gva_load_u8_v1', 'kwfex_gva_load_u16_v1',
+  'kwfex_gva_load_u32_v1', 'kwfex_gva_load_u64_v1',
+  'kwfex_gva_store_u8_v1', 'kwfex_gva_store_u16_v1',
+  'kwfex_gva_store_u32_v1', 'kwfex_gva_store_u64_v1',
+  'kwfex_gva_last_status_v1',
+]);
+let active = null;
+let layoutPrinted = false;
+
+function address(value) {
+  return typeof value === 'bigint' ? value : BigInt(value);
+}
+
+function u32(value) {
+  return Number(BigInt.asUintN(32, address(value)));
+}
+
+function packed(status, bytes = 0) {
+  return (BigInt(bytes >>> 0) << 32n) | BigInt(status >>> 0);
+}
+
+function toIndex(value, label) {
+  const number = typeof value === 'bigint' ? Number(value) : Number(value);
+  assert.ok(Number.isSafeInteger(number) && number >= 0,
+    `${label} is outside the supported linear-memory index range`);
+  return number;
+}
+
+function layoutValue(kernel, index) {
+  return BigInt(kernel.kwfex_inline_layout_value_v1(index));
+}
+
+function readLayout(kernel, memory) {
+  const fields = [
+    'pointer_bits', 'st_bytes', 'st_m_offset', 'cpu_bytes', 'cpu_priv_offset',
+    'tlb_r_offset', 'tlb_w_offset', 'tlb_entry_bytes', 'tag_offset',
+    'add_offset', 'dtlb_entries', 'invalid_tag', 'code_flag', 'page_shift',
+    'abi', 'tlb_r_priv_offset', 'tlb_w_priv_offset',
+  ];
+  const values = Object.fromEntries(fields.map((name, index) =>
+    [name, layoutValue(kernel, index).toString()]));
+  values.cpu_index_width = values.pointer_bits;
+  values.backing_memory_type = profile === 'up64' ? 'memory64' : 'wasm32';
+  values.backing_shared = typeof SharedArrayBuffer !== 'undefined' &&
+    memory.buffer instanceof SharedArrayBuffer;
+  values.backing_current_bytes = BigInt(memory.buffer.byteLength).toString();
+  const expectedBits = profile === 'up64' ? '64' : '32';
+  assert.equal(values.pointer_bits, expectedBits,
+    `${profile}: build-derived pointer width mismatch`);
+  assert.equal(values.abi, '10', `${profile}: ABI 10 layout required`);
+  assert.equal(values.tlb_entry_bytes, '16');
+  assert.equal(values.tag_offset, '0');
+  assert.equal(values.add_offset, '8');
+  assert.equal(values.dtlb_entries, '16384');
+  assert.equal(values.invalid_tag, '18446744073709551615');
+  assert.equal(values.code_flag, '9223372036854775808');
+  assert.equal(values.page_shift, '12');
+  assert.equal(values.tlb_r_offset,
+    String(BigInt(values.cpu_priv_offset) + BigInt(values.tlb_r_priv_offset)));
+  assert.equal(values.tlb_w_offset,
+    String(BigInt(values.cpu_priv_offset) + BigInt(values.tlb_w_priv_offset)));
+  return values;
+}
+
+function kernelExport(name, args) {
+  assert.ok(active, `${name} escaped synchronous dispatch lifetime`);
+  const fn = active.kernel[name];
+  assert.equal(typeof fn, 'function', `kwemu export missing: ${name}`);
+  if (guestAccessNames.has(name)) stats.guestAccessImports++;
+  if (name === 'kwfex_gva_copy_from_v1' || name === 'kwfex_gva_copy_to_v1')
+    stats.checkedTransportCalls++;
+  return fn(...args);
+}
+
+function currentTlbBase(kind) {
+  assert.ok(active, `${kind} TLB base requested without a current CPU`);
+  stats.tlbBindingImports++;
+  const name = kind === 'read'
+    ? 'kwfex_inline_tlb_read_base_v1'
+    : 'kwfex_inline_tlb_write_base_v1';
+  return address(kernelExport(name, [active.cpu]));
+}
+
+function readWriteTlbTag(memory, guestVa) {
+  const base = currentTlbBase('write');
+  const index = (guestVa >> 12n) & 16383n;
+  const offset = toIndex(base + index * 16n, 'current CPU write-TLB entry');
+  const view = new DataView(memory.buffer);
+  assert.ok(offset + 8 <= view.byteLength,
+    'current CPU write-TLB entry is outside the backing memory');
+  return view.getBigUint64(offset, true);
+}
+
+function bindingValid() {
+  if (!active) return false;
+  if (active.memory !== active.backingMemory)
+    return bindingFailure('backing-memory-identity');
+  const allowed = active.kernel.kwfex_inline_binding_allowed_v1(active.cpu) >>> 0;
+  if (allowed !== 1)
+    return bindingFailure('cpu-mode-or-multiprocessor');
+  const readBase = currentTlbBase('read');
+  const writeBase = currentTlbBase('write');
+  if (readBase === 0n || writeBase === 0n)
+    return bindingFailure('null-tlb-base');
+  const byteLength = BigInt(active.memory.buffer.byteLength);
+  const tlbBytes = 16384n * 16n;
+  if (readBase + tlbBytes > byteLength || writeBase + tlbBytes > byteLength ||
+      readBase + tlbBytes < readBase || writeBase + tlbBytes < writeBase)
+    return bindingFailure('tlb-outside-current-memory');
+  if ((readBase & 7n) !== 0n || (writeBase & 7n) !== 0n ||
+      readBase === writeBase)
+    return bindingFailure('tlb-alignment-or-alias');
+  const isShared = typeof SharedArrayBuffer !== 'undefined' &&
+    active.memory.buffer instanceof SharedArrayBuffer;
+  if (isShared !== active.dLayout.shared)
+    return bindingFailure('sharedness-mismatch');
+  const expectedMemory64 = profile === 'up64';
+  if (active.dLayout.memory64 !== expectedMemory64)
+    return bindingFailure('backing-width-mismatch');
+  active.binding = {
+    readBase,
+    writeBase,
+    allowed: true,
+    cpuState: address(active.cpu),
+    memory64: active.dLayout.memory64,
+    shared: isShared,
+  };
+  return true;
+}
+
+function bindingFailure(reason) {
+  stats.bindingReasons[reason] = (stats.bindingReasons[reason] ?? 0) + 1;
+  if (active) active.binding = { allowed: false, reason };
+  return false;
+}
+
+function makeGuestImports() {
+  const guestva = {
+    load_u8: (va) => kernelExport('kwfex_gva_load_u8_v1',
+      [active.cpu, address(va)]),
+    load_u16: (va) => kernelExport('kwfex_gva_load_u16_v1',
+      [active.cpu, address(va)]),
+    load_u32: (va) => kernelExport('kwfex_gva_load_u32_v1',
+      [active.cpu, address(va)]),
+    load_u64: (va) => kernelExport('kwfex_gva_load_u64_v1',
+      [active.cpu, address(va)]),
+    store_u8: (va, value) => kernelExport('kwfex_gva_store_u8_v1',
+      [active.cpu, address(va), value >>> 0]),
+    store_u16: (va, value) => kernelExport('kwfex_gva_store_u16_v1',
+      [active.cpu, address(va), value >>> 0]),
+    store_u32: (va, value) => kernelExport('kwfex_gva_store_u32_v1',
+      [active.cpu, address(va), value >>> 0]),
+    store_u64: (va, value) => kernelExport('kwfex_gva_store_u64_v1',
+      [active.cpu, address(va), address(value)]),
+    last_status: () => kernelExport('kwfex_gva_last_status_v1', []),
+  };
+  if (mode === 'd') {
+    guestva.tlb_r_base = () => currentTlbBase('read');
+    guestva.tlb_w_base = () => currentTlbBase('write');
+    guestva.tlb_valid = () => {
+      const valid = bindingValid();
+      if (valid) stats.tlbValid++;
+      else stats.tlbInvalid++;
+      return valid ? 1 : 0;
+    };
+  }
+  return guestva;
+}
+
+function instantiateForDispatch(kernel, memory) {
+  const importObject = { kwfex_guestva: makeGuestImports() };
+  let privateMemory = null;
+  if (mode === 'd') {
+    importObject.kwfex_guestva_backing = { mem: memory };
+    if (memoryImports.length === 2) {
+      const backing = memoryImports.find((item) =>
+        `${item.module}.${item.name}` === backingImportName);
+      const privateImport = memoryImports.find((item) => item !== backing);
+      assert.ok(backing && privateImport, 'D memory imports are ambiguous');
+      const asMemoryNumber = (value, label) => {
+        const number = Number(value);
+        assert.ok(Number.isSafeInteger(number) && number >= 0,
+          `${label} exceeds the host Memory constructor range`);
+        return number;
+      };
+      const descriptor = {
+        initial: privateImport.memory64
+          ? privateImport.minimum : asMemoryNumber(privateImport.minimum, 'private minimum'),
+        ...(privateImport.maximum === null ? {} : {
+          maximum: privateImport.memory64
+            ? privateImport.maximum : asMemoryNumber(privateImport.maximum, 'private maximum'),
+        }),
+        ...(privateImport.shared ? { shared: true } : {}),
+        ...(privateImport.memory64 ? { address: 'i64' } : {}),
+      };
+      privateMemory = new WebAssembly.Memory(descriptor);
+      importObject[privateImport.module] ??= Object.create(null);
+      assert.equal(importObject[privateImport.module][privateImport.name], undefined,
+        'duplicate imported private-memory binding');
+      importObject[privateImport.module][privateImport.name] = privateMemory;
+    }
+  }
+  const body = new WebAssembly.Instance(bodyModule, importObject);
+  if (mode === 'd') {
+    const info = body.exports.kwfex_inline_layout_info;
+    const privateMemIdx = info(0);
+    const backingMemIdx = info(1);
+    assert.ok((privateMemIdx === 1 && backingMemIdx === 0) ||
+      (privateMemIdx === 0 && backingMemIdx === 1),
+    'D memory index order is not an approved V1.1 layout');
+    assert.equal(info(2), profile === 'up64' ? 1 : 0,
+      'D backing memory width does not match kernel target');
+    assert.equal(info(3), 12, 'D page shift mismatch');
+    assert.equal(info(4), 16384, 'D TLB entry count mismatch');
+    const isShared = typeof SharedArrayBuffer !== 'undefined' &&
+      memory.buffer instanceof SharedArrayBuffer;
+    assert.equal(info(5), isShared ? 1 : 0,
+      'D backing sharedness differs from the live kernel memory');
+    assert.notEqual(body.exports.memory, memory,
+      'D private memory must remain separate from kernel backing memory');
+    const backingImport = memoryImports.find((item) =>
+      `${item.module}.${item.name}` === backingImportName);
+    assert.ok(backingImport && backingImport.index === backingMemIdx,
+      'D binary backing import index differs from its layout attestation');
+    if (privateMemIdx === 1) {
+      assert.equal(memoryImports.length, 1,
+        'local-private D must import only the kernel backing memory');
+      assert.equal(body.exports.memory instanceof WebAssembly.Memory, true);
+    } else {
+      assert.equal(memoryImports.length, 2,
+        'imported-private D must import exactly two memories');
+      const privateImport = memoryImports.find((item) => item.index === privateMemIdx);
+      assert.ok(privateImport && privateMemory,
+        'approved imported-private memory was not instantiated');
+      assert.equal(body.exports.memory, privateMemory,
+        'D private memory export is not the separately created private import');
+    }
+    active.dLayout = {
+      privateMemIdx,
+      backingMemIdx,
+      memory64: info(2) === 1,
+      shared: isShared,
+    };
+  }
+  return body;
+}
+
+function collectInlineStats(exports) {
+  if (mode !== 'd') return null;
+  const values = [0, 1, 2, 3, 4, 5].map((index) =>
+    BigInt(exports.kwfex_inline_stats(index)));
+  stats.readHits += values[0];
+  stats.writeHits += values[1];
+  stats.slowFills += values[2];
+  stats.codeSlowWrites += values[3];
+  stats.crossPageOps += values[4];
+  stats.overflowFaults += values[5];
+  return {
+    read_hits: values[0].toString(),
+    write_hits: values[1].toString(),
+    slow_fills: values[2].toString(),
+    code_slow_writes: values[3].toString(),
+    cross_page_ops: values[4].toString(),
+    overflow_faults: values[5].toString(),
+  };
+}
+
+function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
+  const outputBase = toIndex(bodyExports.kwfex_ft_out_base(), 'private output base');
+  const capacity = bodyExports.kwfex_ft_out_cap() >>> 0;
+  assert.ok(capacity >= 64 && capacity <= 0x100000,
+    'unexpected private result capacity');
+  const bodyBytes = new Uint8Array(bodyExports.memory.buffer);
+  const bodyView = new DataView(bodyBytes.buffer, bodyBytes.byteOffset,
+    bodyBytes.byteLength);
+  assert.ok(outputBase + 64 <= bodyBytes.length,
+    'private result header outside private memory');
+  const committed = bodyView.getUint32(outputBase, true);
+  const payloadBytes = bodyView.getUint32(outputBase + 4, true);
+  if (committed !== 1)
+    return packed(1, 0);
+  assert.ok(payloadBytes <= capacity - 64,
+    'private result payload exceeds capacity');
+  assert.equal(bodyView.getUint32(outputBase + 8, true), 0x5446574b,
+    'private result magic mismatch');
+  assert.equal(bodyView.getUint32(outputBase + 12, true), op,
+    'private result operation mismatch');
+  const outputBytes = 64 + payloadBytes;
+  assert.ok(outputBytes <= 512,
+    'test output overlaps the disjoint inline store/read witness');
+  assert.ok(outputBase + outputBytes <= bodyBytes.length,
+    'private output outside private memory');
+
+  const stagingWirePointer = kernel.kwfex_gva_external_stage_v1();
+  const stagingPointer = toIndex(stagingWirePointer, 'kwemu private stage');
+  const kernelBytes = new Uint8Array(memory.buffer);
+  assert.ok(stagingPointer + outputBytes <= kernelBytes.length,
+    'kwemu private stage outside live kernel memory');
+  kernelBytes.set(bodyBytes.subarray(outputBase, outputBase + outputBytes),
+    stagingPointer);
+  const status = kernel.kwfex_gva_copy_to_v1(
+    cpu, address(resultVa), outputBytes, stagingWirePointer);
+  if ((status >>> 0) !== 0)
+    return packed(GUEST_FAULT, 0);
+
+  // The frozen #92 export is used identically in C and D to exercise a real
+  // guest write/read. The output has already committed; the test's mapped
+  // 4 KiB page at +512 is disjoint from the serialized result.
+  const smokeVa = address(resultVa) + 512n;
+  if (smokeVa > 0xffffffffffffffffn - 16n)
+    return packed(2, 0);
+  let smcWitness = null;
+  const writeTag = readWriteTlbTag(memory, smokeVa);
+  const codeFlag = 1n << 63n;
+  const codeMarked = (writeTag & codeFlag) !== 0n &&
+    (writeTag & (codeFlag - 1n)) === (smokeVa >> 12n);
+  if (codeMarked && mode === 'd') {
+    const codeByteVa = smokeVa + 512n;
+    if (codeByteVa > 0xffffffffffffffffn - 16n)
+      return packed(2, 0);
+    const writeHitsBefore = BigInt(bodyExports.kwfex_inline_stats(1));
+    const codeSlowBefore = BigInt(bodyExports.kwfex_inline_stats(3));
+    const smokeStatus = bodyExports.kwfex_ft_guestva_store_smoke(
+      smokeVa, 0x9a7bc6d5e4f31201n);
+    stats.smokeCalls++;
+    if ((smokeStatus >>> 0) !== 0)
+      return packed(GUEST_FAULT, 0);
+    const smcStatus = bodyExports.kwfex_ft_guestva_store_smoke(
+      codeByteVa, 0x9a7bc6d5e4f31201n);
+    stats.smokeCalls++;
+    if ((smcStatus >>> 0) !== 0)
+      return packed(GUEST_FAULT, 0);
+    const writeHitsAfter = BigInt(bodyExports.kwfex_inline_stats(1));
+    const codeSlowAfter = BigInt(bodyExports.kwfex_inline_stats(3));
+    const directWriteDelta = writeHitsAfter - writeHitsBefore;
+    const codeSlowDelta = codeSlowAfter - codeSlowBefore;
+    stats.codeFlagWitnesses++;
+    if (directWriteDelta !== 0n) stats.codeFlagDirectWriteViolations++;
+    if (codeSlowDelta > 0n) stats.codeSlowWriteWitnesses++;
+    smcWitness = {
+      code_marked: true,
+      tag: writeTag.toString(),
+      page_va: `0x${(smokeVa & ~4095n).toString(16)}`,
+      code_byte_va: `0x${codeByteVa.toString(16)}`,
+      code_byte_written: true,
+      code_slow_delta: codeSlowDelta.toString(),
+      direct_write_hit_delta: directWriteDelta.toString(),
+    };
+    process.stderr.write(`KWFEX_INLINE_SMC_CODEFLAG_WITNESS mode=d profile=${profile} ${JSON.stringify(smcWitness)}\n`);
+  } else {
+    const smokeStatus = bodyExports.kwfex_ft_guestva_store_smoke(
+      smokeVa, 0x9a7bc6d5e4f31201n);
+    stats.smokeCalls++;
+    if ((smokeStatus >>> 0) !== 0)
+      return packed(GUEST_FAULT, 0);
+    let codeByteWritten = false;
+    const codeByteVa = smokeVa + 512n;
+    if (codeMarked) {
+      if (codeByteVa > 0xffffffffffffffffn - 16n)
+        return packed(2, 0);
+      const smcStatus = bodyExports.kwfex_ft_guestva_store_smoke(
+        codeByteVa, 0x9a7bc6d5e4f31201n);
+      stats.smokeCalls++;
+      if ((smcStatus >>> 0) !== 0)
+        return packed(GUEST_FAULT, 0);
+      codeByteWritten = true;
+    }
+    smcWitness = {
+      code_marked: codeMarked,
+      tag: writeTag.toString(),
+      page_va: `0x${(smokeVa & ~4095n).toString(16)}`,
+      code_byte_va: codeMarked ? `0x${codeByteVa.toString(16)}` : null,
+      code_byte_written: codeByteWritten,
+      code_slow_delta: null,
+      direct_write_hit_delta: null,
+    };
+  }
+  active.smcWitness = smcWitness;
+  stats.smokeBytes += smcWitness?.code_byte_written ? 32 : 16;
+  stats.outputBytes += outputBytes;
+  return packed(0, outputBytes);
+}
+
+function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
+  stats.dispatchAttempts++;
+  assert.equal(active, null, 'nested dispatch invalidates the current CPU binding');
+  const guestArgs = [address(a0), address(a1), address(a2), u32(a3), u32(a4), address(a5)];
+  const key = `${op >>> 0}:${address(a0)}:${address(a1)}:${address(a2)}:${address(a3)}:${address(a4)}:${address(a5)}:${address(resultVa)}`;
+  const occurrence = (dispatchKeys.get(key) ?? 0) + 1;
+  dispatchKeys.set(key, occurrence);
+  const accessImportsBefore = stats.guestAccessImports;
+  active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
+    binding: null, smcWitness: null };
+  try {
+    kernelExport('kwfex_gva_reset_v1', [cpu]);
+    stats.adapterResets++;
+    const layout = readLayout(kernel, memory);
+    if (!layoutPrinted) {
+      process.stderr.write(`KWFEX_INLINE_LAYOUT profile=${profile} ${JSON.stringify(layout)}\n`);
+      layoutPrinted = true;
+    }
+    const body = instantiateForDispatch(kernel, memory);
+    body.exports.kwfex_guestva_reset_fault();
+    if (mode === 'd') body.exports.kwfex_inline_reset_stats();
+    let status;
+    if ((op >>> 0) === 1) {
+      status = body.exports.kwfex_ft_vk_cmd_copy_buffer(
+        guestArgs[0], guestArgs[1], guestArgs[2], guestArgs[3],
+        guestArgs[4], guestArgs[5]);
+    } else if ((op >>> 0) === 2) {
+      status = body.exports.kwfex_ft_vk_update_descriptor_sets(
+        address(a0), u32(a1), u32(a2), address(a3), address(a4));
+    } else {
+      stats.statusFailures++;
+      return packed(3, 0);
+    }
+    const guestFault = body.exports.kwfex_guestva_fault_code() >>> 0;
+    if (guestFault !== 0) status = guestFault;
+    status >>>= 0;
+    let result;
+    if (status !== 0) {
+      stats.statusFailures++;
+      result = packed(status, 0);
+    } else {
+      result = writeOutput(kernel, memory, cpu, resultVa, body.exports, op >>> 0);
+    }
+    const inlineCall = collectInlineStats(body.exports);
+    const pendingFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+    const faultAddress = pendingFault === 1
+      ? BigInt(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
+    const faultAccess = pendingFault === 1
+      ? kernel.kwfex_gva_last_fault_access_v1() >>> 0 : 0;
+    if (pendingFault === 1) {
+      stats.requiredPageFaults++;
+      process.stderr.write(
+        `KWFEX_INLINE_REQUIRED_FAULT mode=${mode} profile=${profile} op=${op >>> 0} occurrence=${occurrence} va=0x${faultAddress.toString(16)} access=${faultAccess}\n`);
+    }
+    const resolver = {
+      reads: BigInt(kernel.kwfex_gva_read_calls_v1()),
+      writes: BigInt(kernel.kwfex_gva_write_calls_v1()),
+      faults: BigInt(kernel.kwfex_gva_fault_calls_v1()),
+      readBytes: BigInt(kernel.kwfex_gva_read_bytes_v1()),
+      writeBytes: BigInt(kernel.kwfex_gva_write_bytes_v1()),
+    };
+    stats.resolverReads += resolver.reads;
+    stats.resolverWrites += resolver.writes;
+    stats.resolverFaults += resolver.faults;
+    stats.resolverReadBytes += resolver.readBytes;
+    stats.resolverWriteBytes += resolver.writeBytes;
+    if ((result & 0xffffffffn) === 0n)
+      stats.dispatchCompleted++;
+    const event = {
+      mode,
+      profile,
+      ordinal: stats.dispatchAttempts,
+      operation: op >>> 0,
+      occurrence,
+      guest_access_imports: stats.guestAccessImports - accessImportsBefore,
+      inline: inlineCall,
+      key_sha256: createHash('sha256').update(key).digest('hex'),
+      args: [a0, a1, a2, a3, a4, a5, resultVa]
+        .map((value) => address(value).toString()),
+      result_va: address(resultVa).toString(),
+      status: Number(result & 0xffffffffn),
+      output_bytes: Number(result >> 32n),
+      required_page_fault: pendingFault === 1,
+      fault_va: faultAddress.toString(),
+      fault_access: faultAccess,
+      resolver: Object.fromEntries(Object.entries(resolver)
+        .map(([name, value]) => [name, value.toString()])),
+      binding: active.binding ? {
+        allowed: active.binding.allowed,
+        reason: active.binding.reason ?? null,
+        read_base: active.binding.readBase?.toString() ?? null,
+        write_base: active.binding.writeBase?.toString() ?? null,
+        cpu_state: active.binding.cpuState?.toString() ?? null,
+        backing_memory64: active.binding.memory64 ?? null,
+        backing_shared: active.binding.shared ?? null,
+      } : null,
+      smc_witness: active.smcWitness,
+    };
+    dispatchEvents.push(event);
+    process.stderr.write(`KWFEX_INLINE_DISPATCH ${JSON.stringify(event)}\n`);
+    return result;
+  } finally {
+    active = null;
+  }
+}
+
+globalThis.__kwfexFastmemHost = { dispatch };
+process.on('exit', () => {
+  const serialize = (value) => typeof value === 'bigint' ? value.toString() : value;
+  const report = Object.fromEntries(Object.entries(stats)
+    .map(([key, value]) => [key, serialize(value)]));
+  process.stderr.write(
+    `KWFEX_INLINE_HOST_SUMMARY mode=${mode} profile=${profile} module_sha256=${moduleSha256} ${JSON.stringify(report)}\n`);
+  process.stderr.write(
+    `KWFEX_INLINE_DISPATCH_TRACE mode=${mode} profile=${profile} events=${JSON.stringify(dispatchEvents)}\n`);
+});

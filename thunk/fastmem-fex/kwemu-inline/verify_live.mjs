@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: MIT
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+
+const args = process.argv.slice(2);
+assert.equal(args.length, 5,
+  'usage: verify_live.mjs C64_LOG D64_LOG C32_LOG D32_LOG TRACE_JSON');
+const [c64Path, d64Path, c32Path, d32Path, tracePath] = args;
+
+function parseSummary(text, mode, profile) {
+  const prefix = `KWFEX_INLINE_HOST_SUMMARY mode=${mode} profile=${profile} `;
+  const line = text.split('\n').find((item) => item.startsWith(prefix));
+  assert.ok(line, `${mode}/${profile}: host summary missing`);
+  const match = line.match(/^KWFEX_INLINE_HOST_SUMMARY mode=(c|d) profile=(up32|up64) module_sha256=([0-9a-f]{64}) (\{.*\})$/);
+  assert.ok(match, `${mode}/${profile}: malformed host summary`);
+  return { moduleSha256: match[3], stats: JSON.parse(match[4]) };
+}
+
+function parseEvents(text, mode, profile) {
+  const events = [];
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('KWFEX_INLINE_DISPATCH ')) continue;
+    const event = JSON.parse(line.slice('KWFEX_INLINE_DISPATCH '.length));
+    assert.equal(event.mode, mode);
+    assert.equal(event.profile, profile);
+    events.push(event);
+  }
+  assert.ok(events.length > 0, `${mode}/${profile}: no dispatch trace events`);
+  return events;
+}
+
+function parseCases(text, arm) {
+  assert.match(text, new RegExp(
+    `KWFEX_FT_LIVE_PASS arm=${arm} cases=\\d+ fallback=\\d+`));
+  assert.match(text, /kernel exited: halt \(code 0\)/);
+  const signalLine = text.split('\n').find((line) =>
+    line.startsWith(`KWFEX_INLINE_LINUX_FAULT_SIGNALS arm=${arm} `));
+  assert.ok(signalLine, `${arm}: Linux fault-signal summary missing`);
+  const signalMatch = signalLine.match(/^KWFEX_INLINE_LINUX_FAULT_SIGNALS arm=\w+ caught=(\d+)$/);
+  assert.ok(signalMatch, `${arm}: malformed Linux fault-signal summary`);
+  assert.ok(Number(signalMatch[1]) >= 5,
+    `${arm}: RO/unmapped Linux SIGSEGV controls did not all fire`);
+  const cases = new Map();
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('KWFEX_FT_CASE ')) continue;
+    const m = line.match(/^KWFEX_FT_CASE arm=(\w+) name=([\w-]+) fast=(\d+) status=(\d+) bytes=(\d+) hits=(\d+) reads=(\d+) faults=(\d+) writes=(\d+) read_bytes=(\d+) write_bytes=(\d+) fallback=(\d+) zero_before_fallback=(\d+) wire=([0-9a-f]+|none) elapsed_ns=(\d+)$/);
+    assert.ok(m, `malformed ${arm} case: ${line}`);
+    assert.equal(m[1], arm);
+    assert.ok(!cases.has(m[2]), `${arm}: duplicate case ${m[2]}`);
+    const wire = m[14] === 'none' ? null : Buffer.from(m[14], 'hex');
+    if (wire) {
+      assert.equal(wire.length, Number(m[5]));
+      assert.ok(wire.length >= 64);
+      assert.equal(wire.readUInt32LE(0), 1);
+      assert.equal(wire.readUInt32LE(8), 0x5446574b);
+      assert.equal(wire.readUInt32LE(12),
+        m[2].startsWith('descriptor-') || m[2].startsWith('unsupported-') ? 2 : 1);
+      assert.equal(wire.readUInt32LE(4) + 64, wire.length);
+      assert.deepEqual(
+        createHash('sha256').update(wire.subarray(64)).digest(),
+        wire.subarray(32, 64), `${arm}/${m[2]}: output digest mismatch`);
+    } else {
+      assert.equal(Number(m[4]), 1, `${arm}/${m[2]}: expected GuestFault`);
+      assert.equal(Number(m[5]), 0);
+    }
+    cases.set(m[2], {
+      fast: Number(m[3]),
+      status: Number(m[4]),
+      bytes: Number(m[5]),
+      hits: Number(m[6]),
+      fallback: Number(m[12]),
+      unchangedBeforeFallback: Number(m[13]),
+      wire,
+      elapsedNs: Number(m[15]),
+    });
+  }
+  const expected = [
+    'copy-normal',
+    'code-page-write',
+    'copy-wide-total-bytes',
+    'copy-cross-output',
+    'copy-cross-high-alias-cold',
+    'copy-cross-high-alias-warm',
+    'descriptor-nested',
+    'descriptor-cross-high-alias',
+    'unsupported-pnext-stock-fallback',
+    'unsupported-copy-count-stock-fallback',
+    'unsupported-image-type-stock-fallback',
+    'stale-after-munmap',
+    'stale-after-mremap',
+    'current-after-mremap',
+    'remap-reused-old-va',
+    'mprotect-prot-none-input',
+    'mprotect-cross-page-input-fault',
+    'mprotect-readonly-result',
+    'fork-cow-retry',
+  ];
+  assert.deepEqual([...cases.keys()].sort(), [...expected].sort(),
+    `${arm}: exact live case set mismatch`);
+  assert.match(text,
+    new RegExp(`KWFEX_INLINE_NONCONTIG_PFNS low=0x[0-9a-f]+ high=0x[0-9a-f]+ pfn0=(\\d+) pfn1=(\\d+) file_pages=(\\d+),(\\d+)`));
+  const pfnLine = text.match(/KWFEX_INLINE_NONCONTIG_PFNS low=0x([0-9a-f]+) high=0x([0-9a-f]+) pfn0=(\d+) pfn1=(\d+) file_pages=(\d+),(\d+)/);
+  assert.ok(pfnLine);
+  const pfn0 = BigInt(pfnLine[3]);
+  const pfn1 = BigInt(pfnLine[4]);
+  assert.equal(BigInt(`0x${pfnLine[2]}`), 512n << 30n,
+    `${arm}: high alias is not exactly 512 GiB`);
+  assert.ok(pfn0 !== pfn1 && pfn0 + 1n !== pfn1 && pfn1 + 1n !== pfn0,
+    `${arm}: test pages are physically contiguous`);
+  return { cases, pfn: { low: `0x${pfnLine[1]}`, high: `0x${pfnLine[2]}`, pfn0: pfn0.toString(), pfn1: pfn1.toString(), sourcePages: [Number(pfnLine[5]), Number(pfnLine[6])] } };
+}
+
+function markerVa(text, marker, field) {
+  const line = text.split('\n').find((item) => item.startsWith(marker));
+  assert.ok(line, `${marker}: marker missing`);
+  const match = line.match(new RegExp(`(?:^| )${field}=0x([0-9a-f]+)(?: |$)`));
+  assert.ok(match, `${marker}: ${field} missing`);
+  return BigInt(`0x${match[1]}`).toString();
+}
+
+function assertExpectedFaults(text, events, arm, profile) {
+  const expected = [];
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('KWFEX_INLINE_EXPECT_FAULT ')) continue;
+    const match = line.match(/^KWFEX_INLINE_EXPECT_FAULT arm=(\w+) name=([\w-]+) va=0x([0-9a-f]+) access=([01])$/);
+    assert.ok(match, `${profile}/${arm}: malformed expected fault marker`);
+    assert.equal(match[1], arm, `${profile}: expected-fault arm mismatch`);
+    expected.push({ name: match[2], va: BigInt(`0x${match[3]}`).toString(),
+      access: Number(match[4]) });
+  }
+  assert.deepEqual(expected.map((item) => item.name).sort(), [
+    'fork-cow-retry',
+    'mprotect-cross-page-input-fault',
+    'mprotect-prot-none-input',
+    'mprotect-readonly-result',
+    'stale-after-mremap',
+    'stale-after-munmap',
+  ].sort(), `${profile}/${arm}: exact fault-case marker set mismatch`);
+  for (const item of expected) {
+    const event = events.find((candidate) => candidate.required_page_fault &&
+      candidate.fault_va === item.va && candidate.fault_access === item.access);
+    assert.ok(event, `${profile}/${arm}/${item.name}: exact Linux fault was not propagated`);
+    assert.equal(event.status, 1, `${profile}/${arm}/${item.name}: fault status changed`);
+    assert.equal(event.output_bytes, 0,
+      `${profile}/${arm}/${item.name}: fault published partial output`);
+  }
+  return expected;
+}
+
+function assertCodePageWrite(text, events, mode, profile) {
+  const codeVa = BigInt(markerVa(text,
+    `KWFEX_INLINE_SMC_PAGE_ARMED arm=${mode === 'd' ? 'inline' : 'checked'} `,
+    'code_va'));
+  const pageVa = BigInt(markerVa(text,
+    `KWFEX_INLINE_SMC_PAGE_ARMED arm=${mode === 'd' ? 'inline' : 'checked'} `,
+    'page_va'));
+  assert.equal(codeVa & ~4095n, pageVa,
+    `${profile}/${mode}: executable byte and page marker differ`);
+  const armName = mode === 'd' ? 'inline' : 'checked';
+  const committedVa = BigInt(markerVa(text,
+    'KWFEX_INLINE_SMC_CODE_BYTE_WRITTEN arm=' + armName + ' ', 'va'));
+  assert.equal(committedVa, codeVa,
+    'committed code byte differs from the executable byte');
+  const event = events.find((item) => item.result_va === pageVa.toString() &&
+    item.smc_witness?.code_marked === true);
+  assert.ok(event, `${profile}/${mode}: no write into the live code-marked page`);
+  assert.equal(BigInt(`0x${event.smc_witness.page_va.slice(2)}`), pageVa);
+  assert.equal(event.smc_witness.code_byte_written, true,
+    'witness did not commit the executable byte');
+  assert.equal(BigInt(event.smc_witness.code_byte_va), codeVa,
+    'write witness addressed another code byte');
+  if (mode === 'd') {
+    assert.ok(BigInt(event.smc_witness.code_slow_delta) > 0n,
+      `${profile}: code-marked write did not route through the checked slow path`);
+    assert.equal(BigInt(event.smc_witness.direct_write_hit_delta), 0n,
+      `${profile}: code-marked write took an inline D write hit`);
+  }
+  return { codeVa: codeVa.toString(), pageVa: pageVa.toString(),
+    witness: event.smc_witness };
+}
+
+function assertWarmNoncontiguousHits(text, events, profile) {
+  const highVa = markerVa(text,
+    'KWFEX_FT_HIGH_ALIAS_WARM_READY arm=inline ', 'va');
+  const pfnLine = text.match(/KWFEX_INLINE_NONCONTIG_PFNS low=0x([0-9a-f]+) high=0x([0-9a-f]+)/);
+  assert.ok(pfnLine, `${profile}: noncontiguous VA marker missing`);
+  assert.equal(`0x${pfnLine[2]}`, `0x${BigInt(highVa).toString(16)}`,
+    `${profile}: warm high alias differs from its PFN mapping marker`);
+  const lowVa = BigInt(`0x${pfnLine[1]}`).toString();
+  const matching = events.filter((event) => event.args[5] === highVa &&
+    event.result_va === lowVa && event.status === 0 &&
+    event.required_page_fault === false);
+  assert.equal(matching.length, 1,
+    `${profile}: warm noncontiguous alias call was not uniquely observed`);
+  const event = matching[0];
+  assert.ok(event.inline && BigInt(event.inline.read_hits) > 0n,
+    `${profile}: warm noncontiguous pages had no inline D read hits`);
+  assert.ok(BigInt(event.inline.write_hits) > 0n,
+    `${profile}: warm noncontiguous alias output had no inline D write hits`);
+  assert.equal(Number(event.guest_access_imports), 0,
+    'warm inline dispatch called GuestVA translation imports');
+  assert.equal(BigInt(event.inline.overflow_faults), 0n,
+    `${profile}: warm noncontiguous access overflowed`);
+  return { high_va: `0x${BigInt(highVa).toString(16)}`,
+    low_va: `0x${BigInt(lowVa).toString(16)}`,
+    inline: event.inline,
+    guest_access_imports: event.guest_access_imports,
+    dispatch_ordinal: event.ordinal };
+}
+
+function assertRestart(events, predicate, label, expectedAccess, expectedFaultVa) {
+  const matching = events.filter(predicate);
+  const fault = matching.find((event) => event.required_page_fault);
+  assert.ok(fault, `${label}: no real required page fault was recorded`);
+  assert.equal(fault.status, 1, `${label}: fault attempt did not stop before commit`);
+  assert.equal(fault.output_bytes, 0, `${label}: fault attempt published output`);
+  assert.equal(fault.fault_access, expectedAccess,
+    `${label}: resolver fault direction mismatch`);
+  if (expectedFaultVa !== undefined)
+    assert.equal(fault.fault_va, expectedFaultVa,
+      `${label}: first fault address mismatch`);
+  const retry = matching.find((event) => event.key_sha256 === fault.key_sha256 &&
+    event.occurrence > fault.occurrence && event.ordinal > fault.ordinal &&
+    event.status === 0 && event.output_bytes > 0);
+  assert.ok(retry, `${label}: Linux did not restart the same accepted call after resolution`);
+  return { fault, retry };
+}
+
+function parseProfile(profile, cPath, dPath) {
+  const cText = readFileSync(cPath, 'utf8').replaceAll('\r', '');
+  const dText = readFileSync(dPath, 'utf8').replaceAll('\r', '');
+  assert.match(cText, /KWFEX_FT_HIGH_ALIAS_COLD arm=checked path=linux-same-rip-restart no_manual_pretouch=1/);
+  assert.match(dText, /KWFEX_FT_HIGH_ALIAS_COLD arm=inline path=linux-same-rip-restart no_manual_pretouch=1/);
+  assert.match(cText, /KWFEX_INLINE_COW_RESTART arm=checked same_rip=1 parent_output_unchanged=1/);
+  assert.match(dText, /KWFEX_INLINE_COW_RESTART arm=inline same_rip=1 parent_output_unchanged=1/);
+
+  const c = parseCases(cText, 'checked');
+  const d = parseCases(dText, 'inline');
+  for (const [name, cCase] of c.cases) {
+    const dCase = d.cases.get(name);
+    assert.equal(dCase.status, cCase.status, `${profile}/${name}: status mismatch`);
+    assert.equal(dCase.bytes, cCase.bytes, `${profile}/${name}: byte count mismatch`);
+    const unsupported = name.startsWith('unsupported-');
+    const fault = [
+      'stale-after-munmap', 'stale-after-mremap', 'mprotect-prot-none-input',
+      'mprotect-cross-page-input-fault', 'mprotect-readonly-result',
+    ].includes(name);
+    assert.equal(dCase.fast, unsupported ? 3 : (fault ? 1 : 0),
+      `${profile}/${name}: wrong pre-fallback result`);
+    assert.equal(dCase.fallback, unsupported ? 1 : 0,
+      `${profile}/${name}: unexpected native x86 fallback`);
+    if (cCase.wire)
+      assert.deepEqual(dCase.wire, cCase.wire,
+        `${profile}/${name}: C/D byte output differs`);
+    else
+      assert.equal(dCase.wire, null);
+    if (unsupported) {
+      assert.equal(dCase.hits, 1, `${profile}/${name}: thunk not reached`);
+      assert.equal(dCase.unchangedBeforeFallback, 1,
+        `${profile}/${name}: fallback began after a visible side effect`);
+      assert.equal(cCase.fallback, 1);
+    } else if (!fault) {
+      assert.equal(dCase.hits, 1, `${profile}/${name}: thunk not reached`);
+      assert.equal(dCase.fallback, 0,
+        `${profile}/${name}: supported call silently fell through to x86`);
+      assert.equal(cCase.fallback, 0,
+        `${profile}/${name}: checked call unexpectedly fell through to x86`);
+    } else {
+      assert.ok(dCase.hits === 0 || dCase.hits === 1,
+        `${profile}/${name}: invalid partial guest hit count`);
+      assert.equal(dCase.fallback, 0,
+        `${profile}/${name}: fault incorrectly fell through to x86`);
+      assert.equal(cCase.fallback, 0,
+        `${profile}/${name}: fault incorrectly fell through to x86`);
+    }
+  }
+
+  const cSummary = parseSummary(cText, 'c', profile);
+  const dSummary = parseSummary(dText, 'd', profile);
+  const cEvents = parseEvents(cText, 'c', profile);
+  const dEvents = parseEvents(dText, 'd', profile);
+  const cExpectedFaults = assertExpectedFaults(cText, cEvents, 'checked', profile);
+  const dExpectedFaults = assertExpectedFaults(dText, dEvents, 'inline', profile);
+  const warmNoncontiguous = assertWarmNoncontiguousHits(dText, dEvents, profile);
+  const cSmc = assertCodePageWrite(cText, cEvents, 'c', profile);
+  const dSmc = assertCodePageWrite(dText, dEvents, 'd', profile);
+  const layoutLine = dText.split('\n').find((line) =>
+    line.startsWith(`KWFEX_INLINE_LAYOUT profile=${profile} `));
+  assert.ok(layoutLine, `${profile}: build-derived layout missing`);
+  const layout = JSON.parse(layoutLine.slice(
+    `KWFEX_INLINE_LAYOUT profile=${profile} `.length));
+  assert.equal(layout.pointer_bits, profile === 'up64' ? '64' : '32');
+  assert.equal(layout.cpu_index_width, layout.pointer_bits);
+  assert.equal(layout.backing_memory_type,
+    profile === 'up64' ? 'memory64' : 'wasm32');
+  assert.equal(layout.abi, '10');
+  assert.equal(layout.tlb_entry_bytes, '16');
+  assert.equal(layout.tag_offset, '0');
+  assert.equal(layout.add_offset, '8');
+  assert.equal(layout.dtlb_entries, '16384');
+  assert.equal(layout.page_shift, '12');
+  assert.equal(BigInt(layout.tlb_r_offset),
+    BigInt(layout.cpu_priv_offset) + BigInt(layout.tlb_r_priv_offset));
+  assert.equal(BigInt(layout.tlb_w_offset),
+    BigInt(layout.cpu_priv_offset) + BigInt(layout.tlb_w_priv_offset));
+
+  const cs = cSummary.stats;
+  const ds = dSummary.stats;
+  assert.ok(Number(cs.dispatchCompleted) > 0 && Number(ds.dispatchCompleted) > 0);
+  assert.ok(Number(cs.checkedTransportCalls) > 0 && Number(ds.checkedTransportCalls) > 0);
+  assert.ok(Number(ds.tlbValid) > 0, `${profile}: D never validated its current CPU TLB binding`);
+  assert.equal(Number(ds.tlbInvalid), 0, `${profile}: D binding failed closed to C`);
+  assert.deepEqual(ds.bindingReasons, {}, `${profile}: D binding reported rejection reasons`);
+  assert.ok(BigInt(ds.readHits) > 0n, `${profile}: no direct read hits`);
+  assert.ok(BigInt(ds.writeHits) > 0n, `${profile}: no direct write hits`);
+  assert.ok(BigInt(ds.slowFills) > 0n, `${profile}: no checked cold fills`);
+  assert.ok(BigInt(ds.crossPageOps) > 0n, `${profile}: no cross-page slow edges`);
+  assert.equal(BigInt(ds.overflowFaults), 0n, `${profile}: unexpected VA overflow`);
+  assert.ok(Number(cs.guestAccessImports) > Number(ds.guestAccessImports),
+    `${profile}: D did not reduce per-access checked imports`);
+  assert.ok(Number(ds.requiredPageFaults) > 0,
+    `${profile}: no required fault reached the Linux restart path`);
+  assert.ok(Number(ds.codeFlagWitnesses) > 0,
+    `${profile}: no live code-flagged page was observed`);
+  assert.ok(Number(ds.codeSlowWriteWitnesses) > 0,
+    `${profile}: no code-marked write was observed on the checked slow path`);
+  assert.equal(Number(ds.codeFlagDirectWriteViolations), 0,
+    `${profile}: code-marked write reached the inline store path`);
+  assert.ok(dEvents.every((event) => event.binding?.allowed === true &&
+    event.binding.backing_memory64 === (profile === 'up64') &&
+    event.binding.backing_shared === Boolean(layout.backing_shared)),
+  `${profile}: one or more D dispatches lacked a live current-CPU memory binding`);
+
+  const highVa = markerVa(cText,
+    'KWFEX_FT_HIGH_ALIAS_COLD arm=checked ', 'regions_va');
+  const cowVa = markerVa(cText,
+    'KWFEX_INLINE_COW_RESTART arm=checked ', 'result_va');
+  const dHighVa = markerVa(dText,
+    'KWFEX_FT_HIGH_ALIAS_COLD arm=inline ', 'regions_va');
+  const dCowVa = markerVa(dText,
+    'KWFEX_INLINE_COW_RESTART arm=inline ', 'result_va');
+  const highRestart = assertRestart(cEvents, (event) =>
+    event.args[5] === highVa, `${profile}/high-alias`, 0, highVa);
+  const cowRestart = assertRestart(cEvents, (event) =>
+    event.result_va === cowVa, `${profile}/fork-COW`, 1, cowVa);
+  const dHighRestart = assertRestart(dEvents, (event) =>
+    event.args[5] === dHighVa, `${profile}/D high-alias`, 0, dHighVa);
+  const dCowRestart = assertRestart(dEvents, (event) =>
+    event.result_va === dCowVa, `${profile}/D fork-COW`, 1, dCowVa);
+
+  const cGuestSummaryLine = cText.split('\n').find((line) =>
+    line.startsWith('KWFEX_FT_SUMMARY arm=checked '));
+  const dGuestSummaryLine = dText.split('\n').find((line) =>
+    line.startsWith('KWFEX_FT_SUMMARY arm=inline '));
+  assert.ok(cGuestSummaryLine && dGuestSummaryLine,
+    `${profile}: guest transport summary missing`);
+  const summaryPattern = /KWFEX_FT_SUMMARY arm=\w+ calls=(\d+) fallback=(\d+) hits=(\d+) reads=(\d+) faults=(\d+) writes=(\d+) read_bytes=(\d+) write_bytes=(\d+) high_va=(0x[0-9a-f]+) manual_demand_retries=(\d+)/;
+  const cGuest = cGuestSummaryLine.match(summaryPattern);
+  const dGuest = dGuestSummaryLine.match(summaryPattern);
+  assert.ok(cGuest && dGuest, `${profile}: malformed guest transport summary`);
+  assert.equal(Number(cGuest[2]), 3,
+    `${profile}: C used fallback outside the unsupported controls`);
+  assert.equal(Number(dGuest[2]), 3,
+    `${profile}: D used fallback outside the unsupported controls`);
+  assert.ok(Number(cGuest[3]) > 0 && Number(dGuest[3]) > 0,
+    `${profile}: transport summary contains no completed calls`);
+  assert.equal(cGuest[9], '0x8000000000');
+  assert.equal(dGuest[9], '0x8000000000');
+  assert.equal(Number(cGuest[10]), 0, `${profile}: manual retry occurred in C`);
+  assert.equal(Number(dGuest[10]), 0, `${profile}: manual retry occurred in D`);
+
+  const cases = Object.fromEntries([...c.cases].map(([name, value]) => [name, {
+    status: value.status,
+    bytes: value.bytes,
+    sha256: value.wire ? createHash('sha256').update(value.wire).digest('hex') : null,
+    fallback: value.fallback,
+  }]));
+  const result = {
+    profile,
+    halt: { code: 0, kind: 'halt', reason: 'halt' },
+    layout,
+    noncontiguousPages: c.pfn,
+    moduleSha256: { c: cSummary.moduleSha256, d: dSummary.moduleSha256 },
+    counters: { c: cs, d: ds },
+    restartProof: {
+      highAliasRead: { checked: highRestart, inline: dHighRestart },
+      forkCowWrite: { checked: cowRestart, inline: dCowRestart },
+    },
+    exactFaultCases: { checked: cExpectedFaults, inline: dExpectedFaults },
+    smcCodeFlagWrite: { checked: cSmc, inline: dSmc },
+    warmNoncontiguousHits: warmNoncontiguous,
+    cases,
+    guestSummary: { checked: cGuest, inline: dGuest },
+    timings: {
+      checked: [...cText.matchAll(/KWFEX_FT_TIMING arm=checked op=([^ ]+) iterations=(\d+) elapsed_ns=(\d+) bytes=(\d+) read_bytes=(\d+) write_bytes=(\d+)/g)]
+        .map((m) => ({ op: m[1], iterations: Number(m[2]), elapsedNs: Number(m[3]), bytes: Number(m[4]), readBytes: Number(m[5]), writeBytes: Number(m[6]) })),
+      inline: [...dText.matchAll(/KWFEX_FT_TIMING arm=inline op=([^ ]+) iterations=(\d+) elapsed_ns=(\d+) bytes=(\d+) read_bytes=(\d+) write_bytes=(\d+)/g)]
+        .map((m) => ({ op: m[1], iterations: Number(m[2]), elapsedNs: Number(m[3]), bytes: Number(m[4]), readBytes: Number(m[5]), writeBytes: Number(m[6]) })),
+    },
+    events: { checked: cEvents, inline: dEvents },
+  };
+  assert.equal(result.timings.checked.length, 2, `${profile}: C timing records missing`);
+  assert.equal(result.timings.inline.length, 2, `${profile}: D timing records missing`);
+  return result;
+}
+
+const profiles = [
+  parseProfile('up64', c64Path, d64Path),
+  parseProfile('up32', c32Path, d32Path),
+];
+const trace = {
+  schema: 'kwfex-c-vs-d-live-trace/v1',
+  pins: {
+    unkernel: '242405bba3ba617b63044c03e6d7d8ce53bf82f1',
+    checkedRewrite: '0edab6353ebd22477ebb108de4b6d5d0e436b138',
+    z3Head: '55f52703159e834e1b75fb46b466b9589bb4ba1d',
+    z3Run: '52896172213',
+    z3RunMerge: '44f1ee985e1b4ea476128db22da188dde3d904c1',
+    z3AdapterRun: '52896172260',
+    z3Artifact: '18301453900',
+    z3ArtifactSha256: 'cac1b8533cf72b296208c55caf233319e68c7adcb7a6d22aed93f691bf38a75e',
+  },
+  profiles,
+};
+writeFileSync(tracePath, `${JSON.stringify(trace, null, 2)}\n`);
+for (const profile of profiles) {
+  const { c, d } = profile.counters;
+  console.log(`KWFEX_C_VS_D_PROFILE_PASS profile=${profile.profile} C_guest_access_imports=${c.guestAccessImports} D_guest_access_imports=${d.guestAccessImports} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_slow_fills=${d.slowFills} D_cross_page=${d.crossPageOps} D_faults=${d.requiredPageFaults} layout=${profile.layout.pointer_bits}-bit halt=0`);
+  console.log(`KWFEX_INLINE_NONCONTIG_HITS profile=${profile.profile} D_read_hits=${profile.warmNoncontiguousHits.inline.read_hits} D_write_hits=${profile.warmNoncontiguousHits.inline.write_hits} dispatch=${profile.warmNoncontiguousHits.dispatch_ordinal} guest_access_imports=${profile.warmNoncontiguousHits.guest_access_imports}`);
+}
+console.log(`KWFEX_C_VS_D_LIVE_PASS profiles=2 trace=${tracePath}`);

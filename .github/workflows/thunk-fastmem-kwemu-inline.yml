@@ -1,0 +1,365 @@
+# SPDX-License-Identifier: MIT
+name: kwemu current-CPU inline FastMem C/D live (C2)
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/fastmem-fex/kwemu-inline/**'
+      - '.github/workflows/thunk-fastmem-kwemu-inline.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: thunk-fastmem-kwemu-inline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  live-c-d:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      JOBS: '3'
+      BINARYEN_CORES: '2'
+      UNKERNEL_PIN: '242405bba3ba617b63044c03e6d7d8ce53bf82f1'
+      PR96_PIN: '68c381dad47320701a1bb7d0bb6f439f4e0dc3b0'
+      TOOLING_PIN: '7ea1185f44b91742163440ef03e5a167420c6adb'
+      Z3_PR_HEAD_PIN: '55f52703159e834e1b75fb46b466b9589bb4ba1d'
+      Z3_RUN_PIN: '52896172213'
+      Z3_RUN_MERGE_PIN: '44f1ee985e1b4ea476128db22da188dde3d904c1'
+      Z3_ADAPTER_RUN_PIN: '52896172260'
+      Z3_ARTIFACT_ID: '18301453900'
+      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-23108ff2e158414a4315ead8b10e49e9bf821c97'
+      Z3_ARTIFACT_DIGEST: 'sha256:cac1b8533cf72b296208c55caf233319e68c7adcb7a6d22aed93f691bf38a75e'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 68c381dad47320701a1bb7d0bb6f439f4e0dc3b0
+          path: vendor/pr96
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 7ea1185f44b91742163440ef03e5a167420c6adb
+          path: tooling
+          sparse-checkout: |
+            upstream.lock
+            upstream/build-cpu.sh
+            upstream/link.sh
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.16.0'
+      - name: Verify frozen #86, #96 and Z3 D inputs
+        timeout-minutes: 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p results inputs
+          test "$(git -C vendor/unkernel rev-parse HEAD)" = "$UNKERNEL_PIN"
+          test "$(git -C vendor/pr96 rev-parse HEAD)" = "$PR96_PIN"
+          test "$(git -C tooling rev-parse HEAD)" = "$TOOLING_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/52771126678" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN" \
+            --jq '.head_sha' | grep -Fx "$Z3_RUN_MERGE_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_ADAPTER_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN" \
+            --jq '.pull_requests[] | select(.number == 115) | .head.sha' |
+            grep -Fx "$Z3_PR_HEAD_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN/artifacts" \
+            --jq '.artifacts[] | select(.id == 18301453900 and .name == "thunk-fastmem-inline-23108ff2e158414a4315ead8b10e49e9bf821c97") | .digest' |
+            grep -Fx 'sha256:cac1b8533cf72b296208c55caf233319e68c7adcb7a6d22aed93f691bf38a75e'
+          gh api "repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts" \
+            --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a") | .id' |
+            grep -Fx '18250663215'
+          printf '%s\n' \
+            "unkernel=$UNKERNEL_PIN" "pr96=$PR96_PIN" \
+            "tooling=$TOOLING_PIN" \
+            'stock_run=52771126678' 'stock_artifact=18250663215' \
+            "z3_pr_head=$Z3_PR_HEAD_PIN" "z3_run=$Z3_RUN_PIN" \
+            "z3_run_merge=$Z3_RUN_MERGE_PIN" \
+            "z3_adapter_run=$Z3_ADAPTER_RUN_PIN" \
+            "z3_artifact_id=$Z3_ARTIFACT_ID" \
+            "z3_artifact_name=$Z3_ARTIFACT_NAME" \
+            "z3_artifact_digest=$Z3_ARTIFACT_DIGEST" > results/input-pins.txt
+          cat results/input-pins.txt
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52896172213'
+          name: thunk-fastmem-inline-23108ff2e158414a4315ead8b10e49e9bf821c97
+          path: inputs/z3
+      - name: Verify pinned kernels and transformed C/D modules
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          grep -Fx 'profile=up' inputs/stock/build.txt
+          grep -Fx 'abi=10' inputs/stock/build.txt
+          grep -Fx "unkernel=$UNKERNEL_PIN" inputs/stock/build.txt
+          (cd inputs/stock && sha256sum -c <<'SUMS'
+          c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3  kernel32.wasm
+          53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  kernel64.wasm
+          SUMS
+          )
+          test -s inputs/z3/out/pr92_raw.wasm
+          test -s inputs/z3/out/pr92_mode_c.wasm
+          test -s inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
+          test -s inputs/z3/thunk/fastmem-fex/inline/tlb_layout_v1.json
+          test -s inputs/z3/thunk/fastmem-fex/inline/tlb_layout_up32_v1.json
+          cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
+          cp inputs/stock/kernel64.wasm results/stock-kernel64.wasm
+      - name: Install LLVM 22 and Linux image tools
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" |
+            grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22 \
+            llvm-22-dev libunwind-22-dev cmake ninja-build flex bison bc m4 \
+            binutils libelf-dev libssl-dev libxml2-dev libzstd-dev fakeroot cpio wabt
+          echo '/usr/lib/llvm-22/bin' >> "$GITHUB_PATH"
+      - name: Configure isolated source and output paths
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          {
+            echo "UNKERNEL=$RUNNER_TEMP/unkernel-fastmem-inline"
+            echo "OUT=$RUNNER_TEMP/up-fastmem-inline-output"
+            echo "TOOLCHAIN=$RUNNER_TEMP/toolchain"
+          } >> "$GITHUB_ENV"
+      - name: Build the ABI 10 adapter in a temporary pinned tree
+        timeout-minutes: 55
+        run: |
+          set -euo pipefail
+          cp -a vendor/unkernel "$UNKERNEL"
+          python3 thunk/fastmem-fex/kwemu-inline/overlay.py "$UNKERNEL"
+          prefix="$RUNNER_TEMP/kwemu-fastmem-inline-prefix"
+          mkdir -p "$prefix" "$OUT/up"
+          (cd "$UNKERNEL" && zig build -j"$JOBS" \
+            -Dkwemu-x86=true -Dkwemu-jit=true -Dkwemu-atomics=false \
+            --prefix "$prefix")
+          install -m644 "$prefix/lib/libkwemu.a" "$OUT/up/libkwfex.a"
+          install -m644 "$UNKERNEL/include/kw_emu.h" "$OUT/up/kw_emu.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
+            -Wall -Wextra -Werror -I vendor/pr96/thunk/fastmem-fex/mm \
+            -c vendor/pr96/thunk/fastmem-fex/mm/guest_service.c \
+            -o "$RUNNER_TEMP/guest_service.o"
+          llvm-ar-22 r "$OUT/up/libkwfex.a" "$RUNNER_TEMP/guest_service.o"
+          llvm-ranlib-22 "$OUT/up/libkwfex.a"
+          cat > "$OUT/up/build.txt" <<EOF
+          unkernel=$UNKERNEL_PIN
+          profile=up
+          zig=0.16.0
+          abi=10
+          x86=true
+          jit=true
+          atomics=false
+          fastmem_kwemu_inline=1
+          EOF
+          (cd "$OUT/up" && sha256sum libkwfex.a kw_emu.h build.txt > SHA256SUMS)
+          cat "$OUT/up/build.txt" "$OUT/up/SHA256SUMS"
+      - uses: actions/cache/restore@v4
+        id: linker
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: lld22-up-abi10-fastmem-inline-${{ hashFiles('vendor/unkernel/kernel/patches/llvm/*.patch', 'scripts/hybrid/prepare-lld.sh') }}
+      - name: Prepare pinned standalone linker
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          bash scripts/hybrid/prepare-lld.sh
+          mkdir -p "$UNKERNEL/vendor/toolchain"
+          ln -sfn "$TOOLCHAIN/lld22/bin" "$UNKERNEL/vendor/toolchain/bin"
+      - name: Install final-link C2 export shim
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          install -m755 thunk/fastmem-fex/kwemu-inline/wasm-ld-export-wrapper.sh \
+            "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper"
+          ln -sfn "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper" \
+            "$TOOLCHAIN/lld22/bin/wasm-ld"
+          echo "KWFEX_REAL_WASM_LD=$TOOLCHAIN/lld22/bin/lld" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@v4
+        if: steps.linker.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: ${{ steps.linker.outputs.cache-primary-key }}
+      - name: Link and verify live UP32 and UP64 kernels
+        timeout-minutes: 65
+        run: |
+          set -euo pipefail
+          host_bin="$UNKERNEL/vendor/toolchain/host-bin"
+          host_ld="$(command -v ld)"
+          host_lld="$(command -v ld.lld-22 || command -v ld.lld)"
+          host_cc="$(command -v gcc)"
+          mkdir -p "$host_bin"
+          ln -sfn "$host_ld" "$host_bin/ld"
+          ln -sfn "$host_lld" "$host_bin/ld.lld"
+          wrapper_dir="$RUNNER_TEMP/kwfex-host-tools"
+          mkdir -p "$wrapper_dir"
+          printf '#!/bin/sh\nexec %s -B%s/ "$@"\n' "$host_cc" "$host_bin" > "$wrapper_dir/gcc"
+          chmod +x "$wrapper_dir/gcc"
+          export PATH="$wrapper_dir:$host_bin:$PATH"
+          export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
+          export HOSTLD="$host_ld"
+          printf 'int main(void) { return 0; }\n' |
+            gcc -fuse-ld=lld -x c -o "$RUNNER_TEMP/hostcc-link-check" -
+          bash tooling/upstream/link.sh up
+          grep -Fx 'abi=10' "$OUT/up/build.txt"
+          grep -Fx 'profile=up' "$OUT/up/build.txt"
+          grep -Fx "unkernel=$UNKERNEL_PIN" "$OUT/up/build.txt"
+          cp "$OUT/up/kernel32.wasm" results/candidate-kernel32.wasm
+          cp "$OUT/up/kernel64.wasm" results/candidate-kernel64.wasm
+          sha256sum results/candidate-kernel*.wasm | tee results/candidate-kernel-sha256.txt
+          node thunk/fastmem-fex/kwemu-inline/verify_kernel_exports.mjs \
+            "$OUT/up/kernel32.wasm" "$OUT/up/kernel64.wasm"
+      - name: Adapt and build the pinned ABI 10 live guest
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          python3 thunk/fastmem-fex/kwemu-inline/adapt_guest_workload.py \
+            vendor/pr96 "$RUNNER_TEMP/guest_workload_c2.c"
+          build_guest() {
+            local arm="$1"
+            local app_dir="$RUNNER_TEMP/app-$arm"
+            mkdir -p "$app_dir/dev"
+            gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+              -DKWFEX_ARM="$arm" "$RUNNER_TEMP/guest_workload_c2.c" \
+              -o "$app_dir/init"
+            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/init-$arm.cpio")
+          }
+          build_guest 1
+          build_guest 2
+      - name: Boot checked C and real current-CPU inline D (UP64 first, UP32 independent)
+        timeout-minutes: 75
+        run: |
+          set -euo pipefail
+          for width in 64 32; do
+            profile="up$width"
+            c_log="results/boot-$width-checked"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=c \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/inputs/z3/out/pr92_mode_c.wasm" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-1.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$c_log.out" 2>"$c_log.err" || {
+                tail -n 100 "$c_log.out" "$c_log.err"
+                exit 1
+              }
+            cat "$c_log.err" >> "$c_log.out"
+            grep -F 'KWFEX_FT_LIVE_PASS arm=checked ' "$c_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$c_log.out"
+            grep -F "KWFEX_INLINE_HOST_SUMMARY mode=c profile=$profile " "$c_log.out"
+            echo "KWFEX_INLINE_CLOSED width=$width arm=checked code=0 kind=halt reason=halt"
+
+            if [[ "$width" == 64 ]]; then
+              layout_template="$PWD/inputs/z3/thunk/fastmem-fex/inline/tlb_layout_v1.json"
+            else
+              layout_template="$PWD/inputs/z3/thunk/fastmem-fex/inline/tlb_layout_up32_v1.json"
+            fi
+            node thunk/fastmem-fex/kwemu-inline/emit_profile.mjs \
+              "$profile" "$c_log.out" "$OUT/up/kernel$width.wasm" \
+              "$PWD/inputs/z3/out/pr92_raw.wasm" \
+              "$PWD/inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs" \
+              "$layout_template" "$RUNNER_TEMP/emitted-$profile" |
+              tee "results/layout-$profile.txt"
+            cp "$RUNNER_TEMP/emitted-$profile/pr92_mode_c.wasm" \
+              "results/pr92_mode_c-$profile.wasm"
+            cp "$RUNNER_TEMP/emitted-$profile/pr92_mode_d.wasm" \
+              "results/pr92_mode_d-$profile.wasm"
+            cp "$RUNNER_TEMP/emitted-$profile/inline-report.json" \
+              "results/inline-report-$profile.json"
+            cp "$RUNNER_TEMP/emitted-$profile/layout-attestation.json" \
+              "results/layout-attestation-$profile.json"
+            if [[ "$width" == 64 ]]; then
+              cmp "$PWD/inputs/z3/out/pr92_mode_c.wasm" \
+                "results/pr92_mode_c-$profile.wasm"
+            fi
+            wasm-validate --enable-memory64 --enable-multi-memory \
+              "results/pr92_mode_c-$profile.wasm"
+            if [[ "$width" == 64 ]]; then
+              wasm-validate --enable-memory64 --enable-multi-memory \
+                "results/pr92_mode_d-$profile.wasm"
+            else
+              wasm-validate --enable-multi-memory "results/pr92_mode_d-$profile.wasm"
+            fi
+
+            d_log="results/boot-$width-inline"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-$profile.wasm" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-2.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$d_log.out" 2>"$d_log.err" || {
+                tail -n 100 "$d_log.out" "$d_log.err"
+                exit 1
+              }
+            cat "$d_log.err" >> "$d_log.out"
+            grep -F 'KWFEX_FT_LIVE_PASS arm=inline ' "$d_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$d_log.out"
+            grep -F "KWFEX_INLINE_HOST_SUMMARY mode=d profile=$profile " "$d_log.out"
+            echo "KWFEX_INLINE_CLOSED width=$width arm=inline code=0 kind=halt reason=halt"
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_live.mjs \
+            results/boot-64-checked.out results/boot-64-inline.out \
+            results/boot-32-checked.out results/boot-32-inline.out \
+            results/c-vs-d-trace.json | tee results/c-vs-d-summary.txt
+          cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          sha256sum inputs/stock/kernel*.wasm inputs/z3/out/pr92_raw.wasm \
+            inputs/z3/out/pr92_mode_c.wasm results/pr92_mode_c-*.wasm \
+            results/pr92_mode_d-*.wasm results/candidate-kernel*.wasm \
+            > results/all-kernel-module-sha256.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kwemu-inline-c-d-${{ github.sha }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: error
