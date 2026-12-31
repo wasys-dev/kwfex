@@ -227,21 +227,24 @@ function layoutValue(kernel, index) {
 
 function readLayout(kernel, memory) {
   const fields = [
-    'pointer_bits', 'st_bytes', 'st_m_offset', 'cpu_bytes', 'cpu_priv_offset',
+    'adapter_pointer_bits', 'st_bytes', 'st_m_offset', 'cpu_bytes', 'cpu_priv_offset',
     'tlb_r_offset', 'tlb_w_offset', 'tlb_entry_bytes', 'tag_offset',
     'add_offset', 'dtlb_entries', 'invalid_tag', 'code_flag', 'page_shift',
     'abi', 'tlb_r_priv_offset', 'tlb_w_priv_offset',
   ];
   const values = Object.fromEntries(fields.map((name, index) =>
     [name, layoutValue(kernel, index).toString()]));
-  values.cpu_index_width = values.pointer_bits;
+  // The export describes the adapter's Zig usize, not the backing-memory
+  // index width. UP32/UP64 memory width is separately checked against the
+  // pinned kernel Wasm sections by emit_profile.mjs.
+  assert.ok(values.adapter_pointer_bits === '32' || values.adapter_pointer_bits === '64',
+    `${profile}: unsupported adapter pointer width`);
+  values.backing_memory_bits = profile === 'up64' ? '64' : '32';
+  values.cpu_index_width = values.backing_memory_bits;
   values.backing_memory_type = profile === 'up64' ? 'memory64' : 'wasm32';
   values.backing_shared = typeof SharedArrayBuffer !== 'undefined' &&
     memory.buffer instanceof SharedArrayBuffer;
   values.backing_current_bytes = BigInt(memory.buffer.byteLength).toString();
-  const expectedBits = profile === 'up64' ? '64' : '32';
-  assert.equal(values.pointer_bits, expectedBits,
-    `${profile}: build-derived pointer width mismatch`);
   assert.equal(values.abi, '10', `${profile}: ABI 10 layout required`);
   assert.equal(values.tlb_entry_bytes, '16');
   assert.equal(values.tag_offset, '0');
@@ -536,6 +539,8 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
     const codeByteVa = smokeVa + 512n;
     if (codeByteVa > 0xffffffffffffffffn - 16n)
       return packed(2, 0);
+    assert.equal(codeByteVa >> 12n, (codeByteVa + 15n) >> 12n,
+      'SMC witness write sequence must stay in the marked page');
     const codeByteWriteHitsBefore = u64(bodyExports.kwfex_inline_stats(1));
     const codeByteSlowBefore = u64(bodyExports.kwfex_inline_stats(3));
     const smcStatus = bodyExports.kwfex_ft_guestva_store_smoke(
@@ -551,6 +556,12 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
     const codeFlagAfterCodeByte =
       (writeTagAfterCodeByte & codeFlag) !== 0n &&
       (writeTagAfterCodeByte & (codeFlag - 1n)) === (codeByteVa >> 12n);
+    // The pinned #92 helper performs four stores in this order: u8 at +0,
+    // then u16/u32/u64 at +2/+4/+8. A correct first u8 slow-path write may
+    // retire the page marker; the three later operations can then be D hits.
+    // Accept only the two safe outcomes: the first u8 takes the checked slow
+    // path and retires the marker (1 slow + 3 later hits), or all four stores
+    // remain checked while the marker is retained. Any mixed count fails.
     const smokeWriteHitsBefore = u64(bodyExports.kwfex_inline_stats(1));
     const smokeSlowBefore = u64(bodyExports.kwfex_inline_stats(3));
     const smokeStatus = bodyExports.kwfex_ft_guestva_store_smoke(
@@ -563,7 +574,11 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
     const postCodeByteSmokeSlowDelta = u64(
       u64(bodyExports.kwfex_inline_stats(3)) - smokeSlowBefore);
     stats.codeFlagWitnesses++;
-    if (codeByteDirectWriteDelta !== 0n ||
+    const markerRetiredOnFirstStore = !codeFlagAfterCodeByte &&
+      codeByteSlowDelta === 1n && codeByteDirectWriteDelta === 3n;
+    const markerRetainedForSequence = codeFlagAfterCodeByte &&
+      codeByteSlowDelta === 4n && codeByteDirectWriteDelta === 0n;
+    if ((!markerRetiredOnFirstStore && !markerRetainedForSequence) ||
         (codeFlagAfterCodeByte && postCodeByteSmokeDirectWriteDelta !== 0n))
       stats.codeFlagDirectWriteViolations++;
     if (codeByteSlowDelta > 0n) stats.codeSlowWriteWitnesses++;
@@ -574,10 +589,12 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
       code_byte_va: `0x${codeByteVa.toString(16)}`,
       code_byte_written: true,
       code_marked_before_code_byte_write: true,
-      code_byte_slow_delta: codeByteSlowDelta.toString(),
-      code_byte_direct_write_hit_delta: codeByteDirectWriteDelta.toString(),
-      code_flag_after_code_byte_write: codeFlagAfterCodeByte,
-      tag_after_code_byte_write: writeTagAfterCodeByte.toString(),
+      code_byte_store_sequence: 'u8@+0,u16@+2,u32@+4,u64@+8',
+      code_byte_store_sequence_count: '4',
+      code_byte_store_sequence_slow_delta: codeByteSlowDelta.toString(),
+      code_byte_store_sequence_direct_write_hit_delta: codeByteDirectWriteDelta.toString(),
+      code_flag_after_store_sequence: codeFlagAfterCodeByte,
+      tag_after_store_sequence: writeTagAfterCodeByte.toString(),
       post_code_byte_smoke_direct_write_hit_delta:
         postCodeByteSmokeDirectWriteDelta.toString(),
       post_code_byte_smoke_slow_delta: postCodeByteSmokeSlowDelta.toString(),

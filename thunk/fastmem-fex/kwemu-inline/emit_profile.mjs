@@ -207,7 +207,8 @@ const prefix = `KWFEX_INLINE_LAYOUT profile=${profile} `;
 const layoutLine = log.split('\n').find((line) => line.startsWith(prefix));
 assert.ok(layoutLine, `${profile}: C bootstrap did not emit build layout`);
 const cpuLayout = JSON.parse(layoutLine.slice(prefix.length));
-assert.equal(cpuLayout.pointer_bits, profile === 'up64' ? '64' : '32');
+assert.ok(cpuLayout.adapter_pointer_bits === '32' || cpuLayout.adapter_pointer_bits === '64',
+  `${profile}: unsupported adapter pointer width`);
 assert.equal(cpuLayout.abi, '10');
 assert.equal(cpuLayout.dtlb_entries, '16384');
 assert.equal(cpuLayout.page_shift, '12');
@@ -215,6 +216,14 @@ assert.equal(cpuLayout.page_shift, '12');
 const kernel = parseWasm(readFileSync(kernelPath), 'kernel');
 const { memory: kernelMemory, source: kernelMemorySource } = kernelBackingMemory(kernel);
 assert.equal(kernelMemory.memory64, profile === 'up64', `${profile}: kernel memory width mismatch`);
+const kernelMemoryBits = kernelMemory.memory64 ? 64 : 32;
+assert.equal(cpuLayout.backing_memory_type,
+  kernelMemory.memory64 ? 'memory64' : 'wasm32',
+  `${profile}: runtime backing-memory type differs from pinned kernel`);
+assert.equal(cpuLayout.backing_memory_bits, String(kernelMemoryBits),
+  `${profile}: runtime layout width differs from pinned kernel memory`);
+assert.equal(cpuLayout.cpu_index_width, String(kernelMemoryBits),
+  `${profile}: runtime CPU index width differs from pinned kernel memory`);
 assert.equal(Boolean(cpuLayout.backing_shared), kernelMemory.shared,
   `${profile}: runtime kernel memory sharedness differs from the pinned Wasm binary`);
 
@@ -224,6 +233,10 @@ assert.equal(template.unkernelPin,
   `${profile}: Z3 layout template targets another unkernel build`);
 assert.equal(template.profile, profile,
   `${profile}: Z3 layout template profile mismatch`);
+assert.equal(template.backingMemType, kernelMemory.memory64 ? 'memory64' : 'wasm32',
+  `${profile}: pinned Z3 backing-memory width differs from kernel`);
+assert.equal(template.cpuIndexWidth, kernelMemoryBits,
+  `${profile}: pinned Z3 CPU index width differs from kernel`);
 assert.equal(template.pageShift, 12, `${profile}: unexpected template page shift`);
 assert.equal(template.dtlbEntries, 16384,
   `${profile}: unexpected template TLB entry count`);
@@ -239,7 +252,7 @@ const layout = {
   backing_min_pages: kernelMemory.min.toString(),
   backing_max_pages: kernelMemory.max === null ? null : kernelMemory.max.toString(),
   vaWidth: 64,
-  cpuIndexWidth: Number(cpuLayout.pointer_bits),
+  cpuIndexWidth: kernelMemoryBits,
   pageShift: Number(cpuLayout.page_shift),
 };
 

@@ -342,6 +342,7 @@ jobs:
             grep -F 'KWFEX_FT_LIVE_PASS arm=inline ' "$d_log.out"
             grep -F 'kernel exited: halt (code 0)' "$d_log.out"
             grep -F "KWFEX_INLINE_HOST_SUMMARY mode=d profile=$profile " "$d_log.out"
+            grep -F "KWFEX_INLINE_SMC_CODEFLAG_WITNESS mode=d profile=$profile " "$d_log.out"
             echo "KWFEX_INLINE_CLOSED width=$width arm=inline code=0 kind=halt reason=halt"
           done
           node thunk/fastmem-fex/kwemu-inline/verify_live.mjs \

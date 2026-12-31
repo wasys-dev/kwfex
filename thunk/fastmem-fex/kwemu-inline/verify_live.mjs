@@ -170,6 +170,8 @@ function assertCodePageWrite(text, events, mode, profile) {
     'witness did not commit the executable byte');
   assert.equal(BigInt(event.smc_witness.code_byte_va), codeVa,
     'write witness addressed another code byte');
+  assert.equal((codeVa + 15n) >> 12n, pageVa >> 12n,
+    `${profile}/${mode}: pinned code-byte store sequence crosses a page`);
   if (mode === 'd') {
     const codeFlag = 1n << 63n;
     const tagBeforeCodeByteWrite = BigInt(event.smc_witness.tag);
@@ -179,19 +181,28 @@ function assertCodePageWrite(text, events, mode, profile) {
       profile + ': pre-write code marker referred to another page');
     assert.equal(event.smc_witness.code_marked_before_code_byte_write, true,
       `${profile}: code flag was not attested before the executable-byte store`);
-    assert.ok(BigInt(event.smc_witness.code_byte_slow_delta) > 0n,
-      `${profile}: code-marked write did not route through the checked slow path`);
-    assert.equal(BigInt(event.smc_witness.code_byte_direct_write_hit_delta), 0n,
-      `${profile}: code-marked write took an inline D write hit`);
-    const tagAfterCodeByteWrite = BigInt(event.smc_witness.tag_after_code_byte_write);
+    assert.equal(event.smc_witness.code_byte_store_sequence,
+      'u8@+0,u16@+2,u32@+4,u64@+8',
+      `${profile}: SMC witness does not describe the pinned four-store sequence`);
+    assert.equal(event.smc_witness.code_byte_store_sequence_count, '4');
+    const codeStoreSlow = BigInt(event.smc_witness.code_byte_store_sequence_slow_delta);
+    const sequenceDirect = BigInt(
+      event.smc_witness.code_byte_store_sequence_direct_write_hit_delta);
+    const tagAfterCodeByteWrite = BigInt(event.smc_witness.tag_after_store_sequence);
     const codeFlagStillMarksPage =
       (tagAfterCodeByteWrite & codeFlag) !== 0n &&
       (tagAfterCodeByteWrite & (codeFlag - 1n)) === pageVa >> 12n;
-    assert.equal(event.smc_witness.code_flag_after_code_byte_write,
+    assert.equal(event.smc_witness.code_flag_after_store_sequence,
       codeFlagStillMarksPage,
-      'post-write code marker attestation disagrees with its TLB tag');
+      'post-sequence code marker attestation disagrees with its TLB tag');
+    const retiredByFirstU8 = !codeFlagStillMarksPage &&
+      codeStoreSlow === 1n && sequenceDirect === 3n;
+    const retainedForAllStores = codeFlagStillMarksPage &&
+      codeStoreSlow === 4n && sequenceDirect === 0n;
+    assert.ok(retiredByFirstU8 || retainedForAllStores,
+      `${profile}: code-page store sequence did not preserve the per-store SMC gate`);
     if (BigInt(event.smc_witness.post_code_byte_smoke_direct_write_hit_delta) > 0n)
-      assert.equal(event.smc_witness.code_flag_after_code_byte_write, false,
+      assert.equal(event.smc_witness.code_flag_after_store_sequence, false,
         `${profile}: later ordinary write hit D while the code marker remained set`);
   }
   return { codeVa: codeVa.toString(), pageVa: pageVa.toString(),
@@ -308,8 +319,10 @@ function parseProfile(profile, cPath, dPath) {
   assert.ok(layoutLine, `${profile}: build-derived layout missing`);
   const layout = JSON.parse(layoutLine.slice(
     `KWFEX_INLINE_LAYOUT profile=${profile} `.length));
-  assert.equal(layout.pointer_bits, profile === 'up64' ? '64' : '32');
-  assert.equal(layout.cpu_index_width, layout.pointer_bits);
+  assert.ok(layout.adapter_pointer_bits === '32' || layout.adapter_pointer_bits === '64',
+    `${profile}: unsupported adapter pointer width`);
+  assert.equal(layout.backing_memory_bits, profile === 'up64' ? '64' : '32');
+  assert.equal(layout.cpu_index_width, layout.backing_memory_bits);
   assert.equal(layout.backing_memory_type,
     profile === 'up64' ? 'memory64' : 'wasm32');
   assert.equal(layout.abi, '10');
@@ -444,7 +457,7 @@ const trace = {
 writeFileSync(tracePath, `${JSON.stringify(trace, null, 2)}\n`);
 for (const profile of profiles) {
   const { c, d } = profile.counters;
-  console.log(`KWFEX_C_VS_D_PROFILE_PASS profile=${profile.profile} C_guest_access_imports=${c.guestAccessImports} D_guest_access_imports=${d.guestAccessImports} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_slow_fills=${d.slowFills} D_cross_page=${d.crossPageOps} D_faults=${d.requiredPageFaults} layout=${profile.layout.pointer_bits}-bit halt=0`);
+  console.log(`KWFEX_C_VS_D_PROFILE_PASS profile=${profile.profile} C_guest_access_imports=${c.guestAccessImports} D_guest_access_imports=${d.guestAccessImports} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_slow_fills=${d.slowFills} D_cross_page=${d.crossPageOps} D_faults=${d.requiredPageFaults} backing_memory_bits=${profile.layout.backing_memory_bits} adapter_pointer_bits=${profile.layout.adapter_pointer_bits} halt=0`);
   console.log(`KWFEX_INLINE_NONCONTIG_HITS profile=${profile.profile} D_read_hits=${profile.warmNoncontiguousHits.inline.read_hits} D_write_hits=${profile.warmNoncontiguousHits.inline.write_hits} dispatch=${profile.warmNoncontiguousHits.dispatch_ordinal} guest_access_imports=${profile.warmNoncontiguousHits.guest_access_imports}`);
 }
 console.log(`KWFEX_C_VS_D_LIVE_PASS profiles=2 trace=${tracePath}`);
