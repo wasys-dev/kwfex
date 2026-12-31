@@ -4416,6 +4416,31 @@ static int32_t box_blur_5x5_32_bsc(
  *   mode 1: Emboss  [-2,-1,0; -1,1,1; 0,1,2] + 128
  *   mode 2: Sobel   |Gx| + |Gy| (L1 edge magnitude)
  * Preserves center pixel alpha byte verbatim; clamps RGB to [0, 255] via u8x16.narrow. */
+static inline v128_t conv3x3_eval_i16x8(
+    int32_t mode,
+    v128_t tl, v128_t tc, v128_t tr,
+    v128_t ml, v128_t mc, v128_t mr,
+    v128_t bl, v128_t bc, v128_t br,
+    v128_t v_5, v128_t v_128) {
+  if (mode == 0) {
+    return wasm_i16x8_sub(wasm_i16x8_mul(mc, v_5),
+        wasm_i16x8_add(wasm_i16x8_add(tc, bc), wasm_i16x8_add(ml, mr)));
+  } else if (mode == 1) {
+    const v128_t neg = wasm_i16x8_add(wasm_i16x8_shl(tl, 1), wasm_i16x8_add(tc, ml));
+    const v128_t pos = wasm_i16x8_add(wasm_i16x8_add(mc, mr),
+        wasm_i16x8_add(bc, wasm_i16x8_shl(br, 1)));
+    return wasm_i16x8_add(wasm_i16x8_sub(pos, neg), v_128);
+  } else {
+    const v128_t gx = wasm_i16x8_sub(
+        wasm_i16x8_add(tr, wasm_i16x8_add(wasm_i16x8_shl(mr, 1), br)),
+        wasm_i16x8_add(tl, wasm_i16x8_add(wasm_i16x8_shl(ml, 1), bl)));
+    const v128_t gy = wasm_i16x8_sub(
+        wasm_i16x8_add(bl, wasm_i16x8_add(wasm_i16x8_shl(bc, 1), br)),
+        wasm_i16x8_add(tl, wasm_i16x8_add(wasm_i16x8_shl(tc, 1), tr)));
+    return wasm_i16x8_add(wasm_i16x8_abs(gx), wasm_i16x8_abs(gy));
+  }
+}
+
 __attribute__((noinline))
 static int32_t convolve_3x3_sharpen_edge_32_bsc(
     uint64_t dst_va, int32_t dst_stride,
@@ -4460,38 +4485,29 @@ static int32_t convolve_3x3_sharpen_edge_32_bsc(
       const uint32_t *rt = ring[sy0 % 3];
       const uint32_t *rm = ring[sy1 % 3];
       const uint32_t *rb = ring[sy2 % 3];
-      for (int32_t x = 0; x < sw; x += 2) {
-        /* Process 2 pixels per iteration (exact 128-bit i16x8 lanes: 2 px x 4 ch). */
-        const v128_t tl = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&rt[x]));
-        const v128_t tc = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&rt[x + 1]));
-        const v128_t tr = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&rt[x + 2]));
-        const v128_t ml = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&rm[x]));
-        const v128_t mc_u8 = wasm_v128_load64_zero(&rm[x + 1]);
-        const v128_t mc = wasm_u16x8_extend_low_u8x16(mc_u8);
-        const v128_t mr = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&rm[x + 2]));
-        const v128_t bl = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&rb[x]));
-        const v128_t bc = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&rb[x + 1]));
-        const v128_t br = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(&rb[x + 2]));
-        v128_t res;
-        if (mode == 0) {
-          res = wasm_i16x8_sub(wasm_i16x8_mul(mc, v_5),
-              wasm_i16x8_add(wasm_i16x8_add(tc, bc), wasm_i16x8_add(ml, mr)));
-        } else if (mode == 1) {
-          const v128_t neg = wasm_i16x8_add(wasm_i16x8_shl(tl, 1), wasm_i16x8_add(tc, ml));
-          const v128_t pos = wasm_i16x8_add(wasm_i16x8_add(mc, mr),
-              wasm_i16x8_add(bc, wasm_i16x8_shl(br, 1)));
-          res = wasm_i16x8_add(wasm_i16x8_sub(pos, neg), v_128);
-        } else {
-          const v128_t gx = wasm_i16x8_sub(
-              wasm_i16x8_add(tr, wasm_i16x8_add(wasm_i16x8_shl(mr, 1), br)),
-              wasm_i16x8_add(tl, wasm_i16x8_add(wasm_i16x8_shl(ml, 1), bl)));
-          const v128_t gy = wasm_i16x8_sub(
-              wasm_i16x8_add(bl, wasm_i16x8_add(wasm_i16x8_shl(bc, 1), br)),
-              wasm_i16x8_add(tl, wasm_i16x8_add(wasm_i16x8_shl(tc, 1), tr)));
-          res = wasm_i16x8_add(wasm_i16x8_abs(gx), wasm_i16x8_abs(gy));
-        }
-        const v128_t packed = wasm_v128_bitselect(mc_u8, wasm_u8x16_narrow_i16x8(res, res), v_amask);
-        wasm_v128_store64_lane(&out_row[x], packed, 0);
+      for (int32_t x = 0; x < sw; x += 4) {
+        /* Process 4 pixels per iteration via full 128-bit v128 load/store (0 load64_zero/store64_lane/replace_lane). */
+        const v128_t tl_v = wasm_v128_load(&rt[x]);
+        const v128_t tc_v = wasm_v128_load(&rt[x + 1]);
+        const v128_t tr_v = wasm_v128_load(&rt[x + 2]);
+        const v128_t ml_v = wasm_v128_load(&rm[x]);
+        const v128_t mc_v = wasm_v128_load(&rm[x + 1]);
+        const v128_t mr_v = wasm_v128_load(&rm[x + 2]);
+        const v128_t bl_v = wasm_v128_load(&rb[x]);
+        const v128_t bc_v = wasm_v128_load(&rb[x + 1]);
+        const v128_t br_v = wasm_v128_load(&rb[x + 2]);
+        const v128_t res_lo = conv3x3_eval_i16x8(mode,
+            wasm_u16x8_extend_low_u8x16(tl_v), wasm_u16x8_extend_low_u8x16(tc_v), wasm_u16x8_extend_low_u8x16(tr_v),
+            wasm_u16x8_extend_low_u8x16(ml_v), wasm_u16x8_extend_low_u8x16(mc_v), wasm_u16x8_extend_low_u8x16(mr_v),
+            wasm_u16x8_extend_low_u8x16(bl_v), wasm_u16x8_extend_low_u8x16(bc_v), wasm_u16x8_extend_low_u8x16(br_v),
+            v_5, v_128);
+        const v128_t res_hi = conv3x3_eval_i16x8(mode,
+            wasm_u16x8_extend_high_u8x16(tl_v), wasm_u16x8_extend_high_u8x16(tc_v), wasm_u16x8_extend_high_u8x16(tr_v),
+            wasm_u16x8_extend_high_u8x16(ml_v), wasm_u16x8_extend_high_u8x16(mc_v), wasm_u16x8_extend_high_u8x16(mr_v),
+            wasm_u16x8_extend_high_u8x16(bl_v), wasm_u16x8_extend_high_u8x16(bc_v), wasm_u16x8_extend_high_u8x16(br_v),
+            v_5, v_128);
+        const v128_t packed = wasm_v128_bitselect(mc_v, wasm_u8x16_narrow_i16x8(res_lo, res_hi), v_amask);
+        wasm_v128_store(&out_row[x], packed);
       }
       uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride) + (uint64_t)(x0 * 4);
       const uint8_t *rp = (const uint8_t *)out_row;
