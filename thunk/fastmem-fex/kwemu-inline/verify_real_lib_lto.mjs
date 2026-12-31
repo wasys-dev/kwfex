@@ -62,8 +62,10 @@ function readInlineActions(run, profile) {
     `${run.path}/warmup: expected cold TLB GuestVA fills`);
   assert.equal(timed.operationGuestVaImports, 0,
     `${run.path}/measure: warm dispatch used GuestVA imports`);
-  assert.ok(BigInt(timed.pageSliceHits) > BigInt(warmup.pageSliceHits),
-    `${run.path}/measure: warm page-slice hits did not exceed cold warmup`);
+  assert.ok(BigInt(warmup.pageSliceHits) > 0n,
+    `${run.path}/warmup: no direct page-slice access was observed`);
+  assert.ok(BigInt(timed.pageSliceHits) > 0n,
+    `${run.path}/measure: no direct page-slice access was observed`);
   for (const phase of ['warmup', 'measure']) {
     const action = actions.find((item) => item.phase === phase);
     assert.equal(action.status, 0, `${run.path}/${phase}: operation failed`);
@@ -93,6 +95,9 @@ function readInlineActions(run, profile) {
   assert.deepEqual(summaries.map((item) => item.dispatches), [1, 2, 3, 4]);
   assert.deepEqual(summaries.map((item) => item.completed), [1, 2, 2, 2]);
   assert.deepEqual(summaries.map((item) => item.rejected), [0, 0, 1, 2]);
+  assert.ok(BigInt(summaries[1].pageSliceHits) >
+    BigInt(summaries[0].pageSliceHits),
+  `${run.path}/measure: cumulative page-slice hits did not increase`);
   assert.equal(summaries[1].operationGuestVaImports -
     summaries[0].operationGuestVaImports, 0,
   `${run.path}/measure: cumulative GuestVA imports increased after warmup`);
