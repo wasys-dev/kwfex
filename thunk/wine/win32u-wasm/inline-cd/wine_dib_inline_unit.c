@@ -1,22 +1,15 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
  * Generic GuestVA-marked Wine 11.0 DIB AlphaBlend Wasm unit for Z3 #115
- * (guestva_inline_emitter.mjs) -> Mode C (checked per-access) & Mode D
- * (inline paged FastMem with C slow edges, UP64 memory64 & UP32 wasm32).
+ * (guestva_inline_emitter.mjs) -> Mode C & Mode D (UP64/UP32, unshared,
+ * C2-ready shared backing, and --hoist-mru intra-loop TLB cache).
  *
- * Strict Address-Space Separation (GUESTVA-INLINE-1231):
- *   - Private descriptors (`kwfex_wine_dib_guest_info_v1`, `RECT`, `POINT`,
- *     `BLENDFUNCTION`, `g_wbi_req`, `g_wbi_rects`) live in private memory
- *     (`memory 0` pre-rewrite; rewritten to `memidx=1` in Mode D).
- *   - Guest pixel pointers (`dst->bits_va`, `src->bits_va`) preserve FULL
- *     64-bit GuestVA width (`uint64_t`) — NEVER narrowed to wasm32 pointers!
- *   - ALL pixel reads/writes go strictly through `__kwfex_gva_raw_load_u32`
- *     and `__kwfex_gva_raw_store_u32` (bound to real `memory64` `memidx=1`
- *     opcodes before Z3 emits C and D).
- *   - ZERO manual pixel math — all blending runs inside the verbatim-math
- *     Wine 11.0 `db11d0fe` definitions from `wine_dib_blend_guestva.inc`.
- *   - NO whole-surface contiguity requirement — every pixel translates via
- *     Z3's inline paged TLB (works across scattered noncontiguous 4 KiB pages!).
+ * Covers 5 unmodified-math Wine 11.0 (db11d0fe) primitives.c loops:
+ *   1 = blend_rects_8888 (32-bpp ARGB, u32 GuestVA load/store)
+ *   2 = blend_rects_32   (32-bpp RGB/bitfields, u32 GuestVA load/store)
+ *   3 = blend_rects_24   (24-bpp RGB, u8 dst + u32 src GuestVA)
+ *   4 = blend_rects_555  (16-bpp xRGB555, u16 dst + u32 src GuestVA)
+ *   5 = blend_rects_16   (16-bpp bitfields/565, u16 dst + u32 src GuestVA)
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -25,11 +18,15 @@
 #include "../wine_dib_guestva_boundary.h"
 
 /* Raw Memory 1 GuestVA pixel load/store markers (bound by build_raw_wine_guestva.mjs). */
+extern uint32_t __kwfex_gva_raw_load_u8(uint64_t va);
+extern uint32_t __kwfex_gva_raw_load_u16(uint64_t va);
 extern uint32_t __kwfex_gva_raw_load_u32(uint64_t va);
+extern void __kwfex_gva_raw_store_u8(uint64_t va, uint32_t val);
+extern void __kwfex_gva_raw_store_u16(uint64_t va, uint32_t val);
 extern void __kwfex_gva_raw_store_u32(uint64_t va, uint32_t val);
 
-/* Minimal Win32/Wine scalar types matching verbatim primitives.c helpers. */
 typedef uint8_t  BYTE;
+typedef uint16_t WORD;
 typedef uint32_t DWORD;
 typedef int32_t  BOOL;
 typedef int32_t  LONG;
@@ -37,6 +34,12 @@ typedef int32_t  LONG;
 #define BI_RGB       KWFEX_WINE_BI_RGB
 #define BI_BITFIELDS KWFEX_WINE_BI_BITFIELDS
 #define AC_SRC_ALPHA KWFEX_WINE_AC_SRC_ALPHA
+
+#define KWFEX_WBI_FMT_8888 UINT32_C(1)
+#define KWFEX_WBI_FMT_32   UINT32_C(2)
+#define KWFEX_WBI_FMT_24   UINT32_C(3)
+#define KWFEX_WBI_FMT_555  UINT32_C(4)
+#define KWFEX_WBI_FMT_16   UINT32_C(5)
 
 typedef struct {
   LONG left;
@@ -57,29 +60,27 @@ typedef struct {
   BYTE AlphaFormat;
 } BLENDFUNCTION;
 
-/* Reuse the canonical 80-byte private container holding nested 64-bit bits_va! */
 typedef kwfex_wine_dib_guest_info_v1 dib_info;
 
-/* Verbatim helpers + GuestVA-marker-wrapped blend_rects_8888 / blend_rects_32. */
 #include "wine_dib_blend_guestva.inc"
 
-/* Private Memory 0 request & clip-rect staging descriptors (no pixel buffers!). */
 static _Alignas(16) kwfex_wine_blend_req_v1 g_wbi_req;
 static _Alignas(16) kwfex_wine_rect_v1 g_wbi_rects[KWFEX_WINE_BLEND_MAX_RECTS];
 static uint32_t g_wbi_calls = 0u;
 static uint32_t g_wbi_last_status = KWFEX_WINE_BLEND_OK;
 
-static int validate_surface_meta(const kwfex_wine_dib_surface_v1 *s) {
+static int validate_surface_meta_bpp(const kwfex_wine_dib_surface_v1 *s, uint32_t expected_bpp) {
   if (s->width <= 0 || s->height <= 0) return 0;
-  if (s->bit_count != 32u || s->reserved != 0u) return 0;
+  if (s->bit_count != expected_bpp || s->reserved != 0u) return 0;
   if (s->compression != BI_RGB && s->compression != BI_BITFIELDS) return 0;
   if (s->red_shift > 31u || s->green_shift > 31u || s->blue_shift > 31u) return 0;
   if (s->red_len > 8u || s->green_len > 8u || s->blue_len > 8u) return 0;
   if (s->stride == 0 || s->stride == INT32_MIN) return 0;
-  if ((s->stride & 3) != 0) return 0;
+  const int32_t align_mask = (expected_bpp == 32u) ? 3 : (expected_bpp == 16u ? 1 : 0);
+  if ((s->stride & align_mask) != 0) return 0;
+  const int64_t bpp_bytes = (int64_t)(expected_bpp / 8u);
   const int64_t abs_stride = s->stride < 0 ? -(int64_t)s->stride : (int64_t)s->stride;
-  const int64_t row_bytes = (int64_t)s->width * 4;
-  if (abs_stride < row_bytes) return 0;
+  if (abs_stride < (int64_t)s->width * bpp_bytes) return 0;
   return 1;
 }
 
@@ -88,16 +89,18 @@ static int check_span_no_wrap(uint64_t va, uint64_t len) {
   return (va + (len - 1u)) >= va;
 }
 
-static int check_rect_va_bounds(
+static int check_rect_va_bounds_bpp(
     uint64_t row0_va,
     const kwfex_wine_dib_surface_v1 *s,
     int64_t l,
     int64_t t,
     int64_t r,
-    int64_t b) {
-  const uint64_t width_bytes = (uint64_t)(r - l) * 4u;
+    int64_t b,
+    uint32_t bpp) {
+  const int64_t bpp_bytes = (int64_t)(bpp / 8u);
+  const uint64_t width_bytes = (uint64_t)(r - l) * (uint64_t)bpp_bytes;
   for (int64_t y = t; y < b; ++y) {
-    const int64_t delta = y * (int64_t)s->stride + l * 4;
+    const int64_t delta = y * (int64_t)s->stride + l * bpp_bytes;
     const uint64_t line_va = row0_va + (uint64_t)delta;
     if (delta >= 0 && line_va < row0_va) return 0;
     if (delta < 0 && line_va > row0_va) return 0;
@@ -160,19 +163,18 @@ void kwfex_wbi_reset(void) {
   g_wbi_last_status = KWFEX_WINE_BLEND_OK;
 }
 
-/*
- * Primary C/D entrypoint: consumes FULL 64-bit guest VAs (dst_bits_va, src_bits_va).
- * Zero pixel buffers staged in private memory! Every pixel access translates
- * directly through Z3's inline paged TLB (Mode D) or checked resolver (Mode C).
- */
 __attribute__((visibility("default")))
-uint32_t kwfex_wbi_dispatch_req(uint64_t dst_bits_va, uint64_t src_bits_va) {
+uint32_t kwfex_wbi_dispatch_fmt_req(uint32_t fmt, uint64_t dst_bits_va, uint64_t src_bits_va) {
   const kwfex_wine_blend_req_v1 *req = &g_wbi_req;
   if (req->magic != KWFEX_WINE_BLEND_MAGIC || req->version != KWFEX_WINE_BLEND_VERSION) {
     g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
     return g_wbi_last_status;
   }
-  if (req->variant != KWFEX_WINE_DIB_BLEND_8888 && req->variant != KWFEX_WINE_DIB_BLEND_32) {
+  uint32_t dst_bpp = 0u;
+  if (fmt == KWFEX_WBI_FMT_8888 || fmt == KWFEX_WBI_FMT_32) dst_bpp = 32u;
+  else if (fmt == KWFEX_WBI_FMT_24) dst_bpp = 24u;
+  else if (fmt == KWFEX_WBI_FMT_555 || fmt == KWFEX_WBI_FMT_16) dst_bpp = 16u;
+  else {
     g_wbi_last_status = KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED;
     return g_wbi_last_status;
   }
@@ -185,7 +187,7 @@ uint32_t kwfex_wbi_dispatch_req(uint64_t dst_bits_va, uint64_t src_bits_va) {
     g_wbi_last_status = KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED;
     return g_wbi_last_status;
   }
-  if (!validate_surface_meta(&req->dst) || !validate_surface_meta(&req->src)) {
+  if (!validate_surface_meta_bpp(&req->dst, dst_bpp) || !validate_surface_meta_bpp(&req->src, 32u)) {
     g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
     return g_wbi_last_status;
   }
@@ -212,8 +214,8 @@ uint32_t kwfex_wbi_dispatch_req(uint64_t dst_bits_va, uint64_t src_bits_va) {
       g_wbi_last_status = KWFEX_WINE_BLEND_ERR_INVALID_ARG;
       return g_wbi_last_status;
     }
-    if (!check_rect_va_bounds(dst_bits_va, &req->dst, l, t, r, b) ||
-        !check_rect_va_bounds(src_bits_va, &req->src, sl, st, sr, sb)) {
+    if (!check_rect_va_bounds_bpp(dst_bits_va, &req->dst, l, t, r, b, dst_bpp) ||
+        !check_rect_va_bounds_bpp(src_bits_va, &req->src, sl, st, sr, sb, 32u)) {
       g_wbi_last_status = KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
       return g_wbi_last_status;
     }
@@ -228,24 +230,29 @@ uint32_t kwfex_wbi_dispatch_req(uint64_t dst_bits_va, uint64_t src_bits_va) {
   fill_guest_dib_info(&dst_dib, dst_bits_va, &req->dst, KWFEX_GVA_ACCESS_RW);
   fill_guest_dib_info(&src_dib, src_bits_va, &req->src, KWFEX_GVA_ACCESS_READ);
 
-  POINT off;
-  off.x = req->offset_x;
-  off.y = req->offset_y;
-
-  BLENDFUNCTION bf;
-  bf.BlendOp = req->blend_op;
-  bf.BlendFlags = req->blend_flags;
-  bf.SourceConstantAlpha = req->source_constant_alpha;
-  bf.AlphaFormat = req->alpha_format;
+  POINT off = { req->offset_x, req->offset_y };
+  BLENDFUNCTION bf = { req->blend_op, req->blend_flags, req->source_constant_alpha, req->alpha_format };
 
   g_wbi_calls++;
-  if (req->variant == KWFEX_WINE_DIB_BLEND_8888) {
+  if (fmt == KWFEX_WBI_FMT_8888) {
     blend_rects_8888(&dst_dib, (int)req->num_rects, wine_rects, &src_dib, &off, bf);
-  } else {
+  } else if (fmt == KWFEX_WBI_FMT_32) {
     blend_rects_32(&dst_dib, (int)req->num_rects, wine_rects, &src_dib, &off, bf);
+  } else if (fmt == KWFEX_WBI_FMT_24) {
+    blend_rects_24(&dst_dib, (int)req->num_rects, wine_rects, &src_dib, &off, bf);
+  } else if (fmt == KWFEX_WBI_FMT_555) {
+    blend_rects_555(&dst_dib, (int)req->num_rects, wine_rects, &src_dib, &off, bf);
+  } else {
+    blend_rects_16(&dst_dib, (int)req->num_rects, wine_rects, &src_dib, &off, bf);
   }
   g_wbi_last_status = KWFEX_WINE_BLEND_OK;
   return g_wbi_last_status;
+}
+
+/* Backwards-compatible v1 entrypoint (variant 1=8888, 2=32). */
+__attribute__((visibility("default")))
+uint32_t kwfex_wbi_dispatch_req(uint64_t dst_bits_va, uint64_t src_bits_va) {
+  return kwfex_wbi_dispatch_fmt_req(g_wbi_req.variant, dst_bits_va, src_bits_va);
 }
 
 __attribute__((used))

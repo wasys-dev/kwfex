@@ -18,7 +18,11 @@ const emitter = await import(pathToFileURL(emitterPath).href);
 const { RAW_MEM_MODULE, RAW_MEM_NAME, encSection, encStr, encU32, encVec, parseSections } = emitter;
 
 const RAW_STUBS = new Map([
+  ["__kwfex_gva_raw_load_u8",   { op: 0x2d, align: 0, offset: 0, isStore: false }],
+  ["__kwfex_gva_raw_load_u16",  { op: 0x2f, align: 1, offset: 0, isStore: false }],
   ["__kwfex_gva_raw_load_u32",  { op: 0x28, align: 2, offset: 0, isStore: false }],
+  ["__kwfex_gva_raw_store_u8",  { op: 0x3a, align: 0, offset: 0, isStore: true  }],
+  ["__kwfex_gva_raw_store_u16", { op: 0x3b, align: 1, offset: 0, isStore: true  }],
   ["__kwfex_gva_raw_store_u32", { op: 0x36, align: 2, offset: 0, isStore: true  }],
 ]);
 

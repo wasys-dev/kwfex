@@ -1,0 +1,84 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Native ground-truth oracle for all 5 unmodified Wine 11.0 (db11d0fe)
+ * blend_rects_{8888,32,24,555,16} loops emitted by
+ * extract_wine_blend_guestva.py --native.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "../kwfex_wine_win32u_abi.h"
+
+typedef uint8_t  BYTE;
+typedef uint16_t WORD;
+typedef uint32_t DWORD;
+typedef int32_t  BOOL;
+typedef int32_t  LONG;
+
+#define BI_RGB       KWFEX_WINE_BI_RGB
+#define BI_BITFIELDS KWFEX_WINE_BI_BITFIELDS
+#define AC_SRC_ALPHA KWFEX_WINE_AC_SRC_ALPHA
+
+typedef struct { LONG left, top, right, bottom; } RECT;
+typedef struct { LONG x, y; } POINT;
+typedef struct { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; } BLENDFUNCTION;
+typedef struct { void *ptr; } dib_bits_t;
+typedef struct {
+  dib_bits_t bits;
+  RECT rect;
+  int32_t stride;
+  uint32_t compression;
+  int red_shift, green_shift, blue_shift;
+  int red_len, green_len, blue_len;
+} dib_info;
+
+#include "wine_dib_blend_native.inc"
+
+static void fill_dib(dib_info *d, uint8_t *row0, const kwfex_wine_dib_surface_v1 *s) {
+  d->bits.ptr = row0;
+  d->rect.left = 0; d->rect.top = 0; d->rect.right = s->width; d->rect.bottom = s->height;
+  d->stride = s->stride; d->compression = s->compression;
+  d->red_shift = (int)s->red_shift; d->green_shift = (int)s->green_shift; d->blue_shift = (int)s->blue_shift;
+  d->red_len = (int)s->red_len; d->green_len = (int)s->green_len; d->blue_len = (int)s->blue_len;
+}
+
+int main(void) {
+  kwfex_wine_blend_req_v1 req;
+  if (fread(&req, sizeof(req), 1, stdin) != 1) return 2;
+  uint32_t src_len = 0, dst_len = 0, src_row0 = 0, dst_row0 = 0;
+  if (fread(&src_len, 4, 1, stdin) != 1 || fread(&dst_len, 4, 1, stdin) != 1 ||
+      fread(&src_row0, 4, 1, stdin) != 1 || fread(&dst_row0, 4, 1, stdin) != 1) return 3;
+  kwfex_wine_rect_v1 in_rects[KWFEX_WINE_BLEND_MAX_RECTS];
+  RECT rects[KWFEX_WINE_BLEND_MAX_RECTS];
+  if (req.num_rects > KWFEX_WINE_BLEND_MAX_RECTS) return 4;
+  if (req.num_rects > 0 && fread(in_rects, sizeof(kwfex_wine_rect_v1), req.num_rects, stdin) != req.num_rects) return 5;
+  for (uint32_t i = 0; i < req.num_rects; ++i) {
+    rects[i].left = in_rects[i].left; rects[i].top = in_rects[i].top;
+    rects[i].right = in_rects[i].right; rects[i].bottom = in_rects[i].bottom;
+  }
+  uint8_t *src_buf = (uint8_t *)malloc(src_len ? src_len : 1u);
+  uint8_t *dst_buf = (uint8_t *)malloc(dst_len ? dst_len : 1u);
+  if (!src_buf || !dst_buf) return 6;
+  if (src_len > 0 && fread(src_buf, 1, src_len, stdin) != src_len) return 7;
+  if (dst_len > 0 && fread(dst_buf, 1, dst_len, stdin) != dst_len) return 8;
+
+  dib_info dst_dib, src_dib;
+  fill_dib(&dst_dib, dst_buf + dst_row0, &req.dst);
+  fill_dib(&src_dib, src_buf + src_row0, &req.src);
+  POINT off = { req.offset_x, req.offset_y };
+  BLENDFUNCTION bf = { req.blend_op, req.blend_flags, req.source_constant_alpha, req.alpha_format };
+
+  uint32_t rc = 0u;
+  if (req.variant == 1u) blend_rects_8888(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
+  else if (req.variant == 2u) blend_rects_32(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
+  else if (req.variant == 3u) blend_rects_24(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
+  else if (req.variant == 4u) blend_rects_555(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
+  else if (req.variant == 5u) blend_rects_16(&dst_dib, (int)req.num_rects, rects, &src_dib, &off, bf);
+  else rc = 1u;
+
+  if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
+  if (dst_len > 0 && fwrite(dst_buf, 1, dst_len, stdout) != dst_len) return 10;
+  free(src_buf); free(dst_buf);
+  return 0;
+}

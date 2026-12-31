@@ -594,7 +594,7 @@ jobs:
           wasm-ld-22 --version | head -n 1
           node -v
 
-      - name: Emit & verify Mode C + Mode D (UP64/UP32) Wine 11.0 DIB Wasm via Z3 #115 (18296839906)
+      - name: Emit & verify Mode C + Mode D (UP64/UP32/shared/MRU) Wine 11.0 DIB Wasm via Z3 #115 (18297574775)
         timeout-minutes: 6
         env:
           GH_TOKEN: ${{ github.token }}
@@ -609,8 +609,8 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 generic inline paged FastMem (D) emitter artifact (18296839906)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18296839906/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          # 1. Fetch pinned Z3 #115 generic inline paged FastMem (D) emitter artifact (18297574775, C2-KWEMU-TLB-BINDING-V1 aligned)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18297574775/zip" > "$RUNNER_TEMP/z3_inline.zip"
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -619,7 +619,7 @@ jobs:
           test -f "$Z3_DIR/tlb_layout_v1.json"
           test -f "$Z3_DIR/tlb_layout_up32_v1.json"
 
-          # 2. Fetch pinned Wine 11.0 primitives.c + COPYING.LIB and extract verbatim-math GuestVA subset
+          # 2. Fetch pinned Wine 11.0 primitives.c + COPYING.LIB and extract BOTH GuestVA-wrapped & unmodified native subsets (5 formats!)
           curl -fsSL --max-time 60 \
             "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/dlls/win32u/dibdrv/primitives.c" \
             -o "$RUNNER_TEMP/wine_src/primitives.c"
@@ -633,21 +633,20 @@ jobs:
             "$OUT/generated/wine_dib_blend_guestva.inc" \
             "$OUT/inline-provenance.json"
 
-          # Also extract unmodified subset for matched native GCC & Clang ground-truth oracles
-          python3 "$SRC/extract_wine_blend.py" \
+          python3 "$ICD/extract_wine_blend_guestva.py" \
             "$RUNNER_TEMP/wine_src/primitives.c" \
             "$RUNNER_TEMP/wine_src/COPYING.LIB" \
-            "$OUT/generated/wine_dib_blend_subset.inc" \
-            "$OUT/oracle-provenance.json"
+            "$OUT/generated/wine_dib_blend_native.inc" \
+            "$OUT/oracle-provenance.json" --native
 
           gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
-            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            "$ICD/native_inline_oracle.c" \
             -o "$RUNNER_TEMP/inline_oracle_gcc"
           clang-22 -std=c11 -O2 -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
-            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            "$ICD/native_inline_oracle.c" \
             -o "$RUNNER_TEMP/inline_oracle_clang"
 
-          # 3. Compile GuestVA-marked Wine unit -> raw memidx=1 Wasm -> Z3 Mode C & Mode D (UP64 + UP32)
+          # 3. Compile GuestVA-marked Wine unit (8888, 32, 24, 555, 16) -> raw memidx=1 Wasm -> 6 Z3 C/D variants
           clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
             -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
             -mno-bulk-memory -mno-simd128 -mno-atomics \
@@ -664,6 +663,7 @@ jobs:
             --export=kwfex_wbi_last_status \
             --export=kwfex_wbi_reset \
             --export=kwfex_wbi_dispatch_req \
+            --export=kwfex_wbi_dispatch_fmt_req \
             "$RUNNER_TEMP/wine_dib_inline_unit.o" \
             -o "$RUNNER_TEMP/wine_dib_clang.wasm"
 
@@ -680,34 +680,64 @@ jobs:
             --counters
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
+            --report "$OUT/emit-report-up64-mru.json" \
+            --counters --hoist-mru
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            --report "$OUT/emit-report-up64-shared.json" \
+            --counters
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
             --out-d "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
             --report "$OUT/emit-report-up32.json" \
             --counters
 
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            --report "$OUT/emit-report-up32-shared.json" \
+            --counters
+
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_c.wasm"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm"
           wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm"
           echo "INLINE_CD_WASM_VALIDATE_OK=1"
 
-          # 4. Verify 3-way parity (Native GCC/Clang == Mode C == Mode D UP64 & UP32) across scattered noncontiguous pages!
+          # 4. Verify 3-way parity across 5 formats x 6 variants (incl. shared, --hoist-mru, contiguous vs scattered noncontiguous 5-page DIBs!)
           node "$ICD/test_wine_dib_inline_parity.mjs" \
             "$OUT/kwfex_wine_dib_mode_c.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
             "$RUNNER_TEMP/inline_oracle_gcc" \
             "$OUT/inline-cd-parity-gcc.json"
 
           node "$ICD/test_wine_dib_inline_parity.mjs" \
             "$OUT/kwfex_wine_dib_mode_c.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
             "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
             "$RUNNER_TEMP/inline_oracle_clang" \
             "$OUT/inline-cd-parity-clang.json"
 
           cp "$RUNNER_TEMP/wine_src/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$ICD/extract_wine_blend_guestva.py" "$ICD/wine_dib_inline_unit.c" \
-             "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
+             "$ICD/native_inline_oracle.c" "$ICD/build_raw_wine_guestva.mjs" \
+             "$ICD/test_wine_dib_inline_parity.mjs" \
              "$SRC/wine_dib_guestva_boundary.h" "$SRC/wine_dib_guestva_boundary.json" "$OUT/"
           cp "$Z3_DIR/tlb_layout_v1.json" "$Z3_DIR/tlb_layout_up32_v1.json" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
