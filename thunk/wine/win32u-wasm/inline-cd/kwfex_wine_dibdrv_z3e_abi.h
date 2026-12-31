@@ -79,7 +79,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_AA_GLYPH_GRAY8   = 34, /* aa_glyph_gray8_32_bsc: 8-bit AA glyph mask blend, color_or_alpha=fg_color */
   KWFEX_DIBDRV_OP_EXT_CLEARTYPE_RGB    = 35, /* cleartype_rgb_glyph_32_bsc: RGB/BGRX subpixel glyph blend, aux[0]=mask_bpp(3|4) */
   KWFEX_DIBDRV_OP_EXT_STRETCH_24_TO_32 = 36, /* stretch_dibits_24_to_32_bsc: 24bpp BGR->32bpp XRGB8888 DDA stretch via row-cached bsc */
-  KWFEX_DIBDRV_OP_EXT_ELLIPSE_ARC_32   = 37  /* ellipse_arc_fill_32_bsc: filled/ring ellipse scanline rasterizer, aux[0]=mode(0=fill,1=ring), aux[1]=border_w */
+  KWFEX_DIBDRV_OP_EXT_ELLIPSE_ARC_32   = 37, /* ellipse_arc_fill_32_bsc: filled/ring ellipse scanline rasterizer, aux[0]=mode(0=fill,1=ring), aux[1]=border_w */
+  KWFEX_DIBDRV_OP_EXT_ROUND_RECT_32    = 38, /* round_rect_32_bsc: filled/ring RoundRect via row-cached bsc, aux[0..3]=rx,ry,mode(0|1),border_w */
+  KWFEX_DIBDRV_OP_EXT_BLEND_565_TO_32  = 39  /* blend_565_to_32_bsc: RGB565->XRGB8888 v128 alpha blend via row-cached bsc, color_or_alpha=const_alpha */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

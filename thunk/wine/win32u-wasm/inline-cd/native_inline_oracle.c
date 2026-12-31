@@ -969,6 +969,118 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 29u && req.num_rects == 1u) {
+    /* Exact RoundRect (filled mode=0 / stroked border mode=1) oracle
+     * (matching round_rect_32_bsc / op 38):
+     *   dst={w,h,d_stride}, dst.red_mask=color,
+     *   offset_x=rx, offset_y=ry, sca=mode, src.red_mask=border_w. */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t color = req.dst.red_mask;
+    int rx = req.offset_x, ry = req.offset_y;
+    const int mode = (int)req.source_constant_alpha;
+    const int bw = (int)req.src.red_mask;
+    if (w <= 0 || h <= 0 || rx < 0 || ry < 0 || (mode != 0 && mode != 1) || (mode == 1 && bw <= 0)) {
+      rc = 1u;
+    } else {
+      if (rx > w / 2) rx = w / 2;
+      if (ry > h / 2) ry = h / 2;
+      const int fill_all = (mode == 0 || w <= 2 * bw || h <= 2 * bw);
+      const int64_t rx2 = (int64_t)rx * (int64_t)rx;
+      const int64_t ry2 = (int64_t)ry * (int64_t)ry;
+      const int64_t rhs = rx2 * ry2;
+      const int iw = w - 2 * bw, ih = h - 2 * bw;
+      int irx = rx > bw ? (rx - bw) : 0;
+      int iry = ry > bw ? (ry - bw) : 0;
+      if (iw > 0 && irx > iw / 2) irx = iw / 2;
+      if (ih > 0 && iry > ih / 2) iry = ih / 2;
+      const int64_t irx2 = (int64_t)irx * (int64_t)irx;
+      const int64_t iry2 = (int64_t)iry * (int64_t)iry;
+      const int64_t irhs = irx2 * iry2;
+      for (int y = 0; y < h; ++y) {
+        int outer_inset = 0;
+        if (rx > 0 && ry > 0) {
+          int dy = 0;
+          if (y < ry) {
+            dy = ry - y;
+          } else if (y >= h - ry) {
+            dy = y - (h - 1 - ry);
+          }
+          if (dy > 0) {
+            const int64_t dy2_rx2 = (int64_t)dy * (int64_t)dy * rx2;
+            while (outer_inset < rx) {
+              const int64_t dx = (int64_t)(rx - outer_inset);
+              if (dx * dx * ry2 + dy2_rx2 <= rhs) break;
+              ++outer_inset;
+            }
+          }
+        }
+        const int outer_r = w - 1 - outer_inset;
+        if (outer_inset > outer_r) continue;
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        if (fill_all || y < bw || y >= h - bw) {
+          for (int x = outer_inset; x <= outer_r; ++x) d32[x] = color;
+          continue;
+        }
+        int inner_inset = 0;
+        if (irx > 0 && iry > 0) {
+          const int iy = y - bw;
+          int idy = 0;
+          if (iy < iry) {
+            idy = iry - iy;
+          } else if (iy >= ih - iry) {
+            idy = iy - (ih - 1 - iry);
+          }
+          if (idy > 0) {
+            const int64_t idy2_rx2 = (int64_t)idy * (int64_t)idy * irx2;
+            while (inner_inset < irx) {
+              const int64_t idx = (int64_t)(irx - inner_inset);
+              if (idx * idx * iry2 + idy2_rx2 <= irhs) break;
+              ++inner_inset;
+            }
+          }
+        }
+        const int in_l = bw + inner_inset;
+        const int in_r = w - 1 - bw - inner_inset;
+        if (in_l > in_r) {
+          for (int x = outer_inset; x <= outer_r; ++x) d32[x] = color;
+          continue;
+        }
+        const int left_r = (in_l - 1 < outer_r) ? (in_l - 1) : outer_r;
+        for (int x = outer_inset; x <= left_r; ++x) d32[x] = color;
+        const int right_l = (in_r + 1 > outer_inset) ? (in_r + 1) : outer_inset;
+        for (int x = right_l; x <= outer_r; ++x) d32[x] = color;
+      }
+    }
+  }
+  else if (req.variant == 30u && req.num_rects == 1u) {
+    /* Exact RGB565 -> XRGB8888 constant-alpha blend oracle (matching blend_565_to_32_bsc / op 39):
+     *   dst={w,h,d_stride}, src={w,h,s_stride}, sca=const_alpha (0..255). */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t ca = (uint32_t)req.source_constant_alpha;
+    const uint32_t ica = 255u - ca;
+    if (w <= 0 || h <= 0) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint8_t *sr = src_buf + src_row0 + (ptrdiff_t)y * req.src.stride;
+        for (int x = 0; x < w; ++x) {
+          const uint32_t s16 = (uint32_t)sr[x * 2] | ((uint32_t)sr[x * 2 + 1] << 8);
+          const uint32_t r5 = (s16 >> 11) & 0x1fu;
+          const uint32_t g6 = (s16 >> 5) & 0x3fu;
+          const uint32_t b5 = s16 & 0x1fu;
+          const uint32_t sr8 = (r5 << 3) | (r5 >> 2);
+          const uint32_t sg8 = (g6 << 2) | (g6 >> 4);
+          const uint32_t sb8 = (b5 << 3) | (b5 >> 2);
+          const uint32_t d = d32[x];
+          const uint32_t ob = (sb8 * ca + (d & 0xffu) * ica + 127u) / 255u;
+          const uint32_t og = (sg8 * ca + ((d >> 8) & 0xffu) * ica + 127u) / 255u;
+          const uint32_t or_ = (sr8 * ca + ((d >> 16) & 0xffu) * ica + 127u) / 255u;
+          d32[x] = ob | (og << 8) | (or_ << 16);
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

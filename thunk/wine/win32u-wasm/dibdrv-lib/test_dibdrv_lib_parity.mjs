@@ -186,6 +186,7 @@ const solidCases = [
   { name: "solid_td_copy", w: 24, h: 14, stride: 24 * 4 + 8, andM: 0x00000000, xorM: 0x00336699, rects: [{ l: 2, t: 1, r: 10, b: 8 }, { l: 12, t: 5, r: 22, b: 13 }] },
   { name: "solid_bu_xor", w: 20, h: 12, stride: -(20 * 4 + 12), andM: 0xffffffff, xorM: 0x00ffaa55, rects: [{ l: 1, t: 2, r: 19, b: 10 }] },
   { name: "solid_td_and_odd", w: 29, h: 11, stride: 29 * 4 + 4, andM: 0x00f0f0f0, xorM: 0x00123456, rects: [{ l: 1, t: 1, r: 13, b: 6 }, { l: 14, t: 5, r: 28, b: 10 }] },
+  { name: "solid_bu_copy_odd", w: 27, h: 13, stride: -(27 * 4 + 8), andM: 0x00000000, xorM: 0x0088cc44, rects: [{ l: 2, t: 1, r: 25, b: 12 }] },
 ];
 for (let i = 0; i < solidCases.length; i++) {
   const tc = solidCases[i];
@@ -210,6 +211,7 @@ const copyCases = [
   { name: "copy_bu_srcinvert", w: 24, h: 14, dstStride: -(24 * 4 + 12), srcW: 30, srcH: 18, srcStride: -(30 * 4 + 8), l: 1, t: 2, r: 20, b: 12, ox: 2, oy: 1, rop2: 7 },
   { name: "copy_mixed_srcand", w: 20, h: 12, dstStride: -(20 * 4 + 4), srcW: 24, srcH: 16, srcStride: 24 * 4 + 8, l: 0, t: 0, r: 18, b: 10, ox: 1, oy: 2, rop2: 9 },
   { name: "copy_td_srcpaint_odd", w: 25, h: 13, dstStride: 25 * 4 + 4, srcW: 29, srcH: 17, srcStride: 29 * 4 + 8, l: 1, t: 1, r: 23, b: 12, ox: 2, oy: 1, rop2: 15 },
+  { name: "copy_bu_srccopy_odd",  w: 23, h: 15, dstStride: -(23 * 4 + 4), srcW: 27, srcH: 19, srcStride: -(27 * 4 + 8), l: 1, t: 1, r: 22, b: 14, ox: 1, oy: 2, rop2: 13 },
 ];
 for (let i = 0; i < copyCases.length; i++) {
   const tc = copyCases[i];
@@ -239,10 +241,12 @@ const solidBppCases = [
   { name: "solid555_bu_xor",  bpp: 15, w: 19, h: 11, stride: -(19 * 2 + 4), andM: 0xffff, xorM: 0x15aa, rects: [{ l: 0, t: 1, r: 17, b: 10 }] },
   { name: "solid555_td_and",  bpp: 15, w: 29, h: 11, stride: 29 * 2 + 4, andM: 0x3def, xorM: 0x0000, rects: [{ l: 2, t: 1, r: 25, b: 10 }] },
   { name: "solid555_bu_multi",bpp: 15, w: 27, h: 13, stride: -(27 * 2 + 2), andM: 0x7fff, xorM: 0x4210, rects: [{ l: 1, t: 1, r: 12, b: 7 }, { l: 13, t: 6, r: 26, b: 12 }] },
+  { name: "solid555_td_inv",  bpp: 15, w: 21, h: 11, stride: 21 * 2 + 6, andM: 0x7fff, xorM: 0x1357, rects: [{ l: 2, t: 1, r: 19, b: 10 }] },
   { name: "solid16_td_copy",  bpp: 16, w: 23, h: 13, stride: 23 * 2 + 6, andM: 0x0000, xorM: 0x3b71, rects: [{ l: 1, t: 1, r: 9, b: 7 }, { l: 11, t: 4, r: 21, b: 12 }] },
   { name: "solid16_bu_xor",   bpp: 16, w: 19, h: 11, stride: -(19 * 2 + 4), andM: 0xffff, xorM: 0x5aa5, rects: [{ l: 0, t: 1, r: 17, b: 10 }] },
   { name: "solid16_td_and",   bpp: 16, w: 29, h: 11, stride: 29 * 2 + 4, andM: 0x7bef, xorM: 0x0000, rects: [{ l: 1, t: 1, r: 26, b: 9 }] },
   { name: "solid16_bu_multi", bpp: 16, w: 25, h: 13, stride: -(25 * 2 + 6), andM: 0xffff, xorM: 0x8410, rects: [{ l: 1, t: 2, r: 11, b: 8 }, { l: 12, t: 5, r: 24, b: 12 }] },
+  { name: "solid16_td_inv",   bpp: 16, w: 23, h: 11, stride: 23 * 2 + 2, andM: 0xffff, xorM: 0x2468, rects: [{ l: 1, t: 1, r: 21, b: 10 }] },
   { name: "solid24_td_copy",  bpp: 24, w: 21, h: 13, stride: 21 * 3 + 5, andM: 0x000000, xorM: 0x11aa55, rects: [{ l: 2, t: 1, r: 10, b: 8 }, { l: 11, t: 5, r: 20, b: 12 }] },
   { name: "solid24_bu_xor",   bpp: 24, w: 17, h: 11, stride: -(17 * 3 + 3), andM: 0xffffff, xorM: 0x336699, rects: [{ l: 1, t: 2, r: 16, b: 10 }] },
   { name: "solid24_td_invert",bpp: 24, w: 25, h: 11, stride: 25 * 3 + 1, andM: 0xffffff, xorM: 0x55aa33, rects: [{ l: 1, t: 1, r: 23, b: 9 }] },
@@ -279,6 +283,7 @@ const copyBppCases = [
   { name: "copy24_td_srcand",     bpp: 24, w: 23, h: 13, dstStride: 23 * 3 + 5, srcW: 27, srcH: 17, srcStride: 27 * 3 + 3, l: 2, t: 1, r: 21, b: 11, ox: 1, oy: 2, rop2: 9 },
   { name: "copy24_bu_srcinvert",  bpp: 24, w: 19, h: 11, dstStride: -(19 * 3 + 3), srcW: 23, srcH: 15, srcStride: -(23 * 3 + 5), l: 0, t: 1, r: 17, b: 10, ox: 1, oy: 1, rop2: 7 },
   { name: "copy24_td_srcpaint",   bpp: 24, w: 25, h: 13, dstStride: 25 * 3 + 1, srcW: 29, srcH: 17, srcStride: 29 * 3 + 5, l: 1, t: 1, r: 23, b: 12, ox: 2, oy: 1, rop2: 15 },
+  { name: "copy24_bu_srcand",     bpp: 24, w: 21, h: 11, dstStride: -(21 * 3 + 3), srcW: 25, srcH: 15, srcStride: -(25 * 3 + 1), l: 1, t: 1, r: 20, b: 10, ox: 1, oy: 2, rop2: 9 },
 ];
 for (let i = 0; i < copyBppCases.length; i++) {
   const tc = copyBppCases[i];
@@ -369,4 +374,4 @@ const report = {
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2));
 console.log(`PASS [H3_WINE_DIBDRV_LIB_PARITY] checks=${checks} blend=${blendCases.length} solid=${solidCases.length + solidBppCases.length} copy=${copyCases.length + copyBppCases.length} rops=${rops.length} pals=${palResults.length} imports=${importsList.length} invoked_imports=0 instances=1 wasm_bytes=${wasmBytes.length}`);
-console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=6 blend_32=6 blend_24=7 blend_555=5 blend_565=6 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} solid_555=4 copy_rect_555=4 solid_16=4 copy_rect_16=4 solid_24=4 copy_rect_24=4 rops=${rops.length} pals=${palResults.length} imports=0`);
+console.log(`H3_PROTON_DIBDRV_DIFF=PASS checks=${checks} blend_8888=6 blend_32=6 blend_24=7 blend_555=5 blend_565=6 solid_32=${solidCases.length} copy_rect_32=${copyCases.length} solid_555=5 copy_rect_555=4 solid_16=5 copy_rect_16=4 solid_24=4 copy_rect_24=5 rops=${rops.length} pals=${palResults.length} imports=0`);
