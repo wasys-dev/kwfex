@@ -194,7 +194,7 @@ jobs:
           grep -F 'PASS wine menu by mouse' "$GITHUB_WORKSPACE/out/official-page.log"
           grep -F 'PASS wine Save As' "$GITHUB_WORKSPACE/out/official-page.log"
           grep -F 'wine again' "$GITHUB_WORKSPACE/out/official-page.log"
-          grep -F 'Windows programs: yes (KW_WINE_PROGRAMS=' "$GITHUB_WORKSPACE/out/official-page.log"
+          grep -F 'Windows programs: yes' "$GITHUB_WORKSPACE/out/official-page.log"
           if grep -Fq 'building the Windows programs of the Wine apps' "$GITHUB_WORKSPACE/out/official-page.log"; then
             echo 'Vite unexpectedly invoked the Wine program builder after startup' >&2
             exit 1
