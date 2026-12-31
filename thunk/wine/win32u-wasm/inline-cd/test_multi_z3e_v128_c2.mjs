@@ -962,6 +962,28 @@ for (const [tw, th, colorArgb] of [
     const cHits = u64(iContig.exports.kwfex_inline_stats(IDX_PS_HITS));
     assert.ok(cHits > 0n && cHits <= 6n, `16-page span coalescing contig hits=${cHits} expected <=6`);
     console.log(`MULTI_Z3E_SPAN16_CHECK alpha_mask_tint_256x256 contig_hits=${cHits} scattered_hits=${scHits}`);
+
+    /* MULTI_Z3E_DUAL_CURSOR_CHECK: prove zero Zeno (r)^k decay across gray_glyph, conv_8, conv_565, conv_8888_565! */
+    const cPal = 0x0000444400880000n;
+    mapContig(cPal, 4096);
+    const palInit = new Uint8Array(1024); fillPattern(palInit, 0x9e3779b9);
+    hContig.writeBytes(cPal, palInit);
+    const checkDc = (name, fn, maxHits = 8n) => {
+      iContig.exports.kwfex_inline_reset_stats();
+      iContig.exports.kwfex_inline_bind_tlb(hContig.tlbRBase, hContig.tlbWBase, 1);
+      assert.equal(fn(), 0, `dual_cursor ${name}`);
+      const h = u64(iContig.exports.kwfex_inline_stats(IDX_PS_HITS));
+      assert.ok(h > 0n && h <= maxHits, `dual_cursor ${name} hits=${h} expected <=${maxHits}`);
+      return Number(h);
+    };
+    const dcHits = {
+      alpha_mask_tint_32: Number(cHits),
+      gray_glyph_8888: checkDc("gray_glyph_8888", () => iContig.exports.kwfex_z3e_draw_gray_glyph_8888(cDst, cMask, 256, 256, 1024, 256, 0x0012a8e4)),
+      conv_8_8888: checkDc("conv_8_8888", () => iContig.exports.kwfex_z3e_convert_8_to_8888(cDst, 1024, cMask, 256, cPal, 256, 256)),
+      conv_565_8888: checkDc("conv_565_8888", () => iContig.exports.kwfex_z3e_convert_565_to_8888(cDst, cMask, 256, 256, 1024, 512, 11, 5, 0)),
+      conv_8888_565: checkDc("conv_8888_565", () => iContig.exports.kwfex_z3e_convert_8888_to_565(cMask, cDst, 256, 256, 512, 1024, 11, 5, 0)),
+    };
+    console.log("MULTI_Z3E_DUAL_CURSOR_CHECK " + JSON.stringify(dcHits));
   }
   if (tw === 15 && th === 9) {
     const dP = DST_VA + 0x7fdn, mP = SRC_VA + 0x7ffn;

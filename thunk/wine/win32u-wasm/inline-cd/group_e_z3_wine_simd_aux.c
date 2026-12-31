@@ -123,6 +123,49 @@ static inline int32_t simd_preflight_r(uint64_t va0, int32_t row_bytes, int32_t 
   return 0;
 }
 
+/* Independent dual-cursor span tracker eliminating Zeno (r)^k decay on asymmetric
+ * dst/src byte ratios (4:1, 8:1, 32:1, 2:1, 1:2, 4:3, 3:4) over 16-page spans! */
+typedef struct {
+  uint64_t d_va, s_va;
+  uint64_t d_off, s_off;
+  int32_t d_rem, s_rem;
+} gva_dual_cursor_t;
+
+static inline void gva_dc_init(gva_dual_cursor_t *c, uint64_t d_va, uint64_t s_va) {
+  c->d_va = d_va; c->s_va = s_va;
+  c->d_off = 0; c->s_off = 0;
+  c->d_rem = 0; c->s_rem = 0;
+}
+
+static inline int32_t gva_dc_ensure(
+    gva_dual_cursor_t *c,
+    int32_t d_req, int32_t d_min,
+    int32_t s_req, int32_t s_min) {
+  if (c->d_rem < d_min) {
+    const int32_t req = d_req > 65536 ? 65536 : d_req;
+    const int32_t n = gva_ps_write_span(c->d_va, req, &c->d_off);
+    if (n <= 0) return n < 0 ? n : 1;
+    c->d_rem = n;
+  }
+  if (c->s_rem < s_min) {
+    const int32_t req = s_req > 65536 ? 65536 : s_req;
+    const int32_t n = gva_ps_read_span(c->s_va, req, &c->s_off);
+    if (n <= 0) return n < 0 ? n : 1;
+    c->s_rem = n;
+  }
+  if (c->d_off + (uint64_t)(uint32_t)c->d_rem > c->s_off &&
+      c->s_off + (uint64_t)(uint32_t)c->s_rem > c->d_off) {
+    return 1;
+  }
+  if (c->d_rem < d_min || c->s_rem < s_min) return 2;
+  return 0;
+}
+
+static inline void gva_dc_advance(gva_dual_cursor_t *c, int32_t db, int32_t sb) {
+  c->d_va += (uint64_t)(uint32_t)db; c->d_off += (uint64_t)(uint32_t)db; c->d_rem -= db;
+  c->s_va += (uint64_t)(uint32_t)sb; c->s_off += (uint64_t)(uint32_t)sb; c->s_rem -= sb;
+}
+
 __attribute__((visibility("default")))
 int32_t kwfex_z3e_solid_32_v128(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t stride, uint32_t rop_xor) {
   if (w <= 0 || h <= 0 || (stride & 3) != 0) return 2;
@@ -258,25 +301,29 @@ int32_t kwfex_z3e_convert_555_to_8888_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
-      const int32_t n = gva_ps_rw(d_va, s_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t s_req = rem_px > 32768 ? 65536 : rem_px * 2;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 4, s_req, 2);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t d0 = 0, s0 = 0, s1 = 0;
-        if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
-        if (gva_ps_read(s_va, 1, &s0) < 1 || gva_ps_read(s_va + 1u, 1, &s1) < 1) return 1;
+        if (gva_ps_write(dc.d_va, 4, &d0) < 4) return 1;
+        if (gva_ps_read(dc.s_va, 1, &s0) < 1 || gva_ps_read(dc.s_va + 1u, 1, &s1) < 1) return 1;
         const DWORD src_val = (DWORD)back_load_u8(s0) | ((DWORD)back_load_u8(s1) << 8);
         back_store_u32(d0, kwfex_wine_conv_555_to_8888_px(src_val));
-        d_va += 4u; s_va += 2u; rem_px -= 1;
+        dc.d_va += 4u; dc.s_va += 2u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], s = offs[1];
+      int32_t c_px = dc.d_rem >> 2;
+      if ((dc.s_rem >> 1) < c_px) c_px = dc.s_rem >> 1;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
       int32_t x = 0;
       for (; x + 8 <= c_px; x += 8) {
         const v128_t svec = back_load_v128(s + (uint64_t)(x * 2));
@@ -289,8 +336,7 @@ int32_t kwfex_z3e_convert_555_to_8888_v128(
         const DWORD src_val = back_load_u16(s + (uint64_t)(x * 2));
         back_store_u32(d + (uint64_t)(x * 4), kwfex_wine_conv_555_to_8888_px(src_val));
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 4);
-      s_va += (uint64_t)(uint32_t)(c_px * 2);
+      gva_dc_advance(&dc, c_px * 4, c_px * 2);
       rem_px -= c_px;
     }
   }
@@ -627,25 +673,29 @@ int32_t kwfex_z3e_convert_565_to_8888_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
-      const int32_t n = gva_ps_rw(d_va, s_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t s_req = rem_px > 32768 ? 65536 : rem_px * 2;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 4, s_req, 2);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t d0 = 0, s0 = 0, s1 = 0;
-        if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
-        if (gva_ps_read(s_va, 1, &s0) < 1 || gva_ps_read(s_va + 1u, 1, &s1) < 1) return 1;
+        if (gva_ps_write(dc.d_va, 4, &d0) < 4) return 1;
+        if (gva_ps_read(dc.s_va, 1, &s0) < 1 || gva_ps_read(dc.s_va + 1u, 1, &s1) < 1) return 1;
         const DWORD src_val = (DWORD)back_load_u8(s0) | ((DWORD)back_load_u8(s1) << 8);
         back_store_u32(d0, kwfex_wine_conv_565_to_8888_px(src_val, r_shift, g_shift, b_shift));
-        d_va += 4u; s_va += 2u; rem_px -= 1;
+        dc.d_va += 4u; dc.s_va += 2u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], s = offs[1];
+      int32_t c_px = dc.d_rem >> 2;
+      if ((dc.s_rem >> 1) < c_px) c_px = dc.s_rem >> 1;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
       int32_t x = 0;
       for (; x + 8 <= c_px; x += 8) {
         const v128_t svec = back_load_v128(s + (uint64_t)(x * 2));
@@ -658,8 +708,7 @@ int32_t kwfex_z3e_convert_565_to_8888_v128(
         const DWORD src_val = back_load_u16(s + (uint64_t)(x * 2));
         back_store_u32(d + (uint64_t)(x * 4), kwfex_wine_conv_565_to_8888_px(src_val, r_shift, g_shift, b_shift));
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 4);
-      s_va += (uint64_t)(uint32_t)(c_px * 2);
+      gva_dc_advance(&dc, c_px * 4, c_px * 2);
       rem_px -= c_px;
     }
   }
@@ -790,26 +839,30 @@ int32_t kwfex_z3e_draw_gray_glyph_8888_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t m_va = mask_va_row0 + (uint64_t)((int64_t)y * (int64_t)m_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     mask_va_row0 + (uint64_t)((int64_t)y * (int64_t)m_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 16384 ? 65536 : rem_px * 4;
-      const int32_t n = gva_ps_rw_span(d_va, m_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t s_req = rem_px > 65536 ? 65536 : rem_px;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 4, s_req, 1);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t d0 = 0, m0 = 0;
-        if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
-        if (gva_ps_read(m_va, 1, &m0) < 1) return 1;
+        if (gva_ps_write(dc.d_va, 4, &d0) < 4) return 1;
+        if (gva_ps_read(dc.s_va, 1, &m0) < 1) return 1;
         if (d0 + 4u > m0 && m0 + 1u > d0) return 1;
         const uint8_t a = (uint8_t)back_load_u8(m0);
         if (a != 0u) back_store_u32(d0, kwfex_z3e_gray_tail_px(back_load_u32(d0), a, text_pixel));
-        d_va += 4u; m_va += 1u; rem_px -= 1;
+        dc.d_va += 4u; dc.s_va += 1u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], m = offs[1];
+      int32_t c_px = dc.d_rem >> 2;
+      if (dc.s_rem < c_px) c_px = dc.s_rem;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, m = dc.s_off;
       int32_t x = 0;
       for (; x + 8 <= c_px; x += 8) {
         const uint32_t m4a = back_load_u32(m + (uint64_t)x);
@@ -869,8 +922,7 @@ int32_t kwfex_z3e_draw_gray_glyph_8888_v128(
         const uint64_t da = d + (uint64_t)(x * 4);
         back_store_u32(da, kwfex_z3e_gray_tail_px(back_load_u32(da), a, text_pixel));
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 4);
-      m_va += (uint64_t)(uint32_t)c_px;
+      gva_dc_advance(&dc, c_px * 4, c_px);
       rem_px -= c_px;
     }
   }
@@ -893,26 +945,31 @@ int32_t kwfex_z3e_convert_24_to_8888_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
-      const int32_t n = gva_ps_rw(d_va, s_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t s_req = rem_px > 21845 ? 65535 : rem_px * 3;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 4, s_req, 3);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t d0 = 0, s0 = 0, s1 = 0, s2 = 0;
-        if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
-        if (gva_ps_read(s_va, 1, &s0) < 1 || gva_ps_read(s_va + 1u, 1, &s1) < 1 || gva_ps_read(s_va + 2u, 1, &s2) < 1) return 1;
+        if (gva_ps_write(dc.d_va, 4, &d0) < 4) return 1;
+        if (gva_ps_read(dc.s_va, 1, &s0) < 1 || gva_ps_read(dc.s_va + 1u, 1, &s1) < 1 || gva_ps_read(dc.s_va + 2u, 1, &s2) < 1) return 1;
         back_store_u32(d0, kwfex_wine_conv_24_to_8888_px((BYTE)back_load_u8(s2), (BYTE)back_load_u8(s1), (BYTE)back_load_u8(s0)));
-        d_va += 4u; s_va += 3u; rem_px -= 1;
+        dc.d_va += 4u; dc.s_va += 3u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], s = offs[1];
+      int32_t c_px = dc.d_rem >> 2;
+      const int32_t s_px = dc.s_rem / 3;
+      if (s_px < c_px) c_px = s_px;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
       int32_t x = 0;
-      for (; x + 4 <= c_px && x * 3 + 16 <= n; x += 4) {
+      for (; x + 4 <= c_px && x * 3 + 16 <= dc.s_rem; x += 4) {
         const v128_t sv = back_load_v128(s + (uint64_t)(x * 3));
         back_store_v128(d + (uint64_t)(x * 4), wasm_i8x16_swizzle(sv, swz));
       }
@@ -921,8 +978,7 @@ int32_t kwfex_z3e_convert_24_to_8888_v128(
         back_store_u32(d + (uint64_t)(x * 4), kwfex_wine_conv_24_to_8888_px(
             (BYTE)back_load_u8(sa + 2u), (BYTE)back_load_u8(sa + 1u), (BYTE)back_load_u8(sa)));
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 4);
-      s_va += (uint64_t)(uint32_t)(c_px * 3);
+      gva_dc_advance(&dc, c_px * 4, c_px * 3);
       rem_px -= c_px;
     }
   }
@@ -945,28 +1001,32 @@ int32_t kwfex_z3e_convert_8888_to_24_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
-      const int32_t n = gva_ps_rw(d_va, s_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 21845 ? 65535 : rem_px * 3;
+      const int32_t s_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 3, s_req, 4);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t s0 = 0, d0 = 0, d1 = 0, d2 = 0;
-        if (gva_ps_read(s_va, 4, &s0) < 4) return 1;
-        if (gva_ps_write(d_va, 1, &d0) < 1 || gva_ps_write(d_va + 1u, 1, &d1) < 1 || gva_ps_write(d_va + 2u, 1, &d2) < 1) return 1;
+        if (gva_ps_read(dc.s_va, 4, &s0) < 4) return 1;
+        if (gva_ps_write(dc.d_va, 1, &d0) < 1 || gva_ps_write(dc.d_va + 1u, 1, &d1) < 1 || gva_ps_write(dc.d_va + 2u, 1, &d2) < 1) return 1;
         if ((d0 + 1u > s0 && s0 + 4u > d0) || (d1 + 1u > s0 && s0 + 4u > d1) || (d2 + 1u > s0 && s0 + 4u > d2)) return 1;
         const uint32_t px = back_load_u32(s0);
         back_store_u8(d0, px & 0xffu);
         back_store_u8(d1, (px >> 8) & 0xffu);
         back_store_u8(d2, (px >> 16) & 0xffu);
-        d_va += 3u; s_va += 4u; rem_px -= 1;
+        dc.d_va += 3u; dc.s_va += 4u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], s = offs[1];
+      int32_t c_px = dc.d_rem / 3;
+      if ((dc.s_rem >> 2) < c_px) c_px = dc.s_rem >> 2;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
       const int32_t dst_bytes = c_px * 3;
       int32_t x = 0;
       for (; x + 4 <= c_px && x * 3 + 16 <= dst_bytes; x += 4) {
@@ -980,8 +1040,7 @@ int32_t kwfex_z3e_convert_8888_to_24_v128(
         back_store_u8(da + 1u, (px >> 8) & 0xffu);
         back_store_u8(da + 2u, (px >> 16) & 0xffu);
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 3);
-      s_va += (uint64_t)(uint32_t)(c_px * 4);
+      gva_dc_advance(&dc, c_px * 3, c_px * 4);
       rem_px -= c_px;
     }
   }
@@ -1050,27 +1109,31 @@ int32_t kwfex_z3e_blend_555_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 16384 ? 65536 : rem_px * 4;
-      const int32_t n = gva_ps_rw_span(d_va, s_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 32768 ? 65536 : rem_px * 2;
+      const int32_t s_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 2, s_req, 4);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t s0 = 0, d0 = 0, d1 = 0;
-        if (gva_ps_read(s_va, 4, &s0) < 4) return 1;
-        if (gva_ps_write(d_va, 1, &d0) < 1 || gva_ps_write(d_va + 1u, 1, &d1) < 1) return 1;
+        if (gva_ps_read(dc.s_va, 4, &s0) < 4) return 1;
+        if (gva_ps_write(dc.d_va, 1, &d0) < 1 || gva_ps_write(dc.d_va + 1u, 1, &d1) < 1) return 1;
         if ((d0 + 1u > s0 && s0 + 4u > d0) || (d1 + 1u > s0 && s0 + 4u > d1)) return 1;
         const uint32_t dpx = back_load_u8(d0) | (back_load_u8(d1) << 8);
         const uint32_t out = kwfex_z3e_blend_555_tail_px(dpx, back_load_u32(s0), const_alpha, alpha_fmt);
         back_store_u8(d0, out & 0xffu); back_store_u8(d1, (out >> 8) & 0xffu);
-        d_va += 2u; s_va += 4u; rem_px -= 1;
+        dc.d_va += 2u; dc.s_va += 4u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], s = offs[1];
+      int32_t c_px = dc.d_rem >> 1;
+      if ((dc.s_rem >> 2) < c_px) c_px = dc.s_rem >> 2;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
       int32_t x = 0;
       for (; x + 8 <= c_px; x += 8) {
         const v128_t dv16 = back_load_v128(d + (uint64_t)(x * 2));
@@ -1084,7 +1147,7 @@ int32_t kwfex_z3e_blend_555_v128(
         const uint64_t da = d + (uint64_t)(x * 2);
         back_store_u16(da, kwfex_z3e_blend_555_tail_px(back_load_u16(da), back_load_u32(s + (uint64_t)(x * 4)), const_alpha, alpha_fmt));
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 2); s_va += (uint64_t)(uint32_t)(c_px * 4); rem_px -= c_px;
+      gva_dc_advance(&dc, c_px * 2, c_px * 4); rem_px -= c_px;
     }
   }
   return 0;
@@ -1112,27 +1175,31 @@ int32_t kwfex_z3e_blend_565_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 16384 ? 65536 : rem_px * 4;
-      const int32_t n = gva_ps_rw_span(d_va, s_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 32768 ? 65536 : rem_px * 2;
+      const int32_t s_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 2, s_req, 4);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t s0 = 0, d0 = 0, d1 = 0;
-        if (gva_ps_read(s_va, 4, &s0) < 4) return 1;
-        if (gva_ps_write(d_va, 1, &d0) < 1 || gva_ps_write(d_va + 1u, 1, &d1) < 1) return 1;
+        if (gva_ps_read(dc.s_va, 4, &s0) < 4) return 1;
+        if (gva_ps_write(dc.d_va, 1, &d0) < 1 || gva_ps_write(dc.d_va + 1u, 1, &d1) < 1) return 1;
         if ((d0 + 1u > s0 && s0 + 4u > d0) || (d1 + 1u > s0 && s0 + 4u > d1)) return 1;
         const uint32_t dpx = back_load_u8(d0) | (back_load_u8(d1) << 8);
         const uint32_t out = kwfex_z3e_blend_565_tail_px(dpx, back_load_u32(s0), r_shift, g_shift, b_shift, const_alpha, alpha_fmt);
         back_store_u8(d0, out & 0xffu); back_store_u8(d1, (out >> 8) & 0xffu);
-        d_va += 2u; s_va += 4u; rem_px -= 1;
+        dc.d_va += 2u; dc.s_va += 4u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], s = offs[1];
+      int32_t c_px = dc.d_rem >> 1;
+      if ((dc.s_rem >> 2) < c_px) c_px = dc.s_rem >> 2;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
       int32_t x = 0;
       for (; x + 8 <= c_px; x += 8) {
         const v128_t dv16 = back_load_v128(d + (uint64_t)(x * 2));
@@ -1149,7 +1216,7 @@ int32_t kwfex_z3e_blend_565_v128(
         back_store_u16(da, kwfex_z3e_blend_565_tail_px(
             back_load_u16(da), back_load_u32(s + (uint64_t)(x * 4)), r_shift, g_shift, b_shift, const_alpha, alpha_fmt));
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 2); s_va += (uint64_t)(uint32_t)(c_px * 4); rem_px -= c_px;
+      gva_dc_advance(&dc, c_px * 2, c_px * 4); rem_px -= c_px;
     }
   }
   return 0;
@@ -1285,28 +1352,32 @@ int32_t kwfex_z3e_blend_24_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 16384 ? 65536 : rem_px * 4;
-      const int32_t n = gva_ps_rw_span(d_va, s_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 21845 ? 65535 : rem_px * 3;
+      const int32_t s_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 3, s_req, 4);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t s0 = 0, d0 = 0, d1 = 0, d2 = 0;
-        if (gva_ps_read(s_va, 4, &s0) < 4) return 1;
-        if (gva_ps_write(d_va, 1, &d0) < 1 || gva_ps_write(d_va + 1u, 1, &d1) < 1 || gva_ps_write(d_va + 2u, 1, &d2) < 1) return 1;
+        if (gva_ps_read(dc.s_va, 4, &s0) < 4) return 1;
+        if (gva_ps_write(dc.d_va, 1, &d0) < 1 || gva_ps_write(dc.d_va + 1u, 1, &d1) < 1 || gva_ps_write(dc.d_va + 2u, 1, &d2) < 1) return 1;
         if ((d0 + 1u > s0 && s0 + 4u > d0) || (d1 + 1u > s0 && s0 + 4u > d1) || (d2 + 1u > s0 && s0 + 4u > d2)) return 1;
         const uint32_t out = kwfex_z3e_blend_24_tail_px(
             (uint8_t)back_load_u8(d0), (uint8_t)back_load_u8(d1), (uint8_t)back_load_u8(d2),
             back_load_u32(s0), const_alpha, alpha_fmt);
         back_store_u8(d0, out & 0xffu); back_store_u8(d1, (out >> 8) & 0xffu); back_store_u8(d2, (out >> 16) & 0xffu);
-        d_va += 3u; s_va += 4u; rem_px -= 1;
+        dc.d_va += 3u; dc.s_va += 4u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], s = offs[1];
+      int32_t c_px = dc.d_rem / 3;
+      if ((dc.s_rem >> 2) < c_px) c_px = dc.s_rem >> 2;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
       const int32_t d_bytes = c_px * 3;
       int32_t x = 0;
       for (; x + 4 <= c_px && x * 3 + 16 <= d_bytes; x += 4) {
@@ -1324,7 +1395,7 @@ int32_t kwfex_z3e_blend_24_v128(
             back_load_u32(s + (uint64_t)(x * 4)), const_alpha, alpha_fmt);
         back_store_u8(da, out & 0xffu); back_store_u8(da + 1u, (out >> 8) & 0xffu); back_store_u8(da + 2u, (out >> 16) & 0xffu);
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 3); s_va += (uint64_t)(uint32_t)(c_px * 4); rem_px -= c_px;
+      gva_dc_advance(&dc, c_px * 3, c_px * 4); rem_px -= c_px;
     }
   }
   return 0;
@@ -2084,25 +2155,29 @@ int32_t kwfex_z3e_convert_8_to_8888(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride);
-    uint64_t s_va = src_va + (uint64_t)((int64_t)y * (int64_t)src_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride),
+                     src_va + (uint64_t)((int64_t)y * (int64_t)src_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 16384 ? 65536 : rem_px * 4;
-      const int32_t n = gva_ps_rw_span(d_va, s_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t s_req = rem_px > 65536 ? 65536 : rem_px;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 4, s_req, 1);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t d0 = 0, s0 = 0;
-        if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
-        if (gva_ps_read(s_va, 1, &s0) < 1) return 1;
+        if (gva_ps_write(dc.d_va, 4, &d0) < 4) return 1;
+        if (gva_ps_read(dc.s_va, 1, &s0) < 1) return 1;
         if (d0 + 4u > s0 && s0 + 1u > d0) return 1;
         back_store_u32(d0, pal[back_load_u8(s0) & 0xffu]);
-        d_va += 4u; s_va += 1u; rem_px -= 1;
+        dc.d_va += 4u; dc.s_va += 1u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], s = offs[1];
+      int32_t c_px = dc.d_rem >> 2;
+      if (dc.s_rem < c_px) c_px = dc.s_rem;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
       int32_t x = 0;
       #pragma clang loop vectorize(disable) unroll(disable)
       for (; x + 4 <= c_px; x += 4) {
@@ -2117,8 +2192,7 @@ int32_t kwfex_z3e_convert_8_to_8888(
       for (; x < c_px; ++x) {
         back_store_u32(d + (uint64_t)(x * 4), pal[back_load_u8(s + (uint64_t)x) & 0xffu]);
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 4);
-      s_va += (uint64_t)(uint32_t)c_px;
+      gva_dc_advance(&dc, c_px * 4, c_px);
       rem_px -= c_px;
     }
   }
@@ -2402,19 +2476,24 @@ int32_t kwfex_z3e_convert_4_to_8888(
   const v128_t v_zero = wasm_i8x16_splat(0);
 
   for (int32_t y = 0; y < h; ++y) {
-    uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride);
-    uint64_t s_va = src_va + (uint64_t)((int64_t)y * (int64_t)src_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride),
+                     src_va + (uint64_t)((int64_t)y * (int64_t)src_stride));
     int32_t rem_px = w;
     int32_t nib = 0;
     while (rem_px > 0) {
       if (nib == 0 && rem_px >= 2) {
-        uint64_t offs[2];
-        const int32_t max_b = rem_px > 16384 ? 65536 : rem_px * 4;
-        const int32_t n = gva_ps_rw_span(d_va, s_va, max_b, offs);
-        if (n <= 0) return 1;
-        const int32_t c_even = (n >> 2) & ~1;
-        if (c_even >= 2) {
-          const uint64_t d = offs[0], s = offs[1];
+        const int32_t d_req = rem_px > 16384 ? 65536 : rem_px * 4;
+        const int32_t s_req = ((rem_px + 1) >> 1) > 65536 ? 65536 : ((rem_px + 1) >> 1);
+        const int32_t erc = gva_dc_ensure(&dc, d_req, 8, s_req, 1);
+        if (erc == 1) return 1;
+        if (erc < 0) return erc;
+        if (erc == 0) {
+          int32_t c_even = (dc.d_rem >> 2) & ~1;
+          const int32_t s_px = dc.s_rem << 1;
+          if (s_px < c_even) c_even = s_px;
+          if (c_even > (rem_px & ~1)) c_even = (rem_px & ~1);
+          const uint64_t d = dc.d_off, s = dc.s_off;
           int32_t x = 0;
           for (; x + 32 <= c_even; x += 32) {
             const v128_t sb = back_load_v128(s + (uint64_t)(x >> 1));
@@ -2436,24 +2515,24 @@ int32_t kwfex_z3e_convert_4_to_8888(
             back_store_u32(da,      pal[(b >> 4) & 0xfu]);
             back_store_u32(da + 4u, pal[b & 0xfu]);
           }
-          d_va += (uint64_t)(uint32_t)(c_even * 4);
-          s_va += (uint64_t)(uint32_t)(c_even >> 1);
+          gva_dc_advance(&dc, c_even * 4, c_even >> 1);
           rem_px -= c_even;
           continue;
         }
       }
       uint64_t s0 = 0, d0 = 0;
-      if (gva_ps_read_span(s_va, 1, &s0) < 1) return 1;
+      if (gva_ps_read_span(dc.s_va, 1, &s0) < 1) return 1;
       const uint32_t b = back_load_u8(s0);
       const uint32_t idx = nib ? (b & 0xfu) : ((b >> 4) & 0xfu);
       const uint32_t px = pal[idx];
-      if (gva_ps_write_span(d_va, 4, &d0) >= 4) {
+      if (gva_ps_write_span(dc.d_va, 4, &d0) >= 4) {
         if (d0 + 4u > s0 && s0 + 1u > d0) return 1;
         back_store_u32(d0, px);
       } else {
         uint64_t d_offs[4];
+        #pragma clang loop vectorize(disable) unroll(disable)
         for (int32_t k = 0; k < 4; ++k) {
-          if (gva_ps_write_span(d_va + (uint64_t)k, 1, &d_offs[k]) < 1) return 1;
+          if (gva_ps_write_span(dc.d_va + (uint64_t)k, 1, &d_offs[k]) < 1) return 1;
           if (d_offs[k] == s0) return 1;
         }
         back_store_u8(d_offs[0], px & 0xffu);
@@ -2461,8 +2540,8 @@ int32_t kwfex_z3e_convert_4_to_8888(
         back_store_u8(d_offs[2], (px >> 16) & 0xffu);
         back_store_u8(d_offs[3], (px >> 24) & 0xffu);
       }
-      d_va += 4u;
-      if (nib) { nib = 0; s_va += 1u; } else { nib = 1; }
+      dc.d_va += 4u; dc.d_rem = 0;
+      if (nib) { nib = 0; dc.s_va += 1u; dc.s_rem = 0; } else { nib = 1; }
       rem_px -= 1;
     }
   }
@@ -3473,27 +3552,31 @@ int32_t kwfex_z3e_convert_8888_to_565_v128(
   const int32_t rows = is_contig ? 1 : h;
   const int32_t rpx = is_contig ? w * h : w;
   for (int32_t y = 0; y < rows; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
-      const int32_t n = gva_ps_rw(d_va, s_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
-      if (c_px <= 0) {
+      const int32_t d_req = rem_px > 32768 ? 65536 : rem_px * 2;
+      const int32_t s_req = rem_px > 16384 ? 65536 : rem_px * 4;
+      const int32_t erc = gva_dc_ensure(&dc, d_req, 2, s_req, 4);
+      if (erc == 1) return 1;
+      if (erc < 0) return erc;
+      if (erc == 2) {
         uint64_t s0 = 0, d0 = 0, d1 = 0;
-        if (gva_ps_read(s_va, 4, &s0) < 4) return 1;
-        if (gva_ps_write(d_va, 1, &d0) < 1 || gva_ps_write(d_va + 1u, 1, &d1) < 1) return 1;
+        if (gva_ps_read(dc.s_va, 4, &s0) < 4) return 1;
+        if (gva_ps_write(dc.d_va, 1, &d0) < 1 || gva_ps_write(dc.d_va + 1u, 1, &d1) < 1) return 1;
         if ((d0 + 1u > s0 && s0 + 4u > d0) || (d1 + 1u > s0 && s0 + 4u > d1)) return 1;
         const uint32_t px = kwfex_z3e_conv_8888_to_565_tail_px(back_load_u32(s0), r_shift, g_shift, b_shift);
         back_store_u8(d0, px & 0xffu);
         back_store_u8(d1, (px >> 8) & 0xffu);
-        d_va += 2u; s_va += 4u; rem_px -= 1;
+        dc.d_va += 2u; dc.s_va += 4u; dc.d_rem = 0; dc.s_rem = 0; rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], s = offs[1];
+      int32_t c_px = dc.d_rem >> 1;
+      if ((dc.s_rem >> 2) < c_px) c_px = dc.s_rem >> 2;
+      if (c_px > rem_px) c_px = rem_px;
+      const uint64_t d = dc.d_off, s = dc.s_off;
       int32_t x = 0;
       for (; x + 8 <= c_px; x += 8) {
         const v128_t lo = pack_8888_to_565_x4(back_load_v128(s + (uint64_t)(x * 4)), r_shift, g_shift, b_shift);
@@ -3504,8 +3587,7 @@ int32_t kwfex_z3e_convert_8888_to_565_v128(
         back_store_u16(d + (uint64_t)(x * 2), kwfex_z3e_conv_8888_to_565_tail_px(
             back_load_u32(s + (uint64_t)(x * 4)), r_shift, g_shift, b_shift));
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 2);
-      s_va += (uint64_t)(uint32_t)(c_px * 4);
+      gva_dc_advance(&dc, c_px * 2, c_px * 4);
       rem_px -= c_px;
     }
   }
@@ -3531,19 +3613,24 @@ int32_t kwfex_z3e_convert_1_to_8888_v128(
   const v128_t m_hi = wasm_i32x4_make(0x80, 0x40, 0x20, 0x10);
   const v128_t m_lo = wasm_i32x4_make(0x08, 0x04, 0x02, 0x01);
   for (int32_t y = 0; y < h; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    gva_dual_cursor_t dc;
+    gva_dc_init(&dc, dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride),
+                     src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride));
     int32_t rem_px = w;
     int32_t bit = 0;
     while (rem_px > 0) {
       if (bit == 0 && rem_px >= 8) {
-        uint64_t offs[2];
-        const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
-        const int32_t n = gva_ps_rw(d_va, s_va, max_b, offs);
-        if (n <= 0) return 1;
-        const int32_t c8 = (n >> 2) & ~7;
-        if (c8 >= 8) {
-          const uint64_t d = offs[0], s = offs[1];
+        const int32_t d_req = rem_px > 16384 ? 65536 : rem_px * 4;
+        const int32_t s_req = ((rem_px + 7) >> 3) > 65536 ? 65536 : ((rem_px + 7) >> 3);
+        const int32_t erc = gva_dc_ensure(&dc, d_req, 32, s_req, 1);
+        if (erc == 1) return 1;
+        if (erc < 0) return erc;
+        if (erc == 0) {
+          int32_t c8 = (dc.d_rem >> 2) & ~7;
+          const int32_t s_px = dc.s_rem << 3;
+          if (s_px < c8) c8 = s_px;
+          if (c8 > (rem_px & ~7)) c8 = (rem_px & ~7);
+          const uint64_t d = dc.d_off, s = dc.s_off;
           for (int32_t x = 0; x < c8; x += 8) {
             const v128_t vb = wasm_i32x4_splat((int32_t)back_load_u8(s + (uint64_t)(x >> 3)));
             const v128_t lo = wasm_v128_bitselect(vc1, vc0, wasm_i32x4_eq(wasm_v128_and(vb, m_hi), m_hi));
@@ -3551,20 +3638,19 @@ int32_t kwfex_z3e_convert_1_to_8888_v128(
             back_store_v128(d + (uint64_t)(x * 4), lo);
             back_store_v128(d + (uint64_t)(x * 4 + 16), hi);
           }
-          d_va += (uint64_t)(uint32_t)(c8 * 4);
-          s_va += (uint64_t)(uint32_t)(c8 >> 3);
+          gva_dc_advance(&dc, c8 * 4, c8 >> 3);
           rem_px -= c8;
           continue;
         }
       }
       uint64_t d0 = 0, s0 = 0;
-      if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
-      if (gva_ps_read(s_va, 1, &s0) < 1) return 1;
+      if (gva_ps_write(dc.d_va, 4, &d0) < 4) return 1;
+      if (gva_ps_read(dc.s_va, 1, &s0) < 1) return 1;
       if (d0 + 4u > s0 && s0 + 1u > d0) return 1;
       const uint32_t b = back_load_u8(s0);
       back_store_u32(d0, (b & (0x80u >> (uint32_t)bit)) ? c1 : c0);
-      d_va += 4u;
-      if (++bit == 8) { bit = 0; s_va += 1u; }
+      dc.d_va += 4u; dc.d_rem = 0;
+      if (++bit == 8) { bit = 0; dc.s_va += 1u; dc.s_rem = 0; }
       rem_px -= 1;
     }
   }
