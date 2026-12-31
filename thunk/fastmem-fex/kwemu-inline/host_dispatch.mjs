@@ -511,18 +511,21 @@ function writeOutput(kernel, memory, cpu, resultVa, bodyExports, op) {
     'test output overlaps the disjoint inline store/read witness');
   assert.ok(outputBase + outputBytes <= bodyBytes.length,
     'private output outside private memory');
+  const outputSlice = bodyBytes.subarray(outputBase, outputBase + outputBytes);
 
   const stagingWirePointer = u64(kernel.kwfex_gva_external_stage_v1());
   const stagingPointer = toIndex(stagingWirePointer, 'kwemu private stage');
   const kernelBytes = new Uint8Array(memory.buffer);
   assert.ok(stagingPointer + outputBytes <= kernelBytes.length,
     'kwemu private stage outside live kernel memory');
-  kernelBytes.set(bodyBytes.subarray(outputBase, outputBase + outputBytes),
-    stagingPointer);
+  kernelBytes.set(outputSlice, stagingPointer);
   const status = kernel.kwfex_gva_copy_to_v1(
     cpu, address(resultVa), outputBytes, stagingWirePointer);
   if ((status >>> 0) !== 0)
     return packed(GUEST_FAULT, 0);
+  // Hash the exact private bytes just staged and synchronously committed by
+  // copy_to_v1. resultVa is a guest VA, not an offset into memory.buffer.
+  active.outputSha256 = createHash('sha256').update(outputSlice).digest('hex');
 
   // The frozen #92 export is used identically in C and D to exercise a real
   // guest write/read. The output has already committed; the test's mapped
@@ -644,7 +647,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const accessImportsBefore = stats.guestAccessImports;
   const bindingImportsBefore = stats.tlbBindingImports;
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
-    binding: null, smcWitness: null };
+    binding: null, smcWitness: null, outputSha256: null };
   try {
     kernelExport('kwfex_gva_reset_v1', [cpu]);
     stats.adapterResets++;
@@ -705,11 +708,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     const dispatchOutputBytes = Number(result >> 32n);
     if (dispatchStatus === 0)
       stats.dispatchCompleted++;
-    const outputSha256 = dispatchStatus === 0 && dispatchOutputBytes > 0
-      ? createHash('sha256').update(new Uint8Array(memory.buffer,
-        toIndex(address(resultVa), 'dispatch output digest'),
-        dispatchOutputBytes)).digest('hex')
-      : null;
+    const outputSha256 = dispatchStatus === 0 ? active.outputSha256 : null;
+    if (dispatchStatus === 0)
+      assert.match(outputSha256 ?? '', /^[0-9a-f]{64}$/,
+        'successful guest output lacks a committed-byte digest');
     const event = {
       mode,
       profile,

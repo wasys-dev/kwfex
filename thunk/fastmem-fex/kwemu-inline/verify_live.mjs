@@ -53,6 +53,8 @@ function assertTimedDispatches(events, stats, timings, mode, profile) {
       event.occurrence === 1 && event.status === 0);
     assert.ok(baseline,
       `${profile}/${mode}/${item.op}: successful untimed baseline dispatch missing`);
+    assert.match(baseline.output_sha256 ?? '', /^[0-9a-f]{64}$/,
+      `${profile}/${mode}/${item.op}: committed output digest missing`);
     const timed = events.filter((event) => event.key_sha256 === baseline.key_sha256 &&
       event.occurrence >= 2 && event.occurrence <= 65);
     assert.equal(timed.length, 64,
