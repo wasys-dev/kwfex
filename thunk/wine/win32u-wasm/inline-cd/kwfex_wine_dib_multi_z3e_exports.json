@@ -193,6 +193,22 @@
       "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, pat_va:i64, p_stride:i32, pat_w:i32, pat_h:i32, org_x:i32, org_y:i32, rop_mode:i32) -> i32",
       "impl": "arbitrary pat_w x pat_h CreatePatternBrush 32-bpp tiler (signed org_x/org_y, negative strides, rop_mode 0..3, 256-px stack tile v128 loop, atomic 2D preflight, 0 extract/replace_lane)"
     },
+    "kwfex_z3e_batch_blend_8888": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, descs_va:i64, count:i32, const_alpha:i32, alpha_fmt:i32, src_compression:i32) -> i32",
+      "impl": "single-call batched sprite/glyph AlphaBlend 8888 ({dx,dy,sx,sy,w,h} 24B descriptors, stack-cached <=64 + >64 streaming, exact dst/descs alias reject, atomic Phase-1 2D preflight, zero duplicate preflight, v128)"
+    },
+    "kwfex_z3e_batch_copy_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, descs_va:i64, count:i32) -> i32",
+      "impl": "single-call batched sprite/glyph 32-bpp overlap-safe BitBlt copy ({dx,dy,sx,sy,w,h} 24B descriptors, stack-cached <=64 + >64 streaming, exact dst/descs alias reject, atomic Phase-1 2D preflight, zero duplicate preflight)"
+    },
+    "kwfex_z3e_solid_16": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, color16:i32) -> i32",
+      "impl": "16-bpp RGB565/RGB555 fast v128 fill (i16x8.splat / uniform back_fill_b, negative stride & cross-page safe, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_copy_rect_16": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "16-bpp overlap-safe memmove copy (H+/H-/V+/self/diagonal, odd widths, negative stride, back_copy_b2b, atomic 2D preflight)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"

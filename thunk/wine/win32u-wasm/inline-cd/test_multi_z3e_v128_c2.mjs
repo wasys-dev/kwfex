@@ -1855,6 +1855,200 @@ let rop3HalftoneTileOk = false;
   console.log("H3_ROP3_HALFTONE_TILE_CHECK rop3_codes=14 halftone_cases=4 tile_cases=5 zero_partial_mutation=true dummy_writes=0 liveLinuxIntegration=false");
 }
 
+/* 4f. H3_BATCH_SPRITE_AND_16BPP_CHECK: batch_blend_8888, batch_copy_32, solid_16, copy_rect_16 (60 exports)! */
+let batchSprite16Us = null;
+{
+  const PW = 256, PH = 256, PS = PW * 4, PB = PS * PH;
+  const P_DST = 0x00007ffff0000000n, P_SRC = 0x0000555501235000n, P_DESC = 0x0000444400100000n;
+  const LAST_PAGE = P_DST + 63n * PAGE_SIZE;
+  const dInit = new Uint8Array(PB); fillPattern(dInit, 0x31415926);
+  const sInit = new Uint8Array(PB); fillPattern(sInit, 0x27182818);
+  const dInitSha = sha256(dInit);
+
+  const packDescs = (list) => {
+    const b = new Uint8Array(list.length * 24), dv = new DataView(b.buffer);
+    for (let i = 0; i < list.length; i++) {
+      for (let k = 0; k < 6; k++) dv.setInt32(i * 24 + k * 4, list[i][k], true);
+    }
+    return b;
+  };
+  /* 32 sprites across the 256x256 framebuffer (incl. empty w=0 entry; last sprite touches LAST_PAGE!) */
+  const sprites32 = [];
+  for (let i = 0; i < 32; i++) {
+    const col = i & 7, row = i >> 3;
+    const w = (i === 5) ? 0 : 16; /* explicit empty sprite skipped cleanly */
+    const h = 16;
+    const dx = col * 32 + 4, dy = (row === 3) ? 240 : (row * 56 + 4);
+    const sx = col * 24, sy = row * 40;
+    sprites32.push([dx, dy, sx, sy, w, h]);
+  }
+
+  const h = new MockHost();
+  h.mapScattered(P_DST, PB); h.mapScattered(P_SRC, PB); h.mapScattered(P_DESC, 16384);
+  const ins = new WebAssembly.Instance(mod, h.imports());
+  const x = ins.exports;
+  x.kwfex_inline_reset_stats();
+  x.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+
+  /* Parity for count = 0, 1, 8, 32 (batch_blend_8888 & batch_copy_32) */
+  for (const n of [0, 1, 8, 32]) {
+    const sub = sprites32.slice(0, n);
+    h.writeBytes(P_DESC, packDescs(sub));
+
+    /* batch_blend_8888 */
+    h.writeBytes(P_DST, dInit); h.writeBytes(P_SRC, sInit);
+    for (const [dx, dy, sx, sy, w, hh] of sub) {
+      if (w <= 0 || hh <= 0) continue;
+      assert.equal(x.kwfex_z3e_blend_8888(P_DST + BigInt(dy * PS + dx * 4), P_SRC + BigInt(sy * PS + sx * 4), w, hh, PS, 173, 1, 0), 0);
+    }
+    const expBlend = sha256(h.readBytes(P_DST, PB));
+    h.writeBytes(P_DST, dInit); h.writeBytes(P_SRC, sInit);
+    assert.equal(x.kwfex_z3e_batch_blend_8888(P_DST, PS, P_SRC, PS, P_DESC, n, 173, 1, 0), 0, `batch_blend_8888 n=${n}`);
+    assert.equal(sha256(h.readBytes(P_DST, PB)), expBlend, `batch_blend_8888 parity n=${n}`);
+
+    /* batch_copy_32 */
+    h.writeBytes(P_DST, dInit); h.writeBytes(P_SRC, sInit);
+    for (const [dx, dy, sx, sy, w, hh] of sub) {
+      if (w <= 0 || hh <= 0) continue;
+      assert.equal(x.kwfex_z3e_copy_rect_32(P_DST + BigInt(dy * PS + dx * 4), P_SRC + BigInt(sy * PS + sx * 4), w, hh, PS, PS), 0);
+    }
+    const expCopy = sha256(h.readBytes(P_DST, PB));
+    h.writeBytes(P_DST, dInit); h.writeBytes(P_SRC, sInit);
+    assert.equal(x.kwfex_z3e_batch_copy_32(P_DST, PS, P_SRC, PS, P_DESC, n), 0, `batch_copy_32 n=${n}`);
+    assert.equal(sha256(h.readBytes(P_DST, PB)), expCopy, `batch_copy_32 parity n=${n}`);
+  }
+
+  /* Different src/dst stride test on batch_blend_8888 (e.g. sprite atlas s_stride=512 -> dst d_stride=1024) */
+  {
+    const sub = [[4, 4, 0, 0, 16, 16], [28, 20, 16, 8, 12, 10]];
+    h.writeBytes(P_DESC, packDescs(sub));
+    h.writeBytes(P_DST, dInit); h.writeBytes(P_SRC, sInit);
+    assert.equal(x.kwfex_z3e_batch_blend_8888(P_DST, PS, P_SRC, 512, P_DESC, 2, 173, 1, 0), 0, "batch_blend diff stride");
+    const gotDiff = sha256(h.readBytes(P_DST, PB));
+    h.writeBytes(P_DST, dInit); h.writeBytes(P_SRC, sInit);
+    for (const [dx, dy, sx, sy, w, hh] of sub) {
+      assert.equal(x.kwfex_z3e_blend_stretch_8888(P_DST + BigInt(dy * PS + dx * 4), PS, P_SRC + BigInt(sy * 512 + sx * 4), 512, w, hh, w, hh, 173, 1, 0), 0);
+    }
+    assert.equal(gotDiff, sha256(h.readBytes(P_DST, PB)), "batch_blend diff stride parity");
+  }
+
+  /* 16-bpp solid_16 & copy_rect_16 (disjoint, H+/H-/V+ overlap, odd widths, negative stride!) */
+  for (const [w, hh, col] of [[1, 1, 0x1234], [3, 5, 0x5555], [7, 4, 0xf81f], [15, 9, 0x07e0], [64, 32, 0xabcd]]) {
+    const s16 = w * 2, b16 = s16 * hh;
+    const exp = new Uint8Array(b16), e16 = new Uint16Array(exp.buffer);
+    e16.fill(col & 0xffff);
+    h.writeBytes(P_DST, dInit.subarray(0, b16));
+    assert.equal(x.kwfex_z3e_solid_16(P_DST, s16, w, hh, col), 0, `solid_16 ${w}x${hh}`);
+    assert.equal(sha256(h.readBytes(P_DST, b16)), sha256(exp), `solid_16 parity ${w}x${hh}`);
+  }
+  /* solid_16 negative stride */
+  {
+    const w = 15, hh = 9, s16 = w * 2, b16 = s16 * hh;
+    const exp = new Uint8Array(b16), e16 = new Uint16Array(exp.buffer);
+    e16.fill(0x3a5c);
+    h.writeBytes(P_DST, dInit.subarray(0, b16));
+    assert.equal(x.kwfex_z3e_solid_16(P_DST + BigInt((hh - 1) * s16), -s16, w, hh, 0x3a5c), 0, "solid_16 neg stride");
+    assert.equal(sha256(h.readBytes(P_DST, b16)), sha256(exp), "solid_16 neg stride parity");
+  }
+  /* copy_rect_16 disjoint + H+/H-/V+ overlap + self + negative stride */
+  {
+    const cw = 60, ch = 20, s16 = 64 * 2, b16 = s16 * 24;
+    const buf = dInit.subarray(0, b16);
+    for (const [lbl, dOff, sOff, neg] of [
+      ["disjoint", -1, -1, false],
+      ["H+2", 2, 0, false],
+      ["H-2", 0, 2, false],
+      ["V+1", s16, 0, false],
+      ["self", 0, 0, false],
+      ["neg_V+1", 0, s16, true],
+    ]) {
+      if (lbl === "disjoint") {
+        h.writeBytes(P_DST, buf); h.writeBytes(P_SRC, sInit.subarray(0, b16));
+        assert.equal(x.kwfex_z3e_copy_rect_16(P_DST, s16, P_SRC, s16, cw, ch), 0, "copy_rect_16 disjoint");
+        const exp = buf.slice();
+        for (let y = 0; y < ch; y++) exp.set(sInit.subarray(y * s16, y * s16 + cw * 2), y * s16);
+        assert.equal(sha256(h.readBytes(P_DST, b16)), sha256(exp), "copy_rect_16 disjoint parity");
+      } else {
+        h.writeBytes(P_DST, buf);
+        const ref = buf.slice();
+        const revY = neg ? (dOff < sOff) : (dOff > sOff);
+        for (let yi = 0; yi < ch; yi++) {
+          const y = revY ? (ch - 1 - yi) : yi;
+          const rowBase = neg ? ((ch - 1 - y) * s16) : (y * s16);
+          const ds = dOff + rowBase, ss = sOff + rowBase;
+          ref.copyWithin(ds, ss, ss + cw * 2);
+        }
+        const dBase = P_DST + BigInt(dOff + (neg ? (ch - 1) * s16 : 0));
+        const sBase = P_DST + BigInt(sOff + (neg ? (ch - 1) * s16 : 0));
+        const st = neg ? -s16 : s16;
+        assert.equal(x.kwfex_z3e_copy_rect_16(dBase, st, sBase, st, cw, ch), 0, `copy_rect_16 ${lbl}`);
+        assert.equal(sha256(h.readBytes(P_DST, b16)), sha256(ref), `copy_rect_16 parity ${lbl}`);
+      }
+    }
+  }
+
+  /* Last-sprite / last-row COW_RO (-5) & code_flag (-6) zero-partial-mutation proofs! */
+  for (const [faultLabel, ovFn, expRc] of [
+    ["COW_RO", (p) => (p === LAST_PAGE ? { cowRo: true } : {}), -5],
+    ["code_flag", (p) => (p === LAST_PAGE ? { codeMarked: true } : {}), -6],
+  ]) {
+    const hf = new MockHost();
+    hf.mapScattered(P_DST, PB, ovFn); hf.mapScattered(P_SRC, PB); hf.mapScattered(P_DESC, 16384);
+    hf.writeBytes(P_DST, dInit); hf.writeBytes(P_SRC, sInit); hf.writeBytes(P_DESC, packDescs(sprites32));
+    const inf = new WebAssembly.Instance(mod, hf.imports());
+    const fx = inf.exports;
+    fx.kwfex_inline_reset_stats();
+    fx.kwfex_inline_bind_tlb(hf.tlbRBase, hf.tlbWBase, 1);
+    assert.equal(fx.kwfex_z3e_batch_blend_8888(P_DST, PS, P_SRC, PS, P_DESC, 32, 173, 1, 0), expRc, `batch_blend ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_batch_copy_32(P_DST, PS, P_SRC, PS, P_DESC, 32), expRc, `batch_copy ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_solid_16(P_DST, PS, 256, 256, 0x1234), expRc, `solid_16 ${faultLabel}`);
+    assert.equal(fx.kwfex_z3e_copy_rect_16(P_DST, PS, P_SRC, PS, 256, 256), expRc, `copy_rect_16 ${faultLabel}`);
+    assert.equal(sha256(hf.readBytes(P_DST, PB)), dInitSha, `batch/16bpp ${faultLabel} 0 bytes mutated`);
+    assert.equal(hf.storeCalls, 0, `batch/16bpp ${faultLabel} dummy_writes=0`);
+  }
+
+  /* dst vs descs_va alias overlap reject (rc=1) */
+  {
+    const ha = new MockHost();
+    ha.mapScattered(0x00007fffff900000n, 4096);
+    const sOff = ha.pages.get(0x00007fffff900000n).off;
+    ha.pages.set(0x000055555f900000n, { off: sOff, cowRo: false, codeMarked: false });
+    ha.fillTlb(0x000055555f900000n, false);
+    ha.writeBytes(0x000055555f900000n, packDescs([[0, 0, 0, 0, 8, 1]]));
+    const ia = new WebAssembly.Instance(mod, ha.imports());
+    const ax = ia.exports;
+    ax.kwfex_inline_reset_stats();
+    ax.kwfex_inline_bind_tlb(ha.tlbRBase, ha.tlbWBase, 1);
+    assert.equal(ax.kwfex_z3e_batch_blend_8888(0x00007fffff900000n, 32, P_SRC, 32, 0x000055555f900000n, 1, 173, 1, 0), 1, "batch_blend dst/descs alias");
+    assert.equal(ax.kwfex_z3e_batch_copy_32(0x00007fffff900000n, 32, P_SRC, 32, 0x000055555f900000n, 1), 1, "batch_copy dst/descs alias");
+  }
+
+  /* Warm V8 mock-TLB timing: batch32_1call vs batch32_32calls (liveLinuxIntegration=false!) */
+  const tMed = (f, wu = 100, it = 100) => {
+    for (let i = 0; i < wu; i++) f();
+    const a = [];
+    for (let i = 0; i < it; i++) { const t0 = process.hrtime.bigint(); f(); a.push(Number(process.hrtime.bigint() - t0)); }
+    a.sort((p, q) => p - q);
+    return Number((a[a.length >> 1] / 1e3).toFixed(2));
+  };
+  h.writeBytes(P_DESC, packDescs(sprites32));
+  const liveSprites = sprites32.filter((s) => s[4] > 0 && s[5] > 0);
+  const b1 = tMed(() => x.kwfex_z3e_batch_blend_8888(P_DST, PS, P_SRC, PS, P_DESC, 32, 173, 1, 0));
+  const b32 = tMed(() => {
+    for (const [dx, dy, sx, sy, w, hh] of liveSprites) {
+      x.kwfex_z3e_blend_8888(P_DST + BigInt(dy * PS + dx * 4), P_SRC + BigInt(sy * PS + sx * 4), w, hh, PS, 173, 1, 0);
+    }
+  });
+  const c1 = tMed(() => x.kwfex_z3e_batch_copy_32(P_DST, PS, P_SRC, PS, P_DESC, 32));
+  const c32 = tMed(() => {
+    for (const [dx, dy, sx, sy, w, hh] of liveSprites) {
+      x.kwfex_z3e_copy_rect_32(P_DST + BigInt(dy * PS + dx * 4), P_SRC + BigInt(sy * PS + sx * 4), w, hh, PS, PS);
+    }
+  });
+  batchSprite16Us = { blend32_1call_us: b1, blend32_32calls_us: b32, copy32_1call_us: c1, copy32_32calls_us: c32 };
+  console.log(`H3_BATCH_SPRITE_AND_16BPP_CHECK sprites=32 blend32_1call=${b1}us blend32_32calls=${b32}us copy32_1call=${c1}us copy32_32calls=${c32}us zero_partial_mutation=true dummy_writes=0 liveLinuxIntegration=false`);
+}
+
 /* 5. V8 mock-TLB report (64x64 & 256x256, clearly labeled v8_mock_tlb_only!) */
 const measure = (fn, wu, it) => {
   for (let i = 0; i < wu; i++) fn();
@@ -1941,6 +2135,7 @@ const report = {
   clippedStretchUs,
   scaledAlphaTransOk,
   rop3HalftoneTileOk,
+  batchSprite16Us,
   wasmSizeBytes,
   functionImportCount: fnImports.length,
   statsIndices: { page_slice_hits: IDX_PS_HITS, page_slice_misses: IDX_PS_MISSES },
