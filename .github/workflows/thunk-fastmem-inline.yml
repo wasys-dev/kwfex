@@ -273,6 +273,8 @@ jobs:
             --export=portable_preflight_clip_rects_rw_guestva \
             --export=portable_atomic_bitmask_step_guestva \
             --export=portable_ticket_try_run_guestva \
+            --export=portable_pixman_src_over_2d_guestva \
+            --export=portable_atomic_queue_run_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -408,6 +410,11 @@ jobs:
           for w in out/portable_atomics_mode_d_up64.wat out/portable_atomics_mode_d_up32.wat; do
             if grep -qE '\.atomic\.' "$w"; then echo "FAIL: unexpected .atomic. in unshared C11 consumer $w"; exit 1; fi
           done
+          node --check thunk/fastmem-fex/inline/test_real_libs_suite.mjs
+          node thunk/fastmem-fex/inline/test_real_libs_suite.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/z3-real-libs-summary.json | tee out/z3-real-libs-summary.txt
+          cat out/z3-real-libs-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat

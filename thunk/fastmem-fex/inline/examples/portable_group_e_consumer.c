@@ -3124,3 +3124,159 @@ int32_t portable_ticket_try_run_guestva(
   *out_ticket = ticket;
   return KWFEX_GVA_ST_OK;
 }
+
+/* ============================================================================
+ * Real-World Multi-Library Adoption Suite Helpers (Z3_REAL_LIBS_SUITE):
+ *   1. Pixman-style Porter-Duff SRC_OVER 2D compositing (premultiplied RGBA8888)
+ *      with upfront atomic kwfex_gva_preflight_rect_rw (dummy_writes=0).
+ *   2. libc/pthread-style bounded lock-free ring-buffer queue using native
+ *      kwfex_gva_atomic_* ops (0xfe on shared / zero 0xfe on unshared).
+ * ============================================================================ */
+static uint32_t pixman_div255_round(uint32_t p) {
+  uint32_t x = p + 128u;
+  return (x + (x >> 8)) >> 8;
+}
+
+static uint32_t pixman_src_over_px(uint32_t sp, uint32_t dp) {
+  uint32_t inv_a = 255u - (sp >> 24);
+  uint32_t out = 0u;
+  for (uint32_t s = 0u; s < 32u; s += 8u) {
+    uint32_t sc = (sp >> s) & 0xffu;
+    uint32_t dc = (dp >> s) & 0xffu;
+    uint32_t v = sc + pixman_div255_round(dc * inv_a);
+    if (v > 255u) v = 255u;
+    out |= (v << s);
+  }
+  return out;
+}
+
+int32_t portable_pixman_src_over_2d_guestva(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src_va, int64_t src_stride,
+    int32_t w, int32_t h, int32_t use_v128) {
+  if (w < 0 || h < 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (w == 0 || h == 0) return KWFEX_GVA_ST_OK;
+  if (w > 0x1fffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t row_bytes = w * 4;
+  int32_t pf = kwfex_gva_preflight_rect_rw(dst_va, dst_stride, src_va, src_stride, row_bytes, h);
+  if (pf != 0) return pf;
+  v128_t c255 = wasm_i8x16_splat((int8_t)255);
+  v128_t c128 = wasm_i16x8_splat(128);
+  for (int32_t y = 0; y < h; y++) {
+    uint64_t cur_d = dst_va + (uint64_t)((int64_t)y * dst_stride);
+    uint64_t cur_s = src_va + (uint64_t)((int64_t)y * src_stride);
+    int32_t rem = row_bytes;
+    while (rem > 0) {
+      uint64_t offs[2] = { 0, 0 };
+      int32_t n = kwfex_raw_page_slice_rw_span(cur_d, cur_s, rem, offs);
+      if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+      if (n < 4) {
+        /* Split-pixel cross-page boundary fallback (exact 4 B via backing byte helpers). */
+        uint32_t sp = 0u, dp = 0u;
+        uint64_t b_offs[4][2];
+        for (int32_t k = 0; k < 4; k++) {
+          uint64_t uk = (uint64_t)(uint32_t)k;
+          int32_t bn = kwfex_raw_page_slice_rw_span(cur_d + uk, cur_s + uk, 1, b_offs[k]);
+          if (bn < 1) return -KWFEX_GVA_ST_COW_RO;
+          sp |= (kwfex_back_load_u8(b_offs[k][1]) << (uk * 8u));
+          dp |= (kwfex_back_load_u8(b_offs[k][0]) << (uk * 8u));
+        }
+        uint32_t op = pixman_src_over_px(sp, dp);
+        for (int32_t k = 0; k < 4; k++) {
+          uint64_t uk = (uint64_t)(uint32_t)k;
+          kwfex_back_store_u8(b_offs[k][0], (op >> (uk * 8u)) & 0xffu);
+        }
+        cur_d += 4u;
+        cur_s += 4u;
+        rem -= 4;
+        continue;
+      }
+      int32_t full = n & ~3;
+      int32_t i = 0;
+      if (use_v128) {
+        for (; i + 16 <= full; i += 16) {
+          uint64_t ui = (uint64_t)(uint32_t)i;
+          v128_t sp = kwfex_back_load_v128(offs[1] + ui);
+          v128_t dp = kwfex_back_load_v128(offs[0] + ui);
+          v128_t av = wasm_i8x16_shuffle(sp, sp, 3,3,3,3, 7,7,7,7, 11,11,11,11, 15,15,15,15);
+          v128_t inv = wasm_i8x16_sub(c255, av);
+          v128_t lo = wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dp), wasm_u16x8_extend_low_u8x16(inv)),
+            c128);
+          lo = wasm_u16x8_shr(wasm_i16x8_add(lo, wasm_u16x8_shr(lo, 8)), 8);
+          v128_t hi = wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dp), wasm_u16x8_extend_high_u8x16(inv)),
+            c128);
+          hi = wasm_u16x8_shr(wasm_i16x8_add(hi, wasm_u16x8_shr(hi, 8)), 8);
+          v128_t res = wasm_u8x16_add_sat(sp, wasm_u8x16_narrow_i16x8(lo, hi));
+          kwfex_back_store_v128(offs[0] + ui, res);
+        }
+      }
+      for (; i < full; i += 4) {
+        uint64_t ui = (uint64_t)(uint32_t)i;
+        uint32_t sp = kwfex_back_load_u32(offs[1] + ui);
+        uint32_t dp = kwfex_back_load_u32(offs[0] + ui);
+        kwfex_back_store_u32(offs[0] + ui, pixman_src_over_px(sp, dp));
+      }
+      cur_d += (uint64_t)(uint32_t)full;
+      cur_s += (uint64_t)(uint32_t)full;
+      rem -= full;
+    }
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_atomic_queue_run_guestva(
+    uint64_t q_va, uint32_t cap, int32_t n_ops,
+    uint32_t *out_checksum, uint32_t *out_full_drops) {
+  if (cap < 2u || cap > 64u || (cap & (cap - 1u)) != 0u || n_ops < 0) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  uint32_t mask = cap - 1u;
+  int32_t rc = kwfex_gva_atomic_store_u32(q_va + 0u, 0u);  /* head */
+  if (rc != 0) return rc;
+  rc = kwfex_gva_atomic_store_u32(q_va + 4u, 0u);          /* tail */
+  if (rc != 0) return rc;
+  rc = kwfex_gva_atomic_store_u32(q_va + 8u, 0u);          /* dropped */
+  if (rc != 0) return rc;
+  uint32_t sum = 0u;
+  uint32_t tmp = 0u;
+  for (int32_t i = 0; i < n_ops; i++) {
+    uint32_t head = 0u, tail = 0u;
+    rc = kwfex_gva_atomic_load_u32(q_va + 0u, &head);
+    if (rc != 0) return rc;
+    rc = kwfex_gva_atomic_load_u32(q_va + 4u, &tail);
+    if (rc != 0) return rc;
+    uint32_t item = (uint32_t)(i * 2654435761u + 17u);
+    if (head - tail >= cap) {
+      rc = kwfex_gva_atomic_rmw_add_u32(q_va + 8u, 1u, &tmp);
+      if (rc != 0) return rc;
+    } else {
+      rc = kwfex_gva_atomic_store_u32(q_va + 16u + (uint64_t)((head & mask) * 4u), item);
+      if (rc != 0) return rc;
+      rc = kwfex_gva_atomic_cmpxchg_u32(q_va + 0u, head, head + 1u, &tmp);
+      if (rc != 0) return rc;
+    }
+    /* Pop one whenever queued count >= 2 (leaves steady items + triggers wraparound). */
+    rc = kwfex_gva_atomic_load_u32(q_va + 0u, &head);
+    if (rc != 0) return rc;
+    if (head - tail >= 2u || i == n_ops - 1) {
+      while (tail < head) {
+        uint32_t val = 0u;
+        rc = kwfex_gva_atomic_load_u32(q_va + 16u + (uint64_t)((tail & mask) * 4u), &val);
+        if (rc != 0) return rc;
+        sum = (sum * 16777619u) ^ val;
+        tail++;
+        rc = kwfex_gva_atomic_store_u32(q_va + 4u, tail);
+        if (rc != 0) return rc;
+        if (i != n_ops - 1) break;
+      }
+    }
+  }
+  uint32_t drops = 0u;
+  rc = kwfex_gva_atomic_load_u32(q_va + 8u, &drops);
+  if (rc != 0) return rc;
+  *out_checksum = sum;
+  *out_full_drops = drops;
+  return KWFEX_GVA_ST_OK;
+}
