@@ -428,9 +428,12 @@ jobs:
           fi
           clang-22 --target=wasm64-unknown-unknown -c "$out/wine-lowered-markers.ll" \
             -o "$RUNNER_TEMP/wine-guestva-lowered.o"
-          clang-22 --target=wasm64-unknown-unknown -c "$out/wine-auto-hoist-markers.ll" \
+          # Optimize both auto-hoisted variants at the same level; plain -c
+          # used O0 backend codegen and made the SIMD comparison spill-heavy.
+          clang-22 --target=wasm64-unknown-unknown -O2 -c "$out/wine-auto-hoist-markers.ll" \
             -o "$RUNNER_TEMP/wine-auto-hoist-lowered.o"
-          clang-22 --target=wasm64-unknown-unknown -msimd128 -c "$out/wine-auto-hoist-simd-markers.ll" \
+          clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 \
+            -c "$out/wine-auto-hoist-simd-markers.ll" \
             -o "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
@@ -526,6 +529,23 @@ jobs:
             "$out/auto-d0-guestva-marked.wasm" "$out/auto-hoist-guestva-marked.wasm" \
             "$out/wine-auto-hoist-guestva-marked.wasm" \
             "$out/wine-auto-hoist-simd-guestva-marked.wasm" "$out"
+          wasm2wat --enable-all --generate-names \
+            "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm" \
+            -o "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat"
+          count_wat_ops() {
+            local pattern="$1"
+            local count
+            count=$(grep -Eo "$pattern" \
+              "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat" | wc -l | tr -d '[:space:]' || true)
+            printf '%s' "${count:-0}"
+          }
+          wat_v128_loads=$(count_wat_ops 'v128\.load([[:space:]]|$)')
+          wat_v128_stores=$(count_wat_ops 'v128\.store([[:space:]]|$)')
+          wat_extract_lanes=$(count_wat_ops '[[:alnum:]_]+\.extract_lane(_[su])?')
+          wat_replace_lanes=$(count_wat_ops '[[:alnum:]_]+\.replace_lane')
+          echo "WINE_AUTO_E_SIMD_WAT_AUDIT v128_loads=$wat_v128_loads v128_stores=$wat_v128_stores extract_lane=$wat_extract_lanes replace_lane=$wat_replace_lanes"
+          test "$wat_v128_loads" -gt 0 && test "$wat_v128_stores" -gt 0
+          echo 'WINE_AUTO_E_SIMD_WAT_AUDIT=PASS'
           wine_hoisted=$(jq -r '.totals.auto_hoisted_loops' "$out/wine-auto-hoist-provenance.json")
           test "$wine_hoisted" -ge 1
           echo "LLVM_WINE_AUTO_HOIST_GROUP_E=PASS hoisted_loops=$wine_hoisted remaining_raw_imports=0 fallback=checked_per_element mode_c=1 mode_d_up64=1 mode_d_up32=1"
