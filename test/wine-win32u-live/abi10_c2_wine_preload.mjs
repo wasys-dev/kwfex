@@ -34,19 +34,20 @@ const KWFEX_WINE_BLEND_MAGIC = 0x44424c4e;
 const KWFEX_WINE_BLEND_VERSION = 1;
 const KWFEX_WINE_BLEND_MAX_RECTS = 256;
 
-const arm = process.env.KWFEX_WINE_LIVE_ARM; // "c" | "d0" | "z3e" | "z3e_wp" | "e_auto"
+const arm = process.env.KWFEX_WINE_LIVE_ARM; // "c" | "d0" | "z3e" | "z3e_wp" | "z3e_v128" | "e_auto" | "e_auto_simd"
 const h3Dir = process.env.KWFEX_WINE_H3_DIR ? resolve(process.env.KWFEX_WINE_H3_DIR) : null;
 const c1Dir = process.env.KWFEX_WINE_C1_DIR ? resolve(process.env.KWFEX_WINE_C1_DIR) : null;
 const statsOut = process.env.KWFEX_WINE_STATS_OUT ? resolve(process.env.KWFEX_WINE_STATS_OUT) : null;
 const profile = process.env.KWFEX_WINE_PROFILE || "up64";
 const useResident = process.env.KWFEX_WINE_RESIDENT_INSTANCE !== "0";
+const isEAuto = arm === "e_auto" || arm === "e_auto_simd";
 
 assert.ok(
-  arm === "c" || arm === "d0" || arm === "z3e" || arm === "z3e_wp" || arm === "z3e_v128" || arm === "e_auto",
+  arm === "c" || arm === "d0" || arm === "z3e" || arm === "z3e_wp" || arm === "z3e_v128" || isEAuto,
   `invalid KWFEX_WINE_LIVE_ARM: ${arm}`,
 );
 assert.ok(h3Dir, "KWFEX_WINE_H3_DIR is required");
-if (arm === "e_auto") assert.ok(c1Dir, "KWFEX_WINE_C1_DIR is required for arm=e_auto");
+if (isEAuto) assert.ok(c1Dir, `KWFEX_WINE_C1_DIR is required for arm=${arm}`);
 
 const WASM_MAP = {
   c: { dir: h3Dir, file: "kwfex_wine_dib_mode_c.wasm", mode: "c" },
@@ -55,6 +56,7 @@ const WASM_MAP = {
   z3e_wp: { dir: h3Dir, file: `kwfex_wine_dib_z3e_wp_${profile}_c2.wasm`, mode: "z3e" },
   z3e_v128: { dir: h3Dir, file: `kwfex_wine_dib_z3e_v128_wp_${profile}_c2.wasm`, mode: "z3e", preferZ3EV128: true },
   e_auto: { dir: c1Dir, file: `wine-auto-hoist-mode-d-${profile}-c2.wasm`, mode: "e_auto" },
+  e_auto_simd: { dir: c1Dir, file: `wine-auto-hoist-simd-mode-d-${profile}-c2.wasm`, mode: "e_auto" },
 };
 
 const spec = WASM_MAP[arm];
@@ -70,9 +72,9 @@ const disp = createWineInlineDDispatcher({
 });
 let quietEvents = false;
 
-// Explicit Mode C fallback ONLY for legacy smoke calls on e_auto where
+// Explicit Mode C fallback ONLY for legacy smoke calls on e_auto/e_auto_simd where
 // BLENDFUNCTION != {0, 0, 220, 0} (C1 #116's hardcoded wrapper signature).
-const fallbackModeC = arm === "e_auto"
+const fallbackModeC = isEAuto
   ? createWineInlineDDispatcher({
       moduleBytes: readFileSync(resolve(h3Dir, "kwfex_wine_dib_mode_c.wasm")),
       profile,
@@ -131,9 +133,9 @@ function buildReport(label) {
     policy: "WINE-METRICS-1231-1918",
     runtimeScope: "unkernel_abi10_up64_linux_live",
     c2KernelRef: "89c82ff2 (18316168022)",
-    h3ArtifactRef: "5b24667a (18324197637)",
-    z3ArtifactRef: "436fe21a (18316608008)",
-    c1ArtifactRef: arm === "e_auto" ? "4ca3415d (18322366371)" : null,
+    h3ArtifactRef: "f8540727 (18328347537)",
+    z3ArtifactRef: "0a3828c9 (18325789219) / 0bf53682 (18325563472)",
+    c1ArtifactRef: isEAuto ? "99dbe035 (18328048489)" : null,
     arm,
     label,
     mode: s.mode,
@@ -353,10 +355,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const faultKey = `${u64(a1).toString(16)}:${req.dst.bitsVa.toString(16)}:${req.src.bitsVa.toString(16)}`;
   const isRestart = trace.pendingFaultKeys.has(faultKey);
 
-  // Arms `c`/`d0`/`e_auto`: Phase-1 page-deduped host preflight guarantees zero
+  // Arms `c`/`d0`/`e_auto`/`e_auto_simd`: Phase-1 page-deduped host preflight guarantees zero
   // partial-write / double-blend on multi-page fork-COW DIBs (~4.7x fewer kernel
   // calls than per-row preflight on 256x256, ~16x fewer on 64x64).
-  if (arm === "c" || arm === "d0" || arm === "e_auto") {
+  if (arm === "c" || arm === "d0" || isEAuto) {
     const pf = hostPreflightRects(kernel, cpu, req, rects);
     if (!pf.ok) {
       if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
@@ -370,7 +372,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   }
 
   let finalStatus = KWFEX_WINE_BLEND_OK;
-  if (arm === "e_auto") {
+  if (isEAuto) {
     const matchesC1Blend =
       req.blendOp === 0 &&
       req.blendFlags === 0 &&

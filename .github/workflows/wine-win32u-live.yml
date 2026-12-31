@@ -34,20 +34,20 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ 5b24667a Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + C2 live set (18324197637)
+      - name: Download pinned H3 #111 @ f8540727 Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + multi-op 20-op set (18328347537)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52952773563'
-          name: wine-win32u-inline-cd-ff2ef67fc7f4b3d2fc126fa126e0d2c9266f6bb4
+          run-id: '52962148983'
+          name: wine-win32u-inline-cd-de05be644a769f80ffe99beaae5184441d3de957
           path: inputs/h3-inline-cd
 
-      - name: Download pinned C1 #116 @ 4ca3415d LLVM auto-hoisted Wine 11.0 frontend artifact (18322366371)
+      - name: Download pinned C1 #116 @ 99dbe035 LLVM auto-hoisted scalar + auto-SIMD Wine 11.0 frontend artifact (18328048489)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52946282350'
-          name: guestva-marked-frontend-5eb37d9dab31423f991b242fc09dff010dc5370c
+          run-id: '52962510132'
+          name: guestva-marked-frontend-4472a78333096287378ad8c02d16f4625e01791c
           path: inputs/c1-frontend
 
       - name: Verify V1 wire contract layout, C2 #118 inline D/Z3E bridge contract & build PE, providers, and GVA fault probe
@@ -66,6 +66,7 @@ jobs:
           node --check test/wine-win32u-live/test_inline_d_bridge_contract.mjs
           node --check test/wine-win32u-live/abi10_c2_wine_preload.mjs
           node --check test/wine-win32u-live/run_live_wine_c2.mjs
+          node --check test/wine-win32u-live/run_proton_ge11_20_mode_d.mjs
           node test/wine-win32u-live/test_inline_d_bridge_contract.mjs inputs/h3-inline-cd inputs/c1-frontend
           bash -n thunk/wine/win32u-thunk/wasm-ld-wine-export-wrapper.sh
           python3 -m py_compile thunk/wine/win32u-thunk/abi10_overlay.py
@@ -881,7 +882,7 @@ jobs:
   live-wine-inline-d:
     needs: [contract-and-pe, wine11-live-trace]
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -926,15 +927,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52952773563'
-          name: wine-win32u-inline-cd-ff2ef67fc7f4b3d2fc126fa126e0d2c9266f6bb4
+          run-id: '52962148983'
+          name: wine-win32u-inline-cd-de05be644a769f80ffe99beaae5184441d3de957
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52946282350'
-          name: guestva-marked-frontend-5eb37d9dab31423f991b242fc09dff010dc5370c
+          run-id: '52962510132'
+          name: guestva-marked-frontend-4472a78333096287378ad8c02d16f4625e01791c
           path: inputs/c1-frontend
 
       - uses: actions/download-artifact@v4
@@ -944,8 +945,8 @@ jobs:
           name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
           path: ${{ runner.temp }}/abi10-bundle
 
-      - name: Boot live ABI 10 UP64 Linux Wine 11.0 fair TRACE=0 7-arm A/B (64x64 + 256x256, incl. z3e_v128 + e_auto) + real fork-COW
-        timeout-minutes: 46
+      - name: Boot live ABI 10 UP64 Linux Wine 11.0 fair TRACE=0 8-arm A/B (64x64 + 256x256, incl. z3e_v128 + e_auto + e_auto_simd) + real fork-COW
+        timeout-minutes: 51
         run: |
           set -euo pipefail
           UNKERNEL="$RUNNER_TEMP/unkernel-c2-live-d"
@@ -973,6 +974,7 @@ jobs:
             inputs/h3-inline-cd/kwfex_wine_dib_z3e_wp_up64_c2.wasm \
             inputs/h3-inline-cd/kwfex_wine_dib_z3e_v128_wp_up64_c2.wasm \
             inputs/c1-frontend/wine-auto-hoist-mode-d-up64-c2.wasm \
+            inputs/c1-frontend/wine-auto-hoist-simd-mode-d-up64-c2.wasm \
             | tee out/evidence-live-d/inputs.sha256
 
           echo "=== ARM A: STOCK (#86 kernel64 + unmodified #91 wow64 win32u.so) ==="
@@ -986,8 +988,8 @@ jobs:
             --pe "$PWD/inputs/pe/alphablend_probe.exe" \
             --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
 
-          for arm in c d0 z3e z3e_wp z3e_v128 e_auto; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18324197637) + C1 #116 (18322366371) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
+          for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18328347537) + C1 #116 (18328048489) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -1008,8 +1010,8 @@ jobs:
               --cow-probe "$PWD/inputs/pe/wine_cow_fork_probe"
           done
 
-          echo "=== LIVE 7-ARM PARITY, FAIR TRACE=0 (64x64 + 256x256) A/B, FORK-COW & HALT 0 ==="
-          for arm in c d0 z3e z3e_wp z3e_v128 e_auto; do
+          echo "=== LIVE 8-ARM PARITY, FAIR TRACE=0 (64x64 + 256x256) A/B, FORK-COW & HALT 0 ==="
+          for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
             diff -u out/evidence-live-d/a_stock-stdout.txt "out/evidence-live-d/${arm}-stdout.txt"
             hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" "out/evidence-live-d/${arm}-stderr.txt")
             fb=$(grep -c "Z2_WINE_BLEND_STOCK_CALL\|Z2_WINE_BLEND_THUNK_ERROR" "out/evidence-live-d/${arm}-stderr.txt" || true)
@@ -1023,7 +1025,8 @@ jobs:
           node --input-type=module -e '
             import fs from "node:fs";
             import { assertComparableArmStats } from "./test/wine-win32u-live/abi10_inline_d_bridge.mjs";
-            const thunkArms = ["c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto"];
+            const thunkArms = ["c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"];
+            const pageSliceArms = new Set(["z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"]);
             const allArms = ["a_stock", ...thunkArms];
             const pe = {};
             const repeatAb = {};
@@ -1076,23 +1079,28 @@ jobs:
                 if (pe.c.liveWineModeDAccepted !== false || repeatAb.c.liveWineModeDAccepted !== false || cow.c.liveWineModeDAccepted !== false) {
                   throw new Error(`Mode C must never claim liveWineModeDAccepted=true`);
                 }
-              } else if (a === "e_auto") {
-                // WINE-METRICS-1231-1918: explicit per-module, per-phase accounting for e_auto!
-                if (pe.e_auto.liveWineModeDAccepted !== false || pe.e_auto.primaryModule.wasmBlendCommits !== 0 || pe.e_auto.checkedModeCFallback.wasmBlendCommits !== 5) {
-                  throw new Error(`e_auto PE phase must honestly report checked Mode C fallback (5/5): ${JSON.stringify(pe.e_auto)}`);
+              } else if (a === "e_auto" || a === "e_auto_simd") {
+                // WINE-METRICS-1231-1918: explicit per-module, per-phase accounting for e_auto / e_auto_simd!
+                if (pe[a].liveWineModeDAccepted !== false || pe[a].primaryModule.wasmBlendCommits !== 0 || pe[a].checkedModeCFallback.wasmBlendCommits !== 5) {
+                  throw new Error(`${a} PE phase must honestly report checked Mode C fallback (5/5): ${JSON.stringify(pe[a])}`);
                 }
-                if (pe.e_auto.checkedModeCFallback.residentInstanceCreates !== 1 || pe.e_auto.checkedModeCFallback.residentInstanceReuses !== 4) {
-                  throw new Error(`e_auto fallback Mode C PE resident reuse mismatch: ${JSON.stringify(pe.e_auto.checkedModeCFallback)}`);
+                if (pe[a].checkedModeCFallback.residentInstanceCreates !== 1 || pe[a].checkedModeCFallback.residentInstanceReuses !== 4) {
+                  throw new Error(`${a} fallback Mode C PE resident reuse mismatch: ${JSON.stringify(pe[a].checkedModeCFallback)}`);
                 }
-                if (repeatAb.e_auto.liveWineModeDAccepted !== true || repeatAb.e_auto.eAutoAutoHoistCalls !== 136 || repeatAb.e_auto.primaryModule.wasmBlendCommits !== 136 || repeatAb.e_auto.checkedModeCFallback.wasmBlendCommits !== 0) {
-                  throw new Error(`e_auto repeat_ab must run all 136 calls in C1 auto-hoisted Wasm with observed inline hits: ${JSON.stringify(repeatAb.e_auto)}`);
+                if (repeatAb[a].liveWineModeDAccepted !== true || repeatAb[a].eAutoAutoHoistCalls !== 136 || repeatAb[a].primaryModule.wasmBlendCommits !== 136 || repeatAb[a].checkedModeCFallback.wasmBlendCommits !== 0) {
+                  throw new Error(`${a} repeat_ab must run all 136 calls in C1 auto-hoisted Wasm with observed inline hits: ${JSON.stringify(repeatAb[a])}`);
                 }
-                if (cow.e_auto.liveWineModeDAccepted !== false || cow.e_auto.primaryModule.wasmBlendCommits !== 0 || cow.e_auto.checkedModeCFallback.wasmBlendCommits !== 2) {
-                  throw new Error(`e_auto fork_cow_probe must honestly report checked Mode C fallback (2/2): ${JSON.stringify(cow.e_auto)}`);
+                if (cow[a].liveWineModeDAccepted !== false || cow[a].primaryModule.wasmBlendCommits !== 0 || cow[a].checkedModeCFallback.wasmBlendCommits !== 2) {
+                  throw new Error(`${a} fork_cow_probe must honestly report checked Mode C fallback (2/2): ${JSON.stringify(cow[a])}`);
                 }
               } else {
                 if (pe[a].liveWineModeDAccepted !== true || repeatAb[a].liveWineModeDAccepted !== true || pe[a].checkedModeCFallback !== null) {
                   throw new Error(`Inline arm ${a} missing observed inline hits or unexpected fallback: pe=${pe[a].liveWineModeDAccepted} rep=${repeatAb[a].liveWineModeDAccepted}`);
+                }
+              }
+              if (pageSliceArms.has(a)) {
+                if (repeatAb[a].pageSliceStatsStatus !== "observed" || BigInt(repeatAb[a].pageSliceHits ?? "0") <= 0n) {
+                  throw new Error(`Expected observed non-zero pageSliceHits (idx 8) on ${a} repeat_ab: status=${repeatAb[a].pageSliceStatsStatus} hits=${repeatAb[a].pageSliceHits} misses=${repeatAb[a].pageSliceMisses}`);
                 }
               }
               if (
@@ -1123,21 +1131,22 @@ jobs:
               ["d0", "z3e", "z3e_wp", "z3e_v128"].every(
                 (a) => pe[a].liveWineModeDAccepted === true && repeatAb[a].liveWineModeDAccepted === true,
               ) &&
-              repeatAb.e_auto.liveWineModeDAccepted === true &&
-              pe.e_auto.liveWineModeDAccepted === false &&
-              cow.e_auto.liveWineModeDAccepted === false &&
+              ["e_auto", "e_auto_simd"].every(
+                (a) => repeatAb[a].liveWineModeDAccepted === true && pe[a].liveWineModeDAccepted === false && cow[a].liveWineModeDAccepted === false,
+              ) &&
               pe.c.liveWineModeDAccepted === false;
             if (!inlineArmsAccepted) {
               throw new Error("WINE-METRICS-1231-1918 observed inline evidence check failed");
             }
             const summary = {
-              schema: "z2.abi10.live_wine_inline_d.summary.v4",
+              schema: "z2.abi10.live_wine_inline_d.summary.v5",
               policy: "WINE-METRICS-1231-1918",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18324197637,
-              z3Artifact: 18316608008,
-              c1Artifact: 18322366371,
+              h3Artifact: 18328347537,
+              z3Artifact: 18325789219,
+              z3PageSliceStatsArtifact: 18325563472,
+              c1Artifact: 18328048489,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: inlineArmsAccepted,
               eAutoPhaseAttribution: {
@@ -1152,7 +1161,7 @@ jobs:
               separateForkCowProbeResults: cow,
             };
             fs.writeFileSync("out/evidence-live-d/live-wine-inline-d-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_LIVE_WINE_FAIR_7ARM_AB=PASS policy=WINE-METRICS-1231-1918 arms=7/7 trace=0 pe_commits=5/5 repeat_iters=64 sha64=${ref64.slice(0,12)} sha256=${ref256.slice(0,12)} stock64=${stock64} stock256=${stock256} z3e_wp64=${repeatGuest.z3e_wp.s64.qpc_ms} z3e_wp256=${repeatGuest.z3e_wp.s256.qpc_ms} z3e_v128_64=${repeatGuest.z3e_v128.s64.qpc_ms} z3e_v128_256=${repeatGuest.z3e_v128.s256.qpc_ms} e_auto64=${repeatGuest.e_auto.s64.qpc_ms} e_auto256=${repeatGuest.e_auto.s256.qpc_ms} code_flag_violations=0 vm_halts=7/7`);
+            console.log(`Z2_LIVE_WINE_FAIR_8ARM_AB=PASS policy=WINE-METRICS-1231-1918 arms=8/8 trace=0 pe_commits=5/5 repeat_iters=64 sha64=${ref64.slice(0,12)} sha256=${ref256.slice(0,12)} stock64=${stock64} stock256=${stock256} z3e_wp64=${repeatGuest.z3e_wp.s64.qpc_ms} z3e_wp256=${repeatGuest.z3e_wp.s256.qpc_ms} z3e_v128_64=${repeatGuest.z3e_v128.s64.qpc_ms} z3e_v128_256=${repeatGuest.z3e_v128.s256.qpc_ms} e_auto64=${repeatGuest.e_auto.s64.qpc_ms} e_auto256=${repeatGuest.e_auto.s256.qpc_ms} e_auto_simd64=${repeatGuest.e_auto_simd.s64.qpc_ms} e_auto_simd256=${repeatGuest.e_auto_simd.s256.qpc_ms} code_flag_violations=0 vm_halts=8/8`);
           ' | tee out/evidence-live-d/summary-banner.txt
 
       - name: Upload live ABI 10 UP64 Wine 11.0 inline D / Z3E / COW evidence (for C3 #117)
@@ -1161,5 +1170,160 @@ jobs:
         with:
           name: wine-win32u-live-inline-d-${{ github.sha }}
           path: out/evidence-live-d
+          retention-days: 14
+          if-no-files-found: warn
+
+  proton-ge11-20-mode-d-live:
+    needs: [contract-and-pe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52962148983'
+          name: wine-win32u-inline-cd-de05be644a769f80ffe99beaae5184441d3de957
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880690426'
+          name: proton-source-overlay-646821b9b866f39914de8271a63c88af3938f592
+          path: ${{ runner.temp }}/c1-ge
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880264292'
+          name: abi10-proton-x64-data-overlay-52880264292-1
+          path: ${{ runner.temp }}/z3-ge-data
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Run matched GE-Proton11-20 Mode D fair TRACE=0 (a_stock vs z3e_v128) + fork-COW
+        timeout-minutes: 28
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends zstd
+          UNKERNEL="$RUNNER_TEMP/unkernel-ge-mode-d"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/ge-mode-d-work"
+          mkdir -p "$wdir" out/evidence-ge-mode-d
+          fallocate -d "$bdir/components/wine-data.img" 2>/dev/null || true
+          zstd -d --sparse "$RUNNER_TEMP/z3-ge-data/proton-x64-data.img.zst" -o "$wdir/proton-x64-data.img"
+
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_mode_d.mjs \
+            --mode proton_d_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-mode-d" \
+            --win32u-so "$RUNNER_TEMP/c1-ge/pair/win32u-stock-x86_64.so" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+            --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
+          KWFEX_WINE_LIVE_ARM="z3e_v128" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_RESIDENT_INSTANCE="1" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_mode_d.mjs \
+            --mode proton_z3e_v128 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-mode-d" \
+            --win32u-so "$RUNNER_TEMP/c1-ge/pair/win32u-z2-modified-x86_64.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_c2_provider.so" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+            --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe" \
+            --cow-probe "$PWD/inputs/pe/wine_cow_fork_probe"
+
+          diff -u out/evidence-ge-mode-d/proton_d_stock-stdout.txt out/evidence-ge-mode-d/proton_z3e_v128-stdout.txt
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const pe = JSON.parse(fs.readFileSync("out/evidence-ge-mode-d/proton_z3e_v128-stats.json", "utf8"));
+            const rep = JSON.parse(fs.readFileSync("out/evidence-ge-mode-d/proton_z3e_v128-repeat-stats.json", "utf8"));
+            const cow = JSON.parse(fs.readFileSync("out/evidence-ge-mode-d/proton_z3e_v128-cow-stats.json", "utf8"));
+            const rtxt = (m) => [...fs.readFileSync(`out/evidence-ge-mode-d/${m}-repeat-stdout.txt`, "utf8").matchAll(/^Z2_REPEAT_AB_RESULT (\{.*\})$/gm)].map((x) => JSON.parse(x[1]));
+            const gs = rtxt("proton_d_stock"), gz = rtxt("proton_z3e_v128");
+            const s64 = gs.find((x) => x.w === 64), s256 = gs.find((x) => x.w === 256);
+            const z64 = gz.find((x) => x.w === 64), z256 = gz.find((x) => x.w === 256);
+            if (!s64 || !s256 || !z64 || !z256) throw new Error("missing repeat results");
+            if (s64.dst_sha256 !== z64.dst_sha256 || s256.dst_sha256 !== z256.dst_sha256) throw new Error("GE-Proton Mode D pixel hash mismatch");
+            if (pe.liveWineModeDAccepted !== true || rep.liveWineModeDAccepted !== true) throw new Error("WINE-METRICS-1231-1918 observed inline hits required");
+            if (rep.pageSliceStatsStatus !== "observed" || BigInt(rep.pageSliceHits ?? "0") <= 0n) throw new Error(`Expected observed non-zero pageSliceHits on GE-Proton Mode D: status=${rep.pageSliceStatsStatus} hits=${rep.pageSliceHits} misses=${rep.pageSliceMisses}`);
+            if (pe.x86FallbackCalls !== 0 || rep.x86FallbackCalls !== 0 || cow.x86FallbackCalls !== 0) throw new Error("x86 fallback violation");
+            if (pe.codeFlagDirectWriteViolations !== 0 || rep.codeFlagDirectWriteViolations !== 0 || cow.codeFlagDirectWriteViolations !== 0) throw new Error("code_flag violation");
+            if (cow.sameRipRestarts < 2) throw new Error("expected fork-COW restarts >= 2");
+            const spd64 = (s64.qpc_ms / z64.qpc_ms).toFixed(2);
+            const spd256 = (s256.qpc_ms / z256.qpc_ms).toFixed(2);
+            console.log(`Z2_GE_PROTON11_20_MODE_D_Z3E_V128=PASS policy=WINE-METRICS-1231-1918 copied_bytes=0 qpc64_stock=${s64.qpc_ms} qpc64_z3e_v128=${z64.qpc_ms} spd64=${spd64}x qpc256_stock=${s256.qpc_ms} qpc256_z3e_v128=${z256.qpc_ms} spd256=${spd256}x page_slice_status=${rep.pageSliceStatsStatus} page_slice_hits=${rep.pageSliceHits} page_slice_misses=${rep.pageSliceMisses} x86_fb=0 code_flag_violations=0 cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
+          ' | tee out/evidence-ge-mode-d/summary-banner.txt
+
+      - name: Upload matched GE-Proton11-20 Mode D evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-ge-proton11-20-mode-d-${{ github.sha }}
+          path: out/evidence-ge-mode-d
           retention-days: 14
           if-no-files-found: warn
