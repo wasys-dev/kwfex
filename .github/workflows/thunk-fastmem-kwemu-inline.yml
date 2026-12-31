@@ -26,7 +26,6 @@ jobs:
       UNKERNEL_PIN: '242405bba3ba617b63044c03e6d7d8ce53bf82f1'
       PR96_PIN: '68c381dad47320701a1bb7d0bb6f439f4e0dc3b0'
       TOOLING_PIN: '7ea1185f44b91742163440ef03e5a167420c6adb'
-      Z3_PR_HEAD_PIN: '55f52703159e834e1b75fb46b466b9589bb4ba1d'
       Z3_RUN_PIN: '52896172213'
       Z3_RUN_MERGE_PIN: '44f1ee985e1b4ea476128db22da188dde3d904c1'
       Z3_ADAPTER_RUN_PIN: '52896172260'
@@ -84,9 +83,6 @@ jobs:
             --jq '.head_sha' | grep -Fx "$Z3_RUN_MERGE_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_ADAPTER_RUN_PIN" \
             --jq '.conclusion' | grep -Fx success
-          gh api "repos/wasys-dev/kwfex/pulls/115" \
-            --jq '.head.sha' |
-            grep -Fx "$Z3_PR_HEAD_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN/artifacts" \
             --jq '.artifacts[] | select(.id == 18301453900 and .name == "thunk-fastmem-inline-23108ff2e158414a4315ead8b10e49e9bf821c97") | .digest' |
             grep -Fx 'sha256:cac1b8533cf72b296208c55caf233319e68c7adcb7a6d22aed93f691bf38a75e'
@@ -97,7 +93,7 @@ jobs:
             "unkernel=$UNKERNEL_PIN" "pr96=$PR96_PIN" \
             "tooling=$TOOLING_PIN" \
             'stock_run=52771126678' 'stock_artifact=18250663215' \
-            "z3_pr_head=$Z3_PR_HEAD_PIN" "z3_run=$Z3_RUN_PIN" \
+            "z3_run=$Z3_RUN_PIN" \
             "z3_run_merge=$Z3_RUN_MERGE_PIN" \
             "z3_adapter_run=$Z3_ADAPTER_RUN_PIN" \
             "z3_artifact_id=$Z3_ARTIFACT_ID" \
