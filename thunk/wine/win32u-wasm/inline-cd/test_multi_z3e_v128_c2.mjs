@@ -936,10 +936,32 @@ for (const [tw, th, colorArgb] of [
   assert.equal(ex.kwfex_z3e_alpha_mask_tint_32(DST_VA, ds, SRC_VA, tw, tw, th, colorArgb >>> 0), 0, `alpha_mask_tint ${tw}x${th}`);
   assert.equal(sha256(host.readBytes(DST_VA, dBytes)), sha256(expT), `alpha_mask_tint ${tw}x${th}`);
   if (tw === 256 && th === 256) {
-    /* Prove 16-page span coalescing on 64-page (256 KiB) contiguous dst: hits <= 6 (vs 9 @ depth=8, 65 @ depth=1)! */
-    const hits256 = u64(ex.kwfex_inline_stats(IDX_PS_HITS));
-    assert.ok(hits256 > 0n && hits256 <= 6n, `16-page span coalescing hits=${hits256} expected <=6`);
-    console.log(`MULTI_Z3E_SPAN16_CHECK alpha_mask_tint_256x256_hits=${hits256}`);
+    /* On MockHost.mapScattered (65 dst + 17 mask non-contiguous pages): zero Zeno (3/4)^k decay! */
+    const scHits = u64(ex.kwfex_inline_stats(IDX_PS_HITS));
+    assert.ok(scHits > 0n && scHits <= 90n, `alpha_mask_tint scattered hits=${scHits} expected <=90 (down from 752!)`);
+    /* On host-contiguous 64-page dst + 16-page mask: prove 16-page span coalescing (4 dst + 1 mask = 5 hits)! */
+    const hContig = new MockHost();
+    const cDst = 0x0000444400700000n, cMask = 0x0000444400800000n;
+    const mapContig = (va, len) => {
+      for (let p = 0n; p < BigInt(len); p += PAGE_SIZE) {
+        hContig.pages.set(va + p, { off: hContig.nextHost, cowRo: false, codeMarked: false });
+        hContig.nextHost += PAGE_SIZE;
+        hContig.fillTlb(va + p, false);
+        hContig.fillTlb(va + p, true);
+      }
+    };
+    mapContig(cDst, dBytes);
+    mapContig(cMask, tw * th);
+    hContig.writeBytes(cDst, dstT);
+    hContig.writeBytes(cMask, maskT);
+    const iContig = new WebAssembly.Instance(mod, hContig.imports());
+    iContig.exports.kwfex_inline_reset_stats();
+    iContig.exports.kwfex_inline_bind_tlb(hContig.tlbRBase, hContig.tlbWBase, 1);
+    assert.equal(iContig.exports.kwfex_z3e_alpha_mask_tint_32(cDst, ds, cMask, tw, tw, th, colorArgb >>> 0), 0);
+    assert.equal(sha256(hContig.readBytes(cDst, dBytes)), sha256(expT), "alpha_mask_tint contig 256x256");
+    const cHits = u64(iContig.exports.kwfex_inline_stats(IDX_PS_HITS));
+    assert.ok(cHits > 0n && cHits <= 6n, `16-page span coalescing contig hits=${cHits} expected <=6`);
+    console.log(`MULTI_Z3E_SPAN16_CHECK alpha_mask_tint_256x256 contig_hits=${cHits} scattered_hits=${scHits}`);
   }
   if (tw === 15 && th === 9) {
     const dP = DST_VA + 0x7fdn, mP = SRC_VA + 0x7ffn;

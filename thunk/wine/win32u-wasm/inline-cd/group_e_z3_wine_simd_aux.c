@@ -3375,33 +3375,46 @@ int32_t kwfex_z3e_alpha_mask_tint_32(
   for (int32_t y = 0; y < rows; ++y) {
     uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)dst_stride);
     uint64_t m_va = mask_va + (uint64_t)((int64_t)y * (int64_t)mask_stride);
+    uint64_t d_off = 0, m_off = 0;
+    int32_t d_rem = 0, m_rem = 0;
     int32_t rem_px = rpx;
     while (rem_px > 0) {
-      uint64_t offs[2];
-      const int32_t max_b = rem_px > 16384 ? 65536 : rem_px * 4;
-      const int32_t n = gva_ps_rw_span(d_va, m_va, max_b, offs);
-      if (n <= 0) return 1;
-      const int32_t c_px = n >> 2;
+      if (d_rem < 4) {
+        const int32_t req_d = rem_px > 16384 ? 65536 : rem_px * 4;
+        d_rem = gva_ps_write_span(d_va, req_d, &d_off);
+        if (d_rem <= 0) return 1;
+      }
+      if (m_rem < 1) {
+        const int32_t req_m = rem_px > 65536 ? 65536 : rem_px;
+        m_rem = gva_ps_read_span(m_va, req_m, &m_off);
+        if (m_rem <= 0) return 1;
+      }
+      if (d_off + (uint64_t)(uint32_t)d_rem > m_off && m_off + (uint64_t)(uint32_t)m_rem > d_off) {
+        return 1;
+      }
+      int32_t c_px = d_rem >> 2;
+      if (m_rem < c_px) c_px = m_rem;
       if (c_px <= 0) {
         /* Unaligned single-pixel cross-page straddle fallback. */
-        uint64_t m0 = 0, d_offs[4];
-        if (gva_ps_read_span(m_va, 1, &m0) < 1) return 1;
+        uint64_t d_offs[4];
         #pragma clang loop vectorize(disable) unroll(disable)
         for (int32_t k = 0; k < 4; ++k) {
           if (gva_ps_write_span(d_va + (uint64_t)k, 1, &d_offs[k]) < 1) return 1;
-          if (d_offs[k] == m0) return 1;
+          if (d_offs[k] == m_off) return 1;
         }
         const uint32_t dp = back_load_u8(d_offs[0]) | (back_load_u8(d_offs[1]) << 8) |
                             (back_load_u8(d_offs[2]) << 16) | (back_load_u8(d_offs[3]) << 24);
-        const uint32_t op = amt_blend_px_scalar(dp, back_load_u8(m0), color_argb);
+        const uint32_t op = amt_blend_px_scalar(dp, back_load_u8(m_off), color_argb);
         back_store_u8(d_offs[0], op & 0xffu);
         back_store_u8(d_offs[1], (op >> 8) & 0xffu);
         back_store_u8(d_offs[2], (op >> 16) & 0xffu);
         back_store_u8(d_offs[3], (op >> 24) & 0xffu);
-        d_va += 4u; m_va += 1u; rem_px -= 1;
+        d_va += 4u; d_rem = 0;
+        m_va += 1u; m_off += 1u; m_rem -= 1;
+        rem_px -= 1;
         continue;
       }
-      const uint64_t d = offs[0], m = offs[1];
+      const uint64_t d = d_off, m = m_off;
       int32_t x = 0;
       for (; x + 8 <= c_px; x += 8) {
         const uint64_t m8_raw = (uint64_t)back_load_u32(m + (uint64_t)x) |
@@ -3434,8 +3447,9 @@ int32_t kwfex_z3e_alpha_mask_tint_32(
         const uint64_t da = d + (uint64_t)(x * 4);
         back_store_u32(da, amt_blend_px_scalar(back_load_u32(da), back_load_u8(m + (uint64_t)x), color_argb));
       }
-      d_va += (uint64_t)(uint32_t)(c_px * 4);
-      m_va += (uint64_t)(uint32_t)c_px;
+      const int32_t db = c_px * 4;
+      d_va += (uint64_t)(uint32_t)db; d_off += (uint64_t)(uint32_t)db; d_rem -= db;
+      m_va += (uint64_t)(uint32_t)c_px; m_off += (uint64_t)(uint32_t)c_px; m_rem -= c_px;
       rem_px -= c_px;
     }
   }
