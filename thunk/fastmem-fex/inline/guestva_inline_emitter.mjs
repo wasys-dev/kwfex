@@ -54,7 +54,9 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
 });
 
 /* Optional in-place lowered backing-memory intrinsics for authorized Group E C inner loops.
- * Requires --emit-page-slice (emitPageSliceHelpers: true). */
+ * Requires --emit-page-slice (emitPageSliceHelpers: true).
+ * All scalar/v128 ops emit align=0 (safe for alignments 1..16 on UP64 & UP32);
+ * copy_b2b lowers to Wasm memory.copy (exact memmove semantics even if overlapping). */
 export const BACKING_RAW_MODULE = "kwfex_backing_raw";
 const BACKING_RAW_SPECS = Object.freeze({
   load_u8:    { params: [0x7e], results: [0x7f], kind: "load",  op: 0x2d, align: 0 },
