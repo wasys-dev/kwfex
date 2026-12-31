@@ -139,6 +139,18 @@ function assertTimedDispatches(events, stats, timings, mode, profile) {
     proof.push({ operation: item.operation, op: item.op,
       dispatches: timed.length, output_bytes: baseline.output_bytes,
       output_sha256: baseline.output_sha256,
+      dispatch_wall_ns: timed.reduce((sum, event) =>
+        sum + BigInt(event.dispatch_wall_ns), 0n).toString(),
+      wasm_exec_ns: timed.reduce((sum, event) =>
+        sum + BigInt(event.wasm_exec_ns), 0n).toString(),
+      instance_setup_ns: timed.reduce((sum, event) =>
+        sum + BigInt(event.instance_setup_ns), 0n).toString(),
+      diagnostic_overhead_ns: timed.reduce((sum, event) =>
+        sum + BigInt(event.diagnostic_overhead_ns), 0n).toString(),
+      other_host_ns: timed.reduce((sum, event) =>
+        sum + BigInt(event.other_host_ns), 0n).toString(),
+      tlb_prebind_host_ns: timed.reduce((sum, event) =>
+        sum + BigInt(event.tlb_prebind_host_ns), 0n).toString(),
       guestva_translation_imports: timed.reduce((sum, event) =>
         sum + Number(event.operation_guest_access_imports), 0),
       post_operation_guestva_imports: timed.reduce((sum, event) =>
@@ -535,6 +547,10 @@ function parseProfile(profile, cPath, dPath, reuseExpected = false) {
       assert.equal(BigInt(summary[summaryName]), eventTotal,
         `${profile}/${mode}: host summary ${summaryName} differs from event trace`);
     }
+    const prebindHostTotal = events.reduce((total, event) =>
+      total + BigInt(event.tlb_prebind_host_ns), 0n);
+    assert.equal(BigInt(summary.tlbPrebindHostNs), prebindHostTotal,
+      `${profile}/${mode}: pre-bind host attribution differs from event trace`);
   }
   for (const [mode, summary] of [['c', cs], ['d', ds]]) {
     assert.equal(summary.residentInstanceMode, reuseExpected,
@@ -759,12 +775,12 @@ const trace = {
   pins: {
     unkernel: '242405bba3ba617b63044c03e6d7d8ce53bf82f1',
     checkedRewrite: '0edab6353ebd22477ebb108de4b6d5d0e436b138',
-    z3Head: 'd293b2c547e03056583c58e1c52a6426116843fa',
-    z3Run: '52947467013',
-    z3RunMerge: 'd293b2c547e03056583c58e1c52a6426116843fa',
-    z3AdapterRun: '52947466902',
-    z3Artifact: '18321852957',
-    z3ArtifactSha256: '8ef4461236d94acc064e1330807117ab8487a05ceb540ce7ac13e4f967e831c6',
+    z3Head: '66008a5d662939997491c5dd16be8104b0417914',
+    z3Run: '52953312697',
+    z3RunMerge: '66008a5d662939997491c5dd16be8104b0417914',
+    z3AdapterRun: '52953312714',
+    z3Artifact: '18325610363',
+    z3ArtifactSha256: 'b9e60282c63f96cb8b2c809bf43250086c52c1d002996a7646cfdb6599d3ce74',
   },
   profiles,
   residentInstanceProfiles: residentProfiles,
@@ -777,7 +793,21 @@ writeFileSync(tracePath, `${JSON.stringify(trace, null, 2)}\n`);
 function printHostPhaseSummary(profile, instanceMode) {
   for (const mode of ['c', 'd']) {
     const counters = profile.counters[mode];
-    console.log(`KWFEX_INLINE_HOST_PHASE_SUMMARY profile=${profile.profile} instance_mode=${instanceMode} mode=${mode} dispatch_wall_ns=${counters.dispatchWallNs} wasm_exec_ns=${counters.wasmExecNs} instance_setup_ns=${counters.instanceSetupNs} diagnostic_overhead_ns=${counters.diagnosticOverheadNs} other_host_ns=${counters.otherHostNs}`);
+    console.log(`KWFEX_INLINE_HOST_PHASE_SUMMARY profile=${profile.profile} instance_mode=${instanceMode} mode=${mode} dispatch_wall_ns=${counters.dispatchWallNs} wasm_exec_ns=${counters.wasmExecNs} instance_setup_ns=${counters.instanceSetupNs} diagnostic_overhead_ns=${counters.diagnosticOverheadNs} other_host_ns=${counters.otherHostNs} tlb_prebind_host_ns=${counters.tlbPrebindHostNs}`);
+  }
+}
+function wasmExecRatio(checkedNs, inlineNs) {
+  const checked = BigInt(checkedNs);
+  const inline = BigInt(inlineNs);
+  return inline === 0n ? 'n/a' : `${(Number(checked) / Number(inline)).toFixed(2)}x`;
+}
+function printOperationPhaseSummary(profile, instanceMode) {
+  for (const op of ['vkCmdCopyBuffer', 'vkUpdateDescriptorSets']) {
+    const checkedTiming = profile.timings.checked.find((row) => row.op === op);
+    const inlineTiming = profile.timings.inline.find((row) => row.op === op);
+    const checked = profile.timedDispatchProof.checked.find((row) => row.op === op);
+    const inline = profile.timedDispatchProof.inline.find((row) => row.op === op);
+    console.log(`KWFEX_INLINE_OP_PHASE_SUMMARY profile=${profile.profile} instance_mode=${instanceMode} op=${op} iterations=64 C_elapsed_ns=${checkedTiming.elapsedNs} D_elapsed_ns=${inlineTiming.elapsedNs} C_dispatch_wall_ns=${checked.dispatch_wall_ns} D_dispatch_wall_ns=${inline.dispatch_wall_ns} C_wasm_exec_ns=${checked.wasm_exec_ns} D_wasm_exec_ns=${inline.wasm_exec_ns} wasmExec_C_over_D=${wasmExecRatio(checked.wasm_exec_ns, inline.wasm_exec_ns)} C_instance_setup_ns=${checked.instance_setup_ns} D_instance_setup_ns=${inline.instance_setup_ns} C_diagnostic_overhead_ns=${checked.diagnostic_overhead_ns} D_diagnostic_overhead_ns=${inline.diagnostic_overhead_ns} C_other_host_ns=${checked.other_host_ns} D_other_host_ns=${inline.other_host_ns} C_tlb_prebind_host_attribution_ns=${checked.tlb_prebind_host_ns} D_tlb_prebind_host_attribution_ns=${inline.tlb_prebind_host_ns}`);
   }
 }
 for (const profile of profiles) {
@@ -798,11 +828,13 @@ for (const profile of profiles) {
     const speedup = checked.elapsedNs / inline.elapsedNs;
     console.log(`KWFEX_INLINE_TIMING_PARITY profile=${profile.profile} op=${op} C_dispatches=${checkedProof.dispatches}/64 D_dispatches=${inlineProof.dispatches}/64 C_elapsed_ns=${checked.elapsedNs} D_elapsed_ns=${inline.elapsedNs} speedup=${speedup.toFixed(2)}x C_bytes=${checkedProof.output_bytes} D_bytes=${inlineProof.output_bytes} output_sha256=${checkedProof.output_sha256} C_guestva_operation_imports=${checkedProof.guestva_translation_imports} D_guestva_operation_imports=${inlineProof.guestva_translation_imports} D_operation_tlb_binding_callbacks=${inlineProof.tlb_binding_callbacks} D_operation_tlb_base_queries=${inlineProof.tlb_base_queries} D_tlb_host_prebinds=${inlineProof.tlb_prebinds} D_post_operation_imports=${inlineProof.post_operation_guestva_imports}`);
   }
+  printOperationPhaseSummary(profile, 'fresh');
   console.log(`KWFEX_C_VS_D_PROFILE_PASS profile=${profile.profile} C_guest_access_imports=${c.guestAccessImports} D_guest_access_imports=${d.guestAccessImports} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_slow_fills=${d.slowFills} D_cross_page=${d.crossPageOps} D_faults=${d.requiredPageFaults} backing_memory_bits=${profile.layout.backing_memory_bits} adapter_pointer_bits=${profile.layout.adapter_pointer_bits} halt=0`);
   console.log(`KWFEX_INLINE_NONCONTIG_HITS profile=${profile.profile} D_read_hits=${profile.warmNoncontiguousHits.inline.read_hits} D_write_hits=${profile.warmNoncontiguousHits.inline.write_hits} dispatch=${profile.warmNoncontiguousHits.dispatch_ordinal} guest_access_imports=${profile.warmNoncontiguousHits.guest_access_imports}`);
 }
 for (const residentProfile of residentProfiles) {
   printHostPhaseSummary(residentProfile, 'resident');
+  printOperationPhaseSummary(residentProfile, 'resident');
   const fresh = profiles.find((item) => item.profile === residentProfile.profile);
   for (const op of ['vkCmdCopyBuffer', 'vkUpdateDescriptorSets']) {
     const freshC = fresh.timings.checked.find((row) => row.op === op);

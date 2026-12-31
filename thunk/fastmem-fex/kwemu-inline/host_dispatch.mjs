@@ -177,6 +177,7 @@ const stats = {
   instanceSetupNs: 0n,
   diagnosticOverheadNs: 0n,
   otherHostNs: 0n,
+  tlbPrebindHostNs: 0n,
   tlbPrebinds: 0,
   tlbBindingCallbacks: 0,
   operationTlbBindingCallbacks: 0,
@@ -390,6 +391,7 @@ function bindingValid() {
 function prebindCurrentTlb(body) {
   assert.ok(active && active.dLayout,
     'D TLB pre-bind requires the active, attested CPU and memory layout');
+  const hostStarted = process.hrtime.bigint();
   stats.tlbPrebinds++;
   const readBase = queryTlbBase(active.kernel, active.cpu, 'read');
   const writeBase = queryTlbBase(active.kernel, active.cpu, 'write');
@@ -400,6 +402,11 @@ function prebindCurrentTlb(body) {
     ? 'backing-memory-identity' : 'cpu-mode-or-multiprocessor');
   if (valid) stats.tlbValid++;
   else stats.tlbInvalid++;
+  // This is a sub-attribution of otherHostNs; keep the existing additive
+  // phase partition unchanged while exposing the required current-CPU work.
+  const hostElapsed = process.hrtime.bigint() - hostStarted;
+  active.tlbPrebindHostNs += hostElapsed;
+  stats.tlbPrebindHostNs += hostElapsed;
   timedWasmExec(() =>
     body.exports.kwfex_inline_bind_tlb(readBase, writeBase, valid ? 1 : 0));
   return valid;
@@ -788,7 +795,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const dispatchStarted = process.hrtime.bigint();
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
     binding: null, smcWitness: null, outputSha256: null,
-    wasmExecNs: 0n, instanceSetupNs: 0n };
+    wasmExecNs: 0n, instanceSetupNs: 0n, tlbPrebindHostNs: 0n };
   let unbindTlb = null;
   try {
     let body;
@@ -964,6 +971,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       instance_setup_ns: active.instanceSetupNs.toString(),
       diagnostic_overhead_ns: diagnosticOverheadNs.toString(),
       other_host_ns: otherHostNs.toString(),
+      tlb_prebind_host_ns: active.tlbPrebindHostNs.toString(),
     });
     process.stderr.write(`KWFEX_INLINE_DISPATCH ${JSON.stringify(event)}\n`);
     return result;
