@@ -652,6 +652,8 @@ function parseZ2TraceOnQuarantine(root) {
 	const summary = parseJson(summaryPath);
 	const banner = readFileSync(bannerPath, "utf8").trim();
 	const bannerLines = banner.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	// The pinned TRACE=1 schema-v2 artifact is a six-arm run; z3e_v128 was
+	// introduced by the later fair TRACE=0 schema and is not present here.
 	const allArms = ["a_stock", "c", "d0", "z3e", "z3e_wp", "e_auto"];
 	const thunkArms = allArms.slice(1);
 	const markerCounts = {
@@ -701,6 +703,20 @@ function parseZ2TraceOnQuarantine(root) {
 	const repeatGuestResults = summary.repeatedAbGuestResults;
 	const repeatHostResults = summary.repeatedAbHostResults;
 	const cowResults = summary.separateForkCowProbeResults;
+	const expectedResidentUsage = {
+		c: { pe: [1, 4], repeated: [0, 68], cow: [0, 2] },
+		d0: { pe: [1, 4], repeated: [0, 68], cow: [0, 2] },
+		z3e: { pe: [1, 8], repeated: [0, 105], cow: [0, 16] },
+		z3e_wp: { pe: [1, 4], repeated: [0, 68], cow: [0, 12] },
+		e_auto: { pe: [0, 0], repeated: [1, 67], cow: [0, 0] },
+	};
+	for (const [phase, rows] of [["PE", peResults], ["repeat", repeatHostResults], ["COW", cowResults]]) {
+		const actualArms = Object.keys(rows ?? {}).sort();
+		const expectedArms = Object.keys(expectedResidentUsage).sort();
+		if (JSON.stringify(actualArms) !== JSON.stringify(expectedArms)) {
+			throw new Error(`Z2 TRACE=1 ${phase} arm set differs from pinned schema-v2 artifact: ${JSON.stringify({ actualArms, expectedArms, z3e_v128Present: actualArms.includes("z3e_v128") })}`);
+		}
+	}
 	const pe = {};
 	const repeated = {};
 	const cow = {};
@@ -733,6 +749,9 @@ function parseZ2TraceOnQuarantine(root) {
 		if (arm === "e_auto" && (peRow.eAutoAutoHoistCalls !== 0 || peRow.eAutoSmokeModeCFallbacks !== 5)) {
 			throw new Error(`Z2 e_auto five-call smoke mode must report its separate C path accurately: ${JSON.stringify(peRow)}`);
 		}
+		const expectedUsage = expectedResidentUsage[arm];
+		peRow.residentInstanceCreates = exactNumber(stats.residentInstanceCreates, expectedUsage.pe[0], `Z2 PE ${arm}.residentInstanceCreates`);
+		peRow.residentInstanceReuses = exactNumber(stats.residentInstanceReuses, expectedUsage.pe[1], `Z2 PE ${arm}.residentInstanceReuses`);
 		pe[arm] = peRow;
 
 		const guest = repeatGuestResults?.[arm];
@@ -745,14 +764,11 @@ function parseZ2TraceOnQuarantine(root) {
 		const hostAttempts = exactNumber(host.dispatchAttempts, 68, `Z2 repeated ${arm}.dispatchAttempts`);
 		const hostCommits = exactNumber(host.wasmBlendCommits, 68, `Z2 repeated ${arm}.wasmBlendCommits`);
 		const hostFallbacks = exactNumber(host.x86FallbackCalls, 0, `Z2 repeated ${arm}.x86FallbackCalls`);
-		const totalCreates = exactNumber(peResults[arm].residentInstanceCreates, 0, `Z2 PE ${arm}.residentInstanceCreates`) +
-			exactNumber(host.residentInstanceCreates, 1, `Z2 repeated ${arm}.residentInstanceCreates`);
-		const reuseCount = Number(host.residentInstanceReuses);
-		if (!Number.isSafeInteger(reuseCount) || reuseCount < 0) {
-			throw new Error(`Z2 repeated ${arm} resident reuse count is invalid: ${JSON.stringify(host.residentInstanceReuses)}`);
-		}
-		if (totalCreates !== 1 || reuseCount < 67 || !Number.isFinite(Number(host.totalDispatchMs)) || Number(host.totalDispatchMs) <= 0) {
-			throw new Error(`Z2 repeated ${arm} resident reuse or host time invalid: ${JSON.stringify({ totalCreates, reuseCount, host })}`);
+		const repeatCreates = exactNumber(host.residentInstanceCreates, expectedResidentUsage[arm].repeated[0], `Z2 repeated ${arm}.residentInstanceCreates`);
+		const reuseCount = exactNumber(host.residentInstanceReuses, expectedResidentUsage[arm].repeated[1], `Z2 repeated ${arm}.residentInstanceReuses`);
+		const totalCreates = peResults[arm].residentInstanceCreates + repeatCreates;
+		if (totalCreates !== 1 || !Number.isFinite(Number(host.totalDispatchMs)) || Number(host.totalDispatchMs) <= 0) {
+			throw new Error(`Z2 repeated ${arm} resident phase counts or host time invalid: ${JSON.stringify({ totalCreates, repeatCreates, reuseCount, host })}`);
 		}
 		if (arm === "e_auto" && exactNumber(host.eAutoAutoHoistCalls, 68, "Z2 repeated e_auto.eAutoAutoHoistCalls") !== 68) {
 			throw new Error(`Z2 e_auto repeated work was not wholly auto-hoisted: ${JSON.stringify(host)}`);
@@ -789,6 +805,8 @@ function parseZ2TraceOnQuarantine(root) {
 		}
 		const cowRow = {
 			dispatchAttempts: cowAttempts,
+			residentInstanceCreates: exactNumber(cowStats.residentInstanceCreates, expectedResidentUsage[arm].cow[0], `Z2 COW ${arm}.residentInstanceCreates`),
+			residentInstanceReuses: exactNumber(cowStats.residentInstanceReuses, expectedResidentUsage[arm].cow[1], `Z2 COW ${arm}.residentInstanceReuses`),
 			wasmBlendCommits: exactNumber(cowStats.wasmBlendCommits, 2, `Z2 COW ${arm}.wasmBlendCommits`),
 			pageFaultUnwinds: cowFaults,
 			sameRipRestarts: exactNumber(cowStats.sameRipRestarts, 2, `Z2 COW ${arm}.sameRipRestarts`),
