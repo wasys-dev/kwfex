@@ -8470,6 +8470,19 @@ static int32_t tri_find_row_span(
   return 1;
 }
 
+__attribute__((noinline))
+static void tri_clamp_bbox_axis(int32_t a, int32_t b, int32_t c, int32_t limit, int32_t *out_min, int32_t *out_max) {
+  volatile int32_t lo = a, hi = a;
+  if (b < lo) lo = b;
+  if (b > hi) hi = b;
+  if (c < lo) lo = c;
+  if (c > hi) hi = c;
+  if (lo < 0) lo = 0;
+  if (hi >= limit) hi = limit - 1;
+  *out_min = lo;
+  *out_max = hi;
+}
+
 /* Clipped integer flat-colored triangle rasterizer (exact top-left edge-function convention,
  * zero floats, CW/CCW normalized, atomic upfront bbox 2D preflight, solid_32_v128_nopf spans). */
 __attribute__((visibility("default")))
@@ -8491,15 +8504,9 @@ int32_t kwfex_z3e_triangle_fill_flat_32(
     x2 = tx; y2 = ty;
   }
 
-  int32_t min_x = x0, max_x = x0, min_y = y0, max_y = y0;
-  if (x1 < min_x) min_x = x1; if (x1 > max_x) max_x = x1;
-  if (x2 < min_x) min_x = x2; if (x2 > max_x) max_x = x2;
-  if (y1 < min_y) min_y = y1; if (y1 > max_y) max_y = y1;
-  if (y2 < min_y) min_y = y2; if (y2 > max_y) max_y = y2;
-  if (min_x < 0) min_x = 0;
-  if (min_y < 0) min_y = 0;
-  if (max_x >= bounds_w) max_x = bounds_w - 1;
-  if (max_y >= bounds_h) max_y = bounds_h - 1;
+  int32_t min_x = 0, max_x = -1, min_y = 0, max_y = -1;
+  tri_clamp_bbox_axis(x0, x1, x2, bounds_w, &min_x, &max_x);
+  tri_clamp_bbox_axis(y0, y1, y2, bounds_h, &min_y, &max_y);
   if (min_x > max_x || min_y > max_y) return 0;
 
   const uint64_t bb_va = dst_va + (uint64_t)((int64_t)min_y * (int64_t)d_stride + (int64_t)min_x * 4);
