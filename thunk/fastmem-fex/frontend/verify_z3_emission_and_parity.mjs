@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const [emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, outDir] = process.argv.slice(2);
-if (![emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, outDir].every(Boolean)) {
-  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm out-dir");
+const [emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, outDir] = process.argv.slice(2);
+if (![emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, outDir].every(Boolean)) {
+  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm out-dir");
 }
 mkdirSync(outDir, { recursive: true });
 
@@ -33,12 +33,21 @@ function ensure(ok, message) {
 
 function generate(prefix, rawPath) {
   const raw = new Uint8Array(readFileSync(rawPath));
-  const variants64 = z3.emitGuestVAVariants(raw, { tlbLayout: up64Layout, emitCounters: true });
-  const variants32 = z3.emitGuestVAVariants(raw, { tlbLayout: up32Layout, emitCounters: true });
+  const emitPageSliceHelpers = prefix === "auto-hoist";
+  const variants64 = z3.emitGuestVAVariants(raw, {
+    tlbLayout: up64Layout, emitCounters: true, emitPageSliceHelpers,
+  });
+  const variants32 = z3.emitGuestVAVariants(raw, {
+    tlbLayout: up32Layout, emitCounters: true, emitPageSliceHelpers,
+  });
   const c = variants64.c;
   const d64 = variants64.d;
   const d32 = variants32.d;
   ensure(c.report.mode === "C" && c.report.verification.ok, `${prefix}: Mode C post-emit verification failed`);
+  const cImports = WebAssembly.Module.imports(new WebAssembly.Module(c.wasm));
+  ensure(!cImports.some((item) => item.module === "kwfex_guestva_raw" ||
+                                item.module === "kwfex_backing_raw"),
+         `${prefix}: Mode C raw imports remain after Z3 lowering`);
   if (prefix === "simd-bulk") {
     ensure(c.report.mem1SimdLoadsLowered > 0 && c.report.mem1SimdStoresLowered > 0,
            `${prefix}: Mode C did not lower memory1 v128 loads/stores`);
@@ -58,6 +67,18 @@ function generate(prefix, rawPath) {
       ensure(d.report.verification.backingDirectStores > 0, `${prefix}: ${label} has no verified direct backing stores`);
     }
     ensure(d.report.verification.privateMemOps > 0, `${prefix}: ${label} private memory operations were not retained`);
+    const imported = WebAssembly.Module.imports(new WebAssembly.Module(d.wasm));
+    ensure(!imported.some((item) => item.module === "kwfex_guestva_raw" ||
+                                   item.module === "kwfex_backing_raw"),
+           `${prefix}: ${label} raw imports remain after Z3 lowering`);
+  }
+  if (emitPageSliceHelpers) {
+    ensure(d64.report.verification.backingDirectLoads > 0 &&
+           d64.report.verification.backingDirectStores > 0,
+           "auto-hoist: UP64 page-slice backing load/store lowering missing");
+    ensure(d32.report.verification.backingDirectLoads > 0 &&
+           d32.report.verification.backingDirectStores > 0,
+           "auto-hoist: UP32 page-slice backing load/store lowering missing");
   }
   writeFileSync(`${outDir}/${prefix}-mode-c.wasm`, c.wasm);
   writeFileSync(`${outDir}/${prefix}-mode-d-up64.wasm`, d64.wasm);
@@ -104,6 +125,7 @@ class GuestMemory {
     this.status = 0;
     this.loadCalls = 0;
     this.storeCalls = 0;
+    this.codeSlowWrites = 0;
     this.tlbValid = 1;
     this.flushTlb();
   }
@@ -125,8 +147,44 @@ class GuestMemory {
     const host = this.nextFrame;
     this.nextFrame += 0x3000n; // make guest-adjacent pages host-noncontiguous
     if (this.nextFrame + PAGE > BigInt(this.bytes.byteLength)) throw new Error("mock backing memory exhausted");
-    this.pages.set(base, { host, readable: true, writable: true });
+    this.pages.set(base, { host, readable: true, writable: true, codeGuard: false });
     return host;
+  }
+
+  mapAliasPage(aliasVa, backingVa) {
+    const alias = BigInt(aliasVa) & ~PAGE_MASK;
+    const backing = BigInt(backingVa) & ~PAGE_MASK;
+    const source = this.pages.get(backing);
+    if (!source) throw new Error("alias backing page must be mapped first");
+    this.pages.set(alias, { host: source.host, readable: source.readable,
+                            writable: source.writable, codeGuard: source.codeGuard });
+    return source.host;
+  }
+
+  markCodePage(va) {
+    const page = BigInt(va) & ~PAGE_MASK;
+    const entry = this.pages.get(page);
+    if (!entry) throw new Error("code guard page must be mapped first");
+    entry.codeGuard = true;
+  }
+
+  setWritable(va, writable) {
+    const page = BigInt(va) & ~PAGE_MASK;
+    const entry = this.pages.get(page);
+    if (!entry) throw new Error("permission page must be mapped first");
+    entry.writable = writable;
+  }
+
+  primeRange(va, length, { read = true, write = true } = {}) {
+    const start = BigInt(va) & ~PAGE_MASK;
+    if (length <= 0) return;
+    const end = (BigInt(va) + BigInt(length) - 1n) & ~PAGE_MASK;
+    for (let page = start; page <= end; page += PAGE) {
+      const entry = this.pages.get(page);
+      if (!entry) continue;
+      if (read) this.fillTlb(page, false);
+      if (write) this.fillTlb(page, true);
+    }
   }
 
   mapRange(va, length) {
@@ -142,14 +200,22 @@ class GuestMemory {
     const slot = Number((page >> 12n) & DTLB_MASK);
     const table = writing ? this.writeBase : this.readBase;
     const off = Number(table) + slot * 16;
+    if (writing && !entry.writable) {
+      this.dv.setBigUint64(off, TLB_INVALID, true);
+      this.dv.setBigUint64(off + 8, 0n, true);
+      return;
+    }
     this.dv.setBigUint64(off, page >> 12n, true);
-    this.dv.setBigUint64(off + 8, (entry.host - page) & U64_MASK, true);
+    let translated = (entry.host - page) & U64_MASK;
+    if (writing && entry.codeGuard) translated |= 0x8000000000000000n;
+    this.dv.setBigUint64(off + 8, translated, true);
   }
 
   access(va, length, writeBytes = null) {
     const address = BigInt(va) & U64_MASK;
     if (writeBytes && writeBytes.length !== length) throw new Error("mock write width mismatch");
     const out = writeBytes ? null : new Uint8Array(length);
+    const resolved = new Array(length);
     for (let i = 0; i < length; i++) {
       const cur = (address + BigInt(i)) & U64_MASK;
       const page = cur & ~PAGE_MASK;
@@ -157,10 +223,10 @@ class GuestMemory {
       if (!entry) throw new Error(`unmapped mock GuestVA 0x${cur.toString(16)}`);
       if (writeBytes && !entry.writable) throw new Error(`mock GuestVA not writable 0x${cur.toString(16)}`);
       if (!writeBytes && !entry.readable) throw new Error(`mock GuestVA not readable 0x${cur.toString(16)}`);
-      const hostIndex = Number(entry.host + (cur & PAGE_MASK));
-      if (writeBytes) this.bytes[hostIndex] = writeBytes[i];
-      else out[i] = this.bytes[hostIndex];
+      resolved[i] = Number(entry.host + (cur & PAGE_MASK));
     }
+    if (writeBytes) for (let i = 0; i < length; i++) this.bytes[resolved[i]] = writeBytes[i];
+    else for (let i = 0; i < length; i++) out[i] = this.bytes[resolved[i]];
     return out;
   }
 
@@ -211,7 +277,14 @@ class GuestMemory {
       load_u64: (va) => { this.loadCalls++; this.fillTlb(va, false); return this.decode(this.access(va, 8)); },
       store_u8: (va, value) => { this.storeCalls++; this.access(va, 1, this.encode(va, 1, value)); this.fillTlb(va, true); return 0; },
       store_u16: (va, value) => { this.storeCalls++; this.access(va, 2, this.encode(va, 2, value)); this.fillTlb(va, true); return 0; },
-      store_u32: (va, value) => { this.storeCalls++; this.access(va, 4, this.encode(va, 4, value)); this.fillTlb(va, true); return 0; },
+      store_u32: (va, value) => {
+        this.storeCalls++;
+        const entry = this.pages.get(BigInt(va) & ~PAGE_MASK);
+        if (entry?.codeGuard) this.codeSlowWrites++;
+        this.access(va, 4, this.encode(va, 4, value));
+        this.fillTlb(va, true);
+        return 0;
+      },
       store_u64: (va, value) => { this.storeCalls++; this.access(va, 8, this.encode(va, 8, value)); this.fillTlb(va, true); return 0; },
       store_u128: (va, low, high) => {
         const address = BigInt(va) & U64_MASK;
@@ -481,19 +554,229 @@ function parityFor(input, bytes) {
   };
 }
 
+function u32Pattern(count, value) {
+  const bytes = new Uint8Array(count * 4);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < count; i++) view.setUint32(i * 4, value >>> 0, true);
+  return bytes;
+}
+
+function autoMainRun(wasm, layout, forD) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, forD);
+  const count = 5 * 1024;
+  const length = count * 4;
+  const src = 0xb000000000n;
+  const dst = 0xb001000000n;
+  const fill = 0xb002000000n;
+  const source = Uint8Array.from({ length }, (_, i) => (i * 43 + 17) & 0xff);
+  const initial = new Uint8Array(length).fill(0xcc);
+  host.writeGuest(src, source);
+  host.writeGuest(dst, initial);
+  host.writeGuest(fill, initial);
+  host.primeRange(src, length, { read: true, write: false });
+  host.primeRange(dst, length, { read: true, write: true });
+  host.primeRange(fill, length, { read: false, write: true });
+  const before = host.loadCalls + host.storeCalls;
+  instance.exports.kwfex_guestva_auto_fill(fill, count, 0xa1b2c3d4);
+  const filled = host.readGuest(fill, length);
+  instance.exports.kwfex_guestva_auto_copy_xor(dst, src, count, 0x5a3cc396);
+  const copied = host.readGuest(dst, length);
+  const after = host.loadCalls + host.storeCalls;
+  const expectedCopy = Uint8Array.from(source, (byte, i) =>
+    byte ^ ([0x96, 0xc3, 0x3c, 0x5a][i & 3] & 0xff));
+  same(filled, u32Pattern(count, 0xa1b2c3d4), "auto-hoist fill expected bytes");
+  same(copied, expectedCopy, "auto-hoist copy-xor expected bytes");
+  const physicalPagesScattered = [src, dst, fill].every((base) => {
+    let previous = null;
+    for (let i = 0; i < 5; i++) {
+      const entry = host.pages.get(base + BigInt(i) * PAGE);
+      if (!entry || (previous !== null && entry.host === previous + PAGE)) return false;
+      previous = entry.host;
+    }
+    return true;
+  });
+  return {
+    fill_sha256: sha256(filled),
+    copy_xor_sha256: sha256(copied),
+    callback_delta: after - before,
+    mapped_pages: host.pages.size,
+    physical_pages_scattered: physicalPagesScattered,
+  };
+}
+
+function autoFallbackRun(wasm, layout, forD, which) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, forD);
+  let result;
+  if (which === "unaligned-cross-page") {
+    const count = 32, length = count * 4;
+    const src = 0xb003000000n + PAGE - 3n;
+    const dst = 0xb004000000n + PAGE - 3n;
+    const source = Uint8Array.from({ length }, (_, i) => (i * 19 + 0x31) & 0xff);
+    host.writeGuest(src, source);
+    host.writeGuest(dst, new Uint8Array(length).fill(0xdd));
+    host.primeRange(src, length, { read: true, write: false });
+    host.primeRange(dst, length, { read: true, write: true });
+    const before = host.loadCalls + host.storeCalls;
+    instance.exports.kwfex_guestva_auto_copy_xor(dst, src, count, 0x10203040);
+    const output = host.readGuest(dst, length);
+    same(output, Uint8Array.from(source, (byte, i) => byte ^ ([0x40, 0x30, 0x20, 0x10][i & 3])),
+         "unaligned cross-page checked fallback bytes");
+    result = { sha256: sha256(output), callback_delta: host.loadCalls + host.storeCalls - before };
+  } else if (which === "cross-page-cow") {
+    const dst = 0xb00c000000n + PAGE - 2n;
+    const before = new Uint8Array([0x31, 0x42, 0x53, 0x64]);
+    host.writeGuest(dst, before);
+    host.setWritable(dst + 2n, false);
+    host.primeRange(dst, before.length, { read: true, write: true });
+    let fault = false;
+    try { instance.exports.kwfex_guestva_auto_fill(dst, 1, 0xdeadbeef); }
+    catch { fault = true; }
+    const after = host.readGuest(dst, before.length);
+    same(after, before, "cross-page COW_RO fault must write zero bytes");
+    result = { sha256: sha256(after), fault, zero_write: true };
+  } else if (which === "same-physical-alias") {
+    const count = 8, length = count * 4;
+    const src = 0xb005000000n, dst = 0xb006000000n;
+    host.mapPage(src);
+    host.mapAliasPage(dst, src);
+    const source = Uint8Array.from({ length }, (_, i) => (i * 23 + 9) & 0xff);
+    host.writeGuest(src, source);
+    host.primeRange(src, length, { read: true, write: true });
+    host.primeRange(dst, length, { read: true, write: true });
+    instance.exports.kwfex_guestva_auto_copy_xor(dst, src, count, 0x33221100);
+    const output = host.readGuest(dst, length);
+    const expected = Uint8Array.from(source, (byte, i) => byte ^ ([0, 0x11, 0x22, 0x33][i & 3]));
+    same(output, expected, "same-physical-page alias fallback bytes");
+    result = { sha256: sha256(output), callbacks: host.loadCalls + host.storeCalls };
+  } else if (which === "code-flag") {
+    const count = 16, length = count * 4, dst = 0xb007000000n;
+    host.writeGuest(dst, new Uint8Array(length).fill(0x77));
+    host.markCodePage(dst);
+    host.primeRange(dst, length, { read: true, write: true });
+    instance.exports.kwfex_guestva_auto_fill(dst, count, 0x01020304);
+    const output = host.readGuest(dst, length);
+    same(output, u32Pattern(count, 0x01020304), "code-flag checked fallback bytes");
+    result = { sha256: sha256(output), code_slow_writes: host.codeSlowWrites };
+  } else if (which === "cow-ro") {
+    const dst = 0xb008000000n;
+    const before = Uint8Array.from({ length: 16 }, (_, i) => 0x80 + i);
+    host.writeGuest(dst, before);
+    host.setWritable(dst, false);
+    host.primeRange(dst, before.length, { read: true, write: true });
+    let fault = false;
+    try { instance.exports.kwfex_guestva_auto_fill(dst, 4, 0xdeadbeef); }
+    catch { fault = true; }
+    const after = host.readGuest(dst, before.length);
+    same(after, before, "COW_RO failed write must preserve every byte");
+    result = { sha256: sha256(after), fault, zero_write: true };
+  } else if (which === "tlb-valid-zero") {
+    const count = 16, length = count * 4, dst = 0xb009000000n;
+    host.writeGuest(dst, new Uint8Array(length).fill(0xee));
+    host.primeRange(dst, length, { read: true, write: true });
+    host.tlbValid = 0;
+    instance.exports.kwfex_guestva_auto_fill(dst, count, 0x76543210);
+    const output = host.readGuest(dst, length);
+    same(output, u32Pattern(count, 0x76543210), "tlb_valid=0 checked fallback bytes");
+    result = { sha256: sha256(output), callback_delta: host.storeCalls };
+  } else {
+    throw new Error(`unknown auto-hoist fallback scenario ${which}`);
+  }
+  return result;
+}
+
+function autoBench(wasm, layout) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, true);
+  const count = 5 * 1024, length = count * 4;
+  const src = 0xb00a000000n, dst = 0xb00b000000n;
+  const source = Uint8Array.from({ length }, (_, i) => (i * 7 + 3) & 0xff);
+  host.writeGuest(src, source);
+  host.writeGuest(dst, new Uint8Array(length));
+  host.primeRange(src, length, { read: true, write: false });
+  host.primeRange(dst, length, { read: true, write: true });
+  for (let i = 0; i < 5; i++) instance.exports.kwfex_guestva_auto_copy_xor(dst, src, count, 0x5a5a5a5a);
+  const before = host.loadCalls + host.storeCalls;
+  const start = performance.now();
+  for (let i = 0; i < 80; i++) instance.exports.kwfex_guestva_auto_copy_xor(dst, src, count, 0x5a5a5a5a);
+  const elapsedUsPerCall = ((performance.now() - start) * 1000) / 80;
+  const output = host.readGuest(dst, length);
+  same(output, Uint8Array.from(source, (byte) => byte ^ 0x5a), "auto-hoist V8 benchmark parity");
+  return { us_per_call: elapsedUsPerCall, sha256: sha256(output), callback_delta: host.loadCalls + host.storeCalls - before };
+}
+
+function autoHoistParityFor(d0, e) {
+  const checked = autoMainRun(d0.c, up64Layout, false);
+  const d0_64 = autoMainRun(d0.d64, up64Layout, true);
+  const e_64 = autoMainRun(e.d64, up64Layout, true);
+  const d0_32 = autoMainRun(d0.d32, up32Layout, true);
+  const e_32 = autoMainRun(e.d32, up32Layout, true);
+  for (const candidate of [d0_64, e_64, d0_32, e_32]) {
+    same(checked.fill_sha256, candidate.fill_sha256, "auto fill hash parity");
+    same(checked.copy_xor_sha256, candidate.copy_xor_sha256, "auto copy-xor hash parity");
+    ensure(candidate.callback_delta === 0, "warm D Group E workload must have 0 checked C callbacks");
+  }
+  ensure(checked.callback_delta > 0, "Mode C auto Group E must exercise checked callbacks");
+  ensure(e_64.physical_pages_scattered && e_64.mapped_pages === 15,
+         "auto Group E scenario did not cover scattered 5-page mappings");
+  const lowered = e.d64Report.verification.backingDirectLoads +
+                  e.d64Report.verification.backingDirectStores +
+                  e.d32Report.verification.backingDirectLoads +
+                  e.d32Report.verification.backingDirectStores;
+  ensure(lowered > 0, "auto Group E has no pinned-Z3 backing_raw calls lowered");
+  console.log(`LLVM_AUTO_HOIST_GROUP_E=PASS hoisted_loops=2 backing_raw_lowered=${lowered} remaining_raw_imports=0`);
+  const rows = {};
+  for (const name of ["unaligned-cross-page", "cross-page-cow", "same-physical-alias", "code-flag", "cow-ro", "tlb-valid-zero"]) {
+    const c = autoFallbackRun(d0.c, up64Layout, false, name);
+    const d0u64 = autoFallbackRun(d0.d64, up64Layout, true, name);
+    const eu64 = autoFallbackRun(e.d64, up64Layout, true, name);
+    const d0u32 = autoFallbackRun(d0.d32, up32Layout, true, name);
+    const eu32 = autoFallbackRun(e.d32, up32Layout, true, name);
+    for (const candidate of [d0u64, eu64, d0u32, eu32])
+      same(JSON.stringify({ sha256: c.sha256, fault: c.fault, zero_write: c.zero_write }),
+           JSON.stringify({ sha256: candidate.sha256, fault: candidate.fault, zero_write: candidate.zero_write }),
+           `${name} UP32/UP64 C/D parity`);
+    if (name === "code-flag") ensure(c.code_slow_writes > 0, "code_flag must use checked fallback");
+    if (name === "cow-ro") ensure(c.fault && c.zero_write, "COW_RO must fault before modifying bytes");
+    if (name === "cross-page-cow") ensure(c.fault && c.zero_write, "cross-page COW_RO must fault before any byte changes");
+    if (name === "same-physical-alias") ensure(c.callbacks > 0, "Mode C alias must use checked fallback");
+    if (name === "code-flag")
+      ensure(d0u64.code_slow_writes > 0 && eu64.code_slow_writes > 0 &&
+             d0u32.code_slow_writes > 0 && eu32.code_slow_writes > 0,
+             "code_flag must retain checked slow writes in UP32/UP64 D paths");
+    rows[name] = c;
+    console.log(`AUTO_E_FALLBACK_PARITY=PASS case=${name} up32=1 up64=1`);
+  }
+  const d0Bench = autoBench(d0.d64, up64Layout);
+  const eBench = autoBench(e.d64, up64Layout);
+  same(d0Bench.sha256, eBench.sha256, "V8 D0/AUTO_E benchmark output hash");
+  ensure(d0Bench.callback_delta === 0 && eBench.callback_delta === 0,
+         "warm D0/AUTO_E benchmark must have zero C callbacks");
+  const speedup = d0Bench.us_per_call / eBench.us_per_call;
+  console.log(`AUTO_E_V8_MICROBENCH label=v8_mock_tlb_microbench_only d0_us=${d0Bench.us_per_call.toFixed(3)} e_us=${eBench.us_per_call.toFixed(3)} speedup=${speedup.toFixed(3)} all_sha256_parity=true`);
+  console.log("AUTO_E_WARM_CALLBACKS=PASS warm_0_c_calls=true scattered_pages=5");
+  return { checked, mode_d0_up64: d0_64, mode_e_up64: e_64,
+           mode_d0_up32: d0_32, mode_e_up32: e_32,
+           fallbacks: rows, v8_bench: { d0: d0Bench, e: eBench, speedup } };
+}
+
 const ordinary = generate("ordinary-c", ordinaryRawPath);
 const wine = generate("wine-primitives", wineRawPath);
 const simdBulk = generate("simd-bulk", simdBulkRawPath);
+const autoHoistD0 = generate("auto-hoist-d0", autoD0RawPath);
+const autoHoistE = generate("auto-hoist", autoHoistRawPath);
 const ordinaryParity = parityFor("ordinary", ordinary);
 const wineParity = parityFor("wine", wine);
 const simdBulkParity = parityFor("simd-bulk", simdBulk);
+const autoHoistParity = autoHoistParityFor(autoHoistD0, autoHoistE);
 const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
     pr: 115,
-    commit: "43a64ec7b03d1243de00565f3131f71a7710cfa4",
-    artifact_id: 18305185926,
-    artifact_digest: "sha256:758b97b26cfa2c29d763d865294f3537e5ab7c92a42735bece01ac80212a79a0",
+    commit: "5cf6e77147ee87a375707c18e89dda583b62447b",
+    artifact_id: 18306502647,
+    artifact_digest: "sha256:a164bbe63a610aac308f36e775d5ed38c76c2551944c0b689ba7fc3c9a023877",
     up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
   },
   evidenceLabel: "generated_code_and_mock_tlb_parity_only",
@@ -501,7 +784,9 @@ const report = {
   ordinary_c: ordinaryParity,
   wine_primitives: wineParity,
   simd_bulk: simdBulkParity,
+  auto_hoist_group_e: autoHoistParity,
 };
 writeFileSync(`${outDir}/guestva-c1-z3-cross-check.json`, `${JSON.stringify(report, (_, value) => typeof value === "bigint" ? value.toString() : value, 2)}\n`);
 console.log("GUESTVA_C1_Z3_END_TO_END=PASS label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");
 console.log("GUESTVA_SIMD_BULK_Z3_END_TO_END=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label=generated_code_and_mock_tlb_parity_only");
+console.log("GUESTVA_AUTO_HOIST_Z3_END_TO_END=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");

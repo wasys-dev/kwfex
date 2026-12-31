@@ -1,0 +1,295 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// Builds the strict scalar-fallback / page-slice import layout used by C1's
+// opt-in Group E frontend. Unsupported tables and opcodes fail closed.
+import { readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [rewriterPath, inPath, outPath] = process.argv.slice(2);
+if (![rewriterPath, inPath, outPath].every(Boolean)) {
+  throw new Error("usage: build_raw_guestva_hoisted.mjs pinned-rewriter.mjs in.wasm out.wasm");
+}
+const { encSection, encStr, encU32, encVec, parseSections } =
+  await import(pathToFileURL(rewriterPath).href);
+
+const rawMemModule = "kwfex_guestva_raw";
+const rawMemName = "mem";
+const scalarStubs = new Map([
+  ["__kwfex_gva_raw_load_u8", { op: 0x2d, align: 0, result: "load" }],
+  ["__kwfex_gva_raw_load_u16", { op: 0x2f, align: 1, result: "load" }],
+  ["__kwfex_gva_raw_load_u32", { op: 0x28, align: 2, result: "load" }],
+  ["__kwfex_gva_raw_load_u64", { op: 0x29, align: 3, result: "load" }],
+  ["__kwfex_gva_raw_store_u8", { op: 0x3a, align: 0, result: "store" }],
+  ["__kwfex_gva_raw_store_u16", { op: 0x3b, align: 1, result: "store" }],
+  ["__kwfex_gva_raw_store_u32", { op: 0x36, align: 2, result: "store" }],
+  ["__kwfex_gva_raw_store_u64", { op: 0x37, align: 3, result: "store" }],
+]);
+const allowedHelpers = new Set([
+  "kwfex_guestva_raw.page_slice_write",
+  "kwfex_guestva_raw.page_slice_rw",
+  "kwfex_backing_raw.load_u32",
+  "kwfex_backing_raw.store_u32",
+]);
+
+function readU32(buf, st) {
+  let value = 0;
+  let shift = 0;
+  for (;;) {
+    if (st.p >= buf.length || shift > 28) throw new Error("malformed u32 LEB128");
+    const byte = buf[st.p++];
+    value |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return value >>> 0;
+    shift += 7;
+  }
+}
+function skipLeb(buf, st, limit = 10) {
+  for (let n = 0; n < limit; n++) {
+    if (st.p >= buf.length) throw new Error("truncated LEB128 immediate");
+    if ((buf[st.p++] & 0x80) === 0) return;
+  }
+  throw new Error("oversized LEB128 immediate");
+}
+function readStr(buf, st) {
+  const length = readU32(buf, st);
+  if (st.p + length > buf.length) throw new Error("truncated import/export name");
+  const value = Buffer.from(buf.subarray(st.p, st.p + length)).toString("utf8");
+  st.p += length;
+  return value;
+}
+function encodeImport(mod, name, typeIdx) {
+  return [...encStr(mod), ...encStr(name), 0x00, ...encU32(typeIdx)];
+}
+function mappedFunction(oldIdx, funcMap) {
+  const mapped = funcMap.get(oldIdx);
+  if (mapped === undefined) throw new Error(`function index ${oldIdx} has no safe remap`);
+  return mapped;
+}
+function skipBlockType(buf, st) { skipLeb(buf, st, 5); }
+
+function rewriteBody(body, funcMap) {
+  const st = { p: 0 };
+  const localCount = readU32(body, st);
+  for (let i = 0; i < localCount; i++) {
+    readU32(body, st);
+    if (st.p >= body.length) throw new Error("truncated local declaration");
+    st.p++;
+  }
+  const out = [...body.subarray(0, st.p)];
+  while (st.p < body.length) {
+    const op = body[st.p++];
+    out.push(op);
+    if (op === 0x02 || op === 0x03 || op === 0x04) {
+      const begin = st.p;
+      skipBlockType(body, st);
+      out.push(...body.subarray(begin, st.p));
+    } else if (op === 0x0c || op === 0x0d || op === 0x20 || op === 0x21 ||
+               op === 0x22 || op === 0x23 || op === 0x24) {
+      const begin = st.p;
+      readU32(body, st);
+      out.push(...body.subarray(begin, st.p));
+    } else if (op === 0x0e) {
+      const begin = st.p;
+      const count = readU32(body, st);
+      for (let i = 0; i <= count; i++) readU32(body, st);
+      out.push(...body.subarray(begin, st.p));
+    } else if (op === 0x10 || op === 0x12) {
+      const oldIdx = readU32(body, st);
+      out.push(...encU32(mappedFunction(oldIdx, funcMap)));
+    } else if (op === 0xd2) {
+      throw new Error("ref.func is unsupported in the table-free auto-hoist fixture");
+    } else if (op === 0x11 || op === 0x13 || op === 0x14 || op === 0x15) {
+      throw new Error("indirect/reference call is unsupported in the auto-hoist fixture");
+    } else if (op === 0x1c) {
+      const begin = st.p;
+      const count = readU32(body, st);
+      if (st.p + count > body.length) throw new Error("truncated typed select");
+      st.p += count;
+      out.push(...body.subarray(begin, st.p));
+    } else if (op >= 0x25 && op <= 0x26) {
+      throw new Error("table instruction is unsupported in the auto-hoist fixture");
+    } else if (op >= 0x28 && op <= 0x3e) {
+      const begin = st.p;
+      skipLeb(body, st, 5); // alignment
+      skipLeb(body, st);    // wasm64 memarg offset
+      out.push(...body.subarray(begin, st.p));
+    } else if (op === 0x3f || op === 0x40) {
+      const oldMem = readU32(body, st);
+      if (oldMem !== 0) throw new Error(`unexpected original memory index ${oldMem}`);
+      out.push(...encU32(1)); // the original private memory shifts behind raw memory 1
+    } else if (op === 0x41 || op === 0x42) {
+      const begin = st.p;
+      skipLeb(body, st, op === 0x41 ? 5 : 10);
+      out.push(...body.subarray(begin, st.p));
+    } else if (op === 0x43 || op === 0x44) {
+      const size = op === 0x43 ? 4 : 8;
+      if (st.p + size > body.length) throw new Error("truncated float constant");
+      out.push(...body.subarray(st.p, st.p + size));
+      st.p += size;
+    } else if (op === 0xd0) {
+      const begin = st.p;
+      skipLeb(body, st, 5);
+      out.push(...body.subarray(begin, st.p));
+    } else if (op === 0xfc) {
+      const sub = readU32(body, st);
+      out.push(...encU32(sub));
+      if (sub <= 7) {
+        // Saturating conversions have no immediates.
+      } else if (sub === 8) {
+        const dataIdx = readU32(body, st);
+        const oldMem = readU32(body, st);
+        if (oldMem !== 0) throw new Error("memory.init targets an unexpected memory");
+        out.push(...encU32(dataIdx), ...encU32(1));
+      } else if (sub === 9) {
+        out.push(...encU32(readU32(body, st)));
+      } else if (sub === 10) {
+        const dst = readU32(body, st), src = readU32(body, st);
+        if (dst !== 0 || src !== 0) throw new Error("memory.copy targets unexpected memory");
+        out.push(...encU32(1), ...encU32(1));
+      } else if (sub === 11) {
+        const oldMem = readU32(body, st);
+        if (oldMem !== 0) throw new Error("memory.fill targets an unexpected memory");
+        out.push(...encU32(1));
+      } else {
+        throw new Error(`table/unsupported 0xfc opcode ${sub} in auto-hoist fixture`);
+      }
+    } else if (op === 0xfd || op === 0xfe || op === 0xfb) {
+      throw new Error(`unsupported prefixed opcode 0x${op.toString(16)} in auto-hoist fixture`);
+    } else if (op >= 0x45 && op <= 0xc4) {
+      // Numeric instructions have no immediates.
+    } else if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b ||
+               op === 0x0f || op === 0x1a || op === 0x1b || op === 0xd1) {
+      // No-immediate control/reference instructions.
+    } else {
+      throw new Error(`unsupported opcode 0x${op.toString(16)} in auto-hoist fixture`);
+    }
+  }
+  if (body.length === 0 || body[body.length - 1] !== 0x0b)
+    throw new Error("function body has no final end opcode");
+  return out;
+}
+
+function scalarStubBody(spec) {
+  const expr = spec.result === "load"
+    ? [0x20, 0x00, spec.op, spec.align | 0x40, 0x01, 0x00, 0x0b]
+    : [0x20, 0x00, 0x20, 0x01, spec.op, spec.align | 0x40, 0x01, 0x00, 0x0b];
+  const body = [0x00, ...expr];
+  return [...encU32(body.length), ...body];
+}
+
+const bytes = new Uint8Array(readFileSync(inPath));
+const sections = parseSections(bytes);
+const section = (id) => sections.find((candidate) => candidate.id === id);
+const tableSection = section(4);
+if (tableSection) {
+  const ts = { p: 0 }, tableCount = readU32(tableSection.data, ts);
+  for (let i = 0; i < tableCount; i++) {
+    if (ts.p >= tableSection.data.length) throw new Error("truncated table type");
+    const refType = tableSection.data[ts.p++];
+    if (refType !== 0x70 && refType !== 0x6f) throw new Error("unsupported table reference type");
+    const flags = readU32(tableSection.data, ts);
+    if ((flags & ~0x05) !== 0) throw new Error(`unsupported table flags 0x${flags.toString(16)}`);
+    skipLeb(tableSection.data, ts, (flags & 0x04) !== 0 ? 10 : 5);
+    if ((flags & 0x01) !== 0)
+      skipLeb(tableSection.data, ts, (flags & 0x04) !== 0 ? 10 : 5);
+  }
+  if (ts.p !== tableSection.data.length) throw new Error("trailing table section bytes");
+}
+const elementSection = section(9);
+if (elementSection) {
+  const es = { p: 0 }, elementCount = readU32(elementSection.data, es);
+  if (elementCount !== 0 || es.p !== elementSection.data.length)
+    throw new Error("live element segments prevent removal of the auto-hoist table");
+}
+if (section(8)) throw new Error("start section is unsupported in auto-hoist fixture");
+if (section(11)) throw new Error("data segments are unsupported in auto-hoist fixture");
+const importSection = section(2), functionSection = section(3), codeSection = section(10);
+if (!importSection || !functionSection || !codeSection) throw new Error("missing import/function/code section");
+
+const is = { p: 0 }, oldImportCount = readU32(importSection.data, is);
+const retainedImports = [], markerTypes = [], markerSpecs = [], markerNames = [];
+const oldFuncImports = [];
+for (let i = 0; i < oldImportCount; i++) {
+  const start = is.p;
+  const mod = readStr(importSection.data, is), name = readStr(importSection.data, is);
+  const kind = importSection.data[is.p++];
+  if (kind === 0) {
+    const typeIdx = readU32(importSection.data, is);
+    const helperKey = `${mod}.${name}`;
+    if (mod === "env" && scalarStubs.has(name)) {
+      markerTypes.push(typeIdx);
+      markerSpecs.push(scalarStubs.get(name));
+      markerNames.push(name);
+      oldFuncImports.push({ kind: "marker", stub: markerTypes.length - 1 });
+    } else if (allowedHelpers.has(helperKey)) {
+      retainedImports.push([...importSection.data.subarray(start, is.p)]);
+      oldFuncImports.push({ kind: "retained", index: retainedImports.length - 1 });
+    } else {
+      throw new Error(`unexpected function import ${helperKey}`);
+    }
+  } else {
+    throw new Error(`unexpected non-function import ${mod}.${name} kind=${kind}`);
+  }
+}
+if (is.p !== importSection.data.length) throw new Error("trailing import section bytes");
+
+const fs = { p: 0 }, definedCount = readU32(functionSection.data, fs), definedTypes = [];
+for (let i = 0; i < definedCount; i++) definedTypes.push(readU32(functionSection.data, fs));
+if (fs.p !== functionSection.data.length) throw new Error("trailing function section bytes");
+const oldFuncCount = oldFuncImports.length;
+const newFuncImportCount = retainedImports.length;
+const funcMap = new Map();
+for (let i = 0; i < oldFuncImports.length; i++) {
+  const item = oldFuncImports[i];
+  funcMap.set(i, item.kind === "retained"
+    ? item.index : newFuncImportCount + definedCount + item.stub);
+}
+for (let i = 0; i < definedCount; i++) funcMap.set(oldFuncCount + i, newFuncImportCount + i);
+
+const cs = { p: 0 }, bodyCount = readU32(codeSection.data, cs), rewrittenBodies = [];
+if (bodyCount !== definedCount) throw new Error("function/code count mismatch");
+for (let i = 0; i < bodyCount; i++) {
+  const size = readU32(codeSection.data, cs);
+  if (cs.p + size > codeSection.data.length) throw new Error("truncated function body");
+  const body = rewriteBody(codeSection.data.subarray(cs.p, cs.p + size), funcMap);
+  rewrittenBodies.push([...encU32(body.length), ...body]);
+  cs.p += size;
+}
+if (cs.p !== codeSection.data.length) throw new Error("trailing code section bytes");
+
+const exportSection = section(7);
+let rebuiltExports = null;
+if (exportSection) {
+  const es = { p: 0 }, count = readU32(exportSection.data, es), encoded = [];
+  for (let i = 0; i < count; i++) {
+    const name = readStr(exportSection.data, es);
+    const kind = exportSection.data[es.p++];
+    const oldIdx = readU32(exportSection.data, es);
+    let newIdx = oldIdx;
+    if (kind === 0) newIdx = mappedFunction(oldIdx, funcMap);
+    else if (kind === 2) {
+      if (oldIdx !== 0) throw new Error(`unexpected exported private memory index ${oldIdx}`);
+      newIdx = 1;
+    } else if (kind === 1) throw new Error("table export is unsupported in auto-hoist fixture");
+    encoded.push([...encStr(name), kind, ...encU32(newIdx)]);
+  }
+  if (es.p !== exportSection.data.length) throw new Error("trailing export section bytes");
+  rebuiltExports = encSection(7, encVec(encoded));
+}
+
+const memoryImport = [...encStr(rawMemModule), ...encStr(rawMemName), 0x02, 0x04, 0x00];
+const imported = encVec([...retainedImports, memoryImport]);
+const rewrittenFunctionTypes = encVec([...definedTypes, ...markerTypes].map((idx) => encU32(idx)));
+const stubBodies = markerSpecs.map(scalarStubBody);
+const rewrittenCode = encVec([...rewrittenBodies, ...stubBodies]);
+const output = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+for (const s of sections) {
+  if (s.id === 0) continue; // drop stale linker name/custom-section indices
+  if (s.id === 4 || s.id === 9) continue; // table-free source was checked above and code parser rejects table use
+  if (s.id === 2) output.push(...encSection(2, imported));
+  else if (s.id === 3) output.push(...encSection(3, rewrittenFunctionTypes));
+  else if (s.id === 7 && rebuiltExports) output.push(...rebuiltExports);
+  else if (s.id === 10) output.push(...encSection(10, rewrittenCode));
+  else output.push(...encSection(s.id, [...s.data]));
+}
+writeFileSync(outPath, Uint8Array.from(output));
+console.log(`RAW_GUESTVA_HOISTED_MODULE_BUILT helpers=${retainedImports.length} checked_scalar_stubs=${markerNames.length} imports=${retainedImports.length + 1} loops=validated_by_llvm_pass bytes=${output.length}`);
