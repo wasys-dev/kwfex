@@ -50,40 +50,46 @@ const stage2Imports = WebAssembly.Module.imports(stage2Mod);
 const stage1HostMod = await import(pathToFileURL(resolve(h3Dir, "wine_win32u_wasm_host.mjs")).href);
 const stage1Host = await stage1HostMod.createWineBlendWasmHost(stage1Bytes);
 
-const stats = {
-  runtimeScope: "unkernel_abi10_up64_linux_live",
-  label: runLabel,
-  h3Stage1Sha256: stage1Sha,
-  h3Stage2Sha256: stage2Sha,
-  h3Stage1Instances: 1,
-  h3Stage1Imports: 0,
-  h3Stage2Imports: stage2Imports.map((i) => `${i.module}.${i.name}:${i.kind}`),
-  h3Stage2IsMemory32PrivateLowMem: true,
-  kernelMemoryKind: "memory64",
-  fastmemDirectViewAvailable: false,
-  fastmemDirectViewReason:
-    "kernel64.wasm uses memory64 while pinned H3 #111 artifact 18291548083 FastMem module is wasm32 (imports=[env.memory], privateEnd=131072)",
-  calls: 0,
-  hits: 0,
-  fallbacks: 0,
-  faults: 0,
-  rejects: 0,
-  variant8888: 0,
-  variant32: 0,
-  fastmemProbeCalls: 0,
-  fastmemSpanHits: 0,
-  mixedStagedFallbacks: 0,
-  highVaCalls: 0,
-  gvaReadCalls: 0,
-  gvaWriteCalls: 0,
-  gvaFaultCalls: 0,
-  gvaReadBytes: 0,
-  gvaWriteBytes: 0,
-  stageChunkCrossings: 0,
-  wasmCopiedBytes: 0,
-  totalDispatchMs: 0,
-  surfacePageTelemetry: [],
-};
+function freshStats(label) {
+  return {
+    runtimeScope: "unkernel_abi10_up64_linux_live",
+    label,
+    h3Stage1Sha256: stage1Sha,
+    h3Stage2Sha256: stage2Sha,
+    h3Stage1Instances: 1,
+    h3Stage1Imports: 0,
+    h3Stage2Imports: stage2Imports.map((i) => `${i.module}.${i.name}:${i.kind}`),
+    h3Stage2IsMemory32PrivateLowMem: true,
+    kernelMemoryKind: "memory64",
+    fastmemDirectViewAvailable: false,
+    fastmemDirectViewReason:
+      "kernel64.wasm uses memory64 while pinned H3 #111 artifact 18291548083 FastMem module is wasm32 (imports=[env.memory], privateEnd=131072)",
+    writePreflightGranularity: "clipped_rows_only",
+    calls: 0,
+    hits: 0,
+    fallbacks: 0,
+    faults: 0,
+    rejects: 0,
+    variant8888: 0,
+    variant32: 0,
+    fastmemProbeCalls: 0,
+    fastmemSpanHits: 0,
+    mixedStagedFallbacks: 0,
+    highVaCalls: 0,
+    gvaReadCalls: 0,
+    gvaWriteCalls: 0,
+    gvaFaultCalls: 0,
+    gvaReadBytes: 0,
+    gvaWriteBytes: 0,
+    stageChunkCrossings: 0,
+    wasmCopiedBytes: 0,
+    totalDispatchMs: 0,
+    surfacePageTelemetry: [],
+  };
+}
+
+let stats = freshStats(runLabel);
+let stage1Base = stage1Host.getStats();
 
 function toNum(v) {
   const b = typeof v === "bigint" ? v : BigInt(v);
@@ -170,6 +176,11 @@ function makeMm(kernel, memory, cpu) {
   const stageCap = Number(kernel.kwfex_wine_stage_cap_v1()) >>> 0;
 
   return {
+    preflightWriteSpan(va, len) {
+      const length = len >>> 0;
+      if (length === 0) return 0;
+      return Number(kernel.kwfex_wine_gva_check_write_v1(cpu, BigInt(va), length)) >>> 0;
+    },
     readSpan(va, len) {
       const length = len >>> 0;
       if (length === 0) return { status: 0, bytes: new Uint8Array(0) };
@@ -291,18 +302,15 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
     stats.highVaCalls++;
   }
 
-  // Mandatory preflight dst writability check across EVERY covered dst page BEFORE any Wasm call!
-  const wrStatus = Number(kernel.kwfex_wine_gva_check_write_v1(cpu, dstB.minVa, dstB.len >>> 0)) >>> 0;
-  if (wrStatus !== 0) {
-    stats.faults++;
-    accumulateGva(kernel);
-    return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
-  }
-
+  // Clipped-row destination write preflight is executed strictly BEFORE staging
+  // reads or mutating byte 0 via mm.preflightWriteSpan inside H3 #111's
+  // wine_win32u_wasm_host.mjs (WINE-COW-BOUNDARY-1231: an untouched RO/COW page
+  // outside the clipped rectangle must NOT force fallback!).
   let resultFlags = 0n;
   if (mode === 2) {
     stats.fastmemProbeCalls++;
-    const dstInfo = inspectSurfacePages(kernel, memory, cpu, dstB.minVa, dstB.maxVa, true);
+    // Read-only PTE & physical-contiguity telemetry (does not fail or poison gva_status).
+    const dstInfo = inspectSurfacePages(kernel, memory, cpu, dstB.minVa, dstB.maxVa, false);
     const srcInfo = inspectSurfacePages(kernel, memory, cpu, srcB.minVa, srcB.maxVa, false);
     if (stats.surfacePageTelemetry.length < 32) {
       stats.surfacePageTelemetry.push({
@@ -348,21 +356,53 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
   return (resultFlags << 32n) | BigInt(st >>> 0);
 }
 
-globalThis.__kwfexWineBlendHost = { dispatch };
+function finalizeSnapshot() {
+  const cur = stage1Host.getStats();
+  return {
+    ...stats,
+    totalDispatchMs: Number(stats.totalDispatchMs.toFixed(4)),
+    stage1HostStats: {
+      instanceCount: cur.instanceCount,
+      calls: cur.calls - stage1Base.calls,
+      hits: cur.hits - stage1Base.hits,
+      fallbacks: cur.fallbacks - stage1Base.fallbacks,
+      faults: cur.faults - stage1Base.faults,
+      rejects: cur.rejects - stage1Base.rejects,
+      bytesRead: cur.bytesRead - stage1Base.bytesRead,
+      bytesWritten: cur.bytesWritten - stage1Base.bytesWritten,
+      wasmCallCount: cur.wasmCallCount - stage1Base.wasmCallCount,
+      abiVersion: cur.abiVersion,
+      destroyed: cur.destroyed,
+    },
+  };
+}
+
+function snapshotAndReset(nextLabel, outPath) {
+  const snap = finalizeSnapshot();
+  if (outPath) {
+    const abs = resolve(outPath);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, `${JSON.stringify(snap, null, 2)}\n`);
+  }
+  stage1Base = stage1Host.getStats();
+  stats = freshStats(nextLabel || runLabel);
+  return snap;
+}
+
+globalThis.__kwfexWineBlendHost = { dispatch, snapshotAndReset };
 
 process.on("exit", () => {
-  stats.totalDispatchMs = Number(stats.totalDispatchMs.toFixed(4));
-  stats.stage1HostStats = stage1Host.getStats();
+  const snap = finalizeSnapshot();
   if (statsOut) {
     mkdirSync(dirname(statsOut), { recursive: true });
-    writeFileSync(statsOut, `${JSON.stringify(stats, null, 2)}\n`);
+    writeFileSync(statsOut, `${JSON.stringify(snap, null, 2)}\n`);
   }
   process.stderr.write(
-    `Z2_ABI10_WINE_HOST label=${stats.label} calls=${stats.calls} hits=${stats.hits} ` +
-    `v8888=${stats.variant8888} v32=${stats.variant32} faults=${stats.faults} rejects=${stats.rejects} ` +
-    `fm_probes=${stats.fastmemProbeCalls} fm_hits=${stats.fastmemSpanHits} ` +
-    `mixed_fb=${stats.mixedStagedFallbacks} high_va=${stats.highVaCalls} ` +
-    `gva_r=${stats.gvaReadBytes} gva_w=${stats.gvaWriteBytes} chunks=${stats.stageChunkCrossings} ` +
-    `ms=${stats.totalDispatchMs}\n`,
+    `Z2_ABI10_WINE_HOST label=${snap.label} calls=${snap.calls} hits=${snap.hits} ` +
+    `v8888=${snap.variant8888} v32=${snap.variant32} faults=${snap.faults} rejects=${snap.rejects} ` +
+    `fm_probes=${snap.fastmemProbeCalls} fm_hits=${snap.fastmemSpanHits} ` +
+    `mixed_fb=${snap.mixedStagedFallbacks} high_va=${snap.highVaCalls} ` +
+    `gva_r=${snap.gvaReadBytes} gva_w=${snap.gvaWriteBytes} chunks=${snap.stageChunkCrossings} ` +
+    `ms=${snap.totalDispatchMs}\n`,
   );
 });

@@ -204,24 +204,25 @@ int main(void)
     if (!guard_ok) return fail("neg_stride", "guard_corrupted");
     printf("Z2_ABI10_GVA_TEST name=neg_stride status=%u guard_ok=1 PASS\n", r.status);
 
-    /* 6. Real Linux COW fork() matching #96's two-phase contract:
-     *    - Phase 1 (unresolved COW PTE with !pte_w): thunk MUST refuse
-     *      pre-mutation (ERR_GUEST_FAULT=3, 0 bytes mutated).
-     *    - Phase 2 (ordinary guest store per page breaks Linux COW cleanly):
-     *      retry MUST succeed (OK=0), child gets blended pixels with guard
-     *      intact, and parent retains 100% unmodified snapshot. */
+    /* 6. Two-phase bridge check on Linux COW fork() (WINE-COW-BOUNDARY-1231):
+     *    NOTE: This is strictly a two-phase bridge check (refusal -> ordinary
+     *    x86 read/store -> retry), NOT a COW implementation fix or proof of
+     *    transparent Wine first-write. Stock Linux MM owns COW. */
     memcpy(dst, ref, SZ);
     pid_t pid = fork();
-    if (pid < 0) return fail("cow_fork", "fork");
+    if (pid < 0) return fail("cow_two_phase_bridge_check", "fork");
     if (pid == 0) {
         init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
         struct call_res first = thunk_call(&req, 1);
         if (first.status != KWFEX_WINE_BLEND_ERR_GUEST_FAULT) _exit(10);
         if (memcmp(dst, ref, SZ) != 0) _exit(11);
-        /* Ordinary guest store per 4 KiB page triggers Linux COW fault. */
+        /* Ordinary guest read on src (fault-in cold child PTE) + ordinary
+         * guest store per 4 KiB page on dst (trigger Linux COW fault). */
         for (size_t off = 0; off < SZ; off += 4096u) {
-            volatile uint8_t *p = dst + off;
-            *p = *p;
+            volatile uint8_t *ps = src + off;
+            (void)*ps;
+            volatile uint8_t *pd = dst + off;
+            *pd = *pd;
         }
         struct call_res retry = thunk_call(&req, 1);
         if (retry.status != KWFEX_WINE_BLEND_OK) _exit(12);
@@ -230,12 +231,74 @@ int main(void)
         _exit(0);
     }
     int wstatus = 0;
-    if (waitpid(pid, &wstatus, 0) != pid || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)
-        return fail("cow_fork", "child_failed");
-    if (memcmp(dst, ref, SZ) != 0) return fail("cow_fork", "parent_corrupted");
-    printf("Z2_ABI10_GVA_TEST name=cow_fork first_status=3 unchanged=1 retry_status=0 parent_intact=1 child_exit=0 PASS\n");
+    if (waitpid(pid, &wstatus, 0) != pid || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+        printf("Z2_ABI10_GVA_COW_DETAIL waited=%d wifexited=%d exit=%d sig=%d\n",
+               (int)pid, WIFEXITED(wstatus),
+               WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1,
+               WIFSIGNALED(wstatus) ? WTERMSIG(wstatus) : 0);
+        return fail("cow_two_phase_bridge_check", "child_failed");
+    }
+    if (memcmp(dst, ref, SZ) != 0) return fail("cow_two_phase_bridge_check", "parent_corrupted");
+    printf("Z2_ABI10_GVA_TEST name=cow_two_phase_bridge_check kind=refusal_x86_retry first_status=3 unchanged=1 retry_status=0 parent_intact=1 child_exit=0 PASS\n");
 
-    /* 7. Multi-call reuse (32 consecutive calls, single resident Wasm instance) */
+    /* 7. Fresh private COW page WITHOUT any test pre-touch:
+     *    Thunk MUST refuse pre-mutation (status=3, 0 mutated); caller executes
+     *    EXACTLY ONE fallback write path (no pre-touch!), child gets updated
+     *    pixel output with guard intact, parent retains unmodified canary. */
+    memcpy(dst, ref, SZ);
+    pid_t pid2 = fork();
+    if (pid2 < 0) return fail("cow_unpretouched_fallback", "fork");
+    if (pid2 == 0) {
+        init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 200, 1);
+        struct call_res first = thunk_call(&req, 1);
+        if (first.status != KWFEX_WINE_BLEND_ERR_GUEST_FAULT) _exit(20);
+        if (memcmp(dst, ref, SZ) != 0) _exit(21);
+        /* Exactly one ordinary fallback write (NO pre-touch, NO retry). */
+        for (int y = rect.top; y < rect.bottom; ++y) {
+            for (int x = rect.left; x < rect.right; ++x) {
+                dpx[y * W + x] ^= 0x00ffffffu;
+            }
+        }
+        if (dpx[5 * W + 5] != (rpx[5 * W + 5] ^ 0x00ffffffu)) _exit(22);
+        if (dpx[0] != rpx[0]) _exit(23);
+        _exit(0);
+    }
+    wstatus = 0;
+    if (waitpid(pid2, &wstatus, 0) != pid2 || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)
+        return fail("cow_unpretouched_fallback", "child_failed");
+    if (memcmp(dst, ref, SZ) != 0) return fail("cow_unpretouched_fallback", "parent_corrupted");
+    printf("Z2_ABI10_GVA_TEST name=cow_unpretouched_fallback first_status=3 unchanged=1 fallback_calls=1 parent_intact=1 child_exit=0 PASS\n");
+
+    /* 8. Clipped-row write preflight check (WINE-COW-BOUNDARY-1231):
+     *    Page 0 (rows 0..31, 4 KiB) is RW and holds rect [4,4,24,24].
+     *    Page 1 (rows 32..63, 4 KiB) is PROT_READ (outside clipped rect!).
+     *    Clipped-row preflight MUST succeed (OK=0) without touching Page 1. */
+    const int H2 = 64;
+    const size_t SZ2 = 8192u;
+    uint8_t *dst2 = mmap(NULL, SZ2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *src2 = mmap(NULL, SZ2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *ref2 = malloc(SZ2);
+    if (dst2 == MAP_FAILED || src2 == MAP_FAILED || !ref2) return fail("untouched_ro_outside_clip", "mmap");
+    for (int i = 0; i < (int)(SZ2 / 4u); ++i) {
+        ((uint32_t *)dst2)[i] = 0x22334455u ^ (uint32_t)(i * 2246822519u);
+        ((uint32_t *)src2)[i] = 0x80402010u;
+    }
+    memcpy(ref2, dst2, SZ2);
+    if (mprotect(dst2 + 4096u, 4096u, PROT_READ) != 0) return fail("untouched_ro_outside_clip", "mprotect");
+    init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst2, W * 4, (uint64_t)(uintptr_t)src2, W * 4, W, H2, 200, 1);
+    r = thunk_call(&req, 1);
+    if (r.status != KWFEX_WINE_BLEND_OK) return fail("untouched_ro_outside_clip", "expected_ok");
+    if (((uint32_t *)dst2)[5 * W + 5] == ((const uint32_t *)ref2)[5 * W + 5])
+        return fail("untouched_ro_outside_clip", "interior_unchanged");
+    if (memcmp(dst2 + 4096u, ref2 + 4096u, 4096u) != 0)
+        return fail("untouched_ro_outside_clip", "outside_ro_page_mutated");
+    mprotect(dst2 + 4096u, 4096u, PROT_READ | PROT_WRITE);
+    munmap(dst2, SZ2);
+    munmap(src2, SZ2);
+    free(ref2);
+    printf("Z2_ABI10_GVA_TEST name=untouched_ro_outside_clip status=%u outside_ro_intact=1 PASS\n", r.status);
+
+    /* 9. Multi-call reuse (32 consecutive calls, single resident Wasm instance) */
     memcpy(dst, ref, SZ);
     for (int i = 0; i < 32; ++i) {
         init_req(&req, &rect, 1, (uint64_t)(uintptr_t)dst, W * 4, (uint64_t)(uintptr_t)src, W * 4, W, H, 128, 1);
@@ -247,6 +310,6 @@ int main(void)
     free(ref);
     munmap(dst, SZ);
     munmap(src, SZ);
-    printf("Z2_ABI10_GVA_PROBE_PASS tests=7\n");
+    printf("Z2_ABI10_GVA_PROBE_PASS tests=9\n");
     return 0;
 }

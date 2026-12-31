@@ -143,13 +143,15 @@ try {
     throw new Error(`prep failed for mode=${mode}: code=${prep.code}\n${prep.out}\n${prep.err}`);
   }
 
-  // 2. For mixed mode, run the live Linux MM negative-safety & high-VA probe first.
+  // 2. For mixed mode, run the live Linux MM negative-safety & clipped-row probe first,
+  //    then snapshot & reset host stats so probe counts NEVER mix with real PE counts!
   if (mode === "mixed" && gvaProbePath) {
     const gr = await runCmd("/tmp/z2-run/gva_fault_probe", { user: "user", timeout: 60 });
     writeFileSync(join(outDir, `${mode}-gva-probe.log`), `code=${gr.code}\n---stdout---\n${gr.out}\n---stderr---\n${gr.err}\n`);
     if (gr.code !== 0 || !gr.out.includes("Z2_ABI10_GVA_PROBE_PASS")) {
       throw new Error(`gva_fault_probe failed: code=${gr.code}\n${gr.out}\n${gr.err}`);
     }
+    globalThis.__kwfexWineBlendHost?.snapshotAndReset?.("mixed_wine_pe", join(outDir, "mixed-gva-probe-stats.json"));
     console.log(`Z2_ABI10_GVA_PROBE=PASS mode=${mode} ms=${gr.ms}`);
   }
 

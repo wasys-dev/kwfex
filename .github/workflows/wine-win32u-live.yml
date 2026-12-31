@@ -613,6 +613,7 @@ jobs:
           test "$fm_wine_hits" -eq 5
           node -e '
             const fs = require("fs");
+            const sp = JSON.parse(fs.readFileSync("out/evidence-abi10/mixed-gva-probe-stats.json", "utf8"));
             const sm = JSON.parse(fs.readFileSync("out/evidence-abi10/mixed-stats.json", "utf8"));
             const sf = JSON.parse(fs.readFileSync("out/evidence-abi10/fastmem_probe-stats.json", "utf8"));
             for (const m of ["stock", "mixed", "fastmem_probe"]) {
@@ -621,19 +622,28 @@ jobs:
                 throw new Error(`bad exit tuple for ${m}: ${JSON.stringify(ex)}`);
               }
             }
-            if (sm.variant32 !== 1 || sm.variant8888 < 38 || sm.faults < 2) {
-              throw new Error("mixed mode unexpected counts: " + JSON.stringify(sm));
+            // Separate probe counts vs pure real Wine PE counts (WINE-COW-BOUNDARY-1231).
+            if (sp.faults < 4 || sp.rejects < 1 || sp.hits < 35 || sp.writePreflightGranularity !== "clipped_rows_only") {
+              throw new Error("mixed gva probe unexpected counts: " + JSON.stringify(sp));
+            }
+            if (
+              sm.calls !== 5 || sm.hits !== 5 || sm.variant8888 !== 4 || sm.variant32 !== 1 ||
+              sm.faults !== 0 || sm.rejects !== 0 || sm.writePreflightGranularity !== "clipped_rows_only"
+            ) {
+              throw new Error("mixed real-PE unexpected counts: " + JSON.stringify(sm));
             }
             if (
               sf.calls !== 5 || sf.hits !== 5 || sf.variant8888 !== 4 || sf.variant32 !== 1 ||
               sf.fastmemProbeCalls !== 5 || sf.fastmemSpanHits !== 0 ||
-              sf.mixedStagedFallbacks !== 5 || sf.fastmemDirectViewAvailable !== false
+              sf.mixedStagedFallbacks !== 5 || sf.fastmemDirectViewAvailable !== false ||
+              sf.writePreflightGranularity !== "clipped_rows_only"
             ) {
               throw new Error("fastmem_probe unexpected counts: " + JSON.stringify(sf));
             }
-            console.log(`Z2_ABI10_UP64_WINE11_3MODE_PARITY=PASS mixed_hits=${sm.hits} mixed_v8888=${sm.variant8888} mixed_v32=${sm.variant32} mixed_faults=${sm.faults} mixed_high_va=${sm.highVaCalls} fm_probes=${sf.fastmemProbeCalls} fm_hits=${sf.fastmemSpanHits} fm_mixed_fb=${sf.mixedStagedFallbacks} fm_direct_view=${sf.fastmemDirectViewAvailable} fm_ms=${sf.totalDispatchMs} vm_halts=3/3`);
+            console.log(`Z2_ABI10_UP64_WINE11_3MODE_PARITY=PASS pe_mixed_hits=${sm.hits} pe_mixed_v8888=${sm.variant8888} pe_mixed_v32=${sm.variant32} pe_mixed_faults=${sm.faults} pe_mixed_ms=${sm.totalDispatchMs} probe_hits=${sp.hits} probe_faults=${sp.faults} probe_rejects=${sp.rejects} probe_high_va=${sp.highVaCalls} fm_probes=${sf.fastmemProbeCalls} fm_hits=${sf.fastmemSpanHits} fm_mixed_fb=${sf.mixedStagedFallbacks} fm_direct_view=${sf.fastmemDirectViewAvailable} fm_ms=${sf.totalDispatchMs} preflight=clipped_rows_only vm_halts=3/3`);
           ' | tee out/evidence-abi10/summary-banner.txt
           cat out/evidence-abi10/mixed-gva-probe.log
+          cat out/evidence-abi10/mixed-stats.json
           cat out/evidence-abi10/fastmem_probe-stats.json
 
       - name: Upload live ABI 10 UP64 3-mode Wine 11.0 evidence
