@@ -1881,16 +1881,25 @@ FunctionCallee addWasmImport(Module &M, StringRef Symbol, StringRef ImportModule
 }
 
 void setLoopVectorization(Instruction *Terminator, bool Enabled,
-                          bool DisableNonforced = false) {
+                          bool DisableNonforced = false,
+                          unsigned VectorWidth = 0) {
   LLVMContext &C = Terminator->getContext();
   Metadata *Property[] = {
       MDString::get(C, "llvm.loop.vectorize.enable"),
       ConstantAsMetadata::get(ConstantInt::get(Type::getInt1Ty(C), Enabled)),
   };
-  SmallVector<Metadata *, 3> Operands = {nullptr, MDNode::get(C, Property)};
+  SmallVector<Metadata *, 4> Operands = {nullptr, MDNode::get(C, Property)};
   if (!Enabled && DisableNonforced) {
     Metadata *DisableProperty[] = {MDString::get(C, "llvm.loop.disable_nonforced")};
     Operands.push_back(MDNode::get(C, DisableProperty));
+  }
+  if (Enabled && VectorWidth) {
+    Metadata *WidthProperty[] = {
+        MDString::get(C, "llvm.loop.vectorize.width"),
+        ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(C),
+                                                 VectorWidth)),
+    };
+    Operands.push_back(MDNode::get(C, WidthProperty));
   }
   MDNode *LoopID = MDNode::getDistinct(C, Operands);
   LoopID->replaceOperandWith(0, LoopID);
@@ -2787,8 +2796,11 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   } else {
     FastBodyBuilder.CreateBr(FastHeader);
   }
+  const unsigned FastVectorWidth =
+      VectorizableBacking && !UseBackingBulkCopy
+          ? 16 / MaxElementBytes : 0;
   setLoopVectorization(FastBody->getTerminator(), !UseBackingBulkCopy,
-                       UseBackingBulkCopy);
+                       UseBackingBulkCopy, FastVectorWidth);
 
   // For the bottom-tested reduction loop FastBody is the sole predecessor of
   // FastDone. Its mapped backedge values represent the completed chunk; using
@@ -2949,6 +2961,9 @@ public:
         if (Inner.ReadOnly) ++Reductions;
         else if (Inner.Loads.empty()) ++Writes;
         else ++ReadWrite;
+        const unsigned InnerMaxElementBytes = Inner.Src.valid() &&
+                Inner.Src.ElementBytes > Inner.Dst.ElementBytes
+            ? Inner.Src.ElementBytes : Inner.Dst.ElementBytes;
         errs() << "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=" << F.getName()
                << " loop=" << Inner.Header->getName()
                << " dst_width_bytes=" << Inner.Dst.ElementBytes
@@ -2959,6 +2974,8 @@ public:
                << " read_only=" << (Inner.ReadOnly ? 1 : 0)
                << " reduction_latch="
                << (Inner.ReadOnly ? "bottom_tested_update" : "not_applicable")
+               << " vector_width="
+               << (VectorizableBacking ? 16 / InnerMaxElementBytes : 0)
                << " page_chunked=1 checked_fallback=1\n";
       }
       if (MatchedLoops.empty()) {
