@@ -172,7 +172,9 @@ function makeBackingMemory(wasmBytes) {
   assert.ok(imp, `missing ${BACKING_IMPORT_FULL}`);
   // Allocate enough pages for both TLBs (512 KiB) + 2 guest pages = 12 Wasm pages (768 KiB)
   const minPages = imp.minimum > 12n ? imp.minimum : 12n;
-  const maxPages = imp.maximum === null ? (minPages + 16n) : imp.maximum;
+  const maxPages = imp.maximum === null
+    ? (minPages + 16n)
+    : (!imp.shared && imp.maximum > 32768n ? 32768n : imp.maximum);
   assert.ok(maxPages >= minPages, "invalid mock memory limits");
   const desc = imp.memory64
     ? { initial: minPages, maximum: maxPages, address: "i64", ...(imp.shared ? { shared: true } : {}) }
@@ -260,6 +262,9 @@ const dTargets = [
   { file: "kwfex_wine_dib_z3e_up32_shared.wasm", profile: "up32", mode: "z3e", expectWp: false },
   { file: "kwfex_wine_dib_z3e_wp_up64_shared.wasm", profile: "up64", mode: "z3e", expectWp: true },
   { file: "kwfex_wine_dib_z3e_wp_up32_shared.wasm", profile: "up32", mode: "z3e", expectWp: true },
+  { file: "kwfex_wine_dib_d0_up64_c2.wasm", profile: "up64", mode: "d", expectWp: false },
+  { file: "kwfex_wine_dib_z3e_up64_c2.wasm", profile: "up64", mode: "z3e", expectWp: false },
+  { file: "kwfex_wine_dib_z3e_wp_up64_c2.wasm", profile: "up64", mode: "z3e", expectWp: true },
 ];
 
 for (const t of dTargets) {

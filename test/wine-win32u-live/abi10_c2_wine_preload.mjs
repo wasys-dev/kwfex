@@ -49,9 +49,9 @@ assert.ok(h3Dir, "KWFEX_WINE_H3_DIR is required");
 
 const WASM_MAP = {
   c: { file: "kwfex_wine_dib_mode_c.wasm", mode: "c" },
-  d0: { file: `kwfex_wine_dib_mode_d_${profile}_shared.wasm`, mode: "d" },
-  z3e: { file: `kwfex_wine_dib_z3e_${profile}_shared.wasm`, mode: "z3e" },
-  z3e_wp: { file: `kwfex_wine_dib_z3e_wp_${profile}_shared.wasm`, mode: "z3e" },
+  d0: { file: `kwfex_wine_dib_d0_${profile}_c2.wasm`, mode: "d" },
+  z3e: { file: `kwfex_wine_dib_z3e_${profile}_c2.wasm`, mode: "z3e" },
+  z3e_wp: { file: `kwfex_wine_dib_z3e_wp_${profile}_c2.wasm`, mode: "z3e" },
 };
 
 const spec = WASM_MAP[arm];
@@ -93,7 +93,7 @@ function buildReport(label) {
     schema: "z2.abi10.live_wine_c2.stats.v1",
     runtimeScope: "unkernel_abi10_up64_linux_live",
     c2KernelRef: "89c82ff2 (18316168022)",
-    h3ArtifactRef: "85d96ad9 (18316583388)",
+    h3ArtifactRef: "d9166148 (18320240341)",
     arm,
     label,
     mode: s.mode,

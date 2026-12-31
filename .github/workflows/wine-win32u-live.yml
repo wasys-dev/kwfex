@@ -34,12 +34,12 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ 85d96ad9 Wine 11.0 inline C/D/Z3E/Z3E_WP Wasm artifact (18316583388)
+      - name: Download pinned H3 #111 @ d9166148 Wine 11.0 inline C/D/Z3E/Z3E_WP + C2 non-shared live set (18320240341)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52935768469'
-          name: wine-win32u-inline-cd-99dd9ec722dae9ba0793291870cbda7905a56678
+          run-id: '52940519582'
+          name: wine-win32u-inline-cd-76220560051193ee88d09c106b4078d4bac4567f
           path: inputs/h3-inline-cd
 
       - name: Verify V1 wire contract layout, C2 #118 inline D/Z3E bridge contract & build PE, providers, and GVA fault probe
@@ -915,8 +915,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52935768469'
-          name: wine-win32u-inline-cd-99dd9ec722dae9ba0793291870cbda7905a56678
+          run-id: '52940519582'
+          name: wine-win32u-inline-cd-76220560051193ee88d09c106b4078d4bac4567f
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -950,9 +950,9 @@ jobs:
           mkdir -p "$wdir" out/evidence-live-d
           sha256sum "$C2_KERNEL64" inputs/stock/kernel64.wasm \
             inputs/h3-inline-cd/kwfex_wine_dib_mode_c.wasm \
-            inputs/h3-inline-cd/kwfex_wine_dib_mode_d_up64_shared.wasm \
-            inputs/h3-inline-cd/kwfex_wine_dib_z3e_up64_shared.wasm \
-            inputs/h3-inline-cd/kwfex_wine_dib_z3e_wp_up64_shared.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_d0_up64_c2.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_z3e_up64_c2.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_z3e_wp_up64_c2.wasm \
             | tee out/evidence-live-d/inputs.sha256
 
           echo "=== ARM A: STOCK (#86 kernel64 + unmodified #91 wow64 win32u.so) ==="
@@ -966,7 +966,7 @@ jobs:
             --pe "$PWD/inputs/pe/alphablend_probe.exe"
 
           for arm in c d0 z3e z3e_wp; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18316583388) + real fork-COW probe ==="
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18320240341 _c2 non-shared) + real fork-COW probe ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -999,11 +999,14 @@ jobs:
             const arms = ["c", "d0", "z3e", "z3e_wp"];
             const pe = {};
             const cow = {};
+            const vmHaltTuples = {};
             for (const a of ["a_stock", ...arms]) {
               const ex = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-exit.json`, "utf8"));
+              vmHaltTuples[a] = ex;
               if (ex.code !== 0 || ex.kind !== "halt" || ex.reason !== "halt") {
                 throw new Error(`bad exit tuple for ${a}: ${JSON.stringify(ex)}`);
               }
+              console.log(`Z2_VM_HALT arm=${a} code=${ex.code} kind=${ex.kind} reason=${ex.reason}`);
             }
             for (const a of arms) {
               pe[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-stats.json`, "utf8"));
@@ -1012,26 +1015,29 @@ jobs:
                 throw new Error(`PE parity mismatch on ${a}: ${JSON.stringify(pe[a])}`);
               }
               assertComparableArmStats(pe.c, pe[a]);
-              if (cow[a].codeFlagDirectWriteViolations !== 0 || cow[a].x86FallbackCalls !== 0) {
-                throw new Error(`COW safety violation on ${a}: ${JSON.stringify(cow[a])}`);
+              if (pe[a].x86FallbackCalls !== 0 || cow[a].codeFlagDirectWriteViolations !== 0 || cow[a].x86FallbackCalls !== 0) {
+                throw new Error(`Safety violation on ${a}: pe_fb=${pe[a].x86FallbackCalls} cow_fb=${cow[a].x86FallbackCalls} cf=${cow[a].codeFlagDirectWriteViolations}`);
               }
               if (cow[a].pageFaultUnwinds < 2 || cow[a].sameRipRestarts < 2) {
                 throw new Error(`Expected real Linux fork-COW restarts (>=2) on ${a}, got ${JSON.stringify(cow[a])}`);
               }
-              console.log(`Z2_LIVE_ARM arm=${a} pe_attempts=${pe[a].dispatchAttempts} pe_commits=${pe[a].wasmBlendCommits} pe_ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} gva_imports=${pe[a].guestAccessImports} tlb_valid=${pe[a].tlbValid} check_write=${pe[a].checkWriteCalls} code_slow=${pe[a].codeSlowWrites} cow_pf=${cow[a].pageFaultUnwinds} cow_restarts=${cow[a].sameRipRestarts}`);
+              console.log(`Z2_REAL_WINE_PE arm=${a} attempts=${pe[a].dispatchAttempts} commits=${pe[a].wasmBlendCommits} x86_fb=${pe[a].x86FallbackCalls} ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} gva_imports=${pe[a].guestAccessImports} tlb_valid=${pe[a].tlbValid} check_write=${pe[a].checkWriteCalls} code_slow=${pe[a].codeSlowWrites}`);
+              console.log(`Z2_SEPARATE_FORK_COW_PROBE arm=${a} attempts=${cow[a].dispatchAttempts} commits=${cow[a].wasmBlendCommits} pf_unwinds=${cow[a].pageFaultUnwinds} same_rip_restarts=${cow[a].sameRipRestarts} x86_fb=${cow[a].x86FallbackCalls} code_flag_violations=${cow[a].codeFlagDirectWriteViolations}`);
             }
             if (BigInt(pe.d0.inlineReadHits) <= 0n || BigInt(pe.d0.inlineWriteHits) <= 0n) {
               throw new Error(`d0 recorded zero live inline hits: ${JSON.stringify(pe.d0)}`);
             }
             const summary = {
               schema: "z2.abi10.live_wine_inline_d.summary.v1",
+              policy: "BIND-PHASE-1231-1726",
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18316583388,
+              h3Artifact: 18320240341,
               z3Artifact: 18316608008,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: true,
-              pe,
-              cow,
+              vmHaltTuples,
+              realWinePeResults: pe,
+              separateForkCowProbeResults: cow,
             };
             fs.writeFileSync("out/evidence-live-d/live-wine-inline-d-summary.json", JSON.stringify(summary, null, 2) + "\n");
             console.log(`Z2_LIVE_WINE_INLINE_D_PARITY=PASS arms=5/5 pe_commits=5/5 v8888=4 v32=1 x86_fb=0 d0_rhits=${pe.d0.inlineReadHits} d0_whits=${pe.d0.inlineWriteHits} cow_d0_restarts=${cow.d0.sameRipRestarts} cow_z3e_restarts=${cow.z3e.sameRipRestarts} cow_z3e_wp_restarts=${cow.z3e_wp.sameRipRestarts} code_flag_violations=0 vm_halts=5/5`);
