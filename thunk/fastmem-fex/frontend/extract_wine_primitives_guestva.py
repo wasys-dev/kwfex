@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Build-time adapter for pinned Wine 11 DIB primitives.
 
-This script runs only in GitHub Actions. It retains selected upstream helper
-and blend blocks, recording their source hashes. For four blend loops it
-changes only existing pixel-cursor declarations to typed AS1 pointers; all
+This script runs only in GitHub Actions. It retains selected upstream helper,
+blend, solid-fill, and copy blocks, recording their source hashes. It changes
+only existing pixel-cursor declarations to typed AS1 pointers; Wine's pixel
 arithmetic and loop expressions remain unchanged. The remaining additions are
 the private/GuestVA descriptor layout and address-calculation boundary.
 """
@@ -26,10 +26,16 @@ FUNCTIONS = (
     "blend_argb",
     "blend_argb_alpha",
     "blend_rgb",
+    "do_rop_32",
+    "memset_32",
+    "solid_rects_32",
     "blend_rects_8888",
     "blend_rects_32",
     "blend_rects_555",
     "blend_rects_16",
+    "copy_rect_bits_32",
+    "copy_rect_bits_rev_32",
+    "copy_rect_32",
 )
 
 BOUNDARY = r'''/* C1 boundary overlay: H3's private 80-byte descriptor, with typed AS1 fields. */
@@ -40,13 +46,27 @@ typedef uint16_t WORD;
 typedef uint32_t DWORD;
 typedef int32_t BOOL;
 typedef uint8_t __attribute__((address_space(1))) *guest_u8_ptr;
+typedef const uint8_t __attribute__((address_space(1))) *guest_const_u8_ptr;
 typedef uint16_t __attribute__((address_space(1))) *guest_u16_ptr;
 typedef uint32_t __attribute__((address_space(1))) *guest_u32_ptr;
+typedef const uint32_t __attribute__((address_space(1))) *guest_const_u32_ptr;
 typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
 typedef const RGBQUAD __attribute__((address_space(1))) *guest_rgbquad_ptr;
 typedef struct { int32_t left, top, right, bottom; } RECT;
 typedef struct { int32_t x, y; } POINT;
+typedef struct { int32_t cx, cy; } SIZE;
 typedef struct { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; } BLENDFUNCTION;
+enum {
+  R2_BLACK = 1, R2_NOTMERGEPEN = 2, R2_MASKNOTPEN = 3,
+  R2_NOTCOPYPEN = 4, R2_MASKPENNOT = 5, R2_NOT = 6,
+  R2_XORPEN = 7, R2_NOTMASKPEN = 8, R2_MASKPEN = 9,
+  R2_NOTXORPEN = 10, R2_NOP = 11, R2_MERGENOTPEN = 12,
+  R2_COPYPEN = 13, R2_MERGEPENNOT = 14, R2_MERGEPEN = 15,
+  R2_WHITE = 16
+};
+#define OVERLAP_BELOW 1
+#define OVERLAP_RIGHT 2
+#define assert(_expr) ((void)0)
 typedef struct kwfex_wine_dib_guest_info_v1 {
   guest_u8_ptr bits_va;           /* offset 0: 64-bit GuestVA field */
   guest_rgbquad_ptr color_table_va; /* offset 8: 64-bit GuestVA field */
@@ -85,6 +105,22 @@ static inline guest_u16_ptr get_pixel_ptr_16(const dib_info *dib, int x, int y) 
   const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x * 2;
   return (guest_u16_ptr)(dib->bits_va + byte_delta);
 }
+
+/* Boundary implementation for the pinned copy_rect_32 memmove branch. */
+static inline guest_u32_ptr memmove(guest_u32_ptr dst,
+                                    guest_const_u32_ptr src, size_t bytes) {
+  guest_u32_ptr result = dst;
+  guest_u8_ptr dst_bytes = (guest_u8_ptr)dst;
+  guest_const_u8_ptr src_bytes = (guest_const_u8_ptr)src;
+  if (dst < (guest_u32_ptr)src) {
+    while (bytes--) *dst_bytes++ = *src_bytes++;
+  } else if (dst > (guest_u32_ptr)src) {
+    dst_bytes += bytes;
+    src_bytes += bytes;
+    while (bytes--) *--dst_bytes = *--src_bytes;
+  }
+  return result;
+}
 '''
 
 def find_block(lines, name, is_object=False):
@@ -116,11 +152,48 @@ def find_block(lines, name, is_object=False):
             return start, end
     raise RuntimeError(f"unterminated upstream function {name}")
 
+def find_define(lines, name):
+    pattern = re.compile(r"^#define\s+" + re.escape(name) + r"(?:\(|\s|\\|$)")
+    matches = [i for i, line in enumerate(lines) if pattern.match(line)]
+    if len(matches) != 1:
+        raise RuntimeError(f"expected one upstream definition of {name}; got {len(matches)}")
+    end = matches[0]
+    while lines[end].rstrip("\r\n").endswith("\\"):
+        end += 1
+        if end >= len(lines):
+            raise RuntimeError(f"unterminated upstream definition of {name}")
+    return "".join(lines[matches[0]:end + 1])
+
 def qualify_guest_pixel_cursors(name, snippet):
     """Apply only AS1 type qualifiers to Wine's existing pixel cursor locals."""
-    if name not in ("blend_rects_8888", "blend_rects_32", "blend_rects_555", "blend_rects_16"):
-        return snippet, []
     edits = []
+    helper_replacements = {
+        "do_rop_32": [("do_rop_32(DWORD *ptr", "do_rop_32(guest_u32_ptr ptr")],
+        "memset_32": [("memset_32( DWORD *start", "memset_32( guest_u32_ptr start")],
+        "solid_rects_32": [("    DWORD *ptr, *start;", "    guest_u32_ptr ptr, start;")],
+        "copy_rect_bits_32": [
+            ("copy_rect_bits_32( DWORD *dst_start, const DWORD *src_start",
+             "copy_rect_bits_32( guest_u32_ptr dst_start, guest_const_u32_ptr src_start"),
+            ("    const DWORD *src;", "    guest_const_u32_ptr src;"),
+            ("    DWORD *dst;", "    guest_u32_ptr dst;"),
+        ],
+        "copy_rect_bits_rev_32": [
+            ("copy_rect_bits_rev_32( DWORD *dst_start, const DWORD *src_start",
+             "copy_rect_bits_rev_32( guest_u32_ptr dst_start, guest_const_u32_ptr src_start"),
+            ("    const DWORD *src;", "    guest_const_u32_ptr src;"),
+            ("    DWORD *dst;", "    guest_u32_ptr dst;"),
+        ],
+        "copy_rect_32": [("    DWORD *dst_start, *src_start;",
+                          "    guest_u32_ptr dst_start, src_start;")],
+    }
+    for old, new in helper_replacements.get(name, []):
+        if snippet.count(old) != 1:
+            raise RuntimeError(f"{name}: expected exactly one GuestVA cursor declaration: {old}")
+        snippet = snippet.replace(old, new)
+        edits.append(f"qualify GuestVA cursor in {name}")
+
+    if name not in ("blend_rects_8888", "blend_rects_32", "blend_rects_555", "blend_rects_16"):
+        return snippet, edits
     replacements = [
         (
             "DWORD *src_ptr = get_pixel_ptr_32( src, rc->left + offset->x, rc->top + offset->y );",
@@ -166,6 +239,7 @@ def main():
         "dlls/win32u/dibdrv/primitives.c; see adjacent WINE-COPYING.LIB. */\n",
         "/* SPDX-License-Identifier: LGPL-2.1-or-later */\n",
         BOUNDARY,
+        "\n" + find_define(lines, "ROPS_WITHOUT_COPY") + "\n",
         "\nstatic const DWORD field_masks[33] =\n",
     ]
     object_start, object_end = find_block(lines, "field_masks", is_object=True)
@@ -224,6 +298,15 @@ void kwfex_wine_blend_565(const dib_info *dst, const RECT *rect,
   /* Wine's 565 implementation is blend_rects_16 with 5/6/5 channel fields. */
   blend_rects_16(dst, 1, rect, src, offset, blend);
 }
+__attribute__((visibility("default")))
+void kwfex_wine_solid_32(const dib_info *dst, const RECT *rect, uint32_t value) {
+  solid_rects_32(dst, 1, rect, 0, value);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_copy_rect_32(const dib_info *dst, const RECT *rect,
+                             const dib_info *src, const POINT *origin) {
+  copy_rect_32(dst, rect, src, origin, R2_XORPEN, 0);
+}
 ''')
 
     output_text = "".join(output)
@@ -253,7 +336,9 @@ void kwfex_wine_blend_565(const dib_info *dst, const RECT *rect,
         "boundary_changes": [
             "typed address-space-1 pointer fields in the private 80-byte descriptor",
             "typed AS1 get_pixel_ptr_32/get_pixel_ptr_16 address formation",
-            "AS1 pointer type qualification on existing source/destination cursor locals in the four selected blend loops",
+            "AS1 pointer type qualification on existing source/destination cursor locals in selected Wine functions",
+            "pinned ROPS_WITHOUT_COPY macro retained for the selected copy_rect_32 helpers",
+            "GuestVA-aware boundary memmove implementation for copy_rect_32's native copy branch",
             "C wrappers and color-table pointer provenance probe",
         ],
         "guestva_pointer_type_qualifications_only": True,

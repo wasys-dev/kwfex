@@ -1316,6 +1316,18 @@ FunctionCallee addWasmImport(Module &M, StringRef Symbol, StringRef ImportModule
   return Callee;
 }
 
+void setLoopVectorization(Instruction *Terminator, bool Enabled) {
+  LLVMContext &C = Terminator->getContext();
+  Metadata *Property[] = {
+      MDString::get(C, "llvm.loop.vectorize.enable"),
+      ConstantAsMetadata::get(ConstantInt::get(Type::getInt1Ty(C), Enabled)),
+  };
+  Metadata *Operands[] = {nullptr, MDNode::get(C, Property)};
+  MDNode *LoopID = MDNode::getDistinct(C, Operands);
+  LoopID->replaceOperandWith(0, LoopID);
+  Terminator->setMetadata(LLVMContext::MD_loop, LoopID);
+}
+
 void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
   Module &M = *F.getParent();
   LLVMContext &C = M.getContext();
@@ -1440,6 +1452,7 @@ void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
   B.CreateCall(RawStore, {RawDst, StoreValue});
   Value *NextInner = B.CreateAdd(InnerIndex, ConstantInt::get(I32, 1), "page.chunk.inner.next");
   B.CreateBr(InnerHeader);
+  setLoopVectorization(InnerBody->getTerminator(), true);
   InnerIndex->addIncoming(NextInner, InnerBody);
 
   B.SetInsertPoint(ChunkDone);
@@ -1746,6 +1759,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   Value *NextFastIndex = FastBodyBuilder.CreateAdd(
       FastIndex, ConstantInt::get(I32, 1), "page.slice.inner.index.next");
   FastBodyBuilder.CreateBr(FastHeader);
+  setLoopVectorization(FastBody->getTerminator(), true);
 
   for (PHINode *Phi : Shape.Phis) {
     Value *Back = Phi->getIncomingValue(Phi->getBasicBlockIndex(Header));
@@ -1770,6 +1784,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   auto *Latch = cast<BranchInst>(Header->getTerminator());
   for (unsigned I = 0; I != 2; ++I)
     if (Latch->getSuccessor(I) == Header) Latch->setSuccessor(I, Check);
+  setLoopVectorization(Latch, false);
   auto *PreBranch = cast<BranchInst>(Preheader->getTerminator());
   PreBranch->setSuccessor(0, Check);
 }
@@ -1783,6 +1798,18 @@ public:
     auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
     for (Function &F : M) {
       if (F.isDeclaration()) continue;
+      LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
+      // The SIMD candidate may run loop-vectorize after this pass. Keep every
+      // original checked loop scalar; only generated page-slice fast loops
+      // below receive vectorize.enable=true.
+      SmallVector<Loop *, 16> PolicyWorklist;
+      for (Loop *L : LI) PolicyWorklist.push_back(L);
+      while (!PolicyWorklist.empty()) {
+        Loop *L = PolicyWorklist.pop_back_val();
+        if (BasicBlock *Latch = L->getLoopLatch())
+          setLoopVectorization(Latch->getTerminator(), false);
+        for (Loop *Sub : *L) PolicyWorklist.push_back(Sub);
+      }
       PageSliceLoop Shape;
       std::string SkipReason;
       if (matchPageSliceLoop(F, M.getDataLayout(), Shape, SkipReason)) {
@@ -1793,7 +1820,6 @@ public:
         continue;
       }
 
-      LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
       SmallVector<Loop *, 16> Worklist;
       SmallVector<Loop *, 16> Innermost;
       for (Loop *L : LI) Worklist.push_back(L);
@@ -1844,7 +1870,7 @@ public:
       M.addModuleFlag(Module::Warning, "kwfex.guestva.auto_hoist.write_loops", Writes);
       M.addModuleFlag(Module::Warning, "kwfex.guestva.auto_hoist.rw_loops", ReadWrite);
     }
-    return Hoisted ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    return PreservedAnalyses::none();
   }
 };
 
