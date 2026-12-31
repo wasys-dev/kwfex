@@ -248,6 +248,10 @@ __attribute__((import_module("kwfex_backing_raw"), import_name("load_v32_splat")
 extern v128_t kwfex_back_load_v32_splat(uint64_t off);
 #endif
 
+__attribute__((import_module("kwfex_backing_raw"), import_name("copy")))
+extern void kwfex_back_copy(uint64_t dst_off, uint64_t src_off, int32_t len);
+__attribute__((import_module("kwfex_backing_raw"), import_name("fill")))
+extern void kwfex_back_fill(uint64_t dst_off, int32_t byte_val, int32_t len);
 __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))
 extern void kwfex_back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
 __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2p")))

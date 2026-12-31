@@ -114,6 +114,8 @@ const BACKING_RAW_SPECS = Object.freeze({
   load_v16x4_s:  { params: [0x7e], results: [0x7b], kind: "vload",  sub: 3,  align: 0 },
   load_v32x2_s:  { params: [0x7e], results: [0x7b], kind: "vload",  sub: 5,  align: 0 },
   load_v32_splat:{ params: [0x7e], results: [0x7b], kind: "vload",  sub: 9,  align: 0 },
+  copy:       { params: [0x7e, 0x7e, 0x7f], results: [], kind: "bcopy" },
+  fill:       { params: [0x7e, 0x7f, 0x7f], results: [], kind: "bfill" },
   copy_b2b:   { params: [0x7e, 0x7e, 0x7f], results: [], kind: "bcopy" },
   copy_b2p:   { params: [0x7f, 0x7e, 0x7f], results: [], kind: "copy_b2p" },
   copy_p2b:   { params: [0x7e, 0x7f, 0x7f], results: [], kind: "copy_p2b" },
