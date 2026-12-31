@@ -140,9 +140,9 @@ extern int32_t kwfex_raw_preflight_rect_rw(uint64_t dst_va, int64_t dst_stride,
                                            uint64_t src_va, int64_t src_stride,
                                            int32_t row_bytes, int32_t h);
 
-static inline int32_t kwfex_gva_preflight_rect_rw(uint64_t dst_va, int64_t dst_stride,
-                                                  uint64_t src_va, int64_t src_stride,
-                                                  int32_t row_bytes, int32_t h) {
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_rw(uint64_t dst_va, int64_t dst_stride,
+                                                                          uint64_t src_va, int64_t src_stride,
+                                                                          int32_t row_bytes, int32_t h) {
   return kwfex_raw_preflight_rect_rw(dst_va, dst_stride, src_va, src_stride, row_bytes, h);
 }
 
