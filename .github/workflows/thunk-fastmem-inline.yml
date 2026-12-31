@@ -285,6 +285,8 @@ jobs:
             --export=portable_yuv420p_to_rgba8888_bt709_guestva \
             --export=portable_f16_to_f32_vertex_guestva \
             --export=portable_crc32c_castagnoli_guestva \
+            --export=portable_json_structural_scan_v128_guestva \
+            --export=portable_bilinear_scale_rgba8888_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -447,6 +449,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/media-vertex-crypto-report.json | tee out/media-vertex-crypto-summary.txt
           cat out/media-vertex-crypto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_crypto_json_scale.mjs
+          node thunk/fastmem-fex/inline/test_crypto_json_scale.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/crypto-json-scale-report.json | tee out/crypto-json-scale-summary.txt
+          cat out/crypto-json-scale-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
