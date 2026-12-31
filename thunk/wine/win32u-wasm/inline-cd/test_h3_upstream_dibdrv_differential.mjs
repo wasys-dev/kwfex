@@ -376,4 +376,4 @@ const report = {
   results,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
-console.log(`H3_UPSTREAM_DIBDRV_DIFF=PASS up64_checks=${results.up64.diffChecks} up32_checks=${results.up32.diffChecks} desktop640x480_up64_ms=${results.up64.desktop640x480Ms} desktop640x480_up32_ms=${results.up32.desktop640x480Ms} misses=0 bytes_mutated=0 exports=100`);
+console.log(`H3_UPSTREAM_DIBDRV_DIFF=PASS up64_checks=${results.up64.diffChecks} up32_checks=${results.up32.diffChecks} desktop640x480_up64_ms=${results.up64.desktop640x480Ms} desktop640x480_up32_ms=${results.up32.desktop640x480Ms} misses=0 bytes_mutated=0 exports=101`);

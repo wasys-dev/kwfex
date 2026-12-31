@@ -395,15 +395,23 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     const packed = new Uint8Array(batch.length * DESC_BYTES);
     batch.forEach((d, idx) => packed.set(encodeDescV2(d), idx * DESC_BYTES));
     fh.writeBytes(DESC_VA, packed);
+    fh.writeBytes(DONE_VA, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
     const fi = new WebAssembly.Instance(mod, fh.imports()).exports;
     fi.kwfex_inline_reset_stats();
     fi.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
-    assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(DESC_VA, batch.length, DONE_VA), expRc, `${profile} mid-batch ${fname}`);
+    const brc = fi.kwfex_z3e_dibdrv_dispatch_batch_v2(DESC_VA, batch.length, DONE_VA);
     const db = fh.readBytes(DONE_VA, 4);
-    assert.equal(new DataView(db.buffer, db.byteOffset, 4).getUint32(0, true), 7, `${profile} mid-batch ${fname} done===7`);
+    const gotDone = new DataView(db.buffer, db.byteOffset, 4).getUint32(0, true);
+    const dstChanged = sha256(fh.readBytes(DST_VA, BYTES)) !== sha256(dstInit);
+    const faultMutated = mode ? (sha256(fh.readBytes(FAULT_DST_VA, BYTES)) !== faultPreHash) : false;
+    assert.equal(brc, expRc, `${profile} mid-batch ${fname} brc=${brc} gotDone=0x${gotDone.toString(16)} dstChanged=${dstChanged} faultMutated=${faultMutated}`);
+    if (gotDone !== 7) {
+      const indRcs = batch.slice(0, 8).map((_, k) => fi.kwfex_z3e_dibdrv_dispatch_batch_v2(DESC_VA + BigInt(k * DESC_BYTES), 1, 0n));
+      assert.fail(`${profile} mid-batch ${fname} done===7 got=${gotDone} (0x${gotDone.toString(16)}) dstChanged=${dstChanged} faultMutated=${faultMutated} indRcs=[${indRcs}] lastStatus=${fh.lastStatus} storeCalls=${fh.storeCalls}`);
+    }
     if (mode) assert.equal(sha256(fh.readBytes(FAULT_DST_VA, BYTES)), faultPreHash, `${profile} mid-batch ${fname} bytes_mutated=0`);
     assert.equal(fh.storeCalls, 0, `${profile} mid-batch ${fname} dummy_writes=0`);
-    assert.notEqual(sha256(fh.readBytes(DST_VA, BYTES)), sha256(dstInit), `${profile} mid-batch ${fname} stages 0..6 committed`);
+    assert.ok(dstChanged, `${profile} mid-batch ${fname} stages 0..6 committed`);
     fi.kwfex_inline_unbind_tlb();
     midBatchChecks++;
   }
