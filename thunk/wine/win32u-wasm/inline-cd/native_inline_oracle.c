@@ -1428,6 +1428,88 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 41u && req.num_rects == 1u) {
+    /* Exact 3x3 BGRA32 convolution (matching convolve_3x3_sharpen_edge_32_bsc / op 50):
+     *   sca=mode(0=sharpen, 1=emboss, 2=sobel), preserves center alpha byte. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || mode < 0 || mode > 2) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const int ym = (y > 0) ? (y - 1) : 0;
+        const int yp = (y + 1 < h) ? (y + 1) : (h - 1);
+        const uint32_t *rt = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)ym * req.src.stride);
+        const uint32_t *rm = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        const uint32_t *rb = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)yp * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const int xm = (x > 0) ? (x - 1) : 0;
+          const int xp = (x + 1 < w) ? (x + 1) : (w - 1);
+          const uint32_t ptl = rt[xm], ptc = rt[x], ptr = rt[xp];
+          const uint32_t pml = rm[xm], pmc = rm[x], pmr = rm[xp];
+          const uint32_t pbl = rb[xm], pbc = rb[x], pbr = rb[xp];
+          uint32_t out = pmc & 0xff000000u;
+          for (int c = 0; c < 3; ++c) {
+            const int sh = c * 8;
+            const int tl = (int)((ptl >> sh) & 0xffu);
+            const int tc = (int)((ptc >> sh) & 0xffu);
+            const int tr = (int)((ptr >> sh) & 0xffu);
+            const int ml = (int)((pml >> sh) & 0xffu);
+            const int mc = (int)((pmc >> sh) & 0xffu);
+            const int mr = (int)((pmr >> sh) & 0xffu);
+            const int bl = (int)((pbl >> sh) & 0xffu);
+            const int bc = (int)((pbc >> sh) & 0xffu);
+            const int br = (int)((pbr >> sh) & 0xffu);
+            int v = 0;
+            if (mode == 0) {
+              v = 5 * mc - tc - bc - ml - mr;
+            } else if (mode == 1) {
+              v = 128 - 2 * tl - tc - ml + mc + mr + bc + 2 * br;
+            } else {
+              int gx = (tr + 2 * mr + br) - (tl + 2 * ml + bl);
+              int gy = (bl + 2 * bc + br) - (tl + 2 * tc + tr);
+              if (gx < 0) gx = -gx;
+              if (gy < 0) gy = -gy;
+              v = gx + gy;
+            }
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            out |= ((uint32_t)v << sh);
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
+  else if (req.variant == 42u && req.num_rects == 1u) {
+    /* Exact color-key + constant/per-pixel alpha blend oracle
+     * (matching color_key_alpha_blend_32_bsc / op 51):
+     *   dst.red_mask=color_key, sca=const_alpha, offset_x=use_src_alpha(0|1). */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t key24 = req.dst.red_mask & 0x00ffffffu;
+    const uint32_t ca = (uint32_t)req.source_constant_alpha;
+    const int use_sa = req.offset_x;
+    if (w <= 0 || h <= 0 || (use_sa != 0 && use_sa != 1)) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t sp = s32[x];
+          if ((sp & 0x00ffffffu) == key24) continue;
+          const uint32_t dp = d32[x];
+          const uint32_t a = use_sa ? (((sp >> 24) * ca + 127u) / 255u) : ca;
+          const uint32_t ia = 255u - a;
+          const uint32_t ob = ((sp & 0xffu) * a + (dp & 0xffu) * ia + 127u) / 255u;
+          const uint32_t og = (((sp >> 8) & 0xffu) * a + ((dp >> 8) & 0xffu) * ia + 127u) / 255u;
+          const uint32_t or_ = (((sp >> 16) & 0xffu) * a + ((dp >> 16) & 0xffu) * ia + 127u) / 255u;
+          d32[x] = ob | (og << 8) | (or_ << 16) | (dp & 0xff000000u);
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
