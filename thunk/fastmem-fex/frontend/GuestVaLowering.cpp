@@ -1607,6 +1607,9 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   BasicBlock *Exit = Shape.Exit;
   BasicBlock *Check = BasicBlock::Create(C, "page.slice.inner.check", &F, Header);
   BasicBlock *SliceRequest = BasicBlock::Create(C, "page.slice.inner.request", &F, Header);
+  BasicBlock *ReadSliceCheck = Shape.ReadsDst
+      ? BasicBlock::Create(C, "page.slice.inner.read.check", &F, Header)
+      : nullptr;
   BasicBlock *FastInit = BasicBlock::Create(C, "page.slice.inner.fast.init", &F, Header);
   BasicBlock *FastHeader = BasicBlock::Create(C, "page.slice.inner.fast.header", &F, Header);
   BasicBlock *FastBody = BasicBlock::Create(C, "page.slice.inner.fast.body", &F, Header);
@@ -1702,45 +1705,61 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   Value *BoundedBytes = SliceBuilder.CreateSelect(
       SliceBuilder.CreateICmpULE(SliceBytes, MaxBytes), SliceBytes,
       ConstantInt::get(I32, 0), "page.slice.inner.bounded.bytes");
+  Value *ChunkElems = nullptr;
   if (Shape.ReadsDst) {
-    Value *ReadDstOffsetsPtr = SliceBuilder.CreateInBoundsGEP(
+    // Reject write/RW permissions and physical aliasing before asking whether
+    // dst is readable. A rejected slice must go straight to checked fallback.
+    SliceBuilder.CreateCondBr(
+        SliceBuilder.CreateICmpUGT(BoundedBytes, ConstantInt::get(I32, 0),
+                                   "page.slice.inner.write.slice.accepted"),
+        ReadSliceCheck, Header);
+
+    IRBuilder<> ReadSliceBuilder(ReadSliceCheck);
+    Value *ReadDstOffsetsPtr = ReadSliceBuilder.CreateInBoundsGEP(
         OffsetArray, Offsets,
         {ConstantInt::get(I32, 0), ConstantInt::get(I32, 2)},
         "page.slice.inner.dst.read.offset.ptr");
-    Value *ReadDstOutPtr = SliceBuilder.CreatePtrToInt(
+    Value *ReadDstOutPtr = ReadSliceBuilder.CreatePtrToInt(
         ReadDstOffsetsPtr, I32, "page.slice.inner.dst.read.out.ptr32");
-    Value *ReadDstBytes = SliceBuilder.CreateCall(
+    Value *ReadDstBytes = ReadSliceBuilder.CreateCall(
         ReadSlice, {DstVA, MaxBytes, ReadDstOutPtr},
         "page.slice.inner.dst.read.bytes");
-    Value *ReadDstBounded = SliceBuilder.CreateSelect(
-        SliceBuilder.CreateICmpULE(ReadDstBytes, MaxBytes), ReadDstBytes,
+    Value *ReadDstBounded = ReadSliceBuilder.CreateSelect(
+        ReadSliceBuilder.CreateICmpULE(ReadDstBytes, MaxBytes), ReadDstBytes,
         ConstantInt::get(I32, 0), "page.slice.inner.dst.read.bounded.bytes");
-    Value *DstWriteOffsetsPtr = SliceBuilder.CreateInBoundsGEP(
+    Value *DstWriteOffsetsPtr = ReadSliceBuilder.CreateInBoundsGEP(
         OffsetArray, Offsets,
         {ConstantInt::get(I32, 0), ConstantInt::get(I32, 0)},
         "page.slice.inner.dst.write.offset.ptr");
-    Value *DstWriteBacking = SliceBuilder.CreateLoad(
+    Value *DstWriteBacking = ReadSliceBuilder.CreateLoad(
         I64, DstWriteOffsetsPtr, "page.slice.inner.dst.write.backing");
-    Value *DstReadBacking = SliceBuilder.CreateLoad(
+    Value *DstReadBacking = ReadSliceBuilder.CreateLoad(
         I64, ReadDstOffsetsPtr, "page.slice.inner.dst.read.backing");
-    Value *SameDstBacking = SliceBuilder.CreateICmpEQ(
+    Value *SameDstBacking = ReadSliceBuilder.CreateICmpEQ(
         DstWriteBacking, DstReadBacking,
         "page.slice.inner.dst.read_write_same_backing");
-    Value *BothReadableAndWritable = SliceBuilder.CreateSelect(
+    Value *BothReadableAndWritable = ReadSliceBuilder.CreateSelect(
         SameDstBacking,
-        SliceBuilder.CreateSelect(
-            SliceBuilder.CreateICmpULT(ReadDstBounded, BoundedBytes),
+        ReadSliceBuilder.CreateSelect(
+            ReadSliceBuilder.CreateICmpULT(ReadDstBounded, BoundedBytes),
             ReadDstBounded, BoundedBytes,
             "page.slice.inner.dst.read_write.bytes"),
         ConstantInt::get(I32, 0),
         "page.slice.inner.dst.read_write.validated.bytes");
-    BoundedBytes = BothReadableAndWritable;
+    ChunkElems = ReadSliceBuilder.CreateLShr(
+        BothReadableAndWritable, ConstantInt::get(I32, 2),
+        "page.slice.inner.chunk.elements");
+    ReadSliceBuilder.CreateCondBr(
+        ReadSliceBuilder.CreateICmpUGT(ChunkElems, ConstantInt::get(I32, 0)),
+        FastInit, Header);
+  } else {
+    ChunkElems = SliceBuilder.CreateLShr(
+        BoundedBytes, ConstantInt::get(I32, 2),
+        "page.slice.inner.chunk.elements");
+    SliceBuilder.CreateCondBr(
+        SliceBuilder.CreateICmpUGT(ChunkElems, ConstantInt::get(I32, 0)),
+        FastInit, Header);
   }
-  Value *ChunkElems = SliceBuilder.CreateLShr(BoundedBytes,
-      ConstantInt::get(I32, 2), "page.slice.inner.chunk.elements");
-  SliceBuilder.CreateCondBr(
-      SliceBuilder.CreateICmpUGT(ChunkElems, ConstantInt::get(I32, 0)),
-      FastInit, Header);
 
   IRBuilder<> FastInitBuilder(FastInit);
   Value *DstOffsetsPtr = FastInitBuilder.CreateInBoundsGEP(
