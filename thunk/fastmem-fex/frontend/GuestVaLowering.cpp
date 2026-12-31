@@ -121,7 +121,7 @@ void writeReport(const Module &M, const DataLayout &DL,
   uint64_t GEPs = 0, Phis = 0, Selects = 0, Casts = 0, Calls = 0, Nested = 0;
   std::ostringstream O;
   O << "{\n  \"schema\":\"kwfex.guestva-provenance.v1\",\n"
-    << "  \"target_triple\":\"" << jsonEscape(M.getTargetTriple()) << "\",\n"
+    << "  \"target_triple\":\"" << jsonEscape(M.getTargetTriple().str()) << "\",\n"
     << "  \"guest_address_space\":1,\n  \"guest_pointer_bits\":"
     << DL.getPointerSizeInBits(1) << ",\n  \"functions\":[\n";
 
@@ -353,7 +353,8 @@ public:
       if (R.IsLoad) {
         auto *LI = cast<LoadInst>(R.Inst);
         Type *ResultTy = LI->getType();
-        FunctionType *FT = FunctionType::get(StringRef(R.Stub).endswith("u64") ? I64 : I32,
+        const bool Is64 = R.Stub.find("_u64") != std::string::npos;
+        FunctionType *FT = FunctionType::get(Is64 ? I64 : I32,
                                              {I64}, false);
         FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
         Value *VA = B.CreatePtrToInt(LI->getPointerOperand(), I64, "kwfex.gva.addr");
