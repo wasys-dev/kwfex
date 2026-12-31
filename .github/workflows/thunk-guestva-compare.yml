@@ -91,9 +91,9 @@ jobs:
             "sha256:9b07232fdfc7ba84393b992c81a8fba35a35cd7db053f7f5932e803fc6496607" \
             "$RUNNER_TEMP/guestva-pinned-z2-multiop"
           download_pinned \
-            "53043728457" "18362272915" \
-            "wine-win32u-inline-cd-76914406a0b6a1ef3b44743477ddc93c04564b95" \
-            "sha256:1d46d9ac7da44d2b975899d380fe76cad5589f50c877b13889e47b46a5fabe8a" \
+            "53047843092" "18364480419" \
+            "wine-win32u-inline-cd-df78ab04d8d848ea047ad7fdfebb8cc9be5b5893" \
+            "sha256:f687e8be2eb74720a9d53b073fd5dbea75c32fcc0a1f5064200f2a703d2384bf" \
             "$RUNNER_TEMP/guestva-pinned-h3-ceiling"
           download_pinned \
             "53039058003" "18360682914" \
@@ -101,9 +101,9 @@ jobs:
             "sha256:3f7e886ec8452dad5ddafb5fec607240261611e65f3f1139a178c616fa54545d" \
             "$RUNNER_TEMP/guestva-pinned-proton-ge"
           download_pinned \
-            "53043880361" "18361508086" \
-            "thunk-fastmem-inline-a10f10ebffddc78ed97e2ea61d1a9d401699a95c" \
-            "sha256:0747fcdad0d9133be999c158b45b4e44dead1b0863942210bbf214433eb7ed40" \
+            "53048286342" "18363134129" \
+            "thunk-fastmem-inline-09a58a91d0d0641c5f5cdad6473f537f0b9cba01c" \
+            "sha256:581e74bc10afb0647d103dbc2917df1b87ea83fd5f431c4a7a6fefd4a742d564" \
             "$RUNNER_TEMP/guestva-pinned-z3-group-e"
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18358149315" \
             --jq 'select(.size_in_bytes == 757056 and .digest == "sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b" and .workflow_run.id == 53037290213 and .workflow_run.head_sha == "f6ac91e3573f0a993d366b8085c012bc1a03a3b5") | .id' \
@@ -114,18 +114,18 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18359593875" \
             --jq 'select(.size_in_bytes == 15345 and .digest == "sha256:9b07232fdfc7ba84393b992c81a8fba35a35cd7db053f7f5932e803fc6496607" and .workflow_run.id == 53039058003 and .workflow_run.head_sha == "fbf6b0cf15082f7d71309bac9346d7afd923b02f") | .id' \
             | grep -Fx '18359593875'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18362272915" \
-            --jq 'select(.size_in_bytes == 908150 and .digest == "sha256:1d46d9ac7da44d2b975899d380fe76cad5589f50c877b13889e47b46a5fabe8a" and .workflow_run.id == 53043728457 and .workflow_run.head_sha == "d370b18c141edb50f5976be0a28c45df27e9915c") | .id' \
-            | grep -Fx '18362272915'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18364480419" \
+            --jq 'select(.size_in_bytes == 919177 and .digest == "sha256:f687e8be2eb74720a9d53b073fd5dbea75c32fcc0a1f5064200f2a703d2384bf" and .workflow_run.id == 53047843092 and .workflow_run.head_sha == "829f7cddc804e64d2129d448351907e03389c96c") | .id' \
+            | grep -Fx '18364480419'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18360538357" \
             --jq 'select(.size_in_bytes == 16332650 and .digest == "sha256:f62c20571a618d6f575d385b2b60b496c244e31e6bf4dde23645419dc1c677fb" and .workflow_run.id == 53039056673 and .workflow_run.head_sha == "649efd44d8b16d01bc47c98b3bc077574671b28a") | .id' \
             | grep -Fx '18360538357'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18361553540" \
             --jq 'select(.size_in_bytes == 71532 and .digest == "sha256:941e325eda45ece6a4087b7aa5ba5eff8402eaca0362bcbd3cacac2d3bf21c2f" and .workflow_run.id == 53039058003 and .workflow_run.head_sha == "fbf6b0cf15082f7d71309bac9346d7afd923b02f") | .id' \
             | grep -Fx '18361553540'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18361508086" \
-            --jq 'select(.size_in_bytes == 330758 and .digest == "sha256:0747fcdad0d9133be999c158b45b4e44dead1b0863942210bbf214433eb7ed40" and .workflow_run.id == 53043880361 and .workflow_run.head_sha == "73144452de6e77cbe6634bd6434fdc25b3a94c00") | .id' \
-            | grep -Fx '18361508086'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18363134129" \
+            --jq 'select(.size_in_bytes == 351089 and .digest == "sha256:581e74bc10afb0647d103dbc2917df1b87ea83fd5f431c4a7a6fefd4a742d564" and .workflow_run.id == 53048286342 and .workflow_run.head_sha == "2bf54b537b8111a434b3b02eb2e298c22abaf045") | .id' \
+            | grep -Fx '18363134129'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18360682914" \
             --jq 'select(.size_in_bytes == 15565 and .digest == "sha256:3f7e886ec8452dad5ddafb5fec607240261611e65f3f1139a178c616fa54545d" and .workflow_run.id == 53039058003 and .workflow_run.head_sha == "fbf6b0cf15082f7d71309bac9346d7afd923b02f") | .id' \
             | grep -Fx '18360682914'
@@ -158,13 +158,13 @@ jobs:
           test -s "${h3_simd_audits[0]}"
           mapfile -t h3_dispatch_manifests < <(find "$RUNNER_TEMP/guestva-pinned-h3-ceiling" -type f -name wine_dibdrv_dispatch_manifest_v2.json -print)
           [[ "${#h3_dispatch_manifests[@]}" -eq 1 ]]
-          [[ "$(sha256sum "${h3_dispatch_manifests[0]}" | awk '{print $1}')" == "f246986f58b565f56e929cfae65740e6d25549b7014266c680bc630ffbaab977" ]]
+          [[ "$(sha256sum "${h3_dispatch_manifests[0]}" | awk '{print $1}')" == "1e6d4c7e4e3dfc4a0bfe96b10bfb2709977388a6cc9666153037f9da16b86b20" ]]
           echo "H3_MULTISIZE_PATH=${h3_reports[0]}" >> "$GITHUB_ENV"
           {
-            gh run view 53043728457 --repo wasys-dev/kwfex --job 164249166921 --log \
+            gh run view 53047843092 --repo wasys-dev/kwfex --job 164262706734 --log \
               | grep -E 'H3_CENTURY_100_EXPORTS_CHECK=PASS|H3_WINE_UI_HUD_FRAME=PASS|H3_UPSTREAM_DIBDRV_DIFF=PASS|H3_WINE_STRESS_60FPS_COW_RESUME=PASS' \
               | sed -nE 's/^.*Z (H3_CENTURY_100_EXPORTS_CHECK=PASS.*|H3_WINE_UI_HUD_FRAME=PASS.*|H3_UPSTREAM_DIBDRV_DIFF=PASS.*|H3_WINE_STRESS_60FPS_COW_RESUME=PASS.*)$/\1/p'
-            gh run view 53043728457 --repo wasys-dev/kwfex --job 164249166982 --log \
+            gh run view 53047843092 --repo wasys-dev/kwfex --job 164262706695 --log \
               | grep -F 'H3_PROTON_DIBDRV_DIFF=PASS' \
               | sed -nE 's/^.*Z (H3_PROTON_DIBDRV_DIFF=PASS.*)$/\1/p' \
               | sort -u
@@ -178,23 +178,23 @@ jobs:
           mapfile -t z3_group_e_headers < <(find "$RUNNER_TEMP/guestva-pinned-z3-group-e" -type f -name kwfex_guestva_group_e.h -print)
           [[ "${#z3_group_e_headers[@]}" -eq 1 ]]
           test -s "${z3_group_e_headers[0]}"
-          gh run view 53043880361 --repo wasys-dev/kwfex --job 164249667027 --log \
+          gh run view 53048286342 --repo wasys-dev/kwfex --job 164264153568 --log \
             | grep -F 'PASS [Z3_REAL_LIBS_SUITE]' \
             | sed -nE 's/^.*Z (PASS \[Z3_REAL_LIBS_SUITE\].*)$/\1/p' \
             > "$RUNNER_TEMP/z3-real-libs-suite-marker.txt"
           [[ "$(wc -l < "$RUNNER_TEMP/z3-real-libs-suite-marker.txt")" -eq 1 ]]
           echo "Z3_REAL_LIBS_SUMMARY_LOG=$RUNNER_TEMP/z3-real-libs-suite-marker.txt" >> "$GITHUB_ENV"
-          gh run view 53043880361 --repo wasys-dev/kwfex --job 164249667027 --log \
+          gh run view 53048286342 --repo wasys-dev/kwfex --job 164264153568 --log \
             | grep -F 'PASS [Z3_CROSSPAGE_WRITE_ATOMICITY_CHECK]' \
             | sed -nE 's/^.*Z (PASS \[Z3_CROSSPAGE_WRITE_ATOMICITY_CHECK\].*)$/\1/p' \
             > "$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt"
           [[ "$(wc -l < "$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt")" -eq 1 ]]
           echo "Z3_CROSSPAGE_WRITE_ATOMICITY_LOG=$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt" >> "$GITHUB_ENV"
-          gh run view 53043880361 --repo wasys-dev/kwfex --job 164249667027 --log \
-            | grep -E 'PASS \[Z3_(DEFLATE_RAY_BLAKE2|PNG_LTO_BTREE_MERKLE|SAFEPOINT_CANCEL_RESUME|POLY1305_XXH64_SKIN|LZ4_AABB_SHA512|RADIX_RLE_HMAC|VIDEO_LTO_AES_HIST|AUDIO_LTO_BASE64|BULK_BACKING_SHA3_BILINEAR_LTO|NARROW_STORE_BLAKE3_HMAC_PIXFMT_LTO)_CHECK\]' \
+          gh run view 53048286342 --repo wasys-dev/kwfex --job 164264153568 --log \
+            | grep -E 'PASS \[Z3_(DEFLATE_RAY_BLAKE2|PNG_LTO_BTREE_MERKLE|SAFEPOINT_CANCEL_RESUME|POLY1305_XXH64_SKIN|LZ4_AABB_SHA512|RADIX_RLE_HMAC|VIDEO_LTO_AES_HIST|AUDIO_LTO_BASE64|BULK_BACKING_SHA3_BILINEAR_LTO|NARROW_STORE_BLAKE3_HMAC_PIXFMT_LTO|XCHACHA20_BC4_BWT_LTO|BC5_VP8L_RANGECODER_LTO|SIPHASH_FLAC_SOBEL_LTO|SHA384_MP3SUBBAND_LZMA_LTO|H264DEBLOCK_SHA1_DEFLATE_LTO|BC7_ARGON2_HKDF_AES256_LTO)_CHECK\]' \
             | sed -nE 's/^.*Z (PASS \[Z3_[A-Z0-9_]+_CHECK\].*)$/\1/p' \
             > "$RUNNER_TEMP/z3-additional-suite-markers.txt"
-          [[ "$(wc -l < "$RUNNER_TEMP/z3-additional-suite-markers.txt")" -eq 10 ]]
+          [[ "$(wc -l < "$RUNNER_TEMP/z3-additional-suite-markers.txt")" -eq 16 ]]
           echo "Z3_ADDITIONAL_SUITE_MARKERS_LOG=$RUNNER_TEMP/z3-additional-suite-markers.txt" >> "$GITHUB_ENV"
           gh run view 53037290213 --repo wasys-dev/kwfex --job 164227966682 --log \
             | grep -E 'KWFEX_C1_(ATOMIC_WINE_PREFLIGHT(_SPANS)?|WINE_AC_SRC_ALPHA|GENERIC_MIT_LIBS_AUTO_HOIST)=PASS' \
@@ -437,11 +437,11 @@ jobs:
             .c1AtomicWinePreflight.genericMitLibs.imports == 12 and
             .c1AtomicWinePreflight.genericMitLibs.cowCodeAliasExact == 1 and
             .h3CenturyUiEvidence.liveLinuxIntegration == false and
-            .h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp64 == 558 and
-            .h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp32 == 558 and
+            .h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp64 == 660 and
+            .h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp32 == 660 and
             .h3CenturyUiEvidence.upstreamDibdrvDiff.misses == 0 and
             .h3CenturyUiEvidence.upstreamDibdrvDiff.bytesMutated == 0 and
-            .h3CenturyUiEvidence.protonDibdrvDiff.checks == 145 and
+            .h3CenturyUiEvidence.protonDibdrvDiff.checks == 175 and
             .h3CenturyUiEvidence.protonDibdrvDiff.imports == 0
           ' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -r '
