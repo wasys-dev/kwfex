@@ -314,6 +314,63 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +            if (status != 1u) { free_clipped_rects( &clipped_rects ); return FALSE; }
 +        }
 +    }
++    else if (kwfex_grad_on && kwfex_grad_dispatch &&
++             dib->funcs == &funcs_8888 && dib->bit_count == 32 &&
++             mode == GRADIENT_FILL_TRIANGLE &&
++             clipped_rects.count == 1 &&
++             clipped_rects.rects[0].left == bounds->left && clipped_rects.rects[0].top == bounds->top &&
++             clipped_rects.rects[0].right == bounds->right && clipped_rects.rects[0].bottom == bounds->bottom &&
++             v[0].x == v[2].x && v[0].y == v[1].y && v[1].x > v[0].x && v[2].y > v[0].y &&
++             ((v[0].Red | v[1].Red | v[2].Red |
++               v[0].Green | v[1].Green | v[2].Green |
++               v[0].Blue | v[1].Blue | v[2].Blue |
++               v[0].Alpha | v[1].Alpha | v[2].Alpha) & 0xffu) == 0u)
++    {
++        struct {
++            uint32_t magic, version, op_id, flags;
++            uint64_t dst_va, src_va, mask_va, rects_va;
++            int32_t  dst_stride, src_stride, mask_stride, w, h, src_w, src_h;
++            uint32_t rect_count, color_or_alpha, reserved0;
++            int32_t  aux[8];
++            uint64_t aux_va;
++        } __attribute__((aligned(16))) desc = {0};
++        struct {
++            uint32_t magic, version, op, num_rects;
++            uint64_t rects_va;
++            int32_t  offset_x, offset_y;
++            uint32_t rop_and, rop_xor;
++            int32_t  rop2;
++            uint32_t overlap;
++            uint8_t  blend_op, blend_flags, source_constant_alpha, alpha_format;
++            uint32_t flags, src_w_override, src_h_override;
++            struct { uint64_t bits_va; int32_t w, h, stride; uint32_t bpp, comp, rm, gm, bm; uint8_t rs, gs, bs, rl, gl, bl; uint16_t res; } dst, src;
++        } req = {0};
++        uint32_t status = 1;
++        uint32_t c0 = (((uint32_t)(v[0].Alpha >> 8) & 0xffu) << 24) | (((uint32_t)(v[0].Red >> 8) & 0xffu) << 16) | (((uint32_t)(v[0].Green >> 8) & 0xffu) << 8) | ((uint32_t)(v[0].Blue >> 8) & 0xffu);
++        uint32_t c1 = (((uint32_t)(v[1].Alpha >> 8) & 0xffu) << 24) | (((uint32_t)(v[1].Red >> 8) & 0xffu) << 16) | (((uint32_t)(v[1].Green >> 8) & 0xffu) << 8) | ((uint32_t)(v[1].Blue >> 8) & 0xffu);
++        uint32_t c2 = (((uint32_t)(v[2].Alpha >> 8) & 0xffu) << 24) | (((uint32_t)(v[2].Red >> 8) & 0xffu) << 16) | (((uint32_t)(v[2].Green >> 8) & 0xffu) << 8) | ((uint32_t)(v[2].Blue >> 8) & 0xffu);
++        desc.magic = 0x4b443332u; desc.version = 2u; desc.op_id = 28u;
++        desc.dst_va = (uint64_t)(uintptr_t)dib->bits.ptr;
++        desc.dst_stride = dib->stride; desc.w = dib->width; desc.h = dib->height;
++        desc.color_or_alpha = c0; desc.reserved0 = c1;
++        desc.aux[0] = v[0].x; desc.aux[1] = v[0].y;
++        desc.aux[2] = v[1].x; desc.aux[3] = v[1].y;
++        desc.aux[4] = v[2].x; desc.aux[5] = v[2].y;
++        desc.aux[6] = (int32_t)c2;
++        req.magic = 0x4d424c4eu; req.version = 1u; req.op = 13u; req.num_rects = 1u;
++        req.rects_va = (uint64_t)(uintptr_t)clipped_rects.rects;
++        req.dst.bits_va = (uint64_t)(uintptr_t)dib->bits.ptr;
++        req.dst.w = dib->width; req.dst.h = dib->height; req.dst.stride = dib->stride;
++        req.dst.bpp = 32u; req.dst.comp = (uint32_t)dib->compression;
++        req.src.bits_va = (uint64_t)(uintptr_t)&desc;
++        if (kwfex_grad_dispatch( &req, &status ) == 0 && status == 0)
++        {
++            if (kwfex_grad_trace) fprintf( stderr, "Z2_WINE_MULTIOP_HIT op=13 tri\n" );
++            free_clipped_rects( &clipped_rects );
++            return TRUE;
++        }
++        if (status != 1u) { free_clipped_rects( &clipped_rects ); return FALSE; }
++    }
      for (i = 0; i < clipped_rects.count; i++)
      {
          if (!(ret = dib->funcs->gradient_rect( dib, &clipped_rects.rects[i], v, mode ))) break;
@@ -590,6 +647,49 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    }
 +    if (kwfex_solid_on && kwfex_multi_dispatch && dib->bit_count == 32 && num > 0 && num <= 256)
 +    {
++        if (and == 0xffffffffu && xor == 0xffffffffu && num <= 16 && dib->funcs == &funcs_8888)
++        {
++            struct {
++                uint32_t magic, version, op_id, flags;
++                uint64_t dst_va, src_va, mask_va, rects_va;
++                int32_t  dst_stride, src_stride, mask_stride, w, h, src_w, src_h;
++                uint32_t rect_count, color_or_alpha, reserved0;
++                int32_t  aux[8];
++                uint64_t aux_va;
++            } __attribute__((aligned(16))) desc = {0};
++            struct {
++                uint32_t magic, version, op, num_rects;
++                uint64_t rects_va;
++                int32_t  offset_x, offset_y;
++                uint32_t rop_and, rop_xor;
++                int32_t  rop2;
++                uint32_t overlap;
++                uint8_t  blend_op, blend_flags, source_constant_alpha, alpha_format;
++                uint32_t flags, src_w_override, src_h_override;
++                struct { uint64_t bits_va; int32_t w, h, stride; uint32_t bpp, comp, rm, gm, bm; uint8_t rs, gs, bs, rl, gl, bl; uint16_t res; } dst, src;
++            } req = {0};
++            uint32_t status = 1;
++            desc.magic = 0x4b443332u; desc.version = 2u; desc.op_id = 40u;
++            desc.dst_va = (uint64_t)(uintptr_t)dib->bits.ptr;
++            desc.rects_va = (uint64_t)(uintptr_t)rc;
++            desc.dst_stride = dib->stride;
++            desc.rect_count = (uint32_t)num;
++            desc.color_or_alpha = 0xffffffffu;
++            desc.aux[0] = 0; /* DSTINVERT */
++            req.magic = 0x4d424c4eu; req.version = 1u; req.op = 12u; req.num_rects = (uint32_t)num;
++            req.rects_va = (uint64_t)(uintptr_t)rc;
++            req.rop_and = and; req.rop_xor = xor;
++            req.dst.bits_va = (uint64_t)(uintptr_t)dib->bits.ptr;
++            req.dst.w = dib->width; req.dst.h = dib->height; req.dst.stride = dib->stride;
++            req.dst.bpp = 32u; req.dst.comp = (uint32_t)dib->compression;
++            req.src.bits_va = (uint64_t)(uintptr_t)&desc;
++            if (kwfex_multi_dispatch( &req, &status ) == 0 && status == 0)
++            {
++                if (kwfex_solid_trace) fprintf( stderr, "Z2_WINE_MULTIOP_HIT op=12 num=%d\n", num );
++                return;
++            }
++            if (status != 1u) return;
++        }
 +        struct {
 +            uint32_t magic, version, op, num_rects;
 +            uint64_t rects_va;

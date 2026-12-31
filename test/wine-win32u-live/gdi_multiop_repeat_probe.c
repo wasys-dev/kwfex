@@ -343,6 +343,30 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     emit_result("transparent_blt_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
     if (ok != ITERS) return 36;
 
+    /* 14. GradientFill GRADIENT_FILL_TRIANGLE (gradient_triangle_32 -> batch_v2 op 28) */
+    TRIVERTEX gt[3] = {
+        { 0, 0, 0x1000, 0x2000, 0x3000, 0x0000 },
+        { W, 0, 0x9000, 0x6000, 0x3000, 0x0000 },
+        { 0, H, 0x1000, 0xe000, 0xb000, 0x0000 },
+    };
+    GRADIENT_TRIANGLE g_tri = { 0, 1, 2 };
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!GradientFill(dst_dc, gt, 3, &g_tri, 1, GRADIENT_FILL_TRIANGLE)) return 37;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (GradientFill(dst_dc, gt, 3, &g_tri, 1, GRADIENT_FILL_TRIANGLE)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("gradient_triangle_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 38;
+
+    /* 15. PatBlt DSTINVERT (patblt_invert_32 -> batch_v2 op 40 mode=0 v128.xor) */
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!PatBlt(dst_dc, 0, 0, W, H, DSTINVERT)) return 39;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (PatBlt(dst_dc, 0, 0, W, H, DSTINVERT)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("patblt_invert_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 40;
+
     SelectObject(d565_dc, o565); SelectObject(d555_dc, o555);
     DeleteObject(b565); DeleteObject(b555);
     DeleteDC(d565_dc); DeleteDC(d555_dc);
@@ -380,7 +404,7 @@ int main(int argc, char **argv) {
     if (rc != 0) return rc;
     rc = run_size(256, 256, 4, 64);
     if (rc != 0) return rc;
-    printf("Z2_MULTIOP_PROBE_PASS cases=26 iters=64\n");
+    printf("Z2_MULTIOP_PROBE_PASS cases=30 iters=64\n");
     fflush(stdout);
     return 0;
 }

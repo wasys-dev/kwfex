@@ -134,7 +134,7 @@ function triggerCowFaultForRects(kernel, cpu, req, rdv) {
         const probeVa = p === (dstVa >> 12n) ? dstVa : (p << 12n);
         if ((kernel.kwfex_gva_check_write_v1(cpu, probeVa, 1) >>> 0) !== 0) return;
       }
-      if (req.op !== 3 && req.op !== 7 && req.src.bitsVa !== 0n) {
+      if (req.op !== 3 && req.op !== 7 && req.op !== 12 && req.op !== 13 && req.src.bitsVa !== 0n) {
         if (req.op === 10 && req.srcWOverride > 0 && req.srcHOverride > 0) {
           if (y === 0) {
             const srcRowBytes = BigInt(req.srcWOverride * 4);
@@ -305,6 +305,14 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
           dVa, req.dst.stride | 0, sVa, req.src.stride | 0,
           w | 0, h | 0, req.ropAnd >>> 0,
         ];
+      } else if (req.op === 12) {
+        // PatBlt DSTINVERT -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 40 (opId=29)
+        opId = 29;
+        args = [u64(req.src.bitsVa), 1, 0n];
+      } else if (req.op === 13) {
+        // GradientFill GRADIENT_FILL_TRIANGLE -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 28 (opId=28)
+        opId = 28;
+        args = [u64(req.src.bitsVa), 1, 0n];
       } else {
         trace.totalDispatchMs += performance.now() - t0;
         return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
