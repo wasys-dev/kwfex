@@ -831,7 +831,9 @@ function realLibBodyForDispatch(kernel, memory, cpu) {
   assert.strictEqual(entry.privateMemory.buffer, entry.privateBuffer,
     'real library resident private memory identity changed');
   entry.privateBytes.set(entry.privateSnapshot);
-  entry.dLayout = active.dLayout;
+  // The resident module's layout was attested when it was instantiated.
+  // active.dLayout is intentionally unset until this helper returns, so keep
+  // the cached attestation instead of replacing it with null on reuse.
   realLibCounters.residentInstanceReuses++;
   return entry;
 }
