@@ -1170,12 +1170,14 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
     assert.equal(prebindCurrentTlb(body), true,
       'C1 generic MIT current-CPU TLB prebind was not valid');
 
-    const importsBefore = stats.guestAccessImports;
-    const callbacksBefore = stats.tlbBindingCallbacks;
-    const queriesBefore = stats.tlbBaseQueries;
     let codeEntryBefore = null;
+    let codeBytesBefore = null;
     let codeWritesBefore = 0n;
     if (phaseId === 4) {
+      // Match dispatchC11Atomics: a read-only access refreshes the live
+      // current-CPU translation before inspecting the write-TLB code marker.
+      // It does not write or alter the code page.
+      codeBytesBefore = u64(kernel.kwfex_gva_load_u64_v1(cpu, destinationVa));
       codeEntryBefore = inspectWriteTlbEntry(memory, destinationVa);
       const codeFlag = u64(active.layout.code_flag);
       assert.ok(codeEntryBefore.valid &&
@@ -1183,9 +1185,12 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
         (codeEntryBefore.tag & (codeFlag - 1n)) === (destinationVa >> 12n),
       `C1 generic MIT code probe lacks live code marker: va=0x${destinationVa.toString(16)} ` +
         `slot=${codeEntryBefore.slot} tag=0x${codeEntryBefore.tag.toString(16)} ` +
-        `entryHex=${codeEntryBefore.entryHex}`);
+        `entryHex=${codeEntryBefore.entryHex} tlbValid=${codeEntryBefore.valid}`);
       codeWritesBefore = u64(body.exports.kwfex_inline_stats(1));
     }
+    const importsBefore = stats.guestAccessImports;
+    const callbacksBefore = stats.tlbBindingCallbacks;
+    const queriesBefore = stats.tlbBaseQueries;
     let status = 0;
     const runOne = () => {
       const fn = kernelId === 1 ? body.exports.kwfex_mit_png_up_u8
@@ -1238,10 +1243,14 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
     let codeEntryAfter = null;
     let codeDirectWriteDelta = null;
     if (phaseId === 4) {
-      codeEntryAfter = inspectWriteTlbEntry(memory, destinationVa);
       const codeFlag = u64(active.layout.code_flag);
+      const codeBytesAfter = u64(
+        kernel.kwfex_gva_load_u64_v1(cpu, destinationVa));
+      codeEntryAfter = inspectWriteTlbEntry(memory, destinationVa);
       codeDirectWriteDelta = u64(body.exports.kwfex_inline_stats(1)) -
         codeWritesBefore;
+      assert.equal(codeBytesAfter, codeBytesBefore,
+        'C1 generic MIT code-marked write changed guest bytes');
       assert.equal(codeDirectWriteDelta, 0n,
         'C1 generic MIT code-marked write took a direct inline hit');
       assert.ok(codeEntryAfter.valid &&

@@ -357,11 +357,14 @@ int main(void)
 			     MAP_PRIVATE | MAP_ANONYMOUS | low_flags, -1, 0);
 	if (code == MAP_FAILED)
 		return 45;
-	memset(code, 0x5a, (size_t)PAGE_BYTES);
-	code[0] = 0xc3;
+	/* Match the passing C11 atomics probe: make the mapping RWX first, then
+	 * write the stub and data so the write-TLB entry exists when execution
+	 * marks it as code. A later mprotect would flush that entry. */
 	if (mprotect(code, (size_t)PAGE_BYTES,
 		     PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
 		return 46;
+	memset(code, 0x5a, (size_t)PAGE_BYTES);
+	code[0] = 0xc3;
 	__builtin___clear_cache((char *)(void *)code,
 				(char *)(void *)(code + 1u));
 	((void (*)(void))(uintptr_t)code)();
