@@ -151,21 +151,25 @@ function generateC2WineModeD(rawPath) {
   ensure(typeof bind === "function" && typeof unbind === "function",
          "C2 Wine module is missing the pinned Z3 TLB bind/unbind exports");
   ensure(typeof stats === "function", "C2 Wine module is missing inline counters");
-  const prepared = prepareWineBlend(host, instance, 64, 64, "kwfex_wine_blend_8888");
-  host.primeRange(prepared.srcBase, prepared.byteLength, { read: true, write: false });
-  host.primeRange(prepared.dstBase, prepared.byteLength, { read: true, write: true });
+  const prepared8888 = prepareWineBlend(host, instance, 64, 64, "kwfex_wine_blend_8888");
+  const prepared32 = prepareWineBlend(host, instance, 64, 64, "kwfex_wine_blend_32");
+  host.primeRange(prepared8888.srcBase, prepared8888.byteLength, { read: true, write: false });
+  host.primeRange(prepared8888.dstBase, prepared8888.byteLength, { read: true, write: true });
   bind(host.readBase, host.writeBase, host.tlbValid);
   host.bindCalls = 0;
   host.loadCalls = 0;
   host.storeCalls = 0;
-  prepared.run();
-  const digest = sha256(prepared.output());
+  prepared8888.run();
+  const digest = sha256(prepared8888.output());
+  prepared8888.reset();
+  prepared32.run();
+  const digest32 = sha256(prepared32.output());
   const bindCalls = host.bindCalls;
   const cCalls = host.loadCalls + host.storeCalls;
   const inlineWriteHits = Number(stats(INLINE_STATS_WRITE_HITS));
   unbind();
   ensure(bindCalls === 0 && cCalls === 0 && inlineWriteHits > 0,
-         `C2 bound warm Wine call counters: bindCalls=${bindCalls} cCalls=${cCalls} inlineWriteHits=${inlineWriteHits}`);
+         `C2 bound warm Wine calls counters: bindCalls=${bindCalls} cCalls=${cCalls} inlineWriteHits=${inlineWriteHits}`);
   const metadata = {
     schema: "kwfex.c1-c2-wine-mode-d.v1",
     z3_artifact_id: 18316608008,
@@ -181,14 +185,15 @@ function generateC2WineModeD(rawPath) {
     },
     c2_wasm_sha256: sha256(d.wasm),
     warm_blend_8888: { rect: "64x64", digest, bindCalls, cCalls, inlineWriteHits },
+    warm_blend_32: { rect: "64x64", digest: digest32, bindCalls, cCalls, inlineWriteHits },
     evidenceLabel: "generated_code_and_mock_tlb_parity_only",
     liveLinuxIntegration: false,
   };
   writeFileSync(`${outDir}/wine-auto-hoist-mode-d-up64-c2.json`,
                 `${JSON.stringify(metadata, null, 2)}\n`);
   console.log(`WINE_C2_NONSHARED_LINK=PASS file=wine-auto-hoist-mode-d-up64-c2.wasm memory=memory64 shared=false min_pages=46 max_pages=262144 linked_max_pages=32768`);
-  console.log(`WINE_C2_BOUND_TLB_HOT_CALL=PASS bindCalls=${bindCalls} cCalls=${cCalls} inlineWriteHits=${inlineWriteHits} rect=64x64 sha256=${digest}`);
-  return { digest, metadata };
+  console.log(`WINE_C2_BOUND_TLB_HOT_CALL=PASS bindCalls=${bindCalls} cCalls=${cCalls} inlineWriteHits=${inlineWriteHits} rect=64x64 blend_8888_sha256=${digest} blend_32_sha256=${digest32}`);
+  return { digest, digest32, metadata };
 }
 
 const PAGE = 4096n;
@@ -1113,8 +1118,18 @@ same(wine32CDigest, wine32AutoBench.first_digest,
      "Wine blend_32 64x64 Mode C/auto-hoisted first-output parity");
 same(wine32D0Bench.digest, wine32AutoBench.digest,
      "Wine blend_32 64x64 D0/auto-hoisted output digest");
-same(wineC2.digest, wineAutoBench.digest,
-     "C2 non-shared Wine blend_8888 output parity");
+same(wineC2.digest, wineC64Digest,
+     "C2 non-shared Wine blend_8888 single-call/Mode C parity");
+same(wineC2.digest, wineAutoBench.first_digest,
+     "C2 non-shared Wine blend_8888 single-call/AUTO_E first-output parity");
+same(wineC2.digest, wineD0Bench.first_digest,
+     "C2 non-shared Wine blend_8888 single-call/D0 first-output parity");
+same(wineC2.digest32, wine32CDigest,
+     "C2 non-shared Wine blend_32 single-call/Mode C parity");
+same(wineC2.digest32, wine32AutoBench.first_digest,
+     "C2 non-shared Wine blend_32 single-call/AUTO_E first-output parity");
+same(wineC2.digest32, wine32D0Bench.first_digest,
+     "C2 non-shared Wine blend_32 single-call/D0 first-output parity");
 ensure(wine32D0Bench.callback_delta === 0 && wine32AutoBench.callback_delta === 0,
        "warm Wine blend_32 64x64 D0/auto-hoisted workload must have zero C callbacks");
 const wine32Speedup = wine32D0Bench.median_us / wine32AutoBench.median_us;
