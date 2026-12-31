@@ -286,7 +286,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       executedAny = true;
       const dstRow0 = rowStartVa(req.dst, c.l, c.t);
       const srcRow0 = rowStartVa(req.src, c.l + req.offsetX, c.t + req.offsetY);
-      const res = disp.dispatchBlend({
+      const z3eCallArgs = {
         kernel,
         memory,
         cpu,
@@ -309,7 +309,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
           alphaFmt: req.alphaFormat,
           srcCompression: req.src.compression,
         },
-      });
+      };
+      let res = disp.dispatchBlend(z3eCallArgs);
       if (res.requiredPageFault) {
         trace.pageFaultUnwinds++;
         trace.pendingFaultKeys.add(faultKey);
@@ -317,16 +318,29 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         trace.totalDispatchMs += performance.now() - t0;
         return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
       }
-      if (res.status === -5) {
-        // 12-import z3e returned -ST_COW_RO without dummy write; trigger real
-        // kwemu write fault probe so Linux performs COW split transparently!
-        hostPreflightRects(kernel, cpu, req, rects);
+      if (res.status === -5 || res.status === -6) {
+        // 12-import z3e returned -ST_COW_RO / cold-tlbW (-5) or code_flag (-6)
+        // without mutating guest bytes. Probe via kwfex_gva_check_write_v1:
+        //   - genuine COW/RO fault -> unwind cleanly for Linux same-RIP restart
+        //   - cold-writable pages  -> tlbW is now warm; retry z3e ONCE in-place!
+        const pf = hostPreflightRects(kernel, cpu, req, rects);
         if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
           trace.pageFaultUnwinds++;
           trace.pendingFaultKeys.add(faultKey);
-          trace.events.push({ phase: "z3e_cow_ro_pf_trigger", faultKey, variant: req.variant });
+          trace.events.push({ phase: "z3e_cow_ro_pf_trigger", faultKey, status: res.status, variant: req.variant });
           trace.totalDispatchMs += performance.now() - t0;
           return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+        }
+        if (pf.ok) {
+          trace.events.push({ phase: "z3e_cold_tlb_warm_retry", faultKey, status: res.status, variant: req.variant });
+          res = disp.dispatchBlend({ ...z3eCallArgs, isRetry: true });
+          if (res.requiredPageFault) {
+            trace.pageFaultUnwinds++;
+            trace.pendingFaultKeys.add(faultKey);
+            trace.events.push({ phase: "z3e_retry_required_pf", faultKey, faultVa: res.faultVa, faultAccess: res.faultAccess, variant: req.variant });
+            trace.totalDispatchMs += performance.now() - t0;
+            return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+          }
         }
       }
       if (res.status !== KWFEX_WINE_BLEND_OK) {

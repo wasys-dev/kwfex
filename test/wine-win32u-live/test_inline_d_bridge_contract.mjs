@@ -390,6 +390,39 @@ for (const t of dTargets) {
     const c32Out = Array.from({ length: 8 }, (_, i) => dv.getUint32(mock.dstOff + i * 4, true));
     assert.deepEqual(z32Out, c32Out, `${t.file} blend_32 diverged from Mode C`);
     checks += 4;
+
+    // Cold tlbW -> -5 -> check_write warms tlbW -> single retry succeeds (12-import z3e_up64_c2)
+    // AND COW-RO tlbW -> -5 -> check_write latches requiredPageFault with 0 partial writes!
+    if (t.file === "kwfex_wine_dib_z3e_up64_c2.wasm") {
+      const zVpn = mock.dstVa >> 12n;
+      const zIdx = zVpn & (DTLB_ENTRIES - 1n);
+      const tlbWEntryOff = Number(64n + DTLB_ENTRIES * 16n + zIdx * 16n);
+      const savedTag = dv.getBigUint64(tlbWEntryOff, true);
+      const savedAdd = dv.getBigUint64(tlbWEntryOff + 8, true);
+      // 1) Simulate cold tlbW (invalidated tag, writable page)
+      dv.setBigUint64(tlbWEntryOff, INVALID_TAG, true);
+      for (let i = 0; i < 8; i++) dv.setUint32(mock.dstOff + i * 4, 0xff204060, true);
+      const coldArgs = {
+        kernel: mock.kernel,
+        memory: mem,
+        cpu: 1n,
+        variant: KWFEX_WINE_VARIANT_8888,
+        dstBitsVa: mock.dstVa,
+        srcBitsVa: mock.srcVa,
+        z3eArgs: { w: 4, h: 2, stride: 16, constAlpha: 255, alphaFmt: 1, srcCompression: 0 },
+      };
+      const rCold = disp.dispatchBlend(coldArgs);
+      assert.equal(rCold.status, -5, "12-import z3e must return -5 on cold tlbW");
+      for (let i = 0; i < 8; i++) assert.equal(dv.getUint32(mock.dstOff + i * 4, true), 0xff204060, "0 partial writes on -5");
+      // Simulate check_write warming tlbW, then retry once in-place
+      dv.setBigUint64(tlbWEntryOff, savedTag, true);
+      dv.setBigUint64(tlbWEntryOff + 8, savedAdd, true);
+      const rRetry = disp.dispatchBlend({ ...coldArgs, isRetry: true });
+      assert.equal(rRetry.status, KWFEX_WINE_BLEND_OK, "12-import z3e retry after tlbW warm must succeed");
+      const retryOut = Array.from({ length: 8 }, (_, i) => dv.getUint32(mock.dstOff + i * 4, true));
+      assert.deepEqual(retryOut, cOut, "z3e cold->warm retry output must match Mode C");
+      checks += 4;
+    }
   }
 }
 

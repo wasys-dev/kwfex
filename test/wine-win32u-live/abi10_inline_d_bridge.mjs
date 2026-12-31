@@ -491,6 +491,7 @@ export function createWineInlineDDispatcher({
     variant8888: 0,
     variant32: 0,
     z3eUnsupportedV32Fallbacks: 0,
+    z3eColdWarmRetries: 0,
     tlbValid: 0,
     tlbInvalid: 0,
     bindingReasons: {},
@@ -582,8 +583,9 @@ export function createWineInlineDDispatcher({
     return inst;
   }
 
-  function dispatchBlend({ kernel, memory, cpu, variant, dstBitsVa, srcBitsVa, reqBytes = null, rectsBytes = null, z3eArgs = null }) {
-    stats.dispatchAttempts++;
+  function dispatchBlend({ kernel, memory, cpu, variant, dstBitsVa, srcBitsVa, reqBytes = null, rectsBytes = null, z3eArgs = null, isRetry = false }) {
+    if (!isRetry) stats.dispatchAttempts++;
+    else stats.z3eColdWarmRetries++;
     const active = { kernel, memory, cpu };
     const layout = readC2Layout(kernel, memory, profile);
     kernel.kwfex_gva_reset_v1(cpu);
