@@ -581,8 +581,10 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      sha256Hex(h.readBytes(VA_PX_DF, PX_N)) === expGraySha,
     `${label} pixfmt RGBA->Gray8 fragmented exact`);
 
-  ok(ex.portable_pixfmt_rgba_convert_v128_guestva(VA_COW, VA_PX_S, 4096, 0) === -5 &&
-     ex.portable_pixfmt_rgba_convert_v128_guestva(VA_CODE, VA_PX_S, 4096, 0) === -6 &&
+  ok(ex.portable_pixfmt_rgba_convert_v128_guestva(VA_COW + 8192n, VA_PX_S, 4096, 0) === -5 &&
+     ex.portable_pixfmt_rgba_convert_v128_guestva(VA_CODE + 8192n, VA_PX_S, 4096, 0) === -6 &&
+     ex.portable_pixfmt_rgba_convert_v128_guestva(VA_COW + 12000n, VA_PX_S, 4096, 1) === -5 &&
+     ex.portable_pixfmt_rgba_convert_v128_guestva(VA_CODE + 12000n, VA_PX_S, 4096, 1) === -6 &&
      isUntouched(VA_COW, 0x11, 0x33) && isUntouched(VA_CODE, 0x22, 0x44),
     `${label} pixfmt COW_RO=-5 code_flag=-6 zero mutation`);
 
