@@ -19179,3 +19179,462 @@ int32_t portable_aes256_cbc_hmac_guestva(
   }
   return pt_len;
 }
+
+/* ============================================================================
+ * Z3_QR_CONV2D_ECC_RS_LTO_CHECK:
+ *   1. portable_rs255_223_guestva:
+ *        Reed-Solomon RS(255,223) GF(2^8) (poly 0x11d, FCR=0, t=16) encoder
+ *        + Berlekamp-Massey/Chien/Forney decoder (<= 256 codewords = 65,280 B).
+ *   2. portable_conv2d_gauss5_64k_v128_guestva:
+ *        Separable 5x5 Gaussian blur [1,4,6,4,1]/16 over 128x128 RGBA8888
+ *        (64 KiB GuestVA, hits <= 2), reusing z3_gauss5_u8x16_v128.
+ *   3. portable_multicodec_guestva:
+ *        RFC 4648 Base32 (0/1) + Ascii85 (2/3) + RFC 3986 URL percent-codec
+ *        (4/5) streaming over 64 KiB GuestVA (hits <= 2).
+ * ============================================================================ */
+
+static uint8_t z3_rs_exp[512];
+static uint8_t z3_rs_log[256];
+static uint8_t z3_rs_gen[33];
+static int32_t z3_rs_ready = 0;
+static uint8_t z3_rs_in[65536];
+static uint8_t z3_rs_out[65536];
+
+static inline uint8_t z3_rs_mul(uint8_t a, uint8_t b) {
+  if (a == 0u || b == 0u) return 0u;
+  return z3_rs_exp[(uint32_t)z3_rs_log[a] + (uint32_t)z3_rs_log[b]];
+}
+static inline uint8_t z3_rs_inv(uint8_t a) {
+  return z3_rs_exp[255u - (uint32_t)z3_rs_log[a]];
+}
+static void z3_rs_init(void) {
+  if (z3_rs_ready) return;
+  uint32_t x = 1u;
+  for (int32_t i = 0; i < 255; i++) {
+    z3_rs_exp[i] = (uint8_t)x;
+    z3_rs_log[x] = (uint8_t)i;
+    x <<= 1;
+    if (x & 0x100u) x ^= 0x11du;
+  }
+  for (int32_t i = 255; i < 512; i++) z3_rs_exp[i] = z3_rs_exp[i - 255];
+  z3_rs_log[0] = 0u;
+  /* Build generator polynomial g(x) = prod_{i=0..31} (x - alpha^i), high-degree first */
+  for (int32_t i = 0; i <= 32; i++) z3_rs_gen[i] = 0u;
+  z3_rs_gen[32] = 1u;
+  for (int32_t i = 0; i < 32; i++) {
+    uint8_t r = z3_rs_exp[i];
+    for (int32_t j = 0; j < 32; j++) {
+      z3_rs_gen[j] = (uint8_t)(z3_rs_gen[j + 1] ^ z3_rs_mul(z3_rs_gen[j], r));
+    }
+    z3_rs_gen[32] = z3_rs_mul(z3_rs_gen[32], r);
+  }
+  z3_rs_ready = 1;
+}
+
+static void z3_rs255_223_encode_one(const uint8_t data[223], uint8_t cw[255]) {
+  uint8_t rem[32];
+  for (int32_t i = 0; i < 32; i++) rem[i] = 0u;
+  for (int32_t i = 0; i < 223; i++) {
+    cw[i] = data[i];
+    uint8_t fb = (uint8_t)(data[i] ^ rem[0]);
+    for (int32_t j = 0; j < 31; j++) {
+      rem[j] = (uint8_t)(rem[j + 1] ^ z3_rs_mul(fb, z3_rs_gen[j + 1]));
+    }
+    rem[31] = z3_rs_mul(fb, z3_rs_gen[32]);
+  }
+  for (int32_t i = 0; i < 32; i++) cw[223 + i] = rem[i];
+}
+
+static int32_t z3_rs255_223_decode_one(const uint8_t src[255], uint8_t dst[255]) {
+  for (int32_t i = 0; i < 255; i++) dst[i] = src[i];
+  uint8_t syn[32];
+  uint8_t any = 0u;
+  for (int32_t j = 0; j < 32; j++) {
+    uint8_t a = z3_rs_exp[j];
+    uint8_t s = 0u;
+    for (int32_t k = 0; k < 255; k++) s = (uint8_t)(z3_rs_mul(s, a) ^ dst[k]);
+    syn[j] = s;
+    any |= s;
+  }
+  if (any == 0u) return 0;
+
+  /* Berlekamp-Massey */
+  uint8_t C[33], B[33], T[33];
+  for (int32_t i = 0; i <= 32; i++) { C[i] = 0u; B[i] = 0u; }
+  C[0] = 1u; B[0] = 1u;
+  int32_t L = 0, m = 1;
+  uint8_t b = 1u;
+  for (int32_t n = 0; n < 32; n++) {
+    uint8_t d = syn[n];
+    for (int32_t i = 1; i <= L; i++) d ^= z3_rs_mul(C[i], syn[n - i]);
+    if (d == 0u) {
+      m++;
+    } else {
+      for (int32_t i = 0; i <= 32; i++) T[i] = C[i];
+      uint8_t coef = z3_rs_mul(d, z3_rs_inv(b));
+      for (int32_t i = 0; i + m <= 32; i++) C[i + m] ^= z3_rs_mul(coef, B[i]);
+      if (2 * L <= n) {
+        L = n + 1 - L;
+        for (int32_t i = 0; i <= 32; i++) B[i] = T[i];
+        b = d;
+        m = 1;
+      } else {
+        m++;
+      }
+    }
+  }
+  if (L == 0 || L > 16) return -8;
+
+  /* Error evaluator polynomial Omega(x) = S(x) * C(x) mod x^32 */
+  uint8_t omega[32];
+  for (int32_t k = 0; k < 32; k++) {
+    uint8_t acc = 0u;
+    int32_t lim = (k < L) ? k : L;
+    for (int32_t i = 0; i <= lim; i++) acc ^= z3_rs_mul(syn[k - i], C[i]);
+    omega[k] = acc;
+  }
+
+  /* Chien search + Forney magnitude (FCR=0 -> e_k = X_k * Omega(X_k^-1) / C'(X_k^-1)) */
+  int32_t pos_list[16];
+  uint8_t mag_list[16];
+  int32_t found = 0;
+  for (int32_t pos = 0; pos < 255; pos++) {
+    uint32_t e = (uint32_t)(254 - pos);
+    uint8_t x_inv = z3_rs_exp[(255u - e) % 255u];
+    uint8_t x_k = z3_rs_exp[e];
+    uint8_t val = 0u, pwr = 1u;
+    for (int32_t i = 0; i <= L; i++) {
+      val ^= z3_rs_mul(C[i], pwr);
+      pwr = z3_rs_mul(pwr, x_inv);
+    }
+    if (val == 0u) {
+      if (found >= L) return -8;
+      uint8_t om = 0u, pw = 1u;
+      for (int32_t k = 0; k < 32; k++) {
+        om ^= z3_rs_mul(omega[k], pw);
+        pw = z3_rs_mul(pw, x_inv);
+      }
+      uint8_t deriv = 0u, dp = 1u;
+      for (int32_t i = 1; i <= L; i += 2) {
+        deriv ^= z3_rs_mul(C[i], dp);
+        dp = z3_rs_mul(dp, z3_rs_mul(x_inv, x_inv));
+      }
+      if (deriv == 0u) return -8;
+      pos_list[found] = pos;
+      mag_list[found] = z3_rs_mul(x_k, z3_rs_mul(om, z3_rs_inv(deriv)));
+      found++;
+    }
+  }
+  if (found != L) return -8;
+  for (int32_t i = 0; i < found; i++) dst[pos_list[i]] ^= mag_list[i];
+  return found;
+}
+
+int32_t portable_rs255_223_guestva(
+    uint64_t dst_va, uint64_t src_va, int32_t n_cw, int32_t mode) {
+  if (n_cw < 0 || n_cw > 256 || (mode != 0 && mode != 1)) return -KWFEX_GVA_ST_OVERFLOW;
+  if (n_cw == 0) return KWFEX_GVA_ST_OK;
+  uint32_t src_bytes = (uint32_t)n_cw * (mode == 0 ? 223u : 255u);
+  uint32_t dst_bytes = (uint32_t)n_cw * 255u;
+  int32_t pf;
+  if ((pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)dst_bytes)) != 0) return pf;
+  if ((pf = kwfex_raw_preflight_read_span(src_va, (uint64_t)src_bytes)) != 0) return pf;
+
+  int32_t pos = 0;
+  while (pos < (int32_t)src_bytes) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_read_span(src_va + (uint64_t)(uint32_t)pos, (int32_t)src_bytes - pos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    kwfex_back_copy_b2p(z3_rs_in + pos, off, n);
+    pos += n;
+  }
+
+  z3_rs_init();
+  int32_t total_fixed = 0;
+  if (mode == 0) {
+    for (int32_t i = 0; i < n_cw; i++) {
+      z3_rs255_223_encode_one(z3_rs_in + i * 223, z3_rs_out + i * 255);
+    }
+  } else {
+    for (int32_t i = 0; i < n_cw; i++) {
+      int32_t rc = z3_rs255_223_decode_one(z3_rs_in + i * 255, z3_rs_out + i * 255);
+      if (rc < 0) return rc;
+      total_fixed += rc;
+    }
+  }
+
+  pos = 0;
+  while (pos < (int32_t)dst_bytes) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_write_span(dst_va + (uint64_t)(uint32_t)pos, (int32_t)dst_bytes - pos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    kwfex_back_copy_p2b(off, z3_rs_out + pos, n);
+    pos += n;
+  }
+  return total_fixed;
+}
+
+/* --- Separable 5x5 Gaussian blur 128x128 RGBA8888 (64 KiB, hits <= 2) --- */
+static uint8_t z3_g5_src[65536];
+static uint8_t z3_g5_tmp[65536];
+
+static inline int32_t z3_g5_clamp(int32_t v, int32_t hi) {
+  return v < 0 ? 0 : (v > hi ? hi : v);
+}
+
+int32_t portable_conv2d_gauss5_64k_v128_guestva(
+    uint64_t dst_va, uint64_t src_va, int32_t width, int32_t height) {
+  if (width < 4 || height < 4 || width > 128 || height > 128) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t row_bytes = width * 4;
+  uint32_t total = (uint32_t)row_bytes * (uint32_t)height;
+  int32_t pf;
+  if ((pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)total)) != 0) return pf;
+  if ((pf = kwfex_raw_preflight_read_span(src_va, (uint64_t)total)) != 0) return pf;
+
+  int32_t pos = 0;
+  while (pos < (int32_t)total) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_read_span(src_va + (uint64_t)(uint32_t)pos, (int32_t)total - pos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    kwfex_back_copy_b2p(z3_g5_src + pos, off, n);
+    pos += n;
+  }
+
+  /* Horizontal pass: z3_g5_src -> z3_g5_tmp */
+  for (int32_t y = 0; y < height; y++) {
+    const uint8_t *sr = z3_g5_src + y * row_bytes;
+    uint8_t *dr = z3_g5_tmp + y * row_bytes;
+    for (int32_t x = 0; x < 2; x++) {
+      int32_t x0 = z3_g5_clamp(x - 2, width - 1), x1 = z3_g5_clamp(x - 1, width - 1);
+      int32_t x3 = z3_g5_clamp(x + 1, width - 1), x4 = z3_g5_clamp(x + 2, width - 1);
+      for (int32_t ch = 0; ch < 4; ch++) {
+        uint32_t s = (uint32_t)sr[x0 * 4 + ch] + 4u * (uint32_t)sr[x1 * 4 + ch]
+                   + 6u * (uint32_t)sr[x * 4 + ch] + 4u * (uint32_t)sr[x3 * 4 + ch]
+                   + (uint32_t)sr[x4 * 4 + ch] + 8u;
+        dr[x * 4 + ch] = (uint8_t)(s >> 4);
+      }
+    }
+    int32_t x = 2;
+#ifdef __wasm_simd128__
+    for (; x + 6 <= width; x += 4) {
+      wasm_v128_store(dr + x * 4, z3_gauss5_u8x16_v128(
+          wasm_v128_load(sr + (x - 2) * 4),
+          wasm_v128_load(sr + (x - 1) * 4),
+          wasm_v128_load(sr + x * 4),
+          wasm_v128_load(sr + (x + 1) * 4),
+          wasm_v128_load(sr + (x + 2) * 4)));
+    }
+#endif
+    for (; x < width; x++) {
+      int32_t x0 = z3_g5_clamp(x - 2, width - 1), x1 = z3_g5_clamp(x - 1, width - 1);
+      int32_t x3 = z3_g5_clamp(x + 1, width - 1), x4 = z3_g5_clamp(x + 2, width - 1);
+      for (int32_t ch = 0; ch < 4; ch++) {
+        uint32_t s = (uint32_t)sr[x0 * 4 + ch] + 4u * (uint32_t)sr[x1 * 4 + ch]
+                   + 6u * (uint32_t)sr[x * 4 + ch] + 4u * (uint32_t)sr[x3 * 4 + ch]
+                   + (uint32_t)sr[x4 * 4 + ch] + 8u;
+        dr[x * 4 + ch] = (uint8_t)(s >> 4);
+      }
+    }
+  }
+
+  /* Vertical pass: z3_g5_tmp -> z3_g5_src */
+  for (int32_t y = 0; y < height; y++) {
+    const uint8_t *r0 = z3_g5_tmp + z3_g5_clamp(y - 2, height - 1) * row_bytes;
+    const uint8_t *r1 = z3_g5_tmp + z3_g5_clamp(y - 1, height - 1) * row_bytes;
+    const uint8_t *r2 = z3_g5_tmp + y * row_bytes;
+    const uint8_t *r3 = z3_g5_tmp + z3_g5_clamp(y + 1, height - 1) * row_bytes;
+    const uint8_t *r4 = z3_g5_tmp + z3_g5_clamp(y + 2, height - 1) * row_bytes;
+    uint8_t *dr = z3_g5_src + y * row_bytes;
+    int32_t i = 0;
+#ifdef __wasm_simd128__
+    for (; i + 16 <= row_bytes; i += 16) {
+      wasm_v128_store(dr + i, z3_gauss5_u8x16_v128(
+          wasm_v128_load(r0 + i), wasm_v128_load(r1 + i), wasm_v128_load(r2 + i),
+          wasm_v128_load(r3 + i), wasm_v128_load(r4 + i)));
+    }
+#endif
+    for (; i < row_bytes; i++) {
+      uint32_t s = (uint32_t)r0[i] + 4u * (uint32_t)r1[i] + 6u * (uint32_t)r2[i]
+                 + 4u * (uint32_t)r3[i] + (uint32_t)r4[i] + 8u;
+      dr[i] = (uint8_t)(s >> 4);
+    }
+  }
+
+  pos = 0;
+  while (pos < (int32_t)total) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_write_span(dst_va + (uint64_t)(uint32_t)pos, (int32_t)total - pos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    kwfex_back_copy_p2b(off, z3_g5_src + pos, n);
+    pos += n;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+/* --- RFC 4648 Base32 (0/1) + Ascii85 (2/3) + RFC 3986 URL percent-codec (4/5) --- */
+static uint8_t z3_mc_in[65536];
+static uint8_t z3_mc_out[65536];
+static const char z3_b32_alpha[33] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+static const char z3_hex_up[17] = "0123456789ABCDEF";
+
+static inline int32_t z3_b32_val(uint32_t c) {
+  if (c >= 'A' && c <= 'Z') return (int32_t)(c - 'A');
+  if (c >= '2' && c <= '7') return (int32_t)(c - '2' + 26);
+  return -1;
+}
+static inline int32_t z3_hex_val(uint32_t c) {
+  if (c >= '0' && c <= '9') return (int32_t)(c - '0');
+  if (c >= 'A' && c <= 'F') return (int32_t)(c - 'A' + 10);
+  if (c >= 'a' && c <= 'f') return (int32_t)(c - 'a' + 10);
+  return -1;
+}
+static inline int32_t z3_url_unres(uint32_t c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+}
+
+int32_t portable_multicodec_guestva(
+    uint64_t dst_va, int32_t dst_cap, uint64_t src_va, int32_t src_len, int32_t mode) {
+  if (mode < 0 || mode > 5 || src_len < 0 || src_len > 65536 || dst_cap < 0 || dst_cap > 65536) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  int32_t pf;
+  if (dst_cap > 0 && (pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)(uint32_t)dst_cap)) != 0) return pf;
+  if (src_len > 0 && (pf = kwfex_raw_preflight_read_span(src_va, (uint64_t)(uint32_t)src_len)) != 0) return pf;
+
+  int32_t rpos = 0;
+  while (rpos < src_len) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_read_span(src_va + (uint64_t)(uint32_t)rpos, src_len - rpos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    kwfex_back_copy_b2p(z3_mc_in + rpos, off, n);
+    rpos += n;
+  }
+
+  int32_t op = 0;
+  if (mode == 0) {
+    /* Base32 encode */
+    for (int32_t i = 0; i < src_len; i += 5) {
+      if (op + 8 > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+      int32_t rem = src_len - i;
+      uint64_t v = 0u;
+      for (int32_t k = 0; k < 5; k++) {
+        v = (v << 8) | ((k < rem) ? (uint64_t)z3_mc_in[i + k] : 0u);
+      }
+      int32_t chars = (rem >= 5) ? 8 : (rem == 4 ? 7 : (rem == 3 ? 5 : (rem == 2 ? 4 : 2)));
+      for (int32_t k = 0; k < 8; k++) {
+        z3_mc_out[op++] = (k < chars) ? (uint8_t)z3_b32_alpha[(v >> (35 - k * 5)) & 31u] : (uint8_t)'=';
+      }
+    }
+  } else if (mode == 1) {
+    /* Base32 decode */
+    if ((src_len & 7) != 0) return -KWFEX_GVA_ST_PROT;
+    for (int32_t i = 0; i < src_len; i += 8) {
+      int32_t pad = 0;
+      uint64_t v = 0u;
+      for (int32_t k = 0; k < 8; k++) {
+        uint32_t c = z3_mc_in[i + k];
+        if (c == '=') { pad++; v <<= 5; }
+        else {
+          if (pad > 0) return -KWFEX_GVA_ST_PROT;
+          int32_t d = z3_b32_val(c);
+          if (d < 0) return -KWFEX_GVA_ST_PROT;
+          v = (v << 5) | (uint64_t)(uint32_t)d;
+        }
+      }
+      int32_t out_n = (pad == 0) ? 5 : (pad == 1 ? 4 : (pad == 3 ? 3 : (pad == 4 ? 2 : (pad == 6 ? 1 : -1))));
+      if (out_n < 0 || (i + 8 < src_len && pad != 0)) return -KWFEX_GVA_ST_PROT;
+      if (op + out_n > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+      for (int32_t k = 0; k < out_n; k++) z3_mc_out[op++] = (uint8_t)((v >> (32 - k * 8)) & 0xffu);
+    }
+  } else if (mode == 2) {
+    /* Ascii85 encode */
+    for (int32_t i = 0; i < src_len; i += 4) {
+      int32_t rem = src_len - i;
+      int32_t take = rem < 4 ? rem : 4;
+      uint32_t v = 0u;
+      for (int32_t k = 0; k < 4; k++) v = (v << 8) | ((k < take) ? (uint32_t)z3_mc_in[i + k] : 0u);
+      if (take == 4 && v == 0u) {
+        if (op + 1 > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+        z3_mc_out[op++] = (uint8_t)'z';
+      } else {
+        uint8_t enc[5];
+        for (int32_t k = 4; k >= 0; k--) { enc[k] = (uint8_t)((v % 85u) + 33u); v /= 85u; }
+        int32_t out_n = (take == 4) ? 5 : (take + 1);
+        if (op + out_n > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+        for (int32_t k = 0; k < out_n; k++) z3_mc_out[op++] = enc[k];
+      }
+    }
+  } else if (mode == 3) {
+    /* Ascii85 decode */
+    int32_t i = 0;
+    while (i < src_len) {
+      uint32_t c = z3_mc_in[i];
+      if (c == 'z') {
+        if (op + 4 > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+        z3_mc_out[op++] = 0u; z3_mc_out[op++] = 0u; z3_mc_out[op++] = 0u; z3_mc_out[op++] = 0u;
+        i++;
+        continue;
+      }
+      int32_t rem = src_len - i;
+      int32_t take = rem < 5 ? rem : 5;
+      if (take == 1) return -KWFEX_GVA_ST_PROT;
+      uint64_t v = 0u;
+      for (int32_t k = 0; k < 5; k++) {
+        uint32_t d;
+        if (k < take) {
+          uint32_t ch = z3_mc_in[i + k];
+          if (ch < 33u || ch > 117u) return -KWFEX_GVA_ST_PROT;
+          d = ch - 33u;
+        } else {
+          d = 84u;
+        }
+        v = v * 85u + d;
+      }
+      if (v > 0xffffffffULL) return -KWFEX_GVA_ST_PROT;
+      int32_t out_n = take - 1;
+      if (op + out_n > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+      for (int32_t k = 0; k < out_n; k++) z3_mc_out[op++] = (uint8_t)((v >> (24 - k * 8)) & 0xffu);
+      i += take;
+    }
+  } else if (mode == 4) {
+    /* RFC 3986 URL percent-encode */
+    for (int32_t i = 0; i < src_len; i++) {
+      uint32_t c = z3_mc_in[i];
+      if (z3_url_unres(c)) {
+        if (op + 1 > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+        z3_mc_out[op++] = (uint8_t)c;
+      } else {
+        if (op + 3 > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+        z3_mc_out[op++] = (uint8_t)'%';
+        z3_mc_out[op++] = (uint8_t)z3_hex_up[c >> 4];
+        z3_mc_out[op++] = (uint8_t)z3_hex_up[c & 15u];
+      }
+    }
+  } else {
+    /* RFC 3986 URL percent-decode */
+    int32_t i = 0;
+    while (i < src_len) {
+      uint32_t c = z3_mc_in[i++];
+      if (c == '%') {
+        if (i + 1 >= src_len) return -KWFEX_GVA_ST_PROT;
+        int32_t hi = z3_hex_val(z3_mc_in[i++]);
+        int32_t lo = z3_hex_val(z3_mc_in[i++]);
+        if (hi < 0 || lo < 0) return -KWFEX_GVA_ST_PROT;
+        c = (uint32_t)((hi << 4) | lo);
+      }
+      if (op + 1 > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+      z3_mc_out[op++] = (uint8_t)c;
+    }
+  }
+
+  int32_t wpos = 0;
+  while (wpos < op) {
+    uint64_t off = 0u;
+    int32_t n = kwfex_raw_page_slice_write_span(dst_va + (uint64_t)(uint32_t)wpos, op - wpos, &off);
+    if (n <= 0) return -KWFEX_GVA_ST_COW_RO;
+    kwfex_back_copy_p2b(off, z3_mc_out + wpos, n);
+    wpos += n;
+  }
+  return op;
+}
