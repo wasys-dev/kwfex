@@ -339,6 +339,8 @@ jobs:
             --export=portable_zlib_rfc1950_inflate_verify_lto_guestva \
             --export=portable_jpeg_mcu_decode_lto_guestva \
             --export=portable_fir16_limiter_v128_guestva \
+            --export=portable_gzip_rfc1952_gunzip_lto_guestva \
+            --export=portable_targz_sha256_manifest_lto_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -603,6 +605,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/zlib-rfc1950-jpeg-fir-lto-report.json | tee out/zlib-rfc1950-jpeg-fir-lto-summary.txt
           cat out/zlib-rfc1950-jpeg-fir-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_gzip_targz_lto_subword_simd.mjs
+          node thunk/fastmem-fex/inline/test_gzip_targz_lto_subword_simd.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/gzip-targz-lto-subword-simd-report.json | tee out/gzip-targz-lto-subword-simd-summary.txt
+          cat out/gzip-targz-lto-subword-simd-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
