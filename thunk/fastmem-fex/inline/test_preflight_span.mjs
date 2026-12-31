@@ -499,6 +499,138 @@ for (const [label, layout, isMem64, shared, maxPages] of rectVariants) {
 
 report.checks = checks;
 report.rect2d = { checks: rectChecks, variants: rectSummary };
+
+/* 9. Z3_PREFLIGHT_RECT_WRITE_AND_RW3: 1-stream write-only & 3-stream asymmetric 2D rect preflight
+ *    across up64, up64_shared, up32, up32_shared. */
+function buildRectW3Raw() {
+  const types = [
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64], [VAL_I32], [VAL_I32]]), ...encVec([[VAL_I32]])], /* 0: preflight_rect_write */
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64], [VAL_I64], [VAL_I64], [VAL_I64], [VAL_I64], [VAL_I32], [VAL_I32], [VAL_I32], [VAL_I32]]), ...encVec([[VAL_I32]])], /* 1: preflight_rect_rw3 */
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64]]), ...encVec([[VAL_I32]])], /* 2: preflight_{read,write}_span */
+  ];
+  const imports = [
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_rect_write"), 0x00, ...encU32(0)], /* f0 */
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_rect_rw3"), 0x00, ...encU32(1)],   /* f1 */
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_read_span"), 0x00, ...encU32(2)],  /* f2 */
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_write_span"), 0x00, ...encU32(2)], /* f3 */
+  ];
+  const funcs = [encU32(0), encU32(1), encU32(2), encU32(2)];
+  const mems = [[0x00, ...encU32(1)]];
+  const exports = [
+    [...encStr("memory"), 0x02, ...encU32(0)],
+    [...encStr("pf_rect_w"), 0x00, ...encU32(4)],
+    [...encStr("pf_rect_rw3"), 0x00, ...encU32(5)],
+    [...encStr("pf_r_span"), 0x00, ...encU32(6)],
+    [...encStr("pf_w_span"), 0x00, ...encU32(7)],
+  ];
+  const bW = [0x00, 0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x10, 0, 0x0b];
+  const b3 = [0x00, 0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x20, 4, 0x20, 5, 0x20, 6, 0x20, 7, 0x20, 8, 0x20, 9, 0x10, 1, 0x0b];
+  const bRS = [0x00, 0x20, 0, 0x20, 1, 0x10, 2, 0x0b];
+  const bWS = [0x00, 0x20, 0, 0x20, 1, 0x10, 3, 0x0b];
+  const encBody = (b) => [...encU32(b.length), ...b];
+  return Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...encSection(1, encVec(types)),
+    ...encSection(2, encVec(imports)),
+    ...encSection(3, encVec(funcs)),
+    ...encSection(5, encVec(mems)),
+    ...encSection(7, encVec(exports)),
+    ...encSection(10, encVec([encBody(bW), encBody(b3), encBody(bRS), encBody(bWS)])),
+  ]);
+}
+
+const w3Raw = buildRectW3Raw();
+let w3Checks = 0;
+const okW3 = (cond, msg) => { ok(cond, msg); w3Checks++; };
+const w3Summary = {};
+
+for (const [label, layout, isMem64, shared, maxPages] of rectVariants) {
+  const { d } = emitGuestVAVariants(w3Raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
+  const mod = new WebAssembly.Module(d.wasm);
+  okW3(WebAssembly.Module.imports(mod).filter((i) => i.kind === "function").length === 12,
+    `${label} rect_w/rw3: exact 12 default imports`);
+  const hw = new MockHost(isMem64, shared, maxPages);
+  const ex = new WebAssembly.Instance(mod, hw.imports()).exports;
+
+  /* Strictly disjoint 1 MiB VA spacing (64+64+16+4+4+1 = 153 mapPage * 3 = 459 -> 28.7 + 8 = 36.7 < 64 Wasm pages!) */
+  const vaWD = 0x80_0100_0000n, vaWS1 = 0x80_0110_0000n, vaWS2 = 0x80_0120_0000n;
+  const vaWCow = 0x80_0130_0000n, vaWCode = 0x80_0140_0000n, vaWUnmap = 0x80_0150_0000n;
+  for (let p = 0; p < 64; p++) {
+    hw.mapPage(vaWD + BigInt(p) * PAGE_SIZE, { write: true, fillWrite: true, fill: 0x11 });
+    hw.mapPage(vaWS1 + BigInt(p) * PAGE_SIZE, { read: true, write: false, fillRead: true, fill: 0x22 });
+  }
+  for (let p = 0; p < 16; p++) {
+    hw.mapPage(vaWS2 + BigInt(p) * PAGE_SIZE, { read: true, write: false, fillRead: true, fill: 0x55 });
+  }
+  for (let p = 0; p < 4; p++) {
+    hw.mapPage(vaWCow + BigInt(p) * PAGE_SIZE, { write: true, cowRo: p === 2, fillWrite: p !== 2, fill: 0x33 });
+    hw.mapPage(vaWCode + BigInt(p) * PAGE_SIZE, { write: true, codeMarked: p === 2, fillWrite: true, fill: 0x44 });
+  }
+  hw.mapPage(vaWUnmap, { write: true, fillWrite: true, fill: 0x66 });
+
+  /* 1. preflight_rect_write: 256x256 pos & neg stride + page straddle + COW/code/unmap/neg-dims */
+  hw.resetCounters();
+  okW3(ex.pf_rect_w(vaWD, 1024n, 1024, 256) === 0 &&
+       ex.pf_rect_w(vaWD + 255n * 1024n, -1024n, 1024, 256) === 0 &&
+       ex.pf_rect_w(vaWD + 4080n, 1024n, 64, 8) === 0 &&
+       hw.cCalls.loads === 0 && hw.cCalls.stores === 0,
+    `${label} rect_write: pos/neg stride & +4080 straddle ok (0 C calls, 0 stores)`);
+  hw.resetCounters();
+  ex.kwfex_inline_reset_stats();
+  okW3(ex.pf_rect_w(vaWCow, 1024n, 1024, 16) === -5 &&
+       ex.pf_rect_w(vaWCode, 1024n, 1024, 16) === -6 &&
+       ex.pf_rect_w(vaWUnmap, 1024n, 1024, 8) === -1 &&
+       ex.pf_rect_w(vaWD, 1024n, -4, 4) === -3 &&
+       ex.pf_rect_w(vaWD, 1024n, 0, 16) === 0 &&
+       hw.cCalls.stores === 0 &&
+       Number(ex.kwfex_inline_stats(3)) === 1 &&
+       hw.readPage(vaWCow + 2n * PAGE_SIZE).every((b) => b === 0x33) &&
+       hw.readPage(vaWCode + 2n * PAGE_SIZE).every((b) => b === 0x44),
+    `${label} rect_write: COW=-5, code=-6, unmap=-1, neg=-3, zero=0 (0 stores, 0 mutated)`);
+
+  /* 2. preflight_rect_rw3: asymmetric 256x256 (dst=1024 B, src1=1024 B, mask=256 B) pos/neg stride + straddle */
+  hw.resetCounters();
+  okW3(ex.pf_rect_rw3(vaWD, 1024n, vaWS1, 1024n, vaWS2, 256n, 1024, 1024, 256, 256) === 0 &&
+       ex.pf_rect_rw3(vaWD + 255n * 1024n, -1024n, vaWS1 + 255n * 1024n, -1024n, vaWS2 + 255n * 256n, -256n, 1024, 1024, 256, 256) === 0 &&
+       ex.pf_rect_rw3(vaWD + 4080n, 1024n, vaWS1 + 4080n, 1024n, vaWS2 + 4080n, 256n, 64, 64, 32, 8) === 0 &&
+       ex.pf_rect_rw3(vaWD, 1024n, vaWS1, 1024n, 0x80_0900_0000n, 256n, 1024, 1024, 0, 16) === 0 &&
+       hw.cCalls.loads === 0 && hw.cCalls.stores === 0,
+    `${label} rect_rw3: asymmetric pos/neg/straddle/skip-stream ok (0 C calls, 0 stores)`);
+  hw.resetCounters();
+  ex.kwfex_inline_reset_stats();
+  okW3(ex.pf_rect_rw3(vaWCow, 1024n, vaWS1, 1024n, vaWS2, 256n, 1024, 1024, 256, 16) === -5 &&
+       ex.pf_rect_rw3(vaWCode, 1024n, vaWS1, 1024n, vaWS2, 256n, 1024, 1024, 256, 16) === -6 &&
+       ex.pf_rect_rw3(vaWD, 1024n, vaWS1, 1024n, vaWUnmap, 256n, 1024, 1024, 256, 32) === -1 &&
+       ex.pf_rect_rw3(vaWD, 1024n, vaWS1, 1024n, vaWS2, 256n, 1024, -1, 256, 4) === -3 &&
+       hw.cCalls.stores === 0 &&
+       Number(ex.kwfex_inline_stats(3)) === 1,
+    `${label} rect_rw3: COW=-5, code=-6, unmap-src2=-1, neg=-3 (0 stores)`);
+
+  /* 3. Timing: 1 Wasm call vs 256 per-row JS->Wasm preflight calls */
+  ex.kwfex_inline_bind_tlb(hw.tlbRBase, hw.tlbWBase, 1);
+  const wWasm = measureUs(() => ex.pf_rect_w(vaWD, 1024n, 1024, 256), 20, 100);
+  const wJs = measureUs(() => {
+    for (let y = 0; y < 256; y++) ex.pf_w_span(vaWD + BigInt(y * 1024), 1024n);
+  }, 20, 100);
+  const rw3Wasm = measureUs(() => ex.pf_rect_rw3(vaWD, 1024n, vaWS1, 1024n, vaWS2, 256n, 1024, 1024, 256, 256), 20, 100);
+  const rw3Js = measureUs(() => {
+    for (let y = 0; y < 256; y++) {
+      const o = BigInt(y * 1024);
+      ex.pf_w_span(vaWD + o, 1024n);
+      ex.pf_r_span(vaWS1 + o, 1024n);
+      ex.pf_r_span(vaWS2 + BigInt(y * 256), 256n);
+    }
+  }, 20, 100);
+  ex.kwfex_inline_unbind_tlb();
+  w3Summary[label] = {
+    rectW: { wasmUs: wWasm.medianUs, jsUs: wJs.medianUs, speedup: Number((wJs.medianUs / wWasm.medianUs).toFixed(2)) },
+    rectRw3: { wasmUs: rw3Wasm.medianUs, jsUs: rw3Js.medianUs, speedup: Number((rw3Js.medianUs / rw3Wasm.medianUs).toFixed(2)) },
+  };
+}
+
+report.checks = checks;
+report.rectW3 = { checks: w3Checks, variants: w3Summary };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`PASS [Z3_PREFLIGHT_SPAN] checks=${checks} exact_12_imports=true dummy_writes=0 variants=up64,up64_shared,up32_shared`);
 console.log(`PASS [Z3_PREFLIGHT_RECT_2D] checks=${rectChecks} up64=${rectSummary.up64.jsPerRowUs}us->${rectSummary.up64.wasmRect2dUs}us (${rectSummary.up64.speedup}x) up32=${rectSummary.up32.jsPerRowUs}us->${rectSummary.up32.wasmRect2dUs}us (${rectSummary.up32.speedup}x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);
+console.log(`PASS [Z3_PREFLIGHT_RECT_WRITE_AND_RW3] checks=${w3Checks} w_up64=${w3Summary.up64.rectW.jsUs}us->${w3Summary.up64.rectW.wasmUs}us (${w3Summary.up64.rectW.speedup}x) w_up32=${w3Summary.up32.rectW.speedup}x rw3_up64=${w3Summary.up64.rectRw3.jsUs}us->${w3Summary.up64.rectRw3.wasmUs}us (${w3Summary.up64.rectRw3.speedup}x) rw3_up32=${w3Summary.up32.rectRw3.speedup}x dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);

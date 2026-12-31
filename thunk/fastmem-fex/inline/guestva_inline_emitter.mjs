@@ -60,6 +60,8 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   preflight_read_span:     { params: [0x7e, 0x7e], results: [0x7f] },
   preflight_write_span:    { params: [0x7e, 0x7e], results: [0x7f] },
   preflight_rect_rw:       { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  preflight_rect_write:    { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  preflight_rect_rw3:      { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] },
 });
 
 /* Optional in-place lowered backing-memory intrinsics for authorized Group E C inner loops.
@@ -2460,6 +2462,266 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 12, type: VAL_I64 }, { count: 5, type: VAL_I32 }], expr });
     };
+    const emitPreflightRectWrite = () => {
+      /* Zero-extra-import 1-stream write-only 2D strided rectangle TLB preflight (page-dedup). */
+      const name = "preflight_rect_write";
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, ...encS32(-5), 0x0b] });
+        return;
+      }
+      const notPageMask = ~pageMask;
+      const hitDepth = isMem64 ? 3 : 4;
+      /* params: 0:dst_va(i64) 1:dst_stride(i64) 2:row_bytes(i32) 3:h(i32)
+       * locals: 4:rowDst 5:lastDstP 6:curP 7:endP 8:vpn 9:entry 10:tag 11:tlbW 12:rowLenM1 (i64),
+       *         13:valid 14:y 15:st 16:hasLastD (i32) */
+      const emitProbeW = () => [
+        0x20, 13,
+        0x04, 0x40,
+          0x20, 11, 0x42, 0x00, 0x52,
+          0x04, 0x40,
+            0x20, 11, 0x20, 8, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 9,
+            ...(isMem64 ? [] : [...emitWasm32BoundsCheck(9, 16), 0x04, 0x40]),
+            ...emitBackingAddrPrep(9), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 10,
+            0x20, 8, 0x51,
+            0x04, 0x40,
+              0x0c, hitDepth,
+            0x0b,
+            0x20, 10, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+            0x20, 10, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 8, 0x51,
+            0x71,
+            0x04, 0x40,
+              ...(cnt ? bumpGlobal(cnt.codeSlowWrites) : []),
+              0x41, ...encS32(-6), 0x0f,
+            0x0b,
+            ...(isMem64 ? [] : [0x0b]),
+          0x0b,
+        0x0b,
+      ];
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x23, ...encU32(faultGlobalIdx), 0x6b, 0x0f, 0x0b,
+        0x20, 2, 0x41, 0x00, 0x48, 0x04, 0x40, 0x41, ...encS32(-3), 0x0f, 0x0b,
+        0x20, 3, 0x41, 0x00, 0x48, 0x04, 0x40, 0x41, ...encS32(-3), 0x0f, 0x0b,
+        0x20, 2, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 3, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 2, 0xad, 0x42, 0x01, 0x7d, 0x21, 12,
+        0x20, 0, 0x21, 4,
+        0x41, 0x00, 0x21, 14,
+        0x41, 0x00, 0x21, 16,
+        ...emitFetchTlb(tlbWGlobalIdx, L.tlbWriteBaseImport, 11, 13),
+        0x03, 0x40, /* $yLoop */
+          0x20, 4, 0x20, 12, 0x7c, 0x22, 7, 0x20, 4, 0x54,
+          0x04, 0x40,
+            ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+            0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+            0x41, ...encS32(-3), 0x0f,
+          0x0b,
+          0x20, 4, 0x42, ...encS64(notPageMask), 0x83, 0x21, 6,
+          0x20, 7, 0x42, ...encS64(notPageMask), 0x83, 0x21, 7,
+          0x02, 0x40, /* $rowDone */
+            0x03, 0x40, /* $rowNext */
+              0x02, 0x40, /* $pageOk */
+                0x20, 16,
+                0x04, 0x40,
+                  0x20, 6, 0x20, 5, 0x51, 0x0d, 0x01,
+                0x0b,
+                0x20, 6, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 8,
+                ...emitProbeW(),
+                ...clearTlbBoundSeq(),
+                ...(useWriteProbe ? [
+                  0x20, 6, 0x10, ...encU32(resIdx.check_write), 0x22, 15,
+                  0x04, 0x40,
+                    0x20, 15, 0x24, ...encU32(faultGlobalIdx),
+                    0x41, 0x00, 0x20, 15, 0x6b, 0x0f,
+                  0x0b,
+                ] : [
+                  0x20, 6, 0x10, ...encU32(resIdx.load_u8), 0x1a,
+                  0x10, ...encU32(resIdx.last_status), 0x22, 15,
+                  0x04, 0x40,
+                    0x20, 15, 0x24, ...encU32(faultGlobalIdx),
+                    0x41, 0x00, 0x20, 15, 0x6b, 0x0f,
+                  0x0b,
+                ]),
+                ...emitFetchTlb(tlbWGlobalIdx, L.tlbWriteBaseImport, 11, 13),
+                0x20, 13, 0x24, ...encU32(tlbValidGlobalIdx),
+                0x20, 11, 0x24, ...encU32(tlbWGlobalIdx),
+                ...emitProbeW(),
+                0x41, ...encS32(-5), 0x0f,
+              0x0b, /* end $pageOk */
+              0x20, 6, 0x21, 5,
+              0x41, 0x01, 0x21, 16,
+              0x20, 6, 0x20, 7, 0x51, 0x0d, 0x01,
+              0x20, 6, 0x42, ...encS64(pageSizeBig), 0x7c, 0x21, 6,
+              0x0c, 0x00,
+            0x0b, /* end $rowNext */
+          0x0b, /* end $rowDone */
+          0x20, 14, 0x41, 0x01, 0x6a, 0x22, 14,
+          0x20, 3, 0x48,
+          0x04, 0x40,
+            0x20, 4, 0x20, 1, 0x7c, 0x21, 4,
+            0x0c, 0x01,
+          0x0b,
+        0x0b,
+        0x41, 0x00, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 9, type: VAL_I64 }, { count: 4, type: VAL_I32 }], expr });
+    };
+    const emitPreflightRectRw3 = () => {
+      /* Zero-extra-import 3-stream (dst, src1, src2) 2D strided rectangle TLB preflight (page-dedup).
+       * Separate per-stream row_bytes support asymmetric masks/YUV/audio layouts cleanly. */
+      const name = "preflight_rect_rw3";
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, ...encS32(-5), 0x0b] });
+        return;
+      }
+      const notPageMask = ~pageMask;
+      const hitDepth = isMem64 ? 3 : 4;
+      /* params: 0:dst_va 1:dst_stride 2:src1_va 3:src1_stride 4:src2_va 5:src2_stride (i64)
+       *         6:rb_dst 7:rb_s1 8:rb_s2 9:h (i32)
+       * locals: 10:rowD 11:rowS1 12:rowS2 13:lastD 14:lastS1 15:lastS2 16:curP 17:endP 18:vpn 19:entry 20:tag
+       *         21:tlbR 22:tlbW 23:lenDM1 24:lenS1M1 25:lenS2M1 (i64),
+       *         26:valid 27:y 28:st 29:hasD 30:hasS1 31:hasS2 (i32) */
+      const emitProbeTlb3 = (isWrite, tlbLoc) => [
+        0x20, 26,
+        0x04, 0x40,
+          0x20, tlbLoc, 0x42, 0x00, 0x52,
+          0x04, 0x40,
+            0x20, tlbLoc, 0x20, 18, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 19,
+            ...(isMem64 ? [] : [...emitWasm32BoundsCheck(19, 16), 0x04, 0x40]),
+            ...emitBackingAddrPrep(19), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 20,
+            0x20, 18, 0x51,
+            0x04, 0x40,
+              0x0c, hitDepth,
+            0x0b,
+            ...(isWrite ? [
+              0x20, 20, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+              0x20, 20, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 18, 0x51,
+              0x71,
+              0x04, 0x40,
+                ...(cnt ? bumpGlobal(cnt.codeSlowWrites) : []),
+                0x41, ...encS32(-6), 0x0f,
+              0x0b,
+            ] : []),
+            ...(isMem64 ? [] : [0x0b]),
+          0x0b,
+        0x0b,
+      ];
+      const emitRefreshBoth3 = () => [
+        0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, 26,
+        0x04, 0x40,
+          0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x21, 21,
+          0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x21, 22,
+        0x0b,
+      ];
+      const emitCheckRow3 = (isWrite, rbParam, rowLoc, lenM1Loc, lastLoc, hasLoc) => {
+        const tlbLoc = isWrite ? 22 : 21;
+        const tlbGlob = isWrite ? tlbWGlobalIdx : tlbRGlobalIdx;
+        return [
+          0x20, rbParam,
+          0x04, 0x40,
+            0x20, rowLoc, 0x20, lenM1Loc, 0x7c, 0x22, 17, 0x20, rowLoc, 0x54,
+            0x04, 0x40,
+              ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+              0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+              0x41, ...encS32(-3), 0x0f,
+            0x0b,
+            0x20, rowLoc, 0x42, ...encS64(notPageMask), 0x83, 0x21, 16,
+            0x20, 17, 0x42, ...encS64(notPageMask), 0x83, 0x21, 17,
+            0x02, 0x40, /* $rowDone */
+              0x03, 0x40, /* $rowNext */
+                0x02, 0x40, /* $pageOk */
+                  0x20, hasLoc,
+                  0x04, 0x40,
+                    0x20, 16, 0x20, lastLoc, 0x51, 0x0d, 0x01,
+                  0x0b,
+                  0x20, 16, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 18,
+                  ...emitProbeTlb3(isWrite, tlbLoc),
+                  ...clearTlbBoundSeq(),
+                  ...(isWrite && useWriteProbe ? [
+                    0x20, 16, 0x10, ...encU32(resIdx.check_write), 0x22, 28,
+                    0x04, 0x40,
+                      0x20, 28, 0x24, ...encU32(faultGlobalIdx),
+                      0x41, 0x00, 0x20, 28, 0x6b, 0x0f,
+                    0x0b,
+                  ] : [
+                    0x20, 16, 0x10, ...encU32(resIdx.load_u8), 0x1a,
+                    0x10, ...encU32(resIdx.last_status), 0x22, 28,
+                    0x04, 0x40,
+                      0x20, 28, 0x24, ...encU32(faultGlobalIdx),
+                      0x41, 0x00, 0x20, 28, 0x6b, 0x0f,
+                    0x0b,
+                  ]),
+                  ...emitRefreshBoth3(),
+                  0x20, 26, 0x24, ...encU32(tlbValidGlobalIdx),
+                  0x20, tlbLoc, 0x24, ...encU32(tlbGlob),
+                  ...(isWrite ? [
+                    ...emitProbeTlb3(true, tlbLoc),
+                    0x41, ...encS32(-5), 0x0f,
+                  ] : []),
+                0x0b, /* end $pageOk */
+                0x20, 16, 0x21, lastLoc,
+                0x41, 0x01, 0x21, hasLoc,
+                0x20, 16, 0x20, 17, 0x51, 0x0d, 0x01,
+                0x20, 16, 0x42, ...encS64(pageSizeBig), 0x7c, 0x21, 16,
+                0x0c, 0x00,
+              0x0b, /* end $rowNext */
+            0x0b, /* end $rowDone */
+          0x0b,
+        ];
+      };
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x23, ...encU32(faultGlobalIdx), 0x6b, 0x0f, 0x0b,
+        0x20, 6, 0x41, 0x00, 0x48, 0x04, 0x40, 0x41, ...encS32(-3), 0x0f, 0x0b,
+        0x20, 7, 0x41, 0x00, 0x48, 0x04, 0x40, 0x41, ...encS32(-3), 0x0f, 0x0b,
+        0x20, 8, 0x41, 0x00, 0x48, 0x04, 0x40, 0x41, ...encS32(-3), 0x0f, 0x0b,
+        0x20, 9, 0x41, 0x00, 0x48, 0x04, 0x40, 0x41, ...encS32(-3), 0x0f, 0x0b,
+        0x20, 9, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 6, 0xad, 0x42, 0x01, 0x7d, 0x21, 23,
+        0x20, 7, 0xad, 0x42, 0x01, 0x7d, 0x21, 24,
+        0x20, 8, 0xad, 0x42, 0x01, 0x7d, 0x21, 25,
+        0x20, 0, 0x21, 10,
+        0x20, 2, 0x21, 11,
+        0x20, 4, 0x21, 12,
+        0x41, 0x00, 0x21, 27,
+        0x41, 0x00, 0x21, 29,
+        0x41, 0x00, 0x21, 30,
+        0x41, 0x00, 0x21, 31,
+        0x23, ...encU32(tlbValidGlobalIdx),
+        0x04, 0x40,
+          0x23, ...encU32(tlbRGlobalIdx), 0x21, 21,
+          0x23, ...encU32(tlbWGlobalIdx), 0x21, 22,
+          0x41, 0x01, 0x21, 26,
+        0x05,
+          ...emitRefreshBoth3(),
+        0x0b,
+        0x03, 0x40, /* $yLoop */
+          ...emitCheckRow3(true,  6, 10, 23, 13, 29),
+          ...emitCheckRow3(false, 7, 11, 24, 14, 30),
+          ...emitCheckRow3(false, 8, 12, 25, 15, 31),
+          0x20, 27, 0x41, 0x01, 0x6a, 0x22, 27,
+          0x20, 9, 0x48,
+          0x04, 0x40,
+            0x20, 10, 0x20, 1, 0x7c, 0x21, 10,
+            0x20, 11, 0x20, 3, 0x7c, 0x21, 11,
+            0x20, 12, 0x20, 5, 0x7c, 0x21, 12,
+            0x0c, 0x01,
+          0x0b,
+        0x0b,
+        0x41, 0x00, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 16, type: VAL_I64 }, { count: 6, type: VAL_I32 }], expr });
+    };
     const emitPSingleSpan = (isWrite, name) => {
       /* Opportunistic multi-page contiguous backing span (max 8 pages = 32 KiB).
        * Validates page 0 identically to page_slice_{read,write} (unmasked code_flag,
@@ -2962,6 +3224,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       else if (nm === "preflight_read_span") emitPreflightSpan(false, nm);
       else if (nm === "preflight_write_span") emitPreflightSpan(true, nm);
       else if (nm === "preflight_rect_rw") emitPreflightRectRw();
+      else if (nm === "preflight_rect_write") emitPreflightRectWrite();
+      else if (nm === "preflight_rect_rw3") emitPreflightRectRw3();
     }
   }
 

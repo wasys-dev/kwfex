@@ -146,6 +146,36 @@ __attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_rw(uint64
   return kwfex_raw_preflight_rect_rw(dst_va, dst_stride, src_va, src_stride, row_bytes, h);
 }
 
+/* Zero-dummy-store 1-stream write-only 2D strided rectangle TLB preflight (page-dedup). */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_write")))
+extern int32_t kwfex_raw_preflight_rect_write(uint64_t dst_va, int64_t dst_stride,
+                                              int32_t row_bytes, int32_t h);
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_write(uint64_t dst_va, int64_t dst_stride,
+                                                                             int32_t row_bytes, int32_t h) {
+  return kwfex_raw_preflight_rect_write(dst_va, dst_stride, row_bytes, h);
+}
+
+/* Zero-dummy-store 3-stream (dst, src1, src2) 2D strided rectangle TLB preflight (page-dedup).
+ * Separate per-stream row_bytes support asymmetric masks/YUV/audio layouts (0 skips a stream). */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_rw3")))
+extern int32_t kwfex_raw_preflight_rect_rw3(uint64_t dst_va, int64_t dst_stride,
+                                            uint64_t src1_va, int64_t src1_stride,
+                                            uint64_t src2_va, int64_t src2_stride,
+                                            int32_t row_bytes_dst, int32_t row_bytes_src1,
+                                            int32_t row_bytes_src2, int32_t h);
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_rw3(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src1_va, int64_t src1_stride,
+    uint64_t src2_va, int64_t src2_stride,
+    int32_t row_bytes_dst, int32_t row_bytes_src1,
+    int32_t row_bytes_src2, int32_t h) {
+  return kwfex_raw_preflight_rect_rw3(dst_va, dst_stride, src1_va, src1_stride,
+                                      src2_va, src2_stride,
+                                      row_bytes_dst, row_bytes_src1, row_bytes_src2, h);
+}
+
 /* ============================================================================
  * 5. All 19 kwfex_backing_raw.* in-place lowered backing-memory intrinsics
  *    - Require --emit-page-slice and a validated page_slice_* span.
