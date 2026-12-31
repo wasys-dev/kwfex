@@ -30,6 +30,13 @@ export const RESOLVER_MODULE = "kwfex_guestva";
 export const DEFAULT_BACKING_MODULE = "kwfex_guestva_backing";
 export const DEFAULT_BACKING_NAME = "mem";
 
+/* Optional C-callable Group E page-slice intrinsics lowered from kwfex_guestva_raw imports. */
+const RAW_PAGE_SLICE_SPECS = Object.freeze({
+  page_slice_read:  { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_write: { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw:    { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+});
+
 export const ALLOWED_MEM1_LOADS = new Map([
   [0x28, { name: "i32.load",     kind: "u32", size: 4, op: 0x28, align: 2, out: "i32", ext: null }],
   [0x29, { name: "i64.load",     kind: "u64", size: 8, op: 0x29, align: 3, out: "i64", ext: null }],
@@ -561,6 +568,9 @@ export function validateAndInspect(wasmBytes, opts = {}) {
   if (hasStart) throw new RewriteError("REJECT_START_SECTION", "start section forbidden before verification");
 
   let rawMem1ImportIdx = -1, importedPrivateMem = null;
+  const rawImportFuncMap = new Map();
+  let rawFuncImportCount = 0;
+  const seenRawPageSlices = new Set();
   for (let i = 0; i < imports.length; i++) {
     const imp = imports[i];
     if (imp.kind === 2 && imp.mod === RAW_MEM_MODULE && imp.name === RAW_MEM_NAME) {
@@ -571,8 +581,35 @@ export function validateAndInspect(wasmBytes, opts = {}) {
       imp.mod === opts.allowImportedPrivateMem.mod && imp.name === opts.allowImportedPrivateMem.name
     ) {
       importedPrivateMem = imp;
+    } else if (imp.kind === 0 && imp.mod === RAW_MEM_MODULE && Object.hasOwn(RAW_PAGE_SLICE_SPECS, imp.name)) {
+      if (seenRawPageSlices.has(imp.name)) {
+        throw new RewriteError("REJECT_UNEXPECTED_IMPORT", `duplicate kwfex_guestva_raw.${imp.name} import`);
+      }
+      const sp = RAW_PAGE_SLICE_SPECS[imp.name];
+      const ft = types[imp.desc.typeIdx];
+      if (!ft || ft.params.length !== sp.params.length || ft.results.length !== sp.results.length ||
+          !ft.params.every((v, k) => v === sp.params[k]) || !ft.results.every((v, k) => v === sp.results[k])) {
+        throw new RewriteError("REJECT_BAD_PAGE_SLICE_SIG", `kwfex_guestva_raw.${imp.name} has invalid signature`);
+      }
+      seenRawPageSlices.add(imp.name);
+      rawImportFuncMap.set(rawFuncImportCount, imp.name);
+      rawFuncImportCount++;
     } else {
       throw new RewriteError("REJECT_UNEXPECTED_IMPORT", `unexpected import "${imp.mod}"."${imp.name}" (kind=${imp.kind})`);
+    }
+  }
+  if (rawFuncImportCount > 0) {
+    for (const ex of exports) {
+      if (ex.kind === 0 && ex.idx < rawFuncImportCount) {
+        throw new RewriteError("REJECT_MALFORMED_WASM", `export "${ex.name}" targets raw page-slice import`);
+      }
+    }
+    for (const el of elements) {
+      for (const fi of el.funcIdxs) {
+        if (fi < rawFuncImportCount) {
+          throw new RewriteError("REJECT_MALFORMED_WASM", `element table references raw page-slice import ${fi}`);
+        }
+      }
     }
   }
   const totalPrivateMems = localMemCount + (importedPrivateMem ? 1 : 0);
@@ -600,7 +637,7 @@ export function validateAndInspect(wasmBytes, opts = {}) {
     for (const k of Object.keys(totalStats)) totalStats[k] += res.stats[k];
   }
   const privateMemIs64 = importedPrivateMem ? Boolean(importedPrivateMem.desc.limits.is64) : localMemIs64;
-  return { sections, types, imports, funcs, globals, exports, elements, dataSegs, codeBodies, rawMem1ImportIdx, importedPrivateMem, localMemCount, privateMemIs64, stats: totalStats };
+  return { sections, types, imports, funcs, globals, exports, elements, dataSegs, codeBodies, rawMem1ImportIdx, importedPrivateMem, localMemCount, privateMemIs64, rawImportFuncMap, rawFuncImportCount, stats: totalStats };
 }
 
 function findOrAddType(types, params, results) {
@@ -781,6 +818,10 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   const isShared = L.backing_shared;
   const useMru = Boolean(isD && hoistMru);
   const usePageSlice = Boolean(isD && emitPageSliceHelpers);
+  const rawFuncImportCount = info.rawFuncImportCount || 0;
+  const rawImportFuncMap = info.rawImportFuncMap || new Map();
+  const hasRawPageSlice = rawFuncImportCount > 0;
+  const hasPageSlice = Boolean(isD && (usePageSlice || hasRawPageSlice));
   const readSlotCount = useMru ? Number(mruReadSlots) : 0;
   if (useMru && (readSlotCount !== 2 && readSlotCount !== 4 && readSlotCount !== 1)) {
     throw new RewriteError("REJECT_BAD_MRU_SLOTS", `unsupported mruReadSlots=${mruReadSlots} (expected 1, 2, or 4)`);
@@ -1609,7 +1650,178 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   };
   const pureLeafSet = new Set();
   for (let i = 0; i < info.codeBodies.length; i++) {
-    if (isPureGuestVaMemLeaf(info.codeBodies[i].expr)) pureLeafSet.add(i);
+    if (isPureGuestVaMemLeaf(info.codeBodies[i].expr)) pureLeafSet.add(rawFuncImportCount + i);
+  }
+
+  /* Lower optional C-callable kwfex_guestva_raw.page_slice_{read,write,rw} imports! */
+  const psCIdx = {};
+  if (hasRawPageSlice) {
+    const emitPrivPtr = (loc, byteOff = 0) => info.privateMemIs64
+      ? [0x20, ...encU32(loc), 0xad, ...(byteOff ? [0x42, ...encS64(BigInt(byteOff)), 0x7c] : [])]
+      : [0x20, ...encU32(loc), ...(byteOff ? [0x41, ...encS32(byteOff), 0x6a] : [])];
+    const emitFetchTlb = (tlbGlob, tlbImp, baseLoc, validLoc) => [
+      0x23, ...encU32(tlbValidGlobalIdx),
+      0x04, 0x40,
+        0x23, ...encU32(tlbGlob), 0x21, baseLoc,
+        0x41, 0x01, 0x21, validLoc,
+      0x05,
+        0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, validLoc,
+        0x04, 0x40,
+          0x10, ...encU32(resIdx[tlbImp]), 0x21, baseLoc,
+        0x0b,
+      0x0b,
+    ];
+    const emitPSingle = (isWrite, name) => {
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, 0x00, 0x0b] });
+        return;
+      }
+      const tlbGlob = isWrite ? tlbWGlobalIdx : tlbRGlobalIdx;
+      const tlbImp = isWrite ? L.tlbWriteBaseImport : L.tlbReadBaseImport;
+      /* params: 0:va(i64) 1:max_bytes(i32) 2:out_off_ptr(i32)
+       * locals: 3:off 4:vpn 5:entry 6:tag/avail 7:span 8:backOff 9:tlbBase (i64), 10:valid (i32) */
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 0x01, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ...emitFetchTlb(tlbGlob, tlbImp, 9, 10),
+        0x20, 10, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 9, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x03,
+        0x42, ...encS64(pageSizeBig), 0x20, 0x03, 0x7d, 0x21, 0x06,
+        0x20, 0x01, 0xad, 0x20, 0x06, 0x20, 0x01, 0xad, 0x20, 0x06, 0x54, 0x1b, 0x21, 0x07,
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x04,
+        0x20, 9, 0x20, 0x04, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x05,
+        ...(isMem64 ? [] : [...emitWasm32BoundsCheck(5, 16), 0x04, 0x40]),
+        ...emitBackingAddrPrep(5), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 0x06,
+        /* Exact unmasked tag match (code_flag=1<<63 NEVER masked off!). */
+        0x20, 0x04, 0x51,
+        0x04, 0x40,
+          ...emitBackingAddrPrep(5), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+          0x20, 0x00, 0x7c, 0x21, 0x08,
+          ...(isMem64 ? [] : [
+            0x20, 0x08,
+            0x42, ...encS64(0xffffffffn), 0x20, 0x07, 0x42, 0x01, 0x7d, 0x7d,
+            0x58, 0x04, 0x40,
+          ]),
+          ...emitPrivPtr(2, 0), 0x20, 0x08, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+          ...(cnt ? bumpGlobal(isWrite ? cnt.writeHits : cnt.readHits) : []),
+          0x20, 0x07, 0xa7, 0x0f,
+          ...(isMem64 ? [] : [0x0b]),
+        0x0b,
+        ...(cnt ? (isWrite ? [
+          0x20, 0x06, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+          0x20, 0x06, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 0x04, 0x51,
+          0x71,
+          0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+        ] : bumpGlobal(cnt.slowFills)) : []),
+        ...(isMem64 ? [] : [0x0b]),
+        0x41, 0x00, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 7, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
+    };
+    const emitPRw = () => {
+      const sp = RAW_PAGE_SLICE_SPECS.page_slice_rw;
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx.page_slice_rw = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, 0x00, 0x0b] });
+        return;
+      }
+      /* params: 0:dst_va(i64) 1:src_va(i64) 2:max_bytes(i32) 3:out_offs_ptr(i32)
+       * locals: 4:dOff 5:dSpan 6:sOff 7:sSpan 8:n 9:vpn 10:entry 11:tag 12:tlbR 13:tlbW (i64), 14:valid (i32) */
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 0x02, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x23, ...encU32(tlbValidGlobalIdx),
+        0x04, 0x40,
+          0x23, ...encU32(tlbRGlobalIdx), 0x21, 12,
+          0x23, ...encU32(tlbWGlobalIdx), 0x21, 13,
+          0x41, 0x01, 0x21, 14,
+        0x05,
+          0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, 14,
+          0x04, 0x40,
+            0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x21, 12,
+            0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x21, 13,
+          0x0b,
+        0x0b,
+        0x20, 14, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 13, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 12, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        /* 1. Translate dst_va (write + unmasked code_flag=1<<63). */
+        0x42, ...encS64(pageSizeBig), 0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x05,
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
+        0x20, 13, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
+        ...(isMem64 ? [] : [
+          ...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ]),
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 11,
+        0x20, 9, 0x52,
+        0x04, 0x40,
+          ...(cnt ? [
+            0x20, 11, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+            0x20, 11, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 9, 0x51,
+            0x71,
+            0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+          ] : []),
+          0x41, 0x00, 0x0f,
+        0x0b,
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, 0x00, 0x7c, 0x21, 0x04,
+        /* 2. Translate src_va (read). */
+        0x42, ...encS64(pageSizeBig), 0x20, 0x01, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x07,
+        0x20, 0x01, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
+        0x20, 12, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
+        ...(isMem64 ? [] : [
+          ...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ]),
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+        0x20, 9, 0x52,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.slowFills) : []),
+          0x41, 0x00, 0x0f,
+        0x0b,
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, 0x01, 0x7c, 0x21, 0x06,
+        /* 3. Clamp n = min_u(min_u(dSpan, sSpan), max_bytes). */
+        0x20, 0x05, 0x20, 0x07, 0x20, 0x05, 0x20, 0x07, 0x54, 0x1b, 0x21, 0x08,
+        0x20, 0x08, 0x20, 0x02, 0xad, 0x20, 0x08, 0x20, 0x02, 0xad, 0x54, 0x1b, 0x21, 0x08,
+        ...(isMem64 ? [] : [
+          0x20, 0x04, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56,
+          0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+          0x20, 0x06, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56,
+          0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ]),
+        /* 4. Overflow-free same-physical-page overlap rejection!
+         *    Reject when |dOff - sOff| <u n (exact match to dOff < sOff + n && sOff < dOff + n). */
+        0x20, 0x04, 0x20, 0x06, 0x5a,
+        0x04, VAL_I64, 0x20, 0x04, 0x20, 0x06, 0x7d, 0x05, 0x20, 0x06, 0x20, 0x04, 0x7d, 0x0b,
+        0x20, 0x08, 0x54,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.slowFills) : []),
+          0x41, 0x00, 0x0f,
+        0x0b,
+        /* 5. Write [dOff, sOff] to private mem at out_offs_ptr and return n! */
+        ...emitPrivPtr(3, 0), 0x20, 0x04, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...emitPrivPtr(3, 8), 0x20, 0x06, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...(cnt ? [...bumpGlobal(cnt.writeHits), ...bumpGlobal(cnt.readHits)] : []),
+        0x20, 0x08, 0xa7, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 10, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
+    };
+    for (const nm of rawImportFuncMap.values()) {
+      if (nm === "page_slice_read") emitPSingle(false, nm);
+      else if (nm === "page_slice_write") emitPSingle(true, nm);
+      else if (nm === "page_slice_rw") emitPRw();
+    }
   }
 
   const laneLoadHelperCache = new Map();
@@ -1633,11 +1845,12 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     return fnIdx;
   };
 
+  const remapFuncIdx = (idx) => rawImportFuncMap.has(idx) ? psCIdx[rawImportFuncMap.get(idx)] : (idx - rawFuncImportCount + funcShift);
   const rewriteOpts = {
     privateMemIdx,
     bulkIdx,
     pureLeafSet,
-    remapFuncIdx: (idx) => idx + funcShift,
+    remapFuncIdx,
     invalidateMru: useMru ? invalidateMruSeq : null,
     emitV128Load: (offset) => [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx.ld_v128)],
     emitV128Store: (offset) => [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx.st_v128)],
@@ -1675,7 +1888,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   };
   const rewrittenBodies = info.codeBodies.map((cb) => ({ locals: cb.locals, expr: processExpr(cb.expr, -1, rewriteOpts).expr }));
 
-  const exports = info.exports.map((e) => ({ name: e.name, kind: e.kind, idx: e.kind === 0 ? e.idx + funcShift : e.kind === 2 ? privateMemIdx : e.idx }));
+  const exports = info.exports.map((e) => ({ name: e.name, kind: e.kind, idx: e.kind === 0 ? remapFuncIdx(e.idx) : e.kind === 2 ? privateMemIdx : e.idx }));
   const outBaseExp = exports.find((e) => e.name === "kwfex_ft_out_base" && e.kind === 0);
   const reservedExports = new Set([
     "kwfex_ft_out_base",
@@ -1757,7 +1970,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   }
   if (isD) {
     const infoT = findOrAddType(types, [VAL_I32], [VAL_I32]), infoIdx = nextFuncIdx(); funcs.push(infoT);
-    const vals = [privateMemIdx, backingMemIdx, isMem64 ? 1 : 0, L.pageShift, L.dtlbEntries, isShared ? 1 : 0, useMru ? 1 : 0];
+    const vals = [privateMemIdx, backingMemIdx, isMem64 ? 1 : 0, L.pageShift, L.dtlbEntries, isShared ? 1 : 0, useMru ? 1 : 0, hasPageSlice ? 1 : 0];
     const iExpr = [...vals.flatMap((v, k) => [0x20, 0x00, 0x41, ...encS32(k), 0x46, 0x04, 0x40, 0x41, ...encS32(v), 0x0f, 0x0b]), 0x41, ...encS32(-1), 0x0b];
     extraBodies.push({ locals: [], expr: iExpr });
     exports.push({ name: "kwfex_inline_layout_info", kind: 0, idx: infoIdx });
@@ -1847,7 +2060,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   }
 
   const remappedElems = info.elements.map((el) => {
-    const fidxs = el.funcIdxs.map((fi) => fi + funcShift);
+    const fidxs = el.funcIdxs.map((fi) => remapFuncIdx(fi));
     if (el.flags === 0) return [0x00, ...el.offsetExpr, ...encVec(fidxs.map(encU32))];
     if (el.flags === 1 || el.flags === 3) return [...encU32(el.flags), el.elemKind, ...encVec(fidxs.map(encU32))];
     return [...encU32(el.flags), ...encU32(el.tableIdx), ...el.offsetExpr, el.elemKind, ...encVec(fidxs.map(encU32))];
@@ -1876,7 +2089,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     report: {
       mode, profile: L.profile, backingMemType: L.backingMemType,
       backingMemImport: isD ? `${L.backing_import_module}.${L.backing_import_name}` : null,
-      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: usePageSlice, pureGuestVaLeavesDetected: pureLeafSet.size,
+      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: hasPageSlice, rawPageSliceImportsLowered: rawFuncImportCount, pureGuestVaLeavesDetected: pureLeafSet.size,
       privateMemIdx, backingMemIdx,
       privateMemSource: hasImportedPrivate ? "imported" : "local_rewritten_0_to_1",
       resolverModule: L.resolverModule, resolverImportsAdded: resolverSpecs.map((s) => s.name),

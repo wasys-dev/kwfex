@@ -108,6 +108,29 @@ jobs:
           node thunk/fastmem-fex/inline/bench_9arm_v8.mjs \
             --report out/bench-9arm-v8-report.json | tee out/bench-9arm-v8-summary.txt
           cat out/bench-9arm-v8-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror \
+            -c thunk/fastmem-fex/inline/group_e_c_consumer.c \
+            -o out/group_e_c_consumer.o
+          wasm-ld --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=test_ps_read \
+            --export=test_ps_write \
+            --export=test_ps_rw \
+            --export=walk_ps_rw \
+            --export=simd_xor_private \
+            out/group_e_c_consumer.o \
+            -o out/group_e_c_consumer.wasm
+          node --check thunk/fastmem-fex/inline/test_group_e_c_consumer.mjs
+          node thunk/fastmem-fex/inline/test_group_e_c_consumer.mjs \
+            --input out/group_e_c_consumer.wasm \
+            --out-dir out \
+            --report out/group-e-c-report.json | tee out/group-e-c-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/group_e_c_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/group_e_c_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/group_e_c_mode_d_up64_shared.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/group_e_c_mode_d_up32_shared.wasm
+          cat out/group-e-c-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
@@ -172,6 +195,11 @@ jobs:
             out/pr92_mode_d_up32_shared.wasm
             out/pr92_mode_d_up64_mru.wasm
             out/pr92_mode_d_up64_page_slice.wasm
+            out/group_e_c_consumer.wasm
+            out/group_e_c_mode_c.wasm
+            out/group_e_c_mode_d_up64.wasm
+            out/group_e_c_mode_d_up64_shared.wasm
+            out/group_e_c_mode_d_up32_shared.wasm
             out/syn_mode_d_privimp.wasm
             out/syn_mode_d_up64_simd_bulk.wasm
             out/syn_mode_d_up32_simd_bulk.wasm
@@ -197,9 +225,11 @@ jobs:
             out/inline-report.json
             out/simd-sub16-report.json
             out/bench-9arm-v8-report.json
+            out/group-e-c-report.json
             out/c1-parity-report.json
             out/test-summary.txt
             out/simd-sub16-summary.txt
             out/bench-9arm-v8-summary.txt
+            out/group-e-c-summary.txt
             out/c1-test-summary.txt
           retention-days: 14
