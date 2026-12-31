@@ -393,6 +393,9 @@ jobs:
             --export=portable_bc5_rgtc2_decode_guestva \
             --export=portable_vp8l_inverse_guestva \
             --export=portable_rangecoder_codec_guestva \
+            --export=portable_siphash24_guestva \
+            --export=portable_flac_lpc8_rice_decode_guestva \
+            --export=portable_sobel3x3_v128_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -948,6 +951,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/bc5-vp8l-rangecoder-lto-report.json | tee out/bc5-vp8l-rangecoder-lto-summary.txt
           cat out/bc5-vp8l-rangecoder-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_siphash_flac_sobel_lto.mjs
+          node thunk/fastmem-fex/inline/test_siphash_flac_sobel_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/siphash-flac-sobel-lto-report.json | tee out/siphash-flac-sobel-lto-summary.txt
+          cat out/siphash-flac-sobel-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
