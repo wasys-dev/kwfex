@@ -1669,6 +1669,37 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
 
   DenseMap<Value *, Value *> ClonedValues;
   for (PHINode *Phi : Shape.Phis) ClonedValues[Phi] = FastPhis.lookup(Phi);
+
+  // Clone only the instructions that contribute to the pixel result or to a
+  // loop-carried value needed when the accepted chunk rejoins the outer loop.
+  // In particular, the original latch comparison and loop-invariant private
+  // trip-bound loads do not control this bounded fast loop; cloning them here
+  // would repeat that work for every pixel in the page slice.
+  SmallPtrSet<Instruction *, 32> FastNeeded;
+  SmallVector<Value *, 32> FastWorklist;
+  FastWorklist.push_back(Shape.Store);
+  for (PHINode *Phi : Shape.Phis)
+    FastWorklist.push_back(Phi->getIncomingValue(Phi->getBasicBlockIndex(Header)));
+  while (!FastWorklist.empty()) {
+    Value *Candidate = FastWorklist.pop_back_val();
+    auto *Inst = dyn_cast<Instruction>(Candidate);
+    if (!Inst || Inst->getParent() != Header || isa<PHINode>(Inst) ||
+        !FastNeeded.insert(Inst).second)
+      continue;
+    if (auto *Store = dyn_cast<StoreInst>(Inst)) {
+      FastWorklist.push_back(Store->getValueOperand());
+      continue;
+    }
+    if (auto *Load = dyn_cast<LoadInst>(Inst);
+        Load && pointerAS(Load->getPointerOperand()) == 1)
+      continue;
+    for (Value *Operand : Inst->operands()) FastWorklist.push_back(Operand);
+  }
+  errs() << "KWFEX_GUESTVA_AUTO_HOIST_FAST_BODY fn=" << F.getName()
+         << " loop=" << Header->getName()
+         << " needed_ops=" << FastNeeded.size()
+         << " original_ops=" << Header->size() << "\n";
+
   IRBuilder<> FastBodyBuilder(FastBody);
   Value *FastIndex64 = FastBodyBuilder.CreateZExt(
       FastIndex, I64, "page.slice.inner.index64");
@@ -1679,7 +1710,8 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape) {
   Value *RawSrc = SrcOffset ? FastBodyBuilder.CreateAdd(
       SrcOffset, FastByteOffset, "page.slice.inner.raw.src") : nullptr;
   for (Instruction &I : *Header) {
-    if (isa<PHINode>(&I) || &I == Header->getTerminator() ||
+    if (!FastNeeded.contains(&I) || isa<PHINode>(&I) ||
+        &I == Header->getTerminator() ||
         isa<DbgInfoIntrinsic>(&I)) continue;
     if (auto *Load = dyn_cast<LoadInst>(&I)) {
       if (pointerAS(Load->getPointerOperand()) == 0) {
