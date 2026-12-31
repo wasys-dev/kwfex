@@ -259,6 +259,18 @@ static int readonly_fault_case(void) {
   }
   require(mprotect(dest, page * 4u, PROT_READ | PROT_WRITE) == 0,
           "readonly-unprotect");
+  size_t readonly_first_diff = sizeof(before);
+  for (size_t i = 0u; i < sizeof(before); ++i) {
+    if (dest[i] != before[i]) {
+      readonly_first_diff = i;
+      break;
+    }
+  }
+  fprintf(stderr,
+          "KWFEX_ZLIB_FAULT_STATE arm=%s name=readonly first_diff=%zu dest_len=%llu old_len=%llu caught=%d\n",
+          KWFEX_ZLIB_ARM ? "mixed" : "stock", readonly_first_diff,
+          (unsigned long long)*dest_len, (unsigned long long)old_len,
+          (int)g_caught_segv);
   require(memcmp(dest, before, sizeof(before)) == 0 && *dest_len == old_len,
           "readonly-zero-partial-corruption");
 #if KWFEX_ZLIB_ARM
@@ -301,6 +313,18 @@ static int unmapped_fault_case(void) {
     (void)call_selected(dest, dest_len, src, compressed_len);
 #endif
   }
+  size_t unmapped_first_diff = sizeof(before);
+  for (size_t i = 0u; i < sizeof(before); ++i) {
+    if (dest[page + i] != before[i]) {
+      unmapped_first_diff = i;
+      break;
+    }
+  }
+  fprintf(stderr,
+          "KWFEX_ZLIB_FAULT_STATE arm=%s name=unmapped first_diff=%zu dest_len=%llu old_len=%llu caught=%d\n",
+          KWFEX_ZLIB_ARM ? "mixed" : "stock", unmapped_first_diff,
+          (unsigned long long)*dest_len, (unsigned long long)old_len,
+          (int)g_caught_segv);
   require(memcmp(dest + page, before, sizeof(before)) == 0 && *dest_len == old_len,
           "unmapped-zero-partial-corruption");
 #if KWFEX_ZLIB_ARM
