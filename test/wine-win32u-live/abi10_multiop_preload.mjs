@@ -278,12 +278,35 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         trace.totalDispatchMs += performance.now() - t0;
         return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
       }
-      const r = disp.dispatchOp({ kernel, memory, cpu, opId, args });
+      let r = disp.dispatchOp({ kernel, memory, cpu, opId, args });
       if (r.requiredPageFault) {
         trace.pageFaultUnwinds++;
         trace.pendingFaultKeys.add(faultKey);
         trace.totalDispatchMs += performance.now() - t0;
         return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+      }
+      if (r.status === 1 && req.op === 7 && req.flags === 0) {
+        // H3 gradient_rect_32_bsc (can_dup) only runs batch_preflight_w before reading
+        // row 0 back via gva_sc_read; warm tlb_r on row 0 once and retry cleanly.
+        const rowEnd = dVa + BigInt(w * 4) - 1n;
+        for (let p = dVa >> 12n; p <= rowEnd >> 12n; p++) {
+          const probeVa = p === (dVa >> 12n) ? dVa : (p << 12n);
+          kernel.kwfex_gva_load_u8_v1(cpu, probeVa);
+          if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            trace.pageFaultUnwinds++;
+            trace.pendingFaultKeys.add(faultKey);
+            trace.totalDispatchMs += performance.now() - t0;
+            return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+          }
+          if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
+        }
+        r = disp.dispatchOp({ kernel, memory, cpu, opId, args });
+        if (r.requiredPageFault) {
+          trace.pageFaultUnwinds++;
+          trace.pendingFaultKeys.add(faultKey);
+          trace.totalDispatchMs += performance.now() - t0;
+          return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+        }
       }
       if (r.status === -5 || r.status === -6 || r.status === -1) {
         triggerCowFaultForRects(kernel, cpu, req, rdv);
