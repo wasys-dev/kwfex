@@ -19,11 +19,14 @@ extern int32_t gva_preflight_write_span(uint64_t va, uint64_t len);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read")))
 extern int32_t gva_ps_read(uint64_t va, int32_t max_bytes, uint64_t *out_off);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")))
+extern int32_t gva_ps_read_span(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
+extern int32_t gva_ps_write_span(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap")))
 extern int32_t gva_ps_copy_overlap(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
-
-__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap_span")))
-extern int32_t gva_ps_copy_overlap_span(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
 
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_u8")))
 extern uint32_t back_load_u8(uint64_t off);
@@ -132,9 +135,10 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
   if (dst_va_row0 == src_va_row0 && d_stride == s_stride) return 0;
 
   const int rev_y = (d_stride > 0 && s_stride > 0 && dst_va_row0 > src_va_row0);
-  const int rev_step = (rev_y || (d_stride < 0 && s_stride < 0)) && (d_stride == s_stride);
-  uint64_t ov_d_base = 0u, ov_d_end = 0u, ov_d_back = 0u;
-  uint64_t ov_s_base = 0u, ov_s_end = 0u, ov_s_back = 0u;
+  const int d_rev = (rev_y || d_stride < 0);
+  const int s_rev = (rev_y || s_stride < 0);
+  uint64_t d_base = 0u, d_end = 0u, d_back = 0u;
+  uint64_t s_base = 0u, s_end = 0u, s_back = 0u;
   const int64_t d_last = (int64_t)(h - 1) * (int64_t)d_stride;
   const int64_t s_last = (int64_t)(h - 1) * (int64_t)s_stride;
   const uint64_t d_min = (d_stride >= 0) ? dst_va_row0 : (dst_va_row0 - (uint64_t)(-d_last));
@@ -149,18 +153,18 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
       /* Right-to-left chunking for horizontal dst > src overlap across page edges via Z3 page_slice_copy_overlap! */
       int32_t rem = row_bytes;
       while (rem > 0) {
-        const uint64_t d_end = d_row + (uint64_t)(uint32_t)rem;
-        const uint64_t s_end = s_row + (uint64_t)(uint32_t)rem;
-        const uint64_t d_page = (d_end - 1u) & ~UINT64_C(4095);
-        const uint64_t s_page = (s_end - 1u) & ~UINT64_C(4095);
+        const uint64_t re = d_row + (uint64_t)(uint32_t)rem;
+        const uint64_t se = s_row + (uint64_t)(uint32_t)rem;
+        const uint64_t d_page = (re - 1u) & ~UINT64_C(4095);
+        const uint64_t s_page = (se - 1u) & ~UINT64_C(4095);
         int32_t chunk = rem;
-        const int32_t d_in = (int32_t)(d_end - d_page);
-        const int32_t s_in = (int32_t)(s_end - s_page);
+        const int32_t d_in = (int32_t)(re - d_page);
+        const int32_t s_in = (int32_t)(se - s_page);
         if (d_in < chunk) chunk = d_in;
         if (s_in < chunk) chunk = s_in;
         uint64_t offs[2];
-        const uint64_t d_va = d_end - (uint64_t)(uint32_t)chunk;
-        const uint64_t s_va = s_end - (uint64_t)(uint32_t)chunk;
+        const uint64_t d_va = re - (uint64_t)(uint32_t)chunk;
+        const uint64_t s_va = se - (uint64_t)(uint32_t)chunk;
         const int32_t n = gva_ps_copy_overlap(d_va, s_va, chunk, offs);
         if (n < chunk) return 1;
         back_copy_b2b(offs[0], offs[1], chunk);
@@ -170,55 +174,70 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
       uint64_t d_va = d_row, s_va = s_row;
       int32_t rem = row_bytes;
       while (rem > 0) {
-        if (ov_d_end > ov_d_base && ov_s_end > ov_s_base &&
-            (d_va - ov_d_base) < (ov_d_end - ov_d_base) &&
-            (s_va - ov_s_base) < (ov_s_end - ov_s_base)) {
-          const uint64_t dav = (ov_d_end - ov_d_base) - (d_va - ov_d_base);
-          const uint64_t sav = (ov_s_end - ov_s_base) - (s_va - ov_s_base);
-          uint64_t av = dav < sav ? dav : sav;
-          if (av > (uint64_t)(uint32_t)rem) av = (uint64_t)(uint32_t)rem;
-          const int32_t n = (int32_t)av;
-          back_copy_b2b(ov_d_back + (d_va - ov_d_base), ov_s_back + (s_va - ov_s_base), n);
-          d_va += (uint64_t)(uint32_t)n;
-          s_va += (uint64_t)(uint32_t)n;
-          rem -= n;
-          continue;
+        uint64_t d_off = 0u, s_off = 0u;
+        int32_t dn = 0, sn = 0;
+        if (d_end > d_base && (d_va - d_base) < (d_end - d_base)) {
+          const uint64_t av = (d_end - d_base) - (d_va - d_base);
+          d_off = d_back + (d_va - d_base);
+          dn = (av >= (uint64_t)(uint32_t)rem) ? rem : (int32_t)av;
+        } else {
+          uint64_t fv = d_va;
+          if (d_rev && d_va > d_min && rem < 65536) {
+            const uint64_t mb = (uint64_t)(uint32_t)(65536 - rem), dist = d_va - d_min;
+            fv = d_va - (dist < mb ? dist : mb);
+          }
+          uint64_t rq = (d_max_end > fv) ? (d_max_end - fv) : (uint64_t)(uint32_t)rem;
+          if (rq > UINT64_C(65536)) rq = UINT64_C(65536);
+          const uint64_t need = (d_va - fv) + (uint64_t)(uint32_t)rem;
+          if (rq < need) rq = need;
+          if (rq > UINT64_C(65536)) { fv = d_va; rq = (uint64_t)(uint32_t)rem; }
+          uint64_t fo = 0u;
+          int32_t fn = gva_ps_write_span(fv, (int32_t)rq, &fo);
+          if (fn > 0 && fv + (uint64_t)(uint32_t)fn > d_va) {
+            d_base = fv; d_end = fv + (uint64_t)(uint32_t)fn; d_back = fo;
+            const uint64_t av = d_end - d_va;
+            d_off = fo + (d_va - fv);
+            dn = (av >= (uint64_t)(uint32_t)rem) ? rem : (int32_t)av;
+          } else {
+            fn = gva_ps_write_span(d_va, rem, &fo);
+            if (fn <= 0) return 1;
+            d_base = d_va; d_end = d_va + (uint64_t)(uint32_t)fn; d_back = fo;
+            d_off = fo;
+            dn = (fn >= rem) ? rem : fn;
+          }
         }
-        uint64_t fd = d_va, fs = s_va, back = 0u;
-        if (rev_step && rem < 65536) {
-          const uint64_t back_cap = (uint64_t)(uint32_t)(65536 - rem);
-          const uint64_t bd = (d_va > d_min) ? (d_va - d_min) : UINT64_C(0);
-          const uint64_t bs = (s_va > s_min) ? (s_va - s_min) : UINT64_C(0);
-          back = bd < bs ? bd : bs;
-          if (back > back_cap) back = back_cap;
-          fd = d_va - back;
-          fs = s_va - back;
+        if (s_end > s_base && (s_va - s_base) < (s_end - s_base)) {
+          const uint64_t av = (s_end - s_base) - (s_va - s_base);
+          s_off = s_back + (s_va - s_base);
+          sn = (av >= (uint64_t)(uint32_t)rem) ? rem : (int32_t)av;
+        } else {
+          uint64_t fv = s_va;
+          if (s_rev && s_va > s_min && rem < 65536) {
+            const uint64_t mb = (uint64_t)(uint32_t)(65536 - rem), dist = s_va - s_min;
+            fv = s_va - (dist < mb ? dist : mb);
+          }
+          uint64_t rq = (s_max_end > fv) ? (s_max_end - fv) : (uint64_t)(uint32_t)rem;
+          if (rq > UINT64_C(65536)) rq = UINT64_C(65536);
+          const uint64_t need = (s_va - fv) + (uint64_t)(uint32_t)rem;
+          if (rq < need) rq = need;
+          if (rq > UINT64_C(65536)) { fv = s_va; rq = (uint64_t)(uint32_t)rem; }
+          uint64_t fo = 0u;
+          int32_t fn = gva_ps_read_span(fv, (int32_t)rq, &fo);
+          if (fn > 0 && fv + (uint64_t)(uint32_t)fn > s_va) {
+            s_base = fv; s_end = fv + (uint64_t)(uint32_t)fn; s_back = fo;
+            const uint64_t av = s_end - s_va;
+            s_off = fo + (s_va - fv);
+            sn = (av >= (uint64_t)(uint32_t)rem) ? rem : (int32_t)av;
+          } else {
+            fn = gva_ps_read_span(s_va, rem, &fo);
+            if (fn <= 0) return 1;
+            s_base = s_va; s_end = s_va + (uint64_t)(uint32_t)fn; s_back = fo;
+            s_off = fo;
+            sn = (fn >= rem) ? rem : fn;
+          }
         }
-        uint64_t dq = (d_max_end > fd) ? (d_max_end - fd) : (back + (uint64_t)(uint32_t)rem);
-        uint64_t sq = (s_max_end > fs) ? (s_max_end - fs) : (back + (uint64_t)(uint32_t)rem);
-        uint64_t rq = dq < sq ? dq : sq;
-        if (rq > UINT64_C(65536)) rq = UINT64_C(65536);
-        const uint64_t need = back + (uint64_t)(uint32_t)rem;
-        if (rq < need) rq = need;
-        uint64_t offs[2];
-        int32_t n = (rq <= UINT64_C(65536)) ? gva_ps_copy_overlap_span(fd, fs, (int32_t)rq, offs) : 0;
-        if (n > 0 && (uint64_t)(uint32_t)n > back) {
-          ov_d_base = fd; ov_d_end = fd + (uint64_t)(uint32_t)n; ov_d_back = offs[0];
-          ov_s_base = fs; ov_s_end = fs + (uint64_t)(uint32_t)n; ov_s_back = offs[1];
-          const uint64_t avail = (uint64_t)(uint32_t)n - back;
-          const int32_t step = (avail < (uint64_t)(uint32_t)rem) ? (int32_t)avail : rem;
-          back_copy_b2b(offs[0] + back, offs[1] + back, step);
-          d_va += (uint64_t)(uint32_t)step;
-          s_va += (uint64_t)(uint32_t)step;
-          rem -= step;
-          continue;
-        }
-        n = gva_ps_copy_overlap_span(d_va, s_va, rem, offs);
-        if (n <= 0) return 1;
-        ov_d_base = d_va; ov_d_end = d_va + (uint64_t)(uint32_t)n; ov_d_back = offs[0];
-        ov_s_base = s_va; ov_s_end = s_va + (uint64_t)(uint32_t)n; ov_s_back = offs[1];
-        const int32_t step = (n < rem) ? n : rem;
-        back_copy_b2b(offs[0], offs[1], step);
+        const int32_t step = (dn < sn) ? dn : sn;
+        back_copy_b2b(d_off, s_off, step);
         d_va += (uint64_t)(uint32_t)step;
         s_va += (uint64_t)(uint32_t)step;
         rem -= step;

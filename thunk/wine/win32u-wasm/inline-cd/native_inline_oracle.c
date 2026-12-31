@@ -115,6 +115,30 @@ int main(void) {
     const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)(t + req.offset_y) * req.src.stride + (l + req.offset_x) * 4;
     for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) memmove(dp, sp, row_bytes);
   }
+  else if (req.variant == 10u && req.num_rects == 1u) {
+    /* Exact Win32 GDI BitBlt ROP3 common modes (SRCAND=0x88, SRCPAINT=0xEE, SRCINVERT=0x66,
+     * NOTSRCCOPY=0x33, DSTINVERT=0x55, PATCOPY=0xF0 with pat_color packed in offset_x). */
+    const uint32_t rop3 = (uint32_t)req.source_constant_alpha;
+    const uint32_t pat = (uint32_t)req.offset_x;
+    const int l = rects[0].left, t = rects[0].top, r = rects[0].right, b = rects[0].bottom;
+    uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 4;
+    const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)t * req.src.stride + l * 4;
+    for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) {
+      uint32_t *d32 = (uint32_t *)dp;
+      const uint32_t *s32 = (const uint32_t *)sp;
+      for (int x = 0; x < (r - l); ++x) {
+        const uint32_t d = d32[x], s = s32[x];
+        if (rop3 == 0x88u) d32[x] = d & s;
+        else if (rop3 == 0xEEu) d32[x] = d | s;
+        else if (rop3 == 0x66u) d32[x] = d ^ s;
+        else if (rop3 == 0x33u) d32[x] = ~s;
+        else if (rop3 == 0x55u) d32[x] = ~d;
+        else if (rop3 == 0xF0u) d32[x] = pat;
+        else { rc = 1u; break; }
+      }
+      if (rc) break;
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

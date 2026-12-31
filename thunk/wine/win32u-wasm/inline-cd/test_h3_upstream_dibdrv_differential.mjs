@@ -296,6 +296,39 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     }
   }
 
+  /* 1c. Upstream Wine 11.0 BitBlt ROP2/ROP3 common modes (SRCAND, SRCPAINT, SRCINVERT,
+   *     NOTSRCCOPY, DSTINVERT, PATCOPY) across odd widths 1,3,7,13,63 + top-down/bottom-up strides */
+  const ROP_PAT = 0x336699cc | 0;
+  for (const w of [1, 3, 7, 13, 63]) {
+    const hh = 15, st = w * 4, B = st * hh;
+    const dst = new Uint8Array(B); fillPattern(dst, 0x55aa1122 ^ w);
+    const src = new Uint8Array(B); fillPattern(src, 0x77cc3344 ^ (w * 5));
+    for (const neg of [false, true]) {
+      const dVa = neg ? (DST_VA + BigInt((hh - 1) * st)) : DST_VA;
+      const sVa = neg ? (SRC_VA + BigInt((hh - 1) * st)) : SRC_VA;
+      const ds = neg ? -st : st;
+      const modes = [
+        ["SRCAND",     0x88, () => x.kwfex_z3e_rop_and_32(dVa, sVa, w, hh, ds, ds)],
+        ["SRCPAINT",   0xEE, () => x.kwfex_z3e_rop_or_32(dVa, sVa, w, hh, ds, ds)],
+        ["SRCINVERT",  0x66, () => x.kwfex_z3e_rop_xor_32(dVa, sVa, w, hh, ds, ds)],
+        ["NOTSRCCOPY", 0x33, () => x.kwfex_z3e_rop_copy_32_v128(dVa, sVa, w, hh, ds, ds, 4)],
+        ["DSTINVERT",  0x55, () => x.kwfex_z3e_rop_not_32(dVa, w, hh, ds)],
+        ["PATCOPY",    0xF0, () => x.kwfex_z3e_rop3_blit_32(dVa, ds, sVa, ds, w, hh, ROP_PAT, 0xF0)],
+      ];
+      h.writeBytes(SRC_VA, src);
+      for (const [mname, rop3, fn] of modes) {
+        const exp = callOracle(10, w, hh, st, st, dst, src, [[0, 0, w, hh]], rop3 === 0xF0 ? ROP_PAT : 0, 0, rop3, 0, neg, neg);
+        h.writeBytes(DST_VA, dst);
+        assert.equal(fn(), 0, `${profile} ${mname} w=${w} neg=${neg} direct rc=0`);
+        assert.equal(sha256(h.readBytes(DST_VA, B)), sha256(exp), `${profile} ${mname} w=${w} neg=${neg} direct parity`);
+        h.writeBytes(DST_VA, dst);
+        assert.equal(x.kwfex_z3e_rop3_blit_32(dVa, ds, sVa, ds, w, hh, ROP_PAT, rop3), 0, `${profile} rop3 ${mname} w=${w} neg=${neg}`);
+        assert.equal(sha256(h.readBytes(DST_VA, B)), sha256(exp), `${profile} rop3 ${mname} w=${w} neg=${neg} parity`);
+        diffChecks += 2;
+      }
+    }
+  }
+
   /* 2. Multi-clip-rect list (7 disjoint & adjacent rects on 320x240) vs upstream Wine 11.0 GCC oracle */
   {
     const CW = 320, CH = 240, CS = CW * 4, CB = CS * CH;
@@ -383,6 +416,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     const fh = new MockHost(isMem64);
     const lastPage = (DST_VA + BigInt(DBYTES - 1)) & ~PAGE_MASK;
     fh.mapContig(DST_VA, DBYTES, (p) => (p === lastPage ? { [mode]: true } : {}));
+    fh.mapContig(OV_VA, DBYTES);
     const pre = new Uint8Array(DBYTES); fillPattern(pre, 0xabcdef12);
     fh.writeBytes(DST_VA, pre);
     const preHash = sha256(fh.readBytes(DST_VA, DBYTES));
@@ -391,6 +425,10 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     fi.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
     assert.equal(fi.kwfex_z3e_gradient_fill_rect_32(DST_VA, DSTR, DW, DH, 0xff0f172a, 0xff1d4ed8, 0), expRc);
     assert.equal(fi.kwfex_z3e_draw_bevel_frame_32(DST_VA, DSTR, DW, DH, 2, 0xffffffff, 0xff334155), expRc);
+    assert.equal(fi.kwfex_z3e_rop_and_32(DST_VA, OV_VA, DW, DH, DSTR, DSTR), expRc);
+    assert.equal(fi.kwfex_z3e_rop_or_32(DST_VA, OV_VA, DW, DH, DSTR, DSTR), expRc);
+    assert.equal(fi.kwfex_z3e_rop_not_32(DST_VA, DW, DH, DSTR), expRc);
+    assert.equal(fi.kwfex_z3e_rop3_blit_32(DST_VA, DSTR, OV_VA, DSTR, DW, DH, ROP_PAT, 0xF0), expRc);
     assert.equal(sha256(fh.readBytes(DST_VA, DBYTES)), preHash, `${profile} 640x480 ${fname} bytes_mutated=0`);
     assert.equal(fh.storeCalls, 0, `${profile} 640x480 ${fname} dummy_writes=0`);
   }
@@ -411,7 +449,7 @@ const report = {
   schema: "kwfex.h3-upstream-dibdrv-differential.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18355227522,
+  pinnedZ3ArtifactId: 18355906930,
   wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
   results,
 };

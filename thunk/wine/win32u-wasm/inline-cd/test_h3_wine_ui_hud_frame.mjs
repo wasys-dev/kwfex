@@ -521,7 +521,7 @@ const report = {
   schema: "kwfex.h3-wine-ui-hud-frame.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18355227522,
+  pinnedZ3ArtifactId: 18355906930,
   frameSize: `${W}x${H}`,
   stages: 12,
   refSha256: refHash,

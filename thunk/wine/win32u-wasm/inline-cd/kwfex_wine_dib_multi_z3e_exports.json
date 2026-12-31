@@ -26,8 +26,8 @@
       "kwfex_guestva.last_status",
       "kwfex_guestva.check_write"
     ],
-    "pinnedZ3ArtifactId": 18355227522,
-    "pinnedZ3Sha256": "a82bcedd3998eceaf136f716bbf0cd148951c9c88c02d04cf71c965d9b8f3524",
+    "pinnedZ3ArtifactId": 18355906930,
+    "pinnedZ3Sha256": "3bca049e467f0c14e2041f2f2947f1747f58175cbe14356ade9cc988f5f1ddc3",
     "maxSpanPages": 16,
     "statsIndices": {
       "safepoint_yields": 7,
