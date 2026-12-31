@@ -642,6 +642,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const occurrence = (dispatchKeys.get(key) ?? 0) + 1;
   dispatchKeys.set(key, occurrence);
   const accessImportsBefore = stats.guestAccessImports;
+  const bindingImportsBefore = stats.tlbBindingImports;
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
     binding: null, smcWitness: null };
   try {
@@ -700,8 +701,15 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     stats.resolverFaults += resolver.faults;
     stats.resolverReadBytes += resolver.readBytes;
     stats.resolverWriteBytes += resolver.writeBytes;
-    if ((result & 0xffffffffn) === 0n)
+    const dispatchStatus = Number(result & 0xffffffffn);
+    const dispatchOutputBytes = Number(result >> 32n);
+    if (dispatchStatus === 0)
       stats.dispatchCompleted++;
+    const outputSha256 = dispatchStatus === 0 && dispatchOutputBytes > 0
+      ? createHash('sha256').update(new Uint8Array(memory.buffer,
+        toIndex(address(resultVa), 'dispatch output digest'),
+        dispatchOutputBytes)).digest('hex')
+      : null;
     const event = {
       mode,
       profile,
@@ -709,13 +717,15 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       operation: op >>> 0,
       occurrence,
       guest_access_imports: stats.guestAccessImports - accessImportsBefore,
+      tlb_binding_imports: stats.tlbBindingImports - bindingImportsBefore,
       inline: inlineCall,
       key_sha256: createHash('sha256').update(key).digest('hex'),
       args: [a0, a1, a2, a3, a4, a5, resultVa]
         .map((value) => address(value).toString()),
       result_va: address(resultVa).toString(),
-      status: Number(result & 0xffffffffn),
-      output_bytes: Number(result >> 32n),
+      status: dispatchStatus,
+      output_bytes: dispatchOutputBytes,
+      output_sha256: outputSha256,
       required_page_fault: pendingFault === 1,
       fault_va: faultAddress.toString(),
       fault_access: faultAccess,

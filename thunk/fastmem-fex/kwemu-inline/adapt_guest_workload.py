@@ -119,6 +119,14 @@ static void print_hex(const uint8_t *bytes, uint32_t count)
     )
     source = replace_once(
         source,
+        "\t\t\tstruct call_metrics metrics = transport_call(op, args, output,\n"
+        "\t\t\t\t\t\t\t\t    KWFEX_ARM);\n",
+        "\t\t\tstruct call_metrics metrics = protected_transport_call(op, args, output,\n"
+        "\t\t\t\t\t\t\t\t    KWFEX_FT_WASM_DISPATCH_ARM);\n",
+        "route both C/D timing loops through the host Wasm dispatcher",
+    )
+    source = replace_once(
+        source,
         "\t\trequire(get32(output) == 1u && get32(output + 8u) == KWFEX_FT_OUT_MAGIC,\n\t\t\t\"canonical-committed-header\");\n",
         "\t\trequire(get32(output) == 1u && get32(output + 8u) == KWFEX_FT_OUT_MAGIC,\n\t\t\t\"canonical-committed-header\");\n\t\tif (KWFEX_ARM == 2u &&\n\t\t    metrics.fast_status == KWFEX_FT_OK &&\n\t\t    metrics.fallback_count == 0u)\n\t\t\trequire(inline_smoke_matches(output + 512u),\n\t\t\t\t\"C/D inline write/read smoke witness\");\n",
         "live C/D write witness",
@@ -360,6 +368,21 @@ fail:
         "\t       (unsigned long long)(uintptr_t)mapping.low);\n"
         "\t(void)run_case(\"copy-cross-high-alias-warm\",\n\t\t\tKWFEX_FT_OP_VK_CMD_COPY_BUFFER, &copy_args,\n\t\t\tmapping.low, mapping.size, 0, 0);\n",
         "warm noncontiguous alias read and write D-hit witness",
+    )
+    source = replace_once(
+        source,
+        "\tmemcpy(mapping.low + PAGE_BYTES - 12u, normal_regions,\n"
+        "\t       sizeof(normal_regions));\n",
+        "\t/* Keep the 48-byte array cross-page while each u64 stays in one page. */\n"
+        "\tmemcpy(mapping.low + PAGE_BYTES - 16u, normal_regions,\n"
+        "\t       sizeof(normal_regions));\n",
+        "keep the noncontiguous warm witness cross-page without split scalar fields",
+    )
+    source = replace_once(
+        source,
+        "\t\t(mapping.high + PAGE_BYTES - 12u), 2u);\n",
+        "\t\t(mapping.high + PAGE_BYTES - 16u), 2u);\n",
+        "align warm witness fields within both noncontiguous pages",
     )
 
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -30,6 +30,69 @@ function parseEvents(text, mode, profile) {
   return events;
 }
 
+function assertTimedDispatches(events, stats, timings, mode, profile) {
+  assert.equal(events.length, Number(stats.dispatchAttempts),
+    `${profile}/${mode}: dispatch trace did not record every attempted call`);
+  assert.equal(Number(stats.dispatchCompleted),
+    events.filter((event) => event.status === 0).length,
+    `${profile}/${mode}: completed-dispatch counter disagrees with trace`);
+
+  const expected = [
+    { operation: 1, op: 'vkCmdCopyBuffer' },
+    { operation: 2, op: 'vkUpdateDescriptorSets' },
+  ];
+  const proof = [];
+  for (const item of expected) {
+    const timingRows = timings.filter((row) => row.op === item.op);
+    assert.equal(timingRows.length, 1,
+      `${profile}/${mode}/${item.op}: expected one timing row`);
+    const timing = timingRows[0];
+    assert.equal(timing.iterations, 64,
+      `${profile}/${mode}/${item.op}: timing iteration count changed`);
+    const baseline = events.find((event) => event.operation === item.operation &&
+      event.occurrence === 1 && event.status === 0);
+    assert.ok(baseline,
+      `${profile}/${mode}/${item.op}: successful untimed baseline dispatch missing`);
+    const timed = events.filter((event) => event.key_sha256 === baseline.key_sha256 &&
+      event.occurrence >= 2 && event.occurrence <= 65);
+    assert.equal(timed.length, 64,
+      `${profile}/${mode}/${item.op}: expected 64 actual timed Wasm dispatches`);
+    assert.deepEqual(timed.map((event) => event.occurrence).sort((a, b) => a - b),
+      Array.from({ length: 64 }, (_, index) => index + 2),
+      `${profile}/${mode}/${item.op}: timed dispatch occurrences are incomplete`);
+    for (const event of timed) {
+      assert.equal(event.status, 0,
+        `${profile}/${mode}/${item.op}: timed dispatch failed`);
+      assert.equal(event.required_page_fault, false,
+        `${profile}/${mode}/${item.op}: timed dispatch unexpectedly faulted`);
+      assert.equal(event.output_bytes, baseline.output_bytes,
+        `${profile}/${mode}/${item.op}: timed output size differs from baseline`);
+      assert.equal(event.output_sha256, baseline.output_sha256,
+        `${profile}/${mode}/${item.op}: timed output bytes differ from baseline`);
+      if (mode === 'd') {
+        assert.equal(Number(event.guest_access_imports), 0,
+          `${profile}/${item.op}: warm D timing used GuestVA translation imports`);
+        assert.ok(event.inline && BigInt(event.inline.read_hits) > 0n &&
+          BigInt(event.inline.write_hits) > 0n,
+        `${profile}/${item.op}: warm D timing lacked inline read/write hits`);
+      } else {
+        assert.ok(Number(event.guest_access_imports) > 0,
+          `${profile}/${item.op}: checked C timing bypassed checked GuestVA access`);
+      }
+    }
+    assert.equal(timing.bytes, baseline.output_bytes,
+      `${profile}/${mode}/${item.op}: timing output size differs from dispatch trace`);
+    proof.push({ operation: item.operation, op: item.op,
+      dispatches: timed.length, output_bytes: baseline.output_bytes,
+      output_sha256: baseline.output_sha256,
+      guestva_translation_imports: timed.reduce((sum, event) =>
+        sum + Number(event.guest_access_imports), 0),
+      tlb_binding_imports: timed.reduce((sum, event) =>
+        sum + Number(event.tlb_binding_imports ?? 0), 0) });
+  }
+  return proof;
+}
+
 function parseCases(text, arm) {
   assert.match(text, new RegExp(
     `KWFEX_FT_LIVE_PASS arm=${arm} cases=\\d+ fallback=\\d+`));
@@ -226,6 +289,14 @@ function assertWarmNoncontiguousHits(text, events, profile) {
     `${profile}: warm region array is outside the 512-GiB alias`);
   assert.ok((warmRegionsVa & 4095n) + 48n > 4096n,
     `${profile}: warm region array did not cross the noncontiguous page edge`);
+  const warmPageOffset = warmRegionsVa & 4095n;
+  assert.equal(warmPageOffset, 4080n,
+    `${profile}: warm region array does not use the page-safe cross-page offset`);
+  for (const fieldOffset of [0n, 8n, 16n, 24n, 32n, 40n]) {
+    const fieldPageOffset = (warmPageOffset + fieldOffset) & 4095n;
+    assert.ok(fieldPageOffset + 8n <= 4096n,
+      `${profile}: warm region scalar field still crosses a page boundary`);
+  }
   assert.equal(warmResultVa, lowVa,
     `${profile}: warm output marker differs from the mapped low alias`);
   const matching = events.filter((event) => event.operation === 1 &&
@@ -371,6 +442,10 @@ function parseProfile(profile, cPath, dPath) {
     `${profile}: no code-marked write was observed on the checked slow path`);
   assert.equal(Number(ds.codeFlagDirectWriteViolations), 0,
     `${profile}: code-marked write reached the inline store path`);
+  assert.equal(Number(cs.dispatchAttempts), Number(ds.dispatchAttempts),
+    `${profile}: C/D attempted-dispatch counts differ`);
+  assert.equal(Number(cs.dispatchCompleted), Number(ds.dispatchCompleted),
+    `${profile}: C/D completed-dispatch counts differ`);
   assert.ok(dEvents.every((event) => event.binding?.allowed === true &&
     event.binding.backing_memory64 === (profile === 'up64') &&
     event.binding.backing_shared === Boolean(layout.backing_shared)),
@@ -446,6 +521,27 @@ function parseProfile(profile, cPath, dPath) {
   };
   assert.equal(result.timings.checked.length, 2, `${profile}: C timing records missing`);
   assert.equal(result.timings.inline.length, 2, `${profile}: D timing records missing`);
+  const checkedTimingProof = assertTimedDispatches(
+    cEvents, cs, result.timings.checked, 'c', profile);
+  const inlineTimingProof = assertTimedDispatches(
+    dEvents, ds, result.timings.inline, 'd', profile);
+  assert.deepEqual(checkedTimingProof.map((item) => [
+    item.operation, item.output_bytes, item.output_sha256,
+  ]), inlineTimingProof.map((item) => [
+    item.operation, item.output_bytes, item.output_sha256,
+  ]),
+    `${profile}: C/D timed outputs differ`);
+  result.timedDispatchProof = { checked: checkedTimingProof, inline: inlineTimingProof };
+  result.importBreakdown = {
+    checked: {
+      guestva_translation_imports: Number(cs.guestAccessImports),
+      tlb_binding_imports: Number(cs.tlbBindingImports),
+    },
+    inline: {
+      guestva_translation_imports: Number(ds.guestAccessImports),
+      tlb_binding_imports: Number(ds.tlbBindingImports),
+    },
+  };
   return result;
 }
 
@@ -470,6 +566,9 @@ const trace = {
 writeFileSync(tracePath, `${JSON.stringify(trace, null, 2)}\n`);
 for (const profile of profiles) {
   const { c, d } = profile.counters;
+  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=c guestva_translation_imports=${c.guestAccessImports} tlb_binding_imports=${c.tlbBindingImports}`);
+  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.guestAccessImports} tlb_binding_imports=${d.tlbBindingImports}`);
+  console.log(`KWFEX_INLINE_TIMED_DISPATCHES profile=${profile.profile} C_attempts=${c.dispatchAttempts} C_completed=${c.dispatchCompleted} D_attempts=${d.dispatchAttempts} D_completed=${d.dispatchCompleted} op1=64 op2=64`);
   console.log(`KWFEX_C_VS_D_PROFILE_PASS profile=${profile.profile} C_guest_access_imports=${c.guestAccessImports} D_guest_access_imports=${d.guestAccessImports} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_slow_fills=${d.slowFills} D_cross_page=${d.crossPageOps} D_faults=${d.requiredPageFaults} backing_memory_bits=${profile.layout.backing_memory_bits} adapter_pointer_bits=${profile.layout.adapter_pointer_bits} halt=0`);
   console.log(`KWFEX_INLINE_NONCONTIG_HITS profile=${profile.profile} D_read_hits=${profile.warmNoncontiguousHits.inline.read_hits} D_write_hits=${profile.warmNoncontiguousHits.inline.write_hits} dispatch=${profile.warmNoncontiguousHits.dispatch_ordinal} guest_access_imports=${profile.warmNoncontiguousHits.guest_access_imports}`);
 }
