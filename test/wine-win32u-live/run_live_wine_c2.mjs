@@ -169,9 +169,10 @@ try {
       "export WINEDEBUG=-all",
       "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
     ];
+    // Fair TRACE=0 across ALL arms during timed repeat A/B (eliminates 64x stderr write(2) asymmetry!).
     if (arm !== "a_stock") {
       repEnv.push(
-        "export KWFEX_WINE_DIB_BLEND_TRACE=1",
+        "unset KWFEX_WINE_DIB_BLEND_TRACE || true",
         "export KWFEX_WINE_DIB_BLEND_THUNK=1",
         "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/z2-c2/provider.so",
       );
@@ -182,10 +183,12 @@ try {
       "wineserver -k || true",
       "exit $rc",
     );
+    globalThis.__kwfexFastmemHost?.setQuietEvents?.(true);
     const rr = await runCmd(repEnv.join("\n"), { user: "user", timeout: timeoutSecs });
+    globalThis.__kwfexFastmemHost?.setQuietEvents?.(false);
     writeFileSync(join(outDir, `${arm}-repeat-stdout.txt`), rr.out);
     writeFileSync(join(outDir, `${arm}-repeat-stderr.txt`), rr.err);
-    if (rr.code !== 0 || !rr.out.includes("Z2_ALPHABLEND_REPEAT_PASS iters=64")) {
+    if (rr.code !== 0 || !rr.out.includes("Z2_ALPHABLEND_REPEAT_PASS cases=2 iters=64")) {
       throw new Error(`alphablend_repeat_probe failed for ${arm}: code=${rr.code}\n${rr.out}\n${rr.err}`);
     }
     if (arm !== "a_stock") {

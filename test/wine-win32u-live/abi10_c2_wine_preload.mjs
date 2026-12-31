@@ -42,7 +42,7 @@ const profile = process.env.KWFEX_WINE_PROFILE || "up64";
 const useResident = process.env.KWFEX_WINE_RESIDENT_INSTANCE !== "0";
 
 assert.ok(
-  arm === "c" || arm === "d0" || arm === "z3e" || arm === "z3e_wp" || arm === "e_auto",
+  arm === "c" || arm === "d0" || arm === "z3e" || arm === "z3e_wp" || arm === "z3e_v128" || arm === "e_auto",
   `invalid KWFEX_WINE_LIVE_ARM: ${arm}`,
 );
 assert.ok(h3Dir, "KWFEX_WINE_H3_DIR is required");
@@ -53,6 +53,7 @@ const WASM_MAP = {
   d0: { dir: h3Dir, file: `kwfex_wine_dib_d0_${profile}_c2.wasm`, mode: "d" },
   z3e: { dir: h3Dir, file: `kwfex_wine_dib_z3e_${profile}_c2.wasm`, mode: "z3e" },
   z3e_wp: { dir: h3Dir, file: `kwfex_wine_dib_z3e_wp_${profile}_c2.wasm`, mode: "z3e" },
+  z3e_v128: { dir: h3Dir, file: `kwfex_wine_dib_z3e_wp_${profile}_c2.wasm`, mode: "z3e", preferZ3EV128: true },
   e_auto: { dir: c1Dir, file: `wine-auto-hoist-mode-d-${profile}-c2.wasm`, mode: "e_auto" },
 };
 
@@ -65,7 +66,9 @@ const disp = createWineInlineDDispatcher({
   flavor: "wine11_wow64",
   liveKernelAttested: true,
   residentInstance: useResident,
+  preferZ3EV128: Boolean(spec.preferZ3EV128),
 });
+let quietEvents = false;
 
 // Explicit Mode C fallback ONLY for legacy smoke calls on e_auto where
 // BLENDFUNCTION != {0, 0, 220, 0} (C1 #116's hardcoded wrapper signature).
@@ -114,7 +117,7 @@ function buildReport(label) {
     schema: "z2.abi10.live_wine_c2.stats.v1",
     runtimeScope: "unkernel_abi10_up64_linux_live",
     c2KernelRef: "89c82ff2 (18316168022)",
-    h3ArtifactRef: "d9166148 (18320240341)",
+    h3ArtifactRef: "3e6b8abe (18324612325)",
     c1ArtifactRef: arm === "e_auto" ? "4ca3415d (18322366371)" : null,
     arm,
     label,
@@ -147,6 +150,7 @@ function buildReport(label) {
     codeSlowWrites: diffBig(s.codeSlowWrites, b.codeSlowWrites),
     crossPageOps: diffBig(s.crossPageOps, b.crossPageOps),
     overflowFaults: diffBig(s.overflowFaults, b.overflowFaults),
+    wasmOnlyMs: Number((Number(s.wasmOnlyMs) - Number(b.wasmOnlyMs)).toFixed(4)),
     totalDispatchMs: Number(trace.totalDispatchMs.toFixed(4)),
     events: trace.events,
   };
@@ -356,7 +360,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       }
       finalStatus = res.status;
     }
-  } else if (arm === "z3e" || arm === "z3e_wp") {
+  } else if (arm === "z3e" || arm === "z3e_wp" || arm === "z3e_v128") {
     let executedAny = false;
     for (const r of rects) {
       const c = clipRect(req, r);
@@ -445,8 +449,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   if (finalStatus === KWFEX_WINE_BLEND_OK && isRestart) {
     trace.sameRipRestarts++;
     trace.pendingFaultKeys.delete(faultKey);
-    trace.events.push({ phase: "same_rip_restart_commit", faultKey, variant: req.variant });
-  } else if (trace.events.length < 32) {
+    if (!quietEvents) trace.events.push({ phase: "same_rip_restart_commit", faultKey, variant: req.variant });
+  } else if (!quietEvents && trace.events.length < 32) {
     trace.events.push({ phase: "commit", status: finalStatus, variant: req.variant, numRects: req.numRects });
   }
   trace.totalDispatchMs += performance.now() - t0;
@@ -455,6 +459,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
 
 globalThis.__kwfexFastmemHost = {
   dispatch,
+  setQuietEvents: (v) => { quietEvents = Boolean(v); },
   snapshotAndReset: (label, path) => {
     writeReport(label, path);
     statsBaseline = disp.getStats();

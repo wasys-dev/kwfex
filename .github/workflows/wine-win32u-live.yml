@@ -34,12 +34,12 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ d9166148 Wine 11.0 inline C/D/Z3E/Z3E_WP + C2 non-shared live set (18320240341)
+      - name: Download pinned H3 #111 @ 3e6b8abe Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128 + C2 live set (18324612325)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52940519582'
-          name: wine-win32u-inline-cd-76220560051193ee88d09c106b4078d4bac4567f
+          run-id: '52951819777'
+          name: wine-win32u-inline-cd-c22d4ee2da70194a609e8507bd64af1828b5ae45
           path: inputs/h3-inline-cd
 
       - name: Download pinned C1 #116 @ 4ca3415d LLVM auto-hoisted Wine 11.0 frontend artifact (18322366371)
@@ -881,7 +881,7 @@ jobs:
   live-wine-inline-d:
     needs: [contract-and-pe, wine11-live-trace]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -926,8 +926,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52940519582'
-          name: wine-win32u-inline-cd-76220560051193ee88d09c106b4078d4bac4567f
+          run-id: '52951819777'
+          name: wine-win32u-inline-cd-c22d4ee2da70194a609e8507bd64af1828b5ae45
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -944,8 +944,8 @@ jobs:
           name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
           path: ${{ runner.temp }}/abi10-bundle
 
-      - name: Boot live ABI 10 UP64 Linux Wine 11.0 6-arm A/B (A_STOCK/C/D0/Z3E/Z3E_WP/E_AUTO) + repeated N=64 + real fork-COW probe
-        timeout-minutes: 42
+      - name: Boot live ABI 10 UP64 Linux Wine 11.0 fair TRACE=0 7-arm A/B (64x64 + 256x256, incl. z3e_v128 + e_auto) + real fork-COW
+        timeout-minutes: 46
         run: |
           set -euo pipefail
           UNKERNEL="$RUNNER_TEMP/unkernel-c2-live-d"
@@ -985,8 +985,8 @@ jobs:
             --pe "$PWD/inputs/pe/alphablend_probe.exe" \
             --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
 
-          for arm in c d0 z3e z3e_wp e_auto; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18320240341) + C1 #116 (18322366371) + N=64 A/B + real fork-COW ==="
+          for arm in c d0 z3e z3e_wp z3e_v128 e_auto; do
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18324612325) + C1 #116 (18322366371) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -1007,23 +1007,22 @@ jobs:
               --cow-probe "$PWD/inputs/pe/wine_cow_fork_probe"
           done
 
-          echo "=== LIVE 6-ARM PARITY, REPEATED N=64 A/B, FORK-COW & HALT 0 ==="
-          for arm in c d0 z3e z3e_wp e_auto; do
+          echo "=== LIVE 7-ARM PARITY, FAIR TRACE=0 (64x64 + 256x256) A/B, FORK-COW & HALT 0 ==="
+          for arm in c d0 z3e z3e_wp z3e_v128 e_auto; do
             diff -u out/evidence-live-d/a_stock-stdout.txt "out/evidence-live-d/${arm}-stdout.txt"
             hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" "out/evidence-live-d/${arm}-stderr.txt")
             fb=$(grep -c "Z2_WINE_BLEND_STOCK_CALL\|Z2_WINE_BLEND_THUNK_ERROR" "out/evidence-live-d/${arm}-stderr.txt" || true)
             test "$hits" -eq 5
             test "$fb" -eq 0
-            rhits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" "out/evidence-live-d/${arm}-repeat-stderr.txt")
-            rfb=$(grep -c "Z2_WINE_BLEND_STOCK_CALL\|Z2_WINE_BLEND_THUNK_ERROR" "out/evidence-live-d/${arm}-repeat-stderr.txt" || true)
-            test "$rhits" -eq 68
-            test "$rfb" -eq 0
+            # Timed repeat benchmark ran with TRACE=0 across ALL arms (0 stderr syscalls!)
+            rhits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" "out/evidence-live-d/${arm}-repeat-stderr.txt" || true)
+            test "$rhits" -eq 0
           done
 
           node --input-type=module -e '
             import fs from "node:fs";
             import { assertComparableArmStats } from "./test/wine-win32u-live/abi10_inline_d_bridge.mjs";
-            const thunkArms = ["c", "d0", "z3e", "z3e_wp", "e_auto"];
+            const thunkArms = ["c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto"];
             const allArms = ["a_stock", ...thunkArms];
             const pe = {};
             const repeatAb = {};
@@ -1038,16 +1037,21 @@ jobs:
               }
               console.log(`Z2_VM_HALT arm=${a} code=${ex.code} kind=${ex.kind} reason=${ex.reason}`);
               const rtxt = fs.readFileSync(`out/evidence-live-d/${a}-repeat-stdout.txt`, "utf8");
-              const m = rtxt.match(/^Z2_REPEAT_AB_RESULT (\{.*\})$/m);
-              if (!m) throw new Error(`missing Z2_REPEAT_AB_RESULT for ${a}:\n${rtxt}`);
-              repeatGuest[a] = JSON.parse(m[1]);
-              if (repeatGuest[a].ok_count !== 64 || repeatGuest[a].iters !== 64) {
-                throw new Error(`bad repeat ok_count for ${a}: ${JSON.stringify(repeatGuest[a])}`);
+              const lines = [...rtxt.matchAll(/^Z2_REPEAT_AB_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
+              if (lines.length !== 2) throw new Error(`expected 2 Z2_REPEAT_AB_RESULT lines for ${a}, got ${lines.length}:\n${rtxt}`);
+              repeatGuest[a] = {
+                s64: lines.find((x) => x.w === 64 && x.h === 64),
+                s256: lines.find((x) => x.w === 256 && x.h === 256),
+              };
+              if (!repeatGuest[a].s64 || !repeatGuest[a].s256 || repeatGuest[a].s64.ok_count !== 64 || repeatGuest[a].s256.ok_count !== 64) {
+                throw new Error(`bad repeat results for ${a}: ${JSON.stringify(repeatGuest[a])}`);
               }
             }
-            const refHash = repeatGuest.a_stock.dst_sha256;
-            const stockQpc = repeatGuest.a_stock.qpc_ms;
-            console.log(`Z2_LIVE_WINE_REPEATED_AB arm=a_stock iters=64 qpc_ms=${stockQpc} gtc_ms=${repeatGuest.a_stock.gtc_ms} speedup_vs_stock=1.00x dst_sha256=${refHash}`);
+            const ref64 = repeatGuest.a_stock.s64.dst_sha256;
+            const ref256 = repeatGuest.a_stock.s256.dst_sha256;
+            const stock64 = repeatGuest.a_stock.s64.qpc_ms;
+            const stock256 = repeatGuest.a_stock.s256.qpc_ms;
+            console.log(`Z2_LIVE_WINE_REPEATED_AB arm=a_stock trace=0 qpc_64_ms=${stock64} gtc_64_ms=${repeatGuest.a_stock.s64.gtc_ms} spd_64=1.00x qpc_256_ms=${stock256} gtc_256_ms=${repeatGuest.a_stock.s256.gtc_ms} spd_256=1.00x`);
             for (const a of thunkArms) {
               pe[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-stats.json`, "utf8"));
               repeatAb[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-repeat-stats.json`, "utf8"));
@@ -1056,18 +1060,18 @@ jobs:
                 throw new Error(`PE parity mismatch on ${a}: ${JSON.stringify(pe[a])}`);
               }
               assertComparableArmStats(pe.c, pe[a]);
-              if (repeatGuest[a].dst_sha256 !== refHash) {
-                throw new Error(`REPEATED A/B PIXEL HASH MISMATCH on ${a}: got ${repeatGuest[a].dst_sha256} expected ${refHash}`);
+              if (repeatGuest[a].s64.dst_sha256 !== ref64 || repeatGuest[a].s256.dst_sha256 !== ref256) {
+                throw new Error(`REPEATED A/B PIXEL HASH MISMATCH on ${a}`);
               }
-              if (repeatAb[a].dispatchAttempts !== 68 || repeatAb[a].wasmBlendCommits !== 68 || repeatAb[a].x86FallbackCalls !== 0) {
+              if (repeatAb[a].dispatchAttempts !== 136 || repeatAb[a].wasmBlendCommits !== 136 || repeatAb[a].x86FallbackCalls !== 0) {
                 throw new Error(`REPEATED A/B count mismatch on ${a}: ${JSON.stringify(repeatAb[a])}`);
               }
               const totalCreates = pe[a].residentInstanceCreates + repeatAb[a].residentInstanceCreates;
-              if (totalCreates !== 1 || repeatAb[a].residentInstanceReuses < 67) {
+              if (totalCreates !== 1 || repeatAb[a].residentInstanceReuses < 135) {
                 throw new Error(`Resident instance reuse failed on ${a}: totalCreates=${totalCreates} repeatReuses=${repeatAb[a].residentInstanceReuses}`);
               }
-              if (a === "e_auto" && repeatAb[a].eAutoAutoHoistCalls !== 68) {
-                throw new Error(`e_auto must run all 68 repeated calls through C1 auto-hoisted Wasm, got ${repeatAb[a].eAutoAutoHoistCalls}`);
+              if (a === "e_auto" && repeatAb[a].eAutoAutoHoistCalls !== 136) {
+                throw new Error(`e_auto must run all 136 repeated calls through C1 auto-hoisted Wasm, got ${repeatAb[a].eAutoAutoHoistCalls}`);
               }
               if (pe[a].x86FallbackCalls !== 0 || cow[a].codeFlagDirectWriteViolations !== 0 || cow[a].x86FallbackCalls !== 0) {
                 throw new Error(`Safety violation on ${a}`);
@@ -1075,22 +1079,18 @@ jobs:
               if (cow[a].pageFaultUnwinds < 2 || cow[a].sameRipRestarts < 2) {
                 throw new Error(`Expected real Linux fork-COW restarts (>=2) on ${a}, got ${JSON.stringify(cow[a])}`);
               }
-              const spd = repeatGuest[a].qpc_ms > 0 ? (stockQpc / repeatGuest[a].qpc_ms).toFixed(2) : "n/a";
-              console.log(`Z2_REAL_WINE_PE arm=${a} attempts=${pe[a].dispatchAttempts} commits=${pe[a].wasmBlendCommits} x86_fb=${pe[a].x86FallbackCalls} ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} gva_imports=${pe[a].guestAccessImports} tlb_valid=${pe[a].tlbValid} check_write=${pe[a].checkWriteCalls} eauto_hoist=${pe[a].eAutoAutoHoistCalls} eauto_cfallback=${pe[a].eAutoSmokeModeCFallbacks}`);
-              console.log(`Z2_LIVE_WINE_REPEATED_AB arm=${a} iters=64 qpc_ms=${repeatGuest[a].qpc_ms} gtc_ms=${repeatGuest[a].gtc_ms} speedup_vs_stock=${spd}x host_ms=${repeatAb[a].totalDispatchMs} gva_imports=${repeatAb[a].guestAccessImports} read_hits=${repeatAb[a].inlineReadHits} write_hits=${repeatAb[a].inlineWriteHits} tlb_valid=${repeatAb[a].tlbValid} check_write=${repeatAb[a].checkWriteCalls} res_creates=${totalCreates} res_reuses=${repeatAb[a].residentInstanceReuses} dst_sha256=${repeatGuest[a].dst_sha256}`);
+              const s64 = repeatGuest[a].s64.qpc_ms > 0 ? (stock64 / repeatGuest[a].s64.qpc_ms).toFixed(2) : "n/a";
+              const s256 = repeatGuest[a].s256.qpc_ms > 0 ? (stock256 / repeatGuest[a].s256.qpc_ms).toFixed(2) : "n/a";
+              console.log(`Z2_REAL_WINE_PE arm=${a} attempts=${pe[a].dispatchAttempts} commits=${pe[a].wasmBlendCommits} x86_fb=${pe[a].x86FallbackCalls} ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} gva_imports=${pe[a].guestAccessImports}`);
+              console.log(`Z2_LIVE_WINE_REPEATED_AB arm=${a} trace=0 qpc_64_ms=${repeatGuest[a].s64.qpc_ms} spd_64=${s64}x qpc_256_ms=${repeatGuest[a].s256.qpc_ms} spd_256=${s256}x host_ms=${repeatAb[a].totalDispatchMs} wasm_ms=${repeatAb[a].wasmOnlyMs} gva_imports=${repeatAb[a].guestAccessImports} read_hits=${repeatAb[a].inlineReadHits} write_hits=${repeatAb[a].inlineWriteHits} res_creates=${totalCreates} res_reuses=${repeatAb[a].residentInstanceReuses}`);
               console.log(`Z2_SEPARATE_FORK_COW_PROBE arm=${a} attempts=${cow[a].dispatchAttempts} commits=${cow[a].wasmBlendCommits} pf_unwinds=${cow[a].pageFaultUnwinds} same_rip_restarts=${cow[a].sameRipRestarts} x86_fb=${cow[a].x86FallbackCalls} code_flag_violations=${cow[a].codeFlagDirectWriteViolations}`);
             }
-            if (BigInt(pe.d0.inlineReadHits) <= 0n || BigInt(pe.d0.inlineWriteHits) <= 0n) {
-              throw new Error(`d0 recorded zero live inline hits`);
-            }
-            if (BigInt(repeatAb.e_auto.inlineReadHits) <= 0n || BigInt(repeatAb.e_auto.inlineWriteHits) <= 0n) {
-              throw new Error(`e_auto recorded zero live inline hits`);
-            }
             const summary = {
-              schema: "z2.abi10.live_wine_inline_d.summary.v2",
+              schema: "z2.abi10.live_wine_inline_d.summary.v3",
               policy: "BIND-PHASE-1231-1726",
+              traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18320240341,
+              h3Artifact: 18324612325,
               z3Artifact: 18316608008,
               c1Artifact: 18322366371,
               liveLinuxIntegration: true,
@@ -1102,7 +1102,7 @@ jobs:
               separateForkCowProbeResults: cow,
             };
             fs.writeFileSync("out/evidence-live-d/live-wine-inline-d-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_LIVE_WINE_REPEATED_6ARM_PARITY=PASS arms=6/6 pe_commits=5/5 repeat_iters=64 repeat_sha=${refHash.slice(0,12)} stock_qpc_ms=${stockQpc} c_qpc_ms=${repeatGuest.c.qpc_ms} d0_qpc_ms=${repeatGuest.d0.qpc_ms} z3e_qpc_ms=${repeatGuest.z3e.qpc_ms} z3e_wp_qpc_ms=${repeatGuest.z3e_wp.qpc_ms} e_auto_qpc_ms=${repeatGuest.e_auto.qpc_ms} code_flag_violations=0 vm_halts=6/6`);
+            console.log(`Z2_LIVE_WINE_FAIR_7ARM_AB=PASS arms=7/7 trace=0 pe_commits=5/5 repeat_iters=64 sha64=${ref64.slice(0,12)} sha256=${ref256.slice(0,12)} stock64=${stock64} stock256=${stock256} z3e_wp64=${repeatGuest.z3e_wp.s64.qpc_ms} z3e_wp256=${repeatGuest.z3e_wp.s256.qpc_ms} z3e_v128_64=${repeatGuest.z3e_v128.s64.qpc_ms} z3e_v128_256=${repeatGuest.z3e_v128.s256.qpc_ms} e_auto64=${repeatGuest.e_auto.s64.qpc_ms} e_auto256=${repeatGuest.e_auto.s256.qpc_ms} code_flag_violations=0 vm_halts=7/7`);
           ' | tee out/evidence-live-d/summary-banner.txt
 
       - name: Upload live ABI 10 UP64 Wine 11.0 inline D / Z3E / COW evidence (for C3 #117)

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MIT
- * Controlled repeated-iteration real Windows PE AlphaBlend A/B benchmark:
- *   - Real 64x64 top-down 32-bpp BI_RGB DIB sections (dst & src).
+ * Fair, TRACE=0 repeated-iteration real Windows PE AlphaBlend A/B benchmark:
+ *   - Runs BOTH 64x64 (small-rect break-even) AND 256x256 (typical HUD/UI surface)
+ *     top-down 32-bpp BI_RGB DIB sections with warmup=4 + iters=64 each!
  *   - BLENDFUNCTION = { AC_SRC_OVER(0), 0, SourceConstantAlpha=220, AlphaFormat=0 }
  *     — exact match to C1 #116 @ 4ca3415d's auto-hoisted kwfex_wine_blend_8888!
- *   - Runs warmup=4 + iters=64 timed calls of real GdiAlphaBlend + GdiFlush,
- *     measuring guest-side QueryPerformanceCounter & GetTickCount64 around the
+ *   - Measures guest-side QueryPerformanceCounter & GetTickCount64 around the
  *     EXACT same N=64 calls across ALL arms (including a_stock pure kwemu!).
- *   - Emits final dst SHA-256 so CI verifies bit-exact pixel parity across all 6 arms.
+ *   - Emits final dst SHA-256 per size so CI verifies bit-exact parity on all 7 arms.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -90,8 +90,7 @@ static HBITMAP create_dib32(HDC dc, int w, int h, uint32_t **bits_out) {
     return bmp;
 }
 
-int main(void) {
-    const int W = 64, H = 64, WARMUP = 4, ITERS = 64;
+static int run_size(int W, int H, int WARMUP, int ITERS, const char *label) {
     const size_t N = (size_t)W * (size_t)H;
     HDC dst_dc = CreateCompatibleDC(NULL);
     HDC src_dc = CreateCompatibleDC(NULL);
@@ -108,9 +107,9 @@ int main(void) {
     for (size_t i = 0; i < N; ++i) {
         uint32_t x = (uint32_t)(i % (size_t)W);
         uint32_t y = (uint32_t)(i / (size_t)W);
-        dpx[i] = 0xff000000u | ((x * 4u) << 16) | ((y * 4u) << 8) | ((x ^ y) * 3u & 0xffu);
+        dpx[i] = 0xff000000u | (((x * 4u) & 0xffu) << 16) | (((y * 4u) & 0xffu) << 8) | (((x ^ y) * 3u) & 0xffu);
         uint32_t sa = (uint32_t)((x * 3u + y * 5u + 17u) & 0xffu);
-        spx[i] = (sa << 24) | (((x * 5u) & 0xffu) << 16) | (((y * 3u) & 0xffu) << 8) | ((x + y) * 2u & 0xffu);
+        spx[i] = (sa << 24) | (((x * 5u) & 0xffu) << 16) | (((y * 3u) & 0xffu) << 8) | (((x + y) * 2u) & 0xffu);
     }
 
     BLENDFUNCTION bf;
@@ -147,8 +146,8 @@ int main(void) {
     char hex[65];
     sha_hex(&sc, hex);
 
-    printf("Z2_REPEAT_AB_RESULT {\"case\":\"repeat_64x64_bi_rgb_sca220_af0\",\"warmup\":%d,\"iters\":%d,\"ok_count\":%d,\"qpc_ms\":%.4f,\"gtc_ms\":%.4f,\"dst_sha256\":\"%s\"}\n",
-           WARMUP, ITERS, ok_count, qpc_ms, gtc_ms, hex);
+    printf("Z2_REPEAT_AB_RESULT {\"case\":\"%s\",\"w\":%d,\"h\":%d,\"warmup\":%d,\"iters\":%d,\"ok_count\":%d,\"qpc_ms\":%.4f,\"gtc_ms\":%.4f,\"dst_sha256\":\"%s\"}\n",
+           label, W, H, WARMUP, ITERS, ok_count, qpc_ms, gtc_ms, hex);
     fflush(stdout);
 
     SelectObject(dst_dc, old_d);
@@ -157,8 +156,15 @@ int main(void) {
     DeleteObject(src_bmp);
     DeleteDC(dst_dc);
     DeleteDC(src_dc);
-    if (ok_count != ITERS) return 5;
-    printf("Z2_ALPHABLEND_REPEAT_PASS iters=%d\n", ITERS);
+    return (ok_count == ITERS) ? 0 : 5;
+}
+
+int main(void) {
+    int rc = run_size(64, 64, 4, 64, "repeat_64x64_bi_rgb_sca220_af0");
+    if (rc != 0) return rc;
+    rc = run_size(256, 256, 4, 64, "repeat_256x256_bi_rgb_sca220_af0");
+    if (rc != 0) return rc;
+    printf("Z2_ALPHABLEND_REPEAT_PASS cases=2 iters=64\n");
     fflush(stdout);
     return 0;
 }

@@ -361,6 +361,7 @@ export function attestC2V11Module(wasmBytes, { profile, expectedMemory = null, r
     hasStatsExport: parsed.exportedNames.has("kwfex_inline_stats"),
     hasCheckWriteImport: funcSet.has("kwfex_guestva.check_write"),
     hasZ3EBlend8888: parsed.exportedNames.has("kwfex_z3e_blend_8888"),
+    hasZ3EBlend8888V128: parsed.exportedNames.has("kwfex_z3e_blend_8888_v128"),
     hasZ3EBlend32: parsed.exportedNames.has("kwfex_z3e_blend_32"),
     hasEAutoBlend8888: parsed.exportedNames.has("kwfex_wine_blend_8888"),
     hasEAutoBlend32: parsed.exportedNames.has("kwfex_wine_blend_32"),
@@ -471,6 +472,7 @@ export function createWineInlineDDispatcher({
   flavor = "wine11_wow64",
   liveKernelAttested = false,
   residentInstance = false,
+  preferZ3EV128 = false,
 }) {
   assert.ok(mode === "c" || mode === "d" || mode === "z3e" || mode === "e_auto", `invalid mode: ${mode}`);
   assert.ok(profile === "up32" || profile === "up64", `invalid profile: ${profile}`);
@@ -511,6 +513,7 @@ export function createWineInlineDDispatcher({
     codeSlowWrites: 0n,
     crossPageOps: 0n,
     overflowFaults: 0n,
+    wasmOnlyMs: 0,
   };
 
   // Resident instance state (ONLY active synchronously inside dispatchBlend!)
@@ -645,6 +648,7 @@ export function createWineInlineDDispatcher({
 
       // Z3 #115 @ 436fe21a (18316608008) / H3 #111 @ 85d96ad9 (18316583388):
       // bind validated TLB bases once per dispatch when exported (always unbound in finally!).
+      const wasmT0 = performance.now();
       const canBindTlb =
         requireModeD &&
         typeof ex.kwfex_inline_bind_tlb === "function" &&
@@ -711,7 +715,11 @@ export function createWineInlineDDispatcher({
               z3eArgs.alphaFmt & 0xff,
             ) | 0;
           } else {
-            status = ex.kwfex_z3e_blend_8888(
+            const blend8888Fn =
+              preferZ3EV128 && typeof ex.kwfex_z3e_blend_8888_v128 === "function"
+                ? ex.kwfex_z3e_blend_8888_v128
+                : ex.kwfex_z3e_blend_8888;
+            status = blend8888Fn(
               u64(dstBitsVa),
               u64(srcBitsVa),
               z3eArgs.w | 0,
@@ -735,6 +743,7 @@ export function createWineInlineDDispatcher({
         }
       } finally {
         if (canBindTlb) ex.kwfex_inline_unbind_tlb();
+        stats.wasmOnlyMs += performance.now() - wasmT0;
       }
 
       const gvaFault = typeof ex.kwfex_guestva_fault_code === "function" ? ex.kwfex_guestva_fault_code() >>> 0 : 0;
