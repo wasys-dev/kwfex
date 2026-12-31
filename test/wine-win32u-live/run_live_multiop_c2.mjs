@@ -114,7 +114,7 @@ try {
   ].join("\n"), { user: "root", timeout: 90 });
   if (prep.code !== 0) throw new Error(`multiop prep failed for ${arm}: code=${prep.code}\n${prep.out}\n${prep.err}`);
 
-  const wineEnv = [
+  const envHeader = [
     "set -euo pipefail",
     "export PATH=/opt/wine/wow64/bin:$PATH",
     "export WINEARCH=win64",
@@ -123,27 +123,46 @@ try {
     "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
   ];
   if (arm !== "m_stock") {
-    wineEnv.push(
+    envHeader.push(
       "unset KWFEX_WINE_DIB_BLEND_TRACE || true",
       "export KWFEX_WINE_DIB_MULTIOP=1",
       "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/z2-mo/provider.so",
     );
   }
-  wineEnv.push(
+  // Phase 1: Wine / desktop startup warm-up inside persistent wineserver (-p60).
+  const initCmd = [
+    ...envHeader,
     "if [ -d \"$HOME/.kw-wine/wow64\" ] && [ ! -e \"$WINEPREFIX\" ]; then cp -a \"$HOME/.kw-wine/wow64\" \"$WINEPREFIX\"; fi",
+    "wineserver -p60 >/dev/null 2>&1 || true",
+    "wine /mnt/z2/gdi_multiop_repeat_probe.exe --init-only",
+  ];
+  const ir = await runCmd(initCmd.join("\n"), { user: "user", timeout: timeoutSecs });
+  writeFileSync(join(outDir, `${arm}-startup-stdout.txt`), ir.out);
+  writeFileSync(join(outDir, `${arm}-startup-stderr.txt`), ir.err);
+  if (ir.code !== 0 || !ir.out.includes("Z2_MULTIOP_INIT_ONLY=PASS")) {
+    throw new Error(`gdi_multiop_repeat_probe --init-only failed for ${arm}: code=${ir.code}\n${ir.out}\n${ir.err}`);
+  }
+  if (arm !== "m_stock") {
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_startup`, join(outDir, `${arm}-startup-stats.json`));
+  }
+  console.log(`Z2_MULTIOP_STARTUP_INIT=PASS arm=${arm} ms=${ir.ms}`);
+
+  // Phase 2: Pure timed/warmup probe run (strictly isolated probePerOp!).
+  const probeCmd = [
+    ...envHeader,
     "wine /mnt/z2/gdi_multiop_repeat_probe.exe",
     "rc=$?",
     "wineserver -k || true",
     "exit $rc",
-  );
-  const mr = await runCmd(wineEnv.join("\n"), { user: "user", timeout: timeoutSecs });
+  ];
+  const mr = await runCmd(probeCmd.join("\n"), { user: "user", timeout: timeoutSecs });
   writeFileSync(join(outDir, `${arm}-stdout.txt`), mr.out);
   writeFileSync(join(outDir, `${arm}-stderr.txt`), mr.err);
   if (mr.code !== 0 || !mr.out.includes("Z2_MULTIOP_PROBE_PASS cases=14")) {
     throw new Error(`gdi_multiop_repeat_probe failed for ${arm}: code=${mr.code}\n${mr.out}\n${mr.err}`);
   }
   if (arm !== "m_stock") {
-    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_pe`, join(outDir, `${arm}-stats.json`));
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_probe`, join(outDir, `${arm}-stats.json`));
   }
   console.log(`Z2_MULTIOP_WINE_RUN=PASS arm=${arm} ms=${mr.ms}`);
 

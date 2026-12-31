@@ -206,6 +206,18 @@ try {
     }
     globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_cow_probe`, join(outDir, `${arm}-cow-stats.json`));
     console.log(`Z2_C2_COW_PROBE=PASS arm=${arm} ms=${cr.ms}`);
+
+    // 4. For e_auto / e_auto_simd, ALSO prove real Linux fork-COW executed by the
+    //    PRIMARY auto-hoisted Wasm module itself (sca=220, af=0, fallback_commits=0)!
+    if (arm === "e_auto" || arm === "e_auto_simd") {
+      const er = await runCmd("/tmp/z2-c2/cow_probe --e-auto-only", { user: "user", timeout: 60 });
+      writeFileSync(join(outDir, `${arm}-eauto-cow-probe.log`), `code=${er.code}\n---stdout---\n${er.out}\n---stderr---\n${er.err}\n`);
+      if (er.code !== 0 || !er.out.includes("Z2_LIVE_E_AUTO_COW_FORK_PASS=1")) {
+        throw new Error(`wine_cow_fork_probe --e-auto-only failed for ${arm}: code=${er.code}\n${er.out}\n${er.err}`);
+      }
+      globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_eauto_primary_cow`, join(outDir, `${arm}-eauto-cow-stats.json`));
+      console.log(`Z2_C2_EAUTO_PRIMARY_COW_PROBE=PASS arm=${arm} ms=${er.ms}`);
+    }
   }
 } finally {
   if (overlayWin32u) {

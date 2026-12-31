@@ -247,7 +247,21 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--init-only") == 0) {
+        /* Warm Wine GDI / explorer desktop startup inside persistent wineserver
+         * so startup StretchBlt/copy_rect calls are attributed strictly to
+         * startupPerOp, never mixed into probePerOp (GDI-ATTRIBUTION-0101-0030). */
+        HDC screen = GetDC(NULL);
+        HDC mem = CreateCompatibleDC(NULL);
+        if (mem) DeleteDC(mem);
+        if (screen) ReleaseDC(NULL, screen);
+        GdiFlush();
+        Sleep(100);
+        printf("Z2_MULTIOP_INIT_ONLY=PASS\n");
+        fflush(stdout);
+        return 0;
+    }
     int rc = run_size(64, 64, 4, 64);
     if (rc != 0) return rc;
     rc = run_size(256, 256, 4, 64);

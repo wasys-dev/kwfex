@@ -1047,6 +1047,7 @@ jobs:
             const repeatAb = {};
             const repeatGuest = {};
             const cow = {};
+            const eautoCow = {};
             const vmHaltTuples = {};
             for (const a of allArms) {
               const ex = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-exit.json`, "utf8"));
@@ -1108,6 +1109,23 @@ jobs:
                 if (cow[a].liveWineModeDAccepted !== false || cow[a].primaryModule.wasmBlendCommits !== 0 || cow[a].checkedModeCFallback.wasmBlendCommits !== 2) {
                   throw new Error(`${a} fork_cow_probe must honestly report checked Mode C fallback (2/2): ${JSON.stringify(cow[a])}`);
                 }
+                // GDI-ATTRIBUTION-0101-0030: ALSO prove real Linux fork-COW handled directly by the
+                // PRIMARY e_auto / e_auto_simd module itself (sca=220, af=0, fallback_commits=0)!
+                eautoCow[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-eauto-cow-stats.json`, "utf8"));
+                const ec = eautoCow[a];
+                if (
+                  ec.primaryModule.wasmBlendCommits !== 1 ||
+                  ec.checkedModeCFallback.wasmBlendCommits !== 0 ||
+                  ec.liveWineModeDAccepted !== true ||
+                  ec.pageFaultUnwinds < 1 ||
+                  ec.sameRipRestarts < 1 ||
+                  ec.x86FallbackCalls !== 0 ||
+                  ec.codeFlagDirectWriteViolations !== 0
+                ) {
+                  throw new Error(`${a} primary fork-COW check failed: ${JSON.stringify(ec)}`);
+                }
+                const ecTag = a === "e_auto_simd" ? "Z2_E_AUTO_SIMD_PRIMARY_COW" : "Z2_E_AUTO_PRIMARY_COW";
+                console.log(`${ecTag}=PASS primary_commits=${ec.primaryModule.wasmBlendCommits} fallback_commits=${ec.checkedModeCFallback.wasmBlendCommits} live_d_accepted=${ec.liveWineModeDAccepted} pf_unwinds=${ec.pageFaultUnwinds} same_rip_restarts=${ec.sameRipRestarts} parent_intact=1 pixel_exact=1 x86_fb=${ec.x86FallbackCalls} code_flag_violations=${ec.codeFlagDirectWriteViolations}`);
               } else {
                 if (pe[a].liveWineModeDAccepted !== true || repeatAb[a].liveWineModeDAccepted !== true || pe[a].checkedModeCFallback !== null) {
                   throw new Error(`Inline arm ${a} missing observed inline hits or unexpected fallback: pe=${pe[a].liveWineModeDAccepted} rep=${repeatAb[a].liveWineModeDAccepted}`);
@@ -1174,6 +1192,7 @@ jobs:
               repeatedAbGuestResults: repeatGuest,
               repeatedAbHostResults: repeatAb,
               separateForkCowProbeResults: cow,
+              separateEAutoPrimaryCowProbeResults: eautoCow,
             };
             fs.writeFileSync("out/evidence-live-d/live-wine-inline-d-summary.json", JSON.stringify(summary, null, 2) + "\n");
             console.log(`Z2_LIVE_WINE_FAIR_8ARM_AB=PASS policy=PROTON-COUNTERS-1231-2037 arms=8/8 trace=0 pe_commits=5/5 repeat_iters=64 sha64=${ref64.slice(0,12)} sha256=${ref256.slice(0,12)} stock64=${stock64} stock256=${stock256} z3e_wp64=${repeatGuest.z3e_wp.s64.qpc_ms} z3e_wp256=${repeatGuest.z3e_wp.s256.qpc_ms} z3e_v128_64=${repeatGuest.z3e_v128.s64.qpc_ms} z3e_v128_256=${repeatGuest.z3e_v128.s256.qpc_ms} e_auto64=${repeatGuest.e_auto.s64.qpc_ms} e_auto256=${repeatGuest.e_auto.s256.qpc_ms} e_auto_simd64=${repeatGuest.e_auto_simd.s64.qpc_ms} e_auto_simd256=${repeatGuest.e_auto_simd.s256.qpc_ms} code_flag_violations=0 vm_halts=8/8`);
@@ -1549,20 +1568,37 @@ jobs:
               rows.push({ op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, multi_ms: c.qpc_ms, speedup: `${spd}x`, sha: b.dst_sha256.slice(0, 12) });
               console.log(`Z2_MULTIOP_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} multi_ms=${c.qpc_ms} spd=${spd}x sha=${b.dst_sha256.slice(0,12)}`);
             }
+            const startup = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-startup-stats.json", "utf8"));
             const pe = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-stats.json", "utf8"));
             const cow = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-cow-stats.json", "utf8"));
             if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed") throw new Error(`WINE-METRICS-1231-1918 fail: ${JSON.stringify(pe)}`);
-            // 952 timed/warmup draws + ~365 Wine startup DIB calls = 1317 (9.0x below pre-guard 11,843)
-            if (pe.residentInstanceCreates !== 1 || pe.residentInstanceReuses > 2000) throw new Error(`expected single resident instance with <=2000 reuses (no 1-row StretchBlt traps!), got creates=${pe.residentInstanceCreates} reuses=${pe.residentInstanceReuses}`);
-            // blend_8888 (BI_RGB -> funcs_8888) and blend_32 (BI_BITFIELDS BGRX -> funcs_32) run exact 136 draws each.
-            // stretch_blit_32 runs 136 probe draws (2*(4+64)) + 1 Wine startup StretchBlt = 137.
-            if (!pe.perOp.blend_8888 || pe.perOp.blend_8888.commits !== 136 || !pe.perOp.blend_32 || pe.perOp.blend_32.commits !== 136 || !pe.perOp.stretch_blit_32 || pe.perOp.stretch_blit_32.commits < 136 || pe.perOp.stretch_blit_32.commits > 140) throw new Error(`expected blend_8888=136, blend_32=136, stretch_blit_32 in [136,140] in unified module: ${JSON.stringify(pe.perOp)}`);
+            // GDI-ATTRIBUTION-0101-0030: strict startup vs probe phase separation.
+            const totalCreates = startup.residentInstanceCreates + pe.residentInstanceCreates;
+            const totalReuses = startup.residentInstanceReuses + pe.residentInstanceReuses;
+            if (totalCreates !== 1 || totalReuses > 2000) throw new Error(`expected single resident instance with <=2000 total reuses, got creates=${totalCreates} reuses=${totalReuses}`);
+            console.log(`Z2_MULTIOP_STARTUP_PEROP=${JSON.stringify(startup.perOp)}`);
+            console.log(`Z2_MULTIOP_PROBE_PEROP=${JSON.stringify(pe.perOp)}`);
+            const exactProbeExpect = {
+              blend_8888: 136,
+              blend_32: 136,
+              solid_rects_32: 136,
+              rop_xor_32: 136,
+              copy_rect_32: 136,
+              copy_rect_32_memmove: 272,
+              stretch_blit_32: 136,
+            };
+            for (const [opName, expCommits] of Object.entries(exactProbeExpect)) {
+              const got = pe.perOp[opName]?.commits ?? -1;
+              if (got !== expCommits) {
+                throw new Error(`GDI-ATTRIBUTION-0101-0030 exact probePerOp mismatch for ${opName}: expected=${expCommits} got=${got} startupPerOp=${JSON.stringify(startup.perOp)} probePerOp=${JSON.stringify(pe.perOp)}`);
+              }
+            }
             if (pe.copyAccounting.metadataCopyBytes <= 0 || cow.copyAccounting.metadataCopyBytes <= 0) throw new Error("PROTON-COUNTERS-1231-2037 missing measured copy bytes");
             if (pe.x86FallbackCalls !== 0 || cow.x86FallbackCalls !== 0) throw new Error("x86 fallback violation");
             if (cow.pageFaultUnwinds < 2 || cow.sameRipRestarts < 2) throw new Error(`expected multiop fork-COW restarts >= 2, got ${JSON.stringify(cow)}`);
-            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v3", policy: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18339711677, rows, peStats: pe, cowStats: cow };
+            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v4", policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18339711677, rows, startupPerOp: startup.perOp, probePerOp: pe.perOp, startupStats: startup, peStats: pe, cowStats: cow };
             fs.writeFileSync("out/evidence-multiop/live-wine-multiop-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_LIVE_WINE_MULTIOP_GDI=PASS cases=14/14 res_creates=${pe.residentInstanceCreates} res_reuses=${pe.residentInstanceReuses} pixel_staging_bytes=${pe.copyAccounting.pixelStagingBytes} metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
+            console.log(`Z2_LIVE_WINE_MULTIOP_GDI=PASS cases=14/14 startup_reuses=${startup.residentInstanceReuses} probe_reuses=${pe.residentInstanceReuses} res_creates=${totalCreates} res_reuses=${totalReuses} pixel_staging_bytes=${pe.copyAccounting.pixelStagingBytes} metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
           ' | tee out/evidence-multiop/summary-banner.txt
 
       - name: Upload live multi-op GDI evidence
