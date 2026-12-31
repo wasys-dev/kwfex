@@ -2,6 +2,8 @@
 // C/LLVM GuestVA provenance and scalar lowering frontend.
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/IRBuilder.h"
@@ -272,6 +274,7 @@ struct PageSliceLoop {
   Argument *Count = nullptr;
   Value *Scalar = nullptr;
   bool ReadWrite = false;
+  bool SignedIndex = false;
 };
 
 bool isI32Scalar(Value *V) {
@@ -279,7 +282,7 @@ bool isI32Scalar(Value *V) {
          (isa<Argument>(V) || isa<ConstantInt>(V));
 }
 
-bool matchPageSliceLoop(Function &F, PageSliceLoop &Out) {
+bool matchUnrotatedPageSliceLoop(Function &F, PageSliceLoop &Out) {
   Out = PageSliceLoop{};
   if (!F.getReturnType()->isVoidTy()) return false;
   SmallVector<BasicBlock *, 8> Blocks;
@@ -401,6 +404,7 @@ bool matchPageSliceLoop(Function &F, PageSliceLoop &Out) {
   Out.Dst = DstArg;
   Out.Count = Count;
   Out.ReadWrite = !GuestLoads.empty();
+  Out.SignedIndex = false;
   if (!Out.ReadWrite) {
     if (!isI32Scalar(GuestStores[0]->getValueOperand())) return false;
     Out.Scalar = GuestStores[0]->getValueOperand();
@@ -442,6 +446,394 @@ bool matchPageSliceLoop(Function &F, PageSliceLoop &Out) {
   }
   if (F.arg_size() != (Out.ReadWrite ? 4u : 3u)) return false;
   return true;
+}
+
+bool isCountValue(Value *V, Argument *Count, unsigned Width) {
+  if (!V || !Count) return false;
+  if (V == Count && V->getType()->getIntegerBitWidth() == Width) return true;
+  auto *Ext = dyn_cast<ZExtInst>(V);
+  return Ext && Ext->getOperand(0) == Count &&
+         Ext->getType()->isIntegerTy(Width);
+}
+
+bool isZeroGuard(Value *Condition, Argument *&Count, bool &BodyOnTrue) {
+  auto *Cmp = dyn_cast<ICmpInst>(Condition);
+  if (!Cmp) return false;
+  if (Cmp->getPredicate() != ICmpInst::ICMP_EQ &&
+      Cmp->getPredicate() != ICmpInst::ICMP_NE) return false;
+  Value *Candidate = Cmp->getOperand(0);
+  auto *Zero = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+  if (!Zero || !Zero->isZero()) {
+    Candidate = Cmp->getOperand(1);
+    Zero = dyn_cast<ConstantInt>(Cmp->getOperand(0));
+  }
+  auto *Arg = dyn_cast<Argument>(Candidate);
+  if (!Zero || !Zero->isZero() || !Arg || !Arg->getType()->isIntegerTy(32))
+    return false;
+  Count = Arg;
+  BodyOnTrue = Cmp->getPredicate() == ICmpInst::ICMP_NE;
+  return true;
+}
+
+bool matchRotatedPageSliceLoop(Function &F, PageSliceLoop &Out,
+                               std::string &Reason) {
+  SmallVector<BasicBlock *, 8> Blocks;
+  for (BasicBlock &BB : F) Blocks.push_back(&BB);
+  if (Blocks.size() != 3) {
+    Reason = "rotated_loop_requires_three_blocks";
+    return false;
+  }
+
+  BasicBlock *Exit = nullptr;
+  for (BasicBlock *BB : Blocks)
+    if (isa<ReturnInst>(BB->getTerminator())) {
+      if (Exit) {
+        Reason = "multiple_return_blocks";
+        return false;
+      }
+      Exit = BB;
+    }
+  if (!Exit || !F.getReturnType()->isVoidTy()) {
+    Reason = "no_single_void_exit";
+    return false;
+  }
+
+  BasicBlock *Preheader = nullptr;
+  BasicBlock *Body = nullptr;
+  Argument *Count = nullptr;
+  for (BasicBlock *BB : Blocks) {
+    if (BB == Exit) continue;
+    auto *Branch = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!Branch || !Branch->isConditional()) continue;
+    Argument *GuardCount = nullptr;
+    bool BodyOnTrue = false;
+    if (isZeroGuard(Branch->getCondition(), GuardCount, BodyOnTrue)) {
+      BasicBlock *CandidateBody = Branch->getSuccessor(BodyOnTrue ? 0 : 1);
+      BasicBlock *CandidateExit = Branch->getSuccessor(BodyOnTrue ? 1 : 0);
+      if (CandidateBody != Exit && CandidateExit == Exit &&
+          CandidateBody != BB) {
+        Preheader = BB;
+        Body = CandidateBody;
+        Count = GuardCount;
+      }
+      break;
+    }
+  }
+  if (!Preheader || !Body || !Count) {
+    Reason = "missing_count_zero_entry_guard";
+    return false;
+  }
+
+  auto *Latch = dyn_cast<BranchInst>(Body->getTerminator());
+  if (!Latch || !Latch->isConditional() ||
+      !((Latch->getSuccessor(0) == Body && Latch->getSuccessor(1) == Exit) ||
+        (Latch->getSuccessor(1) == Body && Latch->getSuccessor(0) == Exit))) {
+    Reason = "latch_must_branch_to_body_or_exit";
+    return false;
+  }
+  bool ExitOnTrue = Latch->getSuccessor(0) == Exit;
+  auto *LatchCmp = dyn_cast<ICmpInst>(Latch->getCondition());
+  if (!LatchCmp) {
+    Reason = "unsupported_latch_condition";
+    return false;
+  }
+
+  Value *CounterUpdate = nullptr;
+  PHINode *IndexPhi = nullptr;
+  bool ExitConditionProven = false;
+  auto IsExitComparison = [LatchCmp, ExitOnTrue](Value *Update,
+                                                   Value *Bound) {
+    if (LatchCmp->getOperand(0) != Update || LatchCmp->getOperand(1) != Bound)
+      if (LatchCmp->getOperand(1) != Update || LatchCmp->getOperand(0) != Bound)
+        return false;
+    switch (LatchCmp->getPredicate()) {
+    case ICmpInst::ICMP_EQ: return ExitOnTrue;
+    case ICmpInst::ICMP_NE: return !ExitOnTrue;
+    case ICmpInst::ICMP_ULT: return !ExitOnTrue;
+    default: return false;
+    }
+  };
+
+  for (PHINode &Phi : Body->phis()) {
+    int PreIndex = Phi.getBasicBlockIndex(Preheader);
+    int BackIndex = Phi.getBasicBlockIndex(Body);
+    if (PreIndex < 0 || BackIndex < 0 || Phi.getNumIncomingValues() != 2)
+      continue;
+    Value *Initial = Phi.getIncomingValue(PreIndex);
+    Value *Back = Phi.getIncomingValue(BackIndex);
+    if (Phi.getType()->isIntegerTy(32) || Phi.getType()->isIntegerTy(64)) {
+      if (auto *Zero = dyn_cast<ConstantInt>(Initial); Zero && Zero->isZero()) {
+        auto *Add = dyn_cast<BinaryOperator>(Back);
+        if (!Add || Add->getOpcode() != Instruction::Add ||
+            (Add->getOperand(0) != &Phi && Add->getOperand(1) != &Phi))
+          continue;
+        Value *Step = Add->getOperand(Add->getOperand(0) == &Phi ? 1 : 0);
+        auto *One = dyn_cast<ConstantInt>(Step);
+        if (!One || !One->isOne()) continue;
+        Value *Bound = nullptr;
+        if (LatchCmp->getOperand(0) == Add) Bound = LatchCmp->getOperand(1);
+        else if (LatchCmp->getOperand(1) == Add) Bound = LatchCmp->getOperand(0);
+        if (!isCountValue(Bound, Count, Phi.getType()->getIntegerBitWidth()) ||
+            !IsExitComparison(Add, Bound)) continue;
+        IndexPhi = &Phi;
+        CounterUpdate = Add;
+        ExitConditionProven = true;
+        break;
+      }
+      if (isCountValue(Initial, Count, Phi.getType()->getIntegerBitWidth())) {
+        auto *Sub = dyn_cast<BinaryOperator>(Back);
+        if (!Sub) continue;
+        bool IsDecrement = false;
+        if (Sub->getOpcode() == Instruction::Sub && Sub->getOperand(0) == &Phi) {
+          auto *One = dyn_cast<ConstantInt>(Sub->getOperand(1));
+          IsDecrement = One && One->isOne();
+        } else if (Sub->getOpcode() == Instruction::Add &&
+                   (Sub->getOperand(0) == &Phi || Sub->getOperand(1) == &Phi)) {
+          Value *Step = Sub->getOperand(Sub->getOperand(0) == &Phi ? 1 : 0);
+          auto *MinusOne = dyn_cast<ConstantInt>(Step);
+          IsDecrement = MinusOne && MinusOne->isMinusOne();
+        }
+        if (!IsDecrement) continue;
+        Value *Zero = nullptr;
+        if (LatchCmp->getOperand(0) == Sub) Zero = LatchCmp->getOperand(1);
+        else if (LatchCmp->getOperand(1) == Sub) Zero = LatchCmp->getOperand(0);
+        auto *ZeroConst = dyn_cast_or_null<ConstantInt>(Zero);
+        if (!ZeroConst || !ZeroConst->isZero()) continue;
+        if (!((LatchCmp->getPredicate() == ICmpInst::ICMP_EQ && ExitOnTrue) ||
+              (LatchCmp->getPredicate() == ICmpInst::ICMP_NE && !ExitOnTrue)))
+          continue;
+        CounterUpdate = Sub;
+        ExitConditionProven = true;
+        break;
+      }
+    }
+  }
+  if (!CounterUpdate || !ExitConditionProven) {
+    Reason = "no_proven_unit_stride_counter_and_latch";
+    return false;
+  }
+
+  for (Instruction &I : *Preheader) {
+    if (&I == Preheader->getTerminator() || isa<DbgInfoIntrinsic>(&I)) continue;
+    if (!isa<ICmpInst>(&I) && !isa<CastInst>(&I) &&
+        !isa<BinaryOperator>(&I)) {
+      Reason = "preheader_contains_memory_or_side_effect";
+      return false;
+    }
+  }
+  for (Instruction &I : *Exit)
+    if (!isa<ReturnInst>(&I) && !isa<DbgInfoIntrinsic>(&I)) {
+      Reason = "exit_block_contains_extra_instruction";
+      return false;
+    }
+
+  DenseMap<PHINode *, Argument *> PointerRoots;
+  SmallPtrSet<GetElementPtrInst *, 8> PointerSteps;
+  for (PHINode &Phi : Body->phis()) {
+    if (!Phi.getType()->isPointerTy() || pointerAS(&Phi) != 1) continue;
+    int PreIndex = Phi.getBasicBlockIndex(Preheader);
+    int BackIndex = Phi.getBasicBlockIndex(Body);
+    if (PreIndex < 0 || BackIndex < 0 || Phi.getNumIncomingValues() != 2) {
+      Reason = "unsupported_guest_pointer_phi";
+      return false;
+    }
+    auto *Root = dyn_cast<Argument>(Phi.getIncomingValue(PreIndex));
+    auto *Step = dyn_cast<GetElementPtrInst>(Phi.getIncomingValue(BackIndex));
+    if (!Root || pointerAS(Root) != 1 || !Step ||
+        Step->getPointerOperand() != &Phi ||
+        !Step->getSourceElementType()->isIntegerTy(32) ||
+        Step->getNumIndices() != 1) {
+      Reason = "guest_pointer_phi_not_unit_stride";
+      return false;
+    }
+    auto *One = dyn_cast<ConstantInt>(Step->getOperand(1));
+    if (!One || !One->isOne()) {
+      Reason = "guest_pointer_phi_not_unit_stride";
+      return false;
+    }
+    PointerRoots[&Phi] = Root;
+    PointerSteps.insert(Step);
+  }
+
+  auto ResolveGuestRoot = [&PointerRoots](Value *Pointer) -> Argument * {
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(Pointer)) Pointer = GEP->getPointerOperand();
+    if (auto *Phi = dyn_cast<PHINode>(Pointer)) {
+      auto It = PointerRoots.find(Phi);
+      return It == PointerRoots.end() ? nullptr : It->second;
+    }
+    auto *Arg = dyn_cast<Argument>(Pointer);
+    return Arg && pointerAS(Arg) == 1 ? Arg : nullptr;
+  };
+
+  SmallVector<GetElementPtrInst *, 4> AccessGEPs;
+  SmallVector<LoadInst *, 2> GuestLoads;
+  SmallVector<StoreInst *, 2> GuestStores;
+  SmallVector<BinaryOperator *, 4> BodyBinaryOps;
+  SmallVector<ZExtInst *, 4> BodyZExts;
+  for (Instruction &I : *Body) {
+    if (isa<PHINode>(&I) || &I == Latch || &I == CounterUpdate ||
+        &I == LatchCmp || isa<DbgInfoIntrinsic>(&I)) continue;
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+      if (PointerSteps.contains(GEP)) continue;
+      if (GEP->getPointerAddressSpace() != 1) {
+        Reason = "non_guest_gep_in_loop";
+        return false;
+      }
+      AccessGEPs.push_back(GEP);
+    } else if (auto *Load = dyn_cast<LoadInst>(&I)) {
+      if (pointerAS(Load->getPointerOperand()) != 1 || Load->isAtomic() ||
+          Load->isVolatile() || !Load->getType()->isIntegerTy(32)) {
+        Reason = "unsupported_guest_load";
+        return false;
+      }
+      GuestLoads.push_back(Load);
+    } else if (auto *Store = dyn_cast<StoreInst>(&I)) {
+      if (pointerAS(Store->getPointerOperand()) != 1 || Store->isAtomic() ||
+          Store->isVolatile() || !Store->getValueOperand()->getType()->isIntegerTy(32)) {
+        Reason = "unsupported_guest_store";
+        return false;
+      }
+      GuestStores.push_back(Store);
+    } else if (auto *Binary = dyn_cast<BinaryOperator>(&I)) {
+      BodyBinaryOps.push_back(Binary);
+    } else if (auto *ZExt = dyn_cast<ZExtInst>(&I)) {
+      BodyZExts.push_back(ZExt);
+    } else {
+      Reason = "extra_loop_side_effect_or_control";
+      return false;
+    }
+  }
+  if (GuestStores.size() != 1 ||
+      (GuestLoads.size() != 0 && GuestLoads.size() != 1)) {
+    Reason = "unsupported_guest_access_count";
+    return false;
+  }
+
+  Argument *Dst = ResolveGuestRoot(GuestStores[0]->getPointerOperand());
+  Argument *Src = GuestLoads.empty() ? nullptr :
+      ResolveGuestRoot(GuestLoads[0]->getPointerOperand());
+  if (!Dst || (GuestLoads.size() && !Src) || Dst == Src) {
+    Reason = "guest_access_root_not_single_argument";
+    return false;
+  }
+  bool HasPointerIv = !PointerRoots.empty();
+  if (HasPointerIv) {
+    for (GetElementPtrInst *GEP : AccessGEPs) {
+      auto *Zero = GEP->getNumIndices() == 1
+          ? dyn_cast<ConstantInt>(GEP->getOperand(1)) : nullptr;
+      if (!Zero || !Zero->isZero() || !PointerRoots.count(
+              dyn_cast<PHINode>(GEP->getPointerOperand()))) {
+        Reason = "pointer_iv_access_has_nonzero_or_ambiguous_offset";
+        return false;
+      }
+    }
+    if (!PointerRoots.count(dyn_cast<PHINode>(GuestStores[0]->getPointerOperand())) &&
+        !isa<GetElementPtrInst>(GuestStores[0]->getPointerOperand())) {
+      Reason = "destination_pointer_iv_missing";
+      return false;
+    }
+    if (!GuestLoads.empty() &&
+        !PointerRoots.count(dyn_cast<PHINode>(GuestLoads[0]->getPointerOperand())) &&
+        !isa<GetElementPtrInst>(GuestLoads[0]->getPointerOperand())) {
+      Reason = "source_pointer_iv_missing";
+      return false;
+    }
+  } else {
+    if (!IndexPhi || AccessGEPs.size() != (GuestLoads.empty() ? 1u : 2u)) {
+      Reason = "indexed_loop_missing_unit_stride_gep";
+      return false;
+    }
+    int IndexSignMode = -1;
+    for (GetElementPtrInst *GEP : AccessGEPs) {
+      if (!GEP->getSourceElementType()->isIntegerTy(32) || GEP->getNumIndices() != 1 ||
+          GEP->getPointerOperand() != (GEP == dyn_cast<GetElementPtrInst>(
+                  GuestStores[0]->getPointerOperand()) ? Dst : Src)) {
+        Reason = "indexed_guest_gep_shape_mismatch";
+        return false;
+      }
+      Value *Index = GEP->getOperand(1);
+      bool Matches = Index == IndexPhi;
+      if (auto *Ext = dyn_cast<ZExtInst>(Index)) Matches |= Ext->getOperand(0) == IndexPhi;
+      if (!Matches) {
+        Reason = "guest_gep_index_not_induction_variable";
+        return false;
+      }
+      int ThisSignMode = Index == IndexPhi && IndexPhi->getType()->isIntegerTy(32)
+          ? 1 : 0;
+      if (IndexSignMode >= 0 && IndexSignMode != ThisSignMode) {
+        Reason = "mixed_guest_gep_index_extensions";
+        return false;
+      }
+      IndexSignMode = ThisSignMode;
+    }
+    Out.SignedIndex = IndexSignMode == 1;
+  }
+
+  Value *Scalar = nullptr;
+  if (GuestLoads.empty()) {
+    if (!BodyBinaryOps.empty()) {
+      Reason = "write_loop_has_extra_arithmetic";
+      return false;
+    }
+    Scalar = GuestStores[0]->getValueOperand();
+    if (!isI32Scalar(Scalar)) {
+      Reason = "write_value_not_scalar_argument_or_constant";
+      return false;
+    }
+  } else {
+    auto *Xor = dyn_cast<BinaryOperator>(GuestStores[0]->getValueOperand());
+    if (!Xor || Xor->getOpcode() != Instruction::Xor ||
+        BodyBinaryOps.size() != 1 || BodyBinaryOps[0] != Xor) {
+      Reason = "rw_loop_must_be_one_xor";
+      return false;
+    }
+    if (Xor->getOperand(0) == GuestLoads[0]) Scalar = Xor->getOperand(1);
+    else if (Xor->getOperand(1) == GuestLoads[0]) Scalar = Xor->getOperand(0);
+    if (!isI32Scalar(Scalar)) {
+      Reason = "rw_mask_not_scalar_argument_or_constant";
+      return false;
+    }
+  }
+
+  for (ZExtInst *Ext : BodyZExts) {
+    bool UsedAsIndex = false;
+    for (GetElementPtrInst *GEP : AccessGEPs)
+      UsedAsIndex |= GEP->getOperand(1) == Ext;
+    if (!IndexPhi || Ext->getOperand(0) != IndexPhi ||
+        !Ext->getType()->isIntegerTy(64) || !UsedAsIndex) {
+      Reason = "unsupported_extension_in_loop";
+      return false;
+    }
+  }
+  for (Argument &A : F.args()) {
+    if (A.getType()->isPointerTy()) {
+      if (pointerAS(&A) != 1 || (&A != Dst && &A != Src)) {
+        Reason = "extra_or_private_pointer_argument";
+        return false;
+      }
+    } else if (&A != Count && &A != Scalar && !A.getType()->isIntegerTy(32)) {
+      Reason = "unsupported_scalar_argument";
+      return false;
+    }
+  }
+  if (F.arg_size() != (GuestLoads.empty() ? 3u : 4u)) {
+    Reason = "unexpected_argument_count";
+    return false;
+  }
+
+  Out.Dst = Dst;
+  Out.Src = Src;
+  Out.Count = Count;
+  Out.Scalar = Scalar;
+  Out.ReadWrite = !GuestLoads.empty();
+  Reason.clear();
+  return true;
+}
+
+bool matchPageSliceLoop(Function &F, PageSliceLoop &Out, std::string &Reason) {
+  if (matchUnrotatedPageSliceLoop(F, Out)) return true;
+  Out = PageSliceLoop{};
+  return matchRotatedPageSliceLoop(F, Out, Reason);
 }
 
 FunctionCallee addWasmImport(Module &M, StringRef Symbol, StringRef ImportModule,
@@ -502,8 +894,19 @@ void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
   Value *AtMostPage = B.CreateSelect(B.CreateICmpUGT(Remaining, ConstantInt::get(I32, 1024)),
                                      ConstantInt::get(I32, 1024), Remaining, "page.chunk.cap");
   Value *MaxBytes = B.CreateShl(AtMostPage, ConstantInt::get(I32, 2), "page.chunk.max_bytes");
-  Value *Index64 = B.CreateZExt(Index, I64, "page.chunk.index64");
+  Value *Index64 = Shape.SignedIndex
+      ? B.CreateSExt(Index, I64, "page.chunk.index64")
+      : B.CreateZExt(Index, I64, "page.chunk.index64");
   Value *ByteOffset = B.CreateShl(Index64, ConstantInt::get(I64, 2), "page.chunk.byte_offset");
+  auto HasWrapped = [&B, &Shape, ByteOffset](Value *Base, Value *Address,
+                                             const Twine &Name) {
+    if (!Shape.SignedIndex) return B.CreateICmpULT(Address, Base, Name);
+    Value *Negative = B.CreateICmpSLT(ByteOffset, ConstantInt::get(I64, 0),
+                                      Name + ".negative_offset");
+    Value *Underflow = B.CreateICmpUGT(Address, Base, Name + ".underflow");
+    Value *Overflow = B.CreateICmpULT(Address, Base, Name + ".overflow");
+    return B.CreateSelect(Negative, Underflow, Overflow, Name);
+  };
   auto *DstBase = cast<Instruction>(B.CreatePtrToInt(Shape.Dst, I64, "page.chunk.dst.base"));
   DstBase->setMetadata("kwfex.guestva.page_slice",
                        MDNode::get(C, ArrayRef<Metadata *>()));
@@ -515,11 +918,11 @@ void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
     SrcBase->setMetadata("kwfex.guestva.page_slice",
                          MDNode::get(C, ArrayRef<Metadata *>()));
     SrcVA = B.CreateAdd(SrcBase, ByteOffset, "page.chunk.src.va");
-    Value *DstWrapped = B.CreateICmpULT(DstVA, DstBase, "page.chunk.dst.wrapped");
-    Value *SrcWrapped = B.CreateICmpULT(SrcVA, SrcBase, "page.chunk.src.wrapped");
+    Value *DstWrapped = HasWrapped(DstBase, DstVA, "page.chunk.dst.wrapped");
+    Value *SrcWrapped = HasWrapped(SrcBase, SrcVA, "page.chunk.src.wrapped");
     B.CreateCondBr(B.CreateOr(DstWrapped, SrcWrapped), Fallback, SliceRequest);
   } else {
-    Value *DstWrapped = B.CreateICmpULT(DstVA, DstBase, "page.chunk.dst.wrapped");
+    Value *DstWrapped = HasWrapped(DstBase, DstVA, "page.chunk.dst.wrapped");
     B.CreateCondBr(DstWrapped, Fallback, SliceRequest);
   }
 
@@ -575,7 +978,9 @@ void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
   Index->addIncoming(AfterChunk, ChunkDone);
 
   B.SetInsertPoint(Fallback);
-  Value *FallbackIndex64 = B.CreateZExt(Index, I64, "page.chunk.checked.index64");
+  Value *FallbackIndex64 = Shape.SignedIndex
+      ? B.CreateSExt(Index, I64, "page.chunk.checked.index64")
+      : B.CreateZExt(Index, I64, "page.chunk.checked.index64");
   Value *FallbackDst = B.CreateGEP(Type::getInt32Ty(C), Shape.Dst, FallbackIndex64,
                                    "page.chunk.checked.dst");
   Value *FallbackValue = Shape.Scalar;
@@ -603,7 +1008,18 @@ public:
     for (Function &F : M) {
       if (F.isDeclaration()) continue;
       PageSliceLoop Shape;
-      if (!matchPageSliceLoop(F, Shape)) continue;
+      std::string SkipReason;
+      if (!matchPageSliceLoop(F, Shape, SkipReason)) {
+        bool HasGuestStore = false;
+        for (Instruction &I : instructions(F))
+          if (auto *Store = dyn_cast<StoreInst>(&I))
+            HasGuestStore |= pointerAS(Store->getPointerOperand()) == 1;
+        if (HasGuestStore)
+          errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
+                 << " reason=" << (SkipReason.empty() ? "unsupported_loop_shape" : SkipReason)
+                 << "\n";
+        continue;
+      }
       buildPageSliceLoop(F, Shape);
       ++Hoisted;
       if (Shape.ReadWrite) ++ReadWrite;

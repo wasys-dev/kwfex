@@ -579,13 +579,16 @@ function autoMainRun(wasm, layout, forD) {
   host.primeRange(fill, length, { read: false, write: true });
   const before = host.loadCalls + host.storeCalls;
   instance.exports.kwfex_guestva_auto_fill(fill, count, 0xa1b2c3d4);
-  const filled = host.readGuest(fill, length);
+  const filledIndexed = host.readGuest(fill, length);
+  instance.exports.kwfex_guestva_auto_fill_pointer(fill, count, 0xa1b2c3d4);
+  const filledPointer = host.readGuest(fill, length);
   instance.exports.kwfex_guestva_auto_copy_xor(dst, src, count, 0x5a3cc396);
   const copied = host.readGuest(dst, length);
   const after = host.loadCalls + host.storeCalls;
   const expectedCopy = Uint8Array.from(source, (byte, i) =>
     byte ^ ([0x96, 0xc3, 0x3c, 0x5a][i & 3] & 0xff));
-  same(filled, u32Pattern(count, 0xa1b2c3d4), "auto-hoist fill expected bytes");
+  same(filledIndexed, u32Pattern(count, 0xa1b2c3d4), "auto-hoist indexed fill expected bytes");
+  same(filledPointer, u32Pattern(count, 0xa1b2c3d4), "auto-hoist pointer-IV fill expected bytes");
   same(copied, expectedCopy, "auto-hoist copy-xor expected bytes");
   const physicalPagesScattered = [src, dst, fill].every((base) => {
     let previous = null;
@@ -597,7 +600,8 @@ function autoMainRun(wasm, layout, forD) {
     return true;
   });
   return {
-    fill_sha256: sha256(filled),
+    fill_sha256: sha256(filledIndexed),
+    pointer_fill_sha256: sha256(filledPointer),
     copy_xor_sha256: sha256(copied),
     callback_delta: after - before,
     mapped_pages: host.pages.size,
@@ -714,6 +718,8 @@ function autoHoistParityFor(d0, e) {
   const e_32 = autoMainRun(e.d32, up32Layout, true);
   for (const candidate of [d0_64, e_64, d0_32, e_32]) {
     same(checked.fill_sha256, candidate.fill_sha256, "auto fill hash parity");
+    same(checked.pointer_fill_sha256, candidate.pointer_fill_sha256,
+         "auto pointer-IV fill hash parity");
     same(checked.copy_xor_sha256, candidate.copy_xor_sha256, "auto copy-xor hash parity");
     ensure(candidate.callback_delta === 0, "warm D Group E workload must have 0 checked C callbacks");
   }
@@ -725,7 +731,7 @@ function autoHoistParityFor(d0, e) {
                   e.d32Report.verification.backingDirectLoads +
                   e.d32Report.verification.backingDirectStores;
   ensure(lowered > 0, "auto Group E has no pinned-Z3 backing_raw calls lowered");
-  console.log(`LLVM_AUTO_HOIST_GROUP_E=PASS hoisted_loops=2 backing_raw_lowered=${lowered} remaining_raw_imports=0`);
+  console.log(`LLVM_AUTO_HOIST_GROUP_E=PASS hoisted_loops=3 backing_raw_lowered=${lowered} remaining_raw_imports=0 pointer_iv=1`);
   const rows = {};
   for (const name of ["unaligned-cross-page", "cross-page-cow", "same-physical-alias", "code-flag", "cow-ro", "tlb-valid-zero"]) {
     const c = autoFallbackRun(d0.c, up64Layout, false, name);

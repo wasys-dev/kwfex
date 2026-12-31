@@ -143,23 +143,38 @@ jobs:
             -passes=kwfex-guestva-lower -S "$out/auto-hoist.ll" \
             -o "$out/auto-d0-markers.ll" 2>"$out/auto-d0.log"
           KWFEX_GUESTVA_REPORT="$out/auto-hoist-provenance.json" \
-            opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+          opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -passes=kwfex-guestva-hoist-page-slice,kwfex-guestva-lower \
             -S "$out/auto-hoist.ll" -o "$out/auto-hoist-markers.ll" \
             2>"$out/auto-hoist.log"
           cat "$out/auto-hoist.log"
-          grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST loops=2 write_loops=1 rw_loops=1 fallback=checked_per_element' "$out/auto-hoist.log"
-          grep -Eq 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$out/auto-hoist.log"
+          require_marker() {
+            if ! grep -Eq "$1" "$2"; then
+              echo "LLVM_AUTO_HOIST_GROUP_E=FAIL missing marker: $1" >&2
+              echo '--- loop matcher diagnostics ---' >&2
+              cat "$out/auto-hoist.log" >&2
+              echo '--- Clang -O1 source IR ---' >&2
+              cat "$out/auto-hoist.ll" >&2
+              exit 1
+            fi
+          }
+          require_marker 'KWFEX_GUESTVA_AUTO_HOIST loops=3 write_loops=2 rw_loops=1 fallback=checked_per_element' "$out/auto-hoist.log"
+          require_marker 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$out/auto-hoist.log"
+          require_marker 'phi ptr addrspace\(1\)' "$out/auto-hoist.ll"
           jq -e '
             .guest_pointer_bits == 64 and
-            .totals.auto_hoisted_loops == 2 and
-            .totals.auto_hoisted_write_loops == 1 and
+            .totals.auto_hoisted_loops == 3 and
+            .totals.auto_hoisted_write_loops == 2 and
             .totals.auto_hoisted_rw_loops == 1 and
             .totals.auto_hoisted_guest_loads == 1 and
-            .totals.auto_hoisted_guest_stores == 2
+            .totals.auto_hoisted_guest_stores == 3
           ' "$out/auto-hoist-provenance.json" >/dev/null || {
             echo 'LLVM_AUTO_HOIST_GROUP_E=FAIL expected source-level loop counts in provenance report' >&2
             jq . "$out/auto-hoist-provenance.json"
+            echo '--- loop matcher diagnostics ---' >&2
+            cat "$out/auto-hoist.log" >&2
+            echo '--- Clang -O1 source IR ---' >&2
+            cat "$out/auto-hoist.ll" >&2
             exit 1
           }
           jq -r '"LLVM_AUTO_HOIST_GROUP_E=PASS hoisted_loops=\(.totals.auto_hoisted_loops) guest_loads=\(.totals.auto_hoisted_guest_loads) guest_stores=\(.totals.auto_hoisted_guest_stores) backing_raw_lowered=load_u32,store_u32 checked_fallback=retained"' \
@@ -195,10 +210,12 @@ jobs:
           clang-22 --target=wasm64-unknown-unknown -c "$out/auto-d0-markers.ll" \
             -o "$RUNNER_TEMP/auto-d0-lowered.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
-            --export=kwfex_guestva_auto_fill --export=kwfex_guestva_auto_copy_xor \
+            --export=kwfex_guestva_auto_fill --export=kwfex_guestva_auto_fill_pointer \
+            --export=kwfex_guestva_auto_copy_xor \
             "$RUNNER_TEMP/auto-hoist-lowered.o" -o "$RUNNER_TEMP/auto-hoist-placeholders.wasm"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
-            --export=kwfex_guestva_auto_fill --export=kwfex_guestva_auto_copy_xor \
+            --export=kwfex_guestva_auto_fill --export=kwfex_guestva_auto_fill_pointer \
+            --export=kwfex_guestva_auto_copy_xor \
             "$RUNNER_TEMP/auto-d0-lowered.o" -o "$RUNNER_TEMP/auto-d0-placeholders.wasm"
           node --check thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs
           node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
