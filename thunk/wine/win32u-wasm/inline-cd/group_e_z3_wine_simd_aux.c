@@ -2764,9 +2764,11 @@ static inline v128_t pd_blend_u16x8(v128_t d16, v128_t s16, v128_t v_255, int32_
   }
 }
 
-static inline uint32_t pd_blend_px_scalar(uint32_t dp, uint32_t sp, int32_t mode) {
+__attribute__((noinline))
+static uint32_t pd_blend_px_scalar(uint32_t dp, uint32_t sp, int32_t mode) {
   const uint32_t sa = sp >> 24, da = dp >> 24;
   uint32_t out = 0;
+  #pragma clang loop vectorize(disable) unroll(disable)
   for (int32_t sh = 0; sh < 32; sh += 8) {
     const uint32_t dc = (dp >> sh) & 0xffu;
     const uint32_t sc = (sp >> sh) & 0xffu;
@@ -2816,11 +2818,14 @@ int32_t kwfex_z3e_porter_duff_32(
       if (chunk == 0) {
         /* Unaligned single-pixel cross-page straddle fallback (4 bytes). */
         uint64_t d_offs[4], s_offs[4];
+        #pragma clang loop vectorize(disable) unroll(disable)
         for (int32_t k = 0; k < 4; ++k) {
           if (gva_ps_write_span(d_va + (uint64_t)k, 1, &d_offs[k]) < 1) return 1;
           if (gva_ps_read_span(s_va + (uint64_t)k, 1, &s_offs[k]) < 1) return 1;
         }
+        #pragma clang loop vectorize(disable) unroll(disable)
         for (int32_t k = 0; k < 4; ++k) {
+          #pragma clang loop vectorize(disable) unroll(disable)
           for (int32_t j = 0; j < 4; ++j) {
             if (d_offs[k] == s_offs[j]) return 1;
           }
@@ -2858,6 +2863,7 @@ int32_t kwfex_z3e_porter_duff_32(
         const v128_t r0h = pd_blend_u16x8(wasm_u16x8_extend_high_u8x16(d0), wasm_u16x8_extend_high_u8x16(s0), v_255, mode);
         back_store_v128(d + (uint64_t)i, wasm_u8x16_narrow_i16x8(r0l, r0h));
       }
+      #pragma clang loop vectorize(disable) unroll(disable)
       for (; i < chunk; i += 4) {
         back_store_u32(d + (uint64_t)i, pd_blend_px_scalar(back_load_u32(d + (uint64_t)i), back_load_u32(s + (uint64_t)i), mode));
       }
@@ -2869,7 +2875,8 @@ int32_t kwfex_z3e_porter_duff_32(
   return 0;
 }
 
-static inline int32_t rot90_copy_px(uint64_t d_va, uint64_t s_va) {
+__attribute__((noinline))
+static int32_t rot90_copy_px(uint64_t d_va, uint64_t s_va) {
   uint64_t d_off = 0, s_off = 0;
   if (gva_ps_write_span(d_va, 4, &d_off) >= 4 && gva_ps_read_span(s_va, 4, &s_off) >= 4) {
     if (d_off + 4u > s_off && s_off + 4u > d_off) return 1;
@@ -2877,11 +2884,14 @@ static inline int32_t rot90_copy_px(uint64_t d_va, uint64_t s_va) {
     return 0;
   }
   uint64_t d_offs[4], s_offs[4];
+  #pragma clang loop vectorize(disable) unroll(disable)
   for (int32_t k = 0; k < 4; ++k) {
     if (gva_ps_write_span(d_va + (uint64_t)k, 1, &d_offs[k]) < 1) return 1;
     if (gva_ps_read_span(s_va + (uint64_t)k, 1, &s_offs[k]) < 1) return 1;
   }
+  #pragma clang loop vectorize(disable) unroll(disable)
   for (int32_t k = 0; k < 4; ++k) {
+    #pragma clang loop vectorize(disable) unroll(disable)
     for (int32_t j = 0; j < 4; ++j) {
       if (d_offs[k] == s_offs[j]) return 1;
     }
@@ -2961,13 +2971,16 @@ int32_t kwfex_z3e_rotate90_32(
         const int32_t dy0 = cw ? tx0 : (src_w - 4 - tx0);
         uint64_t d_off[4];
         int ok = 1;
+        #pragma clang loop vectorize(disable) unroll(disable)
         for (int32_t k = 0; k < 4; ++k) {
           const uint64_t d_va = dst_va + (uint64_t)((int64_t)(dy0 + k) * (int64_t)dst_stride) + (uint64_t)(dx0 * 4);
           if (gva_ps_write_span(d_va, 16, &d_off[k]) < 16) { ok = 0; break; }
         }
         if (ok) {
           const uint64_t so = (uint64_t)(t * 16);
+          #pragma clang loop vectorize(disable) unroll(disable)
           for (int32_t j = 0; j < 4; ++j) {
+            #pragma clang loop vectorize(disable) unroll(disable)
             for (int32_t k = 0; k < 4; ++k) {
               if (d_off[j] + 16u > s_off[k] + so && s_off[k] + so + 16u > d_off[j]) return 1;
             }
