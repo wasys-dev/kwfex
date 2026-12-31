@@ -1832,6 +1832,7 @@ int32_t kwfex_z3e_pattern_8x8_32(
   return 0;
 }
 
+__attribute__((noinline))
 static int32_t blend_24_v128_bsc(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
@@ -10115,6 +10116,36 @@ static int32_t solid_rects_32_bsc(
 }
 
 __attribute__((noinline))
+static int32_t plg_blt_32_bsc(
+    uint64_t dst, int32_t d_str, uint64_t src, int32_t s_str,
+    int32_t w, int32_t h, int32_t sw, int32_t sh,
+    const uint8_t buf[128]) {
+  const volatile int32_t x0 = (int32_t)dibdrv_rd_u32(buf + 0x58);
+  const volatile int32_t y0 = (int32_t)dibdrv_rd_u32(buf + 0x5c);
+  const volatile int32_t x1 = (int32_t)dibdrv_rd_u32(buf + 0x60);
+  const volatile int32_t y1 = (int32_t)dibdrv_rd_u32(buf + 0x64);
+  const volatile int32_t x2 = (int32_t)dibdrv_rd_u32(buf + 0x68);
+  const volatile int32_t y2 = (int32_t)dibdrv_rd_u32(buf + 0x6c);
+  const int32_t oob = (int32_t)dibdrv_rd_u32(buf + 0x70);
+  if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || (oob != 0 && oob != 1)) return 2;
+  const volatile int64_t ux = (int64_t)x1 - (int64_t)x0;
+  const volatile int64_t uy = (int64_t)y1 - (int64_t)y0;
+  const volatile int64_t vx = (int64_t)x2 - (int64_t)x0;
+  const volatile int64_t vy = (int64_t)y2 - (int64_t)y0;
+  const int64_t det = ux * vy - uy * vx;
+  if (det == 0) return 0;
+  const int32_t dudx_q16 = (int32_t)((vy * (int64_t)sw * INT64_C(65536)) / det);
+  const int32_t dudy_q16 = (int32_t)((-vx * (int64_t)sw * INT64_C(65536)) / det);
+  const int32_t dvdx_q16 = (int32_t)((-uy * (int64_t)sh * INT64_C(65536)) / det);
+  const int32_t dvdy_q16 = (int32_t)((ux * (int64_t)sh * INT64_C(65536)) / det);
+  const int32_t u0_q16 = (int32_t)(-(int64_t)x0 * (int64_t)dudx_q16 - (int64_t)y0 * (int64_t)dudy_q16);
+  const int32_t v0_q16 = (int32_t)(-(int64_t)x0 * (int64_t)dvdx_q16 - (int64_t)y0 * (int64_t)dvdy_q16);
+  return kwfex_z3e_blit_bilinear_affine_32(
+      dst, d_str, src, s_str, w, h, sw, sh,
+      u0_q16, v0_q16, dudx_q16, dvdx_q16, dudy_q16, dvdy_q16, oob);
+}
+
+__attribute__((noinline))
 static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cache_t *bsc) {
   const uint32_t magic = dibdrv_rd_u32(buf + 0x00);
   const uint32_t ver   = dibdrv_rd_u32(buf + 0x04);
@@ -10228,24 +10259,8 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return gradient_fill_triangle_32_bsc(dst, d_str, w, h, a0, a1, a2, a3, a4, a5, ca, res0, (uint32_t)a6, bsc);
     case KWFEX_DIBDRV_OP_EXT_BLEND_STR_565:
       return blend_stretch_565_32_bsc(dst, d_str, src, s_str, w, h, sw, sh, ca, bsc);
-    case KWFEX_DIBDRV_OP_EXT_PLG_BLT_32: {
-      if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || (a6 != 0 && a6 != 1)) return 2;
-      const int64_t ux = (int64_t)a2 - (int64_t)a0;
-      const int64_t uy = (int64_t)a3 - (int64_t)a1;
-      const int64_t vx = (int64_t)a4 - (int64_t)a0;
-      const int64_t vy = (int64_t)a5 - (int64_t)a1;
-      const int64_t det = ux * vy - uy * vx;
-      if (det == 0) return 0;
-      const int32_t dudx_q16 = (int32_t)((vy * (int64_t)sw * INT64_C(65536)) / det);
-      const int32_t dudy_q16 = (int32_t)((-vx * (int64_t)sw * INT64_C(65536)) / det);
-      const int32_t dvdx_q16 = (int32_t)((-uy * (int64_t)sh * INT64_C(65536)) / det);
-      const int32_t dvdy_q16 = (int32_t)((ux * (int64_t)sh * INT64_C(65536)) / det);
-      const int32_t u0_q16 = (int32_t)(-(int64_t)a0 * (int64_t)dudx_q16 - (int64_t)a1 * (int64_t)dudy_q16);
-      const int32_t v0_q16 = (int32_t)(-(int64_t)a0 * (int64_t)dvdx_q16 - (int64_t)a1 * (int64_t)dvdy_q16);
-      return kwfex_z3e_blit_bilinear_affine_32(
-          dst, d_str, src, s_str, w, h, sw, sh,
-          u0_q16, v0_q16, dudx_q16, dvdx_q16, dudy_q16, dvdy_q16, a6);
-    }
+    case KWFEX_DIBDRV_OP_EXT_PLG_BLT_32:
+      return plg_blt_32_bsc(dst, d_str, src, s_str, w, h, sw, sh, buf);
     case KWFEX_DIBDRV_OP_EXT_BLEND_24:
       return blend_24_v128_bsc(dst, src, w, h, d_str, s_str, (uint8_t)ca, (uint8_t)a0, bsc);
     default:
