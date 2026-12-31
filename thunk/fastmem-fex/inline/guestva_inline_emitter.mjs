@@ -774,12 +774,13 @@ export function verifyEmittedModule(emittedBytes, spec) {
   };
 }
 
-function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlots = 2, wrapUserExports }) {
+function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlots = 2, emitPageSliceHelpers = false, wrapUserExports }) {
   const L = validateTlbLayout(tlbLayout);
   const isD = mode === "D";
   const isMem64 = L.backingMemType === "memory64";
   const isShared = L.backing_shared;
   const useMru = Boolean(isD && hoistMru);
+  const usePageSlice = Boolean(isD && emitPageSliceHelpers);
   const readSlotCount = useMru ? Number(mruReadSlots) : 0;
   if (useMru && (readSlotCount !== 2 && readSlotCount !== 4 && readSlotCount !== 1)) {
     throw new RewriteError("REJECT_BAD_MRU_SLOTS", `unsupported mruReadSlots=${mruReadSlots} (expected 1, 2, or 4)`);
@@ -854,6 +855,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     : [];
   const mruWVpnG = useMru ? addGlobal(VAL_I64, invalidTagBytes) : -1;
   const mruWAddG = useMru ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1;
+  const pageSliceLenG = usePageSlice ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1;
   const cnt = isD && emitCounters ? {
     readHits: addGlobal(VAL_I64, [0x42, 0x00, 0x0b]),
     writeHits: addGlobal(VAL_I64, [0x42, 0x00, 0x0b]),
@@ -1683,6 +1685,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     "kwfex_inline_reset_stats",
     "kwfex_inline_stats",
     "kwfex_inline_layout_info",
+    "kwfex_gva_page_slice_read",
+    "kwfex_gva_page_slice_write",
+    "kwfex_gva_page_slice_len",
   ]);
   const shouldWrap = (e) => e.kind === 0 && !reservedExports.has(e.name) && (e.name.startsWith("kwfex_ft_") || wrapUserExports);
 
@@ -1757,6 +1762,89 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     extraBodies.push({ locals: [], expr: iExpr });
     exports.push({ name: "kwfex_inline_layout_info", kind: 0, idx: infoIdx });
   }
+  if (usePageSlice) {
+    /* Opt-in Group E hoisted page-span translation primitives.
+     * Returns translated backing offset (i64) and stores remaining single-page
+     * byte span in pageSliceLenG (read via kwfex_gva_page_slice_len()) on warm
+     * non-code TLB hit; returns -1n (span=0n) on miss, fault, unbound context,
+     * or code-marked write page (code_flag=1<<63 NEVER masked!). */
+    const sliceT = findOrAddType(types, [VAL_I64, VAL_I64], [VAL_I64]);
+    const emitPageSliceFn = (isWrite, expName) => {
+      const fnIdx = nextFuncIdx();
+      inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(sliceT);
+      const tlbGlobal = isWrite ? tlbWGlobalIdx : tlbRGlobalIdx;
+      const tlbBaseImport = isWrite ? L.tlbWriteBaseImport : L.tlbReadBaseImport;
+      const expr = [
+        /* global pageSliceLenG = 0 */
+        0x42, 0x00, 0x24, ...encU32(pageSliceLenG),
+        /* if (fault != 0) return -1 */
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
+        /* if (max_len == 0) return -1 */
+        0x20, 0x01, 0x50, 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
+        /* Reuse hoisted TLB globals inside wrapped calls (0 imports), or fetch
+         * into LOCALS only on standalone calls (never retain stale globals!). */
+        0x23, ...encU32(tlbValidGlobalIdx),
+        0x04, 0x40,
+          0x23, ...encU32(tlbGlobal), 0x21, 0x09,
+          0x41, 0x01, 0x21, 0x0a,
+        0x05,
+          0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, 0x0a,
+          0x04, 0x40,
+            0x10, ...encU32(resIdx[tlbBaseImport]), 0x21, 0x09,
+          0x0b,
+        0x0b,
+        0x20, 0x0a, 0x45, 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
+        0x20, 0x09, 0x50, 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
+        /* off = va & pageMask; vpn = va >>u pageShift; avail = pageSize - off */
+        0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x22, 0x02,
+        0x42, ...encS64(pageSizeBig), 0x20, 0x02, 0x7d, 0x21, 0x06,
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x03,
+        /* span = (max_len <u avail) ? max_len : avail (guaranteed in [1, pageSize], no VA wrap!) */
+        0x20, 0x01, 0x20, 0x06, 0x20, 0x01, 0x20, 0x06, 0x54, 0x1b, 0x21, 0x08,
+        /* entry_off = tlbBase + ((vpn & indexMask) << 4) */
+        0x20, 0x09, 0x20, 0x03, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x04,
+        ...(isMem64 ? [] : [...emitWasm32BoundsCheck(4, 16), 0x04, 0x40]),
+        ...emitBackingAddrPrep(4), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 0x05,
+        /* Exact unmasked tag match (code_flag=1<<63 NEVER masked off!). */
+        0x20, 0x03, 0x51,
+        0x04, 0x40,
+          ...emitBackingAddrPrep(4), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+          0x20, 0x00, 0x7c, 0x21, 0x07,
+          ...(isMem64 ? [] : [
+            /* backing_off <= 0xffffffff - (span - 1); safe because span in [1, 4096]. */
+            0x20, 0x07,
+            0x42, ...encS64(0xffffffffn),
+            0x20, 0x08, 0x42, 0x01, 0x7d,
+            0x7d,
+            0x58,
+            0x04, 0x40,
+          ]),
+          0x20, 0x08, 0x24, ...encU32(pageSliceLenG),
+          ...(cnt ? bumpGlobal(isWrite ? cnt.writeHits : cnt.readHits) : []),
+          0x20, 0x07, 0x0f,
+          ...(isMem64 ? [] : [0x0b]),
+        0x0b,
+        ...(cnt ? (isWrite ? [
+          0x20, 0x05, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+          0x20, 0x05, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 0x03, 0x51,
+          0x71,
+          0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+        ] : bumpGlobal(cnt.slowFills)) : []),
+        ...(isMem64 ? [] : [0x0b]),
+        0x42, ...encS64(-1n), 0x0b,
+      ];
+      /* Locals: 2..9 = 8 i64 (off, vpn, entry_off, tag, avail, backing_off, span, tlbBase), 10 = i32 valid */
+      extraBodies.push({ locals: [{ count: 8, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
+      exports.push({ name: expName, kind: 0, idx: fnIdx });
+    };
+    emitPageSliceFn(false, "kwfex_gva_page_slice_read");
+    emitPageSliceFn(true, "kwfex_gva_page_slice_write");
+    const lenT = findOrAddType(types, [], [VAL_I64]), lenIdx = nextFuncIdx();
+    funcs.push(lenT);
+    extraBodies.push({ locals: [], expr: [0x23, ...encU32(pageSliceLenG), 0x0b] });
+    exports.push({ name: "kwfex_gva_page_slice_len", kind: 0, idx: lenIdx });
+  }
 
   const remappedElems = info.elements.map((el) => {
     const fidxs = el.funcIdxs.map((fi) => fi + funcShift);
@@ -1788,7 +1876,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     report: {
       mode, profile: L.profile, backingMemType: L.backingMemType,
       backingMemImport: isD ? `${L.backing_import_module}.${L.backing_import_name}` : null,
-      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, pureGuestVaLeavesDetected: pureLeafSet.size,
+      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: usePageSlice, pureGuestVaLeavesDetected: pureLeafSet.size,
       privateMemIdx, backingMemIdx,
       privateMemSource: hasImportedPrivate ? "imported" : "local_rewritten_0_to_1",
       resolverModule: L.resolverModule, resolverImportsAdded: resolverSpecs.map((s) => s.name),
@@ -1807,8 +1895,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
 
 export function emitGuestVAVariants(wasmBytes, opts = {}) {
   const info = validateAndInspect(wasmBytes, opts);
-  const cVariant = buildModule({ info, mode: "C", tlbLayout: opts.tlbLayout, emitCounters: false, hoistMru: false, mruReadSlots: 2, wrapUserExports: opts.wrapUserExports ?? false });
-  const dVariant = buildModule({ info, mode: "D", tlbLayout: opts.tlbLayout, emitCounters: opts.emitCounters ?? true, hoistMru: opts.hoistMru ?? false, mruReadSlots: opts.mruReadSlots ?? 2, wrapUserExports: opts.wrapUserExports ?? true });
+  const cVariant = buildModule({ info, mode: "C", tlbLayout: opts.tlbLayout, emitCounters: false, hoistMru: false, mruReadSlots: 2, emitPageSliceHelpers: false, wrapUserExports: opts.wrapUserExports ?? false });
+  const dVariant = buildModule({ info, mode: "D", tlbLayout: opts.tlbLayout, emitCounters: opts.emitCounters ?? true, hoistMru: opts.hoistMru ?? false, mruReadSlots: opts.mruReadSlots ?? 2, emitPageSliceHelpers: opts.emitPageSliceHelpers ?? false, wrapUserExports: opts.wrapUserExports ?? true });
   return { c: cVariant, d: dVariant };
 }
 
@@ -1820,9 +1908,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const privImpArg = opt("--private-memory-import");
   const counters = args.includes("--counters");
   const hoistMru = args.includes("--hoist-mru");
+  const emitPageSliceHelpers = args.includes("--emit-page-slice");
   const mruReadSlots = opt("--mru-read-slots") ? Number(opt("--mru-read-slots")) : 2;
   if (!inPath || (!outC && !outD)) {
-    throw new Error("usage: guestva_inline_emitter.mjs <raw.wasm> [--tlb-layout json] [--private-memory-import mod.name] [--out-c c.wasm] [--out-d d.wasm] [--report report.json] [--counters] [--hoist-mru] [--mru-read-slots 1|2|4]");
+    throw new Error("usage: guestva_inline_emitter.mjs <raw.wasm> [--tlb-layout json] [--private-memory-import mod.name] [--out-c c.wasm] [--out-d d.wasm] [--report report.json] [--counters] [--hoist-mru] [--mru-read-slots 1|2|4] [--emit-page-slice]");
   }
   const baseLayout = layoutPath ? JSON.parse(readFileSync(layoutPath, "utf8")) : { ...DEFAULT_TLB_LAYOUT };
   if (opt("--backing-import-module")) baseLayout.backing_import_module = opt("--backing-import-module");
@@ -1831,9 +1920,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (opt("--backing-min-pages")) baseLayout.backing_min_pages = Number(opt("--backing-min-pages"));
   if (opt("--backing-max-pages")) baseLayout.backing_max_pages = Number(opt("--backing-max-pages"));
   const allowImportedPrivateMem = privImpArg ? { mod: privImpArg.split(".")[0], name: privImpArg.split(".")[1] } : undefined;
-  const res = emitGuestVAVariants(new Uint8Array(readFileSync(inPath)), { tlbLayout: baseLayout, allowImportedPrivateMem, emitCounters: counters, hoistMru, mruReadSlots });
+  const res = emitGuestVAVariants(new Uint8Array(readFileSync(inPath)), { tlbLayout: baseLayout, allowImportedPrivateMem, emitCounters: counters, hoistMru, mruReadSlots, emitPageSliceHelpers });
   if (outC) writeFileSync(outC, res.c.wasm);
   if (outD) writeFileSync(outD, res.d.wasm);
   if (reportPath) writeFileSync(reportPath, `${JSON.stringify({ c: res.c.report, d: res.d.report }, null, 2)}\n`);
-  console.log(`EMIT_OK c_bytes=${res.c.wasm.length} d_bytes=${res.d.wasm.length} shared=${res.d.report.backingShared} mru=${res.d.report.hoistMru} mru_slots=${res.d.report.mruReadSlots} fp_ops=${res.d.report.mem1FpOpsLowered}`);
+  console.log(`EMIT_OK c_bytes=${res.c.wasm.length} d_bytes=${res.d.wasm.length} shared=${res.d.report.backingShared} mru=${res.d.report.hoistMru} mru_slots=${res.d.report.mruReadSlots} page_slice=${res.d.report.emitPageSliceHelpers} fp_ops=${res.d.report.mem1FpOpsLowered}`);
 }

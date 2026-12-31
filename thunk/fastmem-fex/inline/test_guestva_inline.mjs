@@ -1394,6 +1394,83 @@ let simdBulkReport = null;
   };
 }
 
+// 1b. Opt-in Group E hoisted page-span translation primitives (UP64 + UP32).
+ok(synUp64.d.report.emitPageSliceHelpers === false &&
+   !WebAssembly.Module.exports(new WebAssembly.Module(synUp64.d.wasm)).some((e) => e.name.startsWith("kwfex_gva_page_slice_")),
+  "default emitter omits kwfex_gva_page_slice_* exports (100% ABI-compatible)");
+
+const pageSliceReport = {};
+for (const [label, layout, isMem64] of [
+  ["ps_up64", DEFAULT_TLB_LAYOUT, true],
+  ["ps_up32", up32Layout, false],
+]) {
+  const out = emitGuestVAVariants(synRaw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
+  ok(out.d.report.emitPageSliceHelpers === true, `${label}: emitPageSliceHelpers reflected in report`);
+  const host = new MockKwemuHost({ isMemory64: isMem64 });
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(out.d.wasm), host.imports(true));
+  const vaR = 0x80_0020_0000n, vaW = 0x80_0021_0000n, vaCow = 0x80_0022_0000n, vaCode = 0x80_0023_0000n;
+  const offR = host.mapPage(vaR, { read: true, write: false });
+  const offW = host.mapPage(vaW, { read: true, write: true });
+  host.mapPage(vaCow, { read: true, write: true, cowRo: true, fill: 0xee });
+  host.mapPage(vaCode, { read: true, write: true, fill: 0x77 });
+
+  /* Cold miss -> -1n, len=0n */
+  ok(inst.exports.kwfex_gva_page_slice_read(vaR, 512n) === -1n &&
+     inst.exports.kwfex_gva_page_slice_len() === 0n,
+    `${label}: cold page_slice_read returns -1n and len=0`);
+
+  /* max_len=0 -> -1n */
+  host.fillTlb(vaR, false);
+  ok(inst.exports.kwfex_gva_page_slice_read(vaR, 0n) === -1n &&
+     inst.exports.kwfex_gva_page_slice_len() === 0n,
+    `${label}: page_slice_read max_len=0 returns -1n`);
+
+  /* Warm read hit clamped at page boundary (4096 - 4000 = 96) */
+  ok(inst.exports.kwfex_gva_page_slice_read(vaR + 4000n, 512n) === offR + 4000n &&
+     inst.exports.kwfex_gva_page_slice_len() === 96n,
+    `${label}: warm page_slice_read clamps span to single-page remainder (96 B)`);
+
+  /* Warm read hit capped by max_len (64 < 4080) */
+  ok(inst.exports.kwfex_gva_page_slice_read(vaR + 16n, 64n) === offR + 16n &&
+     inst.exports.kwfex_gva_page_slice_len() === 64n,
+    `${label}: warm page_slice_read respects max_len cap (64 B)`);
+
+  /* Unsigned max_len = UINT64_MAX (verifies i64.lt_u 0x54, not signed lt_s!) */
+  ok(inst.exports.kwfex_gva_page_slice_read(vaR + 4000n, BigInt.asIntN(64, 0xffffffffffffffffn)) === offR + 4000n &&
+     inst.exports.kwfex_gva_page_slice_len() === 96n,
+    `${label}: page_slice_read handles unsigned UINT64_MAX max_len correctly`);
+
+  /* COW_RO write page -> never in write TLB -> returns -1n */
+  host.fillTlb(vaCow, true);
+  ok(inst.exports.kwfex_gva_page_slice_write(vaCow, 128n) === -1n &&
+     inst.exports.kwfex_gva_page_slice_len() === 0n &&
+     host.readGuestBytes(vaCow, 1)[0] === 0xee,
+    `${label}: page_slice_write rejects COW_RO page with 0 bytes mutated`);
+
+  /* Code-marked write page (code_flag=1<<63 NEVER masked!) -> returns -1n & bumps codeSlowWrites */
+  host.markCodePage(vaCode);
+  inst.exports.kwfex_inline_reset_stats();
+  ok(inst.exports.kwfex_gva_page_slice_write(vaCode + 32n, 64n) === -1n &&
+     inst.exports.kwfex_gva_page_slice_len() === 0n &&
+     statsVec(inst).code_page_slow_writes === 1,
+    `${label}: page_slice_write refuses code-marked page (code_flag unmasked) and records codeSlowWrites`);
+
+  /* Warm non-code write hit */
+  host.fillTlb(vaW, true);
+  ok(inst.exports.kwfex_gva_page_slice_write(vaW + 128n, 8192n) === offW + 128n &&
+     inst.exports.kwfex_gva_page_slice_len() === 3968n,
+    `${label}: warm non-code page_slice_write returns translated offset and 3968 B span`);
+
+  /* Unbound context (tlbValid=0) -> -1n */
+  host.tlbValid = 0;
+  ok(inst.exports.kwfex_gva_page_slice_read(vaR, 64n) === -1n &&
+     inst.exports.kwfex_gva_page_slice_len() === 0n,
+    `${label}: unbound context returns -1n from page_slice_read`);
+  host.tlbValid = 1;
+
+  pageSliceReport[label] = { ok: true, wasmBytes: out.d.wasm.length, backingDirectLoads: out.d.report.verification.backingDirectLoads };
+}
+
 // 2. Negative post-emit verifier test: reject unguarded raw backing access!
 let rejectedUnguarded = false;
 try {
@@ -1550,6 +1627,7 @@ const finalReport = {
   mruComparison,
   sharedCheckReport,
   simdBulkReport,
+  pageSliceReport,
   realFixture92: realFixtureReport,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(finalReport, null, 2)}\n`);
