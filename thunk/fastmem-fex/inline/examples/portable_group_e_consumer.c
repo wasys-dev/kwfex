@@ -14460,14 +14460,19 @@ int32_t portable_bulk_backing_ops_guestva(
   }
 }
 
-static const uint64_t z3_keccak_rc[24] = {
-  0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
-  0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
-  0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
-  0x000000008000808bULL, 0x000000000000008bULL, 0x0000000000008089ULL, 0x0000000000008003ULL,
-  0x0000000000008002ULL, 0x0000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
-  0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
-};
+/* FIPS 202 §3.2.5 Algorithm 5: compute 64-bit Iota round constant from 8-bit LFSR
+ * (zero hardcoded 64-bit RC table — fixes missing bit 63 on rc[13..17]). */
+static uint64_t z3_keccak_rc_round(uint32_t *lfsr) {
+  uint64_t rc = 0u;
+  uint32_t r = *lfsr;
+  for (uint32_t j = 0u; j < 7u; j++) {
+    if (r & 1u) rc |= 1ULL << ((1u << j) - 1u);
+    r = (r & 0x80u) ? ((r << 1) ^ 0x71u) : (r << 1);
+    r &= 0xffu;
+  }
+  *lfsr = r;
+  return rc;
+}
 
 static const uint32_t z3_keccak_rotc[24] = {
   1,  3,  6,  10, 15, 21, 28, 36, 45, 55, 2,  14,
@@ -14485,6 +14490,7 @@ static inline uint64_t z3_rotl64_k(uint64_t x, uint32_t s) {
 
 static void z3_keccak_f1600(uint64_t st[25]) {
   uint64_t bc[5];
+  uint32_t lfsr = 1u;
   for (int32_t round = 0; round < 24; round++) {
     /* Theta */
     for (int32_t i = 0; i < 5; i++) {
@@ -14508,7 +14514,7 @@ static void z3_keccak_f1600(uint64_t st[25]) {
       for (int32_t i = 0; i < 5; i++) st[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
     }
     /* Iota */
-    st[0] ^= z3_keccak_rc[round];
+    st[0] ^= z3_keccak_rc_round(&lfsr);
   }
 }
 
