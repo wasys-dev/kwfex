@@ -1,0 +1,153 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * kwfex_wine_dibdrv_z3e_abi.h
+ *
+ * Stable C-ABI descriptor contract (v2) between live Wine 11.0 / GE-Proton11-20
+ * `dlls/win32u/dibdrv/` (Z2) and the 100-export `multi_z3e_v128` Wasm module (H3).
+ *
+ * Matches ALL 18 hooks declared in `wine_dibdrv_dispatch_manifest_v2.json`.
+ * Zero external dependencies; C99/C11 clean.
+ *
+ * Evidence/license split:
+ *   - This header & descriptor ABI: MIT.
+ *   - Wine-derived kernel implementations inside multi_z3e_v128: LGPL-2.1-or-later
+ *     (wine-mirror/wine@db11d0fe, license/WINE-COPYING.LIB).
+ */
+#ifndef KWFEX_WINE_DIBDRV_Z3E_ABI_H
+#define KWFEX_WINE_DIBDRV_Z3E_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KWFEX_DIBDRV_DESC_V2_MAGIC   0x4b443332u /* "KD32" */
+#define KWFEX_DIBDRV_DESC_V2_VERSION 2u
+#define KWFEX_DIBDRV_HOOK_COUNT_V2   18u
+
+/* Descriptor flags (`kwfex_dibdrv_desc_v2_t.flags`). */
+#define KWFEX_DIBDRV_FLAG_BOTTOM_UP_DST  (1u << 0) /* dst_va points to row 0; dst_stride < 0 */
+#define KWFEX_DIBDRV_FLAG_BOTTOM_UP_SRC  (1u << 1) /* src_va points to row 0; src_stride < 0 */
+#define KWFEX_DIBDRV_FLAG_HAS_CLIP_RECTS (1u << 2) /* rects_va holds rect_count RECT entries */
+
+/* Standard return codes across all kwfex_z3e_* exports (atomic fault-before-write). */
+#define KWFEX_Z3E_RC_OK             0
+#define KWFEX_Z3E_RC_REJECT_FALLBK  1  /* alias overlap or slice < min bytes; fall back to Mode C / host */
+#define KWFEX_Z3E_RC_EINVAL         2  /* invalid arguments */
+#define KWFEX_Z3E_RC_EUNMAPPED     (-1) /* unmapped guest page; 0 bytes mutated */
+#define KWFEX_Z3E_RC_ECOW_RO       (-5) /* COW_RO dst page or tlb_valid==0; safe same-RIP restart */
+#define KWFEX_Z3E_RC_ECODE_FLAG    (-6) /* code_flag=(1<<63) SMC-marked dst page; route to slow path */
+
+/* Exact 18-hook op_id mapping matching wine_dibdrv_dispatch_manifest_v2.json (hooks[op_id - 1]). */
+enum kwfex_dibdrv_op_id_v2 {
+  KWFEX_DIBDRV_OP_BLEND_8888           = 1,  /* kwfex_z3e_blend_8888 */
+  KWFEX_DIBDRV_OP_BLEND_32             = 2,  /* kwfex_z3e_blend_32 */
+  KWFEX_DIBDRV_OP_SOLID_RECTS_32       = 3,  /* kwfex_z3e_solid_rects_32 */
+  KWFEX_DIBDRV_OP_COPY_RECT_32         = 4,  /* kwfex_z3e_copy_rect_32 */
+  KWFEX_DIBDRV_OP_COPY_RECT_32_MEMMOVE = 5,  /* kwfex_z3e_copy_rect_32_memmove */
+  KWFEX_DIBDRV_OP_ROP_XOR_32           = 6,  /* kwfex_z3e_rop_xor_32 */
+  KWFEX_DIBDRV_OP_STRETCH_BLIT_32      = 7,  /* kwfex_z3e_stretch_blit_32 */
+  KWFEX_DIBDRV_OP_GRADIENT_FILL_H      = 8,  /* kwfex_z3e_gradient_fill_rect_32 (mode=0) */
+  KWFEX_DIBDRV_OP_GRADIENT_FILL_V      = 9,  /* kwfex_z3e_gradient_fill_rect_32 (mode=1) */
+  KWFEX_DIBDRV_OP_TEXT_AA_8_TO_32      = 10, /* kwfex_z3e_text_aa_8_to_32 */
+  KWFEX_DIBDRV_OP_TEXT_LCD_SUBPIXEL_32 = 11, /* kwfex_z3e_text_lcd_subpixel_32 */
+  KWFEX_DIBDRV_OP_ROUNDRECT_FILL_32    = 12, /* kwfex_z3e_roundrect_fill_32 */
+  KWFEX_DIBDRV_OP_LINE_BRESENHAM_32    = 13, /* kwfex_z3e_line_bresenham_32 */
+  KWFEX_DIBDRV_OP_ELLIPSE_FILL_32      = 14, /* kwfex_z3e_ellipse_fill_32 */
+  KWFEX_DIBDRV_OP_BLEND_565_TO_8888_32 = 15, /* kwfex_z3e_blend_565_to_8888_32 */
+  KWFEX_DIBDRV_OP_BLIT_24_TO_32_STR    = 16, /* kwfex_z3e_blit_24bpp_to_32_stretch */
+  KWFEX_DIBDRV_OP_MASK_BLT_2SRC_32     = 17, /* kwfex_z3e_mask_blt_2src_32 */
+  KWFEX_DIBDRV_OP_BLIT_BILINEAR_AFFINE = 18  /* kwfex_z3e_blit_bilinear_affine_32 */
+};
+
+/* Win32-compatible 16-byte RECT in GuestVA memory. */
+typedef struct kwfex_dibdrv_rect {
+  int32_t left;
+  int32_t top;
+  int32_t right;
+  int32_t bottom;
+} kwfex_dibdrv_rect_t;
+
+/*
+ * Exact 128-byte descriptor passed across the Z2 -> H3 boundary.
+ *
+ * Conventions:
+ *   - `dst_va`, `src_va`, `mask_va`, `aux_va` always point to ROW 0.
+ *     For bottom-up DIBs (negative stride), row 0 is `base + (height - 1) * abs(stride)`.
+ *   - All offsets are naturally aligned (no packed-struct penalty on x86_64/wasm64/wasm32).
+ *
+ * Per-op `color_or_alpha` / `reserved0` / `aux[8]` / `aux_va` contract:
+ *   OP  1 (blend_8888):           color_or_alpha=const_alpha, aux[0]=alpha_fmt, aux[1]=src_compression
+ *   OP  2 (blend_32):             color_or_alpha=const_alpha, aux[0]=alpha_fmt,
+ *                                 aux[1..3]=r/g/b_shift, aux[4..6]=r/g/b_len
+ *   OP  3 (solid_rects_32):       reserved0=rop_and, color_or_alpha=rop_xor, rects_va/rect_count
+ *   OP  4 (copy_rect_32):         dst_va/dst_stride, src_va/src_stride, w, h
+ *   OP  5 (copy_rect_32_memmove): dst_va/dst_stride, src_va/src_stride, w, h
+ *   OP  6 (rop_xor_32):           dst_va/dst_stride, src_va/src_stride, w, h
+ *   OP  7 (stretch_blit_32):      dst_va/dst_stride, src_va/src_stride, w=dst_w, h=dst_h, src_w, src_h
+ *   OP  8 (gradient_fill_h):      color_or_alpha=c0_bgra, aux[0]=c1_bgra, aux[1]=0
+ *   OP  9 (gradient_fill_v):      color_or_alpha=c0_bgra, aux[0]=c1_bgra, aux[1]=1
+ *   OP 10 (text_aa_8_to_32):      src_va=mask_va, src_stride=m_stride, color_or_alpha=fg_color
+ *   OP 11 (text_lcd_subpixel_32): src_va=mask_va, src_stride=m_stride, color_or_alpha=fg_color, aux[0]=mask_bpp(3|4)
+ *   OP 12 (roundrect_fill_32):    color_or_alpha=fill_color, aux[0]=rx, aux[1]=ry
+ *   OP 13 (line_bresenham_32):    w=bounds_w, h=bounds_h, color_or_alpha=color, aux[0..3]=x0,y0,x1,y1
+ *   OP 14 (ellipse_fill_32):      color_or_alpha=fill_color
+ *   OP 15 (blend_565_to_8888_32): color_or_alpha=const_alpha
+ *   OP 16 (blit_24_to_32_str):    w=dst_w, h=dst_h, src_w, src_h
+ *   OP 17 (mask_blt_2src_32):     src_va=src_fg_va, src_stride=fg_stride, aux_va=src_bg_va,
+ *                                 aux[0]=bg_stride, mask_va=mask_va, mask_stride=m_stride
+ *   OP 18 (blit_bilinear_affine): w=dst_w, h=dst_h, src_w, src_h,
+ *                                 aux[0..5]=u0,v0,dudx,dvdx,dudy,dvdy (Q16), aux[6]=oob_mode
+ */
+typedef struct kwfex_dibdrv_desc_v2 {
+  uint32_t magic;          /* 0x00 */
+  uint32_t abi_version;    /* 0x04 */
+  uint32_t op_id;          /* 0x08 */
+  uint32_t flags;          /* 0x0c */
+  uint64_t dst_va;         /* 0x10 */
+  uint64_t src_va;         /* 0x18 */
+  uint64_t mask_va;        /* 0x20 */
+  uint64_t rects_va;       /* 0x28 */
+  int32_t  dst_stride;     /* 0x30 */
+  int32_t  src_stride;     /* 0x34 */
+  int32_t  mask_stride;    /* 0x38 */
+  int32_t  w;              /* 0x3c */
+  int32_t  h;              /* 0x40 */
+  int32_t  src_w;          /* 0x44 */
+  int32_t  src_h;          /* 0x48 */
+  uint32_t rect_count;     /* 0x4c */
+  uint32_t color_or_alpha; /* 0x50 */
+  uint32_t reserved0;      /* 0x54 */
+  int32_t  aux[8];         /* 0x58 */
+  uint64_t aux_va;         /* 0x78 */
+} kwfex_dibdrv_desc_v2_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kwfex_dibdrv_rect_t) == 16u, "kwfex_dibdrv_rect_t must be 16 bytes");
+_Static_assert(sizeof(kwfex_dibdrv_desc_v2_t) == 128u, "kwfex_dibdrv_desc_v2_t must be 128 bytes");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, op_id) == 0x08u, "op_id offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, dst_va) == 0x10u, "dst_va offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, src_va) == 0x18u, "src_va offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, mask_va) == 0x20u, "mask_va offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, rects_va) == 0x28u, "rects_va offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, dst_stride) == 0x30u, "dst_stride offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, src_stride) == 0x34u, "src_stride offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, mask_stride) == 0x38u, "mask_stride offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, w) == 0x3cu, "w offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, h) == 0x40u, "h offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, src_w) == 0x44u, "src_w offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, src_h) == 0x48u, "src_h offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, rect_count) == 0x4cu, "rect_count offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, color_or_alpha) == 0x50u, "color_or_alpha offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, reserved0) == 0x54u, "reserved0 offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, aux) == 0x58u, "aux offset");
+_Static_assert(offsetof(kwfex_dibdrv_desc_v2_t, aux_va) == 0x78u, "aux_va offset");
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KWFEX_WINE_DIBDRV_Z3E_ABI_H */
