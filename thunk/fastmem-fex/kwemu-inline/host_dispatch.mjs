@@ -24,8 +24,10 @@ assert.ok(!quietTimingEnabled || reuseInstance,
   'quiet timing requires the resident-instance path');
 const groupEModulePath = process.env.KWFEX_INLINE_GROUP_E_MODULE_PATH ?? null;
 const atomicsModulePath = process.env.KWFEX_INLINE_ATOMICS_MODULE_PATH ?? null;
+const realLibModulePath = process.env.KWFEX_INLINE_REAL_LIB_MODULE_PATH ?? null;
 const GROUP_E_COMMAND = 0x4b57464547525045n;
 const C11_ATOMICS_COMMAND = 0x4b57464331314154n;
+const REAL_LIB_COMMAND = 0x4b5746524c544f31n;
 
 const moduleBytes = readFileSync(modulePath);
 const moduleSha256 = createHash('sha256').update(moduleBytes).digest('hex');
@@ -155,6 +157,15 @@ const groupEImports = groupEModule
   ? WebAssembly.Module.imports(groupEModule) : [];
 const groupEMemoryImports = groupEModule
   ? importedMemories(readFileSync(groupEModulePath)) : [];
+const realLibModuleBytes = realLibModulePath ? readFileSync(realLibModulePath) : null;
+const realLibModuleSha256 = realLibModuleBytes
+  ? createHash('sha256').update(realLibModuleBytes).digest('hex') : null;
+const realLibModule = realLibModuleBytes
+  ? new WebAssembly.Module(realLibModuleBytes) : null;
+const realLibImports = realLibModule
+  ? WebAssembly.Module.imports(realLibModule) : [];
+const realLibMemoryImports = realLibModuleBytes
+  ? importedMemories(realLibModuleBytes) : [];
 const atomicModuleBytes = atomicsModulePath ? readFileSync(atomicsModulePath) : null;
 const atomicModuleSha256 = atomicModuleBytes
   ? createHash('sha256').update(atomicModuleBytes).digest('hex') : null;
@@ -285,6 +296,21 @@ const stats = {
   pageSliceMisses: 0n,
 };
 let residentInstance = null;
+let realLibResidentInstance = null;
+const realLibCounters = {
+  dispatches: 0,
+  completed: 0,
+  rejected: 0,
+  residentInstanceCreates: 0,
+  residentInstanceReuses: 0,
+  guestVaImports: 0,
+  tlbBindingCallbacks: 0,
+  tlbBaseQueries: 0,
+  pageSliceHits: 0n,
+  pageSliceMisses: 0n,
+  wasmExecNs: 0n,
+  dispatchWallNs: 0n,
+};
 const dispatchKeys = new Map();
 const firstSuccessfulKeyByOp = new Map();
 const dispatchEvents = [];
@@ -682,6 +708,235 @@ function instantiateGroupE(kernel, memory) {
     };
   }
   return body;
+}
+
+function instantiateRealLib(kernel, memory) {
+  assert.ok(realLibModule, 'real library LTO module path is not configured');
+  assert.equal(mode, 'd', 'real library LTO workload requires inline D');
+  const importNames = realLibImports.map((item) => `${item.module}.${item.name}`);
+  assert.ok(!importNames.some((name) => name.startsWith('kwfex_guestva_raw.') ||
+    name.startsWith('kwfex_backing_raw.')),
+  'real library LTO raw imports were not lowered by the pinned emitter');
+  const importObject = { kwfex_guestva: makeGuestImports() };
+  const backing = realLibMemoryImports.find((item) =>
+    `${item.module}.${item.name}` === backingImportName);
+  assert.ok(backing, 'real library LTO module lacks the live backing import');
+  assert.ok(realLibMemoryImports.length === 1 || realLibMemoryImports.length === 2,
+    'real library LTO memory imports are outside approved V1.1 layouts');
+  assert.equal(backing.memory64, profile === 'up64',
+    'real library LTO backing memory width differs from live kernel');
+  assert.equal(backing.shared, active.layout.backing_shared,
+    'real library LTO backing memory sharedness differs from live kernel');
+  importObject[backing.module] ??= Object.create(null);
+  importObject[backing.module][backing.name] = memory;
+
+  let importedPrivateMemory = null;
+  if (realLibMemoryImports.length === 2) {
+    const privateImport = realLibMemoryImports.find((item) => item !== backing);
+    assert.ok(privateImport, 'real library LTO private memory import is ambiguous');
+    const asMemoryNumber = (value, label) => {
+      const number = Number(value);
+      assert.ok(Number.isSafeInteger(number) && number >= 0,
+        `${label} exceeds WebAssembly.Memory limits`);
+      return number;
+    };
+    importedPrivateMemory = new WebAssembly.Memory({
+      initial: privateImport.memory64 ? privateImport.minimum
+        : asMemoryNumber(privateImport.minimum, 'real library private minimum'),
+      ...(privateImport.maximum === null ? {} : {
+        maximum: privateImport.memory64 ? privateImport.maximum
+          : asMemoryNumber(privateImport.maximum, 'real library private maximum'),
+      }),
+      ...(privateImport.shared ? { shared: true } : {}),
+      ...(privateImport.memory64 ? { address: 'i64' } : {}),
+    });
+    importObject[privateImport.module] ??= Object.create(null);
+    importObject[privateImport.module][privateImport.name] = importedPrivateMemory;
+  }
+
+  const body = new WebAssembly.Instance(realLibModule, importObject);
+  assert.equal(typeof body.exports.kwfex_real_lib_lto_run, 'function',
+    'real library LTO run export is missing');
+  assert.equal(typeof body.exports.kwfex_real_lib_lto_probe_write, 'function',
+    'real library LTO write-preflight export is missing');
+  assert.ok(body.exports.memory instanceof WebAssembly.Memory,
+    'real library LTO module does not expose private memory');
+  for (const name of ['kwfex_inline_layout_info', 'kwfex_inline_bind_tlb',
+    'kwfex_inline_unbind_tlb', 'kwfex_inline_reset_stats',
+    'kwfex_inline_stats'])
+    assert.equal(typeof body.exports[name], 'function',
+      `real library LTO module lacks ${name}`);
+  const info = body.exports.kwfex_inline_layout_info;
+  const privateMemIdx = info(0);
+  const backingMemIdx = info(1);
+  assert.ok((privateMemIdx === 1 && backingMemIdx === 0) ||
+    (privateMemIdx === 0 && backingMemIdx === 1),
+  'real library LTO memory index order is not approved V1.1');
+  assert.equal(info(2), profile === 'up64' ? 1 : 0,
+    'real library LTO backing width differs from profile');
+  assert.equal(info(3), 12, 'real library LTO page shift mismatch');
+  assert.equal(info(4), 16384, 'real library LTO TLB entry count mismatch');
+  assert.equal(info(5), active.layout.backing_shared ? 1 : 0,
+    'real library LTO sharedness differs from live backing memory');
+  assert.equal(backing.index, backingMemIdx,
+    'real library LTO binary backing-memory index differs from attestation');
+  assert.notStrictEqual(body.exports.memory, memory,
+    'real library LTO private memory aliases kernel backing memory');
+  if (privateMemIdx === 0)
+    assert.strictEqual(body.exports.memory, importedPrivateMemory,
+      'real library LTO imported-private memory identity mismatch');
+  active.dLayout = {
+    privateMemIdx,
+    backingMemIdx,
+    memory64: info(2) === 1,
+    shared: info(5) === 1,
+  };
+  return body;
+}
+
+function sameRealLibIdentity(kernel, memory, cpu) {
+  if (!realLibResidentInstance) return false;
+  const entry = realLibResidentInstance;
+  return entry.kernel === kernel && entry.cpu === cpu &&
+    entry.memory === memory && entry.backingBuffer === memory.buffer &&
+    entry.moduleSha256 === realLibModuleSha256 &&
+    entry.privateMemory.buffer === entry.privateBuffer &&
+    entry.privateBuffer.byteLength === entry.privateSnapshot.byteLength;
+}
+
+function realLibBodyForDispatch(kernel, memory, cpu) {
+  assert.ok(reuseInstance,
+    'real library LTO live arm must use the explicit resident-instance mode');
+  if (realLibResidentInstance && !sameRealLibIdentity(kernel, memory, cpu)) {
+    timedWasmExec(() => realLibResidentInstance.body.exports.kwfex_inline_unbind_tlb());
+    realLibResidentInstance = null;
+  }
+  if (!realLibResidentInstance) {
+    const body = instantiateRealLib(kernel, memory);
+    timedWasmExec(() => body.exports.kwfex_inline_unbind_tlb());
+    const privateMemory = body.exports.memory;
+    const privateBuffer = privateMemory.buffer;
+    const privateBytes = new Uint8Array(privateBuffer);
+    realLibResidentInstance = {
+      kernel, cpu, memory, backingBuffer: memory.buffer,
+      moduleSha256: realLibModuleSha256, body, dLayout: active.dLayout,
+      privateMemory, privateBuffer, privateBytes,
+      privateSnapshot: privateBytes.slice(),
+    };
+    realLibCounters.residentInstanceCreates++;
+    return realLibResidentInstance;
+  }
+  const entry = realLibResidentInstance;
+  timedWasmExec(() => entry.body.exports.kwfex_inline_unbind_tlb());
+  assert.strictEqual(entry.privateMemory.buffer, entry.privateBuffer,
+    'real library resident private memory identity changed');
+  entry.privateBytes.set(entry.privateSnapshot);
+  entry.dLayout = active.dLayout;
+  realLibCounters.residentInstanceReuses++;
+  return entry;
+}
+
+function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
+  byteCountValue, roundsValue, phaseValue) {
+  assert.ok(realLibModule, 'real library LTO sentinel arrived without a module');
+  assert.equal(active, null, 'real library LTO dispatch reentered a live CPU binding');
+  const started = process.hrtime.bigint();
+  const byteCount = u32(byteCountValue);
+  const rounds = u32(roundsValue);
+  const phase = u32(phaseValue);
+  const phaseNames = { 1: 'warmup', 2: 'measure', 3: 'read_only', 4: 'code_page' };
+  assert.ok(phaseNames[phase], `unknown real library LTO phase ${phase}`);
+  active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
+    binding: null, outputSha256: null, smcWitness: null,
+    wasmExecNs: 0n, instanceSetupNs: 0n, tlbPrebindHostNs: 0n };
+  let unbindTlb = null;
+  try {
+    kernelExport('kwfex_gva_reset_v1', [cpu]);
+    active.layout = readLayout(kernel, memory);
+    const entry = realLibBodyForDispatch(kernel, memory, cpu);
+    active.dLayout = entry.dLayout;
+    const body = entry.body;
+    unbindTlb = body.exports.kwfex_inline_unbind_tlb;
+    body.exports.kwfex_inline_reset_stats();
+    assert.equal(prebindCurrentTlb(body), true,
+      'real library LTO current-CPU TLB prebind was not valid');
+    const importsBefore = stats.guestAccessImports;
+    const callbacksBefore = stats.tlbBindingCallbacks;
+    const queriesBefore = stats.tlbBaseQueries;
+    const operationStarted = process.hrtime.bigint();
+    let rawStatus;
+    try {
+      rawStatus = timedWasmExec(() => rounds === 0
+        ? body.exports.kwfex_real_lib_lto_probe_write(
+          address(outputVaValue), byteCount)
+        : body.exports.kwfex_real_lib_lto_run(address(sourceVaValue),
+          address(outputVaValue), byteCount, rounds));
+    } finally {
+      if (unbindTlb) {
+        const unbind = unbindTlb;
+        unbindTlb = null;
+        timedWasmExec(() => unbind());
+      }
+    }
+    const status = rawStatus >>> 0;
+    const operationGuestVaImports = stats.guestAccessImports - importsBefore;
+    const operationTlbBindingCallbacks = stats.tlbBindingCallbacks - callbacksBefore;
+    const operationTlbBaseQueries = stats.tlbBaseQueries - queriesBefore;
+    const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+    assert.equal(requiredPageFault, 0,
+      `real library LTO ${phaseNames[phase]} unexpectedly requested Linux fault restart`);
+    const pageSliceHits = u64(body.exports.kwfex_inline_stats(8));
+    const pageSliceMisses = u64(body.exports.kwfex_inline_stats(9));
+    realLibCounters.dispatches++;
+    if (status === 0) realLibCounters.completed++;
+    else realLibCounters.rejected++;
+    realLibCounters.guestVaImports += operationGuestVaImports;
+    realLibCounters.tlbBindingCallbacks += operationTlbBindingCallbacks;
+    realLibCounters.tlbBaseQueries += operationTlbBaseQueries;
+    realLibCounters.pageSliceHits += pageSliceHits;
+    realLibCounters.pageSliceMisses += pageSliceMisses;
+    realLibCounters.wasmExecNs += active.wasmExecNs;
+    realLibCounters.dispatchWallNs += process.hrtime.bigint() - started;
+    if (status === 0) stats.dispatchCompleted++;
+    else stats.statusFailures++;
+    const summary = {
+      mode: 'd', profile, phase: phaseNames[phase], status,
+      completed: status === 0, rounds, bytesPerRound: byteCount,
+      outputBytes: status === 0 ? 65536 : 0,
+      operationGuestVaImports, operationTlbBindingCallbacks,
+      operationTlbBaseQueries,
+      pageSliceHits: pageSliceHits.toString(),
+      pageSliceMisses: pageSliceMisses.toString(),
+      operationWasmExecNs: (active.wasmExecNs).toString(),
+      operationElapsedNs: (process.hrtime.bigint() - operationStarted).toString(),
+      residentInstanceCreates: realLibCounters.residentInstanceCreates,
+      residentInstanceReuses: realLibCounters.residentInstanceReuses,
+      sourceModuleSha256: realLibModuleSha256,
+    };
+    process.stderr.write(`KWFEX_LIVE_REAL_LIB_HOST_ACTION profile=${profile} ${JSON.stringify(summary)}\n`);
+    process.stderr.write(`KWFEX_LIVE_REAL_LIB_HOST_SUMMARY profile=${profile} ${JSON.stringify({
+      dispatches: realLibCounters.dispatches,
+      completed: realLibCounters.completed,
+      rejected: realLibCounters.rejected,
+      residentInstanceCreates: realLibCounters.residentInstanceCreates,
+      residentInstanceReuses: realLibCounters.residentInstanceReuses,
+      operationGuestVaImports: realLibCounters.guestVaImports,
+      operationTlbBindingCallbacks: realLibCounters.tlbBindingCallbacks,
+      operationTlbBaseQueries: realLibCounters.tlbBaseQueries,
+      pageSliceHits: realLibCounters.pageSliceHits.toString(),
+      pageSliceMisses: realLibCounters.pageSliceMisses.toString(),
+      wasmExecNs: realLibCounters.wasmExecNs.toString(),
+      dispatchWallNs: realLibCounters.dispatchWallNs.toString(),
+    })}\n`);
+    return packed(status, status === 0 ? 65536 : 0);
+  } finally {
+    if (unbindTlb) {
+      const unbind = unbindTlb;
+      unbindTlb = null;
+      timedWasmExec(() => unbind());
+    }
+    active = null;
+  }
 }
 
 function instantiateC1Atomics(kernel, memory) {
@@ -1511,6 +1766,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     return dispatchC11Atomics(kernel, memory, cpu, a1, a2, a3, a5);
   if ((op >>> 0) === 1 && address(a0) === GROUP_E_COMMAND && groupEModule)
     return dispatchGroupE(kernel, memory, cpu, a1, a2, a3, a4);
+  if ((op >>> 0) === 1 && address(a0) === REAL_LIB_COMMAND && realLibModule)
+    return dispatchRealLib(kernel, memory, cpu, a1, a2, a3, a4, a5);
   const guestArgs = [address(a0), address(a1), address(a2), u32(a3), u32(a4), address(a5)];
   const operation = op >>> 0;
   const key = `${operation}:${address(a0)}:${address(a1)}:${address(a2)}:${address(a3)}:${address(a4)}:${address(a5)}:${address(resultVa)}`;

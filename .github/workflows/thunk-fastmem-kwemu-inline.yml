@@ -26,12 +26,12 @@ jobs:
       UNKERNEL_PIN: '242405bba3ba617b63044c03e6d7d8ce53bf82f1'
       PR96_PIN: '68c381dad47320701a1bb7d0bb6f439f4e0dc3b0'
       TOOLING_PIN: '7ea1185f44b91742163440ef03e5a167420c6adb'
-      Z3_RUN_PIN: '52981641371'
-      Z3_RUN_MERGE_PIN: 'd9eafff577f49c307198161d9bc6495befc7d81d'
-      Z3_ADAPTER_RUN_PIN: '52981641471'
-      Z3_ARTIFACT_ID: '18337550362'
-      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-c1632a29c5f53451825423cf7be06d18b075b0cb'
-      Z3_ARTIFACT_DIGEST: 'sha256:5aeae4d40df43d272f165f254c96f5a9334205b6a78c573876ce7010b7c2499f'
+      Z3_RUN_PIN: '53023772555'
+      Z3_RUN_MERGE_PIN: 'b80d899bb63dcd9bb602e99f951eced809b4105a'
+      Z3_ADAPTER_RUN_PIN: '53023772591'
+      Z3_ARTIFACT_ID: '18354705282'
+      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-72c942f150ae0fc0126ccf329c1ce8a29f6affab'
+      Z3_ARTIFACT_DIGEST: 'sha256:d5252913cbb956f3a767008028f08a598d7dd0034360d72aa405b35b9f8607bb'
       C1_RUN_PIN: '52995542532'
       C1_HEAD_PIN: '5e58a38b734b963b7a48d91630b51afc5a1d8cef'
       C1_ARTIFACT_ID: '18342458170'
@@ -125,8 +125,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52981641371'
-          name: thunk-fastmem-inline-c1632a29c5f53451825423cf7be06d18b075b0cb
+          run-id: '53023772555'
+          name: thunk-fastmem-inline-72c942f150ae0fc0126ccf329c1ce8a29f6affab
           path: inputs/z3
       - uses: actions/download-artifact@v4
         with:
@@ -322,6 +322,32 @@ jobs:
               find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
             ' > "$RUNNER_TEMP/init-c11-atomics-$width.cpio")
           done
+          for width in 64 32; do
+            profile="up$width"
+            for arm in stock inline; do
+              app_dir="$RUNNER_TEMP/real-lib-$arm-$profile-app"
+              mkdir -p "$app_dir/dev"
+              if [[ "$arm" == stock ]]; then
+                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
+                  -DKWFEX_REAL_LIB_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
+                  thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
+                  -o "$app_dir/init"
+              else
+                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
+                  -DKWFEX_REAL_LIB_INLINE=1 \
+                  -DKWFEX_REAL_LIB_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
+                  -o "$app_dir/init"
+              fi
+              (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+                mknod -m 600 dev/console c 5 1
+                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+              ' > "$RUNNER_TEMP/init-real-lib-$arm-$width.cpio")
+            done
+          done
           clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
             -ffreestanding -fno-builtin -fno-stack-protector \
             -Wall -Wextra -Werror -DKWFEX_GROUP_E_CHECKED=1 \
@@ -341,6 +367,18 @@ jobs:
             -z stack-size=65536 --export=kwfex_group_e_fill_u32 \
             "$RUNNER_TEMP/group-e-live.o" \
             -o "$RUNNER_TEMP/group-e-live-raw.wasm"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O3 -flto \
+            -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror -DKWFEX_REAL_LIB_WASM=1 \
+            -I inputs/z3/thunk/fastmem-fex/inline \
+            -c thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
+            -o "$RUNNER_TEMP/real-lib-lto.o"
+          wasm-ld-22 --lto-O2 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 \
+            --export=kwfex_real_lib_lto_run \
+            --export=kwfex_real_lib_lto_probe_write \
+            "$RUNNER_TEMP/real-lib-lto.o" \
+            -o "$RUNNER_TEMP/real-lib-lto-raw.wasm"
       - name: Boot checked C and real current-CPU inline D (UP64 first, UP32 independent)
         timeout-minutes: 75
         run: |
@@ -395,6 +433,22 @@ jobs:
             else
               wasm-validate --enable-multi-memory \
                 "results/group-e-live-d-$profile.wasm"
+            fi
+            node inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs \
+              "$RUNNER_TEMP/real-lib-lto-raw.wasm" \
+              --tlb-layout "$RUNNER_TEMP/emitted-$profile/$profile-tlb-layout.json" \
+              --emit-page-slice --max-span-pages 16 --counters \
+              --out-d "results/real-lib-lto-d-$profile.wasm" \
+              --report "results/real-lib-lto-report-$profile.json" |
+              tee "results/real-lib-lto-emit-$profile.txt"
+            jq -e '.d.mode == "D" and .d.emitPageSliceHelpers == true and .d.maxSpanPages == 16 and .d.rawPageSliceImportsLowered >= 2 and .d.backingRawImportsLowered >= 1' \
+              "results/real-lib-lto-report-$profile.json" >/dev/null
+            if [[ "$width" == 64 ]]; then
+              wasm-validate --enable-memory64 --enable-multi-memory \
+                "results/real-lib-lto-d-$profile.wasm"
+            else
+              wasm-validate --enable-multi-memory \
+                "results/real-lib-lto-d-$profile.wasm"
             fi
             cp "$RUNNER_TEMP/emitted-$profile/pr92_mode_c.wasm" \
               "results/pr92_mode_c-$profile.wasm"
@@ -588,16 +642,64 @@ jobs:
           node thunk/fastmem-fex/kwemu-inline/verify_live_c11_atomics.mjs \
             results/c11-atomics-64.out results/c11-atomics-32.out \
             results/c11-atomics-live.json | tee results/c11-atomics-live-summary.txt
+          for width in 64 32; do
+            profile="up$width"
+            stock_log="results/real-lib-$width-stock"
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$PWD/inputs/stock/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-real-lib-stock-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$stock_log.out" 2>"$stock_log.err" || {
+                tail -n 100 "$stock_log.out" "$stock_log.err"
+                exit 1
+              }
+            cat "$stock_log.err" >> "$stock_log.out"
+            grep -F "KWFEX_LIVE_REAL_LIB_LTO_PASS arm=stock_kwemu profile=$profile " \
+              "$stock_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$stock_log.out"
+
+            inline_log="results/real-lib-$width-inline"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=1 \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-$profile.wasm" \
+            KWFEX_INLINE_REAL_LIB_MODULE_PATH="$PWD/results/real-lib-lto-d-$profile.wasm" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-real-lib-inline-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$inline_log.out" 2>"$inline_log.err" || {
+                tail -n 100 "$inline_log.out" "$inline_log.err"
+                exit 1
+              }
+            cat "$inline_log.err" >> "$inline_log.out"
+            grep -F "KWFEX_LIVE_REAL_LIB_LTO_PASS arm=inline_d_group_e profile=$profile " \
+              "$inline_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$inline_log.out"
+            grep -F "KWFEX_LIVE_REAL_LIB_HOST_SUMMARY profile=$profile " \
+              "$inline_log.out"
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_real_lib_lto.mjs \
+            results/real-lib-64-stock.out results/real-lib-64-inline.out up64 \
+            results/real-lib-32-stock.out results/real-lib-32-inline.out up32 \
+            results/real-lib-lto-live.json | tee results/real-lib-lto-live-summary.txt
           cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/quiet-timing-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/group-e-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/c11-atomics-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/real-lib-lto-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
           sha256sum inputs/stock/kernel*.wasm inputs/z3/out/pr92_raw.wasm \
             inputs/z3/out/pr92_mode_c.wasm results/pr92_mode_c-*.wasm \
             results/pr92_mode_d-*.wasm results/candidate-kernel*.wasm \
             results/group-e-live-d-*.wasm results/group-e-live-checked.wasm \
             inputs/c1/guestva-c1-atomics-mode-d-up32.wasm \
             inputs/c1/guestva-c1-atomics-mode-d-up64.wasm \
+            results/real-lib-lto-d-*.wasm results/real-lib-lto-report-*.json \
+            thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
+            thunk/fastmem-fex/kwemu-inline/real_lib_lto.h \
+            thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
+            thunk/fastmem-fex/kwemu-inline/verify_real_lib_lto.mjs \
             > results/all-kernel-module-sha256.txt
       - uses: actions/upload-artifact@v4
         if: always()

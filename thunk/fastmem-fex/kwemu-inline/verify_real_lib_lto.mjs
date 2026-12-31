@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+
+assert.equal(process.argv.length, 9,
+  'usage: verify_real_lib_lto.mjs stock64 inline64 up64 stock32 inline32 up32 trace.json');
+
+function fields(line, prefix) {
+  assert.ok(line.startsWith(prefix), `missing ${prefix}`);
+  return Object.fromEntries([...line.slice(prefix.length).trim().matchAll(
+    /([A-Za-z0-9_]+)=([^\s]+)/g)].map((match) => [match[1], match[2]]));
+}
+
+function readPass(path, expectedArm, expectedProfile) {
+  const text = readFileSync(path, 'utf8');
+  assert.match(text, /kernel exited: halt \(code 0\)/,
+    `${path}: live ABI 10 Linux did not halt cleanly`);
+  assert.doesNotMatch(text, /Kernel panic|wasm trap|KWFEX_LIVE_REAL_LIB_LTO_FAIL/,
+    `${path}: live real-library workload failed`);
+  const markerPrefix = 'KWFEX_LIVE_REAL_LIB_LTO_PASS ';
+  const lines = text.split(/\r?\n/).filter((line) => line.includes(markerPrefix));
+  assert.equal(lines.length, 1, `${path}: expected exactly one workload marker`);
+  const marker = fields(lines[0].slice(lines[0].indexOf(markerPrefix)), markerPrefix);
+  assert.equal(marker.arm, expectedArm);
+  assert.equal(marker.profile, expectedProfile);
+  assert.equal(marker.bytes, '65536');
+  assert.equal(marker.rounds, '64');
+  assert.equal(marker.output_bytes, '65536');
+  assert.equal(marker.zero_copy, '1');
+  assert.equal(marker.liveLinuxIntegration, 'true');
+  assert.match(marker.output_sha256 ?? '', /^[0-9a-f]{64}$/);
+  assert.ok(BigInt(marker.elapsed_ns) > 0n,
+    `${path}: workload elapsed time is missing`);
+  return { path, marker, text };
+}
+
+function readInlineActions(run, profile) {
+  const prefix = `KWFEX_LIVE_REAL_LIB_HOST_ACTION profile=${profile} `;
+  const lines = run.text.split(/\r?\n/).filter((line) => line.startsWith(prefix));
+  assert.equal(lines.length, 4,
+    `${run.path}: expected warmup, measure, read-only and code-page actions`);
+  const actions = lines.map((line) => JSON.parse(line.slice(prefix.length)));
+  assert.deepEqual(actions.map((action) => action.phase),
+    ['warmup', 'measure', 'read_only', 'code_page']);
+  assert.deepEqual(actions.map((action) => action.rounds), [1, 64, 0, 0]);
+  assert.deepEqual(actions.map((action) => action.residentInstanceCreates),
+    [1, 1, 1, 1]);
+  assert.deepEqual(actions.map((action) => action.residentInstanceReuses),
+    [0, 1, 2, 3]);
+  for (const action of actions) {
+    assert.equal(action.mode, 'd');
+    assert.equal(action.profile, profile);
+    assert.equal(action.operationGuestVaImports, 0,
+      `${run.path}/${action.phase}: GuestVA import was used`);
+    assert.equal(action.operationTlbBindingCallbacks, 0,
+      `${run.path}/${action.phase}: TLB callback was used`);
+    assert.equal(action.operationTlbBaseQueries, 0,
+      `${run.path}/${action.phase}: TLB base query was used`);
+    assert.equal(action.pageSliceMisses, '0',
+      `${run.path}/${action.phase}: a page-slice lookup missed`);
+  }
+  for (const phase of ['warmup', 'measure']) {
+    const action = actions.find((item) => item.phase === phase);
+    assert.equal(action.status, 0, `${run.path}/${phase}: operation failed`);
+    assert.equal(action.completed, true);
+    assert.equal(action.outputBytes, 65536,
+      `${run.path}/${phase}: expected the full guest output span`);
+    assert.ok(BigInt(action.pageSliceHits) > 0n,
+      `${run.path}/${phase}: no direct page-slice access was observed`);
+    assert.ok(BigInt(action.operationWasmExecNs) > 0n,
+      `${run.path}/${phase}: Wasm execution was not timed`);
+  }
+  for (const phase of ['read_only', 'code_page']) {
+    const action = actions.find((item) => item.phase === phase);
+    assert.notEqual(action.status, 0,
+      `${run.path}/${phase}: protected write preflight unexpectedly succeeded`);
+    assert.equal(action.completed, false);
+  }
+  const summaryPrefix = `KWFEX_LIVE_REAL_LIB_HOST_SUMMARY profile=${profile} `;
+  const summaryLines = run.text.split(/\r?\n/).filter((line) =>
+    line.startsWith(summaryPrefix));
+  assert.equal(summaryLines.length, 4,
+    `${run.path}: expected one cumulative host summary per action`);
+  const summary = JSON.parse(summaryLines.at(-1).slice(summaryPrefix.length));
+  assert.equal(summary.dispatches, 4);
+  assert.equal(summary.completed, 2);
+  assert.equal(summary.rejected, 2);
+  assert.equal(summary.residentInstanceCreates, 1);
+  assert.equal(summary.residentInstanceReuses, 3);
+  assert.equal(summary.operationGuestVaImports, 0);
+  assert.equal(summary.operationTlbBindingCallbacks, 0);
+  assert.equal(summary.operationTlbBaseQueries, 0);
+  assert.ok(BigInt(summary.pageSliceHits) > 0n);
+  assert.equal(summary.pageSliceMisses, '0');
+  return { actions, summary };
+}
+
+function compare(stock, inline, profile) {
+  assert.equal(stock.marker.output_sha256, inline.marker.output_sha256,
+    `${profile}: native x86 and inline Wasm output SHA-256 differ`);
+  const host = readInlineActions(inline, profile);
+  assert.equal(inline.marker.ro_mutated, '0',
+    `${profile}: read-only target bytes changed`);
+  assert.equal(inline.marker.code_flag_mutated, '0',
+    `${profile}: code-marked target bytes changed`);
+  const stockNs = BigInt(stock.marker.elapsed_ns);
+  const inlineNs = BigInt(inline.marker.elapsed_ns);
+  const wasmExecNs = BigInt(host.actions[1].operationWasmExecNs);
+  const result = {
+    profile,
+    algorithm: 'shared-C-CRC32-Adler32',
+    inputBytes: 65536,
+    rounds: 64,
+    outputBytes: 65536,
+    outputSha256: stock.marker.output_sha256,
+    stockElapsedNs: stockNs.toString(),
+    inlineElapsedNs: inlineNs.toString(),
+    stockOverInline: Number(stockNs) / Number(inlineNs),
+    inlineWasmExecNs: wasmExecNs.toString(),
+    pageSliceHits: host.summary.pageSliceHits,
+    pageSliceMisses: host.summary.pageSliceMisses,
+    operationGuestVaImports: host.summary.operationGuestVaImports,
+    operationTlbBindingCallbacks: host.summary.operationTlbBindingCallbacks,
+    operationTlbBaseQueries: host.summary.operationTlbBaseQueries,
+    residentInstanceCreates: host.summary.residentInstanceCreates,
+    residentInstanceReuses: host.summary.residentInstanceReuses,
+    readOnlyMutated: Number(inline.marker.ro_mutated),
+    codeFlagMutated: Number(inline.marker.code_flag_mutated),
+    cleanHalts: 2,
+  };
+  process.stdout.write(
+    `KWFEX_LIVE_REAL_LIB_LTO_COMPARE profile=${profile} bytes=65536 rounds=64 output_bytes=65536 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} inline_wasm_exec_ns=${result.inlineWasmExecNs} warm_guestva_imports=${result.operationGuestVaImports} warm_tlb_callbacks=${result.operationTlbBindingCallbacks} warm_tlb_base_queries=${result.operationTlbBaseQueries} page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} ro_mutated=${result.readOnlyMutated} code_flag_mutated=${result.codeFlagMutated} resident_creates=${result.residentInstanceCreates} resident_reuses=${result.residentInstanceReuses}\n`);
+  return result;
+}
+
+const stock64 = readPass(process.argv[2], 'stock_kwemu', 'up64');
+const inline64 = readPass(process.argv[3], 'inline_d_group_e', 'up64');
+assert.equal(process.argv[4], 'up64');
+const stock32 = readPass(process.argv[5], 'stock_kwemu', 'up32');
+const inline32 = readPass(process.argv[6], 'inline_d_group_e', 'up32');
+assert.equal(process.argv[7], 'up32');
+const trace = {
+  schema: 'kwfex-live-real-lib-lto-compare-v1',
+  liveLinuxIntegration: true,
+  traceMode: 0,
+  zeroCopy: true,
+  sourceLicense: 'MIT',
+  algorithm: 'shared C CRC32 plus Adler-32 over 64 KiB, 64 measured rounds',
+  pairs: [compare(stock64, inline64, 'up64'),
+    compare(stock32, inline32, 'up32')],
+};
+writeFileSync(process.argv[8], `${JSON.stringify(trace, null, 2)}\n`);
+process.stdout.write(
+  'KWFEX_LIVE_REAL_LIB_LTO_VERIFY_PASS profiles=2 clean_halts=4 liveLinuxIntegration=true\n');
