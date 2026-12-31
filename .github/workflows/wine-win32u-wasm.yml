@@ -947,6 +947,32 @@ jobs:
           print(f"EXTRACTED_WINE_ROP_SUBSET=1 bytes={len(out)}")
           PY
 
+          # Extract verbatim LGPL-2.1-or-later convert_to_8888 (case 24 & case 555) pixel expressions from Wine 11.0 primitives.c!
+          python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_convert_subset.inc" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text()
+          hdr = src[:src.index("*/") + 2]
+          assert "GNU Lesser General Public" in hdr
+          m24 = re.search(r"\*dst_pixel\+\+ = (\(\(rgb\.rgbRed << 16\).*?);", src)
+          m555 = re.search(r"\*dst_pixel\+\+ = (\(\(src_val << 9\).*?\(\(src_val >> 2\) & 0x000007\));", src, re.S)
+          assert m24 and m555, "convert_to_8888 case 24/555 expressions not found in upstream primitives.c"
+          e24 = m24.group(1)
+          e555 = m555.group(1)
+          out = (
+              hdr + "\n\n/* Verbatim convert_to_8888 pixel expressions from wine-mirror/wine@db11d0fe\n"
+              " * dlls/win32u/dibdrv/primitives.c (SPDX-License-Identifier: LGPL-2.1-or-later) */\n"
+              "static inline DWORD kwfex_wine_conv_24_to_8888_px(BYTE r, BYTE g, BYTE b) {\n"
+              "    RGBQUAD rgb = { b, g, r, 0 };\n"
+              f"    return {e24};\n"
+              "}\n"
+              "static inline DWORD kwfex_wine_conv_555_to_8888_px(DWORD src_val) {\n"
+              f"    return {e555};\n"
+              "}\n"
+          )
+          pathlib.Path(sys.argv[2]).write_text(out)
+          print(f"EXTRACTED_WINE_CONVERT_SUBSET=1 bytes={len(out)}")
+          PY
+
           # 6. Group F (Pure Private-Memory Wasm Ceiling, scalar -O2 & -O2 -msimd128, zero GuestVA wrappers!) + V8 Matrix Benchmark (C/D0/D2/D4/F)
           node --check "$ICD/bench_matrix_v8.mjs"
           for mode in scalar simd; do
@@ -966,6 +992,8 @@ jobs:
               --export=kwfex_f_copy_rect_32 \
               --export=kwfex_f_blend_32 \
               --export=kwfex_f_rop_copy_32 \
+              --export=kwfex_f_convert_555_to_8888 \
+              --export=kwfex_f_convert_24_to_8888 \
               "$RUNNER_TEMP/group_f_${mode}.o" \
               -o "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
             wasm-validate "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
@@ -985,6 +1013,8 @@ jobs:
             --export=kwfex_f_copy_rect_32 \
             --export=kwfex_f_blend_32 \
             --export=kwfex_f_rop_copy_32 \
+            --export=kwfex_f_convert_555_to_8888 \
+            --export=kwfex_f_convert_24_to_8888 \
             "$RUNNER_TEMP/group_f_bulk.o" \
             -o "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
           wasm-validate "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
@@ -1125,6 +1155,9 @@ jobs:
             --export=kwfex_z3e_copy_rect_32 \
             --export=kwfex_z3e_rop_copy_32 \
             --export=kwfex_z3e_rop_copy_32_v128 \
+            --export=kwfex_z3e_convert_555_to_8888 \
+            --export=kwfex_z3e_convert_16_to_8888 \
+            --export=kwfex_z3e_convert_24_to_8888 \
             "$RUNNER_TEMP/group_e_z3_wine.o" \
             "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o" \
             -o "$RUNNER_TEMP/group_e_z3_wine_raw.wasm"

@@ -50,6 +50,7 @@ extern void *memset(void *dst, int c, size_t n);
 
 #include "wine_dib_blend_native.inc"
 #include "wine_dib_rop_subset.inc"
+#include "wine_dib_convert_subset.inc"
 
 #define R2_BLACK       1
 #define R2_NOTMERGEPEN 2
@@ -135,6 +136,28 @@ uint32_t kwfex_f_rop_copy_32(int32_t w, int32_t h, int32_t stride, int32_t rop2)
     ROPS_WITHOUT_COPY(d[0], s[0])
 #undef LOOP
     default: return 1u;
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_convert_555_to_8888(int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
+  if (w <= 0 || h <= 0 || (uint64_t)d_stride * (uint64_t)h > F_BUF_CAP || (uint64_t)s_stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  for (int32_t y = 0; y < h; ++y) {
+    DWORD *dp = (DWORD *)(g_f_dst + (size_t)y * (size_t)d_stride);
+    const WORD *sp = (const WORD *)(g_f_src + (size_t)y * (size_t)s_stride);
+    for (int32_t x = 0; x < w; ++x) dp[x] = kwfex_wine_conv_555_to_8888_px(sp[x]);
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_f_convert_24_to_8888(int32_t w, int32_t h, int32_t d_stride, int32_t s_stride) {
+  if (w <= 0 || h <= 0 || (uint64_t)d_stride * (uint64_t)h > F_BUF_CAP || (uint64_t)s_stride * (uint64_t)h > F_BUF_CAP) return 1u;
+  for (int32_t y = 0; y < h; ++y) {
+    DWORD *dp = (DWORD *)(g_f_dst + (size_t)y * (size_t)d_stride);
+    const BYTE *sp = (const BYTE *)(g_f_src + (size_t)y * (size_t)s_stride);
+    for (int32_t x = 0; x < w; ++x) dp[x] = kwfex_wine_conv_24_to_8888_px(sp[x * 3 + 2], sp[x * 3 + 1], sp[x * 3]);
   }
   return 0u;
 }

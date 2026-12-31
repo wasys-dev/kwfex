@@ -380,6 +380,36 @@ for (const cfg of [
       assert.equal(inst.exports.kwfex_z3e_rop_copy_32_v128(DST_VA, SRC_VA, W, H, STRIDE, STRIDE, rop2), 0, `${cfg.name} rop_copy_32_v128 rop2=${rop2} ok`);
       assert.equal(sha256(host.readBytes(DST_VA, BYTES)), ropRef(rop2, dstInit, srcInit), `${cfg.name} rop_copy_32_v128 rop2=${rop2} parity`);
     }
+    /* Verify verbatim Wine 11.0 convert_to_8888 (555, 565 bitfields, 24-bpp) + warm_0_c_calls + COW_RO -5! */
+    {
+      const src16 = new Uint8Array(W * H * 2); fillPattern(src16, 0x5555);
+      const src24 = new Uint8Array(W * H * 3); fillPattern(src24, 0x2424);
+      const exp555 = new Uint8Array(BYTES), exp565 = new Uint8Array(BYTES), exp24 = new Uint8Array(BYTES);
+      const dv16 = new DataView(src16.buffer), dvE555 = new DataView(exp555.buffer), dvE565 = new DataView(exp565.buffer), dvE24 = new DataView(exp24.buffer);
+      for (let i = 0; i < W * H; i++) {
+        const v = dv16.getUint16(i * 2, true);
+        dvE555.setUint32(i * 4, ((v << 9) & 0xf80000) | ((v << 4) & 0x070000) | ((v << 6) & 0x00f800) | ((v << 1) & 0x000700) | ((v << 3) & 0x0000f8) | ((v >> 2) & 0x000007), true);
+        const r5 = (v >> 11) & 0x1f, g6 = (v >> 5) & 0x3f, b5 = v & 0x1f;
+        const r8 = (r5 << 3) | (r5 >> 2), g8 = (g6 << 2) | (g6 >> 4), b8 = (b5 << 3) | (b5 >> 2);
+        dvE565.setUint32(i * 4, (r8 << 16) | (g8 << 8) | b8, true);
+        dvE24.setUint32(i * 4, (src24[i * 3 + 2] << 16) | (src24[i * 3 + 1] << 8) | src24[i * 3], true);
+      }
+      host.writeBytes(SRC_VA, src16); host.writeBytes(DST_VA, dstInit);
+      host.cCalls = 0; host.bindCalls = 0;
+      inst.exports.kwfex_inline_bind_tlb(host.tlbRBase, host.tlbWBase, 1);
+      assert.equal(inst.exports.kwfex_z3e_convert_555_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 2), 0);
+      assert.equal(host.cCalls, 0); assert.equal(host.bindCalls, 0);
+      assert.equal(sha256(host.readBytes(DST_VA, BYTES)), sha256(exp555), `${cfg.name} convert_555_to_8888 parity`);
+      host.writeBytes(DST_VA, dstInit);
+      assert.equal(inst.exports.kwfex_z3e_convert_16_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 2, 11, 5, 0, 5, 6, 5), 0);
+      assert.equal(sha256(host.readBytes(DST_VA, BYTES)), sha256(exp565), `${cfg.name} convert_16(565)_to_8888 parity`);
+      host.writeBytes(SRC_VA, src24); host.writeBytes(DST_VA, dstInit);
+      assert.equal(inst.exports.kwfex_z3e_convert_24_to_8888(DST_VA, SRC_VA, W, H, STRIDE, W * 3), 0);
+      assert.equal(sha256(host.readBytes(DST_VA, BYTES)), sha256(exp24), `${cfg.name} convert_24_to_8888 parity`);
+      inst.exports.kwfex_inline_unbind_tlb();
+      /* Restore srcInit for subsequent checks! */
+      host.writeBytes(SRC_VA, srcInit);
+    }
     const statsAfter = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => u64(inst.exports.kwfex_inline_stats(i)).toString());
     c2Compat[cfg.name].statsAfterRun0to7 = statsAfter;
     inst.exports.kwfex_inline_reset_stats();
