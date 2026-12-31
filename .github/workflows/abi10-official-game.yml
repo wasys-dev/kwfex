@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: MIT
+# Z3 ABI 10 official-page game scenario contract, C3 #104 wiring, and executable
+# consumer callback behavioral tests (mock ctx — zero duplicate image/page boots).
+# Path-filtered pull_request + workflow_dispatch only (no push auto-trigger).
+name: ABI 10 official-page game contract (Z3)
+
+on:
+  pull_request:
+    paths:
+      - 'test/abi10-official-game/**'
+      - '.github/workflows/abi10-official-game.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  official-game-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      C3_PR104_PIN: b9a1e9ee6f19dd80e1f1a3faaf6fb4f19b87e72b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out C3 #104 official-page interface read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b9a1e9ee6f19dd80e1f1a3faaf6fb4f19b87e72b
+          path: vendor/c3-official-page
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Verify C3 #104 wiring and run behavioral mock-ctx consumer suite
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          node --check test/abi10-official-game/official-game-contract.mjs
+          node --check test/abi10-official-game/official-game-plan.mjs
+          node --check test/abi10-official-game/run-official-game-consumer.mjs
+          node --check test/abi10-official-game/test-official-game-contract.mjs
+          node --check test/abi10-official-game/test-official-game-consumer.mjs
+          node vendor/c3-official-page/test/abi10-official-page/relay-command.mjs \
+            --flavour wow64 --program /tmp/fteqw/fteqw64.exe -- \
+            -basedir 'Z:\tmp\fteqw' -window -width 480 -height 360 -nosplash \
+            -updatesrc '' +set vid_renderer d3d11 +set con_logname ci_fteqw.log \
+            +exec ci_dxvk.cfg > out/fteqw-relay-command.json
+          node test/abi10-official-game/test-official-game-contract.mjs \
+            --c3-contract vendor/c3-official-page/test/abi10-official-page/contract.json \
+            --relay-json out/fteqw-relay-command.json | tee out/contract.txt
+          node test/abi10-official-game/test-official-game-consumer.mjs \
+            --c3-contract vendor/c3-official-page/test/abi10-official-page/contract.json \
+            | tee out/consumer-mock.txt
+          node test/abi10-official-game/official-game-plan.mjs \
+            --c3-contract vendor/c3-official-page/test/abi10-official-page/contract.json \
+            --relay-json out/fteqw-relay-command.json \
+            --out out/official-game-relay-plan.json
+          cat out/contract.txt out/consumer-mock.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload C3 #104 wiring, consumer test & relay plan JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi10-official-game-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/contract.txt
+            out/consumer-mock.txt
+            out/fteqw-relay-command.json
+            out/official-game-relay-plan.json
+          retention-days: 14
