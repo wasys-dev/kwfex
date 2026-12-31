@@ -2226,8 +2226,8 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
                        UseBackingBulkCopy);
 
   for (PHINode *Phi : Shape.Phis) {
+    Value *Back = Phi->getIncomingValue(Phi->getBasicBlockIndex(Header));
     if (!UseBackingBulkCopy) {
-      Value *Back = Phi->getIncomingValue(Phi->getBasicBlockIndex(Header));
       FastPhis.lookup(Phi)->addIncoming(loopMappedValue(Back, ClonedValues), FastBody);
     }
     StatePhis.lookup(Phi)->addIncoming(Back, Header);
@@ -2422,7 +2422,7 @@ public:
 
         Instruction *InsertBefore = Preheader->getTerminator();
         for (LoadInst *Load : PrivateLoads) {
-          Load->moveBefore(InsertBefore);
+          Load->moveBefore(InsertBefore->getIterator());
           ++HoistedLoads;
         }
         ++HoistedLoops;
