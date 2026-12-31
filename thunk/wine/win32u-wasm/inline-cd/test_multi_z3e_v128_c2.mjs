@@ -951,7 +951,7 @@ for (const [tw, th, colorArgb] of [
       }
     };
     mapContig(cDst, dBytes);
-    mapContig(cMask, tw * th);
+    mapContig(cMask, tw * th * 2); /* 128 KiB (32 pages): fits both 8-bpp masks and 16-bpp RGB565 buffers! */
     hContig.writeBytes(cDst, dstT);
     hContig.writeBytes(cMask, maskT);
     const iContig = new WebAssembly.Instance(mod, hContig.imports());
