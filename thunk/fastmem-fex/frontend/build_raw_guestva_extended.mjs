@@ -70,6 +70,7 @@ function dropEmptyTable64(section, allSections) {
   const count = readU32(section.data, st);
   let removed = 0;
   let hasOtherTable = false;
+  const removedBounds = [];
   for (let i = 0; i < count; i++) {
     if (st.p >= section.data.length) throw new Error("truncated table type");
     const refType = section.data[st.p++];
@@ -87,12 +88,14 @@ function dropEmptyTable64(section, allSections) {
       continue;
     }
     const min = readU64(section.data, st);
-    if (hasMax) {
-      readU64(section.data, st);
-      throw new Error(`table64 ${i} has a maximum and is not an empty linker table`);
+    const max = hasMax ? readU64(section.data, st) : null;
+    const emptyLinkerShape = (min === 0n && (max === null || max === 0n)) ||
+      (min === 1n && max === 1n);
+    if (!emptyLinkerShape) {
+      throw new Error(`table64 ${i} has unsupported linker bounds min=${min} max=${max ?? "none"}`);
     }
-    if (min !== 0n) throw new Error(`table64 ${i} is not empty (minimum=${min})`);
     removed++;
+    removedBounds.push(`${min}/${max ?? "none"}`);
   }
   if (st.p !== section.data.length) throw new Error("trailing table section bytes");
   if (removed === 0) return null;
@@ -100,7 +103,7 @@ function dropEmptyTable64(section, allSections) {
 
   assertNoTableExports(allSections.find((candidate) => candidate.id === 7));
   assertNoElementSegments(allSections.find((candidate) => candidate.id === 9));
-  console.log(`RAW_GUESTVA_UNUSED_TABLE64_REMOVED count=${removed} min=0 max=none exports=0 elements=0`);
+  console.log(`RAW_GUESTVA_UNUSED_TABLE64_REMOVED count=${removed} bounds=${removedBounds.join(",")} exports=0 elements=0`);
   return true;
 }
 
@@ -182,7 +185,7 @@ for (const section of sections) {
   if (section.id === 2) output.push(...encSection(2, encVec([memImport])));
   else if (section.id === 3) output.push(...encSection(3, encVec([...stubTypes, ...definedTypes].map(encU32))));
   else if (section.id === 10) output.push(...encSection(10, encVec([...bodies, ...originalBodies])));
-  else if (section.id === 4 && dropTable64Section) { /* unused zero-sized table64 */ }
+  else if (section.id === 4 && dropTable64Section) { /* unused linker table64; WABT checks code references */ }
   else if (section.id !== 0) output.push(...encSection(section.id, [...section.data]));
 }
 writeFileSync(outPath, Uint8Array.from(output));
