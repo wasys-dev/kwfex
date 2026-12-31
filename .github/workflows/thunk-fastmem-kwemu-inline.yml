@@ -258,7 +258,8 @@ jobs:
             local app_dir="$RUNNER_TEMP/app-$arm"
             mkdir -p "$app_dir/dev"
             gcc -static -no-pie -O2 -Wall -Wextra -Werror \
-              -DKWFEX_ARM="$arm" "$RUNNER_TEMP/guest_workload_c2.c" \
+              -DKWFEX_ARM="$arm" -I vendor/pr96/thunk/fastmem-fex/mm \
+              "$RUNNER_TEMP/guest_workload_c2.c" \
               -o "$app_dir/init"
             (cd "$app_dir" && fakeroot bash -euo pipefail -c '
               mknod -m 600 dev/console c 5 1
