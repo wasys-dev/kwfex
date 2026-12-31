@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: MIT
+// C/LLVM GuestVA provenance and scalar lowering frontend.
+
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/Twine.h"
+#include "llvm/Config/llvm-config.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/PassPlugin.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <cstdlib>
+#include <cstdint>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace llvm;
+
+namespace {
+
+struct FunctionStats {
+  std::string Name;
+  std::vector<std::string> Roots;
+  uint64_t PrivateLoads = 0;
+  uint64_t PrivateStores = 0;
+  uint64_t GuestLoads = 0;
+  uint64_t GuestStores = 0;
+  uint64_t GuestGEPs = 0;
+  uint64_t GuestPhis = 0;
+  uint64_t GuestSelects = 0;
+  uint64_t GuestCasts = 0;
+  uint64_t CallsWithGuestArgs = 0;
+  uint64_t NestedGuestPointerFields = 0;
+  std::vector<std::string> Flow;
+};
+
+struct AccessRewrite {
+  Instruction *Inst;
+  bool IsLoad;
+  std::string Stub;
+};
+
+[[noreturn]] void reject(const Instruction *I, const Twine &Why) {
+  errs() << "KWFEX_GUESTVA_REJECT " << Why;
+  if (I) {
+    errs() << " at ";
+    I->print(errs());
+  }
+  errs() << "\n";
+  std::exit(1);
+}
+
+std::string jsonEscape(StringRef S) {
+  std::string Out;
+  for (unsigned char C : S) {
+    switch (C) {
+    case '"': Out += "\\\""; break;
+    case '\\': Out += "\\\\"; break;
+    case '\n': Out += "\\n"; break;
+    case '\r': Out += "\\r"; break;
+    case '\t': Out += "\\t"; break;
+    default:
+      if (C < 0x20) Out += '?';
+      else Out += static_cast<char>(C);
+    }
+  }
+  return Out;
+}
+
+unsigned pointerAS(const Value *V) {
+  auto *PT = dyn_cast<PointerType>(V->getType());
+  return PT ? PT->getAddressSpace() : 0;
+}
+
+std::string rawLoadName(unsigned Bits) {
+  if (Bits == 8) return "__kwfex_gva_raw_load_u8";
+  if (Bits == 16) return "__kwfex_gva_raw_load_u16";
+  if (Bits == 32) return "__kwfex_gva_raw_load_u32";
+  if (Bits == 64) return "__kwfex_gva_raw_load_u64";
+  return {};
+}
+
+std::string rawStoreName(unsigned Bits) {
+  if (Bits == 8) return "__kwfex_gva_raw_store_u8";
+  if (Bits == 16) return "__kwfex_gva_raw_store_u16";
+  if (Bits == 32) return "__kwfex_gva_raw_store_u32";
+  if (Bits == 64) return "__kwfex_gva_raw_store_u64";
+  return {};
+}
+
+std::string valueLabel(const Value *V) {
+  return V->hasName() ? V->getName().str() : "<unnamed>";
+}
+
+unsigned guestValueBits(Type *T, const DataLayout &DL, const Instruction *I) {
+  if (auto *IT = dyn_cast<IntegerType>(T)) {
+    const unsigned Bits = IT->getBitWidth();
+    if (Bits == 8 || Bits == 16 || Bits == 32 || Bits == 64) return Bits;
+    reject(I, "UNSUPPORTED_GUEST_INTEGER_WIDTH");
+  }
+  if (auto *PT = dyn_cast<PointerType>(T)) {
+    if (PT->getAddressSpace() != 1 || DL.getPointerSizeInBits(1) != 64)
+      reject(I, "GUEST_POINTER_WIDTH_MUST_BE_64");
+    return 64;
+  }
+  reject(I, "UNSUPPORTED_GUEST_MEMORY_TYPE");
+}
+
+void writeReport(const Module &M, const DataLayout &DL,
+                 const std::vector<FunctionStats> &PerFunction) {
+  const char *Path = std::getenv("KWFEX_GUESTVA_REPORT");
+  if (!Path || !*Path) return;
+
+  uint64_t PrivateLoads = 0, PrivateStores = 0, GuestLoads = 0, GuestStores = 0;
+  uint64_t GEPs = 0, Phis = 0, Selects = 0, Casts = 0, Calls = 0, Nested = 0;
+  std::ostringstream O;
+  O << "{\n  \"schema\":\"kwfex.guestva-provenance.v1\",\n"
+    << "  \"target_triple\":\"" << jsonEscape(M.getTargetTriple()) << "\",\n"
+    << "  \"guest_address_space\":1,\n  \"guest_pointer_bits\":"
+    << DL.getPointerSizeInBits(1) << ",\n  \"functions\":[\n";
+
+  bool First = true;
+  std::vector<std::string> AllFlow;
+  for (const FunctionStats &F : PerFunction) {
+    if (!First) O << ",\n";
+    First = false;
+    O << "    {\"name\":\"" << jsonEscape(F.Name) << "\",\"guest_roots\":[";
+    for (size_t I = 0; I < F.Roots.size(); ++I) {
+      if (I) O << ',';
+      O << "\"" << jsonEscape(F.Roots[I]) << "\"";
+    }
+    for (const std::string &Flow : F.Flow) AllFlow.push_back(Flow);
+    O << "],\"private_loads\":" << F.PrivateLoads
+      << ",\"private_stores\":" << F.PrivateStores
+      << ",\"guest_loads\":" << F.GuestLoads
+      << ",\"guest_stores\":" << F.GuestStores
+      << ",\"guest_geps\":" << F.GuestGEPs
+      << ",\"guest_phi_merges\":" << F.GuestPhis
+      << ",\"guest_select_merges\":" << F.GuestSelects
+      << ",\"guest_same_space_casts\":" << F.GuestCasts
+      << ",\"calls_with_guest_args\":" << F.CallsWithGuestArgs
+      << ",\"private_loads_of_64bit_guest_pointer_fields\":"
+      << F.NestedGuestPointerFields << "}";
+    PrivateLoads += F.PrivateLoads;
+    PrivateStores += F.PrivateStores;
+    GuestLoads += F.GuestLoads;
+    GuestStores += F.GuestStores;
+    GEPs += F.GuestGEPs;
+    Phis += F.GuestPhis;
+    Selects += F.GuestSelects;
+    Casts += F.GuestCasts;
+    Calls += F.CallsWithGuestArgs;
+    Nested += F.NestedGuestPointerFields;
+  }
+  O << "\n  ],\n  \"totals\":{\"private_loads\":" << PrivateLoads
+    << ",\"private_stores\":" << PrivateStores
+    << ",\"guest_loads\":" << GuestLoads
+    << ",\"guest_stores\":" << GuestStores
+    << ",\"guest_geps\":" << GEPs
+    << ",\"guest_phi_merges\":" << Phis
+    << ",\"guest_select_merges\":" << Selects
+    << ",\"guest_same_space_casts\":" << Casts
+    << ",\"calls_with_guest_args\":" << Calls
+    << ",\"private_loads_of_64bit_guest_pointer_fields\":" << Nested
+    << "},\n  \"pointer_flow\":[";
+  for (size_t I = 0; I < AllFlow.size(); ++I) {
+    if (I) O << ',';
+    O << AllFlow[I];
+  }
+  O << "],\n  \"unsupported_guest_ops\":\"rejected before Wasm emission\"\n}\n";
+
+  std::ofstream File(Path, std::ios::binary);
+  if (!File) reject(nullptr, "CANNOT_WRITE_PROVENANCE_REPORT");
+  File << O.str();
+  if (!File) reject(nullptr, "FAILED_WRITING_PROVENANCE_REPORT");
+}
+
+class GuestVaFrontendPass : public PassInfoMixin<GuestVaFrontendPass> {
+public:
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    const DataLayout &DL = M.getDataLayout();
+    if (DL.getPointerSizeInBits(1) != 64)
+      reject(nullptr, "GUEST_ADDRESS_SPACE_1_MUST_HAVE_64BIT_POINTERS");
+
+    std::vector<FunctionStats> Stats;
+    SmallVector<AccessRewrite, 32> Rewrites;
+    for (Function &F : M) {
+      if (F.isDeclaration()) continue;
+      FunctionStats FS;
+      FS.Name = F.getName().str();
+      for (Argument &A : F.args()) {
+        if (pointerAS(&A) > 1)
+          reject(nullptr, "UNSUPPORTED_POINTER_ADDRESS_SPACE_IN_FUNCTION_ARGUMENT");
+        if (pointerAS(&A) == 1) {
+          FS.Roots.push_back(A.hasName() ? A.getName().str() : "<unnamed>");
+          FS.Flow.push_back("{\"function\":\"" + jsonEscape(FS.Name) +
+                            "\",\"kind\":\"typed_guest_root\",\"value\":\"" +
+                            jsonEscape(valueLabel(&A)) + "\",\"address_space\":1,\"bits\":64}");
+        }
+      }
+
+      for (Instruction &I : instructions(F)) {
+        if (auto *ASC = dyn_cast<AddrSpaceCastInst>(&I)) {
+          if (pointerAS(ASC->getOperand(0)) != pointerAS(ASC))
+            reject(ASC, "AMBIGUOUS_PRIVATE_GUEST_ADDRESS_SPACE_CAST");
+        }
+        if (auto *I2P = dyn_cast<IntToPtrInst>(&I)) {
+          if (pointerAS(I2P) == 1)
+            reject(I2P, "UNROOTED_INTEGER_TO_GUEST_POINTER");
+        }
+        if (auto *P2I = dyn_cast<PtrToIntInst>(&I)) {
+          if (pointerAS(P2I->getPointerOperand()) == 1)
+            reject(P2I, "GUEST_POINTER_INTEGER_CAST_LOSES_PROVENANCE");
+        }
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+          if (GEP->getPointerAddressSpace() == 1) {
+            ++FS.GuestGEPs;
+            FS.Flow.push_back("{\"function\":\"" + jsonEscape(FS.Name) +
+                              "\",\"kind\":\"guest_gep\",\"base\":\"" +
+                              jsonEscape(valueLabel(GEP->getPointerOperand())) +
+                              "\",\"result\":\"" + jsonEscape(valueLabel(GEP)) +
+                              "\",\"address_space\":1,\"pointer_bits\":64}");
+          }
+          else if (GEP->getPointerAddressSpace() > 1)
+            reject(GEP, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+        }
+        if (auto *P = dyn_cast<PHINode>(&I)) {
+          if (pointerAS(P) == 1) {
+            ++FS.GuestPhis;
+            FS.Flow.push_back("{\"function\":\"" + jsonEscape(FS.Name) +
+                              "\",\"kind\":\"guest_phi\",\"result\":\"" +
+                              jsonEscape(valueLabel(P)) + "\",\"incoming_count\":" +
+                              std::to_string(P->getNumIncomingValues()) +
+                              ",\"address_space\":1,\"pointer_bits\":64}");
+          }
+          else if (pointerAS(P) > 1) reject(P, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+        }
+        if (auto *S = dyn_cast<SelectInst>(&I)) {
+          if (pointerAS(S) == 1) {
+            ++FS.GuestSelects;
+            FS.Flow.push_back("{\"function\":\"" + jsonEscape(FS.Name) +
+                              "\",\"kind\":\"guest_select\",\"true_value\":\"" +
+                              jsonEscape(valueLabel(S->getTrueValue())) + "\",\"false_value\":\"" +
+                              jsonEscape(valueLabel(S->getFalseValue())) +
+                              "\",\"address_space\":1,\"pointer_bits\":64}");
+          }
+          else if (pointerAS(S) > 1) reject(S, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+        }
+        if (auto *BC = dyn_cast<BitCastInst>(&I)) {
+          if (pointerAS(BC) == 1) {
+            ++FS.GuestCasts;
+            FS.Flow.push_back("{\"function\":\"" + jsonEscape(FS.Name) +
+                              "\",\"kind\":\"guest_same_space_cast\",\"address_space\":1,\"pointer_bits\":64}");
+          }
+          else if (pointerAS(BC) > 1) reject(BC, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+        }
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          bool HasGuestArg = false;
+          const bool HasGuestResult = pointerAS(CB) == 1;
+          std::string GuestArgIndexes;
+          unsigned ArgIndex = 0;
+          for (Value *Arg : CB->args()) {
+            if (pointerAS(Arg) == 1) {
+              HasGuestArg = true;
+              if (!GuestArgIndexes.empty()) GuestArgIndexes += ',';
+              GuestArgIndexes += std::to_string(ArgIndex);
+            }
+            else if (pointerAS(Arg) > 1) reject(CB, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+            ++ArgIndex;
+          }
+          if (HasGuestArg || HasGuestResult) {
+            ++FS.CallsWithGuestArgs;
+            const Value *Called = CB->getCalledOperand();
+            FS.Flow.push_back("{\"function\":\"" + jsonEscape(FS.Name) +
+                              "\",\"kind\":\"typed_guest_call\",\"callee\":\"" +
+                              jsonEscape(valueLabel(Called)) + "\",\"guest_argument_indexes\":[" +
+                              GuestArgIndexes + "],\"guest_pointer_result\":" +
+                              (HasGuestResult ? "true" : "false") +
+                              ",\"address_space\":1,\"pointer_bits\":64}");
+          }
+        }
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          const unsigned AS = pointerAS(LI->getPointerOperand());
+          if (AS > 1) reject(LI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          if (AS == 0) {
+            ++FS.PrivateLoads;
+            if (auto *PT = dyn_cast<PointerType>(LI->getType())) {
+              if (PT->getAddressSpace() == 1) {
+                if (DL.getPointerSizeInBits(1) != 64)
+                  reject(LI, "NESTED_GUEST_POINTER_FIELD_NARROWED");
+                ++FS.NestedGuestPointerFields;
+                FS.Flow.push_back("{\"function\":\"" + jsonEscape(FS.Name) +
+                                  "\",\"kind\":\"nested_private_guest_pointer_field\",\"storage_space\":0,\"value_space\":1,\"value_bits\":64,\"result\":\"" +
+                                  jsonEscape(valueLabel(LI)) + "\"}");
+              }
+            }
+          } else {
+            if (LI->isAtomic() || LI->isVolatile())
+              reject(LI, "UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_LOAD");
+            const unsigned Bits = guestValueBits(LI->getType(), DL, LI);
+            Rewrites.push_back({LI, true, rawLoadName(Bits)});
+            ++FS.GuestLoads;
+          }
+        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          const unsigned AS = pointerAS(SI->getPointerOperand());
+          if (AS > 1) reject(SI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          if (AS == 0) {
+            ++FS.PrivateStores;
+          } else {
+            if (SI->isAtomic() || SI->isVolatile())
+              reject(SI, "UNSUPPORTED_GUEST_ATOMIC_OR_VOLATILE_STORE");
+            const unsigned Bits = guestValueBits(SI->getValueOperand()->getType(), DL, SI);
+            Rewrites.push_back({SI, false, rawStoreName(Bits)});
+            ++FS.GuestStores;
+          }
+        } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+          if (pointerAS(RMW->getPointerOperand()) == 1)
+            reject(RMW, "UNSUPPORTED_GUEST_ATOMIC_RMW");
+        } else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+          if (pointerAS(CX->getPointerOperand()) == 1)
+            reject(CX, "UNSUPPORTED_GUEST_CMPXCHG");
+        } else if (auto *MI = dyn_cast<MemIntrinsic>(&I)) {
+          if (pointerAS(MI->getRawDest()) > 1)
+            reject(MI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+          if (pointerAS(MI->getRawDest()) == 1)
+            reject(MI, "UNSUPPORTED_GUEST_BULK_MEMORY_DESTINATION");
+          if (auto *MT = dyn_cast<MemTransferInst>(MI)) {
+            if (pointerAS(MT->getRawSource()) > 1)
+              reject(MI, "UNSUPPORTED_POINTER_ADDRESS_SPACE");
+            if (pointerAS(MT->getRawSource()) == 1)
+              reject(MI, "UNSUPPORTED_GUEST_BULK_MEMORY_SOURCE");
+          }
+        }
+      }
+      Stats.push_back(std::move(FS));
+    }
+
+    LLVMContext &C = M.getContext();
+    Type *I32 = Type::getInt32Ty(C);
+    Type *I64 = Type::getInt64Ty(C);
+    for (const AccessRewrite &R : Rewrites) {
+      if (R.Stub.empty()) reject(R.Inst, "UNSUPPORTED_GUEST_INTEGER_WIDTH");
+      IRBuilder<> B(R.Inst);
+      if (R.IsLoad) {
+        auto *LI = cast<LoadInst>(R.Inst);
+        Type *ResultTy = LI->getType();
+        FunctionType *FT = FunctionType::get(StringRef(R.Stub).endswith("u64") ? I64 : I32,
+                                             {I64}, false);
+        FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+        Value *VA = B.CreatePtrToInt(LI->getPointerOperand(), I64, "kwfex.gva.addr");
+        Value *Raw = B.CreateCall(Stub, {VA}, "kwfex.gva.raw.load");
+        Value *Replacement = Raw;
+        if (ResultTy->isIntegerTy() && ResultTy != Raw->getType())
+          Replacement = B.CreateTrunc(Raw, ResultTy, "kwfex.gva.load.narrow");
+        else if (ResultTy->isPointerTy())
+          Replacement = B.CreateIntToPtr(Raw, ResultTy, "kwfex.gva.load.pointer");
+        LI->replaceAllUsesWith(Replacement);
+        LI->eraseFromParent();
+      } else {
+        auto *SI = cast<StoreInst>(R.Inst);
+        Value *ValueToStore = SI->getValueOperand();
+        Type *StoreTy = ValueToStore->getType();
+        unsigned Bits = StoreTy->isPointerTy() ? 64 : cast<IntegerType>(StoreTy)->getBitWidth();
+        Type *ArgTy = (Bits == 64) ? I64 : I32;
+        if (StoreTy->isPointerTy())
+          ValueToStore = B.CreatePtrToInt(ValueToStore, I64, "kwfex.gva.store.pointer");
+        else if (Bits < 32)
+          ValueToStore = B.CreateZExt(ValueToStore, I32, "kwfex.gva.store.extend");
+        FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, ArgTy}, false);
+        FunctionCallee Stub = M.getOrInsertFunction(R.Stub, FT);
+        Value *VA = B.CreatePtrToInt(SI->getPointerOperand(), I64, "kwfex.gva.addr");
+        B.CreateCall(Stub, {VA, ValueToStore});
+        SI->eraseFromParent();
+      }
+    }
+
+    writeReport(M, DL, Stats);
+    errs() << "KWFEX_GUESTVA_LOWERED functions=" << Stats.size()
+           << " accesses=" << Rewrites.size() << " guest_pointer_bits=64\n";
+    return PreservedAnalyses::none();
+  }
+};
+
+} // namespace
+
+extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
+  return {LLVM_PLUGIN_API_VERSION, "KwfexGuestVaFrontend", LLVM_VERSION_STRING,
+          [](PassBuilder &PB) {
+            PB.registerPipelineParsingCallback(
+                [](StringRef Name, ModulePassManager &MPM,
+                   ArrayRef<PassBuilder::PipelineElement>) {
+                  if (Name != "kwfex-guestva-lower") return false;
+                  MPM.addPass(GuestVaFrontendPass());
+                  return true;
+                });
+          }};
+}

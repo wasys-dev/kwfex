@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: MIT
+name: FastMem GuestVA C frontend (C1)
+on:
+  pull_request:
+    paths:
+      - thunk/fastmem-fex/frontend/**
+      - .github/workflows/thunk-fastmem-frontend.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thunk-fastmem-frontend-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guestva-frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Install pinned LLVM 22 toolchain and WABT
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 30 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev wabt >/dev/null
+          clang-22 --version | head -n 1
+          opt-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+      - name: Build LLVM provenance/lowering pass and compile ordinary C
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          mkdir -p "$out" "$RUNNER_TEMP/pinned92"
+          clang++-22 $(llvm-config-22 --cxxflags) -fPIC -shared \
+            thunk/fastmem-fex/frontend/GuestVaLowering.cpp \
+            -o "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            $(llvm-config-22 --ldflags --system-libs --libs core passes support)
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O1 -fno-discard-value-names -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/guestva_frontend_case.c -o "$out/ordinary-c.ll"
+          KWFEX_GUESTVA_REPORT="$out/llvm-provenance.json" \
+            opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/ordinary-c.ll" -o "$out/lowered-markers.ll" \
+            2>"$out/lowering.log"
+          cat "$out/lowering.log"
+          rg -q 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$out/lowering.log"
+      - name: Reject ambiguous private/GuestVA pointer merge
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O0 -fno-discard-value-names -S -emit-llvm \
+            thunk/fastmem-fex/frontend/guestva_ambiguous.c -o "$out/ambiguous.ll"
+          if opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+              -passes=kwfex-guestva-lower -disable-output "$out/ambiguous.ll" \
+              >"$out/ambiguous.stdout" 2>"$out/ambiguous.log"; then
+            echo "ambiguous private/GuestVA merge unexpectedly accepted" >&2
+            exit 1
+          fi
+          cat "$out/ambiguous.log"
+          rg -q 'KWFEX_GUESTVA_REJECT (AMBIGUOUS_PRIVATE_GUEST_ADDRESS_SPACE_CAST|UNROOTED_INTEGER_TO_GUEST_POINTER)' "$out/ambiguous.log"
+          echo 'GUESTVA_AMBIGUOUS_MERGE_REJECT=PASS'
+      - name: Emit #92-compatible marked Wasm and provenance artifact
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          ref=0edab6353ebd22477ebb108de4b6d5d0e436b138
+          git fetch --no-tags origin "$ref"
+          git show "$ref:thunk/fastmem-fex/rewrite/guestva_rewriter.mjs" > "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs"
+          git show "$ref:thunk/fastmem-fex/rewrite/build_raw_guestva_module.mjs" > "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs"
+          clang-22 --target=wasm64-unknown-unknown -c "$out/lowered-markers.ll" \
+            -o "$RUNNER_TEMP/guestva-lowered.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_guestva_frontend_case \
+            --export=kwfex_guestva_select \
+            --export=kwfex_guestva_phi \
+            "$RUNNER_TEMP/guestva-lowered.o" -o "$RUNNER_TEMP/guestva-placeholders.wasm"
+          node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
+            "$RUNNER_TEMP/guestva-placeholders.wasm" "$out/guestva-marked.wasm"
+          wasm-validate --enable-all "$out/guestva-marked.wasm"
+          wasm2wat --enable-all --generate-names "$out/guestva-marked.wasm" -o "$out/guestva-marked.wat"
+          node thunk/fastmem-fex/frontend/verify_marked_module.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$out/guestva-marked.wasm" "$out/guestva-marked.wat" \
+            "$out/llvm-provenance.json" "$out/ambiguous.log" "$out/provenance-report.json"
+          (cd "$out" && sha256sum guestva-marked.wasm guestva-marked.wat provenance-report.json ordinary-c.ll lowered-markers.ll > SHA256SUMS && cat SHA256SUMS)
+          echo 'GUESTVA_MARKED_WASM_VALID=PASS'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guestva-marked-frontend-${{ github.sha }}
+          path: ${{ runner.temp }}/guestva_frontend/
+          retention-days: 14
+          if-no-files-found: error
