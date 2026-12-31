@@ -73,18 +73,34 @@ jobs:
             --out-c out/pr92_mode_c.wasm \
             --out-d out/pr92_mode_d_up64.wasm \
             --out-d32 out/pr92_mode_d_up32.wasm \
+            --out-d-shared out/pr92_mode_d_up64_shared.wasm \
+            --out-d32-shared out/pr92_mode_d_up32_shared.wasm \
+            --out-d-mru out/pr92_mode_d_up64_mru.wasm \
+            --out-d-privimp out/syn_mode_d_privimp.wasm \
             --report out/inline-report.json | tee out/test-summary.txt
 
           wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm
           wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm
           wasm-validate --enable-multi-memory out/pr92_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_shared.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/pr92_mode_d_up32_shared.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_mru.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/syn_mode_d_privimp.wasm
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_shared.wasm > out/pr92_mode_d_up64_shared.wat
+          wasm2wat --enable-threads --enable-multi-memory out/pr92_mode_d_up32_shared.wasm > out/pr92_mode_d_up32_shared.wat
+          wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_mru.wasm > out/pr92_mode_d_up64_mru.wat
+          wasm2wat --enable-memory64 --enable-multi-memory out/syn_mode_d_privimp.wasm > out/syn_mode_d_privimp.wat
           cat out/test-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
           echo "=== D UP64 WAT EXCERPT (imports, memories, data, direct backing load/store) ==="
           grep -nE '\(import |\(memory |\(data |\(export "memory"|load.*\(memory|store' out/pr92_mode_d_up64.wat | head -n 50 || true
+          echo "=== D UP64 SHARED MEMORY IMPORT LINE ==="
+          grep -nE '\(import .*memory' out/pr92_mode_d_up64_shared.wat || true
+          echo "=== D PRIVIMP MEMORY IMPORTS ==="
+          grep -nE '\(import .*memory' out/syn_mode_d_privimp.wat || true
 
       - name: Upload reusable inline emitter, transformed C/D Wasm, WAT & report
         uses: actions/upload-artifact@v4
@@ -99,9 +115,17 @@ jobs:
             out/pr92_mode_c.wasm
             out/pr92_mode_d_up64.wasm
             out/pr92_mode_d_up32.wasm
+            out/pr92_mode_d_up64_shared.wasm
+            out/pr92_mode_d_up32_shared.wasm
+            out/pr92_mode_d_up64_mru.wasm
+            out/syn_mode_d_privimp.wasm
             out/pr92_mode_c.wat
             out/pr92_mode_d_up64.wat
             out/pr92_mode_d_up32.wat
+            out/pr92_mode_d_up64_shared.wat
+            out/pr92_mode_d_up32_shared.wat
+            out/pr92_mode_d_up64_mru.wat
+            out/syn_mode_d_privimp.wat
             out/inline-report.json
             out/test-summary.txt
           retention-days: 14

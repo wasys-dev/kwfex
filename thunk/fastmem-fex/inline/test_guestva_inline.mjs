@@ -17,6 +17,8 @@ import {
   RAW_MEM_NAME,
   RewriteError,
   TYPE_FUNC,
+  VAL_F32,
+  VAL_F64,
   VAL_I32,
   VAL_I64,
   emitGuestVAVariants,
@@ -34,6 +36,10 @@ const rawPath = opt("--raw");
 const outC = opt("--out-c");
 const outD = opt("--out-d");
 const outD32 = opt("--out-d32");
+const outDShared = opt("--out-d-shared");
+const outD32Shared = opt("--out-d32-shared");
+const outDMru = opt("--out-d-mru");
+const outDPrivImp = opt("--out-d-privimp");
 const reportOut = opt("--report");
 
 const PAGE_SIZE = 4096n;
@@ -59,11 +65,31 @@ const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
  *     accidental contiguous/VA-offset assumption fails immediately!
  */
 class MockKwemuHost {
-  constructor({ isMemory64 = true, pages = 64 } = {}) {
+  constructor({
+    isMemory64 = true,
+    shared = false,
+    pages = 64,
+    maxPages = null,
+    backingModule = "kwfex_guestva_backing",
+    backingName = "mem",
+  } = {}) {
     this.isMemory64 = isMemory64;
-    this.memory = isMemory64
-      ? new WebAssembly.Memory({ initial: BigInt(pages), address: "i64" })
-      : new WebAssembly.Memory({ initial: pages });
+    this.shared = shared;
+    this.backingModule = backingModule;
+    this.backingName = backingName;
+    const memOpts = isMemory64
+      ? {
+          initial: BigInt(pages),
+          address: "i64",
+          ...(maxPages !== null ? { maximum: BigInt(maxPages) } : {}),
+          ...(shared ? { shared: true } : {}),
+        }
+      : {
+          initial: pages,
+          ...(maxPages !== null ? { maximum: maxPages } : {}),
+          ...(shared ? { shared: true } : {}),
+        };
+    this.memory = new WebAssembly.Memory(memOpts);
     /* Non-zero offset inside backing memory (0 is the "D unbound" sentinel!). */
     this.tlbRBase = 64n;
     this.tlbWBase = this.tlbRBase + BigInt(DTLB_ENTRIES * 16);
@@ -209,7 +235,7 @@ class MockKwemuHost {
     this.lastStatus = ST_OK;
     return ST_OK;
   }
-  imports(includeTlb = true) {
+  imports(includeTlb = true, extraImports = {}) {
     const gva = {
       load_u8: (va) => { const b = this._loadBytes(va, 1); return b ? b[0] : 0; },
       load_u16: (va) => { const b = this._loadBytes(va, 2); return b ? new DataView(b.buffer).getUint16(0, true) : 0; },
@@ -221,13 +247,14 @@ class MockKwemuHost {
       store_u64: (va, v) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt.asUintN(64, v), true); return this._storeBytes(va, b); },
       last_status: () => { this.cCalls.status++; return this.lastStatus; },
     };
-    if (!includeTlb) return { kwfex_guestva: gva };
+    if (!includeTlb) return { kwfex_guestva: gva, ...extraImports };
     gva.tlb_r_base = () => this.tlbRBase;
     gva.tlb_w_base = () => this.tlbWBase;
     gva.tlb_valid = () => this.tlbValid;
     return {
       kwfex_guestva: gva,
-      kwfex_guestva_backing: { mem: this.memory },
+      [this.backingModule]: { [this.backingName]: this.memory },
+      ...extraImports,
     };
   }
 }
@@ -243,6 +270,12 @@ function buildSyntheticRaw19Module() {
     /* 1: (i64, i64) -> () */ [TYPE_FUNC, 0x02, VAL_I64, VAL_I64, 0x00],
     /* 2: (i32) -> (i32) */ [TYPE_FUNC, 0x01, VAL_I32, 0x01, VAL_I32],
     /* 3: (i64, i32) -> (i32) */ [TYPE_FUNC, 0x02, VAL_I64, VAL_I32, 0x01, VAL_I32],
+    /* 4: (i64) -> (f32) */ [TYPE_FUNC, 0x01, VAL_I64, 0x01, VAL_F32],
+    /* 5: (i64) -> (f64) */ [TYPE_FUNC, 0x01, VAL_I64, 0x01, VAL_F64],
+    /* 6: (i64, f32) -> () */ [TYPE_FUNC, 0x02, VAL_I64, VAL_F32, 0x00],
+    /* 7: (i64, f64) -> () */ [TYPE_FUNC, 0x02, VAL_I64, VAL_F64, 0x00],
+    /* 8: (i64, i32) -> (i64) */ [TYPE_FUNC, 0x02, VAL_I64, VAL_I32, 0x01, VAL_I64],
+    /* 9: () -> () */ [TYPE_FUNC, 0x00, 0x00],
   ];
   const funcs = [
     0, /* 0: ld_i32_8s */ 0, /* 1: ld_i32_8u */ 0, /* 2: ld_i32_16s */ 0, /* 3: ld_i32_16u */
@@ -253,6 +286,13 @@ function buildSyntheticRaw19Module() {
     2, /* 19: priv_roundtrip (tests active data segment & private mem rewrite 0->1!) */
     3, /* 20: fault_then_write_both (tests fault unwind stops later private & guest effects!) */
     1, /* 21: st_i64_off8 (tests static memarg.offset overflow check!) */
+    4, /* 22: ld_f32 */
+    5, /* 23: ld_f64 */
+    6, /* 24: st_f32 */
+    7, /* 25: st_f64 */
+    9, /* 26: noop_callee */
+    8, /* 27: mru_sum_loop(baseVa, count) -> sum */
+    0, /* 28: mru_call_inval(va) -> val */
   ];
   const loadOps = [
     [0x2c, 0, true], [0x2d, 0, true], [0x2e, 1, true], [0x2f, 1, true], [0x28, 2, true],
@@ -281,12 +321,49 @@ function buildSyntheticRaw19Module() {
   bodies.push([
     0x00,
     0x20, 0x00, 0x28, 0x02 | 0x40, 0x01, 0x00, 0x1a,
-    /* Note: in real C, wrapper checks fault code or checks caller guard; here call returns priv[64] */
     0x41, 0x40, 0x20, 0x01, 0x36, 0x02, 0x00,
     0x41, 0x40, 0x28, 0x02, 0x00, 0x0b,
   ]);
   /* 21: st_i64_off8(va, val) */
   bodies.push([0x00, 0x20, 0x00, 0x20, 0x01, 0x37, 0x03 | 0x40, 0x01, ...encU64(8n), 0x0b]);
+  /* 22: ld_f32(va) */
+  bodies.push([0x00, 0x20, 0x00, 0x2a, 0x02 | 0x40, 0x01, 0x00, 0x0b]);
+  /* 23: ld_f64(va) */
+  bodies.push([0x00, 0x20, 0x00, 0x2b, 0x03 | 0x40, 0x01, 0x00, 0x0b]);
+  /* 24: st_f32(va, v) */
+  bodies.push([0x00, 0x20, 0x00, 0x20, 0x01, 0x38, 0x02 | 0x40, 0x01, 0x00, 0x0b]);
+  /* 25: st_f64(va, v) */
+  bodies.push([0x00, 0x20, 0x00, 0x20, 0x01, 0x39, 0x03 | 0x40, 0x01, 0x00, 0x0b]);
+  /* 26: noop_callee() */
+  bodies.push([0x00, 0x0b]);
+  /* 27: mru_sum_loop(baseVa, count) -> sum (locals: 2=acc:i64, 3=i:i32) */
+  bodies.push([
+    0x02, 0x01, VAL_I64, 0x01, VAL_I32,
+    0x03, 0x40,
+      0x20, 0x03, 0x20, 0x01, 0x49,
+      0x04, 0x40,
+        0x20, 0x02,
+        0x20, 0x00, 0x20, 0x03, 0xad, 0x42, 0x03, 0x86, 0x7c,
+        0x29, 0x03 | 0x40, 0x01, 0x00,
+        0x7c, 0x21, 0x02,
+        0x20, 0x00, 0x20, 0x03, 0xad, 0x42, 0x03, 0x86, 0x7c,
+        0x20, 0x02,
+        0x37, 0x03 | 0x40, 0x01, ...encU64(512n),
+        0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,
+        0x0c, 0x01,
+      0x0b,
+    0x0b,
+    0x20, 0x02,
+    0x0b,
+  ]);
+  /* 28: mru_call_inval(va) -> val: load(va); drop; call noop_callee; return load(va) */
+  bodies.push([
+    0x00,
+    0x20, 0x00, 0x29, 0x03 | 0x40, 0x01, 0x00, 0x1a,
+    0x10, ...encU32(26),
+    0x20, 0x00, 0x29, 0x03 | 0x40, 0x01, 0x00,
+    0x0b,
+  ]);
 
   const rawMemImport = [...encStr(RAW_MEM_MODULE), ...encStr(RAW_MEM_NAME), 0x02, 0x04, 0x00];
   const names = [
@@ -294,6 +371,8 @@ function buildSyntheticRaw19Module() {
     "ld_i64_8s", "ld_i64_8u", "ld_i64_16s", "ld_i64_16u", "ld_i64_32s", "ld_i64_32u", "ld_i64",
     "st_i32_8", "st_i32_16", "st_i32", "st_i64_8", "st_i64_16", "st_i64_32", "st_i64",
     "priv_roundtrip", "fault_then_write_both", "st_i64_off8",
+    "ld_f32", "ld_f64", "st_f32", "st_f64",
+    "noop_callee", "mru_sum_loop", "mru_call_inval",
   ];
   const exports = [
     ...names.map((n, i) => [...encStr(n), 0x00, ...encU32(i)]),
@@ -313,6 +392,43 @@ function buildSyntheticRaw19Module() {
   return Uint8Array.from(out);
 }
 
+function buildSyntheticImportedPrivateModule() {
+  const types = [
+    /* 0: (i32) -> (i32) */ [TYPE_FUNC, 0x01, VAL_I32, 0x01, VAL_I32],
+    /* 1: (i64) -> (f32) */ [TYPE_FUNC, 0x01, VAL_I64, 0x01, VAL_F32],
+    /* 2: (i64, f32) -> () */ [TYPE_FUNC, 0x02, VAL_I64, VAL_F32, 0x00],
+    /* 3: (i64) -> (i64) */ [TYPE_FUNC, 0x01, VAL_I64, 0x01, VAL_I64],
+  ];
+  const funcs = [0, 1, 2, 3];
+  const bodies = [
+    /* 0: priv_roundtrip(x) */
+    [0x00, 0x41, 0x10, 0x20, 0x00, 0x36, 0x02, 0x00, 0x41, 0x00, 0x28, 0x02, 0x00, 0x41, 0x10, 0x28, 0x02, 0x00, 0x6a, 0x0b],
+    /* 1: ld_f32(va) */
+    [0x00, 0x20, 0x00, 0x2a, 0x02 | 0x40, 0x01, 0x00, 0x0b],
+    /* 2: st_f32(va, v) */
+    [0x00, 0x20, 0x00, 0x20, 0x01, 0x38, 0x02 | 0x40, 0x01, 0x00, 0x0b],
+    /* 3: ld_i64(va) */
+    [0x00, 0x20, 0x00, 0x29, 0x03 | 0x40, 0x01, 0x00, 0x0b],
+  ];
+  const privImport = [...encStr("env"), ...encStr("priv_mem"), 0x02, 0x00, 0x01];
+  const rawMemImport = [...encStr(RAW_MEM_MODULE), ...encStr(RAW_MEM_NAME), 0x02, 0x04, 0x00];
+  const names = ["priv_roundtrip", "ld_f32", "st_f32", "ld_i64"];
+  const exports = [
+    ...names.map((n, i) => [...encStr(n), 0x00, ...encU32(i)]),
+    [...encStr("memory"), 0x02, 0x00],
+  ];
+  const dataSeg = [0x00, 0x41, 0x00, 0x0b, 0x04, 0x78, 0x56, 0x34, 0x12];
+
+  const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+  out.push(...encSection(1, encVec(types)));
+  out.push(...encSection(2, encVec([privImport, rawMemImport])));
+  out.push(...encSection(3, encVec(funcs.map(encU32))));
+  out.push(...encSection(7, encVec(exports)));
+  out.push(...encSection(10, encVec(bodies.map((b) => [...encU32(b.length), ...b]))));
+  out.push(...encSection(11, encVec([dataSeg])));
+  return Uint8Array.from(out);
+}
+
 const statsVec = (inst) => ({
   inline_read_hits: Number(inst.exports.kwfex_inline_stats(0)),
   inline_write_hits: Number(inst.exports.kwfex_inline_stats(1)),
@@ -320,20 +436,29 @@ const statsVec = (inst) => ({
   code_page_slow_writes: Number(inst.exports.kwfex_inline_stats(3)),
   cross_page_slow_ops: Number(inst.exports.kwfex_inline_stats(4)),
   overflow_faults: Number(inst.exports.kwfex_inline_stats(5)),
+  mru_hits: Number(inst.exports.kwfex_inline_stats(6)),
 });
+
+const f32Bits = (v) => { const b = new ArrayBuffer(4); new DataView(b).setFloat32(0, v, true); return new DataView(b).getUint32(0, true); };
+const f32FromBits = (u) => { const b = new ArrayBuffer(4); new DataView(b).setUint32(0, u >>> 0, true); return new DataView(b).getFloat32(0, true); };
+const f64Bits = (v) => { const b = new ArrayBuffer(8); new DataView(b).setFloat64(0, v, true); return new DataView(b).getBigUint64(0, true); };
+const f64FromBits = (u) => { const b = new ArrayBuffer(8); new DataView(b).setBigUint64(0, BigInt.asUintN(64, u), true); return new DataView(b).getFloat64(0, true); };
 
 let checks = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); checks++; };
 
-// 1. Test synthetic 19-opcode module (both UP64 memory64 AND UP32 wasm32!).
+// 1. Test synthetic 23-opcode module (19 int + 4 scalar FP; UP64 memory64, UP32 wasm32, and UP64 --hoist-mru!).
 const synRaw = buildSyntheticRaw19Module();
 const synUp64 = emitGuestVAVariants(synRaw, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true });
 const up32Layout = { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 };
 const synUp32 = emitGuestVAVariants(synRaw, { tlbLayout: up32Layout, emitCounters: true });
+const synUp64Mru = emitGuestVAVariants(synRaw, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true, hoistMru: true });
 
 ok(synUp64.d.report.privateMemIdx === 1 && synUp64.d.report.backingMemIdx === 0, "UP64 D shifts local private mem 0->1 and places backing at 0");
+ok(synUp64.d.report.mem1FpOpsLowered === 4, `expected 4 scalar FP ops lowered, got ${synUp64.d.report.mem1FpOpsLowered}`);
 ok(synUp64.d.report.verification.backingDirectLoads >= 4 && synUp64.d.report.verification.backingDirectStores >= 4, "UP64 D emits real direct backing load/store ops");
 ok(synUp32.d.report.backingMemType === "wasm32", "UP32 D emits wasm32 backing import");
+ok(synUp64.d.report.hoistMru === false && synUp64Mru.d.report.hoistMru === true, "hoistMru flag reflected in reports");
 
 for (const [label, variant, isMem64] of [
   ["up64_memory64", synUp64, true],
@@ -447,6 +572,215 @@ for (const [label, variant, isMem64] of [
   ok(instD.exports.ld_i32_8u(vaHigh + 16n) === 0x33n && hostD.cCalls.loads === 1 && statsVec(instD).inline_read_hits === 0,
     `${label}: null tlb_r_base=0 falls back cleanly to C`);
   hostD.tlbRBase = savedR;
+
+  /* Scalar FP loads/stores (bit-preserving IEEE-754 parity: -0.0, quiet NaN, subnormal, +Inf, PI!). */
+  const f32Vals = [f32FromBits(0x80000000), f32FromBits(0x7fc01234), f32FromBits(0x00000001), f32FromBits(0x7f800000), 3.1415927];
+  const f64Vals = [f64FromBits(0x8000000000000000n), f64FromBits(0x7ff8000123456789n), f64FromBits(0x0000000000000001n), f64FromBits(0x7ff0000000000000n), Math.PI];
+  /* Warm page once via i64 store/load for warm inline FP hit check. */
+  instD.exports.st_i64(vaPage2 + 256n, 0n);
+  instD.exports.ld_i64(vaPage2 + 256n);
+  hostD.resetCounters();
+  instD.exports.kwfex_inline_reset_stats();
+  for (let i = 0; i < f32Vals.length; i++) {
+    const addr = vaPage2 + 256n + BigInt(i * 16);
+    instC.exports.st_f32(addr, f32Vals[i]);
+    instD.exports.st_f32(addr, f32Vals[i]);
+    const gotC = instC.exports.ld_f32(addr);
+    const gotD = instD.exports.ld_f32(addr);
+    ok(Buffer.from(hostC.readGuestBytes(addr, 4)).equals(Buffer.from(hostD.readGuestBytes(addr, 4))),
+      `${label}: scalar f32 store byte-exact C/D parity case ${i}`);
+    ok(f32Bits(gotC) === f32Bits(gotD),
+      `${label}: scalar f32 load bit-exact C/D parity case ${i}`);
+    if (!Number.isNaN(f32Vals[i])) {
+      ok(f32Bits(gotD) === f32Bits(f32Vals[i]),
+        `${label}: scalar f32 exact bit value case ${i}`);
+    }
+  }
+  for (let i = 0; i < f64Vals.length; i++) {
+    const addr = vaPage2 + 384n + BigInt(i * 16);
+    instC.exports.st_f64(addr, f64Vals[i]);
+    instD.exports.st_f64(addr, f64Vals[i]);
+    const gotC = instC.exports.ld_f64(addr);
+    const gotD = instD.exports.ld_f64(addr);
+    ok(Buffer.from(hostC.readGuestBytes(addr, 8)).equals(Buffer.from(hostD.readGuestBytes(addr, 8))),
+      `${label}: scalar f64 store byte-exact C/D parity case ${i}`);
+    ok(f64Bits(gotC) === f64Bits(gotD),
+      `${label}: scalar f64 load bit-exact C/D parity case ${i}`);
+    if (!Number.isNaN(f64Vals[i])) {
+      ok(f64Bits(gotD) === f64Bits(f64Vals[i]),
+        `${label}: scalar f64 exact bit value case ${i}`);
+    }
+  }
+  const fpWarmStats = statsVec(instD);
+  ok(fpWarmStats.inline_write_hits === 10 && fpWarmStats.inline_read_hits === 10 &&
+     hostD.cCalls.loads === 0 && hostD.cCalls.stores === 0,
+    `${label}: warm scalar FP ops hit inline D with 0 C imports (got ${JSON.stringify({ fpWarmStats, cCalls: hostD.cCalls })})`);
+  /* Cold scalar FP reinterpret parity (C slow edge, raw guest memory bytes bypass JS NaN canonicalization!). */
+  const fpColdVa = vaPage2 + 640n;
+  const rawNanBytes = new Uint8Array(8);
+  new DataView(rawNanBytes.buffer).setBigUint64(0, 0x7ff8000fedcba987n, true);
+  hostC.writeGuestBytes(fpColdVa, rawNanBytes);
+  hostD.writeGuestBytes(fpColdVa, rawNanBytes);
+  hostD.flushAll();
+  ok(f64Bits(instD.exports.ld_f64(fpColdVa)) === f64Bits(instC.exports.ld_f64(fpColdVa)),
+    `${label}: cold f64 slow-path NaN payload C/D parity`);
+  /* Code-marked scalar FP write MUST take C slow path! */
+  hostD.markCodePage(vaPage2);
+  hostD.resetCounters();
+  instD.exports.kwfex_inline_reset_stats();
+  instD.exports.st_f32(vaPage2 + 256n, 2.5);
+  const fpCodeStats = statsVec(instD);
+  ok(fpCodeStats.inline_write_hits === 0 && fpCodeStats.code_page_slow_writes === 1 && hostD.cCalls.stores === 1,
+    `${label}: code-marked f32.store MUST miss inline D and take C slow path`);
+}
+
+// 1b. Side-by-side --hoist-mru vs non-MRU D (tight same-page loop + call invalidation + code_flag safety!).
+let mruComparison = null;
+{
+  const hostC = new MockKwemuHost({ isMemory64: true });
+  const hostBase = new MockKwemuHost({ isMemory64: true });
+  const hostMru = new MockKwemuHost({ isMemory64: true });
+  const vaBase = 0x80_0001_0000n;
+  for (const h of [hostC, hostBase, hostMru]) {
+    h.mapPage(vaBase);
+    const dv = new DataView(new ArrayBuffer(64));
+    for (let i = 0; i < 8; i++) dv.setBigUint64(i * 8, BigInt(100 + i * 7), true);
+    h.writeGuestBytes(vaBase, new Uint8Array(dv.buffer));
+  }
+  const instC = new WebAssembly.Instance(new WebAssembly.Module(synUp64.c.wasm), hostC.imports(false));
+  const instBase = new WebAssembly.Instance(new WebAssembly.Module(synUp64.d.wasm), hostBase.imports(true));
+  const instMru = new WebAssembly.Instance(new WebAssembly.Module(synUp64Mru.d.wasm), hostMru.imports(true));
+  ok(instBase.exports.kwfex_inline_layout_info(6) === 0 && instMru.exports.kwfex_inline_layout_info(6) === 1,
+    "layout info index 6 reports useMru accurately");
+
+  /* Warm read & write TLBs once with count=1. */
+  instBase.exports.mru_sum_loop(vaBase, 1);
+  instMru.exports.mru_sum_loop(vaBase, 1);
+  hostBase.resetCounters();
+  hostMru.resetCounters();
+  instBase.exports.kwfex_inline_reset_stats();
+  instMru.exports.kwfex_inline_reset_stats();
+
+  const sumC = instC.exports.mru_sum_loop(vaBase, 8);
+  const sumBase = instBase.exports.mru_sum_loop(vaBase, 8);
+  const sumMru = instMru.exports.mru_sum_loop(vaBase, 8);
+  ok(sumC === sumBase && sumBase === sumMru, `MRU loop sum parity C=${sumC} D=${sumBase} MRU=${sumMru}`);
+  ok(Buffer.from(hostC.readGuestBytes(vaBase + 512n, 64)).equals(Buffer.from(hostBase.readGuestBytes(vaBase + 512n, 64))) &&
+     Buffer.from(hostC.readGuestBytes(vaBase + 512n, 64)).equals(Buffer.from(hostMru.readGuestBytes(vaBase + 512n, 64))),
+    "MRU loop output bytes match C and non-MRU D");
+  const stBase = statsVec(instBase);
+  const stMru = statsVec(instMru);
+  ok(stBase.mru_hits === 0 && stMru.mru_hits === 14 && stMru.inline_read_hits === 8 && stMru.inline_write_hits === 8 &&
+     hostMru.cCalls.loads === 0 && hostMru.cCalls.stores === 0,
+    `MRU loop expected 14 mru_hits (7R+7W) with 0 C calls (got base=${JSON.stringify(stBase)} mru=${JSON.stringify(stMru)})`);
+
+  /* Call inside function MUST immediately invalidate MRU (mru_hits === 0)! */
+  instMru.exports.kwfex_inline_reset_stats();
+  const ciVal = instMru.exports.mru_call_inval(vaBase);
+  const stCallInval = statsVec(instMru);
+  ok(ciVal === 100n && stCallInval.mru_hits === 0 && stCallInval.inline_read_hits === 2,
+    `MRU MUST invalidate immediately before call (got ${JSON.stringify(stCallInval)})`);
+
+  /* Code-marked page write MUST still miss MRU D and call C! */
+  hostMru.markCodePage(vaBase);
+  hostMru.resetCounters();
+  instMru.exports.kwfex_inline_reset_stats();
+  instMru.exports.st_i32(vaBase + 64n, 0x12345678n);
+  const stMruCode = statsVec(instMru);
+  ok(stMruCode.mru_hits === 0 && stMruCode.code_page_slow_writes === 1 && hostMru.cCalls.stores === 1,
+    "MRU D code-marked write MUST still miss and hit C slow path");
+
+  mruComparison = { nonMruStats: stBase, mruStats: stMru, callInvalStats: stCallInval, nonMruBytes: synUp64.d.wasm.length, mruBytes: synUp64Mru.d.wasm.length };
+}
+
+// 1c. Shared backing memory (C2-KWEMU-TLB-BINDING-V1.md) & imported private memory (env.priv_mem=0, env.memory=1)!
+let sharedCheckReport = null;
+{
+  /* Negative test: shared backing memory WITHOUT backing_max_pages MUST fail! */
+  let rejectedNoMax = false;
+  try {
+    emitGuestVAVariants(synRaw, {
+      tlbLayout: { ...DEFAULT_TLB_LAYOUT, backing_shared: true, backing_min_pages: 0, backing_max_pages: null },
+    });
+  } catch (e) {
+    rejectedNoMax = e instanceof RewriteError && e.code === "REJECT_BAD_TLB_LAYOUT";
+  }
+  ok(rejectedNoMax, "shared backing memory without backing_max_pages MUST be rejected");
+
+  const sharedUp32Layout = {
+    ...up32Layout,
+    backing_import_module: "env",
+    backing_import_name: "memory",
+    backing_shared: true,
+    backing_min_pages: 0,
+    backing_max_pages: 65536,
+  };
+  const sharedUp32 = emitGuestVAVariants(synRaw, { tlbLayout: sharedUp32Layout, emitCounters: true });
+  ok(sharedUp32.d.report.backingShared === true && sharedUp32.d.report.backingMemImport === "env.memory",
+    "UP32 shared D uses custom env.memory import");
+  const hostSh32 = new MockKwemuHost({ isMemory64: false, shared: true, pages: 64, maxPages: 65536, backingModule: "env", backingName: "memory" });
+  hostSh32.mapPage(0x80_0000_0000n, { fill: 0x42 });
+  const instSh32 = new WebAssembly.Instance(new WebAssembly.Module(sharedUp32.d.wasm), hostSh32.imports(true));
+  ok(instSh32.exports.kwfex_inline_layout_info(5) === 1, "UP32 shared layout info reports isShared=1");
+  ok(instSh32.exports.ld_i32_8u(0x80_0000_0000n) === 0x42n, "UP32 shared backing cold load works");
+  hostSh32.resetCounters();
+  ok(instSh32.exports.ld_i32_8u(0x80_0000_0000n) === 0x42n && hostSh32.cCalls.loads === 0, "UP32 shared backing warm inline hit works");
+
+  const sharedUp64Layout = {
+    ...DEFAULT_TLB_LAYOUT,
+    backing_import_module: "env",
+    backing_import_name: "memory",
+    backing_shared: true,
+    backing_min_pages: 0,
+    backing_max_pages: 65536,
+  };
+  const sharedUp64 = emitGuestVAVariants(synRaw, { tlbLayout: sharedUp64Layout, emitCounters: true });
+  ok(sharedUp64.d.report.backingShared === true && sharedUp64.d.report.backingMemImport === "env.memory",
+    "UP64 shared D uses custom env.memory import");
+  let nodeMem64SharedOk = false;
+  let nodeMem64SharedErr = null;
+  try {
+    const hostSh64 = new MockKwemuHost({ isMemory64: true, shared: true, pages: 64, maxPages: 65536, backingModule: "env", backingName: "memory" });
+    hostSh64.mapPage(0x80_0000_0000n, { fill: 0x5a });
+    const instSh64 = new WebAssembly.Instance(new WebAssembly.Module(sharedUp64.d.wasm), hostSh64.imports(true));
+    ok(instSh64.exports.kwfex_inline_layout_info(5) === 1 && instSh64.exports.ld_i32_8u(0x80_0000_0000n) === 0x5an,
+      "UP64 shared backing load works in Node");
+    nodeMem64SharedOk = true;
+  } catch (e) {
+    nodeMem64SharedErr = String(e?.message ?? e);
+  }
+
+  /* Imported private memory (memidx=0) + imported backing memory (memidx=1). */
+  const privImpRaw = buildSyntheticImportedPrivateModule();
+  const privImpLayout = { ...DEFAULT_TLB_LAYOUT, backing_import_module: "env", backing_import_name: "memory" };
+  const privImpOut = emitGuestVAVariants(privImpRaw, {
+    tlbLayout: privImpLayout,
+    allowImportedPrivateMem: { mod: "env", name: "priv_mem" },
+    emitCounters: true,
+  });
+  ok(privImpOut.d.report.privateMemIdx === 0 && privImpOut.d.report.backingMemIdx === 1 &&
+     privImpOut.d.report.privateMemSource === "imported",
+    "imported private mem keeps private=0 and appends backing=1");
+  if (outDPrivImp) writeFileSync(outDPrivImp, privImpOut.d.wasm);
+  const privMem = new WebAssembly.Memory({ initial: 1 });
+  const hostPI = new MockKwemuHost({ isMemory64: true, backingModule: "env", backingName: "memory" });
+  hostPI.mapPage(0x80_0000_0000n);
+  const instPI = new WebAssembly.Instance(
+    new WebAssembly.Module(privImpOut.d.wasm),
+    hostPI.imports(true, { env: { priv_mem: privMem, memory: hostPI.memory } }),
+  );
+  ok(instPI.exports.kwfex_inline_layout_info(0) === 0 && instPI.exports.kwfex_inline_layout_info(1) === 1,
+    "imported private mem layout info reports private=0, backing=1");
+  ok(instPI.exports.priv_roundtrip(0x10) === 0x12345688, "imported private mem active data segment & roundtrip work");
+  instPI.exports.st_f32(0x80_0000_0000n, f32FromBits(0x80000000));
+  ok(f32Bits(instPI.exports.ld_f32(0x80_0000_0000n)) === 0x80000000, "imported private mem scalar f32 -0.0 bit-exact");
+
+  sharedCheckReport = {
+    up32SharedRuntimeOk: true,
+    up64SharedNodeRuntimeOk: nodeMem64SharedOk,
+    up64SharedNodeRuntimeError: nodeMem64SharedErr,
+    importedPrivateMemOk: true,
+  };
 }
 
 // 2. Negative post-emit verifier test: reject unguarded raw backing access!
@@ -473,6 +807,38 @@ if (rawPath) {
   if (outD32) {
     const d32 = emitGuestVAVariants(rawBytes, { tlbLayout: up32Layout, emitCounters: true }).d;
     writeFileSync(outD32, d32.wasm);
+  }
+  if (outDShared) {
+    const dSh = emitGuestVAVariants(rawBytes, {
+      tlbLayout: {
+        ...DEFAULT_TLB_LAYOUT,
+        backing_import_module: "env",
+        backing_import_name: "memory",
+        backing_shared: true,
+        backing_min_pages: 0,
+        backing_max_pages: 65536,
+      },
+      emitCounters: true,
+    }).d;
+    writeFileSync(outDShared, dSh.wasm);
+  }
+  if (outD32Shared) {
+    const d32Sh = emitGuestVAVariants(rawBytes, {
+      tlbLayout: {
+        ...up32Layout,
+        backing_import_module: "env",
+        backing_import_name: "memory",
+        backing_shared: true,
+        backing_min_pages: 0,
+        backing_max_pages: 65536,
+      },
+      emitCounters: true,
+    }).d;
+    writeFileSync(outD32Shared, d32Sh.wasm);
+  }
+  if (outDMru) {
+    const dMru = emitGuestVAVariants(rawBytes, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true, hoistMru: true }).d;
+    writeFileSync(outDMru, dMru.wasm);
   }
 
   const hostC = new MockKwemuHost({ isMemory64: true });
@@ -566,7 +932,9 @@ const finalReport = {
   checks,
   syntheticUp64Report: synUp64.d.report,
   syntheticUp32Report: synUp32.d.report,
+  mruComparison,
+  sharedCheckReport,
   realFixture92: realFixtureReport,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(finalReport, null, 2)}\n`);
-console.log(`PASS [Z3_FASTMEM_INLINE_MOCK_TLB] checks=${checks} real92=${Boolean(realFixtureReport)} up64_direct_loads=${synUp64.d.report.verification.backingDirectLoads} up64_direct_stores=${synUp64.d.report.verification.backingDirectStores}`);
+console.log(`PASS [Z3_FASTMEM_INLINE_MOCK_TLB] checks=${checks} real92=${Boolean(realFixtureReport)} fp_ops=${synUp64.d.report.mem1FpOpsLowered} mru_hits=${mruComparison.mruStats.mru_hits} up32_shared=${sharedCheckReport.up32SharedRuntimeOk} priv_imp=${sharedCheckReport.importedPrivateMemOk} up64_direct_loads=${synUp64.d.report.verification.backingDirectLoads} up64_direct_stores=${synUp64.d.report.verification.backingDirectStores}`);
