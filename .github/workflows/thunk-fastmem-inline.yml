@@ -170,6 +170,15 @@ jobs:
           echo "PASS: Group E WAT verified v128/splat/bulk/f32/f64 across up64,up64_shared,up32,up32_shared" | tee -a out/group-e-c-summary.txt
           cat out/group-e-c-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
+          node --check thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs
+          node thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs \
+            --up64 out/group_e_c_mode_d_up64.wasm \
+            --up32 out/group_e_c_mode_d_up32.wasm \
+            --wat64 out/group_e_c_mode_d_up64.wat \
+            --wat32 out/group_e_c_mode_d_up32.wat \
+            --report out/up64-vs-up32-group-e-report.json | tee out/up64-vs-up32-group-e-summary.txt
+          cat out/up64-vs-up32-group-e-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
           node --check thunk/fastmem-fex/inline/bench_9arm_v8.mjs
           node thunk/fastmem-fex/inline/bench_9arm_v8.mjs \
             --group-e-c-wasm out/group_e_c_mode_d_up64_nocnt.wasm \
@@ -305,6 +314,7 @@ jobs:
             out/inline-report.json
             out/simd-sub16-report.json
             out/bench-9arm-v8-report.json
+            out/up64-vs-up32-group-e-report.json
             out/group-e-c-report.json
             out/c1-simd-bulk-contract.json
             out/preflight-span-report.json
@@ -313,6 +323,7 @@ jobs:
             out/test-summary.txt
             out/simd-sub16-summary.txt
             out/bench-9arm-v8-summary.txt
+            out/up64-vs-up32-group-e-summary.txt
             out/group-e-c-summary.txt
             out/c1-simd-bulk-summary.txt
             out/preflight-span-summary.txt
