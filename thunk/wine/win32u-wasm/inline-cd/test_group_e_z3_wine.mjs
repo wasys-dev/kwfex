@@ -104,9 +104,11 @@ class MockHost {
       load_u8: () => { this.cCalls++; return 0; },
       load_u16: () => { this.cCalls++; return 0; },
       load_u32: () => { this.cCalls++; return 0; },
+      load_u64: () => { this.cCalls++; return 0n; },
       store_u8: () => { this.cCalls++; return 1; },
       store_u16: () => { this.cCalls++; return 1; },
       store_u32: () => { this.cCalls++; return 1; },
+      store_u64: () => { this.cCalls++; return 1; },
       last_status: () => 0,
     };
     return isZ3
