@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const [emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, outDir] = process.argv.slice(2);
-if (![emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, outDir].every(Boolean)) {
-  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm out-dir");
+const [emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, outDir] = process.argv.slice(2);
+if (![emitterPath, up32LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, outDir].every(Boolean)) {
+  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm wine-auto-hoist-raw.wasm out-dir");
 }
 mkdirSync(outDir, { recursive: true });
 
@@ -33,7 +33,7 @@ function ensure(ok, message) {
 
 function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
   const raw = new Uint8Array(readFileSync(rawPath));
-  const emitPageSliceHelpers = prefix === "auto-hoist";
+  const emitPageSliceHelpers = prefix === "auto-hoist" || prefix === "wine-auto-hoist";
   const variants64 = z3.emitGuestVAVariants(raw, {
     tlbLayout: up64Layout, emitCounters: true, emitPageSliceHelpers,
   });
@@ -483,6 +483,94 @@ function wineCase(host, instance, negativeStride) {
   return { out8888, out555, out565, tableRed };
 }
 
+function wineGuardCase(wasm, layout, forD, which) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, forD);
+  const srcBase = 0x91_0000_0000n;
+  const dstBase = 0x91_0000_2000n;
+  const colorVa = 0x91_0000_4000n;
+  host.mapPage(srcBase);
+  if (which === "same-physical-alias") host.mapAliasPage(dstBase, srcBase);
+  else host.mapPage(dstBase);
+  host.mapPage(colorVa);
+  const srcBytes = Uint8Array.from({ length: 64 }, (_, i) => (i * 29 + 17) & 0xff);
+  const dstBytes = Uint8Array.from({ length: 64 }, (_, i) => (i * 11 + 93) & 0xff);
+  host.writeGuest(srcBase, srcBytes);
+  host.writeGuest(dstBase, dstBytes);
+  host.writeGuest(colorVa, new Uint8Array([1, 2, 0x33, 0, 4, 5, 0x66, 0]));
+  const view = privateView(instance);
+  putDib(view, 2048, srcBase, colorVa, 32, 32, [16, 8, 0], [8, 8, 8]);
+  putDib(view, 2176, dstBase, colorVa, 32, 32, [16, 8, 0], [8, 8, 8]);
+  const rect = new DataView(view.buffer, 2304, 16);
+  rect.setInt32(0, 0, true); rect.setInt32(4, 0, true);
+  rect.setInt32(8, 4, true); rect.setInt32(12, 2, true);
+  const point = new DataView(view.buffer, 2336, 8);
+  point.setInt32(0, 0, true); point.setInt32(4, 0, true);
+  if (which === "code-flag") host.markCodePage(dstBase);
+  if (which === "cow-ro") host.setWritable(dstBase, false);
+  host.primeRange(srcBase, 64, { read: true, write: false });
+  host.primeRange(dstBase, 64, { read: true, write: true });
+  let fault = false;
+  try { instance.exports.kwfex_wine_blend_8888(2176n, 2304n, 2048n, 2336n); }
+  catch { fault = true; }
+  const output = host.readGuest(dstBase, 64);
+  if (which === "cow-ro") {
+    same(output, dstBytes, "Wine COW_RO must reject before modifying any byte");
+    ensure(fault, "Wine COW_RO did not fault");
+  }
+  let inlineCodeSlowWrites = 0;
+  let directCodeWriteViolations = 0;
+  if (which === "code-flag") {
+    ensure(host.codeSlowWrites > 0, "Wine guarded code page bypassed checked write fallback");
+    if (forD) {
+      const stats = instance.exports.kwfex_inline_stats;
+      ensure(typeof stats === "function", "Wine code-flag D module lacks inline counters");
+      inlineCodeSlowWrites = Number(stats(INLINE_STATS_CODE_SLOW_WRITES));
+      directCodeWriteViolations = Number(stats(INLINE_STATS_WRITE_HITS));
+      ensure(inlineCodeSlowWrites > 0 && directCodeWriteViolations === 0,
+             "Wine code-flag write bypassed checked D fallback");
+    }
+  }
+  return { sha256: sha256(output), fault, code_slow_writes: host.codeSlowWrites,
+           inline_code_slow_writes: inlineCodeSlowWrites,
+           code_flag_direct_write_violations: directCodeWriteViolations };
+}
+
+function wineGuardParityFor(wine, wineAuto) {
+  for (const which of ["code-flag", "cow-ro", "same-physical-alias"]) {
+    const c = wineGuardCase(wine.c, up64Layout, false, which);
+    const d064 = wineGuardCase(wine.d64, up64Layout, true, which);
+    const d032 = wineGuardCase(wine.d32, up32Layout, true, which);
+    const e64 = wineGuardCase(wineAuto.d64, up64Layout, true, which);
+    const e32 = wineGuardCase(wineAuto.d32, up32Layout, true, which);
+    const observable = ({ sha256: digest, fault }) => ({ sha256: digest, fault });
+    same(JSON.stringify(observable(c)), JSON.stringify(observable(d064)),
+         `Wine ${which} baseline D UP64 parity`);
+    same(JSON.stringify(observable(c)), JSON.stringify(observable(d032)),
+         `Wine ${which} baseline D UP32 parity`);
+    same(JSON.stringify(observable(c)), JSON.stringify(observable(e64)),
+         `Wine ${which} UP64 fallback parity`);
+    same(JSON.stringify(observable(c)), JSON.stringify(observable(e32)),
+         `Wine ${which} UP32 fallback parity`);
+    console.log(`WINE_AUTO_E_FALLBACK_PARITY=PASS case=${which} up32=1 up64=1`);
+  }
+}
+
+function wineBench(wasm, layout) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, true);
+  const run = () => wineCase(host, instance, false);
+  for (let i = 0; i < 3; i++) run();
+  const before = host.loadCalls + host.storeCalls;
+  const start = performance.now();
+  let result;
+  for (let i = 0; i < 20; i++) result = run();
+  const elapsedUsPerCall = ((performance.now() - start) * 1000) / 20;
+  return { us_per_call: elapsedUsPerCall,
+           digest: sha256(Buffer.from(JSON.stringify(result))),
+           callback_delta: host.loadCalls + host.storeCalls - before };
+}
+
 function simdBulkCase(host, instance) {
   const src = 0xa0_0000_0000n;
   const dst = src + 0x1000n;
@@ -797,11 +885,27 @@ function autoHoistParityFor(d0, e) {
 
 const ordinary = generate("ordinary-c", ordinaryRawPath);
 const wine = generate("wine-primitives", wineRawPath);
+const wineAuto = generate("wine-auto-hoist", wineAutoRawPath);
 const simdBulk = generate("simd-bulk", simdBulkRawPath);
 const autoHoistD0 = generate("auto-hoist-d0", autoD0RawPath, { expectPrivateOps: false });
 const autoHoistE = generate("auto-hoist", autoHoistRawPath, { expectPrivateOps: true });
 const ordinaryParity = parityFor("ordinary", ordinary);
 const wineParity = parityFor("wine", wine);
+const wineAutoParity = parityFor("wine-auto-hoist", wineAuto);
+const stringifyParity = (value) => JSON.stringify(value, (_, item) =>
+  typeof item === "bigint" ? item.toString() : item);
+same(stringifyParity(wineParity), stringifyParity(wineAutoParity),
+     "Wine Mode C/D0 and auto-hoisted Mode C/D output parity");
+wineGuardParityFor(wine, wineAuto);
+const wineD0Bench = wineBench(wine.d64, up64Layout);
+const wineAutoBench = wineBench(wineAuto.d64, up64Layout);
+same(wineD0Bench.digest, wineAutoBench.digest,
+     "Wine D0/auto-hoisted benchmark output digest");
+ensure(wineD0Bench.callback_delta === 0 && wineAutoBench.callback_delta === 0,
+       "warm Wine D0/auto-hoisted workload must have zero C callbacks");
+const wineSpeedup = wineD0Bench.us_per_call / wineAutoBench.us_per_call;
+console.log(`WINE_AUTO_E_V8_MICROBENCH label=v8_mock_tlb_microbench_only d0_us=${wineD0Bench.us_per_call.toFixed(3)} auto_e_us=${wineAutoBench.us_per_call.toFixed(3)} speedup=${wineSpeedup.toFixed(3)} warm_0_c_calls=true all_sha256_parity=true`);
+console.log("WINE_AUTO_E_GROUP_E=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");
 const simdBulkParity = parityFor("simd-bulk", simdBulk);
 const autoHoistParity = autoHoistParityFor(autoHoistD0, autoHoistE);
 const report = {
@@ -817,6 +921,17 @@ const report = {
   liveLinuxIntegration: false,
   ordinary_c: ordinaryParity,
   wine_primitives: wineParity,
+  wine_auto_hoist: {
+    parity: wineAutoParity,
+    fallback_parity: "code_flag,cow_ro,same_physical_alias",
+    v8_mock_tlb_microbench_only: {
+      d0_us: wineD0Bench.us_per_call,
+      auto_e_us: wineAutoBench.us_per_call,
+      speedup: wineSpeedup,
+      warm_0_c_calls: wineAutoBench.callback_delta === 0,
+      sha256_parity: wineD0Bench.digest === wineAutoBench.digest,
+    },
+  },
   simd_bulk: simdBulkParity,
   auto_hoist_group_e: autoHoistParity,
 };

@@ -47,7 +47,7 @@ jobs:
           clang++-22 $(llvm-config-22 --cxxflags) -fPIC -shared \
             thunk/fastmem-fex/frontend/GuestVaLowering.cpp \
             -o "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
-            $(llvm-config-22 --ldflags --system-libs --libs core passes support)
+            $(llvm-config-22 --ldflags --system-libs --libs core passes support analysis)
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
             -O1 -fno-discard-value-names -Wall -Wextra -Werror -S -emit-llvm \
             thunk/fastmem-fex/frontend/guestva_frontend_case.c -o "$out/ordinary-c.ll"
@@ -267,6 +267,27 @@ jobs:
             -passes=kwfex-guestva-lower -S "$out/wine-primitives.ll" \
             -o "$out/wine-lowered-markers.ll" 2>"$out/wine-lowering.log"
           cat "$out/wine-lowering.log"
+          KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-hoist-page-slice,kwfex-guestva-lower \
+            -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-markers.ll" \
+            2>"$out/wine-auto-hoist.log"
+          cat "$out/wine-auto-hoist.log"
+          if ! jq -e '
+            .guest_pointer_bits == 64 and
+            .totals.auto_hoisted_loops >= 1 and
+            .totals.guest_loads > 0 and .totals.guest_stores > 0
+          ' "$out/wine-auto-hoist-provenance.json" >/dev/null; then
+            echo 'LLVM_WINE_AUTO_HOIST_GROUP_E=FAIL no supported real Wine inner pixel loop was hoisted' >&2
+            jq . "$out/wine-auto-hoist-provenance.json" >&2
+            echo '--- LoopInfo match/skip diagnostics ---' >&2
+            cat "$out/wine-auto-hoist.log" >&2
+            echo '--- pinned Wine LLVM IR ---' >&2
+            cat "$out/wine-primitives.ll" >&2
+            exit 1
+          fi
+          jq -r '"LLVM_WINE_AUTO_HOIST_CANDIDATES=PASS hoisted_loops=\(.totals.auto_hoisted_loops) backing_raw_lowered=load_u32,store_u32 checked_fallback=retained pixel_math_changes=0"' \
+            "$out/wine-auto-hoist-provenance.json"
           jq -r '"WINE_SOURCE_PROVENANCE=OBSERVED commit=\(.upstream_commit) source_sha256=\(.source_file_sha256) pixel_math_changes=\(.pixel_math_changes) type_qualifications_only=\(.guestva_pointer_type_qualifications_only) descriptor_bytes=\(.boundary_descriptor.size_bytes) guest_pointer_bits=\(.boundary_descriptor.guest_pointer_bits)"' \
             "$out/wine-source-provenance.json"
           jq -r '"WINE_LLVM_PROVENANCE=OBSERVED private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) guest_loads=\(.totals.guest_loads) guest_stores=\(.totals.guest_stores) guest_geps=\(.totals.guest_geps) guest_phis=\(.totals.guest_phi_merges) nested_guest_pointer_fields=\(.totals.private_loads_of_64bit_guest_pointer_fields) pointer_bits=\(.guest_pointer_bits)"' \
@@ -310,12 +331,28 @@ jobs:
           fi
           clang-22 --target=wasm64-unknown-unknown -c "$out/wine-lowered-markers.ll" \
             -o "$RUNNER_TEMP/wine-guestva-lowered.o"
+          clang-22 --target=wasm64-unknown-unknown -c "$out/wine-auto-hoist-markers.ll" \
+            -o "$RUNNER_TEMP/wine-auto-hoist-lowered.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
             --export=kwfex_wine_blend_565 --export=kwfex_wine_color_table_probe \
             "$RUNNER_TEMP/wine-guestva-lowered.o" -o "$RUNNER_TEMP/wine-guestva-placeholders.wasm"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
+            --export=kwfex_wine_blend_565 --export=kwfex_wine_color_table_probe \
+            "$RUNNER_TEMP/wine-auto-hoist-lowered.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
           node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
             "$RUNNER_TEMP/wine-guestva-placeholders.wasm" "$out/wine-guestva-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm" \
+            "$out/wine-auto-hoist-guestva-marked.wasm"
+          node --input-type=module - "$out/wine-auto-hoist-guestva-marked.wasm" <<'NODE'
+          import { readFileSync } from "node:fs";
+          try { new WebAssembly.Module(readFileSync(process.argv[2])); }
+          catch (error) { console.error(`WINE_AUTO_E_V8_VALIDATE=FAIL ${error.message}`); process.exit(1); }
+          console.log("WINE_AUTO_E_V8_VALIDATE=PASS");
+          NODE
           wasm-validate --enable-all "$out/wine-guestva-marked.wasm"
           wasm2wat --enable-all --generate-names "$out/wine-guestva-marked.wasm" -o "$out/wine-guestva-marked.wat"
           jq -r '"WINE_GUESTVA_PROVENANCE=PASS private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) guest_loads=\(.totals.guest_loads) guest_stores=\(.totals.guest_stores) guest_geps=\(.totals.guest_geps) guest_phis=\(.totals.guest_phi_merges) nested_guest_pointer_fields=\(.totals.private_loads_of_64bit_guest_pointer_fields) pointer_bits=\(.guest_pointer_bits) pixel_math_changes=0 type_qualifications_only=true"' "$out/wine-llvm-provenance.json"
@@ -365,7 +402,11 @@ jobs:
           node thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs \
             "$emitter" "$layout32" "$out/guestva-marked.wasm" \
             "$out/wine-guestva-marked.wasm" "$out/simd-bulk-guestva-marked.wasm" \
-            "$out/auto-d0-guestva-marked.wasm" "$out/auto-hoist-guestva-marked.wasm" "$out"
+            "$out/auto-d0-guestva-marked.wasm" "$out/auto-hoist-guestva-marked.wasm" \
+            "$out/wine-auto-hoist-guestva-marked.wasm" "$out"
+          wine_hoisted=$(jq -r '.totals.auto_hoisted_loops' "$out/wine-auto-hoist-provenance.json")
+          test "$wine_hoisted" -ge 1
+          echo "LLVM_WINE_AUTO_HOIST_GROUP_E=PASS hoisted_loops=$wine_hoisted remaining_raw_imports=0 fallback=checked_per_element mode_c=1 mode_d_up64=1 mode_d_up32=1"
           node --input-type=module - "$out"/*-mode-c.wasm "$out"/*-mode-d-up64.wasm "$out"/*-mode-d-up32.wasm <<'NODE'
           import { readFileSync } from "node:fs";
           for (const path of process.argv.slice(2)) {

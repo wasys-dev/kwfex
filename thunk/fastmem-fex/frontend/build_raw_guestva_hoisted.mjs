@@ -66,6 +66,47 @@ function mappedFunction(oldIdx, funcMap) {
 }
 function skipBlockType(buf, st) { skipLeb(buf, st, 5); }
 
+function readConstExpr(buf, st) {
+  const start = st.p;
+  for (;;) {
+    if (st.p >= buf.length) throw new Error("truncated data-segment offset expression");
+    const op = buf[st.p++];
+    if (op === 0x0b) return [...buf.subarray(start, st.p)];
+    if (op === 0x41) skipLeb(buf, st, 5);       // i32.const
+    else if (op === 0x42) skipLeb(buf, st, 10);  // i64.const
+    else if (op === 0x23) readU32(buf, st);     // global.get
+    else throw new Error(`unsupported data offset opcode 0x${op.toString(16)}`);
+  }
+}
+
+function rewriteDataSection(data) {
+  const st = { p: 0 }, count = readU32(data, st), encoded = [];
+  for (let i = 0; i < count; i++) {
+    const flags = readU32(data, st);
+    let segment = [];
+    if (flags === 0) {
+      // The original private memory becomes index 1 after raw memory is
+      // imported at index 0. Convert implicit memidx=0 to explicit memidx=1.
+      segment.push(...encU32(2), ...encU32(1), ...readConstExpr(data, st));
+    } else if (flags === 1) {
+      segment.push(...encU32(1)); // passive data has no memory index
+    } else if (flags === 2) {
+      const oldMemory = readU32(data, st);
+      if (oldMemory !== 0) throw new Error(`unexpected active data memory index ${oldMemory}`);
+      segment.push(...encU32(2), ...encU32(1), ...readConstExpr(data, st));
+    } else {
+      throw new Error(`unsupported data segment flags ${flags}`);
+    }
+    const length = readU32(data, st);
+    if (st.p + length > data.length) throw new Error("truncated data segment bytes");
+    segment.push(...encU32(length), ...data.subarray(st.p, st.p + length));
+    st.p += length;
+    encoded.push(segment);
+  }
+  if (st.p !== data.length) throw new Error("trailing data-section bytes");
+  return encSection(11, encVec(encoded));
+}
+
 function rewriteBody(body, funcMap) {
   const st = { p: 0 };
   const localCount = readU32(body, st);
@@ -201,7 +242,6 @@ if (elementSection) {
     throw new Error("live element segments prevent removal of the auto-hoist table");
 }
 if (section(8)) throw new Error("start section is unsupported in auto-hoist fixture");
-if (section(11)) throw new Error("data segments are unsupported in auto-hoist fixture");
 const importSection = section(2), functionSection = section(3), codeSection = section(10);
 if (!importSection || !functionSection || !codeSection) throw new Error("missing import/function/code section");
 
@@ -276,6 +316,9 @@ if (exportSection) {
   rebuiltExports = encSection(7, encVec(encoded));
 }
 
+const dataSection = section(11);
+const rebuiltData = dataSection ? rewriteDataSection(dataSection.data) : null;
+
 const memoryImport = [...encStr(rawMemModule), ...encStr(rawMemName), 0x02, 0x04, 0x00];
 const imported = encVec([...retainedImports, memoryImport]);
 const rewrittenFunctionTypes = encVec([...definedTypes, ...markerTypes].map((idx) => encU32(idx)));
@@ -289,7 +332,8 @@ for (const s of sections) {
   else if (s.id === 3) output.push(...encSection(3, rewrittenFunctionTypes));
   else if (s.id === 7 && rebuiltExports) output.push(...rebuiltExports);
   else if (s.id === 10) output.push(...encSection(10, rewrittenCode));
+  else if (s.id === 11 && rebuiltData) output.push(...rebuiltData);
   else output.push(...encSection(s.id, [...s.data]));
 }
 writeFileSync(outPath, Uint8Array.from(output));
-console.log(`RAW_GUESTVA_HOISTED_MODULE_BUILT helpers=${retainedImports.length} checked_scalar_stubs=${markerNames.length} imports=${retainedImports.length + 1} loops=validated_by_llvm_pass bytes=${output.length}`);
+console.log(`RAW_GUESTVA_HOISTED_MODULE_BUILT helpers=${retainedImports.length} checked_scalar_stubs=${markerNames.length} imports=${retainedImports.length + 1} data_segments=${dataSection ? readU32(dataSection.data, { p: 0 }) : 0} loops=validated_by_llvm_pass bytes=${output.length}`);
