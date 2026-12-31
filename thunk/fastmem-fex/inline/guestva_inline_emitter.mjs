@@ -862,13 +862,19 @@ export function verifyEmittedModule(emittedBytes, spec) {
   };
 }
 
-function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlots = 2, emitPageSliceHelpers = false, wrapUserExports }) {
+function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlots = 2, emitPageSliceHelpers = false, emitSafepoint = false, safepointOffset = null, wrapUserExports }) {
   const L = validateTlbLayout(tlbLayout);
   const isD = mode === "D";
   const isMem64 = L.backingMemType === "memory64";
   const isShared = L.backing_shared;
   const useMru = Boolean(isD && hoistMru);
   const usePageSlice = Boolean(isD && emitPageSliceHelpers);
+  const useSafepoint = Boolean(isD && emitSafepoint);
+  const spOff = useSafepoint && safepointOffset !== null && safepointOffset !== undefined ? Number(safepointOffset) : null;
+  if (spOff !== null && (!Number.isInteger(spOff) || spOff < 0)) {
+    throw new RewriteError("REJECT_BAD_SAFEPOINT_OFFSET", `invalid safepointOffset=${safepointOffset} (expected non-negative integer)`);
+  }
+  const useSafepointImport = Boolean(useSafepoint && spOff === null);
   const rawFuncImportCount = info.rawFuncImportCount || 0;
   const rawImportFuncMap = info.rawImportFuncMap || new Map();
   const backingRawImportFuncMap = info.backingRawImportFuncMap || new Map();
@@ -925,6 +931,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       { name: L.tlbWriteBaseImport,    params: [], results: [VAL_I64] },
       { name: L.tlbContextValidImport, params: [], results: [VAL_I32] },
     );
+    if (useSafepointImport) {
+      resolverSpecs.push({ name: "safepoint_pending", params: [], results: [VAL_I32] });
+    }
   }
   const resIdx = {};
   for (let i = 0; i < resolverSpecs.length; i++) {
@@ -958,7 +967,22 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     crossPageOps: addGlobal(VAL_I64, [0x42, 0x00, 0x0b]),
     overflowFaults: addGlobal(VAL_I64, [0x42, 0x00, 0x0b]),
     mruHits: addGlobal(VAL_I64, [0x42, 0x00, 0x0b]),
+    safepointYields: useSafepoint ? addGlobal(VAL_I64, [0x42, 0x00, 0x0b]) : -1,
   } : null;
+
+  const emitSafepointCheck = (retSeq) => {
+    if (!useSafepoint) return [];
+    const loadFlag = spOff !== null
+      ? [...(isMem64 ? [0x42, ...encS64(BigInt(spOff))] : [0x41, ...encS32(spOff)]), 0x28, ...encMemArg(0, backingMemIdx, 0n)]
+      : [0x10, ...encU32(resIdx.safepoint_pending)];
+    return [
+      ...loadFlag,
+      0x04, 0x40,
+        ...(cnt && cnt.safepointYields >= 0 ? bumpGlobal(cnt.safepointYields) : []),
+        ...retSeq, 0x0f,
+      0x0b,
+    ];
+  };
 
   const invalidateMruSeq = () => useMru ? [
     ...mruRSlots.flatMap((sl) => [0x42, ...encS64(-1n), 0x24, ...encU32(sl.vpnG)]),
@@ -1742,6 +1766,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       const expr = [
         0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
         0x20, 0x01, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ...emitSafepointCheck([0x41, 0x00]),
         ...emitFetchTlb(tlbGlob, tlbImp, 9, 10),
         0x20, 10, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
         0x20, 9, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
@@ -1794,6 +1819,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       const expr = [
         0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
         0x20, 0x02, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ...emitSafepointCheck([0x41, 0x00]),
         0x23, ...encU32(tlbValidGlobalIdx),
         0x04, 0x40,
           0x23, ...encU32(tlbRGlobalIdx), 0x21, 12,
@@ -1911,6 +1937,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       const expr = [
         0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
         0x20, 0x03, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        ...emitSafepointCheck([0x41, 0x00]),
         0x23, ...encU32(tlbValidGlobalIdx),
         0x04, 0x40,
           0x23, ...encU32(tlbRGlobalIdx), 0x21, 15,
@@ -2178,6 +2205,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
 
   if (cnt) {
     const list = [cnt.readHits, cnt.writeHits, cnt.slowFills, cnt.codeSlowWrites, cnt.crossPageOps, cnt.overflowFaults, cnt.mruHits];
+    if (cnt.safepointYields >= 0) list.push(cnt.safepointYields);
     const rStatsIdx = nextFuncIdx(); funcs.push(resetT);
     extraBodies.push({ locals: [], expr: [...list.flatMap((g) => [0x42, 0x00, 0x24, ...encU32(g)]), 0x0b] });
     exports.push({ name: "kwfex_inline_reset_stats", kind: 0, idx: rStatsIdx });
@@ -2188,7 +2216,11 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
   }
   if (isD) {
     const infoT = findOrAddType(types, [VAL_I32], [VAL_I32]), infoIdx = nextFuncIdx(); funcs.push(infoT);
-    const vals = [privateMemIdx, backingMemIdx, isMem64 ? 1 : 0, L.pageShift, L.dtlbEntries, isShared ? 1 : 0, useMru ? 1 : 0, hasPageSlice ? 1 : 0];
+    const vals = [
+      privateMemIdx, backingMemIdx, isMem64 ? 1 : 0, L.pageShift, L.dtlbEntries,
+      isShared ? 1 : 0, useMru ? 1 : 0, hasPageSlice ? 1 : 0,
+      useSafepoint ? 1 : 0, useSafepoint ? (spOff !== null ? 2 : 1) : 0,
+    ];
     const iExpr = [...vals.flatMap((v, k) => [0x20, 0x00, 0x41, ...encS32(k), 0x46, 0x04, 0x40, 0x41, ...encS32(v), 0x0f, 0x0b]), 0x41, ...encS32(-1), 0x0b];
     extraBodies.push({ locals: [], expr: iExpr });
     exports.push({ name: "kwfex_inline_layout_info", kind: 0, idx: infoIdx });
@@ -2213,6 +2245,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
         /* if (max_len == 0) return -1 */
         0x20, 0x01, 0x50, 0x04, 0x40, 0x42, ...encS64(-1n), 0x0f, 0x0b,
+        ...emitSafepointCheck([0x42, ...encS64(-1n)]),
         /* Reuse hoisted TLB globals inside wrapped calls (0 imports), or fetch
          * into LOCALS only on standalone calls (never retain stale globals!). */
         0x23, ...encU32(tlbValidGlobalIdx),
@@ -2307,7 +2340,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     report: {
       mode, profile: L.profile, backingMemType: L.backingMemType,
       backingMemImport: isD ? `${L.backing_import_module}.${L.backing_import_name}` : null,
-      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: hasPageSlice, rawPageSliceImportsLowered: rawImportFuncMap.size, backingRawImportsLowered: backingRawImportFuncMap.size, backingRawCallsLowered: backingRawCallsLoweredTotal, pureGuestVaLeavesDetected: pureLeafSet.size,
+      backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: hasPageSlice, emitSafepoint: useSafepoint, safepointMode: useSafepoint ? (spOff !== null ? "inline_backing_load" : "import") : "off", safepointOffset: spOff, rawPageSliceImportsLowered: rawImportFuncMap.size, backingRawImportsLowered: backingRawImportFuncMap.size, backingRawCallsLowered: backingRawCallsLoweredTotal, pureGuestVaLeavesDetected: pureLeafSet.size,
       privateMemIdx, backingMemIdx,
       privateMemSource: hasImportedPrivate ? "imported" : "local_rewritten_0_to_1",
       resolverModule: L.resolverModule, resolverImportsAdded: resolverSpecs.map((s) => s.name),
@@ -2326,8 +2359,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
 
 export function emitGuestVAVariants(wasmBytes, opts = {}) {
   const info = validateAndInspect(wasmBytes, opts);
-  const cVariant = buildModule({ info, mode: "C", tlbLayout: opts.tlbLayout, emitCounters: false, hoistMru: false, mruReadSlots: 2, emitPageSliceHelpers: false, wrapUserExports: opts.wrapUserExports ?? false });
-  const dVariant = buildModule({ info, mode: "D", tlbLayout: opts.tlbLayout, emitCounters: opts.emitCounters ?? true, hoistMru: opts.hoistMru ?? false, mruReadSlots: opts.mruReadSlots ?? 2, emitPageSliceHelpers: opts.emitPageSliceHelpers ?? false, wrapUserExports: opts.wrapUserExports ?? true });
+  const cVariant = buildModule({ info, mode: "C", tlbLayout: opts.tlbLayout, emitCounters: false, hoistMru: false, mruReadSlots: 2, emitPageSliceHelpers: false, emitSafepoint: false, safepointOffset: null, wrapUserExports: opts.wrapUserExports ?? false });
+  const dVariant = buildModule({ info, mode: "D", tlbLayout: opts.tlbLayout, emitCounters: opts.emitCounters ?? true, hoistMru: opts.hoistMru ?? false, mruReadSlots: opts.mruReadSlots ?? 2, emitPageSliceHelpers: opts.emitPageSliceHelpers ?? false, emitSafepoint: opts.emitSafepoint ?? false, safepointOffset: opts.safepointOffset ?? null, wrapUserExports: opts.wrapUserExports ?? true });
   return { c: cVariant, d: dVariant };
 }
 
@@ -2340,9 +2373,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const counters = args.includes("--counters");
   const hoistMru = args.includes("--hoist-mru");
   const emitPageSliceHelpers = args.includes("--emit-page-slice");
+  const emitSafepoint = args.includes("--emit-safepoint");
+  const safepointOffset = opt("--safepoint-offset") !== undefined ? Number(opt("--safepoint-offset")) : null;
   const mruReadSlots = opt("--mru-read-slots") ? Number(opt("--mru-read-slots")) : 2;
   if (!inPath || (!outC && !outD)) {
-    throw new Error("usage: guestva_inline_emitter.mjs <raw.wasm> [--tlb-layout json] [--private-memory-import mod.name] [--out-c c.wasm] [--out-d d.wasm] [--report report.json] [--counters] [--hoist-mru] [--mru-read-slots 1|2|4] [--emit-page-slice]");
+    throw new Error("usage: guestva_inline_emitter.mjs <raw.wasm> [--tlb-layout json] [--private-memory-import mod.name] [--out-c c.wasm] [--out-d d.wasm] [--report report.json] [--counters] [--hoist-mru] [--mru-read-slots 1|2|4] [--emit-page-slice] [--emit-safepoint] [--safepoint-offset bytes]");
   }
   const baseLayout = layoutPath ? JSON.parse(readFileSync(layoutPath, "utf8")) : { ...DEFAULT_TLB_LAYOUT };
   if (opt("--backing-import-module")) baseLayout.backing_import_module = opt("--backing-import-module");
@@ -2351,9 +2386,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (opt("--backing-min-pages")) baseLayout.backing_min_pages = Number(opt("--backing-min-pages"));
   if (opt("--backing-max-pages")) baseLayout.backing_max_pages = Number(opt("--backing-max-pages"));
   const allowImportedPrivateMem = privImpArg ? { mod: privImpArg.split(".")[0], name: privImpArg.split(".")[1] } : undefined;
-  const res = emitGuestVAVariants(new Uint8Array(readFileSync(inPath)), { tlbLayout: baseLayout, allowImportedPrivateMem, emitCounters: counters, hoistMru, mruReadSlots, emitPageSliceHelpers });
+  const res = emitGuestVAVariants(new Uint8Array(readFileSync(inPath)), { tlbLayout: baseLayout, allowImportedPrivateMem, emitCounters: counters, hoistMru, mruReadSlots, emitPageSliceHelpers, emitSafepoint, safepointOffset });
   if (outC) writeFileSync(outC, res.c.wasm);
   if (outD) writeFileSync(outD, res.d.wasm);
   if (reportPath) writeFileSync(reportPath, `${JSON.stringify({ c: res.c.report, d: res.d.report }, null, 2)}\n`);
-  console.log(`EMIT_OK c_bytes=${res.c.wasm.length} d_bytes=${res.d.wasm.length} shared=${res.d.report.backingShared} mru=${res.d.report.hoistMru} mru_slots=${res.d.report.mruReadSlots} page_slice=${res.d.report.emitPageSliceHelpers} fp_ops=${res.d.report.mem1FpOpsLowered}`);
+  console.log(`EMIT_OK c_bytes=${res.c.wasm.length} d_bytes=${res.d.wasm.length} shared=${res.d.report.backingShared} mru=${res.d.report.hoistMru} mru_slots=${res.d.report.mruReadSlots} page_slice=${res.d.report.emitPageSliceHelpers} safepoint=${res.d.report.safepointMode} fp_ops=${res.d.report.mem1FpOpsLowered}`);
 }

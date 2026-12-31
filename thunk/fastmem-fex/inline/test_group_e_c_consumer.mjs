@@ -43,6 +43,7 @@ class MockHost {
     this.nextFrame = this.tlbWBase + BigInt(DTLB_ENTRIES * 16);
     this.pageMap = new Map();
     this.tlbValid = 1;
+    this.safepointFn = () => 0;
     this.cCalls = { loads: 0, stores: 0, status: 0 };
     const dv = new DataView(this.memory.buffer);
     for (let i = 0; i < DTLB_ENTRIES; i++) {
@@ -108,6 +109,7 @@ class MockHost {
         tlb_r_base: () => this.tlbRBase,
         tlb_w_base: () => this.tlbWBase,
         tlb_valid: () => this.tlbValid,
+        safepoint_pending: () => this.safepointFn(),
       },
     };
   }
@@ -202,8 +204,10 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const privDv = () => new DataView(inst.exports.memory.buffer);
   const privU32 = () => new Uint32Array(inst.exports.memory.buffer);
 
-  /* Advertises PAGE_SLICE capability bit at index 7 of kwfex_inline_layout_info */
+  /* Advertises PAGE_SLICE=1 at index 7 and SAFEPOINT=0 (default OFF) at index 8/9 */
   ok(inst.exports.kwfex_inline_layout_info(7) === 1, `${label}: kwfex_inline_layout_info(7) advertises PAGE_SLICE=1`);
+  ok(inst.exports.kwfex_inline_layout_info(8) === 0 && inst.exports.kwfex_inline_layout_info(9) === 0,
+    `${label}: SAFEPOINT defaults OFF (indices 8/9 = 0)`);
 
   /* Map 5 scattered noncontiguous dst, srcA, srcB pages + alias + code + COW_RO */
   const vaDst = 0x80_0000_0000n;
@@ -332,7 +336,78 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      privU32()[dstPtr / 4 + 1] === (0xa5a5a5a5 ^ 0x5a5a5a5a) >>> 0,
     `${label}: companion clang -O2 -msimd128 private kernel parity`);
 
-  summary[label] = { ok: true, wasmBytes: d.wasm.length, backingRawCallsLowered: d.report.backingRawCallsLowered, fastChunks, fallbacks, pageSliceCap: 1 };
+  /* 10. Opt-in coarse-grained page-boundary safepoint: import mode mid-loop interrupt + resume! */
+  const spImp = emitGuestVAVariants(rawBytes, {
+    tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true, emitSafepoint: true,
+  });
+  ok(spImp.d.report.emitSafepoint === true && spImp.d.report.safepointMode === "import" &&
+     spImp.d.report.resolverImportsAdded.includes("safepoint_pending"),
+    `${label}: safepoint import mode reflected in report and imports`);
+  {
+    const hSp = new MockHost({ isMemory64: isMem64, shared, maxPages });
+    const iSp = new WebAssembly.Instance(new WebAssembly.Module(spImp.d.wasm), hSp.imports(true));
+    ok(iSp.exports.kwfex_inline_layout_info(8) === 1 && iSp.exports.kwfex_inline_layout_info(9) === 1,
+      `${label}: kwfex_inline_layout_info(8/9) advertises SAFEPOINT import mode`);
+    for (let p = 0; p < 5; p++) {
+      hSp.mapPage(vaDst + BigInt(p) * PAGE_SIZE, { write: true, init: new Uint8Array(4096).fill(0xee) });
+      hSp.mapPage(vaSrc + BigInt(p) * PAGE_SIZE, { write: false, init: srcABuf.subarray(p * 4096, (p + 1) * 4096) });
+    }
+    let spCalls = 0;
+    hSp.safepointFn = () => (++spCalls === 3 ? 1 : 0);
+    iSp.exports.kwfex_inline_reset_stats();
+    const rcYield = iSp.exports.c_group_e_copy_xor_v128(vaDst, vaSrc, 5 * 1024);
+    const partialOut = hSp.readPages(vaDst, 5);
+    ok(rcYield === 1 && Number(iSp.exports.kwfex_inline_stats(7)) === 1,
+      `${label}: mid-loop safepoint yields cleanly on chunk 3 with safepoint_yields=1`);
+    ok(sha256Hex(partialOut.subarray(0, 2 * 4096)) === sha256Hex(expXor.subarray(0, 2 * 4096)) &&
+       partialOut.subarray(2 * 4096).every((b) => b === 0xee),
+      `${label}: mid-loop safepoint preserves exact 2-page prefix and leaves pages 3-5 untouched`);
+    hSp.safepointFn = () => 0;
+    const rcResume = iSp.exports.c_group_e_copy_xor_v128(vaDst + 2n * PAGE_SIZE, vaSrc + 2n * PAGE_SIZE, 3 * 1024);
+    ok(rcResume === 0 && sha256Hex(hSp.readPages(vaDst, 5)) === expXorHash,
+      `${label}: resuming after safepoint produces 100% bit-exact SHA-256 output`);
+  }
+
+  /* 11. Opt-in zero-JS-call inline safepoint load from backing[0] */
+  const spInl = emitGuestVAVariants(rawBytes, {
+    tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true, emitSafepoint: true, safepointOffset: 0,
+  });
+  ok(spInl.d.report.safepointMode === "inline_backing_load" && spInl.d.report.safepointOffset === 0 &&
+     !spInl.d.report.resolverImportsAdded.includes("safepoint_pending"),
+    `${label}: inline safepoint mode adds ZERO imports`);
+  if (outDir && label === "up64") {
+    const spNoCnt = emitGuestVAVariants(rawBytes, {
+      tlbLayout: layout, emitCounters: false, emitPageSliceHelpers: true, emitSafepoint: true, safepointOffset: 0,
+    });
+    writeFileSync(`${outDir}/group_e_c_mode_d_up64_sp_nocnt.wasm`, spNoCnt.d.wasm);
+  }
+  if (outDir && label === "up32_shared") {
+    writeFileSync(`${outDir}/group_e_c_mode_d_up32_shared_sp.wasm`, spInl.d.wasm);
+  }
+  {
+    const hInl = new MockHost({ isMemory64: isMem64, shared, maxPages });
+    const iInl = new WebAssembly.Instance(new WebAssembly.Module(spInl.d.wasm), hInl.imports(true));
+    ok(iInl.exports.kwfex_inline_layout_info(8) === 1 && iInl.exports.kwfex_inline_layout_info(9) === 2,
+      `${label}: kwfex_inline_layout_info(8/9) advertises SAFEPOINT inline backing load`);
+    for (let p = 0; p < 5; p++) {
+      hInl.mapPage(vaDst + BigInt(p) * PAGE_SIZE, { write: true, init: new Uint8Array(4096).fill(0xcc) });
+      hInl.mapPage(vaSrc + BigInt(p) * PAGE_SIZE, { write: false, init: srcABuf.subarray(p * 4096, (p + 1) * 4096) });
+    }
+    hInl.dv().setUint32(0, 1, true);
+    iInl.exports.kwfex_inline_reset_stats();
+    ok(iInl.exports.c_group_e_copy_xor_v128(vaDst, vaSrc, 5 * 1024) === 1 &&
+       Number(iInl.exports.kwfex_inline_stats(7)) === 1 &&
+       hInl.readPages(vaDst, 5).every((b) => b === 0xcc),
+      `${label}: inline backing[0]=1 yields immediately with 0 bytes mutated`);
+    hInl.dv().setUint32(0, 0, true);
+    hInl.resetCounters();
+    ok(iInl.exports.c_group_e_copy_xor_v128(vaDst, vaSrc, 5 * 1024) === 0 &&
+       hInl.cCalls.loads === 0 && hInl.cCalls.stores === 0 &&
+       sha256Hex(hInl.readPages(vaDst, 5)) === expXorHash,
+      `${label}: inline backing[0]=0 completes 5/5 chunks with 0 C calls and exact SHA-256 parity`);
+  }
+
+  summary[label] = { ok: true, wasmBytes: d.wasm.length, backingRawCallsLowered: d.report.backingRawCallsLowered, fastChunks, fallbacks, pageSliceCap: 1, safepointModesVerified: ["import", "inline_backing_load"] };
 }
 
 const report = {

@@ -50,6 +50,7 @@ const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
 const reportOut = opt("--report");
 const groupECWasmPath = opt("--group-e-c-wasm");
+const groupECSpWasmPath = opt("--group-e-c-sp-wasm");
 
 const PAGE_SIZE = 4096n;
 const PAGE_MASK = PAGE_SIZE - 1n;
@@ -685,6 +686,7 @@ const modD4 = new WebAssembly.Module(emitGuestVAVariants(rawBytes, { tlbLayout: 
 const modE = new WebAssembly.Module(groupEBytes);
 const modF = new WebAssembly.Module(groupFBytes);
 const modCE = groupECWasmPath ? new WebAssembly.Module(new Uint8Array(readFileSync(groupECWasmPath))) : null;
+const modCESp = groupECSpWasmPath ? new WebAssembly.Module(new Uint8Array(readFileSync(groupECSpWasmPath))) : null;
 
 /* Counter-enabled variants solely for reporting MRU/TLB hit statistics (never timed!). */
 const cntModD0 = new WebAssembly.Module(emitGuestVAVariants(rawBytes, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true, hoistMru: false }).d.wasm);
@@ -757,6 +759,10 @@ for (const [layoutName, scattered] of [["contiguous", false], ["scattered_5page"
       runGvaArm("C_E_scalar", modCE, `c_group_e_${w.fn}`, true, 40, 250);
       runGvaArm("C_E_simd", modCE, `c_group_e_${w.fnSimd}`, true, 40, 250);
     }
+    if (modCESp) {
+      runGvaArm("C_E_sp_scalar", modCESp, `c_group_e_${w.fn}`, true, 40, 250);
+      runGvaArm("C_E_sp_simd", modCESp, `c_group_e_${w.fnSimd}`, true, 40, 250);
+    }
 
     /* Pure private memory 0 ceiling (F & F_simd).
      * Contiguous: single call over 5 contiguous pages.
@@ -822,6 +828,9 @@ for (const [layoutName, scattered] of [["contiguous", false], ["scattered_5page"
       nsPerPixel: armRows,
       ratioEtoF: Number((armRows.E / armRows.F).toFixed(2)),
       ratioESimdToFSimd: Number((armRows.E_simd / armRows.F_simd).toFixed(2)),
+      spOverheadPct: (armRows.C_E_sp_scalar && armRows.C_E_scalar)
+        ? Number((((armRows.C_E_sp_scalar / armRows.C_E_scalar) - 1) * 100).toFixed(2))
+        : null,
       d0BeatsD4: armRows.D0 < armRows.D4,
     };
     mruStats[layoutName][w.name] = cntRow;
@@ -845,14 +854,14 @@ if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 const lines = [
   `### Z3 9-Arm V8 Microbench (\`v8_mock_tlb_microbench_only\`, \`liveLinuxIntegration: false\`, Node \`${process.version}\`, ${N_PIXELS} px / ${NUM_PAGES} pages)`,
   "",
-  "| Layout | Workload | C | D0 (no MRU) | D1 | D2 | D4 | E (hoisted) | E_simd | C_E_scalar | C_E_simd | F (ceil) | F_simd | E/F | D0<D4? |",
-  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+  "| Layout | Workload | C | D0 (no MRU) | D1 | D2 | D4 | E (hoisted) | E_simd | C_E_scalar | C_E_sp_scalar | C_E_simd | C_E_sp_simd | F (ceil) | F_simd | E/F | D0<D4? |",
+  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
 ];
 for (const layoutName of ["contiguous", "scattered_5page"]) {
   for (const w of workloads) {
     const row = results[layoutName][w.name];
     const n = row.nsPerPixel;
-    lines.push(`| \`${layoutName}\` | \`${w.name}\` | ${n.C} | ${n.D0} | ${n.D1} | ${n.D2} | ${n.D4} | ${n.E} | ${n.E_simd} | ${n.C_E_scalar ?? "-"} | ${n.C_E_simd ?? "-"} | ${n.F} | ${n.F_simd} | ${row.ratioEtoF}x | ${row.d0BeatsD4 ? "YES" : "no"} |`);
+    lines.push(`| \`${layoutName}\` | \`${w.name}\` | ${n.C} | ${n.D0} | ${n.D1} | ${n.D2} | ${n.D4} | ${n.E} | ${n.E_simd} | ${n.C_E_scalar ?? "-"} | ${n.C_E_sp_scalar ?? "-"} | ${n.C_E_simd ?? "-"} | ${n.C_E_sp_simd ?? "-"} | ${n.F} | ${n.F_simd} | ${row.ratioEtoF}x | ${row.d0BeatsD4 ? "YES" : "no"} |`);
   }
 }
 lines.push("", "| Layout | Workload | D1 MRU% | D2 MRU% | D4 MRU% |");
