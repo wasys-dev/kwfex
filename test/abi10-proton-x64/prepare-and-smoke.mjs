@@ -249,6 +249,7 @@ try {
     "echo \"ICD_I386=$(test -f /usr/lib/kw/i386/kw_icd.json && echo YES || echo NO)\"",
     "echo \"ICD_I386_LIB=$(test -f /usr/lib/kw/i386/libvulkan_kw.so && echo YES || echo NO)\"",
     "echo \"ICD_I386_LIST=$(ls -la /usr/lib/kw/i386 2>/dev/null | tr '\\n' ';' || echo MISSING)\"",
+    "echo \"ICD_I386_FILE=$(test -f /usr/lib/kw/i386/libvulkan_kw.so && elf_info /usr/lib/kw/i386/libvulkan_kw.so || echo MISSING)\"",
     "echo \"ENV_WINEPREFIX=$WINEPREFIX\"",
     "echo \"ENV_WINEARCH=$WINEARCH\"",
     "echo \"ENV_KW_WINE_LIB=$KW_WINE_LIB\"",
@@ -294,6 +295,7 @@ try {
     icdI386Present: kv.ICD_I386 === "YES",
     icdI386LibPresent: kv.ICD_I386_LIB === "YES",
     icdI386Listing: kv.ICD_I386_LIST ?? "",
+    icdI386File: kv.ICD_I386_FILE ?? "",
     env: {
       WINEPREFIX: kv.ENV_WINEPREFIX ?? "",
       WINEARCH: kv.ENV_WINEARCH ?? "",
@@ -331,7 +333,7 @@ try {
     "set -u",
     "wineserver -w",
     "test \"$rc\" -eq 0",
-    "printf '%s\\n' \"$out\" | grep -Fx 'kwhello: 64-bit, thread 16, faults 1, file ok'",
+    "printf '%s\\n' \"$out\" | tr -d '\\r' | grep -Fx 'kwhello: 64-bit, thread 16, faults 1, file ok'",
     "echo Z3_PROTON_X64_PE_SMOKE_PASS",
   ].join("\n");
   const peRes = await vmHelpers.run(vmSmoke, peScript, { user: "user", timeout: 300, show: true });
@@ -402,6 +404,7 @@ const descriptor = {
       arm64Manifest: "/usr/lib/kw/kw_icd.json",
       i386ManifestPresent: results.stages.d_live_mount_paths.icdI386Present,
       i386LibraryPresent: results.stages.d_live_mount_paths.icdI386LibPresent,
+      i386LibraryFile: results.stages.d_live_mount_paths.icdI386File,
       i386Listing: results.stages.d_live_mount_paths.icdI386Listing,
       note: "Reuse upstream kwvk/virgl/wland/kwsnd unchanged. 64-bit x86_64 PE uses /usr/lib/kw/x86_64/kw_icd.json.",
     },
