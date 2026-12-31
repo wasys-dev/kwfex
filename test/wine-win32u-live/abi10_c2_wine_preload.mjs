@@ -95,6 +95,9 @@ function freshTrace() {
     totalDispatchMs: 0,
     eAutoAutoHoistCalls: 0,
     eAutoSmokeModeCFallbacks: 0,
+    // PROTON-COUNTERS-1231-2037: real measured byte counters (never hardcoded literal 0!)
+    pixelStagingBytes: 0,
+    metadataCopyBytes: 0,
     events: [],
     pendingFaultKeys: new Set(),
   };
@@ -133,9 +136,9 @@ function buildReport(label) {
     policy: "WINE-METRICS-1231-1918",
     runtimeScope: "unkernel_abi10_up64_linux_live",
     c2KernelRef: "89c82ff2 (18316168022)",
-    h3ArtifactRef: "f8540727 (18328347537)",
-    z3ArtifactRef: "0a3828c9 (18325789219) / 0bf53682 (18325563472)",
-    c1ArtifactRef: isEAuto ? "99dbe035 (18328048489)" : null,
+    h3ArtifactRef: "c948a3d5 (18330652815)",
+    z3ArtifactRef: "0a3828c9 (18325789219) / 0b4f1932 (18329645803)",
+    c1ArtifactRef: isEAuto ? "92af6307 (18330212811)" : null,
     arm,
     label,
     mode: s.mode,
@@ -200,6 +203,15 @@ function buildReport(label) {
     overflowFaults: diffBig(s.overflowFaults, b.overflowFaults),
     wasmOnlyMs: Number((Number(s.wasmOnlyMs) - Number(b.wasmOnlyMs)).toFixed(4)),
     totalDispatchMs: Number(trace.totalDispatchMs.toFixed(4)),
+    pixelStagingBytes: trace.pixelStagingBytes,
+    metadataCopyBytes: trace.metadataCopyBytes,
+    copyAccounting: {
+      policy: "PROTON-COUNTERS-1231-2037",
+      pixelStagingBytes: trace.pixelStagingBytes,
+      metadataCopyBytes: trace.metadataCopyBytes,
+      totalHostCopiedBytes: trace.pixelStagingBytes + trace.metadataCopyBytes,
+      source: "measured_copy_from_v1",
+    },
     events: trace.events,
   };
 }
@@ -211,11 +223,13 @@ function writeReport(label, path) {
   writeFileSync(path, `${JSON.stringify(r, null, 2)}\n`);
 }
 
-function readGuestBytes(kernel, memory, cpu, va, len) {
+function readGuestBytes(kernel, memory, cpu, va, len, kind = "metadata") {
   if (len === 0) return { ok: true, bytes: new Uint8Array(0) };
   const stagePtr = u64(kernel.kwfex_gva_external_stage_v1());
   const st = kernel.kwfex_gva_copy_from_v1(cpu, u64(va), len >>> 0, stagePtr) >>> 0;
   if (st !== 0) return { ok: false, status: st };
+  if (kind === "pixel_staging") trace.pixelStagingBytes += len >>> 0;
+  else trace.metadataCopyBytes += len >>> 0;
   const start = toIndex(stagePtr, "external stage");
   return { ok: true, bytes: new Uint8Array(memory.buffer).slice(start, start + len) };
 }
