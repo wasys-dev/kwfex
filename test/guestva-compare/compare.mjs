@@ -114,11 +114,23 @@ function parseFexBaseline(root) {
 			const m = new RegExp(`KWFEX_FT_CLOSED width=${width} arm=(stock|mixed|rewritten) code=(\\d+) kind=([^ ]+) reason=([^\\s]+)`).exec(text);
 			bootCloses.push(m ? { arm: m[1], code: Number(m[2]), kind: m[3], reason: m[4] } : { file: pathName, missing: true });
 		}
+		const compareClosesValid = closes.length === 0 || (closes.length === expectedArms.length && expectedArms.every((arm) => {
+			const rows = closes.filter((row) => row.width === width && row.arm === arm);
+			return rows.length === 1 && rows[0].code === 0 && rows[0].exitKind === "halt" && rows[0].reason === "halt";
+		}));
 		if (wire.length !== 54 || caseParity.length !== 18 || caseParity.some((row) => !row.exactParity) ||
-			!parity || parity.cases !== 18 || closes.length !== 0 ||
+			!parity || parity.cases !== 18 || !compareClosesValid ||
 			expectedArms.some((arm) => countsByArm[arm].length !== 1) ||
 			bootCloses.some((close) => !isCleanHalt(close))) {
-			throw new Error(`frozen #96 UP${width} raw trace failed parity or clean-halt verification`);
+			throw new Error(`frozen #96 UP${width} raw trace failed parity or clean-halt verification: ${JSON.stringify({
+				wireRows: wire.length,
+				caseCount: caseParity.length,
+				badParityCases: caseParity.filter((row) => !row.exactParity).map((row) => row.caseId),
+				parityMarker: parity,
+				compareCloses: closes,
+				counterRowsByArm: Object.fromEntries(expectedArms.map((arm) => [arm, countsByArm[arm].length])),
+				bootCloses,
+			})}`);
 		}
 		widths.push({
 			profile: width === 64 ? "UP64" : "UP32",
