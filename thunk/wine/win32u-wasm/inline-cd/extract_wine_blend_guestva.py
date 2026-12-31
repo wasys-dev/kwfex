@@ -122,9 +122,11 @@ def wrap_loop_guestva(name, snippet):
             "blend_rgb_888_read", 1,
         )
         sub_exact(
-            r"dst_ptr\[x\] = (\(\(\( val\s*& 0xff\) << dst->blue_shift\) \|\s*"
+            r"dst_ptr\[x\] = ("
+            r"\(\(\( val\s*& 0xff\) << dst->blue_shift\) \|\s*"
             r"\(\(\(val >> 8\)\s*& 0xff\) << dst->green_shift\) \|\s*"
-            r"\(\(\(val >> 16\) & 0xff\) << dst->red_shift\)\)\);",
+            r"\(\(\(val >> 16\) & 0xff\) << dst->red_shift\)\)"
+            r");",
             lambda m: f"__kwfex_gva_raw_store_u32( dpx_va, {m.group(1)} );",
             "blend_rgb_888_write", 1,
         )
