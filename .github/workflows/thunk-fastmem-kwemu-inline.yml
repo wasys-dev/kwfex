@@ -26,12 +26,12 @@ jobs:
       UNKERNEL_PIN: '242405bba3ba617b63044c03e6d7d8ce53bf82f1'
       PR96_PIN: '68c381dad47320701a1bb7d0bb6f439f4e0dc3b0'
       TOOLING_PIN: '7ea1185f44b91742163440ef03e5a167420c6adb'
-      Z3_RUN_PIN: '52896172213'
-      Z3_RUN_MERGE_PIN: '44f1ee985e1b4ea476128db22da188dde3d904c1'
-      Z3_ADAPTER_RUN_PIN: '52896172260'
-      Z3_ARTIFACT_ID: '18301453900'
-      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-23108ff2e158414a4315ead8b10e49e9bf821c97'
-      Z3_ARTIFACT_DIGEST: 'sha256:cac1b8533cf72b296208c55caf233319e68c7adcb7a6d22aed93f691bf38a75e'
+      Z3_RUN_PIN: '52935475108'
+      Z3_RUN_MERGE_PIN: '436fe21aa80a92e3b1f0795489891ba01cbf009a'
+      Z3_ADAPTER_RUN_PIN: '52935475105'
+      Z3_ARTIFACT_ID: '18316608008'
+      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-dd632018a9cf8ff96c2fab061c7aa83a150e40a6'
+      Z3_ARTIFACT_DIGEST: 'sha256:09c1892b236cf14cdca0172398106bffded5159334998d813f107503678f8e5c'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,8 +84,8 @@ jobs:
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_ADAPTER_RUN_PIN" \
             --jq '.conclusion' | grep -Fx success
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN/artifacts" \
-            --jq '.artifacts[] | select(.id == 18301453900 and .name == "thunk-fastmem-inline-23108ff2e158414a4315ead8b10e49e9bf821c97") | .digest' |
-            grep -Fx 'sha256:cac1b8533cf72b296208c55caf233319e68c7adcb7a6d22aed93f691bf38a75e'
+            --jq '.artifacts[] | select(.id == 18316608008 and .name == "thunk-fastmem-inline-dd632018a9cf8ff96c2fab061c7aa83a150e40a6") | .digest' |
+            grep -Fx 'sha256:09c1892b236cf14cdca0172398106bffded5159334998d813f107503678f8e5c'
           gh api "repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts" \
             --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a") | .id' |
             grep -Fx '18250663215'
@@ -109,8 +109,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52896172213'
-          name: thunk-fastmem-inline-23108ff2e158414a4315ead8b10e49e9bf821c97
+          run-id: '52935475108'
+          name: thunk-fastmem-inline-dd632018a9cf8ff96c2fab061c7aa83a150e40a6
           path: inputs/z3
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4

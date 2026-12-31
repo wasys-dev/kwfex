@@ -150,7 +150,8 @@ for (const name of requiredExports)
   assert.ok(exportNames.has(name), `${mode}: missing Wasm export ${name}`);
 if (mode === 'd') {
   for (const name of ['kwfex_inline_reset_stats', 'kwfex_inline_stats',
-    'kwfex_inline_layout_info'])
+    'kwfex_inline_layout_info', 'kwfex_inline_bind_tlb',
+    'kwfex_inline_unbind_tlb'])
     assert.ok(exportNames.has(name), `D module missing proof export ${name}`);
 }
 
@@ -162,6 +163,7 @@ const stats = {
   postOperationGuestAccessImports: 0,
   checkedTransportCalls: 0,
   adapterResets: 0,
+  tlbPrebinds: 0,
   tlbBindingImports: 0,
   tlbValid: 0,
   tlbInvalid: 0,
@@ -290,17 +292,24 @@ function kernelExport(name, args) {
   return fn(...args);
 }
 
-function currentTlbBase(kind) {
-  assert.ok(active, `${kind} TLB base requested without a current CPU`);
-  stats.tlbBindingImports++;
+function queryTlbBase(kernel, cpu, kind) {
   const name = kind === 'read'
     ? 'kwfex_inline_tlb_read_base_v1'
     : 'kwfex_inline_tlb_write_base_v1';
-  return address(kernelExport(name, [active.cpu]));
+  const getter = kernel[name];
+  assert.equal(typeof getter, 'function', `kwemu export missing: ${name}`);
+  return address(getter(cpu));
+}
+
+function currentTlbBase(kind) {
+  assert.ok(active, `${kind} TLB base requested without a current CPU`);
+  stats.tlbBindingImports++;
+  return queryTlbBase(active.kernel, active.cpu, kind);
 }
 
 function readWriteTlbTag(memory, guestVa) {
-  const base = currentTlbBase('write');
+  assert.ok(active, 'write-TLB tag read escaped synchronous dispatch');
+  const base = queryTlbBase(active.kernel, active.cpu, 'write');
   const index = (guestVa >> 12n) & 16383n;
   const offset = toIndex(base + index * 16n, 'current CPU write-TLB entry');
   const view = new DataView(memory.buffer);
@@ -309,15 +318,7 @@ function readWriteTlbTag(memory, guestVa) {
   return view.getBigUint64(offset, true);
 }
 
-function bindingValid() {
-  if (!active) return false;
-  if (active.memory !== active.backingMemory)
-    return bindingFailure('backing-memory-identity');
-  const allowed = active.kernel.kwfex_inline_binding_allowed_v1(active.cpu) >>> 0;
-  if (allowed !== 1)
-    return bindingFailure('cpu-mode-or-multiprocessor');
-  const readBase = currentTlbBase('read');
-  const writeBase = currentTlbBase('write');
+function validateTlbBases(readBase, writeBase) {
   if (readBase === 0n || writeBase === 0n)
     return bindingFailure('null-tlb-base');
   const byteLength = BigInt(active.memory.buffer.byteLength);
@@ -344,6 +345,33 @@ function bindingValid() {
     shared: isShared,
   };
   return true;
+}
+
+function bindingValid() {
+  if (!active) return false;
+  if (active.memory !== active.backingMemory)
+    return bindingFailure('backing-memory-identity');
+  const allowed = active.kernel.kwfex_inline_binding_allowed_v1(active.cpu) >>> 0;
+  if (allowed !== 1)
+    return bindingFailure('cpu-mode-or-multiprocessor');
+  return validateTlbBases(currentTlbBase('read'), currentTlbBase('write'));
+}
+
+function prebindCurrentTlb(body) {
+  assert.ok(active && active.dLayout,
+    'D TLB pre-bind requires the active, attested CPU and memory layout');
+  stats.tlbPrebinds++;
+  const readBase = queryTlbBase(active.kernel, active.cpu, 'read');
+  const writeBase = queryTlbBase(active.kernel, active.cpu, 'write');
+  const allowed = active.memory === active.backingMemory &&
+    (active.kernel.kwfex_inline_binding_allowed_v1(active.cpu) >>> 0) === 1;
+  const valid = allowed && validateTlbBases(readBase, writeBase);
+  if (!allowed) bindingFailure(active.memory !== active.backingMemory
+    ? 'backing-memory-identity' : 'cpu-mode-or-multiprocessor');
+  if (valid) stats.tlbValid++;
+  else stats.tlbInvalid++;
+  body.exports.kwfex_inline_bind_tlb(readBase, writeBase, valid ? 1 : 0);
+  return valid;
 }
 
 function bindingFailure(reason) {
@@ -648,8 +676,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   dispatchKeys.set(key, occurrence);
   const accessImportsBefore = stats.guestAccessImports;
   const bindingImportsBefore = stats.tlbBindingImports;
+  const prebindsBefore = stats.tlbPrebinds;
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
     binding: null, smcWitness: null, outputSha256: null };
+  let unbindTlb = null;
   try {
     kernelExport('kwfex_gva_reset_v1', [cpu]);
     stats.adapterResets++;
@@ -661,6 +691,13 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     const body = instantiateForDispatch(kernel, memory);
     body.exports.kwfex_guestva_reset_fault();
     if (mode === 'd') body.exports.kwfex_inline_reset_stats();
+    if (mode === 'd') {
+      const bindTlb = body.exports.kwfex_inline_bind_tlb;
+      unbindTlb = body.exports.kwfex_inline_unbind_tlb;
+      assert.equal(typeof bindTlb, 'function', 'D bind_tlb export is missing');
+      assert.equal(typeof unbindTlb, 'function', 'D unbind_tlb export is missing');
+      prebindCurrentTlb(body);
+    }
     let status;
     if ((op >>> 0) === 1) {
       status = body.exports.kwfex_ft_vk_cmd_copy_buffer(
@@ -733,6 +770,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       operation_guest_access_imports: operationGuestAccessImports,
       post_operation_guest_access_imports: postOperationGuestAccessImports,
       tlb_binding_imports: stats.tlbBindingImports - bindingImportsBefore,
+      tlb_prebinds: stats.tlbPrebinds - prebindsBefore,
       inline: inlineCall,
       key_sha256: createHash('sha256').update(key).digest('hex'),
       args: [a0, a1, a2, a3, a4, a5, resultVa]
@@ -761,7 +799,11 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     process.stderr.write(`KWFEX_INLINE_DISPATCH ${JSON.stringify(event)}\n`);
     return result;
   } finally {
-    active = null;
+    try {
+      if (unbindTlb) unbindTlb();
+    } finally {
+      active = null;
+    }
   }
 }
 

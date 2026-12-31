@@ -74,6 +74,10 @@ function assertTimedDispatches(events, stats, timings, mode, profile) {
       if (mode === 'd') {
         assert.equal(Number(event.operation_guest_access_imports), 0,
           `${profile}/${item.op}: warm D thunk operation used GuestVA translation imports`);
+        assert.equal(Number(event.tlb_binding_imports), 0,
+          `${profile}/${item.op}: warm D thunk operation used TLB-binding imports`);
+        assert.equal(Number(event.tlb_prebinds), 1,
+          `${profile}/${item.op}: warm D dispatch did not use exactly one host pre-bind`);
         assert.ok(event.inline && BigInt(event.inline.read_hits) > 0n &&
           BigInt(event.inline.write_hits) > 0n,
         `${profile}/${item.op}: warm D timing lacked inline read/write hits`);
@@ -92,7 +96,9 @@ function assertTimedDispatches(events, stats, timings, mode, profile) {
       post_operation_guestva_imports: timed.reduce((sum, event) =>
         sum + Number(event.post_operation_guest_access_imports), 0),
       tlb_binding_imports: timed.reduce((sum, event) =>
-        sum + Number(event.tlb_binding_imports ?? 0), 0) });
+        sum + Number(event.tlb_binding_imports ?? 0), 0),
+      tlb_prebinds: timed.reduce((sum, event) =>
+        sum + Number(event.tlb_prebinds ?? 0), 0) });
   }
   return proof;
 }
@@ -344,6 +350,10 @@ function assertWarmNoncontiguousHits(text, events, profile) {
   }
   assert.equal(Number(event.operation_guest_access_imports), 0,
     'warm inline thunk operation called GuestVA translation imports');
+  assert.equal(Number(event.tlb_binding_imports), 0,
+    `${profile}: warm noncontiguous dispatch called TLB-binding imports`);
+  assert.equal(Number(event.tlb_prebinds), 1,
+    `${profile}: warm noncontiguous dispatch did not use exactly one host pre-bind`);
   assert.equal(BigInt(event.inline.overflow_faults), 0n,
     `${profile}: warm noncontiguous access overflowed`);
   return { high_va: `0x${highBase.toString(16)}`,
@@ -456,6 +466,12 @@ function parseProfile(profile, cPath, dPath) {
 
   const cs = cSummary.stats;
   const ds = dSummary.stats;
+  assert.equal(Number(cs.tlbPrebinds), 0,
+    `${profile}: checked C unexpectedly pre-bound the inline D TLB`);
+  assert.equal(Number(ds.tlbPrebinds), dEvents.length,
+    `${profile}: D host pre-bind count differs from dispatch count`);
+  assert.ok(dEvents.every((event) => Number(event.tlb_prebinds) === 1),
+    `${profile}: one or more D dispatches did not perform exactly one host pre-bind`);
   assert.ok(Number(cs.dispatchCompleted) > 0 && Number(ds.dispatchCompleted) > 0);
   // This harness enters the Wasm GuestVA import ABI directly. The legacy
   // copy_from/copy_to checked-transport counter must remain zero in both arms.
@@ -598,12 +614,12 @@ const trace = {
   pins: {
     unkernel: '242405bba3ba617b63044c03e6d7d8ce53bf82f1',
     checkedRewrite: '0edab6353ebd22477ebb108de4b6d5d0e436b138',
-    z3Head: '55f52703159e834e1b75fb46b466b9589bb4ba1d',
-    z3Run: '52896172213',
-    z3RunMerge: '44f1ee985e1b4ea476128db22da188dde3d904c1',
-    z3AdapterRun: '52896172260',
-    z3Artifact: '18301453900',
-    z3ArtifactSha256: 'cac1b8533cf72b296208c55caf233319e68c7adcb7a6d22aed93f691bf38a75e',
+    z3Head: '436fe21aa80a92e3b1f0795489891ba01cbf009a',
+    z3Run: '52935475108',
+    z3RunMerge: '436fe21aa80a92e3b1f0795489891ba01cbf009a',
+    z3AdapterRun: '52935475105',
+    z3Artifact: '18316608008',
+    z3ArtifactSha256: '09c1892b236cf14cdca0172398106bffded5159334998d813f107503678f8e5c',
   },
   profiles,
 };
@@ -611,7 +627,7 @@ writeFileSync(tracePath, `${JSON.stringify(trace, null, 2)}\n`);
 for (const profile of profiles) {
   const { c, d } = profile.counters;
   console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=c guestva_translation_imports=${c.guestAccessImports} tlb_binding_imports=${c.tlbBindingImports}`);
-  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.guestAccessImports} tlb_binding_imports=${d.tlbBindingImports}`);
+  console.log(`KWFEX_INLINE_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.guestAccessImports} tlb_binding_imports=${d.tlbBindingImports} tlb_host_prebinds=${d.tlbPrebinds}`);
   console.log(`KWFEX_INLINE_OPERATION_IMPORT_SUMMARY profile=${profile.profile} mode=c guestva_translation_imports=${c.operationGuestAccessImports} post_operation_guestva_imports=${c.postOperationGuestAccessImports}`);
   console.log(`KWFEX_INLINE_OPERATION_IMPORT_SUMMARY profile=${profile.profile} mode=d guestva_translation_imports=${d.operationGuestAccessImports} post_operation_guestva_imports=${d.postOperationGuestAccessImports}`);
   console.log(`KWFEX_INLINE_TIMED_DISPATCHES profile=${profile.profile} C_attempts=${c.dispatchAttempts} C_completed=${c.dispatchCompleted} D_attempts=${d.dispatchAttempts} D_completed=${d.dispatchCompleted} op1=64/64 op2=64/64`);
@@ -622,7 +638,8 @@ for (const profile of profiles) {
     const inlineProof = profile.timedDispatchProof.inline.find((row) => row.op === op);
     console.log(`KWFEX_FT_TIMING profile=${profile.profile} arm=checked op=${op} iterations=${checked.iterations} elapsed_ns=${checked.elapsedNs} bytes=${checked.bytes}`);
     console.log(`KWFEX_FT_TIMING profile=${profile.profile} arm=inline op=${op} iterations=${inline.iterations} elapsed_ns=${inline.elapsedNs} bytes=${inline.bytes}`);
-    console.log(`KWFEX_INLINE_TIMING_PARITY profile=${profile.profile} op=${op} C_dispatches=${checkedProof.dispatches}/64 D_dispatches=${inlineProof.dispatches}/64 C_elapsed_ns=${checked.elapsedNs} D_elapsed_ns=${inline.elapsedNs} C_bytes=${checkedProof.output_bytes} D_bytes=${inlineProof.output_bytes} output_sha256=${checkedProof.output_sha256} C_guestva_operation_imports=${checkedProof.guestva_translation_imports} D_guestva_operation_imports=${inlineProof.guestva_translation_imports} D_post_operation_imports=${inlineProof.post_operation_guestva_imports}`);
+    const speedup = checked.elapsedNs / inline.elapsedNs;
+    console.log(`KWFEX_INLINE_TIMING_PARITY profile=${profile.profile} op=${op} C_dispatches=${checkedProof.dispatches}/64 D_dispatches=${inlineProof.dispatches}/64 C_elapsed_ns=${checked.elapsedNs} D_elapsed_ns=${inline.elapsedNs} speedup=${speedup.toFixed(2)}x C_bytes=${checkedProof.output_bytes} D_bytes=${inlineProof.output_bytes} output_sha256=${checkedProof.output_sha256} C_guestva_operation_imports=${checkedProof.guestva_translation_imports} D_guestva_operation_imports=${inlineProof.guestva_translation_imports} D_tlb_binding_imports=${inlineProof.tlb_binding_imports} D_tlb_host_prebinds=${inlineProof.tlb_prebinds} D_post_operation_imports=${inlineProof.post_operation_guestva_imports}`);
   }
   console.log(`KWFEX_C_VS_D_PROFILE_PASS profile=${profile.profile} C_guest_access_imports=${c.guestAccessImports} D_guest_access_imports=${d.guestAccessImports} D_read_hits=${d.readHits} D_write_hits=${d.writeHits} D_slow_fills=${d.slowFills} D_cross_page=${d.crossPageOps} D_faults=${d.requiredPageFaults} backing_memory_bits=${profile.layout.backing_memory_bits} adapter_pointer_bits=${profile.layout.adapter_pointer_bits} halt=0`);
   console.log(`KWFEX_INLINE_NONCONTIG_HITS profile=${profile.profile} D_read_hits=${profile.warmNoncontiguousHits.inline.read_hits} D_write_hits=${profile.warmNoncontiguousHits.inline.write_hits} dispatch=${profile.warmNoncontiguousHits.dispatch_ordinal} guest_access_imports=${profile.warmNoncontiguousHits.guest_access_imports}`);
