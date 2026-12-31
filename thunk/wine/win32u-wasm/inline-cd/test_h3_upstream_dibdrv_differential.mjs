@@ -411,16 +411,16 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
       const ds32 = neg ? -st32 : st32, ss16 = neg ? -st16 : st16, ss24 = neg ? -st24 : st24;
 
       h.writeBytes(AUX_VA, s16);
-      assert.equal(x.kwfex_z3e_convert_555_to_8888_v128(dVa, s16Va, w, hh, ds32, ss16), 0);
+      assert.equal(x.kwfex_z3e_convert_555_to_8888(dVa, s16Va, w, hh, ds32, ss16), 0);
       const exp555 = callOracle(13, w, hh, st32, st16, d32, s16, [[0, 0, w, hh]], 0, 0, 0, 0, neg, neg);
       assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(exp555), `${profile} conv_555->8888 w=${w} neg=${neg}`);
 
-      assert.equal(x.kwfex_z3e_convert_565_to_8888_v128(dVa, s16Va, w, hh, ds32, ss16, 11, 5, 0), 0);
+      assert.equal(x.kwfex_z3e_convert_565_to_8888(dVa, s16Va, w, hh, ds32, ss16, 11, 5, 0), 0);
       const exp565 = callOracle(13, w, hh, st32, st16, d32, s16, [[0, 0, w, hh]], 0, 0, 1, 0, neg, neg);
       assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(exp565), `${profile} conv_565->8888 w=${w} neg=${neg}`);
 
       h.writeBytes(SRC_VA, s24);
-      assert.equal(x.kwfex_z3e_convert_24_to_8888_v128(dVa, s24Va, w, hh, ds32, ss24), 0);
+      assert.equal(x.kwfex_z3e_convert_24_to_8888(dVa, s24Va, w, hh, ds32, ss24), 0);
       const exp24 = callOracle(13, w, hh, st32, st24, d32, s24, [[0, 0, w, hh]], 0, 0, 2, 0, neg, neg);
       assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(exp24), `${profile} conv_24->8888 w=${w} neg=${neg}`);
 
@@ -548,7 +548,7 @@ const report = {
   schema: "kwfex.h3-upstream-dibdrv-differential.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18355906930,
+  pinnedZ3ArtifactId: 18356069211,
   wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
   results,
 };
