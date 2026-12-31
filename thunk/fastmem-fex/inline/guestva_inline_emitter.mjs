@@ -47,7 +47,8 @@ export const INLINE_STATS_INDICES = Object.freeze({
 const RAW_PAGE_SLICE_SPECS = Object.freeze({
   page_slice_read:         { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_write:        { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
-  page_slice_read2:        { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_read2:             { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_read2_span:        { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_rw:           { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_copy_overlap: { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_read_span:    { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
@@ -2547,10 +2548,103 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 14, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
     };
+    const emitPRead2Span = () => {
+      /* Opportunistic multi-page contiguous 2-stream read span (max 8 pages = 32 KiB).
+       * Read-only streams are safe to alias on the same physical page (no overlap check). */
+      const name = "page_slice_read2_span";
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, 0x00, 0x0b] });
+        return;
+      }
+      /* params: 0:src0_va(i64) 1:src1_va(i64) 2:max_bytes(i32) 3:out_offs_ptr(i32)
+       * locals: 4:s0Off 5:s0Span 6:s1Off 7:s1Span 8:totalN 9:vpn 10:entry 11:tlbR 12:maxB 13:cur0 14:cur1 15:addLen 16:candLen (i64),
+       *         17:valid 18:pages (i32) */
+      const emitRead = (vaLoc, offLoc, spanLoc) => [
+        0x42, ...encS64(pageSizeBig), 0x20, vaLoc, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, spanLoc,
+        0x20, vaLoc, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
+        0x20, 11, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
+        ...(isMem64 ? [] : [
+          ...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        ]),
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+        0x20, 9, 0x52,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.slowFills) : []),
+          ...psRet0,
+        0x0b,
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, vaLoc, 0x7c, 0x21, offLoc,
+      ];
+      const emitCheckNext = (curLoc, baseOffLoc) => [
+        0x20, curLoc, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
+        0x20, 11, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
+        ...(isMem64 ? [] : [...emitWasm32BoundsCheck(10, 16), 0x45, 0x0d, 0x01]),
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+        0x20, 9, 0x52, 0x0d, 0x01,
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, curLoc, 0x7c,
+        0x20, baseOffLoc, 0x20, 0x08, 0x7c,
+        0x52, 0x0d, 0x01,
+      ];
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x02, 0x41, 0x00, 0x4c, 0x04, 0x40, ...psRet0, 0x0b,
+        ...emitSafepointCheck(psSpRet0),
+        ...emitFetchTlb(tlbRGlobalIdx, L.tlbReadBaseImport, 11, 17),
+        0x20, 17, 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 11, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x02, 0xad, 0x21, 12, /* maxB */
+        ...emitRead(0, 4, 5),
+        ...emitRead(1, 6, 7),
+        0x20, 0x05, 0x20, 0x07, 0x20, 0x05, 0x20, 0x07, 0x54, 0x1b, 0x21, 0x08,
+        0x20, 12, 0x20, 0x08, 0x20, 12, 0x20, 0x08, 0x54, 0x1b, 0x21, 0x08,
+        ...(isMem64 ? [] : [
+          0x20, 0x04, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
+          0x20, 0x06, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
+        ]),
+        0x41, 0x01, 0x21, 18, /* pages = 1 */
+        0x02, 0x40, /* $done */
+          0x03, 0x40, /* $next */
+            0x20, 18, 0x41, 0x08, 0x4f, 0x0d, 0x01, /* pages >=u 8 */
+            0x20, 0x08, 0x20, 12, 0x5a, 0x0d, 0x01, /* totalN >=u maxB */
+            0x20, 0x00, 0x20, 0x08, 0x7c, 0x22, 13, 0x20, 0x00, 0x54, 0x0d, 0x01, /* cur0 */
+            0x20, 0x01, 0x20, 0x08, 0x7c, 0x22, 14, 0x20, 0x01, 0x54, 0x0d, 0x01, /* cur1 */
+            0x42, ...encS64(pageSizeBig), 0x20, 13, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x05,
+            0x42, ...encS64(pageSizeBig), 0x20, 14, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x07,
+            0x20, 0x05, 0x20, 0x07, 0x20, 0x05, 0x20, 0x07, 0x54, 0x1b, 0x21, 15, /* min(s0Span, s1Span) */
+            0x20, 12, 0x20, 0x08, 0x7d, 0x21, 0x05, /* rem */
+            0x20, 15, 0x20, 0x05, 0x20, 15, 0x20, 0x05, 0x54, 0x1b, 0x21, 15, /* addLen */
+            0x20, 0x08, 0x20, 15, 0x7c, 0x21, 16, /* candLen */
+            ...(isMem64 ? [] : [
+              0x20, 0x04, 0x42, ...encS64(0xffffffffn), 0x20, 16, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x0d, 0x01,
+              0x20, 0x06, 0x42, ...encS64(0xffffffffn), 0x20, 16, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x0d, 0x01,
+            ]),
+            ...emitCheckNext(13, 4),
+            ...emitCheckNext(14, 6),
+            0x20, 16, 0x21, 0x08,
+            0x20, 18, 0x41, 0x01, 0x6a, 0x21, 18,
+            0x0c, 0x00,
+          0x0b,
+        0x0b,
+        ...emitPrivPtr(3, 0), 0x20, 0x04, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...emitPrivPtr(3, 8), 0x20, 0x06, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...(cnt ? [...bumpGlobal(cnt.readHits), ...bumpGlobal(cnt.readHits)] : []),
+        ...psHitBump,
+        0x20, 0x08, 0xa7, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 13, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
+    };
     for (const nm of rawImportFuncMap.values()) {
       if (nm === "page_slice_read") emitPSingle(false, nm);
       else if (nm === "page_slice_write") emitPSingle(true, nm);
       else if (nm === "page_slice_read2") emitPRead2();
+      else if (nm === "page_slice_read2_span") emitPRead2Span();
       else if (nm === "page_slice_rw") emitPRwImpl(nm, false);
       else if (nm === "page_slice_copy_overlap") emitPRwImpl(nm, true);
       else if (nm === "page_slice_read_span") emitPSingleSpan(false, nm);

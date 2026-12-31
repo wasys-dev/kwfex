@@ -178,8 +178,18 @@ int32_t portable_adler32(uint64_t src, int32_t len, uint32_t *out_sum) {
   return KWFEX_GVA_ST_OK;
 }
 
-/* SIMD128 unsigned-byte memcmp via page_slice_read2 + kwfex_back_load_v128.
- * Compares 16 B/iter using i8x16.eq + i8x16.bitmask + i32.ctz for exact first-diff. */
+/* SIMD128 unsigned-byte memcmp via page_slice_read2_span + 4x unrolled v128.xor/or.
+ * Only calls i8x16.bitmask + i32.ctz on the rare first mismatching 16-byte lane. */
+#ifdef __wasm_simd128__
+static int32_t diff_v128_sign(uint64_t off_a, uint64_t off_b, v128_t diff) {
+  uint32_t eq_mask = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_eq(diff, wasm_i8x16_splat(0)));
+  uint32_t lane = (uint32_t)__builtin_ctz((~eq_mask) & 0xffffu);
+  uint32_t ba = kwfex_back_load_u8(off_a + (uint64_t)lane);
+  uint32_t bb = kwfex_back_load_u8(off_b + (uint64_t)lane);
+  return ba < bb ? -1 : 1;
+}
+#endif
+
 int32_t portable_memcmp_v128(uint64_t a, uint64_t b, int32_t len, int32_t *out_cmp) {
   if (out_cmp == 0 || len < 0) return -KWFEX_GVA_ST_OVERFLOW;
   if (len == 0) {
@@ -197,20 +207,33 @@ int32_t portable_memcmp_v128(uint64_t a, uint64_t b, int32_t len, int32_t *out_c
   uint64_t cur_b = b;
   uint64_t offs[2] = { 0, 0 };
   while (rem > 0) {
-    int32_t n = kwfex_raw_page_slice_read2(cur_a, cur_b, rem, offs);
+    int32_t n = kwfex_raw_page_slice_read2_span(cur_a, cur_b, rem, offs);
     if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
     int32_t i = 0;
 #ifdef __wasm_simd128__
+    while (i + 64 <= n) {
+      uint64_t oa = offs[0] + (uint64_t)(uint32_t)i;
+      uint64_t ob = offs[1] + (uint64_t)(uint32_t)i;
+      v128_t d0 = wasm_v128_xor(kwfex_back_load_v128(oa),      kwfex_back_load_v128(ob));
+      v128_t d1 = wasm_v128_xor(kwfex_back_load_v128(oa + 16), kwfex_back_load_v128(ob + 16));
+      v128_t d2 = wasm_v128_xor(kwfex_back_load_v128(oa + 32), kwfex_back_load_v128(ob + 32));
+      v128_t d3 = wasm_v128_xor(kwfex_back_load_v128(oa + 48), kwfex_back_load_v128(ob + 48));
+      v128_t acc = wasm_v128_or(wasm_v128_or(d0, d1), wasm_v128_or(d2, d3));
+      if (wasm_v128_any_true(acc)) {
+        if (wasm_v128_any_true(d0)) { *out_cmp = diff_v128_sign(oa,      ob,      d0); return KWFEX_GVA_ST_OK; }
+        if (wasm_v128_any_true(d1)) { *out_cmp = diff_v128_sign(oa + 16, ob + 16, d1); return KWFEX_GVA_ST_OK; }
+        if (wasm_v128_any_true(d2)) { *out_cmp = diff_v128_sign(oa + 32, ob + 32, d2); return KWFEX_GVA_ST_OK; }
+        *out_cmp = diff_v128_sign(oa + 48, ob + 48, d3);
+        return KWFEX_GVA_ST_OK;
+      }
+      i += 64;
+    }
     while (i + 16 <= n) {
-      v128_t va = kwfex_back_load_v128(offs[0] + (uint64_t)(uint32_t)i);
-      v128_t vb = kwfex_back_load_v128(offs[1] + (uint64_t)(uint32_t)i);
-      uint32_t eq_mask = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_eq(va, vb));
-      uint32_t neq_mask = (~eq_mask) & 0xffffu;
-      if (neq_mask != 0u) {
-        uint32_t lane = (uint32_t)__builtin_ctz(neq_mask);
-        uint32_t ba = kwfex_back_load_u8(offs[0] + (uint64_t)(uint32_t)i + (uint64_t)lane);
-        uint32_t bb = kwfex_back_load_u8(offs[1] + (uint64_t)(uint32_t)i + (uint64_t)lane);
-        *out_cmp = ba < bb ? -1 : 1;
+      uint64_t oa = offs[0] + (uint64_t)(uint32_t)i;
+      uint64_t ob = offs[1] + (uint64_t)(uint32_t)i;
+      v128_t d = wasm_v128_xor(kwfex_back_load_v128(oa), kwfex_back_load_v128(ob));
+      if (wasm_v128_any_true(d)) {
+        *out_cmp = diff_v128_sign(oa, ob, d);
         return KWFEX_GVA_ST_OK;
       }
       i += 16;
@@ -289,11 +312,27 @@ int32_t portable_memchr_v128(uint64_t src, uint32_t byte_val, int32_t len, int32
     if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
     int32_t i = 0;
 #ifdef __wasm_simd128__
+    while (i + 64 <= n) {
+      uint64_t p = off + (uint64_t)(uint32_t)i;
+      v128_t e0 = wasm_i8x16_eq(kwfex_back_load_v128(p),      needle);
+      v128_t e1 = wasm_i8x16_eq(kwfex_back_load_v128(p + 16), needle);
+      v128_t e2 = wasm_i8x16_eq(kwfex_back_load_v128(p + 32), needle);
+      v128_t e3 = wasm_i8x16_eq(kwfex_back_load_v128(p + 48), needle);
+      v128_t any = wasm_v128_or(wasm_v128_or(e0, e1), wasm_v128_or(e2, e3));
+      if (wasm_v128_any_true(any)) {
+        if (wasm_v128_any_true(e0)) { *out_index = done + i + (int32_t)__builtin_ctz((uint32_t)wasm_i8x16_bitmask(e0)); return KWFEX_GVA_ST_OK; }
+        if (wasm_v128_any_true(e1)) { *out_index = done + i + 16 + (int32_t)__builtin_ctz((uint32_t)wasm_i8x16_bitmask(e1)); return KWFEX_GVA_ST_OK; }
+        if (wasm_v128_any_true(e2)) { *out_index = done + i + 32 + (int32_t)__builtin_ctz((uint32_t)wasm_i8x16_bitmask(e2)); return KWFEX_GVA_ST_OK; }
+        *out_index = done + i + 48 + (int32_t)__builtin_ctz((uint32_t)wasm_i8x16_bitmask(e3));
+        return KWFEX_GVA_ST_OK;
+      }
+      i += 64;
+    }
     while (i + 16 <= n) {
       v128_t v = kwfex_back_load_v128(off + (uint64_t)(uint32_t)i);
-      uint32_t hit = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_eq(v, needle));
-      if (hit != 0u) {
-        *out_index = done + i + (int32_t)__builtin_ctz(hit);
+      v128_t e = wasm_i8x16_eq(v, needle);
+      if (wasm_v128_any_true(e)) {
+        *out_index = done + i + (int32_t)__builtin_ctz((uint32_t)wasm_i8x16_bitmask(e));
         return KWFEX_GVA_ST_OK;
       }
       i += 16;

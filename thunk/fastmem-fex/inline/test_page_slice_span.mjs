@@ -86,19 +86,21 @@ function buildRaw() {
     [...encStr(RAW_MEM_MODULE), ...encStr("page_slice_rw"), 0x00, 1],
     [...encStr(BACKING_RAW_MODULE), ...encStr("copy_b2b"), 0x00, 2],
     [...encStr(RAW_MEM_MODULE), ...encStr("page_slice_copy_overlap_span"), 0x00, 1],
+    [...encStr(RAW_MEM_MODULE), ...encStr("page_slice_read2_span"), 0x00, 1],
   ];
-  const funcs = [encU32(0), encU32(0), encU32(1), encU32(1), encU32(3), encU32(3), encU32(1), encU32(3)];
+  const funcs = [encU32(0), encU32(0), encU32(1), encU32(1), encU32(3), encU32(3), encU32(1), encU32(3), encU32(1)];
   const mems = [[0x00, ...encU32(1)]];
   const exports = [
     [...encStr("memory"), 0x02, 0],
-    [...encStr("ps_read_span"), 0x00, 6],
-    [...encStr("ps_write_span"), 0x00, 7],
-    [...encStr("ps_rw_span"), 0x00, 8],
-    [...encStr("ps_rw"), 0x00, 9],
-    [...encStr("scan_copy_1p"), 0x00, 10],
-    [...encStr("scan_copy_8p"), 0x00, 11],
-    [...encStr("ps_copy_overlap_span"), 0x00, 12],
-    [...encStr("copy_overlap_8p"), 0x00, 13],
+    [...encStr("ps_read_span"), 0x00, 7],
+    [...encStr("ps_write_span"), 0x00, 8],
+    [...encStr("ps_rw_span"), 0x00, 9],
+    [...encStr("ps_rw"), 0x00, 10],
+    [...encStr("scan_copy_1p"), 0x00, 11],
+    [...encStr("scan_copy_8p"), 0x00, 12],
+    [...encStr("ps_copy_overlap_span"), 0x00, 13],
+    [...encStr("copy_overlap_8p"), 0x00, 14],
+    [...encStr("ps_read2_span"), 0x00, 15],
   ];
   const makeScanBody = (psIdx) => encBody([{ count: 1, type: VAL_I32 }], [
     0x03, 0x40,
@@ -126,6 +128,7 @@ function buildRaw() {
     makeScanBody(2), /* scan_copy_8p uses page_slice_rw_span */
     encBody([], [0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x10, 5, 0x0b]),
     makeScanBody(5), /* copy_overlap_8p uses page_slice_copy_overlap_span */
+    encBody([], [0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x10, 6, 0x0b]),
   ];
   return Uint8Array.from([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -211,8 +214,8 @@ const variants = [
 const summary = {};
 for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const { d } = emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
-  ok(d.report.rawPageSliceImportsLowered === 5 && d.report.backingRawImportsLowered === 1,
-    `${label}: lowered all 4 *_span + rw + copy_b2b`);
+  ok(d.report.rawPageSliceImportsLowered === 6 && d.report.backingRawImportsLowered === 1,
+    `${label}: lowered all 5 *_span + rw + copy_b2b`);
   const fnImps = WebAssembly.Module.imports(new WebAssembly.Module(d.wasm)).filter((i) => i.kind === "function");
   ok(fnImps.length === 12, `${label}: exact 12-import ABI preserved`);
 
@@ -230,7 +233,9 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(ex.ps_read_span(vaSrc, 10 * 4096, 64) === 8 * 4096 &&
      ex.ps_write_span(vaDst, 10 * 4096, 64) === 8 * 4096 &&
      ex.ps_rw_span(vaDst, vaSrc, 10 * 4096, 64) === 8 * 4096 &&
-     Number(ex.kwfex_inline_stats(PS_H)) === 3 &&
+     ex.ps_read2_span(vaSrc, vaSrc, 10 * 4096, 64) === 8 * 4096 &&
+     ex.ps_read2_span(vaDst, vaSrc, 10 * 4096, 64) === 8 * 4096 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 5 &&
      Number(ex.kwfex_inline_stats(PS_M)) === 0,
     `${label}: contiguous 10-page coalesces to exact 8-page (32 KiB) cap in 1 call`);
 
@@ -242,7 +247,9 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   for (let p = 0; p < 3; p++) h.mapPage(vaGap + BigInt(p) * PAGE_SIZE, g0 + BigInt(p) * PAGE_SIZE, { write: true });
   h.mapPage(vaGap + 3n * PAGE_SIZE, g3, { write: true });
   ok(ex.ps_read_span(vaGap, 4 * 4096, 64) === 3 * 4096 &&
-     ex.ps_write_span(vaGap, 4 * 4096, 64) === 3 * 4096,
+     ex.ps_write_span(vaGap, 4 * 4096, 64) === 3 * 4096 &&
+     ex.ps_read2_span(vaGap, vaSrc, 4 * 4096, 64) === 3 * 4096 &&
+     ex.ps_read2_span(vaSrc, vaGap, 4 * 4096, 64) === 3 * 4096,
     `${label}: non-contiguous page 3 stops cleanly at exact 12 KiB`);
 
   /* 3. code_flag=1<<63 or COW_RO on page 2 -> stops cleanly after page 1 (0 violations)! */

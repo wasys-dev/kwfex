@@ -84,6 +84,11 @@ __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read2
 extern int32_t kwfex_raw_page_slice_read2(uint64_t src0_va, uint64_t src1_va,
                                           int32_t max_bytes, uint64_t *out_offs);
 
+/* Multi-page physically-contiguous 2-stream read (allows aliasing; up to 8 pages). */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read2_span")))
+extern int32_t kwfex_raw_page_slice_read2_span(uint64_t src0_va, uint64_t src1_va,
+                                               int32_t max_bytes, uint64_t *out_offs);
+
 /* Write + read; STRICTLY rejects same-physical-page overlap (|dOff - sOff| <u n). */
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw")))
 extern int32_t kwfex_raw_page_slice_rw(uint64_t dst_va, uint64_t src_va,
