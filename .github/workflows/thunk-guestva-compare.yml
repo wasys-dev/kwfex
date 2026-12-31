@@ -66,9 +66,9 @@ jobs:
             "sha256:2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8" \
             "$RUNNER_TEMP/guestva-current-z2"
           download_pinned \
-            "52980475801" "18336471471" \
-            "kwemu-inline-c-d-373dea51746d92eed59d539673a783f2eba79d5b" \
-            "sha256:18ceb42c7c6801cd3f319514a440ce5b03a59d4aa307e4af4f3848df608f00fb" \
+            "52995921912" "18342752429" \
+            "kwemu-inline-c-d-4d7e752d8a89b0ef3ea027ca6ba8a2d712586fe2" \
+            "sha256:7e721751b2896d2cbae467877007d718f7d72c25de99aced4807a59617054534" \
             "$RUNNER_TEMP/guestva-pinned-c2"
           download_pinned \
             "52995542532" "18342458170" \
@@ -81,9 +81,9 @@ jobs:
             "sha256:a9005c63832fda828467ee6afd7d189f8fa87fcf8dc3debeee5b7be540766637" \
             "$RUNNER_TEMP/guestva-quarantined-z2-trace-on"
           download_pinned \
-            "52977219839" "18336975733" \
-            "wine-win32u-live-inline-d-a1a90981271728083ac92572b86b9c57abc10e4b" \
-            "sha256:ce5d03cbe31c5ddd6fabeba4ceda11cce1c55e5b1904f1bc3c7380141b8c84e4" \
+            "52993679775" "18343271295" \
+            "wine-win32u-live-inline-d-f97268bde212191d1e509e1b985bfc519c0f96d1" \
+            "sha256:5e32ebd847ef6e896d95241a4d91d0c5751a1e1df2ac428c6ca1be15a334e59e" \
             "$RUNNER_TEMP/guestva-pinned-z2-fair-wine"
           download_pinned \
             "52977219839" "18333849385" \
@@ -96,9 +96,9 @@ jobs:
             "sha256:91f8aa13d633705c470df9fd3f4bfe08e08462e6040f82788480abaaf272319a" \
             "$RUNNER_TEMP/guestva-pinned-h3-ceiling"
           download_pinned \
-            "52977219839" "18335462505" \
-            "wine-win32u-ge-proton11-20-mode-d-a1a90981271728083ac92572b86b9c57abc10e4b" \
-            "sha256:54387c87048acdbbe0c43681e7ced964a208b56397bbc727d141b8a7e967e2e1" \
+            "52993679775" "18342002253" \
+            "wine-win32u-ge-proton11-20-mode-d-f97268bde212191d1e509e1b985bfc519c0f96d1" \
+            "sha256:f272e3995898f59637eeef35305ce8a0ef2d721afb42d561b6090d4720be24db" \
             "$RUNNER_TEMP/guestva-pinned-proton-ge"
           download_pinned \
             "52987605337" "18339111565" \
@@ -111,21 +111,21 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18325125439" \
             --jq 'select(.size_in_bytes == 45142 and .workflow_run.head_sha == "5ea4a89b25cddbc7883ca3e2d15605b8ad2c2f3e") | .id' \
             | grep -Fx '18325125439'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18336975733" \
-            --jq 'select(.size_in_bytes == 66828 and .workflow_run.head_sha == "a83230f039b4944b77cc381633171065cab2a728") | .id' \
-            | grep -Fx '18336975733'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18343271295" \
+            --jq 'select(.size_in_bytes == 67189 and .workflow_run.head_sha == "7c0e3a7edc10ecd9bd92107e159819a41e51cf65") | .id' \
+            | grep -Fx '18343271295'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18333849385" \
             --jq 'select(.size_in_bytes == 11139 and .workflow_run.head_sha == "a83230f039b4944b77cc381633171065cab2a728") | .id' \
             | grep -Fx '18333849385'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18339711677" \
             --jq 'select(.size_in_bytes == 583613 and .workflow_run.head_sha == "f874b30ad803f69b8951825b593b3e96b9086874") | .id' \
             | grep -Fx '18339711677'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18336471471" \
-            --jq 'select(.size_in_bytes == 16261355 and .workflow_run.head_sha == "373dea51746d92eed59d539673a783f2eba79d5b") | .id' \
-            | grep -Fx '18336471471'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18335462505" \
-            --jq 'select(.size_in_bytes == 15489 and .workflow_run.head_sha == "a83230f039b4944b77cc381633171065cab2a728") | .id' \
-            | grep -Fx '18335462505'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18342752429" \
+            --jq 'select(.size_in_bytes == 16292843 and .workflow_run.head_sha == "4d7e752d8a89b0ef3ea027ca6ba8a2d712586fe2") | .id' \
+            | grep -Fx '18342752429'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18342002253" \
+            --jq 'select(.size_in_bytes == 15535 and .workflow_run.head_sha == "7c0e3a7edc10ecd9bd92107e159819a41e51cf65") | .id' \
+            | grep -Fx '18342002253'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18339111565" \
             --jq 'select(.size_in_bytes == 227198 and .workflow_run.head_sha == "d7ff7143d9038aaefb7e44689eb62648392fdb84") | .id' \
             | grep -Fx '18339111565'
@@ -228,7 +228,7 @@ jobs:
             .properties.implementation_class.const == "manual_simd_v128" and
             .properties.traceInTimedLoop.const == false and
             .properties.c2KernelArtifact.const == 18316168022 and
-            .properties.h3Artifact.const == 18332166783 and
+            .properties.h3Artifact.const == 18339711677 and
             (.required | index("h3Artifact") != null) and
             .properties.peStats."$ref" == "#/$defs/peStats" and
             .properties.repeatStats."$ref" == "#/$defs/repeatStats" and
@@ -270,6 +270,7 @@ jobs:
             --candidate-manifest "$RUNNER_TEMP/guestva-candidates/artifact-manifest.json" \
             --c2-trace "$C2_TRACE_PATH" \
             --c2-artifact-dir "$RUNNER_TEMP/guestva-pinned-c2" \
+            --c2-group-e-dir "$RUNNER_TEMP/guestva-pinned-c2" \
             --c1-frontend-dir "$RUNNER_TEMP/guestva-pinned-c1" \
             --z2-live-wine-dir "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" \
             --z2-multiop-dir "$RUNNER_TEMP/guestva-pinned-z2-multiop" \
