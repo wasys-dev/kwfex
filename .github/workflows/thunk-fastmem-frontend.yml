@@ -144,9 +144,22 @@ jobs:
             -passes=kwfex-guestva-lower -S "$out/wine-primitives.ll" \
             -o "$out/wine-lowered-markers.ll" 2>"$out/wine-lowering.log"
           cat "$out/wine-lowering.log"
-          grep -Eq 'sext i32 .+ to i64' "$out/wine-lowered-markers.ll"
-          jq -e '
+          jq -r '"WINE_SOURCE_PROVENANCE=OBSERVED commit=\(.upstream_commit) source_sha256=\(.source_file_sha256) pixel_math_changes=\(.pixel_math_changes) type_qualifications_only=\(.guestva_pointer_type_qualifications_only) descriptor_bytes=\(.boundary_descriptor.size_bytes) guest_pointer_bits=\(.boundary_descriptor.guest_pointer_bits)"' \
+            "$out/wine-source-provenance.json"
+          jq -r '"WINE_LLVM_PROVENANCE=OBSERVED private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) guest_loads=\(.totals.guest_loads) guest_stores=\(.totals.guest_stores) guest_geps=\(.totals.guest_geps) guest_phis=\(.totals.guest_phi_merges) nested_guest_pointer_fields=\(.totals.private_loads_of_64bit_guest_pointer_fields) pointer_bits=\(.guest_pointer_bits)"' \
+            "$out/wine-llvm-provenance.json"
+          if ! grep -Eq 'sext( nsw)? i32 .+ to i64' "$out/wine-lowered-markers.ll"; then
+            echo 'WINE_SIGNED_STRIDE_PROMOTION=FAIL expected signed i32-to-i64 extension' >&2
+            rg -n -C 2 'stride|sext|zext|mul i64|add i64|kwfex.gva.addr' \
+              "$out/wine-primitives.ll" "$out/wine-lowered-markers.ll" || true
+            jq . "$out/wine-source-provenance.json"
+            jq . "$out/wine-llvm-provenance.json"
+            exit 1
+          fi
+          echo 'WINE_SIGNED_STRIDE_PROMOTION=PASS'
+          if ! jq -e '
             .upstream_commit == "db11d0fe6a169c457e23d007e20404643d067aa8" and
+            .source_file_sha256 == "68528dac692d2aeccde99cc364dcd886a0334305b4c0c251e4963dfb244e650b" and
             .upstream_license == "LGPL-2.1-or-later" and .pixel_math_changes == 0 and
             .guestva_pointer_type_qualifications_only == true and
             .boundary_descriptor.size_bytes == 80 and
@@ -154,14 +167,24 @@ jobs:
             (.upstream_functions | map(.symbol) | index("blend_rects_8888")) != null and
             (.upstream_functions | map(.symbol) | index("blend_rects_555")) != null and
             (.upstream_functions | map(.symbol) | index("blend_rects_16")) != null
-          ' "$out/wine-source-provenance.json" >/dev/null
-          jq -e '
+          ' "$out/wine-source-provenance.json" >/dev/null; then
+            echo 'WINE_SOURCE_PROVENANCE=FAIL pinned source, pointer-only adaptation, or descriptor check' >&2
+            jq . "$out/wine-source-provenance.json"
+            exit 1
+          fi
+          echo 'WINE_SOURCE_PROVENANCE=PASS pixel_math_changes=0 type_qualifications_only=true pointer_bits=64'
+          if ! jq -e '
             .guest_pointer_bits == 64 and
-            .totals.private_loads > 0 and .totals.private_stores > 0 and
+            .totals.private_loads > 0 and
+            (.totals.private_stores | type) == "number" and
             .totals.guest_loads > 0 and .totals.guest_stores > 0 and
             .totals.guest_geps > 0 and .totals.guest_phi_merges > 0 and
             .totals.private_loads_of_64bit_guest_pointer_fields >= 2
-          ' "$out/wine-llvm-provenance.json" >/dev/null
+          ' "$out/wine-llvm-provenance.json" >/dev/null; then
+            echo 'WINE_LLVM_PROVENANCE=FAIL required private/GuestVA access or nested-pointer invariant' >&2
+            jq . "$out/wine-llvm-provenance.json"
+            exit 1
+          fi
           clang-22 --target=wasm64-unknown-unknown -c "$out/wine-lowered-markers.ll" \
             -o "$RUNNER_TEMP/wine-guestva-lowered.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
@@ -172,7 +195,7 @@ jobs:
             "$RUNNER_TEMP/wine-guestva-placeholders.wasm" "$out/wine-guestva-marked.wasm"
           wasm-validate --enable-all "$out/wine-guestva-marked.wasm"
           wasm2wat --enable-all --generate-names "$out/wine-guestva-marked.wasm" -o "$out/wine-guestva-marked.wat"
-          jq -r '"WINE_GUESTVA_PROVENANCE=PASS private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) guest_loads=\(.totals.guest_loads) guest_stores=\(.totals.guest_stores) guest_geps=\(.totals.guest_geps) guest_phis=\(.totals.guest_phi_merges) nested_guest_pointer_fields=\(.totals.private_loads_of_64bit_guest_pointer_fields) pointer_bits=\(.guest_pointer_bits)"' "$out/wine-llvm-provenance.json"
+          jq -r '"WINE_GUESTVA_PROVENANCE=PASS private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) guest_loads=\(.totals.guest_loads) guest_stores=\(.totals.guest_stores) guest_geps=\(.totals.guest_geps) guest_phis=\(.totals.guest_phi_merges) nested_guest_pointer_fields=\(.totals.private_loads_of_64bit_guest_pointer_fields) pointer_bits=\(.guest_pointer_bits) pixel_math_changes=0 type_qualifications_only=true"' "$out/wine-llvm-provenance.json"
           echo 'GUESTVA_MARKED_WASM_VALID=PASS'
       - name: Download and run pinned Z3 #115 emitter cross-check
         timeout-minutes: 5
