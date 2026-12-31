@@ -280,6 +280,7 @@ for (const sym of [
   "kwfex_z3e_blend_8888", "kwfex_z3e_blend_32", "kwfex_z3e_blend_555", "kwfex_z3e_blend_565", "kwfex_z3e_blend_24",
   "kwfex_z3e_solid_32", "kwfex_z3e_solid_rects_32", "kwfex_z3e_pattern_8x8_32",
   "kwfex_z3e_copy_rect_32", "kwfex_z3e_copy_rect_32_memmove", "kwfex_z3e_rop2_32",
+  "kwfex_z3e_transparent_blit_32", "kwfex_z3e_gradient_rect_32",
   "kwfex_z3e_rop_xor_32", "kwfex_z3e_rop_or_32", "kwfex_z3e_rop_and_32", "kwfex_z3e_rop_not_32",
   "kwfex_z3e_stretch_32", "kwfex_z3e_convert_555_to_8888", "kwfex_z3e_convert_565_to_8888",
   "kwfex_z3e_convert_24_to_8888", "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
@@ -358,6 +359,49 @@ for (const w of widths) {
     const exp = new Uint8Array(bytes), eU32 = new Uint32Array(exp.buffer);
     for (let i = 0; i < w * h; i++) eU32[i] = rop2Fn[r2](dU32[i], sU32[i]) >>> 0;
     assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(exp), `rop2=${r2} w=${w}`);
+  }
+
+  /* Win32 GdiTransparentBlt 32-bpp color-keyed blit (explicit alpha-byte ignore check!) */
+  {
+    const keyRgb = 0x00123456;
+    const srcK = srcInit.slice(), sKU32 = new Uint32Array(srcK.buffer);
+    if (w * h >= 1) sKU32[0] = 0xaa123456; /* matches key ignoring byte 3 (0xaa) -> must preserve dst byte 3! */
+    if (w * h >= 2) sKU32[1] = 0x00123456; /* matches key with byte 3 == 0x00 -> must preserve dst byte 3! */
+    if (w * h >= 3) sKU32[2] = 0xff123457; /* differs in low bit -> must copy full 0xff123457! */
+    const expK = dstInit.slice(), eKU32 = new Uint32Array(expK.buffer);
+    for (let i = 0; i < w * h; i++) {
+      if ((sKU32[i] & 0x00ffffff) !== keyRgb) eKU32[i] = sKU32[i];
+    }
+    host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, srcK);
+    assert.equal(ex.kwfex_z3e_transparent_blit_32(DST_VA, stride, SRC_VA, stride, w, h, 0xff123456), 0, `transparent_blit w=${w}`);
+    assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expK), `transparent_blit w=${w}`);
+    host.writeBytes(SRC_VA, srcInit);
+  }
+
+  /* Win32 GdiGradientFill GRADIENT_FILL_RECT_H & GRADIENT_FILL_RECT_V (Q16 fixed-point!) */
+  for (const vertical of [0, 1]) {
+    const c0 = 0x1020e005, c1 = 0xfe8811fa;
+    const nLen = vertical ? h : w;
+    const chRef = (shift) => {
+      const a0 = (c0 >>> shift) & 0xff, a1 = (c1 >>> shift) & 0xff;
+      return { s: a0 << 16, step: Math.trunc(((a1 - a0) * 65536) / nLen) };
+    };
+    const rb = chRef(0), rg = chRef(8), rr = chRef(16), ra = chRef(24);
+    const expG = new Uint8Array(bytes), gU32 = new Uint32Array(expG.buffer);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const t = vertical ? y : x;
+        const px =
+          ((rb.s + rb.step * t) >>> 16) |
+          (((rg.s + rg.step * t) >>> 16) << 8) |
+          (((rr.s + rr.step * t) >>> 16) << 16) |
+          (((ra.s + ra.step * t) >>> 16) << 24);
+        gU32[y * w + x] = px >>> 0;
+      }
+    }
+    host.writeBytes(DST_VA, dstInit);
+    assert.equal(ex.kwfex_z3e_gradient_rect_32(DST_VA, stride, w, h, c0, c1, vertical), 0, `gradient v=${vertical} w=${w}`);
+    assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expG), `gradient v=${vertical} w=${w}`);
   }
 
   host.writeBytes(DST_VA, dstInit);
@@ -725,6 +769,9 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   assert.equal(iCode.exports.kwfex_z3e_rop2_32(codePage, 32, 0n, 32, 8, 1, 6), -6, "rop2_32 R2_NOT code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_rop2_32(DST_VA, 32, SRC_VA, 32, 8, 1, 0), 2, "rop2_32 invalid rop2=0 returns 2");
   assert.equal(iCode.exports.kwfex_z3e_rop2_32(DST_VA, 32, SRC_VA, 32, 8, 1, 17), 2, "rop2_32 invalid rop2=17 returns 2");
+  assert.equal(iCode.exports.kwfex_z3e_transparent_blit_32(codePage, 32, SRC_VA, 32, 8, 1, 0x00123456), -6, "transparent_blit code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_gradient_rect_32(codePage, 32, 8, 2, 0x00112233, 0x00ccbbaa, 0), -6, "gradient_h code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_gradient_rect_32(codePage, 32, 8, 2, 0x00112233, 0x00ccbbaa, 1), -6, "gradient_v code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_pattern_8x8_32(codePage, 8, 1, 32, RECTS_VA, 0, 0, 0), -6, "pattern_8x8 code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_solid_rects_32(DST_VA, 256, RECTS_VA, midBatch.length, 0, 0x11223344), -6, "solid_rects_32 mid-batch code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_pattern_8x8_32(DST_VA, 8, 1, 32, 0x0000333300000000n, 0, 0, 0), -1, "pattern_8x8 unmapped pat_va returns -1");
@@ -781,6 +828,9 @@ for (const [label, w, h, wu, it] of [["64x64", 64, 64, 100, 100], ["256x256", 25
     blend_565: measure(() => ex.kwfex_z3e_blend_565(DST_VA, SRC_VA, w, h, w * 2, s, 11, 5, 0, 173, 1), wu, it),
     blend_24: measure(() => ex.kwfex_z3e_blend_24(DST_VA, SRC_VA, w, h, w * 3, s, 173, 1), wu, it),
     rop2_xor_32: measure(() => ex.kwfex_z3e_rop2_32(DST_VA, s, SRC_VA, s, w, h, 7), wu, it),
+    transparent_blit_32: measure(() => ex.kwfex_z3e_transparent_blit_32(DST_VA, s, SRC_VA, s, w, h, 0x00123456), wu, it),
+    gradient_h_32: measure(() => ex.kwfex_z3e_gradient_rect_32(DST_VA, s, w, h, 0x1020e005, 0xfe8811fa, 0), wu, it),
+    gradient_v_32: measure(() => ex.kwfex_z3e_gradient_rect_32(DST_VA, s, w, h, 0x1020e005, 0xfe8811fa, 1), wu, it),
     pattern_8x8_32: measure(() => ex.kwfex_z3e_pattern_8x8_32(DST_VA, w, h, s, RECTS_VA + 512n, 0, 0, 0), wu, it),
     solid_32: measure(() => ex.kwfex_z3e_solid_32(DST_VA, w, h, s, 0, 0x11223344), wu, it),
     copy_rect_32: measure(() => ex.kwfex_z3e_copy_rect_32(DST_VA, SRC_VA, w, h, s, s), wu, it),

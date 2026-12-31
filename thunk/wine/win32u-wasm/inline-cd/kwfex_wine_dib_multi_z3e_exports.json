@@ -68,6 +68,14 @@
       "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32, rop2:i32) -> i32",
       "impl": "unified 16-ROP2 binary blitter R2_BLACK(1)..R2_WHITE(16) (8 px/iter pure-horizontal v128 on 8-page page_slice_{write,rw}_span, dst-only BLACK/WHITE/NOT skip src, R2_NOP zero-mutation)"
     },
+    "kwfex_z3e_transparent_blit_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32, transparent_color:i32) -> i32",
+      "impl": "Win32 GdiTransparentBlt 32-bpp color-keyed blit (8 px/iter v128, compares RGB 0x00ffffff ignoring byte 3, preserves full dst incl. byte 3 on match)"
+    },
+    "kwfex_z3e_gradient_rect_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, w:i32, h:i32, c0_rgba:i32, c1_rgba:i32, vertical:i32) -> i32",
+      "impl": "Win32 GdiGradientFill GRADIENT_FILL_RECT_H/V Q16 fixed-point linear ramp (vertical: v128.store/memory.fill per row; horizontal: 4 px/iter v128 row 0 + memory.copy row dup)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"
