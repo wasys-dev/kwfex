@@ -1566,18 +1566,11 @@ int32_t kwfex_z3e_gradient_rect_32(
       const int32_t chunk_px = chunk >> 2;
       int32_t i = 0;
       if (chunk >= 16) {
-        _Alignas(16) int32_t init_b[4], init_g[4], init_r[4], init_a[4];
-        for (int32_t k = 0; k < 4; ++k) {
-          const int32_t t = px_off + k;
-          init_b[k] = s_b + step_b * t;
-          init_g[k] = s_g + step_g * t;
-          init_r[k] = s_r + step_r * t;
-          init_a[k] = s_a + step_a * t;
-        }
-        v128_t vb = wasm_v128_load(init_b);
-        v128_t vg = wasm_v128_load(init_g);
-        v128_t vr = wasm_v128_load(init_r);
-        v128_t va = wasm_v128_load(init_a);
+        const v128_t v_idx = wasm_i32x4_add(wasm_i32x4_splat(px_off), wasm_i32x4_const(0, 1, 2, 3));
+        v128_t vb = wasm_i32x4_add(wasm_i32x4_splat(s_b), wasm_i32x4_mul(wasm_i32x4_splat(step_b), v_idx));
+        v128_t vg = wasm_i32x4_add(wasm_i32x4_splat(s_g), wasm_i32x4_mul(wasm_i32x4_splat(step_g), v_idx));
+        v128_t vr = wasm_i32x4_add(wasm_i32x4_splat(s_r), wasm_i32x4_mul(wasm_i32x4_splat(step_r), v_idx));
+        v128_t va = wasm_i32x4_add(wasm_i32x4_splat(s_a), wasm_i32x4_mul(wasm_i32x4_splat(step_a), v_idx));
         for (; i + 16 <= chunk; i += 16) {
           const v128_t px4 = wasm_v128_or(
               wasm_v128_or(wasm_u32x4_shr(vb, 16), wasm_i32x4_shl(wasm_u32x4_shr(vg, 16), 8)),
