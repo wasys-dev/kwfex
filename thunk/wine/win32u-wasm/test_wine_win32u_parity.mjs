@@ -77,21 +77,32 @@ class SynthMM {
     }
     return { status: 0, bytes: out };
   }
-  preflightWriteSpan(va, len) {
-    if (len === 0) return 0;
-    if (BigInt(len) > MASK64 - va) return 3;
+  preflightReadSpan(va, len) {
+    if (len === 0) return { status: 0 };
+    if (BigInt(len) > MASK64 - va) return { status: 3, faultKind: "invalid_arg" };
     for (let i = 0; i < len; i++) {
       const a = va + BigInt(i);
       const p = this.pages.get(a & ~(PAGE_SIZE - 1n));
-      if (!p) return 1;
-      if (!p.write) return 2;
-      if (p.cowRo) return 4;
+      if (!p) return { status: 1, faultVa: a, faultKind: "page_fault" };
+      if (!p.read) return { status: 2, faultVa: a, faultKind: "page_fault" };
     }
-    return 0;
+    return { status: 0 };
+  }
+  preflightWriteSpan(va, len) {
+    if (len === 0) return { status: 0 };
+    if (BigInt(len) > MASK64 - va) return { status: 3, faultKind: "invalid_arg" };
+    for (let i = 0; i < len; i++) {
+      const a = va + BigInt(i);
+      const p = this.pages.get(a & ~(PAGE_SIZE - 1n));
+      if (!p) return { status: 1, faultVa: a, faultKind: "page_fault" };
+      if (!p.write) return { status: 2, faultVa: a, faultKind: "page_fault" };
+      if (p.cowRo) return { status: 4, faultVa: a, faultKind: "page_fault" };
+    }
+    return { status: 0 };
   }
   writeSpan(va, bytes) {
     const st = this.preflightWriteSpan(va, bytes.length);
-    if (st !== 0) return st;
+    if (st.status !== 0) return st.status;
     for (let i = 0; i < bytes.length; i++) {
       const a = va + BigInt(i);
       this.pages.get(a & ~(PAGE_SIZE - 1n)).data[Number(a & (PAGE_SIZE - 1n))] = bytes[i];
@@ -313,18 +324,91 @@ for (let idx = 0; idx < parityCases.length; idx++) {
   assert(host.dispatch({ ...baseReq, src: { ...baseReq.src, bitsVa: 0x20000n } }, mm) === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, "overlap fallback");
   assert(Buffer.from(mm.dump(0x20000n, len)).equals(dstInit), "overlap zero mutation");
 
-  /* 4. COW_RO destination fault -> zero mutation */
+  /* 4. COW_RO destination fault -> exact page_fault provenance & zero mutation */
   setupNeg({ cowRo: true });
-  assert(host.dispatch(baseReq, mm) === KWFEX_WINE_BLEND_ERR_GUEST_FAULT, "COW_RO fault");
+  const cowRes = host.dispatchDetailed(baseReq, mm);
+  assert(cowRes.status === KWFEX_WINE_BLEND_ERR_GUEST_FAULT && cowRes.faultKind === "page_fault" &&
+         cowRes.faultAccess === "write" && cowRes.faultPhase === "preflight_dst_write" &&
+         cowRes.faultVa === 0x20000n && cowRes.committed === false,
+         `COW_RO fault provenance: ${JSON.stringify(cowRes)}`);
   assert(Buffer.from(mm.dump(0x20000n, len)).equals(dstInit), "COW_RO zero mutation");
 
-  /* 5. Unmapped / wraparound overflow */
-  assert(host.dispatch({ ...baseReq, dst: { ...baseReq.dst, bitsVa: 0xfffffffffffffff8n } }, mm) === KWFEX_WINE_BLEND_ERR_GUEST_FAULT, "wraparound overflow");
+  /* 5. Unmapped / wraparound overflow -> invalid_arg (MUST NOT synthesize page_fault!) */
+  const ovRes = host.dispatchDetailed({ ...baseReq, dst: { ...baseReq.dst, bitsVa: 0xfffffffffffffff8n } }, mm);
+  assert(ovRes.status === KWFEX_WINE_BLEND_ERR_INVALID_ARG && ovRes.faultKind === "invalid_arg" &&
+         ovRes.faultVa === null && ovRes.faultAccess === null && ovRes.committed === false,
+         `wraparound overflow MUST NOT synthesize page_fault: ${JSON.stringify(ovRes)}`);
+
+  /* 6. Multi-rect dst: rect #1 writable, rect #2 on COW_RO page -> rect #1 has 0 writes, exact faultVa inside rect #2 */
+  const mpW = 64, mpH = 40, mpStride = 64 * 4; // 10,240 B -> 3 pages (page 0: rows 0..15, page 1: rows 16..31, page 2: rows 32..39)
+  const mpLen = mpH * mpStride;
+  const mpSrcInit = makePremulPixels(mpLen, 505);
+  const mpDstInit = makePremulPixels(mpLen, 606);
+  const mpSrcVa = 0x100000n, mpDstVa = 0x200000n, mpRectsVa = 0x300000n;
+  const mpRects = [{ l: 0, t: 0, r: 32, b: 8 }, { l: 4, t: 20, r: 24, b: 28 }];
+  const mpReq = {
+    magic: KWFEX_WINE_BLEND_MAGIC, version: KWFEX_WINE_BLEND_VERSION, variant: KWFEX_WINE_DIB_BLEND_8888,
+    numRects: 2, rectsVa: mpRectsVa, offsetX: 0, offsetY: 0,
+    blendOp: 0, blendFlags: 0, sourceConstantAlpha: 180, alphaFormat: 1, flags: 0,
+    dst: { bitsVa: mpDstVa, width: mpW, height: mpH, stride: mpStride, ...BGRA8 },
+    src: { bitsVa: mpSrcVa, width: mpW, height: mpH, stride: mpStride, ...BGRA8 },
+  };
+  const commitsBeforeMp = host.getStats().wasmBlendCommits;
+  mm.pages.clear();
+  mm.mapRange(mpSrcVa, mpLen);
+  mm.mapRange(mpDstVa, mpLen);
+  mm.pages.get(mpDstVa + 4096n).cowRo = true; // ONLY page 1 (rect #2) is COW_RO; page 0 (rect #1) is writable!
+  mm.mapRange(mpRectsVa, 32);
+  mm.seed(mpSrcVa, mpSrcInit);
+  mm.seed(mpDstVa, mpDstInit);
+  mm.seed(mpRectsVa, encodeRects(mpRects));
+  const mrRes = host.dispatchDetailed(mpReq, mm);
+  const expectedRect2FaultVa = mpDstVa + BigInt(20 * mpStride + 4 * 4);
+  assert(mrRes.status === KWFEX_WINE_BLEND_ERR_GUEST_FAULT && mrRes.faultKind === "page_fault" &&
+         mrRes.faultAccess === "write" && mrRes.faultPhase === "preflight_dst_write" &&
+         mrRes.faultVa === expectedRect2FaultVa && mrRes.committed === false,
+         `multi-rect rect2 COW fault provenance: ${JSON.stringify(mrRes)}`);
+  assert(Buffer.from(mm.dump(mpDstVa, mpLen)).equals(mpDstInit), "rect #1 MUST have 0 writes when rect #2 faults");
+  assert(host.getStats().wasmBlendCommits === commitsBeforeMp, "wasmBlendCommits unchanged on fault");
+
+  /* 7. Source-read page_fault inside clipped rect -> faultAccess='read', exact faultVa, 0 dst mutation */
+  mm.pages.get(mpDstVa + 4096n).cowRo = false;
+  mm.pages.get(mpSrcVa + 4096n).read = false; // rect #2 source rows hit unreadable page 1!
+  const srRes = host.dispatchDetailed(mpReq, mm);
+  const expectedSrcFaultVa = mpSrcVa + BigInt(20 * mpStride + 4 * 4);
+  assert(srRes.status === KWFEX_WINE_BLEND_ERR_GUEST_FAULT && srRes.faultKind === "page_fault" &&
+         srRes.faultAccess === "read" && srRes.faultPhase === "preflight_src_read" &&
+         srRes.faultVa === expectedSrcFaultVa && srRes.committed === false,
+         `src read fault provenance: ${JSON.stringify(srRes)}`);
+  assert(Buffer.from(mm.dump(mpDstVa, mpLen)).equals(mpDstInit), "src read fault zero dst mutation");
+
+  /* 8. Untouched RO/unmapped/COW page OUTSIDE clipped rects (middle page 1) -> ZERO spurious fault, exact parity! */
+  const skipRects = [{ l: 0, t: 0, r: 32, b: 8 }, { l: 0, t: 32, r: 32, b: 40 }]; // touches ONLY page 0 and page 2!
+  const skipReq = { ...mpReq, numRects: 2 };
+  mm.pages.get(mpSrcVa + 4096n).read = false;
+  mm.pages.get(mpSrcVa + 4096n).write = false;
+  mm.pages.get(mpDstVa + 4096n).read = false;
+  mm.pages.get(mpDstVa + 4096n).write = false;
+  mm.pages.get(mpDstVa + 4096n).cowRo = true;
+  mm.seed(mpRectsVa, encodeRects(skipRects));
+  const natSkip = runNativeOracle(skipReq, skipRects, mpSrcInit, mpDstInit, 0, 0);
+  const skipRes = host.dispatchDetailed(skipReq, mm);
+  assert(skipRes.status === KWFEX_WINE_BLEND_OK && skipRes.faultKind === "none" &&
+         skipRes.committed === true && skipRes.faultVa === null,
+         `untouched RO/COW page outside clip must succeed: ${JSON.stringify(skipRes)}`);
+  assert(Buffer.from(mm.dump(mpDstVa, mpLen)).equals(natSkip.dst), "untouched page outside clip byte-exact parity");
+  assert(host.getStats().wasmBlendCommits === commitsBeforeMp + 1, "wasmBlendCommits incremented exactly once");
 }
 
 const stats = host.getStats();
-assert(stats.instanceCount === 1 && stats.hits === parityCases.length && stats.wasmCallCount === parityCases.length,
-       "single resident instance reused across all calls");
+const expectedHits = parityCases.length + 1; // +1 for untouched-page-outside-clip test
+assert(stats.instanceCount === 1 && stats.hits === expectedHits && stats.wasmCallCount === expectedHits,
+       `single resident instance reused across all calls: ${JSON.stringify(stats)}`);
+assert(stats.wasmBlendCommits === expectedHits && stats.mixedStagingCalls === expectedHits &&
+       stats.pageFaultUnwinds === 3 && stats.unsupportedRejects === 1 &&
+       stats.invalidArgRejects === 4 && stats.internalErrors === 0 &&
+       stats.dispatchAttempts === stats.calls,
+       `separate commit & fault accounting exact: ${JSON.stringify(stats)}`);
 host.reset();
 host.destroy();
 

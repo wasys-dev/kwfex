@@ -109,81 +109,172 @@ export async function createWineBlendWasmHost(wasmBytes) {
   const stats = {
     instanceCount: 1,
     calls: 0,
+    dispatchAttempts: 0,
     hits: 0,
+    fastmemSpanHits: 0,
+    mixedStagingCalls: 0,
+    wasmBlendCommits: 0,
+    pageFaultUnwinds: 0,
     fallbacks: 0,
+    unsupportedRejects: 0,
     faults: 0,
     rejects: 0,
+    invalidArgRejects: 0,
+    internalErrors: 0,
     bytesRead: 0,
     bytesWritten: 0,
+  };
+
+  let lastFault = {
+    status: KWFEX_WINE_BLEND_OK,
+    faultKind: "none",
+    faultVa: null,
+    faultAccess: null,
+    faultPhase: null,
+    mmStatus: 0,
+    committed: false,
   };
 
   function memU8() {
     return new Uint8Array(ex.memory.buffer);
   }
 
-  function dispatch(req, mm) {
+  function recordResult(res) {
+    lastFault = {
+      status: res.status,
+      faultKind: res.faultKind,
+      faultVa: res.faultVa !== undefined ? res.faultVa : null,
+      faultAccess: res.faultAccess !== undefined ? res.faultAccess : null,
+      faultPhase: res.faultPhase !== undefined ? res.faultPhase : null,
+      mmStatus: res.mmStatus !== undefined ? res.mmStatus : 0,
+      committed: Boolean(res.committed),
+    };
+    return { ...lastFault };
+  }
+
+  function normalizePreflight(ret, fallbackVa) {
+    if (ret === 0 || ret === undefined || ret === null) return { ok: true };
+    if (typeof ret === "number") {
+      return { ok: false, mmStatus: ret, faultVa: fallbackVa, faultKind: "page_fault" };
+    }
+    if (typeof ret === "object") {
+      if (ret.status === 0) return { ok: true };
+      const fv = ret.faultVa !== undefined ? toU64(ret.faultVa) : fallbackVa;
+      const fk = ret.faultKind || "page_fault";
+      return { ok: false, mmStatus: ret.status || 1, faultVa: fv, faultKind: fk };
+    }
+    return { ok: false, mmStatus: 1, faultVa: fallbackVa, faultKind: "page_fault" };
+  }
+
+  function failInvalid(mmStatus = 0) {
+    stats.rejects++;
+    stats.invalidArgRejects++;
+    return recordResult({
+      status: KWFEX_WINE_BLEND_ERR_INVALID_ARG,
+      faultKind: "invalid_arg",
+      faultVa: null,
+      faultAccess: null,
+      faultPhase: null,
+      mmStatus,
+      committed: false,
+    });
+  }
+
+  function failUnsupported() {
+    stats.fallbacks++;
+    stats.unsupportedRejects++;
+    return recordResult({
+      status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED,
+      faultKind: "unsupported",
+      faultVa: null,
+      faultAccess: null,
+      faultPhase: null,
+      mmStatus: 0,
+      committed: false,
+    });
+  }
+
+  function failPageFault(va, access, phase, mmStatus) {
+    stats.faults++;
+    stats.pageFaultUnwinds++;
+    return recordResult({
+      status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
+      faultKind: "page_fault",
+      faultVa: va,
+      faultAccess: access,
+      faultPhase: phase,
+      mmStatus,
+      committed: false,
+    });
+  }
+
+  function failInternal(va, access, phase, mmStatus) {
+    stats.faults++;
+    stats.internalErrors++;
+    return recordResult({
+      status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
+      faultKind: "internal",
+      faultVa: va,
+      faultAccess: access,
+      faultPhase: phase,
+      mmStatus,
+      committed: false,
+    });
+  }
+
+  function dispatchDetailed(req, mm) {
     if (destroyed) throw new Error("wine win32u wasm host destroyed");
     stats.calls++;
+    stats.dispatchAttempts++;
 
     if (req.magic !== KWFEX_WINE_BLEND_MAGIC || req.version !== KWFEX_WINE_BLEND_VERSION) {
-      stats.rejects++;
-      return KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+      return failInvalid();
     }
     if (req.variant !== KWFEX_WINE_DIB_BLEND_8888 && req.variant !== KWFEX_WINE_DIB_BLEND_32) {
-      stats.fallbacks++;
-      return KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED;
+      return failUnsupported();
     }
     if (req.blendOp !== 0 || req.blendFlags !== 0 || (req.alphaFormat & ~1) !== 0) {
-      stats.fallbacks++;
-      return KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED;
+      return failUnsupported();
     }
     if (req.numRects < 0 || req.numRects > maxRects) {
-      stats.fallbacks++;
-      return KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED;
+      return failUnsupported();
     }
 
     const db = surfaceBounds(req.dst);
     if (db.err) {
-      if (db.err === KWFEX_WINE_BLEND_ERR_GUEST_FAULT) stats.faults++;
-      else stats.rejects++;
-      return db.err;
+      /* Arithmetic overflow / wraparound / invalid surface meta MUST NOT synthesize a page_fault! */
+      return failInvalid();
     }
     const sb = surfaceBounds(req.src);
     if (sb.err) {
-      if (sb.err === KWFEX_WINE_BLEND_ERR_GUEST_FAULT) stats.faults++;
-      else stats.rejects++;
-      return sb.err;
+      return failInvalid();
     }
     if (req.numRects === 0) {
       stats.hits++;
-      return KWFEX_WINE_BLEND_OK;
+      return recordResult({ status: KWFEX_WINE_BLEND_OK, faultKind: "none", committed: false });
     }
 
-    /* Alias / overlap check -> pre-mutation fallback to stock Wine x86! */
+    /* Alias / overlap check -> explicit pre-acceptance unsupported (NEVER a page_fault). */
     if (db.minVa < sb.maxVa && sb.minVa < db.maxVa) {
-      stats.fallbacks++;
-      return KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED;
+      return failUnsupported();
     }
     if (db.len > dstCap || sb.len > srcCap) {
-      stats.fallbacks++;
-      return KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED;
+      return failUnsupported();
     }
 
-    /* Read & validate clipped rects strictly before any pixel read/write. */
+    /* Read & validate clipped rects strictly before any pixel access. */
     const rectsVa = toU64(req.rectsVa);
     if (rectsVa === null || rectsVa === 0n) {
-      stats.rejects++;
-      return KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+      return failInvalid();
     }
     const rectBytes = req.numRects * 16;
     if (BigInt(rectBytes) > MASK64 - rectsVa) {
-      stats.faults++;
-      return KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+      return failInvalid();
     }
     const rr = mm.readSpan(rectsVa, rectBytes);
     if (!rr || rr.status !== 0 || rr.bytes.length !== rectBytes) {
-      stats.faults++;
-      return KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+      const fva = (rr && rr.faultVa !== undefined) ? toU64(rr.faultVa) : rectsVa;
+      return failPageFault(fva, "read", "stage_read", (rr && rr.status) || 1);
     }
     stats.bytesRead += rectBytes;
 
@@ -195,54 +286,100 @@ export async function createWineBlendWasmHost(wasmBytes) {
       const r = rdv.getInt32(i * 16 + 8, true);
       const b = rdv.getInt32(i * 16 + 12, true);
       if (l < 0 || t < 0 || l >= r || t >= b || r > req.dst.width || b > req.dst.height) {
-        stats.rejects++;
-        return KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+        return failInvalid();
       }
       const sl = l + req.offsetX;
       const st = t + req.offsetY;
       const sr = r + req.offsetX;
       const sbY = b + req.offsetY;
       if (sl < 0 || st < 0 || sr > req.src.width || sbY > req.src.height) {
-        stats.rejects++;
-        return KWFEX_WINE_BLEND_ERR_INVALID_ARG;
+        return failInvalid();
       }
       rects.push({ l, t, r, b });
     }
 
-    /* Preflight destination writeability across ALL touched clipped spans BEFORE staging or mutating! */
+    /*
+     * Build EXACT touched clipped row span lists for source reads AND destination
+     * reads/writes (respecting signed strides & offset.x/offset.y).
+     * Untouched pages outside clipped rectangles are NEVER preflighted or read!
+     */
     const dstRow0Va = toU64(req.dst.bitsVa);
     const dstStride = BigInt(req.dst.stride);
-    if (typeof mm.preflightWriteSpan === "function") {
-      for (const rc of rects) {
-        const spanLen = (rc.r - rc.l) * 4;
-        for (let y = rc.t; y < rc.b; y++) {
-          const rowVa = dstRow0Va + BigInt(y) * dstStride + BigInt(rc.l * 4);
-          if (mm.preflightWriteSpan(rowVa, spanLen) !== 0) {
-            stats.faults++;
-            return KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+    const srcRow0Va = toU64(req.src.bitsVa);
+    const srcStride = BigInt(req.src.stride);
+
+    const srcSpans = [];
+    const dstSpans = [];
+    for (const rc of rects) {
+      const spanLen = (rc.r - rc.l) * 4;
+      for (let y = rc.t; y < rc.b; y++) {
+        const dstVa = dstRow0Va + BigInt(y) * dstStride + BigInt(rc.l * 4);
+        const srcVa = srcRow0Va + BigInt(y + req.offsetY) * srcStride + BigInt((rc.l + req.offsetX) * 4);
+        dstSpans.push({ va: dstVa, off: Number(dstVa - db.minVa), len: spanLen });
+        srcSpans.push({ va: srcVa, off: Number(srcVa - sb.minVa), len: spanLen });
+      }
+    }
+
+    /* 1. Preflight ALL touched source read spans BEFORE any staging or commit. */
+    if (typeof mm.preflightReadSpan === "function") {
+      for (const sp of srcSpans) {
+        const pf = normalizePreflight(mm.preflightReadSpan(sp.va, sp.len), sp.va);
+        if (!pf.ok) {
+          if (pf.faultKind === "page_fault") {
+            return failPageFault(pf.faultVa, "read", "preflight_src_read", pf.mmStatus);
           }
+          return failInternal(pf.faultVa, "read", "preflight_src_read", pf.mmStatus);
+        }
+      }
+      /* 2. Preflight ALL touched destination read spans BEFORE any staging or commit. */
+      for (const sp of dstSpans) {
+        const pf = normalizePreflight(mm.preflightReadSpan(sp.va, sp.len), sp.va);
+        if (!pf.ok) {
+          if (pf.faultKind === "page_fault") {
+            return failPageFault(pf.faultVa, "read", "preflight_dst_read", pf.mmStatus);
+          }
+          return failInternal(pf.faultVa, "read", "preflight_dst_read", pf.mmStatus);
         }
       }
     }
 
-    /* Stage source and destination bounding buffers into resident Wasm scratch. */
-    const srcLen = Number(sb.len);
-    const dstLen = Number(db.len);
-    const srcRead = mm.readSpan(sb.minVa, srcLen);
-    if (!srcRead || srcRead.status !== 0 || srcRead.bytes.length !== srcLen) {
-      stats.faults++;
-      return KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
+    /* 3. Preflight ALL touched destination write spans across ALL clipped rects BEFORE staging/commit. */
+    if (typeof mm.preflightWriteSpan === "function") {
+      for (const sp of dstSpans) {
+        const pf = normalizePreflight(mm.preflightWriteSpan(sp.va, sp.len), sp.va);
+        if (!pf.ok) {
+          if (pf.faultKind === "page_fault") {
+            return failPageFault(pf.faultVa, "write", "preflight_dst_write", pf.mmStatus);
+          }
+          return failInternal(pf.faultVa, "write", "preflight_dst_write", pf.mmStatus);
+        }
+      }
     }
-    const dstRead = mm.readSpan(db.minVa, dstLen);
-    if (!dstRead || dstRead.status !== 0 || dstRead.bytes.length !== dstLen) {
-      stats.faults++;
-      return KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
-    }
-    stats.bytesRead += srcLen + dstLen;
 
+    /* 4. Stage ONLY touched clipped source & destination spans into resident Wasm scratch. */
     const u8 = memU8();
-    u8.set(srcRead.bytes, srcPtr);
-    u8.set(dstRead.bytes, dstPtr);
+    let stageReadBytes = 0;
+    for (const sp of srcSpans) {
+      const sr = mm.readSpan(sp.va, sp.len);
+      if (!sr || sr.status !== 0 || sr.bytes.length !== sp.len) {
+        const fva = (sr && sr.faultVa !== undefined) ? toU64(sr.faultVa) : sp.va;
+        return failPageFault(fva, "read", "stage_read", (sr && sr.status) || 1);
+      }
+      u8.set(sr.bytes, srcPtr + sp.off);
+      stageReadBytes += sp.len;
+    }
+    for (const sp of dstSpans) {
+      const dr = mm.readSpan(sp.va, sp.len);
+      if (!dr || dr.status !== 0 || dr.bytes.length !== sp.len) {
+        const fva = (dr && dr.faultVa !== undefined) ? toU64(dr.faultVa) : sp.va;
+        return failPageFault(fva, "read", "stage_read", (dr && dr.status) || 1);
+      }
+      u8.set(dr.bytes, dstPtr + sp.off);
+      stageReadBytes += sp.len;
+    }
+    stats.bytesRead += stageReadBytes;
+    stats.mixedStagingCalls++;
+
     u8.set(rr.bytes, rectsPtr);
 
     const reqDv = new DataView(u8.buffer, u8.byteOffset + reqPtr, 136);
@@ -264,32 +401,46 @@ export async function createWineBlendWasmHost(wasmBytes) {
     /* Execute ORIGINAL Wine 11.0 blend_rects_8888 / blend_rects_32 in resident Wasm! */
     const status = ex.kwfex_wb_dispatch_req(db.row0Off >>> 0, sb.row0Off >>> 0) >>> 0;
     if (status !== KWFEX_WINE_BLEND_OK) {
-      if (status === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED) stats.fallbacks++;
-      else stats.rejects++;
-      return status;
+      if (status === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED) return failUnsupported();
+      return failInvalid();
     }
 
     /* Atomic writeback: ONLY touched clipped rectangle rows (guards/padding 100% preserved!). */
     const afterU8 = memU8();
-    const writeOps = [];
-    for (const rc of rects) {
-      const spanLen = (rc.r - rc.l) * 4;
-      for (let y = rc.t; y < rc.b; y++) {
-        const rowVa = dstRow0Va + BigInt(y) * dstStride + BigInt(rc.l * 4);
-        const rowOff = Number(rowVa - db.minVa);
-        writeOps.push({ va: rowVa, bytes: afterU8.subarray(dstPtr + rowOff, dstPtr + rowOff + spanLen) });
+    let wroteAny = false;
+    for (const sp of dstSpans) {
+      const slice = afterU8.subarray(dstPtr + sp.off, dstPtr + sp.off + sp.len);
+      const wr = mm.writeSpan(sp.va, slice);
+      if (wr !== 0) {
+        if (!wroteAny) {
+          return failPageFault(sp.va, "write", "commit_write", wr);
+        }
+        /* Error after visible mutation MUST NEVER be reported as restartable page_fault! */
+        return failInternal(sp.va, "write", "commit_write", wr);
       }
-    }
-    for (const op of writeOps) {
-      if (mm.writeSpan(op.va, op.bytes) !== 0) {
-        stats.faults++;
-        return KWFEX_WINE_BLEND_ERR_GUEST_FAULT;
-      }
-      stats.bytesWritten += op.bytes.length;
+      wroteAny = true;
+      stats.bytesWritten += sp.len;
     }
 
     stats.hits++;
-    return KWFEX_WINE_BLEND_OK;
+    stats.wasmBlendCommits++;
+    return recordResult({
+      status: KWFEX_WINE_BLEND_OK,
+      faultKind: "none",
+      faultVa: null,
+      faultAccess: null,
+      faultPhase: null,
+      mmStatus: 0,
+      committed: true,
+    });
+  }
+
+  function dispatch(req, mm) {
+    return dispatchDetailed(req, mm).status;
+  }
+
+  function getLastFault() {
+    return { ...lastFault };
   }
 
   function reset() {
@@ -314,5 +465,5 @@ export async function createWineBlendWasmHost(wasmBytes) {
     };
   }
 
-  return { dispatch, reset, destroy, getStats };
+  return { dispatch, dispatchDetailed, getLastFault, reset, destroy, getStats };
 }

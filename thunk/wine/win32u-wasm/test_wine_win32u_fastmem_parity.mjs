@@ -395,7 +395,8 @@ fmHost.setTlbEntries([
 ], 10);
 fmHost.invalidateEpoch(11);
 const staleRes = fmHost.dispatch(baseReq, null, { rectsBytes: rectBytes, allowMixedFallback: false });
-assert(staleRes.status === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED && staleRes.reason === KWFEX_WINE_FM_REASON_STALE_EPOCH,
+assert(staleRes.status === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED && staleRes.reason === KWFEX_WINE_FM_REASON_STALE_EPOCH &&
+       staleRes.faultKind === "unsupported" && staleRes.faultVa === null && staleRes.committed === false,
        `stale epoch reject: ${JSON.stringify(staleRes)}`);
 assert(Buffer.from(new Uint8Array(guestMemory.buffer, DST_MEM_BASE, len)).equals(dstInit), "stale epoch zero mutation");
 
@@ -466,7 +467,10 @@ assert(Buffer.from(mm.dump(dstVa, len)).equals(natCross.dst), "non-contiguous fa
 const finalStats = fmHost.getStats();
 assert(finalStats.fastmemInstanceCount === 1 && finalStats.mixedInstanceCount === 1, "single resident instances");
 assert(finalStats.fastmemSpanHits === parityCases.length, "exact fastmemSpanHits");
-assert(finalStats.mixedStagedFallbacks === 1, "exact mixedStagedFallbacks");
+assert(finalStats.mixedStagedFallbacks === 1 && finalStats.mixedStagingCalls === 1, "exact mixedStagingCalls");
+assert(finalStats.wasmBlendCommits === parityCases.length + 1, "exact wasmBlendCommits");
+assert(finalStats.pageFaultUnwinds === 1, `only genuine COW_RO increments pageFaultUnwinds (NOT miss/private/stale!): ${JSON.stringify(finalStats)}`);
+assert(finalStats.internalErrors === 1, "private guard counted as internalError (NOT page_fault!)");
 assert(finalStats.copiedPixelBytes > 0, "copiedPixelBytes truthfully accounts for Mixed fallback");
 assert(finalStats.epochRejects === 1, "epochRejects tracked");
 assert(finalStats.permFaults === 2, "permFaults tracked (COW_RO + private guard)");

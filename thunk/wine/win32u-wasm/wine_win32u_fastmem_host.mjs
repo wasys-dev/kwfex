@@ -106,9 +106,16 @@ export async function createWineBlendFastMemHost(
     fastmemInstanceCount: 1,
     mixedInstanceCount: mixedHost ? 1 : 0,
     calls: 0,
+    dispatchAttempts: 0,
     fastmemSpanHits: 0,
     fastmemMisses: 0,
     mixedStagedFallbacks: 0,
+    mixedStagingCalls: 0,
+    wasmBlendCommits: 0,
+    pageFaultUnwinds: 0,
+    unsupportedRejects: 0,
+    invalidArgRejects: 0,
+    internalErrors: 0,
     epochRejects: 0,
     permFaults: 0,
     overlapRejects: 0,
@@ -147,16 +154,19 @@ export async function createWineBlendFastMemHost(
   function dispatch(req, mm, callOpts = {}) {
     if (destroyed) throw new Error("fastmem host destroyed");
     stats.calls++;
+    stats.dispatchAttempts++;
     const canFallback = callOpts.allowMixedFallback !== undefined
       ? Boolean(callOpts.allowMixedFallback)
       : allowMixedFallback;
 
     const rectsVa = toU64(req.rectsVa);
     if (req.magic !== KWFEX_WINE_BLEND_MAGIC || req.version !== KWFEX_WINE_BLEND_VERSION) {
-      return { status: KWFEX_WINE_BLEND_ERR_INVALID_ARG, mode: "reject", reason: KWFEX_WINE_FM_REASON_INVALID_ARG };
+      stats.invalidArgRejects++;
+      return { status: KWFEX_WINE_BLEND_ERR_INVALID_ARG, mode: "reject", reason: KWFEX_WINE_FM_REASON_INVALID_ARG, faultKind: "invalid_arg", faultVa: null, faultAccess: null, faultPhase: null, committed: false };
     }
     if (req.numRects < 0 || req.numRects > maxRects) {
-      return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, mode: "fallback", reason: KWFEX_WINE_FM_REASON_UNSUPPORTED };
+      stats.unsupportedRejects++;
+      return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, mode: "fallback", reason: KWFEX_WINE_FM_REASON_UNSUPPORTED, faultKind: "unsupported", faultVa: null, faultAccess: null, faultPhase: null, committed: false };
     }
 
     let rectBytes = new Uint8Array(0);
@@ -166,14 +176,18 @@ export async function createWineBlendFastMemHost(
       } else if (mm && rectsVa !== null && rectsVa !== 0n) {
         const rr = mm.readSpan(rectsVa, req.numRects * 16);
         if (!rr || rr.status !== 0 || rr.bytes.length !== req.numRects * 16) {
-          return { status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT, mode: "fault", reason: KWFEX_WINE_FM_REASON_UNMAPPED };
+          stats.pageFaultUnwinds++;
+          const fva = (rr && rr.faultVa !== undefined) ? toU64(rr.faultVa) : rectsVa;
+          return { status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT, mode: "fault", reason: KWFEX_WINE_FM_REASON_UNMAPPED, faultKind: "page_fault", faultVa: fva, faultAccess: "read", faultPhase: "stage_read", committed: false };
         }
         rectBytes = rr.bytes;
       } else {
-        return { status: KWFEX_WINE_BLEND_ERR_INVALID_ARG, mode: "reject", reason: KWFEX_WINE_FM_REASON_INVALID_ARG };
+        stats.invalidArgRejects++;
+        return { status: KWFEX_WINE_BLEND_ERR_INVALID_ARG, mode: "reject", reason: KWFEX_WINE_FM_REASON_INVALID_ARG, faultKind: "invalid_arg", faultVa: null, faultAccess: null, faultPhase: null, committed: false };
       }
       if (rectBytes.length !== req.numRects * 16) {
-        return { status: KWFEX_WINE_BLEND_ERR_INVALID_ARG, mode: "reject", reason: KWFEX_WINE_FM_REASON_INVALID_ARG };
+        stats.invalidArgRejects++;
+        return { status: KWFEX_WINE_BLEND_ERR_INVALID_ARG, mode: "reject", reason: KWFEX_WINE_FM_REASON_INVALID_ARG, faultKind: "invalid_arg", faultVa: null, faultAccess: null, faultPhase: null, committed: false };
       }
     }
 
@@ -204,7 +218,8 @@ export async function createWineBlendFastMemHost(
 
     if (status === KWFEX_WINE_BLEND_OK) {
       stats.fastmemSpanHits++;
-      return { status, mode: "fastmem", reason };
+      if (req.numRects > 0) stats.wasmBlendCommits++;
+      return { status, mode: "fastmem", reason, faultKind: "none", faultVa: null, faultAccess: null, faultPhase: null, committed: req.numRects > 0 };
     }
 
     if (reason === KWFEX_WINE_FM_REASON_STALE_EPOCH) stats.epochRejects++;
@@ -223,8 +238,10 @@ export async function createWineBlendFastMemHost(
     }
 
     /*
-     * Honest Mixed MM fallback ONLY for FastMem translation misses (e.g. non-contiguous
-     * physical pages). NEVER mask permission faults, invalid args, or overlap/aliasing!
+     * Per THUNK-FAULT-RESTART-1231: a FastMem fast-path miss (non-contiguous / unmapped /
+     * stale epoch) selects checked Mixed MM staging on the SAME Wasm implementation BEFORE
+     * effects — counted in mixedStagingCalls (NOT page_fault and NOT x86 fallback!).
+     * Never mask permission faults, invalid args, or overlap/aliasing!
      */
     const eligibleForMixed =
       canFallback &&
@@ -237,17 +254,51 @@ export async function createWineBlendFastMemHost(
 
     if (eligibleForMixed) {
       const before = mixedHost.getStats();
-      const mst = mixedHost.dispatch(req, mm);
+      const mres = mixedHost.dispatchDetailed(req, mm);
       const after = mixedHost.getStats();
       stats.mixedStagedFallbacks++;
+      stats.mixedStagingCalls++;
       stats.copiedPixelBytes += (after.bytesRead - before.bytesRead) + (after.bytesWritten - before.bytesWritten);
-      return { status: mst, mode: "mixed_fallback", reason };
+      if (mres.committed) stats.wasmBlendCommits++;
+      else if (mres.faultKind === "page_fault") stats.pageFaultUnwinds++;
+      else if (mres.faultKind === "invalid_arg") stats.invalidArgRejects++;
+      else if (mres.faultKind === "unsupported") stats.unsupportedRejects++;
+      else if (mres.faultKind === "internal") stats.internalErrors++;
+      return {
+        status: mres.status,
+        mode: "mixed_fallback",
+        reason,
+        faultKind: mres.faultKind,
+        faultVa: mres.faultVa,
+        faultAccess: mres.faultAccess,
+        faultPhase: mres.faultPhase,
+        committed: mres.committed,
+      };
+    }
+
+    let faultKind = "unsupported";
+    if (status === KWFEX_WINE_BLEND_ERR_INVALID_ARG) {
+      faultKind = "invalid_arg";
+      stats.invalidArgRejects++;
+    } else if (reason === KWFEX_WINE_FM_REASON_PERM_FAULT) {
+      faultKind = "page_fault";
+      stats.pageFaultUnwinds++;
+    } else if (reason === KWFEX_WINE_FM_REASON_PRIVATE_GUARD) {
+      faultKind = "internal";
+      stats.internalErrors++;
+    } else {
+      stats.unsupportedRejects++;
     }
 
     return {
       status,
       mode: status === KWFEX_WINE_BLEND_ERR_GUEST_FAULT ? "fault" : (status === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED ? "fallback" : "reject"),
       reason,
+      faultKind,
+      faultVa: null,
+      faultAccess: reason === KWFEX_WINE_FM_REASON_PERM_FAULT ? "write" : null,
+      faultPhase: reason === KWFEX_WINE_FM_REASON_PERM_FAULT ? "preflight_dst_write" : null,
+      committed: false,
     };
   }
 
