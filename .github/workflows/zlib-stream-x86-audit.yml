@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: MIT
+# Audits existing #66/#67/#69/#73/#74 streaming inflate evidence and fills the missing
+# real x86-64 Linux multi-entry LibreQuake ZIP stock-vs-served + SLOTS=4 leak repro.
+# Path-filtered pull_request + workflow_dispatch ONLY (no feature-branch push trigger).
+name: Z2 zlib stream x86 audit
+
+on:
+  pull_request:
+    paths:
+      - 'test/zlib-stream-x86-audit/**'
+      - '.github/workflows/zlib-stream-x86-audit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  zlib-stream-x86-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 3aa13b15fb25da369d3ce861cd1b6f6ae491624d
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/wasys
+          ref: 2c987d81caa23c2d62578bf463da56fb524fc075
+          path: vendor/wasys
+          persist-credentials: false
+
+      - name: Check out #74 preload.c read-only (unmodified)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/kwfex
+          ref: e4b1ca9694189f743f6dbc2948e1e339fd01cc80
+          path: vendor/pr74
+          persist-credentials: false
+
+      - name: Download pinned Alpine Python initramfs & #73/stock ABI 9 UP64 kernels
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52731070854
+          name: python-input-14848a8689a4faad1c5a4606f3d52c907d4ff70a
+          path: frozen
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52728233094
+          name: upstream-linux-ccb280862a66269a28ed3f500d2a544b5d15298a
+          path: inputs
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52751866378
+          name: upstream-linux-cd2654dc75fb4d6087823a7f3f3c6d3e8ab0fed6
+          path: stream-build
+
+      - name: Download existing #67/#69/#74 summary artifacts read-only
+        uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52747694139, name: stream-64-dd6bc258e288ed2919b0e8fb3ad88f833e753d43, path: existing/p67-64 }
+      - uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52747694139, name: stream-32-dd6bc258e288ed2919b0e8fb3ad88f833e753d43, path: existing/p67-32 }
+      - uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52748044543, name: stream-64-5d0ff1c54d5c374b5990ca79e68f3ee977fa4186, path: existing/p69-64 }
+      - uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52748044543, name: stream-32-5d0ff1c54d5c374b5990ca79e68f3ee977fa4186, path: existing/p69-32 }
+      - uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52753875010, name: stream-64-6fe0a3e59df1510eea9f0442dba6ba57987ac895, path: existing/p74-64 }
+      - uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52753875010, name: stream-32-6fe0a3e59df1510eea9f0442dba6ba57987ac895, path: existing/p74-32 }
+      - uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52753875025, name: stream-apps-pip-64-6fe0a3e59df1510eea9f0442dba6ba57987ac895, path: existing/p74-pip64 }
+      - uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52753875025, name: stream-apps-pip-32-6fe0a3e59df1510eea9f0442dba6ba57987ac895, path: existing/p74-pip32 }
+      - uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52753875025, name: stream-apps-npm-install-64-6fe0a3e59df1510eea9f0442dba6ba57987ac895, path: existing/p74-npm64 }
+      - uses: actions/download-artifact@v4
+        with: { github-token: "${{ github.token }}", run-id: 52753875025, name: stream-apps-npm-install-32-6fe0a3e59df1510eea9f0442dba6ba57987ac895, path: existing/p74-npm32 }
+
+      - name: Build musl stream.so, audit.so, orphan_repro in Alpine 3.21.3
+        run: |
+          set -euo pipefail
+          for f in test/zlib-stream-x86-audit/*.mjs; do node --check "$f"; done
+          python3 -m py_compile test/zlib-stream-x86-audit/guest_zip_bench.py
+          mkdir -p preload dl
+          mv inputs/thunk inputs/unused-checksum-service
+          ln -sfn "$PWD/stream-build/thunk" inputs/thunk
+          grep -Fx zstream=1 inputs/thunk/up/build.txt
+          docker run --rm \
+            -v "$PWD/vendor/pr74/test/zstream:/pr74:ro" \
+            -v "$PWD/test/zlib-stream-x86-audit:/src:ro" \
+            -v "$PWD/preload:/out" \
+            alpine:3.21.3 sh -eu -c '
+              apk add --no-cache gcc musl-dev zlib-dev >/dev/null
+              gcc -std=c11 -Wall -Wextra -Werror -O2 -pthread -fPIC -shared -Wl,-z,defs /pr74/preload.c -o /out/stream.so
+              gcc -std=c11 -Wall -Wextra -O2 -fPIC -shared /src/audit_preload.c -ldl -o /out/audit.so
+              gcc -std=c11 -Wall -Wextra -O2 /src/orphan_repro.c -lz -o /out/orphan_repro
+              sha256sum /out/stream.so /out/audit.so /out/orphan_repro
+            '
+
+      - name: Build real multi-entry LibreQuake subset ZIP (SHA-256 verified source)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o dl/librequake-0.09-beta-lite.zip \
+            https://github.com/lavenderdotpet/LibreQuake/releases/download/v0.09-beta/lite.zip
+          echo "428e736b2f01d953e09a08c60bee975bdc4a0ac2219e97fa095c8af41754da83  dl/librequake-0.09-beta-lite.zip" | sha256sum -c -
+          python3 -c '
+          import zipfile
+          kept = 0
+          uncomp = 0
+          with zipfile.ZipFile("dl/librequake-0.09-beta-lite.zip", "r") as zin, \
+               zipfile.ZipFile("dl/lq-subset.zip", "w") as zout:
+              for zi in zin.infolist():
+                  if zi.is_dir(): continue
+                  # Keep all real entries <= 6 MiB uncompressed (includes pak1.pak 5.86 MiB + 39 DEFLATE/STORE entries).
+                  if zi.file_size <= 6 * 1024 * 1024:
+                      data = zin.read(zi.filename)
+                      zout.writestr(zi, data)
+                      kept += 1
+                      uncomp += len(data)
+          print(f"LQ_SUBSET_OK kept={kept} uncomp_bytes={uncomp}")
+          '
+          ls -lh dl/lq-subset.zip
+          sha256sum dl/lq-subset.zip
+
+      - name: Stage initramfs & run x86-64 Linux audit + orphan repro + 2x reversed stock-vs-served
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          node test/zlib-stream-x86-audit/stage.mjs
+          node test/zlib-stream-x86-audit/run-and-report.mjs
+          cat results/stream-x86-audit-report.md
+          cat results/stream-x86-audit-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload x86-64 Linux streaming inflate audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zlib-stream-x86-audit-${{ github.sha }}
+          path: |
+            results/*.json
+            results/*.md
+            results/*.log
+          retention-days: 14
+          if-no-files-found: warn
