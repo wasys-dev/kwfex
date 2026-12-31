@@ -1159,6 +1159,90 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 33u && req.num_rects == 1u) {
+    /* Exact semi-planar NV12 -> XRGB8888/BGRA8888 BT.709/BT.601 oracle
+     * (matching nv12_to_bgra32_bsc / op 42):
+     *   src_buf = Y[0..y_len) + UV[y_len..src_len),
+     *   y_len=src.red_mask, uv_stride=src.green_mask, sca=matrix(0|1), offset_x=alpha(0|1). */
+    const int w = req.dst.width, h = req.dst.height;
+    const size_t y_len = (size_t)req.src.red_mask;
+    const int32_t uv_stride = (int32_t)req.src.green_mask;
+    const int mm = (int)req.source_constant_alpha;
+    const int am = req.offset_x;
+    const int32_t uv_h = (h + 1) >> 1;
+    const size_t uv_row0 = (uv_stride > 0) ? 0u : (size_t)(uv_h - 1) * (size_t)(-uv_stride);
+    if (w <= 0 || h <= 0 || y_len > src_len || (mm != 0 && mm != 1) || (am != 0 && am != 1)) {
+      rc = 1u;
+    } else {
+      const int32_t kR = (mm == 0) ? 459 : 409;
+      const int32_t kGU = (mm == 0) ? -55 : -100;
+      const int32_t kGV = (mm == 0) ? -136 : -208;
+      const int32_t kB = (mm == 0) ? 541 : 516;
+      const uint32_t a_or = (am == 1) ? 0xff000000u : 0u;
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint8_t *yr = src_buf + src_row0 + (ptrdiff_t)y * req.src.stride;
+        const uint8_t *uvr = src_buf + y_len + uv_row0 + (ptrdiff_t)(y >> 1) * uv_stride;
+        for (int x = 0; x < w; ++x) {
+          const int32_t Y = (int32_t)yr[x] - 16;
+          const int32_t D = (int32_t)uvr[(x >> 1) * 2] - 128;
+          const int32_t E = (int32_t)uvr[(x >> 1) * 2 + 1] - 128;
+          const int32_t C = 298 * Y + 128;
+          int32_t r = (C + kR * E) >> 8;
+          int32_t g = (C + kGU * D + kGV * E) >> 8;
+          int32_t b = (C + kB * D) >> 8;
+          if (r < 0) r = 0;
+          if (r > 255) r = 255;
+          if (g < 0) g = 0;
+          if (g > 255) g = 255;
+          if (b < 0) b = 0;
+          if (b > 255) b = 255;
+          d32[x] = ((uint32_t)b | ((uint32_t)g << 8) | ((uint32_t)r << 16)) | a_or;
+        }
+      }
+    }
+  }
+  else if (req.variant == 34u && req.num_rects == 1u) {
+    /* Exact 8.8 fixed-point 2D bilinear 32bpp stretch oracle
+     * (matching bilinear_stretch_32_bsc / op 43). */
+    const int dw = req.dst.width, dh = req.dst.height;
+    const int sw = req.src.width, sh = req.src.height;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) {
+      rc = 1u;
+    } else {
+      const int32_t u_step = (sw > 1 && dw > 1) ? (((sw - 1) * 256) / (dw - 1)) : 0;
+      const int32_t v_step = (sh > 1 && dh > 1) ? (((sh - 1) * 256) / (dh - 1)) : 0;
+      for (int dy = 0; dy < dh; ++dy) {
+        const int32_t v = dy * v_step;
+        const int32_t sy0 = v >> 8;
+        const uint32_t fy = (uint32_t)(v & 255);
+        const uint32_t ify = 256u - fy;
+        const int32_t sy1 = (sy0 + 1 < sh) ? (sy0 + 1) : sy0;
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)dy * req.dst.stride);
+        const uint32_t *s0 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy0 * req.src.stride);
+        const uint32_t *s1 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy1 * req.src.stride);
+        for (int dx = 0; dx < dw; ++dx) {
+          const int32_t u = dx * u_step;
+          const int32_t sx0 = u >> 8;
+          const uint32_t fx = (uint32_t)(u & 255);
+          const uint32_t ifx = 256u - fx;
+          const int32_t sx1 = (sx0 + 1 < sw) ? (sx0 + 1) : sx0;
+          const uint32_t a0 = s0[sx0], b0 = s0[sx1];
+          const uint32_t top = ((((a0 & 0x00ff00ffu) * ifx + (b0 & 0x00ff00ffu) * fx) >> 8) & 0x00ff00ffu)
+                             | ((((a0 >> 8) & 0x00ff00ffu) * ifx + ((b0 >> 8) & 0x00ff00ffu) * fx) & 0xff00ff00u);
+          if (sy1 != sy0 && fy != 0u) {
+            const uint32_t a1 = s1[sx0], b1 = s1[sx1];
+            const uint32_t bot = ((((a1 & 0x00ff00ffu) * ifx + (b1 & 0x00ff00ffu) * fx) >> 8) & 0x00ff00ffu)
+                               | ((((a1 >> 8) & 0x00ff00ffu) * ifx + ((b1 >> 8) & 0x00ff00ffu) * fx) & 0xff00ff00u);
+            d32[dx] = ((((top & 0x00ff00ffu) * ify + (bot & 0x00ff00ffu) * fy) >> 8) & 0x00ff00ffu)
+                    | ((((top >> 8) & 0x00ff00ffu) * ify + ((bot >> 8) & 0x00ff00ffu) * fy) & 0xff00ff00u);
+          } else {
+            d32[dx] = top;
+          }
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
