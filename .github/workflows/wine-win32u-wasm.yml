@@ -1396,6 +1396,7 @@ jobs:
             --export=kwfex_z3e_blit_bilinear_affine_32 \
             --export=kwfex_z3e_blend_additive_32 \
             --export=kwfex_z3e_blend_multiply_32 \
+            --export=kwfex_z3e_dibdrv_dispatch_batch_v2 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
