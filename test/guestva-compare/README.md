@@ -10,6 +10,14 @@ This directory contains a CI-only verifier for pinned live Linux traces and late
 * `UP32` and `UP64` are independent memory-width profiles. The verifier never treats them as stock-versus-external arms.
 * `structuralOnly` records remain separate from live Linux evidence and cannot satisfy live D.
 
+## Calibrated nine-arm matrix
+
+New candidate traces use labels `A`, `B`, `C`, `D0`, `D1`, `D2`, `D4`, `E`, and `F`. `A` is the byte-exact baseline; the older `stock` label is accepted as an alias for `A`. `B` is staged GuestVA traffic, `C` is checked per-access crossings, and `D0`/`D1`/`D2`/`D4` are inline-paged variants with respectively 0/1/2/4 MRU read slots. `E` is hoisted page-chunked execution. `F` is the pure private-Wasm ceiling. The legacy generic `D` label remains accepted for older traces but does not satisfy nine-arm completeness.
+
+The D variants require matching `armDetails.mode: "inline-paged"` and the exact `mruReadSlots` for their label. Their hits count as D only when the live record also proves a direct inline-paged view, with `probeOnly=false` and `wholeSurfaceGrant=false`. E records require `armDetails.mode: "hoisted-page-chunked"` and explicit `memory.pageChunked.chunks`/`bytes`; those figures remain in E's category. F records require `armDetails.mode: "private-wasm-ceiling"` and zero staged calls/bytes and zero inline-paged hits. The verifier records incomplete matrix groups and never infers a speedup.
+
+Every candidate trace must have `liveLinuxIntegration: true`. A mock-TLB record marked false is rejected even if its output and counters look complete; structural-only references remain in the separate `structuralOnly` report section. C2's live D evidence remains absent until its green live ABI 10 artifact supplies `results/c-vs-d-trace.json`.
+
 ## Frozen live inputs
 
 The workflow pins three same-repository `wasys-dev/kwfex` artifacts by run, artifact ID, name, and ZIP digest:
@@ -41,9 +49,9 @@ Use `workflow_dispatch` and pass `candidate_artifacts_json`, an array of artifac
 
 The workflow checks the artifact's run, ID, name, expiration state, and API digest before downloading it. Candidate ZIPs must contain one or more `guestva-live-trace.json` files matching [the v1 schema](guestva-live-trace.schema.json). A file can hold one trace record or `{ "records": [...] }`.
 
-Each record represents one arm (`stock`, `B`, `C`, or `D`). Arms are paired only when `comparisonId`, profile, source commit, workload ID, binary SHA-256, and access-mix SHA-256 match. Each arm must report byte length and output SHA-256, explicit zero x86 fallback, and the exact clean exit tuple `{ "code": 0, "kind": "halt", "reason": "halt" }`. The comparison requires exact byte length and digest parity with the stock arm. An unmatched arm is reported as non-comparable; no speedup is inferred.
+Each record represents one arm of the nine-arm matrix (or a legacy `stock`/`D` record). Arms are paired only when `comparisonId`, profile, source commit, workload ID, binary SHA-256, and access-mix SHA-256 match. Each arm must report byte length and output SHA-256, explicit zero x86 fallback, and the exact clean exit tuple `{ "code": 0, "kind": "halt", "reason": "halt" }`. The comparison requires exact byte length and digest parity with arm A. An unmatched arm is reported as non-comparable; no speedup is inferred.
 
-For C, the record must include a `checkedCrossings` integer with `proof: "checked-boundary-count"`. For D, the record must identify a direct inline-paged view and include the D proof fields. See the schema and verifier for the fail-closed details. Missing candidate input is an honest baseline-only report with `missingLiveDEvidence: true`.
+For C, the record must include a `checkedCrossings` integer with `proof: "checked-boundary-count"`. For D0/D1/D2/D4, the record must identify its exact MRU slot count and report D proof fields. E must include page-chunked counts; F must identify its private-Wasm ceiling and report zero GuestVA staging/inline hits. See the schema and verifier for the fail-closed details. Missing candidate input is an honest baseline-only report with `missingLiveDEvidence: true`.
 
 Example trace record shape:
 
@@ -53,7 +61,8 @@ Example trace record shape:
   "liveLinuxIntegration": true,
   "comparisonId": "wine11-primitives-up64-cd-01",
   "profile": "UP64",
-  "arm": "D",
+  "arm": "D0",
+  "armDetails": { "mode": "inline-paged", "mruReadSlots": 0 },
   "source": {
     "commit": "0123456789abcdef0123456789abcdef01234567",
     "workloadId": "wine11-primitives",

@@ -10,7 +10,8 @@ const up64Dir = resolve(args.get("--up64-dir") ?? "");
 const candidateDir = resolve(args.get("--candidate-dir") ?? "");
 const candidateManifestPath = args.get("--candidate-manifest") ? resolve(args.get("--candidate-manifest")) : null;
 const outPath = resolve(args.get("--out") ?? "");
-if (!["--fex-dir", "--up64-dir", "--candidate-dir", "--out"].every((key) => args.has(key))) {
+const candidateContractSelfTest = args.has("--candidate-contract-self-test");
+if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out"].every((key) => args.has(key))) {
 	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --out FILE [--candidate-manifest FILE]");
 }
 
@@ -56,6 +57,13 @@ const STRUCTURAL_ONLY = [
 	{ owner: "Z3", pullRequest: 115, commit: "be42b506", artifactId: "18299622906", liveLinuxIntegration: false, class: "generic inline-paged FastMem D emitter and two-slot MRU" },
 	{ owner: "H3", pullRequest: 111, commit: "8242ab88", runId: "52893285380", artifactId: "18299083664", liveLinuxIntegration: false, class: "Wine 11 primitives C/D/MRU/shared variants" },
 ];
+const NINE_ARM_MATRIX = ["A", "B", "C", "D0", "D1", "D2", "D4", "E", "F"];
+const INLINE_PAGED_ARMS = new Set(["D0", "D1", "D2", "D4", "D"]);
+const MRU_SLOTS_BY_ARM = { D0: 0, D1: 1, D2: 2, D4: 4 };
+const ARM_MODE_BY_ARM = {
+	D0: "inline-paged", D1: "inline-paged", D2: "inline-paged", D4: "inline-paged",
+	E: "hoisted-page-chunked", F: "private-wasm-ceiling",
+};
 
 const SUCCESSFUL_WIRE_CASES = [
 	"copy-normal",
@@ -275,9 +283,17 @@ function parseWine11(root, { latestZ2 = false } = {}) {
 
 function validateCandidate(record, source) {
 	const errors = [];
+	const allowedArms = new Set([...NINE_ARM_MATRIX, "stock", "D"]);
+	const canonicalArm = record?.arm === "stock" ? "A" : record?.arm;
 	if (!record || record.schema !== "wasys-guestva-live-trace/v1") errors.push("schema must be wasys-guestva-live-trace/v1");
 	if (!record || !["UP32", "UP64"].includes(record.profile)) errors.push("profile must be UP32 or UP64");
-	if (!record || !["stock", "B", "C", "D"].includes(record.arm)) errors.push("arm must be stock, B, C, or D");
+	if (!record || !allowedArms.has(record.arm)) errors.push(`arm must be one of ${NINE_ARM_MATRIX.join(", ")} (legacy stock and D labels are also accepted)`);
+	if (ARM_MODE_BY_ARM[canonicalArm] && record?.armDetails?.mode !== ARM_MODE_BY_ARM[canonicalArm]) {
+		errors.push(`${canonicalArm} armDetails.mode must be ${ARM_MODE_BY_ARM[canonicalArm]}`);
+	}
+	if (MRU_SLOTS_BY_ARM[canonicalArm] !== undefined && record?.armDetails?.mruReadSlots !== MRU_SLOTS_BY_ARM[canonicalArm]) {
+		errors.push(`${canonicalArm} armDetails.mruReadSlots must be ${MRU_SLOTS_BY_ARM[canonicalArm]}`);
+	}
 	if (typeof record?.comparisonId !== "string" || record.comparisonId.length === 0) errors.push("comparisonId is required to pair arms");
 	if (!record || record.liveLinuxIntegration !== true) errors.push("liveLinuxIntegration must be true for live evidence");
 	if (!record?.source?.commit || !record?.source?.workloadId || !record?.source?.binarySha256 || !record?.source?.accessMixSha256) errors.push("source commit/workload/binary/access-mix identity is incomplete");
@@ -295,11 +311,17 @@ function validateCandidate(record, source) {
 	if (mem.inlinePaged?.reportedHits > 0 && (mem.inlinePaged?.directViewAvailable !== true || mem.inlinePaged?.probeOnly === true || mem.inlinePaged?.wholeSurfaceGrant === true || mem.inlinePaged?.proof !== "direct-inline-paged")) {
 		errors.push("reported inline hits lack direct inline-paged proof or are only a probe/whole-surface grant");
 	}
-	if (record?.arm === "D" && (!Number.isInteger(mem.inlinePaged?.reportedHits) || mem.inlinePaged.reportedHits < 0)) errors.push("D arm must report an integer inlinePaged.reportedHits counter");
+	if (INLINE_PAGED_ARMS.has(canonicalArm) && (!Number.isInteger(mem.inlinePaged?.reportedHits) || mem.inlinePaged.reportedHits < 0)) errors.push(`${canonicalArm} arm must report an integer inlinePaged.reportedHits counter`);
 	if (record?.arm === "C" && (!Number.isInteger(mem.checkedCrossings?.count) || mem.checkedCrossings.count < 0 || mem.checkedCrossings.proof !== "checked-boundary-count")) errors.push("C arm must provide a checked-boundary-count proof");
 	if (mem.checkedCrossings?.count !== undefined && mem.checkedCrossings.count !== null && (!Number.isInteger(mem.checkedCrossings.count) || mem.checkedCrossings.count < 0 || mem.checkedCrossings.proof !== "checked-boundary-count")) errors.push("C crossings require an explicit checked-boundary-count proof");
 	if (mem.checkedCrossings?.count === null && mem.checkedCrossings.proof !== "not-instrumented") errors.push("unknown checked crossings must say not-instrumented");
-	return { source, record, valid: errors.length === 0, errors };
+	if (canonicalArm === "E" && (!Number.isInteger(mem.pageChunked?.chunks) || mem.pageChunked.chunks < 0 || !Number.isInteger(mem.pageChunked?.bytes) || mem.pageChunked.bytes < 0)) {
+		errors.push("E arm must report non-negative pageChunked chunks and bytes");
+	}
+	if (canonicalArm === "F" && (mem.staged?.calls !== 0 || mem.staged?.bytes !== 0 || mem.inlinePaged?.reportedHits !== 0 || mem.inlinePaged?.directViewAvailable !== false)) {
+		errors.push("F private-Wasm ceiling must report zero staged traffic and zero inline-paged hits");
+	}
+	return { source, record, canonicalArm, valid: errors.length === 0, errors };
 }
 
 function loadCandidateRecords(root) {
@@ -321,7 +343,9 @@ function classifyCandidate(validated) {
 	return {
 		status: "accepted-live-trace",
 		profile: validated.record.profile,
-		arm: validated.record.arm,
+		arm: validated.canonicalArm,
+		reportedArm: validated.record.arm,
+		armDetails: validated.record.armDetails ?? null,
 		comparisonId: validated.record.comparisonId,
 		workloadId: validated.record.source.workloadId,
 		binarySha256: validated.record.source.binarySha256,
@@ -331,8 +355,11 @@ function classifyCandidate(validated) {
 		categories: {
 			B_stagedBytes: { calls: staged.calls, bytes: staged.bytes },
 			C_checkedCrossings: memory.checkedCrossings?.proof === "checked-boundary-count" ? memory.checkedCrossings.count : null,
-			D_genuineInlinePagedHits: validated.record.arm === "D" && inline.directViewAvailable === true && inline.proof === "direct-inline-paged" && inline.probeOnly !== true && inline.wholeSurfaceGrant !== true ? Number(inline.reportedHits ?? 0) : 0,
-			D_classification: validated.record.arm === "D" && inline.directViewAvailable === true && inline.proof === "direct-inline-paged" && inline.probeOnly !== true && inline.wholeSurfaceGrant !== true ? "verified inline paged path" : "not counted as D",
+			D_genuineInlinePagedHits: INLINE_PAGED_ARMS.has(validated.canonicalArm) && inline.directViewAvailable === true && inline.proof === "direct-inline-paged" && inline.probeOnly !== true && inline.wholeSurfaceGrant !== true ? Number(inline.reportedHits ?? 0) : 0,
+			D_classification: INLINE_PAGED_ARMS.has(validated.canonicalArm) && inline.directViewAvailable === true && inline.proof === "direct-inline-paged" && inline.probeOnly !== true && inline.wholeSurfaceGrant !== true ? "verified inline paged path" : "not counted as D",
+			D_variant: INLINE_PAGED_ARMS.has(validated.canonicalArm) ? validated.canonicalArm : null,
+			E_hoistedPageChunked: validated.canonicalArm === "E" ? memory.pageChunked : null,
+			F_privateWasmCeiling: validated.canonicalArm === "F" ? { mode: validated.record.armDetails?.mode, stagedCalls: staged.calls, stagedBytes: staged.bytes } : null,
 		},
 		x86Fallback: validated.record.x86Fallback,
 		cleanHalt: validated.record.exit,
@@ -347,29 +374,87 @@ function compareCandidateGroups(rows) {
 		const key = [record.comparisonId, record.profile, record.source.commit, record.source.workloadId,
 			record.source.binarySha256, record.source.accessMixSha256].join("|");
 		const group = groups.get(key) ?? { key, comparisonId: record.comparisonId, profile: record.profile, source: record.source, arms: [] };
-		group.arms.push({ arm: record.arm, bytes: record.output.bytes, sha256: record.output.sha256, categories: item.categories });
+		group.arms.push({ arm: item.canonicalArm, reportedArm: record.arm, armDetails: record.armDetails ?? null, bytes: record.output.bytes, sha256: record.output.sha256, categories: item.categories });
 		groups.set(key, group);
 	}
 	return [...groups.values()].map((group) => {
 		const byArm = Object.fromEntries(group.arms.map((arm) => [arm.arm, arm]));
-		const stock = byArm.stock;
-		const compared = ["B", "C", "D"].filter((arm) => byArm[arm]).map((arm) => ({
+		const baseline = byArm.A;
+		const compared = group.arms.filter((row) => row.arm !== "A").map(({ arm }) => ({
 			arm,
 			present: true,
-			exactOutputParityWithStock: Boolean(stock && stock.bytes === byArm[arm].bytes && stock.sha256 === byArm[arm].sha256),
+			exactOutputParityWithA: Boolean(baseline && baseline.bytes === byArm[arm].bytes && baseline.sha256 === byArm[arm].sha256),
 			categories: byArm[arm].categories,
 		}));
+		const missingMatrixArms = NINE_ARM_MATRIX.filter((arm) => !byArm[arm]);
 		return {
 			comparisonId: group.comparisonId,
 			profile: group.profile,
 			source: group.source,
 			arms: group.arms,
 			comparisons: compared,
-			comparable: Boolean(stock) && compared.every((row) => row.exactOutputParityWithStock),
-			missingStockReference: !stock,
+			comparable: Boolean(baseline) && compared.every((row) => row.exactOutputParityWithA),
+			baselineReferenceArm: baseline ? "A" : null,
+			missingBaselineReference: !baseline,
+			missingMatrixArms,
+			completeNineArmMatrix: missingMatrixArms.length === 0,
 			duplicateArms: group.arms.length !== new Set(group.arms.map((arm) => arm.arm)).size,
 		};
 	});
+}
+
+if (candidateContractSelfTest) {
+	const digest = "a".repeat(64);
+	const fixtureFor = (arm) => {
+		const memory = {
+			staged: { calls: arm === "B" ? 1 : 0, bytes: arm === "B" ? 64 : 0 },
+			checkedCrossings: arm === "C" ? { count: 2, proof: "checked-boundary-count" } : { count: null, proof: "not-instrumented" },
+			inlinePaged: {
+				reportedHits: INLINE_PAGED_ARMS.has(arm) ? 9 : 0,
+				directViewAvailable: INLINE_PAGED_ARMS.has(arm),
+				proof: INLINE_PAGED_ARMS.has(arm) ? "direct-inline-paged" : null,
+				probeOnly: false,
+				wholeSurfaceGrant: false,
+			},
+		};
+		const record = {
+			schema: "wasys-guestva-live-trace/v1", liveLinuxIntegration: true,
+			comparisonId: "contract-self-test", profile: "UP64", arm,
+			source: { commit: "1".repeat(40), workloadId: "fixture", binarySha256: digest, accessMixSha256: digest },
+			output: { bytes: 128, sha256: digest },
+			exit: { code: 0, kind: "halt", reason: "halt" },
+			x86Fallback: { reported: true, count: 0 }, memory,
+		};
+		if (MRU_SLOTS_BY_ARM[arm] !== undefined) record.armDetails = { mode: "inline-paged", mruReadSlots: MRU_SLOTS_BY_ARM[arm] };
+		if (arm === "E") {
+			record.armDetails = { mode: "hoisted-page-chunked" };
+			memory.pageChunked = { chunks: 4, bytes: 128 };
+		}
+		if (arm === "F") record.armDetails = { mode: "private-wasm-ceiling" };
+		return record;
+	};
+	const fixtureRows = NINE_ARM_MATRIX.map((arm) => validateCandidate(fixtureFor(arm), `fixture-${arm}`));
+	if (fixtureRows.some((row) => !row.valid)) throw new Error(`nine-arm valid fixture rejected: ${JSON.stringify(fixtureRows.filter((row) => !row.valid))}`);
+	const groups = compareCandidateGroups(fixtureRows.map(classifyCandidate));
+	if (groups.length !== 1 || !groups[0].completeNineArmMatrix || !groups[0].comparable || groups[0].comparisons.length !== 8) {
+		throw new Error(`nine-arm fixture did not produce one complete parity group: ${JSON.stringify(groups)}`);
+	}
+	const rejected = (record) => !validateCandidate(record, "negative-fixture").valid;
+	const mockRecord = fixtureFor("D0");
+	mockRecord.liveLinuxIntegration = false;
+	const wrongMru = fixtureFor("D2");
+	wrongMru.armDetails.mruReadSlots = 4;
+	const missingPageChunks = fixtureFor("E");
+	delete missingPageChunks.memory.pageChunked;
+	const impureCeiling = fixtureFor("F");
+	impureCeiling.memory.staged.calls = 1;
+	const probeImposter = fixtureFor("D1");
+	probeImposter.memory.inlinePaged.probeOnly = true;
+	if (![mockRecord, wrongMru, missingPageChunks, impureCeiling, probeImposter].every(rejected)) {
+		throw new Error("candidate contract accepted a mock-TLB, wrong-MRU, incomplete-E, non-private-F, or probe-only D fixture");
+	}
+	console.log("GUESTVA_CANDIDATE_CONTRACT_PASS arms=9 parity=8 mockTlbRejected=1 variantChecks=4");
+	process.exit(0);
 }
 
 const fex = parseFexBaseline(fexDir);
@@ -387,7 +472,9 @@ const candidateGroups = compareCandidateGroups(acceptedCandidates);
 const report = {
 	schema: "wasys-guestva-artifact-comparison/v1",
 	generatedAt: new Date().toISOString(),
-	classificationRule: "B is staged/transport bytes, C is explicitly instrumented checked crossings, D requires a live direct-view inline-paged counter. Probes, staged calls, and whole-surface grants never count as D.",
+	classificationRule: "Nine-arm matrix labels are A/B/C/D0/D1/D2/D4/E/F. A is the byte-exact baseline; D0/D1/D2/D4 are inline-paged variants with 0/1/2/4 MRU read slots. B is staged traffic, C is checked crossings, E is hoisted page-chunked, and F is the pure private-Wasm ceiling. Only direct inline-paged D-family counters with explicit proof count as D; probes, staging, and whole-surface grants never do.",
+	nineArmMatrix: { arms: NINE_ARM_MATRIX, mruReadSlots: MRU_SLOTS_BY_ARM, requiresExactOutputParityAgainst: "A" },
+	nineArmMatrixComplete: candidateGroups.length > 0 && candidateGroups.every((group) => group.completeNineArmMatrix && group.comparable),
 	performanceClaims: false,
 	liveLinuxBaselines: LIVE_BASELINES,
 	frozenFexMm: { liveLinuxIntegration: true, ...fex },
@@ -397,10 +484,10 @@ const report = {
 	candidateArtifactManifest,
 	additionalCandidateArtifacts: acceptedCandidates,
 	candidateGroups,
-	validationPassed: acceptedCandidates.every((row) => row.status === "accepted-live-trace") && candidateGroups.every((group) => !group.duplicateArms && (!group.comparisons.length || (!group.missingStockReference && group.comparisons.every((row) => row.exactOutputParityWithStock)))),
+	validationPassed: acceptedCandidates.every((row) => row.status === "accepted-live-trace") && candidateGroups.every((group) => !group.duplicateArms && (!group.comparisons.length || (!group.missingBaselineReference && group.comparisons.every((row) => row.exactOutputParityWithA)))),
 	missingLiveDEvidence: liveDRecords.length === 0,
 	matching: {
-		policy: "Arms pair only inside one comparisonId and only when profile, source revision, workload ID, binary SHA-256, and access-mix SHA-256 all match; exact byte length and output digest must also match stock. No speedup is computed.",
+		policy: "Arms pair only inside one comparisonId and only when profile, source revision, workload ID, binary SHA-256, and access-mix SHA-256 all match; exact byte length and output digest must also match baseline A. No speedup is computed.",
 		pairs: candidateGroups,
 	},
 };

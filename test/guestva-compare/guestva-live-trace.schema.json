@@ -20,7 +20,17 @@
     "liveLinuxIntegration": { "const": true },
     "comparisonId": { "type": "string", "minLength": 1 },
     "profile": { "enum": ["UP32", "UP64"] },
-    "arm": { "enum": ["stock", "B", "C", "D"] },
+    "arm": { "enum": ["A", "stock", "B", "C", "D", "D0", "D1", "D2", "D4", "E", "F"] },
+    "armDetails": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": ["inline-paged", "hoisted-page-chunked", "private-wasm-ceiling"]
+        },
+        "mruReadSlots": { "enum": [0, 1, 2, 4] }
+      },
+      "additionalProperties": false
+    },
     "source": {
       "type": "object",
       "required": ["commit", "workloadId", "binarySha256", "accessMixSha256"],
@@ -103,10 +113,52 @@
             "wholeSurfaceGrant": { "type": "boolean" }
           },
           "additionalProperties": true
+        },
+        "pageChunked": {
+          "type": "object",
+          "required": ["chunks", "bytes"],
+          "properties": {
+            "chunks": { "type": "integer", "minimum": 0 },
+            "bytes": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": true
     }
   },
+  "allOf": [
+    {
+      "if": { "properties": { "arm": { "enum": ["D0", "D1", "D2", "D4", "E", "F"] } }, "required": ["arm"] },
+      "then": { "required": ["armDetails"] }
+    },
+    { "if": { "properties": { "arm": { "const": "D0" } }, "required": ["arm"] }, "then": { "properties": { "armDetails": { "required": ["mode", "mruReadSlots"], "properties": { "mode": { "const": "inline-paged" }, "mruReadSlots": { "const": 0 } } } } } },
+    { "if": { "properties": { "arm": { "const": "D1" } }, "required": ["arm"] }, "then": { "properties": { "armDetails": { "required": ["mode", "mruReadSlots"], "properties": { "mode": { "const": "inline-paged" }, "mruReadSlots": { "const": 1 } } } } } },
+    { "if": { "properties": { "arm": { "const": "D2" } }, "required": ["arm"] }, "then": { "properties": { "armDetails": { "required": ["mode", "mruReadSlots"], "properties": { "mode": { "const": "inline-paged" }, "mruReadSlots": { "const": 2 } } } } } },
+    { "if": { "properties": { "arm": { "const": "D4" } }, "required": ["arm"] }, "then": { "properties": { "armDetails": { "required": ["mode", "mruReadSlots"], "properties": { "mode": { "const": "inline-paged" }, "mruReadSlots": { "const": 4 } } } } } },
+    {
+      "if": { "properties": { "arm": { "const": "E" } }, "required": ["arm"] },
+      "then": {
+        "properties": {
+          "armDetails": { "required": ["mode"], "properties": { "mode": { "const": "hoisted-page-chunked" } } },
+          "memory": { "required": ["pageChunked"] }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "arm": { "const": "F" } }, "required": ["arm"] },
+      "then": {
+        "properties": {
+          "armDetails": { "required": ["mode"], "properties": { "mode": { "const": "private-wasm-ceiling" } } },
+          "memory": {
+            "properties": {
+              "staged": { "properties": { "calls": { "const": 0 }, "bytes": { "const": 0 } } },
+              "inlinePaged": { "properties": { "reportedHits": { "const": 0 }, "directViewAvailable": { "const": false } } }
+            }
+          }
+        }
+      }
+    }
+  ],
   "additionalProperties": true
 }
