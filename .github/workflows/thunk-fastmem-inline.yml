@@ -122,6 +122,7 @@ jobs:
             --export=c_group_e_blend_4stream_v128 \
             --export=c_group_e_copy_b2b \
             --export=c_group_e_fill_b \
+            --export=c_group_e_stream_xor_v128 \
             --export=simd_xor_private \
             out/group_e_c_consumer.o \
             -o out/group_e_c_consumer.wasm

@@ -758,6 +758,9 @@ for (const [layoutName, scattered] of [["contiguous", false], ["scattered_5page"
     if (modCE) {
       runGvaArm("C_E_scalar", modCE, `c_group_e_${w.fn}`, true, 40, 250);
       runGvaArm("C_E_simd", modCE, `c_group_e_${w.fnSimd}`, true, 40, 250);
+      if (w.name === "copy_xor_u32") {
+        runGvaArm("C_E_stream_simd", modCE, "c_group_e_stream_xor_v128", true, 40, 250);
+      }
     }
     if (modCESp) {
       runGvaArm("C_E_sp_scalar", modCESp, `c_group_e_${w.fn}`, true, 40, 250);
@@ -854,14 +857,14 @@ if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 const lines = [
   `### Z3 9-Arm V8 Microbench (\`v8_mock_tlb_microbench_only\`, \`liveLinuxIntegration: false\`, Node \`${process.version}\`, ${N_PIXELS} px / ${NUM_PAGES} pages)`,
   "",
-  "| Layout | Workload | C | D0 (no MRU) | D1 | D2 | D4 | E (hoisted) | E_simd | C_E_scalar | C_E_sp_scalar | C_E_simd | C_E_sp_simd | F (ceil) | F_simd | E/F | D0<D4? |",
-  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+  "| Layout | Workload | C | D0 (no MRU) | D1 | D2 | D4 | E (hoisted) | E_simd | C_E_scalar | C_E_sp_scalar | C_E_simd | C_E_sp_simd | C_E_stream_simd | F (ceil) | F_simd | E/F | D0<D4? |",
+  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
 ];
 for (const layoutName of ["contiguous", "scattered_5page"]) {
   for (const w of workloads) {
     const row = results[layoutName][w.name];
     const n = row.nsPerPixel;
-    lines.push(`| \`${layoutName}\` | \`${w.name}\` | ${n.C} | ${n.D0} | ${n.D1} | ${n.D2} | ${n.D4} | ${n.E} | ${n.E_simd} | ${n.C_E_scalar ?? "-"} | ${n.C_E_sp_scalar ?? "-"} | ${n.C_E_simd ?? "-"} | ${n.C_E_sp_simd ?? "-"} | ${n.F} | ${n.F_simd} | ${row.ratioEtoF}x | ${row.d0BeatsD4 ? "YES" : "no"} |`);
+    lines.push(`| \`${layoutName}\` | \`${w.name}\` | ${n.C} | ${n.D0} | ${n.D1} | ${n.D2} | ${n.D4} | ${n.E} | ${n.E_simd} | ${n.C_E_scalar ?? "-"} | ${n.C_E_sp_scalar ?? "-"} | ${n.C_E_simd ?? "-"} | ${n.C_E_sp_simd ?? "-"} | ${n.C_E_stream_simd ?? "-"} | ${n.F} | ${n.F_simd} | ${row.ratioEtoF}x | ${row.d0BeatsD4 ? "YES" : "no"} |`);
   }
 }
 lines.push("", "| Layout | Workload | D1 MRU% | D2 MRU% | D4 MRU% |");

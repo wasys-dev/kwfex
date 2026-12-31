@@ -57,6 +57,8 @@ const BACKING_RAW_SPECS = Object.freeze({
   load_v128:  { params: [0x7e], results: [0x7b], kind: "vload",  sub: 0,  align: 0 },
   store_v128: { params: [0x7e, 0x7b], results: [], kind: "vstore", sub: 11, align: 0, valType: 0x7b },
   copy_b2b:   { params: [0x7e, 0x7e, 0x7f], results: [], kind: "bcopy" },
+  copy_b2p:   { params: [0x7f, 0x7e, 0x7f], results: [], kind: "copy_b2p" },
+  copy_p2b:   { params: [0x7e, 0x7f, 0x7f], results: [], kind: "copy_p2b" },
   fill_b:     { params: [0x7e, 0x7f, 0x7f], results: [], kind: "bfill" },
 });
 
@@ -2110,6 +2112,56 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x20, ...encU32(tSrc), 0xa7,
           0x20, ...encU32(tLen),
           0xfc, 0x0a, ...encU32(backingMemIdx), ...encU32(backingMemIdx),
+        ];
+      }
+      if (sp.kind === "copy_b2p") {
+        /* (priv_dst: i32, back_src: i64, len: i32) -> memory.copy privateMemIdx backingMemIdx */
+        const privIs64 = Boolean(info.privateMemIs64);
+        if (!privIs64 && isMem64) {
+          return [0xfc, 0x0a, ...encU32(privateMemIdx), ...encU32(backingMemIdx)];
+        }
+        if (!privIs64 && !isMem64) {
+          const tLen = getTmp(VAL_I32, "i32_len");
+          return [0x21, ...encU32(tLen), 0xa7, 0x20, ...encU32(tLen), 0xfc, 0x0a, ...encU32(privateMemIdx), ...encU32(backingMemIdx)];
+        }
+        const tLen = getTmp(VAL_I32, "i32_len");
+        const tSrc = getTmp(VAL_I64, "i64_src");
+        return [
+          0x21, ...encU32(tLen),
+          0x21, ...encU32(tSrc),
+          0xad,
+          0x20, ...encU32(tSrc), ...(isMem64 ? [] : [0xa7]),
+          0x20, ...encU32(tLen), ...(isMem64 ? [0xad] : []),
+          0xfc, 0x0a, ...encU32(privateMemIdx), ...encU32(backingMemIdx),
+        ];
+      }
+      if (sp.kind === "copy_p2b") {
+        /* (back_dst: i64, priv_src: i32, len: i32) -> memory.copy backingMemIdx privateMemIdx */
+        const privIs64 = Boolean(info.privateMemIs64);
+        if (!privIs64 && isMem64) {
+          return [0xfc, 0x0a, ...encU32(backingMemIdx), ...encU32(privateMemIdx)];
+        }
+        if (!privIs64 && !isMem64) {
+          const tLen = getTmp(VAL_I32, "i32_len");
+          const tSrc = getTmp(VAL_I32, "i32_src");
+          return [
+            0x21, ...encU32(tLen),
+            0x21, ...encU32(tSrc),
+            0xa7,
+            0x20, ...encU32(tSrc),
+            0x20, ...encU32(tLen),
+            0xfc, 0x0a, ...encU32(backingMemIdx), ...encU32(privateMemIdx),
+          ];
+        }
+        const tLen = getTmp(VAL_I32, "i32_len");
+        const tSrc = getTmp(VAL_I32, "i32_src");
+        return [
+          0x21, ...encU32(tLen),
+          0x21, ...encU32(tSrc),
+          ...(isMem64 ? [] : [0xa7]),
+          0x20, ...encU32(tSrc), 0xad,
+          0x20, ...encU32(tLen), ...(isMem64 ? [0xad] : []),
+          0xfc, 0x0a, ...encU32(backingMemIdx), ...encU32(privateMemIdx),
         ];
       }
       if (sp.kind === "bfill") {

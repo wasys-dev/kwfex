@@ -37,6 +37,12 @@ extern void back_store_v128(uint64_t off, v128_t val);
 __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))
 extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
 
+__attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2p")))
+extern void back_copy_b2p(void *priv_dst, uint64_t back_src, int32_t len);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("copy_p2b")))
+extern void back_copy_p2b(uint64_t back_dst, const void *priv_src, int32_t len);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("fill_b")))
 extern void back_fill_b(uint64_t dst_off, int32_t byte_val, int32_t len);
 
@@ -307,6 +313,35 @@ int32_t c_group_e_fill_b(uint64_t dst_va, int32_t byte_val, int32_t total_bytes)
         back_fill_b(d_off, byte_val, n);
         dst_va += (uint64_t)(uint32_t)n;
         rem -= n;
+    }
+    return 0;
+}
+
+/* Page-chunked copy_b2p -> private -O2 -msimd128 transform -> copy_p2b stream loop! */
+__attribute__((export_name("c_group_e_stream_xor_v128")))
+int32_t c_group_e_stream_xor_v128(uint64_t dst_va, uint64_t src_va, int32_t n_u32) {
+    uint32_t scratch[1024]; /* 4 KiB private linear memory scratch buffer */
+    int32_t rem = n_u32 * 4;
+    const v128_t key = wasm_i32x4_splat(0x5a5a5a5a);
+    while (rem > 0) {
+        uint64_t offs[2];
+        int32_t n = gva_ps_rw(dst_va, src_va, rem, offs);
+        if (n < 4) return 1;
+        int32_t chunk = n & ~3;
+        back_copy_b2p(scratch, offs[1], chunk);
+        int32_t vec_end = chunk & ~15;
+        int32_t i = 0;
+        for (; i < vec_end; i += 16) {
+            v128_t *p = (v128_t *)((uint8_t *)scratch + i);
+            *p = wasm_v128_xor(*p, key);
+        }
+        for (; i < chunk; i += 4) {
+            scratch[i >> 2] ^= 0x5a5a5a5au;
+        }
+        back_copy_p2b(offs[0], scratch, chunk);
+        dst_va += (uint64_t)(uint32_t)chunk;
+        src_va += (uint64_t)(uint32_t)chunk;
+        rem -= chunk;
     }
     return 0;
 }

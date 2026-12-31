@@ -177,7 +177,7 @@ const summary = {};
 for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const { c, d } = emitGuestVAVariants(rawBytes, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
   ok(d.report.rawPageSliceImportsLowered === 4, `${label}: lowered all 4 page_slice_* imports (incl. rw3)`);
-  ok(d.report.backingRawImportsLowered === 6 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 6 kwfex_backing_raw.* imports inline`);
+  ok(d.report.backingRawImportsLowered === 8 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 8 kwfex_backing_raw.* imports inline (incl. copy_b2p/copy_p2b)`);
   ok(d.report.emitPageSliceHelpers === true, `${label}: emitPageSliceHelpers capability true`);
   ok(d.report.privateMemIdx === 1 && d.report.backingMemIdx === 0, `${label}: Amendment V1.1 (backing=0, private=1)`);
   if (outDir) {
@@ -286,6 +286,20 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(inst.exports.c_group_e_fill_b(vaDst, 0x3c, 5 * 4096) === 0 &&
      host.readPages(vaDst, 5).every((b) => b === 0x3c),
     `${label}: c_group_e_fill_b exact 5-page fill parity`);
+
+  /* 3b. Page-chunked copy_b2p -> private SIMD transform -> copy_p2b over 5 scattered pages */
+  host.resetCounters();
+  ok(inst.exports.c_group_e_stream_xor_v128(vaDst, vaSrc, 5 * 1024) === 0 &&
+     host.cCalls.loads === 0 && host.cCalls.stores === 0 &&
+     sha256Hex(host.readPages(vaDst, 5)) === expXorHash,
+    `${label}: c_group_e_stream_xor_v128 (copy_b2p -> private SIMD -> copy_p2b) exact 5-page parity with 0 C calls`);
+  ok(inst.exports.c_group_e_stream_xor_v128(vaAliasDst + 64n, vaAliasSrc + 80n, 8) > 0 &&
+     inst.exports.c_group_e_stream_xor_v128(vaCode + 32n, vaSrc + 32n, 16) > 0 &&
+     inst.exports.c_group_e_stream_xor_v128(vaCow, vaSrc, 16) > 0 &&
+     host.readPages(vaAliasDst, 1).every((b) => b === 0xaa) &&
+     host.readPages(vaCode, 1).every((b) => b === 0x77) &&
+     host.readPages(vaCow, 1).every((b) => b === 0xee),
+    `${label}: c_group_e_stream_xor_v128 rejects alias overlap, code_flag, and COW_RO with 0 bytes mutated`);
 
   /* 4. Unaligned mid-page start + cross-page split */
   const nSplit = inst.exports.test_ps_rw(vaDst + 4000n, vaSrc + 13n, 512, OUT_OFF);
