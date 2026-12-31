@@ -45,12 +45,14 @@ export const INLINE_STATS_INDICES = Object.freeze({
 
 /* Optional C-callable Group E page-slice intrinsics lowered from kwfex_guestva_raw imports. */
 const RAW_PAGE_SLICE_SPECS = Object.freeze({
-  page_slice_read:      { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
-  page_slice_write:     { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
-  page_slice_rw:        { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
-  page_slice_rw3:       { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
-  preflight_read_span:  { params: [0x7e, 0x7e], results: [0x7f] },
-  preflight_write_span: { params: [0x7e, 0x7e], results: [0x7f] },
+  page_slice_read:         { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_write:        { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_read2:        { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw:           { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_copy_overlap: { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw3:          { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  preflight_read_span:     { params: [0x7e, 0x7e], results: [0x7f] },
+  preflight_write_span:    { params: [0x7e, 0x7e], results: [0x7f] },
 });
 
 /* Optional in-place lowered backing-memory intrinsics for authorized Group E C inner loops.
@@ -1925,13 +1927,13 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 7, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
     };
-    const emitPRw = () => {
-      const sp = RAW_PAGE_SLICE_SPECS.page_slice_rw;
+    const emitPRwImpl = (name, allowOverlap) => {
+      const sp = RAW_PAGE_SLICE_SPECS[name];
       const tIdx = findOrAddType(types, sp.params, sp.results);
       const fnIdx = nextFuncIdx();
       if (isD) inlineHelperDefIdxs.push(funcs.length);
       funcs.push(tIdx);
-      psCIdx.page_slice_rw = fnIdx;
+      psCIdx[name] = fnIdx;
       if (!isD) {
         extraBodies.push({ locals: [], expr: [0x41, 0x00, 0x0b] });
         return;
@@ -2005,15 +2007,17 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x20, 0x06, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56,
           0x04, 0x40, ...psRet0, 0x0b,
         ]),
-        /* 4. Overflow-free same-physical-page overlap rejection!
-         *    Reject when |dOff - sOff| <u n (exact match to dOff < sOff + n && sOff < dOff + n). */
-        0x20, 0x04, 0x20, 0x06, 0x5a,
-        0x04, VAL_I64, 0x20, 0x04, 0x20, 0x06, 0x7d, 0x05, 0x20, 0x06, 0x20, 0x04, 0x7d, 0x0b,
-        0x20, 0x08, 0x54,
-        0x04, 0x40,
-          ...(cnt ? bumpGlobal(cnt.slowFills) : []),
-          ...psRet0,
-        0x0b,
+        /* 4. Overflow-free same-physical-page overlap rejection (skipped ONLY for
+         *    page_slice_copy_overlap, where caller uses memmove-safe memory.copy!). */
+        ...(allowOverlap ? [] : [
+          0x20, 0x04, 0x20, 0x06, 0x5a,
+          0x04, VAL_I64, 0x20, 0x04, 0x20, 0x06, 0x7d, 0x05, 0x20, 0x06, 0x20, 0x04, 0x7d, 0x0b,
+          0x20, 0x08, 0x54,
+          0x04, 0x40,
+            ...(cnt ? bumpGlobal(cnt.slowFills) : []),
+            ...psRet0,
+          0x0b,
+        ]),
         /* 5. Write [dOff, sOff] to private mem at out_offs_ptr and return n! */
         ...emitPrivPtr(3, 0), 0x20, 0x04, 0x37, ...encMemArg(0, privateMemIdx, 0n),
         ...emitPrivPtr(3, 8), 0x20, 0x06, 0x37, ...encMemArg(0, privateMemIdx, 0n),
@@ -2022,6 +2026,62 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
         0x20, 0x08, 0xa7, 0x0b,
       ];
       extraBodies.push({ locals: [{ count: 10, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
+    };
+    const emitPRead2 = () => {
+      const name = "page_slice_read2";
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, 0x00, 0x0b] });
+        return;
+      }
+      /* params: 0:src0_va(i64) 1:src1_va(i64) 2:max_bytes(i32) 3:out_offs_ptr(i32)
+       * locals: 4:s0Off 5:s0Span 6:s1Off 7:s1Span 8:n 9:vpn 10:entry 11:tlbR (i64), 12:valid (i32)
+       * Read-only streams are safe to alias on the same physical page (no overlap rejection). */
+      const emitRead = (vaLoc, offLoc, spanLoc) => [
+        0x42, ...encS64(pageSizeBig), 0x20, vaLoc, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, spanLoc,
+        0x20, vaLoc, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
+        0x20, 11, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
+        ...(isMem64 ? [] : [
+          ...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        ]),
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+        0x20, 9, 0x52,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.slowFills) : []),
+          ...psRet0,
+        0x0b,
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, vaLoc, 0x7c, 0x21, offLoc,
+      ];
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x02, 0x41, 0x00, 0x4c, 0x04, 0x40, ...psRet0, 0x0b,
+        ...emitSafepointCheck(psSpRet0),
+        ...emitFetchTlb(tlbRGlobalIdx, L.tlbReadBaseImport, 11, 12),
+        0x20, 12, 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 11, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
+        ...emitRead(0, 4, 5),
+        ...emitRead(1, 6, 7),
+        0x20, 0x05, 0x20, 0x07, 0x20, 0x05, 0x20, 0x07, 0x54, 0x1b, 0x21, 0x08,
+        0x20, 0x02, 0xad, 0x22, 0x05, 0x20, 0x08, 0x20, 0x05, 0x20, 0x08, 0x54, 0x1b, 0x21, 0x08,
+        ...(isMem64 ? [] : [
+          0x20, 0x04, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56,
+          0x04, 0x40, ...psRet0, 0x0b,
+          0x20, 0x06, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56,
+          0x04, 0x40, ...psRet0, 0x0b,
+        ]),
+        ...emitPrivPtr(3, 0), 0x20, 0x04, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...emitPrivPtr(3, 8), 0x20, 0x06, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...(cnt ? [...bumpGlobal(cnt.readHits), ...bumpGlobal(cnt.readHits)] : []),
+        ...psHitBump,
+        0x20, 0x08, 0xa7, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 8, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
     };
     const emitPRw3 = () => {
       const sp = RAW_PAGE_SLICE_SPECS.page_slice_rw3;
@@ -2237,7 +2297,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     for (const nm of rawImportFuncMap.values()) {
       if (nm === "page_slice_read") emitPSingle(false, nm);
       else if (nm === "page_slice_write") emitPSingle(true, nm);
-      else if (nm === "page_slice_rw") emitPRw();
+      else if (nm === "page_slice_read2") emitPRead2();
+      else if (nm === "page_slice_rw") emitPRwImpl(nm, false);
+      else if (nm === "page_slice_copy_overlap") emitPRwImpl(nm, true);
       else if (nm === "page_slice_rw3") emitPRw3();
       else if (nm === "preflight_read_span") emitPreflightSpan(false, nm);
       else if (nm === "preflight_write_span") emitPreflightSpan(true, nm);
