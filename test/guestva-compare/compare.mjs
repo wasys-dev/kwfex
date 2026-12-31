@@ -792,8 +792,10 @@ function parseZ2TraceOnQuarantine(root) {
 		};
 		const repeatStderr = readFileSync(findUniqueArtifactFile(root, `${arm}-repeat-stderr.txt`, "Z2"), "utf8");
 		const traceCallCount = (repeatStderr.match(/Z2_WINE_BLEND_CALL /g) ?? []).length;
-		if (traceCallCount !== 64) {
-			throw new Error(`Z2 repeated ${arm} trace-log count mismatch: actual=${traceCallCount} expected=64`);
+		// TRACE=1 logs all 4 warmups plus the 64 timed calls; this must match
+		// the already-validated 68 committed dispatches.
+		if (traceCallCount !== hostCommits) {
+			throw new Error(`Z2 repeated ${arm} trace-log count mismatch: actual=${traceCallCount} expected=${hostCommits}`);
 		}
 		repeated[arm].traceCallCount = traceCallCount;
 		const cowStats = cowResults?.[arm];
