@@ -172,6 +172,11 @@ const stats = {
   residentInstanceReuses: 0,
   residentInstanceEvictions: 0,
   reentrancyRejects: 0,
+  dispatchWallNs: 0n,
+  wasmExecNs: 0n,
+  instanceSetupNs: 0n,
+  diagnosticOverheadNs: 0n,
+  otherHostNs: 0n,
   tlbPrebinds: 0,
   tlbBindingCallbacks: 0,
   operationTlbBindingCallbacks: 0,
@@ -213,6 +218,16 @@ const guestAccessNames = new Set([
   'kwfex_gva_last_status_v1',
 ]);
 let active = null;
+
+// Call sites use this only for bind_tlb, the exported thunk, and unbind_tlb.
+function timedWasmExec(call) {
+  const started = process.hrtime.bigint();
+  try {
+    return call();
+  } finally {
+    if (active) active.wasmExecNs += process.hrtime.bigint() - started;
+  }
+}
 let layoutPrinted = false;
 
 function u64(value) {
@@ -385,7 +400,8 @@ function prebindCurrentTlb(body) {
     ? 'backing-memory-identity' : 'cpu-mode-or-multiprocessor');
   if (valid) stats.tlbValid++;
   else stats.tlbInvalid++;
-  body.exports.kwfex_inline_bind_tlb(readBase, writeBase, valid ? 1 : 0);
+  timedWasmExec(() =>
+    body.exports.kwfex_inline_bind_tlb(readBase, writeBase, valid ? 1 : 0));
   return valid;
 }
 
@@ -526,13 +542,14 @@ function instantiateOrReuse(kernel, memory, cpu) {
     residentInstance.privateMemory.buffer.byteLength ===
       residentInstance.privateSnapshot.byteLength;
   if (!sameIdentity && residentInstance) {
-    if (mode === 'd') residentInstance.body.exports.kwfex_inline_unbind_tlb();
+    if (mode === 'd') timedWasmExec(() =>
+      residentInstance.body.exports.kwfex_inline_unbind_tlb());
     residentInstance = null;
     stats.residentInstanceEvictions++;
   }
   if (!residentInstance) {
     const body = instantiateForDispatch(kernel, memory);
-    if (mode === 'd') body.exports.kwfex_inline_unbind_tlb();
+    if (mode === 'd') timedWasmExec(() => body.exports.kwfex_inline_unbind_tlb());
     const privateMemory = body.exports.memory;
     assert.ok(privateMemory instanceof WebAssembly.Memory,
       'resident module must export its private memory');
@@ -550,7 +567,7 @@ function instantiateOrReuse(kernel, memory, cpu) {
   }
 
   const cached = residentInstance;
-  if (mode === 'd') cached.body.exports.kwfex_inline_unbind_tlb();
+  if (mode === 'd') timedWasmExec(() => cached.body.exports.kwfex_inline_unbind_tlb());
   active.dLayout = cached.dLayout;
   const privateBytes = new Uint8Array(cached.privateMemory.buffer);
   assert.equal(privateBytes.byteLength, cached.privateSnapshot.byteLength,
@@ -745,20 +762,31 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const bindingCallbacksBefore = stats.tlbBindingCallbacks;
   const baseQueriesBefore = stats.tlbBaseQueries;
   const prebindsBefore = stats.tlbPrebinds;
+  const dispatchStarted = process.hrtime.bigint();
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
-    binding: null, smcWitness: null, outputSha256: null };
+    binding: null, smcWitness: null, outputSha256: null,
+    wasmExecNs: 0n, instanceSetupNs: 0n };
   let unbindTlb = null;
   try {
-    kernelExport('kwfex_gva_reset_v1', [cpu]);
-    stats.adapterResets++;
-    const layout = readLayout(kernel, memory);
-    if (!layoutPrinted) {
-      process.stderr.write(`KWFEX_INLINE_LAYOUT profile=${profile} ${JSON.stringify(layout)}\n`);
-      layoutPrinted = true;
+    let body;
+    const setupStarted = process.hrtime.bigint();
+    const setupWasmBefore = active.wasmExecNs;
+    try {
+      kernelExport('kwfex_gva_reset_v1', [cpu]);
+      stats.adapterResets++;
+      const layout = readLayout(kernel, memory);
+      if (!layoutPrinted) {
+        process.stderr.write(`KWFEX_INLINE_LAYOUT profile=${profile} ${JSON.stringify(layout)}\n`);
+        layoutPrinted = true;
+      }
+      body = instantiateOrReuse(kernel, memory, cpu);
+      body.exports.kwfex_guestva_reset_fault();
+      if (mode === 'd') body.exports.kwfex_inline_reset_stats();
+    } finally {
+      const setupElapsed = process.hrtime.bigint() - setupStarted;
+      const setupWasmElapsed = active.wasmExecNs - setupWasmBefore;
+      active.instanceSetupNs += setupElapsed - setupWasmElapsed;
     }
-    const body = instantiateOrReuse(kernel, memory, cpu);
-    body.exports.kwfex_guestva_reset_fault();
-    if (mode === 'd') body.exports.kwfex_inline_reset_stats();
     if (mode === 'd') {
       const bindTlb = body.exports.kwfex_inline_bind_tlb;
       unbindTlb = body.exports.kwfex_inline_unbind_tlb;
@@ -768,16 +796,21 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     }
     let status;
     if ((op >>> 0) === 1) {
-      status = body.exports.kwfex_ft_vk_cmd_copy_buffer(
+      status = timedWasmExec(() => body.exports.kwfex_ft_vk_cmd_copy_buffer(
         guestArgs[0], guestArgs[1], guestArgs[2], guestArgs[3],
-        guestArgs[4], guestArgs[5]);
+        guestArgs[4], guestArgs[5]));
     } else if ((op >>> 0) === 2) {
-      status = body.exports.kwfex_ft_vk_update_descriptor_sets(
-        address(a0), u32(a1), u32(a2), address(a3), address(a4));
+      status = timedWasmExec(() => body.exports.kwfex_ft_vk_update_descriptor_sets(
+        address(a0), u32(a1), u32(a2), address(a3), address(a4)));
     } else {
       stats.statusFailures++;
       return packed(3, 0);
     }
+    // This phase captures result copying and SHA-256, smoke/SMC witnesses,
+    // resolver accounting, and in-memory event construction. The final stderr
+    // serialization is outside the measured dispatch to avoid self-measuring
+    // the reporting write itself.
+    const diagnosticStarted = process.hrtime.bigint();
     const operationTlbBindingCallbacks =
       stats.tlbBindingCallbacks - bindingCallbacksBefore;
     const operationTlbBaseQueries = stats.tlbBaseQueries - baseQueriesBefore;
@@ -841,6 +874,13 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     if (dispatchStatus === 0)
       assert.match(outputSha256 ?? '', /^[0-9a-f]{64}$/,
         'successful guest output lacks a committed-byte digest');
+    const diagnosticBeforeUnbindNs = process.hrtime.bigint() - diagnosticStarted;
+    if (unbindTlb) {
+      const unbind = unbindTlb;
+      unbindTlb = null;
+      timedWasmExec(() => unbind());
+    }
+    const traceRecordStarted = process.hrtime.bigint();
     const event = {
       mode,
       profile,
@@ -882,11 +922,30 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       smc_witness: active.smcWitness,
     };
     dispatchEvents.push(event);
+    const diagnosticOverheadNs = diagnosticBeforeUnbindNs +
+      (process.hrtime.bigint() - traceRecordStarted);
+    const dispatchWallNs = process.hrtime.bigint() - dispatchStarted;
+    const otherHostNs = dispatchWallNs - active.wasmExecNs -
+      active.instanceSetupNs - diagnosticOverheadNs;
+    assert.ok(otherHostNs >= 0n,
+      `negative host phase residual: wall=${dispatchWallNs} wasm=${active.wasmExecNs} setup=${active.instanceSetupNs} diagnostic=${diagnosticOverheadNs}`);
+    stats.dispatchWallNs += dispatchWallNs;
+    stats.wasmExecNs += active.wasmExecNs;
+    stats.instanceSetupNs += active.instanceSetupNs;
+    stats.diagnosticOverheadNs += diagnosticOverheadNs;
+    stats.otherHostNs += otherHostNs;
+    Object.assign(event, {
+      dispatch_wall_ns: dispatchWallNs.toString(),
+      wasm_exec_ns: active.wasmExecNs.toString(),
+      instance_setup_ns: active.instanceSetupNs.toString(),
+      diagnostic_overhead_ns: diagnosticOverheadNs.toString(),
+      other_host_ns: otherHostNs.toString(),
+    });
     process.stderr.write(`KWFEX_INLINE_DISPATCH ${JSON.stringify(event)}\n`);
     return result;
   } finally {
     try {
-      if (unbindTlb) unbindTlb();
+      if (unbindTlb) timedWasmExec(() => unbindTlb());
     } finally {
       active = null;
     }
