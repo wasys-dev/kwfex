@@ -66,9 +66,9 @@ jobs:
             "sha256:2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8" \
             "$RUNNER_TEMP/guestva-current-z2"
           download_pinned \
-            "53022977726" "18353642976" \
-            "kwemu-inline-c-d-911099ebd5f89b81d2d9ecc373db59d20b51ca3d" \
-            "sha256:631334bf9d877d87ca607c8f83b540a30234f5983715b36b68a74a0c4bae8b45" \
+            "53039056673" "18360538357" \
+            "kwemu-inline-c-d-649efd44d8b16d01bc47c98b3bc077574671b28a" \
+            "sha256:f62c20571a618d6f575d385b2b60b496c244e31e6bf4dde23645419dc1c677fb" \
             "$RUNNER_TEMP/guestva-pinned-c2"
           download_pinned \
             "53034895889" "18358656661" \
@@ -117,9 +117,9 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18359141850" \
             --jq 'select(.size_in_bytes == 887209 and .digest == "sha256:b877101b7eb70413cb065e1c42d0e40d3da824aa42cc9d166892e7559ee35bb2" and .workflow_run.id == 53036379689 and .workflow_run.head_sha == "0bd4d5a7491140413c998341feaee4b41554882f") | .id' \
             | grep -Fx '18359141850'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18353642976" \
-            --jq 'select(.size_in_bytes == 16306566 and .digest == "sha256:631334bf9d877d87ca607c8f83b540a30234f5983715b36b68a74a0c4bae8b45" and .workflow_run.id == 53022977726 and .workflow_run.head_sha == "911099ebd5f89b81d2d9ecc373db59d20b51ca3d") | .id' \
-            | grep -Fx '18353642976'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18360538357" \
+            --jq 'select(.size_in_bytes == 16332650 and .digest == "sha256:f62c20571a618d6f575d385b2b60b496c244e31e6bf4dde23645419dc1c677fb" and .workflow_run.id == 53039056673 and .workflow_run.head_sha == "649efd44d8b16d01bc47c98b3bc077574671b28a") | .id' \
+            | grep -Fx '18360538357'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18358071311" \
             --jq 'select(.size_in_bytes == 15549 and .digest == "sha256:1c3dc2af78834e8551dd869dac4eef6172eda250de60415d21d9ff4ab2a2ef89" and .workflow_run.id == 53032554997 and .workflow_run.head_sha == "19f4c9bdef7b9f4bf54ab3147f5259fe9f128d7b") | .id' \
             | grep -Fx '18358071311'
@@ -137,6 +137,10 @@ jobs:
           [[ "${#c2_c11_reports[@]}" -eq 1 ]]
           test -s "${c2_c11_reports[0]}"
           echo "C2_C11_ATOMICS_PATH=${c2_c11_reports[0]}" >> "$GITHUB_ENV"
+          mapfile -t c2_real_lib_lto_reports < <(find "$RUNNER_TEMP/guestva-pinned-c2" -type f -name real-lib-lto-live.json -print)
+          [[ "${#c2_real_lib_lto_reports[@]}" -eq 1 ]]
+          test -s "${c2_real_lib_lto_reports[0]}"
+          echo "C2_REAL_LIB_LTO_PATH=${c2_real_lib_lto_reports[0]}" >> "$GITHUB_ENV"
           mapfile -t c1_reports < <(find "$RUNNER_TEMP/guestva-pinned-c1" -type f -name provenance-report.json -print)
           [[ "${#c1_reports[@]}" -eq 1 ]]
           test -s "${c1_reports[0]}"
@@ -306,6 +310,20 @@ jobs:
           ' test/guestva-compare/c2-c11-atomics-live.schema.json
           jq -e '
             ."$schema" == "https://json-schema.org/draft/2020-12/schema" and
+            .properties.schema.const == "kwfex-live-real-lib-lto-compare-v1" and
+            .properties.liveLinuxIntegration.const == true and
+            .properties.traceMode.const == 0 and .properties.zeroCopy.const == true and
+            .properties.sourceLicense.const == "MIT" and
+            .properties.pairs.minItems == 2 and .properties.pairs.maxItems == 2 and
+            ."$defs".profilePair.properties.inputBytes.const == 65536 and
+            ."$defs".profilePair.properties.rounds.const == 64 and
+            ."$defs".profilePair.properties.cleanHalts.const == 2 and
+            ."$defs".profilePair.properties.operationGuestVaImports.const == 0 and
+            ."$defs".profilePair.properties.operationTlbBindingCallbacks.const == 0 and
+            ."$defs".profilePair.properties.operationTlbBaseQueries.const == 0
+          ' test/guestva-compare/c2-real-lib-lto-live.schema.json
+          jq -e '
+            ."$schema" == "https://json-schema.org/draft/2020-12/schema" and
             .properties.schema.const == "z2.abi10.live_wine_multiop.summary.v4" and
             .properties.startupPerOp.type == "object" and
             .properties.probePerOp.required == ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32"] and
@@ -380,6 +398,7 @@ jobs:
             --c2-trace "$C2_TRACE_PATH" \
             --c2-artifact-dir "$RUNNER_TEMP/guestva-pinned-c2" \
             --c2-c11-atomics-json "$C2_C11_ATOMICS_PATH" \
+            --c2-real-lib-lto-json "$C2_REAL_LIB_LTO_PATH" \
             --c2-group-e-dir "$RUNNER_TEMP/guestva-pinned-c2" \
             --c1-frontend-dir "$RUNNER_TEMP/guestva-pinned-c1" \
             --c1-atomic-preflight-log "$C1_ATOMIC_PREFLIGHT_LOG" \
@@ -395,6 +414,12 @@ jobs:
             --out "$RUNNER_TEMP/guestva-compare-report/report.json" \
             "${optional_import_args[@]}"
           jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
+          jq -e '
+            .c2RealLibLto.status == "pinned_live_abi10_linux" and
+            .c2RealLibLto.liveLinuxIntegration == true and
+            .c2RealLibLto.comparisonScope == "C2 real MIT C library LTO vs stock_kwemu" and
+            (.c2RealLibLto.profiles | length) == 2
+          ' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -r '
             "# GuestVA comparison",
             "",
@@ -456,6 +481,10 @@ jobs:
             "",
             "C2 live C11 atomics: status=\(.c2C11AtomicsLive.status), liveLinuxIntegration=\(.c2C11AtomicsLive.liveLinuxIntegration), pinnedArtifact=\(.c2C11AtomicsLive.pinnedArtifact.artifactId // .c2C11AtomicsLive.currentPinnedArtifactId), UP64/UP32 profiles=\(.c2C11AtomicsLive.profiles | length), operationsPerProfile=\(.c2C11AtomicsLive.operationsPerProfile); absent or invalid reports remain pending.",
             (.c2C11AtomicsLive.profiles[]? | "C2 live C11 \(.profile): width=\(.width), ops=\(.operations), warm imports/callbacks/base queries=\(.warm.guestVaImports)/\(.warm.tlbCallbacks)/\(.warm.tlbBaseQueries), RO/code-flag mutated=\(.failures.readOnlyMutated)/\(.failures.codeFlagMutated), unmapped/misaligned traps=\(.failures.unmappedTrap)/\(.failures.misalignedTrap), cleanHalt=\(.cleanHalt)"),
+            "C2 live real-library LTO: status=\(.c2RealLibLto.status), liveLinuxIntegration=\(.c2RealLibLto.liveLinuxIntegration), classification=\(.c2RealLibLto.classification), pinnedArtifact=\(.c2RealLibLto.pinnedArtifact.artifactId // .c2RealLibLto.currentPinnedArtifactId), cleanHalts=\(.c2RealLibLto.cleanHalts); scope=\(.c2RealLibLto.comparisonScope) (shared MIT C CRC32 plus Adler-32, 64 KiB × 64 rounds vs stock_kwemu; separate from Group E and Wine).",
+            "| Profile | Output SHA-256 | Stock ns | Inline ns | Stock/inline | Inline Wasm ns | Warm imports/callbacks/base queries | Page-slice hits/misses | Mutations | Clean halts |",
+            "| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |",
+            (.c2RealLibLto.profiles[]? | "| \(.profile) | \(.outputSha256) | \(.stockElapsedNs) | \(.inlineElapsedNs) | \(.stockOverInline)x | \(.inlineWasmExecNs) | \(.operationGuestVaImports)/\(.operationTlbBindingCallbacks)/\(.operationTlbBaseQueries) | \(.pageSliceHits)/\(.pageSliceMisses) | \(.readOnlyMutated)/\(.codeFlagMutated) | \(.cleanHalts) |"),
             "Z2 multi-op phase attribution: producerSchema=\(.z2MultiOpPhaseAttribution.producerSchema // \"not pinned\"), status=\(.z2MultiOpPhaseAttribution.status), liveLinuxIntegration=\(.z2MultiOpPhaseAttribution.liveLinuxIntegration), pinnedArtifact=\(.z2MultiOpPhaseAttribution.pinnedArtifact.artifactId // .z2MultiOpPhaseAttribution.currentPinnedArtifactId), startup entries=\(.z2MultiOpPhaseAttribution.startupPerOp | keys | length), process-init entries=\(.z2MultiOpPhaseAttribution.processInitPerOp | keys | length), probe entries=\(.z2MultiOpPhaseAttribution.probePerOp | keys | length); all phases are separately attributed.",
             (.z2MultiOpPhaseAttribution.probePerOp | to_entries[]? | select(.value.commits != null) | "Z2 probe commits \(.key)=\(.value.commits)"),
             "Z2 probe copy_rect_32 size attribution: \(.z2MultiOpPhaseAttribution.copyRect32Sizes // \"not emitted by v4\")",

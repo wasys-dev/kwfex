@@ -14,6 +14,7 @@ const outPath = resolve(args.get("--out") ?? "");
 const c2TracePath = args.has("--c2-trace") ? resolve(args.get("--c2-trace")) : null;
 const c2ArtifactDir = args.has("--c2-artifact-dir") ? resolve(args.get("--c2-artifact-dir")) : null;
 const c2C11AtomicsJsonPath = args.has("--c2-c11-atomics-json") ? resolve(args.get("--c2-c11-atomics-json")) : null;
+const c2RealLibLtoJsonPath = args.has("--c2-real-lib-lto-json") ? resolve(args.get("--c2-real-lib-lto-json")) : null;
 const c2GroupEArtifactDir = args.has("--c2-group-e-dir") ? resolve(args.get("--c2-group-e-dir")) : null;
 const c1FrontendDir = args.has("--c1-frontend-dir") ? resolve(args.get("--c1-frontend-dir")) : null;
 const c1AtomicPreflightLogPath = args.has("--c1-atomic-preflight-log") ? resolve(args.get("--c1-atomic-preflight-log")) : null;
@@ -30,8 +31,8 @@ const z3RealLibsSummaryLogPath = args.has("--z3-real-libs-summary-log") ? resolv
 const z3CrosspageWriteAtomicityLogPath = args.has("--z3-crosspage-write-atomicity-log") ? resolve(args.get("--z3-crosspage-write-atomicity-log")) : null;
 const z3AdditionalSuiteMarkersLogPath = args.has("--z3-additional-suite-markers-log") ? resolve(args.get("--z3-additional-suite-markers-log")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
-if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--c1-atomic-preflight-log", "--z2-live-wine-dir", "--z2-multiop-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--h3-century-ui-log", "--c2-trace", "--c2-artifact-dir", "--z3-real-libs-summary-log", "--z3-crosspage-write-atomicity-log", "--z3-additional-suite-markers-log"].every((key) => args.has(key))) {
-	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --c1-atomic-preflight-log FILE --z2-live-wine-dir DIR --z2-multiop-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --h3-century-ui-log FILE --c2-trace FILE --c2-artifact-dir DIR --z3-real-libs-summary-log FILE --z3-crosspage-write-atomicity-log FILE --out FILE [--candidate-manifest FILE]");
+if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--c1-atomic-preflight-log", "--z2-live-wine-dir", "--z2-multiop-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--h3-century-ui-log", "--c2-trace", "--c2-artifact-dir", "--c2-real-lib-lto-json", "--z3-real-libs-summary-log", "--z3-crosspage-write-atomicity-log", "--z3-additional-suite-markers-log"].every((key) => args.has(key))) {
+	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --c1-atomic-preflight-log FILE --z2-live-wine-dir DIR --z2-multiop-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --h3-century-ui-log FILE --c2-trace FILE --c2-artifact-dir DIR --c2-real-lib-lto-json FILE --z3-real-libs-summary-log FILE --z3-crosspage-write-atomicity-log FILE --out FILE [--candidate-manifest FILE]");
 }
 
 const LIVE_BASELINES = [
@@ -73,13 +74,13 @@ const LATEST_Z2_LIVE = {
 
 const C2_PINNED_TRACE = {
 	owner: "C2",
-	commit: "911099ebd5f89b81d2d9ecc373db59d20b51ca3d",
-	runId: "53022977726",
-	jobId: "164180464170",
-	artifactId: "18353642976",
-	artifactName: "kwemu-inline-c-d-911099ebd5f89b81d2d9ecc373db59d20b51ca3d",
-	zipBytes: 16306566,
-	zipSha256: "631334bf9d877d87ca607c8f83b540a30234f5983715b36b68a74a0c4bae8b45",
+	commit: "649efd44d8b16d01bc47c98b3bc077574671b28a",
+	runId: "53039056673",
+	jobId: "164233734492",
+	artifactId: "18360538357",
+	artifactName: "kwemu-inline-c-d-649efd44d8b16d01bc47c98b3bc077574671b28a",
+	zipBytes: 16332650,
+	zipSha256: "f62c20571a618d6f575d385b2b60b496c244e31e6bf4dde23645419dc1c677fb",
 };
 
 const C1_MARKED_FRONTEND = {
@@ -404,6 +405,88 @@ function parseC2C11AtomicsLive(report, pinnedArtifact = null) {
 		} : null,
 		c1Artifact: report.c1Artifact,
 		profiles,
+	};
+}
+
+function validateC2RealLibLto(report, pinnedArtifact = null) {
+	const expectedProfiles = ["up64", "up32"];
+	if (report?.schema !== "kwfex-live-real-lib-lto-compare-v1" ||
+		report.liveLinuxIntegration !== true || report.traceMode !== 0 || report.zeroCopy !== true ||
+		report.sourceLicense !== "MIT" ||
+		report.algorithm !== "shared C CRC32 plus Adler-32 over 64 KiB, 64 measured rounds" ||
+		!Array.isArray(report.pairs) || report.pairs.length !== expectedProfiles.length) {
+		throw new Error(`C2 live real-library LTO schema/provenance mismatch: ${JSON.stringify({ schema: report?.schema, liveLinuxIntegration: report?.liveLinuxIntegration, traceMode: report?.traceMode, zeroCopy: report?.zeroCopy, sourceLicense: report?.sourceLicense, pairCount: report?.pairs?.length })}`);
+	}
+	const byProfile = new Map();
+	for (const pair of report.pairs) {
+		if (!pair || !expectedProfiles.includes(pair.profile) || byProfile.has(pair.profile)) {
+			throw new Error(`C2 live real-library LTO profile is missing, unknown, or duplicated: ${JSON.stringify(pair)}`);
+		}
+		byProfile.set(pair.profile, pair);
+	}
+	const profiles = expectedProfiles.map((profileName) => {
+		const pair = byProfile.get(profileName);
+		if (!pair || pair.algorithm !== "shared-C-CRC32-Adler32" || pair.inputBytes !== 65536 ||
+			pair.rounds !== 64 || pair.outputBytes !== 65536 || !shaPattern.test(pair.outputSha256 ?? "")) {
+			throw new Error(`C2 live real-library LTO ${profileName} workload or output parity contract mismatch: ${JSON.stringify(pair)}`);
+		}
+		const stockElapsedNs = traceInteger(pair.stockElapsedNs, `C2 real-library LTO ${profileName}.stockElapsedNs`);
+		const inlineElapsedNs = traceInteger(pair.inlineElapsedNs, `C2 real-library LTO ${profileName}.inlineElapsedNs`);
+		const inlineWasmExecNs = traceInteger(pair.inlineWasmExecNs, `C2 real-library LTO ${profileName}.inlineWasmExecNs`);
+		const expectedRatio = stockElapsedNs / inlineElapsedNs;
+		const reportedRatio = pair.stockOverInline;
+		const pageSliceHits = traceInteger(pair.pageSliceHits, `C2 real-library LTO ${profileName}.pageSliceHits`);
+		const pageSliceMisses = traceInteger(pair.pageSliceMisses, `C2 real-library LTO ${profileName}.pageSliceMisses`);
+		const operationGuestVaImports = traceInteger(pair.operationGuestVaImports, `C2 real-library LTO ${profileName}.operationGuestVaImports`);
+		const totalGuestVaImports = traceInteger(pair.totalGuestVaImports, `C2 real-library LTO ${profileName}.totalGuestVaImports`);
+		const operationTlbBindingCallbacks = traceInteger(pair.operationTlbBindingCallbacks, `C2 real-library LTO ${profileName}.operationTlbBindingCallbacks`);
+		const operationTlbBaseQueries = traceInteger(pair.operationTlbBaseQueries, `C2 real-library LTO ${profileName}.operationTlbBaseQueries`);
+		const residentInstanceCreates = traceInteger(pair.residentInstanceCreates, `C2 real-library LTO ${profileName}.residentInstanceCreates`);
+		const residentInstanceReuses = traceInteger(pair.residentInstanceReuses, `C2 real-library LTO ${profileName}.residentInstanceReuses`);
+		const readOnlyMutated = traceInteger(pair.readOnlyMutated, `C2 real-library LTO ${profileName}.readOnlyMutated`);
+		const codeFlagMutated = traceInteger(pair.codeFlagMutated, `C2 real-library LTO ${profileName}.codeFlagMutated`);
+		if (stockElapsedNs <= 0 || inlineElapsedNs <= 0 || inlineWasmExecNs <= 0 || inlineWasmExecNs > inlineElapsedNs ||
+			typeof reportedRatio !== "number" || !Number.isFinite(reportedRatio) || reportedRatio <= 0 || Math.abs(reportedRatio - expectedRatio) > 1e-12 ||
+			pageSliceHits <= 0 || pageSliceMisses !== 0 || operationGuestVaImports !== 0 ||
+			operationTlbBindingCallbacks !== 0 || operationTlbBaseQueries !== 0 ||
+			residentInstanceCreates !== 1 || residentInstanceReuses !== 3 ||
+			readOnlyMutated !== 0 || codeFlagMutated !== 0 || pair.cleanHalts !== 2) {
+			throw new Error(`C2 live real-library LTO ${profileName} counters, ratio, mutation, or halt contract mismatch: ${JSON.stringify({
+				stockElapsedNs, inlineElapsedNs, inlineWasmExecNs, reportedRatio, expectedRatio,
+				pageSliceHits, pageSliceMisses, operationGuestVaImports, totalGuestVaImports,
+				operationTlbBindingCallbacks, operationTlbBaseQueries, residentInstanceCreates,
+				residentInstanceReuses, readOnlyMutated, codeFlagMutated, cleanHalts: pair.cleanHalts,
+			})}`);
+		}
+		return {
+			profile: profileName.toUpperCase(), algorithm: pair.algorithm,
+			inputBytes: pair.inputBytes, rounds: pair.rounds, outputBytes: pair.outputBytes,
+			outputSha256: pair.outputSha256, stockElapsedNs, inlineElapsedNs,
+			stockOverInline: reportedRatio, inlineWasmExecNs, pageSliceHits, pageSliceMisses,
+			operationGuestVaImports, totalGuestVaImports, operationTlbBindingCallbacks,
+			operationTlbBaseQueries, residentInstanceCreates, residentInstanceReuses,
+			readOnlyMutated, codeFlagMutated, cleanHalts: pair.cleanHalts,
+		};
+	});
+	if (new Set(profiles.map((profile) => profile.outputSha256)).size !== 1) {
+		throw new Error(`C2 live real-library LTO UP64/UP32 output digest mismatch: ${JSON.stringify(profiles.map(({ profile, outputSha256 }) => ({ profile, outputSha256 })))}`);
+	}
+	return {
+		schema: "c3.c2-real-lib-lto-live-import.v1",
+		producerSchema: report.schema,
+		status: pinnedArtifact ? "pinned_live_abi10_linux" : "validated_optional_unpinned",
+		liveLinuxIntegration: true,
+		classification: "live_abi10_linux_real_mit_c_library_lto",
+		comparisonScope: "C2 real MIT C library LTO vs stock_kwemu",
+		scopeCaveat: "shared C CRC32 plus Adler-32 over 64 KiB, 64 measured rounds; not Wine or whole-application performance",
+		pinnedArtifact: pinnedArtifact ? {
+			owner: pinnedArtifact.owner, commit: pinnedArtifact.commit, runId: pinnedArtifact.runId,
+			jobId: pinnedArtifact.jobId, artifactId: pinnedArtifact.artifactId,
+			artifactName: pinnedArtifact.artifactName, zipBytes: pinnedArtifact.zipBytes,
+			zipSha256: pinnedArtifact.zipSha256,
+		} : null,
+		profiles,
+		cleanHalts: profiles.reduce((total, pair) => total + pair.cleanHalts, 0),
 	};
 }
 
@@ -2870,13 +2953,15 @@ function parseH3MultisizeCeiling(root) {
 	const simdAudit = parseJson(auditPath);
 	const simdAuditSha256 = createHash("sha256").update(readFileSync(auditPath)).digest("hex");
 	const expectedSimdOps = {
-		v128_any: 3856, extract_lane: 0, replace_lane: 0, v128_load: 396, v128_store: 323,
-		i16x8_mul: 219, u8x16_narrow: 83, i8x16_shuffle: 172, i8x16_swizzle: 9, v128_bitselect: 31,
+		v128_any: 4231, extract_lane: 0, replace_lane: 0, v128_load: 417, v128_store: 423,
+		load32_zero: 36, load64_zero: 2, store64_lane: 2,
+		i16x8_mul: 235, u8x16_narrow: 89, i8x16_shuffle: 182, i8x16_swizzle: 9, v128_bitselect: 31,
 	};
 	const simdAuditMismatches = Object.fromEntries(Object.entries(expectedSimdOps)
 		.filter(([name, expected]) => simdAudit?.ops?.[name] !== expected)
 		.map(([name, expected]) => [name, { actual: simdAudit?.ops?.[name] ?? null, expected }]));
 	if (simdAudit.schema !== "kwfex.multi-z3e-simd-audit.v1" ||
+		simdAuditSha256 !== "236c3fdb44be578d1c12b978ccb5a3785f7190adcbf249ab13111c3511223303" ||
 		Object.keys(simdAuditMismatches).length > 0 || !Array.isArray(simdAudit.ops?.top15)) {
 		throw new Error(`H3 unified SIMD instruction audit differs from the pinned WAT report: ${JSON.stringify({
 			schema: simdAudit.schema, sha256: simdAuditSha256,
@@ -3153,11 +3238,11 @@ function importC2Trace(trace, { artifactHalts = [], provenance = null } = {}) {
 	if (trace?.schema !== "kwfex-c-vs-d-live-trace/v1" || trace?.pins?.unkernel !== "242405bba3ba617b63044c03e6d7d8ce53bf82f1") {
 		throw new Error("C2 trace schema or ABI 10 unkernel pin mismatch");
 	}
-	if (provenance && (provenance.commit !== "911099ebd5f89b81d2d9ecc373db59d20b51ca3d" ||
-		provenance.runId !== "53022977726" || provenance.artifactId !== "18353642976" ||
-		provenance.artifactName !== "kwemu-inline-c-d-911099ebd5f89b81d2d9ecc373db59d20b51ca3d" ||
-		provenance.zipBytes !== 16306566 ||
-		provenance.zipSha256 !== "631334bf9d877d87ca607c8f83b540a30234f5983715b36b68a74a0c4bae8b45")) {
+	if (provenance && (provenance.commit !== C2_PINNED_TRACE.commit ||
+		provenance.runId !== C2_PINNED_TRACE.runId || provenance.artifactId !== C2_PINNED_TRACE.artifactId ||
+		provenance.artifactName !== C2_PINNED_TRACE.artifactName ||
+		provenance.zipBytes !== C2_PINNED_TRACE.zipBytes ||
+		provenance.zipSha256 !== C2_PINNED_TRACE.zipSha256)) {
 		throw new Error("C2 pinned artifact provenance mismatch");
 	}
 	if (!Array.isArray(trace.profiles) || trace.profiles.length !== 2 ||
@@ -3976,6 +4061,60 @@ if (candidateContractSelfTest) {
 	if (c2C11UnexpectedlyAccepted.length) {
 		throw new Error(`C2 live C11 atomics importer accepted invalid cases: ${c2C11UnexpectedlyAccepted.join(", ")}`);
 	}
+	const c2RealLibLtoFixture = () => ({
+		schema: "kwfex-live-real-lib-lto-compare-v1",
+		liveLinuxIntegration: true,
+		traceMode: 0,
+		zeroCopy: true,
+		sourceLicense: "MIT",
+		algorithm: "shared C CRC32 plus Adler-32 over 64 KiB, 64 measured rounds",
+		pairs: ["up64", "up32"].map((profile) => ({
+			profile, algorithm: "shared-C-CRC32-Adler32", inputBytes: 65536, rounds: 64, outputBytes: 65536,
+			outputSha256: "a".repeat(64), stockElapsedNs: "400", inlineElapsedNs: "100", stockOverInline: 4,
+			inlineWasmExecNs: "80", pageSliceHits: "4", pageSliceMisses: "0",
+			operationGuestVaImports: 0, totalGuestVaImports: 36,
+			operationTlbBindingCallbacks: 0, operationTlbBaseQueries: 0,
+			residentInstanceCreates: 1, residentInstanceReuses: 3,
+			readOnlyMutated: 0, codeFlagMutated: 0, cleanHalts: 2,
+		})),
+	});
+	const c2RealLibLtoPinnedFixture = validateC2RealLibLto(c2RealLibLtoFixture(), {
+		owner: "C2", commit: "c2-lto-self-test", runId: "c2-lto-run-self-test", jobId: "c2-lto-job-self-test",
+		artifactId: "c2-lto-artifact-self-test", artifactName: "c2-lto-self-test",
+		zipBytes: 1, zipSha256: `sha256:${"d".repeat(64)}`,
+	});
+	if (c2RealLibLtoPinnedFixture.status !== "pinned_live_abi10_linux" ||
+		c2RealLibLtoPinnedFixture.profiles.length !== 2 ||
+		c2RealLibLtoPinnedFixture.profiles.some((profile) => profile.stockOverInline !== 4 || profile.cleanHalts !== 2) ||
+		!c2RealLibLtoPinnedFixture.comparisonScope.includes("stock_kwemu")) {
+		throw new Error("C2 live real-library LTO positive importer fixture failed");
+	}
+	const c2RealLibLtoNegativeMutations = [
+		["non-live evidence", (value) => { value.liveLinuxIntegration = false; }],
+		["nonzero trace mode", (value) => { value.traceMode = 1; }],
+		["non-zero-copy path", (value) => { value.zeroCopy = false; }],
+		["non-MIT source", (value) => { value.sourceLicense = "GPL"; }],
+		["GuestVA imports", (value) => { value.pairs[0].operationGuestVaImports = 1; }],
+		["TLB callbacks", (value) => { value.pairs[1].operationTlbBindingCallbacks = 1; }],
+		["TLB base queries", (value) => { value.pairs[0].operationTlbBaseQueries = 1; }],
+		["page-slice miss", (value) => { value.pairs[0].pageSliceMisses = "1"; }],
+		["read-only mutation", (value) => { value.pairs[1].readOnlyMutated = 1; }],
+		["code-flag mutation", (value) => { value.pairs[0].codeFlagMutated = 1; }],
+		["incorrect raw ratio", (value) => { value.pairs[1].stockOverInline = 3; }],
+		["string ratio", (value) => { value.pairs[0].stockOverInline = "4"; }],
+		["cross-width digest mismatch", (value) => { value.pairs[1].outputSha256 = "b".repeat(64); }],
+		["unclean halt", (value) => { value.pairs[0].cleanHalts = 1; }],
+		["duplicate profile", (value) => { value.pairs[1].profile = "up64"; }],
+	];
+	const c2RealLibLtoUnexpectedlyAccepted = c2RealLibLtoNegativeMutations.filter(([, mutate]) => {
+		const invalid = c2RealLibLtoFixture();
+		mutate(invalid);
+		try { validateC2RealLibLto(invalid, { artifactId: "negative-self-test" }); return true; }
+		catch { return false; }
+	}).map(([name]) => name);
+	if (c2RealLibLtoUnexpectedlyAccepted.length) {
+		throw new Error(`C2 real-library LTO importer accepted invalid cases: ${c2RealLibLtoUnexpectedlyAccepted.join(", ")}`);
+	}
 	const z2MultiOpV4Fixture = () => ({
 		schema: "z2.abi10.live_wine_multiop.summary.v4",
 		policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
@@ -4158,6 +4297,7 @@ if (candidateContractSelfTest) {
 	console.log("GUESTVA_PROTON_MODE_D_CONTRACT_PASS splitCounters=required legacyLiteralZero=rejected manualSimdSeparateFromLlvmAuto=1 producerRepeatPaths=stock.s64,s256-optimized.z64,z256 negativeCases=" + protonRejectedCases.length);
 	console.log("GUESTVA_C1_C11_ATOMICS_CONTRACT_PASS ops=18 variants=up64,up64_shared,up32,up32_shared imports=12 bytes_mutated=0 shared_0xfe=1 unshared_0xfe=0 liveLinuxIntegration=false z3Ops=18 z3Checks=60");
 	console.log(`GUESTVA_C2_C11_ATOMICS_IMPORT_PASS profiles=${c2C11PinnedFixture.profiles.length} opsPerProfile=18 zeroWarmImportsCallbacksBaseQueries=1 faults=ro,code_flag,unmapped,misaligned halt0=1 pinnedMatrixFlip=1 negativeCases=${c2C11NegativeMutations.length}`);
+	console.log(`GUESTVA_C2_REAL_LIB_LTO_IMPORT_PASS profiles=${c2RealLibLtoPinnedFixture.profiles.length} scope=stock_kwemu_vs_live_abi10_inline_D cleanHalts=4 zeroWarmImportsCallbacksBaseQueries=1 MIT=1 negativeCases=${c2RealLibLtoNegativeMutations.length}`);
 	console.log("GUESTVA_Z2_MULTIOP_PHASE_IMPORT_PASS v4=compatible v5=startup+processInit+probe bannerLines=28 rows=22 ops=11 startupReuses=32 processInitReuses=6 probeReuses=1830 totalReuses=1868 copyRect32=272 gradientRect32=272 blend565=136 blend555=136 copyRect32Sizes=136,136 rejectedMissingBlend32=1 rejectedStretchDrift=1 rejectedCopySizeDrift=1 rejected32x32ProbeLeak=1 rejectedUnexpectedV4Op=1 pinnedV5Artifact=18357967012");
 	console.log("GUESTVA_CAPABILITY_MATRIX_CONTRACT_PASS rows=7 c1_atomic_preflight_kernels=6 structural_only=1");
 	console.log("GUESTVA_Z3_REAL_LIBS_SCHEMA_COMPAT_PASS v2=8/116 v3=10/140 extendedFamilies=bc3,lz77");
@@ -4188,6 +4328,22 @@ const c2C11AtomicsLive = c2C11AtomicsParsed ?? {
 	operationsPerProfile: 18,
 	profiles: [],
 };
+const c2RealLibLtoPathIsPinned = c2RealLibLtoJsonPath && c2ArtifactDir &&
+	(c2RealLibLtoJsonPath.startsWith(`${c2ArtifactDir}/`) || c2RealLibLtoJsonPath === c2ArtifactDir);
+const c2RealLibLtoParsed = c2RealLibLtoJsonPath
+	? validateC2RealLibLto(parseJson(c2RealLibLtoJsonPath), c2RealLibLtoPathIsPinned ? C2_PINNED_TRACE : null)
+	: null;
+const c2RealLibLto = c2RealLibLtoParsed ?? {
+	schema: "c3.c2-real-lib-lto-live-import.v1",
+	status: "not_pinned",
+	liveLinuxIntegration: false,
+	classification: "optional_evidence_absent",
+	comparisonScope: "C2 real MIT C library LTO vs stock_kwemu",
+	scopeCaveat: "no validated live C2 real-library LTO report was imported",
+	currentPinnedArtifactId: C2_PINNED_TRACE.artifactId,
+	profiles: [],
+	cleanHalts: 0,
+};
 const c2QuietResidentTiming = c2ArtifactDir ? parseC2QuietResidentTiming(c2ArtifactDir) : null;
 const c2GroupELive = c2GroupEArtifactDir ? parseC2GroupEArtifact(c2GroupEArtifactDir) : {
 	schema: "c3.c2-group-e-live-import/v1",
@@ -4198,7 +4354,7 @@ const c2GroupELive = c2GroupEArtifactDir ? parseC2GroupEArtifact(c2GroupEArtifac
 	scopeCaveat: "not stock kwemu or Wine speedup",
 	profileCount: 0,
 	cleanHalts: 0,
-	pendingProducer: { runId: "53022977726", commit: "911099ebd5f89b81d2d9ecc373db59d20b51ca3d", artifactId: "18353642976", state: "pinned_C2_artifact_contains_Group_E_report" },
+	pendingProducer: { runId: C2_PINNED_TRACE.runId, commit: C2_PINNED_TRACE.commit, artifactId: C2_PINNED_TRACE.artifactId, state: "pinned_C2_artifact_contains_Group_E_report" },
 	profiles: [],
 };
 const c1AtomicWinePreflight = parseC1AtomicWinePreflight(c1AtomicPreflightLogPath);
@@ -4251,6 +4407,7 @@ const report = {
 	latestZ2Post155Live: z2Current ? { liveLinuxIntegration: true, artifact: LATEST_Z2_LIVE, ...z2Current } : null,
 	c2TraceImport,
 	c2C11AtomicsLive,
+	c2RealLibLto,
 	c2QuietResidentTiming,
 	c2GroupELive,
 	c1MarkedFrontend,
@@ -4313,6 +4470,8 @@ if (c2C11AtomicsLive.status === "pinned_live_abi10_linux") {
 }
 console.log(`GUESTVA_C2_GROUP_E_LIVE status=${c2GroupELive.status ?? "accepted"} liveLinuxIntegration=${c2GroupELive.liveLinuxIntegration} classification=${c2GroupELive.classification} comparisonScope=${JSON.stringify(c2GroupELive.comparisonScope)} scopeCaveat=${JSON.stringify(c2GroupELive.scopeCaveat)} profiles=${c2GroupELive.profileCount} cleanHalts=${c2GroupELive.cleanHalts}`);
 for (const profile of c2GroupELive.profiles) console.log(`GUESTVA_C2_GROUP_E_PROFILE profile=${profile.profile} rounds=${profile.rounds} bytesPerRound=${profile.bytesPerRound} contiguousPages=${profile.contiguousPages} sha256=${profile.sha256} checkedOverInlineWall=${profile.checkedOverInlineWall}x checkedOverInlineWasm=${profile.checkedOverInlineWasm}x D_guestVaImports=${profile.arms.d.operationGuestVaImports} D_tlbBindingCallbacks=${profile.arms.d.operationTlbBindingCallbacks} D_tlbBaseQueries=${profile.arms.d.operationTlbBaseQueries} scope=64KiB_contiguous_fill_vs_per_u64_checked_Mode_C_imports_not_stock_or_Wine`);
+console.log(`GUESTVA_C2_REAL_LIB_LTO status=${c2RealLibLto.status} liveLinuxIntegration=${c2RealLibLto.liveLinuxIntegration} classification=${c2RealLibLto.classification} artifact=${c2RealLibLto.pinnedArtifact?.artifactId ?? c2RealLibLto.currentPinnedArtifactId ?? "none"} cleanHalts=${c2RealLibLto.cleanHalts} scope=${JSON.stringify(c2RealLibLto.comparisonScope)} caveat=${JSON.stringify(c2RealLibLto.scopeCaveat)}`);
+for (const profile of c2RealLibLto.profiles) console.log(`GUESTVA_C2_REAL_LIB_LTO_PROFILE profile=${profile.profile} bytes=${profile.inputBytes} rounds=${profile.rounds} stockElapsedNs=${profile.stockElapsedNs} inlineElapsedNs=${profile.inlineElapsedNs} stockOverInline=${profile.stockOverInline.toFixed(3)}x inlineWasmExecNs=${profile.inlineWasmExecNs} outputSha256=${profile.outputSha256} warmGuestVaImports=${profile.operationGuestVaImports} totalGuestVaImports=${profile.totalGuestVaImports} warmTlbCallbacks=${profile.operationTlbBindingCallbacks} warmTlbBaseQueries=${profile.operationTlbBaseQueries} pageSliceHits=${profile.pageSliceHits} pageSliceMisses=${profile.pageSliceMisses} readOnlyMutated=${profile.readOnlyMutated} codeFlagMutated=${profile.codeFlagMutated} residentCreates=${profile.residentInstanceCreates} residentReuses=${profile.residentInstanceReuses} cleanHalts=${profile.cleanHalts} scope=stock_kwemu_vs_live_abi10_inline_D`);
 if (z2LiveWine) {
 	console.log(`GUESTVA_Z2_WINE_SCOPE liveWineModeD=true classification=${z2LiveWine.classification} peCalls=5 vmHalts=${z2LiveWine.vmHalts.count}/${z2LiveWine.vmHalts.expected} repeatArms=8/8 repeatCallsPerThunkArm=136 performanceScope=${JSON.stringify(z2LiveWine.performanceScope)} artifact=${z2LiveWine.artifactId} sha256=${z2LiveWine.zipSha256}`);
 	console.log(`GUESTVA_Z2_QPC_TIMING status=${z2LiveWine.qpcTiming.status} speedupAllowed=${z2LiveWine.qpcTiming.speedupAllowed} scope=${JSON.stringify(z2LiveWine.qpcTiming.reason)}`);
