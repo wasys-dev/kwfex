@@ -533,6 +533,7 @@ for (const w of widths) {
       assert.equal(ex.kwfex_z3e_convert_4_to_8888(dStr, stride, sStr, s4Stride, PAL4_VA, w, h), 0, "conv_4_8888 all-straddle");
       assert.equal(sha256(host.readBytes(dStr, bytes)), sha256(exp4), "conv_4_8888 all-straddle");
     }
+    host.writeBytes(SRC_VA, srcInit);
   }
 
   host.writeBytes(DST_VA, dstInit);
