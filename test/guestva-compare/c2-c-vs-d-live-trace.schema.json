@@ -3,7 +3,7 @@
   "$id": "https://wasys-dev.github.io/kwfex/c2-c-vs-d-live-trace-v1.schema.json",
   "title": "C2 live ABI 10 checked C versus inline D trace",
   "type": "object",
-  "required": ["schema", "pins", "profiles"],
+  "required": ["schema", "pins", "profiles", "hostPhaseAttribution"],
   "properties": {
     "schema": { "const": "kwfex-c-vs-d-live-trace/v1" },
     "pins": {
@@ -107,7 +107,7 @@
       "type": "array",
       "minItems": 0,
       "maxItems": 2,
-      "description": "Optional fresh-versus-resident instance attribution; absent in the pinned 89c82ff2 trace.",
+      "description": "Optional fresh-versus-resident instance attribution, present in pinned artifact 18324682250.",
       "items": {
         "type": "object",
         "required": ["profile", "counters", "timings", "events", "cases"],
@@ -145,12 +145,48 @@
         "additionalProperties": true
       }
     },
+    "hostPhaseAttribution": {
+      "type": "object",
+      "required": ["freshInstance", "residentInstance"],
+      "properties": {
+        "freshInstance": { "$ref": "#/$defs/hostPhaseProfiles" },
+        "residentInstance": { "$ref": "#/$defs/hostPhaseProfiles" }
+      },
+      "additionalProperties": false
+    },
     "additionalProperties": true
   },
   "$defs": {
+    "hostPhaseCounters": {
+      "type": "object",
+      "required": ["dispatchWallNs", "wasmExecNs", "instanceSetupNs", "diagnosticOverheadNs", "otherHostNs"],
+      "properties": {
+        "dispatchWallNs": { "type": "integer", "minimum": 0 },
+        "wasmExecNs": { "type": "integer", "minimum": 0 },
+        "instanceSetupNs": { "type": "integer", "minimum": 0 },
+        "diagnosticOverheadNs": { "type": "integer", "minimum": 0 },
+        "otherHostNs": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "hostPhaseProfiles": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "required": ["profile", "c", "d"],
+        "properties": {
+          "profile": { "enum": ["up32", "up64"] },
+          "c": { "$ref": "#/$defs/hostPhaseCounters" },
+          "d": { "$ref": "#/$defs/hostPhaseCounters" }
+        },
+        "additionalProperties": false
+      }
+    },
     "armCounters": {
       "type": "object",
-      "required": ["dispatchAttempts", "dispatchCompleted", "guestAccessImports", "operationGuestAccessImports", "outputBytes", "readHits", "writeHits", "codeFlagDirectWriteViolations"],
+      "required": ["dispatchAttempts", "dispatchCompleted", "guestAccessImports", "operationGuestAccessImports", "outputBytes", "readHits", "writeHits", "codeFlagDirectWriteViolations", "dispatchWallNs", "wasmExecNs", "instanceSetupNs", "diagnosticOverheadNs", "otherHostNs"],
       "properties": {
         "dispatchAttempts": { "type": "integer", "minimum": 0 },
         "dispatchCompleted": { "type": "integer", "minimum": 0 },
@@ -169,6 +205,11 @@
         "residentInstanceReuses": { "type": "integer", "minimum": 0 },
         "residentInstanceEvictions": { "type": "integer", "minimum": 0 },
         "reentrancyRejects": { "type": "integer", "minimum": 0 },
+        "dispatchWallNs": { "type": "integer", "minimum": 0 },
+        "wasmExecNs": { "type": "integer", "minimum": 0 },
+        "instanceSetupNs": { "type": "integer", "minimum": 0 },
+        "diagnosticOverheadNs": { "type": "integer", "minimum": 0 },
+        "otherHostNs": { "type": "integer", "minimum": 0 },
         "outputBytes": { "type": "integer", "minimum": 0 },
         "readHits": { "type": ["integer", "string"], "minimum": 0, "pattern": "^[0-9]+$" },
         "writeHits": { "type": ["integer", "string"], "minimum": 0, "pattern": "^[0-9]+$" },
@@ -182,7 +223,7 @@
     },
     "dispatchEvent": {
       "type": "object",
-      "required": ["mode", "profile", "ordinal", "operation", "occurrence", "operation_guest_access_imports", "key_sha256", "status", "output_bytes", "output_sha256", "required_page_fault"],
+      "required": ["mode", "profile", "ordinal", "operation", "occurrence", "operation_guest_access_imports", "key_sha256", "status", "output_bytes", "output_sha256", "required_page_fault", "dispatch_wall_ns", "wasm_exec_ns", "instance_setup_ns", "diagnostic_overhead_ns", "other_host_ns"],
       "properties": {
         "mode": { "enum": ["c", "d"] },
         "profile": { "enum": ["up32", "up64"] },
@@ -198,6 +239,11 @@
         "operation_tlb_base_queries": { "type": "integer", "minimum": 0 },
         "post_operation_tlb_base_queries": { "type": "integer", "minimum": 0 },
         "tlb_prebinds": { "type": "integer", "minimum": 0 },
+        "dispatch_wall_ns": { "type": "integer", "minimum": 0 },
+        "wasm_exec_ns": { "type": "integer", "minimum": 0 },
+        "instance_setup_ns": { "type": "integer", "minimum": 0 },
+        "diagnostic_overhead_ns": { "type": "integer", "minimum": 0 },
+        "other_host_ns": { "type": "integer", "minimum": 0 },
         "key_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "status": { "type": "integer", "minimum": 0 },
         "output_bytes": { "type": "integer", "minimum": 0 },

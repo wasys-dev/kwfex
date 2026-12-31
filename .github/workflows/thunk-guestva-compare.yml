@@ -66,9 +66,9 @@ jobs:
             "sha256:2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8" \
             "$RUNNER_TEMP/guestva-current-z2"
           download_pinned \
-            "52947915361" "18322662687" \
-            "kwemu-inline-c-d-cf26bad19b0137010bf2ff1066af948dcc03ce1e" \
-            "sha256:f41efe261ae9f5dd7c4ccfd277d0f64aa92f2d065f3a0538d9ec513ca8954365" \
+            "52950703847" "18324682250" \
+            "kwemu-inline-c-d-117a2ddbf1e29a6f5f81f691f0004964a3c48916" \
+            "sha256:4161aaa668881cc9464f4e273ddd13fb6c94a60967292561bec0cb64756043f6" \
             "$RUNNER_TEMP/guestva-pinned-c2"
           download_pinned \
             "52946282350" "18322366371" \
@@ -76,19 +76,27 @@ jobs:
             "sha256:357f87a164b660e415c0d5a9fead36b11ee5acb799c5505ad6ea19c7e3fadb4a" \
             "$RUNNER_TEMP/guestva-pinned-c1"
           download_pinned \
-            "52943319505" "18321647074" \
-            "wine-win32u-live-inline-d-18600b9713165d64ca2649d070497e55d01b36e9" \
-            "sha256:f2f00378709f2ca32d866e2cf7f8da67e744d3c630b0b92c7fb79d87731dc8ff" \
+            "52948545854" "18325125439" \
+            "wine-win32u-live-inline-d-d3e23f923ba54dcb1baa31cce1421b3a3a1537e3" \
+            "sha256:a9005c63832fda828467ee6afd7d189f8fa87fcf8dc3debeee5b7be540766637" \
             "$RUNNER_TEMP/guestva-pinned-z2-live-wine"
+          download_pinned \
+            "52951819777" "18324612325" \
+            "wine-win32u-inline-cd-c22d4ee2da70194a609e8507bd64af1828b5ae45" \
+            "sha256:fd90634a1725104f8dce5a3072257b6578ac6cc9e74412b7619918fc04c9816c" \
+            "$RUNNER_TEMP/guestva-pinned-h3-ceiling"
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18322366371" \
             --jq 'select(.size_in_bytes == 177342 and .workflow_run.head_sha == "4ca3415d07daf16b980c9475767fc5942e69fdd9") | .id' \
             | grep -Fx '18322366371'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18321647074" \
-            --jq 'select(.size_in_bytes == 28416 and .workflow_run.head_sha == "8e0401e7521ab7f252ee4f9759c60dbdea20d50e") | .id' \
-            | grep -Fx '18321647074'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18322662687" \
-            --jq 'select(.size_in_bytes == 16011417 and .workflow_run.head_sha == "cf26bad19b0137010bf2ff1066af948dcc03ce1e") | .id' \
-            | grep -Fx '18322662687'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18325125439" \
+            --jq 'select(.size_in_bytes == 45142 and .workflow_run.head_sha == "5ea4a89b25cddbc7883ca3e2d15605b8ad2c2f3e") | .id' \
+            | grep -Fx '18325125439'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18324612325" \
+            --jq 'select(.size_in_bytes == 346995 and .workflow_run.head_sha == "3e6b8abe0101188424f1a4ac7b8c81c59240fbaa") | .id' \
+            | grep -Fx '18324612325'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18324682250" \
+            --jq 'select(.size_in_bytes == 16168331 and .workflow_run.head_sha == "117a2ddbf1e29a6f5f81f691f0004964a3c48916") | .id' \
+            | grep -Fx '18324682250'
           mapfile -t c2_traces < <(find "$RUNNER_TEMP/guestva-pinned-c2" -type f -name c-vs-d-trace.json -print)
           [[ "${#c2_traces[@]}" -eq 1 ]]
           test -s "${c2_traces[0]}"
@@ -96,6 +104,10 @@ jobs:
           mapfile -t c1_reports < <(find "$RUNNER_TEMP/guestva-pinned-c1" -type f -name provenance-report.json -print)
           [[ "${#c1_reports[@]}" -eq 1 ]]
           test -s "${c1_reports[0]}"
+          mapfile -t h3_reports < <(find "$RUNNER_TEMP/guestva-pinned-h3-ceiling" -type f -name multisize-wine-ablation.json -print)
+          [[ "${#h3_reports[@]}" -eq 1 ]]
+          test -s "${h3_reports[0]}"
+          echo "H3_MULTISIZE_PATH=${h3_reports[0]}" >> "$GITHUB_ENV"
           mapfile -t z2_summaries < <(find "$RUNNER_TEMP/guestva-pinned-z2-live-wine" -type f -name live-wine-inline-d-summary.json -print)
           [[ "${#z2_summaries[@]}" -eq 1 ]]
           test -s "${z2_summaries[0]}"
@@ -151,6 +163,8 @@ jobs:
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema"' test/guestva-compare/guestva-live-trace.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.schema.const == "kwfex-c-vs-d-live-trace/v1"' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .properties.residentInstanceProfiles.type == "array" and ( ."$defs".armCounters.anyOf | length == 2 ) and ( ."$defs".dispatchEvent.anyOf | length == 2 )' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
+          jq -e '.required | index("hostPhaseAttribution") != null' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
+          jq -e '(."$defs".dispatchEvent.required | index("dispatch_wall_ns")) != null and (."$defs".dispatchEvent.required | index("wasm_exec_ns")) != null and (."$defs".dispatchEvent.required | index("instance_setup_ns")) != null and (."$defs".dispatchEvent.required | index("diagnostic_overhead_ns")) != null and (."$defs".dispatchEvent.required | index("other_host_ns")) != null' test/guestva-compare/c2-c-vs-d-live-trace.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .allOf[0]."$ref" == "./guestva-live-trace.schema.json" and .allOf[1].properties.arm.enum == ["A", "stock", "B", "C", "D0", "E"]' test/guestva-compare/z2-wine-live-candidate.schema.json
           jq -e '."$schema" == "https://json-schema.org/draft/2020-12/schema" and .allOf[0]."$ref" == "./guestva-live-trace.schema.json" and .allOf[1].properties.arm.enum == ["A", "stock", "B", "C", "D0", "E"]' test/guestva-compare/z2-wine-live-candidate.schema.json
           node test/guestva-compare/compare.mjs --candidate-contract-self-test
@@ -167,6 +181,7 @@ jobs:
             --c2-artifact-dir "$RUNNER_TEMP/guestva-pinned-c2" \
             --c1-frontend-dir "$RUNNER_TEMP/guestva-pinned-c1" \
             --z2-live-wine-dir "$RUNNER_TEMP/guestva-pinned-z2-live-wine" \
+            --h3-multisize-dir "$RUNNER_TEMP/guestva-pinned-h3-ceiling" \
             --out "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -r '
@@ -179,7 +194,9 @@ jobs:
             "Verified genuine live D records: \([.additionalCandidateArtifacts[] | select(.categories.D_genuineInlinePagedHits > 0)] | length)",
             "Missing generic candidate D records: \(.missingGenericCandidateLiveDEvidence)",
             "Live C2 kernel inline-D trace: \(.c2TraceImport.liveC2KernelInlineD)",
-            "Live Wine Mode D: \(.liveWineModeD) (five-call real PE smoke parity; not a full-game FPS or steady-state benchmark)",
+            "Live Wine Mode D: \(.liveWineModeD) (five-call real PE smoke parity and separate six-arm repeated output parity; not a full-game FPS)",
+            "Z2 guest QPC timing: \(.z2LiveWine.qpcTiming.status), speedup allowed=\(.z2LiveWine.qpcTiming.speedupAllowed)",
+            "Z2 e_auto five-call PE smoke C fallbacks: \(.z2LiveWine.peArms.e_auto.eAutoSmokeModeCFallbacks); separate repeated auto-hoisted calls: \(.z2LiveWine.repeatedArms.e_auto.eAutoAutoHoistCalls)",
             "Separate fork-COW probe: \(.z2LiveWine.forkCowProbe.calls) logical calls; reported independently from PE timings",
             "C1 marked frontend: structural-only, liveLinuxIntegration=\(.c1MarkedFrontend.liveLinuxIntegration), artifact \(.c1MarkedFrontend.artifactId)",
             "Prior incomparable C/D timing runs quarantined: \(.c2TraceImport.priorIncomparableRunsQuarantined | join(", "))",
@@ -215,6 +232,13 @@ jobs:
               $p.instanceCounters.fresh[$arm] as $fresh | $p.instanceCounters.resident[$arm] as $resident |
               "| \($p.profile) | \($arm) | \($fresh.residentInstanceCreates)/\($fresh.residentInstanceReuses)/\($fresh.residentInstanceEvictions)/\($fresh.reentrancyRejects) | \($resident.residentInstanceCreates)/\($resident.residentInstanceReuses)/\($resident.residentInstanceEvictions)/\($resident.reentrancyRejects) |"),
             "",
+            "C2 phase totals are nanoseconds; each row checks dispatch wall equals Wasm execution plus setup, diagnostics and other host time. The C/D ratio refers only to the Wasm execution phase.",
+            "",
+            "| Profile | Instance | C wall | C Wasm | D wall | D Wasm | C/D Wasm ratio | D setup | D diagnostics | D other host |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            (["freshInstance", "residentInstance"][] as $instance | .c2TraceImport.hostPhaseAttribution[$instance][] as $p |
+              "| \($p.profile) | \($instance) | \($p.c.dispatchWallNs) | \($p.c.wasmExecNs) | \($p.d.dispatchWallNs) | \($p.d.wasmExecNs) | \(($p.c.wasmExecNs / $p.d.wasmExecNs))x | \($p.d.instanceSetupNs) | \($p.d.diagnosticOverheadNs) | \($p.d.otherHostNs) |"),
+            "",
             "C/D committed output bytes by profile: \([.c2TraceImport.profiles[] | "\(.profile)=\(.counters.checked.outputBytes)/\(.counters.inline.outputBytes)"] | join(", "))",
             "Z2 PE smoke C/D0/Z3E/Z3E_WP imports: \(.z2LiveWine.peArms.c.guestAccessImports) to \(.z2LiveWine.peArms.d0.guestAccessImports) to \(.z2LiveWine.peArms.z3e.guestAccessImports) to \(.z2LiveWine.peArms.z3e_wp.guestAccessImports)",
             "Z2 PE smoke C/D0/Z3E_WP dispatch ms: \(.z2LiveWine.peArms.c.totalDispatchMs) to \(.z2LiveWine.peArms.d0.totalDispatchMs) to \(.z2LiveWine.peArms.z3e_wp.totalDispatchMs)",
@@ -226,6 +250,20 @@ jobs:
             "| Separate fork-COW arm | Attempts | Commits | Page-fault unwinds | Same-RIP restarts | x86 fallback | Code-flag violations |",
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
             (.z2LiveWine.forkCowProbe.arms | to_entries[] | "| \(.key) | \(.value.dispatchAttempts) | \(.value.wasmBlendCommits) | \(.value.pageFaultUnwinds) | \(.value.sameRipRestarts) | \(.value.x86FallbackCalls) | \(.value.codeFlagDirectWriteViolations) |"),
+            "",
+            "Z2 repeated guest QPC observations are quarantined for asymmetric trace logging; no A-versus-D QPC speedup is derived. Host dispatch time remains a separate counter.",
+            "",
+            "| Repeated arm | Output SHA-256 | Iterations | Host dispatch ms | Resident reuses | Trace markers | Raw QPC ms (quarantined) |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+            (.z2LiveWine.repeatedArms | to_entries[] | "| \(.key) | \(.value.dstSha256) | \(.value.iterations) | \(.value.hostDispatchMs // \"not-instrumented\") | \(.value.residentInstanceReuses // \"not-instrumented\") | \(.value.traceCallCount) | \(.value.qpcMs) |"),
+            "",
+            "H3 Group F ceiling is structural-only mock-TLB/private-Wasm evidence (`liveLinuxIntegration=false`); it is never counted as live D.",
+            "",
+            "| Size | Operation | Arm | Median us | F_SCALAR us | Relative ceiling ratio |",
+            "| --- | --- | --- | ---: | ---: | ---: |",
+            "| \(.h3MultisizeCeiling.ceilingHighlight.size) | \(.h3MultisizeCeiling.ceilingHighlight.operation) | \(.h3MultisizeCeiling.ceilingHighlight.arm) | \(.h3MultisizeCeiling.ceilingHighlight.medianUs) | \(.h3MultisizeCeiling.ceilingHighlight.fScalarMedianUs) | \(.h3MultisizeCeiling.ceilingHighlight.fasterThanFScalar)x |",
+            "",
+            ([.h3MultisizeCeiling.d0VsMru[] | (.size + ": " + ([.comparisons | to_entries[] | (.key + "=" + (.value.d0FasterOperationCount | tostring) + "/13")] | join(", ")))] | join("; ")),
             "",
             "C2 binding counters are reported by bindingModel with callbacks, base queries, and prebinds kept separate from translation imports.",
             "Performance claims: disabled"
