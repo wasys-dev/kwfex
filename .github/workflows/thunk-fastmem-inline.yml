@@ -91,6 +91,14 @@ jobs:
           wasm-validate --enable-memory64 --enable-multi-memory out/syn_mode_d_privimp.wasm
           wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_bulk.wasm
           wasm-validate --enable-threads --enable-multi-memory out/syn_mode_d_up32_simd_bulk.wasm
+          node --check thunk/fastmem-fex/inline/test_simd_sub16.mjs
+          node thunk/fastmem-fex/inline/test_simd_sub16.mjs \
+            --out-up64 out/syn_mode_d_up64_simd_all20.wasm \
+            --out-up32-shared out/syn_mode_d_up32_shared_simd_all20.wasm \
+            --report out/simd-sub16-report.json | tee out/simd-sub16-summary.txt
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_all20.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/syn_mode_d_up32_shared_simd_all20.wasm
+          cat out/simd-sub16-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
@@ -157,6 +165,8 @@ jobs:
             out/syn_mode_d_privimp.wasm
             out/syn_mode_d_up64_simd_bulk.wasm
             out/syn_mode_d_up32_simd_bulk.wasm
+            out/syn_mode_d_up64_simd_all20.wasm
+            out/syn_mode_d_up32_shared_simd_all20.wasm
             out/c1_mode_c.wasm
             out/c1_mode_d_up64.wasm
             out/c1_mode_d_up32.wasm
@@ -175,7 +185,9 @@ jobs:
             out/syn_mode_d_up64_simd_bulk.wat
             out/syn_mode_d_up32_simd_bulk.wat
             out/inline-report.json
+            out/simd-sub16-report.json
             out/c1-parity-report.json
             out/test-summary.txt
+            out/simd-sub16-summary.txt
             out/c1-test-summary.txt
           retention-days: 14

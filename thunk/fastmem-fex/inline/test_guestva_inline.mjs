@@ -1319,12 +1319,10 @@ let simdBulkReport = null;
   } catch (e) { rejBackBulk = e instanceof RewriteError && e.code === "VERIFY_BACKING_BULK"; }
   ok(rejBackBulk, "verifier STILL rejects raw memory.fill on backing outside guarded bulk helpers");
 
-  /* Explicit fail-closed rejections for unsupported SIMD & atomic GuestVA / raw backing ops! */
-  let rejSimdGva = false;
-  try {
-    emitGuestVAVariants(buildSingleFuncModule({ isRaw: true, bodyExpr: [0x20, 0x00, 0xfd, 0x09, 0x40, 0x01, 0x00], results: [VAL_V128] }));
-  } catch (e) { rejSimdGva = e instanceof RewriteError && e.code === "REJECT_UNSUPPORTED_SIMD_GUESTVA"; }
-  ok(rejSimdGva, "unsupported SIMD GuestVA op (v128.load32_splat) rejected explicitly");
+  /* All 22 Wasm SIMD 1.0 memory ops are now supported (tested end-to-end in test_simd_sub16.mjs)! */
+  const splatOut = emitGuestVAVariants(buildSingleFuncModule({ isRaw: true, bodyExpr: [0x20, 0x00, 0xfd, 0x09, 0x40, 0x01, 0x00], results: [VAL_V128] }));
+  ok(splatOut.d.report.mem1SimdSubOpsLowered === 1 && splatOut.d.report.verification.ok === true,
+    "v128.load32_splat on GuestVA now lowers cleanly via ld_u32 + i32x4.splat");
 
   let rejAtomGva = false;
   try {
@@ -1356,7 +1354,7 @@ let simdBulkReport = null;
     up64DirectSimdLoads: sbUp64.d.report.verification.backingDirectSimdLoads,
     up64DirectSimdStores: sbUp64.d.report.verification.backingDirectSimdStores,
     bulkOpsLowered: sbUp64.d.report.mem1BulkOpsLowered,
-    rejectUnsupportedSimdGuestVA: rejSimdGva,
+    splatLowersCleanly: splatOut.d.report.mem1SimdSubOpsLowered === 1,
     rejectUnsupportedAtomicGuestVA: rejAtomGva,
     verifyRejectsBackingAtomic: rejBackAtom,
     verifyRejectsUnsupportedBackingSimd: rejBackSimd,

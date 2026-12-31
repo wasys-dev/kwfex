@@ -74,6 +74,32 @@ export const TYPE_FUNC = 0x60;
 
 const SIMD_MEMARG_OPS = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 92, 93]);
 const SIMD_MEMARG_LANE_OPS = new Set([84, 85, 86, 87, 88, 89, 90, 91]);
+const SIMD_SUB_LOAD_OPS = new Map([
+  [1,  { name: "v128.load8x8_s",   kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0x87)] }],
+  [2,  { name: "v128.load8x8_u",   kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0x88)] }],
+  [3,  { name: "v128.load16x4_s",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xa7)] }],
+  [4,  { name: "v128.load16x4_u",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xa8)] }],
+  [5,  { name: "v128.load32x2_s",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xc7)] }],
+  [6,  { name: "v128.load32x2_u",  kind: "u64", post: [0xfd, ...encU32(0x12), 0xfd, ...encU32(0xc8)] }],
+  [7,  { name: "v128.load8_splat",  kind: "u8",  post: [0xfd, ...encU32(0x0f)] }],
+  [8,  { name: "v128.load16_splat", kind: "u16", post: [0xfd, ...encU32(0x10)] }],
+  [9,  { name: "v128.load32_splat", kind: "u32", post: [0xfd, ...encU32(0x11)] }],
+  [10, { name: "v128.load64_splat", kind: "u64", post: [0xfd, ...encU32(0x12)] }],
+  [92, { name: "v128.load32_zero",  kind: "u32", post: [0xad, 0xfd, ...encU32(0x12), 0x42, 0x00, 0xfd, ...encU32(0x1e), 0x01] }],
+  [93, { name: "v128.load64_zero",  kind: "u64", post: [0xfd, ...encU32(0x12), 0x42, 0x00, 0xfd, ...encU32(0x1e), 0x01] }],
+]);
+const SIMD_LANE_LOAD_SPEC = new Map([
+  [84, { name: "v128.load8_lane",  kind: "u8",  replaceOp: 0x17 }],
+  [85, { name: "v128.load16_lane", kind: "u16", replaceOp: 0x1a }],
+  [86, { name: "v128.load32_lane", kind: "u32", replaceOp: 0x1c }],
+  [87, { name: "v128.load64_lane", kind: "u64", replaceOp: 0x1e }],
+]);
+const SIMD_LANE_STORE_SPEC = new Map([
+  [88, { name: "v128.store8_lane",  kind: "u8",  extractOp: 0x16 }],
+  [89, { name: "v128.store16_lane", kind: "u16", extractOp: 0x19 }],
+  [90, { name: "v128.store32_lane", kind: "u32", extractOp: 0x1b }],
+  [91, { name: "v128.store64_lane", kind: "u64", extractOp: 0x1d }],
+]);
 const ATOMIC_MEMARG_OPS = new Set([
   0x00, 0x01, 0x02,
   ...Array.from({ length: 0x4e - 0x10 + 1 }, (_, i) => 0x10 + i),
@@ -335,6 +361,7 @@ function processExpr(expr, funcIdx, opts) {
     mem1FpOps: 0,
     mem1SimdLoads: 0,
     mem1SimdStores: 0,
+    mem1SimdSubOps: 0,
     mem1BulkFill: 0,
     mem1BulkCopyG2G: 0,
     mem1BulkCopyP2G: 0,
@@ -460,6 +487,9 @@ function processExpr(expr, funcIdx, opts) {
         } else if (sub === 11) {
           stats.mem1SimdStores++;
           if (opts) emit(opts.emitV128Store(ma.offset));
+        } else if (SIMD_SUB_LOAD_OPS.has(sub)) {
+          stats.mem1SimdSubOps++;
+          if (opts) emit(opts.emitV128SubLoad(sub, ma.offset));
         } else {
           throw new RewriteError("REJECT_UNSUPPORTED_SIMD_GUESTVA", `unsupported SIMD load/store 0xfd ${sub} on GuestVA memory 1`, { sub, funcIdx });
         }
@@ -470,6 +500,12 @@ function processExpr(expr, funcIdx, opts) {
         if (ma.memidx === 0) {
           stats.mem0Ops++;
           if (opts) emit([0xfd, ...encU32(sub), ...encMemArg(ma.align, opts.privateMemIdx, ma.offset), lane]);
+        } else if (SIMD_LANE_LOAD_SPEC.has(sub)) {
+          stats.mem1SimdSubOps++;
+          if (opts) emit(opts.emitV128LoadLane(sub, lane, ma.offset));
+        } else if (SIMD_LANE_STORE_SPEC.has(sub)) {
+          stats.mem1SimdSubOps++;
+          if (opts) emit(opts.emitV128StoreLane(sub, lane, ma.offset));
         } else {
           throw new RewriteError("REJECT_UNSUPPORTED_SIMD_GUESTVA", `unsupported SIMD lane op 0xfd ${sub} on GuestVA memory 1`, { sub, funcIdx });
         }
@@ -553,6 +589,7 @@ export function validateAndInspect(wasmBytes, opts = {}) {
     mem1FpOps: 0,
     mem1SimdLoads: 0,
     mem1SimdStores: 0,
+    mem1SimdSubOps: 0,
     mem1BulkFill: 0,
     mem1BulkCopyG2G: 0,
     mem1BulkCopyP2G: 0,
@@ -1567,6 +1604,27 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     if (isPureGuestVaMemLeaf(info.codeBodies[i].expr)) pureLeafSet.add(i);
   }
 
+  const laneLoadHelperCache = new Map();
+  const getOrAddLaneLoadHelper = (sub, lane) => {
+    const key = `${sub}_${lane}`;
+    if (laneLoadHelperCache.has(key)) return laneLoadHelperCache.get(key);
+    const sp = SIMD_LANE_LOAD_SPEC.get(sub);
+    const tIdx = findOrAddType(types, [VAL_I64, VAL_V128, VAL_I64], [VAL_V128]);
+    const fnIdx = nextFuncIdx();
+    funcs.push(tIdx);
+    extraBodies.push({
+      locals: [],
+      expr: [
+        0x20, 0x01,
+        0x20, 0x00, 0x20, 0x02, 0x10, ...encU32(hIdx["ld_" + sp.kind]),
+        0xfd, ...encU32(sp.replaceOp), lane,
+        0x0b,
+      ],
+    });
+    laneLoadHelperCache.set(key, fnIdx);
+    return fnIdx;
+  };
+
   const rewriteOpts = {
     privateMemIdx,
     bulkIdx,
@@ -1575,6 +1633,17 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     invalidateMru: useMru ? invalidateMruSeq : null,
     emitV128Load: (offset) => [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx.ld_v128)],
     emitV128Store: (offset) => [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx.st_v128)],
+    emitV128SubLoad: (sub, offset) => {
+      const sp = SIMD_SUB_LOAD_OPS.get(sub);
+      return [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx["ld_" + sp.kind]), ...sp.post];
+    },
+    emitV128LoadLane: (sub, lane, offset) => [
+      0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(getOrAddLaneLoadHelper(sub, lane)),
+    ],
+    emitV128StoreLane: (sub, lane, offset) => {
+      const sp = SIMD_LANE_STORE_SPEC.get(sub);
+      return [0xfd, ...encU32(sp.extractOp), lane, 0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx["st_" + sp.kind])];
+    },
     emitLoad: (ld, offset) => {
       const seq = [0x42, ...encS64(BigInt.asIntN(64, offset)), 0x10, ...encU32(hIdx["ld_" + ld.kind])];
       if (ld.ext === "i32_8s") seq.push(0x41, 24, 0x74, 0x41, 24, 0x75);
@@ -1723,6 +1792,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       mem1FpOpsLowered: info.stats.mem1FpOps,
       mem1SimdLoadsLowered: info.stats.mem1SimdLoads,
       mem1SimdStoresLowered: info.stats.mem1SimdStores,
+      mem1SimdSubOpsLowered: info.stats.mem1SimdSubOps,
       mem1BulkOpsLowered: info.stats.mem1BulkFill + info.stats.mem1BulkCopyG2G + info.stats.mem1BulkCopyP2G + info.stats.mem1BulkCopyG2P,
       emitCounters: Boolean(cnt), faultGlobalIdx, verification, wasmBytes: wasm.length,
     },
