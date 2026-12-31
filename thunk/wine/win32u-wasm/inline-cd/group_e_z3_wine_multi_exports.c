@@ -51,8 +51,15 @@ extern int32_t kwfex_z3e_solid_32(
 extern int32_t kwfex_z3e_rop_not_32_v128(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t d_stride);
 
 static inline int32_t multi_preflight_w(uint64_t va0, int32_t row_bytes, int32_t h, int32_t stride) {
-  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
-    return gva_preflight_write_span(va0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
+  if (h > 0 && row_bytes > 0) {
+    const int64_t s64 = (int64_t)stride;
+    const int64_t abs_s = (s64 >= 0) ? s64 : -s64;
+    if (abs_s >= (int64_t)row_bytes && abs_s - (int64_t)row_bytes <= 4095) {
+      const uint64_t off_total = (uint64_t)(int64_t)(h - 1) * (uint64_t)abs_s;
+      const uint64_t span = off_total + (uint64_t)(uint32_t)row_bytes;
+      if (s64 >= 0) return gva_preflight_write_span(va0, span);
+      if (va0 >= off_total) return gva_preflight_write_span(va0 - off_total, span);
+    }
   }
   for (int32_t y = 0; y < h; ++y) {
     const int32_t rc = gva_preflight_write_span(va0 + (uint64_t)((int64_t)y * (int64_t)stride), (uint64_t)(uint32_t)row_bytes);
@@ -62,8 +69,15 @@ static inline int32_t multi_preflight_w(uint64_t va0, int32_t row_bytes, int32_t
 }
 
 static inline int32_t multi_preflight_r(uint64_t va0, int32_t row_bytes, int32_t h, int32_t stride) {
-  if (stride == row_bytes && (int64_t)row_bytes * (int64_t)h > 0) {
-    return gva_preflight_read_span(va0, (uint64_t)((int64_t)row_bytes * (int64_t)h));
+  if (h > 0 && row_bytes > 0) {
+    const int64_t s64 = (int64_t)stride;
+    const int64_t abs_s = (s64 >= 0) ? s64 : -s64;
+    if (abs_s >= (int64_t)row_bytes && abs_s - (int64_t)row_bytes <= 4095) {
+      const uint64_t off_total = (uint64_t)(int64_t)(h - 1) * (uint64_t)abs_s;
+      const uint64_t span = off_total + (uint64_t)(uint32_t)row_bytes;
+      if (s64 >= 0) return gva_preflight_read_span(va0, span);
+      if (va0 >= off_total) return gva_preflight_read_span(va0 - off_total, span);
+    }
   }
   for (int32_t y = 0; y < h; ++y) {
     const int32_t rc = gva_preflight_read_span(va0 + (uint64_t)((int64_t)y * (int64_t)stride), (uint64_t)(uint32_t)row_bytes);
@@ -118,10 +132,13 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
   if (dst_va_row0 == src_va_row0 && d_stride == s_stride) return 0;
 
   const int rev_y = (d_stride > 0 && s_stride > 0 && dst_va_row0 > src_va_row0);
+  const int rev_step = (rev_y || (d_stride < 0 && s_stride < 0)) && (d_stride == s_stride);
   uint64_t ov_d_base = 0u, ov_d_end = 0u, ov_d_back = 0u;
   uint64_t ov_s_base = 0u, ov_s_end = 0u, ov_s_back = 0u;
   const int64_t d_last = (int64_t)(h - 1) * (int64_t)d_stride;
   const int64_t s_last = (int64_t)(h - 1) * (int64_t)s_stride;
+  const uint64_t d_min = (d_stride >= 0) ? dst_va_row0 : (dst_va_row0 - (uint64_t)(-d_last));
+  const uint64_t s_min = (s_stride >= 0) ? src_va_row0 : (src_va_row0 - (uint64_t)(-s_last));
   const uint64_t d_max_end = (d_stride >= 0) ? (dst_va_row0 + (uint64_t)d_last + (uint64_t)(uint32_t)row_bytes) : (dst_va_row0 + (uint64_t)(uint32_t)row_bytes);
   const uint64_t s_max_end = (s_stride >= 0) ? (src_va_row0 + (uint64_t)s_last + (uint64_t)(uint32_t)row_bytes) : (src_va_row0 + (uint64_t)(uint32_t)row_bytes);
   for (int32_t yi = 0; yi < h; ++yi) {
@@ -153,8 +170,11 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
       uint64_t d_va = d_row, s_va = s_row;
       int32_t rem = row_bytes;
       while (rem > 0) {
-        if (d_va >= ov_d_base && d_va < ov_d_end && s_va >= ov_s_base && s_va < ov_s_end) {
-          const uint64_t dav = ov_d_end - d_va, sav = ov_s_end - s_va;
+        if (ov_d_end > ov_d_base && ov_s_end > ov_s_base &&
+            (d_va - ov_d_base) < (ov_d_end - ov_d_base) &&
+            (s_va - ov_s_base) < (ov_s_end - ov_s_base)) {
+          const uint64_t dav = (ov_d_end - ov_d_base) - (d_va - ov_d_base);
+          const uint64_t sav = (ov_s_end - ov_s_base) - (s_va - ov_s_base);
           uint64_t av = dav < sav ? dav : sav;
           if (av > (uint64_t)(uint32_t)rem) av = (uint64_t)(uint32_t)rem;
           const int32_t n = (int32_t)av;
@@ -164,13 +184,36 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
           rem -= n;
           continue;
         }
-        uint64_t dq = (d_max_end > d_va) ? (d_max_end - d_va) : (uint64_t)(uint32_t)rem;
-        uint64_t sq = (s_max_end > s_va) ? (s_max_end - s_va) : (uint64_t)(uint32_t)rem;
+        uint64_t fd = d_va, fs = s_va, back = 0u;
+        if (rev_step && rem < 65536) {
+          const uint64_t back_cap = (uint64_t)(uint32_t)(65536 - rem);
+          const uint64_t bd = (d_va > d_min) ? (d_va - d_min) : UINT64_C(0);
+          const uint64_t bs = (s_va > s_min) ? (s_va - s_min) : UINT64_C(0);
+          back = bd < bs ? bd : bs;
+          if (back > back_cap) back = back_cap;
+          fd = d_va - back;
+          fs = s_va - back;
+        }
+        uint64_t dq = (d_max_end > fd) ? (d_max_end - fd) : (back + (uint64_t)(uint32_t)rem);
+        uint64_t sq = (s_max_end > fs) ? (s_max_end - fs) : (back + (uint64_t)(uint32_t)rem);
         uint64_t rq = dq < sq ? dq : sq;
         if (rq > UINT64_C(65536)) rq = UINT64_C(65536);
-        if (rq < (uint64_t)(uint32_t)rem) rq = (uint64_t)(uint32_t)rem;
+        const uint64_t need = back + (uint64_t)(uint32_t)rem;
+        if (rq < need) rq = need;
         uint64_t offs[2];
-        const int32_t n = gva_ps_copy_overlap_span(d_va, s_va, (int32_t)rq, offs);
+        int32_t n = (rq <= UINT64_C(65536)) ? gva_ps_copy_overlap_span(fd, fs, (int32_t)rq, offs) : 0;
+        if (n > 0 && (uint64_t)(uint32_t)n > back) {
+          ov_d_base = fd; ov_d_end = fd + (uint64_t)(uint32_t)n; ov_d_back = offs[0];
+          ov_s_base = fs; ov_s_end = fs + (uint64_t)(uint32_t)n; ov_s_back = offs[1];
+          const uint64_t avail = (uint64_t)(uint32_t)n - back;
+          const int32_t step = (avail < (uint64_t)(uint32_t)rem) ? (int32_t)avail : rem;
+          back_copy_b2b(offs[0] + back, offs[1] + back, step);
+          d_va += (uint64_t)(uint32_t)step;
+          s_va += (uint64_t)(uint32_t)step;
+          rem -= step;
+          continue;
+        }
+        n = gva_ps_copy_overlap_span(d_va, s_va, rem, offs);
         if (n <= 0) return 1;
         ov_d_base = d_va; ov_d_end = d_va + (uint64_t)(uint32_t)n; ov_d_back = offs[0];
         ov_s_base = s_va; ov_s_end = s_va + (uint64_t)(uint32_t)n; ov_s_back = offs[1];

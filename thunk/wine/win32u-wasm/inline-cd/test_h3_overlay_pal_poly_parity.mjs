@@ -395,7 +395,7 @@ const report = {
   schema: "kwfex.h3-overlay-pal-poly-parity.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18354806956,
+  pinnedZ3ArtifactId: 18355227522,
   exportsTested: [
     "kwfex_z3e_alpha_fill_rect_32",
     "kwfex_z3e_blit_colorkey_stretch_32",

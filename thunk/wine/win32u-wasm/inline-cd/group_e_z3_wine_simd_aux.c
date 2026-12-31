@@ -4183,19 +4183,112 @@ static int32_t stretch_32_v128_bsc(
         if (cn >= d_rb) {
           back_copy_b2b(d_off2, d_off, d_rb);
         } else {
-          /* Cross-page fallback for duplicated row */
-          const int32_t frc = kwfex_z3e_stretch_32_scalar(d_va2, s_va, dst_w, 1, d_stride, src_w, 1, s_stride);
-          if (frc != 0) return frc;
+          /* Cached chunked stretch for cross-span duplicated row (zero scalar fallback!) */
+          int32_t dx_p = 0;
+          int32_t s_ok = 1;
+          while (dx_p < dst_w) {
+            uint64_t do_c = 0, so_c = 0;
+            const int32_t sx_p = h_2x ? (dx_p >> 1) : (dx_p << 1);
+            const int32_t d_rem_b = (dst_w - dx_p) * 4;
+            const int32_t s_rem_b = (src_w - sx_p) * 4;
+            const int32_t dn_c = gva_sc_write(&d_sc, d_va2 + (uint64_t)(dx_p * 4), d_rem_b, &do_c);
+            const int32_t sn_c = gva_sc_read(&s_sc, s_va + (uint64_t)(sx_p * 4), s_rem_b, &so_c);
+            if (dn_c < 4 || sn_c < 4) { s_ok = 0; break; }
+            if (do_c + (uint64_t)(uint32_t)dn_c > so_c && so_c + (uint64_t)(uint32_t)sn_c > do_c) return 1;
+            if (h_2x) {
+              if (dn_c < 8) { s_ok = 0; break; }
+              int32_t c_s = dn_c >> 3;
+              if ((sn_c >> 2) < c_s) c_s = sn_c >> 2;
+              if (c_s > src_w - sx_p) c_s = src_w - sx_p;
+              int32_t k = 0;
+              for (; k + 4 <= c_s; k += 4) {
+                const v128_t sv = back_load_v128(so_c + (uint64_t)(k * 4));
+                back_store_v128(do_c + (uint64_t)(k * 8),      wasm_i32x4_shuffle(sv, sv, 0, 0, 1, 1));
+                back_store_v128(do_c + (uint64_t)(k * 8 + 16), wasm_i32x4_shuffle(sv, sv, 2, 2, 3, 3));
+              }
+              for (; k < c_s; ++k) {
+                const uint32_t px = back_load_u32(so_c + (uint64_t)(k * 4));
+                back_store_u32(do_c + (uint64_t)(k * 8),     px);
+                back_store_u32(do_c + (uint64_t)(k * 8 + 4), px);
+              }
+              dx_p += c_s * 2;
+            } else {
+              if (sn_c < 8) { s_ok = 0; break; }
+              int32_t c_d = dn_c >> 2;
+              if ((sn_c >> 3) < c_d) c_d = sn_c >> 3;
+              if (c_d > dst_w - dx_p) c_d = dst_w - dx_p;
+              int32_t k = 0;
+              for (; k + 4 <= c_d; k += 4) {
+                const v128_t s0 = back_load_v128(so_c + (uint64_t)(k * 8));
+                const v128_t s1 = back_load_v128(so_c + (uint64_t)(k * 8 + 16));
+                back_store_v128(do_c + (uint64_t)(k * 4), wasm_i32x4_shuffle(s0, s1, 1, 3, 5, 7));
+              }
+              for (; k < c_d; ++k) {
+                back_store_u32(do_c + (uint64_t)(k * 4), back_load_u32(so_c + (uint64_t)(k * 8 + 4)));
+              }
+              dx_p += c_d;
+            }
+          }
+          if (!s_ok) {
+            const int32_t frc = kwfex_z3e_stretch_32_scalar(d_va2, s_va, dst_w, 1, d_stride, src_w, 1, s_stride);
+            if (frc != 0) return frc;
+          }
         }
       }
     } else {
-      /* Cross-page row fallback: run exact scalar Wine DDA for this output row(s)! */
-      const int32_t frc = kwfex_z3e_stretch_32_scalar(d_va, s_va, dst_w, 1, d_stride, src_w, 1, s_stride);
-      if (frc != 0) return frc;
-      if (v_2x) {
-        const uint64_t d_va2 = d_va + (uint64_t)(int64_t)d_stride;
-        const int32_t frc2 = kwfex_z3e_stretch_32_scalar(d_va2, s_va, dst_w, 1, d_stride, src_w, 1, s_stride);
-        if (frc2 != 0) return frc2;
+      /* Cached chunked stretch for cross-span straddling row(s) — zero scalar fallback! */
+      const int32_t reps = v_2x ? 2 : 1;
+      for (int32_t rp = 0; rp < reps; ++rp) {
+        const uint64_t r_dva = d_va + (uint64_t)((int64_t)rp * (int64_t)d_stride);
+        int32_t dx_p = 0;
+        int32_t s_ok = 1;
+        while (dx_p < dst_w) {
+          uint64_t do_c = 0, so_c = 0;
+          const int32_t sx_p = h_2x ? (dx_p >> 1) : (dx_p << 1);
+          const int32_t d_rem_b = (dst_w - dx_p) * 4;
+          const int32_t s_rem_b = (src_w - sx_p) * 4;
+          const int32_t dn_c = gva_sc_write(&d_sc, r_dva + (uint64_t)(dx_p * 4), d_rem_b, &do_c);
+          const int32_t sn_c = gva_sc_read(&s_sc, s_va + (uint64_t)(sx_p * 4), s_rem_b, &so_c);
+          if (dn_c < 4 || sn_c < 4) { s_ok = 0; break; }
+          if (do_c + (uint64_t)(uint32_t)dn_c > so_c && so_c + (uint64_t)(uint32_t)sn_c > do_c) return 1;
+          if (h_2x) {
+            if (dn_c < 8) { s_ok = 0; break; }
+            int32_t c_s = dn_c >> 3;
+            if ((sn_c >> 2) < c_s) c_s = sn_c >> 2;
+            if (c_s > src_w - sx_p) c_s = src_w - sx_p;
+            int32_t k = 0;
+            for (; k + 4 <= c_s; k += 4) {
+              const v128_t sv = back_load_v128(so_c + (uint64_t)(k * 4));
+              back_store_v128(do_c + (uint64_t)(k * 8),      wasm_i32x4_shuffle(sv, sv, 0, 0, 1, 1));
+              back_store_v128(do_c + (uint64_t)(k * 8 + 16), wasm_i32x4_shuffle(sv, sv, 2, 2, 3, 3));
+            }
+            for (; k < c_s; ++k) {
+              const uint32_t px = back_load_u32(so_c + (uint64_t)(k * 4));
+              back_store_u32(do_c + (uint64_t)(k * 8),     px);
+              back_store_u32(do_c + (uint64_t)(k * 8 + 4), px);
+            }
+            dx_p += c_s * 2;
+          } else {
+            if (sn_c < 8) { s_ok = 0; break; }
+            int32_t c_d = dn_c >> 2;
+            if ((sn_c >> 3) < c_d) c_d = sn_c >> 3;
+            if (c_d > dst_w - dx_p) c_d = dst_w - dx_p;
+            int32_t k = 0;
+            for (; k + 4 <= c_d; k += 4) {
+              const v128_t s0 = back_load_v128(so_c + (uint64_t)(k * 8));
+              const v128_t s1 = back_load_v128(so_c + (uint64_t)(k * 8 + 16));
+              back_store_v128(do_c + (uint64_t)(k * 4), wasm_i32x4_shuffle(s0, s1, 1, 3, 5, 7));
+            }
+            for (; k < c_d; ++k) {
+              back_store_u32(do_c + (uint64_t)(k * 4), back_load_u32(so_c + (uint64_t)(k * 8 + 4)));
+            }
+            dx_p += c_d;
+          }
+        }
+        if (!s_ok) {
+          const int32_t frc = kwfex_z3e_stretch_32_scalar(r_dva, s_va, dst_w, 1, d_stride, src_w, 1, s_stride);
+          if (frc != 0) return frc;
+        }
       }
     }
   }
@@ -9485,6 +9578,67 @@ static int32_t dibdrv_write_done_u32(uint64_t out_done_va, uint32_t done) {
   return 0;
 }
 
+static int32_t copy_rect_32_memmove_bsc(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  const int32_t row_bytes = w * 4;
+  int32_t prc = batch_preflight_w(bsc, dst_va_row0, row_bytes, h, d_stride);
+  if (prc < 0) return prc;
+  prc = batch_preflight_r(bsc, src_va_row0, row_bytes, h, s_stride);
+  if (prc < 0) return prc;
+  if (dst_va_row0 == src_va_row0 && d_stride == s_stride) return 0;
+
+  const int rev_y = (d_stride > 0 && s_stride > 0 && dst_va_row0 > src_va_row0);
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va_row0, row_bytes, h, d_stride, bsc);
+  gva_sc_init_bsc(&s_sc, src_va_row0, row_bytes, h, s_stride, bsc);
+  if (rev_y) { d_sc.rev = 1; s_sc.rev = 1; }
+  for (int32_t yi = 0; yi < h; ++yi) {
+    const int32_t y = rev_y ? (h - 1 - yi) : yi;
+    const uint64_t d_row = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    const uint64_t s_row = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    if (d_row > s_row && d_row < s_row + (uint64_t)(uint32_t)row_bytes) {
+      int32_t rem = row_bytes;
+      while (rem > 0) {
+        const uint64_t d_end = d_row + (uint64_t)(uint32_t)rem;
+        const uint64_t s_end = s_row + (uint64_t)(uint32_t)rem;
+        const uint64_t d_page = (d_end - 1u) & ~UINT64_C(4095);
+        const uint64_t s_page = (s_end - 1u) & ~UINT64_C(4095);
+        int32_t chunk = rem;
+        const int32_t d_in = (int32_t)(d_end - d_page);
+        const int32_t s_in = (int32_t)(s_end - s_page);
+        if (d_in < chunk) chunk = d_in;
+        if (s_in < chunk) chunk = s_in;
+        uint64_t offs[2];
+        const int32_t n = gva_ps_copy_overlap(
+            d_end - (uint64_t)(uint32_t)chunk, s_end - (uint64_t)(uint32_t)chunk, chunk, offs);
+        if (n < chunk) return 1;
+        back_copy_b2b(offs[0], offs[1], chunk);
+        rem -= chunk;
+      }
+    } else {
+      uint64_t d_va = d_row, s_va = s_row;
+      int32_t rem = row_bytes;
+      while (rem > 0) {
+        uint64_t d_off = 0, s_off = 0;
+        const int32_t dn = gva_sc_write(&d_sc, d_va, rem, &d_off);
+        if (dn <= 0) return 1;
+        const int32_t sn = gva_sc_read(&s_sc, s_va, rem, &s_off);
+        if (sn <= 0) return 1;
+        const int32_t step = (dn < sn) ? dn : sn;
+        back_copy_b2b(d_off, s_off, step);
+        d_va += (uint64_t)(uint32_t)step;
+        s_va += (uint64_t)(uint32_t)step;
+        rem -= step;
+      }
+    }
+  }
+  return 0;
+}
+
 __attribute__((noinline))
 static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cache_t *bsc) {
   const uint32_t magic = dibdrv_rd_u32(buf + 0x00);
@@ -9531,7 +9685,7 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
     case KWFEX_DIBDRV_OP_COPY_RECT_32:
       return kwfex_z3e_copy_rect_32(dst, src, w, h, d_str, s_str);
     case KWFEX_DIBDRV_OP_COPY_RECT_32_MEMMOVE:
-      return kwfex_z3e_copy_rect_32_memmove(dst, src, w, h, d_str, s_str);
+      return copy_rect_32_memmove_bsc(dst, src, w, h, d_str, s_str, bsc);
     case KWFEX_DIBDRV_OP_ROP_XOR_32:
       return kwfex_z3e_rop_xor_32(dst, src, w, h, d_str, s_str);
     case KWFEX_DIBDRV_OP_STRETCH_BLIT_32:
