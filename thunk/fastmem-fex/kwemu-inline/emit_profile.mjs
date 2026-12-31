@@ -175,6 +175,33 @@ function memorySummary(memory) {
   };
 }
 
+function kernelBackingMemory(parsed) {
+  const imported = parsed.importedMemories.filter((item) =>
+    item.module === 'env' && item.name === 'memory');
+  assert.ok(imported.length <= 1,
+    'kernel has multiple env.memory backing imports');
+
+  let source;
+  if (imported.length === 1) {
+    source = { kind: 'import', module: imported[0].module,
+      name: imported[0].name, index: imported[0].index };
+  } else {
+    const memoryExports = parsed.exports.filter((item) => item.kind === 2);
+    const named = memoryExports.filter((item) => item.name === 'memory');
+    const candidates = named.length === 1 ? named : memoryExports;
+    assert.equal(candidates.length, 1,
+      'kernel backing memory is neither a unique env.memory import nor a unique memory export');
+    source = { kind: 'export', name: candidates[0].name,
+      index: candidates[0].index };
+  }
+
+  assert.equal(source.index, 0,
+    'pinned kernel backing memory must be memory index 0');
+  const memory = parsed.memories[source.index];
+  assert.ok(memory, 'kernel backing memory index is outside its memory section');
+  return { memory, source };
+}
+
 const log = readFileSync(layoutLogPath, 'utf8');
 const prefix = `KWFEX_INLINE_LAYOUT profile=${profile} `;
 const layoutLine = log.split('\n').find((line) => line.startsWith(prefix));
@@ -186,10 +213,7 @@ assert.equal(cpuLayout.dtlb_entries, '16384');
 assert.equal(cpuLayout.page_shift, '12');
 
 const kernel = parseWasm(readFileSync(kernelPath), 'kernel');
-const kernelMemoryExport = kernel.exports.find((item) => item.name === 'memory' && item.kind === 2);
-assert.ok(kernelMemoryExport, 'pinned kernel does not export its backing memory');
-const kernelMemory = kernel.memories[kernelMemoryExport.index];
-assert.ok(kernelMemory, 'kernel memory export index is outside its memory section');
+const { memory: kernelMemory, source: kernelMemorySource } = kernelBackingMemory(kernel);
 assert.equal(kernelMemory.memory64, profile === 'up64', `${profile}: kernel memory width mismatch`);
 assert.equal(Boolean(cpuLayout.backing_shared), kernelMemory.shared,
   `${profile}: runtime kernel memory sharedness differs from the pinned Wasm binary`);
@@ -276,6 +300,7 @@ writeFileSync(attestationPath, `${JSON.stringify({
   schema: 'kwfex-kwemu-inline-build-layout/v1',
   profile,
   cpu: cpuLayout,
+  kernelBackingSource: kernelMemorySource,
   kernelMemory: memorySummary(kernelMemory),
   d: {
     privateMemIdx: privateIndex,
@@ -288,4 +313,7 @@ writeFileSync(attestationPath, `${JSON.stringify({
     emittedDirectStores: dReport.verification?.backingDirectStores ?? null,
   },
 }, null, 2)}\n`);
-console.log(`KWFEX_INLINE_BUILD_LAYOUT_ATTESTED profile=${profile} private=${privateIndex} backing=${backingIndex} memory64=${kernelMemory.memory64} shared=${kernelMemory.shared} min=${kernelMemory.min} max=${kernelMemory.max ?? 'none'} st_m=${cpuLayout.st_m_offset} tlb_r=${cpuLayout.tlb_r_offset} tlb_w=${cpuLayout.tlb_w_offset}`);
+const kernelMemorySourceLabel = kernelMemorySource.kind === 'import'
+  ? `${kernelMemorySource.module}.${kernelMemorySource.name}`
+  : kernelMemorySource.name;
+console.log(`KWFEX_INLINE_BUILD_LAYOUT_ATTESTED profile=${profile} kernel_source=${kernelMemorySource.kind}:${kernelMemorySourceLabel} kernel_memory_index=${kernelMemorySource.index} private=${privateIndex} backing=${backingIndex} memory64=${kernelMemory.memory64} shared=${kernelMemory.shared} min=${kernelMemory.min} max=${kernelMemory.max ?? 'none'} st_m=${cpuLayout.st_m_offset} tlb_r=${cpuLayout.tlb_r_offset} tlb_w=${cpuLayout.tlb_w_offset}`);

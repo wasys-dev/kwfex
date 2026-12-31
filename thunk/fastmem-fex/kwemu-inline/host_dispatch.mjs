@@ -130,6 +130,9 @@ else {
     `${item.module}.${item.name}` === backingImportName).length, 1,
   'D must import exactly one pinned kernel backing memory');
 }
+const dBackingImport = mode === 'd'
+  ? memoryImports.find((item) => `${item.module}.${item.name}` === backingImportName)
+  : null;
 
 const requiredExports = [
   'memory',
@@ -247,6 +250,24 @@ function readLayout(kernel, memory) {
   assert.equal(values.invalid_tag, '18446744073709551615');
   assert.equal(values.code_flag, '9223372036854775808');
   assert.equal(values.page_shift, '12');
+  if (mode === 'd') {
+    assert.equal(dBackingImport.memory64, profile === 'up64',
+      `${profile}: D backing import width differs from the live kernel target`);
+    assert.equal(dBackingImport.shared, values.backing_shared,
+      `${profile}: D backing import sharedness differs from the live kernel memory`);
+    const pageBytes = 65536n;
+    const currentBytes = BigInt(memory.buffer.byteLength);
+    assert.equal(currentBytes % pageBytes, 0n,
+      'live kernel memory byte length is not a whole Wasm page count');
+    const currentPages = currentBytes / pageBytes;
+    assert.ok(currentPages >= dBackingImport.minimum,
+      'live kernel memory is below the D backing import minimum');
+    assert.ok(dBackingImport.maximum === null || currentPages <= dBackingImport.maximum,
+      'live kernel memory exceeds the D backing import maximum');
+    values.backing_min_pages = dBackingImport.minimum.toString();
+    values.backing_max_pages = dBackingImport.maximum === null
+      ? null : dBackingImport.maximum.toString();
+  }
   assert.equal(values.tlb_r_offset,
     String(BigInt(values.cpu_priv_offset) + BigInt(values.tlb_r_priv_offset)));
   assert.equal(values.tlb_w_offset,
@@ -363,7 +384,12 @@ function instantiateForDispatch(kernel, memory) {
   const importObject = { kwfex_guestva: makeGuestImports() };
   let privateMemory = null;
   if (mode === 'd') {
-    importObject.kwfex_guestva_backing = { mem: memory };
+    // `memory` is the exact object passed by kernel.ts's CPU transport
+    // (`CpuEndpoint` forwards this.memory); use it unchanged for D's import.
+    const kernelBackingMemory = memory;
+    importObject.kwfex_guestva_backing = { mem: kernelBackingMemory };
+    assert.strictEqual(importObject.kwfex_guestva_backing.mem, memory,
+      'D backing import must bind the current kernel Memory object');
     if (memoryImports.length === 2) {
       const backing = memoryImports.find((item) =>
         `${item.module}.${item.name}` === backingImportName);
