@@ -788,6 +788,187 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 27u && req.num_rects == 1u) {
+    /* Exact Wine Bresenham DDA 24bpp BGR -> 32bpp XRGB8888 (rgbReserved = 0x00) stretch oracle
+     * (matching blit_24bpp_to_32_stretch_bsc / op 36). */
+    const int dw = req.dst.width, dh = req.dst.height;
+    const int sw = req.src.width, sh = req.src.height;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) {
+      rc = 1u;
+    } else {
+      int32_t v_err, v_a1, v_a2, v_len, v_st, v_i = 0, v_s = 0;
+      if (sh > dh) {
+        v_err = 3 * dh - 2 * sh;
+        v_a1 = 2 * dh - 2 * sh;
+        v_a2 = 2 * dh;
+        v_len = sh;
+        v_st = 0;
+      } else {
+        v_err = 3 * sh - 2 * dh;
+        v_a1 = 2 * sh - 2 * dh;
+        v_a2 = 2 * sh;
+        v_len = dh;
+        v_st = 1;
+      }
+      for (int dy = 0; dy < dh; ++dy) {
+        int32_t sy = 0;
+        if (v_st) {
+          sy = v_s;
+          if (v_err > 0) {
+            v_s++;
+            v_err += v_a1;
+          } else {
+            v_err += v_a2;
+          }
+          v_i++;
+        } else {
+          while (v_i < v_len) {
+            sy = v_s++;
+            const int last = (v_i == v_len - 1);
+            const int emit = (v_err > 0) || last;
+            if (v_err > 0) {
+              v_err += v_a1;
+            } else {
+              v_err += v_a2;
+            }
+            v_i++;
+            if (emit) break;
+          }
+        }
+        if (sy < 0) sy = 0;
+        if (sy >= sh) sy = sh - 1;
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)dy * req.dst.stride);
+        const uint8_t *sr = src_buf + src_row0 + (ptrdiff_t)sy * req.src.stride;
+        int32_t h_err, h_a1, h_a2, h_len, h_st, h_i = 0, h_s = 0;
+        if (sw > dw) {
+          h_err = 3 * dw - 2 * sw;
+          h_a1 = 2 * dw - 2 * sw;
+          h_a2 = 2 * dw;
+          h_len = sw;
+          h_st = 0;
+        } else {
+          h_err = 3 * sw - 2 * dw;
+          h_a1 = 2 * sw - 2 * dw;
+          h_a2 = 2 * sw;
+          h_len = dw;
+          h_st = 1;
+        }
+        for (int dx = 0; dx < dw; ++dx) {
+          int32_t sx = 0;
+          if (h_st) {
+            sx = h_s;
+            if (h_err > 0) {
+              h_s++;
+              h_err += h_a1;
+            } else {
+              h_err += h_a2;
+            }
+            h_i++;
+          } else {
+            while (h_i < h_len) {
+              sx = h_s++;
+              const int last = (h_i == h_len - 1);
+              const int emit = (h_err > 0) || last;
+              if (h_err > 0) {
+                h_err += h_a1;
+              } else {
+                h_err += h_a2;
+              }
+              h_i++;
+              if (emit) break;
+            }
+          }
+          if (sx < 0) sx = 0;
+          if (sx >= sw) sx = sw - 1;
+          const uint8_t *p = sr + (size_t)sx * 3u;
+          d32[dx] = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+        }
+      }
+    }
+  }
+  else if (req.variant == 28u && req.num_rects == 1u) {
+    /* Exact filled/ring Ellipse oracle (matching ellipse_arc_fill_32_bsc / op 37):
+     *   dst={w,h,d_stride}, dst.red_mask=color, sca=mode(0=fill,1=ring), offset_x=border_w. */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t color = req.dst.red_mask;
+    const int mode = (int)req.source_constant_alpha;
+    const int bw = req.offset_x;
+    if (w <= 0 || h <= 0 || (mode != 0 && mode != 1) || (mode == 1 && bw <= 0)) {
+      rc = 1u;
+    } else if (mode == 0 || w <= 2 * bw || h <= 2 * bw || w <= 2 || h <= 2) {
+      if (w <= 2 || h <= 2) {
+        for (int y = 0; y < h; ++y) {
+          uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+          for (int x = 0; x < w; ++x) d32[x] = color;
+        }
+      } else {
+        const int64_t w2 = (int64_t)w * (int64_t)w;
+        const int64_t h2 = (int64_t)h * (int64_t)h;
+        const int64_t rhs = w2 * h2;
+        for (int y = 0; y < h; ++y) {
+          const int64_t dy = (int64_t)(2 * y - (h - 1));
+          const int64_t term_y = dy * dy * w2;
+          int inset = w / 2 + 1;
+          for (int i = 0; i <= w / 2; ++i) {
+            const int64_t dx = (int64_t)(2 * i - (w - 1));
+            if (dx * dx * h2 + term_y <= rhs) {
+              inset = i;
+              break;
+            }
+          }
+          uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+          for (int x = inset; x < w - inset; ++x) d32[x] = color;
+        }
+      }
+    } else {
+      const int iw = w - 2 * bw, ih = h - 2 * bw;
+      const int64_t w2 = (int64_t)w * (int64_t)w;
+      const int64_t h2 = (int64_t)h * (int64_t)h;
+      const int64_t rhs = w2 * h2;
+      const int64_t iw2 = (int64_t)iw * (int64_t)iw;
+      const int64_t ih2 = (int64_t)ih * (int64_t)ih;
+      const int64_t irhs = iw2 * ih2;
+      for (int y = 0; y < h; ++y) {
+        const int64_t dy = (int64_t)(2 * y - (h - 1));
+        const int64_t term_y = dy * dy * w2;
+        int outer_inset = w / 2 + 1;
+        for (int i = 0; i <= w / 2; ++i) {
+          const int64_t dx = (int64_t)(2 * i - (w - 1));
+          if (dx * dx * h2 + term_y <= rhs) {
+            outer_inset = i;
+            break;
+          }
+        }
+        const int outer_r = w - 1 - outer_inset;
+        if (outer_inset > outer_r) continue;
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        if (y < bw || y >= h - bw) {
+          for (int x = outer_inset; x <= outer_r; ++x) d32[x] = color;
+          continue;
+        }
+        const int64_t idy = (int64_t)(2 * (y - bw) - (ih - 1));
+        const int64_t iterm_y = idy * idy * iw2;
+        int inner_inset = iw / 2 + 1;
+        for (int i = 0; i <= iw / 2; ++i) {
+          const int64_t idx = (int64_t)(2 * i - (iw - 1));
+          if (idx * idx * ih2 + iterm_y <= irhs) {
+            inner_inset = i;
+            break;
+          }
+        }
+        if (inner_inset * 2 >= iw) {
+          for (int x = outer_inset; x <= outer_r; ++x) d32[x] = color;
+          continue;
+        }
+        const int in_l = bw + inner_inset;
+        const int in_r = w - 1 - bw - inner_inset;
+        const int left_r = (in_l - 1 < outer_r) ? (in_l - 1) : outer_r;
+        for (int x = outer_inset; x <= left_r; ++x) d32[x] = color;
+        const int right_l = (in_r + 1 > outer_inset) ? (in_r + 1) : outer_inset;
+        for (int x = right_l; x <= outer_r; ++x) d32[x] = color;
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
