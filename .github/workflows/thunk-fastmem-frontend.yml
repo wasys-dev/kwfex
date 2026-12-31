@@ -543,26 +543,46 @@ jobs:
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
             --export=kwfex_wine_blend_32 \
+            --export=kwfex_wine_blend_8888_src_alpha_255 \
+            --export=kwfex_wine_blend_8888_src_alpha_200 \
+            --export=kwfex_wine_blend_32_src_alpha_255 \
+            --export=kwfex_wine_blend_32_src_alpha_200 \
             --export=kwfex_wine_blend_565 --export=kwfex_wine_solid_32 \
             --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
             "$RUNNER_TEMP/wine-guestva-lowered.o" -o "$RUNNER_TEMP/wine-guestva-placeholders.wasm"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
             --export=kwfex_wine_blend_32 \
+            --export=kwfex_wine_blend_8888_src_alpha_255 \
+            --export=kwfex_wine_blend_8888_src_alpha_200 \
+            --export=kwfex_wine_blend_32_src_alpha_255 \
+            --export=kwfex_wine_blend_32_src_alpha_200 \
             --export=kwfex_wine_blend_565 --export=kwfex_wine_solid_32 \
             --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
             --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
             --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_blend_8888_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_8888_src_alpha_200 \
+            --export=kwfex_c1_atomic_blend_32_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_32_src_alpha_200 \
             --export=kwfex_c1_atomic_solid_32 --export=kwfex_c1_atomic_copy_rect_32 \
             "$RUNNER_TEMP/wine-auto-hoist-lowered.o" \
             "$RUNNER_TEMP/wine-preflight-fused.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
             --export=kwfex_wine_blend_32 \
+            --export=kwfex_wine_blend_8888_src_alpha_255 \
+            --export=kwfex_wine_blend_8888_src_alpha_200 \
+            --export=kwfex_wine_blend_32_src_alpha_255 \
+            --export=kwfex_wine_blend_32_src_alpha_200 \
             --export=kwfex_wine_blend_565 --export=kwfex_wine_solid_32 \
             --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
             --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
             --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_blend_8888_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_8888_src_alpha_200 \
+            --export=kwfex_c1_atomic_blend_32_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_32_src_alpha_200 \
             --export=kwfex_c1_atomic_solid_32 --export=kwfex_c1_atomic_copy_rect_32 \
             "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o" \
             "$RUNNER_TEMP/wine-preflight-fused.o" \
@@ -766,12 +786,16 @@ jobs:
             node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
               "$simd_wat" "$out/wine-simd-${width}-function-audit.json"
             jq -e '
-              (.rows | length == 4) and
+              (.rows | length == 8) and
               all(.rows[];
                 .extract_lane == 0 and .replace_lane == 0 and .simd_ops > 0) and
               all(.rows[] | select(
                     .export == "kwfex_wine_blend_8888" or
-                    .export == "kwfex_wine_blend_32");
+                    .export == "kwfex_wine_blend_32" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_255" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_200" or
+                    .export == "kwfex_wine_blend_32_src_alpha_255" or
+                    .export == "kwfex_wine_blend_32_src_alpha_200");
                 .v128_loads > 0 and .v128_stores > 0) and
               all(.rows[] | select(.export == "kwfex_wine_solid_32");
                 .v128_stores > 0 or .memory_fills > 0) and
@@ -782,7 +806,7 @@ jobs:
               jq . "$out/wine-simd-${width}-function-audit.json" >&2
               exit 1
             }
-            echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=4 extract_lane=0 replace_lane=0"
+            echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=8 extract_lane=0 replace_lane=0"
           done
           wasm2wat --enable-all --generate-names \
             "$out/portable-over-auto-simd-mode-d-up64.wasm" \

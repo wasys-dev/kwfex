@@ -93,6 +93,14 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
       "kwfex_c1_preflight_rect_write",
       "kwfex_c1_atomic_blend_8888",
       "kwfex_c1_atomic_blend_32",
+      "kwfex_wine_blend_8888_src_alpha_255",
+      "kwfex_wine_blend_8888_src_alpha_200",
+      "kwfex_wine_blend_32_src_alpha_255",
+      "kwfex_wine_blend_32_src_alpha_200",
+      "kwfex_c1_atomic_blend_8888_src_alpha_255",
+      "kwfex_c1_atomic_blend_8888_src_alpha_200",
+      "kwfex_c1_atomic_blend_32_src_alpha_255",
+      "kwfex_c1_atomic_blend_32_src_alpha_200",
       "kwfex_c1_atomic_solid_32",
       "kwfex_c1_atomic_copy_rect_32",
     ];
@@ -975,6 +983,7 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
   const kernels = [
     {
       name: "blend_8888",
+      mode: "const_alpha",
       normal: "kwfex_wine_blend_8888",
       atomic: "kwfex_c1_atomic_blend_8888",
       prepare: (host, instance, width, height, exportName, options) =>
@@ -983,8 +992,45 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
     },
     {
       name: "blend_32",
+      mode: "const_alpha",
       normal: "kwfex_wine_blend_32",
       atomic: "kwfex_c1_atomic_blend_32",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "blend_8888_src_alpha_255",
+      mode: "src_alpha_255",
+      normal: "kwfex_wine_blend_8888_src_alpha_255",
+      atomic: "kwfex_c1_atomic_blend_8888_src_alpha_255",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "blend_8888_src_alpha_200",
+      mode: "src_alpha_const",
+      normal: "kwfex_wine_blend_8888_src_alpha_200",
+      atomic: "kwfex_c1_atomic_blend_8888_src_alpha_200",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "blend_32_src_alpha_255",
+      mode: "src_alpha_255",
+      normal: "kwfex_wine_blend_32_src_alpha_255",
+      atomic: "kwfex_c1_atomic_blend_32_src_alpha_255",
+      prepare: (host, instance, width, height, exportName, options) =>
+        prepareWineBlend(host, instance, width, height, exportName, options),
+      readsSource: true,
+    },
+    {
+      name: "blend_32_src_alpha_200",
+      mode: "src_alpha_const",
+      normal: "kwfex_wine_blend_32_src_alpha_200",
+      atomic: "kwfex_c1_atomic_blend_32_src_alpha_200",
       prepare: (host, instance, width, height, exportName, options) =>
         prepareWineBlend(host, instance, width, height, exportName, options),
       readsSource: true,
@@ -1076,6 +1122,7 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
         ensure(ordinary.callbackDelta === 0 && fused.callbackDelta === 0,
                `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} was not warm/zero-C-call: ordinary=${ordinary.callbackDelta} fused=${fused.callbackDelta}`);
         rows.push({ variant, width: widthLabel, kernel: kernel.name,
+                    mode: kernel.mode ?? "not_applicable",
                     rect: `${width}x${height}`, negative_stride: negativeStride,
                     sha256: fused.digest, warm_0_c_calls: true });
       }
@@ -1202,6 +1249,7 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
         ensure(loadDelta <= 1 && callbackDelta <= 1,
                `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} ${fault} exceeded bounded fault probe: loads=${loadDelta} stores=${storeDelta}`);
         faultRows.push({ variant, width: widthLabel, kernel: kernel.name,
+                         mode: kernel.mode ?? "not_applicable",
                          fault, status, bytes_mutated: 0, callbacks: callbackDelta,
                          status_probe_calls: loadDelta, dummy_writes: storeDelta,
                          source_last_page: fault === "unmapped-src" ? srcLastPage.toString() : null });
@@ -1237,7 +1285,8 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
   };
   writeFileSync(`${outDir}/c1-atomic-wine-preflight-report.json`,
                 `${JSON.stringify(report, null, 2)}\n`);
-  console.log("KWFEX_C1_ATOMIC_WINE_PREFLIGHT=PASS kernels=4 variants=scalar,simd widths=UP32,UP64 faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 imports=12 extract_lane=0 replace_lane=0 liveLinuxIntegration=false");
+  console.log("KWFEX_C1_ATOMIC_WINE_PREFLIGHT=PASS kernels=4 kernel_entries=8 variants=scalar,simd widths=UP32,UP64 faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 imports=12 extract_lane=0 replace_lane=0 liveLinuxIntegration=false");
+  console.log("KWFEX_C1_WINE_AC_SRC_ALPHA=PASS modes=const_alpha,src_alpha_255,src_alpha_const widths=UP32,UP64 atomic_preflight=1 bytes_mutated=0 extract_lane=0 replace_lane=0 imports=12 pixel_math_changes=0 liveLinuxIntegration=false");
   console.log("KWFEX_C1_ATOMIC_WINE_PREFLIGHT_SPANS=PASS rect=256x256 pages=64 rw_probes_le_8=1 write_probes_le_4=1 max_span_pages=16");
   return report;
 }

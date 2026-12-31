@@ -17,6 +17,10 @@ for (let i = 0; i < starts.length; i++) {
 const wineExports = [
   "kwfex_wine_blend_8888",
   "kwfex_wine_blend_32",
+  "kwfex_wine_blend_8888_src_alpha_255",
+  "kwfex_wine_blend_8888_src_alpha_200",
+  "kwfex_wine_blend_32_src_alpha_255",
+  "kwfex_wine_blend_32_src_alpha_200",
   "kwfex_wine_solid_32",
   "kwfex_wine_copy_rect_32",
 ];
@@ -58,7 +62,8 @@ for (const name of exports) {
   } else {
     assert(row.simd_ops > 0, `${name} implementation ${implementation} was not SIMD-vectorized`);
   }
-  if (name === "kwfex_wine_blend_8888" || name === "kwfex_wine_blend_32") {
+  if (name.startsWith("kwfex_wine_blend_8888") ||
+      name.startsWith("kwfex_wine_blend_32")) {
     assert(row.v128_loads > 0 && row.v128_stores > 0,
       `${name} must contain vector backing loads and stores`);
   }

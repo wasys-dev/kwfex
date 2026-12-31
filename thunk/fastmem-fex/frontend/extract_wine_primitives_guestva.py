@@ -286,6 +286,30 @@ void kwfex_wine_blend_32(const dib_info *dst, const RECT *rect,
   blend_rects_32(dst, 1, rect, src, offset, blend);
 }
 __attribute__((visibility("default")))
+void kwfex_wine_blend_8888_src_alpha_255(const dib_info *dst, const RECT *rect,
+                                          const dib_info *src, const POINT *offset) {
+  const BLENDFUNCTION blend = {0, 0, 255, AC_SRC_ALPHA};
+  blend_rects_8888(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_blend_8888_src_alpha_200(const dib_info *dst, const RECT *rect,
+                                          const dib_info *src, const POINT *offset) {
+  const BLENDFUNCTION blend = {0, 0, 200, AC_SRC_ALPHA};
+  blend_rects_8888(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_blend_32_src_alpha_255(const dib_info *dst, const RECT *rect,
+                                        const dib_info *src, const POINT *offset) {
+  const BLENDFUNCTION blend = {0, 0, 255, AC_SRC_ALPHA};
+  blend_rects_32(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_blend_32_src_alpha_200(const dib_info *dst, const RECT *rect,
+                                        const dib_info *src, const POINT *offset) {
+  const BLENDFUNCTION blend = {0, 0, 200, AC_SRC_ALPHA};
+  blend_rects_32(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
 void kwfex_wine_blend_555(const dib_info *dst, const RECT *rect,
                           const dib_info *src, const POINT *offset) {
   const BLENDFUNCTION blend = {0, 0, 220, 0};
