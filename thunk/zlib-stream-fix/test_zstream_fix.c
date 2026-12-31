@@ -270,11 +270,18 @@ static void test_blocker2_window_bits_and_api_eligibility(void) {
   /* 2e. Fault & overflow safety (preflight miss -100/-101, >47-bit VA, wraparound) */
   kwfex_zstep(&g_mm, 503u, 1u, make_cmd(KWFEX_ZSTEP_OPEN_I, -15, 0), 0u, 0u, 0u, reply);
   CHECK(reply_rc(reply) == Z_OK, "open for fault test");
-  g_mm.fail_on_read = 1; g_mm.fail_va = in_va + 4096u;
+  g_mm.fail_on_read = 1; g_mm.fail_va = in_va + 16u;
   kwfex_zstep(&g_mm, 503u, 1u, make_cmd(KWFEX_ZSTEP_RUN_I, Z_FINISH, 0),
               (uint64_t)c_m12 | ((uint64_t)sizeof(raw) << 32u), in_va, out_va, reply);
-  CHECK(reply_rc(reply) == KWFEX_ZSTEP_MISS_IN, "read preflight miss -100");
+  CHECK(reply_rc(reply) == KWFEX_ZSTEP_MISS_IN && reply[1] == 0u, "read preflight miss -100");
   g_mm.fail_on_read = 0;
+
+  /* Also verify write preflight miss -101 at second output page (+4096) */
+  g_mm.fail_on_write = 1; g_mm.fail_va = out_va + 4096u;
+  kwfex_zstep(&g_mm, 503u, 1u, make_cmd(KWFEX_ZSTEP_RUN_I, Z_FINISH, 0),
+              (uint64_t)c_m12 | ((uint64_t)sizeof(raw) << 32u), in_va, out_va, reply);
+  CHECK(reply_rc(reply) == KWFEX_ZSTEP_MISS_OUT && reply[1] == 4096u, "write preflight miss -101");
+  g_mm.fail_on_write = 0;
 
   kwfex_zstep(&g_mm, 503u, 1u, make_cmd(KWFEX_ZSTEP_RUN_I, Z_FINISH, 0),
               (uint64_t)16u | ((uint64_t)16u << 32u), UINT64_C(0xfffffffffffffff8), out_va, reply);
