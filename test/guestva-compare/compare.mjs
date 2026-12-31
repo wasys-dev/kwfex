@@ -2144,7 +2144,7 @@ function parseZ2LiveWine(root) {
 	};
 	const expectedMarkers = { halt: 8, pe: 7, repeat: 8, cow: 7, parity: 1, eAutoPrimaryCow: 1, eAutoSimdPrimaryCow: 1, eAutoSimdAcSrcAlphaCow: 1 };
 	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v7" ||
-		summary.policy !== "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" || summary.traceInTimedLoop !== false ||
+		summary.policy !== "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" || summary.traceInTimedLoop !== false ||
 		summary.liveLinuxIntegration !== true || summary.liveWineModeDAccepted !== true ||
 		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18339711677 ||
 		summary.z3Artifact !== 18338241790 || summary.z3PageSliceStatsArtifact !== 18325563472 ||
