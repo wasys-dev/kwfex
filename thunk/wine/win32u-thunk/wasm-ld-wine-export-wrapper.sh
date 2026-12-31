@@ -36,6 +36,7 @@ if [[ "$output" == *vmlinux.unstripped && "$relocatable" == 0 ]]; then
     --export=kwfex_wine_gva_pf_addr_v1 \
     --export=kwfex_wine_gva_pf_access_v1 \
     --export=kwfex_wine_gva_cur_rip_v1 \
+    --export=kwfex_wine_gva_cur_pgd_v1 \
     --export=kwfex_wine_gva_read_calls_v1 \
     --export=kwfex_wine_gva_write_calls_v1 \
     --export=kwfex_wine_gva_fault_calls_v1 \

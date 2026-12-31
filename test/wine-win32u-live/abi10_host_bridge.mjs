@@ -100,7 +100,9 @@ function freshStats(label) {
 
 let stats = freshStats(runLabel);
 let stage1Base = stage1Host.getStats();
-let lastFaultKey = null;
+// Correlate faults & restarts by (pgd/ASID, rip, reqVa), NOT rip:reqVa alone
+// (critical after fork() where parent & child share identical RIP & reqVa!).
+const pendingFaultKeys = new Map();
 
 function toNum(v) {
   const b = typeof v === "bigint" ? v : BigInt(v);
@@ -291,17 +293,23 @@ function accumulateGva(kernel) {
   stats.gvaWriteBytes += Number(kernel.kwfex_wine_gva_write_bytes_v1());
 }
 
-function unwindIfPageFault(kernel, rip, reqVa, phase, attempt) {
+function unwindIfPageFault(kernel, pgd, rip, reqVa, phase, attempt) {
   const pending = Number(kernel.kwfex_wine_gva_pf_pending_v1()) !== 0;
   if (!pending) return null;
   const faultVa = BigInt(kernel.kwfex_wine_gva_pf_addr_v1());
   const faultAccess = Number(kernel.kwfex_wine_gva_pf_access_v1()) === 1 ? "write" : "read";
   stats.pageFaultUnwinds++;
-  lastFaultKey = `${hex64(rip)}:${hex64(reqVa)}`;
+  const callKey = `${hex64(pgd)}:${hex64(rip)}:${hex64(reqVa)}`;
+  const prev = pendingFaultKeys.get(callKey);
+  pendingFaultKeys.set(callKey, {
+    faults: (prev ? prev.faults : 0) + 1,
+    committed: false,
+  });
   if (stats.faultTrace.length < 64) {
     stats.faultTrace.push({
       attempt,
       event: "page_fault_unwind",
+      pgd: hex64(pgd),
       rip: hex64(rip),
       reqVa: hex64(reqVa),
       phase,
@@ -319,12 +327,13 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
   const op = Number(opId) >>> 0;
   const mode = Number(modeFlags) >>> 0;
   const rip = BigInt(kernel.kwfex_wine_gva_cur_rip_v1());
+  const pgd = BigInt(kernel.kwfex_wine_gva_cur_pgd_v1());
   const attempt = ++stats.dispatchAttempts;
-  const callKey = `${hex64(rip)}:${hex64(reqVa)}`;
-  const isRestart = lastFaultKey !== null && lastFaultKey === callKey;
+  const callKey = `${hex64(pgd)}:${hex64(rip)}:${hex64(reqVa)}`;
+  const priorFault = pendingFaultKeys.get(callKey);
+  const isRestart = Boolean(priorFault && !priorFault.committed);
   if (isRestart) {
     stats.sameRipRestarts++;
-    lastFaultKey = null;
   }
 
   if (op !== OP_WINE_DIB_BLEND_RECTS) {
@@ -335,7 +344,7 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
   const mm = makeMm(kernel, memory, cpu);
   const reqRes = mm.readSpan(BigInt(reqVa), 136);
   if (reqRes.status !== 0) {
-    const pf = unwindIfPageFault(kernel, rip, reqVa, "read_req", attempt);
+    const pf = unwindIfPageFault(kernel, pgd, rip, reqVa, "read_req", attempt);
     if (pf !== null) return pf;
     stats.invalidArgRejects++;
     accumulateGva(kernel);
@@ -419,7 +428,7 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
 
   if (st !== KWFEX_WINE_BLEND_OK) {
     if (res.faultKind === "page_fault" || Number(kernel.kwfex_wine_gva_pf_pending_v1()) !== 0) {
-      const pf = unwindIfPageFault(kernel, rip, reqVa, res.faultPhase || "wasm_host_preflight_or_stage", attempt);
+      const pf = unwindIfPageFault(kernel, pgd, rip, reqVa, res.faultPhase || "wasm_host_preflight_or_stage", attempt);
       if (pf !== null) return pf;
     }
     if (st === KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED || res.faultKind === "unsupported") {
@@ -441,17 +450,21 @@ function dispatch(kernel, memory, cpu, opId, reqVa, modeFlags) {
   stats.wasmBlendCommits++;
   if (req.variant === 1) stats.variant8888++;
   else if (req.variant === 2) stats.variant32++;
-  if (isRestart && stats.faultTrace.length < 64) {
-    stats.faultTrace.push({
-      attempt,
-      event: "same_rip_restart_commit",
-      rip: hex64(rip),
-      reqVa: hex64(reqVa),
-      phase: "commit_complete",
-      faultVa: null,
-      faultAccess: null,
-      committed: true,
-    });
+  if (isRestart) {
+    pendingFaultKeys.delete(callKey);
+    if (stats.faultTrace.length < 64) {
+      stats.faultTrace.push({
+        attempt,
+        event: "same_rip_restart_commit",
+        pgd: hex64(pgd),
+        rip: hex64(rip),
+        reqVa: hex64(reqVa),
+        phase: "commit_complete",
+        faultVa: null,
+        faultAccess: null,
+        committed: true,
+      });
+    }
   }
 
   accumulateGva(kernel);
@@ -487,7 +500,7 @@ function snapshotAndReset(nextLabel, outPath) {
     writeFileSync(abs, `${JSON.stringify(snap, null, 2)}\n`);
   }
   stage1Base = stage1Host.getStats();
-  lastFaultKey = null;
+  pendingFaultKeys.clear();
   stats = freshStats(nextLabel || runLabel);
   return snap;
 }

@@ -243,7 +243,13 @@ jobs:
           KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=1 KWFEX_WINE_DIB_BLEND_FASTMEM=0 \
             KWFEX_WINE_DIB_BLEND_PROVIDER="$PROV_SO" KWFEX_WINE_DIB_BLEND_SOCK="$SOCK1" \
             timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
-            > out/evidence/stage1-mixed-stdout.txt 2> out/evidence/stage1-mixed-stderr.txt
+            > out/evidence/stage1-mixed-stdout.txt 2> out/evidence/stage1-mixed-stderr.txt || {
+              echo "=== STAGE 1 FAILURE DIAGNOSTICS ==="
+              cat out/evidence/stage1-server.log || true
+              cat out/evidence/stage1-mixed-stderr.txt || true
+              cat out/evidence/stage1-mixed-stdout.txt || true
+              exit 1
+            }
           kill -TERM "$srvpid"; wait "$srvpid"; srvpid=""
           cat out/evidence/stage1-mixed-stats.json
           grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence/stage1-mixed-stderr.txt
@@ -546,6 +552,7 @@ jobs:
               "kwfex_wine_gva_check_write_v1", "kwfex_wine_gva_page_info_v1",
               "kwfex_wine_gva_pf_pending_v1", "kwfex_wine_gva_pf_addr_v1",
               "kwfex_wine_gva_pf_access_v1", "kwfex_wine_gva_cur_rip_v1",
+              "kwfex_wine_gva_cur_pgd_v1",
               "kwfex_wine_gva_read_calls_v1", "kwfex_wine_gva_write_calls_v1",
               "kwfex_wine_gva_fault_calls_v1", "kwfex_wine_gva_read_bytes_v1",
               "kwfex_wine_gva_write_bytes_v1",
@@ -631,11 +638,13 @@ jobs:
                 throw new Error(`bad exit tuple for ${m}: ${JSON.stringify(ex)}`);
               }
             }
-            // THUNK-FAULT-RESTART-1231: verify genuine fault -> same-RIP restart -> commit=1 trace!
-            const hasWriteFault = sp.faultTrace.some((e) => e.event === "page_fault_unwind" && e.faultAccess === "write");
-            const hasRestartCommit = sp.faultTrace.some((e) => e.event === "same_rip_restart_commit" && e.committed === true);
-            if (!hasWriteFault || !hasRestartCommit || sp.pageFaultUnwinds < 3 || sp.sameRipRestarts < 1 || sp.x86FallbackCalls !== 0 || sp.invalidArgRejects < 1 || sp.unsupportedRejects < 1) {
-              throw new Error("probe fault-restart contract failed: " + JSON.stringify(sp));
+            // THUNK-FAULT-RESTART-1231 + GUESTVA-INLINE-1231:
+            // Correlate fault unwind -> same-RIP restart -> commit=1 by (pgd/ASID, rip, reqVa)!
+            const writeFaults = sp.faultTrace.filter((e) => e.event === "page_fault_unwind" && e.faultAccess === "write" && e.pgd && e.pgd !== "0x0");
+            const restartCommits = sp.faultTrace.filter((e) => e.event === "same_rip_restart_commit" && e.committed === true && e.pgd && e.pgd !== "0x0");
+            const correlated = restartCommits.some((c) => writeFaults.some((f) => f.pgd === c.pgd && f.rip === c.rip && f.reqVa === c.reqVa && f.attempt < c.attempt));
+            if (!correlated || sp.pageFaultUnwinds < 3 || sp.sameRipRestarts < 1 || sp.x86FallbackCalls !== 0 || sp.invalidArgRejects < 1 || sp.unsupportedRejects < 1) {
+              throw new Error("probe (pgd,rip,reqVa) fault-restart contract failed: " + JSON.stringify(sp));
             }
             // Pure real Wine PE counts (strictly separated from probe fixture!).
             if (

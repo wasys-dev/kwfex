@@ -118,11 +118,23 @@ function handleCall(reqBuf, hdrBuf, vasBuf, rectsBuf, srcBuf, dstBuf) {
 
   if (mode === "mixed") {
     const writes = [];
+    const sliceSpan = (buf, baseVa, va, len) => {
+      if (va < baseVa) return null;
+      const off = va - baseVa;
+      const end = off + BigInt(len);
+      if (end > BigInt(buf.length)) return null;
+      const copy = new Uint8Array(len);
+      copy.set(buf.subarray(Number(off), Number(end)));
+      return copy;
+    };
     const mm = {
       readSpan(va, len) {
-        if (va === req.rectsVa && len === rectsBuf.length) return { status: 0, bytes: new Uint8Array(rectsBuf) };
-        if (va === srcMinVa && len === srcBuf.length) return { status: 0, bytes: new Uint8Array(srcBuf) };
-        if (va === dstMinVa && len === dstBuf.length) return { status: 0, bytes: new Uint8Array(dstBuf) };
+        const rr = sliceSpan(rectsBuf, req.rectsVa, va, len);
+        if (rr) return { status: 0, bytes: rr };
+        const sr = sliceSpan(srcBuf, srcMinVa, va, len);
+        if (sr) return { status: 0, bytes: sr };
+        const dr = sliceSpan(dstBuf, dstMinVa, va, len);
+        if (dr) return { status: 0, bytes: dr };
         return { status: -1, bytes: new Uint8Array(0) };
       },
       writeSpan(va, bytes) {

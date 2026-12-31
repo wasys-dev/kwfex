@@ -45,6 +45,7 @@ var gva_pf_pending: bool = false;
 var gva_pf_addr: u64 = 0;
 var gva_pf_access: u32 = 0;
 var gva_cur_rip: u64 = 0;
+var gva_cur_pgd: u64 = 0;
 
 fn bump(value: *u64) void {
     value.* +|= 1;
@@ -331,6 +332,9 @@ export fn kwfex_wine_gva_pf_access_v1() u32 {
 export fn kwfex_wine_gva_cur_rip_v1() u64 {
     return gva_cur_rip;
 }
+export fn kwfex_wine_gva_cur_pgd_v1() u64 {
+    return gva_cur_pgd;
+}
 export fn kwfex_wine_gva_read_calls_v1() u64 {
     return gva_reads;
 }
@@ -351,6 +355,7 @@ pub fn submit(s: c.St) c.Error!c.Exit {
     const g = &s.r.gpr;
     _ = kwfex_wine_gva_reset_v1(&s);
     gva_cur_rip = s.r.rip;
+    gva_cur_pgd = s.m.pgd;
     const op_id: u32 = @truncate(g[c.RBX]);
     const req_va: u64 = g[c.RDX];
     const mode_flags: u64 = g[c.RSI];
