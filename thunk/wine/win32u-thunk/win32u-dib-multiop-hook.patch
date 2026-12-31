@@ -26,7 +26,7 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 +            dst_c.log_x = xDest; dst_c.log_y = yDest;
 +            dst_c.log_width = widthDest; dst_c.log_height = heightDest;
 +            dst_c.layout = dc_dst->attr->layout;
-+            if (!get_vis_rectangles( dc_dst, &dst_c, dc_src, &src_c ) &&
++            if (get_vis_rectangles( dc_dst, &dst_c, dc_src, &src_c ) &&
 +                src_c.x >= 0 && src_c.y >= 0 &&
 +                src_c.width == widthSrc && src_c.height == heightSrc &&
 +                dst_c.width == widthDest && dst_c.height == heightDest &&
