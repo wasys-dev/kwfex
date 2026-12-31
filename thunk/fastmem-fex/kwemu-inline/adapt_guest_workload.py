@@ -51,6 +51,14 @@ def main() -> None:
     )
     source = replace_once(
         source,
+        "#define CPUID_MAGIC UINT32_C(0x4b564b32)\n",
+        "#define CPUID_MAGIC UINT32_C(0x4b564b32)\n"
+        "/* Arm 1 is kernel-local mixed C; arm 2 enters the imported Wasm bridge. */\n"
+        "#define KWFEX_FT_WASM_DISPATCH_ARM UINT32_C(2)\n",
+        "route checked C and inline D to the host Wasm dispatcher",
+    )
+    source = replace_once(
+        source,
         "demand_retries=%u",
         "manual_demand_retries=%u",
         "distinguish manual pre-touch from Linux restart",
@@ -105,7 +113,8 @@ static void print_hex(const uint8_t *bytes, uint32_t count)
     source = replace_once(
         source,
         "\t\tmetrics = transport_call(op, args, output, KWFEX_ARM);\n",
-        "\t\tmetrics = protected_transport_call(op, args, output, KWFEX_ARM);\n",
+        "\t\tmetrics = protected_transport_call(\n"
+        "\t\t\top, args, output, KWFEX_FT_WASM_DISPATCH_ARM);\n",
         "protected C/D call",
     )
     source = replace_once(

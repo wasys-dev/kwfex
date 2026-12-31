@@ -6,6 +6,12 @@ pinned inline D artifact with C as its miss/fault path. The default kernel and
 ordinary execution path are unchanged; the workflow selects C or D only for
 its guest probe.
 
+The guest's compile-time arm value labels checked C versus inline D and its
+test expectations. Both arms send CPUID transport arm `2`, which is the pinned
+service's imported `kwfex_fex.dispatch` route. Transport arm `1` instead runs
+the legacy kernel-local mixed handler and is not evidence of C or D Wasm
+dispatch.
+
 ## Binding lifetime and layout
 
 The CPUID adapter receives an `x64.St` pointer. Its `m` field points to the
