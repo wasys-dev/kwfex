@@ -3818,13 +3818,15 @@ int32_t kwfex_z3e_stretch_blit_32(
   return kwfex_z3e_stretch_32_v128(dst_va, src_va, dst_w, dst_h, d_stride, src_w, src_h, s_stride);
 }
 
-static inline int32_t clip_read_rect_16(uint64_t r_va, int32_t out[4]) {
+__attribute__((noinline))
+static int32_t clip_read_rect_16(uint64_t r_va, int32_t out[4]) {
   uint64_t off = 0;
   if (gva_ps_read_span(r_va, 16, &off) >= 16) {
-    out[0] = (int32_t)back_load_u32(off);
-    out[1] = (int32_t)back_load_u32(off + 4u);
-    out[2] = (int32_t)back_load_u32(off + 8u);
-    out[3] = (int32_t)back_load_u32(off + 12u);
+    volatile int32_t *vo = out;
+    vo[0] = (int32_t)back_load_u32(off);
+    vo[1] = (int32_t)back_load_u32(off + 4u);
+    vo[2] = (int32_t)back_load_u32(off + 8u);
+    vo[3] = (int32_t)back_load_u32(off + 12u);
     return 0;
   }
   uint8_t b[16];
@@ -3834,22 +3836,25 @@ static inline int32_t clip_read_rect_16(uint64_t r_va, int32_t out[4]) {
     if (gva_ps_read_span(r_va + (uint64_t)k, 1, &bo) < 1) return -1;
     b[k] = (uint8_t)back_load_u8(bo);
   }
+  volatile int32_t *vo = out;
   #pragma clang loop vectorize(disable) unroll(disable)
   for (int32_t i = 0; i < 4; ++i) {
     const int32_t o = i * 4;
-    out[i] = (int32_t)((uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) |
-                       ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24));
+    vo[i] = (int32_t)((uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) |
+                      ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24));
   }
   return 0;
 }
 
-static inline int clip_clamp_rect(const int32_t r[4], int32_t bw, int32_t bh, int32_t out[4]) {
-  int32_t l = r[0] < 0 ? 0 : r[0];
-  int32_t t = r[1] < 0 ? 0 : r[1];
-  int32_t ri = r[2] > bw ? bw : r[2];
-  int32_t b = r[3] > bh ? bh : r[3];
+__attribute__((noinline))
+static int clip_clamp_rect(const volatile int32_t *r, int32_t bw, int32_t bh, int32_t out[4]) {
+  const int32_t l = r[0] < 0 ? 0 : r[0];
+  const int32_t t = r[1] < 0 ? 0 : r[1];
+  const int32_t ri = r[2] > bw ? bw : r[2];
+  const int32_t b = r[3] > bh ? bh : r[3];
   if (ri <= l || b <= t) return 0;
-  out[0] = l; out[1] = t; out[2] = ri - l; out[3] = b - t;
+  volatile int32_t *vo = out;
+  vo[0] = l; vo[1] = t; vo[2] = ri - l; vo[3] = b - t;
   return 1;
 }
 
