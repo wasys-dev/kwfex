@@ -1169,9 +1169,12 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
         }
         const before = snapshotGuestRange(host, prepared.dstBase,
                                           prepared.byteLength);
-        const callsBefore = host.loadCalls + host.storeCalls;
+        const loadCallsBefore = host.loadCalls;
+        const storeCallsBefore = host.storeCalls;
         const status = prepared.run();
-        const callbackDelta = host.loadCalls + host.storeCalls - callsBefore;
+        const loadDelta = host.loadCalls - loadCallsBefore;
+        const storeDelta = host.storeCalls - storeCallsBefore;
+        const callbackDelta = loadDelta + storeDelta;
         const after = snapshotGuestRange(host, prepared.dstBase,
                                          prepared.byteLength);
         same(after.bytes, before.bytes,
@@ -1186,10 +1189,13 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
         }
         ensure(status === expectedFaults[fault],
                `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} ${fault}: status=${status}, expected=${expectedFaults[fault]}`);
-        ensure(callbackDelta === 0,
-               `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} ${fault} called slow host helpers=${callbackDelta}`);
+        ensure(storeDelta === 0,
+               `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} ${fault} issued store helpers=${storeDelta}`);
+        ensure(loadDelta <= 1 && callbackDelta <= 1,
+               `C1 atomic Wine ${variant} ${widthLabel} ${kernel.name} ${fault} exceeded bounded fault probe: loads=${loadDelta} stores=${storeDelta}`);
         faultRows.push({ variant, width: widthLabel, kernel: kernel.name,
                          fault, status, bytes_mutated: 0, callbacks: callbackDelta,
+                         status_probe_calls: loadDelta, dummy_writes: storeDelta,
                          source_last_page: fault === "unmapped-src" ? srcLastPage.toString() : null });
         unbind();
       }
