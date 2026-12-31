@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18352788746, db518c96: fixes 3 extend_low_*_u SIMD emitter bugs + 49/49 exhaustive mem/SIMD opcode checks!)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18352788746/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "a04d573dd5e61a7378adb3df262f1a7eb3b2b4c01bf7cbe76433b2fcb6ab875a  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18354705282, b80d899b: fixes 3 extend_low_*_u SIMD emitter bugs + 49/49 exhaustive mem/SIMD + 5-phase persistent invalidation + fence!)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18354705282/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "d5252913cbb956f3a767008028f08a598d7dd0034360d72aa405b35b9f8607bb  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -1848,6 +1848,11 @@ jobs:
             "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
             "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
             "$OUT/h3-wine-stress-60fps-cow-resume.json"
+          node --check "$ICD/test_h3_wine_desktop_640x480_batch_compare.mjs"
+          node "$ICD/test_h3_wine_desktop_640x480_batch_compare.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-wine-desktop-640x480-batch-compare.json"
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
@@ -1962,6 +1967,7 @@ jobs:
              "$ICD/kwfex_wine_dibdrv_z3e_abi.h" \
              "$ICD/test_h3_wine_real_app_gdi_abi.mjs" \
              "$ICD/test_h3_wine_stress_60fps_cow_resume.mjs" \
+             "$ICD/test_h3_wine_desktop_640x480_batch_compare.mjs" \
              "$ICD/wine_dibdrv_dispatch_manifest_v2.json" \
              "$ICD/kwfex_wine_dib_multi_z3e_exports.json" \
              "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \

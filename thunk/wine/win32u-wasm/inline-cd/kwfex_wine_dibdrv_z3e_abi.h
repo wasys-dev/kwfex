@@ -66,7 +66,10 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_BOX_BLUR_3X3_32  = 21, /* kwfex_z3e_box_blur_3x3_32 */
   KWFEX_DIBDRV_OP_EXT_BLEND_ADDITIVE   = 22, /* kwfex_z3e_blend_additive_32: color_or_alpha=alpha */
   KWFEX_DIBDRV_OP_EXT_BLEND_MULTIPLY   = 23, /* kwfex_z3e_blend_multiply_32 */
-  KWFEX_DIBDRV_OP_EXT_DRAW_BEVEL_32    = 24  /* kwfex_z3e_draw_bevel_frame_32: aux[0]=bevel_w, aux[1]=hi, aux[2]=lo */
+  KWFEX_DIBDRV_OP_EXT_DRAW_BEVEL_32    = 24, /* kwfex_z3e_draw_bevel_frame_32: aux[0]=bevel_w, aux[1]=hi, aux[2]=lo */
+  KWFEX_DIBDRV_OP_EXT_BLEND_555        = 25, /* kwfex_z3e_blend_555: color_or_alpha=const_alpha, aux[0]=alpha_fmt */
+  KWFEX_DIBDRV_OP_EXT_BLEND_565        = 26, /* kwfex_z3e_blend_565: color_or_alpha=const_alpha, aux[0]=alpha_fmt, aux[1..3]=r/g/b_shift */
+  KWFEX_DIBDRV_OP_EXT_TRANSPARENT_STR  = 27  /* kwfex_z3e_transparent_stretch_32: color_or_alpha=transparent_color */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

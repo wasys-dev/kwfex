@@ -9133,6 +9133,15 @@ extern int32_t kwfex_z3e_copy_rect_32(
 extern int32_t kwfex_z3e_rop_xor_32(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride);
+extern int32_t kwfex_z3e_blend_555(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    uint8_t const_alpha, uint8_t alpha_fmt);
+extern int32_t kwfex_z3e_blend_565(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    uint8_t const_alpha, uint8_t alpha_fmt);
 
 static inline uint32_t dibdrv_rd_u32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -9258,6 +9267,12 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128]) {
       return kwfex_z3e_blend_multiply_32(dst, d_str, src, s_str, w, h);
     case KWFEX_DIBDRV_OP_EXT_DRAW_BEVEL_32:
       return kwfex_z3e_draw_bevel_frame_32(dst, d_str, w, h, a0, (uint32_t)a1, (uint32_t)a2);
+    case KWFEX_DIBDRV_OP_EXT_BLEND_555:
+      return kwfex_z3e_blend_555(dst, src, w, h, d_str, s_str, (uint8_t)ca, (uint8_t)a0);
+    case KWFEX_DIBDRV_OP_EXT_BLEND_565:
+      return kwfex_z3e_blend_565(dst, src, w, h, d_str, s_str, a1, a2, a3, (uint8_t)ca, (uint8_t)a0);
+    case KWFEX_DIBDRV_OP_EXT_TRANSPARENT_STR:
+      return kwfex_z3e_transparent_stretch_32(dst, d_str, src, s_str, w, h, sw, sh, ca);
     default:
       return KWFEX_Z3E_RC_REJECT_FALLBK;
   }
