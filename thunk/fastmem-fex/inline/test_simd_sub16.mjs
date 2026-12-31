@@ -371,8 +371,10 @@ for (const [label, variant, hOpts] of [
   hD.resetCounters();
   iD.exports.kwfex_inline_reset_stats();
   iD.exports.load8_splat(vaDst + 832n, vaSrc + 16n);
-  ok(hD.cCalls.loads === 1 && hD.cCalls.stores === 1 && statsVec(iD).inline_read_hits === 0,
-    `${label}: unbound (tlbValid=0) falls back cleanly to C`);
+  ok(hD.cCalls.loads === 1 && hD.cCalls.stores === 2 &&
+     statsVec(iD).inline_read_hits === 0 && statsVec(iD).inline_write_hits === 0 &&
+     hD.readGuestBytes(vaDst + 832n, 16).every((b) => b === 0xfe),
+    `${label}: unbound (tlbValid=0) falls back cleanly to C (1 u8 load + 2 u64 stores)`);
   hD.tlbValid = 1;
 }
 
