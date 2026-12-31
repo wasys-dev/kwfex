@@ -9,9 +9,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
-#include "llvm/IR/PassManager.h"
-#include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
+#include "llvm/Pass.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdlib>
@@ -183,9 +181,12 @@ void writeReport(const Module &M, const DataLayout &DL,
   if (!File) reject(nullptr, "FAILED_WRITING_PROVENANCE_REPORT");
 }
 
-class GuestVaFrontendPass : public PassInfoMixin<GuestVaFrontendPass> {
+class GuestVaFrontendPass : public ModulePass {
 public:
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+  static char ID;
+  GuestVaFrontendPass() : ModulePass(ID) {}
+
+  bool runOnModule(Module &M) override {
     const DataLayout &DL = M.getDataLayout();
     if (DL.getPointerSizeInBits(1) != 64)
       reject(nullptr, "GUEST_ADDRESS_SPACE_1_MUST_HAVE_64BIT_POINTERS");
@@ -385,21 +386,13 @@ public:
     writeReport(M, DL, Stats);
     errs() << "KWFEX_GUESTVA_LOWERED functions=" << Stats.size()
            << " accesses=" << Rewrites.size() << " guest_pointer_bits=64\n";
-    return PreservedAnalyses::none();
+    return true;
   }
 };
 
-} // namespace
+char GuestVaFrontendPass::ID = 0;
+RegisterPass<GuestVaFrontendPass> X("kwfex-guestva-lower",
+                                    "C1 GuestVA provenance and scalar lowering",
+                                    false, false);
 
-extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "KwfexGuestVaFrontend", LLVM_VERSION_STRING,
-          [](PassBuilder &PB) {
-            PB.registerPipelineParsingCallback(
-                [](StringRef Name, ModulePassManager &MPM,
-                   ArrayRef<PassBuilder::PipelineElement>) {
-                  if (Name != "kwfex-guestva-lower") return false;
-                  MPM.addPass(GuestVaFrontendPass());
-                  return true;
-                });
-          }};
-}
+} // namespace
