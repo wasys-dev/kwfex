@@ -166,6 +166,9 @@ extern int32_t kwfex_z3e_convert_8888_to_565_v128(
 extern int32_t kwfex_z3e_draw_subpixel_glyph_8888_v128(
     uint64_t dst_va_row0, uint64_t glyph_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t g_stride, uint32_t text_pixel);
+extern int32_t kwfex_z3e_draw_gray_glyph_8888_v128(
+    uint64_t dst_va_row0, uint64_t mask_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t m_stride, uint32_t text_pixel);
 extern int32_t kwfex_z3e_stretch_32_v128(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t dst_w, int32_t dst_h, int32_t d_stride,
@@ -865,6 +868,10 @@ int32_t kwfex_z3e_convert_8888_to_565(
 uint32_t kwfex_z3e_subpixel_tail_px(uint32_t dpx, uint32_t gpx, uint32_t text_pixel) {
   return kwfex_wine_blend_subpixel_linear((BYTE)(dpx >> 16), (BYTE)(dpx >> 8), (BYTE)dpx, text_pixel, gpx);
 }
+uint32_t kwfex_z3e_gray_tail_px(uint32_t dpx, uint8_t alpha, uint32_t text_pixel) {
+  const uint32_t a3 = (uint32_t)alpha * UINT32_C(0x00010101);
+  return kwfex_wine_blend_subpixel_linear((BYTE)(dpx >> 16), (BYTE)(dpx >> 8), (BYTE)dpx, text_pixel, a3);
+}
 uint32_t kwfex_z3e_conv_8888_to_565_tail_px(uint32_t spx, int32_t r_shift, int32_t g_shift, int32_t b_shift) {
   const dib_info dst_meta = { { NULL }, { 0, 0, 1, 1 }, 2, BI_BITFIELDS, r_shift, g_shift, b_shift, 5, 6, 5 };
   return (uint32_t)kwfex_wine_conv_8888_to_16_px(&dst_meta, spx);
@@ -907,6 +914,61 @@ int32_t kwfex_z3e_draw_subpixel_glyph_8888(
       d_va += (uint64_t)(uint32_t)chunk;
       g_va += (uint64_t)(uint32_t)chunk;
       rem -= chunk;
+    }
+  }
+  return 0;
+#endif
+}
+
+/* Additive verbatim Wine 11.0 8-bit grayscale glyph mask compositing via blend_color /
+ * blend_subpixel (alpha_rgb = alpha * 0x00010101; byte 3 preserved iff alpha == 0)! */
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_draw_gray_glyph_8888(
+    uint64_t dst_va_row0, uint64_t mask_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t m_stride, uint32_t text_pixel) {
+#ifdef KWFEX_Z3E_V128_DROPIN
+  return kwfex_z3e_draw_gray_glyph_8888_v128(
+      dst_va_row0, mask_va_row0, w, h, d_stride, m_stride, text_pixel);
+#else
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0) return 2;
+  const int32_t d_rb = w * 4;
+  int32_t prc = z3e_preflight_write_rows(dst_va_row0, d_rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = z3e_preflight_read_rows(mask_va_row0, w, h, m_stride);
+  if (prc < 0) return prc;
+  const int32_t is_contig = (d_stride == d_rb && m_stride == w && (int64_t)w * (int64_t)h <= INT32_MAX / 4);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t rpx = is_contig ? w * h : w;
+  for (int32_t y = 0; y < rows; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t m_va = mask_va_row0 + (uint64_t)((int64_t)y * (int64_t)m_stride);
+    int32_t rem_px = rpx;
+    while (rem_px > 0) {
+      uint64_t offs[2];
+      const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
+      const int32_t n = gva_ps_rw(d_va, m_va, max_b, offs);
+      if (n <= 0) return 1;
+      const int32_t c_px = n >> 2;
+      if (c_px <= 0) {
+        uint64_t d0 = 0, m0 = 0;
+        if (gva_ps_write(d_va, 4, &d0) < 4) return 1;
+        if (gva_ps_read(m_va, 1, &m0) < 1) return 1;
+        if (d0 + 4u > m0 && m0 + 1u > d0) return 1;
+        const uint8_t a = (uint8_t)back_load_u8(m0);
+        if (a != 0u) back_store_u32(d0, kwfex_z3e_gray_tail_px(back_load_u32(d0), a, text_pixel));
+        d_va += 4u; m_va += 1u; rem_px -= 1;
+        continue;
+      }
+      const uint64_t d = offs[0], m = offs[1];
+      for (int32_t x = 0; x < c_px; ++x) {
+        const uint8_t a = (uint8_t)back_load_u8(m + (uint64_t)x);
+        if (a == 0u) continue;
+        const uint64_t da = d + (uint64_t)(x * 4);
+        back_store_u32(da, kwfex_z3e_gray_tail_px(back_load_u32(da), a, text_pixel));
+      }
+      d_va += (uint64_t)(uint32_t)(c_px * 4);
+      m_va += (uint64_t)(uint32_t)c_px;
+      rem_px -= c_px;
     }
   }
   return 0;

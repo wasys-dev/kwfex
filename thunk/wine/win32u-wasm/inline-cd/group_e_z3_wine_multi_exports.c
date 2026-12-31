@@ -6,6 +6,7 @@
  *   - Exact C2 #118 13-import ABI (12 C2 + check_write, UP64 non-shared)
  *   - Includes memmove-safe horizontal/vertical overlapping copy_rect_32_memmove
  *     (Wasm memory.copy 0 0 is guaranteed memmove-safe inside a single backing memory!)
+ *   - Includes batch multi-rect kwfex_z3e_solid_rects_32 (Wine 11.0 solid_rects_32!)
  */
 #include <stdint.h>
 
@@ -15,8 +16,17 @@ extern int32_t gva_preflight_read_span(uint64_t va, uint64_t len);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
 extern int32_t gva_preflight_write_span(uint64_t va, uint64_t len);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read")))
+extern int32_t gva_ps_read(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap")))
 extern int32_t gva_ps_copy_overlap(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_u8")))
+extern uint32_t back_load_u8(uint64_t off);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_u32")))
+extern uint32_t back_load_u32(uint64_t off);
 
 __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")))
 extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
@@ -24,6 +34,12 @@ extern void back_copy_b2b(uint64_t dst_off, uint64_t src_off, int32_t len);
 extern int32_t kwfex_z3e_rop_copy_32_v128(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride, int32_t rop2);
+
+extern int32_t kwfex_z3e_solid_32_v128(
+    uint64_t dst_va_row0, int32_t w, int32_t h, int32_t stride, uint32_t rop_xor);
+
+extern int32_t kwfex_z3e_solid_32(
+    uint64_t dst_va_row0, int32_t w, int32_t h, int32_t stride, uint32_t rop_and, uint32_t rop_xor);
 
 #define R2_XORPEN   7
 #define R2_MASKPEN  9
@@ -137,6 +153,147 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
         rem -= n;
       }
     }
+  }
+  return 0;
+}
+
+static inline int32_t multi_read_i32_checked(uint64_t va, int32_t *out) {
+  uint64_t off = 0;
+  const int32_t n = gva_ps_read(va, 4, &off);
+  if (n >= 4) {
+    *out = (int32_t)back_load_u32(off);
+    return 0;
+  }
+  if (n < 0) return n;
+  uint32_t v = 0;
+  for (int32_t b = 0; b < 4; ++b) {
+    uint64_t boff = 0;
+    const int32_t bn = gva_ps_read(va + (uint64_t)(uint32_t)b, 1, &boff);
+    if (bn < 1) return (bn < 0) ? bn : 1;
+    v |= (back_load_u8(boff) & 0xffu) << (uint32_t)(b * 8);
+  }
+  *out = (int32_t)v;
+  return 0;
+}
+
+static inline int32_t multi_read_rect(
+    uint64_t r_va, int32_t rem_rects,
+    uint64_t *cur_va, uint64_t *cur_off, int32_t *cur_n, int32_t out[4]) {
+  if (*cur_n >= 16 && r_va >= *cur_va && (r_va - *cur_va) <= (uint64_t)(uint32_t)(*cur_n - 16)) {
+    const uint64_t o = *cur_off + (r_va - *cur_va);
+    out[0] = (int32_t)back_load_u32(o);
+    out[1] = (int32_t)back_load_u32(o + 4u);
+    out[2] = (int32_t)back_load_u32(o + 8u);
+    out[3] = (int32_t)back_load_u32(o + 12u);
+    return 0;
+  }
+  const int32_t max_b = (rem_rects > 256) ? 4096 : (rem_rects * 16);
+  uint64_t off = 0;
+  const int32_t n = gva_ps_read(r_va, max_b, &off);
+  if (n >= 16) {
+    *cur_va = r_va;
+    *cur_off = off;
+    *cur_n = n;
+    out[0] = (int32_t)back_load_u32(off);
+    out[1] = (int32_t)back_load_u32(off + 4u);
+    out[2] = (int32_t)back_load_u32(off + 8u);
+    out[3] = (int32_t)back_load_u32(off + 12u);
+    return 0;
+  }
+  *cur_n = 0;
+  if (n < 0) return n;
+  for (int32_t k = 0; k < 4; ++k) {
+    const int32_t rc = multi_read_i32_checked(r_va + (uint64_t)(uint32_t)(k * 4), &out[k]);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+/* Batch multi-rect solid fill matching Wine 11.0 primitives.c solid_rects_32
+ * (num_rects + GuestVA const RECT *rects, 16 B/rect = { left, top, right, bottom }).
+ * Eliminates (num_rects - 1) JS<->Wasm crossings on clipped GDI regions (FillRgn / ExtTextOut).
+ * Atomic fail-closed: Phase-1 preflights ALL non-empty rects before mutating ANY pixel,
+ * propagating exact -1/-5/-6 with ZERO partial writes across the entire batch! */
+#define SOLID_RECTS_STACK_CAP 64
+
+__attribute__((visibility("default")))
+int32_t kwfex_z3e_solid_rects_32(
+    uint64_t dst_va_row0, int32_t d_stride,
+    uint64_t rects_va, int32_t num_rects,
+    uint32_t rop_and, uint32_t rop_xor) {
+  if (num_rects < 0 || (d_stride & 3) != 0) return 2;
+  if (num_rects == 0) return 0;
+  const int32_t rprc = gva_preflight_read_span(rects_va, (uint64_t)(uint32_t)num_rects * UINT64_C(16));
+  if (rprc < 0) return rprc;
+
+  uint64_t cur_va = 0, cur_off = 0;
+  int32_t cur_n = 0;
+
+  if (num_rects <= SOLID_RECTS_STACK_CAP) {
+    int32_t lr_l[SOLID_RECTS_STACK_CAP], lr_t[SOLID_RECTS_STACK_CAP];
+    int32_t lr_w[SOLID_RECTS_STACK_CAP], lr_h[SOLID_RECTS_STACK_CAP];
+    int32_t valid_n = 0;
+    for (int32_t i = 0; i < num_rects; ++i) {
+      int32_t r[4];
+      const int32_t rc = multi_read_rect(
+          rects_va + (uint64_t)(uint32_t)i * UINT64_C(16),
+          num_rects - i, &cur_va, &cur_off, &cur_n, r);
+      if (rc != 0) return rc;
+      const int64_t lw = (int64_t)r[2] - (int64_t)r[0];
+      const int64_t lh = (int64_t)r[3] - (int64_t)r[1];
+      if (lw <= 0 || lh <= 0) continue;
+      if (lw > 2147483647 || lh > 2147483647) return 2;
+      const int32_t w = (int32_t)lw, h = (int32_t)lh;
+      const uint64_t row0_va = dst_va_row0 + (uint64_t)((int64_t)r[1] * (int64_t)d_stride + (int64_t)r[0] * 4);
+      const int32_t prc = multi_preflight_w(row0_va, w * 4, h, d_stride);
+      if (prc < 0) return prc;
+      lr_l[valid_n] = r[0];
+      lr_t[valid_n] = r[1];
+      lr_w[valid_n] = w;
+      lr_h[valid_n] = h;
+      valid_n += 1;
+    }
+    for (int32_t i = 0; i < valid_n; ++i) {
+      const uint64_t row0_va = dst_va_row0 + (uint64_t)((int64_t)lr_t[i] * (int64_t)d_stride + (int64_t)lr_l[i] * 4);
+      const int32_t rc = (rop_and == 0u)
+          ? kwfex_z3e_solid_32_v128(row0_va, lr_w[i], lr_h[i], d_stride, rop_xor)
+          : kwfex_z3e_solid_32(row0_va, lr_w[i], lr_h[i], d_stride, rop_and, rop_xor);
+      if (rc != 0) return rc;
+    }
+    return 0;
+  }
+
+  /* Large batch (>64 rects): two-phase read+preflight then read+fill for full atomicity. */
+  for (int32_t i = 0; i < num_rects; ++i) {
+    int32_t r[4];
+    const int32_t rc = multi_read_rect(
+        rects_va + (uint64_t)(uint32_t)i * UINT64_C(16),
+        num_rects - i, &cur_va, &cur_off, &cur_n, r);
+    if (rc != 0) return rc;
+    const int64_t lw = (int64_t)r[2] - (int64_t)r[0];
+    const int64_t lh = (int64_t)r[3] - (int64_t)r[1];
+    if (lw <= 0 || lh <= 0) continue;
+    if (lw > 2147483647 || lh > 2147483647) return 2;
+    const uint64_t row0_va = dst_va_row0 + (uint64_t)((int64_t)r[1] * (int64_t)d_stride + (int64_t)r[0] * 4);
+    const int32_t prc = multi_preflight_w(row0_va, (int32_t)lw * 4, (int32_t)lh, d_stride);
+    if (prc < 0) return prc;
+  }
+  cur_n = 0;
+  for (int32_t i = 0; i < num_rects; ++i) {
+    int32_t r[4];
+    const int32_t rc = multi_read_rect(
+        rects_va + (uint64_t)(uint32_t)i * UINT64_C(16),
+        num_rects - i, &cur_va, &cur_off, &cur_n, r);
+    if (rc != 0) return rc;
+    const int64_t lw = (int64_t)r[2] - (int64_t)r[0];
+    const int64_t lh = (int64_t)r[3] - (int64_t)r[1];
+    if (lw <= 0 || lh <= 0) continue;
+    if (lw > 2147483647 || lh > 2147483647) return 2;
+    const uint64_t row0_va = dst_va_row0 + (uint64_t)((int64_t)r[1] * (int64_t)d_stride + (int64_t)r[0] * 4);
+    const int32_t frc = (rop_and == 0u)
+        ? kwfex_z3e_solid_32_v128(row0_va, (int32_t)lw, (int32_t)lh, d_stride, rop_xor)
+        : kwfex_z3e_solid_32(row0_va, (int32_t)lw, (int32_t)lh, d_stride, rop_and, rop_xor);
+    if (frc != 0) return frc;
   }
   return 0;
 }

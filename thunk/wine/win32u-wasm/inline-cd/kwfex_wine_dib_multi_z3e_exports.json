@@ -56,6 +56,10 @@
       "sig": "(dst_va:i64, w:i32, h:i32, stride:i32, rop_and:i32, rop_xor:i32) -> i32",
       "impl": "uniform-byte memory.fill + Z3 fill_u32 4x-unrolled v128.store + scalar ROP mask/xor"
     },
+    "kwfex_z3e_solid_rects_32": {
+      "sig": "(dst_va_row0:i64, d_stride:i32, rects_va:i64, num_rects:i32, rop_and:i32, rop_xor:i32) -> i32",
+      "impl": "Wine 11.0 solid_rects_32 batch multi-rect fill (page_slice_read cached cursor + cross-page byte fallback + atomic Phase-1 preflight over all non-empty rects, zero partial writes on -1/-5/-6)"
+    },
     "kwfex_z3e_copy_rect_32": {
       "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
       "impl": "coalesced memory.copy 0 0, strict alias-overlap reject (rc=1)"
@@ -86,7 +90,7 @@
     },
     "kwfex_z3e_stretch_32": {
       "sig": "(dst_va:i64, src_va:i64, dst_w:i32, dst_h:i32, d_stride:i32, src_w:i32, src_h:i32, s_stride:i32) -> i32",
-      "impl": "verbatim Wine 11.0 stretch_row_32 / shrink_row_32 (STRETCH_DELETESCANS, scale-up & scale-down)"
+      "impl": "stretch_32_v128 (2x/0.5x H i32x4.shuffle + 2x V memory.copy 0 0) with verbatim Wine 11.0 Bresenham DDA fallback for non-integer/cross-page rows"
     },
     "kwfex_z3e_convert_555_to_8888": {
       "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
@@ -111,6 +115,10 @@
     "kwfex_z3e_draw_subpixel_glyph_8888": {
       "sig": "(dst_va:i64, glyph_va:i64, w:i32, h:i32, d_stride:i32, g_stride:i32, text_pixel:i32) -> i32",
       "impl": "draw_subpixel_glyph_8888_v128 (4 px/iter ClearType RGB mask, byte3 preserved iff glyph==0)"
+    },
+    "kwfex_z3e_draw_gray_glyph_8888": {
+      "sig": "(dst_va:i64, mask_va:i64, w:i32, h:i32, d_stride:i32, m_stride:i32, text_pixel:i32) -> i32",
+      "impl": "draw_gray_glyph_8888_v128 (4 px/iter 8-bit grayscale mask via verbatim Wine 11.0 blend_color/blend_subpixel, m4==0 fast skip, byte3 preserved iff alpha==0)"
     },
     "kwfex_z3e_convert_1_to_8888_v128": {
       "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, c0:i32, c1:i32) -> i32",

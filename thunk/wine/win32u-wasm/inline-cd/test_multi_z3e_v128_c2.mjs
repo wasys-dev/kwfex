@@ -27,9 +27,9 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 
-const [multiWasmPath, nativeOracleBin, outJson] = process.argv.slice(2);
+const [multiWasmPath, nativeOracleBin, outJson, textOracleBin] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: test_multi_z3e_v128_c2.mjs <multi_c2.wasm> <inline_oracle_gcc> <out.json>");
+  throw new Error("usage: test_multi_z3e_v128_c2.mjs <multi_c2.wasm> <inline_oracle_gcc> <out.json> [wine_text_oracle_gcc]");
 }
 
 const MAGIC = 0x44424c4e;
@@ -163,6 +163,14 @@ function callOracle(variant, w, h, dstBuf, srcBuf, ox = 0, oy = 0, dstFmt = null
   return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
 }
 
+function callTextOracle(mode, w, h, textPx, dstBuf, maskBuf) {
+  const hdr = Buffer.alloc(16);
+  hdr.writeUInt32LE(mode, 0); hdr.writeInt32LE(w, 4); hdr.writeInt32LE(h, 8); hdr.writeUInt32LE(textPx >>> 0, 12);
+  const res = spawnSync(textOracleBin, [], { input: Buffer.concat([hdr, dstBuf, maskBuf]), maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(res.status, 0, `text oracle failed mode=${mode} w=${w} h=${h}`);
+  return new Uint8Array(res.stdout);
+}
+
 function bresParams(dl, sl) {
   return (sl > dl)
     ? { es: 3 * dl - 2 * sl, a1: 2 * dl - 2 * sl, a2: 2 * dl, len: sl, st: 0 }
@@ -211,12 +219,12 @@ assert.equal(ex.kwfex_inline_layout_info(7), 1, "hasPageSlice=1");
 assert.equal(ex.kwfex_inline_layout_info(10), 1, "writeProbe=1");
 
 for (const sym of [
-  "kwfex_z3e_blend_8888", "kwfex_z3e_blend_32", "kwfex_z3e_solid_32",
+  "kwfex_z3e_blend_8888", "kwfex_z3e_blend_32", "kwfex_z3e_solid_32", "kwfex_z3e_solid_rects_32",
   "kwfex_z3e_copy_rect_32", "kwfex_z3e_copy_rect_32_memmove",
   "kwfex_z3e_rop_xor_32", "kwfex_z3e_rop_or_32", "kwfex_z3e_rop_and_32", "kwfex_z3e_rop_not_32",
   "kwfex_z3e_stretch_32", "kwfex_z3e_convert_555_to_8888", "kwfex_z3e_convert_565_to_8888",
   "kwfex_z3e_convert_24_to_8888", "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
-  "kwfex_z3e_draw_subpixel_glyph_8888",
+  "kwfex_z3e_draw_subpixel_glyph_8888", "kwfex_z3e_draw_gray_glyph_8888",
   "kwfex_z3e_convert_1_to_8888_v128",
   "kwfex_inline_bind_tlb", "kwfex_inline_unbind_tlb", "kwfex_inline_stats", "kwfex_inline_reset_stats",
 ]) {
@@ -296,6 +304,34 @@ for (const w of widths) {
     host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, glyph);
     assert.equal(ex.kwfex_z3e_draw_subpixel_glyph_8888(DST_VA, SRC_VA, w, h, stride, stride, textPx), 0);
     assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expTxt), `draw_subpixel_glyph_8888 w=${w}`);
+    if (textOracleBin) {
+      assert.equal(sha256(expTxt), sha256(callTextOracle(1, w, h, textPx, dstInit, glyph)), `subpixel_oracle w=${w}`);
+    }
+
+    /* Verbatim Wine 11.0 8-bit grayscale glyph mask compositing (blend_color / blend_subpixel)! */
+    const grayMask = new Uint8Array(w * h); fillPattern(grayMask, 0x6a6a ^ w);
+    if (w * h >= 1) grayMask[0] = 0;       /* explicit alpha==0 sentinel (must keep dst byte 3!) */
+    if (w * h >= 2) grayMask[1] = 255;     /* explicit alpha==255 sentinel (byte 3 -> 0!) */
+    if (w * h >= 8) { grayMask[4] = 0; grayMask[5] = 0; grayMask[6] = 0; grayMask[7] = 0; } /* m4==0 fast skip! */
+    const expGray = dstInit.slice();
+    const egdv = new DataView(expGray.buffer);
+    for (let i = 0; i < w * h; i++) {
+      const a = grayMask[i];
+      if (a === 0) continue;
+      const dpx = ddv.getUint32(i * 4, true);
+      const db = dpx & 0xff, dg = (dpx >>> 8) & 0xff, dr = (dpx >>> 16) & 0xff;
+      const rb = Math.floor((tb * a + db * (255 - a) + 127) / 255);
+      const rg = Math.floor((tg * a + dg * (255 - a) + 127) / 255);
+      const rr = Math.floor((tr * a + dr * (255 - a) + 127) / 255);
+      egdv.setUint32(i * 4, (rr << 16) | (rg << 8) | rb, true);
+    }
+    host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, grayMask);
+    assert.equal(ex.kwfex_z3e_draw_gray_glyph_8888(DST_VA, SRC_VA, w, h, stride, w, textPx), 0);
+    const gotGray = host.readBytes(DST_VA, bytes);
+    assert.equal(sha256(gotGray), sha256(expGray), `draw_gray_glyph_8888 w=${w}`);
+    if (textOracleBin) {
+      assert.equal(sha256(gotGray), sha256(callTextOracle(0, w, h, textPx, dstInit, grayMask)), `gray_oracle w=${w}`);
+    }
     host.writeBytes(SRC_VA, srcInit);
   }
 
@@ -415,27 +451,133 @@ const overlapCases = [];
   }
 }
 
+/* 3b. Batch multi-rect solid_rects_32 (clipped GDI fill + page-straddling rects[] + negative stride + atomic fault stop!) */
+const RECTS_VA = 0x0000444400100000n; /* DTLB slot 256: disjoint from DST_VA (0..64) & SRC_VA (4661..4725) */
+const BATCH_16_RECTS = [
+  [0, 0, 12, 8], [16, 2, 30, 10], [32, 4, 48, 12], [50, 0, 64, 6],
+  [2, 14, 18, 22], [20, 16, 36, 26], [38, 14, 54, 24], [56, 18, 64, 30],
+  [0, 32, 14, 40], [18, 34, 34, 44], [36, 32, 52, 42], [54, 34, 63, 46],
+  [1, 48, 17, 56], [19, 50, 35, 60], [37, 48, 53, 58], [55, 50, 64, 64],
+];
+function packRects(list) {
+  const b = new Uint8Array(list.length * 16);
+  const dv = new DataView(b.buffer);
+  for (let i = 0; i < list.length; i++) {
+    dv.setInt32(i * 16, list[i][0], true);
+    dv.setInt32(i * 16 + 4, list[i][1], true);
+    dv.setInt32(i * 16 + 8, list[i][2], true);
+    dv.setInt32(i * 16 + 12, list[i][3], true);
+  }
+  return b;
+}
+function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
+  const out = dstInit.slice();
+  const dv = new DataView(out.buffer);
+  for (const [l, t, r, b] of rects) {
+    if (l >= r || t >= b) continue;
+    for (let y = t; y < b; y++) {
+      for (let x = l; x < r; x++) {
+        const off = y * stride + x * 4;
+        const cur = dv.getUint32(off, true);
+        dv.setUint32(off, ((cur & ropAnd) ^ ropXor) >>> 0, true);
+      }
+    }
+  }
+  return sha256(out);
+}
+{
+  const RW = 64, RH = 64, RS = RW * 4, RB = RS * RH;
+  const dst64 = new Uint8Array(RB); fillPattern(dst64, 0xabcd1234);
+  host.mapScattered(RECTS_VA, 8192);
+  /* Clipped mix: valid, empty left>=right, empty top>=bottom, overlapping rects! */
+  const clipMix = [[1, 1, 15, 7], [10, 5, 10, 12], [20, 8, 30, 8], [12, 4, 24, 14], [40, 20, 63, 45]];
+  const packedMix = packRects(clipMix);
+  for (const [lbl, rVa, rAnd, rXor] of [
+    ["aligned_nonuniform", RECTS_VA, 0, 0x11223344],
+    ["aligned_uniform", RECTS_VA, 0, 0x7a7a7a7a],
+    ["aligned_masked_rop", RECTS_VA, 0x00ff00ff, 0x12345678],
+    ["straddle_page_0xff8", RECTS_VA + 0xff8n, 0, 0x55aa33cc],
+    ["straddle_unaligned_0xffe", RECTS_VA + 0xffen, 0, 0x89abcdef],
+  ]) {
+    host.writeBytes(DST_VA, dst64);
+    host.writeBytes(rVa, packedMix);
+    ex.kwfex_inline_reset_stats();
+    ex.kwfex_inline_bind_tlb(host.tlbRBase, host.tlbWBase, 1);
+    assert.equal(ex.kwfex_z3e_solid_rects_32(DST_VA, RS, rVa, clipMix.length, rAnd, rXor), 0, `solid_rects_32 ${lbl}`);
+    assert.equal(sha256(host.readBytes(DST_VA, RB)), solidRectsRef(dst64, RW, RH, RS, clipMix, rAnd, rXor), `solid_rects_32 ${lbl}`);
+    assert.equal(u64(ex.kwfex_inline_stats(IDX_PS_MISSES)), 0n, `solid_rects_32 ${lbl} misses===0`);
+  }
+  /* Empty batch (num_rects == 0) */
+  host.writeBytes(DST_VA, dst64);
+  assert.equal(ex.kwfex_z3e_solid_rects_32(DST_VA, RS, RECTS_VA, 0, 0, 0xdeadbeef), 0);
+  assert.equal(sha256(host.readBytes(DST_VA, RB)), sha256(dst64));
+
+  /* Negative bottom-up stride (row 0 at top byte of last row!) */
+  host.writeBytes(DST_VA, dst64);
+  const negRects = [[2, 1, 10, 4]];
+  host.writeBytes(RECTS_VA, packRects(negRects));
+  const row0NegVa = DST_VA + BigInt((RH - 1) * RS);
+  assert.equal(ex.kwfex_z3e_solid_rects_32(row0NegVa, -RS, RECTS_VA, 1, 0, 0x22446688), 0);
+  const expNeg = dst64.slice();
+  const ndv = new DataView(expNeg.buffer);
+  for (let y = 1; y < 4; y++) {
+    for (let x = 2; x < 10; x++) ndv.setUint32(((RH - 1 - y) * RW + x) * 4, 0x22446688, true);
+  }
+  assert.equal(sha256(host.readBytes(DST_VA, RB)), sha256(expNeg), "solid_rects_32 negative stride");
+
+  /* Grayscale glyph mask straddling a 4 KiB page boundary (m_va starts at 0x...ffd!) */
+  if (textOracleBin) {
+    const gw = 17, gh = 5, gs = gw * 4;
+    const gm = new Uint8Array(gw * gh); fillPattern(gm, 0x4567); gm[0] = 0; gm[3] = 255;
+    const gd = new Uint8Array(gs * gh); fillPattern(gd, 0x7654);
+    const mStraddle = RECTS_VA + 0xffdn;
+    host.writeBytes(DST_VA, gd); host.writeBytes(mStraddle, gm);
+    assert.equal(ex.kwfex_z3e_draw_gray_glyph_8888(DST_VA, mStraddle, gw, gh, gs, gw, 0x0012a8e4), 0);
+    assert.equal(sha256(host.readBytes(DST_VA, gd.length)), sha256(callTextOracle(0, gw, gh, 0x0012a8e4, gd, gm)), "gray_glyph straddle");
+  }
+
+  /* Write 16-rect batch into RECTS_VA for timing comparison below */
+  host.writeBytes(RECTS_VA, packRects(BATCH_16_RECTS));
+}
+
 /* 4. Negative safety & page_slice_misses accounting checks */
 {
   const hNeg = new MockHost();
   const cowPage = (DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK;
   hNeg.mapScattered(DST_VA, 64 * 64 * 4, (p) => (p === cowPage ? { cowRo: true } : {}));
   hNeg.mapScattered(SRC_VA, 64 * 64 * 4);
+  hNeg.mapScattered(RECTS_VA, 4096);
   const dst64 = new Uint8Array(64 * 64 * 4); fillPattern(dst64, 0x3333);
   hNeg.writeBytes(DST_VA, dst64);
+  /* Rect 0 hits writable page 0; rect 1 is empty; rect 2 hits COW_RO page 2; rect 3 hits writable page 3! */
+  const midBatch = [[0, 0, 8, 4], [2, 2, 2, 6], [0, 32, 8, 36], [0, 48, 8, 52]];
+  hNeg.writeBytes(RECTS_VA, packRects(midBatch));
   const iNeg = new WebAssembly.Instance(mod, hNeg.imports());
   const before = sha256(hNeg.readBytes(DST_VA, dst64.length));
   iNeg.exports.kwfex_inline_reset_stats();
   assert.equal(iNeg.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, 64, 64, 256, 173, 1, 0), -5, "COW_RO returns -5");
   assert.equal(sha256(hNeg.readBytes(DST_VA, dst64.length)), before, "COW_RO 0 bytes mutated");
+  assert.equal(iNeg.exports.kwfex_z3e_solid_rects_32(DST_VA, 256, RECTS_VA, midBatch.length, 0, 0x11223344), -5, "solid_rects_32 mid-batch COW_RO returns -5");
+  assert.equal(sha256(hNeg.readBytes(DST_VA, dst64.length)), before, "solid_rects_32 mid-batch COW_RO 0 bytes mutated (incl. rect 0 & rect 3!)");
+  /* Unmapped rects[] page returns -1 with 0 bytes mutated */
+  assert.equal(iNeg.exports.kwfex_z3e_solid_rects_32(DST_VA, 256, 0x0000333300000000n, 4, 0, 0x11223344), -1, "solid_rects_32 unmapped rects returns -1");
+  assert.equal(sha256(hNeg.readBytes(DST_VA, dst64.length)), before, "solid_rects_32 unmapped rects 0 bytes mutated");
 
   const hCode = new MockHost();
-  hCode.mapScattered(DST_VA, 4096, () => ({ codeMarked: true }));
+  const codePage = (DST_VA + 2n * PAGE_SIZE) & ~PAGE_MASK;
+  hCode.mapScattered(DST_VA, 64 * 64 * 4, (p) => (p === codePage ? { codeMarked: true } : {}));
   hCode.mapScattered(SRC_VA, 4096);
+  hCode.mapScattered(RECTS_VA, 4096);
+  hCode.writeBytes(DST_VA, dst64);
+  hCode.writeBytes(RECTS_VA, packRects(midBatch));
+  const beforeCode = sha256(hCode.readBytes(DST_VA, dst64.length));
   const iCode = new WebAssembly.Instance(mod, hCode.imports());
-  assert.equal(iCode.exports.kwfex_z3e_solid_32(DST_VA, 8, 1, 32, 0, 0x11223344), -6, "code_flag returns -6");
-  assert.equal(iCode.exports.kwfex_z3e_copy_rect_32_memmove(DST_VA + 4n, DST_VA, 8, 1, 32, 32), -6, "memmove code_flag returns -6");
-  assert.equal(iCode.exports.kwfex_z3e_stretch_32(DST_VA, SRC_VA, 8, 2, 32, 4, 1, 16), -6, "stretch_32_v128 code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_solid_32(codePage, 8, 1, 32, 0, 0x11223344), -6, "code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_copy_rect_32_memmove(codePage + 4n, codePage, 8, 1, 32, 32), -6, "memmove code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_stretch_32(codePage, SRC_VA, 8, 2, 32, 4, 1, 16), -6, "stretch_32_v128 code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_draw_gray_glyph_8888(codePage, SRC_VA, 8, 1, 32, 8, 0x0012a8e4), -6, "gray_glyph code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_solid_rects_32(DST_VA, 256, RECTS_VA, midBatch.length, 0, 0x11223344), -6, "solid_rects_32 mid-batch code_flag returns -6");
+  assert.equal(sha256(hCode.readBytes(DST_VA, dst64.length)), beforeCode, "solid_rects_32 mid-batch code_flag 0 bytes mutated (incl. rect 0 & rect 3!)");
   assert.equal(hCode.storeCalls, 0);
 
   const hAlias = new MockHost();
@@ -495,6 +637,7 @@ for (const [label, w, h, wu, it] of [["64x64", 64, 64, 100, 100], ["256x256", 25
     conv_8888_24: measure(() => ex.kwfex_z3e_convert_8888_to_24(DST_VA, SRC_VA, w, h, w * 3, s), wu, it),
     conv_8888_565: measure(() => ex.kwfex_z3e_convert_8888_to_565(DST_VA, SRC_VA, w, h, w * 2, s, 11, 5, 0), wu, it),
     subpixel_glyph_8888: measure(() => ex.kwfex_z3e_draw_subpixel_glyph_8888(DST_VA, SRC_VA, w, h, s, s, 0x0012a8e4), wu, it),
+    gray_glyph_8888: measure(() => ex.kwfex_z3e_draw_gray_glyph_8888(DST_VA, SRC_VA, w, h, s, w, 0x0012a8e4), wu, it),
     rop_or_32: measure(() => ex.kwfex_z3e_rop_or_32(DST_VA, SRC_VA, w, h, s, s), wu, it),
     rop_and_32: measure(() => ex.kwfex_z3e_rop_and_32(DST_VA, SRC_VA, w, h, s, s), wu, it),
     rop_not_32: measure(() => ex.kwfex_z3e_rop_not_32(DST_VA, w, h, s), wu, it),
@@ -502,18 +645,28 @@ for (const [label, w, h, wu, it] of [["64x64", 64, 64, 100, 100], ["256x256", 25
   };
   console.log(`MULTI_Z3E_V128 ${label}: ` + Object.entries(timingsUs[label]).map(([k, v]) => `${k}=${v}us`).join(" "));
 }
+const batch16 = {
+  solid_rects_32_batch16: measure(() => ex.kwfex_z3e_solid_rects_32(DST_VA, 256, RECTS_VA, BATCH_16_RECTS.length, 0, 0x11223344), 200, 200),
+  solid_32_single16: measure(() => {
+    for (const [l, t, r, b] of BATCH_16_RECTS) {
+      ex.kwfex_z3e_solid_32(DST_VA + BigInt(t * 256 + l * 4), r - l, b - t, 256, 0, 0x11223344);
+    }
+  }, 200, 200),
+};
+console.log(`MULTI_Z3E_V128 batch16: batch=${batch16.solid_rects_32_batch16}us single16=${batch16.solid_32_single16}us`);
 
 const report = {
   schema: "kwfex.wine-multi-z3e-v128-c2.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18325563472,
+  pinnedZ3ArtifactId: 18325789219,
   wasmSizeBytes,
   functionImportCount: fnImports.length,
   statsIndices: { page_slice_hits: IDX_PS_HITS, page_slice_misses: IDX_PS_MISSES },
   unalignedWidthsTested: widths,
   overlapMemmoveCases: overlapCases,
   timingsUs,
+  batch16Us: batch16,
 };
 writeFileSync(outJson, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`MULTI_Z3E_V128_C2_OK=1 bytes=${wasmSizeBytes} imports=${fnImports.length} widths=${widths.length} overlaps=${overlapCases.length}`);
