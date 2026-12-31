@@ -799,6 +799,7 @@ let pal4Report = null;
   const expected = runNativeOracle(c, dstInit, srcInit, palBytes);
   const expectedHash = sha256(expected);
   const dstLo = c.dstVa + BigInt(c.dst.height - 1) * BigInt(c.dst.stride);
+  const mruMetrics = {};
   for (const v of VARIANTS) {
     const host = new MockKwemuHost({ isMemory64: v.isMem64, shared: v.shared, pages: 96, maxPages: 256 });
     host.mapSurfacePages(c.dstVa, c.dst, { gapPages: 1n });
@@ -824,9 +825,13 @@ let pal4Report = null;
       ok(sha256(host.readGuestBytes(dstLo, ds)) === expectedHash, `pal4 [${v.label}] warm parity`);
       ok(st.inline_read_hits > 0 && st.inline_write_hits > 0 && st.slow_path_fills === 0, `pal4 [${v.label}] warm inline hits`);
       ok(host.cCalls.loads === 0 && host.cCalls.stores === 0 && host.cCalls.status === 0, `pal4 [${v.label}] warm 0 C calls`);
+      if (v.label === "D_UP64_SHARED_MRU" || v.label === "D_UP32_SHARED_MRU") {
+        const tot = st.inline_read_hits + st.inline_write_hits;
+        mruMetrics[v.label] = { ...st, mru_hit_pct: Number(((100 * st.mru_hits) / tot).toFixed(2)) };
+      }
     }
   }
-  pal4Report = { name: c.name, palCount, sha256: expectedHash };
+  pal4Report = { name: c.name, palCount, sha256: expectedHash, metrics: mruMetrics };
 }
 
 /* Real Wine 11.0 copy_rect_32 R2_COPYPEN scanline bulk memory.copy (g2g): same-page 0 C imports + scattered 5-page cross-page fallback! */
@@ -848,7 +853,7 @@ for (const cc of [
     rects: [[0, 0, 128, 40]],
     offsetX: 0, offsetY: 0,
     dstVa: 0x00007ffff0200800n, srcVa: 0x0000555501435800n,
-    expectWarmBulkZeroCCalls: false, /* cross-page scanlines cleanly fall back under Z3 #115 d1926a5c! */
+    expectWarmBulkZeroCCalls: true, /* Z3 #115 @ 44f1ee98 (18301453900): page-chunked inline bulk memory.copy across scattered pages! */
   },
 ]) {
   const c = { ...cc, variant: FMT_COPY_32, constAlpha: 255, alphaFormat: 0 };
@@ -893,12 +898,27 @@ for (const cc of [
   }
   copyReports.push({ name: cc.name, sha256: expectedHash, expectWarmBulkZeroCCalls: cc.expectWarmBulkZeroCCalls, warmSamePageStats });
 }
-console.log(`INLINE_BULK_COPY_OK samepage_r=${copyReports[0].warmSamePageStats.inline_read_hits} samepage_w=${copyReports[0].warmSamePageStats.inline_write_hits} noncontig_crosspage_fallback_slow=${copyReports[1].warmSamePageStats.slow_path_fills}`);
+console.log(
+  `INLINE_MRU4_SUMMARY ` +
+  `contig=${contig5.metrics.D_UP64_MRU.mru_hit_pct}% ` +
+  `scat=${scat5.metrics.D_UP64_MRU.mru_hit_pct}% ` +
+  `up64_sh=${scat5.metrics.D_UP64_SHARED_MRU.mru_hit_pct}% ` +
+  `up32_sh=${scat5.metrics.D_UP32_SHARED_MRU.mru_hit_pct}% ` +
+  `pal8_mru4=${palReport.metrics.D_UP64_SHARED_MRU.mru_hit_pct}% ` +
+  `pal4_mru4=${pal4Report.metrics.D_UP64_SHARED_MRU.mru_hit_pct}% ` +
+  `solid32_fill=${solidReports[0].metrics.D_UP64_SHARED_MRU.mru_hit_pct}% ` +
+  `solid32_rop=${solidReports[1].metrics.D_UP64_SHARED_MRU.mru_hit_pct}%`
+);
+console.log(
+  `INLINE_BULK_COPY_OK samepage_r=${copyReports[0].warmSamePageStats.inline_read_hits} samepage_w=${copyReports[0].warmSamePageStats.inline_write_hits} ` +
+  `noncontig5_r=${copyReports[1].warmSamePageStats.inline_read_hits} noncontig5_w=${copyReports[1].warmSamePageStats.inline_write_hits} noncontig5_slow=${copyReports[1].warmSamePageStats.slow_path_fills}`
+);
 
 const report = {
-  schema: "kwfex.wine-win32u-inline-cd.report.v5",
-  z3EmitterArtifactId: 18300863400,
-  z3EmitterCommit: "d1926a5c",
+  schema: "kwfex.wine-win32u-inline-cd.report.v6",
+  z3EmitterArtifactId: 18301453900,
+  z3EmitterCommit: "44f1ee985e1b4ea476128db22da188dde3d904c1",
+  mruReadSlots: 4,
   evidenceLabel: "generated_code_and_mock_tlb_parity_only",
   liveLinuxIntegration: false,
   mruSummary: {
