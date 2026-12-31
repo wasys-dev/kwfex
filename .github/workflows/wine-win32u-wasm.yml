@@ -942,7 +942,7 @@ jobs:
               -I"$SRC" -I"$OUT/generated" \
               -c "$ICD/group_f_private_unit.c" -o "$RUNNER_TEMP/group_f_${mode}.o"
             wasm-ld-22 --no-entry --gc-sections --export-memory \
-              -z stack-size=65536 --initial-memory=262144 \
+              -z stack-size=65536 --initial-memory=1048576 \
               --export=kwfex_f_dst_ptr \
               --export=kwfex_f_src_ptr \
               --export=kwfex_f_blend_8888 \
@@ -953,6 +953,23 @@ jobs:
               -o "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
             wasm-validate "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
           done
+          # Bulk-memory Group F ceiling (memory.copy) for apples-to-apples copy_rect_32 ablation!
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function \
+            -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+            -mbulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC" -I"$OUT/generated" \
+            -c "$ICD/group_f_private_unit.c" -o "$RUNNER_TEMP/group_f_bulk.o"
+          wasm-ld-22 --no-entry --gc-sections --export-memory \
+            -z stack-size=65536 --initial-memory=1048576 \
+            --export=kwfex_f_dst_ptr \
+            --export=kwfex_f_src_ptr \
+            --export=kwfex_f_blend_8888 \
+            --export=kwfex_f_solid_32 \
+            --export=kwfex_f_copy_rect_32 \
+            --export=kwfex_f_blend_32 \
+            "$RUNNER_TEMP/group_f_bulk.o" \
+            -o "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
+          wasm-validate "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
           wasm2wat "$OUT/kwfex_wine_dib_group_f_simd.wasm" > "$RUNNER_TEMP/group_f_simd.wat"
           python3 - "$RUNNER_TEMP/group_f_simd.wat" "$OUT/group-f-simd-audit.json" <<'PY'
           import collections, json, pathlib, re, sys
@@ -1121,6 +1138,11 @@ jobs:
             --counters --backing-min-pages 46 --backing-max-pages 262144 \
             --out-d "$OUT/kwfex_wine_dib_d0_up64_c2.wasm" \
             --report "$OUT/emit-report-d0-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --counters --hoist-mru --mru-read-slots 4 --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_d4_up64_c2.wasm" \
+            --report "$OUT/emit-report-d4-up64-c2.json"
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
             --emit-page-slice --counters --backing-min-pages 46 --backing-max-pages 262144 \
@@ -1149,6 +1171,7 @@ jobs:
             --report "$OUT/emit-report-z3e-wp-up32-c2.json"
 
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d0_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d4_up64_c2.wasm"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_c2.wasm"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up64_c2.wasm"
           wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_d0_up32_c2.wasm"
@@ -1184,6 +1207,20 @@ jobs:
           }
           console.log("C2_NON_SHARED_LIVE_SET_LINK_OK=1 count=6 mem64_max=32768 mem32_max=32768");
           JS
+
+          # 6e. Multi-size controlled Wine 11.0 ablation (4x2, 64x64, 256x256): C vs D0 vs D4 vs Z3E vs E vs F ceiling!
+          node --check "$ICD/bench_multisize_wine.mjs"
+          node "$ICD/bench_multisize_wine.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_d0_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_d4_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_z3e_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_z3e_up32_c2.wasm" \
+            "$OUT/kwfex_wine_dib_group_e_scalar.wasm" \
+            "$OUT/kwfex_wine_dib_group_f_scalar.wasm" \
+            "$OUT/kwfex_wine_dib_group_f_simd.wasm" \
+            "$OUT/kwfex_wine_dib_group_f_bulk.wasm" \
+            "$OUT/multisize-wine-ablation.json"
           # Log kwfex_z3e_solid_32 WAT excerpt (up64 vs up32) to diagnose any i32.wrap_i64 loop delta
           wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm" > "$RUNNER_TEMP/z3e_up64.wat"
           wasm2wat --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm" > "$RUNNER_TEMP/z3e_up32.wat"
@@ -1203,7 +1240,7 @@ jobs:
              "$ICD/native_inline_oracle.c" "$ICD/group_f_private_unit.c" \
              "$ICD/group_e_hoisted_unit.c" "$ICD/group_e_z3_wine_unit.c" \
              "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
-             "$ICD/bench_matrix_v8.mjs" "$ICD/test_group_e_z3_wine.mjs" \
+             "$ICD/bench_matrix_v8.mjs" "$ICD/test_group_e_z3_wine.mjs" "$ICD/bench_multisize_wine.mjs" \
              "$SRC/wine_dib_guestva_boundary.h" "$SRC/wine_dib_guestva_boundary.json" "$OUT/"
           cp "$Z3_DIR/tlb_layout_v1.json" "$Z3_DIR/tlb_layout_up32_v1.json" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)

@@ -50,8 +50,8 @@ extern void *memset(void *dst, int c, size_t n);
 
 #include "wine_dib_blend_native.inc"
 
-/* Bounded private memory 0 buffers (128x40x4 = 20,480 B fits easily in 32 KiB each). */
-#define F_BUF_CAP 32768u
+/* Bounded private memory 0 buffers (256x256x4 = 262,144 B per surface for multi-size ablation!). */
+#define F_BUF_CAP 262144u
 static _Alignas(16) uint8_t g_f_dst[F_BUF_CAP];
 static _Alignas(16) uint8_t g_f_src[F_BUF_CAP];
 
@@ -87,7 +87,7 @@ uint32_t kwfex_f_copy_rect_32(int32_t w, int32_t h, int32_t stride) {
   if (w <= 0 || h <= 0 || (uint64_t)stride * (uint64_t)h > F_BUF_CAP) return 1u;
   const size_t row_bytes = (size_t)w * 4u;
   for (int32_t y = 0; y < h; ++y) {
-    memcpy(g_f_dst + (size_t)y * (size_t)stride, g_f_src + (size_t)y * (size_t)stride, row_bytes);
+    __builtin_memcpy(g_f_dst + (size_t)y * (size_t)stride, g_f_src + (size_t)y * (size_t)stride, row_bytes);
   }
   return 0u;
 }
