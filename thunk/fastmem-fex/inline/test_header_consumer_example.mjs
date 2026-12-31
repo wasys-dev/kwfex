@@ -926,6 +926,85 @@ for (const [label, layout, isMem64] of variants) {
   const b64V128 = measure(() => ex.portable_base64_encode_v128_guestva(vaMset32, vaTxtSrc, txtLen), 15, 60);
   ex.kwfex_inline_unbind_tlb();
 
+  /* 14. Strict RFC 4648 Base64 Decoder (i8x16.swizzle) & SIMD128 JSON Structural Scanner. */
+  for (const len of [0, 1, 2, 3, 4, 11, 12, 13, 15, 16, 24, 65, txtLen]) {
+    const srcSlice = encSrc.subarray(0, len);
+    const b64Bytes = Buffer.from(Buffer.from(srcSlice).toString("base64"), "ascii");
+    h.writeBytes(vaMset32, b64Bytes);
+    ok(ex.portable_base64_decode_v128_guestva(vaTxtDst, vaMset32, b64Bytes.length, outPtr) === 0 &&
+       pDv.getInt32(outPtr, true) === len &&
+       Buffer.compare(h.readBytes(vaTxtDst, len), srcSlice) === 0,
+      `${label}: base64_decode_v128 round-trip len=${len} bit-exact`);
+  }
+  h.writeBytes(vaUtfStr + 4095n, new TextEncoder().encode("TWFu"));
+  ok(ex.portable_base64_decode_v128_guestva(vaTxtDst, vaUtfStr + 4095n, 4, outPtr) === 0 &&
+     pDv.getInt32(outPtr, true) === 3 &&
+     new TextDecoder().decode(h.readBytes(vaTxtDst, 3)) === "Man",
+    `${label}: base64_decode_v128 page-split "TWFu" == "Man"`);
+  for (const [nm, bad] of [
+    ["bad_len", "abc"],
+    ["bad_char", "TWF$"],
+    ["interior_pad", "TW=u"],
+    ["bad_pad_order", "T=Fu"],
+    ["nonzero_pad2", "TB=="],
+    ["nonzero_pad1", "TWF="],
+    ["bad_char_vec", "TWFuTWFuTWFuTWFuTWF$TWFu"],
+    ["bad_char_simd0", "TWF$TWFuTWFuTWFuTWFu"],
+  ]) {
+    const bb = new TextEncoder().encode(bad);
+    h.writeBytes(vaMset32, bb);
+    ok(ex.portable_base64_decode_v128_guestva(vaTxtDst, vaMset32, bb.length, outPtr) === -2 &&
+       ex.portable_base64_decode_scalar_guestva(vaTxtDst, vaMset32, bb.length, outPtr) === -2,
+      `${label}: base64_decode rejects ${nm} with -2`);
+  }
+  const b64Full = Buffer.from(Buffer.from(encSrc).toString("base64"), "ascii");
+  h.writeBytes(vaMset32, b64Full);
+  ex.kwfex_inline_reset_stats();
+  ok(ex.portable_base64_decode_v128_guestva(vaMset32 + 4n, vaMset32, 64, outPtr) === -3 &&
+     Number(ex.kwfex_inline_stats(PS_H)) === 0 &&
+     Number(ex.kwfex_inline_stats(PS_M)) > 0,
+    `${label}: base64_decode_v128 alias rejected (hits=0, misses>0)`);
+  ok(ex.portable_base64_decode_v128_guestva(vaSetCow, vaMset32, 22000, outPtr) === -5 &&
+     ex.portable_base64_decode_v128_guestva(vaSetCode, vaMset32, 16384, outPtr) === -6 &&
+     h.readBytes(vaSetCow, 4 * 4096).every((b) => b === 0x33) &&
+     h.readBytes(vaSetCode, 3 * 4096).every((b) => b === 0x44),
+    `${label}: base64_decode_v128 COW_RO/code_flag fail-closed (0 mutated)`);
+
+  /* 14b. JSON structural scanner parity (empty, 32 KiB realistic payload, page-split, unmapped) */
+  const jsonChunk = '{"id":42,"msg":"hi \\"world\\"\\n","arr":[1,2,3],"ok":true}\n';
+  const jsonStr = jsonChunk.repeat(Math.ceil(txtLen / jsonChunk.length)).slice(0, txtLen);
+  const jsonBytes = new TextEncoder().encode(jsonStr);
+  h.writeBytes(vaTxtSrc, jsonBytes);
+  const jExp = [0, 0, 0, 0];
+  for (let i = 0; i < jsonBytes.length; i++) {
+    const ch = jsonBytes[i];
+    if (ch === 123 || ch === 125 || ch === 91 || ch === 93 || ch === 58 || ch === 44) jExp[0]++;
+    else if (ch === 34) jExp[1]++;
+    else if (ch === 92) jExp[2]++;
+    else if (ch < 32) jExp[3]++;
+  }
+  ok(ex.portable_json_scan_v128_guestva(vaTxtSrc, 0, outPtr) === 0 &&
+     pDv.getInt32(outPtr, true) === 0 && pDv.getInt32(outPtr + 12, true) === 0,
+    `${label}: json_scan empty == 0`);
+  ok(ex.portable_json_scan_v128_guestva(vaTxtSrc, txtLen, outPtr) === 0 &&
+     pDv.getInt32(outPtr, true) === jExp[0] &&
+     pDv.getInt32(outPtr + 4, true) === jExp[1] &&
+     pDv.getInt32(outPtr + 8, true) === jExp[2] &&
+     pDv.getInt32(outPtr + 12, true) === jExp[3],
+    `${label}: json_scan_v128 32 KiB exact [${jExp.join(",")}]`);
+  ok(ex.portable_json_scan_scalar_guestva(vaTxtSrc, txtLen, outPtr) === 0 &&
+     pDv.getInt32(outPtr, true) === jExp[0] && pDv.getInt32(outPtr + 12, true) === jExp[3],
+    `${label}: json_scan_scalar 32 KiB exact`);
+  ok(ex.portable_json_scan_v128_guestva(0x80_0900_0000n, 64, outPtr) === -1,
+    `${label}: json_scan_v128 unmapped returns -1`);
+
+  ex.kwfex_inline_bind_tlb(h.tlbRBase, h.tlbWBase, 1);
+  const b64dScalar = measure(() => ex.portable_base64_decode_scalar_guestva(vaTxtDst, vaMset32, b64Full.length, outPtr), 15, 60);
+  const b64dV128 = measure(() => ex.portable_base64_decode_v128_guestva(vaTxtDst, vaMset32, b64Full.length, outPtr), 15, 60);
+  const jsnScalar = measure(() => ex.portable_json_scan_scalar_guestva(vaTxtSrc, txtLen, outPtr), 15, 60);
+  const jsnV128 = measure(() => ex.portable_json_scan_v128_guestva(vaTxtSrc, txtLen, outPtr), 15, 60);
+  ex.kwfex_inline_unbind_tlb();
+
   void pMem;
   summary[label] = {
     ok: true,
@@ -946,6 +1025,8 @@ for (const [label, layout, isMem64] of variants) {
     memset32_64k: { scalar: ms32Scalar, v128: ms32V128, speedup: Number((ms32Scalar.medianUs / ms32V128.medianUs).toFixed(2)) },
     hexEncode_32k: { scalar: hexScalar, v128: hexV128, speedup: Number((hexScalar.medianUs / hexV128.medianUs).toFixed(2)) },
     base64Encode_32k: { scalar: b64Scalar, v128: b64V128, speedup: Number((b64Scalar.medianUs / b64V128.medianUs).toFixed(2)) },
+    base64Decode_32k: { scalar: b64dScalar, v128: b64dV128, speedup: Number((b64dScalar.medianUs / b64dV128.medianUs).toFixed(2)) },
+    jsonScan_32k: { scalar: jsnScalar, v128: jsnV128, speedup: Number((jsnScalar.medianUs / jsnV128.medianUs).toFixed(2)) },
   };
 }
 
@@ -957,4 +1038,4 @@ const report = {
   variants: summary,
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} hex_32k=${summary.up64.hexEncode_32k.speedup}x/${summary.up32.hexEncode_32k.speedup}x b64_32k=${summary.up64.base64Encode_32k.speedup}x/${summary.up32.base64Encode_32k.speedup}x utf8_32k=${summary.up64.utf8Ascii_32k.speedup}x/${summary.up32.utf8Ascii_32k.speedup}x memset32_64k=${summary.up64.memset32_64k.speedup}x/${summary.up32.memset32_64k.speedup}x imports=12 fail_closed=true`);
+console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} b64d_32k=${summary.up64.base64Decode_32k.speedup}x/${summary.up32.base64Decode_32k.speedup}x json_32k=${summary.up64.jsonScan_32k.speedup}x/${summary.up32.jsonScan_32k.speedup}x hex_32k=${summary.up64.hexEncode_32k.speedup}x/${summary.up32.hexEncode_32k.speedup}x b64_32k=${summary.up64.base64Encode_32k.speedup}x/${summary.up32.base64Encode_32k.speedup}x imports=12 fail_closed=true`);
