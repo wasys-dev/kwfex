@@ -93,7 +93,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_CONVERT_MONO1_TO_32 = 48, /* convert_mono1_to_32_bsc: 1bpp MSB-first->32bpp bitselect, color_or_alpha=c0, reserved0=c1, aux[0]=bit_off(0..7) */
   KWFEX_DIBDRV_OP_EXT_BOX_BLUR_32        = 49, /* box_blur_32_bsc: v128 separable 3x3 (r=1) / 5x5 (r=2) edge-clamped BGRA32 box blur, aux[0]=radius(1|2) */
   KWFEX_DIBDRV_OP_EXT_CONVOLVE_3X3_32    = 50, /* convolve_3x3_sharpen_edge_32_bsc: v128 3x3 kernel, aux[0]=mode(0=sharpen,1=emboss,2=sobel), 3-row ring */
-  KWFEX_DIBDRV_OP_EXT_COLOR_KEY_ALPHA_32 = 51  /* color_key_alpha_blend_32_bsc: v128 color-key + alpha blend, color_or_alpha=key, reserved0=ca, aux[0]=use_sa(0|1) */
+  KWFEX_DIBDRV_OP_EXT_COLOR_KEY_ALPHA_32 = 51, /* color_key_alpha_blend_32_bsc: v128 color-key + alpha blend, color_or_alpha=key, reserved0=ca, aux[0]=use_sa(0|1) */
+  KWFEX_DIBDRV_OP_EXT_LUT_GAMMA_32       = 52, /* lut_gamma_curves_32_bsc: 3x256B R/G/B LUT (mask_va), aux[0]=alpha_mode(0=src,1=dst,2=0xff), alias-safe in-place */
+  KWFEX_DIBDRV_OP_EXT_RADIAL_GRAD_32     = 53  /* radial_gradient_32_bsc: v128 f32x4 2-stop radial gradient, ca=inner, res0=outer, aux[0..2]=cx,cy,radius */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

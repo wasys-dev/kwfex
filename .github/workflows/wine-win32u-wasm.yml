@@ -676,12 +676,12 @@ jobs:
             "$OUT/generated/wine_dib_blend_native.inc" \
             "$OUT/oracle-provenance.json" --native
 
-          gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
+          gcc -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
             "$ICD/native_inline_oracle.c" \
-            -o "$RUNNER_TEMP/inline_oracle_gcc"
-          clang-22 -std=c11 -O2 -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
+            -lm -o "$RUNNER_TEMP/inline_oracle_gcc"
+          clang-22 -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
             "$ICD/native_inline_oracle.c" \
-            -o "$RUNNER_TEMP/inline_oracle_clang"
+            -lm -o "$RUNNER_TEMP/inline_oracle_clang"
 
           # 3. Compile GuestVA-marked Wine unit (8888, 32, 24, 555, 16) -> raw memidx=1 Wasm -> 6 Z3 C/D variants
           clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \

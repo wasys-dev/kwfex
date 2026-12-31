@@ -7,6 +7,7 @@
  *   6 = blend_rects_8 (indexed palette), 7 = solid_rects_32 (fill/ROP).
  */
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1506,6 +1507,81 @@ int main(void) {
           const uint32_t og = (((sp >> 8) & 0xffu) * a + ((dp >> 8) & 0xffu) * ia + 127u) / 255u;
           const uint32_t or_ = (((sp >> 16) & 0xffu) * a + ((dp >> 16) & 0xffu) * ia + 127u) / 255u;
           d32[x] = ob | (og << 8) | (or_ << 16) | (dp & 0xff000000u);
+        }
+      }
+    }
+  }
+  else if (req.variant == 43u && req.num_rects == 1u) {
+    /* Exact 3x256B R/G/B LUT gamma/color-grading oracle (matching lut_gamma_curves_32_bsc / op 52):
+     *   src_buf = lut_r[256] + lut_g[256] + lut_b[256] (768 B) + src pixels,
+     *   sca=alpha_mode (0=preserve src alpha, 1=preserve dst alpha, 2=force 0xff). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int amode = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || src_len < 768u || amode < 0 || amode > 2) {
+      rc = 1u;
+    } else {
+      const uint8_t *lut_r = src_buf;
+      const uint8_t *lut_g = src_buf + 256u;
+      const uint8_t *lut_b = src_buf + 512u;
+      const uint8_t *s_base = src_buf + 768u;
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(s_base + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t sp = s32[x];
+          const uint32_t dp = d32[x];
+          const uint32_t nb = lut_b[sp & 0xffu];
+          const uint32_t ng = lut_g[(sp >> 8) & 0xffu];
+          const uint32_t nr = lut_r[(sp >> 16) & 0xffu];
+          uint32_t na = (sp & 0xff000000u);
+          if (amode == 1) {
+            na = (dp & 0xff000000u);
+          } else if (amode == 2) {
+            na = 0xff000000u;
+          }
+          d32[x] = nb | (ng << 8) | (nr << 16) | na;
+        }
+      }
+    }
+  }
+  else if (req.variant == 44u && req.num_rects == 1u) {
+    /* Exact IEEE-754 f32 2-stop radial gradient oracle (matching radial_gradient_32_bsc / op 53):
+     *   dst.red_mask=inner_color, dst.green_mask=outer_color,
+     *   offset_x=cx, offset_y=cy, dst.blue_mask=radius (> 0). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int32_t cx = req.offset_x;
+    const int32_t cy = req.offset_y;
+    const int32_t radius = (int32_t)req.dst.blue_mask;
+    const uint32_t c_in = req.dst.red_mask;
+    const uint32_t c_out = req.dst.green_mask;
+    if (w <= 0 || h <= 0 || radius <= 0) {
+      rc = 1u;
+    } else {
+      const float inv_r = 1.0f / (float)radius;
+      const uint32_t ib = c_in & 0xffu, ig = (c_in >> 8) & 0xffu, ir = (c_in >> 16) & 0xffu, ia = (c_in >> 24) & 0xffu;
+      const uint32_t ob = c_out & 0xffu, og = (c_out >> 8) & 0xffu, or_ = (c_out >> 16) & 0xffu, oa = (c_out >> 24) & 0xffu;
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const float dy = (float)((int64_t)y - (int64_t)cy);
+        const float dy2 = dy * dy;
+        for (int x = 0; x < w; ++x) {
+          const float dx = (float)((int64_t)x - (int64_t)cx);
+          const float d2 = dx * dx + dy2;
+          const float dist = (d2 <= 0.0f) ? 0.0f : sqrtf(d2);
+          float t = dist * inv_r;
+          if (t < 0.0f) { t = 0.0f; }
+          if (t > 1.0f) { t = 1.0f; }
+          const uint32_t wt = (uint32_t)(t * 255.0f + 0.5f);
+          const uint32_t it = 255u - wt;
+          const uint32_t sb = ib * it + ob * wt + 128u;
+          const uint32_t sg = ig * it + og * wt + 128u;
+          const uint32_t sr = ir * it + or_ * wt + 128u;
+          const uint32_t sa = ia * it + oa * wt + 128u;
+          const uint32_t rb = (sb + (sb >> 8)) >> 8;
+          const uint32_t rg = (sg + (sg >> 8)) >> 8;
+          const uint32_t rr = (sr + (sr >> 8)) >> 8;
+          const uint32_t ra = (sa + (sa >> 8)) >> 8;
+          d32[x] = rb | (rg << 8) | (rr << 16) | (ra << 24);
         }
       }
     }
