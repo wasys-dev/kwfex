@@ -534,13 +534,25 @@ function instantiateForDispatch(kernel, memory) {
   return body;
 }
 
+function residentIdentityMatches(kernel, memory, cpu) {
+  if (!reuseInstance || !residentInstance) return false;
+  const privateBuffer = residentInstance.privateMemory.buffer;
+  return residentInstance.kernel === kernel && residentInstance.cpu === cpu &&
+    residentInstance.memory === memory &&
+    residentInstance.backingBuffer === memory.buffer &&
+    residentInstance.moduleSha256 === moduleSha256 &&
+    privateBuffer === residentInstance.privateBuffer &&
+    privateBuffer.byteLength === residentInstance.privateSnapshot.byteLength;
+}
+
+function readDispatchLayout(kernel, memory, cpu) {
+  if (residentIdentityMatches(kernel, memory, cpu)) return residentInstance.layout;
+  return readLayout(kernel, memory);
+}
+
 function instantiateOrReuse(kernel, memory, cpu) {
   if (!reuseInstance) return instantiateForDispatch(kernel, memory);
-  const sameIdentity = residentInstance && residentInstance.cpu === cpu &&
-    residentInstance.memory === memory &&
-    residentInstance.moduleSha256 === moduleSha256 &&
-    residentInstance.privateMemory.buffer.byteLength ===
-      residentInstance.privateSnapshot.byteLength;
+  const sameIdentity = residentIdentityMatches(kernel, memory, cpu);
   if (!sameIdentity && residentInstance) {
     if (mode === 'd') timedWasmExec(() =>
       residentInstance.body.exports.kwfex_inline_unbind_tlb());
@@ -553,14 +565,21 @@ function instantiateOrReuse(kernel, memory, cpu) {
     const privateMemory = body.exports.memory;
     assert.ok(privateMemory instanceof WebAssembly.Memory,
       'resident module must export its private memory');
+    const privateBuffer = privateMemory.buffer;
+    const privateBytes = new Uint8Array(privateBuffer);
     residentInstance = {
+      kernel,
       cpu,
       memory,
+      backingBuffer: memory.buffer,
       moduleSha256,
       body,
+      layout: active.layout,
       dLayout: active.dLayout,
       privateMemory,
-      privateSnapshot: new Uint8Array(privateMemory.buffer).slice(),
+      privateBuffer,
+      privateBytes,
+      privateSnapshot: privateBytes.slice(),
     };
     stats.residentInstanceCreates++;
     return body;
@@ -569,9 +588,13 @@ function instantiateOrReuse(kernel, memory, cpu) {
   const cached = residentInstance;
   if (mode === 'd') timedWasmExec(() => cached.body.exports.kwfex_inline_unbind_tlb());
   active.dLayout = cached.dLayout;
-  const privateBytes = new Uint8Array(cached.privateMemory.buffer);
+  assert.strictEqual(cached.privateMemory.buffer, cached.privateBuffer,
+    'resident private memory buffer identity changed during dispatch reset');
+  const privateBytes = cached.privateBytes;
   assert.equal(privateBytes.byteLength, cached.privateSnapshot.byteLength,
     'resident private memory changed size during dispatch reset');
+  // Retain a full deterministic private-memory reset; no dirty-window
+  // assumption is made about guest writes between dispatches.
   privateBytes.set(cached.privateSnapshot);
   stats.residentInstanceReuses++;
   return cached.body;
@@ -774,7 +797,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     try {
       kernelExport('kwfex_gva_reset_v1', [cpu]);
       stats.adapterResets++;
-      const layout = readLayout(kernel, memory);
+      const layout = readDispatchLayout(kernel, memory, cpu);
+      active.layout = layout;
       if (!layoutPrinted) {
         process.stderr.write(`KWFEX_INLINE_LAYOUT profile=${profile} ${JSON.stringify(layout)}\n`);
         layoutPrinted = true;

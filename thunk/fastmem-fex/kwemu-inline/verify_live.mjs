@@ -816,4 +816,30 @@ for (const residentProfile of residentProfiles) {
     console.log(`KWFEX_INLINE_INSTANCE_REUSE_PASS profile=${residentProfile.profile} mode=${mode} creates=${counters.residentInstanceCreates} reuses=${counters.residentInstanceReuses} evictions=${counters.residentInstanceEvictions} reentrancy_rejects=${counters.reentrancyRejects} attempts=${counters.dispatchAttempts} completed=${counters.dispatchCompleted} halt=0`);
   }
 }
+for (const residentProfile of residentProfiles) {
+  const fresh = profiles.find((item) => item.profile === residentProfile.profile);
+  const value = (profile, mode, field) => BigInt(profile.counters[mode][field]);
+  const ratio = (profile) => {
+    const c = value(profile, 'c', 'wasmExecNs');
+    const d = value(profile, 'd', 'wasmExecNs');
+    return d === 0n ? 'n/a' : `${(Number(c) / Number(d)).toFixed(2)}x`;
+  };
+  const fields = [
+    ['dispatch_wall_ns', 'dispatchWallNs'],
+    ['wasm_exec_ns', 'wasmExecNs'],
+    ['instance_setup_ns', 'instanceSetupNs'],
+    ['diagnostic_overhead_ns', 'diagnosticOverheadNs'],
+    ['other_host_ns', 'otherHostNs'],
+  ];
+  const buckets = fields.map(([label, field]) => [
+    `fresh_C_${label}`, value(fresh, 'c', field),
+    `fresh_D_${label}`, value(fresh, 'd', field),
+    `resident_C_${label}`, value(residentProfile, 'c', field),
+    `resident_D_${label}`, value(residentProfile, 'd', field),
+  ]).flat();
+  const bucketText = [];
+  for (let i = 0; i < buckets.length; i += 2)
+    bucketText.push(`${buckets[i]}=${buckets[i + 1]}`);
+  console.log(`KWFEX_INLINE_PHASE_SUMMARY profile=${residentProfile.profile} ${bucketText.join(' ')} fresh_wasmExec_C_over_D=${ratio(fresh)} resident_wasmExec_C_over_D=${ratio(residentProfile)}`);
+}
 console.log(`KWFEX_C_VS_D_LIVE_PASS profiles=2 trace=${tracePath}`);
