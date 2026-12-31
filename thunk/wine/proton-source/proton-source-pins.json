@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "bundleArtifact": {
+    "repository": "wasys-dev/kwfex",
+    "runId": 52817083327,
+    "jobId": 163493131111,
+    "artifactId": 18270370386,
+    "artifactName": "abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186",
+    "sha256": "4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b",
+    "sizeBytes": 2364592464
+  },
+  "bundleSource": {
+    "repository": "wasys-dev/kwfex",
+    "commit": "5818e352938ab3672dcca3afe51a74030d5cd82c",
+    "workflow": ".github/workflows/abi10-vk-bundle.yml"
+  },
+  "unkernel": {
+    "repository": "pithings/unkernel",
+    "commit": "242405bba3ba617b63044c03e6d7d8ce53bf82f1",
+    "inputs": [
+      "test/wine/pins.sh",
+      "test/wine/opt-disk.sh",
+      "test/wine/disk.mjs",
+      "test/wine/setup.sh"
+    ]
+  },
+  "geProton": {
+    "repository": "GloriousEggroll/proton-ge-custom",
+    "releaseTag": "GE-Proton11-20",
+    "tagObject": "786fbd28037fbe29ccf23191dcf455ffbc02e55b",
+    "sourceCommit": "328521370a8b98e5771add055d36ce598b2e3f41",
+    "x86_64Tarball": "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-20/GE-Proton11-20-x86_64.tar.gz",
+    "x86_64TarballSha256": "7a5212a5ef8329daebd726afa45db6281f8e9d7d7b1f9da17db3020f8c22bff1",
+    "wineSubmodule": {
+      "repository": "ValveSoftware/wine",
+      "commit": "1d4d61c60193012ae453001e4fe90708e13cbd49",
+      "license": "LGPL-2.1-or-later"
+    },
+    "wineStagingSubmodule": {
+      "repository": "wine-staging/wine-staging",
+      "commit": "6cc805ea57132eeaf44764e9213823c9b8d0d300"
+    },
+    "prepScript": "patches/protonprep-valve-staging.sh",
+    "buildWorkflow": ".github/workflows/_job_build.yml",
+    "sdkImage": "registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64:4.0.20260714.251823-0"
+  },
+  "build": {
+    "targetArch": "x86_64",
+    "configureArguments": [
+      "--build-name=c1-ge-proton-11-20",
+      "--container-engine=docker"
+    ],
+    "wineConfigureArguments": [
+      "--enable-werror",
+      "--with-wayland",
+      "--with-mingw=<gcc-or-clang-from-SteamRT-cc-probe>",
+      "--with-ffmpeg",
+      "--disable-tests",
+      "--enable-archs=x86_64,i386",
+      "--enable-win64"
+    ],
+    "cFlags": [
+      "-O2",
+      "-fwrapv",
+      "-fno-strict-aliasing",
+      "-ggdb",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-fno-omit-frame-pointer",
+      "-ffile-prefix-map=$(CCACHE_BASEDIR)=.",
+      "-mcmodel=small",
+      "-march=nocona",
+      "-mtune=core-avx2",
+      "-mfpmath=sse",
+      "-Wno-discarded-qualifiers"
+    ],
+    "target": "make module=win32u module64"
+  },
+  "modifiedPairPatch": {
+    "repository": "wasys-dev/kwfex",
+    "commit": "7a8950a53ee62014cf2da85804344f3de66598c6",
+    "path": "thunk/wine/win32u-thunk/win32u-dib-blend-hook.patch",
+    "purpose": "read-only pinned Z2 overlay input for a matched diagnostic pair"
+  }
+}
