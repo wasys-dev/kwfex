@@ -1584,6 +1584,110 @@ for (const [label, layout, isMem64, shared, maxPages] of atomicVariants) {
   dcSummary[label] = { scatHits, contigHits, scatUs: dcScatUs, contigUs: dcContigUs };
 }
 
+/* 21. Z3_PREFLIGHT_CLIP_RECTS_2D: Wasm-internal multi-rect clip list preflight (n=0,1,4,8,16,
+ *     empty-rect skip, +4090 page-straddling RECT, src_dx/src_dy, pos/neg stride, last-rect
+ *     last-row COW_RO=-5 / code_flag=-6 / unmapped=-1, and timing vs JS per-rect loop). */
+let clipChecks = 0;
+const okCL = (cond, msg) => { ok(cond, msg); clipChecks++; };
+const clipSummary = {};
+const writeClipRects = (host, va, rects) => {
+  const b = new Uint8Array(rects.length * 16);
+  const dv = new DataView(b.buffer);
+  for (let i = 0; i < rects.length; i++) {
+    dv.setInt32(i * 16 + 0, rects[i][0], true);
+    dv.setInt32(i * 16 + 4, rects[i][1], true);
+    dv.setInt32(i * 16 + 8, rects[i][2], true);
+    dv.setInt32(i * 16 + 12, rects[i][3], true);
+  }
+  host.writeBytes(va, b);
+};
+
+for (const [label, layout, isMem64, shared, maxPages] of atomicVariants) {
+  const { d } = emitGuestVAVariants(raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 });
+  const mod = new WebAssembly.Module(d.wasm);
+  okCL(WebAssembly.Module.imports(mod).filter((i) => i.kind === "function").length === 12,
+    `${label} clip2d: exact 12 default imports`);
+  const hc = new MockHost(isMem64, 64, shared, maxPages);
+  const ex = new WebAssembly.Instance(mod, hc.imports()).exports;
+
+  const vaClDst = 0x80_0100_0000n, vaClSrc = 0x80_0110_0000n, vaClList = 0x80_0120_0000n;
+  const vaClCow = 0x80_0130_0000n, vaClCode = 0x80_0140_0000n, vaClUnmap = 0x80_0150_0000n;
+  /* Scattered 64 dst + 64 src pages (16+16 Wasm pages = 32? Wait: allocate contiguous so <<64!) */
+  const clDstB = hc.allocContig(64), clSrcB = hc.allocContig(64), clListB = hc.allocContig(4);
+  const clCowB = hc.allocContig(4), clCodeB = hc.allocContig(4), clUnB = hc.allocContig(1);
+  for (let p = 0; p < 64; p++) {
+    hc.mapPage(vaClDst + BigInt(p) * PAGE_SIZE, clDstB + BigInt(p) * PAGE_SIZE, { write: true, fillByte: 0x11 });
+    hc.mapPage(vaClSrc + BigInt(p) * PAGE_SIZE, clSrcB + BigInt(p) * PAGE_SIZE, { write: false, fillByte: 0x22 });
+  }
+  for (let p = 0; p < 4; p++) {
+    hc.mapPage(vaClList + BigInt(p) * PAGE_SIZE, clListB + BigInt(p) * PAGE_SIZE, { write: true });
+    hc.mapPage(vaClCow + BigInt(p) * PAGE_SIZE, clCowB + BigInt(p) * PAGE_SIZE, { write: true, cowRo: p === 3, fillByte: 0x33 });
+    hc.mapPage(vaClCode + BigInt(p) * PAGE_SIZE, clCodeB + BigInt(p) * PAGE_SIZE, { write: true, codeMarked: p === 3, fillByte: 0x44 });
+  }
+  hc.mapPage(vaClUnmap, clUnB, { write: true, fillByte: 0x55 });
+
+  /* Build 16 non-empty + empty clip rects inside 256x256 BGRA (stride=1024 B) */
+  const rects16 = [];
+  for (let i = 0; i < 16; i++) rects16.push([8, i * 16, 248, i * 16 + 15]);
+  for (const n of [0, 1, 4, 8, 16]) {
+    writeClipRects(hc, vaClList, rects16.slice(0, Math.max(1, n)));
+    okCL(ex.portable_preflight_clip_rects_write_guestva(vaClDst, 1024n, 4, vaClList, n) === 0 &&
+         ex.portable_preflight_clip_rects_rw_guestva(vaClDst, 1024n, vaClSrc, 1024n, 0, 0, 4, vaClList, n) === 0,
+      `${label} clip2d: n=${n} clip rects write & rw ok`);
+  }
+  /* Empty rect skipped + src_dx/src_dy offset + page-straddling RECT at +4090n */
+  const strRects = [
+    [10, 10, 10, 20],   /* empty: right <= left */
+    [20, 30, 50, 30],   /* empty: bottom <= top */
+    [4, 4, 60, 20],     /* valid with src_dx=2, src_dy=3 */
+  ];
+  writeClipRects(hc, vaClList + 4090n, strRects);
+  okCL(ex.portable_preflight_clip_rects_rw_guestva(vaClDst, 1024n, vaClSrc, 1024n, 2, 3, 4, vaClList + 4090n, 3) === 0,
+    `${label} clip2d: empty-skip + src_dx/src_dy + page-straddling RECT (+4090) ok`);
+
+  /* Negative stride (bottom-up DIB) */
+  okCL(ex.portable_preflight_clip_rects_write_guestva(vaClDst + 255n * 1024n, -1024n, 4, vaClList + 4090n, 3) === 0,
+    `${label} clip2d: negative stride ok`);
+
+  /* Last-rect last-row COW_RO=-5, code_flag=-6, unmapped=-1 (0 bytes mutated!) */
+  const faultRects = [
+    [0, 0, 64, 4],   /* page 0 (ok) */
+    [0, 4, 64, 8],   /* page 1 (ok) */
+    [0, 8, 64, 16],  /* pages 2..3 (last row hits page 3 fault!) */
+  ];
+  writeClipRects(hc, vaClList, faultRects);
+  okCL(ex.portable_preflight_clip_rects_write_guestva(vaClCow, 1024n, 4, vaClList, 3) === -5 &&
+       ex.portable_preflight_clip_rects_rw_guestva(vaClCow, 1024n, vaClSrc, 1024n, 0, 0, 4, vaClList, 3) === -5 &&
+       ex.portable_preflight_clip_rects_write_guestva(vaClCode, 1024n, 4, vaClList, 3) === -6 &&
+       ex.portable_preflight_clip_rects_rw_guestva(vaClCode, 1024n, vaClSrc, 1024n, 0, 0, 4, vaClList, 3) === -6 &&
+       ex.portable_preflight_clip_rects_write_guestva(vaClUnmap, 1024n, 4, vaClList, 3) === -1 &&
+       ex.portable_preflight_clip_rects_rw_guestva(vaClDst, 1024n, vaClUnmap, 1024n, 0, 0, 4, vaClList, 3) === -1 &&
+       hc.readBytes(vaClCow, 4 * 4096).every((b) => b === 0x33) &&
+       hc.readBytes(vaClCode, 4 * 4096).every((b) => b === 0x44),
+    `${label} clip2d: last-rect last-row COW_RO=-5 / code_flag=-6 / unmapped=-1 (0 mutated)`);
+  okCL(ex.portable_preflight_clip_rects_write_guestva(vaClDst, 1024n, 4, vaClList, -1) === -3 &&
+       ex.portable_preflight_clip_rects_write_guestva(vaClDst, 1024n, 0, vaClList, 1) === -3,
+    `${label} clip2d: negative clip_count & bpp<=0 return -3`);
+
+  /* Timing: 1 Wasm clip_rects call (16 rects) vs 16 JS per-rect Wasm calls */
+  writeClipRects(hc, vaClList, rects16);
+  ex.kwfex_inline_bind_tlb(hc.tlbRBase, hc.tlbWBase, 1);
+  const clipWasmUs = measure(() => ex.portable_preflight_clip_rects_rw_guestva(vaClDst, 1024n, vaClSrc, 1024n, 0, 0, 4, vaClList, 16), 20, 80).medianUs;
+  const clipJsUs = measure(() => {
+    for (let i = 0; i < 16; i++) {
+      const r = rects16[i];
+      const off = BigInt(r[1] * 1024 + r[0] * 4);
+      ex.portable_preflight_clip_rects_rw_guestva(vaClDst + off, 1024n, vaClSrc + off, 1024n, 0, 0, 4, vaClList + BigInt(i * 16), 1);
+    }
+  }, 20, 80).medianUs;
+  ex.kwfex_inline_unbind_tlb();
+  clipSummary[label] = {
+    clip16WasmUs: clipWasmUs,
+    clip16JsPerRectUs: clipJsUs,
+    speedup: Number((clipJsUs / clipWasmUs).toFixed(2)),
+  };
+}
+
 const report = {
   schema: "kwfex-z3-header-consumer-example-report/v1",
   evidenceLabel: "v8_mock_tlb_only",
@@ -1592,8 +1696,10 @@ const report = {
   variants: summary,
   atomic2dProof: { checks: atomicChecks, variants: atomicSummary },
   dualCursorCheck: { checks: dcChecks, variants: dcSummary },
+  clipRects2d: { checks: clipChecks, variants: clipSummary },
 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`PASS [Z3_HEADER_CONSUMER_EXAMPLE] checks=${checks} up64_bytes=${summary.up64.wasmBytes} up32_bytes=${summary.up32.wasmBytes} dot_8k=${summary.up64.f32Dot_8k.speedup}x/${summary.up32.f32Dot_8k.speedup}x axpy_8k=${summary.up64.f32Axpy_8k.speedup}x/${summary.up32.f32Axpy_8k.speedup}x memrchr_32k=${summary.up64.memrchr_32k.speedup}x/${summary.up32.memrchr_32k.speedup}x blur1d_32k=${summary.up64.boxBlur1d_32k.speedup}x/${summary.up32.boxBlur1d_32k.speedup}x gray_32kpx=${summary.up64.rgbaToGray_32kpx.speedup}x/${summary.up32.rgbaToGray_32kpx.speedup}x imports=12 fail_closed=true`);
 console.log(`PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=${atomicChecks} mip256_up64=${atomicSummary.up64.mipBaseUs}us->${atomicSummary.up64.mipAtomicUs}us (+${atomicSummary.up64.mipPreflightOverheadUs}us) mip256_up32=${atomicSummary.up32.mipBaseUs}us->${atomicSummary.up32.mipAtomicUs}us (+${atomicSummary.up32.mipPreflightOverheadUs}us) ycbcr256_up64=${atomicSummary.up64.ycbcrAtomicUs}us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared`);
 console.log(`PASS [Z3_DUAL_CURSOR_HEADER_CHECK] checks=${dcChecks} up64_hits=scat:${dcSummary.up64.scatHits},contig:${dcSummary.up64.contigHits} up64_us=scat:${dcSummary.up64.scatUs},contig:${dcSummary.up64.contigUs} up32_hits=scat:${dcSummary.up32.scatHits},contig:${dcSummary.up32.contigHits} alias_rejected=true variants=up64,up64_shared,up32,up32_shared`);
+console.log(`PASS [Z3_PREFLIGHT_CLIP_RECTS_2D] checks=${clipChecks} up64=${clipSummary.up64.clip16JsPerRectUs}us->${clipSummary.up64.clip16WasmUs}us (${clipSummary.up64.speedup}x) up32=${clipSummary.up32.clip16JsPerRectUs}us->${clipSummary.up32.clip16WasmUs}us (${clipSummary.up32.speedup}x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);

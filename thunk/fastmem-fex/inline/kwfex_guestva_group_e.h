@@ -332,6 +332,104 @@ __attribute__((unused)) static inline void kwfex_gva_dual_cursor_advance(
   c->src_rem -= src_bytes;
 }
 
+/* ============================================================================
+ * 7. Wasm-Internal Multi-Rect Clip List Preflight (Win32 / Wine / GDI)
+ *    Validates all N clip rects {left, top, right, bottom} (16 B each in
+ *    GuestVA) inside Wasm in ONE call (zero JS clip loop, dummy_writes=0,
+ *    exact 12 default imports preserved). Skips empty rects (r<=l || b<=t).
+ * ============================================================================ */
+typedef struct kwfex_gva_clip_rect {
+  int32_t left;
+  int32_t top;
+  int32_t right;
+  int32_t bottom;
+} kwfex_gva_clip_rect_t;
+
+__attribute__((unused)) static inline int32_t kwfex_gva_read_i32_le_checked(uint64_t va, int32_t *out) {
+  uint32_t u = 0u;
+  for (uint32_t b = 0; b < 4u; b++) {
+    uint64_t ro = 0;
+    if (kwfex_raw_page_slice_read(va + b, 1, &ro) <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+    u |= kwfex_back_load_u8(ro) << (b * 8u);
+  }
+  *out = (int32_t)u;
+  return KWFEX_GVA_ST_OK;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_read_clip_rect(
+    uint64_t va, kwfex_gva_clip_rect_t *out) {
+  uint64_t ro = 0;
+  if (kwfex_raw_page_slice_read_span(va, 16, &ro) >= 16) {
+    out->left   = (int32_t)kwfex_back_load_u32(ro);
+    out->top    = (int32_t)kwfex_back_load_u32(ro + 4u);
+    out->right  = (int32_t)kwfex_back_load_u32(ro + 8u);
+    out->bottom = (int32_t)kwfex_back_load_u32(ro + 12u);
+    return KWFEX_GVA_ST_OK;
+  }
+  int32_t rc = kwfex_gva_read_i32_le_checked(va, &out->left);
+  if (rc != 0) return rc;
+  rc = kwfex_gva_read_i32_le_checked(va + 4u, &out->top);
+  if (rc != 0) return rc;
+  rc = kwfex_gva_read_i32_le_checked(va + 8u, &out->right);
+  if (rc != 0) return rc;
+  return kwfex_gva_read_i32_le_checked(va + 12u, &out->bottom);
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_clip_rects_write(
+    uint64_t dst_va, int64_t dst_stride, int32_t bpp,
+    uint64_t clips_va, int32_t clip_count) {
+  if (clip_count < 0 || bpp <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (clip_count == 0) return KWFEX_GVA_ST_OK;
+  if (clip_count > 0x07ffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t pf = kwfex_raw_preflight_read_span(clips_va, (uint64_t)(uint32_t)clip_count * 16u);
+  if (pf != 0) return pf;
+
+  int32_t max_w = 0x7fffffff / bpp;
+  for (int32_t i = 0; i < clip_count; i++) {
+    kwfex_gva_clip_rect_t r;
+    int32_t rc = kwfex_gva_read_clip_rect(clips_va + (uint64_t)(uint32_t)i * 16u, &r);
+    if (rc != 0) return rc;
+    if (r.right <= r.left || r.bottom <= r.top) continue;
+    int64_t w64 = (int64_t)r.right - (int64_t)r.left;
+    int64_t h64 = (int64_t)r.bottom - (int64_t)r.top;
+    if (w64 > (int64_t)max_w || h64 > 0x7fffffffLL) return -KWFEX_GVA_ST_OVERFLOW;
+    uint64_t r_dst = dst_va + (uint64_t)((int64_t)r.top * dst_stride + (int64_t)r.left * (int64_t)bpp);
+    rc = kwfex_raw_preflight_rect_write(r_dst, dst_stride, (int32_t)(w64 * (int64_t)bpp), (int32_t)h64);
+    if (rc != 0) return rc;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_clip_rects_rw(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src_va, int64_t src_stride,
+    int32_t src_dx, int32_t src_dy, int32_t bpp,
+    uint64_t clips_va, int32_t clip_count) {
+  if (clip_count < 0 || bpp <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (clip_count == 0) return KWFEX_GVA_ST_OK;
+  if (clip_count > 0x07ffffff) return -KWFEX_GVA_ST_OVERFLOW;
+  int32_t pf = kwfex_raw_preflight_read_span(clips_va, (uint64_t)(uint32_t)clip_count * 16u);
+  if (pf != 0) return pf;
+
+  int32_t max_w = 0x7fffffff / bpp;
+  for (int32_t i = 0; i < clip_count; i++) {
+    kwfex_gva_clip_rect_t r;
+    int32_t rc = kwfex_gva_read_clip_rect(clips_va + (uint64_t)(uint32_t)i * 16u, &r);
+    if (rc != 0) return rc;
+    if (r.right <= r.left || r.bottom <= r.top) continue;
+    int64_t w64 = (int64_t)r.right - (int64_t)r.left;
+    int64_t h64 = (int64_t)r.bottom - (int64_t)r.top;
+    if (w64 > (int64_t)max_w || h64 > 0x7fffffffLL) return -KWFEX_GVA_ST_OVERFLOW;
+    uint64_t r_dst = dst_va + (uint64_t)((int64_t)r.top * dst_stride + (int64_t)r.left * (int64_t)bpp);
+    uint64_t r_src = src_va + (uint64_t)(((int64_t)r.top + (int64_t)src_dy) * src_stride +
+                                         ((int64_t)r.left + (int64_t)src_dx) * (int64_t)bpp);
+    rc = kwfex_raw_preflight_rect_rw(r_dst, dst_stride, r_src, src_stride,
+                                     (int32_t)(w64 * (int64_t)bpp), (int32_t)h64);
+    if (rc != 0) return rc;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
 #ifdef __cplusplus
 }
 #endif

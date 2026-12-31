@@ -3056,3 +3056,22 @@ int32_t portable_2d_mip_atomic_v128_guestva(
   }
   return KWFEX_GVA_ST_OK;
 }
+
+/* ============================================================================
+ * Multi-Rect Clip List Preflight Exports (Z3_PREFLIGHT_CLIP_RECTS_2D):
+ *   Thin C wrappers directly exposing kwfex_gva_preflight_clip_rects_{write,rw}.
+ * ============================================================================ */
+int32_t portable_preflight_clip_rects_write_guestva(
+    uint64_t dst_va, int64_t dst_stride, int32_t bpp,
+    uint64_t clips_va, int32_t clip_count) {
+  return kwfex_gva_preflight_clip_rects_write(dst_va, dst_stride, bpp, clips_va, clip_count);
+}
+
+int32_t portable_preflight_clip_rects_rw_guestva(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src_va, int64_t src_stride,
+    int32_t src_dx, int32_t src_dy, int32_t bpp,
+    uint64_t clips_va, int32_t clip_count) {
+  return kwfex_gva_preflight_clip_rects_rw(dst_va, dst_stride, src_va, src_stride,
+                                           src_dx, src_dy, bpp, clips_va, clip_count);
+}

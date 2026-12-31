@@ -696,8 +696,118 @@ for (const [label, layout, isMem64, shared, maxPages] of rectVariants) {
 }
 report.checks = checks;
 report.rectRead = { checks: rrChecks, variants: rrSummary };
+
+/* 11. Z3_C1_PREFLIGHT_SPAN_CONTRACT: C1-style module importing preflight_rect_rw + page_slice_rw_span
+ *     at --max-span-pages=16 (exact 12 default imports, 4 hits on 256 KiB, COW/code/alias fail-closed). */
+function buildC1ContractRaw() {
+  const types = [
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64], [VAL_I64], [VAL_I64], [VAL_I32], [VAL_I32]]), ...encVec([[VAL_I32]])], /* 0: preflight_rect_rw */
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64], [VAL_I32], [VAL_I32]]), ...encVec([[VAL_I32]])], /* 1: page_slice_rw_span */
+    [TYPE_FUNC, ...encVec([[VAL_I64], [VAL_I64], [VAL_I32]]), ...encVec([[VAL_I32]])], /* 2: c1_scan_256k */
+  ];
+  const imports = [
+    [...encStr(RAW_MEM_MODULE), ...encStr("preflight_rect_rw"), 0x00, ...encU32(0)],  /* f0 */
+    [...encStr(RAW_MEM_MODULE), ...encStr("page_slice_rw_span"), 0x00, ...encU32(1)], /* f1 */
+  ];
+  const funcs = [encU32(0), encU32(1), encU32(2)];
+  const mems = [[0x00, ...encU32(1)]];
+  const exports = [
+    [...encStr("memory"), 0x02, ...encU32(0)],
+    [...encStr("c1_pf_rect"), 0x00, ...encU32(2)],
+    [...encStr("c1_rw_span"), 0x00, ...encU32(3)],
+    [...encStr("c1_scan_rw"), 0x00, ...encU32(4)],
+  ];
+  const bPf = [0x00, 0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x20, 4, 0x20, 5, 0x10, 0, 0x0b];
+  const bRw = [0x00, 0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x10, 1, 0x0b];
+  /* c1_scan_rw(dst, src, len): upfront preflight_rect_rw(dst, 1024, src, 1024, 1024, len/1024),
+   * then loop page_slice_rw_span(dst, src, rem, 64) advancing by n. */
+  const bScan = [
+    0x01, 0x01, VAL_I32,
+    0x20, 0, 0x42, 0x80, 0x08, /* dst, 1024 (s64: 0x80 0x08) */
+    0x20, 1, 0x42, 0x80, 0x08, /* src, 1024 */
+    0x41, 0x80, 0x08,          /* row_bytes = 1024 */
+    0x20, 2, 0x41, 0x0a, 0x76, /* h = len >>u 10 */
+    0x10, 0, 0x22, 3,
+    0x41, 0x00, 0x48, 0x04, 0x40, 0x20, 3, 0x0f, 0x0b,
+    0x03, 0x40,
+      0x20, 2, 0x41, 0x00, 0x4a,
+      0x04, 0x40,
+        0x20, 0, 0x20, 1, 0x20, 2, 0x41, 0x40, 0x10, 1,
+        0x22, 3, 0x41, 0x00, 0x4c, 0x04, 0x40, 0x41, 0x7d, 0x0f, 0x0b,
+        0x20, 0, 0x20, 3, 0xad, 0x7c, 0x21, 0,
+        0x20, 1, 0x20, 3, 0xad, 0x7c, 0x21, 1,
+        0x20, 2, 0x20, 3, 0x6b, 0x21, 2,
+        0x0c, 1,
+      0x0b,
+    0x0b,
+    0x41, 0x00, 0x0b,
+  ];
+  const encBody = (b) => [...encU32(b.length), ...b];
+  return Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...encSection(1, encVec(types)),
+    ...encSection(2, encVec(imports)),
+    ...encSection(3, encVec(funcs)),
+    ...encSection(5, encVec(mems)),
+    ...encSection(7, encVec(exports)),
+    ...encSection(10, encVec([encBody(bPf), encBody(bRw), encBody(bScan)])),
+  ]);
+}
+const c1Raw = buildC1ContractRaw();
+let c1Checks = 0;
+const okC1 = (cond, msg) => { ok(cond, msg); c1Checks++; };
+for (const [label, layout, isMem64, shared, maxPages] of rectVariants) {
+  const { d } = emitGuestVAVariants(c1Raw, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 });
+  const mod = new WebAssembly.Module(d.wasm);
+  okC1(WebAssembly.Module.imports(mod).filter((i) => i.kind === "function").length === 12 &&
+       d.report.rawPageSliceImportsLowered === 2 &&
+       d.report.maxSpanPages === 16,
+    `${label} c1_contract: exact 12 imports, 2 lowered, maxSpanPages=16`);
+  const hc = new MockHost(isMem64, shared, maxPages);
+  const ex = new WebAssembly.Instance(mod, hc.imports()).exports;
+  okC1(ex.kwfex_inline_layout_info(7) === 1, `${label} c1_contract: layout_info(7)===1`);
+
+  /* Contiguous 64-page buffers (override MockHost's gap allocator for contiguous layout!) */
+  const c1D = 0x80_0100_0000n, c1S = 0x80_0110_0000n;
+  const c1Cow = 0x80_0120_0000n, c1Code = 0x80_0130_0000n;
+  const dStart = hc.nextFrame;
+  hc.nextFrame += 64n * PAGE_SIZE;
+  const sStart = hc.nextFrame;
+  hc.nextFrame += 64n * PAGE_SIZE;
+  for (let p = 0; p < 64; p++) {
+    const db = c1D + BigInt(p) * PAGE_SIZE, sb = c1S + BigInt(p) * PAGE_SIZE;
+    hc.pageMap.set(db, { hostOff: dStart + BigInt(p) * PAGE_SIZE, read: true, write: true, cowRo: false, codeMarked: false });
+    hc.pageMap.set(sb, { hostOff: sStart + BigInt(p) * PAGE_SIZE, read: true, write: false, cowRo: false, codeMarked: false });
+    hc.fillTlb(db, false); hc.fillTlb(db, true); hc.fillTlb(sb, false);
+  }
+  for (let p = 0; p < 4; p++) {
+    hc.mapPage(c1Cow + BigInt(p) * PAGE_SIZE, { write: true, cowRo: p === 3, fillWrite: p !== 3, fill: 0x33 });
+    hc.mapPage(c1Code + BigInt(p) * PAGE_SIZE, { write: true, codeMarked: p === 3, fillWrite: true, fill: 0x44 });
+  }
+  hc.resetCounters();
+  ex.kwfex_inline_reset_stats();
+  okC1(ex.c1_scan_rw(c1D, c1S, 64 * 4096) === 0 &&
+       Number(ex.kwfex_inline_stats(8)) === 4 &&
+       Number(ex.kwfex_inline_stats(9)) === 0 &&
+       hc.cCalls.stores === 0,
+    `${label} c1_contract: 256 KiB contig executes in exact 4 hits, 0 misses, 0 stores`);
+  hc.resetCounters();
+  okC1(ex.c1_scan_rw(c1Cow, c1S, 4 * 4096) === -5 &&
+       ex.c1_scan_rw(c1Code, c1S, 4 * 4096) === -6 &&
+       ex.c1_scan_rw(c1D, 0x80_0900_0000n, 4 * 4096) === -1 &&
+       hc.cCalls.stores === 0,
+    `${label} c1_contract: COW_RO=-5, code_flag=-6, unmapped=-1 (0 stores)`);
+  ex.kwfex_inline_reset_stats();
+  okC1(ex.c1_scan_rw(c1D + 4n, c1D, 1024) === -3 &&
+       Number(ex.kwfex_inline_stats(8)) === 0 &&
+       Number(ex.kwfex_inline_stats(9)) > 0,
+    `${label} c1_contract: same-page alias rejected (hits=0, misses>0)`);
+}
+report.checks = checks;
+report.c1PreflightSpanContract = { checks: c1Checks, maxSpanPages: 16 };
 if (reportOut) writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`PASS [Z3_PREFLIGHT_SPAN] checks=${checks} exact_12_imports=true dummy_writes=0 variants=up64,up64_shared,up32_shared`);
 console.log(`PASS [Z3_PREFLIGHT_RECT_2D] checks=${rectChecks} up64=${rectSummary.up64.jsPerRowUs}us->${rectSummary.up64.wasmRect2dUs}us (${rectSummary.up64.speedup}x) up32=${rectSummary.up32.jsPerRowUs}us->${rectSummary.up32.wasmRect2dUs}us (${rectSummary.up32.speedup}x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);
 console.log(`PASS [Z3_PREFLIGHT_RECT_WRITE_AND_RW3] checks=${w3Checks} w_up64=${w3Summary.up64.rectW.jsUs}us->${w3Summary.up64.rectW.wasmUs}us (${w3Summary.up64.rectW.speedup}x) w_up32=${w3Summary.up32.rectW.speedup}x rw3_up64=${w3Summary.up64.rectRw3.jsUs}us->${w3Summary.up64.rectRw3.wasmUs}us (${w3Summary.up64.rectRw3.speedup}x) rw3_up32=${w3Summary.up32.rectRw3.speedup}x dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);
 console.log(`PASS [Z3_PREFLIGHT_RECT_READ_2D] checks=${rrChecks} up64=${rrSummary.up64.jsUs}us->${rrSummary.up64.wasmUs}us (${rrSummary.up64.speedup}x) up32=${rrSummary.up32.jsUs}us->${rrSummary.up32.wasmUs}us (${rrSummary.up32.speedup}x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared`);
+console.log(`PASS [Z3_C1_PREFLIGHT_SPAN_CONTRACT] checks=${c1Checks} max_span_pages=16 contig_256k_hits=4 imports=12 code_flag_violations=0 alias_rejected=true variants=up64,up64_shared,up32,up32_shared`);

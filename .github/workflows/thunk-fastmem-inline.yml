@@ -269,6 +269,8 @@ jobs:
             --export=portable_memrchr_v128_guestva \
             --export=portable_2d_ycbcr_atomic_v128_guestva \
             --export=portable_2d_mip_atomic_v128_guestva \
+            --export=portable_preflight_clip_rects_write_guestva \
+            --export=portable_preflight_clip_rects_rw_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
