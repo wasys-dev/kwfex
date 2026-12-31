@@ -994,11 +994,11 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
         const v32 = neg ? (DST_VA + BigInt((hh - 1) * s32)) : DST_VA;
         const z32 = new Uint8Array(b32), z24 = new Uint8Array(b24);
         h.writeBytes(DST_VA, z32); h.writeBytes(AUX_VA, p24);
-        assert.equal(x.kwfex_z3e_convert_24_to_8888_v128(v32, v24, w, hh, ds32, ds24), 0);
+        assert.equal(x.kwfex_z3e_convert_24_to_8888(v32, v24, w, hh, ds32, ds24), 0);
         const exp32 = callOracleConv(2, w, hh, s32, s24, z32, p24, neg, 32, 24);
         assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(exp32), `${profile} conv24to32 w=${w} neg=${neg}`);
         h.writeBytes(AUX_VA, z24); h.writeBytes(DST_VA, p32);
-        assert.equal(x.kwfex_z3e_convert_8888_to_24_v128(v24, v32, w, hh, ds24, ds32), 0);
+        assert.equal(x.kwfex_z3e_convert_8888_to_24(v24, v32, w, hh, ds24, ds32), 0);
         const exp24 = callOracleConv(3, w, hh, s24, s32, z24, p32, neg, 24, 32);
         assert.equal(sha256(h.readBytes(AUX_VA, b24)), sha256(exp24), `${profile} conv32to24 w=${w} neg=${neg}`);
         diffChecks += 2;
