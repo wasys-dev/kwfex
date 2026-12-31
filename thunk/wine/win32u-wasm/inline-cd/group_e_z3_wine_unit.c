@@ -32,6 +32,12 @@ extern int32_t gva_ps_write(uint64_t va, int32_t max_bytes, uint64_t *out_off);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw")))
 extern int32_t gva_ps_rw(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
+extern int32_t gva_ps_write_span(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw_span")))
+extern int32_t gva_ps_rw_span(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_u8")))
 extern uint32_t back_load_u8(uint64_t off);
 
@@ -252,12 +258,15 @@ int32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t s
   if (prc < 0) return prc;
   const uint32_t b0 = rop_xor & 0xffu;
   const int uniform_byte = (rop_and == 0u) && (rop_xor == b0 * UINT32_C(0x01010101));
-  for (int32_t y = 0; y < h; ++y) {
+  const int32_t is_contig = (stride == row_bytes && (int64_t)row_bytes * (int64_t)h <= INT32_MAX);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t rlen = is_contig ? row_bytes * h : row_bytes;
+  for (int32_t y = 0; y < rows; ++y) {
     uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)stride);
-    int32_t rem = row_bytes;
+    int32_t rem = rlen;
     while (rem > 0) {
       uint64_t d = 0;
-      const int32_t n = gva_ps_write(d_va, rem, &d);
+      const int32_t n = gva_ps_write_span(d_va, rem, &d);
       if (n < 4) return 1u;
       const int32_t chunk = n & ~3;
       if (uniform_byte) {
@@ -364,7 +373,7 @@ int32_t kwfex_z3e_copy_rect_32(uint64_t dst_va_row0, uint64_t src_va_row0, int32
     int32_t rem = row_bytes * h;
     while (rem > 0) {
       uint64_t offs[2];
-      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      const int32_t n = gva_ps_rw_span(d_va, s_va, rem, offs);
       if (n <= 0) return 1;
       back_copy_b2b(offs[0], offs[1], n);
       d_va += (uint64_t)(uint32_t)n;
@@ -379,7 +388,7 @@ int32_t kwfex_z3e_copy_rect_32(uint64_t dst_va_row0, uint64_t src_va_row0, int32
     int32_t rem = row_bytes;
     while (rem > 0) {
       uint64_t offs[2];
-      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      const int32_t n = gva_ps_rw_span(d_va, s_va, rem, offs);
       if (n <= 0) return 1u;
       back_copy_b2b(offs[0], offs[1], n);
       d_va += (uint64_t)(uint32_t)n;

@@ -39,6 +39,12 @@ extern int32_t gva_ps_write(uint64_t va, int32_t max_bytes, uint64_t *out_off);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw")))
 extern int32_t gva_ps_rw(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
+extern int32_t gva_ps_write_span(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_rw_span")))
+extern int32_t gva_ps_rw_span(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_u8")))
 extern uint32_t back_load_u8(uint64_t off);
 
@@ -125,7 +131,7 @@ int32_t kwfex_z3e_solid_32_v128(uint64_t dst_va_row0, int32_t w, int32_t h, int3
     int32_t rem = rlen;
     while (rem > 0) {
       uint64_t d = 0;
-      const int32_t n = gva_ps_write(d_va, rem, &d);
+      const int32_t n = gva_ps_write_span(d_va, rem, &d);
       if (n < 4) return 1;
       const int32_t chunk = n & ~3;
       if (uniform_byte) {
@@ -181,7 +187,7 @@ int32_t kwfex_z3e_rop_copy_32_v128(
     int32_t rem = rlen;
     while (rem > 0) {
       uint64_t offs[2];
-      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      const int32_t n = gva_ps_rw_span(d_va, s_va, rem, offs);
       if (n < 4) return 1;
       const int32_t chunk = n & ~3;
       const uint64_t d = offs[0], s = offs[1];
@@ -330,7 +336,7 @@ int32_t kwfex_z3e_blend_8888_v128(
     int32_t rem = rlen;
     while (rem > 0) {
       uint64_t offs[2];
-      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      const int32_t n = gva_ps_rw_span(d_va, s_va, rem, offs);
       if (n < 4) return 1;
       const int32_t chunk = n & ~3;
       const uint64_t d = offs[0], s = offs[1];
@@ -338,6 +344,26 @@ int32_t kwfex_z3e_blend_8888_v128(
       const int32_t vend = chunk & ~15;
       if (alpha_fmt & Z3E_AC_SRC_ALPHA) {
         if (const_alpha == 255u) {
+          for (; i + 32 <= chunk; i += 32) {
+            const v128_t dv0 = back_load_v128(d + (uint64_t)i);
+            const v128_t sv0 = back_load_v128(s + (uint64_t)i);
+            const v128_t dv1 = back_load_v128(d + (uint64_t)(i + 16));
+            const v128_t sv1 = back_load_v128(s + (uint64_t)(i + 16));
+            const v128_t d01 = wasm_u16x8_extend_low_u8x16(dv0), d23 = wasm_u16x8_extend_high_u8x16(dv0);
+            const v128_t s01 = wasm_u16x8_extend_low_u8x16(sv0), s23 = wasm_u16x8_extend_high_u8x16(sv0);
+            const v128_t a01 = wasm_i8x16_shuffle(s01, s01, 6,7, 6,7, 6,7, 6,7, 14,15, 14,15, 14,15, 14,15);
+            const v128_t a23 = wasm_i8x16_shuffle(s23, s23, 6,7, 6,7, 6,7, 6,7, 14,15, 14,15, 14,15, 14,15);
+            const v128_t r01 = wasm_i16x8_add(s01, div255_round_u16x8(wasm_i16x8_mul(d01, wasm_i16x8_sub(v255, a01))));
+            const v128_t r23 = wasm_i16x8_add(s23, div255_round_u16x8(wasm_i16x8_mul(d23, wasm_i16x8_sub(v255, a23))));
+            back_store_v128(d + (uint64_t)i, pack_wine_or_4px(r01, r23));
+            const v128_t d45 = wasm_u16x8_extend_low_u8x16(dv1), d67 = wasm_u16x8_extend_high_u8x16(dv1);
+            const v128_t s45 = wasm_u16x8_extend_low_u8x16(sv1), s67 = wasm_u16x8_extend_high_u8x16(sv1);
+            const v128_t a45 = wasm_i8x16_shuffle(s45, s45, 6,7, 6,7, 6,7, 6,7, 14,15, 14,15, 14,15, 14,15);
+            const v128_t a67 = wasm_i8x16_shuffle(s67, s67, 6,7, 6,7, 6,7, 6,7, 14,15, 14,15, 14,15, 14,15);
+            const v128_t r45 = wasm_i16x8_add(s45, div255_round_u16x8(wasm_i16x8_mul(d45, wasm_i16x8_sub(v255, a45))));
+            const v128_t r67 = wasm_i16x8_add(s67, div255_round_u16x8(wasm_i16x8_mul(d67, wasm_i16x8_sub(v255, a67))));
+            back_store_v128(d + (uint64_t)(i + 16), pack_wine_or_4px(r45, r67));
+          }
           for (; i < vend; i += 16) {
             const v128_t dv = back_load_v128(d + (uint64_t)i);
             const v128_t sv = back_load_v128(s + (uint64_t)i);
@@ -352,6 +378,28 @@ int32_t kwfex_z3e_blend_8888_v128(
             back_store_v128(d + (uint64_t)i, pack_wine_or_4px(r01, r23));
           }
         } else {
+          for (; i + 32 <= chunk; i += 32) {
+            const v128_t dv0 = back_load_v128(d + (uint64_t)i);
+            const v128_t sv0 = back_load_v128(s + (uint64_t)i);
+            const v128_t dv1 = back_load_v128(d + (uint64_t)(i + 16));
+            const v128_t sv1 = back_load_v128(s + (uint64_t)(i + 16));
+            const v128_t d01 = wasm_u16x8_extend_low_u8x16(dv0), d23 = wasm_u16x8_extend_high_u8x16(dv0);
+            const v128_t s01 = div255_round_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sv0), vca));
+            const v128_t s23 = div255_round_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sv0), vca));
+            const v128_t a01 = wasm_i8x16_shuffle(s01, s01, 6,7, 6,7, 6,7, 6,7, 14,15, 14,15, 14,15, 14,15);
+            const v128_t a23 = wasm_i8x16_shuffle(s23, s23, 6,7, 6,7, 6,7, 6,7, 14,15, 14,15, 14,15, 14,15);
+            const v128_t r01 = wasm_i16x8_add(s01, div255_round_u16x8(wasm_i16x8_mul(d01, wasm_i16x8_sub(v255, a01))));
+            const v128_t r23 = wasm_i16x8_add(s23, div255_round_u16x8(wasm_i16x8_mul(d23, wasm_i16x8_sub(v255, a23))));
+            back_store_v128(d + (uint64_t)i, pack_wine_or_4px(r01, r23));
+            const v128_t d45 = wasm_u16x8_extend_low_u8x16(dv1), d67 = wasm_u16x8_extend_high_u8x16(dv1);
+            const v128_t s45 = div255_round_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sv1), vca));
+            const v128_t s67 = div255_round_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sv1), vca));
+            const v128_t a45 = wasm_i8x16_shuffle(s45, s45, 6,7, 6,7, 6,7, 6,7, 14,15, 14,15, 14,15, 14,15);
+            const v128_t a67 = wasm_i8x16_shuffle(s67, s67, 6,7, 6,7, 6,7, 6,7, 14,15, 14,15, 14,15, 14,15);
+            const v128_t r45 = wasm_i16x8_add(s45, div255_round_u16x8(wasm_i16x8_mul(d45, wasm_i16x8_sub(v255, a45))));
+            const v128_t r67 = wasm_i16x8_add(s67, div255_round_u16x8(wasm_i16x8_mul(d67, wasm_i16x8_sub(v255, a67))));
+            back_store_v128(d + (uint64_t)(i + 16), pack_wine_or_4px(r45, r67));
+          }
           for (; i < vend; i += 16) {
             const v128_t dv = back_load_v128(d + (uint64_t)i);
             const v128_t sv = back_load_v128(s + (uint64_t)i);
@@ -453,7 +501,7 @@ int32_t kwfex_z3e_blend_32_v128(
     int32_t rem = rlen;
     while (rem > 0) {
       uint64_t offs[2];
-      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      const int32_t n = gva_ps_rw_span(d_va, s_va, rem, offs);
       if (n < 4) return 1;
       const int32_t chunk = n & ~3;
       const uint64_t d = offs[0], s = offs[1];
@@ -619,7 +667,7 @@ int32_t kwfex_z3e_rop_not_32_v128(uint64_t dst_va_row0, int32_t w, int32_t h, in
     int32_t rem = rlen;
     while (rem > 0) {
       uint64_t d = 0;
-      const int32_t n = gva_ps_write(d_va, rem, &d);
+      const int32_t n = gva_ps_write_span(d_va, rem, &d);
       if (n < 4) return 1;
       const int32_t chunk = n & ~3;
       int32_t i = 0;
@@ -665,7 +713,7 @@ int32_t kwfex_z3e_draw_subpixel_glyph_8888_v128(
     int32_t rem = rlen;
     while (rem > 0) {
       uint64_t offs[2];
-      const int32_t n = gva_ps_rw(d_va, g_va, rem, offs);
+      const int32_t n = gva_ps_rw_span(d_va, g_va, rem, offs);
       if (n < 4) return 1;
       const int32_t chunk = n & ~3;
       const uint64_t d = offs[0], g = offs[1];
@@ -729,8 +777,8 @@ int32_t kwfex_z3e_draw_gray_glyph_8888_v128(
     int32_t rem_px = rpx;
     while (rem_px > 0) {
       uint64_t offs[2];
-      const int32_t max_b = rem_px > 1024 ? 4096 : rem_px * 4;
-      const int32_t n = gva_ps_rw(d_va, m_va, max_b, offs);
+      const int32_t max_b = rem_px > 8192 ? 32768 : rem_px * 4;
+      const int32_t n = gva_ps_rw_span(d_va, m_va, max_b, offs);
       if (n <= 0) return 1;
       const int32_t c_px = n >> 2;
       if (c_px <= 0) {
@@ -745,6 +793,40 @@ int32_t kwfex_z3e_draw_gray_glyph_8888_v128(
       }
       const uint64_t d = offs[0], m = offs[1];
       int32_t x = 0;
+      for (; x + 8 <= c_px; x += 8) {
+        const uint32_t m4a = back_load_u32(m + (uint64_t)x);
+        const uint32_t m4b = back_load_u32(m + (uint64_t)(x + 4));
+        if (m4a != 0u) {
+          const v128_t dv = back_load_v128(d + (uint64_t)(x * 4));
+          const v128_t mv = wasm_i32x4_splat((int32_t)m4a);
+          const v128_t av = wasm_i8x16_shuffle(mv, mv, 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+          const v128_t a01 = wasm_u16x8_extend_low_u8x16(av);
+          const v128_t a23 = wasm_u16x8_extend_high_u8x16(av);
+          const v128_t r01 = div255_round_u16x8(wasm_i16x8_add(
+              wasm_i16x8_mul(tv16, a01),
+              wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv), wasm_i16x8_sub(v255, a01))));
+          const v128_t r23 = div255_round_u16x8(wasm_i16x8_add(
+              wasm_i16x8_mul(tv16, a23),
+              wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv), wasm_i16x8_sub(v255, a23))));
+          const v128_t blended = wasm_v128_and(wasm_u8x16_narrow_i16x8(r01, r23), vmask_rgb);
+          back_store_v128(d + (uint64_t)(x * 4), wasm_v128_bitselect(dv, blended, wasm_i32x4_eq(av, vzero)));
+        }
+        if (m4b != 0u) {
+          const v128_t dv = back_load_v128(d + (uint64_t)((x + 4) * 4));
+          const v128_t mv = wasm_i32x4_splat((int32_t)m4b);
+          const v128_t av = wasm_i8x16_shuffle(mv, mv, 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+          const v128_t a01 = wasm_u16x8_extend_low_u8x16(av);
+          const v128_t a23 = wasm_u16x8_extend_high_u8x16(av);
+          const v128_t r01 = div255_round_u16x8(wasm_i16x8_add(
+              wasm_i16x8_mul(tv16, a01),
+              wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv), wasm_i16x8_sub(v255, a01))));
+          const v128_t r23 = div255_round_u16x8(wasm_i16x8_add(
+              wasm_i16x8_mul(tv16, a23),
+              wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv), wasm_i16x8_sub(v255, a23))));
+          const v128_t blended = wasm_v128_and(wasm_u8x16_narrow_i16x8(r01, r23), vmask_rgb);
+          back_store_v128(d + (uint64_t)((x + 4) * 4), wasm_v128_bitselect(dv, blended, wasm_i32x4_eq(av, vzero)));
+        }
+      }
       for (; x + 4 <= c_px; x += 4) {
         const uint32_t m4 = back_load_u32(m + (uint64_t)x);
         if (m4 == 0u) continue;

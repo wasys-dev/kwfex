@@ -22,6 +22,9 @@ extern int32_t gva_ps_read(uint64_t va, int32_t max_bytes, uint64_t *out_off);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap")))
 extern int32_t gva_ps_copy_overlap(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
 
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_copy_overlap_span")))
+extern int32_t gva_ps_copy_overlap_span(uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint64_t *out_offs);
+
 __attribute__((import_module("kwfex_backing_raw"), import_name("load_u8")))
 extern uint32_t back_load_u8(uint64_t off);
 
@@ -145,7 +148,7 @@ int32_t kwfex_z3e_copy_rect_32_memmove(
       int32_t rem = row_bytes;
       while (rem > 0) {
         uint64_t offs[2];
-        const int32_t n = gva_ps_copy_overlap(d_va, s_va, rem, offs);
+        const int32_t n = gva_ps_copy_overlap_span(d_va, s_va, rem, offs);
         if (n <= 0) return 1;
         back_copy_b2b(offs[0], offs[1], n);
         d_va += (uint64_t)(uint32_t)n;

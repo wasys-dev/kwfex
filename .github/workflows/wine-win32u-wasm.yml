@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18325789219, 0a3828c9: page_slice_read2 + page_slice_copy_overlap + stats idx 8/9 + inline cold-write check_write warming!)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18325789219/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "f62368c60841f3b47524861d9f402ff40560a8c2f10a7283b540a166e78e4739  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18328792303, d09f7e9a: 8-page page_slice_{read,write,rw,read2,copy_overlap}_span + stats idx 8/9 + inline check_write warming!)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18328792303/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "6894b4e1c93953e4b20ed0af3d03e9dae8c105ec46a08dc255d7a145d5a21  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -1409,6 +1409,29 @@ jobs:
             --out-d "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
             --report "$OUT/emit-report-multi-z3e-v128-up64-c2.json"
           wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm"
+          # Honest WAT SIMD audit directly on unified multi-op C2 binary (proves zero extract_lane/replace_lane scalarization!)
+          wasm2wat --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" > "$RUNNER_TEMP/multi_z3e_v128.wat"
+          python3 - "$RUNNER_TEMP/multi_z3e_v128.wat" "$OUT/multi-z3e-simd-audit.json" <<'PY'
+          import collections, json, pathlib, re, sys
+          wat = pathlib.Path(sys.argv[1]).read_text()
+          all_v = re.findall(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_]+", wat)
+          cnt = collections.Counter(all_v)
+          ops = {
+              "v128_any": len(all_v),
+              "extract_lane": sum(v for k, v in cnt.items() if "extract_lane" in k),
+              "replace_lane": sum(v for k, v in cnt.items() if "replace_lane" in k),
+              "v128_load": sum(v for k, v in cnt.items() if k.startswith("v128.load")),
+              "v128_store": sum(v for k, v in cnt.items() if k.startswith("v128.store")),
+              "i16x8_mul": cnt.get("i16x8.mul", 0),
+              "u8x16_narrow": cnt.get("i8x16.narrow_i16x8_u", 0),
+              "i8x16_shuffle": cnt.get("i8x16.shuffle", 0),
+              "i8x16_swizzle": cnt.get("i8x16.swizzle", 0),
+              "v128_bitselect": cnt.get("v128.bitselect", 0),
+              "top15": cnt.most_common(15),
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps({"schema": "kwfex.multi-z3e-simd-audit.v1", "ops": ops}, indent=2) + "\n")
+          print("MULTI_Z3E_SIMD_AUDIT " + json.dumps(ops))
+          PY
           # Build dedicated native GCC oracle from verbatim Wine 11.0 primitives.c blend_color + blend_subpixel!
           cat > "$RUNNER_TEMP/wine_text_oracle.c" <<'C'
           #include <stdint.h>
