@@ -59,6 +59,32 @@ jobs:
           cat "$out/lowering.log"
           test "$opt_status" -eq 0
           grep -Eq 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$out/lowering.log"
+      - name: Verify exact div255 narrowing and fail-closed range proof
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-narrow-div255 -S \
+            thunk/fastmem-fex/frontend/guestva_div255_narrow.ll \
+            -o "$out/div255-narrowed.ll" 2>"$out/div255-narrow.log"
+          cat "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_udiv pattern=udiv proven_max=65535' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_magic_i32 pattern=magic_i32 proven_max=65535' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_magic_i64 pattern=magic_i64 proven_max=65535' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_wine_channel pattern=udiv proven_max=65152' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_SKIP fn=wide_udiv pattern=udiv reason=range_not_proven_u16 max=131071' \
+            "$out/div255-narrow.log"
+          test "$(grep -Ec 'udiv i32' "$out/div255-narrowed.ll")" -eq 1
+          grep -Fq 'udiv i32 %wide_input, 255' "$out/div255-narrowed.ll"
+          test "$(grep -Fc 'ret i32 %kwfex.div255.q' "$out/div255-narrowed.ll")" -eq 4
+          grep -Fq 'KWFEX_NARROW_DIV255_SUMMARY udiv=2 magic_i32=1 magic_i64=1 rejected_range=1' \
+            "$out/div255-narrow.log"
+          echo 'KWFEX_NARROW_DIV255_TEST=PASS u16_exact=4 upper_bound_131071_rejected=1'
       - name: Reject ambiguous private/GuestVA pointer merge
         timeout-minutes: 3
         run: |
@@ -282,11 +308,20 @@ jobs:
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-enable-simd128,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
             -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
           test "$opt_status" -eq 0
+          for fn in kwfex_wine_blend_8888 kwfex_wine_blend_32; do
+            if ! grep -Fq "KWFEX_NARROW_DIV255_REWRITE fn=$fn " \
+                "$out/wine-auto-hoist-simd.log"; then
+              echo "WINE_NARROW_DIV255=FAIL no proven bounded /255 rewrite in $fn" >&2
+              cat "$out/wine-auto-hoist-simd.log" >&2
+              exit 1
+            fi
+          done
+          echo 'WINE_NARROW_DIV255=PASS blend_8888=1 blend_32=1 range_proof=u16'
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-simd-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
@@ -545,7 +580,9 @@ jobs:
           wat_replace_lanes=$(count_wat_ops '[[:alnum:]_]+\.replace_lane')
           echo "WINE_AUTO_E_SIMD_WAT_AUDIT v128_loads=$wat_v128_loads v128_stores=$wat_v128_stores extract_lane=$wat_extract_lanes replace_lane=$wat_replace_lanes"
           test "$wat_v128_loads" -gt 0 && test "$wat_v128_stores" -gt 0
+          test "$wat_extract_lanes" -eq 0 && test "$wat_replace_lanes" -eq 0
           echo 'WINE_AUTO_E_SIMD_WAT_AUDIT=PASS'
+          echo 'WINE_BLEND_LANE_SCALARIZATION=PASS extract_lane=0 replace_lane=0'
           wine_hoisted=$(jq -r '.totals.auto_hoisted_loops' "$out/wine-auto-hoist-provenance.json")
           test "$wine_hoisted" -ge 1
           echo "LLVM_WINE_AUTO_HOIST_GROUP_E=PASS hoisted_loops=$wine_hoisted remaining_raw_imports=0 fallback=checked_per_element mode_c=1 mode_d_up64=1 mode_d_up32=1"

@@ -6,6 +6,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/IRBuilder.h"
@@ -21,6 +22,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/TypeSize.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -133,6 +135,235 @@ bool isBackingSlicePointer(Value *V) {
   SmallPtrSet<const Value *, 16> Seen;
   return isBackingSlicePointer(V, Seen);
 }
+
+bool mulByExactConstant(BinaryOperator *Mul, uint64_t Constant,
+                        Value *&Other) {
+  if (!Mul || Mul->getOpcode() != Instruction::Mul ||
+      !Mul->getType()->isIntegerTy()) return false;
+  for (unsigned I = 0; I != 2; ++I) {
+    auto *CI = dyn_cast<ConstantInt>(Mul->getOperand(I));
+    if (CI && CI->getValue().getActiveBits() <= 64 &&
+        CI->getValue().getZExtValue() == Constant) {
+      Other = Mul->getOperand(1 - I);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool matchMagicDiv255Root(Instruction *I, Value *&Numerator,
+                          StringRef &Pattern) {
+  // These are the exact unsigned reciprocal forms used for /255:
+  // 32897 * 255 = 2^23 + 127 and 0x80808081 * 255 = 2^39 + 127.
+  // On the proven u16 domain, both return floor(x / 255); anything outside
+  // that domain is deliberately left in its original form.
+  if (auto *Shift = dyn_cast<BinaryOperator>(I)) {
+    if (Shift->getOpcode() != Instruction::LShr) return false;
+    auto *ShiftAmount = dyn_cast<ConstantInt>(Shift->getOperand(1));
+    if (!ShiftAmount || !Shift->getType()->isIntegerTy(32) ||
+        ShiftAmount->getZExtValue() != 23) return false;
+    Value *ProductOperand = nullptr;
+    auto *Mul = dyn_cast<BinaryOperator>(Shift->getOperand(0));
+    if (!mulByExactConstant(Mul, 32897, ProductOperand) ||
+        !ProductOperand->getType()->isIntegerTy(32)) return false;
+    Numerator = ProductOperand;
+    Pattern = "magic_i32";
+    return true;
+  }
+
+  auto *Trunc = dyn_cast<TruncInst>(I);
+  if (!Trunc || !Trunc->getType()->isIntegerTy(32)) return false;
+  auto *Shift = dyn_cast<BinaryOperator>(Trunc->getOperand(0));
+  if (!Shift || Shift->getOpcode() != Instruction::LShr ||
+      !Shift->getType()->isIntegerTy(64)) return false;
+  auto *ShiftAmount = dyn_cast<ConstantInt>(Shift->getOperand(1));
+  if (!ShiftAmount || ShiftAmount->getZExtValue() != 39) return false;
+  Value *ProductOperand = nullptr;
+  auto *Mul = dyn_cast<BinaryOperator>(Shift->getOperand(0));
+  if (!mulByExactConstant(Mul, 0x80808081ULL, ProductOperand)) return false;
+  auto *WideInput = dyn_cast<ZExtInst>(ProductOperand);
+  if (!WideInput || !WideInput->getSrcTy()->isIntegerTy(32)) return false;
+  Numerator = WideInput->getOperand(0);
+  Pattern = "magic_i64";
+  return true;
+}
+
+bool computeUnsignedUpperBound(Value *V, Instruction *At,
+                               const DataLayout &DL, APInt &Maximum,
+                               unsigned Depth = 0) {
+  auto *Ty = V ? dyn_cast<IntegerType>(V->getType()) : nullptr;
+  if (!Ty || Depth > 24) return false;
+  const unsigned Width = Ty->getBitWidth();
+  if (auto *CI = dyn_cast<ConstantInt>(V)) {
+    Maximum = CI->getValue();
+    return true;
+  }
+
+  bool HaveStructuralBound = false;
+  APInt StructuralBound(Width, 0);
+  if (Width <= 16) {
+    StructuralBound = APInt::getMaxValue(Width);
+    HaveStructuralBound = true;
+  } else if (auto *ZExt = dyn_cast<ZExtInst>(V)) {
+    APInt SourceMax(ZExt->getSrcTy()->getIntegerBitWidth(), 0);
+    if (computeUnsignedUpperBound(ZExt->getOperand(0), At, DL, SourceMax,
+                                  Depth + 1)) {
+      StructuralBound = SourceMax.zext(Width);
+      HaveStructuralBound = true;
+    }
+  } else if (auto *Trunc = dyn_cast<TruncInst>(V)) {
+    APInt SourceMax(Trunc->getSrcTy()->getIntegerBitWidth(), 0);
+    if (computeUnsignedUpperBound(Trunc->getOperand(0), At, DL, SourceMax,
+                                  Depth + 1)) {
+      StructuralBound = SourceMax.getActiveBits() <= Width
+                            ? SourceMax.zextOrTrunc(Width)
+                            : APInt::getMaxValue(Width);
+      HaveStructuralBound = true;
+    }
+  } else if (auto *SI = dyn_cast<SelectInst>(V)) {
+    APInt TrueMax(Width, 0), FalseMax(Width, 0);
+    if (computeUnsignedUpperBound(SI->getTrueValue(), At, DL, TrueMax,
+                                  Depth + 1) &&
+        computeUnsignedUpperBound(SI->getFalseValue(), At, DL, FalseMax,
+                                  Depth + 1)) {
+      StructuralBound = TrueMax.ugt(FalseMax) ? TrueMax : FalseMax;
+      HaveStructuralBound = true;
+    }
+  } else if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+    auto *RHSConstant = dyn_cast<ConstantInt>(BO->getOperand(1));
+    if (BO->getOpcode() == Instruction::And && RHSConstant) {
+      StructuralBound = RHSConstant->getValue();
+      HaveStructuralBound = true;
+    } else if (BO->getOpcode() == Instruction::LShr && RHSConstant &&
+               RHSConstant->getZExtValue() < Width) {
+      APInt LHSMax(Width, 0);
+      if (computeUnsignedUpperBound(BO->getOperand(0), At, DL, LHSMax,
+                                    Depth + 1)) {
+        StructuralBound = LHSMax.lshr(
+            static_cast<unsigned>(RHSConstant->getZExtValue()));
+        HaveStructuralBound = true;
+      }
+    } else {
+      APInt LHSMax(Width, 0), RHSMax(Width, 0);
+      const bool HaveLHS = computeUnsignedUpperBound(
+          BO->getOperand(0), At, DL, LHSMax, Depth + 1);
+      const bool HaveRHS = computeUnsignedUpperBound(
+          BO->getOperand(1), At, DL, RHSMax, Depth + 1);
+      bool Overflow = false;
+      if (HaveLHS && HaveRHS && BO->getOpcode() == Instruction::Add) {
+        StructuralBound = LHSMax.uadd_ov(RHSMax, Overflow);
+        HaveStructuralBound = !Overflow;
+      } else if (HaveLHS && HaveRHS &&
+                 BO->getOpcode() == Instruction::Mul) {
+        StructuralBound = LHSMax.umul_ov(RHSMax, Overflow);
+        HaveStructuralBound = !Overflow;
+      } else if (HaveLHS && BO->getOpcode() == Instruction::Sub &&
+                 BO->hasNoUnsignedWrap()) {
+        StructuralBound = LHSMax;
+        HaveStructuralBound = true;
+      } else if (auto *LHSConstant =
+                     dyn_cast<ConstantInt>(BO->getOperand(0));
+                 LHSConstant && HaveRHS &&
+                 BO->getOpcode() == Instruction::Sub &&
+                 RHSMax.ule(LHSConstant->getValue())) {
+        StructuralBound = LHSConstant->getValue();
+        HaveStructuralBound = true;
+      }
+    }
+  }
+
+  KnownBits Bits = computeKnownBits(V, DL, nullptr, At);
+  APInt KnownMax = Bits.getMaxValue();
+  if (HaveStructuralBound) {
+    Maximum = KnownMax.ult(StructuralBound) ? KnownMax : StructuralBound;
+    return true;
+  }
+  Maximum = KnownMax;
+  return true;
+}
+
+bool provenUnsigned16(Value *V, Instruction *At, const DataLayout &DL,
+                      APInt &Maximum) {
+  return V && V->getType()->isIntegerTy(32) &&
+         computeUnsignedUpperBound(V, At, DL, Maximum) &&
+         Maximum.ule(APInt(32, 65535));
+}
+
+Value *buildExactDiv255(Value *X, IRBuilder<> &B) {
+  // If 0 <= X <= 65535, q = floor(X / 255) equals
+  // floor((X + 1 + ((X + 1) >> 8)) / 256). Both additions fit in i32
+  // (the largest intermediate is 65792), so these NUW flags follow from
+  // the range proof performed by GuestVaNarrowDiv255Pass.
+  Type *I32 = Type::getInt32Ty(B.getContext());
+  Value *T = B.CreateAdd(X, ConstantInt::get(I32, 1),
+                         "kwfex.div255.t");
+  cast<BinaryOperator>(T)->setHasNoUnsignedWrap();
+  Value *S = B.CreateLShr(T, ConstantInt::get(I32, 8),
+                          "kwfex.div255.s");
+  Value *U = B.CreateAdd(T, S, "kwfex.div255.u");
+  cast<BinaryOperator>(U)->setHasNoUnsignedWrap();
+  return B.CreateLShr(U, ConstantInt::get(I32, 8), "kwfex.div255.q");
+}
+
+class GuestVaNarrowDiv255Pass
+    : public PassInfoMixin<GuestVaNarrowDiv255Pass> {
+public:
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    uint64_t RewrittenUDiv = 0, RewrittenMagic32 = 0, RewrittenMagic64 = 0;
+    uint64_t RejectedRange = 0;
+    const DataLayout &DL = M.getDataLayout();
+    for (Function &F : M) {
+      if (F.isDeclaration()) continue;
+      SmallVector<Instruction *, 32> Candidates;
+      for (Instruction &I : instructions(F)) Candidates.push_back(&I);
+      for (Instruction *I : Candidates) {
+        if (!I->getParent()) continue;
+        Value *Numerator = nullptr;
+        StringRef Pattern;
+        if (auto *Div = dyn_cast<BinaryOperator>(I)) {
+          auto *Denominator = dyn_cast<ConstantInt>(Div->getOperand(1));
+          if (Div->getOpcode() == Instruction::UDiv &&
+              Div->getType()->isIntegerTy(32) && Denominator &&
+              Denominator->equalsInt(255)) {
+            Numerator = Div->getOperand(0);
+            Pattern = "udiv";
+          }
+        }
+        if (!Numerator && !matchMagicDiv255Root(I, Numerator, Pattern))
+          continue;
+
+        APInt Maximum(32, 0);
+        if (!provenUnsigned16(Numerator, I, DL, Maximum)) {
+          ++RejectedRange;
+          errs() << "KWFEX_NARROW_DIV255_SKIP fn=" << F.getName()
+                 << " pattern=" << Pattern << " reason=range_not_proven_u16 max=";
+          Maximum.print(errs(), false);
+          errs() << "\n";
+          continue;
+        }
+
+        IRBuilder<> B(I);
+        Value *Quotient = buildExactDiv255(Numerator, B);
+        I->replaceAllUsesWith(Quotient);
+        I->eraseFromParent();
+        if (Pattern == "udiv") ++RewrittenUDiv;
+        else if (Pattern == "magic_i32") ++RewrittenMagic32;
+        else if (Pattern == "magic_i64") ++RewrittenMagic64;
+        errs() << "KWFEX_NARROW_DIV255_REWRITE fn=" << F.getName()
+               << " pattern=" << Pattern << " proven_max=";
+        Maximum.print(errs(), false);
+        errs() << "\n";
+      }
+    }
+    errs() << "KWFEX_NARROW_DIV255_SUMMARY udiv=" << RewrittenUDiv
+           << " magic_i32=" << RewrittenMagic32
+           << " magic_i64=" << RewrittenMagic64
+           << " rejected_range=" << RejectedRange << "\n";
+    return RewrittenUDiv || RewrittenMagic32 || RewrittenMagic64
+               ? PreservedAnalyses::none()
+               : PreservedAnalyses::all();
+  }
+};
 
 std::string rawLoadName(unsigned Bits) {
   if (Bits == 8) return "__kwfex_gva_raw_load_u8";
@@ -2579,6 +2810,10 @@ extern "C" LLVM_ATTRIBUTE_WEAK KwfexPassPluginLibraryInfo llvmGetPassPluginInfo(
                   }
                   if (Name == "kwfex-guestva-enable-simd128") {
                     MPM.addPass(GuestVaEnableSIMD128Pass());
+                    return true;
+                  }
+                  if (Name == "kwfex-narrow-div255") {
+                    MPM.addPass(GuestVaNarrowDiv255Pass());
                     return true;
                   }
                   return false;
