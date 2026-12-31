@@ -64,8 +64,9 @@ class MockKwemuHost {
     this.memory = isMemory64
       ? new WebAssembly.Memory({ initial: BigInt(pages), address: "i64" })
       : new WebAssembly.Memory({ initial: pages });
-    this.tlbRBase = 0n;
-    this.tlbWBase = BigInt(DTLB_ENTRIES * 16);
+    /* Non-zero offset inside backing memory (0 is the "D unbound" sentinel!). */
+    this.tlbRBase = 64n;
+    this.tlbWBase = this.tlbRBase + BigInt(DTLB_ENTRIES * 16);
     this.nextHostFrame = this.tlbWBase + BigInt(DTLB_ENTRIES * 16);
     this.pageMap = new Map(); /* guestPageBase -> { hostOff, read, write, cowRo, codeMarked } */
     this.lastStatus = 0;
@@ -432,12 +433,20 @@ for (const [label, variant, isMem64] of [
   instD.exports.st_i32(0x90001000n, 1n);
   ok(instD.exports.kwfex_guestva_fault_code() === ST_COW_RO, `${label}: COW_RO latches ST_COW_RO`);
 
-  /* D unbound (tlb_valid == 0) falls back seamlessly to C with exact parity! */
+  /* D unbound (tlb_valid == 0 OR tlb_r_base == 0) falls back seamlessly to C! */
   hostD.tlbValid = 0;
   hostD.resetCounters();
   instD.exports.kwfex_inline_reset_stats();
   ok(instD.exports.ld_i32_8u(vaHigh + 16n) === 0x33n && hostD.cCalls.loads === 1 && statsVec(instD).inline_read_hits === 0,
-    `${label}: unbound D falls back cleanly to C`);
+    `${label}: unbound D (tlb_valid=0) falls back cleanly to C`);
+  hostD.tlbValid = 1;
+  const savedR = hostD.tlbRBase;
+  hostD.tlbRBase = 0n;
+  hostD.resetCounters();
+  instD.exports.kwfex_inline_reset_stats();
+  ok(instD.exports.ld_i32_8u(vaHigh + 16n) === 0x33n && hostD.cCalls.loads === 1 && statsVec(instD).inline_read_hits === 0,
+    `${label}: null tlb_r_base=0 falls back cleanly to C`);
+  hostD.tlbRBase = savedR;
 }
 
 // 2. Negative post-emit verifier test: reject unguarded raw backing access!
