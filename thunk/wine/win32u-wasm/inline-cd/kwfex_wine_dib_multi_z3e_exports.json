@@ -82,7 +82,11 @@
     },
     "kwfex_z3e_bilinear_stretch_32": {
       "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
-      "impl": "2x2 bilinear 32-bpp BGRA stretch (8.8 fixed-point, Pass 1 H lerp + Pass 2 pure-horizontal 4 px/iter v128 i16x8.mul/u16x8.shr vertical blend, 0 extract/replace_lane)"
+      "impl": "2x2 bilinear 32-bpp BGRA stretch (8.8 fixed-point, SWAR H lerp + page_slice_read_span row staging + 1-row top/bot swap cache + pure-horizontal 4 px/iter v128 i16x8.mul/u16x8.shr vertical blend, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_premul_alpha_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "straight-to-premultiplied BGRA32 alpha conversion (8 px/iter pure-horizontal v128, exact (c*a+127)/255, preserves byte 3, in-place & out-of-place, 0 extract/replace_lane)"
     },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
