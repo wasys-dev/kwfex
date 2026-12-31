@@ -455,7 +455,17 @@ function parseProfile(profile, cPath, dPath) {
   const cs = cSummary.stats;
   const ds = dSummary.stats;
   assert.ok(Number(cs.dispatchCompleted) > 0 && Number(ds.dispatchCompleted) > 0);
-  assert.ok(Number(cs.checkedTransportCalls) > 0 && Number(ds.checkedTransportCalls) > 0);
+  // This harness enters the Wasm GuestVA import ABI directly. The legacy
+  // copy_from/copy_to checked-transport counter must remain zero in both arms.
+  assert.equal(Number(cs.checkedTransportCalls), 0,
+    `${profile}: checked C unexpectedly used the legacy copy transport`);
+  assert.equal(Number(ds.checkedTransportCalls), 0,
+    `${profile}: inline D unexpectedly used the legacy copy transport`);
+  assert.ok(Number(cs.operationGuestAccessImports) > 0,
+    `${profile}: checked C did not use GuestVA imports in the thunk operation`);
+  assert.ok(Number(ds.operationGuestAccessImports) <
+    Number(cs.operationGuestAccessImports),
+  `${profile}: inline D did not reduce thunk-operation GuestVA imports`);
   assert.ok(Number(ds.tlbValid) > 0, `${profile}: D never validated its current CPU TLB binding`);
   assert.equal(Number(ds.tlbInvalid), 0, `${profile}: D binding failed closed to C`);
   assert.deepEqual(ds.bindingReasons, {}, `${profile}: D binding reported rejection reasons`);
