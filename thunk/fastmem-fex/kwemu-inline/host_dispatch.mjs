@@ -636,8 +636,10 @@ function dispatchGroupE(kernel, memory, cpu, dstVaValue, fillValue,
     const groupEBody = instantiateGroupE(kernel, memory);
     if (mode === 'd') {
       unbindTlb = groupEBody.exports.kwfex_inline_unbind_tlb;
-      prebindCurrentTlb(groupEBody);
+      // reset_stats also clears the emitter's cached TLB bases/bound flag.
+      // Reset first, then bind the live CPU TLB immediately before the op.
       groupEBody.exports.kwfex_inline_reset_stats();
+      prebindCurrentTlb(groupEBody);
     }
     const importsBefore = stats.guestAccessImports;
     const bindingCallbacksBefore = stats.tlbBindingCallbacks;
