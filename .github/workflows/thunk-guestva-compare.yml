@@ -81,9 +81,9 @@ jobs:
             "sha256:a9005c63832fda828467ee6afd7d189f8fa87fcf8dc3debeee5b7be540766637" \
             "$RUNNER_TEMP/guestva-quarantined-z2-trace-on"
           download_pinned \
-            "52993679775" "18343271295" \
-            "wine-win32u-live-inline-d-f97268bde212191d1e509e1b985bfc519c0f96d1" \
-            "sha256:5e32ebd847ef6e896d95241a4d91d0c5751a1e1df2ac428c6ca1be15a334e59e" \
+            "53004455124" "18347222593" \
+            "wine-win32u-live-inline-d-db89433c85d20c3ea6cb9e8e6ccf4f450db3b8cc" \
+            "sha256:0d0c35717e10f77d4754e3159411cfbd9f87fe89e53ab9f280e24f53b1791ec7" \
             "$RUNNER_TEMP/guestva-pinned-z2-fair-wine"
           download_pinned \
             "52977219839" "18333849385" \
@@ -111,9 +111,9 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18325125439" \
             --jq 'select(.size_in_bytes == 45142 and .workflow_run.head_sha == "5ea4a89b25cddbc7883ca3e2d15605b8ad2c2f3e") | .id' \
             | grep -Fx '18325125439'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18343271295" \
-            --jq 'select(.size_in_bytes == 67189 and .workflow_run.head_sha == "7c0e3a7edc10ecd9bd92107e159819a41e51cf65") | .id' \
-            | grep -Fx '18343271295'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18347222593" \
+            --jq 'select(.size_in_bytes == 70549 and .workflow_run.head_sha == "bfb75e31c279e80e8d9b070687ce1c56d069eedc") | .id' \
+            | grep -Fx '18347222593'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18333849385" \
             --jq 'select(.size_in_bytes == 11139 and .workflow_run.head_sha == "a83230f039b4944b77cc381633171065cab2a728") | .id' \
             | grep -Fx '18333849385'
@@ -322,8 +322,8 @@ jobs:
             "GE-Proton QPC-to-QPC per-size only: 64x64 stock=\(.z2ProtonModeD.qpcTiming.stock64Ms)ms optimized=\(.z2ProtonModeD.qpcTiming.optimized64Ms)ms ratio=\(.z2ProtonModeD.qpcTiming.speedup64)x; 256x256 stock=\(.z2ProtonModeD.qpcTiming.stock256Ms)ms optimized=\(.z2ProtonModeD.qpcTiming.optimized256Ms)ms ratio=\(.z2ProtonModeD.qpcTiming.speedup256)x; speedupAllowed=\(.z2ProtonModeD.qpcTiming.speedupAllowed), scope=\(.z2ProtonModeD.qpcTiming.scopeCaveat)",
             "Manual SIMD and LLVM-auto Mode D evidence remain separate: manual=\(.z2ProtonModeD.manualSimdEvidence), llvm_auto=\(.z2ProtonModeD.llvmAutoEvidence)",
             "Z2 guest QPC timing: \(.z2LiveWine.qpcTiming.status), speedup allowed=\(.z2LiveWine.qpcTiming.speedupAllowed), scope=matched size only",
-            "Z2 LLVM-auto attribution: e_auto and e_auto_simd stay separate; each PE smoke uses checked Mode C for 5 calls, each fork-COW uses checked Mode C for 2 calls, and each repeat workload has its own 136-call primary module.",
-            "Z2 e_auto_simd repeat primary only: commits=\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.primaryCommits)/136; 64x64 QPC=\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"64x64\"].qpcMs)ms vs stock \(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"64x64\"].stockQpcMs)ms (\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"64x64\"].qpcToStockRatio)x); 256x256 QPC=\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"256x256\"].qpcMs)ms vs stock \(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"256x256\"].stockQpcMs)ms (\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"256x256\"].qpcToStockRatio)x). PE primary/fallback=\(.z2LiveWine.eAutoSimdExecutionAttribution.peSmoke.primaryCommits)/\(.z2LiveWine.eAutoSimdExecutionAttribution.peSmoke.checkedModeCFallbackCommits); fork-COW primary/fallback=\(.z2LiveWine.eAutoSimdExecutionAttribution.forkCowProbe.primaryCommits)/\(.z2LiveWine.eAutoSimdExecutionAttribution.forkCowProbe.checkedModeCFallbackCommits); primary automatic-SIMD COW proof=\(.z2LiveWine.eAutoSimdExecutionAttribution.forkCowProbe.primaryCowProof); fallback COW receives no automatic-SIMD credit.",
+            "Z2 LLVM-auto attribution: e_auto and e_auto_simd stay separate; each PE smoke and each general fork-COW probe use checked Mode C (5 and 2 calls respectively), while each 136-call repeat uses its own primary module. Separate primary-module COW probes are validated and reported without crediting the checked fallback.",
+            "Z2 e_auto_simd repeat primary only: commits=\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.primaryCommits)/136; 64x64 QPC=\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"64x64\"].qpcMs)ms vs stock \(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"64x64\"].stockQpcMs)ms (\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"64x64\"].qpcToStockRatio)x); 256x256 QPC=\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"256x256\"].qpcMs)ms vs stock \(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"256x256\"].stockQpcMs)ms (\(.z2LiveWine.eAutoSimdExecutionAttribution.repeatAb.qpcBySize[\"256x256\"].qpcToStockRatio)x). PE primary/fallback=\(.z2LiveWine.eAutoSimdExecutionAttribution.peSmoke.primaryCommits)/\(.z2LiveWine.eAutoSimdExecutionAttribution.peSmoke.checkedModeCFallbackCommits); general fork-COW primary/fallback=\(.z2LiveWine.eAutoSimdExecutionAttribution.forkCowProbe.primaryCommits)/\(.z2LiveWine.eAutoSimdExecutionAttribution.forkCowProbe.checkedModeCFallbackCommits); separate primary-module COW proof=\(.z2LiveWine.eAutoSimdExecutionAttribution.primaryCowProbe.primaryCommits)/\(.z2LiveWine.eAutoSimdExecutionAttribution.primaryCowProbe.checkedModeCFallbackCommits), pf_unwinds=\(.z2LiveWine.eAutoSimdExecutionAttribution.primaryCowProbe.pageFaultUnwinds), same_rip_restarts=\(.z2LiveWine.eAutoSimdExecutionAttribution.primaryCowProbe.sameRipRestarts), parent_intact=\(.z2LiveWine.eAutoSimdExecutionAttribution.primaryCowProbe.parentIntact), pixel_exact=\(.z2LiveWine.eAutoSimdExecutionAttribution.primaryCowProbe.pixelExact), x86_fb=\(.z2LiveWine.eAutoSimdExecutionAttribution.primaryCowProbe.x86FallbackCalls), code_flag_violations=\(.z2LiveWine.eAutoSimdExecutionAttribution.primaryCowProbe.codeFlagDirectWriteViolations).",
             "Z2 warm-TLB counters (when emitted; independent of QPC timing):",
             "",
             "| Arm | Fast TLB preflight hits | Slow GVA checks |",
