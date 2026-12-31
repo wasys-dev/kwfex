@@ -1328,6 +1328,8 @@ jobs:
             --export=kwfex_z3e_premul_alpha_32 \
             --export=kwfex_z3e_convert_8_to_8888 \
             --export=kwfex_z3e_flip_y_32 \
+            --export=kwfex_z3e_swap_rb_32 \
+            --export=kwfex_z3e_convert_4_to_8888 \
             --export=kwfex_z3e_rop2_32 \
             --export=kwfex_z3e_rop_xor_32 \
             --export=kwfex_z3e_rop_or_32 \
@@ -1499,12 +1501,65 @@ jobs:
           C
           gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function -I"$OUT/generated" \
             "$RUNNER_TEMP/wine_text_oracle.c" -o "$RUNNER_TEMP/wine_text_oracle_gcc"
+          cat > "$RUNNER_TEMP/wine_rb_pal4_oracle.c" <<'C'
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          int main(void) {
+            uint32_t mode = 0; int32_t w = 0, h = 0, s_stride = 0;
+            if (fread(&mode, 4, 1, stdin) != 1 || fread(&w, 4, 1, stdin) != 1 ||
+                fread(&h, 4, 1, stdin) != 1 || fread(&s_stride, 4, 1, stdin) != 1) return 2;
+            size_t out_n = (size_t)w * (size_t)h;
+            uint32_t *dst = (uint32_t *)malloc(out_n * 4u);
+            if (!dst) return 3;
+            if (mode == 0u) {
+              /* swap_rb_32: BGRA32 <-> RGBA32 */
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) return 3;
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) return 4;
+              for (int32_t y = 0; y < h; ++y) {
+                const uint32_t *sr = (const uint32_t *)(src + (size_t)y * (size_t)s_stride);
+                for (int32_t x = 0; x < w; ++x) {
+                  uint32_t p = sr[x];
+                  dst[(size_t)y * (size_t)w + (size_t)x] =
+                      ((p & 0x00ff0000u) >> 16) | ((p & 0x000000ffu) << 16) | (p & 0xff00ff00u);
+                }
+              }
+              free(src);
+            } else if (mode == 1u) {
+              /* convert_4_to_8888: 64B RGBQUAD pal + MSB-first 4bpp src, rgbReserved -> 0x00 */
+              uint32_t pal[16];
+              if (fread(pal, 4, 16, stdin) != 16) return 4;
+              for (int i = 0; i < 16; ++i) pal[i] &= 0x00ffffffu;
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) return 3;
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) return 4;
+              for (int32_t y = 0; y < h; ++y) {
+                const uint8_t *sr = src + (size_t)y * (size_t)s_stride;
+                for (int32_t x = 0; x < w; ++x) {
+                  uint8_t b = sr[x >> 1];
+                  uint32_t idx = (x & 1) ? (b & 0xfu) : ((b >> 4) & 0xfu);
+                  dst[(size_t)y * (size_t)w + (size_t)x] = pal[idx];
+                }
+              }
+              free(src);
+            } else {
+              free(dst); return 6;
+            }
+            if (fwrite(dst, 4, out_n, stdout) != out_n) return 5;
+            free(dst);
+            return 0;
+          }
+          C
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            "$RUNNER_TEMP/wine_rb_pal4_oracle.c" -o "$RUNNER_TEMP/wine_rb_pal4_oracle_gcc"
           node --check "$ICD/test_multi_z3e_v128_c2.mjs"
           node "$ICD/test_multi_z3e_v128_c2.mjs" \
             "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
             "$RUNNER_TEMP/inline_oracle_gcc" \
             "$OUT/multi-z3e-v128-c2-report.json" \
-            "$RUNNER_TEMP/wine_text_oracle_gcc"
+            "$RUNNER_TEMP/wine_text_oracle_gcc" \
+            "$RUNNER_TEMP/wine_rb_pal4_oracle_gcc"
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \

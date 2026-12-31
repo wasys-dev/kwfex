@@ -27,9 +27,9 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 
-const [multiWasmPath, nativeOracleBin, outJson, textOracleBin] = process.argv.slice(2);
+const [multiWasmPath, nativeOracleBin, outJson, textOracleBin, rbPal4OracleBin] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: test_multi_z3e_v128_c2.mjs <multi_c2.wasm> <inline_oracle_gcc> <out.json> [wine_text_oracle_gcc]");
+  throw new Error("usage: test_multi_z3e_v128_c2.mjs <multi_c2.wasm> <inline_oracle_gcc> <out.json> [wine_text_oracle_gcc] [wine_rb_pal4_oracle_gcc]");
 }
 
 const MAGIC = 0x44424c4e;
@@ -229,6 +229,15 @@ function callTextOracle(mode, w, h, textPx, dstBuf, maskBuf) {
   return new Uint8Array(res.stdout);
 }
 
+function callRbPal4Oracle(mode, w, h, sStride, payloadBuf, palBuf = null) {
+  const hdr = Buffer.alloc(16);
+  hdr.writeUInt32LE(mode, 0); hdr.writeInt32LE(w, 4); hdr.writeInt32LE(h, 8); hdr.writeInt32LE(sStride, 12);
+  const parts = palBuf ? [hdr, palBuf, payloadBuf] : [hdr, payloadBuf];
+  const res = spawnSync(rbPal4OracleBin, [], { input: Buffer.concat(parts), maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(res.status, 0, `rb_pal4 oracle failed mode=${mode} w=${w} h=${h}`);
+  return new Uint8Array(res.stdout);
+}
+
 function bresParams(dl, sl) {
   return (sl > dl)
     ? { es: 3 * dl - 2 * sl, a1: 2 * dl - 2 * sl, a2: 2 * dl, len: sl, st: 0 }
@@ -283,6 +292,7 @@ for (const sym of [
   "kwfex_z3e_transparent_blit_32", "kwfex_z3e_gradient_rect_32",
   "kwfex_z3e_mask_blit_32", "kwfex_z3e_bilinear_stretch_32", "kwfex_z3e_premul_alpha_32",
   "kwfex_z3e_convert_8_to_8888", "kwfex_z3e_flip_y_32",
+  "kwfex_z3e_swap_rb_32", "kwfex_z3e_convert_4_to_8888",
   "kwfex_z3e_rop_xor_32", "kwfex_z3e_rop_or_32", "kwfex_z3e_rop_and_32", "kwfex_z3e_rop_not_32",
   "kwfex_z3e_stretch_32", "kwfex_z3e_convert_555_to_8888", "kwfex_z3e_convert_565_to_8888",
   "kwfex_z3e_convert_24_to_8888", "kwfex_z3e_convert_8888_to_24", "kwfex_z3e_convert_8888_to_565",
@@ -293,8 +303,8 @@ for (const sym of [
   assert.equal(typeof ex[sym], "function", `missing export ${sym}`);
 }
 
-/* 1. Unaligned widths/tails parity sweep: w = [1, 3, 5, 7, 15, 64, 256] */
-const widths = [1, 3, 5, 7, 15, 64, 256];
+/* 1. Unaligned widths/tails parity sweep: w = [1, 2, 3, 5, 7, 15, 64, 256] */
+const widths = [1, 2, 3, 5, 7, 15, 64, 256];
 for (const w of widths) {
   const h = w <= 15 ? 3 : 8;
   const stride = w * 4, bytes = stride * h;
@@ -465,6 +475,64 @@ for (const w of widths) {
     host.writeBytes(DST_VA, srcInit);
     assert.equal(ex.kwfex_z3e_flip_y_32(DST_VA, stride, DST_VA, stride, w, h), 0, `flip_y inplace w=${w}`);
     assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expF), `flip_y inplace w=${w}`);
+  }
+
+  /* BGRA32 <-> RGBA32 channel swap (out-of-place, in-place, negative stride, native GCC oracle parity!) */
+  {
+    const expSwap = rbPal4OracleBin
+      ? callRbPal4Oracle(0, w, h, stride, srcInit)
+      : (() => {
+          const out = srcInit.slice();
+          for (let i = 0; i < out.length; i += 4) { const t = out[i]; out[i] = out[i + 2]; out[i + 2] = t; }
+          return out;
+        })();
+    host.writeBytes(DST_VA, dstInit); host.writeBytes(SRC_VA, srcInit);
+    assert.equal(ex.kwfex_z3e_swap_rb_32(DST_VA, stride, SRC_VA, stride, w, h), 0, `swap_rb oop w=${w}`);
+    assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(expSwap), `swap_rb oop w=${w}`);
+    /* Round-trip back in-place must recover exact srcInit! */
+    assert.equal(ex.kwfex_z3e_swap_rb_32(DST_VA, stride, DST_VA, stride, w, h), 0, `swap_rb inplace roundtrip w=${w}`);
+    assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(srcInit), `swap_rb inplace roundtrip w=${w}`);
+    if (w === 15) {
+      /* Unaligned mid-pixel cross-page dst/src straddle! */
+      const dStr = DST_VA + 0x7fdn, sStr = SRC_VA + 0x7fen;
+      host.writeBytes(dStr, dstInit); host.writeBytes(sStr, srcInit);
+      assert.equal(ex.kwfex_z3e_swap_rb_32(dStr, stride, sStr, stride, w, h), 0, "swap_rb unaligned straddle oop");
+      assert.equal(sha256(host.readBytes(dStr, bytes)), sha256(expSwap), "swap_rb unaligned straddle oop");
+      assert.equal(ex.kwfex_z3e_swap_rb_32(dStr, stride, dStr, stride, w, h), 0, "swap_rb unaligned straddle inplace");
+      assert.equal(sha256(host.readBytes(dStr, bytes)), sha256(srcInit), "swap_rb unaligned straddle inplace");
+    }
+  }
+
+  /* 4-bpp 16-color indexed-palette -> 32-bpp BGRA8888 (MSB-first nibbles, rgbReserved->0x00, cross-page pal_va!) */
+  {
+    const PAL4_VA = 0x0000444400400fe0n; /* straddles 4 KiB boundary mid-palette! DTLB slots 1024..1025 */
+    if (!host.pages.has(PAL4_VA & ~PAGE_MASK)) host.mapScattered(PAL4_VA & ~PAGE_MASK, 8192);
+    const pal4 = new Uint8Array(64); fillPattern(pal4, 0x243f6a88 ^ w);
+    const s4Stride = (w + 1) >> 1;
+    const src4 = new Uint8Array(s4Stride * h); fillPattern(src4, 0x85a308d3 ^ w);
+    const exp4 = rbPal4OracleBin
+      ? callRbPal4Oracle(1, w, h, s4Stride, src4, pal4)
+      : (() => {
+          const out = new Uint8Array(bytes), o32 = new Uint32Array(out.buffer), p32 = new Uint32Array(pal4.buffer);
+          for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+              const b = src4[y * s4Stride + (x >> 1)];
+              const idx = (x & 1) ? (b & 0xf) : (b >> 4);
+              o32[y * w + x] = (p32[idx] & 0x00ffffff) >>> 0;
+            }
+          }
+          return out;
+        })();
+    host.writeBytes(PAL4_VA, pal4); host.writeBytes(SRC_VA, src4); host.writeBytes(DST_VA, dstInit);
+    assert.equal(ex.kwfex_z3e_convert_4_to_8888(DST_VA, stride, SRC_VA, s4Stride, PAL4_VA, w, h), 0, `conv_4_8888 w=${w}`);
+    assert.equal(sha256(host.readBytes(DST_VA, bytes)), sha256(exp4), `conv_4_8888 w=${w}`);
+    if (w === 15) {
+      /* Simultaneous cross-page pal + src + unaligned dst straddle! */
+      const dStr = DST_VA + 0x7fdn, sStr = SRC_VA + 0x7ffn;
+      host.writeBytes(PAL4_VA, pal4); host.writeBytes(sStr, src4); host.writeBytes(dStr, dstInit);
+      assert.equal(ex.kwfex_z3e_convert_4_to_8888(dStr, stride, sStr, s4Stride, PAL4_VA, w, h), 0, "conv_4_8888 all-straddle");
+      assert.equal(sha256(host.readBytes(dStr, bytes)), sha256(exp4), "conv_4_8888 all-straddle");
+    }
   }
 
   host.writeBytes(DST_VA, dstInit);
@@ -841,6 +909,9 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   iNeg.exports.kwfex_inline_reset_stats();
   assert.equal(iNeg.exports.kwfex_z3e_blend_8888(DST_VA, SRC_VA, 64, 64, 256, 173, 1, 0), -5, "COW_RO returns -5");
   assert.equal(sha256(hNeg.readBytes(DST_VA, dst64.length)), before, "COW_RO 0 bytes mutated");
+  assert.equal(iNeg.exports.kwfex_z3e_swap_rb_32(cowPage, 32, SRC_VA, 32, 8, 1), -5, "swap_rb COW_RO returns -5");
+  assert.equal(iNeg.exports.kwfex_z3e_convert_4_to_8888(cowPage, 32, SRC_VA, 4, RECTS_VA, 8, 1), -5, "conv_4_8888 COW_RO returns -5");
+  assert.equal(sha256(hNeg.readBytes(DST_VA, dst64.length)), before, "swap_rb/conv_4_8888 COW_RO 0 bytes mutated");
   assert.equal(iNeg.exports.kwfex_z3e_solid_rects_32(DST_VA, 256, RECTS_VA, midBatch.length, 0, 0x11223344), -5, "solid_rects_32 mid-batch COW_RO returns -5");
   assert.equal(sha256(hNeg.readBytes(DST_VA, dst64.length)), before, "solid_rects_32 mid-batch COW_RO 0 bytes mutated (incl. rect 0 & rect 3!)");
   /* Unmapped rects[] page returns -1 with 0 bytes mutated */
@@ -875,6 +946,9 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   assert.equal(iCode.exports.kwfex_z3e_premul_alpha_32(codePage, 32, SRC_VA, 32, 8, 1), -6, "premul_alpha code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_convert_8_to_8888(codePage, 32, SRC_VA, 8, RECTS_VA, 8, 1), -6, "conv_8_8888 code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_flip_y_32(codePage, 32, SRC_VA, 32, 8, 2), -6, "flip_y code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_swap_rb_32(codePage, 32, SRC_VA, 32, 8, 1), -6, "swap_rb code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_swap_rb_32(codePage, 32, codePage, 32, 8, 1), -6, "swap_rb inplace code_flag returns -6");
+  assert.equal(iCode.exports.kwfex_z3e_convert_4_to_8888(codePage, 32, SRC_VA, 4, RECTS_VA, 8, 1), -6, "conv_4_8888 code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_pattern_8x8_32(codePage, 8, 1, 32, RECTS_VA, 0, 0, 0), -6, "pattern_8x8 code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_solid_rects_32(DST_VA, 256, RECTS_VA, midBatch.length, 0, 0x11223344), -6, "solid_rects_32 mid-batch code_flag returns -6");
   assert.equal(iCode.exports.kwfex_z3e_pattern_8x8_32(DST_VA, 8, 1, 32, 0x0000333300000000n, 0, 0, 0), -1, "pattern_8x8 unmapped pat_va returns -1");
@@ -897,6 +971,9 @@ function solidRectsRef(dstInit, w, h, stride, rects, ropAnd, ropXor) {
   assert.equal(iAlias.exports.kwfex_z3e_premul_alpha_32(0x00007fffff900000n, 32, 0x000055555f900010n, 32, 8, 1), 1, "premul partial alias reject");
   assert.equal(iAlias.exports.kwfex_z3e_convert_8_to_8888(0x00007fffff900000n, 32, 0x000055555f900010n, 8, 0x000055555f900000n, 8, 1), 1, "conv_8_8888 dst/pal alias reject");
   assert.equal(iAlias.exports.kwfex_z3e_flip_y_32(0x00007fffff900000n, 32, 0x000055555f900010n, 32, 8, 2), 1, "flip_y partial alias reject");
+  assert.equal(iAlias.exports.kwfex_z3e_swap_rb_32(0x00007fffff900000n, 32, 0x000055555f900010n, 32, 8, 1), 1, "swap_rb partial alias reject");
+  assert.equal(iAlias.exports.kwfex_z3e_convert_4_to_8888(0x00007fffff900000n, 32, 0x000055555f900010n, 4, 0x000055555f900000n, 8, 1), 1, "conv_4_8888 dst/pal alias reject");
+  assert.equal(iAlias.exports.kwfex_z3e_convert_4_to_8888(0x00007fffff900000n, 32, 0x000055555f900000n, 4, 0x000055555f900080n, 8, 1), 1, "conv_4_8888 dst/src alias reject");
 
   /* Cold-writable dst page resolved in-place via check_write */
   const hCold = new MockHost();
@@ -945,6 +1022,9 @@ for (const [label, w, h, wu, it] of [["64x64", 64, 64, 100, 100], ["256x256", 25
     premul_alpha_32: measure(() => ex.kwfex_z3e_premul_alpha_32(DST_VA, s, SRC_VA, s, w, h), wu, it),
     conv_8_8888: measure(() => ex.kwfex_z3e_convert_8_to_8888(DST_VA, s, SRC_VA, w, 0x0000444400300f00n, w, h), wu, it),
     flip_y_32: measure(() => ex.kwfex_z3e_flip_y_32(DST_VA, s, SRC_VA, s, w, h), wu, it),
+    swap_rb_32: measure(() => ex.kwfex_z3e_swap_rb_32(DST_VA, s, SRC_VA, s, w, h), wu, it),
+    swap_rb_inplace_32: measure(() => ex.kwfex_z3e_swap_rb_32(DST_VA, s, DST_VA, s, w, h), wu, it),
+    conv_4_8888: measure(() => ex.kwfex_z3e_convert_4_to_8888(DST_VA, s, SRC_VA, (w + 1) >> 1, 0x0000444400400fe0n, w, h), wu, it),
     pattern_8x8_32: measure(() => ex.kwfex_z3e_pattern_8x8_32(DST_VA, w, h, s, RECTS_VA + 512n, 0, 0, 0), wu, it),
     solid_32: measure(() => ex.kwfex_z3e_solid_32(DST_VA, w, h, s, 0, 0x11223344), wu, it),
     copy_rect_32: measure(() => ex.kwfex_z3e_copy_rect_32(DST_VA, SRC_VA, w, h, s, s), wu, it),

@@ -96,6 +96,14 @@
       "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
       "impl": "vertical top-down <-> bottom-up 32-bpp DIB flip (64 B/iter 4x-unrolled v128, out-of-place page_slice_rw_span + in-place row swap, 0 extract/replace_lane)"
     },
+    "kwfex_z3e_swap_rb_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "BGRA32 <-> RGBA32 channel swap for Canvas2D/WebGPU presentation (64 B/iter 4x-unrolled i8x16.shuffle, in-place & out-of-place, alias/straddle safe, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_convert_4_to_8888": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, pal_va:i64, w:i32, h:i32) -> i32",
+      "impl": "4-bpp 16-color indexed palette -> BGRA8888 (MSB-first nibbles, rgbReserved->0x00, stages 64B palette once via page_slice_read_span, 32/16 px/iter i8x16.swizzle, rejects dst vs src/pal alias, 0 extract/replace_lane)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"
