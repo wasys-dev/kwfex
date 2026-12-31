@@ -321,6 +321,22 @@
       "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, seed_x:i32, seed_y:i32, fill_color:i32) -> i32",
       "impl": "non-recursive bounded-stack (1024-seg 16 KiB) scanline flood fill (GDI ExtFloodFill FLOODFILLSURFACE, atomic upfront 2D preflight, solid_32_v128_nopf runs, -1 if seed OOB)"
     },
+    "kwfex_z3e_mask_blt_2src_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_fg_va:i64, fg_stride:i32, src_bg_va:i64, bg_stride:i32, mask_va:i64, m_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "Windows GDI MaskBlt 2-source + 1-bit MSB-first monochrome mask (8 px/iter pure v128.bitselect, atomic upfront 4-rect preflight, alias reject rc=1)"
+    },
+    "kwfex_z3e_nv12_to_xrgb8888_bt709": {
+      "sig": "(dst_va:i64, d_stride:i32, y_va:i64, y_stride:i32, uv_va:i64, uv_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "semi-planar NV12 -> 32-bit XRGB8888 BT.709 limited-range (4 px/iter pure i32x4 SIMD, atomic upfront 3-plane preflight, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blit_32_to_luma8": {
+      "sig": "(dst8_va:i64, d_stride:i32, src32_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "fast 32-bit XRGB8888 -> 8-bit BT.601 grayscale ((77R+150G+29B+128)>>8) via gva_dual_cursor_t (1:4) + 16 px/iter pure SIMD128 (1 v128.store per 16 px)"
+    },
+    "kwfex_z3e_desaturate_tint_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32, amount:i32, tint_xrgb:i32) -> i32",
+      "impl": "disabled-UI desaturation + optional tint (byte 3 alpha preserved, in-place & out-of-place via hoisted 16-page spans, 4 px/iter pure i16x8/i32x4 SIMD)"
+    },
     "kwfex_z3e_pattern_8x8_32": {
       "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
       "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"
