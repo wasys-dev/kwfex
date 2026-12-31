@@ -5,8 +5,8 @@
   "exportCount": 101,
   "batchEntrypoint": "kwfex_z3e_dibdrv_dispatch_batch_v2(descs_va:i64, count:i32, out_done_va:i64) -> i32",
   "functionImportCount": 13,
-  "pinnedZ3ArtifactId": 18358660499,
-  "pinnedZ3Sha256": "faa128180a4add35f98983bb561c6868d309f773cdb771c60e31454595b8285f",
+  "pinnedZ3ArtifactId": 18358092394,
+  "pinnedZ3Sha256": "ca907e0e5e786d549a46e62051ff2b6569dd9e584343bb9964ddb0fd5b7bdcd0",
   "licenseSplit": {
     "wineDerivedKernels": "LGPL-2.1-or-later (wine-mirror/wine@db11d0fe)",
     "glueAndSpecs": "MIT"

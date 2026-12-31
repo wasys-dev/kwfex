@@ -238,8 +238,25 @@ static inline int32_t gva_bsc_lookup(const gva_bsc_bank_t *bk, uint64_t va, uint
 static inline void gva_bsc_store_one(gva_bsc_bank_t *bk, uint32_t h, uint64_t va, uint64_t ulen, uint64_t back_off) {
   const uint64_t c = bk->cap[h];
   if (c != 0u) {
-    const uint64_t d = va - bk->base[h];
+    const uint64_t bv = bk->base[h], bo = bk->off[h];
+    const uint64_t d = va - bv;
     if (d < c && ulen <= c - d) return;
+    /* Merge adjacent/overlapping spans sharing exact backing linear mapping! */
+    const uint64_t old_end = bv + c, new_end = va + ulen;
+    if (new_end >= va && old_end >= bv && va <= old_end && bv <= new_end) {
+      const int same_lin = (va >= bv)
+          ? (back_off >= bo && (back_off - bo) == (va - bv))
+          : (bo >= back_off && (bo - back_off) == (bv - va));
+      if (same_lin) {
+        const uint64_t m_va = (va < bv) ? va : bv;
+        const uint64_t m_bo = (va < bv) ? back_off : bo;
+        const uint64_t m_end = (new_end > old_end) ? new_end : old_end;
+        bk->base[h] = m_va;
+        bk->cap[h] = m_end - m_va;
+        bk->off[h] = m_bo;
+        return;
+      }
+    }
   }
   bk->base[h] = va;
   bk->cap[h] = ulen;
@@ -368,8 +385,14 @@ static inline int32_t gva_sc_fetch(
       fetch_va = (win_start > c->min_va) ? win_start : c->min_va;
       if (fetch_va > va) fetch_va = va;
     }
+  } else if (c->bsc != NULL && !c->rev) {
+    /* Inside dispatch_batch_v2, align to 4 KiB page and pull up to 16 contiguous TLB-valid
+     * pages so bursts of small glyphs/rects populate shared atlas & framebuffer spans once! */
+    fetch_va = va & ~UINT64_C(4095);
   }
-  uint64_t req64 = (c->max_end > fetch_va) ? (c->max_end - fetch_va) : (uint64_t)(uint32_t)max_bytes;
+  uint64_t req64 = (c->bsc != NULL && !c->rev)
+      ? UINT64_C(65536)
+      : ((c->max_end > fetch_va) ? (c->max_end - fetch_va) : (uint64_t)(uint32_t)max_bytes);
   if (req64 > UINT64_C(65536)) req64 = UINT64_C(65536);
   const uint64_t need = (va - fetch_va) + (uint64_t)(uint32_t)max_bytes;
   if (req64 < need) req64 = need;

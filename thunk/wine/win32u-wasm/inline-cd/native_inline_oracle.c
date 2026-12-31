@@ -115,57 +115,62 @@ int main(void) {
     const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)(t + req.offset_y) * req.src.stride + (l + req.offset_x) * 4;
     for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) memmove(dp, sp, row_bytes);
   }
-  else if (req.variant == 10u && req.num_rects == 1u) {
+  else if (req.variant == 10u && req.num_rects >= 1u) {
     /* Exact Win32 GDI BitBlt ROP3 common modes (SRCAND=0x88, SRCPAINT=0xEE, SRCINVERT=0x66,
      * NOTSRCCOPY=0x33, DSTINVERT=0x55, PATCOPY=0xF0 with pat_color packed in offset_x). */
     const uint32_t rop3 = (uint32_t)req.source_constant_alpha;
     const uint32_t pat = (uint32_t)req.offset_x;
-    const int l = rects[0].left, t = rects[0].top, r = rects[0].right, b = rects[0].bottom;
-    uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 4;
-    const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)t * req.src.stride + l * 4;
-    for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) {
-      uint32_t *d32 = (uint32_t *)dp;
-      const uint32_t *s32 = (const uint32_t *)sp;
-      for (int x = 0; x < (r - l); ++x) {
-        const uint32_t d = d32[x], s = s32[x];
-        if (rop3 == 0x88u) d32[x] = d & s;
-        else if (rop3 == 0xEEu) d32[x] = d | s;
-        else if (rop3 == 0x66u) d32[x] = d ^ s;
-        else if (rop3 == 0x33u) d32[x] = ~s;
-        else if (rop3 == 0x55u) d32[x] = ~d;
-        else if (rop3 == 0xF0u) d32[x] = pat;
-        else { rc = 1u; break; }
+    for (uint32_t ri = 0u; ri < req.num_rects && !rc; ++ri) {
+      const int l = rects[ri].left, t = rects[ri].top, r = rects[ri].right, b = rects[ri].bottom;
+      uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 4;
+      const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)t * req.src.stride + l * 4;
+      for (int y = t; y < b && !rc; ++y, dp += req.dst.stride, sp += req.src.stride) {
+        uint32_t *d32 = (uint32_t *)dp;
+        const uint32_t *s32 = (const uint32_t *)sp;
+        for (int x = 0; x < (r - l); ++x) {
+          const uint32_t d = d32[x], s = s32[x];
+          if (rop3 == 0x88u) d32[x] = d & s;
+          else if (rop3 == 0xEEu) d32[x] = d | s;
+          else if (rop3 == 0x66u) d32[x] = d ^ s;
+          else if (rop3 == 0x33u) d32[x] = ~s;
+          else if (rop3 == 0x55u) d32[x] = ~d;
+          else if (rop3 == 0xF0u) d32[x] = pat;
+          else { rc = 1u; break; }
+        }
       }
-      if (rc) break;
     }
   }
-  else if (req.variant == 11u && req.num_rects == 1u) {
+  else if (req.variant == 11u && req.num_rects >= 1u) {
     /* Exact 24bpp BGR888 solid_24 (sca=0, color in offset_x) & copy_rect_24 (sca=1). */
-    const int l = rects[0].left, t = rects[0].top, r = rects[0].right, b = rects[0].bottom;
-    const int w = r - l;
-    uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 3;
-    if (req.source_constant_alpha == 0u) {
-      const uint32_t col = (uint32_t)req.offset_x;
-      const uint8_t pb = (uint8_t)(col & 0xffu), pg = (uint8_t)((col >> 8) & 0xffu), pr = (uint8_t)((col >> 16) & 0xffu);
-      for (int y = t; y < b; ++y, dp += req.dst.stride) {
-        for (int x = 0; x < w; ++x) { dp[x * 3] = pb; dp[x * 3 + 1] = pg; dp[x * 3 + 2] = pr; }
-      }
-    } else if (req.source_constant_alpha == 1u) {
-      const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)t * req.src.stride + l * 3;
-      for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) memmove(dp, sp, (size_t)w * 3u);
-    } else rc = 1u;
+    for (uint32_t ri = 0u; ri < req.num_rects && !rc; ++ri) {
+      const int l = rects[ri].left, t = rects[ri].top, r = rects[ri].right, b = rects[ri].bottom;
+      const int w = r - l;
+      uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 3;
+      if (req.source_constant_alpha == 0u) {
+        const uint32_t col = (uint32_t)req.offset_x;
+        const uint8_t pb = (uint8_t)(col & 0xffu), pg = (uint8_t)((col >> 8) & 0xffu), pr = (uint8_t)((col >> 16) & 0xffu);
+        for (int y = t; y < b; ++y, dp += req.dst.stride) {
+          for (int x = 0; x < w; ++x) { dp[x * 3] = pb; dp[x * 3 + 1] = pg; dp[x * 3 + 2] = pr; }
+        }
+      } else if (req.source_constant_alpha == 1u) {
+        const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)t * req.src.stride + l * 3;
+        for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) memmove(dp, sp, (size_t)w * 3u);
+      } else rc = 1u;
+    }
   }
-  else if (req.variant == 12u && req.num_rects == 1u) {
+  else if (req.variant == 12u && req.num_rects >= 1u) {
     /* Exact 1:1 8bpp PAL8 -> 32bpp XRGB8888 (rgbReserved masked to 0x00). */
-    const int l = rects[0].left, t = rects[0].top, r = rects[0].right, b = rects[0].bottom;
-    const int w = r - l;
-    uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 4;
-    const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)t * req.src.stride + l;
-    for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) {
-      uint32_t *d32 = (uint32_t *)dp;
-      for (int x = 0; x < w; ++x) {
-        const RGBQUAD q = ct_buf[sp[x]];
-        d32[x] = (uint32_t)q.rgbBlue | ((uint32_t)q.rgbGreen << 8) | ((uint32_t)q.rgbRed << 16);
+    for (uint32_t ri = 0u; ri < req.num_rects; ++ri) {
+      const int l = rects[ri].left, t = rects[ri].top, r = rects[ri].right, b = rects[ri].bottom;
+      const int w = r - l;
+      uint8_t *dp = dst_buf + dst_row0 + (ptrdiff_t)t * req.dst.stride + l * 4;
+      const uint8_t *sp = src_buf + src_row0 + (ptrdiff_t)t * req.src.stride + l;
+      for (int y = t; y < b; ++y, dp += req.dst.stride, sp += req.src.stride) {
+        uint32_t *d32 = (uint32_t *)dp;
+        for (int x = 0; x < w; ++x) {
+          const RGBQUAD q = ct_buf[sp[x]];
+          d32[x] = (uint32_t)q.rgbBlue | ((uint32_t)q.rgbGreen << 8) | ((uint32_t)q.rgbRed << 16);
+        }
       }
     }
   }

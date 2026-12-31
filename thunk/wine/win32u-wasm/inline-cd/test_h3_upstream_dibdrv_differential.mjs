@@ -336,9 +336,9 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   const PAL_VA = 0x0000555501c00000n;
   h.mapContig(PAL_VA, 4096);
   h.writeBytes(PAL_VA, pal8);
-  const callOraclePal = (variant, w, hh, dStride, sStride, dstBuf, srcBuf, dstNeg, srcNeg, srcBpp) => {
+  const callOraclePal = (variant, w, hh, dStride, sStride, dstBuf, srcBuf, dstNeg, srcNeg, srcBpp, crects = [[0, 0, w, hh]]) => {
     const hdr = Buffer.alloc(136), dv = new DataView(hdr.buffer);
-    dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, variant, true); dv.setUint32(12, 1, true);
+    dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, variant, true); dv.setUint32(12, crects.length, true);
     for (const [off, st, bpp] of [[40, dstNeg ? -dStride : dStride, 32], [88, srcNeg ? -sStride : sStride, srcBpp]]) {
       dv.setInt32(off + 8, w, true); dv.setInt32(off + 12, hh, true);
       dv.setInt32(off + 16, st, true); dv.setUint32(off + 20, bpp, true);
@@ -346,8 +346,11 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     const meta = Buffer.alloc(16);
     meta.writeUInt32LE(srcBuf.length, 0); meta.writeUInt32LE(dstBuf.length, 4);
     meta.writeUInt32LE(srcNeg ? (hh - 1) * sStride : 0, 8); meta.writeUInt32LE(dstNeg ? (hh - 1) * dStride : 0, 12);
-    const rbuf = Buffer.alloc(16);
-    rbuf.writeInt32LE(0, 0); rbuf.writeInt32LE(0, 4); rbuf.writeInt32LE(w, 8); rbuf.writeInt32LE(hh, 12);
+    const rbuf = Buffer.alloc(crects.length * 16);
+    crects.forEach(([l, t, r, b], i) => {
+      rbuf.writeInt32LE(l, i * 16); rbuf.writeInt32LE(t, i * 16 + 4);
+      rbuf.writeInt32LE(r, i * 16 + 8); rbuf.writeInt32LE(b, i * 16 + 12);
+    });
     const palSz = Buffer.alloc(4); palSz.writeUInt32LE(256, 0);
     const res = spawnSync(oracleBin, [], { input: Buffer.concat([hdr, meta, rbuf, srcBuf, dstBuf, palSz, pal8]), maxBuffer: 16 * 1024 * 1024 });
     assert.equal(res.status, 0, `oracle pal failed variant=${variant} w=${w}`);
@@ -565,7 +568,55 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
             d16Base + BigInt(t * ds16 + l * 2), ds16, s16Base + BigInt(t * ds16 + l * 2), ds16, r - l, b - t), 0);
         }
         assert.equal(sha256(h.readBytes(AUX_VA, b16)), sha256(expC16), `${profile} clip ${cname} copy_rect_16 neg=${neg}`);
-        diffChecks += 2;
+
+        /* 8bpp PAL8 -> 32bpp XRGB8888 multi-rect clip lists */
+        const s8 = new Uint8Array(MW * MH); for (let i = 0; i < s8.length; i++) s8[i] = (i * 29 + 7) & 0xff;
+        const d32 = new Uint8Array(b32); fillPattern(d32, 0x328800aa);
+        const d32Base = neg ? (DST_VA + BigInt((MH - 1) * st32)) : DST_VA;
+        const s8Base = neg ? (OV_VA + BigInt((MH - 1) * MW)) : OV_VA;
+        const ds8 = neg ? -MW : MW;
+        const expP8c = callOraclePal(12, MW, MH, st32, MW, d32, s8, neg, neg, 8, crects);
+        h.writeBytes(DST_VA, d32); h.writeBytes(OV_VA, s8);
+        for (const [l, t, r, b] of crects) {
+          assert.equal(x.kwfex_z3e_blit_8bpp_pal_to_32_stretch(
+            d32Base + BigInt(t * ds32 + l * 4), ds32, s8Base + BigInt(t * ds8 + l), ds8, PAL_VA, r - l, b - t, r - l, b - t), 0);
+        }
+        assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(expP8c), `${profile} clip ${cname} pal8_to_32 neg=${neg}`);
+
+        /* 24bpp solid_24 & copy_rect_24 multi-rect clip lists */
+        const src24 = new Uint8Array(b24); fillPattern(src24, 0x42aa1122);
+        const s24Base = neg ? (SRC_VA + BigInt((MH - 1) * st24)) : SRC_VA;
+        const expS24c = callOracle(11, MW, MH, st24, st24, dst24, src24, crects, 0x0012ab56, 0, 0, 0, neg, neg, 24, 0, [16, 8, 0, 8, 8, 8]);
+        h.writeBytes(AUX_VA, dst24);
+        for (const [l, t, r, b] of crects) {
+          assert.equal(x.kwfex_z3e_solid_24(d24Base + BigInt(t * ds24 + l * 3), ds24, r - l, b - t, 0x0012ab56), 0);
+        }
+        assert.equal(sha256(h.readBytes(AUX_VA, b24)), sha256(expS24c), `${profile} clip ${cname} solid_24 neg=${neg}`);
+
+        const expC24c = callOracle(11, MW, MH, st24, st24, dst24, src24, crects, 0, 0, 1, 0, neg, neg, 24, 0, [16, 8, 0, 8, 8, 8]);
+        h.writeBytes(AUX_VA, dst24); h.writeBytes(SRC_VA, src24);
+        for (const [l, t, r, b] of crects) {
+          assert.equal(x.kwfex_z3e_copy_rect_24(
+            d24Base + BigInt(t * ds24 + l * 3), ds24, s24Base + BigInt(t * ds24 + l * 3), ds24, r - l, b - t), 0);
+        }
+        assert.equal(sha256(h.readBytes(AUX_VA, b24)), sha256(expC24c), `${profile} clip ${cname} copy_rect_24 neg=${neg}`);
+
+        /* 32bpp clipped ROP2/ROP3 (SRCAND, SRCPAINT, DSTINVERT, PATCOPY) */
+        h.writeBytes(SRC_VA, src32);
+        for (const [mname, rop3, fn] of [
+          ["SRCAND",    0x88, (dv, sv, rw, rh) => x.kwfex_z3e_rop_and_32(dv, sv, rw, rh, ds32, ds32)],
+          ["SRCPAINT",  0xEE, (dv, sv, rw, rh) => x.kwfex_z3e_rop_or_32(dv, sv, rw, rh, ds32, ds32)],
+          ["DSTINVERT", 0x55, (dv, _s, rw, rh) => x.kwfex_z3e_rop_not_32(dv, rw, rh, ds32)],
+          ["PATCOPY",   0xF0, (dv, sv, rw, rh) => x.kwfex_z3e_rop3_blit_32(dv, ds32, sv, ds32, rw, rh, ROP_PAT, 0xF0)],
+        ]) {
+          const expR = callOracle(10, MW, MH, st32, st32, d32, src32, crects, rop3 === 0xF0 ? ROP_PAT : 0, 0, rop3, 0, neg, neg);
+          h.writeBytes(DST_VA, d32);
+          for (const [l, t, r, b] of crects) {
+            assert.equal(fn(d32Base + BigInt(t * ds32 + l * 4), s32Base + BigInt(t * ds32 + l * 4), r - l, b - t), 0);
+          }
+          assert.equal(sha256(h.readBytes(DST_VA, b32)), sha256(expR), `${profile} clip ${cname} ${mname} neg=${neg}`);
+        }
+        diffChecks += 9;
       }
     }
   }
@@ -738,7 +789,7 @@ const report = {
   schema: "kwfex.h3-upstream-dibdrv-differential.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18358660499,
+  pinnedZ3ArtifactId: 18358092394,
   wineOracleCommit: "db11d0fe6a169c457e23d007e20404643d067aa8",
   results,
 };

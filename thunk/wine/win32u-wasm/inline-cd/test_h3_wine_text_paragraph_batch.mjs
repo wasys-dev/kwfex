@@ -297,6 +297,8 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   }
   const batHits10 = Number(x.kwfex_inline_stats(8));
   assert.equal(Number(x.kwfex_inline_stats(9)), 0, `${profile} batch misses===0`);
+  assert.ok(batHits10 <= 120, `${profile} batchHits10=${batHits10} must be <= 120 (down from 1300!)`);
+  assert.ok(batHits10 * 10 <= indHits10, `${profile} batchHits10 (${batHits10}) must be >=10x below indHits10 (${indHits10})`);
 
   /* Mid-batch COW_RO=-5 recovery at glyph #32 */
   h.writeBytes(FB_VA, bgInit);
@@ -369,7 +371,7 @@ const report = {
   schema: "kwfex.h3-wine-text-paragraph-batch.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18358660499,
+  pinnedZ3ArtifactId: 18358092394,
   glyphs: GLYPHS,
   results,
 };
