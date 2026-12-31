@@ -8019,3 +8019,332 @@ int32_t portable_resumable_paeth_filter_guestva(
   *out_done_rows = h;
   return KWFEX_GVA_ST_OK;
 }
+
+/* ============================================================================
+ * FreeType+Pixman Text LTO + UTF-8->UTF-16LE SIMD128 + Atomic Command Ring
+ * (Z3_FREETYPE_LTO_UTF16_CMDRING_CHECK):
+ *   1. portable_glyph_bezier_raster_guestva /
+ *      portable_glyph_atlas_blend_rgba_guestva /
+ *      portable_freetype_pixman_text_lto_guestva (zero-copy private 1 KiB glyph!)
+ *   2. portable_utf8_to_utf16le_guestva (v128 16B->32B ASCII + full surrogates)
+ *   3. portable_atomic_cmd_ring_guestva (u32/u64 atomics, cmpxchg, rmw_add)
+ * ============================================================================ */
+static void z3_raster_glyph_32x32(uint8_t out[1024], uint32_t gid) {
+  int32_t p0x = 4 + (int32_t)((gid * 3u) & 7u);
+  int32_t p0y = 4 + (int32_t)((gid * 5u) & 7u);
+  int32_t p1x = 16 + (int32_t)((gid * 7u) % 12u) - 6;
+  int32_t p1y = 16 + (int32_t)((gid * 11u) % 12u) - 6;
+  int32_t p2x = 27 - (int32_t)((gid * 2u) & 7u);
+  int32_t p2y = 27 - (int32_t)((gid * 3u) & 7u);
+
+  int32_t bx[17], by[17];
+  for (int32_t s = 0; s <= 16; s++) {
+    int32_t u = 16 - s;
+    int32_t w0 = u * u;
+    int32_t w1 = 2 * u * s;
+    int32_t w2 = s * s;
+    bx[s] = (w0 * p0x + w1 * p1x + w2 * p2x + 128) >> 8;
+    by[s] = (w0 * p0y + w1 * p1y + w2 * p2y + 128) >> 8;
+  }
+  for (int32_t y = 0; y < 32; y++) {
+    for (int32_t x = 0; x < 32; x++) {
+      int32_t best = 9999;
+      for (int32_t s = 0; s <= 16; s++) {
+        int32_t dx = x - bx[s];
+        int32_t dy = y - by[s];
+        int32_t d2 = dx * dx + dy * dy;
+        if (d2 < best) best = d2;
+      }
+      int32_t cov = 255 - best * 10;
+      if (cov < 0) cov = 0;
+      out[y * 32 + x] = (uint8_t)cov;
+    }
+  }
+}
+
+static int32_t z3_blend_glyph_onto_fb(
+    uint64_t fb_va, int32_t fb_w, int32_t fb_h,
+    int32_t gx, int32_t gy, const uint8_t glyph[1024], uint32_t fg_rgba) {
+  uint32_t fr = fg_rgba & 0xffu;
+  uint32_t fg = (fg_rgba >> 8) & 0xffu;
+  uint32_t fb = (fg_rgba >> 16) & 0xffu;
+  uint32_t row_px[32];
+  for (int32_t r = 0; r < 32; r++) {
+    int32_t dy = gy + r;
+    if (dy < 0 || dy >= fb_h) continue;
+    int32_t x0 = gx < 0 ? 0 : gx;
+    int32_t x1 = (gx + 32) > fb_w ? fb_w : (gx + 32);
+    int32_t w = x1 - x0;
+    if (w <= 0) continue;
+    uint64_t row_va = fb_va + ((uint64_t)(uint32_t)dy * (uint64_t)(uint32_t)fb_w + (uint64_t)(uint32_t)x0) * 4u;
+    uint64_t ro = 0;
+    int32_t n = kwfex_raw_page_slice_write_span(row_va, w * 4, &ro);
+    if (n >= w * 4) {
+      kwfex_back_copy_b2p(row_px, ro, w * 4);
+    } else {
+      int32_t rc = gva_read_bytes_checked(row_va, (uint8_t *)row_px, w * 4);
+      if (rc != 0) return rc;
+    }
+    const uint8_t *gp = glyph + r * 32 + (x0 - gx);
+    for (int32_t x = 0; x < w; x++) {
+      uint32_t a = gp[x];
+      if (a == 0u) continue;
+      uint32_t inv = 255u - a;
+      uint32_t dst = row_px[x];
+      uint32_t dr = dst & 0xffu;
+      uint32_t dg = (dst >> 8) & 0xffu;
+      uint32_t db = (dst >> 16) & 0xffu;
+      uint32_t nr = (fr * a + dr * inv + 127u) / 255u;
+      uint32_t ng = (fg * a + dg * inv + 127u) / 255u;
+      uint32_t nb = (fb * a + db * inv + 127u) / 255u;
+      row_px[x] = nr | (ng << 8) | (nb << 16) | 0xff000000u;
+    }
+    if (n >= w * 4) {
+      kwfex_back_copy_p2b(ro, row_px, w * 4);
+    } else {
+      int32_t rc = gva_write_bytes_checked(row_va, (const uint8_t *)row_px, w * 4);
+      if (rc != 0) return rc;
+    }
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_glyph_bezier_raster_guestva(uint64_t atlas_va, int32_t n_glyphs) {
+  if (n_glyphs < 0 || n_glyphs > 256) return -KWFEX_GVA_ST_OVERFLOW;
+  if (n_glyphs == 0) return KWFEX_GVA_ST_OK;
+  int32_t pf = kwfex_raw_preflight_write_span(atlas_va, (uint64_t)(uint32_t)n_glyphs * 1024u);
+  if (pf != 0) return pf;
+  uint8_t glyph[1024];
+  for (int32_t g = 0; g < n_glyphs; g++) {
+    z3_raster_glyph_32x32(glyph, (uint32_t)g);
+    uint64_t g_va = atlas_va + (uint64_t)(uint32_t)g * 1024u;
+    uint64_t go = 0;
+    if (kwfex_raw_page_slice_write_span(g_va, 1024, &go) >= 1024) {
+      kwfex_back_copy_p2b(go, glyph, 1024);
+    } else {
+      int32_t rc = gva_write_bytes_checked(g_va, glyph, 1024);
+      if (rc != 0) return rc;
+    }
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_glyph_atlas_blend_rgba_guestva(
+    uint64_t fb_va, int32_t fb_w, int32_t fb_h,
+    uint64_t atlas_va, int32_t n_glyphs, uint32_t fg_rgba) {
+  if (fb_w <= 0 || fb_h <= 0 || n_glyphs < 0 || n_glyphs > 256) return -KWFEX_GVA_ST_OVERFLOW;
+  if (n_glyphs == 0) return KWFEX_GVA_ST_OK;
+  int32_t pf = kwfex_raw_preflight_write_span(fb_va, (uint64_t)(uint32_t)fb_w * (uint64_t)(uint32_t)fb_h * 4u);
+  if (pf != 0) return pf;
+  pf = kwfex_raw_preflight_read_span(atlas_va, (uint64_t)(uint32_t)n_glyphs * 1024u);
+  if (pf != 0) return pf;
+  uint8_t glyph[1024];
+  for (int32_t g = 0; g < n_glyphs; g++) {
+    uint64_t g_va = atlas_va + (uint64_t)(uint32_t)g * 1024u;
+    uint64_t go = 0;
+    if (kwfex_raw_page_slice_read_span(g_va, 1024, &go) >= 1024) {
+      kwfex_back_copy_b2p(glyph, go, 1024);
+    } else {
+      int32_t rc = gva_read_bytes_checked(g_va, glyph, 1024);
+      if (rc != 0) return rc;
+    }
+    int32_t gx = (g & 7) * 32;
+    int32_t gy = ((g >> 3) & 3) * 32;
+    int32_t rc = z3_blend_glyph_onto_fb(fb_va, fb_w, fb_h, gx, gy, glyph, fg_rgba);
+    if (rc != 0) return rc;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_freetype_pixman_text_lto_guestva(
+    uint64_t fb_va, int32_t fb_w, int32_t fb_h,
+    int32_t n_glyphs, uint32_t fg_rgba) {
+  if (fb_w <= 0 || fb_h <= 0 || n_glyphs < 0 || n_glyphs > 256) return -KWFEX_GVA_ST_OVERFLOW;
+  if (n_glyphs == 0) return KWFEX_GVA_ST_OK;
+  int32_t pf = kwfex_raw_preflight_write_span(fb_va, (uint64_t)(uint32_t)fb_w * (uint64_t)(uint32_t)fb_h * 4u);
+  if (pf != 0) return pf;
+  /* Zero-copy 1 KiB private L1 glyph buffer (0 B GuestVA atlas traffic!). */
+  uint8_t glyph[1024];
+  for (int32_t g = 0; g < n_glyphs; g++) {
+    z3_raster_glyph_32x32(glyph, (uint32_t)g);
+    int32_t gx = (g & 7) * 32;
+    int32_t gy = ((g >> 3) & 3) * 32;
+    int32_t rc = z3_blend_glyph_onto_fb(fb_va, fb_w, fb_h, gx, gy, glyph, fg_rgba);
+    if (rc != 0) return rc;
+  }
+  return KWFEX_GVA_ST_OK;
+}
+
+static int32_t z3_u16_write_checked(uint64_t dst_va, uint32_t u16) {
+  uint8_t b2[2] = { (uint8_t)(u16 & 0xffu), (uint8_t)((u16 >> 8) & 0xffu) };
+  return gva_write_bytes_checked(dst_va, b2, 2);
+}
+
+int32_t portable_utf8_to_utf16le_guestva(
+    uint64_t dst_va, int32_t dst_cap_units,
+    uint64_t src_va, int32_t src_len,
+    int32_t *out_units) {
+  if (dst_cap_units < 0 || src_len < 0 || out_units == 0) return -KWFEX_GVA_ST_OVERFLOW;
+  if (dst_cap_units > 0) {
+    int32_t pf = kwfex_raw_preflight_write_span(dst_va, (uint64_t)(uint32_t)dst_cap_units * 2u);
+    if (pf != 0) return pf;
+  }
+  if (src_len > 0) {
+    int32_t pf = kwfex_raw_preflight_read_span(src_va, (uint64_t)(uint32_t)src_len);
+    if (pf != 0) return pf;
+  }
+
+  int32_t s_pos = 0, d_pos = 0;
+  uint64_t s_off = 0, d_off = 0;
+  int32_t s_rem = 0, d_rem = 0;
+
+  while (s_pos < src_len) {
+    if (s_rem < 16) {
+      int32_t ns = kwfex_raw_page_slice_read_span(src_va + (uint64_t)(uint32_t)s_pos, src_len - s_pos, &s_off);
+      if (ns <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+      s_rem = ns;
+    }
+    if (d_rem < 32 && d_pos < dst_cap_units) {
+      int32_t nd = kwfex_raw_page_slice_write_span(dst_va + (uint64_t)(uint32_t)d_pos * 2u, (dst_cap_units - d_pos) * 2, &d_off);
+      if (nd <= 0) return -KWFEX_GVA_ST_COW_RO;
+      d_rem = nd;
+    }
+#ifdef __wasm_simd128__
+    if (s_rem >= 16 && d_rem >= 32 && (src_len - s_pos) >= 16 && (dst_cap_units - d_pos) >= 16) {
+      v128_t v = kwfex_back_load_v128(s_off);
+      if (wasm_i8x16_bitmask(v) == 0) {
+        kwfex_back_store_v128(d_off, wasm_u16x8_extend_low_u8x16(v));
+        kwfex_back_store_v128(d_off + 16u, wasm_u16x8_extend_high_u8x16(v));
+        s_off += 16u; s_rem -= 16; s_pos += 16;
+        d_off += 32u; d_rem -= 32; d_pos += 16;
+        continue;
+      }
+    }
+#endif
+    uint32_t b0 = kwfex_back_load_u8(s_off);
+    if (b0 < 0x80u) {
+      if (d_pos >= dst_cap_units) return -KWFEX_GVA_ST_OVERFLOW;
+      if (d_rem >= 2) {
+        kwfex_back_store_u16(d_off, b0);
+        d_off += 2u; d_rem -= 2;
+      } else {
+        int32_t rc = z3_u16_write_checked(dst_va + (uint64_t)(uint32_t)d_pos * 2u, b0);
+        if (rc != 0) return rc;
+        d_rem = 0;
+      }
+      s_off += 1u; s_rem -= 1; s_pos += 1; d_pos += 1;
+      continue;
+    }
+    /* Multi-byte UTF-8 via safe checked reads (handles +4095 page boundaries cleanly). */
+    uint8_t mb[4] = { (uint8_t)b0, 0u, 0u, 0u };
+    int32_t avail = (src_len - s_pos) < 4 ? (src_len - s_pos) : 4;
+    if (avail > 1) {
+      int32_t rc = gva_read_bytes_checked(src_va + (uint64_t)(uint32_t)s_pos, mb, avail);
+      if (rc != 0) return rc;
+    }
+    uint32_t cp = 0xfffdu;
+    int32_t adv = 1;
+    if (b0 >= 0xc2u && b0 <= 0xdfu && avail >= 2 && (mb[1] & 0xc0u) == 0x80u) {
+      cp = ((b0 & 0x1fu) << 6) | (mb[1] & 0x3fu);
+      adv = 2;
+    } else if (b0 >= 0xe0u && b0 <= 0xefu && avail >= 3 &&
+               (mb[1] & 0xc0u) == 0x80u && (mb[2] & 0xc0u) == 0x80u) {
+      uint32_t c = ((b0 & 0x0fu) << 12) | (((uint32_t)mb[1] & 0x3fu) << 6) | (mb[2] & 0x3fu);
+      if (c >= 0x800u && !(c >= 0xd800u && c <= 0xdfffu)) { cp = c; adv = 3; }
+    } else if (b0 >= 0xf0u && b0 <= 0xf4u && avail >= 4 &&
+               (mb[1] & 0xc0u) == 0x80u && (mb[2] & 0xc0u) == 0x80u && (mb[3] & 0xc0u) == 0x80u) {
+      uint32_t c = ((b0 & 0x07u) << 18) | (((uint32_t)mb[1] & 0x3fu) << 12) |
+                   (((uint32_t)mb[2] & 0x3fu) << 6) | (mb[3] & 0x3fu);
+      if (c >= 0x10000u && c <= 0x10ffffu) { cp = c; adv = 4; }
+    }
+    if (cp <= 0xffffu) {
+      if (d_pos >= dst_cap_units) return -KWFEX_GVA_ST_OVERFLOW;
+      int32_t rc = z3_u16_write_checked(dst_va + (uint64_t)(uint32_t)d_pos * 2u, cp);
+      if (rc != 0) return rc;
+      d_pos += 1;
+    } else {
+      if (d_pos + 2 > dst_cap_units) return -KWFEX_GVA_ST_OVERFLOW;
+      uint32_t u = cp - 0x10000u;
+      int32_t rc;
+      if ((rc = z3_u16_write_checked(dst_va + (uint64_t)(uint32_t)d_pos * 2u, 0xd800u + (u >> 10))) != 0 ||
+          (rc = z3_u16_write_checked(dst_va + (uint64_t)(uint32_t)(d_pos + 1) * 2u, 0xdc00u + (u & 0x3ffu))) != 0) {
+        return rc;
+      }
+      d_pos += 2;
+    }
+    s_pos += adv;
+    s_rem = 0;
+    d_rem = 0;
+  }
+  *out_units = d_pos;
+  return KWFEX_GVA_ST_OK;
+}
+
+int32_t portable_atomic_cmd_ring_guestva(
+    uint64_t ring_va, uint32_t cap,
+    uint64_t tx_va, int32_t count,
+    uint64_t *out_checksum, uint32_t *out_wraps) {
+  if ((ring_va & 7u) != 0u || (tx_va & 7u) != 0u) return -KWFEX_GVA_ST_OVERFLOW;
+  if (cap < 2u || cap > 64u || (cap & (cap - 1u)) != 0u || count < 0 ||
+      out_checksum == 0 || out_wraps == 0) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  uint64_t ring_bytes = 24u + (uint64_t)cap * 8u;
+  int32_t pf = kwfex_raw_preflight_write_span(ring_va, ring_bytes);
+  if (pf != 0) return pf;
+  if (count > 0) {
+    pf = kwfex_raw_preflight_read_span(tx_va, (uint64_t)(uint32_t)count * 8u);
+    if (pf != 0) return pf;
+  }
+
+  int32_t rc;
+  if ((rc = kwfex_gva_atomic_store_u32(ring_va + 0u, 0u)) != 0 ||
+      (rc = kwfex_gva_atomic_store_u32(ring_va + 4u, 0u)) != 0 ||
+      (rc = kwfex_gva_atomic_store_u64(ring_va + 8u, 0u)) != 0 ||
+      (rc = kwfex_gva_atomic_store_u32(ring_va + 16u, 0u)) != 0 ||
+      (rc = kwfex_gva_atomic_store_u32(ring_va + 20u, 0u)) != 0) return rc;
+
+  uint32_t mask = cap - 1u, head = 0u, tail = 0u, tmp32 = 0u;
+  uint64_t tmp64 = 0u, slots = ring_va + 24u;
+  int32_t tx_idx = 0, rx_idx = 0;
+
+  for (int32_t i = 0; i < count; i++) {
+    if ((rc = kwfex_gva_atomic_load_u32(ring_va + 0u, &head)) != 0 ||
+        (rc = kwfex_gva_atomic_load_u32(ring_va + 4u, &tail)) != 0) return rc;
+    if (head - tail >= cap) {
+      if ((rc = kwfex_gva_atomic_rmw_add_u32(ring_va + 20u, 1u, &tmp32)) != 0) return rc;
+    } else {
+      uint64_t cmd = 0u;
+      if ((rc = kwfex_gva_atomic_load_u64(tx_va + (uint64_t)(uint32_t)tx_idx * 8u, &cmd)) != 0) return rc;
+      uint64_t slot_va = slots + (uint64_t)(head & mask) * 8u;
+      if ((rc = kwfex_gva_atomic_store_u64(slot_va, cmd)) != 0 ||
+          (rc = kwfex_gva_atomic_cmpxchg_u32(ring_va + 0u, head, head + 1u, &tmp32)) != 0) return rc;
+      if (((head + 1u) & mask) == 0u) {
+        if ((rc = kwfex_gva_atomic_rmw_add_u32(ring_va + 16u, 1u, &tmp32)) != 0) return rc;
+      }
+      tx_idx++;
+    }
+    if ((rc = kwfex_gva_atomic_load_u32(ring_va + 0u, &head)) != 0 ||
+        (rc = kwfex_gva_atomic_load_u32(ring_va + 4u, &tail)) != 0) return rc;
+    if (head > tail) {
+      uint64_t cmd = 0u;
+      uint64_t slot_va = slots + (uint64_t)(tail & mask) * 8u;
+      if ((rc = kwfex_gva_atomic_load_u64(slot_va, &cmd)) != 0 ||
+          (rc = kwfex_gva_atomic_rmw_add_u64(ring_va + 8u, cmd, &tmp64)) != 0 ||
+          (rc = kwfex_gva_atomic_cmpxchg_u32(ring_va + 4u, tail, tail + 1u, &tmp32)) != 0) return rc;
+      rx_idx++;
+    }
+  }
+  while (rx_idx < tx_idx) {
+    if ((rc = kwfex_gva_atomic_load_u32(ring_va + 4u, &tail)) != 0) return rc;
+    uint64_t cmd = 0u;
+    uint64_t slot_va = slots + (uint64_t)(tail & mask) * 8u;
+    if ((rc = kwfex_gva_atomic_load_u64(slot_va, &cmd)) != 0 ||
+        (rc = kwfex_gva_atomic_rmw_add_u64(ring_va + 8u, cmd, &tmp64)) != 0 ||
+        (rc = kwfex_gva_atomic_cmpxchg_u32(ring_va + 4u, tail, tail + 1u, &tmp32)) != 0) return rc;
+    rx_idx++;
+  }
+  if ((rc = kwfex_gva_atomic_load_u64(ring_va + 8u, out_checksum)) != 0 ||
+      (rc = kwfex_gva_atomic_load_u32(ring_va + 16u, out_wraps)) != 0) return rc;
+  return KWFEX_GVA_ST_OK;
+}

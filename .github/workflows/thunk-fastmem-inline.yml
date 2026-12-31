@@ -318,6 +318,11 @@ jobs:
             --export=portable_resumable_copy_xor_guestva \
             --export=portable_resumable_crc32c_guestva \
             --export=portable_resumable_paeth_filter_guestva \
+            --export=portable_glyph_bezier_raster_guestva \
+            --export=portable_glyph_atlas_blend_rgba_guestva \
+            --export=portable_freetype_pixman_text_lto_guestva \
+            --export=portable_utf8_to_utf16le_guestva \
+            --export=portable_atomic_cmd_ring_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -546,6 +551,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/safepoint-cancel-resume-report.json | tee out/safepoint-cancel-resume-summary.txt
           cat out/safepoint-cancel-resume-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_freetype_lto_utf16_cmdring.mjs
+          node thunk/fastmem-fex/inline/test_freetype_lto_utf16_cmdring.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/freetype-lto-utf16-cmdring-report.json | tee out/freetype-lto-utf16-cmdring-summary.txt
+          cat out/freetype-lto-utf16-cmdring-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
