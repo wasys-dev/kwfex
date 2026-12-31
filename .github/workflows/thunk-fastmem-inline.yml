@@ -348,6 +348,9 @@ jobs:
             --export=portable_iovec_gather_crc32_guestva \
             --export=portable_lz4_xxh32_lto_guestva \
             --export=portable_audio_ring_mixer_v128_guestva \
+            --export=portable_dxt1_decode_rgba_guestva \
+            --export=portable_skin_vertices_v128_guestva \
+            --export=portable_dbpage_crc32c_varint_search_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -641,6 +644,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/iovec-lz4-audio-mixer-lto-report.json | tee out/iovec-lz4-audio-mixer-lto-summary.txt
           cat out/iovec-lz4-audio-mixer-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_dxt1_skinning_sqlite_crc32c_lto.mjs
+          node thunk/fastmem-fex/inline/test_dxt1_skinning_sqlite_crc32c_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/dxt1-skinning-sqlite-crc32c-lto-report.json | tee out/dxt1-skinning-sqlite-crc32c-lto-summary.txt
+          cat out/dxt1-skinning-sqlite-crc32c-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
