@@ -9272,11 +9272,15 @@ __attribute__((visibility("default")))
 int32_t kwfex_z3e_dibdrv_dispatch_batch_v2(
     uint64_t descs_va, uint32_t count, uint64_t out_done_va) {
   if (count > 16777215u) return KWFEX_Z3E_RC_EINVAL;
+  uint64_t done_back_off = 0u;
+  int32_t done_fast = 0;
   if (out_done_va != 0u) {
     const int32_t oprc = gva_preflight_write_span(out_done_va, 4u);
     if (oprc < 0) return oprc;
+    if (gva_ps_write_span(out_done_va, 4, &done_back_off) >= 4) done_fast = 1;
   }
   if (count == 0u) {
+    if (done_fast) { back_store_u32(done_back_off, 0u); return 0; }
     return dibdrv_write_done_u32(out_done_va, 0u);
   }
   const uint64_t total_bytes = (uint64_t)count * UINT64_C(128);
@@ -9296,14 +9300,17 @@ int32_t kwfex_z3e_dibdrv_dispatch_batch_v2(
   for (uint32_t i = 0u; i < count; ++i) {
     const int32_t rrc = dibdrv_read_desc_v2(&desc_sc, descs_va + (uint64_t)i * UINT64_C(128), buf);
     if (rrc != 0) {
+      if (done_fast) { back_store_u32(done_back_off, i); return rrc; }
       const int32_t wrc = dibdrv_write_done_u32(out_done_va, i);
       return (wrc < 0) ? wrc : rrc;
     }
     const int32_t rc = dibdrv_dispatch_one_v2(buf);
     if (rc != 0) {
+      if (done_fast) { back_store_u32(done_back_off, i); return rc; }
       const int32_t wrc = dibdrv_write_done_u32(out_done_va, i);
       return (wrc < 0) ? wrc : rc;
     }
   }
+  if (done_fast) { back_store_u32(done_back_off, count); return 0; }
   return dibdrv_write_done_u32(out_done_va, count);
 }
