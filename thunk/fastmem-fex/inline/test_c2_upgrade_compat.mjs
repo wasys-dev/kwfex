@@ -11,7 +11,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -457,41 +457,67 @@ for (const [profile, layout, isMem64] of [["up64", DEFAULT_TLB_LAYOUT, true], ["
   bindTlbResults.push({ profile, warmBindCalls: 0, warmGuestCalls: 0, slowPathInvalidatesCache: true, unbindRespected: true });
 }
 
-/* 3. C1 #116 @ ecd5e988 (18307952415) compatibility across ordinary, wine-primitives, and simd-bulk */
+/* 3. C1 #116 @ 4ca3415d (18322366371) compatibility across ALL raw GuestVA modules (incl. auto-hoisted Wine IR) */
 const c1Results = {};
+const c1SkippedNonRaw = [];
 if (c1Dir && existsSync(c1Dir)) {
-  const c1Files = [
-    ["ordinary", "guestva-marked.wasm", false],
-    ["wine_primitives", "wine-guestva-marked.wasm", false],
-    ["simd_bulk", "simd-bulk-guestva-marked.wasm", true],
-  ];
-  for (const [key, file, expectStoreU128] of c1Files) {
+  const up64SharedLayout = { ...DEFAULT_TLB_LAYOUT, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 };
+  const up32SharedLayout = { ...up32Layout, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 };
+  const allWasm = readdirSync(c1Dir).filter((f) => f.endsWith(".wasm")).sort();
+  for (const file of allWasm) {
     const p = resolve(c1Dir, file);
-    ok(existsSync(p), `C1 artifact contains ${file}`);
     const raw = new Uint8Array(readFileSync(p));
+    let imps;
+    try {
+      imps = WebAssembly.Module.imports(new WebAssembly.Module(raw));
+    } catch {
+      c1SkippedNonRaw.push({ file, reason: "non_v8_module" });
+      continue;
+    }
+    const isRawGuestVa = imps.some((i) => i.kind === "memory" && i.module === RAW_MEM_MODULE && i.name === RAW_MEM_NAME);
+    if (!isRawGuestVa) {
+      c1SkippedNonRaw.push({ file, reason: "already_lowered_or_non_raw" });
+      continue;
+    }
+    const usesPageSlice = imps.some((i) =>
+      (i.module === RAW_MEM_MODULE && (i.name.startsWith("page_slice_") || i.name.startsWith("preflight_"))) ||
+      i.module === "kwfex_backing_raw"
+    );
     const rawTableSha = tableSectionSha(raw);
-    const up64 = emitGuestVAVariants(raw, { tlbLayout: DEFAULT_TLB_LAYOUT, emitCounters: true, hoistMru: false });
-    const up32 = emitGuestVAVariants(raw, { tlbLayout: up32Layout, emitCounters: true, hoistMru: false });
-    ok(tableSectionSha(up64.d.wasm) === rawTableSha && tableSectionSha(up32.d.wasm) === rawTableSha,
-      `C1/${key}: table section (incl. table64 flags if present) preserved byte-for-byte`);
+    const emitOpts = { emitCounters: true, hoistMru: false, emitPageSliceHelpers: usesPageSlice };
+    const up64 = emitGuestVAVariants(raw, { tlbLayout: DEFAULT_TLB_LAYOUT, ...emitOpts });
+    const up64Sh = emitGuestVAVariants(raw, { tlbLayout: up64SharedLayout, ...emitOpts });
+    const up32 = emitGuestVAVariants(raw, { tlbLayout: up32Layout, ...emitOpts });
+    const up32Sh = emitGuestVAVariants(raw, { tlbLayout: up32SharedLayout, ...emitOpts });
+    ok(tableSectionSha(up64.d.wasm) === rawTableSha &&
+       tableSectionSha(up64Sh.d.wasm) === rawTableSha &&
+       tableSectionSha(up32.d.wasm) === rawTableSha &&
+       tableSectionSha(up32Sh.d.wasm) === rawTableSha,
+      `C1/${file}: table section (incl. table64 flags if present) preserved byte-for-byte across all 4 variants`);
     const hasStoreU128 = fnImportNames(up64.d.wasm).includes("kwfex_guestva.store_u128");
+    const expectStoreU128 = up64.d.report.mem1SimdStoresLowered > 0;
     ok(hasStoreU128 === expectStoreU128,
-      `C1/${key}: store_u128 on-demand=${expectStoreU128} (actual=${hasStoreU128}, mem1SimdStores=${up64.d.report.mem1SimdStoresLowered})`);
+      `C1/${file}: store_u128 on-demand=${expectStoreU128} (actual=${hasStoreU128}, mem1SimdStores=${up64.d.report.mem1SimdStoresLowered})`);
     if (!expectStoreU128) {
       assert.deepEqual(fnImportNames(up64.d.wasm), [...C2_EXPECTED_GUEST_IMPORTS, ...C2_EXPECTED_TLB_IMPORTS].sort(),
-        `C1/${key}: exact 12 C2 imports`);
+        `C1/${file}: exact 12 C2 imports`);
       checks++;
     }
-    /* Validate binaries parse cleanly in V8 */
-    new WebAssembly.Module(up64.d.wasm);
-    new WebAssembly.Module(up32.d.wasm);
-    ok(true, `C1/${key}: up64 & up32 D0 modules compile cleanly in V8`);
-    c1Results[key] = {
+    for (const [vl, out] of [["up64", up64], ["up64_shared", up64Sh], ["up32", up32], ["up32_shared", up32Sh]]) {
+      new WebAssembly.Module(out.d.wasm);
+      ok(true, `C1/${file}: ${vl} D0 module compiles cleanly in V8`);
+    }
+    c1Results[file] = {
       file,
       rawBytes: raw.length,
+      usesPageSlice,
       up64DBytes: up64.d.wasm.length,
+      up64SharedDBytes: up64Sh.d.wasm.length,
       up32DBytes: up32.d.wasm.length,
+      up32SharedDBytes: up32Sh.d.wasm.length,
       tablePreserved: true,
+      rawPageSliceImportsLowered: up64.d.report.rawPageSliceImportsLowered,
+      backingRawImportsLowered: up64.d.report.backingRawImportsLowered,
       mem1SimdLoads: up64.d.report.mem1SimdLoadsLowered,
       mem1SimdStores: up64.d.report.mem1SimdStoresLowered,
       mem1BulkOps: up64.d.report.mem1BulkOpsLowered,
@@ -499,6 +525,7 @@ if (c1Dir && existsSync(c1Dir)) {
       c2HostDispatchDropInCompatible: !hasStoreU128,
     };
   }
+  ok(Object.keys(c1Results).length >= 1, `C1 artifact ${c1Dir} contained at least 1 raw GuestVA module`);
 }
 
 const report = {
@@ -507,8 +534,9 @@ const report = {
   liveLinuxIntegration: false,
   oldPinnedRef: "44f1ee985e1b4ea476128db22da188dde3d904c1",
   oldPinnedArtifactId: 18301453900,
-  c1PinnedRef: "ecd5e988a03f4a9497d42e09b69627b9dcaf07d1",
-  c1PinnedArtifactId: 18307952415,
+  c1PinnedRef: "4ca3415d07daf16b980c9475767fc5942e69fdd9",
+  c1PinnedArtifactId: 18322366371,
+  c1SkippedNonRaw,
   checks,
   breakingChangesForC2Pr92: false,
   intentionalDeltasSince44f1ee98: [

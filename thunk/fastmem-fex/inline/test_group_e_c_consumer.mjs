@@ -3,7 +3,7 @@
 /*
  * End-to-end test for real Clang-compiled C (-target wasm32 -O2 -msimd128)
  * consuming kwfex_guestva_raw.page_slice_{read,write,rw,rw3} AND in-place lowered
- * kwfex_backing_raw.{load_u32,store_u32,load_v128,store_v128,copy_b2b,copy_b2p,copy_p2b,fill_b,fill_u32}
+ * kwfex_backing_raw.{load_u32,store_u32,load_f32,store_f32,load_f64,store_f64,load_v128,store_v128,copy_b2b,copy_b2p,copy_p2b,fill_b,fill_u32}
  * across UP64, UP64_SHARED, UP32, and UP32_SHARED.
  *
  * Strictly labeled: generated_code_and_mock_tlb_parity_only (liveLinuxIntegration: false).
@@ -174,6 +174,27 @@ const expFillU32 = new Uint8Array(5 * 4096);
 }
 const expFillU32Hash = sha256Hex(expFillU32);
 
+const srcF32Buf = new Uint8Array(5 * 4096);
+const expF32Buf = new Uint8Array(5 * 4096);
+const srcF64Buf = new Uint8Array(5 * 4096);
+const expF64Buf = new Uint8Array(5 * 4096);
+{
+  const dvS32 = new DataView(srcF32Buf.buffer), dvE32 = new DataView(expF32Buf.buffer);
+  const dvS64 = new DataView(srcF64Buf.buffer), dvE64 = new DataView(expF64Buf.buffer);
+  for (let i = 0; i < 5 * 1024; i++) {
+    const v = ((i & 63) - 32) * 0.25;
+    dvS32.setFloat32(i * 4, v, true);
+    dvE32.setFloat32(i * 4, v * 1.5 - 0.25, true);
+  }
+  for (let i = 0; i < 5 * 512; i++) {
+    const v = ((i & 127) - 64) * 0.125;
+    dvS64.setFloat64(i * 8, v, true);
+    dvE64.setFloat64(i * 8, v * 1.5 - 0.25, true);
+  }
+}
+const expF32Hash = sha256Hex(expF32Buf);
+const expF64Hash = sha256Hex(expF64Buf);
+
 const variants = [
   ["up64", { ...DEFAULT_TLB_LAYOUT }, true, false, null],
   ["up64_shared", { ...DEFAULT_TLB_LAYOUT, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, true, true, 128],
@@ -185,7 +206,7 @@ const summary = {};
 for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const { c, d } = emitGuestVAVariants(rawBytes, { tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true });
   ok(d.report.rawPageSliceImportsLowered === 4, `${label}: lowered all 4 page_slice_* imports (incl. rw3)`);
-  ok(d.report.backingRawImportsLowered === 9 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 9 kwfex_backing_raw.* imports inline (incl. copy_b2p/copy_p2b/fill_u32)`);
+  ok(d.report.backingRawImportsLowered === 13 && d.report.backingRawCallsLowered > 0, `${label}: lowered all 13 kwfex_backing_raw.* imports inline (incl. f32/f64/copy_b2p/copy_p2b/fill_u32)`);
   ok(d.report.verification.backingDirectSimdLoads >= 1 &&
      d.report.verification.backingDirectSimdStores >= 6 &&
      d.report.verification.backingDirectBulkOps >= 4,
@@ -350,6 +371,34 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      host.readPages(vaCow, 1).every((b) => b === 0xee),
     `${label}: c_group_e_stream_xor_v128 rejects alias overlap, code_flag, and COW_RO with 0 bytes mutated`);
 
+  /* 3c. Real Clang-compiled Group E FP32/FP64 backing ops (load/store f32 & f64) */
+  const vaF32 = 0x80_0008_0000n;
+  const vaF64 = 0x80_0009_0000n;
+  for (let p = 0; p < 5; p++) {
+    host.mapPage(vaF32 + BigInt(p) * PAGE_SIZE, { write: false, init: srcF32Buf.subarray(p * 4096, (p + 1) * 4096) });
+    host.mapPage(vaF64 + BigInt(p) * PAGE_SIZE, { write: false, init: srcF64Buf.subarray(p * 4096, (p + 1) * 4096) });
+  }
+  host.resetCounters();
+  ok(inst.exports.c_group_e_scale_add_f32(vaDst, vaF32, 1.5, -0.25, 5 * 1024) === 0 &&
+     host.cCalls.loads === 0 && host.cCalls.stores === 0 &&
+     sha256Hex(host.readPages(vaDst, 5)) === expF32Hash,
+    `${label}: c_group_e_scale_add_f32 exact 5-page IEEE-754 parity with 0 C calls`);
+  host.resetCounters();
+  ok(inst.exports.c_group_e_scale_add_f64(vaDst, vaF64, 1.5, -0.25, 5 * 512) === 0 &&
+     host.cCalls.loads === 0 && host.cCalls.stores === 0 &&
+     sha256Hex(host.readPages(vaDst, 5)) === expF64Hash,
+    `${label}: c_group_e_scale_add_f64 exact 5-page IEEE-754 parity with 0 C calls`);
+  ok(inst.exports.c_group_e_scale_add_f32(vaAliasDst + 64n, vaAliasSrc + 80n, 1.5, -0.25, 8) > 0 &&
+     inst.exports.c_group_e_scale_add_f32(vaCode + 32n, vaF32 + 32n, 1.5, -0.25, 8) > 0 &&
+     inst.exports.c_group_e_scale_add_f32(vaCow, vaF32, 1.5, -0.25, 8) > 0 &&
+     inst.exports.c_group_e_scale_add_f64(vaAliasDst + 64n, vaAliasSrc + 80n, 1.5, -0.25, 4) > 0 &&
+     inst.exports.c_group_e_scale_add_f64(vaCode + 32n, vaF64 + 32n, 1.5, -0.25, 4) > 0 &&
+     inst.exports.c_group_e_scale_add_f64(vaCow, vaF64, 1.5, -0.25, 4) > 0 &&
+     host.readPages(vaAliasDst, 1).every((b) => b === 0xaa) &&
+     host.readPages(vaCode, 1).every((b) => b === 0x77) &&
+     host.readPages(vaCow, 1).every((b) => b === 0xee),
+    `${label}: scale_add_f32/f64 reject alias, code_flag, and COW_RO with 0 bytes mutated`);
+
   /* 4. Unaligned mid-page start + cross-page split */
   const nSplit = inst.exports.test_ps_rw(vaDst + 4000n, vaSrc + 13n, 512, OUT_OFF);
   ok(nSplit === 96 &&
@@ -389,8 +438,10 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
      inst.exports.c_group_e_copy_xor_u32(vaDst, vaSrc, 16) > 0 &&
      inst.exports.c_group_e_copy_b2b(vaDst, vaSrc, 64) > 0 &&
      inst.exports.c_group_e_fill_b(vaDst, 0x11, 64) > 0 &&
-     inst.exports.c_group_e_fill_u32(vaDst, 0x11223344, 16) > 0,
-    `${label}: unbound tlb_valid=0 rejects read/write/rw/copy_xor/copy_b2b/fill_b/fill_u32`);
+     inst.exports.c_group_e_fill_u32(vaDst, 0x11223344, 16) > 0 &&
+     inst.exports.c_group_e_scale_add_f32(vaDst, vaF32, 1.5, -0.25, 8) > 0 &&
+     inst.exports.c_group_e_scale_add_f64(vaDst, vaF64, 1.5, -0.25, 4) > 0,
+    `${label}: unbound tlb_valid=0 rejects read/write/rw/copy_xor/copy_b2b/fill_b/fill_u32/f32/f64`);
   host.tlbValid = 1;
 
   /* 9. Companion Clang -O2 -msimd128 private-memory XOR */

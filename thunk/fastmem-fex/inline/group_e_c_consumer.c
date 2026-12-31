@@ -49,6 +49,18 @@ extern void back_fill_b(uint64_t dst_off, int32_t byte_val, int32_t len);
 __attribute__((import_module("kwfex_backing_raw"), import_name("fill_u32")))
 extern void back_fill_u32(uint64_t dst_off, uint32_t val, int32_t count_u32);
 
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_f32")))
+extern float back_load_f32(uint64_t off);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("store_f32")))
+extern void back_store_f32(uint64_t off, float val);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("load_f64")))
+extern double back_load_f64(uint64_t off);
+
+__attribute__((import_module("kwfex_backing_raw"), import_name("store_f64")))
+extern void back_store_f64(uint64_t off, double val);
+
 __attribute__((export_name("test_ps_read")))
 int32_t test_ps_read(uint64_t va, int32_t max_bytes, uint64_t *out_off) {
     return gva_ps_read(va, max_bytes, out_off);
@@ -332,6 +344,46 @@ int32_t c_group_e_fill_u32(uint64_t dst_va, uint32_t color, int32_t n_u32) {
         int32_t chunk_b = chunk_px << 2;
         dst_va += (uint64_t)(uint32_t)chunk_b;
         rem -= chunk_b;
+    }
+    return 0;
+}
+
+__attribute__((export_name("c_group_e_scale_add_f32")))
+int32_t c_group_e_scale_add_f32(uint64_t dst_va, uint64_t src_va, float scale, float bias, int32_t n_f32) {
+    int32_t rem = n_f32 * 4;
+    while (rem > 0) {
+        uint64_t offs[2];
+        int32_t n = gva_ps_rw(dst_va, src_va, rem, offs);
+        if (n < 4) return 1;
+        uint64_t d = offs[0];
+        uint64_t s = offs[1];
+        int32_t chunk = n & ~3;
+        for (int32_t i = 0; i < chunk; i += 4) {
+            back_store_f32(d + (uint64_t)i, back_load_f32(s + (uint64_t)i) * scale + bias);
+        }
+        dst_va += (uint64_t)(uint32_t)chunk;
+        src_va += (uint64_t)(uint32_t)chunk;
+        rem -= chunk;
+    }
+    return 0;
+}
+
+__attribute__((export_name("c_group_e_scale_add_f64")))
+int32_t c_group_e_scale_add_f64(uint64_t dst_va, uint64_t src_va, double scale, double bias, int32_t n_f64) {
+    int32_t rem = n_f64 * 8;
+    while (rem > 0) {
+        uint64_t offs[2];
+        int32_t n = gva_ps_rw(dst_va, src_va, rem, offs);
+        if (n < 8) return 1;
+        uint64_t d = offs[0];
+        uint64_t s = offs[1];
+        int32_t chunk = n & ~7;
+        for (int32_t i = 0; i < chunk; i += 8) {
+            back_store_f64(d + (uint64_t)i, back_load_f64(s + (uint64_t)i) * scale + bias);
+        }
+        dst_va += (uint64_t)(uint32_t)chunk;
+        src_va += (uint64_t)(uint32_t)chunk;
+        rem -= chunk;
     }
     return 0;
 }

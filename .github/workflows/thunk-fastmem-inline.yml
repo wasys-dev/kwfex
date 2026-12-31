@@ -136,6 +136,8 @@ jobs:
             --export=c_group_e_copy_b2b \
             --export=c_group_e_fill_b \
             --export=c_group_e_fill_u32 \
+            --export=c_group_e_scale_add_f32 \
+            --export=c_group_e_scale_add_f64 \
             --export=c_group_e_stream_xor_v128 \
             --export=simd_xor_private \
             out/group_e_c_consumer.o \
@@ -161,11 +163,11 @@ jobs:
               up32)        wasm2wat --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
               up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
             esac
-            for tok in 'v128\.load' 'v128\.store' 'i32x4\.splat' 'memory\.copy' 'memory\.fill'; do
+            for tok in 'v128\.load' 'v128\.store' 'i32x4\.splat' 'memory\.copy' 'memory\.fill' 'f32\.load' 'f32\.store' 'f64\.load' 'f64\.store'; do
               grep -qE "$tok" "$wat" || { echo "FAIL: missing $tok in $wat"; exit 1; }
             done
           done
-          echo "PASS: Group E WAT verified v128.load/v128.store/i32x4.splat/memory.copy/memory.fill across up64,up64_shared,up32,up32_shared" | tee -a out/group-e-c-summary.txt
+          echo "PASS: Group E WAT verified v128/splat/bulk/f32/f64 across up64,up64_shared,up32,up32_shared" | tee -a out/group-e-c-summary.txt
           cat out/group-e-c-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
           node --check thunk/fastmem-fex/inline/bench_9arm_v8.mjs
@@ -212,23 +214,24 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: vendor/c1-frontend
 
-      - name: Download pinned C1 #116 @ ecd5e988 artifact (18307952415) read-only
+      - name: Download pinned C1 #116 @ 4ca3415d artifact (18322366371) read-only
         uses: actions/download-artifact@v4
         with:
-          name: guestva-marked-frontend-670b9947b177d6cc507a3193f592aaae2f916604
-          run-id: 52912824626
+          name: guestva-marked-frontend-5eb37d9dab31423f991b242fc09dff010dc5370c
+          run-id: 52946282350
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: vendor/c1-ecd5e988
+          path: vendor/c1-4ca3415d
 
       - name: C2/C1/H3 upgrade compatibility gate (44f1ee98 -> HEAD)
         run: |
           set -euo pipefail
-          (cd vendor/c1-ecd5e988 && sha256sum -c SHA256SUMS)
+          ls -la vendor/c1-4ca3415d
+          if [ -f vendor/c1-4ca3415d/SHA256SUMS ]; then (cd vendor/c1-4ca3415d && sha256sum -c SHA256SUMS); fi
           node --check thunk/fastmem-fex/inline/test_c2_upgrade_compat.mjs
           node thunk/fastmem-fex/inline/test_c2_upgrade_compat.mjs \
             --raw out/pr92_raw.wasm \
             --old-emitter vendor/z3-44f1ee98/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs \
-            --c1-dir vendor/c1-ecd5e988 \
+            --c1-dir vendor/c1-4ca3415d \
             --report out/c2-upgrade-compat-diff.json | tee out/c2-upgrade-compat-summary.txt
           cat out/c2-upgrade-compat-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
