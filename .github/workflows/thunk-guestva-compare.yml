@@ -102,7 +102,7 @@ jobs:
             "$RUNNER_TEMP/guestva-pinned-proton-ge"
           download_pinned \
             "53048286342" "18363134129" \
-            "thunk-fastmem-inline-09a58a91d0d0641c5f5cdad6473f537f0b9cba01c" \
+            "thunk-fastmem-inline-09a58a91d0d0641c5f5cdad6473f537f0b9cba01" \
             "sha256:581e74bc10afb0647d103dbc2917df1b87ea83fd5f431c4a7a6fefd4a742d564" \
             "$RUNNER_TEMP/guestva-pinned-z3-group-e"
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18358149315" \
