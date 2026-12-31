@@ -66,14 +66,14 @@ jobs:
             "sha256:2f853abe800c23ce84f32cdfe01f1db243e672c0298d8f07615f365c27fe29d8" \
             "$RUNNER_TEMP/guestva-current-z2"
           download_pinned \
-            "52955761952" "18324884834" \
-            "kwemu-inline-c-d-d8a9c96a7a6fcd1e9781c24d9065e020f8383a7a" \
-            "sha256:023c6239128cba166d0850020bc640c5335b1e08ca59343feb3822941cdc40e1" \
+            "52974287296" "18333459588" \
+            "kwemu-inline-c-d-b785c9b36d502980e5b80ab6730d7419ee437849" \
+            "sha256:e78ed3c41494309bb320c5b7e52a33ef1cb4bc0155f976fb6ae3613b514c5f5a" \
             "$RUNNER_TEMP/guestva-pinned-c2"
           download_pinned \
-            "52964041932" "18329047166" \
-            "guestva-marked-frontend-a952a9e9906284c47ed9856a5d4c837ad917327f" \
-            "sha256:70f741c882359b01381f32d2082405f312b381e0ea8a7d57416ac33f068e327d" \
+            "52971549466" "18331974844" \
+            "guestva-marked-frontend-71eb5216f97ecb5f309e08e5cb4c1e581d668d01" \
+            "sha256:ded25a65ec12ba65170315fff4b3c3ed785c758f2ed5da1d3856927819ca0995" \
             "$RUNNER_TEMP/guestva-pinned-c1"
           download_pinned \
             "52948545854" "18325125439" \
@@ -81,46 +81,46 @@ jobs:
             "sha256:a9005c63832fda828467ee6afd7d189f8fa87fcf8dc3debeee5b7be540766637" \
             "$RUNNER_TEMP/guestva-quarantined-z2-trace-on"
           download_pinned \
-            "52958427702" "18327284671" \
-            "wine-win32u-live-inline-d-31f18c8bd0ceb580ab67e63678e0277b620788a7" \
-            "sha256:e56b255cc9ad717c3100cc1f7065feeb1f88b30929974990f2be8072f505777d" \
+            "52972877007" "18334462233" \
+            "wine-win32u-live-inline-d-d7df5dd440207ddb7e2428682c4512c52ec1395f" \
+            "sha256:95d9db9091bafae042e681fb7bd34ab6042e63309bc71b572630db0b4009c8e9" \
             "$RUNNER_TEMP/guestva-pinned-z2-fair-wine"
           download_pinned \
-            "52964845950" "18330680173" \
-            "wine-win32u-inline-cd-3ea34fd3b37101b7b24f675f569422f0fe5a51a8" \
-            "sha256:cbff5f498533ec900a138efda51a7f7b70abecf97a625d28d19e563847ed4274" \
+            "52977285452" "18334192839" \
+            "wine-win32u-inline-cd-03a30d6f277343794cba7f9ccf62d3fe34331876" \
+            "sha256:84f6d0639c35dc52b68dc33c40df6fcf152228fb9fb31c77fb358088f68c872b" \
             "$RUNNER_TEMP/guestva-pinned-h3-ceiling"
           download_pinned \
-            "52968567954" "18330734325" \
-            "wine-win32u-ge-proton11-20-mode-d-b795f4fb7ac83d7e1dbeeeb4515d4081f1b28939" \
-            "sha256:d97e9cc82f4390370b15e5fbcf148d4079aaa6fc1226a8c1262568995d46be72" \
+            "52972877007" "18332504089" \
+            "wine-win32u-ge-proton11-20-mode-d-d7df5dd440207ddb7e2428682c4512c52ec1395f" \
+            "sha256:90b93062868760bb1509de3d762db303fae627268a65732080ad8abbfd67fdf4" \
             "$RUNNER_TEMP/guestva-pinned-proton-ge"
           download_pinned \
-            "52965825411" "18330825059" \
-            "thunk-fastmem-inline-c48d8e49bee07914eb701ae6ac13444b5225cbbe" \
-            "sha256:5bbafe20c2bcb86f8dca202b0872bc1e817a264f0e3d86d1f30ed3db20ef514b" \
+            "52977570192" "18334901941" \
+            "thunk-fastmem-inline-93b8203e5400af8fcfd7ec7addfa4bc665ef1535" \
+            "sha256:fc2f238f0d857778db6eae413f97e01cb83e2b38d8558efe3fdf3a399365f966" \
             "$RUNNER_TEMP/guestva-pinned-z3-group-e"
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18329047166" \
-            --jq 'select(.size_in_bytes == 250762 and .workflow_run.head_sha == "c40f944e74326722b9b03ce15f446b5c98633e1c") | .id' \
-            | grep -Fx '18329047166'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18331974844" \
+            --jq 'select(.size_in_bytes == 294171 and .workflow_run.head_sha == "f0bff28794987fd308aeca95433bb16d410e1635") | .id' \
+            | grep -Fx '18331974844'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18325125439" \
             --jq 'select(.size_in_bytes == 45142 and .workflow_run.head_sha == "5ea4a89b25cddbc7883ca3e2d15605b8ad2c2f3e") | .id' \
             | grep -Fx '18325125439'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18327284671" \
-            --jq 'select(.size_in_bytes == 54934 and .workflow_run.head_sha == "c6815db95ad876a4d648eddfd2a097927be2e3a7") | .id' \
-            | grep -Fx '18327284671'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18330680173" \
-            --jq 'select(.size_in_bytes == 471019 and .workflow_run.head_sha == "e056f320f1c94538da40a08e6ea299e4f040228c") | .id' \
-            | grep -Fx '18330680173'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18324884834" \
-            --jq 'select(.size_in_bytes == 16184448 and .workflow_run.head_sha == "d8a9c96a7a6fcd1e9781c24d9065e020f8383a7a") | .id' \
-            | grep -Fx '18324884834'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18330734325" \
-            --jq 'select(.size_in_bytes == 15385 and .workflow_run.head_sha == "3de5ed5b3494672c3ef0279647a4568b6bdf1bcd") | .id' \
-            | grep -Fx '18330734325'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18330825059" \
-            --jq 'select(.size_in_bytes == 197547 and .workflow_run.head_sha == "48e37df2b872d3ffb9e353fdf678d164dc4eed75") | .id' \
-            | grep -Fx '18330825059'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18334462233" \
+            --jq 'select(.size_in_bytes == 66637 and .workflow_run.head_sha == "59e50274ebd1df15a316aad423dd63076b68cac8") | .id' \
+            | grep -Fx '18334462233'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18334192839" \
+            --jq 'select(.size_in_bytes == 520290 and .workflow_run.head_sha == "5e554d73375de54534080638fefde688260120d6") | .id' \
+            | grep -Fx '18334192839'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18333459588" \
+            --jq 'select(.size_in_bytes == 16223251 and .workflow_run.head_sha == "b785c9b36d502980e5b80ab6730d7419ee437849") | .id' \
+            | grep -Fx '18333459588'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18332504089" \
+            --jq 'select(.size_in_bytes == 15469 and .workflow_run.head_sha == "59e50274ebd1df15a316aad423dd63076b68cac8") | .id' \
+            | grep -Fx '18332504089'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18334901941" \
+            --jq 'select(.size_in_bytes == 217688 and .workflow_run.head_sha == "56215960ffe91e02b7ebdfa43dfcd795b3bed1a3") | .id' \
+            | grep -Fx '18334901941'
           mapfile -t c2_traces < <(find "$RUNNER_TEMP/guestva-pinned-c2" -type f -name c-vs-d-trace.json -print)
           [[ "${#c2_traces[@]}" -eq 1 ]]
           test -s "${c2_traces[0]}"
@@ -208,7 +208,7 @@ jobs:
             .properties.implementation_class.const == "manual_simd_v128" and
             .properties.traceInTimedLoop.const == false and
             .properties.c2KernelArtifact.const == 18316168022 and
-            .properties.h3Artifact.const == 18330652815 and
+            .properties.h3Artifact.const == 18332166783 and
             (.required | index("h3Artifact") != null) and
             .properties.peStats."$ref" == "#/$defs/peStats" and
             .properties.repeatStats."$ref" == "#/$defs/repeatStats" and
@@ -266,9 +266,9 @@ jobs:
             "Verified genuine live D records: \([.additionalCandidateArtifacts[] | select(.categories.D_genuineInlinePagedHits > 0)] | length)",
             "Missing generic candidate D records: \(.missingGenericCandidateLiveDEvidence)",
             "Live C2 kernel inline-D trace: \(.c2TraceImport.liveC2KernelInlineD)",
-            "Live Wine Mode D: \(.liveWineModeD) (5-call PE smoke parity plus separate 64-iteration, 7-arm repeated output parity; not full-game FPS)",
+            "Live Wine Mode D: \(.liveWineModeD) (5-call PE smoke parity plus separate 64-iteration, 8-arm repeated output parity; not full-game FPS)",
             "Live Wine scope: \(.z2LiveWine.comparisonScope) — \(.z2LiveWine.scopeCaveat)",
-            "Live Wine implementation classes remain separate: manual SIMD arm=z3e_v128; LLVM-auto arm=e_auto",
+            "Live Wine implementation classes remain separate: manual SIMD=z3e_v128; LLVM-auto scalar=e_auto; LLVM-auto SIMD=e_auto_simd",
             "GE-Proton Mode D accepted: \(.liveProtonModeD), evidence=\(.z2ProtonModeD.evidenceStatus), mode=\(.z2ProtonModeD.mode), scope=\(.z2ProtonModeD.comparisonScope), implementation=\(.z2ProtonModeD.implementationClass)",
             "GE-Proton split-copy counters: pixelStagingBytes=\(.z2ProtonModeD.pixelStagingBytes), metadataCopyBytes=\(.z2ProtonModeD.metadataCopyBytes), granularity=\(.z2ProtonModeD.counterGranularity), zeroCopyClaimRejected=\(.z2ProtonModeD.zeroCopyClaimRejected), legacyAggregateCopiedBytes=\(.z2ProtonModeD.reportedAggregateCopiedBytes // "not emitted")",
             "GE-Proton phase copy counters: PE pixelStagingBytes=\(.z2ProtonModeD.pePixelStagingBytes), metadataCopyBytes=\(.z2ProtonModeD.peMetadataCopyBytes); repeat pixelStagingBytes=\(.z2ProtonModeD.repeatPixelStagingBytes), metadataCopyBytes=\(.z2ProtonModeD.repeatMetadataCopyBytes)",
@@ -276,14 +276,29 @@ jobs:
             "GE-Proton QPC-to-QPC per-size only: 64x64 stock=\(.z2ProtonModeD.qpcTiming.stock64Ms)ms optimized=\(.z2ProtonModeD.qpcTiming.optimized64Ms)ms ratio=\(.z2ProtonModeD.qpcTiming.speedup64)x; 256x256 stock=\(.z2ProtonModeD.qpcTiming.stock256Ms)ms optimized=\(.z2ProtonModeD.qpcTiming.optimized256Ms)ms ratio=\(.z2ProtonModeD.qpcTiming.speedup256)x; speedupAllowed=\(.z2ProtonModeD.qpcTiming.speedupAllowed), scope=\(.z2ProtonModeD.qpcTiming.scopeCaveat)",
             "Manual SIMD and LLVM-auto Mode D evidence remain separate: manual=\(.z2ProtonModeD.manualSimdEvidence), llvm_auto=\(.z2ProtonModeD.llvmAutoEvidence)",
             "Z2 guest QPC timing: \(.z2LiveWine.qpcTiming.status), speedup allowed=\(.z2LiveWine.qpcTiming.speedupAllowed), scope=matched size only",
-            "Z2 e_auto attribution: PE 5 and fork-COW 2 calls use checked Wasm C fallback; repeated 136 calls use the auto-hoisted Wasm module",
+            "Z2 LLVM-auto attribution: scalar e_auto and SIMD e_auto_simd each use checked Wasm C for PE 5 and fork-COW 2 calls; repeated 136 calls use their distinct auto-hoisted primary modules",
+            "Z2 warm-TLB counters (when emitted; independent of QPC timing):",
+            "",
+            "| Arm | Fast TLB preflight hits | Slow GVA checks |",
+            "| --- | ---: | ---: |",
+            (.z2LiveWine.repeatedArms | to_entries[] | "| \(.key) | \(.value.preflightFastTlbHits // \"not emitted\") | \(.value.preflightSlowGvaChecks // \"not emitted\") |"),
             "Prior TRACE=1 QPC evidence: \(.z2TraceOnQuarantine.qpcTiming.status), speedup allowed=\(.z2TraceOnQuarantine.qpcTiming.speedupAllowed)",
             "Separate fork-COW probe: \(.z2LiveWine.forkCowProbe.calls) logical calls; reported independently from PE timings",
             "C1 marked frontend: structural-only, liveLinuxIntegration=\(.c1MarkedFrontend.liveLinuxIntegration), artifact \(.c1MarkedFrontend.artifactId)",
             "C1 auto-SIMD structural ratios scalar/SIMD: blend_8888=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.blend_8888), blend_32=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.blend_32), solid_32=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.solid_32), copy_rect_32=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.copy_rect_32), copy_rect_32 D0/SIMD=\(.c1MarkedFrontend.crossCheck.copyRectD0OverAutoSimd) (structural-only)",
+            "C1 SIMD WAT audit: liveLinuxIntegration=\(.c1SimdWatLogEvidence.liveLinuxIntegration), class=\(.c1SimdWatLogEvidence.classification), run=\(.c1SimdWatLogEvidence.runId), artifact=\(.c1SimdWatLogEvidence.artifactId)",
+            (.c1SimdWatLogEvidence.functions[]),
             "Z3 Group E artifact: \(.z3GroupEConsumer.artifactId), commit=\(.z3GroupEConsumer.commit), liveLinuxIntegration=\(.z3GroupEConsumer.liveLinuxIntegration), class=\(.z3GroupEConsumer.classification)",
+            "Z3 Wasm-internal 2D rect preflight and atomic COW proof: liveLinuxIntegration=\(.z3PreflightLogEvidence.liveLinuxIntegration), class=\(.z3PreflightLogEvidence.classification), run=\(.z3PreflightLogEvidence.runId), artifact=\(.z3PreflightLogEvidence.artifactId)",
+            .z3PreflightLogEvidence.rect2d,
+            .z3PreflightLogEvidence.atomicRect2d,
             "Prior incomparable C/D timing runs quarantined: \(.c2TraceImport.priorIncomparableRunsQuarantined | join(", "))",
             "C2 clean halt logs: \(.c2TraceImport.cleanHaltEvidence.count)/8 (UP32/UP64, C/D, fresh/resident)",
+            "C2 quiet resident UP64 single-op evidence: status=\(.c2QuietResidentTiming.status // \"not imported\"), measurementObserved=\(.c2QuietResidentTiming.measurementObserved // false), liveLinuxIntegration=\(.c2QuietResidentTiming.liveLinuxIntegration // false)",
+            "",
+            "| Profile | Operation | Iterations | C elapsed ns | D elapsed ns | C/D | C dispatch wall ns | D dispatch wall ns | Wasm C/D | Output bytes | Output SHA-256 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            (.c2QuietResidentTiming.rows // [] | .[] as $q | "| UP64 | \($q.op) | \($q.iterations) | \($q.cElapsedNs) | \($q.dElapsedNs) | \($q.cOverDRatio)x | \($q.cDispatchWallNs) | \($q.dDispatchWallNs) | \($q.wasmExecCOverDRatio)x | \($q.outputBytes) | \($q.outputSha256) |"),
             "Timing ratio is C elapsed divided by D elapsed (a value above 1 means D completed faster for that operation).",
             "",
             "| Profile | Timed operation | Actual C/D dispatches | C total ns | D total ns | C ns/call | D ns/call | C/D ratio | Byte parity | Operation imports C to D | Binding callbacks C to D | Base queries C to D | Prebinds C to D | D read/write hits | Code-flag violations C/D |",

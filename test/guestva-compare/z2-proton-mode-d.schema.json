@@ -26,7 +26,7 @@
     "implementation_class": { "const": "manual_simd_v128" },
     "traceInTimedLoop": { "const": false },
     "c2KernelArtifact": { "const": 18316168022 },
-    "h3Artifact": { "const": 18330652815 },
+    "h3Artifact": { "const": 18332166783 },
     "liveLinuxIntegration": { "const": true },
     "liveWineModeDAccepted": { "const": true },
     "vmHaltTuples": {

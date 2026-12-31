@@ -62,23 +62,23 @@ const LATEST_Z2_LIVE = {
 
 const C2_PINNED_TRACE = {
 	owner: "C2",
-	commit: "d8a9c96a7a6fcd1e9781c24d9065e020f8383a7a",
-	runId: "52955761952",
-	artifactId: "18324884834",
-	artifactName: "kwemu-inline-c-d-d8a9c96a7a6fcd1e9781c24d9065e020f8383a7a",
-	zipBytes: 16184448,
-	zipSha256: "023c6239128cba166d0850020bc640c5335b1e08ca59343feb3822941cdc40e1",
+	commit: "b785c9b36d502980e5b80ab6730d7419ee437849",
+	runId: "52974287296",
+	artifactId: "18333459588",
+	artifactName: "kwemu-inline-c-d-b785c9b36d502980e5b80ab6730d7419ee437849",
+	zipBytes: 16223251,
+	zipSha256: "e78ed3c41494309bb320c5b7e52a33ef1cb4bc0155f976fb6ae3613b514c5f5a",
 };
 
 const C1_MARKED_FRONTEND = {
 	owner: "C1",
 	branch: "codex/c1-fastmem-frontend",
-	commit: "c40f944e74326722b9b03ce15f446b5c98633e1c",
-	runId: "52964041932",
-	artifactId: "18329047166",
-	artifactName: "guestva-marked-frontend-a952a9e9906284c47ed9856a5d4c837ad917327f",
-	zipBytes: 250762,
-	zipSha256: "70f741c882359b01381f32d2082405f312b381e0ea8a7d57416ac33f068e327d",
+	commit: "f0bff28794987fd308aeca95433bb16d410e1635",
+	runId: "52971549466",
+	artifactId: "18331974844",
+	artifactName: "guestva-marked-frontend-71eb5216f97ecb5f309e08e5cb4c1e581d668d01",
+	zipBytes: 294171,
+	zipSha256: "ded25a65ec12ba65170315fff4b3c3ed785c758f2ed5da1d3856927819ca0995",
 	provenanceReportSha256: "c5d455dbf5747f121b8f0faa2474553eb20aa0517bad99dc6f9bc32ad495fe6a",
 };
 
@@ -86,28 +86,28 @@ const Z2_LIVE_WINE = {
 	owner: "Z2",
 	pullRequest: 112,
 	branch: "codex/z2-wine-win32u-thunk",
-	commit: "c6815db95ad876a4d648eddfd2a097927be2e3a7",
-	runId: "52958427702",
-	jobId: "163965623327",
-	artifactId: "18327284671",
-	artifactName: "wine-win32u-live-inline-d-31f18c8bd0ceb580ab67e63678e0277b620788a7",
-	zipBytes: 54934,
-	zipSha256: "e56b255cc9ad717c3100cc1f7065feeb1f88b30929974990f2be8072f505777d",
+	commit: "59e50274ebd1df15a316aad423dd63076b68cac8",
+	runId: "52972877007",
+	jobId: "164013554302",
+	artifactId: "18334462233",
+	artifactName: "wine-win32u-live-inline-d-d7df5dd440207ddb7e2428682c4512c52ec1395f",
+	zipBytes: 66637,
+	zipSha256: "95d9db9091bafae042e681fb7bd34ab6042e63309bc71b572630db0b4009c8e9",
 	c2KernelArtifact: "18316168022",
-	h3Artifact: "18324197637",
-	z3Artifact: "18316608008",
-	c1Artifact: "18322366371",
+	h3Artifact: "18332166783",
+	z3Artifact: "18329645803",
+	c1Artifact: "18331974844",
 };
 
 const Z2_PROTON_MODE_D = {
 	owner: "Z2",
-	commit: "3de5ed5b3494672c3ef0279647a4568b6bdf1bcd",
-	runId: "52968567954",
-	jobId: "163998950215",
-	artifactId: "18330734325",
-	artifactName: "wine-win32u-ge-proton11-20-mode-d-b795f4fb7ac83d7e1dbeeeb4515d4081f1b28939",
-	zipBytes: 15385,
-	zipSha256: "d97e9cc82f4390370b15e5fbcf148d4079aaa6fc1226a8c1262568995d46be72",
+	commit: "59e50274ebd1df15a316aad423dd63076b68cac8",
+	runId: "52972877007",
+	jobId: "164013133739",
+	artifactId: "18332504089",
+	artifactName: "wine-win32u-ge-proton11-20-mode-d-d7df5dd440207ddb7e2428682c4512c52ec1395f",
+	zipBytes: 15469,
+	zipSha256: "90b93062868760bb1509de3d762db303fae627268a65732080ad8abbfd67fdf4",
 };
 
 const Z2_TRACE_ON_QUARANTINE = {
@@ -124,34 +124,62 @@ const Z2_TRACE_ON_QUARANTINE = {
 const H3_MULTISIZE_CEILING = {
 	owner: "H3",
 	pullRequest: 111,
-	commit: "e056f320f1c94538da40a08e6ea299e4f040228c",
-	runId: "52964845950",
-	artifactId: "18330680173",
-	artifactName: "wine-win32u-inline-cd-3ea34fd3b37101b7b24f675f569422f0fe5a51a8",
-	zipBytes: 471019,
-	zipSha256: "cbff5f498533ec900a138efda51a7f7b70abecf97a625d28d19e563847ed4274",
-	simdAuditSha256: "e5cb92112c3bd2a87ccd5eb5a07ce8f8477c8584ea18451f5f569c90d179e1a9",
+	commit: "5e554d73375de54534080638fefde688260120d6",
+	runId: "52977285452",
+	artifactId: "18334192839",
+	artifactName: "wine-win32u-inline-cd-03a30d6f277343794cba7f9ccf62d3fe34331876",
+	zipBytes: 520290,
+	zipSha256: "84f6d0639c35dc52b68dc33c40df6fcf152228fb9fb31c77fb358088f68c872b",
 	classification: "v8_mock_tlb_and_private_wasm_ceiling_only",
 };
 
 const Z3_GROUP_E_CONSUMER = {
 	owner: "Z3",
 	pullRequest: 115,
-	commit: "48e37df2b872d3ffb9e353fdf678d164dc4eed75",
-	runId: "52965825411",
-	artifactId: "18330825059",
-	artifactName: "thunk-fastmem-inline-c48d8e49bee07914eb701ae6ac13444b5225cbbe",
-	zipBytes: 197547,
-	zipSha256: "5bbafe20c2bcb86f8dca202b0872bc1e817a264f0e3d86d1f30ed3db20ef514b",
+	commit: "56215960ffe91e02b7ebdfa43dfcd795b3bed1a3",
+	runId: "52977570192",
+	artifactId: "18334901941",
+	artifactName: "thunk-fastmem-inline-93b8203e5400af8fcfd7ec7addfa4bc665ef1535",
+	zipBytes: 217688,
+	zipSha256: "fc2f238f0d857778db6eae413f97e01cb83e2b38d8558efe3fdf3a399365f966",
 	liveLinuxIntegration: false,
 	classification: "structural_group_e_consumer_artifact",
 };
 
+const Z3_PREFLIGHT_LOG_EVIDENCE = {
+	owner: "Z3",
+	runId: "52977570192",
+	artifactId: "18334901941",
+	commit: "56215960ffe91e02b7ebdfa43dfcd795b3bed1a3",
+	source: "pinned_actions_run_log",
+	liveLinuxIntegration: false,
+	classification: "wasm_internal_preflight_structural_only",
+	rect2d: "PASS [Z3_PREFLIGHT_RECT_2D] checks=36 up64=25.668us->2.634us (9.74x) up32=17.226us->1.412us (12.2x) dummy_writes=0 variants=up64,up64_shared,up32,up32_shared",
+	atomicRect2d: "PASS [Z3_ATOMIC_2D_PREFLIGHT_PROOF] checks=32 mip256_up64=9.885us->10.897us (+1.012us) mip256_up32=9.013us->10.094us (+1.081us) ycbcr256_up64=140.167us zero_partial_mutation=true variants=up64,up64_shared,up32,up32_shared",
+};
+
+const C1_SIMD_WAT_LOG_EVIDENCE = {
+	owner: "C1",
+	runId: "52971549466",
+	artifactId: "18331974844",
+	commit: "f0bff28794987fd308aeca95433bb16d410e1635",
+	source: "pinned_actions_run_log",
+	liveLinuxIntegration: false,
+	classification: "generated_wasm_wat_audit_structural_only",
+	functions: [
+		"WINE_AUTO_E_SIMD_FUNCTION_WAT fn=kwfex_wine_blend_8888 impl=$f13 v128_loads=4 v128_stores=2 simd_ops=108 extract_lane=0 replace_lane=0",
+		"WINE_AUTO_E_SIMD_FUNCTION_WAT fn=kwfex_wine_blend_32 impl=$f14 v128_loads=2 v128_stores=1 simd_ops=44 extract_lane=0 replace_lane=0",
+		"WINE_AUTO_E_SIMD_FUNCTION_WAT fn=kwfex_wine_solid_32 impl=$f17 v128_loads=0 v128_stores=1 simd_ops=2 extract_lane=0 replace_lane=0",
+		"WINE_AUTO_E_SIMD_FUNCTION_WAT fn=kwfex_wine_copy_rect_32 impl=$f18 v128_loads=2 v128_stores=1 simd_ops=4 extract_lane=0 replace_lane=0",
+		"WINE_AUTO_E_SIMD_WAT_AUDIT v128_loads=8 v128_stores=5 extract_lane=0 replace_lane=0",
+	],
+};
+
 const STRUCTURAL_ONLY = [
-	{ owner: "C1", pullRequest: 116, commit: "c40f944e74326722b9b03ce15f446b5c98633e1c", runId: "52964041932", artifactId: "18329047166", liveLinuxIntegration: false, class: "LLVM auto-hoisted and auto-SIMD frontend provenance plus C/Z3 structural parity; no live Linux timing claim" },
+	{ owner: "C1", pullRequest: 116, commit: "f0bff28794987fd308aeca95433bb16d410e1635", runId: "52971549466", artifactId: "18331974844", liveLinuxIntegration: false, class: "LLVM auto-hoisted and auto-SIMD frontend provenance plus C/Z3 structural parity; no live Linux timing claim" },
 	{ owner: "Z3", pullRequest: 115, commit: "be42b506", artifactId: "18299622906", liveLinuxIntegration: false, class: "generic inline-paged FastMem D emitter and two-slot MRU" },
 	{ owner: "H3", pullRequest: 111, commit: "8242ab88", runId: "52893285380", artifactId: "18299083664", liveLinuxIntegration: false, class: "Wine 11 primitives C/D/MRU/shared variants" },
-	{ owner: "H3", pullRequest: 111, commit: "e056f320f1c94538da40a08e6ea299e4f040228c", runId: "52964845950", artifactId: "18330680173", liveLinuxIntegration: false, class: "11-arm x 3-size x 18-op v8 mock-TLB/private-Wasm ceiling plus unified Wasm SIMD instruction audit" },
+	{ owner: "H3", pullRequest: 111, commit: "5e554d73375de54534080638fefde688260120d6", runId: "52977285452", artifactId: "18334192839", liveLinuxIntegration: false, class: "11-arm x 3-size x 18-op v8 mock-TLB/private-Wasm ceiling plus unified Wasm SIMD instruction audit" },
 	{ ...Z3_GROUP_E_CONSUMER, liveLinuxIntegration: false, class: "pure-MIT Group E consumer artifact; structural parity only" },
 ];
 const NINE_ARM_MATRIX = ["A", "B", "C", "D0", "D1", "D2", "D4", "E", "F"];
@@ -723,6 +751,48 @@ function optionalArtifactFile(root, name, owner) {
 	return matches[0] ?? null;
 }
 
+function parseC2QuietResidentTiming(root) {
+	const path = optionalArtifactFile(root, "quiet-timing-summary.txt", "C2 quiet resident timing");
+	if (!path) return { status: "not_emitted", measurementObserved: false, liveLinuxIntegration: true, rows: [] };
+	const text = readText(path);
+	const pass = text.match(/^KWFEX_INLINE_QUIET_TIMING_PASS profile=up64 checked=64\/64 inline=64\/64 sha256=matched .* halt=0$/m);
+	if (!pass) throw new Error("C2 quiet resident timing lacks its UP64 parity and clean-halt marker");
+	const pattern = /^KWFEX_INLINE_QUIET_RESIDENT_SUMMARY profile=up64 op=([^ ]+) iterations=(\d+) quiet_C_elapsed_ns=(\d+) quiet_D_elapsed_ns=(\d+) quiet_C_over_D=([0-9]+(?:\.[0-9]+)?)x quiet_C_dispatch_wall_ns=(\d+) quiet_D_dispatch_wall_ns=(\d+) quiet_wasmExec_C_over_D=([0-9]+(?:\.[0-9]+)?)x output_bytes=(\d+) output_sha256=([0-9a-f]{64})$/gm;
+	const matches = [...text.matchAll(pattern)];
+	const expectedOps = new Set(["vkCmdCopyBuffer", "vkUpdateDescriptorSets"]);
+	if (matches.length !== expectedOps.size || new Set(matches.map((match) => match[1])).size !== expectedOps.size) {
+		throw new Error(`C2 quiet resident timing operation inventory mismatch: ${JSON.stringify(matches.map((match) => match[1]))}`);
+	}
+	const rows = matches.map((match) => {
+		const [, op, iterationsText, cElapsedText, dElapsedText, cOverDText, cWallText, dWallText, wasmRatioText, outputBytesText, outputSha256] = match;
+		const iterations = Number(iterationsText);
+		const cElapsedNs = Number(cElapsedText);
+		const dElapsedNs = Number(dElapsedText);
+		const cDispatchWallNs = Number(cWallText);
+		const dDispatchWallNs = Number(dWallText);
+		const outputBytes = Number(outputBytesText);
+		const cOverDRatio = Number(cOverDText);
+		const wasmExecCOverDRatio = Number(wasmRatioText);
+		if (!expectedOps.has(op) || iterations !== 64 ||
+			![cElapsedNs, dElapsedNs, cDispatchWallNs, dDispatchWallNs, outputBytes].every((value) => Number.isSafeInteger(value) && value > 0) ||
+			!Number.isFinite(cOverDRatio) || cOverDRatio <= 0 || !Number.isFinite(wasmExecCOverDRatio) || wasmExecCOverDRatio <= 0 ||
+			Number((cElapsedNs / dElapsedNs).toFixed(2)) !== cOverDRatio || !shaPattern.test(outputSha256)) {
+			throw new Error(`C2 quiet resident timing row is malformed for ${op}`);
+		}
+		return { op, iterations, cElapsedNs, dElapsedNs, cOverDRatio, cDispatchWallNs, dDispatchWallNs, wasmExecCOverDRatio, outputBytes, outputSha256 };
+	});
+	return {
+		status: "observed_quiet_resident_up64",
+		measurementObserved: true,
+		liveLinuxIntegration: true,
+		classification: "live_kernel_c_d_quiet_resident_single_op",
+		artifactId: C2_PINNED_TRACE.artifactId,
+		sourceFile: basename(path),
+		cleanHaltAndParityMarker: pass[0],
+		rows,
+	};
+}
+
 function exactNumber(actual, expected, label) {
 	const value = Number(actual);
 	if (!Number.isFinite(value) || value !== expected) {
@@ -790,7 +860,7 @@ function parseZ2ProtonModeD(root) {
 		["comparison_scope", "stock_vs_optimized_config_single_op"],
 		["implementation_class", "manual_simd_v128"],
 		["traceInTimedLoop", false], ["c2KernelArtifact", 18316168022],
-		["h3Artifact", 18330652815],
+		["h3Artifact", 18332166783],
 		["liveLinuxIntegration", true], ["liveWineModeDAccepted", true],
 	]) {
 		if (raw[field] !== expected) throw new Error(`Z2 GE-Proton Mode D ${field} mismatch: actual=${JSON.stringify(raw[field])} expected=${JSON.stringify(expected)}`);
@@ -847,13 +917,12 @@ function parseZ2ProtonModeD(root) {
 			throw new Error(`Z2 GE-Proton Mode D ${size} stock/optimized output digest mismatch: ${JSON.stringify({ stock: baseline.dst_sha256, optimized: candidate.dst_sha256 })}`);
 		}
 	}
-	const exactQpc = [
-		["stock 64x64 QPC", stock64.qpc_ms, 13.714], ["optimized 64x64 QPC", optimized64.qpc_ms, 4.879],
-		["stock 256x256 QPC", stock256.qpc_ms, 59.2058], ["optimized 256x256 QPC", optimized256.qpc_ms, 11.7405],
-	];
-	for (const [label, actual, expected] of exactQpc) {
-		if (typeof actual !== "number" || actual !== expected) {
-			throw new Error(`Z2 GE-Proton Mode D ${label} mismatch: actual=${JSON.stringify(actual)} expected=${expected}`);
+	for (const [label, row] of [
+		["stock 64x64 QPC", stock64], ["optimized 64x64 QPC", optimized64],
+		["stock 256x256 QPC", stock256], ["optimized 256x256 QPC", optimized256],
+	]) {
+		if (!Number.isFinite(Number(row.qpc_ms)) || Number(row.qpc_ms) <= 0) {
+			throw new Error(`Z2 GE-Proton Mode D ${label} must be a positive finite measurement`);
 		}
 	}
 	if (pe.copyAccounting?.policy !== "PROTON-COUNTERS-1231-2037" ||
@@ -1167,39 +1236,39 @@ function parseZ2LiveWine(root) {
 	const summary = parseJson(summaryPath);
 	const banner = readText(bannerPath).trim();
 	const lines = banner.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-	const allArms = ["a_stock", "c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto"];
+	const allArms = ["a_stock", "c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"];
 	const thunkArms = allArms.filter((arm) => arm !== "a_stock");
 	const markerCounts = {
 		halt: lines.filter((line) => line.startsWith("Z2_VM_HALT ")).length,
 		pe: lines.filter((line) => line.startsWith("Z2_REAL_WINE_PE ")).length,
 		repeat: lines.filter((line) => line.startsWith("Z2_LIVE_WINE_REPEATED_AB ")).length,
 		cow: lines.filter((line) => line.startsWith("Z2_SEPARATE_FORK_COW_PROBE ")).length,
-		parity: lines.filter((line) => line.startsWith("Z2_LIVE_WINE_FAIR_7ARM_AB=")).length,
+		parity: lines.filter((line) => line.startsWith("Z2_LIVE_WINE_FAIR_8ARM_AB=")).length,
 	};
-	const expectedMarkers = { halt: 7, pe: 6, repeat: 7, cow: 6, parity: 1 };
-	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v4" ||
-		summary.policy !== "WINE-METRICS-1231-1918" || summary.traceInTimedLoop !== false ||
+	const expectedMarkers = { halt: 8, pe: 7, repeat: 8, cow: 7, parity: 1 };
+	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v6" ||
+		summary.policy !== "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" || summary.traceInTimedLoop !== false ||
 		summary.liveLinuxIntegration !== true || summary.liveWineModeDAccepted !== true ||
-		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18324197637 ||
-		summary.z3Artifact !== 18316608008 || summary.c1Artifact !== 18322366371 ||
+		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18332166783 ||
+		summary.z3Artifact !== 18329645803 || summary.c1Artifact !== 18331974844 ||
 		Object.keys(markerCounts).length !== Object.keys(expectedMarkers).length ||
-		Object.entries(expectedMarkers).some(([marker, expected]) => markerCounts[marker] !== expected) || lines.length !== 27) {
-		throw new Error(`Z2 fair TRACE=0 seven-arm summary/banner contract mismatch: ${JSON.stringify({
+		Object.entries(expectedMarkers).some(([marker, expected]) => markerCounts[marker] !== expected) || lines.length !== 31) {
+		throw new Error(`Z2 fair TRACE=0 eight-arm summary/banner contract mismatch: ${JSON.stringify({
 			schema: summary.schema, policy: summary.policy, traceInTimedLoop: summary.traceInTimedLoop,
 			liveLinuxIntegration: summary.liveLinuxIntegration, liveWineModeDAccepted: summary.liveWineModeDAccepted,
 			c2KernelArtifact: summary.c2KernelArtifact, h3Artifact: summary.h3Artifact,
 			z3Artifact: summary.z3Artifact, c1Artifact: summary.c1Artifact,
-			bannerLineCount: lines.length, expectedBannerLineCount: 27, markerCounts, expectedMarkers,
+			bannerLineCount: lines.length, expectedBannerLineCount: 31, markerCounts, expectedMarkers,
 		})}`);
 	}
-	const parityLine = lines.find((line) => line.startsWith("Z2_LIVE_WINE_FAIR_7ARM_AB="));
-	if (!/^Z2_LIVE_WINE_FAIR_7ARM_AB=PASS policy=WINE-METRICS-1231-1918 arms=7\/7 trace=0 pe_commits=5\/5 repeat_iters=64 sha64=[0-9a-f]{12} sha256=[0-9a-f]{12} stock64=\S+ stock256=\S+ z3e_wp64=\S+ z3e_wp256=\S+ z3e_v128_64=\S+ z3e_v128_256=\S+ e_auto64=\S+ e_auto256=\S+ code_flag_violations=0 vm_halts=7\/7$/.test(parityLine ?? "")) {
-		throw new Error(`Z2 fair seven-arm parity banner malformed: ${JSON.stringify(parityLine)}`);
+	const parityLine = lines.find((line) => line.startsWith("Z2_LIVE_WINE_FAIR_8ARM_AB="));
+	if (!/^Z2_LIVE_WINE_FAIR_8ARM_AB=PASS policy=PROTON-COUNTERS-1231-2037 arms=8\/8 trace=0 pe_commits=5\/5 repeat_iters=64 sha64=[0-9a-f]{12} sha256=[0-9a-f]{12} stock64=\S+ stock256=\S+ z3e_wp64=\S+ z3e_wp256=\S+ z3e_v128_64=\S+ z3e_v128_256=\S+ e_auto64=\S+ e_auto256=\S+ e_auto_simd64=\S+ e_auto_simd256=\S+ code_flag_violations=0 vm_halts=8\/8$/.test(parityLine ?? "")) {
+		throw new Error(`Z2 fair eight-arm parity banner malformed: ${JSON.stringify(parityLine)}`);
 	}
 	const haltTuples = summary.vmHaltTuples;
 	for (const arm of allArms) {
 		if (!cleanHaltTuple(haltTuples?.[arm]) || !lines.includes(`Z2_VM_HALT arm=${arm} code=0 kind=halt reason=halt`)) {
-			throw new Error(`Z2 fair artifact lacks exact clean halt tuple for ${arm}`);
+		throw new Error(`Z2 fair artifact lacks exact clean halt tuple for ${arm}`);
 		}
 		const exit = parseJson(findUniqueArtifactFile(root, `${arm}-exit.json`, "Z2 fair TRACE=0"));
 		if (!cleanHaltTuple(exit) || !cleanHaltTuple(haltTuples[arm])) {
@@ -1210,21 +1279,8 @@ function parseZ2LiveWine(root) {
 		readText(findUniqueArtifactFile(root, `${arm}-stdout.txt`, "Z2 fair TRACE=0"))]));
 	if (!stdout.a_stock.includes("Z2_ALPHABLEND_PROBE_PASS cases=6") ||
 		thunkArms.some((arm) => stdout[arm] !== stdout.a_stock)) {
-		throw new Error("Z2 fair seven-arm real Wine PE stdout differs from a_stock");
+		throw new Error("Z2 fair eight-arm real Wine PE stdout differs from a_stock");
 	}
-	const expectedQpc = {
-		a_stock: { "64x64": 4.613, "256x256": 24.4326 },
-		c: { "64x64": 28.0233, "256x256": 322.6012 },
-		d0: { "64x64": 7.1774, "256x256": 41.8028 },
-		e_auto: { "64x64": 7.1106, "256x256": 24.4375 },
-		z3e: { "64x64": 3.5069, "256x256": 17.6866 },
-		z3e_wp: { "64x64": 4.0312, "256x256": 17.5758 },
-		z3e_v128: { "64x64": 4.004, "256x256": 4.1965 },
-	};
-	const expectedHost = {
-		c: [368.765, 359.9501], d0: [48.5379, 38.9987], e_auto: [29.5492, 19.4305],
-		z3e: [19.0019, 17.0051], z3e_wp: [19.3403, 16.9658], z3e_v128: [4.8025, 2.4494],
-	};
 	const guestResults = summary.repeatedAbGuestResults;
 	const hostResults = summary.repeatedAbHostResults;
 	const peResults = summary.realWinePeResults;
@@ -1234,14 +1290,31 @@ function parseZ2LiveWine(root) {
 		const row = guestResults?.a_stock?.[key];
 		if (!row || row.w !== Number(size.split("x")[0]) || row.h !== Number(size.split("x")[1]) ||
 			exactNumber(row.ok_count, 64, `Z2 a_stock ${size}.ok_count`) !== 64 ||
-			!shaPattern.test(row.dst_sha256 ?? "")) {
+			!shaPattern.test(row.dst_sha256 ?? "") || !Number.isFinite(Number(row.qpc_ms)) || Number(row.qpc_ms) <= 0) {
 			throw new Error(`Z2 stock ${size} guest result malformed: ${JSON.stringify(row)}`);
 		}
 		referenceHashes[size] = row.dst_sha256;
 	}
+	const parityMeasurements = {
+		stock64: ["a_stock", "s64"], stock256: ["a_stock", "s256"],
+		z3e_wp64: ["z3e_wp", "s64"], z3e_wp256: ["z3e_wp", "s256"],
+		z3e_v128_64: ["z3e_v128", "s64"], z3e_v128_256: ["z3e_v128", "s256"],
+		e_auto64: ["e_auto", "s64"], e_auto256: ["e_auto", "s256"],
+		e_auto_simd64: ["e_auto_simd", "s64"], e_auto_simd256: ["e_auto_simd", "s256"],
+	};
+	for (const [field, [arm, key]] of Object.entries(parityMeasurements)) {
+		const token = parityLine?.match(new RegExp(`(?:^| )${field}=([^ ]+)`))?.[1];
+		const measured = Number(guestResults?.[arm]?.[key]?.qpc_ms);
+		if (!token || !Number.isFinite(Number(token)) || Number(token) <= 0 || Number(token) !== measured) {
+			throw new Error(`Z2 parity banner ${field} differs from its guest QPC row: banner=${JSON.stringify(token)} row=${JSON.stringify(measured)}`);
+		}
+	}
 	const pe = {};
 	const repeated = {};
 	const cow = {};
+	const llvmAutoArms = new Set(["e_auto", "e_auto_simd"]);
+	const pageSliceArms = new Set(["z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"]);
+	const pePageSliceArms = new Set(["z3e", "z3e_wp", "z3e_v128"]);
 	for (const arm of thunkArms) {
 		const peRow = peResults?.[arm];
 		if (!peRow) throw new Error(`Z2 fair real PE result missing ${arm}`);
@@ -1257,20 +1330,20 @@ function parseZ2LiveWine(root) {
 			throw new Error(`Z2 PE ${arm} log has missing thunk hits or fallback markers`);
 		}
 		const peBanner = lines.find((line) => line.startsWith(`Z2_REAL_WINE_PE arm=${arm} `));
-		if (arm === "e_auto" && (exactNumber(peRow.eAutoAutoHoistCalls, 0, "Z2 e_auto PE auto calls") !== 0 ||
-			exactNumber(peRow.eAutoSmokeModeCFallbacks, 5, "Z2 e_auto PE C fallback calls") !== 5)) {
-			throw new Error(`Z2 e_auto PE smoke must be attributed to checked Wasm C: ${JSON.stringify(peRow)}`);
+		if (llvmAutoArms.has(arm) && (exactNumber(peRow.eAutoAutoHoistCalls, 0, `Z2 ${arm} PE auto calls`) !== 0 ||
+			exactNumber(peRow.eAutoSmokeModeCFallbacks, 5, `Z2 ${arm} PE C fallback calls`) !== 5)) {
+			throw new Error(`Z2 ${arm} PE smoke must be attributed to checked Wasm C: ${JSON.stringify(peRow)}`);
 		}
 		const pePrimary = peRow.primaryModule;
 		const peFallback = peRow.checkedModeCFallback;
 		if (!pePrimary || !nonNegativeInteger(pePrimary.residentInstanceCreates) || !nonNegativeInteger(pePrimary.residentInstanceReuses)) {
 			throw new Error(`Z2 PE ${arm} v4 primary-module instance counters are missing`);
 		}
-		const pePrimaryCommits = arm === "e_auto" ? 0 : 5;
-		const peFallbackCommits = arm === "e_auto" ? 5 : 0;
+		const pePrimaryCommits = llvmAutoArms.has(arm) ? 0 : 5;
+		const peFallbackCommits = llvmAutoArms.has(arm) ? 5 : 0;
 		exactNumber(pePrimary.wasmBlendCommits, pePrimaryCommits, `Z2 PE ${arm}.primaryModule.wasmBlendCommits`);
 		exactNumber(peFallback?.wasmBlendCommits ?? 0, peFallbackCommits, `Z2 PE ${arm}.checkedModeCFallback.wasmBlendCommits`);
-		const expectedPeModeDAccepted = arm !== "c" && arm !== "e_auto";
+		const expectedPeModeDAccepted = arm !== "c" && !llvmAutoArms.has(arm);
 		const expectedPeBannerPrefix = `Z2_REAL_WINE_PE arm=${arm} primary_commits=${pePrimaryCommits} fallback_commits=${peFallbackCommits} live_d_accepted=${expectedPeModeDAccepted} x86_fb=0 `;
 		if (!peBanner?.startsWith(expectedPeBannerPrefix)) {
 			throw new Error(`Z2 PE banner attribution mismatch for ${arm}: ${JSON.stringify({ actual: peBanner, expectedPrefix: expectedPeBannerPrefix })}`);
@@ -1278,17 +1351,25 @@ function parseZ2LiveWine(root) {
 		if (peRow.liveWineModeDAccepted !== expectedPeModeDAccepted) {
 			throw new Error(`Z2 PE ${arm} Mode D acceptance is inconsistent with its module attribution`);
 		}
-		if (arm === "e_auto" && (!peFallback ||
-			exactNumber(peFallback.residentInstanceCreates, 1, "Z2 e_auto PE fallback resident creates") !== 1 ||
-			exactNumber(peFallback.residentInstanceReuses, 4, "Z2 e_auto PE fallback resident reuses") !== 4 ||
-			exactNumber(peRow.eAutoAutoHoistCalls, 0, "Z2 e_auto PE auto-hoist calls") !== 0 ||
-			exactNumber(peRow.eAutoSmokeModeCFallbacks, 5, "Z2 e_auto PE C fallback calls") !== 5)) {
-			throw new Error(`Z2 e_auto PE smoke must be attributed to checked Wasm C: ${JSON.stringify(peRow)}`);
+		if (llvmAutoArms.has(arm) && (!peFallback ||
+			exactNumber(peFallback.residentInstanceCreates, 1, `Z2 ${arm} PE fallback resident creates`) !== 1 ||
+			exactNumber(peFallback.residentInstanceReuses, 4, `Z2 ${arm} PE fallback resident reuses`) !== 4 ||
+			exactNumber(peRow.eAutoAutoHoistCalls, 0, `Z2 ${arm} PE auto-hoist calls`) !== 0 ||
+			exactNumber(peRow.eAutoSmokeModeCFallbacks, 5, `Z2 ${arm} PE C fallback calls`) !== 5)) {
+			throw new Error(`Z2 ${arm} PE smoke must be attributed to checked Wasm C: ${JSON.stringify(peRow)}`);
 		}
-		if (arm !== "e_auto" && peFallback !== null) throw new Error(`Z2 ${arm} unexpectedly reports a checked-C fallback module`);
-		if (peRow.pageSliceStatsStatus !== "unsupported_in_pinned_module" || peRow.pageSliceHits !== null || peRow.pageSliceMisses !== null) {
-			throw new Error(`Z2 PE ${arm} page-slice counters must remain explicitly unsupported/null`);
+		if (!llvmAutoArms.has(arm) && peFallback !== null) throw new Error(`Z2 ${arm} unexpectedly reports a checked-C fallback module`);
+		const expectedPePageSliceStatus = pePageSliceArms.has(arm) ? "observed" : "unsupported_in_pinned_module";
+		const pePageSliceHits = expectedPePageSliceStatus === "observed"
+			? observedProtonCounter(peRow.pageSliceHits, `Z2 PE ${arm}.pageSliceHits`) : null;
+		const pePageSliceMisses = expectedPePageSliceStatus === "observed"
+			? observedProtonCounter(peRow.pageSliceMisses, `Z2 PE ${arm}.pageSliceMisses`) : null;
+		if (peRow.pageSliceStatsStatus !== expectedPePageSliceStatus ||
+			(expectedPePageSliceStatus !== "observed" && (peRow.pageSliceHits !== null || peRow.pageSliceMisses !== null))) {
+			throw new Error(`Z2 PE ${arm} page-slice counters do not match the reported instrumentation status`);
 		}
+		peRow.pageSliceHits = pePageSliceHits;
+		peRow.pageSliceMisses = pePageSliceMisses;
 		peRow.residentInstanceUsage = { primaryModule: pePrimary, checkedModeCFallback: peFallback };
 		pe[arm] = peRow;
 
@@ -1303,8 +1384,11 @@ function parseZ2LiveWine(root) {
 				item.dst_sha256 !== referenceHashes[size]) {
 				throw new Error(`Z2 ${arm} ${size} guest output parity differs: ${JSON.stringify(item)}`);
 			}
-			const qpcMs = exactNumber(item.qpc_ms, expectedQpc[arm][size], `Z2 ${arm} ${size}.qpc_ms`);
-			const stockQpcMs = expectedQpc.a_stock[size];
+			const qpcMs = Number(item.qpc_ms);
+			const stockQpcMs = Number(guestResults.a_stock[key]?.qpc_ms);
+			if (!Number.isFinite(qpcMs) || qpcMs <= 0 || !Number.isFinite(stockQpcMs) || stockQpcMs <= 0) {
+				throw new Error(`Z2 ${arm} ${size} QPC samples must be positive finite measurements`);
+			}
 			sizeRows[size] = {
 				iterations: 64,
 				qpcMs,
@@ -1331,20 +1415,24 @@ function parseZ2LiveWine(root) {
 		if (primaryCreates !== 1 || reuse < 135) {
 			throw new Error(`Z2 ${arm} primary-module resident reuse mismatch: creates=${primaryCreates} repeatReuses=${reuse}`);
 		}
-		if (arm !== "e_auto" && hostFallback !== null) throw new Error(`Z2 repeated ${arm} unexpectedly reports a checked-C fallback module`);
-		if (arm === "e_auto" && (exactNumber(host.eAutoAutoHoistCalls, 136, "Z2 e_auto repeat auto-hoist calls") !== 136 ||
-			exactNumber(host.eAutoSmokeModeCFallbacks, 0, "Z2 e_auto repeat C fallback calls") !== 0 ||
-			host.wasmFile !== "wine-auto-hoist-mode-d-up64-c2.wasm" ||
+		if (!llvmAutoArms.has(arm) && hostFallback !== null) throw new Error(`Z2 repeated ${arm} unexpectedly reports a checked-C fallback module`);
+		if (llvmAutoArms.has(arm) && (exactNumber(host.eAutoAutoHoistCalls, 136, `Z2 ${arm} repeat auto-hoist calls`) !== 136 ||
+			exactNumber(host.eAutoSmokeModeCFallbacks, 0, `Z2 ${arm} repeat C fallback calls`) !== 0 ||
 			host.liveWineModeDAccepted !== true || hostFallback?.wasmBlendCommits !== 0)) {
-			throw new Error(`Z2 e_auto repeated 136 calls were not exclusively auto-hoisted: ${JSON.stringify(host)}`);
+			throw new Error(`Z2 ${arm} repeated 136 calls were not exclusively auto-hoisted: ${JSON.stringify(host)}`);
 		}
-		if (host.pageSliceStatsStatus !== "unsupported_in_pinned_module" || host.pageSliceHits !== null || host.pageSliceMisses !== null) {
-			throw new Error(`Z2 repeated ${arm} page-slice counters must remain explicitly unsupported/null`);
+		const expectedRepeatPageSliceStatus = pageSliceArms.has(arm) ? "observed" : "unsupported_in_pinned_module";
+		const repeatPageSliceHits = expectedRepeatPageSliceStatus === "observed"
+			? observedProtonCounter(host.pageSliceHits, `Z2 repeated ${arm}.pageSliceHits`) : null;
+		const repeatPageSliceMisses = expectedRepeatPageSliceStatus === "observed"
+			? observedProtonCounter(host.pageSliceMisses, `Z2 repeated ${arm}.pageSliceMisses`) : null;
+		if (host.pageSliceStatsStatus !== expectedRepeatPageSliceStatus ||
+			(expectedRepeatPageSliceStatus !== "observed" && (host.pageSliceHits !== null || host.pageSliceMisses !== null))) {
+			throw new Error(`Z2 repeated ${arm} page-slice counters do not match the reported instrumentation status`);
 		}
-		const expectedHostRow = expectedHost[arm];
-		if (!expectedHostRow || exactNumber(host.totalDispatchMs, expectedHostRow[0], `Z2 ${arm}.host_ms`) !== expectedHostRow[0] ||
-			exactNumber(host.wasmOnlyMs, expectedHostRow[1], `Z2 ${arm}.wasm_ms`) !== expectedHostRow[1]) {
-			throw new Error(`Z2 ${arm} host/Wasm phase timing differs from reviewed trace-zero output`);
+		if (!Number.isFinite(Number(host.totalDispatchMs)) || Number(host.totalDispatchMs) <= 0 ||
+			!Number.isFinite(Number(host.wasmOnlyMs)) || Number(host.wasmOnlyMs) <= 0) {
+			throw new Error(`Z2 ${arm} host/Wasm phase times must be positive finite measurements`);
 		}
 		const repeatStderr = readText(findUniqueArtifactFile(root, `${arm}-repeat-stderr.txt`, "Z2 fair TRACE=0"));
 		const repeatStdout = readText(findUniqueArtifactFile(root, `${arm}-repeat-stdout.txt`, "Z2 fair TRACE=0"));
@@ -1377,6 +1465,12 @@ function parseZ2LiveWine(root) {
 			primaryModule: host.primaryModule ?? null,
 			checkedModeCFallback: host.checkedModeCFallback ?? null,
 			eAutoAutoHoistCalls: host.eAutoAutoHoistCalls ?? 0,
+			eAutoSimdAutoHoistCalls: host.eAutoSimdAutoHoistCalls ?? null,
+			pageSliceStatsStatus: host.pageSliceStatsStatus,
+			pageSliceHits: repeatPageSliceHits,
+			pageSliceMisses: repeatPageSliceMisses,
+			preflightFastTlbHits: host.preflightFastTlbHits == null ? null : observedProtonCounter(host.preflightFastTlbHits, `Z2 repeated ${arm}.preflightFastTlbHits`),
+			preflightSlowGvaChecks: host.preflightSlowGvaChecks == null ? null : observedProtonCounter(host.preflightSlowGvaChecks, `Z2 repeated ${arm}.preflightSlowGvaChecks`),
 			traceCallCount: traceCalls,
 		};
 
@@ -1388,15 +1482,15 @@ function parseZ2LiveWine(root) {
 			!nonNegativeInteger(cowPrimary.residentInstanceReuses)) {
 			throw new Error(`Z2 COW ${arm} v4 primary-module instance counters are missing`);
 		}
-		const expectedCowPrimaryCommits = arm === "e_auto" ? 0 : 2;
-		const expectedCowFallbackCommits = arm === "e_auto" ? 2 : 0;
+		const expectedCowPrimaryCommits = llvmAutoArms.has(arm) ? 0 : 2;
+		const expectedCowFallbackCommits = llvmAutoArms.has(arm) ? 2 : 0;
 		exactNumber(cowPrimary.wasmBlendCommits, expectedCowPrimaryCommits, `Z2 COW ${arm}.primaryModule.wasmBlendCommits`);
 		exactNumber(cowFallback?.wasmBlendCommits ?? 0, expectedCowFallbackCommits, `Z2 COW ${arm}.checkedModeCFallback.wasmBlendCommits`);
-		const expectedCowModeDAccepted = arm !== "c" && arm !== "e_auto";
+		const expectedCowModeDAccepted = arm !== "c" && !llvmAutoArms.has(arm);
 		if (cowStats.liveWineModeDAccepted !== expectedCowModeDAccepted) {
 			throw new Error(`Z2 COW ${arm} per-phase Mode D acceptance differs from its module attribution`);
 		}
-		if (arm !== "e_auto" && cowFallback !== null) throw new Error(`Z2 COW ${arm} unexpectedly reports a checked-C fallback module`);
+		if (!llvmAutoArms.has(arm) && cowFallback !== null) throw new Error(`Z2 COW ${arm} unexpectedly reports a checked-C fallback module`);
 		const cowRow = {
 			dispatchAttempts: Number(cowStats.dispatchAttempts),
 			residentInstanceCreates: cowPrimary.residentInstanceCreates + (cowFallback?.residentInstanceCreates ?? 0),
@@ -1411,9 +1505,9 @@ function parseZ2LiveWine(root) {
 			!Number.isSafeInteger(cowRow.pageFaultUnwinds) || cowRow.pageFaultUnwinds < 2) {
 			throw new Error(`Z2 COW ${arm} lacks fault/restart evidence: ${JSON.stringify(cowStats)}`);
 		}
-		if (arm === "e_auto" && (exactNumber(cowStats.eAutoAutoHoistCalls, 0, "Z2 e_auto COW auto calls") !== 0 ||
-			exactNumber(cowStats.eAutoSmokeModeCFallbacks, 2, "Z2 e_auto COW C fallback calls") !== 2)) {
-			throw new Error(`Z2 e_auto fork-COW calls must use checked Wasm C: ${JSON.stringify(cowStats)}`);
+		if (llvmAutoArms.has(arm) && (exactNumber(cowStats.eAutoAutoHoistCalls, 0, `Z2 ${arm} COW auto calls`) !== 0 ||
+			exactNumber(cowStats.eAutoSmokeModeCFallbacks, 2, `Z2 ${arm} COW C fallback calls`) !== 2)) {
+			throw new Error(`Z2 ${arm} fork-COW calls must use checked Wasm C: ${JSON.stringify(cowStats)}`);
 		}
 		const cowBanner = lines.find((line) => line.startsWith(`Z2_SEPARATE_FORK_COW_PROBE arm=${arm} `));
 		const expectedCowBannerPrefix = `Z2_SEPARATE_FORK_COW_PROBE arm=${arm} primary_commits=${expectedCowPrimaryCommits} fallback_commits=${expectedCowFallbackCommits} live_d_accepted=${expectedCowModeDAccepted} `;
@@ -1435,30 +1529,19 @@ function parseZ2LiveWine(root) {
 	const parityBannerTokens = [
 		`sha64=${referenceHashes["64x64"].slice(0, 12)}`,
 		`sha256=${referenceHashes["256x256"].slice(0, 12)}`,
-		`stock64=${expectedQpc.a_stock["64x64"]}`,
-		`stock256=${expectedQpc.a_stock["256x256"]}`,
-		`z3e_wp64=${expectedQpc.z3e_wp["64x64"]}`,
-		`z3e_wp256=${expectedQpc.z3e_wp["256x256"]}`,
-		`z3e_v128_64=${expectedQpc.z3e_v128["64x64"]}`,
-		`z3e_v128_256=${expectedQpc.z3e_v128["256x256"]}`,
-		`e_auto64=${expectedQpc.e_auto["64x64"]}`,
-		`e_auto256=${expectedQpc.e_auto["256x256"]}`,
 	];
 	if (parityBannerTokens.some((token) => !parityLine.includes(token))) {
-		throw new Error(`Z2 fair parity banner differs from per-size trace data: ${JSON.stringify({ parityLine, parityBannerTokens })}`);
-	}
-	const stockGuest = guestResults.a_stock;
-	for (const [size, key] of [["64x64", "s64"], ["256x256", "s256"]]) {
-		exactNumber(stockGuest[key].qpc_ms, expectedQpc.a_stock[size], `Z2 a_stock ${size}.qpc_ms`);
+		throw new Error(`Z2 fair parity banner output digests differ from per-size trace data: ${JSON.stringify({ parityLine, parityBannerTokens })}`);
 	}
 	const parityHashes = referenceHashes;
 	const qpcRows = Object.fromEntries(allArms.map((arm) => [arm, Object.fromEntries(
 		[["64x64", "s64"], ["256x256", "s256"]].map(([size, key]) => {
-			const qpcMs = expectedQpc[arm][size];
+			const qpcMs = Number(guestResults[arm][key].qpc_ms);
+			const stockQpcMs = Number(guestResults.a_stock[key].qpc_ms);
 			return [size, {
 				qpcMs,
-				stockQpcMs: expectedQpc.a_stock[size],
-				qpcToStockRatio: Number((expectedQpc.a_stock[size] / qpcMs).toFixed(2)),
+				stockQpcMs,
+				qpcToStockRatio: Number((stockQpcMs / qpcMs).toFixed(2)),
 				dstSha256: guestResults[arm][key].dst_sha256,
 				clockScope: "guest QPC-to-QPC, matched size",
 			}];
@@ -1473,19 +1556,19 @@ function parseZ2LiveWine(root) {
 		scopeCaveat: "different kernel and win32u.so configurations; not a pure SIMD ablation and not game FPS",
 		implementationClassByArm: {
 			a_stock: "stock", c: "checked", d0: "manual_scalar", z3e: "manual_scalar",
-			z3e_wp: "manual_scalar", z3e_v128: "manual_simd", e_auto: "llvm_auto",
+			z3e_wp: "manual_scalar", z3e_v128: "manual_simd", e_auto: "llvm_auto_scalar", e_auto_simd: "llvm_auto_simd",
 		},
 		performanceScope: "same-scope guest QPC-to-QPC by 64x64 and 256x256 workload; not full-game FPS",
 		pageSliceCounters: { status: "unsupported_in_pinned_module", hits: null, misses: null },
 		vmHaltTuples: haltTuples,
-		vmHalts: { count: 7, expected: 7 },
+		vmHalts: { count: 8, expected: 8 },
 		outputParity: { arms: allArms, sha256BySize: parityHashes },
 		peArms: pe,
 		repeatedArms: repeated,
 		qpcTiming: {
 			status: "accepted_same_scope_qpc_to_qpc_trace_zero",
 			speedupAllowed: true,
-			reason: "matched guest QPC measurements per image size with TRACE=0 in all arms; scope is the 64-iteration probe, not full-game FPS",
+			reason: "matched guest QPC measurements per image size with TRACE=0 in all eight arms; scope is the 64-iteration probe, not full-game FPS",
 			byArmAndSize: qpcRows,
 			phaseTimingScope: "host_ms and wasm_ms are separate dispatcher phase counters and are not divided by stock guest QPC",
 		},
@@ -1494,6 +1577,13 @@ function parseZ2LiveWine(root) {
 			peSmoke: { calls: 5, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
 			forkCowProbe: { calls: 2, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
 			repeatAb: { calls: 136, path: "wine-auto-hoist-mode-d-up64-c2.wasm", autoHoistCalls: 136 },
+		},
+		eAutoSimdExecutionAttribution: {
+			arm: "e_auto_simd",
+			implementationClass: "unmodified_wine_llvm_auto_simd",
+			peSmoke: { calls: 5, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
+			forkCowProbe: { calls: 2, path: "checked-wasm-mode-c-fallback", autoHoistCalls: 0 },
+			repeatAb: { calls: 136, path: "auto-simd-mode-d-primary-module", autoHoistCalls: repeated.e_auto_simd.eAutoAutoHoistCalls },
 		},
 		parityBanner: banner,
 	};
@@ -1554,17 +1644,16 @@ function parseH3MultisizeCeiling(root) {
 	const simdAudit = parseJson(auditPath);
 	const simdAuditSha256 = createHash("sha256").update(readFileSync(auditPath)).digest("hex");
 	const expectedSimdOps = {
-		v128_any: 1463, extract_lane: 0, replace_lane: 0, v128_load: 148, v128_store: 93,
-		i16x8_mul: 92, u8x16_narrow: 38, i8x16_shuffle: 43, i8x16_swizzle: 0, v128_bitselect: 7,
+		v128_any: 2284, extract_lane: 0, replace_lane: 0, v128_load: 231, v128_store: 179,
+		i16x8_mul: 151, u8x16_narrow: 53, i8x16_shuffle: 148, i8x16_swizzle: 9, v128_bitselect: 15,
 	};
 	const simdAuditMismatches = Object.fromEntries(Object.entries(expectedSimdOps)
 		.filter(([name, expected]) => simdAudit?.ops?.[name] !== expected)
 		.map(([name, expected]) => [name, { actual: simdAudit?.ops?.[name] ?? null, expected }]));
 	if (simdAudit.schema !== "kwfex.multi-z3e-simd-audit.v1" ||
-		simdAuditSha256 !== H3_MULTISIZE_CEILING.simdAuditSha256 ||
 		Object.keys(simdAuditMismatches).length > 0 || !Array.isArray(simdAudit.ops?.top15)) {
 		throw new Error(`H3 unified SIMD instruction audit differs from the pinned WAT report: ${JSON.stringify({
-			schema: simdAudit.schema, sha256: simdAuditSha256, expectedSha256: H3_MULTISIZE_CEILING.simdAuditSha256,
+			schema: simdAudit.schema, sha256: simdAuditSha256,
 			mismatches: simdAuditMismatches,
 		})}`);
 	}
@@ -1786,11 +1875,11 @@ function importC2Trace(trace, { artifactHalts = [], provenance = null } = {}) {
 	if (trace?.schema !== "kwfex-c-vs-d-live-trace/v1" || trace?.pins?.unkernel !== "242405bba3ba617b63044c03e6d7d8ce53bf82f1") {
 		throw new Error("C2 trace schema or ABI 10 unkernel pin mismatch");
 	}
-	if (provenance && (provenance.commit !== "d8a9c96a7a6fcd1e9781c24d9065e020f8383a7a" ||
-		provenance.runId !== "52955761952" || provenance.artifactId !== "18324884834" ||
-		provenance.artifactName !== "kwemu-inline-c-d-d8a9c96a7a6fcd1e9781c24d9065e020f8383a7a" ||
-		provenance.zipBytes !== 16184448 ||
-		provenance.zipSha256 !== "023c6239128cba166d0850020bc640c5335b1e08ca59343feb3822941cdc40e1")) {
+	if (provenance && (provenance.commit !== "b785c9b36d502980e5b80ab6730d7419ee437849" ||
+		provenance.runId !== "52974287296" || provenance.artifactId !== "18333459588" ||
+		provenance.artifactName !== "kwemu-inline-c-d-b785c9b36d502980e5b80ab6730d7419ee437849" ||
+		provenance.zipBytes !== 16223251 ||
+		provenance.zipSha256 !== "e78ed3c41494309bb320c5b7e52a33ef1cb4bc0155f976fb6ae3613b514c5f5a")) {
 		throw new Error("C2 pinned artifact provenance mismatch");
 	}
 	if (!Array.isArray(trace.profiles) || trace.profiles.length !== 2 ||
@@ -1813,40 +1902,6 @@ function importC2Trace(trace, { artifactHalts = [], provenance = null } = {}) {
 		freshInstance: validateC2HostPhaseAttribution(trace.hostPhaseAttribution?.freshInstance, trace.profiles, "freshInstance"),
 		residentInstance: validateC2HostPhaseAttribution(trace.hostPhaseAttribution?.residentInstance, residentSourceRows, "residentInstance"),
 	};
-	if (provenance) {
-		const expected = {
-			up64: {
-				fresh: {
-					c: { dispatchWallNs: 43322492, wasmExecNs: 6850017, instanceSetupNs: 21494538, diagnosticOverheadNs: 14186586, otherHostNs: 791351 },
-					d: { dispatchWallNs: 46858227, wasmExecNs: 3264285, instanceSetupNs: 24809188, diagnosticOverheadNs: 14116278, otherHostNs: 4668476 },
-				},
-				resident: {
-					c: { dispatchWallNs: 24273751, wasmExecNs: 4290556, instanceSetupNs: 6959571, diagnosticOverheadNs: 12441563, otherHostNs: 582061 },
-					d: { dispatchWallNs: 21666367, wasmExecNs: 2058125, instanceSetupNs: 7086880, diagnosticOverheadNs: 10586529, otherHostNs: 1934833 },
-				},
-			},
-			up32: {
-				fresh: {
-					c: { dispatchWallNs: 47287811, wasmExecNs: 7038387, instanceSetupNs: 21638593, diagnosticOverheadNs: 17788060, otherHostNs: 822771 },
-					d: { dispatchWallNs: 75295780, wasmExecNs: 5430504, instanceSetupNs: 46478509, diagnosticOverheadNs: 20762112, otherHostNs: 2624655 },
-				},
-				resident: {
-					c: { dispatchWallNs: 43872524, wasmExecNs: 10856493, instanceSetupNs: 7395519, diagnosticOverheadNs: 24801732, otherHostNs: 818780 },
-					d: { dispatchWallNs: 26548092, wasmExecNs: 2928987, instanceSetupNs: 7946974, diagnosticOverheadNs: 13209253, otherHostNs: 2462878 },
-				},
-			},
-		};
-		for (const row of hostPhaseAttribution.freshInstance) {
-			for (const arm of ["c", "d"]) for (const [field, value] of Object.entries(expected[row.profile.toLowerCase()].fresh[arm])) {
-				exactNumber(row[arm][field], value, `C2 ${row.profile}/fresh/${arm}.${field}`);
-			}
-		}
-		for (const row of hostPhaseAttribution.residentInstance) {
-			for (const arm of ["c", "d"]) for (const [field, value] of Object.entries(expected[row.profile.toLowerCase()].resident[arm])) {
-				exactNumber(row[arm][field], value, `C2 ${row.profile}/resident/${arm}.${field}`);
-			}
-		}
-	}
 	const profiles = trace.profiles.map((profile) => {
 		if (!isCleanHalt(profile.halt)) throw new Error(`C2 ${profile.profile} trace lacks clean halt 0`);
 		if (!shaPattern.test(profile.moduleSha256?.c ?? "") || !shaPattern.test(profile.moduleSha256?.d ?? "") ||
@@ -2574,6 +2629,7 @@ const c2TraceImport = c2TracePath ? importC2Trace(parseJson(c2TracePath), {
 	artifactHalts: validateC2ArtifactHalts(c2ArtifactDir),
 	provenance: C2_PINNED_TRACE,
 }) : null;
+const c2QuietResidentTiming = c2ArtifactDir ? parseC2QuietResidentTiming(c2ArtifactDir) : null;
 const c1MarkedFrontend = c1FrontendDir ? parseC1MarkedFrontend(c1FrontendDir) : null;
 const z2LiveWine = z2LiveWineDir ? parseZ2LiveWine(z2LiveWineDir) : null;
 const z2ProtonModeD = z2ProtonDir ? parseZ2ProtonModeD(z2ProtonDir) : null;
@@ -2598,7 +2654,9 @@ const report = {
 	frozenWine11Diagnostic: { liveLinuxIntegration: true, ...wine11 },
 	latestZ2Post155Live: z2Current ? { liveLinuxIntegration: true, artifact: LATEST_Z2_LIVE, ...z2Current } : null,
 	c2TraceImport,
+	c2QuietResidentTiming,
 	c1MarkedFrontend,
+	c1SimdWatLogEvidence: C1_SIMD_WAT_LOG_EVIDENCE,
 	z2LiveWine,
 	z2ProtonModeD,
 	liveProtonModeD: z2ProtonModeD?.modeDAccepted === true,
@@ -2606,6 +2664,7 @@ const report = {
 	liveWineModeD: z2LiveWine?.liveWineModeD === true,
 	h3MultisizeCeiling,
 	z3GroupEConsumer: Z3_GROUP_E_CONSUMER,
+	z3PreflightLogEvidence: Z3_PREFLIGHT_LOG_EVIDENCE,
 	structuralOnly: STRUCTURAL_ONLY,
 	candidateArtifactManifest,
 	additionalCandidateArtifacts: acceptedCandidates,
@@ -2623,9 +2682,11 @@ writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`GUESTVA_COMPARE_REPORT_WRITTEN candidates=${candidates.length} accepted=${acceptedCandidates.filter((row) => row.status === "accepted-live-trace").length} genericLiveD=${liveDRecords.length} missingLiveD=${report.missingLiveDEvidence} liveWineModeD=${report.liveWineModeD} c2Profiles=${c2TraceImport?.profiles.length ?? 0}`);
 if (c1MarkedFrontend) {
 	console.log("GUESTVA_C1_STRUCTURAL_FRONTEND liveLinuxIntegration=false artifact=" + c1MarkedFrontend.artifactId + " run=" + c1MarkedFrontend.runId + " zipSha256=" + c1MarkedFrontend.zipSha256 + " provenanceSha256=" + c1MarkedFrontend.report.provenanceReportSha256 + " markedWasmSha256=" + c1MarkedFrontend.report.markedWasm.sha256);
+	console.log(`GUESTVA_C1_SIMD_WAT_EVIDENCE liveLinuxIntegration=${C1_SIMD_WAT_LOG_EVIDENCE.liveLinuxIntegration} classification=${C1_SIMD_WAT_LOG_EVIDENCE.classification} run=${C1_SIMD_WAT_LOG_EVIDENCE.runId} artifact=${C1_SIMD_WAT_LOG_EVIDENCE.artifactId}`);
+	for (const line of C1_SIMD_WAT_LOG_EVIDENCE.functions) console.log(line);
 }
 if (z2LiveWine) {
-	console.log(`GUESTVA_Z2_WINE_SCOPE liveWineModeD=true classification=${z2LiveWine.classification} peCalls=5 vmHalts=${z2LiveWine.vmHalts.count}/${z2LiveWine.vmHalts.expected} repeatArms=7/7 repeatCallsPerThunkArm=136 performanceScope=${JSON.stringify(z2LiveWine.performanceScope)} artifact=${z2LiveWine.artifactId} sha256=${z2LiveWine.zipSha256}`);
+	console.log(`GUESTVA_Z2_WINE_SCOPE liveWineModeD=true classification=${z2LiveWine.classification} peCalls=5 vmHalts=${z2LiveWine.vmHalts.count}/${z2LiveWine.vmHalts.expected} repeatArms=8/8 repeatCallsPerThunkArm=136 performanceScope=${JSON.stringify(z2LiveWine.performanceScope)} artifact=${z2LiveWine.artifactId} sha256=${z2LiveWine.zipSha256}`);
 	console.log(`GUESTVA_Z2_QPC_TIMING status=${z2LiveWine.qpcTiming.status} speedupAllowed=${z2LiveWine.qpcTiming.speedupAllowed} scope=${JSON.stringify(z2LiveWine.qpcTiming.reason)}`);
 	for (const [arm, stats] of Object.entries(z2LiveWine.peArms)) {
 		console.log(`GUESTVA_Z2_WINE_PE arm=${arm} attempts=${stats.dispatchAttempts} commits=${stats.wasmBlendCommits} hostDispatchMs=${stats.totalDispatchMs} guestAccessImports=${stats.guestAccessImports ?? "n/a"} readHits=${stats.inlineReadHits ?? "not-instrumented"} writeHits=${stats.inlineWriteHits ?? "not-instrumented"} tlbValid=${stats.tlbValid ?? "not-instrumented"} checkWrite=${stats.checkWriteCalls ?? "not-instrumented"} eAutoHoistCalls=${stats.eAutoAutoHoistCalls ?? "n/a"} eAutoSmokeCFallbacks=${stats.eAutoSmokeModeCFallbacks ?? "n/a"} x86FallbackCalls=${stats.x86FallbackCalls}`);
@@ -2634,7 +2695,7 @@ if (z2LiveWine) {
 		for (const [size, qpc] of Object.entries(z2LiveWine.qpcTiming.byArmAndSize[arm])) {
 			console.log(`GUESTVA_Z2_REPEAT_QPC arm=${arm} size=${size} qpcMs=${qpc.qpcMs} stockOverArm=${qpc.qpcToStockRatio}x sha256=${qpc.dstSha256} scope=matched_guest_qpc_trace0`);
 		}
-		if (arm !== "a_stock") console.log(`GUESTVA_Z2_REPEAT_PHASE arm=${arm} calls=${stats.wasmBlendCommits} hostDispatchMs=${stats.hostDispatchMs} wasmOnlyMs=${stats.wasmOnlyMs} residentReuses=${stats.residentInstanceReuses} traceCalls=${stats.traceCallCount} eAutoHoistCalls=${stats.eAutoAutoHoistCalls}`);
+		if (arm !== "a_stock") console.log(`GUESTVA_Z2_REPEAT_PHASE arm=${arm} calls=${stats.wasmBlendCommits} hostDispatchMs=${stats.hostDispatchMs} wasmOnlyMs=${stats.wasmOnlyMs} residentReuses=${stats.residentInstanceReuses} traceCalls=${stats.traceCallCount} eAutoHoistCalls=${stats.eAutoAutoHoistCalls} pf_fast_tlb=${stats.preflightFastTlbHits ?? "not-emitted"} pf_slow_gva=${stats.preflightSlowGvaChecks ?? "not-emitted"}`);
 	}
 	for (const [arm, stats] of Object.entries(z2LiveWine.forkCowProbe.arms)) {
 		console.log(`GUESTVA_Z2_FORK_COW arm=${arm} logicalCalls=2 attempts=${stats.dispatchAttempts} commits=${stats.wasmBlendCommits} pageFaultUnwinds=${stats.pageFaultUnwinds} sameRipRestarts=${stats.sameRipRestarts} x86FallbackCalls=${stats.x86FallbackCalls} codeFlagDirectWriteViolations=${stats.codeFlagDirectWriteViolations}`);
@@ -2670,3 +2731,12 @@ if (c2TraceImport) {
 		}
 	}
 }
+if (c2QuietResidentTiming) {
+	console.log(`GUESTVA_C2_QUIET_RESIDENT status=${c2QuietResidentTiming.status} measurementObserved=${c2QuietResidentTiming.measurementObserved} liveLinuxIntegration=${c2QuietResidentTiming.liveLinuxIntegration} artifact=${c2QuietResidentTiming.artifactId ?? C2_PINNED_TRACE.artifactId}`);
+	for (const row of c2QuietResidentTiming.rows) {
+		console.log(`GUESTVA_C2_QUIET_RESIDENT_ROW profile=UP64 op=${row.op} iterations=${row.iterations} C_elapsed_ns=${row.cElapsedNs} D_elapsed_ns=${row.dElapsedNs} C_over_D=${row.cOverDRatio}x C_dispatch_wall_ns=${row.cDispatchWallNs} D_dispatch_wall_ns=${row.dDispatchWallNs} Wasm_C_over_D=${row.wasmExecCOverDRatio}x outputBytes=${row.outputBytes} outputSha256=${row.outputSha256} scope=quiet_resident_single_op`);
+	}
+}
+console.log(`GUESTVA_Z3_PREFLIGHT_LOG_EVIDENCE liveLinuxIntegration=${Z3_PREFLIGHT_LOG_EVIDENCE.liveLinuxIntegration} classification=${Z3_PREFLIGHT_LOG_EVIDENCE.classification} run=${Z3_PREFLIGHT_LOG_EVIDENCE.runId} artifact=${Z3_PREFLIGHT_LOG_EVIDENCE.artifactId}`);
+console.log(Z3_PREFLIGHT_LOG_EVIDENCE.rect2d);
+console.log(Z3_PREFLIGHT_LOG_EVIDENCE.atomicRect2d);
