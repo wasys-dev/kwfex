@@ -575,22 +575,26 @@ function verifyC1GuestVaAtomics(rawPath) {
     const xor64 = exported(ex, "rmw_xor", 64);
     const xchg64 = exported(ex, "rmw_xchg", 64);
     const cas64 = exported(ex, "cmpxchg", 64);
+    const asU64 = (value) => BigInt.asUintN(64, value);
     const va64 = base + 0x108n;
     store64(va64, 0x1_0000_0000n);
-    ensure(load64(va64) === 0x1_0000_0000n &&
-           add64(va64, 5n) === 0x1_0000_0000n && load64(va64) === 0x1_0000_0005n &&
-           sub64(va64, 2n) === 0x1_0000_0005n && load64(va64) === 0x1_0000_0003n,
+    ensure(asU64(load64(va64)) === 0x1_0000_0000n &&
+           asU64(add64(va64, 5n)) === 0x1_0000_0000n &&
+           asU64(load64(va64)) === 0x1_0000_0005n &&
+           asU64(sub64(va64, 2n)) === 0x1_0000_0005n &&
+           asU64(load64(va64)) === 0x1_0000_0003n,
            `${label}: u64 load/store/add/sub behavior mismatch`);
-    ensure(or64(va64, 0x100n) === 0x1_0000_0003n &&
-           and64(va64, 0x1_0000_00ffn) === 0x1_0000_0103n &&
-           xor64(va64, 3n) === 0x1_0000_0003n &&
-           xchg64(va64, 0xdeadbeefcafebaben) === 0x1_0000_0000n &&
-           load64(va64) === 0xdeadbeefcafebaben,
+    ensure(asU64(or64(va64, 0x100n)) === 0x1_0000_0003n &&
+           asU64(and64(va64, 0x1_0000_00ffn)) === 0x1_0000_0103n &&
+           asU64(xor64(va64, 3n)) === 0x1_0000_0003n &&
+           asU64(xchg64(va64, 0xdeadbeefcafebaben)) === 0x1_0000_0000n &&
+           asU64(load64(va64)) === 0xdeadbeefcafebaben,
            `${label}: u64 and/or/xor/xchg behavior mismatch`);
-    ensure(cas64(va64, 1n, 2n) === 0xdeadbeefcafebaben &&
-           load64(va64) === 0xdeadbeefcafebaben &&
-           cas64(va64, 0xdeadbeefcafebaben, 0x123456789abcdef0n) === 0xdeadbeefcafebaben &&
-           load64(va64) === 0x123456789abcdef0n,
+    ensure(asU64(cas64(va64, 1n, 2n)) === 0xdeadbeefcafebaben &&
+           asU64(load64(va64)) === 0xdeadbeefcafebaben &&
+           asU64(cas64(va64, 0xdeadbeefcafebaben, 0x123456789abcdef0n)) ===
+             0xdeadbeefcafebaben &&
+           asU64(load64(va64)) === 0x123456789abcdef0n,
            `${label}: u64 cmpxchg mismatch/failure old values mismatch`);
 
     const beforeMisaligned = host.readGuest(va32, 32);
