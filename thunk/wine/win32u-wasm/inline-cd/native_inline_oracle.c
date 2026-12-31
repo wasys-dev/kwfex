@@ -358,12 +358,18 @@ int main(void) {
           area = -area;
         }
         int32_t min_x = x0, max_x = x0, min_y = y0, max_y = y0;
-        if (x1 < min_x) min_x = x1; if (x1 > max_x) max_x = x1;
-        if (x2 < min_x) min_x = x2; if (x2 > max_x) max_x = x2;
-        if (y1 < min_y) min_y = y1; if (y1 > max_y) max_y = y1;
-        if (y2 < min_y) min_y = y2; if (y2 > max_y) max_y = y2;
-        if (min_x < 0) min_x = 0; if (max_x >= bw) max_x = bw - 1;
-        if (min_y < 0) min_y = 0; if (max_y >= bh) max_y = bh - 1;
+        if (x1 < min_x) min_x = x1;
+        if (x1 > max_x) max_x = x1;
+        if (x2 < min_x) min_x = x2;
+        if (x2 > max_x) max_x = x2;
+        if (y1 < min_y) min_y = y1;
+        if (y1 > max_y) max_y = y1;
+        if (y2 < min_y) min_y = y2;
+        if (y2 > max_y) max_y = y2;
+        if (min_x < 0) min_x = 0;
+        if (max_x >= bw) max_x = bw - 1;
+        if (min_y < 0) min_y = 0;
+        if (max_y >= bh) max_y = bh - 1;
         int64_t b01 = ((y1 - y0) < 0 || ((y1 - y0) == 0 && (x1 - x0) > 0)) ? 0 : -1;
         int64_t b12 = ((y2 - y1) < 0 || ((y2 - y1) == 0 && (x2 - x1) > 0)) ? 0 : -1;
         int64_t b20 = ((y0 - y2) < 0 || ((y0 - y2) == 0 && (x0 - x2) > 0)) ? 0 : -1;
