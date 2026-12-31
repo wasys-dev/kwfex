@@ -60,13 +60,14 @@ const report = {
 		icdLibraryPath: "/usr/lib/kw/x86_64/libvulkan_kw.so",
 		dxvk: "1.10.3 from the pinned #91 disk",
 		attachTo: "the same active official-page KW.vm through KW.vm.exec",
+		assetAvailability: "blocked: live guest inventory in C1 run 52889808641 (artifact 18298967765) found wow64 and proton-x86_64 Wine libraries absent",
 	},
 	checks: checks.map(([name]) => name),
 	limitations: [
 		"This source-contract check does not claim that a live x86 application was launched by the official page in this workflow.",
-		"The frozen #91 asset includes wow64; proton-x86_64 requires its own separately pinned Wine asset.",
+		"The pinned #91 guest probe found /opt/wine/wow64/lib/wine and /opt/wine/proton-x86_64/files/lib/wine absent; only proton-arm64 was present, so this x86 relay command is a launch contract and not a runnable asset claim.",
 	],
 };
 mkdirSync(dirname(out), { recursive: true });
 writeFileSync(out, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`C3_UPSTREAM_ROUTE_CONTRACT_PASS checks=${checks.length} stock=proton-arm64/aarch64+FEX x86=wow64/x86_64`);
+console.log(`C3_UPSTREAM_ROUTE_CONTRACT_PASS checks=${checks.length} stock=proton-arm64/aarch64+FEX x86=wow64/x86_64 liveAsset=missing-in-frozen-91`);

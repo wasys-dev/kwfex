@@ -43,8 +43,6 @@ const output = {
 		audio: "keep the same kw-wine-env ALSA/dmix settings; do not set KW_WINE_SOUND=null",
 		comparison: "both x86 arms must use the same flavour, Wine/DXVK assets, ICD, and relay",
 	},
-	assetAvailability: flavour === "wow64"
-		? "present in frozen #91 wine-opt.ext4"
-		: "upstream selector exists; this flavour is absent from frozen #91 wine-opt.ext4 and needs a separately pinned matching asset",
+	assetAvailability: "not runnable with frozen #91 runtime: live guest inventory in C1 run 52889808641 (artifact 18298967765) found only proton-arm64; wow64 and proton-x86_64 libraries were absent",
 };
 console.log(JSON.stringify(output, null, 2));

@@ -66,7 +66,7 @@ gh workflow run abi10-official-page.yml \
 
 ## Matched x86-64 desktop-relay contract
 
-For an x86 Thunk comparison, keep the existing official-page `KW.vm` and its wland/Xwayland, browser input, and ALSA route. Use the same x86 flavour, DXVK, ICD, and page VM in both arms. The selected ready asset is `wow64` from #91: its Unix ELF is x86-64, `kw-wine-env wow64` selects `VK_DRIVER_FILES=/usr/lib/kw/x86_64/kw_icd.json`, and that JSON names `/usr/lib/kw/x86_64/libvulkan_kw.so`. The pinned `dxvk-1` payload is DXVK 1.10.3 (`8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6`).
+For a future x86 Thunk comparison, keep the existing official-page `KW.vm` and its wland/Xwayland and browser input path. The intended `wow64` Unix ELF is x86-64; `kw-wine-env wow64` selects `VK_DRIVER_FILES=/usr/lib/kw/x86_64/kw_icd.json`, which names `/usr/lib/kw/x86_64/libvulkan_kw.so`. The pinned `dxvk-1` payload is DXVK 1.10.3 (`8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6`). However, the live guest inventory in C1 run `52889808641` (artifact `18298967765`) found `/opt/wine/wow64/lib/wine` and `/opt/wine/proton-x86_64/files/lib/wine` absent; only the `proton-arm64` library was present. The x86 command below describes the intended relay invocation, but it cannot launch against frozen #91 as currently packaged. A separately pinned matching x86 Wine asset is required before live x86 use.
 
 After the app page has created the VM, generate the safe guest command for the consumer's program and call it through that same page instance:
 
@@ -75,7 +75,7 @@ node test/abi10-official-page/relay-command.mjs \
   --flavour wow64 --program /game/your-probe.exe -- --your-argument
 ```
 
-The JSON result contains a `vmExec.configureDxvk` command and a separate `vmExec.launchProgram` command. Run the setup once on that prefix, then use the launch command in each comparison arm through the same `KW.vm.exec("sh", ["-lc", launchProgram], { timeout: 300000 })` page instance. `vmExec.guestCommand` is the convenience setup-plus-launch sequence for one-off use. Keep the page VM alive while the consumer observes its window and sends input. The helper's `proton-x86_64` option describes the upstream selector and dual x86_64/i386 ICD list, but #91 does not contain that Wine asset; it is rejected as an asset claim until a separately pinned matching disk is supplied. Do not compare the stock `proton-arm64` page timings with the x86 route.
+The JSON result contains a `vmExec.configureDxvk` command and a separate `vmExec.launchProgram` command. If a matching x86 Wine asset is supplied, run setup once on that prefix, then use the launch command in each comparison arm through the same `KW.vm.exec("sh", ["-lc", launchProgram], { timeout: 300000 })` page instance. `vmExec.guestCommand` is the convenience setup-plus-launch sequence for one-off use. Keep the page VM alive while the consumer observes its window and sends input. The helper's `proton-x86_64` option describes the upstream selector and dual x86_64/i386 ICD list. Do not compare the stock `proton-arm64` page timings with an x86 route.
 
 `#94 @ e76bcdbe` remains an optional device-only workaround. If a measured device needs it at `maxVertexAttributes=16`, apply the same workaround to both x86 arms and record its exact input. It is not enabled by this entry.
 
