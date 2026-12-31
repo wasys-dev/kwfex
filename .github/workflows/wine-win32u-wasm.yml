@@ -627,9 +627,9 @@ jobs:
           node --check "$ICD/build_raw_wine_guestva.mjs"
           node --check "$ICD/test_wine_dib_inline_parity.mjs"
 
-          # 1. Fetch pinned Z3 #115 emitter artifact (18302083817, c55484cf: 100% of all 22 Wasm SIMD 1.0 memory opcodes + chunked bulk + 4-slot MRU)
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18302083817/zip" > "$RUNNER_TEMP/z3_inline.zip"
-          echo "6adc28337ff470572ec12068cdae2008a8f65120c39317141d059f65f1ce6704  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          # 1. Fetch pinned Z3 #115 emitter artifact (18303972547, bb2e9486: 22/22 SIMD opcodes + atomic store_u128 + chunked bulk + 4-slot MRU)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18303972547/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "0d539f4907b550ac8310d9b28992a1678dbea15ac095861c253e73ce77f089e5  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
           rm -f "$RUNNER_TEMP/z3_inline.zip"
           Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
@@ -840,6 +840,7 @@ jobs:
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw_simd.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
             --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-c "$OUT/kwfex_wine_dib_mode_c_simd.wasm" \
             --out-d "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru_simd.wasm" \
             --report "$OUT/emit-report-up64-shared-mru-simd.json" \
             --counters --hoist-mru --mru-read-slots 4
@@ -851,10 +852,12 @@ jobs:
             --report "$OUT/emit-report-up32-shared-mru-simd.json" \
             --counters --hoist-mru --mru-read-slots 4
 
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_c_simd.wasm"
           wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru_simd.wasm"
           wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru_simd.wasm"
 
-          wasm2wat --enable-memory64 --enable-multi-memory "$OUT/wine_dib_raw_simd.wasm" > "$RUNNER_TEMP/raw_simd.wat"
+          # wine_dib_raw_simd.wasm is Z3's pre-rewrite IR (imported raw memidx=0 before rewrite); inspect mode_c_simd (valid!) & raw (--no-check)!
+          wasm2wat --no-check --enable-memory64 --enable-multi-memory "$OUT/wine_dib_raw_simd.wasm" > "$RUNNER_TEMP/raw_simd.wat"
           wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru_simd.wasm" > "$RUNNER_TEMP/d64_simd.wat"
           python3 - "$RUNNER_TEMP/raw_simd.wat" "$RUNNER_TEMP/d64_simd.wat" "$OUT/emit-report-up64-shared-mru-simd.json" "$OUT/simd-op-audit.json" <<'PY'
           import json, pathlib, re, sys
