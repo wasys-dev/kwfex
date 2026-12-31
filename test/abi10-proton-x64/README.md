@@ -1,0 +1,12 @@
+# Z3 ABI 10 x86-64 GE-Proton Data/Prefix Overlay & PE Smoke (`test/abi10-proton-x64/`)
+
+Prepares a **separate writable data overlay** (`proton-x64-data.img`) for **`GE-Proton11-20-x86_64`** by reusing immutable **`#91` artifact `18270370386`** (`wine-opt.ext4` mounted `readOnly: true` — zero bundle repack, zero second browser harness, zero edits to `#104`/`#101`/`#91`), verifies all 5 stages explicitly in GitHub Actions CI, and emits `proton-x64-launch-descriptor.json` for **`C3 #104`**:
+
+- **(a) Packaged files (`verify-opt-inventory.sh`)**: SHA-256 verification & read-only ext4 mount inventory of `#91`'s immutable `wine-opt.ext4` (`proton-x86_64`, `wow64`, `dxvk-1/2/3`, `vkd3d-proton`, `readelf -h` confirming x86-64 ELF vs ARM64).
+- **(b) Installed dependencies (`prepare-and-smoke.mjs`, Boot 1)**: copies `#91` `wine-data.img` -> separate writable `proton-x64-data.img`, runs upstream `setup.sh proton-x86_64` for `amd64`/`i386` libs (zero re-download of GE-Proton), and stages `#91` `x86_64`/`arm64` ICDs cleanly (recording `i386` ICD absent in `#91`).
+- **(c) Prepared prefix (`prepare-and-smoke.mjs`, Boot 1)**: initializes `/home/user/.kw-wine/proton-x86_64` (distinct from `wow64` and `proton-arm64`) via `kw-wine-env proton-x86_64; wine wineboot; wineserver -w`.
+- **(d) Live mount paths (`prepare-and-smoke.mjs`, Boot 2 fresh VM)**: verifies `/opt/wine/proton-x86_64` is NOT shadowed by the official page's ARM-only bind mount (`/run/kw-wine-tree`), verifies live `readelf -h` machine = `Advanced Micro Devices X86-64` (NOT AArch64), and verifies exact `kw-wine-env` paths.
+- **(e) Actual execution (`prepare-and-smoke.mjs`, Boot 2 fresh VM)**: executes unchanged upstream `test/wine/pe/kwhello.c` (`x86_64-windows-gnu`) via `kw-wine proton-x86_64 /mnt/pe/kwhello.exe`, asserting exact stdout (`kwhello: 64-bit, thread 16, faults 1, file ok`), exit code `0`, and strict clean `halt 0` on **both** VMs (`forcedHostStop: false`).
+
+## Anti-Shadowing Note for `C3 #104`
+Upstream `web/src/apps/wine.ts` (`wine.sh`) bind-mounts the ARM-only `~/.local/share/kw-wine/wine-<ARM_ID>` tree over `/opt/wine`, hiding the `kwwine` ext4 disk. When launching the opt-in x86-64 GE-Proton path, `C3 #104` must NOT let `wine.sh` shadow `/opt/wine` and must verify `/opt/wine/proton-x86_64/files/lib/wine/x86_64-unix/ntdll.so` is `X86-64` ELF before launch. Never compare `proton-arm64`+FEX against `proton-x86_64` as a matched control.
