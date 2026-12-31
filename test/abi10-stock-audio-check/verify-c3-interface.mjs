@@ -63,8 +63,8 @@ assert.doesNotMatch(relay.vmExec.launchProgram, /-nosound/);
 const report = {
 	result: "C1_STOCK_AUDIO_C3_INTERFACE=PASS",
 	c3Source: {
-		commit: "b9a1e9ee6f19dd80e1f1a3faaf6fb4f19b87e72b",
-		entryRunId: "52864294208",
+		commit: "7b58f54c316aa85a021d67a67ee58b53987900b2",
+		entryRunId: "52868882523",
 		contractPath: "test/abi10-official-page/contract.json",
 		relayPath: "test/abi10-official-page/relay-command.mjs",
 	},
@@ -81,7 +81,7 @@ const report = {
 		mustReuseCurrentPageVm: relay.relayRequirements.reuseCurrentPageVm,
 	},
 	liveAudioScenarioRun: false,
-	liveAudioScenarioReason: "C3 owns the page session; this check validates the published relay contract and does not start a second page boot.",
+	liveAudioScenarioReason: "C3 owns the page session; run 52868882523 verified its official-page entry but did not invoke the C1 audio consumer. This workflow runs mock contexts only and does not start a second page boot.",
 	actualAudioVmExitRequired: { code: 0, kind: "halt", reason: "halt" },
 };
 

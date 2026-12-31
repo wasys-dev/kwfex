@@ -1,28 +1,54 @@
-# ABI 10 stock-page audio check
+# ABI 10 stock-page audio consumer
 
-This consumer is pinned to C3's published official-page interface at
-`wasys-dev/kwfex@b9a1e9ee6f19dd80e1f1a3faaf6fb4f19b87e72b`:
+`run-stock-audio-consumer.mjs` is an executable consumer for C3's in-session
+official-page callback. It uses the live `KW.vm` relay provided by C3 and does
+not create a page, boot a VM, build an image, or run a separate close boot.
 
-- `test/abi10-official-page/contract.json`
-- `test/abi10-official-page/relay-command.mjs`
-- C3 entry run `52864294208`
+The consumer requires `scenarioOptions.peHostPath` (or `peBytes`) to refer to
+the immutable `pe_scene_probe.exe` with SHA-256
+`1a48fa7c8a6e7e2a17af904bac7329d67ee01b48e47869a3f52bdb9fa7950929`. It
+verifies the bytes on the runner, stages them through `ctx.relay.writeFile`,
+checks the guest-side SHA-256, and launches that exact PE through
+`ctx.relay.buildWineEnvCommand` and `ctx.relay.exec`.
 
-The contract describes the supported stock page (`proton-arm64` + FEX,
-`aarch64`, normal `kw-wine-env` ALSA/dmix route). Its relay helper describes a
-matched x86-64 `wow64` launch through the same active `KW.vm`, preserving
-`DISPLAY=:1`, wland input, DXVK 1.10.3, and the same ALSA/dmix configuration.
-The CI check validates those published values and the generated setup/launch
-commands. It does not build or boot another page.
+## Audio evidence expected from C3
 
-The live tail check is deliberately gated on C3's working shared page entry.
-When that entry is ready, the single audio scenario must run through the same
-active page VM and record SoundSink/AudioWorklet completion and gap telemetry,
-the selected Wine flavour, Unix ELF and ICD architectures, and the audio
-scenario VM's own `{code: 0, kind: "halt", reason: "halt"}` exit. Mixer output
-is judged by audible completion and gap/underrun evidence; unmixed sample hashes
-are not an oracle through dmix. A `-nosound` run is not audio evidence.
+The consumer takes pre-playback and post-playback telemetry snapshots. For a
+tail verdict, the post-playback snapshot must include post-mixer browser PCM
+capture, in addition to the source and AudioWorklet counters. A supported
+capture shape is:
 
-The C3 relay helper emits commands for `KW.vm.exec`; it is not itself a live
-session handle. The current C3 workflow has no reusable-workflow entry or
-cross-run VM attachment. Therefore this PR's CI validates the wire-up only
-while C3's entry is in progress. It never launches a duplicate page bootstrap.
+```js
+{
+  soundSink: { frames, chunks },
+  audioWorklet: { mode, state, sampleRate, framesRendered, underruns, dropped },
+  capture: {
+    stage: "audio-worklet-output",
+    format: "s16le",
+    channels: 2,
+    sampleRate: 48000,
+    incremental: true,
+    data: Uint8Array
+  }
+}
+```
+
+`capture.data` may instead be exposed as `pcmS16LEBase64`. The capture must
+represent the interval since the preceding snapshot (or be cumulative with a
+stable byte prefix). The consumer classifies the non-silent output window and
+following silence separately. It does not compare an unmixed sample hash.
+Counter-only or pre-mixer-only evidence is reported `BLOCKED`; no stock-mixer
+tail conclusion is inferred from it.
+
+The route probe is wrapped with `buildWineEnvCommand` and checks the same
+session's `/etc/asound.conf`, playback device, and `KW_WINE_SOUND` value. It
+requires `pcm.!default` to route through `kwmix` configured as `dmix`. `-nosound`,
+`KW_WINE_SOUND=null`, disabled sound, and missing device/config are not valid
+audio evidence.
+
+Every outcome calls `ctx.shutdownSamePageVm()` and requires that same VM's
+awaited `{ code: 0, kind: "halt", reason: "halt" }`, with no separate-boot
+fallback, timeout, or forced stop. The mock CI suite checks the consumer logic
+against the pinned PE but does not boot the official page. C3 remains the only
+owner of live page setup and invokes this module when its in-session consumer
+hook is available.
