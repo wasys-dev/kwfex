@@ -1110,6 +1110,80 @@ jobs:
           wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm"
           wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up64_shared.wasm"
           wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up32_shared.wasm"
+
+          # 6d. Real-kernel-compatible NON-SHARED C2 #118 live set (UP64 max=262144, UP32 max=65536, shared=false)
+          # PLUS raw marked inputs so any consumer can re-emit against arbitrary kernel env.memory limits!
+          cp "$OUT/wine_dib_raw.wasm" "$OUT/kwfex_wine_dib_guestva_raw.wasm"
+          cp "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" "$OUT/kwfex_wine_dib_z3e_raw.wasm"
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_d0_up64_c2.wasm" \
+            --report "$OUT/emit-report-d0-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --emit-page-slice --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_up64_c2.wasm" \
+            --report "$OUT/emit-report-z3e-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_wp_up64_c2.wasm" \
+            --report "$OUT/emit-report-z3e-wp-up64-c2.json"
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_wine_dib_d0_up32_c2.wasm" \
+            --report "$OUT/emit-report-d0-up32-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --emit-page-slice --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_up32_c2.wasm" \
+            --report "$OUT/emit-report-z3e-up32-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_wp_up32_c2.wasm" \
+            --report "$OUT/emit-report-z3e-wp-up32-c2.json"
+
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d0_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up64_c2.wasm"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_d0_up32_c2.wasm"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_c2.wasm"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up32_c2.wasm"
+
+          node --input-type=module - "$OUT" <<'JS'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          const out = process.argv[2];
+          const stub = (withCheckWrite) => ({
+            tlb_r_base: () => 0n, tlb_w_base: () => 0n, tlb_valid: () => 0,
+            load_u8: () => 0, load_u16: () => 0, load_u32: () => 0, load_u64: () => 0n,
+            store_u8: () => 0, store_u16: () => 0, store_u32: () => 0, store_u64: () => 0,
+            last_status: () => 0,
+            ...(withCheckWrite ? { check_write: () => 0 } : {}),
+          });
+          const mem64 = new WebAssembly.Memory({ initial: 46n, maximum: 32768n, address: "i64", shared: false });
+          const mem32 = new WebAssembly.Memory({ initial: 46, maximum: 32768, shared: false });
+          for (const [f, mem, is64, wp] of [
+            ["kwfex_wine_dib_d0_up64_c2.wasm", mem64, true, false],
+            ["kwfex_wine_dib_z3e_up64_c2.wasm", mem64, true, false],
+            ["kwfex_wine_dib_z3e_wp_up64_c2.wasm", mem64, true, true],
+            ["kwfex_wine_dib_d0_up32_c2.wasm", mem32, false, false],
+            ["kwfex_wine_dib_z3e_up32_c2.wasm", mem32, false, false],
+            ["kwfex_wine_dib_z3e_wp_up32_c2.wasm", mem32, false, true],
+          ]) {
+            const mod = new WebAssembly.Module(readFileSync(`${out}/${f}`));
+            const inst = new WebAssembly.Instance(mod, { kwfex_guestva: stub(wp), kwfex_guestva_backing: { mem } });
+            assert.equal(inst.exports.kwfex_inline_layout_info(2), is64 ? 1 : 0, `${f} isMem64`);
+            assert.equal(inst.exports.kwfex_inline_layout_info(5), 0, `${f} backingShared=0`);
+            assert.equal(inst.exports.kwfex_inline_layout_info(10), wp ? 1 : 0, `${f} writeProbe`);
+          }
+          console.log("C2_NON_SHARED_LIVE_SET_LINK_OK=1 count=6 mem64_max=32768 mem32_max=32768");
+          JS
           # Log kwfex_z3e_solid_32 WAT excerpt (up64 vs up32) to diagnose any i32.wrap_i64 loop delta
           wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm" > "$RUNNER_TEMP/z3e_up64.wat"
           wasm2wat --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm" > "$RUNNER_TEMP/z3e_up32.wat"
