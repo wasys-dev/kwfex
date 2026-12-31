@@ -439,7 +439,7 @@ jobs:
               exit 1
             fi
           done
-          for fn in blend_rects_555 blend_rects_16; do
+          for fn in kwfex_wine_blend_555 kwfex_wine_blend_565; do
             if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " \
               "$out/wine-auto-hoist-simd.log"; then
               echo "LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=FAIL missing mixed-width loop for $fn" >&2
@@ -447,9 +447,9 @@ jobs:
               exit 1
             fi
           done
-          if ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=blend_rects_555 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
+          if ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=kwfex_wine_blend_555 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
               "$out/wine-auto-hoist-simd.log" ||
-             ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=blend_rects_16 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
+             ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=kwfex_wine_blend_565 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
               "$out/wine-auto-hoist-simd.log"; then
             echo 'LLVM_WINE_MIXED_WIDTH_SPANS=FAIL expected exact 2-byte dst and 4-byte src spans' >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
@@ -514,7 +514,7 @@ jobs:
               exit 1
             fi
           done
-          for fn in blend_rects_555 blend_rects_16; do
+          for fn in kwfex_wine_blend_555 kwfex_wine_blend_565; do
             if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " "$out/wine-auto-hoist.log"; then
               echo "LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=FAIL scalar candidate missing $fn" >&2
               cat "$out/wine-auto-hoist.log" >&2
