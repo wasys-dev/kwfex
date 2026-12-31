@@ -880,7 +880,7 @@ function parseZ2LiveWine(root) {
 		parity: lines.filter((line) => line.startsWith("Z2_LIVE_WINE_FAIR_7ARM_AB=")).length,
 	};
 	const expectedMarkers = { halt: 7, pe: 6, repeat: 7, cow: 6, parity: 1 };
-	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v3" ||
+	if (!["z2.abi10.live_wine_inline_d.summary.v3", "z2.abi10.live_wine_inline_d.summary.v4"].includes(summary.schema) ||
 		summary.policy !== "BIND-PHASE-1231-1726" || summary.traceInTimedLoop !== false ||
 		summary.liveLinuxIntegration !== true || summary.liveWineModeDAccepted !== true ||
 		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18324612325 ||
@@ -927,6 +927,14 @@ function parseZ2LiveWine(root) {
 		c: [420.8017, 410.7566], d0: [53.0741, 44.1201], e_auto: [35.5054, 21.8944],
 		z3e: [22.2998, 19.792], z3e_wp: [22.0009, 19.7635], z3e_v128: [6.2361, 3.5739],
 	};
+	const expectedResidentUsage = {
+		c: { pe: [1, 4], repeated: [0, 136], cow: [0, 2] },
+		d0: { pe: [1, 4], repeated: [0, 136], cow: [0, 2] },
+		z3e: { pe: [1, 8], repeated: [0, 137], cow: [0, 16] },
+		z3e_wp: { pe: [1, 4], repeated: [0, 136], cow: [0, 12] },
+		z3e_v128: { pe: [1, 4], repeated: [0, 136], cow: [0, 12] },
+		e_auto: { pe: [0, 0], repeated: [1, 135], cow: [0, 0] },
+	};
 	const guestResults = summary.repeatedAbGuestResults;
 	const hostResults = summary.repeatedAbHostResults;
 	const peResults = summary.realWinePeResults;
@@ -964,6 +972,9 @@ function parseZ2LiveWine(root) {
 			exactNumber(peRow.eAutoSmokeModeCFallbacks, 5, "Z2 e_auto PE C fallback calls") !== 5)) {
 			throw new Error(`Z2 e_auto PE smoke must be attributed to checked Wasm C: ${JSON.stringify(peRow)}`);
 		}
+		const expectedUsage = expectedResidentUsage[arm];
+		peRow.residentInstanceCreates = exactNumber(peRow.residentInstanceCreates, expectedUsage.pe[0], `Z2 PE ${arm}.residentInstanceCreates`);
+		peRow.residentInstanceReuses = exactNumber(peRow.residentInstanceReuses, expectedUsage.pe[1], `Z2 PE ${arm}.residentInstanceReuses`);
 		pe[arm] = peRow;
 
 		const guest = guestResults?.[arm];
@@ -991,11 +1002,10 @@ function parseZ2LiveWine(root) {
 		for (const [field, value] of [["dispatchAttempts", 136], ["wasmBlendCommits", 136], ["x86FallbackCalls", 0], ["codeFlagDirectWriteViolations", 0]]) {
 			exactNumber(host[field], value, `Z2 repeated ${arm}.${field}`);
 		}
-		const creates = exactNumber(peRow.residentInstanceCreates, 0, `Z2 ${arm} PE resident creates`) +
-			exactNumber(host.residentInstanceCreates, 1, `Z2 ${arm} repeat resident creates`);
-		const reuse = Number(host.residentInstanceReuses);
-		if (!Number.isSafeInteger(reuse) || reuse < 0) throw new Error(`Z2 ${arm} repeat resident reuse count is malformed`);
-		if (creates !== 1 || reuse < 135) throw new Error(`Z2 ${arm} resident instance attribution mismatch: creates=${creates} reuses=${reuse}`);
+		const repeatCreates = exactNumber(host.residentInstanceCreates, expectedUsage.repeated[0], `Z2 repeated ${arm}.residentInstanceCreates`);
+		const reuse = exactNumber(host.residentInstanceReuses, expectedUsage.repeated[1], `Z2 repeated ${arm}.residentInstanceReuses`);
+		const totalCreates = peRow.residentInstanceCreates + repeatCreates;
+		if (totalCreates !== 1) throw new Error(`Z2 ${arm} combined PE/repeat resident create count mismatch: ${totalCreates}`);
 		if (arm === "e_auto" && (exactNumber(host.eAutoAutoHoistCalls, 136, "Z2 e_auto repeat auto-hoist calls") !== 136 ||
 			exactNumber(host.eAutoSmokeModeCFallbacks, 0, "Z2 e_auto repeat C fallback calls") !== 0 ||
 			host.wasmFile !== "wine-auto-hoist-mode-d-up64-c2.wasm")) {
@@ -1024,8 +1034,14 @@ function parseZ2LiveWine(root) {
 			dispatchAttempts: 136,
 			wasmBlendCommits: 136,
 			x86FallbackCalls: 0,
-			residentInstanceCreates: creates,
+			residentInstanceCreates: totalCreates,
 			residentInstanceReuses: reuse,
+			residentInstanceUsage: {
+				pe: { creates: peRow.residentInstanceCreates, reuses: peRow.residentInstanceReuses },
+				repeated: { creates: repeatCreates, reuses: reuse },
+			},
+			primaryModule: host.primaryModule ?? null,
+			checkedModeCFallback: host.checkedModeCFallback ?? null,
 			eAutoAutoHoistCalls: host.eAutoAutoHoistCalls ?? 0,
 			traceCallCount: traceCalls,
 		};
@@ -1034,6 +1050,8 @@ function parseZ2LiveWine(root) {
 		if (!cowStats) throw new Error(`Z2 fair fork-COW result missing ${arm}`);
 		const cowRow = {
 			dispatchAttempts: Number(cowStats.dispatchAttempts),
+			residentInstanceCreates: exactNumber(cowStats.residentInstanceCreates, expectedUsage.cow[0], `Z2 COW ${arm}.residentInstanceCreates`),
+			residentInstanceReuses: exactNumber(cowStats.residentInstanceReuses, expectedUsage.cow[1], `Z2 COW ${arm}.residentInstanceReuses`),
 			wasmBlendCommits: exactNumber(cowStats.wasmBlendCommits, 2, `Z2 COW ${arm}.wasmBlendCommits`),
 			pageFaultUnwinds: Number(cowStats.pageFaultUnwinds),
 			sameRipRestarts: exactNumber(cowStats.sameRipRestarts, 2, `Z2 COW ${arm}.sameRipRestarts`),
@@ -1051,6 +1069,8 @@ function parseZ2LiveWine(root) {
 		const cowBanner = lines.find((line) => line.startsWith(`Z2_SEPARATE_FORK_COW_PROBE arm=${arm} `));
 		if (!cowBanner?.includes("commits=2 ") || !cowBanner.includes("same_rip_restarts=2 ") ||
 			!cowBanner.includes("x86_fb=0 code_flag_violations=0")) throw new Error(`Z2 COW banner mismatch for ${arm}`);
+		cowRow.primaryModule = cowStats.primaryModule ?? null;
+		cowRow.checkedModeCFallback = cowStats.checkedModeCFallback ?? null;
 		cow[arm] = cowRow;
 	}
 	for (const arm of allArms) {
