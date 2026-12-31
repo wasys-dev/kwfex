@@ -38,18 +38,11 @@ guest_node_ptr kwfex_guestva_select(guest_node_ptr left, guest_node_ptr right,
   return choose_right ? right : left;
 }
 
-__attribute__((noinline, visibility("default")))
+__attribute__((noinline, optnone, visibility("default")))
 guest_node_ptr kwfex_guestva_phi(guest_node_ptr left, guest_node_ptr right,
                                  uint32_t choose_right) {
-  guest_node_ptr result;
-  if (choose_right) {
-    private_branch_marker = 1;
-    result = right;
-  } else {
-    private_branch_marker = 2;
-    result = left;
-  }
-  return result;
+  private_branch_marker = choose_right ? 1 : 2;
+  return choose_right ? right : left;
 }
 
 __attribute__((visibility("default")))
