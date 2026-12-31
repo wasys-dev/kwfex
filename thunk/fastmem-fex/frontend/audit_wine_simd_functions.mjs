@@ -47,6 +47,14 @@ for (const name of exports) {
   if (name === "kwfex_guestva_portable_copy_u32") {
     assert(row.memory_copies > 0,
       `${name} should lower its validated identity loop to memory.copy`);
+  } else if (name === "kwfex_guestva_portable_over_u32") {
+    assert(row.v128_loads >= 2 && row.v128_stores >= 1 && row.simd_ops >= 30,
+      `${name} lacks the expected two-input vector loads, vector store, or SIMD body`);
+  } else if (name === "kwfex_guestva_premul_alpha_u32") {
+    // This in-place transform reads one source vector and writes one result
+    // vector; requiring a second load would contradict the ordinary-C body.
+    assert(row.v128_loads >= 1 && row.v128_stores >= 1 && row.simd_ops >= 30,
+      `${name} lacks its vector load/store or SIMD body`);
   } else {
     assert(row.simd_ops > 0, `${name} implementation ${implementation} was not SIMD-vectorized`);
   }
@@ -57,6 +65,14 @@ for (const name of exports) {
   rows.push(row);
   const marker = isWineAudit ? "WINE_AUTO_E_SIMD_FUNCTION_WAT" : "GUESTVA_SIMD_FUNCTION_WAT";
   console.log(`${marker} fn=${name} impl=$${implementation} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane}`);
+}
+if (exports.includes("kwfex_guestva_portable_over_u32") &&
+    exports.includes("kwfex_guestva_premul_alpha_u32")) {
+  const over = rows.find((row) => row.export === "kwfex_guestva_portable_over_u32");
+  const premul = rows.find((row) => row.export === "kwfex_guestva_premul_alpha_u32");
+  assert(over.v128_loads + premul.v128_loads >= 3 &&
+         over.v128_stores + premul.v128_stores >= 2,
+    "portable over plus premul must retain at least three vector loads and two stores");
 }
 writeFileSync(reportPath, `${JSON.stringify({ schema: "kwfex.c1-wine-function-simd.v1", rows }, null, 2)}\n`);
 console.log(`${isWineAudit ? "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT" : "GUESTVA_SIMD_FUNCTION_WAT_AUDIT"}=PASS functions=${rows.length}`);

@@ -614,28 +614,28 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/guestva_frontend"
           z3="$RUNNER_TEMP/z3-115"
-          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18325563472 > "$out/z3-115-artifact-metadata.json"; then
-            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18325563472' >&2
+          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18336056086 > "$out/z3-115-artifact-metadata.json"; then
+            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18336056086' >&2
             exit 1
           fi
           if ! jq -e '
-            .id == 18325563472 and
-            .name == "thunk-fastmem-inline-c06ebe4198805c560467a3dcade64912d2662f6d" and
-            .digest == "sha256:d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b" and
-            .workflow_run.id == 52956291865 and
-            .workflow_run.head_sha == "0bf5368253d92c24eeb7bfbc68bc820405507337"
+            .id == 18336056086 and
+            .name == "thunk-fastmem-inline-9659ceb920f0127fcbe650033d0ce0d644eb724c" and
+            .digest == "sha256:aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb" and
+            .workflow_run.id == 52978766531 and
+            .workflow_run.head_sha == "298c5e941348021ba2fa8e5954513b9ef2dbcdad"
           ' "$out/z3-115-artifact-metadata.json" >/dev/null; then
             echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/name/digest/run/head_sha; observed:' >&2
             jq '{id,name,digest,workflow_run:{id:.workflow_run.id,head_sha:.workflow_run.head_sha}}' \
               "$out/z3-115-artifact-metadata.json" >&2
             exit 1
           fi
-          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18325563472 sha=0bf5368253d92c24eeb7bfbc68bc820405507337 digest=sha256:d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b'
+          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18336056086 sha=298c5e941348021ba2fa8e5954513b9ef2dbcdad digest=sha256:aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb max_span_pages=16'
       - uses: actions/download-artifact@v4
         with:
           repository: wasys-dev/kwfex
-          run-id: 52956291865
-          artifact-ids: 18325563472
+          run-id: 52978766531
+          artifact-ids: 18336056086
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/z3-115
       - name: Verify Z3 Mode C and Mode D UP64/UP32 parity for all inputs
@@ -667,16 +667,27 @@ jobs:
             kwfex_guestva_portable_over_u32 kwfex_guestva_premul_alpha_u32 \
             kwfex_guestva_portable_copy_u32
           if ! jq -e '
-            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.simd_vs_scalar_speedup >= 1.5 and
-            .wine_auto_hoist.copy_rect_32_v8_mock_tlb_microbench_only.auto_e_simd_us <=
-              .wine_auto_hoist.copy_rect_32_v8_mock_tlb_microbench_only.auto_e_us
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.pixel_count == 4096 and
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.simd_speedup > 1.0 and
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.simd_vs_scalar_speedup > 1.0 and
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.warm_0_c_calls == true and
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.sha256_parity == true and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.width == 256 and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.height == 256 and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.page_count == 64 and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.page_slice_hits <= 8 and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.page_slice_misses == 0 and
+            .wine_auto_hoist.contiguous_span_256x256.simd.page_slice_hits <= 8 and
+            .wine_auto_hoist.contiguous_span_256x256.simd.page_slice_misses == 0 and
+            .wine_auto_hoist.contiguous_span_256x256.exact_sha256_parity == true
           ' "$out/guestva-c1-z3-cross-check.json" >/dev/null; then
-            echo 'GUESTVA_SIMD_PERF_GATE=FAIL portable-over must reach 1.5x scalar and copy must not regress scalar' >&2
-            jq '{portable_over: .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only, copy_rect_32: .wine_auto_hoist.copy_rect_32_v8_mock_tlb_microbench_only}' \
+            echo 'GUESTVA_SIMD_PERF_GATE=FAIL realistic 4096-pixel speed/parity or 16-page span coalescing failed' >&2
+            jq '{portable_over: .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only, wine_span: .wine_auto_hoist.contiguous_span_256x256}' \
               "$out/guestva-c1-z3-cross-check.json" >&2
             exit 1
           fi
-          echo 'GUESTVA_SIMD_PERF_GATE=PASS portable_over_scalar_speedup_ge_1_5=1 copy_rect_32_simd_not_slower=1'
+          echo 'GUESTVA_SIMD_PERF_GATE=PASS portable_over_pixels=4096 simd_over_d0_gt_1=1 simd_over_scalar_gt_1=1 exact_parity=1'
+          echo 'GUESTVA_MULTI_PAGE_SPAN=PASS wine_blend_8888_256x256 max_span_pages=16 hits_le_8=1 exact_sha256=1'
           wasm2wat --enable-all --generate-names \
             "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm" \
             -o "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat"

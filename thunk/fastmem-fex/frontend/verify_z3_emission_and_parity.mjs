@@ -36,11 +36,12 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
   const raw = new Uint8Array(readFileSync(rawPath));
   const emitPageSliceHelpers = prefix === "auto-hoist" ||
     prefix.startsWith("wine-auto-hoist") || prefix.startsWith("portable-over-auto");
+  const maxSpanPages = emitPageSliceHelpers ? 16 : 8;
   const variants64 = z3.emitGuestVAVariants(raw, {
-    tlbLayout: up64Layout, emitCounters: true, emitPageSliceHelpers,
+    tlbLayout: up64Layout, emitCounters: true, emitPageSliceHelpers, maxSpanPages,
   });
   const variants32 = z3.emitGuestVAVariants(raw, {
-    tlbLayout: up32Layout, emitCounters: true, emitPageSliceHelpers,
+    tlbLayout: up32Layout, emitCounters: true, emitPageSliceHelpers, maxSpanPages,
   });
   const c = variants64.c;
   const d64 = variants64.d;
@@ -57,6 +58,9 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
   }
   for (const [label, d] of [["UP64", d64], ["UP32", d32]]) {
     ensure(d.report.mode === "D" && d.report.verification.ok, `${prefix}: ${label} Mode D post-emit verification failed`);
+    if (emitPageSliceHelpers)
+      ensure(d.report.maxSpanPages === 16,
+             `${prefix}: ${label} emitter span cap is ${d.report.maxSpanPages}, expected 16`);
     if (prefix === "simd-bulk") {
       ensure(d.report.verification.backingDirectSimdLoads > 0,
              `${prefix}: ${label} has no verified direct backing v128 loads`);
@@ -121,6 +125,7 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
     tlbLayout: c2Layout,
     emitCounters: true,
     emitPageSliceHelpers: true,
+    maxSpanPages: 16,
   });
   const d = variants.d;
   ensure(d.report.mode === "D" && d.report.verification.ok,
@@ -193,8 +198,12 @@ function generateC2WineModeD(rawPath, variant = "scalar") {
   const metadata = {
     schema: "kwfex.c1-c2-wine-mode-d.v1",
     variant,
-    z3_artifact_id: 18325563472,
-    z3_commit: "0bf5368253d92c24eeb7bfbc68bc820405507337",
+    z3_artifact_id: 18336056086,
+    z3_artifact_name: "thunk-fastmem-inline-9659ceb920f0127fcbe650033d0ce0d644eb724c",
+    z3_artifact_digest: "sha256:aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb",
+    z3_workflow_run_id: 52978766531,
+    z3_commit: "298c5e941348021ba2fa8e5954513b9ef2dbcdad",
+    max_span_pages: 16,
     profile: "up64",
     backing_memory: {
       address: "i64",
@@ -323,6 +332,29 @@ class GuestMemory {
     const start = BigInt(va) & ~PAGE_MASK;
     const end = (BigInt(va) + BigInt(length) - 1n) & ~PAGE_MASK;
     for (let page = start; page <= end; page += PAGE) this.mapPage(page);
+  }
+
+  mapContiguousRange(va, length) {
+    if (length <= 0) return;
+    const start = BigInt(va) & ~PAGE_MASK;
+    const end = (BigInt(va) + BigInt(length) - 1n) & ~PAGE_MASK;
+    const pageCount = Number((end - start) / PAGE) + 1;
+    const firstFrame = this.nextFrame;
+    const nextFrame = firstFrame + BigInt(pageCount) * PAGE + 0x3000n;
+    if (nextFrame + PAGE > BigInt(this.bytes.byteLength))
+      throw new Error("contiguous mock backing range exceeds Wasm memory");
+    for (let index = 0; index < pageCount; index++) {
+      const guestPage = start + BigInt(index) * PAGE;
+      if (this.pages.has(guestPage))
+        throw new Error(`contiguous mock GuestVA already mapped 0x${guestPage.toString(16)}`);
+      this.pages.set(guestPage, {
+        host: firstFrame + BigInt(index) * PAGE,
+        readable: true,
+        writable: true,
+        codeGuard: false,
+      });
+    }
+    this.nextFrame = nextFrame;
   }
 
   fillTlb(base, writing) {
@@ -613,13 +645,17 @@ function wineCase(host, instance, negativeStride) {
   return { out8888, out32, out555, out565, tableRed };
 }
 
-function prepareWineBlend(host, instance, width, height, exportName) {
+function prepareWineBlend(host, instance, width, height, exportName,
+                          { contiguous = false } = {}) {
   const srcBase = 0x92_0000_0000n;
-  const dstBase = srcBase + 0x1_0000n;
-  const colorVa = srcBase + 0x2_0000n;
   const byteLength = width * height * 4;
-  host.mapRange(srcBase, byteLength);
-  host.mapRange(dstBase, byteLength);
+  const rangeSpacing = BigInt(Math.ceil(byteLength / 4096) * 4096 + 0x10000);
+  const dstBase = srcBase + rangeSpacing;
+  const colorVa = dstBase + rangeSpacing;
+  const mapPixelRange = contiguous
+    ? host.mapContiguousRange.bind(host) : host.mapRange.bind(host);
+  mapPixelRange(srcBase, byteLength);
+  mapPixelRange(dstBase, byteLength);
   host.mapRange(colorVa, 4096);
 
   const srcBytes = new Uint8Array(byteLength);
@@ -1006,6 +1042,46 @@ function wineBlendBench(wasm, layout, width, height, exportName) {
   };
 }
 
+function wineBlendSpanProbe(wasm, layout, width, height, exportName,
+                            expectedDigest) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, true);
+  const prepared = prepareWineBlend(host, instance, width, height, exportName,
+                                    { contiguous: true });
+  host.primeRange(prepared.srcBase, prepared.byteLength,
+                  { read: true, write: false });
+  host.primeRange(prepared.dstBase, prepared.byteLength,
+                  { read: true, write: true });
+  ensure(typeof instance.exports.kwfex_inline_stats === "function" &&
+         typeof instance.exports.kwfex_inline_reset_stats === "function",
+         "Wine span probe requires pinned Z3 page-slice counters");
+  instance.exports.kwfex_inline_reset_stats();
+  const callbacksBefore = host.loadCalls + host.storeCalls;
+  prepared.run();
+  const callbacks = host.loadCalls + host.storeCalls - callbacksBefore;
+  const pageSliceHits = Number(
+    instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_HITS));
+  const pageSliceMisses = Number(
+    instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_MISSES));
+  const digest = sha256(prepared.output());
+  ensure(digest === expectedDigest,
+         `${exportName} ${width}x${height} contiguous-span output differs from Mode C`);
+  ensure(pageSliceHits > 0 && pageSliceHits <= 8 && pageSliceMisses === 0,
+         `${exportName} ${width}x${height} span count ${pageSliceHits} exceeds 8 or missed: misses=${pageSliceMisses}`);
+  ensure(callbacks === 0,
+         `${exportName} ${width}x${height} warm span probe used ${callbacks} callbacks`);
+  return {
+    width,
+    height,
+    byte_length: prepared.byteLength,
+    page_count: prepared.byteLength / 4096,
+    page_slice_hits: pageSliceHits,
+    page_slice_misses: pageSliceMisses,
+    callbacks,
+    sha256: digest,
+  };
+}
+
 function simdBulkCase(host, instance) {
   const src = 0xa0_0000_0000n;
   const dst = src + 0x1000n;
@@ -1096,16 +1172,17 @@ function u32Pattern(count, value) {
 }
 
 const PORTABLE_OVER_COUNT = 1024;
+const PORTABLE_OVER_BENCH_COUNT = 4096;
 const PORTABLE_COPY_WIDTH = 64;
 const PORTABLE_COPY_ROWS = 16;
 const PORTABLE_COPY_COUNT = PORTABLE_COPY_WIDTH * PORTABLE_COPY_ROWS;
 
-function portableOverSeed() {
-  const source = new Uint8Array(PORTABLE_OVER_COUNT * 4);
-  const destination = new Uint8Array(PORTABLE_OVER_COUNT * 4);
+function portableOverSeed(count = PORTABLE_OVER_COUNT) {
+  const source = new Uint8Array(count * 4);
+  const destination = new Uint8Array(count * 4);
   const sourceView = new DataView(source.buffer);
   const destinationView = new DataView(destination.buffer);
-  for (let i = 0; i < PORTABLE_OVER_COUNT; i++) {
+  for (let i = 0; i < count; i++) {
     const sourceAlpha = (i * 37 + 11) & 0xff;
     const destinationAlpha = (i * 19 + 83) & 0xff;
     const sourceBlue = (i * 7 + 3) % (sourceAlpha + 1);
@@ -1143,10 +1220,11 @@ function portableOverExpected(source, destination) {
   return expected;
 }
 
-function preparePortableOver(host, instance, { alias = false } = {}) {
+function preparePortableOver(host, instance,
+                             { alias = false, count = PORTABLE_OVER_COUNT } = {}) {
   const srcBase = 0x96_0000_0000n;
   const dstBase = 0x96_0001_0000n;
-  const { source, destination } = portableOverSeed();
+  const { source, destination } = portableOverSeed(count);
   host.mapRange(srcBase, source.length);
   if (alias) {
     host.mapPage(srcBase);
@@ -1164,7 +1242,7 @@ function preparePortableOver(host, instance, { alias = false } = {}) {
     destination: activeDestination,
     expected: portableOverExpected(source, activeDestination),
     run: () => instance.exports.kwfex_guestva_portable_over_u32(
-      dstBase, srcBase, PORTABLE_OVER_COUNT),
+      dstBase, srcBase, count),
     output: () => host.readGuest(dstBase, source.length),
     reset: () => {
       host.writeGuest(srcBase, source);
@@ -1173,10 +1251,12 @@ function preparePortableOver(host, instance, { alias = false } = {}) {
   };
 }
 
-function portableOverRun(wasm, layout, forD, scenario = "normal") {
+function portableOverRun(wasm, layout, forD, scenario = "normal",
+                         count = PORTABLE_OVER_COUNT) {
   const host = new GuestMemory(layout);
   const instance = instantiate(wasm, host, forD);
-  const prepared = preparePortableOver(host, instance, { alias: scenario === "same-physical-alias" });
+  const prepared = preparePortableOver(host, instance,
+    { alias: scenario === "same-physical-alias", count });
   if (scenario === "code-flag") host.markCodePage(prepared.dstBase);
   if (scenario === "cow-ro") host.setWritable(prepared.dstBase, false);
   host.primeRange(prepared.srcBase, prepared.source.length,
@@ -1313,10 +1393,10 @@ function portableCopyRun(wasm, layout, forD, scenario = "normal") {
   };
 }
 
-function portableOverBench(wasm, layout) {
+function portableOverBench(wasm, layout, count = PORTABLE_OVER_COUNT) {
   const host = new GuestMemory(layout);
   const instance = instantiate(wasm, host, true);
-  const prepared = preparePortableOver(host, instance);
+  const prepared = preparePortableOver(host, instance, { count });
   host.primeRange(prepared.srcBase, prepared.source.length,
                   { read: true, write: false });
   host.primeRange(prepared.dstBase, prepared.destination.length,
@@ -1790,6 +1870,13 @@ const wineC64Digest = wineBlendDigest(wine.c, up64Layout, 64, 64,
                                       "kwfex_wine_blend_8888");
 const wine8888Report = reportWineAutoESimd("blend_8888", wineC64Digest,
   wineD0Bench, wineAutoBench, wineAutoSimdBench, wineAutoSimdVectorMemoryOps);
+const wineC256Digest = wineBlendDigest(wine.c, up64Layout, 256, 256,
+                                       "kwfex_wine_blend_8888");
+const wineAuto256Span = wineBlendSpanProbe(
+  wineAuto.d64, up64Layout, 256, 256, "kwfex_wine_blend_8888", wineC256Digest);
+const wineAutoSimd256Span = wineBlendSpanProbe(
+  wineAutoSimd.d64, up64Layout, 256, 256, "kwfex_wine_blend_8888", wineC256Digest);
+console.log(`WINE_MULTI_PAGE_SPAN_COALESCING=PASS target=blend_8888 rect=256x256 pages=${wineAuto256Span.page_count} bytes=${wineAuto256Span.byte_length} scalar_hits=${wineAuto256Span.page_slice_hits} simd_hits=${wineAutoSimd256Span.page_slice_hits} max_span_pages=16 misses=0 exact_sha256=1 warm_0_c_calls=true`);
 const wine32D0Bench = wineBlendBench(wine.d64, up64Layout, 64, 64,
                                      "kwfex_wine_blend_32");
 const wine32AutoBench = wineBlendBench(wineAuto.d64, up64Layout, 64, 64,
@@ -1896,19 +1983,25 @@ for (const [variant, moduleBytes] of [["auto", portableOverAuto],
   }
 }
 console.log("PORTABLE_OVER_AUTO_E_FALLBACK=PASS variants=scalar,simd widths=UP32,UP64 cases=code_flag,cow_ro,same_physical_alias slice_alias_hits=0");
-const portableD0Bench = portableOverBench(portableOverD0.d64, up64Layout);
-const portableAutoBench = portableOverBench(portableOverAuto.d64, up64Layout);
-const portableSimdBench = portableOverBench(portableOverAutoSimd.d64, up64Layout);
+const portableBenchC = portableOverRun(portableOverD0.c, up64Layout, false,
+                                       "normal", PORTABLE_OVER_BENCH_COUNT);
+const portableD0Bench = portableOverBench(portableOverD0.d64, up64Layout,
+                                          PORTABLE_OVER_BENCH_COUNT);
+const portableAutoBench = portableOverBench(portableOverAuto.d64, up64Layout,
+                                            PORTABLE_OVER_BENCH_COUNT);
+const portableSimdBench = portableOverBench(portableOverAutoSimd.d64, up64Layout,
+                                            PORTABLE_OVER_BENCH_COUNT);
 for (const [label, bench] of [["D0", portableD0Bench], ["AUTO_E", portableAutoBench],
                               ["AUTO_E_SIMD", portableSimdBench]]) {
-  same(portableC.digest, bench.first_digest, `portable ${label} benchmark first output parity`);
+  same(portableBenchC.digest, bench.first_digest,
+       `portable ${label} ${PORTABLE_OVER_BENCH_COUNT}-pixel benchmark first output parity`);
   ensure(bench.callback_delta === 0, `portable ${label} warm benchmark callbacks must remain zero`);
 }
 same(portableD0Bench.digest, portableAutoBench.digest,
      "portable D0/AUTO_E repeated-composition parity");
 same(portableD0Bench.digest, portableSimdBench.digest,
      "portable D0/AUTO_E_SIMD repeated-composition parity");
-console.log(`PORTABLE_OVER_V8_MOCK_TLB label=v8_mock_tlb_only liveLinuxIntegration=false pixels=${PORTABLE_OVER_COUNT} warmup=${portableD0Bench.warmup_runs} samples=${portableD0Bench.sample_count} iterations_per_sample=${portableD0Bench.iterations_per_sample} d0_us=${portableD0Bench.median_us.toFixed(3)} auto_e_scalar_us=${portableAutoBench.median_us.toFixed(3)} auto_e_simd_us=${portableSimdBench.median_us.toFixed(3)} scalar_speedup=${(portableD0Bench.median_us / portableAutoBench.median_us).toFixed(3)} simd_speedup=${(portableD0Bench.median_us / portableSimdBench.median_us).toFixed(3)} warm_0_c_calls=true all_sha256_parity=true`);
+console.log(`PORTABLE_OVER_V8_MOCK_TLB label=v8_mock_tlb_only liveLinuxIntegration=false pixels=${PORTABLE_OVER_BENCH_COUNT} warmup=${portableD0Bench.warmup_runs} samples=${portableD0Bench.sample_count} iterations_per_sample=${portableD0Bench.iterations_per_sample} d0_us=${portableD0Bench.median_us.toFixed(3)} auto_e_scalar_us=${portableAutoBench.median_us.toFixed(3)} auto_e_simd_us=${portableSimdBench.median_us.toFixed(3)} scalar_speedup=${(portableD0Bench.median_us / portableAutoBench.median_us).toFixed(3)} simd_speedup=${(portableD0Bench.median_us / portableSimdBench.median_us).toFixed(3)} warm_0_c_calls=true all_sha256_parity=true`);
 const portableSimdVsScalar = portableAutoBench.median_us / portableSimdBench.median_us;
 console.log(`PORTABLE_OVER_AUTO_SIMD_VS_SCALAR=OBSERVED speedup=${portableSimdVsScalar.toFixed(3)} lane_scalarization=audited_after_emit`);
 console.log("PORTABLE_OVER_C_AUTO_HOIST_SIMD=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 remaining_raw_imports=0 fail_closed=1 v8_mock_tlb_only=1 liveLinuxIntegration=false");
@@ -2005,9 +2098,12 @@ const report = {
   schema: "kwfex.c1-z3-guestva-cross-check.v1",
   z3_reference: {
     pr: 115,
-    commit: "0bf5368253d92c24eeb7bfbc68bc820405507337",
-    artifact_id: 18325563472,
-    artifact_digest: "sha256:d26ab1ddc75bbe4470121b310dab032f16b2ff44570fe1f9de3c5ec01c250f0b",
+    commit: "298c5e941348021ba2fa8e5954513b9ef2dbcdad",
+    artifact_id: 18336056086,
+    artifact_name: "thunk-fastmem-inline-9659ceb920f0127fcbe650033d0ce0d644eb724c",
+    artifact_digest: "sha256:aad33351f40f42eb3d0520e954009ad124c9593c8e61c8fd31698a4770e383fb",
+    workflow_run_id: 52978766531,
+    max_span_pages: 16,
     up32_layout_sha256: sha256(readFileSync(up32LayoutPath)),
     up64_layout_sha256: sha256(readFileSync(up64LayoutPath)),
   },
@@ -2064,6 +2160,13 @@ const report = {
     },
     solid_32_v8_mock_tlb_microbench_only: wineSolidReport,
     copy_rect_32_v8_mock_tlb_microbench_only: wineCopyReport,
+    contiguous_span_256x256: {
+      scalar: wineAuto256Span,
+      simd: wineAutoSimd256Span,
+      max_span_pages: 16,
+      exact_sha256_parity: wineAuto256Span.sha256 === wineAutoSimd256Span.sha256,
+      liveLinuxIntegration: false,
+    },
     tiny_full_wine_case_4x2: {
       d0_us: wineTinyD0Bench.us_per_call,
       auto_e_us: wineTinyAutoBench.us_per_call,
@@ -2087,7 +2190,9 @@ const report = {
     source: "guestva_portable_over_case.c",
     source_sha256: sha256(readFileSync(new URL("./guestva_portable_over_case.c", import.meta.url))),
     pixel_count: PORTABLE_OVER_COUNT,
+    benchmark_pixel_count: PORTABLE_OVER_BENCH_COUNT,
     mode_c_sha256: portableC.digest,
+    benchmark_mode_c_sha256: portableBenchC.digest,
     mode_d0_up64_sha256: portableD0_64.digest,
     mode_d0_up32_sha256: portableD0_32.digest,
     auto_e_up64_sha256: portableE64.digest,
@@ -2104,11 +2209,16 @@ const report = {
       scalar_speedup: portableD0Bench.median_us / portableAutoBench.median_us,
       simd_speedup: portableD0Bench.median_us / portableSimdBench.median_us,
       simd_vs_scalar_speedup: portableSimdVsScalar,
+      pixel_count: PORTABLE_OVER_BENCH_COUNT,
       warmup_runs: portableD0Bench.warmup_runs,
       sample_count: portableD0Bench.sample_count,
       iterations_per_sample: portableD0Bench.iterations_per_sample,
       warm_0_c_calls: true,
-      sha256_parity: true,
+      sha256_parity: portableBenchC.digest === portableD0Bench.first_digest &&
+                     portableBenchC.digest === portableAutoBench.first_digest &&
+                     portableBenchC.digest === portableSimdBench.first_digest &&
+                     portableD0Bench.digest === portableAutoBench.digest &&
+                     portableD0Bench.digest === portableSimdBench.digest,
     },
   },
   portable_copy_identity_auto_hoist: {

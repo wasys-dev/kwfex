@@ -1733,8 +1733,8 @@ void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
   FunctionType *LoadTy = FunctionType::get(I32, {I64}, false);
   FunctionType *StoreTy = FunctionType::get(Void, {I64, I32}, false);
   FunctionCallee Slice = Shape.ReadWrite
-      ? addWasmImport(M, "__kwfex_auto_page_slice_rw", "kwfex_guestva_raw", "page_slice_rw", RwSliceTy)
-      : addWasmImport(M, "__kwfex_auto_page_slice_write", "kwfex_guestva_raw", "page_slice_write", WriteSliceTy);
+      ? addWasmImport(M, "__kwfex_auto_page_slice_rw_span", "kwfex_guestva_raw", "page_slice_rw_span", RwSliceTy)
+      : addWasmImport(M, "__kwfex_auto_page_slice_write_span", "kwfex_guestva_raw", "page_slice_write_span", WriteSliceTy);
   FunctionCallee RawLoad = Shape.ReadWrite
       ? addWasmImport(M, "__kwfex_auto_backing_load_u32", "kwfex_backing_raw", "load_u32", LoadTy)
       : FunctionCallee();
@@ -1767,9 +1767,9 @@ void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
 
   B.SetInsertPoint(Request);
   Value *Remaining = B.CreateSub(Shape.Count, Index, "page.chunk.remaining");
-  Value *AtMostPage = B.CreateSelect(B.CreateICmpUGT(Remaining, ConstantInt::get(I32, 1024)),
-                                     ConstantInt::get(I32, 1024), Remaining, "page.chunk.cap");
-  Value *MaxBytes = B.CreateShl(AtMostPage, ConstantInt::get(I32, 2), "page.chunk.max_bytes");
+  Value *AtMostSpan = B.CreateSelect(B.CreateICmpUGT(Remaining, ConstantInt::get(I32, 16384)),
+                                     ConstantInt::get(I32, 16384), Remaining, "page.chunk.cap");
+  Value *MaxBytes = B.CreateShl(AtMostSpan, ConstantInt::get(I32, 2), "page.chunk.max_bytes");
   Value *Index64 = Shape.SignedIndex
       ? B.CreateSExt(Index, I64, "page.chunk.index64")
       : B.CreateZExt(Index, I64, "page.chunk.index64");
@@ -1880,22 +1880,25 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
                               bool VectorizableBacking) {
   Module &M = *F.getParent();
   LLVMContext &C = M.getContext();
+  SmallVector<CallBase *, 8> OriginalCalls;
+  for (Instruction &I : instructions(F))
+    if (auto *Call = dyn_cast<CallBase>(&I)) OriginalCalls.push_back(Call);
   Type *I32 = Type::getInt32Ty(C);
   Type *I64 = Type::getInt64Ty(C);
   Type *Void = Type::getVoidTy(C);
   FunctionType *WriteSliceTy = FunctionType::get(I32, {I64, I32, I32}, false);
   FunctionType *RwSliceTy = FunctionType::get(I32, {I64, I64, I32, I32}, false);
   FunctionCallee ReadSlice = Shape.ReadsDst
-      ? addWasmImport(M, "__kwfex_auto_page_slice_read", "kwfex_guestva_raw",
-                      "page_slice_read", WriteSliceTy)
+      ? addWasmImport(M, "__kwfex_auto_page_slice_read_span", "kwfex_guestva_raw",
+                      "page_slice_read_span", WriteSliceTy)
       : FunctionCallee();
   FunctionType *LoadTy = FunctionType::get(I32, {I64}, false);
   FunctionType *StoreTy = FunctionType::get(Void, {I64, I32}, false);
   FunctionCallee Slice = !Shape.Src.valid()
-      ? addWasmImport(M, "__kwfex_auto_page_slice_write", "kwfex_guestva_raw",
-                      "page_slice_write", WriteSliceTy)
-      : addWasmImport(M, "__kwfex_auto_page_slice_rw", "kwfex_guestva_raw",
-                      "page_slice_rw", RwSliceTy);
+      ? addWasmImport(M, "__kwfex_auto_page_slice_write_span", "kwfex_guestva_raw",
+                      "page_slice_write_span", WriteSliceTy)
+      : addWasmImport(M, "__kwfex_auto_page_slice_rw_span", "kwfex_guestva_raw",
+                      "page_slice_rw_span", RwSliceTy);
   FunctionCallee RawLoad = VectorizableBacking || Shape.Loads.empty()
       ? FunctionCallee()
       : addWasmImport(M, "__kwfex_auto_backing_load_u32",
@@ -1909,6 +1912,8 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   BasicBlock *Preheader = Shape.Preheader;
   BasicBlock *Exit = Shape.Exit;
   BasicBlock *Check = BasicBlock::Create(C, "page.slice.inner.check", &F, Header);
+  BasicBlock *CacheCheck = BasicBlock::Create(C, "page.slice.inner.cache.check", &F, Header);
+  BasicBlock *CacheUse = BasicBlock::Create(C, "page.slice.inner.cache.use", &F, Header);
   BasicBlock *SliceRequest = BasicBlock::Create(C, "page.slice.inner.request", &F, Header);
   BasicBlock *ReadSliceCheck = Shape.ReadsDst
       ? BasicBlock::Create(C, "page.slice.inner.read.check", &F, Header)
@@ -1925,6 +1930,23 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
                                                    "page.slice.inner.offsets");
   Value *OutOffsetPtr = EntryBuilder.CreatePtrToInt(
       Offsets, I32, "page.slice.inner.offset.ptr32");
+  ArrayType *CacheArrayType = ArrayType::get(I64, 6);
+  AllocaInst *SpanCache = EntryBuilder.CreateAlloca(
+      CacheArrayType, nullptr, "page.slice.inner.span.cache");
+  auto CacheField = [&](IRBuilder<> &Builder, unsigned Index) -> Value * {
+    return Builder.CreateInBoundsGEP(
+        CacheArrayType, SpanCache,
+        {ConstantInt::get(I32, 0), ConstantInt::get(I32, Index)},
+        "page.slice.inner.cache.field");
+  };
+  for (unsigned Field = 0; Field != 6; ++Field)
+    EntryBuilder.CreateStore(ConstantInt::get(I64, 0),
+                             CacheField(EntryBuilder, Field));
+  for (CallBase *Call : OriginalCalls) {
+    IRBuilder<> InvalidateBuilder(Call);
+    InvalidateBuilder.CreateStore(ConstantInt::get(I64, 0),
+                                  CacheField(InvalidateBuilder, 5));
+  }
 
   DenseMap<PHINode *, PHINode *> StatePhis;
   IRBuilder<> CheckBuilder(Check);
@@ -1958,15 +1980,16 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
             "page.slice.inner.nonzero.trip.seed");
 
   auto *CounterTy = cast<IntegerType>(CounterState->getType());
-  Value *Cap = ConstantInt::get(CounterTy, 1024);
+  Value *Cap = ConstantInt::get(CounterTy, 16384);
   Value *CappedElems = CheckBuilder.CreateSelect(
       CheckBuilder.CreateICmpUGT(Remaining, Cap), Cap, Remaining,
       "page.slice.inner.capped.elements");
   Value *CappedI32 = CounterTy->getBitWidth() == 32
       ? CappedElems : CheckBuilder.CreateTrunc(CappedElems, I32,
                                                 "page.slice.inner.capped.i32");
-  Value *MaxBytes = CheckBuilder.CreateShl(CappedI32, ConstantInt::get(I32, 2),
-                                            "page.slice.inner.max.bytes");
+  Value *RowMaxBytes = CheckBuilder.CreateShl(
+      CappedI32, ConstantInt::get(I32, 2), "page.slice.inner.row.max.bytes");
+  Value *MaxSpanBytes = ConstantInt::get(I32, 65536);
 
   Value *DstPointer = guestStreamPointerAtState(Shape.Dst, StatePhis,
                                                  Shape.Counter, CheckBuilder);
@@ -1985,7 +2008,58 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   }
   CheckBuilder.CreateCondBr(NonzeroTripSeed, Ready, Header);
   IRBuilder<> ReadyBuilder(Ready);
-  ReadyBuilder.CreateCondBr(HasRemaining, SliceRequest, Exit);
+  ReadyBuilder.CreateCondBr(HasRemaining, CacheCheck, Exit);
+
+  IRBuilder<> CacheCheckBuilder(CacheCheck);
+  Value *CachedValid = CacheCheckBuilder.CreateLoad(
+      I64, CacheField(CacheCheckBuilder, 5), "page.slice.inner.cache.valid");
+  Value *CachedDstVA = CacheCheckBuilder.CreateLoad(
+      I64, CacheField(CacheCheckBuilder, 0), "page.slice.inner.cache.next.dst.va");
+  Value *CachedSrcVA = CacheCheckBuilder.CreateLoad(
+      I64, CacheField(CacheCheckBuilder, 1), "page.slice.inner.cache.next.src.va");
+  Value *CachedDstOffset = CacheCheckBuilder.CreateLoad(
+      I64, CacheField(CacheCheckBuilder, 2), "page.slice.inner.cache.next.dst.offset");
+  Value *CachedSrcOffset = CacheCheckBuilder.CreateLoad(
+      I64, CacheField(CacheCheckBuilder, 3), "page.slice.inner.cache.next.src.offset");
+  Value *CachedBytes64 = CacheCheckBuilder.CreateLoad(
+      I64, CacheField(CacheCheckBuilder, 4), "page.slice.inner.cache.bytes");
+  Value *CachedBytes = CacheCheckBuilder.CreateTrunc(
+      CachedBytes64, I32, "page.slice.inner.cache.bytes.i32");
+  Value *CacheValid = CacheCheckBuilder.CreateICmpEQ(
+      CachedValid, ConstantInt::get(I64, 1), "page.slice.inner.cache.is.valid");
+  Value *CacheHasElement = CacheCheckBuilder.CreateICmpUGE(
+      CachedBytes64, ConstantInt::get(I64, 4), "page.slice.inner.cache.has.element");
+  Value *CacheDstMatches = CacheCheckBuilder.CreateICmpEQ(
+      CachedDstVA, DstVA, "page.slice.inner.cache.dst.matches");
+  Value *CacheMatches = CacheCheckBuilder.CreateAnd(
+      CacheValid, CacheHasElement, CacheDstMatches,
+      "page.slice.inner.cache.dst.valid");
+  if (Shape.Src.valid()) {
+    Value *CacheSrcMatches = CacheCheckBuilder.CreateICmpEQ(
+        CachedSrcVA, SrcVA, "page.slice.inner.cache.src.matches");
+    CacheMatches = CacheCheckBuilder.CreateAnd(
+        CacheMatches, CacheSrcMatches, "page.slice.inner.cache.streams.match");
+  }
+  // A cache entry is consumed only for this exact next guest address. Clear
+  // it before either edge so a rejected new span cannot leave stale authority.
+  CacheCheckBuilder.CreateStore(ConstantInt::get(I64, 0),
+                                CacheField(CacheCheckBuilder, 5));
+  CacheCheckBuilder.CreateCondBr(CacheMatches, CacheUse, SliceRequest);
+
+  IRBuilder<> CacheUseBuilder(CacheUse);
+  Value *CachedDstOut = CacheUseBuilder.CreateInBoundsGEP(
+      OffsetArray, Offsets,
+      {ConstantInt::get(I32, 0), ConstantInt::get(I32, 0)},
+      "page.slice.inner.cache.dst.out");
+  CacheUseBuilder.CreateStore(CachedDstOffset, CachedDstOut);
+  if (Shape.Src.valid()) {
+    Value *CachedSrcOut = CacheUseBuilder.CreateInBoundsGEP(
+        OffsetArray, Offsets,
+        {ConstantInt::get(I32, 0), ConstantInt::get(I32, 1)},
+        "page.slice.inner.cache.src.out");
+    CacheUseBuilder.CreateStore(CachedSrcOffset, CachedSrcOut);
+  }
+  CacheUseBuilder.CreateBr(FastInit);
 
   IRBuilder<> SliceBuilder(SliceRequest);
   if (Shape.ReadsDst) {
@@ -2001,14 +2075,14 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     SliceBuilder.CreateStore(ConstantInt::get(I64, 0), DstReadOut);
   }
   Value *SliceBytes = Shape.Src.valid()
-      ? SliceBuilder.CreateCall(Slice, {DstVA, SrcVA, MaxBytes, OutOffsetPtr},
+      ? SliceBuilder.CreateCall(Slice, {DstVA, SrcVA, MaxSpanBytes, OutOffsetPtr},
                                 "page.slice.inner.rw.bytes")
-      : SliceBuilder.CreateCall(Slice, {DstVA, MaxBytes, OutOffsetPtr},
+      : SliceBuilder.CreateCall(Slice, {DstVA, MaxSpanBytes, OutOffsetPtr},
                                 "page.slice.inner.write.bytes");
   Value *BoundedBytes = SliceBuilder.CreateSelect(
-      SliceBuilder.CreateICmpULE(SliceBytes, MaxBytes), SliceBytes,
+      SliceBuilder.CreateICmpULE(SliceBytes, MaxSpanBytes), SliceBytes,
       ConstantInt::get(I32, 0), "page.slice.inner.bounded.bytes");
-  Value *ChunkElems = nullptr;
+  Value *FastSpanBytes = nullptr;
   if (Shape.ReadsDst) {
     // Reject write/RW permissions and physical aliasing before asking whether
     // dst is readable. A rejected slice must go straight to checked fallback.
@@ -2025,10 +2099,10 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     Value *ReadDstOutPtr = ReadSliceBuilder.CreatePtrToInt(
         ReadDstOffsetsPtr, I32, "page.slice.inner.dst.read.out.ptr32");
     Value *ReadDstBytes = ReadSliceBuilder.CreateCall(
-        ReadSlice, {DstVA, MaxBytes, ReadDstOutPtr},
+        ReadSlice, {DstVA, MaxSpanBytes, ReadDstOutPtr},
         "page.slice.inner.dst.read.bytes");
     Value *ReadDstBounded = ReadSliceBuilder.CreateSelect(
-        ReadSliceBuilder.CreateICmpULE(ReadDstBytes, MaxBytes), ReadDstBytes,
+        ReadSliceBuilder.CreateICmpULE(ReadDstBytes, MaxSpanBytes), ReadDstBytes,
         ConstantInt::get(I32, 0), "page.slice.inner.dst.read.bounded.bytes");
     Value *DstWriteOffsetsPtr = ReadSliceBuilder.CreateInBoundsGEP(
         OffsetArray, Offsets,
@@ -2041,7 +2115,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     Value *SameDstBacking = ReadSliceBuilder.CreateICmpEQ(
         DstWriteBacking, DstReadBacking,
         "page.slice.inner.dst.read_write_same_backing");
-    Value *BothReadableAndWritable = ReadSliceBuilder.CreateSelect(
+    FastSpanBytes = ReadSliceBuilder.CreateSelect(
         SameDstBacking,
         ReadSliceBuilder.CreateSelect(
             ReadSliceBuilder.CreateICmpULT(ReadDstBounded, BoundedBytes),
@@ -2049,22 +2123,28 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
             "page.slice.inner.dst.read_write.bytes"),
         ConstantInt::get(I32, 0),
         "page.slice.inner.dst.read_write.validated.bytes");
-    ChunkElems = ReadSliceBuilder.CreateLShr(
-        BothReadableAndWritable, ConstantInt::get(I32, 2),
-        "page.slice.inner.chunk.elements");
     ReadSliceBuilder.CreateCondBr(
-        ReadSliceBuilder.CreateICmpUGT(ChunkElems, ConstantInt::get(I32, 0)),
+        ReadSliceBuilder.CreateICmpUGT(FastSpanBytes, ConstantInt::get(I32, 0)),
         FastInit, Header);
   } else {
-    ChunkElems = SliceBuilder.CreateLShr(
-        BoundedBytes, ConstantInt::get(I32, 2),
-        "page.slice.inner.chunk.elements");
     SliceBuilder.CreateCondBr(
-        SliceBuilder.CreateICmpUGT(ChunkElems, ConstantInt::get(I32, 0)),
+        SliceBuilder.CreateICmpUGT(BoundedBytes, ConstantInt::get(I32, 0)),
         FastInit, Header);
   }
 
   IRBuilder<> FastInitBuilder(FastInit);
+  BasicBlock *SliceFastPred = Shape.ReadsDst ? ReadSliceCheck : SliceRequest;
+  PHINode *SpanBytes = FastInitBuilder.CreatePHI(
+      I32, 2, "page.slice.inner.available.span.bytes");
+  SpanBytes->addIncoming(FastSpanBytes ? FastSpanBytes : BoundedBytes,
+                         SliceFastPred);
+  SpanBytes->addIncoming(CachedBytes, CacheUse);
+  Value *UsableBytes = FastInitBuilder.CreateSelect(
+      FastInitBuilder.CreateICmpULT(SpanBytes, RowMaxBytes), SpanBytes,
+      RowMaxBytes, "page.slice.inner.usable.row.bytes");
+  Value *ChunkElems = FastInitBuilder.CreateLShr(
+      UsableBytes, ConstantInt::get(I32, 2),
+      "page.slice.inner.chunk.elements");
   Value *DstOffsetsPtr = FastInitBuilder.CreateInBoundsGEP(
       OffsetArray, Offsets, {ConstantInt::get(I32, 0), ConstantInt::get(I32, 0)},
       "page.slice.inner.dst.offset.ptr");
@@ -2096,7 +2176,10 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
       SrcBackingBase = SrcRoot;
     }
   }
-  FastInitBuilder.CreateBr(FastHeader);
+  FastInitBuilder.CreateCondBr(
+      FastInitBuilder.CreateICmpUGT(ChunkElems, ConstantInt::get(I32, 0),
+                                    "page.slice.inner.chunk.has.elements"),
+      FastHeader, Header);
 
   DenseMap<PHINode *, PHINode *> FastPhis;
   IRBuilder<> FastHeaderBuilder(FastHeader);
@@ -2291,6 +2374,40 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   }
   FastIndex->addIncoming(NextFastIndex, FastBody);
   IRBuilder<> FastDoneBuilder(FastDone);
+  Value *ConsumedBytes = FastDoneBuilder.CreateShl(
+      ChunkElems, ConstantInt::get(I32, 2),
+      "page.slice.inner.cache.consumed.bytes");
+  Value *ConsumedBytes64 = FastDoneBuilder.CreateZExt(
+      ConsumedBytes, I64, "page.slice.inner.cache.consumed.bytes.i64");
+  Value *RemainingSpanBytes = FastDoneBuilder.CreateSub(
+      SpanBytes, ConsumedBytes, "page.slice.inner.cache.remaining.bytes");
+  Value *HasCachedElement = FastDoneBuilder.CreateICmpUGE(
+      RemainingSpanBytes, ConstantInt::get(I32, 4),
+      "page.slice.inner.cache.remaining.has.element");
+  auto StoreCache = [&](unsigned Index, Value *ValueToStore) {
+    FastDoneBuilder.CreateStore(ValueToStore,
+                                CacheField(FastDoneBuilder, Index));
+  };
+  StoreCache(0, FastDoneBuilder.CreateAdd(
+                   DstVA, ConsumedBytes64,
+                   "page.slice.inner.cache.next.dst.va.value"));
+  StoreCache(1, SrcVA
+      ? FastDoneBuilder.CreateAdd(SrcVA, ConsumedBytes64,
+                                  "page.slice.inner.cache.next.src.va.value")
+      : static_cast<Value *>(ConstantInt::get(I64, 0)));
+  StoreCache(2, FastDoneBuilder.CreateAdd(
+                   DstOffset, ConsumedBytes64,
+                   "page.slice.inner.cache.next.dst.offset.value"));
+  StoreCache(3, SrcOffset
+      ? FastDoneBuilder.CreateAdd(SrcOffset, ConsumedBytes64,
+                                  "page.slice.inner.cache.next.src.offset.value")
+      : static_cast<Value *>(ConstantInt::get(I64, 0)));
+  StoreCache(4, FastDoneBuilder.CreateZExt(
+                   RemainingSpanBytes, I64,
+                   "page.slice.inner.cache.remaining.bytes.i64"));
+  StoreCache(5, FastDoneBuilder.CreateZExt(
+                   HasCachedElement, I64,
+                   "page.slice.inner.cache.valid.i64"));
   FastDoneBuilder.CreateBr(Check);
 
   // The original loop body becomes the one-element checked fallback. It still
@@ -2304,6 +2421,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     Phi->addIncoming(StatePhis.lookup(Phi), SliceRequest);
     if (Shape.ReadsDst)
       Phi->addIncoming(StatePhis.lookup(Phi), ReadSliceCheck);
+    Phi->addIncoming(StatePhis.lookup(Phi), FastInit);
   }
   auto *Latch = cast<BranchInst>(Header->getTerminator());
   for (unsigned I = 0; I != 2; ++I)
@@ -2311,6 +2429,11 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   setLoopVectorization(Latch, false, VectorizableBacking);
   auto *PreBranch = cast<BranchInst>(Preheader->getTerminator());
   PreBranch->setSuccessor(0, Check);
+  errs() << "KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=" << F.getName()
+         << " loop=" << Header->getName()
+         << " helper=" << (Shape.Src.valid() ? "page_slice_rw_span"
+                                               : "page_slice_write_span")
+         << " max_pages=16 adjacent_rows_cached=1 checked_fallback=1\n";
 }
 
 class GuestVaHoistPageSlicePass : public PassInfoMixin<GuestVaHoistPageSlicePass> {
