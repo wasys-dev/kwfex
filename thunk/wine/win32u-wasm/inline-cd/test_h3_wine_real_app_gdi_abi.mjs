@@ -237,7 +237,7 @@ const packRects = (rects) => {
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 assert.equal(manifest.hooks.length, 18, "manifest v2 must have exactly 18 hooks");
 assert.equal(manifest.exportCount, 100, "manifest v2 exportCount must be 100");
-assert.equal(manifest.pinnedZ3ArtifactId, 18351227857, "manifest pinnedZ3ArtifactId");
+assert.equal(manifest.pinnedZ3ArtifactId, 18352025960, "manifest pinnedZ3ArtifactId");
 
 const W = 256, H = 192, STR = W * 4, BYTES = STR * H; /* 196,608 B = 48 pages exact */
 const bu = (base, hh, st) => base + BigInt((hh - 1) * st);
@@ -381,7 +381,7 @@ const report = {
   schema: "kwfex.h3-wine-real-app-gdi-abi.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18351227857,
+  pinnedZ3ArtifactId: 18352025960,
   abiHeader: "kwfex_wine_dibdrv_z3e_abi.h",
   descriptorBytes: DESC_BYTES,
   hooksVerified: 18,

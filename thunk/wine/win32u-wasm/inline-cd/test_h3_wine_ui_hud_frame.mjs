@@ -427,6 +427,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
   const sliceHits = Number(x.kwfex_inline_stats(8));
   const sliceMisses = Number(x.kwfex_inline_stats(9));
   assert.equal(sliceMisses, 0, `${profile} page_slice_misses===0`);
+  assert.ok(sliceHits < 8000, `${profile} expected cached sliceHits < 8000 (was 32660), got ${sliceHits}`);
   x.kwfex_inline_unbind_tlb();
 
   /* Fault-before-write on final framebuffer page (cow_ro=-5, code_flag=-6) */
@@ -463,7 +464,7 @@ const report = {
   schema: "kwfex.h3-wine-ui-hud-frame.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
-  pinnedZ3ArtifactId: 18351227857,
+  pinnedZ3ArtifactId: 18352025960,
   frameSize: `${W}x${H}`,
   stages: 12,
   refSha256: refHash,
