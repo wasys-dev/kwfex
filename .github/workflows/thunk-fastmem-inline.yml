@@ -296,6 +296,9 @@ jobs:
             --export=portable_video_yuv420p_scale_fused_guestva \
             --export=portable_aes128_ctr_guestva \
             --export=portable_histogram_rgba8888_guestva \
+            --export=portable_radix_sort_u32_guestva \
+            --export=portable_tga_rle_decode_rgba8888_guestva \
+            --export=portable_hmac_sha256_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -482,6 +485,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/video-lto-aes-hist-report.json | tee out/video-lto-aes-hist-summary.txt
           cat out/video-lto-aes-hist-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_radix_rle_hmac.mjs
+          node thunk/fastmem-fex/inline/test_radix_rle_hmac.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/radix-rle-hmac-report.json | tee out/radix-rle-hmac-summary.txt
+          cat out/radix-rle-hmac-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
