@@ -329,6 +329,9 @@ jobs:
             --export=portable_gdi_cmd_batch_guestva \
             --export=portable_rgb565_to_rgba32_guestva \
             --export=portable_rgb565_blend_rgba32_guestva \
+            --export=portable_gdi_cmd_batch_span2_guestva \
+            --export=portable_zbuf_tex_tri_batch_guestva \
+            --export=portable_zlib_raw_inflate_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -575,6 +578,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/gdi-cmdbatch-mixed-width-report.json | tee out/gdi-cmdbatch-mixed-width-summary.txt
           cat out/gdi-cmdbatch-mixed-width-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_span2_zbuf_dyninflate.mjs
+          node thunk/fastmem-fex/inline/test_span2_zbuf_dyninflate.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/span2-zbuf-dyninflate-report.json | tee out/span2-zbuf-dyninflate-summary.txt
+          cat out/span2-zbuf-dyninflate-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat

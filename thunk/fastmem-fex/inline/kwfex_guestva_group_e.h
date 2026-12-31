@@ -605,6 +605,118 @@ __attribute__((unused)) static inline int32_t kwfex_gva_surf2d_cache_read(
   return 0;
 }
 
+/* ============================================================================
+ * 10. Pure Wasm-Local 2-Slot Windowed Read/Write Span Cache
+ *     (kwfex_gva_span2_cache_t):
+ *    Caches up to two coalesced GuestVA read/write windows (each up to
+ *    max_win bytes, clamped to 4..128 KiB, e.g. both halves of a 256 KiB
+ *    256x256 RGBA framebuffer simultaneously!) inside a caller-local struct
+ *    with true 2-way LRU and per-slot read/write permission tracking.
+ *    ZERO mutable globals; discarded on return so SMC/mprotect/COW safety is
+ *    100% preserved.
+ * ============================================================================ */
+typedef struct {
+  uint64_t base_va[2];
+  uint64_t end_va[2];
+  uint64_t back_off[2];
+  uint64_t surf_base;
+  uint64_t surf_end;
+  uint32_t max_win;
+  uint8_t  is_write[2];
+  uint8_t  lru;
+  uint8_t  _pad;
+} kwfex_gva_span2_cache_t;
+
+__attribute__((unused)) static inline void kwfex_gva_span2_cache_init(
+    kwfex_gva_span2_cache_t *c, uint64_t surf_base, uint64_t surf_end, uint32_t max_win) {
+  c->base_va[0] = 0u; c->end_va[0] = 0u; c->back_off[0] = 0u; c->is_write[0] = 0u;
+  c->base_va[1] = 0u; c->end_va[1] = 0u; c->back_off[1] = 0u; c->is_write[1] = 0u;
+  c->surf_base = surf_base;
+  c->surf_end = surf_end;
+  if (max_win < 4096u) max_win = 65536u;
+  if (max_win > 131072u) max_win = 131072u;
+  c->max_win = max_win;
+  c->lru = 0u;
+  c->_pad = 0u;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_span2_cache_lookup(
+    kwfex_gva_span2_cache_t *c, uint64_t va, int32_t len, int32_t need_write, uint64_t *out_off) {
+  if (len <= 0) return -KWFEX_GVA_ST_OVERFLOW;
+  uint64_t ulen = (uint64_t)(uint32_t)len;
+  for (uint32_t s = 0u; s < 2u; s++) {
+    if (va >= c->base_va[s] && va < c->end_va[s] && ulen <= (c->end_va[s] - va) &&
+        (!need_write || c->is_write[s])) {
+      *out_off = c->back_off[s] + (va - c->base_va[s]);
+      c->lru = (uint8_t)(s ^ 1u);
+      return len;
+    }
+  }
+  uint64_t win_va = va;
+  uint64_t ask = ulen;
+  if (va >= c->surf_base && va < c->surf_end) {
+    uint64_t rel = va - c->surf_base;
+    uint64_t win_rel = (rel / (uint64_t)c->max_win) * (uint64_t)c->max_win;
+    uint64_t cand = c->surf_base + win_rel;
+    uint64_t left = c->surf_end - cand;
+    uint64_t wcap = left < (uint64_t)c->max_win ? left : (uint64_t)c->max_win;
+    if (va + ulen <= cand + wcap) {
+      win_va = cand;
+      ask = wcap;
+    } else if (c->surf_end - va > ask) {
+      uint64_t tail = c->surf_end - va;
+      ask = tail < (uint64_t)c->max_win ? tail : (uint64_t)c->max_win;
+    }
+  }
+  uint64_t off = 0u;
+  int32_t n = need_write
+      ? kwfex_raw_page_slice_write_span(win_va, (int32_t)ask, &off)
+      : kwfex_raw_page_slice_read_span(win_va, (int32_t)ask, &off);
+  if (n > 0 && va >= win_va && ulen <= (uint64_t)(uint32_t)n &&
+      (va - win_va) <= (uint64_t)(uint32_t)n - ulen) {
+    uint32_t s = c->lru & 1u;
+    c->base_va[s] = win_va;
+    c->end_va[s] = win_va + (uint64_t)(uint32_t)n;
+    c->back_off[s] = off;
+    c->is_write[s] = (uint8_t)(need_write ? 1u : 0u);
+    c->lru = (uint8_t)(s ^ 1u);
+    *out_off = off + (va - win_va);
+    return len;
+  }
+  if (win_va != va) {
+    off = 0u;
+    uint64_t ask2 = ulen;
+    if (c->surf_end > va) {
+      uint64_t tail = c->surf_end - va;
+      if (tail > ask2) ask2 = tail < (uint64_t)c->max_win ? tail : (uint64_t)c->max_win;
+    }
+    n = need_write
+        ? kwfex_raw_page_slice_write_span(va, (int32_t)ask2, &off)
+        : kwfex_raw_page_slice_read_span(va, (int32_t)ask2, &off);
+    if (n > 0 && ulen <= (uint64_t)(uint32_t)n) {
+      uint32_t s = c->lru & 1u;
+      c->base_va[s] = va;
+      c->end_va[s] = va + (uint64_t)(uint32_t)n;
+      c->back_off[s] = off;
+      c->is_write[s] = (uint8_t)(need_write ? 1u : 0u);
+      c->lru = (uint8_t)(s ^ 1u);
+      *out_off = off;
+      return len;
+    }
+  }
+  return 0;
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_span2_cache_write(
+    kwfex_gva_span2_cache_t *c, uint64_t va, int32_t len, uint64_t *out_off) {
+  return kwfex_gva_span2_cache_lookup(c, va, len, 1, out_off);
+}
+
+__attribute__((unused)) static inline int32_t kwfex_gva_span2_cache_read(
+    kwfex_gva_span2_cache_t *c, uint64_t va, int32_t len, uint64_t *out_off) {
+  return kwfex_gva_span2_cache_lookup(c, va, len, 0, out_off);
+}
+
 #ifdef __cplusplus
 }
 #endif
