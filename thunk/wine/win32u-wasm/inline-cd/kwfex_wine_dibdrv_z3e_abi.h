@@ -87,7 +87,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_NV12_TO_BGRA32   = 42, /* nv12_to_bgra32_bsc: v128 BT.709/BT.601 NV12->XRGB8888/BGRA8888, src=Y, mask=UV, aux[0]=matrix(0|1), aux[1]=alpha(0|1) */
   KWFEX_DIBDRV_OP_EXT_BILINEAR_STR_32  = 43, /* bilinear_stretch_32_bsc: v128 8.8 fixed-point 2D bilinear 32bpp stretch via row-cached bsc */
   KWFEX_DIBDRV_OP_EXT_CONVERT_PAL8_TO_32 = 44, /* convert_pal8_to_32_bsc: 8bpp indexed->32bpp, mask_va=pal256(1KB), aux[0]=alpha(0=0x00,1=keep,2=0xff) */
-  KWFEX_DIBDRV_OP_EXT_PREMUL_UNPREMUL_32 = 45  /* premul/unpremul_alpha_32_bsc: v128 BGRA32 alpha convert, aux[0]=mode(0=premul,1=unpremul) */
+  KWFEX_DIBDRV_OP_EXT_PREMUL_UNPREMUL_32 = 45, /* premul/unpremul_alpha_32_bsc: v128 BGRA32 alpha convert, aux[0]=mode(0=premul,1=unpremul) */
+  KWFEX_DIBDRV_OP_EXT_CONVERT_PAL4_TO_32 = 46, /* convert_pal4_to_32_bsc: 4bpp indexed->32bpp i8x16.swizzle, mask_va=pal16(64B), aux[0]=alpha(0|1|2) */
+  KWFEX_DIBDRV_OP_EXT_SWIZZLE_RGBA_32    = 47  /* swizzle_rgba_32_bsc: v128 i8x16.swizzle channel permutation, aux[0]=mode(0:BGRA<->RGBA,1:->RGBX,2:ARGB->BGRA,3:ABGR->BGRA) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

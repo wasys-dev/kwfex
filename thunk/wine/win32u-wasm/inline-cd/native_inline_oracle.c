@@ -1310,6 +1310,64 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 37u && req.num_rects == 1u) {
+    /* Exact 4bpp 16-color indexed palette -> 32bpp XRGB8888/BGRA8888 oracle
+     * (matching convert_pal4_to_32_bsc / op 46):
+     *   src_buf = pal[16] (64 B) + packed nibbles (high=even, low=odd),
+     *   sca=alpha_mode(0=0x00, 1=keep, 2=0xff). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int am = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || src_len < 64u || am < 0 || am > 2) {
+      rc = 1u;
+    } else {
+      uint32_t pal[16];
+      memcpy(pal, src_buf, 64u);
+      for (int i = 0; i < 16; ++i) {
+        if (am == 0) {
+          pal[i] &= 0x00ffffffu;
+        } else if (am == 2) {
+          pal[i] |= 0xff000000u;
+        }
+      }
+      const uint8_t *nib_base = src_buf + 64u;
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint8_t *sr = nib_base + src_row0 + (ptrdiff_t)y * req.src.stride;
+        for (int x = 0; x < w; ++x) {
+          const uint8_t byte = sr[x >> 1];
+          const uint32_t idx = (x & 1) ? (byte & 0xfu) : ((byte >> 4) & 0xfu);
+          d32[x] = pal[idx];
+        }
+      }
+    }
+  }
+  else if (req.variant == 38u && req.num_rects == 1u) {
+    /* Exact 32bpp channel-permutation swizzle oracle (matching swizzle_rgba_32_bsc / op 47):
+     *   sca=mode(0:BGRA<->RGBA, 1:BGRA->RGBX(a=0xff), 2:ARGB->BGRA, 3:ABGR->BGRA). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || mode < 0 || mode > 3) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          const uint32_t b0 = p & 0xffu, b1 = (p >> 8) & 0xffu, b2 = (p >> 16) & 0xffu, b3 = p >> 24;
+          if (mode == 0) {
+            d32[x] = b2 | (b1 << 8) | (b0 << 16) | (b3 << 24);
+          } else if (mode == 1) {
+            d32[x] = b2 | (b1 << 8) | (b0 << 16) | 0xff000000u;
+          } else if (mode == 2) {
+            d32[x] = b3 | (b2 << 8) | (b1 << 16) | (b0 << 24);
+          } else {
+            d32[x] = b1 | (b2 << 8) | (b3 << 16) | (b0 << 24);
+          }
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
