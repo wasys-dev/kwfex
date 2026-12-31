@@ -29,6 +29,7 @@
         "operationWasmExecNs": { "$ref": "#/$defs/counter" },
         "guestVaImports": { "type": "integer", "minimum": 0 },
         "tlbBindingCallbacks": { "type": "integer", "minimum": 0 },
+        "tlbBaseQueries": { "type": "integer", "minimum": 0 },
         "pageSliceHits": { "$ref": "#/$defs/counter" },
         "pageSliceHitsPerRound": { "type": "integer", "minimum": 0 },
         "pageSliceMisses": { "$ref": "#/$defs/counter" }

@@ -71,9 +71,9 @@ jobs:
             "sha256:7e721751b2896d2cbae467877007d718f7d72c25de99aced4807a59617054534" \
             "$RUNNER_TEMP/guestva-pinned-c2"
           download_pinned \
-            "52995542532" "18342458170" \
-            "guestva-marked-frontend-3bb2c9469f318d0291e9879521dc3d2a1ea16b7a" \
-            "sha256:0f0bac1d08829069dcde9ab531b231dbe803dd480471781d002fbc9c6790619d" \
+            "53005235151" "18346801651" \
+            "guestva-marked-frontend-8458e4a27218860f28a5c03d3015cfcfc76c3d52" \
+            "sha256:c802ec51dd503bf5c5fca1b9db5d62f67b79dceb9332beb513780e26fe6d9c3f" \
             "$RUNNER_TEMP/guestva-pinned-c1"
           download_pinned \
             "52948545854" "18325125439" \
@@ -91,9 +91,9 @@ jobs:
             "sha256:e5b78032ab5005114aec0ac6d28a0fb7db7e2370a9026ccb4bcb2b3c94e61d3b" \
             "$RUNNER_TEMP/guestva-pinned-z2-multiop"
           download_pinned \
-            "52987559446" "18339711677" \
-            "wine-win32u-inline-cd-3bbd9a53ce0e8c970b4a5d00bb2cb31987b574dc" \
-            "sha256:91f8aa13d633705c470df9fd3f4bfe08e08462e6040f82788480abaaf272319a" \
+            "53005645517" "18345793602" \
+            "wine-win32u-inline-cd-1cdf992a23a1800947070c2d59c8fb8c9d2b6024" \
+            "sha256:03884b0abe5a9e04fd07665c3b018176af69c2c0564fb29d45dc4e4e4bc498e1" \
             "$RUNNER_TEMP/guestva-pinned-h3-ceiling"
           download_pinned \
             "52993679775" "18342002253" \
@@ -101,13 +101,13 @@ jobs:
             "sha256:f272e3995898f59637eeef35305ce8a0ef2d721afb42d561b6090d4720be24db" \
             "$RUNNER_TEMP/guestva-pinned-proton-ge"
           download_pinned \
-            "53001520803" "18344942623" \
-            "thunk-fastmem-inline-5e85b0a523d20df7bb3240f5a205f03ae6725224" \
-            "sha256:a659be3361c9e28b253157ef7a4f4a508f48cc0fbcd7df8f5f3f28b2b4528cb3" \
+            "53005549305" "18346338260" \
+            "thunk-fastmem-inline-faf12423c8e6b191c0145ffbe92053ab310703e6" \
+            "sha256:bf5b015c7ade95d0643f7bb86ac0c7b4a318f6666007963c05467e6166ce6968" \
             "$RUNNER_TEMP/guestva-pinned-z3-group-e"
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18342458170" \
-            --jq 'select(.size_in_bytes == 382184 and .workflow_run.head_sha == "5e58a38b734b963b7a48d91630b51afc5a1d8cef") | .id' \
-            | grep -Fx '18342458170'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18346801651" \
+            --jq 'select(.size_in_bytes == 473027 and .workflow_run.head_sha == "e82a856d9c783b35eb56924379c7be9542b854b4") | .id' \
+            | grep -Fx '18346801651'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18325125439" \
             --jq 'select(.size_in_bytes == 45142 and .workflow_run.head_sha == "5ea4a89b25cddbc7883ca3e2d15605b8ad2c2f3e") | .id' \
             | grep -Fx '18325125439'
@@ -117,18 +117,18 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18333849385" \
             --jq 'select(.size_in_bytes == 11139 and .workflow_run.head_sha == "a83230f039b4944b77cc381633171065cab2a728") | .id' \
             | grep -Fx '18333849385'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18339711677" \
-            --jq 'select(.size_in_bytes == 583613 and .workflow_run.head_sha == "f874b30ad803f69b8951825b593b3e96b9086874") | .id' \
-            | grep -Fx '18339711677'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18345793602" \
+            --jq 'select(.size_in_bytes == 671328 and .workflow_run.head_sha == "17ee2b2e4944bd06d752954d964c4579339b58bd") | .id' \
+            | grep -Fx '18345793602'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18342752429" \
             --jq 'select(.size_in_bytes == 16292843 and .workflow_run.head_sha == "4d7e752d8a89b0ef3ea027ca6ba8a2d712586fe2") | .id' \
             | grep -Fx '18342752429'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18342002253" \
             --jq 'select(.size_in_bytes == 15535 and .workflow_run.head_sha == "7c0e3a7edc10ecd9bd92107e159819a41e51cf65") | .id' \
             | grep -Fx '18342002253'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18344942623" \
-            --jq 'select(.size_in_bytes == 231428 and .workflow_run.head_sha == "7afaf469327c4c9e97ca3364744e0b6eebdcb807") | .id' \
-            | grep -Fx '18344942623'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18346338260" \
+            --jq 'select(.size_in_bytes == 243219 and .workflow_run.head_sha == "c63e9da2553bcd4cb9911c241e9c653d09b779b7") | .id' \
+            | grep -Fx '18346338260'
           mapfile -t c2_traces < <(find "$RUNNER_TEMP/guestva-pinned-c2" -type f -name c-vs-d-trace.json -print)
           [[ "${#c2_traces[@]}" -eq 1 ]]
           test -s "${c2_traces[0]}"
@@ -155,18 +155,24 @@ jobs:
           mapfile -t z3_group_e_headers < <(find "$RUNNER_TEMP/guestva-pinned-z3-group-e" -type f -name kwfex_guestva_group_e.h -print)
           [[ "${#z3_group_e_headers[@]}" -eq 1 ]]
           test -s "${z3_group_e_headers[0]}"
-          gh run view 53001520803 --repo wasys-dev/kwfex --log \
+          gh run view 53005549305 --repo wasys-dev/kwfex --log \
             | grep -F 'PASS [Z3_REAL_LIBS_SUITE]' \
             | sed -E 's/^.*(PASS \[Z3_REAL_LIBS_SUITE\].*)$/\1/' \
             > "$RUNNER_TEMP/z3-real-libs-suite-marker.txt"
           [[ "$(wc -l < "$RUNNER_TEMP/z3-real-libs-suite-marker.txt")" -eq 1 ]]
           echo "Z3_REAL_LIBS_SUMMARY_LOG=$RUNNER_TEMP/z3-real-libs-suite-marker.txt" >> "$GITHUB_ENV"
-          gh run view 53001520803 --repo wasys-dev/kwfex --log \
+          gh run view 53005549305 --repo wasys-dev/kwfex --log \
             | grep -F 'PASS [Z3_CROSSPAGE_WRITE_ATOMICITY_CHECK]' \
             | sed -E 's/^.*(PASS \[Z3_CROSSPAGE_WRITE_ATOMICITY_CHECK\].*)$/\1/' \
             > "$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt"
           [[ "$(wc -l < "$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt")" -eq 1 ]]
           echo "Z3_CROSSPAGE_WRITE_ATOMICITY_LOG=$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt" >> "$GITHUB_ENV"
+          gh run view 53005235151 --repo wasys-dev/kwfex --job 164121133463 --log \
+            | grep -E 'KWFEX_C1_ATOMIC_WINE_PREFLIGHT(_SPANS)?=PASS' \
+            | sed -E 's/^.*(KWFEX_C1_ATOMIC_WINE_PREFLIGHT(_SPANS)?=PASS.*)$/\1/' \
+            > "$RUNNER_TEMP/c1-atomic-wine-preflight-markers.txt"
+          [[ "$(wc -l < "$RUNNER_TEMP/c1-atomic-wine-preflight-markers.txt")" -eq 2 ]]
+          echo "C1_ATOMIC_PREFLIGHT_LOG=$RUNNER_TEMP/c1-atomic-wine-preflight-markers.txt" >> "$GITHUB_ENV"
           mapfile -t z2_summaries < <(find "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" -type f -name live-wine-inline-d-summary.json -print)
           [[ "${#z2_summaries[@]}" -eq 1 ]]
           test -s "${z2_summaries[0]}"
@@ -278,6 +284,7 @@ jobs:
             --c2-artifact-dir "$RUNNER_TEMP/guestva-pinned-c2" \
             --c2-group-e-dir "$RUNNER_TEMP/guestva-pinned-c2" \
             --c1-frontend-dir "$RUNNER_TEMP/guestva-pinned-c1" \
+            --c1-atomic-preflight-log "$C1_ATOMIC_PREFLIGHT_LOG" \
             --z2-live-wine-dir "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" \
             --z2-multiop-dir "$RUNNER_TEMP/guestva-pinned-z2-multiop" \
             --z2-proton-dir "$RUNNER_TEMP/guestva-pinned-proton-ge" \
@@ -325,6 +332,7 @@ jobs:
             "Prior TRACE=1 QPC evidence: \(.z2TraceOnQuarantine.qpcTiming.status), speedup allowed=\(.z2TraceOnQuarantine.qpcTiming.speedupAllowed)",
             "Separate fork-COW probe: \(.z2LiveWine.forkCowProbe.calls) logical calls; reported independently from PE timings",
             "C1 marked frontend: structural-only, liveLinuxIntegration=\(.c1MarkedFrontend.liveLinuxIntegration), artifact \(.c1MarkedFrontend.artifactId)",
+            "C1 Wine atomic preflight: liveLinuxIntegration=\(.c1AtomicWinePreflight.liveLinuxIntegration), kernels=\(.c1AtomicWinePreflight.kernels), variants=\(.c1AtomicWinePreflight.variants | join(",")), widths=\(.c1AtomicWinePreflight.widths | join(",")), faults=\(.c1AtomicWinePreflight.faults | join(",")), bytesMutated=\(.c1AtomicWinePreflight.bytesMutated), imports=\(.c1AtomicWinePreflight.imports), 256x256 pages=\(.c1AtomicWinePreflight.spans.pages), maxSpanPages=\(.c1AtomicWinePreflight.spans.maxSpanPages)",
             "C1 C11 atomics: structural-only, liveLinuxIntegration=\(.c1MarkedFrontend.c11Atomics.liveLinuxIntegration), operations=\(.c1MarkedFrontend.c11Atomics.operations), variants=\(.c1MarkedFrontend.c11Atomics.variants | join(",")), imports=\(.c1MarkedFrontend.c11Atomics.imports), faultTraps=\(.c1MarkedFrontend.c11Atomics.faultTraps | join(",")), bytesMutated=\(.c1MarkedFrontend.c11Atomics.bytesMutated), shared_0xfe=\(.c1MarkedFrontend.c11Atomics.sharedFeOpcodeCount), unshared_0xfe=\(.c1MarkedFrontend.c11Atomics.unsharedFeOpcodeCount)",
             "C1 auto-SIMD structural ratios scalar/SIMD: blend_8888=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.blend_8888), blend_32=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.blend_32), solid_32=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.solid_32), copy_rect_32=\(.c1MarkedFrontend.crossCheck.autoSimdRatios.copy_rect_32), copy_rect_32 D0/SIMD=\(.c1MarkedFrontend.crossCheck.copyRectD0OverAutoSimd) (structural-only)",
             "C1 SIMD WAT audit: liveLinuxIntegration=\(.c1SimdWatLogEvidence.liveLinuxIntegration), class=\(.c1SimdWatLogEvidence.classification), run=\(.c1SimdWatLogEvidence.runId), artifact=\(.c1SimdWatLogEvidence.artifactId)",
@@ -360,6 +368,8 @@ jobs:
             "| BC1/DXT1 decode 256x256 (span16) | \(.z3RealLibsSuite.families.bc1Dxt1.decode256x256Span16Us) us | single span16 sample |",
             "| PCM mix 16k scalar/v128 | \(.z3RealLibsSuite.families.audioPcm.mix16kScalarOverV128.up64)x | \(.z3RealLibsSuite.families.audioPcm.mix16kScalarOverV128.up32)x |",
             "| IDCT 8x8 64 blocks (span16) | \(.z3RealLibsSuite.families.idct8x8.blocks64Span16Us) us | single span16 sample |",
+            "| BC3/DXT5 decode 256x256 (span16) | \(.z3RealLibsSuite.families.bc3Dxt5.decode256x256Span16Us // "not emitted by v2") us | single span16 sample |",
+            "| LZ77 inflate 32 KiB (span16) | \(.z3RealLibsSuite.families.lz77.inflate32kSpan16Us // "not emitted by v2") us | single span16 sample |",
             "Single-value suite markers, not split by memory width: SHA-256 64 KiB span-16=\(.z3RealLibsSuite.families.textCrypto.sha256_64k_span16_us) us; pthread queue 128 span-16=\(.z3RealLibsSuite.families.libcPthread.queue128_span16_us) us",
             "Producer JSON is not present in the pinned ZIP; suite fields above are parsed from the exact pinned Actions job marker and remain v8 mock-TLB structural evidence only.",
             "Z3 cross-page write atomicity: liveLinuxIntegration=\(.z3CrosspageWriteAtomicity.liveLinuxIntegration), class=\(.z3CrosspageWriteAtomicity.classification), checks=\(.z3CrosspageWriteAtomicity.checks), bytesMutated=\(.z3CrosspageWriteAtomicity.bytesMutated), k=\(.z3CrosspageWriteAtomicity.kRange), faults=\(.z3CrosspageWriteAtomicity.faults | join(",")), profiles=\(.z3CrosspageWriteAtomicity.profiles | join(",")), modes=\(.z3CrosspageWriteAtomicity.modes | join(",")); structural V8 evidence only.",
