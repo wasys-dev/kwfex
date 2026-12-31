@@ -2,8 +2,9 @@
 /*
  * Zero-TLB-code Wine 11.0 (db11d0fe) Group E unit powered by Z3 #115's generic
  * C-callable page-slice & in-place backing-memory emitter (--emit-page-slice):
- *   - kwfex_z3e_blend_8888  (unmodified Wine 11.0 blend_argb*)
- *   - kwfex_z3e_solid_32    (32-bpp fill + ROP)
+ *   - kwfex_z3e_blend_8888   (unmodified Wine 11.0 blend_argb*)
+ *   - kwfex_z3e_blend_32     (unmodified Wine 11.0 blend_rgb / get_field / rgb_to_pixel_masks — live v32!)
+ *   - kwfex_z3e_solid_32     (32-bpp fill + ROP)
  *   - kwfex_z3e_copy_rect_32 (32-bpp R2_COPYPEN via kwfex_backing_raw.copy_b2b -> memory.copy 0 0)
  *
  * ZERO hand-written TLB lookup, ZERO hand-written code_flag mask, ZERO
@@ -121,6 +122,56 @@ uint32_t kwfex_z3e_solid_32(uint64_t dst_va_row0, int32_t w, int32_t h, int32_t 
         }
       }
       d_va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0u;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_z3e_blend_32(
+    uint64_t dst_va_row0, uint64_t src_va_row0,
+    int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    int32_t r_len, int32_t g_len, int32_t b_len,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2u;
+  const int32_t row_bytes = w * 4;
+  const BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  const dib_info dst_meta = { { NULL }, { 0, 0, w, h }, d_stride, BI_BITFIELDS, r_shift, g_shift, b_shift, r_len, g_len, b_len };
+  const int is_888 = (r_len == 8 && g_len == 8 && b_len == 8);
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem = row_bytes;
+    while (rem > 0) {
+      uint64_t offs[2];
+      const int32_t n = gva_ps_rw(d_va, s_va, rem, offs);
+      if (n < 4) return 1u;
+      const int32_t chunk = n & ~3;
+      const uint64_t d = offs[0], s = offs[1];
+      if (is_888) {
+        for (int32_t i = 0; i < chunk; i += 4) {
+          const DWORD dpx = back_load_u32(d + (uint64_t)i);
+          const DWORD spx = back_load_u32(s + (uint64_t)i);
+          const DWORD val = blend_rgb(dpx >> r_shift, dpx >> g_shift, dpx >> b_shift, spx, bf);
+          back_store_u32(d + (uint64_t)i,
+              ((val & 0xffu) << b_shift) | (((val >> 8) & 0xffu) << g_shift) | (((val >> 16) & 0xffu) << r_shift));
+        }
+      } else {
+        for (int32_t i = 0; i < chunk; i += 4) {
+          const DWORD dpx = back_load_u32(d + (uint64_t)i);
+          const DWORD spx = back_load_u32(s + (uint64_t)i);
+          const DWORD val = blend_rgb(
+              get_field(dpx, r_shift, r_len),
+              get_field(dpx, g_shift, g_len),
+              get_field(dpx, b_shift, b_len),
+              spx, bf);
+          back_store_u32(d + (uint64_t)i, rgb_to_pixel_masks(&dst_meta, val >> 16, val >> 8, val));
+        }
+      }
+      d_va += (uint64_t)(uint32_t)chunk;
+      s_va += (uint64_t)(uint32_t)chunk;
       rem -= chunk;
     }
   }
