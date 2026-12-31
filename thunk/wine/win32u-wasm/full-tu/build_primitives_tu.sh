@@ -42,40 +42,63 @@ PRIM_LINES="$(wc -l < "$PRIM_C" | tr -d ' ')"
 echo "=== FULL-TU TARGET: dlls/win32u/dibdrv/primitives.c (${PRIM_LINES} lines, sha256=${PRIM_SHA}) ==="
 
 # Minimal reproducible target-ABI support for wasm32 in include/winnt.h (NEVER touches primitives.c!).
-# Wine's winnt.h gates CONTEXT behind CPU arches and errors for unknown CPUs; insert a clean
-# #elif defined(__wasm32__) opaque CONTEXT definition before `#error You need to define a CONTEXT`.
+# Wine's winnt.h gates CONTEXT and SLIST_ENTRY/SLIST_HEADER behind CPU arches and errors for unknown CPUs.
 WINNT_H="$WINE_SRC_DIR/include/winnt.h"
 WINNT_ORIG_SHA="$(sha256sum "$WINNT_H" | awk '{print $1}')"
 python3 - "$WINNT_H" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 text = p.read_text()
-needle = "#error You need to define a CONTEXT for your CPU"
-if "__wasm32__" not in text and needle in text:
-    idx = text.index(needle)
-    else_idx = text.rfind("#else", 0, idx)
-    if else_idx == -1:
-        raise SystemExit("could not locate #else before CONTEXT #error in winnt.h")
-    block = (
-        "#elif defined(__wasm32__)\n"
-        "#define CONTEXT_CONTROL    0x00000001\n"
-        "#define CONTEXT_INTEGER    0x00000002\n"
-        "#define CONTEXT_FULL       (CONTEXT_CONTROL | CONTEXT_INTEGER)\n"
-        "typedef struct _CONTEXT { DWORD ContextFlags; } CONTEXT, *PCONTEXT;\n"
-        "static inline PVOID GetCurrentFiber(void) { return NULL; }\n"
-        "static inline PVOID GetFiberData(void) { return NULL; }\n"
+changed = False
+
+slist_anchor = "NTSYSAPI PSLIST_ENTRY WINAPI RtlFirstEntrySList"
+if "typedef struct _SLIST_ENTRY" in text and slist_anchor in text and "/* WASYS_WASM32_SLIST */" not in text:
+    slist_block = (
+        "#if defined(__wasm32__) /* WASYS_WASM32_SLIST */\n"
+        "#ifndef _SLIST_HEADER_\n"
+        "#define _SLIST_HEADER_\n"
+        "typedef struct _SLIST_ENTRY { struct _SLIST_ENTRY *Next; } SLIST_ENTRY, *PSLIST_ENTRY;\n"
+        "typedef union _SLIST_HEADER {\n"
+        "    ULONGLONG Alignment;\n"
+        "    struct { SLIST_ENTRY Next; WORD Depth; WORD Sequence; } DUMMYSTRUCTNAME;\n"
+        "} SLIST_HEADER, *PSLIST_HEADER;\n"
+        "#endif\n"
+        "#endif\n"
     )
-    text = text[:else_idx] + block + text[else_idx:]
+    text = text.replace(slist_anchor, slist_block + slist_anchor, 1)
+    changed = True
+
+needle = "#error You need to define a CONTEXT for your CPU"
+if "__wasm32__" not in text or "/* WASYS_WASM32_CONTEXT */" not in text:
+    if needle in text:
+        idx = text.index(needle)
+        else_idx = text.rfind("#else", 0, idx)
+        if else_idx == -1:
+            raise SystemExit("could not locate #else before CONTEXT #error in winnt.h")
+        block = (
+            "#elif defined(__wasm32__) /* WASYS_WASM32_CONTEXT */\n"
+            "#define CONTEXT_CONTROL    0x00000001\n"
+            "#define CONTEXT_INTEGER    0x00000002\n"
+            "#define CONTEXT_FULL       (CONTEXT_CONTROL | CONTEXT_INTEGER)\n"
+            "typedef struct _CONTEXT { DWORD ContextFlags; } CONTEXT, *PCONTEXT;\n"
+            "static inline PVOID GetCurrentFiber(void) { return NULL; }\n"
+            "static inline PVOID GetFiberData(void) { return NULL; }\n"
+        )
+        text = text[:else_idx] + block + text[else_idx:]
+        changed = True
+
+if changed:
     p.write_text(text)
-    print("PATCHED_WINNT_WASM32_CONTEXT=1")
+    print("PATCHED_WINNT_WASM32_ABI=1")
 else:
-    print("PATCHED_WINNT_WASM32_CONTEXT=0")
+    print("PATCHED_WINNT_WASM32_ABI=0")
 PY
 WINNT_PATCHED_SHA="$(sha256sum "$WINNT_H" | awk '{print $1}')"
 echo "WINNT_SHA orig=${WINNT_ORIG_SHA} patched=${WINNT_PATCHED_SHA}"
 
 INC_FLAGS=(
   -I"$SCRIPT_DIR"
+  -I"$SCRIPT_DIR/syscompat"
   -I"$WINE_SRC_DIR/dlls/win32u"
   -I"$WINE_SRC_DIR/dlls/win32u/dibdrv"
   -I"$WINE_SRC_DIR/include"
@@ -88,7 +111,7 @@ fi
 # Compile the COMPLETE original upstream primitives.c TU (NO extraction, NO edits!).
 set +e
 "$CLANG" --target=wasm32-unknown-unknown -std=gnu11 -O2 -ferror-limit=50 \
-  -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB \
+  -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D__wasi__ \
   -ffunction-sections -fdata-sections \
   -mno-bulk-memory -mno-simd128 -mno-atomics \
   "${INC_FLAGS[@]}" \
