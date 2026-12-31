@@ -308,7 +308,7 @@ jobs:
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
             -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
@@ -359,6 +359,13 @@ jobs:
               exit 1
             fi
           done
+          if ! grep -Fq 'KWFEX_GUESTVA_PRIVATE_INVARIANT_LOADS_HOISTED fn=kwfex_wine_blend_32 ' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'WINE_BLEND_32_VECTORIZE=FAIL invariant private descriptor loads were not hoisted' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo 'WINE_BLEND_32_PRIVATE_INVARIANT_LOADS=PASS fast_loop_only=1'
           if ! grep -Fq 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_wine_blend_32 ' \
             "$out/wine-auto-hoist-simd.log"; then
             echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL missing blend_32 inner loop' >&2
@@ -515,6 +522,76 @@ jobs:
           wasm2wat --enable-all --generate-names "$out/wine-guestva-marked.wasm" -o "$out/wine-guestva-marked.wat"
           jq -r '"WINE_GUESTVA_PROVENANCE=PASS private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) guest_loads=\(.totals.guest_loads) guest_stores=\(.totals.guest_stores) guest_geps=\(.totals.guest_geps) guest_phis=\(.totals.guest_phi_merges) nested_guest_pointer_fields=\(.totals.private_loads_of_64bit_guest_pointer_fields) pointer_bits=\(.guest_pointer_bits) pixel_math_changes=0 type_qualifications_only=true"' "$out/wine-llvm-provenance.json"
           echo 'GUESTVA_MARKED_WASM_VALID=PASS'
+      - name: Compile portable ordinary-C over kernel through D0, Group E, and SIMD
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          plugin="$RUNNER_TEMP/libKwfexGuestVaFrontend.so"
+          source=thunk/fastmem-fex/frontend/guestva_portable_over_case.c
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O2 -fno-vectorize -fno-slp-vectorize -fno-unroll-loops \
+            -fno-discard-value-names -Wall -Wextra -Werror -S -emit-llvm \
+            "$source" -o "$out/portable-over.ll"
+          KWFEX_GUESTVA_REPORT="$out/portable-over-d0-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/portable-over.ll" \
+            -o "$out/portable-over-d0-markers.ll" 2>"$out/portable-over-d0.log"
+          KWFEX_GUESTVA_REPORT="$out/portable-over-auto-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice,kwfex-guestva-lower' \
+            -S "$out/portable-over.ll" -o "$out/portable-over-auto-markers.ll" \
+            2>"$out/portable-over-auto.log"
+          opt_status=0
+          opt-22 -verify-each -pass-remarks=loop-vectorize \
+            -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
+            -mattr=+simd128 \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -S "$out/portable-over.ll" -o "$out/portable-over-simd-backing.ll" \
+            2>"$out/portable-over-simd.log" || opt_status=$?
+          cat "$out/portable-over-simd.log" >&2
+          test "$opt_status" -eq 0
+          KWFEX_GUESTVA_REPORT="$out/portable-over-simd-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/portable-over-simd-backing.ll" \
+            -o "$out/portable-over-simd-markers.ll" \
+            2>"$out/portable-over-simd-lower.log"
+          cat "$out/portable-over-simd-lower.log"
+          jq -e '.totals.auto_hoisted_loops >= 1' \
+            "$out/portable-over-auto-provenance.json" >/dev/null
+          jq -e '.totals.auto_hoisted_loops >= 1 and
+                 .totals.backing_raw_v128_loads > 0 and
+                 .totals.backing_raw_v128_stores > 0' \
+            "$out/portable-over-simd-provenance.json" >/dev/null
+          grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_guestva_portable_over_u32 ' \
+            "$out/portable-over-simd.log"
+          grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_guestva_portable_over_u32 ' \
+            "$out/portable-over-auto.log"
+          for variant in d0 auto auto-simd; do
+            case "$variant" in
+              d0) markers="$out/portable-over-d0-markers.ll"; flags='-O2' ;;
+              auto) markers="$out/portable-over-auto-markers.ll"; flags='-O2' ;;
+              auto-simd) markers="$out/portable-over-simd-markers.ll"; flags='-O2 -msimd128' ;;
+            esac
+            # shellcheck disable=SC2086
+            clang-22 --target=wasm64-unknown-unknown $flags -c "$markers" \
+              -o "$RUNNER_TEMP/portable-over-$variant.o"
+            wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
+              -z stack-size=65536 --export=kwfex_guestva_portable_over_u32 \
+              "$RUNNER_TEMP/portable-over-$variant.o" \
+              -o "$RUNNER_TEMP/portable-over-$variant-placeholders.wasm"
+          done
+          node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
+            "$RUNNER_TEMP/portable-over-d0-placeholders.wasm" \
+            "$out/portable-over-d0-marked.wasm"
+          for variant in auto auto-simd; do
+            node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+              "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+              "$RUNNER_TEMP/portable-over-$variant-placeholders.wasm" \
+              "$out/portable-over-$variant-marked.wasm"
+          done
+          sha256sum "$source" > "$out/portable-over-source.sha256"
+          echo 'PORTABLE_OVER_C_AUTO_HOIST_SIMD=PASS source=ordinary_c_compiled_as_checked_in helper_calls=0'
       - name: Download and run pinned Z3 #115 emitter cross-check
         timeout-minutes: 5
         env:
@@ -563,10 +640,17 @@ jobs:
             "$out/wine-guestva-marked.wasm" "$out/simd-bulk-guestva-marked.wasm" \
             "$out/auto-d0-guestva-marked.wasm" "$out/auto-hoist-guestva-marked.wasm" \
             "$out/wine-auto-hoist-guestva-marked.wasm" \
-            "$out/wine-auto-hoist-simd-guestva-marked.wasm" "$out"
+            "$out/wine-auto-hoist-simd-guestva-marked.wasm" \
+            "$out/portable-over-d0-marked.wasm" \
+            "$out/portable-over-auto-marked.wasm" \
+            "$out/portable-over-auto-simd-marked.wasm" "$out"
           wasm2wat --enable-all --generate-names \
             "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm" \
             -o "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat"
+          node --check thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs
+          node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
+            "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat" \
+            "$out/wine-auto-hoist-simd-function-audit.json"
           count_wat_ops() {
             local pattern="$1"
             local count
@@ -603,6 +687,10 @@ jobs:
           test -s "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm"
           test -s "$out/wine-auto-hoist-mode-d-up64-c2.json"
           test -s "$out/wine-auto-hoist-simd-mode-d-up64-c2.json"
+          test -s "$out/wine-auto-hoist-simd-function-audit.json"
+          test -s "$out/portable-over-auto-simd-mode-d-up64.wasm"
+          test -s "$out/portable-over-auto-simd-mode-d-up32.wasm"
+          test -s "$out/portable-over-auto-mode-d-up64.wasm"
           echo 'WINE_C2_SCALAR_SIMD_ARTIFACTS=PASS scalar=1 simd=1'
           (cd "$out" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
           cat "$out/SHA256SUMS"

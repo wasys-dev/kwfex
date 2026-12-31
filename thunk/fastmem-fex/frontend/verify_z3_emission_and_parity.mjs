@@ -5,9 +5,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const [emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, outDir] = process.argv.slice(2);
-if (![emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, outDir].every(Boolean)) {
-  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json up64-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm wine-auto-hoist-raw.wasm wine-auto-hoist-simd-raw.wasm out-dir");
+const [emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir] = process.argv.slice(2);
+if (![emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir].every(Boolean)) {
+  throw new Error("usage: verify_z3_emission_and_parity.mjs emitter.mjs up32-layout.json up64-layout.json ordinary-raw.wasm wine-raw.wasm simd-bulk-raw.wasm auto-d0-raw.wasm auto-hoist-raw.wasm wine-auto-hoist-raw.wasm wine-auto-hoist-simd-raw.wasm portable-over-d0-raw.wasm portable-over-auto-raw.wasm portable-over-auto-simd-raw.wasm out-dir");
 }
 mkdirSync(outDir, { recursive: true });
 
@@ -34,7 +34,8 @@ function ensure(ok, message) {
 
 function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
   const raw = new Uint8Array(readFileSync(rawPath));
-  const emitPageSliceHelpers = prefix === "auto-hoist" || prefix.startsWith("wine-auto-hoist");
+  const emitPageSliceHelpers = prefix === "auto-hoist" ||
+    prefix.startsWith("wine-auto-hoist") || prefix.startsWith("portable-over-auto");
   const variants64 = z3.emitGuestVAVariants(raw, {
     tlbLayout: up64Layout, emitCounters: true, emitPageSliceHelpers,
   });
@@ -1094,6 +1095,166 @@ function u32Pattern(count, value) {
   return bytes;
 }
 
+const PORTABLE_OVER_COUNT = 1024;
+
+function portableOverSeed() {
+  const source = new Uint8Array(PORTABLE_OVER_COUNT * 4);
+  const destination = new Uint8Array(PORTABLE_OVER_COUNT * 4);
+  const sourceView = new DataView(source.buffer);
+  const destinationView = new DataView(destination.buffer);
+  for (let i = 0; i < PORTABLE_OVER_COUNT; i++) {
+    const sourceAlpha = (i * 37 + 11) & 0xff;
+    const destinationAlpha = (i * 19 + 83) & 0xff;
+    const sourceBlue = (i * 7 + 3) % (sourceAlpha + 1);
+    const sourceGreen = (i * 11 + 5) % (sourceAlpha + 1);
+    const sourceRed = (i * 13 + 9) % (sourceAlpha + 1);
+    const destinationBlue = (i * 17 + 1) % (destinationAlpha + 1);
+    const destinationGreen = (i * 23 + 7) % (destinationAlpha + 1);
+    const destinationRed = (i * 29 + 15) % (destinationAlpha + 1);
+    sourceView.setUint32(i * 4,
+      sourceBlue | (sourceGreen << 8) | (sourceRed << 16) | (sourceAlpha << 24), true);
+    destinationView.setUint32(i * 4,
+      destinationBlue | (destinationGreen << 8) | (destinationRed << 16) |
+        (destinationAlpha << 24), true);
+  }
+  return { source, destination };
+}
+
+function portableOverExpected(source, destination) {
+  const count = source.length / 4;
+  const src = new DataView(source.buffer, source.byteOffset, source.byteLength);
+  const dst = new DataView(destination.buffer, destination.byteOffset, destination.byteLength);
+  const expected = new Uint8Array(source.length);
+  const out = new DataView(expected.buffer);
+  for (let i = 0; i < count; i++) {
+    const s = src.getUint32(i * 4, true);
+    const d = dst.getUint32(i * 4, true);
+    const sa = s >>> 24;
+    const inv = 255 - sa;
+    const channel = (shift) => ((s >>> shift) & 255) +
+      (Math.floor((((d >>> shift) & 255) * inv + 127) / 255));
+    const result = channel(0) | (channel(8) << 8) |
+      (channel(16) << 16) | (channel(24) << 24);
+    out.setUint32(i * 4, result >>> 0, true);
+  }
+  return expected;
+}
+
+function preparePortableOver(host, instance, { alias = false } = {}) {
+  const srcBase = 0x96_0000_0000n;
+  const dstBase = 0x96_0001_0000n;
+  const { source, destination } = portableOverSeed();
+  host.mapRange(srcBase, source.length);
+  if (alias) {
+    host.mapPage(srcBase);
+    host.mapAliasPage(dstBase, srcBase);
+  } else {
+    host.mapRange(dstBase, destination.length);
+  }
+  host.writeGuest(srcBase, source);
+  if (!alias) host.writeGuest(dstBase, destination);
+  const activeDestination = alias ? source : destination;
+  return {
+    srcBase,
+    dstBase,
+    source,
+    destination: activeDestination,
+    expected: portableOverExpected(source, activeDestination),
+    run: () => instance.exports.kwfex_guestva_portable_over_u32(
+      dstBase, srcBase, PORTABLE_OVER_COUNT),
+    output: () => host.readGuest(dstBase, source.length),
+    reset: () => {
+      host.writeGuest(srcBase, source);
+      if (!alias) host.writeGuest(dstBase, destination);
+    },
+  };
+}
+
+function portableOverRun(wasm, layout, forD, scenario = "normal") {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, forD);
+  const prepared = preparePortableOver(host, instance, { alias: scenario === "same-physical-alias" });
+  if (scenario === "code-flag") host.markCodePage(prepared.dstBase);
+  if (scenario === "cow-ro") host.setWritable(prepared.dstBase, false);
+  host.primeRange(prepared.srcBase, prepared.source.length,
+                  { read: true, write: false });
+  host.primeRange(prepared.dstBase, prepared.destination.length,
+                  { read: true, write: true });
+  instance.exports.kwfex_inline_reset_stats?.();
+  let trapped = false;
+  try {
+    prepared.run();
+  } catch {
+    trapped = true;
+  }
+  const output = prepared.output();
+  const sliceHits = forD ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
+  const sliceMisses = forD ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_PAGE_SLICE_MISSES)) : 0;
+  const directWrites = forD ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_WRITE_HITS)) : 0;
+  const codeSlow = forD ? Number(instance.exports.kwfex_inline_stats(INLINE_STATS_CODE_SLOW_WRITES)) : 0;
+  if (scenario === "normal") {
+    same(output, prepared.expected, "portable ordinary-C over expected output");
+  } else if (scenario === "same-physical-alias") {
+    same(output, prepared.expected, "portable over same-physical-alias checked fallback");
+    ensure(sliceHits === 0 && sliceMisses > 0,
+      `portable over alias must reject page slice: hits=${sliceHits} misses=${sliceMisses}`);
+  } else if (scenario === "code-flag") {
+    same(output, prepared.expected, "portable over code-flag checked fallback");
+    ensure(sliceHits === 0 && sliceMisses > 0 && codeSlow > 0 && directWrites === 0,
+      `portable over code-flag evidence: hits=${sliceHits} misses=${sliceMisses} codeSlow=${codeSlow} directWrites=${directWrites}`);
+  } else if (scenario === "cow-ro") {
+    same(output, prepared.destination, "portable over COW_RO rejection preserves bytes");
+    ensure(trapped && sliceHits === 0 && sliceMisses > 0,
+      `portable over COW_RO must fault without a successful slice: trapped=${trapped} hits=${sliceHits} misses=${sliceMisses}`);
+  }
+  return {
+    digest: sha256(output),
+    expected_digest: sha256(scenario === "cow-ro" ? prepared.destination : prepared.expected),
+    trapped,
+    callbacks: host.loadCalls + host.storeCalls,
+    page_slice_hits: sliceHits,
+    page_slice_misses: sliceMisses,
+    code_slow_writes: codeSlow,
+    direct_write_hits: directWrites,
+  };
+}
+
+function portableOverBench(wasm, layout) {
+  const host = new GuestMemory(layout);
+  const instance = instantiate(wasm, host, true);
+  const prepared = preparePortableOver(host, instance);
+  host.primeRange(prepared.srcBase, prepared.source.length,
+                  { read: true, write: false });
+  host.primeRange(prepared.dstBase, prepared.destination.length,
+                  { read: true, write: true });
+  const warmupRuns = 30;
+  const sampleCount = 9;
+  const iterationsPerSample = 20;
+  prepared.run();
+  const firstDigest = sha256(prepared.output());
+  same(prepared.output(), prepared.expected, "portable over first-call expected output");
+  prepared.reset();
+  for (let i = 0; i < warmupRuns; i++) prepared.run();
+  const before = host.loadCalls + host.storeCalls;
+  const samples = [];
+  for (let sample = 0; sample < sampleCount; sample++) {
+    const start = performance.now();
+    for (let iteration = 0; iteration < iterationsPerSample; iteration++) prepared.run();
+    samples.push(((performance.now() - start) * 1000) / iterationsPerSample);
+  }
+  const sorted = [...samples].sort((a, b) => a - b);
+  return {
+    median_us: sorted[Math.floor(sorted.length / 2)],
+    min_us: sorted[0],
+    warmup_runs: warmupRuns,
+    sample_count: sampleCount,
+    iterations_per_sample: iterationsPerSample,
+    callback_delta: host.loadCalls + host.storeCalls - before,
+    first_digest: firstDigest,
+    digest: sha256(prepared.output()),
+  };
+}
+
 function autoMainRun(wasm, layout, forD) {
   const host = new GuestMemory(layout);
   const instance = instantiate(wasm, host, forD);
@@ -1323,6 +1484,18 @@ const wineAuto = generate("wine-auto-hoist", wineAutoRawPath);
 const wineC2 = generateC2WineModeD(wineAutoRawPath);
 const wineAutoSimd = generate("wine-auto-hoist-simd", wineAutoSimdRawPath);
 const wineC2Simd = generateC2WineModeD(wineAutoSimdRawPath, "simd");
+const portableOverD0 = generate("portable-over-d0", portableOverD0RawPath,
+                                { expectPrivateOps: false });
+const portableOverAuto = generate("portable-over-auto", portableOverAutoRawPath,
+                                  { expectPrivateOps: true });
+const portableOverAutoSimd = generate("portable-over-auto-simd", portableOverAutoSimdRawPath,
+                                      { expectPrivateOps: true });
+for (const [width, report] of [["UP64", portableOverAutoSimd.d64Report],
+                               ["UP32", portableOverAutoSimd.d32Report]]) {
+  ensure(report.verification.backingDirectSimdLoads > 0 &&
+         report.verification.backingDirectSimdStores > 0,
+    `portable over ${width} SIMD accesses did not lower to checked backing v128 operations`);
+}
 const simdBulk = generate("simd-bulk", simdBulkRawPath);
 const autoHoistD0 = generate("auto-hoist-d0", autoD0RawPath, { expectPrivateOps: false });
 const autoHoistE = generate("auto-hoist", autoHoistRawPath, { expectPrivateOps: true });
@@ -1454,6 +1627,53 @@ const scalarSimdSpeedup = (item) => item.auto_e_us / item.auto_e_simd_us;
 const scalarSimdRow = (name, item) =>
   `${name}_scalar_us=${item.auto_e_us.toFixed(3)} ${name}_simd_us=${item.auto_e_simd_us.toFixed(3)} ${name}_simd_speedup=${scalarSimdSpeedup(item).toFixed(3)}`;
 console.log(`WINE_AUTO_E_SCALAR_VS_SIMD_V8_MOCK_TLB label=v8_mock_tlb_only liveLinuxIntegration=false rect=64x64 ${scalarSimdRow("blend_8888", wine8888Report)} ${scalarSimdRow("blend_32", wine32Report)} ${scalarSimdRow("solid_32", wineSolidReport)} ${scalarSimdRow("copy_rect_32", wineCopyReport)} warm_0_c_calls=true all_sha256_parity=true`);
+const portableC = portableOverRun(portableOverD0.c, up64Layout, false);
+const portableD0_64 = portableOverRun(portableOverD0.d64, up64Layout, true);
+const portableD0_32 = portableOverRun(portableOverD0.d32, up32Layout, true);
+const portableE64 = portableOverRun(portableOverAuto.d64, up64Layout, true);
+const portableE32 = portableOverRun(portableOverAuto.d32, up32Layout, true);
+const portableSimd64 = portableOverRun(portableOverAutoSimd.d64, up64Layout, true);
+const portableSimd32 = portableOverRun(portableOverAutoSimd.d32, up32Layout, true);
+for (const [label, result] of [
+  ["portable D0 UP64", portableD0_64], ["portable D0 UP32", portableD0_32],
+  ["portable AUTO_E UP64", portableE64], ["portable AUTO_E UP32", portableE32],
+  ["portable AUTO_E_SIMD UP64", portableSimd64], ["portable AUTO_E_SIMD UP32", portableSimd32],
+]) {
+  same(portableC.digest, result.digest, `${label} Mode C output parity`);
+  ensure(result.callbacks === 0, `${label} warmed output should have zero host callbacks`);
+}
+for (const [label, result] of [["AUTO_E UP64", portableE64], ["AUTO_E UP32", portableE32],
+                               ["AUTO_E_SIMD UP64", portableSimd64],
+                               ["AUTO_E_SIMD UP32", portableSimd32]]) {
+  ensure(result.page_slice_hits > 0,
+    `portable ${label} did not execute a successful hoisted page slice`);
+}
+const portableFallbackRows = [];
+for (const [variant, moduleBytes] of [["auto", portableOverAuto],
+                                      ["auto-simd", portableOverAutoSimd]]) {
+  for (const [width, layout] of [["UP64", up64Layout], ["UP32", up32Layout]]) {
+    for (const scenario of ["code-flag", "cow-ro", "same-physical-alias"]) {
+      const result = portableOverRun(moduleBytes[`d${width === "UP64" ? 64 : 32}`],
+                                     layout, true, scenario);
+      portableFallbackRows.push({ variant, width, scenario, ...result });
+    }
+  }
+}
+console.log("PORTABLE_OVER_AUTO_E_FALLBACK=PASS variants=scalar,simd widths=UP32,UP64 cases=code_flag,cow_ro,same_physical_alias slice_alias_hits=0");
+const portableD0Bench = portableOverBench(portableOverD0.d64, up64Layout);
+const portableAutoBench = portableOverBench(portableOverAuto.d64, up64Layout);
+const portableSimdBench = portableOverBench(portableOverAutoSimd.d64, up64Layout);
+for (const [label, bench] of [["D0", portableD0Bench], ["AUTO_E", portableAutoBench],
+                              ["AUTO_E_SIMD", portableSimdBench]]) {
+  same(portableC.digest, bench.first_digest, `portable ${label} benchmark first output parity`);
+  ensure(bench.callback_delta === 0, `portable ${label} warm benchmark callbacks must remain zero`);
+}
+same(portableD0Bench.digest, portableAutoBench.digest,
+     "portable D0/AUTO_E repeated-composition parity");
+same(portableD0Bench.digest, portableSimdBench.digest,
+     "portable D0/AUTO_E_SIMD repeated-composition parity");
+console.log(`PORTABLE_OVER_V8_MOCK_TLB label=v8_mock_tlb_only liveLinuxIntegration=false pixels=${PORTABLE_OVER_COUNT} warmup=${portableD0Bench.warmup_runs} samples=${portableD0Bench.sample_count} iterations_per_sample=${portableD0Bench.iterations_per_sample} d0_us=${portableD0Bench.median_us.toFixed(3)} auto_e_scalar_us=${portableAutoBench.median_us.toFixed(3)} auto_e_simd_us=${portableSimdBench.median_us.toFixed(3)} scalar_speedup=${(portableD0Bench.median_us / portableAutoBench.median_us).toFixed(3)} simd_speedup=${(portableD0Bench.median_us / portableSimdBench.median_us).toFixed(3)} warm_0_c_calls=true all_sha256_parity=true`);
+console.log("PORTABLE_OVER_C_AUTO_HOIST_SIMD=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 remaining_raw_imports=0 fail_closed=1 v8_mock_tlb_only=1 liveLinuxIntegration=false");
 console.log("WINE_BLEND_32_MODE_C_D0_AUTO_E_PARITY=PASS rect=64x64 up32=1 up64=1 code_flag=1 cow_ro=1 same_physical_alias=1 pixel_math_changes=0");
 console.log("WINE_SOLID_COPY_MODE_C_D0_AUTO_E_SIMD_PARITY=PASS rect=64x64 up32=1 up64=1 code_flag=1 cow_ro=1 copy_alias=1 pixel_math_changes=0");
 console.log("WINE_AUTO_E_GROUP_E=PASS mode_c=1 mode_d_up64=1 mode_d_up32=1 label=generated_code_and_mock_tlb_parity_only liveLinuxIntegration=false");
@@ -1540,6 +1760,33 @@ const report = {
     fallback_parity: "code_flag,cow_ro,same_physical_alias",
     bench_label: "v8_mock_tlb_microbench_only",
     liveLinuxIntegration: false,
+  },
+  portable_over_auto_hoist_simd: {
+    source: "guestva_portable_over_case.c",
+    source_sha256: sha256(readFileSync(new URL("./guestva_portable_over_case.c", import.meta.url))),
+    pixel_count: PORTABLE_OVER_COUNT,
+    mode_c_sha256: portableC.digest,
+    mode_d0_up64_sha256: portableD0_64.digest,
+    mode_d0_up32_sha256: portableD0_32.digest,
+    auto_e_up64_sha256: portableE64.digest,
+    auto_e_up32_sha256: portableE32.digest,
+    auto_e_simd_up64_sha256: portableSimd64.digest,
+    auto_e_simd_up32_sha256: portableSimd32.digest,
+    fallback_cases: portableFallbackRows,
+    v8_mock_tlb_microbench_only: {
+      label: "v8_mock_tlb_only",
+      liveLinuxIntegration: false,
+      d0_us: portableD0Bench.median_us,
+      auto_e_scalar_us: portableAutoBench.median_us,
+      auto_e_simd_us: portableSimdBench.median_us,
+      scalar_speedup: portableD0Bench.median_us / portableAutoBench.median_us,
+      simd_speedup: portableD0Bench.median_us / portableSimdBench.median_us,
+      warmup_runs: portableD0Bench.warmup_runs,
+      sample_count: portableD0Bench.sample_count,
+      iterations_per_sample: portableD0Bench.iterations_per_sample,
+      warm_0_c_calls: true,
+      sha256_parity: true,
+    },
   },
   simd_bulk: simdBulkParity,
   auto_hoist_group_e: autoHoistParity,

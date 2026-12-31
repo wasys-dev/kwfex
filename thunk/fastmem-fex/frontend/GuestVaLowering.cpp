@@ -1650,6 +1650,22 @@ void setLoopVectorization(Instruction *Terminator, bool Enabled,
   Terminator->setMetadata(LLVMContext::MD_loop, LoopID);
 }
 
+bool isLoopVectorizationEnabled(const Loop &L) {
+  const MDNode *LoopID = L.getLoopID();
+  if (!LoopID) return false;
+  for (unsigned I = 1; I < LoopID->getNumOperands(); ++I) {
+    const auto *Property = dyn_cast_or_null<MDNode>(LoopID->getOperand(I));
+    if (!Property || Property->getNumOperands() != 2) continue;
+    const auto *Name = dyn_cast_or_null<MDString>(Property->getOperand(0));
+    const auto *Value = dyn_cast_or_null<ConstantAsMetadata>(Property->getOperand(1));
+    const auto *Enabled = Value ? dyn_cast<ConstantInt>(Value->getValue()) : nullptr;
+    if (Name && Name->getString() == "llvm.loop.vectorize.enable" &&
+        Enabled && Enabled->isOne())
+      return true;
+  }
+  return false;
+}
+
 void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
   Module &M = *F.getParent();
   LLVMContext &C = M.getContext();
@@ -2289,6 +2305,97 @@ public:
   }
 };
 
+// The validated page-slice fast loop operates on backing memory in address
+// space 2, while ABI descriptors and channel metadata remain in private
+// address space 0. LLVM's generic alias analysis conservatively treats those
+// accesses as potentially aliasing, which can block vectorization when an
+// invariant descriptor load is cloned into the pixel loop. Move only
+// non-volatile, non-atomic, loop-invariant private reads out of generated
+// vectorizable loops that contain rooted backing-slice memory operations and
+// no other writes or calls. The fast preheader is reached only after a
+// non-empty page slice has passed its permission/alias checks.
+class GuestVaHoistPrivateInvariantLoadsPass
+    : public PassInfoMixin<GuestVaHoistPrivateInvariantLoadsPass> {
+public:
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
+    auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    uint64_t HoistedLoads = 0;
+    uint64_t HoistedLoops = 0;
+    for (Function &F : M) {
+      if (F.isDeclaration()) continue;
+      LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
+      SmallVector<Loop *, 16> Worklist;
+      for (Loop *L : LI) Worklist.push_back(L);
+      while (!Worklist.empty()) {
+        Loop *L = Worklist.pop_back_val();
+        for (Loop *Sub : *L) Worklist.push_back(Sub);
+        BasicBlock *Preheader = L->getLoopPreheader();
+        if (!Preheader || !isLoopVectorizationEnabled(*L)) continue;
+
+        bool HasRootedBackingMemory = false;
+        bool SafeToHoist = true;
+        SmallVector<LoadInst *, 8> PrivateLoads;
+        for (BasicBlock *BB : L->blocks()) {
+          for (Instruction &I : *BB) {
+            if (auto *Load = dyn_cast<LoadInst>(&I)) {
+              const unsigned AS = pointerAS(Load->getPointerOperand());
+              if (AS == 0) {
+                if (Load->isAtomic() || Load->isVolatile() ||
+                    !L->isLoopInvariant(Load->getPointerOperand())) {
+                  SafeToHoist = false;
+                  break;
+                }
+                PrivateLoads.push_back(Load);
+                continue;
+              }
+              if (AS == 2 && !Load->isAtomic() && !Load->isVolatile() &&
+                  isBackingSlicePointer(Load->getPointerOperand())) {
+                HasRootedBackingMemory = true;
+                continue;
+              }
+              SafeToHoist = false;
+              break;
+            }
+            if (auto *Store = dyn_cast<StoreInst>(&I)) {
+              if (pointerAS(Store->getPointerOperand()) == 2 &&
+                  !Store->isAtomic() && !Store->isVolatile() &&
+                  isBackingSlicePointer(Store->getPointerOperand())) {
+                HasRootedBackingMemory = true;
+                continue;
+              }
+              SafeToHoist = false;
+              break;
+            }
+            if (isa<CallBase>(&I) || isa<AtomicRMWInst>(&I) ||
+                isa<AtomicCmpXchgInst>(&I) || isa<FenceInst>(&I) ||
+                I.mayWriteToMemory()) {
+              SafeToHoist = false;
+              break;
+            }
+          }
+          if (!SafeToHoist) break;
+        }
+        if (!SafeToHoist || !HasRootedBackingMemory || PrivateLoads.empty())
+          continue;
+
+        Instruction *InsertBefore = Preheader->getTerminator();
+        for (LoadInst *Load : PrivateLoads) {
+          Load->moveBefore(InsertBefore);
+          ++HoistedLoads;
+        }
+        ++HoistedLoops;
+        errs() << "KWFEX_GUESTVA_PRIVATE_INVARIANT_LOADS_HOISTED fn="
+               << F.getName() << " loop=" << L->getHeader()->getName()
+               << " loads=" << PrivateLoads.size()
+               << " address_spaces=private0,backing2\n";
+      }
+    }
+    errs() << "KWFEX_GUESTVA_PRIVATE_INVARIANT_LOADS_SUMMARY loops="
+           << HoistedLoops << " loads=" << HoistedLoads << "\n";
+    return HoistedLoads ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+
 class GuestVaFrontendPass : public PassInfoMixin<GuestVaFrontendPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
@@ -2806,6 +2913,10 @@ extern "C" LLVM_ATTRIBUTE_WEAK KwfexPassPluginLibraryInfo llvmGetPassPluginInfo(
                   }
                   if (Name == "kwfex-guestva-hoist-page-slice-vector") {
                     MPM.addPass(GuestVaHoistPageSlicePass(true));
+                    return true;
+                  }
+                  if (Name == "kwfex-guestva-hoist-private-invariant-loads") {
+                    MPM.addPass(GuestVaHoistPrivateInvariantLoadsPass());
                     return true;
                   }
                   if (Name == "kwfex-guestva-enable-simd128") {
