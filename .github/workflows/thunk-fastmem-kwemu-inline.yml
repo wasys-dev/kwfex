@@ -32,6 +32,11 @@ jobs:
       Z3_ARTIFACT_ID: '18337550362'
       Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-c1632a29c5f53451825423cf7be06d18b075b0cb'
       Z3_ARTIFACT_DIGEST: 'sha256:5aeae4d40df43d272f165f254c96f5a9334205b6a78c573876ce7010b7c2499f'
+      C1_RUN_PIN: '52995542532'
+      C1_HEAD_PIN: '5e58a38b734b963b7a48d91630b51afc5a1d8cef'
+      C1_ARTIFACT_ID: '18342458170'
+      C1_ARTIFACT_NAME: 'guestva-marked-frontend-3bb2c9469f318d0291e9879521dc3d2a1ea16b7a'
+      C1_ARTIFACT_DIGEST: 'sha256:0f0bac1d08829069dcde9ab531b231dbe803dd480471781d002fbc9c6790619d'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,9 +88,16 @@ jobs:
             --jq '.head_sha' | grep -Fx "$Z3_RUN_MERGE_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_ADAPTER_RUN_PIN" \
             --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_RUN_PIN" \
+            --jq '.head_sha' | grep -Fx "$C1_HEAD_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN/artifacts" \
             --jq ".artifacts[] | select(.id == $Z3_ARTIFACT_ID and .name == \"$Z3_ARTIFACT_NAME\") | .digest" |
             grep -Fx "$Z3_ARTIFACT_DIGEST"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_RUN_PIN/artifacts" \
+            --jq ".artifacts[] | select(.id == $C1_ARTIFACT_ID and .name == \"$C1_ARTIFACT_NAME\") | .digest" |
+            grep -Fx "$C1_ARTIFACT_DIGEST"
           gh api "repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts" \
             --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a") | .id' |
             grep -Fx '18250663215'
@@ -98,7 +110,11 @@ jobs:
             "z3_adapter_run=$Z3_ADAPTER_RUN_PIN" \
             "z3_artifact_id=$Z3_ARTIFACT_ID" \
             "z3_artifact_name=$Z3_ARTIFACT_NAME" \
-            "z3_artifact_digest=$Z3_ARTIFACT_DIGEST" > results/input-pins.txt
+            "z3_artifact_digest=$Z3_ARTIFACT_DIGEST" \
+            "c1_run=$C1_RUN_PIN" "c1_head=$C1_HEAD_PIN" \
+            "c1_artifact_id=$C1_ARTIFACT_ID" \
+            "c1_artifact_name=$C1_ARTIFACT_NAME" \
+            "c1_artifact_digest=$C1_ARTIFACT_DIGEST" > results/input-pins.txt
           cat results/input-pins.txt
       - uses: actions/download-artifact@v4
         with:
@@ -112,6 +128,12 @@ jobs:
           run-id: '52981641371'
           name: thunk-fastmem-inline-c1632a29c5f53451825423cf7be06d18b075b0cb
           path: inputs/z3
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52995542532'
+          name: guestva-marked-frontend-3bb2c9469f318d0291e9879521dc3d2a1ea16b7a
+          path: inputs/c1
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
         run: |
@@ -130,6 +152,13 @@ jobs:
           test -s inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
           test -s inputs/z3/thunk/fastmem-fex/inline/tlb_layout_v1.json
           test -s inputs/z3/thunk/fastmem-fex/inline/tlb_layout_up32_v1.json
+          test -s inputs/c1/guestva-c1-atomics-mode-d-up32.wasm
+          test -s inputs/c1/guestva-c1-atomics-mode-d-up64.wasm
+          (cd inputs/c1 && sha256sum -c <<'SUMS'
+          bbbfc5ecd070c21daa04e9b7f959ecb03af06bfc17885edf4789993acc5f2463  guestva-c1-atomics-mode-d-up32.wasm
+          f29c9888fe7789352ddbf0417b2ff8ceb265929b47282f8c11b6295cdf3a5b95  guestva-c1-atomics-mode-d-up64.wasm
+          SUMS
+          )
           cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
           cp inputs/stock/kernel64.wasm results/stock-kernel64.wasm
       - name: Install LLVM 22 and Linux image tools
@@ -279,6 +308,20 @@ jobs:
             mknod -m 600 dev/console c 5 1
             find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
           ' > "$RUNNER_TEMP/init-group-e.cpio")
+          for width in 64 32; do
+            profile="up$width"
+            app_dir="$RUNNER_TEMP/atomics-app-$width"
+            mkdir -p "$app_dir/dev"
+            gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+              -DKWFEX_ATOMICS_PROFILE=\"$profile\" \
+              -I vendor/pr96/thunk/fastmem-fex/mm \
+              thunk/fastmem-fex/kwemu-inline/c11_atomics_live_guest.c \
+              -o "$app_dir/init"
+            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/init-c11-atomics-$width.cpio")
+          done
           clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
             -ffreestanding -fno-builtin -fno-stack-protector \
             -Wall -Wextra -Werror -DKWFEX_GROUP_E_CHECKED=1 \
@@ -519,13 +562,43 @@ jobs:
             results/group-e-64-checked.out results/group-e-64-inline.out up64 \
             results/group-e-32-checked.out results/group-e-32-inline.out up32 \
             results/group-e-live-trace.json | tee results/group-e-live-summary.txt
+          for width in 64 32; do
+            profile="up$width"
+            atomic_module="$PWD/inputs/c1/guestva-c1-atomics-mode-d-$profile.wasm"
+            log="results/c11-atomics-$width"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=0 \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-$profile.wasm" \
+            KWFEX_INLINE_ATOMICS_MODULE_PATH="$atomic_module" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-c11-atomics-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$log.out" 2>"$log.err" || {
+                tail -n 100 "$log.out" "$log.err"
+                exit 1
+              }
+            cat "$log.err" >> "$log.out"
+            grep -F "KWFEX_LIVE_C11_ATOMICS_PASS profile=$profile ops=18" "$log.out"
+            grep -F "KWFEX_INLINE_CLOSED width=$width arm=inline code=0 kind=halt reason=halt" \
+              "$log.out"
+            echo "KWFEX_LIVE_C11_ATOMICS_CLOSED width=$width code=0 kind=halt reason=halt"
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_live_c11_atomics.mjs \
+            results/c11-atomics-64.out results/c11-atomics-32.out \
+            results/c11-atomics-live.json | tee results/c11-atomics-live-summary.txt
           cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/quiet-timing-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/group-e-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/c11-atomics-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
           sha256sum inputs/stock/kernel*.wasm inputs/z3/out/pr92_raw.wasm \
             inputs/z3/out/pr92_mode_c.wasm results/pr92_mode_c-*.wasm \
             results/pr92_mode_d-*.wasm results/candidate-kernel*.wasm \
             results/group-e-live-d-*.wasm results/group-e-live-checked.wasm \
+            inputs/c1/guestva-c1-atomics-mode-d-up32.wasm \
+            inputs/c1/guestva-c1-atomics-mode-d-up64.wasm \
             > results/all-kernel-module-sha256.txt
       - uses: actions/upload-artifact@v4
         if: always()

@@ -23,7 +23,9 @@ const quietTimingEnabled = quietTimingSetting === '1';
 assert.ok(!quietTimingEnabled || reuseInstance,
   'quiet timing requires the resident-instance path');
 const groupEModulePath = process.env.KWFEX_INLINE_GROUP_E_MODULE_PATH ?? null;
+const atomicsModulePath = process.env.KWFEX_INLINE_ATOMICS_MODULE_PATH ?? null;
 const GROUP_E_COMMAND = 0x4b57464547525045n;
+const C11_ATOMICS_COMMAND = 0x4b57464331314154n;
 
 const moduleBytes = readFileSync(modulePath);
 const moduleSha256 = createHash('sha256').update(moduleBytes).digest('hex');
@@ -153,6 +155,51 @@ const groupEImports = groupEModule
   ? WebAssembly.Module.imports(groupEModule) : [];
 const groupEMemoryImports = groupEModule
   ? importedMemories(readFileSync(groupEModulePath)) : [];
+const atomicModuleBytes = atomicsModulePath ? readFileSync(atomicsModulePath) : null;
+const atomicModuleSha256 = atomicModuleBytes
+  ? createHash('sha256').update(atomicModuleBytes).digest('hex') : null;
+const atomicModule = atomicModuleBytes
+  ? new WebAssembly.Module(atomicModuleBytes) : null;
+const atomicModuleImports = atomicModule
+  ? WebAssembly.Module.imports(atomicModule) : [];
+const atomicMemoryImports = atomicModuleBytes
+  ? importedMemories(atomicModuleBytes) : [];
+const c1AtomicModuleSha256 = {
+  up32: 'bbbfc5ecd070c21daa04e9b7f959ecb03af06bfc17885edf4789993acc5f2463',
+  up64: 'f29c9888fe7789352ddbf0417b2ff8ceb265929b47282f8c11b6295cdf3a5b95',
+};
+if (atomicModule) {
+  assert.equal(mode, 'd', 'C1 live atomics require the real inline D bridge');
+  assert.equal(atomicModuleSha256, c1AtomicModuleSha256[profile],
+    `${profile}: C1 atomics module SHA-256 pin mismatch`);
+  const atomicFunctionImports = atomicModuleImports
+    .filter((item) => item.kind === 'function')
+    .map((item) => `${item.module}.${item.name}`);
+  assert.equal(atomicFunctionImports.length, 12,
+    'C1 atomics module must use exactly 12 pinned C2 imports');
+  assert.deepEqual([...atomicFunctionImports].sort(),
+    [...expectedGuestImports, ...expectedTlbImports].sort(),
+    'C1 atomics module function import surface mismatch');
+  assert.ok(atomicMemoryImports.length === 1 || atomicMemoryImports.length === 2,
+    'C1 atomics module has an unsupported memory import count');
+  const atomicBacking = atomicMemoryImports.find((item) =>
+    `${item.module}.${item.name}` === backingImportName);
+  assert.ok(atomicBacking, 'C1 atomics module lacks the live kernel backing import');
+  assert.equal(atomicBacking.memory64, profile === 'up64',
+    'C1 atomics module backing width does not match profile');
+  const atomicExports = new Set(WebAssembly.Module.exports(atomicModule)
+    .map((item) => item.name));
+  for (const width of [32, 64]) {
+    for (const name of ['load', 'store', 'rmw_add', 'rmw_sub', 'rmw_and',
+      'rmw_or', 'rmw_xor', 'rmw_xchg', 'cmpxchg'])
+      assert.ok(atomicExports.has(`kwfex_guestva_atomic_${name}_u${width}`),
+        `C1 atomics module lacks ${name} u${width}`);
+  }
+  for (const name of ['memory', 'kwfex_inline_layout_info',
+    'kwfex_inline_bind_tlb', 'kwfex_inline_unbind_tlb',
+    'kwfex_inline_reset_stats', 'kwfex_inline_stats'])
+    assert.ok(atomicExports.has(name), `C1 atomics module lacks ${name}`);
+}
 
 const requiredExports = [
   'memory',
@@ -617,6 +664,284 @@ function instantiateGroupE(kernel, memory) {
     };
   }
   return body;
+}
+
+function instantiateC1Atomics(kernel, memory) {
+  assert.ok(atomicModule, 'C1 atomics module path is not configured');
+  const importObject = { kwfex_guestva: makeGuestImports() };
+  const backing = atomicMemoryImports.find((item) =>
+    `${item.module}.${item.name}` === backingImportName);
+  assert.ok(backing, 'C1 atomics module lacks the live kernel backing import');
+  assert.equal(backing.memory64, profile === 'up64',
+    'C1 atomics backing width differs from live kernel profile');
+  assert.equal(backing.shared, active.layout.backing_shared,
+    'C1 atomics backing sharedness differs from live kernel');
+  importObject[backing.module] ??= Object.create(null);
+  importObject[backing.module][backing.name] = memory;
+  let privateMemory = null;
+  if (atomicMemoryImports.length === 2) {
+    const privateImport = atomicMemoryImports.find((item) => item !== backing);
+    assert.ok(privateImport, 'C1 atomics private-memory import is ambiguous');
+    const asMemoryNumber = (value, label) => {
+      const number = Number(value);
+      assert.ok(Number.isSafeInteger(number) && number >= 0,
+        `${label} exceeds WebAssembly.Memory limits`);
+      return number;
+    };
+    privateMemory = new WebAssembly.Memory({
+      initial: privateImport.memory64 ? privateImport.minimum
+        : asMemoryNumber(privateImport.minimum, 'C1 private minimum'),
+      ...(privateImport.maximum === null ? {} : {
+        maximum: privateImport.memory64 ? privateImport.maximum
+          : asMemoryNumber(privateImport.maximum, 'C1 private maximum'),
+      }),
+      ...(privateImport.shared ? { shared: true } : {}),
+      ...(privateImport.memory64 ? { address: 'i64' } : {}),
+    });
+    importObject[privateImport.module] ??= Object.create(null);
+    importObject[privateImport.module][privateImport.name] = privateMemory;
+  }
+  const body = new WebAssembly.Instance(atomicModule, importObject);
+  assert.ok(body.exports.memory instanceof WebAssembly.Memory,
+    'C1 atomics module does not expose private memory');
+  assert.notStrictEqual(body.exports.memory, memory,
+    'C1 atomics private memory aliases kernel backing memory');
+  const info = body.exports.kwfex_inline_layout_info;
+  const privateMemIdx = info(0);
+  const backingMemIdx = info(1);
+  assert.ok((privateMemIdx === 1 && backingMemIdx === 0) ||
+    (privateMemIdx === 0 && backingMemIdx === 1),
+  'C1 atomics memory index order is not an approved V1.1 layout');
+  assert.equal(info(2), profile === 'up64' ? 1 : 0,
+    'C1 atomics inline layout width differs from profile');
+  assert.equal(info(3), 12, 'C1 atomics page shift mismatch');
+  assert.equal(info(4), 16384, 'C1 atomics TLB entry count mismatch');
+  assert.equal(info(5), active.layout.backing_shared ? 1 : 0,
+    'C1 atomics layout sharedness differs from live kernel');
+  assert.equal(backing.index, backingMemIdx,
+    'C1 atomics backing-memory import index differs from layout attestation');
+  if (privateMemIdx === 0)
+    assert.strictEqual(body.exports.memory, privateMemory,
+      'C1 atomics imported-private memory identity mismatch');
+  active.dLayout = {
+    privateMemIdx,
+    backingMemIdx,
+    memory64: info(2) === 1,
+    shared: info(5) === 1,
+  };
+  return body;
+}
+
+function atomicExport(exports, name, width) {
+  const fn = exports[`kwfex_guestva_atomic_${name}_u${width}`];
+  assert.equal(typeof fn, 'function', `C1 atomics export missing ${name} u${width}`);
+  return fn;
+}
+
+function expectAtomicTrap(call, label) {
+  let caught = null;
+  try {
+    call();
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof WebAssembly.RuntimeError,
+    `${label}: expected a WebAssembly runtime trap, got ${caught?.name ?? 'no exception'}`);
+  return caught;
+}
+
+function dispatchC11Atomics(kernel, memory, cpu, dataVaValue, resultVaValue,
+  actionValue, probeVaValue) {
+  assert.ok(atomicModule, 'C1 atomics sentinel arrived without a module path');
+  assert.equal(active, null, 'C1 atomics dispatch reentered a live CPU binding');
+  const action = u32(actionValue);
+  const dataVa = address(dataVaValue);
+  const resultVa = address(resultVaValue);
+  const probeVa = address(probeVaValue);
+  active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
+    binding: null, smcWitness: null, outputSha256: null };
+  let unbindTlb = null;
+  try {
+    kernelExport('kwfex_gva_reset_v1', [cpu]);
+    active.layout = readLayout(kernel, memory);
+    const body = instantiateC1Atomics(kernel, memory);
+    unbindTlb = body.exports.kwfex_inline_unbind_tlb;
+    body.exports.kwfex_inline_reset_stats();
+    assert.equal(prebindCurrentTlb(body), true,
+      'C1 atomics current-CPU TLB prebind was not valid');
+
+    const resultValues = [];
+    let detail;
+    if (action === 0) {
+      const load32 = atomicExport(body.exports, 'load', 32);
+      const store32 = atomicExport(body.exports, 'store', 32);
+      const load64 = atomicExport(body.exports, 'load', 64);
+      const store64 = atomicExport(body.exports, 'store', 64);
+      const va32 = dataVa + 0x100n;
+      const va64 = dataVa + 0x108n;
+      const warmImportsBefore = stats.guestAccessImports;
+      const warmCallbacksBefore = stats.tlbBindingCallbacks;
+      store32(va32, 10);
+      assert.equal(Number(BigInt.asUintN(32, BigInt(load32(va32)))), 10);
+      store64(va64, 0x1_0000_0000n);
+      assert.equal(BigInt.asUintN(64, load64(va64)), 0x1_0000_0000n);
+      const prewarmGuestVaImports = stats.guestAccessImports - warmImportsBefore;
+      const prewarmTlbCallbacks = stats.tlbBindingCallbacks - warmCallbacksBefore;
+
+      // The warm-up can legitimately take checked fills and unbind the D
+      // module. Reset only the Wasm counters, then attest and bind the same
+      // live CPU again before measuring the full atomic operation set.
+      body.exports.kwfex_inline_reset_stats();
+      assert.equal(prebindCurrentTlb(body), true,
+        'C1 atomics warm-pass TLB rebind was not valid');
+      const importsBefore = stats.guestAccessImports;
+      const callbacksBefore = stats.tlbBindingCallbacks;
+      const baseQueriesBefore = stats.tlbBaseQueries;
+      const asU32 = (value) => Number(BigInt.asUintN(32, BigInt(value)));
+      const asU64 = (value) => BigInt.asUintN(64, value);
+      const call32 = (name, ...args) => asU32(
+        atomicExport(body.exports, name, 32)(va32, ...args));
+      const call64 = (name, ...args) => asU64(
+        atomicExport(body.exports, name, 64)(va64, ...args));
+      atomicExport(body.exports, 'store', 32)(va32, 10);
+      resultValues.push(BigInt(call32('load')));
+      resultValues.push(BigInt(call32('rmw_add', 5)));
+      resultValues.push(BigInt(call32('load')));
+      resultValues.push(BigInt(call32('rmw_sub', 3)));
+      resultValues.push(BigInt(call32('rmw_or', 0x80)));
+      resultValues.push(BigInt(call32('rmw_and', 0x7f)));
+      resultValues.push(BigInt(call32('rmw_xor', 3)));
+      resultValues.push(BigInt(call32('rmw_xchg', 0xa5)));
+      resultValues.push(BigInt(call32('load')));
+      resultValues.push(BigInt(call32('cmpxchg', 0x77, 0x99)));
+      resultValues.push(BigInt(call32('load')));
+      resultValues.push(BigInt(call32('cmpxchg', 0xa5, 0x1234)));
+      resultValues.push(BigInt(call32('load')));
+      atomicExport(body.exports, 'store', 64)(va64, 0x1_0000_0000n);
+      resultValues.push(call64('load'));
+      resultValues.push(call64('rmw_add', 5n));
+      resultValues.push(call64('load'));
+      resultValues.push(call64('rmw_sub', 2n));
+      resultValues.push(call64('load'));
+      resultValues.push(call64('rmw_or', 0x100n));
+      resultValues.push(call64('rmw_and', 0x1_0000_00ffn));
+      resultValues.push(call64('rmw_xor', 3n));
+      resultValues.push(call64('rmw_xchg', 0xdeadbeefcafebaben));
+      resultValues.push(call64('load'));
+      resultValues.push(call64('cmpxchg', 1n, 2n));
+      resultValues.push(call64('load'));
+      resultValues.push(call64('cmpxchg', 0xdeadbeefcafebaben,
+        0x123456789abcdef0n));
+      resultValues.push(call64('load'));
+      const operationGuestVaImports = stats.guestAccessImports - importsBefore;
+      const operationTlbCallbacks = stats.tlbBindingCallbacks - callbacksBefore;
+      const operationTlbBaseQueries = stats.tlbBaseQueries - baseQueriesBefore;
+      assert.equal(operationGuestVaImports, 0,
+        'warm C1 atomics invoked a GuestVA translation import');
+      assert.equal(operationTlbCallbacks, 0,
+        'warm C1 atomics invoked a TLB binding callback');
+      assert.equal(operationTlbBaseQueries, 0,
+        'warm C1 atomics queried the TLB base through imports');
+      const expected = [
+        10n, 10n, 15n, 15n, 12n, 0x8cn, 0x0cn, 0x0fn, 0xa5n,
+        0xa5n, 0xa5n, 0xa5n, 0x1234n,
+        0x1_0000_0000n, 0x1_0000_0000n, 0x1_0000_0005n,
+        0x1_0000_0005n, 0x1_0000_0003n, 0x1_0000_0003n,
+        0x1_0000_0103n, 0x1_0000_0003n, 0x1_0000_0000n,
+        0xdeadbeefcafebaben, 0xdeadbeefcafebaben,
+        0xdeadbeefcafebaben, 0xdeadbeefcafebaben,
+        0x123456789abcdef0n,
+      ];
+      assert.deepEqual(resultValues, expected,
+        'C1 C11 atomic old-value sequence differs from exact expected values');
+      const inlineStats = collectInlineStats(body.exports);
+      assert.ok(BigInt(inlineStats.read_hits) > 0n &&
+        BigInt(inlineStats.write_hits) > 0n,
+      'C1 atomic warm pass did not hit both live inline TLB paths');
+      assert.equal(kernel.kwfex_gva_required_page_fault_v1() >>> 0, 0,
+        'C1 atomic positive pass requested a Linux page fault');
+      for (let i = 0; i < resultValues.length; i++) {
+        const stored = kernel.kwfex_gva_store_u64_v1(cpu,
+          resultVa + BigInt(i * 8), resultValues[i]);
+        assert.equal(stored >>> 0, 0,
+          `C1 atomic result record write failed at index ${i}`);
+      }
+      detail = {
+        action: 'positive', operationCount: 18, wasmCalls: 29,
+        resultCount: resultValues.length,
+        prewarmGuestVaImports, prewarmTlbCallbacks,
+        operationGuestVaImports, operationTlbCallbacks, operationTlbBaseQueries,
+        readHits: inlineStats.read_hits, writeHits: inlineStats.write_hits,
+        slowFills: inlineStats.slow_fills,
+        pageSliceHits: inlineStats.page_slice_hits,
+        pageSliceMisses: inlineStats.page_slice_misses,
+        resultValues: resultValues.map((value) => value.toString()),
+      };
+    } else if (action === 1) {
+      const alignedVa = probeVa - 1n;
+      const before = Number(kernel.kwfex_gva_load_u32_v1(cpu, alignedVa)) >>> 0;
+      expectAtomicTrap(() => atomicExport(body.exports, 'store', 32)(
+        probeVa, 0xffffffff), 'misaligned C1 u32 store');
+      const after = Number(kernel.kwfex_gva_load_u32_v1(cpu, alignedVa)) >>> 0;
+      assert.equal(after, before, 'misaligned C1 atomic changed guest bytes');
+      detail = { action: 'misaligned', trapped: true, bytesMutated: 0 };
+    } else if (action === 2) {
+      expectAtomicTrap(() => atomicExport(body.exports, 'rmw_add', 32)(
+        probeVa, 1), 'read-only C1 u32 atomic add');
+      const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+      const faultAddress = requiredPageFault
+        ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
+      const faultAccess = requiredPageFault
+        ? kernel.kwfex_gva_last_fault_access_v1() >>> 0 : 0;
+      detail = { action: 'read_only', trapped: true, requiredPageFault,
+        faultAddress: faultAddress.toString(), faultAccess,
+        bytesMutated: 0 };
+    } else if (action === 3) {
+      const codeFlag = BigInt(active.layout.code_flag);
+      const tagBefore = readWriteTlbTag(memory, probeVa);
+      assert.ok((tagBefore & codeFlag) !== 0n &&
+        (tagBefore & (codeFlag - 1n)) === (probeVa >> 12n),
+      'executed C1 atomics code page is not marked in the live TLB');
+      const before = u64(kernel.kwfex_gva_load_u64_v1(cpu, probeVa));
+      const writesBefore = u64(body.exports.kwfex_inline_stats(1));
+      expectAtomicTrap(() => atomicExport(body.exports, 'rmw_add', 64)(
+        probeVa, 1n), 'code-marked C1 u64 atomic add');
+      const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+      assert.equal(requiredPageFault, 0,
+        'code-marked C1 atomic unexpectedly requested a Linux page fault');
+      const writesAfter = u64(body.exports.kwfex_inline_stats(1));
+      const after = u64(kernel.kwfex_gva_load_u64_v1(cpu, probeVa));
+      const tagAfter = readWriteTlbTag(memory, probeVa);
+      assert.equal(after, before, 'code-marked C1 atomic changed guest bytes');
+      assert.equal(writesAfter, writesBefore,
+        'code-marked C1 atomic took a direct inline write hit');
+      assert.ok((tagAfter & codeFlag) !== 0n &&
+        (tagAfter & (codeFlag - 1n)) === (probeVa >> 12n),
+      'code-marked C1 atomic cleared the live code marker');
+      detail = { action: 'code_flag', trapped: true, codeFlagSet: true,
+        directWriteHits: '0', bytesMutated: 0, codeFlagViolations: 0 };
+    } else if (action === 4) {
+      expectAtomicTrap(() => atomicExport(body.exports, 'load', 32)(probeVa),
+        'unmapped C1 u32 atomic load');
+      const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+      const faultAddress = requiredPageFault
+        ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
+      const faultAccess = requiredPageFault
+        ? kernel.kwfex_gva_last_fault_access_v1() >>> 0 : 0;
+      detail = { action: 'unmapped', trapped: true, requiredPageFault,
+        faultAddress: faultAddress.toString(), faultAccess, bytesMutated: 0 };
+    } else {
+      throw new Error(`unknown C1 atomics live action ${action}`);
+    }
+    stats.dispatchCompleted++;
+    process.stderr.write(`KWFEX_LIVE_C11_ATOMICS_HOST_ACTION profile=${profile} ${JSON.stringify({
+      moduleSha256: atomicModuleSha256, ...detail,
+    })}\n`);
+    return packed(0, action === 0 ? resultValues.length * 8 : 0);
+  } finally {
+    if (unbindTlb) timedWasmExec(() => unbindTlb());
+    active = null;
+  }
 }
 
 function dispatchGroupE(kernel, memory, cpu, dstVaValue, fillValue,
@@ -1142,6 +1467,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     stats.reentrancyRejects++;
     throw new Error('reentrant dispatch rejected while a CPU binding is active');
   }
+  if ((op >>> 0) === 1 && address(a0) === C11_ATOMICS_COMMAND && atomicsModule)
+    return dispatchC11Atomics(kernel, memory, cpu, a1, a2, a3, a5);
   if ((op >>> 0) === 1 && address(a0) === GROUP_E_COMMAND && groupEModule)
     return dispatchGroupE(kernel, memory, cpu, a1, a2, a3, a4);
   const guestArgs = [address(a0), address(a1), address(a2), u32(a3), u32(a4), address(a5)];
