@@ -40,12 +40,39 @@ fi
 PRIM_SHA="$(sha256sum "$PRIM_C" | awk '{print $1}')"
 PRIM_LINES="$(wc -l < "$PRIM_C" | tr -d ' ')"
 echo "=== FULL-TU TARGET: dlls/win32u/dibdrv/primitives.c (${PRIM_LINES} lines, sha256=${PRIM_SHA}) ==="
-echo "=== #include directives in primitives.c ==="
-grep -n '^#include' "$PRIM_C" || true
-echo "=== External headers included by dlls/win32u/dibdrv/dibdrv.h ==="
-grep -n '^#include' "$WINE_SRC_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
-echo "=== External headers included by dlls/win32u/ntgdi_private.h ==="
-grep -n '^#include' "$WINE_SRC_DIR/dlls/win32u/ntgdi_private.h" || true
+
+# Minimal reproducible target-ABI support for wasm32 in include/winnt.h (NEVER touches primitives.c!).
+# Wine's winnt.h gates CONTEXT behind CPU arches and errors for unknown CPUs; insert a clean
+# #elif defined(__wasm32__) opaque CONTEXT definition before `#error You need to define a CONTEXT`.
+WINNT_H="$WINE_SRC_DIR/include/winnt.h"
+WINNT_ORIG_SHA="$(sha256sum "$WINNT_H" | awk '{print $1}')"
+python3 - "$WINNT_H" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+needle = "#error You need to define a CONTEXT for your CPU"
+if "__wasm32__" not in text and needle in text:
+    idx = text.index(needle)
+    else_idx = text.rfind("#else", 0, idx)
+    if else_idx == -1:
+        raise SystemExit("could not locate #else before CONTEXT #error in winnt.h")
+    block = (
+        "#elif defined(__wasm32__)\n"
+        "#define CONTEXT_CONTROL    0x00000001\n"
+        "#define CONTEXT_INTEGER    0x00000002\n"
+        "#define CONTEXT_FULL       (CONTEXT_CONTROL | CONTEXT_INTEGER)\n"
+        "typedef struct _CONTEXT { DWORD ContextFlags; } CONTEXT, *PCONTEXT;\n"
+        "static inline PVOID GetCurrentFiber(void) { return NULL; }\n"
+        "static inline PVOID GetFiberData(void) { return NULL; }\n"
+    )
+    text = text[:else_idx] + block + text[else_idx:]
+    p.write_text(text)
+    print("PATCHED_WINNT_WASM32_CONTEXT=1")
+else:
+    print("PATCHED_WINNT_WASM32_CONTEXT=0")
+PY
+WINNT_PATCHED_SHA="$(sha256sum "$WINNT_H" | awk '{print $1}')"
+echo "WINNT_SHA orig=${WINNT_ORIG_SHA} patched=${WINNT_PATCHED_SHA}"
 
 INC_FLAGS=(
   -I"$SCRIPT_DIR"
@@ -60,7 +87,7 @@ fi
 
 # Compile the COMPLETE original upstream primitives.c TU (NO extraction, NO edits!).
 set +e
-"$CLANG" --target=wasm32-unknown-unknown -std=gnu11 -O2 \
+"$CLANG" --target=wasm32-unknown-unknown -std=gnu11 -O2 -ferror-limit=50 \
   -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB \
   -ffunction-sections -fdata-sections \
   -mno-bulk-memory -mno-simd128 -mno-atomics \
@@ -71,8 +98,8 @@ set -e
 
 if [[ "$COMPILE_RC" -ne 0 ]]; then
   echo "=== FULL-TU COMPILE DIAGNOSTICS (rc=${COMPILE_RC}) ==="
-  cat "$OUT_DIR/compile_stderr.log" | head -n 200
-  python3 - "$OUT_DIR" "$WINE_COMMIT" "$PRIM_SHA" "$PRIM_LINES" "$COMPILE_RC" <<'PY'
+  cat "$OUT_DIR/compile_stderr.log" | head -n 300
+  python3 - "$OUT_DIR" "$WINE_COMMIT" "$PRIM_SHA" "$PRIM_LINES" "$COMPILE_RC" "$WINNT_ORIG_SHA" "$WINNT_PATCHED_SHA" <<'PY'
 import json, pathlib, sys
 out_dir = pathlib.Path(sys.argv[1])
 report = {
@@ -80,6 +107,12 @@ report = {
     "wine_commit": sys.argv[2],
     "status": "compile_blocked",
     "compile_rc": int(sys.argv[5]),
+    "header_adaptations": [{
+        "file": "include/winnt.h",
+        "orig_sha256": sys.argv[6],
+        "patched_sha256": sys.argv[7],
+        "change": "Add #elif defined(__wasm32__) opaque CONTEXT struct + GetCurrentFiber/GetFiberData stubs for unknown-CPU guard",
+    }],
     "tu_compiled": [],
     "tu_attempted": [{
         "file": "dlls/win32u/dibdrv/primitives.c",
@@ -89,7 +122,7 @@ report = {
     "linked_subset": [],
     "imported_dependencies": [],
     "actually_executed_coverage": [],
-    "first_error_lines": (out_dir / "compile_stderr.log").read_text(errors="replace").splitlines()[:60],
+    "first_error_lines": (out_dir / "compile_stderr.log").read_text(errors="replace").splitlines()[:100],
 }
 (out_dir / "full-tu-report.json").write_text(json.dumps(report, indent=2) + "\n")
 PY
