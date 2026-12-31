@@ -3,7 +3,7 @@
   "$id": "https://wasys-dev.github.io/kwfex/z2-multiop-v5-phase-attribution.schema.json",
   "title": "Z2 live Wine multi-op v5 startup, process-init, and probe attribution",
   "type": "object",
-  "required": ["schema", "policy", "startupPerOp", "processInitPerOp", "probePerOp"],
+  "required": ["schema", "policy", "startupPerOp", "processInitPerOp", "probePerOp", "peStats"],
   "properties": {
     "schema": { "const": "z2.abi10.live_wine_multiop.summary.v5" },
     "policy": { "const": "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" },
@@ -17,7 +17,7 @@
     },
     "probePerOp": {
       "type": "object",
-      "required": ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32", "copyRect32Sizes"],
+      "required": ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32"],
       "properties": {
         "blend_8888": { "$ref": "#/$defs/probe136" },
         "blend_32": { "$ref": "#/$defs/probe136" },
@@ -25,10 +25,17 @@
         "rop_xor_32": { "$ref": "#/$defs/probe136" },
         "copy_rect_32": { "$ref": "#/$defs/probe272" },
         "copy_rect_32_memmove": { "$ref": "#/$defs/probe272" },
-        "stretch_blit_32": { "$ref": "#/$defs/probe136" },
-        "copyRect32Sizes": { "$ref": "#/$defs/copyRect32Sizes" }
+        "stretch_blit_32": { "$ref": "#/$defs/probe136" }
       },
       "additionalProperties": false
+    },
+    "peStats": {
+      "type": "object",
+      "required": ["copyRect32Sizes"],
+      "properties": {
+        "copyRect32Sizes": { "$ref": "#/$defs/copyRect32Sizes" }
+      },
+      "additionalProperties": true
     }
   },
   "$defs": {

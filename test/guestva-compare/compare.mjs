@@ -461,11 +461,12 @@ function validateZ2MultiOpV5PhaseAttribution(summary, pinnedArtifact = null) {
 		key.toLowerCase().includes("32x32") || has32x32Key(nested));
 	const policy = "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918";
 	if (summary?.schema !== "z2.abi10.live_wine_multiop.summary.v5" || summary.policy !== policy ||
-		!plainRecord(summary.startupPerOp) || !plainRecord(summary.processInitPerOp) || !plainRecord(summary.probePerOp)) {
+		!plainRecord(summary.startupPerOp) || !plainRecord(summary.processInitPerOp) ||
+		!plainRecord(summary.probePerOp) || !plainRecord(summary.peStats)) {
 		throw new Error(`Z2 multi-op v5 phase attribution schema or phase objects are missing: ${JSON.stringify({
 			schema: summary?.schema, policy: summary?.policy,
 			startupPerOp: plainRecord(summary?.startupPerOp), processInitPerOp: plainRecord(summary?.processInitPerOp),
-			probePerOp: plainRecord(summary?.probePerOp),
+			probePerOp: plainRecord(summary?.probePerOp), peStats: plainRecord(summary?.peStats),
 		})}`);
 	}
 	const validatePhaseMap = (phaseName, phase) => {
@@ -475,7 +476,7 @@ function validateZ2MultiOpV5PhaseAttribution(summary, pinnedArtifact = null) {
 		}
 		return Object.fromEntries(entries.map(([op, row]) => [op, { ...row }]));
 	};
-	const probeNames = [...Object.keys(Z2_MULTIOP_V5_PROBE_COMMITS), "copyRect32Sizes"].sort();
+	const probeNames = Object.keys(Z2_MULTIOP_V5_PROBE_COMMITS).sort();
 	if (has32x32Key(summary.probePerOp) || JSON.stringify(Object.keys(summary.probePerOp).sort()) !== JSON.stringify(probeNames)) {
 		throw new Error(`Z2 multi-op v5 probePerOp inventory mismatch: ${JSON.stringify(Object.keys(summary.probePerOp).sort())}`);
 	}
@@ -487,7 +488,7 @@ function validateZ2MultiOpV5PhaseAttribution(summary, pinnedArtifact = null) {
 		}
 		probePerOp[op] = { ...row };
 	}
-	const sizes = summary.probePerOp.copyRect32Sizes;
+	const sizes = summary.peStats.copyRect32Sizes;
 	if (!plainRecord(sizes) || JSON.stringify(Object.keys(sizes).sort()) !== JSON.stringify(["256x256", "64x64"]) ||
 		sizes["64x64"] !== 136 || sizes["256x256"] !== 136) {
 		throw new Error(`Z2 multi-op v5 copyRect32Sizes must be exactly 136 calls at 64x64 and 256x256: ${JSON.stringify(sizes)}`);
@@ -3997,10 +3998,9 @@ if (candidateContractSelfTest) {
 		policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
 		startupPerOp: { blend_8888: { commits: 5 }, blend_32: { commits: 4 } },
 		processInitPerOp: { blend_8888: { commits: 136 }, blend_32: { commits: 136 } },
-		probePerOp: {
-			...Object.fromEntries(Object.entries(Z2_MULTIOP_V5_PROBE_COMMITS).map(([op, commits]) => [op, { commits }])),
-			copyRect32Sizes: { "64x64": 136, "256x256": 136 },
-		},
+		probePerOp: Object.fromEntries(Object.entries(Z2_MULTIOP_V5_PROBE_COMMITS)
+			.map(([op, commits]) => [op, { commits }])),
+		peStats: { copyRect32Sizes: { "64x64": 136, "256x256": 136 } },
 	});
 	const z2MultiOpV5Good = validateZ2MultiOpV5PhaseAttribution(z2MultiOpV5Fixture());
 	if (z2MultiOpV5Good.status !== "validated_optional_unpinned" ||
@@ -4022,18 +4022,24 @@ if (candidateContractSelfTest) {
 	try { validateZ2MultiOpV5PhaseAttribution(z2MultiOpV5StretchDrift); }
 	catch { rejectedV5StretchDrift = true; }
 	if (!rejectedV5StretchDrift) throw new Error("Z2 multi-op v5 importer accepted stretch_blit_32 probe commit drift");
+	const z2MultiOpV5MisplacedCopySizes = z2MultiOpV5Fixture();
+	z2MultiOpV5MisplacedCopySizes.probePerOp.copyRect32Sizes = { "64x64": 136, "256x256": 136 };
+	let rejectedV5MisplacedCopySizes = false;
+	try { validateZ2MultiOpV5PhaseAttribution(z2MultiOpV5MisplacedCopySizes); }
+	catch { rejectedV5MisplacedCopySizes = true; }
+	if (!rejectedV5MisplacedCopySizes) throw new Error("Z2 multi-op v5 importer accepted copyRect32Sizes inside probePerOp");
 	const z2MultiOpV5CopySizeDrift = z2MultiOpV5Fixture();
-	z2MultiOpV5CopySizeDrift.probePerOp.copyRect32Sizes["64x64"] = 135;
+	z2MultiOpV5CopySizeDrift.peStats.copyRect32Sizes["64x64"] = 135;
 	let rejectedV5CopySizeDrift = false;
 	try { validateZ2MultiOpV5PhaseAttribution(z2MultiOpV5CopySizeDrift); }
 	catch { rejectedV5CopySizeDrift = true; }
 	if (!rejectedV5CopySizeDrift) throw new Error("Z2 multi-op v5 importer accepted copyRect32Sizes drift");
 	const z2MultiOpV5SizeLeak = z2MultiOpV5Fixture();
-	z2MultiOpV5SizeLeak.probePerOp.copyRect32Sizes["32x32"] = 136;
+	z2MultiOpV5SizeLeak.peStats.copyRect32Sizes["32x32"] = 136;
 	let rejectedV5SizeLeak = false;
 	try { validateZ2MultiOpV5PhaseAttribution(z2MultiOpV5SizeLeak); }
 	catch { rejectedV5SizeLeak = true; }
-	if (!rejectedV5SizeLeak) throw new Error("Z2 multi-op v5 importer accepted a 32x32 process-init count in probePerOp");
+	if (!rejectedV5SizeLeak) throw new Error("Z2 multi-op v5 importer accepted an unexpected 32x32 copyRect32Sizes entry");
 	const z3RealLibsMarkerBase = "PASS [Z3_REAL_LIBS_SUITE] workloads=8 checks=116 imports=12 dummy_writes=0 code_flag_violations=0 zlib_adler=7.8x/8.48x libpng_gray=1.5x/2.2x pixman_over=4.29x/4.88x utf8=39.09x/40.79x dxt1=150.74us(1.02x) pcm_mix=14.62x/11.03x idct8x8=14.42us(1.01x) sha256_64k=371.3us queue128=9.55us variants=up64,up64_shared,up32,up32_shared";
 	const z3RealLibsV2 = parseZ3RealLibsSuiteMarker(z3RealLibsMarkerBase, "kwfex-z3-real-libs-summary/v2");
 	const z3RealLibsV3 = parseZ3RealLibsSuiteMarker(

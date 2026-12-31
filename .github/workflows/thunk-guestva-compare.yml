@@ -325,7 +325,8 @@ jobs:
             .properties.schema.const == "z2.abi10.live_wine_multiop.summary.v5" and
             .properties.startupPerOp.type == "object" and
             .properties.processInitPerOp.type == "object" and
-            .properties.probePerOp.required == ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32", "copyRect32Sizes"] and
+            (.required | index("peStats") != null) and
+            .properties.probePerOp.required == ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32"] and
             .properties.probePerOp.additionalProperties == false and
             .properties.probePerOp.properties.blend_8888."$ref" == "#/$defs/probe136" and
             .properties.probePerOp.properties.blend_32."$ref" == "#/$defs/probe136" and
@@ -334,7 +335,8 @@ jobs:
             .properties.probePerOp.properties.copy_rect_32."$ref" == "#/$defs/probe272" and
             .properties.probePerOp.properties.copy_rect_32_memmove."$ref" == "#/$defs/probe272" and
             .properties.probePerOp.properties.stretch_blit_32."$ref" == "#/$defs/probe136" and
-            .properties.probePerOp.properties.copyRect32Sizes."$ref" == "#/$defs/copyRect32Sizes" and
+            .properties.peStats.required == ["copyRect32Sizes"] and
+            .properties.peStats.properties.copyRect32Sizes."$ref" == "#/$defs/copyRect32Sizes" and
             ."$defs".probe136.properties.commits.const == 136 and
             ."$defs".probe272.properties.commits.const == 272 and
             ."$defs".copyRect32Sizes.required == ["64x64", "256x256"] and
