@@ -1,0 +1,167 @@
+diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
+--- a/dlls/win32u/dibdrv/bitblt.c
++++ b/dlls/win32u/dibdrv/bitblt.c
+@@ -23,6 +23,10 @@
+ #endif
+ 
+ #include <assert.h>
++#include <dlfcn.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "ntgdi_private.h"
+ #include "dibdrv.h"
+@@ -473,6 +477,26 @@
+ static void copy_rect( dib_info *dst, const RECT *dst_rect, const dib_info *src, const RECT *src_rect,
+                         const struct clipped_rects *clipped_rects, INT rop2 )
+ {
++    /* STAGED MULTIOP HOOK (Wine 11.0 db11d0fe bitblt.c:473):
++     * Opt-in via KWFEX_WINE_DIB_MULTIOP=1 + KWFEX_WINE_DIB_BLEND_PROVIDER.
++     * Dispatches 32-bpp R2_COPYPEN (4) incl. exact overlap flags & R2_XORPEN (5)
++     * through kwfex_wine_dib_multiop_dispatch_v1(req, &status).
++     * Cached getenv() once; zero syscalls in TRACE=0 timed loops;
++     * pre-acceptance unsupported falls back to stock, NO catch-all after accept! */
++    static int (*kwfex_multi_dispatch)( const void *req, uint32_t *status ) = NULL;
++    static int kwfex_multi_init = 0;
++    static int kwfex_multi_on = 0;
++    static int kwfex_multi_trace = 0;
++    if (!kwfex_multi_init)
++    {
++        const char *m = getenv( "KWFEX_WINE_DIB_MULTIOP" );
++        const char *t = getenv( "KWFEX_WINE_DIB_BLEND_TRACE" );
++        const char *p = getenv( "KWFEX_WINE_DIB_BLEND_PROVIDER" );
++        kwfex_multi_on = (m && m[0] == '1');
++        kwfex_multi_trace = (t && t[0] == '1');
++        kwfex_multi_init = 1;
++        if (kwfex_multi_on && p && p[0])
++        {
++            void *h = dlopen( p, RTLD_NOW | RTLD_LOCAL );
++            if (h) kwfex_multi_dispatch = dlsym( h, "kwfex_wine_dib_multiop_dispatch_v1" );
++        }
++    }
+     POINT origin;
+     const RECT *rects;
+     int i, count, start, end, overlap;
+@@ -503,6 +527,48 @@
+     }
+ 
+     overlap = get_overlap( dst, dst_rect, src, src_rect );
++    if (kwfex_multi_on && kwfex_multi_dispatch &&
++        dst->bit_count == 32 && src->bit_count == 32 &&
++        dst->rect.left == 0 && dst->rect.top == 0 &&
++        src->rect.left == 0 && src->rect.top == 0 &&
++        (rop2 == R2_COPYPEN || rop2 == R2_XORPEN) &&
++        count > 0 && count <= 256)
++    {
++        struct {
++            uint32_t magic, version, op, num_rects;
++            uint64_t rects_va;
++            int32_t  offset_x, offset_y;
++            uint32_t rop_and, rop_xor;
++            int32_t  rop2;
++            uint32_t overlap;
++            uint8_t  blend_op, blend_flags, source_constant_alpha, alpha_format;
++            uint32_t flags, src_w_override, src_h_override;
++            struct { uint64_t bits_va; int32_t w, h, stride; uint32_t bpp, comp, rm, gm, bm; uint8_t rs, gs, bs, rl, gl, bl; uint16_t res; } dst, src;
++        } req = {0};
++        uint32_t status = 1;
++        req.magic = 0x4d424c4eu;
++        req.version = 1u;
++        req.op = (rop2 == R2_COPYPEN) ? 4u : 5u;
++        req.num_rects = (uint32_t)count;
++        req.rects_va = (uint64_t)(uintptr_t)rects;
++        req.offset_x = src_rect->left - dst_rect->left;
++        req.offset_y = src_rect->top  - dst_rect->top;
++        req.rop2 = rop2;
++        req.overlap = (uint32_t)overlap;
++        req.dst.bits_va = (uint64_t)(uintptr_t)dst->bits.ptr;
++        req.dst.w = dst->width; req.dst.h = dst->height; req.dst.stride = dst->stride;
++        req.dst.bpp = (uint32_t)dst->bit_count; req.dst.comp = (uint32_t)dst->compression;
++        req.dst.rm = dst->red_mask; req.dst.gm = dst->green_mask; req.dst.bm = dst->blue_mask;
++        req.dst.rs = (uint8_t)dst->red_shift; req.dst.gs = (uint8_t)dst->green_shift; req.dst.bs = (uint8_t)dst->blue_shift;
++        req.dst.rl = (uint8_t)dst->red_len; req.dst.gl = (uint8_t)dst->green_len; req.dst.bl = (uint8_t)dst->blue_len;
++        req.src.bits_va = (uint64_t)(uintptr_t)src->bits.ptr;
++        req.src.w = src->width; req.src.h = src->height; req.src.stride = src->stride;
++        req.src.bpp = (uint32_t)src->bit_count; req.src.comp = (uint32_t)src->compression;
++        req.src.rm = src->red_mask; req.src.gm = src->green_mask; req.src.bm = src->blue_mask;
++        req.src.rs = (uint8_t)src->red_shift; req.src.gs = (uint8_t)src->green_shift; req.src.bs = (uint8_t)src->blue_shift;
++        req.src.rl = (uint8_t)src->red_len; req.src.gl = (uint8_t)src->green_len; req.src.bl = (uint8_t)src->blue_len;
++        if (kwfex_multi_dispatch( &req, &status ) == 0 && status == 0)
++        {
++            if (kwfex_multi_trace) fprintf( stderr, "Z2_WINE_MULTIOP_HIT op=%u overlap=%u\n", req.op, req.overlap );
++            return;
++        }
++        if (status != 1u)
++        {
++            if (kwfex_multi_trace) fprintf( stderr, "Z2_WINE_MULTIOP_ERR op=%u status=%u\n", req.op, status );
++            return;
++        }
++    }
+     if (overlap & OVERLAP_BELOW)
+     {
+         if (overlap & OVERLAP_RIGHT)  /* right to left, bottom to top */
+diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
+--- a/dlls/win32u/dibdrv/primitives.c
++++ b/dlls/win32u/dibdrv/primitives.c
+@@ -23,6 +23,10 @@
+ #endif
+ 
+ #include <assert.h>
++#include <dlfcn.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "ntgdi_private.h"
+ #include "dibdrv.h"
+@@ -271,6 +275,48 @@
+ static void solid_rects_32(const dib_info *dib, int num, const RECT *rc, DWORD and, DWORD xor)
+ {
++    static int (*kwfex_multi_dispatch)( const void *req, uint32_t *status ) = NULL;
++    static int kwfex_solid_init = 0;
++    static int kwfex_solid_on = 0;
++    static int kwfex_solid_trace = 0;
++    if (!kwfex_solid_init)
++    {
++        const char *m = getenv( "KWFEX_WINE_DIB_MULTIOP" );
++        const char *t = getenv( "KWFEX_WINE_DIB_BLEND_TRACE" );
++        const char *p = getenv( "KWFEX_WINE_DIB_BLEND_PROVIDER" );
++        kwfex_solid_on = (m && m[0] == '1');
++        kwfex_solid_trace = (t && t[0] == '1');
++        kwfex_solid_init = 1;
++        if (kwfex_solid_on && p && p[0])
++        {
++            void *h = dlopen( p, RTLD_NOW | RTLD_LOCAL );
++            if (h) kwfex_multi_dispatch = dlsym( h, "kwfex_wine_dib_multiop_dispatch_v1" );
++        }
++    }
++    if (kwfex_solid_on && kwfex_multi_dispatch && dib->bit_count == 32 && num > 0 && num <= 256)
++    {
++        struct {
++            uint32_t magic, version, op, num_rects;
++            uint64_t rects_va;
++            int32_t  offset_x, offset_y;
++            uint32_t rop_and, rop_xor;
++            int32_t  rop2;
++            uint32_t overlap;
++            uint8_t  blend_op, blend_flags, source_constant_alpha, alpha_format;
++            uint32_t flags, src_w_override, src_h_override;
++            struct { uint64_t bits_va; int32_t w, h, stride; uint32_t bpp, comp, rm, gm, bm; uint8_t rs, gs, bs, rl, gl, bl; uint16_t res; } dst, src;
++        } req = {0};
++        uint32_t status = 1;
++        req.magic = 0x4d424c4eu; req.version = 1u; req.op = 3u; req.num_rects = (uint32_t)num;
++        req.rects_va = (uint64_t)(uintptr_t)rc;
++        req.rop_and = and; req.rop_xor = xor;
++        req.dst.bits_va = (uint64_t)(uintptr_t)dib->bits.ptr;
++        req.dst.w = dib->width; req.dst.h = dib->height; req.dst.stride = dib->stride;
++        req.dst.bpp = (uint32_t)dib->bit_count; req.dst.comp = (uint32_t)dib->compression;
++        if (kwfex_multi_dispatch( &req, &status ) == 0 && status == 0)
++        {
++            if (kwfex_solid_trace) fprintf( stderr, "Z2_WINE_MULTIOP_HIT op=3 num=%d\n", num );
++            return;
++        }
++        if (status != 1u) return;
++    }
+     DWORD *ptr, *start;
+     int x, y, i;

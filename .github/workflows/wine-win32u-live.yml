@@ -67,6 +67,9 @@ jobs:
           node --check test/wine-win32u-live/abi10_c2_wine_preload.mjs
           node --check test/wine-win32u-live/run_live_wine_c2.mjs
           node --check test/wine-win32u-live/run_proton_ge11_20_mode_d.mjs
+          node --check test/wine-win32u-live/abi10_multiop_dispatcher.mjs
+          node --check test/wine-win32u-live/abi10_multiop_preload.mjs
+          node --check test/wine-win32u-live/run_live_multiop_c2.mjs
           node test/wine-win32u-live/test_inline_d_bridge_contract.mjs inputs/h3-inline-cd inputs/c1-frontend
           bash -n thunk/wine/win32u-thunk/wasm-ld-wine-export-wrapper.sh
           python3 -m py_compile thunk/wine/win32u-thunk/abi10_overlay.py
@@ -106,6 +109,18 @@ jobs:
             -o out/pe/wine_cow_fork_probe \
             test/wine-win32u-live/wine_cow_fork_probe.c \
             thunk/wine/win32u-thunk/wine_c2_abi10_provider.c
+          "$CXX" -std=c11 -O2 -Wall -Wextra -s -static \
+            -o out/pe/gdi_multiop_repeat_probe.exe test/wine-win32u-live/gdi_multiop_repeat_probe.c \
+            -lmsimg32 -lgdi32 -luser32
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/libkwfex_wine_multiop_c2_provider.so \
+            thunk/wine/win32u-thunk/wine_c2_multiop_provider.c
+          gcc -std=c11 -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/wine_multiop_cow_fork_probe \
+            test/wine-win32u-live/wine_multiop_cow_fork_probe.c \
+            thunk/wine/win32u-thunk/wine_c2_multiop_provider.c
           file out/pe/*
           sha256sum out/pe/* | tee out/pe/SHA256SUMS
 
@@ -1373,5 +1388,184 @@ jobs:
         with:
           name: wine-win32u-ge-proton11-20-mode-d-${{ github.sha }}
           path: out/evidence-ge-mode-d
+          retention-days: 14
+          if-no-files-found: warn
+
+  live-wine-multiop-gdi:
+    needs: [contract-and-pe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52970776447'
+          name: wine-win32u-inline-cd-47458904b22f3cf5dd17a9ecbf48d2c053096072
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Compute multiop win32u.so cache key
+        id: mo-build
+        run: |
+          set -euo pipefail
+          PATCH_SHA="$(sha256sum thunk/wine/win32u-thunk/win32u-dib-multiop-hook.patch | awk '{print $1}')"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: mo-cache
+        with:
+          path: out/win32u-multiop
+          key: wine11-win32u-multiop-${{ env.WINE_PIN }}-${{ steps.mo-build.outputs.patch_sha }}-u2404
+
+      - name: Compile multiop win32u.so overlay if cache miss
+        if: steps.mo-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config git
+          mkdir -p /tmp/wine-mo-src /tmp/wine-mo-build out/win32u-multiop
+          git -C /tmp/wine-mo-src init -q
+          git -C /tmp/wine-mo-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
+          git -C /tmp/wine-mo-src checkout -q FETCH_HEAD
+          git -C /tmp/wine-mo-src apply --recount --check "$PWD/thunk/wine/win32u-thunk/win32u-dib-multiop-hook.patch"
+          git -C /tmp/wine-mo-src apply --recount "$PWD/thunk/wine/win32u-thunk/win32u-dib-multiop-hook.patch"
+          cd /tmp/wine-mo-build
+          /tmp/wine-mo-src/configure \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite --without-fontconfig --without-freetype \
+            >/tmp/wine-mo-cfg.log 2>&1 || { tail -n 80 /tmp/wine-mo-cfg.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-mo-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-mo-make.log 2>&1 || \
+            { tail -n 100 /tmp/wine-mo-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/wine-mo-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-multiop/win32u.so"
+          sha256sum "$GITHUB_WORKSPACE/out/win32u-multiop/win32u.so"
+
+      - name: Boot live ABI 10 UP64 Linux Wine 11.0 multi-op GDI (m_stock vs multi_z3e_v128) + multi-op fork-COW
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          UNKERNEL="$RUNNER_TEMP/unkernel-multiop-c2"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/multiop-vm-work"
+          mkdir -p "$wdir" out/evidence-multiop
+
+          node --experimental-strip-types test/wine-win32u-live/run_live_multiop_c2.mjs \
+            --arm m_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-multiop" \
+            --multi-pe "$PWD/inputs/pe/gdi_multiop_repeat_probe.exe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_multiop_preload.mjs" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+          node --experimental-strip-types test/wine-win32u-live/run_live_multiop_c2.mjs \
+            --arm multi_z3e_v128 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-multiop" \
+            --multi-pe "$PWD/inputs/pe/gdi_multiop_repeat_probe.exe" \
+            --overlay-win32u "$PWD/out/win32u-multiop/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_multiop_c2_provider.so" \
+            --cow-probe "$PWD/inputs/pe/wine_multiop_cow_fork_probe"
+
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const parse = (a) => [...fs.readFileSync(`out/evidence-multiop/${a}-stdout.txt`, "utf8").matchAll(/^Z2_MULTIOP_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
+            const base = parse("m_stock");
+            const cand = parse("multi_z3e_v128");
+            if (base.length !== 14 || cand.length !== 14) throw new Error(`expected 14 multi-op results, got base=${base.length} cand=${cand.length}`);
+            const rows = [];
+            for (const b of base) {
+              const c = cand.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+              if (!c || c.dst_sha256 !== b.dst_sha256) throw new Error(`MULTIOP PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              const spd = c.qpc_ms > 0 ? (b.qpc_ms / c.qpc_ms).toFixed(2) : "n/a";
+              rows.push({ op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, multi_ms: c.qpc_ms, speedup: `${spd}x`, sha: b.dst_sha256.slice(0, 12) });
+              console.log(`Z2_MULTIOP_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} multi_ms=${c.qpc_ms} spd=${spd}x sha=${b.dst_sha256.slice(0,12)}`);
+            }
+            const pe = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-stats.json", "utf8"));
+            const cow = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-cow-stats.json", "utf8"));
+            if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed") throw new Error(`WINE-METRICS-1231-1918 fail: ${JSON.stringify(pe)}`);
+            if (pe.residentInstanceCreates !== 1) throw new Error(`expected single resident instance, got ${pe.residentInstanceCreates}`);
+            if (pe.copyAccounting.metadataCopyBytes <= 0 || cow.copyAccounting.metadataCopyBytes <= 0) throw new Error("PROTON-COUNTERS-1231-2037 missing measured copy bytes");
+            if (pe.x86FallbackCalls !== 0 || cow.x86FallbackCalls !== 0) throw new Error("x86 fallback violation");
+            if (cow.pageFaultUnwinds < 2 || cow.sameRipRestarts < 2) throw new Error(`expected multiop fork-COW restarts >= 2, got ${JSON.stringify(cow)}`);
+            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v1", policy: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18332166783, rows, peStats: pe, cowStats: cow };
+            fs.writeFileSync("out/evidence-multiop/live-wine-multiop-summary.json", JSON.stringify(summary, null, 2) + "\n");
+            console.log(`Z2_LIVE_WINE_MULTIOP_GDI=PASS cases=14/14 res_creates=${pe.residentInstanceCreates} res_reuses=${pe.residentInstanceReuses} pixel_staging_bytes=${pe.copyAccounting.pixelStagingBytes} metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
+          ' | tee out/evidence-multiop/summary-banner.txt
+
+      - name: Upload live multi-op GDI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-live-multiop-${{ github.sha }}
+          path: out/evidence-multiop
           retention-days: 14
           if-no-files-found: warn

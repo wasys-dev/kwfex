@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Staged single-resident-instance multi-op dispatcher + `e_auto_simd` slot
+ * for Wine 11.0 ABI 10 UP64 live validation (HOLD push until CI 52957815752
+ * completes and H3 #111 / C1 #116 publish exact multi-op & auto-SIMD IDs!).
+ *
+ * Key design:
+ *   - Routes blend_8888, blend_32, solid_32, copy_rect_32, rop_xor_32,
+ *     stretch_up_32, shrink_dn_32, conv_555_8888, conv_565_8888,
+ *     conv_8888_24, conv_8888_565 through ONE resident WebAssembly.Instance.
+ *   - Tracks per-op calls, wasmMs, inlineReadHits, inlineWriteHits, AND
+ *     page_slice_hits (idx 8) / page_slice_misses (idx 9) from Z3 18325563472!
+ *   - Never claims liveWineModeDAccepted without observed inline/page-slice hits.
+ *   - Includes `e_auto_simd` slot ready for `wine-auto-hoist-simd-mode-d-up64-c2.wasm`.
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+  DTLB_ENTRIES,
+  KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
+  KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED,
+  KWFEX_WINE_BLEND_OK,
+  PAGE_SHIFT,
+  attestC2V11Module,
+  readC2Layout,
+  u64,
+} from "./abi10_inline_d_bridge.mjs";
+
+export const KWFEX_WINE_C2_MULTIOP_MAGIC_A0 = 0x574d4f504e4c424dn;
+
+export const MULTIOP_EXPORTS = Object.freeze({
+  1: { name: "blend_8888", primary: "kwfex_z3e_blend_8888", fallback: null },
+  2: { name: "blend_32", primary: "kwfex_z3e_blend_32", fallback: null },
+  3: { name: "solid_32", primary: "kwfex_z3e_solid_32", fallback: null },
+  4: { name: "copy_rect_32", primary: "kwfex_z3e_copy_rect_32", fallback: "kwfex_z3e_copy_rect_32_memmove" },
+  5: { name: "rop_xor_32", primary: "kwfex_z3e_rop_xor_32", fallback: null },
+  6: { name: "stretch_32", primary: "kwfex_z3e_stretch_32", fallback: null },
+  7: { name: "solid_rects_32", primary: "kwfex_z3e_solid_rects_32", fallback: null },
+  8: { name: "conv_555_8888", primary: "kwfex_z3e_convert_555_to_8888", fallback: null },
+  9: { name: "conv_565_8888", primary: "kwfex_z3e_convert_565_to_8888", fallback: null },
+  10: { name: "conv_24_8888", primary: "kwfex_z3e_convert_24_to_8888", fallback: null },
+  11: { name: "conv_8888_24", primary: "kwfex_z3e_convert_8888_to_24", fallback: null },
+  12: { name: "conv_8888_565", primary: "kwfex_z3e_convert_8888_to_565", fallback: null },
+  13: { name: "rop_or_32", primary: "kwfex_z3e_rop_or_32", fallback: null },
+  14: { name: "rop_and_32", primary: "kwfex_z3e_rop_and_32", fallback: null },
+  15: { name: "rop_not_32", primary: "kwfex_z3e_rop_not_32", fallback: null },
+  16: { name: "draw_subpixel_glyph_8888", primary: "kwfex_z3e_draw_subpixel_glyph_8888", fallback: null },
+  17: { name: "draw_gray_glyph_8888", primary: "kwfex_z3e_draw_gray_glyph_8888", fallback: null },
+  18: { name: "copy_rect_32_memmove", primary: "kwfex_z3e_copy_rect_32_memmove", fallback: null },
+});
+
+/* Ready-to-wire arm slot for C1 #116's 2-stage auto-hoist + auto-SIMD artifact */
+export const STAGED_ARM_SLOTS = Object.freeze({
+  e_auto_simd: {
+    fileTemplate: (profile) => `wine-auto-hoist-simd-mode-d-${profile}-c2.wasm`,
+    mode: "e_auto",
+    note: "Awaits C1 #116 post-hoist loop-vectorize + loop-idiom artifact ID",
+  },
+  multi_z3e_v128: {
+    fileTemplate: (profile) => `kwfex_wine_dib_multi_z3e_v128_${profile}_c2.wasm`,
+    mode: "multi_z3e",
+    note: "Awaits H3 #111 unified multi-op artifact ID pinned to Z3 18325563472",
+  },
+});
+
+export function createMultiOpResidentDispatcher({
+  moduleBytes,
+  profile = "up64",
+  preferSimd = true,
+}) {
+  assert.ok(profile === "up32" || profile === "up64", `invalid profile: ${profile}`);
+  const bytes = moduleBytes instanceof Uint8Array ? moduleBytes : new Uint8Array(moduleBytes);
+  const moduleSha256 = createHash("sha256").update(bytes).digest("hex");
+  const wasmModule = new WebAssembly.Module(bytes);
+  const staticAttestation = attestC2V11Module(bytes, { profile, requireModeD: true });
+
+  let cachedInst = null;
+  let cachedMemory = null;
+  let currentActive = null;
+  let inFlight = false;
+  let residentCreates = 0;
+  let residentReuses = 0;
+  let pageSliceStatsSupported = false;
+  const perOp = {};
+
+  function opStats(opId) {
+    const meta = MULTIOP_EXPORTS[opId];
+    const key = meta ? meta.name : `op_${opId}`;
+    if (!perOp[key]) {
+      perOp[key] = {
+        calls: 0,
+        commits: 0,
+        wasmMs: 0,
+        inlineReadHits: 0n,
+        inlineWriteHits: 0n,
+        pageSliceHits: 0n,
+        pageSliceMisses: 0n,
+        guestAccessImports: 0,
+      };
+    }
+    return perOp[key];
+  }
+
+  function validateBinding(active) {
+    if ((active.kernel.kwfex_inline_binding_allowed_v1(active.cpu) >>> 0) !== 1) return false;
+    const rBase = u64(active.kernel.kwfex_inline_tlb_read_base_v1(active.cpu));
+    const wBase = u64(active.kernel.kwfex_inline_tlb_write_base_v1(active.cpu));
+    const byteLen = BigInt(active.memory.buffer.byteLength);
+    const tlbBytes = DTLB_ENTRIES * 16n;
+    if (rBase === 0n || wBase === 0n || rBase === wBase || (rBase & 7n) !== 0n || (wBase & 7n) !== 0n) return false;
+    if (rBase + tlbBytes > byteLen || wBase + tlbBytes > byteLen) return false;
+    const isShared = typeof SharedArrayBuffer !== "undefined" && active.memory.buffer instanceof SharedArrayBuffer;
+    return isShared === staticAttestation.backingShared;
+  }
+
+  function getInstance(active) {
+    if (cachedInst && cachedMemory === active.memory) {
+      residentReuses++;
+      return cachedInst;
+    }
+    residentCreates++;
+    const guestva = {
+      load_u8: (va) => currentActive.kernel.kwfex_gva_load_u8_v1(currentActive.cpu, u64(va)),
+      load_u16: (va) => currentActive.kernel.kwfex_gva_load_u16_v1(currentActive.cpu, u64(va)),
+      load_u32: (va) => currentActive.kernel.kwfex_gva_load_u32_v1(currentActive.cpu, u64(va)),
+      load_u64: (va) => u64(currentActive.kernel.kwfex_gva_load_u64_v1(currentActive.cpu, u64(va))),
+      store_u8: (va, v) => currentActive.kernel.kwfex_gva_store_u8_v1(currentActive.cpu, u64(va), v >>> 0),
+      store_u16: (va, v) => currentActive.kernel.kwfex_gva_store_u16_v1(currentActive.cpu, u64(va), v >>> 0),
+      store_u32: (va, v) => currentActive.kernel.kwfex_gva_store_u32_v1(currentActive.cpu, u64(va), v >>> 0),
+      store_u64: (va, v) => currentActive.kernel.kwfex_gva_store_u64_v1(currentActive.cpu, u64(va), u64(v)),
+      last_status: () => currentActive.kernel.kwfex_gva_last_status_v1(),
+      tlb_r_base: () => u64(currentActive.kernel.kwfex_inline_tlb_read_base_v1(currentActive.cpu)),
+      tlb_w_base: () => u64(currentActive.kernel.kwfex_inline_tlb_write_base_v1(currentActive.cpu)),
+      tlb_valid: () => (validateBinding(currentActive) ? 1 : 0),
+    };
+    if (staticAttestation.hasCheckWriteImport) {
+      guestva.check_write = (va) => currentActive.kernel.kwfex_gva_check_write_v1(currentActive.cpu, u64(va), 1);
+    }
+    const inst = new WebAssembly.Instance(wasmModule, {
+      kwfex_guestva: guestva,
+      kwfex_guestva_backing: { mem: active.memory },
+    });
+    const info = inst.exports.kwfex_inline_layout_info;
+    assert.equal(info(3), PAGE_SHIFT, "page shift mismatch");
+    assert.equal(info(4), Number(DTLB_ENTRIES), "DTLB entries mismatch");
+    cachedInst = inst;
+    cachedMemory = active.memory;
+    return inst;
+  }
+
+  function resolveExport(ex, opId) {
+    const spec = MULTIOP_EXPORTS[opId];
+    if (!spec) return null;
+    if (preferSimd && typeof ex[spec.primary] === "function") return ex[spec.primary];
+    if (spec.fallback && typeof ex[spec.fallback] === "function") return ex[spec.fallback];
+    if (typeof ex[spec.primary] === "function") return ex[spec.primary];
+    return null;
+  }
+
+  function dispatchOp({ kernel, memory, cpu, opId, args }) {
+    assert.equal(inFlight, false, "reentrant multi-op dispatch forbidden");
+    inFlight = true;
+    currentActive = { kernel, memory, cpu };
+    const st = opStats(opId);
+    st.calls++;
+    try {
+      readC2Layout(kernel, memory, profile);
+      kernel.kwfex_gva_reset_v1(cpu);
+      const inst = getInstance(currentActive);
+      const ex = inst.exports;
+      const fn = resolveExport(ex, opId);
+      if (!fn) {
+        return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, requiredPageFault: false };
+      }
+      if (typeof ex.kwfex_guestva_reset_fault === "function") ex.kwfex_guestva_reset_fault();
+      if (typeof ex.kwfex_inline_reset_stats === "function") ex.kwfex_inline_reset_stats();
+
+      const canBind =
+        typeof ex.kwfex_inline_bind_tlb === "function" &&
+        typeof ex.kwfex_inline_unbind_tlb === "function";
+      const t0 = performance.now();
+      let rc;
+      try {
+        if (canBind) {
+          if (validateBinding(currentActive)) {
+            ex.kwfex_inline_bind_tlb(
+              u64(kernel.kwfex_inline_tlb_read_base_v1(cpu)),
+              u64(kernel.kwfex_inline_tlb_write_base_v1(cpu)),
+              1,
+            );
+          } else {
+            ex.kwfex_inline_bind_tlb(0n, 0n, 0);
+          }
+        }
+        rc = fn(...args) | 0;
+      } finally {
+        if (canBind) ex.kwfex_inline_unbind_tlb();
+        st.wasmMs += performance.now() - t0;
+      }
+
+      if (typeof ex.kwfex_inline_stats === "function") {
+        st.inlineReadHits += u64(ex.kwfex_inline_stats(0));
+        st.inlineWriteHits += u64(ex.kwfex_inline_stats(1));
+        const statsLen = typeof ex.kwfex_inline_layout_info === "function"
+          ? Number(ex.kwfex_inline_layout_info(11) | 0)
+          : 0;
+        if (statsLen >= 10) {
+          pageSliceStatsSupported = true;
+          st.pageSliceHits += u64(ex.kwfex_inline_stats(8));
+          st.pageSliceMisses += u64(ex.kwfex_inline_stats(9));
+        } else {
+          const ph = u64(ex.kwfex_inline_stats(8));
+          const pm = u64(ex.kwfex_inline_stats(9));
+          if (ph > 0n || pm > 0n) {
+            pageSliceStatsSupported = true;
+            st.pageSliceHits += ph;
+            st.pageSliceMisses += pm;
+          }
+        }
+      }
+
+      if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+        return { status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT, requiredPageFault: true };
+      }
+      if (rc === KWFEX_WINE_BLEND_OK) st.commits++;
+      return { status: rc, requiredPageFault: false };
+    } finally {
+      currentActive = null;
+      inFlight = false;
+    }
+  }
+
+  function getStats() {
+    const ops = {};
+    let totalInlineHits = 0n;
+    let totalPageSliceHits = 0n;
+    for (const [k, v] of Object.entries(perOp)) {
+      totalInlineHits += v.inlineReadHits + v.inlineWriteHits;
+      totalPageSliceHits += v.pageSliceHits;
+      ops[k] = {
+        calls: v.calls,
+        commits: v.commits,
+        wasmMs: Number(v.wasmMs.toFixed(4)),
+        inlineReadHits: v.inlineReadHits.toString(),
+        inlineWriteHits: v.inlineWriteHits.toString(),
+        pageSliceHits: pageSliceStatsSupported ? v.pageSliceHits.toString() : null,
+        pageSliceMisses: pageSliceStatsSupported ? v.pageSliceMisses.toString() : null,
+      };
+    }
+    return {
+      schema: "z2.abi10.multiop_resident.stats.v1",
+      policy: "WINE-METRICS-1231-1918",
+      moduleSha256,
+      profile,
+      residentInstanceCreates: residentCreates,
+      residentInstanceReuses: residentReuses,
+      pageSliceStatsStatus: pageSliceStatsSupported ? "observed" : "unsupported_in_pinned_module",
+      liveWineModeDAccepted: totalInlineHits > 0n || totalPageSliceHits > 0n,
+      perOp: ops,
+    };
+  }
+
+  return { staticAttestation, dispatchOp, getStats };
+}
