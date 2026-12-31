@@ -50,6 +50,9 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   page_slice_read2:        { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_rw:           { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_copy_overlap: { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_read_span:    { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_write_span:   { params: [0x7e, 0x7f, 0x7f], results: [0x7f] },
+  page_slice_rw_span:      { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   page_slice_rw3:          { params: [0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   preflight_read_span:     { params: [0x7e, 0x7e], results: [0x7f] },
   preflight_write_span:    { params: [0x7e, 0x7e], results: [0x7f] },
@@ -2294,12 +2297,262 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 6, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
     };
+    const emitPSingleSpan = (isWrite, name) => {
+      /* Opportunistic multi-page contiguous backing span (max 8 pages = 32 KiB).
+       * Validates page 0 identically to page_slice_{read,write} (unmasked code_flag,
+       * optional check_write, safepoint, UP32 bounds), then extends ONLY while each
+       * next page is valid in TLB, unmasked non-code (for write), physically contiguous
+       * in backing, and within UP32 bounds. Never faults on speculative lookahead! */
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, 0x00, 0x0b] });
+        return;
+      }
+      const tlbGlob = isWrite ? tlbWGlobalIdx : tlbRGlobalIdx;
+      const tlbImp = isWrite ? L.tlbWriteBaseImport : L.tlbReadBaseImport;
+      /* params: 0:va(i64) 1:max_bytes(i32) 2:out_off_ptr(i32)
+       * locals: 3:curVa 4:vpn 5:entry 6:tag/avail 7:totalN 8:backOff 9:tlbBase 10:maxB 11:addLen (i64),
+       *         12:valid 13:pages (i32) */
+      const extendLoop = [
+        0x41, 0x01, 0x21, 13, /* pages = 1 */
+        0x02, 0x40, /* $done */
+          0x03, 0x40, /* $next */
+            0x20, 13, 0x41, 0x08, 0x4f, 0x0d, 0x01, /* if pages >=u 8 break $done */
+            0x20, 0x07, 0x20, 10, 0x5a, 0x0d, 0x01, /* if totalN >=u maxB break $done */
+            0x20, 0x00, 0x20, 0x07, 0x7c, 0x22, 0x03, /* curVa = va + totalN */
+            0x20, 0x00, 0x54, 0x0d, 0x01, /* if curVa <u va (wrap) break $done */
+            0x42, ...encS64(pageSizeBig), 0x20, 0x03, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x06, /* avail */
+            0x20, 10, 0x20, 0x07, 0x7d, 0x21, 11, /* rem = maxB - totalN */
+            0x20, 0x06, 0x20, 11, 0x20, 0x06, 0x20, 11, 0x54, 0x1b, 0x21, 11, /* addLen = min_u(avail, rem) */
+            0x20, 0x03, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x04, /* vpn */
+            0x20, 0x09, 0x20, 0x04, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x05, /* entry */
+            ...(isMem64 ? [] : [...emitWasm32BoundsCheck(5, 16), 0x45, 0x0d, 0x01]),
+            ...emitBackingAddrPrep(5), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+            0x20, 0x04, 0x52, 0x0d, 0x01, /* exact unmasked tag != vpn -> stop! */
+            ...emitBackingAddrPrep(5), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+            0x20, 0x03, 0x7c, /* nextBackOff */
+            0x20, 0x08, 0x20, 0x07, 0x7c, /* backOff + totalN */
+            0x52, 0x0d, 0x01, /* not physically contiguous -> stop! */
+            ...(isMem64 ? [] : [
+              0x20, 0x08,
+              0x42, ...encS64(0xffffffffn), 0x20, 0x07, 0x20, 11, 0x7c, 0x42, 0x01, 0x7d, 0x7d,
+              0x56, 0x0d, 0x01, /* exceeds wasm32 bounds -> stop! */
+            ]),
+            0x20, 0x07, 0x20, 11, 0x7c, 0x21, 0x07, /* totalN += addLen */
+            0x20, 13, 0x41, 0x01, 0x6a, 0x21, 13, /* pages++ */
+            0x0c, 0x00,
+          0x0b,
+        0x0b,
+      ];
+      const hitAndReturn = [
+        ...extendLoop,
+        ...emitPrivPtr(2, 0), 0x20, 0x08, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...(cnt ? bumpGlobal(isWrite ? cnt.writeHits : cnt.readHits) : []),
+        ...psHitBump,
+        0x20, 0x07, 0xa7, 0x0f,
+      ];
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x01, 0x41, 0x00, 0x4c, 0x04, 0x40, ...psRet0, 0x0b,
+        ...emitSafepointCheck(psSpRet0),
+        ...emitFetchTlb(tlbGlob, tlbImp, 9, 12),
+        0x20, 12, 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x09, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x01, 0xad, 0x21, 10, /* maxB = u64(max_bytes) */
+        0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x21, 0x03,
+        0x42, ...encS64(pageSizeBig), 0x20, 0x03, 0x7d, 0x21, 0x06,
+        0x20, 10, 0x20, 0x06, 0x20, 10, 0x20, 0x06, 0x54, 0x1b, 0x21, 0x07, /* totalN = first page span */
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 0x04,
+        0x20, 0x09, 0x20, 0x04, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 0x05,
+        ...(isMem64 ? [] : [...emitWasm32BoundsCheck(5, 16), 0x04, 0x40]),
+        ...emitBackingAddrPrep(5), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 0x06,
+        0x20, 0x04, 0x51,
+        0x04, 0x40,
+          ...emitBackingAddrPrep(5), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+          0x20, 0x00, 0x7c, 0x21, 0x08,
+          ...(isMem64 ? [] : [
+            0x20, 0x08,
+            0x42, ...encS64(0xffffffffn), 0x20, 0x07, 0x42, 0x01, 0x7d, 0x7d,
+            0x58, 0x04, 0x40,
+          ]),
+          ...hitAndReturn,
+          ...(isMem64 ? [] : [0x0b]),
+        0x0b,
+        ...(isWrite && useWriteProbe ? [
+          ...emitTryWarmWriteViaProbe(0, 4, 5, 6, 9, 12, -1),
+          ...emitBackingAddrPrep(5), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+          0x20, 0x00, 0x7c, 0x21, 0x08,
+          ...(isMem64 ? [] : [
+            0x20, 0x08,
+            0x42, ...encS64(0xffffffffn), 0x20, 0x07, 0x42, 0x01, 0x7d, 0x7d,
+            0x58, 0x04, 0x40,
+          ]),
+          ...hitAndReturn,
+          ...(isMem64 ? [] : [0x0b]),
+        ] : (cnt ? (isWrite ? [
+          0x20, 0x06, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+          0x20, 0x06, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 0x04, 0x51,
+          0x71,
+          0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+        ] : bumpGlobal(cnt.slowFills)) : [])),
+        ...(isMem64 ? [] : [0x0b]),
+        ...psMissBump, 0x41, 0x00, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 9, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
+    };
+    const emitPRwSpan = () => {
+      const name = "page_slice_rw_span";
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, 0x00, 0x0b] });
+        return;
+      }
+      /* params: 0:dst_va(i64) 1:src_va(i64) 2:max_bytes(i32) 3:out_offs_ptr(i32)
+       * locals: 4:dOff 5:dSpan 6:sOff 7:sSpan 8:totalN 9:vpn 10:entry 11:tag 12:tlbR 13:tlbW 14:maxB 15:curD 16:curS 17:addLen (i64),
+       *         18:valid 19:pages (i32) */
+      const emitOverlapCheck = (lenLoc) => [
+        0x20, 0x04, 0x20, 0x06, 0x5a,
+        0x04, VAL_I64, 0x20, 0x04, 0x20, 0x06, 0x7d, 0x05, 0x20, 0x06, 0x20, 0x04, 0x7d, 0x0b,
+        0x20, lenLoc, 0x54,
+      ];
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x02, 0x41, 0x00, 0x4c, 0x04, 0x40, ...psRet0, 0x0b,
+        ...emitSafepointCheck(psSpRet0),
+        0x23, ...encU32(tlbValidGlobalIdx),
+        0x04, 0x40,
+          0x23, ...encU32(tlbRGlobalIdx), 0x21, 12,
+          0x23, ...encU32(tlbWGlobalIdx), 0x21, 13,
+          0x41, 0x01, 0x21, 18,
+        0x05,
+          0x10, ...encU32(resIdx[L.tlbContextValidImport]), 0x22, 18,
+          0x04, 0x40,
+            0x10, ...encU32(resIdx[L.tlbReadBaseImport]), 0x21, 12,
+            0x10, ...encU32(resIdx[L.tlbWriteBaseImport]), 0x21, 13,
+          0x0b,
+        0x0b,
+        0x20, 18, 0x45, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 13, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 12, 0x50, 0x04, 0x40, ...psRet0, 0x0b,
+        0x20, 0x02, 0xad, 0x21, 14, /* maxB */
+        /* 1. Translate first dst page (write + unmasked code_flag=1<<63). */
+        0x42, ...encS64(pageSizeBig), 0x20, 0x00, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x05,
+        0x20, 0x00, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
+        0x20, 13, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
+        ...(isMem64 ? [] : [...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b]),
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 11,
+        0x20, 9, 0x52,
+        0x04, 0x40,
+          ...(useWriteProbe
+            ? emitTryWarmWriteViaProbe(0, 9, 10, 11, 13, 18, 12)
+            : [
+              ...(cnt ? [
+                0x20, 11, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+                0x20, 11, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 9, 0x51,
+                0x71,
+                0x04, 0x40, ...bumpGlobal(cnt.codeSlowWrites), 0x05, ...bumpGlobal(cnt.slowFills), 0x0b,
+              ] : []),
+              ...psRet0,
+            ]),
+        0x0b,
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, 0x00, 0x7c, 0x21, 0x04,
+        /* 2. Translate first src page (read). */
+        0x42, ...encS64(pageSizeBig), 0x20, 0x01, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x07,
+        0x20, 0x01, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
+        0x20, 12, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
+        ...(isMem64 ? [] : [...emitWasm32BoundsCheck(10, 16), 0x45, 0x04, 0x40, ...psRet0, 0x0b]),
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+        0x20, 9, 0x52,
+        0x04, 0x40, ...(cnt ? bumpGlobal(cnt.slowFills) : []), ...psRet0, 0x0b,
+        ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, 0x01, 0x7c, 0x21, 0x06,
+        /* 3. Clamp first chunk & verify non-overlap. */
+        0x20, 0x05, 0x20, 0x07, 0x20, 0x05, 0x20, 0x07, 0x54, 0x1b, 0x21, 0x08,
+        0x20, 14, 0x20, 0x08, 0x20, 14, 0x20, 0x08, 0x54, 0x1b, 0x21, 0x08,
+        ...(isMem64 ? [] : [
+          0x20, 0x04, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
+          0x20, 0x06, 0x42, ...encS64(0xffffffffn), 0x20, 0x08, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x04, 0x40, ...psRet0, 0x0b,
+        ]),
+        ...emitOverlapCheck(8),
+        0x04, 0x40, ...(cnt ? bumpGlobal(cnt.slowFills) : []), ...psRet0, 0x0b,
+        /* 4. Opportunistically coalesce up to 7 additional contiguous non-overlapping pages (max 8 pages = 32 KiB). */
+        0x41, 0x01, 0x21, 19, /* pages = 1 */
+        0x02, 0x40, /* $done */
+          0x03, 0x40, /* $next */
+            0x20, 19, 0x41, 0x08, 0x4f, 0x0d, 0x01, /* pages >=u 8 */
+            0x20, 0x08, 0x20, 14, 0x5a, 0x0d, 0x01, /* totalN >=u maxB */
+            0x20, 0x00, 0x20, 0x08, 0x7c, 0x22, 15, /* curD */
+            0x20, 0x00, 0x54, 0x0d, 0x01,
+            0x20, 0x01, 0x20, 0x08, 0x7c, 0x22, 16, /* curS */
+            0x20, 0x01, 0x54, 0x0d, 0x01,
+            0x42, ...encS64(pageSizeBig), 0x20, 15, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x05, /* dAvail */
+            0x42, ...encS64(pageSizeBig), 0x20, 16, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 0x07, /* sAvail */
+            0x20, 0x05, 0x20, 0x07, 0x20, 0x05, 0x20, 0x07, 0x54, 0x1b, 0x21, 17, /* min(dAvail, sAvail) */
+            0x20, 14, 0x20, 0x08, 0x7d, 0x21, 0x05, /* rem */
+            0x20, 17, 0x20, 0x05, 0x20, 17, 0x20, 0x05, 0x54, 0x1b, 0x21, 17, /* addLen */
+            /* Check full coalesced span non-overlap BEFORE extending! */
+            0x20, 0x08, 0x20, 17, 0x7c, 0x21, 0x05, /* candLen = totalN + addLen */
+            ...emitOverlapCheck(5), 0x0d, 0x01,
+            /* Check UP32 bounds for full candLen */
+            ...(isMem64 ? [] : [
+              0x20, 0x04, 0x42, ...encS64(0xffffffffn), 0x20, 0x05, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x0d, 0x01,
+              0x20, 0x06, 0x42, ...encS64(0xffffffffn), 0x20, 0x05, 0x42, 0x01, 0x7d, 0x7d, 0x56, 0x0d, 0x01,
+            ]),
+            /* Check dst page valid (unmasked code_flag == 0!) & physically contiguous */
+            0x20, 15, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
+            0x20, 13, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
+            ...(isMem64 ? [] : [...emitWasm32BoundsCheck(10, 16), 0x45, 0x0d, 0x01]),
+            ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+            0x20, 9, 0x52, 0x0d, 0x01,
+            ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+            0x20, 15, 0x7c,
+            0x20, 0x04, 0x20, 0x08, 0x7c,
+            0x52, 0x0d, 0x01,
+            /* Check src page valid & physically contiguous */
+            0x20, 16, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 9,
+            0x20, 12, 0x20, 9, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 10,
+            ...(isMem64 ? [] : [...emitWasm32BoundsCheck(10, 16), 0x45, 0x0d, 0x01]),
+            ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)),
+            0x20, 9, 0x52, 0x0d, 0x01,
+            ...emitBackingAddrPrep(10), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+            0x20, 16, 0x7c,
+            0x20, 0x06, 0x20, 0x08, 0x7c,
+            0x52, 0x0d, 0x01,
+            /* Commit extended length */
+            0x20, 0x05, 0x21, 0x08, /* totalN = candLen */
+            0x20, 19, 0x41, 0x01, 0x6a, 0x21, 19, /* pages++ */
+            0x0c, 0x00,
+          0x0b,
+        0x0b,
+        /* 5. Write [dOff, sOff] and return totalN. */
+        ...emitPrivPtr(3, 0), 0x20, 0x04, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...emitPrivPtr(3, 8), 0x20, 0x06, 0x37, ...encMemArg(0, privateMemIdx, 0n),
+        ...(cnt ? [...bumpGlobal(cnt.writeHits), ...bumpGlobal(cnt.readHits)] : []),
+        ...psHitBump,
+        0x20, 0x08, 0xa7, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 14, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
+    };
     for (const nm of rawImportFuncMap.values()) {
       if (nm === "page_slice_read") emitPSingle(false, nm);
       else if (nm === "page_slice_write") emitPSingle(true, nm);
       else if (nm === "page_slice_read2") emitPRead2();
       else if (nm === "page_slice_rw") emitPRwImpl(nm, false);
       else if (nm === "page_slice_copy_overlap") emitPRwImpl(nm, true);
+      else if (nm === "page_slice_read_span") emitPSingleSpan(false, nm);
+      else if (nm === "page_slice_write_span") emitPSingleSpan(true, nm);
+      else if (nm === "page_slice_rw_span") emitPRwSpan();
       else if (nm === "page_slice_rw3") emitPRw3();
       else if (nm === "preflight_read_span") emitPreflightSpan(false, nm);
       else if (nm === "preflight_write_span") emitPreflightSpan(true, nm);

@@ -199,6 +199,14 @@ jobs:
             --report out/page-slice-safepoint-report.json | tee out/page-slice-safepoint-summary.txt
           cat out/page-slice-safepoint-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror -fsyntax-only \
+            -x c thunk/fastmem-fex/inline/kwfex_guestva_group_e.h
+          node --check thunk/fastmem-fex/inline/test_page_slice_span.mjs
+          node thunk/fastmem-fex/inline/test_page_slice_span.mjs \
+            --report out/page-slice-span-report.json | tee out/page-slice-span-summary.txt
+          cat out/page-slice-span-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
           node --check thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs
           node thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs \
             --up64 out/group_e_c_mode_d_up64.wasm \
@@ -312,6 +320,7 @@ jobs:
           name: thunk-fastmem-inline-${{ github.sha }}
           path: |
             thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
+            thunk/fastmem-fex/inline/kwfex_guestva_group_e.h
             thunk/fastmem-fex/inline/tlb_layout_v1.json
             thunk/fastmem-fex/inline/tlb_layout_up32_v1.json
             thunk/fastmem-fex/inline/README.md
@@ -363,6 +372,7 @@ jobs:
             out/page-slice-read2-overlap-report.json
             out/fastmem-invariants-report.json
             out/page-slice-safepoint-report.json
+            out/page-slice-span-report.json
             out/c1-simd-bulk-contract.json
             out/preflight-span-report.json
             out/c2-upgrade-compat-diff.json
@@ -376,6 +386,7 @@ jobs:
             out/page-slice-read2-overlap-summary.txt
             out/fastmem-invariants-summary.txt
             out/page-slice-safepoint-summary.txt
+            out/page-slice-span-summary.txt
             out/c1-simd-bulk-summary.txt
             out/preflight-span-summary.txt
             out/c2-upgrade-compat-summary.txt
