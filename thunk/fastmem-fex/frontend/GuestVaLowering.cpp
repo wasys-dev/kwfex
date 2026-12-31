@@ -2947,8 +2947,8 @@ public:
     }
     errs() << "KWFEX_GUESTVA_AUTO_HOIST loops=" << Hoisted
            << " write_loops=" << Writes << " rw_loops=" << ReadWrite
-           << " reduction_loops=" << Reductions
-           << " fallback=checked_per_element page_slice=before_inner_loop\n";
+           << " fallback=checked_per_element page_slice=before_inner_loop"
+           << " reduction_loops=" << Reductions << "\n";
     if (Hoisted) {
       M.addModuleFlag(Module::Warning, "kwfex.guestva.auto_hoist.loops", Hoisted);
       M.addModuleFlag(Module::Warning, "kwfex.guestva.auto_hoist.write_loops", Writes);
