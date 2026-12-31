@@ -135,13 +135,29 @@ function triggerCowFaultForRects(kernel, cpu, req, rdv) {
         if ((kernel.kwfex_gva_check_write_v1(cpu, probeVa, 1) >>> 0) !== 0) return;
       }
       if (req.op !== 3 && req.op !== 7 && req.src.bitsVa !== 0n) {
-        const srcVa = rowStartVa(req.src, l + req.offsetX, t + y + req.offsetY);
-        for (let p = srcVa >> 12n; p <= (srcVa + srcRowBytes - 1n) >> 12n; p++) {
-          if (p === lastSrcPage) continue;
-          lastSrcPage = p;
-          const probeVa = p === (srcVa >> 12n) ? srcVa : (p << 12n);
-          kernel.kwfex_gva_load_u8_v1(cpu, probeVa);
-          if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return;
+        if (req.op === 10 && req.srcWOverride > 0 && req.srcHOverride > 0) {
+          if (y === 0) {
+            const srcRowBytes = BigInt(req.srcWOverride * 4);
+            for (let sy = 0; sy < req.srcHOverride; sy++) {
+              const srcVa = rowStartVa(req.src, l + req.offsetX, t + sy + req.offsetY);
+              for (let p = srcVa >> 12n; p <= (srcVa + srcRowBytes - 1n) >> 12n; p++) {
+                if (p === lastSrcPage) continue;
+                lastSrcPage = p;
+                const probeVa = p === (srcVa >> 12n) ? srcVa : (p << 12n);
+                kernel.kwfex_gva_load_u8_v1(cpu, probeVa);
+                if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return;
+              }
+            }
+          }
+        } else {
+          const srcVa = rowStartVa(req.src, l + req.offsetX, t + y + req.offsetY);
+          for (let p = srcVa >> 12n; p <= (srcVa + srcRowBytes - 1n) >> 12n; p++) {
+            if (p === lastSrcPage) continue;
+            lastSrcPage = p;
+            const probeVa = p === (srcVa >> 12n) ? srcVa : (p << 12n);
+            kernel.kwfex_gva_load_u8_v1(cpu, probeVa);
+            if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return;
+          }
         }
       }
     }
@@ -273,6 +289,21 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
           dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0,
           req.dst.redShift | 0, req.dst.greenShift | 0, req.dst.blueShift | 0,
           req.sourceConstantAlpha & 0xff, req.alphaFormat & 0xff,
+        ];
+      } else if (req.op === 10) {
+        // Scaled AlphaBlend 8888 -> kwfex_z3e_blend_stretch_8888 (opId=26)
+        opId = 26;
+        args = [
+          dVa, req.dst.stride | 0, sVa, req.src.stride | 0,
+          w | 0, h | 0, req.srcWOverride | 0, req.srcHOverride | 0,
+          req.sourceConstantAlpha & 0xff, req.alphaFormat & 0xff, req.src.compression >>> 0,
+        ];
+      } else if (req.op === 11) {
+        // GdiTransparentBlt 32-bpp color-key -> kwfex_z3e_transparent_blit_32 (opId=27)
+        opId = 27;
+        args = [
+          dVa, req.dst.stride | 0, sVa, req.src.stride | 0,
+          w | 0, h | 0, req.ropAnd >>> 0,
         ];
       } else {
         trace.totalDispatchMs += performance.now() - t0;

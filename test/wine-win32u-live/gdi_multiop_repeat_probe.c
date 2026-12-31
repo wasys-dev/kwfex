@@ -313,6 +313,36 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     emit_result_bytes("blend_555", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p555, (size_t)W * (size_t)H * 2u);
     if (ok != ITERS) return 32;
 
+    /* 12. Scaled AlphaBlend BI_RGB 2x upscale (blend_stretch_8888: 32x32->64x64, 128x128->256x256) */
+    seed_patterns(dpx, spx, W, H);
+    for (int y = 0; y < H / 2; ++y)
+        for (int x = 0; x < W / 2; ++x)
+            hpx[(size_t)y * (size_t)(W / 2) + (size_t)x] = spx[(size_t)(y * 2) * (size_t)W + (size_t)(x * 2)];
+    for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf)) return 33;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("blend_stretch_8888", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 34;
+
+    /* 13. GdiTransparentBlt 32-bpp color-keyed blit (transparent_blt_32).
+     * Use XRGB8888 (byte 3 = 0x00) to match Wine NtGdiTransparentBlt SRCAND bk_color=0x00ffffff
+     * and raw-pixel color-key comparison against RGB(0xff, 0x00, 0xff) -> 0x00ff00ff. */
+    for (size_t i = 0; i < (size_t)W * (size_t)H; ++i) {
+        uint32_t x = (uint32_t)(i % (size_t)W);
+        uint32_t y = (uint32_t)(i / (size_t)W);
+        dpx[i] = (((x * 4u) & 0xffu) << 16) | (((y * 4u) & 0xffu) << 8) | (((x ^ y) * 3u) & 0xffu);
+        if (((x + y * 3u) % 3u) == 0u) spx[i] = 0x00ff00ffu;
+        else spx[i] = (((x * 5u) & 0xffu) << 16) | (((y * 3u) & 0xffu) << 8) | (((x + y) * 2u) & 0xffu);
+    }
+    const UINT cr_key = RGB(0xff, 0x00, 0xff);
+    for (int i = 0; i < WARMUP; ++i) if (!GdiTransparentBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, cr_key)) return 35;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (GdiTransparentBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, cr_key)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("transparent_blt_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 36;
+
     SelectObject(d565_dc, o565); SelectObject(d555_dc, o555);
     DeleteObject(b565); DeleteObject(b555);
     DeleteDC(d565_dc); DeleteDC(d555_dc);
@@ -350,7 +380,7 @@ int main(int argc, char **argv) {
     if (rc != 0) return rc;
     rc = run_size(256, 256, 4, 64);
     if (rc != 0) return rc;
-    printf("Z2_MULTIOP_PROBE_PASS cases=22 iters=64\n");
+    printf("Z2_MULTIOP_PROBE_PASS cases=26 iters=64\n");
     fflush(stdout);
     return 0;
 }
