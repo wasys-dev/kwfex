@@ -10259,24 +10259,25 @@ static int32_t line_bresenham_sc(
     int32_t bounds_w, int32_t bounds_h,
     int32_t x0, int32_t y0, int32_t x1, int32_t y1,
     uint32_t color) {
-  int32_t dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
-  int32_t dy = (y1 >= y0) ? (y1 - y0) : (y0 - y1);
-  const int32_t sx = (x0 < x1) ? 1 : -1;
-  const int32_t sy = (y0 < y1) ? 1 : -1;
-  int32_t err = dx - dy;
-  #pragma clang loop vectorize(disable) unroll(disable)
+  const volatile int32_t dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+  const volatile int32_t dy = (y1 >= y0) ? (y1 - y0) : (y0 - y1);
+  const volatile int32_t sx = (x0 < x1) ? 1 : -1;
+  const volatile int32_t sy = (y0 < y1) ? 1 : -1;
+  volatile int32_t cx = x0, cy = y0, err = dx - dy;
+  #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
   for (;;) {
-    if (x0 >= 0 && x0 < bounds_w && y0 >= 0 && y0 < bounds_h) {
-      const uint64_t pva = dst_va + (uint64_t)((int64_t)y0 * (int64_t)d_stride + (int64_t)x0 * 4);
+    const int32_t px = cx, py = cy;
+    if (px >= 0 && px < bounds_w && py >= 0 && py < bounds_h) {
+      const uint64_t pva = dst_va + (uint64_t)((int64_t)py * (int64_t)d_stride + (int64_t)px * 4);
       uint64_t off = 0;
       const int32_t got = gva_sc_write(d_sc, pva, 4, &off);
       if (got < 4) return got < 0 ? got : 1;
       back_store_u32(off, color);
     }
-    if (x0 == x1 && y0 == y1) break;
+    if (px == x1 && py == y1) break;
     const int32_t e2 = err * 2;
-    if (e2 > -dy) { err -= dy; x0 += sx; }
-    if (e2 < dx)  { err += dx; y0 += sy; }
+    if (e2 > -dy) { err = err - dy; cx = px + sx; }
+    if (e2 < dx)  { err = err + dx; cy = py + sy; }
   }
   return 0;
 }
