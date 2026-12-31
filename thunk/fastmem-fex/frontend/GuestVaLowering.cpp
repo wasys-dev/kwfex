@@ -1953,10 +1953,12 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   // COW, code-guard, alias, cross-page and fault-restart semantics.
   for (PHINode *Phi : Shape.Phis) {
     while (Phi->getNumIncomingValues()) Phi->removeIncomingValue(0u, false);
-    // Both the non-positive-trip path and a rejected page slice enter the
-    // checked loop body. Keep the loop state on each predecessor edge.
+    // The non-positive-trip path and each rejected slice check enter the
+    // checked loop body. Keep the loop state on every actual predecessor edge.
     Phi->addIncoming(StatePhis.lookup(Phi), Check);
     Phi->addIncoming(StatePhis.lookup(Phi), SliceRequest);
+    if (Shape.ReadsDst)
+      Phi->addIncoming(StatePhis.lookup(Phi), ReadSliceCheck);
   }
   auto *Latch = cast<BranchInst>(Header->getTerminator());
   for (unsigned I = 0; I != 2; ++I)
