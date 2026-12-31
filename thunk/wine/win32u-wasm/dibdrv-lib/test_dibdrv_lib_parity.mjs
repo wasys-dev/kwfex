@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Multi-TU Wine 11.0 (db11d0fe) win32u/dibdrv Wasm library byte-exact parity suite.
+ * Exercises REAL unmodified upstream code across MULTIPLE TUs:
+ *   1. funcs_8888.blend_rects & funcs_32.blend_rects (primitives.c, 8/8 cases incl. Z2 #112 live 49x51)
+ *   2. funcs_8888.solid_rects (primitives.c, top-down + bottom-up + multi-rect + PATCOPY/PATINVERT)
+ *   3. funcs_8888.copy_rect   (primitives.c, SRCCOPY/SRCINVERT/SRCAND, top-down + bottom-up)
+ *   4. get_rop_codes          (bitblt.c:92 — resolves primitives.c import!)
+ *   5. get_default_color_table (dib.c:1067 — resolves primitives.c import!)
+ *
+ * ZERO fake success stubs: EVERY remaining unresolved Wasm import is bound to a loud throw!
+ */
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+
+const [wasmPath, nativeOraclePath, reportOut] = process.argv.slice(2);
+if (!wasmPath || !nativeOraclePath || !reportOut) {
+  throw new Error("usage: test_dibdrv_lib_parity.mjs <dibdrv.wasm> <dibdrv_oracle> <report.json>");
+}
+
+let checks = 0;
+function assert(cond, msg) {
+  checks++;
+  if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
+}
+function sha256(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+function makePattern(n, seed) {
+  const b = Buffer.alloc(n);
+  let x = (0x9e3779b9 ^ seed) >>> 0;
+  for (let i = 0; i < n; i++) {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+    b[i] = (x >>> 24) & 0xff;
+  }
+  return b;
+}
+function makePremulPixels(n, seed) {
+  const b = Buffer.alloc(n);
+  let x = (0x12345678 ^ seed) >>> 0;
+  for (let i = 0; i + 3 < n; i += 4) {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+    const a = (x >>> 24) & 0xff;
+    b[i + 0] = Math.floor((((x >>> 0) & 0xff) * a) / 255);
+    b[i + 1] = Math.floor((((x >>> 8) & 0xff) * a) / 255);
+    b[i + 2] = Math.floor((((x >>> 16) & 0xff) * a) / 255);
+    b[i + 3] = a;
+  }
+  return b;
+}
+function encodeReq(req) {
+  const b = Buffer.alloc(136);
+  b.writeUInt32LE(req.magic, 0); b.writeUInt32LE(req.version, 4); b.writeUInt32LE(req.variant, 8);
+  b.writeUInt32LE(req.numRects, 12); b.writeBigUInt64LE(req.rectsVa, 16);
+  b.writeInt32LE(req.offsetX, 24); b.writeInt32LE(req.offsetY, 28);
+  b.writeUInt8(req.blendOp, 32); b.writeUInt8(req.blendFlags, 33);
+  b.writeUInt8(req.sourceConstantAlpha, 34); b.writeUInt8(req.alphaFormat, 35);
+  b.writeUInt32LE(req.flags || 0, 36);
+  const ws = (off, s) => {
+    b.writeBigUInt64LE(s.bitsVa, off); b.writeInt32LE(s.width, off + 8); b.writeInt32LE(s.height, off + 12);
+    b.writeInt32LE(s.stride, off + 16); b.writeUInt32LE(s.bitCount, off + 20); b.writeUInt32LE(s.compression, off + 24);
+    b.writeUInt32LE(s.redMask, off + 28); b.writeUInt32LE(s.greenMask, off + 32); b.writeUInt32LE(s.blueMask, off + 36);
+    b.writeUInt8(s.redShift, off + 40); b.writeUInt8(s.greenShift, off + 41); b.writeUInt8(s.blueShift, off + 42);
+    b.writeUInt8(s.redLen, off + 43); b.writeUInt8(s.greenLen, off + 44); b.writeUInt8(s.blueLen, off + 45);
+    b.writeUInt16LE(s.reserved, off + 46);
+  };
+  ws(40, req.dst); ws(88, req.src);
+  return b;
+}
+function encodeRects(rects) {
+  const b = Buffer.alloc(rects.length * 16);
+  rects.forEach((rc, i) => {
+    b.writeInt32LE(rc.l, i * 16 + 0); b.writeInt32LE(rc.t, i * 16 + 4);
+    b.writeInt32LE(rc.r, i * 16 + 8); b.writeInt32LE(rc.b, i * 16 + 12);
+  });
+  return b;
+}
+function callNative(parts) {
+  const out = execFileSync(nativeOraclePath, [], { input: Buffer.concat(parts), maxBuffer: 8 * 1024 * 1024 });
+  return { rc: out.readUInt32LE(0), data: out.subarray(4) };
+}
+function u32le(v) {
+  const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); return b;
+}
+function i32le(v) {
+  const b = Buffer.alloc(4); b.writeInt32LE(v | 0, 0); return b;
+}
+
+const wasmBytes = readFileSync(wasmPath);
+const mod = new WebAssembly.Module(wasmBytes);
+const importsList = WebAssembly.Module.imports(mod);
+
+const invokedImports = [];
+const importObj = {};
+for (const imp of importsList) {
+  if (!importObj[imp.module]) importObj[imp.module] = {};
+  if (imp.kind === "function") {
+    importObj[imp.module][imp.name] = (..._args) => {
+      invokedImports.push(`${imp.module}.${imp.name}`);
+      throw new Error(`UNEXPECTED_REAL_IMPORT_CALLED: ${imp.module}.${imp.name}`);
+    };
+  } else {
+    throw new Error(`unexpected non-function import: ${JSON.stringify(imp)}`);
+  }
+}
+
+const inst = new WebAssembly.Instance(mod, importObj);
+const ex = inst.exports;
+const srcPtr = ex.kwfex_dib_src_ptr() >>> 0;
+const dstPtr = ex.kwfex_dib_dst_ptr() >>> 0;
+const rectsPtr = ex.kwfex_dib_rects_ptr() >>> 0;
+const reqPtr = ex.kwfex_dib_req_ptr() >>> 0;
+const ropOutPtr = ex.kwfex_dib_rop_out_ptr() >>> 0;
+
+const BGRA8 = { compression: 0, redMask: 0x00ff0000, greenMask: 0x0000ff00, blueMask: 0x000000ff, redShift: 16, greenShift: 8, blueShift: 0, redLen: 8, greenLen: 8, blueLen: 8, bitCount: 32, reserved: 0 };
+const RGBA8 = { compression: 3, redMask: 0x000000ff, greenMask: 0x0000ff00, blueMask: 0x00ff0000, redShift: 0, greenShift: 8, blueShift: 16, redLen: 8, greenLen: 8, blueLen: 8, bitCount: 32, reserved: 0 };
+const RGB565_32 = { compression: 3, redMask: 0x0000f800, greenMask: 0x000007e0, blueMask: 0x0000001f, redShift: 11, greenShift: 5, blueShift: 0, redLen: 5, greenLen: 6, blueLen: 5, bitCount: 32, reserved: 0 };
+
+/* ---------- 1. blend_rects_8888 & blend_rects_32 (8/8 cases incl. Z2 #112 live 49x51) ---------- */
+const blendCases = [
+  { name: "8888_td_alpha_255", variant: 1, w: 32, h: 20, dstStride: 32 * 4 + 16, srcW: 40, srcH: 24, srcStride: 40 * 4 + 12, dstFmt: BGRA8, srcFmt: BGRA8, sca: 255, af: 1, ox: 3, oy: 2, rects: [{ l: 2, t: 1, r: 15, b: 9 }, { l: 17, t: 10, r: 30, b: 19 }] },
+  { name: "8888_bu_alpha_137", variant: 1, w: 28, h: 18, dstStride: -(28 * 4 + 12), srcW: 36, srcH: 22, srcStride: -(36 * 4 + 8), dstFmt: BGRA8, srcFmt: BGRA8, sca: 137, af: 1, ox: 4, oy: 1, rects: [{ l: 0, t: 0, r: 12, b: 10 }, { l: 14, t: 8, r: 27, b: 17 }] },
+  { name: "8888_mixed_const_alpha", variant: 1, w: 24, h: 16, dstStride: 24 * 4 + 8, srcW: 30, srcH: 20, srcStride: -(30 * 4 + 16), dstFmt: BGRA8, srcFmt: BGRA8, sca: 91, af: 0, ox: 2, oy: 3, rects: [{ l: 3, t: 2, r: 20, b: 14 }] },
+  { name: "8888_bf_no_src_alpha", variant: 1, w: 20, h: 12, dstStride: -(20 * 4 + 4), srcW: 24, srcH: 16, srcStride: 24 * 4 + 8, dstFmt: RGBA8, srcFmt: RGBA8, sca: 200, af: 0, ox: 1, oy: 2, rects: [{ l: 1, t: 1, r: 19, b: 11 }] },
+  { name: "32_888_td_alpha", variant: 2, w: 30, h: 18, dstStride: 30 * 4 + 12, srcW: 34, srcH: 22, srcStride: 34 * 4 + 4, dstFmt: RGBA8, srcFmt: BGRA8, sca: 180, af: 1, ox: 2, oy: 1, rects: [{ l: 4, t: 3, r: 25, b: 15 }] },
+  { name: "32_888_bu_const", variant: 2, w: 26, h: 14, dstStride: -(26 * 4 + 16), srcW: 30, srcH: 18, srcStride: -(30 * 4 + 12), dstFmt: BGRA8, srcFmt: BGRA8, sca: 73, af: 0, ox: 3, oy: 2, rects: [{ l: 0, t: 2, r: 11, b: 12 }, { l: 13, t: 0, r: 26, b: 14 }] },
+  { name: "32_565_masks_bu", variant: 2, w: 22, h: 15, dstStride: -(22 * 4 + 8), srcW: 26, srcH: 18, srcStride: 26 * 4 + 8, dstFmt: RGB565_32, srcFmt: BGRA8, sca: 160, af: 1, ox: 2, oy: 1, rects: [{ l: 2, t: 2, r: 20, b: 13 }] },
+  { name: "32_z2_live_temp_src_neg_off", variant: 2, w: 64, h: 64, dstStride: 256, srcW: 49, srcH: 51, srcStride: 196, dstFmt: RGBA8, srcFmt: BGRA8, sca: 200, af: 0, ox: -7, oy: -5, rects: [{ l: 7, t: 5, r: 56, b: 56 }] },
+];
+
+for (let idx = 0; idx < blendCases.length; idx++) {
+  const tc = blendCases[idx];
+  const dstLen = (tc.h - 1) * Math.abs(tc.dstStride) + tc.w * 4;
+  const srcLen = (tc.srcH - 1) * Math.abs(tc.srcStride) + tc.srcW * 4;
+  const dstR0 = tc.dstStride > 0 ? 0 : (tc.h - 1) * Math.abs(tc.dstStride);
+  const srcR0 = tc.srcStride > 0 ? 0 : (tc.srcH - 1) * Math.abs(tc.srcStride);
+  const srcInit = tc.af ? makePremulPixels(srcLen, 100 + idx) : makePattern(srcLen, 200 + idx);
+  const dstInit = tc.af ? makePremulPixels(dstLen, 300 + idx) : makePattern(dstLen, 400 + idx);
+  const req = {
+    magic: 0x44424c4e, version: 1, variant: tc.variant, numRects: tc.rects.length,
+    rectsVa: 0x8000030000n, offsetX: tc.ox, offsetY: tc.oy,
+    blendOp: 0, blendFlags: 0, sourceConstantAlpha: tc.sca, alphaFormat: tc.af, flags: 0,
+    dst: { bitsVa: 0x7fffff430000n + BigInt(dstR0), width: tc.w, height: tc.h, stride: tc.dstStride, ...tc.dstFmt },
+    src: { bitsVa: 0x55555f05e900n + BigInt(srcR0), width: tc.srcW, height: tc.srcH, stride: tc.srcStride, ...tc.srcFmt },
+  };
+  const nat = callNative([u32le(1), encodeReq(req), u32le(srcLen), u32le(dstLen), u32le(srcR0), u32le(dstR0), encodeRects(tc.rects), srcInit, dstInit]);
+  assert(nat.rc === 0, `${tc.name}: native rc=${nat.rc}`);
+  const u8 = new Uint8Array(ex.memory.buffer);
+  u8.set(srcInit, srcPtr); u8.set(dstInit, dstPtr); u8.set(encodeRects(tc.rects), rectsPtr); u8.set(encodeReq(req), reqPtr);
+  assert((ex.kwfex_dib_dispatch_blend(dstR0 >>> 0, srcR0 >>> 0) >>> 0) === 0, `${tc.name}: wasm rc`);
+  assert(Buffer.from(new Uint8Array(ex.memory.buffer, dstPtr, dstLen)).equals(nat.data), `${tc.name}: blend parity`);
+}
+
+/* ---------- 2. funcs_8888.solid_rects (top-down + bottom-up + multi-rect + PATCOPY/PATINVERT) ---------- */
+const solidCases = [
+  { name: "solid_td_copy", w: 24, h: 14, stride: 24 * 4 + 8, andM: 0x00000000, xorM: 0x00336699, rects: [{ l: 2, t: 1, r: 10, b: 8 }, { l: 12, t: 5, r: 22, b: 13 }] },
+  { name: "solid_bu_xor", w: 20, h: 12, stride: -(20 * 4 + 12), andM: 0xffffffff, xorM: 0x00ffaa55, rects: [{ l: 1, t: 2, r: 19, b: 10 }] },
+];
+for (let i = 0; i < solidCases.length; i++) {
+  const tc = solidCases[i];
+  const dstLen = (tc.h - 1) * Math.abs(tc.stride) + tc.w * 4;
+  const dstR0 = tc.stride > 0 ? 0 : (tc.h - 1) * Math.abs(tc.stride);
+  const dstInit = makePattern(dstLen, 500 + i);
+  const nat = callNative([
+    u32le(2), i32le(tc.w), i32le(tc.h), i32le(tc.stride), u32le(tc.rects.length),
+    u32le(tc.andM), u32le(tc.xorM), u32le(dstR0), u32le(dstLen), encodeRects(tc.rects), dstInit,
+  ]);
+  assert(nat.rc === 0, `${tc.name}: native rc`);
+  const u8 = new Uint8Array(ex.memory.buffer);
+  u8.set(dstInit, dstPtr); u8.set(encodeRects(tc.rects), rectsPtr);
+  assert((ex.kwfex_dib_solid_rects_8888(dstR0 >>> 0, tc.w, tc.h, tc.stride, tc.rects.length, tc.andM >>> 0, tc.xorM >>> 0) >>> 0) === 0, `${tc.name}: wasm rc`);
+  const got = Buffer.from(new Uint8Array(ex.memory.buffer, dstPtr, dstLen));
+  assert(got.equals(nat.data) && !got.equals(dstInit), `${tc.name}: solid_rects parity`);
+}
+
+/* ---------- 3. funcs_8888.copy_rect (SRCCOPY=13, SRCINVERT=7, SRCAND=9; top-down + bottom-up) ---------- */
+const copyCases = [
+  { name: "copy_td_srccopy", w: 28, h: 16, dstStride: 28 * 4 + 8, srcW: 32, srcH: 20, srcStride: 32 * 4 + 4, l: 2, t: 1, r: 22, b: 14, ox: 3, oy: 2, rop2: 13 },
+  { name: "copy_bu_srcinvert", w: 24, h: 14, dstStride: -(24 * 4 + 12), srcW: 30, srcH: 18, srcStride: -(30 * 4 + 8), l: 1, t: 2, r: 20, b: 12, ox: 2, oy: 1, rop2: 7 },
+  { name: "copy_mixed_srcand", w: 20, h: 12, dstStride: -(20 * 4 + 4), srcW: 24, srcH: 16, srcStride: 24 * 4 + 8, l: 0, t: 0, r: 18, b: 10, ox: 1, oy: 2, rop2: 9 },
+];
+for (let i = 0; i < copyCases.length; i++) {
+  const tc = copyCases[i];
+  const dstLen = (tc.h - 1) * Math.abs(tc.dstStride) + tc.w * 4;
+  const srcLen = (tc.srcH - 1) * Math.abs(tc.srcStride) + tc.srcW * 4;
+  const dstR0 = tc.dstStride > 0 ? 0 : (tc.h - 1) * Math.abs(tc.dstStride);
+  const srcR0 = tc.srcStride > 0 ? 0 : (tc.srcH - 1) * Math.abs(tc.srcStride);
+  const srcInit = makePattern(srcLen, 600 + i);
+  const dstInit = makePattern(dstLen, 700 + i);
+  const nat = callNative([
+    u32le(3), i32le(tc.w), i32le(tc.h), i32le(tc.dstStride), u32le(dstR0), u32le(dstLen),
+    i32le(tc.srcW), i32le(tc.srcH), i32le(tc.srcStride), u32le(srcR0), u32le(srcLen),
+    i32le(tc.l), i32le(tc.t), i32le(tc.r), i32le(tc.b), i32le(tc.ox), i32le(tc.oy), i32le(tc.rop2),
+    srcInit, dstInit,
+  ]);
+  assert(nat.rc === 0, `${tc.name}: native rc`);
+  const u8 = new Uint8Array(ex.memory.buffer);
+  u8.set(srcInit, srcPtr); u8.set(dstInit, dstPtr);
+  assert((ex.kwfex_dib_copy_rect_8888(dstR0 >>> 0, tc.w, tc.h, tc.dstStride, srcR0 >>> 0, tc.srcW, tc.srcH, tc.srcStride, tc.l, tc.t, tc.r, tc.b, tc.ox, tc.oy, tc.rop2) >>> 0) === 0, `${tc.name}: wasm rc`);
+  const got = Buffer.from(new Uint8Array(ex.memory.buffer, dstPtr, dstLen));
+  assert(got.equals(nat.data) && !got.equals(dstInit), `${tc.name}: copy_rect parity`);
+}
+
+/* ---------- 4. get_rop_codes (real dlls/win32u/dibdrv/bitblt.c:92!) ---------- */
+const rops = [0x00CC0020, 0x00F00021, 0x00660046, 0x00000042, 0x00FF0062, 0x00550009];
+const ropResults = [];
+for (const rop of rops) {
+  const nat = callNative([u32le(4), i32le(rop)]);
+  ex.kwfex_dib_get_rop_codes(rop);
+  const got = Buffer.from(new Uint8Array(ex.memory.buffer, ropOutPtr, 16));
+  assert(got.equals(nat.data), `get_rop_codes(0x${rop.toString(16)}) parity`);
+  ropResults.push(`0x${rop.toString(16)}`);
+}
+
+/* ---------- 5. get_default_color_table (real dlls/win32u/dib.c:1067!) ---------- */
+const palResults = [];
+if (typeof ex.kwfex_dib_get_default_color_table === "function") {
+  for (const bpp of [1, 4, 8]) {
+    const nat = callNative([u32le(5), i32le(bpp)]);
+    assert(nat.rc === 0, `native get_default_color_table(${bpp}) ok`);
+    const ptr = ex.kwfex_dib_get_default_color_table(bpp) >>> 0;
+    assert(ptr !== 0, `wasm get_default_color_table(${bpp}) non-null`);
+    const palBytes = (1 << bpp) * 4;
+    const got = Buffer.from(new Uint8Array(ex.memory.buffer, ptr, palBytes));
+    assert(got.equals(nat.data), `get_default_color_table(${bpp}) parity`);
+    palResults.push(bpp);
+  }
+}
+
+assert(invokedImports.length === 0, "executed multi-TU ops invoked zero unresolved external imports");
+const calls = ex.kwfex_dib_call_count() >>> 0;
+const expectedCalls = blendCases.length + solidCases.length + copyCases.length + rops.length + palResults.length;
+assert(calls === expectedCalls, `single resident instance reused (${calls} == ${expectedCalls})`);
+
+const report = {
+  schema: "kwfex.wine-win32u-dibdrv-lib.parity.v1",
+  wine_commit: "db11d0fe6a169c457e23d007e20404643d067aa8",
+  wasm_bytes: wasmBytes.length,
+  wasm_sha256: sha256(wasmBytes),
+  imported_dependencies: importsList,
+  invoked_imports: invokedImports,
+  actually_executed_coverage: [
+    "primitives.c:funcs_8888.blend_rects",
+    "primitives.c:funcs_32.blend_rects",
+    "primitives.c:funcs_8888.solid_rects",
+    "primitives.c:funcs_8888.copy_rect",
+    "bitblt.c:get_rop_codes",
+    ...(palResults.length ? ["dib.c:get_default_color_table"] : []),
+  ],
+  checks,
+  blend_cases: blendCases.length,
+  solid_cases: solidCases.length,
+  copy_cases: copyCases.length,
+  rop_codes_tested: ropResults,
+  color_tables_tested_bpp: palResults,
+  calls,
+};
+writeFileSync(reportOut, JSON.stringify(report, null, 2));
+console.log(`PASS [H3_WINE_DIBDRV_LIB_PARITY] checks=${checks} blend=${blendCases.length} solid=${solidCases.length} copy=${copyCases.length} rops=${rops.length} pals=${palResults.length} imports=${importsList.length} invoked_imports=0 instances=1 wasm_bytes=${wasmBytes.length}`);

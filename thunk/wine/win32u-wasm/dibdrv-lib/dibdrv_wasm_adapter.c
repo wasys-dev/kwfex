@@ -191,20 +191,23 @@ uint32_t kwfex_dib_copy_rect_8888(
 }
 
 /* 4. Real upstream get_rop_codes() from dlls/win32u/dibdrv/bitblt.c! */
+static _Alignas(16) uint32_t g_lib_rop_out[4];
+
 __attribute__((visibility("default")))
-void kwfex_dib_get_rop_codes(int32_t rop, uint32_t *out_u32_6) {
-  struct rop_codes codes;
+uint32_t *kwfex_dib_rop_out_ptr(void) { return g_lib_rop_out; }
+
+__attribute__((visibility("default")))
+void kwfex_dib_get_rop_codes(int32_t rop) {
+  struct rop_codes codes = { 0 };
   g_lib_calls++;
   get_rop_codes((INT)rop, &codes);
-  out_u32_6[0] = (uint32_t)codes.a1;
-  out_u32_6[1] = (uint32_t)codes.a2;
-  out_u32_6[2] = (uint32_t)codes.b1;
-  out_u32_6[3] = (uint32_t)codes.b2;
-  out_u32_6[4] = (uint32_t)codes.op;
-  out_u32_6[5] = (uint32_t)codes.rop;
+  g_lib_rop_out[0] = (uint32_t)codes.a1;
+  g_lib_rop_out[1] = (uint32_t)codes.a2;
+  g_lib_rop_out[2] = (uint32_t)codes.x1;
+  g_lib_rop_out[3] = (uint32_t)codes.x2;
 }
 
-/* 5. Real upstream get_default_color_table() probe (from dib.c when linked!) */
+/* 5. Real upstream get_default_color_table() from dlls/win32u/dib.c! */
 #ifdef KWFEX_HAS_REAL_COLOR_TABLE
 __attribute__((visibility("default")))
 const RGBQUAD *kwfex_dib_get_default_color_table(int32_t bpp) {

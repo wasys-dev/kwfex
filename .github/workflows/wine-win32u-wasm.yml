@@ -314,24 +314,44 @@ jobs:
           tar -xzf "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" -C "$RUNNER_TEMP/wasi-sysroot" --strip-components=1
           rm -f "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
 
-      - name: Build reusable multi-TU libwine_dibdrv.a -> kwfex_wine_win32u_dibdrv.wasm
+      - name: Build reusable multi-TU libwine_dibdrv.a -> kwfex_wine_win32u_dibdrv.wasm + native GCC/Clang parity
         timeout-minutes: 5
         run: |
           set -euo pipefail
           SRC="thunk/wine/win32u-wasm"
           OUT="$RUNNER_TEMP/dibdrv_out"
+          WINE="$RUNNER_TEMP/wine_dibdrv"
           mkdir -p "$OUT/license"
           chmod +x "$SRC/dibdrv-lib/build_dibdrv_lib.sh"
           SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasip1"
           test -d "$SYS_INC" || SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasi"
-          WINE_SRC_DIR="$RUNNER_TEMP/wine_dibdrv" \
+          WINE_SRC_DIR="$WINE" \
           OUT_DIR="$OUT" \
           WINE_COMMIT="db11d0fe6a169c457e23d007e20404643d067aa8" \
           SYSROOT_INC="$SYS_INC" \
           CLANG="clang-22" LLVM_AR="llvm-ar-22" WASM_LD="wasm-ld-22" LLVM_NM="llvm-nm-22" \
             "$SRC/dibdrv-lib/build_dibdrv_lib.sh"
-          cp "$RUNNER_TEMP/wine_dibdrv/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
-          cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" "$OUT/"
+
+          # Build native x86-64 GCC & Clang oracles from the EXACT SAME unmodified Wine 11.0 TUs!
+          NAT_INC=(-I"$SRC/dibdrv-lib/config_native" -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" -I"$SRC")
+          NAT_SRC=("$WINE/dlls/win32u/dibdrv/primitives.c" "$WINE/dlls/win32u/dibdrv/bitblt.c" "$WINE/dlls/win32u/dib.c" "$SRC/dibdrv-lib/dibdrv_native_oracle.c")
+          NAT_FLAGS=(-std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all)
+          gcc "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/dibdrv_oracle_gcc"
+          clang-22 "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/dibdrv_oracle_clang"
+
+          # Verify multi-op byte-exact parity (blend_8888, blend_32, solid_rects, copy_rect, get_rop_codes, get_default_color_table)
+          node "$SRC/dibdrv-lib/test_dibdrv_lib_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_dibdrv.wasm" \
+            "$RUNNER_TEMP/dibdrv_oracle_gcc" \
+            "$OUT/dibdrv-parity-gcc.json"
+          node "$SRC/dibdrv-lib/test_dibdrv_lib_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_dibdrv.wasm" \
+            "$RUNNER_TEMP/dibdrv_oracle_clang" \
+            "$OUT/dibdrv-parity-clang.json"
+
+          cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
+          cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" \
+             "$SRC/dibdrv-lib/dibdrv_native_oracle.c" "$SRC/dibdrv-lib/config_native/config.h" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
 
       - name: Upload reusable multi-TU libwine_dibdrv.a + Wasm artifact
