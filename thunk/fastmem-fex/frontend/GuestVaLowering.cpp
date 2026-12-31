@@ -2141,6 +2141,12 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
             "page.slice.inner.src.request.bytes")
       : nullptr;
   Value *MaxSpanBytes = ConstantInt::get(I32, 65536);
+  // For equal-width streams, ask the span helper for the whole bounded
+  // 16-page window. FastInit still clamps execution to RowMaxBytes, while
+  // FastDone retains the validated remainder for the next contiguous row.
+  // Mixed-width streams keep their exact per-row probes below because their
+  // independently scaled source/destination offsets are validated separately.
+  Value *SpanRequestBytes = MixedWidth ? RowMaxBytes : MaxSpanBytes;
 
   Value *DstPointer = guestStreamPointerAtState(Shape.Dst, StatePhis,
                                                  Shape.Counter, CheckBuilder);
@@ -2229,9 +2235,9 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     }
   }
   Value *SliceBytes = Shape.Src.valid()
-      ? SliceBuilder.CreateCall(Slice, {DstVA, SrcVA, RowMaxBytes, OutOffsetPtr},
+      ? SliceBuilder.CreateCall(Slice, {DstVA, SrcVA, SpanRequestBytes, OutOffsetPtr},
                                 "page.slice.inner.rw.bytes")
-      : SliceBuilder.CreateCall(Slice, {DstVA, RowMaxBytes, OutOffsetPtr},
+      : SliceBuilder.CreateCall(Slice, {DstVA, SpanRequestBytes, OutOffsetPtr},
                                 "page.slice.inner.write.bytes");
   Value *BoundedBytes = SliceBuilder.CreateSelect(
       SliceBuilder.CreateICmpULE(SliceBytes, MaxSpanBytes), SliceBytes,
@@ -2344,10 +2350,10 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     Value *ReadDstOutPtr = ReadSliceBuilder.CreatePtrToInt(
         ReadDstOffsetsPtr, I32, "page.slice.inner.dst.read.out.ptr32");
     Value *ReadDstBytes = ReadSliceBuilder.CreateCall(
-        ReadSlice, {DstVA, RowMaxBytes, ReadDstOutPtr},
+        ReadSlice, {DstVA, SpanRequestBytes, ReadDstOutPtr},
         "page.slice.inner.dst.read.bytes");
     Value *ReadDstBounded = ReadSliceBuilder.CreateSelect(
-        ReadSliceBuilder.CreateICmpULE(ReadDstBytes, RowMaxBytes), ReadDstBytes,
+        ReadSliceBuilder.CreateICmpULE(ReadDstBytes, SpanRequestBytes), ReadDstBytes,
         ConstantInt::get(I32, 0), "page.slice.inner.dst.read.bounded.bytes");
     Value *DstWriteOffsetsPtr = ReadSliceBuilder.CreateInBoundsGEP(
         OffsetArray, Offsets,
