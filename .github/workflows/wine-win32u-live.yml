@@ -34,20 +34,20 @@ jobs:
           node-version: '26'
           package-manager-cache: false
 
-      - name: Download pinned H3 #111 @ c948a3d5 Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + multi-op 29-op set (18330652815, extract=0/replace=0)
+      - name: Download pinned H3 #111 @ 3978f7d1 Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + multi-op 34-op set (18332166783, extract=0/replace=0)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52968046489'
-          name: wine-win32u-inline-cd-59b733db90c1ea5000224bce96c025e7f0a2de22
+          run-id: '52970776447'
+          name: wine-win32u-inline-cd-47458904b22f3cf5dd17a9ecbf48d2c053096072
           path: inputs/h3-inline-cd
 
-      - name: Download pinned C1 #116 @ 92af6307 LLVM auto-hoisted scalar + auto-SIMD (div255, extract=0/replace=0) Wine 11.0 artifact (18330212811)
+      - name: Download pinned C1 #116 @ f0bff287 LLVM auto-hoisted + auto-SIMD (blend_8888 + blend_32, extract=0/replace=0) Wine 11.0 artifact (18331974844)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52967484455'
-          name: guestva-marked-frontend-8adc0dffc333b058acf4b590930383466b630e17
+          run-id: '52971549466'
+          name: guestva-marked-frontend-71eb5216f97ecb5f309e08e5cb4c1e581d668d01
           path: inputs/c1-frontend
 
       - name: Verify V1 wire contract layout, C2 #118 inline D/Z3E bridge contract & build PE, providers, and GVA fault probe
@@ -927,15 +927,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52968046489'
-          name: wine-win32u-inline-cd-59b733db90c1ea5000224bce96c025e7f0a2de22
+          run-id: '52970776447'
+          name: wine-win32u-inline-cd-47458904b22f3cf5dd17a9ecbf48d2c053096072
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52967484455'
-          name: guestva-marked-frontend-8adc0dffc333b058acf4b590930383466b630e17
+          run-id: '52971549466'
+          name: guestva-marked-frontend-71eb5216f97ecb5f309e08e5cb4c1e581d668d01
           path: inputs/c1-frontend
 
       - uses: actions/download-artifact@v4
@@ -989,7 +989,7 @@ jobs:
             --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
 
           for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18330652815) + C1 #116 (18330212811) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
+            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18332166783) + C1 #116 (18331974844) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
@@ -1124,7 +1124,7 @@ jobs:
               const fbCreates = (pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.residentInstanceCreates : 0) + (repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.residentInstanceCreates : 0);
               const fbReuses = (pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.residentInstanceReuses : 0) + (repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.residentInstanceReuses : 0) + (cow[a].checkedModeCFallback ? cow[a].checkedModeCFallback.residentInstanceReuses : 0);
               console.log(`Z2_REAL_WINE_PE arm=${a} primary_commits=${pe[a].primaryModule.wasmBlendCommits} fallback_commits=${peFb} live_d_accepted=${pe[a].liveWineModeDAccepted} x86_fb=${pe[a].x86FallbackCalls} ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} page_slice_status=${pe[a].pageSliceStatsStatus} page_slice_hits=${pe[a].pageSliceHits} page_slice_misses=${pe[a].pageSliceMisses} pixel_staging_bytes=${pe[a].pixelStagingBytes} metadata_copy_bytes=${pe[a].metadataCopyBytes} gva_imports=${pe[a].guestAccessImports}`);
-              console.log(`Z2_LIVE_WINE_REPEATED_AB arm=${a} trace=0 qpc_64_ms=${repeatGuest[a].s64.qpc_ms} spd_64=${s64}x qpc_256_ms=${repeatGuest[a].s256.qpc_ms} spd_256=${s256}x host_ms=${repeatAb[a].totalDispatchMs} wasm_ms=${repeatAb[a].wasmOnlyMs} primary_commits=${repeatAb[a].primaryModule.wasmBlendCommits} fallback_commits=${repFb} live_d_accepted=${repeatAb[a].liveWineModeDAccepted} page_slice_status=${repeatAb[a].pageSliceStatsStatus} page_slice_hits=${repeatAb[a].pageSliceHits} page_slice_misses=${repeatAb[a].pageSliceMisses} pixel_staging_bytes=${repeatAb[a].pixelStagingBytes} metadata_copy_bytes=${repeatAb[a].metadataCopyBytes} gva_imports=${repeatAb[a].guestAccessImports} read_hits=${repeatAb[a].inlineReadHits} write_hits=${repeatAb[a].inlineWriteHits} res_creates=${primaryCreates} res_reuses=${primaryReuses} fb_creates=${fbCreates} fb_reuses=${fbReuses}`);
+              console.log(`Z2_LIVE_WINE_REPEATED_AB arm=${a} trace=0 qpc_64_ms=${repeatGuest[a].s64.qpc_ms} spd_64=${s64}x qpc_256_ms=${repeatGuest[a].s256.qpc_ms} spd_256=${s256}x host_ms=${repeatAb[a].totalDispatchMs} wasm_ms=${repeatAb[a].wasmOnlyMs} pf_fast_tlb=${repeatAb[a].preflightFastTlbHits} pf_slow_gva=${repeatAb[a].preflightSlowGvaChecks} primary_commits=${repeatAb[a].primaryModule.wasmBlendCommits} fallback_commits=${repFb} live_d_accepted=${repeatAb[a].liveWineModeDAccepted} page_slice_status=${repeatAb[a].pageSliceStatsStatus} page_slice_hits=${repeatAb[a].pageSliceHits} page_slice_misses=${repeatAb[a].pageSliceMisses} pixel_staging_bytes=${repeatAb[a].pixelStagingBytes} metadata_copy_bytes=${repeatAb[a].metadataCopyBytes} gva_imports=${repeatAb[a].guestAccessImports} read_hits=${repeatAb[a].inlineReadHits} write_hits=${repeatAb[a].inlineWriteHits} res_creates=${primaryCreates} res_reuses=${primaryReuses} fb_creates=${fbCreates} fb_reuses=${fbReuses}`);
               console.log(`Z2_SEPARATE_FORK_COW_PROBE arm=${a} primary_commits=${cow[a].primaryModule.wasmBlendCommits} fallback_commits=${cowFb} live_d_accepted=${cow[a].liveWineModeDAccepted} pf_unwinds=${cow[a].pageFaultUnwinds} same_rip_restarts=${cow[a].sameRipRestarts} x86_fb=${cow[a].x86FallbackCalls} code_flag_violations=${cow[a].codeFlagDirectWriteViolations}`);
             }
             const inlineArmsAccepted =
@@ -1143,10 +1143,10 @@ jobs:
               policy: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18330652815,
+              h3Artifact: 18332166783,
               z3Artifact: 18329645803,
               z3PageSliceStatsArtifact: 18325563472,
-              c1Artifact: 18330212811,
+              c1Artifact: 18331974844,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: inlineArmsAccepted,
               eAutoPhaseAttribution: {
@@ -1216,8 +1216,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '52968046489'
-          name: wine-win32u-inline-cd-59b733db90c1ea5000224bce96c025e7f0a2de22
+          run-id: '52970776447'
+          name: wine-win32u-inline-cd-47458904b22f3cf5dd17a9ecbf48d2c053096072
           path: inputs/h3-inline-cd
 
       - uses: actions/download-artifact@v4
@@ -1354,7 +1354,7 @@ jobs:
               implementation_class: "manual_simd_v128",
               traceInTimedLoop: false,
               c2KernelArtifact: 18316168022,
-              h3Artifact: 18330652815,
+              h3Artifact: 18332166783,
               liveLinuxIntegration: true,
               liveWineModeDAccepted: pe.liveWineModeDAccepted && rep.liveWineModeDAccepted,
               vmHaltTuples: { proton_d_stock: exStock, proton_z3e_v128: exCand },
