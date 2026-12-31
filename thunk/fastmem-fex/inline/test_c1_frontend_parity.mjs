@@ -194,11 +194,11 @@ const statsVec = (inst) => ({
   mru_hits: Number(inst.exports.kwfex_inline_stats(6)),
 });
 
-function setupCase(host, inst) {
+function setupCase(host, inst, { allocate = true } = {}) {
   const vaRoot = 0x80_0000_0000n;
   const vaNext = 0x80_0000_0020n;
   const vaNested = 0x80_0000_0040n;
-  host.mapPage(vaRoot);
+  if (allocate) host.mapPage(vaRoot);
   const b0 = new Uint8Array(24);
   new DataView(b0.buffer).setBigUint64(0, vaNext, true);
   host.writeGuestBytes(vaRoot, b0);
@@ -246,8 +246,8 @@ for (const [label, v, isMem64] of variants) {
   ok(instD.exports.kwfex_inline_layout_info(0) === 1 && instD.exports.kwfex_inline_layout_info(1) === 0,
     `${label}: privateMemIdx=1, backingMemIdx=0`);
 
-  /* Reset memory & rerun warm with 0 C imports! */
-  setupCase(hostD, instD);
+  /* Reseed the SAME mapped frame (keeps TLB warm!) & rerun warm with 0 C imports! */
+  setupCase(hostD, instD, { allocate: false });
   hostD.resetCounters();
   instD.exports.kwfex_inline_reset_stats();
   const retWarm = instD.exports.kwfex_guestva_frontend_case(ctxD.vaRoot, ctxD.privCtx, 1);
@@ -258,6 +258,7 @@ for (const [label, v, isMem64] of variants) {
     `${label}: warm C1 frontend case hits inline D with 0 C imports (got ${JSON.stringify({ warmStats, cCalls: hostD.cCalls })})`);
 
   /* Verify code_flag safety on C1-emitted store! */
+  setupCase(hostD, instD, { allocate: false });
   hostD.markCodePage(ctxD.vaRoot);
   hostD.resetCounters();
   instD.exports.kwfex_inline_reset_stats();

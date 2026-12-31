@@ -1280,8 +1280,16 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, wrapUserEx
 
   const exports = info.exports.map((e) => ({ name: e.name, kind: e.kind, idx: e.kind === 0 ? e.idx + funcShift : e.kind === 2 ? privateMemIdx : e.idx }));
   const outBaseExp = exports.find((e) => e.name === "kwfex_ft_out_base" && e.kind === 0);
-  const shouldWrap = (e) => e.kind === 0 && e.name !== "kwfex_ft_out_base" && e.name !== "kwfex_ft_out_cap" &&
-    !e.name.startsWith("kwfex_guestva_") && !e.name.startsWith("kwfex_inline_") && (e.name.startsWith("kwfex_ft_") || wrapUserExports);
+  const reservedExports = new Set([
+    "kwfex_ft_out_base",
+    "kwfex_ft_out_cap",
+    "kwfex_guestva_reset_fault",
+    "kwfex_guestva_fault_code",
+    "kwfex_inline_reset_stats",
+    "kwfex_inline_stats",
+    "kwfex_inline_layout_info",
+  ]);
+  const shouldWrap = (e) => e.kind === 0 && !reservedExports.has(e.name) && (e.name.startsWith("kwfex_ft_") || wrapUserExports);
 
   for (const e of exports) {
     if (!shouldWrap(e)) continue;
