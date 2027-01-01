@@ -186,10 +186,15 @@ try {
     await runCmd("umount /opt/wine/wow64/lib/wine/x86_64-unix/win32u.so || true", { user: "root", timeout: 30 }).catch(() => {});
   }
   vm.write("\nsudo poweroff\n");
-  const exitTuple = await Promise.race([
-    vm.exited.then((res) => res),
-    new Promise((res) => setTimeout(() => res({ code: "timeout", kind: "timeout", reason: "poweroff-timeout" }), 120_000)),
-  ]);
+  let poweroffTimer, exitTuple;
+  try {
+    exitTuple = await Promise.race([
+      vm.exited.then((res) => res),
+      new Promise((res) => { poweroffTimer = setTimeout(() => res({ code: "timeout", kind: "timeout", reason: "poweroff-timeout" }), 120_000); }),
+    ]);
+  } finally {
+    clearTimeout(poweroffTimer);
+  }
   writeFileSync(join(outDir, `${arm}-exit.json`), `${JSON.stringify(exitTuple, null, 2)}\n`);
   writeFileSync(join(outDir, `${arm}-console.log`), consoleOut);
   rmSync(modeData, { force: true });
