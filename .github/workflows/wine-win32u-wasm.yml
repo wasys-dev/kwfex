@@ -2936,6 +2936,7 @@ jobs:
                   else:
                       assert len(commits) == 6 and item["requestCount"] == 2
                       assert item["batches"] == 2 and item["pixelOps"] == [3, 3]
+                      assert item["pixelCalls"] == 1, item
                   assert item["c1Sha256"] == "b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23"
                   commits.append(item)
               if "KDF1_LIVE_PF " in line:

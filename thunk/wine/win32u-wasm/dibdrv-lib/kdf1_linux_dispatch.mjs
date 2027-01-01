@@ -12,6 +12,7 @@ const INVALID = 2n;
 const INTERNAL = 4n;
 const MAX_BATCHES = 4096;
 const MAX_REQUESTS = 256;
+const MAX_KPF1_RECTS = 256; // C1's atomic multi-rect limit.
 const BLEND_FIELDS = ["driverOp", "dstVa", "srcVa", "w", "h", "stride", "constAlpha", "alphaFormat"];
 
 class InvalidRequest extends Error {}
@@ -158,6 +159,45 @@ function decodePlan(plan, ctx) {
     rects.push({ l, t, r, b });
   }
   return { ...plan, op, dst, src, dx, dy, rects, dv };
+}
+
+// Coalesce only a complete batch. C1's pinned M1 blend entry copies the
+// rectangle list and preflights every rectangle's dst write/read and src read
+// before calling the Wine multi-rect primitive. Keep the original plans for
+// attribution and for the existing cross-call preflight when fusion is unsafe.
+function mergeDisjointBlendPlans(plans, ctx) {
+  if (plans.length < 2) return null;
+  const first = plans[0];
+  const rects = [];
+  let count = 0;
+  for (const plan of plans) {
+    if (plan.op !== 3 || !plan.src || plan.dx !== 0 || plan.dy !== 0 ||
+        plan.rects.length !== plan.numRects || plan.reqBytes.length !== first.reqBytes.length ||
+        count + plan.numRects > MAX_KPF1_RECTS) return null;
+    // Only num_rects may differ. rects_va is zero in every decoded plan.
+    for (let i = 0; i < plan.reqBytes.length; ++i) {
+      if (i >= 16 && i < 20) continue;
+      if (plan.reqBytes[i] !== first.reqBytes[i]) return null;
+    }
+    for (const rect of plan.rects) {
+      for (const other of rects) {
+        if (rect.l < other.r && other.l < rect.r &&
+            rect.t < other.b && other.t < rect.b) return null;
+      }
+      rects.push(rect);
+    }
+    count += plan.numRects;
+  }
+  const reqBytes = new Uint8Array(first.reqBytes);
+  const dv = new DataView(reqBytes.buffer);
+  dv.setUint32(16, count, true);
+  const rectsBytes = new Uint8Array(count * 16);
+  let offset = 0;
+  for (const plan of plans) {
+    rectsBytes.set(plan.rectsBytes, offset);
+    offset += plan.rectsBytes.length;
+  }
+  return decodePlan({ reqBytes, rectsBytes, numRects: count }, ctx);
 }
 
 // Probe each page with the existing checked MM interface. Read probes discard
@@ -327,14 +367,19 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
           }
         }
       }
+      const merged = ctx.grouped ? mergeDisjointBlendPlans(plans, ctx) : null;
+      const pixelPlans = merged ? [merged] : plans;
+      // A fused call has C1's whole-request preflight, just like a single
+      // original KPF1 call. A rejected page can be retried by the guest.
+      ctx.atomicC1 = !!merged;
       if (ctx.grouped || plans.length > 1) {
         // A single KPF1 call already checks the entire set of rectangles in
         // Wasm before drawing. Only cross-batch replay needs a host preflight.
-        const bytes = plans.reduce((max, p) => Math.max(max, p.rectsBytes.length), 0);
+        const bytes = pixelPlans.reduce((max, p) => Math.max(max, p.rectsBytes.length), 0);
         preflightScratch(ctx, bytes);
-        probePlans(ctx, plans);
+        if (!merged) probePlans(ctx, plans);
       }
-      for (const plan of plans) {
+      for (const plan of pixelPlans) {
         requireClean(ctx);
         writeRects(ctx, plan);
         requireClean(ctx);
@@ -349,7 +394,8 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         const { driverOp, constAlpha, alphaFormat } = requestInfo;
         const blend = driverOp === KDF1_OPS.ALPHABLEND;
         log("KDF1_LIVE_COMMIT", {
-          requestVa: `0x${request.toString(16)}`, requestCount, batches: ctx.completed,
+          requestVa: `0x${request.toString(16)}`, requestCount, batches: plans.length,
+          pixelCalls: ctx.completed,
           scratchVa: `0x${scratch.toString(16)}`,
           pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
           driverOp, pixelOps: plans.map((plan) => plan.op),
@@ -365,10 +411,10 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
           phase: err.phase, faultVa: `0x${err.va.toString(16)}`,
           access: err.access === 0 ? "read" : "write", mmStatus: err.status,
         });
-        // Grouped operations preflight every page before the first pixel. A
-        // fault from inside their first pixel call may follow a partial store;
-        // never restart it. A single call retains C1's atomic preflight contract.
-        if (ctx.completed === 0 && (!ctx.grouped || !ctx.pixelStarted)) return FAULT;
+        // A fused call and an original single call both have C1's whole-call
+        // preflight. Separate grouped calls may already have stored pixels
+        // when a fault occurs inside a call; never restart those.
+        if (ctx.completed === 0 && (!ctx.grouped || !ctx.pixelStarted || ctx.atomicC1)) return FAULT;
         if (log) log("KDF1_LIVE_ERROR", {
           reason: ctx.completed ? "fault_after_commit" : "fault_during_pixel", completed: ctx.completed,
         });
