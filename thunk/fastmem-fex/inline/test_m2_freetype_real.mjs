@@ -799,7 +799,41 @@ if (w64Path) {
     ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === 0,
       "wasm64 seq initial publish_full_x86_slot('A') ok");
     const seqSlotVa = Buffer.from(readFn(VA_C + 208n, 8)).readBigUInt64LE(0);
+    const seqFaceVa = Buffer.from(readFn(VA_C + 200n, 8)).readBigUInt64LE(0);
     ok(inSeq(seqSlotVa), "wasm64 seq slot_va inside seq arena");
+    const faceBytes = () => Buffer.from(readFn(seqFaceVa, abi.sizeof_FT_FaceRec));
+    const faceBefore = faceBytes();
+    const famVa = faceBefore.readBigUInt64LE(abi.off_face_family_name);
+    const styVa = faceBefore.readBigUInt64LE(abi.off_face_style_name);
+    const slotBefore = Buffer.from(readFn(seqSlotVa, abi.sizeof_FT_GlyphSlotRec));
+    const usedBefore = w64Ex.m2r_lmm_arena_used(), writesBefore = w64Writes;
+    roPages.add(seqSlotVa & ~PAGE_MASK);
+    ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 103, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === -5,
+      "wasm64 repeated full publication rejects protected slot");
+    roPages.delete(seqSlotVa & ~PAGE_MASK);
+    ok(w64Writes === writesBefore && w64Ex.m2r_lmm_arena_used() === usedBefore &&
+       faceBytes().equals(faceBefore) && Buffer.from(readFn(seqSlotVa, abi.sizeof_FT_GlyphSlotRec)).equals(slotBefore),
+      "wasm64 failed full publication leaves face, slot and cursor unchanged");
+    const assertStable = () => {
+      const b = faceBytes();
+      ok(Buffer.from(readFn(VA_C + 200n, 8)).readBigUInt64LE(0) === seqFaceVa &&
+         Buffer.from(readFn(VA_C + 208n, 8)).readBigUInt64LE(0) === seqSlotVa &&
+         b.readBigUInt64LE(abi.off_face_family_name) === famVa &&
+         b.readBigUInt64LE(abi.off_face_style_name) === styVa,
+        "wasm64 full face, slot and strings retain their addresses");
+    };
+    ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 103, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === 0,
+      "wasm64 republish full glyph in same arena");
+    assertStable();
+    const VA_ALT = 0x80_a810_0000n;
+    mapRange(VA_ALT, 65536);
+    ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 65, VA_ALT, 65536, VA_C + 200n, VA_C + 208n) === 0 &&
+       Buffer.from(readFn(VA_C + 200n, 8)).readBigUInt64LE(0) >= VA_ALT &&
+       Buffer.from(readFn(VA_C + 200n, 8)).readBigUInt64LE(0) < VA_ALT + 65536n,
+      "wasm64 alternate arena gets a separately authorized full face");
+    ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === 0,
+      "wasm64 return to original arena");
+    assertStable();
     const slA = readSlotBmp(seqSlotVa);
     const lenA = slA.rows * Math.abs(slA.pitch);
     const bmpSnapA = Buffer.from(readFn(slA.buffer, lenA));
