@@ -93,6 +93,27 @@ HGDIOBJ GetStockObject(INT obj) {
   return 0;
 }
 
+/* Silent Wine debug-channel sinks ONLY (all real Win32u GDI/NT callbacks remain trapped!). */
+unsigned char __cdecl __wine_dbg_get_channel_flags(struct __wine_debug_channel *channel) {
+  (void)channel;
+  return 0;
+}
+
+int __cdecl __wine_dbg_header(enum __wine_debug_class cls, struct __wine_debug_channel *channel,
+                              const char *function) {
+  (void)cls; (void)channel; (void)function;
+  return -1; /* skips wine_dbg_vprintf cleanly */
+}
+
+int __cdecl __wine_dbg_output(const char *str) {
+  (void)str;
+  return 0;
+}
+
+const char *__cdecl __wine_dbg_strdup(const char *str) {
+  return str;
+}
+
 void free_heap_bits(struct gdi_image_bits *bits) {
   if (bits && bits->is_copy) __builtin_trap();
 }
