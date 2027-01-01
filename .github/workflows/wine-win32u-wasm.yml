@@ -410,7 +410,8 @@ jobs:
           size_t strlen(const char *); int strcmp(const char *, const char *);
           int strncmp(const char *, const char *, size_t);
           char *strcpy(char *, const char *); char *strncpy(char *, const char *, size_t);
-          char *strchr(const char *, int);
+          char *strcat(char *, const char *); char *strncat(char *, const char *, size_t);
+          char *strchr(const char *, int); char *strrchr(const char *, int); char *strstr(const char *, const char *);
           H
           cat > "$W64_INC/stdio.h" <<'H'
           #pragma once
@@ -432,7 +433,15 @@ jobs:
           H
           cat > "$W64_INC/ctype.h" <<'H'
           #pragma once
-          int isdigit(int); int isalpha(int); int isspace(int); int tolower(int); int toupper(int);
+          int isdigit(int); int isalpha(int); int isalnum(int); int isxdigit(int);
+          int isspace(int); int isprint(int); int islower(int); int isupper(int);
+          int tolower(int); int toupper(int);
+          H
+          cat > "$W64_INC/time.h" <<'H'
+          #pragma once
+          typedef long time_t;
+          struct timespec { time_t tv_sec; long tv_nsec; };
+          struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
           H
           cat > "$W64_INC/sys/types.h" <<'H'
           #pragma once
@@ -449,7 +458,7 @@ jobs:
           int pthread_mutex_unlock(pthread_mutex_t *);
           H
           clang-22 --target=wasm64-unknown-unknown -std=gnu11 -O2 -ffreestanding \
-            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -DKWFEX_CHECK_WASM64_EXACT \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -DKWFEX_CHECK_WASM64_EXACT \
             -I"$RUNNER_TEMP" -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$W64_INC" \
             -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" \
             -c "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" -o "$RUNNER_TEMP/dibdrv_lp64_abi_check_wasm64.o"
@@ -460,7 +469,7 @@ jobs:
           echo "DIBDRV_WASM64_LP64_ABI_OK=1"
           # Non-fatal diagnostic probe of unmodified primitives.c under wasm64 LP64!
           if clang-22 --target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=10 \
-            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
             -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics \
             -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$W64_INC" \
             -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" \
