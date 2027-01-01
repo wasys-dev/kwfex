@@ -84,7 +84,9 @@ function buildBuckets(entry, stats) {
 function subsystemBreakdown(workloadKey, g) {
   const keys = workloadKey === "desktop_doc_app"
     ? ["archive_inflate_ms", "image_decode_blit_ms", "text_and_ui_ms", "scroll_composite_ms", "hash_verify_ms"]
-    : ["physics_ai_ms", "tilemap_bg_ms", "sprite_blend_ms", "hud_text_ms", "present_ms"];
+    : workloadKey === "game2d_loop_app"
+      ? ["physics_ai_ms", "tilemap_bg_ms", "sprite_blend_ms", "hud_text_ms", "present_ms"]
+      : ["png_decode_ms", "sprite_blit_ms", "ui_overlay_alpha_ms", "text_labels_ms", "hash_verify_ms"];
   const total = Number(g.total_workload_ms);
   const items = keys.map((k) => {
     const ms = Number(g[k] ?? 0);
@@ -124,9 +126,12 @@ const report = {
   workloads: {},
 };
 
-for (const wKey of ["desktop_doc_app", "game2d_loop_app"]) {
+for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
   const bEntry = baseRaw.workloads[wKey];
-  if (!bEntry) throw new Error(`missing workload ${wKey} in ${baselineArm}`);
+  if (!bEntry) {
+    if (wKey === "asset_pack_app") continue;
+    throw new Error(`missing workload ${wKey} in ${baselineArm}`);
+  }
   const bStats = readJsonIfExists(join(outDir, `${baselineArm}-${wKey}-stats.json`));
   const bBuckets = buildBuckets(bEntry, bStats);
   const bSubs = subsystemBreakdown(wKey, bEntry.guest_result);
@@ -151,6 +156,8 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app"]) {
     parityOk = bEntry.guest_result.final_fb_sha256 === cEntry.guest_result.final_fb_sha256;
     if (wKey === "desktop_doc_app") {
       parityOk = parityOk && (bEntry.guest_result.payload_sha256 === cEntry.guest_result.payload_sha256);
+    } else if (wKey === "asset_pack_app") {
+      parityOk = parityOk && (bEntry.guest_result.asset_sha256 === cEntry.guest_result.asset_sha256);
     } else {
       parityOk = parityOk && (bEntry.guest_result.checksum_state === cEntry.guest_result.checksum_state);
     }

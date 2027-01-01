@@ -25,13 +25,15 @@ const workDir = resolve(opt("--work"));
 const outDir = resolve(opt("--out"));
 const docPe = resolve(opt("--doc-pe"));
 const gamePe = resolve(opt("--game-pe"));
+const assetPe = opt("--asset-pe") ? resolve(opt("--asset-pe")) : null;
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
 const coarsePipelineWasm = opt("--coarse-pipeline-wasm") ? resolve(opt("--coarse-pipeline-wasm")) : null;
-const coarsePipelineKind = opt("--coarse-pipeline-kind", null); // "ktx1" | "kad1" | "ktx1+kad1" (PR #121 slot)
+const coarsePipelineKind = opt("--coarse-pipeline-kind", null); // "ktx1" | "kad1" | "kbt1" | combos (PR #121 slot)
 const timeoutSecs = Number(opt("--timeout", "360"));
 
-if (coarsePipelineKind !== null && !["ktx1", "kad1", "ktx1+kad1"].includes(coarsePipelineKind)) {
+const validCoarseKinds = ["ktx1", "kad1", "kbt1", "ktx1+kad1", "ktx1+kad1+kbt1"];
+if (coarsePipelineKind !== null && !validCoarseKinds.includes(coarsePipelineKind)) {
   throw new Error(`invalid --coarse-pipeline-kind: ${coarsePipelineKind}`);
 }
 if (coarsePipelineWasm) {
@@ -71,6 +73,7 @@ const cpAsset = (src, dst) => {
 };
 cpAsset(docPe, "desktop_doc_app.exe");
 cpAsset(gamePe, "game2d_loop_app.exe");
+if (assetPe) cpAsset(assetPe, "asset_pack_app.exe");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
 
@@ -162,6 +165,9 @@ try {
     { key: "desktop_doc_app", exe: "desktop_doc_app.exe", initMarker: "REAL_APP_DOC_INIT_ONLY=PASS", resPrefix: "REAL_APP_DOC_RESULT " },
     { key: "game2d_loop_app", exe: "game2d_loop_app.exe", initMarker: "REAL_APP_GAME2D_INIT_ONLY=PASS", resPrefix: "REAL_APP_GAME2D_RESULT " },
   ];
+  if (assetPe) {
+    jobs.push({ key: "asset_pack_app", exe: "asset_pack_app.exe", initMarker: "REAL_APP_ASSET_INIT_ONLY=PASS", resPrefix: "REAL_APP_ASSET_RESULT " });
+  }
 
   // Ensure wineprefix exists and warm wineserver once
   const prefixPrep = await runCmd([
