@@ -185,19 +185,21 @@ function compare(get) {
   return { sha256: stock.dst_sha256, stockMs: stock.qpc_ms, stockSamplesMs: stock.samples, ms, samplesMs,
     baselineOverCopyRunsAB: ms.kpf1_a / ms.copyruns_a,
     baselineOverCopyRunsBA: ms.kpf1_b / ms.copyruns_b,
+    stockOverBaselineAB: stock.qpc_ms / ms.kpf1_a,
+    stockOverBaselineBA: stock.qpc_ms / ms.kpf1_b,
     stockOverCopyRunsAB: stock.qpc_ms / ms.copyruns_a,
     stockOverCopyRunsBA: stock.qpc_ms / ms.copyruns_b };
 }
 
 const rows = keys.map(key => ({ key, ...compare(r => r.rows.get(key)) }));
 const atlasRows = atlasOps.map(op => ({ op, ...compare(r => r.atlas.get(op)) }));
-function sliceComparison(size, baseline, candidate, requireReduction) {
-  const b = evidence[baseline].sidecar.overlap[size], c = evidence[candidate].sidecar.overlap[size];
+function sliceComparison(kind, size, baseline, candidate) {
+  const b = evidence[baseline].sidecar[kind][size], c = evidence[candidate].sidecar[kind][size];
   assert.equal(b.requests, c.requests, size + " unmatched request coverage");
   const bs = BigInt(b.hits) + BigInt(b.misses), cs = BigInt(c.hits) + BigInt(c.misses);
-  if (requireReduction) {
-    assert(BigInt(c.hits) < BigInt(b.hits) && cs < bs,
-      size + " " + baseline + "/" + candidate + " did not reduce slice lookups per request");
+  if (kind === "overlap") {
+    assert(cs < bs, size + " " + baseline + "/" + candidate + " did not reduce slice lookups per request");
+    if (size === "60x60") assert(BigInt(c.hits) < BigInt(b.hits), size + " slice hits did not decrease");
   }
   const perRequest = (v) => ({
     hits: Number(v.hits) / v.requests, misses: Number(v.misses) / v.requests,
@@ -205,22 +207,32 @@ function sliceComparison(size, baseline, candidate, requireReduction) {
     writePermissionProbes: Number(v.writePermissionProbes) / v.requests,
     rawReadCalls: Number(v.rawReadCalls) / v.requests,
   });
-  return { baseline: perRequest(b), candidate: perRequest(c) };
+  return { baseline: perRequest(b), candidate: perRequest(c),
+    fewerSlicesPerRequest: Number(bs - cs) / b.requests };
 }
 const overlapRows = rows.filter(r => r.key.startsWith("vtable_copy_rect_32_overlap/")).map(r => {
   // The PE labels the DIB size; the paired scrolls actually copy (W-4)x(H-4).
   const small = r.key.endsWith("/64x64"), size = small ? "60x60" : "252x252";
-  return { ...r, actualRect: size, role: small ? "primary" : "external-size control",
+  return { ...r, actualRect: size, role: small ? "small overlap target" : "large overlap target",
     sliceLookupsPerRequest: {
-      AB: sliceComparison(size, "kpf1_a", "copyruns_a", small),
-      BA: sliceComparison(size, "kpf1_b", "copyruns_b", small),
+      AB: sliceComparison("overlap", size, "kpf1_a", "copyruns_a"),
+      BA: sliceComparison("overlap", size, "kpf1_b", "copyruns_b"),
     },
     slowdowns: [r.baselineOverCopyRunsAB < 1 ? "AB" : null,
       r.baselineOverCopyRunsBA < 1 ? "BA" : null].filter(Boolean) };
 });
 assert.equal(overlapRows.length, 2);
+const disjointRows = rows.filter(r => r.key.startsWith("vtable_copy_rect_32_disjoint/")).map(r => {
+  const size = r.key.endsWith("/64x64") ? "64x64" : "256x256";
+  return { ...r, actualRect: size, role: "unoptimized disjoint control",
+    sliceLookupsPerRequest: {
+      AB: sliceComparison("disjoint", size, "kpf1_a", "copyruns_a"),
+      BA: sliceComparison("disjoint", size, "kpf1_b", "copyruns_b"),
+    } };
+});
+assert.equal(disjointRows.length, 2);
 console.error("WINE_COPY_RUNS_OVERLAP", JSON.stringify(overlapRows));
 console.log(JSON.stringify({
   scope: "Wine PE KPF1 route; QPC milliseconds, four batches of 16 after four paired scroll warmups. Ratios are baseline / candidate. Sidecars count combined Wasm preflight and pixel slice lookups per request, separately from QPC; they do not measure elapsed time or physical TLB misses.",
-  halts, modules, evidence, rows, atlasRows, overlapRows,
+  halts, modules, evidence, rows, atlasRows, overlapRows, disjointRows,
 }));

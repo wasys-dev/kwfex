@@ -2395,8 +2395,8 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53198419886'
-          name: guestva-marked-frontend-187badd7f37c493519f4b364f79a629279656819
+          run-id: '53199437182'
+          name: guestva-marked-frontend-f941438ab2d4e713f3360bb063f4a7eeb400b365
           path: inputs/c1-copy
       - name: Compare primitive, replay, direct, captured and linked Wasm plans with the same Wine overlay
         timeout-minutes: 36
@@ -2407,11 +2407,11 @@ jobs:
           candidate=wine-m1-vtable-auto-simd-up64-wp-copy-runs.wasm
           manifest=inputs/c1-copy/wine-m1-vtable-live-copy-runs-manifest.json
           cmp "inputs/c1-local/$base" "inputs/c1-copy/$base"
-          echo "29317b4a3416d07842288a4e4f966062a9359900b10249cb62708b3739b3a673  inputs/c1-copy/$candidate" | sha256sum -c -
+          echo "2d6a79173ebc8bb440ad872868892a702706a48b839e2490b8fa75605e92adf3  inputs/c1-copy/$candidate" | sha256sum -c -
           jq -e --arg base "$base" --arg candidate "$candidate" '
             .schema == "kwfex.c1.wine-m1-vtable-live-copy-runs.v1" and
             .preflightProfile == "up-copy-runs" and
-            .c1CheckoutCommit == "187badd7f37c493519f4b364f79a629279656819" and
+            .c1CheckoutCommit == "f941438ab2d4e713f3360bb063f4a7eeb400b365" and
             .modules.up64.baselineFile == $base and .modules.up64.file == $candidate and
             .modules.up64.baselineSha256 != .modules.up64.sha256 and
             (.modules.up64.sha256 | test("^[0-9a-f]{64}$")) and
