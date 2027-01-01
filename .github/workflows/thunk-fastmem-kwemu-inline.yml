@@ -1134,11 +1134,13 @@ jobs:
             > results/m2-freetype-live-sha256.txt
       - name: Compare stock x86 and both Wasm FT_Load_Char routes in Linux without per-call logs
         if: ${{ !cancelled() && steps.live_kernel.outcome == 'success' && steps.freetype_build.outcome == 'success' }}
-        timeout-minutes: 30
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           failed=0
-          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk; do
+          boot_ft() {
+            local stem=$1 image log
+            local -a args
             image="${stem%-ba}"
             log="results/bench-ft-$stem.log"
             args=()
@@ -1153,7 +1155,10 @@ jobs:
               --kernel "$OUT/up/kernel64.wasm" --cpus 1 --initrd "$RUNNER_TEMP/bench-ft-$image.cpio" \
               --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
               </dev/null >"$log" 2>&1 || { tail -n 40 "$log"; failed=1; }
-            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
+            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
+          }
+          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk; do
+            boot_ft "$stem"
           done
           for client in bench file example outline dso exec; do
             report="$client"
@@ -1163,6 +1168,25 @@ jobs:
             node "thunk/fastmem-fex/kwemu-inline/verify_m2_$verifier.mjs" "$client" \
               | tee "results/bench-ft-$report.json" || failed=1
           done
+          # Exercise real OpenType shaping without changing either the renderer
+          # or the shaping executable between providers. Keep the earlier
+          # comparisons observable even on a dependency or link failure here.
+          ft_dir=thunk/fastmem-fex/kwemu-inline
+          dso="$RUNNER_TEMP/ft-dso"
+          bash "$ft_dir/build_m2_harfbuzz.sh" "$RUNNER_TEMP/m2-ft-src/freetype-2.13.3" "$dso" "$RUNNER_TEMP/ft-hb"
+          install -m755 "$RUNNER_TEMP/ft-hb/hb-client" "$dso/runtime/init"
+          rm "$dso/runtime/example1"
+          (cd "$dso/runtime" && sha256sum init DejaVuSans.ttf) > results/ft-hb-inputs.txt
+          for arm in stock thunk; do
+            install -m755 "$dso/$arm/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
+            (cd "$dso/runtime" && sha256sum -c "$GITHUB_WORKSPACE/results/ft-hb-inputs.txt" >&2 &&
+              fakeroot bash -euo pipefail -c '
+                mknod -m 600 dev/console c 5 1
+                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+              ' > "$RUNNER_TEMP/bench-ft-hb-$arm.cpio")
+            boot_ft "hb-$arm"
+          done
+          node "$ft_dir/verify_m2_hb.mjs" | tee results/bench-ft-hb.json || failed=1
           exit "$failed"
       - uses: actions/upload-artifact@v4
         if: always()
