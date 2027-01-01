@@ -1,0 +1,28 @@
+--- a/dlls/win32u/dibdrv/dc.c
++++ b/dlls/win32u/dibdrv/dc.c
+@@ -27,5 +27,6 @@
+ #include "ntgdi_private.h"
+ #include "dibdrv.h"
++#include "kwfex_kdf1_driver.h"
+
+ #include "wine/unixlib.h"
+ #include "wine/wgl.h"
+@@ -400,6 +401,6 @@ const struct gdi_dc_funcs dib_driver =
+     NULL,                               /* pAbortDoc */
+     NULL,                               /* pAbortPath */
+-    dibdrv_AlphaBlend,                  /* pAlphaBlend */
++    kwfex_kdf1_alpha_blend,             /* pAlphaBlend */
+     NULL,                               /* pAngleArc */
+     dibdrv_Arc,                         /* pArc */
+     dibdrv_ArcTo,                       /* pArcTo */
+@@ -479,9 +480,9 @@ const struct gdi_dc_funcs dib_driver =
+     dibdrv_SetPixel,                    /* pSetPixel */
+     NULL,                               /* pSetTextColor */
+     NULL,                               /* pStartDoc */
+     NULL,                               /* pStartPage */
+-    dibdrv_StretchBlt,                  /* pStretchBlt */
++    kwfex_kdf1_stretch_blt,             /* pStretchBlt */
+     NULL,                               /* pStretchDIBits */
+     dibdrv_StrokeAndFillPath,           /* pStrokeAndFillPath */
+     dibdrv_StrokePath,                  /* pStrokePath */
+     NULL,                               /* pUnrealizePalette */

@@ -1,0 +1,3068 @@
+# SPDX-License-Identifier: MIT
+# Real x86-64 Wine 11.0 (db11d0fe / Kron4ek wow64) win32u DIB AlphaBlend:
+#   1. Contract & PE + ABI 10 provider + negative-safety probe build
+#   2. Host Wine 11.0 5-way live parity (regression gate)
+#   3. REAL unkernel ABI 10 UP64 Linux 3-mode live parity (#91 wow64 bundle 18270370386
+#      + #86 stock kernel64 18250663215 + isolated kwfex_wine_gva_* MM overlay +
+#      frozen H3 #111 18291548083 Stage 1 Mixed & honest Stage 2 FastMem eligibility probe)
+# Path-filtered pull_request + workflow_dispatch ONLY (no feature-branch push trigger).
+name: Z2 Wine 11 win32u AlphaBlend live trace & hook
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/wine/win32u-thunk/**'
+      - 'test/wine-win32u-live/**'
+      - '.github/workflows/wine-win32u-live.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  contract-and-pe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Download pinned H3 #111 @ 96af5e35 Wine 11.0 inline C/D/Z3E/Z3E_WP/Z3E_V128_WP + 66 opcodes (18370094464, extract=0/replace=0)
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53063478751'
+          name: wine-win32u-inline-cd-9a3154679e28e3bc96b4b2e9936348f4df4ccda6
+          path: inputs/h3-inline-cd
+
+      - name: Download pinned C1 #116 @ f6ac91e3 LLVM auto-hoisted 12/12 + 16-page span carry + fused atomic (18358149315, extract=0/replace=0)
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53037290213'
+          name: guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec
+          path: inputs/c1-frontend
+
+      - name: Verify V1 wire contract layout, C2 #118 inline D/Z3E bridge contract & build PE, providers, and GVA fault probe
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends \
+            gcc clang g++-mingw-w64-x86-64-posix
+          node --check test/wine-win32u-live/resident_wasm_server.mjs
+          node --check test/wine-win32u-live/abi10_host_bridge.mjs
+          node --check test/wine-win32u-live/run_abi10_up64.mjs
+          node --check test/wine-win32u-live/ge_proton_wasm_host.mjs
+          node --check test/wine-win32u-live/run_proton_ge11_20.mjs
+          node --check test/wine-win32u-live/abi10_inline_d_bridge.mjs
+          node --check test/wine-win32u-live/run_abi10_matrix_9arm.mjs
+          node --check test/wine-win32u-live/test_inline_d_bridge_contract.mjs
+          node --check test/wine-win32u-live/abi10_c2_wine_preload.mjs
+          node --check test/wine-win32u-live/run_live_wine_c2.mjs
+          node --check test/wine-win32u-live/run_proton_ge11_20_mode_d.mjs
+          node --check test/wine-win32u-live/abi10_multiop_dispatcher.mjs
+          node --check test/wine-win32u-live/abi10_multiop_preload.mjs
+          node --check test/wine-win32u-live/run_live_multiop_c2.mjs
+          node --check test/wine-win32u-live/abi10_vtable_m1_preload.mjs
+          node --check test/wine-win32u-live/run_live_vtable_m1_c2.mjs
+          node test/wine-win32u-live/test_inline_d_bridge_contract.mjs inputs/h3-inline-cd inputs/c1-frontend
+          bash -n thunk/wine/win32u-thunk/wasm-ld-wine-export-wrapper.sh
+          python3 -m py_compile thunk/wine/win32u-thunk/abi10_overlay.py
+          gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -I thunk/wine/win32u-thunk \
+            test/wine-win32u-live/contract_check.c -o /tmp/cc_gcc
+          /tmp/cc_gcc
+          clang -std=c11 -Wall -Wextra -Werror -Wpedantic -I thunk/wine/win32u-thunk \
+            test/wine-win32u-live/contract_check.c -o /tmp/cc_clang
+          /tmp/cc_clang
+          mkdir -p out/pe
+          CXX=x86_64-w64-mingw32-gcc-posix
+          command -v "$CXX" >/dev/null || CXX=x86_64-w64-mingw32-gcc
+          "$CXX" -std=c11 -O2 -Wall -Wextra -s -static \
+            -o out/pe/alphablend_probe.exe test/wine-win32u-live/alphablend_probe.c \
+            -lmsimg32 -lgdi32 -luser32
+          "$CXX" -std=c11 -O2 -Wall -Wextra -s -static \
+            -o out/pe/alphablend_repeat_probe.exe test/wine-win32u-live/alphablend_repeat_probe.c \
+            -lmsimg32 -lgdi32 -luser32
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/libkwfex_wine_blend_provider.so \
+            thunk/wine/win32u-thunk/win32u_blend_provider.c -lpthread
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/libkwfex_wine_blend_abi10_provider.so \
+            thunk/wine/win32u-thunk/win32u_blend_abi10_provider.c
+          gcc -std=c11 -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/gva_fault_probe \
+            test/wine-win32u-live/gva_fault_probe.c
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/libkwfex_wine_blend_c2_provider.so \
+            thunk/wine/win32u-thunk/wine_c2_abi10_provider.c
+          gcc -std=c11 -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/wine_cow_fork_probe \
+            test/wine-win32u-live/wine_cow_fork_probe.c \
+            thunk/wine/win32u-thunk/wine_c2_abi10_provider.c
+          "$CXX" -std=c11 -O2 -Wall -Wextra -s -static \
+            -o out/pe/gdi_multiop_repeat_probe.exe test/wine-win32u-live/gdi_multiop_repeat_probe.c \
+            -lmsimg32 -lgdi32 -luser32
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/libkwfex_wine_multiop_c2_provider.so \
+            thunk/wine/win32u-thunk/wine_c2_multiop_provider.c
+          gcc -std=c11 -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/wine_multiop_cow_fork_probe \
+            test/wine-win32u-live/wine_multiop_cow_fork_probe.c \
+            thunk/wine/win32u-thunk/wine_c2_multiop_provider.c
+          "$CXX" -std=c11 -O2 -Wall -Wextra -s -static \
+            -o out/pe/gdi_vtable_m1_probe.exe test/wine-win32u-live/gdi_vtable_m1_probe.c \
+            -lmsimg32 -lgdi32 -luser32
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/libkwfex_wine_vtable_c2_provider.so \
+            thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
+          gcc -std=c11 -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-thunk \
+            -o out/pe/wine_vtable_m1_cow_fork_probe \
+            test/wine-win32u-live/wine_vtable_m1_cow_fork_probe.c \
+            thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
+          file out/pe/*
+          sha256sum out/pe/* | tee out/pe/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: out/pe
+          retention-days: 14
+          if-no-files-found: error
+
+  wine11-live-trace:
+    needs: contract-and-pe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+      WINE_WOW64_SHA256: 39574efa1132c3ca0d5c77dd2eddbe4a49cca0d6cc2c290ff4924493a1c40314
+      WINE_WOW64_URL: https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/wine-11.0-amd64-wow64.tar.xz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: out/pe
+
+      - name: Download pinned H3 #111 Stage 1 + Stage 2 resident Wasm artifact (18296248730)
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52885294758
+          name: wine-win32u-alphablend-wasm-3ca22a45b0e9bbcaf1d3ac234db723fffc6c7d2f
+          path: out/h3-wasm
+
+      - name: Fetch pinned Kron4ek Wine 11.0 wow64 (matching unkernel 242405bb pins.sh)
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            curl xz-utils binutils xvfb xauth libfreetype6 libfontconfig1
+          mkdir -p out/wine-wow64 out/evidence
+          curl -fsSL -o /tmp/wine-11.0-wow64.tar.xz "$WINE_WOW64_URL"
+          echo "$WINE_WOW64_SHA256  /tmp/wine-11.0-wow64.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/wine-11.0-wow64.tar.xz --strip-components=1 -C out/wine-wow64
+          rm -f /tmp/wine-11.0-wow64.tar.xz
+          STOCK_SO="out/wine-wow64/lib/wine/x86_64-unix/win32u.so"
+          {
+            echo "=== STOCK win32u.so ==="
+            sha256sum "$STOCK_SO"
+            file "$STOCK_SO"
+            readelf -d "$STOCK_SO" | grep -E "NEEDED|SONAME"
+          } | tee out/evidence/win32u-stock-meta.txt
+
+      - name: Run unchanged AlphaBlend PE on STOCK Wine 11.0 wow64 (baseline)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          export WINEPREFIX="$RUNNER_TEMP/wpfx-stock"
+          export WINEDEBUG=-all
+          export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+          xvpid=$!
+          trap 'out/wine-wow64/bin/wineserver -k 2>/dev/null || true; kill $xvpid 2>/dev/null || true' EXIT
+          sleep 1
+          timeout 120 out/wine-wow64/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/stock-stdout.txt 2> out/evidence/stock-stderr.txt
+          cat out/evidence/stock-stdout.txt
+          grep -q "Z2_ALPHABLEND_PROBE_PASS cases=6" out/evidence/stock-stdout.txt
+
+      - name: Compute win32u.so cache key from wine pin + patch SHA-256
+        id: win32u-build
+        run: |
+          set -euo pipefail
+          PATCH_SHA="$(sha256sum thunk/wine/win32u-thunk/win32u-dib-blend-hook.patch | awk '{print $1}')"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+          echo "Z2_WIN32U_PATCH_SHA256=$PATCH_SHA"
+
+      - uses: actions/cache@v4
+        id: win32u-cache
+        with:
+          path: out/win32u-overlay
+          key: wine11-win32u-${{ env.WINE_PIN }}-${{ steps.win32u-build.outputs.patch_sha }}-u2404
+
+      - name: Compile win32u.so overlay if cache miss
+        if: steps.win32u-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config git
+          mkdir -p /tmp/wine-src /tmp/wine-build out/win32u-overlay
+          git -C /tmp/wine-src init -q
+          git -C /tmp/wine-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
+          git -C /tmp/wine-src checkout -q FETCH_HEAD
+          git -C /tmp/wine-src apply --recount --check "$PWD/thunk/wine/win32u-thunk/win32u-dib-blend-hook.patch"
+          git -C /tmp/wine-src apply --recount "$PWD/thunk/wine/win32u-thunk/win32u-dib-blend-hook.patch"
+          git -C /tmp/wine-src diff > out/win32u-overlay/exact-upstream.diff
+          cd /tmp/wine-build
+          /tmp/wine-src/configure \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite --without-fontconfig --without-freetype \
+            >/tmp/wine-configure.log 2>&1 || { tail -n 80 /tmp/wine-configure.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-make.log 2>&1 || \
+            { tail -n 100 /tmp/wine-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/wine-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-overlay/win32u.so"
+          cp /tmp/wine-src/COPYING.LIB "$GITHUB_WORKSPACE/out/win32u-overlay/COPYING.LIB" 2>/dev/null || true
+          sha256sum "$GITHUB_WORKSPACE/out/win32u-overlay/win32u.so"
+
+      - name: Run 5-way live Wine 11.0 parity (stock, trace, fallback, H3 Stage 1 Mixed, H3 Stage 2 FastMem)
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          cp out/win32u-overlay/exact-upstream.diff out/evidence/exact-upstream.diff
+          OVL_SO="out/win32u-overlay/win32u.so"
+          PROV_SO="$PWD/out/pe/libkwfex_wine_blend_provider.so"
+          {
+            echo "=== OVERLAY win32u.so ==="
+            sha256sum "$OVL_SO" "$PROV_SO"
+            file "$OVL_SO"
+            readelf -d "$OVL_SO" | grep -E "NEEDED|SONAME"
+          } | tee out/evidence/win32u-overlay-meta.txt
+
+          rm -rf out/wine-wow64-ovl
+          cp -a out/wine-wow64 out/wine-wow64-ovl
+          cp "$OVL_SO" out/wine-wow64-ovl/lib/wine/x86_64-unix/win32u.so
+
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb2.log 2>&1 &
+          xvpid=$!
+          srvpid=""
+          trap 'if [ -n "$srvpid" ]; then kill "$srvpid" 2>/dev/null || true; wait "$srvpid" 2>/dev/null || true; fi; out/wine-wow64-ovl/bin/wineserver -k 2>/dev/null || true; kill $xvpid 2>/dev/null || true' EXIT
+          sleep 1
+
+          export WINEPREFIX="$RUNNER_TEMP/wpfx-ovl"
+          export WINEDEBUG=-all
+          export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d
+
+          echo "=== 1. OVERLAY TRACE (THUNK=0) ==="
+          KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=0 \
+            timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/overlay-trace-stdout.txt 2> out/evidence/overlay-trace-stderr.txt
+          grep "Z2_WINE_BLEND_CALL" out/evidence/overlay-trace-stderr.txt
+
+          echo "=== 2. OVERLAY PRE-ACCEPT STOCK (THUNK=1, no provider) ==="
+          KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=1 \
+            timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/overlay-fallback-stdout.txt 2> out/evidence/overlay-fallback-stderr.txt
+          grep "Z2_WINE_BLEND_STOCK_CALL reason=provider_unavailable" out/evidence/overlay-fallback-stderr.txt
+
+          echo "=== 3. STAGE 1 MIXED MM (H3 #111 kwfex_wine_win32u_blend.wasm, imports=0, instances=1) ==="
+          SOCK1="$RUNNER_TEMP/kwfex-blend-mixed.sock"
+          node test/wine-win32u-live/resident_wasm_server.mjs \
+            --mode mixed --sock "$SOCK1" --h3-dir out/h3-wasm \
+            --stats-out out/evidence/stage1-mixed-stats.json > out/evidence/stage1-server.log 2>&1 &
+          srvpid=$!
+          for _ in $(seq 1 50); do [ -S "$SOCK1" ] && break; sleep 0.1; done
+          test -S "$SOCK1"
+          KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=1 KWFEX_WINE_DIB_BLEND_FASTMEM=0 \
+            KWFEX_WINE_DIB_BLEND_PROVIDER="$PROV_SO" KWFEX_WINE_DIB_BLEND_SOCK="$SOCK1" \
+            timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/stage1-mixed-stdout.txt 2> out/evidence/stage1-mixed-stderr.txt || {
+              echo "=== STAGE 1 FAILURE DIAGNOSTICS ==="
+              cat out/evidence/stage1-server.log || true
+              cat out/evidence/stage1-mixed-stderr.txt || true
+              cat out/evidence/stage1-mixed-stdout.txt || true
+              exit 1
+            }
+          kill -TERM "$srvpid"; wait "$srvpid"; srvpid=""
+          cat out/evidence/stage1-mixed-stats.json
+          grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence/stage1-mixed-stderr.txt
+
+          echo "=== 4. STAGE 2 SCOPED FASTMEM (H3 #111 kwfex_wine_win32u_blend_fastmem.wasm, env.memory, instances=1) ==="
+          SOCK2="$RUNNER_TEMP/kwfex-blend-fastmem.sock"
+          node test/wine-win32u-live/resident_wasm_server.mjs \
+            --mode fastmem --sock "$SOCK2" --h3-dir out/h3-wasm \
+            --stats-out out/evidence/stage2-fastmem-stats.json > out/evidence/stage2-server.log 2>&1 &
+          srvpid=$!
+          for _ in $(seq 1 50); do [ -S "$SOCK2" ] && break; sleep 0.1; done
+          test -S "$SOCK2"
+          KWFEX_WINE_DIB_BLEND_TRACE=1 KWFEX_WINE_DIB_BLEND_THUNK=1 KWFEX_WINE_DIB_BLEND_FASTMEM=1 \
+            KWFEX_WINE_DIB_BLEND_PROVIDER="$PROV_SO" KWFEX_WINE_DIB_BLEND_SOCK="$SOCK2" \
+            timeout 120 out/wine-wow64-ovl/bin/wine out/pe/alphablend_probe.exe \
+            > out/evidence/stage2-fastmem-stdout.txt 2> out/evidence/stage2-fastmem-stderr.txt
+          kill -TERM "$srvpid"; wait "$srvpid"; srvpid=""
+          cat out/evidence/stage2-fastmem-stats.json
+          grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence/stage2-fastmem-stderr.txt
+
+          echo "=== 5-WAY BYTE-EXACT SHA-256 PARITY & HIT-COUNT ASSERTIONS ==="
+          diff -u out/evidence/stock-stdout.txt out/evidence/overlay-trace-stdout.txt
+          diff -u out/evidence/stock-stdout.txt out/evidence/overlay-fallback-stdout.txt
+          diff -u out/evidence/stock-stdout.txt out/evidence/stage1-mixed-stdout.txt
+          diff -u out/evidence/stock-stdout.txt out/evidence/stage2-fastmem-stdout.txt
+          node -e '
+            const fs = require("fs");
+            const s1 = JSON.parse(fs.readFileSync("out/evidence/stage1-mixed-stats.json", "utf8"));
+            const s2 = JSON.parse(fs.readFileSync("out/evidence/stage2-fastmem-stats.json", "utf8"));
+            if (s1.hits !== 5 || s1.variant8888 !== 4 || s1.variant32 !== 1 || s1.fallbacks !== 0 || s1.faults !== 0) {
+              throw new Error("Stage 1 Mixed MM bad counts: " + JSON.stringify(s1));
+            }
+            if (s2.hits !== 5 || s2.variant8888 !== 4 || s2.variant32 !== 1 || s2.hostStats.fastmemSpanHits !== 5 || s2.hostStats.copiedPixelBytes !== 0) {
+              throw new Error("Stage 2 FastMem bad counts: " + JSON.stringify(s2));
+            }
+            console.log(`Z2_WINE11_RESIDENT_WASM_5WAY_PARITY=PASS stage1_hits=${s1.hits} v8888=${s1.variant8888} v32=${s1.variant32} stage1_bridge_bytes=${s1.hostBridgeCopiedBytes} stage1_ms=${s1.totalDispatchMs} stage2_fm_hits=${s2.hostStats.fastmemSpanHits} stage2_wasm_copied_px=${s2.hostStats.copiedPixelBytes} stage2_bridge_bytes=${s2.hostBridgeCopiedBytes} stage2_ms=${s2.totalDispatchMs}`);
+          '
+
+      - name: Upload built win32u.so overlay for ABI 10 UP64 job (reuse, zero duplicate compile)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-overlay-${{ github.sha }}
+          path: out/win32u-overlay
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload Wine 11.0 win32u 5-way live parity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-live-${{ github.sha }}
+          path: out/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  abi10-up64-live:
+    needs: [contract-and-pe, wine11-live-trace]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      JOBS: '3'
+      BINARYEN_CORES: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasys-dev/kwfex
+          ref: 7ea1185f44b91742163440ef03e5a167420c6adb
+          path: tooling
+          sparse-checkout: |
+            upstream.lock
+            upstream/build-cpu.sh
+            upstream/link.sh
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: '0.16.0'
+
+      - name: Verify pinned upstream artifacts (#86 stock, #91 wow64 bundle, #111 H3 Wasm)
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          df -h
+          mkdir -p out/evidence-abi10
+          gh api repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts \
+            --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a" and .expired == false) | .id' |
+            grep -Fx '18250663215'
+          gh api repos/wasys-dev/kwfex/actions/runs/52817083327/artifacts \
+            --jq '.artifacts[] | select(.id == 18270370386 and .name == "abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186" and .expired == false) | {id, size_in_bytes, digest}' |
+            tee out/evidence-abi10/pin-bundle-91.json
+          gh api repos/wasys-dev/kwfex/actions/runs/52885294758/artifacts \
+            --jq '.artifacts[] | select(.id == 18296248730 and .expired == false) | {id, name, size_in_bytes, digest}' |
+            tee out/evidence-abi10/pin-h3-111.json
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-overlay-${{ github.sha }}
+          path: inputs/win32u-overlay
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52885294758'
+          name: wine-win32u-alphablend-wasm-3ca22a45b0e9bbcaf1d3ac234db723fffc6c7d2f
+          path: inputs/h3-wasm
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Verify #86 stock kernel64, #111 H3 Wasm, and #91 bundle manifest digests
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          (cd inputs/stock && sha256sum -c <<'SUMS'
+          53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  kernel64.wasm
+          SUMS
+          )
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          cp "$bdir/abi10-bundle-manifest.json" out/evidence-abi10/abi10-bundle-manifest.json
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (m.abi !== 10 || m.guestArch !== "x86_64") throw new Error("unexpected bundle manifest");
+            console.log(JSON.stringify({
+              abi: m.abi,
+              guestArch: m.guestArch,
+              unkernel: m.hostRuntime?.unkernelPin,
+              kernel: m.assets.kernel.sha256,
+              debianErofs: m.assets.debianErofs.sha256,
+              wineOpt: m.assets.wineOpt.sha256,
+              wineData: m.assets.wineData.sha256,
+            }, null, 2));
+          ' "$bdir/abi10-bundle-manifest.json" | tee out/evidence-abi10/bundle-91-summary.json
+          # Check disk usage & keep wine-data.img sparse before copying per VM.
+          ls -lh "$bdir/components/"
+          fallocate -d "$bdir/components/wine-data.img" 2>/dev/null || true
+          du -sh "$bdir/components/"* | tee out/evidence-abi10/bundle-91-sizes.txt
+          sha256sum inputs/h3-wasm/*.wasm inputs/win32u-overlay/win32u.so inputs/pe/* | tee out/evidence-abi10/inputs.sha256
+          # Verify critical small bundle components directly against manifest SHA-256.
+          for key in kernel debianErofs wineOpt; do
+            rel=$(jq -r ".assets.${key}.path" "$bdir/abi10-bundle-manifest.json")
+            exp=$(jq -r ".assets.${key}.sha256" "$bdir/abi10-bundle-manifest.json")
+            act=$(sha256sum "$bdir/$rel" | awk '{print $1}')
+            echo "digest $key: expected=$exp actual=$act"
+            test "$act" = "$exp"
+          done
+          df -h
+
+      - name: Install LLVM 22 and Linux build tools
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" |
+            grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22 \
+            llvm-22-dev libunwind-22-dev cmake ninja-build flex bison bc m4 \
+            binutils libelf-dev libssl-dev libxml2-dev libzstd-dev fakeroot cpio
+          echo '/usr/lib/llvm-22/bin' >> "$GITHUB_PATH"
+
+      - name: Configure isolated source and output paths
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          {
+            echo "UNKERNEL=$RUNNER_TEMP/unkernel-wine-abi10"
+            echo "OUT=$RUNNER_TEMP/up-wine-abi10-output"
+            echo "TOOLCHAIN=$RUNNER_TEMP/toolchain"
+          } >> "$GITHUB_ENV"
+
+      - name: Build disposable ABI 10 UP64 GuestVA transport (op=4 Wine win32u)
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          cp -a vendor/unkernel "$UNKERNEL"
+          python3 thunk/wine/win32u-thunk/abi10_overlay.py "$UNKERNEL"
+          prefix="$RUNNER_TEMP/kwemu-wine-abi10-prefix"
+          mkdir -p "$prefix" "$OUT/up"
+          (cd "$UNKERNEL" && zig build -j"$JOBS" \
+            -Dkwemu-x86=true -Dkwemu-jit=true -Dkwemu-atomics=false \
+            --prefix "$prefix")
+          install -m644 "$prefix/lib/libkwemu.a" "$OUT/up/libkwfex.a"
+          install -m644 "$UNKERNEL/include/kw_emu.h" "$OUT/up/kw_emu.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
+            -Wall -Wextra -Werror \
+            -c thunk/wine/win32u-thunk/abi10_wine_dispatch_shim.c \
+            -o "$RUNNER_TEMP/abi10_wine_dispatch_shim.o"
+          llvm-ar-22 r "$OUT/up/libkwfex.a" "$RUNNER_TEMP/abi10_wine_dispatch_shim.o"
+          llvm-ranlib-22 "$OUT/up/libkwfex.a"
+          cat > "$OUT/up/build.txt" <<'EOF'
+          unkernel=242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          profile=up
+          zig=0.16.0
+          abi=10
+          x86=true
+          jit=true
+          atomics=false
+          wine_win32u_gva=1
+          EOF
+          (cd "$OUT/up" && sha256sum libkwfex.a kw_emu.h build.txt > SHA256SUMS)
+
+      - uses: actions/cache/restore@v4
+        id: linker
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: lld22-up-abi10-wine-win32u-${{ hashFiles('vendor/unkernel/kernel/patches/llvm/*.patch', 'scripts/hybrid/prepare-lld.sh') }}
+
+      - name: Prepare standalone linker & Wine export wrapper
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          bash scripts/hybrid/prepare-lld.sh
+          mkdir -p "$UNKERNEL/vendor/toolchain"
+          ln -sfn "$TOOLCHAIN/lld22/bin" "$UNKERNEL/vendor/toolchain/bin"
+          install -m755 thunk/wine/win32u-thunk/wasm-ld-wine-export-wrapper.sh \
+            "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper"
+          ln -sfn "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper" \
+            "$TOOLCHAIN/lld22/bin/wasm-ld"
+          echo "KWFEX_REAL_WASM_LD=$TOOLCHAIN/lld22/bin/lld" >> "$GITHUB_ENV"
+
+      - uses: actions/cache/save@v4
+        if: steps.linker.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: ${{ steps.linker.outputs.cache-primary-key }}
+
+      - name: Link the ABI 10 UP64 kernel64.wasm with opt-in kwfex_wine_gva_* exports
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          host_bin="$UNKERNEL/vendor/toolchain/host-bin"
+          host_ld="$(command -v ld)"
+          host_lld="$(command -v ld.lld-22 || command -v ld.lld)"
+          host_cc="$(command -v gcc)"
+          mkdir -p "$host_bin"
+          ln -sfn "$host_ld" "$host_bin/ld"
+          ln -sfn "$host_lld" "$host_bin/ld.lld"
+          wrapper_dir="$RUNNER_TEMP/kwfex-host-tools"
+          mkdir -p "$wrapper_dir"
+          printf '#!/bin/sh\nexec %s -B%s/ "$@"\n' "$host_cc" "$host_bin" > "$wrapper_dir/gcc"
+          chmod +x "$wrapper_dir/gcc"
+          export PATH="$wrapper_dir:$host_bin:$PATH"
+          export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
+          export HOSTLD="$host_ld"
+          bash tooling/upstream/link.sh up
+          sha256sum "$OUT/up/kernel64.wasm" | tee out/evidence-abi10/candidate-kernel64.sha256
+          node -e '
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+            const ex = new Set(WebAssembly.Module.exports(mod).map((e) => e.name));
+            const req = [
+              "kwfex_wine_stage_ptr_v1", "kwfex_wine_stage_cap_v1",
+              "kwfex_wine_page_info_buf_v1", "kwfex_wine_gva_reset_v1",
+              "kwfex_wine_gva_check_read_v1",
+              "kwfex_wine_gva_copy_from_v1", "kwfex_wine_gva_copy_to_v1",
+              "kwfex_wine_gva_check_write_v1", "kwfex_wine_gva_page_info_v1",
+              "kwfex_wine_gva_pf_pending_v1", "kwfex_wine_gva_pf_addr_v1",
+              "kwfex_wine_gva_pf_access_v1", "kwfex_wine_gva_cur_rip_v1",
+              "kwfex_wine_gva_cur_pgd_v1",
+              "kwfex_wine_gva_read_calls_v1", "kwfex_wine_gva_write_calls_v1",
+              "kwfex_wine_gva_fault_calls_v1", "kwfex_wine_gva_read_bytes_v1",
+              "kwfex_wine_gva_write_bytes_v1",
+            ];
+            const missing = req.filter((n) => !ex.has(n));
+            if (missing.length) throw new Error("missing exports: " + missing.join(", "));
+            console.log(`Z2_ABI10_WINE_KERNEL_EXPORTS=PASS count=${req.length}`);
+          ' "$OUT/up/kernel64.wasm"
+
+      - name: Boot 3 live ABI 10 UP64 Linux VMs (stock, opt-in mixed, honest fastmem_probe) & assert parity + halt 0
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/abi10-vm-work"
+          mkdir -p "$wdir"
+
+          echo "=== MODE A: STOCK (unmodified #86 kernel64.wasm + unmodified #91 wow64 win32u.so) ==="
+          node --experimental-strip-types test/wine-win32u-live/run_abi10_up64.mjs \
+            --mode stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-abi10" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe"
+
+          echo "=== MODE B: OPT-IN MIXED MM (kwfex_wine_gva_* + H3 #111 Stage 1 + gva_fault_probe) ==="
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_host_bridge.mjs" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-wasm" \
+          KWFEX_WINE_MODE_LABEL="mixed" \
+          KWFEX_WINE_STATS_OUT="$PWD/out/evidence-abi10/mixed-stats.json" \
+          node --experimental-strip-types test/wine-win32u-live/run_abi10_up64.mjs \
+            --mode mixed \
+            --kernel "$OUT/up/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-abi10" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+            --overlay-win32u "$PWD/inputs/win32u-overlay/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_abi10_provider.so" \
+            --gva-probe "$PWD/inputs/pe/gva_fault_probe"
+
+          echo "=== MODE C: HONEST SCOPED FASTMEM ELIGIBILITY PROBE (real Linux PTE contiguity + Stage 1 fallback) ==="
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_host_bridge.mjs" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-wasm" \
+          KWFEX_WINE_MODE_LABEL="fastmem_probe" \
+          KWFEX_WINE_STATS_OUT="$PWD/out/evidence-abi10/fastmem_probe-stats.json" \
+          node --experimental-strip-types test/wine-win32u-live/run_abi10_up64.mjs \
+            --mode fastmem_probe \
+            --kernel "$OUT/up/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-abi10" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+            --overlay-win32u "$PWD/inputs/win32u-overlay/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_abi10_provider.so"
+
+          echo "=== 3-MODE BYTE-EXACT PARITY, HIT COUNTS, FAULT CHECKS & CLEAN HALT 0 ==="
+          diff -u out/evidence-abi10/stock-stdout.txt out/evidence-abi10/mixed-stdout.txt
+          diff -u out/evidence-abi10/stock-stdout.txt out/evidence-abi10/fastmem_probe-stdout.txt
+          mixed_wine_hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-abi10/mixed-stderr.txt)
+          fm_wine_hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-abi10/fastmem_probe-stderr.txt)
+          mixed_stock_calls=$(grep -c "Z2_WINE_BLEND_STOCK_CALL" out/evidence-abi10/mixed-stderr.txt || true)
+          mixed_err_calls=$(grep -c "Z2_WINE_BLEND_THUNK_ERROR" out/evidence-abi10/mixed-stderr.txt || true)
+          fm_stock_calls=$(grep -c "Z2_WINE_BLEND_STOCK_CALL" out/evidence-abi10/fastmem_probe-stderr.txt || true)
+          echo "mixed_wine_hits=$mixed_wine_hits mixed_stock_calls=$mixed_stock_calls mixed_err_calls=$mixed_err_calls fm_wine_hits=$fm_wine_hits fm_stock_calls=$fm_stock_calls"
+          test "$mixed_wine_hits" -eq 5
+          test "$mixed_stock_calls" -eq 0
+          test "$mixed_err_calls" -eq 0
+          test "$fm_wine_hits" -eq 5
+          test "$fm_stock_calls" -eq 0
+          node -e '
+            const fs = require("fs");
+            const sp = JSON.parse(fs.readFileSync("out/evidence-abi10/mixed-gva-probe-stats.json", "utf8"));
+            const sm = JSON.parse(fs.readFileSync("out/evidence-abi10/mixed-stats.json", "utf8"));
+            const sf = JSON.parse(fs.readFileSync("out/evidence-abi10/fastmem_probe-stats.json", "utf8"));
+            for (const m of ["stock", "mixed", "fastmem_probe"]) {
+              const ex = JSON.parse(fs.readFileSync(`out/evidence-abi10/${m}-exit.json`, "utf8"));
+              if (ex.code !== 0 || ex.kind !== "halt" || ex.reason !== "halt") {
+                throw new Error(`bad exit tuple for ${m}: ${JSON.stringify(ex)}`);
+              }
+            }
+            // THUNK-FAULT-RESTART-1231 + GUESTVA-INLINE-1231:
+            // Correlate fault unwind -> same-RIP restart -> commit=1 by (pgd/ASID, rip, reqVa)!
+            const writeFaults = sp.faultTrace.filter((e) => e.event === "page_fault_unwind" && e.faultAccess === "write" && e.pgd && e.pgd !== "0x0");
+            const restartCommits = sp.faultTrace.filter((e) => e.event === "same_rip_restart_commit" && e.committed === true && e.pgd && e.pgd !== "0x0");
+            const correlated = restartCommits.some((c) => writeFaults.some((f) => f.pgd === c.pgd && f.rip === c.rip && f.reqVa === c.reqVa && f.attempt < c.attempt));
+            if (!correlated || sp.pageFaultUnwinds < 3 || sp.sameRipRestarts < 1 || sp.x86FallbackCalls !== 0 || sp.invalidArgRejects < 1 || sp.unsupportedRejects < 1) {
+              throw new Error("probe (pgd,rip,reqVa) fault-restart contract failed: " + JSON.stringify(sp));
+            }
+            // Pure real Wine PE counts (strictly separated from probe fixture!).
+            if (
+              sm.dispatchAttempts !== 5 || sm.wasmBlendCommits !== 5 || sm.mixedStagingCalls !== 5 ||
+              sm.variant8888 !== 4 || sm.variant32 !== 1 || sm.pageFaultUnwinds !== 0 ||
+              sm.x86FallbackCalls !== 0 || sm.invalidArgRejects !== 0 || sm.unsupportedRejects !== 0
+            ) {
+              throw new Error("mixed real-PE unexpected counts: " + JSON.stringify(sm));
+            }
+            if (
+              sf.dispatchAttempts !== 5 || sf.wasmBlendCommits !== 5 || sf.mixedStagingCalls !== 5 ||
+              sf.variant8888 !== 4 || sf.variant32 !== 1 || sf.fastmemProbeCalls !== 5 ||
+              sf.fastmemSpanHits !== 0 || sf.fastmemDirectViewAvailable !== false ||
+              sf.pageFaultUnwinds !== 0 || sf.x86FallbackCalls !== 0
+            ) {
+              throw new Error("fastmem_probe unexpected counts: " + JSON.stringify(sf));
+            }
+            console.log(`Z2_ABI10_UP64_FAULT_RESTART_PARITY=PASS pe_commits=${sm.wasmBlendCommits} pe_x86_fb=${sm.x86FallbackCalls} pe_ms=${sm.totalDispatchMs} probe_commits=${sp.wasmBlendCommits} probe_pf_unwinds=${sp.pageFaultUnwinds} probe_same_rip_restarts=${sp.sameRipRestarts} probe_invalid=${sp.invalidArgRejects} probe_unsup=${sp.unsupportedRejects} fm_commits=${sf.wasmBlendCommits} fm_mixed_staging=${sf.mixedStagingCalls} fm_hits=${sf.fastmemSpanHits} vm_halts=3/3`);
+          ' | tee out/evidence-abi10/summary-banner.txt
+          cat out/evidence-abi10/mixed-gva-probe.log
+          cat out/evidence-abi10/mixed-gva-probe-stats.json
+          cat out/evidence-abi10/mixed-stats.json
+
+      - name: Upload built ABI 10 op=4 kernel64.wasm for matched GE-Proton11-20 job (zero duplicate rebuild)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-abi10-kernel64-${{ github.sha }}
+          path: ${{ runner.temp }}/up-wine-abi10-output/up/kernel64.wasm
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload live ABI 10 UP64 3-mode Wine 11.0 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-abi10-up64-${{ github.sha }}
+          path: out/evidence-abi10
+          retention-days: 14
+          if-no-files-found: warn
+
+  proton-ge11-20-live:
+    needs: [contract-and-pe, abi10-up64-live]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-abi10-kernel64-${{ github.sha }}
+          path: inputs/cand-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52893285380'
+          name: ge-proton11-20-win32u-dibdrv-wasm-9aa70f0003ad1a8593db9ef7b334c030a509affa
+          path: inputs/h3-ge
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880690426'
+          name: proton-source-overlay-646821b9b866f39914de8271a63c88af3938f592
+          path: ${{ runner.temp }}/c1-ge
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880264292'
+          name: abi10-proton-x64-data-overlay-52880264292-1
+          path: ${{ runner.temp }}/z3-ge-data
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Apply opt-in JS import hook & run matched GE-Proton11-20 ABI 10 UP64 pair (Mode B mixed staging)
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends zstd
+          UNKERNEL="$RUNNER_TEMP/unkernel-ge-js"
+          cp -a vendor/unkernel "$UNKERNEL"
+          # Minimal host-side kwfex_wine import hook ONLY (kernel64.wasm already built!).
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_wine = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexWineBlendHost; return h ? h.dispatch(this.exports, this.memory, ...args) : 1n; } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/ge-vm-work"
+          mkdir -p "$wdir" out/evidence-ge-proton
+          fallocate -d "$bdir/components/wine-data.img" 2>/dev/null || true
+          zstd -d --sparse "$RUNNER_TEMP/z3-ge-data/proton-x64-data.img.zst" -o "$wdir/proton-x64-data.img"
+          sha256sum "$RUNNER_TEMP/c1-ge/pair/win32u-stock-x86_64.so" "$RUNNER_TEMP/c1-ge/pair/win32u-z2-modified-x86_64.so" inputs/h3-ge/kwfex_ge_proton11_20_win32u_dibdrv.wasm | tee out/evidence-ge-proton/inputs.sha256
+
+          echo "=== GE-PROTON MODE A: MATCHED STOCK (C1 #114 8ac3e8b5 + #86 stock kernel64) ==="
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20.mjs \
+            --mode proton_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-proton" \
+            --win32u-so "$RUNNER_TEMP/c1-ge/pair/win32u-stock-x86_64.so" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe"
+
+          echo "=== GE-PROTON MODE B: MATCHED MIXED STAGING (C1 #114 a7912af7 + H3 #111 GE-Proton 18299958704) ==="
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_host_bridge.mjs" \
+          KWFEX_WINE_GE_PROTON_WASM="$PWD/inputs/h3-ge/kwfex_ge_proton11_20_win32u_dibdrv.wasm" \
+          KWFEX_WINE_MODE_LABEL="proton_mixed" \
+          KWFEX_WINE_STATS_OUT="$PWD/out/evidence-ge-proton/proton_mixed-stats.json" \
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20.mjs \
+            --mode proton_mixed \
+            --kernel "$PWD/inputs/cand-kernel/kernel64.wasm" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-proton" \
+            --win32u-so "$RUNNER_TEMP/c1-ge/pair/win32u-z2-modified-x86_64.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_abi10_provider.so" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe"
+
+          echo "=== MATCHED GE-PROTON11-20 PARITY, COMMITS, X86_FB=0 & DUAL HALT 0 ==="
+          diff -u out/evidence-ge-proton/proton_stock-stdout.txt out/evidence-ge-proton/proton_mixed-stdout.txt
+          ge_hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-ge-proton/proton_mixed-stderr.txt)
+          ge_fb=$(grep -c "Z2_WINE_BLEND_FALLBACK\|Z2_WINE_BLEND_STOCK_CALL" out/evidence-ge-proton/proton_mixed-stderr.txt || true)
+          test "$ge_hits" -eq 5
+          test "$ge_fb" -eq 0
+          node -e '
+            const fs = require("fs");
+            const s = JSON.parse(fs.readFileSync("out/evidence-ge-proton/proton_mixed-stats.json", "utf8"));
+            for (const m of ["proton_stock", "proton_mixed"]) {
+              const ex = JSON.parse(fs.readFileSync(`out/evidence-ge-proton/${m}-exit.json`, "utf8"));
+              if (ex.code !== 0 || ex.kind !== "halt" || ex.reason !== "halt") {
+                throw new Error(`bad exit tuple for ${m}: ${JSON.stringify(ex)}`);
+              }
+            }
+            if (
+              s.flavor !== "ge_proton11_20_dibdrv_wasm" ||
+              s.dispatchAttempts !== 5 || s.wasmBlendCommits !== 5 ||
+              s.mixedStagingCalls !== 5 || s.x86FallbackCalls !== 0 ||
+              s.variant8888 !== 4 || s.variant32 !== 1
+            ) {
+              throw new Error("GE-Proton mixed stats mismatch: " + JSON.stringify(s));
+            }
+            console.log(`Z2_GE_PROTON11_20_ABI10_UP64_MODE_B=PASS commits=${s.wasmBlendCommits} v8888=${s.variant8888} v32=${s.variant32} x86_fb=${s.x86FallbackCalls} copied_bytes=${s.wasmCopiedBytes} ms=${s.totalDispatchMs} flavor=${s.flavor} vm_halts=2/2`);
+          ' | tee out/evidence-ge-proton/summary-banner.txt
+          cat out/evidence-ge-proton/proton_mixed-stats.json
+
+      - name: Upload matched GE-Proton11-20 ABI 10 UP64 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-ge-proton11-20-${{ github.sha }}
+          path: out/evidence-ge-proton
+          retention-days: 14
+          if-no-files-found: warn
+
+  live-wine-inline-d:
+    needs: [contract-and-pe, wine11-live-trace]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-overlay-${{ github.sha }}
+          path: inputs/win32u-overlay
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53063478751'
+          name: wine-win32u-inline-cd-9a3154679e28e3bc96b4b2e9936348f4df4ccda6
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53037290213'
+          name: guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec
+          path: inputs/c1-frontend
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Fetch the newer C1 frontend for a matched SIMD comparison
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53202423521'
+          name: guestva-marked-frontend-9b403333d603c267c25139b233baf415534cff35
+          path: inputs/c1-simd-current
+
+      - name: Boot live ABI 10 UP64 Linux Wine 11.0 fair TRACE=0 8-arm A/B (64x64 + 256x256, incl. z3e_v128 + e_auto + e_auto_simd) + real fork-COW
+        timeout-minutes: 51
+        run: |
+          set -euo pipefail
+          UNKERNEL="$RUNNER_TEMP/unkernel-c2-live-d"
+          cp -a vendor/unkernel "$UNKERNEL"
+          # Exact 1-line kwfex_fex import hook matching C2 #118 overlay.py (ZERO kernel rebuild!)
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          test -f "$C2_KERNEL64"
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/live-d-vm-work"
+          mkdir -p "$wdir" out/evidence-live-d
+          sha256sum "$C2_KERNEL64" inputs/stock/kernel64.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_mode_c.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_d0_up64_c2.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_z3e_up64_c2.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_z3e_wp_up64_c2.wasm \
+            inputs/h3-inline-cd/kwfex_wine_dib_z3e_v128_wp_up64_c2.wasm \
+            inputs/c1-frontend/wine-auto-hoist-mode-d-up64-c2.wasm \
+            inputs/c1-frontend/wine-auto-hoist-simd-mode-d-up64-c2.wasm \
+            | tee out/evidence-live-d/inputs.sha256
+
+          echo "=== ARM A: STOCK (#86 kernel64 + unmodified #91 wow64 win32u.so) ==="
+          node --experimental-strip-types test/wine-win32u-live/run_live_wine_c2.mjs \
+            --arm a_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-live-d" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+            --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
+
+          sha256sum -c <<'SUMS'
+          a1dce9ceca2ed09ebb79709ee9254d315a42ff6bc1842fb98c34d8e09ac7a025  inputs/c1-frontend/wine-auto-hoist-simd-mode-d-up64-c2.wasm
+          298410198151956ddac3b69894ea2708b5b2c720fc8e344cb19429250cebff1c  inputs/c1-simd-current/wine-auto-hoist-simd-mode-d-up64-c2.wasm
+          SUMS
+          run_wine_arm() {
+            local arm="$1" frontend="$2" out="$3"
+            echo "=== Wine 11 $arm: $frontend -> $out ==="
+            NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
+            KWFEX_WINE_LIVE_ARM="$arm" \
+            KWFEX_WINE_PROFILE="up64" \
+            KWFEX_WINE_RESIDENT_INSTANCE="1" \
+            KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+            KWFEX_WINE_C1_DIR="$PWD/inputs/$frontend" \
+            node --experimental-strip-types test/wine-win32u-live/run_live_wine_c2.mjs \
+              --arm "$arm" \
+              --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$bdir" \
+              --upstream "$UNKERNEL" \
+              --work "$wdir" \
+              --out "$out" \
+              --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+              --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe" \
+              --overlay-win32u "$PWD/inputs/win32u-overlay/win32u.so" \
+              --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_c2_provider.so" \
+              --cow-probe "$PWD/inputs/pe/wine_cow_fork_probe"
+          }
+          evidence="$PWD/out/evidence-live-d"
+          for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
+            run_wine_arm "$arm" c1-frontend "$evidence"
+          done
+
+          echo "=== LIVE 8-ARM PARITY, FAIR TRACE=0 (64x64 + 256x256) A/B, FORK-COW & HALT 0 ==="
+          for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
+            diff -u out/evidence-live-d/a_stock-stdout.txt "out/evidence-live-d/${arm}-stdout.txt"
+            hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" "out/evidence-live-d/${arm}-stderr.txt")
+            fb=$(grep -c "Z2_WINE_BLEND_STOCK_CALL\|Z2_WINE_BLEND_THUNK_ERROR" "out/evidence-live-d/${arm}-stderr.txt" || true)
+            test "$hits" -eq 5
+            test "$fb" -eq 0
+            # Timed repeat benchmark ran with TRACE=0 across ALL arms (0 stderr syscalls!)
+            rhits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" "out/evidence-live-d/${arm}-repeat-stderr.txt" || true)
+            test "$rhits" -eq 0
+          done
+
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { assertComparableArmStats } from "./test/wine-win32u-live/abi10_inline_d_bridge.mjs";
+            const thunkArms = ["c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"];
+            const pageSliceArms = new Set(["z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"]);
+            const allArms = ["a_stock", ...thunkArms];
+            const pe = {};
+            const repeatAb = {};
+            const repeatGuest = {};
+            const cow = {};
+            const eautoCow = {};
+            const vmHaltTuples = {};
+            for (const a of allArms) {
+              const ex = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-exit.json`, "utf8"));
+              vmHaltTuples[a] = ex;
+              if (ex.code !== 0 || ex.kind !== "halt" || ex.reason !== "halt") {
+                throw new Error(`bad exit tuple for ${a}: ${JSON.stringify(ex)}`);
+              }
+              console.log(`Z2_VM_HALT arm=${a} code=${ex.code} kind=${ex.kind} reason=${ex.reason}`);
+              const rtxt = fs.readFileSync(`out/evidence-live-d/${a}-repeat-stdout.txt`, "utf8");
+              const lines = [...rtxt.matchAll(/^Z2_REPEAT_AB_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
+              if (lines.length !== 2) throw new Error(`expected 2 Z2_REPEAT_AB_RESULT lines for ${a}, got ${lines.length}:\n${rtxt}`);
+              repeatGuest[a] = {
+                s64: lines.find((x) => x.w === 64 && x.h === 64),
+                s256: lines.find((x) => x.w === 256 && x.h === 256),
+              };
+              if (!repeatGuest[a].s64 || !repeatGuest[a].s256 || repeatGuest[a].s64.ok_count !== 64 || repeatGuest[a].s256.ok_count !== 64) {
+                throw new Error(`bad repeat results for ${a}: ${JSON.stringify(repeatGuest[a])}`);
+              }
+            }
+            const ref64 = repeatGuest.a_stock.s64.dst_sha256;
+            const ref256 = repeatGuest.a_stock.s256.dst_sha256;
+            const stock64 = repeatGuest.a_stock.s64.qpc_ms;
+            const stock256 = repeatGuest.a_stock.s256.qpc_ms;
+            console.log(`Z2_LIVE_WINE_REPEATED_AB arm=a_stock trace=0 qpc_64_ms=${stock64} gtc_64_ms=${repeatGuest.a_stock.s64.gtc_ms} spd_64=1.00x qpc_256_ms=${stock256} gtc_256_ms=${repeatGuest.a_stock.s256.gtc_ms} spd_256=1.00x`);
+            for (const a of thunkArms) {
+              pe[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-stats.json`, "utf8"));
+              repeatAb[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-repeat-stats.json`, "utf8"));
+              cow[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-cow-stats.json`, "utf8"));
+              if (pe[a].dispatchAttempts !== 5 || pe[a].wasmBlendCommits !== 5 || pe[a].variant8888 !== 4 || pe[a].variant32 !== 1) {
+                throw new Error(`PE parity mismatch on ${a}: ${JSON.stringify(pe[a])}`);
+              }
+              assertComparableArmStats(pe.c, pe[a]);
+              if (repeatGuest[a].s64.dst_sha256 !== ref64 || repeatGuest[a].s256.dst_sha256 !== ref256) {
+                throw new Error(`REPEATED A/B PIXEL HASH MISMATCH on ${a}`);
+              }
+              if (repeatAb[a].dispatchAttempts !== 136 || repeatAb[a].wasmBlendCommits !== 136 || repeatAb[a].x86FallbackCalls !== 0) {
+                throw new Error(`REPEATED A/B count mismatch on ${a}: ${JSON.stringify(repeatAb[a])}`);
+              }
+              const primaryCreates = pe[a].primaryModule.residentInstanceCreates + repeatAb[a].primaryModule.residentInstanceCreates;
+              const primaryReuses = repeatAb[a].primaryModule.residentInstanceReuses;
+              if (primaryCreates !== 1 || primaryReuses < 135) {
+                throw new Error(`Primary resident instance reuse failed on ${a}: primaryCreates=${primaryCreates} repeatPrimaryReuses=${primaryReuses}`);
+              }
+              if (a === "c") {
+                if (pe.c.liveWineModeDAccepted !== false || repeatAb.c.liveWineModeDAccepted !== false || cow.c.liveWineModeDAccepted !== false) {
+                  throw new Error(`Mode C must never claim liveWineModeDAccepted=true`);
+                }
+              } else if (a === "e_auto" || a === "e_auto_simd") {
+                // C1 #116 @ f8927703 (18350267951): self-contained fused kwfex_c1_atomic_* exports!
+                // PE smoke: 2/5 (src_alpha_255 + src_alpha_200) run directly on primary fused atomic;
+                // remaining 3/5 (sca=128/af=1, sca=180/af=0, 32/sca=200/af=0) honestly report Mode C fallback.
+                if (pe[a].liveWineModeDAccepted !== true || pe[a].primaryModule.wasmBlendCommits !== 2 || pe[a].checkedModeCFallback.wasmBlendCommits !== 3) {
+                  throw new Error(`${a} PE phase must report 2/5 primary fused atomic + 3/5 Mode C fallback: ${JSON.stringify(pe[a])}`);
+                }
+                if (pe[a].checkedModeCFallback.residentInstanceCreates !== 1 || pe[a].checkedModeCFallback.residentInstanceReuses !== 2) {
+                  throw new Error(`${a} fallback Mode C PE resident reuse mismatch: ${JSON.stringify(pe[a].checkedModeCFallback)}`);
+                }
+                // Fair repeat A/B (136/136): 100% self-contained single-call fused C1 atomic (ZERO H3 preflight helper!).
+                if (repeatAb[a].liveWineModeDAccepted !== true || repeatAb[a].eAutoAutoHoistCalls !== 136 || repeatAb[a].primaryModule.wasmBlendCommits !== 136 || repeatAb[a].checkedModeCFallback.wasmBlendCommits !== 0 || repeatAb[a].wasmPreflightCalls !== 0) {
+                  throw new Error(`${a} repeat_ab must run all 136 calls in self-contained C1 fused atomic (wasmPreflightCalls=0): ${JSON.stringify(repeatAb[a])}`);
+                }
+                // BOTH AC_SRC_ALPHA (af=1, 2/2) AND const_alpha (sca=220, af=0, 1/1) fork-COW probes
+                // must pass directly on primary e_auto / e_auto_simd with ZERO Mode C fallback!
+                if (cow[a].liveWineModeDAccepted !== true || cow[a].primaryModule.wasmBlendCommits !== 2 || cow[a].checkedModeCFallback.wasmBlendCommits !== 0) {
+                  throw new Error(`${a} AC_SRC_ALPHA fork_cow_probe must run 2/2 on primary fused atomic (fallback=0): ${JSON.stringify(cow[a])}`);
+                }
+                if (a === "e_auto_simd") {
+                  console.log(`Z2_E_AUTO_SIMD_AC_SRC_ALPHA_COW=PASS primary_commits=${cow[a].primaryModule.wasmBlendCommits} fallback_commits=${cow[a].checkedModeCFallback.wasmBlendCommits} live_d_accepted=${cow[a].liveWineModeDAccepted} pf_unwinds=${cow[a].pageFaultUnwinds} same_rip_restarts=${cow[a].sameRipRestarts} parent_intact=1 pixel_exact=1 x86_fb=${cow[a].x86FallbackCalls} code_flag_violations=${cow[a].codeFlagDirectWriteViolations}`);
+                }
+                // Also prove const_alpha (sca=220, af=0) primary fork-COW!
+                eautoCow[a] = JSON.parse(fs.readFileSync(`out/evidence-live-d/${a}-eauto-cow-stats.json`, "utf8"));
+                const ec = eautoCow[a];
+                if (
+                  ec.primaryModule.wasmBlendCommits !== 1 ||
+                  ec.checkedModeCFallback.wasmBlendCommits !== 0 ||
+                  ec.liveWineModeDAccepted !== true ||
+                  ec.wasmPreflightCalls !== 0 ||
+                  ec.pageFaultUnwinds < 1 ||
+                  ec.sameRipRestarts < 1 ||
+                  ec.x86FallbackCalls !== 0 ||
+                  ec.codeFlagDirectWriteViolations !== 0
+                ) {
+                  throw new Error(`${a} const_alpha primary fork-COW check failed: ${JSON.stringify(ec)}`);
+                }
+                const ecTag = a === "e_auto_simd" ? "Z2_E_AUTO_SIMD_PRIMARY_COW" : "Z2_E_AUTO_PRIMARY_COW";
+                console.log(`${ecTag}=PASS primary_commits=${ec.primaryModule.wasmBlendCommits} fallback_commits=${ec.checkedModeCFallback.wasmBlendCommits} live_d_accepted=${ec.liveWineModeDAccepted} pf_unwinds=${ec.pageFaultUnwinds} same_rip_restarts=${ec.sameRipRestarts} parent_intact=1 pixel_exact=1 x86_fb=${ec.x86FallbackCalls} code_flag_violations=${ec.codeFlagDirectWriteViolations}`);
+              } else {
+                if (pe[a].liveWineModeDAccepted !== true || repeatAb[a].liveWineModeDAccepted !== true || pe[a].checkedModeCFallback !== null) {
+                  throw new Error(`Inline arm ${a} missing observed inline hits or unexpected fallback: pe=${pe[a].liveWineModeDAccepted} rep=${repeatAb[a].liveWineModeDAccepted}`);
+                }
+              }
+              if (pageSliceArms.has(a)) {
+                if (repeatAb[a].pageSliceStatsStatus !== "observed" || BigInt(repeatAb[a].pageSliceHits ?? "0") <= 0n || (a === "z3e_v128" && BigInt(repeatAb[a].pageSliceMisses ?? "0") !== 0n)) {
+                  throw new Error(`Expected observed non-zero pageSliceHits (idx 8) and 0 misses on ${a} repeat_ab: status=${repeatAb[a].pageSliceStatsStatus} hits=${repeatAb[a].pageSliceHits} misses=${repeatAb[a].pageSliceMisses}`);
+                }
+              }
+              if (
+                pe[a].x86FallbackCalls !== 0 ||
+                repeatAb[a].x86FallbackCalls !== 0 ||
+                cow[a].x86FallbackCalls !== 0 ||
+                pe[a].codeFlagDirectWriteViolations !== 0 ||
+                repeatAb[a].codeFlagDirectWriteViolations !== 0 ||
+                cow[a].codeFlagDirectWriteViolations !== 0
+              ) {
+                throw new Error(`Safety violation on ${a}`);
+              }
+              if (cow[a].pageFaultUnwinds < 2 || cow[a].sameRipRestarts < 2) {
+                throw new Error(`Expected real Linux fork-COW restarts (>=2) on ${a}, got ${JSON.stringify(cow[a])}`);
+              }
+              const s64 = repeatGuest[a].s64.qpc_ms > 0 ? (stock64 / repeatGuest[a].s64.qpc_ms).toFixed(2) : "n/a";
+              const s256 = repeatGuest[a].s256.qpc_ms > 0 ? (stock256 / repeatGuest[a].s256.qpc_ms).toFixed(2) : "n/a";
+              const peFb = pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.wasmBlendCommits : 0;
+              const repFb = repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.wasmBlendCommits : 0;
+              const cowFb = cow[a].checkedModeCFallback ? cow[a].checkedModeCFallback.wasmBlendCommits : 0;
+              const fbCreates = (pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.residentInstanceCreates : 0) + (repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.residentInstanceCreates : 0);
+              const fbReuses = (pe[a].checkedModeCFallback ? pe[a].checkedModeCFallback.residentInstanceReuses : 0) + (repeatAb[a].checkedModeCFallback ? repeatAb[a].checkedModeCFallback.residentInstanceReuses : 0) + (cow[a].checkedModeCFallback ? cow[a].checkedModeCFallback.residentInstanceReuses : 0);
+              console.log(`Z2_REAL_WINE_PE arm=${a} primary_commits=${pe[a].primaryModule.wasmBlendCommits} fallback_commits=${peFb} live_d_accepted=${pe[a].liveWineModeDAccepted} x86_fb=${pe[a].x86FallbackCalls} ms=${pe[a].totalDispatchMs} read_hits=${pe[a].inlineReadHits} write_hits=${pe[a].inlineWriteHits} page_slice_status=${pe[a].pageSliceStatsStatus} page_slice_hits=${pe[a].pageSliceHits} page_slice_misses=${pe[a].pageSliceMisses} pixel_staging_bytes=${pe[a].pixelStagingBytes} metadata_copy_bytes=${pe[a].metadataCopyBytes} gva_imports=${pe[a].guestAccessImports}`);
+              const iqr64 = typeof repeatGuest[a].s64.qpc_batch_iqr_ms === "number" ? ` iqr64_b=${repeatGuest[a].s64.qpc_batch_iqr_ms} iqr256_b=${repeatGuest[a].s256.qpc_batch_iqr_ms}` : "";
+              console.log(`Z2_LIVE_WINE_REPEATED_AB arm=${a} trace=0 qpc_64_ms=${repeatGuest[a].s64.qpc_ms} spd_64=${s64}x qpc_256_ms=${repeatGuest[a].s256.qpc_ms} spd_256=${s256}x${iqr64} host_ms=${repeatAb[a].totalDispatchMs} wasm_ms=${repeatAb[a].wasmOnlyMs} wasm_pf_calls=${repeatAb[a].wasmPreflightCalls} wasm_pf_ms=${repeatAb[a].wasmPreflightMs} wasm_pf_faults=${repeatAb[a].wasmPreflightFaults} pf_fast_tlb=${repeatAb[a].preflightFastTlbHits} pf_slow_gva=${repeatAb[a].preflightSlowGvaChecks} primary_commits=${repeatAb[a].primaryModule.wasmBlendCommits} fallback_commits=${repFb} live_d_accepted=${repeatAb[a].liveWineModeDAccepted} page_slice_status=${repeatAb[a].pageSliceStatsStatus} page_slice_hits=${repeatAb[a].pageSliceHits} page_slice_misses=${repeatAb[a].pageSliceMisses} pixel_staging_bytes=${repeatAb[a].pixelStagingBytes} metadata_copy_bytes=${repeatAb[a].metadataCopyBytes} gva_imports=${repeatAb[a].guestAccessImports} read_hits=${repeatAb[a].inlineReadHits} write_hits=${repeatAb[a].inlineWriteHits} res_creates=${primaryCreates} res_reuses=${primaryReuses} fb_creates=${fbCreates} fb_reuses=${fbReuses}`);
+              if (repeatAb[a].hostOverhead) console.log(`Z2_INLINE_D_HOST_OVERHEAD arm=${a} ${JSON.stringify(repeatAb[a].hostOverhead)}`);
+              console.log(`Z2_SEPARATE_FORK_COW_PROBE arm=${a} primary_commits=${cow[a].primaryModule.wasmBlendCommits} fallback_commits=${cowFb} live_d_accepted=${cow[a].liveWineModeDAccepted} pf_unwinds=${cow[a].pageFaultUnwinds} same_rip_restarts=${cow[a].sameRipRestarts} x86_fb=${cow[a].x86FallbackCalls} code_flag_violations=${cow[a].codeFlagDirectWriteViolations}`);
+            }
+            const inlineArmsAccepted =
+              ["d0", "z3e", "z3e_wp", "z3e_v128"].every(
+                (a) => pe[a].liveWineModeDAccepted === true && repeatAb[a].liveWineModeDAccepted === true,
+              ) &&
+              ["e_auto", "e_auto_simd"].every(
+                (a) => pe[a].liveWineModeDAccepted === true && repeatAb[a].liveWineModeDAccepted === true && cow[a].liveWineModeDAccepted === true,
+              ) &&
+              pe.c.liveWineModeDAccepted === false;
+            if (!inlineArmsAccepted) {
+              throw new Error("WINE-METRICS-1231-1918 observed inline evidence check failed");
+            }
+            const summary = {
+              schema: "z2.abi10.live_wine_inline_d.summary.v7",
+              policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
+              traceInTimedLoop: false,
+              c2KernelArtifact: 18316168022,
+              h3Artifact: 18370094464,
+              z3Artifact: 18338241790,
+              z3PageSliceStatsArtifact: 18325563472,
+              c1Artifact: 18358149315,
+              liveLinuxIntegration: true,
+              liveWineModeDAccepted: inlineArmsAccepted,
+              eAutoPhaseAttribution: {
+                pe_smoke: "c1_atomic_2_of_5_plus_mode_c_3_of_5",
+                repeat_ab_136: "c1_atomic_fused_self_contained",
+                fork_cow_src_alpha_255: "c1_atomic_primary_2_of_2",
+                fork_cow_const_alpha_220: "c1_atomic_primary_1_of_1",
+              },
+              vmHaltTuples,
+              realWinePeResults: pe,
+              repeatedAbGuestResults: repeatGuest,
+              repeatedAbHostResults: repeatAb,
+              separateForkCowProbeResults: cow,
+              separateEAutoPrimaryCowProbeResults: eautoCow,
+            };
+            fs.writeFileSync("out/evidence-live-d/live-wine-inline-d-summary.json", JSON.stringify(summary, null, 2) + "\n");
+            console.log(`Z2_LIVE_WINE_FAIR_8ARM_AB=PASS policy=PROTON-COUNTERS-1231-2037 arms=8/8 trace=0 pe_commits=5/5 repeat_iters=64 sha64=${ref64.slice(0,12)} sha256=${ref256.slice(0,12)} stock64=${stock64} stock256=${stock256} z3e_wp64=${repeatGuest.z3e_wp.s64.qpc_ms} z3e_wp256=${repeatGuest.z3e_wp.s256.qpc_ms} z3e_v128_64=${repeatGuest.z3e_v128.s64.qpc_ms} z3e_v128_256=${repeatGuest.z3e_v128.s256.qpc_ms} e_auto64=${repeatGuest.e_auto.s64.qpc_ms} e_auto256=${repeatGuest.e_auto.s256.qpc_ms} e_auto_simd64=${repeatGuest.e_auto_simd.s64.qpc_ms} e_auto_simd256=${repeatGuest.e_auto_simd.s256.qpc_ms} code_flag_violations=0 vm_halts=8/8`);
+          ' | tee out/evidence-live-d/summary-banner.txt
+          # The last arm above is previous-A. Each invocation stages a fresh disk.
+          run_wine_arm e_auto_simd c1-simd-current "$evidence/current-a"
+          run_wine_arm e_auto_simd c1-simd-current "$evidence/current-b"
+          run_wine_arm e_auto_simd c1-frontend "$evidence/previous-b"
+          node test/wine-win32u-live/compare_frontend_simd.mjs "$evidence" | tee "$evidence/frontend-simd.json"
+
+      - name: Upload live ABI 10 UP64 Wine 11.0 inline D / Z3E / COW evidence (for C3 #117)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-live-inline-d-${{ github.sha }}
+          path: out/evidence-live-d
+          retention-days: 14
+          if-no-files-found: warn
+
+  proton-ge11-20-mode-d-live:
+    needs: [contract-and-pe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53063478751'
+          name: wine-win32u-inline-cd-9a3154679e28e3bc96b4b2e9936348f4df4ccda6
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880690426'
+          name: proton-source-overlay-646821b9b866f39914de8271a63c88af3938f592
+          path: ${{ runner.temp }}/c1-ge
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880264292'
+          name: abi10-proton-x64-data-overlay-52880264292-1
+          path: ${{ runner.temp }}/z3-ge-data
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Run matched GE-Proton11-20 Mode D fair TRACE=0 (a_stock vs z3e_v128) + fork-COW
+        timeout-minutes: 28
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends zstd
+          UNKERNEL="$RUNNER_TEMP/unkernel-ge-mode-d"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/ge-mode-d-work"
+          mkdir -p "$wdir" out/evidence-ge-mode-d
+          fallocate -d "$bdir/components/wine-data.img" 2>/dev/null || true
+          zstd -d --sparse "$RUNNER_TEMP/z3-ge-data/proton-x64-data.img.zst" -o "$wdir/proton-x64-data.img"
+
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_mode_d.mjs \
+            --mode proton_d_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-mode-d" \
+            --win32u-so "$RUNNER_TEMP/c1-ge/pair/win32u-stock-x86_64.so" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+            --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
+          KWFEX_WINE_LIVE_ARM="z3e_v128" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_RESIDENT_INSTANCE="1" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_mode_d.mjs \
+            --mode proton_z3e_v128 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-mode-d" \
+            --win32u-so "$RUNNER_TEMP/c1-ge/pair/win32u-z2-modified-x86_64.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_c2_provider.so" \
+            --pe "$PWD/inputs/pe/alphablend_probe.exe" \
+            --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe" \
+            --cow-probe "$PWD/inputs/pe/wine_cow_fork_probe"
+
+          diff -u out/evidence-ge-mode-d/proton_d_stock-stdout.txt out/evidence-ge-mode-d/proton_z3e_v128-stdout.txt
+          ge_hits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-ge-mode-d/proton_z3e_v128-stderr.txt)
+          ge_fb=$(grep -c "Z2_WINE_BLEND_STOCK_CALL\|Z2_WINE_BLEND_THUNK_ERROR" out/evidence-ge-mode-d/proton_z3e_v128-stderr.txt || true)
+          ge_rhits=$(grep -c "Z2_WINE_BLEND_THUNK_HIT" out/evidence-ge-mode-d/proton_z3e_v128-repeat-stderr.txt || true)
+          test "$ge_hits" -eq 5
+          test "$ge_fb" -eq 0
+          test "$ge_rhits" -eq 0
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const pe = JSON.parse(fs.readFileSync("out/evidence-ge-mode-d/proton_z3e_v128-stats.json", "utf8"));
+            const rep = JSON.parse(fs.readFileSync("out/evidence-ge-mode-d/proton_z3e_v128-repeat-stats.json", "utf8"));
+            const cow = JSON.parse(fs.readFileSync("out/evidence-ge-mode-d/proton_z3e_v128-cow-stats.json", "utf8"));
+            const exStock = JSON.parse(fs.readFileSync("out/evidence-ge-mode-d/proton_d_stock-exit.json", "utf8"));
+            const exCand = JSON.parse(fs.readFileSync("out/evidence-ge-mode-d/proton_z3e_v128-exit.json", "utf8"));
+            for (const [k, ex] of [["proton_d_stock", exStock], ["proton_z3e_v128", exCand]]) {
+              if (ex.code !== 0 || ex.kind !== "halt" || ex.reason !== "halt") {
+                throw new Error(`bad exit tuple for ${k}: ${JSON.stringify(ex)}`);
+              }
+            }
+            const rtxt = (m) => [...fs.readFileSync(`out/evidence-ge-mode-d/${m}-repeat-stdout.txt`, "utf8").matchAll(/^Z2_REPEAT_AB_RESULT (\{.*\})$/gm)].map((x) => JSON.parse(x[1]));
+            const gs = rtxt("proton_d_stock"), gz = rtxt("proton_z3e_v128");
+            const s64 = gs.find((x) => x.w === 64), s256 = gs.find((x) => x.w === 256);
+            const z64 = gz.find((x) => x.w === 64), z256 = gz.find((x) => x.w === 256);
+            if (!s64 || !s256 || !z64 || !z256) throw new Error("missing repeat results");
+            if (s64.dst_sha256 !== z64.dst_sha256 || s256.dst_sha256 !== z256.dst_sha256) throw new Error("GE-Proton Mode D pixel hash mismatch");
+            // PROTON-COUNTERS-1231-2037: exact commit counts, resident reuse, real measured copy counters!
+            if (pe.dispatchAttempts !== 5 || pe.wasmBlendCommits !== 5 || pe.variant8888 !== 4 || pe.variant32 !== 1) {
+              throw new Error(`GE-Proton Mode D PE count mismatch: ${JSON.stringify(pe)}`);
+            }
+            if (rep.dispatchAttempts !== 136 || rep.wasmBlendCommits !== 136) {
+              throw new Error(`GE-Proton Mode D repeat count mismatch: ${JSON.stringify(rep)}`);
+            }
+            const primaryCreates = pe.primaryModule.residentInstanceCreates + rep.primaryModule.residentInstanceCreates;
+            if (primaryCreates !== 1 || rep.primaryModule.residentInstanceReuses < 135) {
+              throw new Error(`GE-Proton Mode D resident reuse mismatch: creates=${primaryCreates} reuses=${rep.primaryModule.residentInstanceReuses}`);
+            }
+            if (
+              typeof pe.pixelStagingBytes !== "number" || typeof pe.metadataCopyBytes !== "number" ||
+              typeof rep.pixelStagingBytes !== "number" || typeof rep.metadataCopyBytes !== "number" ||
+              pe.metadataCopyBytes <= 0 || rep.metadataCopyBytes <= 0
+            ) {
+              throw new Error(`PROTON-COUNTERS-1231-2037 missing real measured copy counters: pe=${JSON.stringify(pe.copyAccounting)} rep=${JSON.stringify(rep.copyAccounting)}`);
+            }
+            if (pe.liveWineModeDAccepted !== true || rep.liveWineModeDAccepted !== true) throw new Error("WINE-METRICS-1231-1918 observed inline hits required");
+            if (rep.pageSliceStatsStatus !== "observed" || BigInt(rep.pageSliceHits ?? "0") <= 0n || BigInt(rep.pageSliceMisses ?? "0") !== 0n) throw new Error(`Expected observed non-zero pageSliceHits and 0 misses on GE-Proton Mode D: status=${rep.pageSliceStatsStatus} hits=${rep.pageSliceHits} misses=${rep.pageSliceMisses}`);
+            if (pe.x86FallbackCalls !== 0 || rep.x86FallbackCalls !== 0 || cow.x86FallbackCalls !== 0) throw new Error("x86 fallback violation");
+            if (pe.codeFlagDirectWriteViolations !== 0 || rep.codeFlagDirectWriteViolations !== 0 || cow.codeFlagDirectWriteViolations !== 0) throw new Error("code_flag violation");
+            if (cow.pageFaultUnwinds < 2 || cow.sameRipRestarts < 2) throw new Error("expected fork-COW pf_unwinds >= 2 and restarts >= 2");
+            const spd64 = (s64.qpc_ms / z64.qpc_ms).toFixed(2);
+            const spd256 = (s256.qpc_ms / z256.qpc_ms).toFixed(2);
+            const geSummary = {
+              schema: "z2.abi10.ge_proton_mode_d.summary.v1",
+              policy: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
+              comparison_scope: "stock_vs_optimized_config_single_op",
+              implementation_class: "manual_simd_v128",
+              traceInTimedLoop: false,
+              c2KernelArtifact: 18316168022,
+              h3Artifact: 18370094464,
+              liveLinuxIntegration: true,
+              liveWineModeDAccepted: pe.liveWineModeDAccepted && rep.liveWineModeDAccepted,
+              vmHaltTuples: { proton_d_stock: exStock, proton_z3e_v128: exCand },
+              guestRepeatResults: { proton_d_stock: { s64, s256 }, proton_z3e_v128: { z64, z256 } },
+              peStats: pe,
+              repeatStats: rep,
+              cowStats: cow,
+            };
+            fs.writeFileSync("out/evidence-ge-mode-d/ge-proton-mode-d-summary.json", JSON.stringify(geSummary, null, 2) + "\n");
+            const geIqr = typeof z64.qpc_batch_iqr_ms === "number" ? ` iqr64_b=${z64.qpc_batch_iqr_ms} iqr256_b=${z256.qpc_batch_iqr_ms}` : "";
+            console.log(`Z2_GE_PROTON11_20_MODE_D_Z3E_V128=PASS policy=PROTON-COUNTERS-1231-2037 comparison_scope=stock_vs_optimized_config_single_op trace=0 pe_commits=${pe.wasmBlendCommits} rep_commits=${rep.wasmBlendCommits} pixel_staging_bytes=${rep.pixelStagingBytes} metadata_copy_bytes=${rep.metadataCopyBytes} pe_pixel_staging_bytes=${pe.pixelStagingBytes} pe_metadata_copy_bytes=${pe.metadataCopyBytes} qpc64_stock=${s64.qpc_ms} qpc64_z3e_v128=${z64.qpc_ms} spd64=${spd64}x qpc256_stock=${s256.qpc_ms} qpc256_z3e_v128=${z256.qpc_ms} spd256=${spd256}x${geIqr} page_slice_status=${rep.pageSliceStatsStatus} page_slice_hits=${rep.pageSliceHits} page_slice_misses=${rep.pageSliceMisses} res_creates=${primaryCreates} res_reuses=${rep.primaryModule.residentInstanceReuses} x86_fb=0 code_flag_violations=0 cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
+          ' | tee out/evidence-ge-mode-d/summary-banner.txt
+
+      - name: Upload matched GE-Proton11-20 Mode D evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-ge-proton11-20-mode-d-${{ github.sha }}
+          path: out/evidence-ge-mode-d
+          retention-days: 14
+          if-no-files-found: warn
+
+  live-wine-multiop-gdi:
+    needs: [contract-and-pe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53063478751'
+          name: wine-win32u-inline-cd-9a3154679e28e3bc96b4b2e9936348f4df4ccda6
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Compute multiop win32u.so cache key
+        id: mo-build
+        run: |
+          set -euo pipefail
+          PATCH_SHA="$(sha256sum thunk/wine/win32u-thunk/win32u-dib-multiop-hook.patch | awk '{print $1}')"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: mo-cache
+        with:
+          path: out/win32u-multiop
+          key: wine11-win32u-multiop-${{ env.WINE_PIN }}-${{ steps.mo-build.outputs.patch_sha }}-u2404
+
+      - name: Compile multiop win32u.so overlay if cache miss
+        if: steps.mo-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config git
+          mkdir -p /tmp/wine-mo-src /tmp/wine-mo-build out/win32u-multiop
+          git -C /tmp/wine-mo-src init -q
+          git -C /tmp/wine-mo-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
+          git -C /tmp/wine-mo-src checkout -q FETCH_HEAD
+          git -C /tmp/wine-mo-src apply --recount --check "$PWD/thunk/wine/win32u-thunk/win32u-dib-multiop-hook.patch"
+          git -C /tmp/wine-mo-src apply --recount "$PWD/thunk/wine/win32u-thunk/win32u-dib-multiop-hook.patch"
+          cd /tmp/wine-mo-build
+          /tmp/wine-mo-src/configure \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite --without-fontconfig --without-freetype \
+            >/tmp/wine-mo-cfg.log 2>&1 || { tail -n 80 /tmp/wine-mo-cfg.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-mo-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-mo-make.log 2>&1 || \
+            { tail -n 100 /tmp/wine-mo-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/wine-mo-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-multiop/win32u.so"
+          sha256sum "$GITHUB_WORKSPACE/out/win32u-multiop/win32u.so"
+
+      - name: Boot live ABI 10 UP64 Linux Wine 11.0 multi-op GDI (m_stock vs multi_z3e_v128) + multi-op fork-COW
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          UNKERNEL="$RUNNER_TEMP/unkernel-multiop-c2"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/multiop-vm-work"
+          mkdir -p "$wdir" out/evidence-multiop
+
+          node --experimental-strip-types test/wine-win32u-live/run_live_multiop_c2.mjs \
+            --arm m_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-multiop" \
+            --multi-pe "$PWD/inputs/pe/gdi_multiop_repeat_probe.exe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_multiop_preload.mjs" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+          node --experimental-strip-types test/wine-win32u-live/run_live_multiop_c2.mjs \
+            --arm multi_z3e_v128 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-multiop" \
+            --multi-pe "$PWD/inputs/pe/gdi_multiop_repeat_probe.exe" \
+            --overlay-win32u "$PWD/out/win32u-multiop/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_multiop_c2_provider.so" \
+            --cow-probe "$PWD/inputs/pe/wine_multiop_cow_fork_probe"
+
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const parse = (a) => [...fs.readFileSync(`out/evidence-multiop/${a}-stdout.txt`, "utf8").matchAll(/^Z2_MULTIOP_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
+            const base = parse("m_stock");
+            const cand = parse("multi_z3e_v128");
+            if (base.length !== 50 || cand.length !== 50) throw new Error(`expected 50 multi-op results (25 ops x 2 sizes), got base=${base.length} cand=${cand.length}`);
+            const rows = [];
+            for (const b of base) {
+              const c = cand.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+              if (!c || c.dst_sha256 !== b.dst_sha256) throw new Error(`MULTIOP PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              const spd = c.qpc_ms > 0 ? (b.qpc_ms / c.qpc_ms).toFixed(2) : "n/a";
+              rows.push({
+                op: b.op,
+                size: `${b.w}x${b.h}`,
+                stock_ms: b.qpc_ms,
+                multi_ms: c.qpc_ms,
+                speedup: `${spd}x`,
+                stock_iqr_ms: b.qpc_batch_iqr_ms ?? null,
+                multi_iqr_ms: c.qpc_batch_iqr_ms ?? null,
+                stock_samples: b.samples ?? null,
+                multi_samples: c.samples ?? null,
+                sha: b.dst_sha256.slice(0, 12),
+              });
+              const iqrInfo = (typeof c.qpc_batch_iqr_ms === "number") ? ` iqr_b=${c.qpc_batch_iqr_ms}` : "";
+              console.log(`Z2_MULTIOP_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} multi_ms=${c.qpc_ms} spd=${spd}x${iqrInfo} sha=${b.dst_sha256.slice(0,12)}`);
+            }
+            const startup = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-startup-stats.json", "utf8"));
+            const pe = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-stats.json", "utf8"));
+            const cow = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-cow-stats.json", "utf8"));
+            if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed") throw new Error(`WINE-METRICS-1231-1918 fail: ${JSON.stringify(pe)}`);
+            // GDI-ATTRIBUTION-0101-0030: strict 3-phase attribution:
+            //   1. startupPerOp: --init-only wineserver/desktop startup (copy_rect_32, stretch_blit_32=1)
+            //   2. processInitPerOp: per-process user32/win32u 32x32 cursor/icon DIB init before 1st AlphaBlend
+            //   3. probePerOp: EXACT 7-op benchmark loop counts (ZERO tolerance, ZERO 32x32 noise!)
+            const procInit = pe.processInitStats;
+            if (!procInit) throw new Error("GDI-ATTRIBUTION-0101-0030 missing processInitStats snapshot");
+            const totalCreates = startup.residentInstanceCreates + procInit.residentInstanceCreates + pe.residentInstanceCreates;
+            const totalReuses = startup.residentInstanceReuses + procInit.residentInstanceReuses + pe.residentInstanceReuses;
+            if (totalCreates !== 1 || totalReuses > 4400) throw new Error(`expected single resident instance with <=4400 total reuses, got creates=${totalCreates} reuses=${totalReuses}`);
+            console.log(`Z2_MULTIOP_STARTUP_PEROP=${JSON.stringify(startup.perOp)}`);
+            console.log(`Z2_MULTIOP_PROCESS_INIT_PEROP=${JSON.stringify(procInit.perOp)}`);
+            console.log(`Z2_MULTIOP_PROCESS_INIT_COPY_RECT_SIZES=${JSON.stringify(procInit.copyRect32Sizes ?? {})}`);
+            console.log(`Z2_MULTIOP_PROBE_PEROP=${JSON.stringify(pe.perOp)}`);
+            console.log(`Z2_MULTIOP_PROBE_COPY_RECT_SIZES=${JSON.stringify(pe.copyRect32Sizes ?? {})}`);
+            const totalLayoutChecks = (startup.hostOverhead?.layoutChecksPerformed ?? 0) + (procInit.hostOverhead?.layoutChecksPerformed ?? 0) + (pe.hostOverhead?.layoutChecksPerformed ?? 0);
+            const totalLayoutCached = (startup.hostOverhead?.layoutChecksCached ?? 0) + (procInit.hostOverhead?.layoutChecksCached ?? 0) + (pe.hostOverhead?.layoutChecksCached ?? 0);
+            if (totalLayoutChecks < 1 || totalLayoutChecks > 4 || totalLayoutCached < 3500) {
+              throw new Error(`host layout cache mismatch: checks=${totalLayoutChecks} cached=${totalLayoutCached}`);
+            }
+            if ((pe.hostOverhead?.zeroAllocReads ?? 0) < 7000 || (pe.hostOverhead?.stagePtrCached ?? 0) < 7000 || (pe.hostOverhead?.pendingFaultFastSkips ?? 0) < 3500) {
+              throw new Error(`host overhead fast-path counters too low: ${JSON.stringify(pe.hostOverhead)}`);
+            }
+            console.log(`Z2_MULTIOP_HOST_OVERHEAD=${JSON.stringify({ totalLayoutChecks, totalLayoutCached, startup: startup.hostOverhead, processInit: procInit.hostOverhead, probe: pe.hostOverhead })}`);
+            // Exact copy_rect_32 decomposition (verified in Wine db11d0fe dlls/win32u/bitblt.c:321):
+            //   - 136 from copy_rect_32_disjoint (68@64x64 + 68@256x256)
+            //   - 136 from nulldrv_StretchBlt calling pPutImage -> dibdrv_PutImage -> copy_rect(R2_COPYPEN)
+            //     after stretch_bitmapinfo (op=6) returns ERROR_SUCCESS (68@64x64 + 68@256x256)
+            //   Total exact probePerOp.copy_rect_32 === 272 (136@64x64 + 136@256x256, ZERO 32x32!).
+            //   Exact copy_rect_32_memmove === 272 (2 overlap BitBlts/iter x 68 iters x 2 sizes).
+            //   Exact gradient_rect_32 === 272 (136 GRADIENT_FILL_RECT_H + 136 GRADIENT_FILL_RECT_V).
+            //   Exact blend_565 === 136, blend_555 === 136 (16-bpp RGB565 & RGB555 AlphaBlend).
+            const exactProbeExpect = {
+              blend_8888: 136,
+              blend_32: 136,
+              solid_rects_32: 136,
+              rop_xor_32: 136,
+              copy_rect_32: 272,
+              copy_rect_32_memmove: 272,
+              stretch_blit_32: 136,
+              gradient_rect_32: 272,
+              blend_565: 136,
+              blend_555: 136,
+              blend_stretch_8888: 136,
+              transparent_blit_32: 136,
+              gradient_triangle_32: 136,
+              patblt_invert_32: 136,
+              transparent_stretch_32: 136,
+              blend_24: 136,
+              blend_stretch_32: 136,
+              patblt_patinvert_32: 136,
+              rop_and_32: 136,
+              rop_or_32: 136,
+              patblt_blackness_32: 136,
+              patblt_whiteness_32: 136,
+              solid_16: 136,
+              copy_rect_24: 136,
+            };
+            for (const [opName, expCommits] of Object.entries(exactProbeExpect)) {
+              const got = pe.perOp[opName]?.commits ?? -1;
+              if (got !== expCommits) {
+                throw new Error(`GDI-ATTRIBUTION-0101-0030 exact probePerOp mismatch for ${opName}: expected=${expCommits} got=${got} processInitPerOp=${JSON.stringify(procInit.perOp)} probePerOp=${JSON.stringify(pe.perOp)}`);
+              }
+            }
+            const ps = pe.copyRect32Sizes ?? {};
+            if (Object.keys(ps).length !== 2 || ps["64x64"] !== 136 || ps["256x256"] !== 136) {
+              throw new Error(`GDI-ATTRIBUTION-0101-0030 expected exact probe copyRect32Sizes {64x64:136,256x256:136} (zero 32x32!), got ${JSON.stringify(ps)}`);
+            }
+            if (pe.copyAccounting.metadataCopyBytes <= 0 || cow.copyAccounting.metadataCopyBytes <= 0) throw new Error("PROTON-COUNTERS-1231-2037 missing measured copy bytes");
+            if (pe.x86FallbackCalls !== 0 || cow.x86FallbackCalls !== 0) throw new Error("x86 fallback violation");
+            if (cow.pageFaultUnwinds < 2 || cow.sameRipRestarts < 2) throw new Error(`expected multiop fork-COW restarts >= 2, got ${JSON.stringify(cow)}`);
+            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v6", policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", sampling: "4x16_steady_state_after_warmup4", c2KernelArtifact: 18316168022, h3Artifact: 18370094464, ops: 25, cases: 50, rows, hostOverhead: { totalLayoutChecks, totalLayoutCached, startup: startup.hostOverhead, processInit: procInit.hostOverhead, probe: pe.hostOverhead }, startupPerOp: startup.perOp, processInitPerOp: procInit.perOp, probePerOp: pe.perOp, startupStats: startup, processInitStats: procInit, peStats: pe, cowStats: cow };
+            fs.writeFileSync("out/evidence-multiop/live-wine-multiop-summary.json", JSON.stringify(summary, null, 2) + "\n");
+            console.log(`Z2_LIVE_WINE_MULTIOP_GDI=PASS cases=50/50 ops=25 startup_reuses=${startup.residentInstanceReuses} proc_init_reuses=${procInit.residentInstanceReuses} probe_reuses=${pe.residentInstanceReuses} res_creates=${totalCreates} res_reuses=${totalReuses} pixel_staging_bytes=${pe.copyAccounting.pixelStagingBytes} metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
+          ' | tee out/evidence-multiop/summary-banner.txt
+
+      - name: Upload live multi-op GDI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-live-multiop-${{ github.sha }}
+          path: out/evidence-multiop
+          retention-days: 14
+          if-no-files-found: warn
+
+  live-wine-vtable-m1:
+    needs: [contract-and-pe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+      # C1 checked backing copy, compared with the bytewise control.
+      C1_DIR_RUN_ID: '53116980682'
+      C1_DIR_ARTIFACT: 'guestva-marked-frontend-e0a6a726f990ae4203c9e5f12a80070474860e8e'
+      C1_DIR_MERGE_REF: 'e0a6a726f990ae4203c9e5f12a80070474860e8e'
+      C1_DIR_WP_SHA: '988d92dbed44493482fb6ed8cc8e35087931127e62fdf8da49a7c3a95a640fcc'
+      C1_DIR_DIR: inputs/c1-directional-m1-vtable
+      C1_UP_RUN: '53123786257'
+      C1_UP_REF: 'a5491a86b4066c7083cbf98b54ba2f49d529a4ef'
+      C1_UP_SHA: 'b19148135c908400085a16a8b8329113faca8c99c9c4afa6f45235ce1d12a505'
+      C1_ROWS_RUN: '53139316610'
+      C1_ROWS_REF: '99ccb416616e576a923ab77d8286f92e53be49f2'
+      C1_ROWS_SHA: '28ce2c7eeac78215cd8dfd647faf8157c8eb3e96d64658871193bae1f8b43456'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53063478751'
+          name: wine-win32u-inline-cd-9a3154679e28e3bc96b4b2e9936348f4df4ccda6
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53089958974'
+          name: kwfex-h3-dibdrv-kpf1-live-bundle-a6c0c5fa42e0ee5bc9df6d5d04c21b8298f8a9f8
+          path: inputs/h3-kpf1-upstream
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53100983823'
+          name: guestva-marked-frontend-b31ac75c332dd967c941751f38493c39e0e39470
+          path: inputs/c1-m1-vtable
+
+      - name: Validate directional C1 artifact pins
+        run: |
+          set -euo pipefail
+          [[ "$C1_DIR_RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$C1_DIR_MERGE_REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$C1_DIR_WP_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test -n "$C1_DIR_ARTIFACT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.C1_DIR_RUN_ID }}
+          name: ${{ env.C1_DIR_ARTIFACT }}
+          path: ${{ env.C1_DIR_DIR }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.C1_UP_RUN }}
+          name: guestva-marked-frontend-${{ env.C1_UP_REF }}
+          path: inputs/c1-up
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.C1_ROWS_RUN }}
+          name: guestva-marked-frontend-${{ env.C1_ROWS_REF }}
+          path: inputs/c1-rows
+
+      - name: Use the same emitter revision as the pinned C1 artifact
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: cab9dcb72203d8d272fdd285e645e56ad4e88662
+          path: inputs/z3-source
+          sparse-checkout: thunk/fastmem-fex/inline
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Verify and stage the pinned Wine driver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18411792368/zip > inputs/driver.zip
+          echo 'a8315d1a45a549162337f1f364fe2a984c9d9cdd761e98f859448680deb13eb2  inputs/driver.zip' | sha256sum -c -
+          unzip -q inputs/driver.zip -d inputs/driver
+          (cd inputs/driver && sha256sum -c SHA256SUMS)
+      - name: Compute M1 vtable win32u.so cache key
+        id: vt-build
+        run: |
+          set -euo pipefail
+          PATCH_SHA="$(sha256sum thunk/wine/win32u-thunk/{win32u-dib-vtable-m1-hook.patch,win32u-kdf1-driver.patch,kwfex_kdf1_driver.h,kwfex_kdf1_provider.h} inputs/driver/kwfex_dibdrv_driver_contract_v1.h | sha256sum | awk '{print $1}')"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: vt-cache
+        with:
+          path: out/win32u-vtable-m1
+          key: wine11-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-u2404
+
+      - name: Compile M1 vtable win32u.so overlay if cache miss
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config git
+          mkdir -p /tmp/wine-vt-src /tmp/wine-vt-build out/win32u-vtable-m1
+          git -C /tmp/wine-vt-src init -q
+          git -C /tmp/wine-vt-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
+          git -C /tmp/wine-vt-src checkout -q FETCH_HEAD
+          git -C /tmp/wine-vt-src apply --recount --check "$PWD/thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-vt-src apply --recount "$PWD/thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch"
+          cd /tmp/wine-vt-build
+          /tmp/wine-vt-src/configure \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite --without-fontconfig --without-freetype \
+            >/tmp/wine-vt-cfg.log 2>&1 || { tail -n 80 /tmp/wine-vt-cfg.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-vt-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-vt-make.log 2>&1 || \
+            { tail -n 100 /tmp/wine-vt-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/wine-vt-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+          sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+
+          # Preserve the original control overlay; rebuild only the affected Wine TU and link.
+          hooks="$GITHUB_WORKSPACE/thunk/wine/win32u-thunk"
+          patch="$hooks/win32u-kdf1-driver.patch"
+          git -C /tmp/wine-vt-src apply --recount --check "$patch"
+          git -C /tmp/wine-vt-src apply --recount "$patch"
+          cp "$hooks"/kwfex_kdf1_{provider,driver}.h "$GITHUB_WORKSPACE/inputs/driver/kwfex_dibdrv_driver_contract_v1.h" \
+            /tmp/wine-vt-src/dlls/win32u/dibdrv/
+          make -j"$(nproc)" "${BUILT_SO#/tmp/wine-vt-build/}" >/tmp/wine-kdf1.log 2>&1 || \
+            { tail -n 100 /tmp/wine-kdf1.log; exit 1; }
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/direct.so"
+          grep -aFq 'Z2_DRIVER_DIRECT_COUNTERS' "$GITHUB_WORKSPACE/out/win32u-vtable-m1/direct.so"
+          sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/direct.so"
+
+      - name: Boot live ABI 10 UP64 Linux Wine 11.0 M1 vtable hook and C1 directional comparison
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          UNKERNEL="$RUNNER_TEMP/unkernel-vtable-m1"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          H3_KPF1_WASM="$(find inputs/h3-kpf1-upstream -name dibdrv_full_prims_zc_up64.wasm | head -n 1)"
+          test -n "$H3_KPF1_WASM"
+          H3_KPF1_EXPECTED_SHA="6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab"
+          H3_KPF1_ACTUAL_SHA="$(sha256sum "$H3_KPF1_WASM" | awk '{print $1}')"
+          echo "Z2_VTABLE_M1_H3_KPF1_SHA256=$H3_KPF1_ACTUAL_SHA path=$H3_KPF1_WASM"
+          test "$H3_KPF1_ACTUAL_SHA" = "$H3_KPF1_EXPECTED_SHA"
+          H3_KPF1_DIR="$(dirname "$H3_KPF1_WASM")"
+          if [ -f "$H3_KPF1_DIR/SHA256SUMS" ]; then
+            (cd "$H3_KPF1_DIR" && grep -F "dibdrv_full_prims_zc_up64.wasm" SHA256SUMS | sha256sum -c -)
+          fi
+
+          C1_M1_WASM="$(find inputs/c1-m1-vtable -name wine-m1-vtable-auto-simd-up64.wasm | head -n 1)"
+          test -n "$C1_M1_WASM"
+          C1_M1_DIR="$(dirname "$C1_M1_WASM")"
+          C1_M1_EXPECTED_WASM_SHA="43417bcd1107089437b2cbd1ef355dfffbb0f8d9d74d6ff1fde5c777b574f3d2"
+          C1_M1_EXPECTED_PROV_SHA="8bb491d533f6dc4e24d9bc541d1bf3e69bd470029b8694c69aa3df06d66dad37"
+          C1_M1_EXPECTED_MAN_SHA="619d0a02fb66d54b81a2ed0e8fe93ae38ac0bf4f901772dfd4bc4cad3e108048"
+          test "$(sha256sum "$C1_M1_WASM" | awk '{print $1}')" = "$C1_M1_EXPECTED_WASM_SHA"
+          test "$(sha256sum "$C1_M1_DIR/wine-m1-vtable-provenance.json" | awk '{print $1}')" = "$C1_M1_EXPECTED_PROV_SHA"
+          test "$(sha256sum "$C1_M1_DIR/wine-m1-vtable-artifact-manifest.json" | awk '{print $1}')" = "$C1_M1_EXPECTED_MAN_SHA"
+          echo "Z2_VTABLE_M1_C1_SHA256=$C1_M1_EXPECTED_WASM_SHA prov=$C1_M1_EXPECTED_PROV_SHA manifest=$C1_M1_EXPECTED_MAN_SHA"
+
+          C1_DIR_WASM="$C1_DIR_DIR/wine-m1-vtable-auto-simd-up64-wp.wasm"
+          test "$(sha256sum "$C1_DIR_WASM" | awk '{print $1}')" = "$C1_DIR_WP_SHA"
+          jq -e --arg digest "$C1_DIR_WP_SHA" --arg ref "$C1_DIR_MERGE_REF" '
+            .schema == "kwfex.c1.wine-m1-vtable-live.v1" and
+            .c1CheckoutCommit == $ref and
+            .modules.up64.sha256 == $digest and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp.wasm" and
+            .options.emitWriteProbeImport == true and
+            .addedImport == {module:"kwfex_guestva", name:"check_write", kind:"function"}
+          ' "$C1_DIR_DIR/wine-m1-vtable-live-manifest.json" >/dev/null
+          echo "Z2_VTABLE_M1_C1_DIRECTIONAL_SHA256=$C1_DIR_WP_SHA run=$C1_DIR_RUN_ID ref=$C1_DIR_MERGE_REF artifact=$C1_DIR_ARTIFACT"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/vtable-m1-vm-work"
+          mkdir -p "$wdir" out/evidence-vtable-m1
+          node test/wine-win32u-live/emit_c1_live_write_probe.mjs \
+            "$C1_M1_DIR" inputs/z3-source/thunk/fastmem-fex/inline out/evidence-vtable-m1
+
+          KDF1_SOURCE_OFFSET=1 node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+            --arm v_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-vtable-m1" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="manual_v128" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+          node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+            --arm v_m1_vtable \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-vtable-m1" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="upstream_h3" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/$H3_KPF1_DIR" \
+          node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+            --arm v_m1_upstream_h3 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-vtable-m1" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="upstream_c1" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_C1_DIR="$PWD/$C1_M1_DIR" \
+          KWFEX_WINE_C1_WASM="wine-m1-vtable-auto-simd-up64-wp.wasm" \
+          node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+            --arm v_m1_upstream_c1 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-vtable-m1" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
+          # Hold the host dispatcher fixed. Each module gets a fresh VM.
+          test "$C1_UP_SHA" != "$C1_DIR_WP_SHA"
+          echo "$C1_UP_SHA  inputs/c1-up/wine-m1-vtable-auto-simd-up64-wp.wasm" | sha256sum -c -
+          jq -e --arg ref "$C1_UP_REF" --arg digest "$C1_UP_SHA" '
+            .c1CheckoutCommit == $ref and .modules.up64.sha256 == $digest and
+            .options.emitWriteProbeImport == true and .addedImport.name == "check_write"
+          ' inputs/c1-up/wine-m1-vtable-live-manifest.json >/dev/null
+          test "$C1_ROWS_SHA" != "$C1_UP_SHA"
+          echo "$C1_ROWS_SHA  inputs/c1-rows/wine-m1-vtable-auto-simd-up64-wp-rows.wasm" | sha256sum -c -
+          jq -e --arg ref "$C1_ROWS_REF" --arg digest "$C1_ROWS_SHA" --arg up "$C1_UP_SHA" '
+            .c1CheckoutCommit == $ref and .modules.up64.sha256 == $digest and
+            .schema == "kwfex.c1.wine-m1-vtable-live-rows.v1" and .modules.up64.baselineSha256 == $up and
+            .preflightProfile == "up-fault-unwind-rows" and .options.emitWriteProbeImport == true
+          ' inputs/c1-rows/wine-m1-vtable-live-rows-manifest.json >/dev/null
+          # Reverse the two probe arms from the first experiment. Repeat the
+          # same PE in each boot; keep the first-run and later samples separate.
+          for variant in directional rows up; do
+            module_dir="$C1_DIR_DIR"
+            module_name=wine-m1-vtable-auto-simd-up64-wp.wasm
+            repeats=1
+            if [ "$variant" != directional ]; then repeats=4; fi
+            if [ "$variant" = up ]; then module_dir=inputs/c1-up; fi
+            if [ "$variant" = rows ]; then module_dir=inputs/c1-rows; module_name=wine-m1-vtable-auto-simd-up64-wp-rows.wasm; fi
+            NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+            KWFEX_WINE_VTABLE_ARM="upstream_c1" \
+            KWFEX_WINE_PROFILE="up64" \
+            KWFEX_WINE_C1_DIR="$PWD/$module_dir" \
+            KWFEX_WINE_C1_WASM="$module_name" \
+            node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+              --arm "v_m1_upstream_c1_$variant" \
+              --repeat-pe "$repeats" \
+              --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$bdir" \
+              --upstream "$UNKERNEL" \
+              --work "$wdir" \
+              --out "$PWD/out/evidence-vtable-m1" \
+              --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+              --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+              --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+              --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+          done
+
+          node test/wine-win32u-live/report_row_repeats.mjs out/evidence-vtable-m1 4 | tee out/evidence-vtable-m1/repeat-report.txt
+          C1_M1_DIR_ENV="$C1_M1_DIR" node --input-type=module -e '
+            import fs from "node:fs";
+            const H3_KPF1_EXPECTED_SHA = "6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab";
+            const c1Emission = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/c1-write-probe.json", "utf8"));
+            const c1ProvDir = process.env.C1_M1_DIR_ENV;
+            const c1Provenance = JSON.parse(fs.readFileSync(`${c1ProvDir}/wine-m1-vtable-provenance.json`, "utf8"));
+            const c1Manifest = JSON.parse(fs.readFileSync(`${c1ProvDir}/wine-m1-vtable-artifact-manifest.json`, "utf8"));
+            const parse = (a) => [...fs.readFileSync(`out/evidence-vtable-m1/${a}-stdout.txt`, "utf8").matchAll(/^Z2_VTABLE_M1_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
+            const base = parse("v_stock");
+            const cand = parse("v_m1_vtable");
+            const h3up = parse("v_m1_upstream_h3");
+            const c1up = parse("v_m1_upstream_c1");
+            const c1dir = parse("v_m1_upstream_c1_directional");
+            if ([base, cand, h3up, c1up, c1dir].some((arm) => arm.length !== 14)) {
+              throw new Error(`expected 14 M1 vtable results across 5 arms, got base=${base.length} cand=${cand.length} h3up=${h3up.length} c1up=${c1up.length} c1dir=${c1dir.length}`);
+            }
+            const rows = [];
+            for (const b of base) {
+              const c = cand.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+              const u = h3up.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+              const k = c1up.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+              const d = c1dir.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+              if (!c || c.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 MANUAL PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              if (!u || u.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 H3_BRIDGE PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              if (!k || k.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 UPSTREAM_C1 PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              if (!d || d.dst_sha256 !== b.dst_sha256 || d.dst_sha256 !== k.dst_sha256) throw new Error(`VTABLE M1 C1_DIRECTIONAL PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              if (!Number.isFinite(k.qpc_ms) || !Number.isFinite(d.qpc_ms) || k.qpc_ms < 0 || d.qpc_ms < 0)
+                throw new Error(`VTABLE M1 C1 timing invalid op=${b.op} ${b.w}x${b.h}`);
+              const spd = c.qpc_ms > 0 ? (b.qpc_ms / c.qpc_ms).toFixed(2) : "n/a";
+              const spdH3 = u.qpc_ms > 0 ? (b.qpc_ms / u.qpc_ms).toFixed(2) : "n/a";
+              const spdC1 = k.qpc_ms > 0 ? (b.qpc_ms / k.qpc_ms).toFixed(2) : "n/a";
+              const spdDir = d.qpc_ms > 0 ? (b.qpc_ms / d.qpc_ms).toFixed(2) : "n/a";
+              const dirVsControl = k.qpc_ms > 0 && d.qpc_ms > 0 ? (k.qpc_ms / d.qpc_ms).toFixed(2) : "n/a";
+              rows.push({ op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, vtable_ms: c.qpc_ms, spd: `${spd}x`, h3_up_ms: u.qpc_ms, h3_up_spd: `${spdH3}x`, c1_up_ms: k.qpc_ms, c1_up_spd: `${spdC1}x`, iqr_b: c.qpc_batch_iqr_ms, h3_up_iqr_b: u.qpc_batch_iqr_ms, c1_up_iqr_b: k.qpc_batch_iqr_ms, samples: c.samples, sha: b.dst_sha256.slice(0, 12), c1_directional_ms: d.qpc_ms, c1_directional_spd: `${spdDir}x`, c1_directional_iqr_b: d.qpc_batch_iqr_ms, c1_directional_speedup_vs_control: `${dirVsControl}x` });
+              console.log(`Z2_VTABLE_M1_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} vtable_ms=${c.qpc_ms} spd=${spd}x h3_up_ms=${u.qpc_ms} h3_up_spd=${spdH3}x c1_up_ms=${k.qpc_ms} c1_up_spd=${spdC1}x c1_directional_ms=${d.qpc_ms} c1_directional_speedup_vs_control=${dirVsControl}x sha=${b.dst_sha256.slice(0,12)}`);
+            }
+            const assertOrderedMrCow = (arm, cow) => {
+              const ft = cow.faultTrace ?? [];
+              const faultIdx = ft.findIndex((e) => e.event === "multi_rect_preflight_fault");
+              if (faultIdx < 0) {
+                throw new Error(`${arm} missing multi_rect_preflight_fault in faultTrace: ${JSON.stringify(ft)}`);
+              }
+              const mrFault = ft[faultIdx];
+              if (mrFault.faultRect !== 1 || cow.multiRectPreflightFaults !== 1) {
+                throw new Error(`${arm} M1-FAULT-RECT-0101-1250 failed: expected faultRect===1 AND multi_pf===1, got faultRect=${mrFault.faultRect} multi_pf=${cow.multiRectPreflightFaults} event=${JSON.stringify(mrFault)} trace=${JSON.stringify(ft)}`);
+              }
+              const commitIdx = ft.findIndex((e, idx) => idx > faultIdx && e.event === "same_rip_restart_commit" && e.cpuPtr === mrFault.cpuPtr && e.reqVa === mrFault.reqVa && e.op === mrFault.op && e.numRects === mrFault.numRects);
+              if (commitIdx <= faultIdx) {
+                throw new Error(`${arm} M1-FAULT-RECT-0101-1250 failed: missing strictly later matching multi-rect restart commit (faultIdx=${faultIdx}): ${JSON.stringify(ft)}`);
+              }
+              const mrCommit = ft[commitIdx];
+              console.log(`Z2_VTABLE_M1_MULTI_RECT_COW=PASS arm=${arm} faultIdx=${faultIdx} commitIdx=${commitIdx} faultRect=${mrFault.faultRect} faultVa=${mrFault.faultVa} cpuPtr=${mrFault.cpuPtr} reqVa=${mrFault.reqVa} numRects=${mrFault.numRects} multi_pf=${cow.multiRectPreflightFaults} pre_accept_fb=${cow.preAcceptUnsupportedCalls} post_accept_err=${cow.postAcceptFaultCalls} pgd_export=${mrFault.pgd ?? "unavailable_in_c2_18316168022"} rip_export=${mrFault.rip ?? "unavailable_in_c2_18316168022"}`);
+              return { faultIdx, commitIdx, mrFault, mrCommit };
+            };
+            const assertStrictGuestCounters = (arm, stderrPath, minAccepted) => {
+              const lines = (fs.readFileSync(stderrPath, "utf8").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? []);
+              console.log(`Z2_VTABLE_M1_GUEST_COUNTERS_LINES arm=${arm} lines=${JSON.stringify(lines)}`);
+              if (lines.length === 0) {
+                throw new Error(`${arm} missing required Z2_VTABLE_M1_GUEST_COUNTERS line in ${stderrPath}`);
+              }
+              const parsed = lines.map((l) => {
+                const m = l.match(/accepted=(\d+)\s+stock_x86=(\d+)\s+pre_accept_fb=(\d+)\s+post_accept_err=(\d+)/);
+                if (!m) throw new Error(`${arm} malformed guest counter line: ${l}`);
+                return { accepted: Number(m[1]), stock_x86: Number(m[2]), pre_accept_fb: Number(m[3]), post_accept_err: Number(m[4]), raw: l };
+              });
+              for (const g of parsed) {
+                if (g.stock_x86 !== 0 || g.pre_accept_fb !== 0 || g.post_accept_err !== 0) {
+                  throw new Error(`${arm} expected stock_x86=0 pre_accept_fb=0 post_accept_err=0, got ${g.raw}`);
+                }
+              }
+              const mainGC = [...parsed].sort((a, b) => b.accepted - a.accepted)[0];
+              if (!mainGC || mainGC.accepted < minAccepted) {
+                throw new Error(`${arm} expected accepted>=${minAccepted}, got ${JSON.stringify(parsed)}`);
+              }
+              return { lines, mainGC };
+            };
+
+            const startup = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_vtable-startup-stats.json", "utf8"));
+            const pe = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_vtable-stats.json", "utf8"));
+            const cow = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_vtable-cow-stats.json", "utf8"));
+            if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed") throw new Error(`WINE-METRICS fail (manual): ${JSON.stringify(pe)}`);
+            const sc = pe.slotCommits;
+            if (sc.solid_rects !== 136 || sc.copy_rect_disjoint !== 136 || sc.copy_rect_overlap !== 272 || sc.blend_rects !== 680) {
+              throw new Error(`exact M1 vtable slotCommits mismatch: ${JSON.stringify(sc)} procInit=${JSON.stringify(pe.processInitStats?.slotCommits)}`);
+            }
+            if ((pe.multiRectCalls ?? 0) < 136) {
+              throw new Error(`expected real Wine clipped 2-rect AlphaBlend multiRectCalls>=136, got ${pe.multiRectCalls}`);
+            }
+            const ps = pe.copyRectSizes ?? {};
+            if (Object.keys(ps).length !== 2 || ps["64x64"] !== 68 || ps["256x256"] !== 68) {
+              throw new Error(`M1 vtable copyRectSizes mismatch: ${JSON.stringify(ps)}`);
+            }
+            if (pe.copyAccounting.pixelStagingBytes !== 0 || pe.copyAccounting.metadataCopyBytes <= 0 || pe.x86FallbackCalls !== 0) {
+              throw new Error(`M1 vtable accounting mismatch: ${JSON.stringify(pe.copyAccounting)}`);
+            }
+            const totalLayoutChecks = (startup.hostOverhead?.layoutChecksPerformed ?? 0) + (pe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (pe.hostOverhead?.layoutChecksPerformed ?? 0);
+            const totalLayoutCached = (startup.hostOverhead?.layoutChecksCached ?? 0) + (pe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (pe.hostOverhead?.layoutChecksCached ?? 0);
+            if (totalLayoutChecks < 1 || totalLayoutChecks > 4 || totalLayoutCached < 900) {
+              throw new Error(`M1 vtable layout cache mismatch: checks=${totalLayoutChecks} cached=${totalLayoutCached}`);
+            }
+            if (cow.pageFaultUnwinds < 4 || cow.sameRipRestarts < 4 || (cow.preAcceptUnsupportedCalls ?? 0) !== 0 || (cow.postAcceptFaultCalls ?? 0) !== 0 || cow.x86FallbackCalls !== 0) {
+              throw new Error(`M1 vtable 3-slot + multi-rect fork-COW mismatch: ${JSON.stringify(cow)}`);
+            }
+            const manCowTrace = assertOrderedMrCow("manual_v128", cow);
+            const manGC = assertStrictGuestCounters("manual_v128", "out/evidence-vtable-m1/v_m1_vtable-stderr.txt", 1088);
+
+            // Upstream H3 KPF1 192B arm (dibdrv_full_prims_zc_up64.wasm, artifact 18381164727, directional self-overlap enabled!)
+            const h3Startup = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_h3-startup-stats.json", "utf8"));
+            const h3Pe = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_h3-stats.json", "utf8"));
+            const h3Cow = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_h3-cow-stats.json", "utf8"));
+            if (h3Pe.moduleSha256 !== H3_KPF1_EXPECTED_SHA) {
+              throw new Error(`upstream_h3 moduleSha256 mismatch: expected ${H3_KPF1_EXPECTED_SHA}, got ${h3Pe.moduleSha256}`);
+            }
+            if (h3Pe.liveWineModeDAccepted !== true || h3Pe.pageSliceStatsStatus !== "observed") {
+              throw new Error(`WINE-METRICS fail (upstream_h3): ${JSON.stringify(h3Pe)}`);
+            }
+            const h3sc = h3Pe.slotCommits;
+            if (h3sc.solid_rects !== 136 || h3sc.copy_rect_disjoint !== 136 || h3sc.copy_rect_overlap !== 272 || h3sc.blend_rects !== 680) {
+              throw new Error(`upstream_h3 exact 3-slot slotCommits mismatch: ${JSON.stringify(h3sc)} procInit=${JSON.stringify(h3Pe.processInitStats?.slotCommits)}`);
+            }
+            if ((h3Pe.multiRectCalls ?? 0) < 136) {
+              throw new Error(`upstream_h3 multiRectCalls<136: ${h3Pe.multiRectCalls}`);
+            }
+            const h3ps = h3Pe.copyRectSizes ?? {};
+            if (Object.keys(h3ps).length !== 2 || h3ps["64x64"] !== 68 || h3ps["256x256"] !== 68) {
+              throw new Error(`upstream_h3 copyRectSizes mismatch: ${JSON.stringify(h3ps)}`);
+            }
+            if (h3Pe.copyAccounting.pixelStagingBytes !== 0 || h3Pe.copyAccounting.metadataCopyBytes <= 0 || h3Pe.x86FallbackCalls !== 0) {
+              throw new Error(`upstream_h3 accounting mismatch: ${JSON.stringify(h3Pe.copyAccounting)}`);
+            }
+            if ((h3Pe.preAcceptUnsupportedCalls ?? 0) !== 0 || (h3Pe.postAcceptFaultCalls ?? 0) !== 0) {
+              throw new Error(`upstream_h3 expected zero fallbacks/errors with 18381164727, got pre=${h3Pe.preAcceptUnsupportedCalls} post=${h3Pe.postAcceptFaultCalls}`);
+            }
+            if (h3Cow.pageFaultUnwinds < 4 || h3Cow.sameRipRestarts < 4 || (h3Cow.preAcceptUnsupportedCalls ?? 0) !== 0 || (h3Cow.postAcceptFaultCalls ?? 0) !== 0 || h3Cow.x86FallbackCalls !== 0) {
+              throw new Error(`upstream_h3 fork-COW mismatch: ${JSON.stringify(h3Cow)}`);
+            }
+            const h3CowTrace = assertOrderedMrCow("upstream_h3", h3Cow);
+            const h3GC = assertStrictGuestCounters("upstream_h3", "out/evidence-vtable-m1/v_m1_upstream_h3-stderr.txt", 1088);
+            const h3LayoutChecks = (h3Startup.hostOverhead?.layoutChecksPerformed ?? 0) + (h3Pe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (h3Pe.hostOverhead?.layoutChecksPerformed ?? 0);
+            const h3LayoutCached = (h3Startup.hostOverhead?.layoutChecksCached ?? 0) + (h3Pe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (h3Pe.hostOverhead?.layoutChecksCached ?? 0);
+
+            // Upstream C1 LLVM auto-FastMem (i16x8) verbatim Wine 11.0 primitives.c (artifact 18385754368, run 53100983823)
+            const c1Startup = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_c1-startup-stats.json", "utf8"));
+            const c1Pe = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_c1-stats.json", "utf8"));
+            const c1Cow = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_c1-cow-stats.json", "utf8"));
+            for (const arm of [c1Startup, c1Pe, c1Cow]) {
+              if (arm.moduleSha256 !== c1Emission.liveSha256 || arm.wasmFile !== c1Emission.file)
+                throw new Error("C1 live dispatch did not use the verified write-probe module");
+            }
+            if (!(c1Cow.hostOverhead.writeProbeCalls > 0)) throw new Error("C1 COW did not call check_write");
+            if (c1Pe.liveWineModeDAccepted !== true || c1Pe.pageSliceStatsStatus !== "observed") {
+              throw new Error(`WINE-METRICS fail (upstream_c1): ${JSON.stringify(c1Pe)}`);
+            }
+            const c1sc = c1Pe.slotCommits;
+            if (c1sc.solid_rects !== 136 || c1sc.copy_rect_disjoint !== 136 || c1sc.copy_rect_overlap !== 272 || c1sc.blend_rects !== 680) {
+              throw new Error(`upstream_c1 exact 3-slot slotCommits mismatch: ${JSON.stringify(c1sc)} procInit=${JSON.stringify(c1Pe.processInitStats?.slotCommits)}`);
+            }
+            if ((c1Pe.multiRectCalls ?? 0) < 136) {
+              throw new Error(`upstream_c1 multiRectCalls<136: ${c1Pe.multiRectCalls}`);
+            }
+            const c1ps = c1Pe.copyRectSizes ?? {};
+            if (Object.keys(c1ps).length !== 2 || c1ps["64x64"] !== 68 || c1ps["256x256"] !== 68) {
+              throw new Error(`upstream_c1 copyRectSizes mismatch: ${JSON.stringify(c1ps)}`);
+            }
+            if (c1Pe.copyAccounting.pixelStagingBytes !== 0 || c1Pe.copyAccounting.metadataCopyBytes <= 0 || c1Pe.x86FallbackCalls !== 0) {
+              throw new Error(`upstream_c1 accounting mismatch: ${JSON.stringify(c1Pe.copyAccounting)}`);
+            }
+            if ((c1Pe.preAcceptUnsupportedCalls ?? 0) !== 0 || (c1Pe.postAcceptFaultCalls ?? 0) !== 0) {
+              throw new Error(`upstream_c1 expected zero fallbacks/errors, got pre=${c1Pe.preAcceptUnsupportedCalls} post=${c1Pe.postAcceptFaultCalls}`);
+            }
+            if (c1Cow.pageFaultUnwinds < 4 || c1Cow.sameRipRestarts < 4 || (c1Cow.preAcceptUnsupportedCalls ?? 0) !== 0 || (c1Cow.postAcceptFaultCalls ?? 0) !== 0 || c1Cow.x86FallbackCalls !== 0) {
+              throw new Error(`upstream_c1 fork-COW mismatch: ${JSON.stringify(c1Cow)}`);
+            }
+            const c1CowTrace = assertOrderedMrCow("upstream_c1", c1Cow);
+            const c1GC = assertStrictGuestCounters("upstream_c1", "out/evidence-vtable-m1/v_m1_upstream_c1-stderr.txt", 1088);
+            const c1LayoutChecks = (c1Startup.hostOverhead?.layoutChecksPerformed ?? 0) + (c1Pe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (c1Pe.hostOverhead?.layoutChecksPerformed ?? 0);
+            const c1LayoutCached = (c1Startup.hostOverhead?.layoutChecksCached ?? 0) + (c1Pe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (c1Pe.hostOverhead?.layoutChecksCached ?? 0);
+
+            // The directional module runs in a separate kernel instance with the same inputs.
+            const dirStartup = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_c1_directional-startup-stats.json", "utf8"));
+            const dirPe = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_c1_directional-stats.json", "utf8"));
+            const dirCow = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_c1_directional-cow-stats.json", "utf8"));
+            const dirManifest = JSON.parse(fs.readFileSync(`${process.env.C1_DIR_DIR}/wine-m1-vtable-live-manifest.json`, "utf8"));
+            if (c1Pe.moduleSha256 === process.env.C1_DIR_WP_SHA)
+              throw new Error("Directional C1 must differ from the automatic control");
+            for (const arm of [dirStartup, dirPe, dirCow]) {
+              if (arm.moduleSha256 !== process.env.C1_DIR_WP_SHA || arm.wasmFile !== "wine-m1-vtable-auto-simd-up64-wp.wasm" || arm.implementationClass !== "llvm_auto_simd_upstream_primitives_c")
+                throw new Error("Directional C1 did not use the pinned write-probe module");
+            }
+            if (!(dirCow.hostOverhead?.writeProbeCalls > 0)) throw new Error("Directional C1 COW did not call check_write");
+            if (dirPe.liveWineModeDAccepted !== true || dirPe.pageSliceStatsStatus !== "observed")
+              throw new Error(`Directional C1 WINE-METRICS fail: ${JSON.stringify(dirPe)}`);
+            const dirSc = dirPe.slotCommits;
+            if (dirSc.solid_rects !== 136 || dirSc.copy_rect_disjoint !== 136 || dirSc.copy_rect_overlap !== 272 || dirSc.blend_rects !== 680 || (dirPe.multiRectCalls ?? 0) < 136)
+              throw new Error(`Directional C1 slot counters mismatch: ${JSON.stringify(dirSc)}`);
+            const dirSizes = dirPe.copyRectSizes ?? {};
+            if (Object.keys(dirSizes).length !== 2 || dirSizes["64x64"] !== 68 || dirSizes["256x256"] !== 68)
+              throw new Error(`Directional C1 copyRectSizes mismatch: ${JSON.stringify(dirSizes)}`);
+            if (dirPe.copyAccounting.pixelStagingBytes !== 0 || dirPe.copyAccounting.metadataCopyBytes <= 0)
+              throw new Error(`Directional C1 accounting mismatch: ${JSON.stringify(dirPe.copyAccounting)}`);
+            for (const s of [dirPe, dirCow]) {
+              if (s.x86FallbackCalls !== 0 || (s.preAcceptUnsupportedCalls ?? 0) !== 0 || (s.postAcceptFaultCalls ?? 0) !== 0)
+                throw new Error(`Directional C1 fallback/error: ${JSON.stringify(s)}`);
+            }
+            if (dirCow.pageFaultUnwinds < 4 || dirCow.sameRipRestarts < 4)
+              throw new Error(`Directional C1 fork-COW mismatch: ${JSON.stringify(dirCow)}`);
+            const dirTrace = assertOrderedMrCow("upstream_c1_directional", dirCow);
+            for (const key of ["rip", "pgd"]) {
+              if (dirTrace.mrFault[key] != null && dirTrace.mrFault[key] !== dirTrace.mrCommit[key])
+                throw new Error(`Directional C1 restart ${key} mismatch`);
+            }
+            const dirGC = assertStrictGuestCounters("upstream_c1_directional", "out/evidence-vtable-m1/v_m1_upstream_c1_directional-stderr.txt", 1088);
+            const dirLayoutChecks = (dirStartup.hostOverhead?.layoutChecksPerformed ?? 0) + (dirPe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (dirPe.hostOverhead?.layoutChecksPerformed ?? 0);
+            const dirLayoutCached = (dirStartup.hostOverhead?.layoutChecksCached ?? 0) + (dirPe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (dirPe.hostOverhead?.layoutChecksCached ?? 0);
+            for (const id of ["v_stock", "v_m1_vtable", "v_m1_upstream_h3", "v_m1_upstream_c1", "v_m1_upstream_c1_directional", "v_m1_upstream_c1_up"]) {
+              const exit = JSON.parse(fs.readFileSync(`out/evidence-vtable-m1/${id}-exit.json`, "utf8"));
+              if (exit.code !== 0 || exit.kind !== "halt" || exit.reason !== "halt")
+                throw new Error(`${id} did not close cleanly: ${JSON.stringify(exit)}`);
+            }
+
+            const summary = { schema: "z2.abi10.live_wine_vtable_m1.summary.v6", policy: "M1-FAULT-RECT-0101-1250+M1-PROVENANCE-0101-1347", contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)", m1LiveRoute: "multi_mem_c2_mem1_page_slice", c2KernelArtifact: 18316168022, h3ManualArtifact: 18370094464, h3UpstreamRun: 53089958974, h3UpstreamArtifact: 18381164727, c1UpstreamRun: 53100983823, c1UpstreamArtifact: 18385754368, armImplementationClass: { v_m1_vtable: "manual_simd_v128", v_m1_upstream_h3: "h3_mem1_bridge_arithmetic", v_m1_upstream_c1: "llvm_auto_simd_upstream_primitives_c" }, armModuleSha256: { v_m1_vtable: pe.moduleSha256, v_m1_upstream_h3: h3Pe.moduleSha256, v_m1_upstream_c1: c1Pe.moduleSha256 }, cases: 14, rows, slotCommits: sc, multiRectCalls: pe.multiRectCalls, guestCounters: manGC.lines, mainGuestCounter: manGC.mainGC, copyRectSizes: ps, hostOverhead: { totalLayoutChecks, totalLayoutCached, probe: pe.hostOverhead }, orderedMultiRectCow: { faultIdx: manCowTrace.faultIdx, commitIdx: manCowTrace.commitIdx, faultRect: manCowTrace.mrFault.faultRect }, startupStats: startup, peStats: pe, cowStats: cow, upstreamH3: { implementationClass: "h3_mem1_bridge_arithmetic", slotCommits: h3sc, multiRectCalls: h3Pe.multiRectCalls, preAcceptUnsupportedCalls: h3Pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: h3Pe.postAcceptFaultCalls, guestCounters: h3GC.lines, mainGuestCounter: h3GC.mainGC, copyRectSizes: h3ps, hostOverhead: { totalLayoutChecks: h3LayoutChecks, totalLayoutCached: h3LayoutCached, probe: h3Pe.hostOverhead }, orderedMultiRectCow: { faultIdx: h3CowTrace.faultIdx, commitIdx: h3CowTrace.commitIdx, faultRect: h3CowTrace.mrFault.faultRect }, startupStats: h3Startup, peStats: h3Pe, cowStats: h3Cow }, upstreamC1: { implementationClass: "llvm_auto_simd_upstream_primitives_c", selectedExport: "kwfex_wine_dib_prim_dispatch_v1", provenance: c1Provenance, manifest: c1Manifest, slotCommits: c1sc, multiRectCalls: c1Pe.multiRectCalls, preAcceptUnsupportedCalls: c1Pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: c1Pe.postAcceptFaultCalls, guestCounters: c1GC.lines, mainGuestCounter: c1GC.mainGC, copyRectSizes: c1ps, hostOverhead: { totalLayoutChecks: c1LayoutChecks, totalLayoutCached: c1LayoutCached, probe: c1Pe.hostOverhead }, orderedMultiRectCow: { faultIdx: c1CowTrace.faultIdx, commitIdx: c1CowTrace.commitIdx, faultRect: c1CowTrace.mrFault.faultRect }, startupStats: c1Startup, peStats: c1Pe, cowStats: c1Cow } };
+            summary.upstreamC1.liveEmission = c1Emission;
+            summary.armImplementationClass.v_m1_upstream_c1_directional = "llvm_auto_simd_upstream_primitives_c";
+            summary.armModuleSha256.v_m1_upstream_c1_directional = dirPe.moduleSha256;
+            for (const [arm, stats] of [["bytewise", c1Pe], ["checked_backing", dirPe]]) {
+              for (const [kind, expected] of [["disjoint", 136], ["overlap", 272]]) {
+                const group = stats.copyExecution[kind];
+                if (group.total.commits !== expected || group.total.dispatchCalls < expected)
+                  throw new Error(`Copy telemetry inconsistent for ${arm}/${kind}`);
+                for (const [size, counters] of Object.entries(group.bySize))
+                  console.log(`Z2_COPY_COUNTERS arm=${arm} kind=${kind} size=${size} ${JSON.stringify(counters)}`);
+              }
+            }
+            summary.upstreamC1Directional = {
+              implementationClass: "llvm_auto_simd_upstream_primitives_c", copyImplementation: "checked_backing_memmove",
+              selectedExport: "kwfex_wine_dib_prim_dispatch_v1",
+              source: { runId: process.env.C1_DIR_RUN_ID, artifact: process.env.C1_DIR_ARTIFACT, mergeRef: process.env.C1_DIR_MERGE_REF, sha256: process.env.C1_DIR_WP_SHA },
+              manifest: dirManifest, slotCommits: dirSc, multiRectCalls: dirPe.multiRectCalls,
+              preAcceptUnsupportedCalls: dirPe.preAcceptUnsupportedCalls, postAcceptFaultCalls: dirPe.postAcceptFaultCalls,
+              guestCounters: dirGC.lines, mainGuestCounter: dirGC.mainGC, copyRectSizes: dirSizes,
+              hostOverhead: { totalLayoutChecks: dirLayoutChecks, totalLayoutCached: dirLayoutCached, probe: dirPe.hostOverhead },
+              orderedMultiRectCow: { faultIdx: dirTrace.faultIdx, commitIdx: dirTrace.commitIdx, faultRect: dirTrace.mrFault.faultRect },
+              startupStats: dirStartup, peStats: dirPe, cowStats: dirCow,
+            };
+            summary.c1ControlVsDirectional = { controlSha256: c1Pe.moduleSha256, directionalSha256: dirPe.moduleSha256,
+              qpcUnit: "ms", speedup: "control_ms / directional_ms", rows: rows.map((r) => ({
+                op: r.op, size: r.size, control_ms: r.c1_up_ms, directional_ms: r.c1_directional_ms,
+                speedup: r.c1_directional_speedup_vs_control,
+              })) };
+            const upPrefix = "out/evidence-vtable-m1/v_m1_upstream_c1_up-";
+            const upStats = ["startup-", "", "cow-"].map(prefix => JSON.parse(fs.readFileSync(upPrefix + prefix + "stats.json", "utf8")));
+            const [, upPe, upCow] = upStats;
+            for (const s of upStats) {
+              if (s.moduleSha256 !== process.env.C1_UP_SHA || s.implementationClass !== dirPe.implementationClass ||
+                  s.x86FallbackCalls !== 0 || s.preAcceptUnsupportedCalls || s.postAcceptFaultCalls)
+                throw new Error("UP probe source or fallback mismatch");
+            }
+            if (upPe.copyAccounting.pixelStagingBytes !== 0 || upPe.liveWineModeDAccepted !== true ||
+                upPe.pageSliceStatsStatus !== "observed" || !(upCow.hostOverhead?.writeProbeCalls > 0) ||
+                !(upCow.pageFaultUnwinds >= 4 && upCow.sameRipRestarts >= 4))
+              throw new Error("UP probe missing direct access or COW restarts");
+            for (const [name, count] of Object.entries(dirSc))
+              if (upPe.slotCommits[name] !== count) throw new Error("UP probe slot mismatch: " + name);
+            assertOrderedMrCow("up", upCow);
+            assertStrictGuestCounters("up", upPrefix + "stderr.txt", 1088);
+            const up = parse("v_m1_upstream_c1_up");
+            if (up.length !== 14) throw new Error("Incomplete UP results");
+            const upRows = c1dir.map(d => {
+              const u = up.find(x => x.op === d.op && x.w === d.w && x.h === d.h);
+              if (!u || u.dst_sha256 !== d.dst_sha256 || !(u.qpc_ms > 0 && d.qpc_ms > 0))
+                throw new Error("UP probe parity or timing mismatch: " + d.op);
+              return {op: d.op, size: d.w + "x" + d.h, checked_ms: d.qpc_ms, up_ms: u.qpc_ms, speedup: d.qpc_ms / u.qpc_ms};
+            });
+            for (const kind of ["disjoint", "overlap"]) {
+              const before = dirPe.copyExecution[kind], after = upPe.copyExecution[kind];
+              for (const [size, ref] of Object.entries(before.bySize)) {
+                const c = after.bySize[size];
+                if (c?.commits !== ref.commits || c.dispatchesWithoutStats !== 0 || c.logicalBytesPerPlane !== ref.logicalBytesPerPlane)
+                  throw new Error("UP copy counter mismatch: " + size);
+                console.log("Z2_UP_PROBES", kind, size, "read_hits", ref.inlineReadHits, c.inlineReadHits, "write_hits", ref.inlineWriteHits, c.inlineWriteHits);
+              }
+            }
+            summary.upProbe = {run: process.env.C1_UP_RUN, ref: process.env.C1_UP_REF, sha256: process.env.C1_UP_SHA, rows: upRows, counters: upPe.copyExecution};
+            for (const r of upRows.filter(x => x.op.includes("copy_rect"))) console.log("Z2_UP_QPC", JSON.stringify(r));
+            console.log("Z2_UP_PROBE=PASS cases=14/14 vm_halts=6/6");
+            const arm = "v_m1_upstream_c1_rows";
+            const prefix = "out/evidence-vtable-m1/" + arm + "-";
+            const read = suffix => JSON.parse(fs.readFileSync(prefix + suffix, "utf8"));
+            const exit = read("exit.json");
+            if (exit.code !== 0 || exit.kind !== "halt" || exit.reason !== "halt") throw new Error("row VM shutdown");
+            const peRows = read("stats.json"), cowRows = read("cow-stats.json");
+            for (const s of [read("startup-stats.json"), peRows, cowRows]) {
+              if (s.moduleSha256 !== process.env.C1_ROWS_SHA || s.implementationClass !== upPe.implementationClass ||
+                  s.x86FallbackCalls !== 0 || s.preAcceptUnsupportedCalls || s.postAcceptFaultCalls)
+                throw new Error("row module mismatch or fallback");
+            }
+            if (peRows.copyAccounting.pixelStagingBytes !== 0 || peRows.liveWineModeDAccepted !== true ||
+                peRows.pageSliceStatsStatus !== "observed" || !(cowRows.hostOverhead?.writeProbeCalls > 0) ||
+                !(cowRows.pageFaultUnwinds >= 4 && cowRows.sameRipRestarts >= 4)) throw new Error("row COW proof");
+            assertOrderedMrCow("rows", cowRows);
+            assertStrictGuestCounters("rows", prefix + "stderr.txt", 1088);
+            for (const [name, count] of Object.entries(dirSc))
+              if (peRows.slotCommits[name] !== count) throw new Error("row slot mismatch: " + name);
+            const results = parse(arm);
+            if (results.length !== 14) throw new Error("incomplete row results");
+            const timings = up.map(u => {
+              const r = results.find(x => x.op === u.op && x.w === u.w && x.h === u.h);
+              if (!r || r.dst_sha256 !== u.dst_sha256 || !(r.qpc_ms > 0)) throw new Error("row parity: " + u.op);
+              return {op: u.op, size: u.w + "x" + u.h, up_ms: u.qpc_ms, rows_ms: r.qpc_ms, speedup: u.qpc_ms / r.qpc_ms};
+            });
+            for (const kind of ["disjoint", "overlap"]) {
+              for (const [size, ref] of Object.entries(upPe.copyExecution[kind].bySize)) {
+                const c = peRows.copyExecution[kind].bySize[size];
+                if (c?.commits !== ref.commits || c.dispatchesWithoutStats !== 0 || c.logicalBytesPerPlane !== ref.logicalBytesPerPlane)
+                  throw new Error("row copy mismatch: " + size);
+                console.log("Z2_ROW_PROBES", kind, size, "read_hits", ref.inlineReadHits, c.inlineReadHits, "write_hits", ref.inlineWriteHits, c.inlineWriteHits);
+              }
+            }
+            for (const r of timings.filter(x => x.op.includes("copy_rect"))) console.log("Z2_ROW_QPC", JSON.stringify(r));
+            summary.rowReuse = {run: process.env.C1_ROWS_RUN, ref: process.env.C1_ROWS_REF, sha256: process.env.C1_ROWS_SHA, timings, counters: peRows.copyExecution};
+            console.log("Z2_ROW_REUSE=PASS cases=14/14 vm_halts=7/7");
+            fs.writeFileSync("out/evidence-vtable-m1/live-wine-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
+            console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=5/5 h3_class=h3_mem1_bridge_arithmetic c1_class=llvm_auto_simd_upstream_primitives_c c1_sha=${c1Pe.moduleSha256.slice(0,12)} c1_pixel_math_changes=${c1Provenance.upstreamWine?.pixel_math_changes ?? "unknown"} cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} pixel_staging_bytes=0 cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} c1_up_accepted=${c1GC.mainGC.accepted} c1_up_stock_x86=${c1GC.mainGC.stock_x86} c1_up_pre_accept_fb=${c1GC.mainGC.pre_accept_fb} c1_up_post_accept_err=${c1GC.mainGC.post_accept_err} c1_up_fault_rect=${c1CowTrace.mrFault.faultRect} c1_up_multi_pf=${c1Cow.multiRectPreflightFaults} c1_up_cow_pf=${c1Cow.pageFaultUnwinds} c1_up_cow_restarts=${c1Cow.sameRipRestarts} c1_dir_sha=${dirPe.moduleSha256.slice(0,12)} c1_dir_accepted=${dirGC.mainGC.accepted} c1_dir_fault_rect=${dirTrace.mrFault.faultRect} c1_dir_cow_pf=${dirCow.pageFaultUnwinds} c1_dir_cow_restarts=${dirCow.sameRipRestarts} vm_halts=5/5`);
+          ' | tee out/evidence-vtable-m1/summary-banner.txt
+
+      - name: Require Wine PE PatBlt, BitBlt and AlphaBlend through the packaged Wasm driver
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          test -f inputs/driver/kdf1_linux_dispatch.mjs
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -DKWFEX_WINE_KDF1_PROVIDER=1 -I inputs/driver \
+            -o inputs/kdf1-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          out="$PWD/out/evidence-vtable-m1"
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
+          KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+          KDF1_C1_WASM="$PWD/inputs/c1-up/wine-m1-vtable-auto-simd-up64-wp.wasm" \
+          KWFEX_WINE_VTABLE_ARM=upstream_c1 KWFEX_WINE_PROFILE=up64 \
+          KWFEX_WINE_C1_DIR="$PWD/inputs/c1-up" KWFEX_WINE_C1_WASM=wine-m1-vtable-auto-simd-up64-wp.wasm \
+          node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+            --arm v_m1_kdf1 --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" --upstream "$RUNNER_TEMP/unkernel-vtable-m1" \
+            --work "$RUNNER_TEMP/vtable-m1-vm-work" --out "$out" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/kdf1-provider.so" 2>&1 | tee "$out/kdf1.log"
+          node test/wine-win32u-live/check_kdf1_live.mjs "$out"
+      - name: Download the private rectangle capable pixel module for all timing arms
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53148160117'
+          name: guestva-marked-frontend-e23a3a59246bd8c4f4cdd9ea7205c4326575079d
+          path: inputs/c1-local
+      - name: Download the isolated C1 UP copy-runs experiment
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53202423521'
+          name: guestva-marked-frontend-9b403333d603c267c25139b233baf415534cff35
+          path: inputs/c1-copy
+      - name: Compare primitive, replay, direct, captured and linked Wasm plans with the same Wine overlay
+        timeout-minutes: 36
+        run: |
+          set -euo pipefail
+          echo '795159f7ad89bc5754d43126279b78e426d5d8ef38c1a5a3e85ea03d9861924a  inputs/c1-local/wine-m1-vtable-auto-simd-up64-wp.wasm' | sha256sum -c -
+          base=wine-m1-vtable-auto-simd-up64-wp.wasm
+          candidate=wine-m1-vtable-auto-simd-up64-wp-copy-runs.wasm
+          manifest=inputs/c1-copy/wine-m1-vtable-live-copy-runs-manifest.json
+          cmp "inputs/c1-local/$base" "inputs/c1-copy/$base"
+          echo "2fea2f4ce271072e664297da628941e67e2f9fe1d8f78924280e609df7e7e370  inputs/c1-copy/$candidate" | sha256sum -c -
+          jq -e --arg base "$base" --arg candidate "$candidate" '
+            .schema == "kwfex.c1.wine-m1-vtable-live-copy-runs.v1" and
+            .preflightProfile == "up-copy-runs" and
+            .c1CheckoutCommit == "9b403333d603c267c25139b233baf415534cff35" and
+            .modules.up64.baselineFile == $base and .modules.up64.file == $candidate and
+            .modules.up64.baselineSha256 != .modules.up64.sha256 and
+            (.modules.up64.sha256 | test("^[0-9a-f]{64}$")) and
+            (.modules.up64.baselineSha256 | test("^[0-9a-f]{64}$"))
+          ' "$manifest" >/dev/null
+          jq -r '.modules.up64 | "\(.sha256)  inputs/c1-copy/\(.file)\n\(.baselineSha256)  inputs/c1-copy/\(.baselineFile)"' "$manifest" | sha256sum -c -
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          out="$PWD/out/evidence-vtable-m1"
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -DKWFEX_WINE_KDF1_PROVIDER=1 -DKWFEX_WINE_DIRECT_DRIVER=1 -I inputs/driver \
+            -o inputs/direct-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -DKWFEX_WINE_KDF1_PROVIDER=1 -DKWFEX_WINE_DIRECT_DRIVER=1 \
+            -DKWFEX_WINE_SELECTIVE_DRIVER=1 -I inputs/driver \
+            -o inputs/selective-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
+          # Use a fresh VM and prefix per arm. All providers share the
+          # same Wine build, PE and kernel. Only copyruns swaps the C1
+          # pixel module. rectwasm keeps the baseline module and lets it
+          # read single solid/blend rectangles without a second host read.
+          for arm in kpf1_a rectwasm_a copyruns_a staged_a kdf1_a direct_a capture_a linked_a reuse_a selective_a selective_b reuse_b linked_b capture_b direct_b kdf1_b staged_b copyruns_b rectwasm_b kpf1_b; do
+            capture_plans=0
+            single_wasm_rects=0
+            link_single=0
+            reuse_single=0
+            stage_rects=0
+            pixel="$base"
+            profile=
+            case "$arm" in
+              copyruns_*) pixel="$candidate"; profile=up-copy-runs; provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" ;;
+              kpf1_*) profile=baseline; provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" ;;
+              rectwasm_*) profile=baseline; single_wasm_rects=1; provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" ;;
+              staged_*) provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so"; stage_rects=1 ;;
+              kdf1_*) provider="$PWD/inputs/kdf1-provider.so" ;;
+              direct_*) provider="$PWD/inputs/direct-provider.so" ;;
+              capture_*) provider="$PWD/inputs/direct-provider.so"; capture_plans=1 ;;
+              linked_*) provider="$PWD/inputs/direct-provider.so"; capture_plans=1; link_single=1 ;;
+              reuse_*) provider="$PWD/inputs/direct-provider.so"; capture_plans=1; link_single=1; reuse_single=1 ;;
+              selective_*) provider="$PWD/inputs/selective-provider.so"; capture_plans=1; link_single=1 ;;
+            esac
+            : > "$out/$arm.log"
+            cow_args=()
+            if [[ -n "$profile" ]]; then
+              cow_args=(--cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe")
+              digest="$(sha256sum "inputs/c1-copy/$pixel" | cut -d' ' -f1)"
+              printf 'WINE_COPY_RUNS_MODULE {"arm":"%s","sha256":"%s","profile":"%s"}\n' \
+                "$arm" "$digest" "$profile" | tee "$out/$arm.log"
+            fi
+            KPF1_COMPARE_PROFILE="$profile" KPF1_SINGLE_WASM_RECTS="$single_wasm_rects" \
+            KPF1_STAGE_RECTS="$stage_rects" KDF1_TIMING_ONLY=1 KDF1_SOURCE_OFFSET=1 KDF1_LINK_SINGLE="$link_single" KDF1_CAPTURE_PLANS="$capture_plans" KDF1_REUSE_SINGLE="$reuse_single" \
+            NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
+            KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+            KDF1_C1_WASM="$PWD/inputs/c1-copy/$pixel" \
+            KWFEX_WINE_VTABLE_ARM=upstream_c1 KWFEX_WINE_PROFILE=up64 \
+            KWFEX_WINE_C1_DIR="$PWD/inputs/c1-copy" KWFEX_WINE_C1_WASM="$pixel" \
+            node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+              --arm "$arm" --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$RUNNER_TEMP/abi10-bundle" --upstream "$RUNNER_TEMP/unkernel-vtable-m1" \
+              --work "$RUNNER_TEMP/vtable-m1-vm-work" --out "$out" \
+              --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+              --overlay-win32u "$PWD/out/win32u-vtable-m1/direct.so" \
+              --provider-so "$provider" "${cow_args[@]}" 2>&1 | tee -a "$out/$arm.log"
+          done
+          node test/wine-win32u-live/compare_driver_pe.mjs "$out" | tee "$out/driver-timing.json"
+          node test/wine-win32u-live/compare_copy_runs.mjs "$out" | tee "$out/copy-runs-timing.json"
+          node test/wine-win32u-live/compare_copy_runs.mjs "$out" --single-wasm-rects | tee "$out/single-wasm-rects-timing.json"
+          node test/wine-win32u-live/compare_direct_driver.mjs "$out" | tee "$out/direct-timing.json"
+      - name: Upload live M1 vtable hook evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-live-vtable-m1-${{ github.sha }}
+          path: out/evidence-vtable-m1
+          retention-days: 14
+          if-no-files-found: warn
+
+  proton-ge11-20-vtable-m1:
+    needs: [contract-and-pe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GE_COMMIT: 328521370a8b98e5771add055d36ce598b2e3f41
+      GE_WINE_COMMIT: 1d4d61c60193012ae453001e4fe90708e13cbd49
+      GE_STAGING_COMMIT: 6cc805ea57132eeaf44764e9213823c9b8d0d300
+      # Wine 11.0 primitives from #116, exercised by the GE-Proton guest.
+      C1_WP_RUN_ID: '53116980682'
+      C1_WP_ARTIFACT: 'guestva-marked-frontend-e0a6a726f990ae4203c9e5f12a80070474860e8e'
+      C1_WP_SHA: '988d92dbed44493482fb6ed8cc8e35087931127e62fdf8da49a7c3a95a640fcc'
+      C1_WP_DIR: inputs/c1-m1-vtable
+      # Matched C1 UP read-reuse candidate from the Wine 11 comparison.
+      C1_UP_RUN: '53123786257'
+      C1_UP_REF: 'a5491a86b4066c7083cbf98b54ba2f49d529a4ef'
+      C1_UP_SHA: 'b19148135c908400085a16a8b8329113faca8c99c9c4afa6f45235ce1d12a505'
+      GE_COPY_BASE_SHA: '795159f7ad89bc5754d43126279b78e426d5d8ef38c1a5a3e85ea03d9861924a'
+      GE_COPY_RUNS_SHA: '2fea2f4ce271072e664297da628941e67e2f9fe1d8f78924280e609df7e7e370'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53063478751'
+          name: wine-win32u-inline-cd-9a3154679e28e3bc96b4b2e9936348f4df4ccda6
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53089958974'
+          name: kwfex-h3-dibdrv-kpf1-live-bundle-a6c0c5fa42e0ee5bc9df6d5d04c21b8298f8a9f8
+          path: inputs/h3-kpf1-upstream
+
+      - name: Require pinned C1 artifact for the GE-Proton comparison
+        run: |
+          set -euo pipefail
+          [[ "$C1_WP_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$C1_WP_RUN_ID" =~ ^[0-9]+$ ]]
+          test -n "$C1_WP_ARTIFACT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.C1_WP_RUN_ID }}
+          name: ${{ env.C1_WP_ARTIFACT }}
+          path: ${{ env.C1_WP_DIR }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.C1_UP_RUN }}
+          name: guestva-marked-frontend-${{ env.C1_UP_REF }}
+          path: inputs/c1-up
+
+      - name: Download both matched overlap modules for GE-Proton
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53202423521'
+          name: guestva-marked-frontend-9b403333d603c267c25139b233baf415534cff35
+          path: inputs/ge-copy
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880690426'
+          name: proton-source-overlay-646821b9b866f39914de8271a63c88af3938f592
+          path: ${{ runner.temp }}/c1-ge
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52880264292'
+          name: abi10-proton-x64-data-overlay-52880264292-1
+          path: ${{ runner.temp }}/z3-ge-data
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Compute GE-Proton11-20 M1 vtable win32u.so cache key
+        id: ge-vt-build
+        run: |
+          set -euo pipefail
+          PATCH_SHA="$(sha256sum thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch | awk '{print $1}')"
+          ! grep -q 'dlls/win32u/dibdrv/bitblt\.c' thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch
+          echo "GE_PROTON_VTABLE_M1_ZERO_BITBLT_PATCH=1 patch_sha=$PATCH_SHA"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: ge-vt-cache
+        with:
+          path: out/ge-win32u-vtable-m1
+          key: ge-proton11-20-win32u-vtable-m1-${{ env.GE_COMMIT }}-${{ env.GE_WINE_COMMIT }}-${{ env.GE_STAGING_COMMIT }}-${{ steps.ge-vt-build.outputs.patch_sha }}-u2404
+
+      - name: Build GE-Proton11-20 M1 vtable win32u.so (zero bitblt.c patch) if cache miss
+        if: steps.ge-vt-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config git patch rsync zstd libgl-dev libegl-dev
+          GE_SRC="/tmp/ge-vt-src"
+          GE_BLD="/tmp/ge-vt-build"
+          rm -rf "$GE_SRC" "$GE_BLD"
+          mkdir -p "$GE_SRC" "$GE_BLD" out/ge-win32u-vtable-m1
+          git -C "$GE_SRC" init -q
+          git -C "$GE_SRC" fetch -q --depth=1 https://github.com/GloriousEggroll/proton-ge-custom.git "$GE_COMMIT"
+          git -C "$GE_SRC" checkout -q FETCH_HEAD
+          rm -rf "$GE_SRC/wine" "$GE_SRC/wine-staging"
+          mkdir -p "$GE_SRC/wine" "$GE_SRC/wine-staging"
+          git -C "$GE_SRC/wine" init -q
+          git -C "$GE_SRC/wine" fetch -q --depth=1 https://github.com/ValveSoftware/wine.git "$GE_WINE_COMMIT"
+          git -C "$GE_SRC/wine" checkout -q FETCH_HEAD
+          git -C "$GE_SRC/wine-staging" init -q
+          git -C "$GE_SRC/wine-staging" fetch -q --depth=1 https://github.com/wine-staging/wine-staging.git "$GE_STAGING_COMMIT"
+          git -C "$GE_SRC/wine-staging" checkout -q FETCH_HEAD
+          set +e
+          (cd "$GE_SRC" && bash ./patches/protonprep-valve-staging.sh) >/tmp/ge-vt-prep.log 2>&1
+          prep_rc=$?
+          set -e
+          echo "ge_protonprep_exit=$prep_rc"
+          git -C "$GE_SRC/wine" diff --name-only | grep -q '^dlls/win32u/' || { tail -n 80 /tmp/ge-vt-prep.log; exit 1; }
+          GE_PRIM_SHA="$(sha256sum "$GE_SRC/wine/dlls/win32u/dibdrv/primitives.c" | awk '{print $1}')"
+          echo "GE_PROTON_POST_PREP_PRIMITIVES_SHA256=$GE_PRIM_SHA"
+          git -C "$GE_SRC/wine" apply --recount --check "$PWD/thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C "$GE_SRC/wine" apply --recount "$PWD/thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch"
+          # Exact 3-line generated-source sequence from GloriousEggroll/proton-ge-custom
+          # Makefile.in:718-721 + make/rules-wine-requests.mk:32 (generates vulkan.h,
+          # loader_thunks.c, vulkan_thunks.c, ntsyscalls.h, win32syscalls.h,
+          # server_protocol.h, request_handlers.h, request_trace.h directly from
+          # GE-Proton11-20's own vk.xml / protocol.def / .spec!).
+          mkdir -p /tmp/ge-vt-cache
+          (cd "$GE_SRC/wine" && XDG_CACHE_HOME=/tmp/ge-vt-cache ./dlls/winevulkan/make_vulkan -x vk.xml -X video.xml)
+          (cd "$GE_SRC/wine" && ./tools/make_specfiles) || true
+          (cd "$GE_SRC/wine" && ./tools/make_requests)
+          ls -la "$GE_SRC/wine/include/wine/vulkan.h" "$GE_SRC/wine/dlls/winevulkan/loader_thunks.c" "$GE_SRC/wine/dlls/ntdll/ntsyscalls.h" "$GE_SRC/wine/dlls/win32u/win32syscalls.h"
+          cd "$GE_BLD"
+          "$GE_SRC/wine/configure" \
+            --enable-win64 --without-mingw --without-x --without-vulkan \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite --without-fontconfig --without-freetype \
+            >/tmp/ge-vt-cfg.log 2>&1 || { tail -n 80 /tmp/ge-vt-cfg.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/ge-vt-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/ge-vt-make.log 2>&1 || \
+            { tail -n 100 /tmp/ge-vt-make.log; exit 1; }
+          BUILT_SO="$(find "$GE_BLD/dlls/win32u" -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/ge-win32u-vtable-m1/win32u.so"
+          sha256sum "$GITHUB_WORKSPACE/out/ge-win32u-vtable-m1/win32u.so"
+
+      - name: Boot live ABI 10 UP64 Linux GE-Proton11-20 M1 vtable hook
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends zstd
+          UNKERNEL="$RUNNER_TEMP/unkernel-ge-vtable-m1"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          H3_KPF1_WASM="$(find inputs/h3-kpf1-upstream -name dibdrv_full_prims_zc_up64.wasm | head -n 1)"
+          test -n "$H3_KPF1_WASM"
+          H3_KPF1_EXPECTED_SHA="6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab"
+          test "$(sha256sum "$H3_KPF1_WASM" | awk '{print $1}')" = "$H3_KPF1_EXPECTED_SHA"
+          H3_KPF1_DIR="$(dirname "$H3_KPF1_WASM")"
+
+          C1_WP_WASM="$C1_WP_DIR/wine-m1-vtable-auto-simd-up64-wp.wasm"
+          test "$(sha256sum "$C1_WP_WASM" | awk '{print $1}')" = "$C1_WP_SHA"
+          jq -e --arg digest "$C1_WP_SHA" '
+            .schema == "kwfex.c1.wine-m1-vtable-live.v1" and
+            .c1CheckoutCommit == "e0a6a726f990ae4203c9e5f12a80070474860e8e" and
+            .modules.up64.sha256 == $digest and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp.wasm" and
+            .options.emitWriteProbeImport == true and
+            .addedImport == {module:"kwfex_guestva", name:"check_write", kind:"function"}
+          ' "$C1_WP_DIR/wine-m1-vtable-live-manifest.json" >/dev/null
+          echo "Z2_GE_VTABLE_M1_C1_WP_SHA256=$C1_WP_SHA run=$C1_WP_RUN_ID artifact=$C1_WP_ARTIFACT"
+
+          test "$C1_UP_SHA" != "$C1_WP_SHA"
+          test "$(sha256sum inputs/c1-up/wine-m1-vtable-auto-simd-up64-wp.wasm | awk '{print $1}')" = "$C1_UP_SHA"
+          jq -e --arg ref "$C1_UP_REF" --arg digest "$C1_UP_SHA" '
+            .schema == "kwfex.c1.wine-m1-vtable-live.v1" and
+            .c1CheckoutCommit == $ref and .modules.up64.sha256 == $digest and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp.wasm" and
+            .options.emitWriteProbeImport == true and
+            .addedImport == {module:"kwfex_guestva", name:"check_write", kind:"function"}
+          ' inputs/c1-up/wine-m1-vtable-live-manifest.json >/dev/null
+          echo "Z2_GE_VTABLE_M1_C1_UP_SHA256=$C1_UP_SHA run=$C1_UP_RUN ref=$C1_UP_REF"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          bdir="$RUNNER_TEMP/abi10-bundle"
+          wdir="$RUNNER_TEMP/ge-vtable-m1-vm-work"
+          mkdir -p "$wdir" out/evidence-ge-vtable-m1
+          fallocate -d "$bdir/components/wine-data.img" 2>/dev/null || true
+          zstd -d --sparse "$RUNNER_TEMP/z3-ge-data/proton-x64-data.img.zst" -o "$wdir/proton-x64-data.img"
+
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_vtable_m1.mjs \
+            --arm ge_v_stock \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-vtable-m1" \
+            --win32u-so "$RUNNER_TEMP/c1-ge/pair/win32u-stock-x86_64.so" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="manual_v128" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_vtable_m1.mjs \
+            --arm ge_v_m1_vtable \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-vtable-m1" \
+            --win32u-so "$PWD/out/ge-win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="upstream_h3" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/$H3_KPF1_DIR" \
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_vtable_m1.mjs \
+            --arm ge_v_m1_upstream_h3 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-vtable-m1" \
+            --win32u-so "$PWD/out/ge-win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="upstream_c1" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_C1_DIR="$PWD/$C1_WP_DIR" \
+          KWFEX_WINE_C1_WASM="wine-m1-vtable-auto-simd-up64-wp.wasm" \
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_vtable_m1.mjs \
+            --arm ge_v_m1_upstream_c1 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-vtable-m1" \
+            --win32u-so "$PWD/out/ge-win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="upstream_c1" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_C1_DIR="$PWD/inputs/c1-up" \
+          KWFEX_WINE_C1_WASM="wine-m1-vtable-auto-simd-up64-wp.wasm" \
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_vtable_m1.mjs \
+            --arm ge_v_m1_upstream_c1_read_reuse \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-vtable-m1" \
+            --win32u-so "$PWD/out/ge-win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
+          # Independent of the historical checked/read-reuse pair above.
+          base=wine-m1-vtable-auto-simd-up64-wp.wasm
+          runs=wine-m1-vtable-auto-simd-up64-wp-copy-runs.wasm
+          echo "$GE_COPY_BASE_SHA  inputs/ge-copy/$base" | sha256sum -c -
+          echo "$GE_COPY_RUNS_SHA  inputs/ge-copy/$runs" | sha256sum -c -
+          for arm in base_a runs_a runs_b base_b; do
+            pixel="$base"
+            if [[ "$arm" == runs_* ]]; then pixel="$runs"; fi
+            NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+            KWFEX_WINE_VTABLE_ARM="upstream_c1" \
+            KWFEX_WINE_PROFILE="up64" \
+            KWFEX_WINE_C1_DIR="$PWD/inputs/ge-copy" \
+            KWFEX_WINE_C1_WASM="$pixel" \
+            node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_vtable_m1.mjs \
+              --arm "ge_v_$arm" \
+              --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$bdir" \
+              --proton-data "$wdir/proton-x64-data.img" \
+              --upstream "$UNKERNEL" \
+              --work "$wdir" \
+              --out "$PWD/out/evidence-ge-vtable-m1" \
+              --win32u-so "$PWD/out/ge-win32u-vtable-m1/win32u.so" \
+              --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+              --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+              --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+          done
+
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { geCopyRuns } from "./test/wine-win32u-live/ge_copy_runs.mjs";
+            const H3_KPF1_EXPECTED_SHA = "6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab";
+            const parse = (a) => [...fs.readFileSync(`out/evidence-ge-vtable-m1/${a}-stdout.txt`, "utf8").matchAll(/^Z2_VTABLE_M1_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
+            const base = parse("ge_v_stock");
+            if (!process.env.C1_WP_SHA) throw new Error("C1 module pin missing");
+            const arms = [
+              ["ge_v_m1_vtable", "vtable"],
+              ["ge_v_m1_upstream_h3", "h3_up"],
+              ["ge_v_m1_upstream_c1", "c1_up"],
+              ["ge_v_m1_upstream_c1_read_reuse", "c1_read_reuse"],
+              ...["base_a", "runs_a", "runs_b", "base_b"].map(key => ["ge_v_" + key, key]),
+            ].map(([id, key]) => ({ id, key, results: parse(id) }));
+            if (base.length !== 14 || new Set(base.map((r) => `${r.op}/${r.w}x${r.h}`)).size !== 14 || arms.some((arm) => arm.results.length !== 14)) {
+              throw new Error(`expected 14 GE-Proton M1 results per arm: stock=${base.length} ${JSON.stringify(arms.map((a) => [a.id, a.results.length]))}`);
+            }
+            const rows = [];
+            for (const b of base) {
+              const row = { op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, sha: b.dst_sha256.slice(0, 12) };
+              for (const arm of arms) {
+                const result = arm.results.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+                if (!result || result.dst_sha256 !== b.dst_sha256 || !Number.isFinite(result.qpc_ms) || result.qpc_ms <= 0 || !Number.isFinite(b.qpc_ms) || b.qpc_ms <= 0)
+                  throw new Error(`GE VTABLE M1 ${arm.id} PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+                const speed = result.qpc_ms > 0 ? (b.qpc_ms / result.qpc_ms).toFixed(2) : "n/a";
+                row[`${arm.key}_ms`] = result.qpc_ms;
+                row[arm.key === "vtable" ? "spd" : `${arm.key}_spd`] = `${speed}x`;
+              }
+              row.c1_read_reuse_speedup_vs_checked = row.c1_up_ms / row.c1_read_reuse_ms;
+              const c1Timing = ` checked_ms=${row.c1_up_ms} read_reuse_ms=${row.c1_read_reuse_ms} checked_over_read_reuse=${row.c1_read_reuse_speedup_vs_checked.toFixed(3)}x`;
+              console.log(`Z2_GE_VTABLE_M1_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} vtable_ms=${row.vtable_ms} spd=${row.spd} h3_up_ms=${row.h3_up_ms} h3_up_spd=${row.h3_up_spd}${c1Timing} sha=${row.sha}`);
+              rows.push(row);
+            }
+            const assertOrderedMrCow = (arm, cow) => {
+              const ft = cow.faultTrace ?? [];
+              const faultIdx = ft.findIndex((e) => e.event === "multi_rect_preflight_fault");
+              if (faultIdx < 0) throw new Error(`${arm} missing multi_rect_preflight_fault`);
+              const mrFault = ft[faultIdx];
+              if (mrFault.faultRect !== 1 || cow.multiRectPreflightFaults !== 1) {
+                throw new Error(`${arm} M1-FAULT-RECT-0101-1250 failed: faultRect=${mrFault.faultRect} multi_pf=${cow.multiRectPreflightFaults}`);
+              }
+              const commitIdx = ft.findIndex((e, idx) => idx > faultIdx && e.event === "same_rip_restart_commit" && e.cpuPtr === mrFault.cpuPtr && e.reqVa === mrFault.reqVa && e.op === mrFault.op && e.numRects === mrFault.numRects);
+              if (commitIdx <= faultIdx) throw new Error(`${arm} missing strictly later matching multi-rect restart commit`);
+              return { faultIdx, commitIdx, mrFault };
+            };
+            const assertStrictGC = (arm, stderrPath) => {
+              const lines = (fs.readFileSync(stderrPath, "utf8").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? []);
+              console.log(`Z2_GE_VTABLE_M1_GUEST_COUNTERS arm=${arm} lines=${JSON.stringify(lines)}`);
+              if (lines.length === 0) throw new Error(`${arm} missing Z2_VTABLE_M1_GUEST_COUNTERS`);
+              const parsed = lines.map((l) => {
+                const m = l.match(/accepted=(\d+)\s+stock_x86=(\d+)\s+pre_accept_fb=(\d+)\s+post_accept_err=(\d+)/);
+                if (!m) throw new Error(`${arm} malformed guest counter: ${l}`);
+                return { accepted: Number(m[1]), stock_x86: Number(m[2]), pre_accept_fb: Number(m[3]), post_accept_err: Number(m[4]), raw: l };
+              });
+              for (const g of parsed) {
+                if (g.stock_x86 !== 0 || g.pre_accept_fb !== 0 || g.post_accept_err !== 0) {
+                  throw new Error(`${arm} expected zero fallbacks/errors, got ${g.raw}`);
+                }
+              }
+              const mainGC = [...parsed].sort((a, b) => b.accepted - a.accepted)[0];
+              if (!mainGC || mainGC.accepted < 1088) throw new Error(`${arm} accepted<1088: ${JSON.stringify(parsed)}`);
+              return { lines, mainGC };
+            };
+            const readArm = (id, label) => {
+              const read = (suffix) => JSON.parse(fs.readFileSync(`out/evidence-ge-vtable-m1/${id}-${suffix}stats.json`, "utf8"));
+              const startup = read("startup-");
+              const pe = read("");
+              const cow = read("cow-");
+              if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed")
+                throw new Error(`${label} WINE-METRICS fail: ${JSON.stringify(pe)}`);
+              const sc = pe.slotCommits;
+              if (sc.solid_rects !== 136 || sc.copy_rect_disjoint !== 136 || sc.copy_rect_overlap !== 272 || sc.blend_rects !== 680)
+                throw new Error(`${label} slotCommits mismatch: ${JSON.stringify(sc)}`);
+              if ((pe.multiRectCalls ?? 0) < 136) throw new Error(`${label} multiRectCalls<136`);
+              const sizes = pe.copyRectSizes ?? {};
+              if (Object.keys(sizes).length !== 2 || sizes["64x64"] !== 68 || sizes["256x256"] !== 68)
+                throw new Error(`${label} copyRectSizes mismatch: ${JSON.stringify(sizes)}`);
+              if (pe.copyAccounting.pixelStagingBytes !== 0 || pe.copyAccounting.metadataCopyBytes <= 0 || pe.x86FallbackCalls !== 0)
+                throw new Error(`${label} accounting fail: ${JSON.stringify(pe.copyAccounting)}`);
+              for (const s of [pe, cow]) {
+                if ((s.preAcceptUnsupportedCalls ?? 0) !== 0 || (s.postAcceptFaultCalls ?? 0) !== 0 || s.x86FallbackCalls !== 0)
+                  throw new Error(`${label} fallback/error: ${JSON.stringify(s)}`);
+              }
+              if (cow.pageFaultUnwinds < 4 || cow.sameRipRestarts < 4)
+                throw new Error(`${label} fork-COW mismatch: ${JSON.stringify(cow)}`);
+              const trace = assertOrderedMrCow(label, cow);
+              const gc = assertStrictGC(label, `out/evidence-ge-vtable-m1/${id}-stderr.txt`);
+              const layoutChecks = (startup.hostOverhead?.layoutChecksPerformed ?? 0) + (pe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (pe.hostOverhead?.layoutChecksPerformed ?? 0);
+              const layoutCached = (startup.hostOverhead?.layoutChecksCached ?? 0) + (pe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (pe.hostOverhead?.layoutChecksCached ?? 0);
+              if (layoutChecks < 1 || layoutChecks > 4 || layoutCached < 900)
+                throw new Error(`${label} layout cache mismatch: checks=${layoutChecks} cached=${layoutCached}`);
+              return { startup, pe, cow, trace, gc, layoutChecks, layoutCached };
+            };
+            const manual = readArm("ge_v_m1_vtable", "ge_manual_v128");
+            const h3 = readArm("ge_v_m1_upstream_h3", "ge_upstream_h3");
+            if (h3.pe.moduleSha256 !== H3_KPF1_EXPECTED_SHA)
+              throw new Error(`GE upstream_h3 SHA mismatch: ${h3.pe.moduleSha256}`);
+            const c1 = readArm("ge_v_m1_upstream_c1", "ge_upstream_c1");
+            for (const s of [c1.startup, c1.pe, c1.cow]) {
+              if (s.moduleSha256 !== process.env.C1_WP_SHA || s.wasmFile !== "wine-m1-vtable-auto-simd-up64-wp.wasm" || s.implementationClass !== "llvm_auto_simd_upstream_primitives_c")
+                throw new Error("GE C1 live dispatch did not use the pinned write-probe module");
+            }
+            if (!(c1.cow.hostOverhead?.writeProbeCalls > 0)) throw new Error("GE C1 COW did not call check_write");
+            const up = readArm("ge_v_m1_upstream_c1_read_reuse", "ge_c1_read_reuse");
+            for (const s of [up.startup, up.pe, up.cow]) {
+              if (s.moduleSha256 !== process.env.C1_UP_SHA || s.wasmFile !== "wine-m1-vtable-auto-simd-up64-wp.wasm" ||
+                  s.implementationClass !== "llvm_auto_simd_upstream_primitives_c" || s.x86FallbackCalls !== 0 ||
+                  (s.preAcceptUnsupportedCalls ?? 0) !== 0 || (s.postAcceptFaultCalls ?? 0) !== 0)
+                throw new Error("GE C1 read reuse source or fallback mismatch");
+            }
+            if (!(up.cow.hostOverhead?.writeProbeCalls > 0)) throw new Error("GE C1 read reuse COW did not call check_write");
+            for (const id of ["ge_v_stock", ...arms.map(({id}) => id)]) {
+              const exit = JSON.parse(fs.readFileSync(`out/evidence-ge-vtable-m1/${id}-exit.json`, "utf8"));
+              if (exit.code !== 0 || exit.kind !== "halt" || exit.reason !== "halt")
+                throw new Error(`${id} did not close cleanly: ${JSON.stringify(exit)}`);
+            }
+            for (const [kind, sizes, commits] of [["disjoint", ["64x64", "256x256"], 68], ["overlap", ["60x60", "252x252"], 136]]) {
+              const group = c1.pe.copyExecution[kind];
+              if (group.total.commits !== 2 * commits) throw new Error(`GE copy total mismatch for ${kind}`);
+              for (const size of sizes) {
+                const counters = group.bySize[size];
+                if (counters?.commits !== commits || counters.dispatchCalls < commits)
+                  throw new Error(`GE copy accounting mismatch for ${kind}/${size}`);
+                console.log(`Z2_GE_COPY_COUNTERS arm=checked_backing kind=${kind} size=${size} ${JSON.stringify(counters)}`);
+                const after = up.pe.copyExecution[kind].bySize[size];
+                if (after?.commits !== commits || after.dispatchCalls < commits || after.dispatchesWithoutStats !== 0 ||
+                    after.logicalBytesPerPlane !== counters.logicalBytesPerPlane)
+                  throw new Error(`GE read reuse copy accounting mismatch for ${kind}/${size}`);
+                console.log(`Z2_GE_COPY_COUNTERS arm=read_reuse kind=${kind} size=${size} ${JSON.stringify(after)}`);
+              }
+              if (up.pe.copyExecution[kind].total.commits !== 2 * commits)
+                throw new Error(`GE read reuse copy total mismatch for ${kind}`);
+            }
+            const checkedResults = arms.find((a) => a.key === "c1_up").results;
+            const reuseResults = arms.find((a) => a.key === "c1_read_reuse").results;
+            const copyRows = checkedResults.filter((r) => r.op.includes("copy_rect")).map((r) => {
+              const u = reuseResults.find((x) => x.op === r.op && x.w === r.w && x.h === r.h);
+              const row = { op: r.op, size: `${r.w}x${r.h}`, checked_ms: r.qpc_ms, read_reuse_ms: u.qpc_ms,
+                checked_batch_samples_ms: r.samples, read_reuse_batch_samples_ms: u.samples,
+                speedup: r.qpc_ms / u.qpc_ms, slowerThanChecked: u.qpc_ms > r.qpc_ms };
+              console.log(`Z2_GE_COPY_QPC ${JSON.stringify(row)}`);
+              return row;
+            });
+            if (copyRows.length !== 4) throw new Error("Expected four GE copy timings");
+            const { pe, cow, trace: manTrace, gc: manGC } = manual;
+            const { pe: h3Pe, cow: h3Cow, trace: h3Trace, gc: h3GC } = h3;
+            const summary = {
+              schema: "z2.abi10.ge_proton_vtable_m1.summary.v1",
+              runtime: "GE-Proton11-20",
+              geCommit: "328521370a8b98e5771add055d36ce598b2e3f41",
+              wineCommit: "1d4d61c60193012ae453001e4fe90708e13cbd49",
+              stagingCommit: "6cc805ea57132eeaf44764e9213823c9b8d0d300",
+              zeroBitbltPatch: true,
+              policy: "M1-FAULT-RECT-0101-1250+M1-PROVENANCE-0101-1347",
+              c2KernelArtifact: 18316168022,
+              h3ManualArtifact: 18370094464,
+              h3UpstreamRun: 53089958974,
+              h3UpstreamArtifact: 18381164727,
+              armImplementationClass: { ge_v_m1_vtable: "manual_simd_v128", ge_v_m1_upstream_h3: "h3_mem1_bridge_arithmetic" },
+              upstreamWineAutoFastmemStatus: "verified_upstream_c1",
+              armModuleSha256: { ge_v_m1_vtable: pe.moduleSha256, ge_v_m1_upstream_h3: h3Pe.moduleSha256 },
+              cases: 14, rows,
+              manual: { slotCommits: pe.slotCommits, multiRectCalls: pe.multiRectCalls, mainGuestCounter: manGC.mainGC, orderedMultiRectCow: { faultIdx: manTrace.faultIdx, commitIdx: manTrace.commitIdx, faultRect: manTrace.mrFault.faultRect } },
+              upstreamH3: { implementationClass: "h3_mem1_bridge_arithmetic", slotCommits: h3Pe.slotCommits, multiRectCalls: h3Pe.multiRectCalls, mainGuestCounter: h3GC.mainGC, orderedMultiRectCow: { faultIdx: h3Trace.faultIdx, commitIdx: h3Trace.commitIdx, faultRect: h3Trace.mrFault.faultRect } },
+            };
+            summary.armImplementationClass.ge_v_m1_upstream_c1 = "llvm_auto_simd_upstream_primitives_c";
+            summary.armModuleSha256.ge_v_m1_upstream_c1 = c1.pe.moduleSha256;
+            summary.armImplementationClass.ge_v_m1_upstream_c1_read_reuse = "llvm_auto_simd_upstream_primitives_c";
+            summary.armModuleSha256.ge_v_m1_upstream_c1_read_reuse = up.pe.moduleSha256;
+            summary.c1WriteProbeSource = { runId: process.env.C1_WP_RUN_ID, artifact: process.env.C1_WP_ARTIFACT, sha256: process.env.C1_WP_SHA };
+            summary.upstreamC1 = {
+              copyImplementation: "checked_backing_memmove",
+              implementationClass: "llvm_auto_simd_upstream_primitives_c", selectedExport: "kwfex_wine_dib_prim_dispatch_v1",
+              slotCommits: c1.pe.slotCommits, multiRectCalls: c1.pe.multiRectCalls,
+              preAcceptUnsupportedCalls: c1.pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: c1.pe.postAcceptFaultCalls,
+              mainGuestCounter: c1.gc.mainGC, copyRectSizes: c1.pe.copyRectSizes,
+              hostOverhead: { totalLayoutChecks: c1.layoutChecks, totalLayoutCached: c1.layoutCached, probe: c1.pe.hostOverhead },
+              orderedMultiRectCow: { faultIdx: c1.trace.faultIdx, commitIdx: c1.trace.commitIdx, faultRect: c1.trace.mrFault.faultRect },
+              startupStats: c1.startup, peStats: c1.pe, cowStats: c1.cow,
+            };
+            summary.c1CheckedVsReadReuse = {
+              source: { runId: process.env.C1_UP_RUN, ref: process.env.C1_UP_REF, sha256: process.env.C1_UP_SHA },
+              checkedSha256: c1.pe.moduleSha256, readReuseSha256: up.pe.moduleSha256,
+              qpcUnit: "ms", speedup: "checked_ms / read_reuse_ms", copyRows,
+              slotCommits: up.pe.slotCommits, mainGuestCounter: up.gc.mainGC,
+              orderedMultiRectCow: { faultIdx: up.trace.faultIdx, commitIdx: up.trace.commitIdx, faultRect: up.trace.mrFault.faultRect },
+              startupStats: up.startup, peStats: up.pe, cowStats: up.cow,
+            };
+            summary.copyRuns = geCopyRuns(rows, readArm, process.env.GE_COPY_BASE_SHA, process.env.GE_COPY_RUNS_SHA);
+            console.log("Z2_GE_COPY_RUNS " + JSON.stringify(summary.copyRuns));
+            fs.writeFileSync("out/evidence-ge-vtable-m1/ge-proton-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
+            console.log(`Z2_GE_PROTON11_20_VTABLE_M1=PASS zero_bitblt_patch=1 h3_class=h3_mem1_bridge_arithmetic upstream_c1_status=verified read_reuse_status=verified arms=9/9 cases=14/14 solid=136 copy_disjoint=136 copy_overlap=272 blend=680 pixel_staging_bytes=0 man_accepted=${manGC.mainGC.accepted} man_stock_x86=${manGC.mainGC.stock_x86} man_fault_rect=${manTrace.mrFault.faultRect} man_multi_pf=${cow.multiRectPreflightFaults} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_post_accept_err=${h3GC.mainGC.post_accept_err} h3_up_fault_rect=${h3Trace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} c1_checked_accepted=${c1.gc.mainGC.accepted} c1_read_reuse_accepted=${up.gc.mainGC.accepted} c1_read_reuse_fault_rect=${up.trace.mrFault.faultRect} vm_halts=9/9`);
+          ' | tee out/evidence-ge-vtable-m1/summary-banner.txt
+
+      - name: Upload GE-Proton11-20 M1 vtable hook evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-ge-proton11-20-vtable-m1-${{ github.sha }}
+          path: out/evidence-ge-vtable-m1
+          retention-days: 14
+          if-no-files-found: warn
