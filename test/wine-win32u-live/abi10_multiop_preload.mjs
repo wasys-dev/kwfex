@@ -108,7 +108,7 @@ function decodeMultiReq(bytes) {
 }
 
 function rowStartVa(surf, x, y) {
-  const pxBytes = surf.bitCount === 16 ? 2n : 4n;
+  const pxBytes = surf.bitCount === 16 ? 2n : surf.bitCount === 24 ? 3n : 4n;
   return BigInt.asUintN(64, surf.bitsVa + BigInt(y) * BigInt(surf.stride) + BigInt(x) * pxBytes);
 }
 
@@ -125,7 +125,7 @@ function triggerCowFaultForRects(kernel, cpu, req, rdv) {
     const h = b - t;
     if (w <= 0 || h <= 0) continue;
     const dstRowBytes = BigInt(w * dstPxBytes);
-    const srcRowBytes = BigInt(w * 4);
+    const srcRowBytes = BigInt(w * (req.src.bitCount === 16 ? 2 : req.src.bitCount === 24 ? 3 : 4));
     for (let y = 0; y < h; y++) {
       const dstVa = rowStartVa(req.dst, l, t + y);
       for (let p = dstVa >> 12n; p <= (dstVa + dstRowBytes - 1n) >> 12n; p++) {
@@ -134,7 +134,7 @@ function triggerCowFaultForRects(kernel, cpu, req, rdv) {
         const probeVa = p === (dstVa >> 12n) ? dstVa : (p << 12n);
         if ((kernel.kwfex_gva_check_write_v1(cpu, probeVa, 1) >>> 0) !== 0) return;
       }
-      if (req.op !== 3 && req.op !== 7 && req.op !== 12 && req.op !== 13 && req.op !== 14 && req.op !== 15 && req.op !== 17 && req.src.bitsVa !== 0n) {
+      if (req.op !== 3 && req.op !== 7 && req.op !== 12 && req.op !== 13 && req.op !== 14 && req.op !== 15 && req.op !== 17 && req.op !== 20 && req.op !== 21 && req.op !== 22 && req.src.bitsVa !== 0n) {
         if ((req.op === 10 || req.op === 16) && req.srcWOverride > 0 && req.srcHOverride > 0) {
           if (y === 0) {
             const srcRowBytes = BigInt(req.srcWOverride * 4);
@@ -343,6 +343,22 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         // BitBlt SRCPAINT (R2_MERGEPEN) -> kwfex_z3e_rop_or_32 (opId=13)
         opId = 13;
         args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0];
+      } else if (req.op === 20) {
+        // PatBlt BLACKNESS (R2_BLACK) -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 40 mode=2 (opId=34)
+        opId = 34;
+        args = [u64(req.src.bitsVa), 1, 0n];
+      } else if (req.op === 21) {
+        // PatBlt WHITENESS (R2_WHITE) -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 40 mode=3 (opId=35)
+        opId = 35;
+        args = [u64(req.src.bitsVa), 1, 0n];
+      } else if (req.op === 22) {
+        // PatBlt PATCOPY 16bpp RGB565/RGB555 -> kwfex_z3e_solid_16 (opId=36)
+        opId = 36;
+        args = [dVa, req.dst.stride | 0, w | 0, h | 0, req.ropXor & 0xffff];
+      } else if (req.op === 23) {
+        // BitBlt SRCCOPY 24bpp -> kwfex_z3e_copy_rect_24 (opId=37)
+        opId = 37;
+        args = [dVa, req.dst.stride | 0, sVa, req.src.stride | 0, w | 0, h | 0];
       } else {
         trace.totalDispatchMs += performance.now() - t0;
         return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);

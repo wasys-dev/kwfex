@@ -109,10 +109,11 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
  
      overlap = get_overlap( dst, dst_rect, src, src_rect );
 +    if (kwfex_multi_on && kwfex_multi_dispatch &&
-+        dst->bit_count == 32 && src->bit_count == 32 &&
++        ((dst->bit_count == 32 && src->bit_count == 32 &&
++          (rop2 == R2_COPYPEN || rop2 == R2_XORPEN || rop2 == R2_MASKPEN || rop2 == R2_MERGEPEN)) ||
++         (dst->bit_count == 24 && src->bit_count == 24 && rop2 == R2_COPYPEN)) &&
 +        dst->rect.left == 0 && dst->rect.top == 0 &&
 +        src->rect.left == 0 && src->rect.top == 0 &&
-+        (rop2 == R2_COPYPEN || rop2 == R2_XORPEN || rop2 == R2_MASKPEN || rop2 == R2_MERGEPEN) &&
 +        count > 0 && count <= 256 &&
 +        (rects[0].bottom - rects[0].top) >= 4 &&
 +        ((int64_t)(rects[0].right - rects[0].left) * (rects[0].bottom - rects[0].top)) >= 256)
@@ -131,7 +132,7 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +        uint32_t status = 1;
 +        req.magic = 0x4d424c4eu;
 +        req.version = 1u;
-+        req.op = (rop2 == R2_COPYPEN) ? 4u : (rop2 == R2_XORPEN) ? 5u : (rop2 == R2_MASKPEN) ? 18u : 19u;
++        req.op = (dst->bit_count == 24) ? 23u : (rop2 == R2_COPYPEN) ? 4u : (rop2 == R2_XORPEN) ? 5u : (rop2 == R2_MASKPEN) ? 18u : 19u;
 +        req.num_rects = (uint32_t)count;
 +        req.rects_va = (uint64_t)(uintptr_t)rects;
 +        req.offset_x = src_rect->left - dst_rect->left;
@@ -742,9 +743,10 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    }
 +    if (kwfex_solid_on && kwfex_multi_dispatch && dib->bit_count == 32 && num > 0 && num <= 256)
 +    {
-+        if (and == 0xffffffffu && num <= 16 && dib->funcs == &funcs_8888)
++        if ((and == 0xffffffffu || (and == 0u && (xor == 0u || xor == 0xffffffffu))) &&
++            num <= 16 && dib->funcs == &funcs_8888)
 +        {
-+            int is_dstinvert = (xor == 0xffffffffu);
++            int mode_v2 = (and == 0xffffffffu) ? ((xor == 0xffffffffu) ? 0 : 1) : ((xor == 0u) ? 2 : 3);
 +            struct {
 +                uint32_t magic, version, op_id, flags;
 +                uint64_t dst_va, src_va, mask_va, rects_va;
@@ -770,9 +772,11 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +            desc.rects_va = (uint64_t)(uintptr_t)rc;
 +            desc.dst_stride = dib->stride;
 +            desc.rect_count = (uint32_t)num;
-+            desc.color_or_alpha = is_dstinvert ? 0xffffffffu : xor;
-+            desc.aux[0] = is_dstinvert ? 0 : 1; /* 0=DSTINVERT, 1=PATINVERT */
-+            req.magic = 0x4d424c4eu; req.version = 1u; req.op = is_dstinvert ? 12u : 17u; req.num_rects = (uint32_t)num;
++            desc.color_or_alpha = (mode_v2 == 0 || mode_v2 == 3) ? 0xffffffffu : (mode_v2 == 2) ? 0u : xor;
++            desc.aux[0] = mode_v2; /* 0=DSTINVERT, 1=PATINVERT, 2=BLACKNESS, 3=WHITENESS */
++            req.magic = 0x4d424c4eu; req.version = 1u;
++            req.op = (mode_v2 == 0) ? 12u : (mode_v2 == 1) ? 17u : (mode_v2 == 2) ? 20u : 21u;
++            req.num_rects = (uint32_t)num;
 +            req.rects_va = (uint64_t)(uintptr_t)rc;
 +            req.rop_and = and; req.rop_xor = xor;
 +            req.dst.bits_va = (uint64_t)(uintptr_t)dib->bits.ptr;
@@ -812,4 +816,52 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +        if (status != 1u) return;
 +    }
      DWORD *ptr, *start;
+     int x, y, i;
+@@ -422,6 +422,48 @@
+ static void solid_rects_16(const dib_info *dib, int num, const RECT *rc, DWORD and, DWORD xor)
+ {
++    static int (*kwfex_s16_dispatch)( const void *req, uint32_t *status ) = NULL;
++    static int kwfex_s16_init = 0, kwfex_s16_on = 0, kwfex_s16_trace = 0;
++    if (!kwfex_s16_init)
++    {
++        const char *m = getenv( "KWFEX_WINE_DIB_MULTIOP" );
++        const char *t = getenv( "KWFEX_WINE_DIB_BLEND_TRACE" );
++        const char *p = getenv( "KWFEX_WINE_DIB_BLEND_PROVIDER" );
++        kwfex_s16_on = (m && m[0] == '1');
++        kwfex_s16_trace = (t && t[0] == '1');
++        kwfex_s16_init = 1;
++        if (kwfex_s16_on && p && p[0])
++        {
++            void *h = dlopen( p, RTLD_NOW | RTLD_LOCAL );
++            if (h) kwfex_s16_dispatch = dlsym( h, "kwfex_wine_dib_multiop_dispatch_v1" );
++        }
++    }
++    if (kwfex_s16_on && kwfex_s16_dispatch && dib->bit_count == 16 && and == 0u && num > 0 && num <= 256)
++    {
++        struct {
++            uint32_t magic, version, op, num_rects;
++            uint64_t rects_va;
++            int32_t  offset_x, offset_y;
++            uint32_t rop_and, rop_xor;
++            int32_t  rop2;
++            uint32_t overlap;
++            uint8_t  blend_op, blend_flags, source_constant_alpha, alpha_format;
++            uint32_t flags, src_w_override, src_h_override;
++            struct { uint64_t bits_va; int32_t w, h, stride; uint32_t bpp, comp, rm, gm, bm; uint8_t rs, gs, bs, rl, gl, bl; uint16_t res; } dst, src;
++        } req = {0};
++        uint32_t status = 1;
++        req.magic = 0x4d424c4eu; req.version = 1u; req.op = 22u; req.num_rects = (uint32_t)num;
++        req.rects_va = (uint64_t)(uintptr_t)rc;
++        req.rop_and = and; req.rop_xor = xor;
++        req.dst.bits_va = (uint64_t)(uintptr_t)dib->bits.ptr;
++        req.dst.w = dib->width; req.dst.h = dib->height; req.dst.stride = dib->stride;
++        req.dst.bpp = 16u; req.dst.comp = (uint32_t)dib->compression;
++        if (kwfex_s16_dispatch( &req, &status ) == 0 && status == 0)
++        {
++            if (kwfex_s16_trace) fprintf( stderr, "Z2_WINE_MULTIOP_HIT op=22 num=%d\n", num );
++            return;
++        }
++        if (status != 1u) return;
++    }
+     WORD *ptr, *start;
      int x, y, i;

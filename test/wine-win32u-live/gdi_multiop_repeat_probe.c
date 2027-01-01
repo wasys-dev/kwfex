@@ -456,6 +456,52 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     emit_result("rop_or_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
     if (ok != ITERS) return 53;
 
+    /* 22. PatBlt BLACKNESS (patblt_blackness_32 -> batch_v2 op 40 mode=2 memory.fill 0x00) */
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!PatBlt(dst_dc, 0, 0, W, H, BLACKNESS)) return 54;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (PatBlt(dst_dc, 0, 0, W, H, BLACKNESS)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("patblt_blackness_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 55;
+
+    /* 23. PatBlt WHITENESS (patblt_whiteness_32 -> batch_v2 op 40 mode=3 memory.fill 0xff) */
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!PatBlt(dst_dc, 0, 0, W, H, WHITENESS)) return 56;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (PatBlt(dst_dc, 0, 0, W, H, WHITENESS)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("patblt_whiteness_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 57;
+
+    /* 24. PatBlt PATCOPY 16-bpp RGB565 (solid_16 -> kwfex_z3e_solid_16) */
+    HGDIOBJ ob565 = SelectObject(d565_dc, brush);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; ++i) p565[i] = (uint16_t)(0x1234u ^ (uint16_t)(i * 11u));
+    for (int i = 0; i < WARMUP; ++i) if (!PatBlt(d565_dc, 0, 0, W, H, PATCOPY)) return 58;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (PatBlt(d565_dc, 0, 0, W, H, PATCOPY)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result_bytes("solid_16_565", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p565, (size_t)W * (size_t)H * 2u);
+    if (ok != ITERS) return 59;
+    SelectObject(d565_dc, ob565);
+
+    /* 25. BitBlt SRCCOPY 24-bpp disjoint (copy_rect_24 -> kwfex_z3e_copy_rect_24) */
+    HDC s24_dc = CreateCompatibleDC(NULL);
+    uint8_t *sp24 = NULL;
+    HBITMAP sb24 = s24_dc ? create_dib24(s24_dc, W, H, &sp24) : NULL;
+    if (!s24_dc || !sb24) return 60;
+    HGDIOBJ os24 = SelectObject(s24_dc, sb24);
+    for (size_t i = 0; i < n24; ++i) { p24[i] = (uint8_t)(i & 0xffu); sp24[i] = (uint8_t)((i * 7u + 31u) & 0xffu); }
+    for (int i = 0; i < WARMUP; ++i) if (!BitBlt(d24_dc, 0, 0, W, H, s24_dc, 0, 0, SRCCOPY)) return 61;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (BitBlt(d24_dc, 0, 0, W, H, s24_dc, 0, 0, SRCCOPY)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result_bytes("copy_rect_24_disjoint", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p24, n24);
+    if (ok != ITERS) return 62;
+    SelectObject(s24_dc, os24);
+    DeleteObject(sb24);
+    DeleteDC(s24_dc);
+
     SelectObject(d24_dc, o24);
     DeleteObject(b24);
     DeleteDC(d24_dc);
@@ -497,7 +543,7 @@ int main(int argc, char **argv) {
     if (rc != 0) return rc;
     rc = run_size(256, 256, 4, 64);
     if (rc != 0) return rc;
-    printf("Z2_MULTIOP_PROBE_PASS cases=42 iters=64\n");
+    printf("Z2_MULTIOP_PROBE_PASS cases=50 iters=64\n");
     fflush(stdout);
     return 0;
 }

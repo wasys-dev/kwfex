@@ -271,7 +271,7 @@ function buildReport(label) {
     policy: "WINE-METRICS-1231-1918",
     runtimeScope: "unkernel_abi10_up64_linux_live",
     c2KernelRef: "89c82ff2 (18316168022)",
-    h3ArtifactRef: "2a9a1ba9 (18369476050)",
+    h3ArtifactRef: "96af5e35 (18370094464)",
     z3ArtifactRef: "607de7a4 (18338241790)",
     c1ArtifactRef: isEAuto ? "f6ac91e3 (18358149315)" : null,
     arm,
