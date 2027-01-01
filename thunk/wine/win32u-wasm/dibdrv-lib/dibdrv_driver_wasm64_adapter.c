@@ -129,6 +129,17 @@ const char *__cdecl __wine_dbg_strdup(const char *str) {
   return str;
 }
 
+/* Freestanding libm hypot (lowers to wasm64 f64.sqrt; Wine Win32u callbacks stay trapped!). */
+__attribute__((used))
+double hypot(double x, double y) {
+  if (x < 0.0) x = -x;
+  if (y < 0.0) y = -y;
+  if (x < y) { double t = x; x = y; y = t; }
+  if (x == 0.0) return 0.0;
+  double r = y / x;
+  return x * __builtin_sqrt(1.0 + r * r);
+}
+
 void free_heap_bits(struct gdi_image_bits *bits) {
   if (bits && bits->is_copy) __builtin_trap();
 }
