@@ -427,6 +427,7 @@ let m2FreeTypeResidentInstance = null;
 // Successful op 2 publishes the handle and face VA in separate output slots.
 // Keep their association for op 6, whose request arena may still be a probe VA.
 const m2FreeTypeFaces = new Map();
+const m2Bench = process.env.KWFEX_M2_BENCH_ONLY === "1";
 const dispatchKeys = new Map();
 const firstSuccessfulKeyByOp = new Map();
 const dispatchEvents = [];
@@ -1358,6 +1359,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     m2FreeTypeCounters.requestBytes += 128;
     if (status === 0) m2FreeTypeCounters.completed++;
     else m2FreeTypeCounters.rejected++;
+    if (m2Bench) return packed(status, 0);
     const summary = {
       op: parsed.ok ? parsed.op : null,
       flags: parsed.ok ? parsed.flags : null,
@@ -3306,6 +3308,7 @@ process.on('exit', () => {
   process.stderr.write(
     `KWFEX_INLINE_DISPATCH_TRACE mode=${mode} profile=${profile} events=${JSON.stringify(dispatchEvents)}\n`);
   if (m2FreeTypeModule)
+    if (m2Bench) process.stderr.write(`KWFEX_M2_BENCH_OPEN_FACES=${m2FreeTypeFaces.size}\n`);
     process.stderr.write(`KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=${m2FreeTypeModuleSha256} ${JSON.stringify(serialize(m2FreeTypeCounters))} codeFlagDirectWriteViolations=${stats.codeFlagDirectWriteViolations}\n`);
   if (quietTimingEnabled)
     process.stderr.write(`KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=${mode} profile=${profile} ${JSON.stringify(serialize(quietTimingProof))}\n`);

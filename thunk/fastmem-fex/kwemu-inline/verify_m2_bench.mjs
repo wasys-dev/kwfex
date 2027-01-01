@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+const reference = JSON.parse(readFileSync('results/m2-freetype-live.json', 'utf8'));
+assert(reference.cleanHalt);
+const rows = [];
+for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba']) {
+  const arm = stem.split('-')[0];
+  const log = readFileSync('results/bench-ft-' + stem + '.log', 'utf8');
+  assert.match(log, /kernel exited: halt \(code 0\)/);
+  assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_(?:FAIL|BENCH_STOCK_ERROR|HOST_ACTION)/);
+  const json = pattern => {
+    const matches = [...log.matchAll(pattern)];
+    assert.equal(matches.length, 1, stem + ': ' + pattern);
+    return JSON.parse(matches[0][1]);
+  };
+  const r = json(/KWFEX_M2_FREETYPE_BENCH (\{.*\})/g);
+  assert.deepEqual([r.status, r.stage, r.error, r.pixel_size, r.first_code, r.last_code, r.load_flags],
+    ['ok', 'complete', 0, 32, 33, 96, 12]);
+  assert.deepEqual([r.completed_rounds, r.warmup_glyphs, r.timed_glyphs, r.digest_glyphs, r.completed_glyphs],
+    [5, 64, 320, 64, 448]);
+  assert.equal(r.combined_sha256, reference.multiGlyph.combinedSha256);
+  assert.equal(r.elapsed_ns.length, 5);
+  assert(r.elapsed_ns.every(v => Number.isSafeInteger(v) && v > 0));
+  if (arm === 'stock') {
+    assert.match(log, /KWFEX_M2_FREETYPE_BENCH_STOCK_PASS/);
+    assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_(?:HOST_SUMMARY|BENCH_THUNK_PASS)/);
+  } else {
+    const single = arm === 'single';
+    const t = json(/KWFEX_M2_FREETYPE_BENCH_THUNK_PASS (\{.*\})/g);
+    assert.deepEqual([t.mode, t.primary_calls, t.primary_op5, t.primary_op4, t.secondary_calls],
+      [single ? 'single_publish' : 'publish_render', 448, 448, single ? 0 : 448, 0]);
+    assert(t.final_view_valid && t.faces_unbound_and_closed && t.arenas_released);
+    const host = json(/KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=[a-f0-9]{64} (\{.*\}) codeFlagDirectWriteViolations=0\b/g);
+    assert.equal(host.residentInstanceCreates, 1);
+    assert(host.completed >= t.primary_op4 + t.primary_op5);
+    assert.equal(host.completed + host.rejected, host.dispatches);
+    assert.match(log, /KWFEX_M2_BENCH_OPEN_FACES=0\b/);
+  }
+  rows.push({ stem, ns: r.elapsed_ns, medianNs: [...r.elapsed_ns].sort((a,b) => a-b)[2] });
+}
+const [a,b,c,d,e,f] = rows.map(r => r.medianNs);
+console.log(JSON.stringify({ scope: 'UP64 FT_Load_Char 64 glyphs after warmup, 5 rounds per VM, no per-call logging',
+  sha256: reference.multiGlyph.combinedSha256, halts: 6, rows,
+  stockOverSingle: [a/c, f/d], liveOverSingle: [b/c, e/d], stockOverLive: [a/b, f/e] }));

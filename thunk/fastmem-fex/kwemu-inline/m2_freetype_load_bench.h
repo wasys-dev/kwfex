@@ -1,0 +1,19 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef M2_FREETYPE_LOAD_BENCH_H
+#define M2_FREETYPE_LOAD_BENCH_H
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The caller supplies a live face already set to 32 pixels. Returns zero on
+ * success and emits one KWFEX_M2_FREETYPE_BENCH JSON line. */
+int m2_ft_bench(FT_Face face);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

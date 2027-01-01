@@ -574,6 +574,30 @@ jobs:
             mknod -m 600 dev/console c 5 1
             find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
           ' > "$RUNNER_TEMP/init-m2-freetype-single.cpio")
+          # Use the same timed consumer, font, FT modules and build options in all three arms.
+          cc=(gcc -O2 -fno-pie -I vendor/pr96/thunk/fastmem-fex/mm
+              -I "$z3_examples/ft_real_config" -I "$ft_root/include")
+          "${cc[@]}" -Wall -Wextra -Werror -c "$ft_dir/m2_freetype_load_bench.c" -o "$RUNNER_TEMP/bench.o"
+          for image in stock live single; do
+            if [[ "$image" == stock ]]; then
+              "${cc[@]}" -Wall -Wextra -Werror -DM2_FT_BENCH_STOCK=1 \
+                -c "$ft_dir/m2_freetype_load_bench.c" -o "$RUNNER_TEMP/stock.o"
+              "${cc[@]}" -static -no-pie -DFT2_BUILD_LIBRARY "$RUNNER_TEMP/stock.o" \
+                "$ft_root"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth}.c \
+                -o "$guest_app/init"
+            else
+              single=0
+              if [[ "$image" == single ]]; then single=1; fi
+              "${cc[@]}" -Wall -Wextra -Werror -DM2_FT_BENCH_THUNK=1 -DM2_FT_SINGLE_PUBLISH="$single" \
+                -static -no-pie "$ft_dir/m2_freetype_live_guest.c" "$RUNNER_TEMP"/{bench,x86_consumer,x86_load}.o \
+                -o "$guest_app/init"
+            fi
+            (cd "$guest_app" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/bench-ft-$image.cpio")
+          done
+          sha256sum "$RUNNER_TEMP"/bench-ft-*.cpio "$ft_dir"/m2_freetype_load_bench.{c,h} > results/bench-ft-inputs.txt
           sha256sum "$font_ttf" inputs/m2-freetype/m2_ft_real_w64.wasm \
             inputs/m2-freetype/ft_live_c2_dispatch.mjs \
             results/m2-freetype-native-oracle.json \
@@ -1030,6 +1054,28 @@ jobs:
             thunk/fastmem-fex/kwemu-inline/m2_freetype_live_guest.c \
             thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
             > results/m2-freetype-live-sha256.txt
+      - name: Compare stock x86 and both Wasm FT_Load_Char routes in Linux without per-call logs
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          for stem in stock live single single-ba live-ba stock-ba; do
+            image="${stem%-ba}"
+            log="results/bench-ft-$stem.log"
+            args=()
+            if [[ "$image" != stock ]]; then
+              args=(NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs"
+                KWFEX_M2_BENCH_ONLY=1 KWFEX_INLINE_MODE=d KWFEX_INLINE_REUSE_INSTANCE=1 KWFEX_INLINE_PROFILE=up64
+                KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-up64.wasm"
+                KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/m2-freetype/m2_ft_real_w64.wasm"
+                KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/m2-freetype/ft_live_c2_dispatch.mjs")
+            fi
+            env "${args[@]}" timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel64.wasm" --cpus 1 --initrd "$RUNNER_TEMP/bench-ft-$image.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$log" 2>&1 || { tail -n 40 "$log"; exit 1; }
+            grep -E 'KWFEX_M2_FREETYPE_BENCH|kernel exited: halt' "$log"
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_m2_bench.mjs | tee results/bench-ft-report.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

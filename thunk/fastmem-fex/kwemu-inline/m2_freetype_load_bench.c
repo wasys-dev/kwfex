@@ -1,0 +1,279 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "m2_freetype_load_bench.h"
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef M2_FT_BENCH_STOCK
+#include <linux/reboot.h>
+#include <sys/reboot.h>
+#include <unistd.h>
+#endif
+
+#include "sha256.h"
+
+enum { FIRST_CODE = 0x21, GLYPH_COUNT = 64, WARMUP_ROUNDS = 1, TIMED_ROUNDS = 5,
+       PIXEL_SIZE = 32, CANONICAL_CAP = 1024 * 1024 };
+#define LOAD_FLAGS (FT_LOAD_RENDER | FT_LOAD_NO_BITMAP)
+
+struct bench_result {
+	const char *stage;
+	int error;
+	unsigned failed_code;
+	unsigned warmup_glyphs, timed_glyphs, digest_glyphs, completed_rounds;
+	uint64_t elapsed_ns[TIMED_ROUNDS];
+	size_t canonical_bytes;
+	char sha256[65];
+};
+
+static int monotonic_ns(uint64_t *value)
+{
+	struct timespec t;
+	if (clock_gettime(CLOCK_MONOTONIC, &t) != 0 || t.tv_sec < 0 || t.tv_nsec < 0)
+		return -1;
+	*value = (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+	return 0;
+}
+
+/* No reporting, validation of the published graph, or hashing in this loop. */
+static int load_round(FT_Face face, unsigned *failed_code)
+{
+	for (unsigned code = FIRST_CODE; code < FIRST_CODE + GLYPH_COUNT; ++code) {
+		const FT_Error error = FT_Load_Char(face, code, LOAD_FLAGS);
+		if (error) {
+			*failed_code = code;
+			return error;
+		}
+	}
+	return 0;
+}
+
+static int append(uint8_t *dst, size_t *used, const void *src, size_t n)
+{
+	if (*used > CANONICAL_CAP || n > CANONICAL_CAP - *used || (n && !src))
+		return -1;
+	if (n)
+		memcpy(dst + *used, src, n);
+	*used += n;
+	return 0;
+}
+
+static int append_u32(uint8_t *dst, size_t *used, uint32_t n)
+{
+	uint8_t bytes[4];
+	for (unsigned i = 0; i < 4; ++i)
+		bytes[i] = (uint8_t)(n >> (i * 8u));
+	return append(dst, used, bytes, sizeof(bytes));
+}
+
+static int append_i64(uint8_t *dst, size_t *used, int64_t n)
+{
+	uint8_t bytes[8];
+	const uint64_t bits = (uint64_t)n;
+	for (unsigned i = 0; i < 8; ++i)
+		bytes[i] = (uint8_t)(bits >> (i * 8u));
+	return append(dst, used, bytes, sizeof(bytes));
+}
+
+/* Same canonical little-endian record as m2_freetype_live_guest.c:
+ * code, 8 metrics, advance, bitmap fields and raw bitmap bytes. */
+static int append_glyph(uint8_t *dst, size_t *used, FT_Face face, unsigned code)
+{
+	const FT_GlyphSlot s = face->glyph;
+	if (!s || s->face != face || s->format != FT_GLYPH_FORMAT_BITMAP ||
+	    s->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY || s->bitmap.num_grays != 256)
+		return -1;
+	const int64_t pitch = s->bitmap.pitch;
+	const uint64_t stride = (uint64_t)(pitch < 0 ? -pitch : pitch);
+	const uint64_t length = (uint64_t)s->bitmap.rows * stride;
+	if (stride < s->bitmap.width || length > UINT32_MAX ||
+	    (length && !s->bitmap.buffer))
+		return -1;
+	const int64_t metrics[] = {
+		s->metrics.width, s->metrics.height, s->metrics.horiBearingX,
+		s->metrics.horiBearingY, s->metrics.horiAdvance, s->metrics.vertBearingX,
+		s->metrics.vertBearingY, s->metrics.vertAdvance, s->advance.x, s->advance.y
+	};
+	if (append_u32(dst, used, code))
+		return -1;
+	for (size_t i = 0; i < sizeof(metrics) / sizeof(metrics[0]); ++i)
+		if (append_i64(dst, used, metrics[i]))
+			return -1;
+	if (append_u32(dst, used, s->bitmap.width) ||
+	    append_u32(dst, used, s->bitmap.rows) ||
+	    append_u32(dst, used, (uint32_t)s->bitmap.pitch) ||
+	    append_u32(dst, used, (uint32_t)s->bitmap_left) ||
+	    append_u32(dst, used, (uint32_t)s->bitmap_top) ||
+	    append_u32(dst, used, s->bitmap.pixel_mode) ||
+	    append_u32(dst, used, (uint32_t)length) ||
+	    append(dst, used, s->bitmap.buffer, (size_t)length))
+		return -1;
+	return 0;
+}
+
+static void report(const struct bench_result *r)
+{
+	printf("KWFEX_M2_FREETYPE_BENCH {\"schema\":\"kwfex-m2-freetype-bench/v1\","
+	       "\"status\":\"%s\",\"stage\":\"%s\",\"error\":%d,\"failed_code\":%u,"
+	       "\"pixel_size\":%u,\"first_code\":%u,\"last_code\":%u,"
+	       "\"load_flags\":%d,\"glyphs_per_round\":%u,\"warmup_rounds\":%u,"
+	       "\"measured_rounds\":%u,\"completed_rounds\":%u,\"warmup_glyphs\":%u,"
+	       "\"timed_glyphs\":%u,\"digest_glyphs\":%u,\"completed_glyphs\":%u,"
+	       "\"elapsed_ns\":[",
+	       r->error ? "error" : "ok", r->stage, r->error, r->failed_code,
+	       PIXEL_SIZE, FIRST_CODE, FIRST_CODE + GLYPH_COUNT - 1, (int)LOAD_FLAGS,
+	       GLYPH_COUNT, WARMUP_ROUNDS, TIMED_ROUNDS, r->completed_rounds,
+	       r->warmup_glyphs, r->timed_glyphs, r->digest_glyphs,
+	       r->warmup_glyphs + r->timed_glyphs + r->digest_glyphs);
+	for (unsigned i = 0; i < TIMED_ROUNDS; ++i)
+		printf("%s%llu", i ? "," : "", (unsigned long long)r->elapsed_ns[i]);
+	printf("],\"canonical_bytes\":%zu,\"combined_sha256\":\"%s\"}\n",
+	       r->canonical_bytes, r->sha256);
+	fflush(stdout);
+}
+
+int m2_ft_bench(FT_Face face)
+{
+	struct bench_result r = {0};
+	uint8_t *canonical = NULL;
+	r.stage = "face";
+	if (!face || !face->size || face->size->metrics.x_ppem != PIXEL_SIZE ||
+	    face->size->metrics.y_ppem != PIXEL_SIZE) {
+		r.error = -1;
+		goto done;
+	}
+
+	r.stage = "warmup";
+	r.failed_code = FIRST_CODE;
+	r.error = load_round(face, &r.failed_code);
+	if (r.error) {
+		r.warmup_glyphs = r.failed_code - FIRST_CODE;
+		goto done;
+	}
+	r.warmup_glyphs = GLYPH_COUNT;
+
+	for (unsigned round = 0; round < TIMED_ROUNDS; ++round) {
+		uint64_t start, end;
+		r.failed_code = FIRST_CODE;
+		r.stage = "timed_load";
+		if (monotonic_ns(&start)) {
+			r.stage = "clock";
+			r.error = -1;
+			goto done;
+		}
+		const int load_error = load_round(face, &r.failed_code);
+		/* Read the clock before any error handling or bookkeeping. */
+		const int clock_error = monotonic_ns(&end);
+		r.error = load_error;
+		if (r.error) {
+			r.timed_glyphs += r.failed_code - FIRST_CODE;
+			goto done;
+		}
+		r.timed_glyphs += GLYPH_COUNT;
+		if (clock_error || end < start) {
+			r.stage = "clock";
+			r.error = -1;
+			goto done;
+		}
+		r.elapsed_ns[round] = end - start;
+		++r.completed_rounds;
+	}
+
+	r.stage = "canonical_alloc";
+	canonical = malloc(CANONICAL_CAP);
+	if (!canonical) {
+		r.error = -1;
+		goto done;
+	}
+	for (unsigned code = FIRST_CODE; code < FIRST_CODE + GLYPH_COUNT; ++code) {
+		r.stage = "digest_load";
+		r.failed_code = code;
+		r.error = FT_Load_Char(face, code, LOAD_FLAGS);
+		if (r.error)
+			goto done;
+		r.stage = "canonical_glyph";
+		if (append_glyph(canonical, &r.canonical_bytes, face, code)) {
+			r.error = -1;
+			goto done;
+		}
+		++r.digest_glyphs;
+	}
+	{
+		uint8_t digest[32];
+		static const char hex[] = "0123456789abcdef";
+		kwfex_sha256(canonical, r.canonical_bytes, digest);
+		for (unsigned i = 0; i < sizeof(digest); ++i) {
+			r.sha256[i * 2u] = hex[digest[i] >> 4];
+			r.sha256[i * 2u + 1u] = hex[digest[i] & 15u];
+		}
+		r.sha256[64] = '\0';
+	}
+	r.stage = "complete";
+	r.failed_code = 0;
+
+done:
+	free(canonical);
+	report(&r);
+	return r.error ? 1 : 0;
+}
+
+#ifdef M2_FT_BENCH_STOCK
+/* Linux initramfs entry for a statically linked stock x86 FreeType build.
+ * The same m2_ft_bench object is linked with the thunk in the other guest. */
+int main(void)
+{
+	FILE *file = NULL;
+	uint8_t *font = NULL;
+	FT_Library library = NULL;
+	FT_Face face = NULL;
+	int rc = 1;
+	long length = 0;
+
+	file = fopen("/DejaVuSans.ttf", "rb");
+	if (!file || fseek(file, 0, SEEK_END) ||
+	    (length = ftell(file)) <= 0 || length > 1048576 ||
+	    fseek(file, 0, SEEK_SET))
+		goto cleanup;
+	font = malloc((size_t)length);
+	if (!font || fread(font, 1, (size_t)length, file) != (size_t)length)
+		goto cleanup;
+	fclose(file);
+	file = NULL;
+	if (FT_Init_FreeType(&library) ||
+	    FT_New_Memory_Face(library, font, length, 0, &face) ||
+	    FT_Set_Pixel_Sizes(face, 0, PIXEL_SIZE))
+		goto cleanup;
+	rc = m2_ft_bench(face);
+
+cleanup:
+	if (file)
+		fclose(file);
+	if (face && FT_Done_Face(face))
+		rc = 1;
+	if (library && FT_Done_FreeType(library))
+		rc = 1;
+	free(font);
+	if (rc) {
+		fprintf(stderr, "KWFEX_M2_FREETYPE_BENCH_STOCK_ERROR\n");
+		return rc;
+	}
+	puts("KWFEX_M2_FREETYPE_BENCH_STOCK_PASS");
+	fflush(NULL);
+	/* Do not power off a host if this binary is started outside an initramfs. */
+	if (getpid() == 1) {
+		sync();
+		reboot(RB_POWER_OFF);
+	}
+	return rc;
+}
+#endif

@@ -52,6 +52,15 @@ extern FT_Error m2_freetype_x86_consumer_load_char(FT_Face face,
 #error "M2_FT_SINGLE_PUBLISH must be 0 or 1"
 #endif
 
+#ifndef M2_FT_BENCH_THUNK
+#define M2_FT_BENCH_THUNK 0
+#endif
+#if M2_FT_BENCH_THUNK == 1
+#include "m2_freetype_load_bench.h"
+#elif M2_FT_BENCH_THUNK != 0
+#error "M2_FT_BENCH_THUNK must be 0 or 1"
+#endif
+
 enum {
 	M2_FT_INIT_LIBRARY = 1,
 	M2_FT_NEW_MEMORY_FACE = 2,
@@ -191,6 +200,7 @@ static void digest_hex(const uint8_t *data, size_t bytes, char out[65])
 	out[64] = '\0';
 }
 
+#if !M2_FT_BENCH_THUNK
 static uint64_t monotonic_ns(void)
 {
 	struct timespec now;
@@ -199,6 +209,7 @@ static uint64_t monotonic_ns(void)
 	return (uint64_t)now.tv_sec * UINT64_C(1000000000) +
 	       (uint64_t)now.tv_nsec;
 }
+#endif
 
 static int append_bytes(uint8_t *out, size_t cap, size_t *used,
 			const void *bytes, size_t length)
@@ -584,6 +595,7 @@ static void print_dual_glyph(const char *phase, uint32_t code,
 		glyph->bitmap_sha256, glyph->canonical_sha256);
 }
 
+#if !M2_FT_BENCH_THUNK
 static int print_bitmap_hex(const uint8_t *bitmap, uint32_t bytes)
 {
 	static const char digits[] = "0123456789abcdef";
@@ -602,6 +614,7 @@ static int print_bitmap_hex(const uint8_t *bitmap, uint32_t bytes)
 	free(hex);
 	return ok ? 0 : -1;
 }
+#endif
 
 static int read_font(uint8_t **bytes_out, uint64_t *size_out)
 {
@@ -870,7 +883,9 @@ int main(void)
 
 	/* Both faces must retain their own usable font data after the guest
 	 * overwrites the original source. No guest object fields are repaired. */
+#if !M2_FT_BENCH_THUNK
 	const uint64_t source_va = (uint64_t)(uintptr_t)font;
+#endif
 	memset(font, 0, (size_t)font_size);
 	const volatile uint8_t *zero_check = font;
 	for (uint64_t i = 0; i < font_size; ++i)
@@ -970,6 +985,85 @@ int main(void)
 		return stop_with_error("thunk_registration_checks", unknown_face_error,
 				       FT_Err_Invalid_Face_Handle, font, arena);
 
+#if M2_FT_BENCH_THUNK
+	/* The benchmark owns the timed interval. The existing FT_Load_Char hook
+	 * validates each publication without writing or logging the public graph. */
+	const int bench_result = m2_ft_bench(primary_public);
+	const uint32_t expected_calls = 7u * M2_FREETYPE_MULTI_COUNT;
+	const FT_FaceRec *bench_face = NULL;
+	const FT_GlyphSlotRec *bench_slot = NULL;
+	char second_bitmap_after[65];
+	digest_hex((const uint8_t *)(uintptr_t)second_probe.bitmap_va,
+		   second_probe.bitmap_bytes, second_bitmap_after);
+	const int bench_view_valid = validate_published_slot(arena_va,
+		M2_FREETYPE_ARENA_BYTES, primary_probe.face_va, primary_probe.slot_va,
+		&primary_transport.meta, &bench_face, &bench_slot) == 0 &&
+		bench_face == primary_face && bench_slot == primary_slot &&
+		bench_face->size == cached_size && bench_face->family_name == cached_family &&
+		bench_face->style_name == cached_style &&
+		memcmp(&second_face_copy, second_full_face, sizeof(second_face_copy)) == 0 &&
+		memcmp(&second_slot_copy, second_full_slot, sizeof(second_slot_copy)) == 0 &&
+		memcmp(&second_size_copy, second_size, sizeof(second_size_copy)) == 0 &&
+		strcmp(second_bitmap_after, second_probe.bitmap_sha256) == 0;
+	const int bench_counts_valid =
+		primary_transport.successful_calls == expected_calls &&
+		primary_transport.publish_calls == expected_calls &&
+		primary_transport.render_calls == expected_calls * M2_FT_RENDER_CALLS_PER_LOAD &&
+		secondary_transport.successful_calls == 0 && secondary_transport.publish_calls == 0 &&
+		secondary_transport.render_calls == 0;
+
+	/* Close both registered faces even when the benchmark failed. */
+	const FT_Error primary_unbind = m2_x86_ft_unbind(&primary_binding);
+	const FT_Error secondary_unbind = m2_x86_ft_unbind(&secondary_binding);
+	request.op = M2_FT_DONE_FACE;
+	request.flags = 0;
+	request.face_handle = face_handle;
+	request.arena_va = arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	status_out = UINT32_MAX;
+	const uint32_t primary_close = m2_transport(&request, 0);
+	const uint32_t primary_close_status = status_out;
+	request.face_handle = second_handle;
+	request.arena_va = second_arena_va;
+	status_out = UINT32_MAX;
+	const uint32_t secondary_close = m2_transport(&request, 0);
+	const uint32_t secondary_close_status = status_out;
+	const int second_unmap = munmap(second_arena, M2_FREETYPE_ARENA_BYTES);
+	const int primary_unmap = munmap(arena, M2_FREETYPE_ARENA_BYTES);
+	free(font);
+	if (bench_result || !bench_view_valid || !bench_counts_valid || primary_unbind ||
+	    secondary_unbind || primary_close || primary_close_status || secondary_close ||
+	    secondary_close_status || second_unmap || primary_unmap) {
+		fprintf(stderr, "KWFEX_M2_FREETYPE_FAIL check=bench_cleanup result=%d view=%d "
+			"counts=%d calls=%u op5=%u op4=%u stage=%s status=%u "
+			"unbind=%d,%d close=%u/%u,%u/%u unmap=%d,%d\n",
+			bench_result, bench_view_valid, bench_counts_valid,
+			primary_transport.successful_calls, primary_transport.publish_calls,
+			primary_transport.render_calls,
+			primary_transport.last_stage ? primary_transport.last_stage : "entry",
+			primary_transport.last_status, primary_unbind, secondary_unbind,
+			primary_close, primary_close_status, secondary_close, secondary_close_status,
+			second_unmap, primary_unmap);
+		return 50;
+	}
+	fprintf(stderr,
+		"KWFEX_M2_FREETYPE_BENCH_THUNK_PASS {\"mode\":\"%s\",\"primary_calls\":%u,"
+		"\"primary_op5\":%u,\"primary_op4\":%u,\"secondary_calls\":%u,"
+		"\"secondary_op5\":%u,\"secondary_op4\":%u,\"expected_calls\":%u,"
+		"\"pixel_size\":%u,\"load_flags\":%ld,\"final_view_valid\":true,"
+		"\"faces_unbound_and_closed\":true,\"arenas_released\":true}\n",
+		M2_FT_THUNK_MODE, primary_transport.successful_calls, primary_transport.publish_calls,
+		primary_transport.render_calls, secondary_transport.successful_calls,
+		secondary_transport.publish_calls, secondary_transport.render_calls, expected_calls,
+		M2_X86_FT_PPEM, (long)M2_X86_FT_LOAD_FLAGS);
+	fflush(stderr);
+	sync();
+	if (reboot(RB_POWER_OFF) != 0) {
+		perror("KWFEX_M2_FREETYPE_POWER_OFF");
+		return 53;
+	}
+	return 54;
+#else
 	const size_t multi_cap = 1048576u;
 	uint8_t *multi_payload = malloc(multi_cap);
 	if (multi_payload == NULL)
@@ -1519,4 +1613,5 @@ int main(void)
 		return 53;
 	}
 	return 54;
+#endif
 }
