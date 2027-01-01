@@ -1,0 +1,123 @@
+{
+  "library": "wine_primitive_funcs",
+  "route": "multi_mem_c2_mem1_page_slice",
+  "note": "Aligned byte-for-byte with H3 kwfex_dibdrv_prim_contract_v1.h (5/5 live Wine 11.0 DIBs are fragmented across non-contiguous PFNs).",
+  "structs": [
+    {
+      "name": "kwfex_dibdrv_surface_va_v1",
+      "lp64_size": 64,
+      "fields": [
+        { "name": "bits_va", "c_type": "uint64_t", "offset": 0 },
+        { "name": "color_table_va", "c_type": "uint64_t", "offset": 8 },
+        { "name": "width", "c_type": "int32_t", "offset": 16 },
+        { "name": "height", "c_type": "int32_t", "offset": 20 },
+        { "name": "stride", "c_type": "int32_t", "offset": 24 },
+        { "name": "bit_count", "c_type": "uint32_t", "offset": 28 },
+        { "name": "compression", "c_type": "uint32_t", "offset": 32 },
+        { "name": "red_mask", "c_type": "uint32_t", "offset": 36 },
+        { "name": "green_mask", "c_type": "uint32_t", "offset": 40 },
+        { "name": "blue_mask", "c_type": "uint32_t", "offset": 44 },
+        { "name": "color_table_size", "c_type": "uint32_t", "offset": 48 },
+        { "name": "red_shift", "c_type": "uint8_t", "offset": 52 },
+        { "name": "green_shift", "c_type": "uint8_t", "offset": 53 },
+        { "name": "blue_shift", "c_type": "uint8_t", "offset": 54 },
+        { "name": "red_len", "c_type": "uint8_t", "offset": 55 },
+        { "name": "green_len", "c_type": "uint8_t", "offset": 56 },
+        { "name": "blue_len", "c_type": "uint8_t", "offset": 57 },
+        { "name": "fmt_id", "c_type": "uint16_t", "offset": 58 },
+        { "name": "reserved", "c_type": "uint32_t", "offset": 60 }
+      ]
+    },
+    {
+      "name": "kwfex_dibdrv_physdev_meta_v1",
+      "lp64_size": 48,
+      "fields": [
+        { "name": "dib_info_va", "c_type": "uint64_t", "offset": 0 },
+        { "name": "bits_va", "c_type": "uint64_t", "offset": 8 },
+        { "name": "bounds", "c_type": "int32_t[4]", "offset": 16 },
+        { "name": "rop2", "c_type": "uint32_t", "offset": 32 },
+        { "name": "flags", "c_type": "uint32_t", "offset": 36 },
+        { "name": "mapping_epoch", "c_type": "uint64_t", "offset": 40 }
+      ]
+    },
+    {
+      "name": "kwfex_dibdrv_prim_req_v1",
+      "lp64_size": 192,
+      "fields": [
+        { "name": "magic", "c_type": "uint32_t", "offset": 0 },
+        { "name": "version", "c_type": "uint32_t", "offset": 4 },
+        { "name": "op", "c_type": "uint32_t", "offset": 8 },
+        { "name": "fmt_id", "c_type": "uint16_t", "offset": 12 },
+        { "name": "reserved0", "c_type": "uint16_t", "offset": 14 },
+        { "name": "num_rects", "c_type": "uint32_t", "offset": 16 },
+        { "name": "offset_x", "c_type": "int32_t", "offset": 20 },
+        { "name": "offset_y", "c_type": "int32_t", "offset": 24 },
+        { "name": "rop2", "c_type": "int32_t", "offset": 28 },
+        { "name": "rects_va", "c_type": "uint64_t", "offset": 32 },
+        { "name": "and_mask", "c_type": "uint32_t", "offset": 40 },
+        { "name": "xor_mask", "c_type": "uint32_t", "offset": 44 },
+        { "name": "blend_op", "c_type": "uint8_t", "offset": 48 },
+        { "name": "blend_flags", "c_type": "uint8_t", "offset": 49 },
+        { "name": "const_alpha", "c_type": "uint8_t", "offset": 50 },
+        { "name": "alpha_fmt", "c_type": "uint8_t", "offset": 51 },
+        { "name": "flags", "c_type": "uint32_t", "offset": 52 },
+        { "name": "epoch", "c_type": "uint64_t", "offset": 56 },
+        { "name": "dst", "c_type": "kwfex_dibdrv_surface_va_v1", "offset": 64 },
+        { "name": "src", "c_type": "kwfex_dibdrv_surface_va_v1", "offset": 128 }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "solid_rects",
+      "domain": "wine_dibdrv_mem1_page_slice",
+      "params": [
+        { "name": "req", "kind": "shared_struct", "struct_type": "kwfex_dibdrv_prim_req_v1", "c_type": "kwfex_dibdrv_prim_req_v1 *" },
+        { "name": "physdev", "kind": "shared_struct", "struct_type": "kwfex_dibdrv_physdev_meta_v1", "c_type": "kwfex_dibdrv_physdev_meta_v1 *" },
+        { "name": "dst_bits", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_stride", "kind": "scalar_i64" },
+        { "name": "row_bytes", "kind": "scalar_i32" },
+        { "name": "height", "kind": "scalar_i32" }
+      ],
+      "spans": [
+        { "kind": "rect_coalesce_write", "dst": "dst_bits", "dst_stride": "dst_stride", "row_bytes": "row_bytes", "h": "height" }
+      ]
+    },
+    {
+      "name": "copy_rect",
+      "domain": "wine_dibdrv_mem1_page_slice",
+      "params": [
+        { "name": "req", "kind": "shared_struct", "struct_type": "kwfex_dibdrv_prim_req_v1", "c_type": "kwfex_dibdrv_prim_req_v1 *" },
+        { "name": "physdev", "kind": "shared_struct", "struct_type": "kwfex_dibdrv_physdev_meta_v1", "c_type": "kwfex_dibdrv_physdev_meta_v1 *" },
+        { "name": "dst_bits", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_stride", "kind": "scalar_i64" },
+        { "name": "src_bits", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "src_stride", "kind": "scalar_i64" },
+        { "name": "row_bytes", "kind": "scalar_i32" },
+        { "name": "height", "kind": "scalar_i32" }
+      ],
+      "spans": [
+        { "kind": "rect_coalesce_rw", "dst": "dst_bits", "dst_stride": "dst_stride", "src": "src_bits", "src_stride": "src_stride", "row_bytes": "row_bytes", "h": "height" }
+      ]
+    },
+    {
+      "name": "blend_rects",
+      "domain": "wine_dibdrv_mem1_page_slice",
+      "params": [
+        { "name": "req", "kind": "shared_struct", "struct_type": "kwfex_dibdrv_prim_req_v1", "c_type": "kwfex_dibdrv_prim_req_v1 *" },
+        { "name": "physdev", "kind": "shared_struct", "struct_type": "kwfex_dibdrv_physdev_meta_v1", "c_type": "kwfex_dibdrv_physdev_meta_v1 *" },
+        { "name": "dst_bits", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_stride", "kind": "scalar_i64" },
+        { "name": "src_bits", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "src_stride", "kind": "scalar_i64" },
+        { "name": "aux_mask", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "aux_stride", "kind": "scalar_i64" },
+        { "name": "row_bytes", "kind": "scalar_i32" },
+        { "name": "height", "kind": "scalar_i32" }
+      ],
+      "spans": [
+        { "kind": "rect_coalesce_rw3", "dst": "dst_bits", "dst_stride": "dst_stride", "src": "src_bits", "src_stride": "src_stride", "aux": "aux_mask", "aux_stride": "aux_stride", "row_bytes": "row_bytes", "h": "height" }
+      ]
+    }
+  ]
+}

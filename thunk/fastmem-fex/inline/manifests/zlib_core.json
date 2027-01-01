@@ -1,0 +1,102 @@
+{
+  "library": "zlib_core",
+  "route": "multi_mem_c2_mem1_page_slice",
+  "note": "M3 streaming z_stream lifecycle manifest (reusing #102/#105/#110 LP64 contract). Verified byte-for-byte against native x86-64 Linux <zlib.h> (sizeof(z_stream)==112).",
+  "structs": [
+    {
+      "name": "kwfex_z_stream_lp64",
+      "lp64_size": 112,
+      "fields": [
+        { "name": "next_in", "c_type": "guest_layout<const uint8_t *>", "offset": 0 },
+        { "name": "avail_in", "c_type": "uint32_t", "offset": 8 },
+        { "name": "pad0", "c_type": "uint32_t", "offset": 12 },
+        { "name": "total_in", "c_type": "uint64_t", "offset": 16 },
+        { "name": "next_out", "c_type": "guest_layout<uint8_t *>", "offset": 24 },
+        { "name": "avail_out", "c_type": "uint32_t", "offset": 32 },
+        { "name": "pad1", "c_type": "uint32_t", "offset": 36 },
+        { "name": "total_out", "c_type": "uint64_t", "offset": 40 },
+        { "name": "msg", "c_type": "guest_layout<const char *>", "offset": 48 },
+        { "name": "state", "c_type": "uint64_t", "offset": 56 },
+        { "name": "zalloc", "c_type": "guest_layout<void *>", "offset": 64 },
+        { "name": "zfree", "c_type": "guest_layout<void *>", "offset": 72 },
+        { "name": "opaque", "c_type": "guest_layout<void *>", "offset": 80 },
+        { "name": "data_type", "c_type": "int32_t", "offset": 88 },
+        { "name": "pad2", "c_type": "uint32_t", "offset": 92 },
+        { "name": "adler", "c_type": "uint64_t", "offset": 96 },
+        { "name": "reserved", "c_type": "uint64_t", "offset": 104 }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "deflateInit_",
+      "domain": "zlib_stream_hybrid",
+      "params": [
+        { "name": "strm", "kind": "shared_struct", "struct_type": "kwfex_z_stream_lp64", "c_type": "kwfex_z_stream_lp64 *" },
+        { "name": "level", "kind": "scalar_i32" },
+        { "name": "pad", "kind": "scalar_i32" }
+      ],
+      "spans": []
+    },
+    {
+      "name": "deflate",
+      "domain": "zlib_stream_hybrid",
+      "params": [
+        { "name": "state_handle", "kind": "private_handle", "handle_kind": 10 },
+        { "name": "strm", "kind": "shared_struct", "struct_type": "kwfex_z_stream_lp64", "c_type": "kwfex_z_stream_lp64 *" },
+        { "name": "dst_out", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_cap", "kind": "scalar_u64" },
+        { "name": "src_in", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "src_len", "kind": "scalar_u64" },
+        { "name": "flush", "kind": "scalar_i32" },
+        { "name": "pad", "kind": "scalar_i32" }
+      ],
+      "spans": [
+        { "kind": "span_disjoint_rw", "dst": "dst_out", "dst_len": "dst_cap", "src": "src_in", "src_len": "src_len" }
+      ]
+    },
+    {
+      "name": "deflateEnd",
+      "domain": "zlib_stream_hybrid",
+      "params": [
+        { "name": "state_handle", "kind": "private_handle", "handle_kind": 10 },
+        { "name": "strm", "kind": "shared_struct", "struct_type": "kwfex_z_stream_lp64", "c_type": "kwfex_z_stream_lp64 *" }
+      ],
+      "spans": []
+    },
+    {
+      "name": "inflateInit_",
+      "domain": "zlib_stream_hybrid",
+      "params": [
+        { "name": "strm", "kind": "shared_struct", "struct_type": "kwfex_z_stream_lp64", "c_type": "kwfex_z_stream_lp64 *" }
+      ],
+      "spans": []
+    },
+    {
+      "name": "inflate",
+      "domain": "zlib_stream_hybrid",
+      "params": [
+        { "name": "state_handle", "kind": "private_handle", "handle_kind": 11 },
+        { "name": "strm", "kind": "shared_struct", "struct_type": "kwfex_z_stream_lp64", "c_type": "kwfex_z_stream_lp64 *" },
+        { "name": "dst_out", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_cap", "kind": "scalar_u64" },
+        { "name": "src_in", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "src_len", "kind": "scalar_u64" },
+        { "name": "flush", "kind": "scalar_i32" },
+        { "name": "pad", "kind": "scalar_i32" }
+      ],
+      "spans": [
+        { "kind": "span_disjoint_rw", "dst": "dst_out", "dst_len": "dst_cap", "src": "src_in", "src_len": "src_len" }
+      ]
+    },
+    {
+      "name": "inflateEnd",
+      "domain": "zlib_stream_hybrid",
+      "params": [
+        { "name": "state_handle", "kind": "private_handle", "handle_kind": 11 },
+        { "name": "strm", "kind": "shared_struct", "struct_type": "kwfex_z_stream_lp64", "c_type": "kwfex_z_stream_lp64 *" }
+      ],
+      "spans": []
+    }
+  ]
+}

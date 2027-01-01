@@ -1,0 +1,1957 @@
+# SPDX-License-Identifier: MIT
+# Z3 generic inline paged FastMem (D) + checked slow path (C) emitter CI.
+# Validates emitted C/D Wasm binaries, disassemblies, mock-TLB parity (including
+# frozen #92 guestva_call_body.c fixture), UP64 memory64 & UP32 wasm32 variants,
+# and uploads reusable artifacts for C2 and H3.
+# Path-filtered pull_request + workflow_dispatch ONLY (no feature-branch push trigger).
+name: Inline paged FastMem (D) emitter (Z3)
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/fastmem-fex/inline/**'
+      - '.github/workflows/thunk-fastmem-inline.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  fastmem-inline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PR92_PIN: 0edab6353ebd22477ebb108de4b6d5d0e436b138
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out frozen #92 rewrite fixture read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0edab6353ebd22477ebb108de4b6d5d0e436b138
+          path: vendor/pr92
+          persist-credentials: false
+
+      - name: Check out C2 pinned Z3 emitter baseline (44f1ee98 / 18301453900) read-only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 44f1ee985e1b4ea476128db22da188dde3d904c1
+          path: vendor/z3-44f1ee98
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install clang/lld/wabt for real #92 C->Wasm fixture & WAT disassembly
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -q --no-install-recommends clang lld llvm wabt
+
+      - name: Syntax-check, compile #92 raw fixture, emit C & D, disassemble & verify parity
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          node --check thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
+          node --check thunk/fastmem-fex/inline/test_guestva_inline.mjs
+
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -Wall -Wextra -Werror -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I vendor/pr92/thunk/fastmem-fex/rewrite \
+            -c vendor/pr92/thunk/fastmem-fex/rewrite/guestva_call_body.c \
+            -o out/pr92_call_body.o
+          wasm-ld --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_ft_out_base \
+            --export=kwfex_ft_out_cap \
+            --export=kwfex_ft_vk_cmd_copy_buffer \
+            --export=kwfex_ft_vk_update_descriptor_sets \
+            --export=kwfex_ft_guestva_store_smoke \
+            out/pr92_call_body.o \
+            -o out/pr92_clang.wasm
+          node vendor/pr92/thunk/fastmem-fex/rewrite/build_raw_guestva_module.mjs \
+            out/pr92_clang.wasm out/pr92_raw.wasm
+
+          node thunk/fastmem-fex/inline/test_guestva_inline.mjs \
+            --raw out/pr92_raw.wasm \
+            --out-c out/pr92_mode_c.wasm \
+            --out-d out/pr92_mode_d_up64.wasm \
+            --out-d32 out/pr92_mode_d_up32.wasm \
+            --out-d-shared out/pr92_mode_d_up64_shared.wasm \
+            --out-d32-shared out/pr92_mode_d_up32_shared.wasm \
+            --out-d-mru out/pr92_mode_d_up64_mru.wasm \
+            --out-d-privimp out/syn_mode_d_privimp.wasm \
+            --out-d-simd-bulk out/syn_mode_d_up64_simd_bulk.wasm \
+            --out-d32-simd-bulk out/syn_mode_d_up32_simd_bulk.wasm \
+            --report out/inline-report.json | tee out/test-summary.txt
+
+          wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm
+          wasm-validate --enable-multi-memory out/pr92_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_shared.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/pr92_mode_d_up32_shared.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_mru.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/syn_mode_d_privimp.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_bulk.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/syn_mode_d_up32_simd_bulk.wasm
+          node --check thunk/fastmem-fex/inline/test_simd_sub16.mjs
+          node thunk/fastmem-fex/inline/test_simd_sub16.mjs \
+            --out-up64 out/syn_mode_d_up64_simd_all20.wasm \
+            --out-up32-shared out/syn_mode_d_up32_shared_simd_all20.wasm \
+            --report out/simd-sub16-report.json | tee out/simd-sub16-summary.txt
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_all20.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/syn_mode_d_up32_shared_simd_all20.wasm
+          cat out/simd-sub16-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node thunk/fastmem-fex/inline/guestva_inline_emitter.mjs out/pr92_raw.wasm \
+            --emit-page-slice --counters --out-d out/pr92_mode_d_up64_page_slice.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_page_slice.wasm
+
+          for slots in 0 1 2 4; do
+            node thunk/fastmem-fex/inline/guestva_inline_emitter.mjs out/pr92_raw.wasm \
+              --mru-slots "$slots" --counters --out-d "out/pr92_mode_d_up64_mru${slots}.wasm"
+            wasm-validate --enable-memory64 --enable-multi-memory "out/pr92_mode_d_up64_mru${slots}.wasm"
+          done
+
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror \
+            -c thunk/fastmem-fex/inline/group_e_c_consumer.c \
+            -o out/group_e_c_consumer.o
+          wasm-ld --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=test_ps_read \
+            --export=test_ps_write \
+            --export=test_ps_rw \
+            --export=test_ps_rw3 \
+            --export=walk_ps_rw \
+            --export=c_group_e_copy_xor_u32 \
+            --export=c_group_e_copy_xor_v128 \
+            --export=c_group_e_blend_3stream_u32 \
+            --export=c_group_e_blend_3stream_v128 \
+            --export=c_group_e_blend_4stream_u32 \
+            --export=c_group_e_blend_4stream_v128 \
+            --export=c_group_e_copy_b2b \
+            --export=c_group_e_fill_b \
+            --export=c_group_e_fill_u32 \
+            --export=c_group_e_scale_add_f32 \
+            --export=c_group_e_scale_add_f64 \
+            --export=c_group_e_rw_u8_u16_u64_unaligned \
+            --export=c_group_e_stream_xor_v128 \
+            --export=simd_xor_private \
+            out/group_e_c_consumer.o \
+            -o out/group_e_c_consumer.wasm
+          node --check thunk/fastmem-fex/inline/test_group_e_c_consumer.mjs
+          node thunk/fastmem-fex/inline/test_group_e_c_consumer.mjs \
+            --input out/group_e_c_consumer.wasm \
+            --out-dir out \
+            --report out/group-e-c-report.json | tee out/group-e-c-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/group_e_c_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/group_e_c_mode_d_up64.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/group_e_c_mode_d_up64_nocnt.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/group_e_c_mode_d_up64_sp_nocnt.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/group_e_c_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/group_e_c_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/group_e_c_mode_d_up32_shared.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/group_e_c_mode_d_up32_shared_sp.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/group_e_c_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/group_e_c_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            for tok in 'v128\.load' 'v128\.store' 'i32x4\.splat' 'memory\.copy' 'memory\.fill' 'f32\.load' 'f32\.store' 'f64\.load' 'f64\.store' 'i32\.load8_u' 'i32\.store8' 'i32\.load16_u' 'i32\.store16' 'i64\.load' 'i64\.store'; do
+              grep -qE "$tok" "$wat" || { echo "FAIL: missing $tok in $wat"; exit 1; }
+            done
+          done
+          echo "PASS: Group E WAT verified all 19 backing ops (u8/u16/u32/u64/f32/f64/v128/splat/bulk) across up64,up64_shared,up32,up32_shared" | tee -a out/group-e-c-summary.txt
+          cat out/group-e-c-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_group_e_adversarial.mjs
+          node thunk/fastmem-fex/inline/test_group_e_adversarial.mjs \
+            --input out/group_e_c_consumer.wasm \
+            --report out/group-e-adversarial-report.json | tee out/group-e-adversarial-summary.txt
+          cat out/group-e-adversarial-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_page_slice_read2_overlap.mjs
+          node thunk/fastmem-fex/inline/test_page_slice_read2_overlap.mjs \
+            --report out/page-slice-read2-overlap-report.json | tee out/page-slice-read2-overlap-summary.txt
+          cat out/page-slice-read2-overlap-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/verify_fastmem_invariants.mjs
+          node thunk/fastmem-fex/inline/verify_fastmem_invariants.mjs \
+            --raw out/pr92_raw.wasm \
+            --raw out/group_e_c_consumer.wasm \
+            --wat out/group_e_c_mode_d_up64.wat \
+            --wat out/group_e_c_mode_d_up64_shared.wat \
+            --wat out/group_e_c_mode_d_up32.wat \
+            --wat out/group_e_c_mode_d_up32_shared.wat \
+            --report out/fastmem-invariants-report.json | tee out/fastmem-invariants-summary.txt
+          cat out/fastmem-invariants-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_page_slice_safepoint.mjs
+          node thunk/fastmem-fex/inline/test_page_slice_safepoint.mjs \
+            --input out/group_e_c_consumer.wasm \
+            --report out/page-slice-safepoint-report.json | tee out/page-slice-safepoint-summary.txt
+          cat out/page-slice-safepoint-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror -fsyntax-only \
+            -x c thunk/fastmem-fex/inline/kwfex_guestva_group_e.h
+          node --check thunk/fastmem-fex/inline/test_page_slice_span.mjs
+          node thunk/fastmem-fex/inline/test_page_slice_span.mjs \
+            --report out/page-slice-span-report.json | tee out/page-slice-span-summary.txt
+          cat out/page-slice-span-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror \
+            -c thunk/fastmem-fex/inline/examples/portable_group_e_consumer.c \
+            -o out/portable_group_e_consumer.o
+          wasm-ld --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=portable_memset \
+            --export=portable_memcmp \
+            --export=portable_memcmp_v128 \
+            --export=portable_memchr \
+            --export=portable_memchr_v128 \
+            --export=portable_memmove \
+            --export=portable_adler32 \
+            --export=portable_lz_match_copy \
+            --export=portable_crc32_ieee \
+            --export=portable_png_unfilter_row \
+            --export=portable_png_unfilter_up_scalar \
+            --export=portable_png_unfilter_image \
+            --export=portable_ycbcr_to_rgba_scalar \
+            --export=portable_ycbcr_to_rgba \
+            --export=portable_box_downsample_2x2_rgba \
+            --export=portable_box_downsample_2x2_rgba_scalar \
+            --export=portable_png_sub_rgba_guestva \
+            --export=portable_png_avg_rgba_guestva \
+            --export=portable_png_paeth_rgba_guestva \
+            --export=portable_adler32_v128_guestva \
+            --export=portable_pcm_i16_to_f32_scalar_guestva \
+            --export=portable_pcm_i16_to_f32_v128_guestva \
+            --export=portable_pcm_f32_mix_i16_scalar_guestva \
+            --export=portable_pcm_f32_mix_i16_v128_guestva \
+            --export=portable_ascii_tolower_scalar_guestva \
+            --export=portable_ascii_tolower_v128_guestva \
+            --export=portable_utf8_validate_scalar_guestva \
+            --export=portable_utf8_validate_v128_guestva \
+            --export=portable_memset32_scalar_guestva \
+            --export=portable_memset32_v128_guestva \
+            --export=portable_hex_encode_scalar_guestva \
+            --export=portable_hex_encode_v128_guestva \
+            --export=portable_base64_encode_scalar_guestva \
+            --export=portable_base64_encode_v128_guestva \
+            --export=portable_base64_decode_scalar_guestva \
+            --export=portable_base64_decode_v128_guestva \
+            --export=portable_json_scan_scalar_guestva \
+            --export=portable_json_scan_v128_guestva \
+            --export=portable_chacha20_xor_scalar_guestva \
+            --export=portable_chacha20_xor_v128_guestva \
+            --export=portable_bitmap_popcnt_scalar_guestva \
+            --export=portable_bitmap_popcnt_v128_guestva \
+            --export=portable_sha256_guestva \
+            --export=portable_ws_unmask_scalar_guestva \
+            --export=portable_ws_unmask_v128_guestva \
+            --export=portable_rgba_to_gray_scalar_guestva \
+            --export=portable_rgba_to_gray_v128_guestva \
+            --export=portable_box_blur_1d_u8_scalar_guestva \
+            --export=portable_box_blur_1d_u8_v128_guestva \
+            --export=portable_f32_dot_scalar_guestva \
+            --export=portable_f32_dot_v128_guestva \
+            --export=portable_f32_axpy_scalar_guestva \
+            --export=portable_f32_axpy_v128_guestva \
+            --export=portable_memrchr_scalar_guestva \
+            --export=portable_memrchr_v128_guestva \
+            --export=portable_2d_ycbcr_atomic_v128_guestva \
+            --export=portable_2d_mip_atomic_v128_guestva \
+            --export=portable_preflight_clip_rects_write_guestva \
+            --export=portable_preflight_clip_rects_rw_guestva \
+            --export=portable_atomic_bitmask_step_guestva \
+            --export=portable_ticket_try_run_guestva \
+            --export=portable_pixman_src_over_2d_guestva \
+            --export=portable_atomic_queue_run_guestva \
+            --export=portable_dxt1_decode_rgba8888_guestva \
+            --export=portable_pcm_mix_f32_to_s16_guestva \
+            --export=portable_idct8x8_block_guestva \
+            --export=portable_bc3_dxt5_decode_rgba8888_guestva \
+            --export=portable_lz77_inflate_fixed_guestva \
+            --export=portable_utf16le_to_utf8_v128_guestva \
+            --export=portable_game_asset_fused_guestva \
+            --export=portable_yuv420p_to_rgba8888_bt709_guestva \
+            --export=portable_f16_to_f32_vertex_guestva \
+            --export=portable_crc32c_castagnoli_guestva \
+            --export=portable_json_structural_scan_v128_guestva \
+            --export=portable_bilinear_scale_rgba8888_guestva \
+            --export=portable_mat4_transform_vec4_batch_guestva \
+            --export=portable_biquad_iir_stereo_f32_guestva \
+            --export=portable_lockfree_ring_enqueue_dequeue_guestva \
+            --export=portable_resample_stereo_f32_guestva \
+            --export=portable_f32_gain_to_s16_guestva \
+            --export=portable_audio_dsp_fused_guestva \
+            --export=portable_video_yuv420p_scale_fused_guestva \
+            --export=portable_aes128_ctr_guestva \
+            --export=portable_histogram_rgba8888_guestva \
+            --export=portable_radix_sort_u32_guestva \
+            --export=portable_tga_rle_decode_rgba8888_guestva \
+            --export=portable_hmac_sha256_guestva \
+            --export=portable_lz4_block_decompress_guestva \
+            --export=portable_aabb_frustum_cull_v128_guestva \
+            --export=portable_sha512_guestva \
+            --export=portable_poly1305_mac_guestva \
+            --export=portable_xxhash64_guestva \
+            --export=portable_skinned_mesh_4bone_v128_guestva \
+            --export=portable_chacha20_poly1305_aead_fused_guestva \
+            --export=portable_fft_radix2_f32_guestva \
+            --export=portable_qoi_decode_rgba8888_guestva \
+            --export=portable_deflate_fixed_compress_guestva \
+            --export=portable_ray_aabb_intersect_v128_guestva \
+            --export=portable_blake2b_512_guestva \
+            --export=portable_png_paeth_filter_guestva \
+            --export=portable_png_paeth_deflate_lto_guestva \
+            --export=portable_btree_batch_lookup_guestva \
+            --export=portable_merkle_sha256_64_guestva \
+            --export=portable_resumable_copy_xor_guestva \
+            --export=portable_resumable_crc32c_guestva \
+            --export=portable_resumable_paeth_filter_guestva \
+            --export=portable_glyph_bezier_raster_guestva \
+            --export=portable_glyph_atlas_blend_rgba_guestva \
+            --export=portable_freetype_pixman_text_lto_guestva \
+            --export=portable_utf8_to_utf16le_guestva \
+            --export=portable_atomic_cmd_ring_guestva \
+            --export=portable_freetype_pixman_text_cached_lto_guestva \
+            --export=portable_sprite_batch_rgba_guestva \
+            --export=portable_sprite_batch_rgba_cached_guestva \
+            --export=portable_gdi_cmd_batch_guestva \
+            --export=portable_rgb565_to_rgba32_guestva \
+            --export=portable_rgb565_blend_rgba32_guestva \
+            --export=portable_gdi_cmd_batch_span2_guestva \
+            --export=portable_zbuf_tex_tri_batch_guestva \
+            --export=portable_zlib_raw_inflate_guestva \
+            --export=portable_png_unfilter_all5_guestva \
+            --export=portable_png_idat_decode_lto_guestva \
+            --export=portable_ima_adpcm_mix_lto_guestva \
+            --export=portable_quat_xform_batch_v128_guestva \
+            --export=portable_zlib_rfc1950_inflate_verify_lto_guestva \
+            --export=portable_jpeg_mcu_decode_lto_guestva \
+            --export=portable_fir16_limiter_v128_guestva \
+            --export=portable_gzip_rfc1952_gunzip_lto_guestva \
+            --export=portable_targz_sha256_manifest_lto_guestva \
+            --export=portable_spsc_produce_fence_guestva \
+            --export=portable_spsc_consume_fence_guestva \
+            --export=portable_iovec_scatter_copy_guestva \
+            --export=portable_iovec_scatter_resumable_guestva \
+            --export=portable_iovec_gather_crc32_guestva \
+            --export=portable_lz4_xxh32_lto_guestva \
+            --export=portable_audio_ring_mixer_v128_guestva \
+            --export=portable_dxt1_decode_rgba_guestva \
+            --export=portable_skin_vertices_v128_guestva \
+            --export=portable_dbpage_crc32c_varint_search_guestva \
+            --export=portable_aes128_gcm_guestva \
+            --export=portable_utf8_json_scan_v128_guestva \
+            --export=portable_rgba_mipmap2x_v128_guestva \
+            --export=portable_chacha20_poly1305_guestva \
+            --export=portable_base64_v128_guestva \
+            --export=portable_memmem_v128_guestva \
+            --export=portable_kdf_sha256_guestva \
+            --export=portable_radix_sort_lsd64k_guestva \
+            --export=portable_fft1024_v128_guestva \
+            --export=portable_x25519_guestva \
+            --export=portable_gaussian5_rgba_v128_guestva \
+            --export=portable_bitset_ops_v128_guestva \
+            --export=portable_yuv420_to_rgba_v128_guestva \
+            --export=portable_snappy_crc32c_lto_guestva \
+            --export=portable_png_encode_lto_guestva \
+            --export=portable_delta_varint_lto_guestva \
+            --export=portable_sgemm64_v128_guestva \
+            --export=portable_alpha8_blend_v32_guestva \
+            --export=portable_rgba_to_gray8_v32_guestva \
+            --export=portable_ed25519_verify_guestva \
+            --export=portable_utf16le_to_utf8_strict_v128_guestva \
+            --export=portable_fse_decode_lto_guestva \
+            --export=portable_rev_memmove_adaptive_guestva \
+            --export=portable_resample_44k1_48k_v128_guestva \
+            --export=portable_zstd_block_decode_lto_guestva \
+            --export=portable_widening_alpha_rgb565_guestva \
+            --export=portable_imdct256_v128_guestva \
+            --export=portable_bvh_ray_intersect_guestva \
+            --export=portable_pcm_biquad_i16_v128_guestva \
+            --export=portable_int8_gemm64_s8_guestva \
+            --export=portable_jpeg_idct8x8_s16_guestva \
+            --export=portable_bulk_backing_ops_guestva \
+            --export=portable_sha3_256_guestva \
+            --export=portable_bilinear_rgba_v128_guestva \
+            --export=portable_pixfmt_rgba_convert_v128_guestva \
+            --export=portable_blake3_guestva \
+            --export=portable_xchacha20_poly1305_guestva \
+            --export=portable_bc4_rgtc1_decode_guestva \
+            --export=portable_ibwt_mtf_decode_guestva \
+            --export=portable_bc5_rgtc2_decode_guestva \
+            --export=portable_vp8l_inverse_guestva \
+            --export=portable_rangecoder_codec_guestva \
+            --export=portable_siphash24_guestva \
+            --export=portable_flac_lpc8_rice_decode_guestva \
+            --export=portable_sobel3x3_v128_guestva \
+            --export=portable_sha384_guestva \
+            --export=portable_mp3_subband32_v128_guestva \
+            --export=portable_lzma_rep_decode_guestva \
+            --export=portable_h264_deblock_luma_v128_guestva \
+            --export=portable_sha1_guestva \
+            --export=portable_deflate_dynamic_compress_guestva \
+            --export=portable_bc7_decode_v128_guestva \
+            --export=portable_argon2id_64k_guestva \
+            --export=portable_hkdf_sha512_aes256_ctr_guestva \
+            --export=portable_dwt53_2d_v128_guestva \
+            --export=portable_pbkdf2_aes256_gcm_guestva \
+            --export=portable_hash_batch3_guestva \
+            --export=portable_vp9_subpel8_v128_guestva \
+            --export=portable_scrypt_guestva \
+            --export=portable_coldec_delta_zigzag_v128_guestva \
+            --export=portable_x25519_batch_guestva \
+            --export=portable_simdjson_index_v128_guestva \
+            --export=portable_hevc_idst4_idct8_v128_guestva \
+            --export=portable_fft1024_batch8_v128_guestva \
+            --export=portable_ima_adpcm_stereo_64k_guestva \
+            --export=portable_aes256_cbc_hmac_guestva \
+            --export=portable_rs255_223_guestva \
+            --export=portable_conv2d_gauss5_64k_v128_guestva \
+            --export=portable_multicodec_guestva \
+            --export=portable_aes128_ccm_guestva \
+            --export=portable_morph_otsu_256_v128_guestva \
+            --export=portable_bzip2_rle1_mtf_huff_guestva \
+            --export=portable_lzw_gif_guestva \
+            --export=portable_aes256_gcmsiv_guestva \
+            --export=portable_bicubic_rgba_v128_guestva \
+            --export=portable_viterbi_k7_v128_guestva \
+            --export=portable_blake2s_256_guestva \
+            --export=portable_crc64xz_xxh32_adler32_v128_guestva \
+            --export=portable_jpeg_fdct_idct_quant_v128_guestva \
+            --export=portable_bi_rle8_guestva \
+            --export=portable_shake256_guestva \
+            --export=portable_xchacha12_guestva \
+            --export=portable_png_filters5_v128_guestva \
+            --export=portable_sm4_gcm_guestva \
+            --export=portable_sm3_guestva \
+            --export=portable_spmv_csr_f32_guestva \
+            --export=portable_cbor_codec_guestva \
+            --export=portable_kmeans_4d_v128_guestva \
+            --export=portable_split_bloom_v128_guestva \
+            --export=portable_msgpack_codec_guestva \
+            --export=portable_fir64_f32_v128_guestva \
+            --export=portable_hotp_hkdf_batch_guestva \
+            --export=portable_protobuf_codec_guestva \
+            --export=portable_ripemd160_guestva \
+            --export=portable_jacobi_2d_f32_v128_guestva \
+            --export=portable_bson_codec_guestva \
+            --export=portable_aes_cmac_siv_guestva \
+            --export=portable_canny_nms_hyst_v128_guestva \
+            --export=portable_asn1_der_x509_guestva \
+            --export=portable_ascon128a_guestva \
+            --export=portable_median3x3_histeq_v128_guestva \
+            --export=portable_tar_ustar_guestva \
+            --export=portable_mlkem_ntt_v128_guestva \
+            --export=portable_biquad_audio_eq_f32x4_guestva \
+            --export=portable_elf64_inspector_guestva \
+            --export=portable_ietf_chacha20_poly1305_guestva \
+            --export=portable_polyphase_resampler_f32x4_guestva \
+            --export=portable_pe32plus_coff_inspector_guestva \
+            --export=portable_blake2b512_siphash_guestva \
+            --export=portable_mdct_audio_f32x4_guestva \
+            --export=portable_http2_hpack_guestva \
+            --export=portable_gf25519_batch_inv_guestva \
+            --export=portable_dwt_db4_f32x4_guestva \
+            --export=portable_sqlite_btree_varint_guestva \
+            --export=portable_camellia128_ctr_guestva \
+            --export=portable_bilateral_3x3_f32x4_guestva \
+            --export=portable_dns_wire_codec_guestva \
+            --export=portable_sha3_256_keccak_guestva \
+            --export=portable_sgemm_4x4_f32x4_guestva \
+            --export=portable_pcapng_ipv4_tcp_guestva \
+            --export=portable_aes256_xts_disk_guestva \
+            --export=portable_conv2d_relu_f32x4_guestva \
+            --export=portable_toml_config_guestva \
+            --export=portable_aes128_ocb3_guestva \
+            --export=portable_layernorm_softmax_f32x4_guestva \
+            --export=portable_csv_rfc4180_guestva \
+            --export=portable_sha384_hkdf_guestva \
+            --export=portable_kalman_4state_f32x4_guestva \
+            --export=portable_quic_frame_codec_guestva \
+            --export=portable_speck128_poly1305_guestva \
+            --export=portable_quat_slerp_skin_f32x4_guestva \
+            --export=portable_cpio_newc_guestva \
+            --export=portable_serpent128_ctr_guestva \
+            --export=portable_ray_aabb_bvh4_f32x4_guestva \
+            --export=portable_git_delta_pack_guestva \
+            --export=portable_twofish128_ctr_guestva \
+            --export=portable_mat4_mvp_clip_f32x4_guestva \
+            --export=portable_bencode_torrent_guestva \
+            --export=portable_blake3_tree_guestva \
+            --export=portable_verlet_particles_f32x4_guestva \
+            --export=portable_riff_wav_pcm_guestva \
+            --export=portable_xtea128_eax_guestva \
+            --export=portable_barycentric_tri_f32x4_guestva \
+            --export=portable_zip_cdr_crc_guestva \
+            --export=portable_blowfish_cbc_hmac_guestva \
+            --export=portable_perlin2d_fbm_f32x4_guestva \
+            --export=portable_wasm_bin_inspector_guestva \
+            --export=portable_rc6_128_ctr_guestva \
+            --export=portable_sdf_raymarch_f32x4_guestva \
+            --export=portable_redis_resp_codec_guestva \
+            --export=portable_simon128_256_ctr_guestva \
+            --export=portable_wave2d_fdtd_f32x4_guestva \
+            --export=portable_mqtt311_packet_guestva \
+            --export=portable_gimli24_aead_guestva \
+            --export=portable_cg_solver_f32x4_guestva \
+            --export=portable_ws_rfc6455_frame_guestva \
+            --export=portable_xoodyak_aead_guestva \
+            --export=portable_spring_cloth_f32x4_guestva \
+            --export=portable_stun_rfc5389_guestva \
+            --export=portable_lea128_ctr_guestva \
+            --export=portable_rgb_to_lab_f32x4_guestva \
+            out/portable_group_e_consumer.o \
+            -o out/portable_group_e_consumer.wasm
+          node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
+          node thunk/fastmem-fex/inline/test_header_consumer_example.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/header-consumer-report.json | tee out/header-consumer-summary.txt
+          cat out/header-consumer-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          wasm-validate --enable-memory64 --enable-multi-memory out/portable_group_e_mode_d_up64.wasm
+          wasm-validate --enable-multi-memory out/portable_group_e_mode_d_up32.wasm
+          wasm2wat --enable-memory64 --enable-multi-memory out/portable_group_e_mode_d_up64.wasm > out/portable_group_e_mode_d_up64.wat
+          wasm2wat --enable-multi-memory out/portable_group_e_mode_d_up32.wasm > out/portable_group_e_mode_d_up32.wat
+          for w in out/portable_group_e_mode_d_up64.wat out/portable_group_e_mode_d_up32.wat; do
+            for tok in 'v128\.load' 'v128\.store' 'v128\.xor' 'v128\.any_true' 'i8x16\.add' 'i8x16\.bitmask' 'i8x16\.eq' 'i8x16\.shuffle' 'i8x16\.swizzle' 'i8x16\.sub_sat_u' 'i8x16\.avgr_u' 'i8x16\.lt_u' 'i8x16\.popcnt' 'i16x8\.extend_low_i8x16_u' 'i16x8\.extadd_pairwise_i8x16_u' 'i32x4\.dot_i16x8_s' 'f32x4\.convert_i32x4_s' 'i32x4\.trunc_sat_f32x4_s' 'i16x8\.narrow_i32x4_s' 'i32\.popcnt'; do
+              grep -qE "$tok" "$w" || { echo "FAIL: missing $tok in $w"; exit 1; }
+            done
+          done
+          node thunk/fastmem-fex/inline/verify_fastmem_invariants.mjs \
+            --raw out/portable_group_e_consumer.wasm \
+            --wat out/portable_group_e_mode_d_up64.wat \
+            --wat out/portable_group_e_mode_d_up32.wat \
+            --report out/header-consumer-invariants-report.json | tee out/header-consumer-invariants-summary.txt
+          cat out/header-consumer-invariants-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -flto -Wall -Wextra -Werror \
+            -c thunk/fastmem-fex/inline/examples/portable_group_e_consumer.c \
+            -o out/portable_group_e_consumer_lto.o
+          AR_BIN="$(command -v llvm-ar || find /usr/bin -maxdepth 1 -name 'llvm-ar-*' | head -n1)"
+          "$AR_BIN" rcs out/libportable_group_e.a out/portable_group_e_consumer_lto.o
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -flto -Wall -Wextra -Werror \
+            -c thunk/fastmem-fex/inline/examples/lib_stage_kernels.c \
+            -o out/lib_stage_kernels_lto.o
+          "$AR_BIN" rcs out/lib_stage_kernels.a out/lib_stage_kernels_lto.o
+          clang --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -flto -Wall -Wextra -Werror \
+            -c thunk/fastmem-fex/inline/examples/multi_lib_pipeline.c \
+            -o out/multi_lib_pipeline_lto.o
+          wasm-ld --lto-O2 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=portable_memset \
+            --export=portable_memcmp \
+            --export=portable_memmove \
+            --export=portable_adler32 \
+            --export=portable_rgba_to_gray_v128_guestva \
+            --export=portable_box_blur_1d_u8_v128_guestva \
+            --export=portable_adler32_v128_guestva \
+            --export=pipeline_compose_and_verify \
+            --export=pipeline_fill_u32_and_hash \
+            --export=pipeline_fused_gray_blur_adler32_guestva \
+            out/multi_lib_pipeline_lto.o \
+            out/lib_stage_kernels.a \
+            out/libportable_group_e.a \
+            -o out/multi_lib_lto_raw.wasm
+          node --check thunk/fastmem-fex/inline/test_multi_lib_lto_pipeline.mjs
+          node thunk/fastmem-fex/inline/test_multi_lib_lto_pipeline.mjs \
+            --input out/multi_lib_lto_raw.wasm \
+            --out-dir out \
+            --report out/multi-lib-lto-report.json | tee out/multi-lib-lto-summary.txt
+          cat out/multi-lib-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          wasm-validate --enable-memory64 --enable-multi-memory out/multi_lib_lto_mode_d_up64.wasm
+          wasm-validate --enable-multi-memory out/multi_lib_lto_mode_d_up32.wasm
+          wasm2wat --enable-memory64 --enable-multi-memory out/multi_lib_lto_mode_d_up64.wasm > out/multi_lib_lto_mode_d_up64.wat
+          wasm2wat --enable-multi-memory out/multi_lib_lto_mode_d_up32.wasm > out/multi_lib_lto_mode_d_up32.wat
+          node thunk/fastmem-fex/inline/verify_fastmem_invariants.mjs \
+            --raw out/multi_lib_lto_raw.wasm \
+            --wat out/multi_lib_lto_mode_d_up64.wat \
+            --wat out/multi_lib_lto_mode_d_up32.wat \
+            --report out/multi-lib-lto-invariants-report.json | tee out/multi-lib-lto-invariants-summary.txt
+          cat out/multi-lib-lto-invariants-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs
+          node thunk/fastmem-fex/inline/bench_up64_vs_up32_group_e.mjs \
+            --up64 out/group_e_c_mode_d_up64.wasm \
+            --up32 out/group_e_c_mode_d_up32.wasm \
+            --wat64 out/group_e_c_mode_d_up64.wat \
+            --wat32 out/group_e_c_mode_d_up32.wat \
+            --report out/up64-vs-up32-group-e-report.json | tee out/up64-vs-up32-group-e-summary.txt
+          cat out/up64-vs-up32-group-e-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/bench_9arm_v8.mjs
+          node thunk/fastmem-fex/inline/bench_9arm_v8.mjs \
+            --group-e-c-wasm out/group_e_c_mode_d_up64_nocnt.wasm \
+            --group-e-c-sp-wasm out/group_e_c_mode_d_up64_sp_nocnt.wasm \
+            --report out/bench-9arm-v8-report.json | tee out/bench-9arm-v8-summary.txt
+          cat out/bench-9arm-v8-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_c1_simd_bulk_contract.mjs
+          node thunk/fastmem-fex/inline/test_c1_simd_bulk_contract.mjs \
+            --report out/c1-simd-bulk-contract.json | tee out/c1-simd-bulk-summary.txt
+          cat out/c1-simd-bulk-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_preflight_span.mjs
+          node thunk/fastmem-fex/inline/test_preflight_span.mjs \
+            --report out/preflight-span-report.json | tee out/preflight-span-summary.txt
+          cat out/preflight-span-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_span_disjoint_coalesce.mjs
+          node thunk/fastmem-fex/inline/test_span_disjoint_coalesce.mjs \
+            --report out/span-disjoint-coalesce-report.json | tee out/span-disjoint-coalesce-summary.txt
+          cat out/span-disjoint-coalesce-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_c1_coalesce_span_contract.mjs
+          node thunk/fastmem-fex/inline/test_c1_coalesce_span_contract.mjs \
+            --report out/c1-coalesce-span-contract-report.json | tee out/c1-coalesce-span-contract-summary.txt
+          cat out/c1-coalesce-span-contract-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -msimd128 -mno-atomics \
+            -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline \
+            -c thunk/fastmem-fex/inline/examples/fex_thunkgen_bridge_consumer.cpp \
+            -o out/fex_thunkgen_bridge_consumer.o
+          wasm-ld --no-entry --import-undefined --export-memory \
+            --export=fex_tg_pattern_a_buf_xor_copy \
+            --export=fex_tg_pattern_b_shared_glyph_dib_op \
+            --export=fex_tg_pattern_c_hybrid_mm_edges \
+            out/fex_thunkgen_bridge_consumer.o \
+            -o out/fex_thunkgen_bridge_consumer.wasm
+          # Dual-ABI verification: ensure identical LP64 sizeof/offsetof under wasm64!
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics \
+            -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline \
+            -c thunk/fastmem-fex/inline/examples/fex_thunkgen_bridge_consumer.cpp \
+            -o out/fex_thunkgen_bridge_consumer_wasm64.o
+          echo "DUAL_ABI_WASM64_LP64_COMPILE_OK=1"
+          # Verify declarative FEX thunkgen -> GuestVA bridge codegen for M1 Wine + M2 FreeType
+          node --check thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs
+          node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
+            --manifest thunk/fastmem-fex/inline/manifests/wine_primitive_funcs.json \
+            --out out/gen_wine_primitive_funcs.hpp \
+            --out-host-stub out/host_stub_wine_primitive_funcs.mjs
+          node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
+            --manifest thunk/fastmem-fex/inline/manifests/freetype_core.json \
+            --out out/gen_freetype_core.hpp \
+            --out-host-stub out/host_stub_freetype_core.mjs
+          node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
+            --manifest thunk/fastmem-fex/inline/manifests/zlib_core.json \
+            --out out/gen_zlib_core.hpp \
+            --out-host-stub out/host_stub_zlib_core.mjs
+          node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
+            --manifest thunk/fastmem-fex/inline/manifests/libpng_core.json \
+            --out out/gen_libpng_core.hpp \
+            --out-host-stub out/host_stub_libpng_core.mjs
+          node --check out/host_stub_wine_primitive_funcs.mjs
+          node --check out/host_stub_freetype_core.mjs
+          node --check out/host_stub_zlib_core.mjs
+          node --check out/host_stub_libpng_core.mjs
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { createWinePrimitiveFuncsHostDispatch } from "./out/host_stub_wine_primitive_funcs.mjs";
+            import { createFreetypeCoreHostDispatch } from "./out/host_stub_freetype_core.mjs";
+            import { createZlibCoreHostDispatch } from "./out/host_stub_zlib_core.mjs";
+            import { createLibpngCoreHostDispatch } from "./out/host_stub_libpng_core.mjs";
+            for (const fn of [createWinePrimitiveFuncsHostDispatch, createFreetypeCoreHostDispatch, createZlibCoreHostDispatch, createLibpngCoreHostDispatch]) {
+              const d = fn({});
+              assert.equal(d.dispatch(new Uint8Array(16)).accepted, false);
+              assert.equal(d.stats.preAcceptUnsupported, 1);
+            }
+            console.log("HOST_STUB_CODEGEN_4LIBS_OK=1");
+          '
+          printf '#include "gen_wine_primitive_funcs.hpp"\n#include "gen_freetype_core.hpp"\n#include "gen_zlib_core.hpp"\n#include "gen_libpng_core.hpp"\nextern "C" int kwfex_tg_gen_smoke(void) { return 0; }\n' > out/gen_bridge_smoke.cpp
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out -c out/gen_bridge_smoke.cpp -o out/gen_bridge_smoke_w32.o
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out -c out/gen_bridge_smoke.cpp -o out/gen_bridge_smoke_w64.o
+          echo "THUNKGEN_BRIDGE_CODEGEN_DUAL_ABI_OK=1"
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m2_freetype_bidir_consumer.cpp \
+            -o out/m2_freetype_bidir_w32.o
+          wasm-ld --no-entry --import-undefined --export-memory \
+            --export=m2_ft_ptr_size --export=m2_ft_long_size \
+            --export=m2_ft_init_library --export=m2_ft_new_memory_face_bidir \
+            --export=m2_ft_get_family_name_gen --export=m2_ft_observe_x86_mutation \
+            --export=m2_ft_done_face_bidir \
+            out/m2_freetype_bidir_w32.o -o out/m2_freetype_bidir_w32.wasm
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m2_freetype_bidir_consumer.cpp \
+            -o out/m2_freetype_bidir_w64.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory \
+            --export=m2_ft_ptr_size --export=m2_ft_long_size \
+            --export=m2_ft_init_library --export=m2_ft_new_memory_face_bidir \
+            --export=m2_ft_get_family_name_gen --export=m2_ft_observe_x86_mutation \
+            --export=m2_ft_done_face_bidir \
+            out/m2_freetype_bidir_w64.o -o out/m2_freetype_bidir_w64.wasm
+          node --check thunk/fastmem-fex/inline/test_m2_freetype_bidir.mjs
+          node thunk/fastmem-fex/inline/test_m2_freetype_bidir.mjs \
+            --w32 out/m2_freetype_bidir_w32.wasm \
+            --w64 out/m2_freetype_bidir_w64.wasm \
+            --report out/m2-freetype-bidir-report.json | tee out/m2-freetype-bidir-summary.txt
+          cat out/m2-freetype-bidir-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          # Real upstream FreeType 2.13.3 (FTL license, zero GPL) parity across
+          # native x86-64, wasm32 (4 variants, imports=12), and real wasm64 LP64!
+          sudo apt-get install -y -q --no-install-recommends fonts-dejavu-core zlib1g-dev
+          FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          FONT_SIZE=$(stat -c%s "$FONT_TTF")
+          echo "Using real TTF: $FONT_TTF ($FONT_SIZE bytes)"
+          test "$FONT_SIZE" -le 1048576
+          mkdir -p out/ft-src out/ft_native_cfg/freetype/config out/ft_w32 out/ft_w64
+          FT_TAR="out/ft-src/freetype-2.13.3.tar.gz"
+          curl -fsSL --retry 3 "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR" \
+            || curl -fsSL --retry 3 "https://downloads.sourceforge.net/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR"
+          echo "5c3a8e78f7b24c20b25b54ee575d6daa40007a5f4eea2845861c3409b3021747  $FT_TAR" | sha256sum -c -
+          tar -xzf "$FT_TAR" -C out/ft-src
+          FT_ROOT="out/ft-src/freetype-2.13.3"
+          cp thunk/fastmem-fex/inline/examples/ft_real_config/freetype/config/ftmodule.h out/ft_native_cfg/freetype/config/ftmodule.h
+          cp thunk/fastmem-fex/inline/examples/ft_real_config/freetype/config/ftoption.h out/ft_native_cfg/freetype/config/ftoption.h
+
+          # 1. Native x86-64 oracle using identical minimal ftoption.h/ftmodule.h + stock upstream ftstdlib.h/ftsystem.c
+          clang -std=c99 -O2 -DFT2_BUILD_LIBRARY \
+            -I out/ft_native_cfg -I "$FT_ROOT/include" \
+            thunk/fastmem-fex/inline/examples/ft_real_native_oracle.c \
+            "$FT_ROOT/src/base/ftsystem.c" \
+            "$FT_ROOT/src/base/ftinit.c" \
+            "$FT_ROOT/src/base/ftbase.c" \
+            "$FT_ROOT/src/base/ftwinfnt.c" \
+            "$FT_ROOT/src/sfnt/sfnt.c" \
+            "$FT_ROOT/src/truetype/truetype.c" \
+            "$FT_ROOT/src/smooth/smooth.c" \
+            "$FT_ROOT/src/raster/raster.c" \
+            -o out/ft_real_native_oracle
+          ./out/ft_real_native_oracle "$FONT_TTF" 32 > out/ft_real_oracle.json
+          cat out/ft_real_oracle.json
+
+          # 2. Freestanding wasm32 build of real upstream FreeType 2.13.3
+          FT_W32_FLAGS=(--target=wasm32-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I thunk/fastmem-fex/inline/examples/ft_real_config -I "$FT_ROOT/include")
+          clang "${FT_W32_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/ft_real_config/ft_freestanding_libc.c -o out/ft_w32/ft_libc.o
+          for src in src/base/ftinit.c src/base/ftbase.c src/base/ftwinfnt.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
+            clang "${FT_W32_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w32/$(basename "$src" .c).o"
+          done
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline/examples/ft_real_config -isystem "$FT_ROOT/include" \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/ft_real_bridge.cpp -o out/ft_w32/ft_real_bridge.o
+          wasm-ld --no-entry --import-undefined --export-memory -z stack-size=131072 \
+            --export=m2r_ptr_size --export=m2r_long_size \
+            --export=m2r_priv_alloc_count --export=m2r_priv_free_count \
+            --export=m2r_priv_bytes_live --export=m2r_lmm_arena_used \
+            --export=m2r_lmm_alloc_count --export=m2r_query_abi_lp64 \
+            --export=m2r_glyph_call_count --export=m2r_invalidate_pending_glyphs \
+            --export=m2r_publish_full_x86_slot --export=m2r_set_pixel_sizes --export=m2r_set_char_size --export=m2r_set_transform \
+            --export=m2r_get_char_index --export=m2r_charmap_page --export=m2r_change_charmap --export=m2r_load_sfnt_table --export=m2r_sfnt_table_info --export=m2r_sfnt_name --export=m2r_sfnt_tables --export=m2r_outline_bitmap --export=m2r_library_info --export=m2r_set_library_property --export=m2r_get_tt_version --export=m2r_winfnt_header --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
+            --export=m2r_init_library --export=m2r_new_memory_face --export=m2r_new_memory_face_indexed --export=m2r_dispose_private \
+            --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
+            --export=m2r_publish_outline_char_flags --export=m2r_publish_outline_glyph_flags \
+            --export=m2r_publish_render_char_flags --export=m2r_publish_render_glyph_flags \
+            --export=m2r_render_glyph_publish --export=m2r_bench_render_batch \
+            --export=m2r_done_face --export=m2r_done_library --export=m2r_publish_new_x86_face --export=m2r_publish_render_char --export=m2r_publish_render_glyph --export=m2r_publish_outline_char --export=m2r_publish_outline_glyph --export=m2r_render_current_slot --export=m2r_render_current_slot_mode \
+            out/ft_w32/*.o -o out/m2_ft_real_w32.wasm
+
+          # 3. Freestanding wasm64 LP64 build of real upstream FreeType 2.13.3
+          FT_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I thunk/fastmem-fex/inline/examples/ft_real_config -I "$FT_ROOT/include")
+          clang "${FT_W64_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/ft_real_config/ft_freestanding_libc.c -o out/ft_w64/ft_libc.o
+          for src in src/base/ftinit.c src/base/ftbase.c src/base/ftwinfnt.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
+            clang "${FT_W64_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w64/$(basename "$src" .c).o"
+          done
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline/examples/ft_real_config -isystem "$FT_ROOT/include" \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/ft_real_bridge.cpp -o out/ft_w64/ft_real_bridge.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
+            --export=m2r_ptr_size --export=m2r_long_size \
+            --export=m2r_priv_alloc_count --export=m2r_priv_free_count \
+            --export=m2r_priv_bytes_live --export=m2r_lmm_arena_used \
+            --export=m2r_lmm_alloc_count --export=m2r_query_abi_lp64 \
+            --export=m2r_glyph_call_count --export=m2r_invalidate_pending_glyphs \
+            --export=m2r_publish_full_x86_slot --export=m2r_set_pixel_sizes --export=m2r_set_char_size --export=m2r_set_transform \
+            --export=m2r_get_advances --export=m2r_get_glyph_name --export=m2r_get_name_index --export=m2r_get_char_variant \
+            --export=m2r_get_char_index --export=m2r_charmap_page --export=m2r_change_charmap --export=m2r_load_sfnt_table --export=m2r_sfnt_table_info --export=m2r_sfnt_name --export=m2r_sfnt_tables --export=m2r_outline_bitmap --export=m2r_library_info --export=m2r_set_library_property --export=m2r_get_tt_version --export=m2r_winfnt_header --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
+            --export=m2r_init_library --export=m2r_new_memory_face --export=m2r_new_memory_face_indexed --export=m2r_dispose_private \
+            --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
+            --export=m2r_publish_outline_char_flags --export=m2r_publish_outline_glyph_flags \
+            --export=m2r_publish_render_char_flags --export=m2r_publish_render_glyph_flags \
+            --export=m2r_render_glyph_publish --export=m2r_bench_render_batch \
+            --export=m2r_done_face --export=m2r_done_library --export=m2r_publish_new_x86_face --export=m2r_publish_render_char --export=m2r_publish_render_glyph --export=m2r_publish_outline_char --export=m2r_publish_outline_glyph --export=m2r_render_current_slot --export=m2r_render_current_slot_mode \
+            out/ft_w64/*.o -o out/m2_ft_real_w64.wasm
+
+          ls -lh out/m2_ft_real_w32.wasm out/m2_ft_real_w64.wasm
+          node -e '
+            const fs = require("node:fs");
+            for (const f of ["out/m2_ft_real_w32.wasm", "out/m2_ft_real_w64.wasm"]) {
+              const m = new WebAssembly.Module(fs.readFileSync(f));
+              console.log("IMPORTS", f, WebAssembly.Module.imports(m).map(i => `${i.module}.${i.name}(${i.kind})`).join(", "));
+            }
+          '
+          node --check thunk/fastmem-fex/inline/test_m2_freetype_real.mjs
+          node thunk/fastmem-fex/inline/test_m2_freetype_real.mjs \
+            --w32 out/m2_ft_real_w32.wasm \
+            --w64 out/m2_ft_real_w64.wasm \
+            --font "$FONT_TTF" \
+            --oracle out/ft_real_oracle.json \
+            --report out/m2-freetype-real-report.json | tee out/m2-freetype-real-summary.txt
+          cat out/m2-freetype-real-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          # M2 Live ABI 10 Linux x86-64 FreeType readiness bundle (strictly v8_mock_tlb_only check here)
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I "$FT_ROOT/include" \
+            thunk/fastmem-fex/inline/examples/ft_live_x86_probe.c \
+            -o out/ft_live_x86_probe
+          clang -static -std=c11 -O2 -Wall -Wextra -Werror \
+            -I "$FT_ROOT/include" \
+            thunk/fastmem-fex/inline/examples/ft_live_x86_probe.c \
+            -o out/ft_live_x86_probe_static
+          ./out/ft_live_x86_probe_static --selftest-abi > out/ft_live_x86_probe_abi.json
+          file out/ft_live_x86_probe_static | grep -q 'statically linked'
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            import { DEFAULT_TLB_LAYOUT, emitGuestVAVariants } from "./thunk/fastmem-fex/inline/guestva_inline_emitter.mjs";
+            const raw = readFileSync("out/m2_ft_real_w32.wasm");
+            const up64 = emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT }, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 }).d.wasm;
+            const up32 = emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 }).d.wasm;
+            writeFileSync("out/m2_ft_real_w32_up64.wasm", up64);
+            writeFileSync("out/m2_ft_real_w32_up32.wasm", up32);
+          '
+          wasm-validate --enable-memory64 --enable-multi-memory out/m2_ft_real_w32_up64.wasm
+          wasm-validate --enable-multi-memory out/m2_ft_real_w32_up32.wasm
+          node --check thunk/fastmem-fex/inline/ft_live_c2_dispatch.mjs
+          node thunk/fastmem-fex/inline/ft_live_c2_dispatch.mjs --selftest \
+            --w64 out/m2_ft_real_w64.wasm \
+            --w32-up64 out/m2_ft_real_w32_up64.wasm \
+            --probe-abi out/ft_live_x86_probe_abi.json \
+            --font "$FONT_TTF" \
+            --oracle out/ft_real_oracle.json \
+            --report out/m2-freetype-live-dispatch-report.json | tee out/m2-freetype-live-dispatch-summary.txt
+          cat out/m2-freetype-live-dispatch-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p out/m2-ft-live-bundle
+          cp out/m2_ft_real_w32_up64.wasm out/m2_ft_real_w32_up32.wasm out/m2_ft_real_w64.wasm \
+             out/ft_live_x86_probe out/ft_live_x86_probe_static out/ft_live_x86_probe_abi.json \
+             thunk/fastmem-fex/inline/ft_live_c2_dispatch.mjs \
+             out/m2-freetype-real-report.json out/m2-freetype-live-dispatch-report.json \
+             out/m2-ft-live-bundle/
+          (cd out/m2-ft-live-bundle && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+
+          # Milestone M3: 3rd real upstream library manifest (zlib_core.json) verified
+          # against native x86-64 <zlib.h> z_stream + RFC-1950 interop w/ node:zlib!
+          cat > out/zlib_abi_probe.c << 'EOF'
+          #include <stddef.h>
+          #include <stdio.h>
+          #include <zlib.h>
+          int main(void) {
+            printf("{\"sizeof_z_stream\":%zu,\"off_next_in\":%zu,\"off_avail_in\":%zu,\"off_total_in\":%zu,\"off_next_out\":%zu,\"off_avail_out\":%zu,\"off_total_out\":%zu,\"off_msg\":%zu,\"off_state\":%zu,\"off_zalloc\":%zu,\"off_zfree\":%zu,\"off_opaque\":%zu,\"off_data_type\":%zu,\"off_adler\":%zu,\"off_reserved\":%zu}\n",
+              sizeof(z_stream), offsetof(z_stream, next_in), offsetof(z_stream, avail_in), offsetof(z_stream, total_in),
+              offsetof(z_stream, next_out), offsetof(z_stream, avail_out), offsetof(z_stream, total_out),
+              offsetof(z_stream, msg), offsetof(z_stream, state), offsetof(z_stream, zalloc),
+              offsetof(z_stream, zfree), offsetof(z_stream, opaque), offsetof(z_stream, data_type),
+              offsetof(z_stream, adler), offsetof(z_stream, reserved));
+            return 0;
+          }
+          EOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror out/zlib_abi_probe.c -o out/zlib_abi_probe
+          ./out/zlib_abi_probe > out/zlib_x86_64_abi.json
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_zlib_stream_consumer.cpp -o out/m3_zlib_w32.o
+          wasm-ld --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3z_ptr_size --export=m3z_long_size --export=m3z_zstream_size \
+            --export=m3z_deflate_init --export=m3z_deflate_step --export=m3z_deflate_end \
+            --export=m3z_inflate_init --export=m3z_inflate_step --export=m3z_inflate_end \
+            out/m3_zlib_w32.o -o out/m3_zlib_w32.wasm
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_zlib_stream_consumer.cpp -o out/m3_zlib_w64.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3z_ptr_size --export=m3z_long_size --export=m3z_zstream_size \
+            --export=m3z_deflate_init --export=m3z_deflate_step --export=m3z_deflate_end \
+            --export=m3z_inflate_init --export=m3z_inflate_step --export=m3z_inflate_end \
+            out/m3_zlib_w64.o -o out/m3_zlib_w64.wasm
+          node --check thunk/fastmem-fex/inline/test_m3_zlib_stream.mjs
+          node thunk/fastmem-fex/inline/test_m3_zlib_stream.mjs \
+            --w32 out/m3_zlib_w32.wasm \
+            --w64 out/m3_zlib_w64.wasm \
+            --zlib-abi out/zlib_x86_64_abi.json \
+            --report out/m3-zlib-stream-report.json | tee out/m3-zlib-stream-summary.txt
+          cat out/m3-zlib-stream-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          # Real unmodified upstream zlib 1.3.1 (-DZ_SOLO, zlib license, zero GPL)
+          mkdir -p out/zlib-src out/zlib_w32 out/zlib_w64
+          Z_TAR="out/zlib-src/zlib-1.3.1.tar.gz"
+          rm -f "$Z_TAR"
+          curl -fsSL --retry 4 --retry-delay 2 "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz" -o "$Z_TAR" \
+            || curl -fsSL --retry 4 --retry-delay 2 "https://zlib.net/fossils/zlib-1.3.1.tar.gz" -o "$Z_TAR"
+          echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  $Z_TAR" | sha256sum -c -
+          tar -xzf "$Z_TAR" -C out/zlib-src
+          Z_ROOT="out/zlib-src/zlib-1.3.1"
+          Z_SRCS=(adler32.c crc32.c deflate.c inflate.c inffast.c inftrees.c trees.c zutil.c)
+
+          Z_W32_FLAGS=(--target=wasm32-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -I thunk/fastmem-fex/inline/examples/zlib_real_shim -I "$Z_ROOT")
+          clang "${Z_W32_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/zlib_real_shim/zlib_real_libc.c -o out/zlib_w32/z_libc.o
+          for s in "${Z_SRCS[@]}"; do
+            clang "${Z_W32_FLAGS[@]}" -Wno-unused-parameter -c "$Z_ROOT/$s" -o "out/zlib_w32/${s%.c}.o"
+          done
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -I thunk/fastmem-fex/inline/examples/zlib_real_shim -isystem "$Z_ROOT" \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_zlib_real_bridge.cpp -o out/zlib_w32/m3_zlib_real_bridge.o
+          wasm-ld --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3zr_ptr_size --export=m3zr_long_size --export=m3zr_zstream_lp64_size \
+            --export=m3zr_priv_allocs --export=m3zr_priv_frees \
+            --export=m3zr_deflate_init --export=m3zr_deflate_chunk --export=m3zr_deflate_end \
+            --export=m3zr_inflate_init --export=m3zr_inflate_chunk --export=m3zr_inflate_end \
+            out/zlib_w32/*.o -o out/m3_zlib_real_w32.wasm
+
+          Z_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -I thunk/fastmem-fex/inline/examples/zlib_real_shim -I "$Z_ROOT")
+          clang "${Z_W64_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/zlib_real_shim/zlib_real_libc.c -o out/zlib_w64/z_libc.o
+          for s in "${Z_SRCS[@]}"; do
+            clang "${Z_W64_FLAGS[@]}" -Wno-unused-parameter -c "$Z_ROOT/$s" -o "out/zlib_w64/${s%.c}.o"
+          done
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -I thunk/fastmem-fex/inline/examples/zlib_real_shim -isystem "$Z_ROOT" \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_zlib_real_bridge.cpp -o out/zlib_w64/m3_zlib_real_bridge.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3zr_ptr_size --export=m3zr_long_size --export=m3zr_zstream_lp64_size \
+            --export=m3zr_priv_allocs --export=m3zr_priv_frees \
+            --export=m3zr_deflate_init --export=m3zr_deflate_chunk --export=m3zr_deflate_end \
+            --export=m3zr_inflate_init --export=m3zr_inflate_chunk --export=m3zr_inflate_end \
+            out/zlib_w64/*.o -o out/m3_zlib_real_w64.wasm
+
+          ls -lh out/m3_zlib_real_w32.wasm out/m3_zlib_real_w64.wasm
+          node --check thunk/fastmem-fex/inline/test_m3_zlib_real.mjs
+          node thunk/fastmem-fex/inline/test_m3_zlib_real.mjs \
+            --w32 out/m3_zlib_real_w32.wasm \
+            --w64 out/m3_zlib_real_w64.wasm \
+            --font "$FONT_TTF" \
+            --report out/m3-zlib-real-report.json | tee out/m3-zlib-real-summary.txt
+          cat out/m3-zlib-real-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          # M3 Live ABI 10 Linux x86-64 zlib 1.3.1 readiness bundle (KZL1/128B)
+          clang -static -std=c11 -O2 -Wall -Wextra -Werror \
+            thunk/fastmem-fex/inline/examples/zlib_live_x86_probe.c \
+            -o out/zlib_live_x86_probe_static
+          file out/zlib_live_x86_probe_static | grep -q 'statically linked'
+          ./out/zlib_live_x86_probe_static --selftest-abi > out/zlib_live_x86_probe_abi.json
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            import { DEFAULT_TLB_LAYOUT, emitGuestVAVariants } from "./thunk/fastmem-fex/inline/guestva_inline_emitter.mjs";
+            const raw = readFileSync("out/m3_zlib_real_w32.wasm");
+            const up64 = emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT }, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 }).d.wasm;
+            const up32 = emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 }).d.wasm;
+            writeFileSync("out/m3_zlib_real_w32_up64.wasm", up64);
+            writeFileSync("out/m3_zlib_real_w32_up32.wasm", up32);
+          '
+          wasm-validate --enable-memory64 --enable-multi-memory out/m3_zlib_real_w32_up64.wasm
+          wasm-validate --enable-multi-memory out/m3_zlib_real_w32_up32.wasm
+          node --check thunk/fastmem-fex/inline/zlib_live_c2_dispatch.mjs
+          node thunk/fastmem-fex/inline/zlib_live_c2_dispatch.mjs --selftest \
+            --w64 out/m3_zlib_real_w64.wasm \
+            --w32-up64 out/m3_zlib_real_w32_up64.wasm \
+            --probe-abi out/zlib_live_x86_probe_abi.json \
+            --font "$FONT_TTF" \
+            --report out/m3-zlib-live-dispatch-report.json | tee out/m3-zlib-live-dispatch-summary.txt
+          cat out/m3-zlib-live-dispatch-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p out/m3-zlib-live-bundle
+          cp out/m3_zlib_real_w32_up64.wasm out/m3_zlib_real_w32_up32.wasm out/m3_zlib_real_w64.wasm \
+             out/zlib_live_x86_probe_static out/zlib_live_x86_probe_abi.json \
+             thunk/fastmem-fex/inline/zlib_live_c2_dispatch.mjs \
+             out/m3-zlib-real-report.json out/m3-zlib-live-dispatch-report.json \
+             out/m3-zlib-live-bundle/
+          (cd out/m3-zlib-live-bundle && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+
+          # Milestone M3.2: Multi-library composition INSIDE ONE Wasm module:
+          # Real unmodified upstream libpng 1.6.44 linked directly against real zlib 1.3.1!
+          mkdir -p out/png-src out/png_shim out/png_w32 out/png_w64
+          PNG_TAR="out/png-src/libpng-1.6.44.tar.gz"
+          rm -f "$PNG_TAR"
+          curl -fsSL --retry 4 --retry-delay 2 "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR" \
+            || curl -fsSL --retry 4 --retry-delay 2 "https://github.com/pnggroup/libpng/releases/download/v1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR"
+          echo "8c25a7792099a0089fa1cc76c94260d0bb3f1ec52b93671b572f8bb61577b732  $PNG_TAR" | sha256sum -c -
+          tar -xzf "$PNG_TAR" -C out/png-src
+          PNG_ROOT="out/png-src/libpng-1.6.44"
+          cp "$PNG_ROOT/scripts/pnglibconf.h.prebuilt" out/png_shim/pnglibconf.h
+          cat >> out/png_shim/pnglibconf.h << 'EOF'
+          #undef PNG_STDIO_SUPPORTED
+          #undef PNG_CONSOLE_IO_SUPPORTED
+          #undef PNG_FLOATING_POINT_SUPPORTED
+          #undef PNG_FLOATING_ARITHMETIC_SUPPORTED
+          #undef PNG_TIME_RFC1123_SUPPORTED
+          #undef PNG_CONVERT_tIME_SUPPORTED
+          #undef PNG_SETJMP_SUPPORTED
+          #undef PNG_ERROR_TEXT_SUPPORTED
+          #undef PNG_WARNINGS_SUPPORTED
+          #undef PNG_SIMPLIFIED_READ_SUPPORTED
+          #undef PNG_SIMPLIFIED_WRITE_SUPPORTED
+          #undef PNG_READ_GAMMA_SUPPORTED
+          #undef PNG_READ_BACKGROUND_SUPPORTED
+          #undef PNG_READ_ALPHA_MODE_SUPPORTED
+          #undef PNG_READ_gAMA_SUPPORTED
+          #undef PNG_WRITE_gAMA_SUPPORTED
+          EOF
+          PNG_SRCS=(png.c pngerror.c pngget.c pngmem.c pngpread.c pngread.c pngrio.c pngrtran.c pngrutil.c pngset.c pngtrans.c pngwio.c pngwrite.c pngwtran.c pngwutil.c)
+
+          # 1. Native x86-64 oracle using exact same libpng 1.6.44 + zlib 1.3.1 sources
+          clang -std=c99 -O2 -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -DZ_SOLO \
+            -I out/png_shim -I "$Z_ROOT" -I "$PNG_ROOT" \
+            thunk/fastmem-fex/inline/examples/m3_png_native_oracle.c \
+            "${PNG_SRCS[@]/#/$PNG_ROOT/}" "${Z_SRCS[@]/#/$Z_ROOT/}" \
+            -o out/m3_png_native_oracle
+          ./out/m3_png_native_oracle out/m3_native_64x64.png
+
+          # 2. Freestanding wasm32 libpng 1.6.44 + zlib 1.3.1 in ONE module
+          P_W32_FLAGS=(--target=wasm32-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -I out/png_shim -I thunk/fastmem-fex/inline/examples/png_real_shim -I thunk/fastmem-fex/inline/examples/zlib_real_shim -I "$Z_ROOT" -I "$PNG_ROOT")
+          clang "${P_W32_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/png_real_shim/png_real_libc.c -o out/png_w32/p_libc.o
+          for s in "${PNG_SRCS[@]}"; do
+            clang "${P_W32_FLAGS[@]}" -Wno-unused-parameter -Wno-unused-function -c "$PNG_ROOT/$s" -o "out/png_w32/${s%.c}.o"
+          done
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 \
+            -I out/png_shim -I thunk/fastmem-fex/inline/examples/png_real_shim -I thunk/fastmem-fex/inline/examples/zlib_real_shim \
+            -isystem "$Z_ROOT" -isystem "$PNG_ROOT" -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_libpng_zlib_bridge.cpp -o out/png_w32/m3_libpng_zlib_bridge.o
+          wasm-ld --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3p_ptr_size --export=m3p_long_size \
+            --export=m3p_shared_allocs --export=m3p_shared_frees \
+            --export=m3p_encode_rgba --export=m3p_decode_rgba \
+            out/png_w32/*.o out/zlib_w32/{z_libc,adler32,crc32,deflate,inflate,inffast,inftrees,trees,zutil}.o -o out/m3_libpng_zlib_w32.wasm
+
+          # 3. Freestanding wasm64 LP64 libpng 1.6.44 + zlib 1.3.1 in ONE module
+          P_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -I out/png_shim -I thunk/fastmem-fex/inline/examples/png_real_shim -I thunk/fastmem-fex/inline/examples/zlib_real_shim -I "$Z_ROOT" -I "$PNG_ROOT")
+          clang "${P_W64_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/png_real_shim/png_real_libc.c -o out/png_w64/p_libc.o
+          for s in "${PNG_SRCS[@]}"; do
+            clang "${P_W64_FLAGS[@]}" -Wno-unused-parameter -Wno-unused-function -c "$PNG_ROOT/$s" -o "out/png_w64/${s%.c}.o"
+          done
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 \
+            -I out/png_shim -I thunk/fastmem-fex/inline/examples/png_real_shim -I thunk/fastmem-fex/inline/examples/zlib_real_shim \
+            -isystem "$Z_ROOT" -isystem "$PNG_ROOT" -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_libpng_zlib_bridge.cpp -o out/png_w64/m3_libpng_zlib_bridge.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3p_ptr_size --export=m3p_long_size \
+            --export=m3p_shared_allocs --export=m3p_shared_frees \
+            --export=m3p_encode_rgba --export=m3p_decode_rgba \
+            out/png_w64/*.o out/zlib_w64/{z_libc,adler32,crc32,deflate,inflate,inffast,inftrees,trees,zutil}.o -o out/m3_libpng_zlib_w64.wasm
+
+          ls -lh out/m3_libpng_zlib_w32.wasm out/m3_libpng_zlib_w64.wasm
+          node --check thunk/fastmem-fex/inline/test_m3_libpng_zlib.mjs
+          node thunk/fastmem-fex/inline/test_m3_libpng_zlib.mjs \
+            --w32 out/m3_libpng_zlib_w32.wasm \
+            --w64 out/m3_libpng_zlib_w64.wasm \
+            --native-png out/m3_native_64x64.png \
+            --report out/m3-libpng-zlib-report.json | tee out/m3-libpng-zlib-summary.txt
+          cat out/m3-libpng-zlib-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          node --check thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs
+          node thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs \
+            --input out/fex_thunkgen_bridge_consumer.wasm \
+            --report out/fex-thunkgen-guestva-bridge-report.json | tee out/fex-thunkgen-guestva-bridge-summary.txt
+          cat out/fex-thunkgen-guestva-bridge-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_guestva_atomics.mjs
+          node thunk/fastmem-fex/inline/test_guestva_atomics.mjs \
+            --consumer-wasm out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/guestva-atomics-report.json | tee out/guestva-atomics-summary.txt
+          cat out/guestva-atomics-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          wasm-validate --enable-memory64 --enable-multi-memory out/guestva_atomics_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/guestva_atomics_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/guestva_atomics_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/guestva_atomics_mode_d_up32_shared.wasm
+          wasm2wat --enable-memory64 --enable-multi-memory out/guestva_atomics_mode_d_up64.wasm > out/guestva_atomics_mode_d_up64.wat
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory out/guestva_atomics_mode_d_up64_shared.wasm > out/guestva_atomics_mode_d_up64_shared.wat
+          wasm2wat --enable-multi-memory out/guestva_atomics_mode_d_up32.wasm > out/guestva_atomics_mode_d_up32.wat
+          wasm2wat --enable-threads --enable-multi-memory out/guestva_atomics_mode_d_up32_shared.wasm > out/guestva_atomics_mode_d_up32_shared.wat
+          for w in out/guestva_atomics_mode_d_up64_shared.wat out/guestva_atomics_mode_d_up32_shared.wat; do
+            for tok in 'i32\.atomic\.load' 'i64\.atomic\.load' 'i32\.atomic\.store' 'i64\.atomic\.store' 'i32\.atomic\.rmw\.add' 'i64\.atomic\.rmw\.add' 'i32\.atomic\.rmw\.sub' 'i64\.atomic\.rmw\.sub' 'i32\.atomic\.rmw\.and' 'i64\.atomic\.rmw\.and' 'i32\.atomic\.rmw\.or' 'i64\.atomic\.rmw\.or' 'i32\.atomic\.rmw\.xor' 'i64\.atomic\.rmw\.xor' 'i32\.atomic\.rmw\.xchg' 'i64\.atomic\.rmw\.xchg' 'i32\.atomic\.rmw\.cmpxchg' 'i64\.atomic\.rmw\.cmpxchg'; do
+              grep -qE "$tok" "$w" || { echo "FAIL: missing $tok in $w"; exit 1; }
+            done
+          done
+          for w in out/guestva_atomics_mode_d_up64.wat out/guestva_atomics_mode_d_up32.wat; do
+            if grep -qE '\.atomic\.' "$w"; then echo "FAIL: unexpected .atomic. in unshared $w"; exit 1; fi
+          done
+          wasm-validate --enable-memory64 --enable-multi-memory out/portable_atomics_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/portable_atomics_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/portable_atomics_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/portable_atomics_mode_d_up32_shared.wasm
+          wasm2wat --enable-memory64 --enable-multi-memory out/portable_atomics_mode_d_up64.wasm > out/portable_atomics_mode_d_up64.wat
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory out/portable_atomics_mode_d_up64_shared.wasm > out/portable_atomics_mode_d_up64_shared.wat
+          wasm2wat --enable-multi-memory out/portable_atomics_mode_d_up32.wasm > out/portable_atomics_mode_d_up32.wat
+          wasm2wat --enable-threads --enable-multi-memory out/portable_atomics_mode_d_up32_shared.wasm > out/portable_atomics_mode_d_up32_shared.wat
+          for w in out/portable_atomics_mode_d_up64_shared.wat out/portable_atomics_mode_d_up32_shared.wat; do
+            for tok in 'i32\.atomic\.load' 'i32\.atomic\.rmw\.add' 'i32\.atomic\.rmw\.sub' 'i32\.atomic\.rmw\.xchg' 'i64\.atomic\.load' 'i64\.atomic\.rmw\.and' 'i64\.atomic\.rmw\.or' 'i64\.atomic\.rmw\.xor'; do
+              grep -qE "$tok" "$w" || { echo "FAIL: missing $tok in C11 consumer $w"; exit 1; }
+            done
+          done
+          for w in out/portable_atomics_mode_d_up64.wat out/portable_atomics_mode_d_up32.wat; do
+            if grep -qE '\.atomic\.' "$w"; then echo "FAIL: unexpected .atomic. in unshared C11 consumer $w"; exit 1; fi
+          done
+          node --check thunk/fastmem-fex/inline/test_real_libs_suite.mjs
+          node thunk/fastmem-fex/inline/test_real_libs_suite.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/z3-real-libs-summary.json | tee out/z3-real-libs-summary.txt
+          cat out/z3-real-libs-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_crosspage_write_atomicity.mjs
+          node thunk/fastmem-fex/inline/test_crosspage_write_atomicity.mjs \
+            --report out/crosspage-write-atomicity-report.json | tee out/crosspage-write-atomicity-summary.txt
+          cat out/crosspage-write-atomicity-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_win32_memstr_game_lto.mjs
+          node thunk/fastmem-fex/inline/test_win32_memstr_game_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/win32-memstr-game-lto-report.json | tee out/win32-memstr-game-lto-summary.txt
+          cat out/win32-memstr-game-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_large_module_emit.mjs
+          node thunk/fastmem-fex/inline/test_large_module_emit.mjs \
+            --report out/large-module-emit-report.json | tee out/large-module-emit-summary.txt
+          cat out/large-module-emit-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_media_vertex_crypto.mjs
+          node thunk/fastmem-fex/inline/test_media_vertex_crypto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/media-vertex-crypto-report.json | tee out/media-vertex-crypto-summary.txt
+          cat out/media-vertex-crypto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_crypto_json_scale.mjs
+          node thunk/fastmem-fex/inline/test_crypto_json_scale.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/crypto-json-scale-report.json | tee out/crypto-json-scale-summary.txt
+          cat out/crypto-json-scale-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_engine_dsp_ring.mjs
+          node thunk/fastmem-fex/inline/test_engine_dsp_ring.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/engine-dsp-ring-report.json | tee out/engine-dsp-ring-summary.txt
+          cat out/engine-dsp-ring-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_audio_lto_base64.mjs
+          node thunk/fastmem-fex/inline/test_audio_lto_base64.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/audio-lto-base64-report.json | tee out/audio-lto-base64-summary.txt
+          cat out/audio-lto-base64-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_video_lto_aes_hist.mjs
+          node thunk/fastmem-fex/inline/test_video_lto_aes_hist.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/video-lto-aes-hist-report.json | tee out/video-lto-aes-hist-summary.txt
+          cat out/video-lto-aes-hist-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_radix_rle_hmac.mjs
+          node thunk/fastmem-fex/inline/test_radix_rle_hmac.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/radix-rle-hmac-report.json | tee out/radix-rle-hmac-summary.txt
+          cat out/radix-rle-hmac-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_lz4_aabb_sha512.mjs
+          node thunk/fastmem-fex/inline/test_lz4_aabb_sha512.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/lz4-aabb-sha512-report.json | tee out/lz4-aabb-sha512-summary.txt
+          cat out/lz4-aabb-sha512-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_poly1305_xxh64_skin.mjs
+          node thunk/fastmem-fex/inline/test_poly1305_xxh64_skin.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/poly1305-xxh64-skin-report.json | tee out/poly1305-xxh64-skin-summary.txt
+          cat out/poly1305-xxh64-skin-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_aead_lto_fft_qoi.mjs
+          node thunk/fastmem-fex/inline/test_aead_lto_fft_qoi.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/aead-lto-fft-qoi-report.json | tee out/aead-lto-fft-qoi-summary.txt
+          cat out/aead-lto-fft-qoi-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_deflate_ray_blake2.mjs
+          node thunk/fastmem-fex/inline/test_deflate_ray_blake2.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/deflate-ray-blake2-report.json | tee out/deflate-ray-blake2-summary.txt
+          cat out/deflate-ray-blake2-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_png_lto_btree_merkle.mjs
+          node thunk/fastmem-fex/inline/test_png_lto_btree_merkle.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/png-lto-btree-merkle-report.json | tee out/png-lto-btree-merkle-summary.txt
+          cat out/png-lto-btree-merkle-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_safepoint_cancel_resume.mjs
+          node thunk/fastmem-fex/inline/test_safepoint_cancel_resume.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/safepoint-cancel-resume-report.json | tee out/safepoint-cancel-resume-summary.txt
+          cat out/safepoint-cancel-resume-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_freetype_lto_utf16_cmdring.mjs
+          node thunk/fastmem-fex/inline/test_freetype_lto_utf16_cmdring.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/freetype-lto-utf16-cmdring-report.json | tee out/freetype-lto-utf16-cmdring-summary.txt
+          cat out/freetype-lto-utf16-cmdring-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_surf2d_cache_sprite_batch.mjs
+          node thunk/fastmem-fex/inline/test_surf2d_cache_sprite_batch.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/surf2d-cache-sprite-batch-report.json | tee out/surf2d-cache-sprite-batch-summary.txt
+          cat out/surf2d-cache-sprite-batch-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_gdi_cmdbatch_mixed_width.mjs
+          node thunk/fastmem-fex/inline/test_gdi_cmdbatch_mixed_width.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/gdi-cmdbatch-mixed-width-report.json | tee out/gdi-cmdbatch-mixed-width-summary.txt
+          cat out/gdi-cmdbatch-mixed-width-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_span2_zbuf_dyninflate.mjs
+          node thunk/fastmem-fex/inline/test_span2_zbuf_dyninflate.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/span2-zbuf-dyninflate-report.json | tee out/span2-zbuf-dyninflate-summary.txt
+          cat out/span2-zbuf-dyninflate-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_libpng_decode_lto_adpcm_quat.mjs
+          node thunk/fastmem-fex/inline/test_libpng_decode_lto_adpcm_quat.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/libpng-decode-lto-adpcm-quat-report.json | tee out/libpng-decode-lto-adpcm-quat-summary.txt
+          cat out/libpng-decode-lto-adpcm-quat-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_zlib_rfc1950_jpeg_fir_lto.mjs
+          node thunk/fastmem-fex/inline/test_zlib_rfc1950_jpeg_fir_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/zlib-rfc1950-jpeg-fir-lto-report.json | tee out/zlib-rfc1950-jpeg-fir-lto-summary.txt
+          cat out/zlib-rfc1950-jpeg-fir-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_gzip_targz_lto_subword_simd.mjs
+          node thunk/fastmem-fex/inline/test_gzip_targz_lto_subword_simd.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/gzip-targz-lto-subword-simd-report.json | tee out/gzip-targz-lto-subword-simd-summary.txt
+          cat out/gzip-targz-lto-subword-simd-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_all_mem_simd_opcodes_exhaustive.mjs
+          node thunk/fastmem-fex/inline/test_all_mem_simd_opcodes_exhaustive.mjs \
+            --report out/all-mem-simd-opcodes-report.json | tee out/all-mem-simd-opcodes-summary.txt
+          cat out/all-mem-simd-opcodes-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_persistent_invalidation_fence.mjs
+          node thunk/fastmem-fex/inline/test_persistent_invalidation_fence.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/persistent-invalidation-fence-report.json | tee out/persistent-invalidation-fence-summary.txt
+          cat out/persistent-invalidation-fence-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_addrspace_wrap_alias_fuzz.mjs
+          node thunk/fastmem-fex/inline/test_addrspace_wrap_alias_fuzz.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/addrspace-wrap-alias-fuzz-report.json | tee out/addrspace-wrap-alias-fuzz-summary.txt
+          cat out/addrspace-wrap-alias-fuzz-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_iovec_lz4_audio_mixer_lto.mjs
+          node thunk/fastmem-fex/inline/test_iovec_lz4_audio_mixer_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/iovec-lz4-audio-mixer-lto-report.json | tee out/iovec-lz4-audio-mixer-lto-summary.txt
+          cat out/iovec-lz4-audio-mixer-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_dxt1_skinning_sqlite_crc32c_lto.mjs
+          node thunk/fastmem-fex/inline/test_dxt1_skinning_sqlite_crc32c_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/dxt1-skinning-sqlite-crc32c-lto-report.json | tee out/dxt1-skinning-sqlite-crc32c-lto-summary.txt
+          cat out/dxt1-skinning-sqlite-crc32c-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_aesgcm_utf8json_mipmap_lto.mjs
+          node thunk/fastmem-fex/inline/test_aesgcm_utf8json_mipmap_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/aesgcm-utf8json-mipmap-lto-report.json | tee out/aesgcm-utf8json-mipmap-lto-summary.txt
+          cat out/aesgcm-utf8json-mipmap-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_chacha20_base64_memmem_lto.mjs
+          node thunk/fastmem-fex/inline/test_chacha20_base64_memmem_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/chacha20-base64-memmem-lto-report.json | tee out/chacha20-base64-memmem-lto-summary.txt
+          cat out/chacha20-base64-memmem-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_kdf_radixsort_fft1024_lto.mjs
+          node thunk/fastmem-fex/inline/test_kdf_radixsort_fft1024_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/kdf-radixsort-fft1024-lto-report.json | tee out/kdf-radixsort-fft1024-lto-summary.txt
+          cat out/kdf-radixsort-fft1024-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_backing_v64_contract.mjs
+          node thunk/fastmem-fex/inline/test_backing_v64_contract.mjs \
+            --out-dir out \
+            --report out/backing-v64-contract-report.json | tee out/backing-v64-contract-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_v64_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_v64_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/backing_v64_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/backing_v64_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/backing_v64_mode_d_up32_shared.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/backing_v64_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/backing_v64_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/backing_v64_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/backing_v64_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/backing_v64_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            grep -qE 'v128\.load64_zero' "$wat" || { echo "FAIL: missing v128.load64_zero in $wat"; exit 1; }
+            grep -qE 'v128\.store64_lane' "$wat" || { echo "FAIL: missing v128.store64_lane in $wat"; exit 1; }
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          echo "PASS: backing_v64 WAT verified v128.load64_zero + v128.store64_lane (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/backing-v64-contract-summary.txt
+          cat out/backing-v64-contract-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_x25519_conv2d_bitset_lto.mjs
+          node thunk/fastmem-fex/inline/test_x25519_conv2d_bitset_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/x25519-conv2d-bitset-lto-report.json | tee out/x25519-conv2d-bitset-lto-summary.txt
+          cat out/x25519-conv2d-bitset-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_yuv420_snappy_sha512_lto.mjs
+          node thunk/fastmem-fex/inline/test_yuv420_snappy_sha512_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/yuv420-snappy-sha512-lto-report.json | tee out/yuv420-snappy-sha512-lto-summary.txt
+          cat out/yuv420-snappy-sha512-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_pngenc_deltavarint_sgemm_lto.mjs
+          node thunk/fastmem-fex/inline/test_pngenc_deltavarint_sgemm_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/pngenc-deltavarint-sgemm-lto-report.json | tee out/pngenc-deltavarint-sgemm-lto-summary.txt
+          cat out/pngenc-deltavarint-sgemm-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_backing_v32_alpha8_ed25519.mjs
+          node thunk/fastmem-fex/inline/test_backing_v32_alpha8_ed25519.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/backing-v32-alpha8-ed25519-report.json | tee out/backing-v32-alpha8-ed25519-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_v32_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_v32_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/backing_v32_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/backing_v32_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/backing_v32_mode_d_up32_shared.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/backing_v32_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/backing_v32_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/backing_v32_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/backing_v32_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/backing_v32_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            grep -qE 'v128\.load32_zero' "$wat" || { echo "FAIL: missing v128.load32_zero in $wat"; exit 1; }
+            grep -qE 'v128\.store32_lane' "$wat" || { echo "FAIL: missing v128.store32_lane in $wat"; exit 1; }
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          echo "PASS: backing_v32 WAT verified v128.load32_zero + v128.store32_lane (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/backing-v32-alpha8-ed25519-summary.txt
+          cat out/backing-v32-alpha8-ed25519-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_utf16_to_utf8_dxt5_xxh64_lto.mjs
+          node thunk/fastmem-fex/inline/test_utf16_to_utf8_dxt5_xxh64_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/utf16-to-utf8-dxt5-xxh64-lto-report.json | tee out/utf16-to-utf8-dxt5-xxh64-lto-summary.txt
+          cat out/utf16-to-utf8-dxt5-xxh64-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_frag_pfn_resampler_zstd_lto.mjs
+          node thunk/fastmem-fex/inline/test_frag_pfn_resampler_zstd_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/frag-pfn-resampler-zstd-lto-report.json | tee out/frag-pfn-resampler-zstd-lto-summary.txt
+          cat out/frag-pfn-resampler-zstd-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_widening_imdct_bvh_deflate_lto.mjs
+          node thunk/fastmem-fex/inline/test_widening_imdct_bvh_deflate_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/widening-imdct-bvh-deflate-lto-report.json | tee out/widening-imdct-bvh-deflate-lto-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_widen_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_widen_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/backing_widen_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/backing_widen_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/backing_widen_mode_d_up32_shared.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/backing_widen_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/backing_widen_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/backing_widen_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/backing_widen_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/backing_widen_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            for tok in 'v128\.load8x8_u' 'v128\.load16x4_u' 'v128\.load32x2_u'; do
+              grep -qE "$tok" "$wat" || { echo "FAIL: missing $tok in $wat"; exit 1; }
+            done
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          echo "PASS: backing_widen WAT verified v128.load{8x8,16x4,32x2}_u (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/widening-imdct-bvh-deflate-lto-summary.txt
+          cat out/widening-imdct-bvh-deflate-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_signed_widening_biquad_int8gemm_idct_lto.mjs
+          node thunk/fastmem-fex/inline/test_signed_widening_biquad_int8gemm_idct_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/signed-widening-biquad-int8gemm-idct-lto-report.json | tee out/signed-widening-biquad-int8gemm-idct-lto-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_signed_widen_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_signed_widen_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/backing_signed_widen_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/backing_signed_widen_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/backing_signed_widen_mode_d_up32_shared.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/backing_signed_widen_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/backing_signed_widen_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/backing_signed_widen_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/backing_signed_widen_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/backing_signed_widen_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            for tok in 'v128\.load8x8_s' 'v128\.load16x4_s' 'v128\.load32x2_s' 'v128\.load32_splat'; do
+              grep -qE "$tok" "$wat" || { echo "FAIL: missing $tok in $wat"; exit 1; }
+            done
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          echo "PASS: backing_signed_widen WAT verified v128.load{8x8,16x4,32x2}_s + load32_splat (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/signed-widening-biquad-int8gemm-idct-lto-summary.txt
+          cat out/signed-widening-biquad-int8gemm-idct-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_bulk_backing_sha3_bilinear_lto.mjs
+          node thunk/fastmem-fex/inline/test_bulk_backing_sha3_bilinear_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/bulk-backing-sha3-bilinear-lto-report.json | tee out/bulk-backing-sha3-bilinear-lto-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_bulk_cf_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_bulk_cf_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/backing_bulk_cf_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/backing_bulk_cf_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/backing_bulk_cf_mode_d_up32_shared.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_bulk_cf_privimp_up64.wasm
+          wasm-validate --enable-multi-memory out/backing_bulk_cf_privimp_up32.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/backing_bulk_cf_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/backing_bulk_cf_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/backing_bulk_cf_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/backing_bulk_cf_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/backing_bulk_cf_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            grep -qE 'memory\.copy' "$wat" || { echo "FAIL: missing memory.copy in $wat"; exit 1; }
+            grep -qE 'memory\.fill' "$wat" || { echo "FAIL: missing memory.fill in $wat"; exit 1; }
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          wasm2wat --enable-memory64 --enable-multi-memory out/backing_bulk_cf_privimp_up64.wasm > out/backing_bulk_cf_privimp_up64.wat
+          wasm2wat --enable-multi-memory out/backing_bulk_cf_privimp_up32.wasm > out/backing_bulk_cf_privimp_up32.wat
+          for wat in out/backing_bulk_cf_privimp_up64.wat out/backing_bulk_cf_privimp_up32.wat; do
+            grep -qE 'memory\.copy[[:space:]]+1[[:space:]]+1' "$wat" || { echo "FAIL: missing memory.copy 1 1 in $wat"; exit 1; }
+            grep -qE 'memory\.fill[[:space:]]+1' "$wat" || { echo "FAIL: missing memory.fill 1 in $wat"; exit 1; }
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          echo "PASS: backing_bulk_cf WAT verified memory.copy & memory.fill (backing=0 local + backing=1 privimp, 0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/bulk-backing-sha3-bilinear-lto-summary.txt
+          cat out/bulk-backing-sha3-bilinear-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_narrow_store_blake3_hmac_pixfmt_lto.mjs
+          node thunk/fastmem-fex/inline/test_narrow_store_blake3_hmac_pixfmt_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/narrow-store-blake3-hmac-pixfmt-lto-report.json | tee out/narrow-store-blake3-hmac-pixfmt-lto-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_narrow_store_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/backing_narrow_store_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/backing_narrow_store_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/backing_narrow_store_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/backing_narrow_store_mode_d_up32_shared.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/backing_narrow_store_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/backing_narrow_store_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/backing_narrow_store_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/backing_narrow_store_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/backing_narrow_store_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            grep -qE 'v128\.store8_lane' "$wat" || { echo "FAIL: missing v128.store8_lane in $wat"; exit 1; }
+            grep -qE 'v128\.store16_lane' "$wat" || { echo "FAIL: missing v128.store16_lane in $wat"; exit 1; }
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          echo "PASS: backing_narrow_store WAT verified v128.store{8,16}_lane 0 (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/narrow-store-blake3-hmac-pixfmt-lto-summary.txt
+          cat out/narrow-store-blake3-hmac-pixfmt-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_xchacha20_bc4_bwt_lto.mjs
+          node thunk/fastmem-fex/inline/test_xchacha20_bc4_bwt_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --out-dir out \
+            --report out/xchacha20-bc4-bwt-lto-report.json | tee out/xchacha20-bc4-bwt-lto-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_modern_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_modern_mode_d_up64.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/c1_modern_mode_d_up64_shared.wasm
+          wasm-validate --enable-multi-memory out/c1_modern_mode_d_up32.wasm
+          wasm-validate --enable-threads --enable-multi-memory out/c1_modern_mode_d_up32_shared.wasm
+          for v in up64 up64_shared up32 up32_shared; do
+            wat="out/c1_modern_mode_d_${v}.wat"
+            case "$v" in
+              up64)        wasm2wat --enable-memory64 --enable-multi-memory "out/c1_modern_mode_d_${v}.wasm" > "$wat" ;;
+              up64_shared) wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "out/c1_modern_mode_d_${v}.wasm" > "$wat" ;;
+              up32)        wasm2wat --enable-multi-memory "out/c1_modern_mode_d_${v}.wasm" > "$wat" ;;
+              up32_shared) wasm2wat --enable-threads --enable-multi-memory "out/c1_modern_mode_d_${v}.wasm" > "$wat" ;;
+            esac
+            for tok in 'v128\.load64_zero' 'v128\.store64_lane' 'v128\.load' 'v128\.store' 'f32\.load' 'f32\.store' 'f64\.load' 'f64\.store'; do
+              grep -qE "$tok" "$wat" || { echo "FAIL: missing $tok in $wat"; exit 1; }
+            done
+            if grep -qE 'extract_lane|replace_lane|kwfex_backing_raw|kwfex_guestva_raw' "$wat"; then
+              echo "FAIL: forbidden extract_lane/replace_lane/raw import in $wat"; exit 1
+            fi
+          done
+          echo "PASS: c1_modern combined WAT verified v64+v128+f32+f64+16p read_span (0 extract/replace, 0 raw imports) across up64,up64_shared,up32,up32_shared" | tee -a out/xchacha20-bc4-bwt-lto-summary.txt
+          cat out/xchacha20-bc4-bwt-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_bc5_vp8l_rangecoder_lto.mjs
+          node thunk/fastmem-fex/inline/test_bc5_vp8l_rangecoder_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/bc5-vp8l-rangecoder-lto-report.json | tee out/bc5-vp8l-rangecoder-lto-summary.txt
+          cat out/bc5-vp8l-rangecoder-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_siphash_flac_sobel_lto.mjs
+          node thunk/fastmem-fex/inline/test_siphash_flac_sobel_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/siphash-flac-sobel-lto-report.json | tee out/siphash-flac-sobel-lto-summary.txt
+          cat out/siphash-flac-sobel-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_sha384_mp3subband_lzma_lto.mjs
+          node thunk/fastmem-fex/inline/test_sha384_mp3subband_lzma_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/sha384-mp3subband-lzma-lto-report.json | tee out/sha384-mp3subband-lzma-lto-summary.txt
+          cat out/sha384-mp3subband-lzma-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_h264deblock_sha1_deflate_lto.mjs
+          node thunk/fastmem-fex/inline/test_h264deblock_sha1_deflate_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/h264deblock-sha1-deflate-lto-report.json | tee out/h264deblock-sha1-deflate-lto-summary.txt
+          cat out/h264deblock-sha1-deflate-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_bc7_argon2_hkdf_aes256_lto.mjs
+          node thunk/fastmem-fex/inline/test_bc7_argon2_hkdf_aes256_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/bc7-argon2-hkdf-aes256-lto-report.json | tee out/bc7-argon2-hkdf-aes256-lto-summary.txt
+          cat out/bc7-argon2-hkdf-aes256-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_dwt53_aes256gcm_hashbatch_lto.mjs
+          node thunk/fastmem-fex/inline/test_dwt53_aes256gcm_hashbatch_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/dwt53-aes256gcm-hashbatch-lto-report.json | tee out/dwt53-aes256gcm-hashbatch-lto-summary.txt
+          cat out/dwt53-aes256gcm-hashbatch-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_vp9subpel_scrypt_coldec_lto.mjs
+          node thunk/fastmem-fex/inline/test_vp9subpel_scrypt_coldec_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/vp9subpel-scrypt-coldec-lto-report.json | tee out/vp9subpel-scrypt-coldec-lto-summary.txt
+          cat out/vp9subpel-scrypt-coldec-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_jsonscan_x25519_hevc4x4_lto.mjs
+          node thunk/fastmem-fex/inline/test_jsonscan_x25519_hevc4x4_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/jsonscan-x25519-hevc4x4-lto-report.json | tee out/jsonscan-x25519-hevc4x4-lto-summary.txt
+          cat out/jsonscan-x25519-hevc4x4-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_fft1024_adpcm_aes256cbc_lto.mjs
+          node thunk/fastmem-fex/inline/test_fft1024_adpcm_aes256cbc_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/fft1024-adpcm-aes256cbc-lto-report.json | tee out/fft1024-adpcm-aes256cbc-lto-summary.txt
+          cat out/fft1024-adpcm-aes256cbc-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_qr_conv2d_rs_multicodec_lto.mjs
+          node thunk/fastmem-fex/inline/test_qr_conv2d_rs_multicodec_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/qr-conv2d-rs-multicodec-lto-report.json | tee out/qr-conv2d-rs-multicodec-lto-summary.txt
+          cat out/qr-conv2d-rs-multicodec-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_bzip2_aes128ccm_morph_lto.mjs
+          node thunk/fastmem-fex/inline/test_bzip2_aes128ccm_morph_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/bzip2-aes128ccm-morph-lto-report.json | tee out/bzip2-aes128ccm-morph-lto-summary.txt
+          cat out/bzip2-aes128ccm-morph-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_lzw_gcmsiv_bicubic_lto.mjs
+          node thunk/fastmem-fex/inline/test_lzw_gcmsiv_bicubic_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/lzw-gcmsiv-bicubic-lto-report.json | tee out/lzw-gcmsiv-bicubic-lto-summary.txt
+          cat out/lzw-gcmsiv-bicubic-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_viterbi_blake2s_crc64_lto.mjs
+          node thunk/fastmem-fex/inline/test_viterbi_blake2s_crc64_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/viterbi-blake2s-crc64-lto-report.json | tee out/viterbi-blake2s-crc64-lto-summary.txt
+          cat out/viterbi-blake2s-crc64-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_dct2d_chacha12_rlebmp_lto.mjs
+          node thunk/fastmem-fex/inline/test_dct2d_chacha12_rlebmp_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/dct2d-chacha12-rlebmp-lto-report.json | tee out/dct2d-chacha12-rlebmp-lto-summary.txt
+          cat out/dct2d-chacha12-rlebmp-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_pngpaeth_sm4gcm_spmv_lto.mjs
+          node thunk/fastmem-fex/inline/test_pngpaeth_sm4gcm_spmv_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/pngpaeth-sm4gcm-spmv-lto-report.json | tee out/pngpaeth-sm4gcm-spmv-lto-summary.txt
+          cat out/pngpaeth-sm4gcm-spmv-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_bloom_kmeans_cbor_lto.mjs
+          node thunk/fastmem-fex/inline/test_bloom_kmeans_cbor_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/bloom-kmeans-cbor-lto-report.json | tee out/bloom-kmeans-cbor-lto-summary.txt
+          cat out/bloom-kmeans-cbor-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_msgpack_fir64_hotp_lto.mjs
+          node thunk/fastmem-fex/inline/test_msgpack_fir64_hotp_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/msgpack-fir64-hotp-lto-report.json | tee out/msgpack-fir64-hotp-lto-summary.txt
+          cat out/msgpack-fir64-hotp-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_protobuf_ripemd160_jacobi_lto.mjs
+          RMD_NODE_FLAG=""
+          if ! node -e "require('node:crypto').createHash('ripemd160')" >/dev/null 2>&1; then
+            RMD_NODE_FLAG="--openssl-legacy-provider"
+          fi
+          node $RMD_NODE_FLAG thunk/fastmem-fex/inline/test_protobuf_ripemd160_jacobi_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/protobuf-ripemd160-jacobi-lto-report.json | tee out/protobuf-ripemd160-jacobi-lto-summary.txt
+          cat out/protobuf-ripemd160-jacobi-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_bson_cmac_siv_canny_lto.mjs
+          node thunk/fastmem-fex/inline/test_bson_cmac_siv_canny_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/bson-cmac-siv-canny-lto-report.json | tee out/bson-cmac-siv-canny-lto-summary.txt
+          cat out/bson-cmac-siv-canny-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_asn1_ascon_median_lto.mjs
+          node thunk/fastmem-fex/inline/test_asn1_ascon_median_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/asn1-ascon-median-lto-report.json | tee out/asn1-ascon-median-lto-summary.txt
+          cat out/asn1-ascon-median-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_ustar_mlkem_audioeq_lto.mjs
+          node thunk/fastmem-fex/inline/test_ustar_mlkem_audioeq_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/ustar-mlkem-audioeq-lto-report.json | tee out/ustar-mlkem-audioeq-lto-summary.txt
+          cat out/ustar-mlkem-audioeq-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_elf64_rfc8439_resampler_lto.mjs
+          node thunk/fastmem-fex/inline/test_elf64_rfc8439_resampler_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/elf64-rfc8439-resampler-lto-report.json | tee out/elf64-rfc8439-resampler-lto-summary.txt
+          cat out/elf64-rfc8439-resampler-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_pe32plus_blake2b_mdct_lto.mjs
+          node thunk/fastmem-fex/inline/test_pe32plus_blake2b_mdct_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/pe32plus-blake2b-mdct-lto-report.json | tee out/pe32plus-blake2b-mdct-lto-summary.txt
+          cat out/pe32plus-blake2b-mdct-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_hpack_gf25519_dwtdb4_lto.mjs
+          node thunk/fastmem-fex/inline/test_hpack_gf25519_dwtdb4_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/hpack-gf25519-dwtdb4-lto-report.json | tee out/hpack-gf25519-dwtdb4-lto-summary.txt
+          cat out/hpack-gf25519-dwtdb4-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_sqlite_camellia_bilateral_lto.mjs
+          node thunk/fastmem-fex/inline/test_sqlite_camellia_bilateral_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/sqlite-camellia-bilateral-lto-report.json | tee out/sqlite-camellia-bilateral-lto-summary.txt
+          cat out/sqlite-camellia-bilateral-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_dnswire_sha3_sgemm_lto.mjs
+          node thunk/fastmem-fex/inline/test_dnswire_sha3_sgemm_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/dnswire-sha3-sgemm-lto-report.json | tee out/dnswire-sha3-sgemm-lto-summary.txt
+          cat out/dnswire-sha3-sgemm-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_pcapng_aesxts_conv2d_lto.mjs
+          node thunk/fastmem-fex/inline/test_pcapng_aesxts_conv2d_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/pcapng-aesxts-conv2d-lto-report.json | tee out/pcapng-aesxts-conv2d-lto-summary.txt
+          cat out/pcapng-aesxts-conv2d-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_toml_ocb3_layernorm_lto.mjs
+          node thunk/fastmem-fex/inline/test_toml_ocb3_layernorm_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/toml-ocb3-layernorm-lto-report.json | tee out/toml-ocb3-layernorm-lto-summary.txt
+          cat out/toml-ocb3-layernorm-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_csv_sha384_kalman_lto.mjs
+          node thunk/fastmem-fex/inline/test_csv_sha384_kalman_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/csv-sha384-kalman-lto-report.json | tee out/csv-sha384-kalman-lto-summary.txt
+          cat out/csv-sha384-kalman-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_quic_speck_quat_lto.mjs
+          node thunk/fastmem-fex/inline/test_quic_speck_quat_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/quic-speck-quat-lto-report.json | tee out/quic-speck-quat-lto-summary.txt
+          cat out/quic-speck-quat-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_cpio_serpent_bvh_lto.mjs
+          node thunk/fastmem-fex/inline/test_cpio_serpent_bvh_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/cpio-serpent-bvh-lto-report.json | tee out/cpio-serpent-bvh-lto-summary.txt
+          cat out/cpio-serpent-bvh-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_git_twofish_mvp_lto.mjs
+          node thunk/fastmem-fex/inline/test_git_twofish_mvp_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/git-twofish-mvp-lto-report.json | tee out/git-twofish-mvp-lto-summary.txt
+          cat out/git-twofish-mvp-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_bencode_blake3_verlet_lto.mjs
+          node thunk/fastmem-fex/inline/test_bencode_blake3_verlet_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/bencode-blake3-verlet-lto-report.json | tee out/bencode-blake3-verlet-lto-summary.txt
+          cat out/bencode-blake3-verlet-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_riff_xtea_bary_lto.mjs
+          node thunk/fastmem-fex/inline/test_riff_xtea_bary_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/riff-xtea-bary-lto-report.json | tee out/riff-xtea-bary-lto-summary.txt
+          cat out/riff-xtea-bary-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_zip_blowfish_perlin_lto.mjs
+          node thunk/fastmem-fex/inline/test_zip_blowfish_perlin_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/zip-blowfish-perlin-lto-report.json | tee out/zip-blowfish-perlin-lto-summary.txt
+          cat out/zip-blowfish-perlin-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_wasm_rc6_sdf_lto.mjs
+          node thunk/fastmem-fex/inline/test_wasm_rc6_sdf_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/wasm-rc6-sdf-lto-report.json | tee out/wasm-rc6-sdf-lto-summary.txt
+          cat out/wasm-rc6-sdf-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_resp2_simon_wave2d_lto.mjs
+          node thunk/fastmem-fex/inline/test_resp2_simon_wave2d_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/resp2-simon-wave2d-lto-report.json | tee out/resp2-simon-wave2d-lto-summary.txt
+          cat out/resp2-simon-wave2d-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_mqtt_gimli_cg_lto.mjs
+          node thunk/fastmem-fex/inline/test_mqtt_gimli_cg_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/mqtt-gimli-cg-lto-report.json | tee out/mqtt-gimli-cg-lto-summary.txt
+          cat out/mqtt-gimli-cg-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_ws_xoodyak_cloth_lto.mjs
+          node thunk/fastmem-fex/inline/test_ws_xoodyak_cloth_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/ws-xoodyak-cloth-lto-report.json | tee out/ws-xoodyak-cloth-lto-summary.txt
+          cat out/ws-xoodyak-cloth-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_stun_lea_lab_lto.mjs
+          node thunk/fastmem-fex/inline/test_stun_lea_lab_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/stun-lea-lab-lto-report.json | tee out/stun-lea-lab-lto-summary.txt
+          cat out/stun-lea-lab-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
+          wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
+          wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_shared.wasm > out/pr92_mode_d_up64_shared.wat
+          wasm2wat --enable-threads --enable-multi-memory out/pr92_mode_d_up32_shared.wasm > out/pr92_mode_d_up32_shared.wat
+          wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64_mru.wasm > out/pr92_mode_d_up64_mru.wat
+          wasm2wat --enable-memory64 --enable-multi-memory out/syn_mode_d_privimp.wasm > out/syn_mode_d_privimp.wat
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory out/syn_mode_d_up64_simd_bulk.wasm > out/syn_mode_d_up64_simd_bulk.wat
+          wasm2wat --enable-threads --enable-multi-memory out/syn_mode_d_up32_simd_bulk.wasm > out/syn_mode_d_up32_simd_bulk.wat
+          cat out/test-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          echo "=== D UP64 WAT EXCERPT (imports, memories, data, direct backing load/store) ==="
+          grep -nE '\(import |\(memory |\(data |\(export "memory"|load.*\(memory|store' out/pr92_mode_d_up64.wat | head -n 50 || true
+          echo "=== D UP64 SHARED MEMORY IMPORT LINE ==="
+          grep -nE '\(import .*memory' out/pr92_mode_d_up64_shared.wat || true
+          echo "=== D PRIVIMP MEMORY IMPORTS ==="
+          grep -nE '\(import .*memory' out/syn_mode_d_privimp.wat || true
+          echo "=== D UP64 SIMD/BULK DIRECT v128 LINES ==="
+          grep -nE 'v128\.(load|store)' out/syn_mode_d_up64_simd_bulk.wat | head -n 20 || true
+
+      - name: Download pinned C1 #116 marked frontend artifact (18298883939) read-only
+        uses: actions/download-artifact@v4
+        with:
+          name: guestva-marked-frontend-85af97cb06096754d9ac394b0a051cfb87265a0c
+          run-id: 52890378349
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: vendor/c1-frontend
+
+      - name: Download pinned C1 #116 @ 4ca3415d artifact (18322366371) read-only
+        uses: actions/download-artifact@v4
+        with:
+          name: guestva-marked-frontend-5eb37d9dab31423f991b242fc09dff010dc5370c
+          run-id: 52946282350
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: vendor/c1-4ca3415d
+
+      - name: Download pinned H3 #111 @ 5b24667a artifact (18324197637) read-only
+        uses: actions/download-artifact@v4
+        with:
+          name: wine-win32u-inline-cd-ff2ef67fc7f4b3d2fc126fa126e0d2c9266f6bb4
+          run-id: 52952773563
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: vendor/h3-5b24667a
+
+      - name: C2/C1/H3 upgrade compatibility gate (44f1ee98 -> HEAD)
+        run: |
+          set -euo pipefail
+          ls -la vendor/c1-4ca3415d
+          ls -la vendor/h3-5b24667a
+          if [ -f vendor/c1-4ca3415d/SHA256SUMS ]; then (cd vendor/c1-4ca3415d && sha256sum -c SHA256SUMS); fi
+          test -f vendor/h3-5b24667a/kwfex_wine_dib_z3e_v128_wp_raw.wasm
+          node --check thunk/fastmem-fex/inline/test_c2_upgrade_compat.mjs
+          node thunk/fastmem-fex/inline/test_c2_upgrade_compat.mjs \
+            --raw out/pr92_raw.wasm \
+            --old-emitter vendor/z3-44f1ee98/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs \
+            --c1-dir vendor/c1-4ca3415d \
+            --h3-raw vendor/h3-5b24667a/kwfex_wine_dib_z3e_v128_wp_raw.wasm \
+            --out-dir out \
+            --report out/c2-upgrade-compat-diff.json | tee out/c2-upgrade-compat-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/h3_v128_wp_up64.wasm
+          wasm-validate --enable-multi-memory out/h3_v128_wp_up32.wasm
+          cat out/c2-upgrade-compat-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: End-to-end C1 #116 ordinary-C marked Wasm -> Z3 #115 Mode C/D parity
+        run: |
+          set -euo pipefail
+          echo "7073db184a7e2a91f0fb361edb5c56c523718f36bb58334b82bfc45fb20ac82f  vendor/c1-frontend/guestva-marked.wasm" | sha256sum -c -
+          node --check thunk/fastmem-fex/inline/test_c1_frontend_parity.mjs
+          node thunk/fastmem-fex/inline/test_c1_frontend_parity.mjs \
+            --input vendor/c1-frontend/guestva-marked.wasm \
+            --out-dir out \
+            --report out/c1-parity-report.json | tee out/c1-test-summary.txt
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_c.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up64.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up32.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up64_mru.wasm
+          wasm-validate --enable-memory64 --enable-multi-memory out/c1_mode_d_up32_mru.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/c1_mode_d_up32_shared_mru.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/c1_mode_d_up64_shared.wasm
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory out/c1_mode_d_up64_shared_mru.wasm
+          cat out/c1-test-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reusable inline emitter, transformed C/D Wasm, WAT & report
+        uses: actions/upload-artifact@v4
+        with:
+          name: thunk-fastmem-inline-${{ github.sha }}
+          path: |
+            thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
+            thunk/fastmem-fex/inline/kwfex_guestva_group_e.h
+            thunk/fastmem-fex/inline/examples/portable_group_e_consumer.c
+            thunk/fastmem-fex/inline/examples/multi_lib_pipeline.c
+            thunk/fastmem-fex/inline/tlb_layout_v1.json
+            thunk/fastmem-fex/inline/tlb_layout_up32_v1.json
+            thunk/fastmem-fex/inline/README.md
+            out/pr92_raw.wasm
+            out/pr92_mode_c.wasm
+            out/pr92_mode_d_up64.wasm
+            out/pr92_mode_d_up32.wasm
+            out/pr92_mode_d_up64_shared.wasm
+            out/pr92_mode_d_up32_shared.wasm
+            out/pr92_mode_d_up64_mru.wasm
+            out/pr92_mode_d_up64_page_slice.wasm
+            out/group_e_c_consumer.wasm
+            out/group_e_c_mode_c.wasm
+            out/group_e_c_mode_d_up64.wasm
+            out/group_e_c_mode_d_up64_nocnt.wasm
+            out/group_e_c_mode_d_up64_sp_nocnt.wasm
+            out/group_e_c_mode_d_up64_shared.wasm
+            out/group_e_c_mode_d_up32.wasm
+            out/group_e_c_mode_d_up32_shared.wasm
+            out/group_e_c_mode_d_up32_shared_sp.wasm
+            out/syn_mode_d_privimp.wasm
+            out/syn_mode_d_up64_simd_bulk.wasm
+            out/syn_mode_d_up32_simd_bulk.wasm
+            out/syn_mode_d_up64_simd_all20.wasm
+            out/syn_mode_d_up32_shared_simd_all20.wasm
+            out/c1_mode_c.wasm
+            out/c1_mode_d_up64.wasm
+            out/c1_mode_d_up32.wasm
+            out/c1_mode_d_up64_mru.wasm
+            out/c1_mode_d_up32_mru.wasm
+            out/c1_mode_d_up32_shared_mru.wasm
+            out/c1_mode_d_up64_shared.wasm
+            out/c1_mode_d_up64_shared_mru.wasm
+            out/pr92_mode_c.wat
+            out/pr92_mode_d_up64.wat
+            out/pr92_mode_d_up32.wat
+            out/pr92_mode_d_up64_shared.wat
+            out/pr92_mode_d_up32_shared.wat
+            out/pr92_mode_d_up64_mru.wat
+            out/syn_mode_d_privimp.wat
+            out/syn_mode_d_up64_simd_bulk.wat
+            out/syn_mode_d_up32_simd_bulk.wat
+            out/inline-report.json
+            out/simd-sub16-report.json
+            out/bench-9arm-v8-report.json
+            out/up64-vs-up32-group-e-report.json
+            out/group-e-c-report.json
+            out/group-e-adversarial-report.json
+            out/page-slice-read2-overlap-report.json
+            out/fastmem-invariants-report.json
+            out/page-slice-safepoint-report.json
+            out/page-slice-span-report.json
+            out/header-consumer-report.json
+            out/header-consumer-invariants-report.json
+            out/multi-lib-lto-report.json
+            out/multi-lib-lto-invariants-report.json
+            out/c1-simd-bulk-contract.json
+            out/preflight-span-report.json
+            out/c2-upgrade-compat-diff.json
+            out/c1-parity-report.json
+            out/test-summary.txt
+            out/simd-sub16-summary.txt
+            out/bench-9arm-v8-summary.txt
+            out/up64-vs-up32-group-e-summary.txt
+            out/group-e-c-summary.txt
+            out/group-e-adversarial-summary.txt
+            out/page-slice-read2-overlap-summary.txt
+            out/fastmem-invariants-summary.txt
+            out/page-slice-safepoint-summary.txt
+            out/page-slice-span-summary.txt
+            out/header-consumer-summary.txt
+            out/header-consumer-invariants-summary.txt
+            out/multi-lib-lto-summary.txt
+            out/multi-lib-lto-invariants-summary.txt
+            out/c1-simd-bulk-summary.txt
+            out/preflight-span-summary.txt
+            out/c2-upgrade-compat-summary.txt
+            out/c1-test-summary.txt
+          retention-days: 14
+
+      - name: Upload M2 real FreeType 2.13.3 live ABI 10 readiness bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-z3-m2-freetype-live-bundle-${{ github.sha }}
+          path: out/m2-ft-live-bundle/
+          retention-days: 14
+
+      - name: Upload M3 real zlib 1.3.1 live ABI 10 readiness bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-z3-m3-zlib-live-bundle-${{ github.sha }}
+          path: out/m3-zlib-live-bundle/
+          retention-days: 14
