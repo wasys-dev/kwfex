@@ -39,9 +39,11 @@ extern "C" {
  * int32 source-minus-destination x/y offsets in two's complement. */
 #define KWFEX_KDF_FLAG_SELF_COPY     UINT32_C(1)
 
-/* BITBLT only: disjoint, equally sized 8888 surfaces, 1:1 SRCCOPY.
+/* BITBLT (SRCCOPY) or ALPHABLEND: disjoint, equally sized 8888 surfaces,
+ * 1:1 source and destination rectangles.
  * reserved[0..1] contain signed source-minus-destination x/y offsets;
- * at least one must be nonzero. Mutually exclusive with SELF_COPY. */
+ * at least one must be nonzero. Mutually exclusive with SELF_COPY. For
+ * ALPHABLEND rop is zero, alpha_fmt is 0 or 1, const_alpha is 0..255. */
 #define KWFEX_KDF_FLAG_SOURCE_OFFSET  UINT32_C(2)
 
 /* 128 B: LP64-neutral driver-level dispatch request (zero raw pointers). */

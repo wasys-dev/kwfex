@@ -598,28 +598,36 @@ static unsigned char offset_dst_original[SURFACE_PAGES * PAGE_BYTES];
 
 static int exercise_source_offset(unsigned char *scratch)
 {
-    for (int direction = 0; direction < 2; ++direction) {
-        const int32_t dx = direction == 0 ? 4 : -4;
-        const int32_t dy = direction == 0 ? 4 : -4;
+    for (int direction = 0; direction < 4; ++direction) {
+        const int blend = direction >= 2;
+        const int32_t dx = (direction & 1) ? -4 : 4;
+        const int32_t dy = blend ? -dx : dx;
         unsigned char *dst = guarded_pages(SURFACE_PAGES, 0);
         unsigned char *src = guarded_pages(SURFACE_PAGES, 0);
         unsigned char *request_pages = guarded_pages(2, 0);
         if (!dst || !src || !request_pages) return 50;
         fill_region(dst, direction == 0 ? 0x12345u : 0x54321u);
         fill_region(src, direction == 0 ? 0x98765u : 0x56789u);
+        if (blend) {
+            /* Keep both surfaces opaque but vary RGB with each pixel so
+             * sampling at the destination origin cannot pass this test. */
+            for (size_t i = SURFACE_PAD + 3; i < SURFACE_PAD + STRIDE * HEIGHT; i += 4)
+                dst[i] = src[i] = 255;
+        }
         memcpy(offset_dst_original, dst, sizeof(offset_dst_original));
         memcpy(offset_src_original, src, sizeof(offset_src_original));
 
         kwfex_dibdrv_drv_req_v1 wire = {0};
         wire.magic = KWFEX_DIBDRV_DRV_MAGIC;
         wire.version = KWFEX_DIBDRV_DRV_VERSION;
-        wire.op = KWFEX_KDF_OP_BITBLT;
+        wire.op = blend ? KWFEX_KDF_OP_ALPHABLEND : KWFEX_KDF_OP_BITBLT;
         wire.flags = KWFEX_KDF_FLAG_SOURCE_OFFSET;
         wire.dst_va = (uintptr_t)(dst + SURFACE_PAD);
         wire.src_va = (uintptr_t)(src + SURFACE_PAD);
         wire.w = WIDTH; wire.h = HEIGHT; wire.stride = STRIDE;
         wire.l = SELF_LEFT; wire.t = SELF_TOP; wire.r = SELF_RIGHT; wire.b = SELF_BOTTOM;
-        wire.rop = SRCCOPY_ROP;
+        if (blend) wire.const_alpha = BLEND_ALPHA;
+        else wire.rop = SRCCOPY_ROP;
         wire.reserved[0] = (uint32_t)dx;
         wire.reserved[1] = (uint32_t)dy;
         unsigned char *req_bytes = request_pages + PAGE_BYTES - sizeof(wire) / 2;
@@ -646,9 +654,9 @@ static int exercise_source_offset(unsigned char *scratch)
                 int y = offset / STRIDE, x_byte = offset % STRIDE;
                 if (y >= SELF_TOP && y < SELF_BOTTOM && x_byte >= SELF_LEFT * 4 && x_byte < SELF_RIGHT * 4) {
                     size_t from = (size_t)(SURFACE_PAD + (y + dy) * STRIDE + x_byte + dx * 4);
-                    expected = offset_src_original[from];
-                    /* Count changed 32-bit pixels, not individual bytes. */
-                    if (!(x_byte & 3) && memcmp(offset_src_original + from, offset_dst_original + i, 4)) ++changed;
+                    expected = blend ? (unsigned char)((offset_src_original[from] * BLEND_ALPHA +
+                        (unsigned)expected * (255 - BLEND_ALPHA) + 127) / 255) : offset_src_original[from];
+                    if ((x_byte & 3) == 3 && memcmp(dst + i - 3, offset_dst_original + i - 3, 4)) ++changed;
                 }
             }
             if (dst[i] != expected) {

@@ -76,9 +76,11 @@ function validKdf1(dv, flags = dv.getUint32(12, true)) {
     for (let i = 74; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
     return true;
   }
-  if ((flags !== KDF1_FLAG_SELF_COPY && flags !== KDF1_FLAG_SOURCE_OFFSET) || op !== KDF1_OPS.BITBLT ||
-      dv.getUint32(60, true) !== 0x00cc0020 || dv.getUint32(64, true) !== 0 ||
-      dv.getUint32(68, true) !== 0 || dv.getUint16(72, true) !== 0 ||
+  const blend = flags === KDF1_FLAG_SOURCE_OFFSET && op === KDF1_OPS.ALPHABLEND;
+  if ((flags !== KDF1_FLAG_SELF_COPY && flags !== KDF1_FLAG_SOURCE_OFFSET) ||
+      (!blend && op !== KDF1_OPS.BITBLT) ||
+      dv.getUint32(60, true) !== (blend ? 0 : 0x00cc0020) || dv.getUint32(64, true) !== 0 ||
+      dv.getUint32(68, true) !== 0 || (blend ? dv.getUint8(73) > 1 : dv.getUint16(72, true) !== 0) ||
       dv.getUint16(74, true) !== 0) return false;
   for (let i = 84; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
   const dst = dv.getBigUint64(16, true), src = dv.getBigUint64(24, true);
@@ -364,24 +366,26 @@ export function createKdf1DriverBridge({
     };
     const flags = dv.getUint32(12, true);
     if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET) {
-      current.copyCheck = {
+      current.planCheck = {
         l: dv.getInt32(44, true), t: dv.getInt32(48, true),
         r: dv.getInt32(52, true), b: dv.getInt32(56, true),
         offsetX: dv.getInt32(76, true), offsetY: dv.getInt32(80, true),
         sourceOffset: flags === KDF1_FLAG_SOURCE_OFFSET,
+        blend: current.op === KDF1_OPS.ALPHABLEND,
+        constAlpha: dv.getUint8(72), alphaFormat: dv.getUint8(73),
         plan: null, invalid: false,
       };
     }
     return current;
   };
 
-  const finishCheckedCopy = () => {
-    const copy = binding.copyCheck;
-    if (copy.invalid || !copy.plan) return recordStatus(2);
+  const finishCheckedPlan = () => {
+    const check = binding.planCheck;
+    if (check.invalid || !check.plan) return recordStatus(2);
     stats.kpf1Commits++;
     inCommit = true;
     try {
-      return recordStatus(commitHandler(copy.plan.rq, copy.plan.rcs, copy.plan.n) | 0);
+      return recordStatus(commitHandler(check.plan.rq, check.plan.rcs, check.plan.n) | 0);
     } finally {
       inCommit = false;
     }
@@ -391,7 +395,7 @@ export function createKdf1DriverBridge({
     const reject = (pointer = false) => {
       stats.rejectedKpf1Requests++;
       if (pointer) stats.mem0PointerEscapes++;
-      if (binding?.copyCheck) binding.copyCheck.invalid = true;
+      if (binding?.planCheck) binding.planCheck.invalid = true;
       return 2; // KWFEX_DIB_ST_EINVAL
     };
     // The driver is resident and its private structs are reused. Only a
@@ -431,16 +435,19 @@ export function createKdf1DriverBridge({
     if (!matchesSurface(rdv, 64, current) || (!solid && !matchesSurface(rdv, 128, current)) ||
         (solid && !allZero(rdv, 128, 192))) return reject();
     const rcs = mem.slice(rcOff, rcOff + n * 16);
-    if (current.copyCheck) {
-      const check = current.copyCheck;
+    if (current.planCheck) {
+      const check = current.planCheck;
       const rect = new DataView(rcs.buffer, rcs.byteOffset, rcs.byteLength);
-      if (check.plan || !copy || n !== 1 || (dstVa === srcVa) !== !check.sourceOffset ||
+      if (check.plan || (check.blend ? !blend : !copy) || n !== 1 || (dstVa === srcVa) !== !check.sourceOffset ||
           (check.sourceOffset && rdv.getUint32(52, true) !== 0) ||
           rdv.getInt32(20, true) !== check.offsetX || rdv.getInt32(24, true) !== check.offsetY ||
-          rdv.getInt32(28, true) !== 13 || rect.getInt32(0, true) !== check.l ||
+          (check.blend ? (rdv.getInt32(28, true) !== 0 || rdv.getUint8(48) !== 0 ||
+            rdv.getUint8(49) !== 0 || rdv.getUint8(50) !== check.constAlpha ||
+            rdv.getUint8(51) !== check.alphaFormat) : rdv.getInt32(28, true) !== 13) ||
+          rect.getInt32(0, true) !== check.l ||
           rect.getInt32(4, true) !== check.t || rect.getInt32(8, true) !== check.r ||
           rect.getInt32(12, true) !== check.b) return reject();
-      // The driver must finish with exactly one verified copy plan before
+      // The driver must finish with exactly one verified plan before
       // any pixel provider can run. A second callback invalidates it.
       check.plan = { rq, rcs, n };
       return 0;
@@ -511,11 +518,11 @@ export function createKdf1DriverBridge({
       // used after the call, since a provider may grow it during a callback.
       binding = bindRequest(dv, decoded);
       stats.dispatches++;
-      if (binding.copyCheck) {
-        // Validate the complete Wine copy plan before calling the pixel provider.
+      if (binding.planCheck) {
+        // Validate the complete Wine plan before calling the pixel provider.
         const rc = ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0;
         if (rc !== 0) return recordStatus(rc);
-        return finishCheckedCopy();
+        return finishCheckedPlan();
       }
       return recordStatus(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0);
     } finally {
@@ -572,9 +579,9 @@ export function createKdf1DriverBridge({
         binding = bindRequest(new DataView(entry.snapshot.buffer), entry.info);
         const status = acceptKpf1(slot, slot + KPF1_BYTES, n);
         if (status !== 0) return recordStatus(status);
-        if (binding.copyCheck) {
-          const copyStatus = finishCheckedCopy();
-          if (copyStatus !== 0) return copyStatus;
+        if (binding.planCheck) {
+          const planStatus = finishCheckedPlan();
+          if (planStatus !== 0) return planStatus;
         }
       }
       return recordStatus(0);

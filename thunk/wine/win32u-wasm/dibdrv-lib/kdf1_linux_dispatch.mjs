@@ -84,11 +84,14 @@ function intersects(a, n, b, m) {
 // Validate the whole private snapshot before invoking the driver even once.
 function validateBlendBatch(requests, scratch) {
   const first = requests[0];
+  const dx = first.offsetX ?? 0, dy = first.offsetY ?? 0;
+  const validClip = (clip) => clip.l >= 0 && clip.t >= 0 && clip.r > clip.l && clip.b > clip.t &&
+    clip.r <= first.w && clip.b <= first.h && clip.l + dx >= 0 && clip.t + dy >= 0 &&
+    clip.r + dx <= first.w && clip.b + dy <= first.h;
   if (first.driverOp !== KDF1_OPS.ALPHABLEND || !first.dstVa || !first.srcVa ||
       first.w <= 0 || first.h <= 0 || first.stride <= 0 || (first.stride & 3) !== 0 ||
       BigInt(first.w) * 4n > BigInt(first.stride) ||
-      first.l < 0 || first.t < 0 || first.r <= first.l || first.b <= first.t ||
-      first.r > first.w || first.b > first.h || first.alphaFormat > 1) {
+      !validClip(first) || first.alphaFormat > 1) {
     throw new InvalidRequest("KDF1_LIVE_BATCH_CONTRACT");
   }
   const span = BigInt(first.h) * BigInt(first.stride);
@@ -101,8 +104,8 @@ function validateBlendBatch(requests, scratch) {
   for (let i = 1; i < requests.length; ++i) {
     const clip = requests[i];
     if (BLEND_FIELDS.some((field) => clip[field] !== first[field]) ||
-        clip.l < 0 || clip.t < 0 || clip.r <= clip.l || clip.b <= clip.t ||
-        clip.r > first.w || clip.b > first.h) {
+        clip.sourceOffset !== first.sourceOffset || (clip.offsetX ?? 0) !== dx || (clip.offsetY ?? 0) !== dy ||
+        !validClip(clip)) {
       throw new InvalidRequest("KDF1_LIVE_BATCH_MISMATCH");
     }
   }
@@ -113,9 +116,12 @@ function validateBlendPlan(plan, request) {
   if (plan.op !== 3 || plan.rects.length === 0 || plan.dst.base !== request.dstVa || !plan.src || plan.src.base !== request.srcVa ||
       plan.dst.width !== request.w || plan.dst.height !== request.h || plan.dst.stride !== request.stride ||
       plan.src.width !== request.w || plan.src.height !== request.h || plan.src.stride !== request.stride ||
-      plan.dx !== 0 || plan.dy !== 0 || dv.getUint8(48) !== 0 || dv.getUint8(49) !== 0 ||
+      plan.dx !== (request.offsetX ?? 0) || plan.dy !== (request.offsetY ?? 0) ||
+      (request.sourceOffset && dv.getUint32(52, true) !== 0) ||
+      dv.getUint8(48) !== 0 || dv.getUint8(49) !== 0 ||
       dv.getUint8(50) !== request.constAlpha || dv.getUint8(51) !== request.alphaFormat ||
-      plan.rects.some(({ l, t, r, b }) => l < request.l || t < request.t || r > request.r || b > request.b)) {
+      plan.rects.some(({ l, t, r, b }) => l < request.l || t < request.t || r > request.r || b > request.b ||
+        l + plan.dx < 0 || t + plan.dy < 0 || r + plan.dx > request.w || b + plan.dy > request.h)) {
     throw new Error("KDF1_LIVE_BATCH_PLAN");
   }
 }
@@ -163,7 +169,7 @@ function mergeDisjointBlendPlans(plans, ctx) {
   const rects = [];
   let count = 0;
   for (const plan of plans) {
-    if (plan.op !== 3 || !plan.src || plan.dx !== 0 || plan.dy !== 0 ||
+    if (plan.op !== 3 || !plan.src || plan.dx !== first.dx || plan.dy !== first.dy ||
         plan.rects.length !== plan.numRects || plan.reqBytes.length !== first.reqBytes.length ||
         count + plan.numRects > MAX_KPF1_RECTS) return null;
     // Only num_rects may differ. rects_va is zero in every decoded plan.
