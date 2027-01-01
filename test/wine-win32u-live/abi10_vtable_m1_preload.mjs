@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Node --import preload binding Wine 11.0 M1 `primitive_funcs` vtable requests
+ * (`funcs_8888.{solid_rects, copy_rect, blend_rects}`, magic "KPF1" 192 B,
+ * matching H3 #111 `kwfex_dibdrv_prim_contract_v1.h`) onto C2 #118 unmodified
+ * ABI 10 UP64 kernel (18316168022) via multi-memory C2 `mem1` page-slice Wasm!
+ *
+ * Uses zero-alloc cached DataViews, cached readC2Layout(), cached
+ * external_stage_v1(), and lazy faultKeyOf() so small 64x64 rects avoid
+ * redundant Wasm boundary crossings and heap allocations.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import {
+  KWFEX_WINE_BLEND_ERR_GUEST_FAULT,
+  KWFEX_WINE_BLEND_ERR_INVALID_ARG,
+  KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED,
+  KWFEX_WINE_BLEND_OK,
+  toIndex,
+  u64,
+} from "./abi10_inline_d_bridge.mjs";
+import { createMultiOpResidentDispatcher } from "./abi10_multiop_dispatcher.mjs";
+
+const KWFEX_WINE_C2_VTABLE_MAGIC_A0 = 0x575654424c383838n; /* "WVTBL888" */
+const KWFEX_DIBDRV_PRIM_MAGIC = 0x4b504631; /* "KPF1" */
+const KWFEX_DIBDRV_PRIM_VERSION = 1;
+const KWFEX_DIBDRV_PRIM_MAX_RECTS = 256;
+const KWFEX_DIB_OP_SOLID_RECTS = 1;
+const KWFEX_DIB_OP_COPY_RECT = 2;
+const KWFEX_DIB_OP_BLEND_RECTS = 3;
+const KWFEX_DIB_FLAG_OVERLAP = 2;
+
+const h3Dir = process.env.KWFEX_WINE_H3_DIR ? resolve(process.env.KWFEX_WINE_H3_DIR) : null;
+const statsOut = process.env.KWFEX_WINE_STATS_OUT ? resolve(process.env.KWFEX_WINE_STATS_OUT) : null;
+const profile = process.env.KWFEX_WINE_PROFILE || "up64";
+assert.ok(h3Dir, "KWFEX_WINE_H3_DIR is required");
+
+const wasmFile = `kwfex_wine_dib_multi_z3e_v128_${profile}_c2.wasm`;
+const disp = createMultiOpResidentDispatcher({
+  moduleBytes: readFileSync(resolve(h3Dir, wasmFile)),
+  profile,
+  preferSimd: true,
+});
+
+const trace = {
+  pixelStagingBytes: 0,
+  metadataCopyBytes: 0,
+  pageFaultUnwinds: 0,
+  sameRipRestarts: 0,
+  x86FallbackCalls: 0,
+  totalDispatchMs: 0,
+  pendingFaultKeys: new Set(),
+  autoSplitOnFirstBlend: false,
+  processInitSnapshot: null,
+  zeroAllocReads: 0,
+  pendingFaultFastSkips: 0,
+  stagePtrLookups: 0,
+  stagePtrCached: 0,
+  slotCommits: { solid_rects: 0, copy_rect_disjoint: 0, copy_rect_overlap: 0, blend_rects: 0 },
+  copyRectSizes: {},
+};
+
+let cachedStageKernel = null;
+let cachedStageBuf = null;
+let cachedStagePtrU64 = 0n;
+let cachedStageIdx = -1;
+let cachedReqView = null;
+let cachedRectsView = null;
+
+function readGuestView(kernel, memory, cpu, va, len) {
+  if (len === 0) return { ok: true, dv: null };
+  const curBuf = memory.buffer;
+  let stagePtrU64;
+  let start;
+  if (kernel === cachedStageKernel && curBuf === cachedStageBuf && cachedStageIdx >= 0) {
+    stagePtrU64 = cachedStagePtrU64;
+    start = cachedStageIdx;
+    trace.stagePtrCached++;
+  } else {
+    stagePtrU64 = u64(kernel.kwfex_gva_external_stage_v1());
+    start = toIndex(stagePtrU64, "external stage");
+    cachedStageKernel = kernel;
+    cachedStageBuf = curBuf;
+    cachedStagePtrU64 = stagePtrU64;
+    cachedStageIdx = start;
+    cachedReqView = null;
+    cachedRectsView = null;
+    trace.stagePtrLookups++;
+  }
+  const st = kernel.kwfex_gva_copy_from_v1(cpu, u64(va), len >>> 0, stagePtrU64) >>> 0;
+  if (st !== 0) return { ok: false, status: st };
+  trace.metadataCopyBytes += len >>> 0;
+  trace.zeroAllocReads++;
+  if (len === 192) {
+    if (!cachedReqView) cachedReqView = new DataView(curBuf, start, 192);
+    return { ok: true, dv: cachedReqView };
+  }
+  if (len === 16) {
+    if (!cachedRectsView) cachedRectsView = new DataView(curBuf, start, 16);
+    return { ok: true, dv: cachedRectsView };
+  }
+  return { ok: true, dv: new DataView(curBuf, start, len) };
+}
+
+function decodeSurface(dv, off) {
+  return {
+    bitsVa: dv.getBigUint64(off + 0, true),
+    width: dv.getInt32(off + 16, true),
+    height: dv.getInt32(off + 20, true),
+    stride: dv.getInt32(off + 24, true),
+    bitCount: dv.getUint32(off + 28, true),
+    compression: dv.getUint32(off + 32, true),
+    fmtId: dv.getUint16(off + 58, true),
+  };
+}
+
+function decodePrimReq(dv) {
+  return {
+    magic: dv.getUint32(0, true),
+    version: dv.getUint32(4, true),
+    op: dv.getUint32(8, true),
+    fmtId: dv.getUint16(12, true),
+    numRects: dv.getUint32(16, true),
+    offsetX: dv.getInt32(20, true),
+    offsetY: dv.getInt32(24, true),
+    rop2: dv.getInt32(28, true),
+    rectsVa: dv.getBigUint64(32, true),
+    andMask: dv.getUint32(40, true),
+    xorMask: dv.getUint32(44, true),
+    blendOp: dv.getUint8(48),
+    blendFlags: dv.getUint8(49),
+    constAlpha: dv.getUint8(50),
+    alphaFmt: dv.getUint8(51),
+    flags: dv.getUint32(52, true),
+    dst: decodeSurface(dv, 64),
+    src: decodeSurface(dv, 128),
+  };
+}
+
+function rowStartVa(surf, x, y) {
+  return BigInt.asUintN(64, surf.bitsVa + BigInt(y) * BigInt(surf.stride) + BigInt(x) * 4n);
+}
+
+function triggerCowFaultForRects(kernel, cpu, req, rdv) {
+  let lastDstPage = -1n;
+  let lastSrcPage = -1n;
+  for (let i = 0; i < req.numRects; i++) {
+    const l = rdv.getInt32(i * 16 + 0, true);
+    const t = rdv.getInt32(i * 16 + 4, true);
+    const ri = rdv.getInt32(i * 16 + 8, true);
+    const b = rdv.getInt32(i * 16 + 12, true);
+    const w = ri - l;
+    const h = b - t;
+    if (w <= 0 || h <= 0) continue;
+    const rowBytes = BigInt(w * 4);
+    for (let y = 0; y < h; y++) {
+      const dstVa = rowStartVa(req.dst, l, t + y);
+      for (let p = dstVa >> 12n; p <= (dstVa + rowBytes - 1n) >> 12n; p++) {
+        if (p === lastDstPage) continue;
+        lastDstPage = p;
+        const probeVa = p === (dstVa >> 12n) ? dstVa : (p << 12n);
+        if ((kernel.kwfex_gva_check_write_v1(cpu, probeVa, 1) >>> 0) !== 0) return;
+      }
+      if (req.op !== KWFEX_DIB_OP_SOLID_RECTS && req.src.bitsVa !== 0n) {
+        const srcVa = rowStartVa(req.src, l + req.offsetX, t + y + req.offsetY);
+        for (let p = srcVa >> 12n; p <= (srcVa + rowBytes - 1n) >> 12n; p++) {
+          if (p === lastSrcPage) continue;
+          lastSrcPage = p;
+          const probeVa = p === (srcVa >> 12n) ? srcVa : (p << 12n);
+          kernel.kwfex_gva_load_u8_v1(cpu, probeVa);
+          if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return;
+        }
+      }
+    }
+  }
+}
+
+function resetCountersOnly(curMetaBytes) {
+  disp.resetStats();
+  trace.pixelStagingBytes = 0;
+  trace.metadataCopyBytes = curMetaBytes;
+  trace.pageFaultUnwinds = 0;
+  trace.sameRipRestarts = 0;
+  trace.totalDispatchMs = 0;
+  trace.zeroAllocReads = curMetaBytes > 0 ? 2 : 0;
+  trace.pendingFaultFastSkips = 0;
+  trace.stagePtrLookups = 0;
+  trace.stagePtrCached = curMetaBytes > 0 ? 2 : 0;
+  trace.slotCommits = { solid_rects: 0, copy_rect_disjoint: 0, copy_rect_overlap: 0, blend_rects: 0 };
+  trace.copyRectSizes = {};
+}
+
+function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
+  void op; void a2; void a3; void a4; void a5; void resultVa;
+  if (u64(a0) !== KWFEX_WINE_C2_VTABLE_MAGIC_A0) {
+    return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
+  }
+  const t0 = performance.now();
+  const reqRes = readGuestView(kernel, memory, cpu, a1, 192);
+  if (!reqRes.ok) {
+    if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) trace.pageFaultUnwinds++;
+    return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+  }
+  const req = decodePrimReq(reqRes.dv);
+  if (req.magic !== KWFEX_DIBDRV_PRIM_MAGIC || req.version !== KWFEX_DIBDRV_PRIM_VERSION || req.numRects > KWFEX_DIBDRV_PRIM_MAX_RECTS) {
+    return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
+  }
+  const rectsRes = readGuestView(kernel, memory, cpu, req.rectsVa, req.numRects * 16);
+  if (!rectsRes.ok) {
+    if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) trace.pageFaultUnwinds++;
+    return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+  }
+  const rdv = rectsRes.dv;
+
+  if (trace.autoSplitOnFirstBlend && req.op === KWFEX_DIB_OP_SOLID_RECTS && req.dst.width === 64 && req.dst.height === 64) {
+    // Isolate per-process user32/win32u 32x32 cursor/icon DIB init calls before
+    // the first probe PatBlt(solid_rects) into processInitSnapshot!
+    const curMetaBytes = 192 + req.numRects * 16;
+    const initStats = disp.getStats();
+    trace.processInitSnapshot = {
+      ...initStats,
+      slotCommits: { ...trace.slotCommits },
+      copyRectSizes: { ...trace.copyRectSizes },
+      copyAccounting: {
+        policy: "PROTON-COUNTERS-1231-2037",
+        pixelStagingBytes: trace.pixelStagingBytes,
+        metadataCopyBytes: Math.max(0, trace.metadataCopyBytes - curMetaBytes),
+        totalHostCopiedBytes: trace.pixelStagingBytes + Math.max(0, trace.metadataCopyBytes - curMetaBytes),
+        source: "measured_copy_from_v1",
+      },
+    };
+    resetCountersOnly(curMetaBytes);
+    trace.autoSplitOnFirstBlend = false;
+  }
+
+  let faultKey = null;
+  let isRestart = false;
+  if (trace.pendingFaultKeys.size > 0) {
+    faultKey = `${u64(a1).toString(16)}:${req.op}:${req.dst.bitsVa.toString(16)}`;
+    isRestart = trace.pendingFaultKeys.has(faultKey);
+  } else {
+    trace.pendingFaultFastSkips++;
+  }
+  const getFaultKey = () => {
+    if (faultKey === null) faultKey = `${u64(a1).toString(16)}:${req.op}:${req.dst.bitsVa.toString(16)}`;
+    return faultKey;
+  };
+
+  let finalStatus = KWFEX_WINE_BLEND_OK;
+  if (req.op === KWFEX_DIB_OP_SOLID_RECTS) {
+    const r = disp.dispatchOp({
+      kernel, memory, cpu, opId: 7,
+      args: [u64(req.dst.bitsVa), req.dst.stride | 0, u64(req.rectsVa), req.numRects | 0, req.andMask >>> 0, req.xorMask >>> 0],
+    });
+    if (r.requiredPageFault) {
+      trace.pageFaultUnwinds++;
+      trace.pendingFaultKeys.add(getFaultKey());
+      trace.totalDispatchMs += performance.now() - t0;
+      return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+    }
+    if (r.status === -5 || r.status === -6 || r.status === -1) {
+      triggerCowFaultForRects(kernel, cpu, req, rdv);
+      if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+        trace.pageFaultUnwinds++;
+        trace.pendingFaultKeys.add(getFaultKey());
+      }
+      trace.totalDispatchMs += performance.now() - t0;
+      return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+    }
+    finalStatus = r.status;
+    if (finalStatus === KWFEX_WINE_BLEND_OK) trace.slotCommits.solid_rects++;
+  } else if (req.op === KWFEX_DIB_OP_COPY_RECT || req.op === KWFEX_DIB_OP_BLEND_RECTS) {
+    for (let i = 0; i < req.numRects; i++) {
+      const l = rdv.getInt32(i * 16 + 0, true);
+      const t = rdv.getInt32(i * 16 + 4, true);
+      const ri = rdv.getInt32(i * 16 + 8, true);
+      const b = rdv.getInt32(i * 16 + 12, true);
+      const w = ri - l;
+      const h = b - t;
+      if (w <= 0 || h <= 0) continue;
+      const dVa = rowStartVa(req.dst, l, t);
+      const sVa = rowStartVa(req.src, l + req.offsetX, t + req.offsetY);
+      let opId;
+      let args;
+      if (req.op === KWFEX_DIB_OP_COPY_RECT) {
+        const isOverlap = (req.flags & KWFEX_DIB_FLAG_OVERLAP) !== 0 || req.dst.bitsVa === req.src.bitsVa;
+        opId = isOverlap ? 18 : 4;
+        args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0];
+      } else {
+        opId = 1;
+        args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.constAlpha & 0xff, req.alphaFmt & 0xff, req.src.compression >>> 0];
+      }
+      const r = disp.dispatchOp({ kernel, memory, cpu, opId, args });
+      if (r.requiredPageFault) {
+        trace.pageFaultUnwinds++;
+        trace.pendingFaultKeys.add(getFaultKey());
+        trace.totalDispatchMs += performance.now() - t0;
+        return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+      }
+      if (r.status === -5 || r.status === -6 || r.status === -1) {
+        triggerCowFaultForRects(kernel, cpu, req, rdv);
+        if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+          trace.pageFaultUnwinds++;
+          trace.pendingFaultKeys.add(getFaultKey());
+        }
+        trace.totalDispatchMs += performance.now() - t0;
+        return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+      }
+      if (r.status !== KWFEX_WINE_BLEND_OK) {
+        finalStatus = r.status;
+        break;
+      }
+      if (opId === 4) {
+        trace.slotCommits.copy_rect_disjoint++;
+        const sk = `${w}x${h}`;
+        trace.copyRectSizes[sk] = (trace.copyRectSizes[sk] ?? 0) + 1;
+      } else if (opId === 18) {
+        trace.slotCommits.copy_rect_overlap++;
+      } else {
+        trace.slotCommits.blend_rects++;
+      }
+    }
+  } else {
+    trace.totalDispatchMs += performance.now() - t0;
+    return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
+  }
+
+  if (finalStatus === KWFEX_WINE_BLEND_OK && isRestart) {
+    trace.sameRipRestarts++;
+    trace.pendingFaultKeys.delete(getFaultKey());
+  }
+  trace.totalDispatchMs += performance.now() - t0;
+  return BigInt(finalStatus >>> 0);
+}
+
+function buildReport(label) {
+  const ds = disp.getStats();
+  return {
+    ...ds,
+    schema: "z2.abi10.vtable_m1.stats.v1",
+    label,
+    wasmFile,
+    contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)",
+    m1LiveRoute: "multi_mem_c2_mem1_page_slice",
+    slotCommits: { ...trace.slotCommits },
+    copyRectSizes: { ...trace.copyRectSizes },
+    copyAccounting: {
+      policy: "PROTON-COUNTERS-1231-2037",
+      pixelStagingBytes: trace.pixelStagingBytes,
+      metadataCopyBytes: trace.metadataCopyBytes,
+      totalHostCopiedBytes: trace.pixelStagingBytes + trace.metadataCopyBytes,
+      source: "measured_copy_from_v1",
+    },
+    hostOverhead: {
+      ...ds.hostOverhead,
+      zeroAllocReads: trace.zeroAllocReads,
+      pendingFaultFastSkips: trace.pendingFaultFastSkips,
+      stagePtrLookups: trace.stagePtrLookups,
+      stagePtrCached: trace.stagePtrCached,
+    },
+    pageFaultUnwinds: trace.pageFaultUnwinds,
+    sameRipRestarts: trace.sameRipRestarts,
+    x86FallbackCalls: trace.x86FallbackCalls,
+    totalDispatchMs: Number(trace.totalDispatchMs.toFixed(4)),
+    processInitStats: trace.processInitSnapshot,
+  };
+}
+
+globalThis.__kwfexFastmemHost = {
+  dispatch,
+  setAutoSplitOnFirstBlend: (v) => { trace.autoSplitOnFirstBlend = Boolean(v); },
+  snapshotAndReset: (label, path) => {
+    if (!path) return;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(buildReport(label), null, 2)}\n`);
+    resetCountersOnly(0);
+    trace.pendingFaultKeys.clear();
+    trace.autoSplitOnFirstBlend = false;
+    trace.processInitSnapshot = null;
+  },
+};
+
+process.on("exit", () => {
+  if (!statsOut) return;
+  mkdirSync(dirname(statsOut), { recursive: true });
+  writeFileSync(statsOut, `${JSON.stringify(buildReport("vtable_m1"), null, 2)}\n`);
+});
