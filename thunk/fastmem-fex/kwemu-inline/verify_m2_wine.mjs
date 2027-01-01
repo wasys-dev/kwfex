@@ -13,6 +13,8 @@ for (const arm of ['stock', 'thunk']) {
     return JSON.parse(records[0][1]);
   };
   const result = read(/KWFEX_FT_WINE (\{.*\})/g);
+  assert.deepEqual(result.libraryVersion, [2, 13, 3]);
+  assert([0, 1, 2].includes(result.engine));
   assert.match(result.version, /^[a-f0-9]{8}$/);
   assert.notEqual(result.version, '00000000');
   assert.deepEqual(result.heights, [-2147483648, -65536, -65535, -65534, -256, -32, -1, 0,
@@ -28,6 +30,10 @@ for (const arm of ['stock', 'thunk']) {
   assert(result.renderPpem > 1 && result.renderPpem < 48);
   assert(Number.isInteger(result.ink) && result.ink > 0);
   assert.match(result.pixelHash, /^[a-f0-9]{16}$/);
+  assert.match(result.wineGrayHash, /^[a-f0-9]{16}$/);
+  assert(Number.isSafeInteger(result.wineGrayBytes) && result.wineGrayBytes > 0);
+  assert(Number.isSafeInteger(result.wineGrayInk) && result.wineGrayInk > 0 &&
+    result.wineGrayInk < result.wineGrayBytes);
   if (arm === 'stock') {
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_HOST_SUMMARY/);
     reference = result;
@@ -39,8 +45,12 @@ for (const arm of ['stock', 'thunk']) {
   assert.deepEqual([h.libraryCreates, h.libraryReleases, h.unloadedViews, h.sizeUpdates,
     h.renderedChars, h.residentInstanceCreates, h.sfntTableSnapshots], [1, 1, 1, 1, 1, 1, 1]);
   assert.equal(h.rejected, h.restartAttempts);
+  assert.equal(h.libraryInfoQueries, 1);
+  assert.deepEqual([h.outlineChars, h.outlineBitmaps, h.outlineBitmapBytes],
+    [1, 1, result.wineGrayBytes]);
+  assert(h.outlineStagedReadBytes > result.wineGrayBytes);
   assert.equal(h.restartAttempts, h.resumedAttempts);
   assert.equal(h.completed + h.rejected, h.dispatches);
-  console.log(JSON.stringify({scope: 'UP64 Wine win32u font sizing subset', halts: 2, result,
+  console.log(JSON.stringify({scope: 'UP64 Wine win32u font sizing and grayscale subset', halts: 2, result,
     sfntTableSnapshots: h.sfntTableSnapshots, resumedFaults: h.resumedAttempts}));
 }

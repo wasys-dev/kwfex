@@ -56,14 +56,18 @@ signatures = (
     b"static inline FT_Fixed get_font_version( FT_Face ft_face )",
     b"static inline USHORT get_fixed_windescent(USHORT windescent)",
     b"static int calc_ppem_for_height(FT_Face ft_face, int height)",
+    b"static inline BYTE get_max_level( UINT format )",
+    b"static DWORD get_antialias_glyph_bitmap( FT_GlyphSlot glyph, FT_BBox bbox, UINT format,",
 )
 functions = []
 for signature in signatures:
-    marker = signature + b"\n{"
-    if src.count(marker) != 1:
+    if src.count(signature) != 1:
         raise SystemExit("unexpected Wine function definition: " + signature.decode())
-    start = src.index(marker)
-    end = src.index(b"\n}", start) + len(b"\n}")
+    start = src.index(signature)
+    body = src.index(b"\n{", start)
+    if body - start > 512:
+        raise SystemExit("unexpected Wine function signature: " + signature.decode())
+    end = src.index(b"\n}", body) + len(b"\n}")
     functions.append(src[start:end])
 origin = b"\n/* Generated from wine-mirror/wine " + sys.argv[3].encode() + b" dlls/win32u/freetype.c. */\n"
 pathlib.Path(sys.argv[2]).write_bytes(license_header + origin + b"\n" + b"\n\n".join(functions) + b"\n")
@@ -78,7 +82,8 @@ for lib in "$dso/stock/libfreetype.so.6" "$dso/thunk/libfreetype.so.6"; do
   [[ $soname == libfreetype.so.6 ]] || { echo "unexpected SONAME: $lib" >&2; exit 1; }
   exports=$(nm -D --defined-only "$lib" | awk '{print $3}')
   for sym in FT_Init_FreeType FT_Done_FreeType FT_New_Face FT_Done_Face FT_Get_Sfnt_Table \
-             FT_MulDiv FT_Set_Pixel_Sizes FT_Load_Char; do
+             FT_MulDiv FT_Set_Pixel_Sizes FT_Load_Char FT_Library_Version FT_Get_TrueType_Engine_Type \
+             FT_Outline_Get_CBox FT_Outline_Translate FT_Outline_Transform FT_Outline_Get_Bitmap; do
     grep -Fxq "$sym" <<< "$exports" || { echo "$lib missing $sym" >&2; exit 1; }
   done
 done
