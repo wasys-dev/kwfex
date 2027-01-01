@@ -79,7 +79,7 @@ enum {
 	M2_FT_DONE_LIBRARY = 11,
 	M2_FT_PUBLISH_NEW_FACE = 12,
 	M2_FT_RENDER_CHAR = 13,
-	M2_FT_RENDER_GLYPH = 14,
+	M2_FT_LOAD_RENDER_GLYPH = 14,
 };
 
 struct __attribute__((packed)) m2_freetype_req_v1 {
@@ -697,7 +697,7 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 
 	struct m2_freetype_req_v1 request = ctx->base;
 	uint64_t face_va = 0, slot_va = 0;
-	request.op = render_only ? (by_index ? M2_FT_RENDER_GLYPH : M2_FT_RENDER_CHAR) :
+	request.op = render_only ? (by_index ? M2_FT_LOAD_RENDER_GLYPH : M2_FT_RENDER_CHAR) :
 		(by_index ? M2_FT_LOAD_GLYPH_PUBLISH : M2_FT_PUBLISH_FULL_X86_SLOT);
 	request.flags = 0;
 	request.face_handle = ctx->handle;
