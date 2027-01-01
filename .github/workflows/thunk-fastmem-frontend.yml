@@ -781,6 +781,20 @@ jobs:
           clang-22 --target=wasm64-unknown-unknown -O2 -Wall -Wextra -Werror -c \
             "$out/wine-preflight-up-fault-unwind-markers.ll" \
             -o "$RUNNER_TEMP/wine-preflight-up-fault-unwind.o"
+          # The opt-in UP write-probe module reuses successful page
+          # grants within one multi-rectangle request. Keep the mock, scalar,
+          # and separate rows experiment on their existing shims.
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -DKWFEX_UP_MULTI_RECT_REUSE=1 -O2 -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c \
+            -o "$out/wine-preflight-up-multirect.ll"
+          KWFEX_GUESTVA_REPORT="$out/wine-preflight-up-multirect-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-preflight-up-multirect.ll" \
+            -o "$out/wine-preflight-up-multirect-markers.ll"
+          clang-22 --target=wasm64-unknown-unknown -O2 -Wall -Wextra -Werror -c \
+            "$out/wine-preflight-up-multirect-markers.ll" \
+            -o "$RUNNER_TEMP/wine-preflight-up-multirect.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
             --export=kwfex_wine_blend_8888_runtime_alpha \
@@ -877,6 +891,8 @@ jobs:
           }
           link_wine_simd "$RUNNER_TEMP/wine-preflight-fused.o" \
             "$RUNNER_TEMP/wine-auto-hoist-simd-placeholders.wasm"
+          link_wine_simd "$RUNNER_TEMP/wine-preflight-up-multirect.o" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-multirect-placeholders.wasm"
           link_wine_simd "$RUNNER_TEMP/wine-preflight-up-fault-unwind.o" \
             "$RUNNER_TEMP/wine-auto-hoist-simd-up-fault-unwind-placeholders.wasm"
           node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
@@ -889,6 +905,10 @@ jobs:
             "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
             "$RUNNER_TEMP/wine-auto-hoist-simd-placeholders.wasm" \
             "$out/wine-auto-hoist-simd-guestva-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-multirect-placeholders.wasm" \
+            "$out/wine-auto-hoist-simd-up-multirect-guestva-marked.wasm"
           node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
             "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
             "$RUNNER_TEMP/wine-auto-hoist-simd-up-fault-unwind-placeholders.wasm" \
@@ -1310,6 +1330,45 @@ jobs:
             wasm-validate --enable-all "$out/wine-m1-vtable-auto-simd-${width}-wp-rows.wasm"
           done
           echo 'KWFEX_C1_M1_WRITE_PROBE_ROWS_MANIFEST=PASS widths=UP64,UP32 baseline_and_rows_hashes=verified'
+          multi_manifest="$out/wine-m1-vtable-live-multi-manifest.json"
+          jq -e \
+            --slurpfile baseline "$live_manifest" \
+            --arg baseline_sha "$live_manifest_sha" '
+            .schema == "kwfex.c1.wine-m1-vtable-live-multi.v1" and
+            .c1CheckoutCommit == $baseline[0].c1CheckoutCommit and
+            .liveLinuxIntegration == false and .preflightProfile == "up-multirect-reuse" and
+            .raw.file == "wine-auto-hoist-simd-up-multirect-guestva-marked.wasm" and
+            .baseRaw == $baseline[0].raw and .raw.sha256 != .baseRaw.sha256 and
+            .baselineManifest == {file:"wine-m1-vtable-live-manifest.json", sha256:$baseline_sha} and
+            .emitter == $baseline[0].emitter and .layouts == $baseline[0].layouts and
+            .options == $baseline[0].options and .addedImport == $baseline[0].addedImport and
+            .dispatcher == $baseline[0].dispatcher and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp-multi.wasm" and
+            .modules.up32.file == "wine-m1-vtable-auto-simd-up32-wp-multi.wasm" and
+            (. as $multi | all(["up64", "up32"][]; . as $width |
+              $multi.modules[$width].sha256 != $baseline[0].modules[$width].sha256)) and
+            (.modules.up64.baseFile == $baseline[0].modules.up64.baseFile) and
+            (.modules.up32.baseFile == $baseline[0].modules.up32.baseFile) and
+            (.modules.up64.baseSha256 == $baseline[0].modules.up64.baseSha256) and
+            (.modules.up32.baseSha256 == $baseline[0].modules.up32.baseSha256) and
+            (.modules.up64.baselineFile == $baseline[0].modules.up64.file) and
+            (.modules.up32.baselineFile == $baseline[0].modules.up32.file) and
+            (.modules.up64.baselineSha256 == $baseline[0].modules.up64.sha256) and
+            (.modules.up32.baselineSha256 == $baseline[0].modules.up32.sha256) and
+            all(.modules[]; .functionImports == 13 and (.sha256 | test("^[0-9a-f]{64}$"))) and
+            (.raw.sha256 | test("^[0-9a-f]{64}$"))
+          ' "$multi_manifest" >/dev/null
+          (
+            cd "$out"
+            {
+              jq -r '(.raw, .baseRaw, .baselineManifest) | "\(.sha256)  \(.file)"' "$multi_manifest"
+              jq -r '.modules[] | "\(.sha256)  \(.file)\n\(.baseSha256)  \(.baseFile)\n\(.baselineSha256)  \(.baselineFile)"' "$multi_manifest"
+            } | sha256sum -c -
+          )
+          for width in up64 up32; do
+            wasm-validate --enable-all "$out/wine-m1-vtable-auto-simd-${width}-wp-multi.wasm"
+          done
+          echo 'KWFEX_C1_M1_WRITE_PROBE_MULTI_MANIFEST=PASS widths=UP64,UP32 baseline_and_multi_hashes=verified'
           c1_checkout_commit="$(git rev-parse HEAD)"
           wine_adapter_sha256="$(sha256sum thunk/fastmem-fex/frontend/extract_wine_primitives_guestva.py | awk '{print $1}')"
           wine_wrapper_sha256="$(sha256sum "$out/wine-primitives-guestva.c" | awk '{print $1}')"

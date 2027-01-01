@@ -190,8 +190,8 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
            d64Report: d64.report, d32Report: d32.report };
 }
 
-// Keep the default WP and mock artifacts intact. The optional rows experiment
-// uses the same Wine objects with a separately compiled preflight shim.
+// The mock, baseline UP and rows variants keep their original shims. The extra
+// multi-rectangle variant changes only the UP preflight shim.
 function generateC1M1WriteProbe(rawPath, base) {
   const c1CheckoutCommit = process.env.KWFEX_C1_CHECKOUT_COMMIT;
   ensure(/^[0-9a-f]{40}$/.test(c1CheckoutCommit ?? ""),
@@ -199,6 +199,10 @@ function generateC1M1WriteProbe(rawPath, base) {
   const raw = new Uint8Array(readFileSync(rawPath));
   ensure(sha256(raw) === base.rawSha256,
          "M1 write-probe input differs from the mock SIMD input");
+  const multiRawPath = `${outDir}/wine-auto-hoist-simd-up-multirect-guestva-marked.wasm`;
+  const multiRaw = new Uint8Array(readFileSync(multiRawPath));
+  ensure(sha256(multiRaw) !== base.rawSha256,
+         "M1 opt-in WP must contain the UP multi-rectangle shim");
   const rowsRawPath = `${outDir}/wine-auto-hoist-simd-up-fault-unwind-rows-guestva-marked.wasm`;
   const rowsRaw = new Uint8Array(readFileSync(rowsRawPath));
   ensure(sha256(rowsRaw) !== base.rawSha256,
@@ -211,8 +215,10 @@ function generateC1M1WriteProbe(rawPath, base) {
   const profiles = [
     { rows: false, path: rawPath, bytes: raw },
     { rows: true, path: rowsRawPath, bytes: rowsRaw },
+    { multi: true, path: multiRawPath, bytes: multiRaw },
   ];
   let baseline, baselineModules;
+  const baselineWasm = {};
   for (const profile of profiles) {
     const modules = {};
     for (const [width, layout, baseBytes, baseReport] of [
@@ -245,24 +251,28 @@ function generateC1M1WriteProbe(rawPath, base) {
                        `M1 ${width}: write probe must add only check_write`);
       assert.deepEqual(exports(liveModule), exports(baseModule),
                        `M1 ${width}: write probe changed the exported ABI`);
-      const file = `wine-m1-vtable-auto-simd-${width}-wp${profile.rows ? "-rows" : ""}.wasm`;
+      if (!profile.rows && !profile.multi) baselineWasm[width] = live.wasm;
+      if (profile.multi) verifyC1M1Multi(width, layout, baselineWasm[width], live.wasm);
+      const file = `wine-m1-vtable-auto-simd-${width}-wp${profile.rows ? "-rows" : profile.multi ? "-multi" : ""}.wasm`;
       writeFileSync(`${outDir}/${file}`, live.wasm);
       modules[width] = { file, sha256: sha256(live.wasm), baseFile,
         baseSha256: sha256(baseBytes), functionImports: 13 };
-      if (profile.rows) {
+      if (profile.rows || profile.multi) {
         modules[width].baselineFile = baselineModules[width].file;
         modules[width].baselineSha256 = baselineModules[width].sha256;
       }
     }
     const manifest = {
-      schema: profile.rows ? "kwfex.c1.wine-m1-vtable-live-rows.v1" : "kwfex.c1.wine-m1-vtable-live.v1",
+      schema: profile.rows ? "kwfex.c1.wine-m1-vtable-live-rows.v1" : profile.multi
+        ? "kwfex.c1.wine-m1-vtable-live-multi.v1" : "kwfex.c1.wine-m1-vtable-live.v1",
       evidenceLabel: "write_probe_enabled_generated_code_only",
       liveLinuxIntegration: false,
       c1CheckoutCommit,
       raw: { file: basename(profile.path), sha256: sha256(profile.bytes) },
-      ...(profile.rows ? {
+      ...(profile.rows || profile.multi ? {
         baseRaw: { file: basename(rawPath), sha256: sha256(raw) },
-        preflightProfile: "up-fault-unwind-rows", baselineManifest: baseline,
+        preflightProfile: profile.rows ? "up-fault-unwind-rows" : "up-multirect-reuse",
+        baselineManifest: baseline,
       } : {}),
       emitter: { pr: 115, commit: "cab9dcb72203d8d272fdd285e645e56ad4e88662",
         artifactId: 18356069211,
@@ -279,10 +289,11 @@ function generateC1M1WriteProbe(rawPath, base) {
         requestBytes: 192 },
       modules,
     };
-    const file = profile.rows ? "wine-m1-vtable-live-rows-manifest.json" : "wine-m1-vtable-live-manifest.json";
+    const file = profile.rows ? "wine-m1-vtable-live-rows-manifest.json" : profile.multi
+      ? "wine-m1-vtable-live-multi-manifest.json" : "wine-m1-vtable-live-manifest.json";
     const json = `${JSON.stringify(manifest, null, 2)}\n`;
     writeFileSync(`${outDir}/${file}`, json);
-    if (!profile.rows) {
+    if (!profile.rows && !profile.multi) {
       baseline = { file, sha256: sha256(json) };
       baselineModules = modules;
     }
@@ -680,6 +691,90 @@ class GuestMemory {
 
 function instantiate(bytes, host, forD) {
   return new WebAssembly.Instance(new WebAssembly.Module(bytes), host.imports(forD));
+}
+
+// Exercise the actual WP artifacts against the original WP module. Each
+// request has two rectangles; a later page fault must leave the first one
+// untouched. The success case also checks that preflight probes are reused.
+function verifyC1M1Multi(width, layout, baseline, multi) {
+  function run(wasm, op, scenario) {
+    const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
+    const imports = host.imports(true);
+    imports.kwfex_guestva.check_write = (va) => {
+      const entry = host.pages.get(BigInt(va) & ~PAGE_MASK);
+      if (!entry || !entry.writable) return 2;
+      if (entry.codeGuard) return 6;
+      host.fillTlb(va, true);
+      return 0;
+    };
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm), imports);
+    const src = 0x99_0000_0000n, dst = 0x99_0001_0000n, rects = 0x99_0002_0000n;
+    const length = 4128 * 2;
+    const source = scenario === "alias" ? dst : src;
+    host.mapRange(dst, length);
+    if (scenario === "physical-alias") {
+      for (let off = 0n; off < BigInt(length); off += PAGE)
+        host.mapAliasPage(src + off, dst + off);
+    } else if (source !== dst) host.mapRange(src, length);
+    host.mapRange(rects, 32);
+    host.writeGuest(dst, Uint8Array.from({ length }, (_, i) => (i * 11 + 93) & 255));
+    if (source !== dst && scenario !== "physical-alias")
+      host.writeGuest(src, Uint8Array.from({ length }, (_, i) => (i * 29 + 17) & 255));
+    const rectBytes = new Uint8Array(32), rv = new DataView(rectBytes.buffer);
+    const crossing = ["cow-ro", "code", "unmapped-src", "fault-order"].includes(scenario);
+    const coords = [0, 0, 4, 1, ...(crossing ? [1022, 0, 1028, 1] : [4, 0, 8, 1])];
+    coords.forEach((n, i) => rv.setInt32(i * 4, n, true));
+    host.writeGuest(rects, rectBytes);
+    if (scenario === "cow-ro" || scenario === "fault-order") host.setWritable(dst + PAGE, false);
+    if (scenario === "code") host.markCodePage(dst + PAGE);
+    if (scenario === "unmapped-src" || scenario === "fault-order") host.pages.delete(src + PAGE);
+    const view = privateView(instance), request = new DataView(view.buffer, 4096, 192);
+    request.setUint32(0, 0x4b504631, true); request.setUint32(4, 1, true);
+    request.setUint32(8, op, true); request.setUint32(16, 2, true);
+    request.setUint32(28, 13, true); request.setBigUint64(32, rects, true);
+    if (op === 1) request.setUint32(40, 0x00ff00ff, true);
+    request.setUint32(44, 0x7f31a5c9, true);
+    request.setUint8(50, 137); request.setUint8(51, 1);
+    const surface = (offset, bits) => {
+      request.setBigUint64(offset, bits, true);
+      request.setInt32(offset + 16, 1032, true); request.setInt32(offset + 20, 2, true);
+      request.setInt32(offset + 24, 4128, true); request.setUint32(offset + 28, 32, true);
+      request.setUint8(offset + 52, 16); request.setUint8(offset + 53, 8);
+      request.setUint8(offset + 55, 8); request.setUint8(offset + 56, 8);
+      request.setUint8(offset + 57, 8);
+    };
+    surface(64, dst); surface(128, source);
+    instance.exports.kwfex_inline_bind_tlb(host.readBase, host.writeBase, host.tlbValid);
+    host.primeRange(dst, length);
+    host.primeRange(source, length, { read: true, write: false });
+    host.primeRange(rects, 32, { read: true, write: false });
+    const before = host.readGuest(dst, length);
+    const stats = instance.exports.kwfex_inline_stats;
+    const hits = Number(stats(INLINE_STATS_PAGE_SLICE_HITS));
+    const returned = instance.exports.kwfex_wine_dib_prim_dispatch_v1(4096n, 4304n);
+    const status = view.getInt32(4304, true);
+    const sliceHits = Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - hits;
+    const output = host.readGuest(dst, length);
+    instance.exports.kwfex_inline_unbind_tlb();
+    if (crossing) {
+      ensure(returned !== 0 && status !== 0, `M1 ${width} ${scenario}: expected rejection`);
+      same(output, before, `M1 ${width} ${scenario}: partial destination write`);
+    } else {
+      ensure(returned === 0 && status === 0, `M1 ${width} ${scenario}: dispatch failed`);
+    }
+    return { returned, status, sliceHits, output };
+  }
+  for (const op of [1, 3]) for (const scenario of ["same-page", "cow-ro", "code", "unmapped-src", "fault-order", "alias", "physical-alias"]) {
+    if (op === 1 && ["unmapped-src", "fault-order", "alias", "physical-alias"].includes(scenario)) continue;
+    const base = run(baseline, op, scenario), candidate = run(multi, op, scenario);
+    ensure(base.returned === candidate.returned && base.status === candidate.status,
+           `M1 ${width} op=${op} ${scenario}: status differs from baseline`);
+    same(candidate.output, base.output, `M1 ${width} op=${op} ${scenario}: output differs`);
+    if (scenario === "same-page")
+      ensure(candidate.sliceHits < base.sliceHits,
+             `M1 ${width} op=${op}: expected fewer page probes, got ${candidate.sliceHits}/${base.sliceHits}`);
+  }
+  console.log(`KWFEX_C1_M1_MULTI_PREFLIGHT=PASS width=${width} ops=solid,blend cases=same-page,cow-ro,code,unmapped-src,fault-order,alias,physical-alias baseline_parity=1`);
 }
 
 function verifyC1GuestVaAtomics(rawPath) {

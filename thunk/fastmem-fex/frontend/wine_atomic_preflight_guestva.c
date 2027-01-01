@@ -271,9 +271,65 @@ static int32_t probe_region(uint64_t va, uint64_t bytes, int access) {
   return 0;
 }
 
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+/* The UP write probe unwinds before a COW mapping changes. While a request
+ * is being preflighted, no guest stores or mapping changes can occur. Cache
+ * only successful virtual-page permissions, separately for each access. */
+enum { C1_PAGE_CACHE_SLOTS = 16 };
+typedef struct {
+  uint32_t valid;
+  uint64_t tags[C1_PAGE_CACHE_SLOTS];
+} c1_page_cache;
+typedef struct {
+  c1_page_cache dst_write, src_read, dst_read;
+} c1_blend_page_cache;
+
+static int32_t probe_region_cached(uint64_t va, uint64_t bytes, int access,
+                                    c1_page_cache *cache) {
+  if (!cache || !bytes || va > UINT64_MAX - bytes)
+    return probe_region(va, bytes, access);
+
+  // Skip only an authorized prefix. Never probe padding between rows or
+  // infer permissions from a different virtual address or access type.
+  while (bytes) {
+    uint64_t page = va / C1_GUEST_PAGE_BYTES;
+    unsigned slot = (unsigned)(page % C1_PAGE_CACHE_SLOTS);
+    if (!(cache->valid & (1u << slot)) || cache->tags[slot] != page) break;
+    uint64_t n = C1_GUEST_PAGE_BYTES - (va & (C1_GUEST_PAGE_BYTES - 1u));
+    if (n > bytes) n = bytes;
+    va += n;
+    bytes -= n;
+  }
+  if (!bytes) return 0;
+  int32_t status = probe_region(va, bytes, access);
+  if (status != 0) return status;
+
+  // A successful span covers every page. Keep at most the last few pages;
+  // eviction can only cause another checked probe.
+  uint64_t first = va / C1_GUEST_PAGE_BYTES;
+  uint64_t last = (va + bytes - 1u) / C1_GUEST_PAGE_BYTES;
+  if (last - first >= C1_PAGE_CACHE_SLOTS) first = last - C1_PAGE_CACHE_SLOTS + 1u;
+  for (uint64_t page = first; page <= last; ++page) {
+    unsigned slot = (unsigned)(page % C1_PAGE_CACHE_SLOTS);
+    cache->tags[slot] = page;
+    cache->valid |= 1u << slot;
+  }
+  return 0;
+}
+#define C1_PROBE_REGION(va, bytes, access) probe_region_cached((va), (bytes), (access), cache)
+#else
+#define C1_PROBE_REGION(va, bytes, access) probe_region((va), (bytes), (access))
+#endif
+
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+static int32_t preflight_rect_plane_impl(uint64_t first_row_va, int32_t stride,
+                                         int32_t row_bytes, int32_t height,
+                                         int access, c1_page_cache *cache) {
+#else
 static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
                                     int32_t row_bytes, int32_t height,
                                     int access) {
+#endif
   if (row_bytes < 0 || height < 0) return -1;
   if (row_bytes == 0 || height == 0) return 0;
   uint64_t row = (uint32_t)row_bytes;
@@ -290,7 +346,7 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
       int64_t back = -(int64_t)((rows - 1u) * row);
       if (!add_signed_va(first_row_va, back, &low_va)) return -1;
     }
-    return probe_region(low_va, length, access);
+    return C1_PROBE_REGION(low_va, length, access);
   }
 
 #if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
@@ -316,7 +372,7 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
     }
 #endif
     if (skip != row) {
-      int32_t status = probe_region(row_va + skip, row - skip, access);
+      int32_t status = C1_PROBE_REGION(row_va + skip, row - skip, access);
       if (status != 0) return status;
     }
 #if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
@@ -345,6 +401,14 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
   }
   return 0;
 }
+#undef C1_PROBE_REGION
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+static int32_t preflight_rect_plane(uint64_t va, int32_t stride,
+                                     int32_t row_bytes, int32_t height,
+                                     int access) {
+  return preflight_rect_plane_impl(va, stride, row_bytes, height, access, NULL);
+}
+#endif
 
 static int rect_dimensions(const RECT *rect, int32_t *width,
                            int32_t *height) {
@@ -430,10 +494,18 @@ static int32_t preflight_rect_read(uint64_t va, int32_t stride,
   return preflight_rect_plane(va, stride, row_bytes, height, C1_SPAN_READ);
 }
 
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+static int32_t blend_preflight_impl(const dib_info *dst, const RECT *rect,
+                                    const dib_info *src, const POINT *offset,
+                                    int32_t *row_bytes, int32_t *height,
+                                    uint64_t *dst_va, uint64_t *src_va,
+                                    c1_blend_page_cache *cache) {
+#else
 static int32_t blend_preflight(const dib_info *dst, const RECT *rect,
                                const dib_info *src, const POINT *offset,
                                int32_t *row_bytes, int32_t *height,
                                uint64_t *dst_va, uint64_t *src_va) {
+#endif
   int32_t shape = rect_geometry(rect, row_bytes, height);
   if (shape <= 0) return shape;
   if (!dst || !src || !offset) return -1;
@@ -446,6 +518,21 @@ static int32_t blend_preflight(const dib_info *dst, const RECT *rect,
       pixel_rect_start(dst, rect->left, rect->top, dst_va) != 0 ||
       pixel_rect_start(src, source_x, source_y, src_va) != 0)
     return -1;
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+  if (cache) {
+    // Preserve the original per-rectangle order: destination write, source
+    // read, destination read. A write grant never substitutes for a read.
+    int32_t status = preflight_rect_plane_impl(
+        *dst_va, dst->stride, *row_bytes, *height, C1_SPAN_WRITE, &cache->dst_write);
+    if (status != 0) return status < 0 ? status : -1;
+    status = preflight_rect_plane_impl(
+        *src_va, src->stride, *row_bytes, *height, C1_SPAN_READ, &cache->src_read);
+    if (status != 0) return status < 0 ? status : -1;
+    status = preflight_rect_plane_impl(
+        *dst_va, dst->stride, *row_bytes, *height, C1_SPAN_READ, &cache->dst_read);
+    return status == 0 ? 1 : status < 0 ? status : -1;
+  }
+#endif
   int32_t status = kwfex_c1_preflight_rect_rw(
       *dst_va, dst->stride, *src_va, src->stride, *row_bytes, *height);
   if (status != 0) return status;
@@ -454,6 +541,35 @@ static int32_t blend_preflight(const dib_info *dst, const RECT *rect,
   status = preflight_rect_read(*dst_va, dst->stride, *row_bytes, *height);
   return status == 0 ? 1 : status;
 }
+
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+static int32_t blend_preflight(const dib_info *dst, const RECT *rect,
+                               const dib_info *src, const POINT *offset,
+                               int32_t *row_bytes, int32_t *height,
+                               uint64_t *dst_va, uint64_t *src_va) {
+  return blend_preflight_impl(dst, rect, src, offset, row_bytes, height, dst_va, src_va, NULL);
+}
+#endif
+
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+// Request-local only. The caller performs no guest stores until every
+// rectangle has passed, and a failed write probe unwinds before COW changes
+// the mapping. The restarted request starts with an empty cache.
+static __attribute__((noinline)) int32_t blend_preflight_batch(
+    const dib_info *dst, int32_t num_rects, const RECT *rects,
+    const dib_info *src, const POINT *offset) {
+  c1_blend_page_cache cache;
+  cache.dst_write.valid = cache.src_read.valid = cache.dst_read.valid = 0u;
+  for (int32_t i = 0; i < num_rects; ++i) {
+    int32_t row_bytes, height;
+    uint64_t dst_va, src_va;
+    int32_t status = blend_preflight_impl(dst, &rects[i], src, offset,
+        &row_bytes, &height, &dst_va, &src_va, &cache);
+    if (status < 0) return status;
+  }
+  return 0;
+}
+#endif
 
 static int32_t blend_preflight_16(const dib_info *dst, const RECT *rect,
                                   const dib_info *src, const POINT *offset,
@@ -707,6 +823,34 @@ int32_t kwfex_c1_atomic_copy_rect_32(const dib_info *dst, const RECT *rect,
   return 0;
 }
 
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+static __attribute__((noinline)) int32_t solid_preflight_batch(
+    const dib_info *dst, int32_t num_rects, const RECT *rects, uint32_t and_mask) {
+  c1_page_cache write_cache, read_cache;
+  write_cache.valid = read_cache.valid = 0u;
+  for (int32_t i = 0; i < num_rects; ++i) {
+    int32_t row_bytes, height;
+    int32_t shape = rect_geometry(&rects[i], &row_bytes, &height);
+    if (shape < 0) return -1;
+    if (shape == 0) continue;
+    if (!region_in_dib(dst, rects[i].left, rects[i].top,
+                       row_bytes / 4, height)) return -1;
+    uint64_t dst_va;
+    if (pixel_rect_start(dst, rects[i].left, rects[i].top, &dst_va) != 0)
+      return -1;
+    int32_t status = preflight_rect_plane_impl(
+        dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE, &write_cache);
+    if (status != 0) return status;
+    if (and_mask != 0u) {
+      status = preflight_rect_plane_impl(
+          dst_va, dst->stride, row_bytes, height, C1_SPAN_READ, &read_cache);
+      if (status != 0) return status;
+    }
+  }
+  return 0;
+}
+#endif
+
 /* M1 `primitive_funcs.solid_rects` for the `funcs_8888` table. The full
  * rectangle list is checked before the unchanged upstream Wine loop starts. */
 __attribute__((visibility("default")))
@@ -717,6 +861,12 @@ int32_t kwfex_c1_m1_solid_rects_8888(const dib_info *dst, int32_t num_rects,
   if (num_rects > C1_M1_MAX_RECTS) return C1_M1_FALLBACK_UNSUPPORTED;
   if (num_rects == 0) return 0;
   if (dst->bit_count != 32) return C1_M1_FALLBACK_UNSUPPORTED;
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+  if (num_rects > 1 && dst->stride > 0) {
+    int32_t status = solid_preflight_batch(dst, num_rects, rects, and_mask);
+    if (status != 0) return status;
+  } else
+#endif
   for (int32_t i = 0; i < num_rects; ++i) {
     int32_t row_bytes, height;
     int32_t shape = rect_geometry(&rects[i], &row_bytes, &height);
@@ -785,6 +935,12 @@ int32_t kwfex_c1_m1_blend_rects_8888(
   if (num_rects == 0) return 0;
   if (dst->bit_count != 32 || src->bit_count != 32)
     return C1_M1_FALLBACK_UNSUPPORTED;
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+  if (num_rects > 1 && dst->stride > 0 && src->stride > 0) {
+    int32_t status = blend_preflight_batch(dst, num_rects, rects, src, offset);
+    if (status != 0) return status;
+  } else
+#endif
   for (int32_t i = 0; i < num_rects; ++i) {
     int32_t row_bytes, height;
     uint64_t dst_va, src_va;
