@@ -435,11 +435,13 @@ jobs:
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
             -O1 -fno-discard-value-names -S -emit-llvm \
             "$out/wine-primitives-guestva.c" -o "$out/wine-primitives.ll"
+          opt_status=0
           KWFEX_GUESTVA_REPORT="$out/wine-llvm-provenance.json" \
             opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -passes=kwfex-guestva-lower -S "$out/wine-primitives.ll" \
-            -o "$out/wine-lowered-markers.ll" 2>"$out/wine-lowering.log"
+            -o "$out/wine-lowered-markers.ll" 2>"$out/wine-lowering.log" || opt_status=$?
           cat "$out/wine-lowering.log"
+          test "$opt_status" -eq 0
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \

@@ -106,21 +106,17 @@ static inline guest_u16_ptr get_pixel_ptr_16(const dib_info *dib, int x, int y) 
   return (guest_u16_ptr)(dib->bits_va + byte_delta);
 }
 
-/* The slice helpers return the validated backing offsets for a guest span.
- * Mode C returns zero; cold or unsafe spans also use the byte path below. */
-extern int32_t __kwfex_auto_page_slice_read_span(uint64_t, int32_t, uint32_t)
-  __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")));
-extern int32_t __kwfex_auto_page_slice_write_span(uint64_t, int32_t, uint32_t)
-  __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")));
 typedef uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_unaligned_u64;
 typedef const uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_const_unaligned_u64;
 
-static inline void copy_guest_16(guest_u8_ptr dst, guest_const_u8_ptr src) {
-  /* Read the entire chunk before writing it, including for unaligned spans. */
-  uint64_t lo = *(guest_const_unaligned_u64 *)src;
-  uint64_t hi = *(guest_const_unaligned_u64 *)(src + 8);
-  *(guest_unaligned_u64 *)dst = lo;
-  *(guest_unaligned_u64 *)(dst + 8) = hi;
+static inline void copy_guest_16_forward(guest_u8_ptr dst, guest_const_u8_ptr src) {
+  *(guest_unaligned_u64 *)dst = *(guest_const_unaligned_u64 *)src;
+  *(guest_unaligned_u64 *)(dst + 8) = *(guest_const_unaligned_u64 *)(src + 8);
+}
+
+static inline void copy_guest_16_backward(guest_u8_ptr dst, guest_const_u8_ptr src) {
+  *(guest_unaligned_u64 *)(dst + 8) = *(guest_const_unaligned_u64 *)(src + 8);
+  *(guest_unaligned_u64 *)dst = *(guest_const_unaligned_u64 *)src;
 }
 
 /* Boundary implementation for the pinned copy_rect_32 memmove branch. */
@@ -129,74 +125,21 @@ static inline guest_u32_ptr memmove(guest_u32_ptr dst,
   guest_u32_ptr result = dst;
   guest_u8_ptr dst_bytes = (guest_u8_ptr)dst;
   guest_const_u8_ptr src_bytes = (guest_const_u8_ptr)src;
-  uint64_t dst_va = (uint64_t)(uintptr_t)dst;
-  uint64_t src_va = (uint64_t)(uintptr_t)src;
-  if (dst_va == src_va) return result;
-  int forward = dst_va < src_va;
-  /* Work within both guest pages. The backing offsets also detect aliases
-   * whose physical ordering disagrees with the guest copy direction. */
-  while (bytes >= 16) {
-    uint64_t d = (uint64_t)(uintptr_t)dst_bytes;
-    uint64_t s = (uint64_t)(uintptr_t)src_bytes;
-    size_t d_avail, s_avail;
-    if (forward) {
-      d_avail = 4096u - (size_t)(d & 4095u);
-      s_avail = 4096u - (size_t)(s & 4095u);
-    } else {
-      d += bytes - 1u;
-      s += bytes - 1u;
-      d_avail = (size_t)(d & 4095u) + 1u;
-      s_avail = (size_t)(s & 4095u) + 1u;
+  /* Keep the original typed GuestVA ordering. Each wide access is lowered
+   * through the normal checked GuestVA path, including page crossings. */
+  if (dst < (guest_u32_ptr)src) {
+    while (bytes >= 16u) {
+      copy_guest_16_forward(dst_bytes, src_bytes);
+      dst_bytes += 16; src_bytes += 16; bytes -= 16u;
     }
-    size_t span = bytes < d_avail ? bytes : d_avail;
-    if (span > s_avail) span = s_avail;
-    size_t start = forward ? 0u : bytes - span;
-    if (span >= 16u) {
-      uint64_t offsets[2] = {0, 0}; /* destination, source */
-      uint32_t out = (uint32_t)(uintptr_t)offsets;
-      d = (uint64_t)(uintptr_t)(dst_bytes + start);
-      s = (uint64_t)(uintptr_t)(src_bytes + start);
-      /* Recheck the read mapping after a write probe may have resolved COW. */
-      if (__kwfex_auto_page_slice_read_span(s, (int32_t)span, out + 8u) != (int32_t)span ||
-          __kwfex_auto_page_slice_write_span(d, (int32_t)span, out) != (int32_t)span ||
-          __kwfex_auto_page_slice_read_span(s, (int32_t)span, out + 8u) != (int32_t)span)
-        break;
-      uint64_t db = offsets[0], sb = offsets[1];
-      if ((forward && db > sb && db - sb < span) ||
-          (!forward && sb > db && sb - db < span))
-        break;
-    }
-    if (forward) {
-      size_t pos = 0u;
-      while (span - pos >= 16u) {
-        copy_guest_16(dst_bytes + pos, src_bytes + pos);
-        pos += 16u;
-      }
-      while (pos < span) {
-        dst_bytes[pos] = src_bytes[pos];
-        ++pos;
-      }
-      dst_bytes += span;
-      src_bytes += span;
-    } else {
-      size_t pos = span;
-      while (pos >= 16u) {
-        pos -= 16u;
-        copy_guest_16(dst_bytes + start + pos, src_bytes + start + pos);
-      }
-      while (pos) {
-        --pos;
-        dst_bytes[start + pos] = src_bytes[start + pos];
-      }
-    }
-    bytes -= span;
-  }
-  /* Preserve the original direction and fault behavior on any miss or alias. */
-  if (forward) {
     while (bytes--) *dst_bytes++ = *src_bytes++;
-  } else {
+  } else if (dst > (guest_u32_ptr)src) {
     dst_bytes += bytes;
     src_bytes += bytes;
+    while (bytes >= 16u) {
+      dst_bytes -= 16; src_bytes -= 16; bytes -= 16u;
+      copy_guest_16_backward(dst_bytes, src_bytes);
+    }
     while (bytes--) *--dst_bytes = *--src_bytes;
   }
   return result;
