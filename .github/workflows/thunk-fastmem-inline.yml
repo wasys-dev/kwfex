@@ -488,6 +488,9 @@ jobs:
             --export=portable_git_delta_pack_guestva \
             --export=portable_twofish128_ctr_guestva \
             --export=portable_mat4_mvp_clip_f32x4_guestva \
+            --export=portable_bencode_torrent_guestva \
+            --export=portable_blake3_tree_guestva \
+            --export=portable_verlet_particles_f32x4_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1233,6 +1236,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/git-twofish-mvp-lto-report.json | tee out/git-twofish-mvp-lto-summary.txt
           cat out/git-twofish-mvp-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_bencode_blake3_verlet_lto.mjs
+          node thunk/fastmem-fex/inline/test_bencode_blake3_verlet_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/bencode-blake3-verlet-lto-report.json | tee out/bencode-blake3-verlet-lto-summary.txt
+          cat out/bencode-blake3-verlet-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
