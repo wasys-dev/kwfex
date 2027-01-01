@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check FreeType provider pins before fetching dependencies
+        run: node thunk/fastmem-fex/kwemu-inline/check_m2_provider_pins.mjs
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
