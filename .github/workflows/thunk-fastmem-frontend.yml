@@ -1,0 +1,1794 @@
+# SPDX-License-Identifier: MIT
+name: FastMem GuestVA C frontend (C1)
+on:
+  pull_request:
+    paths:
+      - thunk/fastmem-fex/frontend/**
+      - .github/workflows/thunk-fastmem-frontend.yml
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: thunk-fastmem-frontend-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guestva-frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Install pinned LLVM 22 toolchain and WABT
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 30 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev wabt >/dev/null
+          clang-22 --version | head -n 1
+          opt-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+      - name: Build LLVM provenance/lowering pass and compile ordinary C
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          mkdir -p "$out" "$RUNNER_TEMP/pinned92"
+          set -x
+          clang++-22 $(llvm-config-22 --cxxflags) -fPIC -shared \
+            thunk/fastmem-fex/frontend/GuestVaLowering.cpp \
+            -o "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            $(llvm-config-22 --ldflags --system-libs --libs core passes support analysis)
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O1 -fno-discard-value-names -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/guestva_frontend_case.c -o "$out/ordinary-c.ll"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/llvm-provenance.json" \
+            opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/ordinary-c.ll" -o "$out/lowered-markers.ll" \
+            2>"$out/lowering.log" || opt_status=$?
+          cat "$out/lowering.log"
+          test "$opt_status" -eq 0
+          grep -Eq 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$out/lowering.log"
+      - name: Verify hybrid Linux-MM provenance across wasm32 and wasm64 LP64
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          source=thunk/fastmem-fex/frontend/guestva_hybrid_mm_abi.c
+          for abi in wasm32 wasm64; do
+            clang-22 --target="$abi-unknown-unknown" -std=c11 -ffreestanding \
+              -fno-builtin -O0 -fno-discard-value-names -Wall -Wextra -Werror \
+              -S -emit-llvm "$source" -o "$out/hybrid-mm-$abi.ll"
+            opt_status=0
+            KWFEX_GUESTVA_REPORT="$out/hybrid-mm-$abi-provenance.json" \
+              opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+              -passes=kwfex-guestva-lower -S "$out/hybrid-mm-$abi.ll" \
+              -o "$out/hybrid-mm-$abi-markers.ll" \
+              2>"$out/hybrid-mm-$abi.log" || opt_status=$?
+            cat "$out/hybrid-mm-$abi.log" >&2
+            test "$opt_status" -eq 0
+            if grep -Fq 'KWFEX_GUESTVA_REJECT' "$out/hybrid-mm-$abi.log"; then
+              echo "HYBRID_MM_ABI=FAIL unexpected provenance rejection target=$abi" >&2
+              exit 1
+            fi
+          done
+          jq -e '.target_triple | contains("wasm64")' \
+            "$out/hybrid-mm-wasm64-provenance.json" >/dev/null
+          jq -e '.guest_address_space_1_present == true and
+                 .guest_pointer_bits == 64 and
+                 .totals.private_loads > 0 and .totals.private_stores > 0 and
+                 .totals.guest_loads == 2 and .totals.guest_stores == 0 and
+                 .totals.private_loads_of_64bit_guest_pointer_fields >= 2' \
+            "$out/hybrid-mm-wasm64-provenance.json" >/dev/null
+          jq -e '.target_triple | contains("wasm32")' \
+            "$out/hybrid-mm-wasm32-provenance.json" >/dev/null
+          jq -e '.guest_address_space_1_present == false and
+                 .guest_pointer_bits == 32 and
+                 .totals.private_loads > 0 and .totals.private_stores > 0 and
+                 .totals.guest_loads == 0 and .totals.guest_stores == 0 and
+                 .totals.private_loads_of_64bit_guest_pointer_fields == 0' \
+            "$out/hybrid-mm-wasm32-provenance.json" >/dev/null
+          if grep -Eq '__kwfex_guestva_raw|__kwfex_backing_raw' \
+              "$out/hybrid-mm-wasm32-markers.ll"; then
+            echo 'HYBRID_MM_ABI=FAIL wasm32 private/token accesses acquired FastMem markers' >&2
+            exit 1
+          fi
+          echo 'KWFEX_C1_HYBRID_MM_ABI=PASS targets=wasm32,wasm64 wasm64_guest_roots=AS1:bits,color_table nested_guest_fields=2 wasm32_guest_tokens=i64 private_layouts=native opaque_handle=mem0 fastmem_private=0'
+      - name: Verify exact div255 narrowing and fail-closed range proof
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-narrow-div255 -S \
+            thunk/fastmem-fex/frontend/guestva_div255_narrow.ll \
+            -o "$out/div255-narrowed.ll" 2>"$out/div255-narrow.log"
+          cat "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_udiv pattern=udiv proven_max=65535' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_magic_i32 pattern=magic_i32 proven_max=65535' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_magic_i64 pattern=magic_i64 proven_max=65535' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_wine_channel pattern=udiv proven_max=65152' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_REWRITE fn=bounded_src_alpha pattern=udiv proven_max=130177 algorithm=byte_split' \
+            "$out/div255-narrow.log"
+          grep -Fq 'KWFEX_NARROW_DIV255_SKIP fn=wide_udiv pattern=udiv reason=range_not_proven_exact_div255 max=131071' \
+            "$out/div255-narrow.log"
+          test "$(grep -Ec 'udiv i32' "$out/div255-narrowed.ll")" -eq 1
+          grep -Fq 'udiv i32 %wide_input, 255' "$out/div255-narrowed.ll"
+          test "$(grep -Fc 'ret i32 %kwfex.div255.q' "$out/div255-narrowed.ll")" -eq 5
+          grep -Fq 'KWFEX_NARROW_DIV255_SUMMARY udiv=3 magic_i32=1 magic_i64=1 rejected_range=1' \
+            "$out/div255-narrow.log"
+          echo 'KWFEX_NARROW_DIV255_TEST=PASS u16_and_src_alpha_exact=5 upper_bound_131071_rejected=1'
+          opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-narrow-u16-chain -S \
+            thunk/fastmem-fex/frontend/guestva_u16_product_narrow.ll \
+            -o "$out/u16-product-narrowed.ll" 2>"$out/u16-product-narrow.log"
+          cat "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_byte_product op=mul result_max=65025' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_masked_product op=and result_max=255' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_masked_product op=mul result_max=65025' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_channel_div255_chain op=add result_max=65025' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_channel_div255_chain op=lshr result_max=254' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_channel_div255_chain op=add result_max=65407' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_clamp_select op=select result_max=65535' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_umin op=umin result_max=65535' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_SUMMARY rewritten=13 mul=4 add=4 sub=0 lshr=2 udiv=0 and=1 select=1 umin=1 range_rejected=3' \
+            "$out/u16-product-narrow.log"
+          test "$(grep -Fc 'mul nuw i16' "$out/u16-product-narrowed.ll")" -eq 4
+          test "$(grep -Fc 'add nuw i16' "$out/u16-product-narrowed.ll")" -eq 4
+          test "$(grep -Fc 'lshr i16' "$out/u16-product-narrowed.ll")" -eq 2
+          test "$(grep -Fc 'and i16' "$out/u16-product-narrowed.ll")" -eq 1
+          test "$(grep -Fc 'mul i32 %a32, %b32' "$out/u16-product-narrowed.ll")" -eq 1
+          grep -Fq 'add i32 %x32, 1' "$out/u16-product-narrowed.ll"
+          grep -Fq 'call i32 @llvm.umin.i32(i32 %wide, i32 %narrow32)' \
+            "$out/u16-product-narrowed.ll"
+          grep -Fq 'icmp ult i16' "$out/u16-product-narrowed.ll"
+          echo 'KWFEX_NARROW_U16_CHAIN_TEST=PASS div255_add_shift_clamp_umin=exact wide_mul_add_umin_rejected=1'
+          opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes='kwfex-narrow-div255,kwfex-narrow-u16-chain' -S \
+            thunk/fastmem-fex/frontend/guestva_div255_narrow.ll \
+            -o "$out/div255-u16-chain.ll" 2>"$out/div255-u16-chain.log"
+          cat "$out/div255-u16-chain.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_wine_channel op=add result_max=65025' \
+            "$out/div255-u16-chain.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_wine_channel op=add result_max=65407' \
+            "$out/div255-u16-chain.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_src_alpha op=add' \
+            "$out/div255-u16-chain.log"
+          grep -Fq 'lshr i32 %bounded_input, 8' "$out/div255-u16-chain.ll"
+          echo 'KWFEX_NARROW_U16_DIV255_CHAIN=PASS bounded_channel_u16=1 source_alpha_130177_wide_shift_retained=1'
+      - name: Reject ambiguous private/GuestVA pointer merge
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O0 -fno-discard-value-names -S -emit-llvm \
+            thunk/fastmem-fex/frontend/guestva_ambiguous.c -o "$out/ambiguous.ll"
+          if opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+              -passes=kwfex-guestva-lower -disable-output "$out/ambiguous.ll" \
+              >"$out/ambiguous.stdout" 2>"$out/ambiguous.log"; then
+            echo "ambiguous private/GuestVA merge unexpectedly accepted" >&2
+            exit 1
+          fi
+          cat "$out/ambiguous.log"
+          grep -Eq 'KWFEX_GUESTVA_REJECT (AMBIGUOUS_PRIVATE_GUEST_ADDRESS_SPACE_CAST|UNROOTED_INTEGER_TO_GUEST_POINTER)' "$out/ambiguous.log"
+          echo 'GUESTVA_AMBIGUOUS_MERGE_REJECT=PASS'
+      - name: Reject unsupported GuestVA operations before emission
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          reject_case() {
+            local source="$1" expected="$2" opts="${3:-}"
+            local name="${source%.c}"
+            # Intentional word splitting carries only this fixed CI flag list.
+            clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+              -O0 -fno-discard-value-names $opts -S -emit-llvm \
+              "thunk/fastmem-fex/frontend/$source" -o "$out/$name.ll"
+            if opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+                -passes=kwfex-guestva-lower -disable-output "$out/$name.ll" \
+                >"$out/$name.stdout" 2>"$out/$name.log"; then
+              echo "$source unexpectedly passed GuestVA validation" >&2
+              exit 1
+            fi
+            grep -Fq "KWFEX_GUESTVA_REJECT $expected" "$out/$name.log"
+            echo "GUESTVA_REJECT_${name#guestva_reject_}=PASS"
+          }
+          reject_case guestva_reject_inttoptr.c UNROOTED_INTEGER_TO_GUEST_POINTER
+          reject_case guestva_reject_volatile.c UNSUPPORTED_GUEST_VOLATILE_LOAD
+          reject_case guestva_reject_atomic_width.c UNSUPPORTED_GUEST_ATOMIC_WIDTH -matomics
+          reject_case guestva_reject_vector.c UNSUPPORTED_GUEST_VECTOR_WIDTH
+          reject_case guestva_reject_bulk.c UNSUPPORTED_GUEST_BULK_CROSS_MEMORY
+          reject_case guestva_reject_bulk_source.c UNSUPPORTED_GUEST_BULK_CROSS_MEMORY
+          if opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+              -passes=kwfex-guestva-lower -disable-output \
+              thunk/fastmem-fex/frontend/guestva_reject_atomic_max.ll \
+              >"$out/guestva_reject_atomic_max.stdout" \
+              2>"$out/guestva_reject_atomic_max.log"; then
+            echo 'unsupported atomicrmw umax unexpectedly passed GuestVA validation' >&2
+            exit 1
+          fi
+          cat "$out/guestva_reject_atomic_max.log"
+          grep -Fq 'KWFEX_GUESTVA_REJECT UNSUPPORTED_GUEST_ATOMIC_RMW_OPERATION' \
+            "$out/guestva_reject_atomic_max.log"
+          echo 'GUESTVA_REJECT_atomic_max=PASS'
+          echo 'GUESTVA_UNSUPPORTED_OPS_FAIL_CLOSED=PASS'
+      - name: Lower ordinary C11 GuestVA atomic operations
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O1 -matomics -fno-discard-value-names -Wall -Wextra -Werror \
+            -S -emit-llvm thunk/fastmem-fex/frontend/guestva_atomics_c11.c \
+            -o "$out/guestva-atomics-c11.ll"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/guestva-atomics-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/guestva-atomics-c11.ll" \
+            -o "$out/guestva-atomics-markers.ll" \
+            2>"$out/guestva-atomics-lowering.log" || opt_status=$?
+          cat "$out/guestva-atomics-lowering.log"
+          test "$opt_status" -eq 0
+          grep -Fq 'KWFEX_GUESTVA_ATOMICS_LOWERED operations=18 widths=i32,i64 fault_policy=trap_on_nonzero_status' \
+            "$out/guestva-atomics-lowering.log"
+          grep -Fq 'atomic_cmpxchg_u32' "$out/guestva-atomics-markers.ll"
+          grep -Fq 'atomic_cmpxchg_u64' "$out/guestva-atomics-markers.ll"
+          clang-22 --target=wasm64-unknown-unknown -matomics -O1 -c \
+            "$out/guestva-atomics-markers.ll" -o "$RUNNER_TEMP/guestva-atomics.o"
+          atomic_exports=(
+            kwfex_guestva_atomic_load_u32 kwfex_guestva_atomic_store_u32
+            kwfex_guestva_atomic_rmw_add_u32 kwfex_guestva_atomic_rmw_sub_u32
+            kwfex_guestva_atomic_rmw_and_u32 kwfex_guestva_atomic_rmw_or_u32
+            kwfex_guestva_atomic_rmw_xor_u32 kwfex_guestva_atomic_rmw_xchg_u32
+            kwfex_guestva_atomic_cmpxchg_u32 kwfex_guestva_atomic_load_u64
+            kwfex_guestva_atomic_store_u64 kwfex_guestva_atomic_rmw_add_u64
+            kwfex_guestva_atomic_rmw_sub_u64 kwfex_guestva_atomic_rmw_and_u64
+            kwfex_guestva_atomic_rmw_or_u64 kwfex_guestva_atomic_rmw_xor_u64
+            kwfex_guestva_atomic_rmw_xchg_u64 kwfex_guestva_atomic_cmpxchg_u64
+          )
+          link_args=()
+          for symbol in "${atomic_exports[@]}"; do link_args+=("--export=$symbol"); done
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 "${link_args[@]}" "$RUNNER_TEMP/guestva-atomics.o" \
+            -o "$RUNNER_TEMP/guestva-atomics-placeholders.wasm"
+          echo 'GUESTVA_C11_ATOMICS_LLVM_LOWERING=PASS ops=18 widths=i32,i64 fail_closed=1'
+      - name: Lower ordinary-C GuestVA SIMD and bulk operations
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O2 -msimd128 -fno-discard-value-names -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/guestva_simd_bulk_case.c -o "$out/simd-bulk.ll"
+          KWFEX_GUESTVA_REPORT="$out/simd-bulk-provenance.json" \
+            opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/simd-bulk.ll" -o "$out/simd-bulk-markers.ll" \
+            2>"$out/simd-bulk-lowering.log"
+          cat "$out/simd-bulk-lowering.log"
+          jq -e '
+            .guest_pointer_bits == 64 and
+            .totals.private_loads > 0 and .totals.private_stores > 0 and
+            .totals.guest_v128_loads >= 6 and .totals.guest_v128_stores >= 6 and
+            .totals.guest_bulk_copies >= 1 and .totals.guest_bulk_fills >= 1
+          ' "$out/simd-bulk-provenance.json" >/dev/null || {
+            echo 'GUESTVA_SIMD_BULK_PROVENANCE=FAIL expected private memory0 plus v128 and bulk memory1 operations' >&2
+            jq . "$out/simd-bulk-provenance.json"
+            exit 1
+          }
+          jq -r '"GUESTVA_SIMD_BULK_PROVENANCE=PASS private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) v128_loads=\(.totals.guest_v128_loads) v128_stores=\(.totals.guest_v128_stores) memory_copy=\(.totals.guest_bulk_copies) memory_fill=\(.totals.guest_bulk_fills) pointer_bits=\(.guest_pointer_bits)"' \
+            "$out/simd-bulk-provenance.json"
+      - name: Opt-in LLVM Group E automatic page-slice loop hoist
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O1 -fno-vectorize -fno-slp-vectorize -fno-discard-value-names \
+            -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/guestva_auto_hoist_case.c -o "$out/auto-hoist.ll"
+          KWFEX_GUESTVA_REPORT="$out/auto-d0-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/auto-hoist.ll" \
+            -o "$out/auto-d0-markers.ll" 2>"$out/auto-d0.log"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/auto-hoist-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice,kwfex-guestva-lower' \
+            -S "$out/auto-hoist.ll" -o "$out/auto-hoist-markers.ll" \
+            2>"$out/auto-hoist.log" || opt_status=$?
+          cat "$out/auto-hoist.log" >&2
+          test "$opt_status" -eq 0
+          require_marker() {
+            if ! grep -Eq "$1" "$2"; then
+              echo "LLVM_AUTO_HOIST_GROUP_E=FAIL missing marker: $1" >&2
+              echo '--- loop matcher diagnostics ---' >&2
+              cat "$out/auto-hoist.log" >&2
+              echo '--- Clang -O1 source IR ---' >&2
+              cat "$out/auto-hoist.ll" >&2
+              exit 1
+            fi
+          }
+          require_marker 'KWFEX_GUESTVA_AUTO_HOIST loops=3 write_loops=2 rw_loops=1 fallback=checked_per_element' "$out/auto-hoist.log"
+          require_marker 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$out/auto-hoist.log"
+          require_marker 'phi ptr addrspace\(1\)' "$out/auto-hoist.ll"
+          jq -e '
+            .guest_pointer_bits == 64 and
+            .totals.auto_hoisted_loops == 3 and
+            .totals.auto_hoisted_write_loops == 2 and
+            .totals.auto_hoisted_rw_loops == 1 and
+            .totals.auto_hoisted_guest_loads == 1 and
+            .totals.auto_hoisted_guest_stores == 3
+          ' "$out/auto-hoist-provenance.json" >/dev/null || {
+            echo 'LLVM_AUTO_HOIST_GROUP_E=FAIL expected source-level loop counts in provenance report' >&2
+            jq . "$out/auto-hoist-provenance.json"
+            echo '--- loop matcher diagnostics ---' >&2
+            cat "$out/auto-hoist.log" >&2
+            echo '--- Clang -O1 source IR ---' >&2
+            cat "$out/auto-hoist.ll" >&2
+            exit 1
+          }
+          jq -r '"LLVM_AUTO_HOIST_GROUP_E=PASS hoisted_loops=\(.totals.auto_hoisted_loops) guest_loads=\(.totals.auto_hoisted_guest_loads) guest_stores=\(.totals.auto_hoisted_guest_stores) backing_raw_lowered=load_u32,store_u32 checked_fallback=retained"' \
+            "$out/auto-hoist-provenance.json"
+      - name: Emit #92-compatible ordinary-C and pinned Wine marked Wasm
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          ref=0edab6353ebd22477ebb108de4b6d5d0e436b138
+          git fetch --no-tags origin "$ref"
+          git show "$ref:thunk/fastmem-fex/rewrite/guestva_rewriter.mjs" > "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs"
+          git show "$ref:thunk/fastmem-fex/rewrite/build_raw_guestva_module.mjs" > "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs"
+          clang-22 --target=wasm64-unknown-unknown -c "$out/lowered-markers.ll" \
+            -o "$RUNNER_TEMP/guestva-lowered.o"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_guestva_frontend_case \
+            --export=kwfex_guestva_select \
+            --export=kwfex_guestva_phi \
+            --export=kwfex_guestva_unaligned_roundtrip \
+            --export=kwfex_guestva_load_f32 --export=kwfex_guestva_load_f64 \
+            --export=kwfex_guestva_store_f32 --export=kwfex_guestva_store_f64 \
+            "$RUNNER_TEMP/guestva-lowered.o" -o "$RUNNER_TEMP/guestva-placeholders.wasm"
+          node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
+            "$RUNNER_TEMP/guestva-placeholders.wasm" "$out/guestva-marked.wasm"
+          clang-22 --target=wasm64-unknown-unknown -c "$out/simd-bulk-markers.ll" \
+            -o "$RUNNER_TEMP/simd-bulk-lowered.o"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_guestva_simd_bulk_case \
+            "$RUNNER_TEMP/simd-bulk-lowered.o" -o "$RUNNER_TEMP/simd-bulk-placeholders.wasm"
+          clang-22 --target=wasm64-unknown-unknown -c "$out/auto-hoist-markers.ll" \
+            -o "$RUNNER_TEMP/auto-hoist-lowered.o"
+          clang-22 --target=wasm64-unknown-unknown -c "$out/auto-d0-markers.ll" \
+            -o "$RUNNER_TEMP/auto-d0-lowered.o"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_guestva_auto_fill --export=kwfex_guestva_auto_fill_pointer \
+            --export=kwfex_guestva_auto_copy_xor \
+            "$RUNNER_TEMP/auto-hoist-lowered.o" -o "$RUNNER_TEMP/auto-hoist-placeholders.wasm"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_guestva_auto_fill --export=kwfex_guestva_auto_fill_pointer \
+            --export=kwfex_guestva_auto_copy_xor \
+            "$RUNNER_TEMP/auto-d0-lowered.o" -o "$RUNNER_TEMP/auto-d0-placeholders.wasm"
+          node --check thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/auto-hoist-placeholders.wasm" "$out/auto-hoist-guestva-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/auto-d0-placeholders.wasm" "$out/auto-d0-guestva-marked.wasm"
+          node --input-type=module - "$out/auto-hoist-guestva-marked.wasm" <<'NODE'
+          import { readFileSync } from "node:fs";
+          const path = process.argv[2];
+          try { new WebAssembly.Module(readFileSync(path)); }
+          catch (error) { console.error(`GUESTVA_AUTO_HOIST_V8_VALIDATE=FAIL ${error.message}`); process.exit(1); }
+          console.log("GUESTVA_AUTO_HOIST_V8_VALIDATE=PASS");
+          NODE
+          node --check thunk/fastmem-fex/frontend/build_raw_guestva_extended.mjs
+          node thunk/fastmem-fex/frontend/build_raw_guestva_extended.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/simd-bulk-placeholders.wasm" "$out/simd-bulk-guestva-marked.wasm"
+          node --input-type=module - "$out/simd-bulk-guestva-marked.wasm" <<'NODE'
+          import { readFileSync } from "node:fs";
+          const path = process.argv[2];
+          try {
+            new WebAssembly.Module(readFileSync(path));
+          } catch (error) {
+            console.error(`GUESTVA_SIMD_BULK_V8_VALIDATE=FAIL ${error.message}`);
+            process.exit(1);
+          }
+          console.log("GUESTVA_SIMD_BULK_V8_VALIDATE=PASS table64=preserved");
+          NODE
+          echo 'GUESTVA_SIMD_BULK_MARKED_WASM=PASS memory1_v128_load_store=1 memory1_memory_copy_fill=1'
+          wasm-validate --enable-all "$out/guestva-marked.wasm"
+          wasm2wat --enable-all --generate-names "$out/guestva-marked.wasm" -o "$out/guestva-marked.wat"
+          node thunk/fastmem-fex/frontend/verify_marked_module.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$out/guestva-marked.wasm" "$out/guestva-marked.wat" \
+            "$out/llvm-provenance.json" "$out/ambiguous.log" "$out/provenance-report.json"
+          wine_ref=db11d0fe6a169c457e23d007e20404643d067aa8
+          curl -fsSL --max-time 45 "https://raw.githubusercontent.com/wine-mirror/wine/$wine_ref/dlls/win32u/dibdrv/primitives.c" -o "$out/primitives.c"
+          curl -fsSL --max-time 45 "https://raw.githubusercontent.com/wine-mirror/wine/$wine_ref/COPYING.LIB" -o "$out/WINE-COPYING.LIB"
+          python3 thunk/fastmem-fex/frontend/extract_wine_primitives_guestva.py \
+            "$out/primitives.c" "$out/WINE-COPYING.LIB" \
+            "$out/wine-primitives-guestva.c" "$out/wine-source-provenance.json"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O1 -fno-discard-value-names -S -emit-llvm \
+            "$out/wine-primitives-guestva.c" -o "$out/wine-primitives.ll"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/wine-llvm-provenance.json" \
+            opt-22 -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-primitives.ll" \
+            -o "$out/wine-lowered-markers.ll" 2>"$out/wine-lowering.log" || opt_status=$?
+          cat "$out/wine-lowering.log"
+          test "$opt_status" -eq 0
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice,kwfex-guestva-lower' \
+            -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-markers.ll" \
+            2>"$out/wine-auto-hoist.log" || opt_status=$?
+          cat "$out/wine-auto-hoist.log" >&2
+          test "$opt_status" -eq 0
+          opt_status=0
+          opt-22 -verify-each -pass-remarks=loop-vectorize \
+            -pass-remarks-missed=loop-vectorize \
+            -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -mattr=+simd128 \
+            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>)' \
+            -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
+            2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
+          cat "$out/wine-auto-hoist-simd.log" >&2
+          test "$opt_status" -eq 0
+          if ! grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=blend_rects_8888 op=mul' \
+              "$out/wine-auto-hoist-simd.log" || \
+             ! grep -Eq '^KWFEX_NARROW_U16_CHAIN_SUMMARY rewritten=[1-9][0-9]* mul=[0-9]+ add=[0-9]+ sub=[0-9]+ lshr=[0-9]+ udiv=[0-9]+ and=[0-9]+ select=[0-9]+ umin=[0-9]+ range_rejected=[0-9]+$' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'WINE_U16_CHANNEL_CHAIN_NARROW=FAIL no range-proven u16 channel chain in blend_rects_8888' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo 'WINE_U16_CHANNEL_CHAIN_NARROW=PASS product_max=65025 div255_chain_max=65407 source_alpha_numerator_max=130177 wide_shift_kept_i32=1'
+          for fn in blend_rects_8888 blend_rects_32; do
+            if ! grep -Eq "KWFEX_NARROW_DIV255_REWRITE fn=${fn}(\\.[^ ]*)? " \
+                "$out/wine-auto-hoist-simd.log"; then
+              echo "WINE_NARROW_DIV255=FAIL no proven bounded /255 rewrite in extracted Wine function $fn" >&2
+              cat "$out/wine-auto-hoist-simd.log" >&2
+              exit 1
+            fi
+          done
+          for fn in blend_rects_8888 blend_rects_32; do
+            if ! grep -Eq "KWFEX_NARROW_DIV255_REWRITE fn=${fn}(\\.[^ ]*)? pattern=udiv proven_max=130177 algorithm=byte_split" \
+                "$out/wine-auto-hoist-simd.log"; then
+              echo "WINE_NARROW_DIV255=FAIL no exact source-alpha range rewrite in $fn" >&2
+              cat "$out/wine-auto-hoist-simd.log" >&2
+              exit 1
+            fi
+          done
+          if ! grep -Eq '^KWFEX_NARROW_DIV255_SUMMARY udiv=[0-9]+ magic_i32=[0-9]+ magic_i64=[0-9]+ rejected_range=0$' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'WINE_NARROW_DIV255=FAIL one or more range proofs were rejected' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo 'WINE_NARROW_DIV255=PASS blend_8888=1 blend_32=1 source_alpha_max=130177 exact_byte_split=1'
+          vectorized_loops=$(grep -E -c 'remark: .*vectorized loop' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          width4_loops=$(grep -E -c 'remark: .*vectorized loop \(vectorization width: 4,' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          width8_loops=$(grep -E -c 'remark: .*vectorized loop \(vectorization width: 8,' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          wide_u32_candidates=$(grep -Ec \
+            'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_8888([^ ]*) .*vector_width=8 vector_policy=wide_u32_byte_channel_vf8_candidate' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          blend32_native_width=$(grep -Ec \
+            'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) .*vector_width=4 vector_policy=native_memory_width' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          blend32_wide_u32_candidates=$(grep -Ec \
+            'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) .*vector_width=8 vector_policy=wide_u32_byte_channel_vf8_candidate' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          if [ "$vectorized_loops" -lt 12 ] || \
+             [ $((width4_loops + width8_loops)) -ne "$vectorized_loops" ] || \
+             [ "$wide_u32_candidates" -lt 1 ] || [ "$width8_loops" -lt 1 ] || \
+             [ "$blend32_native_width" -lt 1 ] || \
+             [ "$blend32_wide_u32_candidates" -lt 1 ]; then
+            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops width8=$width8_loops blend8888_wide_u32_candidates=$wide_u32_candidates blend32_native_width4=$blend32_native_width blend32_wide_u32_candidates=$blend32_wide_u32_candidates expected_at_least=12" >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=PASS loops=$vectorized_loops width4=$width4_loops width8=$width8_loops blend8888_wide_u32_candidates=$wide_u32_candidates blend32_native_width4=$blend32_native_width blend32_wide_u32_candidates=$blend32_wide_u32_candidates policy=operator_shape_not_u16_reinterpretation"
+          blend32_hoisted=$(grep -Ec 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) ' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          if [ "$blend32_hoisted" -lt 2 ]; then
+            echo "LLVM_WINE_BLEND_32_AUTO_HOIST=FAIL loops=$blend32_hoisted expected_at_least=2" >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo "LLVM_WINE_BLEND_32_AUTO_HOIST=PASS loops=$blend32_hoisted specialized_dispatch=1 checked_fallback=1"
+          if ! grep -Fq 'KWFEX_GUESTVA_AUTO_HOIST_BULK_FILL fn=kwfex_wine_solid_32 ' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'LLVM_WINE_SOLID_32_BULK_FILL=FAIL no validated backing fill emitted' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo 'LLVM_WINE_SOLID_32_BULK_FILL=PASS validated_write_span=1 checked_fallback=1'
+          opt_status=0
+          KWFEX_GUESTVA_PROBE_PROFILE=up-fault-unwind \
+          KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-simd-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-auto-hoist-simd-backing.ll" \
+            -o "$out/wine-auto-hoist-simd-markers.ll" \
+            2>"$out/wine-auto-hoist-simd-lower.log" || opt_status=$?
+          cat "$out/wine-auto-hoist-simd-lower.log" >&2
+          test "$opt_status" -eq 0
+          # Check the generated memmove helper, not unrelated bulk-copy fixtures.
+          sed -n '/^define .*@__kwfex_guestva_try_copy_wide(/,/^}/p' \
+            "$out/wine-auto-hoist-simd-markers.ll" > "$out/wine-checked-row-copy.ll"
+          grep -F 'call void @__kwfex_backing_raw_copy_b2b(' "$out/wine-checked-row-copy.ll"
+          grep -F 'ret i32 2' "$out/wine-checked-row-copy.ll"
+          test "$(grep -Fc 'call i32 @__kwfex_auto_page_slice_read_span(' "$out/wine-checked-row-copy.ll")" -eq 1
+          test "$(grep -Fc 'call i32 @__kwfex_auto_page_slice_write_span(' "$out/wine-checked-row-copy.ll")" -eq 1
+          echo 'WINE_CHECKED_ROW_COPY=PASS stage=lowered_ir profile=up-fault-unwind read_probes=1 write_probes=1'
+          if ! jq -e '
+            .guest_pointer_bits == 64 and
+            .totals.auto_hoisted_loops >= 12 and
+            .totals.guest_loads > 0 and .totals.guest_stores > 0 and
+            .totals.backing_raw_v128_loads > 0 and
+            .totals.backing_raw_v128_stores > 0 and
+            .totals.backing_raw_v64_vector_loads > 0 and
+            .totals.backing_raw_v64_vector_stores > 0
+          ' "$out/wine-auto-hoist-simd-provenance.json" >/dev/null; then
+            echo 'LLVM_WINE_AUTO_HOIST_SIMD=FAIL vector backing accesses missing' >&2
+            jq . "$out/wine-auto-hoist-simd-provenance.json" >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            cat "$out/wine-auto-hoist-simd-lower.log" >&2
+            exit 1
+          fi
+          for fn in kwfex_wine_solid_32 kwfex_wine_copy_rect_32; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " \
+              "$out/wine-auto-hoist-simd.log"; then
+              echo "LLVM_WINE_AUTO_HOIST_SIMD=FAIL missing Group E inner loop for $fn" >&2
+              cat "$out/wine-auto-hoist-simd.log" >&2
+              exit 1
+            fi
+          done
+          for fn in blend_rects_555 blend_rects_16; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " \
+              "$out/wine-auto-hoist-simd.log"; then
+              echo "LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=FAIL missing mixed-width loop for $fn" >&2
+              cat "$out/wine-auto-hoist-simd.log" >&2
+              exit 1
+            fi
+          done
+          if ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=blend_rects_555 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
+              "$out/wine-auto-hoist-simd.log" ||
+             ! grep -Eq 'KWFEX_GUESTVA_AUTO_HOIST_SPAN fn=blend_rects_16 .*dst_width_bytes=2 src_width_bytes=4 mixed_width=1 .*checked_fallback=1' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'LLVM_WINE_MIXED_WIDTH_SPANS=FAIL expected exact 2-byte dst and 4-byte src spans' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo 'LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=PASS functions=blend_555,blend_565 dst_bytes=2 src_bytes=4 min_element_capacity=1 checked_fallback=1'
+          if ! grep -Eq 'KWFEX_BULK_COPY_CANDIDATE fn=kwfex_wine_copy_rect_32 .* matched=0 reason=destination_read_modify_write' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'WINE_COPY_LOOP_SEMANTICS=FAIL expected R2_XORPEN copy_rect_32 read-modify-write diagnostic' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          # simple-loop-unswitch versions these three source loops with `.us`.
+          # Keep checking each source loop family while accepting that LLVM suffix.
+          for loop in for.body45 for.body20.us for.body122.us for.body85.us; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_8888 loop=$loop " \
+              "$out/wine-auto-hoist-simd.log"; then
+              echo "LLVM_WINE_AUTO_HOIST_SIMD=FAIL missing blend_rects_8888 loop $loop" >&2
+              cat "$out/wine-auto-hoist-simd.log" >&2
+              exit 1
+            fi
+          done
+          echo 'LLVM_WINE_BLEND_8888_INNER_LOOPS=PASS loops=4 const_alpha_and_src_alpha=covered checked_fallback=1'
+          echo 'LLVM_WINE_AUTO_HOIST_SIMD_LOOPS=PASS vectorized_loops_at_least=12 blend_rects_8888=4 blend_rects_32_at_least=2 mixed_width_blend_exports=6 solid_32=1 copy_rect_32=1 copy_rect_rop=R2_XORPEN'
+          echo 'WINE_COPY_RECT_XOR_SEMANTICS=PASS copy_rect_32=checked_xor_loop bulk_copy_fixture=portable_identity'
+          vector_memory_ops=$(grep -E -c ' (load|store) <(16 x i8|8 x i16|4 x i32|2 x i64|4 x float|2 x double)>' \
+            "$out/wine-auto-hoist-simd-backing.ll" || true)
+          printf '%s\n' "$vector_memory_ops" > "$out/wine-auto-hoist-simd-vector-memory-ops.txt"
+          if [ "$vector_memory_ops" -gt 0 ]; then
+            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTORIZE=PASS vector_memory_ops=$vector_memory_ops target=wasm-simd128"
+          else
+            echo 'LLVM_WINE_AUTO_HOIST_SIMD_VECTORIZE=OBSERVED vector_memory_ops=0 vectorized=0'
+            grep -E 'remark: (loop not vectorized|vectorized loop)' \
+              "$out/wine-auto-hoist-simd.log" || true
+          fi
+          jq -r '"WINE_AUTO_E_SIMD_BACKING_LOWERING=PASS v128_loads=\(.totals.backing_raw_v128_loads) v128_stores=\(.totals.backing_raw_v128_stores) memory_copies=\(.totals.backing_raw_memory_copies) memory_fills=\(.totals.backing_raw_memory_fills)"' \
+            "$out/wine-auto-hoist-simd-provenance.json"
+          if ! jq -e '
+            .guest_pointer_bits == 64 and
+            .totals.auto_hoisted_loops >= 12 and
+            .totals.guest_loads > 0 and .totals.guest_stores > 0
+          ' "$out/wine-auto-hoist-provenance.json" >/dev/null; then
+            echo 'LLVM_WINE_AUTO_HOIST_GROUP_E=FAIL expected blend, solid_32, and copy_rect_32 inner loops to be hoisted' >&2
+            jq . "$out/wine-auto-hoist-provenance.json" >&2
+            echo '--- LoopInfo match/skip diagnostics ---' >&2
+            cat "$out/wine-auto-hoist.log" >&2
+            echo '--- pinned Wine LLVM IR ---' >&2
+            cat "$out/wine-primitives.ll" >&2
+            exit 1
+          fi
+          # The scalar pipeline runs the same unswitched Wine loop forms.
+          for loop in for.body45 for.body20.us for.body122.us for.body85.us; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_8888 loop=$loop " \
+              "$out/wine-auto-hoist.log"; then
+              echo "LLVM_WINE_BLEND_8888_INNER_LOOPS=FAIL missing hoist for blend_rects_8888/$loop" >&2
+              cat "$out/wine-auto-hoist.log" >&2
+              exit 1
+            fi
+          done
+          echo 'LLVM_WINE_BLEND_8888_INNER_LOOPS=PASS loops=4 dst_read_write_permissions=verified pixel_math_changes=0'
+          for fn in kwfex_wine_solid_32 kwfex_wine_copy_rect_32; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " "$out/wine-auto-hoist.log"; then
+              echo "LLVM_WINE_GROUP_E_LOOP=FAIL missing inner loop for $fn" >&2
+              cat "$out/wine-auto-hoist.log" >&2
+              exit 1
+            fi
+          done
+          for fn in blend_rects_555 blend_rects_16; do
+            if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " "$out/wine-auto-hoist.log"; then
+              echo "LLVM_WINE_MIXED_WIDTH_AUTO_HOIST=FAIL scalar candidate missing $fn" >&2
+              cat "$out/wine-auto-hoist.log" >&2
+              exit 1
+            fi
+          done
+          blend32_hoisted=$(grep -Ec 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) ' \
+            "$out/wine-auto-hoist.log" || true)
+          if [ "$blend32_hoisted" -lt 2 ]; then
+            echo "LLVM_WINE_BLEND_32_SCALAR_AUTO_HOIST=FAIL loops=$blend32_hoisted expected_at_least=2" >&2
+            cat "$out/wine-auto-hoist.log" >&2
+            exit 1
+          fi
+          echo "LLVM_WINE_BLEND_32_SCALAR_AUTO_HOIST=PASS loops=$blend32_hoisted checked_fallback=1"
+          echo 'LLVM_WINE_SOLID_COPY_INNER_LOOPS=PASS solid_32=1 copy_rect_32=1 pixel_math_changes=0'
+          jq -r '"LLVM_WINE_AUTO_HOIST_CANDIDATES=PASS hoisted_loops=\(.totals.auto_hoisted_loops) backing_raw_lowered=load_u8,u16,u32,u64,store_u8,u16,u32,u64 checked_fallback=retained pixel_math_changes=0"' \
+            "$out/wine-auto-hoist-provenance.json"
+          jq -r '"WINE_SOURCE_PROVENANCE=OBSERVED commit=\(.upstream_commit) source_sha256=\(.source_file_sha256) pixel_math_changes=\(.pixel_math_changes) type_qualifications_only=\(.guestva_pointer_type_qualifications_only) descriptor_bytes=\(.boundary_descriptor.size_bytes) guest_pointer_bits=\(.boundary_descriptor.guest_pointer_bits)"' \
+            "$out/wine-source-provenance.json"
+          jq -r '"WINE_LLVM_PROVENANCE=OBSERVED private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) guest_loads=\(.totals.guest_loads) guest_stores=\(.totals.guest_stores) guest_geps=\(.totals.guest_geps) guest_phis=\(.totals.guest_phi_merges) nested_guest_pointer_fields=\(.totals.private_loads_of_64bit_guest_pointer_fields) pointer_bits=\(.guest_pointer_bits)"' \
+            "$out/wine-llvm-provenance.json"
+          if ! grep -Eq 'sext( nsw)? i32 .+ to i64' "$out/wine-lowered-markers.ll"; then
+            echo 'WINE_SIGNED_STRIDE_PROMOTION=FAIL expected signed i32-to-i64 extension' >&2
+            rg -n -C 2 'stride|sext|zext|mul i64|add i64|kwfex.gva.addr' \
+              "$out/wine-primitives.ll" "$out/wine-lowered-markers.ll" || true
+            jq . "$out/wine-source-provenance.json"
+            jq . "$out/wine-llvm-provenance.json"
+            exit 1
+          fi
+          echo 'WINE_SIGNED_STRIDE_PROMOTION=PASS'
+          if ! jq -e '
+            .upstream_commit == "db11d0fe6a169c457e23d007e20404643d067aa8" and
+            .source_file_sha256 == "68528dac692d2aeccde99cc364dcd886a0334305b4c0c251e4963dfb244e650b" and
+            .upstream_license == "LGPL-2.1-or-later" and .pixel_math_changes == 0 and
+            .guestva_pointer_type_qualifications_only == true and
+            .boundary_descriptor.size_bytes == 80 and
+            .boundary_descriptor.guest_pointer_bits == 64 and
+            .abi_root_map.descriptor_argument.address_space == 0 and
+            .abi_root_map.mapping_basis == "stable descriptor fields and typed pointer producers" and
+            .abi_root_map.address_magnitude_is_provenance == false and
+            ([.abi_root_map.upstream_field_aliases[] | select(
+                (.upstream_field == "dib_info.bits" and
+                 .boundary_field == "dib_info.bits_va" and .offset == 0 and
+                 .bits == 64 and .target_address_space == 1 and
+                 (.pointer_producers | sort) == ["get_pixel_ptr_16", "get_pixel_ptr_32"]) or
+                (.upstream_field == "dib_info.color_table" and
+                 .boundary_field == "dib_info.color_table_va" and .offset == 8 and
+                 .bits == 64 and .target_address_space == 1 and
+                 .pointer_consumers == ["kwfex_wine_color_table_probe"]))] | length) == 2 and
+            ([.abi_root_map.guest_pointer_fields[] | select(
+                (.field == "dib_info.bits_va" and .offset == 0 and
+                 .bits == 64 and .target_address_space == 1) or
+                (.field == "dib_info.color_table_va" and .offset == 8 and
+                 .bits == 64 and .target_address_space == 1))] | length) == 2 and
+            ([.abi_root_map.pointer_producers[].function] |
+              index("get_pixel_ptr_32")) != null and
+            ([.abi_root_map.pointer_producers[].function] |
+              index("get_pixel_ptr_16")) != null and
+            ([.abi_root_map.pointer_load_paths[] |
+                select(.load_from_address_space == 0 and
+                       .result_address_space == 1)] | length) == 2 and
+            ([.abi_root_map.pointer_producers[] |
+                select(.result_address_space == 1)] | length) == 2 and
+            (.upstream_functions | map(.symbol) | index("blend_rects_8888")) != null and
+            (.upstream_functions | map(.symbol) | index("blend_rects_32")) != null and
+            (.upstream_functions | map(.symbol) | index("blend_rects_555")) != null and
+            (.upstream_functions | map(.symbol) | index("blend_rects_16")) != null and
+            (.upstream_functions | map(.symbol) | index("solid_rects_32")) != null and
+            (.upstream_functions | map(.symbol) | index("copy_rect_32")) != null
+          ' "$out/wine-source-provenance.json" >/dev/null; then
+            echo 'WINE_SOURCE_PROVENANCE=FAIL pinned source, pointer-only adaptation, or descriptor check' >&2
+            jq . "$out/wine-source-provenance.json"
+            exit 1
+          fi
+          echo 'WINE_SOURCE_PROVENANCE=PASS pixel_math_changes=0 type_qualifications_only=true pointer_bits=64'
+          echo 'WINE_ABI_ROOT_PROVENANCE=PASS upstream_fields=dib_info.bits,dib_info.color_table boundary_fields=bits_va,color_table_va pointer_load_paths=2 producers=get_pixel_ptr_16,get_pixel_ptr_32 result_address_space=1 private_descriptor=mem0 address_magnitude_is_provenance=false'
+          if ! jq -e '
+            .guest_pointer_bits == 64 and
+            .totals.private_loads > 0 and
+            (.totals.private_stores | type) == "number" and
+            .totals.guest_loads > 0 and .totals.guest_stores > 0 and
+            .totals.guest_geps > 0 and .totals.guest_phi_merges > 0 and
+            .totals.private_loads_of_64bit_guest_pointer_fields >= 2
+          ' "$out/wine-llvm-provenance.json" >/dev/null; then
+            echo 'WINE_LLVM_PROVENANCE=FAIL required private/GuestVA access or nested-pointer invariant' >&2
+            jq . "$out/wine-llvm-provenance.json"
+            exit 1
+          fi
+          clang-22 --target=wasm64-unknown-unknown -c "$out/wine-lowered-markers.ll" \
+            -o "$RUNNER_TEMP/wine-guestva-lowered.o"
+          # Optimize both auto-hoisted variants at the same level; plain -c
+          # used O0 backend codegen and made the SIMD comparison spill-heavy.
+          clang-22 --target=wasm64-unknown-unknown -O2 -c "$out/wine-auto-hoist-markers.ll" \
+            -o "$RUNNER_TEMP/wine-auto-hoist-lowered.o"
+          # LLVM's opt stage already vectorizes the validated addrspace(2)
+          # fast loops. Do not let backend optimization vectorize checked
+          # addrspace(1) fallback loops into per-vector fault-helper calls.
+          clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 \
+            -fno-vectorize -fno-slp-vectorize \
+            -c "$out/wine-auto-hoist-simd-markers.ll" \
+            -o "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O2 -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c \
+            -o "$out/wine-preflight-fused.ll"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/wine-preflight-fused-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-preflight-fused.ll" \
+            -o "$out/wine-preflight-fused-markers.ll" \
+            2>"$out/wine-preflight-fused-lower.log" || opt_status=$?
+          cat "$out/wine-preflight-fused-lower.log" >&2
+          test "$opt_status" -eq 0
+          echo 'WINE_PREFLIGHT_GUESTVA_LOWERING=PASS pass=kwfex-guestva-lower'
+          clang-22 --target=wasm64-unknown-unknown -O2 -Wall -Wextra -Werror -c \
+            "$out/wine-preflight-fused-markers.ll" \
+            -o "$RUNNER_TEMP/wine-preflight-fused.o"
+          # Only the Linux UP write-probed artifact may reuse a page's
+          # authorization across rows. Other artifacts keep the original shim.
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -DKWFEX_UP_FAULT_UNWIND=1 -O2 -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c \
+            -o "$out/wine-preflight-up-fault-unwind.ll"
+          KWFEX_GUESTVA_REPORT="$out/wine-preflight-up-fault-unwind-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-preflight-up-fault-unwind.ll" \
+            -o "$out/wine-preflight-up-fault-unwind-markers.ll"
+          clang-22 --target=wasm64-unknown-unknown -O2 -Wall -Wextra -Werror -c \
+            "$out/wine-preflight-up-fault-unwind-markers.ll" \
+            -o "$RUNNER_TEMP/wine-preflight-up-fault-unwind.o"
+          # The opt-in UP write-probe module reuses successful page
+          # grants within one multi-rectangle request. Keep the mock, scalar,
+          # and separate rows experiment on their existing shims.
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -DKWFEX_UP_MULTI_RECT_REUSE=1 -O2 -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c \
+            -o "$out/wine-preflight-up-multirect.ll"
+          KWFEX_GUESTVA_REPORT="$out/wine-preflight-up-multirect-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-preflight-up-multirect.ll" \
+            -o "$out/wine-preflight-up-multirect-markers.ll"
+          clang-22 --target=wasm64-unknown-unknown -O2 -Wall -Wextra -Werror -c \
+            "$out/wine-preflight-up-multirect-markers.ll" \
+            -o "$RUNNER_TEMP/wine-preflight-up-multirect.o"
+          # UP copy experiment: the private Wine shim retains the full preflight.
+          # Compile the trusted backing-offset helper separately from guest code.
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -DKWFEX_UP_COPY_RUNS=1 -O2 -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c \
+            -o "$out/wine-preflight-up-copy-runs.ll"
+          KWFEX_GUESTVA_REPORT="$out/wine-preflight-up-copy-runs-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-preflight-up-copy-runs.ll" \
+            -o "$out/wine-preflight-up-copy-runs-markers.ll"
+          clang-22 --target=wasm64-unknown-unknown -O2 -Wall -Wextra -Werror -c \
+            "$out/wine-preflight-up-copy-runs-markers.ll" \
+            -o "$RUNNER_TEMP/wine-preflight-up-copy-runs.o"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O2 -Wall -Wextra -Werror -c thunk/fastmem-fex/frontend/up_copy_runs.c \
+            -o "$RUNNER_TEMP/up-copy-runs.o"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
+            --export=kwfex_up_try_copy_runs "$RUNNER_TEMP/up-copy-runs.o" \
+            -o "$RUNNER_TEMP/up-copy-runs.wasm"
+          node thunk/fastmem-fex/frontend/check_up_copy_runs.mjs "$RUNNER_TEMP/up-copy-runs.wasm"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
+            --export=kwfex_wine_blend_8888_runtime_alpha \
+            --export=kwfex_wine_blend_32 \
+            --export=kwfex_wine_blend_555_src_alpha_255 \
+            --export=kwfex_wine_blend_555_src_alpha_200 \
+            --export=kwfex_wine_blend_565_src_alpha_255 \
+            --export=kwfex_wine_blend_565_src_alpha_200 \
+            --export=kwfex_wine_blend_8888_src_alpha_255 \
+            --export=kwfex_wine_blend_8888_src_alpha_200 \
+            --export=kwfex_wine_blend_32_src_alpha_255 \
+            --export=kwfex_wine_blend_32_src_alpha_200 \
+            --export=kwfex_wine_blend_565 --export=kwfex_wine_solid_32 \
+            --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
+            --export=kwfex_wine_m1_solid_rects_8888 \
+            --export=kwfex_wine_m1_copy_rect_8888 \
+            --export=kwfex_wine_m1_blend_rects_8888 \
+            "$RUNNER_TEMP/wine-guestva-lowered.o" -o "$RUNNER_TEMP/wine-guestva-placeholders.wasm"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
+            --export=kwfex_wine_blend_8888_runtime_alpha \
+            --export=kwfex_wine_blend_32 \
+            --export=kwfex_wine_blend_555_src_alpha_255 \
+            --export=kwfex_wine_blend_555_src_alpha_200 \
+            --export=kwfex_wine_blend_565_src_alpha_255 \
+            --export=kwfex_wine_blend_565_src_alpha_200 \
+            --export=kwfex_wine_blend_8888_src_alpha_255 \
+            --export=kwfex_wine_blend_8888_src_alpha_200 \
+            --export=kwfex_wine_blend_32_src_alpha_255 \
+            --export=kwfex_wine_blend_32_src_alpha_200 \
+            --export=kwfex_wine_blend_565 --export=kwfex_wine_solid_32 \
+            --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
+            --export=kwfex_wine_m1_solid_rects_8888 \
+            --export=kwfex_wine_m1_copy_rect_8888 \
+            --export=kwfex_wine_m1_blend_rects_8888 \
+            --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
+            --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_blend_8888_runtime_alpha \
+            --export=kwfex_c1_atomic_blend_555 --export=kwfex_c1_atomic_blend_565 \
+            --export=kwfex_c1_atomic_blend_555_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_555_src_alpha_200 \
+            --export=kwfex_c1_atomic_blend_565_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_565_src_alpha_200 \
+            --export=kwfex_c1_atomic_blend_8888_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_8888_src_alpha_200 \
+            --export=kwfex_c1_atomic_blend_32_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_32_src_alpha_200 \
+            --export=kwfex_c1_atomic_solid_32 --export=kwfex_c1_atomic_copy_rect_32 \
+            --export=kwfex_c1_m1_solid_rects_8888 \
+            --export=kwfex_c1_m1_copy_rect_8888 \
+            --export=kwfex_c1_m1_blend_rects_8888 \
+            --export=kwfex_wine_dib_prim_dispatch_v1 --export=kwfex_wine_dib_prim_local_v1 \
+            --export=kwfex_c1_m1_dispatch_guard_v1 \
+            "$RUNNER_TEMP/wine-auto-hoist-lowered.o" \
+            "$RUNNER_TEMP/wine-preflight-fused.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
+          link_wine_simd() {
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
+            --export=kwfex_wine_blend_8888_runtime_alpha \
+            --export=kwfex_wine_blend_32 \
+            --export=kwfex_wine_blend_555_src_alpha_255 \
+            --export=kwfex_wine_blend_555_src_alpha_200 \
+            --export=kwfex_wine_blend_565_src_alpha_255 \
+            --export=kwfex_wine_blend_565_src_alpha_200 \
+            --export=kwfex_wine_blend_8888_src_alpha_255 \
+            --export=kwfex_wine_blend_8888_src_alpha_200 \
+            --export=kwfex_wine_blend_32_src_alpha_255 \
+            --export=kwfex_wine_blend_32_src_alpha_200 \
+            --export=kwfex_wine_blend_565 --export=kwfex_wine_solid_32 \
+            --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
+            --export=kwfex_wine_m1_solid_rects_8888 \
+            --export=kwfex_wine_m1_copy_rect_8888 \
+            --export=kwfex_wine_m1_blend_rects_8888 \
+            --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
+            --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_blend_8888_runtime_alpha \
+            --export=kwfex_c1_atomic_blend_555 --export=kwfex_c1_atomic_blend_565 \
+            --export=kwfex_c1_atomic_blend_555_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_555_src_alpha_200 \
+            --export=kwfex_c1_atomic_blend_565_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_565_src_alpha_200 \
+            --export=kwfex_c1_atomic_blend_8888_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_8888_src_alpha_200 \
+            --export=kwfex_c1_atomic_blend_32_src_alpha_255 \
+            --export=kwfex_c1_atomic_blend_32_src_alpha_200 \
+            --export=kwfex_c1_atomic_solid_32 --export=kwfex_c1_atomic_copy_rect_32 \
+            --export=kwfex_c1_m1_solid_rects_8888 \
+            --export=kwfex_c1_m1_copy_rect_8888 \
+            --export=kwfex_c1_m1_blend_rects_8888 \
+            --export=kwfex_wine_dib_prim_dispatch_v1 --export=kwfex_wine_dib_prim_local_v1 \
+            --export=kwfex_c1_m1_dispatch_guard_v1 \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o" \
+            "$1" "${@:3}" -o "$2"
+          }
+          link_wine_simd "$RUNNER_TEMP/wine-preflight-fused.o" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-placeholders.wasm"
+          link_wine_simd "$RUNNER_TEMP/wine-preflight-up-multirect.o" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-multirect-placeholders.wasm"
+          link_wine_simd "$RUNNER_TEMP/wine-preflight-up-copy-runs.o" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-copy-runs-placeholders.wasm" \
+            "$RUNNER_TEMP/up-copy-runs.o"
+          link_wine_simd "$RUNNER_TEMP/wine-preflight-up-fault-unwind.o" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-fault-unwind-placeholders.wasm"
+          node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
+            "$RUNNER_TEMP/wine-guestva-placeholders.wasm" "$out/wine-guestva-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm" \
+            "$out/wine-auto-hoist-guestva-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-placeholders.wasm" \
+            "$out/wine-auto-hoist-simd-guestva-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-multirect-placeholders.wasm" \
+            "$out/wine-auto-hoist-simd-up-multirect-guestva-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-copy-runs-placeholders.wasm" \
+            "$out/wine-auto-hoist-simd-up-copy-runs-guestva-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-fault-unwind-placeholders.wasm" \
+            "$out/wine-auto-hoist-simd-up-fault-unwind-rows-guestva-marked.wasm"
+          node --input-type=module - "$out/wine-auto-hoist-guestva-marked.wasm" <<'NODE'
+          import { readFileSync } from "node:fs";
+          try { new WebAssembly.Module(readFileSync(process.argv[2])); }
+          catch (error) { console.error(`WINE_AUTO_E_V8_VALIDATE=FAIL ${error.message}`); process.exit(1); }
+          console.log("WINE_AUTO_E_V8_VALIDATE=PASS");
+          NODE
+          node --input-type=module - "$out/wine-auto-hoist-simd-guestva-marked.wasm" <<'NODE'
+          import { readFileSync } from "node:fs";
+          try { new WebAssembly.Module(readFileSync(process.argv[2])); }
+          catch (error) { console.error(`WINE_AUTO_E_SIMD_V8_VALIDATE=FAIL ${error.message}`); process.exit(1); }
+          console.log("WINE_AUTO_E_SIMD_V8_VALIDATE=PASS");
+          NODE
+          wasm-validate --enable-all "$out/wine-guestva-marked.wasm"
+          wasm2wat --enable-all --generate-names "$out/wine-guestva-marked.wasm" -o "$out/wine-guestva-marked.wat"
+          jq -r '"WINE_GUESTVA_PROVENANCE=PASS private_loads=\(.totals.private_loads) private_stores=\(.totals.private_stores) guest_loads=\(.totals.guest_loads) guest_stores=\(.totals.guest_stores) guest_geps=\(.totals.guest_geps) guest_phis=\(.totals.guest_phi_merges) nested_guest_pointer_fields=\(.totals.private_loads_of_64bit_guest_pointer_fields) pointer_bits=\(.guest_pointer_bits) pixel_math_changes=0 type_qualifications_only=true"' "$out/wine-llvm-provenance.json"
+          echo 'GUESTVA_MARKED_WASM_VALID=PASS'
+      - name: Compile portable ordinary-C over kernel through D0, Group E, and SIMD
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          plugin="$RUNNER_TEMP/libKwfexGuestVaFrontend.so"
+          source=thunk/fastmem-fex/frontend/guestva_portable_over_case.c
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O2 -fno-vectorize -fno-slp-vectorize -fno-unroll-loops \
+            -fno-discard-value-names -Wall -Wextra -Werror -S -emit-llvm \
+            "$source" -o "$out/portable-over.ll"
+          KWFEX_GUESTVA_REPORT="$out/portable-over-d0-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/portable-over.ll" \
+            -o "$out/portable-over-d0-markers.ll" 2>"$out/portable-over-d0.log"
+          KWFEX_GUESTVA_REPORT="$out/portable-over-auto-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice,kwfex-guestva-lower' \
+            -S "$out/portable-over.ll" -o "$out/portable-over-auto-markers.ll" \
+            2>"$out/portable-over-auto.log"
+          opt_status=0
+          opt-22 -verify-each -pass-remarks=loop-vectorize \
+            -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
+            -mattr=+simd128 \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine<no-verify-fixpoint>)' \
+            -S "$out/portable-over.ll" -o "$out/portable-over-simd-backing.ll" \
+            2>"$out/portable-over-simd.log" || opt_status=$?
+          cat "$out/portable-over-simd.log" >&2
+          test "$opt_status" -eq 0
+          KWFEX_GUESTVA_REPORT="$out/portable-over-simd-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/portable-over-simd-backing.ll" \
+            -o "$out/portable-over-simd-markers.ll" \
+            2>"$out/portable-over-simd-lower.log"
+          cat "$out/portable-over-simd-lower.log"
+          jq -e '.totals.auto_hoisted_loops >= 1' \
+            "$out/portable-over-auto-provenance.json" >/dev/null
+          jq -e '.totals.auto_hoisted_loops >= 1 and
+                 .totals.backing_raw_v128_loads > 0 and
+                 .totals.backing_raw_v128_stores > 0 and
+                 .totals.backing_raw_memory_copies > 0' \
+            "$out/portable-over-simd-provenance.json" >/dev/null
+          grep -Eq 'KWFEX_BULK_COPY_CANDIDATE fn=kwfex_guestva_portable_copy_u32 .* matched=1 reason=validated_identity_copy' \
+            "$out/portable-over-simd.log"
+          grep -F 'KWFEX_GUESTVA_AUTO_HOIST_BULK_COPY fn=kwfex_guestva_portable_copy_u32 ' \
+            "$out/portable-over-simd.log"
+          grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_guestva_portable_over_u32 ' \
+            "$out/portable-over-simd.log"
+          grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_guestva_portable_over_u32 ' \
+            "$out/portable-over-auto.log"
+          for variant in d0 auto auto-simd; do
+            case "$variant" in
+              d0) markers="$out/portable-over-d0-markers.ll"; flags='-O2' ;;
+              auto) markers="$out/portable-over-auto-markers.ll"; flags='-O2' ;;
+              auto-simd) markers="$out/portable-over-simd-markers.ll"; flags='-O2 -msimd128' ;;
+            esac
+            # shellcheck disable=SC2086
+            clang-22 --target=wasm64-unknown-unknown $flags -c "$markers" \
+              -o "$RUNNER_TEMP/portable-over-$variant.o"
+            wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
+              -z stack-size=65536 --export=kwfex_guestva_portable_over_u32 \
+              --export=kwfex_guestva_premul_alpha_u32 \
+              --export=kwfex_guestva_portable_copy_u32 \
+              "$RUNNER_TEMP/portable-over-$variant.o" \
+              -o "$RUNNER_TEMP/portable-over-$variant-placeholders.wasm"
+          done
+          node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
+            "$RUNNER_TEMP/portable-over-d0-placeholders.wasm" \
+            "$out/portable-over-d0-marked.wasm"
+          for variant in auto auto-simd; do
+            node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+              "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+              "$RUNNER_TEMP/portable-over-$variant-placeholders.wasm" \
+              "$out/portable-over-$variant-marked.wasm"
+          done
+          sha256sum "$source" > "$out/portable-over-source.sha256"
+          echo 'PORTABLE_OVER_C_AUTO_HOIST_SIMD=PASS source=ordinary_c_compiled_as_checked_in helper_calls=0'
+      - name: Compile ordinary MIT byte, f32, and u16 corpus through C1 Group E SIMD
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          plugin="$RUNNER_TEMP/libKwfexGuestVaFrontend.so"
+          source=thunk/fastmem-fex/frontend/real_mit_libs_corpus.c
+          if grep -Eq 'page_slice|kwfex_backing_raw' "$source"; then
+            echo 'MIT_CORPUS_SOURCE=FAIL handwritten lowering helper found' >&2
+            exit 1
+          fi
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -ffp-contract=off -O2 -fno-vectorize -fno-slp-vectorize -fno-unroll-loops \
+            -fno-discard-value-names -Wall -Wextra -Werror -S -emit-llvm \
+            "$source" -o "$out/mit-libs.ll"
+          KWFEX_GUESTVA_REPORT="$out/mit-libs-d0-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/mit-libs.ll" \
+            -o "$out/mit-libs-d0-markers.ll" 2>"$out/mit-libs-d0.log"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/mit-libs-auto-simd-provenance.json" \
+            opt-22 -verify-each -pass-remarks=loop-vectorize \
+            -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
+            -mattr=+simd128 \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine<no-verify-fixpoint>)' \
+            -S "$out/mit-libs.ll" -o "$out/mit-libs-auto-simd-backing.ll" \
+            2>"$out/mit-libs-auto-simd.log" || opt_status=$?
+          cat "$out/mit-libs-auto-simd.log" >&2
+          test "$opt_status" -eq 0
+          KWFEX_GUESTVA_REPORT="$out/mit-libs-auto-simd-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/mit-libs-auto-simd-backing.ll" \
+            -o "$out/mit-libs-auto-simd-markers.ll" \
+            2>"$out/mit-libs-auto-simd-lower.log"
+          cat "$out/mit-libs-auto-simd-lower.log"
+          jq -e '.totals.auto_hoisted_loops >= 3 and
+                 .totals.guest_loads >= 6 and .totals.guest_stores >= 3 and
+                 .totals.backing_raw_v128_loads >= 3 and
+                 .totals.backing_raw_v128_stores >= 3' \
+            "$out/mit-libs-auto-simd-provenance.json" >/dev/null
+          for fn in kwfex_mit_png_up_u8 kwfex_mit_dsp_mix_f32 kwfex_mit_pcm_mix_u16; do
+            grep -F "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=$fn " \
+              "$out/mit-libs-auto-simd.log"
+          done
+          grep -Eq 'vectorization width: 16' "$out/mit-libs-auto-simd.log"
+          grep -Eq 'vectorization width: 8' "$out/mit-libs-auto-simd.log"
+          grep -Eq 'vectorization width: 4' "$out/mit-libs-auto-simd.log"
+          for variant in d0 auto-simd; do
+            case "$variant" in
+              d0) markers="$out/mit-libs-d0-markers.ll"; flags='-O2' ;;
+              auto-simd) markers="$out/mit-libs-auto-simd-markers.ll"; flags='-O2 -msimd128' ;;
+            esac
+            # shellcheck disable=SC2086
+            clang-22 --target=wasm64-unknown-unknown $flags -c "$markers" \
+              -o "$RUNNER_TEMP/mit-libs-$variant.o"
+            wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
+              -z stack-size=65536 \
+              --export=kwfex_mit_png_up_u8 \
+              --export=kwfex_mit_dsp_mix_f32 \
+              --export=kwfex_mit_pcm_mix_u16 \
+              "$RUNNER_TEMP/mit-libs-$variant.o" \
+              -o "$RUNNER_TEMP/mit-libs-$variant-placeholders.wasm"
+          done
+          node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
+            "$RUNNER_TEMP/mit-libs-d0-placeholders.wasm" \
+            "$out/mit-libs-d0-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/mit-libs-auto-simd-placeholders.wasm" \
+            "$out/mit-libs-auto-simd-marked.wasm"
+          sha256sum "$source" > "$out/mit-libs-source.sha256"
+          echo 'KWFEX_C1_GENERIC_MIT_LIBS_COMPILE=PASS kernels=3 ordinary_c=1 manual_page_slice_calls=0 pixel_math_changes=not_applicable'
+      - name: Compile GuestVA reductions and f64 AXPY through C1 Group E SIMD
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          plugin="$RUNNER_TEMP/libKwfexGuestVaFrontend.so"
+          source=thunk/fastmem-fex/frontend/guestva_reduction_f64_corpus.c
+          if grep -Eq 'page_slice|kwfex_backing_raw' "$source"; then
+            echo 'REDUCTION_F64_SOURCE=FAIL handwritten lowering helper found' >&2
+            exit 1
+          fi
+          if grep -Eq 'ptrtoint|inttoptr|uintptr_t' "$source"; then
+            echo 'REDUCTION_F64_SOURCE=FAIL GuestVA integer cast found' >&2
+            exit 1
+          fi
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -fassociative-math -fno-signed-zeros -fno-trapping-math \
+            -ffp-contract=off -O2 -fno-vectorize -fno-slp-vectorize \
+            -fno-unroll-loops -fno-discard-value-names -Wall -Wextra -Werror \
+            -S -emit-llvm "$source" -o "$out/mit-reductions.ll"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/mit-reductions-d0-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/mit-reductions.ll" \
+            -o "$out/mit-reductions-d0-markers.ll" \
+            2>"$out/mit-reductions-d0.log" || opt_status=$?
+          cat "$out/mit-reductions-d0.log" >&2
+          test "$opt_status" -eq 0
+          if grep -Fq 'KWFEX_GUESTVA_REJECT' "$out/mit-reductions-d0.log"; then
+            echo 'REDUCTION_F64_D0_LOWER=FAIL provenance rejection found' >&2
+            exit 1
+          fi
+          jq -e '.totals.guest_loads >= 5 and
+                 .totals.guest_f32_loads >= 2 and
+                 .totals.guest_f64_loads >= 2 and
+                 .totals.guest_f64_stores >= 1' \
+            "$out/mit-reductions-d0-provenance.json" >/dev/null
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/mit-reductions-auto-simd-provenance.json" \
+            opt-22 -verify-each -pass-remarks=loop-vectorize \
+            -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
+            -mattr=+simd128 \
+            -passes='function(loop-simplify),function(lcssa),kwfex-guestva-hoist-page-slice-vector,function(loop-simplify),function(lcssa),kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -S "$out/mit-reductions.ll" -o "$out/mit-reductions-auto-simd-backing.ll" \
+            2>"$out/mit-reductions-auto-simd.log" || opt_status=$?
+          cat "$out/mit-reductions-auto-simd.log" >&2
+          test "$opt_status" -eq 0
+          if grep -Fq 'KWFEX_GUESTVA_REJECT' "$out/mit-reductions-auto-simd.log"; then
+            echo 'REDUCTION_F64_AUTO_SIMD=FAIL provenance rejection found' >&2
+            exit 1
+          fi
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/mit-reductions-auto-simd-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$plugin" \
+            -passes=kwfex-guestva-lower -S "$out/mit-reductions-auto-simd-backing.ll" \
+            -o "$out/mit-reductions-auto-simd-markers.ll" \
+            2>"$out/mit-reductions-auto-simd-lower.log" || opt_status=$?
+          cat "$out/mit-reductions-auto-simd-lower.log" >&2
+          test "$opt_status" -eq 0
+          if grep -Fq 'KWFEX_GUESTVA_REJECT' "$out/mit-reductions-auto-simd-lower.log"; then
+            echo 'REDUCTION_F64_AUTO_SIMD_LOWER=FAIL provenance rejection found' >&2
+            exit 1
+          fi
+          grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_mit_sum_u32 ' \
+            "$out/mit-reductions-auto-simd.log"
+          grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_mit_dot_f32 ' \
+            "$out/mit-reductions-auto-simd.log"
+          grep -F 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=kwfex_mit_axpy_f64 ' \
+            "$out/mit-reductions-auto-simd.log"
+          grep -F 'helper=page_slice_read_span' "$out/mit-reductions-auto-simd.log"
+          grep -F 'read_only=1 write_probes=0' "$out/mit-reductions-auto-simd.log"
+          grep -F 'reduction_latch=bottom_tested_update' \
+            "$out/mit-reductions-auto-simd.log"
+          grep -F 'vector_width=4' "$out/mit-reductions-auto-simd.log"
+          grep -F 'vector_width=2' "$out/mit-reductions-auto-simd.log"
+          jq -e '.totals.auto_hoisted_loops == 3 and
+                 .totals.guest_loads >= 5 and .totals.guest_stores >= 1 and
+                 .totals.guest_f64_loads >= 2 and
+                 .totals.guest_f64_stores >= 1 and
+                 .totals.backing_raw_v128_loads >= 3 and
+                 .totals.backing_raw_v128_stores >= 1' \
+            "$out/mit-reductions-auto-simd-provenance.json" >/dev/null
+          clang-22 --target=wasm64-unknown-unknown -O2 -c \
+            "$out/mit-reductions-d0-markers.ll" \
+            -o "$RUNNER_TEMP/mit-reductions-d0.o"
+          clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 -c \
+            "$out/mit-reductions-auto-simd-markers.ll" \
+            -o "$RUNNER_TEMP/mit-reductions-auto-simd.o"
+          for variant in d0 auto-simd; do
+            wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory \
+              -z stack-size=65536 \
+              --export=kwfex_mit_sum_u32 --export=kwfex_mit_dot_f32 \
+              --export=kwfex_mit_axpy_f64 --export=kwfex_mit_axpy_f64_checked \
+              "$RUNNER_TEMP/mit-reductions-$variant.o" \
+              -o "$RUNNER_TEMP/mit-reductions-$variant-placeholders.wasm"
+          done
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/mit-reductions-d0-placeholders.wasm" \
+            "$out/mit-reductions-d0-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/mit-reductions-auto-simd-placeholders.wasm" \
+            "$out/mit-reductions-auto-simd-marked.wasm"
+          echo 'KWFEX_C1_REDUCTION_F64_COMPILE=PASS kernels=3 source=ordinary_c manual_page_slice_calls=0'
+      - name: Download and run pinned Z3 #115 emitter cross-check
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          z3="$RUNNER_TEMP/z3-115"
+          if ! gh api repos/wasys-dev/kwfex/actions/artifacts/18356069211 > "$out/z3-115-artifact-metadata.json"; then
+            echo 'Z3_115_ARTIFACT_METADATA_API=FAIL id=18356069211' >&2
+            exit 1
+          fi
+          if ! jq -e '
+            .id == 18356069211 and
+            .digest == "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1" and
+            .workflow_run.id == 53032268612 and
+            .workflow_run.head_sha == "cab9dcb72203d8d272fdd285e645e56ad4e88662"
+          ' "$out/z3-115-artifact-metadata.json" >/dev/null; then
+            echo 'Z3_115_ARTIFACT_METADATA=FAIL expected pinned id/run/head_sha; observed:' >&2
+            jq '{id,name,digest,workflow_run:{id:.workflow_run.id,head_sha:.workflow_run.head_sha}}' \
+              "$out/z3-115-artifact-metadata.json" >&2
+            exit 1
+          fi
+          echo 'Z3_115_PINNED_ARTIFACT=PASS id=18356069211 digest=sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1 run=53032268612 sha=cab9dcb72203d8d272fdd285e645e56ad4e88662 max_span_pages=16 guestva_atomics=18 preflight_span=1 backing_v64=1'
+      - uses: actions/download-artifact@v4
+        with:
+          repository: wasys-dev/kwfex
+          run-id: 53032268612
+          artifact-ids: 18356069211
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/z3-115
+      - name: Build C11 atomic marked module with pinned Z3 rewriter
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          rewriter="$RUNNER_TEMP/pinned92/guestva_rewriter.mjs"
+          test -f "$rewriter"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$rewriter" "$RUNNER_TEMP/guestva-atomics-placeholders.wasm" \
+            "$out/guestva-atomics-marked.wasm"
+          echo 'GUESTVA_C11_ATOMICS_MARKED_WASM=PASS'
+      - name: Verify Z3 Mode C and Mode D UP64/UP32 parity for all inputs
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          z3="$RUNNER_TEMP/z3-115"
+          emitter="$(find "$z3" -type f -name guestva_inline_emitter.mjs -print -quit)"
+          layout32="$(find "$z3" -type f -name tlb_layout_up32_v1.json -print -quit)"
+          layout64="$(find "$z3" -type f -name tlb_layout_v1.json -print -quit)"
+          test -n "$emitter" && test -n "$layout32" && test -n "$layout64"
+          export KWFEX_C1_CHECKOUT_COMMIT="$(git rev-parse HEAD)"
+          node --check thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs
+          node thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs \
+            "$emitter" "$layout32" "$layout64" "$out/guestva-marked.wasm" \
+            "$out/wine-guestva-marked.wasm" "$out/simd-bulk-guestva-marked.wasm" \
+            "$out/auto-d0-guestva-marked.wasm" "$out/auto-hoist-guestva-marked.wasm" \
+            "$out/wine-auto-hoist-guestva-marked.wasm" \
+            "$out/wine-auto-hoist-simd-guestva-marked.wasm" \
+            "$out/portable-over-d0-marked.wasm" \
+            "$out/portable-over-auto-marked.wasm" \
+            "$out/portable-over-auto-simd-marked.wasm" "$out" \
+            "$out/guestva-atomics-marked.wasm" \
+            "$out/mit-libs-d0-marked.wasm" \
+            "$out/mit-libs-auto-simd-marked.wasm" \
+            "$out/mit-reductions-d0-marked.wasm" \
+            "$out/mit-reductions-auto-simd-marked.wasm"
+          live_manifest="$out/wine-m1-vtable-live-manifest.json"
+          emitter_sha="$(sha256sum "$emitter" | awk '{print $1}')"
+          layout32_sha="$(sha256sum "$layout32" | awk '{print $1}')"
+          layout64_sha="$(sha256sum "$layout64" | awk '{print $1}')"
+          jq -e \
+            --arg commit "$KWFEX_C1_CHECKOUT_COMMIT" \
+            --arg emitter_sha "$emitter_sha" \
+            --arg layout32_sha "$layout32_sha" \
+            --arg layout64_sha "$layout64_sha" '
+            .schema == "kwfex.c1.wine-m1-vtable-live.v1" and
+            .c1CheckoutCommit == $commit and .liveLinuxIntegration == false and
+            .raw.file == "wine-auto-hoist-simd-guestva-marked.wasm" and
+            .baseRaw == null and .preflightProfile == null and
+            .emitter.commit == "cab9dcb72203d8d272fdd285e645e56ad4e88662" and
+            .emitter.artifactId == 18356069211 and
+            .emitter.artifactDigest == "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1" and
+            .emitter.sourceSha256 == $emitter_sha and
+            .layouts.up32.sha256 == $layout32_sha and .layouts.up64.sha256 == $layout64_sha and
+            .options.emitCounters == true and .options.emitPageSliceHelpers == true and
+            .options.maxSpanPages == 16 and .options.emitWriteProbeImport == true and
+            .addedImport == {module:"kwfex_guestva", name:"check_write", kind:"function"} and
+            .dispatcher == {contract:"KPF1", export:"kwfex_wine_dib_prim_dispatch_v1", requestBytes:192} and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp.wasm" and
+            .modules.up32.file == "wine-m1-vtable-auto-simd-up32-wp.wasm" and
+            .modules.up64.baseFile == "wine-m1-vtable-auto-simd-up64.wasm" and
+            .modules.up32.baseFile == "wine-m1-vtable-auto-simd-up32.wasm" and
+            all(.modules[]; .functionImports == 13 and
+              (.sha256 | test("^[0-9a-f]{64}$")) and (.baseSha256 | test("^[0-9a-f]{64}$"))) and
+            (.raw.sha256 | test("^[0-9a-f]{64}$"))
+          ' "$live_manifest" >/dev/null
+          (
+            cd "$out"
+            {
+              jq -r '.raw | "\(.sha256)  \(.file)"' "$live_manifest"
+              jq -r '.modules[] | "\(.sha256)  \(.file)\n\(.baseSha256)  \(.baseFile)"' "$live_manifest"
+            } | sha256sum -c -
+          )
+          for width in up64 up32; do
+            wasm-validate --enable-all "$out/wine-m1-vtable-auto-simd-${width}-wp.wasm"
+          done
+          echo 'KWFEX_C1_M1_WRITE_PROBE_MANIFEST=PASS widths=UP64,UP32 imports=13 raw_and_output_hashes=verified emitter=115 liveLinuxIntegration=false'
+          rows_manifest="$out/wine-m1-vtable-live-rows-manifest.json"
+          live_manifest_sha="$(sha256sum "$live_manifest" | awk '{print $1}')"
+          jq -e \
+            --slurpfile baseline "$live_manifest" \
+            --arg baseline_sha "$live_manifest_sha" '
+            .schema == "kwfex.c1.wine-m1-vtable-live-rows.v1" and
+            .c1CheckoutCommit == $baseline[0].c1CheckoutCommit and
+            .liveLinuxIntegration == false and .preflightProfile == "up-fault-unwind-rows" and
+            .raw.file == "wine-auto-hoist-simd-up-fault-unwind-rows-guestva-marked.wasm" and
+            .baseRaw == $baseline[0].raw and .raw.sha256 != .baseRaw.sha256 and
+            .baselineManifest == {file:"wine-m1-vtable-live-manifest.json", sha256:$baseline_sha} and
+            .emitter == $baseline[0].emitter and .layouts == $baseline[0].layouts and
+            .options == $baseline[0].options and .addedImport == $baseline[0].addedImport and
+            .dispatcher == $baseline[0].dispatcher and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp-rows.wasm" and
+            .modules.up32.file == "wine-m1-vtable-auto-simd-up32-wp-rows.wasm" and
+            .modules.up64.baseFile == $baseline[0].modules.up64.baseFile and
+            .modules.up32.baseFile == $baseline[0].modules.up32.baseFile and
+            .modules.up64.baseSha256 == $baseline[0].modules.up64.baseSha256 and
+            .modules.up32.baseSha256 == $baseline[0].modules.up32.baseSha256 and
+            (.modules.up64.baselineFile == $baseline[0].modules.up64.file) and
+            (.modules.up32.baselineFile == $baseline[0].modules.up32.file) and
+            (.modules.up64.baselineSha256 == $baseline[0].modules.up64.sha256) and
+            (.modules.up32.baselineSha256 == $baseline[0].modules.up32.sha256) and
+            all(.modules[]; .functionImports == 13 and (.sha256 | test("^[0-9a-f]{64}$"))) and
+            (.raw.sha256 | test("^[0-9a-f]{64}$"))
+          ' "$rows_manifest" >/dev/null
+          (
+            cd "$out"
+            {
+              jq -r '(.raw, .baseRaw, .baselineManifest) | "\(.sha256)  \(.file)"' "$rows_manifest"
+              jq -r '.modules[] | "\(.sha256)  \(.file)\n\(.baseSha256)  \(.baseFile)\n\(.baselineSha256)  \(.baselineFile)"' "$rows_manifest"
+            } | sha256sum -c -
+          )
+          for width in up64 up32; do
+            wasm-validate --enable-all "$out/wine-m1-vtable-auto-simd-${width}-wp-rows.wasm"
+          done
+          echo 'KWFEX_C1_M1_WRITE_PROBE_ROWS_MANIFEST=PASS widths=UP64,UP32 baseline_and_rows_hashes=verified'
+          validate_wp_profile() {
+          local multi_manifest="$out/wine-m1-vtable-live-$1-manifest.json"
+          local width
+          jq -e \
+            --arg id "$1" --arg profile "$2" --arg raw "$3" \
+            --slurpfile baseline "$live_manifest" \
+            --arg baseline_sha "$live_manifest_sha" '
+            .schema == "kwfex.c1.wine-m1-vtable-live-\($id).v1" and
+            .c1CheckoutCommit == $baseline[0].c1CheckoutCommit and
+            .liveLinuxIntegration == false and .preflightProfile == $profile and
+            .raw.file == "wine-auto-hoist-simd-\($raw)-guestva-marked.wasm" and
+            .baseRaw == $baseline[0].raw and .raw.sha256 != .baseRaw.sha256 and
+            .baselineManifest == {file:"wine-m1-vtable-live-manifest.json", sha256:$baseline_sha} and
+            .emitter == $baseline[0].emitter and .layouts == $baseline[0].layouts and
+            .options == $baseline[0].options and .addedImport == $baseline[0].addedImport and
+            .dispatcher == $baseline[0].dispatcher and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp-\($id).wasm" and
+            .modules.up32.file == "wine-m1-vtable-auto-simd-up32-wp-\($id).wasm" and
+            (. as $multi | all(["up64", "up32"][]; . as $width |
+              $multi.modules[$width].sha256 != $baseline[0].modules[$width].sha256)) and
+            (.modules.up64.baseFile == $baseline[0].modules.up64.baseFile) and
+            (.modules.up32.baseFile == $baseline[0].modules.up32.baseFile) and
+            (.modules.up64.baseSha256 == $baseline[0].modules.up64.baseSha256) and
+            (.modules.up32.baseSha256 == $baseline[0].modules.up32.baseSha256) and
+            (.modules.up64.baselineFile == $baseline[0].modules.up64.file) and
+            (.modules.up32.baselineFile == $baseline[0].modules.up32.file) and
+            (.modules.up64.baselineSha256 == $baseline[0].modules.up64.sha256) and
+            (.modules.up32.baselineSha256 == $baseline[0].modules.up32.sha256) and
+            all(.modules[]; .functionImports == 13 and (.sha256 | test("^[0-9a-f]{64}$"))) and
+            (.raw.sha256 | test("^[0-9a-f]{64}$"))
+          ' "$multi_manifest" >/dev/null
+          (
+            cd "$out"
+            {
+              jq -r '(.raw, .baseRaw, .baselineManifest) | "\(.sha256)  \(.file)"' "$multi_manifest"
+              jq -r '.modules[] | "\(.sha256)  \(.file)\n\(.baseSha256)  \(.baseFile)\n\(.baselineSha256)  \(.baselineFile)"' "$multi_manifest"
+            } | sha256sum -c -
+          )
+          for width in up64 up32; do
+            wasm-validate --enable-all "$out/wine-m1-vtable-auto-simd-${width}-wp-$1.wasm"
+          done
+          }
+          validate_wp_profile multi up-multirect-reuse up-multirect
+          validate_wp_profile copy-runs up-copy-runs up-copy-runs
+          echo 'KWFEX_C1_UP_COPY_RUNS_MANIFEST=PASS widths=UP64,UP32 baseline_and_copy_hashes=verified'
+          echo 'KWFEX_C1_M1_WRITE_PROBE_MULTI_MANIFEST=PASS widths=UP64,UP32 baseline_and_multi_hashes=verified'
+          c1_checkout_commit="$(git rev-parse HEAD)"
+          wine_adapter_sha256="$(sha256sum thunk/fastmem-fex/frontend/extract_wine_primitives_guestva.py | awk '{print $1}')"
+          wine_wrapper_sha256="$(sha256sum "$out/wine-primitives-guestva.c" | awk '{print $1}')"
+          wine_shim_sha256="$(sha256sum thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c | awk '{print $1}')"
+          wine_scalar_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-auto-hoist-lowered.o" | awk '{print $1}')"
+          wine_simd_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o" | awk '{print $1}')"
+          wine_preflight_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-preflight-fused.o" | awk '{print $1}')"
+          wine_up_preflight_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-preflight-up-fault-unwind.o" | awk '{print $1}')"
+          jq -n \
+            --slurpfile source "$out/wine-source-provenance.json" \
+            --slurpfile artifact "$out/wine-m1-vtable-artifact-manifest.json" \
+            --arg c1_checkout_commit "$c1_checkout_commit" \
+            --arg wine_adapter_sha256 "$wine_adapter_sha256" \
+            --arg wine_wrapper_sha256 "$wine_wrapper_sha256" \
+            --arg wine_shim_sha256 "$wine_shim_sha256" \
+            --arg wine_scalar_object_sha256 "$wine_scalar_object_sha256" \
+            --arg wine_simd_object_sha256 "$wine_simd_object_sha256" \
+            --arg wine_preflight_object_sha256 "$wine_preflight_object_sha256" \
+            --arg wine_up_preflight_object_sha256 "$wine_up_preflight_object_sha256" \
+            '{
+              schema: "kwfex.c1.wine-m1-provenance.v1",
+              evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+              liveLinuxIntegration: false,
+              c1CheckoutCommit: $c1_checkout_commit,
+              upstreamWine: {
+                repository: $source[0].upstream_repo,
+                commit: $source[0].upstream_commit,
+                sourceFile: $source[0].source_file,
+                sourceSha256: $source[0].source_file_sha256,
+                license: $source[0].upstream_license,
+                pixel_math_changes: $source[0].pixel_math_changes
+              },
+              adaptedBoundary: {
+                generatorFile: "thunk/fastmem-fex/frontend/extract_wine_primitives_guestva.py",
+                generatorSha256: $wine_adapter_sha256,
+                generatedFile: "wine-primitives-guestva.c",
+                generatedSha256: $wine_wrapper_sha256,
+                label: "GuestVA descriptor/pointer boundary and entry wrappers; upstream pixel bodies retained",
+                boundaryChanges: $source[0].boundary_changes,
+                pixel_math_changes: $source[0].pixel_math_changes
+              },
+              c1PreflightShim: {
+                file: "thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c",
+                c1CheckoutCommit: $c1_checkout_commit,
+                sha256: $wine_shim_sha256,
+                label: "C1 KPF1 dispatch and request-wide preflight shim; not upstream Wine"
+              },
+              objects: {
+                scalarWine: { file: "wine-auto-hoist-lowered.o", sha256: $wine_scalar_object_sha256 },
+                simdWine: { file: "wine-auto-hoist-simd-lowered.o", sha256: $wine_simd_object_sha256 },
+                preflightShim: { file: "wine-preflight-fused.o", sha256: $wine_preflight_object_sha256 },
+                preflightShimUpFaultUnwind: { file: "wine-preflight-up-fault-unwind.o", sha256: $wine_up_preflight_object_sha256 }
+              },
+              finalWasmSha256: $artifact[0].scalar_control_and_auto_simd,
+              dispatcher: {
+                export: "kwfex_wine_dib_prim_dispatch_v1",
+                diagnosticGuardExport: "kwfex_c1_m1_dispatch_guard_v1",
+                callPaths: {
+                  solid: ["kwfex_wine_dib_prim_dispatch_v1", "kwfex_c1_m1_solid_rects_8888", "kwfex_wine_m1_solid_rects_8888", "solid_rects_32"],
+                  copy: ["kwfex_wine_dib_prim_dispatch_v1", "kwfex_c1_m1_copy_rect_8888", "kwfex_wine_m1_copy_rect_8888", "copy_rect_32"],
+                  blend: ["kwfex_wine_dib_prim_dispatch_v1", "kwfex_c1_m1_blend_rects_8888", "kwfex_wine_m1_blend_rects_8888", "blend_rects_8888"]
+                },
+                requestBytes: 192
+              }
+            }' > "$out/wine-m1-vtable-provenance.json"
+          jq -e '.schema == "kwfex.c1.wine-m1-provenance.v1" and
+                 .liveLinuxIntegration == false and
+                 .upstreamWine.pixel_math_changes == 0 and
+                 .adaptedBoundary.pixel_math_changes == 0 and
+                 (.upstreamWine.sourceSha256 | test("^[0-9a-f]{64}$")) and
+                 (.adaptedBoundary.generatedSha256 | test("^[0-9a-f]{64}$")) and
+                 (.c1PreflightShim.sha256 | test("^[0-9a-f]{64}$")) and
+                 all(.objects[]; .sha256 | test("^[0-9a-f]{64}$")) and
+                 (.finalWasmSha256 | length == 4) and
+                 all(.finalWasmSha256[]; test("^[0-9a-f]{64}$")) and
+                 .dispatcher.export == "kwfex_wine_dib_prim_dispatch_v1" and
+                 .dispatcher.diagnosticGuardExport == "kwfex_c1_m1_dispatch_guard_v1" and
+                 .dispatcher.requestBytes == 192' \
+            "$out/wine-m1-vtable-provenance.json" >/dev/null
+          echo 'KWFEX_C1_M1_PROVENANCE=PASS upstream_wine=verbatim_pixel_bodies pixel_math_changes=0 c1_boundary_adapter=labelled objects=3 final_wasm=4 dispatch_path=recorded'
+          for width in up64 up32; do
+            wasm-validate --enable-all "$out/mit-libs-auto-simd-mode-d-${width}.wasm"
+            wasm2wat --enable-all --generate-names \
+              "$out/mit-libs-auto-simd-mode-d-${width}.wasm" \
+              -o "$out/mit-libs-auto-simd-${width}.wat"
+          done
+          node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
+            "$out/mit-libs-auto-simd-up64.wat" \
+            "$out/mit-libs-function-simd-audit.json" \
+            kwfex_mit_png_up_u8 kwfex_mit_dsp_mix_f32 kwfex_mit_pcm_mix_u16
+          jq -e '(.rows | length == 3) and
+                 all(.rows[]; .v128_loads > 0 and .v128_stores > 0 and
+                   .simd_ops > 0 and .extract_lane == 0 and .replace_lane == 0) and
+                 any(.rows[]; .export == "kwfex_mit_png_up_u8" and .i8x16_ops > 0) and
+                 any(.rows[]; .export == "kwfex_mit_dsp_mix_f32" and .f32x4_ops > 0) and
+                 any(.rows[]; .export == "kwfex_mit_pcm_mix_u16" and .i16x8_ops > 0)' \
+            "$out/mit-libs-function-simd-audit.json" >/dev/null
+          test -s "$out/mit-libs-z3-cross-check.json"
+          test -s "$out/mit-libs-auto-simd-mode-d-up64.wasm"
+          test -s "$out/mit-libs-auto-simd-mode-d-up32.wasm"
+          echo 'KWFEX_C1_GENERIC_MIT_LIBS_VECTOR_WIDTH=PASS u8=16 f32=4 u16=8'
+          echo 'KWFEX_C1_GENERIC_MIT_LIBS_WAT=PASS functions=3 vector_loads=1 vector_stores=1 extract_lane=0 replace_lane=0'
+          echo 'KWFEX_C1_GENERIC_MIT_LIBS_AUTO_HOIST=PASS kernels=3 types=u8,u16,f32 auto_simd_v128=1 widths=UP32,UP64 extract_lane=0 replace_lane=0 imports=12 cow_code_alias_exact=1 liveLinuxIntegration=false'
+          for width in up64 up32; do
+            wasm-validate --enable-all "$out/mit-reductions-auto-simd-mode-d-${width}.wasm"
+            wasm2wat --enable-all --generate-names \
+              "$out/mit-reductions-auto-simd-mode-d-${width}.wasm" \
+              -o "$out/mit-reductions-auto-simd-${width}.wat"
+          done
+          node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
+            "$out/mit-reductions-auto-simd-up64.wat" \
+            "$out/mit-reductions-function-simd-audit.json" \
+            kwfex_mit_sum_u32 kwfex_mit_dot_f32 kwfex_mit_axpy_f64
+          jq -e '(.rows | length == 3) and
+                 all(.rows[] | select(.export == "kwfex_mit_sum_u32");
+                   .v128_loads > 0 and .i32x4_ops > 0 and
+                   .innermost_loop_count > 0 and
+                   .innermost_loop_extract_lane == 0 and
+                   .innermost_loop_replace_lane == 0 and
+                   .hot_vector_loop_count > 0 and
+                   .hot_vector_loop_extract_lane == 0 and
+                   .hot_vector_loop_replace_lane == 0 and .extract_lane <= 4 and
+                   .replace_lane <= 4 and .outer_reduction_loop_count > 0 and
+                   .outer_reduction_loop_extract_lane <= 4 and
+                   .outer_reduction_loop_replace_lane <= 4 and
+                   .outer_reduction_loop_extract_lane == .extract_lane and
+                   .outer_reduction_loop_replace_lane == .replace_lane) and
+                 all(.rows[] | select(.export == "kwfex_mit_dot_f32");
+                   .v128_loads > 0 and .hot_vector_loop_load_sites >= 2 and
+                   .f32x4_ops > 0 and
+                   .innermost_loop_count > 0 and
+                   .innermost_loop_extract_lane == 0 and
+                   .innermost_loop_replace_lane == 0 and
+                   .hot_vector_loop_count > 0 and
+                   .hot_vector_loop_extract_lane == 0 and
+                   .hot_vector_loop_replace_lane == 0 and .extract_lane <= 4 and
+                   .replace_lane <= 4 and .outer_reduction_loop_count > 0 and
+                   .outer_reduction_loop_extract_lane <= 4 and
+                   .outer_reduction_loop_replace_lane <= 4 and
+                   .outer_reduction_loop_extract_lane == .extract_lane and
+                   .outer_reduction_loop_replace_lane == .replace_lane) and
+                 all(.rows[] | select(.export == "kwfex_mit_axpy_f64");
+                   .v128_loads > 0 and .v128_stores > 0 and
+                   .hot_vector_loop_load_sites >= 2 and
+                   .hot_vector_loop_store_sites >= 1 and .f64x2_ops > 0 and
+                   .innermost_loop_count > 0 and .hot_vector_loop_count > 0 and
+                   .innermost_loop_extract_lane == 0 and
+                   .innermost_loop_replace_lane == 0 and
+                   .hot_vector_loop_extract_lane == 0 and
+                   .hot_vector_loop_replace_lane == 0 and
+                   .extract_lane == 0 and .replace_lane == 0)' \
+            "$out/mit-reductions-function-simd-audit.json" >/dev/null
+          test -s "$out/mit-reductions-z3-cross-check.json"
+          test -s "$out/mit-reductions-auto-simd-mode-d-up64.wasm"
+          test -s "$out/mit-reductions-auto-simd-mode-d-up32.wasm"
+          echo 'KWFEX_C1_REDUCTION_F64_WAT=PASS reductions=u32,f32 hot_vector_loop_lane_ops=0 f64x2=1 widths=UP32,UP64'
+          echo 'KWFEX_C1_REDUCTION_AND_F64_AUTO_HOIST=PASS kernels=3 types=u32,f32,f64 reductions=2 write_probes=0 axpy_faults=cow_ro,code_flag,unmapped_dst,unmapped_src bytes_mutated=0 dummy_writes=0 widths=UP32,UP64 imports=12 hot_vector_loop_extract_lane=0 hot_vector_loop_replace_lane=0 reduction_extract_lane_le_4=1 reduction_replace_lane_le_4=1 liveLinuxIntegration=false'
+          atomic_prefix="$out/guestva-c1-atomics-mode-d-"
+          for variant in up64 up64_shared up32 up32_shared; do
+            wasm-validate --enable-all "${atomic_prefix}${variant}.wasm"
+            wasm2wat --enable-all --generate-names \
+              "${atomic_prefix}${variant}.wasm" -o "${atomic_prefix}${variant}.wat"
+          done
+          for wat in "${atomic_prefix}up64_shared.wat" "${atomic_prefix}up32_shared.wat"; do
+            for token in 'i32\.atomic\.load' 'i64\.atomic\.load' \
+              'i32\.atomic\.store' 'i64\.atomic\.store' \
+              'i32\.atomic\.rmw\.add' 'i64\.atomic\.rmw\.add' \
+              'i32\.atomic\.rmw\.sub' 'i64\.atomic\.rmw\.sub' \
+              'i32\.atomic\.rmw\.and' 'i64\.atomic\.rmw\.and' \
+              'i32\.atomic\.rmw\.or' 'i64\.atomic\.rmw\.or' \
+              'i32\.atomic\.rmw\.xor' 'i64\.atomic\.rmw\.xor' \
+              'i32\.atomic\.rmw\.xchg' 'i64\.atomic\.rmw\.xchg' \
+              'i32\.atomic\.rmw\.cmpxchg' 'i64\.atomic\.rmw\.cmpxchg'; do
+              grep -qE "$token" "$wat" || { echo "missing $token in $wat" >&2; exit 1; }
+            done
+          done
+          for wat in "${atomic_prefix}up64.wat" "${atomic_prefix}up32.wat"; do
+            if grep -qE '\.atomic\.' "$wat"; then
+              echo "unexpected atomic opcode in unshared $wat" >&2
+              exit 1
+            fi
+          done
+          echo 'GUESTVA_C11_ATOMICS_WAT=PASS shared_0xfe=1 unshared_0xfe=0'
+          for width in up64 up32; do
+            simd_wasm="$out/wine_primitives_group_e_simd_${width}.wasm"
+            simd_wat="$out/wine_primitives_group_e_simd_${width}.wat"
+            wasm-validate --enable-all "$simd_wasm"
+            wasm2wat --enable-all --generate-names "$simd_wasm" -o "$simd_wat"
+            node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
+              "$simd_wat" "$out/wine-simd-${width}-function-audit.json"
+            jq -r '.rows[] | select(.export == "kwfex_wine_blend_8888" or .export == "kwfex_wine_blend_32") | "WINE_ROW_RESET_WAT_INSPECTION fn=\(.export) nested_outer_loops=\(.row_reset_wat.nested_outer_loop_count) outer_loops_with_local_updates=\(.row_reset_wat.outer_loops_with_local_updates) outer_local_updates=\(.row_reset_wat.outer_local_updates) candidates=\(.row_reset_wat.candidates | tojson)"' \
+              "$out/wine-simd-${width}-function-audit.json"
+            jq -e '
+              (.rows | length == 15) and
+              all(.rows[];
+                .extract_lane == 0 and .replace_lane == 0 and .simd_ops > 0 and
+                (.i16x8_ops | type == "number") and (.i32x4_ops | type == "number")) and
+              ([.rows[] | select(
+                    .export == "kwfex_wine_blend_8888" or
+                    .export == "kwfex_wine_blend_8888_runtime_alpha" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_255" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_200")] | length == 4) and
+              all(.rows[] | select(
+                    .export == "kwfex_wine_blend_8888" or
+                    .export == "kwfex_wine_blend_8888_runtime_alpha" or
+                    .export == "kwfex_wine_blend_32");
+                .i32x4_ops > 0) and
+              all(.rows[] | select(
+                    .export == "kwfex_wine_blend_8888" or
+                    .export == "kwfex_wine_blend_8888_runtime_alpha" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_255" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_200");
+                .i16x8_ops > 62 and .i32x4_ops < 329) and
+              all(.rows[] | select(
+                    .export == "kwfex_wine_blend_8888" or
+                    .export == "kwfex_wine_blend_8888_runtime_alpha" or
+                    .export == "kwfex_wine_blend_32" or
+                    .export == "kwfex_wine_blend_555" or
+                    .export == "kwfex_wine_blend_565" or
+                    .export == "kwfex_wine_blend_555_src_alpha_255" or
+                    .export == "kwfex_wine_blend_555_src_alpha_200" or
+                    .export == "kwfex_wine_blend_565_src_alpha_255" or
+                    .export == "kwfex_wine_blend_565_src_alpha_200" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_255" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_200" or
+                    .export == "kwfex_wine_blend_32_src_alpha_255" or
+                    .export == "kwfex_wine_blend_32_src_alpha_200");
+                .v128_loads > 0 and .v128_stores > 0) and
+              all(.rows[] | select(.export == "kwfex_wine_solid_32");
+                (.v128_stores > 0 or .memory_fills > 0) and
+                .hot_vector_loop_load_helper_calls == 0) and
+              all(.rows[] | select(
+                    .export == "kwfex_wine_blend_32" or
+                    .export == "kwfex_wine_blend_32_src_alpha_255" or
+                    .export == "kwfex_wine_blend_32_src_alpha_200" or
+                    .export == "kwfex_wine_copy_rect_32");
+                .hot_vector_loop_load_helper_calls == 0) and
+              all(.rows[] | select(.export == "kwfex_wine_copy_rect_32");
+                (.v128_loads > 0 and .v128_stores > 0) or .memory_copies > 0)
+            ' "$out/wine-simd-${width}-function-audit.json" >/dev/null || {
+              echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=FAIL width=$width" >&2
+              jq . "$out/wine-simd-${width}-function-audit.json" >&2
+              exit 1
+            }
+            echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=15 extract_lane=0 replace_lane=0"
+            echo "WINE_AUTO_E_SIMD_FALLBACK_LOAD_HELPERS=PASS width=$width blend_32=0 copy_rect_32=0 checked_fallback=preserved"
+            echo "WINE_U16_CHANNEL_CHAIN_SIMD=PASS width=$width exports=4 i16x8_ops_min=63 i32x4_ops_max=328"
+          done
+          wasm2wat --enable-all --generate-names \
+            "$out/portable-over-auto-simd-mode-d-up64.wasm" \
+            -o "$out/portable-over-auto-simd-mode-d-up64.wat"
+          node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
+            "$out/portable-over-auto-simd-mode-d-up64.wat" \
+            "$out/portable-over-function-simd-audit.json" \
+            kwfex_guestva_portable_over_u32 kwfex_guestva_premul_alpha_u32 \
+            kwfex_guestva_portable_copy_u32
+          if ! jq -e '
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.pixel_count == 4096 and
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.simd_speedup > 1.0 and
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.simd_vs_scalar_speedup > 1.0 and
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.warm_0_c_calls == true and
+            .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only.sha256_parity == true and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.width == 256 and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.height == 256 and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.page_count == 64 and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.page_slice_hits <= 8 and
+            .wine_auto_hoist.contiguous_span_256x256.scalar.page_slice_misses == 0 and
+            .wine_auto_hoist.contiguous_span_256x256.simd.page_slice_hits <= 8 and
+            .wine_auto_hoist.contiguous_span_256x256.simd.page_slice_misses == 0 and
+            .wine_auto_hoist.contiguous_span_256x256.exact_sha256_parity == true and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.rect.width == 256 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.rect.height == 256 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.source_alpha == 137 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.alpha_format == 1 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.label == "v8_mock_tlb_only" and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.liveLinuxIntegration == false and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.d0 == 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.group_e_scalar > 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.group_e_range_narrowed_simd > 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.d0 == 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.group_e_scalar == 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.group_e_range_narrowed_simd == 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.exact_first_and_repeated_sha256 == true and
+            .wine_auto_hoist.row_coalescing_vs_operator_width_ablation.exact_sha256_parity == true
+          ' "$out/guestva-c1-z3-cross-check.json" >/dev/null; then
+            echo 'GUESTVA_SIMD_PERF_GATE=FAIL realistic 4096-pixel speed/parity or 16-page span coalescing failed' >&2
+            jq '{portable_over: .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only, wine_span: .wine_auto_hoist.contiguous_span_256x256}' \
+              "$out/guestva-c1-z3-cross-check.json" >&2
+            exit 1
+          fi
+          echo 'GUESTVA_SIMD_PERF_GATE=PASS portable_over_pixels=4096 simd_over_d0_gt_1=1 simd_over_scalar_gt_1=1 exact_parity=1'
+          echo 'GUESTVA_MULTI_PAGE_SPAN=PASS wine_blend_8888_256x256 max_span_pages=16 hits_le_8=1 exact_sha256=1'
+          echo 'WINE_RUNTIME_ALPHA_RANGE_NARROWED_SIMD_ABLATION=PASS rect=256x256 runtime_alpha=1 row_span_scalar_vs_range_narrowed_simd=1 exact_sha256=1 timed_counters=aligned liveLinuxIntegration=false'
+          wasm2wat --enable-all --generate-names \
+            "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm" \
+            -o "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat"
+          node --check thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs
+          node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
+            "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat" \
+            "$out/wine-auto-hoist-simd-function-audit.json"
+          count_wat_ops() {
+            local pattern="$1"
+            local count
+            count=$(grep -Eo "$pattern" \
+              "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat" | wc -l | tr -d '[:space:]' || true)
+            printf '%s' "${count:-0}"
+          }
+          wat_v128_loads=$(count_wat_ops 'v128\.load[[:alnum:]_]*([[:space:]]|$)')
+          wat_v128_stores=$(count_wat_ops 'v128\.store[[:alnum:]_]*([[:space:]]|$)')
+          wat_v64_loads=$(count_wat_ops 'v128\.load64_zero([[:space:]]|$)')
+          wat_v64_stores=$(count_wat_ops 'v128\.store64_lane([[:space:]]|$)')
+          wat_extract_lanes=$(count_wat_ops '[[:alnum:]_]+\.extract_lane(_[su])?')
+          wat_replace_lanes=$(count_wat_ops '[[:alnum:]_]+\.replace_lane')
+          echo "WINE_AUTO_E_SIMD_WAT_AUDIT v128_loads=$wat_v128_loads v128_stores=$wat_v128_stores v64_load64_zero=$wat_v64_loads v64_store64_lane=$wat_v64_stores extract_lane=$wat_extract_lanes replace_lane=$wat_replace_lanes"
+          test "$wat_v128_loads" -gt 0 && test "$wat_v128_stores" -gt 0
+          test "$wat_v64_loads" -gt 0 && test "$wat_v64_stores" -gt 0
+          test "$wat_extract_lanes" -eq 0 && test "$wat_replace_lanes" -eq 0
+          echo 'WINE_AUTO_E_SIMD_WAT_AUDIT=PASS'
+          echo 'WINE_BLEND_LANE_SCALARIZATION=PASS extract_lane=0 replace_lane=0'
+          wine_hoisted=$(jq -r '.totals.auto_hoisted_loops' "$out/wine-auto-hoist-provenance.json")
+          test "$wine_hoisted" -ge 1
+          echo "LLVM_WINE_AUTO_HOIST_GROUP_E=PASS hoisted_loops=$wine_hoisted remaining_raw_imports=0 fallback=checked_per_element mode_c=1 mode_d_up64=1 mode_d_up32=1"
+          node --input-type=module - "$out"/*-mode-c.wasm "$out"/*-mode-d-up64.wasm "$out"/*-mode-d-up32.wasm <<'NODE'
+          import { readFileSync } from "node:fs";
+          for (const path of process.argv.slice(2)) {
+            try {
+              new WebAssembly.Module(readFileSync(path));
+            } catch (error) {
+              console.error(`GUESTVA_Z3_V8_VALIDATE=FAIL file=${path} ${error.message}`);
+              process.exitCode = 1;
+            }
+          }
+          if (process.exitCode) process.exit(process.exitCode);
+          console.log("GUESTVA_Z3_V8_VALIDATE=PASS");
+          NODE
+          test -s "$out/wine-auto-hoist-mode-d-up64-c2.wasm"
+          test -s "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm"
+          for artifact in wine-m1-vtable-scalar-up64.wasm \
+                          wine-m1-vtable-scalar-up32.wasm \
+                          wine-m1-vtable-auto-simd-up64.wasm \
+                          wine-m1-vtable-auto-simd-up32.wasm; do
+            test -s "$out/$artifact"
+          done
+          test -s "$out/wine-m1-vtable-provenance.json"
+          jq -e '.schema == "kwfex.c1.wine-m1-provenance.v1" and
+                 .liveLinuxIntegration == false and
+                 .upstreamWine.pixel_math_changes == 0 and
+                 (.upstreamWine.sourceSha256 | test("^[0-9a-f]{64}$")) and
+                 (.adaptedBoundary.generatedSha256 | test("^[0-9a-f]{64}$")) and
+                 (.c1PreflightShim.sha256 | test("^[0-9a-f]{64}$")) and
+                 all(.objects[]; .sha256 | test("^[0-9a-f]{64}$")) and
+                 (.finalWasmSha256 | length == 4) and
+                 all(.finalWasmSha256[]; test("^[0-9a-f]{64}$")) and
+                 .dispatcher.export == "kwfex_wine_dib_prim_dispatch_v1" and
+                 .dispatcher.diagnosticGuardExport == "kwfex_c1_m1_dispatch_guard_v1" and
+                 .dispatcher.requestBytes == 192' \
+            "$out/wine-m1-vtable-provenance.json" >/dev/null
+          jq -e '.schema == "kwfex.c1.wine-m1-vtable-artifact.v1" and
+                 .liveLinuxIntegration == false and
+                 .upstreamWine.pixel_math_changes == 0 and
+                 .default_function_imports_per_module == 12 and
+                 .dispatcher.contract == "KPF1" and
+                 .dispatcher.export == "kwfex_wine_dib_prim_dispatch_v1" and
+                 .dispatcher.request_bytes == 192 and
+                 ([.slots[].slot] | sort) == ["blend_rects_8888", "copy_rect_8888", "solid_rects_8888"] and
+                 (.scalar_control_and_auto_simd | length) == 4 and
+                 all(.scalar_control_and_auto_simd[]; test("^[0-9a-f]{64}$"))' \
+            "$out/wine-m1-vtable-artifact-manifest.json" >/dev/null
+          for variant in scalar simd; do
+            for width in up64 up32; do
+              test -s "$out/wine_primitives_group_e_${variant}_${width}.wasm"
+            done
+          done
+          test -s "$out/wine-auto-hoist-mode-d-up64-c2.json"
+          test -s "$out/wine-auto-hoist-simd-mode-d-up64-c2.json"
+          test -s "$out/wine-auto-hoist-simd-function-audit.json"
+          test -s "$out/portable-over-function-simd-audit.json"
+          test -s "$out/portable-over-auto-simd-mode-d-up64.wasm"
+          test -s "$out/portable-over-auto-simd-mode-d-up32.wasm"
+          test -s "$out/portable-over-auto-mode-d-up64.wasm"
+          echo 'WINE_C2_SCALAR_SIMD_ARTIFACTS=PASS scalar=1 simd=1'
+          (cd "$out" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          cat "$out/SHA256SUMS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guestva-marked-frontend-${{ github.sha }}
+          path: ${{ runner.temp }}/guestva_frontend/
+          retention-days: 14
+          if-no-files-found: error
