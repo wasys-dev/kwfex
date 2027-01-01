@@ -1908,44 +1908,93 @@ jobs:
             --report "$OUT/emit-report-alphablend-4arm-up32-c2.json"
           wasm-validate --enable-multi-memory "$OUT/kwfex_alphablend_4arm_ablation_up32_c2.wasm"
           wasm2wat --enable-memory64 --enable-multi-memory "$OUT/kwfex_alphablend_4arm_ablation_up64_c2.wasm" > "$RUNNER_TEMP/alphablend_4arm.wat"
-          python3 - "$RUNNER_TEMP/alphablend_4arm.wat" "$OUT/alphablend-4arm-wat-audit.json" <<'PY'
+          wasm2wat --enable-multi-memory "$OUT/kwfex_alphablend_4arm_ablation_raw.wasm" > "$RUNNER_TEMP/alphablend_4arm_raw.wat"
+          AUDIT_RC=0
+          python3 - "$RUNNER_TEMP/alphablend_4arm.wat" "$RUNNER_TEMP/alphablend_4arm_raw.wat" "$OUT/alphablend-4arm-wat-audit.json" <<'PY' || AUDIT_RC=$?
           import json, pathlib, re, sys
-          wat = pathlib.Path(sys.argv[1]).read_text()
-          exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$\S+|\d+)\)\)', wat)}
-          per_fn = {}
-          cur_fn = None
-          cur_v128 = 0
-          cur_ext = 0
-          cur_rep = 0
           v_re = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_]+")
-          for line in wat.splitlines():
-              fm = re.match(r'\s*\(func\s+(\$\S+|\(;(\d+);\))', line)
-              if fm:
-                  if cur_fn is not None:
-                      name = exp_map.get(cur_fn, cur_fn)
-                      per_fn[name] = {"v128": cur_v128, "extract_lane": cur_ext, "replace_lane": cur_rep}
-                  cur_fn = fm.group(2) if fm.group(2) is not None else fm.group(1)
-                  cur_v128 = cur_ext = cur_rep = 0
-              else:
-                  cur_v128 += len(v_re.findall(line))
-                  cur_ext += line.count("extract_lane")
-                  cur_rep += line.count("replace_lane")
-          if cur_fn is not None:
-              name = exp_map.get(cur_fn, cur_fn)
-              per_fn[name] = {"v128": cur_v128, "extract_lane": cur_ext, "replace_lane": cur_rep}
+          call_re = re.compile(r"\bcall\s+(\$\S+|\d+)\b")
+          def parse_wat(path):
+              wat = pathlib.Path(path).read_text()
+              exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$\S+|\d+)\)\)', wat)}
+              per_fn = {}
+              cur_id = None
+              cur_lines = 0
+              cur_v128 = 0
+              cur_ext = 0
+              cur_rep = 0
+              cur_calls = []
+              def flush():
+                  if cur_id is not None:
+                      name = exp_map.get(cur_id, cur_id)
+                      per_fn[name] = {
+                          "func_id": cur_id,
+                          "lines": cur_lines,
+                          "v128": cur_v128,
+                          "extract_lane": cur_ext,
+                          "replace_lane": cur_rep,
+                          "calls": sorted(set(cur_calls)),
+                      }
+              for line in wat.splitlines():
+                  fm = re.match(r'\s*\(func\s+(\$\S+|\(;(\d+);\))', line)
+                  if fm:
+                      flush()
+                      cur_id = fm.group(2) if fm.group(2) is not None else fm.group(1)
+                      cur_lines = 1
+                      cur_v128 = cur_ext = cur_rep = 0
+                      cur_calls = []
+                  elif cur_id is not None:
+                      cur_lines += 1
+                      cur_v128 += len(v_re.findall(line))
+                      cur_ext += line.count("extract_lane")
+                      cur_rep += line.count("replace_lane")
+                      for cm in call_re.finditer(line):
+                          cur_calls.append(cm.group(1))
+              flush()
+              by_id = {v["func_id"]: v for v in per_fn.values()}
+              def trans_v128(fid, seen=None):
+                  if seen is None:
+                      seen = set()
+                  if fid in seen or fid not in by_id:
+                      return 0
+                  seen.add(fid)
+                  v = by_id[fid]["v128"]
+                  for c in by_id[fid]["calls"]:
+                      v += trans_v128(c, seen)
+                  return v
+              for v in per_fn.values():
+                  v["v128_trans"] = trans_v128(v["func_id"])
+              return {
+                  "total_v128": len(v_re.findall(wat)),
+                  "total_extract_lane": sum(v["extract_lane"] for v in per_fn.values()),
+                  "total_replace_lane": sum(v["replace_lane"] for v in per_fn.values()),
+                  "per_fn": per_fn,
+                  "top_v128": sorted([(k, v["func_id"], v["lines"], v["v128"]) for k, v in per_fn.items() if v["v128"] > 0], key=lambda x: -x[3])[:12],
+              }
+          c2 = parse_wat(sys.argv[1])
+          raw = parse_wat(sys.argv[2])
           scalar_arms = ["ab_8888_arm_a_scalar_row", "ab_8888_arm_b_scalar_flat", "ab_32_arm_a_scalar_row", "ab_32_arm_b_scalar_flat"]
           simd_arms = ["ab_8888_arm_c_simd_row", "ab_8888_arm_d_simd_flat", "ab_32_arm_c_simd_row", "ab_32_arm_d_simd_flat"]
-          total_ext = sum(v["extract_lane"] for v in per_fn.values())
-          total_rep = sum(v["replace_lane"] for v in per_fn.values())
-          arms = {k: per_fn[k] for k in scalar_arms + simd_arms}
-          audit = {"schema": "kwfex.alphablend-4arm-wat-audit.v1", "total_extract_lane": total_ext, "total_replace_lane": total_rep, "arms": arms}
-          pathlib.Path(sys.argv[2]).write_text(json.dumps(audit, indent=2) + "\n")
+          arms = {k: c2["per_fn"].get(k) for k in scalar_arms + simd_arms}
+          raw_arms = {k: raw["per_fn"].get(k) for k in scalar_arms + simd_arms}
+          audit = {
+              "schema": "kwfex.alphablend-4arm-wat-audit.v2",
+              "total_v128": c2["total_v128"],
+              "total_extract_lane": c2["total_extract_lane"],
+              "total_replace_lane": c2["total_replace_lane"],
+              "raw_total_v128": raw["total_v128"],
+              "arms": arms,
+              "raw_arms": raw_arms,
+              "top_v128": c2["top_v128"],
+              "raw_top_v128": raw["top_v128"],
+          }
+          pathlib.Path(sys.argv[3]).write_text(json.dumps(audit, indent=2) + "\n")
           print("ALPHABLEND_4ARM_WAT_AUDIT " + json.dumps(audit))
-          assert total_ext == 0 and total_rep == 0, f"extract/replace lane found: ext={total_ext} rep={total_rep}"
+          assert c2["total_extract_lane"] == 0 and c2["total_replace_lane"] == 0, f"extract/replace lane found: ext={c2['total_extract_lane']} rep={c2['total_replace_lane']}"
           for k in scalar_arms:
-              assert arms[k]["v128"] == 0, f"scalar arm {k} has v128 ops: {arms[k]}"
+              assert arms[k] is not None and arms[k]["v128"] == 0 and arms[k]["v128_trans"] == 0, f"scalar arm {k} has v128 ops: {arms[k]}"
           for k in simd_arms:
-              assert arms[k]["v128"] > 0, f"simd arm {k} has zero v128 ops: {arms[k]}"
+              assert arms[k] is not None and arms[k]["v128"] > 0, f"simd arm {k} has zero direct v128 ops: {arms[k]} raw={raw_arms[k]}"
           PY
           node --check "$ICD/test_h3_alphablend_4arm_ablation.mjs"
           node "$ICD/test_h3_alphablend_4arm_ablation.mjs" \
@@ -1953,6 +2002,7 @@ jobs:
             "$OUT/kwfex_alphablend_4arm_ablation_up32_c2.wasm" \
             "$RUNNER_TEMP/inline_oracle_gcc" \
             "$OUT/h3-alphablend-4arm-ablation.json"
+          test "$AUDIT_RC" -eq 0
 
           node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
             --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
