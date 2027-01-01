@@ -447,15 +447,19 @@ jobs:
           blend32_native_width=$(grep -Ec \
             'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) .*vector_width=4 vector_policy=native_memory_width' \
             "$out/wine-auto-hoist-simd.log" || true)
+          blend32_wide_u32_candidates=$(grep -Ec \
+            'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) .*vector_width=8 vector_policy=wide_u32_byte_channel_vf8_candidate' \
+            "$out/wine-auto-hoist-simd.log" || true)
           if [ "$vectorized_loops" -lt 12 ] || \
              [ $((width4_loops + width8_loops)) -ne "$vectorized_loops" ] || \
              [ "$wide_u32_candidates" -lt 1 ] || [ "$width8_loops" -lt 1 ] || \
-             [ "$blend32_native_width" -lt 2 ]; then
-            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops width8=$width8_loops wide_u32_byte_channel_candidates=$wide_u32_candidates blend32_native_width4=$blend32_native_width expected_at_least=12" >&2
+             [ "$blend32_native_width" -lt 1 ] || \
+             [ "$blend32_wide_u32_candidates" -lt 1 ]; then
+            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops width8=$width8_loops blend8888_wide_u32_candidates=$wide_u32_candidates blend32_native_width4=$blend32_native_width blend32_wide_u32_candidates=$blend32_wide_u32_candidates expected_at_least=12" >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
-          echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=PASS loops=$vectorized_loops width4=$width4_loops width8=$width8_loops blend8888_wide_u32_candidates=$wide_u32_candidates blend32_native_width4=$blend32_native_width policy=operator_shape_not_u16_reinterpretation"
+          echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=PASS loops=$vectorized_loops width4=$width4_loops width8=$width8_loops blend8888_wide_u32_candidates=$wide_u32_candidates blend32_native_width4=$blend32_native_width blend32_wide_u32_candidates=$blend32_wide_u32_candidates policy=operator_shape_not_u16_reinterpretation"
           blend32_hoisted=$(grep -Ec 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) ' \
             "$out/wine-auto-hoist-simd.log" || true)
           if [ "$blend32_hoisted" -lt 2 ]; then
