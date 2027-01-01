@@ -14,6 +14,7 @@
 #include <zlib.h>
 
 #include "sha256_mini.h"
+#include "abi10_coarse_guest_v1.h"
 
 #define FB_W 512
 #define FB_H 512
@@ -196,10 +197,16 @@ static void generate_texture_rgba(uint8_t *rgba, int w, int h, int seed) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1], "--init-only") == 0) {
-        puts("REAL_APP_ASSET_INIT_ONLY=PASS");
-        fflush(stdout);
-        return 0;
+    int coarse_decode = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--init-only") == 0) {
+            puts("REAL_APP_ASSET_INIT_ONLY=PASS");
+            fflush(stdout);
+            return 0;
+        }
+        if (strcmp(argv[i], "--coarse-decode") == 0) {
+            coarse_decode = 1;
+        }
     }
 
     LARGE_INTEGER freq, t_start, t_end, p0, p1;
@@ -211,6 +218,13 @@ int main(int argc, char **argv) {
     memset(tex, 0, sizeof(tex));
     size_t png_total_bytes = 0, rgba_total_bytes = 0;
 
+    HDC screen_dc = GetDC(NULL);
+    HDC fb_dc = CreateCompatibleDC(screen_dc);
+    uint32_t *fb_bits = NULL;
+    HBITMAP fb_bmp = create_dib32(screen_dc, FB_W, FB_H, &fb_bits);
+    if (!screen_dc || !fb_dc || !fb_bmp) return 6;
+    HGDIOBJ old_fb = SelectObject(fb_dc, fb_bmp);
+
     for (int i = 0; i < NUM_TEXTURES; ++i) {
         tex[i].w = dims[i][0];
         tex[i].h = dims[i][1];
@@ -221,46 +235,86 @@ int main(int argc, char **argv) {
         generate_texture_rgba(src_rgba, tex[i].w, tex[i].h, i);
         if (encode_png_rgba8(src_rgba, tex[i].w, tex[i].h, &tex[i].png_bytes, &tex[i].png_len) != 0) return 3;
         free(src_rgba);
+        tex[i].dc = CreateCompatibleDC(screen_dc);
+        tex[i].bmp = create_dib32(screen_dc, tex[i].w, tex[i].h, &tex[i].bgra_dib);
+        if (!tex[i].dc || !tex[i].bmp) return 7;
+        tex[i].old_bmp = SelectObject(tex[i].dc, tex[i].bmp);
         png_total_bytes += tex[i].png_len;
         rgba_total_bytes += sz;
     }
 
+    uint64_t coarse_calls = 0;
+
     /* Phase 1: Real PNG/zlib asset decode (x4 passes for realistic pack load) */
+    if (coarse_decode) GdiFlush();
     QueryPerformanceCounter(&p0);
     for (int pass = 0; pass < 4; ++pass) {
         for (int i = 0; i < NUM_TEXTURES; ++i) {
-            int dw = 0, dh = 0;
-            size_t cap = (size_t)tex[i].w * (size_t)tex[i].h * 4u;
-            if (decode_png_rgba8(tex[i].png_bytes, tex[i].png_len, &dw, &dh, tex[i].rgba_out, cap) != 0) return 4;
-            if (dw != tex[i].w || dh != tex[i].h) return 5;
+            if (coarse_decode) {
+                struct kad1_decode_req_v1 req;
+                memset(&req, 0, sizeof(req));
+                req.magic = KAD1_MAGIC;
+                req.version = KAD1_VERSION;
+                req.flags = KAD1_FLAG_OVERWRITE;
+                req.dst_fmt = KAD1_FMT_BGRA;
+                req.src_va = (uint64_t)(uintptr_t)tex[i].png_bytes;
+                req.src_len = (uint32_t)tex[i].png_len;
+                req.dst_dib_va = (uint64_t)(uintptr_t)tex[i].bgra_dib;
+                req.dst_width = (uint32_t)tex[i].w;
+                req.dst_height = (uint32_t)tex[i].h;
+                req.dst_stride = (uint32_t)tex[i].w * 4u;
+                req.dst_x = 0;
+                req.dst_y = 0;
+                int32_t rc = kwfex_abi10_coarse_call(
+                    KWFEX_COARSE_OP_KAD1_DECODE_DIB, (uint64_t)(uintptr_t)&req, 0u, 0u);
+                if (rc != 0 || req.out_img_width != (uint32_t)tex[i].w || req.out_img_height != (uint32_t)tex[i].h) {
+                    fprintf(stderr, "KAD1_DECODE_DIB failed tex=%d pass=%d rc=%d got=%ux%u\n",
+                            i, pass, (int)rc, (unsigned)req.out_img_width, (unsigned)req.out_img_height);
+                    return 9;
+                }
+                ++coarse_calls;
+            } else {
+                int dw = 0, dh = 0;
+                size_t cap = (size_t)tex[i].w * (size_t)tex[i].h * 4u;
+                if (decode_png_rgba8(tex[i].png_bytes, tex[i].png_len, &dw, &dh, tex[i].rgba_out, cap) != 0) return 4;
+                if (dw != tex[i].w || dh != tex[i].h) return 5;
+            }
         }
     }
     QueryPerformanceCounter(&p1);
     double png_decode_ms = qpc_ms(p0, p1, freq);
 
-    /* Upload decoded textures into premultiplied BGRA DIBSections */
-    HDC screen_dc = GetDC(NULL);
-    HDC fb_dc = CreateCompatibleDC(screen_dc);
-    uint32_t *fb_bits = NULL;
-    HBITMAP fb_bmp = create_dib32(screen_dc, FB_W, FB_H, &fb_bits);
-    if (!screen_dc || !fb_dc || !fb_bmp) return 6;
-    HGDIOBJ old_fb = SelectObject(fb_dc, fb_bmp);
-
+    /* Sync straight RGBA (asset_sha256) and premultiplied BGRA DIBSection (AlphaBlend) */
     for (int i = 0; i < NUM_TEXTURES; ++i) {
-        tex[i].dc = CreateCompatibleDC(screen_dc);
-        tex[i].bmp = create_dib32(screen_dc, tex[i].w, tex[i].h, &tex[i].bgra_dib);
-        if (!tex[i].dc || !tex[i].bmp) return 7;
-        tex[i].old_bmp = SelectObject(tex[i].dc, tex[i].bmp);
         size_t px_n = (size_t)tex[i].w * (size_t)tex[i].h;
-        for (size_t k = 0; k < px_n; ++k) {
-            uint32_t r = tex[i].rgba_out[k * 4u + 0];
-            uint32_t g = tex[i].rgba_out[k * 4u + 1];
-            uint32_t b = tex[i].rgba_out[k * 4u + 2];
-            uint32_t a = tex[i].rgba_out[k * 4u + 3];
-            uint32_t pr = (r * a + 127u) / 255u;
-            uint32_t pg = (g * a + 127u) / 255u;
-            uint32_t pb = (b * a + 127u) / 255u;
-            tex[i].bgra_dib[k] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+        if (coarse_decode) {
+            /* KAD1_FLAG_OVERWRITE writes straight BGRA; mirror to rgba_out and premultiply DIB in place. */
+            for (size_t k = 0; k < px_n; ++k) {
+                uint32_t px = tex[i].bgra_dib[k];
+                uint32_t b = px & 0xffu;
+                uint32_t g = (px >> 8) & 0xffu;
+                uint32_t r = (px >> 16) & 0xffu;
+                uint32_t a = (px >> 24) & 0xffu;
+                tex[i].rgba_out[k * 4u + 0] = (uint8_t)r;
+                tex[i].rgba_out[k * 4u + 1] = (uint8_t)g;
+                tex[i].rgba_out[k * 4u + 2] = (uint8_t)b;
+                tex[i].rgba_out[k * 4u + 3] = (uint8_t)a;
+                uint32_t pr = (r * a + 127u) / 255u;
+                uint32_t pg = (g * a + 127u) / 255u;
+                uint32_t pb = (b * a + 127u) / 255u;
+                tex[i].bgra_dib[k] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        } else {
+            for (size_t k = 0; k < px_n; ++k) {
+                uint32_t r = tex[i].rgba_out[k * 4u + 0];
+                uint32_t g = tex[i].rgba_out[k * 4u + 1];
+                uint32_t b = tex[i].rgba_out[k * 4u + 2];
+                uint32_t a = tex[i].rgba_out[k * 4u + 3];
+                uint32_t pr = (r * a + 127u) / 255u;
+                uint32_t pg = (g * a + 127u) / 255u;
+                uint32_t pb = (b * a + 127u) / 255u;
+                tex[i].bgra_dib[k] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+            }
         }
     }
 
@@ -344,17 +398,18 @@ int main(int argc, char **argv) {
     QueryPerformanceCounter(&t_end);
     double total_workload_ms = qpc_ms(t_start, t_end, freq);
 
-    printf("REAL_APP_ASSET_RESULT {\"workload\":\"asset_pack_app\",\"fb_w\":%d,\"fb_h\":%d,\"frames\":%d,"
+    printf("REAL_APP_ASSET_RESULT {\"workload\":\"asset_pack_app\",\"mode\":\"%s\",\"fb_w\":%d,\"fb_h\":%d,\"frames\":%d,"
            "\"textures\":%d,\"png_total_bytes\":%zu,\"decoded_rgba_bytes\":%zu,"
            "\"png_decode_ms\":%.4f,\"sprite_blit_ms\":%.4f,\"ui_overlay_alpha_ms\":%.4f,"
            "\"text_labels_ms\":%.4f,\"hash_verify_ms\":%.4f,\"total_workload_ms\":%.4f,"
-           "\"bitblt_calls\":%llu,\"alpha_calls\":%llu,\"text_calls\":%llu,"
+           "\"bitblt_calls\":%llu,\"alpha_calls\":%llu,\"text_calls\":%llu,\"coarse_calls\":%llu,"
            "\"asset_sha256\":\"%s\",\"final_fb_sha256\":\"%s\"}\n",
+           coarse_decode ? "coarse_kad1" : "gdi_default",
            FB_W, FB_H, SCENE_FRAMES, NUM_TEXTURES, png_total_bytes, rgba_total_bytes,
            png_decode_ms, sprite_blit_ms, ui_overlay_alpha_ms,
            text_labels_ms, hash_verify_ms, total_workload_ms,
            (unsigned long long)bitblt_calls, (unsigned long long)alpha_calls,
-           (unsigned long long)text_calls, asset_sha, fb_sha);
+           (unsigned long long)text_calls, (unsigned long long)coarse_calls, asset_sha, fb_sha);
     fflush(stdout);
 
     SelectObject(fb_dc, old_font);

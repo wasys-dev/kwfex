@@ -30,6 +30,11 @@ const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u"))
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
 const coarsePipelineWasm = opt("--coarse-pipeline-wasm") ? resolve(opt("--coarse-pipeline-wasm")) : null;
 const coarsePipelineKind = opt("--coarse-pipeline-kind", null); // "ktx1" | "kad1" | "kbt1" | combos (PR #121 slot)
+const coarseBatch = args.includes("--coarse-batch");
+const coarseDecode = args.includes("--coarse-decode");
+let ktx1Wasm = opt("--ktx1-wasm") ? resolve(opt("--ktx1-wasm")) : null;
+let kad1Wasm = opt("--kad1-wasm") ? resolve(opt("--kad1-wasm")) : null;
+let kbt1Wasm = opt("--kbt1-wasm") ? resolve(opt("--kbt1-wasm")) : null;
 const timeoutSecs = Number(opt("--timeout", "360"));
 
 const validCoarseKinds = ["ktx1", "kad1", "kbt1", "ktx1+kad1", "ktx1+kad1+kbt1"];
@@ -37,13 +42,32 @@ if (coarsePipelineKind !== null && !validCoarseKinds.includes(coarsePipelineKind
   throw new Error(`invalid --coarse-pipeline-kind: ${coarsePipelineKind}`);
 }
 if (coarsePipelineWasm) {
-  // Dedicated pluggable slot for @z3-wf's KTX1 (batched text-run) & KAD1 (batched zlib+libpng)
-  // coarse pipelines once PR #121 (agy/coarse-pipeline-thunk) turns green.
+  const kind = coarsePipelineKind ?? "ktx1+kad1";
+  if (kind === "ktx1" && !ktx1Wasm) ktx1Wasm = coarsePipelineWasm;
+  if (kind === "kad1" && !kad1Wasm) kad1Wasm = coarsePipelineWasm;
+  if (kind === "kbt1" && !kbt1Wasm) kbt1Wasm = coarsePipelineWasm;
+  // Dedicated pluggable slot for @z3-wf's KTX1/KAD1/KBT1 coarse pipelines (PR #121).
   globalThis.__kwfexCoarsePipelineConfig = {
-    kind: coarsePipelineKind ?? "ktx1+kad1",
+    kind,
     wasmPath: coarsePipelineWasm,
     wasmBytes: readFileSync(coarsePipelineWasm),
   };
+}
+if (coarseBatch && !kbt1Wasm) {
+  throw new Error("--coarse-batch requires --kbt1-wasm (or --coarse-pipeline-wasm with --coarse-pipeline-kind kbt1)");
+}
+if (coarseDecode && !kad1Wasm) {
+  throw new Error("--coarse-decode requires --kad1-wasm (or --coarse-pipeline-wasm with --coarse-pipeline-kind kad1)");
+}
+const hasCoarseHost = Boolean(ktx1Wasm || kad1Wasm || kbt1Wasm);
+if (hasCoarseHost) {
+  const { createCoarseAbi10Host } = await import("./coarse_abi10_host.mjs");
+  globalThis.__kwfexFastmemHost = createCoarseAbi10Host({
+    ktx1Path: ktx1Wasm,
+    kad1Path: kad1Wasm,
+    kbt1Path: kbt1Wasm,
+    fallbackHost: globalThis.__kwfexFastmemHost ?? null,
+  });
 }
 
 mkdirSync(outDir, { recursive: true });
@@ -119,9 +143,17 @@ const rawTiming = {
   schema: "kwfex.real_app_profile.arm_raw.v2",
   arm,
   liveLinuxIntegration: true,
-  coarse_pipeline: coarsePipelineWasm
-    ? { status: "attached", kind: coarsePipelineKind ?? "ktx1+kad1", wasmPath: coarsePipelineWasm }
-    : { status: "ready_awaiting_pr121", supportedKinds: ["ktx1", "kad1", "ktx1+kad1"] },
+  coarse_pipeline: hasCoarseHost
+    ? {
+        status: "attached",
+        kind: coarsePipelineKind ?? [ktx1Wasm && "ktx1", kad1Wasm && "kad1", kbt1Wasm && "kbt1"].filter(Boolean).join("+"),
+        ktx1Wasm: ktx1Wasm ?? null,
+        kad1Wasm: kad1Wasm ?? null,
+        kbt1Wasm: kbt1Wasm ?? null,
+        coarseBatch,
+        coarseDecode,
+      }
+    : { status: "ready_awaiting_pr121", supportedKinds: validCoarseKinds },
   workloads: {},
 };
 
@@ -155,18 +187,19 @@ try {
       "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so",
     );
   }
-  if (coarsePipelineWasm) {
+  if (hasCoarseHost) {
+    const activeKind = coarsePipelineKind ?? [ktx1Wasm && "ktx1", kad1Wasm && "kad1", kbt1Wasm && "kbt1"].filter(Boolean).join("+");
     envHeader.push(
-      `export KWFEX_COARSE_PIPELINE_KIND=${coarsePipelineKind ?? "ktx1+kad1"}`,
+      `export KWFEX_COARSE_PIPELINE_KIND=${activeKind}`,
     );
   }
 
   const jobs = [
-    { key: "desktop_doc_app", exe: "desktop_doc_app.exe", initMarker: "REAL_APP_DOC_INIT_ONLY=PASS", resPrefix: "REAL_APP_DOC_RESULT " },
-    { key: "game2d_loop_app", exe: "game2d_loop_app.exe", initMarker: "REAL_APP_GAME2D_INIT_ONLY=PASS", resPrefix: "REAL_APP_GAME2D_RESULT " },
+    { key: "desktop_doc_app", exe: "desktop_doc_app.exe", extraArgs: [], initMarker: "REAL_APP_DOC_INIT_ONLY=PASS", resPrefix: "REAL_APP_DOC_RESULT " },
+    { key: "game2d_loop_app", exe: "game2d_loop_app.exe", extraArgs: coarseBatch ? ["--coarse-batch"] : [], initMarker: "REAL_APP_GAME2D_INIT_ONLY=PASS", resPrefix: "REAL_APP_GAME2D_RESULT " },
   ];
   if (assetPe) {
-    jobs.push({ key: "asset_pack_app", exe: "asset_pack_app.exe", initMarker: "REAL_APP_ASSET_INIT_ONLY=PASS", resPrefix: "REAL_APP_ASSET_RESULT " });
+    jobs.push({ key: "asset_pack_app", exe: "asset_pack_app.exe", extraArgs: coarseDecode ? ["--coarse-decode"] : [], initMarker: "REAL_APP_ASSET_INIT_ONLY=PASS", resPrefix: "REAL_APP_ASSET_RESULT " });
   }
 
   // Ensure wineprefix exists and warm wineserver once
@@ -190,9 +223,10 @@ try {
     globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_${job.key}_init`, join(outDir, `${arm}-${job.key}-init-stats.json`));
     console.log(`REAL_APP_INIT_PASS arm=${arm} workload=${job.key} ms=${ir.ms}`);
 
+    const runArgStr = job.extraArgs.length ? ` ${job.extraArgs.join(" ")}` : "";
     const wr = await runCmd([
       ...envHeader,
-      `wine /mnt/app/${job.exe}`,
+      `wine /mnt/app/${job.exe}${runArgStr}`,
     ].join("\n"), { user: "user", timeout: timeoutSecs });
     writeFileSync(join(outDir, `${arm}-${job.key}-stdout.txt`), wr.out);
     writeFileSync(join(outDir, `${arm}-${job.key}-stderr.txt`), wr.err);

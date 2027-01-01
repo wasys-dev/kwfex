@@ -43,6 +43,8 @@ jobs:
           node --check test/real-app-profile/run_real_app_profile.mjs
           node --check test/real-app-profile/profile_breakdown.mjs
           node --check test/real-app-profile/render_profile_markdown.mjs
+          node --check test/real-app-profile/coarse_abi10_host.mjs
+          node --check test/real-app-profile/coarse/abi10/abi10_coarse_dispatcher.mjs
           node --check test/real-app-profile/thunk/abi10_inline_d_bridge.mjs
           node --check test/real-app-profile/thunk/abi10_multiop_dispatcher.mjs
           node --check test/real-app-profile/thunk/abi10_vtable_m1_preload.mjs
@@ -77,12 +79,12 @@ jobs:
             test/real-app-profile/pe/desktop_doc_app.c \
             "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
-            -I test/real-app-profile/pe \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/game2d_loop_app.exe \
             test/real-app-profile/pe/game2d_loop_app.c \
             -lmsimg32 -lgdi32 -luser32
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
-            -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe \
+            -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/asset_pack_app.exe \
             test/real-app-profile/pe/asset_pack_app.c \
             "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
