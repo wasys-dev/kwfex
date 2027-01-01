@@ -7,6 +7,7 @@
 #include FT_FREETYPE_H
 #include FT_TRUETYPE_TABLES_H
 #include <hb.h>
+#include <hb-ft.h>
 #include <hb-ot.h>
 
 #include <inttypes.h>
@@ -255,6 +256,20 @@ static int same_round(const struct shape_result a[2], const struct shape_result 
 	return 1;
 }
 
+struct stream_view {
+	FT_Stream stream;
+	FT_Byte *base;
+	FT_ULong size;
+	FT_Stream_IoFunc read;
+};
+
+static int same_stream(FT_Face face, const struct stream_view *view)
+{
+	return face && face->stream == view->stream && face->stream &&
+	       face->stream->base == view->base && face->stream->size == view->size &&
+	       face->stream->read == view->read;
+}
+
 int main(void)
 {
 	FT_Library library = NULL;
@@ -263,9 +278,15 @@ int main(void)
 	hb_font_t *font = NULL;
 	struct table_source source = {0};
 	struct shape_result results[2] = {{0}};
+	struct shape_result direct_results[2] = {{0}};
 	struct stage_times timings[TIMED_ROUNDS];
+	struct stage_times direct_timings[TIMED_ROUNDS];
 	unsigned first_calls = 0, first_loaded = 0, first_missing = 0, all_glyphs = 0;
+	unsigned direct_all_glyphs = 0;
 	uint64_t first_bytes = 0;
+	struct stream_view stream = {0};
+	FT_Face borrowed = NULL;
+	const char *stage = "tables";
 	int rc = 1;
 	if (FT_Init_FreeType(&library) || FT_New_Face(library, "/DejaVuSans.ttf", 0, &ft_face) ||
 	    FT_Set_Pixel_Sizes(ft_face, 0, PPEM)) goto done;
@@ -293,14 +314,53 @@ int main(void)
 		    (times && (!times->shape_ns || !times->raster_ns || !times->total_ns))) goto done;
 		all_glyphs += current[0].glyphs + current[1].glyphs;
 	}
+	/* Release the table-callback route before creating the upstream FreeType
+	 * route. Both routes use the same FT_Face and the same rendering checks. */
+	hb_font_destroy(font);
+	font = NULL;
+	hb_face_destroy(face);
+	face = NULL;
+	stage = "direct_stream";
+	if (!ft_face->stream || !ft_face->stream->size || ft_face->stream->size > UINT_MAX ||
+	    (!ft_face->stream->read && !ft_face->stream->base)) goto done;
+	stream = (struct stream_view){ft_face->stream, ft_face->stream->base,
+				      ft_face->stream->size, ft_face->stream->read};
+	stage = "direct_face";
+	face = hb_ft_face_create_referenced(ft_face);
+	if (face == hb_face_get_empty() || hb_face_get_upem(face) != ft_face->units_per_EM ||
+	    !same_stream(ft_face, &stream)) goto done;
+	font = hb_font_create(face);
+	if (font == hb_font_get_empty()) goto done;
+	hb_ot_font_set_funcs(font);
+	hb_font_set_scale(font, PPEM * 64, PPEM * 64);
+	hb_font_set_ppem(font, PPEM, PPEM);
+	/* The HB face now owns the FT reference. Keep only a borrowed pointer
+	 * until both HB objects have been destroyed. */
+	stage = "direct_release";
+	borrowed = ft_face;
+	if (FT_Done_Face(ft_face)) goto done;
+	ft_face = NULL;
+	if (!same_stream(borrowed, &stream)) goto done;
+	stage = "direct_render";
+	if (!run_round(borrowed, font, direct_results, NULL) || !same_round(results, direct_results) ||
+	    !same_stream(borrowed, &stream)) goto done;
+	direct_all_glyphs = direct_results[0].glyphs + direct_results[1].glyphs;
+	for (int round = 0; round < WARMUPS + TIMED_ROUNDS; ++round) {
+		struct shape_result current[2];
+		struct stage_times *times = round < WARMUPS ? NULL : &direct_timings[round - WARMUPS];
+		if (!run_round(borrowed, font, current, times) || !same_round(results, current) ||
+		    !same_stream(borrowed, &stream) ||
+		    (times && (!times->shape_ns || !times->raster_ns || !times->total_ns))) goto done;
+		direct_all_glyphs += current[0].glyphs + current[1].glyphs;
+	}
 	rc = 0;
 done:
 	if (font) hb_font_destroy(font);
 	if (face) hb_face_destroy(face);
 	if (ft_face && FT_Done_Face(ft_face)) rc = 1;
 	if (library && FT_Done_FreeType(library)) rc = 1;
-	if (rc) fprintf(stderr, "KWFEX_FT_HB_ERROR calls=%u loaded=%u missing=%u failed=%d\n",
-			source.calls, source.loaded, source.missing, source.failed);
+	if (rc) fprintf(stderr, "KWFEX_FT_HB_ERROR stage=%s calls=%u loaded=%u missing=%u failed=%d\n",
+			stage, source.calls, source.loaded, source.missing, source.failed);
 	else printf("KWFEX_FT_HB {\"cases\":2,\"glyphCounts\":[%u,%u],\"shapeHashes\":[\"%016" PRIx64 "\",\"%016" PRIx64 "\"],"
 		    "\"pixelHashes\":[\"%016" PRIx64 "\",\"%016" PRIx64 "\"],\"ink\":[%zu,%zu],"
 		    "\"tableCalls\":%u,\"tablesLoaded\":%u,\"missingTables\":%u,\"tableBytes\":%" PRIu64 "}\n",
@@ -316,6 +376,21 @@ done:
 		for (int i = 0; i < TIMED_ROUNDS; ++i) printf("%s%" PRIu64, i ? "," : "", timings[i].total_ns);
 		printf("],\"allGlyphs\":%u,\"tablesLoaded\":%u,\"tableBytes\":%" PRIu64 "}\n",
 		       all_glyphs, source.loaded, source.bytes);
+		printf("KWFEX_FT_HB_DIRECT {\"cases\":2,\"glyphCounts\":[%u,%u],"
+		       "\"shapeHashes\":[\"%016" PRIx64 "\",\"%016" PRIx64 "\"],"
+		       "\"pixelHashes\":[\"%016" PRIx64 "\",\"%016" PRIx64 "\"],\"ink\":[%zu,%zu],"
+		       "\"warmups\":%d,\"rounds\":%d,\"shapeNs\":[",
+		       direct_results[0].glyphs, direct_results[1].glyphs,
+		       direct_results[0].shape_hash, direct_results[1].shape_hash,
+		       direct_results[0].pixel_hash, direct_results[1].pixel_hash,
+		       direct_results[0].ink, direct_results[1].ink, WARMUPS, TIMED_ROUNDS);
+		for (int i = 0; i < TIMED_ROUNDS; ++i) printf("%s%" PRIu64, i ? "," : "", direct_timings[i].shape_ns);
+		printf("],\"rasterNs\":[");
+		for (int i = 0; i < TIMED_ROUNDS; ++i) printf("%s%" PRIu64, i ? "," : "", direct_timings[i].raster_ns);
+		printf("],\"totalNs\":[");
+		for (int i = 0; i < TIMED_ROUNDS; ++i) printf("%s%" PRIu64, i ? "," : "", direct_timings[i].total_ns);
+		printf("],\"allGlyphs\":%u,\"streamBytes\":%" PRIu64 ",\"memoryStream\":%s}\n",
+		       direct_all_glyphs, (uint64_t)stream.size, stream.read ? "false" : "true");
 	}
 	return rc;
 }

@@ -1247,8 +1247,13 @@ jobs:
           install -m755 "$RUNNER_TEMP/ft-hb/hb-client" "$dso/runtime/init"
           rm "$dso/runtime/example1"
           (cd "$dso/runtime" && sha256sum init DejaVuSans.ttf) > results/ft-hb-inputs.txt
+          (cd "$dso" && sha256sum {stock,stream}/libfreetype.so.6) | tee results/ft-hb-providers.txt
           for arm in stock thunk; do
-            install -m755 "$dso/$arm/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
+            # Use the same opt-in FT_Stream DSO as the third TTC arm.
+            provider=stock
+            if [[ "$arm" == thunk ]]; then provider=stream; fi
+            install -m755 "$dso/$provider/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
+            cmp "$dso/$provider/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
             (cd "$dso/runtime" && sha256sum -c "$GITHUB_WORKSPACE/results/ft-hb-inputs.txt" >&2 &&
               fakeroot bash -euo pipefail -c '
                 mknod -m 600 dev/console c 5 1

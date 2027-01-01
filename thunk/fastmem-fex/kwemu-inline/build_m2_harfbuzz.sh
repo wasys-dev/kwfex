@@ -15,7 +15,7 @@ dso=$(cd -- "$2" && pwd -P)
 mkdir -p -- "$3"
 out=$(cd -- "$3" && pwd -P)
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-for file in "$ft/include/ft2build.h" "$dso/stock/libfreetype.so.6" \
+for file in "$ft/include/ft2build.h" "$dso/stock/libfreetype.so.6" "$dso/stream/libfreetype.so.6" \
             "$here/m2_freetype_hb_client.c" "$here/m2_freetype_file_init.c"; do
   [[ -f $file ]] || { echo "missing input: $file" >&2; exit 2; }
 done
@@ -43,21 +43,25 @@ printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status || {
 mkdir "$work/src"
 tar -xJf "$archive" --strip-components=1 -C "$work/src"
 src="$work/src/src"
-[[ -f $src/harfbuzz.cc && -f $src/hb.h ]] || { echo "unexpected HarfBuzz archive layout" >&2; exit 1; }
+[[ -f $src/harfbuzz.cc && -f $src/hb.h && -f $src/hb-ft.cc && -f $src/hb-ft.h ]] || {
+  echo "unexpected HarfBuzz archive layout" >&2; exit 1;
+}
+# The amalgamation already includes hb-ft.cc. Compile it once, with the
+# upstream FreeType backend enabled; unused font backend sections are dropped.
+grep -Fxq '#include "hb-ft.cc"' "$src/harfbuzz.cc" || {
+  echo "HarfBuzz amalgamation does not include hb-ft.cc" >&2; exit 1;
+}
 
-# Compile the unmodified upstream amalgamation. No generated config or
-# HAVE_FREETYPE: the client supplies tables via hb_face_create_for_tables.
-g++ -O2 -std=c++11 -fno-exceptions -fno-rtti -UHAVE_CONFIG_H -UHAVE_FREETYPE \
-  -I "$src" -c "$src/harfbuzz.cc" -o "$work/harfbuzz.o"
-undefined=$(nm --undefined-only "$work/harfbuzz.o")
-[[ ! $undefined =~ [[:space:]]FT_ ]] || { echo "unexpected HarfBuzz FreeType backend" >&2; exit 1; }
+g++ -O2 -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
+  -UHAVE_CONFIG_H -DHAVE_FREETYPE -I "$ft/include" -I "$src" \
+  -c "$src/harfbuzz.cc" -o "$work/harfbuzz.o"
 ar rcs "$work/libharfbuzz.a" "$work/harfbuzz.o"
 gcc -O2 -Wall -Wextra -Werror -fno-pie -I "$ft/include" -I "$src" -Dmain=file_client_main \
   -c "$here/m2_freetype_hb_client.c" -o "$work/client.o"
 gcc -O2 -Wall -Wextra -Werror -fno-pie \
   -c "$here/m2_freetype_file_init.c" -o "$work/init.o"
 g++ -no-pie -static-libstdc++ -static-libgcc "$work/init.o" "$work/client.o" "$work/libharfbuzz.a" \
-  -L "$dso/stock" -l:libfreetype.so.6 -lm -Wl,-z,defs,-rpath,/lib -o "$work/hb-client"
+  -L "$dso/stock" -l:libfreetype.so.6 -lm -Wl,--gc-sections,-z,defs,-rpath,/lib -o "$work/hb-client"
 
 # Inspect ELF metadata only; do not run the produced program or use ldd.
 check_elf() {
@@ -69,9 +73,24 @@ check_elf() {
 }
 needed() { readelf -d "$1" | awk -F'[][]' '/\(NEEDED\)/ {print $2}'; }
 check_elf "$dso/stock/libfreetype.so.6" 'DYN ('
+check_elf "$dso/stream/libfreetype.so.6" 'DYN ('
 soname=$(readelf -d "$dso/stock/libfreetype.so.6" | awk -F'[][]' '/\(SONAME\)/ {print $2}')
 [[ $soname == libfreetype.so.6 ]] || { echo "unexpected FreeType SONAME: $soname" >&2; exit 1; }
+soname=$(readelf -d "$dso/stream/libfreetype.so.6" | awk -F'[][]' '/\(SONAME\)/ {print $2}')
+[[ $soname == libfreetype.so.6 ]] || { echo "unexpected stream FreeType SONAME: $soname" >&2; exit 1; }
 check_elf "$work/hb-client" 'EXEC ('
+symbols=$(nm --defined-only "$work/hb-client" | awk '{print $3}')
+grep -Fxq hb_ft_face_create_referenced <<< "$symbols" || {
+  echo "missing upstream hb_ft_face_create_referenced" >&2; exit 1;
+}
+undefined_ft=$(nm -D --undefined-only "$work/hb-client" | awk '$NF ~ /^FT_/ {sub(/@.*/, "", $NF); print $NF}' | sort -u)
+grep -Fxq FT_Reference_Face <<< "$undefined_ft" || {
+  echo "missing FT_Reference_Face dependency" >&2; exit 1;
+}
+stream_exports=$(nm -D --defined-only "$dso/stream/libfreetype.so.6" | awk '{sub(/@.*/, "", $NF); print $NF}' | sort -u)
+while IFS= read -r sym; do
+  grep -Fxq "$sym" <<< "$stream_exports" || { echo "stream FreeType missing $sym" >&2; exit 1; }
+done <<< "$undefined_ft"
 program_headers=$(readelf -l "$work/hb-client")
 [[ $program_headers == *'/lib64/ld-linux-x86-64.so.2'* ]] || {
   echo "unexpected ELF interpreter" >&2; exit 1;
