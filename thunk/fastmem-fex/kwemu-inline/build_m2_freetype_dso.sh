@@ -132,7 +132,7 @@ api=(FT_Init_FreeType FT_Done_FreeType FT_New_Face FT_New_Memory_Face FT_Referen
      FT_Outline_Get_CBox FT_Outline_Translate FT_Outline_Transform FT_Outline_Embolden FT_Vector_Transform \
      FT_Outline_Get_Bitmap FT_Library_Version FT_Get_TrueType_Engine_Type \
      FT_Property_Set FT_Property_Get FT_Library_SetLcdFilter FT_Get_WinFNT_Header \
-     FT_Load_Char FT_Load_Glyph FT_Render_Glyph FT_Get_Kerning)
+     FT_Load_Char FT_Load_Glyph FT_Render_Glyph FT_Get_Kerning FT_Get_Advance FT_Get_Advances)
 stock_exports=$(exports "$out/stock/libfreetype.so.6")
 for sym in "${api[@]}" FT_Outline_Check; do
   grep -Fxq "$sym" <<< "$stock_exports" || { echo "stock missing $sym" >&2; exit 1; }

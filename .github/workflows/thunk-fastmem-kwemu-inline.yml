@@ -42,11 +42,11 @@ jobs:
       C1_GENERIC_ARTIFACT_ID: '18358149315'
       C1_GENERIC_ARTIFACT_NAME: 'guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec'
       C1_GENERIC_ARTIFACT_DIGEST: 'sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b'
-      M2_RUN_PIN: '53175249834'
-      M2_HEAD_PIN: '0ead2e7c55a83624a159b88d506652b20887f24d'
-      M2_ARTIFACT_ID: '18414734154'
-      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-b16694f1bda2fd93337960bee5c86d7fa06487f6'
-      M2_ARTIFACT_DIGEST: 'sha256:4cb29deff2ea60c1cabf19d240c23d6fd46f488911b52e8196763795cde792f7'
+      M2_RUN_PIN: '53194865257'
+      M2_HEAD_PIN: '0143226ede2ca968cf7bc5c1b7cd2d6690dacc1a'
+      M2_ARTIFACT_ID: '18422838567'
+      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-3d186741e3061142f36bd9cde93bd97b3385b08a'
+      M2_ARTIFACT_DIGEST: 'sha256:e4a057dda1c1419f994860fc4113d6588caf07c0e8d0c5bcbdc8efd0efe056cf'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wasys-dev/kwfex
-          ref: 0ead2e7c55a83624a159b88d506652b20887f24d
+          ref: 0143226ede2ca968cf7bc5c1b7cd2d6690dacc1a
           path: vendor/z3-m2-source
           sparse-checkout: thunk/fastmem-fex/inline
           persist-credentials: false
@@ -194,8 +194,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53175249834'
-          name: kwfex-z3-m2-freetype-live-bundle-b16694f1bda2fd93337960bee5c86d7fa06487f6
+          run-id: '53194865257'
+          name: kwfex-z3-m2-freetype-live-bundle-3d186741e3061142f36bd9cde93bd97b3385b08a
           path: inputs/m2-freetype
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
@@ -233,7 +233,7 @@ jobs:
           test -s inputs/m2-freetype/ft_live_c2_dispatch.mjs
           (cd inputs/m2-freetype && sha256sum -c SHA256SUMS)
           (cd inputs/m2-freetype && sha256sum -c <<'SUMS'
-          8d67be2ad3f78ef13a32f81556ed8fdd1383ec291ed2d098bebed6305b1ffe10  m2_ft_real_w64.wasm
+          1a2fd638639dab087f16e9756332df2641d9f7fee3a8141deac6377be7595070  m2_ft_real_w64.wasm
           SUMS
           )
           cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
@@ -487,6 +487,12 @@ jobs:
             -c "$ft_dir/m2_freetype_scopes_client.c" -o "$RUNNER_TEMP/scopes_client.o"
           "${cc[@]}" -no-pie "$RUNNER_TEMP"/{scopes_client,file_init}.o -ldl -Wl,-z,defs -o "$dso/runtime/init"
           package_ft_pair scopes
+          # Measure one x86 ELF with stock and Wasm-backed providers.
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_advances_client.c" -o "$RUNNER_TEMP/advances_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{advances_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair advances
           /usr/bin/python3 "$ft_dir/build_m2_collection.py" "$dso/runtime/Faces.ttc" \
             | tee results/ft-collection-inputs.txt
           "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
@@ -1220,16 +1226,16 @@ jobs:
               --kernel "$OUT/up/kernel64.wasm" --cpus 1 --initrd "$RUNNER_TEMP/bench-ft-$image.cpio" \
               --distro none --timeout 210 --append "$cmdline" \
               </dev/null >"$log" 2>&1 || { tail -n 40 "$log"; failed=1; }
-            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_FLAGS|KWFEX_FT_LOADER|KWFEX_FT_COLLECTION|KWFEX_FT_SCOPES|KWFEX_FT_INDEX|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
+            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_FLAGS|KWFEX_FT_LOADER|KWFEX_FT_COLLECTION|KWFEX_FT_ADVANCES|KWFEX_FT_SCOPES|KWFEX_FT_INDEX|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
           }
-          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk collection-stock collection-thunk scopes-stock scopes-thunk; do
+          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk collection-stock collection-thunk scopes-stock scopes-thunk advances-stock advances-thunk; do
             boot_ft "$stem"
           done
           boot_ft collection-stream
           for provider in stock paged memo probe; do
             boot_ft "index-$provider"
           done
-          for client in bench file example outline dso exec wine geometry settings flags loader collection scopes index; do
+          for client in bench file example outline dso exec wine geometry settings flags loader collection scopes index advances; do
             report="$client"
             if [[ "$client" == bench ]]; then report=report; fi
             verifier="$client"

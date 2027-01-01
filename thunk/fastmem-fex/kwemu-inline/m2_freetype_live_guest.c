@@ -3,6 +3,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #ifdef M2_FT_FILE_CLIENT
+#include FT_ADVANCES_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_SFNT_NAMES_H
 #include FT_OUTLINE_H
@@ -122,8 +123,13 @@ enum {
 	M2_FT_GET_TT_VERSION = 29,
 	M2_FT_WINFNT_HEADER = 30,
 	M2_FT_NEW_MEMORY_FACE_INDEXED = 31,
+	M2_FT_GET_ADVANCES = 32,
 #endif
 };
+
+#ifdef M2_FT_FILE_CLIENT
+#define M2_FT_MAX_ADVANCES 256u
+#endif
 
 struct __attribute__((packed)) m2_freetype_req_v1 {
 	uint32_t magic;
@@ -286,15 +292,20 @@ static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 	struct kwfex_ft_call_v1 envelope = {0};
 	struct kwfex_ft_copy_args_v1 args = {0};
 #ifdef M2_FT_FILE_CLIENT
+	if (request->op == M2_FT_GET_ADVANCES &&
+	    (!request->pixel_size || request->pixel_size > M2_FT_MAX_ADVANCES))
+		return UINT32_MAX;
 	if (request->op == M2_FT_LOAD_SFNT_TABLE || request->op == M2_FT_SFNT_TABLE_INFO ||
 	    request->op == M2_FT_SFNT_NAME || request->op == M2_FT_SFNT_TABLES ||
 	    request->op == M2_FT_OUTLINE_BITMAP || request->op == M2_FT_LIBRARY_INFO ||
-	    request->op == M2_FT_GET_TT_VERSION || request->op == M2_FT_WINFNT_HEADER) {
+	    request->op == M2_FT_GET_TT_VERSION || request->op == M2_FT_WINFNT_HEADER ||
+	    request->op == M2_FT_GET_ADVANCES) {
 		const uintptr_t out = (uintptr_t)request->out_handle_va;
 		const uint64_t size = request->op == M2_FT_OUTLINE_BITMAP ? request->arena_cap :
 			request->op == M2_FT_LIBRARY_INFO ? 16u :
 			request->op == M2_FT_GET_TT_VERSION ? sizeof(uint32_t) :
 			request->op == M2_FT_WINFNT_HEADER ? sizeof(FT_WinFNT_HeaderRec) :
+			request->op == M2_FT_GET_ADVANCES ? (uint64_t)request->pixel_size * sizeof(FT_Fixed) :
 			request->op == M2_FT_SFNT_TABLES ? 1808u :
 			request->op == M2_FT_SFNT_NAME ?
 			(request->pixel_size ? 16u : 16u + 65535u) :
@@ -2550,6 +2561,7 @@ void FT_Set_Transform(FT_Face face, FT_Matrix *matrix, FT_Vector *delta)
 #include "m2_freetype_library_info.inc"
 #include "m2_freetype_properties.inc"
 #include "m2_freetype_winfnt.inc"
+#include "m2_freetype_advances.inc"
 #endif
 
 FT_Error FT_Init_FreeType(FT_Library *library)

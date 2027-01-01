@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '8d67be2ad3f78ef13a32f81556ed8fdd1383ec291ed2d098bebed6305b1ffe10';
+  '1a2fd638639dab087f16e9756332df2641d9f7fee3a8141deac6377be7595070';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -443,6 +443,9 @@ const m2FreeTypeCounters = {
   lcdSets: 0,
   winFntQueries: 0,
   libraryErrors: 0,
+  advanceQueries: 0,
+  advanceValues: 0,
+  advanceErrors: 0,
   charIndexQueries: 0,
   indexedLoads: 0,
   kerningQueries: 0,
@@ -1400,8 +1403,11 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const doneFace = doneHandle === null ? null : m2FreeTypeFaces.get(doneHandle);
     if (doneHandle !== null)
       assert.notEqual(doneFace, undefined, 'M2 FreeType done-face has no published face');
-    const codePageProbe = parsed.ok && (parsed.flags & 2) !== 0;
-    const readOnlyProbe = parsed.ok && (parsed.flags & 1) !== 0;
+    // Op 32 uses the flag word for FT_LOAD_*; its low bits are not
+    // the synthetic op 4 output-protection probes.
+    const advanceQuery = parsed.ok && parsed.op === 32;
+    const codePageProbe = parsed.ok && !advanceQuery && (parsed.flags & 2) !== 0;
+    const readOnlyProbe = parsed.ok && !advanceQuery && (parsed.flags & 1) !== 0;
     assert.ok(!codePageProbe || parsed.op === 4,
       'M2 FreeType code-page guard flag is valid only for render output');
     assert.ok(!readOnlyProbe || parsed.op === 4,
@@ -1444,10 +1450,16 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const beforeInfoQuery = info ? entry.body.exports.m2r_glyph_call_count(15) : null;
     const libraryCall = parsed.ok && parsed.op >= 28 && parsed.op <= 30;
     const beforeHeader = parsed.ok && parsed.op === 30 ? entry.body.exports.m2r_glyph_call_count(16) : null;
+    // Older pinned modules do not export op 32. Require it only when a
+    // validated request actually asks for advances.
+    if (advanceQuery)
+      assert.equal(typeof entry.body.exports.m2r_get_advances, 'function',
+        'M2 FreeType module lacks m2r_get_advances');
+    const beforeAdvances = advanceQuery ? entry.body.exports.m2r_glyph_call_count(17) : null;
     // Rendering and property updates have side effects. Fault in the completion
     // word first, so a retry never composites the same outline twice.
     const lifecycle = ftScoped && parsed.ok && [1, 6, 11].includes(parsed.op);
-    const statusCheck = (bitmap || libraryCall || newFace || lifecycle) && statusOut !== 0n
+    const statusCheck = (bitmap || libraryCall || advanceQuery || newFace || lifecycle) && statusOut !== 0n
       ? m2CheckWriteSpan(statusOut, 4) : 0;
     const result = statusCheck !== 0 ? { accepted: false, status: statusCheck } :
       entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
@@ -1459,6 +1471,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     let status = result.status | 0;
     if (active.m2RawError !== 0)
       status = active.m2RawError;
+    const advanceResult = advanceQuery && result.accepted && active.m2RawError === 0 ? status : null;
     if (active.m2PendingWrite !== null)
       throw new Error('M2 FreeType export returned with an unconsumed write span');
     assert.equal(active.m2PendingRead, null,
@@ -1502,8 +1515,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const openError = newFace && result.accepted && active.m2RawError === 0 &&
       status < -30 && status >= -285;
     if (openError) assert.equal(rawWriteByteDelta, 0, 'failed face open published guest data');
-    const libraryError = openError || ((libraryCall || beforeSfnt !== null) &&
-      result.accepted && active.m2RawError === 0 && status > 0);
+    const libraryError = openError || (advanceResult !== null && advanceResult > 0) ||
+      ((libraryCall || beforeSfnt !== null) && result.accepted && active.m2RawError === 0 && status > 0);
     if (parsed.ok && statusOut !== 0n && statusCheck === 0) {
       const statusWrite = kernelExport('kwfex_gva_store_u32_v1',
         [cpu, statusOut, status >>> 0]) | 0;
@@ -1674,6 +1687,17 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       } else if (parsed.op === 29) m2FreeTypeCounters.propertyGets++;
       else if (parsed.pixelSize === 1) m2FreeTypeCounters.propertySets++;
       else m2FreeTypeCounters.lcdSets++;
+    }
+    if (advanceResult !== null && advanceResult >= 0) {
+      assert.equal(entry.body.exports.m2r_glyph_call_count(17) - beforeAdvances, 1,
+        'FT_Get_Advances must be called exactly once');
+      assert.equal(rawWriteByteDelta, advanceResult === 0 ? parsed.pixelSize * 8 : 0,
+        'wrong or partial FreeType advances output');
+      if (advanceResult > 0 && (status === 0 || status === advanceResult)) m2FreeTypeCounters.advanceErrors++;
+      else if (advanceResult === 0 && status === 0) {
+        m2FreeTypeCounters.advanceQueries++;
+        m2FreeTypeCounters.advanceValues += parsed.pixelSize;
+      }
     }
     m2FreeTypeCounters.dispatches++;
     m2FreeTypeCounters.requestBytes += 128;
