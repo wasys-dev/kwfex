@@ -505,9 +505,10 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn, guardWri
     `${label} second close releases its font snapshot and face`);
   verifyFirstFace("second close");
 
-  /* Four simultaneous real faces from the same mutable input, twice.
+  /* Wine ClearType needs a fifth face. Fill all eight slots, twice.
    * Closing in reverse must recycle the private heap for the next round. */
-  const arenas = [VA_SECOND, 0x80_a5b0_0000n, 0x80_a5c0_0000n];
+  const arenas = [VA_SECOND, 0x80_a5b0_0000n, 0x80_a5c0_0000n,
+    0x80_a5d0_0000n, 0x80_a5d1_0000n, 0x80_a5d2_0000n, 0x80_a5d3_0000n];
   for (const va of arenas.slice(1)) mapFn(va, 4096);
   for (let round = 0; round < 2; round++) {
     const privateBefore = ex.m2r_priv_bytes_live();
@@ -518,7 +519,12 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn, guardWri
         `${label} round ${round} face ${i + 2} open`);
       handles.push(Buffer.from(readFn(out, 8)).readBigUInt64LE(0));
     }
-    ok(new Set([faceH, ...handles]).size === 4, `${label} four distinct handles`);
+    ok(new Set([faceH, ...handles]).size === 8, `${label} eight distinct handles`);
+    const extra = VA_OUT + 800n, sentinel = Buffer.from(readFn(extra, 16));
+    const fullBytes = ex.m2r_priv_bytes_live(), fullArena = ex.m2r_lmm_arena_used();
+    ok(ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, extra, extra + 8n) === -3 &&
+       ex.m2r_priv_bytes_live() === fullBytes && ex.m2r_lmm_arena_used() === fullArena &&
+       Buffer.from(readFn(extra, 16)).equals(sentinel), `${label} ninth face rejected without publication`);
     writeFn(VA_FONT, Buffer.alloc(fontBytes.length));
     for (let i = 0; i < handles.length; i++) {
       const meta = VA_OUT + 512n + BigInt(i * 40);
@@ -528,13 +534,14 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn, guardWri
       ok(Buffer.from(readFn(b.readBigUInt64LE(24), b.readUInt32LE(32))).equals(Buffer.from(checkGlyph.bitmap.hex, "hex")),
         `${label} face ${i + 2} retains its own font`);
     }
+    verifyFirstFace("eight simultaneous faces");
     writeFn(VA_FONT, fontBytes);
     for (let i = handles.length - 1; i >= 0; i--) {
       ok(ex.m2r_done_face(handles[i]) === 0, `${label} close face ${i + 2}`);
     }
     ok(ex.m2r_priv_bytes_live() === privateBefore, `${label} all private allocations reclaimed`);
   }
-  verifyFirstFace("four face reuse");
+  verifyFirstFace("eight face reuse");
 
   /* Count actual publication calls into FreeType, not elapsed time. Guest
    * edits affect only the published copy, never the private loaded outline. */
@@ -641,6 +648,7 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn, guardWri
     `${label} post-free UAF rejected=-2`);
   ok(ex.m2r_done_library(libH) === 0 && ex.m2r_done_library(libH) < 0,
     `${label} normal library close rejects its old handle`);
+
   /* Leave two real libraries and their loaded faces open at shutdown. No
    * guest publication is permitted during private cleanup. */
   ok(ex.m2r_init_library(VA_OUT + 600n) === 0 && ex.m2r_init_library(VA_OUT + 608n) === 0,

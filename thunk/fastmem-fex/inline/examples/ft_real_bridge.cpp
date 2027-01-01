@@ -88,7 +88,8 @@ static_assert(sizeof(ft_real_slot_lp64) == 88u, "ft_real_slot_lp64 == 88");
 
 
 #define KWFEX_FT_MAX_FONT_BYTES (1024u * 1024u)
-static constexpr uint32_t KWFEX_FT_MAX_FACES = 4u;
+/* Each live face owns its font snapshot, handle and arena records. */
+static constexpr uint32_t KWFEX_FT_MAX_FACES = 8u;
 static constexpr uint32_t KWFEX_FT_MAX_ARENAS = 8u;
 struct ft_guest_buffer_t { uint64_t va; uint32_t cap; };
 struct ft_outline_buffers_t {
