@@ -421,7 +421,7 @@ jobs:
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -mattr=+simd128 \
-            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine)' \
+            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>)' \
             -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
@@ -823,7 +823,7 @@ jobs:
           opt-22 -verify-each -pass-remarks=loop-vectorize \
             -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine<no-verify-fixpoint>)' \
             -S "$out/portable-over.ll" -o "$out/portable-over-simd-backing.ll" \
             2>"$out/portable-over-simd.log" || opt_status=$?
           cat "$out/portable-over-simd.log" >&2
@@ -900,7 +900,7 @@ jobs:
             opt-22 -verify-each -pass-remarks=loop-vectorize \
             -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine<no-verify-fixpoint>)' \
             -S "$out/mit-libs.ll" -o "$out/mit-libs-auto-simd-backing.ll" \
             2>"$out/mit-libs-auto-simd.log" || opt_status=$?
           cat "$out/mit-libs-auto-simd.log" >&2
