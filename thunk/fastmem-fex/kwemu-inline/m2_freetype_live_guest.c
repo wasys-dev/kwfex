@@ -293,6 +293,78 @@ static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
 	return 0;
 }
 
+/* Read only the producer-published graph. The digest uses the same canonical
+ * metrics and bitmap encoding as the 64-glyph native comparison. */
+struct m2_dual_glyph {
+	uint64_t face_va;
+	uint64_t slot_va;
+	uint64_t bitmap_va;
+	uint32_t bitmap_bytes;
+	char bitmap_sha256[65];
+	char canonical_sha256[65];
+};
+
+static int read_live_glyph(const struct m2_freetype_req_v1 *base,
+			   uint32_t *status_out, uint64_t handle,
+			   uint64_t arena_va, uint32_t code,
+			   struct m2_dual_glyph *result)
+{
+	struct m2_freetype_req_v1 request = *base;
+	struct m2_bitmap_meta_v1 meta = {0};
+	request.op = M2_FT_PUBLISH_FULL_X86_SLOT;
+	request.flags = 0;
+	request.face_handle = handle;
+	request.pixel_size = 32;
+	request.char_code = code;
+	request.arena_va = arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_face_va_slot = (uint64_t)(uintptr_t)&result->face_va;
+	request.out_slot_va_slot = (uint64_t)(uintptr_t)&result->slot_va;
+	*status_out = UINT32_MAX;
+	if (m2_transport(&request, 0) != 0 || *status_out != 0)
+		return -1;
+	request.op = M2_FT_RENDER_GLYPH;
+	request.out_bmp_meta_va = (uint64_t)(uintptr_t)&meta;
+	*status_out = UINT32_MAX;
+	if (m2_transport(&request, 0) != 0 || *status_out != 0)
+		return -1;
+	const struct FT_FaceRec_ *face;
+	const struct FT_GlyphSlotRec_ *slot;
+	if (validate_published_slot(arena_va, M2_FREETYPE_ARENA_BYTES,
+				    result->face_va, result->slot_va, &meta,
+				    &face, &slot) != 0 || meta.byte_len == 0)
+		return -1;
+	const size_t cap = 65536u;
+	uint8_t *canonical = malloc(cap);
+	if (!canonical)
+		return -1;
+	size_t used = 0;
+	const int rc = append_glyph_record(canonical, cap, &used, code, slot,
+					   slot->bitmap.buffer, meta.byte_len);
+	if (rc == 0) {
+		result->bitmap_va = meta.buffer_va;
+		result->bitmap_bytes = meta.byte_len;
+		digest_hex(slot->bitmap.buffer, meta.byte_len, result->bitmap_sha256);
+		digest_hex(canonical, used, result->canonical_sha256);
+	}
+	free(canonical);
+	return rc;
+}
+
+static void print_dual_glyph(const char *phase, uint32_t code,
+			     const struct m2_dual_glyph *glyph)
+{
+	fprintf(stderr,
+		"KWFEX_M2_FREETYPE_DUAL_GLYPH {\"phase\":\"%s\",\"code\":%u,"
+		"\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\","
+		"\"bitmap_va\":\"0x%llx\",\"bitmap_bytes\":%u,"
+		"\"bitmap_sha256\":\"%s\",\"canonical_sha256\":\"%s\"}\n",
+		phase, code, (unsigned long long)glyph->face_va,
+		(unsigned long long)glyph->slot_va,
+		(unsigned long long)glyph->bitmap_va, glyph->bitmap_bytes,
+		glyph->bitmap_sha256, glyph->canonical_sha256);
+}
+
 static int print_bitmap_hex(const uint8_t *bitmap, uint32_t bytes)
 {
 	static const char digits[] = "0123456789abcdef";
@@ -545,6 +617,74 @@ int main(void)
 	status = m2_transport(&request, (uint64_t)(uintptr_t)&packed_args);
 	if (status != 0 || status_out != 0 || face_handle == 0 || face_va == 0)
 		return stop_with_error("multi_new_memory_face", status, 0, font, arena);
+
+	/* The retained 24-byte record from open is distinct from the full
+	 * FT_FaceRec snapshot published alongside each glyph. */
+	const uint64_t primary_record = face_va;
+	/* Keep two real FreeType faces live at once. The second publishes into a
+	 * disjoint Linux mapping and gets its own producer handle. */
+	void *second_arena = mmap(NULL, M2_FREETYPE_ARENA_BYTES,
+				  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+				  -1, 0);
+	if (second_arena == MAP_FAILED)
+		return stop_with_error("dual_arena", errno, 0, font, arena);
+	const uint64_t second_arena_va = (uint64_t)(uintptr_t)second_arena;
+	if (!(second_arena_va + M2_FREETYPE_ARENA_BYTES <= arena_va ||
+	      arena_va + M2_FREETYPE_ARENA_BYTES <= second_arena_va))
+		return stop_with_error("dual_arena_overlap", second_arena_va,
+				       arena_va, font, arena);
+	uint64_t second_handle = 0, second_face_va = 0;
+	request.op = M2_FT_NEW_MEMORY_FACE;
+	request.arena_va = second_arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_handle_va = (uint64_t)(uintptr_t)&second_handle;
+	request.out_face_va_slot = (uint64_t)(uintptr_t)&second_face_va;
+	status_out = UINT32_MAX;
+	status = m2_transport(&request, (uint64_t)(uintptr_t)&packed_args);
+	if (status != 0 || status_out != 0 || second_handle == 0 ||
+	    second_handle == face_handle || second_face_va == 0 ||
+	    !contains_range(second_arena_va, M2_FREETYPE_ARENA_BYTES,
+			    (const void *)(uintptr_t)second_face_va, sizeof(struct m2_face_min_v1)))
+		return stop_with_error("dual_new_memory_face", status, 0, font, arena);
+
+	/* Both faces must retain their own usable font data after the guest
+	 * overwrites the original source. No guest object fields are repaired. */
+	const uint64_t source_va = (uint64_t)(uintptr_t)font;
+	memset(font, 0, (size_t)font_size);
+	const volatile uint8_t *zero_check = font;
+	for (uint64_t i = 0; i < font_size; ++i)
+		if (zero_check[i] != 0)
+			return stop_with_error("dual_source_zero", i, 0, font, arena);
+	struct m2_dual_glyph primary_probe = {0}, second_probe = {0};
+	if (read_live_glyph(&request, &status_out, face_handle, arena_va, 'A',
+			    &primary_probe) != 0 || primary_probe.face_va == primary_record)
+		return stop_with_error("dual_primary_glyph", primary_probe.face_va,
+				       face_va, font, arena);
+	const struct FT_FaceRec_ *primary_face =
+		(const struct FT_FaceRec_ *)(uintptr_t)primary_probe.face_va;
+	const struct FT_GlyphSlotRec_ *primary_slot =
+		(const struct FT_GlyphSlotRec_ *)(uintptr_t)primary_probe.slot_va;
+	FT_FaceRec primary_face_copy;
+	FT_GlyphSlotRec primary_slot_copy;
+	memcpy(&primary_face_copy, primary_face, sizeof(primary_face_copy));
+	memcpy(&primary_slot_copy, primary_slot, sizeof(primary_slot_copy));
+	if (read_live_glyph(&request, &status_out, second_handle, second_arena_va,
+			    'B', &second_probe) != 0 ||
+	    second_probe.face_va == second_face_va)
+		return stop_with_error("dual_secondary_glyph", second_probe.face_va,
+				       second_face_va, font, arena);
+	char primary_bitmap_after[65];
+	digest_hex((const uint8_t *)(uintptr_t)primary_probe.bitmap_va,
+		   primary_probe.bitmap_bytes, primary_bitmap_after);
+	if (memcmp(&primary_face_copy, primary_face, sizeof(primary_face_copy)) ||
+	    memcmp(&primary_slot_copy, primary_slot, sizeof(primary_slot_copy)) ||
+	    strcmp(primary_bitmap_after, primary_probe.bitmap_sha256))
+		return stop_with_error("dual_primary_changed", face_va, 0, font, arena);
+	print_dual_glyph("primary", 'A', &primary_probe);
+	print_dual_glyph("secondary", 'B', &second_probe);
+	fflush(stderr);
+	face_va = primary_probe.face_va;
+	slot_va = primary_probe.slot_va;
 	request.face_handle = face_handle;
 
 	const size_t multi_cap = 1048576u;
@@ -787,6 +927,38 @@ int main(void)
 		return stop_with_error("multi_done_face", status, 0, font, arena);
 	}
 
+	/* Closing the first face must leave the second independently usable,
+	 * while the original source is still overwritten. */
+	char second_bitmap_after[65];
+	digest_hex((const uint8_t *)(uintptr_t)second_probe.bitmap_va,
+		   second_probe.bitmap_bytes, second_bitmap_after);
+	if (strcmp(second_bitmap_after, second_probe.bitmap_sha256)) {
+		free(multi_payload);
+		return stop_with_error("secondary_changed_on_primary_close",
+				       second_probe.bitmap_va, 0, font, arena);
+	}
+	struct m2_dual_glyph after_close = {0};
+	if (read_live_glyph(&request, &status_out, second_handle, second_arena_va,
+			    'C', &after_close) != 0 ||
+	    after_close.face_va == second_face_va) {
+		free(multi_payload);
+		return stop_with_error("dual_secondary_after_close",
+				       after_close.face_va, second_face_va, font, arena);
+	}
+	print_dual_glyph("secondary_after_primary_close", 'C', &after_close);
+	fflush(stderr);
+	/* A new source is needed for the separate cold-output test. */
+	free(font);
+	font = NULL;
+	uint64_t new_font_size = 0;
+	if (read_font(&font, &new_font_size) != 0 || new_font_size != font_size) {
+		free(multi_payload);
+		return stop_with_error("dual_reload_font", new_font_size, font_size,
+				       font, arena);
+	}
+	face_ret.font_va = (uint64_t)(uintptr_t)font;
+	request.font_va = (uint64_t)(uintptr_t)font;
+
 	/* Open a new face after fork with an untouched output page. The first
 	 * actual face publication must fault on that page, resume at the same
 	 * transport instruction, and finish without pre-touching the arena. */
@@ -848,24 +1020,7 @@ int main(void)
 	/* Read-only and executable-code output targets are separate negative cases.
 	 * The bridge preflights the complete destination before any guest byte is
 	 * committed; the code-page host witness also checks the live TLB marker. */
-	face_handle = 0;
-	face_va = 0;
-	packed_args.library_handle = lib_handle;
-	packed_args.ret_va = (uint64_t)(uintptr_t)&face_ret;
-	packed_args.generic_va = (uint64_t)(uintptr_t)&generic;
-	packed_args.face_out_va = (uint64_t)(uintptr_t)&face_input;
-	request.op = M2_FT_NEW_MEMORY_FACE;
-	request.epoch = 1;
-	request.arena_va = arena_va;
-	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
-	request.out_handle_va = (uint64_t)(uintptr_t)&face_handle;
-	request.out_face_va_slot = (uint64_t)(uintptr_t)&face_va;
-	status_out = UINT32_MAX;
-	status = m2_transport(&request, (uint64_t)(uintptr_t)&packed_args);
-	if (status != 0 || status_out != 0 || face_handle == 0)
-		return stop_with_error("protection_new_memory_face", status, 0,
-				       font, arena);
-	request.face_handle = face_handle;
+	request.face_handle = second_handle;
 
 	uint8_t *read_only_page = mmap(NULL, M2_FREETYPE_PAGE_BYTES,
 					PROT_READ | PROT_WRITE,
@@ -967,7 +1122,27 @@ int main(void)
 		free(multi_payload);
 		return stop_with_error("protection_done_face", status, 0, font, arena);
 	}
+	fprintf(stderr,
+		"KWFEX_M2_FREETYPE_DUAL_PASS {\"primary_handle\":\"0x%llx\","
+		"\"primary_record\":\"0x%llx\",\"secondary_record\":\"0x%llx\","
+		"\"secondary_handle\":\"0x%llx\",\"primary_arena\":\"0x%llx\","
+		"\"secondary_arena\":\"0x%llx\",\"arena_bytes\":%u,"
+		"\"source_va\":\"0x%llx\",\"source_bytes\":%llu,"
+		"\"source_zeroed\":true,\"primary_unchanged\":true,"
+		"\"primary_closed\":true,\"secondary_after_primary_close\":true,"
+		"\"secondary_closed\":true,\"guest_slot_repair\":false}\n",
+		(unsigned long long)face_handle, (unsigned long long)primary_record,
+		(unsigned long long)second_face_va, (unsigned long long)second_handle,
+		(unsigned long long)arena_va, (unsigned long long)second_arena_va,
+		M2_FREETYPE_ARENA_BYTES, (unsigned long long)source_va,
+		(unsigned long long)font_size);
+	fflush(stderr);
 	free(multi_payload);
+	if (munmap(second_arena, M2_FREETYPE_ARENA_BYTES) != 0) {
+		perror("KWFEX_M2_FREETYPE_SECOND_UNMAP");
+		free(font);
+		return 51;
+	}
 	if (munmap(arena, M2_FREETYPE_ARENA_BYTES) != 0) {
 		perror("KWFEX_M2_FREETYPE_UNMAP");
 		free(font);

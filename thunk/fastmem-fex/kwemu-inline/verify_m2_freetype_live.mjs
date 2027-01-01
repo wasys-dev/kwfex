@@ -121,10 +121,15 @@ const completedActions = actions.filter((item) => item.status === 0);
 const restartActions = actions.filter((item) => item.status !== 0);
 assert.ok(actions.length >= 144,
   'expected KFT1 calls plus any genuine Linux demand-page restarts');
-assert.equal(completedActions.length, 142,
+assert.equal(completedActions.length, 148,
   'completed KFT1 lifecycle/render/protection request count changed');
 assert.deepEqual(completedActions.slice(0, 6).map((item) => item.op),
   [1, 2, 3, 5, 4, 6]);
+assert.deepEqual(completedActions.map((item) => item.op),
+  [1, 2, 3, 5, 4, 6, 2, 2, 5, 4, 5, 4,
+    ...Array.from({ length: 64 }, () => [5, 4]).flat(),
+    5, 4, 6, 5, 4, 2, 6, 6],
+  'live face lifetimes or glyph publication order changed');
 assert.ok(completedActions.slice(0, 6).every((item) => item.accepted),
   'the original glyph=A lifecycle changed or failed');
 assert.deepEqual(actions.map((item) => item.residentInstanceReuses),
@@ -165,9 +170,9 @@ for (let index = 0; index < 64; ++index) {
   nativeCanonical.push(canonicalGlyphBytes(native));
   guestCanonical.push(canonicalGlyphBytes(actual));
 
-  const before = completedActions[6 + index * 2];
-  const load = completedActions[7 + index * 2];
-  const render = completedActions[8 + index * 2];
+  const before = completedActions[11 + index * 2];
+  const load = completedActions[12 + index * 2];
+  const render = completedActions[13 + index * 2];
   assert.equal(load.op, 5, `glyph ${native.code} missing full-slot load action`);
   assert.equal(render.op, 4, `glyph ${native.code} missing render action`);
   assert.equal(load.charCode, native.code);
@@ -266,21 +271,20 @@ assert.equal(codePageAction.codeMarkerBefore?.marked, true,
 assert.equal(codePageAction.codeMarkerAfter?.marked, true,
   'code-page preflight changed the live code marker');
 assert.equal(codePageAction.codeFlagDirectWriteViolationDelta, 0);
-assert.deepEqual(completedActions.slice(7, 135).map((item) => item.status),
+assert.deepEqual(completedActions.slice(12, 140).map((item) => item.status),
   Array(128).fill(0), 'one of the 64 live multi-glyph load/render calls failed');
-assert.equal(completedActions[135].op, 5);
-assert.equal(completedActions[135].charCode, 66);
-assert.equal(completedActions[135].status, 0,
+assert.equal(completedActions[140].op, 5);
+assert.equal(completedActions[140].charCode, 66);
+assert.equal(completedActions[140].status, 0,
   'fork child failed to publish glyph B into its private Linux-MM mapping');
-assert.equal(completedActions[136].op, 4);
-assert.equal(completedActions[136].charCode, 66);
-assert.equal(completedActions[136].status, 0,
+assert.equal(completedActions[141].op, 4);
+assert.equal(completedActions[141].charCode, 66);
+assert.equal(completedActions[141].status, 0,
   'fork child failed to render glyph B into its private Linux-MM mapping');
-assert.equal(completedActions[137].op, 6);
-assert.equal(completedActions[138].op, 2);
-assert.equal(completedActions[139].op, 6);
-assert.equal(completedActions[140].op, 2);
-assert.equal(completedActions[141].op, 6);
+assert.equal(completedActions[142].op, 6);
+assert.equal(completedActions[145].op, 2);
+assert.equal(completedActions[146].op, 6);
+assert.equal(completedActions[147].op, 6);
 assert.ok(actions.every((item) => item.accepted === true),
   'a KFT1 request was rejected before ABI acceptance');
 function containsSpan(outer, inner) {
@@ -408,13 +412,67 @@ for (const item of newFaceActions) {
   faceAttempts = [];
 }
 assert.equal(faceAttempts.length, 0);
+
+const dualPass = parseMarker('KWFEX_M2_FREETYPE_DUAL_PASS ')[0];
+const dualGlyphs = parseMarker('KWFEX_M2_FREETYPE_DUAL_GLYPH ', 3);
+assert.equal(dualPass.arena_bytes, 4194304);
+assert.equal(dualPass.source_zeroed, true);
+assert.equal(dualPass.primary_unchanged, true);
+assert.equal(dualPass.primary_closed, true);
+assert.equal(dualPass.secondary_after_primary_close, true);
+assert.equal(dualPass.secondary_closed, true);
+assert.equal(dualPass.guest_slot_repair, false);
+assert.ok(BigInt(dualPass.primary_handle) !== 0n &&
+  BigInt(dualPass.secondary_handle) !== 0n &&
+  dualPass.primary_handle !== dualPass.secondary_handle,
+  'simultaneously live faces did not receive distinct handles');
+const primaryArena = { va: dualPass.primary_arena, bytes: dualPass.arena_bytes };
+const secondaryArena = { va: dualPass.secondary_arena, bytes: dualPass.arena_bytes };
+assert.ok(BigInt(primaryArena.va) + BigInt(primaryArena.bytes) <= BigInt(secondaryArena.va) ||
+  BigInt(secondaryArena.va) + BigInt(secondaryArena.bytes) <= BigInt(primaryArena.va),
+  'simultaneously live faces shared an output arena');
+assert.equal(completedActions[6].arenaVa, primaryArena.va);
+assert.equal(completedActions[7].arenaVa, secondaryArena.va);
+for (const index of [6, 7]) {
+  assert.equal(completedActions[index].fontRead.base, dualPass.source_va);
+  assert.equal(completedActions[index].fontRead.size, dualPass.source_bytes);
+}
+assert.deepEqual(dualGlyphs.map(({ phase, code }) => [phase, code]),
+  [['primary', 65], ['secondary', 66], ['secondary_after_primary_close', 67]]);
+for (const [index, glyph] of dualGlyphs.entries()) {
+  const arena = index === 0 ? primaryArena : secondaryArena;
+  assert.ok(containsSpan(arena, { va: glyph.face_va, bytes: 24 }) &&
+    containsSpan(arena, { va: glyph.slot_va, bytes: 1 }) &&
+    containsSpan(arena, { va: glyph.bitmap_va, bytes: glyph.bitmap_bytes }),
+  'dual-face glyph points outside its own arena');
+  const native = nativeMulti.find((item) => item.code === glyph.code);
+  assert.ok(native, 'native oracle is missing a dual-face glyph');
+  assert.equal(glyph.bitmap_sha256,
+    createHash('sha256').update(Buffer.from(native.bitmap_hex, 'hex')).digest('hex'),
+  'dual-face bitmap differs from native');
+  assert.equal(glyph.canonical_sha256,
+    createHash('sha256').update(canonicalGlyphBytes(native)).digest('hex'),
+  'dual-face metrics or bitmap differ from native');
+}
+// Open owns the retained record. Each publication allocates a fresh full view.
+assert.equal(dualPass.primary_record, primaryArena.va);
+assert.equal(dualPass.secondary_record, secondaryArena.va);
+assert.notEqual(dualGlyphs[1].face_va, dualGlyphs[2].face_va);
+for (const index of [8, 9, 12]) assert.equal(completedActions[index].arenaVa, primaryArena.va);
+for (const index of [10, 11, 143, 144])
+  assert.equal(completedActions[index].arenaVa, secondaryArena.va);
+assert.equal(completedActions[142].doneFaceVa, dualPass.primary_record);
+assert.equal(completedActions[147].doneFaceVa, dualPass.secondary_record);
+assert.deepEqual([8, 9, 10, 11, 143, 144].map((index) => completedActions[index].charCode),
+  [65, 65, 66, 66, 67, 67]);
+
 const coldOutput = parseMarker('KWFEX_M2_FREETYPE_COLD_OUTPUT ')[0];
 assert.equal(coldOutput.fork_child, true);
 assert.equal(coldOutput.untouched_before_op2, true);
 assert.equal(coldOutput.face_closed, true);
 assert.equal(coldOutput.face_va, coldOutput.arena_va);
 // mmap may reuse an address from an earlier request; the child is identified
-// by the last op 2 group at its reported address before the protection face.
+// by the last op 2 group at its reported address.
 const coldSuccess = newFaceActions.findLastIndex((item) =>
   item.arenaVa === coldOutput.arena_va && item.status === 0);
 assert.ok(coldSuccess >= 0, 'forked cold output did not complete');
@@ -440,7 +498,7 @@ const summaryPayload = summaryLine.slice(summaryPrefix.length);
 const summary = JSON.parse(summaryPayload.slice(summaryPayload.indexOf('{'),
   summaryPayload.lastIndexOf('}') + 1));
 assert.equal(summary.dispatches, actions.length);
-assert.equal(summary.completed, 142);
+assert.equal(summary.completed, 148);
 assert.equal(summary.rejected, restartActions.length);
 assert.equal(summary.residentInstanceCreates, 1);
 assert.ok(summary.residentInstanceReuses >= summary.dispatches - 1,
@@ -487,6 +545,7 @@ const report = {
     perGlyphTiming,
   },
   forkCow: { child: cowChild, parentUnchanged: true },
+  simultaneousFaces: { ...dualPass, glyphs: dualGlyphs },
   forkColdOutput: coldOutput,
   newFaceInput: faceInputMeasurements,
   inputReadRestarts: readRestarts,
@@ -511,6 +570,8 @@ process.stdout.write(
   'KWFEX_M2_FREETYPE_COW_VERIFY_PASS child_glyph=B cow_fault_during_guest_write=1 cow_fault_resumed=1 parent_face_slot_bitmap_unchanged=1 guest_slot_repair=false transparent_object_sharing=true liveLinuxIntegration=true\n');
 process.stdout.write(
   'KWFEX_M2_FREETYPE_PROTECT_VERIFY_PASS read_only_rejected=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 code_marker_retained=1 codeFlagDirectWriteViolations=0 liveLinuxIntegration=true\n');
+process.stdout.write(
+  'KWFEX_M2_FREETYPE_DUAL_VERIFY_PASS separate_arenas=1 source_zeroed=1 native_glyph_parity=1 primary_unchanged=1 secondary_after_primary_close=1 both_closed=1 guest_slot_repair=false liveLinuxIntegration=true\n');
 process.stdout.write(
   `KWFEX_M2_FREETYPE_LIVE_COMPARE profile=up64 font="${guest.font}" num_glyphs=${guest.num_glyphs} glyph=A metrics=matched bitmap_bytes=${guest.bitmap_bytes} bitmap_sha256=${guest.bitmap_sha256} guest_slot_repair=false transparent_object_sharing=true mem0_pointer_escape=0 code_flag_direct_write_violations=0 resident_creates=1 page_slice_read_calls=${summary.pageSliceReadCalls} page_slice_write_calls=${summary.pageSliceWriteCalls} liveLinuxIntegration=true\n`);
 process.stdout.write(
