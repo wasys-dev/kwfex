@@ -3420,12 +3420,12 @@ const wineRuntimeAlphaD0Bench = wineRuntimeAlphaBench(
   wine.d64, up64Layout, true, 256, 256);
 const wineRuntimeAlphaAutoBench = wineRuntimeAlphaBench(
   wineAuto.d64, up64Layout, true, 256, 256);
-const wineRuntimeAlphaWideU32Bench = wineRuntimeAlphaBench(
+const wineRuntimeAlphaNarrowedSimdBench = wineRuntimeAlphaBench(
   wineAutoSimd.d64, up64Layout, true, 256, 256);
 for (const [label, bench] of [
   ["D0", wineRuntimeAlphaD0Bench],
   ["AUTO_E", wineRuntimeAlphaAutoBench],
-  ["AUTO_E_WIDE_U32", wineRuntimeAlphaWideU32Bench],
+  ["AUTO_E_RANGE_NARROWED_SIMD", wineRuntimeAlphaNarrowedSimdBench],
 ]) {
   same(wineRuntimeAlphaD0Bench.first_digest, bench.first_digest,
     `runtime-alpha ${label} 256x256 first-output parity`);
@@ -3436,9 +3436,9 @@ for (const [label, bench] of [
 }
 ensure(wineRuntimeAlphaD0Bench.page_slice_hits === 0 &&
        wineRuntimeAlphaAutoBench.page_slice_hits > 0 &&
-       wineRuntimeAlphaWideU32Bench.page_slice_hits > 0,
-  `runtime-alpha D0/Group E span counters mismatch: d0=${wineRuntimeAlphaD0Bench.page_slice_hits} scalar=${wineRuntimeAlphaAutoBench.page_slice_hits} wide_u32=${wineRuntimeAlphaWideU32Bench.page_slice_hits}`);
-console.log(`WINE_RUNTIME_ALPHA_ROW_COALESCE_VS_OPERATOR_WIDTH label=v8_mock_tlb_only liveLinuxIntegration=false target=blend_8888 rect=256x256 source_alpha=137 alpha_format=1 warmup=${wineRuntimeAlphaD0Bench.warmup_runs} samples=${wineRuntimeAlphaD0Bench.sample_count} iterations_per_sample=${wineRuntimeAlphaD0Bench.iterations_per_sample} d0_us=${wineRuntimeAlphaD0Bench.median_us.toFixed(3)} group_e_scalar_us=${wineRuntimeAlphaAutoBench.median_us.toFixed(3)} group_e_wide_u32_simd_us=${wineRuntimeAlphaWideU32Bench.median_us.toFixed(3)} timed_span_hits=${wineRuntimeAlphaD0Bench.page_slice_hits}/${wineRuntimeAlphaAutoBench.page_slice_hits}/${wineRuntimeAlphaWideU32Bench.page_slice_hits} timed_callbacks=${wineRuntimeAlphaD0Bench.callback_delta}/${wineRuntimeAlphaAutoBench.callback_delta}/${wineRuntimeAlphaWideU32Bench.callback_delta} exact_first_and_repeated_sha256=1 group_e_fault_suite=code_flag,cow_ro,unmapped_dst,unmapped_src`);
+       wineRuntimeAlphaNarrowedSimdBench.page_slice_hits > 0,
+  `runtime-alpha D0/Group E span counters mismatch: d0=${wineRuntimeAlphaD0Bench.page_slice_hits} scalar=${wineRuntimeAlphaAutoBench.page_slice_hits} narrowed_simd=${wineRuntimeAlphaNarrowedSimdBench.page_slice_hits}`);
+console.log(`WINE_RUNTIME_ALPHA_ROW_COALESCE_VS_RANGE_NARROWED_SIMD label=v8_mock_tlb_only liveLinuxIntegration=false target=blend_8888 rect=256x256 source_alpha=137 alpha_format=1 warmup=${wineRuntimeAlphaD0Bench.warmup_runs} samples=${wineRuntimeAlphaD0Bench.sample_count} iterations_per_sample=${wineRuntimeAlphaD0Bench.iterations_per_sample} d0_us=${wineRuntimeAlphaD0Bench.median_us.toFixed(3)} group_e_scalar_us=${wineRuntimeAlphaAutoBench.median_us.toFixed(3)} group_e_range_narrowed_simd_us=${wineRuntimeAlphaNarrowedSimdBench.median_us.toFixed(3)} timed_span_hits=${wineRuntimeAlphaD0Bench.page_slice_hits}/${wineRuntimeAlphaAutoBench.page_slice_hits}/${wineRuntimeAlphaNarrowedSimdBench.page_slice_hits} timed_callbacks=${wineRuntimeAlphaD0Bench.callback_delta}/${wineRuntimeAlphaAutoBench.callback_delta}/${wineRuntimeAlphaNarrowedSimdBench.callback_delta} exact_first_and_repeated_sha256=1 group_e_fault_suite=code_flag,cow_ro,unmapped_dst,unmapped_src`);
 same(wineC2.digest, wineC64Digest,
      "C2 non-shared Wine blend_8888 single-call/Mode C parity");
 same(wineC2.digest, wineAutoBench.first_digest,
@@ -3502,7 +3502,7 @@ const scalarSimdSpeedup = (item) => item.auto_e_us / item.auto_e_simd_us;
 const scalarSimdRow = (name, item) =>
   `${name}_scalar_us=${item.auto_e_us.toFixed(3)} ${name}_simd_us=${item.auto_e_simd_us.toFixed(3)} ${name}_simd_speedup=${scalarSimdSpeedup(item).toFixed(3)}`;
 console.log(`WINE_AUTO_E_SCALAR_VS_SIMD_V8_MOCK_TLB label=v8_mock_tlb_only liveLinuxIntegration=false rect=64x64 ${scalarSimdRow("blend_8888", wine8888Report)} ${scalarSimdRow("blend_32", wine32Report)} ${scalarSimdRow("solid_32", wineSolidReport)} ${scalarSimdRow("copy_rect_32", wineCopyReport)} warm_0_c_calls=true all_sha256_parity=true`);
-console.log(`WINE_AUTO_E_ROW_COALESCE_VS_U32_VECTOR_WIDTH label=v8_mock_tlb_only liveLinuxIntegration=false target=blend_8888 rect=64x64 warmup=${wineD0Bench.warmup_runs} samples=${wineD0Bench.sample_count} iterations_per_sample=${wineD0Bench.iterations_per_sample} d0_us=${wineD0Bench.median_us.toFixed(3)} group_e_row_span_scalar_us=${wineAutoBench.median_us.toFixed(3)} group_e_wide_u32_simd_us=${wineAutoSimdBench.median_us.toFixed(3)} timed_span_hits=${wineD0Bench.timed_page_slice_hits}/${wineAutoBench.timed_page_slice_hits}/${wineAutoSimdBench.timed_page_slice_hits} span_hits_256x256=${wineAuto256Span.page_slice_hits}/${wineAutoSimd256Span.page_slice_hits} timed_callbacks=${wineD0Bench.callback_delta}/${wineAutoBench.callback_delta}/${wineAutoSimdBench.callback_delta} same_group_e_guards=1 same_fault_suite=code_flag,cow_ro,same_physical_alias exact_sha256=1`);
+console.log(`WINE_AUTO_E_ROW_COALESCE_VS_RANGE_NARROWED_SIMD label=v8_mock_tlb_only liveLinuxIntegration=false target=blend_8888 rect=64x64 warmup=${wineD0Bench.warmup_runs} samples=${wineD0Bench.sample_count} iterations_per_sample=${wineD0Bench.iterations_per_sample} d0_us=${wineD0Bench.median_us.toFixed(3)} group_e_row_span_scalar_us=${wineAutoBench.median_us.toFixed(3)} group_e_range_narrowed_simd_us=${wineAutoSimdBench.median_us.toFixed(3)} timed_span_hits=${wineD0Bench.timed_page_slice_hits}/${wineAutoBench.timed_page_slice_hits}/${wineAutoSimdBench.timed_page_slice_hits} span_hits_256x256=${wineAuto256Span.page_slice_hits}/${wineAutoSimd256Span.page_slice_hits} timed_callbacks=${wineD0Bench.callback_delta}/${wineAutoBench.callback_delta}/${wineAutoSimdBench.callback_delta} same_group_e_guards=1 same_fault_suite=code_flag,cow_ro,same_physical_alias exact_sha256=1`);
 const portableC = portableOverRun(portableOverD0.c, up64Layout, false);
 const portableD0_64 = portableOverRun(portableOverD0.d64, up64Layout, true);
 const portableD0_32 = portableOverRun(portableOverD0.d32, up32Layout, true);
@@ -3733,22 +3733,22 @@ const report = {
       iterations_per_sample: wineRuntimeAlphaD0Bench.iterations_per_sample,
       d0_us: wineRuntimeAlphaD0Bench.median_us,
       group_e_scalar_us: wineRuntimeAlphaAutoBench.median_us,
-      group_e_wide_u32_simd_us: wineRuntimeAlphaWideU32Bench.median_us,
+      group_e_range_narrowed_simd_us: wineRuntimeAlphaNarrowedSimdBench.median_us,
       timed_page_slice_hits: {
         d0: wineRuntimeAlphaD0Bench.page_slice_hits,
         group_e_scalar: wineRuntimeAlphaAutoBench.page_slice_hits,
-        group_e_wide_u32_simd: wineRuntimeAlphaWideU32Bench.page_slice_hits,
+        group_e_range_narrowed_simd: wineRuntimeAlphaNarrowedSimdBench.page_slice_hits,
       },
       timed_callback_delta: {
         d0: wineRuntimeAlphaD0Bench.callback_delta,
         group_e_scalar: wineRuntimeAlphaAutoBench.callback_delta,
-        group_e_wide_u32_simd: wineRuntimeAlphaWideU32Bench.callback_delta,
+        group_e_range_narrowed_simd: wineRuntimeAlphaNarrowedSimdBench.callback_delta,
       },
       exact_first_and_repeated_sha256:
         wineRuntimeAlphaD0Bench.first_digest === wineRuntimeAlphaAutoBench.first_digest &&
-        wineRuntimeAlphaD0Bench.first_digest === wineRuntimeAlphaWideU32Bench.first_digest &&
+        wineRuntimeAlphaD0Bench.first_digest === wineRuntimeAlphaNarrowedSimdBench.first_digest &&
         wineRuntimeAlphaD0Bench.digest === wineRuntimeAlphaAutoBench.digest &&
-        wineRuntimeAlphaD0Bench.digest === wineRuntimeAlphaWideU32Bench.digest,
+        wineRuntimeAlphaD0Bench.digest === wineRuntimeAlphaNarrowedSimdBench.digest,
       group_e_fault_suite: "code_flag,cow_ro,unmapped_dst,unmapped_src",
     },
     contiguous_span_256x256: {

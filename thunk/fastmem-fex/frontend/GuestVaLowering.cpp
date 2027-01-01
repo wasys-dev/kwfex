@@ -418,6 +418,77 @@ public:
   }
 };
 
+class GuestVaNarrowU16ProductPass
+    : public PassInfoMixin<GuestVaNarrowU16ProductPass> {
+public:
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    uint64_t Rewritten = 0;
+    uint64_t RangeRejected = 0;
+    const DataLayout &DL = M.getDataLayout();
+
+    for (Function &F : M) {
+      if (F.isDeclaration()) continue;
+      SmallVector<BinaryOperator *, 32> Candidates;
+      for (Instruction &I : instructions(F)) {
+        auto *Mul = dyn_cast<BinaryOperator>(&I);
+        if (Mul && Mul->getOpcode() == Instruction::Mul &&
+            Mul->getType()->isIntegerTy(32))
+          Candidates.push_back(Mul);
+      }
+
+      for (BinaryOperator *Mul : Candidates) {
+        if (!Mul->getParent()) continue;
+        APInt LHSMax(32, 0), RHSMax(32, 0);
+        if (!computeUnsignedUpperBound(Mul->getOperand(0), Mul, DL, LHSMax) ||
+            !computeUnsignedUpperBound(Mul->getOperand(1), Mul, DL, RHSMax) ||
+            LHSMax.ugt(APInt(32, 255)) || RHSMax.ugt(APInt(32, 255))) {
+          ++RangeRejected;
+          continue;
+        }
+
+        bool ProductOverflow = false;
+        APInt ProductMax = LHSMax.umul_ov(RHSMax, ProductOverflow);
+        if (ProductOverflow || ProductMax.ugt(APInt(32, 65535))) {
+          ++RangeRejected;
+          continue;
+        }
+
+        IRBuilder<> B(Mul);
+        B.SetCurrentDebugLocation(Mul->getDebugLoc());
+        Type *I16 = Type::getInt16Ty(M.getContext());
+        Type *I32 = Type::getInt32Ty(M.getContext());
+        Value *LHS16 = B.CreateTrunc(Mul->getOperand(0), I16,
+                                     "kwfex.u16mul.lhs");
+        Value *RHS16 = B.CreateTrunc(Mul->getOperand(1), I16,
+                                     "kwfex.u16mul.rhs");
+        auto *Product16 = cast<BinaryOperator>(
+            B.CreateMul(LHS16, RHS16, "kwfex.u16mul.product"));
+        // The independent range proofs above bound the product by 255*255,
+        // so this i16 multiplication cannot wrap in the unsigned domain.
+        Product16->setHasNoUnsignedWrap();
+        Value *Product32 = B.CreateZExt(Product16, I32,
+                                        "kwfex.u16mul.wide");
+        Mul->replaceAllUsesWith(Product32);
+        Mul->eraseFromParent();
+        ++Rewritten;
+
+        errs() << "KWFEX_NARROW_U16_MUL_REWRITE fn=" << F.getName()
+               << " lhs_max=";
+        LHSMax.print(errs(), false);
+        errs() << " rhs_max=";
+        RHSMax.print(errs(), false);
+        errs() << " product_max=";
+        ProductMax.print(errs(), false);
+        errs() << "\n";
+      }
+    }
+
+    errs() << "KWFEX_NARROW_U16_MUL_SUMMARY rewritten=" << Rewritten
+           << " range_rejected=" << RangeRejected << "\n";
+    return Rewritten ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+
 std::string rawLoadName(unsigned Bits) {
   if (Bits == 8) return "__kwfex_gva_raw_load_u8";
   if (Bits == 16) return "__kwfex_gva_raw_load_u16";
@@ -4003,6 +4074,10 @@ extern "C" LLVM_ATTRIBUTE_WEAK KwfexPassPluginLibraryInfo llvmGetPassPluginInfo(
                   }
                   if (Name == "kwfex-narrow-div255") {
                     MPM.addPass(GuestVaNarrowDiv255Pass());
+                    return true;
+                  }
+                  if (Name == "kwfex-narrow-u16-mul") {
+                    MPM.addPass(GuestVaNarrowU16ProductPass());
                     return true;
                   }
                   return false;

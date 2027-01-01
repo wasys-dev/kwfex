@@ -132,6 +132,20 @@ jobs:
           grep -Fq 'KWFEX_NARROW_DIV255_SUMMARY udiv=3 magic_i32=1 magic_i64=1 rejected_range=1' \
             "$out/div255-narrow.log"
           echo 'KWFEX_NARROW_DIV255_TEST=PASS u16_and_src_alpha_exact=5 upper_bound_131071_rejected=1'
+          opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-narrow-u16-mul -S \
+            thunk/fastmem-fex/frontend/guestva_u16_product_narrow.ll \
+            -o "$out/u16-product-narrowed.ll" 2>"$out/u16-product-narrow.log"
+          cat "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_MUL_REWRITE fn=bounded_byte_product lhs_max=255 rhs_max=255 product_max=65025' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_MUL_REWRITE fn=bounded_masked_product lhs_max=255 rhs_max=255 product_max=65025' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_MUL_SUMMARY rewritten=2 range_rejected=1' \
+            "$out/u16-product-narrow.log"
+          test "$(grep -Fc 'mul nuw i16' "$out/u16-product-narrowed.ll")" -eq 2
+          test "$(grep -Fc 'mul i32 %a32, %b32' "$out/u16-product-narrowed.ll")" -eq 1
+          echo 'KWFEX_NARROW_U16_MUL_TEST=PASS byte_product_max=65025 wide_i16_domain_rejected=1'
       - name: Reject ambiguous private/GuestVA pointer merge
         timeout-minutes: 3
         run: |
@@ -407,11 +421,20 @@ jobs:
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -mattr=+simd128 \
-            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine)' \
+            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine)' \
             -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
           test "$opt_status" -eq 0
+          if ! grep -Fq 'KWFEX_NARROW_U16_MUL_REWRITE fn=blend_rects_8888' \
+              "$out/wine-auto-hoist-simd.log" || \
+             ! grep -Eq '^KWFEX_NARROW_U16_MUL_SUMMARY rewritten=[1-9][0-9]* range_rejected=[0-9]+$' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'WINE_U16_CHANNEL_PRODUCT_NARROW=FAIL no range-proven u16 product in blend_rects_8888' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo 'WINE_U16_CHANNEL_PRODUCT_NARROW=PASS product_max=65025 source_alpha_numerator_max=130177 wide_sum_kept_i32=1'
           for fn in blend_rects_8888 blend_rects_32; do
             if ! grep -Eq "KWFEX_NARROW_DIV255_REWRITE fn=${fn}(\\.[^ ]*)? " \
                 "$out/wine-auto-hoist-simd.log"; then
@@ -800,7 +823,7 @@ jobs:
           opt-22 -verify-each -pass-remarks=loop-vectorize \
             -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
             -S "$out/portable-over.ll" -o "$out/portable-over-simd-backing.ll" \
             2>"$out/portable-over-simd.log" || opt_status=$?
           cat "$out/portable-over-simd.log" >&2
@@ -877,7 +900,7 @@ jobs:
             opt-22 -verify-each -pass-remarks=loop-vectorize \
             -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine)' \
             -S "$out/mit-libs.ll" -o "$out/mit-libs-auto-simd-backing.ll" \
             2>"$out/mit-libs-auto-simd.log" || opt_status=$?
           cat "$out/mit-libs-auto-simd.log" >&2
@@ -1219,6 +1242,8 @@ jobs:
                     .export == "kwfex_wine_blend_8888_runtime_alpha" or
                     .export == "kwfex_wine_blend_32");
                 .i32x4_ops > 0) and
+              any(.rows[]; .export == "kwfex_wine_blend_8888_runtime_alpha" and .i16x8_ops > 0) and
+              any(.rows[]; .export == "kwfex_wine_blend_8888_src_alpha_200" and .i16x8_ops > 0) and
               all(.rows[] | select(
                     .export == "kwfex_wine_blend_8888" or
                     .export == "kwfex_wine_blend_8888_runtime_alpha" or
@@ -1275,10 +1300,10 @@ jobs:
             .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.liveLinuxIntegration == false and
             .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.d0 == 0 and
             .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.group_e_scalar > 0 and
-            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.group_e_wide_u32_simd > 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.group_e_range_narrowed_simd > 0 and
             .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.d0 == 0 and
             .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.group_e_scalar == 0 and
-            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.group_e_wide_u32_simd == 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.group_e_range_narrowed_simd == 0 and
             .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.exact_first_and_repeated_sha256 == true and
             .wine_auto_hoist.row_coalescing_vs_operator_width_ablation.exact_sha256_parity == true
           ' "$out/guestva-c1-z3-cross-check.json" >/dev/null; then
@@ -1289,7 +1314,7 @@ jobs:
           fi
           echo 'GUESTVA_SIMD_PERF_GATE=PASS portable_over_pixels=4096 simd_over_d0_gt_1=1 simd_over_scalar_gt_1=1 exact_parity=1'
           echo 'GUESTVA_MULTI_PAGE_SPAN=PASS wine_blend_8888_256x256 max_span_pages=16 hits_le_8=1 exact_sha256=1'
-          echo 'WINE_RUNTIME_ALPHA_OPERATOR_WIDTH_ABLATION=PASS rect=256x256 runtime_alpha=1 row_span_scalar_vs_wide_u32_simd=1 exact_sha256=1 timed_counters=aligned liveLinuxIntegration=false'
+          echo 'WINE_RUNTIME_ALPHA_RANGE_NARROWED_SIMD_ABLATION=PASS rect=256x256 runtime_alpha=1 row_span_scalar_vs_range_narrowed_simd=1 exact_sha256=1 timed_counters=aligned liveLinuxIntegration=false'
           wasm2wat --enable-all --generate-names \
             "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm" \
             -o "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat"
