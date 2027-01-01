@@ -264,10 +264,10 @@ int main(int argc, char **argv) {
         int hp_w = 120 - (f % 40);
 
         if (coarse_batch) {
-            /* 2-3-4a. Opt-in KBT1 coarse display-list batch (1 crossing/frame for f > 0).
-             * Note: KBT1 v1 rejects overlapping src/dst with -7, so frame > 0 keeps the
-             * single self-overlapping horizontal pan in GDI BitBlt, then submits all
-             * 15 strip blits + 48 sprites + 1 vignette + 2 HUD solid rects in ONE batch. */
+            /* 2-3-4a. Opt-in KBT1 coarse display-list batch (TRUE 1-call/frame for f > 0):
+             *   f==0: 240 tile blits -> KBT1, then 48 premul sprites + 1 vig + 2 HUD rects -> KBT1
+             *   f>0:  1 KBT1_CMD_SCROLL_SELF + 15 strips + 48 premul sprites + 1 vig + 2 HUD rects
+             *         = 67 cmds in ONE KBT1_EXEC_BATCH hypercall (0 GDI BitBlt pan calls!). */
             QueryPerformanceCounter(&p0);
             if (f == 0) {
                 uint32_t tc = 0u;
@@ -294,10 +294,6 @@ int main(int argc, char **argv) {
                 if (kbt1_submit_batch(kbt_cmds, tc, back_bits, f) != 0) return 9;
                 ++coarse_calls;
                 bitblt_calls += tc;
-            } else {
-                BitBlt(back_dc, 0, 32, FB_W - 4, FB_H - 32, back_dc, 4, 32, SRCCOPY);
-                ++bitblt_calls;
-                GdiFlush();
             }
             QueryPerformanceCounter(&p1);
             tilemap_bg_ms += qpc_ms(p0, p1, freq);
@@ -305,6 +301,18 @@ int main(int argc, char **argv) {
             QueryPerformanceCounter(&p0);
             uint32_t nc = 0u;
             if (f > 0) {
+                /* Sync any prior GDI HUD TextOutA before KBT1 reads back_bits */
+                if (!coarse_text) GdiFlush();
+                struct kbt1_cmd_v1 *sc = &kbt_cmds[nc++];
+                memset(sc, 0, sizeof(*sc));
+                sc->op = KBT1_CMD_SCROLL_SELF;
+                sc->dst_x = 0;
+                sc->dst_y = 32;
+                sc->src_x = 4u;
+                sc->src_y = 32u;
+                sc->width = (uint32_t)(FB_W - 4);
+                sc->height = (uint32_t)(FB_H - 32);
+                ++bitblt_calls;
                 for (int ty = 32; ty < FB_H; ty += TILE_SZ) {
                     int tid = ((cam_x / TILE_SZ) + (ty / TILE_SZ)) & 3;
                     struct kbt1_cmd_v1 *c = &kbt_cmds[nc++];
@@ -328,14 +336,14 @@ int main(int argc, char **argv) {
                 struct kbt1_cmd_v1 *c = &kbt_cmds[nc++];
                 memset(c, 0, sizeof(*c));
                 int is_hit = (((i + f) & 15) == 0);
-                c->op = is_hit ? KBT1_CMD_BLIT_CONST_ALPHA : KBT1_CMD_BLIT_ALPHA_OVER;
-                c->flags = is_hit ? 180u : 0u;
+                c->op = KBT1_CMD_BLIT_PREMUL_ALPHA;
+                c->flags = is_hit ? 180u : 255u;
                 c->dst_x = ents[i].x >> 16;
                 c->dst_y = ents[i].y >> 16;
                 c->width = SPRITE_SZ;
                 c->height = SPRITE_SZ;
                 c->src_fmt = KBT1_FMT_BGRA;
-                c->src_va = (uint64_t)(uintptr_t)spr_straight;
+                c->src_va = (uint64_t)(uintptr_t)spr_bits;
                 c->src_stride = (uint32_t)SPRITE_SZ * 4u * 4u;
                 c->src_x = ents[i].kind * (uint32_t)SPRITE_SZ;
                 c->src_y = 0u;
@@ -346,7 +354,7 @@ int main(int argc, char **argv) {
             {
                 struct kbt1_cmd_v1 *c = &kbt_cmds[nc++];
                 memset(c, 0, sizeof(*c));
-                c->op = KBT1_CMD_BLIT_CONST_ALPHA;
+                c->op = KBT1_CMD_BLIT_PREMUL_ALPHA;
                 c->flags = 180u;
                 c->dst_x = 0;
                 c->dst_y = 32;

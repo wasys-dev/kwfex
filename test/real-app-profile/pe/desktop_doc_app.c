@@ -78,6 +78,7 @@ static void build_source_payload(uint8_t *buf) {
 
 int main(int argc, char **argv) {
     int coarse_text = 0;
+    int coarse_zlib = 0;
     const char *font_path = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--init-only") == 0) {
@@ -87,6 +88,8 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--coarse-text") == 0) {
             coarse_text = 1;
+        } else if (strcmp(argv[i], "--coarse-zlib") == 0) {
+            coarse_zlib = 1;
         } else if (strcmp(argv[i], "--font-path") == 0 && i + 1 < argc) {
             font_path = argv[++i];
         }
@@ -97,7 +100,7 @@ int main(int argc, char **argv) {
     QueryPerformanceCounter(&t_start);
 
     uint64_t gdi_calls = 0, text_calls = 0, alpha_calls = 0, bitblt_calls = 0, patblt_calls = 0;
-    uint64_t coarse_calls = 0, coarse_text_calls = 0;
+    uint64_t coarse_calls = 0, coarse_text_calls = 0, coarse_zlib_calls = 0;
     uint32_t ktx1_glyphs = 0, ktx1_hits = 0, ktx1_misses = 0;
     double setup_and_teardown_ms = 0.0;
 
@@ -118,10 +121,30 @@ int main(int argc, char **argv) {
     /* Phase 1: Real zlib 1.3.1 archive inflate + CRC-32 verify (x8 repeats ~320KB) */
     QueryPerformanceCounter(&p0);
     for (int rep = 0; rep < 8; ++rep) {
-        uLongf out_len = (uLongf)PAYLOAD_BYTES;
-        if (uncompress(extracted, &out_len, comp_buf, comp_len) != Z_OK) return 4;
-        if (out_len != (uLongf)PAYLOAD_BYTES) return 5;
-        if (crc32(0L, extracted, (uInt)out_len) != expected_crc) return 6;
+        if (coarse_zlib) {
+            struct kad1_zlib_req_v1 zreq;
+            memset(&zreq, 0, sizeof(zreq));
+            zreq.magic = KAD1_ZLIB_MAGIC;
+            zreq.version = KAD1_VERSION;
+            zreq.src_va = (uint64_t)(uintptr_t)comp_buf;
+            zreq.src_len = (uint32_t)comp_len;
+            zreq.dst_cap = (uint32_t)PAYLOAD_BYTES;
+            zreq.dst_va = (uint64_t)(uintptr_t)extracted;
+            int32_t rc = kwfex_coarse_submit(
+                KWFEX_COARSE_OP_KAD1_ZLIB_UNCOMPRESS, (uint64_t)(uintptr_t)&zreq, 0u, 0u);
+            if (rc != 0 || zreq.out_len != (uint32_t)PAYLOAD_BYTES ||
+                zreq.out_crc32 != (uint32_t)expected_crc) {
+                fprintf(stderr, "KAD1_ZLIB_UNCOMPRESS failed rep=%d rc=%d len=%u crc=0x%x\n",
+                        rep, (int)rc, (unsigned)zreq.out_len, (unsigned)zreq.out_crc32);
+                return 12;
+            }
+            ++coarse_calls; ++coarse_zlib_calls;
+        } else {
+            uLongf out_len = (uLongf)PAYLOAD_BYTES;
+            if (uncompress(extracted, &out_len, comp_buf, comp_len) != Z_OK) return 4;
+            if (out_len != (uLongf)PAYLOAD_BYTES) return 5;
+            if (crc32(0L, extracted, (uInt)out_len) != expected_crc) return 6;
+        }
     }
     QueryPerformanceCounter(&p1);
     double archive_inflate_ms = qpc_ms(p0, p1, freq);
@@ -326,16 +349,21 @@ int main(int argc, char **argv) {
                           scroll_composite_ms + hash_verify_ms + setup_and_teardown_ms;
     double untimed_other_ms = total_workload_ms > accounted_ms ? (total_workload_ms - accounted_ms) : 0.0;
 
+    const char *doc_mode = (coarse_text && coarse_zlib) ? "coarse_ktx1+kaz1"
+                         : coarse_text ? "coarse_ktx1"
+                         : coarse_zlib ? "coarse_kaz1"
+                         : "gdi_default";
+
     printf("REAL_APP_DOC_RESULT {\"workload\":\"desktop_doc_app\",\"mode\":\"%s\",\"view_w\":%d,\"view_h\":%d,\"frames\":%d,"
            "\"zlib_version\":\"%s\",\"comp_bytes\":%lu,\"raw_bytes\":%d,"
            "\"archive_inflate_ms\":%.4f,\"image_decode_blit_ms\":%.4f,\"text_and_ui_ms\":%.4f,"
            "\"scroll_composite_ms\":%.4f,\"hash_verify_ms\":%.4f,"
            "\"setup_and_teardown_ms\":%.4f,\"untimed_other_ms\":%.4f,\"total_workload_ms\":%.4f,"
            "\"gdi_calls\":%llu,\"text_calls\":%llu,\"alpha_calls\":%llu,\"bitblt_calls\":%llu,\"patblt_calls\":%llu,"
-           "\"coarse_calls\":%llu,\"coarse_text_calls\":%llu,\"ktx1_glyphs_drawn\":%u,"
+           "\"coarse_calls\":%llu,\"coarse_text_calls\":%llu,\"coarse_zlib_calls\":%llu,\"ktx1_glyphs_drawn\":%u,"
            "\"ktx1_cache_hits\":%u,\"ktx1_cache_misses\":%u,"
            "\"payload_sha256\":\"%s\",\"final_fb_sha256\":\"%s\"}\n",
-           coarse_text ? "coarse_ktx1" : "gdi_default",
+           doc_mode,
            VIEW_W, VIEW_H, SCROLL_FRAMES, zlibVersion(), (unsigned long)comp_len, PAYLOAD_BYTES,
            archive_inflate_ms, image_decode_blit_ms, text_and_ui_ms,
            scroll_composite_ms, hash_verify_ms,
@@ -344,6 +372,7 @@ int main(int argc, char **argv) {
            (unsigned long long)alpha_calls, (unsigned long long)bitblt_calls,
            (unsigned long long)patblt_calls,
            (unsigned long long)coarse_calls, (unsigned long long)coarse_text_calls,
+           (unsigned long long)coarse_zlib_calls,
            ktx1_glyphs, ktx1_hits, ktx1_misses, payload_sha, fb_sha);
     fflush(stdout);
     return 0;

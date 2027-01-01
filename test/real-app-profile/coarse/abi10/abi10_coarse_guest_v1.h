@@ -36,8 +36,10 @@ enum kwfex_coarse_op_v1 {
   KWFEX_COARSE_OP_KTX1_LOAD_FONT   = 1u, /* Load TTF from GuestVA -> opaque handle */
   KWFEX_COARSE_OP_KTX1_RENDER_RUN  = 2u, /* Render 1..512 positioned glyphs -> DIB */
   KWFEX_COARSE_OP_KTX1_DONE_FACE   = 3u, /* Free opaque font face handle */
-  KWFEX_COARSE_OP_KAD1_DECODE_DIB  = 4u, /* Decode PNG/zlib -> DIB */
-  KWFEX_COARSE_OP_KBT1_EXEC_BATCH  = 5u, /* Execute 1..256 2D blits/rects -> DIB */
+  KWFEX_COARSE_OP_KAD1_DECODE_DIB   = 4u, /* Decode PNG/zlib -> DIB */
+  KWFEX_COARSE_OP_KBT1_EXEC_BATCH   = 5u, /* Execute 1..256 2D blits/rects -> DIB */
+  KWFEX_COARSE_OP_KAD1_DECODE_BATCH    = 6u, /* Decode 1..32 PNG/zlib assets atomically -> DIBs */
+  KWFEX_COARSE_OP_KAD1_ZLIB_UNCOMPRESS = 7u, /* Raw guest->guest zlib 1.3.1 inflate + CRC-32 */
 };
 
 struct __attribute__((packed)) kwfex_abi10_coarse_env_v1 {
