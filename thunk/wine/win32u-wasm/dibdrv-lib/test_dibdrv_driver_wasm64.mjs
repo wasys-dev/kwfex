@@ -19,7 +19,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { createKdf1DriverBridge } from "./kdf1_driver_host_bridge.mjs";
+import { createKdf1DriverBridge, KDF1_GUEST_READ_FAULT } from "./kdf1_driver_host_bridge.mjs";
 
 const [wasmPath, primsWasmPath, zcUp64Path, contractPath, nativeOraclePath, reportOut, c1WasmPath, c1ProvPath] = process.argv.slice(2);
 if (!reportOut) {
@@ -623,6 +623,90 @@ let hybridProof;
     4, 4, 48, 48, 0x00cc0020)), 0, "packed overlapping low GuestVAs");
   assert.equal(sha256(rBytes(LOW_DST_VA, HLEN + 4)), sha256(overlapExpected), "packed overlap parity");
   checks += 2;
+
+  /* Fetch only the 128-byte request through checked GuestVA reads. The two
+   * guest pages are deliberately backed by nonadjacent host pages. */
+  const GUEST_KDF_VA = 0xbff0n, GUEST_KDF_SECOND = 0xc000n;
+  assert.ok(GUEST_KDF_VA < mem0Bytes, "request GuestVA numerically aliases a mem0 offset");
+  const guestWire = packedKdf1(4, LOW_DST_VA, LOW_DST_VA + 4n, HW, HH, HST, 4, 4, 48, 48, 0x00cc0020);
+  mapFrag(GUEST_KDF_VA & ~MASK, Number(PAGE));
+  wBytes(GUEST_KDF_VA, guestWire.subarray(0, 16));
+  const guestReads = [];
+  let growDuringRead = false, changeAfterRead = false;
+  const readGuestSpan = (va, len) => {
+    guestReads.push({ va, len });
+    assert.throws(() => bridge.dispatchPacked(guestWire), /KDF1_BRIDGE_BUSY/);
+    assert.throws(() => bridge.dispatchGuestVa(va, readGuestSpan), /KDF1_BRIDGE_BUSY/);
+    if (growDuringRead) {
+      bridge.getExports().memory.grow(1n);
+      mem.grow(1n);
+    }
+    const bytes = new Uint8Array(len), backing = new Uint8Array(mem.buffer);
+    for (let i = 0; i < len; i++) {
+      const cur = va + BigInt(i), p = pages.get(cur & ~MASK);
+      if (!p || p.readDenied) return { status: p ? 2 : 1, faultVa: cur, faultKind: "page_fault" };
+      bytes[i] = backing[Number(p.off + (cur & MASK))];
+    }
+    if (changeAfterRead) wBytes(va, new Uint8Array(len));
+    return { status: 0, bytes };
+  };
+  const guestMm = { readSpan: readGuestSpan };
+  wBytes(LOW_DST_VA, overlapInit);
+  const beforeGuestFault = bridge.getStats();
+  const missing = bridge.dispatchGuestVa(GUEST_KDF_VA, guestMm);
+  assert.deepEqual(missing, {
+    status: KDF1_GUEST_READ_FAULT,
+    requestFault: { va: GUEST_KDF_SECOND, access: "read", phase: "request_read", kind: "page_fault", mmStatus: 1 },
+  });
+  assert.equal(bridge.getStats().dispatches, beforeGuestFault.dispatches, "missing request page never enters driver");
+  assert.equal(bridge.getStats().kpf1Commits, beforeGuestFault.kpf1Commits, "missing request page never commits");
+  assert.equal(sha256(rBytes(LOW_DST_VA, HLEN + 4)), sha256(overlapInit));
+  mapFrag(GUEST_KDF_SECOND, Number(PAGE));
+  assert.notEqual(pages.get(GUEST_KDF_SECOND).off, pages.get(GUEST_KDF_VA & ~MASK).off + PAGE);
+  wBytes(GUEST_KDF_VA, guestWire);
+  pages.get(GUEST_KDF_SECOND).readDenied = true;
+  const denied = bridge.dispatchGuestVa(GUEST_KDF_VA, readGuestSpan);
+  assert.equal(denied.requestFault.va, GUEST_KDF_SECOND);
+  assert.equal(denied.requestFault.mmStatus, 2);
+  assert.equal(bridge.getStats().dispatches, beforeGuestFault.dispatches);
+  assert.equal(bridge.getStats().kpf1Commits, beforeGuestFault.kpf1Commits);
+  const mmWithPreflight = {
+    readSpan(va, len) { return { status: readGuestSpan(va, len).status }; },
+    preflightReadSpan(va, len) {
+      assert.equal(va, GUEST_KDF_VA); assert.equal(len, 128);
+      return { status: 2, faultVa: GUEST_KDF_SECOND, faultKind: "page_fault" };
+    },
+  };
+  assert.deepEqual(bridge.dispatchGuestVa(GUEST_KDF_VA, mmWithPreflight), denied,
+    "use the MM's precise preflight fault address when readSpan omits it");
+  assert.throws(() => bridge.dispatchGuestVa(GUEST_KDF_VA, () => ({ status: 1 })), /KDF1_GUEST_READ_FAULT_VA_REQUIRED/);
+  assert.throws(() => bridge.dispatchGuestVa(GUEST_KDF_VA, () => ({ status: 0, bytes: new Uint8Array(127) })),
+    /KDF1_PACKED_LENGTH/);
+  assert.throws(() => bridge.dispatchGuestVa(GUEST_KDF_VA, async () => ({ status: 0, bytes: guestWire })),
+    /KDF1_GUEST_READ_RESULT/, "readers must be synchronous");
+  assert.equal(bridge.getStats().dispatches, beforeGuestFault.dispatches);
+  assert.equal(bridge.getStats().kpf1Commits, beforeGuestFault.kpf1Commits);
+  pages.get(GUEST_KDF_SECOND).readDenied = false;
+  assert.throws(() => bridge.dispatchGuestVa(0xfffffffffffffff0n, guestMm), /KDF1_GUEST_REQUEST_RANGE/);
+  assert.throws(() => bridge.dispatchGuestVa(GUEST_KDF_VA, () => { throw new Error("READ_FAILURE"); }), /READ_FAILURE/);
+  growDuringRead = true;
+  changeAfterRead = true;
+  assert.deepEqual(bridge.dispatchGuestVa(GUEST_KDF_VA, guestMm), { status: 0, requestFault: null },
+    "retry snapshots the complete noncontiguous request before dispatch");
+  growDuringRead = false;
+  changeAfterRead = false;
+  assert.equal(sha256(rBytes(LOW_DST_VA, HLEN + 4)), sha256(overlapExpected), "GuestVA overlap parity");
+  assert.deepEqual(guestReads, Array.from({ length: 4 }, () => ({ va: GUEST_KDF_VA, len: 128 })),
+    "one logical checked read per attempt");
+  assert.equal(bridge.getStats().requestReadFaults, beforeGuestFault.requestReadFaults + 3);
+  // Even address zero is a GuestVA when explicitly mapped by the reader.
+  mapFrag(0n, Number(PAGE));
+  wBytes(0n, guestWire);
+  wBytes(LOW_DST_VA, overlapInit);
+  assert.deepEqual(bridge.dispatchGuestVa(0n, readGuestSpan), { status: 0, requestFault: null });
+  assert.equal(sha256(rBytes(LOW_DST_VA, HLEN + 4)), sha256(overlapExpected), "mapped zero GuestVA parity");
+  assert.deepEqual(guestReads.at(-1), { va: 0n, len: 128 });
+  checks += 6;
   const bStats = bridge.getStats();
   const bMeta = bridge.getMeta();
   assert.equal(bMeta.driverProvenance, "compiled_upstream_wine11_dibdrv_6_tus");
@@ -630,7 +714,7 @@ let hybridProof;
   assert.equal(bMeta.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
   assert.equal(bStats.pixelProviderMode, "h3_mem1_bridge_arithmetic");
   assert.equal(bStats.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
-  assert.equal(bStats.dispatches, 18);
+  assert.equal(bStats.dispatches, 20);
   assert.equal(bStats.stagingBytes, 0);
   assert.equal(bStats.trapHits, 0);
   assert.equal(bStats.mem0PointerEscapes, 0);

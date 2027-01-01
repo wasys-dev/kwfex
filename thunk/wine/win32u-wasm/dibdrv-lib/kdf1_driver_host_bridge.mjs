@@ -15,6 +15,7 @@ export const KDF1_MAGIC = 0x4b444631; // "KDF1" LE
 export const KDF1_VERSION = 1;
 export const KDF1_BYTES = 128;
 export const KPF1_BYTES = 192;
+export const KDF1_GUEST_READ_FAULT = 3;
 
 export const DRIVER_PROVENANCE = "compiled_upstream_wine11_dibdrv_6_tus";
 export const PIXEL_PROVIDER_MODES = Object.freeze({
@@ -113,6 +114,17 @@ function ropUsesSource(rop) {
  * 128 bytes of KDF1 wire data as a Uint8Array. Both are synchronous and return
  * the driver status. Invalid wire fields return KDF1 EINVAL (2); invalid
  * packed types and lengths throw TypeError and RangeError respectively.
+ *
+ * `dispatchGuestVa(va, mm)` reads the KDF1 metadata through synchronous
+ * `mm.readSpan(va, 128)` (or a reader function with the same signature).
+ * The reader must gather the entire logical span across noncontiguous pages,
+ * checking read access. It returns { status, bytes, faultVa? }; on a fault,
+ * faultVa must identify the first inaccessible byte. An optional
+ * mm.preflightReadSpan can supply faultVa if readSpan does not. The result is
+ * { status, requestFault }, where requestFault is null after dispatch or
+ * { va, access, phase, kind, mmStatus } on a request read fault. No driver
+ * call or pixel commit occurs on a request read fault. The caller can resolve
+ * the fault and retry from the original GuestVA.
  */
 export function createKdf1DriverBridge({
   driverWasmBytes,
@@ -200,6 +212,7 @@ export function createKdf1DriverBridge({
     lastStatus: 0,
     mem0PointerEscapes: 0,
     rejectedKpf1Requests: 0,
+    requestReadFaults: 0,
   };
   const trapNames = [];
   let destroyed = false;
@@ -304,6 +317,7 @@ export function createKdf1DriverBridge({
       // Prepare first: object getters may grow memory. Copy only the KDF1
       // metadata; typedArraySet also handles a packet overlapping the target.
       const bytes = prepare();
+      if (bytes === null) return recordStatus(KDF1_GUEST_READ_FAULT);
       const target = new Uint8Array(ex.memory.buffer, kdfPtr, KDF1_BYTES);
       typedArraySet.call(target, bytes);
       const dv = new DataView(target.buffer, target.byteOffset, KDF1_BYTES);
@@ -334,6 +348,42 @@ export function createKdf1DriverBridge({
     },
     dispatchPacked(bytes) {
       return runDispatch(() => packedKdf1(bytes));
+    },
+    dispatchGuestVa(va, mm) {
+      let requestFault = null;
+      const status = runDispatch(() => {
+        if (typeof va !== "bigint" || va < 0n || va > 0xffffffffffffffffn - BigInt(KDF1_BYTES - 1)) {
+          throw new RangeError("KDF1_GUEST_REQUEST_RANGE");
+        }
+        const read = typeof mm === "function" ? mm : mm?.readSpan;
+        if (typeof read !== "function") throw new TypeError("KDF1_GUEST_READER_REQUIRED");
+        const result = read.call(mm, va, KDF1_BYTES);
+        const mmStatus = result?.status;
+        if (!Number.isInteger(mmStatus)) throw new TypeError("KDF1_GUEST_READ_RESULT");
+        if (mmStatus !== 0) {
+          let faultVa = result.faultVa, kind = result.faultKind;
+          if (faultVa === undefined && typeof mm?.preflightReadSpan === "function") {
+            const check = mm.preflightReadSpan(va, KDF1_BYTES);
+            if (check && Number.isInteger(check.status) && check.status !== 0) {
+              faultVa = check.faultVa;
+              kind = check.faultKind;
+            }
+          }
+          if (typeof faultVa !== "bigint" || faultVa < va || faultVa >= va + BigInt(KDF1_BYTES)) {
+            throw new TypeError("KDF1_GUEST_READ_FAULT_VA_REQUIRED");
+          }
+          requestFault = {
+            va: faultVa, access: "read", phase: "request_read",
+            kind: kind || "page_fault", mmStatus,
+          };
+          stats.requestReadFaults++;
+          return null;
+        }
+        // Use the same packed validation and binding path. No guest-memory
+        // view survives the synchronous copy into the driver's request slot.
+        return packedKdf1(result.bytes);
+      });
+      return { status, requestFault };
     },
     getStats() {
       return {
