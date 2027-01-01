@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-assert.equal(process.argv.length, 3, "usage: node compare_copy_runs.mjs OUT_DIR");
+const singleWasmRects = process.argv.length === 4 && process.argv[3] === "--single-wasm-rects";
+assert(process.argv.length === 3 || singleWasmRects, "usage: node compare_copy_runs.mjs OUT_DIR [--single-wasm-rects]");
 const file = name => join(process.argv[2], name);
 const text = name => readFileSync(file(name), "utf8");
-const arms = ["kpf1_a", "copyruns_a", "copyruns_b", "kpf1_b"];
+const arms = singleWasmRects ? ["kpf1_a", "rectwasm_a", "rectwasm_b", "kpf1_b"]
+  : ["kpf1_a", "copyruns_a", "copyruns_b", "kpf1_b"];
 const ops = ["vtable_solid_rects_32", "vtable_copy_rect_32_disjoint", "vtable_copy_rect_32_overlap",
   "vtable_blend_rects_8888_sca220", "vtable_blend_rects_8888_af255",
   "vtable_blend_rects_8888_af200", "vtable_blend_rects_8888_clipped_2rect"];
@@ -128,7 +130,7 @@ function copySidecar(arm, kpf) {
   return result;
 }
 
-const halts = {}, evidence = {}, results = {}, modules = {};
+const halts = {}, evidence = {}, results = {}, modules = {}, rectEvidence = {};
 for (const arm of ["v_stock", ...arms]) {
   halts[arm] = halt(arm);
   results[arm] = samples(arm);
@@ -146,7 +148,7 @@ for (const arm of ["v_stock", ...arms]) {
   assert(m, arm + " malformed module marker");
   const mod = JSON.parse(m[1]);
   assert.equal(mod.arm, arm, arm + " module arm");
-  assert.equal(mod.profile, arm.startsWith("kpf1_") ? "baseline" : "up-copy-runs", arm + " module profile");
+  assert.equal(mod.profile, singleWasmRects || arm.startsWith("kpf1_") ? "baseline" : "up-copy-runs", arm + " module profile");
   assert.match(mod.sha256, /^[0-9a-f]{64}$/, arm + " module SHA");
   modules[arm] = mod;
 
@@ -166,12 +168,28 @@ for (const arm of ["v_stock", ...arms]) {
   assert(Number.isSafeInteger(stats.primitiveCalls) && stats.primitiveCalls >= 1230, arm + " KPF1 coverage");
   assert.deepEqual([stats.stagedSingle, stats.stagedPair, stats.linkedCalls, stats.reusedCalls, stats.capturedCalls],
     [0, 0, 0, 0, 0], arm + " unexpected alternate route");
+  if (singleWasmRects) {
+    const commits = kpf.hostOverhead?.singleWasmRectCommits;
+    const metadataBytes = kpf.copyAccounting?.metadataCopyBytes;
+    assert(Number.isSafeInteger(commits) && commits >= 0, arm + " missing single rect counter");
+    assert(arm.startsWith("rectwasm_") ? commits > 0 : commits === 0, arm + " single rect route");
+    assert(Number.isSafeInteger(metadataBytes) && metadataBytes > 0, arm + " measured metadata bytes");
+    assert(Number.isSafeInteger(kpf.pageFaultUnwinds) && kpf.pageFaultUnwinds >= 0, arm + " fault count");
+    assert(commits <= kpf.slotCommits.solid_rects + kpf.slotCommits.blend_rects, arm + " single rect commit count");
+    rectEvidence[arm] = { commits, metadataBytes, pageFaultUnwinds: kpf.pageFaultUnwinds,
+      primitiveCalls: stats.primitiveCalls, slotCommits: kpf.slotCommits };
+  }
   evidence[arm] = { primitiveCalls: stats.primitiveCalls, kdf1Commits: stats.commits,
     accepted: guestCounters(arm, stderr), cow: cowEvidence(arm, mod.sha256), sidecar: copySidecar(arm, kpf) };
 }
 assert.equal(modules.kpf1_a.sha256, modules.kpf1_b.sha256, "baseline changed between runs");
-assert.equal(modules.copyruns_a.sha256, modules.copyruns_b.sha256, "candidate changed between runs");
-assert.notEqual(modules.kpf1_a.sha256, modules.copyruns_a.sha256, "C1 module did not switch");
+if (singleWasmRects) {
+  for (const arm of ["rectwasm_a", "rectwasm_b"])
+    assert.equal(modules[arm].sha256, modules.kpf1_a.sha256, arm + " must use the baseline C1 module");
+} else {
+  assert.equal(modules.copyruns_a.sha256, modules.copyruns_b.sha256, "candidate changed between runs");
+  assert.notEqual(modules.kpf1_a.sha256, modules.copyruns_a.sha256, "C1 module did not switch");
+}
 
 function compare(get) {
   const stock = get(results.v_stock);
@@ -182,6 +200,12 @@ function compare(get) {
     ms[arm] = r.qpc_ms;
     samplesMs[arm] = r.samples;
   }
+  if (singleWasmRects) return { sha256: stock.dst_sha256, stockMs: stock.qpc_ms, stockSamplesMs: stock.samples,
+    ms, samplesMs, baselineOverSingleWasmRectsAB: ms.kpf1_a / ms.rectwasm_a,
+    baselineOverSingleWasmRectsBA: ms.kpf1_b / ms.rectwasm_b,
+    stockOverBaselineAB: stock.qpc_ms / ms.kpf1_a, stockOverBaselineBA: stock.qpc_ms / ms.kpf1_b,
+    stockOverSingleWasmRectsAB: stock.qpc_ms / ms.rectwasm_a,
+    stockOverSingleWasmRectsBA: stock.qpc_ms / ms.rectwasm_b };
   return { sha256: stock.dst_sha256, stockMs: stock.qpc_ms, stockSamplesMs: stock.samples, ms, samplesMs,
     baselineOverCopyRunsAB: ms.kpf1_a / ms.copyruns_a,
     baselineOverCopyRunsBA: ms.kpf1_b / ms.copyruns_b,
@@ -193,6 +217,35 @@ function compare(get) {
 
 const rows = keys.map(key => ({ key, ...compare(r => r.rows.get(key)) }));
 const atlasRows = atlasOps.map(op => ({ op, ...compare(r => r.atlas.get(op)) }));
+if (singleWasmRects) {
+  function metadataComparison(baseline, candidate) {
+    const b = rectEvidence[baseline], c = rectEvidence[candidate];
+    assert.equal(b.primitiveCalls, c.primitiveCalls, baseline + "/" + candidate + " primitive calls");
+    assert.deepEqual(b.slotCommits, c.slotCommits, baseline + "/" + candidate + " committed operations");
+    assert(c.metadataBytes < b.metadataBytes, baseline + "/" + candidate + " metadata bytes did not decrease");
+    const observedSavedBytes = b.metadataBytes - c.metadataBytes;
+    const successfulSingleRectSavedBytes = 16 * c.commits;
+    // Failed attempts may copy different amounts of metadata before a page fault.
+    // Each fault can add at most one 192-byte header and 256 rectangles.
+    const residualBytes = observedSavedBytes - successfulSingleRectSavedBytes;
+    const faultAllowance = (192 + 256 * 16) * (b.pageFaultUnwinds + c.pageFaultUnwinds);
+    assert(Math.abs(residualBytes) <= faultAllowance, baseline + "/" + candidate + " unexplained metadata delta");
+    return { baselineBytes: b.metadataBytes, candidateBytes: c.metadataBytes, observedSavedBytes,
+      successfulSingleRectSavedBytes, residualBytes, baselineFaults: b.pageFaultUnwinds,
+      candidateFaults: c.pageFaultUnwinds, singleWasmRectCommits: c.commits };
+  }
+  const metadata = { AB: metadataComparison("kpf1_a", "rectwasm_a"),
+    BA: metadataComparison("kpf1_b", "rectwasm_b") };
+  for (const row of rows) {
+    const op = row.key.split("/")[0];
+    row.role = op === "vtable_solid_rects_32" || (op.startsWith("vtable_blend_rects_") && !op.endsWith("_2rect"))
+      ? "eligible single solid/blend" : "control";
+  }
+  for (const row of atlasRows) row.role = row.op === "blend" ? "eligible single blend" : "control";
+  console.error("WINE_SINGLE_WASM_RECTS_METADATA", JSON.stringify(metadata));
+  console.log(JSON.stringify({ scope: "Wine PE; same C1 module, four batches of 16 after four warmups. Ratios are baseline / single Wasm rects. Metadata is measured host copy bytes across the probe; failed attempts may differ.",
+    halts, modules, evidence, rectEvidence, metadata, rows, atlasRows }));
+} else {
 function sliceComparison(kind, size, baseline, candidate) {
   const b = evidence[baseline].sidecar[kind][size], c = evidence[candidate].sidecar[kind][size];
   assert.equal(b.requests, c.requests, size + " unmatched request coverage");
@@ -238,3 +291,4 @@ console.log(JSON.stringify({
   scope: "Wine PE KPF1 route; QPC milliseconds, four batches of 16 after four paired scroll warmups. Ratios are baseline / candidate. Sidecars count combined Wasm preflight and pixel slice lookups per request, separately from QPC; they do not measure elapsed time or physical TLB misses.",
   halts, modules, evidence, rows, atlasRows, overlapRows, disjointRows,
 }));
+}

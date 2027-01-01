@@ -70,6 +70,11 @@ const disp = createMultiOpResidentDispatcher({
 const stageRects = process.env.KPF1_STAGE_RECTS === "1";
 if (stageRects && (!isUpstreamC1 || !disp.supportsLocalRects))
   throw new Error("KPF1 staged rectangles require the C1 local rectangle entry");
+const singleWasmOption = process.env.KPF1_SINGLE_WASM_RECTS ?? "";
+if (!["", "0", "1"].includes(singleWasmOption)) throw new Error("KPF1_SINGLE_WASM_RECTS must be 0 or 1");
+const singleWasmRects = singleWasmOption === "1";
+if (singleWasmRects && (!isUpstreamC1 || stageRects))
+  throw new Error("KPF1 single Wasm rectangles require C1 without staged rectangles");
 let stagedSingle = 0, stagedPair = 0;
 export function takeStagedCounts() {
   const counts = { stagedSingle, stagedPair };
@@ -96,6 +101,7 @@ const trace = {
   pendingFaultFastSkips: 0,
   stagePtrLookups: 0,
   stagePtrCached: 0,
+  singleWasmRectCommits: 0,
   slotCommits: { solid_rects: 0, copy_rect_disjoint: 0, copy_rect_overlap: 0, blend_rects: 0 },
   copyRectSizes: {},
   copyExecution: null,
@@ -441,7 +447,7 @@ function triggerCowFaultForRects(kernel, cpu, req, rdv) {
   }
 }
 
-function resetCountersOnly(curMetaBytes) {
+function resetCountersOnly(curMetaBytes, curMetaReads = curMetaBytes > 0 ? 2 : 0) {
   disp.resetStats();
   trace.pixelStagingBytes = 0;
   trace.metadataCopyBytes = curMetaBytes;
@@ -453,10 +459,11 @@ function resetCountersOnly(curMetaBytes) {
   trace.multiRectCalls = 0;
   trace.faultTrace = [];
   trace.totalDispatchMs = 0;
-  trace.zeroAllocReads = curMetaBytes > 0 ? 2 : 0;
+  trace.zeroAllocReads = curMetaReads;
   trace.pendingFaultFastSkips = 0;
   trace.stagePtrLookups = 0;
-  trace.stagePtrCached = curMetaBytes > 0 ? 2 : 0;
+  trace.stagePtrCached = curMetaReads;
+  trace.singleWasmRectCommits = 0;
   trace.slotCommits = { solid_rects: 0, copy_rect_disjoint: 0, copy_rect_overlap: 0, blend_rects: 0 };
   trace.copyRectSizes = {};
   trace.copyExecution = newCopyExecution();
@@ -464,11 +471,12 @@ function resetCountersOnly(curMetaBytes) {
 
 // Both dispatchers see setup work for cursor/icon DIBs. Split once on
 // the first PE PatBlt. Only the KPF1 route has already staged metadata here.
-export function startSolidProbe(width, height, curMetaBytes) {
+export function startSolidProbe(width, height, curMetaBytes, curMetaReads = curMetaBytes > 0 ? 2 : 0) {
   if (!trace.autoSplitOnFirstBlend || width !== 64 || height !== 64) return;
   const initStats = disp.getStats();
   trace.processInitSnapshot = {
     ...initStats,
+    hostOverhead: { ...initStats.hostOverhead, singleWasmRectCommits: trace.singleWasmRectCommits },
     slotCommits: { ...trace.slotCommits },
     copyRectSizes: { ...trace.copyRectSizes },
     copyExecution: copyExecutionReport(),
@@ -480,7 +488,7 @@ export function startSolidProbe(width, height, curMetaBytes) {
       source: "measured_copy_from_v1",
     },
   };
-  resetCountersOnly(curMetaBytes);
+  resetCountersOnly(curMetaBytes, curMetaReads);
   onProbeStart?.();
   trace.autoSplitOnFirstBlend = false;
 }
@@ -504,15 +512,23 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   }
   // Snapshot 192B KPF1 request BEFORE readGuestView(rects) reuses external_stage_v1!
   if (isUpstreamC1) cachedC1ReqCopy.set(reqRes.u8);
-  const rectsRes = readGuestView(kernel, memory, cpu, req.rectsVa, req.numRects * 16);
-  if (!rectsRes.ok) {
-    if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) trace.pageFaultUnwinds++;
-    return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+  // C1 reads and checks this guest rectangle itself before any pixel store.
+  // Keep the guest pointer in the request; never inspect it in JS after dispatch.
+  const wasmRect = singleWasmRects && isUpstreamC1 && !stageRects && req.numRects === 1 &&
+    req.rectsVa !== 0n && req.rectsVa <= 0xfffffffffffffff0n &&
+    (req.op === KWFEX_DIB_OP_SOLID_RECTS || req.op === KWFEX_DIB_OP_BLEND_RECTS);
+  let rdv = null;
+  if (!wasmRect) {
+    const rectsRes = readGuestView(kernel, memory, cpu, req.rectsVa, req.numRects * 16);
+    if (!rectsRes.ok) {
+      if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) trace.pageFaultUnwinds++;
+      return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+    }
+    rdv = rectsRes.dv;
   }
-  const rdv = rectsRes.dv;
 
   if (trace.autoSplitOnFirstBlend && req.op === KWFEX_DIB_OP_SOLID_RECTS)
-    startSolidProbe(req.dst.width, req.dst.height, 192 + req.numRects * 16);
+    startSolidProbe(req.dst.width, req.dst.height, 192 + (wasmRect ? 0 : req.numRects * 16), wasmRect ? 1 : 2);
 
   let faultKey = null;
   let isRestart = false;
@@ -622,6 +638,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       finalStatus = r.status;
     } else if (r.status === KWFEX_WINE_BLEND_OK) {
       finalStatus = KWFEX_WINE_BLEND_OK;
+      if (wasmRect) trace.singleWasmRectCommits++;
       if (stagedRects) {
         if (req.numRects === 1) stagedSingle++;
         else stagedPair++;
@@ -804,6 +821,7 @@ function buildReport(label) {
       pendingFaultFastSkips: trace.pendingFaultFastSkips,
       stagePtrLookups: trace.stagePtrLookups,
       stagePtrCached: trace.stagePtrCached,
+      singleWasmRectCommits: trace.singleWasmRectCommits,
     },
     pageFaultUnwinds: trace.pageFaultUnwinds,
     sameRipRestarts: trace.sameRipRestarts,
