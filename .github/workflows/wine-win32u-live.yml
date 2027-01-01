@@ -1818,8 +1818,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18403413394/zip > inputs/driver.zip
-          echo '25f426db2cbb2cee9b02db579bdd233ddd62611e669fb6613bb81d9fc4c190b9  inputs/driver.zip' | sha256sum -c -
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18404807210/zip > inputs/driver.zip
+          echo '9b0e94a528f08e13da742b87a0823feaca4f46678dbe458d43ceab8d9b560d10  inputs/driver.zip' | sha256sum -c -
           unzip -q inputs/driver.zip -d inputs/driver
           (cd inputs/driver && sha256sum -c SHA256SUMS)
       - name: Compute M1 vtable win32u.so cache key
@@ -2384,28 +2384,8 @@ jobs:
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/kdf1-provider.so" 2>&1 | tee "$out/kdf1.log"
           node test/wine-win32u-live/check_kdf1_live.mjs "$out"
-          # New VM and wineprefix for every arm, identical PE, kernel, C1
-          # and preload. Reverse order for the second pair to expose drift.
-          for arm in kpf1_a kdf1_a kdf1_b kpf1_b; do
-            provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so"
-            if [[ "$arm" == kdf1_* ]]; then provider="$PWD/inputs/kdf1-provider.so"; fi
-            KDF1_TIMING_ONLY=1 \
-            NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
-            KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
-            KDF1_C1_WASM="$PWD/inputs/c1-up/wine-m1-vtable-auto-simd-up64-wp.wasm" \
-            KWFEX_WINE_VTABLE_ARM=upstream_c1 KWFEX_WINE_PROFILE=up64 \
-            KWFEX_WINE_C1_DIR="$PWD/inputs/c1-up" KWFEX_WINE_C1_WASM=wine-m1-vtable-auto-simd-up64-wp.wasm \
-            node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
-              --arm "$arm" --kernel "$PWD/$C2_KERNEL64" \
-              --bundle "$RUNNER_TEMP/abi10-bundle" --upstream "$RUNNER_TEMP/unkernel-vtable-m1" \
-              --work "$RUNNER_TEMP/vtable-m1-vm-work" --out "$out" \
-              --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
-              --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
-              --provider-so "$provider" 2>&1 | tee "$out/$arm.log"
-          done
-          node test/wine-win32u-live/compare_driver_pe.mjs "$out" | tee "$out/driver-timing.json"
-      - name: Compare direct dib_driver entry with primitive replay on the same Wine overlay
-        timeout-minutes: 15
+      - name: Compare primitive, driver replay and direct dib_driver with the same Wine overlay
+        timeout-minutes: 22
         run: |
           set -euo pipefail
           C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
@@ -2413,9 +2393,14 @@ jobs:
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
             -DKWFEX_WINE_KDF1_PROVIDER=1 -DKWFEX_WINE_DIRECT_DRIVER=1 -I inputs/driver \
             -o inputs/direct-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
-          for arm in replay_a direct_a direct_b replay_b; do
-            provider="$PWD/inputs/kdf1-provider.so"
-            if [[ "$arm" == direct_* ]]; then provider="$PWD/inputs/direct-provider.so"; fi
+          # Use a fresh VM and prefix per arm. All three providers share the
+          # same Wine build, PE, pixel module and kernel in both orders.
+          for arm in kpf1_a kdf1_a direct_a direct_b kdf1_b kpf1_b; do
+            case "$arm" in
+              kpf1_*) provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" ;;
+              kdf1_*) provider="$PWD/inputs/kdf1-provider.so" ;;
+              direct_*) provider="$PWD/inputs/direct-provider.so" ;;
+            esac
             KDF1_TIMING_ONLY=1 \
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
             KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
@@ -2430,6 +2415,7 @@ jobs:
               --overlay-win32u "$PWD/out/win32u-vtable-m1/direct.so" \
               --provider-so "$provider" 2>&1 | tee "$out/$arm.log"
           done
+          node test/wine-win32u-live/compare_driver_pe.mjs "$out" | tee "$out/driver-timing.json"
           node test/wine-win32u-live/compare_direct_driver.mjs "$out" | tee "$out/direct-timing.json"
       - name: Upload live M1 vtable hook evidence
         if: always()

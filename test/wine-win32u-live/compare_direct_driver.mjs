@@ -47,7 +47,7 @@ function directCounters(arm, stderr) {
   assert(parsed.every(c => c.errors === 0 && c.blend >= c.pair), arm + " direct errors");
   // Startup can add calls. Require one process to cover the complete PE workload.
   const main = parsed.find(c => c.copy >= 136 && c.self >= 272 && c.pair >= 136 && c.blend - c.pair >= 408);
-  assert(main, arm + " direct path did not cover the PE workload");
+  assert(main, arm + " direct path did not cover the PE workload: " + JSON.stringify(parsed));
   return { main, all: parsed, nonPairBlend: main.blend - main.pair };
 }
 
@@ -58,7 +58,7 @@ const halt = arm => {
   return e;
 };
 const halts = { v_stock: halt("v_stock") }, evidence = {}, timings = {};
-for (const arm of ["replay_a", "direct_a", "direct_b", "replay_b"]) {
+for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "direct_b", "kdf1_b", "kpf1_b"]) {
   halts[arm] = halt(arm);
   assert.doesNotMatch(text(arm + ".log"), /KDF1_LIVE_(COMMIT|PF|ERROR)|KDF1 dispatch failed|KPF1 timing dispatch failed/);
   const stats = JSON.parse(text(arm + "-stats.json"));
@@ -67,8 +67,14 @@ for (const arm of ["replay_a", "direct_a", "direct_b", "replay_b"]) {
   assert(stats.commits + stats.primitiveCalls >= 1088, arm + " total commits");
   const accepted = guestCounters(arm), stderr = text(arm + "-stderr.txt");
   const isDirect = arm.startsWith("direct_");
+  console.error("WINE_DRIVER_ROUTE", arm, JSON.stringify({
+    kdf1: stats.commits, primitive: stats.primitiveCalls, accepted,
+    direct: stderr.match(/Z2_DRIVER_DIRECT_COUNTERS .*/g) ?? [],
+  }));
   if (!isDirect) {
-    assert(stats.commits >= 1088 && Math.max(...accepted) >= 1088, arm + " replay coverage");
+    if (arm.startsWith("kpf1_")) assert(stats.commits === 0 && stats.primitiveCalls >= 1088, arm + " primitive coverage");
+    else assert(stats.commits >= 1088, arm + " replay coverage");
+    assert(Math.max(...accepted) >= 1088, arm + " guest coverage");
     assert.doesNotMatch(stderr, /Z2_DRIVER_DIRECT_COUNTERS/);
   } else {
     // PatBlt enters KDF1 through the M1 provider; the copy and blend operations use the direct layer.
@@ -83,8 +89,9 @@ for (const arm of ["replay_a", "direct_a", "direct_b", "replay_b"]) {
 const rows = keys.map(key => {
   const ms = Object.fromEntries(Object.entries(timings).map(([arm, map]) => [arm, map.get(key).qpc_ms]));
   const samplesMs = Object.fromEntries(Object.entries(timings).map(([arm, map]) => [arm, map.get(key).samples]));
-  const speedupAB = ms.replay_a / ms.direct_a, speedupBA = ms.replay_b / ms.direct_b;
+  const speedupAB = ms.kdf1_a / ms.direct_a, speedupBA = ms.kdf1_b / ms.direct_b;
   return { key, sha256: stock.get(key).dst_sha256, stockMs: stock.get(key).qpc_ms, ms, samplesMs, speedupAB, speedupBA,
+    primitiveOverDirectAB: ms.kpf1_a / ms.direct_a, primitiveOverDirectBA: ms.kpf1_b / ms.direct_b,
     directSlowerAB: speedupAB < 1, directSlowerBA: speedupBA < 1 };
 });
 console.log(JSON.stringify({ scope: "Wine PE route QPC, four batches of 16 after four warmups; speedup = replay / direct. Counters prove routing, not speed.",
