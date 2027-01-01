@@ -1804,6 +1804,66 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 51u && req.num_rects == 1u) {
+    /* Exact 32bpp BGRA -> 16bpp RGB565 oracle (matching convert_32_to_16_565_bsc / op 60):
+     *   sca=dither (0=exact right-shift, 1=2x2 Bayer [[0,4],[6,2]] ordered dither). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int dither = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || (dither != 0 && dither != 1)) {
+      rc = 1u;
+    } else {
+      static const uint32_t bayer[2][2] = { { 0u, 4u }, { 6u, 2u } };
+      for (int y = 0; y < h; ++y) {
+        uint16_t *d16 = (uint16_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          uint32_t b = p & 0xffu;
+          uint32_t g = (p >> 8) & 0xffu;
+          uint32_t r = (p >> 16) & 0xffu;
+          if (dither) {
+            const uint32_t bd = bayer[y & 1][x & 1];
+            b += bd; if (b > 255u) { b = 255u; }
+            g += (bd >> 1); if (g > 255u) { g = 255u; }
+            r += bd; if (r > 255u) { r = 255u; }
+          }
+          d16[x] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+      }
+    }
+  }
+  else if (req.variant == 52u && req.num_rects == 1u) {
+    /* Exact 4x4 Q8.8 ColorMatrix + bias oracle (matching color_matrix_4x4_32_bsc / op 61):
+     *   src_buf holds int32_t mat[20] (80 B: 4 rows x [m0,m1,m2,m3,bias]) + src pixels. */
+    const int w = req.dst.width, h = req.dst.height;
+    if (w <= 0 || h <= 0 || src_len < 80u) {
+      rc = 1u;
+    } else {
+      int32_t m[20];
+      memcpy(m, src_buf, 80u);
+      const uint8_t *s_base = src_buf + 80u;
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(s_base + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          const int32_t c0 = (int32_t)(p & 0xffu);
+          const int32_t c1 = (int32_t)((p >> 8) & 0xffu);
+          const int32_t c2 = (int32_t)((p >> 16) & 0xffu);
+          const int32_t c3 = (int32_t)(p >> 24);
+          uint32_t out = 0u;
+          for (int j = 0; j < 4; ++j) {
+            const int32_t *row = &m[j * 5];
+            int32_t v = (c0 * row[0] + c1 * row[1] + c2 * row[2] + c3 * row[3] + row[4] + 128) >> 8;
+            if (v < 0) { v = 0; }
+            if (v > 255) { v = 255; }
+            out |= ((uint32_t)v << (j * 8));
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
