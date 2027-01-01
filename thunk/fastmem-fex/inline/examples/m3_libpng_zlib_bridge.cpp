@@ -19,6 +19,31 @@ extern "C" {
   uint32_t kwfex_z_priv_free_count(void);
 }
 
+#if defined(__wasm64__)
+__extension__ typedef unsigned __int128 kwfex_u128;
+/* Freestanding 128-bit multiply helper satisfying LLVM wasm64 libcall __multi3
+ * using strictly 64-bit ops (zero recursion, zero env.* imports). */
+extern "C" __attribute__((used, noinline))
+kwfex_u128 __multi3(kwfex_u128 a, kwfex_u128 b) {
+  const uint64_t al = static_cast<uint64_t>(a);
+  const uint64_t ah = static_cast<uint64_t>(a >> 64u);
+  const uint64_t bl = static_cast<uint64_t>(b);
+  const uint64_t bh = static_cast<uint64_t>(b >> 64u);
+  const uint64_t a0 = al & 0xffffffffu;
+  const uint64_t a1 = al >> 32u;
+  const uint64_t b0 = bl & 0xffffffffu;
+  const uint64_t b1 = bl >> 32u;
+  const uint64_t p00 = a0 * b0;
+  const uint64_t p01 = a0 * b1;
+  const uint64_t p10 = a1 * b0;
+  const uint64_t p11 = a1 * b1;
+  const uint64_t mid = (p00 >> 32u) + (p01 & 0xffffffffu) + (p10 & 0xffffffffu);
+  const uint64_t lo = (p00 & 0xffffffffu) | (mid << 32u);
+  const uint64_t hi = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u) + (al * bh) + (ah * bl);
+  return (static_cast<kwfex_u128>(hi) << 64u) | static_cast<kwfex_u128>(lo);
+}
+#endif
+
 #define KWFEX_PNG_BUF_CAP 65536u
 static uint8_t g_png_buf[KWFEX_PNG_BUF_CAP];
 static uint8_t g_rgba_buf[KWFEX_PNG_BUF_CAP];

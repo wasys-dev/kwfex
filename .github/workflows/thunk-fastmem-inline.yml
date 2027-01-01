@@ -947,8 +947,8 @@ jobs:
           mkdir -p out/png-src out/png_shim out/png_w32 out/png_w64
           PNG_TAR="out/png-src/libpng-1.6.44.tar.gz"
           rm -f "$PNG_TAR"
-          curl -fsSL --retry 4 --retry-delay 2 "https://github.com/pnggroup/libpng/releases/download/v1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR" \
-            || curl -fsSL --retry 4 --retry-delay 2 "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR"
+          curl -fsSL --retry 4 --retry-delay 2 "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR" \
+            || curl -fsSL --retry 4 --retry-delay 2 "https://github.com/pnggroup/libpng/releases/download/v1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR"
           echo "8c25a7792099a0089fa1cc76c94260d0bb3f1ec52b93671b572f8bb61577b732  $PNG_TAR" | sha256sum -c -
           tar -xzf "$PNG_TAR" -C out/png-src
           PNG_ROOT="out/png-src/libpng-1.6.44"
