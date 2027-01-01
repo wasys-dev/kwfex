@@ -158,6 +158,9 @@ struct ft_priv_face_wrap_t {
     FT_Int outline_flags;
     FT_GlyphSlot slot_identity;
     FT_Size size_identity;
+    FT_Vector *points_identity;
+    decltype(FT_Outline::tags) tags_identity;
+    FT_Short *contours_identity;
     bool valid;
   } outline;
   ft_lmm_arena_ctx_t arenas[KWFEX_FT_MAX_ARENAS];
@@ -475,8 +478,7 @@ enum ft_full_kind {
  * slot copy lets us plan the exact output without altering the live slot. */
 extern "C" FT_Bool ft_glyphslot_preset_bitmap(FT_GlyphSlot, FT_Render_Mode, const FT_Vector *);
 
-/* Compare the public outline with the private one before rendering it. A
- * modified guest outline cannot be represented by rendering the private slot. */
+/* Compare the immutable public outline fields with the private original. */
 static int32_t outline_bytes_match(uint64_t va, const void *data, uint32_t bytes, bool *matches) {
   if (!bytes) return 0;
   if (!va || !data || va > UINT64_MAX - bytes) { *matches = false; return 0; }
@@ -492,6 +494,20 @@ static int32_t outline_bytes_match(uint64_t va, const void *data, uint32_t bytes
   }
   return 0;
 }
+
+/* One bounded private snapshot, released on every exit including preflight
+ * failures. FT_Short limits a published outline to 32767 points. */
+struct ft_staged_points {
+  FT_Vector *data;
+  ft_staged_points() : data(nullptr) {}
+  ~ft_staged_points() { if (data) kwfex_ft_priv_free(data); }
+  bool allocate(uint32_t count) {
+    if (!count) return true;
+    if (count > 32767u) return false;
+    data = static_cast<FT_Vector *>(kwfex_ft_priv_alloc(static_cast<size_t>(count) * sizeof(FT_Vector)));
+    return data != nullptr;
+  }
+};
 
 static bool lcd_bitmap_layout(const FT_Bitmap &bmp, FT_Render_Mode mode, bool rendered) {
   const bool horizontal = mode == FT_RENDER_MODE_LCD;
@@ -593,7 +609,13 @@ static int32_t publish_full_x86(
                 !bank->tags.va || bank->tags.cap < np)) ||
         (nc && (!bank->contours.va || bank->contours.cap < nc * 2u)))
       return reject(-KWFEX_GVA_ST_PROT);
+    ft_staged_points staged;
     if (render_lcd) {
+      if (current.n_points < 0 || current.n_contours < 0 ||
+          outline->points != current.points_identity || outline->tags != current.tags_identity ||
+          outline->contours != current.contours_identity ||
+          (np && (!outline->points || !outline->tags)) || (nc && !outline->contours))
+        return reject(-KWFEX_GVA_ST_PROT);
       FT_Outline public_outline;
       bool matches = true;
       int32_t checked = kwfex_tg_read_struct_checked(
@@ -604,7 +626,6 @@ static int32_t publish_full_x86(
           reinterpret_cast<uintptr_t>(public_outline.tags) != (np ? bank->tags.va : 0u) ||
           reinterpret_cast<uintptr_t>(public_outline.contours) != (nc ? bank->contours.va : 0u)))
         matches = false;
-      if (checked == 0 && matches) checked = outline_bytes_match(bank->points.va, outline->points, np * sizeof(FT_Vector), &matches);
       if (checked == 0 && matches) checked = outline_bytes_match(bank->tags.va, outline->tags, np, &matches);
       if (checked == 0 && matches) checked = outline_bytes_match(bank->contours.va, outline->contours, nc * 2u, &matches);
       if (checked != 0) {
@@ -613,6 +634,23 @@ static int32_t publish_full_x86(
         return checked;
       }
       if (!matches) return reject(-KWFEX_GVA_ST_PROT);
+      /* Wine may transform the points in the published bank in place. Read
+       * them once into private storage; the live slot stays untouched until
+       * every output has been authorized. Topology and pointers stay fixed. */
+      if (!staged.allocate(np)) return reject(-60 - static_cast<int32_t>(FT_Err_Out_Of_Memory));
+      if (np) checked = kwfex_tg_read_struct_checked(
+          bank->points.va, staged.data, static_cast<int32_t>(np * sizeof(FT_Vector)));
+      if (checked != 0) {
+        if (generation == g_pending_generation && fw->outline.valid) size_guard.commit();
+        else fw->outline.valid = false;
+        return checked;
+      }
+      constexpr FT_Pos coord_limit = static_cast<FT_Pos>(1) << 22;
+      for (uint32_t i = 0u; i < np; ++i) {
+        const FT_Vector &p = staged.data[i];
+        if (p.x < -coord_limit || p.x > coord_limit || p.y < -coord_limit || p.y > coord_limit)
+          return reject(-KWFEX_GVA_ST_PROT);
+      }
     }
     const uint32_t family_bytes = cstr_output_bytes(fw->face->family_name ? fw->face->family_name : "", 128u);
     const uint32_t style_bytes = cstr_output_bytes(fw->face->style_name ? fw->face->style_name : "", 128u);
@@ -629,6 +667,7 @@ static int32_t publish_full_x86(
       return reject(-60 - static_cast<int32_t>(FT_Err_Cannot_Render_Glyph));
     const FT_Render_Mode mode = render_lcd ? static_cast<FT_Render_Mode>(render_mode) : FT_RENDER_MODE_NORMAL;
     FT_GlyphSlotRec preset_slot = *fw->face->glyph;
+    if (render_lcd && np) preset_slot.outline.points = staged.data;
     if (ft_glyphslot_preset_bitmap(&preset_slot, mode, nullptr))
       return reject(-60 - static_cast<int32_t>(FT_Err_Cannot_Render_Glyph));
     const FT_Bitmap &preset = preset_slot.bitmap;
@@ -671,6 +710,10 @@ static int32_t publish_full_x86(
     }
     if (generation != g_pending_generation || !fw->outline.valid)
       return reject(-KWFEX_GVA_ST_PROT);
+    if (render_lcd) {
+      FT_Vector *points = fw->face->glyph->outline.points;
+      for (uint32_t i = 0u; i < np; ++i) points[i] = staged.data[i];
+    }
     fw->outline.valid = false; /* Consume immediately before the native render. */
     const FT_Error ferr = pub_render(fw->face->glyph, mode);
     if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
@@ -976,6 +1019,9 @@ static int32_t publish_full_x86(
     fw->outline.load_target = target;
     fw->outline.slot_identity = s;
     fw->outline.size_identity = fw->face->size;
+    fw->outline.points_identity = ol->points;
+    fw->outline.tags_identity = ol->tags;
+    fw->outline.contours_identity = ol->contours;
     fw->outline.valid = true;
   }
   if (kind == FT_FULL_CHAR && generation == g_pending_generation && s->format == FT_GLYPH_FORMAT_BITMAP) {

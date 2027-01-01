@@ -2112,6 +2112,17 @@ if (w64Path) {
       req.writeUInt32LE(mode, 76);
       return req;
     };
+    const editPublishedOutline = (field, edit) => {
+      const s = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec)), ol = abi.off_slot_outline;
+      const n = s.readInt16LE(ol + abi.off_outline_n_points);
+      const va = s.readBigUInt64LE(ol + (field === "points" ? abi.off_outline_points : abi.off_outline_tags));
+      const bytes = n * (field === "points" ? 16 : 1);
+      ok(n > 0 && va >= freshArena && va + BigInt(bytes) <= freshArena + 65536n,
+        `wasm64 published outline ${field} lies in the arena`);
+      const data = Buffer.from(readFn(va, bytes));
+      edit(data, n);
+      writeFn(va, data);
+    };
     const checkSubpixel = (mode, label) => {
       const s = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
       const width = s.readUInt32LE(bm + abi.off_bitmap_width), rows = s.readUInt32LE(bm + abi.off_bitmap_rows);
@@ -2130,7 +2141,9 @@ if (w64Path) {
         coverage = bitmap.subarray(y * pitch, y * pitch + width).some(b => b !== 0);
       ok(coverage, `${label} has nonzero glyph coverage`);
       return { width, rows, pitch, left: s.readInt32LE(abi.off_slot_bitmap_left),
-        top: s.readInt32LE(abi.off_slot_bitmap_top), bitmap };
+        top: s.readInt32LE(abi.off_slot_bitmap_top), bitmap,
+        metrics: s.subarray(abi.off_slot_metrics, abi.off_slot_metrics + 64),
+        advance: s.subarray(abi.off_slot_advance, abi.off_slot_advance + 16) };
     };
     for (const mode of [3, 4]) {
       const label = `wasm64 current ${mode === 3 ? "LCD" : "LCD_V"}`;
@@ -2160,6 +2173,28 @@ if (w64Path) {
       ok(retried.width === direct.width && retried.rows === direct.rows && retried.pitch === direct.pitch &&
          retried.left === direct.left && retried.top === direct.top && retried.bitmap.equals(direct.bitmap),
         `${label} retry matches the direct render`);
+      if (mode === 3) {
+        loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [0, 1, 0, 0, 0, 0], nativeA);
+        // Only the published FT_Vector x coordinates change, in 26.6 units.
+        editPublishedOutline("points", (points, n) => {
+          for (let i = 0; i < n; ++i) points.writeBigInt64LE(points.readBigInt64LE(i * 16) + 64n, i * 16);
+        });
+        const beforeShift = calls(), shiftWrites = w64Writes, shiftArena = Buffer.from(readFn(freshArena, 65536));
+        const shiftReceipt = Buffer.from(readFn(VA_C + 768n, 16));
+        roPages.add(slotPage);
+        let shiftFault;
+        try { shiftFault = dispatch.dispatch(currentModeReq(mode)); }
+        finally { roPages.delete(slotPage); }
+        ok(shiftFault.accepted && shiftFault.status === -5 && w64Writes === shiftWrites &&
+           calls().every((n, i) => n === beforeShift[i]) && Buffer.from(readFn(freshArena, 65536)).equals(shiftArena) &&
+           Buffer.from(readFn(VA_C + 768n, 16)).equals(shiftReceipt),
+          `${label} translated outline survives a protected-slot fault without writes`);
+        const shifted = renderMode();
+        ok(shifted.width === direct.width && shifted.rows === direct.rows && shifted.pitch === direct.pitch &&
+           shifted.left === direct.left + 1 && shifted.top === direct.top && shifted.bitmap.equals(direct.bitmap) &&
+           shifted.metrics.equals(direct.metrics) && shifted.advance.equals(direct.advance),
+          `${label} translated retry increases bitmap_left by one pixel without changing coverage`);
+      }
       rejectCurrent(nativeA.glyph_index, `${label} consumed slot`);
     }
     loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [1, 1, 0, 0, 0, 0], nativeA);
@@ -2557,6 +2592,31 @@ if (w64Path) {
        calls().every((n, i) => n === beforeEmptyRetry[i]) && w64Writes === emptyRetryWrites &&
        Buffer.from(readFn(freshArena, 65536)).equals(loadedArena),
       "wasm64 loaded face cannot be republished as empty");
+
+    // Invalid LCD edits reject and invalidate the cached size. Keep these
+    // checks after the existing size-sensitive cases and restore it explicitly
+    // before each load.
+    for (const [field, label, edit] of [
+      ["points", "out-of-range coordinates", (points, n) => {
+        for (let i = 0; i < n; ++i) {
+          const x = points.readBigInt64LE(i * 16) + (1n << 22n) + 65536n;
+          ok(x > (1n << 22n), "wasm64 invalid LCD coordinate exceeds 2^22");
+          points.writeBigInt64LE(x, i * 16);
+        }
+      }],
+      ["tags", "changed curve tag", tags => { tags[0] ^= 1; }],
+    ]) {
+      ok(w64Ex.m2r_set_pixel_sizes(freshH, oracle.pixel_size, freshArena, 65536) === 0,
+        `wasm64 restore size before ${label}`);
+      loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [0, 1, 0, 0, 0, 0], nativeA);
+      editPublishedOutline(field, edit);
+      const before = calls(), writes = w64Writes, arena = Buffer.from(readFn(freshArena, 65536));
+      const receipt = Buffer.from(readFn(VA_C + 768n, 16));
+      const result = dispatch.dispatch(currentModeReq(3));
+      ok(result.accepted && result.status < 0 && calls().every((n, i) => n === before[i]) && w64Writes === writes &&
+         Buffer.from(readFn(freshArena, 65536)).equals(arena) && Buffer.from(readFn(VA_C + 768n, 16)).equals(receipt),
+        `wasm64 LCD ${label} rejects without rendering or writing`);
+    }
     ok(w64Ex.m2r_done_face(freshH) === 0 && w64Ex.m2r_set_pixel_sizes(freshH, oracle.pixel_size, freshArena, 65536) < 0 &&
        w64Ex.m2r_done_library(libH2) === 0 && w64Ex.m2r_done_library(libH2) < 0,
       "wasm64 close face then library rejects stale handles");
