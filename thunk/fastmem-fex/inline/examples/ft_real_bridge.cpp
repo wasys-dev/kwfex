@@ -84,6 +84,7 @@ static_assert(sizeof(ft_real_slot_lp64) == 88u, "ft_real_slot_lp64 == 88");
 #define KWFEX_FT_MAX_FONT_BYTES (1024u * 1024u)
 static constexpr uint32_t KWFEX_FT_MAX_FACES = 4u;
 static constexpr uint32_t KWFEX_FT_MAX_ARENAS = 8u;
+static constexpr uint32_t KWFEX_FT_MAX_CHARMAPS = 64u;
 struct ft_guest_buffer_t { uint64_t va; uint32_t cap; };
 struct ft_outline_buffers_t {
   ft_guest_buffer_t points, tags, contours;
@@ -103,6 +104,9 @@ struct ft_lmm_arena_ctx_t {
   uint64_t pub_size_va;
   uint64_t pub_fam_va;
   uint64_t pub_sty_va;
+  uint64_t pub_charmaps_va;
+  uint64_t pub_charmap_records_va;
+  uint32_t pub_charmap_count;
   /* Two banks retain the last published image while the next is written.
    * Addresses and capacities are logical only, never physical grants. */
   ft_guest_buffer_t bitmaps[2];
@@ -482,6 +486,47 @@ static int32_t publish_full_x86(
   const uint64_t pub_size_va = plan.ctx->pub_size_va ? plan.ctx->pub_size_va : lmm_reserve(&plan, sizeof(FT_SizeRec));
   const uint64_t fam_va = plan.ctx->pub_fam_va ? plan.ctx->pub_fam_va : lmm_reserve(&plan, 128u);
   const uint64_t sty_va = plan.ctx->pub_sty_va ? plan.ctx->pub_sty_va : lmm_reserve(&plan, 128u);
+  /* op 12 opts this face into a complete public charmap graph. Older faces
+   * retain the original null charmap pointers. Each arena owns stable records
+   * and a pointer array; neither contains a private FreeType address. */
+  const bool publish_charmaps = kind == FT_FULL_EMPTY || fw->empty_view_published;
+  uint32_t charmap_count = 0u;
+  uint64_t charmaps_va = 0u, charmap_records_va = 0u, selected_charmap_va = 0u;
+  FT_CharMapRec charmap_records[KWFEX_FT_MAX_CHARMAPS];
+  FT_CharMap charmap_ptrs[KWFEX_FT_MAX_CHARMAPS];
+  if (publish_charmaps) {
+    static_assert(sizeof(FT_CharMap) == 8u && sizeof(FT_CharMapRec) == 16u &&
+                  alignof(FT_CharMapRec) <= 16u, "LP64 charmap ABI required");
+    if (fw->face->num_charmaps < 0 ||
+        static_cast<uint32_t>(fw->face->num_charmaps) > KWFEX_FT_MAX_CHARMAPS)
+      return -KWFEX_GVA_ST_OVERFLOW;
+    charmap_count = static_cast<uint32_t>(fw->face->num_charmaps);
+    if ((charmap_count && !fw->face->charmaps) ||
+        (plan.ctx->pub_face_va && plan.ctx->pub_charmap_count != charmap_count))
+      return -KWFEX_GVA_ST_PROT;
+    if (charmap_count) {
+      charmaps_va = plan.ctx->pub_charmaps_va ? plan.ctx->pub_charmaps_va :
+          lmm_reserve(&plan, charmap_count * static_cast<uint32_t>(sizeof(FT_CharMap)));
+      charmap_records_va = plan.ctx->pub_charmap_records_va ? plan.ctx->pub_charmap_records_va :
+          lmm_reserve(&plan, charmap_count * static_cast<uint32_t>(sizeof(FT_CharMapRec)));
+      if (!charmaps_va || !charmap_records_va) return -KWFEX_GVA_ST_OVERFLOW;
+    }
+    for (uint32_t i = 0u; i < charmap_count; ++i) {
+      const FT_CharMap src = fw->face->charmaps[i];
+      if (!src || src->face != fw->face) return -KWFEX_GVA_ST_PROT;
+      const uint64_t record_va = charmap_records_va + static_cast<uint64_t>(i) * sizeof(FT_CharMapRec);
+      FT_CharMapRec *dst = &charmap_records[i];
+      volatile uint8_t *raw = reinterpret_cast<volatile uint8_t *>(dst);
+      for (size_t j = 0u; j < sizeof(*dst); ++j) raw[j] = 0u;
+      dst->face = reinterpret_cast<FT_Face>(static_cast<uintptr_t>(pub_face_va));
+      dst->encoding = src->encoding;
+      dst->platform_id = src->platform_id;
+      dst->encoding_id = src->encoding_id;
+      charmap_ptrs[i] = reinterpret_cast<FT_CharMap>(static_cast<uintptr_t>(record_va));
+      if (src == fw->face->charmap) selected_charmap_va = record_va;
+    }
+    if (fw->face->charmap && !selected_charmap_va) return -KWFEX_GVA_ST_PROT;
+  }
   const uint32_t oi = plan.ctx->next_outline;
   const uint32_t bi = plan.ctx->next_bitmap;
   ft_outline_buffers_t outline_buf = plan.ctx->outlines[oi];
@@ -505,11 +550,24 @@ static int32_t publish_full_x86(
     {out_face_va_slot, 8u}, {out_slot_va_slot, 8u},
   };
   if ((rc = preflight_outputs(outputs, sizeof(outputs) / sizeof(outputs[0]))) != 0) return rc;
+  if (publish_charmaps && charmap_count) {
+    const ft_output_span_t maps[] = {
+      {charmaps_va, charmap_count * static_cast<uint32_t>(sizeof(FT_CharMap))},
+      {charmap_records_va, charmap_count * static_cast<uint32_t>(sizeof(FT_CharMapRec))}
+    };
+    if ((rc = preflight_outputs(maps, sizeof(maps) / sizeof(maps[0]))) != 0) return rc;
+  }
 
   guest_layout<const char *> pub_fam, pub_sty;
   pub_fam.data = 0u; pub_sty.data = 0u;
   if ((rc = kwfex_tg_publish_cstr_checked(fam_va, 128u, family, &pub_fam)) < 0) return rc;
   if ((rc = kwfex_tg_publish_cstr_checked(sty_va, 128u, style, &pub_sty)) < 0) return rc;
+  if (publish_charmaps && charmap_count) {
+    if ((rc = kwfex_tg_write_struct_checked(charmap_records_va, charmap_records,
+            static_cast<int32_t>(charmap_count * sizeof(FT_CharMapRec)))) != 0) return rc;
+    if ((rc = kwfex_tg_write_struct_checked(charmaps_va, charmap_ptrs,
+            static_cast<int32_t>(charmap_count * sizeof(FT_CharMap)))) != 0) return rc;
+  }
   if (n_pts) {
     if ((rc = kwfex_tg_write_struct_checked(pts_va, ol->points, static_cast<int32_t>(n_pts * sizeof(FT_Vector)))) != 0) return rc;
     if ((rc = kwfex_tg_write_struct_checked(tags_va, ol->tags, static_cast<int32_t>(n_pts))) != 0) return rc;
@@ -528,6 +586,14 @@ static int32_t publish_full_x86(
   fpub.num_faces = fw->face->num_faces;
   fpub.face_index = fw->face->face_index;
   fpub.num_glyphs = fw->face->num_glyphs;
+  if (publish_charmaps) {
+    fpub.face_flags = fw->face->face_flags;
+    fpub.style_flags = fw->face->style_flags;
+    fpub.max_advance_height = fw->face->max_advance_height;
+    fpub.num_charmaps = fw->face->num_charmaps;
+    fpub.charmaps = reinterpret_cast<FT_CharMap *>(static_cast<uintptr_t>(charmaps_va));
+    fpub.charmap = reinterpret_cast<FT_CharMap>(static_cast<uintptr_t>(selected_charmap_va));
+  }
   fpub.bbox = fw->face->bbox;
   fpub.units_per_EM = fw->face->units_per_EM;
   fpub.ascender = fw->face->ascender;
@@ -580,6 +646,11 @@ static int32_t publish_full_x86(
   plan.ctx->pub_size_va = pub_size_va;
   plan.ctx->pub_fam_va = fam_va;
   plan.ctx->pub_sty_va = sty_va;
+  if (publish_charmaps) {
+    plan.ctx->pub_charmaps_va = charmaps_va;
+    plan.ctx->pub_charmap_records_va = charmap_records_va;
+    plan.ctx->pub_charmap_count = charmap_count;
+  }
   if (n_pts || n_cnt) {
     plan.ctx->outlines[oi] = outline_buf;
     plan.ctx->next_outline = oi ^ 1u;
