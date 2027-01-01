@@ -20,6 +20,9 @@ int m2_ft_text(FT_Face face);
 /* Exercise size changes on the same live face after the text consumer. */
 int m2_ft_resize(FT_Face face);
 
+/* Resolve and load six glyph indices on the same live 32-pixel face. */
+int m2_ft_indexed(FT_Face face);
+
 #ifdef __cplusplus
 }
 #endif

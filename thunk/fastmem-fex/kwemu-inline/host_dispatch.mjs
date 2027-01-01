@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  'a4d1b0bddf16a0a17dbd397bb7d390dfad7b439c999d48b97cf0e4f76b792478';
+  '9165067fb6b41e9763363de1246f7e4cc6986d69b1d8df8cadea36eba6df6111';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -409,6 +409,8 @@ const genericMitCounters = {
 const m2FreeTypeCounters = {
   dispatches: 0,
   sizeUpdates: 0,
+  charIndexQueries: 0,
+  indexedLoads: 0,
   completed: 0,
   rejected: 0,
   residentInstanceCreates: 0,
@@ -1213,7 +1215,8 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
   for (const name of ['m2r_init_library', 'm2r_new_memory_face',
     'm2r_load_char_publish',
     'm2r_publish_full_x86_slot', 'm2r_render_glyph_publish',
-    'm2r_done_face', 'm2r_set_pixel_sizes', 'm2r_glyph_call_count'])
+    'm2r_done_face', 'm2r_set_pixel_sizes', 'm2r_get_char_index',
+    'm2r_publish_full_x86_glyph', 'm2r_glyph_call_count'])
     assert.equal(typeof body.exports[name], 'function',
       `M2 FreeType module lacks ${name}`);
   entry.privateBuffer = body.exports.memory.buffer;
@@ -1293,6 +1296,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const codePageGuardRejectsBefore = m2FreeTypeCounters.codePageGuardRejects;
     const directWriteViolationsBefore = stats.codeFlagDirectWriteViolations;
     const changingSize = parsed.ok && parsed.op === 7;
+    const beforeIndex = parsed.ok && (parsed.op === 8 || parsed.op === 9)
+      ? [1, 2, 3, 4].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const beforeSize = changingSize ? [1, 2].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const result = entry.dispatcher.dispatch(request,
       { packedArgsVa: address(packedArgsVaValue) });
@@ -1363,6 +1368,13 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         'FT_Set_Pixel_Sizes must not load or render a glyph');
       assert(rawWriteByteDelta > 0, 'FT_Set_Pixel_Sizes did not publish the size');
       m2FreeTypeCounters.sizeUpdates++;
+    }
+    if (beforeIndex && status === 0) {
+      const delta = beforeIndex.map((n, i) => entry.body.exports.m2r_glyph_call_count(i + 1) - n);
+      assert.deepEqual(delta, parsed.op === 8 ? [0, 0, 1, 0] : [0, 1, 0, 1],
+        'index operations must not remap a glyph as a character or render twice');
+      if (parsed.op === 8) m2FreeTypeCounters.charIndexQueries++;
+      else m2FreeTypeCounters.indexedLoads++;
     }
     m2FreeTypeCounters.dispatches++;
     m2FreeTypeCounters.requestBytes += 128;

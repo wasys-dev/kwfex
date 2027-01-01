@@ -14,6 +14,10 @@ typedef FT_Error (*m2_x86_ft_load_render_fn)(void *context, FT_Face face,
 					    FT_ULong char_code);
 typedef FT_Error (*m2_x86_ft_set_size_fn)(void *context, FT_Face face,
 					 FT_UInt pixel_size);
+typedef FT_Error (*m2_x86_ft_get_char_index_fn)(void *context, FT_Face face,
+					       FT_ULong char_code, FT_UInt *index);
+typedef FT_Error (*m2_x86_ft_load_glyph_fn)(void *context, FT_Face face,
+					   FT_UInt index);
 
 /* The caller owns the binding and context until unbind. No transport state is
  * stored in the public FreeType records. */
@@ -24,6 +28,8 @@ struct m2_x86_ft_binding {
 	void *context;
 	m2_x86_ft_load_render_fn load_render;
 	m2_x86_ft_set_size_fn set_size;
+	m2_x86_ft_get_char_index_fn get_char_index;
+	m2_x86_ft_load_glyph_fn load_glyph;
 	FT_UInt pixel_size;
 	struct m2_x86_ft_binding *next;
 };
@@ -33,7 +39,9 @@ extern "C" {
 #endif
 FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
 			void *context, m2_x86_ft_load_render_fn load_render,
-			m2_x86_ft_set_size_fn set_size);
+			m2_x86_ft_set_size_fn set_size,
+			m2_x86_ft_get_char_index_fn get_char_index,
+			m2_x86_ft_load_glyph_fn load_glyph);
 FT_Error m2_x86_ft_unbind(struct m2_x86_ft_binding *binding);
 #ifdef __cplusplus
 }

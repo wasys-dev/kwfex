@@ -91,7 +91,8 @@ static int append_glyph(uint8_t *dst, size_t *used, FT_Face face, unsigned code)
 {
 	const FT_GlyphSlot s = face->glyph;
 	if (!s || s->face != face || s->format != FT_GLYPH_FORMAT_BITMAP ||
-	    s->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY || s->bitmap.num_grays != 256)
+	    (!(code == ' ' && !s->bitmap.width && !s->bitmap.rows) &&
+	     (s->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY || s->bitmap.num_grays != 256)))
 		return -1;
 	const int64_t pitch = s->bitmap.pitch;
 	const uint64_t stride = (uint64_t)(pitch < 0 ? -pitch : pitch);
@@ -340,6 +341,13 @@ static void slot_scalars(FT_GlyphSlot s, int64_t out[18])
 	memcpy(out, values, sizeof(values));
 }
 
+static void bitmap_scalars(FT_GlyphSlot s, int64_t out[6])
+{
+	const int64_t values[] = {s->bitmap.width, s->bitmap.rows, s->bitmap.pitch,
+		s->bitmap.pixel_mode, s->bitmap.num_grays, s->bitmap.palette_mode};
+	memcpy(out, values, sizeof(values));
+}
+
 int m2_ft_resize(FT_Face face)
 {
 	static const FT_UInt sizes[] = {24, 48, 32};
@@ -413,6 +421,91 @@ fail:
 	return 1;
 }
 
+/* Resolve and load explicitly, including glyph zero. A character-map lookup
+ * must not replace the current slot or its bitmap. Hash each image before the
+ * next load can invalidate its storage. */
+int m2_ft_indexed(FT_Face face)
+{
+	static const FT_ULong codes[] = {'A', ' ', 0x00e9, 0x03a9, 0x0416, 0x10ffff};
+	enum { COUNT = sizeof(codes) / sizeof(codes[0]) };
+	FT_UInt indices[COUNT];
+	unsigned missing = 0, calls = 0, step = 0;
+	uint8_t *canonical = malloc(CANONICAL_CAP);
+	size_t used = 0;
+	const char *stage = "face";
+	if (!canonical || !face || !face->size || !face->glyph || face->size->face != face ||
+	    face->glyph->face != face || face->size->metrics.x_ppem != PIXEL_SIZE ||
+	    face->size->metrics.y_ppem != PIXEL_SIZE)
+		goto fail;
+	const FT_Size size = face->size;
+	const FT_GlyphSlot slot = face->glyph;
+	for (step = 0; step < COUNT; ++step) {
+		int64_t before[18], after[18], bitmap_before[6], bitmap_after[6];
+		slot_scalars(slot, before);
+		bitmap_scalars(slot, bitmap_before);
+		const uintptr_t bitmap_address = (uintptr_t)slot->bitmap.buffer;
+		stage = "lookup";
+		const FT_UInt index = FT_Get_Char_Index(face, codes[step]);
+		indices[step] = index;
+		missing += index == 0;
+		if ((codes[step] == 0x10ffff) != (index == 0) || face->size != size || face->glyph != slot ||
+		    size->face != face || slot->face != face || size->metrics.x_ppem != PIXEL_SIZE ||
+		    size->metrics.y_ppem != PIXEL_SIZE)
+			goto fail;
+		slot_scalars(slot, after);
+		bitmap_scalars(slot, bitmap_after);
+		if (memcmp(before, after, sizeof(before)) || memcmp(bitmap_before, bitmap_after, sizeof(bitmap_before)) ||
+		    (uintptr_t)slot->bitmap.buffer != bitmap_address)
+			goto fail;
+		stage = "load_index";
+		if (FT_Load_Glyph(face, index, LOAD_FLAGS))
+			goto fail;
+		++calls;
+		if (face->size != size || face->glyph != slot || size->face != face || slot->face != face ||
+		    slot->glyph_index != index || slot->advance.x <= 0 || slot->advance.y != 0 ||
+		    size->metrics.x_ppem != PIXEL_SIZE || size->metrics.y_ppem != PIXEL_SIZE)
+			goto fail;
+		if (codes[step] == ' ') {
+			if (slot->bitmap.width || slot->bitmap.rows)
+				goto fail;
+		} else if (!slot->bitmap.width || !slot->bitmap.rows || !slot->bitmap.buffer ||
+		           slot->bitmap.pitch <= 0 || (unsigned)slot->bitmap.pitch < slot->bitmap.width) {
+			goto fail;
+		}
+		stage = "canonical";
+		if (append_u32(canonical, &used, index) || append_u32(canonical, &used, (uint32_t)slot->format) ||
+		    append_i64(canonical, &used, slot->linearHoriAdvance) ||
+		    append_i64(canonical, &used, slot->linearVertAdvance) ||
+		    append_i64(canonical, &used, slot->lsb_delta) || append_i64(canonical, &used, slot->rsb_delta) ||
+		    append_u32(canonical, &used, slot->bitmap.num_grays) ||
+		    append_u32(canonical, &used, slot->bitmap.palette_mode) ||
+		    append_glyph(canonical, &used, face, (unsigned)codes[step]))
+			goto fail;
+	}
+	{
+		uint8_t digest[32];
+		char hex_digest[65];
+		static const char hex[] = "0123456789abcdef";
+		kwfex_sha256(canonical, used, digest);
+		for (unsigned i = 0; i < sizeof(digest); ++i) {
+			hex_digest[i * 2u] = hex[digest[i] >> 4];
+			hex_digest[i * 2u + 1u] = hex[digest[i] & 15u];
+		}
+		hex_digest[64] = '\0';
+		printf("KWFEX_M2_FREETYPE_INDEX {\"calls\":%u,\"missing\":%u,\"indices\":[", calls, missing);
+		for (unsigned i = 0; i < COUNT; ++i)
+			printf("%s%u", i ? "," : "", indices[i]);
+		printf("],\"sha256\":\"%s\"}\n", hex_digest);
+		fflush(stdout);
+	}
+	free(canonical);
+	return 0;
+fail:
+	fprintf(stderr, "KWFEX_M2_FREETYPE_INDEX_ERROR stage=%s step=%u\n", stage, step);
+	free(canonical);
+	return 1;
+}
+
 #ifdef M2_FT_BENCH_STOCK
 /* Linux initramfs entry for a statically linked stock x86 FreeType build.
  * The same m2_ft_bench object is linked with the thunk in the other guest. */
@@ -444,6 +537,8 @@ int main(void)
 		rc = m2_ft_text(face);
 	if (!rc)
 		rc = m2_ft_resize(face);
+	if (!rc)
+		rc = m2_ft_indexed(face);
 
 cleanup:
 	if (file)
