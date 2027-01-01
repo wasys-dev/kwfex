@@ -867,12 +867,32 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
       ({ name: `252-${reverse ? "up" : "down"}-${fault}`,
          x: reverse ? 0 : 4, y: reverse ? 0 : 4, dx: reverse ? 4 : -4,
          dy: reverse ? 4 : -4, wide: true, fault }))),
+    { name: "negative-down-right", x: 4, y: 4, dx: -4, dy: -4, negative: true },
+    { name: "negative-up-left", x: 0, y: 0, dx: 4, dy: 4, negative: true },
+    { name: "negative-right", x: 4, y: 0, dx: -4, dy: 0, negative: true },
+    { name: "negative-left", x: 0, y: 0, dx: 4, dy: 0, negative: true },
+    ...[false, true].flatMap((reverse) => [
+      { name: `negative-padded-${reverse ? "up" : "down"}`,
+        x: reverse ? 0 : 4, y: reverse ? 0 : 4, dx: reverse ? 4 : -4,
+        dy: reverse ? 4 : -4, negative: true, padding: true, bias: 12 },
+      ...["cow", "code"].map((fault) => ({
+        name: `negative-padded-${reverse ? "up" : "down"}-${fault}`,
+        x: reverse ? 0 : 4, y: reverse ? 0 : 4, dx: reverse ? 4 : -4,
+        dy: reverse ? 4 : -4, negative: true, padding: true, bias: 12, fault })),
+    ]),
+    ...[false, true].map((reverse) => ({
+      name: `252-negative-${reverse ? "up" : "down"}`,
+      x: reverse ? 0 : 4, y: reverse ? 0 : 4, dx: reverse ? 4 : -4,
+      dy: reverse ? 4 : -4, wide: true, negative: true })),
+    { name: "252-negative-cow", x: 4, y: 4, dx: -4, dy: -4,
+      wide: true, negative: true, fault: "cow" },
   ];
   for (const contiguous of [true, false]) for (const test of cases) {
-    const stride = test.wide ? 1024 : 256, surfaceWidth = stride / 4, height = surfaceWidth;
+    const surfaceWidth = test.wide ? 256 : 64, height = surfaceWidth;
+    const stride = surfaceWidth * 4 + (test.padding ? 32 : 0);
     const length = stride * height;
-    const rowBytes = test.wide ? 252 * 4 : test.packed ? stride : test.large ? 60 * 4 : 224;
-    const rows = test.wide ? 252 : test.packed ? 63 : test.large ? 60 : 56;
+    const rowBytes = test.wide ? 252 * 4 : test.packed ? stride : test.large || test.negative ? 60 * 4 : 224;
+    const rows = test.wide ? 252 : test.packed ? 63 : test.large || test.negative ? 60 : 56;
     const bias = BigInt(test.bias ?? 0), surfaceDst = dst + bias;
     const surfaceSrc = test.separate ? other + bias : surfaceDst;
     const initial = Uint8Array.from({ length }, (_, i) =>
@@ -881,8 +901,10 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
       ? Uint8Array.from(initial, (v) => v ^ 0x5a) : initial;
     const expected = initial.slice();
     if (!test.fault) for (let row = 0; row < rows; row++) {
-      const from = (test.y + test.dy + row) * stride + (test.x + test.dx) * 4;
-      const to = (test.y + row) * stride + test.x * 4;
+      // Work from the original physical snapshot, including untouched padding.
+      const physicalRow = (y) => test.negative ? height - 1 - y : y;
+      const from = physicalRow(test.y + test.dy + row) * stride + (test.x + test.dx) * 4;
+      const to = physicalRow(test.y + row) * stride + test.x * 4;
       expected.set(source.subarray(from, from + rowBytes), to);
     }
     function run(wasm) {
@@ -939,10 +961,11 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
       request.setUint32(28, 13, true); request.setBigUint64(32, rects, true);
       request.setUint32(52, test.separate ? 0 : 2, true);
       const surface = (offset, bits) => {
-        request.setBigUint64(offset, bits, true);
+        // Negative stride points at logical row zero, the highest physical row.
+        request.setBigUint64(offset, bits + (test.negative ? BigInt((height - 1) * stride) : 0n), true);
         request.setInt32(offset + 16, surfaceWidth, true);
         request.setInt32(offset + 20, height, true);
-        request.setInt32(offset + 24, stride, true);
+        request.setInt32(offset + 24, test.negative ? -stride : stride, true);
         request.setUint32(offset + 28, 32, true);
         request.setUint8(offset + 52, 16); request.setUint8(offset + 53, 8);
         request.setUint8(offset + 55, 8); request.setUint8(offset + 56, 8);
@@ -995,13 +1018,16 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
       // them. These counters establish path entry, not a timing result.
       ensure(candidate.sliceHits < base.sliceHits,
              `${label}: run helper not observed, slices=${candidate.sliceHits}/${base.sliceHits}`);
+      if (test.negative)
+        ensure(candidate.sliceHits > 0 && candidate.sliceHits < rows,
+               `${label}: negative-stride copy did not batch its pixel slices, slices=${candidate.sliceHits}`);
       if (test.large)
         ensure(candidate.sliceHits < 32,
                `${label}: 60x60 preflight was not reduced to page probes, slices=${candidate.sliceHits}`);
       console.log(`KWFEX_C1_M1_COPY_RUNS_SLICES width=${width} case=${test.name} baseline=${base.sliceHits} candidate=${candidate.sliceHits}`);
     }
   }
-  console.log(`KWFEX_C1_M1_COPY_RUNS_PREFLIGHT=PASS width=${width} rects=60x60,252x252 directions=up,down,left,right,diagonal layouts=contiguous,fragmented faults=cow,code baseline_parity=1`);
+  console.log(`KWFEX_C1_M1_COPY_RUNS_PREFLIGHT=PASS width=${width} rects=60x60,252x252 directions=up,down,left,right,diagonal strides=positive,negative layouts=contiguous,fragmented faults=cow,code padding=checked baseline_parity=1`);
 }
 
 function verifyC1GuestVaAtomics(rawPath) {

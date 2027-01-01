@@ -431,6 +431,19 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
     (defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS)
     // probe_region rejects an overflowing exclusive end, including on its
     // final span. The skip path also checks that end before using it.
+#if defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS
+    if (skip_page_rows && stride < 0 && stride_magnitude >= row) {
+      // Following logical rows end at or below this row's first byte.
+      // Skip only rows wholly within its already authorized first page.
+      // Probe a straddling row normally to preserve the first fault VA.
+      uint32_t room = (uint32_t)(row_va & (C1_GUEST_PAGE_BYTES - 1u));
+      if (stride_magnitude <= room) {
+        uint64_t jump = room / (uint32_t)stride_magnitude;
+        uint64_t remaining = rows - 1u - y;
+        y += jump < remaining ? jump : remaining;
+      }
+    }
+#endif
     if (forward_disjoint) {
       uint64_t row_end = row_va + row;  // exclusive, validated above
       last_page = (row_end - 1u) / C1_GUEST_PAGE_BYTES;
@@ -971,20 +984,25 @@ int32_t kwfex_c1_m1_copy_rect_8888(const dib_info *dst, const RECT *rect,
       pixel_rect_start(src, origin->x, origin->y, &src_va) != 0)
     return -1;
 #if defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS
-  /* Match the run helper's supported shape before enabling UP page reuse.
-   * Other copy shapes and all other operations keep their normal preflight. */
+  /* Match the run helper's supported shape. Other copy shapes and all other
+   * operations keep their normal preflight. */
   int32_t width = row_bytes / 4;
-  int use_copy_runs = row_bytes > 0 && height > 1 && dst->stride >= row_bytes &&
-      dst->stride <= C1_GUEST_PAGE_BYTES && dst->bits_va == src->bits_va &&
+  uint64_t stride_bytes = dst->stride < 0 ? (uint64_t)(-(int64_t)dst->stride) :
+                                          (uint64_t)(uint32_t)dst->stride;
+  uint64_t run_back = 0;
+  int use_copy_runs = row_bytes > 0 && height > 1 && stride_bytes >= (uint32_t)row_bytes &&
+      stride_bytes <= C1_GUEST_PAGE_BYTES && dst->bits_va == src->bits_va &&
       dst->stride == src->stride &&
-      (int64_t)dst->width * 4 <= dst->stride && (int64_t)src->width * 4 <= src->stride &&
+      (uint64_t)dst->width * 4u <= stride_bytes && (uint64_t)src->width * 4u <= stride_bytes &&
       rect->left < (int64_t)origin->x + width && origin->x < rect->right &&
       rect->top < (int64_t)origin->y + height && origin->y < rect->bottom;
   if (use_copy_runs) {
-    uint64_t extent = (uint64_t)(uint32_t)(height - 1) * (uint32_t)dst->stride +
-                      (uint32_t)row_bytes;
-    use_copy_runs = extent <= C1_MAX_COPY_EXTENT_BYTES &&
-        dst_va <= UINT64_MAX - extent && src_va <= UINT64_MAX - extent;
+    run_back = (uint64_t)(uint32_t)(height - 1) * stride_bytes;
+    uint64_t extent = run_back + (uint32_t)row_bytes;
+    use_copy_runs = extent <= C1_MAX_COPY_EXTENT_BYTES && (dst->stride < 0
+        ? dst_va >= run_back && src_va >= run_back &&
+          dst_va <= UINT64_MAX - (uint32_t)row_bytes && src_va <= UINT64_MAX - (uint32_t)row_bytes
+        : dst_va <= UINT64_MAX - extent && src_va <= UINT64_MAX - extent);
   }
 #endif
   int32_t status;
@@ -1011,8 +1029,16 @@ int32_t kwfex_c1_m1_copy_rect_8888(const dib_info *dst, const RECT *rect,
   if (status != 0) return status;
 #if defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS
   if (use_copy_runs) {
-    int32_t copied = kwfex_up_try_copy_runs(dst_va, src_va, dst->stride, row_bytes, height,
-                                            (overlap & C1_M1_OVERLAP_BELOW) != 0);
+    /* Normalize only after the original logical preflight. Reversing the
+     * address order for a negative stride reverses the row traversal too. */
+    uint64_t run_dst = dst_va, run_src = src_va;
+    if (dst->stride < 0) {
+      run_dst -= run_back;
+      run_src -= run_back;
+    }
+    int32_t reverse = ((overlap & C1_M1_OVERLAP_BELOW) != 0) ^ (dst->stride < 0);
+    int32_t copied = kwfex_up_try_copy_runs(run_dst, run_src, (int32_t)stride_bytes,
+                                            row_bytes, height, reverse);
     if (copied == 1) return 0;
     if (copied < 0) return copied;
     if (copied != 0) return -1;
