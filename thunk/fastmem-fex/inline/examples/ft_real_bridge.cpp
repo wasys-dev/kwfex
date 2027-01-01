@@ -367,7 +367,17 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   FT_FaceRec fpub;
   volatile uint8_t *vf = reinterpret_cast<volatile uint8_t *>(&fpub);
   for (size_t i = 0u; i < sizeof(fpub); ++i) vf[i] = 0u;
+  fpub.num_faces = fw->face->num_faces;
+  fpub.face_index = fw->face->face_index;
   fpub.num_glyphs = fw->face->num_glyphs;
+  fpub.bbox = fw->face->bbox;
+  fpub.units_per_EM = fw->face->units_per_EM;
+  fpub.ascender = fw->face->ascender;
+  fpub.descender = fw->face->descender;
+  fpub.height = fw->face->height;
+  fpub.max_advance_width = fw->face->max_advance_width;
+  fpub.underline_position = fw->face->underline_position;
+  fpub.underline_thickness = fw->face->underline_thickness;
   fpub.family_name = reinterpret_cast<FT_String *>(static_cast<uintptr_t>(pub_fam.data));
   fpub.style_name = reinterpret_cast<FT_String *>(static_cast<uintptr_t>(pub_sty.data));
   fpub.glyph = reinterpret_cast<FT_GlyphSlot>(static_cast<uintptr_t>(pub_slot_va));
@@ -376,6 +386,10 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   FT_GlyphSlotRec spub;
   volatile uint8_t *vs = reinterpret_cast<volatile uint8_t *>(&spub);
   for (size_t i = 0u; i < sizeof(spub); ++i) vs[i] = 0u;
+  spub.face = reinterpret_cast<FT_Face>(static_cast<uintptr_t>(pub_face_va));
+  spub.glyph_index = s->glyph_index;
+  spub.linearHoriAdvance = s->linearHoriAdvance;
+  spub.linearVertAdvance = s->linearVertAdvance;
   spub.metrics = s->metrics;
   spub.advance = s->advance;
   spub.format = s->format;
@@ -567,15 +581,23 @@ extern "C" int32_t m2r_new_memory_face(
 }
 
 #if defined(__wasm64__)
-static inline uint64_t get_pub_slot_update_va(const ft_priv_face_wrap_t *fw, uint64_t lmm_arena_va, uint32_t lmm_arena_cap) {
+static inline const ft_lmm_arena_ctx_t *get_pub_view(const ft_priv_face_wrap_t *fw, uint64_t lmm_arena_va, uint32_t lmm_arena_cap) {
   for (uint32_t i = 0u; i < KWFEX_FT_MAX_ARENAS; ++i) {
     const ft_lmm_arena_ctx_t *ctx = &fw->arenas[i];
-    if (ctx->base_va == lmm_arena_va && ctx->cap == lmm_arena_cap) return ctx->pub_slot_va;
+    if (ctx->base_va == lmm_arena_va && ctx->cap == lmm_arena_cap && ctx->pub_slot_va && ctx->pub_face_va) return ctx;
   }
   return 0u;
 }
 static inline int32_t preflight_pub_slot_header(uint64_t slot_update_va) {
-  int32_t rc = kwfex_raw_preflight_write_span(
+  static_assert(offsetof(FT_GlyphSlotRec, linearVertAdvance) ==
+      offsetof(FT_GlyphSlotRec, linearHoriAdvance) + sizeof(FT_Fixed), "linear advances contiguous");
+  int32_t rc = kwfex_raw_preflight_write_span(slot_update_va + offsetof(FT_GlyphSlotRec, face), sizeof(FT_Face));
+  if (rc != 0) return rc;
+  rc = kwfex_raw_preflight_write_span(slot_update_va + offsetof(FT_GlyphSlotRec, glyph_index), sizeof(FT_UInt));
+  if (rc != 0) return rc;
+  rc = kwfex_raw_preflight_write_span(slot_update_va + offsetof(FT_GlyphSlotRec, linearHoriAdvance), 2u * sizeof(FT_Fixed));
+  if (rc != 0) return rc;
+  rc = kwfex_raw_preflight_write_span(
       slot_update_va + offsetof(FT_GlyphSlotRec, metrics), sizeof(FT_Glyph_Metrics));
   if (rc != 0) return rc;
   rc = kwfex_raw_preflight_write_span(
@@ -584,8 +606,15 @@ static inline int32_t preflight_pub_slot_header(uint64_t slot_update_va) {
   return kwfex_raw_preflight_write_span(
       slot_update_va + offsetof(FT_GlyphSlotRec, format), sizeof(FT_Glyph_Format));
 }
-static inline int32_t write_pub_slot_header(uint64_t slot_update_va, const FT_GlyphSlot s) {
-  int32_t rc = kwfex_tg_write_struct_checked(
+static inline int32_t write_pub_slot_header(uint64_t slot_update_va, uint64_t face_va, const FT_GlyphSlot s) {
+  int32_t rc = kwfex_tg_write_u64_checked(slot_update_va + offsetof(FT_GlyphSlotRec, face), face_va);
+  if (rc != 0) return rc;
+  rc = kwfex_tg_write_struct_checked(slot_update_va + offsetof(FT_GlyphSlotRec, glyph_index), &s->glyph_index, sizeof(s->glyph_index));
+  if (rc != 0) return rc;
+  const FT_Fixed linear[2] = {s->linearHoriAdvance, s->linearVertAdvance};
+  rc = kwfex_tg_write_struct_checked(slot_update_va + offsetof(FT_GlyphSlotRec, linearHoriAdvance), linear, sizeof(linear));
+  if (rc != 0) return rc;
+  rc = kwfex_tg_write_struct_checked(
       slot_update_va + offsetof(FT_GlyphSlotRec, metrics), &s->metrics, static_cast<int32_t>(sizeof(s->metrics)));
   if (rc != 0) return rc;
   rc = kwfex_tg_write_struct_checked(
@@ -666,7 +695,8 @@ extern "C" int32_t m2r_load_char_publish(
   if ((rc = kwfex_raw_preflight_write_span(fw->face_va + 8u, 8u)) != 0) return rc;
   if ((rc = kwfex_raw_preflight_write_span(out_slot_va_slot, 8u)) != 0) return rc;
 #if defined(__wasm64__)
-  const uint64_t slot_update_va = get_pub_slot_update_va(fw, lmm_arena_va, lmm_arena_cap);
+  const ft_lmm_arena_ctx_t *view = get_pub_view(fw, lmm_arena_va, lmm_arena_cap);
+  const uint64_t slot_update_va = view ? view->pub_slot_va : 0u;
   if (slot_update_va) {
     if ((rc = preflight_pub_slot_header(slot_update_va)) != 0) return rc;
     if ((rc = kwfex_raw_preflight_write_span(
@@ -719,7 +749,7 @@ extern "C" int32_t m2r_load_char_publish(
 
 #if defined(__wasm64__)
   if (slot_update_va) {
-    if ((rc = write_pub_slot_header(slot_update_va, s)) != 0) return rc;
+    if ((rc = write_pub_slot_header(slot_update_va, view->pub_face_va, s)) != 0) return rc;
     FT_Outline pub_ol_full;
     volatile uint8_t *vo = reinterpret_cast<volatile uint8_t *>(&pub_ol_full);
     for (size_t i = 0u; i < sizeof(pub_ol_full); ++i) vo[i] = 0u;
@@ -815,7 +845,8 @@ extern "C" int32_t m2r_render_glyph_publish(
   if ((rc = preflight_output(buf_va, byte_len)) != 0) return rc;
   if ((rc = kwfex_raw_preflight_write_span(out_bmp_meta_va, sizeof(ft_real_bmp_meta_lp64))) != 0) return rc;
 #if defined(__wasm64__)
-  const uint64_t slot_update_va = get_pub_slot_update_va(fw, lmm_arena_va, lmm_arena_cap);
+  const ft_lmm_arena_ctx_t *view = get_pub_view(fw, lmm_arena_va, lmm_arena_cap);
+  const uint64_t slot_update_va = view ? view->pub_slot_va : 0u;
   if (slot_update_va) {
     if ((rc = preflight_pub_slot_header(slot_update_va)) != 0) return rc;
     if ((rc = preflight_pub_slot_bitmap(slot_update_va)) != 0) return rc;
@@ -831,7 +862,7 @@ extern "C" int32_t m2r_render_glyph_publish(
 
 #if defined(__wasm64__)
   if (slot_update_va) {
-    if ((rc = write_pub_slot_header(slot_update_va, s)) != 0) return rc;
+    if ((rc = write_pub_slot_header(slot_update_va, view->pub_face_va, s)) != 0) return rc;
     if ((rc = write_pub_slot_bitmap(slot_update_va, s, buf_va)) != 0) return rc;
   }
 #endif

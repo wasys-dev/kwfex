@@ -73,6 +73,24 @@ function readCstr(readFn, va, maxLen = 128) {
   return Buffer.from(z < 0 ? b : b.subarray(0, z)).toString("utf8");
 }
 
+function verifyFullScalars(readFn, oracle, faceVa, slotVa, glyph, label) {
+  const abi = oracle.abi_x86_64, expected = oracle.face_scalars;
+  const face = Buffer.from(readFn(faceVa, abi.sizeof_FT_FaceRec));
+  const slot = Buffer.from(readFn(slotVa, abi.sizeof_FT_GlyphSlotRec));
+  for (const key of ["num_faces", "face_index"])
+    ok(Number(face.readBigInt64LE(abi["off_face_" + key])) === expected[key], `${label} face ${key}`);
+  ok(face.readUInt16LE(abi.off_face_units_per_EM) === expected.units_per_EM, `${label} units_per_EM`);
+  for (const key of ["ascender", "descender", "height", "max_advance_width", "underline_position", "underline_thickness"])
+    ok(face.readInt16LE(abi["off_face_" + key]) === expected[key], `${label} face ${key}`);
+  for (let i = 0; i < 4; i++)
+    ok(Number(face.readBigInt64LE(abi.off_face_bbox + i * 8)) === expected.bbox[i], `${label} bbox[${i}]`);
+  ok(slot.readBigUInt64LE(abi.off_slot_face) === faceVa &&
+     slot.readUInt32LE(abi.off_slot_glyph_index) === glyph.glyph_index &&
+     Number(slot.readBigInt64LE(abi.off_slot_linearHoriAdvance)) === glyph.linearHoriAdvance &&
+     Number(slot.readBigInt64LE(abi.off_slot_linearVertAdvance)) === glyph.linearVertAdvance,
+    `${label} slot face, index and linear advances match native`);
+}
+
 function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   const inArena = (p) => p >= VA_ARENA && p < VA_ARENA + BigInt(ARENA_CAP);
   const VA_ARGS  = 0x80_a000_0000n;
@@ -331,6 +349,7 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
 
     const fRec = Buffer.from(readFn(pubFaceVa, abi.sizeof_FT_FaceRec));
     const sRec = Buffer.from(readFn(pubSlotVa, abi.sizeof_FT_GlyphSlotRec));
+    verifyFullScalars(readFn, oracle, pubFaceVa, pubSlotVa, gA, "wasm64 full");
     /* Scan EVERY internal pointer offset: ZERO mem0 pointer escape! */
     for (const off of abi.face_internal_ptrs) {
       ok(fRec.readBigUInt64LE(off) === 0n, `wasm64 FT_FaceRec internal ptr @${off} MUST be 0 (no mem0 escape)`);
@@ -943,8 +962,12 @@ if (w64Path) {
     for (const code of [65, 66, 87, 103, 64]) {
       ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, code, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0,
         `wasm64 seq load_char(${code}) ok`);
+      if (oracleByCode.has(code))
+        verifyFullScalars(readFn, oracle, seqFaceVa, seqSlotVa, oracleByCode.get(code), `wasm64 load ${code}`);
       ok(w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, code, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
         `wasm64 seq render_glyph(${code}) ok`);
+      if (oracleByCode.has(code))
+        verifyFullScalars(readFn, oracle, seqFaceVa, seqSlotVa, oracleByCode.get(code), `wasm64 render ${code}`);
       const mb = Buffer.from(readFn(VA_C + 240n, 40));
       const sl = readSlotBmp(seqSlotVa);
       ok(sl.palette === 0n && sl.buffer === mb.readBigUInt64LE(24) &&

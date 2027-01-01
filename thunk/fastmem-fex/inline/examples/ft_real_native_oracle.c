@@ -59,6 +59,11 @@ int main(int argc, char **argv) {
   printf("  \"freetype_version\": \"%d.%d.%d\",\n", FREETYPE_MAJOR, FREETYPE_MINOR, FREETYPE_PATCH);
   printf("  \"pixel_size\": %u,\n", px);
   printf("  \"num_glyphs\": %lld,\n", (long long)face->num_glyphs);
+  printf("  \"face_scalars\": {\"num_faces\": %lld, \"face_index\": %lld, \"units_per_EM\": %u, \"ascender\": %d, \"descender\": %d, \"height\": %d, \"max_advance_width\": %d, \"underline_position\": %d, \"underline_thickness\": %d, \"bbox\": [%lld, %lld, %lld, %lld]},\n",
+         (long long)face->num_faces, (long long)face->face_index, (unsigned)face->units_per_EM,
+         (int)face->ascender, (int)face->descender, (int)face->height, (int)face->max_advance_width,
+         (int)face->underline_position, (int)face->underline_thickness,
+         (long long)face->bbox.xMin, (long long)face->bbox.yMin, (long long)face->bbox.xMax, (long long)face->bbox.yMax);
   printf("  \"family_name\": \"%s\",\n", face->family_name ? face->family_name : "");
   printf("  \"style_name\": \"%s\",\n", face->style_name ? face->style_name : "");
   printf("  \"abi_x86_64\": {\n");
@@ -66,6 +71,13 @@ int main(int argc, char **argv) {
          sizeof(FT_FaceRec), sizeof(FT_GlyphSlotRec), sizeof(FT_Glyph_Metrics), sizeof(FT_Outline), sizeof(FT_Vector));
   printf("    \"off_face_num_glyphs\": %zu, \"off_face_family_name\": %zu, \"off_face_style_name\": %zu, \"off_face_glyph\": %zu,\n",
          offsetof(FT_FaceRec, num_glyphs), offsetof(FT_FaceRec, family_name), offsetof(FT_FaceRec, style_name), offsetof(FT_FaceRec, glyph));
+  printf("    \"off_face_num_faces\": %zu, \"off_face_face_index\": %zu, \"off_face_units_per_EM\": %zu, \"off_face_ascender\": %zu, \"off_face_descender\": %zu, \"off_face_height\": %zu, \"off_face_max_advance_width\": %zu, \"off_face_underline_position\": %zu, \"off_face_underline_thickness\": %zu,\n",
+         offsetof(FT_FaceRec, num_faces), offsetof(FT_FaceRec, face_index), offsetof(FT_FaceRec, units_per_EM),
+         offsetof(FT_FaceRec, ascender), offsetof(FT_FaceRec, descender), offsetof(FT_FaceRec, height),
+         offsetof(FT_FaceRec, max_advance_width), offsetof(FT_FaceRec, underline_position), offsetof(FT_FaceRec, underline_thickness));
+  printf("    \"off_face_bbox\": %zu, \"off_slot_face\": %zu, \"off_slot_glyph_index\": %zu, \"off_slot_linearHoriAdvance\": %zu, \"off_slot_linearVertAdvance\": %zu,\n",
+         offsetof(FT_FaceRec, bbox), offsetof(FT_GlyphSlotRec, face), offsetof(FT_GlyphSlotRec, glyph_index),
+         offsetof(FT_GlyphSlotRec, linearHoriAdvance), offsetof(FT_GlyphSlotRec, linearVertAdvance));
   printf("    \"off_slot_metrics\": %zu, \"off_slot_advance\": %zu, \"off_slot_format\": %zu, \"off_slot_outline\": %zu,\n",
          offsetof(FT_GlyphSlotRec, metrics), offsetof(FT_GlyphSlotRec, advance), offsetof(FT_GlyphSlotRec, format), offsetof(FT_GlyphSlotRec, outline));
   printf("    \"off_outline_n_contours\": %zu, \"off_outline_n_points\": %zu, \"off_outline_points\": %zu, \"off_outline_tags\": %zu, \"off_outline_contours\": %zu, \"off_outline_flags\": %zu,\n",
@@ -81,8 +93,8 @@ int main(int argc, char **argv) {
          offsetof(FT_FaceRec, driver), offsetof(FT_FaceRec, memory),
          offsetof(FT_FaceRec, stream), offsetof(FT_FaceRec, extensions),
          offsetof(FT_FaceRec, internal));
-  printf("    \"slot_internal_ptrs\": [%zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu],\n",
-         offsetof(FT_GlyphSlotRec, library), offsetof(FT_GlyphSlotRec, face),
+  printf("    \"slot_internal_ptrs\": [%zu, %zu, %zu, %zu, %zu, %zu, %zu],\n",
+         offsetof(FT_GlyphSlotRec, library),
          offsetof(FT_GlyphSlotRec, next), offsetof(FT_GlyphSlotRec, generic.data),
          offsetof(FT_GlyphSlotRec, generic.finalizer), offsetof(FT_GlyphSlotRec, subglyphs),
          offsetof(FT_GlyphSlotRec, other), offsetof(FT_GlyphSlotRec, internal));
@@ -120,6 +132,8 @@ int main(int argc, char **argv) {
            (long long)s->metrics.vertBearingY, (long long)s->metrics.vertAdvance);
     printf("      \"advance_x\": %lld, \"advance_y\": %lld,\n",
            (long long)s->advance.x, (long long)s->advance.y);
+    printf("      \"glyph_index\": %u, \"linearHoriAdvance\": %lld, \"linearVertAdvance\": %lld,\n",
+           (unsigned)s->glyph_index, (long long)s->linearHoriAdvance, (long long)s->linearVertAdvance);
     printf("      \"outline\": {\"n_contours\": %d, \"n_points\": %d, \"flags\": %d, \"points_fnv32\": %u, \"tags_fnv32\": %u, \"contours_fnv32\": %u},\n",
            (int)ol->n_contours, (int)ol->n_points, (int)ol->flags, ph, th, ch);
     if (FT_Render_Glyph(s, FT_RENDER_MODE_NORMAL) != 0) return 1;
