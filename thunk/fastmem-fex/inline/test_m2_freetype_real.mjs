@@ -411,6 +411,41 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     benchMedianMs = Number(samples[Math.floor(samples.length / 2)].toFixed(3));
   }
 
+  /* A failed open must not overwrite the first face's retained font. A
+   * second live face has its own handle, arena cursor and publication state. */
+  const VA_SECOND = 0x80_a560_0000n;
+  mapFn(VA_SECOND, 4096);
+  const checkGlyph = oracle.glyphs.find(g => g.bitmap);
+  const verifyFirstFace = (step) => {
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, checkGlyph.code, VA_ARENA, ARENA_CAP, VA_OUT + 176n) === 0,
+      `${label} first face remains usable after ${step}`);
+    const checkMeta = Buffer.from(readFn(VA_OUT + 176n, 40));
+    const checkBytes = readFn(checkMeta.readBigUInt64LE(24), checkMeta.readUInt32LE(32));
+    ok(Buffer.from(checkBytes).equals(Buffer.from(checkGlyph.bitmap.hex, "hex")),
+      `${label} first face bitmap survives ${step}`);
+  };
+  // Corrupt the entire input, including the glyph tables. Check the first
+  // face before a second successful open could restore a shared buffer.
+  writeFn(VA_FONT, Buffer.alloc(fontBytes.length));
+  const usedBeforeSecond = ex.m2r_lmm_arena_used();
+  ok(ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n) < 0,
+    `${label} malformed second face rejected`);
+  ok(ex.m2r_lmm_arena_used() === usedBeforeSecond, `${label} failed open preserves arena`);
+  verifyFirstFace("failed second open");
+  const firstCursor = ex.m2r_lmm_arena_used();
+  writeFn(VA_FONT, fontBytes);
+  ok(ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n) === 0,
+    `${label} second face open`);
+  const secondH = Buffer.from(readFn(VA_OUT + 256n, 8)).readBigUInt64LE(0);
+  ok(secondH !== faceH, `${label} distinct live face handles`);
+  ok(ex.m2r_load_char_publish(secondH, oracle.pixel_size, 65, VA_SECOND, 65536, VA_OUT + 272n) === 0,
+    `${label} second face load`);
+  ok(ex.m2r_done_face(secondH) === 0 &&
+     ex.m2r_load_char_publish(secondH, oracle.pixel_size, 65, VA_SECOND, 65536, VA_OUT + 272n) === -2,
+    `${label} second face closed and handle invalidated`);
+  ok(ex.m2r_lmm_arena_used() === firstCursor, `${label} first arena cursor survives second close`);
+  verifyFirstFace("second close");
+
   const doneRc = ex.m2r_done_face(faceH);
   ok(doneRc === 0, `${label} done_face ok (rc=${doneRc})`);
   ok(readFn(faceVa, 24).every((v) => v === 0), `${label} Linux-MM face zeroed`);

@@ -79,13 +79,10 @@ struct __attribute__((packed)) ft_real_slot_lp64 {
 };
 static_assert(sizeof(ft_real_slot_lp64) == 88u, "ft_real_slot_lp64 == 88");
 
-struct ft_priv_face_wrap_t {
-  FT_Face face;
-  uint64_t face_va;
-};
 
 #define KWFEX_FT_MAX_FONT_BYTES (1024u * 1024u)
-static uint8_t g_font_buf[KWFEX_FT_MAX_FONT_BYTES] __attribute__((aligned(16)));
+static constexpr uint32_t KWFEX_FT_MAX_FACES = 4u;
+static uint8_t g_font_buf[KWFEX_FT_MAX_FACES][KWFEX_FT_MAX_FONT_BYTES] __attribute__((aligned(16)));
 struct ft_lmm_arena_ctx_t {
   uint64_t base_va;
   uint32_t cap;
@@ -93,13 +90,19 @@ struct ft_lmm_arena_ctx_t {
   uint32_t alloc_count;
 };
 
-static ft_lmm_arena_ctx_t g_lmm_ctx;
+struct ft_priv_face_wrap_t {
+  FT_Face face;
+  uint64_t face_va;
+  ft_lmm_arena_ctx_t lmm;
+  uint64_t last_pub_slot_va;
+};
+static ft_priv_face_wrap_t g_ft_faces[KWFEX_FT_MAX_FACES];
+static uint32_t g_lmm_alloc_count;
 static struct FT_MemoryRec_ g_ft_mem;     /* Heap 1: private mem0 (opaque internals) */
 static kwfex_tg_handle_table_t g_ft_handles;
 static uint32_t g_init_done = 0u;
 static FT_Library g_ft_lib = nullptr;
-static ft_priv_face_wrap_t g_ft_face_wrap;
-static uint64_t g_last_pub_slot_va = 0u;
+
 
 /* Plan the public allocations without changing the live arena. GuestVAs stay
  * 64-bit even on wasm32; alignment advances the cursor but padding is never
@@ -110,9 +113,15 @@ struct ft_lmm_plan_t {
   uint32_t top;
   uint32_t allocs;
 };
-static inline ft_lmm_plan_t lmm_plan(uint64_t base_va, uint32_t cap) {
-  const bool same = base_va == g_lmm_ctx.base_va && cap == g_lmm_ctx.cap;
-  return {base_va, cap, same ? g_lmm_ctx.top : 0u, 0u};
+static inline ft_lmm_plan_t lmm_plan(const ft_lmm_arena_ctx_t *ctx, uint64_t base_va, uint32_t cap) {
+  if (!base_va || static_cast<uint64_t>(cap) > UINT64_MAX - base_va) return {};
+  for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) {
+    const ft_lmm_arena_ctx_t *other = &g_ft_faces[i].lmm;
+    if (other == ctx || !g_ft_faces[i].face || !other->cap) continue;
+    if (base_va < other->base_va + other->cap && other->base_va < base_va + cap) return {};
+  }
+  const bool same = base_va == ctx->base_va && cap == ctx->cap;
+  return {base_va, cap, same ? ctx->top : 0u, 0u};
 }
 static inline uint64_t lmm_reserve(ft_lmm_plan_t *plan, uint32_t bytes) {
   const uint64_t aligned = (static_cast<uint64_t>(bytes) + 15u) & ~uint64_t(15u);
@@ -124,11 +133,11 @@ static inline uint64_t lmm_reserve(ft_lmm_plan_t *plan, uint32_t bytes) {
   plan->allocs++;
   return va;
 }
-static inline void lmm_commit(const ft_lmm_plan_t *plan) {
-  g_lmm_ctx.base_va = plan->base_va;
-  g_lmm_ctx.cap = plan->cap;
-  g_lmm_ctx.top = plan->top;
-  g_lmm_ctx.alloc_count += plan->allocs;
+static inline void lmm_commit(ft_lmm_arena_ctx_t *ctx, const ft_lmm_plan_t *plan) {
+  ctx->base_va = plan->base_va;
+  ctx->cap = plan->cap;
+  ctx->top = plan->top;
+  g_lmm_alloc_count += plan->allocs;
 }
 static inline int32_t preflight_output(uint64_t va, uint32_t bytes) {
   return bytes ? kwfex_raw_preflight_write_span(va, bytes) : 0;
@@ -164,12 +173,6 @@ static inline void ensure_init(void) {
     g_ft_mem.alloc = bridge_ft_alloc;
     g_ft_mem.free = bridge_ft_free;
     g_ft_mem.realloc = bridge_ft_realloc;
-    g_lmm_ctx.base_va = 0u;
-    g_lmm_ctx.cap = 0u;
-    g_lmm_ctx.top = 0u;
-    g_lmm_ctx.alloc_count = 0u;
-    g_ft_face_wrap.face = nullptr;
-    g_ft_face_wrap.face_va = 0u;
     g_init_done = 1u;
   }
 }
@@ -179,8 +182,8 @@ extern "C" uint32_t m2r_long_size(void) { return static_cast<uint32_t>(sizeof(lo
 extern "C" uint32_t m2r_priv_alloc_count(void) { return kwfex_ft_priv_alloc_count(); }
 extern "C" uint32_t m2r_priv_free_count(void) { return kwfex_ft_priv_free_count(); }
 extern "C" uint32_t m2r_priv_bytes_live(void) { return kwfex_ft_priv_bytes_live(); }
-extern "C" uint32_t m2r_lmm_arena_used(void) { return g_lmm_ctx.top; }
-extern "C" uint32_t m2r_lmm_alloc_count(void) { return g_lmm_ctx.alloc_count; }
+extern "C" uint32_t m2r_lmm_arena_used(void) { uint32_t n = 0u; for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) n += g_ft_faces[i].lmm.top; return n; }
+extern "C" uint32_t m2r_lmm_alloc_count(void) { return g_lmm_alloc_count; }
 
 extern "C" int32_t m2r_query_abi_lp64(uint64_t out_va) {
 #if defined(__wasm64__)
@@ -253,7 +256,7 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   const uint32_t style_bytes = cstr_output_bytes(style, 128u);
   if (!family_bytes || !style_bytes) return -KWFEX_GVA_ST_OVERFLOW;
 
-  ft_lmm_plan_t plan = lmm_plan(lmm_arena_va, lmm_arena_cap);
+  ft_lmm_plan_t plan = lmm_plan(&fw->lmm, lmm_arena_va, lmm_arena_cap);
   const uint64_t pub_face_va = lmm_reserve(&plan, sizeof(FT_FaceRec));
   const uint64_t pub_slot_va = lmm_reserve(&plan, sizeof(FT_GlyphSlotRec));
   const uint64_t fam_va = lmm_reserve(&plan, 128u);
@@ -330,8 +333,8 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   if ((rc = kwfex_tg_write_struct_checked(pub_slot_va, &spub, static_cast<int32_t>(sizeof(spub)))) != 0) return rc;
   if ((rc = kwfex_tg_write_u64_checked(out_face_va_slot, pub_face_va)) != 0) return rc;
   if ((rc = kwfex_tg_write_u64_checked(out_slot_va_slot, pub_slot_va)) != 0) return rc;
-  lmm_commit(&plan);
-  g_last_pub_slot_va = pub_slot_va;
+  lmm_commit(&fw->lmm, &plan);
+  fw->last_pub_slot_va = pub_slot_va;
   return 0;
 #else
   (void)face_handle; (void)pixel_size; (void)char_code;
@@ -342,16 +345,21 @@ extern "C" int32_t m2r_publish_full_x86_slot(
 
 extern "C" int32_t m2r_init_library(uint64_t out_lib_handle_va) {
   ensure_init();
+  const int32_t pf = preflight_output(out_lib_handle_va, 8u);
+  if (pf != 0) return pf;
   if (!g_ft_lib) {
     if (FT_New_Library(&g_ft_mem, &g_ft_lib) != 0) return -20;
     FT_Add_Default_Modules(g_ft_lib);
   }
   const uint64_t h = kwfex_tg_handle_alloc(&g_ft_handles, g_ft_lib, 1u);
   if (h == 0u) return -KWFEX_GVA_ST_OVERFLOW;
-  if (h == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_ft_lib))) return -11;
-  g_lmm_ctx.top = 0u;
-  g_lmm_ctx.alloc_count = 0u;
-  return kwfex_tg_write_u64_checked(out_lib_handle_va, h);
+  if (h == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_ft_lib))) {
+    kwfex_tg_handle_free(&g_ft_handles, h, 1u);
+    return -11;
+  }
+  const int32_t rc = kwfex_tg_write_u64_checked(out_lib_handle_va, h);
+  if (rc != 0) kwfex_tg_handle_free(&g_ft_handles, h, 1u);
+  return rc;
 }
 
 extern "C" int32_t m2r_new_memory_face(
@@ -374,13 +382,17 @@ extern "C" int32_t m2r_new_memory_face(
   if ((rc = kwfex_tg_read_struct_checked(args.retained_font.data, &rb, sizeof(rb))) != 0) return rc;
   if (rb.size == 0u || rb.size > KWFEX_FT_MAX_FONT_BYTES) return -KWFEX_GVA_ST_OVERFLOW;
 
+  uint32_t face_index = 0u;
+  while (face_index < KWFEX_FT_MAX_FACES && g_ft_faces[face_index].face) ++face_index;
+  if (face_index == KWFEX_FT_MAX_FACES) return -KWFEX_GVA_ST_OVERFLOW;
+  ft_priv_face_wrap_t *fw = &g_ft_faces[face_index];
   /* Check the known outputs before copying the font. The name always writes
    * at least its terminator; its exact length is known after opening the
    * face. In particular, never
    * preflight the arena capacity: a large arena can contain thousands of pages
    * that this operation will never publish. The exact name length is known
    * only after FreeType opens the face. */
-  ft_lmm_plan_t plan = lmm_plan(lmm_arena_va, lmm_arena_cap);
+  ft_lmm_plan_t plan = lmm_plan(&fw->lmm, lmm_arena_va, lmm_arena_cap);
   const uint64_t face_va = lmm_reserve(&plan, sizeof(kwfex_ft_face_min_lp64));
   const uint64_t name_va = lmm_reserve(&plan, 128u);
   if (!face_va || !name_va) return -KWFEX_GVA_ST_OVERFLOW;
@@ -405,14 +417,14 @@ extern "C" int32_t m2r_new_memory_face(
       const int32_t n = kwfex_raw_page_slice_read_span(
           rb.base.data + static_cast<uint64_t>(pos), req, &off);
       if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
-      kwfex_back_copy_b2p(g_font_buf + pos, off, n);
+      kwfex_back_copy_b2p(g_font_buf[face_index] + pos, off, n);
       pos += static_cast<uint32_t>(n);
     }
   }
 
   FT_Face face = nullptr;
   const FT_Error ferr = FT_New_Memory_Face(
-      lib, g_font_buf, static_cast<FT_Long>(rb.size), 0, &face);
+      lib, g_font_buf[face_index], static_cast<FT_Long>(rb.size), 0, &face);
   if (ferr != 0 || !face) return -30 - static_cast<int32_t>(ferr);
 
   const char *fam = face->family_name ? face->family_name : "";
@@ -427,14 +439,14 @@ extern "C" int32_t m2r_new_memory_face(
   }
   /* No guest store or arena/handle allocation occurs until every output is
    * checked. Reserve the handle before writing so exhaustion is atomic too. */
-  const uint64_t fh = kwfex_tg_handle_alloc(&g_ft_handles, &g_ft_face_wrap, 2u);
+  const uint64_t fh = kwfex_tg_handle_alloc(&g_ft_handles, fw, 2u);
   if (fh == 0u) { FT_Done_Face(face); return -KWFEX_GVA_ST_OVERFLOW; }
   auto discard = [face, fh](int32_t err) {
     kwfex_tg_handle_free(&g_ft_handles, fh, 2u);
     FT_Done_Face(face);
     return err;
   };
-  if (fh == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_ft_face_wrap))) return discard(-11);
+  if (fh == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fw))) return discard(-11);
 
   guest_layout<const char *> pub_name;
   pub_name.data = 0u;
@@ -452,18 +464,18 @@ extern "C" int32_t m2r_new_memory_face(
 
   if ((rc = kwfex_tg_write_u64_checked(out_face_handle_va, fh)) != 0) return discard(rc);
   if ((rc = kwfex_tg_write_u64_checked(out_face_va_slot, face_va)) != 0) return discard(rc);
-  g_ft_face_wrap.face = face;
-  g_ft_face_wrap.face_va = face_va;
-  lmm_commit(&plan);
+  fw->face = face;
+  fw->face_va = face_va;
+  lmm_commit(&fw->lmm, &plan);
   return KWFEX_GVA_ST_OK;
 }
 
 #if defined(__wasm64__)
-static inline uint64_t get_pub_slot_update_va(uint64_t lmm_arena_va, uint32_t lmm_arena_cap) {
-  if (!g_last_pub_slot_va || g_last_pub_slot_va < lmm_arena_va) return 0u;
-  const uint64_t offset = g_last_pub_slot_va - lmm_arena_va;
+static inline uint64_t get_pub_slot_update_va(const ft_priv_face_wrap_t *fw, uint64_t lmm_arena_va, uint32_t lmm_arena_cap) {
+  if (!fw->last_pub_slot_va || fw->last_pub_slot_va < lmm_arena_va) return 0u;
+  const uint64_t offset = fw->last_pub_slot_va - lmm_arena_va;
   if (offset > lmm_arena_cap || sizeof(FT_GlyphSlotRec) > lmm_arena_cap - offset) return 0u;
-  return g_last_pub_slot_va;
+  return fw->last_pub_slot_va;
 }
 static inline int32_t preflight_pub_slot_header(uint64_t slot_update_va) {
   int32_t rc = kwfex_raw_preflight_write_span(
@@ -534,7 +546,7 @@ extern "C" int32_t m2r_load_char_publish(
   const uint32_t n_pts = ol->n_points > 0 ? static_cast<uint32_t>(ol->n_points) : 0u;
   const uint32_t n_cnt = ol->n_contours > 0 ? static_cast<uint32_t>(ol->n_contours) : 0u;
 
-  ft_lmm_plan_t plan = lmm_plan(lmm_arena_va, lmm_arena_cap);
+  ft_lmm_plan_t plan = lmm_plan(&fw->lmm, lmm_arena_va, lmm_arena_cap);
   const uint64_t slot_va = lmm_reserve(&plan, sizeof(ft_real_slot_lp64));
   const uint64_t ol_va = lmm_reserve(&plan, sizeof(ft_real_outline_lp64));
   const uint64_t pts_va = n_pts ? lmm_reserve(&plan, n_pts * 16u) : 0u;
@@ -554,7 +566,7 @@ extern "C" int32_t m2r_load_char_publish(
   if ((rc = kwfex_raw_preflight_write_span(fw->face_va + 8u, 8u)) != 0) return rc;
   if ((rc = kwfex_raw_preflight_write_span(out_slot_va_slot, 8u)) != 0) return rc;
 #if defined(__wasm64__)
-  const uint64_t slot_update_va = get_pub_slot_update_va(lmm_arena_va, lmm_arena_cap);
+  const uint64_t slot_update_va = get_pub_slot_update_va(fw, lmm_arena_va, lmm_arena_cap);
   if (slot_update_va) {
     if ((rc = preflight_pub_slot_header(slot_update_va)) != 0) return rc;
     if ((rc = kwfex_raw_preflight_write_span(
@@ -625,7 +637,7 @@ extern "C" int32_t m2r_load_char_publish(
   /* Update FT_Face.glyph_slot LP64 GuestVA pointer in Linux-MM! */
   if ((rc = kwfex_tg_write_u64_checked(fw->face_va + 8u, slot_va)) != 0) return rc;
   if ((rc = kwfex_tg_write_u64_checked(out_slot_va_slot, slot_va)) != 0) return rc;
-  lmm_commit(&plan);
+  lmm_commit(&fw->lmm, &plan);
   return 0;
 }
 
@@ -652,8 +664,8 @@ extern "C" int32_t m2r_done_face(uint64_t face_handle) {
   FT_Done_Face(fw->face);
   fw->face = nullptr;
   fw->face_va = 0u;
-  g_last_pub_slot_va = 0u;
-  g_lmm_ctx.top = 0u;
+  fw->last_pub_slot_va = 0u;
+  fw->lmm = {};
   return kwfex_tg_handle_free(&g_ft_handles, face_handle, 2u);
 }
 
@@ -692,7 +704,7 @@ extern "C" int32_t m2r_render_glyph_publish(
   uint32_t byte_len = 0u;
   int32_t rc = bitmap_output_bytes(&s->bitmap, &byte_len);
   if (rc != 0) return rc;
-  ft_lmm_plan_t plan = lmm_plan(lmm_arena_va, lmm_arena_cap);
+  ft_lmm_plan_t plan = lmm_plan(&fw->lmm, lmm_arena_va, lmm_arena_cap);
   const uint64_t buf_va = byte_len ? lmm_reserve(&plan, byte_len) : 0u;
   if (byte_len && !buf_va) return -KWFEX_GVA_ST_OVERFLOW;
 
@@ -700,7 +712,7 @@ extern "C" int32_t m2r_render_glyph_publish(
   if ((rc = preflight_output(buf_va, byte_len)) != 0) return rc;
   if ((rc = kwfex_raw_preflight_write_span(out_bmp_meta_va, sizeof(ft_real_bmp_meta_lp64))) != 0) return rc;
 #if defined(__wasm64__)
-  const uint64_t slot_update_va = get_pub_slot_update_va(lmm_arena_va, lmm_arena_cap);
+  const uint64_t slot_update_va = get_pub_slot_update_va(fw, lmm_arena_va, lmm_arena_cap);
   if (slot_update_va) {
     if ((rc = preflight_pub_slot_header(slot_update_va)) != 0) return rc;
     if ((rc = preflight_pub_slot_bitmap(slot_update_va)) != 0) return rc;
@@ -732,7 +744,7 @@ extern "C" int32_t m2r_render_glyph_publish(
   meta.byte_len = byte_len;
   meta.pad = 0u;
   if ((rc = kwfex_tg_write_struct_checked(out_bmp_meta_va, &meta, sizeof(meta))) != 0) return rc;
-  if (byte_len) lmm_commit(&plan);
+  if (byte_len) lmm_commit(&fw->lmm, &plan);
   return 0;
 }
 
