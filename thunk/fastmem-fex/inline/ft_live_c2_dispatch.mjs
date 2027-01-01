@@ -94,6 +94,10 @@ export function parseKft1Request(buf) {
       dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_render_flags" };
   }
+  if ((op === KWFEX_FT_OP.RENDER_CHAR || op === KWFEX_FT_OP.RENDER_GLYPH) &&
+      ![0, 0x3000c, 0x3000e, 0x4000c, 0x4000e].includes(dv.getUint32(76, true))) {
+    return { ok: false, preAccept: true, code: 1, reason: "invalid_render_load_flags" };
+  }
   if ((op === KWFEX_FT_OP.SET_CHAR_SIZE || op === KWFEX_FT_OP.SET_TRANSFORM) &&
       dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_setter_flags" };
@@ -284,14 +288,24 @@ export function createFtLiveDispatch(exports) {
             p.faceHandle, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           break;
         case KWFEX_FT_OP.RENDER_CHAR:
-          /* One FT_Load_Char with FT_LOAD_RENDER; flags are reserved. */
-          rc = exports.m2r_publish_render_char(
-            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          /* Offset 76 selects the LCD load flags; zero keeps the original path. */
+          if (p.kerningMode === 0) {
+            rc = exports.m2r_publish_render_char(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          } else {
+            rc = exports.m2r_publish_render_char_flags(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot, p.kerningMode);
+          }
           break;
         case KWFEX_FT_OP.RENDER_GLYPH:
           /* The same contract, with a glyph index in the charCode field. */
-          rc = exports.m2r_publish_render_glyph(
-            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          if (p.kerningMode === 0) {
+            rc = exports.m2r_publish_render_glyph(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          } else {
+            rc = exports.m2r_publish_render_glyph_flags(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot, p.kerningMode);
+          }
           break;
         case KWFEX_FT_OP.SET_CHAR_SIZE:
           /* Width/height are signed 26.6 points; pixelSize/charCode carry
@@ -304,7 +318,7 @@ export function createFtLiveDispatch(exports) {
           rc = exports.m2r_set_transform(p.faceHandle, ...p.transform);
           break;
         case KWFEX_FT_OP.LOAD_OUTLINE_CHAR:
-          /* kerningMode carries load_flags only for the outline load ops. */
+          /* Offset 76 carries FT_Load_* flags for outline and direct LCD loads. */
           if (p.kerningMode === 0) {
             rc = exports.m2r_publish_outline_char(
               p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);

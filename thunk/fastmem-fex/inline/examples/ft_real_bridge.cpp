@@ -474,7 +474,8 @@ extern "C" int32_t m2r_query_abi_lp64(uint64_t out_va) {
 
 enum ft_full_kind {
   FT_FULL_CHAR, FT_FULL_INDEX, FT_FULL_EMPTY, FT_FULL_RENDER_CHAR, FT_FULL_RENDER_INDEX,
-  FT_FULL_OUTLINE_CHAR, FT_FULL_OUTLINE_INDEX, FT_FULL_CURRENT, FT_FULL_CURRENT_MODE
+  FT_FULL_OUTLINE_CHAR, FT_FULL_OUTLINE_INDEX, FT_FULL_CURRENT, FT_FULL_CURRENT_MODE,
+  FT_FULL_RENDER_FLAGS_CHAR, FT_FULL_RENDER_FLAGS_INDEX
 };
 
 #if defined(__wasm64__)
@@ -530,7 +531,7 @@ static int32_t publish_full_x86(
     uint64_t face_handle, uint32_t pixel_size, uint32_t code_or_index, ft_full_kind kind,
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap,
     uint64_t out_face_va_slot, uint64_t out_slot_va_slot,
-    uint32_t outline_load_flags = FT_LOAD_DEFAULT, uint32_t render_mode = FT_RENDER_MODE_NORMAL) {
+    uint32_t load_flags = FT_LOAD_DEFAULT, uint32_t render_mode = FT_RENDER_MODE_NORMAL) {
 #if defined(__wasm64__)
   ft_face_call_guard guard;
   if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
@@ -553,11 +554,14 @@ static int32_t publish_full_x86(
   fw->pending.valid = false;
   ft_size_result_guard size_guard(fw);
   const uint64_t generation = g_pending_generation;
-  const bool by_index = kind == FT_FULL_INDEX || kind == FT_FULL_RENDER_INDEX || kind == FT_FULL_OUTLINE_INDEX;
-  const bool load_render = kind == FT_FULL_RENDER_CHAR || kind == FT_FULL_RENDER_INDEX;
+  const bool render_lcd_load = kind == FT_FULL_RENDER_FLAGS_CHAR || kind == FT_FULL_RENDER_FLAGS_INDEX;
+  const bool by_index = kind == FT_FULL_INDEX || kind == FT_FULL_RENDER_INDEX || kind == FT_FULL_OUTLINE_INDEX ||
+      kind == FT_FULL_RENDER_FLAGS_INDEX;
+  const bool load_render = kind == FT_FULL_RENDER_CHAR || kind == FT_FULL_RENDER_INDEX || render_lcd_load;
   const bool load_outline = kind == FT_FULL_OUTLINE_CHAR || kind == FT_FULL_OUTLINE_INDEX;
   const bool render_current = kind == FT_FULL_CURRENT || kind == FT_FULL_CURRENT_MODE;
   const bool render_lcd = kind == FT_FULL_CURRENT_MODE;
+  const bool lcd_output = render_lcd || render_lcd_load;
   /* Outline loads never render. Accept only these independent FreeType
    * flags and an explicitly supported hinting target. The old exports use DEFAULT.
    * The previous outline was consumed above, including on invalid input. */
@@ -565,10 +569,14 @@ static int32_t publish_full_x86(
       FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT |
       FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH | FT_LOAD_PEDANTIC | FT_LOAD_VERTICAL_LAYOUT);
   constexpr uint32_t target_mask = 15u << 16;
-  const uint32_t target = (outline_load_flags & target_mask) >> 16;
-  if (load_outline && ((outline_load_flags & ~(allowed_outline_flags | target_mask)) ||
+  const uint32_t target = (load_flags & target_mask) >> 16;
+  if (load_outline && ((load_flags & ~(allowed_outline_flags | target_mask)) ||
       (target != FT_RENDER_MODE_NORMAL && target != FT_RENDER_MODE_MONO &&
        target != FT_RENDER_MODE_LCD && target != FT_RENDER_MODE_LCD_V)))
+    return -KWFEX_GVA_ST_PROT;
+  /* The direct LCD load contract permits only these exact FreeType flags. */
+  if (render_lcd_load && ((target != FT_RENDER_MODE_LCD && target != FT_RENDER_MODE_LCD_V) ||
+      (load_flags & ~(target_mask | FT_LOAD_NO_HINTING)) != (FT_LOAD_RENDER | FT_LOAD_NO_BITMAP)))
     return -KWFEX_GVA_ST_PROT;
   uint64_t expected_bmp_va = 0u;
   uint32_t expected_bmp_bytes = 0u, expected_width = 0u, expected_rows = 0u;
@@ -728,9 +736,9 @@ static int32_t publish_full_x86(
     const uint32_t load_px = (load_render || load_outline) && fw->char_size.active ? fw->char_size.ppem : pixel_size;
     FT_Error ferr = pub_set_size(fw, load_px);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-    /* FT_LOAD_RENDER is the standard load flag. It deliberately permits
-     * embedded bitmaps; do not add FT_LOAD_NO_BITMAP to this path. */
-    const FT_Int32 flags = load_outline ? static_cast<FT_Int32>(outline_load_flags) :
+    /* The legacy render load permits embedded bitmaps. The flagged LCD load
+     * supplies its exact validated flags to the same single FT_Load_* call. */
+    const FT_Int32 flags = (load_outline || render_lcd_load) ? static_cast<FT_Int32>(load_flags) :
         load_render ? FT_LOAD_RENDER : FT_LOAD_NO_BITMAP;
     ferr = by_index ? pub_load_glyph(fw, code_or_index, flags) : pub_load_char(fw, code_or_index, flags);
     if (ferr != 0) {
@@ -750,6 +758,13 @@ static int32_t publish_full_x86(
   if (lmm_arena_va & 15u) return -KWFEX_GVA_ST_OVERFLOW;
 
   const FT_GlyphSlot s = fw->face->glyph;
+  if (render_lcd_load && (generation != g_pending_generation || !s || s->face != fw->face ||
+      fw->face->num_glyphs <= 0 || static_cast<FT_ULong>(s->glyph_index) >= static_cast<FT_ULong>(fw->face->num_glyphs) ||
+      (by_index && s->glyph_index != code_or_index) || s->outline.n_points < 0 || s->outline.n_contours < 0 ||
+      s->outline.n_contours > s->outline.n_points ||
+      (s->outline.n_points && (!s->outline.points || !s->outline.tags)) ||
+      (s->outline.n_contours && !s->outline.contours)))
+    return -KWFEX_GVA_ST_PROT;
   if (load_outline && (generation != g_pending_generation || !s || s->face != fw->face ||
       fw->face->num_glyphs <= 0 || static_cast<FT_ULong>(s->glyph_index) >= static_cast<FT_ULong>(fw->face->num_glyphs) ||
       (by_index && s->glyph_index != code_or_index)))
@@ -761,9 +776,10 @@ static int32_t publish_full_x86(
       (s->outline.n_contours && !s->outline.contours)))
     return -50 - static_cast<int32_t>(FT_Err_Invalid_Glyph_Format);
   if (load_render || render_current) {
-    /* Only the explicit current-slot LCD operation may publish subpixel data. */
+    /* Subpixel data is confined to the explicit LCD operations. */
     if (!s || s->format != FT_GLYPH_FORMAT_BITMAP ||
-        (render_lcd ? !lcd_bitmap_layout(s->bitmap, static_cast<FT_Render_Mode>(render_mode), true) :
+        (lcd_output ? !lcd_bitmap_layout(s->bitmap,
+            static_cast<FT_Render_Mode>(render_lcd_load ? target : render_mode), true) :
          (s->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY || s->bitmap.num_grays != 256 ||
           ((s->bitmap.width || s->bitmap.rows) &&
            (!s->bitmap.width || !s->bitmap.rows || !s->bitmap.buffer ||
@@ -782,9 +798,9 @@ static int32_t publish_full_x86(
    * allocating a buffer. Publish those dimensions, but no bitmap bytes. */
   int32_t rc = load_outline ? 0 : bitmap_output_bytes(&s->bitmap, &bmp_bytes);
   if (rc != 0) return rc;
-  /* Only an owned bitmap produced from the checked current outline may be
+  /* Only an owned bitmap produced by the selected LCD renderer may be
    * sanitized in place. Smooth LCD rendering allocates it and sets this flag. */
-  if (render_lcd && (s != current.slot_identity || s->face != fw->face ||
+  if (lcd_output && ((render_lcd && s != current.slot_identity) || s->face != fw->face ||
       (bmp_bytes && (!s->internal || !(s->internal->flags & FT_GLYPH_OWN_BITMAP)))))
     return -60 - static_cast<int32_t>(FT_Err_Cannot_Render_Glyph);
   if (render_current && (s->bitmap.width != expected_width || s->bitmap.rows != expected_rows ||
@@ -886,6 +902,8 @@ static int32_t publish_full_x86(
   }
   /* Preflight can enter the host. Do not publish an outline invalidated
    * during that call, even if the native slot still has outline format. */
+  if (render_lcd_load && (generation != g_pending_generation || fw->face->glyph != s))
+    return -KWFEX_GVA_ST_PROT;
   if (load_outline && (generation != g_pending_generation || fw->face->glyph != s ||
       !fw->face->size || !size_matches(fw, fw->face->size->metrics.y_ppem)))
     return -KWFEX_GVA_ST_PROT;
@@ -908,7 +926,7 @@ static int32_t publish_full_x86(
     if ((rc = kwfex_tg_write_struct_checked(cnts_va, ol->contours, static_cast<int32_t>(n_cnt * 2u))) != 0) return rc;
   }
   if (bmp_va) {
-    if (render_lcd) {
+    if (lcd_output) {
       /* The checked positive LCD pitch has at most three padding bytes.
        * Clear them in the owned private bitmap before a single publication. */
       const uint32_t pitch = static_cast<uint32_t>(s->bitmap.pitch);
@@ -1044,7 +1062,7 @@ static int32_t publish_full_x86(
 #else
   (void)face_handle; (void)pixel_size; (void)code_or_index; (void)kind;
   (void)lmm_arena_va; (void)lmm_arena_cap; (void)out_face_va_slot; (void)out_slot_va_slot;
-  (void)outline_load_flags; (void)render_mode;
+  (void)load_flags; (void)render_mode;
   return -KWFEX_GVA_ST_UNMAPPED;
 #endif
 }
@@ -1079,6 +1097,24 @@ extern "C" int32_t m2r_publish_render_glyph(
     uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
   return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_RENDER_INDEX, arena_va, arena_cap,
                           out_face_va_slot, out_slot_va_slot);
+}
+
+/* FT_Load_* performs the LCD render itself. These operations never issue a
+ * current-slot credential or seed the character-keyed pending cache. */
+extern "C" int32_t m2r_publish_render_char_flags(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
+    uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot,
+    uint32_t load_flags) {
+  return publish_full_x86(face_handle, pixel_size, char_code, FT_FULL_RENDER_FLAGS_CHAR, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot, load_flags);
+}
+
+extern "C" int32_t m2r_publish_render_glyph_flags(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t glyph_index,
+    uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot,
+    uint32_t load_flags) {
+  return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_RENDER_FLAGS_INDEX, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot, load_flags);
 }
 
 /* FT_LOAD_DEFAULT publishes an unrendered outline. The current-slot operation

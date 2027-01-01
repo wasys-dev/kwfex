@@ -2270,6 +2270,67 @@ if (w64Path) {
       }
       rejectCurrent(nativeA.glyph_index, `${label} consumed slot`);
     }
+
+    /* Direct FT_LOAD_RENDER uses the same load target as the two-step
+     * outline/current path. Offset +76 carries load flags; +20 stays reserved. */
+    const directRenderReq = (op, code, loadFlags, reserved = 0) => {
+      const req = renderReq(op, code, reserved);
+      req.writeUInt32LE(loadFlags, 76);
+      return req;
+    };
+    const invalidDirectCalls = calls(), invalidDirectWrites = w64Writes;
+    const invalidDirectArena = Buffer.from(readFn(freshArena, 65536));
+    const invalidDirectDispatches = dispatch.stats.dispatched;
+    for (const [op, code] of [[KWFEX_FT_OP.RENDER_CHAR, 65], [KWFEX_FT_OP.RENDER_GLYPH, nativeA.glyph_index]]) {
+      for (const flags of [0x30008, 0x30004, 0x2000c, 0x5000c, 0x3000d, 0xffffffff]) {
+        const rejected = dispatch.dispatch(directRenderReq(op, code, flags));
+        ok(!rejected.accepted && rejected.status === 1, `wasm64 direct op ${op} rejects invalid load flags`);
+      }
+      const rejected = dispatch.dispatch(directRenderReq(op, code, 0x3000c, 1));
+      ok(!rejected.accepted && rejected.status === 1, `wasm64 direct op ${op} rejects reserved flags`);
+    }
+    ok(dispatch.stats.dispatched === invalidDirectDispatches && w64Writes === invalidDirectWrites &&
+       calls().every((n, i) => n === invalidDirectCalls[i]) &&
+       Buffer.from(readFn(freshArena, 65536)).equals(invalidDirectArena),
+      "wasm64 invalid direct load flags are rejected before any FreeType call or write");
+    let firstDirectCase = true;
+    for (const mode of [3, 4]) for (const noHinting of [false, true]) {
+      const flags = (mode << 16) | 0x0c | (noHinting ? 2 : 0);
+      const label = `wasm64 ${mode === 3 ? "LCD" : "LCD_V"} ${noHinting ? "unhinted" : "hinted"}`;
+      // Match the load target and hinting in the reference outline. Only this
+      // reference uses op 17 and op 19; each direct op performs one FT load.
+      const outline = outlineReq(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65);
+      outline.writeUInt32LE(flags & ~4, 76); // FT_LOAD_RENDER is supplied by op 19.
+      let before = calls();
+      const loadedOutline = dispatch.dispatch(outline);
+      ok(loadedOutline.accepted && loadedOutline.status === 0 &&
+         calls().every((n, i) => n - before[i] === [firstDirectCase ? 1 : 0, 1, 0, 0, 0, 0][i]),
+        `${label} reference loads one outline`);
+      firstDirectCase = false;
+      before = calls();
+      const current = dispatch.dispatch(currentModeReq(mode));
+      ok(current.accepted && current.status === 0 &&
+         calls().every((n, i) => n - before[i] === [0, 0, 1, 0, 0, 0][i]),
+        `${label} reference renders its current outline once`);
+      const reference = checkSubpixel(mode, label + " reference");
+      for (const [op, code, expectedCalls] of [
+        [KWFEX_FT_OP.RENDER_CHAR, 65, [0, 1, 0, 0, 0, 0]],
+        [KWFEX_FT_OP.RENDER_GLYPH, nativeA.glyph_index, [0, 0, 0, 0, 1, 0]],
+      ]) {
+        before = calls();
+        const direct = dispatch.dispatch(directRenderReq(op, code, flags));
+        ok(direct.accepted && direct.status === 0 &&
+           calls().every((n, i) => n - before[i] === expectedCalls[i]),
+          `${label} op ${op} uses one FT load without a separate render or outline load`);
+        const rendered = checkSubpixel(mode, `${label} op ${op}`);
+        ok(rendered.width === reference.width && rendered.rows === reference.rows && rendered.pitch === reference.pitch &&
+           rendered.left === reference.left && rendered.top === reference.top && rendered.bitmap.equals(reference.bitmap) &&
+           rendered.metrics.equals(reference.metrics) && rendered.advance.equals(reference.advance),
+          `${label} op ${op} matches the two-step pixels and geometry`);
+      }
+    }
+    rejectCurrent(nativeA.glyph_index, "direct render consumed slot");
+
     loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [1, 1, 0, 0, 0, 0], nativeA);
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CHAR, 65)).status === 0, "wasm64 replace outline with op 13");
     rejectCurrent(nativeA.glyph_index, "replaced slot");
