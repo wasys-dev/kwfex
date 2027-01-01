@@ -922,6 +922,8 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
     let codeFlagSetAfter = null;
     let codeDirectWriteHits = null;
     let codeSlowWrites = null;
+    let codeDirectWriteHitsBefore = 0n;
+    let codeSlowWritesBefore = 0n;
     if (phase === 4) {
       const codeFlag = u64(active.layout.code_flag);
       codeBytesBefore = u64(kernel.kwfex_gva_load_u64_v1(cpu, outputVa));
@@ -934,6 +936,8 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
         `real library no-mutation preflight lacks a live code marker: va=0x${outputVa.toString(16)} ` +
         `slot=${codeEntryBefore.slot} tag=0x${codeEntryBefore.tag.toString(16)} ` +
         `entryHex=${codeEntryBefore.entryHex} tlbValid=${codeEntryBefore.valid}`);
+      codeDirectWriteHitsBefore = u64(body.exports.kwfex_inline_stats(1));
+      codeSlowWritesBefore = u64(body.exports.kwfex_inline_stats(3));
     }
     const importsBefore = stats.guestAccessImports;
     const callbacksBefore = stats.tlbBindingCallbacks;
@@ -964,8 +968,10 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       const codeFlag = u64(active.layout.code_flag);
       codeBytesAfter = u64(kernel.kwfex_gva_load_u64_v1(cpu, outputVa));
       codeEntryAfter = inspectWriteTlbEntry(memory, outputVa);
-      codeDirectWriteHits = u64(body.exports.kwfex_inline_stats(1));
-      codeSlowWrites = u64(body.exports.kwfex_inline_stats(3));
+      codeDirectWriteHits = u64(body.exports.kwfex_inline_stats(1)) -
+        codeDirectWriteHitsBefore;
+      codeSlowWrites = u64(body.exports.kwfex_inline_stats(3)) -
+        codeSlowWritesBefore;
       const markedAfter = codeEntryAfter.valid &&
         (codeEntryAfter.tag & codeFlag) !== 0n &&
         (codeEntryAfter.tag & (codeFlag - 1n)) === (outputVa >> 12n);

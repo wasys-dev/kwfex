@@ -151,7 +151,17 @@ int32_t kwfex_real_lib_lto_probe_write(uint64_t output_va, uint32_t bytes)
 {
 	if (bytes == 0u)
 		return -KWFEX_GVA_ST_OVERFLOW;
-	return kwfex_raw_preflight_write_span(output_va, bytes);
+	/* This probe must not fall through to a checked store. Resolve the exact
+	 * one-page write span through the guarded FastMem path; code-marked or
+	 * otherwise unwritable pages return no writable span and remain untouched. */
+	if (bytes > 4096u || (output_va & UINT64_C(4095)) + bytes > 4096u)
+		return -KWFEX_GVA_ST_OVERFLOW;
+	uint64_t backing_offset = 0;
+	const int32_t span = kwfex_raw_page_slice_write_span(
+		output_va, (int32_t)bytes, &backing_offset);
+	if (span != (int32_t)bytes)
+		return -KWFEX_GVA_ST_COW_RO;
+	return KWFEX_GVA_ST_OK;
 }
 #else
 int32_t kwfex_real_lib_lto_native(const uint8_t *source, uint8_t *output,
