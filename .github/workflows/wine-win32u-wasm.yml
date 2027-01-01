@@ -2881,7 +2881,12 @@ jobs:
           from pathlib import Path
           commits = []
           writes = []
+          blend_writes = []
+          blend = None
           for line in Path("evidence/kdf1.log").read_text(errors="replace").splitlines():
+              if "KDF1_LIVE_BLEND_PASS " in line:
+                  assert blend is None
+                  blend = {k: int(v, 16) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_BLEND_PASS ", 1)[1].split())}
               if "KDF1_LIVE_ERROR" in line:
                   raise SystemExit(line)
               if "KDF1_LIVE_COMMIT " in line:
@@ -2893,8 +2898,15 @@ jobs:
                   if len(commits) == 1 and item["phase"] == "pixel" and item["access"] == "write":
                       assert item["requestVa"] == commits[0]["requestVa"]
                       writes.append(item["faultVa"])
-          assert len(commits) == 2 and commits[0] == commits[1] and writes
-          print("KDF1_LIVE_LINUX_PASS commits=2 pixel_write_faults=%d halt=1" % len(writes))
+                  if len(commits) == 3 and item["phase"] == "pixel" and item["access"] == "write":
+                      assert item["requestVa"] == commits[2]["requestVa"]
+                      blend_writes.append(int(item["faultVa"], 16))
+          assert len(commits) == 4 and commits[0] == commits[1] and writes
+          assert commits[2] == commits[3] and blend and blend_writes
+          assert int(commits[2]["requestVa"], 16) == blend["requestVa"]
+          assert blend["dstStart"] < blend["firstUnprivatizedPage"] < blend["dstEnd"]
+          assert all(blend["firstUnprivatizedPage"] <= va < blend["dstEnd"] for va in blend_writes)
+          print("KDF1_LIVE_LINUX_PASS commits=4 pixel_write_faults=%d blend_late_faults=%d halt=1" % (len(writes), len(blend_writes)))
           PY
       - uses: actions/upload-artifact@v4
         if: always()

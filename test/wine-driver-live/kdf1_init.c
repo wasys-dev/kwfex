@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Static x86-64 /init for a live KDF1 BitBlt and fork/COW check. */
+/* Static x86-64 /init for live KDF1 BitBlt and AlphaBlend fork/COW checks. */
 #define _GNU_SOURCE
 #include "kwfex_dibdrv_driver_contract_v1.h"
 
@@ -22,6 +22,8 @@ enum {
     WIDTH = 64, HEIGHT = 64, STRIDE = WIDTH * 4,
     LEFT = 4, TOP = 12, RIGHT = 48, BOTTOM = 56,
     SRCCOPY_ROP = 0x00cc0020,
+    BLEND_ALPHA = 128, BLEND_DST_SEED = 0x123456, BLEND_SRC_SEED = 0xabcdef,
+    WITNESS_OFFSET = SURFACE_PAD + TOP * STRIDE + LEFT * 4,
 };
 
 /* Same CPUID transport as the C2 provider; the argument tag selects KDF1. */
@@ -134,6 +136,145 @@ static int run_copy(const kwfex_dibdrv_drv_req_v1 *req, unsigned char *scratch,
            check_region(src, 0, 0x271828u, "source");
 }
 
+static unsigned char blend_initial_byte(size_t i, uint32_t seed)
+{
+    if (i >= SURFACE_PAD && i < SURFACE_PAD + STRIDE * HEIGHT) {
+        size_t pixel_byte = (i - SURFACE_PAD) % 4;
+        if (pixel_byte == 3) return 255; /* Premultiplied, opaque input. */
+        if (i >= WITNESS_OFFSET && i < WITNESS_OFFSET + 3) {
+            static const unsigned char src_rgb[3] = {32, 128, 224};
+            static const unsigned char dst_rgb[3] = {128, 64, 32};
+            return (seed == BLEND_SRC_SEED ? src_rgb : dst_rgb)[pixel_byte];
+        }
+    }
+    return pattern(i, seed);
+}
+
+static void fill_blend_region(unsigned char *p, uint32_t seed)
+{
+    for (size_t i = 0; i < SURFACE_PAGES * PAGE_BYTES; ++i) p[i] = blend_initial_byte(i, seed);
+}
+
+/* Wine's premultiplied source alpha path rounds each product to /255.
+ * Source alpha is 255, so the effective alpha is BLEND_ALPHA. */
+static unsigned char blend_channel(unsigned char dst, unsigned char src)
+{
+    return (unsigned char)(((unsigned)src * BLEND_ALPHA + 127) / 255 +
+                           ((unsigned)dst * (255 - BLEND_ALPHA) + 127) / 255);
+}
+
+static int check_blend_region(const unsigned char *p, uint32_t seed, int blended, const char *phase)
+{
+    for (size_t i = 0; i < SURFACE_PAGES * PAGE_BYTES; ++i) {
+        unsigned char expected = blend_initial_byte(i, seed);
+        if (blended && i >= SURFACE_PAD && i < SURFACE_PAD + STRIDE * HEIGHT) {
+            size_t offset = i - SURFACE_PAD;
+            size_t y = offset / STRIDE, x_byte = offset % STRIDE;
+            if (y >= TOP && y < BOTTOM && x_byte >= LEFT * 4 && x_byte < RIGHT * 4)
+                expected = blend_channel(expected, blend_initial_byte(i, BLEND_SRC_SEED));
+        }
+        if (p[i] != expected) {
+            fprintf(stderr, "KDF1_LIVE_BLEND_PIXEL_FAIL phase=%s offset=%zu got=%u expected=%u\n",
+                    phase, i, (unsigned)p[i], (unsigned)expected);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static unsigned char blend_request_image[2 * PAGE_BYTES];
+
+static int run_blend(const kwfex_dibdrv_drv_req_v1 *req, unsigned char *scratch,
+                     const unsigned char *dst, const unsigned char *src,
+                     const unsigned char *request_pages, const char *phase)
+{
+    int32_t rc = submit_kdf1(req, scratch);
+    if (rc != 0) {
+        fprintf(stderr, "KDF1_LIVE_BLEND_DISPATCH_FAIL phase=%s status=%d\n", phase, rc);
+        return 0;
+    }
+    if (memcmp(request_pages, blend_request_image, sizeof(blend_request_image)) != 0) {
+        fprintf(stderr, "KDF1_LIVE_BLEND_REQUEST_MUTATED phase=%s\n", phase);
+        return 0;
+    }
+    /* Independent witness on the first output page: 50 60 80 ff once,
+     * versus 38 70 b0 ff if the same pixel were blended twice. */
+    static const unsigned char once[4] = {0x50, 0x60, 0x80, 0xff};
+    if (memcmp(dst + WITNESS_OFFSET, once, sizeof(once)) != 0) {
+        fprintf(stderr, "KDF1_LIVE_BLEND_WITNESS_FAIL phase=%s\n", phase);
+        return 0;
+    }
+    return check_blend_region(dst, BLEND_DST_SEED, 1, phase) &&
+           check_blend_region(src, BLEND_SRC_SEED, 0, "source");
+}
+
+static int exercise_late_blend(unsigned char *scratch)
+{
+    unsigned char *dst = guarded_pages(SURFACE_PAGES, 0);
+    unsigned char *src = guarded_pages(SURFACE_PAGES, 0);
+    unsigned char *request_pages = guarded_pages(2, 0);
+    if (!dst || !src || !request_pages) return 21;
+    fill_blend_region(dst, BLEND_DST_SEED);
+    fill_blend_region(src, BLEND_SRC_SEED);
+
+    kwfex_dibdrv_drv_req_v1 wire = {0};
+    wire.magic = KWFEX_DIBDRV_DRV_MAGIC;
+    wire.version = KWFEX_DIBDRV_DRV_VERSION;
+    wire.op = KWFEX_KDF_OP_ALPHABLEND;
+    wire.dst_va = (uintptr_t)(dst + SURFACE_PAD);
+    wire.src_va = (uintptr_t)(src + SURFACE_PAD);
+    wire.w = WIDTH; wire.h = HEIGHT; wire.stride = STRIDE;
+    wire.l = LEFT; wire.t = TOP; wire.r = RIGHT; wire.b = BOTTOM;
+    wire.const_alpha = BLEND_ALPHA; wire.alpha_fmt = 1; /* AC_SRC_ALPHA */
+    unsigned char *req_bytes = request_pages + PAGE_BYTES - sizeof(wire) / 2;
+    memcpy(req_bytes, &wire, sizeof(wire));
+    memcpy(blend_request_image, request_pages, sizeof(blend_request_image));
+    if (mprotect(src, SURFACE_PAGES * PAGE_BYTES, PROT_READ) != 0 ||
+        mprotect(request_pages, 2 * PAGE_BYTES, PROT_READ) != 0) {
+        perror("KDF1_LIVE_BLEND_readonly");
+        return 22;
+    }
+    const kwfex_dibdrv_drv_req_v1 *req = (const void *)req_bytes;
+    memset(scratch, 0, PAGE_BYTES);
+    /* Establish a nonfaulting reference with the same request. */
+    if (!run_blend(req, scratch, dst, src, request_pages, "direct")) return 23;
+    fill_blend_region(dst, BLEND_DST_SEED);
+    memset(scratch, 0, PAGE_BYTES);
+
+    pid_t child = fork();
+    if (child < 0) { perror("KDF1_LIVE_BLEND_fork"); return 24; }
+    if (child == 0) {
+        if (!check_blend_region(dst, BLEND_DST_SEED, 0, "child-before")) _exit(25);
+        /* Privatize only the page containing the first output pixel. The
+         * remaining output pages stay COW until the driver accesses them. */
+        volatile unsigned char *first = dst + WITNESS_OFFSET;
+        *first = *first;
+        int ok = run_blend(req, scratch, dst, src, request_pages, "child-late-cow");
+        fflush(stderr);
+        _exit(ok ? 0 : 26);
+    }
+    int status;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        perror("KDF1_LIVE_BLEND_waitpid");
+        return 27;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "KDF1_LIVE_BLEND_CHILD_FAIL wait_status=%d\n", status);
+        return 28;
+    }
+    if (!check_blend_region(dst, BLEND_DST_SEED, 0, "parent-after-cow") ||
+        !check_blend_region(src, BLEND_SRC_SEED, 0, "parent-source") ||
+        memcmp(request_pages, blend_request_image, sizeof(blend_request_image)) != 0) return 29;
+    printf("KDF1_LIVE_BLEND_PASS dstStart=0x%llx dstEnd=0x%llx "
+           "firstUnprivatizedPage=0x%llx requestVa=0x%llx\n",
+           (unsigned long long)(uintptr_t)(dst + SURFACE_PAD),
+           (unsigned long long)(uintptr_t)(dst + SURFACE_PAD + STRIDE * HEIGHT),
+           (unsigned long long)(uintptr_t)(dst + PAGE_BYTES),
+           (unsigned long long)(uintptr_t)req);
+    return 0;
+}
+
 int main(void)
 {
     if (sysconf(_SC_PAGESIZE) != PAGE_BYTES) {
@@ -193,6 +334,8 @@ int main(void)
     }
     if (!check_region(dst, 0, 0x314159u, "parent-after-cow") ||
         !check_region(src, 0, 0x271828u, "parent-source")) return 18;
+    int blend_status = exercise_late_blend(scratch);
+    if (blend_status != 0) return blend_status;
     puts("KDF1_LIVE_GUEST_PASS");
     if (fflush(stdout) != 0) { perror("KDF1_LIVE_flush"); return 19; }
     if (reboot(RB_POWER_OFF) != 0) { perror("KDF1_LIVE_reboot"); return 20; }
