@@ -405,8 +405,17 @@ int main(void)
 	if ((!ro_trapped && ro_status == KWFEX_FT_OK) ||
 	    code_trapped || code_status != KWFEX_FT_OK ||
 	    code_after_write != UINT32_C(0x12) ||
-	    ro_mutated != 0u || code_page_bytes_verified == 0u)
+	    ro_mutated != 0u || code_page_bytes_verified == 0u) {
+		fprintf(stderr,
+			"KWFEX_LIVE_C1_GENERIC_SMC_FAIL profile=%s ro_trapped=%d "
+			"ro_status=%u ro_mutated=%u code_trapped=%d code_status=%u "
+			"code_before=%u code_after=%u code_byte9=0x%02x "
+			"code_page_bytes_verified=%u\n",
+			KWFEX_GENERIC_MIT_PROFILE, ro_trapped, ro_status, ro_mutated,
+			code_trapped, code_status, code_before_exec, code_after_write,
+			(unsigned)code[9], code_page_bytes_verified);
 		return 47;
+	}
 	if (munmap(code, (size_t)PAGE_BYTES) != 0 ||
 	    munmap(read_only, (size_t)PAGE_BYTES) != 0)
 		return 52;
