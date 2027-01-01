@@ -354,6 +354,88 @@ done:
     return rc;
 }
 
+/* Distinct top-down 32-bit DIBs have different dimensions and row strides.
+ * Both source rectangles touch the atlas's right and bottom edges. */
+static int run_source_geometry(void) {
+    enum { DW = 96, DH = 80, SW = 72, SH = 64, CW = 24, CH = 20, SX = SW - CW, SY = SH - CH };
+    static const int dest_x[2] = { 70, 8 }, dest_y[2] = { 59, 9 };
+    uint32_t dst_before[DW * DH], src_before[SW * SH];
+    uint32_t *dpx = NULL, *spx = NULL;
+    HDC dst_dc = NULL, src_dc = NULL;
+    HBITMAP dst_bmp = NULL, src_bmp = NULL;
+    HGDIOBJ old_dst = NULL, old_src = NULL;
+    HRGN clip = NULL;
+    const BLENDFUNCTION bf = { AC_SRC_OVER, 0, 128, 0 };
+    int rc = 32;
+    dst_dc = CreateCompatibleDC(NULL);
+    src_dc = CreateCompatibleDC(NULL);
+    if (!dst_dc || !src_dc) goto done;
+    dst_bmp = create_dib32(dst_dc, DW, DH, &dpx);
+    src_bmp = create_dib32(src_dc, SW, SH, &spx);
+    if (!dst_bmp || !src_bmp || !dpx || !spx) goto done;
+    old_dst = SelectObject(dst_dc, dst_bmp);
+    old_src = SelectObject(src_dc, src_bmp);
+    if (!old_dst || old_dst == HGDI_ERROR || !old_src || old_src == HGDI_ERROR) goto done;
+
+    for (int op = 0; op < 2; ++op) {
+        const int l = dest_x[op], t = dest_y[op];
+        const int cl = l + 2, ct = t + 2, cr = l + CW - 2, cb = t + CH - 2;
+        if (!GdiFlush()) goto done;
+        for (int y = 0; y < DH; ++y) for (int x = 0; x < DW; ++x)
+            dpx[y * DW + x] = 0xff000000u | (((x * 7u + y * 3u + 19u) & 255u) << 16) |
+                (((x * 2u + y * 11u + 31u) & 255u) << 8) | ((x ^ (y * 5u)) & 255u);
+        for (int y = 0; y < SH; ++y) for (int x = 0; x < SW; ++x)
+            spx[y * SW + x] = 0xff000000u | (((x * 13u + y * 5u + 47u) & 255u) << 16) |
+                (((x * 3u + y * 7u + 83u) & 255u) << 8) | ((x * 9u + y * 11u + 101u) & 255u);
+        memcpy(dst_before, dpx, sizeof(dst_before));
+        memcpy(src_before, spx, sizeof(src_before));
+        clip = CreateRectRgn(cl, ct, cr, cb);
+        if (!clip || SelectClipRgn(dst_dc, clip) == ERROR) goto done;
+        BOOL ok = op == 0 ? BitBlt(dst_dc, l, t, CW, CH, src_dc, SX, SY, SRCCOPY) :
+            AlphaBlend(dst_dc, l, t, CW, CH, src_dc, SX, SY, CW, CH, bf);
+        if (!ok || !GdiFlush()) goto done;
+        if (memcmp(spx, src_before, sizeof(src_before)) != 0) {
+            fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL source op=%d\n", op);
+            goto done;
+        }
+        int changed = 0;
+        for (int y = 0; y < DH; ++y) for (int x = 0; x < DW; ++x) {
+            const int i = y * DW + x;
+            const int inside = x >= cl && x < cr && y >= ct && y < cb;
+            uint32_t expected = dst_before[i];
+            if (inside) {
+                const uint32_t src = src_before[(SY + y - t) * SW + SX + x - l];
+                expected = op == 0 ? src : blend_constant_128(dst_before[i], src);
+            }
+            if (dpx[i] != expected) {
+                fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL destination op=%d x=%d y=%d\n", op, x, y);
+                goto done;
+            }
+            if (inside && dpx[i] != dst_before[i]) ++changed;
+        }
+        if (!changed) {
+            fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL unchanged op=%d\n", op);
+            goto done;
+        }
+        SelectClipRgn(dst_dc, NULL);
+        DeleteObject(clip);
+        clip = NULL;
+    }
+    rc = 0;
+done:
+    GdiFlush();
+    if (dst_dc && clip) SelectClipRgn(dst_dc, NULL);
+    if (clip) DeleteObject(clip);
+    if (old_dst && old_dst != HGDI_ERROR) SelectObject(dst_dc, old_dst);
+    if (old_src && old_src != HGDI_ERROR) SelectObject(src_dc, old_src);
+    if (dst_bmp) DeleteObject(dst_bmp);
+    if (src_bmp) DeleteObject(src_bmp);
+    if (dst_dc) DeleteDC(dst_dc);
+    if (src_dc) DeleteDC(src_dc);
+    if (rc) fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL\n");
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--init-only") == 0) {
         HDC screen = GetDC(NULL);
@@ -377,6 +459,10 @@ int main(int argc, char **argv) {
             rc = run_source_offset();
             if (rc != 0) return rc;
             printf("KDF1_BLEND_OFFSET_PE_PASS count=2\n");
+            fflush(stdout);
+            rc = run_source_geometry();
+            if (rc != 0) return rc;
+            printf("KDF1_GEOMETRY_PE_PASS count=2\n");
             fflush(stdout);
             break;
         }

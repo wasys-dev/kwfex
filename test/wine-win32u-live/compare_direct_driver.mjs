@@ -46,7 +46,7 @@ function directCounters(arm, stderr) {
   const parsed = counts.map(m => ({ copy: +m[1], self: +m[2], blend: +m[3], pair: +m[4], errors: +m[5] }));
   assert(parsed.every(c => c.errors === 0 && c.blend >= c.pair), arm + " direct errors");
   // Startup can add calls. Require one process to cover the complete PE workload.
-  const main = parsed.find(c => c.copy >= 138 && c.self >= 272 && c.pair >= 136 && c.blend - c.pair >= 410);
+  const main = parsed.find(c => c.copy >= 139 && c.self >= 272 && c.pair >= 136 && c.blend - c.pair >= 411);
   assert(main, arm + " direct path did not cover the PE workload: " + JSON.stringify(parsed));
   return { main, all: parsed, nonPairBlend: main.blend - main.pair };
 }
@@ -69,18 +69,21 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "lin
   const isLinked = arm.startsWith("linked_");
   const isCapture = isLinked || arm.startsWith("capture_");
   assert(Number.isSafeInteger(stats.linkedCalls) && (isLinked
-    ? stats.linkedCalls >= 956 && stats.capturedCalls - stats.linkedCalls >= 136
+    ? stats.linkedCalls >= 958 && stats.capturedCalls - stats.linkedCalls >= 136
     : stats.linkedCalls === 0), arm + " Wasm link coverage " + stats.linkedCalls);
   const isDirect = isCapture || arm.startsWith("direct_");
-  // Two copies and two blends with signed source origins run after all QPC samples.
+  // Offset and atlas cases run after all QPC samples.
   assert.equal((text(arm + "-stdout.txt").match(/^KDF1_SOURCE_OFFSET_PE_PASS count=2\r?$/gm) ?? []).length, 1, arm);
   const offsets = [...stderr.matchAll(/^KDF1_SOURCE_OFFSET_COUNT=(\d+)\r?$/gm)].map(m => Number(m[1]));
   assert.deepEqual(offsets, isDirect ? [2] : [], arm + " offset dispatch");
   assert.equal((text(arm + "-stdout.txt").match(/^KDF1_BLEND_OFFSET_PE_PASS count=2\r?$/gm) ?? []).length, 1, arm);
   const blends = [...stderr.matchAll(/^KDF1_BLEND_OFFSET_COUNT=(\d+)\r?$/gm)].map(m => Number(m[1]));
   assert.deepEqual(blends, isDirect ? [2] : [], arm + " blend offset dispatch");
+  assert.equal((text(arm + "-stdout.txt").match(/^KDF1_GEOMETRY_PE_PASS count=2\r?$/gm) ?? []).length, 1, arm);
+  const geometry = [...stderr.matchAll(/^KDF1_GEOMETRY_COUNT=(\d+)\r?$/gm)].map(m => Number(m[1]));
+  assert.deepEqual(geometry, isDirect ? [2] : [], arm + " independent source dispatch");
   assert(Number.isSafeInteger(stats.capturedCalls) && stats.capturedCalls <= stats.commits &&
-    (isCapture ? stats.capturedCalls >= 1092 : stats.capturedCalls === 0), arm + " Wasm capture coverage " + stats.capturedCalls);
+    (isCapture ? stats.capturedCalls >= 1094 : stats.capturedCalls === 0), arm + " Wasm capture coverage " + stats.capturedCalls);
   console.error("WINE_DRIVER_ROUTE", arm, JSON.stringify({
     kdf1: stats.commits, primitive: stats.primitiveCalls, accepted,
     direct: stderr.match(/Z2_DRIVER_DIRECT_COUNTERS .*/g) ?? [],
@@ -92,11 +95,11 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "lin
     assert.doesNotMatch(stderr, /Z2_DRIVER_DIRECT_COUNTERS/);
   } else {
     // PatBlt enters KDF1 through the M1 provider; the copy and blend operations use the direct layer.
-    assert(stats.commits >= 1092 && Math.max(...accepted) >= 136, arm + " remaining M1 coverage");
+    assert(stats.commits >= 1094 && Math.max(...accepted) >= 136, arm + " remaining M1 coverage");
   }
   evidence[arm] = { kdf1Commits: stats.commits, m1PrimitiveCalls: stats.primitiveCalls, totalCommits: stats.commits + stats.primitiveCalls,
     linkedCalls: stats.linkedCalls, capturedCalls: stats.capturedCalls, sourceOffsetCalls: offsets[0] ?? 0, blendOffsetCalls: blends[0] ?? 0,
-    m1GuestAccepted: accepted, direct: isDirect ? directCounters(arm, stderr) : null };
+    independentSourceCalls: geometry[0] ?? 0, m1GuestAccepted: accepted, direct: isDirect ? directCounters(arm, stderr) : null };
   timings[arm] = samples(arm);
   for (const [key, r] of stock) assert.equal(timings[arm].get(key)?.dst_sha256, r.dst_sha256, arm + " pixels " + key);
 }

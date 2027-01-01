@@ -266,6 +266,10 @@ void kwfex_wine_direct_source_offset_v1(void) {}
 __attribute__((visibility("default")))
 void kwfex_wine_direct_blend_offset_v1(void) {}
 #endif
+#ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY
+__attribute__((visibility("default")))
+void kwfex_wine_direct_geometry_v1(void) {}
+#endif
 
 /* Direct records are supplied by Wine, but still validate the entire batch
  * before accepting it. The primitive adapter retains its original subset. */
@@ -276,10 +280,14 @@ static int kdf1_direct_records_valid(const kwfex_dibdrv_drv_req_v1 *records, uin
     {
         const kwfex_dibdrv_drv_req_v1 *r = records + i;
         int32_t dx = 0, dy = 0;
-        int source_offset = 0;
-        uint64_t span;
+        int32_t sw = r->w, sh = r->h, ss = r->stride;
+        int source_offset = 0, source_geometry = 0;
+        uint64_t dst_span, src_span;
 #ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
         source_offset = r->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET;
+#endif
+#ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY
+        source_geometry = r->flags == KWFEX_KDF_FLAG_SOURCE_GEOMETRY;
 #endif
         if (r->magic != KWFEX_DIBDRV_DRV_MAGIC || r->version != KWFEX_DIBDRV_DRV_VERSION ||
             (r->op != KWFEX_KDF_OP_BITBLT && r->op != KWFEX_KDF_OP_ALPHABLEND) ||
@@ -291,30 +299,47 @@ static int kdf1_direct_records_valid(const kwfex_dibdrv_drv_req_v1 *records, uin
         if (r->op == KWFEX_KDF_OP_BITBLT)
         {
             if (count != 1 || r->rop != 0x00cc0020u || r->const_alpha || r->alpha_fmt ||
-                (r->flags != 0 && r->flags != KWFEX_KDF_FLAG_SELF_COPY && !source_offset)) return 0;
+                (r->flags != 0 && r->flags != KWFEX_KDF_FLAG_SELF_COPY &&
+                 !source_offset && !source_geometry)) return 0;
         }
-        else if ((r->flags && !source_offset) || r->rop || r->alpha_fmt > 1) return 0;
+        else if ((r->flags && !source_offset && !source_geometry) || r->rop || r->alpha_fmt > 1) return 0;
 
-        if (r->flags == KWFEX_KDF_FLAG_SELF_COPY || source_offset)
+        if (source_geometry)
         {
-            if (!source_offset && r->dst_va != r->src_va) return 0;
+            if (!r->reserved[2] || r->reserved[2] > INT32_MAX ||
+                !r->reserved[3] || r->reserved[3] > INT32_MAX ||
+                !r->reserved[4] || r->reserved[4] > INT32_MAX) return 0;
+            sw = (int32_t)r->reserved[2];
+            sh = (int32_t)r->reserved[3];
+            ss = (int32_t)r->reserved[4];
+            if ((ss & 3) || (int64_t)sw * 4 > ss ||
+                (sw == r->w && sh == r->h && ss == r->stride)) return 0;
+        }
+        if (r->flags == KWFEX_KDF_FLAG_SELF_COPY || source_offset || source_geometry)
+        {
+            if (r->flags == KWFEX_KDF_FLAG_SELF_COPY && r->dst_va != r->src_va) return 0;
             memcpy(&dx, &r->reserved[0], sizeof(dx));
             memcpy(&dy, &r->reserved[1], sizeof(dy));
             if ((source_offset && !dx && !dy) || (int64_t)r->l + dx < 0 || (int64_t)r->t + dy < 0 ||
-                (int64_t)r->r + dx > r->w || (int64_t)r->b + dy > r->h) return 0;
+                (int64_t)r->r + dx > sw || (int64_t)r->b + dy > sh) return 0;
         }
-        for (unsigned int j = r->flags == KWFEX_KDF_FLAG_SELF_COPY || source_offset ? 2 : 0; j < 13; ++j)
+        for (unsigned int j = source_geometry ? 5 :
+             r->flags == KWFEX_KDF_FLAG_SELF_COPY || source_offset ? 2 : 0; j < 13; ++j)
             if (r->reserved[j]) return 0;
-        span = (uint64_t)(uint32_t)r->stride * (uint32_t)r->h;
-        if (r->dst_va > UINT64_MAX - span || r->src_va > UINT64_MAX - span) return 0;
-        if (source_offset && span > INT32_MAX) return 0;
+        dst_span = (uint64_t)(uint32_t)r->stride * (uint32_t)r->h;
+        src_span = (uint64_t)(uint32_t)ss * (uint32_t)sh;
+        if (r->dst_va > UINT64_MAX - dst_span || r->src_va > UINT64_MAX - src_span) return 0;
+        if ((source_offset || source_geometry) && (dst_span > INT32_MAX || src_span > INT32_MAX)) return 0;
         if (r->flags != KWFEX_KDF_FLAG_SELF_COPY &&
-            !(r->dst_va + span <= r->src_va || r->src_va + span <= r->dst_va)) return 0;
+            !(r->dst_va + dst_span <= r->src_va || r->src_va + src_span <= r->dst_va)) return 0;
         if (i && (r->op != first->op || r->dst_va != first->dst_va || r->src_va != first->src_va ||
                   r->w != first->w || r->h != first->h || r->stride != first->stride ||
                   r->const_alpha != first->const_alpha || r->alpha_fmt != first->alpha_fmt ||
-                  r->flags != first->flags || r->reserved[0] != first->reserved[0] ||
-                  r->reserved[1] != first->reserved[1])) return 0;
+                  r->flags != first->flags || memcmp(r->reserved, first->reserved, 5 * sizeof(uint32_t)))) return 0;
+        if (source_geometry)
+            for (uint32_t j = 0; j < i; ++j)
+                if (r->l < records[j].r && records[j].l < r->r &&
+                    r->t < records[j].b && records[j].t < r->b) return 0;
     }
     return 1;
 }

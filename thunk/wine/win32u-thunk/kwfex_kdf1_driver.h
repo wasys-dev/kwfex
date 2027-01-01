@@ -13,15 +13,14 @@
 
 #define KWFEX_KDF1_DRIVER_MAX_RECTS 256
 
-/* Restrict the fast path to full, top-down, canonical 8888 DIBs. In
- * particular, rect offsets used by GetImage must be zero and rows must
- * match the stride reconstructed from its BITMAPINFO. */
+/* Restrict the fast path to full, top-down, canonical 8888 DIBs. GetImage
+ * preserves the positive stride in biSizeImage when reconstructing the DIB. */
 static BOOL kwfex_kdf1_driver_surface( const dib_info *dib, uint64_t *base, uint64_t *size )
 {
     if (!dib || !dib->bits.ptr || dib->bits.is_copy || dib->funcs != &funcs_8888 ||
         dib->bit_count != 32 || dib->compression != BI_RGB ||
         dib->width <= 0 || dib->height <= 0 || dib->stride <= 0 || (dib->stride & 3) ||
-        (uint64_t)dib->width * 4 != (uint32_t)dib->stride ||
+        (uint64_t)dib->width * 4 > (uint32_t)dib->stride ||
         dib->rect.left || dib->rect.top || dib->rect.right != dib->width ||
         dib->rect.bottom != dib->height || dib->color_table || dib->color_table_size ||
         dib->red_mask != 0xff0000 || dib->green_mask != 0x00ff00 || dib->blue_mask != 0x0000ff ||
@@ -57,7 +56,7 @@ static int kwfex_kdf1_driver_try( PHYSDEV dst_dev, struct bitblt_coords *dst,
     kwfex_dibdrv_drv_req_v1 pair[2], *records;
     uint64_t dbase, sbase, dsize, ssize;
     int64_t ox, oy;
-    BOOL self;
+    BOOL self, same_geometry;
     int i, j, ret = -1;
 
     if (!dst_dev || !src_dev || !dst || !src || dst_dev->funcs != &dib_driver ||
@@ -72,7 +71,6 @@ static int kwfex_kdf1_driver_try( PHYSDEV dst_dev, struct bitblt_coords *dst,
     sdib = &spdev->dib;
     if (!kwfex_kdf1_driver_surface( ddib, &dbase, &dsize ) ||
         !kwfex_kdf1_driver_surface( sdib, &sbase, &ssize ) ||
-        ddib->width != sdib->width || ddib->height != sdib->height || ddib->stride != sdib->stride ||
         !kwfex_kdf1_driver_rect( &dst->visrect, ddib->width, ddib->height ) ||
         !kwfex_kdf1_driver_rect( &src->visrect, sdib->width, sdib->height )) return -1;
 
@@ -81,20 +79,33 @@ static int kwfex_kdf1_driver_try( PHYSDEV dst_dev, struct bitblt_coords *dst,
     if ((int64_t)dst->visrect.right + ox != src->visrect.right ||
         (int64_t)dst->visrect.bottom + oy != src->visrect.bottom) return -1;
     self = dbase == sbase;
-    if (self ? !!blend : (dbase < sbase + ssize && sbase < dbase + dsize)) return -1;
-    if (!self && (ox || oy))
+    same_geometry = ddib->width == sdib->width && ddib->height == sdib->height && ddib->stride == sdib->stride;
+    if (self ? (!!blend || !same_geometry) : (dbase < sbase + ssize && sbase < dbase + dsize)) return -1;
+    if (!same_geometry)
     {
-#ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
-        /* Wine's distinct-surface GetImage constructs BITMAPINFO using
-         * signed height * stride. The shared Wine TU checks the direct
-         * provider's separate copy and blend capabilities before accepting. */
-        if ((blend ? !kwfex_kdf1_blend_offset_ready() : !kwfex_kdf1_source_offset_ready()) ||
-            dsize > INT32_MAX ||
-            ox < INT32_MIN || ox > INT32_MAX ||
-            oy < INT32_MIN || oy > INT32_MAX) return -1;
+#ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY
+        if (!kwfex_kdf1_geometry_ready() || dsize > INT32_MAX || ssize > INT32_MAX ||
+            ox < INT32_MIN || ox > INT32_MAX || oy < INT32_MIN || oy > INT32_MAX) return -1;
 #else
         return -1;
 #endif
+    }
+    else
+    {
+        /* Preserve the existing packed-row contract for the older flags. */
+        if ((uint64_t)ddib->width * 4 != (uint32_t)ddib->stride) return -1;
+        if (!self && (ox || oy))
+        {
+#ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
+            /* The shared Wine TU checks the provider's copy and blend
+             * capabilities before accepting the operation. */
+            if ((blend ? !kwfex_kdf1_blend_offset_ready() : !kwfex_kdf1_source_offset_ready()) ||
+                dsize > INT32_MAX || ox < INT32_MIN || ox > INT32_MAX ||
+                oy < INT32_MIN || oy > INT32_MAX) return -1;
+#else
+            return -1;
+#endif
+        }
     }
 
     if (!get_clipped_rects( ddib, &dst->visrect, pdev->clip, &clipped )) return -1;
@@ -148,11 +159,22 @@ static int kwfex_kdf1_driver_try( PHYSDEV dst_dev, struct bitblt_coords *dst,
             }
         }
 #ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
-        if (!self && (ox || oy))
+        if (same_geometry && !self && (ox || oy))
         {
             records[i].flags = KWFEX_KDF_FLAG_SOURCE_OFFSET;
             records[i].reserved[0] = (uint32_t)ox;
             records[i].reserved[1] = (uint32_t)oy;
+        }
+#endif
+#ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY
+        if (!same_geometry)
+        {
+            records[i].flags = KWFEX_KDF_FLAG_SOURCE_GEOMETRY;
+            records[i].reserved[0] = (uint32_t)ox;
+            records[i].reserved[1] = (uint32_t)oy;
+            records[i].reserved[2] = (uint32_t)sdib->width;
+            records[i].reserved[3] = (uint32_t)sdib->height;
+            records[i].reserved[4] = (uint32_t)sdib->stride;
         }
 #endif
     }

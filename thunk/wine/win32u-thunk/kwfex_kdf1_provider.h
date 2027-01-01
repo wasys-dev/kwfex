@@ -24,6 +24,10 @@ static unsigned long long kwfex_kdf1_source_offset;
 static unsigned long long kwfex_kdf1_blend_offset;
 static int kwfex_kdf1_has_source_offset, kwfex_kdf1_has_blend_offset;
 #endif
+#ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY
+static unsigned long long kwfex_kdf1_geometry;
+static int kwfex_kdf1_has_geometry;
+#endif
 
 static void kwfex_kdf1_init(void)
 {
@@ -40,6 +44,9 @@ static void kwfex_kdf1_init(void)
      * provider exports this capability. Older providers keep the old route. */
     kwfex_kdf1_has_source_offset = dlsym(handle, "kwfex_wine_direct_source_offset_v1") != NULL;
     kwfex_kdf1_has_blend_offset = dlsym(handle, "kwfex_wine_direct_blend_offset_v1") != NULL;
+#endif
+#ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY
+    kwfex_kdf1_has_geometry = dlsym(handle, "kwfex_wine_direct_geometry_v1") != NULL;
 #endif
     __atomic_store_n(&kwfex_kdf1_enabled, 1, __ATOMIC_RELEASE);
     return;
@@ -71,6 +78,13 @@ static int kwfex_kdf1_blend_offset_ready(void)
 }
 #endif
 
+#ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY
+static int kwfex_kdf1_geometry_ready(void)
+{
+    return kwfex_kdf1_ready() && kwfex_kdf1_has_geometry;
+}
+#endif
+
 /* Once ready, every nonzero result is a failure. The caller must not replay
  * the operation through a stock path, including on a reentrant submission. */
 static int32_t kwfex_kdf1_submit(const kwfex_dibdrv_drv_req_v1 *records, uint32_t count)
@@ -78,6 +92,10 @@ static int32_t kwfex_kdf1_submit(const kwfex_dibdrv_drv_req_v1 *records, uint32_
     int32_t status;
     if (!kwfex_kdf1_ready()) return -1;
     if (records && count) {
+#ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY
+        if (records[0].flags == KWFEX_KDF_FLAG_SOURCE_GEOMETRY)
+            __atomic_add_fetch(&kwfex_kdf1_geometry, 1, __ATOMIC_RELAXED);
+#endif
         if (records[0].op == KWFEX_KDF_OP_BITBLT) {
             if (records[0].flags == KWFEX_KDF_FLAG_SELF_COPY)
                 __atomic_add_fetch(&kwfex_kdf1_self, 1, __ATOMIC_RELAXED);
@@ -124,6 +142,10 @@ static void __attribute__((destructor)) kwfex_kdf1_dump(void)
         if (offsets) fprintf(stderr, "KDF1_SOURCE_OFFSET_COUNT=%llu\n", offsets);
         offsets = __atomic_load_n(&kwfex_kdf1_blend_offset, __ATOMIC_RELAXED);
         if (offsets) fprintf(stderr, "KDF1_BLEND_OFFSET_COUNT=%llu\n", offsets);
+#endif
+#ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY
+        unsigned long long geometry = __atomic_load_n(&kwfex_kdf1_geometry, __ATOMIC_RELAXED);
+        if (geometry) fprintf(stderr, "KDF1_GEOMETRY_COUNT=%llu\n", geometry);
 #endif
     }
 }
