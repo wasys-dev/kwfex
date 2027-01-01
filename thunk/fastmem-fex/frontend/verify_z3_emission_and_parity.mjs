@@ -1567,6 +1567,57 @@ function verifyC1M1Vtable(scalar, simd) {
     if (fault === "cow-ro") host.setWritable(faultPage, false);
     if (fault === "code-flag") host.markCodePage(faultPage);
     const unbind = bindAndPrime(host, instance, fixture);
+    const requestView = new DataView(privateView(instance).buffer,
+      Number(fixture.requestPtr), 192);
+    const requestSnapshot = {
+      magic: requestView.getUint32(0, true),
+      version: requestView.getUint32(4, true),
+      op: requestView.getUint32(8, true),
+      fmt_id: requestView.getUint16(12, true),
+      reserved0: requestView.getUint16(14, true),
+      num_rects: requestView.getUint32(16, true),
+      rects_va: `0x${requestView.getBigUint64(32, true).toString(16)}`,
+      and_mask: requestView.getUint32(40, true),
+      xor_mask: requestView.getUint32(44, true),
+      blend_op: requestView.getUint8(48),
+      blend_flags: requestView.getUint8(49),
+      const_alpha: requestView.getUint8(50),
+      alpha_fmt: requestView.getUint8(51),
+      flags: requestView.getUint32(52, true),
+      dst_bits_va: `0x${requestView.getBigUint64(64, true).toString(16)}`,
+      dst_bit_count: requestView.getUint32(92, true),
+      dst_fmt_id: requestView.getUint16(122, true),
+      dst_reserved: requestView.getUint32(124, true),
+      src_bits_va: `0x${requestView.getBigUint64(128, true).toString(16)}`,
+      src_bit_count: requestView.getUint32(156, true),
+      src_fmt_id: requestView.getUint16(186, true),
+      src_reserved: requestView.getUint32(188, true),
+    };
+    ensure(requestSnapshot.magic === 0x4b504631 &&
+           requestSnapshot.version === 1 && requestSnapshot.op === op &&
+           requestSnapshot.fmt_id === 0 && requestSnapshot.reserved0 === 0 &&
+           requestSnapshot.num_rects > 0 && requestSnapshot.num_rects <= 256 &&
+           requestSnapshot.rects_va !== "0x0" &&
+           requestSnapshot.dst_bit_count === 32 &&
+           requestSnapshot.src_bit_count === 32 &&
+           requestSnapshot.dst_fmt_id === 0 && requestSnapshot.src_fmt_id === 0 &&
+           requestSnapshot.dst_reserved === 0 && requestSnapshot.src_reserved === 0,
+      `KPF1 fixture encoded a rejected header/surface: ${JSON.stringify(requestSnapshot)}`);
+    const guardProbe = instance.exports.kwfex_c1_m1_dispatch_guard_v1;
+    ensure(typeof guardProbe === "function",
+      "KPF1 diagnostic guard export is missing");
+    const guardReason = guardProbe(fixture.requestPtr);
+    const guardNames = {
+      0: "none",
+      10: "magic", 11: "version", 12: "reserved0", 13: "request_fmt_id",
+      14: "dst_fmt_id", 15: "src_fmt_id", 16: "dst_reserved",
+      17: "src_reserved", 18: "flags", 20: "rect_count_cap",
+      21: "missing_rects_va", 31: "solid_dst_bit_count",
+      40: "copy_rect_count", 41: "copy_rop2", 42: "copy_bit_count",
+      50: "blend_fields", 52: "blend_bit_count", 90: "unknown_op",
+    };
+    ensure(guardReason === 0,
+      `KPF1 ${op} request hit unsupported guard ${guardReason}:${guardNames[guardReason] ?? "unclassified"} request=${JSON.stringify(requestSnapshot)}`);
     const before = fixture.output();
     const loadsBefore = host.loadCalls;
     const storesBefore = host.storeCalls;
@@ -1683,7 +1734,8 @@ function verifyC1M1Vtable(scalar, simd) {
     const bindCallDelta = host.bindCalls;
     unbind();
     return { returned, status, firstCalls, firstLoadDelta, firstStoreDelta,
-      afterFirst, retryStatus, retryCalls, bindCallDelta, bytes };
+      afterFirst, retryStatus, retryCalls, bindCallDelta, requestSnapshot,
+      guardReason, bytes };
   };
 
   const successRows = [];
@@ -1807,7 +1859,7 @@ function verifyC1M1Vtable(scalar, simd) {
       ensure(dispatched.returned === 0 && dispatched.status === 0 &&
              dispatched.firstLoadDelta === 0 &&
              dispatched.firstStoreDelta === 0 && dispatched.bindCallDelta === 0,
-        `KPF1 ${variant} ${widthLabel} ${mode.name} dispatch rejected request: op=${mode.op} returned=${dispatched.returned} status=${dispatched.status} load_callbacks=${dispatched.firstLoadDelta} store_callbacks=${dispatched.firstStoreDelta} bind_calls=${dispatched.bindCallDelta}`);
+        `KPF1 ${variant} ${widthLabel} ${mode.name} dispatch rejected request: op=${mode.op} returned=${dispatched.returned} status=${dispatched.status} guard_reason=${dispatched.guardReason} load_callbacks=${dispatched.firstLoadDelta} store_callbacks=${dispatched.firstStoreDelta} bind_calls=${dispatched.bindCallDelta} request=${JSON.stringify(dispatched.requestSnapshot)}`);
       same(expected, dispatched.bytes,
         `KPF1 ${variant} ${widthLabel} ${mode.name} dispatch parity op=${mode.op} returned=${dispatched.returned} status=${dispatched.status} callbacks=${dispatched.firstCalls}`);
       successRows.push({ variant, width: widthLabel,
@@ -1826,7 +1878,7 @@ function verifyC1M1Vtable(scalar, simd) {
       ensure(dispatched.returned === 0 && dispatched.status === 0 &&
              dispatched.firstLoadDelta === 0 &&
              dispatched.firstStoreDelta === 0 && dispatched.bindCallDelta === 0,
-        `KPF1 ${variant} ${widthLabel} copy ${shape} dispatch rejected request: op=2 returned=${dispatched.returned} status=${dispatched.status} load_callbacks=${dispatched.firstLoadDelta} store_callbacks=${dispatched.firstStoreDelta} bind_calls=${dispatched.bindCallDelta}`);
+        `KPF1 ${variant} ${widthLabel} copy ${shape} dispatch rejected request: op=2 returned=${dispatched.returned} status=${dispatched.status} guard_reason=${dispatched.guardReason} load_callbacks=${dispatched.firstLoadDelta} store_callbacks=${dispatched.firstStoreDelta} bind_calls=${dispatched.bindCallDelta} request=${JSON.stringify(dispatched.requestSnapshot)}`);
       same(expected, dispatched.bytes,
         `KPF1 ${variant} ${widthLabel} copy ${shape} dispatch parity op=2 returned=${dispatched.returned} status=${dispatched.status} callbacks=${dispatched.firstCalls}`);
       successRows.push({ variant, width: widthLabel,

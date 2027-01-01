@@ -126,21 +126,47 @@ typedef struct {
   c1_m1_surface_v1 dst, src;
 } c1_m1_request_v1;
 _Static_assert(sizeof(c1_m1_surface_v1) == 64u, "KPF1 surface layout");
+_Static_assert(offsetof(c1_m1_surface_v1, bits_va) == 0u,
+               "KPF1 surface bits_va offset");
+_Static_assert(offsetof(c1_m1_surface_v1, color_table_va) == 8u,
+               "KPF1 surface color_table_va offset");
 _Static_assert(offsetof(c1_m1_surface_v1, width) == 16u,
                "KPF1 surface width offset");
+_Static_assert(offsetof(c1_m1_surface_v1, height) == 20u,
+               "KPF1 surface height offset");
+_Static_assert(offsetof(c1_m1_surface_v1, stride) == 24u,
+               "KPF1 surface stride offset");
 _Static_assert(offsetof(c1_m1_surface_v1, bit_count) == 28u,
                "KPF1 surface bit_count offset");
+_Static_assert(offsetof(c1_m1_surface_v1, compression) == 32u,
+               "KPF1 surface compression offset");
+_Static_assert(offsetof(c1_m1_surface_v1, color_table_size) == 48u,
+               "KPF1 surface color_table_size offset");
 _Static_assert(offsetof(c1_m1_surface_v1, fmt_id) == 58u,
                "KPF1 surface fmt_id offset");
 _Static_assert(sizeof(c1_m1_request_v1) == 192u, "KPF1 request layout");
+_Static_assert(offsetof(c1_m1_request_v1, magic) == 0u, "KPF1 magic offset");
+_Static_assert(offsetof(c1_m1_request_v1, version) == 4u,
+               "KPF1 version offset");
 _Static_assert(offsetof(c1_m1_request_v1, op) == 8u, "KPF1 op offset");
+_Static_assert(offsetof(c1_m1_request_v1, fmt_id) == 12u,
+               "KPF1 fmt_id offset");
+_Static_assert(offsetof(c1_m1_request_v1, reserved0) == 14u,
+               "KPF1 reserved0 offset");
 _Static_assert(offsetof(c1_m1_request_v1, num_rects) == 16u,
                "KPF1 num_rects offset");
+_Static_assert(offsetof(c1_m1_request_v1, offset_x) == 20u,
+               "KPF1 offset_x offset");
+_Static_assert(offsetof(c1_m1_request_v1, offset_y) == 24u,
+               "KPF1 offset_y offset");
+_Static_assert(offsetof(c1_m1_request_v1, rop2) == 28u, "KPF1 rop2 offset");
 _Static_assert(offsetof(c1_m1_request_v1, rects_va) == 32u, "KPF1 rects_va offset");
 _Static_assert(offsetof(c1_m1_request_v1, and_mask) == 40u,
                "KPF1 and_mask offset");
 _Static_assert(offsetof(c1_m1_request_v1, xor_mask) == 44u,
                "KPF1 xor_mask offset");
+_Static_assert(offsetof(c1_m1_request_v1, blend_op) == 48u,
+               "KPF1 blend_op offset");
 _Static_assert(offsetof(c1_m1_request_v1, flags) == 52u, "KPF1 flags offset");
 _Static_assert(offsetof(c1_m1_request_v1, epoch) == 56u, "KPF1 epoch offset");
 _Static_assert(offsetof(c1_m1_request_v1, dst) == 64u, "KPF1 dst offset");
@@ -149,6 +175,49 @@ enum { C1_M1_MAGIC = 0x4b504631u, C1_M1_VERSION = 1u,
        C1_M1_OP_SOLID = 1u, C1_M1_OP_COPY = 2u, C1_M1_OP_BLEND = 3u,
        C1_M1_FMT_8888 = 0u, C1_M1_FLAG_REQUIRE_FLAT = 1u,
        C1_M1_FLAG_OVERLAP = 2u };
+
+/* Read-only KPF1 guard classifier used by CI diagnostics. It mirrors the
+ * dispatcher's unsupported-request branches without changing their status. */
+static int32_t c1_m1_dispatch_guard_reason(const void *request_ptr) {
+  if (!request_ptr) return 1;
+  const c1_m1_request_v1 *request = (const c1_m1_request_v1 *)request_ptr;
+  if (request->magic != C1_M1_MAGIC) return 10;
+  if (request->version != C1_M1_VERSION) return 11;
+  if (request->reserved0 != 0u) return 12;
+  if (request->fmt_id != C1_M1_FMT_8888) return 13;
+  if (request->dst.fmt_id != C1_M1_FMT_8888) return 14;
+  if (request->src.fmt_id != C1_M1_FMT_8888) return 15;
+  if (request->dst.reserved != 0u) return 16;
+  if (request->src.reserved != 0u) return 17;
+  if ((request->flags & ~(C1_M1_FLAG_REQUIRE_FLAT | C1_M1_FLAG_OVERLAP)) != 0u)
+    return 18;
+  if (request->num_rects > C1_M1_MAX_RECTS) return 20;
+  if (request->num_rects != 0u && !request->rects_va) return 21;
+  if (request->op == C1_M1_OP_SOLID) {
+    if (request->dst.bit_count != 32u) return 31;
+    return 0;
+  }
+  if (request->op == C1_M1_OP_COPY) {
+    if (request->num_rects != 1u) return 40;
+    if (request->rop2 != C1_M1_R2_COPYPEN) return 41;
+    if (request->dst.bit_count != 32u || request->src.bit_count != 32u)
+      return 42;
+    return 0;
+  }
+  if (request->op == C1_M1_OP_BLEND) {
+    if (request->blend_op != 0u || request->blend_flags != 0u ||
+        request->alpha_fmt > 1u) return 50;
+    if (request->dst.bit_count != 32u || request->src.bit_count != 32u)
+      return 52;
+    return 0;
+  }
+  return 90;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_m1_dispatch_guard_v1(const void *request_ptr) {
+  return c1_m1_dispatch_guard_reason(request_ptr);
+}
 
 static int add_signed_va(uint64_t base, int64_t delta, uint64_t *result) {
   if (delta >= 0) {
@@ -713,26 +782,13 @@ __attribute__((visibility("default")))
 int32_t kwfex_wine_dib_prim_dispatch_v1(const void *request_ptr,
                                         int32_t *status_out) {
   if (!request_ptr || !status_out) return -1;
+  int32_t guard_reason = c1_m1_dispatch_guard_reason(request_ptr);
+  if (guard_reason != 0) {
+    *status_out = guard_reason == 21 ? -1 : C1_M1_FALLBACK_UNSUPPORTED;
+    return -1;
+  }
   const c1_m1_request_v1 *request = (const c1_m1_request_v1 *)request_ptr;
   int32_t status = C1_M1_FALLBACK_UNSUPPORTED;
-  if (request->magic != C1_M1_MAGIC || request->version != C1_M1_VERSION ||
-      request->reserved0 != 0u || request->fmt_id != C1_M1_FMT_8888 ||
-      request->dst.fmt_id != C1_M1_FMT_8888 ||
-      request->src.fmt_id != C1_M1_FMT_8888 ||
-      request->dst.reserved != 0u || request->src.reserved != 0u ||
-      (request->flags & ~(C1_M1_FLAG_REQUIRE_FLAT | C1_M1_FLAG_OVERLAP)) != 0u) {
-    *status_out = status;
-    return -1;
-  }
-  if (request->num_rects > C1_M1_MAX_RECTS) {
-    *status_out = status;
-    return -1;
-  }
-  if (request->num_rects != 0u && !request->rects_va) {
-    *status_out = -1;
-    return -1;
-  }
-
   RECT rects[C1_M1_MAX_RECTS];
   for (uint32_t i = 0; i < request->num_rects; ++i) {
     rects[i].left = request->rects_va[i].left;

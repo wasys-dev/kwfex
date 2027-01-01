@@ -798,6 +798,7 @@ jobs:
             --export=kwfex_c1_m1_copy_rect_8888 \
             --export=kwfex_c1_m1_blend_rects_8888 \
             --export=kwfex_wine_dib_prim_dispatch_v1 \
+            --export=kwfex_c1_m1_dispatch_guard_v1 \
             "$RUNNER_TEMP/wine-auto-hoist-lowered.o" \
             "$RUNNER_TEMP/wine-preflight-fused.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
@@ -834,6 +835,7 @@ jobs:
             --export=kwfex_c1_m1_copy_rect_8888 \
             --export=kwfex_c1_m1_blend_rects_8888 \
             --export=kwfex_wine_dib_prim_dispatch_v1 \
+            --export=kwfex_c1_m1_dispatch_guard_v1 \
             "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o" \
             "$RUNNER_TEMP/wine-preflight-fused.o" \
             -o "$RUNNER_TEMP/wine-auto-hoist-simd-placeholders.wasm"
@@ -1184,6 +1186,83 @@ jobs:
             "$out/mit-libs-auto-simd-marked.wasm" \
             "$out/mit-reductions-d0-marked.wasm" \
             "$out/mit-reductions-auto-simd-marked.wasm"
+          c1_checkout_commit="$(git rev-parse HEAD)"
+          wine_adapter_sha256="$(sha256sum thunk/fastmem-fex/frontend/extract_wine_primitives_guestva.py | awk '{print $1}')"
+          wine_wrapper_sha256="$(sha256sum "$out/wine-primitives-guestva.c" | awk '{print $1}')"
+          wine_shim_sha256="$(sha256sum thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c | awk '{print $1}')"
+          wine_scalar_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-auto-hoist-lowered.o" | awk '{print $1}')"
+          wine_simd_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o" | awk '{print $1}')"
+          wine_preflight_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-preflight-fused.o" | awk '{print $1}')"
+          jq -n \
+            --slurpfile source "$out/wine-source-provenance.json" \
+            --slurpfile artifact "$out/wine-m1-vtable-artifact-manifest.json" \
+            --arg c1_checkout_commit "$c1_checkout_commit" \
+            --arg wine_adapter_sha256 "$wine_adapter_sha256" \
+            --arg wine_wrapper_sha256 "$wine_wrapper_sha256" \
+            --arg wine_shim_sha256 "$wine_shim_sha256" \
+            --arg wine_scalar_object_sha256 "$wine_scalar_object_sha256" \
+            --arg wine_simd_object_sha256 "$wine_simd_object_sha256" \
+            --arg wine_preflight_object_sha256 "$wine_preflight_object_sha256" \
+            '{
+              schema: "kwfex.c1.wine-m1-provenance.v1",
+              evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+              liveLinuxIntegration: false,
+              c1CheckoutCommit: $c1_checkout_commit,
+              upstreamWine: {
+                repository: $source[0].upstream_repo,
+                commit: $source[0].upstream_commit,
+                sourceFile: $source[0].source_file,
+                sourceSha256: $source[0].source_file_sha256,
+                license: $source[0].upstream_license,
+                pixel_math_changes: $source[0].pixel_math_changes
+              },
+              adaptedBoundary: {
+                generatorFile: "thunk/fastmem-fex/frontend/extract_wine_primitives_guestva.py",
+                generatorSha256: $wine_adapter_sha256,
+                generatedFile: "wine-primitives-guestva.c",
+                generatedSha256: $wine_wrapper_sha256,
+                label: "GuestVA descriptor/pointer boundary and entry wrappers; upstream pixel bodies retained",
+                boundaryChanges: $source[0].boundary_changes,
+                pixel_math_changes: $source[0].pixel_math_changes
+              },
+              c1PreflightShim: {
+                file: "thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c",
+                c1CheckoutCommit: $c1_checkout_commit,
+                sha256: $wine_shim_sha256,
+                label: "C1 KPF1 dispatch and request-wide preflight shim; not upstream Wine"
+              },
+              objects: {
+                scalarWine: { file: "wine-auto-hoist-lowered.o", sha256: $wine_scalar_object_sha256 },
+                simdWine: { file: "wine-auto-hoist-simd-lowered.o", sha256: $wine_simd_object_sha256 },
+                preflightShim: { file: "wine-preflight-fused.o", sha256: $wine_preflight_object_sha256 }
+              },
+              finalWasmSha256: $artifact[0].scalar_control_and_auto_simd,
+              dispatcher: {
+                export: "kwfex_wine_dib_prim_dispatch_v1",
+                diagnosticGuardExport: "kwfex_c1_m1_dispatch_guard_v1",
+                callPaths: {
+                  solid: ["kwfex_wine_dib_prim_dispatch_v1", "kwfex_c1_m1_solid_rects_8888", "kwfex_wine_m1_solid_rects_8888", "solid_rects_32"],
+                  copy: ["kwfex_wine_dib_prim_dispatch_v1", "kwfex_c1_m1_copy_rect_8888", "kwfex_wine_m1_copy_rect_8888", "copy_rect_32"],
+                  blend: ["kwfex_wine_dib_prim_dispatch_v1", "kwfex_c1_m1_blend_rects_8888", "kwfex_wine_m1_blend_rects_8888", "blend_rects_8888"]
+                },
+                requestBytes: 192
+              }
+            }' > "$out/wine-m1-vtable-provenance.json"
+          jq -e '.schema == "kwfex.c1.wine-m1-provenance.v1" and
+                 .liveLinuxIntegration == false and
+                 .upstreamWine.pixel_math_changes == 0 and
+                 .adaptedBoundary.pixel_math_changes == 0 and
+                 (.upstreamWine.sourceSha256 | test("^[0-9a-f]{64}$")) and
+                 (.adaptedBoundary.generatedSha256 | test("^[0-9a-f]{64}$")) and
+                 (.c1PreflightShim.sha256 | test("^[0-9a-f]{64}$")) and
+                 all(.objects[]; .sha256 | test("^[0-9a-f]{64}$")) and
+                 (.finalWasmSha256 | length == 4) and
+                 all(.finalWasmSha256[]; test("^[0-9a-f]{64}$")) and
+                 .dispatcher.export == "kwfex_wine_dib_prim_dispatch_v1" and
+                 .dispatcher.diagnosticGuardExport == "kwfex_c1_m1_dispatch_guard_v1" and
+                 .dispatcher.requestBytes == 192' \
+            "$out/wine-m1-vtable-provenance.json" >/dev/null
+          echo 'KWFEX_C1_M1_PROVENANCE=PASS upstream_wine=verbatim_pixel_bodies pixel_math_changes=0 c1_boundary_adapter=labelled objects=3 final_wasm=4 dispatch_path=recorded'
           for width in up64 up32; do
             wasm-validate --enable-all "$out/mit-libs-auto-simd-mode-d-${width}.wasm"
             wasm2wat --enable-all --generate-names \
@@ -1439,6 +1518,20 @@ jobs:
                           wine-m1-vtable-auto-simd-up32.wasm; do
             test -s "$out/$artifact"
           done
+          test -s "$out/wine-m1-vtable-provenance.json"
+          jq -e '.schema == "kwfex.c1.wine-m1-provenance.v1" and
+                 .liveLinuxIntegration == false and
+                 .upstreamWine.pixel_math_changes == 0 and
+                 (.upstreamWine.sourceSha256 | test("^[0-9a-f]{64}$")) and
+                 (.adaptedBoundary.generatedSha256 | test("^[0-9a-f]{64}$")) and
+                 (.c1PreflightShim.sha256 | test("^[0-9a-f]{64}$")) and
+                 all(.objects[]; .sha256 | test("^[0-9a-f]{64}$")) and
+                 (.finalWasmSha256 | length == 4) and
+                 all(.finalWasmSha256[]; test("^[0-9a-f]{64}$")) and
+                 .dispatcher.export == "kwfex_wine_dib_prim_dispatch_v1" and
+                 .dispatcher.diagnosticGuardExport == "kwfex_c1_m1_dispatch_guard_v1" and
+                 .dispatcher.requestBytes == 192' \
+            "$out/wine-m1-vtable-provenance.json" >/dev/null
           jq -e '.schema == "kwfex.c1.wine-m1-vtable-artifact.v1" and
                  .liveLinuxIntegration == false and
                  .upstreamWine.pixel_math_changes == 0 and
