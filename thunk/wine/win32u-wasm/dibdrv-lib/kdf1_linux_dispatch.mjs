@@ -85,26 +85,31 @@ function intersects(a, n, b, m) {
 function validateBlendBatch(requests, scratch) {
   const first = requests[0];
   const dx = first.offsetX ?? 0, dy = first.offsetY ?? 0;
+  const sw = first.srcWidth ?? first.w, sh = first.srcHeight ?? first.h, ss = first.srcStride ?? first.stride;
   const validClip = (clip) => clip.l >= 0 && clip.t >= 0 && clip.r > clip.l && clip.b > clip.t &&
     clip.r <= first.w && clip.b <= first.h && clip.l + dx >= 0 && clip.t + dy >= 0 &&
-    clip.r + dx <= first.w && clip.b + dy <= first.h;
+    clip.r + dx <= sw && clip.b + dy <= sh;
   if (first.driverOp !== KDF1_OPS.ALPHABLEND || !first.dstVa || !first.srcVa ||
       first.w <= 0 || first.h <= 0 || first.stride <= 0 || (first.stride & 3) !== 0 ||
-      BigInt(first.w) * 4n > BigInt(first.stride) ||
+      BigInt(first.w) * 4n > BigInt(first.stride) || sw <= 0 || sh <= 0 || ss <= 0 || (ss & 3) !== 0 ||
+      BigInt(sw) * 4n > BigInt(ss) ||
       !validClip(first) || first.alphaFormat > 1) {
     throw new InvalidRequest("KDF1_LIVE_BATCH_CONTRACT");
   }
-  const span = BigInt(first.h) * BigInt(first.stride);
-  if (first.dstVa + span > U64_LIMIT || first.srcVa + span > U64_LIMIT ||
-      intersects(first.dstVa, span, first.srcVa, span) ||
-      intersects(scratch, BigInt(SCRATCH_BYTES), first.dstVa, span) ||
-      intersects(scratch, BigInt(SCRATCH_BYTES), first.srcVa, span)) {
+  const dstSpan = BigInt(first.h) * BigInt(first.stride), srcSpan = BigInt(sh) * BigInt(ss);
+  if (first.dstVa + dstSpan >= U64_LIMIT || first.srcVa + srcSpan >= U64_LIMIT ||
+      (first.sourceGeometry && (dstSpan > 0x7fffffffn || srcSpan > 0x7fffffffn)) ||
+      intersects(first.dstVa, dstSpan, first.srcVa, srcSpan) ||
+      intersects(scratch, BigInt(SCRATCH_BYTES), first.dstVa, dstSpan) ||
+      intersects(scratch, BigInt(SCRATCH_BYTES), first.srcVa, srcSpan)) {
     throw new InvalidRequest("KDF1_LIVE_BATCH_SURFACE_RANGE");
   }
   for (let i = 1; i < requests.length; ++i) {
     const clip = requests[i];
     if (BLEND_FIELDS.some((field) => clip[field] !== first[field]) ||
-        clip.sourceOffset !== first.sourceOffset || (clip.offsetX ?? 0) !== dx || (clip.offsetY ?? 0) !== dy ||
+        clip.sourceOffset !== first.sourceOffset || clip.sourceGeometry !== first.sourceGeometry ||
+        (clip.srcWidth ?? clip.w) !== sw || (clip.srcHeight ?? clip.h) !== sh || (clip.srcStride ?? clip.stride) !== ss ||
+        (clip.offsetX ?? 0) !== dx || (clip.offsetY ?? 0) !== dy ||
         !validClip(clip)) {
       throw new InvalidRequest("KDF1_LIVE_BATCH_MISMATCH");
     }
@@ -113,15 +118,17 @@ function validateBlendBatch(requests, scratch) {
 
 function validateBlendPlan(plan, request) {
   const dv = plan.dv;
+  const sw = request.srcWidth ?? request.w, sh = request.srcHeight ?? request.h;
+  const ss = request.srcStride ?? request.stride;
   if (plan.op !== 3 || plan.rects.length === 0 || plan.dst.base !== request.dstVa || !plan.src || plan.src.base !== request.srcVa ||
       plan.dst.width !== request.w || plan.dst.height !== request.h || plan.dst.stride !== request.stride ||
-      plan.src.width !== request.w || plan.src.height !== request.h || plan.src.stride !== request.stride ||
+      plan.src.width !== sw || plan.src.height !== sh || plan.src.stride !== ss ||
       plan.dx !== (request.offsetX ?? 0) || plan.dy !== (request.offsetY ?? 0) ||
       (request.sourceOffset && dv.getUint32(52, true) !== 0) ||
       dv.getUint8(48) !== 0 || dv.getUint8(49) !== 0 ||
       dv.getUint8(50) !== request.constAlpha || dv.getUint8(51) !== request.alphaFormat ||
       plan.rects.some(({ l, t, r, b }) => l < request.l || t < request.t || r > request.r || b > request.b ||
-        l + plan.dx < 0 || t + plan.dy < 0 || r + plan.dx > request.w || b + plan.dy > request.h)) {
+        l + plan.dx < 0 || t + plan.dy < 0 || r + plan.dx > sw || b + plan.dy > sh)) {
     throw new Error("KDF1_LIVE_BATCH_PLAN");
   }
 }
@@ -389,9 +396,11 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
           // The planner checks guest bounds and exact surface identity before
           // authorizing C1. Its private output never becomes a guest pointer.
           const { dstVa, srcVa, stride, h, driverOp } = requestInfo;
-          const length = BigInt(stride) * BigInt(h);
-          if (stride <= 0 || h <= 0 || intersects(scratch, BigInt(SCRATCH_BYTES), dstVa, length) ||
-              (srcVa && intersects(scratch, BigInt(SCRATCH_BYTES), srcVa, length))) {
+          const srcStride = requestInfo.srcStride ?? stride, srcHeight = requestInfo.srcHeight ?? h;
+          const dstLength = BigInt(stride) * BigInt(h), srcLength = BigInt(srcStride) * BigInt(srcHeight);
+          if (stride <= 0 || h <= 0 || srcStride <= 0 || srcHeight <= 0 ||
+              intersects(scratch, BigInt(SCRATCH_BYTES), dstVa, dstLength) ||
+              (srcVa && intersects(scratch, BigInt(SCRATCH_BYTES), srcVa, srcLength))) {
             throw new InvalidRequest("KDF1_LINK_SURFACE");
           }
           requireClean(ctx);
@@ -414,6 +423,7 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
               driverOp, dstWidth: requestInfo.w, dstHeight: requestInfo.h,
               constAlpha: blend ? requestInfo.constAlpha : null, alphaFormat: blend ? requestInfo.alphaFormat : null,
               selfCopy: requestInfo.selfCopy === true, sourceOffset: requestInfo.sourceOffset === true,
+              ...(requestInfo.sourceGeometry ? { sourceGeometry: true, srcWidth: requestInfo.srcWidth, srcHeight, srcStride } : {}),
               offsetX: requestInfo.offsetX ?? 0, offsetY: requestInfo.offsetY ?? 0,
             });
           }
@@ -488,6 +498,9 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
           constAlpha: blend ? constAlpha : null, alphaFormat: blend ? alphaFormat : null,
           selfCopy: requestInfo.selfCopy === true,
           sourceOffset: requestInfo.sourceOffset === true,
+          ...(requestInfo.sourceGeometry ? {
+            sourceGeometry: true, srcWidth: requestInfo.srcWidth, srcHeight: requestInfo.srcHeight, srcStride: requestInfo.srcStride,
+          } : {}),
           offsetX: requestInfo.offsetX ?? 0, offsetY: requestInfo.offsetY ?? 0,
         });
       }

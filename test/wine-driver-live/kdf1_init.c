@@ -598,10 +598,16 @@ static unsigned char offset_dst_original[SURFACE_PAGES * PAGE_BYTES];
 
 static int exercise_source_offset(unsigned char *scratch)
 {
-    for (int direction = 0; direction < 4; ++direction) {
-        const int blend = direction >= 2;
-        const int32_t dx = (direction & 1) ? -4 : 4;
-        const int32_t dy = blend ? -dx : dx;
+    /* The final two cases use a smaller source. The copied rectangle
+     * reaches its right edge; the blend reaches both right and bottom. */
+    for (int direction = 0; direction < 6; ++direction) {
+        const int geometry = direction >= 4;
+        const int blend = direction == 2 || direction == 3 || direction == 5;
+        const int32_t dx = geometry ? (blend ? -4 : 0) : ((direction & 1) ? -4 : 4);
+        const int32_t dy = geometry ? dx : (blend ? -dx : dx);
+        const int src_width = geometry ? (blend ? 56 : 60) : WIDTH;
+        const int src_height = geometry ? (blend ? 56 : 61) : HEIGHT;
+        const int src_stride = 4 * src_width;
         unsigned char *dst = guarded_pages(SURFACE_PAGES, 0);
         unsigned char *src = guarded_pages(SURFACE_PAGES, 0);
         unsigned char *request_pages = guarded_pages(2, 0);
@@ -621,7 +627,7 @@ static int exercise_source_offset(unsigned char *scratch)
         wire.magic = KWFEX_DIBDRV_DRV_MAGIC;
         wire.version = KWFEX_DIBDRV_DRV_VERSION;
         wire.op = blend ? KWFEX_KDF_OP_ALPHABLEND : KWFEX_KDF_OP_BITBLT;
-        wire.flags = KWFEX_KDF_FLAG_SOURCE_OFFSET;
+        wire.flags = geometry ? KWFEX_KDF_FLAG_SOURCE_GEOMETRY : KWFEX_KDF_FLAG_SOURCE_OFFSET;
         wire.dst_va = (uintptr_t)(dst + SURFACE_PAD);
         wire.src_va = (uintptr_t)(src + SURFACE_PAD);
         wire.w = WIDTH; wire.h = HEIGHT; wire.stride = STRIDE;
@@ -630,6 +636,11 @@ static int exercise_source_offset(unsigned char *scratch)
         else wire.rop = SRCCOPY_ROP;
         wire.reserved[0] = (uint32_t)dx;
         wire.reserved[1] = (uint32_t)dy;
+        if (geometry) {
+            wire.reserved[2] = src_width;
+            wire.reserved[3] = src_height;
+            wire.reserved[4] = src_stride;
+        }
         unsigned char *req_bytes = request_pages + PAGE_BYTES - sizeof(wire) / 2;
         memcpy(req_bytes, &wire, sizeof(wire));
         memcpy(request_image, request_pages, sizeof(request_image));
@@ -653,7 +664,7 @@ static int exercise_source_offset(unsigned char *scratch)
                 int offset = (int)(i - SURFACE_PAD);
                 int y = offset / STRIDE, x_byte = offset % STRIDE;
                 if (y >= SELF_TOP && y < SELF_BOTTOM && x_byte >= SELF_LEFT * 4 && x_byte < SELF_RIGHT * 4) {
-                    size_t from = (size_t)(SURFACE_PAD + (y + dy) * STRIDE + x_byte + dx * 4);
+                    size_t from = (size_t)(SURFACE_PAD + (y + dy) * src_stride + x_byte + dx * 4);
                     expected = blend ? (unsigned char)((offset_src_original[from] * BLEND_ALPHA +
                         (unsigned)expected * (255 - BLEND_ALPHA) + 127) / 255) : offset_src_original[from];
                     if ((x_byte & 3) == 3 && memcmp(dst + i - 3, offset_dst_original + i - 3, 4)) ++changed;
@@ -669,7 +680,11 @@ static int exercise_source_offset(unsigned char *scratch)
             fprintf(stderr, "KDF1_LIVE_SOURCE_OFFSET_WITNESS_FAIL dx=%d dy=%d\n", dx, dy);
             return 54;
         }
-        printf("KDF1_LIVE_SOURCE_OFFSET_PASS dx=%d dy=%d changed=%zu\n", dx, dy, changed);
+        printf("KDF1_LIVE_SOURCE_OFFSET_PASS dx=%d dy=%d changed=%zu srcWidth=%d srcHeight=%d srcStride=%d\n",
+               dx, dy, changed, src_width, src_height, src_stride);
+        if (munmap(dst - PAGE_BYTES, (SURFACE_PAGES + 2) * PAGE_BYTES) ||
+            munmap(src - PAGE_BYTES, (SURFACE_PAGES + 2) * PAGE_BYTES) ||
+            munmap(request_pages - PAGE_BYTES, 4 * PAGE_BYTES)) return 55;
     }
     return 0;
 }

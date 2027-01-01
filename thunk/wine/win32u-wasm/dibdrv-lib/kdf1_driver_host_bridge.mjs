@@ -19,6 +19,7 @@ export const KPF1_BYTES = 192;
 export const KDF1_GUEST_READ_FAULT = 3;
 export const KDF1_FLAG_SELF_COPY = 1;
 export const KDF1_FLAG_SOURCE_OFFSET = 2;
+export const KDF1_FLAG_SOURCE_GEOMETRY = 4;
 const CAPTURE_STRIDE = KPF1_BYTES + 256 * 16;
 
 export const DRIVER_PROVENANCE = "compiled_upstream_wine11_dibdrv_6_tus";
@@ -76,26 +77,31 @@ function validKdf1(dv, flags = dv.getUint32(12, true)) {
     for (let i = 74; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
     return true;
   }
-  const blend = flags === KDF1_FLAG_SOURCE_OFFSET && op === KDF1_OPS.ALPHABLEND;
-  if ((flags !== KDF1_FLAG_SELF_COPY && flags !== KDF1_FLAG_SOURCE_OFFSET) ||
+  const geometry = flags === KDF1_FLAG_SOURCE_GEOMETRY;
+  const blend = flags !== KDF1_FLAG_SELF_COPY && op === KDF1_OPS.ALPHABLEND;
+  if ((flags !== KDF1_FLAG_SELF_COPY && flags !== KDF1_FLAG_SOURCE_OFFSET && !geometry) ||
       (!blend && op !== KDF1_OPS.BITBLT) ||
       dv.getUint32(60, true) !== (blend ? 0 : 0x00cc0020) || dv.getUint32(64, true) !== 0 ||
       dv.getUint32(68, true) !== 0 || (blend ? dv.getUint8(73) > 1 : dv.getUint16(72, true) !== 0) ||
       dv.getUint16(74, true) !== 0) return false;
-  for (let i = 84; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
+  for (let i = geometry ? 96 : 84; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
   const dst = dv.getBigUint64(16, true), src = dv.getBigUint64(24, true);
   const w = dv.getInt32(32, true), h = dv.getInt32(36, true), stride = dv.getInt32(40, true);
   const l = dv.getInt32(44, true), t = dv.getInt32(48, true);
   const r = dv.getInt32(52, true), b = dv.getInt32(56, true);
   const dx = dv.getInt32(76, true), dy = dv.getInt32(80, true);
+  const sw = geometry ? dv.getInt32(84, true) : w, sh = geometry ? dv.getInt32(88, true) : h;
+  const ss = geometry ? dv.getInt32(92, true) : stride;
   if (!dst || !src || w <= 0 || h <= 0 || stride <= 0 || (stride & 3) !== 0 ||
-      w * 4 > stride ||
+      w * 4 > stride || sw <= 0 || sh <= 0 || ss <= 0 || (ss & 3) !== 0 || sw * 4 > ss ||
+      (geometry && sw === w && sh === h && ss === stride) ||
       l < 0 || t < 0 || r <= l || b <= t || r > w || b > h ||
-      l + dx < 0 || t + dy < 0 || r + dx > w || b + dy > h) return false;
-  const span = BigInt(h) * BigInt(stride), limit = 1n << 64n;
-  if (dst + span >= limit || src + span >= limit) return false;
+      l + dx < 0 || t + dy < 0 || r + dx > sw || b + dy > sh) return false;
+  const dstSpan = BigInt(h) * BigInt(stride), srcSpan = BigInt(sh) * BigInt(ss), limit = 1n << 64n;
+  if (dst + dstSpan >= limit || src + srcSpan >= limit) return false;
   if (flags === KDF1_FLAG_SELF_COPY) return dst === src;
-  return span <= 0x7fffffffn && (dx !== 0 || dy !== 0) && (dst + span <= src || src + span <= dst);
+  return dstSpan <= 0x7fffffffn && srcSpan <= 0x7fffffffn && (geometry || dx !== 0 || dy !== 0) &&
+    (dst + dstSpan <= src || src + srcSpan <= dst);
 }
 
 function decodeKdf1Fields(dv, op, flags) {
@@ -105,11 +111,17 @@ function decodeKdf1Fields(dv, op, flags) {
     l: dv.getInt32(44, true), t: dv.getInt32(48, true), r: dv.getInt32(52, true), b: dv.getInt32(56, true),
     constAlpha: dv.getUint8(72), alphaFormat: dv.getUint8(73),
   };
-  if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET) {
+  if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET || flags === KDF1_FLAG_SOURCE_GEOMETRY) {
     if (flags === KDF1_FLAG_SELF_COPY) request.selfCopy = true;
     else request.sourceOffset = true;
     request.offsetX = dv.getInt32(76, true);
     request.offsetY = dv.getInt32(80, true);
+    if (flags === KDF1_FLAG_SOURCE_GEOMETRY) {
+      request.sourceGeometry = true;
+      request.srcWidth = dv.getInt32(84, true);
+      request.srcHeight = dv.getInt32(88, true);
+      request.srcStride = dv.getInt32(92, true);
+    }
   }
   return request;
 }
@@ -152,7 +164,7 @@ function encodeKdf1(req) {
   dv.setUint8(72, (req.constAlpha || 0) & 0xff);
   dv.setUint8(73, (req.alphaFmt || 0) & 0xff);
   const flags = dv.getUint32(12, true);
-  if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET) {
+  if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET || flags === KDF1_FLAG_SOURCE_GEOMETRY) {
     const x = req.offsetX ?? 0, y = req.offsetY ?? 0;
     if (!Number.isInteger(x) || x < -0x80000000 || x > 0x7fffffff ||
         !Number.isInteger(y) || y < -0x80000000 || y > 0x7fffffff) {
@@ -160,6 +172,13 @@ function encodeKdf1(req) {
     }
     dv.setInt32(76, x, true);
     dv.setInt32(80, y, true);
+    if (flags === KDF1_FLAG_SOURCE_GEOMETRY) {
+      for (const [offset, value] of [[84, req.srcWidth], [88, req.srcHeight], [92, req.srcStride]]) {
+        if (!Number.isInteger(value) || value <= 0 || value > 0x7fffffff)
+          throw new RangeError("KDF1_SOURCE_GEOMETRY_RANGE");
+        dv.setInt32(offset, value, true);
+      }
+    }
   }
   return bytes;
 }
@@ -170,12 +189,13 @@ function ropUsesSource(rop) {
   return (truth & 0x33) !== ((truth >>> 2) & 0x33);
 }
 
-function matchesSurface(dv, off, current) {
-  return dv.getInt32(off + 16, true) === current.w &&
-    dv.getInt32(off + 20, true) === current.h &&
-    dv.getInt32(off + 24, true) === current.stride &&
+function matchesSurface(dv, off, current, source = false) {
+  return dv.getInt32(off + 16, true) === (source ? current.srcWidth ?? current.w : current.w) &&
+    dv.getInt32(off + 20, true) === (source ? current.srcHeight ?? current.h : current.h) &&
+    dv.getInt32(off + 24, true) === (source ? current.srcStride ?? current.stride : current.stride) &&
     dv.getUint32(off + 28, true) === 32 &&
-    dv.getUint16(off + 58, true) === 0;
+    dv.getUint16(off + 58, true) === 0 &&
+    (current.srcWidth === undefined || (allZero(dv, off + 32, off + 58) && allZero(dv, off + 60, off + 64)));
 }
 
 function allZero(dv, start, end) {
@@ -365,12 +385,17 @@ export function createKdf1DriverBridge({
       rop: dv.getUint32(60, true),
     };
     const flags = dv.getUint32(12, true);
-    if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET) {
+    if (flags === KDF1_FLAG_SOURCE_GEOMETRY) {
+      current.srcWidth = dv.getInt32(84, true);
+      current.srcHeight = dv.getInt32(88, true);
+      current.srcStride = dv.getInt32(92, true);
+    }
+    if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET || flags === KDF1_FLAG_SOURCE_GEOMETRY) {
       current.planCheck = {
         l: dv.getInt32(44, true), t: dv.getInt32(48, true),
         r: dv.getInt32(52, true), b: dv.getInt32(56, true),
         offsetX: dv.getInt32(76, true), offsetY: dv.getInt32(80, true),
-        sourceOffset: flags === KDF1_FLAG_SOURCE_OFFSET,
+        sourceOffset: flags !== KDF1_FLAG_SELF_COPY,
         blend: current.op === KDF1_OPS.ALPHABLEND,
         constAlpha: dv.getUint8(72), alphaFormat: dv.getUint8(73),
         plan: null, invalid: false,
@@ -432,7 +457,7 @@ export function createKdf1DriverBridge({
     if (dstVa !== current.dstVa || rdv.getBigUint64(72, true) !== 0n ||
         rdv.getBigUint64(32, true) !== 0n || rdv.getBigUint64(136, true) !== 0n ||
         (solid ? srcVa !== 0n : srcVa !== current.srcVa)) return reject(true);
-    if (!matchesSurface(rdv, 64, current) || (!solid && !matchesSurface(rdv, 128, current)) ||
+    if (!matchesSurface(rdv, 64, current) || (!solid && !matchesSurface(rdv, 128, current, true)) ||
         (solid && !allZero(rdv, 128, 192))) return reject();
     const rcs = mem.slice(rcOff, rcOff + n * 16);
     if (current.planCheck) {
@@ -507,11 +532,17 @@ export function createKdf1DriverBridge({
         requestInfo.driverOp = op;
         requestInfo.constAlpha = dv.getUint8(72);
         requestInfo.alphaFormat = dv.getUint8(73);
-        if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET) {
+        if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET || flags === KDF1_FLAG_SOURCE_GEOMETRY) {
           if (flags === KDF1_FLAG_SELF_COPY) requestInfo.selfCopy = true;
           else requestInfo.sourceOffset = true;
           requestInfo.offsetX = dv.getInt32(76, true);
           requestInfo.offsetY = dv.getInt32(80, true);
+          if (flags === KDF1_FLAG_SOURCE_GEOMETRY) {
+            requestInfo.sourceGeometry = true;
+            requestInfo.srcWidth = dv.getInt32(84, true);
+            requestInfo.srcHeight = dv.getInt32(88, true);
+            requestInfo.srcStride = dv.getInt32(92, true);
+          }
         }
       }
       // Bind only the exact validated wire values. No view of Wasm memory is

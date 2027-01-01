@@ -838,12 +838,15 @@ int32_t kwfex_drv_bitblt_overlap_lmm(
     int32_t dx, int32_t dy, int32_t sx, int32_t sy,
     int32_t bw, int32_t bh, uint32_t rop);
 
-/* Decode exclusive 1:1 surface offsets. All coordinate sums and complete
- * surface ranges are checked before passing coordinates to Wine. */
+typedef struct { int32_t w, h, stride; } drv_surface_geometry;
+
+/* Decode exclusive 1:1 surface offsets and geometry. Check both complete
+ * surface ranges before passing coordinates to Wine. */
 static int drv_decode_surface_offset(const kwfex_dibdrv_drv_req_v1 *req,
-                                     int32_t *dx, int32_t *dy) {
+                                     int32_t *dx, int32_t *dy, drv_surface_geometry *src) {
   if ((req->flags != KWFEX_KDF_FLAG_SELF_COPY &&
-       req->flags != KWFEX_KDF_FLAG_SOURCE_OFFSET) ||
+       req->flags != KWFEX_KDF_FLAG_SOURCE_OFFSET &&
+       req->flags != KWFEX_KDF_FLAG_SOURCE_GEOMETRY) ||
       req->pen_colorref || req->brush_colorref || req->reserved0 ||
       !req->dst_va || !req->src_va ||
       req->w <= 0 || req->h <= 0 || req->stride <= 0 || (req->stride & 3) ||
@@ -853,9 +856,24 @@ static int drv_decode_surface_offset(const kwfex_dibdrv_drv_req_v1 *req,
   if (req->op == KWFEX_KDF_OP_BITBLT) {
     if (req->rop != UINT32_C(0x00cc0020) || req->const_alpha || req->alpha_fmt) return 0;
   } else if (req->op != KWFEX_KDF_OP_ALPHABLEND ||
-             req->flags != KWFEX_KDF_FLAG_SOURCE_OFFSET || req->rop || req->alpha_fmt > 1u)
+             req->flags == KWFEX_KDF_FLAG_SELF_COPY || req->rop || req->alpha_fmt > 1u)
     return 0;
-  for (unsigned int i = 2; i < 13; ++i)
+  unsigned int first_reserved = 2;
+  src->w = req->w;
+  src->h = req->h;
+  src->stride = req->stride;
+  if (req->flags == KWFEX_KDF_FLAG_SOURCE_GEOMETRY) {
+    if (!req->reserved[2] || req->reserved[2] > INT32_MAX ||
+        !req->reserved[3] || req->reserved[3] > INT32_MAX ||
+        !req->reserved[4] || req->reserved[4] > INT32_MAX) return 0;
+    src->w = (int32_t)req->reserved[2];
+    src->h = (int32_t)req->reserved[3];
+    src->stride = (int32_t)req->reserved[4];
+    if ((src->stride & 3) || (int64_t)src->w * 4 > src->stride ||
+        (src->w == req->w && src->h == req->h && src->stride == req->stride)) return 0;
+    first_reserved = 5;
+  }
+  for (unsigned int i = first_reserved; i < 13; ++i)
     if (req->reserved[i]) return 0;
   /* Preserve the two's-complement representation without narrowing an
    * unsigned value to a signed value. */
@@ -863,15 +881,16 @@ static int drv_decode_surface_offset(const kwfex_dibdrv_drv_req_v1 *req,
   memcpy(dy, &req->reserved[1], sizeof(*dy));
   int64_t sl = (int64_t)req->l + *dx, st = (int64_t)req->t + *dy;
   int64_t sr = (int64_t)req->r + *dx, sb = (int64_t)req->b + *dy;
-  uint64_t span = (uint64_t)(uint32_t)req->stride * (uint32_t)req->h;
-  if (sl < 0 || st < 0 || sr > req->w || sb > req->h ||
-      req->dst_va > UINT64_MAX - span || req->src_va > UINT64_MAX - span) return 0;
+  uint64_t dst_span = (uint64_t)(uint32_t)req->stride * (uint32_t)req->h;
+  uint64_t src_span = (uint64_t)(uint32_t)src->stride * (uint32_t)src->h;
+  if (sl < 0 || st < 0 || sr > src->w || sb > src->h ||
+      req->dst_va > UINT64_MAX - dst_span || req->src_va > UINT64_MAX - src_span) return 0;
   if (req->flags == KWFEX_KDF_FLAG_SELF_COPY) return req->dst_va == req->src_va;
   /* The distinct-surface Wine path builds a BITMAPINFO using signed
    * height * stride for both GetImage and AlphaBlend. Keep it in range. */
-  if (span > INT32_MAX) return 0;
-  return (*dx || *dy) && (req->dst_va + span <= req->src_va ||
-                         req->src_va + span <= req->dst_va);
+  if (dst_span > INT32_MAX || src_span > INT32_MAX ||
+      (req->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET && !*dx && !*dy)) return 0;
+  return req->dst_va + dst_span <= req->src_va || req->src_va + src_span <= req->dst_va;
 }
 
 /* Phase 2 KDF1 (128 B) driver-level dispatch entrypoint: routes all 6 ops
@@ -887,8 +906,10 @@ int32_t kwfex_drv_dispatch_kdf1_lmm(const kwfex_dibdrv_drv_req_v1 *req) {
     return KWFEX_DIB_ST_EINVAL;
   }
   int32_t dx = 0, dy = 0;
-  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY || req->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET) {
-    if (!drv_decode_surface_offset(req, &dx, &dy)) return KWFEX_DIB_ST_EINVAL;
+  drv_surface_geometry src_geom = { req->w, req->h, req->stride };
+  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY || req->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET ||
+      req->flags == KWFEX_KDF_FLAG_SOURCE_GEOMETRY) {
+    if (!drv_decode_surface_offset(req, &dx, &dy, &src_geom)) return KWFEX_DIB_ST_EINVAL;
   } else if (req->flags) return KWFEX_DIB_ST_EINVAL;
   if (req->flags == KWFEX_KDF_FLAG_SELF_COPY) {
     return kwfex_drv_bitblt_overlap_lmm(req->dst_va, req->w, req->h, req->stride,
@@ -906,7 +927,8 @@ int32_t kwfex_drv_dispatch_kdf1_lmm(const kwfex_dibdrv_drv_req_v1 *req) {
   g_lmm_step = (int32_t)req->op;
 
   init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, (uint8_t *)(uintptr_t)req->dst_va, req->w, req->h, req->stride);
-  init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, (uint8_t *)(uintptr_t)req->src_va, req->w, req->h, req->stride);
+  init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, (uint8_t *)(uintptr_t)req->src_va,
+                  src_geom.w, src_geom.h, src_geom.stride);
   /* Override ONLY dst vtable: keep src->funcs == &funcs_8888 for Wine bitblt.c:836 BI_RGB! */
   g_dst_pdev.dib.funcs = &g_lmm_funcs_8888;
   g_dst_attr.map_mode = MM_TEXT;
@@ -989,9 +1011,11 @@ static int drv_capture_supported(const kwfex_dibdrv_drv_req_v1 *req) {
       req->r > req->w || req->b > req->h || req->reserved0) return 0;
   uint64_t span = (uint64_t)(uint32_t)req->stride * (uint32_t)req->h;
   if (req->dst_va > UINT64_MAX - span) return 0;
-  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY || req->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET) {
+  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY || req->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET ||
+      req->flags == KWFEX_KDF_FLAG_SOURCE_GEOMETRY) {
     int32_t dx, dy;
-    return drv_decode_surface_offset(req, &dx, &dy);
+    drv_surface_geometry src;
+    return drv_decode_surface_offset(req, &dx, &dy, &src);
   }
   if (req->flags) return 0;
   if (req->op == KWFEX_KDF_OP_PATBLT) return 1;
@@ -1001,17 +1025,25 @@ static int drv_capture_supported(const kwfex_dibdrv_drv_req_v1 *req) {
   return req->src_va && req->src_va <= UINT64_MAX - span;
 }
 
-static int drv_captured_alpha_offset_matches(const kwfex_dibdrv_drv_req_v1 *req,
-                                             const drv_capture_record_v1 *out) {
+static int drv_captured_source_matches(const kwfex_dibdrv_drv_req_v1 *req,
+                                        const drv_capture_record_v1 *out) {
   int32_t dx, dy;
-  if (!drv_decode_surface_offset(req, &dx, &dy)) return 0;
+  drv_surface_geometry src;
+  if (!drv_decode_surface_offset(req, &dx, &dy, &src)) return 0;
   const kwfex_dibdrv_prim_req_v1 *q = &out->req;
   const RECT *r = &out->rects[0];
-  return q->op == KWFEX_DIB_OP_BLEND_RECTS && q->num_rects == 1u &&
-         q->offset_x == dx && q->offset_y == dy && !q->blend_op && !q->blend_flags &&
-         q->const_alpha == req->const_alpha && q->alpha_fmt == req->alpha_fmt &&
-         q->dst.bits_va == req->dst_va && q->src.bits_va == req->src_va &&
-         r->left == req->l && r->top == req->t && r->right == req->r && r->bottom == req->b;
+  if (q->num_rects != 1u || q->offset_x != dx || q->offset_y != dy ||
+      q->dst.bits_va != req->dst_va || q->dst.width != req->w ||
+      q->dst.height != req->h || q->dst.stride != req->stride ||
+      q->src.bits_va != req->src_va || q->src.width != src.w ||
+      q->src.height != src.h || q->src.stride != src.stride ||
+      r->left != req->l || r->top != req->t || r->right != req->r || r->bottom != req->b)
+    return 0;
+  if (req->op == KWFEX_KDF_OP_ALPHABLEND)
+    return q->op == KWFEX_DIB_OP_BLEND_RECTS && !q->rop2 && !q->blend_op && !q->blend_flags &&
+           q->const_alpha == req->const_alpha && q->alpha_fmt == req->alpha_fmt;
+  return q->op == KWFEX_DIB_OP_COPY_RECT && q->rop2 == R2_COPYPEN &&
+         !q->blend_op && !q->blend_flags && !q->const_alpha && !q->alpha_fmt;
 }
 
 /* Capture one or two validated KDF1 requests through the original Wine
@@ -1043,9 +1075,10 @@ int32_t kwfex_drv_capture_kdf1(uint32_t count) {
     g_capture_emitted = 0;
     rc = kwfex_drv_dispatch_kdf1_lmm(&g_capture_inputs[i]);
     if (rc == KWFEX_DIB_ST_OK && g_capture_emitted &&
-        g_capture_inputs[i].flags == KWFEX_KDF_FLAG_SOURCE_OFFSET &&
-        g_capture_inputs[i].op == KWFEX_KDF_OP_ALPHABLEND &&
-        !drv_captured_alpha_offset_matches(&g_capture_inputs[i], &g_capture_outputs[i]))
+        (g_capture_inputs[i].flags == KWFEX_KDF_FLAG_SOURCE_GEOMETRY ||
+         (g_capture_inputs[i].flags == KWFEX_KDF_FLAG_SOURCE_OFFSET &&
+          g_capture_inputs[i].op == KWFEX_KDF_OP_ALPHABLEND)) &&
+        !drv_captured_source_matches(&g_capture_inputs[i], &g_capture_outputs[i]))
       rc = KWFEX_DIB_ST_EINVAL;
     if (rc != KWFEX_DIB_ST_OK || !g_capture_emitted || g_lmm_commits != 1u) {
       if (rc == KWFEX_DIB_ST_OK) rc = KWFEX_DIB_ST_EINVAL;
@@ -1066,13 +1099,17 @@ int32_t kwfex_drv_capture_kdf1(uint32_t count) {
 /* The direct Wasm route accepts only the canonical single-rectangle subset.
  * Validate the entire wire record before publishing a captured plan. */
 static int drv_single_request_valid(const kwfex_dibdrv_drv_req_v1 *req,
-                                    int32_t *dx, int32_t *dy) {
+                                    int32_t *dx, int32_t *dy, drv_surface_geometry *src) {
   *dx = *dy = 0;
+  src->w = req->w;
+  src->h = req->h;
+  src->stride = req->stride;
   if (!drv_capture_supported(req) || req->reserved0) return 0;
   unsigned int first_reserved = 0;
-  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY || req->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET) {
-    first_reserved = 2;
-    if (!drv_decode_surface_offset(req, dx, dy)) return 0;
+  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY || req->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET ||
+      req->flags == KWFEX_KDF_FLAG_SOURCE_GEOMETRY) {
+    first_reserved = req->flags == KWFEX_KDF_FLAG_SOURCE_GEOMETRY ? 5 : 2;
+    if (!drv_decode_surface_offset(req, dx, dy, src)) return 0;
   }
   for (unsigned int i = first_reserved; i < 13; ++i)
     if (req->reserved[i]) return 0;
@@ -1084,28 +1121,30 @@ static int drv_single_request_valid(const kwfex_dibdrv_drv_req_v1 *req,
 
   if (req->pen_colorref || req->brush_colorref) return 0;
   if (req->op == KWFEX_KDF_OP_ALPHABLEND) {
-    if ((req->flags && req->flags != KWFEX_KDF_FLAG_SOURCE_OFFSET) ||
+    if ((req->flags && req->flags != KWFEX_KDF_FLAG_SOURCE_OFFSET &&
+         req->flags != KWFEX_KDF_FLAG_SOURCE_GEOMETRY) ||
         req->rop || req->alpha_fmt > 1u) return 0;
   } else {
     if ((req->op != KWFEX_KDF_OP_BITBLT && req->op != KWFEX_KDF_OP_STRETCHBLT) ||
         req->rop != UINT32_C(0x00cc0020) || req->const_alpha || req->alpha_fmt) return 0;
   }
 
-  uint64_t span = (uint64_t)(uint32_t)req->stride * (uint32_t)req->h;
-  if (!req->src_va || req->src_va > UINT64_MAX - span) return 0;
-  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY || req->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET)
+  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY || req->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET ||
+      req->flags == KWFEX_KDF_FLAG_SOURCE_GEOMETRY)
     return 1; /* Complete range and flag checks were performed above. */
   if (req->flags) return 0;
+  uint64_t span = (uint64_t)(uint32_t)req->stride * (uint32_t)req->h;
+  if (!req->src_va || req->src_va > UINT64_MAX - span) return 0;
   /* A non-self plan must have disjoint surface ranges. */
   return req->dst_va + span <= req->src_va || req->src_va + span <= req->dst_va;
 }
 
 static void drv_single_surface(kwfex_dibdrv_surface_va_v1 *surface, uint64_t va,
-                               const kwfex_dibdrv_drv_req_v1 *req) {
+                               drv_surface_geometry geom) {
   surface->bits_va = va;
-  surface->width = req->w;
-  surface->height = req->h;
-  surface->stride = req->stride;
+  surface->width = geom.w;
+  surface->height = geom.h;
+  surface->stride = geom.stride;
   surface->bit_count = 32u;
   surface->fmt_id = KWFEX_DIB_FMT_8888;
 }
@@ -1117,9 +1156,10 @@ __attribute__((visibility("default")))
 int32_t kwfex_drv_plan_single(void) {
   if (g_capture_slot >= 0) return KWFEX_DIB_ST_EINVAL;
   const kwfex_dibdrv_drv_req_v1 *req = &g_capture_inputs[0];
+  drv_surface_geometry dst_geom = { req->w, req->h, req->stride }, src_geom;
   int32_t dx, dy;
   int32_t rc = KWFEX_DIB_ST_EINVAL;
-  if (!drv_single_request_valid(req, &dx, &dy)) goto fail;
+  if (!drv_single_request_valid(req, &dx, &dy, &src_geom)) goto fail;
   rc = kwfex_drv_capture_kdf1(1u);
   if (rc != KWFEX_DIB_ST_OK) goto fail;
 
@@ -1132,13 +1172,13 @@ int32_t kwfex_drv_plan_single(void) {
   expected.version = KWFEX_DIBDRV_PRIM_VERSION;
   expected.fmt_id = KWFEX_DIB_FMT_8888;
   expected.num_rects = 1u;
-  drv_single_surface(&expected.dst, req->dst_va, req);
+  drv_single_surface(&expected.dst, req->dst_va, dst_geom);
   if (req->op == KWFEX_KDF_OP_PATBLT) {
     expected.op = KWFEX_DIB_OP_SOLID_RECTS;
     /* Use Wine's existing COLORREF conversion for the metadata comparison. */
     expected.xor_mask = funcs_8888.colorref_to_pixel(&g_dst_pdev.dib, req->brush_colorref);
   } else {
-    drv_single_surface(&expected.src, req->src_va, req);
+    drv_single_surface(&expected.src, req->src_va, src_geom);
     if (req->op == KWFEX_KDF_OP_ALPHABLEND) {
       expected.op = KWFEX_DIB_OP_BLEND_RECTS;
       expected.offset_x = dx;
