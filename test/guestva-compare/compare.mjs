@@ -26,6 +26,7 @@ const z2LiveWineDir = args.has("--z2-live-wine-dir") ? resolve(args.get("--z2-li
 const z2VtableM1Dir = args.has("--z2-vtable-m1-dir") ? resolve(args.get("--z2-vtable-m1-dir")) : null;
 const z2VtableC1Dir = args.has("--z2-vtable-c1-dir") ? resolve(args.get("--z2-vtable-c1-dir")) : null;
 const z2GeVtableM1Dir = args.has("--z2-ge-vtable-m1-dir") ? resolve(args.get("--z2-ge-vtable-m1-dir")) : null;
+const z2GeC1Dir = args.has("--z2-ge-vtable-c1-dir") ? resolve(args.get("--z2-ge-vtable-c1-dir")) : null;
 const z2CheckedBackingDir = args.has("--z2-checked-backing-dir") ? resolve(args.get("--z2-checked-backing-dir"))
 	: args.has("--z2-directional-dir") ? resolve(args.get("--z2-directional-dir")) : null;
 const z2UpProbeDir = args.has("--z2-up-probe-dir") ? resolve(args.get("--z2-up-probe-dir")) : null;
@@ -3387,6 +3388,99 @@ function parseZ2GeLiveVtableM1(root) {
 	};
 }
 
+// GE uses its own matched guest and timings; Wine 11 timings are never pooled here.
+function parseZ2GeC1(root) {
+	const label = "Z2 GE-Proton C1";
+	const file = name => findUniqueArtifactFile(root, name, label);
+	const json = name => parseJson(file(name)), text = name => readText(file(name));
+	const require = (ok, detail) => { if (!ok) throw new Error(label + ": " + detail); };
+	const summary = json("ge-proton-vtable-m1-summary.json");
+	require(summary.schema === "z2.abi10.ge_proton_vtable_m1.summary.v1" && summary.runtime === "GE-Proton11-20" &&
+		summary.geCommit === "328521370a8b98e5771add055d36ce598b2e3f41" &&
+		summary.wineCommit === "1d4d61c60193012ae453001e4fe90708e13cbd49" &&
+		summary.stagingCommit === "6cc805ea57132eeaf44764e9213823c9b8d0d300" && summary.zeroBitbltPatch === true &&
+		summary.cases === 14, "runtime identity");
+	const checkedSource = Z2_CHECKED_BACKING.checkedBackingSource, upSource = Z2_UP_PROBE.upSource;
+	const source = summary.c1WriteProbeSource, up = summary.c1CheckedVsReadReuse?.source;
+	require(source?.runId === checkedSource.runId && source.artifact === checkedSource.artifact && source.sha256 === checkedSource.sha256 &&
+		up?.runId === upSource.runId && up.ref === upSource.mergeRef && up.sha256 === upSource.sha256 &&
+		checkedSource.sha256 !== upSource.sha256, "C1 source pins");
+	const arms = [
+		["stock", "ge_v_stock", null, null],
+		["manual", "ge_v_m1_vtable", "manual_simd_v128", "73044ac20ab1591b9b6e022546edf90b7d814b3a8627af99b8c28c974f052eb2"],
+		["h3", "ge_v_m1_upstream_h3", "h3_mem1_bridge_arithmetic", "6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab"],
+		["checked", "ge_v_m1_upstream_c1", "llvm_auto_simd_upstream_primitives_c", checkedSource.sha256],
+		["readReuse", "ge_v_m1_upstream_c1_read_reuse", "llvm_auto_simd_upstream_primitives_c", upSource.sha256],
+	];
+	const ops = ["vtable_solid_rects_32", "vtable_copy_rect_32_disjoint", "vtable_copy_rect_32_overlap",
+		"vtable_blend_rects_8888_sca220", "vtable_blend_rects_8888_af255", "vtable_blend_rects_8888_af200", "vtable_blend_rects_8888_clipped_2rect"];
+	const keys = ops.flatMap(op => [64, 256].map(n => op + "/" + n + "x" + n));
+	const slots = { solid_rects: 136, copy_rect_disjoint: 136, copy_rect_overlap: 272, blend_rects: 680 };
+	const median = a => { const v = [...a].sort((x, y) => x - y); return (v[1] + v[2]) / 2; };
+	const data = {}, halts = {}, safety = {};
+	for (const [name, arm, cls, sha] of arms) {
+		const output = text(arm + "-stdout.txt"), map = new Map();
+		require(text(arm + "-startup-stdout.txt").includes("Z2_VTABLE_M1_INIT_ONLY=PASS"), arm + " startup");
+		require(/^Z2_VTABLE_M1_PROBE_PASS cases=14 iters=64\r?$/m.test(output), arm + " pass");
+		for (const m of output.matchAll(/^Z2_VTABLE_M1_RESULT (\{.*\})$/gm)) {
+			const r = JSON.parse(m[1]), key = r.op + "/" + r.w + "x" + r.h;
+			require(keys.includes(key) && !map.has(key) && shaPattern.test(r.dst_sha256 ?? "") && r.warmup === 4 && r.rounds === 4 &&
+				r.round_iters === 16 && r.iters === 64 && r.ok_count === 64 && Array.isArray(r.samples) && r.samples.length === 4 &&
+				r.samples.every(x => Number.isFinite(x) && x > 0) && Number.isFinite(r.qpc_ms) && r.qpc_ms > 0 &&
+				Math.abs(4 * median(r.samples) - r.qpc_ms) <= 0.00031, arm + " sample " + key);
+			map.set(key, r);
+		}
+		require(map.size === 14, arm + " incomplete");
+		const exit = json(arm + "-exit.json");
+		require(cleanHaltTuple(exit), arm + " halt");
+		halts[name] = exit; data[name] = map;
+		if (!cls) continue;
+		const stats = json(arm + "-stats.json"), cow = json(arm + "-cow-stats.json");
+		for (const s of [json(arm + "-startup-stats.json"), stats, cow]) {
+			require(s.moduleSha256 === sha && s.implementationClass === cls && s.x86FallbackCalls === 0 &&
+				(s.preAcceptUnsupportedCalls ?? 0) === 0 && (s.postAcceptFaultCalls ?? 0) === 0, arm + " module/fallback");
+			if (name === "checked" || name === "readReuse") require(s.wasmFile === "wine-m1-vtable-auto-simd-up64-wp.wasm", arm + " wasm file");
+		}
+		require(stats.liveWineModeDAccepted === true && stats.pageSliceStatsStatus === "observed" &&
+			stats.copyAccounting?.pixelStagingBytes === 0 && Object.entries(slots).every(([k, v]) => stats.slotCommits?.[k] === v) &&
+			stats.copyRectSizes?.["64x64"] === 68 && stats.copyRectSizes?.["256x256"] === 68, arm + " commits");
+		const lines = text(arm + "-stderr.txt").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? [];
+		const counts = lines.map(l => l.match(/^Z2_VTABLE_M1_GUEST_COUNTERS accepted=(\d+) stock_x86=0 pre_accept_fb=0 post_accept_err=0\r?$/));
+		require(counts.length && counts.every(Boolean) && Math.max(...counts.map(m => Number(m[1]))) >= 1088, arm + " guest fallback");
+		const trace = cow.faultTrace ?? [], f = trace.findIndex(e => e.event === "multi_rect_preflight_fault"), fault = trace[f];
+		const c = trace.findIndex((e, i) => i > f && e.event === "same_rip_restart_commit" && e.cpuPtr === fault?.cpuPtr &&
+			e.reqVa === fault?.reqVa && e.op === fault?.op && e.numRects === fault?.numRects);
+		require(/^code=0\r?\nZ2_LIVE_VTABLE_M1_COW_FORK_PASS=1 multi_rect_single_blend=1 parent_intact=1\r?$/m.test(text(arm + "-cow-probe.log")) &&
+			cow.pageFaultUnwinds >= 4 && cow.sameRipRestarts >= 4 && cow.multiRectPreflightFaults === 1 && cow.copyAccounting?.pixelStagingBytes === 0 &&
+			f >= 0 && fault?.faultRect === 1 && fault.numRects === 2 && c > f, arm + " ordered COW");
+		if (name === "checked" || name === "readReuse") require(cow.hostOverhead?.writeProbeCalls > 0, arm + " COW write probe");
+		safety[name] = { accepted: Math.max(...counts.map(m => Number(m[1]))), faultIdx: f, commitIdx: c, copyExecution: stats.copyExecution };
+	}
+	const rows = keys.map(key => {
+		const [op, size] = key.split("/"), r = Object.fromEntries(arms.map(([name]) => [name, data[name].get(key)]));
+		require(arms.every(([name]) => r[name].dst_sha256 === r.stock.dst_sha256), "pixel parity " + key);
+		const ratio = r.checked.qpc_ms / r.readReuse.qpc_ms;
+		return { op, size, sha256: r.stock.dst_sha256, qpcMs: Object.fromEntries(arms.map(([name]) => [name, r[name].qpc_ms])),
+			samplesMs: Object.fromEntries(arms.map(([name]) => [name, r[name].samples])),
+			checkedVsStock: r.stock.qpc_ms / r.checked.qpc_ms, readReuseVsStock: r.stock.qpc_ms / r.readReuse.qpc_ms,
+			readReuseVsChecked: ratio, readReuseSlower: ratio < 1 };
+	});
+	for (const [kind, sizes, commits] of [["disjoint", ["64x64", "256x256"], 68], ["overlap", ["60x60", "252x252"], 136]]) {
+		const before = safety.checked.copyExecution[kind], after = safety.readReuse.copyExecution[kind];
+		require(before.total.commits === 2 * commits && after.total.commits === 2 * commits, kind + " total");
+		for (const size of sizes) {
+			const b = before.bySize[size], a = after.bySize[size];
+			require(b?.commits === commits && a?.commits === commits && a.dispatchCalls >= commits && b.dispatchCalls >= commits &&
+				a.dispatchesWithoutStats === 0 && a.logicalBytesPerPlane === b.logicalBytesPerPlane, kind + "/" + size);
+		}
+	}
+	const banner = text("summary-banner.txt").split(/\r?\n/).filter(l => l.startsWith("Z2_GE_PROTON11_20_VTABLE_M1=PASS"));
+	require(banner.length === 1 && /\barms=5\/5\b/.test(banner[0]) && /\bvm_halts=5\/5\b/.test(banner[0]), "five-arm banner");
+	return { status: "verified", runtime: "GE-Proton11-20", sources: { checkedSource, upSource }, halts, safety, rows,
+		scope: "GE only; four batches of 16 after four warmups. Ratios use guest QPC times; counters describe safety and traffic, not speed. Stock arithmetic fastmem is unproven.",
+		copyRows: rows.filter(r => r.op.includes("copy_rect")), slowdowns: rows.filter(r => r.readReuseSlower) };
+}
+
 // Optional repeat evidence is read from the guest outputs, never the producer report.
 function parseZ2RowRepeats(root) {
 	const require = (ok, message) => { if (!ok) throw new Error("Z2 repeats: " + message); };
@@ -3420,7 +3514,7 @@ function parseZ2RowRepeats(root) {
 	const slots = { solid_rects: 136, copy_rect_disjoint: 136, copy_rect_overlap: 272, blend_rects: 680 };
 	const arms = {};
 	for (const [label, arm, sha] of [["up", "v_m1_upstream_c1_up", Z2_UP_PROBE.upSource.sha256],
-		["rows", "v_m1_upstream_c1_rows", "b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23"]]) {
+		["rows", "v_m1_upstream_c1_rows", "28ce2c7eeac78215cd8dfd647faf8157c8eb3e96d64658871193bae1f8b43456"]]) {
 		const exit = halt(arm), rounds = [], counters = [];
 		for (let i = 1; i <= 4; ++i) {
 			const stem = i === 1 ? arm : arm + "-repeat-" + i, records = results(stem), s = json(stem + "-stats.json");
@@ -6446,6 +6540,7 @@ for (const row of z2UpProbe.rows) {
 		up: row.upQpcMs, speedup: row.upSpeedupVsCheckedBacking, slower: row.upSlowerThanCheckedBacking }));
 }
 const z2GeLiveVtableM1 = parseZ2GeLiveVtableM1(z2GeVtableM1Dir);
+const z2GeC1 = z2GeC1Dir ? parseZ2GeC1(z2GeC1Dir) : null;
 const z2WineMultiOp = z2MultiOpDir ? parseZ2WineMultiOp(z2MultiOpDir) : null;
 const z2WineMultiOpIntermediate = z2MultiOpIntermediateDir
 	? parseZ2WineMultiOp(z2MultiOpIntermediateDir, Z2_WINE_MULTIOP_INTERMEDIATE) : null;
@@ -6539,6 +6634,7 @@ const report = {
 	z2UpProbe,
 	z2RowRepeats,
 	z2GeLiveVtableM1,
+	z2GeC1,
 	z2WineMultiOp,
 	z2WineMultiOpIntermediate,
 	z2WineMultiOpReference,
