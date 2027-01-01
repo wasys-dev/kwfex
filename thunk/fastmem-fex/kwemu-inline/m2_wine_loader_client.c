@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
 /* Exercise the pinned Wine FreeType symbol requirements with a real dlopen.
  * This is a requirements probe, not a copy of Wine's loader. */
 #include <ft2build.h>
@@ -46,7 +47,7 @@ static void *resolve(void *handle, const char *name)
 	return symbol;
 }
 
-static int exercise(void *handle, struct round_result *result)
+static int exercise(void *handle, struct round_result *result, int leave_live)
 {
 	void *symbols[M2_SYMBOL_COUNT];
 	for (size_t i = 0; i < M2_SYMBOL_COUNT; ++i)
@@ -103,21 +104,32 @@ static int exercise(void *handle, struct round_result *result)
 		}
 	if (result->ink) rc = 0;
 done:
+	/* Match Wine's unload pattern: leave both objects live for dlclose.
+	 * Only the thunk arm can establish that its destructor releases them. */
+	if (!rc && leave_live) return 0;
 	if (face && pFT_Done_Face(face)) rc = 1;
 	if (library && pFT_Done_FreeType(library)) rc = 1;
 	return rc;
 }
 
+static int same_result(const struct round_result *a, const struct round_result *b)
+{
+	return a->major == b->major && a->minor == b->minor && a->patch == b->patch &&
+	       a->winfnt_error == b->winfnt_error && a->ink == b->ink && a->hash == b->hash;
+}
+
 int main(void)
 {
-	struct round_result results[2] = {{0}};
-	for (unsigned i = 0; i < 2; ++i) {
+	struct round_result results[3] = {{0}};
+	unsigned explicit_rounds = 0, live_faces = 0, unload_checks = 0;
+	for (unsigned i = 0; i < 3; ++i) {
+		int leave_live = i == 1;
 		void *handle = dlopen("libfreetype.so.6", RTLD_NOW | RTLD_LOCAL);
 		if (!handle) {
 			fprintf(stderr, "KWFEX_FT_LOADER: dlopen: %s\n", dlerror());
 			return 1;
 		}
-		int rc = exercise(handle, &results[i]);
+		int rc = exercise(handle, &results[i], leave_live);
 		if (dlclose(handle)) {
 			fprintf(stderr, "KWFEX_FT_LOADER: dlclose: %s\n", dlerror());
 			rc = 1;
@@ -126,15 +138,27 @@ int main(void)
 			fprintf(stderr, "KWFEX_FT_LOADER: round %u failed\n", i + 1);
 			return 1;
 		}
+		/* A successful dlclose alone does not prove the DSO was unloaded. */
+		void *still_loaded = dlopen("libfreetype.so.6", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+		if (still_loaded) {
+			dlclose(still_loaded);
+			fprintf(stderr, "KWFEX_FT_LOADER: DSO remained loaded after round %u\n", i + 1);
+			return 1;
+		}
+		(void)dlerror();
+		++unload_checks;
+		if (leave_live) ++live_faces;
+		else ++explicit_rounds;
+		if (i && !same_result(&results[0], &results[i])) {
+			fprintf(stderr, "KWFEX_FT_LOADER: rounds differ\n");
+			return 1;
+		}
 	}
-	const struct round_result *a = &results[0], *b = &results[1];
-	if (a->major != b->major || a->minor != b->minor || a->patch != b->patch ||
-	    a->winfnt_error != b->winfnt_error || a->ink != b->ink || a->hash != b->hash) {
-		fprintf(stderr, "KWFEX_FT_LOADER: rounds differ\n");
-		return 1;
-	}
-	printf("KWFEX_FT_LOADER {\"symbols\":%u,\"rounds\":2,\"winFntError\":%d,"
+	const struct round_result *a = &results[0];
+	printf("KWFEX_FT_LOADER {\"symbols\":%u,\"rounds\":3,\"explicitRounds\":%u,"
+	       "\"liveFaceAtDlclose\":%u,\"unloadChecks\":%u,\"winFntError\":%d,"
 	       "\"ink\":%zu,\"pixelHash\":\"%016" PRIx64 "\"}\n",
-	       (unsigned)M2_SYMBOL_COUNT, (int)a->winfnt_error, a->ink, a->hash);
+	       (unsigned)M2_SYMBOL_COUNT, explicit_rounds, live_faces, unload_checks,
+	       (int)a->winfnt_error, a->ink, a->hash);
 	return 0;
 }

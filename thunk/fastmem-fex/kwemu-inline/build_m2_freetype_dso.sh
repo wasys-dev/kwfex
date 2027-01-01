@@ -62,7 +62,7 @@ for unit in ftcalc fttrigon ftoutln; do
 done
 gcc "${common[@]}" -Wall -Wextra -Werror -I "$mm" \
   -ffunction-sections -fdata-sections -Wl,--gc-sections \
-  -DM2_FT_FILE_CLIENT=1 -DM2_FT_SINGLE_PUBLISH=1 \
+  -DM2_FT_FILE_CLIENT=1 -DM2_FT_SINGLE_PUBLISH=1 -DM2_FT_DSO_UNLOAD=1 \
   -Wl,-Bsymbolic-functions -Wl,--version-script="$here/m2_freetype_exports.map" \
   "$here"/m2_freetype_{live_guest,file,x86_load}.c \
   "$out/thunk/ftcalc.o" "$out/thunk/fttrigon.o" "$out/thunk/ftoutln.o" \

@@ -1155,6 +1155,9 @@ struct m2_x86_owned_face {
 
 struct m2_x86_library {
 	uint64_t handle;
+#ifdef M2_FT_DSO_UNLOAD
+	pid_t owner_pid;
+#endif
 	struct m2_x86_owned_face *faces;
 #ifdef M2_FT_FILE_CLIENT
 	uint32_t library_info[4];
@@ -2057,6 +2060,9 @@ FT_Error FT_Init_FreeType(FT_Library *library)
 		free(lib);
 		return FT_Err_Cannot_Open_Resource;
 	}
+#ifdef M2_FT_DSO_UNLOAD
+	lib->owner_pid = getpid();
+#endif
 	lib->next = owned_libraries;
 	owned_libraries = lib;
 	*library = (FT_Library)lib;
@@ -2129,6 +2135,30 @@ FT_Error FT_Done_FreeType(FT_Library library)
 	free(lib);
 	return 0;
 }
+
+#ifdef M2_FT_DSO_UNLOAD
+/* dlclose and normal process exit can unload this DSO without Wine calling
+ * FT_Done_FreeType. A fork child inherits the list but not ownership of the
+ * producer handles. Only close libraries created in this process. */
+__attribute__((destructor)) static void m2_ft_dso_unload(void)
+{
+	const pid_t pid = getpid();
+	struct m2_x86_library *lib = owned_libraries;
+	while (lib) {
+		/* A successful close frees lib; a failed close leaves it owned.
+		 * Either way visit each entry once and never retry indefinitely. */
+		struct m2_x86_library *next = lib->next;
+		if (lib->owner_pid == pid) {
+			const uint64_t handle = lib->handle;
+			const FT_Error error = FT_Done_FreeType((FT_Library)lib);
+			if (error)
+				fprintf(stderr, "KWFEX_M2_FREETYPE_UNLOAD_ERROR pid=%ld handle=%llu error=%d\n",
+					(long)pid, (unsigned long long)handle, (int)error);
+		}
+		lib = next;
+	}
+}
+#endif
 
 FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 			    FT_Long font_size, FT_Long face_index, FT_Face *face)

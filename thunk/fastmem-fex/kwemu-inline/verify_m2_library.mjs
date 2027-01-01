@@ -33,7 +33,10 @@ for (const arm of ['stock', 'thunk']) {
     assert(result.inkA > 0 && result.inkB > 0);
   } else {
     assert.equal(result.symbols, 31);
-    assert.equal(result.rounds, 2);
+    assert.equal(result.rounds, 3);
+    assert.equal(result.explicitRounds, 2);
+    assert.equal(result.liveFaceAtDlclose, 1);
+    assert.equal(result.unloadChecks, 3);
     assert.equal(result.winFntError, 6); // No WinFNT header on a TrueType face.
     assert.match(result.pixelHash, /^[a-f0-9]{16}$/);
     assert(result.ink > 0);
@@ -46,15 +49,18 @@ for (const arm of ['stock', 'thunk']) {
   assert.deepEqual(result, stock);
   assert.match(log, /KWFEX_M2_BENCH_OPEN_FACES=0\b/);
   const h = one(/KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=[a-f0-9]{64} (\{.*\}) codeFlagDirectWriteViolations=0\b/g);
+  // The loader's middle round leaves the face and library live. Only the
+  // thunk's host counters establish that its DSO destructor released them.
+  const rounds = settings ? 2 : 3;
   assert.deepEqual([h.libraryCreates, h.libraryReleases, h.unloadedViews, h.sizeUpdates,
-    h.residentInstanceCreates, h.libraryErrors], [2, 2, 2, 2, 1, 2]);
+    h.residentInstanceCreates, h.libraryErrors], [rounds, rounds, rounds, rounds, 1, rounds]);
   assert.deepEqual([h.propertyGets, h.propertySets, h.lcdSets, h.winFntQueries, h.renderedChars],
-    settings ? [5, 1, 2, 0, 3] : [0, 0, 0, 2, 2]);
-  if (!settings) assert.equal(h.libraryInfoQueries, 2);
+    settings ? [5, 1, 2, 0, 3] : [0, 0, 0, 3, 3]);
+  if (!settings) assert.equal(h.libraryInfoQueries, 3);
   assert.equal(h.rejected, h.restartAttempts);
   assert.equal(h.restartAttempts, h.resumedAttempts);
   assert.equal(h.completed + h.rejected, h.dispatches);
   console.log(JSON.stringify({scope: settings ? 'UP64 FreeType library isolation' :
-    'UP64 Wine FreeType symbol requirements via dlopen', halts: 2, result,
+    'UP64 Wine FreeType symbol requirements and DSO unload via dlopen', halts: 2, result,
     resumedFaults: h.resumedAttempts, libraryErrors: h.libraryErrors}));
 }
