@@ -5439,8 +5439,8 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     }
     for (const faultUv of [false, true]) {
       const yB = DW * DH, uvB = DW * (DH >> 1);
-      const yTarget = faultUv ? AUX_VA : (DST_VA + BigInt(DBYTES - yB));
-      const uvTarget = faultUv ? (DST_VA + BigInt(DBYTES - uvB)) : AUX_VA;
+      const yTarget = faultUv ? DST_VA : (DST_VA + BigInt(DBYTES - yB));
+      const uvTarget = faultUv ? (DST_VA + BigInt(DBYTES - uvB)) : DST_VA;
       const n73FaultB = new Uint8Array(2 * 128);
       n73FaultB.set(encBgraToNv12(AUX_VA, 32, AUX_VA + 4096n, 32, OV_VA, 128, 32, 16, 0), 0);
       n73FaultB.set(encBgraToNv12(yTarget, DW, uvTarget, DW, OV_VA, DSTR, DW, DH, 1), 128);
@@ -5452,9 +5452,9 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     /* Mid-batch op 74 (BGRA->I420, ALL 3 dst planes y/u/v lastPage-aligned!) & op 75 (D2D blend) */
     for (const plane of [0, 1, 2]) {
       const yB = DW * DH, uvW = DW >> 1, uvB = uvW * (DH >> 1);
-      const yT = plane === 0 ? (DST_VA + BigInt(DBYTES - yB)) : AUX_VA;
-      const uT = plane === 1 ? (DST_VA + BigInt(DBYTES - uvB)) : (AUX_VA + 16384n);
-      const vT = plane === 2 ? (DST_VA + BigInt(DBYTES - uvB)) : (AUX_VA + 32768n);
+      const yT = plane === 0 ? (DST_VA + BigInt(DBYTES - yB)) : DST_VA;
+      const uT = plane === 1 ? (DST_VA + BigInt(DBYTES - uvB)) : (plane === 0 ? DST_VA : (DST_VA + 393216n));
+      const vT = plane === 2 ? (DST_VA + BigInt(DBYTES - uvB)) : (plane === 0 ? (DST_VA + 131072n) : (DST_VA + 393216n));
       const i74FaultB = new Uint8Array(2 * 128);
       i74FaultB.set(encBgraToI420(AUX_VA, 32, AUX_VA + 4096n, AUX_VA + 8192n, 16, OV_VA, 128, 32, 16, 0), 0);
       i74FaultB.set(encBgraToI420(yT, DW, uT, vT, uvW, OV_VA, DSTR, DW, DH, 1), 128);
