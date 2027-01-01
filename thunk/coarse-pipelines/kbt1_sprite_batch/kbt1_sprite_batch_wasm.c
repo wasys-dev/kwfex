@@ -168,6 +168,40 @@ static inline v128_t blend_premul_pair_u16x8(
 }
 #endif
 
+#ifdef __wasm_simd128__
+static inline void blend_premul_samefmt_ca255(uint8_t *dst, const uint8_t *src, uint32_t count) {
+  const v128_t v255 = wasm_i16x8_splat(255);
+  const v128_t a_byte_mask = wasm_i32x4_splat((int32_t)0xff000000u);
+  for (uint32_t i = 0u; i + 4u <= count; i += 4u) {
+    const v128_t sv = wasm_v128_load(src + i * 4u);
+    const v128_t ab = wasm_v128_and(sv, a_byte_mask);
+    if (!wasm_v128_any_true(ab)) continue;
+    if (wasm_i32x4_all_true(wasm_i32x4_eq(ab, a_byte_mask))) {
+      wasm_v128_store(dst + i * 4u, sv);
+      continue;
+    }
+    const v128_t dv = wasm_v128_load(dst + i * 4u);
+    const v128_t lo = blend_premul_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v255, 0);
+    const v128_t hi = blend_premul_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v255, 0);
+    wasm_v128_store(dst + i * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
+  }
+}
+
+static inline void blend_premul_samefmt_ca(uint8_t *dst, const uint8_t *src, uint32_t count, uint32_t ca) {
+  const v128_t v255 = wasm_i16x8_splat(255);
+  const v128_t v_ca = wasm_i16x8_splat((int16_t)ca);
+  const v128_t a_byte_mask = wasm_i32x4_splat((int32_t)0xff000000u);
+  for (uint32_t i = 0u; i + 4u <= count; i += 4u) {
+    const v128_t sv = wasm_v128_load(src + i * 4u);
+    if (!wasm_v128_any_true(wasm_v128_and(sv, a_byte_mask))) continue;
+    const v128_t dv = wasm_v128_load(dst + i * 4u);
+    const v128_t lo = blend_premul_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v_ca, 1);
+    const v128_t hi = blend_premul_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v_ca, 1);
+    wasm_v128_store(dst + i * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
+  }
+}
+#endif
+
 static void blend_premul_row(
     uint8_t *dst, const uint8_t *src, uint32_t count,
     uint32_t dst_fmt, uint32_t src_fmt, uint32_t const_a, int use_simd) {
@@ -180,20 +214,11 @@ static void blend_premul_row(
     const v128_t v_ca = wasm_i16x8_splat((int16_t)ca);
     const v128_t a_byte_mask = wasm_i32x4_splat((int32_t)0xff000000u);
     const int use_ca = (ca != 255u);
+    const uint32_t n4 = count & ~3u;
     if (dst_fmt == src_fmt) {
-      for (; i + 4u <= count; i += 4u) {
-        const v128_t sv = wasm_v128_load(src + i * 4u);
-        const v128_t ab = wasm_v128_and(sv, a_byte_mask);
-        if (!wasm_v128_any_true(ab)) continue;
-        if (!use_ca && wasm_i32x4_all_true(wasm_i32x4_eq(ab, a_byte_mask))) {
-          wasm_v128_store(dst + i * 4u, sv);
-          continue;
-        }
-        const v128_t dv = wasm_v128_load(dst + i * 4u);
-        const v128_t lo = blend_premul_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v_ca, use_ca);
-        const v128_t hi = blend_premul_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v_ca, use_ca);
-        wasm_v128_store(dst + i * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
-      }
+      if (!use_ca) blend_premul_samefmt_ca255(dst, src, n4);
+      else blend_premul_samefmt_ca(dst, src, n4, ca);
+      i = n4;
     } else {
       for (; i + 4u <= count; i += 4u) {
         v128_t sv = wasm_v128_load(src + i * 4u);

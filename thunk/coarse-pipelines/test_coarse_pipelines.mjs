@@ -809,9 +809,10 @@ kbtHost.pages.set(kbLastPage, kbSavedOff);
 kbtHost.writeBytes(KB_REQ, buildKbtReq(1, KB_DIB + 64n));
 ok(kbt.kbt1_exec_batch(KB_REQ) === -7, "KBT1 OVERLAP rejected with -7");
 
-/* KBT1 Coarse batch (1 crossing, 64 commands) exact parity + timing */
+/* KBT1 Coarse batch (1 crossing, 64 commands) exact parity + warmed timing */
 kbtHost.writeBytes(KB_DIB, kbtZeroBg);
 kbtHost.writeBytes(KB_REQ, buildKbtReq());
+for (let w = 0; w < 3; w++) { ok(kbt.kbt1_exec_batch(KB_REQ) === 0, "KBT1 simd warmup ok"); }
 const kbtCoarseSamples = [];
 for (let r = 0; r < 11; r++) {
   kbtHost.resetCounters();
@@ -825,7 +826,8 @@ const kbtStats = Buffer.from(kbtHost.readBytes(KB_REQ + 64n, 8));
 ok(kbtStats.readUInt32LE(0) === cmdCount && kbtStats.readUInt32LE(4) > 0, "KBT1 out_cmds_done/pixels ok");
 ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === kbtOracleSha, `KBT1 SIMD128 coarse SHA-256 exact (${kbtOracleSha.slice(0, 12)})`);
 
-/* KBT1 Scalar blend reference (exact same batch path, SIMD off) for SIMD speedup A/B */
+/* KBT1 Scalar blend reference (exact same batch path, SIMD off, warmed) */
+for (let w = 0; w < 3; w++) { ok(kbt.kbt1_exec_batch_scalar(KB_REQ) === 0, "KBT1 scalar warmup ok"); }
 const kbtScalarSamples = [];
 for (let r = 0; r < 11; r++) {
   const t0 = performance.now();
@@ -969,9 +971,65 @@ for (const ca of [255, 180]) {
   ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === expPmSha,
     `KBT1 PREMUL scalar ca=${ca} bit-exact SHA-256 match`);
 }
+/* Apples-to-apples 64-cmd BGRA->BGRA game2d frame benchmark:
+ * 1 SCROLL_SELF + 15 opaque tiles + 48 PREMUL_ALPHA sprites (ca=255/180)! */
+const pm64Cmds = Buffer.alloc(64 * 64);
+pm64Cmds.writeUInt32LE(5, 0); /* SCROLL_SELF */
+pm64Cmds.writeInt32LE(4, 8); pm64Cmds.writeInt32LE(0, 12);
+pm64Cmds.writeUInt32LE(KB_W - 4, 16); pm64Cmds.writeUInt32LE(KB_H, 20);
+pm64Cmds.writeUInt32LE(0, 44); pm64Cmds.writeUInt32LE(0, 48);
+for (let i = 0; i < 15; i++) {
+  const o = (1 + i) * 64;
+  pm64Cmds.writeUInt32LE(2, o + 0); /* BLIT_OPAQUE */
+  pm64Cmds.writeInt32LE((i % 5) * 96, o + 8);
+  pm64Cmds.writeInt32LE(Math.floor(i / 5) * 80, o + 12);
+  pm64Cmds.writeUInt32LE(32, o + 16); pm64Cmds.writeUInt32LE(32, o + 20);
+  pm64Cmds.writeUInt32LE(0, o + 28); /* BGRA */
+  pm64Cmds.writeBigUInt64LE(KB_ATLAS, o + 32);
+  pm64Cmds.writeUInt32LE(128 * 4, o + 40);
+  pm64Cmds.writeUInt32LE((i & 3) * 32, o + 44); pm64Cmds.writeUInt32LE(0, o + 48);
+  pm64Cmds.writeUInt32LE(128, o + 56); pm64Cmds.writeUInt32LE(128, o + 60);
+}
+for (let i = 0; i < 48; i++) {
+  const o = (16 + i) * 64;
+  pm64Cmds.writeUInt32LE(6, o + 0); /* BLIT_PREMUL_ALPHA */
+  pm64Cmds.writeUInt32LE(i % 2 === 0 ? 255 : 180, o + 4);
+  pm64Cmds.writeInt32LE((i * 17) % (KB_W - 32), o + 8);
+  pm64Cmds.writeInt32LE((i * 13) % (KB_H - 32), o + 12);
+  pm64Cmds.writeUInt32LE(32, o + 16); pm64Cmds.writeUInt32LE(32, o + 20);
+  pm64Cmds.writeUInt32LE(0, o + 28); /* BGRA same-format! */
+  pm64Cmds.writeBigUInt64LE(KB_ATLAS, o + 32);
+  pm64Cmds.writeUInt32LE(128 * 4, o + 40);
+  pm64Cmds.writeUInt32LE((i & 3) * 32, o + 44); pm64Cmds.writeUInt32LE(64, o + 48);
+  pm64Cmds.writeUInt32LE(128, o + 56); pm64Cmds.writeUInt32LE(128, o + 60);
+}
+kbtHost.writeBytes(KB_CMDS, pm64Cmds);
+kbtHost.writeBytes(KB_REQ, buildKbtReq(64, KB_CMDS));
+kbtHost.writeBytes(KB_DIB, kbtOracleFrame);
+for (let w = 0; w < 3; w++) { ok(kbt.kbt1_exec_batch(KB_REQ) === 0, "KBT1 BGRA64 simd warm"); }
+const pm64SimdSamples = [];
+for (let r = 0; r < 11; r++) {
+  kbtHost.writeBytes(KB_DIB, kbtOracleFrame);
+  const t0 = performance.now();
+  ok(kbt.kbt1_exec_batch(KB_REQ) === 0, "KBT1 BGRA64 simd ok");
+  pm64SimdSamples.push(performance.now() - t0);
+}
+const pm64SimdSha = sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES));
+for (let w = 0; w < 3; w++) { ok(kbt.kbt1_exec_batch_scalar(KB_REQ) === 0, "KBT1 BGRA64 scalar warm"); }
+const pm64ScalarSamples = [];
+for (let r = 0; r < 11; r++) {
+  kbtHost.writeBytes(KB_DIB, kbtOracleFrame);
+  const t0 = performance.now();
+  ok(kbt.kbt1_exec_batch_scalar(KB_REQ) === 0, "KBT1 BGRA64 scalar ok");
+  pm64ScalarSamples.push(performance.now() - t0);
+}
+ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === pm64SimdSha, "KBT1 BGRA64 simd==scalar exact SHA");
+const pm64SimdMs = median(pm64SimdSamples);
+const pm64ScalarMs = median(pm64ScalarSamples);
+const pm64SimdX = pm64ScalarMs / Math.max(0.001, pm64SimdMs);
 /* Restore straight RGBA atlas for ABI 10 dispatcher test below */
 kbtHost.writeBytes(KB_ATLAS, kbtAtlas);
-console.log(`PASS [KBT1_PREMUL_ALPHA_WIN32] ca=255,180 src_fmt=BGRA simd_vs_scalar_vs_ref=exact liveLinuxIntegration=false`);
+console.log(`PASS [KBT1_PREMUL_ALPHA_WIN32] ca=255,180 src_fmt=BGRA simd_vs_scalar_vs_ref=exact bgra64_scalar_ms=${pm64ScalarMs.toFixed(3)} bgra64_simd_ms=${pm64SimdMs.toFixed(3)} bgra64_simd_vs_scalar=${pm64SimdX.toFixed(2)}x liveLinuxIntegration=false`);
 
 /* ============================================================================
  * 4. ABI 10 Resident Coarse Dispatcher Smoke Test (KTX1 + KAD1 + KBT1)
