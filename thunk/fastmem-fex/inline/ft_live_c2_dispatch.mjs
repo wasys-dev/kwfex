@@ -24,9 +24,8 @@ export const KWFEX_FT_REQ_MAGIC = 0x3154464b; /* "KFT1" LE */
 export const KWFEX_FT_REQ_VER = 1;
 export const KWFEX_FT_REQ_BYTES = 128;
 
-/* FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO |
- * FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH | FT_LOAD_PEDANTIC | FT_LOAD_VERTICAL_LAYOUT. */
-const OUTLINE_LOAD_FLAGS = 0x0002829a;
+/* Wine's outline flags and target modes (NORMAL, MONO, LCD, LCD_V). */
+const OUTLINE_LOAD_FLAGS = 0x0007829a;
 /* FT_Get_Advances load flags supported by the LP64 result publisher. */
 const ADVANCE_LOAD_FLAGS = 0x200f0a1b;
 const U64_MAX = 0xffffffffffffffffn;
@@ -103,9 +102,14 @@ export function parseKft1Request(buf) {
        op === KWFEX_FT_OP.RENDER_CURRENT_SLOT) && dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_outline_flags" };
   }
-  if ((op === KWFEX_FT_OP.LOAD_OUTLINE_CHAR || op === KWFEX_FT_OP.LOAD_OUTLINE_GLYPH) &&
-      (dv.getUint32(76, true) & ~OUTLINE_LOAD_FLAGS) !== 0) {
-    return { ok: false, preAccept: true, code: 1, reason: "invalid_outline_load_flags" };
+  if (op === KWFEX_FT_OP.RENDER_CURRENT_SLOT && ![0, 3, 4].includes(dv.getUint32(76, true))) {
+    return { ok: false, preAccept: true, code: 1, reason: "invalid_render_mode" };
+  }
+  if (op === KWFEX_FT_OP.LOAD_OUTLINE_CHAR || op === KWFEX_FT_OP.LOAD_OUTLINE_GLYPH) {
+    const flags = dv.getUint32(76, true), target = (flags >>> 16) & 0xf;
+    if ((flags & ~OUTLINE_LOAD_FLAGS) !== 0 || ![0, 2, 3, 4].includes(target)) {
+      return { ok: false, preAccept: true, code: 1, reason: "invalid_outline_load_flags" };
+    }
   }
   if (op === KWFEX_FT_OP.CHARMAP_PAGE) {
     const first = dv.getUint32(12, true);
@@ -320,9 +324,16 @@ export function createFtLiveDispatch(exports) {
           }
           break;
         case KWFEX_FT_OP.RENDER_CURRENT_SLOT:
-          /* charCode is the expected index of the published outline. */
-          rc = exports.m2r_render_current_slot(
-            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          /* charCode is the expected index of the published outline; the
+           * reserved word carries NORMAL (0), LCD (3), or LCD_V (4). */
+          if (p.kerningMode === 0) {
+            rc = exports.m2r_render_current_slot(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          } else {
+            rc = exports.m2r_render_current_slot_mode(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot,
+              p.kerningMode);
+          }
           break;
         case KWFEX_FT_OP.CHARMAP_PAGE:
           /* pixelSize selects first (1) or after (0); outHandleVa receives
@@ -523,10 +534,13 @@ if (process.argv.includes("--selftest")) {
   const outlineDisp = createFtLiveDispatch({
     m2r_publish_outline_char: route("char"), m2r_publish_outline_glyph: route("glyph"),
     m2r_publish_outline_char_flags: route("char_flags"), m2r_publish_outline_glyph_flags: route("glyph_flags"),
+    m2r_render_current_slot: route("render"), m2r_render_current_slot_mode: route("render_mode"),
   });
-  const ignoreWidth = 0x200, noBitmap = 0x8, mono = 0x20000, vertical = 0x10, pedantic = 0x80;
+  const ignoreWidth = 0x200, noBitmap = 0x8, mono = 0x20000, lcd = 0x30000, lcdV = 0x40000;
+  const vertical = 0x10, pedantic = 0x80;
   const noHinting = 0x2, noAutohint = 0x8000;
   const loadFlags = [0, ignoreWidth | noBitmap, ignoreWidth | noBitmap | mono,
+    ignoreWidth | noBitmap | lcd, ignoreWidth | noBitmap | lcdV,
     ignoreWidth | noBitmap | vertical, ignoreWidth | noBitmap | pedantic | noHinting,
     ignoreWidth | noBitmap | mono | vertical | pedantic | noHinting | noAutohint];
   const outlineArgs = [11n, 32, 65, 12n, 65536, 13n, 14n];
@@ -537,12 +551,24 @@ if (process.argv.includes("--selftest")) {
       assert.equal(outlineDisp.dispatch(req).status, 0);
       assert.deepEqual(routes.pop(), { name: load ? `${name}_flags` : name, args: load ? [...outlineArgs, load] : outlineArgs });
     }
-    for (const load of [0x4, 0x10000, 0x30000, 0x80000000]) {
+    for (const load of [0x4, 0x10000, 0x50000, 0x60000, 0x70000, 0x80000, 0x30004, 0x80000000]) {
       assert.equal(outlineDisp.dispatch(makeReq({ op, kerningMode: load })).accepted, false, "reject other load modes");
     }
     assert.equal(outlineDisp.dispatch(makeReq({ op, flags: 4 })).accepted, false, "reject reserved outline flags");
   }
+  for (const mode of [0, 3, 4]) {
+    const req = makeReq({ op: KWFEX_FT_OP.RENDER_CURRENT_SLOT, faceHandle: 11n, pixelSize: 32,
+      charCode: 65, arenaVa: 12n, arenaCap: 65536, outFaceVaSlot: 13n, outSlotVaSlot: 14n, kerningMode: mode });
+    assert.equal(outlineDisp.dispatch(req).status, 0);
+    assert.deepEqual(routes.pop(), { name: mode ? "render_mode" : "render", args: mode ? [...outlineArgs, mode] : outlineArgs });
+  }
+  for (const mode of [1, 2, 5, 0xffffffff]) {
+    assert.deepEqual(outlineDisp.dispatch(makeReq({ op: KWFEX_FT_OP.RENDER_CURRENT_SLOT, kerningMode: mode })),
+      { accepted: false, status: 1, reason: "invalid_render_mode" });
+  }
   assert.equal(outlineDisp.dispatch(makeReq({ op: KWFEX_FT_OP.RENDER_CURRENT_SLOT, flags: 4 })).accepted, false);
+  assert.equal(outlineDisp.dispatch(makeReq({ op: KWFEX_FT_OP.RENDER_CURRENT_SLOT, flags: 4, kerningMode: 3 })).accepted,
+    false, "reject reserved flags for LCD rendering");
   assert.equal(routes.length, 0, "rejected requests never reach the outline exports");
 
   /* GET_ADVANCES returns a positive FreeType error unchanged, and rejects

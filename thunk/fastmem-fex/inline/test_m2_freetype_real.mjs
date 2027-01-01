@@ -2104,6 +2104,63 @@ if (w64Path) {
        Buffer.from(readFn(currentBitmap, nativeA.bitmap.rows * Math.abs(nativeA.bitmap.pitch))).equals(charPixels),
       "wasm64 current slot matches op 13 rendering");
     rejectCurrent(nativeA.glyph_index, "consumed slot");
+
+    /* Op 19's word at +76 selects LCD (3) or LCD_V (4); +20 stays zero.
+     * The receipt is still the same pair of stable face/slot pointers. */
+    const currentModeReq = mode => {
+      const req = outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index);
+      req.writeUInt32LE(mode, 76);
+      return req;
+    };
+    const checkSubpixel = (mode, label) => {
+      const s = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+      const width = s.readUInt32LE(bm + abi.off_bitmap_width), rows = s.readUInt32LE(bm + abi.off_bitmap_rows);
+      const pitch = s.readInt32LE(bm + abi.off_bitmap_pitch), pixels = s.readBigUInt64LE(bm + abi.off_bitmap_buffer);
+      const bytes = rows * pitch;
+      ok(readWord(VA_C + 768n) === freshFace && readWord(VA_C + 776n) === freshSlot &&
+         s.readUInt32LE(abi.off_slot_format) === 0x62697473 &&
+         s.readUInt32LE(abi.off_slot_glyph_index) === nativeA.glyph_index &&
+         s.readUInt8(bm + abi.off_bitmap_pixel_mode) === (mode === 3 ? 5 : 6) &&
+         width > 0 && rows > 0 && pitch >= width && (mode === 3 ? width % 3 === 0 : rows % 3 === 0) &&
+         Number.isSafeInteger(bytes) && bytes > 0 && pixels >= freshArena && pixels + BigInt(bytes) <= freshArena + 65536n && checkMaps(),
+        `${label} publishes a valid subpixel bitmap and stable receipt`);
+      const bitmap = Buffer.from(readFn(pixels, bytes));
+      let coverage = false;
+      for (let y = 0; y < rows && !coverage; ++y)
+        coverage = bitmap.subarray(y * pitch, y * pitch + width).some(b => b !== 0);
+      ok(coverage, `${label} has nonzero glyph coverage`);
+      return { width, rows, pitch, left: s.readInt32LE(abi.off_slot_bitmap_left),
+        top: s.readInt32LE(abi.off_slot_bitmap_top), bitmap };
+    };
+    for (const mode of [3, 4]) {
+      const label = `wasm64 current ${mode === 3 ? "LCD" : "LCD_V"}`;
+      const renderMode = () => {
+        const before = calls();
+        const result = dispatch.dispatch(currentModeReq(mode));
+        ok(result.accepted && result.status === 0 &&
+           calls().every((n, i) => n - before[i] === [0, 0, 1, 0, 0, 0][i]),
+          `${label} renders the loaded outline exactly once`);
+        return checkSubpixel(mode, label);
+      };
+      loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [0, 1, 0, 0, 0, 0], nativeA);
+      const direct = renderMode();
+      loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [0, 1, 0, 0, 0, 0], nativeA);
+      const before = calls(), writes = w64Writes, arena = Buffer.from(readFn(freshArena, 65536));
+      const receipt = Buffer.from(readFn(VA_C + 768n, 16));
+      roPages.add(slotPage);
+      let blocked;
+      try { blocked = dispatch.dispatch(currentModeReq(mode)); }
+      finally { roPages.delete(slotPage); }
+      ok(blocked.accepted && blocked.status === -5 && w64Writes === writes &&
+         calls().every((n, i) => n === before[i]) && Buffer.from(readFn(freshArena, 65536)).equals(arena) &&
+         Buffer.from(readFn(VA_C + 768n, 16)).equals(receipt),
+        `${label} protected slot fails without consuming the outline or writing`);
+      const retried = renderMode();
+      ok(retried.width === direct.width && retried.rows === direct.rows && retried.pitch === direct.pitch &&
+         retried.left === direct.left && retried.top === direct.top && retried.bitmap.equals(direct.bitmap),
+        `${label} retry matches the direct render`);
+      rejectCurrent(nativeA.glyph_index, `${label} consumed slot`);
+    }
     loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [1, 1, 0, 0, 0, 0], nativeA);
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CHAR, 65)).status === 0, "wasm64 replace outline with op 13");
     rejectCurrent(nativeA.glyph_index, "replaced slot");
