@@ -1,0 +1,205 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/* Run an unmodified Wine 11 PE against one selected FreeType DSO in UP64. */
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const args = process.argv.slice(2);
+const required = ["kernel", "bundle", "upstream", "work", "out", "arm", "pe", "font", "dso"];
+const options = new Map();
+for (let i = 0; i < args.length; i += 2) {
+  const key = args[i]?.replace(/^--/, "");
+  const value = args[i + 1];
+  if (!args[i]?.startsWith("--") || ![...required, "timeout"].includes(key) ||
+      options.has(key) || !value || value.startsWith("--"))
+    throw new Error("usage: run_wine_font.mjs --kernel FILE --bundle DIR --upstream DIR " +
+      "--work DIR --out DIR --arm stock|thunk --pe FILE --font FILE --dso FILE [--timeout SECONDS]");
+  options.set(key, value);
+}
+for (const key of required) if (!options.has(key)) throw new Error("missing --" + key);
+const arm = options.get("arm");
+if (arm !== "stock" && arm !== "thunk") throw new Error("--arm must be stock or thunk");
+const timeout = Number(options.get("timeout") ?? 360);
+if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 3600) throw new Error("invalid --timeout");
+const path = (key) => resolve(options.get(key));
+for (const key of ["kernel", "pe", "font", "dso"]) {
+  const st = statSync(path(key));
+  if (!st.isFile() || !st.size) throw new Error("--" + key + " must be a nonempty file");
+}
+const work = path("work"), out = path("out"), bundle = path("bundle");
+mkdirSync(work, { recursive: true });
+mkdirSync(out, { recursive: true });
+const runDir = mkdtempSync(join(work, "wine-font-" + arm + "-"));
+const assets = join(runDir, "assets"), data = join(runDir, "wine-data.img");
+mkdirSync(assets);
+copyFileSync(path("pe"), join(assets, "font_probe.exe"));
+copyFileSync(path("font"), join(assets, "DejaVuSans.ttf"));
+copyFileSync(path("dso"), join(assets, "libfreetype.so.6"));
+const dsoHash = createHash("sha256").update(readFileSync(path("dso"))).digest("hex");
+const cp = spawnSync("cp", ["--reflink=auto", "--sparse=always",
+  join(bundle, "components/wine-data.img"), data], { encoding: "utf8" });
+if (cp.error || cp.status !== 0) {
+  rmSync(runDir, { recursive: true, force: true });
+  throw new Error("cannot copy Wine data: " + (cp.error ?? cp.stderr));
+}
+
+const bundleMod = new WebAssembly.Module(readFileSync(join(bundle, "components/unkernel.wasm")));
+const initrd = WebAssembly.Module.customSections(bundleMod, "unkernel.initrd");
+const cmdline = WebAssembly.Module.customSections(bundleMod, "unkernel.cmdline");
+if (initrd.length !== 1 || cmdline.length > 1) throw new Error("invalid unkernel boot sections");
+const { createKernel, nodeFs } = await import(pathToFileURL(join(path("upstream"), "js/node.ts")).href);
+const vm = await createKernel({
+  kernel: path("kernel"),
+  initrd: new Uint8Array(initrd[0]),
+  cmdline: cmdline.length ? new TextDecoder().decode(cmdline[0]).trim() : "console=hvc0 rdinit=/init",
+  distro: join(bundle, "components/debian.erofs"),
+  disks: [
+    { kind: "file", path: data },
+    { kind: "file", path: join(bundle, "components/wine-opt.ext4"), readOnly: true },
+  ],
+  memoryMiB: 2048,
+  cpus: 1,
+  mounts: { "/mnt/ft": { fs: nodeFs(assets), readOnly: true } },
+  log: (m) => console.error("[wine-font:" + arm + "] " + m),
+});
+
+/* Bound diagnostic storage while scanning complete lines for the PE marker.
+ * Keep the end of each stream, where Wine reports failures and loader proof. */
+function capture() {
+  const limit = 1024 * 1024, markers = [];
+  let head = "", tail = "", size = 0, pending = "", dropping = false;
+  function add(s) {
+    size += s.length;
+    if (head.length < limit) head += s.slice(0, limit - head.length);
+    tail = (tail + s).slice(-limit);
+    const parts = s.split("\n");
+    for (let i = 0; i < parts.length; ++i) {
+      if (!dropping) {
+        pending += parts[i];
+        if (pending.length > 65536) { pending = ""; dropping = true; }
+      }
+      if (i !== parts.length - 1) {
+        if (!dropping && pending.startsWith("KWFEX_WINE_FONT_PE")) markers.push(pending.replace(/\r$/, ""));
+        pending = ""; dropping = false;
+      }
+    }
+  }
+  function finish() {
+    if (!dropping && pending.startsWith("KWFEX_WINE_FONT_PE")) markers.push(pending.replace(/\r$/, ""));
+    pending = "";
+  }
+  function log() {
+    return size <= limit ? head : head + "\n[... output truncated; total characters=" + size + " ...]\n" + tail;
+  }
+  return { add, finish, log, markers, tail: () => tail };
+}
+const consoleLog = capture();
+vm.onOutput((b) => consoleLog.add(Buffer.from(b).toString("latin1")));
+
+async function runCmd(cmd, user, seconds) {
+  const p = await vm.spawn("bash", ["-c", cmd], { user, pty: false });
+  const stdout = capture(), stderr = capture();
+  async function drain(stream, dest) {
+    const decoder = new TextDecoder();
+    for await (const chunk of stream) dest.add(decoder.decode(chunk, { stream: true }));
+    dest.add(decoder.decode());
+    dest.finish();
+  }
+  let timer;
+  try {
+    const complete = Promise.all([drain(p.stdout, stdout), drain(p.stderr, stderr), p.ended])
+      .then(([, , end]) => end.type === "exit" ? end.code : "process-" + end.type);
+    const timed = new Promise((done) => {
+      timer = setTimeout(() => {
+        try { p.kill("SIGKILL"); p.close(); } catch {}
+        done("timeout");
+      }, seconds * 1000);
+    });
+    const code = await Promise.race([complete, timed]);
+    return { code, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function saveCmd(name, result) {
+  writeFileSync(join(out, arm + "-" + name + "-stdout.log"), result.stdout.log());
+  writeFileSync(join(out, arm + "-" + name + "-stderr.log"), result.stderr.log());
+}
+
+try {
+  const prep = await runCmd([
+    "set -euo pipefail",
+    "if [ ! -x /opt/wine/wow64/bin/wine ]; then",
+    "  d=$(blkid -L kwwine 2>/dev/null || true)",
+    "  [ -n \"$d\" ] && mount -o ro \"$d\" /opt/wine",
+    "fi",
+    "test -x /opt/wine/wow64/bin/wine",
+    "test -f /opt/wine/wow64/lib/wine/x86_64-unix/win32u.so",
+  ].join("\n"), "root", 90);
+  saveCmd("prep", prep);
+  if (prep.code !== 0) throw new Error("Wine preparation failed: " + prep.code + "\n" + prep.stderr.tail().slice(-8192));
+
+  const result = await runCmd([
+    "set -euo pipefail",
+    "export PATH=/opt/wine/wow64/bin:$PATH WINEARCH=win64 WINEPREFIX=/tmp/kwfex-wine-font-prefix",
+    "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
+    "d=/tmp/kwfex-wine-font-dso",
+    "mkdir -p \"$d\"",
+    "cp /mnt/ft/libfreetype.so.6 \"$d/libfreetype.so.6\"",
+    "test \"$(sha256sum \"$d/libfreetype.so.6\" | cut -d' ' -f1)\" = " + dsoHash,
+    "if [ -d \"$HOME/.kw-wine/wow64\" ] && [ ! -e \"$WINEPREFIX\" ]; then cp -a \"$HOME/.kw-wine/wow64\" \"$WINEPREFIX\"; fi",
+    /* Scope the loader settings to Wine. The loader trace proves the chosen
+     * DSO was actually loaded, rather than silently using a system copy. */
+    "if env LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=+font wine /mnt/ft/font_probe.exe; then rc=0; else rc=$?; fi",
+    "wineserver -k >/dev/null 2>&1 || true",
+    "shopt -s nullglob",
+    "found=0",
+    "for f in \"$d\"/loader.*; do",
+    "  if grep -Fq \"calling init: $d/libfreetype.so.6\" \"$f\"; then found=1; break; fi",
+    "done",
+    "if [ \"$found\" != 1 ]; then echo 'KWFEX_WINE_FONT_DSO_NOT_LOADED' >&2; exit 90; fi",
+    "echo 'KWFEX_WINE_FONT_DSO_LOADED' >&2",
+    "exit \"$rc\"",
+  ].join("\n"), "user", timeout);
+  saveCmd("wine", result);
+  if (result.code !== 0 || !result.stderr.tail().includes("KWFEX_WINE_FONT_DSO_LOADED"))
+    throw new Error("Wine font probe failed: code=" + result.code + "\n" + result.stderr.tail().slice(-8192));
+  if (result.stdout.markers.length !== 1 || result.stderr.markers.length)
+    throw new Error("expected one stdout PE marker; got stdout=" + result.stdout.markers.length +
+      " stderr=" + result.stderr.markers.length + "\n" + result.stdout.tail().slice(-8192));
+  const line = result.stdout.markers[0];
+  const match = /^KWFEX_WINE_FONT_PE\s+(\{.*\})\s*$/.exec(line);
+  if (!match) throw new Error("malformed PE marker: " + line);
+  const json = JSON.parse(match[1]);
+  if (!json || typeof json !== "object" || Array.isArray(json) || !Object.keys(json).length)
+    throw new Error("empty or invalid PE result");
+  console.log(line);
+} finally {
+  let timer, exit;
+  try {
+    vm.write("\nsudo poweroff\n");
+    exit = await Promise.race([
+      vm.exited,
+      new Promise((done) => { timer = setTimeout(() =>
+        done({ code: "timeout", kind: "timeout", reason: "poweroff-timeout" }), 120000); }),
+    ]);
+  } catch (e) {
+    exit = { code: "error", kind: "error", reason: String(e) };
+  } finally {
+    clearTimeout(timer);
+  }
+  writeFileSync(join(out, arm + "-exit.json"), JSON.stringify(exit, null, 2) + "\n");
+  writeFileSync(join(out, arm + "-console.log"), consoleLog.log());
+  if (exit?.code !== 0 || exit?.kind !== "halt" || exit?.reason !== "halt") {
+    await vm.stop?.().catch(() => {});
+    rmSync(runDir, { recursive: true, force: true });
+    throw new Error("VM did not halt cleanly: " + JSON.stringify(exit));
+  }
+  rmSync(runDir, { recursive: true, force: true });
+}
+console.log("KWFEX_WINE_FONT_HALT arm=" + arm + " code=0");

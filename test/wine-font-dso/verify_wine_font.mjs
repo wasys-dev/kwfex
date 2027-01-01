@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+// Usage: node verify_wine_font.mjs STOCK_LOG THUNK_LOG
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+assert.equal(process.argv.length, 4, 'usage: node verify_wine_font.mjs STOCK_LOG THUNK_LOG');
+const summaryMarker = 'KWFEX_M2_FREETYPE_HOST_SUMMARY';
+const openMarker = 'KWFEX_M2_BENCH_OPEN_FACES';
+
+function one(log, marker, pattern) {
+  assert.equal(log.split(marker).length - 1, 1, marker + ' count');
+  const match = pattern.exec(log);
+  assert(match, marker + ' malformed');
+  return match;
+}
+
+function readArm(path, arm) {
+  const log = readFileSync(path, 'utf8');
+  assert.doesNotMatch(log, /KWFEX_WINE_FONT_(PE_ERROR|DSO_NOT_LOADED)|KWFEX_M2_FREETYPE_(FAIL|TRANSFORM_ERROR)/);
+  const halt = one(log, 'KWFEX_WINE_FONT_HALT',
+    /KWFEX_WINE_FONT_HALT arm=(stock|thunk) code=(\d+)\b/);
+  assert.deepEqual([halt[1], Number(halt[2])], [arm, 0], arm + ' halt');
+  const exit = JSON.parse(readFileSync(join(dirname(path), arm + '-exit.json'), 'utf8'));
+  assert.deepEqual([exit.code, exit.kind, exit.reason], [0, 'halt', 'halt'], arm + ' VM exit');
+  const image = JSON.parse(one(log, 'KWFEX_WINE_FONT_PE', /KWFEX_WINE_FONT_PE (\{[^\r\n]*\})/)[1]);
+  assert(Number.isSafeInteger(image.glyphs) && image.glyphs >= 2, arm + ' glyphs');
+  assert(Number.isSafeInteger(image.ink) && image.ink > 0, arm + ' ink');
+  assert.match(image.pixelHash, /^[a-f0-9]{16}$/, arm + ' pixels');
+  assert.equal(image.face, 'DejaVu Sans', arm + ' face');
+
+  // The preload can also initialize in the main thread. Its zero-dispatch
+  // summary is distinct from the worker that actually ran the guest.
+  const summaries = log.split(/\r?\n/).filter(line => line.includes(summaryMarker)).map(line => {
+    const match = /KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=([a-f0-9]{64}|null) (\{.*\}) codeFlagDirectWriteViolations=(\d+)\b/.exec(line);
+    assert(match, arm + ' malformed host summary');
+    assert.equal(Number(match[3]), 0, arm + ' code flag write');
+    const counters = JSON.parse(match[2]);
+    assert(Object.values(counters).every(n => Number.isSafeInteger(n) && n >= 0), arm + ' counters');
+    assert(Number.isSafeInteger(counters.dispatches), arm + ' missing dispatches');
+    if (counters.dispatches === 0)
+      assert(Object.values(counters).every(n => n === 0), arm + ' nonzero idle counters');
+    return { module: match[1], counters };
+  });
+  assert.equal(log.split(summaryMarker).length - 1, summaries.length, arm + ' summary count');
+  const opens = log.split(/\r?\n/).filter(line => line.includes(openMarker)).map(line => {
+    const match = /KWFEX_M2_BENCH_OPEN_FACES=(\d+)\b/.exec(line);
+    assert(match, arm + ' malformed open-face count');
+    const count = Number(match[1]);
+    assert(Number.isSafeInteger(count), arm + ' open-face count');
+    return count;
+  });
+  assert.equal(log.split(openMarker).length - 1, opens.length, arm + ' open marker count');
+  return { image, summaries, opens };
+}
+
+const stock = readArm(process.argv[2], 'stock');
+const thunk = readArm(process.argv[3], 'thunk');
+assert.deepEqual(thunk.image, stock.image, 'Wine pixel parity');
+assert(stock.summaries.every(s => s.counters.dispatches === 0) && stock.opens.every(n => n === 0),
+  'stock unexpectedly used the thunk');
+const active = thunk.summaries.filter(s => s.counters.dispatches > 0);
+const idle = thunk.summaries.filter(s => s.counters.dispatches === 0);
+assert.equal(active.length, 1, 'expected one active FreeType host');
+assert.match(active[0].module, /^[a-f0-9]{64}$/, 'active module digest');
+assert(thunk.summaries.every(s => s.module === active[0].module), 'preload module mismatch');
+assert(thunk.opens.length === thunk.summaries.length && thunk.opens.filter(n => n > 0).length <= 1,
+  'missing or ambiguous active open-face count');
+const openFaces = thunk.opens.reduce((sum, n) => sum + n, 0);
+const h = active[0].counters;
+for (const key of ['libraryCreates', 'libraryReleases', 'unloadedViews', 'outlineChars', 'outlineGlyphs',
+  'outlineBitmaps', 'outlineBitmapBytes', 'outlineStagedReadBytes', 'renderedChars', 'renderedGlyphs',
+  'slotRenders', 'residentInstanceCreates', 'residentInstanceReuses', 'completed', 'rejected',
+  'restartAttempts', 'resumedAttempts', 'requestBytes', 'libraryErrors'])
+  assert(Number.isSafeInteger(h[key]) && h[key] >= 0, 'missing or invalid ' + key);
+assert(h.libraryCreates > 0 && h.libraryReleases <= h.libraryCreates && h.unloadedViews > 0,
+  'invalid FreeType lifecycle');
+assert(openFaces <= h.unloadedViews, 'more open faces than published views');
+assert(h.outlineChars + h.outlineGlyphs >= thunk.image.glyphs && h.outlineBitmaps >= thunk.image.glyphs &&
+  h.outlineBitmapBytes > 0 && h.outlineStagedReadBytes > 0, 'missing outline load or bitmap');
+assert.deepEqual([h.renderedChars, h.renderedGlyphs, h.slotRenders], [0, 0, 0], 'unexpected render fallback');
+assert.equal(h.residentInstanceCreates, 1, 'resident FreeType instance');
+assert(h.residentInstanceReuses > 0, 'resident FreeType reuse');
+assert.equal(h.rejected, h.restartAttempts, 'rejected operations');
+assert.equal(h.restartAttempts, h.resumedAttempts, 'unresumed faults');
+assert.equal(h.completed + h.rejected, h.dispatches, 'dispatch accounting');
+assert.equal(h.requestBytes, h.dispatches * 128, 'request accounting');
+
+const openLibraries = h.libraryCreates - h.libraryReleases;
+const reclaimed = openFaces === 0 && openLibraries === 0;
+console.log(JSON.stringify({ scope: 'Wine FreeType DSO', parity: true, image: thunk.image,
+  resources: { reclaimed, openFaces, openLibraries },
+  host: { moduleSha256: active[0].module, active: 1, idle: idle.length, dispatches: h.dispatches,
+    outlineLoads: h.outlineChars + h.outlineGlyphs, outlineBitmaps: h.outlineBitmaps,
+    outlineBitmapBytes: h.outlineBitmapBytes, libraryErrors: h.libraryErrors,
+    resumedFaults: h.resumedAttempts } }));
+// Pixel parity is useful evidence even if the process exited with live faces
+// or libraries. Do not return a full pass while tracked resources remain.
+if (!reclaimed) process.exitCode = 1;
