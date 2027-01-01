@@ -36,23 +36,6 @@ p = pathlib.Path(sys.argv[1])
 text = p.read_text()
 changed = False
 
-slist_anchor = "NTSYSAPI PSLIST_ENTRY WINAPI RtlFirstEntrySList"
-if slist_anchor in text and "/* WASYS_WASM32_SLIST */" not in text:
-    slist_block = (
-        "#if defined(__wasm32__) && !defined(_WIN64) /* WASYS_WASM32_SLIST */\n"
-        "#ifndef _SLIST_HEADER_\n"
-        "#define _SLIST_HEADER_\n"
-        "typedef struct _SLIST_ENTRY { struct _SLIST_ENTRY *Next; } SLIST_ENTRY, *PSLIST_ENTRY;\n"
-        "typedef union _SLIST_HEADER {\n"
-        "    ULONGLONG Alignment;\n"
-        "    struct { SLIST_ENTRY Next; WORD Depth; WORD Sequence; } DUMMYSTRUCTNAME;\n"
-        "} SLIST_HEADER, *PSLIST_HEADER;\n"
-        "#endif\n"
-        "#endif\n"
-    )
-    text = text.replace(slist_anchor, slist_block + slist_anchor, 1)
-    changed = True
-
 needle = "#error You need to define a CONTEXT for your CPU"
 if "/* WASYS_WASM32_CONTEXT */" not in text and needle in text:
     block = (
