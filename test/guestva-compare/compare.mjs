@@ -15,6 +15,8 @@ const c2TracePath = args.has("--c2-trace") ? resolve(args.get("--c2-trace")) : n
 const c2ArtifactDir = args.has("--c2-artifact-dir") ? resolve(args.get("--c2-artifact-dir")) : null;
 const c2C11AtomicsJsonPath = args.has("--c2-c11-atomics-json") ? resolve(args.get("--c2-c11-atomics-json")) : null;
 const c2RealLibLtoJsonPath = args.has("--c2-real-lib-lto-json") ? resolve(args.get("--c2-real-lib-lto-json")) : null;
+const c2FreetypeLiveDir = args.has("--c2-freetype-live-dir") ? resolve(args.get("--c2-freetype-live-dir")) : null;
+const z3FreetypeBundleDir = args.has("--z3-freetype-bundle-dir") ? resolve(args.get("--z3-freetype-bundle-dir")) : null;
 const c2GroupEArtifactDir = args.has("--c2-group-e-dir") ? resolve(args.get("--c2-group-e-dir")) : null;
 const c1FrontendDir = args.has("--c1-frontend-dir") ? resolve(args.get("--c1-frontend-dir")) : null;
 const c1AtomicPreflightLogPath = args.has("--c1-atomic-preflight-log") ? resolve(args.get("--c1-atomic-preflight-log")) : null;
@@ -35,8 +37,8 @@ const z3RealLibsSummaryLogPath = args.has("--z3-real-libs-summary-log") ? resolv
 const z3CrosspageWriteAtomicityLogPath = args.has("--z3-crosspage-write-atomicity-log") ? resolve(args.get("--z3-crosspage-write-atomicity-log")) : null;
 const z3AdditionalSuiteMarkersLogPath = args.has("--z3-additional-suite-markers-log") ? resolve(args.get("--z3-additional-suite-markers-log")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
-if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--c1-atomic-preflight-log", "--z2-live-wine-dir", "--z2-vtable-m1-dir", "--z2-multiop-dir", "--z2-multiop-intermediate-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--h3-century-ui-log", "--h3-dibdrv-stage-log", "--c2-trace", "--c2-artifact-dir", "--c2-real-lib-lto-json", "--z3-real-libs-summary-log", "--z3-crosspage-write-atomicity-log", "--z3-additional-suite-markers-log"].every((key) => args.has(key))) {
-	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --c1-atomic-preflight-log FILE --z2-live-wine-dir DIR --z2-vtable-m1-dir DIR --z2-multiop-dir DIR --z2-multiop-intermediate-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --h3-century-ui-log FILE --h3-dibdrv-stage-log FILE --c2-trace FILE --c2-artifact-dir DIR --c2-real-lib-lto-json FILE --z3-real-libs-summary-log FILE --z3-crosspage-write-atomicity-log FILE --out FILE [--candidate-manifest FILE]");
+if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--c1-atomic-preflight-log", "--z2-live-wine-dir", "--z2-vtable-m1-dir", "--z2-multiop-dir", "--z2-multiop-intermediate-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--h3-century-ui-log", "--h3-dibdrv-stage-log", "--c2-trace", "--c2-artifact-dir", "--c2-real-lib-lto-json", "--c2-freetype-live-dir", "--z3-freetype-bundle-dir", "--z3-real-libs-summary-log", "--z3-crosspage-write-atomicity-log", "--z3-additional-suite-markers-log"].every((key) => args.has(key))) {
+	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --c1-atomic-preflight-log FILE --z2-live-wine-dir DIR --z2-vtable-m1-dir DIR --z2-multiop-dir DIR --z2-multiop-intermediate-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --h3-century-ui-log FILE --h3-dibdrv-stage-log FILE --c2-trace FILE --c2-artifact-dir DIR --c2-real-lib-lto-json FILE --c2-freetype-live-dir DIR --z3-freetype-bundle-dir DIR --z3-real-libs-summary-log FILE --z3-crosspage-write-atomicity-log FILE --out FILE [--candidate-manifest FILE]");
 }
 
 const LIVE_BASELINES = [
@@ -85,6 +87,29 @@ const C2_PINNED_TRACE = {
 	artifactName: "kwemu-inline-c-d-649efd44d8b16d01bc47c98b3bc077574671b28a",
 	zipBytes: 16332650,
 	zipSha256: "f62c20571a618d6f575d385b2b60b496c244e31e6bf4dde23645419dc1c677fb",
+};
+
+const C2_M2_FREETYPE_LIVE = {
+	owner: "C2",
+	commit: "c2b1c2037911f6de9256f3e1585d22dd2ab95590",
+	runId: "53093588313",
+	jobId: "164410476661",
+	artifactId: "18383766368",
+	artifactName: "kwemu-inline-c-d-c2b1c2037911f6de9256f3e1585d22dd2ab95590",
+	zipBytes: 16534436,
+	zipSha256: "9d310d6f2ea594e53c2914eae0baa2e02f0e66ebe29be239a42a0e49c2368974",
+	moduleSha256: "5dc78ff3238084a65dcf12b90752c124ac5bb9ab322e689192ff2e6ad7b1f91a",
+};
+
+const Z3_M2_FREETYPE_BUNDLE = {
+	owner: "Z3",
+	commit: "92c701795e53493a25d651415268e039df71109a",
+	runId: "53097612222",
+	artifactId: "18385121467",
+	artifactName: "kwfex-z3-m2-freetype-live-bundle-9528deb7910c4a5e61da1e1c012e10c85e2122c3",
+	zipBytes: 533142,
+	zipSha256: "42b39455623fe7b484695d3310f1f69c9aa1658ff3e07f08b52e85d9e22aa98a",
+	moduleSha256: "16a6f53e66002590cab4c700ca086cf3a94d4543058966ec4102aae41396b53b",
 };
 
 const C1_MARKED_FRONTEND = {
@@ -1985,6 +2010,119 @@ function exactNumber(actual, expected, label) {
 		throw new Error(`${label} mismatch: actual=${JSON.stringify(actual)} expected=${expected}`);
 	}
 	return value;
+}
+
+function parseC2FreetypeLive(root) {
+	const reportPath = findUniqueArtifactFile(root, "m2-freetype-live.json", "C2 FreeType live");
+	const summaryPath = findUniqueArtifactFile(root, "m2-freetype-live-summary.txt", "C2 FreeType live");
+	const report = parseJson(reportPath);
+	const guest = report.guest;
+	const host = report.hostSummary;
+	const compareLine = readText(summaryPath).trim().split(/\r?\n/);
+	const marker = compareLine[0] ?? "";
+	const match = /^KWFEX_M2_FREETYPE_LIVE_COMPARE profile=up64 font="DejaVu Sans" num_glyphs=6253 glyph=A metrics=matched bitmap_bytes=506 bitmap_sha256=([0-9a-f]{64}) mem0_pointer_escape=0 code_flag_direct_write_violations=0 resident_creates=1 page_slice_read_calls=191 page_slice_write_calls=35 liveLinuxIntegration=true$/.exec(marker);
+	const expectedVerify = "KWFEX_M2_FREETYPE_LIVE_VERIFY_PASS profile=up64 direct_guest_struct_dereference=true native_parity=exact clean_halt=1 liveLinuxIntegration=true";
+	const nativeBitmapHex = report.nativeGlyph?.bitmap?.hex;
+	const nativeBitmapSha256 = typeof nativeBitmapHex === "string"
+		? createHash("sha256").update(Buffer.from(nativeBitmapHex, "hex")).digest("hex") : "";
+	const metricKeys = ["width", "height", "horiBearingX", "horiBearingY", "horiAdvance", "vertBearingX", "vertBearingY", "vertAdvance"];
+	if (report.schema !== "kwfex-c2-m2-freetype-live-linux/v1" || report.liveLinuxIntegration !== true ||
+		report.cleanHalt !== true || report.profile !== "up64" || report.source?.moduleSha256 !== C2_M2_FREETYPE_LIVE.moduleSha256 ||
+		report.source?.freetypeVersion !== "2.13.3" || guest?.profile !== "up64" || guest?.version !== "2.13.3" ||
+		guest?.font !== "DejaVu Sans" || guest?.num_glyphs !== 6253 || guest?.glyph !== "A" ||
+		guest?.bitmap_meta_projected !== true || guest?.mem0_pointer_escape !== false ||
+		guest?.bitmap_sha256 !== "e2346683401920096fb0eb78b48e01dd895b56ed1815a4089db85ecae12a8bb7" ||
+		report.nativeBitmapSha256 !== guest?.bitmap_sha256 || nativeBitmapSha256 !== guest?.bitmap_sha256 ||
+		!report.nativeGlyph?.bitmap || metricKeys.some((key) => guest?.metrics?.[key] !== report.nativeGlyph?.metrics?.[key]) ||
+		compareLine.length !== 2 || !match || match[1] !== guest?.bitmap_sha256 || compareLine[1] !== expectedVerify) {
+		throw new Error(`C2 FreeType live report or marker contract mismatch: ${JSON.stringify({ schema: report.schema, profile: report.profile, guest, host, markerLines: compareLine, source: report.source })}`);
+	}
+	if (host?.moduleSha256 !== C2_M2_FREETYPE_LIVE.moduleSha256 ||
+		exactNumber(host.dispatches, 6, "C2 FreeType dispatches") !== 6 ||
+		exactNumber(host.completed, 6, "C2 FreeType completed dispatches") !== 6 ||
+		exactNumber(host.rejected, 0, "C2 FreeType rejected dispatches") !== 0 ||
+		exactNumber(host.residentInstanceCreates, 1, "C2 FreeType resident creates") !== 1 ||
+		exactNumber(host.residentInstanceReuses, 5, "C2 FreeType resident reuses") !== 5 ||
+		exactNumber(host.pageSliceReadCalls, 191, "C2 FreeType page-slice reads") !== 191 ||
+		exactNumber(host.pageSliceWriteCalls, 35, "C2 FreeType page-slice writes") !== 35 ||
+		exactNumber(host.pageSliceFailures, 0, "C2 FreeType page-slice failures") !== 0 ||
+		exactNumber(host.kernelResolverFaults, 0, "C2 FreeType resolver faults") !== 0) {
+		throw new Error(`C2 FreeType live host summary differs from the pinned 6-dispatch witness: ${JSON.stringify(host)}`);
+	}
+	return {
+		status: "live_verified_published_view",
+		liveLinuxIntegration: true,
+		classification: "published_view_with_guest_bitmap_backfill",
+		transparentSharedObjectStatus: "pending_producer_slot_bitmap_zero_backfill",
+		realBitmapHashVerified: true,
+		artifact: C2_M2_FREETYPE_LIVE,
+		source: report.source,
+		moduleSha256: host.moduleSha256,
+		guest: {
+			profile: guest.profile, version: guest.version, font: guest.font, numGlyphs: guest.num_glyphs,
+			glyph: guest.glyph, bitmapBytes: guest.bitmap_bytes, bitmapSha256: guest.bitmap_sha256,
+			bitmapMetaProjected: guest.bitmap_meta_projected, mem0PointerEscape: guest.mem0_pointer_escape,
+		},
+		hostSummary: {
+			dispatches: Number(host.dispatches), completed: Number(host.completed), rejected: Number(host.rejected),
+			residentInstanceCreates: Number(host.residentInstanceCreates), residentInstanceReuses: Number(host.residentInstanceReuses),
+			pageSliceReadCalls: Number(host.pageSliceReadCalls), pageSliceWriteCalls: Number(host.pageSliceWriteCalls),
+			pageSliceFailures: Number(host.pageSliceFailures), codeFlagDirectWriteViolations: 0,
+			kernelResolverFaults: Number(host.kernelResolverFaults),
+		},
+		cleanHalt: report.cleanHalt,
+	};
+}
+
+function parseZ3FreetypeBundle(root) {
+	const realPath = findUniqueArtifactFile(root, "m2-freetype-real-report.json", "Z3 FreeType bundle");
+	const dispatchPath = findUniqueArtifactFile(root, "m2-freetype-live-dispatch-report.json", "Z3 FreeType bundle");
+	const wasmPath = findUniqueArtifactFile(root, "m2_ft_real_w64.wasm", "Z3 FreeType bundle");
+	const real = parseJson(realPath);
+	const dispatch = parseJson(dispatchPath);
+	const wasmSha256 = createHash("sha256").update(readFileSync(wasmPath)).digest("hex");
+	const coldReads = real.variants?.wasm64_bench?.coldFaceReads;
+	const warmReads = real.variants?.wasm64_bench?.warm64Reads;
+	if (real.schema !== "kwfex-z3-m2-freetype-real-report/v1" || real.evidenceLabel !== "v8_mock_tlb_only" ||
+		real.liveLinuxIntegration !== false || real.freetypeVersion !== "2.13.3" || real.font !== "DejaVu Sans" ||
+		real.numGlyphs !== 6253 || JSON.stringify(real.glyphsChecked) !== JSON.stringify(["A", "g", "W", "0", "@"]) ||
+		exactNumber(real.checks, 954, "Z3 FreeType real report checks") !== 954 ||
+		!real.variants?.up64 || !real.variants?.up64_shared || !real.variants?.up32 || !real.variants?.up32_shared ||
+		exactNumber(coldReads, 17, "Z3 FreeType 64 KiB cold-face reads") !== 17 ||
+		exactNumber(warmReads, 0, "Z3 FreeType warm 64-glyph reads") !== 0 ||
+		real.wasm64Exec !== "PASS(imports=6,ptr=8,long=8,native_parity=exact,full_x86_abi=exact,dual_heap=true,smooth_sha256=exact,warm64_reads=0)" ||
+		dispatch.schema !== "kwfex-z3-m2-freetype-live-dispatch-report/v1" || dispatch.evidenceLabel !== "v8_mock_tlb_only" ||
+		dispatch.liveLinuxIntegration !== false || dispatch.reqContract !== "KFT1/128B" ||
+		exactNumber(dispatch.guestProbeAbiMatched, 27, "Z3 FreeType guest probe ABI matches") !== 27 ||
+		dispatch.slotBitmapReadOnlyZeroBackfill !== true || dispatch.w64Sha256 !== wasmSha256 ||
+		dispatch.w64Sha256 !== Z3_M2_FREETYPE_BUNDLE.moduleSha256 ||
+		dispatch.bitmapASha256 !== "e2346683401920096fb0eb78b48e01dd895b56ed1815a4089db85ecae12a8bb7") {
+		throw new Error(`Z3 FreeType structural bundle contract mismatch: ${JSON.stringify({ realSchema: real.schema, evidenceLabel: real.evidenceLabel, liveLinuxIntegration: real.liveLinuxIntegration, checks: real.checks, coldReads, warmReads, wasm64Exec: real.wasm64Exec, dispatchSchema: dispatch.schema, dispatch, wasmSha256 })}`);
+	}
+	return {
+		status: "structural_zero_backfill_bundle_verified",
+		liveLinuxIntegration: false,
+		classification: "v8_mock_tlb_only",
+		artifact: Z3_M2_FREETYPE_BUNDLE,
+		producerReports: {
+			real: { file: basename(realPath), schema: real.schema, checks: real.checks, variants: real.glyphsChecked },
+			dispatch: { file: basename(dispatchPath), schema: dispatch.schema, reqContract: dispatch.reqContract, guestProbeAbiMatched: dispatch.guestProbeAbiMatched },
+		},
+		moduleSha256: wasmSha256,
+		producerSlotBitmap: {
+			readOnlyZeroBackfill: dispatch.slotBitmapReadOnlyZeroBackfill,
+			bitmapSha256: dispatch.bitmapASha256,
+			coldFontReads: { "4KiBBaseline": 191, "64KiBSpan": coldReads },
+			warm64GlyphReads: warmReads,
+		},
+		faultAssertions: {
+			classification: "producer_test_assertions_only",
+			cowReadOnlySlotVaStatus: -5,
+			guestWritesOnFault: 0,
+			slotAndPriorBitmapMutatedBytes: 0,
+			source: "thunk/fastmem-fex/inline/test_m2_freetype_real.mjs",
+		},
+	};
 }
 
 function validateProtonModeDEvidence(record, label = "Z2 Proton Mode D") {
@@ -5584,6 +5722,14 @@ const c2GroupELive = c2GroupEArtifactDir ? parseC2GroupEArtifact(c2GroupEArtifac
 	pendingProducer: { runId: C2_PINNED_TRACE.runId, commit: C2_PINNED_TRACE.commit, artifactId: C2_PINNED_TRACE.artifactId, state: "pinned_C2_artifact_contains_Group_E_report" },
 	profiles: [],
 };
+const liveFreetypeSharedObjectEvidence = {
+	schema: "c3.freetype-shared-object-evidence.v1",
+	status: "both_evidence_records_validated_with_scope_separation",
+	crossScopeComparisonAllowed: false,
+	c2LiveLinux: parseC2FreetypeLive(c2FreetypeLiveDir),
+	z3StructuralProducerBundle: parseZ3FreetypeBundle(z3FreetypeBundleDir),
+	provenanceBoundary: "C2 is live ABI 10 Linux but its x86 guest backfills bitmap metadata from the returned projection; Z3 verifies a separate v8_mock_tlb_only producer-side zero-backfill bundle. C2 transparent shared-object status remains pending until C2 consumes that producer bundle and validates slot->bitmap with zero repair.",
+};
 const c1AtomicWinePreflight = parseC1AtomicWinePreflight(c1AtomicPreflightLogPath);
 const c1MarkedFrontend = c1FrontendDir ? parseC1MarkedFrontend(c1FrontendDir, c1AtomicWinePreflight) : null;
 const z2LiveWine = z2LiveWineDir ? parseZ2LiveWine(z2LiveWineDir) : null;
@@ -5683,6 +5829,7 @@ const report = {
 	z2SmallRectLatestRegression,
 	matchedStageCostAblation,
 	fiveWayAttributionMatrix,
+	liveFreetypeSharedObjectEvidence,
 	z2MultiOpPhaseAttribution,
 	z2ProtonModeD,
 	liveProtonModeD: z2ProtonModeD?.modeDAccepted === true,
@@ -5712,6 +5859,8 @@ const report = {
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
 console.log(`GUESTVA_COMPARE_REPORT_WRITTEN candidates=${candidates.length} accepted=${acceptedCandidates.filter((row) => row.status === "accepted-live-trace").length} genericLiveD=${liveDRecords.length} missingLiveD=${report.missingLiveDEvidence} liveWineModeD=${report.liveWineModeD} c2Profiles=${c2TraceImport?.profiles.length ?? 0}`);
+console.log(`GUESTVA_FREETYPE_C2_LIVE artifact=${liveFreetypeSharedObjectEvidence.c2LiveLinux.artifact.artifactId} liveLinuxIntegration=true classification=${liveFreetypeSharedObjectEvidence.c2LiveLinux.classification} transparentSharedObjectStatus=${liveFreetypeSharedObjectEvidence.c2LiveLinux.transparentSharedObjectStatus} dispatches=${liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.dispatches} bitmapSha256=${liveFreetypeSharedObjectEvidence.c2LiveLinux.guest.bitmapSha256}`);
+console.log(`GUESTVA_FREETYPE_Z3_STRUCTURAL artifact=${liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.artifact.artifactId} liveLinuxIntegration=false classification=${liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.classification} moduleSha256=${liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.moduleSha256} producerSlotZeroBackfill=${liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.producerSlotBitmap.readOnlyZeroBackfill}`);
 if (c1MarkedFrontend) {
 	console.log("GUESTVA_C1_STRUCTURAL_FRONTEND liveLinuxIntegration=false artifact=" + c1MarkedFrontend.artifactId + " run=" + c1MarkedFrontend.runId + " zipSha256=" + c1MarkedFrontend.zipSha256 + " provenanceSha256=" + c1MarkedFrontend.report.provenanceReportSha256 + " markedWasmSha256=" + c1MarkedFrontend.report.markedWasm.sha256);
 	const atomicWine = c1MarkedFrontend.atomicWinePreflight;

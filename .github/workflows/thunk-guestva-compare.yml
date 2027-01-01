@@ -71,6 +71,16 @@ jobs:
             "sha256:f62c20571a618d6f575d385b2b60b496c244e31e6bf4dde23645419dc1c677fb" \
             "$RUNNER_TEMP/guestva-pinned-c2"
           download_pinned \
+            "53093588313" "18383766368" \
+            "kwemu-inline-c-d-c2b1c2037911f6de9256f3e1585d22dd2ab95590" \
+            "sha256:9d310d6f2ea594e53c2914eae0baa2e02f0e66ebe29be239a42a0e49c2368974" \
+            "$RUNNER_TEMP/guestva-pinned-c2-freetype"
+          download_pinned \
+            "53097612222" "18385121467" \
+            "kwfex-z3-m2-freetype-live-bundle-9528deb7910c4a5e61da1e1c012e10c85e2122c3" \
+            "sha256:42b39455623fe7b484695d3310f1f69c9aa1658ff3e07f08b52e85d9e22aa98a" \
+            "$RUNNER_TEMP/guestva-pinned-z3-freetype"
+          download_pinned \
             "53037290213" "18358149315" \
             "guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec" \
             "sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b" \
@@ -143,6 +153,12 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18360538357" \
             --jq 'select(.size_in_bytes == 16332650 and .digest == "sha256:f62c20571a618d6f575d385b2b60b496c244e31e6bf4dde23645419dc1c677fb" and .workflow_run.id == 53039056673 and .workflow_run.head_sha == "649efd44d8b16d01bc47c98b3bc077574671b28a") | .id' \
             | grep -Fx '18360538357'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18383766368" \
+            --jq 'select(.size_in_bytes == 16534436 and .digest == "sha256:9d310d6f2ea594e53c2914eae0baa2e02f0e66ebe29be239a42a0e49c2368974" and .workflow_run.id == 53093588313 and .workflow_run.head_sha == "c2b1c2037911f6de9256f3e1585d22dd2ab95590") | .id' \
+            | grep -Fx '18383766368'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18385121467" \
+            --jq 'select(.size_in_bytes == 533142 and .digest == "sha256:42b39455623fe7b484695d3310f1f69c9aa1658ff3e07f08b52e85d9e22aa98a" and .workflow_run.id == 53097612222 and .workflow_run.head_sha == "92c701795e53493a25d651415268e039df71109a") | .id' \
+            | grep -Fx '18385121467'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18376820580" \
             --jq 'select(.size_in_bytes == 76049 and .digest == "sha256:9dedff39c0a9f5afe66181c634b909f87d5a0881b4c6816db770c567b122dd58" and .workflow_run.id == 53073871131 and .workflow_run.head_sha == "b41838760dc177f8d82886507d71a418acb6dc17") | .id' \
             | grep -Fx '18376820580'
@@ -173,6 +189,26 @@ jobs:
           [[ "${#c2_real_lib_lto_reports[@]}" -eq 1 ]]
           test -s "${c2_real_lib_lto_reports[0]}"
           echo "C2_REAL_LIB_LTO_PATH=${c2_real_lib_lto_reports[0]}" >> "$GITHUB_ENV"
+          mapfile -t c2_freetype_reports < <(find "$RUNNER_TEMP/guestva-pinned-c2-freetype" -type f -name m2-freetype-live.json -print)
+          [[ "${#c2_freetype_reports[@]}" -eq 1 ]]
+          test -s "${c2_freetype_reports[0]}"
+          mapfile -t c2_freetype_summaries < <(find "$RUNNER_TEMP/guestva-pinned-c2-freetype" -type f -name m2-freetype-live-summary.txt -print)
+          [[ "${#c2_freetype_summaries[@]}" -eq 1 ]]
+          test -s "${c2_freetype_summaries[0]}"
+          echo "C2_FREETYPE_LIVE_DIR=$RUNNER_TEMP/guestva-pinned-c2-freetype" >> "$GITHUB_ENV"
+          mapfile -t z3_freetype_real_reports < <(find "$RUNNER_TEMP/guestva-pinned-z3-freetype" -type f -name m2-freetype-real-report.json -print)
+          [[ "${#z3_freetype_real_reports[@]}" -eq 1 ]]
+          test -s "${z3_freetype_real_reports[0]}"
+          mapfile -t z3_freetype_dispatch_reports < <(find "$RUNNER_TEMP/guestva-pinned-z3-freetype" -type f -name m2-freetype-live-dispatch-report.json -print)
+          [[ "${#z3_freetype_dispatch_reports[@]}" -eq 1 ]]
+          test -s "${z3_freetype_dispatch_reports[0]}"
+          mapfile -t z3_freetype_wasm < <(find "$RUNNER_TEMP/guestva-pinned-z3-freetype" -type f -name m2_ft_real_w64.wasm -print)
+          [[ "${#z3_freetype_wasm[@]}" -eq 1 ]]
+          test -s "${z3_freetype_wasm[0]}"
+          mapfile -t z3_freetype_sha_lists < <(find "$RUNNER_TEMP/guestva-pinned-z3-freetype" -type f -name SHA256SUMS -print)
+          [[ "${#z3_freetype_sha_lists[@]}" -eq 1 ]]
+          (cd "$RUNNER_TEMP/guestva-pinned-z3-freetype" && sha256sum -c "${z3_freetype_sha_lists[0]}")
+          echo "Z3_FREETYPE_BUNDLE_DIR=$RUNNER_TEMP/guestva-pinned-z3-freetype" >> "$GITHUB_ENV"
           mapfile -t c1_reports < <(find "$RUNNER_TEMP/guestva-pinned-c1" -type f -name provenance-report.json -print)
           [[ "${#c1_reports[@]}" -eq 1 ]]
           test -s "${c1_reports[0]}"
@@ -490,6 +526,8 @@ jobs:
             --c2-artifact-dir "$RUNNER_TEMP/guestva-pinned-c2" \
             --c2-c11-atomics-json "$C2_C11_ATOMICS_PATH" \
             --c2-real-lib-lto-json "$C2_REAL_LIB_LTO_PATH" \
+            --c2-freetype-live-dir "$C2_FREETYPE_LIVE_DIR" \
+            --z3-freetype-bundle-dir "$Z3_FREETYPE_BUNDLE_DIR" \
             --c2-group-e-dir "$RUNNER_TEMP/guestva-pinned-c2" \
             --c1-frontend-dir "$RUNNER_TEMP/guestva-pinned-c1" \
             --c1-atomic-preflight-log "$C1_ATOMIC_PREFLIGHT_LOG" \
@@ -515,6 +553,44 @@ jobs:
             .c2RealLibLto.comparisonScope == "C2 real MIT C library LTO vs stock_kwemu" and
             (.c2RealLibLto.profiles | length) == 2
           ' "$RUNNER_TEMP/guestva-compare-report/report.json"
+          if ! jq -e '
+            .liveFreetypeSharedObjectEvidence.schema == "c3.freetype-shared-object-evidence.v1" and
+            .liveFreetypeSharedObjectEvidence.crossScopeComparisonAllowed == false and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.liveLinuxIntegration == true and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.classification == "published_view_with_guest_bitmap_backfill" and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.transparentSharedObjectStatus == "pending_producer_slot_bitmap_zero_backfill" and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.realBitmapHashVerified == true and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.guest.bitmapMetaProjected == true and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.guest.bitmapBytes == 506 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.guest.bitmapSha256 == "e2346683401920096fb0eb78b48e01dd895b56ed1815a4089db85ecae12a8bb7" and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.dispatches == 6 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.completed == 6 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.rejected == 0 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.residentInstanceCreates == 1 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.residentInstanceReuses == 5 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.pageSliceReadCalls == 191 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.pageSliceWriteCalls == 35 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.pageSliceFailures == 0 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.codeFlagDirectWriteViolations == 0 and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.cleanHalt == true and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.artifact.artifactId == "18383766368" and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.liveLinuxIntegration == false and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.classification == "v8_mock_tlb_only" and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.artifact.artifactId == "18385121467" and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.moduleSha256 == "16a6f53e66002590cab4c700ca086cf3a94d4543058966ec4102aae41396b53b" and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.producerSlotBitmap.readOnlyZeroBackfill == true and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.producerSlotBitmap.coldFontReads."4KiBBaseline" == 191 and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.producerSlotBitmap.coldFontReads."64KiBSpan" == 17 and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.producerSlotBitmap.warm64GlyphReads == 0 and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.faultAssertions.classification == "producer_test_assertions_only" and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.faultAssertions.cowReadOnlySlotVaStatus == -5 and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.faultAssertions.guestWritesOnFault == 0 and
+            .liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.faultAssertions.slotAndPriorBitmapMutatedBytes == 0
+          ' "$RUNNER_TEMP/guestva-compare-report/report.json"; then
+            echo '::error::FreeType shared-object evidence scope or counter contract failed.'
+            jq -c '.liveFreetypeSharedObjectEvidence' "$RUNNER_TEMP/guestva-compare-report/report.json"
+            exit 1
+          fi
           jq -e '
             .c1AtomicWinePreflight.liveLinuxIntegration == false and
             .c1AtomicWinePreflight.genericMitLibs.liveLinuxIntegration == false and
@@ -969,6 +1045,10 @@ jobs:
             ([.h3MultisizeCeiling.d0VsMru[] as $row | ($row.size + ": " + ([$row.comparisons | to_entries[] | (.key + "=" + (.value.d0FasterOperationCount | tostring) + "/" + ($row.operationsCompared | tostring))] | join(", ")))] | join("; ")),
             "",
             "C2 binding counters are reported by bindingModel with callbacks, base queries, and prebinds kept separate from translation imports.",
+            "",
+            "## FreeType shared-object evidence (scope-separated)",
+            "C2 live ABI 10 Linux artifact \(.liveFreetypeSharedObjectEvidence.c2LiveLinux.artifact.artifactId) validates the published glyph view and exact bitmap hash, but the guest still projects bitmap metadata back into the slot: classification=\(.liveFreetypeSharedObjectEvidence.c2LiveLinux.classification), transparent shared-object status=\(.liveFreetypeSharedObjectEvidence.c2LiveLinux.transparentSharedObjectStatus), dispatches=\(.liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.dispatches), resident create/reuses=\(.liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.residentInstanceCreates)/\(.liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.residentInstanceReuses), page-slice reads/writes=\(.liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.pageSliceReadCalls)/\(.liveFreetypeSharedObjectEvidence.c2LiveLinux.hostSummary.pageSliceWriteCalls), bitmap SHA-256=\(.liveFreetypeSharedObjectEvidence.c2LiveLinux.guest.bitmapSha256).",
+            "Z3 FreeType artifact \(.liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.artifact.artifactId) verifies producer-side slot->bitmap zero-backfill as structural `v8_mock_tlb_only` evidence (`liveLinuxIntegration=false`), not live Linux evidence: module SHA-256=\(.liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.moduleSha256), cold face reads 4 KiB baseline/64 KiB span=\(.liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.producerSlotBitmap.coldFontReads.\"4KiBBaseline\")/\(.liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.producerSlotBitmap.coldFontReads.\"64KiBSpan\"), warm 64-glyph reads=\(.liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.producerSlotBitmap.warm64GlyphReads), COW-RO status=\(.liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.faultAssertions.cowReadOnlySlotVaStatus), mutated bytes=\(.liveFreetypeSharedObjectEvidence.z3StructuralProducerBundle.faultAssertions.slotAndPriorBitmapMutatedBytes). Cross-scope ratio is disabled; C2 transparent zero-backfill remains pending a live consumer test.",
             "Performance claims: disabled"
           ' "$RUNNER_TEMP/guestva-compare-report/report.json" | tee -a "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/guestva-compare-report/summary.md"
 
