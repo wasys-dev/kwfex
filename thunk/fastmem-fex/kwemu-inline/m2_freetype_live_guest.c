@@ -239,6 +239,15 @@ static int append_glyph_record(uint8_t *out, size_t cap, size_t *used,
 	return 0;
 }
 
+static int valid_published_size(uint64_t arena_va, uint32_t arena_cap,
+				const FT_FaceRec *face)
+{
+	const FT_SizeRec *size = face->size;
+	return size && contains_range(arena_va, arena_cap, size, sizeof(*size)) &&
+		size->face == face && !size->generic.data &&
+		!size->generic.finalizer && !size->internal;
+}
+
 static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
 				   uint64_t face_va, uint64_t slot_va,
 				   const struct m2_bitmap_meta_v1 *meta,
@@ -265,7 +274,8 @@ static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
 	    !contains_range(arena_va, arena_cap, face->style_name, 1) ||
 	    strcmp(face->family_name, "DejaVu Sans") != 0 ||
 	    face->available_sizes || face->charmaps || face->generic.data ||
-	    face->generic.finalizer || face->size || face->charmap || face->driver ||
+	    face->generic.finalizer || !valid_published_size(arena_va, arena_cap, face) ||
+	    face->charmap || face->driver ||
 	    face->memory || face->stream || face->extensions || face->internal ||
 	    slot->library || slot->face != face || !slot->glyph_index ||
 	    slot->next || slot->generic.data ||
@@ -298,18 +308,29 @@ static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
 static void print_object_fields(const char *phase, uint32_t code,
 				const FT_FaceRec *face, const FT_GlyphSlotRec *slot)
 {
+	const FT_SizeRec *size = face->size;
+	const FT_Size_Metrics *m = &size->metrics;
 	fprintf(stderr,
 		"KWFEX_M2_FREETYPE_OBJECT_FIELDS {\"phase\":\"%s\",\"code\":%u,"
 		"\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\",\"slot_face_va\":\"0x%llx\","
+		"\"size_va\":\"0x%llx\",\"size_face_va\":\"0x%llx\",\"size_bytes\":%zu,"
+		"\"size_private_clear\":%s,"
 		"\"face_fields\":{\"num_faces\":%lld,\"face_index\":%lld,\"units_per_EM\":%u,"
 		"\"ascender\":%d,\"descender\":%d,\"height\":%d,\"max_advance_width\":%d,"
 		"\"underline_position\":%d,\"underline_thickness\":%d,"
 		"\"bbox\":{\"xMin\":%lld,\"yMin\":%lld,\"xMax\":%lld,\"yMax\":%lld}},"
 		"\"slot_fields\":{\"glyph_index\":%u,\"linear_hori_advance\":%lld,"
-		"\"linear_vert_advance\":%lld,\"face_matches\":%s}}\n",
+		"\"linear_vert_advance\":%lld,\"face_matches\":%s},"
+		"\"size_fields\":{\"x_ppem\":%u,\"y_ppem\":%u,\"x_scale\":%lld,"
+		"\"y_scale\":%lld,\"ascender\":%lld,\"descender\":%lld,"
+		"\"height\":%lld,\"max_advance\":%lld}}\n",
 		phase, code, (unsigned long long)(uintptr_t)face,
 		(unsigned long long)(uintptr_t)slot,
 		(unsigned long long)(uintptr_t)slot->face,
+		(unsigned long long)(uintptr_t)size,
+		(unsigned long long)(uintptr_t)size->face, sizeof(*size),
+		!size->generic.data && !size->generic.finalizer && !size->internal
+			? "true" : "false",
 		(long long)face->num_faces, (long long)face->face_index,
 		(unsigned)face->units_per_EM, (int)face->ascender, (int)face->descender,
 		(int)face->height, (int)face->max_advance_width,
@@ -317,7 +338,11 @@ static void print_object_fields(const char *phase, uint32_t code,
 		(long long)face->bbox.xMin, (long long)face->bbox.yMin,
 		(long long)face->bbox.xMax, (long long)face->bbox.yMax,
 		(unsigned)slot->glyph_index, (long long)slot->linearHoriAdvance,
-		(long long)slot->linearVertAdvance, slot->face == face ? "true" : "false");
+		(long long)slot->linearVertAdvance, slot->face == face ? "true" : "false",
+		(unsigned)m->x_ppem, (unsigned)m->y_ppem,
+		(long long)m->x_scale, (long long)m->y_scale,
+		(long long)m->ascender, (long long)m->descender,
+		(long long)m->height, (long long)m->max_advance);
 }
 
 /* Read only the producer-published graph. The digest uses the same canonical
@@ -574,7 +599,8 @@ int main(void)
 		return stop_with_error("direct_face_dereference", face->num_glyphs,
 				       6253, font, arena);
 	if (face->available_sizes || face->charmaps || face->generic.data ||
-	    face->generic.finalizer || face->size || face->charmap || face->driver ||
+	    face->generic.finalizer || !valid_published_size(arena_va,
+		    M2_FREETYPE_ARENA_BYTES, face) || face->charmap || face->driver ||
 	    face->memory || face->stream || face->extensions || face->internal ||
 	    slot->library || slot->face != face || slot->next || slot->generic.data ||
 	    slot->generic.finalizer || slot->subglyphs || slot->other || slot->internal)
@@ -712,6 +738,9 @@ int main(void)
 		(const struct FT_GlyphSlotRec_ *)(uintptr_t)primary_probe.slot_va;
 	const char *cached_family = primary_face->family_name;
 	const char *cached_style = primary_face->style_name;
+	const FT_SizeRec *cached_size = primary_face->size;
+	FT_SizeRec primary_size_copy;
+	memcpy(&primary_size_copy, cached_size, sizeof(primary_size_copy));
 	FT_FaceRec primary_face_copy;
 	FT_GlyphSlotRec primary_slot_copy;
 	memcpy(&primary_face_copy, primary_face, sizeof(primary_face_copy));
@@ -726,19 +755,26 @@ int main(void)
 	const struct FT_GlyphSlotRec_ *second_full_slot =
 		(const struct FT_GlyphSlotRec_ *)(uintptr_t)second_probe.slot_va;
 	if (primary_face == second_full_face || primary_slot == second_full_slot ||
+	    cached_size == second_full_face->size ||
+	    second_full_face->size->face != second_full_face ||
+	    cached_size->face != primary_face ||
 	    primary_slot->face != primary_face || second_full_slot->face != second_full_face ||
 	    primary_slot->face == second_full_face || second_full_slot->face == primary_face)
 		return stop_with_error("dual_face_cross_link", second_probe.face_va,
 				       primary_probe.face_va, font, arena);
 	FT_FaceRec second_face_copy;
 	FT_GlyphSlotRec second_slot_copy;
+	const FT_SizeRec *second_size = second_full_face->size;
+	FT_SizeRec second_size_copy;
 	memcpy(&second_face_copy, second_full_face, sizeof(second_face_copy));
 	memcpy(&second_slot_copy, second_full_slot, sizeof(second_slot_copy));
+	memcpy(&second_size_copy, second_size, sizeof(second_size_copy));
 	char primary_bitmap_after[65];
 	digest_hex((const uint8_t *)(uintptr_t)primary_probe.bitmap_va,
 		   primary_probe.bitmap_bytes, primary_bitmap_after);
 	if (memcmp(&primary_face_copy, primary_face, sizeof(primary_face_copy)) ||
 	    memcmp(&primary_slot_copy, primary_slot, sizeof(primary_slot_copy)) ||
+	    memcmp(&primary_size_copy, cached_size, sizeof(primary_size_copy)) ||
 	    strcmp(primary_bitmap_after, primary_probe.bitmap_sha256))
 		return stop_with_error("dual_primary_changed", face_va, 0, font, arena);
 	print_dual_glyph("primary", 'A', &primary_probe);
@@ -795,7 +831,9 @@ int main(void)
 		    strcmp(multi_face->family_name, "DejaVu Sans") != 0 ||
 		    multi_face->available_sizes || multi_face->charmaps ||
 		    multi_face->generic.data || multi_face->generic.finalizer ||
-		    multi_face->size || multi_face->charmap || multi_face->driver ||
+		    multi_face->size != cached_size ||
+		    !valid_published_size(arena_va, M2_FREETYPE_ARENA_BYTES, multi_face) ||
+		    multi_face->charmap || multi_face->driver ||
 		    multi_face->memory || multi_face->stream || multi_face->extensions ||
 		    multi_face->internal || multi_slot->library || multi_slot->face != multi_face ||
 		    multi_slot->next || multi_slot->generic.data ||
@@ -815,6 +853,7 @@ int main(void)
 					    slot_va, &multi_meta, &multi_face,
 					    &multi_slot) != 0 ||
 		    multi_face != primary_face || multi_slot != primary_slot ||
+		    primary_face->size != cached_size ||
 		    primary_face->family_name != cached_family ||
 		    primary_face->style_name != cached_style) {
 			free(multi_payload);
@@ -933,6 +972,8 @@ int main(void)
 		primary_face;
 	const struct FT_GlyphSlotRec_ *parent_slot = primary_slot;
 	if (parent_face->glyph != parent_slot ||
+	    parent_face->size != cached_size ||
+	    !valid_published_size(arena_va, M2_FREETYPE_ARENA_BYTES, parent_face) ||
 	    parent_face->family_name != cached_family ||
 	    parent_face->style_name != cached_style) {
 		free(multi_payload);
@@ -944,6 +985,7 @@ int main(void)
 			? -parent_slot->bitmap.pitch : parent_slot->bitmap.pitch);
 	uint8_t *parent_face_copy = malloc(sizeof(*parent_face));
 	uint8_t *parent_slot_copy = malloc(sizeof(*parent_slot));
+	FT_SizeRec parent_size_copy;
 	uint8_t *parent_bitmap_copy = malloc(parent_bitmap_bytes ? parent_bitmap_bytes : 1u);
 	if (!parent_face_copy || !parent_slot_copy || !parent_bitmap_copy) {
 		free(parent_face_copy);
@@ -954,6 +996,7 @@ int main(void)
 	}
 	memcpy(parent_face_copy, parent_face, sizeof(*parent_face));
 	memcpy(parent_slot_copy, parent_slot, sizeof(*parent_slot));
+	memcpy(&parent_size_copy, cached_size, sizeof(parent_size_copy));
 	if (parent_bitmap_bytes != 0)
 		memcpy(parent_bitmap_copy, parent_slot->bitmap.buffer, parent_bitmap_bytes);
 	const pid_t child = fork();
@@ -995,6 +1038,7 @@ int main(void)
 		if (validate_published_slot(arena_va, child_cap, child_face_va,
 					    child_slot_va, &child_meta,
 					    &child_face, &child_slot) != 0 ||
+		    child_face->size != cached_size ||
 		    child_face->family_name != cached_family ||
 		    child_face->style_name != cached_style)
 			_exit(66);
@@ -1046,6 +1090,7 @@ int main(void)
 	const int parent_unchanged =
 		memcmp(parent_face_copy, parent_face, sizeof(*parent_face)) == 0 &&
 		memcmp(parent_slot_copy, parent_slot, sizeof(*parent_slot)) == 0 &&
+		memcmp(&parent_size_copy, cached_size, sizeof(parent_size_copy)) == 0 &&
 		(parent_bitmap_bytes == 0 ||
 		 memcmp(parent_bitmap_copy, parent_slot->bitmap.buffer,
 			parent_bitmap_bytes) == 0);
@@ -1058,7 +1103,7 @@ int main(void)
 				       font, arena);
 	}
 	fprintf(stderr,
-		"KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 guest_slot_repair=false transparent_object_sharing=true liveLinuxIntegration=true\n");
+		"KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 parent_size_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 guest_slot_repair=false transparent_object_sharing=true liveLinuxIntegration=true\n");
 	status_out = UINT32_MAX;
 	request.op = M2_FT_DONE_FACE;
 	status = m2_transport(&request, 0);
@@ -1074,6 +1119,8 @@ int main(void)
 		   second_probe.bitmap_bytes, second_bitmap_after);
 	if (memcmp(&second_face_copy, second_full_face, sizeof(second_face_copy)) ||
 	    memcmp(&second_slot_copy, second_full_slot, sizeof(second_slot_copy)) ||
+	    second_full_face->size != second_size ||
+	    memcmp(&second_size_copy, second_size, sizeof(second_size_copy)) ||
 	    strcmp(second_bitmap_after, second_probe.bitmap_sha256)) {
 		free(multi_payload);
 		return stop_with_error("secondary_changed_on_primary_close",
@@ -1084,6 +1131,7 @@ int main(void)
 			    'C', &after_close) != 0 ||
 	    after_close.face_va != second_probe.face_va ||
 	    after_close.slot_va != second_probe.slot_va ||
+	    second_full_face->size != second_size ||
 	    after_close.family_va != second_probe.family_va ||
 	    after_close.style_va != second_probe.style_va) {
 		free(multi_payload);

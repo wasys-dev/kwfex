@@ -280,6 +280,8 @@ const cowPassLine = guestLog.split(/\r?\n/).find((line) =>
   line.includes('KWFEX_M2_FREETYPE_COW_PASS child_code=66 '));
 assert.match(cowPassLine, /guest_slot_repair=false transparent_object_sharing=true/,
   'fork COW proof repaired instead of sharing producer-published objects');
+assert.match(cowPassLine, /parent_size_unchanged=1/,
+  'fork COW proof did not preserve the parent size');
 
 const protect = guestLog.split(/\r?\n/).filter((line) =>
   line.includes('KWFEX_M2_FREETYPE_PROTECT_PASS '));
@@ -547,10 +549,21 @@ for (const fields of objectFields) {
   assert.equal(fields.face_va, view.face_va, 'object witness read a different face');
   assert.equal(fields.slot_va, view.slot_va, 'object witness read a different slot');
   assert.equal(fields.slot_face_va, fields.face_va, 'slot points at another face');
+  assert.equal(fields.size_face_va, fields.face_va, 'size points at another face');
+  assert.equal(fields.size_private_clear, true, 'size exposed private or generic pointers');
+  assert.equal(fields.size_bytes, 88, 'unexpected LP64 FT_SizeRec size');
+  const arena = ['secondary', 'secondary_after_primary_close'].includes(fields.phase)
+    ? secondaryArena : primaryArena;
+  assert.ok(containsSpan(arena, { va: fields.size_va, bytes: fields.size_bytes }),
+    'size escaped its face arena');
   assert.deepEqual(fields.face_fields, multiOracle.face_fields,
     fields.phase + " glyph " + fields.code + " face fields differ from native");
   assert.deepEqual(fields.slot_fields, native.slot_fields,
     fields.phase + " glyph " + fields.code + " slot fields differ from native");
+  assert.deepEqual(fields.size_fields, native.size_fields,
+    fields.phase + " glyph " + fields.code + " size metrics differ from native");
+  assert.deepEqual(native.size_fields, multiOracle.size_fields,
+    'native size metrics changed across glyphs');
   assert.equal(fields.slot_fields.face_matches, true);
   assert.ok(fields.slot_fields.glyph_index > 0);
 }
@@ -560,6 +573,13 @@ assert.notEqual(objectFields[1].slot_face_va, dualGlyphs[1].face_va,
   'primary slot links to the secondary face');
 assert.notEqual(objectFields[2].slot_face_va, dualGlyphs[0].face_va,
   'secondary slot links to the primary face');
+const primarySize = objectFields[1].size_va;
+const secondarySize = objectFields[2].size_va;
+assert.notEqual(primarySize, secondarySize, 'independent faces share a size');
+for (const fields of objectFields.filter((item) => ['multi', 'cow'].includes(item.phase)))
+  assert.equal(fields.size_va, primarySize, 'primary size changed across glyphs or fork');
+assert.equal(objectFields.at(-1).size_va, secondarySize,
+  'closing the primary face changed the secondary size');
 
 const coldOutput = parseMarker('KWFEX_M2_FREETYPE_COLD_OUTPUT ')[0];
 assert.equal(coldOutput.fork_child, true);
@@ -607,7 +627,7 @@ assert.equal(summary.kernelResolverFaults + summary.codePageGuardRejects, restar
 const summaryModuleSha256 = summaryLine.match(
   /^KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=([0-9a-f]{64}) /)?.[1];
 assert.equal(summaryModuleSha256,
-  '627291f22041eb7ce781dcfcd93c708bfb0504b6cf9b93b7375e905dee2e725e',
+  'a44d4f2247bc63f0482b272ab51cc50f90bf8183e4870ef728827c33eb1a8db6',
   'live FreeType module differs from the pinned Z3 LP64 artifact');
 assert.ok(BigInt(summary.pageSliceReadCalls) > 0n);
 assert.ok(BigInt(summary.pageSliceWriteCalls) > 0n);
@@ -618,10 +638,10 @@ assert.equal(Number(summaryLine.match(/codeFlagDirectWriteViolations=(\d+)/)?.[1
 const report = {
   schema: 'kwfex-c2-m2-freetype-live-linux/v2',
   source: {
-    z3Head: '0a482bc4924f9959a09a2dc93cd261658c86ea6f',
-    z3Run: '53137730048',
-    z3ArtifactId: '18400948945',
-    z3ArtifactSha256: '72d9c0cd38a994ac0c38af66938984e06b4c5fb374aa753b016ef85d46d6e3bf',
+    z3Head: 'bf587eeb0f59ff2c8292a5d7753533a3323f1a6f',
+    z3Run: '53138725711',
+    z3ArtifactId: '18400114599',
+    z3ArtifactSha256: '84c75f904433176630f2e18acf6a295d9fb48c799febfaa253275b78848cdf8f',
     moduleSha256: summaryModuleSha256,
     freetypeVersion: oracle.freetype_version,
     fairStockX86FreetypeBaseline: 'pending_x86_ft_static',
@@ -648,7 +668,8 @@ const report = {
   },
   forkCow: { child: cowChild, parentUnchanged: true },
   simultaneousFaces: { ...dualPass, glyphs: dualGlyphs },
-  objectFields: { nativeFace: multiOracle.face_fields, observations: objectFields,
+  objectFields: { nativeFace: multiOracle.face_fields, nativeSize: multiOracle.size_fields,
+    observations: objectFields,
     nativeSlots: nativeMulti.map(({ code, slot_fields }) => ({ code, ...slot_fields })) },
   forkColdOutput: coldOutput,
   newFaceInput: faceInputMeasurements,
@@ -678,6 +699,8 @@ process.stdout.write(
   'KWFEX_M2_FREETYPE_DUAL_VERIFY_PASS separate_arenas=1 source_zeroed=1 native_glyph_parity=1 primary_unchanged=1 secondary_after_primary_close=1 both_closed=1 guest_slot_repair=false liveLinuxIntegration=true\n');
 process.stdout.write(
   'KWFEX_M2_FREETYPE_OBJECT_FIELDS_VERIFY_PASS native_glyphs=64 slot_face_links=1 independent_faces=1 cow=1 liveLinuxIntegration=true\n');
+process.stdout.write(
+  'KWFEX_M2_FREETYPE_SIZE_VERIFY_PASS native_metrics=1 size_face_links=1 independent_sizes=1 stable_sizes=1 cow_parent_unchanged=1 liveLinuxIntegration=true\n');
 process.stdout.write(
   `KWFEX_M2_FREETYPE_BITMAP_REUSE_VERIFY_PASS glyphs=64 distinct_addresses=${bitmapStorage.size} reuses=${bitmapReuses} size_changes_on_reuse=${bitmapSizeChanges} published_bytes=${bitmapPublishedBytes} observed_capacity_bytes=${bitmapObservedCapacity} liveLinuxIntegration=true\n`);
 process.stdout.write(
