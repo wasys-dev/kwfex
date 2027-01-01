@@ -27,6 +27,7 @@ enum {
   KBT1_CMD_BLIT_ALPHA_OVER  = 3u,
   KBT1_CMD_BLIT_CONST_ALPHA = 4u,
   KBT1_CMD_SCROLL_SELF      = 5u, /* Directional memmove-safe self-overlapping pan/scroll */
+  KBT1_CMD_BLIT_PREMUL_ALPHA = 6u, /* Exact Win32 GdiAlphaBlend AC_SRC_OVER|AC_SRC_ALPHA; flags&0xff = const_alpha */
 };
 
 struct __attribute__((packed)) kbt1_cmd_v1 {

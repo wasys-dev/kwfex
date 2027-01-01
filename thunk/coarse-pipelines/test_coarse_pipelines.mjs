@@ -843,6 +843,67 @@ for (const [dir, sx, sy, dx, dy, rw, rh] of scrollDirs) {
 }
 console.log(`PASS [KBT1_SCROLL_SELF_4DIR] dirs=right,left,down,up parity=exact cow_ro=-5 liveLinuxIntegration=false`);
 
+/* KBT1_CMD_BLIT_PREMUL_ALPHA (op=6): exact Win32 GdiAlphaBlend parity
+ * across ca=255 and ca=180, SIMD128 vs scalar vs JS reference! */
+function refPremulBlend(dst, src, w, h, srcW, srcFmt, ca) {
+  const out = new Uint8Array(dst);
+  const srI = srcFmt === 0 ? 2 : 0, sbI = srcFmt === 0 ? 0 : 2;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const si = (y * srcW + x) * 4;
+      const di = (y * KB_W + x) * 4;
+      const sa = src[si + 3];
+      if (sa === 0 || ca === 0) continue;
+      const saEff = ca === 255 ? sa : Math.floor((sa * ca + 127) / 255);
+      const invA = 255 - saEff;
+      const sr = ca === 255 ? src[si + srI] : Math.floor((src[si + srI] * ca + 127) / 255);
+      const sg = ca === 255 ? src[si + 1]   : Math.floor((src[si + 1]   * ca + 127) / 255);
+      const sb = ca === 255 ? src[si + sbI] : Math.floor((src[si + sbI] * ca + 127) / 255);
+      out[di + 0] = Math.min(255, sb + Math.floor((dst[di + 0] * invA + 127) / 255));
+      out[di + 1] = Math.min(255, sg + Math.floor((dst[di + 1] * invA + 127) / 255));
+      out[di + 2] = Math.min(255, sr + Math.floor((dst[di + 2] * invA + 127) / 255));
+      out[di + 3] = Math.min(255, saEff + Math.floor((dst[di + 3] * invA + 127) / 255));
+    }
+  }
+  return out;
+}
+/* Build valid premultiplied 128x128 sprite atlas (BGRA) from kbtAtlas */
+const pmAtlas = new Uint8Array(kbtAtlas.length);
+for (let i = 0; i < kbtAtlas.length; i += 4) {
+  const a = kbtAtlas[i + 3];
+  pmAtlas[i + 0] = Math.floor((kbtAtlas[i + 2] * a + 127) / 255); /* B */
+  pmAtlas[i + 1] = Math.floor((kbtAtlas[i + 1] * a + 127) / 255); /* G */
+  pmAtlas[i + 2] = Math.floor((kbtAtlas[i + 0] * a + 127) / 255); /* R */
+  pmAtlas[i + 3] = a;
+}
+kbtHost.writeBytes(KB_ATLAS, pmAtlas);
+for (const ca of [255, 180]) {
+  const cmd = Buffer.alloc(64);
+  cmd.writeUInt32LE(6, 0); /* KBT1_CMD_BLIT_PREMUL_ALPHA */
+  cmd.writeUInt32LE(ca, 4);
+  cmd.writeInt32LE(0, 8); cmd.writeInt32LE(0, 12);
+  cmd.writeUInt32LE(128, 16); cmd.writeUInt32LE(128, 20);
+  cmd.writeUInt32LE(0, 28); /* src_fmt = BGRA (same-fmt fast SIMD path!) */
+  cmd.writeBigUInt64LE(KB_ATLAS, 32);
+  cmd.writeUInt32LE(128 * 4, 40);
+  cmd.writeUInt32LE(128, 56); cmd.writeUInt32LE(128, 60);
+  kbtHost.writeBytes(KB_CMDS, cmd);
+  kbtHost.writeBytes(KB_DIB, kbtOracleFrame);
+  kbtHost.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+  ok(kbt.kbt1_exec_batch(KB_REQ) === 0, `KBT1 PREMUL SIMD ca=${ca} ok`);
+  const expPm = refPremulBlend(kbtOracleFrame, pmAtlas, 128, 128, 128, 0, ca);
+  const expPmSha = sha256(expPm);
+  ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === expPmSha,
+    `KBT1 PREMUL SIMD ca=${ca} bit-exact SHA-256 match`);
+  kbtHost.writeBytes(KB_DIB, kbtOracleFrame);
+  ok(kbt.kbt1_exec_batch_scalar(KB_REQ) === 0, `KBT1 PREMUL scalar ca=${ca} ok`);
+  ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === expPmSha,
+    `KBT1 PREMUL scalar ca=${ca} bit-exact SHA-256 match`);
+}
+/* Restore straight RGBA atlas for ABI 10 dispatcher test below */
+kbtHost.writeBytes(KB_ATLAS, kbtAtlas);
+console.log(`PASS [KBT1_PREMUL_ALPHA_WIN32] ca=255,180 src_fmt=BGRA simd_vs_scalar_vs_ref=exact liveLinuxIntegration=false`);
+
 /* ============================================================================
  * 4. ABI 10 Resident Coarse Dispatcher Smoke Test (KTX1 + KAD1 + KBT1)
  * ============================================================================ */
