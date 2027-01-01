@@ -2142,7 +2142,8 @@ if (w64Path) {
           `${label} renders the loaded outline exactly once`);
         return checkSubpixel(mode, label);
       };
-      loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [0, 1, 0, 0, 0, 0], nativeA);
+      // The consumed-slot rejection above invalidates the cached pixel size.
+      loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [1, 1, 0, 0, 0, 0], nativeA);
       const direct = renderMode();
       loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [0, 1, 0, 0, 0, 0], nativeA);
       const before = calls(), writes = w64Writes, arena = Buffer.from(readFn(freshArena, 65536));
