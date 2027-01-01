@@ -647,7 +647,10 @@ jobs:
           node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
             --manifest thunk/fastmem-fex/inline/manifests/freetype_core.json \
             --out out/gen_freetype_core.hpp
-          printf '#include "gen_wine_primitive_funcs.hpp"\n#include "gen_freetype_core.hpp"\nextern "C" int kwfex_tg_gen_smoke(void) { return 0; }\n' > out/gen_bridge_smoke.cpp
+          node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
+            --manifest thunk/fastmem-fex/inline/manifests/zlib_core.json \
+            --out out/gen_zlib_core.hpp
+          printf '#include "gen_wine_primitive_funcs.hpp"\n#include "gen_freetype_core.hpp"\n#include "gen_zlib_core.hpp"\nextern "C" int kwfex_tg_gen_smoke(void) { return 0; }\n' > out/gen_bridge_smoke.cpp
           clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
             -I thunk/fastmem-fex/inline -I out -c out/gen_bridge_smoke.cpp -o out/gen_bridge_smoke_w32.o
@@ -686,7 +689,7 @@ jobs:
 
           # Real upstream FreeType 2.13.3 (FTL license, zero GPL) parity across
           # native x86-64, wasm32 (4 variants, imports=12), and real wasm64 LP64!
-          sudo apt-get install -y -q --no-install-recommends fonts-dejavu-core
+          sudo apt-get install -y -q --no-install-recommends fonts-dejavu-core zlib1g-dev
           FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
           FONT_SIZE=$(stat -c%s "$FONT_TTF")
           echo "Using real TTF: $FONT_TTF ($FONT_SIZE bytes)"
@@ -783,7 +786,12 @@ jobs:
             -I "$FT_ROOT/include" \
             thunk/fastmem-fex/inline/examples/ft_live_x86_probe.c \
             -o out/ft_live_x86_probe
-          ./out/ft_live_x86_probe --selftest-abi > out/ft_live_x86_probe_abi.json
+          clang -static -std=c11 -O2 -Wall -Wextra -Werror \
+            -I "$FT_ROOT/include" \
+            thunk/fastmem-fex/inline/examples/ft_live_x86_probe.c \
+            -o out/ft_live_x86_probe_static
+          ./out/ft_live_x86_probe_static --selftest-abi > out/ft_live_x86_probe_abi.json
+          file out/ft_live_x86_probe_static | grep -q 'statically linked'
           node --input-type=module -e '
             import { readFileSync, writeFileSync } from "node:fs";
             import { DEFAULT_TLB_LAYOUT, emitGuestVAVariants } from "./thunk/fastmem-fex/inline/guestva_inline_emitter.mjs";
@@ -806,11 +814,55 @@ jobs:
           cat out/m2-freetype-live-dispatch-summary.txt >> "$GITHUB_STEP_SUMMARY"
           mkdir -p out/m2-ft-live-bundle
           cp out/m2_ft_real_w32_up64.wasm out/m2_ft_real_w32_up32.wasm out/m2_ft_real_w64.wasm \
-             out/ft_live_x86_probe out/ft_live_x86_probe_abi.json \
+             out/ft_live_x86_probe out/ft_live_x86_probe_static out/ft_live_x86_probe_abi.json \
              thunk/fastmem-fex/inline/ft_live_c2_dispatch.mjs \
              out/m2-freetype-real-report.json out/m2-freetype-live-dispatch-report.json \
              out/m2-ft-live-bundle/
           (cd out/m2-ft-live-bundle && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+
+          # Milestone M3: 3rd real upstream library manifest (zlib_core.json) verified
+          # against native x86-64 <zlib.h> z_stream + RFC-1950 interop w/ node:zlib!
+          cat > out/zlib_abi_probe.c << 'EOF'
+          #include <stddef.h>
+          #include <stdio.h>
+          #include <zlib.h>
+          int main(void) {
+            printf("{\"sizeof_z_stream\":%zu,\"off_next_in\":%zu,\"off_avail_in\":%zu,\"off_total_in\":%zu,\"off_next_out\":%zu,\"off_avail_out\":%zu,\"off_total_out\":%zu,\"off_msg\":%zu,\"off_state\":%zu,\"off_zalloc\":%zu,\"off_zfree\":%zu,\"off_opaque\":%zu,\"off_data_type\":%zu,\"off_adler\":%zu,\"off_reserved\":%zu}\n",
+              sizeof(z_stream), offsetof(z_stream, next_in), offsetof(z_stream, avail_in), offsetof(z_stream, total_in),
+              offsetof(z_stream, next_out), offsetof(z_stream, avail_out), offsetof(z_stream, total_out),
+              offsetof(z_stream, msg), offsetof(z_stream, state), offsetof(z_stream, zalloc),
+              offsetof(z_stream, zfree), offsetof(z_stream, opaque), offsetof(z_stream, data_type),
+              offsetof(z_stream, adler), offsetof(z_stream, reserved));
+            return 0;
+          }
+          EOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror out/zlib_abi_probe.c -o out/zlib_abi_probe
+          ./out/zlib_abi_probe > out/zlib_x86_64_abi.json
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_zlib_stream_consumer.cpp -o out/m3_zlib_w32.o
+          wasm-ld --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3z_ptr_size --export=m3z_long_size --export=m3z_zstream_size \
+            --export=m3z_deflate_init --export=m3z_deflate_step --export=m3z_deflate_end \
+            --export=m3z_inflate_init --export=m3z_inflate_step --export=m3z_inflate_end \
+            out/m3_zlib_w32.o -o out/m3_zlib_w32.wasm
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_zlib_stream_consumer.cpp -o out/m3_zlib_w64.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3z_ptr_size --export=m3z_long_size --export=m3z_zstream_size \
+            --export=m3z_deflate_init --export=m3z_deflate_step --export=m3z_deflate_end \
+            --export=m3z_inflate_init --export=m3z_inflate_step --export=m3z_inflate_end \
+            out/m3_zlib_w64.o -o out/m3_zlib_w64.wasm
+          node --check thunk/fastmem-fex/inline/test_m3_zlib_stream.mjs
+          node thunk/fastmem-fex/inline/test_m3_zlib_stream.mjs \
+            --w32 out/m3_zlib_w32.wasm \
+            --w64 out/m3_zlib_w64.wasm \
+            --zlib-abi out/zlib_x86_64_abi.json \
+            --report out/m3-zlib-stream-report.json | tee out/m3-zlib-stream-summary.txt
+          cat out/m3-zlib-stream-summary.txt >> "$GITHUB_STEP_SUMMARY"
           node --check thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs
           node thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs \
             --input out/fex_thunkgen_bridge_consumer.wasm \
