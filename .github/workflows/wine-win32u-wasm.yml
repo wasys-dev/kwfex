@@ -519,13 +519,26 @@ jobs:
           fi
 
           # Zero-copy Linux-MM FastMem bridge (multi-memory C2 UP64 + UP32, ZERO g_fp_src/dst staging buffers!)
+          # Extract verbatim Wine 11.0 blend_rgb / get_field / rgb_to_pixel_masks / blend_argb* for multi-format KPF1!
+          mkdir -p "$RUNNER_TEMP/zc_inc"
+          python3 "$SRC/extract_wine_blend.py" \
+            "$WINE/dlls/win32u/dibdrv/primitives.c" \
+            "$WINE/COPYING.LIB" \
+            "$RUNNER_TEMP/zc_inc/wine_dib_blend_subset.inc" \
+            "$OUT/dibdrv-zc-blend-provenance.json"
           clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
-            -mno-simd128 -mno-atomics -Wall -Wextra -Werror -I"$SRC/dibdrv-lib" \
+            -mno-simd128 -mno-atomics -Wall -Wextra -Werror -Wno-unused-function \
+            -I"$SRC/dibdrv-lib" -I"$RUNNER_TEMP/zc_inc" \
             -c "$SRC/dibdrv-lib/dibdrv_full_prims_fastmem.c" -o "$RUNNER_TEMP/dibdrv_zc.o"
           wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_dib_zc_solid_8888 \
             --export=kwfex_dib_zc_copy_8888 \
             --export=kwfex_dib_zc_blend_8888 \
+            --export=kwfex_dib_zc_blend_32 \
+            --export=kwfex_dib_zc_blend_555 \
+            --export=kwfex_dib_zc_blend_565 \
+            --export=kwfex_dib_zc_solid_16 \
+            --export=kwfex_dib_zc_copy_16 \
             --export=kwfex_dib_zc_dispatch_req \
             --export=kwfex_dib_zc_has_staging_buffers \
             "$RUNNER_TEMP/dibdrv_zc.o" -o "$OUT/kwfex_dibdrv_zc_raw.wasm"
@@ -554,7 +567,80 @@ jobs:
           node "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
             "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" \
             "$OUT/kwfex_dibdrv_zc_up32_c2.wasm" \
+            "$RUNNER_TEMP/dibdrv_oracle_gcc" \
             "$OUT/dibdrv-full-prims-fastmem.json"
+
+          # Audit & compile ALL 6 upstream Wine 11.0 dibdrv TUs under wasm64 LP64 (M1.5 Phase 2 prep)!
+          mkdir -p "$RUNNER_TEMP/w64_audit"
+          W64_AUDIT_FLAGS=(--target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=10 \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
+            -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$W64_INC" \
+            -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine")
+          : > "$RUNNER_TEMP/w64_audit/results.tsv"
+          for rel in \
+            "dlls/win32u/dibdrv/primitives.c" \
+            "dlls/win32u/dibdrv/bitblt.c" \
+            "dlls/win32u/dibdrv/dc.c" \
+            "dlls/win32u/dibdrv/graphics.c" \
+            "dlls/win32u/dibdrv/objects.c" \
+            "dlls/win32u/dib.c"; do
+            base="$(basename "$rel" .c)"
+            obj="$RUNNER_TEMP/w64_audit/${base}.o"
+            log="$RUNNER_TEMP/w64_audit/${base}.err"
+            sha="$(sha256sum "$WINE/$rel" | awk '{print $1}')"
+            if clang-22 "${W64_AUDIT_FLAGS[@]}" -c "$WINE/$rel" -o "$obj" 2>"$log"; then
+              llvm-nm-22 -u "$obj" > "$RUNNER_TEMP/w64_audit/${base}.undef.txt"
+              llvm-nm-22 --defined-only -g "$obj" > "$RUNNER_TEMP/w64_audit/${base}.def.txt"
+              sz="$(wc -c < "$obj" | tr -d ' ')"
+              printf "ok\t%s\t%s\t%s\t\n" "$rel" "$sha" "$sz" >> "$RUNNER_TEMP/w64_audit/results.tsv"
+            else
+              ferr="$(grep -m1 'error:' "$log" || head -n 1 "$log" || true)"
+              printf "fail\t%s\t%s\t0\t%s\n" "$rel" "$sha" "$ferr" >> "$RUNNER_TEMP/w64_audit/results.tsv"
+            fi
+          done
+          python3 - "$RUNNER_TEMP/w64_audit" "$OUT/dibdrv-wasm64-tu-audit.json" <<'PY'
+          import json, pathlib, sys
+          d = pathlib.Path(sys.argv[1])
+          compiled, blocked = [], []
+          all_defs, all_undefs = set(), set()
+          per_tu_undefs = {}
+          dib_driver_syms = []
+          for line in (d / "results.tsv").read_text().splitlines():
+              st, rel, sha, sz, err = line.split("\t", 4)
+              base = pathlib.Path(rel).stem
+              if st == "ok":
+                  defs = [l.split()[-1] for l in (d / f"{base}.def.txt").read_text().splitlines() if l.strip()]
+                  undefs = [l.split()[-1] for l in (d / f"{base}.undef.txt").read_text().splitlines() if l.strip()]
+                  all_defs.update(defs)
+                  all_undefs.update(undefs)
+                  per_tu_undefs[base] = undefs
+                  dib_driver_syms.extend([s for s in defs if "dibdrv" in s or "dib_driver" in s])
+                  compiled.append({"file": rel, "sha256": sha, "object_bytes": int(sz), "defined_count": len(defs), "undef_count": len(undefs)})
+              else:
+                  blocked.append({"file": rel, "sha256": sha, "first_error": err})
+          ext_deps = sorted(all_undefs - all_defs)
+          builtins = {"memcpy", "memmove", "memset", "memcmp", "__assert_fail", "abort", "malloc", "calloc", "realloc", "free"}
+          win32u_deps = sorted([s for s in ext_deps if s not in builtins and not s.startswith("__")])
+          audit = {
+              "schema": "kwfex.dibdrv-wasm64-tu-audit.v1",
+              "target": "wasm64-unknown-unknown",
+              "abi": "LP64 (-D_WIN64)",
+              "compiled_count": len(compiled),
+              "blocked_count": len(blocked),
+              "compiled": compiled,
+              "blocked": blocked,
+              "dib_driver_symbol_count": len(set(dib_driver_syms)),
+              "dib_driver_symbols": sorted(set(dib_driver_syms)),
+              "total_defined_symbols": len(all_defs),
+              "external_undef_count": len(ext_deps),
+              "external_win32u_dep_count": len(win32u_deps),
+              "external_win32u_deps": win32u_deps,
+              "dc_undef_count": len(per_tu_undefs.get("dc", [])),
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(audit, indent=2) + "\n")
+          print(f"WASM64_DIBDRV_TU_AUDIT compiled_tus={len(compiled)} blocked_tus={len(blocked)} dib_driver_syms={len(set(dib_driver_syms))} ext_deps={len(ext_deps)} win32u_deps={len(win32u_deps)}")
+          PY
 
           cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" \

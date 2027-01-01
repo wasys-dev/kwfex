@@ -10,12 +10,13 @@
  *      `multiMemZeroCopyForUnmodifiedPrimitivesC: "requires_llvm_mem1_lowering_or_shared_single_mem"`.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [up64Path, up32Path, outJson] = process.argv.slice(2);
+const [up64Path, up32Path, oracleBin, outJson] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: test_dibdrv_full_prims_fastmem.mjs <up64_c2.wasm> <up32_c2.wasm> <out.json>");
+  throw new Error("usage: test_dibdrv_full_prims_fastmem.mjs <up64_c2.wasm> <up32_c2.wasm> <dibdrv_oracle_gcc> <out.json>");
 }
 
 const PAGE_SIZE = 4096n, PAGE_MASK = 4095n, DTLB_ENTRIES = 16384, DTLB_MASK = 16383n;
@@ -272,15 +273,51 @@ function runVariant(wasmPath, isMem64, label) {
   checks += 3;
 
   /* 6. Wire-contract kwfex_dib_zc_dispatch_req (192 B "KPF1" in mem1) for all 3 M1 vtable slots! */
+  const u32le = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); return b; };
+  const i32le = (v) => { const b = Buffer.alloc(4); b.writeInt32LE(v | 0, 0); return b; };
+  const callOracle = (parts) => {
+    const out = execFileSync(oracleBin, [], { input: Buffer.concat(parts), maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(out.readUInt32LE(0), 0, "native oracle rc must be 0");
+    return out.subarray(4);
+  };
+  const encodeOracleReq = (variant, w, h, dStride, sStride, dstFmt, ca, af) => {
+    const b = Buffer.alloc(136);
+    b.writeUInt32LE(0x44424c4e, 0); b.writeUInt32LE(1, 4); b.writeUInt32LE(variant, 8);
+    b.writeUInt32LE(1, 12); b.writeBigUInt64LE(0n, 16);
+    b.writeInt32LE(0, 24); b.writeInt32LE(0, 28);
+    b.writeUInt8(0, 32); b.writeUInt8(0, 33); b.writeUInt8(ca, 34); b.writeUInt8(af, 35);
+    const ws = (off, st, f) => {
+      b.writeBigUInt64LE(0n, off); b.writeInt32LE(w, off + 8); b.writeInt32LE(h, off + 12);
+      b.writeInt32LE(st, off + 16); b.writeUInt32LE(f.bitCount, off + 20); b.writeUInt32LE(f.compression, off + 24);
+      b.writeUInt32LE(f.redMask, off + 28); b.writeUInt32LE(f.greenMask, off + 32); b.writeUInt32LE(f.blueMask, off + 36);
+      b.writeUInt8(f.redShift, off + 40); b.writeUInt8(f.greenShift, off + 41); b.writeUInt8(f.blueShift, off + 42);
+      b.writeUInt8(f.redLen, off + 43); b.writeUInt8(f.greenLen, off + 44); b.writeUInt8(f.blueLen, off + 45);
+      b.writeUInt16LE(0, off + 46);
+    };
+    const BGRA8 = { compression: 0, redMask: 0x00ff0000, greenMask: 0x0000ff00, blueMask: 0x000000ff, redShift: 16, greenShift: 8, blueShift: 0, redLen: 8, greenLen: 8, blueLen: 8, bitCount: 32 };
+    ws(40, dStride, dstFmt); ws(88, sStride, BGRA8);
+    return b;
+  };
+  const encodeRect1 = (w, h) => {
+    const b = Buffer.alloc(16);
+    b.writeInt32LE(0, 0); b.writeInt32LE(0, 4); b.writeInt32LE(w, 8); b.writeInt32LE(h, 12);
+    return b;
+  };
+
   const REQ_VA = 0x0000555501400000n;
   host.mapContig(REQ_VA, 4096);
-  const mkReq = (op, ca = 191, af = 1, andM = 0, xorM = 0x0055aa11) => {
+  const mkReq = (op, fmtId = 0, w = 64, h = 64, dSt = 256, sSt = 256, fmt = null, ca = 191, af = 1, andM = 0, xorM = 0x0055aa11) => {
     const b = new Uint8Array(192), dv = new DataView(b.buffer);
     dv.setUint32(0, 0x4b504631, true); dv.setUint32(4, 1, true); dv.setUint32(8, op, true);
-    dv.setUint16(12, 0, true); dv.setUint32(40, andM, true); dv.setUint32(44, xorM, true);
+    dv.setUint16(12, fmtId, true); dv.setUint32(40, andM, true); dv.setUint32(44, xorM, true);
     dv.setUint8(50, ca); dv.setUint8(51, af);
-    dv.setBigUint64(64, FRAG_D, true); dv.setInt32(80, 64, true); dv.setInt32(84, 64, true); dv.setInt32(88, 256, true);
-    dv.setBigUint64(128, FRAG_S, true); dv.setInt32(152, 256, true); dv.setUint32(160, 0, true);
+    dv.setBigUint64(64, FRAG_D, true); dv.setInt32(80, w, true); dv.setInt32(84, h, true); dv.setInt32(88, dSt, true);
+    if (fmt) {
+      dv.setUint32(96, fmt.compression, true);
+      dv.setUint8(116, fmt.redShift); dv.setUint8(117, fmt.greenShift); dv.setUint8(118, fmt.blueShift);
+      dv.setUint8(119, fmt.redLen); dv.setUint8(120, fmt.greenLen); dv.setUint8(121, fmt.blueLen);
+    }
+    dv.setBigUint64(128, FRAG_S, true); dv.setInt32(152, sSt, true); dv.setUint32(160, 0, true);
     return b;
   };
   host.writeBytes(FRAG_D, ovBuf); host.writeBytes(FRAG_S, srcBuf);
@@ -291,10 +328,97 @@ function runVariant(wasmPath, isMem64, label) {
   assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0);
   assert.equal(sha256(host.readBytes(FRAG_D, LEN)), srcSha);
   host.writeBytes(FRAG_D, ovBuf);
-  host.writeBytes(REQ_VA, mkReq(3, 191, 1));
+  host.writeBytes(REQ_VA, mkReq(3, 0, 64, 64, 256, 256, null, 191, 1));
   assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0);
   assert.equal(sha256(host.readBytes(FRAG_D, LEN)), sha256(blendRef(ovBuf, srcBuf, 191, 1, 0)));
   checks += 3;
+
+  /* 7. Multi-format KPF1 FastMem (blend_32, blend_555, blend_565, solid_16, copy_16)
+   *    byte-exact vs native x86-64 GCC Wine 11.0 oracle + odd width + fault & alias guards! */
+  const RGBA8 = { bitCount: 32, compression: 3, redMask: 0x000000ff, greenMask: 0x0000ff00, blueMask: 0x00ff0000, redShift: 0, greenShift: 8, blueShift: 16, redLen: 8, greenLen: 8, blueLen: 8 };
+  const RGB555 = { bitCount: 16, compression: 0, redMask: 0x7c00, greenMask: 0x03e0, blueMask: 0x001f, redShift: 10, greenShift: 5, blueShift: 0, redLen: 5, greenLen: 5, blueLen: 5 };
+  const RGB565 = { bitCount: 16, compression: 3, redMask: 0xf800, greenMask: 0x07e0, blueMask: 0x001f, redShift: 11, greenShift: 5, blueShift: 0, redLen: 5, greenLen: 6, blueLen: 5 };
+  const XRGB10 = { bitCount: 32, compression: 3, redMask: 0x00ff0000, greenMask: 0x0000fc00, blueMask: 0x000000f8, redShift: 16, greenShift: 10, blueShift: 3, redLen: 8, greenLen: 6, blueLen: 5 };
+
+  /* 7a. blend_32 (both 888 RGBA and arbitrary bitfields) via direct export + KPF1 dispatch */
+  for (const [fLabel, dstFmt, ca, af] of [
+    ["rgba8_a191", RGBA8, 191, 1], ["rgba8_a255", RGBA8, 255, 1], ["rgba8_const128", RGBA8, 128, 0],
+    ["bf865_a201", XRGB10, 201, 1],
+  ]) {
+    const exp = callOracle([u32le(1), encodeOracleReq(2, 64, 64, 256, 256, dstFmt, ca, af), u32le(LEN), u32le(LEN), u32le(0), u32le(0), encodeRect1(64, 64), Buffer.from(srcBuf), Buffer.from(ovBuf)]);
+    host.writeBytes(FRAG_D, ovBuf); host.writeBytes(FRAG_S, srcBuf);
+    host.writeBytes(REQ_VA, mkReq(3, 1, 64, 64, 256, 256, dstFmt, ca, af));
+    assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0, `${label} kpf1 blend_32 ${fLabel}`);
+    assert.equal(sha256(host.readBytes(FRAG_D, LEN)), sha256(exp), `${label} kpf1 blend_32 parity ${fLabel}`);
+    checks++;
+  }
+
+  /* 7b. blend_555 & blend_565 (odd width w=63, 16-bpp dst stride=128 vs 32-bpp src stride=256!) */
+  const W16 = 63, H16 = 64, D16_ST = 128, D16_LEN = D16_ST * H16;
+  const d16Init = new Uint8Array(D16_LEN); fillPattern(d16Init, 0x55aa1234);
+  const d16Sha = sha256(d16Init);
+  for (const [fmtId, oracleVar, bppArg, fLabel, dstFmt, ca, af] of [
+    [3, 4, 15, "555_a199", RGB555, 199, 1],
+    [3, 4, 15, "555_a255", RGB555, 255, 0],
+    [4, 5, 16, "565_a177", RGB565, 177, 1],
+    [4, 5, 16, "565_a128", RGB565, 128, 0],
+  ]) {
+    /* Blend parity via KPF1 */
+    const expBl = callOracle([u32le(1), encodeOracleReq(oracleVar, W16, H16, D16_ST, 256, dstFmt, ca, af), u32le(LEN), u32le(D16_LEN), u32le(0), u32le(0), encodeRect1(W16, H16), Buffer.from(srcBuf), Buffer.from(d16Init)]);
+    host.writeBytes(FRAG_D, d16Init); host.writeBytes(FRAG_S, srcBuf);
+    host.writeBytes(REQ_VA, mkReq(3, fmtId, W16, H16, D16_ST, 256, dstFmt, ca, af));
+    assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0, `${label} kpf1 blend_${fLabel}`);
+    assert.equal(sha256(host.readBytes(FRAG_D, D16_LEN)), sha256(expBl), `${label} kpf1 blend_${fLabel} parity`);
+    checks++;
+
+    /* Solid fill + XOR ROP parity via KPF1 */
+    for (const [andM, xorM] of [[0, 0x5a3c], [0xffff, 0x1357]]) {
+      const expSo = callOracle([u32le(6), i32le(W16), i32le(H16), i32le(D16_ST), i32le(bppArg), u32le(1), u32le(andM), u32le(xorM), u32le(0), u32le(D16_LEN), encodeRect1(W16, H16), Buffer.from(d16Init)]);
+      host.writeBytes(FRAG_D, d16Init);
+      host.writeBytes(REQ_VA, mkReq(1, fmtId, W16, H16, D16_ST, 256, dstFmt, 0, 0, andM, xorM));
+      assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0, `${label} kpf1 solid_${fLabel}`);
+      assert.equal(sha256(host.readBytes(FRAG_D, D16_LEN)), sha256(expSo), `${label} kpf1 solid_${fLabel} parity`);
+      checks++;
+    }
+
+    /* Copy rect parity via KPF1 */
+    const s16Init = new Uint8Array(D16_LEN); fillPattern(s16Init, 0x99887766 + fmtId);
+    const expCp = callOracle([u32le(7), i32le(W16), i32le(H16), i32le(D16_ST), u32le(0), u32le(D16_LEN), i32le(W16), i32le(H16), i32le(D16_ST), u32le(0), u32le(D16_LEN), i32le(bppArg), i32le(0), i32le(0), i32le(W16), i32le(H16), i32le(0), i32le(0), i32le(13), Buffer.from(s16Init), Buffer.from(d16Init)]);
+    host.writeBytes(FRAG_D, d16Init); host.writeBytes(FRAG_S, s16Init);
+    host.writeBytes(REQ_VA, mkReq(2, fmtId, W16, H16, D16_ST, D16_ST, dstFmt));
+    assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0, `${label} kpf1 copy_${fLabel}`);
+    assert.equal(sha256(host.readBytes(FRAG_D, D16_LEN)), sha256(expCp), `${label} kpf1 copy_${fLabel} parity`);
+    checks++;
+  }
+
+  /* 7c. Fault isolation (COW_RO=-5, code_flag=-6, unmapped=-1) + overlap/alias reject (rc=1) on blend_32/555/565 & solid/copy_16 */
+  for (const [fName, expRc, mode] of [
+    ["cow_ro", -5, { cowRo: true }],
+    ["code_flag", -6, { codeMarked: true }],
+    ["unmapped", -1, { unmap: true }],
+  ]) {
+    host.writeBytes(DST_VA, ovBuf);
+    if (mode.unmap) host.unmapRange(lastPage, 4096);
+    else host.setMode(lastPage, 4096, mode);
+    host.storeCalls = 0;
+    assert.equal(ex.kwfex_dib_zc_blend_32(DST_VA, 256, SRC_VA, 256, 64, 64, 0, 8, 16, 8, 8, 8, 191, 1), expRc, `${label} blend_32 ${fName}`);
+    assert.equal(ex.kwfex_dib_zc_blend_555(DST_VA, 256, SRC_VA, 256, 64, 64, 191, 1), expRc, `${label} blend_555 ${fName}`);
+    assert.equal(ex.kwfex_dib_zc_blend_565(DST_VA, 256, SRC_VA, 256, 64, 64, 11, 5, 0, 5, 6, 5, 191, 1), expRc, `${label} blend_565 ${fName}`);
+    assert.equal(ex.kwfex_dib_zc_solid_16(DST_VA, 64, 64, 256, 0, 0x1234), expRc, `${label} solid_16 ${fName}`);
+    assert.equal(ex.kwfex_dib_zc_copy_16(DST_VA, 256, SRC_VA, 256, 64, 64), expRc, `${label} copy_16 ${fName}`);
+    assert.equal(host.storeCalls, 0);
+    if (mode.unmap) host.mapContig(lastPage, 4096);
+    else host.setMode(lastPage, 4096, {});
+    checks += 5;
+  }
+  host.writeBytes(DST_VA, d16Init); host.storeCalls = 0;
+  assert.equal(ex.kwfex_dib_zc_blend_32(DST_VA, 256, ALIAS_VA, 256, 64, 16, 0, 8, 16, 8, 8, 8, 191, 1), 1);
+  assert.equal(ex.kwfex_dib_zc_blend_555(DST_VA, 128, ALIAS_VA, 256, 64, 16, 191, 1), 1);
+  assert.equal(ex.kwfex_dib_zc_blend_565(DST_VA, 128, ALIAS_VA, 256, 64, 16, 11, 5, 0, 5, 6, 5, 191, 1), 1);
+  assert.equal(ex.kwfex_dib_zc_copy_16(DST_VA, 128, ALIAS_VA, 128, 64, 16), 1);
+  assert.equal(host.storeCalls, 0);
+  assert.equal(sha256(host.readBytes(DST_VA, D16_LEN)), d16Sha);
+  checks += 4;
 
   return { variant: label, imports: fnImps.length, stagingBuffers: 0, checks };
 }

@@ -26,6 +26,26 @@
 #ifdef KWFEX_SINGLE_MEM_DIRECT
 #  include "ntgdi_private.h"
 #  include "dibdrv.h"
+#else
+typedef uint8_t  BYTE;
+typedef uint16_t WORD;
+typedef uint32_t DWORD;
+typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
+typedef struct { int32_t left, top, right, bottom; } RECT;
+typedef struct { int32_t x, y; } POINT;
+typedef struct { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; } BLENDFUNCTION;
+typedef struct { void *ptr; } kwfex_zc_bits;
+typedef struct {
+  kwfex_zc_bits bits; RECT rect; int32_t stride; uint32_t compression;
+  int red_shift, green_shift, blue_shift, red_len, green_len, blue_len;
+} dib_info;
+#  define BI_RGB       UINT32_C(0)
+#  define BI_BITFIELDS UINT32_C(3)
+#  define AC_SRC_ALPHA UINT8_C(1)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wunused-function"
+#  include "wine_dib_blend_subset.inc"
+#  pragma clang diagnostic pop
 #endif
 
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
@@ -253,6 +273,290 @@ static inline uint64_t zc_read_u64_mem1(uint64_t base_off, uint32_t off) {
   return lo | (hi << 32);
 }
 
+static inline uint16_t zc_load_u16_mem1(uint64_t off) {
+  const uint64_t a = off & ~UINT64_C(3);
+  const uint32_t sh = (uint32_t)((off & UINT64_C(2)) << 3);
+  return (uint16_t)((back_load_u32(a) >> sh) & UINT32_C(0xffff));
+}
+
+static inline void zc_store_u16_mem1(uint64_t off, uint16_t val) {
+  const uint64_t a = off & ~UINT64_C(3);
+  const uint32_t sh = (uint32_t)((off & UINT64_C(2)) << 3);
+  const uint32_t cur = back_load_u32(a);
+  back_store_u32(a, (cur & ~(UINT32_C(0xffff) << sh)) | ((uint32_t)val << sh));
+}
+
+/* Zero-copy mem1 16-bpp solid fill / AND-XOR ROP (supports odd width & +/- stride). */
+__attribute__((visibility("default")))
+int32_t kwfex_dib_zc_solid_16(
+    uint64_t dst_va_row0, int32_t w, int32_t h, int32_t d_stride,
+    uint32_t and_mask, uint32_t xor_mask) {
+  if (w <= 0 || h <= 0 || (dst_va_row0 & 1u) != 0u || (d_stride & 1) != 0) return 2;
+  const int64_t rb64 = (int64_t)w * 2;
+  if (rb64 > INT32_MAX) return 2;
+  const int32_t rb = (int32_t)rb64;
+  uint64_t d_min = 0u, d_span = 0u;
+  if (!zc_rect_bounds(dst_va_row0, d_stride, rb, h, &d_min, &d_span)) return -3;
+  const int32_t prc = gva_preflight_write_span(d_min, d_span);
+  if (prc < 0) return prc;
+
+  const uint16_t a16 = (uint16_t)and_mask;
+  const uint16_t x16 = (uint16_t)xor_mask;
+  const uint32_t pair_x = (uint32_t)x16 | ((uint32_t)x16 << 16);
+  const int32_t is_fill = (a16 == 0u);
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    int32_t rem = rb;
+    while (rem > 0) {
+      uint64_t off = 0u;
+      const int32_t n = gva_ps_write_span(va, rem, &off);
+      if (n < 2) return (n < 0) ? n : 1;
+      int32_t chunk = n & ~1;
+      int32_t i = 0;
+      if (is_fill) {
+        if ((off & 2u) != 0u) {
+          zc_store_u16_mem1(off, x16);
+          i = 2;
+        }
+        const int32_t words = (chunk - i) >> 2;
+        if (words > 0) {
+          back_fill_u32(off + (uint64_t)i, (int32_t)pair_x, words);
+          i += words << 2;
+        }
+        if (i < chunk) zc_store_u16_mem1(off + (uint64_t)i, x16);
+      } else {
+        for (; i < chunk; i += 2) {
+          const uint64_t a = off + (uint64_t)i;
+          zc_store_u16_mem1(a, (uint16_t)((zc_load_u16_mem1(a) & a16) ^ x16));
+        }
+      }
+      va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0;
+}
+
+/* Zero-copy mem1 16-bpp copy_rect (atomic preflight, VA + physical-offset alias reject). */
+__attribute__((visibility("default")))
+int32_t kwfex_dib_zc_copy_16(
+    uint64_t dst_va_row0, int32_t d_stride,
+    uint64_t src_va_row0, int32_t s_stride,
+    int32_t w, int32_t h) {
+  if (w <= 0 || h <= 0 || (dst_va_row0 & 1u) != 0u || (src_va_row0 & 1u) != 0u ||
+      (d_stride & 1) != 0 || (s_stride & 1) != 0) return 2;
+  const int64_t rb64 = (int64_t)w * 2;
+  if (rb64 > INT32_MAX) return 2;
+  const int32_t rb = (int32_t)rb64;
+  uint64_t d_min = 0u, d_span = 0u, s_min = 0u, s_span = 0u;
+  if (!zc_rect_bounds(dst_va_row0, d_stride, rb, h, &d_min, &d_span)) return -3;
+  if (!zc_rect_bounds(src_va_row0, s_stride, rb, h, &s_min, &s_span)) return -3;
+  int32_t prc = gva_preflight_write_span(d_min, d_span);
+  if (prc < 0) return prc;
+  prc = gva_preflight_read_span(s_min, s_span);
+  if (prc < 0) return prc;
+  if (zc_ranges_overlap(d_min, d_span, s_min, s_span)) return 1;
+
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem = rb;
+    while (rem > 0) {
+      uint64_t d_off = 0u, s_off = 0u;
+      const int32_t dn = gva_ps_write_span(d_va, rem, &d_off);
+      if (dn < 2) return (dn < 0) ? dn : 1;
+      const int32_t sn = gva_ps_read_span(s_va, rem, &s_off);
+      if (sn < 2) return (sn < 0) ? sn : 1;
+      const int32_t chunk = ((dn < sn) ? dn : sn) & ~1;
+      if (chunk < 2) return 1;
+      if (d_off + (uint64_t)(uint32_t)chunk > s_off && s_off + (uint64_t)(uint32_t)chunk > d_off) return 1;
+      back_copy_b2b(d_off, s_off, chunk);
+      d_va += (uint64_t)(uint32_t)chunk;
+      s_va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0;
+}
+
+#ifndef KWFEX_SINGLE_MEM_DIRECT
+/* Zero-copy mem1 blend_rects_32 (verbatim Wine 11.0 blend_rgb + get_field + rgb_to_pixel_masks). */
+__attribute__((visibility("default")))
+int32_t kwfex_dib_zc_blend_32(
+    uint64_t dst_va_row0, int32_t d_stride,
+    uint64_t src_va_row0, int32_t s_stride,
+    int32_t w, int32_t h,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    int32_t r_len, int32_t g_len, int32_t b_len,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  if (r_shift < 0 || r_shift > 31 || g_shift < 0 || g_shift > 31 || b_shift < 0 || b_shift > 31) return 2;
+  if (r_len <= 0 || r_len > 8 || g_len <= 0 || g_len > 8 || b_len <= 0 || b_len > 8) return 2;
+  const int64_t rb64 = (int64_t)w * 4;
+  if (rb64 > INT32_MAX) return 2;
+  const int32_t rb = (int32_t)rb64;
+  uint64_t d_min = 0u, d_span = 0u, s_min = 0u, s_span = 0u;
+  if (!zc_rect_bounds(dst_va_row0, d_stride, rb, h, &d_min, &d_span)) return -3;
+  if (!zc_rect_bounds(src_va_row0, s_stride, rb, h, &s_min, &s_span)) return -3;
+  int32_t prc = gva_preflight_write_span(d_min, d_span);
+  if (prc < 0) return prc;
+  prc = gva_preflight_read_span(s_min, s_span);
+  if (prc < 0) return prc;
+  if (zc_ranges_overlap(d_min, d_span, s_min, s_span)) return 1;
+
+  const BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  const dib_info dst_meta = { { NULL }, { 0, 0, w, h }, d_stride, BI_BITFIELDS, r_shift, g_shift, b_shift, r_len, g_len, b_len };
+  const int is_888 = (r_len == 8 && g_len == 8 && b_len == 8);
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem = rb;
+    while (rem > 0) {
+      uint64_t d_off = 0u, s_off = 0u;
+      const int32_t dn = gva_ps_write_span(d_va, rem, &d_off);
+      if (dn < 4) return (dn < 0) ? dn : 1;
+      const int32_t sn = gva_ps_read_span(s_va, rem, &s_off);
+      if (sn < 4) return (sn < 0) ? sn : 1;
+      const int32_t chunk = ((dn < sn) ? dn : sn) & ~3;
+      if (chunk < 4) return 1;
+      if (d_off + (uint64_t)(uint32_t)chunk > s_off && s_off + (uint64_t)(uint32_t)chunk > d_off) return 1;
+      if (is_888) {
+        for (int32_t i = 0; i < chunk; i += 4) {
+          const uint64_t da = d_off + (uint64_t)i, sa = s_off + (uint64_t)i;
+          const DWORD dpx = back_load_u32(da), spx = back_load_u32(sa);
+          const DWORD val = blend_rgb(dpx >> r_shift, dpx >> g_shift, dpx >> b_shift, spx, bf);
+          back_store_u32(da, ((val & 0xffu) << b_shift) | (((val >> 8) & 0xffu) << g_shift) | (((val >> 16) & 0xffu) << r_shift));
+        }
+      } else {
+        for (int32_t i = 0; i < chunk; i += 4) {
+          const uint64_t da = d_off + (uint64_t)i, sa = s_off + (uint64_t)i;
+          const DWORD dpx = back_load_u32(da), spx = back_load_u32(sa);
+          const DWORD val = blend_rgb(get_field(dpx, r_shift, r_len), get_field(dpx, g_shift, g_len), get_field(dpx, b_shift, b_len), spx, bf);
+          back_store_u32(da, rgb_to_pixel_masks(&dst_meta, val >> 16, val >> 8, val));
+        }
+      }
+      d_va += (uint64_t)(uint32_t)chunk;
+      s_va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0;
+}
+
+/* Zero-copy mem1 blend_rects_555 (16-bpp xRGB555 dst, 32-bpp ARGB src, verbatim Wine 11.0 blend_rgb). */
+__attribute__((visibility("default")))
+int32_t kwfex_dib_zc_blend_555(
+    uint64_t dst_va_row0, int32_t d_stride,
+    uint64_t src_va_row0, int32_t s_stride,
+    int32_t w, int32_t h,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  if (w <= 0 || h <= 0 || (dst_va_row0 & 1u) != 0u || (d_stride & 1) != 0 || (s_stride & 3) != 0) return 2;
+  const int64_t drb64 = (int64_t)w * 2, srb64 = (int64_t)w * 4;
+  if (srb64 > INT32_MAX) return 2;
+  const int32_t drb = (int32_t)drb64, srb = (int32_t)srb64;
+  uint64_t d_min = 0u, d_span = 0u, s_min = 0u, s_span = 0u;
+  if (!zc_rect_bounds(dst_va_row0, d_stride, drb, h, &d_min, &d_span)) return -3;
+  if (!zc_rect_bounds(src_va_row0, s_stride, srb, h, &s_min, &s_span)) return -3;
+  int32_t prc = gva_preflight_write_span(d_min, d_span);
+  if (prc < 0) return prc;
+  prc = gva_preflight_read_span(s_min, s_span);
+  if (prc < 0) return prc;
+  if (zc_ranges_overlap(d_min, d_span, s_min, s_span)) return 1;
+
+  const BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem_px = w;
+    while (rem_px > 0) {
+      uint64_t d_off = 0u, s_off = 0u;
+      const int32_t dn = gva_ps_write_span(d_va, rem_px * 2, &d_off);
+      if (dn < 2) return (dn < 0) ? dn : 1;
+      const int32_t sn = gva_ps_read_span(s_va, rem_px * 4, &s_off);
+      if (sn < 4) return (sn < 0) ? sn : 1;
+      const int32_t d_px = dn >> 1, s_px = sn >> 2;
+      const int32_t cpx = (d_px < s_px) ? d_px : s_px;
+      if (cpx < 1) return 1;
+      const uint32_t d_cb = (uint32_t)cpx * 2u, s_cb = (uint32_t)cpx * 4u;
+      if (d_off + d_cb > s_off && s_off + s_cb > d_off) return 1;
+      for (int32_t x = 0; x < cpx; ++x) {
+        const uint64_t da = d_off + (uint64_t)(x * 2), sa = s_off + (uint64_t)(x * 4);
+        const DWORD d = zc_load_u16_mem1(da), spx = back_load_u32(sa);
+        const DWORD val = blend_rgb(
+            ((d >> 7) & 0xf8u) | ((d >> 12) & 0x07u),
+            ((d >> 2) & 0xf8u) | ((d >> 7) & 0x07u),
+            ((d << 3) & 0xf8u) | ((d >> 2) & 0x07u),
+            spx, bf);
+        zc_store_u16_mem1(da, (uint16_t)(((val >> 9) & 0x7c00u) | ((val >> 6) & 0x03e0u) | ((val >> 3) & 0x001fu)));
+      }
+      d_va += d_cb;
+      s_va += s_cb;
+      rem_px -= cpx;
+    }
+  }
+  return 0;
+}
+
+/* Zero-copy mem1 blend_rects_565 (16-bpp bitfields/565 dst, 32-bpp ARGB src, verbatim Wine 11.0 blend_rgb). */
+__attribute__((visibility("default")))
+int32_t kwfex_dib_zc_blend_565(
+    uint64_t dst_va_row0, int32_t d_stride,
+    uint64_t src_va_row0, int32_t s_stride,
+    int32_t w, int32_t h,
+    int32_t r_shift, int32_t g_shift, int32_t b_shift,
+    int32_t r_len, int32_t g_len, int32_t b_len,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  if (w <= 0 || h <= 0 || (dst_va_row0 & 1u) != 0u || (d_stride & 1) != 0 || (s_stride & 3) != 0) return 2;
+  if (r_shift < 0 || r_shift > 15 || g_shift < 0 || g_shift > 15 || b_shift < 0 || b_shift > 15) return 2;
+  if (r_len <= 0 || r_len > 8 || g_len <= 0 || g_len > 8 || b_len <= 0 || b_len > 8) return 2;
+  const int64_t drb64 = (int64_t)w * 2, srb64 = (int64_t)w * 4;
+  if (srb64 > INT32_MAX) return 2;
+  const int32_t drb = (int32_t)drb64, srb = (int32_t)srb64;
+  uint64_t d_min = 0u, d_span = 0u, s_min = 0u, s_span = 0u;
+  if (!zc_rect_bounds(dst_va_row0, d_stride, drb, h, &d_min, &d_span)) return -3;
+  if (!zc_rect_bounds(src_va_row0, s_stride, srb, h, &s_min, &s_span)) return -3;
+  int32_t prc = gva_preflight_write_span(d_min, d_span);
+  if (prc < 0) return prc;
+  prc = gva_preflight_read_span(s_min, s_span);
+  if (prc < 0) return prc;
+  if (zc_ranges_overlap(d_min, d_span, s_min, s_span)) return 1;
+
+  const BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  const dib_info dst_meta = { { NULL }, { 0, 0, w, h }, d_stride, BI_BITFIELDS, r_shift, g_shift, b_shift, r_len, g_len, b_len };
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem_px = w;
+    while (rem_px > 0) {
+      uint64_t d_off = 0u, s_off = 0u;
+      const int32_t dn = gva_ps_write_span(d_va, rem_px * 2, &d_off);
+      if (dn < 2) return (dn < 0) ? dn : 1;
+      const int32_t sn = gva_ps_read_span(s_va, rem_px * 4, &s_off);
+      if (sn < 4) return (sn < 0) ? sn : 1;
+      const int32_t d_px = dn >> 1, s_px = sn >> 2;
+      const int32_t cpx = (d_px < s_px) ? d_px : s_px;
+      if (cpx < 1) return 1;
+      const uint32_t d_cb = (uint32_t)cpx * 2u, s_cb = (uint32_t)cpx * 4u;
+      if (d_off + d_cb > s_off && s_off + s_cb > d_off) return 1;
+      for (int32_t x = 0; x < cpx; ++x) {
+        const uint64_t da = d_off + (uint64_t)(x * 2), sa = s_off + (uint64_t)(x * 4);
+        const DWORD d = zc_load_u16_mem1(da), spx = back_load_u32(sa);
+        const DWORD val = blend_rgb(
+            get_field(d, r_shift, r_len),
+            get_field(d, g_shift, g_len),
+            get_field(d, b_shift, b_len),
+            spx, bf);
+        zc_store_u16_mem1(da, (uint16_t)rgb_to_pixel_masks(&dst_meta, val >> 16, val >> 8, val));
+      }
+      d_va += d_cb;
+      s_va += s_cb;
+      rem_px -= cpx;
+    }
+  }
+  return 0;
+}
+#endif
+
 /* M1 wire-contract entrypoint reading kwfex_dibdrv_prim_req_v1 (192 B) directly from mem1! */
 __attribute__((visibility("default")))
 int32_t kwfex_dib_zc_dispatch_req(uint64_t req_va) {
@@ -265,8 +569,8 @@ int32_t kwfex_dib_zc_dispatch_req(uint64_t req_va) {
   const uint32_t magic = zc_read_u32_mem1(r_off, 0u);
   const uint32_t ver   = zc_read_u32_mem1(r_off, 4u);
   const uint32_t op    = zc_read_u32_mem1(r_off, 8u);
-  const uint32_t fmt_res = zc_read_u32_mem1(r_off, 12u);
-  if (magic != KWFEX_DIBDRV_PRIM_MAGIC || ver != KWFEX_DIBDRV_PRIM_VERSION || (fmt_res & 0xffffu) != KWFEX_DIB_FMT_8888) {
+  const uint16_t fmt   = (uint16_t)(zc_read_u32_mem1(r_off, 12u) & 0xffffu);
+  if (magic != KWFEX_DIBDRV_PRIM_MAGIC || ver != KWFEX_DIBDRV_PRIM_VERSION) {
     return KWFEX_DIB_ST_EINVAL;
   }
   const uint32_t and_m = zc_read_u32_mem1(r_off, 40u);
@@ -278,17 +582,46 @@ int32_t kwfex_dib_zc_dispatch_req(uint64_t req_va) {
   const int32_t  d_w   = (int32_t)zc_read_u32_mem1(r_off, 80u);
   const int32_t  d_h   = (int32_t)zc_read_u32_mem1(r_off, 84u);
   const int32_t  d_st  = (int32_t)zc_read_u32_mem1(r_off, 88u);
+  const uint32_t d_sh0 = zc_read_u32_mem1(r_off, 116u);
+  const uint32_t d_sh1 = zc_read_u32_mem1(r_off, 120u);
+  const int32_t  r_sh  = (int32_t)(d_sh0 & 0xffu);
+  const int32_t  g_sh  = (int32_t)((d_sh0 >> 8) & 0xffu);
+  const int32_t  b_sh  = (int32_t)((d_sh0 >> 16) & 0xffu);
+  const int32_t  r_len = (int32_t)((d_sh0 >> 24) & 0xffu);
+  const int32_t  g_len = (int32_t)(d_sh1 & 0xffu);
+  const int32_t  b_len = (int32_t)((d_sh1 >> 8) & 0xffu);
   const uint64_t s_va  = zc_read_u64_mem1(r_off, 128u);
   const int32_t  s_st  = (int32_t)zc_read_u32_mem1(r_off, 152u);
   const uint32_t s_cmp = zc_read_u32_mem1(r_off, 160u);
-  if (op == KWFEX_DIB_OP_SOLID_RECTS) {
-    return kwfex_dib_zc_solid_8888(d_va, d_w, d_h, d_st, and_m, xor_m);
+  if (fmt == KWFEX_DIB_FMT_8888) {
+    if (op == KWFEX_DIB_OP_SOLID_RECTS) return kwfex_dib_zc_solid_8888(d_va, d_w, d_h, d_st, and_m, xor_m);
+    if (op == KWFEX_DIB_OP_COPY_RECT)   return kwfex_dib_zc_copy_8888(d_va, d_st, s_va, s_st, d_w, d_h);
+    if (op == KWFEX_DIB_OP_BLEND_RECTS) return kwfex_dib_zc_blend_8888(d_va, d_st, s_va, s_st, d_w, d_h, ca, af, s_cmp);
+    return KWFEX_DIB_ST_FALLBACK;
   }
-  if (op == KWFEX_DIB_OP_COPY_RECT) {
-    return kwfex_dib_zc_copy_8888(d_va, d_st, s_va, s_st, d_w, d_h);
+  if (fmt == KWFEX_DIB_FMT_32) {
+    if (op == KWFEX_DIB_OP_SOLID_RECTS) return kwfex_dib_zc_solid_8888(d_va, d_w, d_h, d_st, and_m, xor_m);
+    if (op == KWFEX_DIB_OP_COPY_RECT)   return kwfex_dib_zc_copy_8888(d_va, d_st, s_va, s_st, d_w, d_h);
+#ifndef KWFEX_SINGLE_MEM_DIRECT
+    if (op == KWFEX_DIB_OP_BLEND_RECTS) return kwfex_dib_zc_blend_32(d_va, d_st, s_va, s_st, d_w, d_h, r_sh, g_sh, b_sh, r_len, g_len, b_len, ca, af);
+#endif
+    return KWFEX_DIB_ST_FALLBACK;
   }
-  if (op == KWFEX_DIB_OP_BLEND_RECTS) {
-    return kwfex_dib_zc_blend_8888(d_va, d_st, s_va, s_st, d_w, d_h, ca, af, s_cmp);
+  if (fmt == KWFEX_DIB_FMT_555) {
+    if (op == KWFEX_DIB_OP_SOLID_RECTS) return kwfex_dib_zc_solid_16(d_va, d_w, d_h, d_st, and_m, xor_m);
+    if (op == KWFEX_DIB_OP_COPY_RECT)   return kwfex_dib_zc_copy_16(d_va, d_st, s_va, s_st, d_w, d_h);
+#ifndef KWFEX_SINGLE_MEM_DIRECT
+    if (op == KWFEX_DIB_OP_BLEND_RECTS) return kwfex_dib_zc_blend_555(d_va, d_st, s_va, s_st, d_w, d_h, ca, af);
+#endif
+    return KWFEX_DIB_ST_FALLBACK;
+  }
+  if (fmt == KWFEX_DIB_FMT_16) {
+    if (op == KWFEX_DIB_OP_SOLID_RECTS) return kwfex_dib_zc_solid_16(d_va, d_w, d_h, d_st, and_m, xor_m);
+    if (op == KWFEX_DIB_OP_COPY_RECT)   return kwfex_dib_zc_copy_16(d_va, d_st, s_va, s_st, d_w, d_h);
+#ifndef KWFEX_SINGLE_MEM_DIRECT
+    if (op == KWFEX_DIB_OP_BLEND_RECTS) return kwfex_dib_zc_blend_565(d_va, d_st, s_va, s_st, d_w, d_h, r_sh, g_sh, b_sh, r_len, g_len, b_len, ca, af);
+#endif
+    return KWFEX_DIB_ST_FALLBACK;
   }
   return KWFEX_DIB_ST_FALLBACK;
 }
