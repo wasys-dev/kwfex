@@ -438,6 +438,24 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     emit_result("patblt_patinvert_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
     if (ok != ITERS) return 49;
 
+    /* 20. BitBlt SRCAND (rop_and_32 -> kwfex_z3e_rop_and_32) */
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCAND)) return 50;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCAND)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("rop_and_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 51;
+
+    /* 21. BitBlt SRCPAINT (rop_or_32 -> kwfex_z3e_rop_or_32) */
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCPAINT)) return 52;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCPAINT)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("rop_or_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 53;
+
     SelectObject(d24_dc, o24);
     DeleteObject(b24);
     DeleteDC(d24_dc);
@@ -479,7 +497,7 @@ int main(int argc, char **argv) {
     if (rc != 0) return rc;
     rc = run_size(256, 256, 4, 64);
     if (rc != 0) return rc;
-    printf("Z2_MULTIOP_PROBE_PASS cases=38 iters=64\n");
+    printf("Z2_MULTIOP_PROBE_PASS cases=42 iters=64\n");
     fflush(stdout);
     return 0;
 }

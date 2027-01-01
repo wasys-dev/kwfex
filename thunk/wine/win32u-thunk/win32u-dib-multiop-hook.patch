@@ -112,7 +112,7 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +        dst->bit_count == 32 && src->bit_count == 32 &&
 +        dst->rect.left == 0 && dst->rect.top == 0 &&
 +        src->rect.left == 0 && src->rect.top == 0 &&
-+        (rop2 == R2_COPYPEN || rop2 == R2_XORPEN) &&
++        (rop2 == R2_COPYPEN || rop2 == R2_XORPEN || rop2 == R2_MASKPEN || rop2 == R2_MERGEPEN) &&
 +        count > 0 && count <= 256 &&
 +        (rects[0].bottom - rects[0].top) >= 4 &&
 +        ((int64_t)(rects[0].right - rects[0].left) * (rects[0].bottom - rects[0].top)) >= 256)
@@ -131,7 +131,7 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +        uint32_t status = 1;
 +        req.magic = 0x4d424c4eu;
 +        req.version = 1u;
-+        req.op = (rop2 == R2_COPYPEN) ? 4u : 5u;
++        req.op = (rop2 == R2_COPYPEN) ? 4u : (rop2 == R2_XORPEN) ? 5u : (rop2 == R2_MASKPEN) ? 18u : 19u;
 +        req.num_rects = (uint32_t)count;
 +        req.rects_va = (uint64_t)(uintptr_t)rects;
 +        req.offset_x = src_rect->left - dst_rect->left;

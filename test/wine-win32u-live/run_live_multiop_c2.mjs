@@ -164,7 +164,7 @@ try {
   }
   writeFileSync(join(outDir, `${arm}-stdout.txt`), mr.out);
   writeFileSync(join(outDir, `${arm}-stderr.txt`), mr.err);
-  if (mr.code !== 0 || !mr.out.includes("Z2_MULTIOP_PROBE_PASS cases=38")) {
+  if (mr.code !== 0 || !mr.out.includes("Z2_MULTIOP_PROBE_PASS cases=42")) {
     throw new Error(`gdi_multiop_repeat_probe failed for ${arm}: code=${mr.code}\n${mr.out}\n${mr.err}`);
   }
   if (arm !== "m_stock") {

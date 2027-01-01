@@ -335,6 +335,14 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         // PatBlt PATINVERT -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 40 mode=1 (opId=33)
         opId = 33;
         args = [u64(req.src.bitsVa), 1, 0n];
+      } else if (req.op === 18) {
+        // BitBlt SRCAND (R2_MASKPEN) -> kwfex_z3e_rop_and_32 (opId=14)
+        opId = 14;
+        args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0];
+      } else if (req.op === 19) {
+        // BitBlt SRCPAINT (R2_MERGEPEN) -> kwfex_z3e_rop_or_32 (opId=13)
+        opId = 13;
+        args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.src.stride | 0];
       } else {
         trace.totalDispatchMs += performance.now() - t0;
         return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
