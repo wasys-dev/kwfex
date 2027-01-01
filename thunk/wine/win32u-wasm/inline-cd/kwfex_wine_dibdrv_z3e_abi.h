@@ -121,7 +121,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_BGRA32_TO_YUY2       = 76, /* convert_bgra32_to_yuy2_bsc: v128 8-px BGRA32->packed YUY2 4:2:2, aux[0]=matrix(0:601,1:709) */
   KWFEX_DIBDRV_OP_EXT_GAUSSIAN_5X5_32      = 77, /* gaussian_5x5_32_bsc: v128 5x5 binomial Gaussian [1,4,6,4,1]^2 / 256, 5-row ring reusing blur_stage_row_r2_sc */
   KWFEX_DIBDRV_OP_EXT_SOBEL_EDGE_32        = 78, /* sobel_edge_32_bsc: v128 3x3 Sobel |Gx|+|Gy| edge magnitude BGRA32, 3-row ring, aux[0]=mode(0=RGB,1=luma), preserves alpha */
-  KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_4_PAL16 = 79 /* convert_32_to_4_pal16_bsc: v128 32-px BGRA32->4bpp MSB-first 16-color RGBI DIB, aux[0]=dither(0=nearest,1=Bayer2x2) */
+  KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_4_PAL16 = 79, /* convert_32_to_4_pal16_bsc: v128 32-px BGRA32->4bpp MSB-first 16-color RGBI DIB, aux[0]=dither(0=nearest,1=Bayer2x2) */
+  KWFEX_DIBDRV_OP_EXT_AUTO_CONTRAST_32     = 80, /* auto_contrast_stretch_32_bsc: 2-pass v128 u8x16 min/max + Q16 auto-contrast stretch BGRA32, preserves alpha */
+  KWFEX_DIBDRV_OP_EXT_OPACITY_MASK_32      = 81  /* opacity_mask_blt_32_bsc: v128 4-px 8bpp opacity mask * src_a SRC_OVER compositor, 3-buffer preflight */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */
