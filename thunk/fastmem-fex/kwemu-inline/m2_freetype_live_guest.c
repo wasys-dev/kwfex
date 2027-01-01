@@ -735,6 +735,14 @@ struct m2_outline_receipt {
 };
 #endif
 
+#ifdef M2_FT_ADVANCE_WINDOW
+struct m2_advance_page {
+	FT_UInt start, count;
+	FT_Int32 flags;
+	FT_Fixed values[64];
+};
+#endif
+
 /* This context is private to the x86 caller. In particular, the handle is
  * obtained from op 2 and explicitly paired with the published full face. */
 struct m2_x86_transport {
@@ -752,6 +760,9 @@ struct m2_x86_transport {
 	int strict_mapped;
 #ifdef M2_FT_FILE_CLIENT
 	int transform_failed;
+#ifdef M2_FT_ADVANCE_WINDOW
+	struct m2_advance_page advance_pages[2];
+#endif
 	struct m2_outline_receipt outline;
 	struct m2_charmap_page charmap;
 #ifdef M2_FT_STREAM
@@ -780,6 +791,14 @@ struct m2_x86_transport {
 	const char *last_stage;
 	uint32_t last_status;
 };
+
+#ifdef M2_FT_ADVANCE_WINDOW
+/* Invalidate before any request that could partially update the provider. */
+static void invalidate_advances(struct m2_x86_transport *ctx)
+{
+	ctx->advance_pages[0].count = ctx->advance_pages[1].count = 0;
+}
+#endif
 
 #ifdef M2_FT_STREAM
 /* The public stream is readable by clients, but its ownership and expected
@@ -1128,6 +1147,9 @@ static FT_Error m2_x86_transport_set_size(void *opaque, FT_Face face,
 		return FT_Err_Invalid_Face_Handle;
 #endif
 #ifdef M2_FT_FILE_CLIENT
+#ifdef M2_FT_ADVANCE_WINDOW
+	invalidate_advances(ctx);
+#endif
 	clear_outline_receipt(ctx);
 #endif
 #ifdef M2_FT_STREAM
@@ -1952,6 +1974,9 @@ static FT_Error change_charmap(FT_Face face, FT_CharMap target, uint32_t encodin
 	if (!select && target_index < 0)
 		return FT_Err_Invalid_CharMap_Handle;
 
+#ifdef M2_FT_ADVANCE_WINDOW
+	invalidate_advances(ctx);
+#endif
 	/* The producer changes only face->charmap after validating the request.
 	 * Preserve the rest of the public view, including any current outline. */
 	FT_FaceRec face_before;
@@ -2527,6 +2552,9 @@ FT_Error FT_Set_Char_Size(FT_Face face, FT_F26Dot6 char_width, FT_F26Dot6 char_h
 	struct m2_x86_owned_face *owned = find_file_client_face(face);
 	if (!owned)
 		return FT_Err_Invalid_Face_Handle;
+#ifdef M2_FT_ADVANCE_WINDOW
+	invalidate_advances(&owned->transport);
+#endif
 	clear_outline_receipt(&owned->transport);
 	if (!valid_file_client_face(owned))
 		return FT_Err_Invalid_Face_Handle;
@@ -2574,6 +2602,9 @@ void FT_Set_Transform(FT_Face face, FT_Matrix *matrix, FT_Vector *delta)
 	if (!owned)
 		return;
 	struct m2_x86_transport *ctx = &owned->transport;
+#ifdef M2_FT_ADVANCE_WINDOW
+	invalidate_advances(ctx);
+#endif
 	clear_outline_receipt(ctx);
 	if (!valid_file_client_face(owned)) {
 		transform_failed(ctx, "face", -1);

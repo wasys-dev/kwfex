@@ -139,7 +139,11 @@ int main(void)
 		if (FT_Set_Pixel_Sizes(face, 0, sizes[z]) ||
 		    FT_Load_Char(face, 'g', FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) ||
 		    !slot_view(face, &slot)) goto done;
-		for (unsigned m = 0; m < MODES; ++m) {
+		/* Cross each size transition with the same scaled flags: a stale
+		 * scalar cache must disagree with the new uncached batch. */
+		static const unsigned order[MODES] = { 0, 1, 3, 2 };
+		for (unsigned pass = 0; pass < MODES; ++pass) {
+			const unsigned m = order[(z & 1) ? MODES - 1 - pass : pass];
 			FT_Fixed batch[GLYPHS], single;
 			stage = "batch";
 			if (FT_Get_Advances(face, start, GLYPHS, flags[m], batch) ||

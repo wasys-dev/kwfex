@@ -423,7 +423,7 @@ jobs:
           # One executable linked to stock FreeType. Only the SONAME provider
           # changes between these two otherwise identical Linux images.
           dso="$RUNNER_TEMP/ft-dso"
-          KWFEX_BUILD_INDEX_CACHE=1 KWFEX_BUILD_FT_STREAM=1 \
+          KWFEX_BUILD_INDEX_CACHE=1 KWFEX_BUILD_FT_STREAM=1 KWFEX_BUILD_FT_WINDOW=1 \
             bash "$ft_dir/build_m2_freetype_dso.sh" "$ft_root" "$RUNNER_TEMP/m2-ft-config" \
             vendor/pr96/thunk/fastmem-fex/mm "$dso"
           "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
@@ -434,11 +434,12 @@ jobs:
           readelf -l "$dso/runtime/init" | grep -F '/lib64/ld-linux-x86-64.so.2'
           install -m644 "$font_ttf" "$dso/runtime/DejaVuSans.ttf"
           mkdir -p "$dso/runtime/dev"
-          sha256sum "$dso"/{stock,thunk,paged,memo,probe,catalog,stream}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
+          sha256sum "$dso"/{stock,thunk,paged,memo,probe,catalog,stream,window}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
             > results/ft-dso-inputs.txt
           package_ft_pair() {
             local label=$1 arm
             local -a providers=(stock thunk)
+            if [[ "$label" == advances ]]; then providers+=(window); fi
             if [[ "$label" == index ]]; then providers=(stock paged memo probe catalog); fi
             (cd "$dso/runtime" && sha256sum init DejaVuSans.ttf) > "results/ft-$label-elf.txt"
             if [[ "$label" == collection ]]; then
@@ -1228,7 +1229,7 @@ jobs:
               </dev/null >"$log" 2>&1 || { tail -n 40 "$log"; failed=1; }
             grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_FLAGS|KWFEX_FT_LOADER|KWFEX_FT_COLLECTION|KWFEX_FT_ADVANCES|KWFEX_FT_SCOPES|KWFEX_FT_INDEX|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
           }
-          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk collection-stock collection-thunk scopes-stock scopes-thunk advances-stock advances-thunk; do
+          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk collection-stock collection-thunk scopes-stock scopes-thunk advances-stock advances-thunk advances-window; do
             boot_ft "$stem"
           done
           boot_ft collection-stream

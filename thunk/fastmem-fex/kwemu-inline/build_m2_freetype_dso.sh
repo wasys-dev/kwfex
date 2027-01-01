@@ -86,6 +86,10 @@ if [[ ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
   build_thunk "$out/stream" -DM2_FT_STREAM=1
   thunk_dirs+=("$out/stream")
 fi
+if [[ ${KWFEX_BUILD_FT_WINDOW:-0} == 1 ]]; then
+  build_thunk "$out/window" -DM2_FT_ADVANCE_WINDOW=1
+  thunk_dirs+=("$out/window")
+fi
 # Compare every enabled variant, including stream when index variants are off.
 for ((i = 0; i < ${#thunk_dirs[@]}; ++i)); do
   for ((j = i + 1; j < ${#thunk_dirs[@]}; ++j)); do
