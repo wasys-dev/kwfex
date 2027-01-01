@@ -739,6 +739,7 @@ jobs:
             "$FT_ROOT/src/sfnt/sfnt.c" \
             "$FT_ROOT/src/truetype/truetype.c" \
             "$FT_ROOT/src/smooth/smooth.c" \
+            "$FT_ROOT/src/raster/raster.c" \
             -o out/ft_real_native_oracle
           ./out/ft_real_native_oracle "$FONT_TTF" 32 > out/ft_real_oracle.json
           cat out/ft_real_oracle.json
@@ -746,7 +747,7 @@ jobs:
           # 2. Freestanding wasm32 build of real upstream FreeType 2.13.3
           FT_W32_FLAGS=(--target=wasm32-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I thunk/fastmem-fex/inline/examples/ft_real_config -I "$FT_ROOT/include")
           clang "${FT_W32_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/ft_real_config/ft_freestanding_libc.c -o out/ft_w32/ft_libc.o
-          for src in src/base/ftinit.c src/base/ftbase.c src/base/ftwinfnt.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c; do
+          for src in src/base/ftinit.c src/base/ftbase.c src/base/ftwinfnt.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
             clang "${FT_W32_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w32/$(basename "$src" .c).o"
           done
           clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
@@ -771,7 +772,7 @@ jobs:
           # 3. Freestanding wasm64 LP64 build of real upstream FreeType 2.13.3
           FT_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I thunk/fastmem-fex/inline/examples/ft_real_config -I "$FT_ROOT/include")
           clang "${FT_W64_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/ft_real_config/ft_freestanding_libc.c -o out/ft_w64/ft_libc.o
-          for src in src/base/ftinit.c src/base/ftbase.c src/base/ftwinfnt.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c; do
+          for src in src/base/ftinit.c src/base/ftbase.c src/base/ftwinfnt.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
             clang "${FT_W64_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w64/$(basename "$src" .c).o"
           done
           clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \

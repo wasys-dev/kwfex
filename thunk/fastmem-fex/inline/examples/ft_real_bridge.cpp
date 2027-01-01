@@ -1392,7 +1392,7 @@ static bool valid_raster_outline(const FT_Outline &outline) {
 }
 #endif
 
-/* Rasterize an x86 LP64 outline into its existing grayscale bitmap. All
+/* Rasterize an x86 LP64 outline into its existing gray or mono bitmap. All
  * guest pointers are copied and validated; FreeType sees only private data. */
 extern "C" int32_t m2r_outline_bitmap(
     uint64_t lib_handle, uint64_t outline_va, uint64_t bitmap_va, uint64_t out_va, uint32_t bytes) {
@@ -1434,12 +1434,17 @@ extern "C" int32_t m2r_outline_bitmap(
   constexpr uint32_t allowed_flags = FT_OUTLINE_OWNER | FT_OUTLINE_EVEN_ODD_FILL | FT_OUTLINE_REVERSE_FILL |
       FT_OUTLINE_IGNORE_DROPOUTS | FT_OUTLINE_SMART_DROPOUTS | FT_OUTLINE_INCLUDE_STUBS |
       FT_OUTLINE_OVERLAP | FT_OUTLINE_HIGH_PRECISION | FT_OUTLINE_SINGLE_PASS;
-  // Wine's grayscale driver supplies only geometry, pixel mode and buffer.
-  // Never propagate or interpret its unused palette fields or num_grays.
+  // Wine supplies geometry, pixel mode and buffer. Its num_grays and
+  // palette fields need not be initialized, in either mode.
+  const uint8_t pixel_mode = bh[offsetof(FT_Bitmap, pixel_mode)];
+  if (pixel_mode != FT_PIXEL_MODE_GRAY && pixel_mode != FT_PIXEL_MODE_MONO)
+    return -KWFEX_GVA_ST_PROT;
+  // Avoid width + 7 overflow when rounding a monochrome row to bytes.
+  const uint32_t row_bytes = pixel_mode == FT_PIXEL_MODE_GRAY ? width :
+      width / 8u + static_cast<uint32_t>((width & 7u) != 0u);
   if (!nc || nc > 1024u || !np || np > 4096u || nc > np || (flags & ~allowed_flags) ||
-      !rows || !width || !pitch || pitch > INT32_MAX || width > pitch ||
-      static_cast<uint64_t>(rows) * pitch != bytes || buffer_va != out_va ||
-      bh[offsetof(FT_Bitmap, pixel_mode)] != FT_PIXEL_MODE_GRAY)
+      !rows || !width || !pitch || pitch > INT32_MAX || row_bytes > pitch ||
+      static_cast<uint64_t>(rows) * pitch != bytes || buffer_va != out_va)
     return -KWFEX_GVA_ST_PROT;
   const uint32_t point_bytes = np * static_cast<uint32_t>(sizeof(FT_Vector));
   const uint32_t contour_bytes = nc * static_cast<uint32_t>(sizeof(FT_UShort));
@@ -1459,7 +1464,9 @@ extern "C" int32_t m2r_outline_bitmap(
   const size_t contour_off = (static_cast<size_t>(point_bytes) + np + alignof(FT_UShort) - 1u) &
       ~(static_cast<size_t>(alignof(FT_UShort)) - 1u);
   const size_t pixel_off = contour_off + contour_bytes;
-  uint8_t *storage = static_cast<uint8_t *>(kwfex_ft_priv_alloc(pixel_off + bytes));
+  // Preserve the unused low bits of the last mono byte in each row.
+  const uint32_t tail_bytes = pixel_mode == FT_PIXEL_MODE_MONO && (width & 7u) ? rows : 0u;
+  uint8_t *storage = static_cast<uint8_t *>(kwfex_ft_priv_alloc(pixel_off + bytes + tail_bytes));
   if (!storage) return -KWFEX_GVA_ST_OVERFLOW;
   const auto finish = [storage](int32_t status) { kwfex_ft_priv_free(storage); return status; };
   FT_Outline outline = {};
@@ -1479,17 +1486,39 @@ extern "C" int32_t m2r_outline_bitmap(
   if (!valid_raster_outline(outline)) return finish(FT_Err_Invalid_Outline);
   FT_Error error = FT_Outline_Check(&outline);
   if (error) return finish(static_cast<int32_t>(error));
+  uint8_t *tails = pixels + bytes;
+  if (tail_bytes) {
+    for (uint32_t y = 0u; y < rows; ++y)
+      tails[y] = pixels[static_cast<size_t>(y) * pitch + row_bytes - 1u];
+  }
   FT_Bitmap bitmap = {};
   bitmap.rows = rows;
   bitmap.width = width;
   bitmap.pitch = static_cast<int>(pitch);
   bitmap.buffer = pixels;
-  bitmap.num_grays = 256u;
-  bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+  bitmap.num_grays = pixel_mode == FT_PIXEL_MODE_GRAY ? 256u : 0u;
+  bitmap.pixel_mode = pixel_mode;
   error = FT_Outline_Get_Bitmap(lib, &outline, &bitmap);
   if (error) return finish(static_cast<int32_t>(error));
   if (generation != g_pending_generation) return finish(-KWFEX_GVA_ST_PROT);
-  rc = kwfex_tg_write_struct_checked(out_va, pixels, static_cast<int32_t>(bytes));
+  if (tail_bytes) {
+    const uint8_t mask = static_cast<uint8_t>(0xffu << (8u - (width & 7u)));
+    for (uint32_t y = 0u; y < rows; ++y) {
+      uint8_t &last = pixels[static_cast<size_t>(y) * pitch + row_bytes - 1u];
+      last = static_cast<uint8_t>((last & mask) | (tails[y] & static_cast<uint8_t>(~mask)));
+    }
+  }
+  // Never write mono row padding back to the guest.
+  if (pixel_mode == FT_PIXEL_MODE_MONO && row_bytes != pitch) {
+    for (uint32_t y = 0u; y < rows; ++y) {
+      const uint32_t offset = y * pitch; /* rows * pitch == bytes <= 1 MiB */
+      rc = kwfex_tg_write_struct_checked(out_va + offset, pixels + offset, static_cast<int32_t>(row_bytes));
+      if (rc != 0 || generation != g_pending_generation)
+        return finish(rc != 0 ? rc : -KWFEX_GVA_ST_PROT);
+    }
+  } else {
+    rc = kwfex_tg_write_struct_checked(out_va, pixels, static_cast<int32_t>(bytes));
+  }
   kwfex_ft_priv_free(storage);
   if (rc != 0) return rc;
   if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
