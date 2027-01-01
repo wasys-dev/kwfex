@@ -455,6 +455,9 @@ jobs:
             --export=portable_tar_ustar_guestva \
             --export=portable_mlkem_ntt_v128_guestva \
             --export=portable_biquad_audio_eq_f32x4_guestva \
+            --export=portable_elf64_inspector_guestva \
+            --export=portable_ietf_chacha20_poly1305_guestva \
+            --export=portable_polyphase_resampler_f32x4_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1134,6 +1137,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/ustar-mlkem-audioeq-lto-report.json | tee out/ustar-mlkem-audioeq-lto-summary.txt
           cat out/ustar-mlkem-audioeq-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_elf64_rfc8439_resampler_lto.mjs
+          node thunk/fastmem-fex/inline/test_elf64_rfc8439_resampler_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/elf64-rfc8439-resampler-lto-report.json | tee out/elf64-rfc8439-resampler-lto-summary.txt
+          cat out/elf64-rfc8439-resampler-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
