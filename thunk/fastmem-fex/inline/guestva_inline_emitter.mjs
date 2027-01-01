@@ -65,6 +65,7 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   preflight_rect_rw3:      { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] },
   preflight_span_disjoint:    { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7f], results: [0x7f] },
   preflight_rect_coalesce_rw: { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  preflight_span_disjoint_rw3:{ params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e], results: [0x7f] },
   atomic_load_u32:         { params: [0x7e, 0x7f], results: [0x7f] },
   atomic_load_u64:         { params: [0x7e, 0x7f], results: [0x7f] },
   atomic_store_u32:        { params: [0x7e, 0x7f], results: [0x7f] },
@@ -3850,6 +3851,41 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 1, type: VAL_I64 }], expr });
     };
+    const emitPreflightSpanDisjointRw3 = () => {
+      /* Zero-extra-import 3-stream (dst, src, aux) span authorization + physical disjointness.
+       * Allows src vs aux read-read aliasing (same VA or shared PFN); strictly rejects dst
+       * overlapping either src or aux (-7, no fault latch). Skips aux when aux_len == 0. */
+      const name = "preflight_span_disjoint_rw3";
+      if (psCIdx[name] !== undefined) return;
+      if (psCIdx.preflight_span_disjoint === undefined) emitPreflightSpanDisjoint();
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, ...encS32(-5), 0x0b] });
+        return;
+      }
+      /* params: 0:dst_va 1:dst_len 2:src_va 3:src_len 4:aux_va 5:aux_len (i64)
+       * locals: 6:rc (i32) */
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x23, ...encU32(faultGlobalIdx), 0x6b, 0x0f, 0x0b,
+        /* 1. Validate dst (write + unmasked code_flag), src (read), dst vs src physical disjointness. */
+        0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x03, 0x41, 0x01,
+        0x10, ...encU32(psCIdx.preflight_span_disjoint),
+        0x22, 0x06,
+        0x04, 0x40, 0x20, 0x06, 0x0f, 0x0b,
+        /* 2. Skip aux completely when aux_len == 0. */
+        0x20, 0x05, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        /* 3. Validate aux (read) and dst vs aux physical disjointness (src vs aux RR alias allowed!). */
+        0x20, 0x00, 0x20, 0x01, 0x20, 0x04, 0x20, 0x05, 0x41, 0x01,
+        0x10, ...encU32(psCIdx.preflight_span_disjoint),
+        0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 1, type: VAL_I32 }], expr });
+    };
     for (const nm of rawImportFuncMap.values()) {
       if (psCIdx[nm] !== undefined) continue;
       if (nm === "page_slice_read") emitPSingle(false, nm);
@@ -3872,6 +3908,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       else if (nm === "preflight_rect_rw3") emitPreflightRectRw3();
       else if (nm === "preflight_span_disjoint") emitPreflightSpanDisjoint();
       else if (nm === "preflight_rect_coalesce_rw") emitPreflightRectCoalesceRw();
+      else if (nm === "preflight_span_disjoint_rw3") emitPreflightSpanDisjointRw3();
       else if (nm === "atomic_load_u32") emitGuestVAAtomicOp(nm, "load", false);
       else if (nm === "atomic_load_u64") emitGuestVAAtomicOp(nm, "load", true);
       else if (nm === "atomic_store_u32") emitGuestVAAtomicOp(nm, "store", false);

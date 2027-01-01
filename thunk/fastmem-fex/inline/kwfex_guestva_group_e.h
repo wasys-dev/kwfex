@@ -220,6 +220,23 @@ __attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_coalesce_
   return kwfex_raw_preflight_rect_coalesce_rw(dst_va, dst_stride, src_va, src_stride, row_bytes, h);
 }
 
+/* Generic 3-stream validated span disjointness check (zero extra imports, zero dummy stores).
+ * Allows src vs aux read-read aliasing (same VA or shared PFN); strictly rejects dst overlapping
+ * either src or aux (same VA or cross-VA shared PFN -> -KWFEX_GVA_ST_OVERLAP, no fault latch).
+ * Safely skips aux when aux_len == 0. Unmasked code_flag=1<<63 enforced on dst. */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_span_disjoint_rw3")))
+extern int32_t kwfex_raw_preflight_span_disjoint_rw3(
+    uint64_t dst_va, uint64_t dst_len,
+    uint64_t src_va, uint64_t src_len,
+    uint64_t aux_va, uint64_t aux_len);
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_span_disjoint_rw3(
+    uint64_t dst_va, uint64_t dst_len,
+    uint64_t src_va, uint64_t src_len,
+    uint64_t aux_va, uint64_t aux_len) {
+  return kwfex_raw_preflight_span_disjoint_rw3(dst_va, dst_len, src_va, src_len, aux_va, aux_len);
+}
+
 /* ============================================================================
  * 5. All 19 kwfex_backing_raw.* in-place lowered backing-memory intrinsics
  *    - Require --emit-page-slice and a validated page_slice_* span.
