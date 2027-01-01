@@ -4583,10 +4583,19 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
     mode, privateMemIdx, backingMemIdx, inlineHelperDefIdxs, atomicHelperDefIdxs,
     backingModule: L.backing_import_module, backingName: L.backing_import_name, isMem64, isShared,
   });
+  const helperNames = {};
+  for (const [k, v] of Object.entries(hIdx)) helperNames[v] = `fastmem_${k}`;
+  for (const [k, v] of Object.entries(bulkIdx)) helperNames[v] = `bulk_${k}`;
+  for (const [k, v] of Object.entries(psCIdx)) helperNames[v] = k;
+  if (fillU32HelperIdx >= 0) helperNames[fillU32HelperIdx] = "backing_fill_u32";
+  for (const [k, v] of laneLoadHelperCache.entries()) helperNames[v] = `lane_load_${k}`;
   return {
     wasm,
     report: {
       mode, profile: L.profile, backingMemType: L.backingMemType,
+      origFuncRange: [funcShift, funcShift + info.funcs.length],
+      checkedStubCount: info.rawFuncImportCount ? 0 : undefined,
+      helperNames,
       backingMemImport: isD ? `${L.backing_import_module}.${L.backing_import_name}` : null,
       backingShared: isShared, hoistMru: useMru, mruReadSlots: readSlotCount, emitPageSliceHelpers: hasPageSlice, maxSpanPages: spanCapPages, emitSafepoint: useSafepoint, safepointMode: useSafepoint ? (spOff !== null ? "inline_backing_load" : "import") : "off", safepointOffset: spOff, emitWriteProbeImport: useWriteProbe, rawPageSliceImportsLowered: rawImportFuncMap.size, backingRawImportsLowered: backingRawImportFuncMap.size, backingRawCallsLowered: backingRawCallsLoweredTotal, pureGuestVaLeavesDetected: pureLeafSet.size,
       privateMemIdx, backingMemIdx,

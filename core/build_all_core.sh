@@ -91,6 +91,9 @@ node "${SCRIPT_DIR}/fastmem-runtime/guestva_inline_emitter.mjs" "$OUT/e2e-simd-m
   --backing-min-pages 46 --backing-max-pages 32768 \
   --out-d "$OUT/e2e-up64-simd.wasm" --report "$OUT/emit-report-up64-simd.json"
 node "${SCRIPT_DIR}/guestva-llvm/audit_simd_loop_codegen.mjs" --bench \
+  --map "e2e-up64.wasm=$OUT/emit-report-up64.json" \
+  --map "e2e-up64-simd.wasm=$OUT/emit-report-up64-simd.json" \
+  --map "wine-kpf1-core-up64.wasm=$OUT/wine_kpf1/emit-report-wine-kpf1-up64.json" \
   "$OUT/e2e-up64.wasm" "$OUT/e2e-up64-simd.wasm" "$OUT/wine_kpf1/wine-kpf1-core-up64.wasm" \
   --out "$OUT/simd-loop-codegen-audit.json"
 

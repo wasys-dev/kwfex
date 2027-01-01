@@ -19,13 +19,19 @@ const args = process.argv.slice(2);
 let outJson = null;
 let doBench = false;
 const wasmPaths = [];
+const emitMaps = new Map();
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--out") outJson = args[++i];
   else if (args[i] === "--bench") doBench = true;
+  else if (args[i] === "--map") {
+    const spec = args[++i];
+    const eq = spec.indexOf("=");
+    if (eq > 0) emitMaps.set(spec.slice(0, eq), spec.slice(eq + 1));
+  }
   else wasmPaths.push(args[i]);
 }
 if (wasmPaths.length === 0 || !outJson) {
-  throw new Error("usage: audit_simd_loop_codegen.mjs [--bench] <a.wasm> [b.wasm ...] --out <report.json>");
+  throw new Error("usage: audit_simd_loop_codegen.mjs [--bench] [--map mod=emit-report.json] <a.wasm> [b.wasm ...] --out <report.json>");
 }
 
 function readUleb(b, pos) {
@@ -58,16 +64,40 @@ function skipMemarg(b, p) {
   return p2;
 }
 
-function parseMeta(b) {
+function parseMeta(b, helperMap) {
   const dec = new TextDecoder();
   const importNames = [];
   const exportMap = new Map();
+  const nameMap = new Map();
   let p = 8;
   while (p < b.length) {
     const id = b[p++];
     const [sz, pStart] = readUleb(b, p);
     const pEnd = pStart + sz;
-    if (id === 2) {
+    if (id === 0) {
+      const [nl, q0] = readUleb(b, pStart);
+      const secName = dec.decode(b.subarray(q0, q0 + nl));
+      let q = q0 + nl;
+      if (secName === "name") {
+        while (q < pEnd) {
+          const subId = b[q++];
+          const [subSz, sq0] = readUleb(b, q);
+          const sqEnd = sq0 + subSz;
+          if (subId === 1) {
+            const [cnt, nq0] = readUleb(b, sq0);
+            let nq = nq0;
+            for (let i = 0; i < cnt && nq < sqEnd; i++) {
+              const [idx, nq1] = readUleb(b, nq);
+              const [fnLen, nq2] = readUleb(b, nq1);
+              const fnName = dec.decode(b.subarray(nq2, nq2 + fnLen));
+              nameMap.set(idx, fnName);
+              nq = nq2 + fnLen;
+            }
+          }
+          q = sqEnd;
+        }
+      }
+    } else if (id === 2) {
       const [cnt, q0] = readUleb(b, pStart);
       let q = q0;
       for (let i = 0; i < cnt; i++) {
@@ -99,8 +129,16 @@ function parseMeta(b) {
     }
     p = pEnd;
   }
-  const resolveFunc = (idx) =>
-    idx < importNames.length ? importNames[idx] : (exportMap.get(idx) || `func#${idx}`);
+  const resolveFunc = (idx) => {
+    if (idx < importNames.length) return importNames[idx];
+    const exp = exportMap.get(idx);
+    if (exp) return `func#${idx}(${exp})`;
+    const nm = nameMap.get(idx);
+    if (nm) return `func#${idx}(${nm})`;
+    const h = helperMap?.[String(idx)];
+    if (h) return `func#${idx}(${h})`;
+    return `func#${idx}`;
+  };
   return { numImports: importNames.length, resolveFunc };
 }
 
@@ -117,7 +155,13 @@ function topEntries(map, limit = 6) {
 
 function auditModule(path) {
   const b = readFileSync(path);
-  const meta = parseMeta(b);
+  const modName = basename(path);
+  let helperMap = null;
+  if (emitMaps.has(modName)) {
+    const rep = JSON.parse(readFileSync(emitMaps.get(modName), "utf8"));
+    helperMap = rep?.d?.helperNames || rep?.helperNames || null;
+  }
+  const meta = parseMeta(b, helperMap);
   let p = 8;
   const totals = {
     bytes: b.length,
@@ -132,6 +176,8 @@ function auditModule(path) {
     shuffle_swizzle: 0,
     calls_in_loops: 0,
     calls_in_vector_loops: 0,
+    calls_in_innermost_vector_loops: 0,
+    calls_in_outer_vector_loops: 0,
     calls_in_scalar_or_preflight_loops: 0,
     local_get: 0,
     local_set: 0,
@@ -139,7 +185,9 @@ function auditModule(path) {
     max_loop_depth: 0,
   };
   const vecCallees = new Map();
+  const innerVecCallees = new Map();
   const scalarCallees = new Map();
+  const simdLoopsWithCalls = [];
   let loopFunctions = 0;
   let simdFunctions = 0;
 
@@ -152,6 +200,8 @@ function auditModule(path) {
       totals.functions = fnCount;
       let pb = pBodies0;
       for (let f = 0; f < fnCount; f++) {
+        const fnIdxGlobal = meta.numImports + f;
+        const fnLabel = meta.resolveFunc(fnIdxGlobal);
         const [bodySz, pb0] = readUleb(b, pb);
         const pbEnd = pb0 + bodySz;
         let q = pb0;
@@ -178,11 +228,15 @@ function auditModule(path) {
             const [, qn] = readSleb(b, q);
             q = qn;
             const isLoop = op === 0x03;
-            blockStack.push({ isLoop, hasSimd: false, calls: [] });
             if (isLoop) {
+              const parent = findInnermostLoop();
+              if (parent) parent.nestedLoops++;
+              blockStack.push({ isLoop, hasSimd: false, simdOps: 0, v128Ld: 0, v128St: 0, nestedLoops: 0, depth: loopDepth + 1, calls: [] });
               loopDepth++;
               fnHasLoop = true;
               if (loopDepth > totals.max_loop_depth) totals.max_loop_depth = loopDepth;
+            } else {
+              blockStack.push({ isLoop: false });
             }
           } else if (op === 0x0b) {
             const popped = blockStack.pop();
@@ -190,7 +244,27 @@ function auditModule(path) {
               loopDepth = Math.max(0, loopDepth - 1);
               if (popped.hasSimd) {
                 totals.calls_in_vector_loops += popped.calls.length;
+                if (popped.nestedLoops === 0) {
+                  totals.calls_in_innermost_vector_loops += popped.calls.length;
+                  for (const c of popped.calls) addCount(innerVecCallees, c);
+                } else {
+                  totals.calls_in_outer_vector_loops += popped.calls.length;
+                }
                 for (const c of popped.calls) addCount(vecCallees, c);
+                if (popped.calls.length > 0) {
+                  const cm = new Map();
+                  for (const c of popped.calls) addCount(cm, c);
+                  simdLoopsWithCalls.push({
+                    caller: fnLabel,
+                    depth: popped.depth,
+                    nestedLoops: popped.nestedLoops,
+                    simdOps: popped.simdOps,
+                    v128Ld: popped.v128Ld,
+                    v128St: popped.v128St,
+                    calls: popped.calls.length,
+                    callees: topEntries(cm, 4),
+                  });
+                }
               } else {
                 totals.calls_in_scalar_or_preflight_loops += popped.calls.length;
                 for (const c of popped.calls) addCount(scalarCallees, c);
@@ -244,15 +318,15 @@ function auditModule(path) {
           } else if (op === 0xfd) {
             fnHasSimd = true;
             const lp = findInnermostLoop();
-            if (lp) lp.hasSimd = true;
+            if (lp) { lp.hasSimd = true; lp.simdOps++; }
             const [sub, qn] = readUleb(b, q);
             q = qn;
-            if (sub <= 10 || (sub >= 92 && sub <= 95)) { q = skipMemarg(b, q); totals.v128_load++; }
-            else if (sub === 11) { q = skipMemarg(b, q); totals.v128_store++; }
+            if (sub <= 10 || (sub >= 92 && sub <= 95)) { q = skipMemarg(b, q); totals.v128_load++; if (lp) lp.v128Ld++; }
+            else if (sub === 11) { q = skipMemarg(b, q); totals.v128_store++; if (lp) lp.v128St++; }
             else if (sub === 12 || sub === 13) { q += 16; if (sub === 13) totals.shuffle_swizzle++; }
             else if (sub === 14) { totals.shuffle_swizzle++; }
             else if (sub >= 21 && sub <= 34) { q += 1; if (sub % 2 === 1) totals.extract_lane++; else totals.replace_lane++; }
-            else if (sub >= 84 && sub <= 91) { q = skipMemarg(b, q); q += 1; totals.v128_load++; }
+            else if (sub >= 84 && sub <= 91) { q = skipMemarg(b, q); q += 1; totals.v128_load++; if (lp) lp.v128Ld++; }
             else if (sub >= 96 && sub <= 123) totals.i8x16_ops++;
             else if (sub >= 124 && sub <= 159) totals.i16x8_ops++;
             else if (sub >= 160 && sub <= 191) totals.i32x4_ops++;
@@ -268,12 +342,14 @@ function auditModule(path) {
   }
 
   return {
-    module: basename(path),
+    module: modName,
     loopFunctions,
     simdFunctions,
     ...totals,
     top_vector_loop_callees: topEntries(vecCallees),
+    top_inner_vector_loop_callees: topEntries(innerVecCallees),
     top_scalar_loop_callees: topEntries(scalarCallees),
+    simd_loops_with_calls: simdLoopsWithCalls,
   };
 }
 
@@ -358,10 +434,17 @@ const report = {
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 for (const r of results) {
   const vc = r.top_vector_loop_callees.map((c) => `${c.name}:${c.count}`).join(",") || "none";
+  const ivc = r.top_inner_vector_loop_callees.map((c) => `${c.name}:${c.count}`).join(",") || "none";
   const sc = r.top_scalar_loop_callees.map((c) => `${c.name}:${c.count}`).join(",") || "none";
   console.log(
-    `SIMD_AUDIT ${r.module} bytes=${r.bytes} v128_ld=${r.v128_load} v128_st=${r.v128_store} i16x8=${r.i16x8_ops} i32x4=${r.i32x4_ops} vec_calls=${r.calls_in_vector_loops} scalar_calls=${r.calls_in_scalar_or_preflight_loops} lget=${r.local_get} lset=${r.local_set} ops=${r.total_ops} top_vec=[${vc}] top_scalar=[${sc}]`
+    `SIMD_AUDIT ${r.module} bytes=${r.bytes} v128_ld=${r.v128_load} v128_st=${r.v128_store} i16x8=${r.i16x8_ops} i32x4=${r.i32x4_ops} vec_calls=${r.calls_in_vector_loops} inner_vec_calls=${r.calls_in_innermost_vector_loops} outer_vec_calls=${r.calls_in_outer_vector_loops} scalar_calls=${r.calls_in_scalar_or_preflight_loops} lget=${r.local_get} lset=${r.local_set} ops=${r.total_ops} top_vec=[${vc}] top_inner_vec=[${ivc}] top_scalar=[${sc}]`
   );
+  for (const lp of r.simd_loops_with_calls) {
+    const cs = lp.callees.map((c) => `${c.name}:${c.count}`).join(",");
+    console.log(
+      `SIMD_LOOP ${r.module} fn=${lp.caller} depth=${lp.depth} nested=${lp.nestedLoops} simd_ops=${lp.simdOps} v128_ld=${lp.v128Ld} v128_st=${lp.v128St} calls=${lp.calls} [${cs}]`
+    );
+  }
 }
 if (microBench256) {
   console.log(`SIMD_BENCH_256 ${JSON.stringify(microBench256)}`);
