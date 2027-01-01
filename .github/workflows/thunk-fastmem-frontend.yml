@@ -523,6 +523,13 @@ jobs:
             exit 1
           fi
           echo "LLVM_WINE_BLEND_32_AUTO_HOIST=PASS loops=$blend32_hoisted specialized_dispatch=1 checked_fallback=1"
+          if ! grep -Fq 'KWFEX_GUESTVA_AUTO_HOIST_BULK_FILL fn=kwfex_wine_solid_32 ' \
+              "$out/wine-auto-hoist-simd.log"; then
+            echo 'LLVM_WINE_SOLID_32_BULK_FILL=FAIL no validated backing fill emitted' >&2
+            cat "$out/wine-auto-hoist-simd.log" >&2
+            exit 1
+          fi
+          echo 'LLVM_WINE_SOLID_32_BULK_FILL=PASS validated_write_span=1 checked_fallback=1'
           opt_status=0
           KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-simd-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
@@ -727,7 +734,11 @@ jobs:
           # used O0 backend codegen and made the SIMD comparison spill-heavy.
           clang-22 --target=wasm64-unknown-unknown -O2 -c "$out/wine-auto-hoist-markers.ll" \
             -o "$RUNNER_TEMP/wine-auto-hoist-lowered.o"
-          clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 -fno-slp-vectorize \
+          # LLVM's opt stage already vectorizes the validated addrspace(2)
+          # fast loops. Do not let backend optimization vectorize checked
+          # addrspace(1) fallback loops into per-vector fault-helper calls.
+          clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 \
+            -fno-vectorize -fno-slp-vectorize \
             -c "$out/wine-auto-hoist-simd-markers.ll" \
             -o "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o"
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
@@ -1412,7 +1423,14 @@ jobs:
                     .export == "kwfex_wine_blend_32_src_alpha_200");
                 .v128_loads > 0 and .v128_stores > 0) and
               all(.rows[] | select(.export == "kwfex_wine_solid_32");
-                .v128_stores > 0 or .memory_fills > 0) and
+                (.v128_stores > 0 or .memory_fills > 0) and
+                .hot_vector_loop_load_helper_calls == 0) and
+              all(.rows[] | select(
+                    .export == "kwfex_wine_blend_32" or
+                    .export == "kwfex_wine_blend_32_src_alpha_255" or
+                    .export == "kwfex_wine_blend_32_src_alpha_200" or
+                    .export == "kwfex_wine_copy_rect_32");
+                .hot_vector_loop_load_helper_calls == 0) and
               all(.rows[] | select(.export == "kwfex_wine_copy_rect_32");
                 (.v128_loads > 0 and .v128_stores > 0) or .memory_copies > 0)
             ' "$out/wine-simd-${width}-function-audit.json" >/dev/null || {
@@ -1421,6 +1439,7 @@ jobs:
               exit 1
             }
             echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=15 extract_lane=0 replace_lane=0"
+            echo "WINE_AUTO_E_SIMD_FALLBACK_LOAD_HELPERS=PASS width=$width blend_32=0 copy_rect_32=0 checked_fallback=preserved"
             echo "WINE_U16_CHANNEL_CHAIN_SIMD=PASS width=$width exports=4 i16x8_ops_min=63 i32x4_ops_max=328"
           done
           wasm2wat --enable-all --generate-names \

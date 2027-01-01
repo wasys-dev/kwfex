@@ -262,6 +262,9 @@ for (const name of exports) {
     "vectorLoadCallTargets");
   const hotVectorLoopStoreCallTargets = aggregateCallTargets(hotVectorLoops,
     "vectorStoreCallTargets");
+  const hotVectorLoopLoadCallDetails = hotVectorLoops.flatMap((loop) =>
+    loop.vectorLoadCallTargets.map((target) => `${loop.function}:$${target}`))
+    .join(",") || "none";
   const outerLoops = loopStats.filter((loop) => loop.childCount > 0);
   const outerReductionLoops = outerLoops.filter((loop) =>
     (loop.extractLane > 0 || loop.replaceLane > 0) &&
@@ -306,6 +309,7 @@ for (const name of exports) {
     hot_vector_loop_store_helper_calls: hotVectorLoops.reduce((total, loop) =>
       total + loop.vectorStoreCallTargets.length, 0),
     hot_vector_loop_load_call_targets: hotVectorLoopLoadCallTargets,
+    hot_vector_loop_load_call_details: hotVectorLoopLoadCallDetails,
     hot_vector_loop_store_call_targets: hotVectorLoopStoreCallTargets,
     outer_reduction_loop_count: outerReductionLoops.length,
     outer_reduction_loop_extract_lane: outerReductionLoops.reduce((total, loop) =>
@@ -331,7 +335,7 @@ for (const name of exports) {
   const laneSourceText = laneSources.length
     ? laneSources.map((entry) => `${entry.function}:${entry.extract_lane}/${entry.replace_lane}`).join(",")
     : "none";
-  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} i8x16_ops=${row.i8x16_ops} i16x8_ops=${row.i16x8_ops} i32x4_ops=${row.i32x4_ops} f32x4_ops=${row.f32x4_ops} f64x2_ops=${row.f64x2_ops} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} innermost_loop_extract_lane=${row.innermost_loop_extract_lane} innermost_loop_replace_lane=${row.innermost_loop_replace_lane} hot_vector_loop_count=${row.hot_vector_loop_count} hot_vector_loop_load_sites=${row.hot_vector_loop_load_sites} hot_vector_loop_store_sites=${row.hot_vector_loop_store_sites} hot_vector_loop_load_helper_calls=${row.hot_vector_loop_load_helper_calls} hot_vector_loop_store_helper_calls=${row.hot_vector_loop_store_helper_calls} hot_vector_loop_load_call_targets=${row.hot_vector_loop_load_call_targets} hot_vector_loop_store_call_targets=${row.hot_vector_loop_store_call_targets} hot_vector_loop_extract_lane=${row.hot_vector_loop_extract_lane} hot_vector_loop_replace_lane=${row.hot_vector_loop_replace_lane} outer_reduction_loop_count=${row.outer_reduction_loop_count} outer_reduction_loop_extract_lane=${row.outer_reduction_loop_extract_lane} outer_reduction_loop_replace_lane=${row.outer_reduction_loop_replace_lane} lane_sources=${laneSourceText}`);
+  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} i8x16_ops=${row.i8x16_ops} i16x8_ops=${row.i16x8_ops} i32x4_ops=${row.i32x4_ops} f32x4_ops=${row.f32x4_ops} f64x2_ops=${row.f64x2_ops} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} innermost_loop_extract_lane=${row.innermost_loop_extract_lane} innermost_loop_replace_lane=${row.innermost_loop_replace_lane} hot_vector_loop_count=${row.hot_vector_loop_count} hot_vector_loop_load_sites=${row.hot_vector_loop_load_sites} hot_vector_loop_store_sites=${row.hot_vector_loop_store_sites} hot_vector_loop_load_helper_calls=${row.hot_vector_loop_load_helper_calls} hot_vector_loop_store_helper_calls=${row.hot_vector_loop_store_helper_calls} hot_vector_loop_load_call_targets=${row.hot_vector_loop_load_call_targets} hot_vector_loop_load_call_details=${row.hot_vector_loop_load_call_details} hot_vector_loop_store_call_targets=${row.hot_vector_loop_store_call_targets} hot_vector_loop_extract_lane=${row.hot_vector_loop_extract_lane} hot_vector_loop_replace_lane=${row.hot_vector_loop_replace_lane} outer_reduction_loop_count=${row.outer_reduction_loop_count} outer_reduction_loop_extract_lane=${row.outer_reduction_loop_extract_lane} outer_reduction_loop_replace_lane=${row.outer_reduction_loop_replace_lane} lane_sources=${laneSourceText}`);
   if (isWineAudit && (name === "kwfex_wine_blend_8888" ||
                       name === "kwfex_wine_blend_8888_runtime_alpha" ||
                       name === "kwfex_wine_blend_32")) {

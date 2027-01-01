@@ -4064,6 +4064,10 @@ same(wineC2Simd.solidDigest, wineSolidAutoSimdBench.first_digest,
 const wineSolidReport = reportWineAutoESimd("solid_32", wineSolidCDigest,
   wineSolidD0Bench, wineSolidAutoBench, wineSolidAutoSimdBench,
   wineAutoSimdVectorMemoryOps);
+ensure(wineSolidReport.auto_e_simd_us <= wineSolidReport.auto_e_us,
+  `solid_32 Group E SIMD regressed against scalar: ` +
+  `scalar=${wineSolidReport.auto_e_us.toFixed(3)}us ` +
+  `simd=${wineSolidReport.auto_e_simd_us.toFixed(3)}us`);
 const wineCopyD0Bench = winePrimitiveBench(wine.d64, up64Layout, prepareWineCopy32);
 const wineCopyAutoBench = winePrimitiveBench(wineAuto.d64, up64Layout, prepareWineCopy32);
 const wineCopyAutoSimdBench = winePrimitiveBench(wineAutoSimd.d64, up64Layout, prepareWineCopy32);

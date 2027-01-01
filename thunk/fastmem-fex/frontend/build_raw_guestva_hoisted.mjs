@@ -107,6 +107,7 @@ const backingHelperSignatures = new Map([
   ]),
   ["kwfex_backing_raw.store_u64", { params: [0x7e, 0x7e], results: [] }],
   ["kwfex_backing_raw.store_v64", { params: [0x7e, 0x7b], results: [] }],
+  ["kwfex_backing_raw.fill_u32", { params: [0x7e, 0x7f, 0x7f], results: [] }],
 ]);
 const atomicStatus = [0x7f];
 const atomicHelperSignatures = new Map([

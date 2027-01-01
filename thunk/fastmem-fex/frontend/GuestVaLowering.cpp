@@ -2899,6 +2899,21 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   }
 
   const bool UseBackingBulkCopy = VectorizableBacking && Shape.BulkCopy;
+  // A uniform 32-bit store loop is better represented by the backing fill
+  // helper than by a vectorized per-pixel loop. The helper emits wide stores
+  // (and memory.fill when the word is a repeated byte), while this loop's
+  // existing write-span check remains the authority for the complete chunk.
+  bool FillStateIsSimple = Shape.Counter != nullptr;
+  for (PHINode *Phi : Shape.Phis)
+    FillStateIsSimple &= Phi == Shape.Counter ||
+                         (Shape.Dst.Phi && Phi == Shape.Dst.Phi);
+  const bool UseBackingBulkFill = VectorizableBacking && !Shape.ReadOnly &&
+      !Shape.Src.valid() && Shape.Loads.empty() && Shape.Store &&
+      Shape.Dst.ElementBytes == 4 &&
+      Shape.Store->getValueOperand()->getType()->isIntegerTy(32) &&
+      Shape.L->isLoopInvariant(Shape.Store->getValueOperand()) &&
+      FillStateIsSimple;
+  const bool UseBackingBulkOperation = UseBackingBulkCopy || UseBackingBulkFill;
   DenseMap<Value *, Value *> ClonedValues;
   for (PHINode *Phi : Shape.Phis) ClonedValues[Phi] = FastPhis.lookup(Phi);
 
@@ -2908,7 +2923,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   // trip-bound loads do not control this bounded fast loop; cloning them here
   // would repeat that work for every pixel in the page slice.
   SmallPtrSet<Instruction *, 32> FastNeeded;
-  if (!UseBackingBulkCopy) {
+  if (!UseBackingBulkCopy && !UseBackingBulkFill) {
     SmallVector<Value *, 32> FastWorklist;
     if (Shape.Store) FastWorklist.push_back(Shape.Store);
     for (PHINode *Phi : Shape.Phis)
@@ -2939,14 +2954,27 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   Value *RawSrc = nullptr;
   Value *NextFastIndex = nullptr;
   DenseMap<PHINode *, Value *> FastBackValues;
-  if (UseBackingBulkCopy) {
-    Value *CopyBytes = FastBodyBuilder.CreateMul(
-        FastBodyBuilder.CreateZExt(ChunkElems, I64,
-                                   "page.slice.inner.copy.elements64"),
-        ConstantInt::get(I64, Shape.Dst.ElementBytes),
-        "page.slice.inner.copy.bytes");
-    FastBodyBuilder.CreateMemCpy(DstBackingBase, Align(1), SrcBackingBase,
-                                 Align(1), CopyBytes);
+  if (UseBackingBulkCopy || UseBackingBulkFill) {
+    if (UseBackingBulkCopy) {
+      Value *CopyBytes = FastBodyBuilder.CreateMul(
+          FastBodyBuilder.CreateZExt(ChunkElems, I64,
+                                     "page.slice.inner.copy.elements64"),
+          ConstantInt::get(I64, Shape.Dst.ElementBytes),
+          "page.slice.inner.copy.bytes");
+      FastBodyBuilder.CreateMemCpy(DstBackingBase, Align(1), SrcBackingBase,
+                                   Align(1), CopyBytes);
+    } else {
+      FunctionType *FillTy = FunctionType::get(
+          Void, {I64, I32, I32}, false);
+      FunctionCallee Fill = addWasmImport(
+          M, "__kwfex_backing_raw_fill_u32", "kwfex_backing_raw",
+          "fill_u32", FillTy);
+      FastBodyBuilder.CreateCall(
+          Fill, {DstOffset, Shape.Store->getValueOperand(), ChunkElems});
+      errs() << "KWFEX_GUESTVA_AUTO_HOIST_BULK_FILL fn=" << F.getName()
+             << " loop=" << Header->getName()
+             << " element_bytes=4 validated_write_span=1 checked_fallback=1\n";
+    }
     for (PHINode *Phi : Shape.Phis) {
       if (Phi == Shape.Counter) {
         Value *CounterStep = Phi->getType()->isIntegerTy(32)
@@ -2968,9 +2996,10 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
       }
     }
     NextFastIndex = ChunkElems;
-    errs() << "KWFEX_GUESTVA_AUTO_HOIST_BULK_COPY fn=" << F.getName()
-           << " loop=" << Header->getName()
-           << " validated_nonoverlap=1 checked_fallback=1\n";
+    if (UseBackingBulkCopy)
+      errs() << "KWFEX_GUESTVA_AUTO_HOIST_BULK_COPY fn=" << F.getName()
+             << " loop=" << Header->getName()
+             << " validated_nonoverlap=1 checked_fallback=1\n";
   } else {
     Value *FastIndex64 = FastBodyBuilder.CreateZExt(
         FastIndex, I64, "page.slice.inner.index64");
@@ -3019,7 +3048,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
                      IsDestination ? SrcScopeList : DstScopeList);
   };
   for (Instruction &I : *Header) {
-    if (UseBackingBulkCopy) break;
+    if (UseBackingBulkCopy || UseBackingBulkFill) break;
     if (!FastNeeded.contains(&I) || isa<PHINode>(&I) ||
         &I == Header->getTerminator() ||
         isa<DbgInfoIntrinsic>(&I)) continue;
@@ -3084,7 +3113,7 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
     FastBodyBuilder.Insert(Clone);
     ClonedValues[&I] = Clone;
   }
-  if (!UseBackingBulkCopy) {
+  if (!UseBackingBulkOperation) {
     NextFastIndex = FastBodyBuilder.CreateAdd(
         FastIndex, ConstantInt::get(I32, 1), "page.slice.inner.index.next");
     if (Shape.ReadOnly) {
@@ -3097,18 +3126,18 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   } else {
     FastBodyBuilder.CreateBr(FastHeader);
   }
-  const unsigned FastVectorWidth = UseBackingBulkCopy
+  const unsigned FastVectorWidth = UseBackingBulkOperation
       ? 0 : fastVectorWidth(Shape, VectorizableBacking,
                             PackedByteU32Candidate);
-  setLoopVectorization(FastBody->getTerminator(), !UseBackingBulkCopy,
-                       UseBackingBulkCopy, FastVectorWidth);
+  setLoopVectorization(FastBody->getTerminator(), !UseBackingBulkOperation,
+                       UseBackingBulkOperation, FastVectorWidth);
 
   // For the bottom-tested reduction loop FastBody is the sole predecessor of
   // FastDone. Its mapped backedge values represent the completed chunk; using
   // the header PHIs here would expose the accumulator one element too early.
   for (PHINode *Phi : Shape.Phis) {
     Value *Back = Phi->getIncomingValue(Phi->getBasicBlockIndex(Header));
-    if (!UseBackingBulkCopy) {
+    if (!UseBackingBulkOperation) {
       Value *FastBack = loopMappedValue(Back, ClonedValues);
       FastBackValues[Phi] = FastBack;
       FastPhis.lookup(Phi)->addIncoming(FastBack, FastBody);
