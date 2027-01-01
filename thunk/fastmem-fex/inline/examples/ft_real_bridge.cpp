@@ -86,12 +86,42 @@ struct ft_priv_face_wrap_t {
 
 #define KWFEX_FT_MAX_FONT_BYTES (1024u * 1024u)
 static uint8_t g_font_buf[KWFEX_FT_MAX_FONT_BYTES] __attribute__((aligned(16)));
-static struct FT_MemoryRec_ g_ft_mem;
+struct ft_lmm_arena_ctx_t {
+  uint64_t base_va;
+  uint32_t cap;
+  uint32_t top;
+  uint32_t alloc_count;
+};
+
+static ft_lmm_arena_ctx_t g_lmm_ctx;
+static struct FT_MemoryRec_ g_ft_mem;     /* Heap 1: private mem0 (opaque internals) */
+static struct FT_MemoryRec_ g_ft_lmm_mem; /* Heap 2: Linux-MM GuestVA (public x86 graph) */
 static kwfex_tg_handle_table_t g_ft_handles;
 static uint32_t g_init_done = 0u;
 static FT_Library g_ft_lib = nullptr;
 static ft_priv_face_wrap_t g_ft_face_wrap;
-static uint32_t g_lmm_top = 0u;
+
+/* Dual-heap FT_Memory callbacks for Heap 2 (Linux-MM GuestVA bump allocator).
+ * Returns encoded arena offset (+1) cast to pointer? No: C callers NEVER deref
+ * g_ft_lmm_mem outputs directly; callers use lmm_alloc_va() for 64-bit GuestVA! */
+static uint64_t lmm_alloc_va(uint32_t bytes) {
+  if (bytes == 0u || g_lmm_ctx.base_va == 0u) return 0u;
+  const uint32_t aligned = (bytes + 15u) & ~15u;
+  if (aligned < bytes || aligned > g_lmm_ctx.cap - g_lmm_ctx.top) return 0u;
+  const uint64_t ptr = g_lmm_ctx.base_va + static_cast<uint64_t>(g_lmm_ctx.top);
+  g_lmm_ctx.top += aligned;
+  g_lmm_ctx.alloc_count++;
+  return ptr;
+}
+static void *bridge_lmm_alloc(FT_Memory mem, long size) {
+  (void)mem;
+  return size > 0 ? reinterpret_cast<void *>(static_cast<uintptr_t>(lmm_alloc_va(static_cast<uint32_t>(size)))) : nullptr;
+}
+static void bridge_lmm_free(FT_Memory mem, void *block) { (void)mem; (void)block; }
+static void *bridge_lmm_realloc(FT_Memory mem, long cur_size, long new_size, void *block) {
+  (void)mem; (void)cur_size; (void)block;
+  return new_size > 0 ? reinterpret_cast<void *>(static_cast<uintptr_t>(lmm_alloc_va(static_cast<uint32_t>(new_size)))) : nullptr;
+}
 
 static inline void ensure_init(void) {
   if (!g_init_done) {
@@ -100,6 +130,14 @@ static inline void ensure_init(void) {
     g_ft_mem.alloc = bridge_ft_alloc;
     g_ft_mem.free = bridge_ft_free;
     g_ft_mem.realloc = bridge_ft_realloc;
+    g_lmm_ctx.base_va = 0u;
+    g_lmm_ctx.cap = 0u;
+    g_lmm_ctx.top = 0u;
+    g_lmm_ctx.alloc_count = 0u;
+    g_ft_lmm_mem.user = &g_lmm_ctx;
+    g_ft_lmm_mem.alloc = bridge_lmm_alloc;
+    g_ft_lmm_mem.free = bridge_lmm_free;
+    g_ft_lmm_mem.realloc = bridge_lmm_realloc;
     g_ft_face_wrap.face = nullptr;
     g_ft_face_wrap.face_va = 0u;
     g_init_done = 1u;
@@ -107,11 +145,13 @@ static inline void ensure_init(void) {
 }
 
 static inline uint64_t lmm_alloc(uint64_t arena_va, uint32_t arena_cap, uint32_t bytes) {
-  const uint32_t aligned = (bytes + 15u) & ~15u;
-  if (aligned < bytes || aligned > arena_cap - g_lmm_top) return 0u;
-  const uint64_t ptr = arena_va + static_cast<uint64_t>(g_lmm_top);
-  g_lmm_top += aligned;
-  return ptr;
+  if (g_lmm_ctx.base_va != arena_va || g_lmm_ctx.cap != arena_cap) {
+    g_lmm_ctx.base_va = arena_va;
+    g_lmm_ctx.cap = arena_cap;
+    g_lmm_ctx.top = 0u;
+  }
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+      g_ft_lmm_mem.alloc(&g_ft_lmm_mem, static_cast<long>(bytes))));
 }
 
 extern "C" uint32_t m2r_ptr_size(void) { return static_cast<uint32_t>(sizeof(void *)); }
@@ -119,7 +159,126 @@ extern "C" uint32_t m2r_long_size(void) { return static_cast<uint32_t>(sizeof(lo
 extern "C" uint32_t m2r_priv_alloc_count(void) { return kwfex_ft_priv_alloc_count(); }
 extern "C" uint32_t m2r_priv_free_count(void) { return kwfex_ft_priv_free_count(); }
 extern "C" uint32_t m2r_priv_bytes_live(void) { return kwfex_ft_priv_bytes_live(); }
-extern "C" uint32_t m2r_lmm_arena_used(void) { return g_lmm_top; }
+extern "C" uint32_t m2r_lmm_arena_used(void) { return g_lmm_ctx.top; }
+extern "C" uint32_t m2r_lmm_alloc_count(void) { return g_lmm_ctx.alloc_count; }
+
+extern "C" int32_t m2r_query_abi_lp64(uint64_t out_va) {
+#if defined(__wasm64__)
+  const uint32_t tbl[27] = {
+    static_cast<uint32_t>(sizeof(FT_FaceRec)),
+    static_cast<uint32_t>(sizeof(FT_GlyphSlotRec)),
+    static_cast<uint32_t>(sizeof(FT_Glyph_Metrics)),
+    static_cast<uint32_t>(sizeof(FT_Outline)),
+    static_cast<uint32_t>(sizeof(FT_Vector)),
+    static_cast<uint32_t>(offsetof(FT_FaceRec, num_glyphs)),
+    static_cast<uint32_t>(offsetof(FT_FaceRec, family_name)),
+    static_cast<uint32_t>(offsetof(FT_FaceRec, style_name)),
+    static_cast<uint32_t>(offsetof(FT_FaceRec, glyph)),
+    static_cast<uint32_t>(offsetof(FT_GlyphSlotRec, metrics)),
+    static_cast<uint32_t>(offsetof(FT_GlyphSlotRec, advance)),
+    static_cast<uint32_t>(offsetof(FT_GlyphSlotRec, format)),
+    static_cast<uint32_t>(offsetof(FT_GlyphSlotRec, outline)),
+    static_cast<uint32_t>(offsetof(FT_Outline, n_contours)),
+    static_cast<uint32_t>(offsetof(FT_Outline, n_points)),
+    static_cast<uint32_t>(offsetof(FT_Outline, points)),
+    static_cast<uint32_t>(offsetof(FT_Outline, tags)),
+    static_cast<uint32_t>(offsetof(FT_Outline, contours)),
+    static_cast<uint32_t>(offsetof(FT_Outline, flags)),
+    static_cast<uint32_t>(offsetof(FT_Glyph_Metrics, width)),
+    static_cast<uint32_t>(offsetof(FT_Glyph_Metrics, height)),
+    static_cast<uint32_t>(offsetof(FT_Glyph_Metrics, horiBearingX)),
+    static_cast<uint32_t>(offsetof(FT_Glyph_Metrics, horiBearingY)),
+    static_cast<uint32_t>(offsetof(FT_Glyph_Metrics, horiAdvance)),
+    static_cast<uint32_t>(offsetof(FT_Glyph_Metrics, vertBearingX)),
+    static_cast<uint32_t>(offsetof(FT_Glyph_Metrics, vertBearingY)),
+    static_cast<uint32_t>(offsetof(FT_Glyph_Metrics, vertAdvance)),
+  };
+  return kwfex_tg_write_struct_checked(out_va, tbl, static_cast<int32_t>(sizeof(tbl)));
+#else
+  (void)out_va;
+  return 0; /* wasm32 uses explicit LP64 wire structs, not native FT_FaceRec */
+#endif
+}
+
+/* Publish real full-size x86-64 FT_FaceRec + FT_GlyphSlotRec into Linux-MM via
+ * dual-heap g_ft_lmm_mem, with EVERY internal pointer strictly zeroed so ZERO
+ * mem0 pointers ever escape to x86! */
+extern "C" int32_t m2r_publish_full_x86_slot(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
+    uint64_t lmm_arena_va, uint32_t lmm_arena_cap,
+    uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
+#if defined(__wasm64__)
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+
+  FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
+  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+  ferr = FT_Load_Char(fw->face, static_cast<FT_ULong>(char_code), FT_LOAD_NO_BITMAP);
+  if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
+
+  const FT_GlyphSlot s = fw->face->glyph;
+  const FT_Outline *ol = &s->outline;
+  const uint32_t n_pts = ol->n_points > 0 ? static_cast<uint32_t>(ol->n_points) : 0u;
+  const uint32_t n_cnt = ol->n_contours > 0 ? static_cast<uint32_t>(ol->n_contours) : 0u;
+
+  const uint64_t pub_face_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, sizeof(FT_FaceRec));
+  const uint64_t pub_slot_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, sizeof(FT_GlyphSlotRec));
+  const uint64_t fam_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, 128u);
+  const uint64_t sty_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, 128u);
+  const uint64_t pts_va = n_pts ? lmm_alloc(lmm_arena_va, lmm_arena_cap, n_pts * static_cast<uint32_t>(sizeof(FT_Vector))) : 0u;
+  const uint64_t tags_va = n_pts ? lmm_alloc(lmm_arena_va, lmm_arena_cap, n_pts) : 0u;
+  const uint64_t cnts_va = n_cnt ? lmm_alloc(lmm_arena_va, lmm_arena_cap, n_cnt * 2u) : 0u;
+  if (!pub_face_va || !pub_slot_va || !fam_va || !sty_va || (n_pts && (!pts_va || !tags_va)) || (n_cnt && !cnts_va)) {
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+
+  int32_t rc = 0;
+  guest_layout<const char *> pub_fam, pub_sty;
+  pub_fam.data = 0u; pub_sty.data = 0u;
+  if ((rc = kwfex_tg_publish_cstr_checked(fam_va, 128u, fw->face->family_name ? fw->face->family_name : "", &pub_fam)) < 0) return rc;
+  if ((rc = kwfex_tg_publish_cstr_checked(sty_va, 128u, fw->face->style_name ? fw->face->style_name : "", &pub_sty)) < 0) return rc;
+  if (n_pts) {
+    if ((rc = kwfex_tg_write_struct_checked(pts_va, ol->points, static_cast<int32_t>(n_pts * sizeof(FT_Vector)))) != 0) return rc;
+    if ((rc = kwfex_tg_write_struct_checked(tags_va, ol->tags, static_cast<int32_t>(n_pts))) != 0) return rc;
+  }
+  if (n_cnt) {
+    if ((rc = kwfex_tg_write_struct_checked(cnts_va, ol->contours, static_cast<int32_t>(n_cnt * 2u))) != 0) return rc;
+  }
+
+  /* Zero entire structs via volatile so ZERO mem0 pointers can ever leak! */
+  FT_FaceRec fpub;
+  volatile uint8_t *vf = reinterpret_cast<volatile uint8_t *>(&fpub);
+  for (size_t i = 0u; i < sizeof(fpub); ++i) vf[i] = 0u;
+  fpub.num_glyphs = fw->face->num_glyphs;
+  fpub.family_name = reinterpret_cast<FT_String *>(static_cast<uintptr_t>(pub_fam.data));
+  fpub.style_name = reinterpret_cast<FT_String *>(static_cast<uintptr_t>(pub_sty.data));
+  fpub.glyph = reinterpret_cast<FT_GlyphSlot>(static_cast<uintptr_t>(pub_slot_va));
+  if ((rc = kwfex_tg_write_struct_checked(pub_face_va, &fpub, static_cast<int32_t>(sizeof(fpub)))) != 0) return rc;
+
+  FT_GlyphSlotRec spub;
+  volatile uint8_t *vs = reinterpret_cast<volatile uint8_t *>(&spub);
+  for (size_t i = 0u; i < sizeof(spub); ++i) vs[i] = 0u;
+  spub.metrics = s->metrics;
+  spub.advance = s->advance;
+  spub.format = s->format;
+  spub.outline.n_contours = ol->n_contours;
+  spub.outline.n_points = ol->n_points;
+  spub.outline.points = reinterpret_cast<decltype(spub.outline.points)>(static_cast<uintptr_t>(pts_va));
+  spub.outline.tags = reinterpret_cast<decltype(spub.outline.tags)>(static_cast<uintptr_t>(tags_va));
+  spub.outline.contours = reinterpret_cast<decltype(spub.outline.contours)>(static_cast<uintptr_t>(cnts_va));
+  spub.outline.flags = ol->flags;
+  if ((rc = kwfex_tg_write_struct_checked(pub_slot_va, &spub, static_cast<int32_t>(sizeof(spub)))) != 0) return rc;
+
+  if ((rc = kwfex_tg_write_u64_checked(out_face_va_slot, pub_face_va)) != 0) return rc;
+  return kwfex_tg_write_u64_checked(out_slot_va_slot, pub_slot_va);
+#else
+  (void)face_handle; (void)pixel_size; (void)char_code;
+  (void)lmm_arena_va; (void)lmm_arena_cap; (void)out_face_va_slot; (void)out_slot_va_slot;
+  return -KWFEX_GVA_ST_UNMAPPED;
+#endif
+}
 
 extern "C" int32_t m2r_init_library(uint64_t out_lib_handle_va) {
   ensure_init();
@@ -130,7 +289,8 @@ extern "C" int32_t m2r_init_library(uint64_t out_lib_handle_va) {
   const uint64_t h = kwfex_tg_handle_alloc(&g_ft_handles, g_ft_lib, 1u);
   if (h == 0u) return -KWFEX_GVA_ST_OVERFLOW;
   if (h == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_ft_lib))) return -11;
-  g_lmm_top = 0u;
+  g_lmm_ctx.top = 0u;
+  g_lmm_ctx.alloc_count = 0u;
   return kwfex_tg_write_u64_checked(out_lib_handle_va, h);
 }
 
@@ -300,6 +460,6 @@ extern "C" int32_t m2r_done_face(uint64_t face_handle) {
   FT_Done_Face(fw->face);
   fw->face = nullptr;
   fw->face_va = 0u;
-  g_lmm_top = 0u;
+  g_lmm_ctx.top = 0u;
   return kwfex_tg_handle_free(&g_ft_handles, face_handle, 2u);
 }

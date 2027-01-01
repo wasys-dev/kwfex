@@ -183,15 +183,83 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   }
 
   const privAllocs = ex.m2r_priv_alloc_count();
+  const lmmAllocs = ex.m2r_lmm_alloc_count();
   const lmmUsed = ex.m2r_lmm_arena_used();
-  ok(privAllocs > 0 && lmmUsed > 0, `${label} hooked FT_Memory allocs=${privAllocs} lmmUsed=${lmmUsed}`);
+  ok(privAllocs > 0 && lmmAllocs > 0 && lmmUsed > 0,
+    `${label} dual-heap FT_Memory privAllocs=${privAllocs} lmmAllocs=${lmmAllocs} lmmUsed=${lmmUsed}`);
+
+  if (label === "wasm64" && oracle.abi_x86_64) {
+    /* 1. Verify exact wasm64 LP64 FreeType 2.13.3 sizeof/offsetof == native x86-64! */
+    const abi = oracle.abi_x86_64;
+    const keys = [
+      "sizeof_FT_FaceRec", "sizeof_FT_GlyphSlotRec", "sizeof_FT_Glyph_Metrics",
+      "sizeof_FT_Outline", "sizeof_FT_Vector",
+      "off_face_num_glyphs", "off_face_family_name", "off_face_style_name", "off_face_glyph",
+      "off_slot_metrics", "off_slot_advance", "off_slot_format", "off_slot_outline",
+      "off_outline_n_contours", "off_outline_n_points", "off_outline_points",
+      "off_outline_tags", "off_outline_contours", "off_outline_flags",
+      "off_metrics_width", "off_metrics_height", "off_metrics_horiBearingX",
+      "off_metrics_horiBearingY", "off_metrics_horiAdvance", "off_metrics_vertBearingX",
+      "off_metrics_vertBearingY", "off_metrics_vertAdvance",
+    ];
+    ok(ex.m2r_query_abi_lp64(VA_OUT + 32n) === 0, "wasm64 query_abi_lp64 ok");
+    const abiBuf = Buffer.from(readFn(VA_OUT + 32n, keys.length * 4));
+    for (let i = 0; i < keys.length; i++) {
+      const got = abiBuf.readUInt32LE(i * 4);
+      ok(got === abi[keys[i]], `wasm64 ABI ${keys[i]}=${got} == x86-64 ${abi[keys[i]]}`);
+    }
+    /* 2. Publish real full-size FT_FaceRec + FT_GlyphSlotRec into Linux-MM and
+     *    read them strictly using native x86-64 offsetof values! */
+    const gA = oracle.glyphs[0];
+    ok(ex.m2r_publish_full_x86_slot(faceH, oracle.pixel_size, gA.code, VA_ARENA, ARENA_CAP, VA_OUT + 160n, VA_OUT + 168n) === 0,
+      "wasm64 publish_full_x86_slot('A') ok");
+    const ptrPair = Buffer.from(readFn(VA_OUT + 160n, 16));
+    const pubFaceVa = ptrPair.readBigUInt64LE(0);
+    const pubSlotVa = ptrPair.readBigUInt64LE(8);
+    ok(inArena(pubFaceVa) && inArena(pubSlotVa), "wasm64 full FT_FaceRec & FT_GlyphSlotRec inside Linux-MM arena");
+
+    const fRec = Buffer.from(readFn(pubFaceVa, abi.sizeof_FT_FaceRec));
+    const sRec = Buffer.from(readFn(pubSlotVa, abi.sizeof_FT_GlyphSlotRec));
+    /* Scan EVERY internal pointer offset: ZERO mem0 pointer escape! */
+    for (const off of abi.face_internal_ptrs) {
+      ok(fRec.readBigUInt64LE(off) === 0n, `wasm64 FT_FaceRec internal ptr @${off} MUST be 0 (no mem0 escape)`);
+    }
+    for (const off of abi.slot_internal_ptrs) {
+      ok(sRec.readBigUInt64LE(off) === 0n, `wasm64 FT_GlyphSlotRec internal ptr @${off} MUST be 0 (no mem0 escape)`);
+    }
+    /* Public pointers must lie strictly inside Linux-MM arena & match native x86-64! */
+    const famVa = fRec.readBigUInt64LE(abi.off_face_family_name);
+    const styVa = fRec.readBigUInt64LE(abi.off_face_style_name);
+    const glyphVa = fRec.readBigUInt64LE(abi.off_face_glyph);
+    ok(inArena(famVa) && inArena(styVa) && glyphVa === pubSlotVa, "wasm64 FT_FaceRec public ptrs inside Linux-MM");
+    ok(Number(fRec.readBigInt64LE(abi.off_face_num_glyphs)) === oracle.num_glyphs &&
+       readCstr(readFn, famVa, 128) === oracle.family_name &&
+       readCstr(readFn, styVa, 128) === oracle.style_name,
+      "wasm64 full FT_FaceRec family/style/num_glyphs match x86-64 oracle");
+    ok(Number(sRec.readBigInt64LE(abi.off_slot_metrics + abi.off_metrics_width)) === gA.metrics.width &&
+       Number(sRec.readBigInt64LE(abi.off_slot_metrics + abi.off_metrics_horiAdvance)) === gA.metrics.horiAdvance &&
+       Number(sRec.readBigInt64LE(abi.off_slot_advance)) === gA.advance_x,
+      "wasm64 full FT_GlyphSlotRec metrics/advance match x86-64 oracle via raw offsetof");
+    const olBase = abi.off_slot_outline;
+    const ptsP = sRec.readBigUInt64LE(olBase + abi.off_outline_points);
+    const tagsP = sRec.readBigUInt64LE(olBase + abi.off_outline_tags);
+    const cntsP = sRec.readBigUInt64LE(olBase + abi.off_outline_contours);
+    const nCnt = sRec.readInt16LE(olBase + abi.off_outline_n_contours);
+    const nPts = sRec.readInt16LE(olBase + abi.off_outline_n_points);
+    ok(inArena(ptsP) && inArena(tagsP) && inArena(cntsP), "wasm64 full FT_Outline ptrs strictly in Linux-MM");
+    ok(nCnt === gA.outline.n_contours && nPts === gA.outline.n_points &&
+       fnv1a32(2166136261, readFn(ptsP, nPts * 16)) === gA.outline.points_fnv32 &&
+       fnv1a32(2166136261, readFn(tagsP, nPts)) === gA.outline.tags_fnv32 &&
+       fnv1a32(2166136261, readFn(cntsP, nCnt * 2)) === gA.outline.contours_fnv32,
+      "wasm64 full FT_Outline raw x86-64 offsetof geometry exact parity");
+  }
 
   ok(ex.m2r_done_face(faceH) === 0, `${label} done_face ok`);
   ok(readFn(faceVa, 24).every((v) => v === 0), `${label} Linux-MM face zeroed`);
   ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, VA_OUT + 16n) === -2,
     `${label} post-free UAF rejected=-2`);
   if (dummyWritesFn) ok(dummyWritesFn() === 0, `${label} zero dummy writes`);
-  return { ok: true, privAllocs, lmmUsed };
+  return { ok: true, privAllocs, lmmAllocs, lmmUsed };
 }
 
 class MockHost {
@@ -367,7 +435,7 @@ if (w64Path) {
   ok(w64Ex.m2r_ptr_size() === 8 && w64Ex.m2r_long_size() === 8,
     `wasm64 LP64 runtime ptr=${w64Ex.m2r_ptr_size()} long=${w64Ex.m2r_long_size()}`);
   verifyParity("wasm64", w64Ex, readFn, writeFn, mapRange, null);
-  wasm64Exec = `PASS(imports=${w64Imports.length},ptr=8,long=8,native_parity=exact)`;
+  wasm64Exec = `PASS(imports=${w64Imports.length},ptr=8,long=8,native_parity=exact,full_x86_abi=exact,dual_heap=true)`;
 }
 
 const report = {

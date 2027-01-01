@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
@@ -56,6 +57,32 @@ int main(int argc, char **argv) {
   printf("  \"num_glyphs\": %lld,\n", (long long)face->num_glyphs);
   printf("  \"family_name\": \"%s\",\n", face->family_name ? face->family_name : "");
   printf("  \"style_name\": \"%s\",\n", face->style_name ? face->style_name : "");
+  printf("  \"abi_x86_64\": {\n");
+  printf("    \"sizeof_FT_FaceRec\": %zu, \"sizeof_FT_GlyphSlotRec\": %zu, \"sizeof_FT_Glyph_Metrics\": %zu, \"sizeof_FT_Outline\": %zu, \"sizeof_FT_Vector\": %zu,\n",
+         sizeof(FT_FaceRec), sizeof(FT_GlyphSlotRec), sizeof(FT_Glyph_Metrics), sizeof(FT_Outline), sizeof(FT_Vector));
+  printf("    \"off_face_num_glyphs\": %zu, \"off_face_family_name\": %zu, \"off_face_style_name\": %zu, \"off_face_glyph\": %zu,\n",
+         offsetof(FT_FaceRec, num_glyphs), offsetof(FT_FaceRec, family_name), offsetof(FT_FaceRec, style_name), offsetof(FT_FaceRec, glyph));
+  printf("    \"off_slot_metrics\": %zu, \"off_slot_advance\": %zu, \"off_slot_format\": %zu, \"off_slot_outline\": %zu,\n",
+         offsetof(FT_GlyphSlotRec, metrics), offsetof(FT_GlyphSlotRec, advance), offsetof(FT_GlyphSlotRec, format), offsetof(FT_GlyphSlotRec, outline));
+  printf("    \"off_outline_n_contours\": %zu, \"off_outline_n_points\": %zu, \"off_outline_points\": %zu, \"off_outline_tags\": %zu, \"off_outline_contours\": %zu, \"off_outline_flags\": %zu,\n",
+         offsetof(FT_Outline, n_contours), offsetof(FT_Outline, n_points), offsetof(FT_Outline, points), offsetof(FT_Outline, tags), offsetof(FT_Outline, contours), offsetof(FT_Outline, flags));
+  printf("    \"off_metrics_width\": %zu, \"off_metrics_height\": %zu, \"off_metrics_horiBearingX\": %zu, \"off_metrics_horiBearingY\": %zu, \"off_metrics_horiAdvance\": %zu, \"off_metrics_vertBearingX\": %zu, \"off_metrics_vertBearingY\": %zu, \"off_metrics_vertAdvance\": %zu,\n",
+         offsetof(FT_Glyph_Metrics, width), offsetof(FT_Glyph_Metrics, height),
+         offsetof(FT_Glyph_Metrics, horiBearingX), offsetof(FT_Glyph_Metrics, horiBearingY), offsetof(FT_Glyph_Metrics, horiAdvance),
+         offsetof(FT_Glyph_Metrics, vertBearingX), offsetof(FT_Glyph_Metrics, vertBearingY), offsetof(FT_Glyph_Metrics, vertAdvance));
+  printf("    \"face_internal_ptrs\": [%zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu],\n",
+         offsetof(FT_FaceRec, available_sizes), offsetof(FT_FaceRec, charmaps),
+         offsetof(FT_FaceRec, generic.data), offsetof(FT_FaceRec, generic.finalizer),
+         offsetof(FT_FaceRec, size), offsetof(FT_FaceRec, charmap),
+         offsetof(FT_FaceRec, driver), offsetof(FT_FaceRec, memory),
+         offsetof(FT_FaceRec, stream), offsetof(FT_FaceRec, extensions),
+         offsetof(FT_FaceRec, internal));
+  printf("    \"slot_internal_ptrs\": [%zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu]\n",
+         offsetof(FT_GlyphSlotRec, library), offsetof(FT_GlyphSlotRec, face),
+         offsetof(FT_GlyphSlotRec, next), offsetof(FT_GlyphSlotRec, generic.data),
+         offsetof(FT_GlyphSlotRec, generic.finalizer), offsetof(FT_GlyphSlotRec, subglyphs),
+         offsetof(FT_GlyphSlotRec, other), offsetof(FT_GlyphSlotRec, internal));
+  printf("  },\n");
   printf("  \"glyphs\": [\n");
   for (int i = 0; i < 5; ++i) {
     if (FT_Load_Char(face, chars[i], FT_LOAD_NO_BITMAP) != 0) return 1;
