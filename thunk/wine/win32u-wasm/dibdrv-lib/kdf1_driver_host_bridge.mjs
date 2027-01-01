@@ -15,6 +15,12 @@ export const KDF1_VERSION = 1;
 export const KDF1_BYTES = 128;
 export const KPF1_BYTES = 192;
 
+export const DRIVER_PROVENANCE = "compiled_upstream_wine11_dibdrv_6_tus";
+export const PIXEL_PROVIDER_MODES = Object.freeze({
+  C1_LLVM_AUTO_FASTMEM: "c1_llvm_auto_fastmem",
+  H3_MEM1_BRIDGE_ARITHMETIC: "h3_mem1_bridge_arithmetic",
+});
+
 export const KDF1_OPS = Object.freeze({
   PATBLT: 1,
   ALPHABLEND: 2,
@@ -38,23 +44,83 @@ function resolveOp(op) {
 /**
  * Create a resident KDF1 Phase 2 `dib_driver` bridge.
  *
- * Caller provides either:
- *   - `kpf1Commit(reqBytes192, rectsBytes, numRects) -> statusInt32`, OR
- *   - `{ zcDispatchReq, writeMem1, reqScratchVa, rectsScratchVa }`
- *     wrapping a C2 `dibdrv_full_prims_zc_up64.wasm` instance.
+ * Pluggable pixel provider (in priority order):
+ *   1. `kpf1Dispatcher`: `{ dispatch(reqBytes192, rectsBytes, numRects) | dispatchReq(va), mode?, provenance? }`
+ *   2. `kpf1WasmBytes` (+ `kpf1Imports`, optional `kpf1ExportName`, `writeMem1`, `reqScratchVa`, `rectsScratchVa`)
+ *   3. `kpf1Commit(reqBytes192, rectsBytes, numRects) -> statusInt32`
+ *   4. `zcDispatchReq(va)` + `writeMem1` + `reqScratchVa` (+ `rectsScratchVa`)
+ *
+ * `pixelProviderMode` must be `"c1_llvm_auto_fastmem"` or `"h3_mem1_bridge_arithmetic"`.
+ * When `pixelProviderMode === "c1_llvm_auto_fastmem"`, an explicit `pixelProviderProvenance`
+ * (or `kpf1Dispatcher.provenance`) string is required and passed through verbatim.
  */
 export function createKdf1DriverBridge({
   driverWasmBytes,
+  kpf1WasmBytes = null,
+  kpf1Imports = null,
+  kpf1ExportName = "kwfex_dib_zc_dispatch_req",
+  kpf1Dispatcher = null,
   kpf1Commit = null,
   zcDispatchReq = null,
   writeMem1 = null,
   reqScratchVa = 0n,
   rectsScratchVa = 0n,
+  pixelProviderMode = null,
+  pixelProviderProvenance = null,
   onUnexpectedWin32uCallback = null,
 }) {
   if (!driverWasmBytes) throw new TypeError("driverWasmBytes is required");
-  if (!kpf1Commit && !(zcDispatchReq && writeMem1 && reqScratchVa)) {
-    throw new TypeError("provide kpf1Commit or { zcDispatchReq, writeMem1, reqScratchVa }");
+
+  const resolvedMode = pixelProviderMode || kpf1Dispatcher?.mode || PIXEL_PROVIDER_MODES.H3_MEM1_BRIDGE_ARITHMETIC;
+  if (
+    resolvedMode !== PIXEL_PROVIDER_MODES.C1_LLVM_AUTO_FASTMEM &&
+    resolvedMode !== PIXEL_PROVIDER_MODES.H3_MEM1_BRIDGE_ARITHMETIC
+  ) {
+    throw new TypeError(`INVALID_PIXEL_PROVIDER_MODE:${resolvedMode}`);
+  }
+  const explicitProv = pixelProviderProvenance ?? kpf1Dispatcher?.provenance ?? null;
+  if (resolvedMode === PIXEL_PROVIDER_MODES.C1_LLVM_AUTO_FASTMEM && (!explicitProv || typeof explicitProv !== "string")) {
+    throw new TypeError("c1_llvm_auto_fastmem requires explicit pixelProviderProvenance");
+  }
+  const resolvedPixelProvenance = explicitProv ? String(explicitProv) : resolvedMode;
+
+  let residentKpf1DispatchReq = zcDispatchReq;
+  if (kpf1WasmBytes) {
+    const kpf1Mod = new WebAssembly.Module(kpf1WasmBytes);
+    const kpf1Ex = new WebAssembly.Instance(kpf1Mod, kpf1Imports || {}).exports;
+    const fn = kpf1Ex[kpf1ExportName];
+    if (typeof fn !== "function") {
+      throw new TypeError(`KPF1_EXPORT_MISSING:${kpf1ExportName}`);
+    }
+    residentKpf1DispatchReq = (va) => fn(va) | 0;
+  }
+
+  const dispatchViaVa = (vaFn, reqBytes, rectsBytes, numRects) => {
+    const rq = new Uint8Array(reqBytes);
+    const rdv = new DataView(rq.buffer, rq.byteOffset, rq.byteLength);
+    if (numRects > 0) {
+      if (!rectsScratchVa) return 1;
+      writeMem1(rectsScratchVa, rectsBytes);
+      rdv.setBigUint64(32, BigInt(rectsScratchVa), true);
+    } else {
+      rdv.setBigUint64(32, 0n, true);
+    }
+    writeMem1(reqScratchVa, rq);
+    return vaFn(BigInt(reqScratchVa)) | 0;
+  };
+
+  let commitHandler = null;
+  if (kpf1Dispatcher && typeof kpf1Dispatcher.dispatch === "function") {
+    commitHandler = (rq, rcs, n) => kpf1Dispatcher.dispatch(rq, rcs, n) | 0;
+  } else if (kpf1Dispatcher && typeof kpf1Dispatcher.dispatchReq === "function") {
+    if (!(writeMem1 && reqScratchVa)) throw new TypeError("kpf1Dispatcher.dispatchReq requires writeMem1 and reqScratchVa");
+    commitHandler = (rq, rcs, n) => dispatchViaVa((va) => kpf1Dispatcher.dispatchReq(va), rq, rcs, n);
+  } else if (kpf1Commit) {
+    commitHandler = (rq, rcs, n) => kpf1Commit(rq, rcs, n) | 0;
+  } else if (residentKpf1DispatchReq && writeMem1 && reqScratchVa) {
+    commitHandler = (rq, rcs, n) => dispatchViaVa(residentKpf1DispatchReq, rq, rcs, n);
+  } else {
+    throw new TypeError("provide kpf1Dispatcher, kpf1WasmBytes, kpf1Commit, or { zcDispatchReq, writeMem1, reqScratchVa }");
   }
 
   const mod = new WebAssembly.Module(driverWasmBytes);
@@ -77,22 +143,6 @@ export function createKdf1DriverBridge({
   const trapNames = [];
   let destroyed = false;
   let ex = null;
-
-  const commitHandler = kpf1Commit
-    ? (reqBytes, rectsBytes, numRects) => kpf1Commit(reqBytes, rectsBytes, numRects)
-    : (reqBytes, rectsBytes, numRects) => {
-        const rq = new Uint8Array(reqBytes);
-        const rdv = new DataView(rq.buffer, rq.byteOffset, rq.byteLength);
-        if (numRects > 0) {
-          if (!rectsScratchVa) return 1;
-          writeMem1(rectsScratchVa, rectsBytes);
-          rdv.setBigUint64(32, BigInt(rectsScratchVa), true);
-        } else {
-          rdv.setBigUint64(32, 0n, true);
-        }
-        writeMem1(reqScratchVa, rq);
-        return zcDispatchReq(BigInt(reqScratchVa)) | 0;
-      };
 
   const recordStatus = (rc) => {
     stats.lastStatus = rc | 0;
@@ -173,14 +223,23 @@ export function createKdf1DriverBridge({
       return recordStatus(rc);
     },
     getStats() {
-      return { ...stats, trapNames: [...trapNames] };
+      return {
+        ...stats,
+        driverProvenance: DRIVER_PROVENANCE,
+        pixelProviderMode: resolvedMode,
+        pixelProviderProvenance: resolvedPixelProvenance,
+        trapNames: [...trapNames],
+      };
     },
     getMeta() {
       return {
         gdiDcFuncsBytes: driverSize,
         dibdrvPhysdevBytes: physdevSize,
-        driverLogicProvenance: "compiled_upstream_wine_11_0_dibdrv_6_tus",
-        mem1ArithmeticProvenance: "h3_mem1_bridge_arithmetic",
+        driverProvenance: DRIVER_PROVENANCE,
+        driverLogicProvenance: DRIVER_PROVENANCE,
+        pixelProviderMode: resolvedMode,
+        pixelProviderProvenance: resolvedPixelProvenance,
+        mem1ArithmeticProvenance: resolvedPixelProvenance,
         importedWin32uCount: importedWin32uCallbacks.length,
         importedWin32uCallbacks: [...importedWin32uCallbacks],
         mem0DstPtr: dstPtr,

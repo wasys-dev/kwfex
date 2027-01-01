@@ -536,13 +536,81 @@ let hybridProof;
   assert.equal(bridge.dispatch({ op: "PATBLT", dstVa: DST_VA, w: HW, h: HH, stride: HST, l: 0, t: 0, r: HW, b: HH, rop: 0x00f00021, brushColorref: 0x00112233 }), -6);
   setMode(lastP, 4096, {});
   const bStats = bridge.getStats();
+  const bMeta = bridge.getMeta();
+  assert.equal(bMeta.driverProvenance, "compiled_upstream_wine11_dibdrv_6_tus");
+  assert.equal(bMeta.pixelProviderMode, "h3_mem1_bridge_arithmetic");
+  assert.equal(bMeta.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
+  assert.equal(bStats.pixelProviderMode, "h3_mem1_bridge_arithmetic");
+  assert.equal(bStats.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
   assert.equal(bStats.dispatches, 8);
   assert.equal(bStats.stagingBytes, 0);
   assert.equal(bStats.trapHits, 0);
   assert.equal(bStats.mem0PointerEscapes, 0);
   assert.ok(bStats.cowRestarts >= 1 && bStats.codeFlagAborts >= 1, `expected cow/code aborts, got ${JSON.stringify(bStats)}`);
   bridge.destroy();
-  checks += 3;
+
+  /* Pluggable provider provenance pass-through + kpf1WasmBytes resident instantiation self-test */
+  assert.throws(
+    () => createKdf1DriverBridge({
+      driverWasmBytes: wasmBytes,
+      pixelProviderMode: "c1_llvm_auto_fastmem",
+      kpf1Commit: () => 0,
+    }),
+    /requires explicit pixelProviderProvenance/,
+    "c1_llvm_auto_fastmem must reject missing explicit provenance"
+  );
+  const sentinelProv = "mock_c1_provider_selftest:source->obj->wasm:sha256=selftest";
+  let mockDispCalls = 0;
+  const plugBridge = createKdf1DriverBridge({
+    driverWasmBytes: wasmBytes,
+    kpf1Dispatcher: {
+      mode: "c1_llvm_auto_fastmem",
+      provenance: sentinelProv,
+      dispatch: (_rq, _rcs, _n) => { mockDispCalls++; return 0; },
+    },
+  });
+  assert.equal(plugBridge.dispatch({ op: "PATBLT", dstVa: DST_VA, w: HW, h: HH, stride: HST, l: 0, t: 0, r: 8, b: 8, rop: 0x00f00021, brushColorref: 0x00112233 }), 0);
+  assert.ok(mockDispCalls >= 1);
+  assert.equal(plugBridge.getMeta().driverProvenance, "compiled_upstream_wine11_dibdrv_6_tus");
+  assert.equal(plugBridge.getMeta().pixelProviderMode, "c1_llvm_auto_fastmem");
+  assert.equal(plugBridge.getMeta().pixelProviderProvenance, sentinelProv);
+  assert.equal(plugBridge.getStats().pixelProviderProvenance, sentinelProv);
+  assert.equal(plugBridge.getStats().stagingBytes, 0);
+  assert.equal(plugBridge.getStats().trapHits, 0);
+  assert.equal(plugBridge.getStats().mem0PointerEscapes, 0);
+  plugBridge.destroy();
+
+  /* Verify `kpf1WasmBytes` pluggable Wasm resident instantiation path */
+  const wasmPlugBridge = createKdf1DriverBridge({
+    driverWasmBytes: wasmBytes,
+    kpf1WasmBytes: readFileSync(zcUp64Path),
+    kpf1Imports: {
+      kwfex_guestva_backing: { mem },
+      kwfex_guestva: {
+        tlb_r_base: () => tlbR, tlb_w_base: () => tlbW, tlb_valid: () => 1,
+        load_u8: () => 0, load_u16: () => 0, load_u32: () => 0, load_u64: () => 0n,
+        store_u8: () => { storeCalls++; return 1; }, store_u16: () => { storeCalls++; return 1; },
+        store_u32: () => { storeCalls++; return 1; }, store_u64: () => { storeCalls++; return 1; },
+        last_status: () => 0,
+        check_write: (va) => {
+          const b = BigInt.asUintN(64, BigInt(va)) & ~MASK, p = pages.get(b);
+          if (!p) return 1; if (p.cowRo) return 5; if (p.codeMarked) return 6;
+          fillTlb(b, true); return 0;
+        },
+      },
+    },
+    writeMem1: (va, bytes) => wBytes(va, bytes),
+    reqScratchVa: REQ_VA,
+    rectsScratchVa: RECTS_VA,
+    pixelProviderMode: "h3_mem1_bridge_arithmetic",
+    pixelProviderProvenance: "h3_mem1_bridge_arithmetic:dibdrv_zc.o",
+  });
+  wBytes(DST_VA, zeroBuf);
+  assert.equal(wasmPlugBridge.dispatch({ op: "PATBLT", dstVa: DST_VA, w: HW, h: HH, stride: HST, l: 0, t: 0, r: 8, b: 8, rop: 0x00f00021, brushColorref: 0x00563412 }), 0);
+  assert.equal(rBytes(DST_VA, 4).readUInt32LE(0), 0x00123456);
+  assert.equal(wasmPlugBridge.getMeta().pixelProviderProvenance, "h3_mem1_bridge_arithmetic:dibdrv_zc.o");
+  wasmPlugBridge.destroy();
+  checks += 5;
 
   hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, kdf1Bytes: 128, kdf1OpsVerified: kdfOpResults, kdf1BridgeStats: bStats, overlapBitBltDirs: ["down_right", "up_left"], stretchBltScaleBehavior: "dibdrv_PutImage_returns_ERROR_TRANSFORM_NOT_SUPPORTED_per_upstream_bitblt_c_1007", clipped3RectKpf1: true, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"], driverLogicProvenance: "compiled_upstream_wine_11_0_dibdrv_6_tus", mem1PixelArithmeticProvenance: "h3_mem1_bridge_arithmetic" };
 }

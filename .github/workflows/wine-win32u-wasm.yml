@@ -1091,6 +1091,23 @@ jobs:
           else:
               print("GE_GDI_DRIVER_HEADER_SHIM=ALREADY_PRESENT")
           PY
+          python3 - "$WINE/dlls/win32u/ntgdi_private.h" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text()
+          if "enum surface_gdi_source" not in txt:
+              old_decl = "extern void dibdrv_set_window_surface( DC *dc, struct window_surface *surface );"
+              if old_decl not in txt:
+                  raise SystemExit("anchor dibdrv_set_window_surface not found in ntgdi_private.h")
+              new_decl = (
+                  "enum surface_gdi_source { SURFACE_GDI_DEFAULT, SURFACE_GDI_OVER_CHILD, SURFACE_GDI_OVER_SELF };\n"
+                  "extern void dibdrv_set_window_surface( DC *dc, struct window_surface *surface, enum surface_gdi_source source );"
+              )
+              p.write_text(txt.replace(old_decl, new_decl, 1))
+              print("GE_NTGDI_PRIVATE_HEADER_SHIM=APPLIED (surface_gdi_source + dibdrv_set_window_surface)")
+          else:
+              print("GE_NTGDI_PRIVATE_HEADER_SHIM=ALREADY_PRESENT")
+          PY
           : > "$RUNNER_TEMP/ge_w64_audit/results.tsv"
           for rel in \
             "dlls/win32u/dibdrv/primitives.c" \
