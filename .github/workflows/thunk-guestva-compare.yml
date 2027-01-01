@@ -62,6 +62,17 @@ jobs:
             --jq 'select(.run_id == 53106812753 and .run_attempt == 1 and .head_sha == "6ff0ab3cea515e2427a18eb374b691020203e66e" and .name == "proton-ge11-20-vtable-m1" and .conclusion == "success") | .id' \
             | grep -Fx '164451883593'
           download_pinned \
+            "53109525389" "18389014362" \
+            "wine-win32u-live-vtable-m1-6cfeeceffa0662d5e69bf01dc28d9539efc94e8b" \
+            "sha256:48461bd19725dfe1ed973a9a09605c4b2c66b35674b163868916e3d823277393" \
+            "$RUNNER_TEMP/guestva-pinned-z2-vtable-c1"
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18389014362" \
+            --jq 'select(.workflow_run.repository_id == 1513618541 and .workflow_run.head_repository_id == 1513618541 and .workflow_run.head_sha == "8f01e1cba09ab54532f8afc2fa95c2f8103ff708") | .id' \
+            | grep -Fx '18389014362'
+          gh api "/repos/wasys-dev/kwfex/actions/jobs/164460324192" \
+            --jq 'select(.run_id == 53109525389 and .run_attempt == 1 and .head_sha == "8f01e1cba09ab54532f8afc2fa95c2f8103ff708" and .name == "live-wine-vtable-m1" and .conclusion == "success") | .id' \
+            | grep -Fx '164460324192'
+          download_pinned \
             "52845864349" "18280791247" \
             "fastmem-fex-mm-c37115ba5e157d4e27be8b53678d4a52a2740a6d" \
             "sha256:3ff98b0d5944671b45de7732cd199d580ee69fc0550f55688f67c1a9e17fd924" \
@@ -544,6 +555,7 @@ jobs:
             --c1-atomic-preflight-log "$C1_ATOMIC_PREFLIGHT_LOG" \
             --z2-live-wine-dir "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" \
             --z2-vtable-m1-dir "$Z2_VTABLE_M1_PATH" \
+            --z2-vtable-c1-dir "$RUNNER_TEMP/guestva-pinned-z2-vtable-c1" \
             --z2-ge-vtable-m1-dir "$RUNNER_TEMP/guestva-pinned-ge-vtable-m1" \
             --z2-multiop-dir "$RUNNER_TEMP/guestva-pinned-z2-multiop" \
             --z2-multiop-intermediate-dir "$Z2_MULTIOP_INTERMEDIATE_PATH" \
@@ -559,6 +571,23 @@ jobs:
             --out "$RUNNER_TEMP/guestva-compare-report/report.json" \
             "${optional_import_args[@]}"
           jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
+          jq -e '
+            .z2LiveVtableC1.status == "live_verified_m1" and
+            .z2LiveVtableC1.liveLinuxIntegration == true and
+            .z2LiveVtableC1.provenance.artifactId == "18389014362" and
+            .z2LiveVtableC1.upstreamC1M1Status == "live_verified_c1_upstream_primitives_c" and
+            .z2LiveVtableC1.c1ArithmeticProvenance == "llvm_auto_simd_upstream_primitives_c" and
+            .z2LiveVtableC1.c1Provenance.upstreamWine.pixel_math_changes == 0 and
+            .z2LiveVtableC1.c1Provenance.liveEmission.liveSha256 == "34f6a5740a171a90405347802550aaae534b8a01f4ec4f8a26b59fe6216cdf71" and
+            .z2LiveVtableC1.c1Provenance.writeProbeCalls > 0 and .z2LiveVtableC1.c1Provenance.cowWriteProbeCalls > 0 and
+            .z2LiveVtableC1.parityCases == 14 and .z2LiveVtableC1.vmHalts.count == 4 and .z2LiveVtableC1.vmHalts.expected == 4 and
+            all(.z2LiveVtableC1.vmHalts.arms[]; .code == 0 and .kind == "halt" and .reason == "halt") and
+            all(.z2LiveVtableC1.faultHandling[]; .faultRect == 1 and .multiRectPreflightFaults == 1 and .x86FallbackCalls == 0 and .commitIndex > .faultIndex) and
+            all(.z2LiveVtableC1.rows[]; .stockQpcMs > 0 and .upstreamC1QpcMs > 0 and
+              (.outputSha256 | test("^[0-9a-f]{64}$")) and (.upstreamC1Samples | length == 4)) and
+            (.z2LiveVtableC1.c1SlowerThanStock | length) == 5 and
+            ([.z2LiveVtableC1.c1SlowerThanStock[] | select(.op == "vtable_copy_rect_32_overlap") | .size] | sort) == ["256x256", "64x64"]
+          ' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -e '
             .z2GeLiveVtableM1.status == "live_verified_m1" and
             .z2GeLiveVtableM1.liveLinuxIntegration == true and
@@ -886,11 +915,20 @@ jobs:
             "| Evidence path | Evidence class | Live Linux | Detail | Live M1 status |",
             "| --- | --- | --- | --- | --- |",
             (.fiveWayAttributionMatrix.rows[] | "| \(.label) | \(.evidenceClass) | \(.liveLinuxIntegration) | \((.resultsBySize // .arms // .stage // .resultsByCase) | tojson) | \(.liveM1Status // \"not applicable\") |"),
-            "Live M1 vtable evidence: artifact \(.z2LiveVtableM1.artifactId), run \(.z2LiveVtableM1.runId), 14 byte-exact operation/size cases. `v_m1_upstream_h3` is Wine `primitive_funcs` vtable dispatch with H3 artifact \(.z2LiveVtableM1.producerInputs.h3UpstreamArtifact), module SHA-256 \(.z2LiveVtableM1.producerInputs.armModuleSha256.v_m1_upstream_h3), and `dibdrv_zc.o` mem1 bridge arithmetic (\(.z2LiveVtableM1.arithmeticProvenance)); the reported bridge path is KPF1 -> `zc_dispatch_single` -> `kwfex_dib_zc_blend_8888` -> `zc_blend_8888_px`. This is not compiled upstream Wine `primitives.c` arithmetic. Upstream Wine arithmetic remains \(.z2LiveVtableM1.upstreamWineArithmeticLiveStatus); `v_m1_upstream_c1` is pending separate live C1 wiring.",
+            "Live M1 vtable evidence: artifact \(.z2LiveVtableM1.artifactId), run \(.z2LiveVtableM1.runId), 14 byte-exact operation/size cases. `v_m1_upstream_h3` is Wine `primitive_funcs` vtable dispatch with H3 artifact \(.z2LiveVtableM1.producerInputs.h3UpstreamArtifact), module SHA-256 \(.z2LiveVtableM1.producerInputs.armModuleSha256.v_m1_upstream_h3), and `dibdrv_zc.o` mem1 bridge arithmetic (\(.z2LiveVtableM1.arithmeticProvenance)); the reported bridge path is KPF1 -> `zc_dispatch_single` -> `kwfex_dib_zc_blend_8888` -> `zc_blend_8888_px`. This is not compiled upstream Wine `primitives.c` arithmetic. For this historical three-arm artifact, upstream Wine arithmetic remains \(.z2LiveVtableM1.upstreamWineArithmeticLiveStatus); the separate four-arm artifact below supplies live C1 evidence.",
             "| Operation | Size | Stock QPC ms | Manual vtable QPC ms | Stock/manual | Upstream H3 QPC ms | Stock/upstream H3 | Output SHA-256 |",
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
             (.fiveWayAttributionMatrix.rows[4].resultsByCase[] | "| \(.op) | \(.size) | \(.stockQpcMs) | \(.manualVtableQpcMs) | \(.manualVtableSpeedupVsStock)x | \(.upstreamH3QpcMs) | \(.upstreamH3SpeedupVsStock)x | \(.outputSha256) |"),
             "M1 safety: faultRect=\(.z2LiveVtableM1.faultHandling.manualV128.faultRect)/\(.z2LiveVtableM1.faultHandling.upstreamH3.faultRect), multi_pf=\(.z2LiveVtableM1.faultHandling.manualV128.multiRectPreflightFaults)/\(.z2LiveVtableM1.faultHandling.upstreamH3.multiRectPreflightFaults), stock_x86=0, pixel_staging_bytes=\(.z2LiveVtableM1.pixelStagingBytes), metadata_copy_bytes=\(.z2LiveVtableM1.metadataCopyBytes), clean VM halts=\(.z2LiveVtableM1.vmHalts.count)/\(.z2LiveVtableM1.vmHalts.expected).",
+            "",
+            "## Wine 11 four-arm M1 vtable",
+            "Artifact \(.z2LiveVtableC1.artifactId), run \(.z2LiveVtableC1.runId). H3 is mem1 bridge arithmetic; C1 uses upstream Wine primitives.c pixel bodies with GuestVA boundary adaptations and a write-probe module. C1 source \(.z2LiveVtableC1.c1Provenance.upstreamWine.commit), live SHA-256 \(.z2LiveVtableC1.c1Provenance.liveEmission.liveSha256).",
+            "| Operation | Size | Stock ms | Manual ms | H3 bridge ms | C1 ms | Stock/C1 | Output SHA-256 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+            (.z2LiveVtableC1.rows[] | "| \(.op) | \(.size) | \(.stockQpcMs) | \(.manualVtableQpcMs) | \(.upstreamH3QpcMs) | \(.upstreamC1QpcMs) | \(.upstreamC1SpeedupVsStock)x | \(.outputSha256) |"),
+            "C1 slower than stock in \(.z2LiveVtableC1.c1SlowerThanStock | length)/14 cases (unrounded QPC):",
+            (.z2LiveVtableC1.c1SlowerThanStock[] | "- \(.op) \(.size): stock \(.stockQpcMs) ms, C1 \(.upstreamC1QpcMs) ms"),
+            "All four arms halted cleanly; the three accelerated arms passed zero fallback and ordered COW checks. Per-case timings are not whole-game FPS.",
             "",
             "## GE-Proton11-20 M1 vtable",
             "Artifact \(.z2GeLiveVtableM1.provenance.artifactId), run \(.z2GeLiveVtableM1.provenance.runId). H3 is \(.z2GeLiveVtableM1.arithmeticProvenance); upstream Wine arithmetic remains \(.z2GeLiveVtableM1.upstreamWineArithmeticLiveStatus). Stock is the same-run timing reference only.",
