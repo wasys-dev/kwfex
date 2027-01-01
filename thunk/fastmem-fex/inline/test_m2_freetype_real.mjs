@@ -856,6 +856,54 @@ if (w64Path) {
     ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === 0,
       "wasm64 restore glyph A in stable slot");
     assertStable();
+    /* Compact op3 views and the full slot must not overwrite the previous
+     * compact image while publishing the next one. */
+    ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0,
+      "wasm64 compact A published");
+    const compactVa = Buffer.from(readFn(VA_C + 216n, 8)).readBigUInt64LE(0);
+    const compactSlot = Buffer.from(readFn(compactVa, 88));
+    const compactOlVa = compactSlot.readBigUInt64LE(80);
+    const compactOl = Buffer.from(readFn(compactOlVa, 32));
+    const nPts = compactOl.readUInt16LE(2), nCnt = compactOl.readUInt16LE(0);
+    const snapshots = [[compactVa, 88], [compactOlVa, 32],
+      [compactOl.readBigUInt64LE(8), nPts * 16],
+      [compactOl.readBigUInt64LE(16), nPts],
+      [compactOl.readBigUInt64LE(24), nCnt * 2]]
+      .filter(([, len]) => len > 0)
+      .map(([va, len]) => [va, Buffer.from(readFn(va, len))]);
+    const checkSnapshots = () => {
+      for (const [va, bytes] of snapshots)
+        ok(Buffer.from(readFn(va, bytes.length)).equals(bytes), "wasm64 previous compact image unchanged");
+    };
+    const compactUsed = w64Ex.m2r_lmm_arena_used(), compactWrites = w64Writes;
+    roPages.add(VA_C);
+    ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, 103, VA_SEQ, SEQ_CAP, VA_C + 216n) === -5,
+      "wasm64 compact publication rejects protected output");
+    roPages.delete(VA_C);
+    ok(w64Writes === compactWrites && w64Ex.m2r_lmm_arena_used() === compactUsed,
+      "wasm64 compact fault leaves cursor and guest writes unchanged");
+    checkSnapshots();
+    ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, 103, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0,
+      "wasm64 compact g published");
+    checkSnapshots();
+    const compactCycle = () => {
+      for (const code of cycleGlyphs) {
+        ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, code, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0 &&
+           w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, code, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
+          `wasm64 compact load/render ${code}`);
+      }
+    };
+    compactCycle();
+    compactCycle();
+    const compactBound = w64Ex.m2r_lmm_arena_used(), compactAllocs = w64Ex.m2r_lmm_alloc_count();
+    for (let round = 0; round < 24; round++) {
+      compactCycle();
+      ok(w64Ex.m2r_lmm_arena_used() === compactBound && w64Ex.m2r_lmm_alloc_count() === compactAllocs,
+        "wasm64 repeated compact load/render has bounded arena usage");
+    }
+    ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === 0,
+      "wasm64 restore glyph A after compact cycle");
+    assertStable();
     const slA = readSlotBmp(seqSlotVa);
     const lenA = slA.rows * Math.abs(slA.pitch);
     const bmpSnapA = Buffer.from(readFn(slA.buffer, lenA));

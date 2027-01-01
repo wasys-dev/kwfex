@@ -87,6 +87,10 @@ struct ft_guest_buffer_t { uint64_t va; uint32_t cap; };
 struct ft_outline_buffers_t {
   ft_guest_buffer_t points, tags, contours;
 };
+struct ft_compact_buffers_t {
+  ft_guest_buffer_t slot, outline;
+  ft_outline_buffers_t data;
+};
 struct ft_lmm_arena_ctx_t {
   uint64_t base_va;
   uint32_t cap;
@@ -101,8 +105,12 @@ struct ft_lmm_arena_ctx_t {
    * Addresses and capacities are logical only, never physical grants. */
   ft_guest_buffer_t bitmaps[2];
   ft_outline_buffers_t outlines[2];
+  /* Compact op3 views have their own banks: the full slot can reference
+   * either op3's outline or op5's outline at the same time. */
+  ft_compact_buffers_t compact[2];
   uint32_t next_bitmap;
   uint32_t next_outline;
+  uint32_t next_compact;
 };
 
 struct ft_priv_face_wrap_t {
@@ -636,11 +644,14 @@ extern "C" int32_t m2r_load_char_publish(
   const uint32_t n_cnt = ol->n_contours > 0 ? static_cast<uint32_t>(ol->n_contours) : 0u;
 
   ft_lmm_plan_t plan = lmm_plan(fw, lmm_arena_va, lmm_arena_cap);
-  const uint64_t slot_va = lmm_reserve(&plan, sizeof(ft_real_slot_lp64));
-  const uint64_t ol_va = lmm_reserve(&plan, sizeof(ft_real_outline_lp64));
-  const uint64_t pts_va = n_pts ? lmm_reserve(&plan, n_pts * 16u) : 0u;
-  const uint64_t tags_va = n_pts ? lmm_reserve(&plan, n_pts) : 0u;
-  const uint64_t cnts_va = n_cnt ? lmm_reserve(&plan, n_cnt * 2u) : 0u;
+  if (!plan.ctx) return -KWFEX_GVA_ST_OVERFLOW;
+  const uint32_t ci = plan.ctx->next_compact;
+  ft_compact_buffers_t compact = plan.ctx->compact[ci];
+  const uint64_t slot_va = lmm_buffer(&plan, &compact.slot, sizeof(ft_real_slot_lp64));
+  const uint64_t ol_va = lmm_buffer(&plan, &compact.outline, sizeof(ft_real_outline_lp64));
+  const uint64_t pts_va = lmm_buffer(&plan, &compact.data.points, n_pts * 16u);
+  const uint64_t tags_va = lmm_buffer(&plan, &compact.data.tags, n_pts);
+  const uint64_t cnts_va = lmm_buffer(&plan, &compact.data.contours, n_cnt * 2u);
   if (!slot_va || !ol_va || (n_pts && (!pts_va || !tags_va)) || (n_cnt && !cnts_va)) {
     return -KWFEX_GVA_ST_OVERFLOW;
   }
@@ -727,6 +738,8 @@ extern "C" int32_t m2r_load_char_publish(
   if ((rc = kwfex_tg_write_u64_checked(fw->face_va + 8u, slot_va)) != 0) return rc;
   if ((rc = kwfex_tg_write_u64_checked(out_slot_va_slot, slot_va)) != 0) return rc;
   lmm_commit(&plan);
+  plan.ctx->compact[ci] = compact;
+  plan.ctx->next_compact = ci ^ 1u;
   return 0;
 }
 
