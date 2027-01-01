@@ -731,8 +731,20 @@ jobs:
             -c "$out/wine-auto-hoist-simd-markers.ll" \
             -o "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o"
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
-            -O2 -Wall -Wextra -Werror -c \
+            -O2 -Wall -Wextra -Werror -S -emit-llvm \
             thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c \
+            -o "$out/wine-preflight-fused.ll"
+          opt_status=0
+          KWFEX_GUESTVA_REPORT="$out/wine-preflight-fused-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-preflight-fused.ll" \
+            -o "$out/wine-preflight-fused-markers.ll" \
+            2>"$out/wine-preflight-fused-lower.log" || opt_status=$?
+          cat "$out/wine-preflight-fused-lower.log" >&2
+          test "$opt_status" -eq 0
+          echo 'WINE_PREFLIGHT_GUESTVA_LOWERING=PASS pass=kwfex-guestva-lower'
+          clang-22 --target=wasm64-unknown-unknown -O2 -Wall -Wextra -Werror -c \
+            "$out/wine-preflight-fused-markers.ll" \
             -o "$RUNNER_TEMP/wine-preflight-fused.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \

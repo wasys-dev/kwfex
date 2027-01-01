@@ -260,7 +260,14 @@ static int32_t pixel_rect_start_bytes(const dib_info *dib, int32_t x,
                                       int32_t y, int32_t pixel_bytes,
                                       uint64_t *va) {
   if (!dib || !va) return -1;
-  uint64_t bits = (uint64_t)(uintptr_t)dib->bits_va;
+  /* Read the stored GuestVA representation from its private descriptor slot.
+   * Converting the AS1 pointer value itself with ptrtoint loses provenance
+   * before kwfex-guestva-lower can rewrite the GuestVA memory operations. */
+  const unsigned char *source =
+      (const unsigned char *)(const void *)&dib->bits_va;
+  uint64_t bits;
+  unsigned char *destination = (unsigned char *)(void *)&bits;
+  for (size_t i = 0; i < sizeof(bits); ++i) destination[i] = source[i];
   int64_t row_delta = (int64_t)y * (int64_t)dib->stride;
   int64_t pixel_delta = (int64_t)x * pixel_bytes;
   return add_signed_va(bits, row_delta + pixel_delta, va) ? 0 : -1;
