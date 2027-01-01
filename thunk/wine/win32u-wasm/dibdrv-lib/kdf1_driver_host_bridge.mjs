@@ -338,6 +338,7 @@ export function createKdf1DriverBridge({
   let capturing = false;
   let captureBroken = false;
   let capturePointers = null;
+  let linkedInputPtr = null, linkedInputBytes = null, linkedInputView = null;
   let binding = null;
   const preparedRecords = new WeakMap();
   let linkedPixels = null, linkedEntry = null;
@@ -364,6 +365,30 @@ export function createKdf1DriverBridge({
       };
     }
     return mem0Views;
+  };
+
+  // The single linked route owns this private input slot for the duration of
+  // dispatching. Cache its views, but refresh them after any memory.grow(),
+  // including growth inside an authorization or pixel callback.
+  const refreshLinkedInput = () => {
+    const buffer = ex.memory.buffer;
+    if (linkedInputPtr === null) {
+      if (typeof ex.kwfex_drv_capture_input_ptr !== "function" ||
+          typeof ex.kwfex_drv_capture_output_ptr !== "function" ||
+          typeof ex.kwfex_drv_plan_single !== "function") throw new Error("KDF1_LINK_UNAVAILABLE");
+      const input = Number(ex.kwfex_drv_capture_input_ptr());
+      const output = Number(ex.kwfex_drv_capture_output_ptr());
+      if (!Number.isSafeInteger(input) || input < 0 || input > buffer.byteLength - KDF1_BYTES ||
+          !Number.isSafeInteger(output) || output < 0 || output > buffer.byteLength - CAPTURE_STRIDE ||
+          (input < output + CAPTURE_STRIDE && output < input + KDF1_BYTES)) {
+        throw new Error("KDF1_LINK_PRIVATE_SLOT_RANGE");
+      }
+      linkedInputPtr = input;
+    }
+    if (!linkedInputView || linkedInputView.buffer !== buffer) {
+      linkedInputBytes = new Uint8Array(buffer, linkedInputPtr, KDF1_BYTES);
+      linkedInputView = new DataView(buffer, linkedInputPtr, KDF1_BYTES);
+    }
   };
 
   const recordStatus = (rc) => {
@@ -674,6 +699,54 @@ export function createKdf1DriverBridge({
       } finally {
         if (input !== undefined) currentMem0Views().bytes.fill(0, input, input + KDF1_BYTES);
         dispatching = capturing = false;
+      }
+    },
+    // Fast path for one wire record. The copy in the private driver slot is
+    // both the validation snapshot and the input consumed by the Wasm plan.
+    // Invalid wire data returns undefined; authorization denial returns null.
+    // Neither has invoked the driver or pixel provider. Once authorized, a
+    // failure is returned or thrown to the caller and must not be replayed.
+    tryDispatchLinked(bytes, authorize, dispatchPixels) {
+      if (destroyed || dispatching || captureBroken) throw new Error("KDF1_LINK_UNAVAILABLE");
+      if (!captureOnly || typeof authorize !== "function" || typeof dispatchPixels !== "function") {
+        throw new TypeError("KDF1_LINK_CALLBACKS_REQUIRED");
+      }
+      dispatching = capturing = true;
+      let clearInput = false;
+      try {
+        const packet = packedKdf1(bytes);
+        refreshLinkedInput();
+        clearInput = true;
+        typedArraySet.call(linkedInputBytes, packet);
+        const dv = linkedInputView;
+        const flags = dv.getUint32(12, true);
+        if (!validKdf1(dv, flags)) return undefined;
+        const info = decodeKdf1Fields(dv, dv.getUint32(8, true), flags);
+        const accepted = authorize(info, dv.getUint32(60, true));
+        if (accepted === false) return null;
+        if (accepted !== true) throw new TypeError("KDF1_LINK_AUTHORIZATION_RESULT");
+        // Do not retain the DataView across callbacks. The slot's linear
+        // address survives growth; the Wasm linker uses the current memory.
+        stats.dispatches++;
+        let result;
+        try {
+          result = dispatchPixels(bindLinkedPixel);
+        } catch (error) {
+          // A failure during execution can leave the resident driver active.
+          captureBroken = true;
+          throw error;
+        }
+        if (result.status === 0) stats.kpf1Commits++;
+        return result;
+      } finally {
+        try {
+          if (clearInput) {
+            refreshLinkedInput();
+            linkedInputBytes.fill(0);
+          }
+        } finally {
+          dispatching = capturing = false;
+        }
       }
     },
     dispatchGuestVa(va, mm, includeRequestInfo = false) {

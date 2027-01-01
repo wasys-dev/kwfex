@@ -73,9 +73,12 @@ export function createKdf1LinuxReader({
   const stagePtr = pointerBits === 32 ? Number(stageAddress) : stageAddress;
   const stageEnd = stageAddress + BigInt(stageCapacity);
   const stageOffset = Number(stageAddress);
+  // This allocation is independent of both guest memory and Wasm stage memory.
+  // readSingle lends it to the synchronous caller until the next readSingle.
+  let singleBytes = null;
 
   // Reacquire the buffer after every kernel call: memory.grow may detach it.
-  // Keep only addresses in the binding, never a view or a guest snapshot.
+  // Never keep a view into guest or stage memory across kernel calls.
   function stageBuffer() {
     const buffer = memory.buffer;
     const limit = BigInt(buffer.byteLength);
@@ -137,6 +140,35 @@ export function createKdf1LinuxReader({
   }
 
   return {
+    // The returned bytes are borrowed and must be consumed before the next
+    // readSingle call. Unlike readRecords, this does not return an owned copy.
+    readSingle(guestVa) {
+      beginRead();
+      let complete = false;
+      try {
+        // A caller may have transferred the previous borrowed ArrayBuffer.
+        if (singleBytes?.byteLength !== KDF1_BYTES) singleBytes = new Uint8Array(KDF1_BYTES);
+        if (typeof guestVa !== "bigint" || guestVa < 0n || guestVa > LAST_REQUEST_OFFSET) {
+          throw new RangeError("KDF1_LINUX_GUEST_RANGE");
+        }
+        for (let offset = 0; offset < KDF1_BYTES;) {
+          const cursor = guestVa + BigInt(offset);
+          const pageLeft = GUEST_PAGE_BYTES - Number(cursor & GUEST_PAGE_MASK);
+          const length = Math.min(KDF1_BYTES - offset, stageCapacity, pageLeft);
+          const result = readChunk(cursor, length, singleBytes, offset);
+          if (result.status !== 0) return result;
+          offset += length;
+        }
+        complete = true;
+        return { status: 0, bytes: singleBytes };
+      } finally {
+        try {
+          if (!complete && singleBytes?.byteLength === KDF1_BYTES) singleBytes.fill(0);
+        } finally {
+          activeKernels.delete(kernel);
+        }
+      }
+    },
     readSpan(guestVa, length) {
       if (typeof guestVa !== "bigint" || guestVa < 0n || guestVa > LAST_REQUEST_OFFSET) {
         throw new RangeError("KDF1_LINUX_GUEST_RANGE");

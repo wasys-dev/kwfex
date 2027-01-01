@@ -878,6 +878,18 @@ let hybridProof;
     assert.deepEqual(local, pair);
     assert.deepEqual(chunks, [[page2 + 256n, 256]]);
     assert(new Uint8Array(kernelMemory.buffer, stageIndex, 256).every(v => v === 0));
+    const borrowed = batch.readSingle(expectedGuestVa);
+    assert.equal(borrowed.status, 0);
+    assert.deepEqual(borrowed.bytes, guestWire);
+    assert.equal(batch.readSingle(page2 + 256n).bytes, borrowed.bytes);
+    physical.delete(page2);
+    assert.deepEqual(batch.readSingle(expectedGuestVa),
+      { status: 1, faultVa: page2, faultKind: "page_fault" });
+    assert(borrowed.bytes.every(v => v === 0));
+    assert.deepEqual(pair.bytes.subarray(0, 128), guestWire);
+    assert(new Uint8Array(kernelMemory.buffer, stageIndex, 256).every(v => v === 0));
+    resetByCaller();
+    physical.set(page2, 0x4000);
     const prepared = bridge.preparePacked(local.bytes.subarray(0, 128));
     local.bytes.fill(0);
     assert.equal(prepared.info.dstVa, LOW_DST_VA);

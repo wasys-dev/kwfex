@@ -271,7 +271,7 @@ function preflightScratch(ctx, length) {
 }
 
 export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMultiOpResidentDispatcher, onEvent,
-  localRects = false, capturePlans = false, linkSingle = false }) {
+  localRects = false, capturePlans = false, linkSingle = false, reuseSingle = false }) {
   if (typeof c1Sha !== "string" || !/^[0-9a-f]{64}$/.test(c1Sha)) {
     throw new TypeError("KDF1_LIVE_C1_SHA256_REQUIRED");
   }
@@ -286,7 +286,8 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
   if (localRects && c1.supportsLocalRects !== true) throw new Error("KDF1_LOCAL_RECTS_UNAVAILABLE");
   let localCommits = 0;
   let capturedCommits = 0;
-  let linkedCommits = 0;
+  let linkedCommits = 0, reusedCommits = 0;
+  if (reuseSingle && !linkSingle) throw new Error("KDF1_REUSE_REQUIRES_LINK");
   if (linkSingle && (!capturePlans || !c1.supportsLinkedPixel || !c1.supportsLocalRects))
     throw new Error("KDF1_WASM_LINK_UNAVAILABLE");
 
@@ -327,6 +328,61 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
       },
     },
   });
+
+  function canCapture(op, rop) {
+    return op === KDF1_OPS.ALPHABLEND || (op === KDF1_OPS.PATBLT && rop === 0x00f00021) ||
+      ((op === KDF1_OPS.BITBLT || op === KDF1_OPS.STRETCHBLT) && rop === 0x00cc0020);
+  }
+  function authorizeLinked(ctx, requestInfo) {
+    const { scratch } = ctx;
+    // The planner checks guest bounds and exact surface identity before
+    // authorizing C1. Its private output never becomes a guest pointer.
+    const { dstVa, srcVa, stride, h } = requestInfo;
+    const srcStride = requestInfo.srcStride ?? stride, srcHeight = requestInfo.srcHeight ?? h;
+    const dstLength = BigInt(stride) * BigInt(h), srcLength = BigInt(srcStride) * BigInt(srcHeight);
+    if (stride <= 0 || h <= 0 || srcStride <= 0 || srcHeight <= 0 ||
+        intersects(scratch, BigInt(SCRATCH_BYTES), dstVa, dstLength) ||
+        (srcVa && intersects(scratch, BigInt(SCRATCH_BYTES), srcVa, srcLength))) {
+      throw new InvalidRequest("KDF1_LINK_SURFACE");
+    }
+    requireClean(ctx);
+    ctx.pixelStarted = true;
+  }
+  function runPixels(bindLinkedPixel) {
+    const { kernel, memory, cpu } = active;
+    return c1.dispatchC1Kpf1({ kernel, memory, cpu, bindLinkedPixel });
+  }
+  function authorizeSingle(info, rop) {
+    if (!canCapture(info.driverOp, rop)) return false;
+    authorizeLinked(active, info);
+    active.linkInfo = info;
+    return true;
+  }
+  function finishLinked(ctx, request, requestInfo, result) {
+    const { scratch } = ctx;
+    const { driverOp } = requestInfo;
+    if (result.requiredPageFault) throw kernelFault(ctx, "pixel");
+    if (result.status !== 0) throw new Error(`KDF1_LINK_STATUS:${result.status}`);
+    ctx.completed = 1;
+    ctx.pixelStarted = false;
+    linkedCommits++;
+    capturedCommits++;
+    if (log) {
+      const blend = driverOp === KDF1_OPS.ALPHABLEND;
+      log("KDF1_LIVE_COMMIT", {
+        requestVa: `0x${request.toString(16)}`, requestCount: 1, batches: 1,
+        pixelCalls: 1, localRects: true, captured: true, linked: true,
+        scratchVa: `0x${scratch.toString(16)}`,
+        pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
+        driverOp, dstWidth: requestInfo.w, dstHeight: requestInfo.h,
+        constAlpha: blend ? requestInfo.constAlpha : null, alphaFormat: blend ? requestInfo.alphaFormat : null,
+        selfCopy: requestInfo.selfCopy === true, sourceOffset: requestInfo.sourceOffset === true,
+        ...(requestInfo.sourceGeometry ? { sourceGeometry: true, srcWidth: requestInfo.srcWidth, srcHeight, srcStride } : {}),
+        offsetX: requestInfo.offsetX ?? 0, offsetY: requestInfo.offsetY ?? 0,
+      });
+    }
+    return 0n;
+  }
 
   // a3=0 is the original single KDF1. a3=2..256 names that many
   // consecutive 128-byte records at a1; a4/a5 are reserved and must be zero.
@@ -374,8 +430,21 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         for (const p of ctx.plans) plans.push(decodePlan(p, ctx));
       } else {
         // Snapshot and validate every record before calling the driver.
-        const read = reader.readRecords(request, requestCount);
+        const single = reuseSingle && !ctx.grouped;
+        const read = single ? reader.readSingle(request) : reader.readRecords(request, requestCount);
         if (read.status !== 0) throw kernelFault(ctx, "request", 0);
+        if (single) {
+          // Only a declined ROP may take the normal planner below, using the
+          // same private bytes. Once pixels start, never dispatch them again.
+          const result = bridge.tryDispatchLinked(read.bytes, authorizeSingle, runPixels);
+          if (result === undefined) throw new InvalidRequest("KDF1_LIVE_REQUEST_CONTRACT");
+          if (result !== null) {
+            const status = finishLinked(ctx, request, ctx.linkInfo, result);
+            reusedCommits++;
+            return status;
+          }
+          if (ctx.pixelStarted) throw new Error("KDF1_LINK_DECLINE_AFTER_START");
+        }
         const snapshots = [], requests = [];
         for (let offset = 0; offset < read.bytes.length; offset += KDF1_BYTES) {
           const record = bridge.preparePacked(read.bytes.subarray(offset, offset + KDF1_BYTES));
@@ -388,46 +457,10 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         // The fixed-size capture is for complete single-plan requests. Select
         // before execution. Complex ROPs and long clips use the normal bridge.
         const rop = capturePlans ? new DataView(read.bytes.buffer, read.bytes.byteOffset, KDF1_BYTES).getUint32(60, true) : 0;
-        const op = requestInfo.driverOp;
-        captured = capturePlans && requestCount <= 2 &&
-          (op === KDF1_OPS.ALPHABLEND || (op === KDF1_OPS.PATBLT && rop === 0x00f00021) ||
-           ((op === KDF1_OPS.BITBLT || op === KDF1_OPS.STRETCHBLT) && rop === 0x00cc0020));
+        captured = capturePlans && requestCount <= 2 && canCapture(requestInfo.driverOp, rop);
         if (linkSingle && captured && requestCount === 1) {
-          // The planner checks guest bounds and exact surface identity before
-          // authorizing C1. Its private output never becomes a guest pointer.
-          const { dstVa, srcVa, stride, h, driverOp } = requestInfo;
-          const srcStride = requestInfo.srcStride ?? stride, srcHeight = requestInfo.srcHeight ?? h;
-          const dstLength = BigInt(stride) * BigInt(h), srcLength = BigInt(srcStride) * BigInt(srcHeight);
-          if (stride <= 0 || h <= 0 || srcStride <= 0 || srcHeight <= 0 ||
-              intersects(scratch, BigInt(SCRATCH_BYTES), dstVa, dstLength) ||
-              (srcVa && intersects(scratch, BigInt(SCRATCH_BYTES), srcVa, srcLength))) {
-            throw new InvalidRequest("KDF1_LINK_SURFACE");
-          }
-          requireClean(ctx);
-          ctx.pixelStarted = true;
-          const result = bridge.dispatchLinked(snapshots[0], bindLinkedPixel =>
-            c1.dispatchC1Kpf1({ kernel, memory, cpu, bindLinkedPixel }));
-          if (result.requiredPageFault) throw kernelFault(ctx, "pixel");
-          if (result.status !== 0) throw new Error(`KDF1_LINK_STATUS:${result.status}`);
-          ctx.completed = 1;
-          ctx.pixelStarted = false;
-          linkedCommits++;
-          capturedCommits++;
-          if (log) {
-            const blend = driverOp === KDF1_OPS.ALPHABLEND;
-            log("KDF1_LIVE_COMMIT", {
-              requestVa: `0x${request.toString(16)}`, requestCount, batches: 1,
-              pixelCalls: 1, localRects: true, captured: true, linked: true,
-              scratchVa: `0x${scratch.toString(16)}`,
-              pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
-              driverOp, dstWidth: requestInfo.w, dstHeight: requestInfo.h,
-              constAlpha: blend ? requestInfo.constAlpha : null, alphaFormat: blend ? requestInfo.alphaFormat : null,
-              selfCopy: requestInfo.selfCopy === true, sourceOffset: requestInfo.sourceOffset === true,
-              ...(requestInfo.sourceGeometry ? { sourceGeometry: true, srcWidth: requestInfo.srcWidth, srcHeight, srcStride } : {}),
-              offsetX: requestInfo.offsetX ?? 0, offsetY: requestInfo.offsetY ?? 0,
-            });
-          }
-          return 0n;
+          authorizeLinked(ctx, requestInfo);
+          return finishLinked(ctx, request, requestInfo, bridge.dispatchLinked(snapshots[0], runPixels));
         }
         if (captured) {
           const status = bridge.capturePacked(snapshots);
@@ -535,5 +568,5 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
     }
     }
   return { dispatch, localCommitCount: () => localCommits, captureCount: () => capturedCommits,
-    linkedCount: () => linkedCommits };
+    linkedCount: () => linkedCommits, reusedCount: () => reusedCommits };
 }
