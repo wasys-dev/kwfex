@@ -11,7 +11,7 @@ extern int32_t __kwfex_auto_page_slice_write_span(uint64_t, int32_t, uint32_t)
 extern void __kwfex_backing_raw_copy_b2b(uint64_t, uint64_t, int32_t)
     __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")));
 
-enum { MAX_RUNS = 32, MAX_SPAN = 65536 };
+enum { MAX_RUNS = 32, MAX_SLICE_SPAN = 65536, MAX_EXTENT = 262144 };
 typedef struct {
   uint64_t dst, src;
   uint32_t rows;
@@ -39,7 +39,7 @@ int32_t kwfex_up_try_copy_runs(uint64_t dst, uint64_t src, int32_t stride,
   uint32_t row = (uint32_t)row_bytes, step = (uint32_t)stride;
   uint32_t count = (uint32_t)height;
   uint64_t extent = (uint64_t)(count - 1u) * step + row;
-  if (extent > MAX_SPAN) return 0;
+  if (extent > MAX_EXTENT) return 0;
   if (dst > UINT64_MAX - extent || src > UINT64_MAX - extent) return -1;
   if (dst == src) return 1;
 
@@ -48,11 +48,12 @@ int32_t kwfex_up_try_copy_runs(uint64_t dst, uint64_t src, int32_t stride,
   // With step <= 4096 and nonempty rows, every guest page between the
   // first and last row contains pixels. Slice requests cannot cross a
   // page containing only padding; the copy itself never writes padding.
+  // Each run is at most 64 KiB; the full plan is limited to 32 runs.
   copy_run runs[MAX_RUNS];
   uint32_t nr = 0, done = 0;
   while (done < count) {
     if (nr == MAX_RUNS) return 0;
-    uint32_t rows = 1u + (MAX_SPAN - row) / step;
+    uint32_t rows = 1u + (MAX_SLICE_SPAN - row) / step;
     if (rows > count - done) rows = count - done;
     uint32_t span = (rows - 1u) * step + row;
     uint64_t delta = (uint64_t)done * step, so = 0, d = 0;

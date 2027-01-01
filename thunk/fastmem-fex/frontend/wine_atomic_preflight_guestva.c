@@ -94,6 +94,7 @@ extern void kwfex_wine_m1_copy_rect_8888(const dib_info *, const RECT *,
                                          const dib_info *, const POINT *,
                                          int32_t, int32_t);
 #if defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS
+enum { C1_MAX_COPY_EXTENT_BYTES = 262144 };
 extern int32_t kwfex_up_try_copy_runs(uint64_t dst, uint64_t src, int32_t stride,
                                     int32_t row_bytes, int32_t height, int32_t reverse);
 #endif
@@ -982,7 +983,7 @@ int32_t kwfex_c1_m1_copy_rect_8888(const dib_info *dst, const RECT *rect,
   if (use_copy_runs) {
     uint64_t extent = (uint64_t)(uint32_t)(height - 1) * (uint32_t)dst->stride +
                       (uint32_t)row_bytes;
-    use_copy_runs = extent <= C1_MAX_SPAN_BYTES &&
+    use_copy_runs = extent <= C1_MAX_COPY_EXTENT_BYTES &&
         dst_va <= UINT64_MAX - extent && src_va <= UINT64_MAX - extent;
   }
 #endif

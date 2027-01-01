@@ -17,7 +17,8 @@ const SRC = 0x200000n;
 const DST = 0x300000n;
 const LONG_SRC = 0x400000n;
 const LONG_DST = 0x500000n;
-const backing = new Uint8Array(72 * PAGE);
+const BIG_SURFACE = 0x600000n;
+const backing = new Uint8Array(144 * PAGE);
 const initial = Uint8Array.from(backing, (_, i) =>
   ((i * 73) ^ (i >>> 8) ^ ((i >>> 12) * 37) ^ (i >>> 15)) & 255);
 let pages = new Map();
@@ -39,6 +40,7 @@ function reset() {
   mapPages(DST, [25, 27, 24, 29]);
   mapPages(LONG_SRC, Array.from({ length: 16 }, (_, i) => 32 + i));
   mapPages(LONG_DST, Array.from({ length: 16 }, (_, i) => 48 + i));
+  mapPages(BIG_SURFACE, Array.from({ length: 64 }, (_, i) => 72 + i));
 }
 
 function pageAt(va) {
@@ -54,20 +56,23 @@ function backingIndex(va) {
 
 function slice(access, va, maxBytes, outPointer) {
   assert.equal(typeof va, "bigint");
-  assert.ok(va >= 0n && Number.isInteger(maxBytes) && maxBytes > 0);
+  assert.ok(va >= 0n && Number.isInteger(maxBytes) && maxBytes > 0 && maxBytes <= 65536,
+    "each slice request must be at most 64 KiB");
   calls.push({ kind: access, va, maxBytes });
   const [pageVa, page, offset] = pageAt(va);
   if (!page) return 0;
   if (page[access] !== undefined) return page[access];
   const start = page.physical + offset;
   let length = Math.min(maxBytes, PAGE - offset);
+  let pageCount = 1;
   // A span may include following pages only when their backing is contiguous
-  // and the same access is authorized. A normal host may return shorter spans.
-  while (length < maxBytes && (offset + length) % PAGE === 0) {
+  // and the same access is authorized, up to the 16-page emitter limit.
+  while (length < maxBytes && pageCount < 16 && (offset + length) % PAGE === 0) {
     const next = pages.get(pageVa + BigInt(offset + length) / PAGE64 * PAGE64);
     if (!next || next[access] !== undefined ||
         next.physical !== start + length) break;
     length += Math.min(maxBytes - length, PAGE);
+    ++pageCount;
   }
   const out = outPointer >>> 0;
   const memory = instance.exports.memory;
@@ -158,6 +163,29 @@ success("down-right", SURFACE + 260n, SURFACE, 256, 252, 63, 1);
 success("up-left", SURFACE, SURFACE + 260n, 256, 252, 63, 0);
 success("contiguous", LONG_DST, LONG_SRC, 1024, 1024, 64, 0, true);
 
+// Scroll a 256x256 DIB by four pixels in both axes. The 252x252
+// rectangle needs more than one 64 KiB slice, while its extent remains
+// within the 256 KiB plan limit. All grants precede the first store.
+const bigOffset = 4n * 1024n + 16n;
+for (const reverse of [0, 1]) {
+  reset();
+  const dst = BIG_SURFACE + (reverse ? bigOffset : 0n);
+  const src = BIG_SURFACE + (reverse ? 0n : bigOffset);
+  const expected = expectedCopy(dst, src, 1024, 252 * 4, 252);
+  assert.equal(run(dst, src, 1024, 252 * 4, 252, reverse), 1, `large scroll reverse=${reverse}`);
+  checkBytes(expected, `large scroll reverse=${reverse}`);
+  for (const kind of ["read", "write"]) {
+    const probes = calls.filter(c => c.kind === kind);
+    assert.ok(probes.length >= 4 && probes.every(c => c.maxBytes <= 65536),
+      `large scroll reverse=${reverse}: ${kind} must use bounded slices`);
+  }
+  const firstCopy = calls.findIndex(c => c.kind === "copy");
+  assert.ok(firstCopy >= 0 && calls.slice(firstCopy).every(c => c.kind === "copy"),
+    `large scroll reverse=${reverse}: all probes must precede stores`);
+  assert.ok(calls.filter(c => c.kind === "copy").every(c => c.length <= 65536),
+    `large scroll reverse=${reverse}: bounded copies`);
+}
+
 function noWrite(label, setup, args, expectedStatus) {
   reset();
   setup();
@@ -176,4 +204,20 @@ noWrite("late write fault", () => { pages.get(DST + 3n * PAGE64).write = -6; }, 
 // request must leave even the first row untouched for the caller's fallback.
 noWrite("row crosses slice", () => {}, [DST + 128n, SRC + 4056n, 32, 16, 2, 0], 0);
 
-console.log("UP_COPY_RUNS=PASS overlap=6 contiguous_probe_pairs=1 late_faults=4 crossing_row=declined");
+for (const reverse of [0, 1]) for (const fault of [-5, -6]) {
+  const dst = BIG_SURFACE + (reverse ? bigOffset : 0n);
+  const src = BIG_SURFACE + (reverse ? 0n : bigOffset);
+  const extent = 251n * 1024n + 1008n;
+  const lastPage = (dst + extent - 1n) & ~(PAGE64 - 1n);
+  noWrite(`large late fault reverse=${reverse} status=${fault}`, () => {
+    pages.get(lastPage).write = fault;
+  }, [dst, src, 1024, 1008, 252, reverse], fault);
+  assert.ok(calls.some(c => c.kind === "write" && (c.va & ~(PAGE64 - 1n)) === lastPage),
+    "the last destination page must be probed");
+  assert.ok(calls.some(c => c.kind === "write" && c.va < lastPage),
+    "the fault must follow successful earlier slices");
+}
+noWrite("extent exceeds 256 KiB", () => {}, [BIG_SURFACE + 1024n, BIG_SURFACE, 1024, 1024, 257, 1], 0);
+assert.equal(calls.length, 0, "oversized requests must be declined before probing");
+
+console.log("UP_COPY_RUNS=PASS overlap=6 large_scroll=2 contiguous_probe_pairs=1 late_faults=8 crossing_row=declined oversized=declined");

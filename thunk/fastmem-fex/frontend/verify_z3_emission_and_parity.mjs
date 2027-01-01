@@ -840,8 +840,6 @@ function verifyC1M1Multi(width, layout, baseline, multi) {
 }
 
 function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
-  const stride = 256, surfaceWidth = stride / 4, height = 64;
-  const length = stride * height;
   const dst = 0x9a_0000_0000n, other = 0x9a_0200_0000n, rects = 0x9a_0400_0000n;
   const cases = [
     { name: "down", x: 4, y: 5, dx: 0, dy: -1 },
@@ -859,10 +857,22 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
       ({ name: `60-unaligned-${reverse ? "up" : "down"}-${fault}`,
          x: reverse ? 0 : 4, y: reverse ? 0 : 4, dx: reverse ? 4 : -4,
          dy: reverse ? 4 : -4, large: true, bias: 12, fault }))),
+    { name: "252-down", x: 0, y: 4, dx: 0, dy: -4, wide: true },
+    { name: "252-up", x: 0, y: 0, dx: 0, dy: 4, wide: true },
+    { name: "252-right", x: 4, y: 0, dx: -4, dy: 0, wide: true },
+    { name: "252-left", x: 0, y: 0, dx: 4, dy: 0, wide: true },
+    { name: "252-down-right", x: 4, y: 4, dx: -4, dy: -4, wide: true },
+    { name: "252-up-left", x: 0, y: 0, dx: 4, dy: 4, wide: true },
+    ...[false, true].flatMap((reverse) => ["cow", "code"].map((fault) =>
+      ({ name: `252-${reverse ? "up" : "down"}-${fault}`,
+         x: reverse ? 0 : 4, y: reverse ? 0 : 4, dx: reverse ? 4 : -4,
+         dy: reverse ? 4 : -4, wide: true, fault }))),
   ];
   for (const contiguous of [true, false]) for (const test of cases) {
-    const rowBytes = test.packed ? stride : test.large ? 60 * 4 : 224;
-    const rows = test.packed ? 63 : test.large ? 60 : 56;
+    const stride = test.wide ? 1024 : 256, surfaceWidth = stride / 4, height = surfaceWidth;
+    const length = stride * height;
+    const rowBytes = test.wide ? 252 * 4 : test.packed ? stride : test.large ? 60 * 4 : 224;
+    const rows = test.wide ? 252 : test.packed ? 63 : test.large ? 60 : 56;
     const bias = BigInt(test.bias ?? 0), surfaceDst = dst + bias;
     const surfaceSrc = test.separate ? other + bias : surfaceDst;
     const initial = Uint8Array.from({ length }, (_, i) =>
@@ -878,7 +888,8 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
     function run(wasm) {
       const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
       const map = contiguous ? host.mapContiguousRange.bind(host) : host.mapRange.bind(host);
-      map(dst, length + Number(bias) + (bias ? 16 : 0));
+      if (test.wide) host.mapRange(dst - 16n, 16);
+      map(dst, length + Number(bias) + (bias || test.wide ? 16 : 0));
       if (test.separate) map(surfaceSrc, length);
       host.mapRange(rects, 16);
       const edge = new Uint8Array(Number(bias) + 16).fill(0xa7);
@@ -886,13 +897,18 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
         host.writeGuest(dst, edge.subarray(0, Number(bias)));
         host.writeGuest(surfaceDst + BigInt(length), edge.subarray(Number(bias)));
       }
+      const wideGuard = new Uint8Array(16).fill(0x6d);
+      if (test.wide) {
+        host.writeGuest(dst - 16n, wideGuard);
+        host.writeGuest(surfaceDst + BigInt(length), wideGuard);
+      }
       host.writeGuest(surfaceDst, initial);
       if (test.separate) host.writeGuest(surfaceSrc, source);
       const rect = new Uint8Array(16), rv = new DataView(rect.buffer);
       [test.x, test.y, test.x + rowBytes / 4, test.y + rows]
         .forEach((v, i) => rv.setInt32(i * 4, v, true));
       host.writeGuest(rects, rect);
-      const faultPage = dst + 2n * PAGE;
+      const faultPage = dst + (test.wide ? 32n : 2n) * PAGE;
       if (test.fault === "cow") host.setWritable(faultPage, false);
       if (test.fault === "code") host.markCodePage(faultPage);
       const imports = host.imports(true);
@@ -948,6 +964,10 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
         same(host.readGuest(dst, Number(bias)), edge.subarray(0, Number(bias)), "copy prefix changed");
         same(host.readGuest(surfaceDst + BigInt(length), 16), edge.subarray(Number(bias)), "copy suffix changed");
       }
+      if (test.wide) {
+        same(host.readGuest(dst - 16n, 16), wideGuard, "wide copy prefix changed");
+        same(host.readGuest(surfaceDst + BigInt(length), 16), wideGuard, "wide copy suffix changed");
+      }
       return { returned, status, firstFault, sliceHits, output: host.readGuest(surfaceDst, length) };
     }
     const base = run(baseline), candidate = run(copyRuns);
@@ -961,7 +981,7 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
                        `${label}: expected inline code-page rejection`);
     } else if (test.fault === "cow") {
       ensure(base.returned === -1 && base.status < 0 && base.firstFault?.kind === "write" &&
-             (base.firstFault.va & ~PAGE_MASK) === dst + 2n * PAGE,
+             (base.firstFault.va & ~PAGE_MASK) === dst + (test.wide ? 32n : 2n) * PAGE,
              `${label}: expected a write probe on the protected page, status=${base.status}`);
     } else {
       assert.deepEqual([base.returned, base.status, base.firstFault], [0, 0, null],
@@ -981,7 +1001,7 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
       console.log(`KWFEX_C1_M1_COPY_RUNS_SLICES width=${width} case=${test.name} baseline=${base.sliceHits} candidate=${candidate.sliceHits}`);
     }
   }
-  console.log(`KWFEX_C1_M1_COPY_RUNS_PREFLIGHT=PASS width=${width} directions=up,down,left,right layouts=contiguous,fragmented faults=cow,code baseline_parity=1`);
+  console.log(`KWFEX_C1_M1_COPY_RUNS_PREFLIGHT=PASS width=${width} rects=60x60,252x252 directions=up,down,left,right,diagonal layouts=contiguous,fragmented faults=cow,code baseline_parity=1`);
 }
 
 function verifyC1GuestVaAtomics(rawPath) {
