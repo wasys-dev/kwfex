@@ -2,6 +2,12 @@
 
 This directory contains a CI-only verifier for pinned live Linux traces and later C/D trace artifacts. It does not build a kernel or start a guest. The workflow downloads immutable run artifacts, checks their published digests, parses text/JSON evidence, and emits a report with the original evidence classes preserved.
 
+## GE-Proton11-20 M1 vtable
+
+The separate GE import pins run 53106812753, successful job 164451883593, and artifact 18387769250 (ZIP SHA-256 2a09c512a55ca4da280e84adfaa85e94173dfea474b70d0b80a6723f36cc1d8d). The run's other jobs are not required to succeed for this import. The verifier checks the three arms' 14 full output hashes against the raw guest results, QPC rows, module provenance, zero fallback, ordered COW restart, intact parent, and three clean VM halts.
+
+The manual SIMD arm and H3 mem1 bridge arithmetic arm remain separate. H3 uses Wine vtable dispatch with dibdrv_zc.o bridge arithmetic; the compiled upstream Wine arithmetic arm from C1 remains pending. GE stock provides the same-run timing reference only. Per-case QPC measurements cover 64 timed calls after four warmups and do not establish whole-game FPS or a stock arithmetic FastMem result.
+
 ## Evidence classes
 
 * **B** is explicitly staged/transport calls and bytes.
