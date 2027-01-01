@@ -78,6 +78,7 @@ int main(int argc, char **argv)
 	unsigned glyphs = 0, ink = 0;
 	unsigned dib_ink = 0, blend_ink = 0;
 	uint64_t dib_hash = 0, blend_hash = 0;
+	uint64_t composite_ns[COMPOSITE_ROUNDS] = {0};
 	uint64_t hash = UINT64_C(14695981039346656037);
 	int rc = 1;
 
@@ -160,7 +161,8 @@ int main(int argc, char **argv)
 	}
 	if (timing && !measure_gdi_outlines(dc)) FAIL("timed_outlines");
 	if (!timing && !draw_gdi_text(dc, &dib_hash, &dib_ink,
-	                              composite ? &blend_hash : NULL, composite ? &blend_ink : NULL))
+	                              composite ? &blend_hash : NULL, composite ? &blend_ink : NULL,
+	                              composite ? composite_ns : NULL))
 		FAIL("dib_text");
 	rc = 0;
 
@@ -181,7 +183,13 @@ cleanup:
 		printf("KWFEX_WINE_FONT_PE {\"glyphs\":%u,\"ink\":%u,\"pixelHash\":\"%016" PRIx64 "\","
 		       "\"face\":\"DejaVu Sans\"", glyphs, ink, hash);
 		if (!timing) printf(",\"dibInk\":%u,\"dibHash\":\"%016" PRIx64 "\"", dib_ink, dib_hash);
-		if (composite) printf(",\"blendInk\":%u,\"blendHash\":\"%016" PRIx64 "\"", blend_ink, blend_hash);
+		if (composite) {
+			printf(",\"blendInk\":%u,\"blendHash\":\"%016" PRIx64 "\",\"compositeNs\":[",
+			       blend_ink, blend_hash);
+			for (unsigned i = 0; i < COMPOSITE_ROUNDS; ++i)
+				printf("%s%" PRIu64, i ? "," : "", composite_ns[i]);
+			putchar(']');
+		}
 		puts("}");
 	}
 	return rc;

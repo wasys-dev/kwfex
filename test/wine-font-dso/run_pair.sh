@@ -33,19 +33,29 @@ run_arm() {
     tail -c 6000 "$out/$arm.log"
     return 1
   fi
-  grep -E '^KWFEX_WINE_(FONT_|GDI_TIMING)|^KWFEX_FT_(REJECTIONS|SHUTDOWN_ERROR)|^KWFEX_M2_FREETYPE_HOST_SUMMARY|^KWFEX_M2_BENCH_OPEN_FACES' \
+  grep -E '^KWFEX_WINE_(FONT_|GDI_TIMING)|^KWFEX_FT_(REJECTIONS|SHUTDOWN_ERROR)|^KWFEX_M2_FREETYPE_HOST_SUMMARY|^KWFEX_M2_BENCH_OPEN_FACES|^KWFEX_WINE_SAME_LOADER=1$|KDF1_LIVE_COMMIT .*"dstWidth":512.*"dstHeight":96' \
     "$out/$arm.log"
 }
 failed=0
 if [[ ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
   export KWFEX_COMPOSITE_DIR="$PWD/inputs/composite"
-  out=results/composite
-  for arm in stock thunk; do
-    run_arm "$arm" "$out" 0 || failed=1
+  for order in ab ba; do
+    arms=(stock thunk)
+    if [[ "$order" == ba ]]; then arms=(thunk stock); fi
+    out="results/composite/$order"
+    for arm in "${arms[@]}"; do
+      run_arm "$arm" "$out" 0 || failed=1
+    done
+    if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/report.json"; then
+      failed=1
+    fi
+    if ! node "$tools/verify_combined.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/combined.json"; then
+      failed=1
+    fi
   done
-  node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/report.json"
-  node "$tools/verify_combined.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/combined.json"
-  exit "$failed"
+  if (( failed )); then exit 1; fi
+  node "$tools/compare_composite.mjs" results/composite/{ab,ba}/combined.json | tee results/composite/timings.json
+  exit 0
 fi
 for arm in stock thunk; do
   run_arm "$arm" results 0 || failed=1

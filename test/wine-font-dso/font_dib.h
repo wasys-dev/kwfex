@@ -7,12 +7,14 @@
 #include <stdint.h>
 #include <string.h>
 
+enum { COMPOSITE_ROUNDS = 5 };
+
 /* Render into the caller's selected font without changing its DC state.
  * Publish results only after drawing, validation, and cleanup succeed. */
 static int draw_gdi_text(HDC dc, uint64_t *hash, unsigned *ink,
-                         uint64_t *blend_hash, unsigned *blend_ink)
+                         uint64_t *blend_hash, unsigned *blend_ink, uint64_t *elapsed_ns)
 {
-	enum { WIDTH = 512, HEIGHT = 96, STRIDE = WIDTH * 4 };
+	enum { WIDTH = 512, HEIGHT = 96, STRIDE = WIDTH * 4, WARMUPS = 1 };
 	static const WCHAR text[] = L"Wasm Wine 42";
 	BITMAPINFO info = {0};
 	RECT background = {0, 0, WIDTH, HEIGHT};
@@ -25,10 +27,11 @@ static int draw_gdi_text(HDC dc, uint64_t *hash, unsigned *ink,
 	void *blend_bits = NULL;
 	uint64_t result_hash = UINT64_C(14695981039346656037);
 	uint64_t result_blend_hash = UINT64_C(14695981039346656037);
+	uint64_t measured[COMPOSITE_ROUNDS] = {0};
 	unsigned result_ink = 0, dark = 0;
 	unsigned result_blend_ink = 0;
 	int saved = 0, ok = 0;
-	if (!dc || !hash || !ink || (!!blend_hash != !!blend_ink)) return 0;
+	if (!dc || !hash || !ink || (!!blend_hash != !!blend_ink) || (!!blend_hash != !!elapsed_ns)) return 0;
 	saved = SaveDC(dc);
 	if (!saved) goto done;
 	info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -73,52 +76,72 @@ static int draw_gdi_text(HDC dc, uint64_t *hash, unsigned *ink,
 	}
 	if (result_ink < 32 || result_ink > WIDTH * HEIGHT / 2 || !dark) goto done;
 	if (blend_hash) {
-		/* The source is the rendered text DIB. Normalize its unused byte
-		 * after GdiFlush; AlphaFormat=0 uses only the constant alpha. */
-		BYTE *source = bits;
-		for (size_t i = 0; i < (size_t)STRIDE * HEIGHT; i += 4) source[i + 3] = 255;
+		/* AlphaFormat=0 ignores the source's unused byte. Both DIBs and
+		 * their selected DCs are reused for every draw and blend. */
+		const BYTE *source = bits;
+		LARGE_INTEGER frequency;
+		if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) goto done;
 		blend_dc = CreateCompatibleDC(dc);
 		if (!blend_dc) goto done;
 		blend_bitmap = CreateDIBSection(blend_dc, &info, DIB_RGB_COLORS, &blend_bits, NULL, 0);
 		if (!blend_bitmap || !blend_bits) goto done;
 		BYTE *target = blend_bits;
-		/* Distinct RGB channels make channel swaps visible in the result. */
-		for (size_t i = 0; i < (size_t)STRIDE * HEIGHT; i += 4) {
-			target[i] = 96;
-			target[i + 1] = 64;
-			target[i + 2] = 32;
-			target[i + 3] = 255;
-		}
 		blend_previous = SelectObject(blend_dc, (HGDIOBJ)blend_bitmap);
 		if (!blend_previous || blend_previous == HGDI_ERROR) {
 			blend_previous = NULL;
 			goto done;
 		}
 		BLENDFUNCTION blend = { AC_SRC_OVER, 0, 220, 0 };
-		if (!AlphaBlend(blend_dc, 0, 0, WIDTH, HEIGHT, dc, 0, 0, WIDTH, HEIGHT, blend) ||
-		    !GdiFlush()) goto done;
-		/* The white part of the source must yield a single background
-		 * color, and the text must produce a distinct blended color. */
-		BYTE bg_r = target[2], bg_g = target[1], bg_b = target[0];
-		if ((bg_r == 32 && bg_g == 64 && bg_b == 96) ||
-		    (bg_r == 255 && bg_g == 255 && bg_b == 255)) goto done;
-		uint64_t source_hash = UINT64_C(14695981039346656037);
-		unsigned text_changed = 0;
-		for (size_t i = 0; i < (size_t)STRIDE * HEIGHT; i += 4) {
-			BYTE r = target[i + 2], g = target[i + 1], b = target[i];
-			result_blend_hash = (result_blend_hash ^ r) * UINT64_C(1099511628211);
-			result_blend_hash = (result_blend_hash ^ g) * UINT64_C(1099511628211);
-			result_blend_hash = (result_blend_hash ^ b) * UINT64_C(1099511628211);
-			source_hash = (source_hash ^ source[i + 2]) * UINT64_C(1099511628211);
-			source_hash = (source_hash ^ source[i + 1]) * UINT64_C(1099511628211);
-			source_hash = (source_hash ^ source[i]) * UINT64_C(1099511628211);
-			int background_pixel = source[i] == 255 && source[i + 1] == 255 && source[i + 2] == 255;
-			int same_background = r == bg_r && g == bg_g && b == bg_b;
-			if (background_pixel && !same_background) goto done;
-			if (!background_pixel && !same_background) ++text_changed;
-			result_blend_ink += r != 32 || g != 64 || b != 96;
+		for (unsigned round = 0; round < WARMUPS + COMPOSITE_ROUNDS; ++round) {
+			/* Reset the destination outside the timed interval. The
+			 * opaque text draw repaints the entire source itself. */
+			for (size_t i = 0; i < (size_t)STRIDE * HEIGHT; i += 4) {
+				target[i] = 96;
+				target[i + 1] = 64;
+				target[i + 2] = 32;
+				target[i + 3] = 255;
+			}
+			LARGE_INTEGER begin, end;
+			int timed = round >= WARMUPS;
+			if (timed && !QueryPerformanceCounter(&begin)) goto done;
+			if (!ExtTextOutW(dc, 16, 16, ETO_OPAQUE, &background, text,
+			                 (UINT)(sizeof(text) / sizeof(text[0]) - 1), NULL) ||
+			    !AlphaBlend(blend_dc, 0, 0, WIDTH, HEIGHT, dc, 0, 0, WIDTH, HEIGHT, blend) ||
+			    !GdiFlush()) goto done;
+			if (timed) {
+				if (!QueryPerformanceCounter(&end) || end.QuadPart <= begin.QuadPart) goto done;
+				uint64_t ticks = (uint64_t)(end.QuadPart - begin.QuadPart);
+				if (ticks > UINT64_MAX / UINT64_C(1000000000)) goto done;
+				measured[round - WARMUPS] = ticks * UINT64_C(1000000000) / (uint64_t)frequency.QuadPart;
+				if (!measured[round - WARMUPS]) goto done;
+			}
+			/* Validate both complete RGB images after stopping QPC. */
+			BYTE bg_r = target[2], bg_g = target[1], bg_b = target[0];
+			if ((bg_r == 32 && bg_g == 64 && bg_b == 96) ||
+			    (bg_r == 255 && bg_g == 255 && bg_b == 255)) goto done;
+			uint64_t source_hash = UINT64_C(14695981039346656037);
+			uint64_t target_hash = UINT64_C(14695981039346656037);
+			unsigned changed = 0, text_changed = 0;
+			for (size_t i = 0; i < (size_t)STRIDE * HEIGHT; i += 4) {
+				BYTE r = target[i + 2], g = target[i + 1], b = target[i];
+				target_hash = (target_hash ^ r) * UINT64_C(1099511628211);
+				target_hash = (target_hash ^ g) * UINT64_C(1099511628211);
+				target_hash = (target_hash ^ b) * UINT64_C(1099511628211);
+				source_hash = (source_hash ^ source[i + 2]) * UINT64_C(1099511628211);
+				source_hash = (source_hash ^ source[i + 1]) * UINT64_C(1099511628211);
+				source_hash = (source_hash ^ source[i]) * UINT64_C(1099511628211);
+				int background_pixel = source[i] == 255 && source[i + 1] == 255 && source[i + 2] == 255;
+				int same_background = r == bg_r && g == bg_g && b == bg_b;
+				if (background_pixel && !same_background) goto done;
+				if (!background_pixel && !same_background) ++text_changed;
+				changed += r != 32 || g != 64 || b != 96;
+			}
+			if (source_hash != result_hash || !changed || !text_changed) goto done;
+			if (!round) {
+				result_blend_hash = target_hash;
+				result_blend_ink = changed;
+			} else if (target_hash != result_blend_hash || changed != result_blend_ink) goto done;
 		}
-		if (source_hash != result_hash || !result_blend_ink || !text_changed) goto done;
 	}
 	ok = 1;
 done:
@@ -140,6 +163,7 @@ done:
 		if (blend_hash) {
 			*blend_hash = result_blend_hash;
 			*blend_ink = result_blend_ink;
+			memcpy(elapsed_ns, measured, sizeof(measured));
 		}
 	}
 	return ok;

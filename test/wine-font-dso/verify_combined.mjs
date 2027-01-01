@@ -11,11 +11,13 @@ function readArm(path) {
   assert.equal(log.split(marker).length - 1, 1, path + ': PE marker count');
   const m = /KWFEX_WINE_FONT_PE (\{[^\r\n]*\})/.exec(log);
   assert(m, path + ': malformed PE result');
-  const { blendHash, blendInk } = JSON.parse(m[1]);
+  const { blendHash, blendInk, compositeNs } = JSON.parse(m[1]);
   assert.match(blendHash, /^[a-f0-9]{16}$/, path + ': blend hash');
   assert.notEqual(blendHash, '0000000000000000', path + ': empty blend hash');
   assert(Number.isSafeInteger(blendInk) && blendInk > 0 && blendInk <= 512 * 96, path + ': blend ink');
-  return { log, blendHash, blendInk };
+  assert(Array.isArray(compositeNs) && compositeNs.length === 5 &&
+    compositeNs.every(n => Number.isSafeInteger(n) && n > 0), path + ': composite timings');
+  return { log, blendHash, blendInk, compositeNs };
 }
 
 const stock = readArm(process.argv[2]);
@@ -37,22 +39,18 @@ const commits = lines.map(line => {
   return JSON.parse(m[1]);
 });
 const matches = commits.filter(c => c.driverOp === 2 && c.dstWidth === 512 && c.dstHeight === 96);
-assert.equal(matches.length, 1, 'expected one 512x96 AlphaBlend commit');
-const c = matches[0];
-assert.deepEqual([c.constAlpha, c.alphaFormat, c.selfCopy], [220, 0, false], 'blend parameters');
-assert.equal(c.pixelProvider, 'c1_llvm_auto_fastmem');
-assert.equal(c.c1Sha256, c1Sha256, 'C1 module digest');
-assert.equal(c.captured, true, 'uncaptured blend');
-assert.equal(c.requestCount, 1);
-assert(Number.isSafeInteger(c.batches) && c.batches > 0 && Number.isSafeInteger(c.pixelCalls) && c.pixelCalls > 0,
-  'missing completed pixel calls');
-assert.equal(c.pixelCalls, c.batches, 'single request pixel call accounting');
-if (c.linked === true) assert.equal(c.pixelCalls, 1);
-else {
-  assert(Array.isArray(c.pixelOps) && c.pixelOps.length === c.batches && c.pixelOps.every(op => op === 3),
-    'missing AlphaBlend pixel operations');
+// One warmup and five timed draws each perform a complete linked blend.
+assert.equal(matches.length, 6, 'expected six 512x96 AlphaBlend commits');
+for (const c of matches) {
+  assert.deepEqual([c.constAlpha, c.alphaFormat, c.selfCopy], [220, 0, false], 'blend parameters');
+  assert.equal(c.pixelProvider, 'c1_llvm_auto_fastmem');
+  assert.equal(c.c1Sha256, c1Sha256, 'C1 module digest');
+  assert.deepEqual([c.captured, c.linked, c.requestCount, c.batches, c.pixelCalls],
+    [true, true, 1, 1, 1], 'expected one completed linked pixel call');
 }
+const c = matches[0];
 console.log(JSON.stringify({ scope: 'Wine FreeType and KDF1 AlphaBlend', parity: true,
   blendHash: thunk.blendHash, blendInk: thunk.blendInk, sameLoader: true,
+  stockNs: stock.compositeNs, thunkNs: thunk.compositeNs, commitCount: matches.length,
   commit: { width: c.dstWidth, height: c.dstHeight, constAlpha: c.constAlpha, alphaFormat: c.alphaFormat,
     pixelCalls: c.pixelCalls, pixelProvider: c.pixelProvider, c1Sha256: c.c1Sha256 } }));

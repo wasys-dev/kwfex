@@ -208,7 +208,7 @@ try {
     /* Scope the loader settings to Wine. The loader trace proves the chosen
      * DSO was actually loaded, rather than silently using a system copy. */
     "if env KWFEX_FT_SCOPED=1 LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=" +
-      (timing ? "-all" : "+font") +
+      (timing || composite ? "-all" : "+font") +
       (composite && arm === "thunk" ? " KWFEX_WINE_DIB_VTABLE_THUNK=1 KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/kwfex-wine-font-composite/provider.so KWFEX_WINE_KPF1_TWO_STRIDES=1" : "") +
       " wine /mnt/ft/font_probe.exe" + (timing ? " --bench" : composite ? " --composite" : "") +
       "; then rc=0; else rc=$?; fi",

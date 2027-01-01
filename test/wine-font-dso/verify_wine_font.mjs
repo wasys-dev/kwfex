@@ -62,6 +62,12 @@ function readArm(path, arm) {
     return count;
   });
   assert.equal(log.split(openMarker).length - 1, opens.length, arm + ' open marker count');
+  // Timing samples are checked by verify_combined, not pixel identity.
+  if (process.env.KWFEX_FONT_COMPOSITE === '1') {
+    assert(!timing && Array.isArray(image.compositeNs) && image.compositeNs.length === 5,
+      arm + ' missing composite timings');
+    delete image.compositeNs;
+  } else assert.equal(image.compositeNs, undefined, arm + ' unexpected composite timings');
   return { image, summaries, opens };
 }
 
