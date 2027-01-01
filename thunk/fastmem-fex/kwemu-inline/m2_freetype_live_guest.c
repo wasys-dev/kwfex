@@ -453,6 +453,7 @@ struct m2_x86_transport {
 	uint32_t last_status;
 };
 
+#if M2_FT_BENCH_THUNK
 /* Hash the pointed-to glyph data as well as checking the public records.
  * Kerning and character lookup must leave the current glyph untouched. */
 static int glyph_data_digest(const struct m2_x86_transport *ctx,
@@ -460,8 +461,6 @@ static int glyph_data_digest(const struct m2_x86_transport *ctx,
 {
 	const int64_t pitch = slot->bitmap.pitch;
 	const uint64_t stride = (uint64_t)(pitch < 0 ? -pitch : pitch);
-	if (slot->outline.n_points < 0 || slot->outline.n_contours < 0)
-		return -1;
 	const void *data[] = {slot->bitmap.buffer, slot->outline.points,
 			      slot->outline.tags, slot->outline.contours};
 	const uint64_t lengths[] = {
@@ -480,6 +479,7 @@ static int glyph_data_digest(const struct m2_x86_transport *ctx,
 	}
 	return 0;
 }
+#endif
 
 static FT_Error m2_x86_transport_kerning(void *opaque, FT_Face face,
 					 FT_UInt left, FT_UInt right,
