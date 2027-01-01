@@ -15,6 +15,29 @@ static void error_stage(const char *stage)
 	fprintf(stderr, "KWFEX_WINE_FONT_PE_ERROR stage=%s\n", stage);
 }
 
+static void error_api(const char *stage, const char *api, DWORD error)
+{
+	fprintf(stderr, "KWFEX_WINE_FONT_PE_ERROR stage=%s api=%s lastError=%lu",
+	        stage, api, (unsigned long)error);
+	if (!strcmp(stage, "create_font") || !strcmp(stage, "select_font") || !strcmp(stage, "get_text_face"))
+		fputs(" requested=\"DejaVu Sans\" actual=unqueried", stderr);
+	fputc('\n', stderr);
+}
+
+/* Report the actual face only after GetTextFaceW succeeds. Escape non-ASCII
+ * code units without relying on the process locale. */
+static void error_face_mismatch(const WCHAR *face, DWORD error)
+{
+	fprintf(stderr, "KWFEX_WINE_FONT_PE_ERROR stage=face_mismatch api=GetTextFaceW "
+	        "apiSucceeded=1 lastError=%lu requested=\"DejaVu Sans\" actual=\"", (unsigned long)error);
+	for (unsigned i = 0; i < 255 && face[i]; ++i) {
+		unsigned c = face[i];
+		if (c >= 32 && c <= 126 && c != '\"' && c != '\\') fputc((int)c, stderr);
+		else fprintf(stderr, "\\u%04x", c);
+	}
+	fputs("\"\n", stderr);
+}
+
 static uint64_t hash_byte(uint64_t hash, unsigned value)
 {
 	return (hash ^ (value & 255u)) * UINT64_C(1099511628211);
@@ -33,6 +56,7 @@ static uint64_t hash_u32(uint64_t hash, uint32_t value)
 #include "font_workload.h"
 
 #define FAIL(stage) do { error_stage(stage); goto cleanup; } while (0)
+#define FAIL_API(stage, api) do { DWORD e = GetLastError(); error_api(stage, api, e); goto cleanup; } while (0)
 
 int main(int argc, char **argv)
 {
@@ -44,7 +68,7 @@ int main(int argc, char **argv)
 	BYTE *font_data = NULL, *bitmap = NULL;
 	DWORD font_bytes = 0, offset = 0, added = 0;
 	LARGE_INTEGER file_size;
-	WCHAR face[256];
+	WCHAR face[256] = {0};
 	WORD indices[2];
 	const WCHAR chars[2] = {L'A', L'g'};
 	MAT2 transform = {0};
@@ -54,35 +78,44 @@ int main(int argc, char **argv)
 
 	file = CreateFileW(L"Z:\\mnt\\ft\\DejaVuSans.ttf", GENERIC_READ,
 	                   FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (file == INVALID_HANDLE_VALUE) FAIL("open_font");
-	if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0 ||
-	    file_size.QuadPart > 32 * 1024 * 1024) FAIL("font_size");
+	if (file == INVALID_HANDLE_VALUE) FAIL_API("open_font", "CreateFileW");
+	if (!GetFileSizeEx(file, &file_size)) FAIL_API("font_size", "GetFileSizeEx");
+	if (file_size.QuadPart <= 0 || file_size.QuadPart > 32 * 1024 * 1024) FAIL("font_size_range");
 	font_bytes = (DWORD)file_size.QuadPart;
 	font_data = malloc(font_bytes);
 	if (!font_data) FAIL("font_alloc");
 	while (offset < font_bytes) {
 		DWORD got = 0;
-		if (!ReadFile(file, font_data + offset, font_bytes - offset, &got, NULL) ||
-		    !got || got > font_bytes - offset) FAIL("read_font");
+		if (!ReadFile(file, font_data + offset, font_bytes - offset, &got, NULL)) FAIL_API("read_font", "ReadFile");
+		if (!got || got > font_bytes - offset) FAIL("read_font_length");
 		offset += got;
 	}
 	resource = AddFontMemResourceEx(font_data, font_bytes, NULL, &added);
-	if (!resource || !added) FAIL("add_font");
+	if (!resource) FAIL_API("add_font", "AddFontMemResourceEx");
+	if (!added) FAIL("add_font_count");
 	dc = CreateCompatibleDC(NULL);
-	if (!dc) FAIL("create_dc");
+	if (!dc) FAIL_API("create_dc", "CreateCompatibleDC");
 	font = CreateFontW(-48, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
 	                   DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, CLIP_DEFAULT_PRECIS,
 	                   ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"DejaVu Sans");
-	if (!font) FAIL("create_font");
+	if (!font) FAIL_API("create_font", "CreateFontW");
 	previous = SelectObject(dc, (HGDIOBJ)font);
 	if (!previous || previous == HGDI_ERROR) {
+		DWORD error = GetLastError();
 		previous = NULL;
-		FAIL("select_font");
+		error_api("select_font", "SelectObject", error);
+		goto cleanup;
 	}
-	if (!GetTextFaceW(dc, (int)(sizeof(face) / sizeof(face[0])), face) ||
-	    lstrcmpiW(face, L"DejaVu Sans") != 0) FAIL("selected_face");
-	if (GetGlyphIndicesW(dc, chars, 2, indices, GGI_MARK_NONEXISTING_GLYPHS) != 2 ||
-	    !indices[0] || !indices[1] || indices[0] == 0xffff || indices[1] == 0xffff ||
+	int face_length = GetTextFaceW(dc, (int)(sizeof(face) / sizeof(face[0])), face);
+	if (!face_length) FAIL_API("get_text_face", "GetTextFaceW");
+	DWORD face_error = GetLastError(); /* Snapshot before the comparison. */
+	if (lstrcmpiW(face, L"DejaVu Sans") != 0) {
+		error_face_mismatch(face, face_error);
+		goto cleanup;
+	}
+	DWORD index_count = GetGlyphIndicesW(dc, chars, 2, indices, GGI_MARK_NONEXISTING_GLYPHS);
+	if (index_count == GDI_ERROR) FAIL_API("glyph_indices", "GetGlyphIndicesW");
+	if (index_count != 2 || !indices[0] || !indices[1] || indices[0] == 0xffff || indices[1] == 0xffff ||
 	    indices[0] == indices[1]) FAIL("glyph_indices");
 	transform.eM11.value = 1;
 	transform.eM22.value = 1;
@@ -90,13 +123,15 @@ int main(int argc, char **argv)
 		GLYPHMETRICS metrics = {0}, rendered = {0};
 		DWORD format = GGO_GRAY8_BITMAP | GGO_GLYPH_INDEX;
 		DWORD needed = GetGlyphOutlineW(dc, indices[i], format, &metrics, 0, NULL, &transform);
-		if (needed == GDI_ERROR || !needed || !metrics.gmBlackBoxX || !metrics.gmBlackBoxY ||
+		if (needed == GDI_ERROR) FAIL_API("outline_size", "GetGlyphOutlineW");
+		if (!needed || !metrics.gmBlackBoxX || !metrics.gmBlackBoxY ||
 		    metrics.gmBlackBoxX > 1024 || metrics.gmBlackBoxY > 1024) FAIL("outline_size");
 		DWORD pitch = (metrics.gmBlackBoxX + 3u) & ~3u;
 		if ((uint64_t)pitch * metrics.gmBlackBoxY != needed) FAIL("outline_geometry");
 		bitmap = calloc(1, needed);
 		if (!bitmap) FAIL("bitmap_alloc");
 		DWORD written = GetGlyphOutlineW(dc, indices[i], format, &rendered, needed, bitmap, &transform);
+		if (written == GDI_ERROR) FAIL_API("outline_render", "GetGlyphOutlineW");
 		if (written != needed || rendered.gmBlackBoxX != metrics.gmBlackBoxX ||
 		    rendered.gmBlackBoxY != metrics.gmBlackBoxY) FAIL("outline_render");
 		hash = hash_u32(hash, indices[i]);
@@ -125,12 +160,14 @@ cleanup:
 	free(bitmap);
 	if (previous) {
 		HGDIOBJ restored = SelectObject(dc, previous);
-		if (!restored || restored == HGDI_ERROR) { error_stage("restore_font"); rc = 1; }
+		if (!restored || restored == HGDI_ERROR) { error_api("restore_font", "SelectObject", GetLastError()); rc = 1; }
 	}
-	if (font && !DeleteObject((HGDIOBJ)font)) { error_stage("delete_font"); rc = 1; }
-	if (dc && !DeleteDC(dc)) { error_stage("delete_dc"); rc = 1; }
-	if (resource && !RemoveFontMemResourceEx(resource)) { error_stage("remove_font"); rc = 1; }
-	if (file != INVALID_HANDLE_VALUE && !CloseHandle(file)) { error_stage("close_font"); rc = 1; }
+	if (font && !DeleteObject((HGDIOBJ)font)) { error_api("delete_font", "DeleteObject", GetLastError()); rc = 1; }
+	if (dc && !DeleteDC(dc)) { error_api("delete_dc", "DeleteDC", GetLastError()); rc = 1; }
+	if (resource && !RemoveFontMemResourceEx(resource)) {
+		error_api("remove_font", "RemoveFontMemResourceEx", GetLastError()); rc = 1;
+	}
+	if (file != INVALID_HANDLE_VALUE && !CloseHandle(file)) { error_api("close_font", "CloseHandle", GetLastError()); rc = 1; }
 	free(font_data);
 	if (!rc)
 		printf("KWFEX_WINE_FONT_PE {\"glyphs\":%u,\"ink\":%u,\"pixelHash\":\"%016" PRIx64 "\","
