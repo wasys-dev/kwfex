@@ -1077,6 +1077,7 @@ jobs:
             grep -F "KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_PASS arm=c1_auto_simd_inline profile=$profile " \
               "$inline_log.out"
             grep -F 'kernel exited: halt (code 0)' "$inline_log.out"
+            sed -n '/^KWFEX_MIT_ENTRY_TRACE /p' "$inline_log.out"
             grep -F "KWFEX_LIVE_C1_GENERIC_MIT_HOST_SUMMARY profile=$profile " \
               "$inline_log.out"
           done

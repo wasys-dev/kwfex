@@ -629,6 +629,10 @@ function kernelExport(name, args) {
     stats.guestAccessImports++;
     const trace = active.warmImportKinds;
     if (trace) trace[name] = (trace[name] ?? 0) + 1;
+    // Observe the binding before a checked access can fill the missing slot.
+    // No callbacks or page-table walks are needed to sample these live tags.
+    if (active.firstMiss && active.firstMiss.before === null)
+      active.firstMiss.before = active.firstMiss.sample();
   }
   if (name === 'kwfex_gva_copy_from_v1' || name === 'kwfex_gva_copy_to_v1')
     stats.checkedTransportCalls++;
@@ -2130,6 +2134,29 @@ function genericMitBodyForDispatch(kernel, memory, cpu) {
   assert.fail('C1 generic MIT resident lifecycle reached an invalid state');
 }
 
+function sampleGenericTags(memory, sourceVa, destinationVa) {
+  const binding = active.binding;
+  if (!binding?.allowed) return { bound: false };
+  const layout = active.layout;
+  const shift = BigInt(layout.page_shift);
+  const entries = BigInt(layout.dtlb_entries);
+  const stride = BigInt(layout.tlb_entry_bytes);
+  const tag = BigInt(layout.tag_offset);
+  const view = new DataView(memory.buffer);
+  const missing = (base, va) => {
+    let count = 0;
+    for (let i = 0n; i < 16n; i++) {
+      const vpn = (va >> shift) + i;
+      const offset = base + (vpn % entries) * stride + tag;
+      if (view.getBigUint64(toIndex(offset, 'generic TLB tag'), true) !== vpn) count++;
+    }
+    return count;
+  };
+  return { bound: true, sourceReadMissing: missing(binding.readBase, sourceVa),
+    destReadMissing: missing(binding.readBase, destinationVa),
+    destWriteMissing: missing(binding.writeBase, destinationVa) };
+}
+
 function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
   destinationVaValue, countValue, roundsValue, actionValue) {
   assert.ok(genericMitModule,
@@ -2216,11 +2243,32 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
         fn(destinationVa, sourceVa, count, 0.625, 0.375);
       else fn(destinationVa, sourceVa, count);
     };
+    let entryTrace;
     try {
-      const call = () => {
-        for (let round = 0; round < rounds; ++round) runOne();
-      };
-      timedWasmExec(call);
+      if (phaseId === 2) {
+        active.warmImportKinds = Object.create(null);
+        active.firstMiss = { before: null,
+          sample: () => sampleGenericTags(memory, sourceVa, destinationVa) };
+        timedWasmExec(runOne);
+        const firstImports = stats.guestAccessImports - importsBefore;
+        const firstCallbacks = stats.tlbBindingCallbacks - callbacksBefore;
+        if (firstImports || firstCallbacks) {
+          entryTrace = { firstImports, firstCallbacks,
+            firstQueries: stats.tlbBaseQueries - queriesBefore,
+            firstMisses: u64(body.exports.kwfex_inline_stats(9)).toString(),
+            firstKinds: { ...active.warmImportKinds } };
+          // The emitter drops its bound flag on a checked slow access.
+          // Revalidate the CPU and both bases once at the export boundary,
+          // never inside a partial operation or across a pending fault.
+          assert.equal(kernel.kwfex_gva_required_page_fault_v1() >>> 0, 0);
+          assert.equal(prebindCurrentTlb(body), true, 'invalid TLB rebind after first pass');
+        }
+        timedWasmExec(() => {
+          for (let round = 1; round < rounds; ++round) runOne();
+        });
+      } else {
+        timedWasmExec(runOne);
+      }
     } catch (error) {
       if (!(error instanceof WebAssembly.RuntimeError)) throw error;
       status = 1;
@@ -2256,6 +2304,15 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
         'C1 generic MIT code-marked write requested a Linux page fault');
     const pageSliceHits = u64(body.exports.kwfex_inline_stats(8));
     const pageSliceMisses = u64(body.exports.kwfex_inline_stats(9));
+    if (phaseId === 2 && (operationGuestVaImports || operationTlbBindingCallbacks ||
+        operationTlbBaseQueries || pageSliceMisses)) {
+      console.error('KWFEX_MIT_ENTRY_TRACE ' + JSON.stringify({
+        profile, kernel: names[kernelId], beforeFirstCheckedAccess: active.firstMiss.before,
+        firstRoundRebound: !!entryTrace, firstRound: entryTrace ?? null,
+        total: { operationGuestVaImports, operationTlbBindingCallbacks, operationTlbBaseQueries,
+          pageSliceMisses: pageSliceMisses.toString(), importKinds: active.warmImportKinds },
+      }));
+    }
     let codeEntryAfter = null;
     let codeMarkerAfter = null;
     if (phaseId === 4) {
