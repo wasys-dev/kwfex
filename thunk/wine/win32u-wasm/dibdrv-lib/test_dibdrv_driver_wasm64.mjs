@@ -348,9 +348,26 @@ let hybridProof;
   zeroBuf.copy(memView(), srcPtr);
   wBytes(DST_VA, zeroBuf);
   wBytes(SRC_VA, sSrc7);
+  // Bind raw driver calls to their actual inputs, including self-copy calls.
+  let expectedLmm = null;
+  const withLmmGuestVAs = (dst, src, call) => {
+    assert.equal(expectedLmm, null, "nested raw LMM dispatch");
+    expectedLmm = { dst, src };
+    try {
+      return call();
+    } finally {
+      expectedLmm = null;
+    }
+  };
   kpf1CommitHandler = (rPtr0, rcPtr0, numR) => {
     const rq = Buffer.from(memView().subarray(Number(rPtr0), Number(rPtr0) + 192));
     const n = numR >>> 0;
+    assert.ok(expectedLmm, "raw LMM commit must belong to an active request");
+    const op = rq.readUInt32LE(8);
+    assert.ok([1, 2, 3].includes(op), `unexpected KPF1 op ${op}`);
+    assert.equal(rq.readBigUInt64LE(64), expectedLmm.dst, "lmm destination GuestVA");
+    if (op !== 1) assert.notEqual(expectedLmm.src, 0n, "source operation requires a GuestVA");
+    assert.equal(rq.readBigUInt64LE(128), op === 1 ? 0n : expectedLmm.src, "lmm source GuestVA");
     if (n > 0) {
       const rcs = Buffer.from(memView().subarray(Number(rcPtr0), Number(rcPtr0) + n * 16));
       wBytes(RECTS_VA, rcs);
@@ -358,9 +375,6 @@ let hybridProof;
     } else {
       rq.writeBigUInt64LE(0n, 32);
     }
-    /* Check GuestVA provenance, regardless of its numeric value in mem0. */
-    assert.equal(rq.readBigUInt64LE(64), DST_VA, "lmm destination GuestVA");
-    assert.equal(rq.readBigUInt64LE(128), rq.readUInt32LE(8) === 1 ? 0n : SRC_VA, "lmm source GuestVA");
     wBytes(REQ_VA, rq);
     const rc = zc.kwfex_dib_zc_dispatch_req(REQ_VA);
     if (rc !== 0 && !expectLmmFault) {
@@ -371,7 +385,7 @@ let hybridProof;
     return rc;
   };
   let expectLmmFault = false;
-  const lmmRc = ex.kwfex_drv_composite_scene_lmm(DST_VA, SRC_VA, 191, 1);
+  const lmmRc = withLmmGuestVAs(DST_VA, SRC_VA, () => ex.kwfex_drv_composite_scene_lmm(DST_VA, SRC_VA, 191, 1));
   assert.equal(lmmRc, 7, `7-op lmm scene must return 7 (got ${lmmRc}, step=${ex.kwfex_drv_lmm_step()}, fault=${ex.kwfex_drv_lmm_fault()}, commits=${ex.kwfex_drv_lmm_commits()})`);
   assert.equal(ex.kwfex_drv_lmm_fault(), 0);
   const lmmCommits = ex.kwfex_drv_lmm_commits() >>> 0;
@@ -385,7 +399,7 @@ let hybridProof;
   expectLmmFault = true;
   for (const [m, expRc] of [[{ cowRo: true }, -5], [{ codeMarked: true }, -6]]) {
     wBytes(DST_VA, zeroBuf); setMode(lastP, 4096, m); storeCalls = 0;
-    assert.equal(ex.kwfex_drv_composite_scene_lmm(DST_VA, SRC_VA, 191, 1), expRc);
+    assert.equal(withLmmGuestVAs(DST_VA, SRC_VA, () => ex.kwfex_drv_composite_scene_lmm(DST_VA, SRC_VA, 191, 1)), expRc);
     assert.equal(storeCalls, 0);
     assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(zeroBuf));
     setMode(lastP, 4096, {});
@@ -425,7 +439,9 @@ let hybridProof;
     zeroBuf.copy(memView(), dstPtr);
     kdfInit.copy(memView(), srcPtr);
     wBytes(DST_VA, kdfInit); wBytes(SRC_VA, kdfSrc);
-    assert.equal(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(writeKdf1(op, DST_VA, SRC_VA, HW, HH, HST, l, t, r, b, rop, penCr, brCr, ca, af))), 0, `KDF1 ${opName} rc`);
+    const rc = withLmmGuestVAs(DST_VA, SRC_VA, () =>
+      ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(writeKdf1(op, DST_VA, SRC_VA, HW, HH, HST, l, t, r, b, rop, penCr, brCr, ca, af))));
+    assert.equal(rc, 0, `KDF1 ${opName} rc`);
     const gotLmm = rBytes(DST_VA, HLEN);
     assert.equal(sha256(memView().subarray(dstPtr, dstPtr + HLEN)), sha256(zeroBuf), `KDF1 ${opName} mem0 dst untouched`);
     /* Compare bit-exact against unmodified standalone mem0 dib_driver entrypoint */
@@ -445,7 +461,9 @@ let hybridProof;
   /* KDF1 COW_RO=-5 zero-mutation abort */
   expectLmmFault = true;
   wBytes(DST_VA, zeroBuf); setMode(lastP, 4096, { cowRo: true }); storeCalls = 0;
-  assert.equal(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(writeKdf1(1, DST_VA, 0n, HW, HH, HST, 0, 0, HW, HH, 0x00f00021, 0, 0x00112233, 0, 0))), -5, "KDF1 PATBLT COW_RO=-5");
+  const faultRc = withLmmGuestVAs(DST_VA, 0n, () =>
+    ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(writeKdf1(1, DST_VA, 0n, HW, HH, HST, 0, 0, HW, HH, 0x00f00021, 0, 0x00112233, 0, 0))));
+  assert.equal(faultRc, -5, "KDF1 PATBLT COW_RO=-5");
   assert.equal(storeCalls, 0);
   assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(zeroBuf));
   setMode(lastP, 4096, {});
@@ -469,7 +487,9 @@ let hybridProof;
   ]) {
     zeroBuf.copy(memView(), dstPtr);
     wBytes(DST_VA, kdfInit);
-    assert.equal(ex.kwfex_drv_bitblt_overlap_lmm(DST_VA, HW, HH, HST, dx, dy, sx, sy, bw, bh, 0x00cc0020), 0, `overlap BitBlt ${dir}`);
+    const rc = withLmmGuestVAs(DST_VA, DST_VA, () =>
+      ex.kwfex_drv_bitblt_overlap_lmm(DST_VA, HW, HH, HST, dx, dy, sx, sy, bw, bh, 0x00cc0020));
+    assert.equal(rc, 0, `overlap BitBlt ${dir}`);
     assert.equal(sha256(memView().subarray(dstPtr, dstPtr + HLEN)), sha256(zeroBuf), `overlap BitBlt ${dir} mem0 dst untouched`);
     assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(selfCopyRef(kdfInit, HST, dx, dy, sx, sy, bw, bh)), `overlap BitBlt ${dir} parity`);
     checks++;
