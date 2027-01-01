@@ -614,6 +614,11 @@ jobs:
             --report out/span-disjoint-coalesce-report.json | tee out/span-disjoint-coalesce-summary.txt
           cat out/span-disjoint-coalesce-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
+          node --check thunk/fastmem-fex/inline/test_c1_coalesce_span_contract.mjs
+          node thunk/fastmem-fex/inline/test_c1_coalesce_span_contract.mjs \
+            --report out/c1-coalesce-span-contract-report.json | tee out/c1-coalesce-span-contract-summary.txt
+          cat out/c1-coalesce-span-contract-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
           node --check thunk/fastmem-fex/inline/test_guestva_atomics.mjs
           node thunk/fastmem-fex/inline/test_guestva_atomics.mjs \
             --consumer-wasm out/portable_group_e_consumer.wasm \

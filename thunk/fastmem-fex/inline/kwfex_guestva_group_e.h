@@ -237,6 +237,39 @@ __attribute__((unused)) static inline int32_t kwfex_gva_preflight_span_disjoint_
   return kwfex_raw_preflight_span_disjoint_rw3(dst_va, dst_len, src_va, src_len, aux_va, aux_len);
 }
 
+/* Generic single-stream packed write-only 2D coalescing validator (for solid/patblt fills).
+ * Returns 0 ONLY when empty (row_bytes==0||h==0) or dst_stride == row_bytes > 0, no u64 wrap,
+ * and every dst page is write-authorized (unmasked code_flag=1<<63). Rejects negative/padded
+ * stride with -KWFEX_GVA_ST_NOT_PACKED (-4) without latching faultGlobalIdx. */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_coalesce_write")))
+extern int32_t kwfex_raw_preflight_rect_coalesce_write(
+    uint64_t dst_va, int64_t dst_stride, int32_t row_bytes, int32_t h);
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_coalesce_write(
+    uint64_t dst_va, int64_t dst_stride, int32_t row_bytes, int32_t h) {
+  return kwfex_raw_preflight_rect_coalesce_write(dst_va, dst_stride, row_bytes, h);
+}
+
+/* Generic 3-stream packed 2D coalescing & disjointness validator (dst + src + aux).
+ * Allows src vs aux read-read aliasing (same VA or shared PFN); rejects dst vs src / dst vs aux
+ * overlap/alias with -KWFEX_GVA_ST_OVERLAP (-7, no latch) and non-packed/negative/padded stride
+ * with -KWFEX_GVA_ST_NOT_PACKED (-4, no latch). Uses O(P) bounding-box fast-accept. */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_coalesce_rw3")))
+extern int32_t kwfex_raw_preflight_rect_coalesce_rw3(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src_va, int64_t src_stride,
+    uint64_t aux_va, int64_t aux_stride,
+    int32_t row_bytes, int32_t h);
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_coalesce_rw3(
+    uint64_t dst_va, int64_t dst_stride,
+    uint64_t src_va, int64_t src_stride,
+    uint64_t aux_va, int64_t aux_stride,
+    int32_t row_bytes, int32_t h) {
+  return kwfex_raw_preflight_rect_coalesce_rw3(dst_va, dst_stride, src_va, src_stride,
+                                               aux_va, aux_stride, row_bytes, h);
+}
+
 /* ============================================================================
  * 5. All 19 kwfex_backing_raw.* in-place lowered backing-memory intrinsics
  *    - Require --emit-page-slice and a validated page_slice_* span.

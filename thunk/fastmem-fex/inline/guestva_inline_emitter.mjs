@@ -64,8 +64,10 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   preflight_rect_write:    { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   preflight_rect_rw3:      { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] },
   preflight_span_disjoint:    { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7f], results: [0x7f] },
-  preflight_rect_coalesce_rw: { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
-  preflight_span_disjoint_rw3:{ params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e], results: [0x7f] },
+  preflight_rect_coalesce_rw:   { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  preflight_span_disjoint_rw3:  { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e], results: [0x7f] },
+  preflight_rect_coalesce_write:{ params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
+  preflight_rect_coalesce_rw3:  { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   atomic_load_u32:         { params: [0x7e, 0x7f], results: [0x7f] },
   atomic_load_u64:         { params: [0x7e, 0x7f], results: [0x7f] },
   atomic_store_u32:        { params: [0x7e, 0x7f], results: [0x7f] },
@@ -3937,6 +3939,88 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 1, type: VAL_I32 }], expr });
     };
+    const emitPreflightRectCoalesceWrite = () => {
+      /* Single-stream packed write-only 2D coalescing validator (solid/patblt fills).
+       * Rejects negative/padded/zero stride with -4 (NOT_PACKED, no fault latch). */
+      const name = "preflight_rect_coalesce_write";
+      if (psCIdx[name] !== undefined) return;
+      if (psCIdx.preflight_write_span === undefined) emitPreflightSpan(true, "preflight_write_span");
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, ...encS32(-5), 0x0b] });
+        return;
+      }
+      /* params: 0:dst_va(i64) 1:dst_stride(i64) 2:row_bytes(i32) 3:h(i32)
+       * locals: 4:total(i64) */
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x23, ...encU32(faultGlobalIdx), 0x6b, 0x0f, 0x0b,
+        0x20, 2, 0x41, 0x00, 0x48, 0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+        0x20, 3, 0x41, 0x00, 0x48, 0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+        0x20, 2, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 3, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 1, 0x20, 2, 0xac, 0x52, 0x04, 0x40, 0x41, ...encS32(-4), 0x0f, 0x0b,
+        0x20, 2, 0xad, 0x20, 3, 0xad, 0x7e, 0x21, 4,
+        0x20, 0, 0x20, 4, 0x10, ...encU32(psCIdx.preflight_write_span), 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 1, type: VAL_I64 }], expr });
+    };
+    const emitPreflightRectCoalesceRw3 = () => {
+      /* 3-stream packed 2D coalescing & physical disjointness validator (dst + src + aux).
+       * Reuses preflight_span_disjoint_rw3 (O(P) bbox fast-accept, src/aux RR alias allowed,
+       * -4 non-packed / -7 overlap without fault latch). */
+      const name = "preflight_rect_coalesce_rw3";
+      if (psCIdx[name] !== undefined) return;
+      if (psCIdx.preflight_span_disjoint_rw3 === undefined) emitPreflightSpanDisjointRw3();
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, ...encS32(-5), 0x0b] });
+        return;
+      }
+      /* params: 0:dst_va 1:dst_stride 2:src_va 3:src_stride 4:aux_va 5:aux_stride (i64)
+       *         6:row_bytes 7:h (i32)
+       * locals: 8:total (i64) */
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x23, ...encU32(faultGlobalIdx), 0x6b, 0x0f, 0x0b,
+        0x20, 6, 0x41, 0x00, 0x48, 0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+        0x20, 7, 0x41, 0x00, 0x48, 0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+        0x20, 6, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 7, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 1, 0x20, 6, 0xac, 0x52, 0x04, 0x40, 0x41, ...encS32(-4), 0x0f, 0x0b,
+        0x20, 3, 0x20, 6, 0xac, 0x52, 0x04, 0x40, 0x41, ...encS32(-4), 0x0f, 0x0b,
+        0x20, 5, 0x20, 6, 0xac, 0x52, 0x04, 0x40, 0x41, ...encS32(-4), 0x0f, 0x0b,
+        0x20, 6, 0xad, 0x20, 7, 0xad, 0x7e, 0x21, 8,
+        0x20, 0, 0x20, 8, 0x20, 2, 0x20, 8, 0x20, 4, 0x20, 8,
+        0x10, ...encU32(psCIdx.preflight_span_disjoint_rw3),
+        0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 1, type: VAL_I64 }], expr });
+    };
     for (const nm of rawImportFuncMap.values()) {
       if (psCIdx[nm] !== undefined) continue;
       if (nm === "page_slice_read") emitPSingle(false, nm);
@@ -3960,6 +4044,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       else if (nm === "preflight_span_disjoint") emitPreflightSpanDisjoint();
       else if (nm === "preflight_rect_coalesce_rw") emitPreflightRectCoalesceRw();
       else if (nm === "preflight_span_disjoint_rw3") emitPreflightSpanDisjointRw3();
+      else if (nm === "preflight_rect_coalesce_write") emitPreflightRectCoalesceWrite();
+      else if (nm === "preflight_rect_coalesce_rw3") emitPreflightRectCoalesceRw3();
       else if (nm === "atomic_load_u32") emitGuestVAAtomicOp(nm, "load", false);
       else if (nm === "atomic_load_u64") emitGuestVAAtomicOp(nm, "load", true);
       else if (nm === "atomic_store_u32") emitGuestVAAtomicOp(nm, "store", false);
