@@ -460,6 +460,11 @@ jobs:
           "${cc[@]}" -no-pie "$RUNNER_TEMP"/{settings_client,file_init}.o -L"$dso/stock" \
             -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
           package_ft_pair settings
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_flags_client.c" -o "$RUNNER_TEMP/flags_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{flags_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair flags
           bash "$ft_dir/build_m2_wine_loader.sh" "$ft_root" "$dso" "$RUNNER_TEMP/ft-wine"
           install -m755 "$RUNNER_TEMP/ft-wine/wine-loader-client" "$dso/runtime/init"
           package_ft_pair loader
@@ -1180,12 +1185,12 @@ jobs:
               --kernel "$OUT/up/kernel64.wasm" --cpus 1 --initrd "$RUNNER_TEMP/bench-ft-$image.cpio" \
               --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
               </dev/null >"$log" 2>&1 || { tail -n 40 "$log"; failed=1; }
-            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_LOADER|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
+            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_FLAGS|KWFEX_FT_LOADER|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
           }
-          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk loader-stock loader-thunk; do
+          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk; do
             boot_ft "$stem"
           done
-          for client in bench file example outline dso exec wine geometry settings loader; do
+          for client in bench file example outline dso exec wine geometry settings flags loader; do
             report="$client"
             if [[ "$client" == bench ]]; then report=report; fi
             verifier="$client"

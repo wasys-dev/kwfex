@@ -1278,6 +1278,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     'm2r_done_face', 'm2r_set_pixel_sizes', 'm2r_set_char_size', 'm2r_set_transform', 'm2r_get_char_index',
     'm2r_publish_full_x86_glyph', 'm2r_get_kerning', 'm2r_done_library',
     'm2r_publish_new_x86_face', 'm2r_publish_render_char', 'm2r_publish_render_glyph',
+    'm2r_publish_outline_char_flags', 'm2r_publish_outline_glyph_flags',
     'm2r_publish_outline_char', 'm2r_publish_outline_glyph', 'm2r_render_current_slot', 'm2r_charmap_page',
     'm2r_change_charmap', 'm2r_load_sfnt_table', 'm2r_sfnt_table_info', 'm2r_sfnt_name',
     'm2r_sfnt_tables', 'm2r_outline_bitmap', 'm2r_library_info',

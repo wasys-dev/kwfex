@@ -121,7 +121,7 @@ struct __attribute__((packed)) m2_freetype_req_v1 {
 	uint64_t font_size;
 	uint64_t arena_va;
 	uint32_t arena_cap;
-	uint32_t reserved0;
+	uint32_t kerning_mode;
 	uint64_t out_handle_va;
 	uint64_t out_face_va_slot;
 	uint64_t out_slot_va_slot;
@@ -781,7 +781,7 @@ static FT_Error m2_x86_transport_kerning(void *opaque, FT_Face face,
 	request.op = M2_FT_GET_KERNING;
 	request.char_code = left;
 	request.pixel_size = right;
-	request.reserved0 = mode;
+	request.kerning_mode = mode;
 	request.face_handle = ctx->handle;
 	request.arena_va = ctx->arena_va;
 	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
@@ -921,7 +921,7 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	clear_outline_receipt(ctx);
 	if (ctx->public_library && !valid_charmap_identity(ctx))
 		return FT_Err_Invalid_CharMap_Handle;
-	const int outline_only = load_flags == (FT_Int32)FT_LOAD_DEFAULT;
+	const int outline_only = m2_ft_outline_flags(load_flags);
 	if (outline_only && !ctx->public_library)
 		return FT_Err_Invalid_Argument;
 	if (ctx->transform_failed) {
@@ -957,6 +957,10 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	request.op = render_only ? (by_index ? M2_FT_LOAD_RENDER_GLYPH : M2_FT_RENDER_CHAR) :
 		(by_index ? M2_FT_LOAD_GLYPH_PUBLISH : M2_FT_PUBLISH_FULL_X86_SLOT);
 	request.flags = 0;
+#ifdef M2_FT_FILE_CLIENT
+	if (outline_only)
+		request.kerning_mode = (uint32_t)load_flags;
+#endif
 	request.face_handle = ctx->handle;
 	request.pixel_size = ctx->pixel_size;
 	request.char_code = (uint32_t)value;

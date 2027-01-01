@@ -10,6 +10,15 @@
 #define M2_X86_FT_PPEM 32u
 #define M2_X86_FT_LOAD_FLAGS ((FT_Int32)(FT_LOAD_NO_BITMAP | FT_LOAD_RENDER))
 
+#ifdef M2_FT_FILE_CLIENT
+/* Only these flags can be carried by the outline operations. */
+static inline int m2_ft_outline_flags(FT_Int32 flags)
+{
+	return (flags & ~(FT_Int32)(FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING |
+				    FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO)) == 0;
+}
+#endif
+
 typedef FT_Error (*m2_x86_ft_load_render_fn)(void *context, FT_Face face,
 					    FT_ULong char_code, FT_Int32 load_flags);
 typedef FT_Error (*m2_x86_ft_set_size_fn)(void *context, FT_Face face,
