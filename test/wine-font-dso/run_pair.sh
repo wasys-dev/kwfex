@@ -11,7 +11,13 @@ run_arm() {
   local -a args
   args=()
   if [[ "$arm" == thunk ]]; then
-    args=(NODE_OPTIONS="--import=$PWD/$ft/host_dispatch.mjs"
+    local preload="$PWD/$ft/host_dispatch.mjs"
+    if [[ ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
+      preload="$PWD/$tools/combined_preload.mjs"
+      args+=(KWFEX_WINE_VTABLE_ARM=upstream_c1 KWFEX_WINE_PROFILE=up64
+        KWFEX_WINE_C1_DIR="$PWD/inputs/c1-local" KWFEX_WINE_C1_WASM=wine-m1-vtable-auto-simd-up64-wp.wasm)
+    fi
+    args+=(NODE_OPTIONS="--import=$preload"
       KWFEX_FT_SCOPED=1 KWFEX_M2_BENCH_ONLY=1 KWFEX_INLINE_MODE=d KWFEX_INLINE_REUSE_INSTANCE=1 KWFEX_INLINE_PROFILE=up64
       KWFEX_INLINE_MODULE_PATH="$PWD/inputs/c2/pr92_mode_d-up64.wasm"
       KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/ft/m2_ft_real_w64.wasm"
@@ -31,6 +37,16 @@ run_arm() {
     "$out/$arm.log"
 }
 failed=0
+if [[ ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
+  export KWFEX_COMPOSITE_DIR="$PWD/inputs/composite"
+  out=results/composite
+  for arm in stock thunk; do
+    run_arm "$arm" "$out" 0 || failed=1
+  done
+  node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/report.json"
+  node "$tools/verify_combined.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/combined.json"
+  exit "$failed"
+fi
 for arm in stock thunk; do
   run_arm "$arm" results 0 || failed=1
 done

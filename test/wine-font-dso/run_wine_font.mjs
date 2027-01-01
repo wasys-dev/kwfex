@@ -27,6 +27,19 @@ if (arm !== "stock" && arm !== "thunk") throw new Error("--arm must be stock or 
 const timingOption = process.env.KWFEX_WINE_GDI_TIMING ?? "";
 if (!["", "0", "1"].includes(timingOption)) throw new Error("KWFEX_WINE_GDI_TIMING must be 0 or 1");
 const timing = timingOption === "1";
+const compositeOption = process.env.KWFEX_FONT_COMPOSITE ?? "";
+if (!["", "0", "1"].includes(compositeOption)) throw new Error("KWFEX_FONT_COMPOSITE must be 0 or 1");
+const composite = compositeOption === "1" && !timing;
+const requireSameLoader = composite && arm === "thunk";
+let compositeDir;
+if (composite) {
+  if (!process.env.KWFEX_COMPOSITE_DIR) throw new Error("KWFEX_COMPOSITE_DIR is required for composite mode");
+  compositeDir = resolve(process.env.KWFEX_COMPOSITE_DIR);
+  for (const name of arm === "thunk" ? ["direct.so", "provider.so"] : ["direct.so"]) {
+    const st = statSync(join(compositeDir, name));
+    if (!st.isFile() || !st.size) throw new Error("invalid composite input: " + name);
+  }
+}
 const timeout = Number(options.get("timeout") ?? 360);
 if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 3600) throw new Error("invalid --timeout");
 const path = (key) => resolve(options.get(key));
@@ -43,6 +56,10 @@ mkdirSync(assets);
 copyFileSync(path("pe"), join(assets, "font_probe.exe"));
 copyFileSync(path("font"), join(assets, "DejaVuSans.ttf"));
 copyFileSync(path("dso"), join(assets, "libfreetype.so.6"));
+if (composite) {
+  copyFileSync(join(compositeDir, "direct.so"), join(assets, "direct.so"));
+  if (arm === "thunk") copyFileSync(join(compositeDir, "provider.so"), join(assets, "provider.so"));
+}
 const dsoHash = createHash("sha256").update(readFileSync(path("dso"))).digest("hex");
 const cp = spawnSync("cp", ["--reflink=auto", "--sparse=always",
   join(bundle, "components/wine-data.img"), data], { encoding: "utf8" });
@@ -153,6 +170,7 @@ function saveCmd(name, result) {
   writeFileSync(join(out, arm + "-" + name + "-stderr.log"), result.stderr.log());
 }
 
+let boundWin32u = false;
 try {
   const prep = await runCmd([
     "set -euo pipefail",
@@ -162,14 +180,26 @@ try {
     "fi",
     "test -x /opt/wine/wow64/bin/wine",
     "test -f /opt/wine/wow64/lib/wine/x86_64-unix/win32u.so",
+    ...(composite ? [
+      "mkdir -p /tmp/kwfex-wine-font-composite",
+      "cp /mnt/ft/direct.so /tmp/kwfex-wine-font-composite/win32u.so",
+      "chmod +x /tmp/kwfex-wine-font-composite/win32u.so",
+      ...(arm === "thunk" ? [
+        "cp /mnt/ft/provider.so /tmp/kwfex-wine-font-composite/provider.so",
+        "chmod +x /tmp/kwfex-wine-font-composite/provider.so",
+      ] : []),
+      "mount --bind /tmp/kwfex-wine-font-composite/win32u.so /opt/wine/wow64/lib/wine/x86_64-unix/win32u.so",
+    ] : []),
   ].join("\n"), "root", 90);
   saveCmd("prep", prep);
   if (prep.code !== 0) throw new Error("Wine preparation failed: " + prep.code + "\n" + prep.stderr.tail().slice(-8192));
+  boundWin32u = composite;
 
   const result = await runCmd([
     "set -euo pipefail",
     "export PATH=/opt/wine/wow64/bin:$PATH WINEARCH=win64 WINEPREFIX=/tmp/kwfex-wine-font-prefix",
     "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
+    ...(composite ? ["unset KWFEX_WINE_DIB_VTABLE_THUNK KWFEX_WINE_DIB_BLEND_PROVIDER KWFEX_WINE_KPF1_TWO_STRIDES"] : []),
     "d=/tmp/kwfex-wine-font-dso",
     "mkdir -p \"$d\"",
     "cp /mnt/ft/libfreetype.so.6 \"$d/libfreetype.so.6\"",
@@ -178,8 +208,10 @@ try {
     /* Scope the loader settings to Wine. The loader trace proves the chosen
      * DSO was actually loaded, rather than silently using a system copy. */
     "if env KWFEX_FT_SCOPED=1 LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=" +
-      (timing ? "-all" : "+font") + " wine /mnt/ft/font_probe.exe" +
-      (timing ? " --bench" : "") + "; then rc=0; else rc=$?; fi",
+      (timing ? "-all" : "+font") +
+      (composite && arm === "thunk" ? " KWFEX_WINE_DIB_VTABLE_THUNK=1 KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/kwfex-wine-font-composite/provider.so KWFEX_WINE_KPF1_TWO_STRIDES=1" : "") +
+      " wine /mnt/ft/font_probe.exe" + (timing ? " --bench" : composite ? " --composite" : "") +
+      "; then rc=0; else rc=$?; fi",
     "wineserver -k >/dev/null 2>&1 || true",
     "shopt -s nullglob",
     "found=0",
@@ -187,6 +219,29 @@ try {
     "  if grep -Fq \"calling init: $d/libfreetype.so.6\" \"$f\"; then found=1; break; fi",
     "done",
     "if [ \"$found\" != 1 ]; then echo 'KWFEX_WINE_FONT_DSO_NOT_LOADED' >&2; exit 90; fi",
+    ...(requireSameLoader ? [
+      "same_loader=0",
+      "for f in \"$d\"/loader.*; do",
+      "  [[ ${f##*/} =~ ^loader\\.[0-9]+$ ]] || continue",
+      /* Match complete paths at the end of each loader line, in the same
+       * PID's trace. The two libraries may be initialized in either order. */
+      "  if awk -v ft=\"calling init: $d/libfreetype.so.6\" -v provider='calling init: /tmp/kwfex-wine-font-composite/provider.so' '",
+      "    substr($0, length($0) - length(ft) + 1) == ft { f = 1 }",
+      "    substr($0, length($0) - length(provider) + 1) == provider { p = 1 }",
+      "    END { exit !(f && p) }' \"$f\"; then same_loader=1; break; fi",
+      "done",
+      "if [ \"$same_loader\" != 1 ]; then",
+      "  echo 'KWFEX_WINE_SAME_LOADER_MISSING' >&2",
+      "  for f in \"$d\"/loader.*; do",
+      "    [[ ${f##*/} =~ ^loader\\.[0-9]+$ ]] || continue",
+      "    echo \"loader trace: $f\" >&2",
+      "    grep -F \"calling init: $d/libfreetype.so.6\" \"$f\" >&2 || true",
+      "    grep -F 'calling init: /tmp/kwfex-wine-font-composite/provider.so' \"$f\" >&2 || true",
+      "  done",
+      "  exit 91",
+      "fi",
+      "echo 'KWFEX_WINE_SAME_LOADER_PROVED' >&2",
+    ] : []),
     "echo 'KWFEX_WINE_FONT_DSO_LOADED' >&2",
     "exit \"$rc\"",
   ].join("\n"), "user", timeout);
@@ -214,6 +269,11 @@ try {
   try { json = JSON.parse(match[1]); } catch { fail("invalid PE JSON"); }
   if (!json || typeof json !== "object" || Array.isArray(json) || !Object.keys(json).length)
     fail("empty or invalid PE result");
+  if (composite && (!/^[a-f0-9]{16}$/.test(json.blendHash ?? "") ||
+      !Number.isSafeInteger(json.blendInk) || json.blendInk <= 0))
+    fail("missing or invalid composite blend result");
+  if (requireSameLoader && !result.stderr.tail().includes("KWFEX_WINE_SAME_LOADER_PROVED"))
+    fail("missing same-process FreeType and provider loader proof");
   let timingLine;
   if (timing) {
     if (result.stdout.timings.length !== 1 || result.stderr.timings.length)
@@ -228,8 +288,17 @@ try {
       fail("empty or invalid GDI timing result");
   }
   console.log(line);
+  if (requireSameLoader) console.log("KWFEX_WINE_SAME_LOADER=1");
   if (timingLine) console.log(timingLine);
 } finally {
+  let unmountFailed = false;
+  if (boundWin32u) {
+    try {
+      const unmount = await runCmd("umount /opt/wine/wow64/lib/wine/x86_64-unix/win32u.so", "root", 30);
+      saveCmd("unmount", unmount);
+      unmountFailed = unmount.code !== 0;
+    } catch { unmountFailed = true; }
+  }
   let timer, exit;
   try {
     vm.write("\nsudo poweroff\n");
@@ -251,5 +320,6 @@ try {
     throw new Error("VM did not halt cleanly: " + JSON.stringify(exit));
   }
   rmSync(runDir, { recursive: true, force: true });
+  if (unmountFailed) throw new Error("failed to unmount composite win32u");
 }
 console.log("KWFEX_WINE_FONT_HALT arm=" + arm + " code=0");
