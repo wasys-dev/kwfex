@@ -50,7 +50,7 @@ static int capture_outline(FT_GlyphSlot slot, struct outline_copy *out)
 	if (o->n_points <= 0 || o->n_points > MAX_POINTS || o->n_contours <= 0 || o->n_contours > MAX_CONTOURS ||
 	    !o->points || !o->tags || !o->contours || slot->advance.x <= 0 || slot->advance.y) return 0;
 	for (int i = 0; i < o->n_contours; ++i)
-		if (o->contours[i] < 0 || o->contours[i] >= o->n_points ||
+		if ((unsigned)o->contours[i] >= (unsigned)o->n_points ||
 		    (i && o->contours[i] <= o->contours[i - 1])) return 0;
 	if (o->contours[o->n_contours - 1] != o->n_points - 1) return 0;
 	for (int i = 0; i < o->n_points; ++i) if (FT_CURVE_TAG(o->tags[i]) == 3) return 0;
