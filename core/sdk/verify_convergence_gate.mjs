@@ -145,6 +145,15 @@ if (manifest.provenance?.wine_kpf1?.digests?.wine_kpf1_core_up64_wasm) {
   );
   assert.equal(manifest.provenance.wine_kpf1.pixel_math_changes, 0, "wine pixel_math_changes must be 0");
 }
+if (manifest.provenance?.wine_dibdrv?.digests?.wine_dibdrv_core_w64_wasm) {
+  assert.equal(
+    manifest.provenance.wine_dibdrv.digests.wine_dibdrv_core_w64_wasm,
+    manifest.layers.wine_dibdrv_core_w64.sha256,
+    "wine_dibdrv provenance digest mismatch"
+  );
+  assert.equal(manifest.provenance.wine_dibdrv.compiled_tus, 6, "wine_dibdrv must compile 6/6 TUs");
+  assert.equal(manifest.provenance.wine_dibdrv.blocked_tus, 0, "wine_dibdrv must have 0 blocked TUs");
+}
 if (manifest.provenance?.freetype?.digests?.ft_core_up64_wasm) {
   assert.equal(
     manifest.provenance.freetype.digests.ft_core_up64_wasm,

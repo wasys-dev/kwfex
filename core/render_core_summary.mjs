@@ -20,6 +20,7 @@ const manifest = readJson("core-manifest.json");
 const simd = readJson("simd-loop-codegen-audit.json");
 const e2e = readJson("core-converge-e2e.json");
 const wine = readJson("wine-kpf1-core-test.json");
+const dibdrv = readJson("wine-dibdrv-e2e-test.json");
 const ft = readJson("ft-core-test.json");
 
 const lines = [];
@@ -50,6 +51,11 @@ if (e2e) {
 if (wine) {
   lines.push(
     `| \`core/wine-thunk\` (Wine 11.0 \`KPF1\`) | PASS | checks=${wine.checks}, calls=${wine.telemetry.calls}, fault_unwinds=${wine.telemetry.faultUnwinds}, staging=${wine.telemetry.pixelStagingBytes}, \`pixel_math_changes\`=${wine.provenance.pixel_math_changes} |`
+  );
+}
+if (dibdrv) {
+  lines.push(
+    `| \`core/wine-thunk\` (Wine 11.0 \`6/6 dibdrv\` \`KDF1->KPF1\`) | PASS | tus=6/6, checks=${dibdrv.checks}, kpf1_calls=${dibdrv.kpf1Calls}, trap_hits=${dibdrv.trapHits}, staging=${dibdrv.pixelStagingBytes} |`
   );
 }
 if (ft) {

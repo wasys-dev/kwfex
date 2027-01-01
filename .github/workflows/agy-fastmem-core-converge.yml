@@ -22,6 +22,18 @@ jobs:
       - name: Checkout kwfex
         uses: actions/checkout@v4
 
+      - name: Sparse-checkout pinned Wine 11.0 (db11d0fe) for 6/6 dibdrv TUs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26"
@@ -72,6 +84,7 @@ jobs:
           node --check core/fastmem-runtime/test_core_e2e.mjs
           node --check core/wine-thunk/resident_thunk_dispatcher.mjs
           node --check core/wine-thunk/test_wine_kpf1_core.mjs
+          node --check core/wine-thunk/test_wine_dibdrv_e2e.mjs
           node --check core/freetype-thunk/test_freetype_core.mjs
           node --check core/sdk/index.mjs
           node --check core/sdk/test_sdk_manifest.mjs
@@ -85,11 +98,12 @@ jobs:
           chmod +x core/build_all_core.sh \
                    core/guestva-llvm/build_pass.sh \
                    core/wine-thunk/build_upstream_wine_kpf1_core.sh \
+                   core/wine-thunk/build_upstream_wine_dibdrv_core.sh \
                    core/freetype-thunk/build_freetype_core.sh \
                    core/sdk/test_sdk_manifest.mjs \
                    core/sdk/verify_convergence_gate.mjs \
                    core/render_core_summary.mjs
-          core/build_all_core.sh "$OUT"
+          WINE_FULL_DIR="$PWD/vendor/wine" core/build_all_core.sh "$OUT"
           node core/sdk/test_sdk_manifest.mjs "$OUT" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
           node core/sdk/verify_convergence_gate.mjs "$OUT" core "$OUT/convergence-gate-report.json"
           node core/render_core_summary.mjs "$OUT"
@@ -111,6 +125,9 @@ jobs:
             ${{ runner.temp }}/core_converge_out/wine_kpf1/wine-kpf1-core-up64.wasm
             ${{ runner.temp }}/core_converge_out/wine_kpf1/wine-kpf1-core-provenance.json
             ${{ runner.temp }}/core_converge_out/wine-kpf1-core-test.json
+            ${{ runner.temp }}/core_converge_out/wine_dibdrv/wine-dibdrv-core-w64.wasm
+            ${{ runner.temp }}/core_converge_out/wine_dibdrv/wine-dibdrv-core-provenance.json
+            ${{ runner.temp }}/core_converge_out/wine-dibdrv-e2e-test.json
             ${{ runner.temp }}/core_converge_out/ft_core/ft_core_up64.wasm
             ${{ runner.temp }}/core_converge_out/ft_core/ft-core-provenance.json
             ${{ runner.temp }}/core_converge_out/ft-core-test.json

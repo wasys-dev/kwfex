@@ -59,6 +59,15 @@ node "${SCRIPT_DIR}/wine-thunk/test_wine_kpf1_core.mjs" \
   "$OUT/wine_kpf1/wine-kpf1-core-provenance.json" \
   "$OUT/wine-kpf1-core-test.json"
 
+# 3b. core/wine-thunk (verbatim Wine 11.0 6/6 dibdrv TUs -> KDF1 128B -> KPF1 192B)
+: "${WINE_FULL_DIR:?WINE_FULL_DIR required (pinned wine-mirror/wine@db11d0fe sparse checkout)}"
+"${SCRIPT_DIR}/wine-thunk/build_upstream_wine_dibdrv_core.sh" "$OUT/wine_dibdrv" "$WINE_FULL_DIR"
+node "${SCRIPT_DIR}/wine-thunk/test_wine_dibdrv_e2e.mjs" \
+  "$OUT/wine_dibdrv/wine-dibdrv-core-w64.wasm" \
+  "$OUT/wine_kpf1/wine-kpf1-core-up64.wasm" \
+  "$OUT/wine_dibdrv/wine-dibdrv-core-provenance.json" \
+  "$OUT/wine-dibdrv-e2e-test.json"
+
 # 4. core/freetype-thunk (real FreeType 2.13.3 -> LP64 wasm64)
 FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 "${SCRIPT_DIR}/freetype-thunk/build_freetype_core.sh" "$OUT/ft_core" "$FONT_TTF" 32
@@ -120,14 +129,16 @@ manifest = {
         "fastmem_e2e_up64": sha("e2e-up64.wasm"),
         "fastmem_e2e_up32": sha("e2e-up32.wasm"),
         "wine_kpf1_core_up64": sha("wine_kpf1/wine-kpf1-core-up64.wasm"),
+        "wine_dibdrv_core_w64": sha("wine_dibdrv/wine-dibdrv-core-w64.wasm"),
         "freetype_core_up64": sha("ft_core/ft_core_up64.wasm"),
     },
     "provenance": {
         "wine_kpf1": json.loads((out / "wine_kpf1/wine-kpf1-core-provenance.json").read_text()),
+        "wine_dibdrv": json.loads((out / "wine_dibdrv/wine-dibdrv-core-provenance.json").read_text()),
         "freetype": json.loads((out / "ft_core/ft-core-provenance.json").read_text()),
     },
 }
 (out / "core-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-print("AGY_CORE_MANIFEST_OK commit=" + commit[:12] + " layers=5 cross_pr_artifacts=0")
+print("AGY_CORE_MANIFEST_OK commit=" + commit[:12] + " layers=6 cross_pr_artifacts=0")
 PY
 (cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
