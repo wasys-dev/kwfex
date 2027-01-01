@@ -88,12 +88,19 @@ export function createMultiOpResidentDispatcher({
   moduleBytes,
   profile = "up64",
   preferSimd = true,
+  requireWriteProbe = false,
 }) {
   assert.ok(profile === "up32" || profile === "up64", `invalid profile: ${profile}`);
   const bytes = moduleBytes instanceof Uint8Array ? moduleBytes : new Uint8Array(moduleBytes);
   const moduleSha256 = createHash("sha256").update(bytes).digest("hex");
   const wasmModule = new WebAssembly.Module(bytes);
   const staticAttestation = attestC2V11Module(bytes, { profile, requireModeD: true });
+  // C1's no-store preflight must resolve write permission on a cold write TLB.
+  // The legacy read probe cannot resolve COW and deliberately returns -5.
+  if (requireWriteProbe) {
+    assert.ok(staticAttestation.hasCheckWriteImport,
+      "C1 live dispatch requires the write-probed Mode D ABI");
+  }
 
   let cachedInst = null;
   let cachedMemory = null;
@@ -114,6 +121,7 @@ export function createMultiOpResidentDispatcher({
   let layoutChecksPerformed = 0;
   let layoutChecksCached = 0;
   let hostDispatchCalls = 0;
+  let writeProbeCalls = 0;
   let pageSliceStatsSupported = false;
   const perOp = {};
   const perOpArr = [];
@@ -179,7 +187,10 @@ export function createMultiOpResidentDispatcher({
       tlb_valid: () => (validateBinding(currentActive) ? 1 : 0),
     };
     if (staticAttestation.hasCheckWriteImport) {
-      guestva.check_write = (va) => currentActive.kernel.kwfex_gva_check_write_v1(currentActive.cpu, u64(va), 1);
+      guestva.check_write = (va) => {
+        writeProbeCalls++;
+        return currentActive.kernel.kwfex_gva_check_write_v1(currentActive.cpu, u64(va), 1);
+      };
     }
     const inst = new WebAssembly.Instance(wasmModule, {
       kwfex_guestva: guestva,
@@ -326,6 +337,8 @@ export function createMultiOpResidentDispatcher({
       if (!fn || !(ex.memory instanceof WebAssembly.Memory)) {
         return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, requiredPageFault: false, returned: -1 };
       }
+      assert.equal(typeof ex.kwfex_guestva_fault_code, "function",
+        "C1 live dispatch requires the Wasm GuestVA fault signal");
       if (ex.memory.buffer !== cachedPrivBuf) {
         cachedPrivBuf = ex.memory.buffer;
         cachedPrivU8 = new Uint8Array(cachedPrivBuf);
@@ -351,7 +364,12 @@ export function createMultiOpResidentDispatcher({
         if (cachedCanBind) ex.kwfex_inline_unbind_tlb();
         st.wasmMs += performance.now() - t0;
       }
-      const status = cachedPrivDv.getInt32(statusOff, true);
+      let status = cachedPrivDv.getInt32(statusOff, true);
+      // An inline access can fail after the C entry has written its status.
+      // Never report that call as a commit, or retry it after possible stores.
+      const wasmFault = ex.kwfex_guestva_fault_code() >>> 0;
+      if (wasmFault !== 0) status = -wasmFault;
+      if (returned !== 0 && status === KWFEX_WINE_BLEND_OK) status = -1;
       if (cachedHasStats) {
         st.inlineReadHits += u64(ex.kwfex_inline_stats(0));
         st.inlineWriteHits += u64(ex.kwfex_inline_stats(1));
@@ -409,6 +427,7 @@ export function createMultiOpResidentDispatcher({
       residentInstanceReuses: residentReuses,
       hostOverhead: {
         hostDispatchCalls,
+        writeProbeCalls,
         layoutChecksPerformed,
         layoutChecksCached,
       },
@@ -424,6 +443,7 @@ export function createMultiOpResidentDispatcher({
     layoutChecksPerformed = 0;
     layoutChecksCached = 0;
     hostDispatchCalls = 0;
+    writeProbeCalls = 0;
     for (const k of Object.keys(perOp)) delete perOp[k];
     perOpArr.length = 0;
   }

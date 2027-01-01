@@ -61,6 +61,7 @@ const disp = createMultiOpResidentDispatcher({
   moduleBytes: readFileSync(resolve(moduleDir, wasmFile)),
   profile,
   preferSimd: true,
+  requireWriteProbe: isUpstreamC1,
 });
 
 const trace = {
@@ -425,18 +426,22 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       trace.totalDispatchMs += performance.now() - t0;
       return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
     }
-    if (r.status === -5 || r.status === -6 || r.status === -1) {
+    if ((isUpstreamC1 && r.status < 0) || r.status === -5 || r.status === -6 || r.status === -1) {
       let faultRect = -1;
       let faultVa = "0x0";
       let faultAccess = "write";
-      if (req.numRects > 1) {
+      // C1's write-probed Wasm has already asked the kernel to resolve each
+      // required access. Do not probe or replay after dispatch: an inline
+      // failure may have occurred after a store. Only the kernel's genuine
+      // page-fault record may request a same-RIP restart.
+      if (!isUpstreamC1 && req.numRects > 1) {
         const pf = preflightAllRects(kernel, memory, cpu, req, rdv);
         if (!pf.ok) {
           faultRect = pf.faultRect;
           faultVa = pf.faultVa;
           faultAccess = pf.faultAccess;
         }
-      } else {
+      } else if (!isUpstreamC1) {
         triggerCowFaultForRects(kernel, cpu, req, rdv);
         faultRect = 0;
         faultVa = `0x${u64(kernel.kwfex_gva_last_fault_addr_v1()).toString(16)}`;
