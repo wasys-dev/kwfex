@@ -560,6 +560,12 @@ jobs:
             .liveFreetypeSharedObjectEvidence.c2LiveLinux.classification == "published_view_with_guest_bitmap_backfill" and
             .liveFreetypeSharedObjectEvidence.c2LiveLinux.transparentSharedObjectStatus == "pending_producer_slot_bitmap_zero_backfill" and
             .liveFreetypeSharedObjectEvidence.c2LiveLinux.realBitmapHashVerified == true and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.moduleSha256 == "5dc78ff3238084a65dcf12b90752c124ac5bb9ab322e689192ff2e6ad7b1f91a" and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.moduleSha256Evidence == "pinned_producer_action_assertion" and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.source.z3Head == "907d8cddd7c3fc594e63922b7457feecca211f2c" and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.source.z3Run == "53086766764" and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.source.z3ArtifactId == "18380098894" and
+            .liveFreetypeSharedObjectEvidence.c2LiveLinux.source.z3ArtifactSha256 == "bfc9a6da591819cde3b6a89cc13aa27b72b5f7905d528ff33cd45b01ad427cf8" and
             .liveFreetypeSharedObjectEvidence.c2LiveLinux.guest.bitmapMetaProjected == true and
             .liveFreetypeSharedObjectEvidence.c2LiveLinux.guest.bitmapBytes == 506 and
             .liveFreetypeSharedObjectEvidence.c2LiveLinux.guest.bitmapSha256 == "e2346683401920096fb0eb78b48e01dd895b56ed1815a4089db85ecae12a8bb7" and
