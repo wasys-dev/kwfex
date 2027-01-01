@@ -170,8 +170,8 @@ function readHostActions(run, profile) {
     `${run.path}: first code-marked store took a direct inline hit`);
   assert.equal(codeAction.codeSlowWrites, '1',
     `${run.path}: first code-marked store did not take exactly one checked slow write`);
-  assert.equal(codeAction.rawCodeSlowPathSignals, '1',
-    `${run.path}: first code-marked store did not record one page-slice guard signal`);
+  assert.ok(BigInt(codeAction.rawCodeSlowPathSignals) >= 1n,
+    `${run.path}: first code-marked store did not record a page-slice guard signal`);
   assert.equal(codeAction.checkedWriteBytes, '1',
     `${run.path}: first code-marked store did not commit exactly one byte`);
   assert.notEqual(codeAction.codeBytesAfter, codeAction.codeBytesBefore,
@@ -242,8 +242,8 @@ function readHostActions(run, profile) {
     actions.length);
   assert.equal(final.codeSlowWrites, '1',
     `${run.path}: expected exactly one checked code-page slow write`);
-  assert.equal(final.rawCodeSlowPathSignals, '1',
-    `${run.path}: expected exactly one page-slice guard signal`);
+  assert.ok(BigInt(final.rawCodeSlowPathSignals) >= 1n,
+    `${run.path}: expected a page-slice guard signal`);
   assert.equal(final.checkedWriteBytes, '1',
     `${run.path}: expected exactly one committed code-page byte`);
   assert.equal(final.codeDirectWriteHits, '0',

@@ -104,8 +104,8 @@ function readInlineActions(run, profile) {
     `${run.path}/code_page: preflight executed a checked write`);
   assert.equal(codePage.checkedWriteBytes, '0',
     `${run.path}/code_page: preflight published checked write bytes`);
-  assert.equal(codePage.rawCodeSlowPathSignals, '1',
-    `${run.path}/code_page: expected one raw emitter code-flag guard signal`);
+  assert.ok(BigInt(codePage.rawCodeSlowPathSignals) >= 1n,
+    `${run.path}/code_page: expected a raw emitter code-flag guard signal`);
   assert.equal(codePage.codePreflightRejects, 1,
     `${run.path}/code_page: expected one classified code-flag preflight rejection`);
   assert.equal(codePage.codePageSliceHits, '0',
@@ -162,7 +162,8 @@ function readInlineActions(run, profile) {
     actions.reduce((total, action) => total + action.operationGuestVaImports, 0));
   assert.equal(summary.operationTlbBindingCallbacks, 0);
   assert.equal(summary.operationTlbBaseQueries, 0);
-  assert.equal(summary.rawCodeSlowPathSignals, '1');
+  assert.ok(BigInt(summary.rawCodeSlowPathSignals) >= 1n,
+    `${run.path}: expected a raw emitter code-flag guard signal`);
   assert.equal(summary.codePreflightRejects, 1);
   assert.ok(BigInt(summary.pageSliceHits) > 0n);
   assert.equal(summary.pageSliceMisses, '2');

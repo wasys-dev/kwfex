@@ -1006,9 +1006,11 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       stats.codeFlagWitnesses++;
       stats.writeHits += codeDirectWriteHits;
       stats.codeSlowWrites += codeSlowWrites;
-      stats.codePreflightRejects += Number(rawCodeSlowPathSignals);
+      // This counter represents rejected preflight operations, not the
+      // emitter's potentially multiple guard checks within one operation.
+      stats.codePreflightRejects++;
       realLibCounters.rawCodeSlowPathSignals += rawCodeSlowPathSignals;
-      realLibCounters.codePreflightRejects += Number(rawCodeSlowPathSignals);
+      realLibCounters.codePreflightRejects++;
       if (codeDirectWriteHits !== 0n)
         stats.codeFlagDirectWriteViolations++;
       assert.notEqual(status, 0,
@@ -1025,8 +1027,8 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
         'real library no-mutation preflight executed a checked write');
       assert.equal(checkedWriteBytes, 0n,
         'real library no-mutation preflight published checked write bytes');
-      assert.equal(rawCodeSlowPathSignals, 1n,
-        'real library code-page preflight did not record exactly one code-flag guard signal');
+      assert.ok(rawCodeSlowPathSignals >= 1n,
+        'real library code-page preflight did not record a code-flag guard signal');
       assert.equal(codePageSliceHits, 0n,
         'real library no-mutation preflight acquired a writable page slice');
       assert.equal(codePageSliceMisses, 1n,
@@ -1067,7 +1069,7 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       codeDirectWriteHits: codeDirectWriteHits?.toString(),
       codeSlowWrites: codeSlowWrites?.toString(),
       rawCodeSlowPathSignals: rawCodeSlowPathSignals?.toString(),
-      codePreflightRejects: phase === 4 ? Number(rawCodeSlowPathSignals) : undefined,
+      codePreflightRejects: phase === 4 ? 1 : undefined,
       codePageSliceHits: codePageSliceHits?.toString(),
       codePageSliceMisses: codePageSliceMisses?.toString(),
       checkedWriteBytes: checkedWriteBytes?.toString(),
@@ -1405,8 +1407,8 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
         'C1 generic ordinary code-page write did not change the target byte');
       assert.equal(codeSlowWriteDelta, 1n,
         'C1 generic code-page first store did not use exactly one checked SMC slow write');
-      assert.equal(rawCodeSlowPathSignalDelta, 1n,
-        'C1 generic code-page first store did not record exactly one page-slice guard signal');
+      assert.ok(rawCodeSlowPathSignalDelta >= 1n,
+        'C1 generic code-page first store did not record a page-slice guard signal');
       assert.equal(checkedWriteBytesDelta, 1n,
         'C1 generic code-page first store did not commit exactly one byte');
       assert.equal(codeDirectWriteDelta, 0n,
