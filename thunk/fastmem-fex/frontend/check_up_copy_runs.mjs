@@ -186,6 +186,60 @@ for (const reverse of [0, 1]) {
     `large scroll reverse=${reverse}: bounded copies`);
 }
 
+// A guest-contiguous DIB can have no adjacent backing pages at all. Use a
+// permutation of all 64 pages, so a 252x252 scroll needs more than 32 slice
+// pairs even though its guest extent is within the 256 KiB limit.
+const scatteredPages = Array.from({ length: 64 }, (_, i) => 72 + (i * 17) % 64);
+assert.equal(new Set(scatteredPages).size, 64);
+assert.ok(scatteredPages.every((p, i) => !i || Math.abs(p - scatteredPages[i - 1]) !== 1));
+function scatterBigSurface() { mapPages(BIG_SURFACE, scatteredPages); }
+
+function checkPreflightPages(kind, first, stride, rowBytes, height, label) {
+  // No returned slice can cross a guest page in this fixture. Require a
+  // permission probe for every page containing any part of a logical row.
+  const probed = new Set(calls.filter(c => c.kind === kind).map(c => c.va / PAGE64));
+  for (let y = 0; y < height; ++y) {
+    const start = first + BigInt(y * stride), end = start + BigInt(rowBytes - 1);
+    for (let page = start / PAGE64; page <= end / PAGE64; ++page)
+      assert.ok(probed.has(page), `${label}: ${kind} page ${page.toString(16)} not probed`);
+  }
+}
+
+for (const reverse of [0, 1]) {
+  const dst = BIG_SURFACE + (reverse ? bigOffset : 0n);
+  const src = BIG_SURFACE + (reverse ? 0n : bigOffset);
+  const label = `scattered scroll reverse=${reverse}`;
+  reset();
+  scatterBigSurface();
+  const expected = expectedCopy(dst, src, 1024, 1008, 252);
+  assert.equal(run(dst, src, 1024, 1008, 252, reverse), 1, label);
+  checkBytes(expected, label); // Includes row padding, edges and unrelated backing.
+  const firstCopy = calls.findIndex(c => c.kind === "copy");
+  assert.ok(firstCopy > 0 && calls.slice(firstCopy).every(c => c.kind === "copy"),
+    `${label}: all permission probes must precede stores`);
+  for (const kind of ["read", "write"]) {
+    const probes = calls.filter(c => c.kind === kind);
+    assert.ok(probes.length > 32 && probes.every(c => c.maxBytes <= 65536),
+      `${label}: expected more than 32 bounded ${kind} slices`);
+  }
+  checkPreflightPages("read", src, 1024, 1008, 252, label);
+  checkPreflightPages("write", dst, 1024, 1008, 252, label);
+  assert.ok(calls.filter(c => c.kind === "copy").every(c => c.length <= 65536),
+    `${label}: bounded copies`);
+
+  // The planner probes in ascending guest address order in both copy
+  // directions. A fault on the final destination page must leave every byte
+  // untouched, including rows covered by earlier successful grants.
+  const lastDstPage = (dst + 251n * 1024n + 1007n) & ~(PAGE64 - 1n);
+  noWrite(`${label} final protected page`, () => {
+    scatterBigSurface();
+    pages.get(lastDstPage).write = -6;
+  }, [dst, src, 1024, 1008, 252, reverse], -6);
+  assert.ok(calls.some(c => c.kind === "write" && (c.va & ~(PAGE64 - 1n)) === lastDstPage) &&
+    calls.some(c => c.kind === "write" && c.va < lastDstPage),
+  `${label}: fault must follow earlier destination probes`);
+}
+
 function noWrite(label, setup, args, expectedStatus) {
   reset();
   setup();
@@ -220,4 +274,4 @@ for (const reverse of [0, 1]) for (const fault of [-5, -6]) {
 noWrite("extent exceeds 256 KiB", () => {}, [BIG_SURFACE + 1024n, BIG_SURFACE, 1024, 1024, 257, 1], 0);
 assert.equal(calls.length, 0, "oversized requests must be declined before probing");
 
-console.log("UP_COPY_RUNS=PASS overlap=6 large_scroll=2 contiguous_probe_pairs=1 late_faults=8 crossing_row=declined oversized=declined");
+console.log("UP_COPY_RUNS=PASS overlap=6 large_scroll=2 scattered_scroll=2 scattered_late_faults=2 contiguous_probe_pairs=1 late_faults=8 crossing_row=declined oversized=declined");

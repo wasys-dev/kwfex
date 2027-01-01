@@ -11,7 +11,11 @@ extern int32_t __kwfex_auto_page_slice_write_span(uint64_t, int32_t, uint32_t)
 extern void __kwfex_backing_raw_copy_b2b(uint64_t, uint64_t, int32_t)
     __attribute__((import_module("kwfex_backing_raw"), import_name("copy_b2b")));
 
-enum { MAX_RUNS = 32, MAX_SLICE_SPAN = 65536, MAX_EXTENT = 262144 };
+// Each plane can cross at most 64 page boundaries in a 256 KiB span.
+// Either plane can cause a split, including at different row offsets.
+// Arbitrarily shorter grants still hit the pre-store bailout below.
+enum { MAX_SLICE_SPAN = 65536, MAX_EXTENT = 262144,
+       MAX_RUNS = 1 + 2 * (MAX_EXTENT / 4096) };
 typedef struct {
   uint64_t dst, src;
   uint32_t rows;
@@ -48,7 +52,8 @@ int32_t kwfex_up_try_copy_runs(uint64_t dst, uint64_t src, int32_t stride,
   // With step <= 4096 and nonempty rows, every guest page between the
   // first and last row contains pixels. Slice requests cannot cross a
   // page containing only padding; the copy itself never writes padding.
-  // Each run is at most 64 KiB; the full plan is limited to 32 runs.
+  // Each run is at most 64 KiB. Keep the plan within a 4 KiB stack budget.
+  _Static_assert(sizeof(copy_run) * MAX_RUNS <= 4096, "copy plan stack budget");
   copy_run runs[MAX_RUNS];
   uint32_t nr = 0, done = 0;
   while (done < count) {

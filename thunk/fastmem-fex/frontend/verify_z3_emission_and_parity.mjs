@@ -1013,6 +1013,13 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
     assert.deepEqual(candidate.firstFault, base.firstFault, `${label}: fault differs`);
     same(base.output, expected, `${label}: baseline differs from snapshot`);
     same(candidate.output, expected, `${label}: copy-runs differs from snapshot`);
+    if (!contiguous && test.wide && !test.fault) {
+      // A plan that exhausts its capacity and replays the checked per-row
+      // loop still beats the baseline on preflight alone. Exclude that case.
+      ensure(candidate.sliceHits > 0 && candidate.sliceHits < 2 * rows,
+             `${label}: fragmented plan replayed per-row copies, slices=${candidate.sliceHits}`);
+      console.log(`KWFEX_C1_FRAGMENTED_COPY width=${width} case=${test.name} baseline=${base.sliceHits} candidate=${candidate.sliceHits}`);
+    }
     if (contiguous && !test.fault && !test.separate) {
       // The original copy acquires slices per row; the run helper batches
       // them. These counters establish path entry, not a timing result.
