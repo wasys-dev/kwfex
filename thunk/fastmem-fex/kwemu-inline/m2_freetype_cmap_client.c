@@ -4,6 +4,8 @@
 #include FT_FREETYPE_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_TRUETYPE_TAGS_H
+#include FT_TRUETYPE_IDS_H
+#include FT_SFNT_NAMES_H
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +82,77 @@ static int read_sfnt(FT_Face face, FT_ULong tag, FT_Long offset, FT_Byte *buf,
 static void hash_bytes(uint64_t *hash, const FT_Byte *p, size_t n)
 {
 	for (size_t i = 0; i < n; ++i) *hash = mix(*hash, p[i]);
+}
+
+struct name_snapshot {
+	FT_SfntName name;
+	const FT_Byte *original;
+	FT_Byte *copy;
+};
+
+static int windows_family(const FT_SfntName *name)
+{
+	static const char family[] = "DejaVu Sans";
+	if (name->platform_id != TT_PLATFORM_MICROSOFT || name->name_id != TT_NAME_ID_FONT_FAMILY ||
+	    (name->encoding_id != TT_MS_ID_UNICODE_CS && name->encoding_id != TT_MS_ID_UCS_4) ||
+	    name->string_len != 2 * (sizeof(family) - 1)) return 0;
+	for (size_t i = 0; i < sizeof(family) - 1; ++i)
+		if (name->string[2 * i] || name->string[2 * i + 1] != (FT_Byte)family[i]) return 0;
+	return 1;
+}
+
+static int names_unchanged(const struct name_snapshot *names, FT_UInt count)
+{
+	for (FT_UInt i = 0; i < count; ++i)
+		if (names[i].name.string != names[i].original ||
+		    memcmp(names[i].original, names[i].copy, names[i].name.string_len)) return 0;
+	return 1;
+}
+
+static int check_names(FT_Face face, FT_UInt *name_count, size_t *bytes, uint64_t *hash)
+{
+	FT_GlyphSlot slot = face->glyph;
+	FT_Size size = face->size;
+	if (!slot || !size) return 0;
+	FT_UInt previous_glyph = slot->glyph_index;
+	FT_UInt count = FT_Get_Sfnt_Name_Count(face);
+	if (!count || count > 1024) return 0;
+	struct name_snapshot *names = calloc(count, sizeof(*names));
+	if (!names) return 0;
+	int ok = 0, family = 0;
+	for (FT_UInt i = 0; i < count; ++i) {
+		FT_SfntName *name = &names[i].name;
+		if (FT_Get_Sfnt_Name(face, i, name) || !name->string || !name->string_len ||
+		    name->string_len > 65535 || *bytes > 1048576 - name->string_len) goto done;
+		names[i].original = name->string;
+		names[i].copy = malloc(name->string_len);
+		if (!names[i].copy) goto done;
+		memcpy(names[i].copy, name->string, name->string_len);
+		*bytes += name->string_len;
+		family |= windows_family(name);
+		*hash = mix(mix(mix(mix(mix(*hash, name->platform_id), name->encoding_id),
+				    name->language_id), name->name_id), name->string_len);
+		hash_bytes(hash, name->string, name->string_len);
+	}
+	if (!family || !names_unchanged(names, count) || face->glyph != slot || face->size != size ||
+	    FT_Load_Char(face, 'A', FT_LOAD_RENDER) || face->glyph != slot || face->size != size ||
+	    !slot->glyph_index || slot->glyph_index == previous_glyph || !slot->bitmap.buffer ||
+	    !slot->bitmap.width || !slot->bitmap.rows || !names_unchanged(names, count)) goto done;
+	/* Re-read after replacing the glyph slot. A retained name must remain
+	 * face-owned and accessible without another host request. */
+	if (FT_Get_Sfnt_Name_Count(face) != count) goto done;
+	for (FT_UInt i = 0; i < count; ++i) {
+		FT_SfntName again;
+		if (FT_Get_Sfnt_Name(face, i, &again) || again.string != names[i].original ||
+		    again.string_len != names[i].name.string_len ||
+		    memcmp(again.string, names[i].copy, again.string_len)) goto done;
+	}
+	*name_count = count;
+	ok = 1;
+done:
+	for (FT_UInt i = 0; i < count; ++i) free(names[i].copy);
+	free(names);
+	return ok;
 }
 
 static int check_sfnt(FT_Face face, size_t *bytes, unsigned *info_calls, uint64_t *hash)
@@ -177,8 +250,8 @@ int main(void)
 	FT_Library lib;
 	FT_Face face = NULL;
 	FT_UInt glyph = 0;
-	unsigned entries = 0, ink = 0, switched_entries = 0, info_calls = 0;
-	size_t sfnt_bytes = 0;
+	unsigned entries = 0, ink = 0, switched_entries = 0, info_calls = 0, name_count = 0;
+	size_t sfnt_bytes = 0, name_bytes = 0;
 	int selected_index = -1;
 	uint64_t hash = UINT64_C(14695981039346656037);
 	uint64_t switched_hash = UINT64_C(14695981039346656037);
@@ -218,13 +291,16 @@ int main(void)
 			ink += pixel != 0;
 			hash = mix(hash, pixel);
 		}
-	if (ink && check_sfnt(face, &sfnt_bytes, &info_calls, &hash)) rc = 0;
+	if (ink && check_sfnt(face, &sfnt_bytes, &info_calls, &hash) &&
+	    check_names(face, &name_count, &name_bytes, &hash)) rc = 0;
 done:
 	if (face && FT_Done_Face(face)) rc = 1;
 	if (FT_Done_FreeType(lib)) rc = 1;
 	if (rc) fprintf(stderr, "KWFEX_FT_DSO_ERROR entries=%u ink=%u\n", entries, ink);
 	else printf("KWFEX_FT_DSO {\"entries\":%u,\"hash\":\"%016" PRIx64 "\",\"ink\":%u,"
-		    "\"switchedEntries\":%u,\"selectedIndex\":%d,\"sfntBytes\":%zu,\"sfntInfoCalls\":%u}\n",
-		    entries, hash, ink, switched_entries, selected_index, sfnt_bytes, info_calls);
+		    "\"switchedEntries\":%u,\"selectedIndex\":%d,\"sfntBytes\":%zu,\"sfntInfoCalls\":%u,"
+		    "\"sfntNameCount\":%u,\"sfntNameBytes\":%zu}\n",
+		    entries, hash, ink, switched_entries, selected_index, sfnt_bytes, info_calls,
+		    name_count, name_bytes);
 	return rc;
 }

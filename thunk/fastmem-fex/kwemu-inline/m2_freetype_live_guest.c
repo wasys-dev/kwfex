@@ -4,6 +4,7 @@
 #include FT_FREETYPE_H
 #ifdef M2_FT_FILE_CLIENT
 #include FT_TRUETYPE_TABLES_H
+#include FT_SFNT_NAMES_H
 #endif
 
 #include "contract.h"
@@ -94,6 +95,7 @@ enum {
 	M2_FT_CHANGE_CHARMAP = 21,
 	M2_FT_LOAD_SFNT_TABLE = 22,
 	M2_FT_SFNT_TABLE_INFO = 23,
+	M2_FT_SFNT_NAME = 24,
 #endif
 };
 
@@ -183,9 +185,12 @@ static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 	struct kwfex_ft_call_v1 envelope = {0};
 	struct kwfex_ft_copy_args_v1 args = {0};
 #ifdef M2_FT_FILE_CLIENT
-	if (request->op == M2_FT_LOAD_SFNT_TABLE || request->op == M2_FT_SFNT_TABLE_INFO) {
+	if (request->op == M2_FT_LOAD_SFNT_TABLE || request->op == M2_FT_SFNT_TABLE_INFO ||
+	    request->op == M2_FT_SFNT_NAME) {
 		const uintptr_t out = (uintptr_t)request->out_handle_va;
-		const uint64_t size = request->op == M2_FT_SFNT_TABLE_INFO ? 16u :
+		const uint64_t size = request->op == M2_FT_SFNT_NAME ?
+			(request->pixel_size ? 16u : 16u + 65535u) :
+			request->op == M2_FT_SFNT_TABLE_INFO ? 16u :
 			(request->font_size ? request->font_size : sizeof(uint64_t));
 		if (sfnt_spans_overlap(out, size, (uintptr_t)request, sizeof(*request)) ||
 		    sfnt_spans_overlap(out, size, (uintptr_t)&envelope, sizeof(envelope)) ||
@@ -1082,6 +1087,22 @@ static FT_Error m2_x86_transport_load_glyph(void *opaque, FT_Face face,
 }
 
 #if M2_FT_BENCH_THUNK || defined(M2_FT_FILE_CLIENT)
+#ifdef M2_FT_FILE_CLIENT
+enum { M2_SFNT_NAME_MAX = 65535, M2_SFNT_NAME_HEADER = 16 };
+
+struct m2_sfnt_name_entry {
+	FT_SfntName name;
+	FT_Byte bytes[];
+};
+
+struct m2_sfnt_names {
+	struct m2_sfnt_name_entry **entries;
+	uintptr_t low;
+	uintptr_t high;
+	FT_UInt count;
+	int count_known;
+};
+#endif
 /* Standard lifecycle adapter. The public face lives in its own Linux arena;
  * the library, handles and binding are private and never published. Calls
  * and lifetime changes are serialized by the caller, as with the bindings. */
@@ -1093,6 +1114,7 @@ struct m2_x86_owned_face {
 	int bound;
 #ifdef M2_FT_FILE_CLIENT
 	uint64_t font_bytes;
+	struct m2_sfnt_names names;
 #endif
 	struct m2_x86_owned_face *next;
 };
@@ -1408,6 +1430,18 @@ static int valid_sfnt_output(const void *output, uint64_t size)
 							 r->points_bytes + r->tags_bytes + r->contours_bytes)) ||
 			    (r->face_data && sfnt_spans_overlap(address, size, (uintptr_t)r->face_data, face_bytes)))
 				return 0;
+			const struct m2_sfnt_names *names = &it->names;
+			if (names->entries && sfnt_spans_overlap(address, size, (uintptr_t)names->entries,
+							       (uint64_t)names->count * sizeof(*names->entries)))
+				return 0;
+			if (names->entries && sfnt_spans_overlap(address, size, names->low, names->high - names->low)) {
+				for (FT_UInt i = 0; i < names->count; ++i) {
+					const struct m2_sfnt_name_entry *entry = names->entries[i];
+					if (entry && sfnt_spans_overlap(address, size, (uintptr_t)entry,
+								       sizeof(*entry) + entry->name.string_len))
+						return 0;
+				}
+			}
 		}
 	}
 	return 1;
@@ -1481,6 +1515,138 @@ static uint64_t sfnt_read_le64(const uint8_t *bytes)
 	for (unsigned i = 0; i < 8; ++i)
 		value |= (uint64_t)bytes[i] << (8u * i);
 	return value;
+}
+
+static uint16_t sfnt_read_le16(const uint8_t *bytes)
+{
+	return (uint16_t)((uint16_t)bytes[0] | (uint16_t)((uint16_t)bytes[1] << 8));
+}
+
+static uint32_t sfnt_read_le32(const uint8_t *bytes)
+{
+	return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+		((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
+
+static FT_Error sfnt_name_request(struct m2_x86_owned_face *owned, FT_UInt index,
+				  int count_only, void *output)
+{
+	const struct m2_x86_transport *ctx = &owned->transport;
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_SFNT_NAME, &owned->status);
+	request.face_handle = ctx->handle;
+	request.pixel_size = count_only ? 1u : 0u;
+	request.char_code = index;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_handle_va = (uint64_t)(uintptr_t)output;
+	owned->status = UINT32_MAX;
+	const uint32_t transport = m2_transport(&request, 0);
+	const int32_t status = (int32_t)owned->status;
+	if (transport || status < 0)
+		return FT_Err_Invalid_Stream_Operation;
+	return (FT_Error)status;
+}
+
+static FT_Error ensure_sfnt_name_count(struct m2_x86_owned_face *owned)
+{
+	struct m2_sfnt_names *names = &owned->names;
+	if (names->count_known)
+		return 0;
+	_Alignas(uint64_t) uint8_t header[M2_SFNT_NAME_HEADER];
+	memset(header, 0xff, sizeof(header));
+	FT_Error error = sfnt_name_request(owned, 0, 1, header);
+	if (error)
+		return error;
+	for (unsigned i = 0; i < 12; ++i)
+		if (header[i])
+			return FT_Err_Invalid_Stream_Operation;
+	const uint32_t count = sfnt_read_le32(header + 12);
+	if (count > M2_SFNT_NAME_MAX)
+		return FT_Err_Invalid_Stream_Operation;
+	names->count = count;
+	names->count_known = 1;
+	return 0;
+}
+
+FT_UInt FT_Get_Sfnt_Name_Count(FT_Face face)
+{
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (!owned || !valid_file_client_face(owned) || !valid_charmap_identity(&owned->transport) ||
+	    ensure_sfnt_name_count(owned))
+		return 0;
+	return owned->names.count;
+}
+
+FT_Error FT_Get_Sfnt_Name(FT_Face face, FT_UInt index, FT_SfntName *name)
+{
+	_Static_assert(sizeof(FT_UShort) == 2 && sizeof(FT_UInt) == 4, "KFT1 SFNT name ABI");
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (!owned || !valid_file_client_face(owned) || !valid_charmap_identity(&owned->transport) ||
+	    !name || (uintptr_t)name % _Alignof(FT_SfntName) ||
+	    !valid_sfnt_output(name, sizeof(*name)) || index >= M2_SFNT_NAME_MAX)
+		return FT_Err_Invalid_Argument;
+	FT_Error error = ensure_sfnt_name_count(owned);
+	if (error)
+		return error;
+	struct m2_sfnt_names *names = &owned->names;
+	if (index >= names->count)
+		return FT_Err_Invalid_Argument;
+	if (!names->entries) {
+		names->entries = calloc(names->count, sizeof(*names->entries));
+		if (!names->entries)
+			return FT_Err_Out_Of_Memory;
+	}
+	struct m2_sfnt_name_entry *entry = names->entries[index];
+	if (!entry) {
+		/* The transport writes a header and exactly string_len bytes. The
+		 * large staging allocation is released on every path. */
+		uint8_t *raw = malloc(M2_SFNT_NAME_HEADER + M2_SFNT_NAME_MAX);
+		if (!raw)
+			return FT_Err_Out_Of_Memory;
+		memset(raw, 0xff, M2_SFNT_NAME_HEADER);
+		error = sfnt_name_request(owned, index, 0, raw);
+		if (error) {
+			free(raw);
+			return error;
+		}
+		const uint32_t bytes = sfnt_read_le32(raw + 8);
+		if (bytes > M2_SFNT_NAME_MAX || sfnt_read_le32(raw + 12) != names->count) {
+			free(raw);
+			return FT_Err_Invalid_Stream_Operation;
+		}
+		entry = calloc(1, sizeof(*entry) + bytes);
+		if (!entry) {
+			free(raw);
+			return FT_Err_Out_Of_Memory;
+		}
+		entry->name.platform_id = sfnt_read_le16(raw);
+		entry->name.encoding_id = sfnt_read_le16(raw + 2);
+		entry->name.language_id = sfnt_read_le16(raw + 4);
+		entry->name.name_id = sfnt_read_le16(raw + 6);
+		entry->name.string_len = bytes;
+		entry->name.string = bytes ? entry->bytes : NULL;
+		if (bytes)
+			memcpy(entry->bytes, raw + M2_SFNT_NAME_HEADER, bytes);
+		free(raw);
+		const uintptr_t low = (uintptr_t)entry, high = low + sizeof(*entry) + bytes;
+		if (!names->low || low < names->low)
+			names->low = low;
+		if (high > names->high)
+			names->high = high;
+		names->entries[index] = entry;
+	}
+	*name = entry->name;
+	return 0;
+}
+
+static void free_sfnt_names(struct m2_sfnt_names *names)
+{
+	if (names->entries) {
+		for (FT_UInt i = 0; i < names->count; ++i)
+			free(names->entries[i]);
+		free(names->entries);
+	}
+	*names = (struct m2_sfnt_names){0};
 }
 
 FT_Error FT_Sfnt_Table_Info(FT_Face face, FT_UInt table_index, FT_ULong *tag, FT_ULong *length)
@@ -1721,6 +1887,7 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 	FT_Error error = owned->bound ? m2_x86_ft_unbind(&owned->binding) : 0;
 	*link = owned->next;
 #ifdef M2_FT_FILE_CLIENT
+	free_sfnt_names(&owned->names);
 	if (file_face)
 		m2_ft_file_release(file_face);
 #endif

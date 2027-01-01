@@ -77,6 +77,7 @@ done
 api=(FT_Init_FreeType FT_Done_FreeType FT_New_Face FT_New_Memory_Face FT_Done_Face \
      FT_Set_Pixel_Sizes FT_Set_Char_Size FT_Set_Transform FT_Get_Char_Index \
      FT_Set_Charmap FT_Select_Charmap FT_Get_First_Char FT_Get_Next_Char FT_Load_Sfnt_Table FT_Sfnt_Table_Info \
+     FT_Get_Sfnt_Name_Count FT_Get_Sfnt_Name \
      FT_Load_Char FT_Load_Glyph FT_Render_Glyph FT_Get_Kerning)
 stock_exports=$(exports "$out/stock/libfreetype.so.6")
 for sym in "${api[@]}" FT_Library_Version FT_Outline_Check; do
