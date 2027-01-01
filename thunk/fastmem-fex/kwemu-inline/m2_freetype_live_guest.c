@@ -870,7 +870,11 @@ static FT_Error m2_x86_transport_set_size(void *opaque, FT_Face face,
 	const FT_Bitmap *bitmap = &ctx->slot->bitmap;
 	const int64_t pitch = bitmap->pitch;
 	const uint64_t stride = (uint64_t)(pitch < 0 ? -pitch : pitch);
-	const uint64_t bytes = (uint64_t)bitmap->rows * stride;
+	/* Loading an outline presets bitmap geometry for a future render.
+	 * Until that render the slot owns no pixels to snapshot. The complete
+	 * slot, including its preset geometry, is still checked below. */
+	const int preset = ctx->slot->format == FT_GLYPH_FORMAT_OUTLINE && !bitmap->buffer;
+	const uint64_t bytes = preset ? 0 : (uint64_t)bitmap->rows * stride;
 	char bitmap_before[65], bitmap_after[65];
 	if (bytes > UINT32_MAX ||
 	    (bytes && !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
