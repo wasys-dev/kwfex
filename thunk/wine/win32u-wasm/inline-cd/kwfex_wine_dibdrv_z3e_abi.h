@@ -123,7 +123,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_SOBEL_EDGE_32        = 78, /* sobel_edge_32_bsc: v128 3x3 Sobel |Gx|+|Gy| edge magnitude BGRA32, 3-row ring, aux[0]=mode(0=RGB,1=luma), preserves alpha */
   KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_4_PAL16 = 79, /* convert_32_to_4_pal16_bsc: v128 32-px BGRA32->4bpp MSB-first 16-color RGBI DIB, aux[0]=dither(0=nearest,1=Bayer2x2) */
   KWFEX_DIBDRV_OP_EXT_AUTO_CONTRAST_32     = 80, /* auto_contrast_stretch_32_bsc: 2-pass v128 u8x16 min/max + Q16 auto-contrast stretch BGRA32, preserves alpha */
-  KWFEX_DIBDRV_OP_EXT_OPACITY_MASK_32      = 81  /* opacity_mask_blt_32_bsc: v128 4-px 8bpp opacity mask * src_a SRC_OVER compositor, 3-buffer preflight */
+  KWFEX_DIBDRV_OP_EXT_OPACITY_MASK_32      = 81, /* opacity_mask_blt_32_bsc: v128 4-px 8bpp opacity mask * src_a SRC_OVER compositor, 3-buffer preflight */
+  KWFEX_DIBDRV_OP_EXT_BCS_ADJUST_32        = 82, /* bcs_adjust_32_bsc: v128 4-px brightness/contrast/saturation Q8 BGRA32, aux[0..2]=bright,con_q8,sat_q8 */
+  KWFEX_DIBDRV_OP_EXT_TILE_BRUSH_32        = 83  /* tile_brush_blt_32_bsc: v128 4-px tw*th (1..64) tiled bitmap brush, aux[0..2]=org_x,org_y,mode(0..2) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

@@ -2679,6 +2679,76 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 73u && req.num_rects == 1u) {
+    /* Exact Brightness + Contrast + Saturation (Q8) oracle
+     * (matching bcs_adjust_32_bsc / op 82):
+     *   dst.red_mask=(uint32_t)bright, dst.green_mask=con_q8, dst.blue_mask=sat_q8. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int32_t bright = (int32_t)req.dst.red_mask;
+    const int32_t con_q8 = (int32_t)req.dst.green_mask;
+    const int32_t sat_q8 = (int32_t)req.dst.blue_mask;
+    if (w <= 0 || h <= 0) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          const int32_t b = (int32_t)(p & 0xffu);
+          const int32_t g = (int32_t)((p >> 8) & 0xffu);
+          const int32_t r = (int32_t)((p >> 16) & 0xffu);
+          const int32_t yv = (77 * r + 150 * g + 29 * b + 128) >> 8;
+          int32_t ch[3] = { b, g, r };
+          uint32_t out = p & 0xff000000u;
+          for (int c = 0; c < 3; ++c) {
+            int32_t s = yv + (((ch[c] - yv) * sat_q8) >> 8);
+            int32_t t = 128 + (((s - 128) * con_q8) >> 8) + bright;
+            if (t < 0) t = 0;
+            if (t > 255) t = 255;
+            out |= ((uint32_t)t << (c * 8));
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
+  else if (req.variant == 74u && req.num_rects == 1u) {
+    /* Exact arbitrary tw*th (1..64) tiled bitmap brush oracle
+     * (matching tile_brush_blt_32_bsc / op 83):
+     *   dst.red_mask=(uint32_t)org_x, dst.green_mask=(uint32_t)org_y, dst.blue_mask=mode. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int tw = req.src.width, th = req.src.height;
+    const int32_t org_x = (int32_t)req.dst.red_mask;
+    const int32_t org_y = (int32_t)req.dst.green_mask;
+    const int32_t mode = (int32_t)req.dst.blue_mask;
+    if (w <= 0 || h <= 0 || tw <= 0 || tw > 64 || th <= 0 || th > 64 || mode < 0 || mode > 2) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const int ty = ((y - org_y) % th + th) % th;
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *t32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)ty * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const int tx = ((x - org_x) % tw + tw) % tw;
+          const uint32_t dp = d32[x], pp = t32[tx];
+          if (mode == 0) {
+            d32[x] = pp;
+          } else if (mode == 1) {
+            d32[x] = dp ^ pp;
+          } else {
+            const uint32_t ea = (pp >> 24) & 0xffu;
+            const uint32_t ia = 255u - ea;
+            const uint32_t ob = ((pp & 0xffu) * ea + (dp & 0xffu) * ia + 127u) / 255u;
+            const uint32_t og = (((pp >> 8) & 0xffu) * ea + ((dp >> 8) & 0xffu) * ia + 127u) / 255u;
+            const uint32_t or_ = (((pp >> 16) & 0xffu) * ea + ((dp >> 16) & 0xffu) * ia + 127u) / 255u;
+            const uint32_t oa = (255u * ea + ((dp >> 24) & 0xffu) * ia + 127u) / 255u;
+            d32[x] = ob | (og << 8) | (or_ << 16) | (oa << 24);
+          }
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
