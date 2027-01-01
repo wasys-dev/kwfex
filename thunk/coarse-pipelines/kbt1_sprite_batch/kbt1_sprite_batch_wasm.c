@@ -93,7 +93,7 @@ static void copy_row_opaque(uint8_t *dst, const uint8_t *src, uint32_t count, ui
   }
 }
 
-static void blend_row(
+static void blend_row_scalar(
     uint8_t *dst, const uint8_t *src, uint32_t count,
     uint32_t dst_fmt, uint32_t src_fmt, uint32_t const_a, int use_const_a) {
   const uint32_t sr_i = (src_fmt == KBT1_FMT_BGRA) ? 2u : 0u;
@@ -105,6 +105,59 @@ static void blend_row(
         : sa;
     kwfex_cf_blend_px(dst + i * 4u, dst_fmt,
                       src[i * 4u + sr_i], src[i * 4u + 1u], src[i * 4u + sb_i], eff_a);
+  }
+}
+
+#ifdef __wasm_simd128__
+/* Bit-exact (x + 127) / 255 for all x in [0, 65025] using zero division:
+ * n = x + 127 (<= 65152); (n + 1 + (n >> 8)) >> 8 (<= 65407, fits in u16!). */
+static inline v128_t div255_round_u16x8(v128_t x) {
+  const v128_t n = wasm_i16x8_add(x, wasm_i16x8_splat(127));
+  const v128_t t = wasm_i16x8_add(wasm_i16x8_add(n, wasm_i16x8_splat(1)), wasm_u16x8_shr(n, 8));
+  return wasm_u16x8_shr(t, 8);
+}
+
+static inline v128_t blend_pair_u16x8(
+    v128_t d16, v128_t s16, v128_t v255, v128_t v_const_a, v128_t alpha_mask, int use_const_a) {
+  const v128_t sa = wasm_i16x8_shuffle(s16, s16, 3, 3, 3, 3, 7, 7, 7, 7);
+  const v128_t eff_a = use_const_a ? div255_round_u16x8(wasm_i16x8_mul(sa, v_const_a)) : sa;
+  const v128_t inv_a = wasm_i16x8_sub(v255, eff_a);
+  const v128_t rgb = div255_round_u16x8(wasm_i16x8_add(wasm_i16x8_mul(s16, eff_a), wasm_i16x8_mul(d16, inv_a)));
+  const v128_t a_out = wasm_i16x8_add(eff_a, div255_round_u16x8(wasm_i16x8_mul(d16, inv_a)));
+  return wasm_v128_bitselect(a_out, rgb, alpha_mask);
+}
+#endif
+
+static void blend_row(
+    uint8_t *dst, const uint8_t *src, uint32_t count,
+    uint32_t dst_fmt, uint32_t src_fmt, uint32_t const_a, int use_const_a, int use_simd) {
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  if (use_simd) {
+    const v128_t v255 = wasm_i16x8_splat(255);
+    const v128_t v_ca = wasm_i16x8_splat((int16_t)(const_a & 0xffu));
+    const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
+    const int swap_rb = (dst_fmt != src_fmt);
+    for (; i + 4u <= count; i += 4u) {
+      v128_t sv = wasm_v128_load(src + i * 4u);
+      if (swap_rb) {
+        sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+      }
+      const v128_t dv = wasm_v128_load(dst + i * 4u);
+      const v128_t lo = blend_pair_u16x8(
+          wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv),
+          v255, v_ca, a_mask, use_const_a);
+      const v128_t hi = blend_pair_u16x8(
+          wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv),
+          v255, v_ca, a_mask, use_const_a);
+      wasm_v128_store(dst + i * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
+    }
+  }
+#else
+  (void)use_simd;
+#endif
+  if (i < count) {
+    blend_row_scalar(dst + i * 4u, src + i * 4u, count - i, dst_fmt, src_fmt, const_a, use_const_a);
   }
 }
 
@@ -146,7 +199,7 @@ static int32_t get_atlas_row(const struct kbt1_cmd_v1 *c, uint32_t sy, const uin
 
 static int32_t exec_cmd_into_buf(
     const struct kbt1_cmd_v1 *c, uint8_t *dst_buf, uint32_t dst_stride, uint32_t dst_fmt,
-    int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1, uint32_t *out_px) {
+    int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1, uint32_t *out_px, int use_simd) {
   int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
   int32_t y_lo = c->dst_y < cy0 ? cy0 : c->dst_y;
   int32_t x_hi = (c->dst_x + (int32_t)c->width) > cx1 ? cx1 : (c->dst_x + (int32_t)c->width);
@@ -174,9 +227,9 @@ static int32_t exec_cmd_into_buf(
     if (c->op == KBT1_CMD_BLIT_OPAQUE) {
       copy_row_opaque(dptr, sptr, cw, dst_fmt, c->src_fmt);
     } else if (c->op == KBT1_CMD_BLIT_ALPHA_OVER) {
-      blend_row(dptr, sptr, cw, dst_fmt, c->src_fmt, 255u, 0);
+      blend_row(dptr, sptr, cw, dst_fmt, c->src_fmt, 255u, 0, use_simd);
     } else {
-      blend_row(dptr, sptr, cw, dst_fmt, c->src_fmt, c->flags & 0xffu, 1);
+      blend_row(dptr, sptr, cw, dst_fmt, c->src_fmt, c->flags & 0xffu, 1, use_simd);
     }
     *out_px += cw;
   }
@@ -187,9 +240,7 @@ uint32_t kbt1_ptr_size(void) { return (uint32_t)sizeof(void *); }
 uint32_t kbt1_long_size(void) { return (uint32_t)sizeof(long); }
 void kbt1_invalidate_atlas_cache(void) { g_atlas_va = 0u; g_atlas_bytes = 0u; }
 
-/* COARSE-GRAINED FRAME BATCH: 1 Wasm crossing executes up to 256 tilemap +
- * sprite commands with atomic whole-batch preflight & cached atlas reads! */
-int32_t kbt1_exec_batch(uint64_t req_va) {
+static int32_t exec_batch_impl(uint64_t req_va, int use_simd) {
   int32_t rc = 0;
   if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(struct kbt1_batch_req_v1))) != 0) return rc;
   if ((rc = kwfex_cf_preflight_write_span(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), 8u)) != 0) return rc;
@@ -229,7 +280,7 @@ int32_t kbt1_exec_batch(uint64_t req_va) {
   uint32_t px_drawn = 0u;
   for (uint32_t i = 0u; i < req.cmd_count; ++i) {
     if ((rc = exec_cmd_into_buf(&g_cmds[i], g_dst_buf, req.dst_stride, req.dst_fmt,
-                                cx0, cy0, cx1, cy1, &px_drawn)) != 0) {
+                                cx0, cy0, cx1, cy1, &px_drawn, use_simd)) != 0) {
       return rc;
     }
   }
@@ -238,6 +289,12 @@ int32_t kbt1_exec_batch(uint64_t req_va) {
   const uint32_t out_stats[2] = { req.cmd_count, px_drawn };
   return kwfex_cf_write_all(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), out_stats, 8u);
 }
+
+/* COARSE-GRAINED FRAME BATCH (SIMD128 i16x8 Porter-Duff alpha-blend!). */
+int32_t kbt1_exec_batch(uint64_t req_va) { return exec_batch_impl(req_va, 1); }
+
+/* Scalar blend reference for exact SIMD128-vs-scalar A/B comparison. */
+int32_t kbt1_exec_batch_scalar(uint64_t req_va) { return exec_batch_impl(req_va, 0); }
 
 /* FINE-GRAINED BASELINE: 1 command per crossing for honest N-vs-1 A/B! */
 int32_t kbt1_exec_single_cmd_fine(
@@ -281,9 +338,9 @@ int32_t kbt1_exec_single_cmd_fine(
       } else {
         if ((rc = kwfex_cf_read_all(rva, g_dst_row, cw * 4u)) != 0) return rc;
         if (c.op == KBT1_CMD_BLIT_ALPHA_OVER) {
-          blend_row(g_dst_row, sptr, cw, dst_fmt, c.src_fmt, 255u, 0);
+          blend_row(g_dst_row, sptr, cw, dst_fmt, c.src_fmt, 255u, 0, 1);
         } else {
-          blend_row(g_dst_row, sptr, cw, dst_fmt, c.src_fmt, c.flags & 0xffu, 1);
+          blend_row(g_dst_row, sptr, cw, dst_fmt, c.src_fmt, c.flags & 0xffu, 1, 1);
         }
       }
     }

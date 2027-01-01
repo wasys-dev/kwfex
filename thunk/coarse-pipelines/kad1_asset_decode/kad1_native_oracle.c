@@ -35,6 +35,15 @@ static void mem_write_cb(png_structp p, png_bytep data, png_size_t n) {
 }
 static void mem_flush_cb(png_structp p) { (void)p; }
 
+static void *nat_zalloc(void *op, unsigned int items, unsigned int size) {
+  (void)op;
+  return calloc((size_t)items, (size_t)size);
+}
+static void nat_zfree(void *op, void *ptr) {
+  (void)op;
+  free(ptr);
+}
+
 static int write_all(const char *path, const void *buf, size_t n) {
   FILE *fp = fopen(path, "wb");
   if (!fp) return 1;
@@ -86,12 +95,14 @@ int main(int argc, char **argv) {
   uint8_t *zbuf = (uint8_t *)malloc((size_t)zcap);
   z_stream strm;
   memset(&strm, 0, sizeof(strm));
+  strm.zalloc = nat_zalloc;
+  strm.zfree = nat_zfree;
   strm.next_in = rgba;
   strm.avail_in = (uInt)(W * H * 4u);
   strm.next_out = zbuf;
   strm.avail_out = (uInt)zcap;
-  if (deflateInit(&strm, 6) != Z_OK) return 1;
-  if (deflate(&strm, Z_FINISH) != Z_STREAM_END) return 1;
+  if (deflateInit(&strm, 6) != Z_OK) { fprintf(stderr, "deflateInit failed\n"); return 1; }
+  if (deflate(&strm, Z_FINISH) != Z_STREAM_END) { fprintf(stderr, "deflate failed\n"); return 1; }
   size_t zlen = (size_t)strm.total_out;
   deflateEnd(&strm);
   if (write_all(argv[2], zbuf, zlen) != 0) return 1;

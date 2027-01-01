@@ -147,71 +147,68 @@ extern "C" uint32_t kad1_long_size(void) { return static_cast<uint32_t>(sizeof(l
 extern "C" uint32_t kad1_shared_allocs(void) { return kwfex_z_priv_alloc_count(); }
 extern "C" uint32_t kad1_shared_frees(void) { return kwfex_z_priv_free_count(); }
 
-/* COARSE-GRAINED PIPELINE: 1 Wasm crossing decodes compressed PNG or zlib RGBA
- * wholly inside private memory (ZERO intermediate guest staging) and blits
- * straight into the guest DIB with atomic whole-request preflight! */
-extern "C" int32_t kad1_decode_asset_to_dib(uint64_t req_va) {
-  int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(kad1_decode_req_v1))) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(req_va + offsetof(kad1_decode_req_v1, out_img_width), 12u)) != 0) return rc;
+static kad1_decode_req_v1 g_batch_items[KAD1_MAX_BATCH];
 
-  kad1_decode_req_v1 req;
-  if ((rc = kwfex_cf_read_all(req_va, &req, sizeof(req))) != 0) return rc;
-  if (req.magic != KAD1_MAGIC || req.version != KAD1_VERSION) return -KWFEX_CF_ST_BAD_ARG;
-  if (req.src_len == 0u || req.src_len > KAD1_MAX_SRC_BYTES) return -KWFEX_CF_ST_OVERFLOW;
-  if (req.dst_fmt > KAD1_FMT_RGBA) return -KWFEX_CF_ST_BAD_ARG;
-  if (req.dst_width == 0u || req.dst_width > KAD1_MAX_DIM ||
-      req.dst_height == 0u || req.dst_height > KAD1_MAX_DIM ||
-      req.dst_stride < req.dst_width * 4u) return -KWFEX_CF_ST_BAD_ARG;
-  const uint64_t dib_bytes = static_cast<uint64_t>(req.dst_stride) * static_cast<uint64_t>(req.dst_height);
+static int32_t validate_and_preflight_one(const kad1_decode_req_v1 *req, uint64_t entry_va) {
+  if (req->magic != KAD1_MAGIC || req->version != KAD1_VERSION) return -KWFEX_CF_ST_BAD_ARG;
+  if (req->src_len == 0u || req->src_len > KAD1_MAX_SRC_BYTES) return -KWFEX_CF_ST_OVERFLOW;
+  if (req->dst_fmt > KAD1_FMT_RGBA) return -KWFEX_CF_ST_BAD_ARG;
+  if (req->dst_width == 0u || req->dst_width > KAD1_MAX_DIM ||
+      req->dst_height == 0u || req->dst_height > KAD1_MAX_DIM ||
+      req->dst_stride < req->dst_width * 4u) return -KWFEX_CF_ST_BAD_ARG;
+  const uint64_t dib_bytes = static_cast<uint64_t>(req->dst_stride) * static_cast<uint64_t>(req->dst_height);
   if (dib_bytes > KAD1_MAX_DIB_BYTES) return -KWFEX_CF_ST_OVERFLOW;
-  if (kwfex_cf_ranges_overlap(req.src_va, req.src_len, req.dst_dib_va, dib_bytes)) return -KWFEX_CF_ST_OVERLAP;
+  if (kwfex_cf_ranges_overlap(req->src_va, req->src_len, req->dst_dib_va, dib_bytes)) return -KWFEX_CF_ST_OVERLAP;
 
-  const int do_blend = (req.flags & KAD1_FLAG_ALPHA_BLEND) != 0u;
-  const int is_zlib_raw = (req.flags & KAD1_FLAG_ZLIB_RAW_RGBA) != 0u;
-
-  /* Whole-request atomic preflight BEFORE any guest DIB mutation! */
-  if ((rc = kwfex_cf_preflight_read_span(req.src_va, req.src_len)) != 0) return rc;
+  const int do_blend = (req->flags & KAD1_FLAG_ALPHA_BLEND) != 0u;
+  int32_t rc = 0;
+  if ((rc = kwfex_cf_preflight_write_span(entry_va + offsetof(kad1_decode_req_v1, out_img_width), 12u)) != 0) return rc;
+  if ((rc = kwfex_cf_preflight_read_span(req->src_va, req->src_len)) != 0) return rc;
   if (do_blend) {
-    if ((rc = kwfex_cf_preflight_read_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
+    if ((rc = kwfex_cf_preflight_read_span(req->dst_dib_va, dib_bytes)) != 0) return rc;
   }
-  if ((rc = kwfex_cf_preflight_write_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  return kwfex_cf_preflight_write_span(req->dst_dib_va, dib_bytes);
+}
 
-  if ((rc = kwfex_cf_read_all(req.src_va, g_src_buf, req.src_len)) != 0) return rc;
+static int32_t execute_one_validated(const kad1_decode_req_v1 *req, uint64_t entry_va, uint32_t *out_bytes) {
+  int32_t rc = 0;
+  const int do_blend = (req->flags & KAD1_FLAG_ALPHA_BLEND) != 0u;
+  const int is_zlib_raw = (req->flags & KAD1_FLAG_ZLIB_RAW_RGBA) != 0u;
+  if ((rc = kwfex_cf_read_all(req->src_va, g_src_buf, req->src_len)) != 0) return rc;
 
   uint32_t img_w = 0u, img_h = 0u;
   if (is_zlib_raw) {
-    img_w = req.raw_width;
-    img_h = req.raw_height;
-    if ((rc = decode_zlib_rgba_mem(req.src_len, img_w, img_h)) != 0) return rc;
+    img_w = req->raw_width;
+    img_h = req->raw_height;
+    if ((rc = decode_zlib_rgba_mem(req->src_len, img_w, img_h)) != 0) return rc;
   } else {
-    if ((rc = decode_png_mem(req.src_len, &img_w, &img_h)) != 0) return rc;
+    if ((rc = decode_png_mem(req->src_len, &img_w, &img_h)) != 0) return rc;
   }
 
   /* Blit clipped rows directly to guest DIB via FastMem page-slices */
-  const int32_t x_lo = req.dst_x < 0 ? 0 : req.dst_x;
-  const int32_t y_lo = req.dst_y < 0 ? 0 : req.dst_y;
-  const int32_t x_hi = (req.dst_x + static_cast<int32_t>(img_w)) > static_cast<int32_t>(req.dst_width)
-      ? static_cast<int32_t>(req.dst_width) : (req.dst_x + static_cast<int32_t>(img_w));
-  const int32_t y_hi = (req.dst_y + static_cast<int32_t>(img_h)) > static_cast<int32_t>(req.dst_height)
-      ? static_cast<int32_t>(req.dst_height) : (req.dst_y + static_cast<int32_t>(img_h));
+  const int32_t x_lo = req->dst_x < 0 ? 0 : req->dst_x;
+  const int32_t y_lo = req->dst_y < 0 ? 0 : req->dst_y;
+  const int32_t x_hi = (req->dst_x + static_cast<int32_t>(img_w)) > static_cast<int32_t>(req->dst_width)
+      ? static_cast<int32_t>(req->dst_width) : (req->dst_x + static_cast<int32_t>(img_w));
+  const int32_t y_hi = (req->dst_y + static_cast<int32_t>(img_h)) > static_cast<int32_t>(req->dst_height)
+      ? static_cast<int32_t>(req->dst_height) : (req->dst_y + static_cast<int32_t>(img_h));
 
   uint32_t bytes_written = 0u;
   if (x_lo < x_hi && y_lo < y_hi) {
     const uint32_t copy_w = static_cast<uint32_t>(x_hi - x_lo);
     const uint32_t copy_bytes = copy_w * 4u;
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
-      const uint32_t sy = static_cast<uint32_t>(dy - req.dst_y);
-      const uint32_t sx0 = static_cast<uint32_t>(x_lo - req.dst_x);
+      const uint32_t sy = static_cast<uint32_t>(dy - req->dst_y);
+      const uint32_t sx0 = static_cast<uint32_t>(x_lo - req->dst_x);
       const uint8_t *srow = g_img_buf + (sy * img_w + sx0) * 4u;
-      const uint64_t dst_row_va = req.dst_dib_va + static_cast<uint64_t>(dy) * req.dst_stride + static_cast<uint64_t>(x_lo) * 4u;
+      const uint64_t dst_row_va = req->dst_dib_va + static_cast<uint64_t>(dy) * req->dst_stride + static_cast<uint64_t>(x_lo) * 4u;
       if (do_blend) {
         if ((rc = kwfex_cf_read_all(dst_row_va, g_row_buf, copy_bytes)) != 0) return rc;
         for (uint32_t i = 0u; i < copy_w; ++i) {
-          kwfex_cf_blend_px(g_row_buf + i * 4u, req.dst_fmt,
+          kwfex_cf_blend_px(g_row_buf + i * 4u, req->dst_fmt,
                             srow[i * 4 + 0], srow[i * 4 + 1], srow[i * 4 + 2], srow[i * 4 + 3]);
         }
-      } else if (req.dst_fmt == KAD1_FMT_RGBA) {
+      } else if (req->dst_fmt == KAD1_FMT_RGBA) {
         for (uint32_t i = 0u; i < copy_bytes; ++i) g_row_buf[i] = srow[i];
       } else {
         for (uint32_t i = 0u; i < copy_w; ++i) {
@@ -227,5 +224,84 @@ extern "C" int32_t kad1_decode_asset_to_dib(uint64_t req_va) {
   }
 
   const uint32_t out_stats[3] = { img_w, img_h, bytes_written };
-  return kwfex_cf_write_all(req_va + offsetof(kad1_decode_req_v1, out_img_width), out_stats, 12u);
+  if ((rc = kwfex_cf_write_all(entry_va + offsetof(kad1_decode_req_v1, out_img_width), out_stats, 12u)) != 0) {
+    return rc;
+  }
+  if (out_bytes) *out_bytes += bytes_written;
+  return KWFEX_CF_ST_OK;
+}
+
+/* COARSE-GRAINED PIPELINE: 1 Wasm crossing decodes compressed PNG or zlib RGBA
+ * wholly inside private memory (ZERO intermediate guest staging) and blits
+ * straight into the guest DIB with atomic whole-request preflight! */
+extern "C" int32_t kad1_decode_asset_to_dib(uint64_t req_va) {
+  int32_t rc = 0;
+  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(kad1_decode_req_v1))) != 0) return rc;
+  kad1_decode_req_v1 req;
+  if ((rc = kwfex_cf_read_all(req_va, &req, sizeof(req))) != 0) return rc;
+  if ((rc = validate_and_preflight_one(&req, req_va)) != 0) return rc;
+  return execute_one_validated(&req, req_va, nullptr);
+}
+
+/* MULTI-ASSET BATCH PIPELINE: 1 Wasm crossing decodes & blits up to 32 PNG/zlib
+ * assets with ATOMIC upfront write-preflight across ALL entries before mutating
+ * a single guest pixel (COW_RO=-5/CODE_PAGE=-6 on asset #3 leaves #0..#2 clean!). */
+extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_out_va) {
+  int32_t rc = 0;
+  int status_ok = 0;
+  if (status_out_va != 0u) {
+    if ((rc = kwfex_cf_preflight_write_span(status_out_va, 4u)) != 0) return rc;
+    status_ok = 1;
+  }
+  if ((rc = kwfex_cf_preflight_read_span(batch_req_va, sizeof(kad1_batch_req_v1))) != 0) {
+    if (status_ok) kwfex_cf_write_all(status_out_va, &rc, 4u);
+    return rc;
+  }
+  if ((rc = kwfex_cf_preflight_write_span(batch_req_va + offsetof(kad1_batch_req_v1, out_decoded), 8u)) != 0) {
+    if (status_ok) kwfex_cf_write_all(status_out_va, &rc, 4u);
+    return rc;
+  }
+
+  kad1_batch_req_v1 breq;
+  if ((rc = kwfex_cf_read_all(batch_req_va, &breq, sizeof(breq))) != 0) {
+    if (status_ok) kwfex_cf_write_all(status_out_va, &rc, 4u);
+    return rc;
+  }
+  if (breq.magic != KAD1_BATCH_MAGIC || breq.version != KAD1_VERSION ||
+      breq.count == 0u || breq.count > KAD1_MAX_BATCH) {
+    rc = -KWFEX_CF_ST_BAD_ARG;
+    if (status_ok) kwfex_cf_write_all(status_out_va, &rc, 4u);
+    return rc;
+  }
+
+  const uint64_t items_bytes = static_cast<uint64_t>(breq.count) * sizeof(kad1_decode_req_v1);
+  if ((rc = kwfex_cf_preflight_read_span(breq.items_va, items_bytes)) != 0 ||
+      (rc = kwfex_cf_read_all(breq.items_va, g_batch_items, static_cast<uint32_t>(items_bytes))) != 0) {
+    if (status_ok) kwfex_cf_write_all(status_out_va, &rc, 4u);
+    return rc;
+  }
+
+  /* Phase 1: Validate & preflight ALL entries BEFORE decoding/writing asset #0! */
+  for (uint32_t i = 0u; i < breq.count; ++i) {
+    const uint64_t eva = breq.items_va + static_cast<uint64_t>(i) * sizeof(kad1_decode_req_v1);
+    if ((rc = validate_and_preflight_one(&g_batch_items[i], eva)) != 0) {
+      if (status_ok) kwfex_cf_write_all(status_out_va, &rc, 4u);
+      return rc;
+    }
+  }
+
+  /* Phase 2: Execute ALL validated assets in one crossing! */
+  uint32_t total_bytes = 0u;
+  for (uint32_t i = 0u; i < breq.count; ++i) {
+    const uint64_t eva = breq.items_va + static_cast<uint64_t>(i) * sizeof(kad1_decode_req_v1);
+    if ((rc = execute_one_validated(&g_batch_items[i], eva, &total_bytes)) != 0) {
+      if (status_ok) kwfex_cf_write_all(status_out_va, &rc, 4u);
+      return rc;
+    }
+  }
+
+  const uint32_t out_stats[2] = { breq.count, total_bytes };
+  rc = kwfex_cf_write_all(batch_req_va + offsetof(kad1_batch_req_v1, out_decoded), out_stats, 8u);
+  if (status_ok) kwfex_cf_write_all(status_out_va, &rc, 4u);
+  return rc;
 }

@@ -11,7 +11,9 @@
 #include <stddef.h>
 
 #define KAD1_MAGIC         0x3144414bu /* "KAD1" LE */
+#define KAD1_BATCH_MAGIC   0x3142414bu /* "KAB1" LE */
 #define KAD1_VERSION       1u
+#define KAD1_MAX_BATCH     32u
 #define KAD1_MAX_SRC_BYTES (256u * 1024u)
 #define KAD1_MAX_DIM       512u
 #define KAD1_MAX_DIB_BYTES (1024u * 1024u)
@@ -44,13 +46,25 @@ struct __attribute__((packed)) kad1_decode_req_v1 {
   uint32_t out_bytes_written;/* @76 Output: decoded byte span written to DIB */
 };
 
+struct __attribute__((packed)) kad1_batch_req_v1 {
+  uint32_t magic;           /* @0  KAD1_BATCH_MAGIC */
+  uint32_t version;         /* @4  KAD1_VERSION */
+  uint32_t count;           /* @8  1..KAD1_MAX_BATCH */
+  uint32_t reserved0;       /* @12 */
+  uint64_t items_va;        /* @16 GuestVA -> kad1_decode_req_v1[count] */
+  uint32_t out_decoded;     /* @24 Output: assets decoded & blitted */
+  uint32_t out_bytes_total; /* @28 Output: total DIB bytes written */
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(kad1_decode_req_v1) == 80u, "kad1_decode_req_v1 == 80");
+static_assert(sizeof(kad1_batch_req_v1) == 32u, "kad1_batch_req_v1 == 32");
 static_assert(offsetof(kad1_decode_req_v1, src_va) == 16u, "src_va @ 16");
 static_assert(offsetof(kad1_decode_req_v1, dst_dib_va) == 40u, "dst_dib_va @ 40");
 static_assert(offsetof(kad1_decode_req_v1, out_img_width) == 68u, "out_img_width @ 68");
 #else
 _Static_assert(sizeof(struct kad1_decode_req_v1) == 80u, "kad1_decode_req_v1 == 80");
+_Static_assert(sizeof(struct kad1_batch_req_v1) == 32u, "kad1_batch_req_v1 == 32");
 _Static_assert(offsetof(struct kad1_decode_req_v1, src_va) == 16u, "src_va @ 16");
 _Static_assert(offsetof(struct kad1_decode_req_v1, dst_dib_va) == 40u, "dst_dib_va @ 40");
 _Static_assert(offsetof(struct kad1_decode_req_v1, out_img_width) == 68u, "out_img_width @ 68");

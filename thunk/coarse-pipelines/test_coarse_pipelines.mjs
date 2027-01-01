@@ -476,7 +476,82 @@ kadHost.writeBytes(KA_REQ, buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngByt
 ok(kad.kad1_decode_asset_to_dib(KA_REQ) === 0, "KAD1 clipped blit ok");
 ok(Buffer.from(kadHost.readBytes(KA_REQ + 68n, 12)).readUInt32LE(8) === 32 * 32 * 4, "KAD1 clipped bytes=4096");
 
-console.log(`PASS [KAD1_COARSE_ASSET_DECODE] img=${K_W}x${K_H} png=${pngBytes.length}B zlib=${zlibBytes.length}B png_ov_sha=${kadOvSha.slice(0, 12)} png_bl_sha=${kadBlSha.slice(0, 12)} v8_png_ms=${pngMs.toFixed(3)} v8_zlib_ms=${zlibMs.toFixed(3)} shared_allocs=${kad.kad1_shared_allocs()} shared_frees=${kad.kad1_shared_frees()} cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 checks=${checks} liveLinuxIntegration=false`);
+/* KAD1 Multi-Asset Batch (16 PNGs in ONE call) + atomic fault on asset #3 */
+const N_BATCH = 16;
+const KB_BATCH_REQ = 0x80_2300_0000n;
+const KB_BATCH_ST  = 0x80_2301_0000n;
+const KB_BATCH_ITM = 0x80_2310_0000n;
+const KB_BATCH_DIB = 0x80_2400_0000n; /* 16 * 64 KiB = 1 MiB disjoint destinations */
+kadHost.mapRange(KB_BATCH_REQ, 4096);
+kadHost.mapRange(KB_BATCH_ST, 4096);
+kadHost.mapRange(KB_BATCH_ITM, N_BATCH * 80);
+kadHost.mapRange(KB_BATCH_DIB, N_BATCH * K_DIB_BYTES);
+const batchItemsBuf = Buffer.alloc(N_BATCH * 80);
+for (let i = 0; i < N_BATCH; i++) {
+  const e = buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngBytes.length });
+  e.writeBigUInt64LE(KB_BATCH_DIB + BigInt(i * K_DIB_BYTES), 40);
+  e.copy(batchItemsBuf, i * 80);
+  kadHost.writeBytes(KB_BATCH_DIB + BigInt(i * K_DIB_BYTES), kadBg);
+}
+const batchReqBuf = Buffer.alloc(32);
+batchReqBuf.writeUInt32LE(0x3142414b, 0); /* "KAB1" */
+batchReqBuf.writeUInt32LE(1, 4);
+batchReqBuf.writeUInt32LE(N_BATCH, 8);
+batchReqBuf.writeBigUInt64LE(KB_BATCH_ITM, 16);
+kadHost.writeBytes(KB_BATCH_ITM, batchItemsBuf);
+kadHost.writeBytes(KB_BATCH_REQ, batchReqBuf);
+
+/* Fault on asset #3 (COW_RO=-5 and CODE_PAGE=-6): assets #0..#2 MUST stay 0 bytes mutated! */
+const asset3Page = (KB_BATCH_DIB + BigInt(3 * K_DIB_BYTES)) & ~PAGE_MASK;
+kadHost.roPages.add(asset3Page);
+kadHost.resetCounters();
+ok(kad.kad1_decode_batch_v1(KB_BATCH_REQ, KB_BATCH_ST) === -5, "KAD1 batch COW-RO asset #3 -> -5");
+ok(Buffer.from(kadHost.readBytes(KB_BATCH_ST, 4)).readInt32LE(0) === -5, "KAD1 batch status_out=-5");
+ok(kadHost.writeSlices === 1 /* status_out only */, "KAD1 batch COW-RO 0 DIB writes");
+for (let i = 0; i < 4; i++) {
+  ok(Buffer.from(kadHost.readBytes(KB_BATCH_DIB + BigInt(i * K_DIB_BYTES), K_DIB_BYTES)).equals(kadBg),
+    `KAD1 batch COW-RO asset #${i} zero bytes mutated`);
+}
+kadHost.roPages.delete(asset3Page);
+
+kadHost.codePages.add(asset3Page);
+kadHost.resetCounters();
+ok(kad.kad1_decode_batch_v1(KB_BATCH_REQ, KB_BATCH_ST) === -6, "KAD1 batch CODE_PAGE asset #3 -> -6");
+ok(Buffer.from(kadHost.readBytes(KB_BATCH_ST, 4)).readInt32LE(0) === -6, "KAD1 batch status_out=-6");
+for (let i = 0; i < 4; i++) {
+  ok(Buffer.from(kadHost.readBytes(KB_BATCH_DIB + BigInt(i * K_DIB_BYTES), K_DIB_BYTES)).equals(kadBg),
+    `KAD1 batch CODE_PAGE asset #${i} zero bytes mutated`);
+}
+kadHost.codePages.delete(asset3Page);
+
+/* Clean 16-PNG coarse batch (1 crossing) vs 16 individual calls (16 crossings) */
+const kadBatchSamples = [];
+for (let r = 0; r < 5; r++) {
+  const t0 = performance.now();
+  ok(kad.kad1_decode_batch_v1(KB_BATCH_REQ, KB_BATCH_ST) === 0, "KAD1 16-PNG batch ok");
+  kadBatchSamples.push(performance.now() - t0);
+}
+const kadBatchMs = median(kadBatchSamples);
+const kadBatchOut = Buffer.from(kadHost.readBytes(KB_BATCH_REQ + 24n, 8));
+ok(kadBatchOut.readUInt32LE(0) === N_BATCH && kadBatchOut.readUInt32LE(4) === N_BATCH * K_DIB_BYTES,
+  "KAD1 16-PNG batch output counts match");
+for (let i = 0; i < N_BATCH; i++) {
+  ok(sha256(kadHost.readBytes(KB_BATCH_DIB + BigInt(i * K_DIB_BYTES), K_DIB_BYTES)) === kadOvSha,
+    `KAD1 16-PNG batch asset #${i} SHA-256 exact`);
+}
+const kadFine16Samples = [];
+for (let r = 0; r < 5; r++) {
+  const t0 = performance.now();
+  for (let i = 0; i < N_BATCH; i++) {
+    ok(kad.kad1_decode_asset_to_dib(KB_BATCH_ITM + BigInt(i * 80)) === 0, "KAD1 fine 16 ok");
+  }
+  kadFine16Samples.push(performance.now() - t0);
+}
+const kadFine16Ms = median(kadFine16Samples);
+const kadBatchModeledFineMs = kadFine16Ms + (N_BATCH * BOUNDARY_TAX_US) / 1000;
+const kadBatchModeledCoarseMs = kadBatchMs + (1 * BOUNDARY_TAX_US) / 1000;
+
+console.log(`PASS [KAD1_COARSE_ASSET_DECODE] img=${K_W}x${K_H} png=${pngBytes.length}B zlib=${zlibBytes.length}B batch16_v8_fine_ms=${kadFine16Ms.toFixed(3)} batch16_v8_coarse_ms=${kadBatchMs.toFixed(3)} batch16_modeled_9.5us=${kadBatchModeledFineMs.toFixed(3)}->${kadBatchModeledCoarseMs.toFixed(3)} png_ov_sha=${kadOvSha.slice(0, 12)} png_bl_sha=${kadBlSha.slice(0, 12)} v8_png_ms=${pngMs.toFixed(3)} v8_zlib_ms=${zlibMs.toFixed(3)} shared_allocs=${kad.kad1_shared_allocs()} shared_frees=${kad.kad1_shared_frees()} cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 checks=${checks} liveLinuxIntegration=false`);
 
 /* ============================================================================
  * 3. KBT1 — Whole-Frame 2D Sprite/Tilemap Display-List Batch (SIMD128)
@@ -574,7 +649,18 @@ const kbtCoarseMs = median(kbtCoarseSamples);
 const kbtCoarseSlices = { read: kbtHost.readSlices, write: kbtHost.writeSlices };
 const kbtStats = Buffer.from(kbtHost.readBytes(KB_REQ + 64n, 8));
 ok(kbtStats.readUInt32LE(0) === cmdCount && kbtStats.readUInt32LE(4) > 0, "KBT1 out_cmds_done/pixels ok");
-ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === kbtOracleSha, `KBT1 coarse SHA-256 exact (${kbtOracleSha.slice(0, 12)})`);
+ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === kbtOracleSha, `KBT1 SIMD128 coarse SHA-256 exact (${kbtOracleSha.slice(0, 12)})`);
+
+/* KBT1 Scalar blend reference (exact same batch path, SIMD off) for SIMD speedup A/B */
+const kbtScalarSamples = [];
+for (let r = 0; r < 11; r++) {
+  const t0 = performance.now();
+  ok(kbt.kbt1_exec_batch_scalar(KB_REQ) === 0, "KBT1 scalar batch ok");
+  kbtScalarSamples.push(performance.now() - t0);
+}
+const kbtScalarMs = median(kbtScalarSamples);
+ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === kbtOracleSha, "KBT1 scalar SHA-256 exact");
+const kbtSimdSpeedup = kbtScalarMs / Math.max(0.001, kbtCoarseMs);
 
 /* KBT1 Fine-grained baseline (64 crossings) exact parity + timing */
 kbtHost.writeBytes(KB_DIB, kbtZeroBg);
@@ -600,7 +686,7 @@ const kbtModeledFineMs = kbtFineMs + (cmdCount * BOUNDARY_TAX_US) / 1000;
 const kbtModeledCoarseMs = kbtCoarseMs + (1 * BOUNDARY_TAX_US) / 1000;
 const kbtModeledSpeedup = kbtModeledFineMs / kbtModeledCoarseMs;
 
-console.log(`PASS [KBT1_COARSE_FRAME_BATCH] cmds=${cmdCount} crossings_coarse=1 crossings_fine=${cmdCount} fb=${KB_W}x${KB_H} sha=${kbtOracleSha.slice(0, 12)} slices_coarse=${kbtCoarseSlices.read}r/${kbtCoarseSlices.write}w slices_fine=${kbtFineSlices.read}r/${kbtFineSlices.write}w v8_fine_ms=${kbtFineMs.toFixed(3)} v8_coarse_ms=${kbtCoarseMs.toFixed(3)} modeled_9.5us_fine_ms=${kbtModeledFineMs.toFixed(3)} modeled_9.5us_coarse_ms=${kbtModeledCoarseMs.toFixed(3)} modeled_speedup=${kbtModeledSpeedup.toFixed(1)}x cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 liveLinuxIntegration=false`);
+console.log(`PASS [KBT1_COARSE_FRAME_BATCH] cmds=${cmdCount} crossings_coarse=1 crossings_fine=${cmdCount} fb=${KB_W}x${KB_H} sha=${kbtOracleSha.slice(0, 12)} slices_coarse=${kbtCoarseSlices.read}r/${kbtCoarseSlices.write}w slices_fine=${kbtFineSlices.read}r/${kbtFineSlices.write}w v8_scalar_ms=${kbtScalarMs.toFixed(3)} v8_simd_ms=${kbtCoarseMs.toFixed(3)} simd_vs_scalar=${kbtSimdSpeedup.toFixed(2)}x v8_fine_ms=${kbtFineMs.toFixed(3)} modeled_9.5us_fine_ms=${kbtModeledFineMs.toFixed(3)} modeled_9.5us_coarse_ms=${kbtModeledCoarseMs.toFixed(3)} modeled_speedup=${kbtModeledSpeedup.toFixed(1)}x cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 liveLinuxIntegration=false`);
 
 /* ============================================================================
  * 4. ABI 10 Resident Coarse Dispatcher Smoke Test (KTX1 + KAD1 + KBT1)
@@ -705,6 +791,12 @@ const report = {
     measuredV8Ms: {
       pngOverwriteMedian: Number(pngMs.toFixed(3)),
       zlibRawOverwriteMedian: Number(zlibMs.toFixed(3)),
+      batch16FineMedian: Number(kadFine16Ms.toFixed(3)),
+      batch16CoarseMedian: Number(kadBatchMs.toFixed(3)),
+    },
+    batch16ModeledBoundaryTax9_5usMs: {
+      fineTotal: Number(kadBatchModeledFineMs.toFixed(3)),
+      coarseTotal: Number(kadBatchModeledCoarseMs.toFixed(3)),
     },
     sharedAllocs: kad.kad1_shared_allocs(),
     sharedFrees: kad.kad1_shared_frees(),
@@ -719,8 +811,10 @@ const report = {
     coarseSlices: kbtCoarseSlices,
     fineSlices: kbtFineSlices,
     measuredV8Ms: {
+      scalarMedian: Number(kbtScalarMs.toFixed(3)),
+      simdCoarseMedian: Number(kbtCoarseMs.toFixed(3)),
+      simdVsScalarX: Number(kbtSimdSpeedup.toFixed(2)),
       fineMedian: Number(kbtFineMs.toFixed(3)),
-      coarseMedian: Number(kbtCoarseMs.toFixed(3)),
     },
     modeledBoundaryTax9_5usMs: {
       fineTotal: Number(kbtModeledFineMs.toFixed(3)),
