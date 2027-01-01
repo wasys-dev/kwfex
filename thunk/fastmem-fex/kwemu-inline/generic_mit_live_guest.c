@@ -394,13 +394,23 @@ int main(void)
 	const uint32_t code_after_write = code_fn();
 	uint32_t ro_mutated = 0;
 	uint32_t code_page_bytes_verified = 1;
+	size_t code_page_first_bad_offset = (size_t)-1;
+	uint8_t code_page_first_bad_actual = 0;
+	uint8_t code_page_first_bad_expected = 0;
 	for (size_t i = 0; i < (size_t)PAGE_BYTES; ++i) {
 		if (read_only[i] != 0x6du) ro_mutated = 1u;
 		const uint8_t expected = i == 0 ? 0xc3u
 			: i == 8 ? 0xb8u
 			: i == 9 ? 0x12u
 			: i == 13 ? 0xc3u : 0x5au;
-		if (code[i] != expected) code_page_bytes_verified = 0u;
+		if (code[i] != expected) {
+			if (code_page_bytes_verified != 0u) {
+				code_page_first_bad_offset = i;
+				code_page_first_bad_actual = code[i];
+				code_page_first_bad_expected = expected;
+			}
+			code_page_bytes_verified = 0u;
+		}
 	}
 	if ((!ro_trapped && ro_status == KWFEX_FT_OK) ||
 	    code_trapped || code_status != KWFEX_FT_OK ||
@@ -410,10 +420,14 @@ int main(void)
 			"KWFEX_LIVE_C1_GENERIC_SMC_FAIL profile=%s ro_trapped=%d "
 			"ro_status=%u ro_mutated=%u code_trapped=%d code_status=%u "
 			"code_before=%u code_after=%u code_byte9=0x%02x "
-			"code_page_bytes_verified=%u\n",
+			"code_page_bytes_verified=%u first_bad_offset=%zu "
+			"first_bad_actual=0x%02x first_bad_expected=0x%02x\n",
 			KWFEX_GENERIC_MIT_PROFILE, ro_trapped, ro_status, ro_mutated,
 			code_trapped, code_status, code_before_exec, code_after_write,
-			(unsigned)code[9], code_page_bytes_verified);
+			(unsigned)code[9], code_page_bytes_verified,
+			code_page_first_bad_offset,
+			(unsigned)code_page_first_bad_actual,
+			(unsigned)code_page_first_bad_expected);
 		return 47;
 	}
 	if (munmap(code, (size_t)PAGE_BYTES) != 0 ||
