@@ -351,12 +351,16 @@ export function createMultiOpResidentDispatcher({
   let cachedPrivU8 = null;
   let cachedPrivDv = null;
 
-  function dispatchC1Kpf1({ kernel, memory, cpu, reqBytes, localRects,
+  function dispatchC1Kpf1({ kernel, memory, cpu, reqBytes, localRects, bindLinkedPixel,
     reqPtr = 4096n, statusPtr = 4304n }, copyBucket = null) {
     assert.equal(inFlight, false, "reentrant multi-op dispatch forbidden");
     inFlight = true;
     try {
       let localArgs = null;
+      if (bindLinkedPixel !== undefined && (typeof bindLinkedPixel !== "function" || !supportsLocalRects ||
+          reqBytes !== undefined || localRects !== undefined || reqPtr !== 4096n || statusPtr !== 4304n)) {
+        throw new TypeError("C1_LINK_CONTRACT");
+      }
       if (localRects !== undefined) {
         if (!supportsLocalRects) throw new Error("C1_LOCAL_RECTS_UNSUPPORTED");
         if (!(reqBytes instanceof Uint8Array) || reqBytes.byteLength !== 192 || !Array.isArray(localRects)) {
@@ -403,7 +407,8 @@ export function createMultiOpResidentDispatcher({
       kernel.kwfex_gva_reset_v1(cpu);
       getInstance(currentActive);
       const ex = cachedExports;
-      const fn = localArgs ? ex.kwfex_wine_dib_prim_local_v1 : cachedResolved[39];
+      const fn = bindLinkedPixel ? bindLinkedPixel(ex) :
+        localArgs ? ex.kwfex_wine_dib_prim_local_v1 : cachedResolved[39];
       if (localArgs && typeof fn !== "function") throw new Error("C1_LOCAL_RECTS_EXPORT_MISSING");
       if (!fn || !(ex.memory instanceof WebAssembly.Memory)) {
         finishCopyDispatch(copyBucket, kernel, probeStart, false, false);
@@ -418,7 +423,7 @@ export function createMultiOpResidentDispatcher({
       }
       const reqOff = Number(reqPtr);
       const statusOff = Number(statusPtr);
-      cachedPrivU8.set(reqBytes, reqOff);
+      if (!bindLinkedPixel) cachedPrivU8.set(reqBytes, reqOff);
       cachedPrivDv.setInt32(statusOff, 0x7fffffff, true);
       if (cachedHasResetFault) ex.kwfex_guestva_reset_fault();
       if (cachedHasResetStats) ex.kwfex_inline_reset_stats();
@@ -449,7 +454,7 @@ export function createMultiOpResidentDispatcher({
         return { status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT, requiredPageFault: true, returned };
       }
       let guardReason = null;
-      if (!localArgs && (status === 1 || status === 2) && typeof ex.kwfex_c1_m1_dispatch_guard_v1 === "function") {
+      if (!bindLinkedPixel && !localArgs && (status === 1 || status === 2) && typeof ex.kwfex_c1_m1_dispatch_guard_v1 === "function") {
         guardReason = ex.kwfex_c1_m1_dispatch_guard_v1(reqPtr) | 0;
       }
       if (status === KWFEX_WINE_BLEND_OK) st.commits++;
@@ -521,5 +526,6 @@ export function createMultiOpResidentDispatcher({
     perOpArr.length = 0;
   }
 
-  return { staticAttestation, supportsLocalRects, dispatchOp, dispatchC1Kpf1, getStats, resetStats, sampleOp };
+  return { staticAttestation, supportsLocalRects, supportsLinkedPixel: supportsLocalRects,
+    dispatchOp, dispatchC1Kpf1, getStats, resetStats, sampleOp };
 }

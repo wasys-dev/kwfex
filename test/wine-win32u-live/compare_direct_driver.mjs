@@ -58,7 +58,7 @@ const halt = arm => {
   return e;
 };
 const halts = { v_stock: halt("v_stock") }, evidence = {}, timings = {};
-for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "capture_b", "direct_b", "kdf1_b", "kpf1_b"]) {
+for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "linked_b", "capture_b", "direct_b", "kdf1_b", "kpf1_b"]) {
   halts[arm] = halt(arm);
   assert.doesNotMatch(text(arm + ".log"), /KDF1_LIVE_(COMMIT|PF|ERROR)|KDF1 dispatch failed|KPF1 timing dispatch failed/);
   const stats = JSON.parse(text(arm + "-stats.json"));
@@ -66,7 +66,11 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "capture_b", "di
   assert(Number.isSafeInteger(stats.commits) && stats.commits >= 0 && Number.isSafeInteger(stats.primitiveCalls) && stats.primitiveCalls >= 0);
   assert(stats.commits + stats.primitiveCalls >= 1088, arm + " total commits");
   const accepted = guestCounters(arm), stderr = text(arm + "-stderr.txt");
-  const isCapture = arm.startsWith("capture_");
+  const isLinked = arm.startsWith("linked_");
+  const isCapture = isLinked || arm.startsWith("capture_");
+  assert(Number.isSafeInteger(stats.linkedCalls) && (isLinked
+    ? stats.linkedCalls >= 952 && stats.capturedCalls - stats.linkedCalls >= 136
+    : stats.linkedCalls === 0), arm + " Wasm link coverage " + stats.linkedCalls);
   const isDirect = isCapture || arm.startsWith("direct_");
   assert(Number.isSafeInteger(stats.capturedCalls) && stats.capturedCalls <= stats.commits &&
     (isCapture ? stats.capturedCalls >= 1088 : stats.capturedCalls === 0), arm + " Wasm capture coverage " + stats.capturedCalls);
@@ -84,7 +88,7 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "capture_b", "di
     assert(stats.commits >= 1088 && Math.max(...accepted) >= 136, arm + " remaining M1 coverage");
   }
   evidence[arm] = { kdf1Commits: stats.commits, m1PrimitiveCalls: stats.primitiveCalls, totalCommits: stats.commits + stats.primitiveCalls,
-    capturedCalls: stats.capturedCalls, m1GuestAccepted: accepted, direct: isDirect ? directCounters(arm, stderr) : null };
+    linkedCalls: stats.linkedCalls, capturedCalls: stats.capturedCalls, m1GuestAccepted: accepted, direct: isDirect ? directCounters(arm, stderr) : null };
   timings[arm] = samples(arm);
   for (const [key, r] of stock) assert.equal(timings[arm].get(key)?.dst_sha256, r.dst_sha256, arm + " pixels " + key);
 }
@@ -97,6 +101,8 @@ const rows = keys.map(key => {
     primitiveOverDirectAB: ms.kpf1_a / ms.direct_a, primitiveOverDirectBA: ms.kpf1_b / ms.direct_b,
     directOverCaptureAB: ms.direct_a / ms.capture_a, directOverCaptureBA: ms.direct_b / ms.capture_b,
     primitiveOverCaptureAB: ms.kpf1_a / ms.capture_a, primitiveOverCaptureBA: ms.kpf1_b / ms.capture_b,
+    captureOverLinkedAB: ms.capture_a / ms.linked_a, captureOverLinkedBA: ms.capture_b / ms.linked_b,
+    primitiveOverLinkedAB: ms.kpf1_a / ms.linked_a, primitiveOverLinkedBA: ms.kpf1_b / ms.linked_b,
     directSlowerAB: speedupAB < 1, directSlowerBA: speedupBA < 1 };
 });
 console.log(JSON.stringify({ scope: "Wine PE route QPC, four batches of 16 after four warmups; speedup = replay / direct. Counters prove routing, not speed.",
