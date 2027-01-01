@@ -838,6 +838,51 @@ let hybridProof;
     resetByCaller();
     assert.deepEqual(reader.readSpan(expectedGuestVa, 128).bytes, guestWire);
     assertStageCleared();
+    // A clipped pair crossing a page must report the second page fault
+    // without exposing the first 16 bytes or entering the driver.
+    const chunks = [];
+    const batchedKernel = { ...kernel,
+      kwfex_gva_copy_from_v1(c, va, len, p) {
+        assert.equal(c, cpu);
+        assert.equal(p, stage);
+        chunks.push([va, len]);
+        const base = physical.get(va & ~MASK);
+        if (base === undefined) {
+          last = required = 1; faultVa = va; access = 0;
+          return last;
+        }
+        const off = Number(va & MASK);
+        assert(off + len <= 4096 && len <= 256);
+        new Uint8Array(kernelMemory.buffer, stageIndex, len)
+          .set(new Uint8Array(kernelMemory.buffer, base + off, len));
+        return 0;
+      },
+    };
+    const batch = createKdf1LinuxReader({ ...binding, kernel: batchedKernel, stageCapacity: 256 });
+    const page2 = expectedGuestVa + 16n;
+    physical.delete(page2);
+    assert.deepEqual(batch.readRecords(expectedGuestVa, 2),
+      { status: 1, faultVa: page2, faultKind: "page_fault" });
+    assert.deepEqual(chunks.splice(0), [[expectedGuestVa, 16], [page2, 240]]);
+    resetByCaller();
+    physical.set(page2, 0x4000);
+    const page = new Uint8Array(kernelMemory.buffer, 0x4000, 4096);
+    page.set(guestWire, 112);
+    const pair = batch.readRecords(expectedGuestVa, 2);
+    assert.equal(pair.status, 0);
+    assert.deepEqual(pair.bytes.subarray(0, 128), guestWire);
+    assert.deepEqual(pair.bytes.subarray(128), guestWire);
+    chunks.length = 0;
+    page.set(pair.bytes, 256);
+    const local = batch.readRecords(page2 + 256n, 2);
+    assert.deepEqual(local, pair);
+    assert.deepEqual(chunks, [[page2 + 256n, 256]]);
+    assert(new Uint8Array(kernelMemory.buffer, stageIndex, 256).every(v => v === 0));
+    const prepared = bridge.preparePacked(local.bytes.subarray(0, 128));
+    local.bytes.fill(0);
+    assert.equal(prepared.info.dstVa, LOW_DST_VA);
+    assert(Object.isFrozen(prepared.info));
+    assert.equal(bridge.preparePacked(local.bytes.subarray(0, 128)), null);
     assert.equal(bridge.getStats().dispatches, afterLinux.dispatches);
     assert.equal(bridge.getStats().kpf1Commits, afterLinux.kpf1Commits);
     checks++;

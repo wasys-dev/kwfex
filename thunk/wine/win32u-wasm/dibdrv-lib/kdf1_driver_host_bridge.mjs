@@ -90,25 +90,32 @@ function validKdf1(dv, flags = dv.getUint32(12, true)) {
   return true;
 }
 
-// Decode only a caller-owned 128-byte snapshot. The same validation is used
-// before passing a request to the resident driver.
-export function decodeKdf1Request(bytes) {
-  const packed = packedKdf1(bytes);
-  const dv = new DataView(packed.buffer, packed.byteOffset, KDF1_BYTES);
-  if (!validKdf1(dv)) return null;
-  const selfCopy = dv.getUint32(12, true) === KDF1_FLAG_SELF_COPY;
+function decodeKdf1Fields(dv, op, flags) {
   const request = {
-    driverOp: dv.getUint32(8, true), dstVa: dv.getBigUint64(16, true), srcVa: dv.getBigUint64(24, true),
+    driverOp: op, dstVa: dv.getBigUint64(16, true), srcVa: dv.getBigUint64(24, true),
     w: dv.getInt32(32, true), h: dv.getInt32(36, true), stride: dv.getInt32(40, true),
     l: dv.getInt32(44, true), t: dv.getInt32(48, true), r: dv.getInt32(52, true), b: dv.getInt32(56, true),
     constAlpha: dv.getUint8(72), alphaFormat: dv.getUint8(73),
   };
-  if (selfCopy) {
+  if (flags === KDF1_FLAG_SELF_COPY) {
     request.selfCopy = true;
     request.offsetX = dv.getInt32(76, true);
     request.offsetY = dv.getInt32(80, true);
   }
   return request;
+}
+
+// This API decodes its input immediately. Callers that also dispatch should
+// use preparePacked to decode the exact private copy being executed.
+export function decodeKdf1Request(bytes) {
+  // Copy even SharedArrayBuffer views before validating or decoding. A
+  // concurrent writer may change the input during the copy, but the fields
+  // validated and returned always come from the same private snapshot.
+  const packed = new Uint8Array(KDF1_BYTES);
+  typedArraySet.call(packed, packedKdf1(bytes));
+  const dv = new DataView(packed.buffer);
+  if (!validKdf1(dv)) return null;
+  return decodeKdf1Fields(dv, dv.getUint32(8, true), dv.getUint32(12, true));
 }
 
 function encodeKdf1(req) {
@@ -183,6 +190,9 @@ function allZero(dv, start, end) {
  * 128 bytes of KDF1 wire data as a Uint8Array. Both are synchronous and return
  * the driver status. Invalid wire fields return KDF1 EINVAL (2); invalid
  * packed types and lengths throw TypeError and RangeError respectively.
+ * `preparePacked(bytes)` validates an owned copy and returns its frozen fields
+ * and a dispatch closure, or null for invalid wire data. This lets a caller
+ * check the whole group before invoking even the first driver entry.
  *
  * `dispatchGuestVa(va, mm)` reads the KDF1 metadata through synchronous
  * `mm.readSpan(va, 128)` (or a reader function with the same signature).
@@ -402,7 +412,7 @@ export function createKdf1DriverBridge({
   const driverSize = ex.kwfex_drv_driver_size() >>> 0;
   const physdevSize = ex.kwfex_drv_physdev_size() >>> 0;
 
-  const runDispatch = (prepare, requestInfo = null) => {
+  const runDispatch = (prepare, requestInfo = null, decoded = null) => {
     if (destroyed) throw new Error("KDF1_BRIDGE_DESTROYED");
     if (dispatching) throw new Error("KDF1_BRIDGE_BUSY");
     dispatching = true;
@@ -415,7 +425,7 @@ export function createKdf1DriverBridge({
       typedArraySet.call(target, bytes);
       const op = dv.getUint32(8, true);
       const flags = dv.getUint32(12, true);
-      if (!validKdf1(dv, flags)) return recordStatus(2);
+      if (!decoded && !validKdf1(dv, flags)) return recordStatus(2);
       // Optional evidence uses the validated private snapshot, never a second
       // read of guest memory. No metadata object is created for ordinary calls.
       if (requestInfo) {
@@ -431,8 +441,11 @@ export function createKdf1DriverBridge({
       // Bind only the exact validated wire values. No view of Wasm memory is
       // used after the call, since a provider may grow it during a callback.
       binding = {
-        op, dstVa: dv.getBigUint64(16, true), srcVa: dv.getBigUint64(24, true),
-        w: dv.getInt32(32, true), h: dv.getInt32(36, true), stride: dv.getInt32(40, true),
+        op, dstVa: decoded ? decoded.dstVa : dv.getBigUint64(16, true),
+        srcVa: decoded ? decoded.srcVa : dv.getBigUint64(24, true),
+        w: decoded ? decoded.w : dv.getInt32(32, true),
+        h: decoded ? decoded.h : dv.getInt32(36, true),
+        stride: decoded ? decoded.stride : dv.getInt32(40, true),
         rop: dv.getUint32(60, true),
       };
       stats.dispatches++;
@@ -468,6 +481,14 @@ export function createKdf1DriverBridge({
     },
     dispatchPacked(bytes) {
       return runDispatch(() => packedKdf1(bytes));
+    },
+    preparePacked(bytes) {
+      const snapshot = new Uint8Array(KDF1_BYTES);
+      typedArraySet.call(snapshot, packedKdf1(bytes));
+      const dv = new DataView(snapshot.buffer);
+      if (!validKdf1(dv)) return null;
+      const info = Object.freeze(decodeKdf1Fields(dv, dv.getUint32(8, true), dv.getUint32(12, true)));
+      return { info, dispatch: () => runDispatch(() => snapshot, null, info) };
     },
     dispatchGuestVa(va, mm, includeRequestInfo = false) {
       let requestFault = null;

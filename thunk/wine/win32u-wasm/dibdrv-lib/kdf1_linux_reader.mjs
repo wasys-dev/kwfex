@@ -5,7 +5,9 @@ import { KDF1_BYTES } from "./kdf1_driver_host_bridge.mjs";
 // overlap reads through different adapters for the same kernel exports object.
 const activeKernels = new WeakSet();
 const LAST_REQUEST_OFFSET = 0xffffffffffffffffn - BigInt(KDF1_BYTES - 1);
-const REQUEST_BYTES = BigInt(KDF1_BYTES);
+const MAX_RECORDS = 256;
+const GUEST_PAGE_BYTES = 4096;
+const GUEST_PAGE_MASK = 4095n;
 
 function u32(value) {
   if (typeof value !== "number" || !Number.isInteger(value) ||
@@ -82,56 +84,100 @@ export function createKdf1LinuxReader({
     }
     return buffer;
   }
-  function stageView() {
-    return new Uint8Array(stageBuffer(), stageOffset, KDF1_BYTES);
+  function stageView(length) {
+    return new Uint8Array(stageBuffer(), stageOffset, length);
   }
   stageBuffer();
 
+  function beginRead() {
+    if (activeKernels.has(kernel)) throw new Error("KDF1_LINUX_READER_BUSY");
+    activeKernels.add(kernel);
+  }
+
+  // Called with the kernel lock held. A batch, when supplied, receives copies
+  // of the staged bytes; no view of private stage memory escapes this call.
+  function readChunk(guestVa, length, batch = null, offset = 0) {
+    let touchedStage = false;
+    try {
+      stageBuffer();
+      const previous = u32(kernel.kwfex_gva_last_status_v1());
+      if (previous !== 0) throw readError("KDF1_LINUX_RESET_REQUIRED", previous);
+
+      touchedStage = true;
+      const status = u32(kernel.kwfex_gva_copy_from_v1(cpuPtr, guestVa, length, stagePtr));
+      if (status === 0) {
+        // memory.grow may have detached the previous buffer during the copy.
+        const bytes = stageView(length);
+        if (!batch) return { status, bytes: new Uint8Array(bytes) };
+        batch.set(bytes, offset);
+        return { status };
+      }
+
+      const last = u32(kernel.kwfex_gva_last_status_v1());
+      const required = u32(kernel.kwfex_gva_required_page_fault_v1());
+      // Fault fields are meaningful only for a required guest page fault.
+      let faultVa = null, faultAccess = null;
+      if (required === 1) {
+        const rawVa = kernel.kwfex_gva_last_fault_addr_v1();
+        if (typeof rawVa !== "bigint") throw new TypeError("KDF1_LINUX_FAULT_VA");
+        faultVa = BigInt.asUintN(64, rawVa);
+        faultAccess = u32(kernel.kwfex_gva_last_fault_access_v1());
+      }
+      if (last === status && (status === 1 || status === 2) && required === 1 &&
+          faultAccess === 0 && faultVa >= guestVa && faultVa < guestVa + BigInt(length)) {
+        return { status, faultVa, faultKind: "page_fault" };
+      }
+      throw readError("KDF1_LINUX_READ_ERROR", status, {
+        requiredPageFault: required === 1, faultVa, faultAccess,
+      });
+    } finally {
+      // A failed copy or a trap must never expose an earlier snapshot.
+      if (touchedStage) stageView(length).fill(0);
+    }
+  }
+
   return {
     readSpan(guestVa, length) {
-      if (typeof guestVa !== "bigint" || guestVa < 0n ||
-          guestVa > LAST_REQUEST_OFFSET) {
+      if (typeof guestVa !== "bigint" || guestVa < 0n || guestVa > LAST_REQUEST_OFFSET) {
         throw new RangeError("KDF1_LINUX_GUEST_RANGE");
       }
       if (length !== KDF1_BYTES) throw new RangeError("KDF1_LINUX_LENGTH");
-      if (activeKernels.has(kernel)) throw new Error("KDF1_LINUX_READER_BUSY");
-      activeKernels.add(kernel);
-      let touchedStage = false;
+      beginRead();
       try {
-        stageBuffer();
-        const previous = u32(kernel.kwfex_gva_last_status_v1());
-        if (previous !== 0) throw readError("KDF1_LINUX_RESET_REQUIRED", previous);
-
-        touchedStage = true;
-        const status = u32(kernel.kwfex_gva_copy_from_v1(
-          cpuPtr, guestVa, KDF1_BYTES, stagePtr,
-        ));
-        if (status === 0) return { status, bytes: new Uint8Array(stageView()) };
-
-        const last = u32(kernel.kwfex_gva_last_status_v1());
-        const required = u32(kernel.kwfex_gva_required_page_fault_v1());
-        // The required-page-fault flag distinguishes a real guest fault from
-        // overflow, unsupported context, and other resolver errors. Fault
-        // fields are meaningful only when that flag is set.
-        let faultVa = null, faultAccess = null;
-        if (required === 1) {
-          const rawVa = kernel.kwfex_gva_last_fault_addr_v1();
-          if (typeof rawVa !== "bigint") throw new TypeError("KDF1_LINUX_FAULT_VA");
-          faultVa = BigInt.asUintN(64, rawVa);
-          faultAccess = u32(kernel.kwfex_gva_last_fault_access_v1());
+        return readChunk(guestVa, length);
+      } finally {
+        activeKernels.delete(kernel);
+      }
+    },
+    // Read 1..256 consecutive records in guest order. On success the caller
+    // owns the packed batch; on a fault no partial records are returned. Page splits
+    // preserve first-fault order even when a record straddles two pages.
+    readRecords(guestVa, count) {
+      if (!Number.isInteger(count) || count < 1 || count > MAX_RECORDS) {
+        throw new RangeError("KDF1_LINUX_COUNT");
+      }
+      const total = count * KDF1_BYTES;
+      if (typeof guestVa !== "bigint" || guestVa < 0n ||
+          guestVa > (1n << 64n) - BigInt(total)) {
+        throw new RangeError("KDF1_LINUX_GUEST_RANGE");
+      }
+      beginRead();
+      let bytes, complete = false;
+      try {
+        bytes = new Uint8Array(total);
+        for (let offset = 0; offset < total;) {
+          const cursor = guestVa + BigInt(offset);
+          const pageLeft = GUEST_PAGE_BYTES - Number(cursor & GUEST_PAGE_MASK);
+          const length = Math.min(total - offset, stageCapacity, pageLeft);
+          const result = readChunk(cursor, length, bytes, offset);
+          if (result.status !== 0) return result;
+          offset += length;
         }
-        if (last === status && (status === 1 || status === 2) &&
-            required === 1 && faultAccess === 0 &&
-            faultVa >= guestVa && faultVa < guestVa + REQUEST_BYTES) {
-          return { status, faultVa, faultKind: "page_fault" };
-        }
-        throw readError("KDF1_LINUX_READ_ERROR", status, {
-          requiredPageFault: required === 1, faultVa, faultAccess,
-        });
+        complete = true;
+        return { status: 0, bytes };
       } finally {
         try {
-          // A failed copy or a trap must never expose an earlier snapshot.
-          if (touchedStage) stageView().fill(0);
+          if (!complete && bytes) bytes.fill(0);
         } finally {
           activeKernels.delete(kernel);
         }

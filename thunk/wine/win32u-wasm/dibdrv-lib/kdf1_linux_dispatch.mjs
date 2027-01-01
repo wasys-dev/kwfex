@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Synchronous KDF1 dispatch for Linux ABI 10 / UP64. The caller owns the
 // dedicated 4096-byte guest scratch at a2 and the dispatcher implementation.
-import { createKdf1DriverBridge, decodeKdf1Request, KDF1_BYTES, KDF1_OPS } from "./kdf1_driver_host_bridge.mjs";
+import { createKdf1DriverBridge, KDF1_BYTES, KDF1_OPS } from "./kdf1_driver_host_bridge.mjs";
 import { createKdf1LinuxReader } from "./kdf1_linux_reader.mjs";
 
 const MAGIC = 0x4b444631n;
@@ -352,20 +352,21 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         for (const p of ctx.plans) plans.push(decodePlan(p, ctx));
       } else {
         // Snapshot and validate every record before calling the driver.
-        const snapshots = [];
-        for (let i = 0; i < requestCount; ++i) {
-          const read = reader.readSpan(request + BigInt(i) * BigInt(KDF1_BYTES), KDF1_BYTES);
-          if (read.status !== 0) throw kernelFault(ctx, "request", 0);
-          snapshots.push(read.bytes);
+        const read = reader.readRecords(request, requestCount);
+        if (read.status !== 0) throw kernelFault(ctx, "request", 0);
+        const snapshots = [], requests = [];
+        for (let offset = 0; offset < read.bytes.length; offset += KDF1_BYTES) {
+          const record = bridge.preparePacked(read.bytes.subarray(offset, offset + KDF1_BYTES));
+          if (!record) throw new InvalidRequest("KDF1_LIVE_REQUEST_CONTRACT");
+          snapshots.push(record);
+          requests.push(record.info);
         }
-        const requests = snapshots.map(decodeKdf1Request);
-        if (requests.some((r) => r === null)) throw new InvalidRequest("KDF1_LIVE_REQUEST_CONTRACT");
         validateBlendBatch(requests, scratch);
         requestInfo = requests[0];
         // Check each generated plan against the clip which generated it.
         for (let i = 0; i < requestCount; ++i) {
           const begin = ctx.plans.length;
-          const status = bridge.dispatchPacked(snapshots[i]);
+          const status = snapshots[i].dispatch();
           if (status !== 0) throw new Error(`KDF1_LIVE_DRIVER_STATUS:${status}`);
           if (ctx.plans.length === begin) throw new Error("KDF1_LIVE_EMPTY_BATCH_PLAN");
           for (let n = begin; n < ctx.plans.length; ++n) {
