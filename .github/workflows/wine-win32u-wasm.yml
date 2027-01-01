@@ -661,7 +661,7 @@ jobs:
             --export=kwfex_drv_last_status \
             --export=kwfex_drv_alpha_blend --export=kwfex_drv_bitblt --export=kwfex_drv_patblt \
             --export=kwfex_drv_line_to --export=kwfex_drv_rectangle --export=kwfex_drv_composite_scene \
-            --export=kwfex_drv_composite_scene_lmm --export=kwfex_drv_lmm_commits --export=kwfex_drv_lmm_fault \
+            --export=kwfex_drv_composite_scene_lmm --export=kwfex_drv_lmm_commits --export=kwfex_drv_lmm_fault --export=kwfex_drv_lmm_step \
             --export=kwfex_drv_test_mit_helpers \
             --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \

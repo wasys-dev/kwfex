@@ -556,6 +556,7 @@ extern int32_t kwfex_lmm_kpf1_commit(const void *req_mem0, const RECT *rects_mem
 static primitive_funcs g_lmm_funcs_8888;
 static int32_t  g_lmm_fault = 0;
 static uint32_t g_lmm_commits = 0u;
+static int32_t  g_lmm_step = 0;
 
 static void lmm_fill_base_req(kwfex_dibdrv_prim_req_v1 *q, uint32_t op, const dib_info *dst, const dib_info *src) {
   memset(q, 0, sizeof(*q));
@@ -670,6 +671,9 @@ uint32_t kwfex_drv_lmm_commits(void) { return g_lmm_commits; }
 __attribute__((visibility("default")))
 int32_t kwfex_drv_lmm_fault(void) { return g_lmm_fault; }
 
+__attribute__((visibility("default")))
+int32_t kwfex_drv_lmm_step(void) { return g_lmm_step; }
+
 /* Runs ALL 7 unmodified Wine 11.0 dib_driver ops with pixel buffers strictly in Linux-MM mem1! */
 __attribute__((visibility("default")))
 int32_t kwfex_drv_composite_scene_lmm(uint64_t dst_va, uint64_t src_va, uint8_t ca, uint8_t af) {
@@ -681,6 +685,7 @@ int32_t kwfex_drv_composite_scene_lmm(uint64_t dst_va, uint64_t src_va, uint8_t 
   g_lmm_funcs_8888.blend_rects = lmm_blend_rects;
   g_lmm_fault = 0;
   g_lmm_commits = 0u;
+  g_lmm_step = 0;
 
   init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, (uint8_t *)(uintptr_t)dst_va, W, H, ST);
   init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, (uint8_t *)(uintptr_t)src_va, W, H, ST);
@@ -698,50 +703,64 @@ int32_t kwfex_drv_composite_scene_lmm(uint64_t dst_va, uint64_t src_va, uint8_t 
 
   struct bitblt_coords dc, sc;
   BOOL ok = TRUE;
+  g_lmm_step = 1;
   g_solid_logbrush.lbColor = 0x00201008u;
   dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
   fill_coords(&dc, 0, 0, W, H);
-  ok = ok && dibdrv_PatBlt(&g_dst_pdev.dev, &dc, PATCOPY);
+  ok = dibdrv_PatBlt(&g_dst_pdev.dev, &dc, PATCOPY);
   if (g_lmm_fault != 0) return g_lmm_fault;
+  if (!ok) return -(100 + g_lmm_step);
 
+  g_lmm_step = 2;
   g_solid_logpen.lopnColor = 0x00eecc44u;
   g_solid_logbrush.lbColor = 0x00334455u;
   dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
   dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
-  ok = ok && dibdrv_Rectangle(&g_dst_pdev.dev, 4, 4, 60, 60);
+  ok = dibdrv_Rectangle(&g_dst_pdev.dev, 4, 4, 60, 60);
   if (g_lmm_fault != 0) return g_lmm_fault;
+  if (!ok) return -(100 + g_lmm_step);
 
+  g_lmm_step = 3;
   g_solid_logpen.lopnColor = 0x00ffffffu;
   g_solid_logbrush.lbColor = 0x001122aau;
   dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
   dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
-  ok = ok && dibdrv_Rectangle(&g_dst_pdev.dev, 12, 12, 36, 36);
+  ok = dibdrv_Rectangle(&g_dst_pdev.dev, 12, 12, 36, 36);
   if (g_lmm_fault != 0) return g_lmm_fault;
+  if (!ok) return -(100 + g_lmm_step);
 
+  g_lmm_step = 4;
   g_solid_logpen.lopnColor = 0x0000ff88u;
   dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
   g_dst_attr.cur_pos.x = 4; g_dst_attr.cur_pos.y = 4;
-  ok = ok && dibdrv_LineTo(&g_dst_pdev.dev, 59, 59);
+  ok = dibdrv_LineTo(&g_dst_pdev.dev, 59, 59);
   if (g_lmm_fault != 0) return g_lmm_fault;
+  if (!ok) return -(100 + g_lmm_step);
 
+  g_lmm_step = 5;
   g_solid_logpen.lopnColor = 0x00ff8800u;
   dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
   g_dst_attr.cur_pos.x = 59; g_dst_attr.cur_pos.y = 4;
-  ok = ok && dibdrv_LineTo(&g_dst_pdev.dev, 4, 59);
+  ok = dibdrv_LineTo(&g_dst_pdev.dev, 4, 59);
   if (g_lmm_fault != 0) return g_lmm_fault;
+  if (!ok) return -(100 + g_lmm_step);
 
+  g_lmm_step = 6;
   fill_coords(&dc, 32, 16, 24, 24);
   fill_coords(&sc, 32, 16, 24, 24);
-  ok = ok && dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, SRCCOPY);
+  ok = dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, SRCCOPY);
   if (g_lmm_fault != 0) return g_lmm_fault;
+  if (!ok) return -(100 + g_lmm_step);
 
+  g_lmm_step = 7;
   fill_coords(&dc, 20, 20, 32, 32);
   fill_coords(&sc, 20, 20, 32, 32);
   BLENDFUNCTION bf = { 0, 0, ca, af };
-  ok = ok && dibdrv_AlphaBlend(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, bf);
+  ok = dibdrv_AlphaBlend(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, bf);
   if (g_lmm_fault != 0) return g_lmm_fault;
+  if (!ok) return -(100 + g_lmm_step);
 
-  return ok ? 7 : -1;
+  return 7;
 }
 
 /* Hybrid-MM proof: expose private mem0 physdev address + emit pure GuestVA 192B KPF1 req (ZERO mem0 escapes!). */

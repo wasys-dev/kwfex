@@ -362,9 +362,17 @@ let hybridProof;
     assert.ok(rq.readBigUInt64LE(64) >= mem0Bytes, "lmm req dst_va must not point into mem0");
     if (rq.readUInt32LE(8) !== 1) assert.ok(rq.readBigUInt64LE(128) >= mem0Bytes, "lmm req src_va must not point into mem0");
     wBytes(REQ_VA, rq);
-    return zc.kwfex_dib_zc_dispatch_req(REQ_VA);
+    const rc = zc.kwfex_dib_zc_dispatch_req(REQ_VA);
+    if (rc !== 0 && !expectLmmFault) {
+      const r0 = n > 0 ? [Buffer.from(memView().subarray(Number(rcPtr0), Number(rcPtr0) + 16))] : [];
+      const r0s = r0.length ? `[${r0[0].readInt32LE(0)},${r0[0].readInt32LE(4)},${r0[0].readInt32LE(8)},${r0[0].readInt32LE(12)}]` : "none";
+      console.error(`KPF1_COMMIT_FAIL rc=${rc} step=${ex.kwfex_drv_lmm_step()} op=${rq.readUInt32LE(8)} n=${n} dst=0x${rq.readBigUInt64LE(64).toString(16)} src=0x${rq.readBigUInt64LE(128).toString(16)} r0=${r0s} commits=${ex.kwfex_drv_lmm_commits()}`);
+    }
+    return rc;
   };
-  assert.equal(ex.kwfex_drv_composite_scene_lmm(DST_VA, SRC_VA, 191, 1), 7, "7-op lmm scene must return 7");
+  let expectLmmFault = false;
+  const lmmRc = ex.kwfex_drv_composite_scene_lmm(DST_VA, SRC_VA, 191, 1);
+  assert.equal(lmmRc, 7, `7-op lmm scene must return 7 (got ${lmmRc}, step=${ex.kwfex_drv_lmm_step()}, fault=${ex.kwfex_drv_lmm_fault()}, commits=${ex.kwfex_drv_lmm_commits()})`);
   assert.equal(ex.kwfex_drv_lmm_fault(), 0);
   const lmmCommits = ex.kwfex_drv_lmm_commits() >>> 0;
   assert.ok(lmmCommits >= 7, `expected >=7 KPF1 commits, got ${lmmCommits}`);
@@ -374,6 +382,7 @@ let hybridProof;
   checks += 3;
 
   /* Fault guard on full 7-op LMM scene: COW_RO=-5 & code_flag=-6 abort with storeCalls=0 and zero mutation! */
+  expectLmmFault = true;
   for (const [m, expRc] of [[{ cowRo: true }, -5], [{ codeMarked: true }, -6]]) {
     wBytes(DST_VA, zeroBuf); setMode(lastP, 4096, m); storeCalls = 0;
     assert.equal(ex.kwfex_drv_composite_scene_lmm(DST_VA, SRC_VA, 191, 1), expRc);
