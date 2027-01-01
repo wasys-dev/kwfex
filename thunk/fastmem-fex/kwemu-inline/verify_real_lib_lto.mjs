@@ -47,7 +47,10 @@ function readInlineActions(run, profile) {
     [1, 1, 1, 1]);
   assert.deepEqual(actions.map((action) => action.residentInstanceReuses),
     [0, 1, 2, 3]);
-  const expectedPageSliceMisses = ['0', '0', '1', '1'];
+  // The cold warmup first probes the inline span, records one miss, runs the
+  // full checked preflight, then retries successfully. The warm measure must
+  // use only the resident inline spans; protection probes each miss once.
+  const expectedPageSliceMisses = ['1', '0', '1', '1'];
   for (const [index, action] of actions.entries()) {
     assert.equal(action.mode, 'd');
     assert.equal(action.profile, profile);
@@ -123,7 +126,7 @@ function readInlineActions(run, profile) {
   assert.deepEqual(summaries.map((item) => item.completed), [1, 2, 2, 2]);
   assert.deepEqual(summaries.map((item) => item.rejected), [0, 0, 1, 2]);
   assert.deepEqual(summaries.map((item) => item.pageSliceMisses),
-    ['0', '0', '1', '2'],
+    ['1', '1', '2', '3'],
     `${run.path}: cumulative protection page-slice misses differ`);
   assert.ok(BigInt(summaries[1].pageSliceHits) >
     BigInt(summaries[0].pageSliceHits),
@@ -166,7 +169,7 @@ function readInlineActions(run, profile) {
     `${run.path}: expected a raw emitter code-flag guard signal`);
   assert.equal(summary.codePreflightRejects, 1);
   assert.ok(BigInt(summary.pageSliceHits) > 0n);
-  assert.equal(summary.pageSliceMisses, '2');
+  assert.equal(summary.pageSliceMisses, '3');
   const hostSummaryPrefix = `KWFEX_INLINE_HOST_SUMMARY mode=d profile=${profile} `;
   const hostSummaryLine = run.text.split(/\r?\n/)
     .find((line) => line.startsWith(hostSummaryPrefix));

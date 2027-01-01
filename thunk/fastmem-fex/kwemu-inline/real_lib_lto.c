@@ -104,6 +104,32 @@ static int ranges_overlap(uint64_t left, uint64_t left_length,
 	return left < right_end && right < left_end;
 }
 
+/* Resolve and validate every input and output span before checksum_rounds()
+ * can modify output. A failed first pass may mean the current CPU TLB has not
+ * been warmed yet; the caller then performs the complete checked preflight
+ * and retries all four spans. */
+static int32_t resolve_real_lib_spans(uint64_t source_va, uint64_t output_va,
+				      real_lib_io_t *io)
+{
+	int32_t span = kwfex_raw_page_slice_read_span(source_va, 32768,
+						      &io->source0);
+	if (span != 32768)
+		return -KWFEX_GVA_ST_UNMAPPED;
+	span = kwfex_raw_page_slice_read_span(source_va + 32768u, 32768,
+					      &io->source1);
+	if (span != 32768)
+		return -KWFEX_GVA_ST_UNMAPPED;
+	span = kwfex_raw_page_slice_write_span(output_va, 32768, &io->output);
+	if (span != 32768)
+		return -KWFEX_GVA_ST_COW_RO;
+	uint64_t output1;
+	span = kwfex_raw_page_slice_write_span(output_va + 32768u,
+						 32768, &output1);
+	if (span != 32768 || output1 != io->output + 32768u)
+		return -KWFEX_GVA_ST_COW_RO;
+	return KWFEX_GVA_ST_OK;
+}
+
 __attribute__((export_name("kwfex_real_lib_lto_run")))
 int32_t kwfex_real_lib_lto_run(uint64_t source_va, uint64_t output_va,
 			       uint32_t input_bytes, uint32_t rounds)
@@ -114,34 +140,22 @@ int32_t kwfex_real_lib_lto_run(uint64_t source_va, uint64_t output_va,
 	const uint64_t output_bytes = KWFEX_REAL_LIB_OUTPUT_BYTES;
 	if (ranges_overlap(source_va, input_bytes, output_va, output_bytes))
 		return -KWFEX_GVA_ST_OVERFLOW;
-	int32_t status = kwfex_raw_preflight_read_span(source_va, input_bytes);
-	if (status != 0)
-		return status;
-	status = kwfex_raw_preflight_write_span(output_va, output_bytes);
-	if (status != 0)
-		return status;
 
 	real_lib_io_t io;
-	int32_t span = kwfex_raw_page_slice_read_span(source_va, 32768,
-						      &io.source0);
-	if (span != 32768)
-		return -KWFEX_GVA_ST_UNMAPPED;
-	span = kwfex_raw_page_slice_read_span(source_va + 32768u, 32768,
-					      &io.source1);
-	if (span != 32768)
-		return -KWFEX_GVA_ST_UNMAPPED;
-	span = kwfex_raw_page_slice_write_span(output_va, 32768, &io.output);
-	if (span != 32768)
-		return -KWFEX_GVA_ST_COW_RO;
-	uint64_t output1;
-	span = kwfex_raw_page_slice_write_span(output_va + 32768u,
-						 32768, &output1);
-	if (span != 32768)
-		return -KWFEX_GVA_ST_COW_RO;
-	/* Store the second output slice immediately after the first in the same
-	 * 16-page physical run; the returned offset is checked before processing. */
-	if (output1 != io.output + 32768u)
-		return -KWFEX_GVA_ST_COW_RO;
+	int32_t status = resolve_real_lib_spans(source_va, output_va, &io);
+	if (status != KWFEX_GVA_ST_OK) {
+		/* Cold or stale TLB entries take the checked path. It validates both
+		 * complete ranges before any output byte is changed. */
+		status = kwfex_raw_preflight_read_span(source_va, input_bytes);
+		if (status != 0)
+			return status;
+		status = kwfex_raw_preflight_write_span(output_va, output_bytes);
+		if (status != 0)
+			return status;
+		status = resolve_real_lib_spans(source_va, output_va, &io);
+		if (status != KWFEX_GVA_ST_OK)
+			return status;
+	}
 	checksum_rounds(&io, rounds);
 	return KWFEX_GVA_ST_OK;
 }
