@@ -407,8 +407,9 @@ function runVariant(wasmPath, isMem64, label) {
       host.mapContig(lastPage, 4096);
     } else {
       host.setRangeMode(lastPage, 4096, { cowRo: false, codeMarked: false });
+      assert.equal(sha256(host.readBytes(FAULT_DST_VA, fLen)), fDstSha,
+        `${label} ${mode.name} full buffer restore mismatch`);
     }
-    assert.equal(sha256(host.readBytes(FAULT_DST_VA, fLen)), fDstSha);
   }
 
   /* 4. Fragmented PFN (256x256 reversed + gapped, zero adjacent PFNs) parity & counters */

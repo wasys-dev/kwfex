@@ -1530,7 +1530,9 @@ jobs:
           if ops["load8x8_u"] < 1 or ops["load16x4_u"] < 1 or ops["load32_zero"] < 1 or ops["store64_lane"] < 1 or ops["memory_copy"] < 1 or ops["memory_fill"] < 1:
               raise SystemExit(f"expected v128.load8x8_u, load16x4_u, load32_zero, store64_lane, memory.copy and memory.fill in multi_z3e_v128: {ops}")
           if ops["extract_lane"] != 0 or ops["replace_lane"] != 0:
-              exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$\S+|\d+)\)\)', wat)}
+              exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$[^\s)]+|\d+)\)\)', wat)}
+              for m in re.finditer(r'\(func\s+(\$[^\s)]+)\s+\(export "([^"]+)"\)', wat):
+                  exp_map[m.group(1)] = m.group(2)
               culprits = []
               cur_fn = None
               cur_hdr = ""
@@ -1916,7 +1918,9 @@ jobs:
           call_re = re.compile(r"\bcall\s+(\$\S+|\d+)\b")
           def parse_wat(path):
               wat = pathlib.Path(path).read_text()
-              exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$\S+|\d+)\)\)', wat)}
+              exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$[^\s)]+|\d+)\)\)', wat)}
+              for m in re.finditer(r'\(func\s+(\$[^\s)]+)\s+\(export "([^"]+)"\)', wat):
+                  exp_map[m.group(1)] = m.group(2)
               per_fn = {}
               cur_id = None
               cur_lines = 0
@@ -1976,7 +1980,7 @@ jobs:
           scalar_arms = ["ab_8888_arm_a_scalar_row", "ab_8888_arm_b_scalar_flat", "ab_32_arm_a_scalar_row", "ab_32_arm_b_scalar_flat"]
           simd_arms = ["ab_8888_arm_c_simd_row", "ab_8888_arm_d_simd_flat", "ab_32_arm_c_simd_row", "ab_32_arm_d_simd_flat"]
           arms = {k: c2["per_fn"].get(k) for k in scalar_arms + simd_arms}
-          raw_arms = {k: raw["per_fn"].get(k) for k in scalar_arms + simd_arms}
+          raw_arms = {k: (raw["per_fn"].get(k) or raw["per_fn"].get("$" + k)) for k in scalar_arms + simd_arms}
           audit = {
               "schema": "kwfex.alphablend-4arm-wat-audit.v2",
               "total_v128": c2["total_v128"],
@@ -1994,7 +1998,8 @@ jobs:
           for k in scalar_arms:
               assert arms[k] is not None and arms[k]["v128"] == 0 and arms[k]["v128_trans"] == 0, f"scalar arm {k} has v128 ops: {arms[k]}"
           for k in simd_arms:
-              assert arms[k] is not None and arms[k]["v128"] > 0, f"simd arm {k} has zero direct v128 ops: {arms[k]} raw={raw_arms[k]}"
+              assert arms[k] is not None and arms[k]["v128_trans"] > 0, f"simd arm {k} has zero transitive v128 ops: {arms[k]} raw={raw_arms[k]}"
+              assert raw_arms[k] is not None and raw_arms[k]["v128"] > 0, f"raw simd arm {k} has zero v128 ops: {raw_arms[k]}"
           PY
           node --check "$ICD/test_h3_alphablend_4arm_ablation.mjs"
           node "$ICD/test_h3_alphablend_4arm_ablation.mjs" \
