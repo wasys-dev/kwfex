@@ -21,6 +21,9 @@
 #define KTX1_FMT_BGRA 0u
 #define KTX1_FMT_RGBA 1u
 
+#define KTX1_FLAG_GRAY    0u /* 8-bit grayscale AA (FT_RENDER_MODE_NORMAL) */
+#define KTX1_FLAG_LCD_RGB 1u /* 24-bit ClearType LCD RGB subpixel (FT_RENDER_MODE_LCD) */
+
 struct __attribute__((packed)) ktx1_glyph_item_v1 {
   uint32_t codepoint; /* @0  Unicode codepoint */
   int32_t  pen_x;     /* @4  Baseline pen X in pixels */
@@ -45,7 +48,7 @@ struct __attribute__((packed)) ktx1_text_run_req_v1 {
   uint32_t dst_width;        /* @64 DIB width in pixels */
   uint32_t dst_height;       /* @68 DIB height in pixels */
   uint32_t dst_stride;       /* @72 DIB row stride in bytes (>= dst_width * 4) */
-  uint32_t reserved0;        /* @76 */
+  uint32_t flags;            /* @76 KTX1_FLAG_GRAY (0) or KTX1_FLAG_LCD_RGB (1) */
   uint32_t out_glyphs_drawn; /* @80 Output: glyphs composited */
   uint32_t out_cache_hits;   /* @84 Output: resident LRU cache hits this run */
   uint32_t out_cache_misses; /* @88 Output: resident LRU cache misses this run */

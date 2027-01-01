@@ -21,6 +21,7 @@ const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[
 const ktxWasmPath = opt("--ktx-w64");
 const ktxFontPath = opt("--font");
 const ktxOracleBgraPath = opt("--ktx-oracle-bgra");
+const ktxOracleLcdPath = opt("--ktx-oracle-lcd-bgra");
 const ktxOracleMetaPath = opt("--ktx-oracle-meta");
 const kadWasmPath = opt("--kad-w64");
 const kadPngPath = opt("--kad-png");
@@ -32,8 +33,9 @@ const kbtAtlasPath = opt("--kbt-atlas");
 const kbtCmdsPath = opt("--kbt-cmds");
 const kbtOracleFramePath = opt("--kbt-oracle-frame");
 const reportOut = opt("--report");
+const summaryMdOut = opt("--summary-md");
 
-assert.ok(ktxWasmPath && ktxFontPath && ktxOracleBgraPath && ktxOracleMetaPath &&
+assert.ok(ktxWasmPath && ktxFontPath && ktxOracleBgraPath && ktxOracleLcdPath && ktxOracleMetaPath &&
   kadWasmPath && kadPngPath && kadZlibPath && kadOracleOvPath && kadOracleBlPath &&
   kbtWasmPath && kbtAtlasPath && kbtCmdsPath && kbtOracleFramePath,
   "missing required arguments");
@@ -234,7 +236,7 @@ for (let i = 0; i < n64; i++) {
 }
 ktxHost.writeBytes(VA_ITM, items64);
 
-const buildKtxReq = (count) => {
+const buildKtxReq = (count, flags = 0) => {
   const r = Buffer.alloc(96);
   r.writeUInt32LE(0x3158544b, 0);
   r.writeUInt32LE(1, 4);
@@ -252,6 +254,7 @@ const buildKtxReq = (count) => {
   r.writeUInt32LE(ktxMeta.width, 64);
   r.writeUInt32LE(ktxMeta.height, 68);
   r.writeUInt32LE(ktxMeta.stride, 72);
+  r.writeUInt32LE(flags, 76); /* 0=GRAY, 1=LCD_RGB */
   return r;
 };
 const req64 = buildKtxReq(n64);
@@ -322,6 +325,61 @@ ok(ktx.ktx1_render_text_run(VA_REQ) === 0, "KTX1 256-glyph single-crossing parag
 const p256Stats = Buffer.from(ktxHost.readBytes(VA_REQ + 80n, 16));
 ok(p256Stats.readUInt32LE(4) === 256 && p256Stats.readUInt32LE(8) === 0, "KTX1 256-glyph 100% cache hit");
 
+/* KTX1 ClearType LCD RGB subpixel mode (KTX1_FLAG_LCD_RGB=1):
+ * must NOT collide with warm grayscale entries in the 128-entry LRU cache! */
+const ktxOracleLcd = readFileSync(ktxOracleLcdPath);
+const ktxOracleLcdSha = sha256(ktxOracleLcd);
+ktxHost.writeBytes(VA_ITM, items64);
+const reqLcd = buildKtxReq(n64, 1);
+ktxHost.writeBytes(VA_DIB, bgBuf);
+ktxHost.writeBytes(VA_REQ, reqLcd);
+ktxHost.roPages.add(midDibPage);
+ktxHost.resetCounters();
+ok(ktx.ktx1_render_text_run(VA_REQ) === -5 && ktxHost.writeSlices === 0 &&
+   Buffer.from(ktxHost.readBytes(VA_DIB, dibBytes)).equals(bgBuf),
+  "KTX1 LCD COW-RO aborted with -5 & 0 bytes mutated");
+ktxHost.roPages.delete(midDibPage);
+ktxHost.codePages.add(midDibPage);
+ktxHost.resetCounters();
+ok(ktx.ktx1_render_text_run(VA_REQ) === -6 && ktxHost.writeSlices === 0,
+  "KTX1 LCD CODE_PAGE aborted with -6 & 0 writes");
+ktxHost.codePages.delete(midDibPage);
+
+const tLcdCold0 = performance.now();
+ok(ktx.ktx1_render_text_run(VA_REQ) === 0, "KTX1 LCD cold run ok");
+const lcdColdMs = performance.now() - tLcdCold0;
+const lcdColdSt = Buffer.from(ktxHost.readBytes(VA_REQ + 80n, 16));
+const lcdColdHits = lcdColdSt.readUInt32LE(4);
+const lcdColdMisses = lcdColdSt.readUInt32LE(8);
+ok(lcdColdMisses > 0, `KTX1 LCD entries did not collide with gray cache (misses=${lcdColdMisses})`);
+ok(sha256(ktxHost.readBytes(VA_DIB, dibBytes)) === ktxOracleLcdSha,
+  `KTX1 LCD cold SHA-256 exact match (${ktxOracleLcdSha.slice(0, 12)})`);
+
+const lcdWarmSamples = [];
+let lcdWarmHits = 0, lcdWarmMisses = 0;
+for (let r = 0; r < 11; r++) {
+  ktxHost.writeBytes(VA_DIB, bgBuf);
+  ktxHost.writeBytes(VA_REQ, reqLcd);
+  const t0 = performance.now();
+  ok(ktx.ktx1_render_text_run(VA_REQ) === 0, "KTX1 LCD warm run ok");
+  lcdWarmSamples.push(performance.now() - t0);
+  const st = Buffer.from(ktxHost.readBytes(VA_REQ + 80n, 16));
+  lcdWarmHits = st.readUInt32LE(4);
+  lcdWarmMisses = st.readUInt32LE(8);
+  ok(sha256(ktxHost.readBytes(VA_DIB, dibBytes)) === ktxOracleLcdSha, "KTX1 LCD warm parity exact");
+}
+ok(lcdWarmMisses === 0 && lcdWarmHits === n64, `KTX1 LCD warm LRU 100% hit (${lcdWarmHits}/${n64})`);
+const lcdWarmMs = median(lcdWarmSamples);
+
+/* Confirm grayscale entries are STILL resident & uncorrupted after LCD run! */
+ktxHost.writeBytes(VA_DIB, bgBuf);
+ktxHost.writeBytes(VA_REQ, req64);
+ok(ktx.ktx1_render_text_run(VA_REQ) === 0, "KTX1 gray post-LCD run ok");
+const grayPostSt = Buffer.from(ktxHost.readBytes(VA_REQ + 80n, 16));
+ok(grayPostSt.readUInt32LE(4) === n64 && grayPostSt.readUInt32LE(8) === 0 &&
+   sha256(ktxHost.readBytes(VA_DIB, dibBytes)) === ktxOracleSha,
+  "KTX1 gray cache preserved intact alongside LCD entries");
+
 /* KTX1 Fine-grained baseline (64 crossings, exact same FreeType + cache + blend) */
 ktx.ktx1_reset_cache();
 ktxHost.writeBytes(VA_DIB, bgBuf);
@@ -358,7 +416,7 @@ const modeledSpeedup = fineModeledTotalMs / coarseModeledTotalMs;
 ok(ktx.ktx1_done_face(faceH) === 0, "KTX1 done_face ok");
 ok(ktx.ktx1_render_text_run(VA_REQ) === -2, "KTX1 post-free UAF rejected -2");
 
-console.log(`PASS [KTX1_COARSE_TEXT_RUN] glyphs=${n64} crossings_coarse=1 crossings_fine=${n64} cold_misses=${coarseColdStats.readUInt32LE(8)} cold_hits=${coarseColdStats.readUInt32LE(4)} warm_hits=${warmHits}/${n64} p256_hits=256/256 sha=${ktxOracleSha.slice(0, 12)} slices_coarse=${coarseColdSlices.read}r/${coarseColdSlices.write}w slices_fine=${fineColdSlices.read}r/${fineColdSlices.write}w v8_fine_warm_ms=${fineWarmMs.toFixed(3)} v8_coarse_warm_ms=${coarseWarmMs.toFixed(3)} modeled_9.5us_fine_ms=${fineModeledTotalMs.toFixed(3)} modeled_9.5us_coarse_ms=${coarseModeledTotalMs.toFixed(3)} modeled_speedup=${modeledSpeedup.toFixed(1)}x cow_ro=-5 code_flag=-6 unmapped=-1 liveLinuxIntegration=false`);
+console.log(`PASS [KTX1_COARSE_TEXT_RUN] glyphs=${n64} crossings_coarse=1 crossings_fine=${n64} cold_misses=${coarseColdStats.readUInt32LE(8)} cold_hits=${coarseColdStats.readUInt32LE(4)} warm_hits=${warmHits}/${n64} lcd_cold_misses=${lcdColdMisses} lcd_warm_hits=${lcdWarmHits}/${n64} lcd_sha=${ktxOracleLcdSha.slice(0, 12)} p256_hits=256/256 sha=${ktxOracleSha.slice(0, 12)} slices_coarse=${coarseColdSlices.read}r/${coarseColdSlices.write}w slices_fine=${fineColdSlices.read}r/${fineColdSlices.write}w v8_fine_warm_ms=${fineWarmMs.toFixed(3)} v8_coarse_warm_ms=${coarseWarmMs.toFixed(3)} v8_lcd_warm_ms=${lcdWarmMs.toFixed(3)} modeled_9.5us_fine_ms=${fineModeledTotalMs.toFixed(3)} modeled_9.5us_coarse_ms=${coarseModeledTotalMs.toFixed(3)} modeled_speedup=${modeledSpeedup.toFixed(1)}x cow_ro=-5 code_flag=-6 unmapped=-1 liveLinuxIntegration=false`);
 
 /* ============================================================================
  * 2. KAD1 — Coarse Batched Asset Decode (libpng 1.6.44 + zlib 1.3.1) + DIB Blit
@@ -762,10 +820,15 @@ const report = {
     coarseCrossings: 1,
     fineCrossings: n64,
     oracleSha256: ktxOracleSha,
+    oracleLcdSha256: ktxOracleLcdSha,
     coldCacheHits: coarseColdStats.readUInt32LE(4),
     coldCacheMisses: coarseColdStats.readUInt32LE(8),
     warmCacheHits: warmHits,
     warmCacheMisses: warmMisses,
+    lcdColdHits,
+    lcdColdMisses,
+    lcdWarmHits,
+    lcdWarmMisses,
     coarseSlices: coarseColdSlices,
     fineSlices: fineColdSlices,
     measuredV8Ms: {
@@ -773,6 +836,8 @@ const report = {
       fineWarmMedian: Number(fineWarmMs.toFixed(3)),
       coarseCold: Number(coarseColdMs.toFixed(3)),
       coarseWarmMedian: Number(coarseWarmMs.toFixed(3)),
+      lcdCold: Number(lcdColdMs.toFixed(3)),
+      lcdWarmMedian: Number(lcdWarmMs.toFixed(3)),
     },
     modeledBoundaryTax9_5usMs: {
       fineWarmTotal: Number(fineModeledTotalMs.toFixed(3)),
@@ -828,4 +893,23 @@ const report = {
 if (reportOut) {
   mkdirSync(dirname(reportOut), { recursive: true });
   writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
+}
+if (summaryMdOut) {
+  const md = [
+    "### Coarse-Grained `wasm64` Pipelines Summary (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
+    "",
+    "| Pipeline | Workload | Crossings (Fine → Coarse) | Measured V8 ms (Fine / Coarse) | Modeled `9.5 μs/crossing` ms (Fine → Coarse) | Parity SHA-256 | Imports |",
+    "| --- | --- | ---: | ---: | ---: | --- | --- |",
+    `| \`KTX1\` Gray | 64-char DejaVuSans 24px (warm LRU ${warmHits}/${n64}) | ${n64} → 1 | ${fineWarmMs.toFixed(3)} / ${coarseWarmMs.toFixed(3)} | ${fineModeledTotalMs.toFixed(3)} → ${coarseModeledTotalMs.toFixed(3)} (**${modeledSpeedup.toFixed(1)}×**) | \`${ktxOracleSha.slice(0, 12)}\` | 6 (\`env=0\`) |`,
+    `| \`KTX1\` LCD RGB | 64-char ClearType LCD 24px (warm LRU ${lcdWarmHits}/${n64}) | ${n64} → 1 | — / ${lcdWarmMs.toFixed(3)} | — → ${(lcdWarmMs + 0.0095).toFixed(3)} | \`${ktxOracleLcdSha.slice(0, 12)}\` | 6 (\`env=0\`) |`,
+    `| \`KAD1\` Single | 128×128 RGBA8 PNG / raw zlib | 1 | — / ${pngMs.toFixed(3)} (zlib ${zlibMs.toFixed(3)}) | — | \`${kadOvSha.slice(0, 12)}\` / \`${kadBlSha.slice(0, 12)}\` | 6 (\`env=0\`) |`,
+    `| \`KAB1\` Batch | 16× 128×128 RGBA8 PNGs (atomic preflight) | ${N_BATCH} → 1 | ${kadFine16Ms.toFixed(3)} / ${kadBatchMs.toFixed(3)} | ${kadBatchModeledFineMs.toFixed(3)} → ${kadBatchModeledCoarseMs.toFixed(3)} | \`${kadOvSha.slice(0, 12)}\` (16/16) | 6 (\`env=0\`) |`,
+    `| \`KBT1\` SIMD128 | 64-cmd 512×256 frame (scalar ${kbtScalarMs.toFixed(3)} ms, **${kbtSimdSpeedup.toFixed(2)}×** SIMD) | ${cmdCount} → 1 | ${kbtFineMs.toFixed(3)} / ${kbtCoarseMs.toFixed(3)} | ${kbtModeledFineMs.toFixed(3)} → ${kbtModeledCoarseMs.toFixed(3)} (**${kbtModeledSpeedup.toFixed(1)}×**) | \`${kbtOracleSha.slice(0, 12)}\` | 6 (\`env=0\`) |`,
+    "",
+    `Checks: **${checks}** passed | Fault isolation: \`COW_RO=-5\`, \`CODE_PAGE=-6\`, \`UNMAPPED=-1\`, \`OVERLAP=-7\` (0 DIB bytes mutated) | ABI 10 dispatcher: \`calls=${tel.calls} commits=${tel.commits} pre_accept_fb=${tel.preAcceptFallbacks} code_violations=${tel.codeFlagDirectWriteViolations}\`.`,
+    "> Modeled `9.5 μs/crossing` figures add Codex's measured ABI 10 boundary tax separately to V8 compute ms and are **not** live Linux wall-time measurements.",
+    "",
+  ].join("\n");
+  mkdirSync(dirname(summaryMdOut), { recursive: true });
+  writeFileSync(summaryMdOut, md);
 }

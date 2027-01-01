@@ -61,7 +61,7 @@ jobs:
             "$FT_ROOT/src/sfnt/sfnt.c" "$FT_ROOT/src/truetype/truetype.c" \
             "$FT_ROOT/src/smooth/smooth.c" "$FT_ROOT/src/raster/raster.c" \
             -o out/ktx1_native_oracle
-          ./out/ktx1_native_oracle "$FONT_TTF" out/ktx1_oracle_64.bgra out/ktx1_oracle_meta.json
+          ./out/ktx1_native_oracle "$FONT_TTF" out/ktx1_oracle_64.bgra out/ktx1_oracle_meta.json out/ktx1_oracle_lcd_64.bgra
 
           # 1b. KTX1 freestanding wasm64 LP64 module
           FT_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I "$FT_CFG" -I "$FT_ROOT/include")
@@ -173,7 +173,7 @@ jobs:
             --export=kbt1_exec_batch_scalar --export=kbt1_exec_single_cmd_fine \
             out/kbt_w64/kbt1_sprite_batch_wasm.o -o out/kbt1_sprite_batch_w64.wasm
           ls -lh out/kbt1_sprite_batch_w64.wasm
-          wasm2wat --enable-memory64 --enable-simd out/kbt1_sprite_batch_w64.wasm > out/kbt1.wat
+          wasm2wat --enable-memory64 out/kbt1_sprite_batch_w64.wasm > out/kbt1.wat
           for tok in 'i16x8\.mul' 'i16x8\.add' 'i16x8\.shr_u' 'i8x16\.shuffle' 'i8x16\.narrow_i16x8_u'; do
             grep -qE "$tok" out/kbt1.wat || { echo "FAIL: missing SIMD128 opcode $tok in kbt1.wat"; exit 1; }
           done
@@ -192,6 +192,7 @@ jobs:
             --ktx-w64 out/ktx1_text_run_w64.wasm \
             --font "$FONT_TTF" \
             --ktx-oracle-bgra out/ktx1_oracle_64.bgra \
+            --ktx-oracle-lcd-bgra out/ktx1_oracle_lcd_64.bgra \
             --ktx-oracle-meta out/ktx1_oracle_meta.json \
             --kad-w64 out/kad1_asset_decode_w64.wasm \
             --kad-png out/kad1_128.png \
@@ -202,8 +203,9 @@ jobs:
             --kbt-atlas out/kbt1_atlas.rgba \
             --kbt-cmds out/kbt1_cmds.bin \
             --kbt-oracle-frame out/kbt1_oracle_frame.bgra \
-            --report out/coarse-pipelines-report.json | tee out/coarse-pipelines-summary.txt
-          cat out/coarse-pipelines-summary.txt >> "$GITHUB_STEP_SUMMARY"
+            --report out/coarse_pipelines_report.json \
+            --summary-md out/coarse_pipelines_summary.md | tee out/coarse-pipelines-summary.txt
+          cat out/coarse_pipelines_summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coarse pipeline wasm64 bundles & report
         uses: actions/upload-artifact@v4
@@ -213,6 +215,7 @@ jobs:
             out/ktx1_text_run_w64.wasm
             out/kad1_asset_decode_w64.wasm
             out/kbt1_sprite_batch_w64.wasm
-            out/coarse-pipelines-report.json
+            out/coarse_pipelines_report.json
+            out/coarse_pipelines_summary.md
             out/coarse-pipelines-summary.txt
           if-no-files-found: error

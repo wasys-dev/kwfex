@@ -60,13 +60,15 @@ static uint32_t g_init_done = 0u;
 
 /* Resident private glyph-bitmap LRU cache */
 static constexpr uint32_t KTX1_CACHE_SLOTS = 128u;
-static constexpr uint32_t KTX1_CACHE_POOL_BYTES = 256u * 1024u;
+static constexpr uint32_t KTX1_CACHE_POOL_BYTES = 512u * 1024u;
 struct ktx1_cache_entry_t {
   uint32_t valid;
   uint64_t face_handle;
   uint32_t pixel_size;
   uint32_t codepoint;
-  uint32_t width;
+  uint32_t mode;       /* KTX1_FLAG_GRAY or KTX1_FLAG_LCD_RGB */
+  uint32_t pixel_mode; /* FT_PIXEL_MODE_GRAY or FT_PIXEL_MODE_LCD */
+  uint32_t width;      /* In bytes/samples (3x pixel width for LCD) */
   uint32_t rows;
   int32_t  pitch;
   int32_t  bitmap_left;
@@ -95,6 +97,7 @@ struct ktx1_resolved_glyph_t {
   int32_t  pitch;
   int32_t  bitmap_left;
   int32_t  bitmap_top;
+  uint32_t pixel_mode;
   uint32_t byte_len;
   const uint8_t *pixels;
 };
@@ -139,20 +142,21 @@ static ktx1_face_slot_t *resolve_face(uint64_t handle) {
 
 static int32_t cache_lookup_or_raster(
     uint64_t face_handle, ktx1_face_slot_t *fs,
-    uint32_t pixel_size, uint32_t codepoint,
+    uint32_t pixel_size, uint32_t codepoint, uint32_t mode,
     ktx1_resolved_glyph_t *out, uint32_t *run_hits, uint32_t *run_misses,
     int allow_pool_reset) {
   g_cache_clock++;
   for (uint32_t i = 0u; i < KTX1_CACHE_SLOTS; ++i) {
     ktx1_cache_entry_t *e = &g_cache[i];
     if (e->valid && e->face_handle == face_handle &&
-        e->pixel_size == pixel_size && e->codepoint == codepoint) {
+        e->pixel_size == pixel_size && e->codepoint == codepoint && e->mode == mode) {
       e->last_use = g_cache_clock;
       out->width = e->width;
       out->rows = e->rows;
       out->pitch = e->pitch;
       out->bitmap_left = e->bitmap_left;
       out->bitmap_top = e->bitmap_top;
+      out->pixel_mode = e->pixel_mode;
       out->byte_len = e->byte_len;
       out->pixels = e->byte_len > 0u ? (g_cache_pool + e->pool_off) : nullptr;
       (*run_hits)++;
@@ -163,12 +167,14 @@ static int32_t cache_lookup_or_raster(
 
   (*run_misses)++;
   g_cache_misses_total++;
+  const int is_lcd = (mode == KTX1_FLAG_LCD_RGB);
   FT_Error ferr = FT_Set_Pixel_Sizes(fs->face, 0u, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-  ferr = FT_Load_Char(fs->face, static_cast<FT_ULong>(codepoint), FT_LOAD_NO_BITMAP);
+  ferr = FT_Load_Char(fs->face, static_cast<FT_ULong>(codepoint),
+                      is_lcd ? (FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LCD) : FT_LOAD_NO_BITMAP);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
   const FT_GlyphSlot s = fs->face->glyph;
-  ferr = FT_Render_Glyph(s, FT_RENDER_MODE_NORMAL);
+  ferr = FT_Render_Glyph(s, is_lcd ? FT_RENDER_MODE_LCD : FT_RENDER_MODE_NORMAL);
   if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
 
   const uint32_t abs_pitch = s->bitmap.pitch < 0
@@ -184,6 +190,7 @@ static int32_t cache_lookup_or_raster(
     out->pitch = s->bitmap.pitch;
     out->bitmap_left = s->bitmap_left;
     out->bitmap_top = s->bitmap_top;
+    out->pixel_mode = s->bitmap.pixel_mode;
     out->byte_len = byte_len;
     out->pixels = g_fallback_bmp;
     return KWFEX_CF_ST_OK;
@@ -209,6 +216,7 @@ static int32_t cache_lookup_or_raster(
       out->pitch = s->bitmap.pitch;
       out->bitmap_left = s->bitmap_left;
       out->bitmap_top = s->bitmap_top;
+      out->pixel_mode = s->bitmap.pixel_mode;
       out->byte_len = byte_len;
       out->pixels = byte_len > 0u ? g_fallback_bmp : nullptr;
       return KWFEX_CF_ST_OK;
@@ -228,6 +236,8 @@ static int32_t cache_lookup_or_raster(
   e->face_handle = face_handle;
   e->pixel_size = pixel_size;
   e->codepoint = codepoint;
+  e->mode = mode;
+  e->pixel_mode = s->bitmap.pixel_mode;
   e->width = s->bitmap.width;
   e->rows = s->bitmap.rows;
   e->pitch = s->bitmap.pitch;
@@ -242,6 +252,7 @@ static int32_t cache_lookup_or_raster(
   out->pitch = e->pitch;
   out->bitmap_left = e->bitmap_left;
   out->bitmap_top = e->bitmap_top;
+  out->pixel_mode = e->pixel_mode;
   out->byte_len = e->byte_len;
   out->pixels = byte_len > 0u ? (g_cache_pool + pool_off) : nullptr;
   return KWFEX_CF_ST_OK;
@@ -258,6 +269,8 @@ static uint32_t blend_glyph_into_buf(
   const uint8_t fg_b = static_cast<uint8_t>(fg_argb & 0xffu);
   if (fg_a == 0u) return 0u;
 
+  const int is_lcd = (g->pixel_mode == FT_PIXEL_MODE_LCD);
+  const uint32_t px_w = is_lcd ? (g->width / 3u) : g->width;
   const int32_t gx0 = pen_x + g->bitmap_left;
   const int32_t gy0 = pen_y - g->bitmap_top;
   const uint32_t abs_pitch = g->pitch < 0 ? static_cast<uint32_t>(-g->pitch) : static_cast<uint32_t>(g->pitch);
@@ -267,7 +280,9 @@ static uint32_t blend_glyph_into_buf(
   if (y_lo < static_cast<int32_t>(buf_y0)) y_lo = static_cast<int32_t>(buf_y0);
   if (y_hi > static_cast<int32_t>(buf_y0 + buf_h)) y_hi = static_cast<int32_t>(buf_y0 + buf_h);
   int32_t x_lo = gx0 < clip_x0 ? clip_x0 : gx0;
-  int32_t x_hi = (gx0 + static_cast<int32_t>(g->width)) > clip_x1 ? clip_x1 : (gx0 + static_cast<int32_t>(g->width));
+  int32_t x_hi = (gx0 + static_cast<int32_t>(px_w)) > clip_x1 ? clip_x1 : (gx0 + static_cast<int32_t>(px_w));
+  const uint32_t r_i = (dst_fmt == KTX1_FMT_BGRA) ? 2u : 0u;
+  const uint32_t b_i = (dst_fmt == KTX1_FMT_BGRA) ? 0u : 2u;
 
   uint32_t pixels_hit = 0u;
   for (int32_t dy = y_lo; dy < y_hi; ++dy) {
@@ -277,12 +292,27 @@ static uint32_t blend_glyph_into_buf(
         : (g->pixels + (g->rows - 1u - src_r) * abs_pitch);
     uint8_t *drow = buf + static_cast<uint32_t>(dy - static_cast<int32_t>(buf_y0)) * dst_stride;
     for (int32_t dx = x_lo; dx < x_hi; ++dx) {
-      const uint8_t cov = srow[static_cast<uint32_t>(dx - gx0)];
-      if (cov == 0u) continue;
-      const uint8_t eff_a = static_cast<uint8_t>((static_cast<uint32_t>(cov) * fg_a + 127u) / 255u);
-      if (eff_a == 0u) continue;
-      kwfex_cf_blend_px(drow + static_cast<uint32_t>(dx) * 4u, dst_fmt, fg_r, fg_g, fg_b, eff_a);
-      pixels_hit++;
+      const uint32_t sc = static_cast<uint32_t>(dx - gx0);
+      uint8_t *px = drow + static_cast<uint32_t>(dx) * 4u;
+      if (is_lcd) {
+        const uint32_t ar = (static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a + 127u) / 255u;
+        const uint32_t ag = (static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a + 127u) / 255u;
+        const uint32_t ab = (static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a + 127u) / 255u;
+        const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+        if (amax == 0u) continue;
+        px[r_i] = static_cast<uint8_t>((static_cast<uint32_t>(fg_r) * ar + static_cast<uint32_t>(px[r_i]) * (255u - ar) + 127u) / 255u);
+        px[1u]  = static_cast<uint8_t>((static_cast<uint32_t>(fg_g) * ag + static_cast<uint32_t>(px[1u])  * (255u - ag) + 127u) / 255u);
+        px[b_i] = static_cast<uint8_t>((static_cast<uint32_t>(fg_b) * ab + static_cast<uint32_t>(px[b_i]) * (255u - ab) + 127u) / 255u);
+        px[3u]  = static_cast<uint8_t>(amax + (static_cast<uint32_t>(px[3u]) * (255u - amax) + 127u) / 255u);
+        pixels_hit++;
+      } else {
+        const uint8_t cov = srow[sc];
+        if (cov == 0u) continue;
+        const uint8_t eff_a = static_cast<uint8_t>((static_cast<uint32_t>(cov) * fg_a + 127u) / 255u);
+        if (eff_a == 0u) continue;
+        kwfex_cf_blend_px(px, dst_fmt, fg_r, fg_g, fg_b, eff_a);
+        pixels_hit++;
+      }
     }
   }
   return pixels_hit;
@@ -400,9 +430,10 @@ extern "C" int32_t ktx1_render_text_run(uint64_t req_va) {
   int32_t dirty_y1 = cy0;
 
   /* Resolve/rasterize ALL glyphs inside resident Wasm memory first! */
+  const uint32_t mode = (req.flags & KTX1_FLAG_LCD_RGB) ? KTX1_FLAG_LCD_RGB : KTX1_FLAG_GRAY;
   for (uint32_t i = 0u; i < req.item_count; ++i) {
     if ((rc = cache_lookup_or_raster(
-             req.face_handle, fs, req.pixel_size, g_items[i].codepoint,
+             req.face_handle, fs, req.pixel_size, g_items[i].codepoint, mode,
              &g_resolved[i], &run_hits, &run_misses, 0)) != 0) {
       return rc;
     }
@@ -471,7 +502,7 @@ extern "C" int32_t ktx1_render_single_glyph_fine(
 
   ktx1_resolved_glyph_t g;
   uint32_t h = 0u, m = 0u;
-  if ((rc = cache_lookup_or_raster(face_handle, fs, pixel_size, codepoint, &g, &h, &m, 1)) != 0) return rc;
+  if ((rc = cache_lookup_or_raster(face_handle, fs, pixel_size, codepoint, KTX1_FLAG_GRAY, &g, &h, &m, 1)) != 0) return rc;
   if (g.width == 0u || g.rows == 0u) return 0;
 
   const int32_t gy0 = pen_y - g.bitmap_top;
