@@ -186,16 +186,18 @@ struct ft_size_result_guard {
   ~ft_size_result_guard() { if (!success) forget_size(fw); }
   void commit() { success = true; }
 };
-static inline FT_Error pub_load_char(ft_priv_face_wrap_t *fw, uint32_t code) {
+static inline FT_Error pub_load_char(
+    ft_priv_face_wrap_t *fw, uint32_t code, FT_Int32 flags = FT_LOAD_NO_BITMAP) {
   fw->glyph_started = true;
   ++g_pub_ft_calls[1];
-  return FT_Load_Char(fw->face, static_cast<FT_ULong>(code), FT_LOAD_NO_BITMAP);
+  return FT_Load_Char(fw->face, static_cast<FT_ULong>(code), flags);
 }
 #if defined(__wasm64__)
-static inline FT_Error pub_load_glyph(ft_priv_face_wrap_t *fw, uint32_t index) {
+static inline FT_Error pub_load_glyph(
+    ft_priv_face_wrap_t *fw, uint32_t index, FT_Int32 flags = FT_LOAD_NO_BITMAP) {
   fw->glyph_started = true;
   ++g_pub_ft_calls[4];
-  return FT_Load_Glyph(fw->face, static_cast<FT_UInt>(index), FT_LOAD_NO_BITMAP);
+  return FT_Load_Glyph(fw->face, static_cast<FT_UInt>(index), flags);
 }
 #endif
 static inline FT_Error pub_render(FT_GlyphSlot slot) {
@@ -417,7 +419,7 @@ extern "C" int32_t m2r_query_abi_lp64(uint64_t out_va) {
 #endif
 }
 
-enum ft_full_kind { FT_FULL_CHAR, FT_FULL_INDEX, FT_FULL_EMPTY };
+enum ft_full_kind { FT_FULL_CHAR, FT_FULL_INDEX, FT_FULL_EMPTY, FT_FULL_RENDER_CHAR, FT_FULL_RENDER_INDEX };
 
 /* Publish real full-size x86-64 FT_FaceRec + FT_GlyphSlotRec into Linux-MM via
  * the public arena, with EVERY internal pointer strictly zeroed so ZERO
@@ -444,17 +446,24 @@ static int32_t publish_full_x86(
   fw->pending.valid = false;
   ft_size_result_guard size_guard(fw);
   const uint64_t generation = g_pending_generation;
-  if (kind == FT_FULL_INDEX && (fw->face->num_glyphs <= 0 ||
+  const bool by_index = kind == FT_FULL_INDEX || kind == FT_FULL_RENDER_INDEX;
+  const bool load_render = kind == FT_FULL_RENDER_CHAR || kind == FT_FULL_RENDER_INDEX;
+  if (by_index && (fw->face->num_glyphs <= 0 ||
       static_cast<FT_ULong>(code_or_index) >= static_cast<FT_ULong>(fw->face->num_glyphs)))
     return -50 - static_cast<int32_t>(FT_Err_Invalid_Glyph_Index);
 
   if (kind != FT_FULL_EMPTY) {
     FT_Error ferr = pub_set_size(fw, pixel_size);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-    ferr = kind == FT_FULL_INDEX ? pub_load_glyph(fw, code_or_index) : pub_load_char(fw, code_or_index);
+    /* FT_LOAD_RENDER is the standard load flag. It deliberately permits
+     * embedded bitmaps; do not add FT_LOAD_NO_BITMAP to this path. */
+    const FT_Int32 flags = load_render ? FT_LOAD_RENDER : FT_LOAD_NO_BITMAP;
+    ferr = by_index ? pub_load_glyph(fw, code_or_index, flags) : pub_load_char(fw, code_or_index, flags);
     if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
-    ferr = pub_render(fw->face->glyph);
-    if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+    if (!load_render) {
+      ferr = pub_render(fw->face->glyph);
+      if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+    }
   }
   if (!fw->face->size) return -KWFEX_GVA_ST_PROT;
   static_assert(alignof(FT_FaceRec) <= 16u && alignof(FT_GlyphSlotRec) <= 16u &&
@@ -462,6 +471,16 @@ static int32_t publish_full_x86(
   if (lmm_arena_va & 15u) return -KWFEX_GVA_ST_OVERFLOW;
 
   const FT_GlyphSlot s = fw->face->glyph;
+  if (load_render) {
+    /* The public bitmap contract is 8-bit grayscale only. Reject other
+     * strikes and formats before authorizing or writing any guest output. */
+    if (!s || s->format != FT_GLYPH_FORMAT_BITMAP ||
+        s->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY || s->bitmap.num_grays != 256 ||
+        ((s->bitmap.width || s->bitmap.rows) &&
+            (!s->bitmap.width || !s->bitmap.rows || !s->bitmap.buffer ||
+             s->bitmap.pitch <= 0 || static_cast<uint64_t>(s->bitmap.pitch) < s->bitmap.width)))
+      return -60 - static_cast<int32_t>(FT_Err_Cannot_Render_Glyph);
+  }
   const FT_Outline *ol = &s->outline;
   const uint32_t n_pts = ol->n_points > 0 ? static_cast<uint32_t>(ol->n_points) : 0u;
   const uint32_t n_cnt = ol->n_contours > 0 ? static_cast<uint32_t>(ol->n_contours) : 0u;
@@ -693,6 +712,24 @@ extern "C" int32_t m2r_publish_full_x86_glyph(
     uint64_t face_handle, uint32_t pixel_size, uint32_t glyph_index,
     uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
   return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_INDEX, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot);
+}
+
+/* These paths use FT_LOAD_RENDER directly and never seed the op 4 pending
+ * cache: its key represents a different load flag contract. The load counters
+ * count the actual FT_Load_* calls; the render counter counts explicit
+ * FT_Render_Glyph calls only. */
+extern "C" int32_t m2r_publish_render_char(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
+    uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
+  return publish_full_x86(face_handle, pixel_size, char_code, FT_FULL_RENDER_CHAR, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot);
+}
+
+extern "C" int32_t m2r_publish_render_glyph(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t glyph_index,
+    uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
+  return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_RENDER_INDEX, arena_va, arena_cap,
                           out_face_va_slot, out_slot_va_slot);
 }
 

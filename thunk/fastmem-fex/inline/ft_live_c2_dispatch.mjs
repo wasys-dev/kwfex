@@ -37,6 +37,8 @@ export const KWFEX_FT_OP = Object.freeze({
   GET_KERNING: 10,
   DONE_LIBRARY: 11,
   PUBLISH_NEW_X86_FACE: 12,
+  RENDER_CHAR: 13,
+  RENDER_GLYPH: 14,
 });
 
 export function parseKft1Request(buf) {
@@ -50,11 +52,15 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 12) {
+  if (op < 1 || op > 14) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_kerning_flags" };
+  }
+  if ((op === KWFEX_FT_OP.RENDER_CHAR || op === KWFEX_FT_OP.RENDER_GLYPH) &&
+      dv.getUint32(20, true) !== 0) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_render_flags" };
   }
   return {
     ok: true,
@@ -150,6 +156,16 @@ export function createFtLiveDispatch(exports) {
           /* Publish the untouched size and empty slot of a new LP64 face. */
           rc = exports.m2r_publish_new_x86_face(
             p.faceHandle, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          break;
+        case KWFEX_FT_OP.RENDER_CHAR:
+          /* One FT_Load_Char with FT_LOAD_RENDER; flags are reserved. */
+          rc = exports.m2r_publish_render_char(
+            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          break;
+        case KWFEX_FT_OP.RENDER_GLYPH:
+          /* The same contract, with a glyph index in the charCode field. */
+          rc = exports.m2r_publish_render_glyph(
+            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;

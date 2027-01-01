@@ -30,6 +30,8 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { dirname } from "node:path";
+import { createFtLiveDispatch, KWFEX_FT_OP, KWFEX_FT_REQ_MAGIC, KWFEX_FT_REQ_VER, KWFEX_FT_REQ_BYTES }
+  from "./ft_live_c2_dispatch.mjs";
 import {
   BACKING_RAW_MODULE,
   DEFAULT_TLB_LAYOUT,
@@ -1517,6 +1519,32 @@ if (w64Path) {
        slot.readUInt32LE(bm + abi.off_bitmap_rows) === 0 && slot.readUInt32LE(bm + abi.off_bitmap_width) === 0 &&
        slot.readBigUInt64LE(bm + abi.off_bitmap_buffer) === 0n,
       "wasm64 new face publishes empty linked face, size and slot");
+    /* The LP64 face has a 32-bit count followed by the aligned pointer array.
+     * Every public charmap must point back to this face and the selected map
+     * must be one of those records. FT_CharMapRec is 16 bytes on LP64. */
+    const charmapsOff = abi.face_internal_ptrs[1], selectedOff = abi.face_internal_ptrs[4];
+    const mapCount = face.readInt32LE(charmapsOff - 8);
+    const mapsVa = face.readBigUInt64LE(charmapsOff), selectedVa = face.readBigUInt64LE(selectedOff);
+    ok(mapCount > 0 && mapCount <= 64 && mapsVa >= freshArena && mapsVa + BigInt(mapCount * 8) <= freshArena + 65536n,
+      "wasm64 public charmap array is in the arena");
+    const mapArray = Buffer.from(readFn(mapsVa, mapCount * 8)), mapRecords = [];
+    for (let i = 0; i < mapCount; i++) {
+      const mapVa = mapArray.readBigUInt64LE(i * 8);
+      ok(mapVa >= freshArena && mapVa + 16n <= freshArena + 65536n && (mapVa & 7n) === 0n &&
+         !mapRecords.some(r => r.va === mapVa), "wasm64 public charmap record has a unique aligned address");
+      const record = Buffer.from(readFn(mapVa, 16));
+      ok(record.readBigUInt64LE(0) === freshFace, "wasm64 public charmap points to the face");
+      mapRecords.push({ va: mapVa, record });
+    }
+    ok(mapRecords.some(r => r.va === selectedVa && r.record.readUInt32LE(8) === 0x756e6963),
+      "wasm64 selected charmap is the published Unicode map");
+    const checkMaps = () => {
+      const current = Buffer.from(readFn(freshFace, abi.sizeof_FT_FaceRec));
+      return current.readInt32LE(charmapsOff - 8) === mapCount &&
+        current.readBigUInt64LE(charmapsOff) === mapsVa && current.readBigUInt64LE(selectedOff) === selectedVa &&
+        Buffer.from(readFn(mapsVa, mapCount * 8)).equals(mapArray) &&
+        mapRecords.every(r => Buffer.from(readFn(r.va, 16)).equals(r.record));
+    };
     const beforeSet = calls();
     ok(w64Ex.m2r_set_pixel_sizes(freshH, oracle.pixel_size, freshArena, 65536) === 0 &&
        calls().every((n, i) => n - beforeSet[i] === [1, 0, 0, 0, 0, 0][i]) &&
@@ -1535,6 +1563,61 @@ if (w64Path) {
     const loadedBitmap = loaded.readBigUInt64LE(bm + abi.off_bitmap_buffer);
     ok(Buffer.from(readFn(loadedBitmap, nativeA.bitmap.rows * Math.abs(nativeA.bitmap.pitch))).equals(
       Buffer.from(nativeA.bitmap.hex, "hex")), "wasm64 fresh loaded A pixels match native");
+
+    /* Exercise the wire dispatch on the same live face. The render flag is
+     * fixed by the operation; a nonzero reserved word is rejected before any
+     * FreeType call or guest write. */
+    const dispatch = createFtLiveDispatch(w64Ex);
+    const renderReq = (op, code, flags = 0) => {
+      const req = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+      req.writeUInt32LE(KWFEX_FT_REQ_MAGIC, 0); req.writeUInt32LE(KWFEX_FT_REQ_VER, 4);
+      req.writeUInt32LE(op, 8); req.writeUInt32LE(oracle.pixel_size, 12);
+      req.writeUInt32LE(code, 16); req.writeUInt32LE(flags, 20);
+      req.writeBigUInt64LE(freshH, 40); req.writeBigUInt64LE(freshArena, 64);
+      req.writeUInt32LE(65536, 72); req.writeBigUInt64LE(VA_C + 768n, 88);
+      req.writeBigUInt64LE(VA_C + 776n, 96);
+      return req;
+    };
+    ok(w64Ex.m2r_get_char_index(freshH, 65, VA_C + 800n) === 0 &&
+       readWord(VA_C + 800n) === BigInt(nativeA.glyph_index) && checkMaps(),
+      "wasm64 selected charmap resolves A on the opened face");
+    const beforeBadFlags = calls(), badFlagWrites = w64Writes, badFlagDispatches = dispatch.stats.dispatched;
+    const beforeBadFlagsArena = Buffer.from(readFn(freshArena, 65536));
+    for (const op of [KWFEX_FT_OP.RENDER_CHAR, KWFEX_FT_OP.RENDER_GLYPH]) {
+      const rejected = dispatch.dispatch(renderReq(op, 65, 4));
+      ok(!rejected.accepted && rejected.status === 1, "wasm64 render rejects reserved flags before acceptance");
+    }
+    ok(dispatch.stats.dispatched === badFlagDispatches && w64Writes === badFlagWrites &&
+       calls().every((n, i) => n === beforeBadFlags[i]) &&
+       Buffer.from(readFn(freshArena, 65536)).equals(beforeBadFlagsArena),
+      "wasm64 rejected render flags leave the face and outputs unchanged");
+    let charPixels;
+    for (const [op, code, expectedCalls] of [
+      [KWFEX_FT_OP.RENDER_CHAR, 65, [0, 1, 0, 0, 0, 0]],
+      [KWFEX_FT_OP.RENDER_GLYPH, nativeA.glyph_index, [0, 0, 0, 0, 1, 0]],
+    ]) {
+      const before = calls();
+      const result = dispatch.dispatch(renderReq(op, code));
+      ok(result.accepted && result.status === 0 && calls().every((n, i) => n - before[i] === expectedCalls[i]) &&
+         readWord(VA_C + 768n) === freshFace && readWord(VA_C + 776n) === freshSlot && checkMaps() &&
+         verifyFullSize(readFn, oracle, freshFace, oracle.size_metrics, `wasm64 render op ${op}`) === freshSize,
+        `wasm64 render op ${op} loads once without a separate render and keeps the graph stable`);
+      verifyFullScalars(readFn, oracle, freshFace, freshSlot, nativeA, `wasm64 render op ${op}`);
+      const rendered = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+      const bitmap = rendered.readBigUInt64LE(bm + abi.off_bitmap_buffer);
+      const pixels = Buffer.from(readFn(bitmap, nativeA.bitmap.rows * Math.abs(nativeA.bitmap.pitch)));
+      ok(rendered.readUInt32LE(abi.off_slot_format) === loaded.readUInt32LE(abi.off_slot_format) &&
+         rendered.subarray(abi.off_slot_metrics, abi.off_slot_metrics + 64).equals(loaded.subarray(abi.off_slot_metrics, abi.off_slot_metrics + 64)) &&
+         rendered.subarray(abi.off_slot_advance, abi.off_slot_advance + 16).equals(loaded.subarray(abi.off_slot_advance, abi.off_slot_advance + 16)) &&
+         rendered.readUInt32LE(bm + abi.off_bitmap_rows) === nativeA.bitmap.rows &&
+         rendered.readUInt32LE(bm + abi.off_bitmap_width) === nativeA.bitmap.width &&
+         rendered.readInt32LE(bm + abi.off_bitmap_pitch) === nativeA.bitmap.pitch &&
+         rendered.readInt32LE(abi.off_slot_bitmap_left) === nativeA.bitmap.bitmap_left &&
+         rendered.readInt32LE(abi.off_slot_bitmap_top) === nativeA.bitmap.bitmap_top &&
+         pixels.equals(Buffer.from(nativeA.bitmap.hex, "hex")) && (!charPixels || pixels.equals(charPixels)),
+        `wasm64 render op ${op} matches the existing rendered A`);
+      if (op === KWFEX_FT_OP.RENDER_CHAR) charPixels = pixels;
+    }
     const beforeEmptyRetry = calls(), emptyRetryWrites = w64Writes;
     const loadedArena = Buffer.from(readFn(freshArena, 65536));
     ok(w64Ex.m2r_publish_new_x86_face(freshH, freshArena, 65536, VA_C + 768n, VA_C + 776n) < 0 &&
