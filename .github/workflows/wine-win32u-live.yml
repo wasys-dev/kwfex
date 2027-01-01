@@ -1700,11 +1700,11 @@ jobs:
     timeout-minutes: 60
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      # C1 directional copy experiment, compared with the bytewise control.
-      C1_DIR_RUN_ID: '53113263397'
-      C1_DIR_ARTIFACT: 'guestva-marked-frontend-13f7d97ad015088c8a0824c31a1e67649401e1d7'
-      C1_DIR_MERGE_REF: '13f7d97ad015088c8a0824c31a1e67649401e1d7'
-      C1_DIR_WP_SHA: '398ed17af1cf4597e1fe99eae57981603127e20c98405e52fc5e64b48430065a'
+      # C1 checked backing copy, compared with the bytewise control.
+      C1_DIR_RUN_ID: '53116980682'
+      C1_DIR_ARTIFACT: 'guestva-marked-frontend-e0a6a726f990ae4203c9e5f12a80070474860e8e'
+      C1_DIR_MERGE_REF: 'e0a6a726f990ae4203c9e5f12a80070474860e8e'
+      C1_DIR_WP_SHA: '988d92dbed44493482fb6ed8cc8e35087931127e62fdf8da49a7c3a95a640fcc'
       C1_DIR_DIR: inputs/c1-directional-m1-vtable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2193,8 +2193,17 @@ jobs:
             summary.upstreamC1.liveEmission = c1Emission;
             summary.armImplementationClass.v_m1_upstream_c1_directional = "llvm_auto_simd_upstream_primitives_c";
             summary.armModuleSha256.v_m1_upstream_c1_directional = dirPe.moduleSha256;
+            for (const [arm, stats] of [["bytewise", c1Pe], ["checked_backing", dirPe]]) {
+              for (const [kind, expected] of [["disjoint", 136], ["overlap", 272]]) {
+                const group = stats.copyExecution[kind];
+                if (group.total.commits !== expected || group.total.dispatchCalls < expected)
+                  throw new Error(`Copy telemetry inconsistent for ${arm}/${kind}`);
+                for (const [size, counters] of Object.entries(group.bySize))
+                  console.log(`Z2_COPY_COUNTERS arm=${arm} kind=${kind} size=${size} ${JSON.stringify(counters)}`);
+              }
+            }
             summary.upstreamC1Directional = {
-              implementationClass: "llvm_auto_simd_upstream_primitives_c", copyImplementation: "directional_memmove",
+              implementationClass: "llvm_auto_simd_upstream_primitives_c", copyImplementation: "checked_backing_memmove",
               selectedExport: "kwfex_wine_dib_prim_dispatch_v1",
               source: { runId: process.env.C1_DIR_RUN_ID, artifact: process.env.C1_DIR_ARTIFACT, mergeRef: process.env.C1_DIR_MERGE_REF, sha256: process.env.C1_DIR_WP_SHA },
               manifest: dirManifest, slotCommits: dirSc, multiRectCalls: dirPe.multiRectCalls,

@@ -85,7 +85,133 @@ const trace = {
   stagePtrCached: 0,
   slotCommits: { solid_rects: 0, copy_rect_disjoint: 0, copy_rect_overlap: 0, blend_rects: 0 },
   copyRectSizes: {},
+  copyExecution: null,
 };
+
+// Copy diagnostics are sampled at dispatch boundaries, never in the pixel loop.
+// The C1/H3 Wasm entry combines preflight and pixels; its slice and read counts
+// cannot be split by phase using the existing counters.
+function newCopyCounters() {
+  return {
+    requests: 0, commits: 0, logicalBytesPerPlane: 0n, guestMetadataBytes: 0n,
+    hostPreflightCalls: 0, hostPreflightsWithoutStats: 0, hostPreflightReadCalls: 0n, hostPreflightWriteCalls: 0n,
+    hostPreflightReadBytes: 0n, hostPreflightWriteBytes: 0n,
+    dispatchCalls: 0, dispatchesWithoutStats: 0, inlineReadHits: 0n, inlineWriteHits: 0n,
+    pageSliceHits: 0n, pageSliceMisses: 0n, writePermissionProbes: 0n,
+    rawReadCalls: 0n, rawWriteCallsIncludingProbes: 0n, rawReadBytes: 0n, rawWriteBytes: 0n,
+    successfulRawStoreCalls: 0n, successfulRawStoreBytes: 0n,
+  };
+}
+
+function newCopyExecution() {
+  return { disjoint: { total: newCopyCounters(), bySize: {} }, overlap: { total: newCopyCounters(), bySize: {} } };
+}
+trace.copyExecution = newCopyExecution();
+
+function beginCopyMeasurement(req, rdv) {
+  const kind = ((req.flags & KWFEX_DIB_FLAG_OVERLAP) !== 0 || req.dst.bitsVa === req.src.bitsVa)
+    ? "overlap" : "disjoint";
+  const group = trace.copyExecution[kind];
+  const l = req.numRects ? rdv.getInt32(0, true) : 0, t = req.numRects ? rdv.getInt32(4, true) : 0;
+  const w = req.numRects ? rdv.getInt32(8, true) - l : 0, h = req.numRects ? rdv.getInt32(12, true) - t : 0;
+  const size = req.numRects === 1 ? `${w}x${h}` : `${req.numRects}_rects`;
+  const bucket = group.bySize[size] ??= newCopyCounters();
+  let bytes = 0n;
+  for (let i = 0; i < req.numRects; i++) {
+    const width = rdv.getInt32(i * 16 + 8, true) - rdv.getInt32(i * 16, true);
+    const height = rdv.getInt32(i * 16 + 12, true) - rdv.getInt32(i * 16 + 4, true);
+    if (width > 0 && height > 0) bytes += BigInt(width) * BigInt(height) * 4n;
+  }
+  const counters = [group.total, bucket];
+  for (const c of counters) {
+    c.requests++;
+    c.logicalBytesPerPlane += bytes; // Requested geometry, not measured backing traffic.
+    c.guestMetadataBytes += BigInt(192 + req.numRects * 16);
+  }
+  return counters;
+}
+
+function kernelAccessCounters(kernel) {
+  if (typeof kernel.kwfex_gva_read_calls_v1 !== "function" ||
+      typeof kernel.kwfex_gva_write_calls_v1 !== "function" ||
+      typeof kernel.kwfex_gva_read_bytes_v1 !== "function" ||
+      typeof kernel.kwfex_gva_write_bytes_v1 !== "function") return null;
+  return {
+    readCalls: u64(kernel.kwfex_gva_read_calls_v1()),
+    writeCalls: u64(kernel.kwfex_gva_write_calls_v1()),
+    readBytes: u64(kernel.kwfex_gva_read_bytes_v1()),
+    writeBytes: u64(kernel.kwfex_gva_write_bytes_v1()),
+  };
+}
+
+function measureCopyHostPreflight(counters, kernel, run) {
+  const before = kernelAccessCounters(kernel);
+  const result = run();
+  const after = kernelAccessCounters(kernel);
+  for (const c of counters) {
+    c.hostPreflightCalls++;
+    if (before && after) {
+      c.hostPreflightReadCalls += after.readCalls - before.readCalls;
+      c.hostPreflightWriteCalls += after.writeCalls - before.writeCalls;
+      c.hostPreflightReadBytes += after.readBytes - before.readBytes;
+      c.hostPreflightWriteBytes += after.writeBytes - before.writeBytes;
+    } else c.hostPreflightsWithoutStats++;
+  }
+  return result;
+}
+
+function measureCopyDispatch(counters, kernel, key, run) {
+  const a = disp.sampleOp(key);
+  const result = run(); // The dispatcher resets kernel GuestVA counters on entry.
+  const raw = kernelAccessCounters(kernel);
+  const b = disp.sampleOp(key);
+  const measured = b.calls === a.calls + 1;
+  const delta = (field) => b[field] - (a[field] ?? 0n);
+  const probes = BigInt(b.writeProbeCalls - a.writeProbeCalls);
+  for (const c of counters) {
+    c.dispatchCalls++;
+    if (!measured || b.pageSliceHits == null || b.pageSliceMisses == null || !raw) c.dispatchesWithoutStats++;
+    if (!measured) continue;
+    c.inlineReadHits += delta("inlineReadHits");
+    c.inlineWriteHits += delta("inlineWriteHits");
+    if (b.pageSliceHits != null && b.pageSliceMisses != null) {
+      c.pageSliceHits += delta("pageSliceHits");
+      c.pageSliceMisses += delta("pageSliceMisses");
+    }
+    c.writePermissionProbes += probes;
+    if (raw) {
+      c.rawReadCalls += raw.readCalls;
+      c.rawWriteCallsIncludingProbes += raw.writeCalls;
+      c.rawReadBytes += raw.readBytes;
+      c.rawWriteBytes += raw.writeBytes;
+      // Successful write probes do not store bytes. Only on success can the
+      // remaining checked write calls be counted as raw pixel stores.
+      if (!result.requiredPageFault && result.status === KWFEX_WINE_BLEND_OK && raw.writeCalls >= probes) {
+        c.successfulRawStoreCalls += raw.writeCalls - probes;
+        c.successfulRawStoreBytes += raw.writeBytes;
+      }
+    }
+  }
+  return result;
+}
+
+function copyExecutionReport() {
+  const serialize = (c) => Object.fromEntries(Object.entries(c).map(([k, v]) =>
+    [k, typeof v === "bigint" ? v.toString() : v]));
+  const group = (g) => ({ total: serialize(g.total), bySize: Object.fromEntries(
+    Object.entries(g.bySize).map(([size, c]) => [size, serialize(c)])) });
+  return {
+    scope: "copy requests including failed attempts; counters are per dispatch",
+    attribution: {
+      hostPreflight: "explicit JS preflight only; kernel write calls include permission checks",
+      dispatch: "Wasm preflight and pixels combined; slice hits/misses and raw reads cannot be separated",
+      writePermissionProbes: "check_write imports in either Wasm phase; not necessarily preflight only",
+      successfulRawStores: "checked raw writes excluding write probes on successful dispatches; inline stores are not counted",
+      bytes: "raw bytes are kernel counters; logicalBytesPerPlane is requested geometry, not measured traffic",
+    },
+    disjoint: group(trace.copyExecution.disjoint), overlap: group(trace.copyExecution.overlap),
+  };
+}
 
 let cachedTlbBuf = null;
 let cachedTlbU64 = null;
@@ -331,6 +457,7 @@ function resetCountersOnly(curMetaBytes) {
   trace.stagePtrCached = curMetaBytes > 0 ? 2 : 0;
   trace.slotCommits = { solid_rects: 0, copy_rect_disjoint: 0, copy_rect_overlap: 0, blend_rects: 0 };
   trace.copyRectSizes = {};
+  trace.copyExecution = newCopyExecution();
 }
 
 function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
@@ -368,6 +495,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       ...initStats,
       slotCommits: { ...trace.slotCommits },
       copyRectSizes: { ...trace.copyRectSizes },
+      copyExecution: copyExecutionReport(),
       copyAccounting: {
         policy: "PROTON-COUNTERS-1231-2037",
         pixelStagingBytes: trace.pixelStagingBytes,
@@ -393,6 +521,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     return faultKey;
   };
 
+  const copyMeasure = req.op === KWFEX_DIB_OP_COPY_RECT ? beginCopyMeasurement(req, rdv) : null;
+
   let finalStatus = KWFEX_WINE_BLEND_OK;
   if (isKpf1Dispatch) {
     // Merged upstream Wine path (`upstream_h3` or `upstream_c1`): execute compiled
@@ -400,9 +530,14 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     // It performs whole-request atomic multi-rect preflight inside Wasm before the
     // first pixel store, returning -5/-6/-1 (fault) or 1 (pre-accept unsupported).
     if (req.numRects > 1) trace.multiRectCalls++;
-    const r = isUpstreamC1
-      ? disp.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: cachedC1ReqCopy })
-      : disp.dispatchOp({ kernel, memory, cpu, opId: 38, args: [u64(a1)] });
+    const r = copyMeasure
+      ? measureCopyDispatch(copyMeasure, kernel, isUpstreamC1 ? "c1_m1_dispatch_v1" : "dib_zc_dispatch_req", () =>
+          isUpstreamC1
+            ? disp.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: cachedC1ReqCopy })
+            : disp.dispatchOp({ kernel, memory, cpu, opId: 38, args: [u64(a1)] }))
+      : isUpstreamC1
+        ? disp.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: cachedC1ReqCopy })
+        : disp.dispatchOp({ kernel, memory, cpu, opId: 38, args: [u64(a1)] });
     if (r.requiredPageFault) {
       trace.pageFaultUnwinds++;
       if (req.numRects > 1) trace.multiRectPreflightFaults++;
@@ -435,14 +570,17 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       // failure may have occurred after a store. Only the kernel's genuine
       // page-fault record may request a same-RIP restart.
       if (!isUpstreamC1 && req.numRects > 1) {
-        const pf = preflightAllRects(kernel, memory, cpu, req, rdv);
+        const pf = copyMeasure
+          ? measureCopyHostPreflight(copyMeasure, kernel, () => preflightAllRects(kernel, memory, cpu, req, rdv))
+          : preflightAllRects(kernel, memory, cpu, req, rdv);
         if (!pf.ok) {
           faultRect = pf.faultRect;
           faultVa = pf.faultVa;
           faultAccess = pf.faultAccess;
         }
       } else if (!isUpstreamC1) {
-        triggerCowFaultForRects(kernel, cpu, req, rdv);
+        if (copyMeasure) measureCopyHostPreflight(copyMeasure, kernel, () => triggerCowFaultForRects(kernel, cpu, req, rdv));
+        else triggerCowFaultForRects(kernel, cpu, req, rdv);
         faultRect = 0;
         faultVa = `0x${u64(kernel.kwfex_gva_last_fault_addr_v1()).toString(16)}`;
       }
@@ -529,7 +667,9 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     if (req.numRects > 1) {
       trace.multiRectCalls++;
       // Atomic whole-request preflight across ALL rects before mutating ANY pixel!
-      const pf = preflightAllRects(kernel, memory, cpu, req, rdv);
+      const pf = copyMeasure
+        ? measureCopyHostPreflight(copyMeasure, kernel, () => preflightAllRects(kernel, memory, cpu, req, rdv))
+        : preflightAllRects(kernel, memory, cpu, req, rdv);
       if (!pf.ok) {
         if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
           trace.pageFaultUnwinds++;
@@ -576,7 +716,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         opId = 1;
         args = [dVa, sVa, w | 0, h | 0, req.dst.stride | 0, req.constAlpha & 0xff, req.alphaFmt & 0xff, req.src.compression >>> 0];
       }
-      const r = disp.dispatchOp({ kernel, memory, cpu, opId, args });
+      const r = copyMeasure
+        ? measureCopyDispatch(copyMeasure, kernel, opId === 18 ? "copy_rect_32_memmove" : "copy_rect_32", () =>
+            disp.dispatchOp({ kernel, memory, cpu, opId, args }))
+        : disp.dispatchOp({ kernel, memory, cpu, opId, args });
       if (r.requiredPageFault) {
         trace.pageFaultUnwinds++;
         trace.pendingFaultKeys.add(getFaultKey());
@@ -584,7 +727,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
       }
       if (r.status === -5 || r.status === -6 || r.status === -1) {
-        triggerCowFaultForRects(kernel, cpu, req, rdv);
+        if (copyMeasure) measureCopyHostPreflight(copyMeasure, kernel, () => triggerCowFaultForRects(kernel, cpu, req, rdv));
+        else triggerCowFaultForRects(kernel, cpu, req, rdv);
         if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
           trace.pageFaultUnwinds++;
           trace.pendingFaultKeys.add(getFaultKey());
@@ -612,6 +756,9 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
   }
 
+  if (finalStatus === KWFEX_WINE_BLEND_OK && copyMeasure) {
+    for (const c of copyMeasure) c.commits++;
+  }
   if (finalStatus === KWFEX_WINE_BLEND_OK && isRestart) {
     trace.sameRipRestarts++;
     if (trace.faultTrace.length < 32) {
@@ -644,6 +791,7 @@ function buildReport(label) {
     m1LiveRoute: "multi_mem_c2_mem1_page_slice",
     slotCommits: { ...trace.slotCommits },
     copyRectSizes: { ...trace.copyRectSizes },
+    copyExecution: copyExecutionReport(),
     copyAccounting: {
       policy: "PROTON-COUNTERS-1231-2037",
       pixelStagingBytes: trace.pixelStagingBytes,

@@ -401,6 +401,20 @@ export function createMultiOpResidentDispatcher({
     }
   }
 
+  // Per-call diagnostics should not serialize every unrelated operator.
+  // Keep the counters as BigInts until the end of the measurement window.
+  function sampleOp(key) {
+    const op = perOp[key];
+    return {
+      calls: op?.calls ?? 0,
+      inlineReadHits: op?.inlineReadHits ?? 0n,
+      inlineWriteHits: op?.inlineWriteHits ?? 0n,
+      pageSliceHits: pageSliceStatsSupported ? (op?.pageSliceHits ?? 0n) : null,
+      pageSliceMisses: pageSliceStatsSupported ? (op?.pageSliceMisses ?? 0n) : null,
+      writeProbeCalls,
+    };
+  }
+
   function getStats() {
     const ops = {};
     let totalInlineHits = 0n;
@@ -448,5 +462,5 @@ export function createMultiOpResidentDispatcher({
     perOpArr.length = 0;
   }
 
-  return { staticAttestation, dispatchOp, dispatchC1Kpf1, getStats, resetStats };
+  return { staticAttestation, dispatchOp, dispatchC1Kpf1, getStats, resetStats, sampleOp };
 }
