@@ -502,7 +502,7 @@ jobs:
               --export=kwfex_dib_fp_get_default_color_table \
               "$RUNNER_TEMP/adapter_wasm64.o" "$RUNNER_TEMP/libwine_dibdrv_wasm64.a" \
               -o "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm"
-            wasm-validate --enable-memory64 "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm"
+            node -e 'const fs=require("node:fs"); const b=fs.readFileSync(process.argv[1]); if (!WebAssembly.validate(b)) { console.error("WebAssembly.validate failed:", process.argv[1]); process.exit(1); } console.log("DIBDRV_WASM64_VALIDATE_OK=1 bytes=" + b.length);' "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm"
             node --check "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs"
             node "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" \
               "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm" \
