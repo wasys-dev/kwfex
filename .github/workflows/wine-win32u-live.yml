@@ -1697,7 +1697,7 @@ jobs:
   live-wine-vtable-m1:
     needs: [contract-and-pe]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 70
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
       # C1 checked backing copy, compared with the bytewise control.
@@ -2391,11 +2391,33 @@ jobs:
           run-id: '53148160117'
           name: guestva-marked-frontend-e23a3a59246bd8c4f4cdd9ea7205c4326575079d
           path: inputs/c1-local
+      - name: Download the isolated C1 UP copy-runs experiment
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53194003031'
+          name: guestva-marked-frontend-ece2e27c1a7931a8d54852e6c99d6644f1d75aae
+          path: inputs/c1-copy
       - name: Compare primitive, replay, direct, captured and linked Wasm plans with the same Wine overlay
-        timeout-minutes: 30
+        timeout-minutes: 36
         run: |
           set -euo pipefail
           echo '795159f7ad89bc5754d43126279b78e426d5d8ef38c1a5a3e85ea03d9861924a  inputs/c1-local/wine-m1-vtable-auto-simd-up64-wp.wasm' | sha256sum -c -
+          base=wine-m1-vtable-auto-simd-up64-wp.wasm
+          candidate=wine-m1-vtable-auto-simd-up64-wp-copy-runs.wasm
+          manifest=inputs/c1-copy/wine-m1-vtable-live-copy-runs-manifest.json
+          cmp "inputs/c1-local/$base" "inputs/c1-copy/$base"
+          echo "942a8aa1d88a34053394432ca4906dbba083441b3d8038a830e2c386469e4181  inputs/c1-copy/$candidate" | sha256sum -c -
+          jq -e --arg base "$base" --arg candidate "$candidate" '
+            .schema == "kwfex.c1.wine-m1-vtable-live-copy-runs.v1" and
+            .preflightProfile == "up-copy-runs" and
+            .c1CheckoutCommit == "ece2e27c1a7931a8d54852e6c99d6644f1d75aae" and
+            .modules.up64.baselineFile == $base and .modules.up64.file == $candidate and
+            .modules.up64.baselineSha256 != .modules.up64.sha256 and
+            (.modules.up64.sha256 | test("^[0-9a-f]{64}$")) and
+            (.modules.up64.baselineSha256 | test("^[0-9a-f]{64}$"))
+          ' "$manifest" >/dev/null
+          jq -r '.modules.up64 | "\(.sha256)  inputs/c1-copy/\(.file)\n\(.baselineSha256)  inputs/c1-copy/\(.baselineFile)"' "$manifest" | sha256sum -c -
           C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
           out="$PWD/out/evidence-vtable-m1"
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
@@ -2406,14 +2428,18 @@ jobs:
             -DKWFEX_WINE_SELECTIVE_DRIVER=1 -I inputs/driver \
             -o inputs/selective-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
           # Use a fresh VM and prefix per arm. All providers share the
-          # same Wine build, PE, pixel module and kernel in both orders.
-          for arm in kpf1_a staged_a kdf1_a direct_a capture_a linked_a reuse_a selective_a selective_b reuse_b linked_b capture_b direct_b kdf1_b staged_b kpf1_b; do
+          # same Wine build, PE and kernel. Only copyruns swaps the C1
+          # pixel module. Keep the two KPF1 comparisons adjacent in AB/BA.
+          for arm in kpf1_a copyruns_a staged_a kdf1_a direct_a capture_a linked_a reuse_a selective_a selective_b reuse_b linked_b capture_b direct_b kdf1_b staged_b copyruns_b kpf1_b; do
             capture_plans=0
             link_single=0
             reuse_single=0
             stage_rects=0
+            pixel="$base"
+            profile=
             case "$arm" in
-              kpf1_*) provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" ;;
+              copyruns_*) pixel="$candidate"; profile=up-copy-runs; provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" ;;
+              kpf1_*) profile=baseline; provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" ;;
               staged_*) provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so"; stage_rects=1 ;;
               kdf1_*) provider="$PWD/inputs/kdf1-provider.so" ;;
               direct_*) provider="$PWD/inputs/direct-provider.so" ;;
@@ -2422,21 +2448,29 @@ jobs:
               reuse_*) provider="$PWD/inputs/direct-provider.so"; capture_plans=1; link_single=1; reuse_single=1 ;;
               selective_*) provider="$PWD/inputs/selective-provider.so"; capture_plans=1; link_single=1 ;;
             esac
+            : > "$out/$arm.log"
+            if [[ -n "$profile" ]]; then
+              digest="$(sha256sum "inputs/c1-copy/$pixel" | cut -d' ' -f1)"
+              printf 'WINE_COPY_RUNS_MODULE {"arm":"%s","sha256":"%s","profile":"%s"}\n' \
+                "$arm" "$digest" "$profile" | tee "$out/$arm.log"
+            fi
+            KPF1_COMPARE_PROFILE="$profile" \
             KPF1_STAGE_RECTS="$stage_rects" KDF1_TIMING_ONLY=1 KDF1_SOURCE_OFFSET=1 KDF1_LINK_SINGLE="$link_single" KDF1_CAPTURE_PLANS="$capture_plans" KDF1_REUSE_SINGLE="$reuse_single" \
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
             KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
-            KDF1_C1_WASM="$PWD/inputs/c1-local/wine-m1-vtable-auto-simd-up64-wp.wasm" \
+            KDF1_C1_WASM="$PWD/inputs/c1-copy/$pixel" \
             KWFEX_WINE_VTABLE_ARM=upstream_c1 KWFEX_WINE_PROFILE=up64 \
-            KWFEX_WINE_C1_DIR="$PWD/inputs/c1-local" KWFEX_WINE_C1_WASM=wine-m1-vtable-auto-simd-up64-wp.wasm \
+            KWFEX_WINE_C1_DIR="$PWD/inputs/c1-copy" KWFEX_WINE_C1_WASM="$pixel" \
             node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
               --arm "$arm" --kernel "$PWD/$C2_KERNEL64" \
               --bundle "$RUNNER_TEMP/abi10-bundle" --upstream "$RUNNER_TEMP/unkernel-vtable-m1" \
               --work "$RUNNER_TEMP/vtable-m1-vm-work" --out "$out" \
               --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
               --overlay-win32u "$PWD/out/win32u-vtable-m1/direct.so" \
-              --provider-so "$provider" 2>&1 | tee "$out/$arm.log"
+              --provider-so "$provider" 2>&1 | tee -a "$out/$arm.log"
           done
           node test/wine-win32u-live/compare_driver_pe.mjs "$out" | tee "$out/driver-timing.json"
+          node test/wine-win32u-live/compare_copy_runs.mjs "$out" | tee "$out/copy-runs-timing.json"
           node test/wine-win32u-live/compare_direct_driver.mjs "$out" | tee "$out/direct-timing.json"
       - name: Upload live M1 vtable hook evidence
         if: always()

@@ -93,6 +93,11 @@ globalThis.__kwfexFastmemHost = {
       }
     },
     snapshotAndReset(label, path) {
+      // Record the actual resident module identity, fallback and per-size
+      // overlap counters after timing, without per-operation logging.
+      if (process.env.KPF1_COMPARE_PROFILE) {
+        primitives.snapshotAndReset(label, path + ".kpf1.json");
+      }
       const capturedCalls = driver.captureCount() - captureBase;
       const linkedCalls = driver.linkedCount() - linkedBase;
       const reusedCalls = driver.reusedCount() - reusedBase;
