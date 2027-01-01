@@ -1,0 +1,237 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Phase 2 `dib_driver`-level `wasm64` LP64 adapter linking ALL 6 unmodified
+ * upstream Wine 11.0 `dibdrv` TUs (`primitives.c`, `bitblt.c`, `dc.c`,
+ * `graphics.c`, `objects.c`, `dib.c`) archived in `libwine_dibdrv_w64.a`.
+ *
+ * Exports unmodified upstream entrypoints (`dib_driver`, `dibdrv_AlphaBlend`,
+ * `dibdrv_StretchBlt`, `dibdrv_PatBlt`, `dibdrv_SelectBrush`, `dibdrv_GetImage`,
+ * `dibdrv_PutImage`, `dibdrv_BlendImage`). Note: Wine 11.0 `dibdrv` has NO
+ * `dibdrv_BitBlt` symbol — 1:1 `BitBlt` routes through `dibdrv_StretchBlt`!
+ *
+ * Minimal explicit Win32u boundary shims ONLY (no fake success stubs!):
+ *   - `null_driver.{pAlphaBlend,pStretchBlt}` mirror Wine's nulldrv dispatch
+ *     into unmodified `dibdrv_GetImage` + `dibdrv_BlendImage`/`dibdrv_PutImage`.
+ *   - `NtGdiExtGetObjectW` / `GetStockObject` serve only the single test solid
+ *     `LOGBRUSH` handle used by `dibdrv_SelectBrush`.
+ *   - All other unresolved Win32u callbacks remain REAL Wasm `env.*` imports
+ *     recorded in `dibdrv-driver-wasm64.json` and bound to throwing traps in
+ *     `test_dibdrv_driver_wasm64.mjs` (zero unexpected calls allowed).
+ */
+#include <stddef.h>
+#include <stdint.h>
+
+#if !defined(__wasm64__)
+#  error "dibdrv_driver_wasm64_adapter.c targets wasm64 LP64 only"
+#endif
+
+#include "ntgdi_private.h"
+#include "dibdrv.h"
+
+#define DRV_BUF_BYTES (64u * 64u * 4u)
+static _Alignas(16) uint8_t g_drv_dst[DRV_BUF_BYTES];
+static _Alignas(16) uint8_t g_drv_src[DRV_BUF_BYTES];
+static uint32_t g_drv_calls = 0u;
+static int32_t  g_drv_status = 0;
+
+static DC             g_dst_dc;
+static DC             g_src_dc;
+static DC_ATTR        g_dst_attr;
+static DC_ATTR        g_src_attr;
+static dibdrv_physdev g_dst_pdev;
+static dibdrv_physdev g_src_pdev;
+static LOGBRUSH       g_solid_logbrush;
+#define SOLID_BRUSH_HANDLE ((HBRUSH)(uintptr_t)0x00001001u)
+
+/* Mirror Wine 11.0 nulldrv_AlphaBlend -> dibdrv_GetImage + dibdrv_BlendImage. */
+static BOOL shim_nulldrv_AlphaBlend(
+    PHYSDEV dst_dev, struct bitblt_coords *dst,
+    PHYSDEV src_dev, struct bitblt_coords *src, BLENDFUNCTION blend) {
+  uint8_t bmi_buf[sizeof(BITMAPINFOHEADER) + 256u * sizeof(RGBQUAD)];
+  memset(bmi_buf, 0, sizeof(bmi_buf));
+  BITMAPINFO *info = (BITMAPINFO *)bmi_buf;
+  struct gdi_image_bits bits;
+  memset(&bits, 0, sizeof(bits));
+  DWORD err = dibdrv_GetImage(src_dev, info, &bits, src);
+  if (err != ERROR_SUCCESS) return FALSE;
+  err = dibdrv_BlendImage(dst_dev->next, info, &bits, src, dst, blend);
+  return (err == ERROR_SUCCESS);
+}
+
+/* Mirror Wine 11.0 nulldrv_StretchBlt (1:1 BitBlt path) -> dibdrv_GetImage + dibdrv_PutImage. */
+static BOOL shim_nulldrv_StretchBlt(
+    PHYSDEV dst_dev, struct bitblt_coords *dst,
+    PHYSDEV src_dev, struct bitblt_coords *src, DWORD rop) {
+  uint8_t bmi_buf[sizeof(BITMAPINFOHEADER) + 256u * sizeof(RGBQUAD)];
+  memset(bmi_buf, 0, sizeof(bmi_buf));
+  BITMAPINFO *info = (BITMAPINFO *)bmi_buf;
+  struct gdi_image_bits bits;
+  memset(&bits, 0, sizeof(bits));
+  DWORD err = dibdrv_GetImage(src_dev, info, &bits, src);
+  if (err != ERROR_SUCCESS) return FALSE;
+  err = dibdrv_PutImage(dst_dev->next, 0, info, &bits, src, dst, rop);
+  return (err == ERROR_SUCCESS);
+}
+
+/* Explicit null_driver sentinel required by `get_physdev_dc` (`dev->funcs == &null_driver`). */
+const struct gdi_dc_funcs null_driver = {
+  .pAlphaBlend = shim_nulldrv_AlphaBlend,
+  .pStretchBlt = shim_nulldrv_StretchBlt,
+};
+
+/* Minimal explicit Win32u callbacks for solid brush selection & freestanding libc. */
+INT NtGdiExtGetObjectW(HGDIOBJ handle, INT count, LPVOID buffer) {
+  if (handle == SOLID_BRUSH_HANDLE && buffer && count >= (INT)sizeof(LOGBRUSH)) {
+    memcpy(buffer, &g_solid_logbrush, sizeof(LOGBRUSH));
+    return (INT)sizeof(LOGBRUSH);
+  }
+  __builtin_trap();
+}
+
+HGDIOBJ GetStockObject(INT obj) {
+  (void)obj;
+  return 0;
+}
+
+void free_heap_bits(struct gdi_image_bits *bits) {
+  if (bits && bits->is_copy) __builtin_trap();
+}
+
+__attribute__((used))
+void __assert_fail(const char *e, const char *f, int l, const char *fn) {
+  (void)e; (void)f; (void)l; (void)fn; __builtin_trap();
+}
+
+__attribute__((used))
+int memcmp(const void *a, const void *b, size_t n) {
+  const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+  for (size_t i = 0; i < n; ++i) if (pa[i] != pb[i]) return (int)pa[i] - (int)pb[i];
+  return 0;
+}
+
+__attribute__((used))
+void *memcpy(void *d, const void *s, size_t n) {
+  uint8_t *pd = (uint8_t *)d; const uint8_t *ps = (const uint8_t *)s;
+  for (size_t i = 0; i < n; ++i) pd[i] = ps[i];
+  return d;
+}
+
+__attribute__((used))
+void *memmove(void *d, const void *s, size_t n) {
+  uint8_t *pd = (uint8_t *)d; const uint8_t *ps = (const uint8_t *)s;
+  if (pd < ps) for (size_t i = 0; i < n; ++i) pd[i] = ps[i];
+  else if (pd > ps) for (size_t i = n; i > 0; --i) pd[i - 1] = ps[i - 1];
+  return d;
+}
+
+__attribute__((used))
+void *memset(void *d, int c, size_t n) {
+  uint8_t *pd = (uint8_t *)d;
+  for (size_t i = 0; i < n; ++i) pd[i] = (uint8_t)(unsigned int)c;
+  return d;
+}
+
+static void init_dib32_pdev(
+    DC *dc, DC_ATTR *attr, dibdrv_physdev *pdev, uint8_t *buf, int w, int h, int stride) {
+  memset(dc, 0, sizeof(*dc));
+  memset(attr, 0, sizeof(*attr));
+  memset(pdev, 0, sizeof(*pdev));
+  dc->attr = attr;
+  dc->nulldrv.funcs = &null_driver;
+  dc->nulldrv.next = &pdev->dev; /* let shim_nulldrv_* find dibdrv physdev cleanly */
+  pdev->dev.funcs = &dib_driver;
+  pdev->dev.next = &dc->nulldrv;
+  pdev->dib.bit_count = 32;
+  pdev->dib.width = w;
+  pdev->dib.height = h;
+  pdev->dib.compression = BI_RGB;
+  pdev->dib.rect.left = 0;
+  pdev->dib.rect.top = 0;
+  pdev->dib.rect.right = w;
+  pdev->dib.rect.bottom = h;
+  pdev->dib.stride = stride;
+  pdev->dib.bits.ptr = buf;
+  pdev->dib.bits.free = NULL;
+  pdev->dib.bits.is_copy = FALSE;
+  pdev->dib.red_mask = 0x00ff0000u;
+  pdev->dib.green_mask = 0x0000ff00u;
+  pdev->dib.blue_mask = 0x000000ffu;
+  pdev->dib.red_shift = 16;
+  pdev->dib.green_shift = 8;
+  pdev->dib.blue_shift = 0;
+  pdev->dib.red_len = 8;
+  pdev->dib.green_len = 8;
+  pdev->dib.blue_len = 8;
+  pdev->dib.funcs = &funcs_8888;
+}
+
+static void fill_coords(struct bitblt_coords *c, int x, int y, int w, int h) {
+  memset(c, 0, sizeof(*c));
+  c->log_x = x; c->log_y = y; c->log_width = w; c->log_height = h;
+  c->x = x; c->y = y; c->width = w; c->height = h;
+  c->visrect.left = x; c->visrect.top = y;
+  c->visrect.right = x + w; c->visrect.bottom = y + h;
+}
+
+__attribute__((visibility("default"))) uint8_t *kwfex_drv_dst_ptr(void) { return g_drv_dst; }
+__attribute__((visibility("default"))) uint8_t *kwfex_drv_src_ptr(void) { return g_drv_src; }
+__attribute__((visibility("default"))) const struct gdi_dc_funcs *kwfex_drv_driver_ptr(void) { return &dib_driver; }
+__attribute__((visibility("default"))) uint32_t kwfex_drv_driver_size(void) { return (uint32_t)sizeof(struct gdi_dc_funcs); }
+__attribute__((visibility("default"))) uint32_t kwfex_drv_physdev_size(void) { return (uint32_t)sizeof(dibdrv_physdev); }
+__attribute__((visibility("default"))) uint32_t kwfex_drv_call_count(void) { return g_drv_calls; }
+__attribute__((visibility("default"))) int32_t  kwfex_drv_last_status(void) { return g_drv_status; }
+
+/* Real unmodified Wine 11.0 `dibdrv_AlphaBlend` -> `dibdrv_GetImage` + `dibdrv_BlendImage`! */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_alpha_blend(
+    int32_t w, int32_t h, int32_t stride,
+    int32_t l, int32_t t, int32_t r, int32_t b,
+    uint8_t const_alpha, uint8_t alpha_fmt) {
+  if (w <= 0 || h <= 0 || stride <= 0 || (uint64_t)stride * (uint64_t)h > DRV_BUF_BYTES) return 2;
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, g_drv_dst, w, h, stride);
+  init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, g_drv_src, w, h, stride);
+  struct bitblt_coords dc, sc;
+  fill_coords(&dc, l, t, r - l, b - t);
+  fill_coords(&sc, l, t, r - l, b - t);
+  BLENDFUNCTION bf = { 0, 0, const_alpha, alpha_fmt };
+  g_drv_calls++;
+  BOOL ok = dibdrv_AlphaBlend(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, bf);
+  g_drv_status = ok ? 0 : 1;
+  return g_drv_status;
+}
+
+/* Real unmodified Wine 11.0 `dibdrv_StretchBlt` (1:1 BitBlt path) -> `dibdrv_GetImage` + `dibdrv_PutImage`! */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_bitblt(
+    int32_t w, int32_t h, int32_t stride,
+    int32_t l, int32_t t, int32_t r, int32_t b, uint32_t rop) {
+  if (w <= 0 || h <= 0 || stride <= 0 || (uint64_t)stride * (uint64_t)h > DRV_BUF_BYTES) return 2;
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, g_drv_dst, w, h, stride);
+  init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, g_drv_src, w, h, stride);
+  struct bitblt_coords dc, sc;
+  fill_coords(&dc, l, t, r - l, b - t);
+  fill_coords(&sc, l, t, r - l, b - t);
+  g_drv_calls++;
+  BOOL ok = dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, rop);
+  g_drv_status = ok ? 0 : 1;
+  return g_drv_status;
+}
+
+/* Real unmodified Wine 11.0 `dibdrv_SelectBrush` + `dibdrv_PatBlt`! */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_patblt(
+    int32_t w, int32_t h, int32_t stride,
+    int32_t l, int32_t t, int32_t r, int32_t b, uint32_t rop, uint32_t colorref) {
+  if (w <= 0 || h <= 0 || stride <= 0 || (uint64_t)stride * (uint64_t)h > DRV_BUF_BYTES) return 2;
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, g_drv_dst, w, h, stride);
+  g_solid_logbrush.lbStyle = BS_SOLID;
+  g_solid_logbrush.lbColor = colorref;
+  g_solid_logbrush.lbHatch = 0;
+  dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+  struct bitblt_coords dc;
+  fill_coords(&dc, l, t, r - l, b - t);
+  g_drv_calls++;
+  BOOL ok = dibdrv_PatBlt(&g_dst_pdev.dev, &dc, rop);
+  g_drv_status = ok ? 0 : 1;
+  return g_drv_status;
+}
