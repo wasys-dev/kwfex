@@ -696,6 +696,19 @@ jobs:
              "$SRC/dibdrv-lib/dibdrv_native_oracle.c" "$SRC/dibdrv-lib/config_native/config.h" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
 
+          # Package dedicated clean KPF1 live bundle for Z2 ABI 10 Linux M1 consumption (#8070)
+          BUNDLE="$RUNNER_TEMP/kpf1_live_bundle"
+          rm -rf "$BUNDLE" && mkdir -p "$BUNDLE"
+          cp "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" "$BUNDLE/dibdrv_full_prims_zc_up64.wasm"
+          cp "$OUT/kwfex_dibdrv_zc_up32_c2.wasm" "$BUNDLE/dibdrv_full_prims_zc_up32.wasm"
+          cp "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" "$BUNDLE/"
+          cp "$OUT/dibdrv-zc-blend-provenance.json" "$BUNDLE/"
+          cp "$OUT/emit-report-dibdrv-zc-up64-c2.json" "$BUNDLE/"
+          cp "$OUT/emit-report-dibdrv-zc-up32-c2.json" "$BUNDLE/"
+          cp "$OUT/dibdrv-full-prims-fastmem.json" "$BUNDLE/"
+          (cd "$BUNDLE" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+          ls -la "$BUNDLE"
+
       - name: Upload reusable multi-TU libwine_dibdrv.a + Wasm artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -704,6 +717,14 @@ jobs:
           path: ${{ runner.temp }}/dibdrv_out/
           retention-days: 14
           if-no-files-found: warn
+
+      - name: Upload dedicated KPF1 live bundle for Z2 ABI 10 Linux M1
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-h3-dibdrv-kpf1-live-bundle-${{ github.sha }}
+          path: ${{ runner.temp }}/kpf1_live_bundle/
+          retention-days: 14
 
   proton-ge11-20-dibdrv-lib:
     runs-on: ubuntu-24.04

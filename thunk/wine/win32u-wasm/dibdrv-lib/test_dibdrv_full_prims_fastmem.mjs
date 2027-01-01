@@ -420,6 +420,67 @@ function runVariant(wasmPath, isMem64, label) {
   assert.equal(sha256(host.readBytes(DST_VA, D16_LEN)), d16Sha);
   checks += 4;
 
+  /* 8. Multi-rect WHOLE-REQUEST atomic preflight (M1-RESTART-0101-1203!):
+   *    rect[0] = [0,0,64,16] (page 0 writable)
+   *    rect[1] = [0,32,64,48] (page 2 COW_RO=-5 / code_flag=-6 / unmapped=-1)
+   *    Asserts ZERO bytes mutated in rect[0] & storeCalls===0 on fault, and exact
+   *    SINGLE-BLEND parity on BOTH rects after clearing the fault! */
+  const RECTS_VA = 0x0000555501800000n;
+  host.mapContig(RECTS_VA, 4096 * 2);
+  const mkMultiReq = (op, numRects, rectsVa, ca = 220, af = 0, dstVa = DST_VA, srcVa = SRC_VA, andM = 0, xorM = 0x00336699) => {
+    const b = new Uint8Array(192), dv = new DataView(b.buffer);
+    dv.setUint32(0, 0x4b504631, true); dv.setUint32(4, 1, true); dv.setUint32(8, op, true);
+    dv.setUint16(12, 0, true); dv.setUint32(16, numRects, true);
+    dv.setBigUint64(32, rectsVa, true);
+    dv.setUint32(40, andM, true); dv.setUint32(44, xorM, true);
+    dv.setUint8(50, ca); dv.setUint8(51, af);
+    dv.setBigUint64(64, dstVa, true); dv.setInt32(80, 64, true); dv.setInt32(84, 64, true); dv.setInt32(88, 256, true);
+    dv.setBigUint64(128, srcVa, true); dv.setInt32(144, 64, true); dv.setInt32(148, 64, true); dv.setInt32(152, 256, true);
+    return b;
+  };
+  const rc2 = new Uint8Array(32), rc2dv = new DataView(rc2.buffer);
+  rc2dv.setInt32(0, 0, true); rc2dv.setInt32(4, 0, true); rc2dv.setInt32(8, 64, true); rc2dv.setInt32(12, 16, true);
+  rc2dv.setInt32(16, 0, true); rc2dv.setInt32(20, 32, true); rc2dv.setInt32(24, 64, true); rc2dv.setInt32(28, 48, true);
+  host.writeBytes(RECTS_VA, rc2);
+  const faultPage2 = DST_VA + 8192n; /* rows 32..47 */
+  for (const [fName, expRc, mode] of [
+    ["cow_ro", -5, { cowRo: true }],
+    ["code_flag", -6, { codeMarked: true }],
+    ["unmapped", -1, { unmap: true }],
+  ]) {
+    host.writeBytes(DST_VA, ovBuf); host.writeBytes(SRC_VA, srcBuf);
+    if (mode.unmap) host.unmapRange(faultPage2, 4096);
+    else host.setMode(faultPage2, 4096, mode);
+    for (const op of [1, 2, 3]) {
+      host.writeBytes(REQ_VA, mkMultiReq(op, 2, RECTS_VA));
+      host.storeCalls = 0;
+      assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), expRc, `${label} multirect op=${op} ${fName}`);
+      assert.equal(host.storeCalls, 0, `${label} multirect op=${op} ${fName} storeCalls=0`);
+      /* Verify rect[0] (page 0, writable!) suffered ZERO byte mutation! */
+      assert.equal(sha256(host.readBytes(DST_VA, 4096)), sha256(ovBuf.subarray(0, 4096)), `${label} multirect op=${op} ${fName} rect0 untouched`);
+      checks++;
+    }
+    if (mode.unmap) host.mapContig(faultPage2, 4096);
+    else host.setMode(faultPage2, 4096, {});
+  }
+  /* Retry after clearing COW fault -> exact single-blend parity on BOTH rects! */
+  const mrReqOracle = encodeOracleReq(1, 64, 64, 256, 256, { bitCount: 32, compression: 0, redMask: 0x00ff0000, greenMask: 0x0000ff00, blueMask: 0x000000ff, redShift: 16, greenShift: 8, blueShift: 0, redLen: 8, greenLen: 8, blueLen: 8 }, 220, 0);
+  mrReqOracle.writeUInt32LE(2, 12);
+  const expMrExact = callOracle([u32le(1), mrReqOracle, u32le(LEN), u32le(LEN), u32le(0), u32le(0), Buffer.from(rc2), Buffer.from(srcBuf), Buffer.from(ovBuf)]);
+  host.writeBytes(DST_VA, ovBuf); host.writeBytes(SRC_VA, srcBuf);
+  host.writeBytes(REQ_VA, mkMultiReq(3, 2, RECTS_VA, 220, 0));
+  assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0, `${label} multirect blend retry`);
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), sha256(expMrExact), `${label} multirect single-blend exact parity`);
+  /* Also verify multi-rect cross-VA alias on rect[1] leaves rect[0] untouched + rc=1 + num_rects>256 -> rc=1 */
+  host.writeBytes(DST_VA, ovBuf); host.storeCalls = 0;
+  host.writeBytes(REQ_VA, mkMultiReq(3, 2, RECTS_VA, 220, 0, DST_VA, ALIAS_VA));
+  assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 1, `${label} multirect alias reject`);
+  assert.equal(host.storeCalls, 0);
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), ovSha);
+  host.writeBytes(REQ_VA, mkMultiReq(3, 257, RECTS_VA));
+  assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 1, `${label} multirect >256 fallback`);
+  checks += 3;
+
   return { variant: label, imports: fnImps.length, stagingBuffers: 0, checks };
 }
 
