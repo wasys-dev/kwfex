@@ -189,9 +189,6 @@ export function createMultiOpResidentDispatcher({
     cachedInst = inst;
     cachedMemory = active.memory;
     cachedExports = inst.exports;
-    cachedLayoutKernel = null;
-    cachedLayoutMemBuf = null;
-    cachedLayoutByteLen = -1;
     cachedCanBind =
       typeof cachedExports.kwfex_inline_bind_tlb === "function" &&
       typeof cachedExports.kwfex_inline_unbind_tlb === "function";

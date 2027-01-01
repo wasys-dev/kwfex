@@ -524,40 +524,56 @@ export function createWineInlineDDispatcher({
     pageSliceHits: 0n,
     pageSliceMisses: 0n,
     wasmOnlyMs: 0,
+    layoutChecksPerformed: 0,
+    layoutChecksCached: 0,
   };
 
   // Resident instance state (ONLY active synchronously inside dispatchBlend!)
   let currentActive = null;
   let cachedInst = null;
   let cachedMemory = null;
+  let cachedLayoutKernel = null;
+  let cachedLayoutBuf = null;
+  let cachedLayoutByteLen = -1;
+  let cachedLayout = null;
+  let cachedCanBind = false;
+  let cachedHasResetFault = false;
+  let cachedHasResetStats = false;
+  let cachedHasFaultCode = false;
+  let cachedHasStats = false;
+  let cachedLayoutStatsLen = 0;
   let cachedPrivBuf = null;
   let cachedPrivDv = null;
   let inFlight = false;
 
-  function validateBinding(active) {
+  function checkBinding(active) {
     const allowed = active.kernel.kwfex_inline_binding_allowed_v1(active.cpu) >>> 0;
     if (allowed !== 1) {
       stats.bindingReasons["cpu-mode-or-mp"] = (stats.bindingReasons["cpu-mode-or-mp"] ?? 0) + 1;
-      return false;
+      return null;
     }
     const rBase = u64(active.kernel.kwfex_inline_tlb_read_base_v1(active.cpu));
     const wBase = u64(active.kernel.kwfex_inline_tlb_write_base_v1(active.cpu));
     if (rBase === 0n || wBase === 0n || rBase === wBase || (rBase & 7n) !== 0n || (wBase & 7n) !== 0n) {
       stats.bindingReasons["invalid-tlb-base"] = (stats.bindingReasons["invalid-tlb-base"] ?? 0) + 1;
-      return false;
+      return null;
     }
     const byteLen = BigInt(active.memory.buffer.byteLength);
     const tlbBytes = DTLB_ENTRIES * 16n;
     if (rBase + tlbBytes > byteLen || wBase + tlbBytes > byteLen || rBase + tlbBytes < rBase || wBase + tlbBytes < wBase) {
       stats.bindingReasons["tlb-out-of-bounds"] = (stats.bindingReasons["tlb-out-of-bounds"] ?? 0) + 1;
-      return false;
+      return null;
     }
     const isShared = typeof SharedArrayBuffer !== "undefined" && active.memory.buffer instanceof SharedArrayBuffer;
     if (isShared !== staticAttestation.backingShared) {
       stats.bindingReasons["sharedness-mismatch"] = (stats.bindingReasons["sharedness-mismatch"] ?? 0) + 1;
-      return false;
+      return null;
     }
-    return true;
+    return { rBase, wBase };
+  }
+
+  function validateBinding(active) {
+    return checkBinding(active) !== null;
   }
 
   function getInstanceForCall(active) {
@@ -612,6 +628,18 @@ export function createWineInlineDDispatcher({
       }
       assert.notEqual(inst.exports.memory, active.memory, "private memory must stay separate from kernel backing");
     }
+    const ex0 = inst.exports;
+    cachedCanBind =
+      requireModeD &&
+      typeof ex0.kwfex_inline_bind_tlb === "function" &&
+      typeof ex0.kwfex_inline_unbind_tlb === "function";
+    cachedHasResetFault = typeof ex0.kwfex_guestva_reset_fault === "function";
+    cachedHasResetStats = typeof ex0.kwfex_inline_reset_stats === "function";
+    cachedHasFaultCode = typeof ex0.kwfex_guestva_fault_code === "function";
+    cachedHasStats = typeof ex0.kwfex_inline_stats === "function";
+    cachedLayoutStatsLen = typeof ex0.kwfex_inline_layout_info === "function"
+      ? Number(ex0.kwfex_inline_layout_info(11) | 0)
+      : 0;
     if (residentInstance) {
       cachedInst = inst;
       cachedMemory = active.memory;
@@ -651,27 +679,33 @@ export function createWineInlineDDispatcher({
     const active = { kernel, memory, cpu };
     currentActive = active;
     try {
-      const layout = readC2Layout(kernel, memory, profile);
+      const curBuf = memory.buffer;
+      const curByteLen = curBuf.byteLength;
+      if (kernel !== cachedLayoutKernel || curBuf !== cachedLayoutBuf || curByteLen !== cachedLayoutByteLen) {
+        cachedLayout = readC2Layout(kernel, memory, profile);
+        cachedLayoutKernel = kernel;
+        cachedLayoutBuf = curBuf;
+        cachedLayoutByteLen = curByteLen;
+        stats.layoutChecksPerformed++;
+      } else {
+        stats.layoutChecksCached++;
+      }
+      const layout = cachedLayout;
       kernel.kwfex_gva_reset_v1(cpu);
       const inst = getInstanceForCall(active);
       const ex = inst.exports;
-      if (typeof ex.kwfex_guestva_reset_fault === "function") ex.kwfex_guestva_reset_fault();
-      if (typeof ex.kwfex_inline_reset_stats === "function") ex.kwfex_inline_reset_stats();
+      if (cachedHasResetFault) ex.kwfex_guestva_reset_fault();
+      if (cachedHasResetStats) ex.kwfex_inline_reset_stats();
 
       // Z3 #115 @ 436fe21a (18316608008) / H3 #111 @ 85d96ad9 (18316583388):
       // bind validated TLB bases once per dispatch when exported (always unbound in finally!).
       const wasmT0 = performance.now();
-      const canBindTlb =
-        requireModeD &&
-        typeof ex.kwfex_inline_bind_tlb === "function" &&
-        typeof ex.kwfex_inline_unbind_tlb === "function";
+      const canBindTlb = cachedCanBind;
       if (canBindTlb) {
-        const ok = validateBinding(active);
-        if (ok) {
+        const bind = checkBinding(active);
+        if (bind !== null) {
           stats.tlbValid++;
-          const rBase = u64(active.kernel.kwfex_inline_tlb_read_base_v1(active.cpu));
-          const wBase = u64(active.kernel.kwfex_inline_tlb_write_base_v1(active.cpu));
-          ex.kwfex_inline_bind_tlb(rBase, wBase, 1);
+          ex.kwfex_inline_bind_tlb(bind.rBase, bind.wBase, 1);
         } else {
           stats.tlbInvalid++;
           ex.kwfex_inline_bind_tlb(0n, 0n, 0);
@@ -773,9 +807,9 @@ export function createWineInlineDDispatcher({
         stats.wasmOnlyMs += performance.now() - wasmT0;
       }
 
-      const gvaFault = typeof ex.kwfex_guestva_fault_code === "function" ? ex.kwfex_guestva_fault_code() >>> 0 : 0;
+      const gvaFault = cachedHasFaultCode ? ex.kwfex_guestva_fault_code() >>> 0 : 0;
       if (gvaFault !== 0) status = gvaFault;
-      if (typeof ex.kwfex_inline_stats === "function") {
+      if (cachedHasStats) {
         stats.inlineReadHits += u64(ex.kwfex_inline_stats(0));
         stats.inlineWriteHits += u64(ex.kwfex_inline_stats(1));
         stats.slowFills += u64(ex.kwfex_inline_stats(2));
@@ -785,10 +819,7 @@ export function createWineInlineDDispatcher({
         // WINE-METRICS-1231-1918: Z3 #115 @ 0bf53682+ exposes page_slice_hits (8) &
         // page_slice_misses (9). Only claim observed when layout_info(11) >= 10
         // (or non-zero stats read); older pinned modules report null honestly.
-        const layoutStatsLen = typeof ex.kwfex_inline_layout_info === "function"
-          ? Number(ex.kwfex_inline_layout_info(11) | 0)
-          : 0;
-        if (layoutStatsLen >= 10) {
+        if (cachedLayoutStatsLen >= 10) {
           stats.pageSliceHitsSupported = true;
           stats.pageSliceHits += u64(ex.kwfex_inline_stats(8));
           stats.pageSliceMisses += u64(ex.kwfex_inline_stats(9));

@@ -118,27 +118,42 @@ static int run_size(int W, int H, int WARMUP, int ITERS, const char *label) {
     bf.SourceConstantAlpha = 220;
     bf.AlphaFormat = 0;
 
+    const int ROUNDS = 4;
+    const int R_ITERS = ITERS / ROUNDS;
+    if (ROUNDS * R_ITERS != ITERS) return 1;
+
     int ok_count = 0;
     for (int i = 0; i < WARMUP; ++i) {
         if (!AlphaBlend(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 4;
     }
-    GdiFlush();
 
     LARGE_INTEGER freq, t0, t1;
     QueryPerformanceFrequency(&freq);
-    ULONGLONG g0 = GetTickCount64();
-    QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) {
-        if (AlphaBlend(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok_count++;
+    double ms_scale = (freq.QuadPart > 0) ? (1000.0 / (double)freq.QuadPart) : 0.0;
+    double raw[4];
+    double gtc_ms = 0.0;
+    for (int r = 0; r < ROUNDS; ++r) {
+        GdiFlush();
+        ULONGLONG g0 = GetTickCount64();
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < R_ITERS; ++i) {
+            if (AlphaBlend(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok_count++;
+        }
+        GdiFlush();
+        QueryPerformanceCounter(&t1);
+        ULONGLONG g1 = GetTickCount64();
+        raw[r] = (double)(t1.QuadPart - t0.QuadPart) * ms_scale;
+        gtc_ms += (double)(g1 - g0);
     }
-    GdiFlush();
-    QueryPerformanceCounter(&t1);
-    ULONGLONG g1 = GetTickCount64();
 
-    double qpc_ms = (freq.QuadPart > 0)
-        ? ((double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart)
-        : 0.0;
-    double gtc_ms = (double)(g1 - g0);
+    double s[4] = { raw[0], raw[1], raw[2], raw[3] };
+    for (int i = 0; i < 4; ++i)
+        for (int j = i + 1; j < 4; ++j)
+            if (s[j] < s[i]) { double tmp = s[i]; s[i] = s[j]; s[j] = tmp; }
+    double minv = s[0], maxv = s[3];
+    double med = 0.5 * (s[1] + s[2]);
+    double iqr = 0.5 * (s[2] + s[3]) - 0.5 * (s[0] + s[1]);
+    double qpc_ms = med * (double)ROUNDS;
 
     sha256_ctx sc;
     sha_init(&sc);
@@ -146,8 +161,10 @@ static int run_size(int W, int H, int WARMUP, int ITERS, const char *label) {
     char hex[65];
     sha_hex(&sc, hex);
 
-    printf("Z2_REPEAT_AB_RESULT {\"case\":\"%s\",\"w\":%d,\"h\":%d,\"warmup\":%d,\"iters\":%d,\"ok_count\":%d,\"qpc_ms\":%.4f,\"gtc_ms\":%.4f,\"dst_sha256\":\"%s\"}\n",
-           label, W, H, WARMUP, ITERS, ok_count, qpc_ms, gtc_ms, hex);
+    printf("Z2_REPEAT_AB_RESULT {\"case\":\"%s\",\"w\":%d,\"h\":%d,\"warmup\":%d,\"rounds\":%d,\"round_iters\":%d,\"iters\":%d,\"ok_count\":%d,\"qpc_ms\":%.4f,\"qpc_batch_median_ms\":%.4f,\"qpc_batch_min_ms\":%.4f,\"qpc_batch_max_ms\":%.4f,\"qpc_batch_iqr_ms\":%.4f,\"samples\":[%.4f,%.4f,%.4f,%.4f],\"gtc_ms\":%.4f,\"dst_sha256\":\"%s\"}\n",
+           label, W, H, WARMUP, ROUNDS, R_ITERS, ITERS, ok_count,
+           qpc_ms, med, minv, maxv, iqr,
+           raw[0], raw[1], raw[2], raw[3], gtc_ms, hex);
     fflush(stdout);
 
     SelectObject(dst_dc, old_d);
