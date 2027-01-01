@@ -69,7 +69,32 @@ node "${SCRIPT_DIR}/freetype-thunk/test_freetype_core.mjs" \
   "$FONT_TTF" \
   "$OUT/ft-core-test.json"
 
-# 5. Unified core-manifest.json
+# 5. Generic SIMD hot-loop codegen audit (e2e-up64 + e2e-up64-simd + wine-kpf1-core-up64)
+opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
+  -mattr=+simd128 \
+  -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm)),kwfex-guestva-lower' \
+  -S "$OUT/e2e.ll" -o "$OUT/e2e-simd-lowered.ll" 2>"$OUT/e2e-simd-lowering.log"
+clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 -fno-vectorize -fno-slp-vectorize \
+  -c "$OUT/e2e-simd-lowered.ll" -o "$OUT/e2e-simd.o"
+wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+  --export=kwfex_core_fill_u32 \
+  --export=kwfex_core_fill_ptr_u32 \
+  --export=kwfex_core_copy_xor_u32 \
+  --export=kwfex_core_atomic_fill_u32 \
+  "$OUT/e2e-simd.o" -o "$OUT/e2e-simd-placeholders.wasm"
+node "${SCRIPT_DIR}/guestva-llvm/build_raw_guestva_hoisted.mjs" \
+  "${SCRIPT_DIR}/fastmem-runtime/guestva_rewriter.mjs" \
+  "$OUT/e2e-simd-placeholders.wasm" "$OUT/e2e-simd-marked.wasm"
+node "${SCRIPT_DIR}/fastmem-runtime/guestva_inline_emitter.mjs" "$OUT/e2e-simd-marked.wasm" \
+  --tlb-layout "${SCRIPT_DIR}/contracts/tlb_layout_v1.json" \
+  --max-span-pages=16 --emit-page-slice --emit-write-probe-import --counters \
+  --backing-min-pages 46 --backing-max-pages 32768 \
+  --out-d "$OUT/e2e-up64-simd.wasm" --report "$OUT/emit-report-up64-simd.json"
+node "${SCRIPT_DIR}/guestva-llvm/audit_simd_loop_codegen.mjs" \
+  "$OUT/e2e-up64.wasm" "$OUT/e2e-up64-simd.wasm" "$OUT/wine_kpf1/wine-kpf1-core-up64.wasm" \
+  --out "$OUT/simd-loop-codegen-audit.json"
+
+# 6. Unified core-manifest.json
 python3 - "$OUT" "$(git -C "$REPO_ROOT" rev-parse HEAD)" <<'PY'
 import hashlib, json, pathlib, sys
 out = pathlib.Path(sys.argv[1])

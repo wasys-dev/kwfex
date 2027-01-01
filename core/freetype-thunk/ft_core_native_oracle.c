@@ -10,6 +10,10 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+/* Stock FreeType ftdebug stubs when building without ftdebug.c. */
+void FT_Trace_Disable(void) {}
+void FT_Trace_Enable(void) {}
+
 static uint8_t *read_file(const char *path, long *out_len) {
   FILE *f = fopen(path, "rb");
   if (!f) return NULL;

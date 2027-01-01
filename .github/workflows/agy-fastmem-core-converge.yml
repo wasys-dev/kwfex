@@ -65,6 +65,7 @@ jobs:
 
           # Syntax-check pure JS core tools & enforce zero node:* deps on reusable ESM modules
           node --check core/guestva-llvm/build_raw_guestva_hoisted.mjs
+          node --check core/guestva-llvm/audit_simd_loop_codegen.mjs
           node --check core/fastmem-runtime/guestva_rewriter.mjs
           node --check core/fastmem-runtime/guestva_inline_emitter.mjs
           node --check core/fastmem-runtime/host_tlb_runtime.mjs
@@ -92,7 +93,9 @@ jobs:
             ${{ runner.temp }}/core_converge_out/SHA256SUMS
             ${{ runner.temp }}/core_converge_out/libKwfexGuestVaFrontend.so
             ${{ runner.temp }}/core_converge_out/e2e-up64.wasm
+            ${{ runner.temp }}/core_converge_out/e2e-up64-simd.wasm
             ${{ runner.temp }}/core_converge_out/e2e-up32.wasm
+            ${{ runner.temp }}/core_converge_out/simd-loop-codegen-audit.json
             ${{ runner.temp }}/core_converge_out/core-converge-e2e.json
             ${{ runner.temp }}/core_converge_out/wine_kpf1/wine-kpf1-core-up64.wasm
             ${{ runner.temp }}/core_converge_out/wine_kpf1/wine-kpf1-core-provenance.json

@@ -32,9 +32,11 @@ clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
   -O1 -fno-discard-value-names -S -emit-llvm \
   "$OUT_DIR/wine-primitives-guestva.c" -o "$OUT_DIR/wine-primitives.ll"
 
+# Generic post-vectorization cleanup (hoists invariant splats, folds widened zext/trunc
+# chains & dead lane ops across ALL hoisted GuestVA vector loops — zero Wine special-casing!).
 opt-22 -verify-each -load-pass-plugin "$PASS_SO" \
   -mattr=+simd128 \
-  -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>)' \
+  -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm))' \
   -S "$OUT_DIR/wine-primitives.ll" -o "$OUT_DIR/wine-simd-backing.ll" \
   2>"$OUT_DIR/wine-simd.log"
 
