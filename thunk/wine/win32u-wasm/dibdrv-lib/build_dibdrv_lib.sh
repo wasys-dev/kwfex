@@ -39,7 +39,7 @@ changed = False
 slist_anchor = "NTSYSAPI PSLIST_ENTRY WINAPI RtlFirstEntrySList"
 if slist_anchor in text and "/* WASYS_WASM32_SLIST */" not in text:
     slist_block = (
-        "#if defined(__wasm32__) /* WASYS_WASM32_SLIST */\n"
+        "#if defined(__wasm32__) || defined(__wasm64__) /* WASYS_WASM32_SLIST */\n"
         "#ifndef _SLIST_HEADER_\n"
         "#define _SLIST_HEADER_\n"
         "typedef struct _SLIST_ENTRY { struct _SLIST_ENTRY *Next; } SLIST_ENTRY, *PSLIST_ENTRY;\n"
@@ -60,7 +60,7 @@ if "/* WASYS_WASM32_CONTEXT */" not in text and needle in text:
     if else_idx == -1:
         raise SystemExit("could not locate #else before CONTEXT #error in winnt.h")
     block = (
-        "#elif defined(__wasm32__) /* WASYS_WASM32_CONTEXT */\n"
+        "#elif defined(__wasm32__) || defined(__wasm64__) /* WASYS_WASM32_CONTEXT */\n"
         "#define CONTEXT_CONTROL    0x00000001\n"
         "#define CONTEXT_INTEGER    0x00000002\n"
         "#define CONTEXT_FULL       (CONTEXT_CONTROL | CONTEXT_INTEGER)\n"

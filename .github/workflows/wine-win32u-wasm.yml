@@ -334,6 +334,8 @@ jobs:
 
       - name: Build reusable multi-TU libwine_dibdrv.a -> kwfex_wine_win32u_dibdrv.wasm + native GCC/Clang parity
         timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           SRC="thunk/wine/win32u-wasm"
@@ -371,8 +373,71 @@ jobs:
             "$RUNNER_TEMP/dibdrv_oracle_gcc" \
             "$OUT/dibdrv-full-prims-parity.json"
 
+          # Dual-ABI wasm64 LP64 layout verification against native x86-64 GCC (sizeof(void*)==sizeof(long)==8)!
+          gcc -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB \
+            "${NAT_INC[@]}" "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
+            -o "$RUNNER_TEMP/dibdrv_lp64_gen"
+          "$RUNNER_TEMP/dibdrv_lp64_gen" > "$RUNNER_TEMP/dibdrv_lp64_expected.h"
+          cat "$RUNNER_TEMP/dibdrv_lp64_expected.h"
+          clang-22 --target=wasm64-unknown-unknown -std=gnu11 -O2 -ffreestanding \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -DKWFEX_CHECK_WASM64_EXACT \
+            -I"$RUNNER_TEMP" -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" \
+            -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" \
+            -c "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" -o "$RUNNER_TEMP/dibdrv_lp64_abi_check_wasm64.o"
+          echo "DIBDRV_WASM64_LP64_ABI_OK=1"
+          # Non-fatal diagnostic probe of unmodified primitives.c under wasm64 LP64!
+          if clang-22 --target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=10 \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D__wasi__ \
+            -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$SYS_INC" \
+            -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" \
+            -c "$WINE/dlls/win32u/dibdrv/primitives.c" -o "$RUNNER_TEMP/primitives_wasm64.o" 2>"$RUNNER_TEMP/primitives_wasm64.err"; then
+            echo "WASM64_PRIMITIVES_TU=OK bytes=$(wc -c < "$RUNNER_TEMP/primitives_wasm64.o" | tr -d ' ')"
+          else
+            echo "WASM64_PRIMITIVES_TU=BLOCKED first_err=$(grep -m1 'error:' "$RUNNER_TEMP/primitives_wasm64.err" || head -n 1 "$RUNNER_TEMP/primitives_wasm64.err")"
+          fi
+
+          # Zero-copy Linux-MM FastMem bridge (multi-memory C2 UP64 + UP32, ZERO g_fp_src/dst staging buffers!)
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -mno-simd128 -mno-atomics -Wall -Wextra -Werror \
+            -c "$SRC/dibdrv-lib/dibdrv_full_prims_fastmem.c" -o "$RUNNER_TEMP/dibdrv_zc.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_dib_zc_solid_8888 \
+            --export=kwfex_dib_zc_copy_8888 \
+            --export=kwfex_dib_zc_has_staging_buffers \
+            "$RUNNER_TEMP/dibdrv_zc.o" -o "$OUT/kwfex_dibdrv_zc_raw.wasm"
+          # Fetch exact pinned SHA-256-verified Z3 #115 emitter artifact (18363321506) matching wine-win32u-inline-cd
+          mkdir -p "$RUNNER_TEMP/z3_zc"
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18363321506/zip" > "$RUNNER_TEMP/z3_zc.zip"
+          echo "3e5aea50a040bbc598fa4d71869d7c7d6bb56ca88034bdff77dddcc4003e63e1  $RUNNER_TEMP/z3_zc.zip" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/z3_zc.zip" "$RUNNER_TEMP/z3_zc"
+          rm -f "$RUNNER_TEMP/z3_zc.zip"
+          Z3_ZC_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_zc" -name guestva_inline_emitter.mjs | head -n 1)")"
+          node "$Z3_ZC_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_dibdrv_zc_raw.wasm" \
+            --tlb-layout "$Z3_ZC_DIR/tlb_layout_v1.json" \
+            --max-span-pages=16 \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" \
+            --report "$OUT/emit-report-dibdrv-zc-up64-c2.json"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_dibdrv_zc_up64_c2.wasm"
+          node "$Z3_ZC_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_dibdrv_zc_raw.wasm" \
+            --tlb-layout "$Z3_ZC_DIR/tlb_layout_up32_v1.json" \
+            --max-span-pages=16 \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_dibdrv_zc_up32_c2.wasm" \
+            --report "$OUT/emit-report-dibdrv-zc-up32-c2.json"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_dibdrv_zc_up32_c2.wasm"
+          node --check "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs"
+          node "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
+            "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" \
+            "$OUT/kwfex_dibdrv_zc_up32_c2.wasm" \
+            "$OUT/dibdrv-full-prims-fastmem.json"
+
           cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" \
+             "$SRC/dibdrv-lib/dibdrv_full_prims_adapter.c" "$SRC/dibdrv-lib/dibdrv_full_prims_fastmem.c" \
+             "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
+             "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
              "$SRC/dibdrv-lib/dibdrv_native_oracle.c" "$SRC/dibdrv-lib/config_native/config.h" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
 
