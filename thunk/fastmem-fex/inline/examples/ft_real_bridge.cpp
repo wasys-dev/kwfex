@@ -268,7 +268,6 @@ static uint32_t g_lmm_alloc_count;
 static struct FT_MemoryRec_ g_ft_mem;     /* Heap 1: private mem0 (opaque internals) */
 static kwfex_tg_handle_table_t g_ft_handles;
 static uint32_t g_init_done = 0u;
-static FT_Library g_ft_lib = nullptr;
 
 
 /* Plan the public allocations without changing the live arena. GuestVAs stay
@@ -1503,36 +1502,53 @@ extern "C" int32_t m2r_outline_bitmap(
 }
 
 #include "ft_library_info.inc"
+#include "ft_wine_properties.inc"
+
 extern "C" int32_t m2r_init_library(uint64_t out_lib_handle_va) {
   ft_face_call_guard guard;
   if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
+  if (!result_outside_arenas(out_lib_handle_va, 8u)) return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
   const int32_t pf = preflight_output(out_lib_handle_va, 8u);
   if (pf != 0) return pf;
-  const bool created = !g_ft_lib;
-  if (created) {
-    if (FT_New_Library(&g_ft_mem, &g_ft_lib) != 0) return -20;
-    FT_Add_Default_Modules(g_ft_lib);
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  /* A library owns its modules and their properties. Sharing one library
+   * across handles lets one caller's property changes affect another. */
+  FT_Library lib = nullptr;
+  const FT_Error error = FT_New_Library(&g_ft_mem, &lib);
+  if (error || !lib) {
+    if (lib) FT_Done_Library(lib);
+    return -20;
   }
-  auto discard_created = [created]() {
-    if (created && g_ft_lib && FT_Done_Library(g_ft_lib) == 0) g_ft_lib = nullptr;
-  };
-  const uint64_t h = kwfex_tg_handle_alloc(&g_ft_handles, g_ft_lib, 1u);
+  FT_Add_Default_Modules(lib);
+  /* FT_Add_Default_Modules has no error return. The configured modules must
+   * all be present before this library is published. */
+  if (!FT_Get_Module(lib, "truetype") || !FT_Get_Module(lib, "sfnt") || !FT_Get_Module(lib, "smooth")) {
+    FT_Done_Library(lib);
+    return -20;
+  }
+  if (generation != g_pending_generation) {
+    FT_Done_Library(lib);
+    return -KWFEX_GVA_ST_PROT;
+  }
+  const uint64_t h = kwfex_tg_handle_alloc(&g_ft_handles, lib, 1u);
   if (h == 0u) {
-    discard_created();
+    FT_Done_Library(lib);
     return -KWFEX_GVA_ST_OVERFLOW;
   }
-  if (h == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_ft_lib))) {
+  if (h == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lib))) {
     kwfex_tg_handle_free(&g_ft_handles, h, 1u);
-    discard_created();
+    FT_Done_Library(lib);
     return -11;
   }
   const int32_t rc = kwfex_tg_write_u64_checked(out_lib_handle_va, h);
-  if (rc != 0) {
+  if (rc != 0 || generation != g_pending_generation) {
     kwfex_tg_handle_free(&g_ft_handles, h, 1u);
-    discard_created();
+    FT_Done_Library(lib);
+    return rc != 0 ? rc : -KWFEX_GVA_ST_PROT;
   }
-  return rc;
+  return 0;
 }
 
 extern "C" int32_t m2r_done_library(uint64_t lib_handle) {
@@ -1540,25 +1556,19 @@ extern "C" int32_t m2r_done_library(uint64_t lib_handle) {
   if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   FT_Library lib = static_cast<FT_Library>(kwfex_tg_handle_resolve(&g_ft_handles, lib_handle, 1u));
-  if (!lib || lib != g_ft_lib) return -KWFEX_GVA_ST_PROT;
+  if (!lib) return -KWFEX_GVA_ST_PROT;
   for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i)
     if (g_ft_faces[i].face && g_ft_faces[i].lib_handle == lib_handle)
       return -KWFEX_GVA_ST_PROT;
-  uint32_t references = 0u;
+  /* Each handle owns one library. Refuse an unexpected alias before
+   * FT_Done_Library can destroy faces belonging to another owner. */
   for (uint32_t i = 0u; i < KWFEX_TG_MAX_HANDLES; ++i) {
     const kwfex_tg_handle_slot_t *slot = &g_ft_handles.slots[i];
-    if (slot->used && slot->kind == 1u && slot->ptr == lib) ++references;
+    if (slot->used && slot->kind == 1u && slot->ptr == lib &&
+        i + 1u != static_cast<uint32_t>(lib_handle)) return -KWFEX_GVA_ST_PROT;
   }
-  if (!references) return -KWFEX_GVA_ST_PROT;
-  if (references == 1u) {
-    /* FT_Done_Library also destroys its faces. Never let it release a face
-     * owned by another handle, even if an ownership invariant was broken. */
-    for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i)
-      if (g_ft_faces[i].face) return -KWFEX_GVA_ST_PROT;
-    const FT_Error error = FT_Done_Library(lib);
-    if (error) return -80 - static_cast<int32_t>(error);
-    g_ft_lib = nullptr;
-  }
+  const FT_Error error = FT_Done_Library(lib);
+  if (error) return -80 - static_cast<int32_t>(error);
   return kwfex_tg_handle_free(&g_ft_handles, lib_handle, 1u);
 }
 

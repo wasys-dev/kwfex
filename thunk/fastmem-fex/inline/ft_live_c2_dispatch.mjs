@@ -52,6 +52,8 @@ export const KWFEX_FT_OP = Object.freeze({
   SFNT_TABLES: 25,
   OUTLINE_BITMAP: 26,
   LIBRARY_INFO: 27,
+  SET_LIBRARY_PROPERTY: 28,
+  GET_TT_VERSION: 29,
 });
 
 export function parseKft1Request(buf) {
@@ -65,7 +67,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 27) {
+  if (op < 1 || op > 29) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -113,6 +115,13 @@ export function parseKft1Request(buf) {
   if (op === KWFEX_FT_OP.LIBRARY_INFO &&
       (dv.getUint32(12, true) !== 0 || dv.getUint32(16, true) !== 0 || dv.getUint32(20, true) !== 0)) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_library_info_fields" };
+  }
+  if (op === KWFEX_FT_OP.SET_LIBRARY_PROPERTY && dv.getUint32(20, true) !== 0) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_library_property_flags" };
+  }
+  if (op === KWFEX_FT_OP.GET_TT_VERSION &&
+      (dv.getUint32(12, true) !== 0 || dv.getUint32(16, true) !== 0 || dv.getUint32(20, true) !== 0)) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_tt_version_fields" };
   }
   return {
     ok: true,
@@ -285,6 +294,14 @@ export function createFtLiveDispatch(exports) {
           break;
         case KWFEX_FT_OP.LIBRARY_INFO:
           rc = exports.m2r_library_info(p.libHandle, p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.SET_LIBRARY_PROPERTY:
+          /* pixelSize selects interpreter version (1) or LCD filter (2);
+           * charCode carries the property value. */
+          rc = exports.m2r_set_library_property(p.libHandle, p.pixelSize, p.charCode);
+          break;
+        case KWFEX_FT_OP.GET_TT_VERSION:
+          rc = exports.m2r_get_tt_version(p.libHandle, p.outHandleVa);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;

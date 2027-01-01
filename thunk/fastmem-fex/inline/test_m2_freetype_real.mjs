@@ -2279,6 +2279,36 @@ if (w64Path) {
        Buffer.from(readFn(bmpVa, 40)).equals(bitmap(crossPixels)) && Buffer.from(readFn(olVa, 40)).equals(ol) &&
        Buffer.from(readFn(ptsVa, 64)).equals(pts),
       "wasm64 protected outline bitmap destination has no partial writes");
+
+    /* Each FT_Library owns its interpreter setting, even while both live. */
+    ok(w64Ex.m2r_init_library(VA_C + 832n) === 0 && w64Ex.m2r_init_library(VA_C + 840n) === 0,
+      "wasm64 open two independent FreeType libraries");
+    const libOne = readWord(VA_C + 832n), libTwo = readWord(VA_C + 840n), versionOut = VA_C + 848n;
+    const propertyReq = (op, lib, selector = 0, value = 0, flags = 0) => {
+      const req = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+      req.writeUInt32LE(KWFEX_FT_REQ_MAGIC, 0); req.writeUInt32LE(KWFEX_FT_REQ_VER, 4);
+      req.writeUInt32LE(op, 8); req.writeUInt32LE(selector, 12); req.writeUInt32LE(value, 16);
+      req.writeUInt32LE(flags, 20); req.writeBigUInt64LE(lib, 32); req.writeBigUInt64LE(versionOut, 80);
+      return req;
+    };
+    const getVersion = (lib) => {
+      writeFn(versionOut, Buffer.alloc(5, 0xa5));
+      const result = pageDispatch.dispatch(propertyReq(KWFEX_FT_OP.GET_TT_VERSION, lib));
+      const bytes = Buffer.from(readFn(versionOut, 5));
+      ok(result.accepted && result.status === 0 && bytes[4] === 0xa5, "wasm64 read TT version as u32");
+      return bytes.readUInt32LE(0);
+    };
+    const setVersion = (lib, value) => pageDispatch.dispatch(propertyReq(KWFEX_FT_OP.SET_LIBRARY_PROPERTY, lib, 1, value));
+    const originalVersion = getVersion(libOne);
+    ok(libOne !== libTwo && originalVersion === 40 && getVersion(libTwo) === 40,
+      "wasm64 both libraries start with the default TT interpreter 40");
+    const changedVersion = setVersion(libOne, 35);
+    ok(changedVersion.accepted && changedVersion.status === 0 && getVersion(libOne) === 35 && getVersion(libTwo) === 40,
+      "wasm64 setting TT interpreter on one library leaves the other unchanged");
+    const restoredVersion = setVersion(libOne, originalVersion);
+    ok(restoredVersion.accepted && restoredVersion.status === 0 && getVersion(libOne) === originalVersion &&
+       getVersion(libTwo) === 40 && w64Ex.m2r_done_library(libOne) === 0 && w64Ex.m2r_done_library(libTwo) === 0,
+      "wasm64 restore TT interpreter and close both libraries");
     const beforePostChangeRender = calls();
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index)).status === 0 &&
        calls().every((n, i) => n - beforePostChangeRender[i] === [0, 0, 1, 0, 0, 0][i]),

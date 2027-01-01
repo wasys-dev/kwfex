@@ -5,7 +5,7 @@ extern "C" int32_t m2r_library_info(uint64_t lib_handle, uint64_t out_va) {
   if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   FT_Library lib = static_cast<FT_Library>(kwfex_tg_handle_resolve(&g_ft_handles, lib_handle, 1u));
-  if (!lib || lib != g_ft_lib || !result_outside_arenas(out_va, 16u))
+  if (!lib || !result_outside_arenas(out_va, 16u))
     return -KWFEX_GVA_ST_PROT;
 
   const uint64_t generation = g_pending_generation;
