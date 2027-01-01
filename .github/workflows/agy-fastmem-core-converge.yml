@@ -73,15 +73,23 @@ jobs:
           node --check core/wine-thunk/resident_thunk_dispatcher.mjs
           node --check core/wine-thunk/test_wine_kpf1_core.mjs
           node --check core/freetype-thunk/test_freetype_core.mjs
+          node --check core/sdk/index.mjs
+          node --check core/sdk/test_sdk_manifest.mjs
+          node --check core/render_core_summary.mjs
           ! grep -qE 'from "node:|require\(|spawnSync|child_process' core/fastmem-runtime/host_tlb_runtime.mjs
           ! grep -qE 'from "node:|require\(|spawnSync|child_process' core/wine-thunk/resident_thunk_dispatcher.mjs
-          echo "CORE_PURE_ESM_OK=2"
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' core/sdk/index.mjs
+          echo "CORE_PURE_ESM_OK=3"
 
           chmod +x core/build_all_core.sh \
                    core/guestva-llvm/build_pass.sh \
                    core/wine-thunk/build_upstream_wine_kpf1_core.sh \
-                   core/freetype-thunk/build_freetype_core.sh
+                   core/freetype-thunk/build_freetype_core.sh \
+                   core/sdk/test_sdk_manifest.mjs \
+                   core/render_core_summary.mjs
           core/build_all_core.sh "$OUT"
+          node core/sdk/test_sdk_manifest.mjs "$OUT" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          node core/render_core_summary.mjs "$OUT"
 
       - name: Upload unified converged core bundle
         if: always()

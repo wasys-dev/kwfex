@@ -18,6 +18,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_MODULE_H
 
 #if !defined(__wasm64__)
 #  error "ft_core_bridge.cpp targets wasm64 LP64 only"
