@@ -1184,6 +1184,8 @@ jobs:
                 mknod -m 600 dev/console c 5 1
                 find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
               ' > "$RUNNER_TEMP/bench-ft-hb-$arm.cpio")
+          done
+          for arm in stock thunk thunk-ba stock-ba; do
             boot_ft "hb-$arm"
           done
           node "$ft_dir/verify_m2_hb.mjs" | tee results/bench-ft-hb.json || failed=1
