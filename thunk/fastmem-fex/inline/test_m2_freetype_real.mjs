@@ -215,12 +215,12 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     const VA_UNMAP = 0x80_a520_0000n;
     mapFn(VA_RO, 4096, { write: false, code: false });
     mapFn(VA_CODE, 4096, { write: true, code: true });
-    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_RO, 4096, VA_OUT + 176n) === -5,
-      `${label} render_glyph COW_RO=-5`);
-    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_CODE, 4096, VA_OUT + 176n) === -6,
-      `${label} render_glyph code_flag=-6`);
-    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_UNMAP, 4096, VA_OUT + 176n) === -1,
-      `${label} render_glyph unmapped=-1`);
+    const rcRo = ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_RO, 4096, VA_OUT + 176n);
+    ok(rcRo === -5, `${label} render_glyph COW_RO=-5 (got ${rcRo})`);
+    const rcCode = ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_CODE, 4096, VA_OUT + 176n);
+    ok(rcCode === -6, `${label} render_glyph code_flag=-6 (got ${rcCode})`);
+    const rcUnm = ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_UNMAP, 4096, VA_OUT + 176n);
+    ok(rcUnm === -1, `${label} render_glyph unmapped=-1 (got ${rcUnm})`);
     ok(dummyWritesFn() === 0, `${label} fault guards zero dummy writes`);
   }
 
@@ -362,8 +362,8 @@ class MockHost {
       dv.setBigUint64(Number(this.tlbR) + slot * 16, vpn, true);
       dv.setBigUint64(Number(this.tlbR) + slot * 16 + 8, add, true);
       if (write) {
-        dv.setBigUint64(Number(this.tlbW) + slot * 16, vpn, true);
-        dv.setBigUint64(Number(this.tlbW) + slot * 16 + 8, code ? (add | CODE_FLAG) : add, true);
+        dv.setBigUint64(Number(this.tlbW) + slot * 16, code ? (vpn | CODE_FLAG) : vpn, true);
+        dv.setBigUint64(Number(this.tlbW) + slot * 16 + 8, add, true);
       } else {
         dv.setBigUint64(Number(this.tlbW) + slot * 16, INVALID_TAG, true);
         dv.setBigUint64(Number(this.tlbW) + slot * 16 + 8, 0n, true);
