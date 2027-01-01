@@ -653,22 +653,28 @@ jobs:
             --manifest thunk/fastmem-fex/inline/manifests/zlib_core.json \
             --out out/gen_zlib_core.hpp \
             --out-host-stub out/host_stub_zlib_core.mjs
+          node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
+            --manifest thunk/fastmem-fex/inline/manifests/libpng_core.json \
+            --out out/gen_libpng_core.hpp \
+            --out-host-stub out/host_stub_libpng_core.mjs
           node --check out/host_stub_wine_primitive_funcs.mjs
           node --check out/host_stub_freetype_core.mjs
           node --check out/host_stub_zlib_core.mjs
+          node --check out/host_stub_libpng_core.mjs
           node --input-type=module -e '
             import assert from "node:assert/strict";
             import { createWinePrimitiveFuncsHostDispatch } from "./out/host_stub_wine_primitive_funcs.mjs";
             import { createFreetypeCoreHostDispatch } from "./out/host_stub_freetype_core.mjs";
             import { createZlibCoreHostDispatch } from "./out/host_stub_zlib_core.mjs";
-            for (const fn of [createWinePrimitiveFuncsHostDispatch, createFreetypeCoreHostDispatch, createZlibCoreHostDispatch]) {
+            import { createLibpngCoreHostDispatch } from "./out/host_stub_libpng_core.mjs";
+            for (const fn of [createWinePrimitiveFuncsHostDispatch, createFreetypeCoreHostDispatch, createZlibCoreHostDispatch, createLibpngCoreHostDispatch]) {
               const d = fn({});
               assert.equal(d.dispatch(new Uint8Array(16)).accepted, false);
               assert.equal(d.stats.preAcceptUnsupported, 1);
             }
-            console.log("HOST_STUB_CODEGEN_3LIBS_OK=1");
+            console.log("HOST_STUB_CODEGEN_4LIBS_OK=1");
           '
-          printf '#include "gen_wine_primitive_funcs.hpp"\n#include "gen_freetype_core.hpp"\n#include "gen_zlib_core.hpp"\nextern "C" int kwfex_tg_gen_smoke(void) { return 0; }\n' > out/gen_bridge_smoke.cpp
+          printf '#include "gen_wine_primitive_funcs.hpp"\n#include "gen_freetype_core.hpp"\n#include "gen_zlib_core.hpp"\n#include "gen_libpng_core.hpp"\nextern "C" int kwfex_tg_gen_smoke(void) { return 0; }\n' > out/gen_bridge_smoke.cpp
           clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
             -I thunk/fastmem-fex/inline -I out -c out/gen_bridge_smoke.cpp -o out/gen_bridge_smoke_w32.o
@@ -934,6 +940,90 @@ jobs:
             --font "$FONT_TTF" \
             --report out/m3-zlib-real-report.json | tee out/m3-zlib-real-summary.txt
           cat out/m3-zlib-real-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          # Milestone M3.2: Multi-library composition INSIDE ONE Wasm module:
+          # Real unmodified upstream libpng 1.6.44 linked directly against real zlib 1.3.1!
+          mkdir -p out/png-src out/png_shim out/png_w32 out/png_w64
+          PNG_TAR="out/png-src/libpng-1.6.44.tar.gz"
+          curl -fsSL --retry 3 "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR" \
+            || curl -fsSL --retry 3 "https://github.com/pnggroup/libpng/releases/download/v1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR"
+          echo "8c25a7792099a0089fa1cc76c94260d0bb3f1ec52b93671b572f8bb61577b732  $PNG_TAR" | sha256sum -c -
+          tar -xzf "$PNG_TAR" -C out/png-src
+          PNG_ROOT="out/png-src/libpng-1.6.44"
+          cp "$PNG_ROOT/scripts/pnglibconf.h.prebuilt" out/png_shim/pnglibconf.h
+          cat >> out/png_shim/pnglibconf.h << 'EOF'
+          #undef PNG_STDIO_SUPPORTED
+          #undef PNG_CONSOLE_IO_SUPPORTED
+          #undef PNG_FLOATING_POINT_SUPPORTED
+          #undef PNG_FLOATING_ARITHMETIC_SUPPORTED
+          #undef PNG_TIME_RFC1123_SUPPORTED
+          #undef PNG_CONVERT_tIME_SUPPORTED
+          #undef PNG_SETJMP_SUPPORTED
+          #undef PNG_ERROR_TEXT_SUPPORTED
+          #undef PNG_WARNINGS_SUPPORTED
+          #undef PNG_SIMPLIFIED_READ_SUPPORTED
+          #undef PNG_SIMPLIFIED_WRITE_SUPPORTED
+          #undef PNG_EASY_ACCESS_SUPPORTED
+          #undef PNG_READ_GAMMA_SUPPORTED
+          #undef PNG_READ_BACKGROUND_SUPPORTED
+          #undef PNG_READ_ALPHA_MODE_SUPPORTED
+          #undef PNG_READ_gAMA_SUPPORTED
+          #undef PNG_WRITE_gAMA_SUPPORTED
+          EOF
+          PNG_SRCS=(png.c pngerror.c pngget.c pngmem.c pngpread.c pngread.c pngrio.c pngrtran.c pngrutil.c pngset.c pngtrans.c pngwio.c pngwrite.c pngwtran.c pngwutil.c)
+
+          # 1. Native x86-64 oracle using exact same libpng 1.6.44 + zlib 1.3.1 sources
+          clang -std=c99 -O2 -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -DZ_SOLO \
+            -I out/png_shim -I "$Z_ROOT" -I "$PNG_ROOT" \
+            thunk/fastmem-fex/inline/examples/m3_png_native_oracle.c \
+            "${PNG_SRCS[@]/#/$PNG_ROOT/}" "${Z_SRCS[@]/#/$Z_ROOT/}" \
+            -o out/m3_png_native_oracle
+          ./out/m3_png_native_oracle out/m3_native_64x64.png
+
+          # 2. Freestanding wasm32 libpng 1.6.44 + zlib 1.3.1 in ONE module
+          P_W32_FLAGS=(--target=wasm32-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -I out/png_shim -I thunk/fastmem-fex/inline/examples/png_real_shim -I thunk/fastmem-fex/inline/examples/zlib_real_shim -I "$Z_ROOT" -I "$PNG_ROOT")
+          clang "${P_W32_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/png_real_shim/png_real_libc.c -o out/png_w32/p_libc.o
+          for s in "${PNG_SRCS[@]}"; do
+            clang "${P_W32_FLAGS[@]}" -Wno-unused-parameter -Wno-unused-function -c "$PNG_ROOT/$s" -o "out/png_w32/${s%.c}.o"
+          done
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 \
+            -I out/png_shim -I thunk/fastmem-fex/inline/examples/png_real_shim -I thunk/fastmem-fex/inline/examples/zlib_real_shim \
+            -isystem "$Z_ROOT" -isystem "$PNG_ROOT" -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_libpng_zlib_bridge.cpp -o out/png_w32/m3_libpng_zlib_bridge.o
+          wasm-ld --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3p_ptr_size --export=m3p_long_size \
+            --export=m3p_shared_allocs --export=m3p_shared_frees \
+            --export=m3p_encode_rgba --export=m3p_decode_rgba \
+            out/png_w32/*.o out/zlib_w32/{z_libc,adler32,crc32,deflate,inflate,inffast,inftrees,trees,zutil}.o -o out/m3_libpng_zlib_w32.wasm
+
+          # 3. Freestanding wasm64 LP64 libpng 1.6.44 + zlib 1.3.1 in ONE module
+          P_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -I out/png_shim -I thunk/fastmem-fex/inline/examples/png_real_shim -I thunk/fastmem-fex/inline/examples/zlib_real_shim -I "$Z_ROOT" -I "$PNG_ROOT")
+          clang "${P_W64_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/png_real_shim/png_real_libc.c -o out/png_w64/p_libc.o
+          for s in "${PNG_SRCS[@]}"; do
+            clang "${P_W64_FLAGS[@]}" -Wno-unused-parameter -Wno-unused-function -c "$PNG_ROOT/$s" -o "out/png_w64/${s%.c}.o"
+          done
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 \
+            -I out/png_shim -I thunk/fastmem-fex/inline/examples/png_real_shim -I thunk/fastmem-fex/inline/examples/zlib_real_shim \
+            -isystem "$Z_ROOT" -isystem "$PNG_ROOT" -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_libpng_zlib_bridge.cpp -o out/png_w64/m3_libpng_zlib_bridge.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3p_ptr_size --export=m3p_long_size \
+            --export=m3p_shared_allocs --export=m3p_shared_frees \
+            --export=m3p_encode_rgba --export=m3p_decode_rgba \
+            out/png_w64/*.o out/zlib_w64/{z_libc,adler32,crc32,deflate,inflate,inffast,inftrees,trees,zutil}.o -o out/m3_libpng_zlib_w64.wasm
+
+          ls -lh out/m3_libpng_zlib_w32.wasm out/m3_libpng_zlib_w64.wasm
+          node --check thunk/fastmem-fex/inline/test_m3_libpng_zlib.mjs
+          node thunk/fastmem-fex/inline/test_m3_libpng_zlib.mjs \
+            --w32 out/m3_libpng_zlib_w32.wasm \
+            --w64 out/m3_libpng_zlib_w64.wasm \
+            --native-png out/m3_native_64x64.png \
+            --report out/m3-libpng-zlib-report.json | tee out/m3-libpng-zlib-summary.txt
+          cat out/m3-libpng-zlib-summary.txt >> "$GITHUB_STEP_SUMMARY"
           node --check thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs
           node thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs \
             --input out/fex_thunkgen_bridge_consumer.wasm \

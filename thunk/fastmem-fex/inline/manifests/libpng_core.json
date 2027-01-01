@@ -1,0 +1,48 @@
+{
+  "library": "libpng_core",
+  "route": "multi_mem_c2_mem1_page_slice",
+  "note": "M3.2 multi-library in-Wasm composition manifest: real upstream libpng 1.6.44 linked directly against real upstream zlib 1.3.1 (zero x86 crossings between libpng and zlib!).",
+  "structs": [
+    {
+      "name": "kwfex_png_dims_lp64",
+      "lp64_size": 16,
+      "fields": [
+        { "name": "width", "c_type": "uint32_t", "offset": 0 },
+        { "name": "height", "c_type": "uint32_t", "offset": 4 },
+        { "name": "bit_depth", "c_type": "uint32_t", "offset": 8 },
+        { "name": "color_type", "c_type": "uint32_t", "offset": 12 }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "png_encode_rgba",
+      "domain": "libpng_zlib_in_wasm",
+      "params": [
+        { "name": "dst_png", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_cap", "kind": "scalar_u64" },
+        { "name": "src_rgba", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "src_len", "kind": "scalar_u64" },
+        { "name": "width", "kind": "scalar_u32" },
+        { "name": "height", "kind": "scalar_u32" }
+      ],
+      "spans": [
+        { "kind": "span_disjoint_rw", "dst": "dst_png", "dst_len": "dst_cap", "src": "src_rgba", "src_len": "src_len" }
+      ]
+    },
+    {
+      "name": "png_decode_rgba",
+      "domain": "libpng_zlib_in_wasm",
+      "params": [
+        { "name": "dst_rgba", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_cap", "kind": "scalar_u64" },
+        { "name": "src_png", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "src_len", "kind": "scalar_u64" },
+        { "name": "out_dims", "kind": "shared_struct", "struct_type": "kwfex_png_dims_lp64", "c_type": "kwfex_png_dims_lp64 *" }
+      ],
+      "spans": [
+        { "kind": "span_disjoint_rw", "dst": "dst_rgba", "dst_len": "dst_cap", "src": "src_png", "src_len": "src_len" }
+      ]
+    }
+  ]
+}
