@@ -84,7 +84,6 @@ static_assert(sizeof(ft_real_slot_lp64) == 88u, "ft_real_slot_lp64 == 88");
 #define KWFEX_FT_MAX_FONT_BYTES (1024u * 1024u)
 static constexpr uint32_t KWFEX_FT_MAX_FACES = 4u;
 static constexpr uint32_t KWFEX_FT_MAX_ARENAS = 8u;
-static constexpr uint32_t KWFEX_FT_MAX_CHARMAPS = 64u;
 struct ft_guest_buffer_t { uint64_t va; uint32_t cap; };
 struct ft_outline_buffers_t {
   ft_guest_buffer_t points, tags, contours;
@@ -492,6 +491,7 @@ static int32_t publish_full_x86(
   const bool publish_charmaps = kind == FT_FULL_EMPTY || fw->empty_view_published;
   uint32_t charmap_count = 0u;
   uint64_t charmaps_va = 0u, charmap_records_va = 0u, selected_charmap_va = 0u;
+  static constexpr uint32_t KWFEX_FT_MAX_CHARMAPS = 64u;
   FT_CharMapRec charmap_records[KWFEX_FT_MAX_CHARMAPS];
   FT_CharMap charmap_ptrs[KWFEX_FT_MAX_CHARMAPS];
   if (publish_charmaps) {
