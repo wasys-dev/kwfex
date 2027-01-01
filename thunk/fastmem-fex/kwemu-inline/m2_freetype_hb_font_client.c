@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Public hb-ft font callbacks, shaping and rasterization on one live face. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_ADVANCES_H
@@ -11,8 +14,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-enum { PPEM = 32, W = 1024, H = 128, BASELINE = 64, ROUNDS = 2 };
+enum { PPEM = 32, W = 1024, H = 128, BASELINE = 64, ROUNDS = 2,
+       SHAPE_ROUNDS = 5, SHAPE_PAIRS = 8, SHAPE_WARMUPS = 1 };
 static const FT_Int32 load_flags = FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP;
 static const char arabic[] = "\xd8\xa7\xd9\x84\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85 "
 	"\xd8\xb9\xd9\x84\xd9\x8a\xd9\x83\xd9\x85"; /* السلام عليكم */
@@ -35,21 +40,41 @@ static int round_26_6(int64_t v)
 	return v >= 0 ? (int)((v + 32) / 64) : -(int)((-v + 32) / 64);
 }
 
-static int shape_render(FT_Face face, hb_font_t *font, const char *text, int latin,
-			struct result *out)
+static hb_buffer_t *shape_buffer(hb_font_t *font, const char *text, int latin)
 {
 	hb_buffer_t *buf = hb_buffer_create();
-	uint8_t *pixels = NULL;
-	int ok = 0;
-	unsigned count = 0, pos_count = 0, substitutions = 0;
-	memset(out, 0, sizeof(*out));
-	if (buf == hb_buffer_get_empty()) goto done;
+	if (buf == hb_buffer_get_empty()) {
+		hb_buffer_destroy(buf);
+		return NULL;
+	}
 	hb_buffer_set_direction(buf, latin ? HB_DIRECTION_LTR : HB_DIRECTION_RTL);
 	hb_buffer_set_script(buf, latin ? HB_SCRIPT_LATIN : HB_SCRIPT_ARABIC);
 	hb_buffer_set_language(buf, hb_language_from_string(latin ? "en" : "ar", -1));
 	hb_buffer_add_utf8(buf, text, -1, 0, -1);
 	hb_shape(font, buf, NULL, 0);
-	if (!hb_buffer_allocation_successful(buf)) goto done;
+	if (!hb_buffer_allocation_successful(buf)) {
+		hb_buffer_destroy(buf);
+		return NULL;
+	}
+	return buf;
+}
+
+static uint64_t glyph_hash(uint64_t h, const hb_glyph_info_t *info, const hb_glyph_position_t *pos)
+{
+	h = mix(mix(h, info->codepoint), info->cluster);
+	h = mix(mix(h, (uint32_t)pos->x_advance), (uint32_t)pos->y_advance);
+	return mix(mix(h, (uint32_t)pos->x_offset), (uint32_t)pos->y_offset);
+}
+
+static int shape_render(FT_Face face, hb_font_t *font, const char *text, int latin,
+			struct result *out)
+{
+	hb_buffer_t *buf = shape_buffer(font, text, latin);
+	uint8_t *pixels = NULL;
+	int ok = 0;
+	unsigned count = 0, pos_count = 0, substitutions = 0;
+	memset(out, 0, sizeof(*out));
+	if (!buf) return 0;
 	hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buf, &count);
 	hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(buf, &pos_count);
 	if (!info || !pos || count != pos_count || !count || count > 64) goto done;
@@ -79,9 +104,7 @@ static int shape_render(FT_Face face, hb_font_t *font, const char *text, int lat
 			if (!hb_font_get_nominal_glyph(font, code, &nominal)) goto done;
 			substitutions += nominal != info[i].codepoint;
 		}
-		h = mix(mix(h, info[i].codepoint), info[i].cluster);
-		h = mix(mix(h, (uint32_t)p->x_advance), (uint32_t)p->y_advance);
-		h = mix(mix(h, (uint32_t)p->x_offset), (uint32_t)p->y_offset);
+		h = glyph_hash(h, &info[i], p);
 		if (FT_Load_Glyph(face, info[i].codepoint, load_flags) ||
 		    FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL)) goto done;
 		FT_GlyphSlot slot = face->glyph;
@@ -128,6 +151,65 @@ static int same_result(const struct result *a, const struct result *b)
 	       a->pixel_hash == b->pixel_hash && a->ink == b->ink;
 }
 
+static int monotonic_ns(uint64_t *out)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) || ts.tv_sec < 0 ||
+	    ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) return 0;
+	*out = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+	return 1;
+}
+
+/* Match the complete glyph sequence and positions hashed by shape_render. */
+static int shape_matches(hb_buffer_t *buf, const struct result *expected)
+{
+	unsigned count = 0, pos_count = 0;
+	hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buf, &count);
+	hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(buf, &pos_count);
+	if (!info || !pos || !count || count != pos_count || count != expected->glyphs) return 0;
+	uint64_t hash = UINT64_C(14695981039346656037);
+	for (unsigned i = 0; i < count; ++i) hash = glyph_hash(hash, &info[i], &pos[i]);
+	return hash == expected->shape_hash;
+}
+
+static int measure_shapes(FT_Face face, const struct result expected[2], uint64_t samples[SHAPE_ROUNDS])
+{
+	for (unsigned r = 0; r < SHAPE_WARMUPS + SHAPE_ROUNDS; ++r) {
+		hb_buffer_t *buffers[SHAPE_PAIRS][2] = {{NULL}};
+		uint64_t begin = 0, end = 0;
+		int ok = 0;
+		/* Fonts are created and destroyed inside the clock interval. Keep the
+		 * shaped buffers for validation and destruction after the clock stops. */
+		if (r >= SHAPE_WARMUPS && !monotonic_ns(&begin)) goto cleanup;
+		for (unsigned p = 0; p < SHAPE_PAIRS; ++p) {
+			hb_font_t *font = hb_ft_font_create_referenced(face);
+			if (font == hb_font_get_empty() || hb_ft_font_get_ft_face(font) != face) {
+				hb_font_destroy(font);
+				goto cleanup;
+			}
+			hb_ft_font_set_load_flags(font, load_flags);
+			buffers[p][0] = shape_buffer(font, "office", 1);
+			if (buffers[p][0]) buffers[p][1] = shape_buffer(font, arabic, 0);
+			hb_font_destroy(font);
+			if (!buffers[p][0] || !buffers[p][1]) goto cleanup;
+		}
+		if (r >= SHAPE_WARMUPS) {
+			if (!monotonic_ns(&end) || end <= begin) goto cleanup;
+			samples[r - SHAPE_WARMUPS] = end - begin;
+		}
+		for (unsigned p = 0; p < SHAPE_PAIRS; ++p)
+			for (unsigned lang = 0; lang < 2; ++lang)
+				if (!shape_matches(buffers[p][lang], &expected[lang])) goto cleanup;
+		ok = 1;
+cleanup:
+		for (unsigned p = 0; p < SHAPE_PAIRS; ++p)
+			for (unsigned lang = 0; lang < 2; ++lang)
+				if (buffers[p][lang]) hb_buffer_destroy(buffers[p][lang]);
+		if (!ok) return 0;
+	}
+	return 1;
+}
+
 int main(void)
 {
 	static const FT_ULong codes[] = { 'A', 'g', 0x03a9, 0x0633 };
@@ -136,6 +218,7 @@ int main(void)
 	hb_font_t *font = NULL;
 	struct result first[2] = {{0}}, current[2];
 	hb_position_t advances[sizeof(codes) / sizeof(codes[0])];
+	uint64_t shape_ns[SHAPE_ROUNDS];
 	uint64_t advance_hash = UINT64_C(14695981039346656037);
 	unsigned checks = 0;
 	hb_codepoint_t name_glyph = 0, from_name = 0, variation = 0;
@@ -183,6 +266,8 @@ int main(void)
 		if (!r) memcpy(first, current, sizeof(first));
 		else if (!same_result(&first[0], &current[0]) || !same_result(&first[1], &current[1])) goto done;
 	}
+	stage = "shape_timing";
+	if (!measure_shapes(borrowed, first, shape_ns)) goto done;
 	ok = 1;
 done:
 	if (font) hb_font_destroy(font);
@@ -196,10 +281,14 @@ done:
 	       "\"glyphCounts\":[%u,%u],\"shapeHashes\":[\"%016" PRIx64 "\",\"%016" PRIx64 "\"],"
 	       "\"pixelHashes\":[\"%016" PRIx64 "\",\"%016" PRIx64 "\"],\"ink\":[%zu,%zu],"
 	       "\"nameGlyph\":%u,\"nameRoundTrips\":1,\"variationMissing\":true,\"advanceChecks\":%u,"
-	       "\"advanceHash\":\"%016" PRIx64 "\",\"advances26_6\":[%d,%d,%d,%d]}\n",
+	       "\"advanceHash\":\"%016" PRIx64 "\",\"advances26_6\":[%d,%d,%d,%d],"
+	       "\"shapePairs\":%d,\"shapeWarmups\":%d,\"shapeNs\":[",
 	       ROUNDS, (int)load_flags, x_scale, y_scale, first[0].glyphs, first[1].glyphs,
 	       first[0].shape_hash, first[1].shape_hash, first[0].pixel_hash, first[1].pixel_hash,
 	       first[0].ink, first[1].ink, name_glyph, checks, advance_hash,
-	       (int)advances[0], (int)advances[1], (int)advances[2], (int)advances[3]);
+	       (int)advances[0], (int)advances[1], (int)advances[2], (int)advances[3], SHAPE_PAIRS, SHAPE_WARMUPS);
+	for (unsigned i = 0; i < SHAPE_ROUNDS; ++i)
+		printf("%s%" PRIu64, i ? "," : "", shape_ns[i]);
+	printf("]}\n");
 	return 0;
 }

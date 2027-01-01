@@ -1250,16 +1250,20 @@ jobs:
           # comparisons observable even on a dependency or link failure here.
           ft_dir=thunk/fastmem-fex/kwemu-inline
           dso="$RUNNER_TEMP/ft-dso"
-          bash "$ft_dir/build_m2_harfbuzz.sh" "$RUNNER_TEMP/m2-ft-src/freetype-2.13.3" "$dso" "$RUNNER_TEMP/ft-hb"
+          KWFEX_BUILD_FT_WINDOW=1 KWFEX_BUILD_FT_STREAM=1 bash "$ft_dir/build_m2_harfbuzz.sh" "$RUNNER_TEMP/m2-ft-src/freetype-2.13.3" "$dso" "$RUNNER_TEMP/ft-hb"
           rm "$dso/runtime/example1"
-          (cd "$dso" && sha256sum {stock,stream}/libfreetype.so.6) | tee results/ft-hb-providers.txt
+          (cd "$dso" && sha256sum {stock,stream,stream-window}/libfreetype.so.6) | tee results/ft-hb-providers.txt
           for route in hb hb-font; do
             install -m755 "$RUNNER_TEMP/ft-hb/$route-client" "$dso/runtime/init"
             (cd "$dso/runtime" && sha256sum init DejaVuSans.ttf) > "results/ft-$route-inputs.txt"
-            for arm in stock thunk; do
-              # Use the same opt-in FT_Stream DSO as the third TTC arm.
-              provider=stock
-              if [[ "$arm" == thunk ]]; then provider=stream; fi
+            arms=(stock thunk)
+            if [[ "$route" == hb-font ]]; then arms+=(window); fi
+            for arm in "${arms[@]}"; do
+              case "$arm" in
+                stock) provider=stock ;;
+                thunk) provider=stream ;;
+                window) provider=stream-window ;;
+              esac
               install -m755 "$dso/$provider/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
               cmp "$dso/$provider/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
               (cd "$dso/runtime" && sha256sum -c "$GITHUB_WORKSPACE/results/ft-$route-inputs.txt" >&2 &&
@@ -1273,8 +1277,9 @@ jobs:
             boot_ft "hb-$arm"
           done
           node "$ft_dir/verify_m2_hb.mjs" | tee results/bench-ft-hb.json || failed=1
-          boot_ft hb-font-stock
-          boot_ft hb-font-thunk
+          for arm in stock thunk window window-ba thunk-ba stock-ba; do
+            boot_ft "hb-font-$arm"
+          done
           node "$ft_dir/verify_m2_hb_font.mjs" | tee results/bench-ft-hb-font.json || failed=1
           exit "$failed"
       - uses: actions/upload-artifact@v4

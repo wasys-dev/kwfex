@@ -90,6 +90,10 @@ if [[ ${KWFEX_BUILD_FT_WINDOW:-0} == 1 ]]; then
   build_thunk "$out/window" -DM2_FT_ADVANCE_WINDOW=1
   thunk_dirs+=("$out/window")
 fi
+if [[ ${KWFEX_BUILD_FT_WINDOW:-0} == 1 && ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
+  build_thunk "$out/stream-window" -DM2_FT_STREAM=1 -DM2_FT_ADVANCE_WINDOW=1
+  thunk_dirs+=("$out/stream-window")
+fi
 # Compare every enabled variant, including stream when index variants are off.
 for ((i = 0; i < ${#thunk_dirs[@]}; ++i)); do
   for ((j = i + 1; j < ${#thunk_dirs[@]}; ++j)); do
@@ -186,4 +190,7 @@ if [[ ${KWFEX_BUILD_INDEX_CACHE:-0} == 1 ]]; then
 fi
 if [[ ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
   echo "M2_FT_DSO_STREAM=PASS out=$out stream=stream/libfreetype.so.6"
+fi
+if [[ ${KWFEX_BUILD_FT_WINDOW:-0} == 1 && ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
+  echo "M2_FT_DSO_STREAM_WINDOW=PASS out=$out stream-window=stream-window/libfreetype.so.6"
 fi
