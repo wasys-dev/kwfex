@@ -6,8 +6,9 @@ bundle=${1:?bundle required}
 upstream=${2:?kernel source required}
 tools=test/wine-font-dso
 ft=thunk/fastmem-fex/kwemu-inline
-failed=0
-for arm in stock thunk; do
+run_arm() {
+  local arm=$1 out=$2 timing=$3
+  local -a args
   args=()
   if [[ "$arm" == thunk ]]; then
     args=(NODE_OPTIONS="--import=$PWD/$ft/host_dispatch.mjs"
@@ -16,17 +17,36 @@ for arm in stock thunk; do
       KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/ft/m2_ft_real_w64.wasm"
       KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/ft/ft_live_c2_dispatch.mjs")
   fi
-  sha256sum -c results/inputs.sha256
-  if ! env "${args[@]}" timeout --kill-after=20s 900s node "$tools/run_wine_font.mjs" \
+  mkdir -p "$out" || return 1
+  sha256sum -c results/inputs.sha256 || return 1
+  if ! env "${args[@]}" KWFEX_WINE_GDI_TIMING="$timing" timeout --kill-after=20s 900s node "$tools/run_wine_font.mjs" \
       --arm "$arm" --kernel inputs/c2/candidate-kernel64.wasm --bundle "$bundle" \
-      --work "$RUNNER_TEMP/work" --out results --upstream "$upstream" --timeout 600 \
+      --work "$RUNNER_TEMP/work" --out "$out" --upstream "$upstream" --timeout 600 \
       --pe font_probe.exe --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
-      --dso "dso/$arm/libfreetype.so.6" >"results/$arm.log" 2>&1; then
-    tail -c 6000 "results/$arm.log"
-    failed=1
+      --dso "dso/$arm/libfreetype.so.6" >"$out/$arm.log" 2>&1; then
+    tail -c 6000 "$out/$arm.log"
+    return 1
   fi
-  grep -E '^KWFEX_WINE_FONT_|^KWFEX_M2_FREETYPE_HOST_SUMMARY|^KWFEX_M2_BENCH_OPEN_FACES' \
-    "results/$arm.log" || failed=1
+  grep -E '^KWFEX_WINE_(FONT_|GDI_TIMING)|^KWFEX_M2_FREETYPE_HOST_SUMMARY|^KWFEX_M2_BENCH_OPEN_FACES' \
+    "$out/$arm.log"
+}
+failed=0
+for arm in stock thunk; do
+  run_arm "$arm" results 0 || failed=1
 done
 node "$tools/verify_wine_font.mjs" results/stock.log results/thunk.log | tee results/report.json
-exit "$failed"
+if (( failed )); then exit 1; fi
+
+# Time only after the untimed pair proves that Wine reached both providers.
+# Each arm has a fresh VM, overlay, Wine prefix and log directory.
+for order in ab ba; do
+  arms=(stock thunk)
+  if [[ "$order" == ba ]]; then arms=(thunk stock); fi
+  out="results/$order"
+  for arm in "${arms[@]}"; do
+    run_arm "$arm" "$out" 1
+  done
+  node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/report.json"
+done
+node "$tools/compare_wine_timings.mjs" results/ab/{stock,thunk}.log results/ba/{thunk,stock}.log \
+  | tee results/timings.json

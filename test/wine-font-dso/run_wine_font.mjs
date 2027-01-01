@@ -24,6 +24,9 @@ for (let i = 0; i < args.length; i += 2) {
 for (const key of required) if (!options.has(key)) throw new Error("missing --" + key);
 const arm = options.get("arm");
 if (arm !== "stock" && arm !== "thunk") throw new Error("--arm must be stock or thunk");
+const timingOption = process.env.KWFEX_WINE_GDI_TIMING ?? "";
+if (!["", "0", "1"].includes(timingOption)) throw new Error("KWFEX_WINE_GDI_TIMING must be 0 or 1");
+const timing = timingOption === "1";
 const timeout = Number(options.get("timeout") ?? 360);
 if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 3600) throw new Error("invalid --timeout");
 const path = (key) => resolve(options.get(key));
@@ -68,11 +71,18 @@ const vm = await createKernel({
   log: (m) => console.error("[wine-font:" + arm + "] " + m),
 });
 
-/* Bound diagnostic storage while scanning complete lines for the PE marker.
+/* Bound diagnostic storage while scanning complete lines for the PE markers.
  * Keep the end of each stream, where Wine reports failures and loader proof. */
 function capture() {
-  const limit = 1024 * 1024, markers = [];
+  const limit = 1024 * 1024, markers = [], timings = [];
   let head = "", tail = "", size = 0, pending = "", dropping = false;
+  function record(line) {
+    line = line.replace(/\r$/, "");
+    const dest = line.startsWith("KWFEX_WINE_FONT_PE") ? markers :
+      timing && line.startsWith("KWFEX_WINE_GDI_TIMING") ? timings : null;
+    // Two entries suffice to detect duplicates without unbounded storage.
+    if (dest && dest.length < 2) dest.push(line);
+  }
   function add(s) {
     size += s.length;
     if (head.length < limit) head += s.slice(0, limit - head.length);
@@ -81,22 +91,25 @@ function capture() {
     for (let i = 0; i < parts.length; ++i) {
       if (!dropping) {
         pending += parts[i];
-        if (pending.length > 65536) { pending = ""; dropping = true; }
+        if (pending.length > 65536) {
+          record(pending.slice(0, 65536) + " [line too long]");
+          pending = ""; dropping = true;
+        }
       }
       if (i !== parts.length - 1) {
-        if (!dropping && pending.startsWith("KWFEX_WINE_FONT_PE")) markers.push(pending.replace(/\r$/, ""));
+        if (!dropping) record(pending);
         pending = ""; dropping = false;
       }
     }
   }
   function finish() {
-    if (!dropping && pending.startsWith("KWFEX_WINE_FONT_PE")) markers.push(pending.replace(/\r$/, ""));
+    if (!dropping) record(pending);
     pending = "";
   }
   function log() {
     return size <= limit ? head : head + "\n[... output truncated; total characters=" + size + " ...]\n" + tail;
   }
-  return { add, finish, log, markers, tail: () => tail };
+  return { add, finish, log, markers, timings, tail: () => tail };
 }
 const consoleLog = capture();
 vm.onOutput((b) => consoleLog.add(Buffer.from(b).toString("latin1")));
@@ -155,7 +168,9 @@ try {
     "if [ -d \"$HOME/.kw-wine/wow64\" ] && [ ! -e \"$WINEPREFIX\" ]; then cp -a \"$HOME/.kw-wine/wow64\" \"$WINEPREFIX\"; fi",
     /* Scope the loader settings to Wine. The loader trace proves the chosen
      * DSO was actually loaded, rather than silently using a system copy. */
-    "if env LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=+font wine /mnt/ft/font_probe.exe; then rc=0; else rc=$?; fi",
+    "if env LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=" +
+      (timing ? "-all" : "+font") + " wine /mnt/ft/font_probe.exe" +
+      (timing ? " --bench" : "") + "; then rc=0; else rc=$?; fi",
     "wineserver -k >/dev/null 2>&1 || true",
     "shopt -s nullglob",
     "found=0",
@@ -167,6 +182,7 @@ try {
     "exit \"$rc\"",
   ].join("\n"), "user", timeout);
   saveCmd("wine", result);
+  if (timing) writeFileSync(join(out, arm + "-wine-stderr-tail.log"), result.stderr.tail());
   if (result.code !== 0 || !result.stderr.tail().includes("KWFEX_WINE_FONT_DSO_LOADED"))
     throw new Error("Wine font probe failed: code=" + result.code + "\n" + result.stderr.tail().slice(-8192));
   if (result.stdout.markers.length !== 1 || result.stderr.markers.length)
@@ -178,7 +194,20 @@ try {
   const json = JSON.parse(match[1]);
   if (!json || typeof json !== "object" || Array.isArray(json) || !Object.keys(json).length)
     throw new Error("empty or invalid PE result");
+  let timingLine;
+  if (timing) {
+    if (result.stdout.timings.length !== 1 || result.stderr.timings.length)
+      throw new Error("expected one stdout GDI timing marker; got stdout=" + result.stdout.timings.length +
+        " stderr=" + result.stderr.timings.length + "\n" + result.stderr.tail().slice(-8192));
+    timingLine = result.stdout.timings[0];
+    const timingMatch = /^KWFEX_WINE_GDI_TIMING\s+(\{.*\})\s*$/.exec(timingLine);
+    if (!timingMatch) throw new Error("malformed GDI timing marker: " + timingLine);
+    const timingJson = JSON.parse(timingMatch[1]);
+    if (!timingJson || typeof timingJson !== "object" || Array.isArray(timingJson) || !Object.keys(timingJson).length)
+      throw new Error("empty or invalid GDI timing result");
+  }
   console.log(line);
+  if (timingLine) console.log(timingLine);
 } finally {
   let timer, exit;
   try {

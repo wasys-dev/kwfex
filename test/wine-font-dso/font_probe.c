@@ -30,10 +30,13 @@ static uint64_t hash_u32(uint64_t hash, uint32_t value)
 	return hash;
 }
 
+#include "font_workload.h"
+
 #define FAIL(stage) do { error_stage(stage); goto cleanup; } while (0)
 
-int main(void)
+int main(int argc, char **argv)
 {
+	if (argc != 1 && (argc != 2 || strcmp(argv[1], "--bench"))) return 2;
 	HANDLE file = INVALID_HANDLE_VALUE, resource = NULL;
 	HDC dc = NULL;
 	HFONT font = NULL;
@@ -115,6 +118,7 @@ int main(void)
 		free(bitmap);
 		bitmap = NULL;
 	}
+	if (argc == 2 && !measure_gdi_outlines(dc)) FAIL("timed_outlines");
 	rc = 0;
 
 cleanup:
