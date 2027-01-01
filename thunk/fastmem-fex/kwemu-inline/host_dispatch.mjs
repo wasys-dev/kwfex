@@ -424,6 +424,9 @@ const m2FreeTypeCounters = {
   codePageGuardRejects: 0,
 };
 let m2FreeTypeResidentInstance = null;
+// Successful op 2 publishes the handle and face VA in separate output slots.
+// Keep their association for op 6, whose request arena may still be a probe VA.
+const m2FreeTypeFaces = new Map();
 const dispatchKeys = new Map();
 const firstSuccessfulKeyByOp = new Map();
 const dispatchEvents = [];
@@ -917,6 +920,15 @@ function activeM2StagePointer(length) {
   return pointer;
 }
 
+function m2Span(va, bytes) {
+  return { va: `0x${address(va).toString(16)}`, bytes: Number(bytes) };
+}
+
+function m2RecordFault(kind, va, bytes) {
+  if (active.m2FaultSpan === null)
+    active.m2FaultSpan = { kind, ...m2Span(va, bytes) };
+}
+
 function m2CopyGuestToStage(guestVa, length) {
   assert.equal(active.m2PendingRead, null, 'M2 FreeType replaced an unconsumed read span');
   // Any new stage access invalidates the previous font snapshot.
@@ -927,9 +939,15 @@ function m2CopyGuestToStage(guestVa, length) {
   const status = kernelExport('kwfex_gva_copy_from_v1',
     [active.cpu, va, byteLength, stage]) | 0;
   if (status !== 0) {
+    m2RecordFault('read', va, byteLength);
     active.m2RawError = status;
     m2FreeTypeCounters.kernelResolverFaults++;
   } else if (active.m2FontRead) {
+    if (va === active.m2PackedArgsVa && byteLength === 32) {
+      const view = new DataView(active.memory.buffer, toIndex(stage, 'M2 packed arguments'), 32);
+      for (const [name, offset, size] of [['ret', 8, 24], ['generic', 16, 16], ['face', 24, 24]])
+        active.m2InputSpans[name] = m2Span(view.getBigUint64(offset, true), size);
+    }
     // Count actual kernel-to-stage copies, including preflight copies, rather
     // than only the bytes subsequently copied into FreeType's private memory.
     const font = active.m2FontRead;
@@ -985,6 +1003,7 @@ function m2CheckWriteSpan(guestVa, length) {
   const status = kernelExport('kwfex_gva_check_write_v1',
     [active.cpu, va, Number(bytes)]) | 0;
   if (status !== 0) {
+    m2RecordFault('write-preflight', va, bytes);
     active.m2RawError = status;
     m2FreeTypeCounters.kernelResolverFaults++;
     return status;
@@ -999,6 +1018,7 @@ function m2CheckWriteSpan(guestVa, length) {
       const refill = kernelExport('kwfex_gva_check_write_v1',
         [active.cpu, cursor, 1]) | 0;
       if (refill !== 0) {
+        m2RecordFault('write-preflight', cursor, 1);
         active.m2RawError = refill;
         m2FreeTypeCounters.kernelResolverFaults++;
         return refill;
@@ -1125,9 +1145,22 @@ function makeM2FreeTypeImports(entry) {
         const status = kernelExport('kwfex_gva_copy_to_v1',
           [active.cpu, pending.guestVa, byteLength, active.m2StagePointer]) | 0;
         if (status !== 0) {
+          m2RecordFault('write-copy', pending.guestVa, byteLength);
           active.m2RawError = status;
           m2FreeTypeCounters.kernelResolverFaults++;
         } else {
+          // Capture only bytes actually written by the checked kernel copy.
+          // A slot can straddle pages, so collect its pieces independently.
+          for (const slot of active.m2FaceOutputs ?? []) {
+            const begin = pending.guestVa > slot.va ? pending.guestVa : slot.va;
+            const end = pending.guestVa + BigInt(byteLength) < slot.va + 8n
+              ? pending.guestVa + BigInt(byteLength) : slot.va + 8n;
+            for (let va = begin; va < end; ++va) {
+              const index = Number(va - slot.va);
+              slot.bytes[index] = privateBytes[src + Number(va - pending.guestVa)];
+              slot.mask |= 1 << index;
+            }
+          }
           m2FreeTypeCounters.rawWriteCalls++;
           m2FreeTypeCounters.rawWriteBytes += byteLength;
         }
@@ -1200,6 +1233,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     dLayout: null, binding: null,
     m2RawError: 0, m2PendingWrite: null, m2PendingRead: null,
     m2FontStage: null, m2FontRead: null,
+    m2FaultSpan: null, m2InputSpans: null, m2FaceOutputs: null,
+    m2PackedArgsVa: address(packedArgsVaValue),
   };
   try {
     active.layout = readLayout(kernel, memory);
@@ -1224,7 +1259,16 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         'M2 FreeType font range is outside the bounded input contract');
       active.m2FontRead = { base, size, bytes: 0, calls: 0, pages: new Set(),
         stageCopies: 0, stageReuseCalls: 0, stageReuseBytes: 0 };
+      active.m2InputSpans = { font: m2Span(base, size),
+        packed: m2Span(active.m2PackedArgsVa, 32) };
+      active.m2FaceOutputs = [80, 88].map((offset) => ({
+        va: requestView.getBigUint64(offset, true), bytes: new Uint8Array(8), mask: 0,
+      }));
     }
+    const doneHandle = parsed.ok && parsed.op === 6 ? requestView.getBigUint64(40, true) : null;
+    const doneFace = doneHandle === null ? null : m2FreeTypeFaces.get(doneHandle);
+    if (doneHandle !== null)
+      assert.notEqual(doneFace, undefined, 'M2 FreeType done-face has no published face');
     const codePageProbe = parsed.ok && (parsed.flags & 2) !== 0;
     const readOnlyProbe = parsed.ok && (parsed.flags & 1) !== 0;
     assert.ok(!codePageProbe || parsed.op === 4,
@@ -1255,9 +1299,6 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       throw new Error('M2 FreeType export returned with an unconsumed write span');
     assert.equal(active.m2PendingRead, null,
       'M2 FreeType export returned with an unconsumed read span');
-    const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
-    const faultVa = requiredPageFault ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
-    const faultAccess = requiredPageFault ? kernel.kwfex_gva_last_fault_access_v1() >>> 0 : 0;
     const pageSliceWriteDelta = m2FreeTypeCounters.pageSliceWriteCalls -
       pageSliceWritesBefore;
     const rawWriteByteDelta = m2FreeTypeCounters.rawWriteBytes - rawWriteBytesBefore;
@@ -1290,9 +1331,29 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     if (parsed.ok && statusOut !== 0n) {
       const statusWrite = kernelExport('kwfex_gva_store_u32_v1',
         [cpu, statusOut, status >>> 0]) | 0;
-      if (statusWrite !== 0)
+      if (statusWrite !== 0) {
+        if (status === 0) {
+          m2RecordFault('status-write', statusOut, 4);
+          m2FreeTypeCounters.kernelResolverFaults++;
+        }
         status = statusWrite;
+      }
     }
+    const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+    const faultVa = requiredPageFault ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
+    const faultAccess = requiredPageFault ? kernel.kwfex_gva_last_fault_access_v1() >>> 0 : 0;
+    if (status === 0 && parsed.ok && parsed.op === 2) {
+      const slots = active.m2FaceOutputs;
+      assert.ok(slots.every((slot) => slot.mask === 255),
+        'M2 FreeType did not publish both new-face output slots');
+      const [handle, face] = slots.map((slot) => new DataView(slot.bytes.buffer).getBigUint64(0, true));
+      assert.ok(handle !== 0n && face >= parsed.arenaVa &&
+        face + 24n <= parsed.arenaVa + BigInt(parsed.arenaCap),
+      'M2 FreeType published an invalid face or handle');
+      assert.ok(!m2FreeTypeFaces.has(handle), 'M2 FreeType reused a live face handle');
+      m2FreeTypeFaces.set(handle, face);
+    }
+    if (status === 0 && doneHandle !== null) m2FreeTypeFaces.delete(doneHandle);
     m2FreeTypeCounters.dispatches++;
     m2FreeTypeCounters.requestBytes += 128;
     if (status === 0) m2FreeTypeCounters.completed++;
@@ -1319,7 +1380,13 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       requiredPageFault: requiredPageFault === 1,
       faultVa: requiredPageFault ? `0x${faultVa.toString(16)}` : null,
       faultAccess,
+      faultSpan: active.m2FaultSpan,
+      inputSpans: active.m2InputSpans,
+      doneFaceVa: doneFace == null ? null : `0x${doneFace.toString(16)}`,
+      outputSlots: parsed.ok ? [80, 88, 96, 104].map((offset) =>
+        m2Span(requestView.getBigUint64(offset, true), [8, 8, 8, 40][(offset - 80) / 8])) : null,
       fontRead: active.m2FontRead ? {
+        base: `0x${active.m2FontRead.base.toString(16)}`,
         size: Number(active.m2FontRead.size),
         pages: Number(((active.m2FontRead.base & 4095n) + active.m2FontRead.size + 4095n) >> 12n),
         bytes: active.m2FontRead.bytes,

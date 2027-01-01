@@ -246,13 +246,18 @@ const readOnlyAction = readOnlyActions[0];
 const codePageAction = codePageActions[0];
 assert.equal(readOnlyAction.op, 4);
 assert.equal(readOnlyAction.flags, 1);
-assert.notEqual(readOnlyAction.status, 0);
+assert.equal(readOnlyAction.status, 2);
+assert.equal(readOnlyAction.requiredPageFault, true);
+assert.equal(readOnlyAction.faultAccess & 0x7fffffff, 1);
+assert.ok(containsSpan({ va: readOnlyAction.arenaVa, bytes: readOnlyAction.arenaCap },
+  readOnlyAction.faultSpan));
 assert.equal(readOnlyAction.pageSliceWriteDelta, '0');
 assert.equal(readOnlyAction.rawWriteByteDelta, 0);
 assert.equal(readOnlyAction.codePageGuardRejectDelta, 0);
 assert.equal(codePageAction.op, 4);
 assert.equal(codePageAction.flags, 2);
 assert.equal(codePageAction.status, -6, 'code-page preflight did not report CODE_PAGE');
+assert.equal(codePageAction.faultSpan, null);
 assert.equal(codePageAction.pageSliceWriteDelta, '0');
 assert.equal(codePageAction.rawWriteByteDelta, 0);
 assert.equal(codePageAction.codePageGuardRejectDelta, 1);
@@ -278,37 +283,92 @@ assert.equal(completedActions[140].op, 2);
 assert.equal(completedActions[141].op, 6);
 assert.ok(actions.every((item) => item.accepted === true),
   'a KFT1 request was rejected before ABI acceptance');
-let consecutiveRestarts = 0;
-let publicationRestarts = 0;
+function containsSpan(outer, inner) {
+  if (!outer || !inner || !Number.isSafeInteger(outer.bytes) || outer.bytes <= 0 ||
+      !Number.isSafeInteger(inner.bytes) || inner.bytes <= 0) return false;
+  const start = BigInt(outer.va);
+  const at = BigInt(inner.va);
+  return at >= start && at + BigInt(inner.bytes) <= start + BigInt(outer.bytes);
+}
+
+let pendingRestart = null;
+let writeRestarts = 0;
+let readRestarts = 0;
 for (let index = 0; index < actions.length; ++index) {
   const item = actions[index];
   if (item.status === 0 || (item.op === 4 && item.flags !== 0)) {
-    consecutiveRestarts = 0;
+    pendingRestart = null;
     continue;
   }
   assert.equal(item.flags, 0);
-  assert.ok([2, 3, 4, 5].includes(item.op) && item.status === 2 && item.requiredPageFault,
+  assert.ok([2, 3, 4, 5, 6].includes(item.op) && item.requiredPageFault,
     'a failed publication was not a Linux page fault');
-  assert.equal(item.faultAccess & 0x7fffffff, 1, 'publication fault was not a write');
+  assert.ok(item.faultSpan, 'Linux fault has no checked span');
   const fault = BigInt(item.faultVa);
-  const arena = BigInt(item.arenaVa);
-  assert.ok(fault >= arena && fault < arena + BigInt(item.arenaCap),
-    'publication fault was outside the output arena');
+  const span = item.faultSpan;
+  assert.ok(containsSpan(span, { va: item.faultVa, bytes: 1 }),
+    'Linux fault is outside the checked span');
   const next = actions[index + 1];
   assert.ok(next && next.op === item.op && next.flags === 0 &&
-    next.charCode === item.charCode && next.arenaVa === item.arenaVa,
+    next.charCode === item.charCode && next.arenaVa === item.arenaVa &&
+    next.doneFaceVa === item.doneFaceVa,
   'faulted publication did not restart the same request');
-  assert.ok(++consecutiveRestarts <= 8, 'publication exceeded eight Linux restarts');
-  assert.ok(++publicationRestarts <= 256, 'publication exceeded the total restart budget');
+  if (!pendingRestart) pendingRestart = {
+    fontPages: new Set(), inputPages: new Set(), writePages: new Set(), lastFontPage: -1n,
+  };
+  const page = fault >> 12n;
+  if (item.status === 1 && (item.faultAccess & 0x7fffffff) === 0) {
+    assert.equal(item.op, 2, 'unexpected input fault outside new-face');
+    assert.equal(span.kind, 'read');
+    const inputs = item.inputSpans;
+    assert.ok(inputs && Object.values(inputs).some((input) => containsSpan(input, span)),
+      'new-face read fault was outside its declared inputs');
+    if (containsSpan(inputs.font, span)) {
+      assert.equal(span.va, inputs.font.va);
+      assert.equal(span.bytes, inputs.font.bytes, 'font preflight did not check the full span');
+      assert.ok(page > pendingRestart.lastFontPage,
+        'new-face font faults did not advance to a new page');
+      pendingRestart.lastFontPage = page;
+      pendingRestart.fontPages.add(page);
+      assert.ok(pendingRestart.fontPages.size <= item.fontRead.pages,
+        'new-face exceeded its font page fault budget');
+    } else {
+      assert.ok(!pendingRestart.inputPages.has(page), 'new-face repeated an input page fault');
+      pendingRestart.inputPages.add(page);
+      // Four small input records can each cross at most one page boundary.
+      assert.ok(pendingRestart.inputPages.size <= 8, 'new-face exceeded its metadata fault budget');
+    }
+    ++readRestarts;
+  } else {
+    assert.equal(item.status, 2, 'publication fault was neither an input nor a write fault');
+    assert.equal(item.faultAccess & 0x7fffffff, 1, 'publication fault was not a write');
+    assert.ok(['write-preflight', 'write-copy'].includes(span.kind));
+    const arena = { va: item.arenaVa, bytes: item.arenaCap };
+    const slotsByOp = { 2: [0, 1], 3: [2], 4: [3], 5: [1, 2] };
+    const outputs = item.op === 6
+      ? [{ va: item.doneFaceVa, bytes: 24 }]
+      : [arena, ...slotsByOp[item.op].map((slot) => item.outputSlots[slot])];
+    assert.ok(outputs.some((output) => containsSpan(output, span)),
+      'publication write fault was outside its actual outputs');
+    assert.ok(!pendingRestart.writePages.has(page), 'publication repeated an output page fault');
+    pendingRestart.writePages.add(page);
+    assert.ok(pendingRestart.writePages.size <= 8, 'publication exceeded eight output page faults');
+    assert.ok(++writeRestarts <= 256, 'publication exceeded the total output restart budget');
+  }
 }
+assert.equal(pendingRestart, null, 'a publication never completed after a Linux fault');
+assert.equal(readRestarts + writeRestarts + readOnlyActions.length + codePageActions.length,
+  restartActions.length, 'Linux faults and protection probes do not account for all restarts');
 const newFaceActions = actions.filter((item) => item.op === 2);
 const newFaceRestarts = newFaceActions.filter((item) => item.status !== 0);
 assert.equal(newFaceActions.filter((item) => item.status === 0).length, 4);
-assert.ok(newFaceRestarts.length > 0 && newFaceRestarts.length <= 16,
-  'new-face publication did not exercise a bounded number of Linux restarts');
+assert.ok(newFaceRestarts.length > 0,
+  'new-face publication did not exercise Linux demand paging');
 for (const item of newFaceActions) {
   const font = item.fontRead;
   assert.ok(font && font.size > 0 && font.size <= 1048576);
+  assert.equal(font.pages, Number(((BigInt(font.base) & 4095n) +
+    BigInt(font.size) + 4095n) >> 12n), 'font page count differs from its range');
   if (item.status !== 0) {
     assert.equal(font.bytes, 0, 'faulted op 2 recopied font data before output validation');
     assert.equal(font.stageCopies, 0);
@@ -326,12 +386,25 @@ let faceAttempts = [];
 for (const item of newFaceActions) {
   faceAttempts.push(item);
   if (item.status !== 0) continue;
+  assert.ok(faceAttempts.every((attempt) => attempt.fontRead.base === item.fontRead.base &&
+    attempt.fontRead.size === item.fontRead.size && attempt.arenaVa === item.arenaVa),
+  'new-face retry changed its input or output');
+  assert.ok(faceAttempts.length - 1 <= item.fontRead.pages + 8 + 8,
+    'new-face exceeded its distinct font, metadata and output page budget');
   const fontBytes = faceAttempts.reduce((sum, attempt) => sum + attempt.fontRead.bytes, 0);
   assert.equal(fontBytes, item.fontRead.size, 'op 2 amplified staged font input');
+  const fontReadFaults = faceAttempts.filter((attempt) => attempt.status === 1 &&
+    attempt.faultSpan?.va === item.fontRead.base).length;
+  const metadataReadFaults = faceAttempts.filter((attempt) => attempt.status === 1).length -
+    fontReadFaults;
+  const outputWriteFaults = faceAttempts.filter((attempt) => attempt.status === 2).length;
+  assert.equal(fontReadFaults + metadataReadFaults + outputWriteFaults, faceAttempts.length - 1,
+    'new-face restart count does not match checked input and output faults');
   faceInputMeasurements.push({ arenaVa: item.arenaVa, attempts: faceAttempts.length,
     retries: faceAttempts.length - 1, fontBytes, fontSize: item.fontRead.size,
     inputByteAmplification: fontBytes / item.fontRead.size,
-    distinctFontPages: item.fontRead.distinctPages });
+    distinctFontPages: item.fontRead.distinctPages, fontReadFaults, metadataReadFaults,
+    outputWriteFaults });
   faceAttempts = [];
 }
 assert.equal(faceAttempts.length, 0);
@@ -416,6 +489,8 @@ const report = {
   forkCow: { child: cowChild, parentUnchanged: true },
   forkColdOutput: coldOutput,
   newFaceInput: faceInputMeasurements,
+  inputReadRestarts: readRestarts,
+  outputWriteRestarts: writeRestarts,
   guestSlotRepair: false,
   transparentObjectSharing: true,
   protections: { readOnlyRejected: true, readOnlyChildSignal: 'SIGSEGV',

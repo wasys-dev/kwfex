@@ -76,6 +76,14 @@ struct __attribute__((packed)) m2_new_face_generic_v1 {
 	uint64_t finalizer;
 };
 
+/* Generated FT_New_Memory_Face validation reads a complete shared record
+ * from packed_args.face_out_va. The returned VA uses a separate 8-byte slot. */
+struct __attribute__((packed)) m2_face_min_v1 {
+	uint64_t num_glyphs;
+	uint64_t glyph_slot;
+	uint64_t family_name;
+};
+
 struct __attribute__((packed)) m2_new_face_args_v1 {
 	uint64_t library_handle;
 	uint64_t ret_va;
@@ -99,6 +107,8 @@ _Static_assert(sizeof(struct m2_freetype_req_v1) == 128,
 	       "KFT1 request size");
 _Static_assert(sizeof(struct m2_new_face_args_v1) == 32,
 	       "FreeType packed new-face arguments");
+_Static_assert(sizeof(struct m2_face_min_v1) == 24,
+	       "FreeType shared new-face record");
 _Static_assert(offsetof(struct m2_new_face_ret_v1, epoch) == 16,
 	       "FreeType retained-font epoch @ 16");
 _Static_assert(sizeof(struct m2_bitmap_meta_v1) == 40,
@@ -389,11 +399,12 @@ int main(void)
 		.epoch = 1,
 	};
 	struct m2_new_face_generic_v1 generic = {0};
+	struct m2_face_min_v1 face_input = {0};
 	struct m2_new_face_args_v1 packed_args = {
 		.library_handle = lib_handle,
 		.ret_va = (uint64_t)(uintptr_t)&face_ret,
 		.generic_va = (uint64_t)(uintptr_t)&generic,
-		.face_out_va = (uint64_t)(uintptr_t)&face_va,
+		.face_out_va = (uint64_t)(uintptr_t)&face_input,
 	};
 	request.op = M2_FT_NEW_MEMORY_FACE;
 	request.font_va = (uint64_t)(uintptr_t)font;
@@ -523,7 +534,7 @@ int main(void)
 	packed_args.library_handle = lib_handle;
 	packed_args.ret_va = (uint64_t)(uintptr_t)&face_ret;
 	packed_args.generic_va = (uint64_t)(uintptr_t)&generic;
-	packed_args.face_out_va = (uint64_t)(uintptr_t)&face_va;
+	packed_args.face_out_va = (uint64_t)(uintptr_t)&face_input;
 	request.op = M2_FT_NEW_MEMORY_FACE;
 	request.epoch = 1;
 	request.arena_va = arena_va;
@@ -795,7 +806,7 @@ int main(void)
 		packed_args.library_handle = lib_handle;
 		packed_args.ret_va = (uint64_t)(uintptr_t)&face_ret;
 		packed_args.generic_va = (uint64_t)(uintptr_t)&generic;
-		packed_args.face_out_va = (uint64_t)(uintptr_t)&cold_face_va;
+		packed_args.face_out_va = (uint64_t)(uintptr_t)&face_input;
 		request.op = M2_FT_NEW_MEMORY_FACE;
 		request.flags = 0;
 		request.arena_va = (uint64_t)(uintptr_t)cold_page;
@@ -842,7 +853,7 @@ int main(void)
 	packed_args.library_handle = lib_handle;
 	packed_args.ret_va = (uint64_t)(uintptr_t)&face_ret;
 	packed_args.generic_va = (uint64_t)(uintptr_t)&generic;
-	packed_args.face_out_va = (uint64_t)(uintptr_t)&face_va;
+	packed_args.face_out_va = (uint64_t)(uintptr_t)&face_input;
 	request.op = M2_FT_NEW_MEMORY_FACE;
 	request.epoch = 1;
 	request.arena_va = arena_va;
