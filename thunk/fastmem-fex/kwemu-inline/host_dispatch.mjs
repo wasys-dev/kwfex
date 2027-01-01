@@ -421,6 +421,7 @@ const m2FreeTypeCounters = {
   pageSliceWriteCalls: 0,
   pageSliceFailures: 0,
   kernelResolverFaults: 0,
+  codePageGuardRejects: 0,
 };
 let m2FreeTypeResidentInstance = null;
 const dispatchKeys = new Map();
@@ -956,6 +957,48 @@ function m2InspectCodePage(memory, kernel, cpu, guestVa, refresh) {
   };
 }
 
+function m2CheckWriteSpan(guestVa, length) {
+  const va = address(guestVa);
+  const bytes = u64(length);
+  // The kernel checks Linux write permission and fills the write TLB, but a
+  // write probe deliberately does not reject decoded code. Checked kernel
+  // stores may invalidate code and then write it. FreeType publication must
+  // reject such pages before granting *any* destination span instead.
+  if (bytes > 0xffffffffn || bytes > (1n << 64n) - va) return -3;
+  const status = kernelExport('kwfex_gva_check_write_v1',
+    [active.cpu, va, Number(bytes)]) | 0;
+  if (status !== 0) {
+    active.m2RawError = status;
+    m2FreeTypeCounters.kernelResolverFaults++;
+    return status;
+  }
+  const codeFlag = u64(active.layout.code_flag);
+  for (let cursor = va; cursor < va + bytes;) {
+    const pageTag = cursor >> 12n;
+    let tag = readWriteTlbTag(active.memory, cursor);
+    if ((tag & (codeFlag - 1n)) !== pageTag) {
+      // A later page in the span can evict an earlier TLB slot. Refill only
+      // the page being inspected, without performing a store.
+      const refill = kernelExport('kwfex_gva_check_write_v1',
+        [active.cpu, cursor, 1]) | 0;
+      if (refill !== 0) {
+        active.m2RawError = refill;
+        m2FreeTypeCounters.kernelResolverFaults++;
+        return refill;
+      }
+      tag = readWriteTlbTag(active.memory, cursor);
+    }
+    assert.equal(tag & (codeFlag - 1n), pageTag,
+      'M2 FreeType write probe did not fill the current page tag');
+    if ((tag & codeFlag) !== 0n) {
+      m2FreeTypeCounters.codePageGuardRejects++;
+      return -6; // KWFEX_GVA_ST_CODE_PAGE
+    }
+    cursor = (cursor & ~4095n) + 4096n;
+  }
+  return 0;
+}
+
 function makeM2FreeTypeImports(entry) {
   return {
     kwfex_guestva_raw: {
@@ -964,15 +1007,7 @@ function makeM2FreeTypeImports(entry) {
         return status;
       },
       preflight_write_span: (guestVa, length) => {
-        const byteLength = u32(length);
-        const status = kernelExport('kwfex_gva_check_write_v1',
-          [active.cpu, address(guestVa), byteLength]) | 0;
-        if (status !== 0) {
-          active.m2RawError = status;
-          m2FreeTypeCounters.kernelResolverFaults++;
-          return status;
-        }
-        return 0;
+        return m2CheckWriteSpan(guestVa, length);
       },
       page_slice_read_span: (guestVa, maxBytes, outOffsetPointer) => {
         const va = address(guestVa);
@@ -995,11 +1030,8 @@ function makeM2FreeTypeImports(entry) {
           m2FreeTypeCounters.pageSliceFailures++;
           return 0;
         }
-        const status = kernelExport('kwfex_gva_check_write_v1',
-          [active.cpu, va, byteLength]) | 0;
+        const status = m2CheckWriteSpan(va, byteLength);
         if (status !== 0) {
-          active.m2RawError = status;
-          m2FreeTypeCounters.kernelResolverFaults++;
           m2FreeTypeCounters.pageSliceFailures++;
           return 0;
         }
@@ -1156,6 +1188,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         `entryHex=${codeMarkerBefore.entryHex} tlbValid=${codeMarkerBefore.valid}`);
     }
     const pageSliceWritesBefore = m2FreeTypeCounters.pageSliceWriteCalls;
+    const rawWriteBytesBefore = m2FreeTypeCounters.rawWriteBytes;
+    const codePageGuardRejectsBefore = m2FreeTypeCounters.codePageGuardRejects;
     const directWriteViolationsBefore = stats.codeFlagDirectWriteViolations;
     const result = entry.dispatcher.dispatch(request,
       { packedArgsVa: address(packedArgsVaValue) });
@@ -1166,6 +1200,9 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       throw new Error('M2 FreeType export returned with an unconsumed write span');
     const pageSliceWriteDelta = m2FreeTypeCounters.pageSliceWriteCalls -
       pageSliceWritesBefore;
+    const rawWriteByteDelta = m2FreeTypeCounters.rawWriteBytes - rawWriteBytesBefore;
+    const codePageGuardRejectDelta = m2FreeTypeCounters.codePageGuardRejects -
+      codePageGuardRejectsBefore;
     const directWriteViolationDelta = stats.codeFlagDirectWriteViolations -
       directWriteViolationsBefore;
     if (readOnlyProbe || codePageProbe) {
@@ -1173,10 +1210,15 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         'M2 FreeType protected output target unexpectedly accepted a write');
       assert.equal(pageSliceWriteDelta, 0,
         'M2 FreeType protected output reached a page-slice write');
+      assert.equal(rawWriteByteDelta, 0,
+        'M2 FreeType protected output wrote guest bytes');
       assert.equal(directWriteViolationDelta, 0,
         'M2 FreeType protected output violated code-page direct-write prevention');
     }
     if (codePageProbe) {
+      assert.equal(status, -6, 'M2 FreeType did not report the code-page guard');
+      assert.equal(codePageGuardRejectDelta, 1,
+        'M2 FreeType did not reject the live marked page in write preflight');
       codeMarkerAfter = m2InspectCodePage(memory, kernel, cpu,
         parsed.arenaVa + 8n, false);
       assert.ok(codeMarkerAfter.marked,
@@ -1214,6 +1256,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       pageSliceFailures: m2FreeTypeCounters.pageSliceFailures,
       kernelResolverFaults: m2FreeTypeCounters.kernelResolverFaults,
       pageSliceWriteDelta: pageSliceWriteDelta.toString(),
+      rawWriteByteDelta,
+      codePageGuardRejectDelta,
       codeMarkerBefore,
       codeMarkerAfter,
       codeFlagDirectWriteViolationDelta: directWriteViolationDelta,

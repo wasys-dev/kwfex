@@ -970,7 +970,7 @@ jobs:
           grep -F 'KWFEX_M2_FREETYPE_GUEST_PASS ' "$log.out"
           grep -F 'KWFEX_M2_FREETYPE_MULTI_PASS ' "$log.out"
           grep -F 'KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 ' "$log.out"
-          grep -F 'KWFEX_M2_FREETYPE_PROTECT_PASS ro_rejected=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 ' "$log.out"
+          grep -F 'KWFEX_M2_FREETYPE_PROTECT_PASS ro_rejected=1 ro_child_sigsegv=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 code_result_before=17 code_result_after=17 ' "$log.out"
           grep -F 'KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 ' "$log.out"
           grep -F 'kernel exited: halt (code 0)' "$log.out"
           node thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \

@@ -248,10 +248,14 @@ assert.equal(readOnlyAction.op, 4);
 assert.equal(readOnlyAction.flags, 1);
 assert.notEqual(readOnlyAction.status, 0);
 assert.equal(readOnlyAction.pageSliceWriteDelta, '0');
+assert.equal(readOnlyAction.rawWriteByteDelta, 0);
+assert.equal(readOnlyAction.codePageGuardRejectDelta, 0);
 assert.equal(codePageAction.op, 4);
 assert.equal(codePageAction.flags, 2);
-assert.notEqual(codePageAction.status, 0);
+assert.equal(codePageAction.status, -6, 'code-page preflight did not report CODE_PAGE');
 assert.equal(codePageAction.pageSliceWriteDelta, '0');
+assert.equal(codePageAction.rawWriteByteDelta, 0);
+assert.equal(codePageAction.codePageGuardRejectDelta, 1);
 assert.equal(codePageAction.codeMarkerBefore?.marked, true,
   'code-page preflight did not observe the live code marker before rejection');
 assert.equal(codePageAction.codeMarkerAfter?.marked, true,
@@ -298,8 +302,10 @@ assert.ok(summary.residentInstanceReuses >= summary.dispatches - 1,
   'the resident FreeType module was not reused for the 64-glyph/COW workload');
 assert.equal(summary.requestBytes, summary.dispatches * 128);
 assert.equal(summary.pageSliceFailures, 0);
-assert.equal(summary.kernelResolverFaults, restartActions.length,
-  'resolver-fault count differs from demand-page restarts and protected rejects');
+assert.equal(summary.codePageGuardRejects, 1,
+  'expected one rejection by the live code-page write guard');
+assert.equal(summary.kernelResolverFaults + summary.codePageGuardRejects, restartActions.length,
+  'resolver faults and code-page guards differ from rejected dispatches');
 assert.equal(summary.moduleSha256,
   '16a6f53e66002590cab4c700ca086cf3a94d4543058966ec4102aae41396b53b',
   'live FreeType module differs from the pinned Z3 LP64 artifact');
