@@ -59,6 +59,51 @@ jobs:
           cat "$out/lowering.log"
           test "$opt_status" -eq 0
           grep -Eq 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$out/lowering.log"
+      - name: Verify hybrid Linux-MM provenance across wasm32 and wasm64 LP64
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/guestva_frontend"
+          source=thunk/fastmem-fex/frontend/guestva_hybrid_mm_abi.c
+          for abi in wasm32 wasm64; do
+            clang-22 --target="$abi-unknown-unknown" -std=c11 -ffreestanding \
+              -fno-builtin -O0 -fno-discard-value-names -Wall -Wextra -Werror \
+              -S -emit-llvm "$source" -o "$out/hybrid-mm-$abi.ll"
+            opt_status=0
+            KWFEX_GUESTVA_REPORT="$out/hybrid-mm-$abi-provenance.json" \
+              opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+              -passes=kwfex-guestva-lower -S "$out/hybrid-mm-$abi.ll" \
+              -o "$out/hybrid-mm-$abi-markers.ll" \
+              2>"$out/hybrid-mm-$abi.log" || opt_status=$?
+            cat "$out/hybrid-mm-$abi.log" >&2
+            test "$opt_status" -eq 0
+            if grep -Fq 'KWFEX_GUESTVA_REJECT' "$out/hybrid-mm-$abi.log"; then
+              echo "HYBRID_MM_ABI=FAIL unexpected provenance rejection target=$abi" >&2
+              exit 1
+            fi
+          done
+          jq -e '.target_triple | contains("wasm64")' \
+            "$out/hybrid-mm-wasm64-provenance.json" >/dev/null
+          jq -e '.guest_address_space_1_present == true and
+                 .guest_pointer_bits == 64 and
+                 .totals.private_loads > 0 and .totals.private_stores > 0 and
+                 .totals.guest_loads == 2 and .totals.guest_stores == 0 and
+                 .totals.private_loads_of_64bit_guest_pointer_fields >= 2' \
+            "$out/hybrid-mm-wasm64-provenance.json" >/dev/null
+          jq -e '.target_triple | contains("wasm32")' \
+            "$out/hybrid-mm-wasm32-provenance.json" >/dev/null
+          jq -e '.guest_address_space_1_present == false and
+                 .guest_pointer_bits == 32 and
+                 .totals.private_loads > 0 and .totals.private_stores > 0 and
+                 .totals.guest_loads == 0 and .totals.guest_stores == 0 and
+                 .totals.private_loads_of_64bit_guest_pointer_fields == 0' \
+            "$out/hybrid-mm-wasm32-provenance.json" >/dev/null
+          if grep -Eq '__kwfex_guestva_raw|__kwfex_backing_raw' \
+              "$out/hybrid-mm-wasm32-markers.ll"; then
+            echo 'HYBRID_MM_ABI=FAIL wasm32 private/token accesses acquired FastMem markers' >&2
+            exit 1
+          fi
+          echo 'KWFEX_C1_HYBRID_MM_ABI=PASS targets=wasm32,wasm64 wasm64_guest_roots=AS1:bits,color_table nested_guest_fields=2 wasm32_guest_tokens=i64 private_layouts=native opaque_handle=mem0 fastmem_private=0'
       - name: Verify exact div255 narrowing and fail-closed range proof
         timeout-minutes: 3
         run: |
@@ -362,7 +407,7 @@ jobs:
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -mattr=+simd128 \
-            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine)' \
+            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine)' \
             -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
@@ -394,12 +439,23 @@ jobs:
             "$out/wine-auto-hoist-simd.log" || true)
           width4_loops=$(grep -E -c 'remark: .*vectorized loop \(vectorization width: 4,' \
             "$out/wine-auto-hoist-simd.log" || true)
-          if [ "$vectorized_loops" -lt 12 ] || [ "$vectorized_loops" -ne "$width4_loops" ]; then
-            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops expected_at_least=12" >&2
+          width8_loops=$(grep -E -c 'remark: .*vectorized loop \(vectorization width: 8,' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          wide_u32_candidates=$(grep -Ec \
+            'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_8888([^ ]*) .*vector_width=8 vector_policy=wide_u32_byte_channel_vf8_candidate' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          blend32_native_width=$(grep -Ec \
+            'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) .*vector_width=4 vector_policy=native_memory_width' \
+            "$out/wine-auto-hoist-simd.log" || true)
+          if [ "$vectorized_loops" -lt 12 ] || \
+             [ $((width4_loops + width8_loops)) -ne "$vectorized_loops" ] || \
+             [ "$wide_u32_candidates" -lt 1 ] || [ "$width8_loops" -lt 1 ] || \
+             [ "$blend32_native_width" -lt 2 ]; then
+            echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=FAIL vectorized=$vectorized_loops width4=$width4_loops width8=$width8_loops wide_u32_byte_channel_candidates=$wide_u32_candidates blend32_native_width4=$blend32_native_width expected_at_least=12" >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
-          echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=PASS loops=$vectorized_loops width=4"
+          echo "LLVM_WINE_AUTO_HOIST_SIMD_VECTOR_WIDTH=PASS loops=$vectorized_loops width4=$width4_loops width8=$width8_loops blend8888_wide_u32_candidates=$wide_u32_candidates blend32_native_width4=$blend32_native_width policy=operator_shape_not_u16_reinterpretation"
           blend32_hoisted=$(grep -Ec 'KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_32([^ ]*) ' \
             "$out/wine-auto-hoist-simd.log" || true)
           if [ "$blend32_hoisted" -lt 2 ]; then
@@ -553,7 +609,17 @@ jobs:
             .boundary_descriptor.size_bytes == 80 and
             .boundary_descriptor.guest_pointer_bits == 64 and
             .abi_root_map.descriptor_argument.address_space == 0 and
+            .abi_root_map.mapping_basis == "stable descriptor fields and typed pointer producers" and
             .abi_root_map.address_magnitude_is_provenance == false and
+            ([.abi_root_map.upstream_field_aliases[] | select(
+                (.upstream_field == "dib_info.bits" and
+                 .boundary_field == "dib_info.bits_va" and .offset == 0 and
+                 .bits == 64 and .target_address_space == 1 and
+                 (.pointer_producers | sort) == ["get_pixel_ptr_16", "get_pixel_ptr_32"]) or
+                (.upstream_field == "dib_info.color_table" and
+                 .boundary_field == "dib_info.color_table_va" and .offset == 8 and
+                 .bits == 64 and .target_address_space == 1 and
+                 .pointer_consumers == ["kwfex_wine_color_table_probe"]))] | length) == 2 and
             ([.abi_root_map.guest_pointer_fields[] | select(
                 (.field == "dib_info.bits_va" and .offset == 0 and
                  .bits == 64 and .target_address_space == 1) or
@@ -580,7 +646,7 @@ jobs:
             exit 1
           fi
           echo 'WINE_SOURCE_PROVENANCE=PASS pixel_math_changes=0 type_qualifications_only=true pointer_bits=64'
-          echo 'WINE_ABI_ROOT_PROVENANCE=PASS bits_va_offset=0 color_table_va_offset=8 pointer_load_paths=2 producers=get_pixel_ptr_16,get_pixel_ptr_32 result_address_space=1 private_descriptor=mem0 address_magnitude_is_provenance=false'
+          echo 'WINE_ABI_ROOT_PROVENANCE=PASS upstream_fields=dib_info.bits,dib_info.color_table boundary_fields=bits_va,color_table_va pointer_load_paths=2 producers=get_pixel_ptr_16,get_pixel_ptr_32 result_address_space=1 private_descriptor=mem0 address_magnitude_is_provenance=false'
           if ! jq -e '
             .guest_pointer_bits == 64 and
             .totals.private_loads > 0 and
@@ -1142,7 +1208,13 @@ jobs:
             jq -e '
               (.rows | length == 15) and
               all(.rows[];
-                .extract_lane == 0 and .replace_lane == 0 and .simd_ops > 0) and
+                .extract_lane == 0 and .replace_lane == 0 and .simd_ops > 0 and
+                (.i16x8_ops | type == "number") and (.i32x4_ops | type == "number")) and
+              all(.rows[] | select(
+                    .export == "kwfex_wine_blend_8888" or
+                    .export == "kwfex_wine_blend_8888_runtime_alpha" or
+                    .export == "kwfex_wine_blend_32");
+                .i32x4_ops > 0) and
               all(.rows[] | select(
                     .export == "kwfex_wine_blend_8888" or
                     .export == "kwfex_wine_blend_8888_runtime_alpha" or
@@ -1190,7 +1262,21 @@ jobs:
             .wine_auto_hoist.contiguous_span_256x256.scalar.page_slice_misses == 0 and
             .wine_auto_hoist.contiguous_span_256x256.simd.page_slice_hits <= 8 and
             .wine_auto_hoist.contiguous_span_256x256.simd.page_slice_misses == 0 and
-            .wine_auto_hoist.contiguous_span_256x256.exact_sha256_parity == true
+            .wine_auto_hoist.contiguous_span_256x256.exact_sha256_parity == true and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.rect.width == 256 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.rect.height == 256 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.source_alpha == 137 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.alpha_format == 1 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.label == "v8_mock_tlb_only" and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.liveLinuxIntegration == false and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.d0 == 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.group_e_scalar > 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_page_slice_hits.group_e_wide_u32_simd > 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.d0 == 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.group_e_scalar == 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.timed_callback_delta.group_e_wide_u32_simd == 0 and
+            .wine_auto_hoist.runtime_alpha_row_coalescing_vs_operator_width.exact_first_and_repeated_sha256 == true and
+            .wine_auto_hoist.row_coalescing_vs_operator_width_ablation.exact_sha256_parity == true
           ' "$out/guestva-c1-z3-cross-check.json" >/dev/null; then
             echo 'GUESTVA_SIMD_PERF_GATE=FAIL realistic 4096-pixel speed/parity or 16-page span coalescing failed' >&2
             jq '{portable_over: .portable_over_auto_hoist_simd.v8_mock_tlb_microbench_only, wine_span: .wine_auto_hoist.contiguous_span_256x256}' \
@@ -1199,6 +1285,7 @@ jobs:
           fi
           echo 'GUESTVA_SIMD_PERF_GATE=PASS portable_over_pixels=4096 simd_over_d0_gt_1=1 simd_over_scalar_gt_1=1 exact_parity=1'
           echo 'GUESTVA_MULTI_PAGE_SPAN=PASS wine_blend_8888_256x256 max_span_pages=16 hits_le_8=1 exact_sha256=1'
+          echo 'WINE_RUNTIME_ALPHA_OPERATOR_WIDTH_ABLATION=PASS rect=256x256 runtime_alpha=1 row_span_scalar_vs_wide_u32_simd=1 exact_sha256=1 timed_counters=aligned liveLinuxIntegration=false'
           wasm2wat --enable-all --generate-names \
             "$out/wine-auto-hoist-simd-mode-d-up64-c2.wasm" \
             -o "$out/wine-auto-hoist-simd-mode-d-up64-c2.wat"

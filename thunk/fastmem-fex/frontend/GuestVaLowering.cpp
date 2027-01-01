@@ -125,6 +125,22 @@ unsigned pointerAS(const Value *V) {
   return PT ? PT->getAddressSpace() : 0;
 }
 
+bool moduleUsesGuestAddressSpace1(const Module &M) {
+  for (const Function &F : M) {
+    if (F.getReturnType()->isPointerTy() &&
+        cast<PointerType>(F.getReturnType())->getAddressSpace() == 1)
+      return true;
+    for (const Argument &A : F.args())
+      if (pointerAS(&A) == 1) return true;
+    for (const Instruction &I : instructions(F)) {
+      if (pointerAS(&I) == 1) return true;
+      for (const Use &Operand : I.operands())
+        if (pointerAS(Operand.get()) == 1) return true;
+    }
+  }
+  return false;
+}
+
 bool isBackingSlicePointer(Value *V, SmallPtrSetImpl<const Value *> &Seen) {
   if (!V || pointerAS(V) != 2) return false;
   if (!Seen.insert(V).second) return false;
@@ -530,7 +546,9 @@ void writeReport(const Module &M, const DataLayout &DL,
   std::ostringstream O;
   O << "{\n  \"schema\":\"kwfex.guestva-provenance.v1\",\n"
     << "  \"target_triple\":\"" << jsonEscape(M.getTargetTriple().str()) << "\",\n"
-    << "  \"guest_address_space\":1,\n  \"guest_pointer_bits\":"
+    << "  \"guest_address_space\":1,\n  \"guest_address_space_1_present\":"
+    << (moduleUsesGuestAddressSpace1(M) ? "true" : "false")
+    << ",\n  \"guest_pointer_bits\":"
     << DL.getPointerSizeInBits(1) << ",\n  \"functions\":[\n";
 
   bool First = true;
@@ -1450,6 +1468,49 @@ NestedPageSliceLoop::GuestStream guestStreamForAccess(
   return {};
 }
 
+bool hasPackedByteChannelDivisionPattern(const NestedPageSliceLoop &Shape) {
+  if (Shape.Dst.ElementBytes != 4 || !Shape.Src.valid() ||
+      Shape.Src.ElementBytes != 4 || !Shape.ReadWrite)
+    return false;
+
+  bool HasDiv255 = false;
+  unsigned ConstantByteShifts = 0;
+  for (Instruction &I : *Shape.Header) {
+    auto *BO = dyn_cast<BinaryOperator>(&I);
+    if (!BO) continue;
+    if (BO->getOpcode() == Instruction::UDiv) {
+      auto *Divisor = dyn_cast<ConstantInt>(BO->getOperand(1));
+      HasDiv255 |= Divisor && Divisor->equalsInt(255);
+    }
+    if (BO->getOpcode() != Instruction::LShr &&
+        BO->getOpcode() != Instruction::Shl)
+      continue;
+    auto *Shift = dyn_cast<ConstantInt>(BO->getOperand(1));
+    if (!Shift) continue;
+    if (Shift->equalsInt(8)) ConstantByteShifts |= 1;
+    else if (Shift->equalsInt(16)) ConstantByteShifts |= 2;
+    else if (Shift->equalsInt(24)) ConstantByteShifts |= 4;
+  }
+  // This is a semantic-shape hint only: packed 32-bit pixels with byte-lane
+  // extraction and exact /255 arithmetic may try VF=8 over i32 elements (two
+  // v128 vectors per vector iteration). It does not reinterpret pixels as
+  // u16x8 and says nothing about guest mapping, aliasing, or permission.
+  return HasDiv255 && ConstantByteShifts == 7;
+}
+
+unsigned fastVectorWidth(const NestedPageSliceLoop &Shape,
+                         bool VectorizableBacking,
+                         bool PackedByteU32Candidate) {
+  if (!VectorizableBacking) return 0;
+  const unsigned MaxElementBytes = Shape.Src.valid() &&
+          Shape.Src.ElementBytes > Shape.Dst.ElementBytes
+      ? Shape.Src.ElementBytes : Shape.Dst.ElementBytes;
+  unsigned Width = 16 / MaxElementBytes;
+  if (PackedByteU32Candidate && hasPackedByteChannelDivisionPattern(Shape))
+    Width *= 2;
+  return Width;
+}
+
 Value *guestStreamPointerAtState(const NestedPageSliceLoop::GuestStream &Stream,
                                  DenseMap<PHINode *, PHINode *> &StatePhis,
                                  PHINode *Counter, IRBuilder<> &B) {
@@ -2077,7 +2138,8 @@ void buildPageSliceLoop(Function &F, const PageSliceLoop &Shape) {
 }
 
 void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
-                              bool VectorizableBacking) {
+                              bool VectorizableBacking,
+                              bool PackedByteU32Candidate) {
   Module &M = *F.getParent();
   LLVMContext &C = M.getContext();
   SmallVector<CallBase *, 8> OriginalCalls;
@@ -2796,9 +2858,9 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   } else {
     FastBodyBuilder.CreateBr(FastHeader);
   }
-  const unsigned FastVectorWidth =
-      VectorizableBacking && !UseBackingBulkCopy
-          ? 16 / MaxElementBytes : 0;
+  const unsigned FastVectorWidth = UseBackingBulkCopy
+      ? 0 : fastVectorWidth(Shape, VectorizableBacking,
+                            PackedByteU32Candidate);
   setLoopVectorization(FastBody->getTerminator(), !UseBackingBulkCopy,
                        UseBackingBulkCopy, FastVectorWidth);
 
@@ -2899,9 +2961,12 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
 
 class GuestVaHoistPageSlicePass : public PassInfoMixin<GuestVaHoistPageSlicePass> {
   bool VectorizableBacking;
+  bool PackedByteU32Candidate;
 public:
-  explicit GuestVaHoistPageSlicePass(bool VectorizableBacking = false)
-      : VectorizableBacking(VectorizableBacking) {}
+  explicit GuestVaHoistPageSlicePass(bool VectorizableBacking = false,
+                                     bool PackedByteU32Candidate = false)
+      : VectorizableBacking(VectorizableBacking),
+        PackedByteU32Candidate(PackedByteU32Candidate) {}
 
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     if (M.getDataLayout().getPointerSizeInBits(1) != 64)
@@ -2956,14 +3021,14 @@ public:
         MatchedLoops.push_back(std::move(Inner));
       }
       for (const NestedPageSliceLoop &Inner : MatchedLoops) {
-        buildNestedPageSliceLoop(F, Inner, VectorizableBacking);
+        buildNestedPageSliceLoop(F, Inner, VectorizableBacking,
+                                 PackedByteU32Candidate);
         ++Hoisted;
         if (Inner.ReadOnly) ++Reductions;
         else if (Inner.Loads.empty()) ++Writes;
         else ++ReadWrite;
-        const unsigned InnerMaxElementBytes = Inner.Src.valid() &&
-                Inner.Src.ElementBytes > Inner.Dst.ElementBytes
-            ? Inner.Src.ElementBytes : Inner.Dst.ElementBytes;
+        const bool UsesPackedByteU32Width = PackedByteU32Candidate &&
+            hasPackedByteChannelDivisionPattern(Inner);
         errs() << "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=" << F.getName()
                << " loop=" << Inner.Header->getName()
                << " dst_width_bytes=" << Inner.Dst.ElementBytes
@@ -2975,7 +3040,11 @@ public:
                << " reduction_latch="
                << (Inner.ReadOnly ? "bottom_tested_update" : "not_applicable")
                << " vector_width="
-               << (VectorizableBacking ? 16 / InnerMaxElementBytes : 0)
+               << fastVectorWidth(Inner, VectorizableBacking,
+                                  PackedByteU32Candidate)
+               << " vector_policy="
+               << (UsesPackedByteU32Width ? "wide_u32_byte_channel_vf8_candidate"
+                                          : "native_memory_width")
                << " page_chunked=1 checked_fallback=1\n";
       }
       if (MatchedLoops.empty()) {
@@ -3097,7 +3166,8 @@ class GuestVaFrontendPass : public PassInfoMixin<GuestVaFrontendPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     const DataLayout &DL = M.getDataLayout();
-    if (DL.getPointerSizeInBits(1) != 64)
+    const bool HasGuestAddressSpace1 = moduleUsesGuestAddressSpace1(M);
+    if (HasGuestAddressSpace1 && DL.getPointerSizeInBits(1) != 64)
       reject(nullptr, "GUEST_ADDRESS_SPACE_1_MUST_HAVE_64BIT_POINTERS");
 
     std::vector<FunctionStats> Stats;
@@ -3112,6 +3182,8 @@ public:
         if (pointerAS(&A) > 1)
           reject(nullptr, "UNSUPPORTED_POINTER_ADDRESS_SPACE_IN_FUNCTION_ARGUMENT");
         if (pointerAS(&A) == 1) {
+          if (DL.getPointerSizeInBits(1) != 64)
+            reject(nullptr, "GUEST_ADDRESS_SPACE_1_MUST_HAVE_64BIT_POINTERS");
           FS.Roots.push_back(A.hasName() ? A.getName().str() : "<unnamed>");
           FS.Flow.push_back("{\"function\":\"" + jsonEscape(FS.Name) +
                             "\",\"kind\":\"typed_guest_root\",\"value\":\"" +
@@ -3814,6 +3886,10 @@ extern "C" LLVM_ATTRIBUTE_WEAK KwfexPassPluginLibraryInfo llvmGetPassPluginInfo(
                   }
                   if (Name == "kwfex-guestva-hoist-page-slice-vector") {
                     MPM.addPass(GuestVaHoistPageSlicePass(true));
+                    return true;
+                  }
+                  if (Name == "kwfex-guestva-hoist-page-slice-vector-packed") {
+                    MPM.addPass(GuestVaHoistPageSlicePass(true, true));
                     return true;
                   }
                   if (Name == "kwfex-guestva-hoist-private-invariant-loads") {
