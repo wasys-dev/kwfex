@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 let reference;
-for (const arm of ['stock', 'thunk']) {
+for (const arm of ['stock', 'thunk', 'stream']) {
   const log = readFileSync('results/bench-ft-collection-' + arm + '.log', 'utf8');
   assert.deepEqual([...log.matchAll(/kernel exited: halt \(code ([^)]+)\)/g)].map(m => m[1]), ['0']);
   assert.doesNotMatch(log, /KWFEX_FT_COLLECTION_ERROR|KWFEX_M2_FREETYPE_FAIL|KWFEX_M2_FREETYPE_UNLOAD_ERROR/);
@@ -13,6 +13,12 @@ for (const arm of ['stock', 'thunk']) {
     return JSON.parse(records[0][1]);
   };
   const result = read(/KWFEX_FT_COLLECTION (\{.*\})/g);
+  const streams = read(/KWFEX_FT_COLLECTION_STREAM (\{.*\})/g);
+  assert.equal(streams.views, arm === 'thunk' ? 0 : 3, arm + ': stream views');
+  if (arm === 'stock')
+    assert([1, 3].includes(streams.memoryViews), 'stock memory face must expose its font bytes');
+  else
+    assert.equal(streams.memoryViews, streams.views, arm + ': guest memory streams');
   assert.deepEqual([result.faces, result.family0, result.family1, result.memoryFamily1],
     [2, 'DejaVu Serif', 'DejaVu Sans Mono', 'DejaVu Sans Mono']);
   for (const key of ['hash0', 'hash1', 'memoryHash1']) assert.match(result[key], /^[a-f0-9]{16}$/);
@@ -42,7 +48,7 @@ for (const arm of ['stock', 'thunk']) {
   assert.equal(h.rejected, h.restartAttempts);
   assert.equal(h.restartAttempts, h.resumedAttempts);
   assert.equal(h.completed + h.rejected, h.dispatches);
-  console.log(JSON.stringify({ scope: 'UP64 FreeType TTC file and memory faces', halts: 2, result,
+  console.log(JSON.stringify({ scope: 'UP64 FreeType TTC file and memory faces', arm, halts: 1, result, streams,
     indexedFaceOpens: h.indexedFaceOpens, indexedFaceErrors: h.indexedFaceErrors,
     openFaces: 0, libraryReleases: h.libraryReleases, renderedChars: h.renderedChars,
     resumedFaults: h.resumedAttempts }));

@@ -8,6 +8,9 @@
 #include FT_OUTLINE_H
 #include FT_WINFONTS_H
 #endif
+#ifdef M2_FT_STREAM
+#include FT_SYSTEM_H
+#endif
 
 #include "contract.h"
 #include "sha256.h"
@@ -37,6 +40,9 @@
 #endif
 #if defined(M2_FT_INDEX_PROBE) && !defined(M2_FT_INDEX_MEMO)
 #error "M2_FT_INDEX_PROBE requires M2_FT_INDEX_MEMO"
+#endif
+#if defined(M2_FT_STREAM) && !defined(M2_FT_FILE_CLIENT)
+#error "M2_FT_STREAM requires M2_FT_FILE_CLIENT"
 #endif
 #ifdef M2_FT_DSO_UNLOAD
 #include <sched.h>
@@ -706,6 +712,11 @@ struct m2_x86_transport {
 	int transform_failed;
 	struct m2_outline_receipt outline;
 	struct m2_charmap_page charmap;
+#ifdef M2_FT_STREAM
+	FT_Stream guest_stream;
+	FT_Byte *stream_bytes;
+	FT_ULong stream_size;
+#endif
 #ifdef M2_FT_INDEX_MEMO
 	struct m2_index_memo *index_memo;
 #endif
@@ -728,12 +739,37 @@ struct m2_x86_transport {
 	uint32_t last_status;
 };
 
+#ifdef M2_FT_STREAM
+/* The public stream is readable by clients, but its ownership and expected
+ * backing are kept separately in the private face context. */
+static int m2_ft_valid_stream(const struct m2_x86_transport *ctx)
+{
+	return ctx->face && ctx->face->stream == ctx->guest_stream &&
+		(!ctx->guest_stream || (ctx->guest_stream->base == ctx->stream_bytes &&
+		 ctx->guest_stream->size == ctx->stream_size && !ctx->guest_stream->read &&
+		 !ctx->guest_stream->close));
+}
+
+/* Full publications must clear the producer's private stream pointer. Only
+ * restore the Linux stream after validating the complete published view. */
+static int m2_ft_restore_stream(const struct m2_x86_transport *ctx)
+{
+	if (ctx->face->stream)
+		return 0;
+	((FT_Face)ctx->face)->stream = ctx->guest_stream;
+	return 1;
+}
+#endif
+
 #ifdef M2_FT_DSO_UNLOAD
 static int m2_ft_context_owned(const struct m2_x86_transport *ctx);
 #endif
 
 #ifdef M2_FT_FILE_CLIENT
 static int valid_charmap_identity(const struct m2_x86_transport *ctx);
+#ifdef M2_FT_STREAM
+static int valid_guest_span(const void *output, uint64_t size, int allow_arena);
+#endif
 #ifdef M2_FT_INDEX_CACHE
 static int m2_ft_index_page(struct m2_x86_transport *ctx, FT_Face face,
 			    uint32_t code, FT_UInt *index);
@@ -948,6 +984,12 @@ static FT_Error m2_x86_transport_get_char_index(void *opaque, FT_Face face,
 		return FT_Err_Invalid_Face_Handle;
 #endif
 #ifdef M2_FT_FILE_CLIENT
+#ifdef M2_FT_STREAM
+	if (ctx->public_library && !m2_ft_valid_stream(ctx)) {
+		++ctx->index_errors;
+		return FT_Err_Invalid_Face_Handle;
+	}
+#endif
 	if (ctx->public_library && !valid_charmap_identity(ctx)) {
 #ifdef M2_FT_INDEX_CACHE
 		ctx->charmap.scan_run = 0;
@@ -1046,6 +1088,10 @@ static FT_Error m2_x86_transport_set_size(void *opaque, FT_Face face,
 #ifdef M2_FT_FILE_CLIENT
 	clear_outline_receipt(ctx);
 #endif
+#ifdef M2_FT_STREAM
+	if (!m2_ft_valid_stream(ctx))
+		return FT_Err_Invalid_Face_Handle;
+#endif
 	if (face != ctx->face || face->glyph != ctx->slot || face->size != ctx->size ||
 	    !valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face))
 		return FT_Err_Invalid_Face_Handle;
@@ -1118,6 +1164,10 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 #endif
 #ifdef M2_FT_FILE_CLIENT
 	clear_outline_receipt(ctx);
+#ifdef M2_FT_STREAM
+	if (ctx->public_library && !m2_ft_valid_stream(ctx))
+		return FT_Err_Invalid_Face_Handle;
+#endif
 	if (ctx->public_library && !valid_charmap_identity(ctx))
 		return FT_Err_Invalid_CharMap_Handle;
 	const int outline_only = m2_ft_outline_flags(load_flags);
@@ -1217,6 +1267,10 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 		if ((by_index && ctx->slot->glyph_index != value) ||
 		    ctx->slot->format != FT_GLYPH_FORMAT_OUTLINE)
 			return FT_Err_Invalid_Slot_Handle;
+#ifdef M2_FT_STREAM
+		if (!m2_ft_restore_stream(ctx))
+			return FT_Err_Invalid_Face_Handle;
+#endif
 		((FT_GlyphSlot)ctx->slot)->library = ctx->public_library;
 		FT_Error error = capture_outline_receipt(ctx);
 		if (error)
@@ -1278,6 +1332,10 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	    ctx->size->metrics.x_ppem != ctx->pixel_size ||
 	    ctx->size->metrics.y_ppem != ctx->pixel_size)
 		return FT_Err_Invalid_Slot_Handle;
+#ifdef M2_FT_STREAM
+	if (!m2_ft_restore_stream(ctx))
+		return FT_Err_Invalid_Face_Handle;
+#endif
 	/* The producer clears private pointers. Restore only the guest's
 	 * opaque library identity after validating the complete publication. */
 	if (ctx->public_library)
@@ -1349,6 +1407,10 @@ struct m2_x86_owned_face {
 	uint32_t status;
 	uint32_t refs;
 	int bound;
+#ifdef M2_FT_STREAM
+	/* The transport retains ownership independently of this public record. */
+	FT_StreamRec stream;
+#endif
 #ifdef M2_FT_FILE_CLIENT
 	uint64_t font_bytes;
 	struct m2_sfnt_names names;
@@ -1474,6 +1536,9 @@ static int valid_file_client_face(const struct m2_x86_owned_face *owned)
 	const FT_Face face = owned->binding.face;
 	return face && face == ctx->face && face->glyph == ctx->slot &&
 		face->size == ctx->size && ctx->slot && ctx->slot->face == face &&
+#ifdef M2_FT_STREAM
+		m2_ft_valid_stream(ctx) &&
+#endif
 		ctx->slot->library == ctx->public_library && ctx->size == owned->binding.size &&
 		valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face) &&
 		owned->binding.pixel_size == ctx->pixel_size &&
@@ -1520,6 +1585,9 @@ static int valid_char_index_output(const FT_UInt *index)
 	const uintptr_t address = (uintptr_t)index;
 	if (address % _Alignof(FT_UInt))
 		return 0;
+#ifdef M2_FT_STREAM
+	return valid_guest_span(index, sizeof(*index), 0);
+#else
 	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next) {
 		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next) {
 			const uintptr_t base = (uintptr_t)it->arena;
@@ -1529,6 +1597,7 @@ static int valid_char_index_output(const FT_UInt *index)
 		}
 	}
 	return 1;
+#endif
 }
 
 /* A page covers First, or Next(after) for every after at or above its
@@ -1898,6 +1967,10 @@ static int valid_guest_span(const void *output, uint64_t size, int allow_arena)
 			if (sfnt_spans_overlap(address, size, (uintptr_t)it, sizeof(*it)) ||
 			    (!allow_arena && sfnt_spans_overlap(address, size, (uintptr_t)it->arena,
 							 M2_FREETYPE_ARENA_BYTES)) ||
+#ifdef M2_FT_STREAM
+			    (it->transport.stream_bytes && sfnt_spans_overlap(address, size,
+						 (uintptr_t)it->transport.stream_bytes, it->font_bytes)) ||
+#endif
 			    (r->data && sfnt_spans_overlap(address, size, (uintptr_t)r->data,
 							 r->points_bytes + r->tags_bytes + r->contours_bytes)) ||
 			    (r->face_data && sfnt_spans_overlap(address, size, (uintptr_t)r->face_data, face_bytes)))
@@ -2372,6 +2445,10 @@ FT_Error FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode render_mode)
 	    published_face->family_name != ctx->family || published_face->style_name != ctx->style ||
 	    ctx->size->metrics.x_ppem != ctx->pixel_size || ctx->size->metrics.y_ppem != ctx->pixel_size)
 		return FT_Err_Invalid_Slot_Handle;
+#ifdef M2_FT_STREAM
+	if (!m2_ft_restore_stream(ctx))
+		return FT_Err_Invalid_Face_Handle;
+#endif
 	((FT_GlyphSlot)ctx->slot)->library = ctx->public_library;
 	ctx->meta = meta;
 	return 0;
@@ -2526,6 +2603,9 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 	*link = owned->next;
 #ifdef M2_FT_FILE_CLIENT
 	free_sfnt_names(&owned->names);
+#endif
+#ifdef M2_FT_STREAM
+	free(owned->transport.stream_bytes);
 #endif
 	if (munmap(owned->arena, M2_FREETYPE_ARENA_BYTES) && !error)
 		error = FT_Err_Invalid_Argument;
@@ -2766,10 +2846,66 @@ FT_Error m2_ft_open_snapshot(FT_Library library, const FT_Byte *font,
 	return 0;
 }
 
+#ifdef M2_FT_STREAM
+/* Transfer a caller-owned malloc buffer only after validating the live face.
+ * On error the caller retains it. The producer already holds its snapshot. */
+__attribute__((visibility("hidden")))
+FT_Error m2_ft_attach_file_stream(FT_Face face, FT_Byte *bytes, FT_Long length)
+{
+	struct m2_x86_library *lib = NULL;
+	struct m2_x86_owned_face *owned = find_bound_face(face, &lib);
+	if (!owned || !valid_file_client_face(owned) ||
+	    !valid_charmap_identity(&owned->transport))
+		return FT_Err_Invalid_Face_Handle;
+#ifdef M2_FT_DSO_UNLOAD
+	if (lib->owner_pid != getpid())
+		return FT_Err_Invalid_Face_Handle;
+#endif
+	struct m2_x86_transport *ctx = &owned->transport;
+	if (!bytes || length <= 0 || (uint64_t)length != owned->font_bytes ||
+	    ctx->stream_bytes || ctx->guest_stream || face->stream)
+		return FT_Err_Invalid_Argument;
+	owned->stream = (FT_StreamRec){ .base = bytes, .size = (FT_ULong)length };
+	ctx->stream_bytes = bytes;
+	ctx->stream_size = (FT_ULong)length;
+	ctx->guest_stream = &owned->stream;
+	face->stream = ctx->guest_stream;
+	return 0;
+}
+#endif
+
 FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 			    FT_Long font_size, FT_Long face_index, FT_Face *face)
 {
+#ifdef M2_FT_STREAM
+	if (!face)
+		return FT_Err_Invalid_Argument;
+	*face = NULL;
+	if (!find_library(library))
+		return FT_Err_Invalid_Library_Handle;
+	if (!font || font_size <= 0 || (FT_ULong)font_size > 1048576u ||
+	    face_index < 0 || face_index > 0xffffL)
+		return FT_Err_Invalid_Argument;
+	/* Memory faces retain a private copy, independent of the caller's bytes. */
+	FT_Byte *copy = malloc((size_t)font_size);
+	if (!copy)
+		return FT_Err_Out_Of_Memory;
+	memcpy(copy, font, (size_t)font_size);
+	FT_Face opened = NULL;
+	FT_Error error = m2_ft_open_snapshot(library, copy, font_size, face_index, &opened);
+	if (!error) {
+		error = m2_ft_attach_file_stream(opened, copy, font_size);
+		if (error)
+			(void)FT_Done_Face(opened);
+	}
+	if (error)
+		free(copy);
+	else
+		*face = opened;
+	return error;
+#else
 	return m2_ft_open_snapshot(library, font, font_size, face_index, face);
+#endif
 }
 #endif
 

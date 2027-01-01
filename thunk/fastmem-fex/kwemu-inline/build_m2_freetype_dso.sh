@@ -80,19 +80,24 @@ if [[ ${KWFEX_BUILD_INDEX_CACHE:-0} == 1 ]]; then
   build_thunk "$out/memo" -DM2_FT_INDEX_CACHE=1 -DM2_FT_INDEX_MEMO=1
   build_thunk "$out/probe" -DM2_FT_INDEX_CACHE=1 -DM2_FT_INDEX_MEMO=1 -DM2_FT_INDEX_PROBE=1
   thunk_dirs+=("$out/paged" "$out/memo" "$out/probe")
-  for ((i = 0; i < ${#thunk_dirs[@]}; ++i)); do
-    for ((j = i + 1; j < ${#thunk_dirs[@]}; ++j)); do
-      left=${thunk_dirs[i]}/libfreetype.so.6
-      right=${thunk_dirs[j]}/libfreetype.so.6
-      if cmp -s "$left" "$right"; then
-        echo "identical thunk DSOs: $left and $right" >&2; exit 1
-      else
-        rc=$?
-        (( rc == 1 )) || { echo "cannot compare thunk DSOs: $left and $right" >&2; exit 1; }
-      fi
-    done
-  done
 fi
+if [[ ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
+  build_thunk "$out/stream" -DM2_FT_STREAM=1
+  thunk_dirs+=("$out/stream")
+fi
+# Compare every enabled variant, including stream when index variants are off.
+for ((i = 0; i < ${#thunk_dirs[@]}; ++i)); do
+  for ((j = i + 1; j < ${#thunk_dirs[@]}; ++j)); do
+    left=${thunk_dirs[i]}/libfreetype.so.6
+    right=${thunk_dirs[j]}/libfreetype.so.6
+    if cmp -s "$left" "$right"; then
+      echo "identical thunk DSOs: $left and $right" >&2; exit 1
+    else
+      rc=$?
+      (( rc == 1 )) || { echo "cannot compare thunk DSOs: $left and $right" >&2; exit 1; }
+    fi
+  done
+done
 
 check_elf() {
   local file=$1 header
@@ -171,4 +176,7 @@ if [[ ${KWFEX_BUILD_INDEX_CACHE:-0} == 1 ]]; then
   echo "M2_FT_DSO_PAGED=PASS out=$out paged=paged/libfreetype.so.6"
   echo "M2_FT_DSO_MEMO=PASS out=$out memo=memo/libfreetype.so.6"
   echo "M2_FT_DSO_PROBE=PASS out=$out probe=probe/libfreetype.so.6"
+fi
+if [[ ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
+  echo "M2_FT_DSO_STREAM=PASS out=$out stream=stream/libfreetype.so.6"
 fi

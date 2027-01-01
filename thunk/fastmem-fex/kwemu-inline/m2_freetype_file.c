@@ -20,6 +20,11 @@
 extern FT_Error m2_ft_open_snapshot(FT_Library library, const FT_Byte *bytes,
 				    FT_Long length, FT_Long face_index,
 				    FT_Face *face);
+#ifdef M2_FT_STREAM
+/* On success the face owns bytes; on failure the caller still owns them. */
+extern __attribute__((visibility("hidden"))) FT_Error
+m2_ft_attach_file_stream(FT_Face face, FT_Byte *bytes, FT_Long length);
+#endif
 
 FT_Error FT_New_Face(FT_Library library, const char *path, FT_Long face_index,
 		     FT_Face *face)
@@ -73,8 +78,20 @@ FT_Error FT_New_Face(FT_Library library, const char *path, FT_Long face_index,
 	FT_Face opened = NULL;
 	FT_Error error = m2_ft_open_snapshot(library, bytes, (FT_Long)length,
 					    face_index, &opened);
+#ifdef M2_FT_STREAM
+	if (!error) {
+		error = m2_ft_attach_file_stream(opened, bytes, (FT_Long)length);
+		if (!error) {
+			*face = opened;
+			return 0;
+		}
+		(void)FT_Done_Face(opened);
+	}
+	free(bytes);
+#else
 	free(bytes);
 	if (!error)
 		*face = opened;
+#endif
 	return error;
 }

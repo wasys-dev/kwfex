@@ -423,7 +423,8 @@ jobs:
           # One executable linked to stock FreeType. Only the SONAME provider
           # changes between these two otherwise identical Linux images.
           dso="$RUNNER_TEMP/ft-dso"
-          KWFEX_BUILD_INDEX_CACHE=1 bash "$ft_dir/build_m2_freetype_dso.sh" "$ft_root" "$RUNNER_TEMP/m2-ft-config" \
+          KWFEX_BUILD_INDEX_CACHE=1 KWFEX_BUILD_FT_STREAM=1 \
+            bash "$ft_dir/build_m2_freetype_dso.sh" "$ft_root" "$RUNNER_TEMP/m2-ft-config" \
             vendor/pr96/thunk/fastmem-fex/mm "$dso"
           "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
             -c "$ft_dir/m2_freetype_cmap_client.c" -o "$RUNNER_TEMP/cmap_client.o"
@@ -433,7 +434,7 @@ jobs:
           readelf -l "$dso/runtime/init" | grep -F '/lib64/ld-linux-x86-64.so.2'
           install -m644 "$font_ttf" "$dso/runtime/DejaVuSans.ttf"
           mkdir -p "$dso/runtime/dev"
-          sha256sum "$dso"/{stock,thunk,paged,memo,probe}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
+          sha256sum "$dso"/{stock,thunk,paged,memo,probe,stream}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
             > results/ft-dso-inputs.txt
           package_ft_pair() {
             local label=$1 arm
@@ -441,6 +442,7 @@ jobs:
             if [[ "$label" == index ]]; then providers=(stock paged memo probe); fi
             (cd "$dso/runtime" && sha256sum init DejaVuSans.ttf) > "results/ft-$label-elf.txt"
             if [[ "$label" == collection ]]; then
+              providers+=(stream)
               (cd "$dso/runtime" && sha256sum Faces.ttc) >> "results/ft-$label-elf.txt"
             fi
             for arm in "${providers[@]}"; do
@@ -1223,6 +1225,7 @@ jobs:
           for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk collection-stock collection-thunk scopes-stock scopes-thunk; do
             boot_ft "$stem"
           done
+          boot_ft collection-stream
           for provider in stock paged memo probe; do
             boot_ft "index-$provider"
           done
