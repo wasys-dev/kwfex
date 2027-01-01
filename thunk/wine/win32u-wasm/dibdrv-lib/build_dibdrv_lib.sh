@@ -39,7 +39,7 @@ changed = False
 slist_anchor = "NTSYSAPI PSLIST_ENTRY WINAPI RtlFirstEntrySList"
 if slist_anchor in text and "/* WASYS_WASM32_SLIST */" not in text:
     slist_block = (
-        "#if defined(__wasm32__) || defined(__wasm64__) /* WASYS_WASM32_SLIST */\n"
+        "#if defined(__wasm32__) && !defined(_WIN64) /* WASYS_WASM32_SLIST */\n"
         "#ifndef _SLIST_HEADER_\n"
         "#define _SLIST_HEADER_\n"
         "typedef struct _SLIST_ENTRY { struct _SLIST_ENTRY *Next; } SLIST_ENTRY, *PSLIST_ENTRY;\n"
@@ -55,20 +55,21 @@ if slist_anchor in text and "/* WASYS_WASM32_SLIST */" not in text:
 
 needle = "#error You need to define a CONTEXT for your CPU"
 if "/* WASYS_WASM32_CONTEXT */" not in text and needle in text:
-    idx = text.index(needle)
-    else_idx = text.rfind("#else", 0, idx)
-    if else_idx == -1:
-        raise SystemExit("could not locate #else before CONTEXT #error in winnt.h")
     block = (
-        "#elif defined(__wasm32__) || defined(__wasm64__) /* WASYS_WASM32_CONTEXT */\n"
+        "#if defined(__wasm32__) || defined(__wasm64__) /* WASYS_WASM32_CONTEXT */\n"
+        "#ifndef CONTEXT_FULL\n"
         "#define CONTEXT_CONTROL    0x00000001\n"
         "#define CONTEXT_INTEGER    0x00000002\n"
         "#define CONTEXT_FULL       (CONTEXT_CONTROL | CONTEXT_INTEGER)\n"
         "typedef struct _CONTEXT { DWORD ContextFlags; } CONTEXT, *PCONTEXT;\n"
         "static inline PVOID GetCurrentFiber(void) { return NULL; }\n"
         "static inline PVOID GetFiberData(void) { return NULL; }\n"
+        "#endif\n"
+        "#else\n"
+        "#error You need to define a CONTEXT for your CPU\n"
+        "#endif"
     )
-    text = text[:else_idx] + block + text[else_idx:]
+    text = text.replace(needle, block, 1)
     changed = True
 
 if changed:
