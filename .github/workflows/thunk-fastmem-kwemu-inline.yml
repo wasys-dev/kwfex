@@ -576,7 +576,7 @@ jobs:
           ' > "$RUNNER_TEMP/init-m2-freetype-single.cpio")
           # Use the same timed consumer, font, FT modules and build options in all three arms.
           cc=(gcc -O2 -fno-pie -I vendor/pr96/thunk/fastmem-fex/mm
-              -I "$z3_examples/ft_real_config" -I "$ft_root/include")
+              -I "$RUNNER_TEMP/m2-ft-config" -I "$ft_root/include")
           "${cc[@]}" -Wall -Wextra -Werror -c "$ft_dir/m2_freetype_load_bench.c" -o "$RUNNER_TEMP/bench.o"
           for image in stock live single; do
             if [[ "$image" == stock ]]; then
