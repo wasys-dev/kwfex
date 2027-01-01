@@ -804,6 +804,48 @@ static inline int32_t write_pub_slot_bitmap(uint64_t slot_update_va, const FT_Gl
 }
 #endif
 
+/* Set the size of an already published full view. This operation never loads
+ * or renders a glyph and never changes the arena plan or the public slot. */
+extern "C" int32_t m2r_set_pixel_sizes(
+    uint64_t face_handle, uint32_t pixel_size, uint64_t arena_va, uint32_t arena_cap) {
+#if defined(__wasm64__)
+  static_assert(sizeof(void *) == 8u && sizeof(long) == 8u, "LP64 FreeType view required");
+  ft_face_call_guard guard;
+  if (!guard.acquired) {
+    /* A callback can invalidate an in-flight operation's size and pending
+     * state. The caller's generation check prevents it from being restored. */
+    m2r_invalidate_pending_glyphs();
+    return -KWFEX_GVA_ST_PROT;
+  }
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  fw->pending.valid = false;
+  ft_size_result_guard size_guard(fw);
+  if (!pixel_size || pixel_size > 65535u) return -KWFEX_GVA_ST_PROT;
+  const ft_lmm_arena_ctx_t *view = get_pub_view(fw, arena_va, arena_cap);
+  if (!view) return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
+  /* A cache hit still needs current write permission for this exact record.
+   * Check before changing FreeType's private size. */
+  int32_t rc = kwfex_raw_preflight_write_span(view->pub_size_va, sizeof(FT_SizeRec));
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  const FT_Error error = pub_set_size(fw, pixel_size);
+  if (error != 0) return -40 - static_cast<int32_t>(error);
+  if (!size_matches(fw, pixel_size) || generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  rc = write_pub_size(view->pub_size_va, view->pub_face_va, fw->face);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  size_guard.commit();
+  return 0;
+#else
+  (void)face_handle; (void)pixel_size; (void)arena_va; (void)arena_cap;
+  return -KWFEX_GVA_ST_UNMAPPED;
+#endif
+}
+
 extern "C" int32_t m2r_load_char_publish(
     uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap, uint64_t out_slot_va_slot) {

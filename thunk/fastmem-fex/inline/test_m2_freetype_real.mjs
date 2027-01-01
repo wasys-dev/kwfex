@@ -975,6 +975,13 @@ if (w64Path) {
     ok(w64Ex.m2r_new_memory_face(VA_C + 160n, 1n, VA_OTHER, 65536, VA_C + 320n, VA_C + 328n) === 0,
       "wasm64 second size face open");
     const otherH = Buffer.from(readFn(VA_C + 320n, 8)).readBigUInt64LE(0);
+    ok(typeof w64Ex.m2r_set_pixel_sizes === "function", "wasm64 size setter exported");
+    const unopenedCalls = [0, 1, 2].map(k => w64Ex.m2r_glyph_call_count(k));
+    const unopenedWrites = w64Writes, unopenedUsed = w64Ex.m2r_lmm_arena_used();
+    ok(w64Ex.m2r_set_pixel_sizes(otherH, oracle.pixel_size, VA_OTHER, 65536) === -2 &&
+       [0, 1, 2].every(k => w64Ex.m2r_glyph_call_count(k) === unopenedCalls[k]) &&
+       w64Writes === unopenedWrites && w64Ex.m2r_lmm_arena_used() === unopenedUsed,
+      "wasm64 size setter requires a published full face");
     ok(w64Ex.m2r_publish_full_x86_slot(otherH, oracle.alternate_pixel_size, 65, VA_OTHER, 65536,
       VA_C + 336n, VA_C + 344n) === 0, "wasm64 second size published");
     const otherFace = Buffer.from(readFn(VA_C + 336n, 8)).readBigUInt64LE(0);
@@ -1045,6 +1052,79 @@ if (w64Path) {
     ok(publishOther(32) === 0 && otherCalls().every((n, i) => n - otherCallsBefore[i] === 1),
       "wasm64 failed publication forgets the size cache");
     checkOther(32);
+
+    /* The standalone setter changes only the existing public size. The old
+     * glyph, bitmap and face remain readable and byte-identical. */
+    const oldFace = Buffer.from(readFn(otherFace, abi.sizeof_FT_FaceRec));
+    const oldSlot = Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec));
+    const oldBmp = readSlotBmp(otherSlot);
+    const oldPixels = Buffer.from(readFn(oldBmp.buffer, oldBmp.rows * Math.abs(oldBmp.pitch)));
+    ok(otherSize >= VA_OTHER && otherSize + BigInt(abi.sizeof_FT_SizeRec) <= VA_OTHER + 65536n,
+      "wasm64 setter size is within the published arena");
+    const oldArena = Buffer.from(readFn(VA_OTHER, 65536));
+    const sizeOffset = Number(otherSize - VA_OTHER), sizeEnd = sizeOffset + abi.sizeof_FT_SizeRec;
+    const setterUsed = w64Ex.m2r_lmm_arena_used(), setterAllocs = w64Ex.m2r_lmm_alloc_count();
+    const setOther = (px, arena = VA_OTHER, cap = 65536) =>
+      w64Ex.m2r_set_pixel_sizes(otherH, px, arena, cap);
+    const checkOldGlyph = () => {
+      const arena = Buffer.from(readFn(VA_OTHER, 65536));
+      ok(Buffer.from(readFn(otherFace, abi.sizeof_FT_FaceRec)).equals(oldFace) &&
+         Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(oldSlot) &&
+         Buffer.from(readFn(oldBmp.buffer, oldPixels.length)).equals(oldPixels) &&
+         arena.subarray(0, sizeOffset).equals(oldArena.subarray(0, sizeOffset)) &&
+         arena.subarray(sizeEnd).equals(oldArena.subarray(sizeEnd)) &&
+         w64Ex.m2r_lmm_arena_used() === setterUsed && w64Ex.m2r_lmm_alloc_count() === setterAllocs,
+        "wasm64 size setter changes only the existing size record");
+    };
+    for (const [px, expected, sizeCalls] of [
+      [oracle.alternate_pixel_size, oracle.alternate_size_metrics, 1],
+      [oracle.pixel_size, oracle.size_metrics, 1],
+      [oracle.pixel_size, oracle.size_metrics, 0],
+    ]) {
+      const before = otherCalls();
+      ok(setOther(px) === 0 && otherCalls().every((n, i) => n - before[i] === [sizeCalls, 0, 0][i]),
+        `wasm64 setter ${px}px does not load or render`);
+      ok(verifyFullSize(readFn, oracle, otherFace, expected, `wasm64 setter ${px}px`) === otherSize,
+        "wasm64 setter immediately updates the existing size");
+      checkOldGlyph();
+    }
+    for (const px of [1, 65535, oracle.pixel_size]) {
+      const before = otherCalls();
+      ok(setOther(px) === 0 && otherCalls().every((n, i) => n - before[i] === [1, 0, 0][i]),
+        `wasm64 setter accepts ${px}px without loading or rendering`);
+      const size = Buffer.from(readFn(otherSize, abi.sizeof_FT_SizeRec));
+      ok(["x_ppem", "y_ppem"].every(k => size.readUInt16LE(abi.off_size_metrics + abi["off_size_" + k]) === px),
+        `wasm64 setter publishes ${px}px immediately`);
+      checkOldGlyph();
+    }
+    const savedSize = Buffer.from(readFn(otherSize, abi.sizeof_FT_SizeRec));
+    for (const [px, arena, cap] of [
+      [0, VA_OTHER, 65536], [65536, VA_OTHER, 65536],
+      [24, VA_OTHER, 65535], [24, VA_OTHER + 16n, 65520], [24, VA_SEQ, SEQ_CAP],
+    ]) {
+      const before = otherCalls(), writes = w64Writes;
+      ok(setOther(px, arena, cap) === -2 && w64Writes === writes &&
+         otherCalls().every((n, i) => n === before[i]) &&
+         Buffer.from(readFn(otherSize, abi.sizeof_FT_SizeRec)).equals(savedSize),
+        "wasm64 setter rejects invalid ppem or arena without writes");
+      checkOldGlyph();
+    }
+    const beforeProtected = otherCalls(), writesBeforeProtected = w64Writes;
+    roPages.add(otherSize & ~PAGE_MASK);
+    ok(setOther(oracle.alternate_pixel_size) === -5 && w64Writes === writesBeforeProtected &&
+       otherCalls().every((n, i) => n === beforeProtected[i]) &&
+       Buffer.from(readFn(otherSize, abi.sizeof_FT_SizeRec)).equals(savedSize),
+      "wasm64 setter rejects protected size before mutation");
+    roPages.delete(otherSize & ~PAGE_MASK);
+    checkOldGlyph();
+    for (const [px, expected] of [[oracle.alternate_pixel_size, oracle.alternate_size_metrics],
+                                  [oracle.pixel_size, oracle.size_metrics]]) {
+      const before = otherCalls();
+      ok(setOther(px) === 0 && otherCalls().every((n, i) => n - before[i] === [1, 0, 0][i]) &&
+         verifyFullSize(readFn, oracle, otherFace, expected, `wasm64 setter retry ${px}px`) === otherSize,
+        "wasm64 setter recovers after unprotect without loading or rendering");
+      checkOldGlyph();
+    }
     ok(w64Ex.m2r_done_face(otherH) === 0, "wasm64 second size face close");
     /* Both update paths must recheck the size and publish the current scale.
      * A protected size must reject before touching the slot or cursor. */

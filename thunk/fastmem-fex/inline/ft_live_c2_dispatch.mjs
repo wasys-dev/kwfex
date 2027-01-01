@@ -31,6 +31,7 @@ export const KWFEX_FT_OP = Object.freeze({
   RENDER_GLYPH_PUBLISH: 4,
   PUBLISH_FULL_X86_SLOT: 5,
   DONE_FACE: 6,
+  SET_PIXEL_SIZES: 7,
 });
 
 export function parseKft1Request(buf) {
@@ -44,7 +45,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 6) {
+  if (op < 1 || op > 7) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   return {
@@ -110,6 +111,11 @@ export function createFtLiveDispatch(exports) {
           break;
         case KWFEX_FT_OP.DONE_FACE:
           rc = exports.m2r_done_face(p.faceHandle);
+          break;
+        case KWFEX_FT_OP.SET_PIXEL_SIZES:
+          /* LP64 only: update the existing full view's size record. No glyph
+           * is loaded or rendered, and the exact arena must already exist. */
+          rc = exports.m2r_set_pixel_sizes(p.faceHandle, p.pixelSize, p.arenaVa, p.arenaCap);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;
