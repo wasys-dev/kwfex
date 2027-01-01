@@ -1709,9 +1709,9 @@ jobs:
       C1_UP_RUN: '53123786257'
       C1_UP_REF: 'a5491a86b4066c7083cbf98b54ba2f49d529a4ef'
       C1_UP_SHA: 'b19148135c908400085a16a8b8329113faca8c99c9c4afa6f45235ce1d12a505'
-      C1_ROWS_RUN: '53133841461'
-      C1_ROWS_REF: 'ee28ab05f67abc071c159d2b4e5643782dabeffc'
-      C1_ROWS_SHA: 'b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23'
+      C1_ROWS_RUN: '53139316610'
+      C1_ROWS_REF: '99ccb416616e576a923ab77d8286f92e53be49f2'
+      C1_ROWS_SHA: '28ce2c7eeac78215cd8dfd647faf8157c8eb3e96d64658871193bae1f8b43456'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1979,24 +1979,26 @@ jobs:
             .options.emitWriteProbeImport == true and .addedImport.name == "check_write"
           ' inputs/c1-up/wine-m1-vtable-live-manifest.json >/dev/null
           test "$C1_ROWS_SHA" != "$C1_UP_SHA"
-          echo "$C1_ROWS_SHA  inputs/c1-rows/wine-m1-vtable-auto-simd-up64-wp.wasm" | sha256sum -c -
-          jq -e --arg ref "$C1_ROWS_REF" --arg digest "$C1_ROWS_SHA" '
+          echo "$C1_ROWS_SHA  inputs/c1-rows/wine-m1-vtable-auto-simd-up64-wp-rows.wasm" | sha256sum -c -
+          jq -e --arg ref "$C1_ROWS_REF" --arg digest "$C1_ROWS_SHA" --arg up "$C1_UP_SHA" '
             .c1CheckoutCommit == $ref and .modules.up64.sha256 == $digest and
-            .preflightProfile == "up-fault-unwind" and .options.emitWriteProbeImport == true
-          ' inputs/c1-rows/wine-m1-vtable-live-manifest.json >/dev/null
+            .schema == "kwfex.c1.wine-m1-vtable-live-rows.v1" and .modules.up64.baselineSha256 == $up and
+            .preflightProfile == "up-fault-unwind-rows" and .options.emitWriteProbeImport == true
+          ' inputs/c1-rows/wine-m1-vtable-live-rows-manifest.json >/dev/null
           # Reverse the two probe arms from the first experiment. Repeat the
           # same PE in each boot; keep the first-run and later samples separate.
           for variant in directional rows up; do
             module_dir="$C1_DIR_DIR"
+            module_name=wine-m1-vtable-auto-simd-up64-wp.wasm
             repeats=1
             if [ "$variant" != directional ]; then repeats=4; fi
             if [ "$variant" = up ]; then module_dir=inputs/c1-up; fi
-            if [ "$variant" = rows ]; then module_dir=inputs/c1-rows; fi
+            if [ "$variant" = rows ]; then module_dir=inputs/c1-rows; module_name=wine-m1-vtable-auto-simd-up64-wp-rows.wasm; fi
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
             KWFEX_WINE_VTABLE_ARM="upstream_c1" \
             KWFEX_WINE_PROFILE="up64" \
             KWFEX_WINE_C1_DIR="$PWD/$module_dir" \
-            KWFEX_WINE_C1_WASM="wine-m1-vtable-auto-simd-up64-wp.wasm" \
+            KWFEX_WINE_C1_WASM="$module_name" \
             node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
               --arm "v_m1_upstream_c1_$variant" \
               --repeat-pe "$repeats" \
