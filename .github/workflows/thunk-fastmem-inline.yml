@@ -942,6 +942,39 @@ jobs:
             --report out/m3-zlib-real-report.json | tee out/m3-zlib-real-summary.txt
           cat out/m3-zlib-real-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
+          # M3 Live ABI 10 Linux x86-64 zlib 1.3.1 readiness bundle (KZL1/128B)
+          clang -static -std=c11 -O2 -Wall -Wextra -Werror \
+            thunk/fastmem-fex/inline/examples/zlib_live_x86_probe.c \
+            -o out/zlib_live_x86_probe_static
+          file out/zlib_live_x86_probe_static | grep -q 'statically linked'
+          ./out/zlib_live_x86_probe_static --selftest-abi > out/zlib_live_x86_probe_abi.json
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            import { DEFAULT_TLB_LAYOUT, emitGuestVAVariants } from "./thunk/fastmem-fex/inline/guestva_inline_emitter.mjs";
+            const raw = readFileSync("out/m3_zlib_real_w32.wasm");
+            const up64 = emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT }, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 }).d.wasm;
+            const up32 = emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 }).d.wasm;
+            writeFileSync("out/m3_zlib_real_w32_up64.wasm", up64);
+            writeFileSync("out/m3_zlib_real_w32_up32.wasm", up32);
+          '
+          wasm-validate --enable-memory64 --enable-multi-memory out/m3_zlib_real_w32_up64.wasm
+          wasm-validate --enable-multi-memory out/m3_zlib_real_w32_up32.wasm
+          node --check thunk/fastmem-fex/inline/zlib_live_c2_dispatch.mjs
+          node thunk/fastmem-fex/inline/zlib_live_c2_dispatch.mjs --selftest \
+            --w64 out/m3_zlib_real_w64.wasm \
+            --w32-up64 out/m3_zlib_real_w32_up64.wasm \
+            --probe-abi out/zlib_live_x86_probe_abi.json \
+            --font "$FONT_TTF" \
+            --report out/m3-zlib-live-dispatch-report.json | tee out/m3-zlib-live-dispatch-summary.txt
+          cat out/m3-zlib-live-dispatch-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p out/m3-zlib-live-bundle
+          cp out/m3_zlib_real_w32_up64.wasm out/m3_zlib_real_w32_up32.wasm out/m3_zlib_real_w64.wasm \
+             out/zlib_live_x86_probe_static out/zlib_live_x86_probe_abi.json \
+             thunk/fastmem-fex/inline/zlib_live_c2_dispatch.mjs \
+             out/m3-zlib-real-report.json out/m3-zlib-live-dispatch-report.json \
+             out/m3-zlib-live-bundle/
+          (cd out/m3-zlib-live-bundle && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+
           # Milestone M3.2: Multi-library composition INSIDE ONE Wasm module:
           # Real unmodified upstream libpng 1.6.44 linked directly against real zlib 1.3.1!
           mkdir -p out/png-src out/png_shim out/png_w32 out/png_w64
@@ -1903,4 +1936,11 @@ jobs:
         with:
           name: kwfex-z3-m2-freetype-live-bundle-${{ github.sha }}
           path: out/m2-ft-live-bundle/
+          retention-days: 14
+
+      - name: Upload M3 real zlib 1.3.1 live ABI 10 readiness bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-z3-m3-zlib-live-bundle-${{ github.sha }}
+          path: out/m3-zlib-live-bundle/
           retention-days: 14

@@ -79,6 +79,8 @@ extern "C" int32_t m3zr_deflate_chunk(uint64_t packed_args_va) {
   z_stream *zs = static_cast<z_stream *>(kwfex_tg_handle_resolve(&g_zr_handles, args.state_handle, 10u));
   if (!zs || pub.state != args.state_handle) return -KWFEX_GVA_ST_PROT;
   if (args.src_len > KWFEX_ZR_BUF_CAP || args.dst_cap > KWFEX_ZR_BUF_CAP) return -KWFEX_GVA_ST_OVERFLOW;
+  /* Whole-request atomic pre-write preflight on z_stream BEFORE mutating dst_out! */
+  if ((rc = kwfex_raw_preflight_write_span(args.strm.data, sizeof(pub))) != 0) return rc;
   const uint32_t in_len = static_cast<uint32_t>(args.src_len);
   const uint32_t out_cap = static_cast<uint32_t>(args.dst_cap);
   if (in_len > 0u) {
@@ -153,6 +155,8 @@ extern "C" int32_t m3zr_inflate_chunk(uint64_t packed_args_va) {
   z_stream *zs = static_cast<z_stream *>(kwfex_tg_handle_resolve(&g_zr_handles, args.state_handle, 11u));
   if (!zs || pub.state != args.state_handle) return -KWFEX_GVA_ST_PROT;
   if (args.src_len > KWFEX_ZR_BUF_CAP || args.dst_cap > KWFEX_ZR_BUF_CAP) return -KWFEX_GVA_ST_OVERFLOW;
+  /* Whole-request atomic pre-write preflight on z_stream BEFORE mutating dst_out! */
+  if ((rc = kwfex_raw_preflight_write_span(args.strm.data, sizeof(pub))) != 0) return rc;
   const uint32_t in_len = static_cast<uint32_t>(args.src_len);
   const uint32_t out_cap = static_cast<uint32_t>(args.dst_cap);
   if (in_len > 0u) {

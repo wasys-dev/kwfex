@@ -326,10 +326,23 @@ extern "C" int32_t m2r_new_memory_face(
   if ((rc = kwfex_tg_read_struct_checked(args.retained_font.data, &rb, sizeof(rb))) != 0) return rc;
   if (rb.size == 0u || rb.size > KWFEX_FT_MAX_FONT_BYTES) return -KWFEX_GVA_ST_OVERFLOW;
 
-  /* Read real TrueType font bytes from Linux-MM GuestVA via validated page-slices. */
-  if ((rc = kwfex_tg_read_struct_checked(
-          rb.base.data, g_font_buf, static_cast<int32_t>(rb.size))) != 0) {
-    return rc;
+  /* Read real TrueType font bytes from Linux-MM GuestVA using multi-page
+   * span-batched reads (up to 16 pages = 64 KiB per page_slice_read_span call,
+   * cutting cold host crossings ~10-15x vs 4 KiB loops on contiguous PFNs!). */
+  if ((rc = kwfex_raw_preflight_read_span(rb.base.data, rb.size)) != 0) return rc;
+  {
+    const uint32_t total = static_cast<uint32_t>(rb.size);
+    uint32_t pos = 0u;
+    uint64_t off = 0u;
+    while (pos < total) {
+      const uint32_t rem = total - pos;
+      const int32_t req = static_cast<int32_t>(rem > 65536u ? 65536u : rem);
+      const int32_t n = kwfex_raw_page_slice_read_span(
+          rb.base.data + static_cast<uint64_t>(pos), req, &off);
+      if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
+      kwfex_back_copy_b2p(g_font_buf + pos, off, n);
+      pos += static_cast<uint32_t>(n);
+    }
   }
 
   FT_Face face = nullptr;

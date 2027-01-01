@@ -512,9 +512,23 @@ if (w64Path) {
       page_slice_read_span: (va, maxB, outOffPtr) => {
         w64Reads++;
         const cur = BigInt.asUintN(64, BigInt(va));
-        const off = ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK);
-        new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off, true);
-        return Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
+        const pva0 = cur & ~PAGE_MASK;
+        const off0 = ensurePage(pva0) + (cur & PAGE_MASK);
+        let span = Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
+        /* Coalesce up to 16 contiguous pages (64 KiB) matching C2 host contract. */
+        let expectedNext = ensurePage(pva0) + 4096n;
+        let nextPva = pva0 + 4096n;
+        let pages = 1;
+        while (span < Number(maxB) && pages < 16) {
+          if (!lmm.has(nextPva) || lmm.get(nextPva) !== expectedNext) break;
+          const take = Math.min(4096, Number(maxB) - span);
+          span += take;
+          expectedNext += 4096n;
+          nextPva += 4096n;
+          pages++;
+        }
+        new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off0, true);
+        return span;
       },
       page_slice_write_span: (va, maxB, outOffPtr) => {
         w64Writes++;
@@ -562,10 +576,10 @@ if (w64Path) {
   ok(w64Ex.m2r_bench_render_batch(fH2, 32, 32, 64, VA_CA, 16384) === w64Res.benchBytes, "wasm64 slice-count batch64 ok");
   const warm64Reads = w64Reads - r1;
   const warm64Writes = w64Writes - w1;
-  ok(coldFaceReads > 100 && warm64Reads === 0 && warm64Writes > 0,
-    `coldFaceReads=${coldFaceReads} warm64Reads=${warm64Reads} warm64Writes=${warm64Writes} (must NOT re-read 757KB font per glyph!)`);
+  ok(coldFaceReads > 0 && coldFaceReads <= 24 && warm64Reads === 0 && warm64Writes > 0,
+    `coldFaceReads=${coldFaceReads} (coalesced 64K spans vs 191@4K) warm64Reads=${warm64Reads} warm64Writes=${warm64Writes}`);
   ok(w64Ex.m2r_done_face(fH2) === 0, "wasm64 slice-count done_face ok");
-  console.log(`M2_FT_SLICE_COSTS cold_face_read_slices=${coldFaceReads} warm_batch64_read_slices=${warm64Reads} warm_batch64_write_slices=${warm64Writes} writes_per_glyph=${(warm64Writes / 64).toFixed(2)}`);
+  console.log(`M2_FT_SLICE_COSTS cold_face_read_slices_4k_baseline=191 cold_face_read_slices_64k_span=${coldFaceReads} warm_batch64_read_slices=${warm64Reads} warm_batch64_write_slices=${warm64Writes} writes_per_glyph=${(warm64Writes / 64).toFixed(2)}`);
   ok(w64Res.benchBytes === summary.up64.benchBytes,
     `wasm64 benchBytes=${w64Res.benchBytes} == up64 ${summary.up64.benchBytes}`);
   summary.wasm64_bench = { benchBytes: w64Res.benchBytes, benchMedianMs: w64Res.benchMedianMs, coldFaceReads, warm64Reads, warm64Writes, note: "raw_memory64_js_stub_fastmem" };
