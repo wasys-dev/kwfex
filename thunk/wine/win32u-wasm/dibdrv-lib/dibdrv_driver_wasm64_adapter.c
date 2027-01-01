@@ -566,6 +566,22 @@ static int32_t  g_lmm_fault = 0;
 static uint32_t g_lmm_commits = 0u;
 static int32_t  g_lmm_step = 0;
 
+/* Optional metadata-only capture. The wire records contain no pixel bytes:
+ * each is a KPF1 header followed by space for 256 RECTs. rects_va stays zero;
+ * the consumer supplies the local RECTs separately. A negative slot means
+ * normal synchronous import dispatch. No import is made while capturing. */
+typedef struct {
+  kwfex_dibdrv_prim_req_v1 req;
+  RECT rects[256];
+} drv_capture_record_v1;
+_Static_assert(sizeof(RECT) == 16u, "capture RECT must be 16 bytes");
+_Static_assert(offsetof(drv_capture_record_v1, rects) == 192u, "capture RECT offset");
+_Static_assert(sizeof(drv_capture_record_v1) == 4288u, "capture record size");
+static _Alignas(16) kwfex_dibdrv_drv_req_v1 g_capture_inputs[2];
+static _Alignas(16) drv_capture_record_v1 g_capture_outputs[2];
+static int g_capture_slot = -1;
+static int g_capture_emitted;
+
 static void lmm_fill_base_req(kwfex_dibdrv_prim_req_v1 *q, uint32_t op, const dib_info *dst, const dib_info *src) {
   memset(q, 0, sizeof(*q));
   q->magic = KWFEX_DIBDRV_PRIM_MAGIC;
@@ -590,6 +606,21 @@ static void lmm_fill_base_req(kwfex_dibdrv_prim_req_v1 *q, uint32_t op, const di
 
 static void lmm_submit_batch(kwfex_dibdrv_prim_req_v1 *q, const RECT *rcs, int num) {
   if (g_lmm_fault != 0 || num <= 0) return;
+  if (g_capture_slot >= 0) {
+    /* Exactly one batch per input. Do not split, and never call the old
+     * import on an unexpected path. Failed captures are erased at exit. */
+    if (g_capture_emitted || !rcs || num > 256) {
+      g_lmm_fault = KWFEX_DIB_ST_EINVAL;
+      return;
+    }
+    q->num_rects = (uint32_t)num;
+    drv_capture_record_v1 *out = &g_capture_outputs[g_capture_slot];
+    out->req = *q;
+    memcpy(out->rects, rcs, (size_t)num * sizeof(*rcs));
+    g_capture_emitted = 1;
+    g_lmm_commits++;
+    return;
+  }
   int idx = 0;
   while (idx < num && g_lmm_fault == 0) {
     int n = num - idx;
@@ -914,6 +945,78 @@ int32_t kwfex_drv_dispatch_kdf1_lmm(const kwfex_dibdrv_drv_req_v1 *req) {
   }
   g_drv_status = ok ? 0 : -(100 + (int32_t)req->op);
   return g_drv_status;
+}
+
+/* The bridge fills only these private metadata slots. The two input records
+ * have a 128-byte stride; the two output records have a 4288-byte stride.
+ * Output rects_va is zero and the RECTs follow the header at offset 192.
+ * Successful capture does not invoke the pixel provider. */
+__attribute__((visibility("default")))
+uintptr_t kwfex_drv_capture_input_ptr(void) { return (uintptr_t)g_capture_inputs; }
+
+__attribute__((visibility("default")))
+uintptr_t kwfex_drv_capture_output_ptr(void) { return (uintptr_t)g_capture_outputs; }
+
+static int drv_capture_supported(const kwfex_dibdrv_drv_req_v1 *req) {
+  if (req->magic != KWFEX_DIBDRV_DRV_MAGIC || req->version != KWFEX_DIBDRV_DRV_VERSION ||
+      req->w <= 0 || req->h <= 0 || req->stride <= 0 || (req->stride & 3) ||
+      (int64_t)req->w * 4 > req->stride || !req->dst_va ||
+      req->l < 0 || req->t < 0 || req->r <= req->l || req->b <= req->t ||
+      req->r > req->w || req->b > req->h || req->reserved0) return 0;
+  uint64_t span = (uint64_t)(uint32_t)req->stride * (uint32_t)req->h;
+  if (req->dst_va > UINT64_MAX - span) return 0;
+  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY)
+    return req->op == KWFEX_KDF_OP_BITBLT && req->rop == UINT32_C(0x00cc0020);
+  if (req->flags) return 0;
+  if (req->op == KWFEX_KDF_OP_PATBLT) return 1;
+  if (req->op != KWFEX_KDF_OP_ALPHABLEND &&
+      !((req->op == KWFEX_KDF_OP_BITBLT || req->op == KWFEX_KDF_OP_STRETCHBLT) &&
+        req->rop == UINT32_C(0x00cc0020))) return 0;
+  return req->src_va && req->src_va <= UINT64_MAX - span;
+}
+
+/* Capture one or two validated KDF1 requests through the original Wine
+ * dispatch. Each must produce exactly one KPF1 batch. Restore the ordinary
+ * dispatch state even on failure; erase all outputs on any error so a caller
+ * cannot mistake an earlier slot for a successful batch. This entry requires
+ * the same synchronous, single-instance dispatch discipline as the driver. */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_capture_kdf1(uint32_t count) {
+  if (g_capture_slot >= 0) return KWFEX_DIB_ST_EINVAL;
+  memset(&g_capture_outputs[0].req, 0, sizeof(g_capture_outputs[0].req));
+  memset(&g_capture_outputs[1].req, 0, sizeof(g_capture_outputs[1].req));
+  if (count == 0u || count > 2u) {
+    memset(g_capture_outputs, 0, sizeof(g_capture_outputs));
+    return KWFEX_DIB_ST_EINVAL;
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!drv_capture_supported(&g_capture_inputs[i])) {
+      memset(g_capture_outputs, 0, sizeof(g_capture_outputs));
+      return KWFEX_DIB_ST_EINVAL;
+    }
+  }
+
+  int32_t saved_fault = g_lmm_fault, saved_step = g_lmm_step, saved_status = g_drv_status;
+  uint32_t saved_commits = g_lmm_commits, saved_calls = g_drv_calls;
+  int32_t rc = KWFEX_DIB_ST_OK;
+  for (uint32_t i = 0; i < count; ++i) {
+    g_capture_slot = (int)i;
+    g_capture_emitted = 0;
+    rc = kwfex_drv_dispatch_kdf1_lmm(&g_capture_inputs[i]);
+    if (rc != KWFEX_DIB_ST_OK || !g_capture_emitted || g_lmm_commits != 1u) {
+      if (rc == KWFEX_DIB_ST_OK) rc = KWFEX_DIB_ST_EINVAL;
+      break;
+    }
+  }
+  g_capture_slot = -1;
+  g_capture_emitted = 0;
+  g_lmm_fault = saved_fault;
+  g_lmm_step = saved_step;
+  g_lmm_commits = saved_commits;
+  g_drv_status = saved_status;
+  g_drv_calls = saved_calls;
+  if (rc != KWFEX_DIB_ST_OK) memset(g_capture_outputs, 0, sizeof(g_capture_outputs));
+  return rc;
 }
 
 /* Phase 2: Real unmodified Wine 11.0 `dibdrv_StretchBlt` with arbitrary src/dst rects

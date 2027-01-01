@@ -17,6 +17,7 @@ export const KDF1_BYTES = 128;
 export const KPF1_BYTES = 192;
 export const KDF1_GUEST_READ_FAULT = 3;
 export const KDF1_FLAG_SELF_COPY = 1;
+const CAPTURE_STRIDE = KPF1_BYTES + 256 * 16;
 
 export const DRIVER_PROVENANCE = "compiled_upstream_wine11_dibdrv_6_tus";
 export const PIXEL_PROVIDER_MODES = Object.freeze({
@@ -193,6 +194,9 @@ function allZero(dv, start, end) {
  * `preparePacked(bytes)` validates an owned copy and returns its frozen fields
  * and a dispatch closure, or null for invalid wire data. This lets a caller
  * check the whole group before invoking even the first driver entry.
+ * With captureOnly=true, capturePacked accepts 1..2 handles from preparePacked
+ * and sends their validated plans to the supplied metadata collector. The
+ * caller must discard collected plans if the returned status is nonzero.
  *
  * `dispatchGuestVa(va, mm)` reads the KDF1 metadata through synchronous
  * `mm.readSpan(va, 128)` (or a reader function with the same signature).
@@ -218,9 +222,14 @@ export function createKdf1DriverBridge({
   rectsScratchVa = 0n,
   pixelProviderMode = null,
   pixelProviderProvenance = null,
+  captureOnly = false,
   onUnexpectedWin32uCallback = null,
 }) {
   if (!driverWasmBytes) throw new TypeError("driverWasmBytes is required");
+  if (typeof captureOnly !== "boolean" ||
+      (captureOnly && (!kpf1Dispatcher || typeof kpf1Dispatcher.dispatch !== "function"))) {
+    throw new TypeError("KDF1_CAPTURE_COLLECTOR_REQUIRED");
+  }
 
   const resolvedMode = pixelProviderMode || kpf1Dispatcher?.mode || PIXEL_PROVIDER_MODES.H3_MEM1_BRIDGE_ARITHMETIC;
   if (
@@ -297,7 +306,11 @@ export function createKdf1DriverBridge({
   let destroyed = false;
   let dispatching = false;
   let inCommit = false;
+  let capturing = false;
+  let captureBroken = false;
+  let capturePointers = null;
   let binding = null;
+  const preparedRecords = new WeakMap();
   let ex = null;
   let mem0Views = null;
 
@@ -325,72 +338,108 @@ export function createKdf1DriverBridge({
     return rc | 0;
   };
 
+  const bindRequest = (dv, decoded = null) => {
+    const current = {
+      op: dv.getUint32(8, true), dstVa: decoded ? decoded.dstVa : dv.getBigUint64(16, true),
+      srcVa: decoded ? decoded.srcVa : dv.getBigUint64(24, true),
+      w: decoded ? decoded.w : dv.getInt32(32, true),
+      h: decoded ? decoded.h : dv.getInt32(36, true),
+      stride: decoded ? decoded.stride : dv.getInt32(40, true),
+      rop: dv.getUint32(60, true),
+    };
+    if (dv.getUint32(12, true) === KDF1_FLAG_SELF_COPY) {
+      current.selfCopy = {
+        l: dv.getInt32(44, true), t: dv.getInt32(48, true),
+        r: dv.getInt32(52, true), b: dv.getInt32(56, true),
+        offsetX: dv.getInt32(76, true), offsetY: dv.getInt32(80, true),
+        plan: null, invalid: false,
+      };
+    }
+    return current;
+  };
+
+  const finishSelfCopy = () => {
+    const self = binding.selfCopy;
+    if (self.invalid || !self.plan) return recordStatus(2);
+    stats.kpf1Commits++;
+    inCommit = true;
+    try {
+      return recordStatus(commitHandler(self.plan.rq, self.plan.rcs, self.plan.n) | 0);
+    } finally {
+      inCommit = false;
+    }
+  };
+
+  const acceptKpf1 = (reqPtr0, rectsPtr0, numRects) => {
+    const reject = (pointer = false) => {
+      stats.rejectedKpf1Requests++;
+      if (pointer) stats.mem0PointerEscapes++;
+      if (binding?.selfCopy) binding.selfCopy.invalid = true;
+      return 2; // KWFEX_DIB_ST_EINVAL
+    };
+    // The driver is resident and its private structs are reused. Only a
+    // synchronous callback belonging to the current dispatch may commit.
+    const current = binding;
+    if (!current || inCommit) return reject();
+    const mem = currentMem0Views().bytes;
+    const rOff = Number(reqPtr0);
+    const rcOff = Number(rectsPtr0);
+    const n = numRects >>> 0;
+    const inMem0 = (off, size) => Number.isSafeInteger(off) && off >= 0 && off <= mem.byteLength - size;
+    if (n === 0 || n > 256 || !inMem0(rOff, KPF1_BYTES) || !inMem0(rcOff, n * 16)) return reject();
+    const rq = mem.slice(rOff, rOff + KPF1_BYTES);
+    const rdv = new DataView(rq.buffer, rq.byteOffset, rq.byteLength);
+    const op = rdv.getUint32(8, true);
+    if (rdv.getUint32(0, true) !== 0x4b504631 || rdv.getUint32(4, true) !== 1 ||
+        rdv.getUint16(12, true) !== 0 || rdv.getUint16(14, true) !== 0 ||
+        rdv.getUint32(16, true) !== n) return reject();
+    const solid = op === 1, copy = op === 2, blend = op === 3;
+    const blit = current.op === KDF1_OPS.STRETCHBLT || current.op === KDF1_OPS.BITBLT;
+    const vector = current.op === KDF1_OPS.PATBLT || current.op === KDF1_OPS.RECTANGLE ||
+      current.op === KDF1_OPS.LINETO;
+    if (!(solid && (vector || (blit && !ropUsesSource(current.rop)))) &&
+        !(copy && blit && current.srcVa !== 0n) &&
+        !(blend && current.op === KDF1_OPS.ALPHABLEND && current.srcVa !== 0n)) {
+      return reject();
+    }
+    const dstVa = rdv.getBigUint64(64, true);
+    const srcVa = rdv.getBigUint64(128, true);
+    // GuestVA and mem0 offsets occupy different address spaces. Compare
+    // against the caller's exact GuestVAs, even when their numbers alias
+    // private offsets or each other. No palette or rect pointer is supplied
+    // by the driver; rects are passed separately and installed below.
+    if (dstVa !== current.dstVa || rdv.getBigUint64(72, true) !== 0n ||
+        rdv.getBigUint64(32, true) !== 0n || rdv.getBigUint64(136, true) !== 0n ||
+        (solid ? srcVa !== 0n : srcVa !== current.srcVa)) return reject(true);
+    if (!matchesSurface(rdv, 64, current) || (!solid && !matchesSurface(rdv, 128, current)) ||
+        (solid && !allZero(rdv, 128, 192))) return reject();
+    const rcs = mem.slice(rcOff, rcOff + n * 16);
+    if (current.selfCopy) {
+      const self = current.selfCopy;
+      const rect = new DataView(rcs.buffer, rcs.byteOffset, rcs.byteLength);
+      if (self.plan || !copy || n !== 1 || dstVa !== srcVa ||
+          rdv.getInt32(20, true) !== self.offsetX || rdv.getInt32(24, true) !== self.offsetY ||
+          rdv.getInt32(28, true) !== 13 || rect.getInt32(0, true) !== self.l ||
+          rect.getInt32(4, true) !== self.t || rect.getInt32(8, true) !== self.r ||
+          rect.getInt32(12, true) !== self.b) return reject();
+      // The driver must finish with exactly one verified copy plan before
+      // any pixel provider can run. A second callback invalidates it.
+      self.plan = { rq, rcs, n };
+      return 0;
+    }
+    stats.kpf1Commits++;
+    inCommit = true;
+    try {
+      return commitHandler(rq, rcs, n) | 0;
+    } finally {
+      inCommit = false;
+    }
+  };
   const importObj = {
     kwfex_lmm: {
-      kpf1_commit: (reqPtr0, rectsPtr0, numRects) => {
-        const reject = (pointer = false) => {
-          stats.rejectedKpf1Requests++;
-          if (pointer) stats.mem0PointerEscapes++;
-          if (binding?.selfCopy) binding.selfCopy.invalid = true;
-          return 2; // KWFEX_DIB_ST_EINVAL
-        };
-        // The driver is resident and its private structs are reused. Only a
-        // synchronous callback belonging to the current dispatch may commit.
-        const current = binding;
-        if (!current || inCommit) return reject();
-        const mem = currentMem0Views().bytes;
-        const rOff = Number(reqPtr0);
-        const rcOff = Number(rectsPtr0);
-        const n = numRects >>> 0;
-        const inMem0 = (off, size) => Number.isSafeInteger(off) && off >= 0 && off <= mem.byteLength - size;
-        if (n === 0 || n > 256 || !inMem0(rOff, KPF1_BYTES) || !inMem0(rcOff, n * 16)) return reject();
-        const rq = mem.slice(rOff, rOff + KPF1_BYTES);
-        const rdv = new DataView(rq.buffer, rq.byteOffset, rq.byteLength);
-        const op = rdv.getUint32(8, true);
-        if (rdv.getUint32(0, true) !== 0x4b504631 || rdv.getUint32(4, true) !== 1 ||
-            rdv.getUint16(12, true) !== 0 || rdv.getUint16(14, true) !== 0 ||
-            rdv.getUint32(16, true) !== n) return reject();
-        const solid = op === 1, copy = op === 2, blend = op === 3;
-        const blit = current.op === KDF1_OPS.STRETCHBLT || current.op === KDF1_OPS.BITBLT;
-        const vector = current.op === KDF1_OPS.PATBLT || current.op === KDF1_OPS.RECTANGLE ||
-          current.op === KDF1_OPS.LINETO;
-        if (!(solid && (vector || (blit && !ropUsesSource(current.rop)))) &&
-            !(copy && blit && current.srcVa !== 0n) &&
-            !(blend && current.op === KDF1_OPS.ALPHABLEND && current.srcVa !== 0n)) {
-          return reject();
-        }
-        const dstVa = rdv.getBigUint64(64, true);
-        const srcVa = rdv.getBigUint64(128, true);
-        // GuestVA and mem0 offsets occupy different address spaces. Compare
-        // against the caller's exact GuestVAs, even when their numbers alias
-        // private offsets or each other. No palette or rect pointer is supplied
-        // by the driver; rects are passed separately and installed below.
-        if (dstVa !== current.dstVa || rdv.getBigUint64(72, true) !== 0n ||
-            rdv.getBigUint64(32, true) !== 0n || rdv.getBigUint64(136, true) !== 0n ||
-            (solid ? srcVa !== 0n : srcVa !== current.srcVa)) return reject(true);
-        if (!matchesSurface(rdv, 64, current) || (!solid && !matchesSurface(rdv, 128, current)) ||
-            (solid && !allZero(rdv, 128, 192))) return reject();
-        const rcs = mem.slice(rcOff, rcOff + n * 16);
-        if (current.selfCopy) {
-          const self = current.selfCopy;
-          const rect = new DataView(rcs.buffer, rcs.byteOffset, rcs.byteLength);
-          if (self.plan || !copy || n !== 1 || dstVa !== srcVa ||
-              rdv.getInt32(20, true) !== self.offsetX || rdv.getInt32(24, true) !== self.offsetY ||
-              rdv.getInt32(28, true) !== 13 || rect.getInt32(0, true) !== self.l ||
-              rect.getInt32(4, true) !== self.t || rect.getInt32(8, true) !== self.r ||
-              rect.getInt32(12, true) !== self.b) return reject();
-          // The driver must finish with exactly one verified copy plan before
-          // any pixel provider can run. A second callback invalidates it.
-          self.plan = { rq, rcs, n };
-          return 0;
-        }
-        stats.kpf1Commits++;
-        inCommit = true;
-        try {
-          return commitHandler(rq, rcs, n) | 0;
-        } finally {
-          inCommit = false;
-        }
+      kpf1_commit: (reqPtr, rectsPtr, numRects) => {
+        if (capturing) throw new Error("KDF1_CAPTURE_UNEXPECTED_COMMIT_IMPORT");
+        return acceptKpf1(reqPtr, rectsPtr, numRects);
       },
     },
   };
@@ -414,6 +463,7 @@ export function createKdf1DriverBridge({
 
   const runDispatch = (prepare, requestInfo = null, decoded = null) => {
     if (destroyed) throw new Error("KDF1_BRIDGE_DESTROYED");
+    if (captureBroken) throw new Error("KDF1_CAPTURE_BROKEN");
     if (dispatching) throw new Error("KDF1_BRIDGE_BUSY");
     dispatching = true;
     try {
@@ -440,38 +490,91 @@ export function createKdf1DriverBridge({
       }
       // Bind only the exact validated wire values. No view of Wasm memory is
       // used after the call, since a provider may grow it during a callback.
-      binding = {
-        op, dstVa: decoded ? decoded.dstVa : dv.getBigUint64(16, true),
-        srcVa: decoded ? decoded.srcVa : dv.getBigUint64(24, true),
-        w: decoded ? decoded.w : dv.getInt32(32, true),
-        h: decoded ? decoded.h : dv.getInt32(36, true),
-        stride: decoded ? decoded.stride : dv.getInt32(40, true),
-        rop: dv.getUint32(60, true),
-      };
+      binding = bindRequest(dv, decoded);
       stats.dispatches++;
-      if (flags === KDF1_FLAG_SELF_COPY) {
-        const self = binding.selfCopy = {
-          l: dv.getInt32(44, true), t: dv.getInt32(48, true),
-          r: dv.getInt32(52, true), b: dv.getInt32(56, true),
-          offsetX: dv.getInt32(76, true), offsetY: dv.getInt32(80, true),
-          plan: null, invalid: false,
-        };
+      if (binding.selfCopy) {
         // The KDF1 driver routes this flag to its same-surface BitBlt entry.
         const rc = ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0;
         if (rc !== 0) return recordStatus(rc);
-        if (self.invalid || !self.plan) return recordStatus(2);
-        stats.kpf1Commits++;
-        inCommit = true;
-        try {
-          return recordStatus(commitHandler(self.plan.rq, self.plan.rcs, self.plan.n) | 0);
-        } finally {
-          inCommit = false;
-        }
+        return finishSelfCopy();
       }
       return recordStatus(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0);
     } finally {
       binding = null;
       dispatching = false;
+    }
+  };
+
+  // The capture export writes one fixed-size KPF1 + RECT slot per input.
+  // Validate each slot through the same path as the ordinary commit import.
+  const capturePacked = (records) => {
+    if (destroyed) throw new Error("KDF1_BRIDGE_DESTROYED");
+    if (captureBroken) throw new Error("KDF1_CAPTURE_BROKEN");
+    if (dispatching) throw new Error("KDF1_BRIDGE_BUSY");
+    dispatching = true;
+    let clearInput = 0, clearOutput = 0, inputPtr = 0, outputPtr = 0;
+    try {
+      if (!captureOnly || !Array.isArray(records)) return recordStatus(2);
+      const count = records.length;
+      if (count !== 1 && count !== 2) return recordStatus(2);
+      const entries = [];
+      for (let i = 0; i < count; ++i) {
+        const entry = preparedRecords.get(records[i]);
+        if (!entry) return recordStatus(2);
+        entries.push(entry);
+      }
+      if (typeof ex.kwfex_drv_capture_input_ptr !== "function" ||
+          typeof ex.kwfex_drv_capture_output_ptr !== "function" ||
+          typeof ex.kwfex_drv_capture_kdf1 !== "function") return recordStatus(2);
+      // These exports return addresses of resident Wasm arrays. Growth can
+      // replace the buffer, but does not change their linear offsets.
+      if (!capturePointers) {
+        capturePointers = [Number(ex.kwfex_drv_capture_input_ptr()), Number(ex.kwfex_drv_capture_output_ptr())];
+      }
+      [inputPtr, outputPtr] = capturePointers;
+      const inputBytes = count * KDF1_BYTES, outputBytes = count * CAPTURE_STRIDE;
+      const mem = currentMem0Views().bytes;
+      const fits = (ptr, size) => Number.isSafeInteger(ptr) && ptr >= 0 && ptr <= mem.byteLength - size;
+      if (!fits(inputPtr, inputBytes) || !fits(outputPtr, outputBytes) ||
+          (inputPtr < outputPtr + outputBytes && outputPtr < inputPtr + inputBytes)) return recordStatus(2);
+      clearInput = inputBytes;
+      clearOutput = outputBytes;
+      for (let i = 0; i < count; ++i) typedArraySet.call(mem, entries[i].snapshot, inputPtr + i * KDF1_BYTES);
+      capturing = true;
+      stats.dispatches += count;
+      const rc = ex.kwfex_drv_capture_kdf1(count) | 0;
+      if (rc !== 0) return recordStatus(rc);
+      for (let i = 0; i < count; ++i) {
+        // A callback can grow memory; never retain a view across callbacks.
+        const view = currentMem0Views().bytes;
+        const slot = outputPtr + i * CAPTURE_STRIDE;
+        const n = new DataView(view.buffer, view.byteOffset + slot + 16, 4).getUint32(0, true);
+        const entry = entries[i];
+        binding = bindRequest(new DataView(entry.snapshot.buffer), entry.info);
+        const status = acceptKpf1(slot, slot + KPF1_BYTES, n);
+        if (status !== 0) return recordStatus(status);
+        if (binding.selfCopy) {
+          const selfStatus = finishSelfCopy();
+          if (selfStatus !== 0) return selfStatus;
+        }
+      }
+      return recordStatus(0);
+    } catch (err) {
+      // A trap can leave the driver's capture mode active. Never reuse it.
+      captureBroken = true;
+      throw err;
+    } finally {
+      try {
+        if (clearInput || clearOutput) {
+          const mem = currentMem0Views().bytes;
+          if (clearInput) mem.fill(0, inputPtr, inputPtr + clearInput);
+          if (clearOutput) mem.fill(0, outputPtr, outputPtr + clearOutput);
+        }
+      } finally {
+        binding = null;
+        capturing = false;
+        dispatching = false;
+      }
     }
   };
 
@@ -488,8 +591,11 @@ export function createKdf1DriverBridge({
       const dv = new DataView(snapshot.buffer);
       if (!validKdf1(dv)) return null;
       const info = Object.freeze(decodeKdf1Fields(dv, dv.getUint32(8, true), dv.getUint32(12, true)));
-      return { info, dispatch: () => runDispatch(() => snapshot, null, info) };
+      const prepared = { info, dispatch: () => runDispatch(() => snapshot, null, info) };
+      if (captureOnly) preparedRecords.set(prepared, { snapshot, info });
+      return prepared;
     },
+    capturePacked,
     dispatchGuestVa(va, mm, includeRequestInfo = false) {
       let requestFault = null;
       const requestInfo = includeRequestInfo === true ? {} : null;

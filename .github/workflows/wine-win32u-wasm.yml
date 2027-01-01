@@ -684,6 +684,7 @@ jobs:
             --export=kwfex_drv_composite_scene_lmm --export=kwfex_drv_lmm_commits --export=kwfex_drv_lmm_fault --export=kwfex_drv_lmm_step \
             --export=kwfex_drv_test_mit_helpers \
             --export=kwfex_drv_kdf1_req_ptr --export=kwfex_drv_dispatch_kdf1_lmm \
+            --export=kwfex_drv_capture_input_ptr --export=kwfex_drv_capture_output_ptr --export=kwfex_drv_capture_kdf1 \
             --export=kwfex_drv_stretchblt_mem0 --export=kwfex_drv_bitblt_overlap_lmm \
             --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
@@ -2896,9 +2897,17 @@ jobs:
       - name: Require real Linux driver dispatch, COW isolation and shutdown
         run: |
           set -euo pipefail
-          for image in c1 c1-multi; do
+          for variant in c1 c1-multi c1-capture; do
+            image="$variant"
+            capture=0
             log=evidence/kdf1.log
-            if [[ "$image" == c1-multi ]]; then log=evidence/kdf1-multi.log; fi
+            if [[ "$variant" == c1-multi ]]; then log=evidence/kdf1-multi.log; fi
+            if [[ "$variant" == c1-capture ]]; then
+              image=c1-multi
+              capture=1
+              log=evidence/kdf1-capture.log
+            fi
+            KDF1_CAPTURE="$capture" \
             KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
             KDF1_C1_WASM="$PWD/inputs/$image.wasm" \
             NODE_OPTIONS="--import=$PWD/test/wine-driver-live/kdf1_preload.mjs" \
@@ -2912,7 +2921,7 @@ jobs:
             grep -F 'KDF1_LIVE_BLEND_PAIR_PASS' "$log"
             grep -F 'KDF1_LIVE_SELF_COPY_PASS directions=2' "$log"
             grep -F 'kernel exited: halt (code 0)' "$log"
-            python3 - "$log" "$image" <<'PY'
+            python3 - "$log" "$image" "$capture" <<'PY'
           import json, sys, hashlib
           from pathlib import Path
           expected_sha = hashlib.sha256(Path("inputs", sys.argv[2] + ".wasm").read_bytes()).hexdigest()
@@ -2942,6 +2951,7 @@ jobs:
               if "KDF1_LIVE_COMMIT " in line:
                   item = json.loads(line.split("KDF1_LIVE_COMMIT ", 1)[1])
                   assert item["pixelProvider"] == "c1_llvm_auto_fastmem"
+                  assert item["captured"] == (sys.argv[3] == "1"), item
                   if len(commits) != 6:
                       assert item["batches"] == 1 and item.get("requestCount", 1) == 1
                   else:
@@ -2986,7 +2996,7 @@ jobs:
           assert pair["firstPrivatePage"] + 4096 <= pair["secondFirstPage"] < pair["secondEnd"]
           assert all(w["requestVa"] == commits[6]["requestVa"] and
                      pair["secondFirstPage"] <= int(w["faultVa"], 16) < pair["secondEnd"] for w in pair_writes)
-          print("KDF1_LIVE_PIXEL_MODULE", sys.argv[2], expected_sha)
+          print("KDF1_LIVE_PIXEL_MODULE", sys.argv[2], expected_sha, "capture=" + sys.argv[3])
           print("KDF1_LIVE_LINUX_PASS commits=9 self_scrolls=2 alpha_formats=0,1 patcopy=1 pair_late_faults=%d pixel_write_faults=%d blend_late_faults=%d halt=1" % (len(pair_writes), len(writes), len(blend_writes)))
           PY
           done

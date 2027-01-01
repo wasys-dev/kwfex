@@ -258,7 +258,7 @@ function preflightScratch(ctx, length) {
 }
 
 export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMultiOpResidentDispatcher, onEvent,
-  localRects = false }) {
+  localRects = false, capturePlans = false }) {
   if (typeof c1Sha !== "string" || !/^[0-9a-f]{64}$/.test(c1Sha)) {
     throw new TypeError("KDF1_LIVE_C1_SHA256_REQUIRED");
   }
@@ -272,6 +272,7 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
   });
   if (localRects && c1.supportsLocalRects !== true) throw new Error("KDF1_LOCAL_RECTS_UNAVAILABLE");
   let localCommits = 0;
+  let capturedCommits = 0;
 
   let active = null;
   // One immutable binding only. A kernel's exported layout describes its
@@ -295,6 +296,7 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
   // Collect compact KPF1 metadata first. A driver operation can submit several
   // batches; no pixel stores may precede a later batch's fault preflight.
   const bridge = createKdf1DriverBridge({
+    captureOnly: capturePlans,
     driverWasmBytes: driverBytes,
     pixelProviderMode: "c1_llvm_auto_fastmem",
     pixelProviderProvenance: `llvm_auto_simd_upstream_primitives_c:sha256:${c1Sha}`,
@@ -347,7 +349,8 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
       const { reader } = binding;
       let requestInfo;
       const plans = [];
-      if (!ctx.grouped) {
+      let captured = false;
+      if (!ctx.grouped && !capturePlans) {
         const result = bridge.dispatchGuestVa(request, reader, !!log);
         if (result.requestFault) throw kernelFault(ctx, "request", 0);
         if (result.status !== 0) throw new Error(`KDF1_LIVE_DRIVER_STATUS:${result.status}`);
@@ -364,17 +367,33 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
           snapshots.push(record);
           requests.push(record.info);
         }
-        validateBlendBatch(requests, scratch);
+        if (ctx.grouped) validateBlendBatch(requests, scratch);
         requestInfo = requests[0];
-        // Check each generated plan against the clip which generated it.
-        for (let i = 0; i < requestCount; ++i) {
+        // The fixed-size capture is for complete single-plan requests. Select
+        // before execution. Complex ROPs and long clips use the normal bridge.
+        const rop = capturePlans ? new DataView(read.bytes.buffer, read.bytes.byteOffset, KDF1_BYTES).getUint32(60, true) : 0;
+        const op = requestInfo.driverOp;
+        captured = capturePlans && requestCount <= 2 &&
+          (op === KDF1_OPS.ALPHABLEND || (op === KDF1_OPS.PATBLT && rop === 0x00f00021) ||
+           ((op === KDF1_OPS.BITBLT || op === KDF1_OPS.STRETCHBLT) && rop === 0x00cc0020));
+        if (captured) {
+          const status = bridge.capturePacked(snapshots);
+          if (status !== 0 || ctx.plans.length !== requestCount) {
+            throw new Error(`KDF1_LIVE_CAPTURE_STATUS:${status}`);
+          }
+          for (let i = 0; i < requestCount; ++i) {
+            const plan = decodePlan(ctx.plans[i], ctx);
+            if (ctx.grouped) validateBlendPlan(plan, requests[i]);
+            plans.push(plan);
+          }
+        } else for (let i = 0; i < requestCount; ++i) {
           const begin = ctx.plans.length;
           const status = snapshots[i].dispatch();
           if (status !== 0) throw new Error(`KDF1_LIVE_DRIVER_STATUS:${status}`);
           if (ctx.plans.length === begin) throw new Error("KDF1_LIVE_EMPTY_BATCH_PLAN");
           for (let n = begin; n < ctx.plans.length; ++n) {
             const plan = decodePlan(ctx.plans[n], ctx);
-            validateBlendPlan(plan, requests[i]);
+            if (ctx.grouped) validateBlendPlan(plan, requests[i]);
             plans.push(plan);
           }
         }
@@ -412,12 +431,13 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         if (local) localCommits++;
         ctx.pixelStarted = false;
       }
+      if (captured) capturedCommits++;
       if (log) {
         const { driverOp, constAlpha, alphaFormat } = requestInfo;
         const blend = driverOp === KDF1_OPS.ALPHABLEND;
         log("KDF1_LIVE_COMMIT", {
           requestVa: `0x${request.toString(16)}`, requestCount, batches: plans.length,
-          pixelCalls: ctx.completed, localRects: local,
+          pixelCalls: ctx.completed, localRects: local, captured,
           scratchVa: `0x${scratch.toString(16)}`,
           pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
           driverOp, pixelOps: plans.map((plan) => plan.op),
@@ -457,5 +477,5 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
       ctx.plans.length = 0;
     }
     }
-  return { dispatch, localCommitCount: () => localCommits };
+  return { dispatch, localCommitCount: () => localCommits, captureCount: () => capturedCommits };
 }

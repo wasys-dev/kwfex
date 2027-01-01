@@ -16,6 +16,7 @@ const driverBytes = moduleBytes("KDF1_DRIVER_WASM");
 const c1Bytes = moduleBytes("KDF1_C1_WASM");
 const c1Sha = createHash("sha256").update(c1Bytes).digest("hex");
 const host = createKdf1LinuxDispatch({
+  capturePlans: process.env.KDF1_CAPTURE === "1",
   driverBytes, c1Bytes, c1Sha, createMultiOpResidentDispatcher,
   onEvent(event, fields) { process.stderr.write(`${event} ${JSON.stringify(fields)}\n`); },
 });
