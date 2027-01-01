@@ -1,0 +1,205 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Live ABI 10 Linux + Wine 11.0 runner for real-app & 2D game whole-system
+ * profiling (Workload A: desktop_doc_app.exe, Workload B: game2d_loop_app.exe).
+ * Supports baseline `stock_x86` and future thunked arms (`--overlay-win32u`,
+ * `--provider-so`) while verifying clean VM halt tuples.
+ */
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const args = process.argv.slice(2);
+const opt = (n, d = null) => {
+  const i = args.indexOf(n);
+  return i >= 0 ? args[i + 1] : d;
+};
+
+const arm = opt("--arm", "stock_x86");
+const kernelPath = resolve(opt("--kernel"));
+const bundleDir = resolve(opt("--bundle"));
+const upstreamDir = resolve(opt("--upstream"));
+const workDir = resolve(opt("--work"));
+const outDir = resolve(opt("--out"));
+const docPe = resolve(opt("--doc-pe"));
+const gamePe = resolve(opt("--game-pe"));
+const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
+const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
+const timeoutSecs = Number(opt("--timeout", "360"));
+
+mkdirSync(outDir, { recursive: true });
+mkdirSync(workDir, { recursive: true });
+
+const bundleMod = new WebAssembly.Module(readFileSync(join(bundleDir, "components/unkernel.wasm")));
+const initrd = new Uint8Array(WebAssembly.Module.customSections(bundleMod, "unkernel.initrd")[0]);
+const cmdlineSections = WebAssembly.Module.customSections(bundleMod, "unkernel.cmdline");
+const cmdline = cmdlineSections.length
+  ? new TextDecoder().decode(new Uint8Array(cmdlineSections[0])).trim()
+  : "console=hvc0 rdinit=/init";
+
+const baseData = join(bundleDir, "components/wine-data.img");
+const modeData = join(workDir, `wine-data-real-app-${arm}.img`);
+rmSync(modeData, { force: true });
+if (spawnSync("cp", ["--reflink=auto", "--sparse=always", baseData, modeData], { stdio: "inherit" }).status !== 0) {
+  throw new Error(`failed to sparse-copy ${baseData}`);
+}
+
+const mountDir = join(workDir, `guest-assets-real-app-${arm}`);
+rmSync(mountDir, { recursive: true, force: true });
+mkdirSync(mountDir, { recursive: true });
+const cpAsset = (src, dst) => {
+  if (spawnSync("cp", ["-f", src, join(mountDir, dst)], { stdio: "inherit" }).status !== 0) {
+    throw new Error(`failed to stage ${src}`);
+  }
+};
+cpAsset(docPe, "desktop_doc_app.exe");
+cpAsset(gamePe, "game2d_loop_app.exe");
+if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
+if (providerSo) cpAsset(providerSo, "win32u_provider.so");
+
+const { createKernel, nodeFs } = await import(pathToFileURL(join(upstreamDir, "js/node.ts")).href);
+const vm = await createKernel({
+  kernel: kernelPath,
+  initrd,
+  cmdline,
+  distro: join(bundleDir, "components/debian.erofs"),
+  disks: [
+    { kind: "file", path: modeData },
+    { kind: "file", path: join(bundleDir, "components/wine-opt.ext4"), readOnly: true },
+  ],
+  memoryMiB: 2048,
+  cpus: 1,
+  mounts: {
+    "/mnt/app": { fs: nodeFs(mountDir), readOnly: true },
+    "/mnt/out": { fs: nodeFs(outDir) },
+  },
+  log: (m) => console.error(`[vm:real-app:${arm}] ${m}`),
+});
+
+let consoleOut = "";
+vm.onOutput((b) => { consoleOut += Buffer.from(b).toString("latin1"); });
+
+async function runCmd(cmd, { user = "user", timeout = timeoutSecs } = {}) {
+  const t0 = performance.now();
+  const p = await vm.spawn("bash", ["-c", cmd], { user, pty: false });
+  let out = "", err = "", timedOut = false;
+  const drain = async (stream, cb) => {
+    const dec = new TextDecoder();
+    for await (const chunk of stream) cb(dec.decode(chunk, { stream: true }));
+  };
+  const timer = setTimeout(() => { timedOut = true; p.kill("SIGKILL"); p.close(); }, timeout * 1000);
+  await Promise.all([drain(p.stdout, (s) => { out += s; }), drain(p.stderr, (s) => { err += s; })]).catch(() => {});
+  const end = await p.ended.catch((e) => ({ type: String(e?.code ?? e) }));
+  clearTimeout(timer);
+  const code = timedOut ? "timeout" : end.type === "exit" ? end.code : end.type === "signal" ? `signal ${end.signal}` : end.type;
+  return { code, out, err, ms: Math.round(performance.now() - t0) };
+}
+
+const rawTiming = {
+  schema: "kwfex.real_app_profile.arm_raw.v1",
+  arm,
+  liveLinuxIntegration: true,
+  workloads: {},
+};
+
+try {
+  const prep = await runCmd([
+    "set -euo pipefail",
+    "if [ ! -e /opt/wine/wow64/bin/wine ]; then",
+    "  d=$(blkid -L kwwine 2>/dev/null || true)",
+    "  [ -n \"$d\" ] && mount -o ro \"$d\" /opt/wine || true",
+    "fi",
+    "mkdir -p /tmp/real-app",
+    "if [ -f /mnt/app/win32u_provider.so ]; then cp /mnt/app/win32u_provider.so /tmp/real-app/provider.so && chmod +x /tmp/real-app/provider.so; fi",
+    "if [ -f /mnt/app/win32u_overlay.so ]; then",
+    "  cp /mnt/app/win32u_overlay.so /tmp/real-app/win32u.so && chmod +x /tmp/real-app/win32u.so",
+    "  mount --bind /tmp/real-app/win32u.so /opt/wine/wow64/lib/wine/x86_64-unix/win32u.so",
+    "fi",
+  ].join("\n"), { user: "root", timeout: 90 });
+  if (prep.code !== 0) throw new Error(`prep failed for ${arm}: code=${prep.code}\n${prep.out}\n${prep.err}`);
+
+  const envHeader = [
+    "set -euo pipefail",
+    "export PATH=/opt/wine/wow64/bin:$PATH",
+    "export WINEARCH=win64",
+    "export WINEPREFIX=/tmp/z2-wineprefix",
+    "export WINEDEBUG=-all",
+    "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
+  ];
+  if (overlayWin32u && providerSo) {
+    envHeader.push(
+      "export KWFEX_WINE_DIB_VTABLE_THUNK=1",
+      "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so",
+    );
+  }
+
+  const jobs = [
+    { key: "desktop_doc_app", exe: "desktop_doc_app.exe", initMarker: "REAL_APP_DOC_INIT_ONLY=PASS", resPrefix: "REAL_APP_DOC_RESULT " },
+    { key: "game2d_loop_app", exe: "game2d_loop_app.exe", initMarker: "REAL_APP_GAME2D_INIT_ONLY=PASS", resPrefix: "REAL_APP_GAME2D_RESULT " },
+  ];
+
+  // Ensure wineprefix exists and warm wineserver once
+  const prefixPrep = await runCmd([
+    ...envHeader,
+    "if [ -d \"$HOME/.kw-wine/wow64\" ] && [ ! -e \"$WINEPREFIX\" ]; then cp -a \"$HOME/.kw-wine/wow64\" \"$WINEPREFIX\"; fi",
+    "wineserver -p60 >/dev/null 2>&1 || true",
+  ].join("\n"), { user: "user", timeout: 120 });
+  if (prefixPrep.code !== 0) throw new Error(`prefix prep failed: ${prefixPrep.err}`);
+
+  for (const job of jobs) {
+    const ir = await runCmd([
+      ...envHeader,
+      `wine /mnt/app/${job.exe} --init-only`,
+    ].join("\n"), { user: "user", timeout: timeoutSecs });
+    writeFileSync(join(outDir, `${arm}-${job.key}-init-stdout.txt`), ir.out);
+    writeFileSync(join(outDir, `${arm}-${job.key}-init-stderr.txt`), ir.err);
+    if (ir.code !== 0 || !ir.out.includes(job.initMarker)) {
+      throw new Error(`${job.exe} --init-only failed (${arm}): code=${ir.code}\n${ir.out}\n${ir.err}`);
+    }
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_${job.key}_init`, join(outDir, `${arm}-${job.key}-init-stats.json`));
+    console.log(`REAL_APP_INIT_PASS arm=${arm} workload=${job.key} ms=${ir.ms}`);
+
+    const wr = await runCmd([
+      ...envHeader,
+      `wine /mnt/app/${job.exe}`,
+    ].join("\n"), { user: "user", timeout: timeoutSecs });
+    writeFileSync(join(outDir, `${arm}-${job.key}-stdout.txt`), wr.out);
+    writeFileSync(join(outDir, `${arm}-${job.key}-stderr.txt`), wr.err);
+    const line = wr.out.split(/\r?\n/).find((l) => l.startsWith(job.resPrefix));
+    if (wr.code !== 0 || !line) {
+      throw new Error(`${job.exe} failed (${arm}): code=${wr.code}\n${wr.out}\n${wr.err}`);
+    }
+    const payload = JSON.parse(line.slice(job.resPrefix.length));
+    const statsPath = join(outDir, `${arm}-${job.key}-stats.json`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_${job.key}_run`, statsPath);
+    rawTiming.workloads[job.key] = {
+      startup_init_ms: ir.ms,
+      process_wall_ms: wr.ms,
+      guest_result: payload,
+      has_thunk_stats: Boolean(globalThis.__kwfexFastmemHost),
+    };
+    console.log(`REAL_APP_RUN_PASS arm=${arm} workload=${job.key} init_ms=${ir.ms} proc_wall_ms=${wr.ms} workload_qpc_ms=${payload.total_workload_ms}`);
+  }
+
+  await runCmd([...envHeader, "wineserver -k || true"].join("\n"), { user: "user", timeout: 30 }).catch(() => {});
+  writeFileSync(join(outDir, `${arm}-raw.json`), `${JSON.stringify(rawTiming, null, 2)}\n`);
+} finally {
+  if (overlayWin32u) {
+    await runCmd("umount /opt/wine/wow64/lib/wine/x86_64-unix/win32u.so || true", { user: "root", timeout: 30 }).catch(() => {});
+  }
+  vm.write("\nsudo poweroff\n");
+  const exitTuple = await Promise.race([
+    vm.exited.then((res) => res),
+    new Promise((res) => setTimeout(() => res({ code: "timeout", kind: "timeout", reason: "poweroff-timeout" }), 120_000)),
+  ]);
+  writeFileSync(join(outDir, `${arm}-exit.json`), `${JSON.stringify(exitTuple, null, 2)}\n`);
+  writeFileSync(join(outDir, `${arm}-console.log`), consoleOut);
+  rmSync(modeData, { force: true });
+  if (exitTuple?.code !== 0 || exitTuple?.kind !== "halt" || exitTuple?.reason !== "halt") {
+    await vm.stop?.().catch(() => {});
+    throw new Error(`real-app VM did not halt cleanly (${arm}): ${JSON.stringify(exitTuple)}`);
+  }
+  console.log(`REAL_APP_VM_CLOSE=PASS arm=${arm} code=0 kind=halt reason=halt`);
+}

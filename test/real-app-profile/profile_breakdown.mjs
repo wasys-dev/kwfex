@@ -1,0 +1,177 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Honest Whole-System Wall-Time Attribution Profiler & Amdahl's Law Ranker.
+ * Accounts for 100% of end-to-end `steady_workload_ms` into strictly
+ * non-overlapping buckets and prints ranked bottleneck ceilings.
+ */
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const args = process.argv.slice(2);
+const opt = (n, d = null) => {
+  const i = args.indexOf(n);
+  return i >= 0 ? args[i + 1] : d;
+};
+
+const outDir = resolve(opt("--dir", "out/real-app-profile"));
+const baselineArm = opt("--baseline", "stock_x86");
+const candidateArm = opt("--candidate", null);
+const reportPath = resolve(opt("--out", join(outDir, "real_app_profile_report.json")));
+
+const round4 = (v) => Number(Number(v).toFixed(4));
+
+function readJsonIfExists(p) {
+  return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null;
+}
+
+function buildBuckets(entry, stats) {
+  const steadyMs = Number(entry.guest_result.total_workload_ms);
+  const startupInitMs = Number(entry.startup_init_ms);
+  const processWallMs = Number(entry.process_wall_ms);
+
+  let hostCalls = 0;
+  let thunkTotalMs = 0;
+  let thunkWasmMs = 0;
+  let mmFaultCowMs = 0;
+  let cowFaults = 0;
+  let sameRipRestarts = 0;
+  let pixelStagingBytes = 0;
+  let metadataCopyBytes = 0;
+
+  if (stats) {
+    hostCalls = Number(stats.hostOverhead?.hostDispatchCalls ?? 0);
+    thunkTotalMs = Number(stats.totalDispatchMs ?? 0);
+    for (const op of Object.values(stats.perOp ?? {})) {
+      thunkWasmMs += Number(op.wasmMs ?? 0);
+    }
+    mmFaultCowMs = Number(stats.mmFaultCowMs ?? 0);
+    cowFaults = Number(stats.pageFaultUnwinds ?? 0);
+    sameRipRestarts = Number(stats.sameRipRestarts ?? 0);
+    pixelStagingBytes = Number(stats.copyAccounting?.pixelStagingBytes ?? 0);
+    metadataCopyBytes = Number(stats.copyAccounting?.metadataCopyBytes ?? 0);
+  }
+
+  // Strictly non-overlapping buckets summing to 100% of steady_workload_ms:
+  const clampedWasmMs = Math.min(thunkWasmMs, steadyMs);
+  const clampedFaultMs = Math.min(mmFaultCowMs, Math.max(0, steadyMs - clampedWasmMs));
+  const rawBoundaryMs = Math.max(0, thunkTotalMs - thunkWasmMs);
+  const clampedBoundaryMs = Math.min(rawBoundaryMs, Math.max(0, steadyMs - clampedWasmMs - clampedFaultMs));
+  const guestX86LinuxMs = Math.max(0, steadyMs - clampedBoundaryMs - clampedWasmMs - clampedFaultMs);
+  const sumCheck = guestX86LinuxMs + clampedBoundaryMs + clampedWasmMs + clampedFaultMs;
+  if (Math.abs(sumCheck - steadyMs) > 0.01) {
+    throw new Error(`wall-time attribution buckets do not sum to 100%: sum=${sumCheck} steady=${steadyMs}`);
+  }
+
+  return {
+    startup_init_ms: round4(startupInitMs),
+    process_wall_ms: round4(processWallMs),
+    steady_workload_ms: round4(steadyMs),
+    guest_x86_and_linux_ms: round4(guestX86LinuxMs),
+    thunk_host_boundary_ms: round4(clampedBoundaryMs),
+    thunk_wasm_compute_ms: round4(clampedWasmMs),
+    mm_fault_cow_ms: round4(clampedFaultMs),
+    bucket_sum_ms: round4(sumCheck),
+    thunk_calls: hostCalls,
+    us_per_call: hostCalls > 0 ? round4((clampedBoundaryMs * 1000.0) / hostCalls) : 0,
+    cow_faults: cowFaults,
+    same_rip_restarts: sameRipRestarts,
+    pixel_staging_bytes: pixelStagingBytes,
+    metadata_copy_bytes: metadataCopyBytes,
+  };
+}
+
+function subsystemBreakdown(workloadKey, g) {
+  const keys = workloadKey === "desktop_doc_app"
+    ? ["archive_inflate_ms", "image_decode_blit_ms", "text_and_ui_ms", "scroll_composite_ms", "hash_verify_ms"]
+    : ["physics_ai_ms", "tilemap_bg_ms", "sprite_blend_ms", "hud_text_ms", "present_ms"];
+  const total = Number(g.total_workload_ms);
+  const items = keys.map((k) => {
+    const ms = Number(g[k] ?? 0);
+    const share = total > 0 ? ms / total : 0;
+    const amdahlCeiling = share < 0.9999 ? 1.0 / (1.0 - share) : 999.0;
+    return {
+      subsystem: k.replace(/_ms$/, ""),
+      ms: round4(ms),
+      share_pct: round4(share * 100.0),
+      amdahl_max_speedup_if_infinite: round4(amdahlCeiling),
+    };
+  });
+  items.sort((a, b) => b.ms - a.ms);
+  return items;
+}
+
+const baseRaw = readJsonIfExists(join(outDir, `${baselineArm}-raw.json`));
+if (!baseRaw) throw new Error(`missing baseline raw JSON: ${baselineArm}-raw.json`);
+const baseExit = readJsonIfExists(join(outDir, `${baselineArm}-exit.json`));
+const candRaw = candidateArm ? readJsonIfExists(join(outDir, `${candidateArm}-raw.json`)) : null;
+const candExit = candidateArm ? readJsonIfExists(join(outDir, `${candidateArm}-exit.json`)) : null;
+
+const report = {
+  schema: "kwfex.real_app_profile.report.v1",
+  liveLinuxIntegration: true,
+  runtime: "Wine 11.0 x86-64 (ABI 10 Linux)",
+  baseline_arm: baselineArm,
+  candidate_arm: candidateArm,
+  vm_halts: {
+    [baselineArm]: baseExit,
+    ...(candidateArm ? { [candidateArm]: candExit } : {}),
+  },
+  workloads: {},
+};
+
+for (const wKey of ["desktop_doc_app", "game2d_loop_app"]) {
+  const bEntry = baseRaw.workloads[wKey];
+  if (!bEntry) throw new Error(`missing workload ${wKey} in ${baselineArm}`);
+  const bStats = readJsonIfExists(join(outDir, `${baselineArm}-${wKey}-stats.json`));
+  const bBuckets = buildBuckets(bEntry, bStats);
+  const bSubs = subsystemBreakdown(wKey, bEntry.guest_result);
+
+  let candSummary = null;
+  let wholeAppSpeedup = null;
+  let parityOk = null;
+  if (candRaw?.workloads?.[wKey]) {
+    const cEntry = candRaw.workloads[wKey];
+    const cStats = readJsonIfExists(join(outDir, `${candidateArm}-${wKey}-stats.json`));
+    const cBuckets = buildBuckets(cEntry, cStats);
+    const cSubs = subsystemBreakdown(wKey, cEntry.guest_result);
+    parityOk = bEntry.guest_result.final_fb_sha256 === cEntry.guest_result.final_fb_sha256;
+    if (!parityOk) {
+      throw new Error(`pixel SHA-256 mismatch on ${wKey}: base=${bEntry.guest_result.final_fb_sha256} cand=${cEntry.guest_result.final_fb_sha256}`);
+    }
+    wholeAppSpeedup = cBuckets.steady_workload_ms > 0
+      ? round4(bBuckets.steady_workload_ms / cBuckets.steady_workload_ms)
+      : null;
+    candSummary = { buckets: cBuckets, subsystems: cSubs, guest_result: cEntry.guest_result };
+  }
+
+  report.workloads[wKey] = {
+    baseline: {
+      buckets: bBuckets,
+      subsystems: bSubs,
+      guest_result: bEntry.guest_result,
+    },
+    candidate: candSummary,
+    parity_ok: parityOk,
+    amdahl_whole_app_speedup: wholeAppSpeedup,
+    top_bottleneck: bSubs[0],
+  };
+
+  console.log(`\n=== ${wKey} (${baselineArm}) ===`);
+  console.log(
+    `startup_init_ms=${bBuckets.startup_init_ms} steady_workload_ms=${bBuckets.steady_workload_ms} ` +
+    `guest_x86_linux_ms=${bBuckets.guest_x86_and_linux_ms} boundary_ms=${bBuckets.thunk_host_boundary_ms} ` +
+    `wasm_ms=${bBuckets.thunk_wasm_compute_ms} mm_cow_ms=${bBuckets.mm_fault_cow_ms} ` +
+    `sha=${bEntry.guest_result.final_fb_sha256.slice(0, 12)}` +
+    (wKey === "game2d_loop_app" ? ` p50=${bEntry.guest_result.p50_frame_ms}ms p95=${bEntry.guest_result.p95_frame_ms}ms fps=${bEntry.guest_result.fps}` : ""),
+  );
+  for (const s of bSubs) {
+    console.log(`  - ${s.subsystem.padEnd(20)} ${String(s.ms).padStart(9)} ms  (${String(s.share_pct).padStart(5)}%)  Amdahl_max=${s.amdahl_max_speedup_if_infinite}x`);
+  }
+  if (wholeAppSpeedup !== null) {
+    console.log(`  -> whole-app speedup (${baselineArm} / ${candidateArm}) = ${wholeAppSpeedup}x (parity_ok=${parityOk})`);
+  }
+}
+
+writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+console.log(`\nREAL_APP_PROFILE_REPORT=PASS path=${reportPath} baseline=${baselineArm} candidate=${candidateArm ?? "none"}`);

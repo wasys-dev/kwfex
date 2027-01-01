@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: MIT
+name: AGY Real Windows App & 2D Game Wine 11.0 Profiler
+
+on:
+  pull_request:
+    paths:
+      - 'test/real-app-profile/**'
+      - '.github/workflows/agy-real-app-wine-profile.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: agy-real-app-profile-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-pe-workloads:
+    name: Build desktop_doc_app.exe (zlib 1.3.1) & game2d_loop_app.exe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ZLIB_VERSION: 1.3.1
+      ZLIB_SHA256: 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install MinGW-w64 cross-compiler & check JS syntax
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix curl tar xz-utils make
+          node --check test/real-app-profile/run_real_app_profile.mjs
+          node --check test/real-app-profile/profile_breakdown.mjs
+
+      - name: Build static zlib 1.3.1 for Windows x86-64 (MinGW)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zlib-src" "$RUNNER_TEMP/zlib-out"
+          curl -fsSL --retry 3 "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" \
+            -o "$RUNNER_TEMP/zlib.tar.gz"
+          echo "${ZLIB_SHA256}  $RUNNER_TEMP/zlib.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/zlib.tar.gz" -C "$RUNNER_TEMP/zlib-src" --strip-components=1
+          CC=x86_64-w64-mingw32-gcc-posix
+          command -v "$CC" >/dev/null || CC=x86_64-w64-mingw32-gcc
+          AR=x86_64-w64-mingw32-ar
+          cd "$RUNNER_TEMP/zlib-src"
+          for src in adler32.c compress.c crc32.c deflate.c inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c; do
+            "$CC" -O2 -DNO_GZIP -c "$src" -o "$RUNNER_TEMP/zlib-out/${src%.c}.o"
+          done
+          "$AR" rcs "$RUNNER_TEMP/zlib-out/libz.a" "$RUNNER_TEMP/zlib-out"/*.o
+          ls -la "$RUNNER_TEMP/zlib-out/libz.a"
+
+      - name: Compile desktop_doc_app.exe & game2d_loop_app.exe
+        run: |
+          set -euo pipefail
+          CC=x86_64-w64-mingw32-gcc-posix
+          command -v "$CC" >/dev/null || CC=x86_64-w64-mingw32-gcc
+          mkdir -p out/real-app-pe
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe \
+            -o out/real-app-pe/desktop_doc_app.exe \
+            test/real-app-profile/pe/desktop_doc_app.c \
+            "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -I test/real-app-profile/pe \
+            -o out/real-app-pe/game2d_loop_app.exe \
+            test/real-app-profile/pe/game2d_loop_app.c \
+            -lmsimg32 -lgdi32 -luser32
+          ls -lh out/real-app-pe/
+          sha256sum out/real-app-pe/*.exe > out/real-app-pe/SHA256SUMS
+          cat out/real-app-pe/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: real-app-profile-pe-${{ github.sha }}
+          path: out/real-app-pe
+          retention-days: 14
+
+  live-abi10-profile-stock:
+    name: Live ABI 10 Linux Wine 11.0 Whole-System Profile (Stock x86 Baseline)
+    needs: [build-pe-workloads]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: real-app-profile-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - name: Boot ABI 10 Linux Wine 11.0 and run both real-app workloads
+        timeout-minutes: 22
+        run: |
+          set -euo pipefail
+          wdir="$RUNNER_TEMP/real-app-vm-work"
+          mkdir -p "$wdir" out/real-app-profile
+
+          node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
+            --arm stock_x86 \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$PWD/vendor/unkernel" \
+            --work "$wdir" \
+            --out "$PWD/out/real-app-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe"
+
+          node test/real-app-profile/profile_breakdown.mjs \
+            --dir "$PWD/out/real-app-profile" \
+            --baseline stock_x86 \
+            --out "$PWD/out/real-app-profile/real_app_profile_report.json" \
+            | tee out/real-app-profile/summary-banner.txt
+
+      - name: Upload real-app profile report & raw logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-app-profile-report-${{ github.sha }}
+          path: out/real-app-profile
+          retention-days: 14
+          if-no-files-found: warn
