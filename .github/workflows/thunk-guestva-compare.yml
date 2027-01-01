@@ -86,6 +86,11 @@ jobs:
             "sha256:9dedff39c0a9f5afe66181c634b909f87d5a0881b4c6816db770c567b122dd58" \
             "$RUNNER_TEMP/guestva-pinned-z2-fair-wine"
           download_pinned \
+            "53091359586" "18382108195" \
+            "wine-win32u-live-vtable-m1-4b8e3372c0299c262f6a7e5691922e6f3347d2c6" \
+            "sha256:6fc31faf42ba2c6c8b523923df5d688be60a2cebadad79c3968c2af6e7795ab4" \
+            "$RUNNER_TEMP/guestva-pinned-z2-vtable-m1"
+          download_pinned \
             "53073871131" "18374956989" \
             "wine-win32u-live-multiop-62265e4a526fc5b44692320db09998615acf2510" \
             "sha256:6bf7278f237dcb68c5bb685db76ecfe13a804f621eb18c60b91715c8ee397f3c" \
@@ -141,6 +146,9 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18376820580" \
             --jq 'select(.size_in_bytes == 76049 and .digest == "sha256:9dedff39c0a9f5afe66181c634b909f87d5a0881b4c6816db770c567b122dd58" and .workflow_run.id == 53073871131 and .workflow_run.head_sha == "b41838760dc177f8d82886507d71a418acb6dc17") | .id' \
             | grep -Fx '18376820580'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18382108195" \
+            --jq 'select(.size_in_bytes == 26387 and .digest == "sha256:6fc31faf42ba2c6c8b523923df5d688be60a2cebadad79c3968c2af6e7795ab4" and .workflow_run.id == 53091359586 and .workflow_run.head_sha == "bb13e63aa644d73c950c1959a9b7c5993fd4d7a6") | .id' \
+            | grep -Fx '18382108195'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18374956989" \
             --jq 'select(.size_in_bytes == 26832 and .digest == "sha256:6bf7278f237dcb68c5bb685db76ecfe13a804f621eb18c60b91715c8ee397f3c" and .workflow_run.id == 53073871131 and .workflow_run.head_sha == "b41838760dc177f8d82886507d71a418acb6dc17") | .id' \
             | grep -Fx '18374956989'
@@ -239,6 +247,10 @@ jobs:
           mapfile -t z2_summaries < <(find "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" -type f -name live-wine-inline-d-summary.json -print)
           [[ "${#z2_summaries[@]}" -eq 1 ]]
           test -s "${z2_summaries[0]}"
+          mapfile -t z2_vtable_m1_summaries < <(find "$RUNNER_TEMP/guestva-pinned-z2-vtable-m1" -type f -name live-wine-vtable-m1-summary.json -print)
+          [[ "${#z2_vtable_m1_summaries[@]}" -eq 1 ]]
+          test -s "${z2_vtable_m1_summaries[0]}"
+          echo "Z2_VTABLE_M1_PATH=$RUNNER_TEMP/guestva-pinned-z2-vtable-m1" >> "$GITHUB_ENV"
           mapfile -t z2_multiop_summaries < <(find "$RUNNER_TEMP/guestva-pinned-z2-multiop" -type f -name live-wine-multiop-summary.json -print)
           [[ "${#z2_multiop_summaries[@]}" -eq 1 ]]
           test -s "${z2_multiop_summaries[0]}"
@@ -482,6 +494,7 @@ jobs:
             --c1-frontend-dir "$RUNNER_TEMP/guestva-pinned-c1" \
             --c1-atomic-preflight-log "$C1_ATOMIC_PREFLIGHT_LOG" \
             --z2-live-wine-dir "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" \
+            --z2-vtable-m1-dir "$Z2_VTABLE_M1_PATH" \
             --z2-multiop-dir "$RUNNER_TEMP/guestva-pinned-z2-multiop" \
             --z2-multiop-intermediate-dir "$Z2_MULTIOP_INTERMEDIATE_PATH" \
             --z2-multiop-reference-dir "$Z2_MULTIOP_REFERENCE_PATH" \
@@ -574,7 +587,28 @@ jobs:
             .fiveWayAttributionMatrix.rows[1].id == "manual_wasm_live_fastmem" and
             .fiveWayAttributionMatrix.rows[2].id == "llvm_auto_wasm_live_fastmem" and
             .fiveWayAttributionMatrix.rows[3].evidenceClass == "v8_mock_tlb_only" and
-            .fiveWayAttributionMatrix.rows[4].liveM1Status == "pending_live_m1" and
+            .fiveWayAttributionMatrix.rows[4].id == "upstream_dibdrv_component_wasm_fastmem" and
+            .fiveWayAttributionMatrix.rows[4].liveLinuxIntegration == true and
+            .fiveWayAttributionMatrix.rows[4].evidenceClass == "live_abi10_linux" and
+            .fiveWayAttributionMatrix.rows[4].liveM1Status == "live_verified_m1" and
+            .fiveWayAttributionMatrix.rows[4].upstreamC1M1Status == "pending_live_c1_wiring" and
+            (.fiveWayAttributionMatrix.rows[4].resultsByCase | length) == 14 and
+            .z2LiveVtableM1.status == "live_verified_m1" and
+            .z2LiveVtableM1.liveLinuxIntegration == true and
+            .z2LiveVtableM1.evidenceClass == "live_abi10_linux" and
+            .z2LiveVtableM1.artifactId == "18382108195" and
+            .z2LiveVtableM1.parityCases == 14 and
+            .z2LiveVtableM1.pixelStagingBytes == 0 and
+            .z2LiveVtableM1.metadataCopyBytes == 228480 and
+            .z2LiveVtableM1.faultHandling.manualV128.faultRect == 1 and
+            .z2LiveVtableM1.faultHandling.manualV128.multiRectPreflightFaults == 1 and
+            .z2LiveVtableM1.faultHandling.manualV128.x86FallbackCalls == 0 and
+            .z2LiveVtableM1.faultHandling.upstreamH3.faultRect == 1 and
+            .z2LiveVtableM1.faultHandling.upstreamH3.multiRectPreflightFaults == 1 and
+            .z2LiveVtableM1.faultHandling.upstreamH3.x86FallbackCalls == 0 and
+            .z2LiveVtableM1.vmHalts.count == 3 and
+            .z2LiveVtableM1.vmHalts.expected == 3 and
+            all(.z2LiveVtableM1.rows[]; .stockQpcMs > 0 and .manualVtableQpcMs > 0 and .upstreamH3QpcMs > 0 and (.outputSha256 | test("^[0-9a-f]{64}$"))) and
             .h3DibdrvStageAttribution.artifactId == "18378096483" and
             .h3DibdrvStageAttribution.liveLinuxIntegration == false and
             .h3DibdrvStageAttribution.fastMemStructuralBaseline.classification == "v8_mock_tlb_only" and
@@ -643,9 +677,18 @@ jobs:
                 structuralAblation: .matchedStageCostAblation.structuralAblation
               },
               fiveWayAttributionMatrix: {
-                rows: [.fiveWayAttributionMatrix.rows[] | { id, evidenceClass, liveLinuxIntegration, liveM1Status }],
+                rows: [.fiveWayAttributionMatrix.rows[] | { id, evidenceClass, liveLinuxIntegration, liveM1Status, upstreamC1M1Status, artifactId }],
                 crossScopeRatiosAllowed: .fiveWayAttributionMatrix.crossScopeRatiosAllowed,
                 liveTimingC1Provenance: .fiveWayAttributionMatrix.liveTimingC1Provenance
+              },
+              z2LiveVtableM1: {
+                status: .z2LiveVtableM1.status,
+                artifactId: .z2LiveVtableM1.artifactId,
+                parityCases: .z2LiveVtableM1.parityCases,
+                pixelStagingBytes: .z2LiveVtableM1.pixelStagingBytes,
+                metadataCopyBytes: .z2LiveVtableM1.metadataCopyBytes,
+                faultHandling: .z2LiveVtableM1.faultHandling,
+                vmHalts: .z2LiveVtableM1.vmHalts
               },
               h3DibdrvStageAttribution: {
                 artifactId: .h3DibdrvStageAttribution.artifactId,
@@ -716,7 +759,12 @@ jobs:
             "C1 provenance: Z2 live Wine runs \(.fiveWayAttributionMatrix.liveTimingC1Provenance.relatedPinnedRuns | tojson) embed earlier C1 artifact \(.fiveWayAttributionMatrix.liveTimingC1Provenance.embeddedC1ArtifactId); newer C1 i16x8 narrowing revisions \(.fiveWayAttributionMatrix.liveTimingC1Provenance.newerC1I16x8NarrowingRevisionsNotRepresented | tojson) are not represented in these timings.",
             "| Evidence path | Evidence class | Live Linux | Detail | Live M1 status |",
             "| --- | --- | --- | --- | --- |",
-            (.fiveWayAttributionMatrix.rows[] | "| \(.label) | \(.evidenceClass) | \(.liveLinuxIntegration) | \((.resultsBySize // .arms // .stage) | tojson) | \(.liveM1Status // \"not applicable\") |"),
+            (.fiveWayAttributionMatrix.rows[] | "| \(.label) | \(.evidenceClass) | \(.liveLinuxIntegration) | \((.resultsBySize // .arms // .stage // .resultsByCase) | tojson) | \(.liveM1Status // \"not applicable\") |"),
+            "Live M1 vtable evidence: artifact \(.z2LiveVtableM1.artifactId), run \(.z2LiveVtableM1.runId), 14 byte-exact operation/size cases. `v_m1_upstream_h3` is compiled upstream Wine 11.0 primitives via the H3 KPF1 module and live FastMem; `v_m1_upstream_c1` remains pending separate live C1 wiring.",
+            "| Operation | Size | Stock QPC ms | Manual vtable QPC ms | Stock/manual | Upstream H3 QPC ms | Stock/upstream H3 | Output SHA-256 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+            (.fiveWayAttributionMatrix.rows[4].resultsByCase[] | "| \(.op) | \(.size) | \(.stockQpcMs) | \(.manualVtableQpcMs) | \(.manualVtableSpeedupVsStock)x | \(.upstreamH3QpcMs) | \(.upstreamH3SpeedupVsStock)x | \(.outputSha256) |"),
+            "M1 safety: faultRect=\(.z2LiveVtableM1.faultHandling.manualV128.faultRect)/\(.z2LiveVtableM1.faultHandling.upstreamH3.faultRect), multi_pf=\(.z2LiveVtableM1.faultHandling.manualV128.multiRectPreflightFaults)/\(.z2LiveVtableM1.faultHandling.upstreamH3.multiRectPreflightFaults), stock_x86=0, pixel_staging_bytes=\(.z2LiveVtableM1.pixelStagingBytes), metadata_copy_bytes=\(.z2LiveVtableM1.metadataCopyBytes), clean VM halts=\(.z2LiveVtableM1.vmHalts.count)/\(.z2LiveVtableM1.vmHalts.expected).",
             "PE dispatch stage is separate. Stock PE dispatch timing was not emitted. Manual SIMD and LLVM-auto SIMD each use five observed PE calls; primary versus checked Mode C fallback commits remain explicit:",
             (.matchedStageCostAblation.stageWindows.peSmoke.arms[] | "| \(.arm) | \(.implementationClass) | \(.totalDispatchMs) ms | attempts=\(.dispatchAttempts) commits=\(.wasmBlendCommits) primary/fallback=\(.primaryCommits)/\(.checkedModeCFallbackCommits) x86Fallback=\(.x86FallbackCalls) codeFlagViolations=\(.codeFlagDirectWriteViolations) |"),
             "The repeat_ab aggregate host/Wasm timings and counters share one exact 136-call stats window (both sizes, eight warmups, 128 timed calls). It is distinct from each per-size QPC row; no per-size timed-only counter join is claimed:",
