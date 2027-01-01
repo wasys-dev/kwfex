@@ -9721,11 +9721,11 @@ static int32_t displacement_map_32_bsc(
 }
 
 __attribute__((noinline))
-static uint32_t ms_avg_px_scalar(const uint32_t *acc4, uint32_t recip_q16) {
-  volatile uint32_t ob = (acc4[0] * recip_q16 + 32768u) >> 16;
-  volatile uint32_t og = (acc4[1] * recip_q16 + 32768u) >> 16;
-  volatile uint32_t or_ = (acc4[2] * recip_q16 + 32768u) >> 16;
-  volatile uint32_t oa = (acc4[3] * recip_q16 + 32768u) >> 16;
+static uint32_t ms_avg_px_scalar(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t recip_q16) {
+  uint32_t ob = (a0 * recip_q16 + 32768u) >> 16;
+  uint32_t og = (a1 * recip_q16 + 32768u) >> 16;
+  uint32_t or_ = (a2 * recip_q16 + 32768u) >> 16;
+  uint32_t oa = (a3 * recip_q16 + 32768u) >> 16;
   if (ob > 255u) ob = 255u;
   if (og > 255u) og = 255u;
   if (or_ > 255u) or_ = 255u;
@@ -9757,7 +9757,7 @@ static int32_t pixelate_mosaic_32_bsc(
   gva_sc_init_bsc(&s_sc, src_va, rb, h, s_stride, bsc);
 
   const int32_t strip_w = (256 / bx) * bx;
-  uint32_t acc[128][4];
+  uint32_t acc0[128], acc1[128], acc2[128], acc3[128];
   uint32_t avg_px[128];
 
   for (int32_t y0 = 0; y0 < h; y0 += by) {
@@ -9767,7 +9767,7 @@ static int32_t pixelate_mosaic_32_bsc(
       const int32_t nblk = (sw + bx - 1) / bx;
       #pragma clang loop vectorize(disable) unroll(disable)
       for (int32_t b = 0; b < nblk; ++b) {
-        acc[b][0] = 0u; acc[b][1] = 0u; acc[b][2] = 0u; acc[b][3] = 0u;
+        acc0[b] = 0u; acc1[b] = 0u; acc2[b] = 0u; acc3[b] = 0u;
       }
       for (int32_t dy = 0; dy < bh; ++dy) {
         uint64_t s_va = src_va + (uint64_t)((int64_t)(y0 + dy) * (int64_t)s_stride) + (uint64_t)(x0 * 4);
@@ -9783,10 +9783,10 @@ static int32_t pixelate_mosaic_32_bsc(
           for (int32_t k = 0; k < px; ++k) {
             const uint32_t p = back_load_u32(s_off + (uint64_t)(k * 4));
             const int32_t bi = (x + k) / bx;
-            acc[bi][0] += p & 0xffu;
-            acc[bi][1] += (p >> 8) & 0xffu;
-            acc[bi][2] += (p >> 16) & 0xffu;
-            acc[bi][3] += (p >> 24) & 0xffu;
+            acc0[bi] += p & 0xffu;
+            acc1[bi] += (p >> 8) & 0xffu;
+            acc2[bi] += (p >> 16) & 0xffu;
+            acc3[bi] += (p >> 24) & 0xffu;
           }
           x += px;
           s_va += (uint64_t)(uint32_t)(px * 4);
@@ -9800,7 +9800,7 @@ static int32_t pixelate_mosaic_32_bsc(
         const int32_t bw = ((b + 1) * bx <= sw) ? bx : (sw - b * bx);
         const uint32_t cnt = (uint32_t)(bw * bh);
         const uint32_t recip = (cnt == full_cnt) ? full_recip : ((65536u + (cnt >> 1)) / cnt);
-        avg_px[b] = ms_avg_px_scalar(acc[b], recip);
+        avg_px[b] = ms_avg_px_scalar(acc0[b], acc1[b], acc2[b], acc3[b], recip);
       }
       for (int32_t dy = 0; dy < bh; ++dy) {
         const uint64_t d_row = dst_va + (uint64_t)((int64_t)(y0 + dy) * (int64_t)d_stride) + (uint64_t)(x0 * 4);
