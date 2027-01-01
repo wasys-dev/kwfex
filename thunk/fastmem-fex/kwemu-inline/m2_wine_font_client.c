@@ -40,6 +40,45 @@ static const BYTE masks[8] = {0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01};
 #include "wine-freetype-functions.inc"
 #pragma GCC diagnostic pop
 
+/* A fresh load must reproduce the outline before the second raster call.
+ * Wine's mono function translates the slot in place. */
+struct outline_copy {
+	short points_count, contours_count;
+	int flags;
+	FT_Vector points[4096];
+	BYTE tags[4096];
+	short contours[1024];
+};
+
+static int copy_outline(struct outline_copy *copy, const FT_Outline *outline, int compare)
+{
+	if (!outline || outline->n_points < 1 || outline->n_points > 4096 ||
+	    outline->n_contours < 1 || outline->n_contours > 1024 ||
+	    !outline->points || !outline->tags || !outline->contours) return 0;
+	size_t points = (size_t)outline->n_points * sizeof(*outline->points);
+	size_t tags = (size_t)outline->n_points;
+	size_t contours = (size_t)outline->n_contours * sizeof(*outline->contours);
+	if (compare)
+		return copy->points_count == outline->n_points && copy->contours_count == outline->n_contours &&
+		       copy->flags == outline->flags && !memcmp(copy->points, outline->points, points) &&
+		       !memcmp(copy->tags, outline->tags, tags) && !memcmp(copy->contours, outline->contours, contours);
+	copy->points_count = outline->n_points;
+	copy->contours_count = outline->n_contours;
+	copy->flags = outline->flags;
+	memcpy(copy->points, outline->points, points);
+	memcpy(copy->tags, outline->tags, tags);
+	memcpy(copy->contours, outline->contours, contours);
+	return 1;
+}
+
+enum { MONO_GUARD = 16 };
+static int mono_guards_ok(const BYTE *storage, DWORD bytes)
+{
+	for (unsigned i = 0; i < MONO_GUARD; ++i)
+		if (storage[i] != 0xa5 || storage[MONO_GUARD + bytes + i] != 0xa5) return 0;
+	return 1;
+}
+
 int main(void)
 {
 	static const int heights[] = {
@@ -57,7 +96,12 @@ int main(void)
 	size_t ink = 0;
 	size_t wine_gray_ink = 0;
 	DWORD wine_gray_bytes = 0;
-	BYTE *wine_gray = NULL;
+	BYTE *wine_gray = NULL, *mono_storage = NULL, *seed_storage = NULL;
+	struct outline_copy *original = NULL;
+	DWORD mono_width = 0, mono_rows = 0, mono_pitch = 0, mono_bytes = 0;
+	size_t mono_ink = 0;
+	uint64_t mono_hash = UINT64_C(14695981039346656037);
+	uint64_t seed_hash = UINT64_C(14695981039346656037);
 	if (FT_Init_FreeType(&library) || FT_New_Face(library, "/DejaVuSans.ttf", 0, &face)) goto done;
 	FT_Library_Version(library, &major, &minor, &patch);
 	engine = FT_Get_TrueType_Engine_Type(library);
@@ -116,8 +160,77 @@ int main(void)
 		wine_gray_hash = (wine_gray_hash ^ pixel) * UINT64_C(1099511628211);
 	}
 	if (!wine_gray_ink) goto done;
+
+	/* Reload the original outline. Extend the right side of the pixel box
+	 * minimally to exercise both a partial byte and whole padding bytes. */
+	if (FT_Load_Char(face, 'g', FT_LOAD_DEFAULT) ||
+	    face->glyph->format != FT_GLYPH_FORMAT_OUTLINE ||
+	    !(original = malloc(sizeof(*original))) ||
+	    !copy_outline(original, &face->glyph->outline, 0)) goto done;
+	FT_BBox mono_box;
+	FT_Outline_Get_CBox(&face->glyph->outline, &mono_box);
+	if (mono_box.xMin < -65536L * 64 || mono_box.yMin < -65536L * 64 ||
+	    mono_box.xMax > 65536L * 64 || mono_box.yMax > 65536L * 64 ||
+	    mono_box.xMax <= mono_box.xMin || mono_box.yMax <= mono_box.yMin) goto done;
+	mono_box.xMin &= ~63L;
+	mono_box.yMin &= ~63L;
+	mono_box.xMax = (mono_box.xMax + 63) & ~63L;
+	mono_box.yMax = (mono_box.yMax + 63) & ~63L;
+	if (mono_box.xMax - mono_box.xMin > 1024L * 64 ||
+	    mono_box.yMax - mono_box.yMin > 1024L * 64) goto done;
+	mono_width = (DWORD)((mono_box.xMax - mono_box.xMin) >> 6);
+	mono_rows = (DWORD)((mono_box.yMax - mono_box.yMin) >> 6);
+	while (!(mono_width & 7u) || ((mono_width + 7u) >> 3) >= (((mono_width + 31u) >> 5) << 2)) {
+		if (++mono_width > 1024u) goto done;
+		mono_box.xMax += 64;
+	}
+	mono_pitch = ((mono_width + 31u) >> 5) << 2;
+	mono_bytes = get_mono_glyph_bitmap(face->glyph, mono_box, 0, NULL, 0, NULL);
+	if (!mono_bytes || mono_bytes != mono_pitch * mono_rows || mono_bytes > 1048576u ||
+	    !(mono_storage = malloc((size_t)mono_bytes + 2 * MONO_GUARD)) ||
+	    !(seed_storage = malloc((size_t)mono_bytes + 2 * MONO_GUARD))) goto done;
+	memset(mono_storage, 0xa5, (size_t)mono_bytes + 2 * MONO_GUARD);
+	memset(seed_storage, 0xa5, (size_t)mono_bytes + 2 * MONO_GUARD);
+	BYTE *mono = mono_storage + MONO_GUARD, *seed = seed_storage + MONO_GUARD;
+	if (get_mono_glyph_bitmap(face->glyph, mono_box, 0, NULL, mono_bytes, mono) != mono_bytes ||
+	    !mono_guards_ok(mono_storage, mono_bytes)) goto done;
+	DWORD row_bytes = (mono_width + 7u) >> 3;
+	BYTE tail_mask = (BYTE)(0xffu << (8u - (mono_width & 7u)));
+	for (DWORD y = 0; y < mono_rows; ++y) {
+		BYTE *row = mono + (size_t)y * mono_pitch;
+		if (row[row_bytes - 1] & (BYTE)~tail_mask) goto done;
+		for (DWORD x = row_bytes; x < mono_pitch; ++x) if (row[x]) goto done;
+		for (DWORD x = 0; x < mono_width; ++x) mono_ink += (row[x >> 3] >> (7u - (x & 7u))) & 1u;
+		memset(seed + (size_t)y * mono_pitch, 0, row_bytes);
+		seed[(size_t)y * mono_pitch + row_bytes - 1] = (BYTE)(0xa5 & (BYTE)~tail_mask);
+	}
+	if (!mono_ink || FT_Load_Char(face, 'g', FT_LOAD_DEFAULT) ||
+	    face->glyph->format != FT_GLYPH_FORMAT_OUTLINE ||
+	    !copy_outline(original, &face->glyph->outline, 1)) goto done;
+	/* Rasterize the reloaded outline into a target with nonzero tail bits and
+	 * row padding. The active pixels start clear so dropout decisions match. */
+	FT_Outline_Translate(&face->glyph->outline, -mono_box.xMin, -mono_box.yMin);
+	FT_Bitmap mono_bitmap = {0};
+	mono_bitmap.width = mono_width;
+	mono_bitmap.rows = mono_rows;
+	mono_bitmap.pitch = (int)mono_pitch;
+	mono_bitmap.buffer = seed;
+	mono_bitmap.num_grays = 2;
+	mono_bitmap.pixel_mode = FT_PIXEL_MODE_MONO;
+	if (FT_Outline_Get_Bitmap(library, &face->glyph->outline, &mono_bitmap) ||
+	    !mono_guards_ok(seed_storage, mono_bytes)) goto done;
+	for (DWORD y = 0; y < mono_rows; ++y) for (DWORD x = 0; x < mono_pitch; ++x) {
+		size_t i = (size_t)y * mono_pitch + x;
+		BYTE initial = x >= row_bytes ? 0xa5 : x == row_bytes - 1 ? (BYTE)(0xa5 & (BYTE)~tail_mask) : 0;
+		if (seed[i] != (BYTE)(mono[i] | initial)) goto done;
+		mono_hash = (mono_hash ^ mono[i]) * UINT64_C(1099511628211);
+		seed_hash = (seed_hash ^ seed[i]) * UINT64_C(1099511628211);
+	}
 	rc = 0;
 done:
+	free(original);
+	free(seed_storage);
+	free(mono_storage);
 	free(wine_gray);
 	if (face && FT_Done_Face(face)) rc = 1;
 	if (library && FT_Done_FreeType(library)) rc = 1;
@@ -131,7 +244,11 @@ done:
 	printf("],\"ppem\":[");
 	for (unsigned i = 0; i < N; ++i) printf("%s%d", i ? "," : "", ppem[i]);
 	printf("],\"renderHeight\":%d,\"renderPpem\":%d,\"ink\":%zu,\"pixelHash\":\"%016" PRIx64 "\",\"warnings\":%u,"
-	       "\"wineGrayHash\":\"%016" PRIx64 "\",\"wineGrayBytes\":%" PRIu32 ",\"wineGrayInk\":%zu}\n",
+	       "\"wineGrayHash\":\"%016" PRIx64 "\",\"wineGrayBytes\":%" PRIu32 ",\"wineGrayInk\":%zu,",
 	       RENDER_HEIGHT, render_ppem, ink, hash, warnings, wine_gray_hash, wine_gray_bytes, wine_gray_ink);
+	printf("\"wineMonoHash\":\"%016" PRIx64 "\",\"wineMonoSeedHash\":\"%016" PRIx64 "\","
+	       "\"wineMonoBytes\":%" PRIu32 ",\"wineMonoInk\":%zu,\"wineMonoWidth\":%" PRIu32 ","
+	       "\"wineMonoRows\":%" PRIu32 ",\"wineMonoPitch\":%" PRIu32 "}\n",
+	       mono_hash, seed_hash, mono_bytes, mono_ink, mono_width, mono_rows, mono_pitch);
 	return 0;
 }

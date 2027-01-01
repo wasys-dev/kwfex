@@ -34,7 +34,8 @@ for v in 'MAJOR 2' 'MINOR 13' 'PATCH 3'; do
 done
 for f in "$config/freetype/config/ftmodule.h" "$config/freetype/config/ftoption.h" \
          "$mm/contract.h" "$mm/sha256.h" "$here/m2_freetype_exports.map" \
-         "$ft/src/base/ftcalc.c" "$ft/src/base/fttrigon.c" "$ft/src/base/ftoutln.c"; do
+         "$ft/src/base/ftcalc.c" "$ft/src/base/fttrigon.c" "$ft/src/base/ftoutln.c" \
+         "$ft/src/raster/raster.c"; do
   [[ -f $f ]] || { echo "missing input: $f" >&2; exit 2; }
 done
 
@@ -44,7 +45,7 @@ common=(-O2 -fPIC -shared -DFT2_BUILD_LIBRARY -I "$config" -I "$ft/include" \
 # Match the modules used by the existing stock CI arm. Do not restrict its
 # exports or link it into the thunk.
 gcc "${common[@]}" \
-  "$ft"/src/{base/{ftsystem,ftinit,ftbase,ftdebug,ftwinfnt},sfnt/sfnt,truetype/truetype,smooth/smooth}.c \
+  "$ft"/src/{base/{ftsystem,ftinit,ftbase,ftdebug,ftwinfnt},sfnt/sfnt,truetype/truetype,smooth/smooth,raster/raster}.c \
   -o "$out/stock/libfreetype.so.6" -lm
 # Compile only the upstream arithmetic, trigonometry, and outline units for the thunk.
 # Section GC and the export map retain the public math functions and their

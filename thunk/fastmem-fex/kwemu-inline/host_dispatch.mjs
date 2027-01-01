@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '1b8c8d81b5aeb76cadf4a26502048704f234b7be5fc1697a37908ea08287ffaa';
+  'cdfa90c66009ac8d0f09e6c79bf439363f24d2cab72db5b2749e669abf5562ce';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -1094,6 +1094,17 @@ function makeM2FreeTypeImports(entry) {
           // The kernel already copied the entire span to private staging in
           // this synchronous UP operation. Consume it before any other access.
           const base = address(guestVa);
+          // Use the same LP64 descriptor snapshot as the renderer. A packed
+          // monochrome row publishes no pitch padding, unlike a gray row.
+          if (base === active.m2BitmapDescriptor && u32(length) === 40) {
+            const start = toIndex(activeM2StagePointer(40), 'M2 bitmap descriptor');
+            const view = new DataView(active.memory.buffer, start, 40);
+            const rows = view.getUint32(0, true);
+            const width = view.getUint32(4, true);
+            const pitch = view.getUint32(8, true);
+            active.m2BitmapBytes = rows * (view.getUint8(26) === 1 ? Math.ceil(width / 8) : pitch);
+            active.m2BitmapDescriptor = null;
+          }
           active.m2ReadStage = { base, size: u64(length), nextVa: base,
             stage: activeM2StagePointer(u32(length)) };
         }
@@ -1373,6 +1384,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const beforeTables = parsed.ok && parsed.op === 25 ? entry.body.exports.m2r_glyph_call_count(13) : null;
     const bitmap = parsed.ok && parsed.op === 26;
     active.m2BitmapRead = bitmap;
+    if (bitmap) active.m2BitmapDescriptor = parsed.outBmpMetaVa;
     const info = parsed.ok && parsed.op === 27;
     const beforeBitmap = bitmap ? entry.body.exports.m2r_glyph_call_count(14) : null;
     const beforeInfoQuery = info ? entry.body.exports.m2r_glyph_call_count(15) : null;
@@ -1483,8 +1495,9 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     }
     if (bitmap) {
       assert.equal(entry.body.exports.m2r_glyph_call_count(14) - beforeBitmap, status === 0 ? 1 : 0);
-      assert.equal(rawWriteByteDelta, status === 0 ? parsed.arenaCap : 0);
+      assert.equal(rawWriteByteDelta, status === 0 ? active.m2BitmapBytes : 0);
       if (status === 0) {
+        assert(rawWriteByteDelta > 0 && rawWriteByteDelta <= parsed.arenaCap);
         m2FreeTypeCounters.outlineBitmaps++;
         m2FreeTypeCounters.outlineBitmapBytes += rawWriteByteDelta;
       }

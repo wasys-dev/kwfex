@@ -60,6 +60,7 @@ signatures = (
     b"static int calc_ppem_for_height(FT_Face ft_face, int height)",
     b"static inline BYTE get_max_level( UINT format )",
     b"static DWORD get_antialias_glyph_bitmap( FT_GlyphSlot glyph, FT_BBox bbox, UINT format,",
+    b"static DWORD get_mono_glyph_bitmap( FT_GlyphSlot glyph, FT_BBox bbox,",
 )
 functions = []
 for signature in signatures:

@@ -1522,11 +1522,14 @@ FT_Error FT_Outline_Get_Bitmap(FT_Library library, FT_Outline *outline, const FT
 	    !valid_guest_span(outline->tags, tags_bytes, 1) ||
 	    !valid_guest_span(outline->contours, contours_bytes, 1))
 		return FT_Err_Invalid_Outline;
-	/* Validate curve data once on the Wasm snapshot. Wine leaves num_grays
-	 * and the palette uninitialized on the grayscale destination. */
-	if (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY ||
-	    !bitmap->width || !bitmap->rows || bitmap->pitch <= 0 ||
-	    (unsigned)bitmap->pitch < bitmap->width)
+	/* Wine may leave num_grays and the palette uninitialized. The Wasm
+	 * snapshot validates curve data; only geometry and mode are used here. */
+	if (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY && bitmap->pixel_mode != FT_PIXEL_MODE_MONO)
+		return FT_Err_Invalid_Argument;
+	const unsigned row_bytes = bitmap->pixel_mode == FT_PIXEL_MODE_GRAY ? bitmap->width :
+		bitmap->width / 8u + ((bitmap->width & 7u) != 0u);
+	if (!bitmap->width || !bitmap->rows || bitmap->pitch <= 0 ||
+	    (unsigned)bitmap->pitch < row_bytes)
 		return FT_Err_Invalid_Argument;
 	const uint64_t bytes = (uint64_t)(unsigned)bitmap->pitch * bitmap->rows;
 	const uintptr_t output = (uintptr_t)bitmap->buffer;

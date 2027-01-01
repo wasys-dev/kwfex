@@ -42,11 +42,11 @@ jobs:
       C1_GENERIC_ARTIFACT_ID: '18358149315'
       C1_GENERIC_ARTIFACT_NAME: 'guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec'
       C1_GENERIC_ARTIFACT_DIGEST: 'sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b'
-      M2_RUN_PIN: '53169227373'
-      M2_HEAD_PIN: '4dfff79c5a02c69a7a75efef601da29c5f8a9150'
-      M2_ARTIFACT_ID: '18413967084'
-      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-ff68735bdc0c3bb521b1f71def2eba24e5b265f9'
-      M2_ARTIFACT_DIGEST: 'sha256:74afc3db24b3cd3611b8848c078e513fb102f2d5959f0d8bbff192347c3dc244'
+      M2_RUN_PIN: '53169798524'
+      M2_HEAD_PIN: 'ef617c8fa332a7bca55aaec6f1c0e56ecdfbf9e7'
+      M2_ARTIFACT_ID: '18414325634'
+      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-fe35b20c42906fee7d210c92bbf78aaca96cb3b1'
+      M2_ARTIFACT_DIGEST: 'sha256:90bbd29a2dc5b7b350736c02d9cfa2269a25c9757862951ebe74608f6c87b0e0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wasys-dev/kwfex
-          ref: 4dfff79c5a02c69a7a75efef601da29c5f8a9150
+          ref: ef617c8fa332a7bca55aaec6f1c0e56ecdfbf9e7
           path: vendor/z3-m2-source
           sparse-checkout: thunk/fastmem-fex/inline
           persist-credentials: false
@@ -192,8 +192,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53169227373'
-          name: kwfex-z3-m2-freetype-live-bundle-ff68735bdc0c3bb521b1f71def2eba24e5b265f9
+          run-id: '53169798524'
+          name: kwfex-z3-m2-freetype-live-bundle-fe35b20c42906fee7d210c92bbf78aaca96cb3b1
           path: inputs/m2-freetype
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
@@ -231,7 +231,7 @@ jobs:
           test -s inputs/m2-freetype/ft_live_c2_dispatch.mjs
           (cd inputs/m2-freetype && sha256sum -c SHA256SUMS)
           (cd inputs/m2-freetype && sha256sum -c <<'SUMS'
-          1b8c8d81b5aeb76cadf4a26502048704f234b7be5fc1697a37908ea08287ffaa  m2_ft_real_w64.wasm
+          cdfa90c66009ac8d0f09e6c79bf439363f24d2cab72db5b2749e669abf5562ce  m2_ft_real_w64.wasm
           SUMS
           )
           cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
@@ -304,6 +304,7 @@ jobs:
             "$ft_root/src/sfnt/sfnt.c" \
             "$ft_root/src/truetype/truetype.c" \
             "$ft_root/src/smooth/smooth.c" \
+            "$ft_root/src/raster/raster.c" \
             -o results/m2-ft-real-native-oracle
           results/m2-ft-real-native-oracle "$font_ttf" 32 \
             > results/m2-freetype-native-oracle.json
@@ -317,6 +318,7 @@ jobs:
             "$ft_root/src/sfnt/sfnt.c" \
             "$ft_root/src/truetype/truetype.c" \
             "$ft_root/src/smooth/smooth.c" \
+            "$ft_root/src/raster/raster.c" \
             -o results/m2-ft-multi-native-oracle
           results/m2-ft-multi-native-oracle "$font_ttf" 32 \
             > results/m2-freetype-multi-native-oracle.json
@@ -364,7 +366,7 @@ jobs:
               "${cc[@]}" -Wall -Wextra -Werror -DM2_FT_BENCH_STOCK=1 \
                 -c "$ft_dir/m2_freetype_load_bench.c" -o "$RUNNER_TEMP/stock.o"
               "${cc[@]}" -static -no-pie -DFT2_BUILD_LIBRARY "$RUNNER_TEMP/stock.o" \
-                "$ft_root"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth}.c \
+                "$ft_root"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth,raster/raster}.c \
                 -o "$guest_app/init"
             else
               single=0
@@ -405,7 +407,7 @@ jobs:
             objects=("$RUNNER_TEMP/${client}_client.o" "$RUNNER_TEMP/${init}_init.o")
             if [[ "$image" == *-stock ]]; then
               "${cc[@]}" -static -no-pie -DFT2_BUILD_LIBRARY "${objects[@]}" \
-                "$ft_root"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth}.c \
+                "$ft_root"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth,raster/raster}.c \
                 -lm -o "$guest_app/init"
             else
               "${cc[@]}" -static -no-pie "${objects[@]}" "$RUNNER_TEMP/libkwfex-freetype.a" -lm -o "$guest_app/init"

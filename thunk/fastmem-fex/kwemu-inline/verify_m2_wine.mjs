@@ -34,6 +34,16 @@ for (const arm of ['stock', 'thunk']) {
   assert(Number.isSafeInteger(result.wineGrayBytes) && result.wineGrayBytes > 0);
   assert(Number.isSafeInteger(result.wineGrayInk) && result.wineGrayInk > 0 &&
     result.wineGrayInk < result.wineGrayBytes);
+  assert.match(result.wineMonoHash, /^[a-f0-9]{16}$/);
+  assert.match(result.wineMonoSeedHash, /^[a-f0-9]{16}$/);
+  assert.notEqual(result.wineMonoHash, result.wineMonoSeedHash);
+  for (const key of ['wineMonoBytes', 'wineMonoInk', 'wineMonoWidth', 'wineMonoRows', 'wineMonoPitch'])
+    assert(Number.isSafeInteger(result[key]) && result[key] > 0, key);
+  assert.notEqual(result.wineMonoWidth % 8, 0);
+  assert.equal(result.wineMonoPitch, Math.ceil(result.wineMonoWidth / 32) * 4);
+  assert(result.wineMonoPitch > Math.ceil(result.wineMonoWidth / 8));
+  assert.equal(result.wineMonoBytes, result.wineMonoPitch * result.wineMonoRows);
+  assert(result.wineMonoInk <= result.wineMonoWidth * result.wineMonoRows);
   if (arm === 'stock') {
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_HOST_SUMMARY/);
     reference = result;
@@ -46,11 +56,11 @@ for (const arm of ['stock', 'thunk']) {
     h.renderedChars, h.residentInstanceCreates, h.sfntTableSnapshots], [1, 1, 1, 1, 1, 1, 1]);
   assert.equal(h.rejected, h.restartAttempts);
   assert.equal(h.libraryInfoQueries, 1);
-  assert.deepEqual([h.outlineChars, h.outlineBitmaps, h.outlineBitmapBytes],
-    [1, 1, result.wineGrayBytes]);
-  assert(h.outlineStagedReadBytes > result.wineGrayBytes);
+  const bitmapBytes = result.wineGrayBytes + 2 * Math.ceil(result.wineMonoWidth / 8) * result.wineMonoRows;
+  assert.deepEqual([h.outlineChars, h.outlineBitmaps, h.outlineBitmapBytes], [3, 3, bitmapBytes]);
+  assert(h.outlineStagedReadBytes > bitmapBytes);
   assert.equal(h.restartAttempts, h.resumedAttempts);
   assert.equal(h.completed + h.rejected, h.dispatches);
-  console.log(JSON.stringify({scope: 'UP64 Wine win32u font sizing and grayscale subset', halts: 2, result,
+  console.log(JSON.stringify({scope: 'UP64 Wine win32u font sizing and gray/mono raster subset', halts: 2, result,
     sfntTableSnapshots: h.sfntTableSnapshots, resumedFaults: h.resumedAttempts}));
 }
