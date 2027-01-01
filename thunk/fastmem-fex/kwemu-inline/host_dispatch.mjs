@@ -936,6 +936,26 @@ function m2WritePrivateOffset(body, outOffsetPointer, backingOffset) {
   view.setBigUint64(offset, address(backingOffset), true);
 }
 
+function m2InspectCodePage(memory, kernel, cpu, guestVa, refresh) {
+  const va = address(guestVa);
+  // Match the existing live SMC probes: fetch through the checked kernel
+  // resolver immediately before inspecting the current write-TLB entry.
+  if (refresh)
+    kernelExport('kwfex_gva_load_u64_v1', [cpu, va]);
+  const entry = inspectWriteTlbEntry(memory, va);
+  const codeFlag = u64(active.layout.code_flag);
+  const pageTag = va >> 12n;
+  const marked = entry.valid && (entry.tag & codeFlag) !== 0n &&
+    (entry.tag & (codeFlag - 1n)) === pageTag;
+  return {
+    marked,
+    valid: entry.valid,
+    slot: entry.slot.toString(),
+    tag: entry.tag.toString(),
+    entryHex: entry.entryHex,
+  };
+}
+
 function makeM2FreeTypeImports(entry) {
   return {
     kwfex_guestva_raw: {
@@ -1117,6 +1137,26 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const request = Buffer.from(new Uint8Array(memory.buffer, stageOffset, 128));
     const requestView = new DataView(request.buffer, request.byteOffset, request.byteLength);
     const statusOut = requestView.getBigUint64(112, true);
+    const parsed = m2FreeTypeDispatchApi.parseKft1Request(request);
+    const codePageProbe = parsed.ok && (parsed.flags & 2) !== 0;
+    const readOnlyProbe = parsed.ok && (parsed.flags & 1) !== 0;
+    assert.ok(!codePageProbe || parsed.op === 4,
+      'M2 FreeType code-page guard flag is valid only for render output');
+    assert.ok(!readOnlyProbe || parsed.op === 4,
+      'M2 FreeType read-only guard flag is valid only for render output');
+    let codeMarkerBefore = null;
+    let codeMarkerAfter = null;
+    if (codePageProbe) {
+      codeMarkerBefore = m2InspectCodePage(memory, kernel, cpu,
+        parsed.arenaVa + 8n, true);
+      assert.ok(codeMarkerBefore.marked,
+        `M2 FreeType code output target lacks live code marker: va=0x${
+          parsed.arenaVa.toString(16)} slot=${codeMarkerBefore.slot} ` +
+        `tag=0x${BigInt(codeMarkerBefore.tag).toString(16)} ` +
+        `entryHex=${codeMarkerBefore.entryHex} tlbValid=${codeMarkerBefore.valid}`);
+    }
+    const pageSliceWritesBefore = m2FreeTypeCounters.pageSliceWriteCalls;
+    const directWriteViolationsBefore = stats.codeFlagDirectWriteViolations;
     const result = entry.dispatcher.dispatch(request,
       { packedArgsVa: address(packedArgsVaValue) });
     let status = result.status | 0;
@@ -1124,7 +1164,27 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       status = active.m2RawError;
     if (active.m2PendingWrite !== null)
       throw new Error('M2 FreeType export returned with an unconsumed write span');
-    const parsed = m2FreeTypeDispatchApi.parseKft1Request(request);
+    const pageSliceWriteDelta = m2FreeTypeCounters.pageSliceWriteCalls -
+      pageSliceWritesBefore;
+    const directWriteViolationDelta = stats.codeFlagDirectWriteViolations -
+      directWriteViolationsBefore;
+    if (readOnlyProbe || codePageProbe) {
+      assert.notEqual(status, 0,
+        'M2 FreeType protected output target unexpectedly accepted a write');
+      assert.equal(pageSliceWriteDelta, 0,
+        'M2 FreeType protected output reached a page-slice write');
+      assert.equal(directWriteViolationDelta, 0,
+        'M2 FreeType protected output violated code-page direct-write prevention');
+    }
+    if (codePageProbe) {
+      codeMarkerAfter = m2InspectCodePage(memory, kernel, cpu,
+        parsed.arenaVa + 8n, false);
+      assert.ok(codeMarkerAfter.marked,
+        `M2 FreeType rejected write changed live code marker: va=0x${
+          parsed.arenaVa.toString(16)} slot=${codeMarkerAfter.slot} ` +
+        `tag=0x${BigInt(codeMarkerAfter.tag).toString(16)} ` +
+        `entryHex=${codeMarkerAfter.entryHex} tlbValid=${codeMarkerAfter.valid}`);
+    }
     if (parsed.ok && statusOut !== 0n) {
       const statusWrite = kernelExport('kwfex_gva_store_u32_v1',
         [cpu, statusOut, status >>> 0]) | 0;
@@ -1137,6 +1197,9 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     else m2FreeTypeCounters.rejected++;
     const summary = {
       op: parsed.ok ? parsed.op : null,
+      flags: parsed.ok ? parsed.flags : null,
+      charCode: parsed.ok ? parsed.charCode : null,
+      arenaVa: parsed.ok ? `0x${parsed.arenaVa.toString(16)}` : null,
       accepted: result.accepted,
       status,
       residentInstanceCreates: m2FreeTypeCounters.residentInstanceCreates,
@@ -1150,6 +1213,10 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       pageSliceWriteCalls: m2FreeTypeCounters.pageSliceWriteCalls,
       pageSliceFailures: m2FreeTypeCounters.pageSliceFailures,
       kernelResolverFaults: m2FreeTypeCounters.kernelResolverFaults,
+      pageSliceWriteDelta: pageSliceWriteDelta.toString(),
+      codeMarkerBefore,
+      codeMarkerAfter,
+      codeFlagDirectWriteViolationDelta: directWriteViolationDelta,
       moduleSha256: m2FreeTypeModuleSha256,
       elapsedNs: (process.hrtime.bigint() - started).toString(),
     };

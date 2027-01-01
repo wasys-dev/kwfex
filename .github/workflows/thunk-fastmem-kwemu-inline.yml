@@ -525,6 +525,18 @@ jobs:
             -o results/m2-ft-real-native-oracle
           results/m2-ft-real-native-oracle "$font_ttf" 32 \
             > results/m2-freetype-native-oracle.json
+          clang -std=c99 -O2 -DFT2_BUILD_LIBRARY \
+            -I "$RUNNER_TEMP/m2-ft-config" -I "$ft_root/include" \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_multi_oracle.c \
+            "$ft_root/src/base/ftsystem.c" \
+            "$ft_root/src/base/ftinit.c" \
+            "$ft_root/src/base/ftbase.c" \
+            "$ft_root/src/sfnt/sfnt.c" \
+            "$ft_root/src/truetype/truetype.c" \
+            "$ft_root/src/smooth/smooth.c" \
+            -o results/m2-ft-multi-native-oracle
+          results/m2-ft-multi-native-oracle "$font_ttf" 32 \
+            > results/m2-freetype-multi-native-oracle.json
           clang -std=c11 -O2 -Wall -Wextra -Werror \
             -I "$ft_root/include" \
             "$z3_examples/ft_live_x86_probe.c" \
@@ -548,7 +560,9 @@ jobs:
           sha256sum "$font_ttf" inputs/m2-freetype/m2_ft_real_w64.wasm \
             inputs/m2-freetype/ft_live_c2_dispatch.mjs \
             results/m2-freetype-native-oracle.json \
+            results/m2-freetype-multi-native-oracle.json \
             results/m2-ft-live-x86-probe-abi.json \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_multi_oracle.c \
             thunk/fastmem-fex/kwemu-inline/m2_freetype_live_guest.c \
             > results/m2-freetype-input-sha256.txt
       - name: Boot checked C and real current-CPU inline D (UP64 first, UP32 independent)
@@ -953,17 +967,24 @@ jobs:
             }
           cat "$log.err" >> "$log.out"
           grep -F 'KWFEX_M2_FREETYPE_GUEST_PASS ' "$log.out"
+          grep -F 'KWFEX_M2_FREETYPE_MULTI_PASS ' "$log.out"
+          grep -F 'KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 ' "$log.out"
+          grep -F 'KWFEX_M2_FREETYPE_PROTECT_PASS ro_rejected=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 ' "$log.out"
           grep -F 'KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 ' "$log.out"
           grep -F 'kernel exited: halt (code 0)' "$log.out"
           node thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
-            results/m2-freetype-native-oracle.json "$log.out" \
+            results/m2-freetype-native-oracle.json \
+            results/m2-freetype-multi-native-oracle.json "$log.out" \
             results/m2-freetype-live.json |
             tee results/m2-freetype-live-summary.txt
           cat results/m2-freetype-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
           sha256sum results/m2-ft-real-native-oracle \
+            results/m2-ft-multi-native-oracle \
             results/m2-ft-live-x86-probe results/m2-freetype-native-oracle.json \
+            results/m2-freetype-multi-native-oracle.json \
             results/m2-freetype-live.json results/m2-freetype-live-summary.txt \
             results/m2-freetype-input-sha256.txt \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_multi_oracle.c \
             thunk/fastmem-fex/kwemu-inline/m2_freetype_live_guest.c \
             thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
             > results/m2-freetype-live-sha256.txt

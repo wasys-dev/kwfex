@@ -15,7 +15,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/reboot.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define M2_FREETYPE_COMMAND UINT64_C(0x4b57464d32465431)
@@ -23,6 +26,11 @@
 #define M2_FREETYPE_REQ_VERSION UINT32_C(1)
 #define M2_FREETYPE_REQ_BYTES UINT32_C(128)
 #define M2_FREETYPE_ARENA_BYTES UINT32_C(4194304)
+#define M2_FREETYPE_PAGE_BYTES UINT32_C(4096)
+#define M2_FREETYPE_MULTI_FIRST UINT32_C(0x21)
+#define M2_FREETYPE_MULTI_COUNT UINT32_C(64)
+#define M2_FREETYPE_FLAG_READ_ONLY_PROBE UINT32_C(1)
+#define M2_FREETYPE_FLAG_CODE_PAGE_PROBE UINT32_C(2)
 
 enum {
 	M2_FT_INIT_LIBRARY = 1,
@@ -151,6 +159,136 @@ static void digest_hex(const uint8_t *data, size_t bytes, char out[65])
 		out[i * 2u + 1u] = digits[digest[i] & 15u];
 	}
 	out[64] = '\0';
+}
+
+static uint64_t monotonic_ns(void)
+{
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return 0;
+	return (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+	       (uint64_t)now.tv_nsec;
+}
+
+static int append_bytes(uint8_t *out, size_t cap, size_t *used,
+			const void *bytes, size_t length)
+{
+	if (*used > cap || length > cap - *used)
+		return -1;
+	if (length != 0)
+		memcpy(out + *used, bytes, length);
+	*used += length;
+	return 0;
+}
+
+static int append_u32_le(uint8_t *out, size_t cap, size_t *used, uint32_t value)
+{
+	uint8_t bytes[4];
+	for (unsigned i = 0; i < 4; ++i)
+		bytes[i] = (uint8_t)(value >> (i * 8u));
+	return append_bytes(out, cap, used, bytes, sizeof(bytes));
+}
+
+static int append_i64_le(uint8_t *out, size_t cap, size_t *used, int64_t value)
+{
+	const uint64_t bits = (uint64_t)value;
+	uint8_t bytes[8];
+	for (unsigned i = 0; i < 8; ++i)
+		bytes[i] = (uint8_t)(bits >> (i * 8u));
+	return append_bytes(out, cap, used, bytes, sizeof(bytes));
+}
+
+static int append_glyph_record(uint8_t *out, size_t cap, size_t *used,
+			       uint32_t code, const FT_GlyphSlot slot,
+			       const uint8_t *bitmap, uint32_t bitmap_bytes)
+{
+	const int64_t metrics[] = {
+		slot->metrics.width, slot->metrics.height,
+		slot->metrics.horiBearingX, slot->metrics.horiBearingY,
+		slot->metrics.horiAdvance, slot->metrics.vertBearingX,
+		slot->metrics.vertBearingY, slot->metrics.vertAdvance,
+	};
+	if (append_u32_le(out, cap, used, code) != 0)
+		return -1;
+	for (size_t i = 0; i < sizeof(metrics) / sizeof(metrics[0]); ++i)
+		if (append_i64_le(out, cap, used, metrics[i]) != 0)
+			return -1;
+	if (append_i64_le(out, cap, used, slot->advance.x) != 0 ||
+	    append_i64_le(out, cap, used, slot->advance.y) != 0 ||
+	    append_u32_le(out, cap, used, slot->bitmap.width) != 0 ||
+	    append_u32_le(out, cap, used, slot->bitmap.rows) != 0 ||
+	    append_u32_le(out, cap, used, (uint32_t)slot->bitmap.pitch) != 0 ||
+	    append_u32_le(out, cap, used, (uint32_t)slot->bitmap_left) != 0 ||
+	    append_u32_le(out, cap, used, (uint32_t)slot->bitmap_top) != 0 ||
+	    append_u32_le(out, cap, used, slot->bitmap.pixel_mode) != 0 ||
+	    append_u32_le(out, cap, used, bitmap_bytes) != 0 ||
+	    append_bytes(out, cap, used, bitmap, bitmap_bytes) != 0)
+		return -1;
+	return 0;
+}
+
+static int project_bitmap(uint64_t arena_va, uint32_t arena_cap,
+			  uint64_t face_va, uint64_t slot_va,
+			  const struct m2_bitmap_meta_v1 *meta,
+			  FT_Face *face_out, FT_GlyphSlot *slot_out)
+{
+	if (meta->byte_len > 0 &&
+	    !contains_range(arena_va, arena_cap,
+			    (const void *)(uintptr_t)meta->buffer_va,
+			    meta->byte_len))
+		return -1;
+	if (!contains_range(arena_va, arena_cap,
+			    (const void *)(uintptr_t)face_va, sizeof(FT_FaceRec)) ||
+	    !contains_range(arena_va, arena_cap,
+			    (const void *)(uintptr_t)slot_va, sizeof(FT_GlyphSlotRec)))
+		return -1;
+	FT_Face face = (FT_Face)(uintptr_t)face_va;
+	FT_GlyphSlot slot = (FT_GlyphSlot)(uintptr_t)slot_va;
+	if (face->glyph != slot || face->num_glyphs != 6253 ||
+	    face->family_name == NULL || face->style_name == NULL ||
+	    !contains_range(arena_va, arena_cap, face->family_name, 1) ||
+	    !contains_range(arena_va, arena_cap, face->style_name, 1) ||
+	    strcmp(face->family_name, "DejaVu Sans") != 0 ||
+	    face->available_sizes || face->charmaps || face->generic.data ||
+	    face->generic.finalizer || face->size || face->charmap || face->driver ||
+	    face->memory || face->stream || face->extensions || face->internal ||
+	    slot->library || slot->face || slot->next || slot->generic.data ||
+	    slot->generic.finalizer || slot->subglyphs || slot->other || slot->internal ||
+	    slot->outline.n_points < 0 || slot->outline.n_contours < 0 ||
+	    (slot->outline.n_points > 0 &&
+	     (!contains_range(arena_va, arena_cap, slot->outline.points,
+			      (uint64_t)slot->outline.n_points * sizeof(FT_Vector)) ||
+	      !contains_range(arena_va, arena_cap, slot->outline.tags,
+			      (uint64_t)slot->outline.n_points))) ||
+	    (slot->outline.n_contours > 0 &&
+	     !contains_range(arena_va, arena_cap, slot->outline.contours,
+			     (uint64_t)slot->outline.n_contours * sizeof(short))))
+		return -1;
+	slot->bitmap.width = meta->width;
+	slot->bitmap.rows = meta->rows;
+	slot->bitmap.pitch = meta->pitch;
+	slot->bitmap.buffer = (unsigned char *)(uintptr_t)meta->buffer_va;
+	slot->bitmap.num_grays = 256;
+	slot->bitmap.pixel_mode = (unsigned char)meta->pixel_mode;
+	slot->bitmap.palette_mode = 0;
+	slot->bitmap.palette = NULL;
+	slot->bitmap_left = meta->bitmap_left;
+	slot->bitmap_top = meta->bitmap_top;
+	if ((uint64_t)(uintptr_t)slot->bitmap.buffer != meta->buffer_va)
+		return -1;
+	*face_out = face;
+	*slot_out = slot;
+	return 0;
+}
+
+static void print_bitmap_hex(const uint8_t *bitmap, uint32_t bytes)
+{
+	static const char digits[] = "0123456789abcdef";
+	for (uint32_t i = 0; i < bytes; ++i) {
+		const uint8_t byte = bitmap[i];
+		putchar(digits[byte >> 4]);
+		putchar(digits[byte & 15u]);
+	}
 }
 
 static int read_font(uint8_t **bytes_out, uint64_t *size_out)
@@ -371,6 +509,364 @@ int main(void)
 		(unsigned)slot->bitmap.pixel_mode, bitmap_meta.byte_len, bitmap_sha256,
 		(unsigned long long)face_va, (unsigned long long)slot_va);
 	fflush(stderr);
+
+	/* Keep the original glyph=A six-call lifecycle above as a separate witness.
+	 * Re-open a face in the same resident module, then compare a broader glyph
+	 * set through direct Linux-MM struct and bitmap dereferences. */
+	face_handle = 0;
+	face_va = 0;
+	slot_va = 0;
+	face_ret.font_va = (uint64_t)(uintptr_t)font;
+	face_ret.font_size = font_size;
+	face_ret.epoch = 1;
+	packed_args.library_handle = lib_handle;
+	packed_args.ret_va = (uint64_t)(uintptr_t)&face_ret;
+	packed_args.generic_va = (uint64_t)(uintptr_t)&generic;
+	packed_args.face_out_va = (uint64_t)(uintptr_t)&face_va;
+	request.op = M2_FT_NEW_MEMORY_FACE;
+	request.epoch = 1;
+	request.arena_va = arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_handle_va = (uint64_t)(uintptr_t)&face_handle;
+	request.out_face_va_slot = (uint64_t)(uintptr_t)&face_va;
+	status_out = UINT32_MAX;
+	status = m2_transport(&request, (uint64_t)(uintptr_t)&packed_args);
+	if (status != 0 || status_out != 0 || face_handle == 0 || face_va == 0)
+		return stop_with_error("multi_new_memory_face", status, 0, font, arena);
+	request.face_handle = face_handle;
+
+	const size_t multi_cap = 1048576u;
+	uint8_t *multi_payload = malloc(multi_cap);
+	if (multi_payload == NULL)
+		return stop_with_error("multi_payload_alloc", 0, multi_cap, font, arena);
+	size_t multi_used = 0;
+	uint64_t multi_elapsed_ns = 0;
+	uint64_t multi_started_ns = monotonic_ns();
+	for (uint32_t code = M2_FREETYPE_MULTI_FIRST;
+	     code < M2_FREETYPE_MULTI_FIRST + M2_FREETYPE_MULTI_COUNT; ++code) {
+		const uint64_t glyph_started_ns = monotonic_ns();
+		request.op = M2_FT_PUBLISH_FULL_X86_SLOT;
+		request.pixel_size = 32;
+		request.char_code = code;
+		request.arena_va = arena_va;
+		request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+		request.out_face_va_slot = (uint64_t)(uintptr_t)&face_va;
+		request.out_slot_va_slot = (uint64_t)(uintptr_t)&slot_va;
+		status_out = UINT32_MAX;
+		status = m2_transport(&request, 0);
+		if (status != 0 || status_out != 0 || face_va == 0 || slot_va == 0) {
+			free(multi_payload);
+			return stop_with_error("multi_publish_slot", status, code, font, arena);
+		}
+		if (!contains_range(arena_va, M2_FREETYPE_ARENA_BYTES,
+				    (const void *)(uintptr_t)face_va, sizeof(FT_FaceRec)) ||
+		    !contains_range(arena_va, M2_FREETYPE_ARENA_BYTES,
+				    (const void *)(uintptr_t)slot_va, sizeof(FT_GlyphSlotRec))) {
+			free(multi_payload);
+			return stop_with_error("multi_struct_range", face_va, arena_va,
+					       font, arena);
+		}
+		FT_Face multi_face = (FT_Face)(uintptr_t)face_va;
+		FT_GlyphSlot multi_slot = (FT_GlyphSlot)(uintptr_t)slot_va;
+		if (multi_face->glyph != multi_slot || multi_face->num_glyphs != 6253 ||
+		    multi_face->family_name == NULL ||
+		    strcmp(multi_face->family_name, "DejaVu Sans") != 0 ||
+		    multi_face->available_sizes || multi_face->charmaps ||
+		    multi_face->generic.data || multi_face->generic.finalizer ||
+		    multi_face->size || multi_face->charmap || multi_face->driver ||
+		    multi_face->memory || multi_face->stream || multi_face->extensions ||
+		    multi_face->internal || multi_slot->library || multi_slot->face ||
+		    multi_slot->next || multi_slot->generic.data ||
+		    multi_slot->generic.finalizer || multi_slot->subglyphs ||
+		    multi_slot->other || multi_slot->internal) {
+			free(multi_payload);
+			return stop_with_error("multi_direct_graph", face_va, slot_va,
+					       font, arena);
+		}
+		struct m2_bitmap_meta_v1 multi_meta = {0};
+		request.op = M2_FT_RENDER_GLYPH;
+		request.out_bmp_meta_va = (uint64_t)(uintptr_t)&multi_meta;
+		status_out = UINT32_MAX;
+		status = m2_transport(&request, 0);
+		if (status != 0 || status_out != 0 ||
+		    project_bitmap(arena_va, M2_FREETYPE_ARENA_BYTES, face_va,
+				   slot_va, &multi_meta, &multi_face, &multi_slot) != 0) {
+			free(multi_payload);
+			return stop_with_error("multi_render_project", status, code,
+					       font, arena);
+		}
+		const uint32_t bitmap_bytes = multi_meta.byte_len;
+		const uint8_t *bitmap = multi_slot->bitmap.buffer;
+		char glyph_sha256[65];
+		digest_hex(bitmap, bitmap_bytes, glyph_sha256);
+		if (append_glyph_record(multi_payload, multi_cap, &multi_used,
+					code, multi_slot, bitmap, bitmap_bytes) != 0) {
+			free(multi_payload);
+			return stop_with_error("multi_digest_capacity", multi_used,
+					       multi_cap, font, arena);
+		}
+		const uint64_t glyph_elapsed_ns = monotonic_ns() - glyph_started_ns;
+		multi_elapsed_ns += glyph_elapsed_ns;
+		fprintf(stderr,
+			"KWFEX_M2_FREETYPE_MULTI_GLYPH {\"code\":%u,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"bitmap_hex\":\"",
+			code,
+			(long long)multi_slot->metrics.width,
+			(long long)multi_slot->metrics.height,
+			(long long)multi_slot->metrics.horiBearingX,
+			(long long)multi_slot->metrics.horiBearingY,
+			(long long)multi_slot->metrics.horiAdvance,
+			(long long)multi_slot->metrics.vertBearingX,
+			(long long)multi_slot->metrics.vertBearingY,
+			(long long)multi_slot->metrics.vertAdvance,
+			(long long)multi_slot->advance.x,
+			(long long)multi_slot->advance.y,
+			multi_slot->bitmap.width, multi_slot->bitmap.rows,
+			multi_slot->bitmap.pitch, multi_slot->bitmap_left,
+			multi_slot->bitmap_top, (unsigned)multi_slot->bitmap.pixel_mode,
+			bitmap_bytes, glyph_sha256);
+		print_bitmap_hex(bitmap, bitmap_bytes);
+		fprintf(stderr, "\",\"elapsed_ns\":%llu}\n",
+			(unsigned long long)glyph_elapsed_ns);
+	}
+	multi_elapsed_ns = monotonic_ns() - multi_started_ns;
+	char multi_sha256[65];
+	digest_hex(multi_payload, multi_used, multi_sha256);
+	fprintf(stderr,
+		"KWFEX_M2_FREETYPE_MULTI_PASS {\"profile\":\"up64\",\"first_code\":33,\"last_code\":96,\"glyph_count\":64,\"canonical_bytes\":%zu,\"combined_sha256\":\"%s\",\"elapsed_ns\":%llu,\"residentInstanceCreatesExpected\":1,\"residentInstanceReusesMinimum\":64}\n",
+		multi_used, multi_sha256, (unsigned long long)multi_elapsed_ns);
+	fflush(stderr);
+
+	/* Fork while the published FreeType objects and bitmap remain shared. The
+	 * child does not pre-touch the arena: its first thunk writes must take the
+	 * Linux COW path. The parent's face, slot, and bitmap snapshots must remain
+	 * byte-for-byte unchanged after the child renders a different glyph. */
+	FT_Face parent_face = (FT_Face)(uintptr_t)face_va;
+	FT_GlyphSlot parent_slot = (FT_GlyphSlot)(uintptr_t)slot_va;
+	const uint32_t parent_bitmap_bytes =
+		(uint32_t)parent_slot->bitmap.rows *
+		(uint32_t)(parent_slot->bitmap.pitch < 0
+			? -parent_slot->bitmap.pitch : parent_slot->bitmap.pitch);
+	uint8_t *parent_face_copy = malloc(sizeof(*parent_face));
+	uint8_t *parent_slot_copy = malloc(sizeof(*parent_slot));
+	uint8_t *parent_bitmap_copy = malloc(parent_bitmap_bytes ? parent_bitmap_bytes : 1u);
+	if (!parent_face_copy || !parent_slot_copy || !parent_bitmap_copy) {
+		free(parent_face_copy);
+		free(parent_slot_copy);
+		free(parent_bitmap_copy);
+		free(multi_payload);
+		return stop_with_error("cow_snapshot_alloc", 0, 1, font, arena);
+	}
+	memcpy(parent_face_copy, parent_face, sizeof(*parent_face));
+	memcpy(parent_slot_copy, parent_slot, sizeof(*parent_slot));
+	if (parent_bitmap_bytes != 0)
+		memcpy(parent_bitmap_copy, parent_slot->bitmap.buffer, parent_bitmap_bytes);
+	const pid_t child = fork();
+	if (child == 0) {
+		struct rusage before_faults;
+		struct rusage after_faults;
+		if (getrusage(RUSAGE_SELF, &before_faults) != 0)
+			_exit(61);
+		uint64_t child_face_va = 0;
+		uint64_t child_slot_va = 0;
+		const uint32_t child_cap =
+			(uint32_t)(arena_va + M2_FREETYPE_ARENA_BYTES - face_va);
+		request.op = M2_FT_PUBLISH_FULL_X86_SLOT;
+		request.char_code = (uint32_t)'B';
+		request.arena_va = face_va;
+		request.arena_cap = child_cap;
+		request.out_face_va_slot = (uint64_t)(uintptr_t)&child_face_va;
+		request.out_slot_va_slot = (uint64_t)(uintptr_t)&child_slot_va;
+		status_out = UINT32_MAX;
+		status = m2_transport(&request, 0);
+		if (status != 0 || status_out != 0 || child_face_va == 0 ||
+		    child_slot_va == 0)
+			_exit(63);
+		struct m2_bitmap_meta_v1 child_meta = {0};
+		request.op = M2_FT_RENDER_GLYPH;
+		request.arena_va = face_va;
+		request.arena_cap = child_cap;
+		request.out_bmp_meta_va = (uint64_t)(uintptr_t)&child_meta;
+		status_out = UINT32_MAX;
+		status = m2_transport(&request, 0);
+		if (status != 0 || status_out != 0)
+			_exit(64);
+		if (getrusage(RUSAGE_SELF, &after_faults) != 0 ||
+		    after_faults.ru_minflt <= before_faults.ru_minflt)
+			_exit(65);
+		FT_Face child_face = NULL;
+		FT_GlyphSlot child_slot = NULL;
+		if (project_bitmap(face_va, child_cap, child_face_va, child_slot_va,
+				   &child_meta, &child_face, &child_slot) != 0)
+			_exit(66);
+		char child_sha256[65];
+		digest_hex(child_slot->bitmap.buffer, child_meta.byte_len,
+			   child_sha256);
+		fprintf(stderr,
+			"KWFEX_M2_FREETYPE_COW_CHILD {\"code\":66,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"cow_minor_fault_delta\":%ld,\"cow_fault_during_guest_write\":true,\"transparent_restart\":true}\n",
+			(long long)child_slot->metrics.width,
+			(long long)child_slot->metrics.height,
+			(long long)child_slot->metrics.horiBearingX,
+			(long long)child_slot->metrics.horiBearingY,
+			(long long)child_slot->metrics.horiAdvance,
+			(long long)child_slot->metrics.vertBearingX,
+			(long long)child_slot->metrics.vertBearingY,
+			(long long)child_slot->metrics.vertAdvance,
+			(long long)child_slot->advance.x,
+			(long long)child_slot->advance.y,
+			child_slot->bitmap.width, child_slot->bitmap.rows,
+			child_slot->bitmap.pitch, child_slot->bitmap_left,
+			child_slot->bitmap_top, (unsigned)child_slot->bitmap.pixel_mode,
+			child_meta.byte_len, child_sha256,
+			(long)(after_faults.ru_minflt - before_faults.ru_minflt));
+		fflush(stderr);
+		_exit(0);
+	}
+	if (child < 0) {
+		free(parent_face_copy);
+		free(parent_slot_copy);
+		free(parent_bitmap_copy);
+		free(multi_payload);
+		return stop_with_error("cow_fork", (uint64_t)errno, 0, font, arena);
+	}
+	int child_wait_status = 0;
+	if (waitpid(child, &child_wait_status, 0) != child ||
+	    !WIFEXITED(child_wait_status) || WEXITSTATUS(child_wait_status) != 0) {
+		free(parent_face_copy);
+		free(parent_slot_copy);
+		free(parent_bitmap_copy);
+		free(multi_payload);
+		return stop_with_error("cow_child", (uint64_t)child_wait_status, 0,
+				       font, arena);
+	}
+	const int parent_unchanged =
+		memcmp(parent_face_copy, parent_face, sizeof(*parent_face)) == 0 &&
+		memcmp(parent_slot_copy, parent_slot, sizeof(*parent_slot)) == 0 &&
+		(parent_bitmap_bytes == 0 ||
+		 memcmp(parent_bitmap_copy, parent_slot->bitmap.buffer,
+			parent_bitmap_bytes) == 0);
+	free(parent_face_copy);
+	free(parent_slot_copy);
+	free(parent_bitmap_copy);
+	if (!parent_unchanged) {
+		free(multi_payload);
+		return stop_with_error("cow_parent_changed", face_va, slot_va,
+				       font, arena);
+	}
+	fprintf(stderr,
+		"KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 liveLinuxIntegration=true\n");
+	status_out = UINT32_MAX;
+	request.op = M2_FT_DONE_FACE;
+	status = m2_transport(&request, 0);
+	if (status != 0 || status_out != 0) {
+		free(multi_payload);
+		return stop_with_error("multi_done_face", status, 0, font, arena);
+	}
+
+	/* Read-only and executable-code output targets are separate negative cases.
+	 * The bridge preflights the complete destination before any guest byte is
+	 * committed; the code-page host witness also checks the live TLB marker. */
+	face_handle = 0;
+	face_va = 0;
+	packed_args.library_handle = lib_handle;
+	packed_args.ret_va = (uint64_t)(uintptr_t)&face_ret;
+	packed_args.generic_va = (uint64_t)(uintptr_t)&generic;
+	packed_args.face_out_va = (uint64_t)(uintptr_t)&face_va;
+	request.op = M2_FT_NEW_MEMORY_FACE;
+	request.epoch = 1;
+	request.arena_va = arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_handle_va = (uint64_t)(uintptr_t)&face_handle;
+	request.out_face_va_slot = (uint64_t)(uintptr_t)&face_va;
+	status_out = UINT32_MAX;
+	status = m2_transport(&request, (uint64_t)(uintptr_t)&packed_args);
+	if (status != 0 || status_out != 0 || face_handle == 0)
+		return stop_with_error("protection_new_memory_face", status, 0,
+				       font, arena);
+	request.face_handle = face_handle;
+
+	uint8_t *read_only_page = mmap(NULL, M2_FREETYPE_PAGE_BYTES,
+					PROT_READ | PROT_WRITE,
+					MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (read_only_page == MAP_FAILED)
+		return stop_with_error("read_only_mmap", errno, 0, font, arena);
+	memset(read_only_page, 0xa5, M2_FREETYPE_PAGE_BYTES);
+	if (mprotect(read_only_page, M2_FREETYPE_PAGE_BYTES, PROT_READ) != 0)
+		return stop_with_error("read_only_mprotect", errno, 0, font, arena);
+	request.op = M2_FT_RENDER_GLYPH;
+	request.pixel_size = 32;
+	request.char_code = (uint32_t)'A';
+	request.flags = M2_FREETYPE_FLAG_READ_ONLY_PROBE;
+	request.arena_va = (uint64_t)(uintptr_t)read_only_page;
+	request.arena_cap = M2_FREETYPE_PAGE_BYTES;
+	request.out_bmp_meta_va = (uint64_t)(uintptr_t)&bitmap_meta;
+	status_out = UINT32_MAX;
+	status = m2_transport(&request, 0);
+	uint32_t read_only_mutated = 0;
+	for (uint32_t i = 0; i < M2_FREETYPE_PAGE_BYTES; ++i)
+		if (read_only_page[i] != 0xa5u)
+			read_only_mutated = 1;
+	if (status == 0 || read_only_mutated != 0)
+		return stop_with_error("read_only_preflight", status, 1,
+				       font, arena);
+
+	uint8_t *code_page = mmap(NULL, M2_FREETYPE_PAGE_BYTES,
+				   PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (code_page == MAP_FAILED)
+		return stop_with_error("code_page_mmap", errno, 0, font, arena);
+	if (mprotect(code_page, M2_FREETYPE_PAGE_BYTES,
+		     PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+		return stop_with_error("code_page_mprotect", errno, 0, font, arena);
+	memset(code_page, 0x5a, M2_FREETYPE_PAGE_BYTES);
+	code_page[0] = 0xc3u;
+	code_page[8] = 0xb8u;
+	code_page[9] = 0x11u;
+	code_page[10] = 0;
+	code_page[11] = 0;
+	code_page[12] = 0;
+	code_page[13] = 0xc3u;
+	__builtin___clear_cache((char *)(void *)code_page,
+				(char *)(void *)(code_page + 14u));
+	typedef uint32_t (*m2_code_fn_t)(void);
+	m2_code_fn_t volatile code_fn =
+		(m2_code_fn_t)(uintptr_t)(code_page + 8u);
+	if (code_fn() != UINT32_C(0x11))
+		return stop_with_error("code_page_initial_exec", code_fn(), 0x11,
+				       font, arena);
+	uint8_t code_page_copy[M2_FREETYPE_PAGE_BYTES];
+	memcpy(code_page_copy, code_page, sizeof(code_page_copy));
+	request.op = M2_FT_RENDER_GLYPH;
+	request.flags = M2_FREETYPE_FLAG_CODE_PAGE_PROBE;
+	request.arena_va = (uint64_t)(uintptr_t)code_page;
+	request.arena_cap = M2_FREETYPE_PAGE_BYTES;
+	request.out_bmp_meta_va = (uint64_t)(uintptr_t)&bitmap_meta;
+	status_out = UINT32_MAX;
+	status = m2_transport(&request, 0);
+	const int code_page_mutated =
+		memcmp(code_page_copy, code_page, sizeof(code_page_copy)) != 0;
+	const uint32_t code_page_after_result = code_fn();
+	if (status == 0 || code_page_mutated ||
+	    code_page_after_result != UINT32_C(0x11))
+		return stop_with_error("code_page_preflight", status,
+				       code_page_after_result, font, arena);
+	fprintf(stderr,
+		"KWFEX_M2_FREETYPE_PROTECT_PASS ro_rejected=1 ro_mutated=%u code_flag_rejected=1 code_mutated=%u code_result_before=17 code_result_after=%u liveLinuxIntegration=true\n",
+		read_only_mutated, code_page_mutated, code_page_after_result);
+	fflush(stderr);
+	if (munmap(read_only_page, M2_FREETYPE_PAGE_BYTES) != 0 ||
+	    munmap(code_page, M2_FREETYPE_PAGE_BYTES) != 0) {
+		free(multi_payload);
+		return stop_with_error("protection_unmap", errno, 0, font, arena);
+	}
+	request.op = M2_FT_DONE_FACE;
+	request.flags = 0;
+	status_out = UINT32_MAX;
+	status = m2_transport(&request, 0);
+	if (status != 0 || status_out != 0) {
+		free(multi_payload);
+		return stop_with_error("protection_done_face", status, 0, font, arena);
+	}
+	free(multi_payload);
 	if (munmap(arena, M2_FREETYPE_ARENA_BYTES) != 0) {
 		perror("KWFEX_M2_FREETYPE_UNMAP");
 		free(font);
