@@ -509,6 +509,9 @@ jobs:
             --export=portable_ws_rfc6455_frame_guestva \
             --export=portable_xoodyak_aead_guestva \
             --export=portable_spring_cloth_f32x4_guestva \
+            --export=portable_stun_rfc5389_guestva \
+            --export=portable_lea128_ctr_guestva \
+            --export=portable_rgb_to_lab_f32x4_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1296,6 +1299,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/ws-xoodyak-cloth-lto-report.json | tee out/ws-xoodyak-cloth-lto-summary.txt
           cat out/ws-xoodyak-cloth-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_stun_lea_lab_lto.mjs
+          node thunk/fastmem-fex/inline/test_stun_lea_lab_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/stun-lea-lab-lto-report.json | tee out/stun-lea-lab-lto-summary.txt
+          cat out/stun-lea-lab-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
