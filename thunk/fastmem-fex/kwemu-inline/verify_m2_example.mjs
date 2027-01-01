@@ -2,17 +2,20 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+const exec = process.argv[2] === 'exec';
+const client = exec ? 'exec' : 'example';
 let reference;
 for (const arm of ['stock', 'thunk']) {
-  const log = readFileSync('results/bench-ft-example-' + arm + '.log', 'utf8');
+  const log = readFileSync('results/bench-ft-' + client + '-' + arm + '.log', 'utf8');
   assert.match(log, /kernel exited: halt \(code 0\)/);
-  assert.doesNotMatch(log, /KWFEX_FT_EXAMPLE_ERROR|KWFEX_M2_FREETYPE_(FAIL|TRANSFORM_ERROR)/);
+  assert.doesNotMatch(log, /KWFEX_FT_(EXAMPLE_ERROR|EXEC_ERROR)|KWFEX_M2_FREETYPE_(FAIL|TRANSFORM_ERROR)/);
   const read = pattern => {
     const records = [...log.matchAll(pattern)];
     assert.equal(records.length, 1, arm + ': ' + pattern);
     return JSON.parse(records[0][1]);
   };
-  const image = read(/KWFEX_FT_EXAMPLE (\{.*\})/g);
+  const image = read(exec ? /KWFEX_FT_EXEC (\{.*\})/g : /KWFEX_FT_EXAMPLE (\{.*\})/g);
+  if (exec) assert.equal(image.bytes, 480 * 641);
   assert.match(image.sha256, /^[a-f0-9]{64}$/);
   assert(Number.isInteger(image.ink) && image.ink >= 64 && image.ink < 480 * 640);
   if (arm === 'stock') {
@@ -29,7 +32,7 @@ for (const arm of ['stock', 'thunk']) {
   assert.equal(h.rejected, h.restartAttempts);
   assert.equal(h.restartAttempts, h.resumedAttempts);
   assert.equal(h.completed + h.rejected, h.dispatches);
-  console.log(JSON.stringify({scope: 'UP64 FreeType example1', halts: 2, image,
+  console.log(JSON.stringify({scope: 'UP64 FreeType example1', client, halts: 2, image,
     pointSizes: h.pointSizes, transforms: h.transforms, renderedChars: h.renderedChars,
     resumedFaults: h.resumedAttempts}));
 }

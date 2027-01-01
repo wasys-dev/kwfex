@@ -25,7 +25,11 @@ for (const arm of ['stock', 'thunk']) {
   const h = read(/KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=[a-f0-9]{64} (\{.*\}) codeFlagDirectWriteViolations=0\b/g);
   assert.deepEqual([h.libraryCreates, h.libraryReleases, h.unloadedViews, h.sizeUpdates,
     h.renderedChars, h.residentInstanceCreates], [1, 1, 1, 1, 1, 1]);
-  assert.equal(h.charmapPages, Math.floor(image.entries / 64) + 3);
+  assert(Number.isInteger(image.selectedIndex) && image.selectedIndex >= 0);
+  assert(Number.isInteger(image.switchedEntries) && image.switchedEntries >= 100 && image.switchedEntries <= 256);
+  assert.equal(h.charmapChanges, 2);
+  // One terminal page per map, two random seeks and the restored Unicode first page.
+  assert.equal(h.charmapPages, Math.floor(image.entries / 64) + Math.floor(image.switchedEntries / 64) + 5);
   assert.equal(h.rejected, h.restartAttempts);
   assert.equal(h.restartAttempts, h.resumedAttempts);
   assert.equal(h.completed + h.rejected, h.dispatches);

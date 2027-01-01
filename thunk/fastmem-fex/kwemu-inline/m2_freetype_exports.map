@@ -9,6 +9,8 @@
     FT_Set_Pixel_Sizes;
     FT_Set_Char_Size;
     FT_Set_Transform;
+    FT_Set_Charmap;
+    FT_Select_Charmap;
     FT_Get_Char_Index;
     FT_Get_First_Char;
     FT_Get_Next_Char;

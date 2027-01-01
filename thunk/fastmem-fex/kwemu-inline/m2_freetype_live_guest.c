@@ -38,6 +38,7 @@ extern FT_Error m2_freetype_x86_consumer_load_char(FT_Face face,
 #define M2_FREETYPE_REQ_BYTES UINT32_C(128)
 #define M2_FREETYPE_ARENA_BYTES UINT32_C(4194304)
 #define M2_FREETYPE_PAGE_BYTES UINT32_C(4096)
+#define M2_FREETYPE_MAX_CHARMAPS UINT32_C(64)
 #define M2_FREETYPE_MULTI_FIRST UINT32_C(0x21)
 #define M2_FREETYPE_MULTI_COUNT UINT32_C(64)
 #define M2_FREETYPE_FLAG_READ_ONLY_PROBE UINT32_C(1)
@@ -87,6 +88,7 @@ enum {
 	M2_FT_LOAD_OUTLINE_GLYPH = 18,
 	M2_FT_RENDER_OUTLINE = 19,
 	M2_FT_CHARMAP_PAGE = 20,
+	M2_FT_CHANGE_CHARMAP = 21,
 #endif
 };
 
@@ -497,7 +499,8 @@ struct m2_charmap_page {
 	FT_CharMap map;
 	FT_CharMap *maps;
 	FT_Int num_maps;
-	FT_CharMapRec map_record;
+	FT_CharMap identities[M2_FREETYPE_MAX_CHARMAPS];
+	FT_CharMapRec records[M2_FREETYPE_MAX_CHARMAPS];
 	struct m2_charmap_pair pairs[M2_CHARMAP_PAGE_ENTRIES];
 	uint32_t after;
 	unsigned count;
@@ -561,6 +564,8 @@ struct m2_x86_transport {
 };
 
 #ifdef M2_FT_FILE_CLIENT
+static int valid_charmap_identity(const struct m2_x86_transport *ctx);
+
 static void clear_outline_receipt(struct m2_x86_transport *ctx)
 {
 	free(ctx->outline.data);
@@ -755,6 +760,12 @@ static FT_Error m2_x86_transport_get_char_index(void *opaque, FT_Face face,
 					       FT_ULong char_code, FT_UInt *index_out)
 {
 	struct m2_x86_transport *ctx = opaque;
+#ifdef M2_FT_FILE_CLIENT
+	if (ctx->public_library && !valid_charmap_identity(ctx)) {
+		++ctx->index_errors;
+		return FT_Err_Invalid_CharMap_Handle;
+	}
+#endif
 	if (!index_out || face != ctx->face || face->glyph != ctx->slot ||
 	    face->size != ctx->size || !valid_published_size(ctx->arena_va,
 						    M2_FREETYPE_ARENA_BYTES, face) ||
@@ -863,6 +874,8 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	struct m2_x86_transport *ctx = opaque;
 #ifdef M2_FT_FILE_CLIENT
 	clear_outline_receipt(ctx);
+	if (ctx->public_library && !valid_charmap_identity(ctx))
+		return FT_Err_Invalid_CharMap_Handle;
 	const int outline_only = load_flags == (FT_Int32)FT_LOAD_DEFAULT;
 	if (outline_only && !ctx->public_library)
 		return FT_Err_Invalid_Argument;
@@ -1136,6 +1149,37 @@ static int valid_file_client_face(const struct m2_x86_owned_face *owned)
 		ctx->size->metrics.y_ppem == ctx->pixel_size;
 }
 
+/* The catalog is captured before exposing the face. Never dereference a
+ * caller's map pointer or interpret a changed record as a native charmap. */
+static int valid_charmap_catalog(const struct m2_x86_transport *ctx)
+{
+	const FT_FaceRec *face = ctx->face;
+	const struct m2_charmap_page *page = &ctx->charmap;
+	if (face->num_glyphs != ctx->num_glyphs || face->charmaps != page->maps ||
+	    face->num_charmaps != page->num_maps || page->num_maps < 0 ||
+	    page->num_maps > (FT_Int)M2_FREETYPE_MAX_CHARMAPS ||
+	    !valid_published_charmaps(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face))
+		return 0;
+	for (FT_Int i = 0; i < page->num_maps; ++i)
+		if (face->charmaps[i] != page->identities[i] ||
+		    memcmp(page->identities[i], &page->records[i], sizeof(FT_CharMapRec)))
+			return 0;
+	return 1;
+}
+
+static int charmap_index(const struct m2_charmap_page *page, FT_CharMap map)
+{
+	for (FT_Int i = 0; i < page->num_maps; ++i)
+		if (page->identities[i] == map)
+			return i;
+	return -1;
+}
+
+static int valid_charmap_identity(const struct m2_x86_transport *ctx)
+{
+	return ctx->face->charmap == ctx->charmap.map && valid_charmap_catalog(ctx);
+}
+
 /* The output parameter must not overwrite any live published object. */
 static int valid_char_index_output(const FT_UInt *index)
 {
@@ -1171,7 +1215,7 @@ static int fetch_charmap_page(struct m2_x86_owned_face *owned, uint32_t after, i
 	request.arena_va = ctx->arena_va;
 	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
 	request.out_handle_va = (uint64_t)(uintptr_t)pairs;
-	if (lifecycle_call(&request, 0))
+	if (lifecycle_call(&request, 0) || !valid_charmap_identity(ctx))
 		return 0;
 	unsigned count = 0;
 	uint32_t previous = after;
@@ -1210,10 +1254,7 @@ static FT_ULong get_charmap_char(FT_Face face, FT_ULong after, int first, FT_UIn
 		return 0;
 	struct m2_x86_transport *ctx = &owned->transport;
 	struct m2_charmap_page *page = &ctx->charmap;
-	if (face->num_glyphs != ctx->num_glyphs || face->charmap != page->map ||
-	    face->charmaps != page->maps || face->num_charmaps != page->num_maps ||
-	    !valid_published_charmaps(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face) ||
-	    (page->map && memcmp(page->map, &page->map_record, sizeof(page->map_record)))) {
+	if (!valid_charmap_identity(ctx)) {
 		page->valid = 0;
 		return 0;
 	}
@@ -1247,6 +1288,76 @@ FT_ULong FT_Get_First_Char(FT_Face face, FT_UInt *agindex)
 FT_ULong FT_Get_Next_Char(FT_Face face, FT_ULong char_code, FT_UInt *agindex)
 {
 	return get_charmap_char(face, char_code, 0, agindex);
+}
+
+static FT_Error change_charmap(FT_Face face, FT_CharMap target, uint32_t encoding, int select)
+{
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (!owned || !valid_file_client_face(owned))
+		return FT_Err_Invalid_Face_Handle;
+	struct m2_x86_transport *ctx = &owned->transport;
+	struct m2_charmap_page *page = &ctx->charmap;
+	if (!valid_charmap_identity(ctx))
+		return FT_Err_Invalid_CharMap_Handle;
+	const int target_index = select ? -1 : charmap_index(page, target);
+	if (!select && target_index < 0)
+		return FT_Err_Invalid_CharMap_Handle;
+
+	/* The producer changes only face->charmap after validating the request.
+	 * Preserve the rest of the public view, including any current outline. */
+	FT_FaceRec face_before;
+	FT_SizeRec size_before;
+	FT_GlyphSlotRec slot_before;
+	memcpy(&face_before, face, sizeof(face_before));
+	memcpy(&size_before, ctx->size, sizeof(size_before));
+	memcpy(&slot_before, ctx->slot, sizeof(slot_before));
+	const FT_CharMap old_map = page->map;
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_CHANGE_CHARMAP, &owned->status);
+	request.face_handle = ctx->handle;
+	request.pixel_size = select ? 1u : 0u;
+	request.char_code = select ? encoding : (uint32_t)target_index;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	owned->status = UINT32_MAX;
+	const uint32_t transport = m2_transport(&request, 0);
+	const int32_t status = (int32_t)owned->status;
+	if (transport || status < 0)
+		return FT_Err_Invalid_Argument;
+	if (status)
+		return (FT_Error)status;
+
+	const FT_CharMap selected = face->charmap;
+	const int selected_index = charmap_index(page, selected);
+	if (!selected || selected_index < 0 || !valid_charmap_catalog(ctx) ||
+	    (select ? (uint32_t)page->records[selected_index].encoding != encoding : selected != target))
+		return FT_Err_Invalid_CharMap_Handle;
+	face_before.charmap = selected;
+	if (memcmp(&face_before, face, sizeof(face_before)) ||
+	    memcmp(&size_before, ctx->size, sizeof(size_before)) ||
+	    memcmp(&slot_before, ctx->slot, sizeof(slot_before)))
+		return FT_Err_Invalid_CharMap_Handle;
+
+	page->map = selected;
+	page->valid = 0;
+	/* Changing a charmap does not change the loaded glyph. Update only the
+	 * recorded pointer; all other bytes and outline arrays remain checked. */
+	if (ctx->outline.valid) {
+		if (ctx->outline.face.charmap == old_map)
+			ctx->outline.face.charmap = selected;
+		else
+			clear_outline_receipt(ctx);
+	}
+	return 0;
+}
+
+FT_Error FT_Set_Charmap(FT_Face face, FT_CharMap charmap)
+{
+	return change_charmap(face, charmap, 0, 0);
+}
+
+FT_Error FT_Select_Charmap(FT_Face face, FT_Encoding encoding)
+{
+	return change_charmap(face, NULL, (uint32_t)encoding, 1);
 }
 
 FT_Error FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode render_mode)
@@ -1555,6 +1666,9 @@ FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 	FT_GlyphSlot slot = (FT_GlyphSlot)(uintptr_t)slot_va;
 	if (published->glyph != slot || published->num_glyphs <= 0 ||
 	    published->num_faces <= 0 || published->face_index != 0 ||
+	    published->num_charmaps < 0 || published->num_charmaps > (FT_Int)M2_FREETYPE_MAX_CHARMAPS ||
+	    (published->num_charmaps && !published->charmaps) ||
+	    (!published->num_charmaps && (published->charmaps || published->charmap)) ||
 	    !valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, published) ||
 	    !valid_published_string(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, published->family_name) ||
 	    !valid_published_string(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, published->style_name) ||
@@ -1578,11 +1692,15 @@ FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 	ctx->style = published->style_name;
 	ctx->num_glyphs = published->num_glyphs;
 	ctx->public_library = (FT_Library)lib;
+#ifdef M2_FT_FILE_CLIENT
 	ctx->charmap.map = published->charmap;
 	ctx->charmap.maps = published->charmaps;
 	ctx->charmap.num_maps = published->num_charmaps;
-	if (published->charmap)
-		memcpy(&ctx->charmap.map_record, published->charmap, sizeof(ctx->charmap.map_record));
+	for (FT_Int i = 0; i < published->num_charmaps; ++i) {
+		ctx->charmap.identities[i] = published->charmaps[i];
+		memcpy(&ctx->charmap.records[i], published->charmaps[i], sizeof(FT_CharMapRec));
+	}
+#endif
 	FT_Error error = m2_x86_ft_bind(&owned->binding, published, 0, ctx,
 		m2_x86_transport_load_render, m2_x86_transport_set_size,
 		m2_x86_transport_get_char_index, m2_x86_transport_load_glyph,
