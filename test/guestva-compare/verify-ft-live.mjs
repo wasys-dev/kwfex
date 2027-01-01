@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Usage: node verify-ft-live.mjs DIR
 // DIR: m2-freetype-live.json and m2-freetype-live.out (with appended host stderr).
-// #118 run 53114264942, job 164474849396, artifact 18390958715.
-// Verify artifact SHA-256 8101af713e8da65303ec7a76a2b43ff50beff73b9e048af8deeb1692a17c6764 separately.
+// #118 run 53123898144, job 164505125038, artifact 18396075325.
+// Verify artifact SHA-256 f44e7a4f949918d78555ca98cc2226e32d57236985daaf84fcb4d4db0f073d6e separately.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,7 +20,8 @@ function verify(dir) {
 	assert.doesNotMatch(log, /Kernel panic|wasm trap|KWFEX_M2_FREETYPE_FAIL/);
 	assert.equal(report.schema, "kwfex-c2-m2-freetype-live-linux/v2");
 	assert.ok(report.cleanHalt && report.liveLinuxIntegration && report.profile === "up64");
-	const moduleSha = "f9892e7aef1957d44429b4d2cc882b01067f59e843dcf9c1cc2e8140bacf8055";
+	const moduleSha = "eed1d1e272ad8ea63938f7e172bee2a8dd21a7f907781c9a94702279b6b6bb64";
+	assert.equal(report.source.z3ArtifactId, "18395532305");
 	assert.equal(report.source.moduleSha256, moduleSha);
 
 	const prefix = "KWFEX_M2_FREETYPE_HOST_ACTION profile=up64 ";
@@ -70,10 +71,27 @@ function verify(dir) {
 	assert.equal(report.multiGlyph.glyphCount, 64);
 	assert.ok(multi.first_code === 33 && multi.last_code === 96 && multi.glyph_count === 64);
 	assert.ok(multi.guest_slot_repair === false && multi.transparent_object_sharing === true);
-	assert.match(multi.combined_sha256, /^[0-9a-f]{64}$/);
+	assert.equal(multi.combined_sha256, "7affbf5550e76419b7c1099c3dc4446b6e6d55fb5d837d868b7b41ab32036479");
 	assert.equal(report.multiGlyph.combinedSha256, multi.combined_sha256);
 
 	const cow = marker("KWFEX_M2_FREETYPE_COW_CHILD ");
+	const dual = marker("KWFEX_M2_FREETYPE_DUAL_PASS ");
+	const dp = "KWFEX_M2_FREETYPE_DUAL_GLYPH ";
+	const snapshots = matching(dp).map(s => parse(s, dp));
+	assert.deepEqual(report.simultaneousFaces, { ...dual, glyphs: snapshots });
+	assert.deepEqual(snapshots.map(g => g.code), [65, 66, 67]);
+	assert.ok(dual.primary_closed && dual.secondary_after_primary_close && dual.secondary_closed &&
+		dual.secondary_view_stable && dual.source_zeroed && dual.primary_unchanged && !dual.guest_slot_repair);
+	assert.equal(multi.cached_face_slot_reads, 64);
+	assert.ok(glyphs.every(g => g.cached_face_slot_read === true));
+	const [first, second, after] = snapshots;
+	for (const key of ["face_va", "slot_va", "family_va", "style_va"]) {
+		assert.ok(BigInt(first[key]) > 0n && BigInt(second[key]) > 0n);
+		assert.notEqual(first[key], second[key]);
+		assert.equal(after[key], second[key]);
+		assert.equal(cow[key], first[key]);
+		assert.ok(glyphs.every(g => g[key] === first[key]), "cached pointer changed: " + key);
+	}
 	assert.deepEqual(report.forkCow.child, cow);
 	assert.ok(report.forkCow.parentUnchanged && cow.code === 66 && cow.transparent_restart &&
 		cow.cow_fault_during_guest_write && cow.cow_minor_fault_delta > 0 &&
@@ -94,6 +112,7 @@ function verify(dir) {
 	assert.ok(cold.fork_child && cold.untouched_before_op2 && cold.face_closed && cold.face_va === cold.arena_va);
 	return { status: "verified", cleanHalt: true, newFaceInput: faces, inputReadRestarts: reads,
 		outputWriteRestarts: writes, glyphCount: 64, combinedSha256: multi.combined_sha256,
+		cachedViewReads: multi.cached_face_slot_reads, secondaryViewStable: true,
 		cowMinorFaultDelta: cow.cow_minor_fault_delta, readOnlyRejected: true, codeFlagRejected: true };
 }
 

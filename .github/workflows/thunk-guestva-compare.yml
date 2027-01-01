@@ -77,12 +77,12 @@ jobs:
             --jq 'select(.run_id == 53117310069 and .run_attempt == 1 and .head_sha == "7b2fff68ae87cd46a4c6966e816ecc2e916ce566" and .name == "live-wine-vtable-m1" and .conclusion == "success") | .id' \
             | grep -Fx '164484630220'
           # Keep the demand-paging run separate from the older single-glyph baseline.
-          gh api "/repos/wasys-dev/kwfex/actions/jobs/164474849396" \
-            --jq 'select(.run_id == 53114264942 and .head_sha == "1aee9aa246dcf225955b9cb52345166edd25cca1" and .name == "live-c-d" and .conclusion == "success") | .id' \
-            | grep -Fx '164474849396'
-          download_pinned "53114264942" "18390958715" \
-            "kwemu-inline-c-d-1aee9aa246dcf225955b9cb52345166edd25cca1" \
-            "sha256:8101af713e8da65303ec7a76a2b43ff50beff73b9e048af8deeb1692a17c6764" \
+          gh api "/repos/wasys-dev/kwfex/actions/jobs/164505125038" \
+            --jq 'select(.run_id == 53123898144 and .head_sha == "e582364065664cd8145f1816f95d8b0781f78e2e" and .name == "live-c-d" and .conclusion == "success") | .id' \
+            | grep -Fx '164505125038'
+          download_pinned "53123898144" "18396075325" \
+            "kwemu-inline-c-d-e582364065664cd8145f1816f95d8b0781f78e2e" \
+            "sha256:f44e7a4f949918d78555ca98cc2226e32d57236985daaf84fcb4d4db0f073d6e" \
             "$RUNNER_TEMP/guestva-pinned-ft-paging"
           node test/guestva-compare/verify-ft-live.mjs "$RUNNER_TEMP/guestva-pinned-ft-paging" \
             | tee "$RUNNER_TEMP/ft-paging-report.json"
