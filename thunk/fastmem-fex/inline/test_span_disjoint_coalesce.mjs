@@ -368,6 +368,9 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const VA_PROT     = 0x80_6090_0000n;
   const VA_DIB      = 0x80_60a0_0000n;
   const VA_EPOCH    = 0x80_60b0_0000n;
+  const VA_INTER_A  = 0x80_60c0_0000n; // even frames [F0, F2, F4, F6]
+  const VA_INTER_B  = 0x80_60d0_0000n; // odd  frames [F1, F3, F5, F7] (bbox intersects A, disjoint!)
+  const VA_INTER_AL = 0x80_60e0_0000n; // [F1, F3, F5, F4] (bbox intersects A, shares F4!)
   const VA_BIG_D    = 0x80_6100_0000n;
   const VA_BIG_S    = 0x80_6200_0000n;
   const VA_BIG_FD   = 0x80_6300_0000n;
@@ -388,6 +391,13 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   h.mapRange(VA_PROT, 16384, { lastPageFault: "prot" });
   h.mapRange(VA_DIB, 16384);
   const epochOffs = h.mapRange(VA_EPOCH, 8192);
+  /* Interleaved fragmented PFNs forcing bounding-box-intersect fallback path */
+  const interBase = h.allocFrames(8, 0x66);
+  for (let i = 0; i < 4; i++) {
+    h.mapPage(VA_INTER_A  + BigInt(i * 4096), interBase + BigInt((i * 2) * 4096), { read: true, write: true });
+    h.mapPage(VA_INTER_B  + BigInt(i * 4096), interBase + BigInt((i * 2 + 1) * 4096), { read: true, write: true });
+    h.mapPage(VA_INTER_AL + BigInt(i * 4096), interBase + BigInt((i < 3 ? i * 2 + 1 : 4) * 4096), { read: true, write: true });
+  }
   h.mapRange(VA_BIG_D, 262144, { fillByte: 0x11 });
   h.mapRange(VA_BIG_S, 262144); h.writeBytes(VA_BIG_S, pat256);
   h.mapRange(VA_BIG_FD, 262144, { fragmented: true, fillByte: 0x22 });
@@ -408,6 +418,15 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(ex.span_disjoint(VA_ALIAS_A, 8192n, VA_ALIAS_B, 8192n, 3) === -7, `${label} cross-VA alias WW=-7`);
   ok(ex.span_disjoint(VA_ALIAS_A + 4096n, 1n, VA_ALIAS_B + 4096n, 1n, 1) === -7, `${label} cross-VA alias 1B=-7`);
   ok(ex.span_disjoint(VA_ALIAS_A, 8192n, VA_ALIAS_B, 8192n, 0) === 0, `${label} cross-VA alias RR ok`);
+  /* Interleaved fragmented PFNs: bounding boxes intersect -> fallback proves exact disjoint vs alias! */
+  ok(ex.span_disjoint(VA_INTER_A, 16384n, VA_INTER_B, 16384n, 1) === 0, `${label} interleaved bbox-hit disjoint RW ok`);
+  ok(ex.span_disjoint(VA_INTER_A, 16384n, VA_INTER_AL, 16384n, 1) === -7 && ex.kwfex_guestva_fault_code() === 0,
+    `${label} interleaved bbox-hit shared F4 RW=-7 no latch`);
+  ok(ex.span_disjoint(VA_INTER_A, 16384n, VA_INTER_AL, 16384n, 0) === 0, `${label} interleaved bbox-hit shared F4 RR ok`);
+  ok(ex.rect_coalesce_rw(VA_INTER_A, 4096n, VA_INTER_B, 4096n, 4096, 4) === 0, `${label} coalesce interleaved disjoint ok`);
+  ok(ex.rect_coalesce_rw(VA_INTER_A, 4096n, VA_INTER_AL, 4096n, 4096, 4) === -7, `${label} coalesce interleaved alias=-7`);
+  ok(ex.span_disjoint_rw3(VA_INTER_A, 16384n, VA_INTER_B, 16384n, VA_INTER_B, 16384n) === 0, `${label} rw3 interleaved ok`);
+  ok(ex.span_disjoint_rw3(VA_INTER_A, 16384n, VA_SRC, 16384n, VA_INTER_AL, 16384n) === -7, `${label} rw3 interleaved dst/aux alias=-7`);
   ok(ex.span_disjoint(VA_SUB, 16n, VA_SUB + 16n, 16n, 1) === 0, `${label} sub-page adjacent ok`);
   ok(ex.span_disjoint(VA_SUB, 17n, VA_SUB + 16n, 16n, 1) === -7, `${label} sub-page 1B overlap=-7`);
   ok(ex.span_disjoint(VA_SUB + 13n, 4083n, VA_SUB, 13n, 3) === 0, `${label} sub-page odd split WW ok`);
@@ -538,6 +557,8 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const b256Coal = measureArm(ex.arm_coalesced, VA_BIG_D, VA_BIG_S, 1024, 256, 10, 50, 5);
   ok(b64Coal.hits === 1 && b64Row.hits === 64, `${label} 64x64 hits coal=${b64Coal.hits} row=${b64Row.hits}`);
   ok(b256Coal.hits === 4 && b256Row.hits === 256, `${label} 256x256 hits coal=${b256Coal.hits} row=${b256Row.hits}`);
+  ok(b64Coal.medianUs < b64Row.medianUs, `${label} 64x64 coalesced faster (${b64Coal.medianUs.toFixed(2)}us < ${b64Row.medianUs.toFixed(2)}us)`);
+  ok(b256Coal.medianUs < b256Row.medianUs, `${label} 256x256 coalesced faster (${b256Coal.medianUs.toFixed(2)}us < ${b256Row.medianUs.toFixed(2)}us)`);
   bench[label] = {
     s64: { perRow: b64Row, coalesced: b64Coal, speedup: Number((b64Row.medianUs / b64Coal.medianUs).toFixed(2)) },
     s256: { perRow: b256Row, coalesced: b256Coal, speedup: Number((b256Row.medianUs / b256Coal.medianUs).toFixed(2)) },
