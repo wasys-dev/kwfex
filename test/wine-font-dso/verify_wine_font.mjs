@@ -73,6 +73,10 @@ function readArm(path, arm) {
   if (process.env.KWFEX_FONT_COMPOSITE === '1') {
     assert(!timing && Array.isArray(image.compositeNs) && image.compositeNs.length === 5,
       arm + ' missing composite timings');
+    if (cleartype) {
+      assert.equal(image.ctBlendSourceHash, image.ctHash, arm + ' ClearType blend source hash');
+      assert.equal(image.ctBlendSourceColor, image.ctColor, arm + ' ClearType blend source color');
+    }
     delete image.compositeNs;
   } else assert.equal(image.compositeNs, undefined, arm + ' unexpected composite timings');
   if (process.env.KWFEX_FONT_INDICES === '1') {

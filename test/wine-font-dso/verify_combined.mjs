@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
-// Run after verify_wine_font.mjs. Usage: node verify_combined.mjs STOCK_LOG THUNK_LOG
+// Run after verify_wine_font.mjs. Usage: node verify_combined.mjs STOCK_LOG THUNK_LOG [--cleartype-composite]
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-assert.equal(process.argv.length, 4, 'usage: node verify_combined.mjs STOCK_LOG THUNK_LOG');
+assert(process.argv.length === 4 || (process.argv.length === 5 && process.argv[4] === '--cleartype-composite'),
+  'usage: node verify_combined.mjs STOCK_LOG THUNK_LOG [--cleartype-composite]');
+const cleartype = process.argv[4] === '--cleartype-composite';
 const c1Sha256 = '795159f7ad89bc5754d43126279b78e426d5d8ef38c1a5a3e85ea03d9861924a';
 function readArm(path) {
   const log = readFileSync(path, 'utf8');
@@ -11,18 +13,28 @@ function readArm(path) {
   assert.equal(log.split(marker).length - 1, 1, path + ': PE marker count');
   const m = /KWFEX_WINE_FONT_PE (\{[^\r\n]*\})/.exec(log);
   assert(m, path + ': malformed PE result');
-  const { blendHash, blendInk, compositeNs } = JSON.parse(m[1]);
+  const { blendHash, blendInk, compositeNs, ctHash, ctInk, ctColor,
+    ctBlendSourceHash, ctBlendSourceColor } = JSON.parse(m[1]);
   assert.match(blendHash, /^[a-f0-9]{16}$/, path + ': blend hash');
   assert.notEqual(blendHash, '0000000000000000', path + ': empty blend hash');
   assert(Number.isSafeInteger(blendInk) && blendInk > 0 && blendInk <= 512 * 96, path + ': blend ink');
   assert(Array.isArray(compositeNs) && compositeNs.length === 5 &&
     compositeNs.every(n => Number.isSafeInteger(n) && n > 0), path + ': composite timings');
-  return { log, blendHash, blendInk, compositeNs };
+  let source;
+  if (cleartype) {
+    assert.match(ctHash, /^[a-f0-9]{16}$/, path + ': ClearType hash');
+    assert(Number.isSafeInteger(ctInk) && ctInk > 0 && ctInk <= 512 * 96 &&
+      Number.isSafeInteger(ctColor) && ctColor > 0 && ctColor <= ctInk, path + ': ClearType coverage');
+    assert.deepEqual([ctBlendSourceHash, ctBlendSourceColor], [ctHash, ctColor], path + ': ClearType blend source');
+    source = { ctHash, ctInk, ctColor, ctBlendSourceHash, ctBlendSourceColor };
+  }
+  return { log, blendHash, blendInk, compositeNs, source };
 }
 
 const stock = readArm(process.argv[2]);
 const thunk = readArm(process.argv[3]);
 assert.deepEqual([thunk.blendHash, thunk.blendInk], [stock.blendHash, stock.blendInk], 'blend parity');
+if (cleartype) assert.deepEqual(thunk.source, stock.source, 'ClearType source parity');
 assert.doesNotMatch(stock.log, /KDF1_LIVE_COMMIT/);
 assert.doesNotMatch(thunk.log, /KDF1_LIVE_ERROR/);
 const loader = [...thunk.log.matchAll(/KWFEX_WINE_SAME_LOADER=(\d+)\b/g)].map(m => m[1]);
@@ -51,6 +63,7 @@ for (const c of matches) {
 const c = matches[0];
 console.log(JSON.stringify({ scope: 'Wine FreeType and KDF1 AlphaBlend', parity: true,
   blendHash: thunk.blendHash, blendInk: thunk.blendInk, sameLoader: true,
+  ...(cleartype ? { cleartype: thunk.source } : {}),
   stockNs: stock.compositeNs, thunkNs: thunk.compositeNs, commitCount: matches.length,
   commit: { width: c.dstWidth, height: c.dstHeight, constAlpha: c.constAlpha, alphaFormat: c.alphaFormat,
     pixelCalls: c.pixelCalls, pixelProvider: c.pixelProvider, c1Sha256: c.c1Sha256 } }));

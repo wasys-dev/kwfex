@@ -35,8 +35,8 @@ const indices = indicesOption === "1";
 const cleartypeOption = process.env.KWFEX_FONT_CLEARTYPE ?? "";
 if (!["", "0", "1"].includes(cleartypeOption)) throw new Error("KWFEX_FONT_CLEARTYPE must be 0 or 1");
 const cleartype = cleartypeOption === "1";
-if (cleartype && (timing || indices || compositeOption === "1"))
-  throw new Error("KWFEX_FONT_CLEARTYPE cannot be combined with timing, indices or composite mode");
+if (cleartype && (timing || indices))
+  throw new Error("KWFEX_FONT_CLEARTYPE cannot be combined with timing or indices");
 if (indices && (timing || compositeOption === "1"))
   throw new Error("KWFEX_FONT_INDICES cannot be combined with timing or composite mode");
 const variant = options.get("variant");
@@ -242,7 +242,8 @@ try {
     "if env KWFEX_FT_SCOPED=1 LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=" +
       (timing || composite || indices || cleartype ? "-all" : "+font") +
       (composite && arm === "thunk" ? " KWFEX_WINE_DIB_VTABLE_THUNK=1 KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/kwfex-wine-font-composite/provider.so KWFEX_WINE_KPF1_TWO_STRIDES=1" : "") +
-      " wine /mnt/ft/font_probe.exe" + (timing ? " --bench" : composite ? " --composite" : indices ? " --indices" : cleartype ? " --cleartype" : "") +
+      " wine /mnt/ft/font_probe.exe" + (timing ? " --bench" : composite && cleartype ? " --cleartype-composite" :
+        composite ? " --composite" : indices ? " --indices" : cleartype ? " --cleartype" : "") +
       "; then rc=0; else rc=$?; fi",
     "wineserver -k >/dev/null 2>&1 || true",
     "shopt -s nullglob",

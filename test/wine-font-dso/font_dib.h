@@ -3,18 +3,52 @@
 #define KWFEX_FONT_DIB_H
 
 #include <windows.h>
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include "font_cleartype.h"
 
 enum { COMPOSITE_ROUNDS = 5 };
+
+struct gdi_ct_composite {
+	uint64_t hash, source_hash;
+	unsigned ink, color, source_color;
+};
+
+/* Inspect RGB before the first blend, outside the timed interval. */
+static int check_ct_source(const BYTE *source, uint64_t expected_hash, unsigned expected_ink,
+			   unsigned expected_color, uint64_t *hash, unsigned *color)
+{
+	uint64_t h = UINT64_C(14695981039346656037);
+	unsigned ink = 0, colored = 0;
+	for (size_t i = 0; i < (size_t)CT_STRIDE * CT_HEIGHT; i += 4) {
+		BYTE r = source[i + 2], g = source[i + 1], b = source[i];
+		h = (h ^ r) * UINT64_C(1099511628211);
+		h = (h ^ g) * UINT64_C(1099511628211);
+		h = (h ^ b) * UINT64_C(1099511628211);
+		ink += r != 255 || g != 255 || b != 255;
+		colored += r != g || g != b;
+	}
+	if (h != expected_hash || ink != expected_ink || colored != expected_color || !colored) {
+		fprintf(stderr, "KWFEX_WINE_CLEARTYPE_BLEND_ERROR stage=source hash=%016" PRIx64
+		        " expected=%016" PRIx64 " ink=%u expectedInk=%u color=%u expectedColor=%u\n",
+		        h, expected_hash, ink, expected_ink, colored, expected_color);
+		return 0;
+	}
+	*hash = h;
+	*color = colored;
+	return 1;
+}
 
 /* Render into the caller's selected font without changing its DC state.
  * Publish results only after drawing, validation, and cleanup succeed. */
 static int draw_gdi_text(HDC dc, uint64_t *hash, unsigned *ink,
-                         uint64_t *blend_hash, unsigned *blend_ink, uint64_t *elapsed_ns)
+                         uint64_t *blend_hash, unsigned *blend_ink, uint64_t *elapsed_ns,
+                         struct gdi_ct_composite *ct)
 {
-	enum { WIDTH = 512, HEIGHT = 96, STRIDE = WIDTH * 4, WARMUPS = 1 };
+	enum { WIDTH = CT_WIDTH, HEIGHT = CT_HEIGHT, STRIDE = CT_STRIDE, WARMUPS = 1 };
 	static const WCHAR text[] = L"Wasm Wine 42";
 	BITMAPINFO info = {0};
 	RECT background = {0, 0, WIDTH, HEIGHT};
@@ -23,6 +57,8 @@ static int draw_gdi_text(HDC dc, uint64_t *hash, unsigned *ink,
 	HBITMAP blend_bitmap = NULL;
 	HDC blend_dc = NULL;
 	HGDIOBJ blend_previous = NULL;
+	HFONT ct_font = NULL;
+	HGDIOBJ ct_previous = NULL;
 	void *bits = NULL;
 	void *blend_bits = NULL;
 	uint64_t result_hash = UINT64_C(14695981039346656037);
@@ -30,8 +66,11 @@ static int draw_gdi_text(HDC dc, uint64_t *hash, unsigned *ink,
 	uint64_t measured[COMPOSITE_ROUNDS] = {0};
 	unsigned result_ink = 0, dark = 0;
 	unsigned result_blend_ink = 0;
+	uint64_t ct_hash = 0, ct_source_hash = 0;
+	unsigned ct_ink = 0, ct_color = 0, ct_source_color = 0;
 	int saved = 0, ok = 0;
-	if (!dc || !hash || !ink || (!!blend_hash != !!blend_ink) || (!!blend_hash != !!elapsed_ns)) return 0;
+	if (!dc || !hash || !ink || (!!blend_hash != !!blend_ink) || (!!blend_hash != !!elapsed_ns) ||
+	    (ct && !blend_hash)) return 0;
 	saved = SaveDC(dc);
 	if (!saved) goto done;
 	info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -76,6 +115,15 @@ static int draw_gdi_text(HDC dc, uint64_t *hash, unsigned *ink,
 	}
 	if (result_ink < 32 || result_ink > WIDTH * HEIGHT / 2 || !dark) goto done;
 	if (blend_hash) {
+		if (ct) {
+			/* Keep the very same HFONT used for the standalone validation. */
+			if (!measure_gdi_cleartype_font(dc, &ct_hash, &ct_ink, &ct_color, &ct_font)) goto done;
+			ct_previous = SelectObject(dc, (HGDIOBJ)ct_font);
+			if (!ct_previous || ct_previous == HGDI_ERROR) {
+				ct_previous = NULL;
+				goto done;
+			}
+		}
 		/* AlphaFormat=0 ignores the source's unused byte. Both DIBs and
 		 * their selected DCs are reused for every draw and blend. */
 		const BYTE *source = bits;
@@ -101,12 +149,20 @@ static int draw_gdi_text(HDC dc, uint64_t *hash, unsigned *ink,
 				target[i + 2] = 32;
 				target[i + 3] = 255;
 			}
+			/* ClearType uses the same white background and TextOutW as the
+			 * standalone check. The grayscale path uses ETO_OPAQUE. */
+			if (ct) memset(bits, 0xff, (size_t)STRIDE * HEIGHT);
 			LARGE_INTEGER begin, end;
 			int timed = round >= WARMUPS;
 			if (timed && !QueryPerformanceCounter(&begin)) goto done;
-			if (!ExtTextOutW(dc, 16, 16, ETO_OPAQUE, &background, text,
-			                 (UINT)(sizeof(text) / sizeof(text[0]) - 1), NULL) ||
-			    !AlphaBlend(blend_dc, 0, 0, WIDTH, HEIGHT, dc, 0, 0, WIDTH, HEIGHT, blend) ||
+			if (ct ? !draw_cleartype_text(dc) :
+			    !ExtTextOutW(dc, 16, 16, ETO_OPAQUE, &background, text,
+			                 (UINT)(sizeof(text) / sizeof(text[0]) - 1), NULL)) goto done;
+			/* Inspect the warmup source before it enters AlphaBlend. No RGB
+			 * inspection is included in any timed round. */
+			if (ct && !timed && (!GdiFlush() ||
+			    !check_ct_source(source, ct_hash, ct_ink, ct_color, &ct_source_hash, &ct_source_color))) goto done;
+			if (!AlphaBlend(blend_dc, 0, 0, WIDTH, HEIGHT, dc, 0, 0, WIDTH, HEIGHT, blend) ||
 			    !GdiFlush()) goto done;
 			if (timed) {
 				if (!QueryPerformanceCounter(&end) || end.QuadPart <= begin.QuadPart) goto done;
@@ -136,7 +192,13 @@ static int draw_gdi_text(HDC dc, uint64_t *hash, unsigned *ink,
 				if (!background_pixel && !same_background) ++text_changed;
 				changed += r != 32 || g != 64 || b != 96;
 			}
-			if (source_hash != result_hash || !changed || !text_changed) goto done;
+			if (source_hash != (ct ? ct_hash : result_hash) || !changed || !text_changed) goto done;
+			if (ct) {
+				uint64_t verified_hash;
+				unsigned verified_color;
+				if (!check_ct_source(source, ct_hash, ct_ink, ct_color, &verified_hash, &verified_color) ||
+				    verified_hash != ct_source_hash || verified_color != ct_source_color) goto done;
+			}
 			if (!round) {
 				result_blend_hash = target_hash;
 				result_blend_ink = changed;
@@ -153,9 +215,11 @@ done:
 	if (blend_bitmap && !DeleteObject((HGDIOBJ)blend_bitmap)) ok = 0;
 	if (saved && !RestoreDC(dc, saved)) {
 		/* A failed restore is reported even if deselecting succeeds. */
+		if (ct_previous) (void)SelectObject(dc, ct_previous);
 		if (previous) (void)SelectObject(dc, previous);
 		ok = 0;
 	}
+	if (ct_font && !DeleteObject((HGDIOBJ)ct_font)) ok = 0;
 	if (bitmap && !DeleteObject((HGDIOBJ)bitmap)) ok = 0;
 	if (ok) {
 		*hash = result_hash;
@@ -164,6 +228,10 @@ done:
 			*blend_hash = result_blend_hash;
 			*blend_ink = result_blend_ink;
 			memcpy(elapsed_ns, measured, sizeof(measured));
+		}
+		if (ct) {
+			ct->hash = ct_hash; ct->ink = ct_ink; ct->color = ct_color;
+			ct->source_hash = ct_source_hash; ct->source_color = ct_source_color;
 		}
 	}
 	return ok;

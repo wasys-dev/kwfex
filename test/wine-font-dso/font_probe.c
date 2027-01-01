@@ -57,7 +57,6 @@ static uint64_t hash_u32(uint64_t hash, uint32_t value)
 #include "font_dib.h"
 #include "font_indices.h"
 #include "font_layout.h"
-#include "font_cleartype.h"
 
 #define FAIL(stage) do { error_stage(stage); goto cleanup; } while (0)
 #define FAIL_API(stage, api) do { DWORD e = GetLastError(); error_api(stage, api, e); goto cleanup; } while (0)
@@ -68,7 +67,8 @@ int main(int argc, char **argv)
 	const int timing = argc == 2 && !strcmp(argv[1], "--bench");
 	const int scan = argc == 2 && !strcmp(argv[1], "--indices");
 	const int cleartype = argc == 2 && !strcmp(argv[1], "--cleartype");
-	if (argc != 1 && !timing && !composite && !scan && !cleartype) return 2;
+	const int ct_composite = argc == 2 && !strcmp(argv[1], "--cleartype-composite");
+	if (argc != 1 && !timing && !composite && !scan && !cleartype && !ct_composite) return 2;
 	HANDLE file = INVALID_HANDLE_VALUE, resource = NULL;
 	HDC dc = NULL;
 	HFONT font = NULL;
@@ -88,8 +88,7 @@ int main(int argc, char **argv)
 	uint64_t mixed_hash = 0, mixed_ns[INDEX_ROUNDS] = {0};
 	uint64_t layout_hash = 0, layout_ns[INDEX_ROUNDS] = {0};
 	unsigned layout_ink = 0, layout_height = 0;
-	uint64_t ct_hash = 0;
-	unsigned ct_ink = 0, ct_color = 0;
+	struct gdi_ct_composite ct = {0};
 	unsigned missing = 0;
 	uint64_t hash = UINT64_C(14695981039346656037);
 	int rc = 1;
@@ -175,10 +174,12 @@ int main(int argc, char **argv)
 	if (scan && !measure_gdi_indices(dc, &index_hash, &missing, index_ns, &mixed_hash, mixed_ns))
 		FAIL("character_indices");
 	if (!timing && !draw_gdi_text(dc, &dib_hash, &dib_ink,
-	                              composite ? &blend_hash : NULL, composite ? &blend_ink : NULL,
-	                              composite ? composite_ns : NULL))
+	                              composite || ct_composite ? &blend_hash : NULL,
+	                              composite || ct_composite ? &blend_ink : NULL,
+	                              composite || ct_composite ? composite_ns : NULL,
+	                              ct_composite ? &ct : NULL))
 		FAIL("dib_text");
-	if (cleartype && !measure_gdi_cleartype(dc, &ct_hash, &ct_ink, &ct_color))
+	if (cleartype && !measure_gdi_cleartype(dc, &ct.hash, &ct.ink, &ct.color))
 		FAIL("cleartype");
 	/* Keep this separate from the per-character timings above. */
 	if (scan && !measure_gdi_layout(dc, &layout_hash, &layout_ink, &layout_height, layout_ns))
@@ -202,8 +203,10 @@ cleanup:
 		printf("KWFEX_WINE_FONT_PE {\"glyphs\":%u,\"ink\":%u,\"pixelHash\":\"%016" PRIx64 "\","
 		       "\"face\":\"DejaVu Sans\"", glyphs, ink, hash);
 		if (!timing) printf(",\"dibInk\":%u,\"dibHash\":\"%016" PRIx64 "\"", dib_ink, dib_hash);
-		if (cleartype)
-			printf(",\"ctHash\":\"%016" PRIx64 "\",\"ctInk\":%u,\"ctColor\":%u", ct_hash, ct_ink, ct_color);
+		if (cleartype || ct_composite)
+			printf(",\"ctHash\":\"%016" PRIx64 "\",\"ctInk\":%u,\"ctColor\":%u", ct.hash, ct.ink, ct.color);
+		if (ct_composite)
+			printf(",\"ctBlendSourceHash\":\"%016" PRIx64 "\",\"ctBlendSourceColor\":%u", ct.source_hash, ct.source_color);
 		if (scan) {
 			printf(",\"missing\":%u,\"indexHash\":\"%016" PRIx64 "\",\"indexNs\":[",
 			       missing, index_hash);
@@ -218,7 +221,7 @@ cleanup:
 				printf("%s%" PRIu64, i ? "," : "", layout_ns[i]);
 			putchar(']');
 		}
-		if (composite) {
+		if (composite || ct_composite) {
 			printf(",\"blendInk\":%u,\"blendHash\":\"%016" PRIx64 "\",\"compositeNs\":[",
 			       blend_ink, blend_hash);
 			for (unsigned i = 0; i < COMPOSITE_ROUNDS; ++i)

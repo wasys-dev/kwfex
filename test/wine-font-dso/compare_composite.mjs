@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Usage: node compare_composite.mjs AB_COMBINED_JSON BA_COMBINED_JSON
+// Usage: node compare_composite.mjs AB_COMBINED_JSON BA_COMBINED_JSON [--cleartype-composite]
 import assert from 'node:assert/strict';
 import { readFileSync, realpathSync } from 'node:fs';
 
-const paths = process.argv.slice(2);
-assert.equal(paths.length, 2, 'usage: node compare_composite.mjs AB_COMBINED_JSON BA_COMBINED_JSON');
+const paths = process.argv.slice(2, 4);
+assert(process.argv.length === 4 || (process.argv.length === 5 && process.argv[4] === '--cleartype-composite'),
+  'usage: node compare_composite.mjs AB_COMBINED_JSON BA_COMBINED_JSON [--cleartype-composite]');
+const cleartype = process.argv[4] === '--cleartype-composite';
 assert.notEqual(realpathSync(paths[0]), realpathSync(paths[1]), 'AB and BA must be distinct files');
 const c1Sha256 = '795159f7ad89bc5754d43126279b78e426d5d8ef38c1a5a3e85ea03d9861924a';
 
@@ -18,6 +20,15 @@ function readCombined(path) {
   assert.notEqual(data.blendHash, '0000000000000000', path + ': empty blend hash');
   assert(Number.isSafeInteger(data.blendInk) && data.blendInk > 0 && data.blendInk <= 512 * 96,
     path + ': blend ink');
+  if (cleartype) {
+    const s = data.cleartype;
+    assert(s && typeof s === 'object', path + ': ClearType evidence');
+    assert.match(s.ctHash, /^[a-f0-9]{16}$/, path + ': ClearType hash');
+    assert(Number.isSafeInteger(s.ctInk) && s.ctInk > 0 && s.ctInk <= 512 * 96 &&
+      Number.isSafeInteger(s.ctColor) && s.ctColor > 0 && s.ctColor <= s.ctInk, path + ': ClearType coverage');
+    assert.deepEqual([s.ctBlendSourceHash, s.ctBlendSourceColor], [s.ctHash, s.ctColor],
+      path + ': ClearType blend source');
+  } else assert.equal(data.cleartype, undefined, path + ': unexpected ClearType evidence');
   assert.equal(data.commitCount, 6, path + ': expected warmup and five timed commits');
   assert(data.commit && typeof data.commit === 'object', path + ': commit');
   const c = data.commit;
@@ -31,6 +42,7 @@ function readCombined(path) {
 
 const ab = readCombined(paths[0]), ba = readCombined(paths[1]);
 assert.deepEqual([ab.blendHash, ab.blendInk], [ba.blendHash, ba.blendInk], 'image parity across orders');
+if (cleartype) assert.deepEqual(ab.cleartype, ba.cleartype, 'ClearType source parity across orders');
 assert.deepEqual(ab.commit, ba.commit, 'commit evidence across orders');
 
 function summarize(data) {
@@ -43,9 +55,11 @@ function summarize(data) {
 }
 
 console.log(JSON.stringify({
-  scope: 'PE QPC: ExtTextOutW + AlphaBlend + flush combined; individual API times are not measured',
+  scope: 'PE QPC: ' + (cleartype ? 'ClearType TextOutW' : 'ExtTextOutW') +
+    ' + AlphaBlend + flush combined; individual API times are not measured',
   interpretation: 'Descriptive only; one order or one win does not establish a speedup.',
   parity: true, blendHash: ab.blendHash, blendInk: ab.blendInk, sameLoader: true,
+  ...(cleartype ? { cleartype: ab.cleartype } : {}),
   commitCount: ab.commitCount, commit: ab.commit,
   orders: { AB: summarize(ab), BA: summarize(ba) },
 }));

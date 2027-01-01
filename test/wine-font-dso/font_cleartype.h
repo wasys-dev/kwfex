@@ -8,12 +8,20 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Draw through the public GDI text API. The caller has registered DejaVu Sans;
- * this function selects a separate font with explicit ClearType quality. */
-static int measure_gdi_cleartype(HDC dc, uint64_t *hash, unsigned *ink, unsigned *color)
+enum { CT_WIDTH = 512, CT_HEIGHT = 96, CT_STRIDE = CT_WIDTH * 4 };
+
+/* Both the standalone check and the composite use the same text and origin. */
+static int draw_cleartype_text(HDC dc)
 {
-	enum { WIDTH = 512, HEIGHT = 96, STRIDE = WIDTH * 4, ROUNDS = 2 };
 	static const WCHAR text[] = L"Wasm Wine 42";
+	return TextOutW(dc, 16, 16, text, (int)(sizeof(text) / sizeof(text[0]) - 1));
+}
+
+/* When requested, transfer the exact validated font to the composite caller. */
+static int measure_gdi_cleartype_font(HDC dc, uint64_t *hash, unsigned *ink, unsigned *color,
+				     HFONT *retained_font)
+{
+	enum { WIDTH = CT_WIDTH, HEIGHT = CT_HEIGHT, STRIDE = CT_STRIDE, ROUNDS = 2 };
 	BITMAPINFO info = {0};
 	HFONT font = NULL;
 	HBITMAP bitmap = NULL;
@@ -64,7 +72,7 @@ static int measure_gdi_cleartype(HDC dc, uint64_t *hash, unsigned *ink, unsigned
 	CT_API("background_mode", SetBkMode(dc, OPAQUE) != 0);
 	for (round = 0; round < ROUNDS; ++round) {
 		memset(bits, 0xff, (size_t)STRIDE * HEIGHT);
-		CT_API("text_out", TextOutW(dc, 16, 16, text, (int)(sizeof(text) / sizeof(text[0]) - 1)));
+		CT_API("text_out", draw_cleartype_text(dc));
 		CT_API("flush", GdiFlush());
 		const BYTE *pixels = bits;
 		uint64_t current_hash = UINT64_C(14695981039346656037);
@@ -109,6 +117,10 @@ done:
 		if (ok) { error = GetLastError(); stage = "delete_dib"; }
 		ok = 0;
 	}
+	if (ok && retained_font) {
+		*retained_font = font;
+		font = NULL;
+	}
 	if (font && !DeleteObject((HGDIOBJ)font)) {
 		if (ok) { error = GetLastError(); stage = "delete_font"; }
 		ok = 0;
@@ -123,6 +135,11 @@ done:
 	}
 #undef CT_API
 	return ok;
+}
+
+static int measure_gdi_cleartype(HDC dc, uint64_t *hash, unsigned *ink, unsigned *color)
+{
+	return measure_gdi_cleartype_font(dc, hash, ink, color, NULL);
 }
 
 #endif

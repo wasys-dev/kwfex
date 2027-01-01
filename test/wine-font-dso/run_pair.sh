@@ -46,10 +46,12 @@ case ${KWFEX_FONT_CLEARTYPE:-0} in
   *) echo 'KWFEX_FONT_CLEARTYPE must be 0 or 1' >&2; exit 1 ;;
 esac
 if [[ ${KWFEX_FONT_CLEARTYPE:-0} == 1 ]]; then
-  if [[ ${KWFEX_WINE_GDI_TIMING:-0} == 1 || ${KWFEX_FONT_INDICES:-0} == 1 || ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
-    echo 'cleartype, timing, indices and composite experiments must run separately' >&2
+  if [[ ${KWFEX_WINE_GDI_TIMING:-0} == 1 || ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
+    echo 'cleartype cannot be combined with timing or indices' >&2
     exit 1
   fi
+fi
+if [[ ${KWFEX_FONT_CLEARTYPE:-0} == 1 && ${KWFEX_FONT_COMPOSITE:-0} != 1 ]]; then
   # Preserve failed runs and their VM diagnostics rather than mixing results.
   mkdir -p results
   mkdir results/cleartype || { echo 'results/cleartype already exists; use a fresh output directory' >&2; exit 1; }
@@ -94,22 +96,32 @@ if [[ ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
 fi
 if [[ ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
   export KWFEX_COMPOSITE_DIR="$PWD/inputs/composite"
+  root=results/composite
+  verify_mode=()
+  combined_mode=()
+  if [[ ${KWFEX_FONT_CLEARTYPE:-0} == 1 ]]; then
+    root=results/cleartype-composite
+    mkdir -p results
+    mkdir "$root" || { echo "$root already exists; use a fresh output directory" >&2; exit 1; }
+    verify_mode=(--cleartype)
+    combined_mode=(--cleartype-composite)
+  fi
   for order in ab ba; do
     arms=(stock thunk)
     if [[ "$order" == ba ]]; then arms=(thunk stock); fi
-    out="results/composite/$order"
+    out="$root/$order"
     for arm in "${arms[@]}"; do
       run_arm "$arm" "$out" 0 || failed=1
     done
-    if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/report.json"; then
+    if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/thunk.log" "${verify_mode[@]}" | tee "$out/report.json"; then
       failed=1
     fi
-    if ! node "$tools/verify_combined.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/combined.json"; then
+    if ! node "$tools/verify_combined.mjs" "$out/stock.log" "$out/thunk.log" "${combined_mode[@]}" | tee "$out/combined.json"; then
       failed=1
     fi
   done
   if (( failed )); then exit 1; fi
-  node "$tools/compare_composite.mjs" results/composite/{ab,ba}/combined.json | tee results/composite/timings.json
+  node "$tools/compare_composite.mjs" "$root"/{ab,ba}/combined.json "${combined_mode[@]}" | tee "$root/timings.json"
   exit 0
 fi
 for arm in stock thunk; do
