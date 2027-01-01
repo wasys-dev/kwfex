@@ -440,6 +440,9 @@ jobs:
             --export=portable_cbor_codec_guestva \
             --export=portable_kmeans_4d_v128_guestva \
             --export=portable_split_bloom_v128_guestva \
+            --export=portable_msgpack_codec_guestva \
+            --export=portable_fir64_f32_v128_guestva \
+            --export=portable_hotp_hkdf_batch_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1085,6 +1088,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/bloom-kmeans-cbor-lto-report.json | tee out/bloom-kmeans-cbor-lto-summary.txt
           cat out/bloom-kmeans-cbor-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_msgpack_fir64_hotp_lto.mjs
+          node thunk/fastmem-fex/inline/test_msgpack_fir64_hotp_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/msgpack-fir64-hotp-lto-report.json | tee out/msgpack-fir64-hotp-lto-summary.txt
+          cat out/msgpack-fir64-hotp-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
