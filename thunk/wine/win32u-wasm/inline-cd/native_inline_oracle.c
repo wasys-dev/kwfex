@@ -1864,6 +1864,65 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 53u && req.num_rects == 1u) {
+    /* Exact 32bpp BGRA -> 8bpp grayscale oracle (matching convert_32_to_8_gray_bsc / op 62):
+     *   sca=matrix (0=BT.601: 77/150/29, 1=BT.709: 54/183/19). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mat = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || (mat != 0 && mat != 1)) {
+      rc = 1u;
+    } else {
+      const uint32_t kR = mat ? 54u  : 77u;
+      const uint32_t kG = mat ? 183u : 150u;
+      const uint32_t kB = mat ? 19u  : 29u;
+      for (int y = 0; y < h; ++y) {
+        uint8_t *d8 = dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride;
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          const uint32_t b = p & 0xffu;
+          const uint32_t g = (p >> 8) & 0xffu;
+          const uint32_t r = (p >> 16) & 0xffu;
+          d8[x] = (uint8_t)((r * kR + g * kG + b * kB + 128u) >> 8);
+        }
+      }
+    }
+  }
+  else if (req.variant == 54u && req.num_rects == 1u) {
+    /* Exact 4-corner bilinear RGBA32 gradient oracle (matching gradient_bilinear_quad_32_bsc / op 63):
+     *   dst.red_mask=c00, dst.green_mask=c10, dst.blue_mask=c01, offset_x=(int32_t)c11. */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t c00 = req.dst.red_mask;
+    const uint32_t c10 = req.dst.green_mask;
+    const uint32_t c01 = req.dst.blue_mask;
+    const uint32_t c11 = (uint32_t)req.offset_x;
+    if (w <= 0 || h <= 0) {
+      rc = 1u;
+    } else {
+      const int32_t u_step = (w > 1) ? (16777216 / (w - 1)) : 0;
+      for (int y = 0; y < h; ++y) {
+        const int32_t fy = (h > 1) ? (int32_t)(((int64_t)y * 256) / (int64_t)(h - 1)) : 0;
+        const int32_t ify = 256 - fy;
+        int32_t lc[4], rc_c[4];
+        for (int c = 0; c < 4; ++c) {
+          const int sh = c * 8;
+          lc[c] = (int32_t)((((int32_t)((c00 >> sh) & 0xffu) * ify) + ((int32_t)((c01 >> sh) & 0xffu) * fy) + 128) >> 8);
+          rc_c[c] = (int32_t)((((int32_t)((c10 >> sh) & 0xffu) * ify) + ((int32_t)((c11 >> sh) & 0xffu) * fy) + 128) >> 8);
+        }
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const int32_t fx = (x * u_step) >> 16;
+          const int32_t ifx = 256 - fx;
+          uint32_t out = 0u;
+          for (int c = 0; c < 4; ++c) {
+            const uint32_t v = (uint32_t)((lc[c] * ifx + rc_c[c] * fx + 128) >> 8);
+            out |= (v << (c * 8));
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

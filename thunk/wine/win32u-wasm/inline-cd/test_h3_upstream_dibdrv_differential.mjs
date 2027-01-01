@@ -2831,6 +2831,128 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     diffChecks++;
   }
 
+  /* 1at. op 62 convert_32_to_8_gray_bsc & 1au. op 63 gradient_bilinear_quad_32_bsc */
+  const encConv32ToGray = (dVa, ds, sVa, ss, w, h, mat) => {
+    const b = new Uint8Array(128), dv = new DataView(b.buffer);
+    dv.setUint32(0x00, 0x4b443332, true); dv.setUint32(0x04, 2, true); dv.setUint32(0x08, 62, true);
+    dv.setBigUint64(0x10, dVa, true); dv.setBigUint64(0x18, sVa, true);
+    dv.setInt32(0x30, ds, true); dv.setInt32(0x34, ss, true);
+    dv.setInt32(0x3c, w, true); dv.setInt32(0x40, h, true);
+    dv.setInt32(0x58, mat, true);
+    return b;
+  };
+  const encGradQuad = (dVa, ds, w, h, c00, c10, c01, c11) => {
+    const b = new Uint8Array(128), dv = new DataView(b.buffer);
+    dv.setUint32(0x00, 0x4b443332, true); dv.setUint32(0x04, 2, true); dv.setUint32(0x08, 63, true);
+    dv.setBigUint64(0x10, dVa, true);
+    dv.setInt32(0x30, ds, true);
+    dv.setInt32(0x3c, w, true); dv.setInt32(0x40, h, true);
+    dv.setUint32(0x50, c00 >>> 0, true); dv.setUint32(0x54, c10 >>> 0, true);
+    dv.setUint32(0x58, c01 >>> 0, true); dv.setUint32(0x5c, c11 >>> 0, true);
+    return b;
+  };
+  {
+    const callOracleGray = (w, h_, dSt, sSt, dstBuf, srcBuf, mat, neg) => {
+      const hdr = Buffer.alloc(136), dv = new DataView(hdr.buffer);
+      dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, 53, true); dv.setUint32(12, 1, true);
+      dv.setUint8(34, mat & 0xff);
+      dv.setInt32(48, w, true); dv.setInt32(52, h_, true); dv.setInt32(56, neg ? -dSt : dSt, true); dv.setUint32(60, 8, true);
+      dv.setInt32(96, w, true); dv.setInt32(100, h_, true); dv.setInt32(104, neg ? -sSt : sSt, true); dv.setUint32(108, 32, true);
+      const meta = Buffer.alloc(16);
+      meta.writeUInt32LE(srcBuf.length, 0); meta.writeUInt32LE(dstBuf.length, 4);
+      meta.writeUInt32LE(neg ? (h_ - 1) * sSt : 0, 8); meta.writeUInt32LE(neg ? (h_ - 1) * dSt : 0, 12);
+      const rbuf = Buffer.alloc(16);
+      const res = spawnSync(oracleBin, [], { input: Buffer.concat([hdr, meta, rbuf, srcBuf, dstBuf]), maxBuffer: 16 * 1024 * 1024 });
+      assert.equal(res.status, 0, `oracle gray ${w}x${h_} m=${mat}`);
+      return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
+    };
+    for (const [gw, gh] of [[1, 1], [3, 2], [7, 5], [17, 11], [23, 9], [33, 15]]) {
+      const dSt = gw + 3, sSt = gw * 4 + 4;
+      const dB = dSt * gh, sB = sSt * gh;
+      const dst = new Uint8Array(dB); fillPattern(dst, 0x33115577 ^ gw);
+      const src = new Uint8Array(sB); fillPattern(src, 0x77551133 ^ gh);
+      for (const mat of [0, 1]) {
+        for (const neg of [false, true]) {
+          const ds = neg ? -dSt : dSt, ss = neg ? -sSt : sSt;
+          const dVa = neg ? (DST_VA + BigInt((gh - 1) * dSt)) : DST_VA;
+          const sVa = neg ? (SRC_VA + BigInt((gh - 1) * sSt)) : SRC_VA;
+          h.writeBytes(DST_VA, dst); h.writeBytes(SRC_VA, src);
+          h.writeBytes(RECT_VA, encConv32ToGray(dVa, ds, sVa, ss, gw, gh, mat));
+          assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 1, 0n), 0);
+          assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(callOracleGray(gw, gh, dSt, sSt, dst, src, mat, neg)), `${profile} op62 gray ${gw}x${gh} m=${mat} neg=${neg}`);
+          diffChecks++;
+        }
+      }
+    }
+    for (const [gw, gh] of [[19, 13], [31, 7], [2, 1], [15, 15], [48, 13]]) {
+      const dSt = gw, sSt = gw * 4, dB = dSt * gh, sB = sSt * gh;
+      const dst = new Uint8Array(dB); fillPattern(dst, 0x11224488 ^ gw);
+      const src = new Uint8Array(sB); fillPattern(src, 0x88442211 ^ gh);
+      for (const mat of [0, 1]) {
+        h.writeBytes(DST_VA, dst); h.writeBytes(SRC_VA, src);
+        h.writeBytes(RECT_VA, encConv32ToGray(DST_VA, dSt, SRC_VA, sSt, gw, gh, mat));
+        assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 1, 0n), 0);
+        assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(callOracleGray(gw, gh, dSt, sSt, dst, src, mat, false)), `${profile} op62 tight ${gw}x${gh} m=${mat}`);
+        diffChecks++;
+      }
+    }
+
+    const callOracleQuad = (w, h_, dSt, dstBuf, c00, c10, c01, c11, neg) => {
+      const hdr = Buffer.alloc(136), dv = new DataView(hdr.buffer);
+      dv.setUint32(0, MAGIC, true); dv.setUint32(4, 1, true); dv.setUint32(8, 54, true); dv.setUint32(12, 1, true);
+      dv.setInt32(24, c11 | 0, true);
+      dv.setInt32(48, w, true); dv.setInt32(52, h_, true); dv.setInt32(56, neg ? -dSt : dSt, true); dv.setUint32(60, 32, true);
+      dv.setUint32(68, c00 >>> 0, true); dv.setUint32(72, c10 >>> 0, true); dv.setUint32(76, c01 >>> 0, true);
+      const meta = Buffer.alloc(16);
+      meta.writeUInt32LE(0, 0); meta.writeUInt32LE(dstBuf.length, 4);
+      meta.writeUInt32LE(0, 8); meta.writeUInt32LE(neg ? (h_ - 1) * dSt : 0, 12);
+      const rbuf = Buffer.alloc(16);
+      const res = spawnSync(oracleBin, [], { input: Buffer.concat([hdr, meta, rbuf, dstBuf]), maxBuffer: 16 * 1024 * 1024 });
+      assert.equal(res.status, 0, `oracle grad_quad ${w}x${h_}`);
+      return new Uint8Array(res.stdout.subarray(4, 4 + dstBuf.length));
+    };
+    const QUADS = [
+      [0xff1122ee, 0x80ee2211, 0x4022ee44, 0xffeebb22],
+      [0xffffffff, 0xff0000ff, 0xff00ff00, 0x00ff0000],
+    ];
+    for (const [qw, qh] of [[1, 1], [2, 2], [7, 5], [19, 13], [33, 17]]) {
+      const dSt = qw * 4 + 4, dB = dSt * qh;
+      const dst = new Uint8Array(dB); fillPattern(dst, 0xaa55cc33 ^ qw);
+      for (const [c00, c10, c01, c11] of QUADS) {
+        for (const neg of [false, true]) {
+          const ds = neg ? -dSt : dSt;
+          const dVa = neg ? (DST_VA + BigInt((qh - 1) * dSt)) : DST_VA;
+          h.writeBytes(DST_VA, dst);
+          h.writeBytes(RECT_VA, encGradQuad(dVa, ds, qw, qh, c00, c10, c01, c11));
+          assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 1, 0n), 0);
+          assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(callOracleQuad(qw, qh, dSt, dst, c00, c10, c01, c11, neg)), `${profile} op63 quad ${qw}x${qh} neg=${neg}`);
+          diffChecks++;
+        }
+      }
+    }
+    for (const [qw, qh] of [[1, 19], [41, 1], [64, 17], [17, 41]]) {
+      const dSt = qw * 4, dB = dSt * qh;
+      const dst = new Uint8Array(dB); fillPattern(dst, 0x55aa33cc ^ (qw + qh));
+      for (const [c00, c10, c01, c11] of QUADS) {
+        h.writeBytes(DST_VA, dst);
+        h.writeBytes(RECT_VA, encGradQuad(DST_VA, dSt, qw, qh, c00, c10, c01, c11));
+        assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 1, 0n), 0);
+        assert.equal(sha256(h.readBytes(DST_VA, dB)), sha256(callOracleQuad(qw, qh, dSt, dst, c00, c10, c01, c11, false)), `${profile} op63 strip ${qw}x${qh}`);
+        diffChecks++;
+      }
+    }
+    /* Multi-op batches mixing op 63 (bilinear quad) -> op 62 (BT.709 & BT.601 grayscale) */
+    const mbW = 64, mbH = 32, mbSt = mbW * 4;
+    for (const mat of [0, 1]) {
+      const mixB14 = new Uint8Array(2 * 128);
+      mixB14.set(encGradQuad(DST_VA, mbSt, mbW, mbH, ...QUADS[0]), 0);
+      mixB14.set(encConv32ToGray(AUX_VA, mbW, DST_VA, mbSt, mbW, mbH, mat), 128);
+      h.writeBytes(RECT_VA, mixB14);
+      assert.equal(x.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, 0n), 0);
+      diffChecks++;
+    }
+  }
+
   /* 2. Multi-clip-rect list (7 disjoint & adjacent rects on 320x240) vs upstream Wine 11.0 GCC oracle */
   {
     const CW = 320, CH = 240, CS = CW * 4, CB = CS * CH;
@@ -3379,6 +3501,23 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
       assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil(((ip ? FPAGES : FPAGES * 2) + 4) * 1.5), `${profile} frag op61 ip=${ip} hits`);
       diffChecks++;
     }
+    /* Fragmented-PFN op 62 (32->gray8 BT.601/709 + odd 241) & op 63 (bilinear quad 256x256 & 241x193) */
+    for (const [mat, gw, gh] of [[0, FW, FH], [1, FW, FH], [1, 241, 241]]) {
+      fh.writeBytes(FRAG_DESC, encConv32ToGray(FRAG_D, gw, FRAG_S, gw * 4, gw, gh, mat));
+      fx.kwfex_inline_reset_stats();
+      fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+      assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
+      assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil((FPAGES * 2 + 4) * 1.5), `${profile} frag op62 m=${mat} w=${gw} hits`);
+      diffChecks++;
+    }
+    for (const [qw, qh] of [[FW, FH], [241, 193]]) {
+      fh.writeBytes(FRAG_DESC, encGradQuad(FRAG_D, qw * 4, qw, qh, 0xff1122ee, 0x80ee2211, 0x4022ee44, 0xffeebb22));
+      fx.kwfex_inline_reset_stats();
+      fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
+      assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
+      assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil((FPAGES + 2) * 1.5), `${profile} frag op63 ${qw}x${qh} hits`);
+      diffChecks++;
+    }
     fx.kwfex_inline_unbind_tlb();
   }
 
@@ -3732,11 +3871,30 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
       assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op61 ip=${ip} ${fname}`);
       assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op61 ip=${ip} ${fname} out_done===1`);
     }
+    /* Mid-batch op 62 (32->gray8) & op 63 (bilinear quad) full-bbox fault isolation */
+    for (const mat of [0, 1]) {
+      const g62FaultB = new Uint8Array(2 * 128);
+      g62FaultB.set(encConv32ToGray(AUX_VA, 32, OV_VA, 128, 32, 16, mat), 0);
+      g62FaultB.set(encConv32ToGray(DST_VA, DW, OV_VA, DSTR, DW, DH, mat), 128);
+      fh.writeBytes(RECT_VA, g62FaultB);
+      fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
+      assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op62 m=${mat} ${fname}`);
+      assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op62 m=${mat} ${fname} out_done===1`);
+    }
+    {
+      const q63FaultB = new Uint8Array(2 * 128);
+      q63FaultB.set(encGradQuad(AUX_VA, 128, 32, 16, 0xff1122ee, 0x80ee2211, 0x4022ee44, 0xffeebb22), 0);
+      q63FaultB.set(encGradQuad(DST_VA, DSTR, DW, DH, 0xff1122ee, 0x80ee2211, 0x4022ee44, 0xffeebb22), 128);
+      fh.writeBytes(RECT_VA, q63FaultB);
+      fh.writeBytes(RECT_VA + 4096n, new Uint8Array([0xef, 0xbe, 0xad, 0xde]));
+      assert.equal(fi.kwfex_z3e_dibdrv_dispatch_batch_v2(RECT_VA, 2, RECT_VA + 4096n), expRc, `${profile} mid-batch op63 ${fname}`);
+      assert.equal(new DataView(fh.readBytes(RECT_VA + 4096n, 4).buffer).getUint32(0, true), 1, `${profile} mid-batch op63 ${fname} out_done===1`);
+    }
     assert.equal(sha256(fh.readBytes(DST_VA, DBYTES)), preHash, `${profile} 640x480 ${fname} bytes_mutated=0`);
     assert.equal(fh.storeCalls, 0, `${profile} 640x480 ${fname} dummy_writes=0`);
   }
 
-  assert.ok(diffChecks >= 1480, `${profile} expected >=1480 diffChecks, got ${diffChecks}`);
+  assert.ok(diffChecks >= 1550, `${profile} expected >=1550 diffChecks, got ${diffChecks}`);
   results[profile] = {
     diffChecks,
     exportCount: z3eExports.length,
