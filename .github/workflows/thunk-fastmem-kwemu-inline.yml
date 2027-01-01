@@ -271,226 +271,7 @@ jobs:
             echo "OUT=$RUNNER_TEMP/up-fastmem-inline-output"
             echo "TOOLCHAIN=$RUNNER_TEMP/toolchain"
           } >> "$GITHUB_ENV"
-      - name: Build the ABI 10 adapter in a temporary pinned tree
-        timeout-minutes: 55
-        run: |
-          set -euo pipefail
-          cp -a vendor/unkernel "$UNKERNEL"
-          python3 thunk/fastmem-fex/kwemu-inline/overlay.py "$UNKERNEL"
-          prefix="$RUNNER_TEMP/kwemu-fastmem-inline-prefix"
-          mkdir -p "$prefix" "$OUT/up"
-          (cd "$UNKERNEL" && zig build -j"$JOBS" \
-            -Dkwemu-x86=true -Dkwemu-jit=true -Dkwemu-atomics=false \
-            --prefix "$prefix")
-          install -m644 "$prefix/lib/libkwemu.a" "$OUT/up/libkwfex.a"
-          install -m644 "$UNKERNEL/include/kw_emu.h" "$OUT/up/kw_emu.h"
-          clang-22 --target=wasm64-unknown-unknown -std=c11 -O2 \
-            -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
-            -Wall -Wextra -Werror -I vendor/pr96/thunk/fastmem-fex/mm \
-            -c vendor/pr96/thunk/fastmem-fex/mm/guest_service.c \
-            -o "$RUNNER_TEMP/guest_service.o"
-          llvm-ar-22 r "$OUT/up/libkwfex.a" "$RUNNER_TEMP/guest_service.o"
-          llvm-ranlib-22 "$OUT/up/libkwfex.a"
-          cat > "$OUT/up/build.txt" <<EOF
-          unkernel=$UNKERNEL_PIN
-          profile=up
-          zig=0.16.0
-          abi=10
-          x86=true
-          jit=true
-          atomics=false
-          fastmem_kwemu_inline=1
-          EOF
-          (cd "$OUT/up" && sha256sum libkwfex.a kw_emu.h build.txt > SHA256SUMS)
-          cat "$OUT/up/build.txt" "$OUT/up/SHA256SUMS"
-      - uses: actions/cache/restore@v4
-        id: linker
-        with:
-          path: |
-            ${{ runner.temp }}/toolchain/lld22/bin/lld
-            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
-          key: lld22-up-abi10-fastmem-inline-${{ hashFiles('vendor/unkernel/kernel/patches/llvm/*.patch', 'scripts/hybrid/prepare-lld.sh') }}
-      - name: Prepare pinned standalone linker
-        timeout-minutes: 40
-        run: |
-          set -euo pipefail
-          bash scripts/hybrid/prepare-lld.sh
-          mkdir -p "$UNKERNEL/vendor/toolchain"
-          ln -sfn "$TOOLCHAIN/lld22/bin" "$UNKERNEL/vendor/toolchain/bin"
-      - name: Install final-link C2 export shim
-        timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          install -m755 thunk/fastmem-fex/kwemu-inline/wasm-ld-export-wrapper.sh \
-            "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper"
-          ln -sfn "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper" \
-            "$TOOLCHAIN/lld22/bin/wasm-ld"
-          echo "KWFEX_REAL_WASM_LD=$TOOLCHAIN/lld22/bin/lld" >> "$GITHUB_ENV"
-      - uses: actions/cache/save@v4
-        if: steps.linker.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ${{ runner.temp }}/toolchain/lld22/bin/lld
-            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
-          key: ${{ steps.linker.outputs.cache-primary-key }}
-      - name: Link and verify live UP32 and UP64 kernels
-        timeout-minutes: 65
-        run: |
-          set -euo pipefail
-          host_bin="$UNKERNEL/vendor/toolchain/host-bin"
-          host_ld="$(command -v ld)"
-          host_lld="$(command -v ld.lld-22 || command -v ld.lld)"
-          host_cc="$(command -v gcc)"
-          mkdir -p "$host_bin"
-          ln -sfn "$host_ld" "$host_bin/ld"
-          ln -sfn "$host_lld" "$host_bin/ld.lld"
-          wrapper_dir="$RUNNER_TEMP/kwfex-host-tools"
-          mkdir -p "$wrapper_dir"
-          printf '#!/bin/sh\nexec %s -B%s/ "$@"\n' "$host_cc" "$host_bin" > "$wrapper_dir/gcc"
-          chmod +x "$wrapper_dir/gcc"
-          export PATH="$wrapper_dir:$host_bin:$PATH"
-          export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
-          export HOSTLD="$host_ld"
-          printf 'int main(void) { return 0; }\n' |
-            gcc -fuse-ld=lld -x c -o "$RUNNER_TEMP/hostcc-link-check" -
-          bash tooling/upstream/link.sh up
-          grep -Fx 'abi=10' "$OUT/up/build.txt"
-          grep -Fx 'profile=up' "$OUT/up/build.txt"
-          grep -Fx "unkernel=$UNKERNEL_PIN" "$OUT/up/build.txt"
-          cp "$OUT/up/kernel32.wasm" results/candidate-kernel32.wasm
-          cp "$OUT/up/kernel64.wasm" results/candidate-kernel64.wasm
-          sha256sum results/candidate-kernel*.wasm | tee results/candidate-kernel-sha256.txt
-          node thunk/fastmem-fex/kwemu-inline/verify_kernel_exports.mjs \
-            "$OUT/up/kernel32.wasm" "$OUT/up/kernel64.wasm"
-      - name: Adapt and build the pinned ABI 10 live guest
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          python3 thunk/fastmem-fex/kwemu-inline/adapt_guest_workload.py \
-            vendor/pr96 "$RUNNER_TEMP/guest_workload_c2.c"
-          build_guest() {
-            local arm="$1"
-            local app_dir="$RUNNER_TEMP/app-$arm"
-            mkdir -p "$app_dir/dev"
-            gcc -static -no-pie -O2 -Wall -Wextra -Werror \
-              -DKWFEX_ARM="$arm" -I vendor/pr96/thunk/fastmem-fex/mm \
-              "$RUNNER_TEMP/guest_workload_c2.c" \
-              -o "$app_dir/init"
-            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
-              mknod -m 600 dev/console c 5 1
-              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
-            ' > "$RUNNER_TEMP/init-$arm.cpio")
-          }
-          build_guest 1
-          build_guest 2
-          gcc -static -no-pie -O2 -Wall -Wextra -Werror \
-            -I vendor/pr96/thunk/fastmem-fex/mm \
-            thunk/fastmem-fex/kwemu-inline/group_e_live_guest.c \
-            -o "$RUNNER_TEMP/group-e-init"
-          mkdir -p "$RUNNER_TEMP/group-e-app/dev"
-          install -m755 "$RUNNER_TEMP/group-e-init" "$RUNNER_TEMP/group-e-app/init"
-          (cd "$RUNNER_TEMP/group-e-app" && fakeroot bash -euo pipefail -c '
-            mknod -m 600 dev/console c 5 1
-            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
-          ' > "$RUNNER_TEMP/init-group-e.cpio")
-          for width in 64 32; do
-            profile="up$width"
-            app_dir="$RUNNER_TEMP/atomics-app-$width"
-            mkdir -p "$app_dir/dev"
-            gcc -static -no-pie -O2 -Wall -Wextra -Werror \
-              -DKWFEX_ATOMICS_PROFILE=\"$profile\" \
-              -I vendor/pr96/thunk/fastmem-fex/mm \
-              thunk/fastmem-fex/kwemu-inline/c11_atomics_live_guest.c \
-              -o "$app_dir/init"
-            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
-              mknod -m 600 dev/console c 5 1
-              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
-            ' > "$RUNNER_TEMP/init-c11-atomics-$width.cpio")
-          done
-          for width in 64 32; do
-            profile="up$width"
-            for arm in stock inline; do
-              app_dir="$RUNNER_TEMP/real-lib-$arm-$profile-app"
-              mkdir -p "$app_dir/dev"
-              if [[ "$arm" == stock ]]; then
-                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
-                  -DKWFEX_REAL_LIB_PROFILE=\"$profile\" \
-                  -I vendor/pr96/thunk/fastmem-fex/mm \
-                  thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
-                  thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
-                  -o "$app_dir/init"
-              else
-                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
-                  -DKWFEX_REAL_LIB_INLINE=1 \
-                  -DKWFEX_REAL_LIB_PROFILE=\"$profile\" \
-                  -I vendor/pr96/thunk/fastmem-fex/mm \
-                  thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
-                  -o "$app_dir/init"
-              fi
-              (cd "$app_dir" && fakeroot bash -euo pipefail -c '
-                mknod -m 600 dev/console c 5 1
-                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
-              ' > "$RUNNER_TEMP/init-real-lib-$arm-$width.cpio")
-            done
-          done
-          for width in 64 32; do
-            profile="up$width"
-            for arm in stock inline; do
-              app_dir="$RUNNER_TEMP/generic-mit-$arm-$profile-app"
-              mkdir -p "$app_dir/dev"
-              if [[ "$arm" == stock ]]; then
-                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
-                  -Wno-attributes -DKWFEX_GENERIC_MIT_STOCK=1 \
-                  -DKWFEX_GENERIC_MIT_PROFILE=\"$profile\" \
-                  -I vendor/pr96/thunk/fastmem-fex/mm \
-                  thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
-                  vendor/c1-generic-source/thunk/fastmem-fex/frontend/real_mit_libs_corpus.c \
-                  -o "$app_dir/init"
-              else
-                gcc -static -no-pie -O3 -Wall -Wextra -Werror \
-                  -DKWFEX_GENERIC_MIT_PROFILE=\"$profile\" \
-                  -I vendor/pr96/thunk/fastmem-fex/mm \
-                  thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
-                  -o "$app_dir/init"
-              fi
-              (cd "$app_dir" && fakeroot bash -euo pipefail -c '
-                mknod -m 600 dev/console c 5 1
-                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
-              ' > "$RUNNER_TEMP/init-generic-mit-$arm-$width.cpio")
-            done
-          done
-          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
-            -ffreestanding -fno-builtin -fno-stack-protector \
-            -Wall -Wextra -Werror -DKWFEX_GROUP_E_CHECKED=1 \
-            -c thunk/fastmem-fex/kwemu-inline/group_e_live.c \
-            -o "$RUNNER_TEMP/group-e-live-checked.o"
-          wasm-ld-22 --no-entry --allow-undefined --export-memory \
-            -z stack-size=65536 --export=kwfex_group_e_fill_u32 \
-            "$RUNNER_TEMP/group-e-live-checked.o" \
-            -o results/group-e-live-checked.wasm
-          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
-            -ffreestanding -fno-builtin -fno-stack-protector \
-            -Wall -Wextra -Werror \
-            -I inputs/z3/thunk/fastmem-fex/inline \
-            -c thunk/fastmem-fex/kwemu-inline/group_e_live.c \
-            -o "$RUNNER_TEMP/group-e-live.o"
-          wasm-ld-22 --no-entry --allow-undefined --export-memory \
-            -z stack-size=65536 --export=kwfex_group_e_fill_u32 \
-            "$RUNNER_TEMP/group-e-live.o" \
-            -o "$RUNNER_TEMP/group-e-live-raw.wasm"
-          clang-22 --target=wasm32-unknown-unknown -std=c11 -O3 -flto \
-            -ffreestanding -fno-builtin -fno-stack-protector \
-            -Wall -Wextra -Werror -DKWFEX_REAL_LIB_WASM=1 \
-            -I inputs/z3/thunk/fastmem-fex/inline \
-            -c thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
-            -o "$RUNNER_TEMP/real-lib-lto.o"
-          wasm-ld-22 --lto-O2 --no-entry --allow-undefined --export-memory \
-            -z stack-size=65536 \
-            --export=kwfex_real_lib_lto_run \
-            --export=kwfex_real_lib_lto_probe_write \
-            "$RUNNER_TEMP/real-lib-lto.o" \
-            -o "$RUNNER_TEMP/real-lib-lto-raw.wasm"
-      - name: Build pinned FreeType oracle and static ABI 10 guest
+      - name: Build pinned FreeType oracle, static clients and shared libraries before the kernel
         id: freetype_build
         timeout-minutes: 18
         run: |
@@ -684,6 +465,226 @@ jobs:
             thunk/fastmem-fex/kwemu-inline/m2_freetype_x86_{load.h,load.c,consumer.c} \
             thunk/fastmem-fex/kwemu-inline/m2_freetype_live_guest.c \
             > results/m2-freetype-input-sha256.txt
+      - name: Build the ABI 10 adapter in a temporary pinned tree
+        timeout-minutes: 55
+        run: |
+          set -euo pipefail
+          cp -a vendor/unkernel "$UNKERNEL"
+          python3 thunk/fastmem-fex/kwemu-inline/overlay.py "$UNKERNEL"
+          prefix="$RUNNER_TEMP/kwemu-fastmem-inline-prefix"
+          mkdir -p "$prefix" "$OUT/up"
+          (cd "$UNKERNEL" && zig build -j"$JOBS" \
+            -Dkwemu-x86=true -Dkwemu-jit=true -Dkwemu-atomics=false \
+            --prefix "$prefix")
+          install -m644 "$prefix/lib/libkwemu.a" "$OUT/up/libkwfex.a"
+          install -m644 "$UNKERNEL/include/kw_emu.h" "$OUT/up/kw_emu.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
+            -Wall -Wextra -Werror -I vendor/pr96/thunk/fastmem-fex/mm \
+            -c vendor/pr96/thunk/fastmem-fex/mm/guest_service.c \
+            -o "$RUNNER_TEMP/guest_service.o"
+          llvm-ar-22 r "$OUT/up/libkwfex.a" "$RUNNER_TEMP/guest_service.o"
+          llvm-ranlib-22 "$OUT/up/libkwfex.a"
+          cat > "$OUT/up/build.txt" <<EOF
+          unkernel=$UNKERNEL_PIN
+          profile=up
+          zig=0.16.0
+          abi=10
+          x86=true
+          jit=true
+          atomics=false
+          fastmem_kwemu_inline=1
+          EOF
+          (cd "$OUT/up" && sha256sum libkwfex.a kw_emu.h build.txt > SHA256SUMS)
+          cat "$OUT/up/build.txt" "$OUT/up/SHA256SUMS"
+      - uses: actions/cache/restore@v4
+        id: linker
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: lld22-up-abi10-fastmem-inline-${{ hashFiles('vendor/unkernel/kernel/patches/llvm/*.patch', 'scripts/hybrid/prepare-lld.sh') }}
+      - name: Prepare pinned standalone linker
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          bash scripts/hybrid/prepare-lld.sh
+          mkdir -p "$UNKERNEL/vendor/toolchain"
+          ln -sfn "$TOOLCHAIN/lld22/bin" "$UNKERNEL/vendor/toolchain/bin"
+      - name: Install final-link C2 export shim
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          install -m755 thunk/fastmem-fex/kwemu-inline/wasm-ld-export-wrapper.sh \
+            "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper"
+          ln -sfn "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper" \
+            "$TOOLCHAIN/lld22/bin/wasm-ld"
+          echo "KWFEX_REAL_WASM_LD=$TOOLCHAIN/lld22/bin/lld" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@v4
+        if: steps.linker.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: ${{ steps.linker.outputs.cache-primary-key }}
+      - name: Link and verify live UP32 and UP64 kernels
+        id: live_kernel
+        timeout-minutes: 65
+        run: |
+          set -euo pipefail
+          host_bin="$UNKERNEL/vendor/toolchain/host-bin"
+          host_ld="$(command -v ld)"
+          host_lld="$(command -v ld.lld-22 || command -v ld.lld)"
+          host_cc="$(command -v gcc)"
+          mkdir -p "$host_bin"
+          ln -sfn "$host_ld" "$host_bin/ld"
+          ln -sfn "$host_lld" "$host_bin/ld.lld"
+          wrapper_dir="$RUNNER_TEMP/kwfex-host-tools"
+          mkdir -p "$wrapper_dir"
+          printf '#!/bin/sh\nexec %s -B%s/ "$@"\n' "$host_cc" "$host_bin" > "$wrapper_dir/gcc"
+          chmod +x "$wrapper_dir/gcc"
+          export PATH="$wrapper_dir:$host_bin:$PATH"
+          export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
+          export HOSTLD="$host_ld"
+          printf 'int main(void) { return 0; }\n' |
+            gcc -fuse-ld=lld -x c -o "$RUNNER_TEMP/hostcc-link-check" -
+          bash tooling/upstream/link.sh up
+          grep -Fx 'abi=10' "$OUT/up/build.txt"
+          grep -Fx 'profile=up' "$OUT/up/build.txt"
+          grep -Fx "unkernel=$UNKERNEL_PIN" "$OUT/up/build.txt"
+          cp "$OUT/up/kernel32.wasm" results/candidate-kernel32.wasm
+          cp "$OUT/up/kernel64.wasm" results/candidate-kernel64.wasm
+          sha256sum results/candidate-kernel*.wasm | tee results/candidate-kernel-sha256.txt
+          node thunk/fastmem-fex/kwemu-inline/verify_kernel_exports.mjs \
+            "$OUT/up/kernel32.wasm" "$OUT/up/kernel64.wasm"
+      - name: Adapt and build the pinned ABI 10 live guest
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          python3 thunk/fastmem-fex/kwemu-inline/adapt_guest_workload.py \
+            vendor/pr96 "$RUNNER_TEMP/guest_workload_c2.c"
+          build_guest() {
+            local arm="$1"
+            local app_dir="$RUNNER_TEMP/app-$arm"
+            mkdir -p "$app_dir/dev"
+            gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+              -DKWFEX_ARM="$arm" -I vendor/pr96/thunk/fastmem-fex/mm \
+              "$RUNNER_TEMP/guest_workload_c2.c" \
+              -o "$app_dir/init"
+            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/init-$arm.cpio")
+          }
+          build_guest 1
+          build_guest 2
+          gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I vendor/pr96/thunk/fastmem-fex/mm \
+            thunk/fastmem-fex/kwemu-inline/group_e_live_guest.c \
+            -o "$RUNNER_TEMP/group-e-init"
+          mkdir -p "$RUNNER_TEMP/group-e-app/dev"
+          install -m755 "$RUNNER_TEMP/group-e-init" "$RUNNER_TEMP/group-e-app/init"
+          (cd "$RUNNER_TEMP/group-e-app" && fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > "$RUNNER_TEMP/init-group-e.cpio")
+          for width in 64 32; do
+            profile="up$width"
+            app_dir="$RUNNER_TEMP/atomics-app-$width"
+            mkdir -p "$app_dir/dev"
+            gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+              -DKWFEX_ATOMICS_PROFILE=\"$profile\" \
+              -I vendor/pr96/thunk/fastmem-fex/mm \
+              thunk/fastmem-fex/kwemu-inline/c11_atomics_live_guest.c \
+              -o "$app_dir/init"
+            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/init-c11-atomics-$width.cpio")
+          done
+          for width in 64 32; do
+            profile="up$width"
+            for arm in stock inline; do
+              app_dir="$RUNNER_TEMP/real-lib-$arm-$profile-app"
+              mkdir -p "$app_dir/dev"
+              if [[ "$arm" == stock ]]; then
+                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
+                  -DKWFEX_REAL_LIB_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
+                  thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
+                  -o "$app_dir/init"
+              else
+                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
+                  -DKWFEX_REAL_LIB_INLINE=1 \
+                  -DKWFEX_REAL_LIB_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
+                  -o "$app_dir/init"
+              fi
+              (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+                mknod -m 600 dev/console c 5 1
+                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+              ' > "$RUNNER_TEMP/init-real-lib-$arm-$width.cpio")
+            done
+          done
+          for width in 64 32; do
+            profile="up$width"
+            for arm in stock inline; do
+              app_dir="$RUNNER_TEMP/generic-mit-$arm-$profile-app"
+              mkdir -p "$app_dir/dev"
+              if [[ "$arm" == stock ]]; then
+                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
+                  -Wno-attributes -DKWFEX_GENERIC_MIT_STOCK=1 \
+                  -DKWFEX_GENERIC_MIT_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
+                  vendor/c1-generic-source/thunk/fastmem-fex/frontend/real_mit_libs_corpus.c \
+                  -o "$app_dir/init"
+              else
+                gcc -static -no-pie -O3 -Wall -Wextra -Werror \
+                  -DKWFEX_GENERIC_MIT_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
+                  -o "$app_dir/init"
+              fi
+              (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+                mknod -m 600 dev/console c 5 1
+                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+              ' > "$RUNNER_TEMP/init-generic-mit-$arm-$width.cpio")
+            done
+          done
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror -DKWFEX_GROUP_E_CHECKED=1 \
+            -c thunk/fastmem-fex/kwemu-inline/group_e_live.c \
+            -o "$RUNNER_TEMP/group-e-live-checked.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 --export=kwfex_group_e_fill_u32 \
+            "$RUNNER_TEMP/group-e-live-checked.o" \
+            -o results/group-e-live-checked.wasm
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror \
+            -I inputs/z3/thunk/fastmem-fex/inline \
+            -c thunk/fastmem-fex/kwemu-inline/group_e_live.c \
+            -o "$RUNNER_TEMP/group-e-live.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 --export=kwfex_group_e_fill_u32 \
+            "$RUNNER_TEMP/group-e-live.o" \
+            -o "$RUNNER_TEMP/group-e-live-raw.wasm"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O3 -flto \
+            -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror -DKWFEX_REAL_LIB_WASM=1 \
+            -I inputs/z3/thunk/fastmem-fex/inline \
+            -c thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
+            -o "$RUNNER_TEMP/real-lib-lto.o"
+          wasm-ld-22 --lto-O2 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 \
+            --export=kwfex_real_lib_lto_run \
+            --export=kwfex_real_lib_lto_probe_write \
+            "$RUNNER_TEMP/real-lib-lto.o" \
+            -o "$RUNNER_TEMP/real-lib-lto-raw.wasm"
       - name: Boot checked C and real current-CPU inline D (UP64 first, UP32 independent)
         timeout-minutes: 75
         run: |
@@ -1063,7 +1064,7 @@ jobs:
             > results/all-kernel-module-sha256.txt
       - name: Boot live ABI 10 Linux FreeType LP64 guest against Linux MM
         # Preserve independent Linux evidence even if the separate timing gate fails.
-        if: ${{ !cancelled() && steps.freetype_build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.live_kernel.outcome == 'success' && steps.freetype_build.outcome == 'success' }}
         timeout-minutes: 12
         run: |
           set -euo pipefail
@@ -1132,7 +1133,7 @@ jobs:
             thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
             > results/m2-freetype-live-sha256.txt
       - name: Compare stock x86 and both Wasm FT_Load_Char routes in Linux without per-call logs
-        if: ${{ !cancelled() && steps.freetype_build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.live_kernel.outcome == 'success' && steps.freetype_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
