@@ -63,6 +63,8 @@ const RAW_PAGE_SLICE_SPECS = Object.freeze({
   preflight_rect_read:     { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   preflight_rect_write:    { params: [0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   preflight_rect_rw3:      { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f, 0x7f, 0x7f], results: [0x7f] },
+  preflight_span_disjoint:    { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7f], results: [0x7f] },
+  preflight_rect_coalesce_rw: { params: [0x7e, 0x7e, 0x7e, 0x7e, 0x7f, 0x7f], results: [0x7f] },
   atomic_load_u32:         { params: [0x7e, 0x7f], results: [0x7f] },
   atomic_load_u64:         { params: [0x7e, 0x7f], results: [0x7f] },
   atomic_store_u32:        { params: [0x7e, 0x7f], results: [0x7f] },
@@ -2339,6 +2341,28 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 12, type: VAL_I64 }, { count: 1, type: VAL_I32 }], expr });
     };
+    /* Overflow/underflow-safe signed stride row advance for 2D rect preflights.
+     * Rejects 64-bit unsigned wrap in either direction with -3 (ST_OVERFLOW). */
+    const emitStrideAdvanceChecked = (rowLoc, strideLoc, tmpLoc) => [
+      0x20, rowLoc, 0x20, strideLoc, 0x7c, 0x21, tmpLoc, /* tmp = row + stride */
+      0x20, strideLoc, 0x42, 0x00, 0x59, /* stride >=s 0 ? */
+      0x04, 0x40,
+        0x20, tmpLoc, 0x20, rowLoc, 0x54, /* tmp <u row -> overflow */
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+      0x05,
+        0x20, tmpLoc, 0x20, rowLoc, 0x56, /* tmp >u row -> underflow */
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+      0x0b,
+      0x20, tmpLoc, 0x21, rowLoc,
+    ];
     const emitPreflightSpan = (isWrite, name) => {
       /* Zero-extra-import multi-page TLB preflight (preserves C2 #118's exact 12 imports!).
        * NEVER masks code_flag (1<<63), NEVER performs a racy dummy write/store_u8 probe.
@@ -2589,8 +2613,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x20, 19, 0x41, 0x01, 0x6a, 0x22, 19,
           0x20, 5, 0x48,
           0x04, 0x40,
-            0x20, 6, 0x20, 1, 0x7c, 0x21, 6, /* rowDst += dst_stride */
-            0x20, 7, 0x20, 3, 0x7c, 0x21, 7, /* rowSrc += src_stride */
+            ...emitStrideAdvanceChecked(6, 1, 10), /* rowDst += dst_stride */
+            ...emitStrideAdvanceChecked(7, 3, 10), /* rowSrc += src_stride */
             0x0c, 0x01, /* continue $yLoop */
           0x0b,
         0x0b,
@@ -2699,7 +2723,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x20, 14, 0x41, 0x01, 0x6a, 0x22, 14,
           0x20, 3, 0x48,
           0x04, 0x40,
-            0x20, 4, 0x20, 1, 0x7c, 0x21, 4,
+            ...emitStrideAdvanceChecked(4, 1, 6),
             0x0c, 0x01,
           0x0b,
         0x0b,
@@ -2791,7 +2815,7 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x20, 14, 0x41, 0x01, 0x6a, 0x22, 14,
           0x20, 3, 0x48,
           0x04, 0x40,
-            0x20, 4, 0x20, 1, 0x7c, 0x21, 4,
+            ...emitStrideAdvanceChecked(4, 1, 6),
             0x0c, 0x01,
           0x0b,
         0x0b,
@@ -2940,9 +2964,9 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
           0x20, 27, 0x41, 0x01, 0x6a, 0x22, 27,
           0x20, 9, 0x48,
           0x04, 0x40,
-            0x20, 10, 0x20, 1, 0x7c, 0x21, 10,
-            0x20, 11, 0x20, 3, 0x7c, 0x21, 11,
-            0x20, 12, 0x20, 5, 0x7c, 0x21, 12,
+            0x20, 6, 0x04, 0x40, ...emitStrideAdvanceChecked(10, 1, 16), 0x0b,
+            0x20, 7, 0x04, 0x40, ...emitStrideAdvanceChecked(11, 3, 16), 0x0b,
+            0x20, 8, 0x04, 0x40, ...emitStrideAdvanceChecked(12, 5, 16), 0x0b,
             0x0c, 0x01,
           0x0b,
         0x0b,
@@ -3629,7 +3653,205 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       ];
       extraBodies.push({ locals: [{ count: 17, type: VAL_I64 }, { count: 2, type: VAL_I32 }], expr });
     };
+    const emitPreflightSpanDisjoint = () => {
+      /* Zero-extra-import generic span authorization + exact physical backing-offset
+       * disjointness validator.
+       * flags: bit 0 = a_is_write, bit 1 = b_is_write.
+       *   - flags == 0 (RR): validates both spans for read; aliasing IS allowed.
+       *   - flags != 0 (RW/WR/WW): validates both spans (unmasked code_flag=1<<63 on writes)
+       *     and rejects ANY physical backing-offset overlap (incl. cross-VA PFN alias) with
+       *     -7 (KWFEX_GVA_ST_OVERLAP) WITHOUT latching faultGlobalIdx. */
+      const name = "preflight_span_disjoint";
+      if (psCIdx[name] !== undefined) return;
+      if (psCIdx.preflight_read_span === undefined) emitPreflightSpan(false, "preflight_read_span");
+      if (psCIdx.preflight_write_span === undefined) emitPreflightSpan(true, "preflight_write_span");
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, ...encS32(-5), 0x0b] });
+        return;
+      }
+      /* params: 0:a_va 1:a_len 2:b_va 3:b_len (i64), 4:flags (i32)
+       * i64 locals (5..22, 18): 5:aEnd 6:bEnd 7:curA 8:curB 9:availA 10:availB 11:chunkA 12:chunkB
+       *                         13:remM1 14:aOff 15:bOff 16:vpn 17:entry 18:tag 19:tlbR 20:tlbW
+       *                         21:aOffEnd 22:bOffEnd
+       * i32 locals (23..26, 4): 23:rc 24:valid 25:lastA 26:lastB */
+      const emitValidateCall = (vaLoc, lenLoc, isWriteBit) => [
+        0x20, 4, 0x41, isWriteBit, 0x71,
+        0x04, VAL_I32,
+          0x20, vaLoc, 0x20, lenLoc, 0x10, ...encU32(psCIdx.preflight_write_span),
+        0x05,
+          0x20, vaLoc, 0x20, lenLoc, 0x10, ...encU32(psCIdx.preflight_read_span),
+        0x0b,
+        0x22, 23,
+        0x04, 0x40, 0x20, 23, 0x0f, 0x0b,
+      ];
+      const emitResolvePhys = (curLoc, isWriteBit, outOffLoc) => [
+        0x20, curLoc, 0x42, ...encS64(pageShiftBig), 0x88, 0x21, 16, /* vpn */
+        /* tlbBase = (flags & isWriteBit) ? tlbW : tlbR */
+        0x20, 4, 0x41, isWriteBit, 0x71,
+        0x04, VAL_I64, 0x20, 20, 0x05, 0x20, 19, 0x0b,
+        0x20, 16, 0x42, ...encS64(indexMaskBig), 0x83, 0x42, 0x04, 0x86, 0x7c, 0x21, 17, /* entry */
+        ...(isMem64 ? [] : [
+          ...emitWasm32BoundsCheck(17, 16), 0x45,
+          0x04, 0x40,
+            0x20, 4, 0x41, isWriteBit, 0x71,
+            0x04, 0x40, 0x41, ...encS32(-5), 0x0f, 0x05, 0x41, ...encS32(-1), 0x0f, 0x0b,
+          0x0b,
+        ]),
+        ...emitBackingAddrPrep(17), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryTagOffset)), 0x22, 18,
+        0x20, 16, 0x52,
+        0x04, 0x40,
+          0x20, 4, 0x41, isWriteBit, 0x71,
+          0x04, 0x40,
+            0x20, 18, 0x42, ...encS64(codeFlagSigned), 0x83, 0x42, 0x00, 0x52,
+            0x20, 18, 0x42, ...encS64(notCodeFlagSigned), 0x83, 0x20, 16, 0x51,
+            0x71,
+            0x04, 0x40,
+              ...(cnt ? bumpGlobal(cnt.codeSlowWrites) : []),
+              0x41, ...encS32(-6), 0x0f,
+            0x0b,
+            0x41, ...encS32(-5), 0x0f,
+          0x05,
+            0x41, ...encS32(-1), 0x0f,
+          0x0b,
+        0x0b,
+        ...emitBackingAddrPrep(17), 0x29, ...encMemArg(3, backingMemIdx, BigInt(L.entryAddOffset)),
+        0x20, curLoc, 0x7c, 0x21, outOffLoc,
+      ];
+      const emitCheckOffEnd = (offLoc, chunkLoc, endLoc) => [
+        0x20, offLoc, 0x20, chunkLoc, 0x42, 0x01, 0x7d, 0x7c, 0x22, endLoc,
+        0x20, offLoc, 0x54,
+        0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+        ...(isMem64 ? [] : [
+          0x20, endLoc, 0x42, ...encS64(0xffffffffn), 0x56,
+          0x04, 0x40,
+            ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+            0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+            0x41, ...encS32(-3), 0x0f,
+          0x0b,
+        ]),
+      ];
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x23, ...encU32(faultGlobalIdx), 0x6b, 0x0f, 0x0b,
+        /* 1. Validate span A and span B against live kwemu TLB (overflow, unmapped, prot, COW, code_flag). */
+        ...emitValidateCall(0, 1, 1),
+        ...emitValidateCall(2, 3, 2),
+        /* 2. Empty or RR-aliasing (flags & 3 == 0): both validated, aliasing allowed -> return 0. */
+        0x20, 1, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 3, 0x50, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 4, 0x41, 0x03, 0x71, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        /* 3. Compute inclusive VA ends (already overflow-checked in Step 1). */
+        0x20, 0, 0x20, 1, 0x42, 0x01, 0x7d, 0x7c, 0x21, 5, /* aEnd */
+        0x20, 2, 0x20, 3, 0x42, 0x01, 0x7d, 0x7c, 0x21, 6, /* bEnd */
+        /* 4. Fetch live TLB bases (works whether or not kwfex_inline_bind_tlb is active). */
+        ...emitFetchTlb(tlbRGlobalIdx, L.tlbReadBaseImport, 19, 24),
+        0x20, 24, 0x45, 0x04, 0x40, 0x41, ...encS32(-5), 0x0f, 0x0b,
+        ...emitFetchTlb(tlbWGlobalIdx, L.tlbWriteBaseImport, 20, 24),
+        0x20, 24, 0x45, 0x04, 0x40, 0x41, ...encS32(-5), 0x0f, 0x0b,
+        0x20, 19, 0x50, 0x04, 0x40, 0x41, ...encS32(-5), 0x0f, 0x0b,
+        0x20, 20, 0x50, 0x04, 0x40, 0x41, ...encS32(-5), 0x0f, 0x0b,
+        /* 5. Exact overflow-free physical backing-offset disjointness across EVERY page-chunk pair. */
+        0x20, 0, 0x21, 7, /* curA = a_va */
+        0x02, 0x40, /* $aDone */
+          0x03, 0x40, /* $aNext */
+            0x42, ...encS64(pageSizeBig), 0x20, 7, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 9, /* availA */
+            0x20, 5, 0x20, 7, 0x7d, 0x22, 13, /* remM1 = aEnd - curA */
+            0x20, 9, 0x54, 0x22, 25, /* lastA = (remM1 <u availA) */
+            0x04, VAL_I64, 0x20, 13, 0x42, 0x01, 0x7c, 0x05, 0x20, 9, 0x0b,
+            0x21, 11, /* chunkA */
+            ...emitResolvePhys(7, 1, 14),
+            ...emitCheckOffEnd(14, 11, 21),
+            0x20, 2, 0x21, 8, /* curB = b_va */
+            0x02, 0x40, /* $bDone */
+              0x03, 0x40, /* $bNext */
+                0x42, ...encS64(pageSizeBig), 0x20, 8, 0x42, ...encS64(pageMask), 0x83, 0x7d, 0x21, 10, /* availB */
+                0x20, 6, 0x20, 8, 0x7d, 0x22, 13, /* remM1 = bEnd - curB */
+                0x20, 10, 0x54, 0x22, 26, /* lastB = (remM1 <u availB) */
+                0x04, VAL_I64, 0x20, 13, 0x42, 0x01, 0x7c, 0x05, 0x20, 10, 0x0b,
+                0x21, 12, /* chunkB */
+                ...emitResolvePhys(8, 2, 15),
+                ...emitCheckOffEnd(15, 12, 22),
+                /* Inclusive overlap: aOff <=u bOffEnd && bOff <=u aOffEnd -> -7 (no fault latch!) */
+                0x20, 14, 0x20, 22, 0x58,
+                0x20, 15, 0x20, 21, 0x58,
+                0x71,
+                0x04, 0x40,
+                  0x41, ...encS32(-7), 0x0f,
+                0x0b,
+                0x20, 26, 0x0d, 0x01, /* if lastB break $bDone */
+                0x20, 8, 0x20, 12, 0x7c, 0x21, 8, /* curB += chunkB */
+                0x0c, 0x00,
+              0x0b, /* end $bNext */
+            0x0b, /* end $bDone */
+            0x20, 25, 0x0d, 0x01, /* if lastA break $aDone */
+            0x20, 7, 0x20, 11, 0x7c, 0x21, 7, /* curA += chunkA */
+            0x0c, 0x00,
+          0x0b, /* end $aNext */
+        0x0b, /* end $aDone */
+        0x41, 0x00, 0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 18, type: VAL_I64 }, { count: 4, type: VAL_I32 }], expr });
+    };
+    const emitPreflightRectCoalesceRw = () => {
+      /* Generic validated 2D row-coalescing & strict disjointness validator.
+       * Safe to coalesce into one contiguous span ONLY when:
+       *   row_bytes > 0 && h > 0 && dst_stride == row_bytes && src_stride == row_bytes &&
+       *   zero u64 overflow && all pages authorized (unmasked code_flag on dst) &&
+       *   exact physical backing-offset disjointness across all (d_page, s_page) pairs.
+       * Rejects non-packed/negative/padded stride with -4 (NOT_PACKED) and overlap with -7
+       * (OVERLAP) without latching faultGlobalIdx. */
+      const name = "preflight_rect_coalesce_rw";
+      if (psCIdx[name] !== undefined) return;
+      if (psCIdx.preflight_span_disjoint === undefined) emitPreflightSpanDisjoint();
+      const sp = RAW_PAGE_SLICE_SPECS[name];
+      const tIdx = findOrAddType(types, sp.params, sp.results);
+      const fnIdx = nextFuncIdx();
+      if (isD) inlineHelperDefIdxs.push(funcs.length);
+      funcs.push(tIdx);
+      psCIdx[name] = fnIdx;
+      if (!isD) {
+        extraBodies.push({ locals: [], expr: [0x41, ...encS32(-5), 0x0b] });
+        return;
+      }
+      /* params: 0:dst_va(i64) 1:dst_stride(i64) 2:src_va(i64) 3:src_stride(i64) 4:row_bytes(i32) 5:h(i32)
+       * locals: 6:total (i64) */
+      const expr = [
+        0x23, ...encU32(faultGlobalIdx), 0x04, 0x40, 0x41, 0x00, 0x23, ...encU32(faultGlobalIdx), 0x6b, 0x0f, 0x0b,
+        0x20, 4, 0x41, 0x00, 0x48, 0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+        0x20, 5, 0x41, 0x00, 0x48, 0x04, 0x40,
+          ...(cnt ? bumpGlobal(cnt.overflowFaults) : []),
+          0x41, 0x03, 0x24, ...encU32(faultGlobalIdx),
+          0x41, ...encS32(-3), 0x0f,
+        0x0b,
+        0x20, 4, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        0x20, 5, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+        /* Strict packed positive-stride requirement: dst_stride == row_bytes && src_stride == row_bytes. */
+        0x20, 1, 0x20, 4, 0xac, 0x52, 0x04, 0x40, 0x41, ...encS32(-4), 0x0f, 0x0b,
+        0x20, 3, 0x20, 4, 0xac, 0x52, 0x04, 0x40, 0x41, ...encS32(-4), 0x0f, 0x0b,
+        /* total = u64(row_bytes) * u64(h) (guaranteed <= (2^31-1)^2 < 2^62). */
+        0x20, 4, 0xad, 0x20, 5, 0xad, 0x7e, 0x21, 6,
+        /* Delegate authorization + physical disjointness check to preflight_span_disjoint (RW: flags=1). */
+        0x20, 0, 0x20, 6, 0x20, 2, 0x20, 6, 0x41, 0x01,
+        0x10, ...encU32(psCIdx.preflight_span_disjoint),
+        0x0b,
+      ];
+      extraBodies.push({ locals: [{ count: 1, type: VAL_I64 }], expr });
+    };
     for (const nm of rawImportFuncMap.values()) {
+      if (psCIdx[nm] !== undefined) continue;
       if (nm === "page_slice_read") emitPSingle(false, nm);
       else if (nm === "page_slice_write") emitPSingle(true, nm);
       else if (nm === "page_slice_read2") emitPRead2();
@@ -3648,6 +3870,8 @@ function buildModule({ info, mode, tlbLayout, emitCounters, hoistMru, mruReadSlo
       else if (nm === "preflight_rect_read") emitPreflightRectRead();
       else if (nm === "preflight_rect_write") emitPreflightRectWrite();
       else if (nm === "preflight_rect_rw3") emitPreflightRectRw3();
+      else if (nm === "preflight_span_disjoint") emitPreflightSpanDisjoint();
+      else if (nm === "preflight_rect_coalesce_rw") emitPreflightRectCoalesceRw();
       else if (nm === "atomic_load_u32") emitGuestVAAtomicOp(nm, "load", false);
       else if (nm === "atomic_load_u64") emitGuestVAAtomicOp(nm, "load", true);
       else if (nm === "atomic_store_u32") emitGuestVAAtomicOp(nm, "store", false);

@@ -609,6 +609,11 @@ jobs:
             --report out/preflight-span-report.json | tee out/preflight-span-summary.txt
           cat out/preflight-span-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
+          node --check thunk/fastmem-fex/inline/test_span_disjoint_coalesce.mjs
+          node thunk/fastmem-fex/inline/test_span_disjoint_coalesce.mjs \
+            --report out/span-disjoint-coalesce-report.json | tee out/span-disjoint-coalesce-summary.txt
+          cat out/span-disjoint-coalesce-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
           node --check thunk/fastmem-fex/inline/test_guestva_atomics.mjs
           node thunk/fastmem-fex/inline/test_guestva_atomics.mjs \
             --consumer-wasm out/portable_group_e_consumer.wasm \

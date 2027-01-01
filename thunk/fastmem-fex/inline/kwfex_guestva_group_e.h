@@ -27,12 +27,14 @@ extern "C" {
 /* ============================================================================
  * 1. Fault status codes (kwfex_guestva_fault_code() / preflight_*_span())
  * ============================================================================ */
-#define KWFEX_GVA_ST_OK        0
-#define KWFEX_GVA_ST_UNMAPPED  1
-#define KWFEX_GVA_ST_PROT      2
-#define KWFEX_GVA_ST_OVERFLOW  3
-#define KWFEX_GVA_ST_COW_RO    5
-#define KWFEX_GVA_ST_CODE_PAGE 6
+#define KWFEX_GVA_ST_OK         0
+#define KWFEX_GVA_ST_UNMAPPED   1
+#define KWFEX_GVA_ST_PROT       2
+#define KWFEX_GVA_ST_OVERFLOW   3
+#define KWFEX_GVA_ST_NOT_PACKED 4
+#define KWFEX_GVA_ST_COW_RO     5
+#define KWFEX_GVA_ST_CODE_PAGE  6
+#define KWFEX_GVA_ST_OVERLAP    7
 
 /* ============================================================================
  * 2. kwfex_inline_stats(idx) indices (0..6 always present; 7..9 additive)
@@ -184,6 +186,38 @@ __attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_rw3(
   return kwfex_raw_preflight_rect_rw3(dst_va, dst_stride, src1_va, src1_stride,
                                       src2_va, src2_stride,
                                       row_bytes_dst, row_bytes_src1, row_bytes_src2, h);
+}
+
+/* Generic validated span disjointness check (zero dummy stores, zero extra imports).
+ * flags: bit 0 = a_is_write, bit 1 = b_is_write.
+ *   - flags == 0 (RR): validates both spans for read; aliasing IS allowed.
+ *   - flags != 0 (RW/WR/WW): validates both spans (unmasked code_flag=1<<63 on writes)
+ *     and rejects ANY physical backing-offset overlap (incl. cross-VA PFN alias) with
+ *     -KWFEX_GVA_ST_OVERLAP (-7) without latching faultGlobalIdx. */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_span_disjoint")))
+extern int32_t kwfex_raw_preflight_span_disjoint(
+    uint64_t a_va, uint64_t a_len, uint64_t b_va, uint64_t b_len, int32_t flags);
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_span_disjoint(
+    uint64_t a_va, uint64_t a_len, uint64_t b_va, uint64_t b_len, int32_t flags) {
+  return kwfex_raw_preflight_span_disjoint(a_va, a_len, b_va, b_len, flags);
+}
+
+/* Generic validated 2D row-coalescing & strict disjointness validator.
+ * Returns 0 ONLY when row_bytes > 0 && h > 0 (or 0 for empty), dst_stride == row_bytes,
+ * src_stride == row_bytes, zero u64 overflow, all dst/src pages TLB-authorized (unmasked
+ * code_flag=1<<63 on dst), AND zero physical backing-offset overlap across all pages.
+ * Rejects negative/padded/non-packed strides with -KWFEX_GVA_ST_NOT_PACKED (-4) and
+ * overlap/alias with -KWFEX_GVA_ST_OVERLAP (-7) without latching faultGlobalIdx. */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_rect_coalesce_rw")))
+extern int32_t kwfex_raw_preflight_rect_coalesce_rw(
+    uint64_t dst_va, int64_t dst_stride, uint64_t src_va, int64_t src_stride,
+    int32_t row_bytes, int32_t h);
+
+__attribute__((unused)) static inline int32_t kwfex_gva_preflight_rect_coalesce_rw(
+    uint64_t dst_va, int64_t dst_stride, uint64_t src_va, int64_t src_stride,
+    int32_t row_bytes, int32_t h) {
+  return kwfex_raw_preflight_rect_coalesce_rw(dst_va, dst_stride, src_va, src_stride, row_bytes, h);
 }
 
 /* ============================================================================
