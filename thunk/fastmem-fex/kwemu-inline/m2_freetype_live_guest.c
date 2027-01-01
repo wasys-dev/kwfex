@@ -23,6 +23,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef M2_FT_FILE_CLIENT
+extern void m2_ft_file_release(FT_Face face);
+#endif
+
 /* Separate translation unit built against the original FreeType headers. */
 extern FT_Error m2_freetype_x86_consumer_load_char(FT_Face face,
 						  FT_ULong char_code,
@@ -74,6 +78,8 @@ enum {
 	M2_FT_GET_KERNING = 10,
 	M2_FT_DONE_LIBRARY = 11,
 	M2_FT_PUBLISH_NEW_FACE = 12,
+	M2_FT_RENDER_CHAR = 13,
+	M2_FT_RENDER_GLYPH = 14,
 };
 
 struct __attribute__((packed)) m2_freetype_req_v1 {
@@ -206,6 +212,7 @@ static void digest_hex(const uint8_t *data, size_t bytes, char out[65])
 	out[64] = '\0';
 }
 
+#ifndef M2_FT_FILE_CLIENT
 #if !M2_FT_BENCH_THUNK
 static uint64_t monotonic_ns(void)
 {
@@ -274,6 +281,8 @@ static int append_glyph_record(uint8_t *out, size_t cap, size_t *used,
 		return -1;
 	return 0;
 }
+
+#endif
 
 static int valid_published_size(uint64_t arena_va, uint32_t arena_cap,
 				const FT_FaceRec *face)
@@ -380,6 +389,7 @@ static int validate_published_slot_impl(uint64_t arena_va, uint32_t arena_cap,
 	return 0;
 }
 
+#ifndef M2_FT_FILE_CLIENT
 /* The original 64 glyph and protection witnesses still require a real
  * mapped glyph. The text transport may additionally receive .notdef. */
 static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
@@ -456,6 +466,8 @@ struct m2_bitmap_storage {
 	uint32_t uses;
 };
 
+#endif
+
 /* This context is private to the x86 caller. In particular, the handle is
  * obtained from op 2 and explicitly paired with the published full face. */
 struct m2_x86_transport {
@@ -479,6 +491,8 @@ struct m2_x86_transport {
 	uint32_t index_errors;
 	uint32_t glyph_calls;
 	uint32_t successful_glyph_calls;
+	uint32_t render_char_calls;
+	uint32_t render_glyph_calls;
 	uint32_t kerning_calls;
 	uint32_t kerning_errors;
 	uint32_t successful_calls;
@@ -662,9 +676,12 @@ static FT_Error m2_x86_transport_set_size(void *opaque, FT_Face face,
 }
 
 static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
-					  FT_ULong value, int by_index)
+					  FT_ULong value, int by_index, FT_Int32 load_flags)
 {
 	struct m2_x86_transport *ctx = opaque;
+	const int render_only = load_flags == (FT_Int32)FT_LOAD_RENDER;
+	if (!render_only && load_flags != M2_X86_FT_LOAD_FLAGS)
+		return FT_Err_Invalid_Argument;
 	if (face != ctx->face || face->size != ctx->size ||
 	    !valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face) ||
 	    ctx->size->metrics.x_ppem != ctx->pixel_size ||
@@ -680,7 +697,8 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 
 	struct m2_freetype_req_v1 request = ctx->base;
 	uint64_t face_va = 0, slot_va = 0;
-	request.op = by_index ? M2_FT_LOAD_GLYPH_PUBLISH : M2_FT_PUBLISH_FULL_X86_SLOT;
+	request.op = render_only ? (by_index ? M2_FT_RENDER_GLYPH : M2_FT_RENDER_CHAR) :
+		(by_index ? M2_FT_LOAD_GLYPH_PUBLISH : M2_FT_PUBLISH_FULL_X86_SLOT);
 	request.flags = 0;
 	request.face_handle = ctx->handle;
 	request.pixel_size = ctx->pixel_size;
@@ -692,8 +710,13 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	request.out_bmp_meta_va = 0;
 	request.status_out = (uint64_t)(uintptr_t)ctx->status_out;
 	*ctx->status_out = UINT32_MAX;
-	ctx->last_stage = by_index ? "load_glyph" : "publish";
-	if (by_index)
+	ctx->last_stage = render_only ? (by_index ? "render_glyph" : "render_char") :
+		(by_index ? "load_glyph" : "publish");
+	if (render_only && by_index)
+		++ctx->render_glyph_calls;
+	else if (render_only)
+		++ctx->render_char_calls;
+	else if (by_index)
 		++ctx->glyph_calls;
 	else
 		++ctx->publish_calls;
@@ -726,9 +749,9 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	    ctx->slot->internal)
 		return FT_Err_Invalid_Slot_Handle;
 
-	/* Op 9 is always a single publication. Op 5 retains the optional
-	 * comparison mode that also exercises op 4. */
-	if (by_index || M2_FT_SINGLE_PUBLISH) {
+	/* Ops 9, 13 and 14 are single publications. Only op 5 retains the
+	 * optional comparison mode that also exercises op 4. */
+	if (render_only || by_index || M2_FT_SINGLE_PUBLISH) {
 		/* Derive private metadata without writing to the public graph. */
 		ctx->last_stage = "published_bitmap";
 		const FT_Bitmap *bitmap = &ctx->slot->bitmap;
@@ -784,6 +807,8 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	if (ctx->public_library)
 		((FT_GlyphSlot)ctx->slot)->library = ctx->public_library;
 	ctx->last_stage = "complete";
+	if (render_only)
+		return 0;
 	if (by_index)
 		++ctx->successful_glyph_calls;
 	else
@@ -792,18 +817,18 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 }
 
 static FT_Error m2_x86_transport_load_render(void *opaque, FT_Face face,
-					   FT_ULong char_code)
+					   FT_ULong char_code, FT_Int32 load_flags)
 {
-	return m2_x86_transport_load_impl(opaque, face, char_code, 0);
+	return m2_x86_transport_load_impl(opaque, face, char_code, 0, load_flags);
 }
 
 static FT_Error m2_x86_transport_load_glyph(void *opaque, FT_Face face,
-					   FT_UInt index)
+					   FT_UInt index, FT_Int32 load_flags)
 {
-	return m2_x86_transport_load_impl(opaque, face, index, 1);
+	return m2_x86_transport_load_impl(opaque, face, index, 1, load_flags);
 }
 
-#if M2_FT_BENCH_THUNK
+#if M2_FT_BENCH_THUNK || defined(M2_FT_FILE_CLIENT)
 /* Standard lifecycle adapter. The public face lives in its own Linux arena;
  * the library, handles and binding are private and never published. Calls
  * and lifetime changes are serialized by the caller, as with the bindings. */
@@ -881,6 +906,9 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 		link = &(*link)->next;
 	if (!*link)
 		return FT_Err_Invalid_Face_Handle;
+#ifdef M2_FT_FILE_CLIENT
+	FT_Face file_face = owned->bound ? (FT_Face)owned->transport.face : NULL;
+#endif
 	if (owned->transport.handle) {
 		struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_DONE_FACE, &owned->status);
 		request.face_handle = owned->transport.handle;
@@ -892,6 +920,10 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 	}
 	FT_Error error = owned->bound ? m2_x86_ft_unbind(&owned->binding) : 0;
 	*link = owned->next;
+#ifdef M2_FT_FILE_CLIENT
+	if (file_face)
+		m2_ft_file_release(file_face);
+#endif
 	if (munmap(owned->arena, M2_FREETYPE_ARENA_BYTES) && !error)
 		error = FT_Err_Invalid_Argument;
 	free(owned);
@@ -1039,6 +1071,7 @@ FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 }
 #endif
 
+#ifndef M2_FT_FILE_CLIENT
 static int capture_live_glyph(uint64_t arena_va, uint32_t code,
 			      uint64_t face_va, uint64_t slot_va,
 			      const struct m2_bitmap_meta_v1 *meta,
@@ -1507,14 +1540,14 @@ int main(void)
 	const FT_Error unknown_face_error = m2_freetype_x86_consumer_load_char(
 		secondary_public, 'A', FT_LOAD_NO_BITMAP | FT_LOAD_RENDER);
 	const FT_Error flags_error = m2_freetype_x86_consumer_load_char(
-		primary_public, 'A', FT_LOAD_RENDER);
+		primary_public, 'A', FT_LOAD_NO_BITMAP);
 	const FT_Error unknown_size = FT_Set_Pixel_Sizes(secondary_public, 0, M2_X86_FT_PPEM);
 	const FT_Error zero_size = FT_Set_Pixel_Sizes(primary_public, 0, 0);
 	const FT_Error unequal_size = FT_Set_Pixel_Sizes(primary_public, 24, 48);
 	const FT_Error oversized = FT_Set_Pixel_Sizes(primary_public, 0, 65536u);
 	const FT_Error bad_index = FT_Load_Glyph(primary_public,
 		(FT_UInt)primary_public->num_glyphs, M2_X86_FT_LOAD_FLAGS);
-	const FT_Error bad_glyph_flags = FT_Load_Glyph(primary_public, 0, FT_LOAD_RENDER);
+	const FT_Error bad_glyph_flags = FT_Load_Glyph(primary_public, 0, FT_LOAD_NO_BITMAP);
 	FT_Vector kerning_probe = {123, -456};
 	const FT_Error bad_kern_face = FT_Get_Kerning(NULL, 0, 0, FT_KERNING_DEFAULT, &kerning_probe);
 	const FT_Error bad_kern_mode = FT_Get_Kerning(primary_public, 0, 0, 3, &kerning_probe);
@@ -2373,3 +2406,4 @@ int main(void)
 	return 54;
 #endif
 }
+#endif

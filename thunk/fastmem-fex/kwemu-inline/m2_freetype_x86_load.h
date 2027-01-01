@@ -11,13 +11,13 @@
 #define M2_X86_FT_LOAD_FLAGS ((FT_Int32)(FT_LOAD_NO_BITMAP | FT_LOAD_RENDER))
 
 typedef FT_Error (*m2_x86_ft_load_render_fn)(void *context, FT_Face face,
-					    FT_ULong char_code);
+					    FT_ULong char_code, FT_Int32 load_flags);
 typedef FT_Error (*m2_x86_ft_set_size_fn)(void *context, FT_Face face,
 					 FT_UInt pixel_size);
 typedef FT_Error (*m2_x86_ft_get_char_index_fn)(void *context, FT_Face face,
 					       FT_ULong char_code, FT_UInt *index);
 typedef FT_Error (*m2_x86_ft_load_glyph_fn)(void *context, FT_Face face,
-					   FT_UInt index);
+					   FT_UInt index, FT_Int32 load_flags);
 typedef FT_Error (*m2_x86_ft_kerning_fn)(void *context, FT_Face face,
 					FT_UInt left, FT_UInt right,
 					FT_UInt mode, FT_Vector *kerning);

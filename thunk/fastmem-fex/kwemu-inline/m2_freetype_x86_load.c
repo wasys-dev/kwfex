@@ -20,6 +20,11 @@ static int valid_view(FT_Face face, FT_GlyphSlot slot, FT_Size size,
 		size->metrics.y_ppem == pixel_size;
 }
 
+static int valid_load_flags(FT_Int32 flags)
+{
+	return flags == (FT_Int32)FT_LOAD_RENDER || flags == M2_X86_FT_LOAD_FLAGS;
+}
+
 FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
 			FT_UInt initial_pixel_size, void *context,
 			m2_x86_ft_load_render_fn load_render,
@@ -74,16 +79,17 @@ FT_Error FT_Load_Char(FT_Face face, FT_ULong char_code, FT_Int32 load_flags)
 		return FT_Err_Invalid_Face_Handle;
 	if (!binding->pixel_size)
 		return FT_Err_Invalid_Pixel_Size;
-	if (load_flags != M2_X86_FT_LOAD_FLAGS)
+	if (!valid_load_flags(load_flags))
 		return FT_Err_Invalid_Argument;
 	if (char_code > UINT32_MAX)
 		return FT_Err_Invalid_Character_Code;
 	if (!valid_view(face, binding->slot, binding->size, binding->pixel_size))
 		return FT_Err_Invalid_Face_Handle;
-	FT_Error error = binding->load_render(binding->context, face, char_code);
+	FT_Error error = binding->load_render(binding->context, face, char_code, load_flags);
 	if (error)
 		return error;
 	if (!valid_view(face, binding->slot, binding->size, binding->pixel_size) ||
+	    binding->slot->format != FT_GLYPH_FORMAT_BITMAP ||
 	    binding->slot->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY ||
 	    binding->slot->bitmap.num_grays != 256)
 		return FT_Err_Cannot_Render_Glyph;
@@ -141,15 +147,16 @@ FT_Error FT_Load_Glyph(FT_Face face, FT_UInt glyph_index, FT_Int32 load_flags)
 		return FT_Err_Invalid_Face_Handle;
 	if (!binding->pixel_size)
 		return FT_Err_Invalid_Pixel_Size;
-	if (load_flags != M2_X86_FT_LOAD_FLAGS)
+	if (!valid_load_flags(load_flags))
 		return FT_Err_Invalid_Argument;
 	if (face->num_glyphs <= 0 || (FT_ULong)glyph_index >= (FT_ULong)face->num_glyphs)
 		return FT_Err_Invalid_Glyph_Index;
-	FT_Error error = binding->load_glyph(binding->context, face, glyph_index);
+	FT_Error error = binding->load_glyph(binding->context, face, glyph_index, load_flags);
 	if (error)
 		return error;
 	if (!valid_view(face, binding->slot, binding->size, binding->pixel_size) ||
 	    binding->slot->glyph_index != glyph_index ||
+	    binding->slot->format != FT_GLYPH_FORMAT_BITMAP ||
 	    binding->slot->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY ||
 	    binding->slot->bitmap.num_grays != 256)
 		return FT_Err_Cannot_Render_Glyph;

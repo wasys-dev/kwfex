@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '9875905b318faf080069002fa221ffd8481eb093d397d776d9cfac264656f332';
+  '8eb1b7ee03701368f062c46803a891be7917be131f9ad1f1ada0b16df48461b3';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -415,6 +415,8 @@ const m2FreeTypeCounters = {
   libraryCreates: 0,
   libraryReleases: 0,
   unloadedViews: 0,
+  renderedChars: 0,
+  renderedGlyphs: 0,
   completed: 0,
   rejected: 0,
   residentInstanceCreates: 0,
@@ -1221,7 +1223,8 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     'm2r_publish_full_x86_slot', 'm2r_render_glyph_publish',
     'm2r_done_face', 'm2r_set_pixel_sizes', 'm2r_get_char_index',
     'm2r_publish_full_x86_glyph', 'm2r_get_kerning', 'm2r_done_library',
-    'm2r_publish_new_x86_face', 'm2r_glyph_call_count'])
+    'm2r_publish_new_x86_face', 'm2r_publish_render_char', 'm2r_publish_render_glyph',
+    'm2r_glyph_call_count'])
     assert.equal(typeof body.exports[name], 'function',
       `M2 FreeType module lacks ${name}`);
   entry.privateBuffer = body.exports.memory.buffer;
@@ -1303,7 +1306,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const changingSize = parsed.ok && parsed.op === 7;
     const freshCounts = parsed.ok && parsed.op === 12
       ? [0, 1, 2, 3, 4, 5].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
-    const beforeIndex = parsed.ok && parsed.op >= 8 && parsed.op <= 10
+    const beforeIndex = parsed.ok && ((parsed.op >= 8 && parsed.op <= 10) || parsed.op === 13 || parsed.op === 14)
       ? [1, 2, 3, 4, 5].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const beforeSize = changingSize ? [1, 2].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const result = entry.dispatcher.dispatch(request,
@@ -1385,10 +1388,13 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     }
     if (beforeIndex && status === 0) {
       const delta = beforeIndex.map((n, i) => entry.body.exports.m2r_glyph_call_count(i + 1) - n);
-      const expected = { 8: [0, 0, 1, 0, 0], 9: [0, 1, 0, 1, 0], 10: [0, 0, 0, 0, 1] };
+      const expected = { 8: [0, 0, 1, 0, 0], 9: [0, 1, 0, 1, 0], 10: [0, 0, 0, 0, 1],
+        13: [1, 0, 0, 0, 0], 14: [0, 0, 0, 1, 0] };
       assert.deepEqual(delta, expected[parsed.op], 'unexpected FreeType call during indexed glyph or kerning query');
       if (parsed.op === 8) m2FreeTypeCounters.charIndexQueries++;
       else if (parsed.op === 9) m2FreeTypeCounters.indexedLoads++;
+      else if (parsed.op === 13) m2FreeTypeCounters.renderedChars++;
+      else if (parsed.op === 14) m2FreeTypeCounters.renderedGlyphs++;
       else m2FreeTypeCounters.kerningQueries++;
     }
     m2FreeTypeCounters.dispatches++;
