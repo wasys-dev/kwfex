@@ -446,9 +446,11 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   /* 2. Twofish-128 Schneier ECB KAT + 64 KiB CTR+CMAC AEAD */
   h.writeBytes(VA_TK, tfKeyKat);
   h.writeBytes(VA_TO, tfPtKat);
-  ok(ex.portable_twofish128_ctr_guestva(VA_TC, VA_TO, 16, VA_TK, VA_TA, 0, 2) === 0 &&
-     Buffer.from(h.readBytes(VA_TC, 16)).equals(tfCtKat),
-    `${label} twofish-128 schneier ecb kat exact`);
+  const tfKatRc = ex.portable_twofish128_ctr_guestva(VA_TC, VA_TO, 16, VA_TK, VA_TA, 0, 2);
+  const tfKatGot = Buffer.from(h.readBytes(VA_TC, 16));
+  const tfKatJs = tfEnc(tfExpand(tfKeyKat), tfPtKat);
+  ok(tfKatRc === 0 && tfKatGot.equals(tfKatJs) && tfKatGot.equals(tfCtKat),
+    `${label} twofish-128 schneier ecb kat got=${tfKatGot.toString("hex")} js=${tfKatJs.toString("hex")} exp=${tfCtKat.toString("hex")}`);
   h.writeBytes(VA_TK, Buffer.concat([tfKey, tfNonce]));
   h.loadU8Calls = 0;
   ex.kwfex_inline_reset_stats();

@@ -410,9 +410,14 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   /* 2. Serpent-128 NESSIE KAT + 64 KiB CTR+CMAC AEAD */
   h.writeBytes(VA_SK, serKeyKat);
   h.writeBytes(VA_SO, serPtKat);
-  ok(ex.portable_serpent128_ctr_guestva(VA_SC, VA_SO, 16, VA_SK, VA_SA, 0, 2) === 0 &&
-     Buffer.from(h.readBytes(VA_SC, 16)).equals(serCtKat),
-    `${label} serpent-128 nessie set1 vec0 exact`);
+  const serKatRc = ex.portable_serpent128_ctr_guestva(VA_SC, VA_SO, 16, VA_SK, VA_SA, 0, 2);
+  const serKatGot = Buffer.from(h.readBytes(VA_SC, 16));
+  const serKatJs = serEnc(serExpand(serKeyKat), serPtKat);
+  const serKatRevKey = serEnc(serExpand(Buffer.from(serKeyKat).reverse()), serPtKat);
+  ok(serKatRc === 0 && serKatGot.equals(serKatJs),
+    `${label} serpent-128 wasm==js got=${serKatGot.toString("hex")} js=${serKatJs.toString("hex")}`);
+  ok(serKatGot.equals(serCtKat),
+    `${label} serpent-128 nessie set1 vec0 got=${serKatGot.toString("hex")} revKey=${serKatRevKey.toString("hex")} exp=${serCtKat.toString("hex")}`);
   h.writeBytes(VA_SK, Buffer.concat([serKey, serNonce]));
   h.loadU8Calls = 0;
   ex.kwfex_inline_reset_stats();
