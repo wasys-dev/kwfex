@@ -58,6 +58,7 @@ for (const arm of ['stock', 'thunk']) {
   assert(h.sizeUpdates === 1 && h.residentInstanceReuses > 0, 'sized resident face');
   assert.deepEqual([h.charIndexQueries, h.outlineGlyphs, h.slotRenders, h.outlineChars,
     h.indexedLoads, h.renderedChars, h.renderedGlyphs], [2, 16, 16, 0, 0, 0, 0], 'indexed slot rendering');
+  assert.deepEqual([h.slotLcdRenders, h.slotLcdVRenders], [8, 8], 'Wine LCD mode dispatch');
   assert.equal(h.rejected, h.restartAttempts, 'fault restart attempts');
   assert.equal(h.restartAttempts, h.resumedAttempts, 'fault resumes');
   assert.equal(h.completed + h.rejected, h.dispatches, 'dispatch accounting');

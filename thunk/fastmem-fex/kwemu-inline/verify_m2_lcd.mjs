@@ -47,6 +47,7 @@ for (const arm of ['stock', 'thunk']) {
   assert(h.residentInstanceReuses > 0, 'resident instance reuse');
   assert.deepEqual([h.slotRenders, h.outlineChars, h.outlineGlyphs, h.charIndexQueries,
     h.renderedChars, h.renderedGlyphs], [6, 0, 6, 2, 0, 0], 'slot render coverage');
+  assert.deepEqual([h.slotLcdRenders, h.slotLcdVRenders], [2, 2], 'LCD mode dispatch');
   assert.equal(h.rejected, h.restartAttempts, 'fault restart attempts');
   assert.equal(h.restartAttempts, h.resumedAttempts, 'fault resumes');
   assert.equal(h.completed + h.rejected, h.dispatches, 'dispatch accounting');

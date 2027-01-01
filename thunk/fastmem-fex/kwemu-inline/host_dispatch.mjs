@@ -423,6 +423,8 @@ const m2FreeTypeCounters = {
   outlineChars: 0,
   outlineGlyphs: 0,
   slotRenders: 0,
+  slotLcdRenders: 0,
+  slotLcdVRenders: 0,
   charmapPages: 0,
   charmapChanges: 0,
   sfntQueries: 0,
@@ -1440,6 +1442,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const beforeIndex = parsed.ok && ((parsed.op >= 8 && parsed.op <= 10) || parsed.op === 13 || parsed.op === 14 ||
       (parsed.op >= 17 && parsed.op <= 19))
       ? [1, 2, 3, 4, 5].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
+    // Op 19 uses the render mode at byte 76 of the KFT1 request.
+    const slotRenderMode = parsed.ok && parsed.op === 19 ? requestView.getUint32(76, true) : null;
     const beforeSize = changingSize ? [1, 2].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const beforePage = parsed.ok && (parsed.op === 20 || parsed.op === 21)
       ? [1, 2, 4, 8, 9].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
@@ -1470,7 +1474,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     // Rendering and property updates have side effects. Fault in the completion
     // word first, so a retry never composites the same outline twice.
     const lifecycle = ftScoped && parsed.ok && [1, 6, 11].includes(parsed.op);
-    const statusCheck = (bitmap || libraryCall || advanceQuery || nameQuery || newFace || lifecycle) && statusOut !== 0n
+    const statusCheck = (bitmap || libraryCall || advanceQuery || nameQuery || newFace || lifecycle ||
+      slotRenderMode !== null) && statusOut !== 0n
       ? m2CheckWriteSpan(statusOut, 4) : 0;
     const result = statusCheck !== 0 ? { accepted: false, status: statusCheck } :
       entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
@@ -1687,8 +1692,15 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       else if (parsed.op === 14) m2FreeTypeCounters.renderedGlyphs++;
       else if (parsed.op === 17) m2FreeTypeCounters.outlineChars++;
       else if (parsed.op === 18) m2FreeTypeCounters.outlineGlyphs++;
-      else if (parsed.op === 19) m2FreeTypeCounters.slotRenders++;
-      else m2FreeTypeCounters.kerningQueries++;
+      else if (parsed.op === 19) {
+        assert(result.accepted && active.m2RawError === 0, 'unaccepted FreeType slot render');
+        assert([0, 3, 4].includes(slotRenderMode), 'unexpected FreeType slot render mode');
+        // The delta above includes counter 2 and requires exactly one native
+        // FT_Render_Glyph call. Count only this completed dispatch.
+        m2FreeTypeCounters.slotRenders++;
+        if (slotRenderMode === 3) m2FreeTypeCounters.slotLcdRenders++;
+        if (slotRenderMode === 4) m2FreeTypeCounters.slotLcdVRenders++;
+      } else m2FreeTypeCounters.kerningQueries++;
     }
     if (libraryCall && result.accepted && status === 0) {
       const bytes = parsed.op === 30 ? 208 : parsed.op === 29 ? 4 : 0;
