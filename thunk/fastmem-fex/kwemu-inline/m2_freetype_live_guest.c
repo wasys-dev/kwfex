@@ -1384,7 +1384,8 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 		return FT_Err_Invalid_CharMap_Handle;
 	const int outline_only = m2_ft_outline_flags(load_flags);
 	const int lcd_render = m2_ft_lcd_render_flags(load_flags);
-	if ((outline_only || lcd_render) && !ctx->public_library)
+	const int flagged_render = lcd_render || m2_ft_gray_render_flags(load_flags);
+	if ((outline_only || flagged_render) && !ctx->public_library)
 		return FT_Err_Invalid_Argument;
 	if (ctx->transform_failed) {
 		ctx->last_stage = "transform_failed";
@@ -1393,8 +1394,9 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 #else
 	const int outline_only = 0;
 	const int lcd_render = 0;
+	const int flagged_render = 0;
 #endif
-	const int render_only = load_flags == (FT_Int32)FT_LOAD_RENDER || lcd_render;
+	const int render_only = load_flags == (FT_Int32)FT_LOAD_RENDER || flagged_render;
 	if (!render_only && !outline_only && load_flags != M2_X86_FT_LOAD_FLAGS)
 		return FT_Err_Invalid_Argument;
 	if (face != ctx->face || face->size != ctx->size ||
@@ -1422,7 +1424,7 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	request.flags = 0;
 	request.kerning_mode = 0;
 #ifdef M2_FT_FILE_CLIENT
-	if (outline_only || lcd_render)
+	if (outline_only || flagged_render)
 		request.kerning_mode = (uint32_t)load_flags;
 #endif
 	request.face_handle = ctx->handle;

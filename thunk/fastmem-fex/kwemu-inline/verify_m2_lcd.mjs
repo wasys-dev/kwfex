@@ -5,7 +5,10 @@ import { readFileSync } from 'node:fs';
 const modes = new Map([[3, 5], [4, 6], [0, 2]]);
 const expected = new Set([...modes.keys()].flatMap(mode => [65, 103].map(code => mode + ':' + code)));
 const directExpected = new Set([3, 4].flatMap(mode => [65, 103].map(code => mode + ':' + code)));
+const grayFlags = [0x6, 0xe, 0x1000c];
+const grayExpected = new Set([65, 103].map(code => '0:' + code));
 const sortImages = cases => [...cases].sort((a, b) => a.mode - b.mode || a.code - b.code);
+const sortGray = cases => [...cases].sort((a, b) => a.flags - b.flags || a.code - b.code);
 let reference;
 for (const arm of ['stock', 'thunk']) {
   const log = readFileSync('results/bench-ft-lcd-' + arm + '.log', 'utf8');
@@ -39,11 +42,22 @@ for (const arm of ['stock', 'thunk']) {
   checkImages(result.cases, expected, 'two-step');
   checkImages(result.directChar, directExpected, 'directChar');
   checkImages(result.directGlyph, directExpected, 'directGlyph');
+  function checkGray(cases, label) {
+    assert(Array.isArray(cases) && cases.length === grayFlags.length * grayExpected.size,
+      arm + ' ' + label + ' case count');
+    for (const c of cases) assert(grayFlags.includes(c.flags), arm + ' unexpected ' + label + ' flags');
+    for (const flags of grayFlags)
+      checkImages(cases.filter(c => c.flags === flags), grayExpected, label + ' flags=' + flags);
+  }
+  checkGray(result.grayChar, 'grayChar');
+  checkGray(result.grayGlyph, 'grayGlyph');
   const normalized = { ...result, cases: sortImages(result.cases),
-    directChar: sortImages(result.directChar), directGlyph: sortImages(result.directGlyph) };
+    directChar: sortImages(result.directChar), directGlyph: sortImages(result.directGlyph),
+    grayChar: sortGray(result.grayChar), grayGlyph: sortGray(result.grayGlyph) };
   const lcdCases = normalized.cases.filter(c => directExpected.has(c.mode + ':' + c.code));
   assert.deepEqual(normalized.directChar, lcdCases, arm + ' direct character/two-step parity');
   assert.deepEqual(normalized.directGlyph, lcdCases, arm + ' direct glyph/two-step parity');
+  assert.deepEqual(normalized.grayGlyph, normalized.grayChar, arm + ' gray character/glyph parity');
   if (arm === 'stock') {
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_HOST_SUMMARY/);
     reference = normalized;
@@ -57,7 +71,7 @@ for (const arm of ['stock', 'thunk']) {
   [1, 1, 1, 1, 0, 0, 0, 1], 'FreeType lifecycle');
   assert(h.residentInstanceReuses > 0, 'resident instance reuse');
   assert.deepEqual([h.slotRenders, h.outlineChars, h.outlineGlyphs, h.charIndexQueries,
-    h.renderedChars, h.renderedGlyphs], [6, 0, 6, 2, 4, 4], 'slot and direct render coverage');
+    h.renderedChars, h.renderedGlyphs], [6, 0, 6, 2, 10, 10], 'slot and direct render coverage');
   assert.deepEqual([h.slotLcdRenders, h.slotLcdVRenders], [2, 2], 'LCD mode dispatch');
   assert.equal(h.rejected, h.restartAttempts, 'fault restart attempts');
   assert.equal(h.restartAttempts, h.resumedAttempts, 'fault resumes');

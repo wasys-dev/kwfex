@@ -26,7 +26,7 @@ static int valid_view(FT_Face face, FT_GlyphSlot slot, FT_Size size,
 static int valid_load_flags(FT_Int32 flags)
 {
 #ifdef M2_FT_FILE_CLIENT
-	if (m2_ft_outline_flags(flags) || m2_ft_lcd_render_flags(flags))
+	if (m2_ft_outline_flags(flags) || m2_ft_lcd_render_flags(flags) || m2_ft_gray_render_flags(flags))
 		return 1;
 #endif
 	return flags == (FT_Int32)FT_LOAD_RENDER || flags == M2_X86_FT_LOAD_FLAGS;

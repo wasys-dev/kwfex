@@ -94,11 +94,20 @@ int main(void)
 	static const unsigned codes[] = { 'A', 'g' };
 	static const FT_Render_Mode modes[] = { FT_RENDER_MODE_LCD, FT_RENDER_MODE_LCD_V, FT_RENDER_MODE_NORMAL };
 	static const int pixel_modes[] = { FT_PIXEL_MODE_LCD, FT_PIXEL_MODE_LCD_V, FT_PIXEL_MODE_GRAY };
+	static const FT_Int32 gray_flags[] = {
+		FT_LOAD_RENDER | FT_LOAD_NO_HINTING,
+		FT_LOAD_RENDER | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP,
+		FT_LOAD_RENDER | FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LIGHT,
+	};
+	_Static_assert((FT_LOAD_RENDER | FT_LOAD_NO_HINTING) == 0x6, "gray flags");
+	_Static_assert((FT_LOAD_RENDER | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) == 0xe, "gray flags");
+	_Static_assert((FT_LOAD_RENDER | FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LIGHT) == 0x1000c, "gray flags");
 	FT_Library lib = NULL;
 	FT_Face face = NULL;
 	FT_UInt indices[2];
 	struct image images[3][2] = {0};
 	struct image direct_char[2][2] = {0}, direct_glyph[2][2] = {0};
+	struct image gray_char[3][2] = {0}, gray_glyph[3][2] = {0};
 	FT_Error error = 0;
 	const char *stage = "init";
 	unsigned code = 0;
@@ -136,9 +145,26 @@ int main(void)
 			    !capture(face, indices[i], code, modes[m], pixel_modes[m], &direct_glyph[m][i], &images[m][i])) goto done;
 		}
 	}
+	/* Compare each direct character and glyph load byte for byte. These
+	 * flags render in the load itself, including the LIGHT target. */
+	mode = FT_RENDER_MODE_NORMAL;
+	for (unsigned m = 0; m < 3; ++m) {
+		for (unsigned i = 0; i < 2; ++i) {
+			code = codes[i];
+			stage = "gray_char";
+			if ((error = FT_Load_Char(face, code, gray_flags[m])) ||
+			    !capture(face, indices[i], code, FT_RENDER_MODE_NORMAL, FT_PIXEL_MODE_GRAY,
+			             &gray_char[m][i], NULL)) goto done;
+			stage = "gray_glyph";
+			if ((error = FT_Load_Glyph(face, indices[i], gray_flags[m])) ||
+			    !capture(face, indices[i], code, FT_RENDER_MODE_NORMAL, FT_PIXEL_MODE_GRAY,
+			             &gray_glyph[m][i], &gray_char[m][i])) goto done;
+		}
+	}
 	ok = 1;
 done:
 	for (unsigned m = 0; m < 3; ++m) for (unsigned i = 0; i < 2; ++i) free(images[m][i].pixels);
+	for (unsigned m = 0; m < 3; ++m) for (unsigned i = 0; i < 2; ++i) free(gray_char[m][i].pixels);
 	if (face) {
 		FT_Error e = FT_Done_Face(face);
 		if (e) { ok = 0; stage = "done_face"; error = e; }
@@ -162,6 +188,17 @@ done:
 			       "\"pitch\":%d,\"left\":%d,\"top\":%d,\"ink\":%u,\"hash\":\"%016" PRIx64 "\"}",
 			       (m || i) ? "," : "", im->mode, im->code, im->pixel_mode, im->width,
 			       im->rows, im->pitch, im->left, im->top, im->ink, im->hash);
+		}
+		printf("]");
+	}
+	for (unsigned a = 0; a < 2; ++a) {
+		printf(",\"%s\":[", a ? "grayGlyph" : "grayChar");
+		for (unsigned m = 0; m < 3; ++m) for (unsigned i = 0; i < 2; ++i) {
+			const struct image *im = a ? &gray_glyph[m][i] : &gray_char[m][i];
+			printf("%s{\"flags\":%" PRIu32 ",\"mode\":%d,\"code\":%u,\"pixelMode\":%d,\"width\":%u,\"rows\":%u,"
+			       "\"pitch\":%d,\"left\":%d,\"top\":%d,\"ink\":%u,\"hash\":\"%016" PRIx64 "\"}",
+			       (m || i) ? "," : "", (uint32_t)gray_flags[m], im->mode, im->code, im->pixel_mode,
+			       im->width, im->rows, im->pitch, im->left, im->top, im->ink, im->hash);
 		}
 		printf("]");
 	}

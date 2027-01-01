@@ -11,6 +11,14 @@
 #define M2_X86_FT_LOAD_FLAGS ((FT_Int32)(FT_LOAD_NO_BITMAP | FT_LOAD_RENDER))
 
 #ifdef M2_FT_FILE_CLIENT
+/* Hinting targets are load-time choices. LIGHT still publishes gray pixels. */
+static inline int m2_ft_gray_render_flags(FT_Int32 flags)
+{
+	return flags == (FT_LOAD_RENDER | FT_LOAD_NO_HINTING) ||
+		flags == (FT_LOAD_RENDER | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) ||
+		flags == (FT_LOAD_RENDER | FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LIGHT);
+}
+
 /* The single-call LCD render path supports only these exact flag sets. */
 static inline int m2_ft_lcd_render_flags(FT_Int32 flags)
 {
