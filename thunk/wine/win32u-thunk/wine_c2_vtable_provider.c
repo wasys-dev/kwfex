@@ -263,6 +263,8 @@ static int32_t kdf1_submit_records(const kwfex_dibdrv_drv_req_v1 *records, uint3
  * Wine TU. Replay providers must not advertise it. */
 __attribute__((visibility("default")))
 void kwfex_wine_direct_source_offset_v1(void) {}
+__attribute__((visibility("default")))
+void kwfex_wine_direct_blend_offset_v1(void) {}
 #endif
 
 /* Direct records are supplied by Wine, but still validate the entire batch
@@ -274,10 +276,10 @@ static int kdf1_direct_records_valid(const kwfex_dibdrv_drv_req_v1 *records, uin
     {
         const kwfex_dibdrv_drv_req_v1 *r = records + i;
         int32_t dx = 0, dy = 0;
-        int offset_copy = 0;
+        int source_offset = 0;
         uint64_t span;
 #ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
-        offset_copy = r->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET;
+        source_offset = r->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET;
 #endif
         if (r->magic != KWFEX_DIBDRV_DRV_MAGIC || r->version != KWFEX_DIBDRV_DRV_VERSION ||
             (r->op != KWFEX_KDF_OP_BITBLT && r->op != KWFEX_KDF_OP_ALPHABLEND) ||
@@ -289,28 +291,30 @@ static int kdf1_direct_records_valid(const kwfex_dibdrv_drv_req_v1 *records, uin
         if (r->op == KWFEX_KDF_OP_BITBLT)
         {
             if (count != 1 || r->rop != 0x00cc0020u || r->const_alpha || r->alpha_fmt ||
-                (r->flags != 0 && r->flags != KWFEX_KDF_FLAG_SELF_COPY && !offset_copy)) return 0;
+                (r->flags != 0 && r->flags != KWFEX_KDF_FLAG_SELF_COPY && !source_offset)) return 0;
         }
-        else if (r->flags || r->rop || r->alpha_fmt > 1) return 0;
+        else if ((r->flags && !source_offset) || r->rop || r->alpha_fmt > 1) return 0;
 
-        if (r->flags == KWFEX_KDF_FLAG_SELF_COPY || offset_copy)
+        if (r->flags == KWFEX_KDF_FLAG_SELF_COPY || source_offset)
         {
-            if (!offset_copy && r->dst_va != r->src_va) return 0;
+            if (!source_offset && r->dst_va != r->src_va) return 0;
             memcpy(&dx, &r->reserved[0], sizeof(dx));
             memcpy(&dy, &r->reserved[1], sizeof(dy));
-            if ((offset_copy && !dx && !dy) || (int64_t)r->l + dx < 0 || (int64_t)r->t + dy < 0 ||
+            if ((source_offset && !dx && !dy) || (int64_t)r->l + dx < 0 || (int64_t)r->t + dy < 0 ||
                 (int64_t)r->r + dx > r->w || (int64_t)r->b + dy > r->h) return 0;
         }
-        for (unsigned int j = r->flags == KWFEX_KDF_FLAG_SELF_COPY || offset_copy ? 2 : 0; j < 13; ++j)
+        for (unsigned int j = r->flags == KWFEX_KDF_FLAG_SELF_COPY || source_offset ? 2 : 0; j < 13; ++j)
             if (r->reserved[j]) return 0;
         span = (uint64_t)(uint32_t)r->stride * (uint32_t)r->h;
         if (r->dst_va > UINT64_MAX - span || r->src_va > UINT64_MAX - span) return 0;
-        if (offset_copy && span > INT32_MAX) return 0;
+        if (source_offset && span > INT32_MAX) return 0;
         if (r->flags != KWFEX_KDF_FLAG_SELF_COPY &&
             !(r->dst_va + span <= r->src_va || r->src_va + span <= r->dst_va)) return 0;
         if (i && (r->op != first->op || r->dst_va != first->dst_va || r->src_va != first->src_va ||
                   r->w != first->w || r->h != first->h || r->stride != first->stride ||
-                  r->const_alpha != first->const_alpha || r->alpha_fmt != first->alpha_fmt)) return 0;
+                  r->const_alpha != first->const_alpha || r->alpha_fmt != first->alpha_fmt ||
+                  r->flags != first->flags || r->reserved[0] != first->reserved[0] ||
+                  r->reserved[1] != first->reserved[1])) return 0;
     }
     return 1;
 }

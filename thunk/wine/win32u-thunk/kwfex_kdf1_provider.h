@@ -21,7 +21,8 @@ static unsigned long long kwfex_kdf1_copies, kwfex_kdf1_self, kwfex_kdf1_blends;
 static unsigned long long kwfex_kdf1_pairs, kwfex_kdf1_errors;
 #ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
 static unsigned long long kwfex_kdf1_source_offset;
-static int kwfex_kdf1_has_source_offset;
+static unsigned long long kwfex_kdf1_blend_offset;
+static int kwfex_kdf1_has_source_offset, kwfex_kdf1_has_blend_offset;
 #endif
 
 static void kwfex_kdf1_init(void)
@@ -38,6 +39,7 @@ static void kwfex_kdf1_init(void)
     /* The Wine TU is shared by direct and replay providers. Only the direct
      * provider exports this capability. Older providers keep the old route. */
     kwfex_kdf1_has_source_offset = dlsym(handle, "kwfex_wine_direct_source_offset_v1") != NULL;
+    kwfex_kdf1_has_blend_offset = dlsym(handle, "kwfex_wine_direct_blend_offset_v1") != NULL;
 #endif
     __atomic_store_n(&kwfex_kdf1_enabled, 1, __ATOMIC_RELEASE);
     return;
@@ -62,6 +64,11 @@ static int kwfex_kdf1_source_offset_ready(void)
 {
     return kwfex_kdf1_ready() && kwfex_kdf1_has_source_offset;
 }
+
+static int kwfex_kdf1_blend_offset_ready(void)
+{
+    return kwfex_kdf1_ready() && kwfex_kdf1_has_blend_offset;
+}
 #endif
 
 /* Once ready, every nonzero result is a failure. The caller must not replay
@@ -85,6 +92,10 @@ static int32_t kwfex_kdf1_submit(const kwfex_dibdrv_drv_req_v1 *records, uint32_
         } else if (records[0].op == KWFEX_KDF_OP_ALPHABLEND) {
             __atomic_add_fetch(&kwfex_kdf1_blends, 1, __ATOMIC_RELAXED);
             if (count == 2) __atomic_add_fetch(&kwfex_kdf1_pairs, 1, __ATOMIC_RELAXED);
+#ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
+            if (records[0].flags == KWFEX_KDF_FLAG_SOURCE_OFFSET)
+                __atomic_add_fetch(&kwfex_kdf1_blend_offset, 1, __ATOMIC_RELAXED);
+#endif
         }
     }
     if (!records || !count || count > 256 ||
@@ -111,6 +122,8 @@ static void __attribute__((destructor)) kwfex_kdf1_dump(void)
 #ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
         unsigned long long offsets = __atomic_load_n(&kwfex_kdf1_source_offset, __ATOMIC_RELAXED);
         if (offsets) fprintf(stderr, "KDF1_SOURCE_OFFSET_COUNT=%llu\n", offsets);
+        offsets = __atomic_load_n(&kwfex_kdf1_blend_offset, __ATOMIC_RELAXED);
+        if (offsets) fprintf(stderr, "KDF1_BLEND_OFFSET_COUNT=%llu\n", offsets);
 #endif
     }
 }

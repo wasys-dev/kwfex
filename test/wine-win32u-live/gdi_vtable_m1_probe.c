@@ -233,15 +233,27 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     return 0;
 }
 
+/* Wine 11.0 BI_RGB blend_argb_constant_alpha, with AlphaFormat = 0. */
+static uint32_t blend_constant_128(uint32_t dst, uint32_t src) {
+    uint32_t result = 0;
+    for (unsigned int shift = 0; shift < 32; shift += 8) {
+        const uint32_t d = (dst >> shift) & 255u, s = (src >> shift) & 255u;
+        result |= ((s * 128u + d * 127u + 127u) / 255u) << shift;
+    }
+    return result;
+}
+
 /* Separate, untimed DIBs keep these checks out of the 14 benchmark cases.
  * Offsets are source minus destination, in pixels. */
 static int run_source_offset(void) {
-    enum { W = 64, H = 64, L = 8, T = 8, CW = 48, CH = 48 };
+    enum { W = 64, H = 64, L = 8, T = 8, CW = 48, CH = 48,
+           CL = 13, CT = 15, CR = 49, CB = 43 };
     static const int dx[2] = { 4, -4 }, dy[2] = { -4, 4 };
     uint32_t dst_before[W * H], src_before[W * H];
     uint32_t *dpx = NULL, *spx = NULL;
     HDC dst_dc = NULL, src_dc = NULL;
     HBITMAP dst_bmp = NULL, src_bmp = NULL;
+    HRGN clip = NULL;
     HGDIOBJ old_dst = NULL, old_src = NULL;
     int rc = 30;
     dst_dc = CreateCompatibleDC(NULL);
@@ -283,16 +295,62 @@ static int run_source_offset(void) {
             goto done;
         }
     }
+    printf("KDF1_SOURCE_OFFSET_PE_PASS count=2\n");
+    fflush(stdout);
+
+    /* One clip per blend exercises the real GDI clipping path. Pixels outside
+     * the clip, including the unpainted part of the requested rectangle, are
+     * byte-exact guards. Reseed for each direction to detect repeated blends. */
+    rc = 31;
+    clip = CreateRectRgn(CL, CT, CR, CB);
+    if (!clip || SelectClipRgn(dst_dc, clip) == ERROR) goto done;
+    {
+        const BLENDFUNCTION bf = { AC_SRC_OVER, 0, 128, 0 };
+        for (int direction = 0; direction < 2; ++direction) {
+            if (!GdiFlush()) goto done;
+            seed_patterns(dpx, spx, W, H);
+            for (int i = 0; i < W * H; ++i) spx[i] |= 0xff000000u;
+            memcpy(dst_before, dpx, sizeof(dst_before));
+            memcpy(src_before, spx, sizeof(src_before));
+            if (!AlphaBlend(dst_dc, L, T, CW, CH, src_dc, L + dx[direction], T + dy[direction],
+                            CW, CH, bf) || !GdiFlush()) goto done;
+            if (memcmp(spx, src_before, sizeof(src_before)) != 0) {
+                fprintf(stderr, "KDF1_BLEND_OFFSET_PE_FAIL source direction=%d\n", direction);
+                goto done;
+            }
+            int changed = 0;
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const int i = y * W + x;
+                    const int inside = x >= CL && x < CR && y >= CT && y < CB;
+                    const uint32_t expected = inside ? blend_constant_128(dst_before[i],
+                        src_before[(y + dy[direction]) * W + x + dx[direction]]) : dst_before[i];
+                    if (dpx[i] != expected) {
+                        fprintf(stderr, "KDF1_BLEND_OFFSET_PE_FAIL destination direction=%d x=%d y=%d\n",
+                                direction, x, y);
+                        goto done;
+                    }
+                    if (inside && dpx[i] != dst_before[i]) ++changed;
+                }
+            }
+            if (!changed) {
+                fprintf(stderr, "KDF1_BLEND_OFFSET_PE_FAIL unchanged direction=%d\n", direction);
+                goto done;
+            }
+        }
+    }
     rc = 0;
 done:
     GdiFlush();
+    if (dst_dc && clip) SelectClipRgn(dst_dc, NULL);
+    if (clip) DeleteObject(clip);
     if (old_dst && old_dst != HGDI_ERROR) SelectObject(dst_dc, old_dst);
     if (old_src && old_src != HGDI_ERROR) SelectObject(src_dc, old_src);
     if (dst_bmp) DeleteObject(dst_bmp);
     if (src_bmp) DeleteObject(src_bmp);
     if (dst_dc) DeleteDC(dst_dc);
     if (src_dc) DeleteDC(src_dc);
-    if (rc) fprintf(stderr, "KDF1_SOURCE_OFFSET_PE_FAIL\n");
+    if (rc) fprintf(stderr, "%s\n", rc == 31 ? "KDF1_BLEND_OFFSET_PE_FAIL" : "KDF1_SOURCE_OFFSET_PE_FAIL");
     return rc;
 }
 
@@ -318,7 +376,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--source-offset") == 0) {
             rc = run_source_offset();
             if (rc != 0) return rc;
-            printf("KDF1_SOURCE_OFFSET_PE_PASS count=2\n");
+            printf("KDF1_BLEND_OFFSET_PE_PASS count=2\n");
             fflush(stdout);
             break;
         }
