@@ -29,6 +29,7 @@ const z2GeVtableM1Dir = args.has("--z2-ge-vtable-m1-dir") ? resolve(args.get("--
 const z2CheckedBackingDir = args.has("--z2-checked-backing-dir") ? resolve(args.get("--z2-checked-backing-dir"))
 	: args.has("--z2-directional-dir") ? resolve(args.get("--z2-directional-dir")) : null;
 const z2UpProbeDir = args.has("--z2-up-probe-dir") ? resolve(args.get("--z2-up-probe-dir")) : null;
+const z2RepeatDir = args.has("--z2-repeat-dir") ? resolve(args.get("--z2-repeat-dir")) : null;
 const z2MultiOpDir = args.has("--z2-multiop-dir") ? resolve(args.get("--z2-multiop-dir")) : null;
 const z2MultiOpIntermediateDir = args.has("--z2-multiop-intermediate-dir") ? resolve(args.get("--z2-multiop-intermediate-dir")) : null;
 const z2MultiOpPhaseJsonPath = args.has("--z2-multiop-phase-json")
@@ -3386,6 +3387,91 @@ function parseZ2GeLiveVtableM1(root) {
 	};
 }
 
+// Optional repeat evidence is read from the guest outputs, never the producer report.
+function parseZ2RowRepeats(root) {
+	const require = (ok, message) => { if (!ok) throw new Error("Z2 repeats: " + message); };
+	const read = (file) => readText(findUniqueArtifactFile(root, file, "Z2 repeats"));
+	const json = (file) => JSON.parse(read(file));
+	const halt = (arm) => {
+		const e = json(arm + "-exit.json");
+		require(e.code === 0 && e.kind === "halt" && e.reason === "halt", arm + " halt");
+		return e;
+	};
+	const ops = ["vtable_solid_rects_32", "vtable_copy_rect_32_disjoint", "vtable_copy_rect_32_overlap",
+		"vtable_blend_rects_8888_sca220", "vtable_blend_rects_8888_af255", "vtable_blend_rects_8888_af200",
+		"vtable_blend_rects_8888_clipped_2rect"];
+	const keys = ops.flatMap(op => [64, 256].map(n => op + "/" + n + "x" + n));
+	const median = (a) => { const v = [...a].sort((x, y) => x - y), n = v.length; return (v[(n - 1) >> 1] + v[n >> 1]) / 2; };
+	const results = (arm) => {
+		const out = read(arm + "-stdout.txt"), map = new Map();
+		require(out.includes("Z2_VTABLE_M1_PROBE_PASS cases=14 iters=64"), arm + " pass");
+		for (const m of out.matchAll(/^Z2_VTABLE_M1_RESULT (\{.*\})$/gm)) {
+			const r = JSON.parse(m[1]), key = r.op + "/" + r.w + "x" + r.h;
+			require(keys.includes(key) && !map.has(key) && shaPattern.test(r.dst_sha256 ?? "") &&
+				r.warmup === 4 && r.rounds === 4 && r.round_iters === 16 && r.iters === 64 && r.ok_count === 64 &&
+				Array.isArray(r.samples) && r.samples.length === 4 && r.samples.every(x => Number.isFinite(x) && x > 0) &&
+				Number.isFinite(r.qpc_ms) && r.qpc_ms > 0 && Math.abs(4 * median(r.samples) - r.qpc_ms) <= 0.00031, arm + " record " + key);
+			map.set(key, r);
+		}
+		require(map.size === 14, arm + " incomplete");
+		return map;
+	};
+	const stockHalt = halt("v_stock"), stock = results("v_stock");
+	const slots = { solid_rects: 136, copy_rect_disjoint: 136, copy_rect_overlap: 272, blend_rects: 680 };
+	const arms = {};
+	for (const [label, arm, sha] of [["up", "v_m1_upstream_c1_up", Z2_UP_PROBE.upSource.sha256],
+		["rows", "v_m1_upstream_c1_rows", "b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23"]]) {
+		const exit = halt(arm), rounds = [], counters = [];
+		for (let i = 1; i <= 4; ++i) {
+			const stem = i === 1 ? arm : arm + "-repeat-" + i, records = results(stem), s = json(stem + "-stats.json");
+			const lines = read(stem + "-stderr.txt").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? [];
+			const counts = lines.map(l => l.match(/^Z2_VTABLE_M1_GUEST_COUNTERS accepted=(\d+) stock_x86=0 pre_accept_fb=0 post_accept_err=0\r?$/));
+			require(counts.length && counts.every(Boolean), stem + " guest fallback");
+			const accepted = Math.max(...counts.map(m => Number(m[1])));
+			require(accepted >= 1088 && s.moduleSha256 === sha && s.implementationClass === "llvm_auto_simd_upstream_primitives_c" &&
+				s.liveWineModeDAccepted === true && s.pageSliceStatsStatus === "observed" && s.x86FallbackCalls === 0 &&
+				s.preAcceptUnsupportedCalls === 0 && s.postAcceptFaultCalls === 0 && s.copyAccounting?.pixelStagingBytes === 0 &&
+				Object.entries(slots).every(([k, v]) => s.slotCommits?.[k] === v) &&
+				s.copyRectSizes?.["64x64"] === 68 && s.copyRectSizes?.["256x256"] === 68, stem + " stats");
+			for (const key of keys) require(records.get(key).dst_sha256 === stock.get(key).dst_sha256, stem + " pixels " + key);
+			rounds.push(records); counters.push({ round: i, accepted, slotCommits: s.slotCommits });
+		}
+		const startup = json(arm + "-startup-stats.json"), cow = json(arm + "-cow-stats.json"), log = read(arm + "-cow-probe.log");
+		const trace = cow.faultTrace ?? [], f = trace.findIndex(e => e.event === "multi_rect_preflight_fault"), fault = trace[f];
+		const c = trace.findIndex((e, i) => i > f && e.event === "same_rip_restart_commit" && e.cpuPtr === fault?.cpuPtr &&
+			e.reqVa === fault?.reqVa && e.op === fault?.op && e.numRects === fault?.numRects);
+		require(/^code=0\r?\nZ2_LIVE_VTABLE_M1_COW_FORK_PASS=1 multi_rect_single_blend=1 parent_intact=1\r?$/m.test(log) &&
+			startup.moduleSha256 === sha && cow.moduleSha256 === sha && cow.hostOverhead?.writeProbeCalls > 0 &&
+			cow.x86FallbackCalls === 0 && cow.preAcceptUnsupportedCalls === 0 && cow.postAcceptFaultCalls === 0 &&
+			cow.pageFaultUnwinds >= 4 && cow.sameRipRestarts >= 4 && cow.multiRectPreflightFaults === 1 &&
+			f >= 0 && fault?.faultRect === 1 && fault.numRects === 2 && c > f, arm + " COW");
+		arms[label] = { exit, sha, rounds, counters, cow: { faultIdx: f, commitIdx: c } };
+	}
+	const rows = keys.map(key => {
+		const [op, size] = key.split("/");
+		const summarize = (arm) => {
+			const rounds = arm.rounds.map(m => ({ qpcMs: m.get(key).qpc_ms, samplesMs: m.get(key).samples }));
+			const samples = rounds.slice(1).flatMap(r => r.samplesMs);
+			return { rounds, postFirstSampleCount: samples.length, postFirstBatchMedianMs: median(samples), postFirstQpcMs: 4 * median(samples) };
+		};
+		const up = summarize(arms.up), optimized = summarize(arms.rows);
+		const perRound = up.rounds.map((r, i) => ({ round: i + 1, speedup: r.qpcMs / optimized.rounds[i].qpcMs }));
+		return { op, size, actualCopySize: op.includes("copy_rect_overlap") ? (size === "64x64" ? "60x60" : "252x252") : op.includes("copy_rect_disjoint") ? size : null,
+			sha256: stock.get(key).dst_sha256, up, rows: optimized, perRound, coldSpeedup: perRound[0].speedup,
+			postFirstSpeedup: up.postFirstQpcMs / optimized.postFirstQpcMs };
+	});
+	const copyRelative = ["64x64", "256x256"].map(size => {
+		const find = kind => rows.find(r => r.op === "vtable_copy_rect_32_" + kind && r.size === size);
+		const disjoint = find("disjoint"), overlap = find("overlap");
+		return { size, overlapActualSize: overlap.actualCopySize, coldOverlapOverDisjoint: overlap.coldSpeedup / disjoint.coldSpeedup,
+			postFirstOverlapOverDisjoint: overlap.postFirstSpeedup / disjoint.postFirstSpeedup };
+	});
+	return { status: "verified", scope: "One VM per arm; each invocation starts a new Wine process and stops wineserver. First means first measured PE after init, not a cold VM guarantee. Post-first pools 12 timed batches across three invocations, not one warmed process. Speedup = UP / rows.",
+		vmHalts: { stock: stockHalt, up: arms.up.exit, rows: arms.rows.exit },
+		arms: Object.fromEntries(Object.entries(arms).map(([k, a]) => [k, { moduleSha256: a.sha, counters: a.counters, cow: a.cow }])),
+		rows, copyRelative, slowdowns: rows.filter(r => r.coldSpeedup < 1 || r.postFirstSpeedup < 1 || r.perRound.some(p => p.speedup < 1)) };
+}
+
 function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checkedBacking = false, upProbe = false } = {}) {
 	if (upProbe && (!checkedBacking || pinnedArtifact.artifactId === Z2_CHECKED_BACKING.artifactId ||
 		pinnedArtifact.artifactSha256 === Z2_CHECKED_BACKING.artifactSha256 || pinnedArtifact.commit === Z2_CHECKED_BACKING.commit ||
@@ -6354,6 +6440,7 @@ for (const row of z2CheckedBacking.rows) {
 		control: row.upstreamC1QpcMs, checkedBacking: row.checkedBackingQpcMs, speedup: row.checkedBackingSpeedupVsControl }));
 }
 const z2UpProbe = parseZ2LiveVtableM1(z2UpProbeDir, Z2_UP_PROBE, { checkedBacking: true, upProbe: true });
+const z2RowRepeats = z2RepeatDir ? parseZ2RowRepeats(z2RepeatDir) : null;
 for (const row of z2UpProbe.rows) {
 	console.log("WINE_UP_QPC " + JSON.stringify({ op: row.op, size: row.size, checkedBacking: row.checkedBackingQpcMs,
 		up: row.upQpcMs, speedup: row.upSpeedupVsCheckedBacking, slower: row.upSlowerThanCheckedBacking }));
@@ -6450,6 +6537,7 @@ const report = {
 	z2LiveVtableC1,
 	z2CheckedBacking,
 	z2UpProbe,
+	z2RowRepeats,
 	z2GeLiveVtableM1,
 	z2WineMultiOp,
 	z2WineMultiOpIntermediate,

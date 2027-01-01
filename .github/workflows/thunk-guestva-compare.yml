@@ -80,6 +80,10 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/jobs/164506072517" \
             --jq 'select(.run_id == 53124112539 and .run_attempt == 1 and .head_sha == "31173cf7ab88610cb9273021af8331629428e78e" and .name == "live-wine-vtable-m1" and .conclusion == "success") | .id' \
             | grep -Fx '164506072517'
+          download_pinned "53138143870" "18402280071" "wine-win32u-live-vtable-m1-9cfd8a0e7c73ee01ad889b4e2b8211b86a14544a" "sha256:0dd7c4b3fcb3712f4cf835d5f21b472031692343ffa6a147dc30ebac76d7c945" "$RUNNER_TEMP/guestva-pinned-wine-repeats"
+          gh api "/repos/wasys-dev/kwfex/actions/jobs/164549741082" \
+            --jq 'select(.run_id == 53138143870 and .run_attempt == 1 and .head_sha == "61e0a2d6c183bc184c6aa650ecaf87f6ceaf3769" and .name == "live-wine-vtable-m1" and .conclusion == "success") | .id' \
+            | grep -Fx '164549741082'
           # Keep the demand-paging run separate from the older single-glyph baseline.
           gh api "/repos/wasys-dev/kwfex/actions/jobs/164505125038" \
             --jq 'select(.run_id == 53123898144 and .head_sha == "e582364065664cd8145f1816f95d8b0781f78e2e" and .name == "live-c-d" and .conclusion == "success") | .id' \
@@ -575,6 +579,7 @@ jobs:
             --z2-vtable-m1-dir "$Z2_VTABLE_M1_PATH" \
             --z2-vtable-c1-dir "$RUNNER_TEMP/guestva-pinned-z2-vtable-c1" \
             --z2-checked-backing-dir "$RUNNER_TEMP/guestva-pinned-checked-backing" \
+            --z2-repeat-dir "$RUNNER_TEMP/guestva-pinned-wine-repeats" \
             --z2-up-probe-dir "$RUNNER_TEMP/guestva-pinned-up-probe" \
             --z2-ge-vtable-m1-dir "$RUNNER_TEMP/guestva-pinned-ge-vtable-m1" \
             --z2-multiop-dir "$RUNNER_TEMP/guestva-pinned-z2-multiop" \
