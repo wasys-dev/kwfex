@@ -71,7 +71,8 @@ const h = active[0].counters;
 for (const key of ['libraryCreates', 'libraryReleases', 'unloadedViews', 'outlineChars', 'outlineGlyphs',
   'outlineBitmaps', 'outlineBitmapBytes', 'outlineStagedReadBytes', 'renderedChars', 'renderedGlyphs',
   'slotRenders', 'residentInstanceCreates', 'residentInstanceReuses', 'completed', 'rejected',
-  'restartAttempts', 'resumedAttempts', 'requestBytes', 'libraryErrors'])
+  'restartAttempts', 'resumedAttempts', 'requestBytes', 'libraryErrors', 'scopedResidents',
+  'scopedAddressSpaces', 'shutdownFaces', 'shutdownLibraries', 'shutdownFailures'])
   assert(Number.isSafeInteger(h[key]) && h[key] >= 0, 'missing or invalid ' + key);
 assert(h.libraryCreates > 0 && h.libraryReleases <= h.libraryCreates && h.unloadedViews > 0,
   'invalid FreeType lifecycle');
@@ -79,7 +80,9 @@ assert(openFaces <= h.unloadedViews, 'more open faces than published views');
 assert(h.outlineChars + h.outlineGlyphs >= thunk.image.glyphs && h.outlineBitmaps >= thunk.image.glyphs &&
   h.outlineBitmapBytes > 0 && h.outlineStagedReadBytes > 0, 'missing outline load or bitmap');
 assert.deepEqual([h.renderedChars, h.renderedGlyphs, h.slotRenders], [0, 0, 0], 'unexpected render fallback');
-assert.equal(h.residentInstanceCreates, 1, 'resident FreeType instance');
+assert.equal(h.scopedResidents, h.residentInstanceCreates, 'process scoped residents');
+assert(h.residentInstanceCreates >= h.scopedAddressSpaces && h.scopedAddressSpaces >= 1,
+  'invalid process scoped address spaces');
 assert(h.residentInstanceReuses > 0, 'resident FreeType reuse');
 assert.equal(h.rejected, h.restartAttempts, 'rejected operations');
 assert.equal(h.restartAttempts, h.resumedAttempts, 'unresumed faults');
@@ -87,13 +90,21 @@ assert.equal(h.completed + h.rejected, h.dispatches, 'dispatch accounting');
 assert.equal(h.requestBytes, h.dispatches * 128, 'request accounting');
 
 const openLibraries = h.libraryCreates - h.libraryReleases;
-const reclaimed = openFaces === 0 && openLibraries === 0;
+// OPEN_FACES is measured before VM shutdown. Releases above are only the
+// Linux client's explicit releases; VM teardown must account for the rest.
+const preShutdownClean = openFaces === 0 && openLibraries === 0;
+assert.equal(h.shutdownFaces, openFaces, 'VM shutdown must release all remaining faces');
+assert.equal(h.shutdownLibraries, openLibraries, 'VM shutdown must release all remaining libraries');
+assert.equal(h.shutdownFailures, 0, 'VM shutdown failures');
 console.log(JSON.stringify({ scope: 'Wine FreeType DSO', parity: true, image: thunk.image,
-  resources: { reclaimed, openFaces, openLibraries },
+  resources: {
+    preShutdown: { clean: preShutdownClean, openFaces, openLibraries },
+    vmShutdown: { facesReleased: h.shutdownFaces, librariesReleased: h.shutdownLibraries,
+      failures: h.shutdownFailures, remainingFaces: openFaces - h.shutdownFaces,
+      remainingLibraries: openLibraries - h.shutdownLibraries },
+  },
   host: { moduleSha256: active[0].module, active: 1, idle: idle.length, dispatches: h.dispatches,
+    scopedResidents: h.scopedResidents, scopedAddressSpaces: h.scopedAddressSpaces,
     outlineLoads: h.outlineChars + h.outlineGlyphs, outlineBitmaps: h.outlineBitmaps,
     outlineBitmapBytes: h.outlineBitmapBytes, libraryErrors: h.libraryErrors,
     resumedFaults: h.resumedAttempts } }));
-// Pixel parity is useful evidence even if the process exited with live faces
-// or libraries. Do not return a full pass while tracked resources remain.
-if (!reclaimed) process.exitCode = 1;

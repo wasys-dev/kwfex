@@ -406,10 +406,12 @@ const genericMitCounters = {
   wasmExecNs: 0n,
   dispatchWallNs: 0n,
 };
-// The benchmark runs a single serialized client. A Linux retry has to
-// return to the same request, including its complete wire representation.
-let pendingFtRestart;
 const m2FreeTypeCounters = {
+  scopedResidents: 0,
+  scopedAddressSpaces: 0,
+  shutdownFaces: 0,
+  shutdownLibraries: 0,
+  shutdownFailures: 0,
   restartAttempts: 0,
   resumedAttempts: 0,
   dispatches: 0,
@@ -466,10 +468,12 @@ const m2FreeTypeCounters = {
   kernelResolverFaults: 0,
   codePageGuardRejects: 0,
 };
-let m2FreeTypeResidentInstance = null;
-// Successful op 2 publishes the handle and face VA in separate output slots.
-// Keep their association for op 6, whose request arena may still be a probe VA.
-const m2FreeTypeFaces = new Map();
+// Wine loads the same DSO in multiple processes on the same UP CPU. Both
+// numeric handles and guest VA ranges can coincide in those processes.
+const ftScoped = process.env.KWFEX_FT_SCOPED === '1';
+const ftResidents = new Map();
+const ftRoots = new Set();
+const ftRejections = new Map();
 const m2Bench = process.env.KWFEX_M2_BENCH_ONLY === "1";
 const dispatchKeys = new Map();
 const firstSuccessfulKeyByOp = new Map();
@@ -1239,7 +1243,7 @@ function makeM2FreeTypeImports(entry) {
   };
 }
 
-function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
+function m2FreeTypeBodyForDispatch(kernel, memory, cpu, cookie) {
   assert.ok(m2FreeTypeModule && m2FreeTypeDispatchApi,
     'M2 FreeType KFT1 module is not configured');
   // submit(s: c.St) passes &s, a borrowed stack address that can differ
@@ -1248,8 +1252,21 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
   const cpuBase = queryTlbBase(kernel, cpu, 'read') - BigInt(active.layout.tlb_r_offset);
   assert.ok(cpuBase > 0n && cpuBase + BigInt(active.layout.cpu_bytes) <= BigInt(memory.buffer.byteLength));
   assert.equal(queryTlbBase(kernel, cpu, 'write'), cpuBase + BigInt(active.layout.tlb_w_offset));
-  if (m2FreeTypeResidentInstance) {
-    const entry = m2FreeTypeResidentInstance;
+  let key = 'single';
+  if (ftScoped) {
+    assert.equal(profile, 'up64');
+    assert.notEqual(cookie, 0n, 'Wine DSO did not supply its lifetime cookie');
+    // Pinned kw_emu ABI 10: kw_cpu starts with u64 phys_base, u64 pgd.
+    // The kernel supplies the address-space identity. The DSO nonce only
+    // disambiguates reloads and recycled roots, it grants no MM access.
+    const pgd = new DataView(memory.buffer).getBigUint64(Number(cpuBase) + 8, true);
+    assert.notEqual(pgd, 0n, 'missing Wine page-table root');
+    key = pgd.toString(16) + '/' + cookie.toString(16);
+    ftRoots.add(pgd);
+    m2FreeTypeCounters.scopedAddressSpaces = ftRoots.size;
+  }
+  if (ftResidents.has(key)) {
+    const entry = ftResidents.get(key);
     assert.strictEqual(entry.kernel, kernel,
       'M2 FreeType resident library cannot move between kernel instances');
     assert.strictEqual(entry.memory, memory,
@@ -1269,8 +1286,10 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     return entry;
   }
 
+  assert(ftResidents.size < 16, 'Wine resident DSO limit reached');
   const entry = {
     kernel, memory, cpuBase,
+    faces: new Map(), pendingRestart: null, growthPages: 0, libraries: 0,
     backingBuffer: memory.buffer,
     moduleSha256: m2FreeTypeModuleSha256,
     body: null,
@@ -1304,7 +1323,8 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
   entry.privateMemory = body.exports.memory;
   entry.initialBytes = entry.privateMemory.buffer.byteLength;
   entry.dispatcher = m2FreeTypeDispatchApi.createFtLiveDispatch(body.exports);
-  m2FreeTypeResidentInstance = entry;
+  ftResidents.set(key, entry);
+  if (ftScoped) m2FreeTypeCounters.scopedResidents++;
   m2FreeTypeCounters.residentInstanceCreates++;
   return entry;
 }
@@ -1330,7 +1350,6 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     assert.ok(activeM2StagePointer(1048576) <= BigInt(memory.buffer.byteLength),
       'M2 FreeType kernel stage does not cover the bounded font read');
     kernelExport('kwfex_gva_reset_v1', [cpu]);
-    const entry = m2FreeTypeBodyForDispatch(kernel, memory, cpu);
     const requestVa = address(requestVaValue);
     if (m2CopyGuestToStage(requestVa, 128) !== 0)
       return packed(active.m2RawError || 1, 0);
@@ -1338,10 +1357,14 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       'M2 FreeType KFT1 request staging index');
     const request = Buffer.from(new Uint8Array(memory.buffer, stageOffset, 128));
     const requestView = new DataView(request.buffer, request.byteOffset, request.byteLength);
+    const cookie = ftScoped ? requestView.getBigUint64(120, true) : 0n;
+    if (ftScoped) requestView.setBigUint64(120, 0n, true);
+    const entry = m2FreeTypeBodyForDispatch(kernel, memory, cpu, cookie);
+    const m2FreeTypeFaces = entry.faces;
     const statusOut = requestView.getBigUint64(112, true);
     const parsed = m2FreeTypeDispatchApi.parseKft1Request(request);
-    if (m2Bench && pendingFtRestart) {
-      const p = pendingFtRestart;
+    if (m2Bench && entry.pendingRestart) {
+      const p = entry.pendingRestart;
       assert(p.cpuBase === entry.cpuBase && p.kernel === kernel && p.requestVa === requestVa &&
         p.args === active.m2PackedArgsVa && p.request.equals(request),
         'Linux resumed a different FreeType request after a fault');
@@ -1416,9 +1439,10 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const result = statusCheck !== 0 ? { accepted: false, status: statusCheck } :
       entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
     const grownPages = (entry.privateMemory.buffer.byteLength - entry.initialBytes) / 65536;
-    assert.ok(Number.isInteger(grownPages) && grownPages >= m2FreeTypeCounters.privateGrowthPages &&
+    assert.ok(Number.isInteger(grownPages) && grownPages >= entry.growthPages &&
       grownPages <= 64, 'M2 FreeType exceeded its bounded private heap growth');
-    m2FreeTypeCounters.privateGrowthPages = grownPages;
+    m2FreeTypeCounters.privateGrowthPages += grownPages - entry.growthPages;
+    entry.growthPages = grownPages;
     let status = result.status | 0;
     if (active.m2RawError !== 0)
       status = active.m2RawError;
@@ -1486,13 +1510,13 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     if (m2Bench && requiredPageFault) {
       assert(parsed.ok && status !== 0 && active.m2FaultSpan && active.m2RawError !== 0,
         'unattributed FreeType page fault');
-      pendingFtRestart ??= { cpuBase: entry.cpuBase, kernel, requestVa, args: active.m2PackedArgsVa, request, attempts: 0 };
-      pendingFtRestart.attempts++;
+      entry.pendingRestart ??= { cpuBase: entry.cpuBase, kernel, requestVa, args: active.m2PackedArgsVa, request, attempts: 0 };
+      entry.pendingRestart.attempts++;
       m2FreeTypeCounters.restartAttempts++;
-    } else if (m2Bench && pendingFtRestart) {
+    } else if (m2Bench && entry.pendingRestart) {
       assert.equal(status, 0, 'faulted FreeType operation did not resume successfully');
-      m2FreeTypeCounters.resumedAttempts += pendingFtRestart.attempts;
-      pendingFtRestart = undefined;
+      m2FreeTypeCounters.resumedAttempts += entry.pendingRestart.attempts;
+      entry.pendingRestart = null;
     }
     if (status === 0 && openError) {
       m2FreeTypeCounters.faceOpenErrors++;
@@ -1511,8 +1535,21 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       if (indexedFace) m2FreeTypeCounters.indexedFaceOpens++;
     }
     if (status === 0 && doneHandle !== null) m2FreeTypeFaces.delete(doneHandle);
-    if (status === 0 && parsed.ok && parsed.op === 1) m2FreeTypeCounters.libraryCreates++;
-    if (status === 0 && parsed.ok && parsed.op === 11) m2FreeTypeCounters.libraryReleases++;
+    if (status === 0 && parsed.ok && parsed.op === 1) {
+      entry.libraries++;
+      m2FreeTypeCounters.libraryCreates++;
+    }
+    if (status === 0 && parsed.ok && parsed.op === 11) {
+      assert(entry.libraries > 0, 'released a FreeType library outside its DSO');
+      entry.libraries--;
+      m2FreeTypeCounters.libraryReleases++;
+    }
+    if (ftScoped && status !== 0 && !requiredPageFault) {
+      const reason = [parsed.op, status, active.m2RawError, entry.faces.size,
+        parsed.ok ? 'parsed' : parsed.reason].join('/');
+      if (ftRejections.has(reason) || ftRejections.size < 32)
+        ftRejections.set(reason, (ftRejections.get(reason) ?? 0) + 1);
+    }
     if (setter && status === 0) {
       setter[parsed.op === 15 ? 6 : 7]++;
       assert.deepEqual(setter.map((_, i) => entry.body.exports.m2r_glyph_call_count(i)), setter,
@@ -3569,9 +3606,32 @@ process.on('exit', () => {
     `KWFEX_INLINE_HOST_SUMMARY mode=${mode} profile=${profile} module_sha256=${moduleSha256} ${JSON.stringify(report)}\n`);
   process.stderr.write(
     `KWFEX_INLINE_DISPATCH_TRACE mode=${mode} profile=${profile} events=${JSON.stringify(dispatchEvents)}\n`);
-  if (m2FreeTypeModule)
-    if (m2Bench) process.stderr.write(`KWFEX_M2_BENCH_OPEN_FACES=${m2FreeTypeFaces.size}\n`);
+  if (m2FreeTypeModule) {
+    let open = 0;
+    for (const entry of ftResidents.values()) {
+      open += entry.faces.size;
+      if (!ftScoped) continue;
+      // The worker has stopped. Never write into an exited process here.
+      // Keep normal guest closes separate from private shutdown cleanup.
+      try {
+        const counts = entry.body.exports.m2r_dispose_private();
+        assert(counts >= 0 && !entry.pendingRestart);
+        assert.equal(counts & 65535, entry.faces.size);
+        assert.equal(counts >>> 16, entry.libraries);
+        assert.equal(entry.body.exports.m2r_priv_bytes_live(), 0, 'FreeType private heap still live');
+        assert.equal(entry.body.exports.m2r_lmm_arena_used(), 0, 'FreeType arena references still live');
+        m2FreeTypeCounters.shutdownFaces += counts & 65535;
+        m2FreeTypeCounters.shutdownLibraries += counts >>> 16;
+      } catch (err) {
+        m2FreeTypeCounters.shutdownFailures++;
+        process.stderr.write(`KWFEX_FT_SHUTDOWN_ERROR ${err.message}\n`);
+      }
+    }
+    if (ftRejections.size)
+      process.stderr.write(`KWFEX_FT_REJECTIONS ${JSON.stringify(Object.fromEntries(ftRejections))}\n`);
+    if (m2Bench) process.stderr.write(`KWFEX_M2_BENCH_OPEN_FACES=${open}\n`);
     process.stderr.write(`KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=${m2FreeTypeModuleSha256} ${JSON.stringify(serialize(m2FreeTypeCounters))} codeFlagDirectWriteViolations=${stats.codeFlagDirectWriteViolations}\n`);
+  }
   if (quietTimingEnabled)
     process.stderr.write(`KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=${mode} profile=${profile} ${JSON.stringify(serialize(quietTimingProof))}\n`);
 });

@@ -74,14 +74,22 @@ const vm = await createKernel({
 /* Bound diagnostic storage while scanning complete lines for the PE markers.
  * Keep the end of each stream, where Wine reports failures and loader proof. */
 function capture() {
-  const limit = 1024 * 1024, markers = [], timings = [];
-  let head = "", tail = "", size = 0, pending = "", dropping = false;
+  const limit = 1024 * 1024, markers = [], timings = [], stages = [], fontErrors = [];
+  let head = "", tail = "", size = 0, pending = "", dropping = false, dsoError = false;
   function record(line) {
     line = line.replace(/\r$/, "");
     const dest = line.startsWith("KWFEX_WINE_FONT_PE") ? markers :
       timing && line.startsWith("KWFEX_WINE_GDI_TIMING") ? timings : null;
     // Two entries suffice to detect duplicates without unbounded storage.
     if (dest && dest.length < 2) dest.push(line);
+    const diagnostic = line.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "?").slice(0, 512);
+    const remember = (list) => { list.push(diagnostic); if (list.length > 8) list.shift(); };
+    if (/KWFEX_M2_FREETYPE_(?:SCOPE_ERROR|UNLOAD_ERROR|TRANSFORM_ERROR|FAIL)/.test(line)) {
+      dsoError = true;
+      remember(stages);
+    } else if (/KWFEX_WINE_(?:FONT_PE_ERROR|GDI_TIMING_ERROR)/.test(diagnostic)) remember(stages);
+    else if (/(?:^|:)err:font:|warn:font:.*(?:fail|cannot|could not|not found|missing|invalid)|wine:.*(?:font|freetype)|Wine cannot find.*FreeType|KWFEX_WINE_FONT_DSO_NOT_LOADED|KWFEX_M2_FREETYPE_(?:FAIL|\w*ERROR)/i.test(diagnostic))
+      remember(fontErrors);
   }
   function add(s) {
     size += s.length;
@@ -109,7 +117,8 @@ function capture() {
   function log() {
     return size <= limit ? head : head + "\n[... output truncated; total characters=" + size + " ...]\n" + tail;
   }
-  return { add, finish, log, markers, timings, tail: () => tail };
+  return { add, finish, log, markers, timings, stages, fontErrors, tail: () => tail,
+    get dsoError() { return dsoError; } };
 }
 const consoleLog = capture();
 vm.onOutput((b) => consoleLog.add(Buffer.from(b).toString("latin1")));
@@ -168,7 +177,7 @@ try {
     "if [ -d \"$HOME/.kw-wine/wow64\" ] && [ ! -e \"$WINEPREFIX\" ]; then cp -a \"$HOME/.kw-wine/wow64\" \"$WINEPREFIX\"; fi",
     /* Scope the loader settings to Wine. The loader trace proves the chosen
      * DSO was actually loaded, rather than silently using a system copy. */
-    "if env LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=" +
+    "if env KWFEX_FT_SCOPED=1 LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=" +
       (timing ? "-all" : "+font") + " wine /mnt/ft/font_probe.exe" +
       (timing ? " --bench" : "") + "; then rc=0; else rc=$?; fi",
     "wineserver -k >/dev/null 2>&1 || true",
@@ -183,28 +192,40 @@ try {
   ].join("\n"), "user", timeout);
   saveCmd("wine", result);
   if (timing) writeFileSync(join(out, arm + "-wine-stderr-tail.log"), result.stderr.tail());
+  function fail(message) {
+    const diagnostic = [
+      message,
+      "GDI failure stages: " + (result.stderr.stages.join("\n") || "(none reported)"),
+      "Recent Wine font errors: " + (result.stderr.fontErrors.join("\n") || "(none reported)"),
+    ].join("\n");
+    writeFileSync(join(out, arm + "-wine-failure.log"), diagnostic + "\n");
+    throw new Error(diagnostic);
+  }
+  if (result.stderr.dsoError) fail("Wine FreeType DSO reported a runtime error");
   if (result.code !== 0 || !result.stderr.tail().includes("KWFEX_WINE_FONT_DSO_LOADED"))
-    throw new Error("Wine font probe failed: code=" + result.code + "\n" + result.stderr.tail().slice(-8192));
+    fail("Wine font probe failed: code=" + result.code);
   if (result.stdout.markers.length !== 1 || result.stderr.markers.length)
-    throw new Error("expected one stdout PE marker; got stdout=" + result.stdout.markers.length +
-      " stderr=" + result.stderr.markers.length + "\n" + result.stdout.tail().slice(-8192));
+    fail("expected one stdout PE marker; got stdout=" + result.stdout.markers.length +
+      " stderr=" + result.stderr.markers.length);
   const line = result.stdout.markers[0];
   const match = /^KWFEX_WINE_FONT_PE\s+(\{.*\})\s*$/.exec(line);
-  if (!match) throw new Error("malformed PE marker: " + line);
-  const json = JSON.parse(match[1]);
+  if (!match) fail("malformed PE marker: " + line.slice(0, 512));
+  let json;
+  try { json = JSON.parse(match[1]); } catch { fail("invalid PE JSON"); }
   if (!json || typeof json !== "object" || Array.isArray(json) || !Object.keys(json).length)
-    throw new Error("empty or invalid PE result");
+    fail("empty or invalid PE result");
   let timingLine;
   if (timing) {
     if (result.stdout.timings.length !== 1 || result.stderr.timings.length)
-      throw new Error("expected one stdout GDI timing marker; got stdout=" + result.stdout.timings.length +
-        " stderr=" + result.stderr.timings.length + "\n" + result.stderr.tail().slice(-8192));
+      fail("expected one stdout GDI timing marker; got stdout=" + result.stdout.timings.length +
+        " stderr=" + result.stderr.timings.length);
     timingLine = result.stdout.timings[0];
     const timingMatch = /^KWFEX_WINE_GDI_TIMING\s+(\{.*\})\s*$/.exec(timingLine);
-    if (!timingMatch) throw new Error("malformed GDI timing marker: " + timingLine);
-    const timingJson = JSON.parse(timingMatch[1]);
+    if (!timingMatch) fail("malformed GDI timing marker: " + timingLine.slice(0, 512));
+    let timingJson;
+    try { timingJson = JSON.parse(timingMatch[1]); } catch { fail("invalid GDI timing JSON"); }
     if (!timingJson || typeof timingJson !== "object" || Array.isArray(timingJson) || !Object.keys(timingJson).length)
-      throw new Error("empty or invalid GDI timing result");
+      fail("empty or invalid GDI timing result");
   }
   console.log(line);
   if (timingLine) console.log(timingLine);

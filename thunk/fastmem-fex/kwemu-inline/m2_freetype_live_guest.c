@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <linux/reboot.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,11 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef M2_FT_DSO_UNLOAD
+#include <sched.h>
+#include <stdatomic.h>
+#include <sys/random.h>
+#endif
 
 #ifdef M2_FT_FILE_CLIENT
 extern void m2_ft_file_release(FT_Face face);
@@ -171,6 +177,8 @@ struct __attribute__((packed)) m2_bitmap_meta_v1 {
 
 _Static_assert(sizeof(struct m2_freetype_req_v1) == 128,
 	       "KFT1 request size");
+_Static_assert(offsetof(struct m2_freetype_req_v1, reserved1) == 120,
+	       "KFT1 scope cookie @ 120");
 _Static_assert(sizeof(struct m2_new_face_args_v1) == 32,
 	       "FreeType packed new-face arguments");
 _Static_assert(sizeof(struct m2_face_min_v1) == 24,
@@ -179,6 +187,67 @@ _Static_assert(offsetof(struct m2_new_face_ret_v1, epoch) == 16,
 	       "FreeType retained-font epoch @ 16");
 _Static_assert(sizeof(struct m2_bitmap_meta_v1) == 40,
 	       "FreeType rendered bitmap metadata");
+
+#ifdef M2_FT_DSO_UNLOAD
+/* A DSO has one scope per load. After fork the child gets a new scope
+ * before its first transport; inherited libraries remain owned by the parent.
+ * Publish the cookie before the PID, including when several child threads
+ * first enter the transport concurrently. */
+static int m2_ft_scoped_enabled;
+static _Atomic pid_t m2_ft_cookie_pid;
+static _Atomic uint64_t m2_ft_cookie;
+
+static uint64_t m2_ft_scope_cookie(void)
+{
+	const pid_t pid = getpid();
+	pid_t state = atomic_load_explicit(&m2_ft_cookie_pid, memory_order_acquire);
+	for (;;) {
+		if (state == pid)
+			return atomic_load_explicit(&m2_ft_cookie, memory_order_relaxed);
+		if (state == -pid) {
+			sched_yield();
+			state = atomic_load_explicit(&m2_ft_cookie_pid, memory_order_acquire);
+			continue;
+		}
+		if (!atomic_compare_exchange_weak_explicit(&m2_ft_cookie_pid, &state, -pid,
+				memory_order_acq_rel, memory_order_acquire))
+			continue;
+
+		const uint64_t previous = atomic_load_explicit(&m2_ft_cookie, memory_order_relaxed);
+		uint64_t cookie = 0;
+		size_t filled = 0;
+		int error = 0;
+		while (filled < sizeof(cookie)) {
+			ssize_t n = getrandom((unsigned char *)&cookie + filled, sizeof(cookie) - filled, 0);
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0) {
+				error = n < 0 ? errno : EIO;
+				break;
+			}
+			filled += (size_t)n;
+		}
+		/* Never reuse the inherited scope, even if random bytes collide. */
+		if ((!cookie || cookie == previous) && !error)
+			error = EIO;
+		if (error) {
+			cookie = 0;
+			fprintf(stderr, "KWFEX_M2_FREETYPE_SCOPE_ERROR pid=%ld errno=%d\n", (long)pid, error);
+		}
+		atomic_store_explicit(&m2_ft_cookie, cookie, memory_order_relaxed);
+		atomic_store_explicit(&m2_ft_cookie_pid, pid, memory_order_release);
+		return cookie;
+	}
+}
+
+__attribute__((constructor)) static void m2_ft_scope_init(void)
+{
+	const char *mode = getenv("KWFEX_FT_SCOPED");
+	m2_ft_scoped_enabled = mode && !strcmp(mode, "1");
+	if (m2_ft_scoped_enabled)
+		(void)m2_ft_scope_cookie();
+}
+#endif
 
 #ifdef M2_FT_FILE_CLIENT
 /* Compare spans without forming an overflowing end address. */
@@ -191,6 +260,14 @@ static int sfnt_spans_overlap(uintptr_t a, uint64_t an, uintptr_t b, uint64_t bn
 static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 			     uint64_t packed_args_va)
 {
+	request->reserved1 = 0;
+#ifdef M2_FT_DSO_UNLOAD
+	if (m2_ft_scoped_enabled) {
+		request->reserved1 = m2_ft_scope_cookie();
+		if (!request->reserved1)
+			return UINT32_MAX;
+	}
+#endif
 	struct kwfex_ft_call_v1 envelope = {0};
 	struct kwfex_ft_copy_args_v1 args = {0};
 #ifdef M2_FT_FILE_CLIENT
@@ -609,6 +686,10 @@ struct m2_x86_transport {
 	uint32_t last_status;
 };
 
+#ifdef M2_FT_DSO_UNLOAD
+static int m2_ft_context_owned(const struct m2_x86_transport *ctx);
+#endif
+
 #ifdef M2_FT_FILE_CLIENT
 static int valid_charmap_identity(const struct m2_x86_transport *ctx);
 
@@ -764,6 +845,10 @@ static FT_Error m2_x86_transport_kerning(void *opaque, FT_Face face,
 					 FT_UInt mode, FT_Vector *kerning)
 {
 	struct m2_x86_transport *ctx = opaque;
+#ifdef M2_FT_DSO_UNLOAD
+	if (!m2_ft_context_owned(ctx))
+		return FT_Err_Invalid_Face_Handle;
+#endif
 	if (!kerning || face != ctx->face || face->glyph != ctx->slot ||
 	    face->size != ctx->size || !valid_published_size(ctx->arena_va,
 						    M2_FREETYPE_ARENA_BYTES, face) ||
@@ -806,6 +891,10 @@ static FT_Error m2_x86_transport_get_char_index(void *opaque, FT_Face face,
 					       FT_ULong char_code, FT_UInt *index_out)
 {
 	struct m2_x86_transport *ctx = opaque;
+#ifdef M2_FT_DSO_UNLOAD
+	if (!m2_ft_context_owned(ctx))
+		return FT_Err_Invalid_Face_Handle;
+#endif
 #ifdef M2_FT_FILE_CLIENT
 	if (ctx->public_library && !valid_charmap_identity(ctx)) {
 		++ctx->index_errors;
@@ -853,6 +942,10 @@ static FT_Error m2_x86_transport_set_size(void *opaque, FT_Face face,
 					  FT_UInt pixel_size)
 {
 	struct m2_x86_transport *ctx = opaque;
+#ifdef M2_FT_DSO_UNLOAD
+	if (!m2_ft_context_owned(ctx))
+		return FT_Err_Invalid_Face_Handle;
+#endif
 #ifdef M2_FT_FILE_CLIENT
 	clear_outline_receipt(ctx);
 #endif
@@ -922,6 +1015,10 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 					  FT_ULong value, int by_index, FT_Int32 load_flags)
 {
 	struct m2_x86_transport *ctx = opaque;
+#ifdef M2_FT_DSO_UNLOAD
+	if (!m2_ft_context_owned(ctx))
+		return FT_Err_Invalid_Face_Handle;
+#endif
 #ifdef M2_FT_FILE_CLIENT
 	clear_outline_receipt(ctx);
 	if (ctx->public_library && !valid_charmap_identity(ctx))
@@ -1173,13 +1270,30 @@ struct m2_x86_library {
 
 static struct m2_x86_library *owned_libraries;
 
+static int m2_ft_library_current(const struct m2_x86_library *lib)
+{
+#ifdef M2_FT_DSO_UNLOAD
+	return !m2_ft_scoped_enabled || lib->owner_pid == getpid();
+#else
+	(void)lib;
+	return 1;
+#endif
+}
+
 static struct m2_x86_library *find_library(FT_Library library)
 {
 	for (struct m2_x86_library *it = owned_libraries; it; it = it->next)
 		if ((FT_Library)it == library)
-			return it;
+			return m2_ft_library_current(it) ? it : NULL;
 	return NULL;
 }
+
+#ifdef M2_FT_DSO_UNLOAD
+static int m2_ft_context_owned(const struct m2_x86_transport *ctx)
+{
+	return !m2_ft_scoped_enabled || find_library(ctx->public_library) != NULL;
+}
+#endif
 
 static struct m2_freetype_req_v1 lifecycle_request(uint32_t op, uint32_t *status)
 {
@@ -1207,10 +1321,13 @@ _Static_assert(sizeof(FT_F26Dot6) == 8 && sizeof(FT_Fixed) == 8 &&
 /* Look up the face before dereferencing any caller-provided address. */
 static struct m2_x86_owned_face *find_file_client_face(FT_Face face)
 {
-	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next)
+	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next) {
+		if (!m2_ft_library_current(lib))
+			continue;
 		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next)
 			if (it->bound && it->transport.face == face)
 				return it;
+	}
 	return NULL;
 }
 
@@ -1225,10 +1342,13 @@ void m2_ft_file_invalidate_outline(FT_Face face)
 
 static struct m2_x86_owned_face *find_file_client_slot(FT_GlyphSlot slot)
 {
-	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next)
+	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next) {
+		if (!m2_ft_library_current(lib))
+			continue;
 		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next)
 			if (it->bound && it->transport.slot == slot)
 				return it;
+	}
 	return NULL;
 }
 
@@ -2111,10 +2231,13 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 
 FT_Error FT_Done_Face(FT_Face face)
 {
-	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next)
+	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next) {
+		if (!m2_ft_library_current(lib))
+			continue;
 		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next)
 			if (it->bound && it->transport.face == face)
 				return close_owned_face(lib, it);
+	}
 	return FT_Err_Invalid_Face_Handle;
 }
 
@@ -2123,7 +2246,7 @@ FT_Error FT_Done_FreeType(FT_Library library)
 	struct m2_x86_library **link = &owned_libraries;
 	while (*link && (FT_Library)*link != library)
 		link = &(*link)->next;
-	if (!*link)
+	if (!*link || !m2_ft_library_current(*link))
 		return FT_Err_Invalid_Library_Handle;
 	struct m2_x86_library *lib = *link;
 	while (lib->faces) {

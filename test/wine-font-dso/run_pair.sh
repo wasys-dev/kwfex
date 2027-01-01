@@ -12,7 +12,7 @@ run_arm() {
   args=()
   if [[ "$arm" == thunk ]]; then
     args=(NODE_OPTIONS="--import=$PWD/$ft/host_dispatch.mjs"
-      KWFEX_M2_BENCH_ONLY=1 KWFEX_INLINE_MODE=d KWFEX_INLINE_REUSE_INSTANCE=1 KWFEX_INLINE_PROFILE=up64
+      KWFEX_FT_SCOPED=1 KWFEX_M2_BENCH_ONLY=1 KWFEX_INLINE_MODE=d KWFEX_INLINE_REUSE_INSTANCE=1 KWFEX_INLINE_PROFILE=up64
       KWFEX_INLINE_MODULE_PATH="$PWD/inputs/c2/pr92_mode_d-up64.wasm"
       KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/ft/m2_ft_real_w64.wasm"
       KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/ft/ft_live_c2_dispatch.mjs")
@@ -27,7 +27,7 @@ run_arm() {
     tail -c 6000 "$out/$arm.log"
     return 1
   fi
-  grep -E '^KWFEX_WINE_(FONT_|GDI_TIMING)|^KWFEX_M2_FREETYPE_HOST_SUMMARY|^KWFEX_M2_BENCH_OPEN_FACES' \
+  grep -E '^KWFEX_WINE_(FONT_|GDI_TIMING)|^KWFEX_FT_(REJECTIONS|SHUTDOWN_ERROR)|^KWFEX_M2_FREETYPE_HOST_SUMMARY|^KWFEX_M2_BENCH_OPEN_FACES' \
     "$out/$arm.log"
 }
 failed=0
