@@ -1709,6 +1709,9 @@ jobs:
       C1_UP_RUN: '53123786257'
       C1_UP_REF: 'a5491a86b4066c7083cbf98b54ba2f49d529a4ef'
       C1_UP_SHA: 'b19148135c908400085a16a8b8329113faca8c99c9c4afa6f45235ce1d12a505'
+      C1_ROWS_RUN: '53133841461'
+      C1_ROWS_REF: 'ee28ab05f67abc071c159d2b4e5643782dabeffc'
+      C1_ROWS_SHA: 'b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1787,6 +1790,13 @@ jobs:
           run-id: ${{ env.C1_UP_RUN }}
           name: guestva-marked-frontend-${{ env.C1_UP_REF }}
           path: inputs/c1-up
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.C1_ROWS_RUN }}
+          name: guestva-marked-frontend-${{ env.C1_ROWS_REF }}
+          path: inputs/c1-rows
 
       - name: Use the same emitter revision as the pinned C1 artifact
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1968,9 +1978,16 @@ jobs:
             .c1CheckoutCommit == $ref and .modules.up64.sha256 == $digest and
             .options.emitWriteProbeImport == true and .addedImport.name == "check_write"
           ' inputs/c1-up/wine-m1-vtable-live-manifest.json >/dev/null
-          for variant in directional up; do
+          test "$C1_ROWS_SHA" != "$C1_UP_SHA"
+          echo "$C1_ROWS_SHA  inputs/c1-rows/wine-m1-vtable-auto-simd-up64-wp.wasm" | sha256sum -c -
+          jq -e --arg ref "$C1_ROWS_REF" --arg digest "$C1_ROWS_SHA" '
+            .c1CheckoutCommit == $ref and .modules.up64.sha256 == $digest and
+            .preflightProfile == "up-fault-unwind" and .options.emitWriteProbeImport == true
+          ' inputs/c1-rows/wine-m1-vtable-live-manifest.json >/dev/null
+          for variant in directional up rows; do
             module_dir="$C1_DIR_DIR"
             if [ "$variant" = up ]; then module_dir=inputs/c1-up; fi
+            if [ "$variant" = rows ]; then module_dir=inputs/c1-rows; fi
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
             KWFEX_WINE_VTABLE_ARM="upstream_c1" \
             KWFEX_WINE_PROFILE="up64" \
@@ -2274,6 +2291,42 @@ jobs:
             summary.upProbe = {run: process.env.C1_UP_RUN, ref: process.env.C1_UP_REF, sha256: process.env.C1_UP_SHA, rows: upRows, counters: upPe.copyExecution};
             for (const r of upRows.filter(x => x.op.includes("copy_rect"))) console.log("Z2_UP_QPC", JSON.stringify(r));
             console.log("Z2_UP_PROBE=PASS cases=14/14 vm_halts=6/6");
+            const arm = "v_m1_upstream_c1_rows";
+            const prefix = "out/evidence-vtable-m1/" + arm + "-";
+            const read = suffix => JSON.parse(fs.readFileSync(prefix + suffix, "utf8"));
+            const exit = read("exit.json");
+            if (exit.code !== 0 || exit.kind !== "halt" || exit.reason !== "halt") throw new Error("row VM shutdown");
+            const peRows = read("stats.json"), cowRows = read("cow-stats.json");
+            for (const s of [read("startup-stats.json"), peRows, cowRows]) {
+              if (s.moduleSha256 !== process.env.C1_ROWS_SHA || s.implementationClass !== upPe.implementationClass ||
+                  s.x86FallbackCalls !== 0 || s.preAcceptUnsupportedCalls || s.postAcceptFaultCalls)
+                throw new Error("row module mismatch or fallback");
+            }
+            if (peRows.copyAccounting.pixelStagingBytes !== 0 || peRows.liveWineModeDAccepted !== true ||
+                peRows.pageSliceStatsStatus !== "observed" || !(cowRows.hostOverhead?.writeProbeCalls > 0) ||
+                !(cowRows.pageFaultUnwinds >= 4 && cowRows.sameRipRestarts >= 4)) throw new Error("row COW proof");
+            assertOrderedMrCow("rows", cowRows);
+            assertStrictGuestCounters("rows", prefix + "stderr.txt", 1088);
+            for (const [name, count] of Object.entries(dirSc))
+              if (peRows.slotCommits[name] !== count) throw new Error("row slot mismatch: " + name);
+            const results = parse(arm);
+            if (results.length !== 14) throw new Error("incomplete row results");
+            const timings = up.map(u => {
+              const r = results.find(x => x.op === u.op && x.w === u.w && x.h === u.h);
+              if (!r || r.dst_sha256 !== u.dst_sha256 || !(r.qpc_ms > 0)) throw new Error("row parity: " + u.op);
+              return {op: u.op, size: u.w + "x" + u.h, up_ms: u.qpc_ms, rows_ms: r.qpc_ms, speedup: u.qpc_ms / r.qpc_ms};
+            });
+            for (const kind of ["disjoint", "overlap"]) {
+              for (const [size, ref] of Object.entries(upPe.copyExecution[kind].bySize)) {
+                const c = peRows.copyExecution[kind].bySize[size];
+                if (c?.commits !== ref.commits || c.dispatchesWithoutStats !== 0 || c.logicalBytesPerPlane !== ref.logicalBytesPerPlane)
+                  throw new Error("row copy mismatch: " + size);
+                console.log("Z2_ROW_PROBES", kind, size, "read_hits", ref.inlineReadHits, c.inlineReadHits, "write_hits", ref.inlineWriteHits, c.inlineWriteHits);
+              }
+            }
+            for (const r of timings.filter(x => x.op.includes("copy_rect"))) console.log("Z2_ROW_QPC", JSON.stringify(r));
+            summary.rowReuse = {run: process.env.C1_ROWS_RUN, ref: process.env.C1_ROWS_REF, sha256: process.env.C1_ROWS_SHA, timings, counters: peRows.copyExecution};
+            console.log("Z2_ROW_REUSE=PASS cases=14/14 vm_halts=7/7");
             fs.writeFileSync("out/evidence-vtable-m1/live-wine-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
             console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=5/5 h3_class=h3_mem1_bridge_arithmetic c1_class=llvm_auto_simd_upstream_primitives_c c1_sha=${c1Pe.moduleSha256.slice(0,12)} c1_pixel_math_changes=${c1Provenance.upstreamWine?.pixel_math_changes ?? "unknown"} cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} pixel_staging_bytes=0 cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} c1_up_accepted=${c1GC.mainGC.accepted} c1_up_stock_x86=${c1GC.mainGC.stock_x86} c1_up_pre_accept_fb=${c1GC.mainGC.pre_accept_fb} c1_up_post_accept_err=${c1GC.mainGC.post_accept_err} c1_up_fault_rect=${c1CowTrace.mrFault.faultRect} c1_up_multi_pf=${c1Cow.multiRectPreflightFaults} c1_up_cow_pf=${c1Cow.pageFaultUnwinds} c1_up_cow_restarts=${c1Cow.sameRipRestarts} c1_dir_sha=${dirPe.moduleSha256.slice(0,12)} c1_dir_accepted=${dirGC.mainGC.accepted} c1_dir_fault_rect=${dirTrace.mrFault.faultRect} c1_dir_cow_pf=${dirCow.pageFaultUnwinds} c1_dir_cow_restarts=${dirCow.sameRipRestarts} vm_halts=5/5`);
           ' | tee out/evidence-vtable-m1/summary-banner.txt
