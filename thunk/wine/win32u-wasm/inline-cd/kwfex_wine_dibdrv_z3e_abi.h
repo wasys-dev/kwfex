@@ -111,7 +111,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_STRETCH_555_TO_32  = 66, /* stretch_16_555_to_32_bsc: scaled XRGB1555->BGRA32 (1:1 v128 fast path + nearest/bilin), aux[0]=mode(0|1), aux[1]=alpha */
   KWFEX_DIBDRV_OP_EXT_BICUBIC_STR_32     = 67, /* bicubic_stretch_32_bsc: Catmull-Rom 4x4 Q8 fixed-point bicubic resize BGRA32, 4-row span cache */
   KWFEX_DIBDRV_OP_EXT_UNSHARP_MASK_32    = 68, /* unsharp_mask_32_bsc: v128 3x3 Unsharp Mask BGRA32, 3-row ring, aux[0]=amount_q8(0..1024), aux[1]=threshold(0..255) */
-  KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_1_MONO = 69 /* convert_32_to_1_mono_bsc: v128 8-px i8x16.bitmask BGRA32->1bpp MSB-first, aux[0]=mode(0=thr,1=Bayer4x4), aux[1]=threshold */
+  KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_1_MONO = 69, /* convert_32_to_1_mono_bsc: v128 8-px i8x16.bitmask BGRA32->1bpp MSB-first, aux[0]=mode(0=thr,1=Bayer4x4), aux[1]=threshold */
+  KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_8_PAL  = 70, /* convert_32_to_8_pal_bsc: v128 16-px BGRA32->8bpp 6x6x6 RGB cube palette, aux[0]=dither(0=nearest,1=Bayer2x2) */
+  KWFEX_DIBDRV_OP_EXT_MORPH_ERODE_DILATE_32 = 71 /* morph_erode_dilate_32_bsc: v128 3x3 bytewise u8x16.min/max erode/dilate BGRA32, aux[0]=mode(0=erode,1=dilate) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

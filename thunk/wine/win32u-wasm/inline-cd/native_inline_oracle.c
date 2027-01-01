@@ -2224,6 +2224,69 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 61u && req.num_rects == 1u) {
+    /* Exact 32bpp BGRA -> 8bpp 6x6x6 RGB cube palette oracle (matching convert_32_to_8_pal_bsc / op 70):
+     *   offset_x=dither(0=nearest, 1=2x2 Bayer). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int dither = req.offset_x;
+    if (w <= 0 || h <= 0 || (dither != 0 && dither != 1)) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint8_t *d8 = dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride;
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          int32_t b = (int32_t)(p & 0xffu);
+          int32_t g = (int32_t)((p >> 8) & 0xffu);
+          int32_t r = (int32_t)((p >> 16) & 0xffu);
+          if (dither) {
+            const int32_t b2 = (((x ^ y) & 1) << 1) | (y & 1);
+            const int32_t off = (b2 * 2 - 3) * 8;
+            b += off; if (b < 0) { b = 0; } if (b > 255) { b = 255; }
+            g += off; if (g < 0) { g = 0; } if (g > 255) { g = 255; }
+            r += off; if (r < 0) { r = 0; } if (r > 255) { r = 255; }
+          }
+          const uint32_t b6 = (uint32_t)((b * 5 + 127) / 255);
+          const uint32_t g6 = (uint32_t)((g * 5 + 127) / 255);
+          const uint32_t r6 = (uint32_t)((r * 5 + 127) / 255);
+          d8[x] = (uint8_t)(r6 * 36u + g6 * 6u + b6);
+        }
+      }
+    }
+  }
+  else if (req.variant == 62u && req.num_rects == 1u) {
+    /* Exact 3x3 Morphological Erode (mode=0) / Dilate (mode=1) oracle
+     * (matching morph_erode_dilate_32_bsc / op 71): offset_x=mode. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = req.offset_x;
+    if (w <= 0 || h <= 0 || (mode != 0 && mode != 1)) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          uint32_t acc[4] = {
+            mode ? 0u : 255u, mode ? 0u : 255u, mode ? 0u : 255u, mode ? 0u : 255u
+          };
+          for (int ky = -1; ky <= 1; ++ky) {
+            int sy = y + ky; if (sy < 0) { sy = 0; } if (sy >= h) { sy = h - 1; }
+            const uint32_t *sr = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy * req.src.stride);
+            for (int kx = -1; kx <= 1; ++kx) {
+              int sx = x + kx; if (sx < 0) { sx = 0; } if (sx >= w) { sx = w - 1; }
+              const uint32_t p = sr[sx];
+              for (int c = 0; c < 4; ++c) {
+                const uint32_t v = (p >> (c * 8)) & 0xffu;
+                if (mode) { if (v > acc[c]) { acc[c] = v; } }
+                else      { if (v < acc[c]) { acc[c] = v; } }
+              }
+            }
+          }
+          d32[x] = acc[0] | (acc[1] << 8) | (acc[2] << 16) | (acc[3] << 24);
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
