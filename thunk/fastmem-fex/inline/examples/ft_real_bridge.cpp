@@ -160,7 +160,7 @@ struct ft_priv_face_wrap_t {
     FT_Size size_identity;
     FT_Vector *points_identity;
     decltype(FT_Outline::tags) tags_identity;
-    FT_Short *contours_identity;
+    decltype(FT_Outline::contours) contours_identity;
     bool valid;
   } outline;
   ft_lmm_arena_ctx_t arenas[KWFEX_FT_MAX_ARENAS];
