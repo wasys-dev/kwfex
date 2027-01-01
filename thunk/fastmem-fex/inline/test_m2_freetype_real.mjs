@@ -2140,6 +2140,88 @@ if (w64Path) {
        Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps() &&
        calls().every((n, i) => n === beforeBadChangeCalls[i]),
       "wasm64 SFNT name faults preserve both pages, face and pending glyph");
+
+    /* The snapshot uses LP64 FreeType table structures, not the big-endian
+     * on-disk layout. Check their scalar fields against the source tables. */
+    const tablesReq = (out, field12 = 0, field16 = 0, flags = 0) => {
+      const req = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+      req.writeUInt32LE(KWFEX_FT_REQ_MAGIC, 0); req.writeUInt32LE(KWFEX_FT_REQ_VER, 4);
+      req.writeUInt32LE(KWFEX_FT_OP.SFNT_TABLES, 8); req.writeUInt32LE(field12, 12);
+      req.writeUInt32LE(field16, 16); req.writeUInt32LE(flags, 20);
+      req.writeBigUInt64LE(freshH, 40); req.writeBigUInt64LE(out, 80);
+      return req;
+    };
+    const tableCalls = () => w64Ex.m2r_glyph_call_count(13);
+    const tablesOut = nameScratch + 8193n, tablesCross = nameScratch + 16384n - 904n;
+    const snapshotTables = (out) => {
+      writeFn(out, Buffer.alloc(1809, 0xa5));
+      const before = tableCalls(), result = pageDispatch.dispatch(tablesReq(out));
+      ok(result.accepted && result.status === 0 && tableCalls() === before + 1,
+        "wasm64 SFNT table snapshot succeeds and counts once");
+      const bytes = Buffer.from(readFn(out, 1809));
+      ok(bytes[1808] === 0xa5, "wasm64 SFNT snapshot writes exactly 1808 bytes");
+      return bytes.subarray(0, 1808);
+    };
+    const snapshot = snapshotTables(tablesOut);
+    const specs = [
+      { tag: 0x68656164, size: 96, fields: [[0, 0, "widei"], [8, 4, "widei"], [24, 12, "wideu"],
+        [32, 16, "u16"], [34, 18, "u16"], [72, 36, "i16"], [74, 38, "i16"], [76, 40, "i16"],
+        [78, 42, "i16"], [80, 44, "u16"], [82, 46, "u16"], [86, 50, "i16"]] },
+      { tag: 0x6d617870, size: 40, fields: [[0, 0, "widei"], [8, 4, "u16"], [10, 6, "u16"],
+        [12, 8, "u16"], [14, 10, "u16"]] },
+      { tag: 0x4f532f32, size: 136, fields: [[0, 0, "u16"], [2, 2, "i16"], [4, 4, "u16"],
+        [6, 6, "u16"], [8, 8, "u16"], [30, 30, "i16"], [48, 42, "wideu"], [56, 46, "wideu"],
+        [64, 50, "wideu"], [72, 54, "wideu"], [84, 62, "u16"], [90, 68, "i16"], [92, 70, "i16"],
+        [94, 72, "i16"], [96, 74, "u16"], [98, 76, "u16"]] },
+      { tag: 0x68686561, size: 56, fields: [[0, 0, "widei"], [8, 4, "i16"], [10, 6, "i16"],
+        [12, 8, "i16"], [14, 10, "u16"], [16, 12, "i16"], [18, 14, "i16"], [20, 16, "i16"],
+        [22, 18, "i16"], [24, 20, "i16"], [26, 22, "i16"], [36, 32, "i16"], [38, 34, "u16"]] },
+      { tag: 0x76686561, size: 56, fields: [[0, 0, "widei"], [8, 4, "i16"], [10, 6, "i16"],
+        [12, 8, "i16"], [14, 10, "u16"], [38, 34, "u16"]] },
+      { tag: 0x706f7374, size: 64, fields: [[0, 0, "widei"], [8, 4, "widei"], [16, 8, "i16"],
+        [18, 10, "i16"], [24, 12, "wideu"], [32, 16, "wideu"], [40, 20, "wideu"], [48, 24, "wideu"], [56, 28, "wideu"]] },
+      { tag: 0x50434c54, size: 64, fields: [[0, 0, "widei"], [8, 4, "wideu"], [16, 8, "u16"], [18, 10, "u16"]] },
+    ];
+    ok(snapshot.subarray(14, 16).every(b => b === 0), "wasm64 SFNT snapshot header padding is zero");
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i], table = tables.get(spec.tag), size = snapshot.readUInt16LE(i * 2);
+      const slot = snapshot.subarray(16 + i * 256, 16 + (i + 1) * 256);
+      if (!table) {
+        ok(size === 0 && slot.every(b => b === 0), "wasm64 missing SFNT table has an empty snapshot");
+        continue;
+      }
+      ok(size === spec.size && slot.subarray(size).every(b => b === 0), "wasm64 SFNT table has its LP64 size");
+      const raw = fontBytes.subarray(table.offset, table.offset + table.length);
+      for (const [dst, src, type] of spec.fields) {
+        let same;
+        if (type === "u16") same = slot.readUInt16LE(dst) === raw.readUInt16BE(src);
+        else if (type === "i16") same = slot.readInt16LE(dst) === raw.readInt16BE(src);
+        else if (type === "wideu") same = slot.readBigUInt64LE(dst) === BigInt(raw.readUInt32BE(src));
+        else same = slot.readBigInt64LE(dst) === BigInt(raw.readInt32BE(src));
+        ok(same, `wasm64 SFNT table ${i} field ${src} matches the raw font`);
+      }
+      if (i === 3 || i === 4) ok(slot.subarray(40, 56).every(b => b === 0),
+        "wasm64 SFNT metrics pointers never leave FreeType");
+    }
+    ok(snapshotTables(tablesCross).equals(snapshot), "wasm64 SFNT snapshot is identical across pages");
+    const beforeTablesFaults = tableCalls(), tablesWrites = w64Writes;
+    const tableSentinel = Buffer.alloc(1808, 0x5a);
+    writeFn(tablesCross, tableSentinel);
+    for (const req of [tablesReq(tablesOut, 1), tablesReq(tablesOut, 0, 1), tablesReq(tablesOut, 0, 0, 1)]) {
+      const result = pageDispatch.dispatch(req);
+      ok(!result.accepted && result.status === 1, "wasm64 SFNT snapshot rejects reserved fields");
+    }
+    const aliasedTables = pageDispatch.dispatch(tablesReq(freshFace));
+    const nullTables = pageDispatch.dispatch(tablesReq(0n));
+    roPages.add((tablesCross & ~PAGE_MASK) + 4096n);
+    const protectedTables = pageDispatch.dispatch(tablesReq(tablesCross));
+    roPages.delete((tablesCross & ~PAGE_MASK) + 4096n);
+    ok(aliasedTables.accepted && aliasedTables.status < 0 && nullTables.accepted && nullTables.status < 0 &&
+       protectedTables.accepted && protectedTables.status === -5 && tableCalls() === beforeTablesFaults &&
+       w64Writes === tablesWrites && Buffer.from(readFn(tablesCross, 1808)).equals(tableSentinel) &&
+       Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps() &&
+       calls().every((n, i) => n === beforeBadChangeCalls[i]),
+      "wasm64 SFNT snapshot faults preserve both pages, face and pending glyph");
     const beforePostChangeRender = calls();
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index)).status === 0 &&
        calls().every((n, i) => n - beforePostChangeRender[i] === [0, 0, 1, 0, 0, 0][i]),

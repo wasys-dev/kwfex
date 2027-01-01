@@ -174,9 +174,9 @@ struct ft_face_call_guard {
 static uint64_t g_pending_generation;
 /* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph,
  * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page, Change_Charmap,
- * Sfnt_Table, Sfnt_Table_Info, Sfnt_Name.
+ * Sfnt_Table, Sfnt_Table_Info, Sfnt_Name, Sfnt_Tables.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[13];
+static uint32_t g_pub_ft_calls[14];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -249,7 +249,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 13u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 14u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -1152,6 +1152,150 @@ extern "C" int32_t m2r_sfnt_name(
   if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
   ++g_pub_ft_calls[12]; /* Count successful requests only. */
   return 0;
+}
+
+#if defined(__wasm64__)
+/* Copy only the representation of each named scalar or scalar array.
+ * Struct padding and FreeType's private pointers never enter the record. */
+template <typename T>
+static inline void copy_sfnt_field(uint8_t *slot, size_t offset, const T &field) {
+  const uint8_t *src = reinterpret_cast<const uint8_t *>(&field);
+  for (size_t i = 0u; i < sizeof(T); ++i) slot[offset + i] = src[i];
+}
+
+#define M2_SFNT_FIELD(field) copy_sfnt_field(slot, offsetof(table_type, field), src->field)
+static bool copy_sfnt_table(uint8_t *slot, FT_Sfnt_Tag tag, const void *table) {
+  switch (tag) {
+  case FT_SFNT_HEAD: {
+    using table_type = TT_Header;
+    const table_type *src = static_cast<const table_type *>(table);
+    M2_SFNT_FIELD(Table_Version); M2_SFNT_FIELD(Font_Revision);
+    M2_SFNT_FIELD(CheckSum_Adjust); M2_SFNT_FIELD(Magic_Number);
+    M2_SFNT_FIELD(Flags); M2_SFNT_FIELD(Units_Per_EM);
+    M2_SFNT_FIELD(Created); M2_SFNT_FIELD(Modified);
+    M2_SFNT_FIELD(xMin); M2_SFNT_FIELD(yMin); M2_SFNT_FIELD(xMax); M2_SFNT_FIELD(yMax);
+    M2_SFNT_FIELD(Mac_Style); M2_SFNT_FIELD(Lowest_Rec_PPEM);
+    M2_SFNT_FIELD(Font_Direction); M2_SFNT_FIELD(Index_To_Loc_Format); M2_SFNT_FIELD(Glyph_Data_Format);
+    return true;
+  }
+  case FT_SFNT_MAXP: {
+    using table_type = TT_MaxProfile;
+    const table_type *src = static_cast<const table_type *>(table);
+    M2_SFNT_FIELD(version); M2_SFNT_FIELD(numGlyphs); M2_SFNT_FIELD(maxPoints);
+    M2_SFNT_FIELD(maxContours); M2_SFNT_FIELD(maxCompositePoints); M2_SFNT_FIELD(maxCompositeContours);
+    M2_SFNT_FIELD(maxZones); M2_SFNT_FIELD(maxTwilightPoints); M2_SFNT_FIELD(maxStorage);
+    M2_SFNT_FIELD(maxFunctionDefs); M2_SFNT_FIELD(maxInstructionDefs); M2_SFNT_FIELD(maxStackElements);
+    M2_SFNT_FIELD(maxSizeOfInstructions); M2_SFNT_FIELD(maxComponentElements); M2_SFNT_FIELD(maxComponentDepth);
+    return true;
+  }
+  case FT_SFNT_OS2: {
+    using table_type = TT_OS2;
+    const table_type *src = static_cast<const table_type *>(table);
+    M2_SFNT_FIELD(version); M2_SFNT_FIELD(xAvgCharWidth); M2_SFNT_FIELD(usWeightClass);
+    M2_SFNT_FIELD(usWidthClass); M2_SFNT_FIELD(fsType);
+    M2_SFNT_FIELD(ySubscriptXSize); M2_SFNT_FIELD(ySubscriptYSize);
+    M2_SFNT_FIELD(ySubscriptXOffset); M2_SFNT_FIELD(ySubscriptYOffset);
+    M2_SFNT_FIELD(ySuperscriptXSize); M2_SFNT_FIELD(ySuperscriptYSize);
+    M2_SFNT_FIELD(ySuperscriptXOffset); M2_SFNT_FIELD(ySuperscriptYOffset);
+    M2_SFNT_FIELD(yStrikeoutSize); M2_SFNT_FIELD(yStrikeoutPosition); M2_SFNT_FIELD(sFamilyClass);
+    M2_SFNT_FIELD(panose);
+    M2_SFNT_FIELD(ulUnicodeRange1); M2_SFNT_FIELD(ulUnicodeRange2);
+    M2_SFNT_FIELD(ulUnicodeRange3); M2_SFNT_FIELD(ulUnicodeRange4); M2_SFNT_FIELD(achVendID);
+    M2_SFNT_FIELD(fsSelection); M2_SFNT_FIELD(usFirstCharIndex); M2_SFNT_FIELD(usLastCharIndex);
+    M2_SFNT_FIELD(sTypoAscender); M2_SFNT_FIELD(sTypoDescender); M2_SFNT_FIELD(sTypoLineGap);
+    M2_SFNT_FIELD(usWinAscent); M2_SFNT_FIELD(usWinDescent);
+    M2_SFNT_FIELD(ulCodePageRange1); M2_SFNT_FIELD(ulCodePageRange2);
+    M2_SFNT_FIELD(sxHeight); M2_SFNT_FIELD(sCapHeight); M2_SFNT_FIELD(usDefaultChar);
+    M2_SFNT_FIELD(usBreakChar); M2_SFNT_FIELD(usMaxContext);
+    M2_SFNT_FIELD(usLowerOpticalPointSize); M2_SFNT_FIELD(usUpperOpticalPointSize);
+    return true;
+  }
+  case FT_SFNT_HHEA: {
+    using table_type = TT_HoriHeader;
+    const table_type *src = static_cast<const table_type *>(table);
+    if (src->long_metrics || src->short_metrics) return false;
+    M2_SFNT_FIELD(Version); M2_SFNT_FIELD(Ascender); M2_SFNT_FIELD(Descender); M2_SFNT_FIELD(Line_Gap);
+    M2_SFNT_FIELD(advance_Width_Max); M2_SFNT_FIELD(min_Left_Side_Bearing);
+    M2_SFNT_FIELD(min_Right_Side_Bearing); M2_SFNT_FIELD(xMax_Extent);
+    M2_SFNT_FIELD(caret_Slope_Rise); M2_SFNT_FIELD(caret_Slope_Run); M2_SFNT_FIELD(caret_Offset);
+    M2_SFNT_FIELD(Reserved); M2_SFNT_FIELD(metric_Data_Format); M2_SFNT_FIELD(number_Of_HMetrics);
+    return true;
+  }
+  case FT_SFNT_VHEA: {
+    using table_type = TT_VertHeader;
+    const table_type *src = static_cast<const table_type *>(table);
+    if (src->long_metrics || src->short_metrics) return false;
+    M2_SFNT_FIELD(Version); M2_SFNT_FIELD(Ascender); M2_SFNT_FIELD(Descender); M2_SFNT_FIELD(Line_Gap);
+    M2_SFNT_FIELD(advance_Height_Max); M2_SFNT_FIELD(min_Top_Side_Bearing);
+    M2_SFNT_FIELD(min_Bottom_Side_Bearing); M2_SFNT_FIELD(yMax_Extent);
+    M2_SFNT_FIELD(caret_Slope_Rise); M2_SFNT_FIELD(caret_Slope_Run); M2_SFNT_FIELD(caret_Offset);
+    M2_SFNT_FIELD(Reserved); M2_SFNT_FIELD(metric_Data_Format); M2_SFNT_FIELD(number_Of_VMetrics);
+    return true;
+  }
+  case FT_SFNT_POST: {
+    using table_type = TT_Postscript;
+    const table_type *src = static_cast<const table_type *>(table);
+    M2_SFNT_FIELD(FormatType); M2_SFNT_FIELD(italicAngle);
+    M2_SFNT_FIELD(underlinePosition); M2_SFNT_FIELD(underlineThickness); M2_SFNT_FIELD(isFixedPitch);
+    M2_SFNT_FIELD(minMemType42); M2_SFNT_FIELD(maxMemType42); M2_SFNT_FIELD(minMemType1); M2_SFNT_FIELD(maxMemType1);
+    return true;
+  }
+  case FT_SFNT_PCLT: {
+    using table_type = TT_PCLT;
+    const table_type *src = static_cast<const table_type *>(table);
+    M2_SFNT_FIELD(Version); M2_SFNT_FIELD(FontNumber); M2_SFNT_FIELD(Pitch); M2_SFNT_FIELD(xHeight);
+    M2_SFNT_FIELD(Style); M2_SFNT_FIELD(TypeFamily); M2_SFNT_FIELD(CapHeight); M2_SFNT_FIELD(SymbolSet);
+    M2_SFNT_FIELD(TypeFace); M2_SFNT_FIELD(CharacterComplement); M2_SFNT_FIELD(FileName);
+    M2_SFNT_FIELD(StrokeWeight); M2_SFNT_FIELD(WidthType); M2_SFNT_FIELD(SerifStyle); M2_SFNT_FIELD(Reserved);
+    return true;
+  }
+  default: return false;
+  }
+}
+#undef M2_SFNT_FIELD
+#endif
+
+/* LP64 public table image: seven u16 sizes, two reserved bytes, then seven
+ * 256-byte slots. A missing table has size zero and an all-zero slot. */
+extern "C" int32_t m2r_sfnt_tables(uint64_t face_handle, uint64_t out_va) {
+#if defined(__wasm64__)
+  static_assert(sizeof(void *) == 8u && sizeof(long) == 8u &&
+      FT_SFNT_HEAD == 0 && FT_SFNT_MAXP == 1 && FT_SFNT_OS2 == 2 && FT_SFNT_HHEA == 3 &&
+      FT_SFNT_VHEA == 4 && FT_SFNT_POST == 5 && FT_SFNT_PCLT == 6, "LP64 SFNT table ABI required");
+  static_assert(sizeof(TT_Header) <= 256u && sizeof(TT_MaxProfile) <= 256u && sizeof(TT_OS2) <= 256u &&
+      sizeof(TT_HoriHeader) <= 256u && sizeof(TT_VertHeader) <= 256u &&
+      sizeof(TT_Postscript) <= 256u && sizeof(TT_PCLT) <= 256u, "SFNT table slot overflow");
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face || !result_outside_arenas(out_va, 1808u)) return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
+  int32_t rc = kwfex_raw_preflight_write_span(out_va, 1808u);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  const uint16_t sizes[7] = {sizeof(TT_Header), sizeof(TT_MaxProfile), sizeof(TT_OS2), sizeof(TT_HoriHeader),
+      sizeof(TT_VertHeader), sizeof(TT_Postscript), sizeof(TT_PCLT)};
+  uint8_t record[1808] = {};
+  for (uint32_t i = 0u; i < 7u; ++i) {
+    const FT_Sfnt_Tag tag = static_cast<FT_Sfnt_Tag>(i);
+    const void *table = FT_Get_Sfnt_Table(fw->face, tag);
+    if (!table) continue;
+    if (!copy_sfnt_table(record + 16u + i * 256u, tag, table)) return -KWFEX_GVA_ST_PROT;
+    record[i * 2u] = static_cast<uint8_t>(sizes[i]);
+    record[i * 2u + 1u] = static_cast<uint8_t>(sizes[i] >> 8u);
+  }
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  rc = kwfex_tg_write_struct_checked(out_va, record, static_cast<int32_t>(sizeof(record)));
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  ++g_pub_ft_calls[13];
+  return 0;
+#else
+  (void)face_handle; (void)out_va;
+  return -KWFEX_GVA_ST_UNMAPPED;
+#endif
 }
 
 /* The inputs are glyph indices, and the current face size supplies scaling

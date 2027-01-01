@@ -49,6 +49,7 @@ export const KWFEX_FT_OP = Object.freeze({
   LOAD_SFNT_TABLE: 22,
   SFNT_TABLE_INFO: 23,
   SFNT_NAME: 24,
+  SFNT_TABLES: 25,
 });
 
 export function parseKft1Request(buf) {
@@ -62,7 +63,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 24) {
+  if (op < 1 || op > 25) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -98,6 +99,10 @@ export function parseKft1Request(buf) {
   }
   if (op === KWFEX_FT_OP.SFNT_NAME && (dv.getUint32(12, true) > 1 || dv.getUint32(20, true) !== 0)) {
     return { ok: false, preAccept: true, code: 1, reason: "invalid_sfnt_name" };
+  }
+  if (op === KWFEX_FT_OP.SFNT_TABLES &&
+      (dv.getUint32(12, true) !== 0 || dv.getUint32(16, true) !== 0 || dv.getUint32(20, true) !== 0)) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_sfnt_tables_fields" };
   }
   return {
     ok: true,
@@ -258,6 +263,10 @@ export function createFtLiveDispatch(exports) {
           /* The result has a 16-byte header followed by the raw name bytes.
            * count_only returns the header with only name_count populated. */
           rc = exports.m2r_sfnt_name(p.faceHandle, p.charCode, p.pixelSize, p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.SFNT_TABLES:
+          /* The output is the fixed LP64 snapshot of all seven parsed tables. */
+          rc = exports.m2r_sfnt_tables(p.faceHandle, p.outHandleVa);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;
