@@ -117,7 +117,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_CHROMA_KEY_32        = 72, /* chroma_key_blend_32_bsc: v128 4-px Manhattan RGB tolerance chroma-key SRC_OVER, ca=key_rgb, aux[0..1]=tol_lo,tol_hi */
   KWFEX_DIBDRV_OP_EXT_BGRA32_TO_NV12       = 73, /* convert_bgra32_to_nv12_bsc: v128 BGRA32->2-plane NV12 (dst=Y, mask=UV, m_str=uv_str), aux[0]=matrix(0:601,1:709) */
   KWFEX_DIBDRV_OP_EXT_BGRA32_TO_I420       = 74, /* convert_bgra32_to_i420_bsc: v128 BGRA32->3-plane I420 (dst=Y, mask=U, aux_va=V, m_str=uv_str), aux[0]=matrix(0:601,1:709) */
-  KWFEX_DIBDRV_OP_EXT_BLEND_MODES_D2D_32   = 75  /* blend_modes_d2d_32_bsc: v128 4-px D2D blend modes 0..7 (ADD/MUL/SCREEN/DARK/LIGHT/DIFF/EXCL/SUB), preserves dst alpha */
+  KWFEX_DIBDRV_OP_EXT_BLEND_MODES_D2D_32   = 75, /* blend_modes_d2d_32_bsc: v128 4-px D2D blend modes 0..7 (ADD/MUL/SCREEN/DARK/LIGHT/DIFF/EXCL/SUB), preserves dst alpha */
+  KWFEX_DIBDRV_OP_EXT_BGRA32_TO_YUY2       = 76, /* convert_bgra32_to_yuy2_bsc: v128 8-px BGRA32->packed YUY2 4:2:2, aux[0]=matrix(0:601,1:709) */
+  KWFEX_DIBDRV_OP_EXT_GAUSSIAN_5X5_32      = 77  /* gaussian_5x5_32_bsc: v128 5x5 binomial Gaussian [1,4,6,4,1]^2 / 256, 5-row ring reusing blur_stage_row_r2_sc */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

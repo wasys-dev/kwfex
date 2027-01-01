@@ -2458,6 +2458,74 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 67u && req.num_rects == 1u) {
+    /* Exact BGRA32 -> packed YUY2 4:2:2 oracle (matching convert_bgra32_to_yuy2_bsc / op 76):
+     *   offset_x=matrix(0=BT.601, 1=BT.709). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mat = req.offset_x;
+    if (w <= 0 || h <= 0 || (w & 1) != 0 || (mat != 0 && mat != 1)) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint8_t *d8 = dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride;
+        for (int pr = 0; pr < (w >> 1); ++pr) {
+          const uint32_t p0 = s32[pr * 2], p1 = s32[pr * 2 + 1];
+          const int32_t b0 = (int32_t)(p0 & 0xffu), g0 = (int32_t)((p0 >> 8) & 0xffu), r0 = (int32_t)((p0 >> 16) & 0xffu);
+          const int32_t b1 = (int32_t)(p1 & 0xffu), g1 = (int32_t)((p1 >> 8) & 0xffu), r1 = (int32_t)((p1 >> 16) & 0xffu);
+          int32_t y0 = mat ? (((47 * r0 + 157 * g0 + 16 * b0 + 128) >> 8) + 16)
+                           : (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
+          int32_t y1 = mat ? (((47 * r1 + 157 * g1 + 16 * b1 + 128) >> 8) + 16)
+                           : (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
+          const int32_t ra = (r0 + r1 + 1) >> 1, ga = (g0 + g1 + 1) >> 1, ba = (b0 + b1 + 1) >> 1;
+          int32_t u = mat ? (((-26 * ra - 87 * ga + 112 * ba + 128) >> 8) + 128)
+                          : (((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128);
+          int32_t v = mat ? (((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128)
+                          : (((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128);
+          if (y0 < 0) { y0 = 0; } if (y0 > 255) { y0 = 255; }
+          if (y1 < 0) { y1 = 0; } if (y1 > 255) { y1 = 255; }
+          if (u < 0) { u = 0; } if (u > 255) { u = 255; }
+          if (v < 0) { v = 0; } if (v > 255) { v = 255; }
+          d8[pr * 4 + 0] = (uint8_t)y0;
+          d8[pr * 4 + 1] = (uint8_t)u;
+          d8[pr * 4 + 2] = (uint8_t)y1;
+          d8[pr * 4 + 3] = (uint8_t)v;
+        }
+      }
+    }
+  }
+  else if (req.variant == 68u && req.num_rects == 1u) {
+    /* Exact 5x5 Binomial Gaussian Blur [1,4,6,4,1]^2 / 256 oracle
+     * (matching gaussian_5x5_32_bsc / op 77). */
+    const int w = req.dst.width, h = req.dst.height;
+    static const int32_t k5[5] = { 1, 4, 6, 4, 1 };
+    if (w <= 0 || h <= 0) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          uint32_t out = 0u;
+          for (int c = 0; c < 4; ++c) {
+            const int shf = c * 8;
+            uint32_t acc = 0u;
+            for (int ky = -2; ky <= 2; ++ky) {
+              int sy = y + ky; if (sy < 0) { sy = 0; } if (sy >= h) { sy = h - 1; }
+              const uint32_t *sr = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy * req.src.stride);
+              uint32_t hs = 0u;
+              for (int kx = -2; kx <= 2; ++kx) {
+                int sx = x + kx; if (sx < 0) { sx = 0; } if (sx >= w) { sx = w - 1; }
+                hs += ((sr[sx] >> shf) & 0xffu) * (uint32_t)k5[kx + 2];
+              }
+              acc += hs * (uint32_t)k5[ky + 2];
+            }
+            out |= (((acc + 128u) >> 8) << shf);
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
