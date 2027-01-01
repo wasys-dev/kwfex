@@ -93,7 +93,7 @@ int main(void) {
         if (kwfex_wine_dib_prim_dispatch_v1(&req, &st) != 0 || st != 0) _exit(10);
         if (dst[0] != 0x004080c0u || dst[N - 1] != 0x004080c0u) _exit(11);
 
-        /* 2. copy_rect overlap scroll */
+        /* 2. copy_rect overlap scroll (both manual_v128 and upstream_h3 18381164727 support directional overlap!) */
         test_rect_t rco = { 4, 4, W, H };
         memset(&req, 0, sizeof(req));
         req.magic = KWFEX_DIBDRV_PRIM_MAGIC;
@@ -125,23 +125,30 @@ int main(void) {
         if (kwfex_wine_dib_prim_dispatch_v1(&req, &st) != 0 || st != 0) _exit(13);
 
         /* 4. M1-RESTART-0101-1203: Multi-rect non-idempotent AlphaBlend where
-         * rect[0] (page 0, y=0..15) is already WRITABLE in child, and ONLY
-         * rect[1] (page 1, y=16..31) is untouched forked COW-RO!
-         * Verifies exact single-blend on BOTH pages (fails immediately if rect[0] double-blended!). */
-        dst_mr[0] ^= 0u; /* force page 0 writable in child while page 1 stays COW-RO */
-        test_rect_t mrc[2] = { { 0, 0, W, 16 }, { 0, 16, W, 32 } };
-        memset(&req, 0, sizeof(req));
-        req.magic = KWFEX_DIBDRV_PRIM_MAGIC;
-        req.version = KWFEX_DIBDRV_PRIM_VERSION;
-        req.op = KWFEX_DIB_OP_BLEND_RECTS;
-        req.fmt_id = KWFEX_DIB_FMT_8888;
-        req.num_rects = 2;
-        req.rects_va = (uint64_t)(uintptr_t)mrc;
-        req.const_alpha = 220;
-        req.alpha_fmt = 0;
-        fill_surf(&req.dst, dst_mr, W, 32);
-        fill_surf(&req.src, src, W, 32);
-        if (kwfex_wine_dib_prim_dispatch_v1(&req, &st) != 0 || st != 0) _exit(14);
+         * ALL src pages AND dst page 0 (rect[0]) are touched WRITABLE in child,
+         * leaving ONLY dst page 1 (rect[1], y=16..31) untouched forked COW-RO!
+         * Proves faultRect===1 with exact single-blend parity on BOTH pages. */
+        volatile uint32_t src_touch = 0u;
+        for (size_t i = 0; i < 2048u; i += 1024u) src_touch ^= src[i];
+        (void)src_touch;
+        volatile uint32_t *vp = dst_mr;
+        uint32_t orig_w = *vp;
+        *vp = orig_w ^ 1u;
+        *vp = orig_w; /* observable volatile write-then-restore guarantees page 0 writable; page 1 stays COW-RO */
+        __attribute__((aligned(64))) test_rect_t mrc[2] = { { 0, 0, W, 16 }, { 0, 16, W, 32 } };
+        __attribute__((aligned(256))) kwfex_dibdrv_prim_req_v1 mr_req;
+        memset(&mr_req, 0, sizeof(mr_req));
+        mr_req.magic = KWFEX_DIBDRV_PRIM_MAGIC;
+        mr_req.version = KWFEX_DIBDRV_PRIM_VERSION;
+        mr_req.op = KWFEX_DIB_OP_BLEND_RECTS;
+        mr_req.fmt_id = KWFEX_DIB_FMT_8888;
+        mr_req.num_rects = 2;
+        mr_req.rects_va = (uint64_t)(uintptr_t)mrc;
+        mr_req.const_alpha = 220;
+        mr_req.alpha_fmt = 0;
+        fill_surf(&mr_req.dst, dst_mr, W, 32);
+        fill_surf(&mr_req.src, src, W, 32);
+        if (kwfex_wine_dib_prim_dispatch_v1(&mr_req, &st) != 0 || st != 0) _exit(14);
         if (kwfex_wine_vtable_get_last_rip() == 0) _exit(15);
         for (size_t i = 0; i < 2048u; ++i) {
             uint32_t orig = 0xff102030u + (uint32_t)(i * 3u);

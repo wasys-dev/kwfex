@@ -34,9 +34,14 @@ const KWFEX_DIB_FLAG_OVERLAP = 2;
 const h3Dir = process.env.KWFEX_WINE_H3_DIR ? resolve(process.env.KWFEX_WINE_H3_DIR) : null;
 const statsOut = process.env.KWFEX_WINE_STATS_OUT ? resolve(process.env.KWFEX_WINE_STATS_OUT) : null;
 const profile = process.env.KWFEX_WINE_PROFILE || "up64";
+const vtableArm = process.env.KWFEX_WINE_VTABLE_ARM || "manual_v128"; // "manual_v128" | "upstream_h3"
+const isUpstreamH3 = vtableArm === "upstream_h3";
 assert.ok(h3Dir, "KWFEX_WINE_H3_DIR is required");
+assert.ok(vtableArm === "manual_v128" || isUpstreamH3, `invalid KWFEX_WINE_VTABLE_ARM: ${vtableArm}`);
 
-const wasmFile = `kwfex_wine_dib_multi_z3e_v128_${profile}_c2.wasm`;
+const wasmFile = isUpstreamH3
+  ? `dibdrv_full_prims_zc_${profile}.wasm`
+  : `kwfex_wine_dib_multi_z3e_v128_${profile}_c2.wasm`;
 const disp = createMultiOpResidentDispatcher({
   moduleBytes: readFileSync(resolve(h3Dir, wasmFile)),
   profile,
@@ -228,6 +233,29 @@ function rowStartVa(surf, x, y) {
   return BigInt.asUintN(64, surf.bitsVa + BigInt(y) * BigInt(surf.stride) + BigInt(x) * 4n);
 }
 
+function locateFaultRect(req, rdv, faultVa) {
+  const faultPage = faultVa >> 12n;
+  for (let i = 0; i < req.numRects; i++) {
+    const l = rdv.getInt32(i * 16 + 0, true);
+    const t = rdv.getInt32(i * 16 + 4, true);
+    const ri = rdv.getInt32(i * 16 + 8, true);
+    const b = rdv.getInt32(i * 16 + 12, true);
+    const w = ri - l;
+    const h = b - t;
+    if (w <= 0 || h <= 0) continue;
+    const rowBytes = BigInt(w * 4);
+    for (let y = 0; y < h; y++) {
+      const dstVa = rowStartVa(req.dst, l, t + y);
+      if (faultPage >= (dstVa >> 12n) && faultPage <= ((dstVa + rowBytes - 1n) >> 12n)) return i;
+      if (req.op !== KWFEX_DIB_OP_SOLID_RECTS && req.src.bitsVa !== 0n) {
+        const srcVa = rowStartVa(req.src, l + req.offsetX, t + y + req.offsetY);
+        if (faultPage >= (srcVa >> 12n) && faultPage <= ((srcVa + rowBytes - 1n) >> 12n)) return i;
+      }
+    }
+  }
+  return -1;
+}
+
 function triggerCowFaultForRects(kernel, cpu, req, rdv) {
   let lastDstPage = -1n;
   let lastSrcPage = -1n;
@@ -341,7 +369,100 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   };
 
   let finalStatus = KWFEX_WINE_BLEND_OK;
-  if (req.op === KWFEX_DIB_OP_SOLID_RECTS) {
+  if (isUpstreamH3) {
+    // Merged upstream Wine path: execute H3 #111 verbatim-extracted
+    // `dibdrv_full_prims_zc_up64.wasm` directly via `kwfex_dib_zc_dispatch_req(req_va)`.
+    // It performs whole-request atomic multi-rect preflight inside Wasm before the
+    // first pixel store, returning -5/-6/-1 (fault) or 1 (pre-accept unsupported,
+    // e.g. self-overlap memmove -> honest guest stock_x86 counter!).
+    if (req.numRects > 1) trace.multiRectCalls++;
+    const r = disp.dispatchOp({ kernel, memory, cpu, opId: 38, args: [u64(a1)] });
+    if (r.requiredPageFault) {
+      trace.pageFaultUnwinds++;
+      if (req.numRects > 1) trace.multiRectPreflightFaults++;
+      trace.pendingFaultKeys.add(getFaultKey());
+      if (trace.faultTrace.length < 32) {
+        const pr = readCurPgdRip(kernel);
+        const fva = u64(kernel.kwfex_gva_last_fault_addr_v1());
+        const faultRect = req.numRects > 1 ? locateFaultRect(req, rdv, fva) : 0;
+        trace.faultTrace.push({
+          event: req.numRects > 1 ? "multi_rect_preflight_fault" : "single_rect_fault",
+          cpuPtr: `0x${u64(cpu).toString(16)}`,
+          reqVa: `0x${u64(a1).toString(16)}`,
+          op: req.op,
+          numRects: req.numRects,
+          faultRect,
+          faultVa: `0x${fva.toString(16)}`,
+          faultAccess: kernel.kwfex_gva_last_fault_access_v1() >>> 0,
+          ...pr,
+        });
+      }
+      trace.totalDispatchMs += performance.now() - t0;
+      return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+    }
+    if (r.status === -5 || r.status === -6 || r.status === -1) {
+      let faultRect = -1;
+      let faultVa = "0x0";
+      let faultAccess = "write";
+      if (req.numRects > 1) {
+        const pf = preflightAllRects(kernel, memory, cpu, req, rdv);
+        if (!pf.ok) {
+          faultRect = pf.faultRect;
+          faultVa = pf.faultVa;
+          faultAccess = pf.faultAccess;
+        }
+      } else {
+        triggerCowFaultForRects(kernel, cpu, req, rdv);
+        faultRect = 0;
+        faultVa = `0x${u64(kernel.kwfex_gva_last_fault_addr_v1()).toString(16)}`;
+      }
+      if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+        trace.pageFaultUnwinds++;
+        if (req.numRects > 1) trace.multiRectPreflightFaults++;
+        trace.pendingFaultKeys.add(getFaultKey());
+        if (trace.faultTrace.length < 32) {
+          const pr = readCurPgdRip(kernel);
+          trace.faultTrace.push({
+            event: req.numRects > 1 ? "multi_rect_preflight_fault" : "single_rect_fault",
+            cpuPtr: `0x${u64(cpu).toString(16)}`,
+            reqVa: `0x${u64(a1).toString(16)}`,
+            op: req.op,
+            numRects: req.numRects,
+            faultRect,
+            faultVa,
+            faultAccess,
+            ...pr,
+          });
+        }
+      } else {
+        trace.postAcceptFaultCalls++;
+      }
+      trace.totalDispatchMs += performance.now() - t0;
+      return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+    }
+    if (r.status === 1 || r.status === 2) {
+      trace.preAcceptUnsupportedCalls++;
+      finalStatus = r.status;
+    } else if (r.status === KWFEX_WINE_BLEND_OK) {
+      finalStatus = KWFEX_WINE_BLEND_OK;
+      if (req.op === KWFEX_DIB_OP_SOLID_RECTS) trace.slotCommits.solid_rects++;
+      else if (req.op === KWFEX_DIB_OP_COPY_RECT) {
+        const isOverlap = (req.flags & KWFEX_DIB_FLAG_OVERLAP) !== 0 || req.dst.bitsVa === req.src.bitsVa;
+        if (isOverlap) trace.slotCommits.copy_rect_overlap++;
+        else {
+          trace.slotCommits.copy_rect_disjoint++;
+          const l = rdv.getInt32(0, true), t = rdv.getInt32(4, true), ri = rdv.getInt32(8, true), b = rdv.getInt32(12, true);
+          const sk = `${ri - l}x${b - t}`;
+          trace.copyRectSizes[sk] = (trace.copyRectSizes[sk] ?? 0) + 1;
+        }
+      } else if (req.op === KWFEX_DIB_OP_BLEND_RECTS) {
+        trace.slotCommits.blend_rects += req.numRects;
+      }
+    } else {
+      trace.postAcceptFaultCalls++;
+      finalStatus = r.status;
+    }
+  } else if (req.op === KWFEX_DIB_OP_SOLID_RECTS) {
     const r = disp.dispatchOp({
       kernel, memory, cpu, opId: 7,
       args: [u64(req.dst.bitsVa), req.dst.stride | 0, u64(req.rectsVa), req.numRects | 0, req.andMask >>> 0, req.xorMask >>> 0],
@@ -475,6 +596,7 @@ function buildReport(label) {
     ...ds,
     schema: "z2.abi10.vtable_m1.stats.v1",
     label,
+    vtableArm,
     wasmFile,
     contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)",
     m1LiveRoute: "multi_mem_c2_mem1_page_slice",

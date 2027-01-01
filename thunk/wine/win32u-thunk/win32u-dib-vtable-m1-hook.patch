@@ -12,7 +12,7 @@
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,13 +8041,240 @@
+@@ -8036,13 +8041,242 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -156,9 +156,11 @@
 +        __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
 +        return 0;
 +    }
-+    /* Post-accept fault/error: NEVER silently recompute non-idempotent ops on stock x86! */
++    /* Post-accept fault/error: NEVER silently recompute OR return false success! */
 +    __atomic_add_fetch(&kwfex_vt_post_accept_err, 1, __ATOMIC_RELAXED);
 +    fprintf(stderr, "Z2_VTABLE_M1_POST_ACCEPT_FAULT op=%u st=%d rc=%d\n", req->op, st, rc);
++    fflush(stderr);
++    _Exit(241);
 +    return 1;
 +}
 +

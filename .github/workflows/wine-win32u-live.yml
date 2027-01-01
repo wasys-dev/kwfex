@@ -1746,6 +1746,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
+          run-id: '53089958974'
+          name: kwfex-h3-dibdrv-kpf1-live-bundle-a6c0c5fa42e0ee5bc9df6d5d04c21b8298f8a9f8
+          path: inputs/h3-kpf1-upstream
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
           run-id: '52817083327'
           name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
           path: ${{ runner.temp }}/abi10-bundle
@@ -1793,8 +1800,8 @@ jobs:
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
           sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
 
-      - name: Boot live ABI 10 UP64 Linux Wine 11.0 M1 vtable hook (v_stock vs v_m1_vtable) + 3-slot fork-COW
-        timeout-minutes: 25
+      - name: Boot live ABI 10 UP64 Linux Wine 11.0 M1 vtable hook (v_stock vs v_m1_vtable vs v_m1_upstream_h3) + 3-slot fork-COW
+        timeout-minutes: 30
         run: |
           set -euo pipefail
           UNKERNEL="$RUNNER_TEMP/unkernel-vtable-m1"
@@ -1808,6 +1815,17 @@ jobs:
             const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
             fs.writeFileSync(p, src.replace(anchor, repl));
           ' "$UNKERNEL/js/core/kernel.ts"
+
+          H3_KPF1_WASM="$(find inputs/h3-kpf1-upstream -name dibdrv_full_prims_zc_up64.wasm | head -n 1)"
+          test -n "$H3_KPF1_WASM"
+          H3_KPF1_EXPECTED_SHA="6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab"
+          H3_KPF1_ACTUAL_SHA="$(sha256sum "$H3_KPF1_WASM" | awk '{print $1}')"
+          echo "Z2_VTABLE_M1_H3_KPF1_SHA256=$H3_KPF1_ACTUAL_SHA path=$H3_KPF1_WASM"
+          test "$H3_KPF1_ACTUAL_SHA" = "$H3_KPF1_EXPECTED_SHA"
+          H3_KPF1_DIR="$(dirname "$H3_KPF1_WASM")"
+          if [ -f "$H3_KPF1_DIR/SHA256SUMS" ]; then
+            (cd "$H3_KPF1_DIR" && grep -F "dibdrv_full_prims_zc_up64.wasm" SHA256SUMS | sha256sum -c -)
+          fi
 
           C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
           bdir="$RUNNER_TEMP/abi10-bundle"
@@ -1824,6 +1842,7 @@ jobs:
             --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe"
 
           NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="manual_v128" \
           KWFEX_WINE_PROFILE="up64" \
           KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
           node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
@@ -1838,24 +1857,88 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
 
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="upstream_h3" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/$H3_KPF1_DIR" \
+          node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+            --arm v_m1_upstream_h3 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-vtable-m1" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
           node --input-type=module -e '
             import fs from "node:fs";
+            const H3_KPF1_EXPECTED_SHA = "6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab";
             const parse = (a) => [...fs.readFileSync(`out/evidence-vtable-m1/${a}-stdout.txt`, "utf8").matchAll(/^Z2_VTABLE_M1_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
             const base = parse("v_stock");
             const cand = parse("v_m1_vtable");
-            if (base.length !== 14 || cand.length !== 14) throw new Error(`expected 14 M1 vtable results, got base=${base.length} cand=${cand.length}`);
+            const h3up = parse("v_m1_upstream_h3");
+            if (base.length !== 14 || cand.length !== 14 || h3up.length !== 14) {
+              throw new Error(`expected 14 M1 vtable results across 3 arms, got base=${base.length} cand=${cand.length} h3up=${h3up.length}`);
+            }
             const rows = [];
             for (const b of base) {
               const c = cand.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
-              if (!c || c.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              const u = h3up.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+              if (!c || c.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 MANUAL PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              if (!u || u.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 UPSTREAM_H3 PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
               const spd = c.qpc_ms > 0 ? (b.qpc_ms / c.qpc_ms).toFixed(2) : "n/a";
-              rows.push({ op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, vtable_ms: c.qpc_ms, spd: `${spd}x`, iqr_b: c.qpc_batch_iqr_ms, samples: c.samples, sha: b.dst_sha256.slice(0, 12) });
-              console.log(`Z2_VTABLE_M1_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} vtable_ms=${c.qpc_ms} spd=${spd}x iqr_b=${c.qpc_batch_iqr_ms} sha=${b.dst_sha256.slice(0,12)}`);
+              const spdH3 = u.qpc_ms > 0 ? (b.qpc_ms / u.qpc_ms).toFixed(2) : "n/a";
+              rows.push({ op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, vtable_ms: c.qpc_ms, spd: `${spd}x`, h3_up_ms: u.qpc_ms, h3_up_spd: `${spdH3}x`, iqr_b: c.qpc_batch_iqr_ms, h3_up_iqr_b: u.qpc_batch_iqr_ms, samples: c.samples, sha: b.dst_sha256.slice(0, 12) });
+              console.log(`Z2_VTABLE_M1_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} vtable_ms=${c.qpc_ms} spd=${spd}x h3_up_ms=${u.qpc_ms} h3_up_spd=${spdH3}x sha=${b.dst_sha256.slice(0,12)}`);
             }
+            const assertOrderedMrCow = (arm, cow) => {
+              const ft = cow.faultTrace ?? [];
+              const faultIdx = ft.findIndex((e) => e.event === "multi_rect_preflight_fault");
+              if (faultIdx < 0) {
+                throw new Error(`${arm} missing multi_rect_preflight_fault in faultTrace: ${JSON.stringify(ft)}`);
+              }
+              const mrFault = ft[faultIdx];
+              if (mrFault.faultRect !== 1 || cow.multiRectPreflightFaults !== 1) {
+                throw new Error(`${arm} M1-FAULT-RECT-0101-1250 failed: expected faultRect===1 AND multi_pf===1, got faultRect=${mrFault.faultRect} multi_pf=${cow.multiRectPreflightFaults} event=${JSON.stringify(mrFault)} trace=${JSON.stringify(ft)}`);
+              }
+              const commitIdx = ft.findIndex((e, idx) => idx > faultIdx && e.event === "same_rip_restart_commit" && e.cpuPtr === mrFault.cpuPtr && e.reqVa === mrFault.reqVa && e.op === mrFault.op && e.numRects === mrFault.numRects);
+              if (commitIdx <= faultIdx) {
+                throw new Error(`${arm} M1-FAULT-RECT-0101-1250 failed: missing strictly later matching multi-rect restart commit (faultIdx=${faultIdx}): ${JSON.stringify(ft)}`);
+              }
+              const mrCommit = ft[commitIdx];
+              console.log(`Z2_VTABLE_M1_MULTI_RECT_COW=PASS arm=${arm} faultIdx=${faultIdx} commitIdx=${commitIdx} faultRect=${mrFault.faultRect} faultVa=${mrFault.faultVa} cpuPtr=${mrFault.cpuPtr} reqVa=${mrFault.reqVa} numRects=${mrFault.numRects} multi_pf=${cow.multiRectPreflightFaults} pre_accept_fb=${cow.preAcceptUnsupportedCalls} post_accept_err=${cow.postAcceptFaultCalls} pgd_export=${mrFault.pgd ?? "unavailable_in_c2_18316168022"} rip_export=${mrFault.rip ?? "unavailable_in_c2_18316168022"}`);
+              return { faultIdx, commitIdx, mrFault, mrCommit };
+            };
+            const assertStrictGuestCounters = (arm, stderrPath, minAccepted) => {
+              const lines = (fs.readFileSync(stderrPath, "utf8").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? []);
+              console.log(`Z2_VTABLE_M1_GUEST_COUNTERS_LINES arm=${arm} lines=${JSON.stringify(lines)}`);
+              if (lines.length === 0) {
+                throw new Error(`${arm} missing required Z2_VTABLE_M1_GUEST_COUNTERS line in ${stderrPath}`);
+              }
+              const parsed = lines.map((l) => {
+                const m = l.match(/accepted=(\d+)\s+stock_x86=(\d+)\s+pre_accept_fb=(\d+)\s+post_accept_err=(\d+)/);
+                if (!m) throw new Error(`${arm} malformed guest counter line: ${l}`);
+                return { accepted: Number(m[1]), stock_x86: Number(m[2]), pre_accept_fb: Number(m[3]), post_accept_err: Number(m[4]), raw: l };
+              });
+              for (const g of parsed) {
+                if (g.stock_x86 !== 0 || g.pre_accept_fb !== 0 || g.post_accept_err !== 0) {
+                  throw new Error(`${arm} expected stock_x86=0 pre_accept_fb=0 post_accept_err=0, got ${g.raw}`);
+                }
+              }
+              const mainGC = [...parsed].sort((a, b) => b.accepted - a.accepted)[0];
+              if (!mainGC || mainGC.accepted < minAccepted) {
+                throw new Error(`${arm} expected accepted>=${minAccepted}, got ${JSON.stringify(parsed)}`);
+              }
+              return { lines, mainGC };
+            };
+
             const startup = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_vtable-startup-stats.json", "utf8"));
             const pe = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_vtable-stats.json", "utf8"));
             const cow = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_vtable-cow-stats.json", "utf8"));
-            if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed") throw new Error(`WINE-METRICS fail: ${JSON.stringify(pe)}`);
+            if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed") throw new Error(`WINE-METRICS fail (manual): ${JSON.stringify(pe)}`);
             const sc = pe.slotCommits;
             if (sc.solid_rects !== 136 || sc.copy_rect_disjoint !== 136 || sc.copy_rect_overlap !== 272 || sc.blend_rects !== 680) {
               throw new Error(`exact M1 vtable slotCommits mismatch: ${JSON.stringify(sc)} procInit=${JSON.stringify(pe.processInitStats?.slotCommits)}`);
@@ -1875,23 +1958,50 @@ jobs:
             if (totalLayoutChecks < 1 || totalLayoutChecks > 4 || totalLayoutCached < 900) {
               throw new Error(`M1 vtable layout cache mismatch: checks=${totalLayoutChecks} cached=${totalLayoutCached}`);
             }
-            if (cow.pageFaultUnwinds < 4 || cow.sameRipRestarts < 4 || (cow.multiRectPreflightFaults ?? 0) < 1 || (cow.preAcceptUnsupportedCalls ?? 0) !== 0 || (cow.postAcceptFaultCalls ?? 0) !== 0 || cow.x86FallbackCalls !== 0) {
+            if (cow.pageFaultUnwinds < 4 || cow.sameRipRestarts < 4 || (cow.preAcceptUnsupportedCalls ?? 0) !== 0 || (cow.postAcceptFaultCalls ?? 0) !== 0 || cow.x86FallbackCalls !== 0) {
               throw new Error(`M1 vtable 3-slot + multi-rect fork-COW mismatch: ${JSON.stringify(cow)}`);
             }
-            const mrFault = (cow.faultTrace ?? []).find((e) => e.event === "multi_rect_preflight_fault");
-            const mrCommit = (cow.faultTrace ?? []).find((e) => e.event === "same_rip_restart_commit" && mrFault && e.cpuPtr === mrFault.cpuPtr && e.reqVa === mrFault.reqVa && e.op === mrFault.op);
-            if (!mrFault || !mrCommit) {
-              throw new Error(`M1-RESTART-0101-1203 missing correlated (cpuPtr,reqVa,op) multi-rect restart trace: ${JSON.stringify(cow.faultTrace)}`);
+            const manCowTrace = assertOrderedMrCow("manual_v128", cow);
+            const manGC = assertStrictGuestCounters("manual_v128", "out/evidence-vtable-m1/v_m1_vtable-stderr.txt", 1088);
+
+            // Upstream H3 KPF1 192B arm (dibdrv_full_prims_zc_up64.wasm, artifact 18381164727, directional self-overlap enabled!)
+            const h3Startup = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_h3-startup-stats.json", "utf8"));
+            const h3Pe = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_h3-stats.json", "utf8"));
+            const h3Cow = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_h3-cow-stats.json", "utf8"));
+            if (h3Pe.moduleSha256 !== H3_KPF1_EXPECTED_SHA) {
+              throw new Error(`upstream_h3 moduleSha256 mismatch: expected ${H3_KPF1_EXPECTED_SHA}, got ${h3Pe.moduleSha256}`);
             }
-            console.log(`Z2_VTABLE_M1_MULTI_RECT_COW=PASS faultRect=${mrFault.faultRect} faultVa=${mrFault.faultVa} cpuPtr=${mrFault.cpuPtr} reqVa=${mrFault.reqVa} multi_pf=${cow.multiRectPreflightFaults} pre_accept_fb=${cow.preAcceptUnsupportedCalls} post_accept_err=${cow.postAcceptFaultCalls} pgd_export=${mrFault.pgd ?? "unavailable_in_c2_18316168022"}`);
-            const guestCounters = (fs.readFileSync("out/evidence-vtable-m1/v_m1_vtable-stderr.txt", "utf8").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? []);
-            console.log(`Z2_VTABLE_M1_GUEST_COUNTERS_LINES=${JSON.stringify(guestCounters)}`);
-            if (guestCounters.some((l) => !l.includes("post_accept_err=0"))) {
-              throw new Error(`unexpected post_accept_err in guest counters: ${JSON.stringify(guestCounters)}`);
+            if (h3Pe.liveWineModeDAccepted !== true || h3Pe.pageSliceStatsStatus !== "observed") {
+              throw new Error(`WINE-METRICS fail (upstream_h3): ${JSON.stringify(h3Pe)}`);
             }
-            const summary = { schema: "z2.abi10.live_wine_vtable_m1.summary.v2", policy: "M1-RESTART-0101-1203", contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)", m1LiveRoute: "multi_mem_c2_mem1_page_slice", c2KernelArtifact: 18316168022, h3Artifact: 18370094464, cases: 14, rows, slotCommits: sc, multiRectCalls: pe.multiRectCalls, guestCounters, copyRectSizes: ps, hostOverhead: { totalLayoutChecks, totalLayoutCached, probe: pe.hostOverhead }, startupStats: startup, peStats: pe, cowStats: cow };
+            const h3sc = h3Pe.slotCommits;
+            if (h3sc.solid_rects !== 136 || h3sc.copy_rect_disjoint !== 136 || h3sc.copy_rect_overlap !== 272 || h3sc.blend_rects !== 680) {
+              throw new Error(`upstream_h3 exact 3-slot slotCommits mismatch: ${JSON.stringify(h3sc)} procInit=${JSON.stringify(h3Pe.processInitStats?.slotCommits)}`);
+            }
+            if ((h3Pe.multiRectCalls ?? 0) < 136) {
+              throw new Error(`upstream_h3 multiRectCalls<136: ${h3Pe.multiRectCalls}`);
+            }
+            const h3ps = h3Pe.copyRectSizes ?? {};
+            if (Object.keys(h3ps).length !== 2 || h3ps["64x64"] !== 68 || h3ps["256x256"] !== 68) {
+              throw new Error(`upstream_h3 copyRectSizes mismatch: ${JSON.stringify(h3ps)}`);
+            }
+            if (h3Pe.copyAccounting.pixelStagingBytes !== 0 || h3Pe.copyAccounting.metadataCopyBytes <= 0 || h3Pe.x86FallbackCalls !== 0) {
+              throw new Error(`upstream_h3 accounting mismatch: ${JSON.stringify(h3Pe.copyAccounting)}`);
+            }
+            if ((h3Pe.preAcceptUnsupportedCalls ?? 0) !== 0 || (h3Pe.postAcceptFaultCalls ?? 0) !== 0) {
+              throw new Error(`upstream_h3 expected zero fallbacks/errors with 18381164727, got pre=${h3Pe.preAcceptUnsupportedCalls} post=${h3Pe.postAcceptFaultCalls}`);
+            }
+            if (h3Cow.pageFaultUnwinds < 4 || h3Cow.sameRipRestarts < 4 || (h3Cow.preAcceptUnsupportedCalls ?? 0) !== 0 || (h3Cow.postAcceptFaultCalls ?? 0) !== 0 || h3Cow.x86FallbackCalls !== 0) {
+              throw new Error(`upstream_h3 fork-COW mismatch: ${JSON.stringify(h3Cow)}`);
+            }
+            const h3CowTrace = assertOrderedMrCow("upstream_h3", h3Cow);
+            const h3GC = assertStrictGuestCounters("upstream_h3", "out/evidence-vtable-m1/v_m1_upstream_h3-stderr.txt", 1088);
+            const h3LayoutChecks = (h3Startup.hostOverhead?.layoutChecksPerformed ?? 0) + (h3Pe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (h3Pe.hostOverhead?.layoutChecksPerformed ?? 0);
+            const h3LayoutCached = (h3Startup.hostOverhead?.layoutChecksCached ?? 0) + (h3Pe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (h3Pe.hostOverhead?.layoutChecksCached ?? 0);
+
+            const summary = { schema: "z2.abi10.live_wine_vtable_m1.summary.v4", policy: "M1-FAULT-RECT-0101-1250", contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)", m1LiveRoute: "multi_mem_c2_mem1_page_slice", c2KernelArtifact: 18316168022, h3ManualArtifact: 18370094464, h3UpstreamRun: 53089958974, h3UpstreamArtifact: 18381164727, armModuleSha256: { v_m1_vtable: pe.moduleSha256, v_m1_upstream_h3: h3Pe.moduleSha256 }, cases: 14, rows, slotCommits: sc, multiRectCalls: pe.multiRectCalls, guestCounters: manGC.lines, mainGuestCounter: manGC.mainGC, copyRectSizes: ps, hostOverhead: { totalLayoutChecks, totalLayoutCached, probe: pe.hostOverhead }, orderedMultiRectCow: { faultIdx: manCowTrace.faultIdx, commitIdx: manCowTrace.commitIdx, faultRect: manCowTrace.mrFault.faultRect }, startupStats: startup, peStats: pe, cowStats: cow, upstreamH3: { slotCommits: h3sc, multiRectCalls: h3Pe.multiRectCalls, preAcceptUnsupportedCalls: h3Pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: h3Pe.postAcceptFaultCalls, guestCounters: h3GC.lines, mainGuestCounter: h3GC.mainGC, copyRectSizes: h3ps, hostOverhead: { totalLayoutChecks: h3LayoutChecks, totalLayoutCached: h3LayoutCached, probe: h3Pe.hostOverhead }, orderedMultiRectCow: { faultIdx: h3CowTrace.faultIdx, commitIdx: h3CowTrace.commitIdx, faultRect: h3CowTrace.mrFault.faultRect }, startupStats: h3Startup, peStats: h3Pe, cowStats: h3Cow } };
             fs.writeFileSync("out/evidence-vtable-m1/live-wine-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} layout_checks=${totalLayoutChecks} layout_cached=${totalLayoutCached} pixel_staging_bytes=0 metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} pre_accept_fb=${cow.preAcceptUnsupportedCalls} post_accept_err=${cow.postAcceptFaultCalls} vm_halts=2/2`);
+            console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=3/3 cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} layout_checks=${totalLayoutChecks} layout_cached=${totalLayoutCached} pixel_staging_bytes=0 metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_pre_accept_fb=${h3GC.mainGC.pre_accept_fb} h3_up_post_accept_err=${h3GC.mainGC.post_accept_err} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} h3_up_cow_pf=${h3Cow.pageFaultUnwinds} h3_up_cow_restarts=${h3Cow.sameRipRestarts} vm_halts=3/3`);
           ' | tee out/evidence-vtable-m1/summary-banner.txt
 
       - name: Upload live M1 vtable hook evidence

@@ -169,7 +169,8 @@ try {
   console.log(`Z2_VTABLE_M1_WINE_RUN=PASS arm=${arm} ms=${mr.ms}`);
 
   if (cowProbePath && arm !== "v_stock") {
-    const cr = await runCmd("/tmp/z2-vt/cow_probe", { user: "user", timeout: 60 });
+    const vtArm = process.env.KWFEX_WINE_VTABLE_ARM || "manual_v128";
+    const cr = await runCmd(`KWFEX_WINE_VTABLE_ARM=${vtArm} /tmp/z2-vt/cow_probe`, { user: "user", timeout: 60 });
     writeFileSync(join(outDir, `${arm}-cow-probe.log`), `code=${cr.code}\n${cr.out}\n${cr.err}\n`);
     if (cr.code !== 0 || !cr.out.includes("Z2_LIVE_VTABLE_M1_COW_FORK_PASS=1")) {
       throw new Error(`wine_vtable_m1_cow_fork_probe failed for ${arm}: code=${cr.code}\n${cr.out}\n${cr.err}`);
