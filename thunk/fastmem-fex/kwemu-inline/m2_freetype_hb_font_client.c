@@ -210,6 +210,8 @@ cleanup:
 	return 1;
 }
 
+#include "m2_freetype_hb_draw.inc"
+
 int main(void)
 {
 	static const FT_ULong codes[] = { 'A', 'g', 0x03a9, 0x0633 };
@@ -219,6 +221,8 @@ int main(void)
 	struct result first[2] = {{0}}, current[2];
 	hb_position_t advances[sizeof(codes) / sizeof(codes[0])];
 	uint64_t shape_ns[SHAPE_ROUNDS];
+	uint64_t draw_hash = 0;
+	unsigned moves = 0, lines = 0, quadratics = 0, closes = 0;
 	uint64_t advance_hash = UINT64_C(14695981039346656037);
 	unsigned checks = 0;
 	hb_codepoint_t name_glyph = 0, from_name = 0, variation = 0;
@@ -268,6 +272,9 @@ int main(void)
 	}
 	stage = "shape_timing";
 	if (!measure_shapes(borrowed, first, shape_ns)) goto done;
+	stage = "outline_callbacks";
+	if (!measure_outline_paths(font, &draw_hash, &moves, &lines, &quadratics, &closes))
+		goto done;
 	ok = 1;
 done:
 	if (font) hb_font_destroy(font);
@@ -289,6 +296,7 @@ done:
 	       (int)advances[0], (int)advances[1], (int)advances[2], (int)advances[3], SHAPE_PAIRS, SHAPE_WARMUPS);
 	for (unsigned i = 0; i < SHAPE_ROUNDS; ++i)
 		printf("%s%" PRIu64, i ? "," : "", shape_ns[i]);
-	printf("]}\n");
+	printf("],\"drawHash\":\"%016" PRIx64 "\",\"drawCounts\":[%u,%u,%u,%u]}\n",
+	       draw_hash, moves, lines, quadratics, closes);
 	return 0;
 }

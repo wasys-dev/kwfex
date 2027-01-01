@@ -50,7 +50,7 @@ printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status || {
 mkdir "$work/src"
 tar -xJf "$archive" --strip-components=1 -C "$work/src"
 src="$work/src/src"
-[[ -f $src/harfbuzz.cc && -f $src/hb.h && -f $src/hb-ft.cc && -f $src/hb-ft.h ]] || {
+[[ -f $src/harfbuzz.cc && -f $src/hb.h && -f $src/hb-ft.cc && -f $src/hb-ft.h && -f $src/hb-draw.cc ]] || {
   echo "unexpected HarfBuzz archive layout" >&2; exit 1;
 }
 # The amalgamation includes hb-ft.cc. Leave its backend disabled here so
@@ -60,16 +60,23 @@ src="$work/src/src"
 grep -Fxq '#include "hb-ft.cc"' "$src/harfbuzz.cc" || {
   echo "HarfBuzz amalgamation does not include hb-ft.cc" >&2; exit 1;
 }
+grep -Fxq '#include "hb-draw.cc"' "$src/harfbuzz.cc" || {
+  echo "HarfBuzz amalgamation does not include hb-draw.cc" >&2; exit 1;
+}
 
-# Both clients rasterize via FreeType. Keep HarfBuzz's optional draw and
-# color-paint callbacks out of the font table, consistently across all TUs.
-features=(-DHB_NO_DRAW -DHB_NO_PAINT)
+# Keep color-paint callbacks disabled consistently; the font client uses
+# HarfBuzz's draw callbacks with the native FreeType outline decomposer.
+features=(-DHB_NO_PAINT)
 g++ "${features[@]}" -O2 -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
   -UHAVE_CONFIG_H -UHAVE_FREETYPE -I "$ft/include" -I "$src" \
   -c "$src/harfbuzz.cc" -o "$work/harfbuzz.o"
 g++ "${features[@]}" -O2 -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
   -UHAVE_CONFIG_H -DHAVE_FREETYPE -I "$ft/include" -I "$src" \
   -c "$src/hb-ft.cc" -o "$work/hb-ft.o"
+nm --defined-only "$work/harfbuzz.o" | awk '{print $3}' | sort -u > "$work/core-defined"
+for sym in hb_draw_funcs_create hb_font_draw_glyph_or_fail; do
+  grep -Fxq "$sym" "$work/core-defined" || { echo "HarfBuzz draw core missing $sym" >&2; exit 1; }
+done
 # Retain the real adapter sections reachable from the one API the client uses.
 # The full object also contains a lazy, process-wide FreeType library and font
 # backend; neither is needed by hb_ft_face_create_referenced.
@@ -172,6 +179,10 @@ done <<< "$deps"
 ld -r --gc-sections -u hb_ft_font_create_referenced -u hb_ft_font_get_ft_face \
   -u hb_ft_font_set_load_flags -u hb_ft_font_get_load_flags \
   "$work/hb-ft.o" -o "$work/hb-ft-font.o"
+nm --undefined-only "$work/hb-ft-font.o" | awk '{print $NF}' | sort -u > "$work/font-adapter-imports"
+grep -Fxq FT_Outline_Decompose "$work/font-adapter-imports" || {
+  echo 'hb-ft font adapter lacks FT_Outline_Decompose' >&2; exit 1;
+}
 gcc "${features[@]}" -O2 -Wall -Wextra -Werror -fno-pie -I "$ft/include" -I "$src" \
   -Dmain=file_client_main -c "$here/m2_freetype_hb_font_client.c" -o "$work/font-client.o"
 g++ -no-pie -static-libstdc++ -static-libgcc "$work/init.o" "$work/font-client.o" \
@@ -180,6 +191,14 @@ g++ -no-pie -static-libstdc++ -static-libgcc "$work/init.o" "$work/font-client.o
 check_elf "$work/hb-font-client" 'EXEC ('
 nm -D --undefined-only "$work/hb-font-client" | \
   awk '$NF ~ /^FT_/ {sub(/@.*/, "", $NF); print $NF}' | sort -u > "$work/font-imports"
+nm -D --defined-only "$dso/stock/libfreetype.so.6" | \
+  awk '{sub(/@.*/, "", $NF); print $NF}' | sort -u > "$work/stock-exports"
+comm -23 "$work/font-imports" "$work/stock-exports" > "$work/font-stock-missing"
+if [[ -s $work/font-stock-missing ]]; then
+  echo 'Missing hb-ft font imports in the stock DSO:' >&2
+  cat "$work/font-stock-missing" >&2
+  exit 1
+fi
 comm -23 "$work/font-imports" "$work/stream-exports" > "$work/font-missing"
 if [[ -s $work/font-missing ]]; then
   echo 'Missing hb-ft font imports in the stream DSO:' >&2
@@ -194,7 +213,7 @@ if (( stream_window )); then
     exit 1
   fi
 fi
-for sym in FT_Get_Advance FT_Get_Glyph_Name FT_Get_Name_Index FT_Face_GetCharVariantIndex; do
+for sym in FT_Get_Advance FT_Get_Glyph_Name FT_Get_Name_Index FT_Face_GetCharVariantIndex FT_Outline_Decompose; do
   grep -Fxq "$sym" "$work/font-imports" || { echo "hb-ft font missing $sym" >&2; exit 1; }
 done
 install -m 0755 "$work/hb-client" "$work/hb-font-client" "$out/"

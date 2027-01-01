@@ -34,8 +34,12 @@ for (const arm of arms) {
     for (const hash of hashes) assert.match(hash, /^[0-9a-f]{16}$/);
   }
   assert.match(r.advanceHash, /^[0-9a-f]{16}$/);
-  // Samples vary by boot. All other output, including shape and pixel hashes,
-  // must match the stock result exactly.
+  assert.match(r.drawHash, /^[0-9a-f]{16}$/, arm + ': draw hash');
+  assert(Array.isArray(r.drawCounts) && r.drawCounts.length === 4 &&
+    r.drawCounts.every(n => Number.isSafeInteger(n) && n > 0), arm + ': draw callbacks');
+  assert.equal(r.drawCounts[0], r.drawCounts[3], arm + ': closed contours');
+  // Samples vary by boot. All other output, including the A/g outline draw
+  // callbacks and the shape and pixel hashes, must match stock exactly.
   const { shapeNs, ...identity } = r;
   reference ??= identity;
   assert.deepEqual(identity, reference, arm + ': hb-ft result parity');
@@ -56,7 +60,8 @@ for (const arm of arms) {
   assert.equal(h.restartAttempts, h.resumedAttempts);
   assert.equal(h.dispatches, h.completed + h.rejected);
   assert.equal(h.slotRenders, r.rounds * (r.glyphCounts[0] + r.glyphCounts[1]));
-  assert(h.outlineGlyphs >= h.slotRenders);
+  // Two rounds of A/g outline draws load four extra glyphs without rendering.
+  assert(h.outlineGlyphs >= h.slotRenders + 4, arm + ': additional outline loads');
   // The baseline must issue scalar advances for hb-ft, beyond the four
   // explicit probes. The window must actually return multi-value requests.
   assert(Number.isSafeInteger(h.advanceQueries) && h.advanceQueries > 0);
@@ -70,7 +75,7 @@ for (const arm of arms) {
   assert(h.glyphNameQueries > 0 && h.nameIndexQueries > 0 && h.charVariantQueries > 0);
   calls[arm] = { glyphNames: h.glyphNameQueries, nameIndices: h.nameIndexQueries,
     variants: h.charVariantQueries, advanceQueries: h.advanceQueries, advanceValues: h.advanceValues,
-    rendered: h.slotRenders, resumedFaults: h.resumedAttempts };
+    rendered: h.slotRenders, outlineGlyphs: h.outlineGlyphs, resumedFaults: h.resumedAttempts };
 }
 
 const orders = {};
@@ -82,5 +87,5 @@ for (const [order, suffix] of [['stock-thunk-window', ''], ['window-thunk-stock'
     ratios: { stockOverThunk: stock / thunk, stockOverWindow: stock / window,
       thunkOverWindow: thunk / window } };
 }
-console.log(JSON.stringify({ scope: 'UP64 HarfBuzz hb-ft shape time, 8 pairs per sample',
+console.log(JSON.stringify({ scope: 'UP64 HarfBuzz hb-ft shaping only, 8 pairs per sample; drawing and rasterization excluded',
   boots: arms.length, shapeWarmups: 1, result: reference, measurements, calls, orders }));

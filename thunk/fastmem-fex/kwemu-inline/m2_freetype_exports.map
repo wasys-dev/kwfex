@@ -26,6 +26,7 @@
     FT_Vector_Length;
     FT_Vector_Unit;
     FT_Outline_Get_CBox;
+    FT_Outline_Decompose;
     FT_Outline_Translate;
     FT_Outline_Transform;
     FT_Outline_Embolden;
