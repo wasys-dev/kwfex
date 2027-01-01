@@ -48,7 +48,7 @@ int32_t ab_can_flatten(
   return ab_can_flatten_impl(dst_va, d_stride, src_va, s_stride, w, h);
 }
 
-static inline int32_t ab_8888_scalar_impl(
+static inline __attribute__((always_inline)) int32_t ab_8888_scalar_impl(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
     uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_compression,
@@ -94,7 +94,7 @@ static inline int32_t ab_8888_scalar_impl(
   return 0;
 }
 
-static inline int32_t ab_32_scalar_impl(
+static inline __attribute__((always_inline)) int32_t ab_32_scalar_impl(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
     int32_t r_shift, int32_t g_shift, int32_t b_shift,

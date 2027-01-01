@@ -14,21 +14,21 @@ extern v128_t back_load_v128(uint64_t off);
 __attribute__((import_module("kwfex_backing_raw"), import_name("store_v128")))
 extern void back_store_v128(uint64_t off, v128_t val);
 
-static inline v128_t div255_round_u16x8(v128_t x) {
+static inline __attribute__((always_inline)) v128_t div255_round_u16x8(v128_t x) {
   const v128_t t = wasm_i16x8_add(x, wasm_i16x8_splat(127));
   return wasm_u16x8_shr(
       wasm_i16x8_add(wasm_i16x8_add(t, wasm_i16x8_splat(1)), wasm_u16x8_shr(t, 8)),
       8);
 }
 
-static inline v128_t pack_wine_or_4px(v128_t p01, v128_t p23) {
+static inline __attribute__((always_inline)) v128_t pack_wine_or_4px(v128_t p01, v128_t p23) {
   const v128_t m_ff = wasm_i16x8_splat(0x00ff);
   const v128_t lo = wasm_u8x16_narrow_i16x8(wasm_v128_and(p01, m_ff), wasm_v128_and(p23, m_ff));
   const v128_t hi = wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(p01, 8), wasm_u16x8_shr(p23, 8));
   return wasm_v128_or(lo, wasm_i32x4_shl(hi, 8));
 }
 
-static inline int32_t ab_8888_simd_impl(
+static inline __attribute__((always_inline)) int32_t ab_8888_simd_impl(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
     uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_compression,
@@ -122,7 +122,7 @@ static inline int32_t ab_8888_simd_impl(
   return 0;
 }
 
-static inline int32_t ab_32_simd_impl(
+static inline __attribute__((always_inline)) int32_t ab_32_simd_impl(
     uint64_t dst_va_row0, uint64_t src_va_row0,
     int32_t w, int32_t h, int32_t d_stride, int32_t s_stride,
     int32_t r_shift, int32_t g_shift, int32_t b_shift,
