@@ -1645,6 +1645,95 @@ extern "C" int32_t m2r_done_library(uint64_t lib_handle) {
   return kwfex_tg_handle_free(&g_ft_handles, lib_handle, 1u);
 }
 
+/* Host-only shutdown, after guest execution has stopped. In contrast to
+ * m2r_done_face, this never reads or writes GuestVA: public views may already
+ * have been unmapped. Keep the handle table initialized so freed generations
+ * stay invalid if the host later creates another library. */
+extern "C" int32_t m2r_dispose_private(void) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  if (!g_init_done) return 0;
+
+  uint64_t face_handles[KWFEX_FT_MAX_FACES] = {};
+  /* Check ownership before freeing anything. A library must not destroy a
+   * face still owned by another handle, and aliases must not be freed twice. */
+  for (uint32_t i = 0u; i < KWFEX_TG_MAX_HANDLES; ++i) {
+    const kwfex_tg_handle_slot_t *slot = &g_ft_handles.slots[i];
+    if (!slot->used) continue;
+    if (!slot->ptr || !slot->gen) return -KWFEX_GVA_ST_PROT;
+    const uint64_t handle = (static_cast<uint64_t>(slot->gen) << 32u) | (i + 1u);
+    if (slot->kind == 1u) {
+      for (uint32_t j = 0u; j < i; ++j) {
+        const kwfex_tg_handle_slot_t *other = &g_ft_handles.slots[j];
+        if (other->used && other->kind == 1u && other->ptr == slot->ptr)
+          return -KWFEX_GVA_ST_PROT;
+      }
+    } else if (slot->kind == 2u) {
+      uint32_t f = 0u;
+      while (f < KWFEX_FT_MAX_FACES && slot->ptr != &g_ft_faces[f]) ++f;
+      if (f == KWFEX_FT_MAX_FACES || face_handles[f]) return -KWFEX_GVA_ST_PROT;
+      const ft_priv_face_wrap_t *fw = &g_ft_faces[f];
+      if (!fw->face || !fw->font_buf ||
+          !kwfex_tg_handle_resolve(&g_ft_handles, fw->lib_handle, 1u))
+        return -KWFEX_GVA_ST_PROT;
+      face_handles[f] = handle;
+    } else {
+      return -KWFEX_GVA_ST_PROT;
+    }
+  }
+  for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) {
+    const ft_priv_face_wrap_t *fw = &g_ft_faces[i];
+    if ((fw->face != nullptr) != (face_handles[i] != 0u) ||
+        (!fw->face && fw->font_buf)) return -KWFEX_GVA_ST_PROT;
+    if (!fw->face) continue;
+    for (uint32_t j = 0u; j < i; ++j) {
+      const ft_priv_face_wrap_t *other = &g_ft_faces[j];
+      if (other->face == fw->face || other->font_buf == fw->font_buf)
+        return -KWFEX_GVA_ST_PROT;
+    }
+  }
+
+  m2r_invalidate_pending_glyphs();
+  uint32_t faces = 0u, libraries = 0u;
+  int32_t failure = 0;
+  for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) {
+    if (!face_handles[i]) continue;
+    ft_priv_face_wrap_t *fw = &g_ft_faces[i];
+    const FT_Error error = FT_Done_Face(fw->face);
+    if (error) {
+      if (!failure) failure = -30 - static_cast<int32_t>(error);
+      continue;
+    }
+    ++faces;
+    kwfex_ft_priv_free(fw->font_buf);
+    *fw = {};
+    const int32_t rc = kwfex_tg_handle_free(&g_ft_handles, face_handles[i], 2u);
+    if (rc != 0 && !failure) failure = rc;
+  }
+  for (uint32_t i = 0u; i < KWFEX_TG_MAX_HANDLES; ++i) {
+    const kwfex_tg_handle_slot_t *slot = &g_ft_handles.slots[i];
+    if (!slot->used || slot->kind != 1u) continue;
+    const uint64_t handle = (static_cast<uint64_t>(slot->gen) << 32u) | (i + 1u);
+    bool has_face = false;
+    for (uint32_t f = 0u; f < KWFEX_FT_MAX_FACES; ++f)
+      if (g_ft_faces[f].face && g_ft_faces[f].lib_handle == handle) has_face = true;
+    /* If a face could not be closed, leave its library and handle intact. */
+    if (has_face) {
+      if (!failure) failure = -KWFEX_GVA_ST_PROT;
+      continue;
+    }
+    const FT_Error error = FT_Done_Library(static_cast<FT_Library>(slot->ptr));
+    if (error) {
+      if (!failure) failure = -80 - static_cast<int32_t>(error);
+      continue;
+    }
+    ++libraries;
+    const int32_t rc = kwfex_tg_handle_free(&g_ft_handles, handle, 1u);
+    if (rc != 0 && !failure) failure = rc;
+  }
+  return failure ? failure : static_cast<int32_t>((libraries << 16u) | faces);
+}
+
 static int32_t new_memory_face_indexed(
     uint64_t packed_args_va, uint64_t live_epoch,
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap,

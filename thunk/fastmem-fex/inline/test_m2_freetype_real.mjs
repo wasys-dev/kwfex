@@ -110,7 +110,7 @@ function verifyFullSize(readFn, oracle, faceVa, expected, label) {
   return sizeVa;
 }
 
-function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
+function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn, guardWritesFn) {
   const inArena = (p) => p >= VA_ARENA && p < VA_ARENA + BigInt(ARENA_CAP);
   const VA_ARGS  = 0x80_a000_0000n;
   const VA_RET   = 0x80_a010_0000n;
@@ -128,6 +128,7 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   mapFn(VA_ARENA, 4096);
   writeFn(VA_FONT, fontBytes);
 
+  const privateBaseline = ex.m2r_priv_bytes_live();
   ok(ex.m2r_init_library(VA_OUT) === 0, `${label} init_library ok`);
   const libH = Buffer.from(readFn(VA_OUT, 8)).readBigUInt64LE(0);
   ok(libH > 0xffffffffn, `${label} opaque FT_Library handle`);
@@ -638,10 +639,39 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   ok(readFn(faceVa, 24).every((v) => v === 0), `${label} Linux-MM face zeroed`);
   ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, VA_OUT + 16n) === -2,
     `${label} post-free UAF rejected=-2`);
-  if (label === "wasm64") {
-    ok(ex.m2r_done_library(libH) === 0 && ex.m2r_done_library(libH) < 0,
-      "wasm64 parity library closes and its old handle is rejected");
+  ok(ex.m2r_done_library(libH) === 0 && ex.m2r_done_library(libH) < 0,
+    `${label} normal library close rejects its old handle`);
+  /* Leave two real libraries and their loaded faces open at shutdown. No
+   * guest publication is permitted during private cleanup. */
+  ok(ex.m2r_init_library(VA_OUT + 600n) === 0 && ex.m2r_init_library(VA_OUT + 608n) === 0,
+    `${label} cleanup libraries open`);
+  const cleanupLibs = [600n, 608n].map(off => Buffer.from(readFn(VA_OUT + off, 8)).readBigUInt64LE(0));
+  const cleanupFaces = [];
+  for (const [i, lib, arena] of [[0, cleanupLibs[0], VA_ARENA], [1, cleanupLibs[1], VA_SECOND]]) {
+    argsB.writeBigUInt64LE(lib, 0); writeFn(VA_ARGS, argsB);
+    const out = VA_OUT + 624n + BigInt(i * 16);
+    ok(ex.m2r_new_memory_face(VA_ARGS, 42n, arena, 65536, out, out + 8n) === 0,
+      `${label} cleanup face ${i + 1} opens`);
+    const face = Buffer.from(readFn(out, 8)).readBigUInt64LE(0);
+    cleanupFaces.push(face);
+    ok(ex.m2r_load_char_publish(face, oracle.pixel_size, 65, arena, 65536, VA_OUT + 664n + BigInt(i * 8)) === 0,
+      `${label} cleanup face ${i + 1} loads a glyph`);
   }
+  const guestSpans = [[VA_ARENA, 4096], [VA_SECOND, 4096], [VA_OUT, 4096], [VA_ARGS, 32]];
+  const guestBefore = guestSpans.map(([va, len]) => Buffer.from(readFn(va, len)));
+  const freesBefore = ex.m2r_priv_free_count(), releaseWrites = guardWritesFn();
+  let disposed, disposedAgain;
+  try {
+    disposed = ex.m2r_dispose_private();
+    disposedAgain = ex.m2r_dispose_private();
+  } finally { releaseWrites(); }
+  ok(disposed === ((2 << 16) | 2) && disposedAgain === 0 &&
+     ex.m2r_priv_free_count() > freesBefore && ex.m2r_priv_bytes_live() === privateBaseline &&
+     ex.m2r_lmm_arena_used() === 0, `${label} disposal releases two libraries and faces, then returns zero`);
+  ok(guestSpans.every(([va, len], i) => Buffer.from(readFn(va, len)).equals(guestBefore[i])),
+    `${label} disposal leaves guest data unchanged`);
+  ok(cleanupFaces.every(face => ex.m2r_done_face(face) < 0) &&
+     cleanupLibs.every(lib => ex.m2r_done_library(lib) < 0), `${label} disposed handles are invalid`);
   if (dummyWritesFn) ok(dummyWritesFn() === 0, `${label} zero dummy writes`);
   return { ok: true, privAllocs, lmmAllocs, lmmUsed, benchBytes, benchMedianMs };
 }
@@ -710,6 +740,12 @@ class MockHost {
     }
     return out;
   }
+  forbidWrites() {
+    const bytes = this.bytes(), start = Number(this.tlbW), len = DTLB_ENTRIES * 16;
+    const saved = bytes.slice(start, start + len), dv = this.dv();
+    for (let i = 0; i < DTLB_ENTRIES; i++) dv.setBigUint64(start + i * 16, INVALID_TAG, true);
+    return () => bytes.set(saved, start);
+  }
   imports() {
     const fail = (n) => () => { throw new Error(`unexpected slow import ${n}`); };
     return {
@@ -756,7 +792,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const ex = new WebAssembly.Instance(mod, h.imports()).exports;
   ok(ex.m2r_ptr_size() === 4 && ex.m2r_long_size() === 4, `${label} wasm32 ABI ptr=4 long=4`);
   const res = verifyParity(label, ex, (v, n) => h.readBytes(v, n), (v, b) => h.writeBytes(v, b),
-    (v, n, opts) => h.mapRange(v, n, opts), () => h.dummyWrites);
+    (v, n, opts) => h.mapRange(v, n, opts), () => h.dummyWrites, () => h.forbidWrites());
   summary[label] = { ...res, imports: fnImports.length, dummyWrites: h.dummyWrites };
 }
 
@@ -806,7 +842,7 @@ if (w64Path) {
     }
   };
   let w64Inst;
-  let w64Reads = 0, w64Writes = 0;
+  let w64Reads = 0, w64Writes = 0, forbidGuestWrites = false;
   let onWritePreflight = null;
   let watchedFontBase = 0n, watchedFontBytes = 0, watchedFontPreflights = 0;
   let watchedDescriptorBase = 0n, watchedDescriptorReads = 0;
@@ -817,6 +853,7 @@ if (w64Path) {
         return 0;
       },
       preflight_write_span: (va, len) => {
+        if (forbidGuestWrites) throw new Error("guest write preflight during disposal");
         if (onWritePreflight) { const cb = onWritePreflight; onWritePreflight = null; cb(); }
         return checkSpanWritable(va, len);
       },
@@ -845,6 +882,7 @@ if (w64Path) {
         return span;
       },
       page_slice_write_span: (va, maxB, outOffPtr) => {
+        if (forbidGuestWrites) throw new Error("guest write slice during disposal");
         const cur = BigInt.asUintN(64, BigInt(va));
         if (roPages.has(cur & ~PAGE_MASK)) return -5;
         w64Writes++;
@@ -859,6 +897,7 @@ if (w64Path) {
           .set(backBuf.subarray(Number(srcOff), Number(srcOff) + Number(n)), Number(dst));
       },
       copy_p2b: (dstOff, src, n) => {
+        if (forbidGuestWrites) throw new Error("guest write during disposal");
         backBuf.set(new Uint8Array(w64Inst.exports.memory.buffer)
           .subarray(Number(src), Number(src) + Number(n)), Number(dstOff));
       },
@@ -868,7 +907,10 @@ if (w64Path) {
   const w64Ex = w64Inst.exports;
   ok(w64Ex.m2r_ptr_size() === 8 && w64Ex.m2r_long_size() === 8,
     `wasm64 LP64 runtime ptr=${w64Ex.m2r_ptr_size()} long=${w64Ex.m2r_long_size()}`);
-  const w64Res = verifyParity("wasm64", w64Ex, readFn, writeFn, mapRange, null);
+  const w64Res = verifyParity("wasm64", w64Ex, readFn, writeFn, mapRange, null, () => {
+    forbidGuestWrites = true;
+    return () => { forbidGuestWrites = false; };
+  });
   /* Measure cold FT_New_Memory_Face vs warm 64-glyph batch page-slice counts! */
   const VA_C = 0x80_a700_0000n, VA_CF = 0x80_a710_0000n, VA_CA = 0x80_a720_0000n;
   for (const va of [VA_C, VA_C + 4096n]) ensurePage(va);
