@@ -73,11 +73,15 @@ function readArm(path, arm) {
       image.indexNs.every(n => Number.isSafeInteger(n) && n > 0), arm + ' missing index timings');
     assert(Array.isArray(image.mixedNs) && image.mixedNs.length === 5 &&
       image.mixedNs.every(n => Number.isSafeInteger(n) && n > 0), arm + ' missing mixed index timings');
+    assert(Array.isArray(image.layoutNs) && image.layoutNs.length === 5 &&
+      image.layoutNs.every(n => Number.isSafeInteger(n) && n > 0), arm + ' missing DrawTextW timings');
+    delete image.layoutNs;
     delete image.indexNs;
     delete image.mixedNs;
   } else {
     assert.equal(image.indexNs, undefined, arm + ' unexpected index timings');
     assert.equal(image.mixedNs, undefined, arm + ' unexpected mixed index timings');
+    assert.equal(image.layoutNs, undefined, arm + ' unexpected DrawTextW timings');
   }
   return { image, summaries, opens };
 }

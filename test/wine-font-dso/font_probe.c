@@ -56,6 +56,7 @@ static uint64_t hash_u32(uint64_t hash, uint32_t value)
 #include "font_workload.h"
 #include "font_dib.h"
 #include "font_indices.h"
+#include "font_layout.h"
 
 #define FAIL(stage) do { error_stage(stage); goto cleanup; } while (0)
 #define FAIL_API(stage, api) do { DWORD e = GetLastError(); error_api(stage, api, e); goto cleanup; } while (0)
@@ -83,6 +84,8 @@ int main(int argc, char **argv)
 	uint64_t composite_ns[COMPOSITE_ROUNDS] = {0};
 	uint64_t index_hash = 0, index_ns[INDEX_ROUNDS] = {0};
 	uint64_t mixed_hash = 0, mixed_ns[INDEX_ROUNDS] = {0};
+	uint64_t layout_hash = 0, layout_ns[INDEX_ROUNDS] = {0};
+	unsigned layout_ink = 0, layout_height = 0;
 	unsigned missing = 0;
 	uint64_t hash = UINT64_C(14695981039346656037);
 	int rc = 1;
@@ -171,6 +174,9 @@ int main(int argc, char **argv)
 	                              composite ? &blend_hash : NULL, composite ? &blend_ink : NULL,
 	                              composite ? composite_ns : NULL))
 		FAIL("dib_text");
+	/* Keep this separate from the per-character timings above. */
+	if (scan && !measure_gdi_layout(dc, &layout_hash, &layout_ink, &layout_height, layout_ns))
+		FAIL("draw_text_layout");
 	rc = 0;
 
 cleanup:
@@ -198,6 +204,10 @@ cleanup:
 			printf("],\"mixedHash\":\"%016" PRIx64 "\",\"mixedNs\":[", mixed_hash);
 			for (unsigned i = 0; i < INDEX_ROUNDS; ++i)
 				printf("%s%" PRIu64, i ? "," : "", mixed_ns[i]);
+			printf("],\"layoutHash\":\"%016" PRIx64 "\",\"layoutInk\":%u,\"layoutHeight\":%u,\"layoutNs\":[",
+			       layout_hash, layout_ink, layout_height);
+			for (unsigned i = 0; i < INDEX_ROUNDS; ++i)
+				printf("%s%" PRIu64, i ? "," : "", layout_ns[i]);
 			putchar(']');
 		}
 		if (composite) {

@@ -87,7 +87,7 @@ jobs:
           run-id: '53168539589'
           name: kwemu-inline-c-d-5c59ebb8ced834d061e0b9157a5c4d3dc2ff0720
           path: inputs/c2
-      - name: Build one Windows executable and three Linux SONAME providers
+      - name: Build one Windows executable and five Linux SONAME providers
         env:
           KWFEX_BUILD_INDEX_CACHE: '1'
         run: |
@@ -108,7 +108,7 @@ jobs:
           cp vendor/ft/thunk/fastmem-fex/inline/examples/ft_real_config/freetype/config/{ftmodule,ftoption}.h config/freetype/config/
           bash "$ft/build_m2_freetype_dso.sh" freetype-2.13.3 config vendor/pr96/thunk/fastmem-fex/mm dso
           x86_64-w64-mingw32-gcc-posix -O2 -std=c11 -Wall -Wextra -Werror \
-            test/wine-font-dso/font_probe.c -lgdi32 -lmsimg32 -o font_probe.exe
+            test/wine-font-dso/font_probe.c -lgdi32 -lmsimg32 -luser32 -o font_probe.exe
           sha256sum font_probe.exe /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
             dso/{stock,thunk,paged,memo,probe}/libfreetype.so.6 inputs/c2/{candidate-kernel64,pr92_mode_d-up64}.wasm \
             inputs/ft/{ft_live_c2_dispatch.mjs,m2_ft_real_w64.wasm} | tee results/inputs.sha256

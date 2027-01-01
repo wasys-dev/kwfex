@@ -23,11 +23,14 @@ function readArm(dir, name) {
   const halt = one('KWFEX_WINE_FONT_HALT', /KWFEX_WINE_FONT_HALT arm=(stock|thunk) code=(\d+)\b/);
   assert.deepEqual([halt[1], Number(halt[2])], [name === 'stock' ? 'stock' : 'thunk', 0], path + ': halt');
   const pe = one('KWFEX_WINE_FONT_PE', /KWFEX_WINE_FONT_PE (\{[^\r\n]*\})/);
-  const { indexNs, mixedNs, ...image } = JSON.parse(pe[1]);
+  const { indexNs, mixedNs, layoutNs, ...image } = JSON.parse(pe[1]);
   assert.match(image.indexHash, /^[a-f0-9]{16}$/, path + ': index hash');
   assert.match(image.mixedHash, /^[a-f0-9]{16}$/, path + ': mixed hash');
+  assert.match(image.layoutHash, /^[a-f0-9]{16}$/, path + ': layout hash');
   assert(Number.isSafeInteger(image.missing) && image.missing > 0 && image.missing < 2048, path + ': missing');
-  for (const [key, samples] of Object.entries({ indexNs, mixedNs }))
+  for (const key of ['layoutInk', 'layoutHeight'])
+    assert(Number.isSafeInteger(image[key]) && image[key] > 0, path + ': ' + key);
+  for (const [key, samples] of Object.entries({ indexNs, mixedNs, layoutNs }))
     assert(Array.isArray(samples) && samples.length === 5 &&
       samples.every(n => Number.isSafeInteger(n) && n > 0), path + ': ' + key);
   if (reference) assert.deepEqual(image, reference, path + ': image/index parity');
@@ -59,7 +62,8 @@ function readArm(dir, name) {
     assert(charmapPages > 0, path + ': missing paged charmap reads');
     host = { dispatches, charIndexQueries, charmapPages };
   }
-  return { indexNs, mixedNs, indexMedianNs: median(indexNs), mixedMedianNs: median(mixedNs), wallNs, host };
+  return { indexNs, mixedNs, layoutNs, indexMedianNs: median(indexNs), mixedMedianNs: median(mixedNs),
+    layoutMedianNs: median(layoutNs), wallNs, host };
 }
 
 function ratios(arms, metric) {
@@ -82,9 +86,12 @@ const groups = Object.fromEntries(dirs.map((dir, i) => {
   return [i ? 'BA' : 'AB', { order, arms, hostDifferences: { pagedMinusMemo, pagedMinusProbe,
     memoMinusProbe: hostDifference(arms, 'memo', 'probe') }, ratios: {
     ordered: ratios(arms, 'indexMedianNs'), mixed: ratios(arms, 'mixedMedianNs'), wall: ratios(arms, 'wallNs'),
+    layout: ratios(arms, 'layoutMedianNs'),
   } }];
 }));
 console.log(JSON.stringify({ scope: 'Wine GetGlyphIndicesW (2048 characters, ordered and mixed)', parity: true,
   indexHash: reference.indexHash, mixedHash: reference.mixedHash, missing: reference.missing, moduleSha256,
+  layout: { hash: reference.layoutHash, ink: reference.layoutInk, height: reference.layoutHeight,
+    scope: 'PE DrawTextW and GdiFlush samples' },
   hostScope: 'whole-arm counters, including startup and shutdown; not specific to timed windows',
   wallScope: 'guest shell command including Wine setup, shutdown and loader proof', groups }));
