@@ -1238,6 +1238,12 @@ function makeM2FreeTypeImports(entry) {
 function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
   assert.ok(m2FreeTypeModule && m2FreeTypeDispatchApi,
     'M2 FreeType KFT1 module is not configured');
+  // submit(s: c.St) passes &s, a borrowed stack address that can differ
+  // between the decode and JIT paths. Only s.m owns the UP CPU's TLB.
+  // Keep using the live &s for every access, never across a return to Linux.
+  const cpuBase = queryTlbBase(kernel, cpu, 'read') - BigInt(active.layout.tlb_r_offset);
+  assert.ok(cpuBase > 0n && cpuBase + BigInt(active.layout.cpu_bytes) <= BigInt(memory.buffer.byteLength));
+  assert.equal(queryTlbBase(kernel, cpu, 'write'), cpuBase + BigInt(active.layout.tlb_w_offset));
   if (m2FreeTypeResidentInstance) {
     const entry = m2FreeTypeResidentInstance;
     assert.strictEqual(entry.kernel, kernel,
@@ -1246,7 +1252,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
       'M2 FreeType resident library cannot move between backing memories');
     assert.strictEqual(entry.backingBuffer, memory.buffer,
       'M2 FreeType backing memory changed during resident library lifetime');
-    assert.strictEqual(entry.cpu, cpu,
+    assert.strictEqual(entry.cpuBase, cpuBase,
       'M2 FreeType resident library cannot move between CPU states');
     assert.strictEqual(entry.moduleSha256, m2FreeTypeModuleSha256,
       'M2 FreeType resident module identity changed');
@@ -1257,7 +1263,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
   }
 
   const entry = {
-    kernel, memory, cpu,
+    kernel, memory, cpuBase,
     backingBuffer: memory.buffer,
     moduleSha256: m2FreeTypeModuleSha256,
     body: null,
@@ -1327,7 +1333,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const parsed = m2FreeTypeDispatchApi.parseKft1Request(request);
     if (m2Bench && pendingFtRestart) {
       const p = pendingFtRestart;
-      assert(p.cpu === cpu && p.kernel === kernel && p.requestVa === requestVa &&
+      assert(p.cpuBase === entry.cpuBase && p.kernel === kernel && p.requestVa === requestVa &&
         p.args === active.m2PackedArgsVa && p.request.equals(request),
         'Linux resumed a different FreeType request after a fault');
     }
@@ -1458,7 +1464,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     if (m2Bench && requiredPageFault) {
       assert(parsed.ok && status !== 0 && active.m2FaultSpan && active.m2RawError !== 0,
         'unattributed FreeType page fault');
-      pendingFtRestart ??= { cpu, kernel, requestVa, args: active.m2PackedArgsVa, request, attempts: 0 };
+      pendingFtRestart ??= { cpuBase: entry.cpuBase, kernel, requestVa, args: active.m2PackedArgsVa, request, attempts: 0 };
       pendingFtRestart.attempts++;
       m2FreeTypeCounters.restartAttempts++;
     } else if (m2Bench && pendingFtRestart) {
